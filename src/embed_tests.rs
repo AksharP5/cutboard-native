@@ -229,12 +229,15 @@ fn native_opaque_embed_receives_real_pointer_and_keyboard_without_canvas_edits()
     );
 }
 
-fn capture(cx: &mut VisualTestContext) -> image::RgbaImage {
-    cx.update(|window, _| {
+fn capture(cx: &mut VisualTestContext, stage: &str) -> image::RgbaImage {
+    eprintln!("Embedded GPU capture {stage}: begin");
+    let image = cx.update(|window, _| {
         window
             .render_to_image()
             .expect("Headless GPU readback failed")
-    })
+    });
+    eprintln!("Embedded GPU capture {stage}: complete");
+    image
 }
 
 fn pixels_in(
@@ -257,6 +260,7 @@ fn pixels_in(
 #[test]
 #[ignore = "requires XWayland/X11, GTK/WebKitGTK and a working GPU or software GPU backend"]
 fn native_embed_gpu_composes_below_feedback_titles_dialogs_and_wysiwyg_at_fractional_dpr() {
+    eprintln!("Embedded GPU test: initialize native renderer");
     let service = Service::start();
     fixture(&service, true);
     let platform = gpui_platform::current_platform(true);
@@ -274,12 +278,13 @@ fn native_embed_gpu_composes_below_feedback_titles_dialogs_and_wysiwyg_at_fracti
     let (editor, cx) = app.add_window_view(|window, cx| service.editor(client, events, window, cx));
     cx.simulate_scale_factor_change(1.5);
     cx.simulate_resize(size(px(1440.), px(900.)));
+    eprintln!("Embedded GPU test: wait for browser pixels");
     wait_browser(cx, &editor, "fractional-DPR browser pixels", |e| {
         browser_pixel(e, 700., 530.) == Some([0, 0, 255, 255])
     });
     let scale = cx.update(|window, _| window.scale_factor());
     assert_eq!(scale, 1.5);
-    let initial = capture(cx);
+    let initial = capture(cx, "browser");
     assert_eq!(initial.dimensions(), (2160, 1350));
     assert_eq!(initial.get_pixel(1050, 795).0, [255, 0, 0, 255]);
     assert!(
@@ -298,7 +303,7 @@ fn native_embed_gpu_composes_below_feedback_titles_dialogs_and_wysiwyg_at_fracti
         "source selection feedback over the browser",
         |e| e.ids() == ["feedback"],
     );
-    let feedback = capture(cx);
+    let feedback = capture(cx, "selection feedback");
     assert!(
         pixels_in(
             &feedback,
@@ -316,7 +321,7 @@ fn native_embed_gpu_composes_below_feedback_titles_dialogs_and_wysiwyg_at_fracti
     wait_for(cx, &editor, "native color picker above browser", |e| {
         matches!(e.dialog, Some(Dialog::Color { .. }))
     });
-    let dialog = capture(cx);
+    let dialog = capture(cx, "color dialog");
     let bounds = cx.debug_bounds("dialog").unwrap();
     let intersection = (
         f32::from(bounds.left()).max(405.) + 4.,
@@ -337,12 +342,12 @@ fn native_embed_gpu_composes_below_feedback_titles_dialogs_and_wysiwyg_at_fracti
     wait_for(cx, &editor, "covered native text selected", |e| {
         e.ids() == ["text"]
     });
-    let covered = capture(cx);
+    let covered = capture(cx, "covered text");
     cx.simulate_keystrokes("enter");
     wait_for(cx, &editor, "native WYSIWYG above browser", |e| {
         matches!(e.dialog, Some(Dialog::Text { .. }))
     });
-    let editing = capture(cx);
+    let editing = capture(cx, "native text editing");
     let dark = |[r, g, b, a]: [u8; 4]| a > 200 && r < 80 && g < 80 && b < 80;
     assert!(
         pixels_in(&editing, (455., 477., 705., 525.), scale, dark)
@@ -366,6 +371,7 @@ fn native_embed_gpu_composes_below_feedback_titles_dialogs_and_wysiwyg_at_fracti
     }
     cx.simulate_keystrokes("escape");
     wait_for(cx, &editor, "native text finished", |e| e.dialog.is_none());
+    eprintln!("Embedded GPU test: complete");
 }
 
 #[test]

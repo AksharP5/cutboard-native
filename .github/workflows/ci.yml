@@ -66,5 +66,12 @@ jobs:
       - run: cargo fmt --check
       - run: cargo test --locked
       - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: 'xvfb-run -a cargo test --locked embed_tests:: -- --ignored'
+      - name: Verify embedded browser input, GPU composition and recovery
+        # GPUI display/renderer teardown must not leak between libtest cases.
+        run: |
+          cargo test --locked embed_tests:: -- --ignored --list | sed -n 's/: test$//p' > "$RUNNER_TEMP/cutboard-embed-tests.txt"
+          test -s "$RUNNER_TEMP/cutboard-embed-tests.txt"
+          while IFS= read -r test_name; do
+            timeout --kill-after=10s 120s xvfb-run -a cargo test --locked "$test_name" -- --exact --ignored --nocapture
+          done < "$RUNNER_TEMP/cutboard-embed-tests.txt"
       - run: cargo build --release --locked
