@@ -14,6 +14,7 @@ import { DocumentHistory, SemanticDocumentHash } from "./history";
 import { layoutClipboardText, prepareClipboardPaste, type PreparedClipboardPaste } from "./clipboard";
 import { SceneHitTest } from "./hit";
 import { layoutEmbeds } from "./embed-layout";
+import { EmbedGenerationCache } from "./embed-generation";
 import { gridDisplayList } from "./grid";
 import { resolveEmbed } from "./embeds";
 import { isTextFormattingAction, parseTextFormattingAction, textFormattingState, textStyleActions, type TextFormattingAction } from "./text-format";
@@ -99,6 +100,7 @@ export class DocumentStore {
   private embedPress: (Params<"ui.pointer"> & { owner: string; timeStamp: number }) | null = null;
   private browserCapture: { id: string; owner: string } | null = null;
   private pendingEmbedVersion: string | null = null;
+  private readonly embedGenerations = new EmbedGenerationCache();
   private hoverPointer: Pick<PointerEvent, "clientX" | "clientY" | "pointerType"> | null = null;
   private fontPreview: (Awaited<ReturnType<typeof createFontPreview>> & { owner: string }) | null = null;
   private clipboard: ExcalidrawElement[] = [];
@@ -355,9 +357,21 @@ export class DocumentStore {
   private syncStyle(state: AppState) {
     this.ui.style = { ...this.ui.style, strokeColor: state.currentItemStrokeColor, backgroundColor: state.currentItemBackgroundColor, fillStyle: state.currentItemFillStyle, strokeWidth: getStrokeWidthByKey("rectangle", state.currentItemStrokeWidthKey), strokeStyle: state.currentItemStrokeStyle, roughness: state.currentItemRoughness, opacity: state.currentItemOpacity, fontSize: state.currentItemFontSize, fontFamily: state.currentItemFontFamily, textAlign: state.currentItemTextAlign, startArrowhead: state.currentItemStartArrowhead, endArrowhead: state.currentItemEndArrowhead, arrowType: state.currentItemArrowType, roundness: state.currentItemRoundness };
   }
-  private embedElement(id: string) {
+  async getInteractiveEmbed(id: string) {
     const element = this.document.elements.find(element => element.id === id && !element.isDeleted && !element.locked);
-    return element && resolveEmbed(element, this.ui.theme).status === "ready" ? element : null;
+    if (!element) return null;
+    if (element.type === "iframe") {
+      const prepared = await this.embedGenerations.prepare(element, this.ui.theme, { localeRevision: this.ui.localeRevision });
+      return prepared?.interactive ? element : null;
+    }
+    return resolveEmbed(element, this.ui.theme).status === "ready" ? element : null;
+  }
+  private async embedPlans(elements = this.document.elements, state = this.appState()) {
+    this.embedGenerations.retain(elements);
+    const prepared = await Promise.all(elements.filter(element => element.type === "iframe" && !element.isDeleted).map(element =>
+      this.embedGenerations.prepare(element, state.theme, { localeRevision: this.ui.localeRevision })));
+    return layoutEmbeds(elements, state, { elementsPendingErasure: new Set(this.ui.erasurePendingIds),
+      preparedGenerations: new Map(prepared.flatMap(display => display ? [[display.id, display] as const] : [])) });
   }
   private deactivateEmbed() {
     const changed = !!this.ui.activeEmbedId || !!this.ui.pendingEmbedActivation;
@@ -365,17 +379,17 @@ export class DocumentStore {
     this.pendingEmbedVersion = null; this.browserCapture = null; this.embedPress = null;
     return changed;
   }
-  private validateEmbedActivation() {
-    if (this.ui.activeEmbedId && !this.embedElement(this.ui.activeEmbedId)) return this.deactivateEmbed();
+  private async validateEmbedActivation() {
+    if (this.ui.activeEmbedId && !await this.getInteractiveEmbed(this.ui.activeEmbedId)) return this.deactivateEmbed();
     const pending = this.ui.pendingEmbedActivation;
     if (!pending) return false;
-    const element = this.embedElement(pending.id);
+    const element = await this.getInteractiveEmbed(pending.id);
     if (element && `${element.version}:${element.versionNonce}` === this.pendingEmbedVersion) return false;
     this.ui.pendingEmbedActivation = null; this.pendingEmbedVersion = null;
     return true;
   }
-  private activateEmbed(id: string) {
-    if (!this.embedElement(id)) throw new EngineError("EMBED_UNAVAILABLE", "Choose an unlocked embed with ready, approved content.");
+  private async activateEmbed(id: string) {
+    if (!await this.getInteractiveEmbed(id)) throw new EngineError("EMBED_UNAVAILABLE", "Choose an unlocked embed with interactive, approved content.");
     this.deactivateEmbed(); this.ui.activeEmbedId = id; this.ui.selectedIds = [id];
     this.document.appState = { ...this.document.appState, newElement: null, selectionElement: null };
   }
@@ -384,11 +398,11 @@ export class DocumentStore {
     return { embedId: id, browserPointer: { phase: p.phase, x: point.x, y: point.y, button: p.button === 1 ? "middle" : p.button === 2 ? "right" : "left", ...(p.clickCount !== undefined ? { clickCount: p.clickCount } : {}), shift: !!p.shift, ctrl: !!p.ctrl, alt: !!p.alt }, pointerPhase: p.phase, pointerMode: "samples", revision: this.revision };
   }
   /** Canvas receives activation clicks; only later presses enter the browser. */
-  private routeEmbedPointer(p: Params<"ui.pointer">, owner: string): Record<string, unknown> | null {
+  private async routeEmbedPointer(p: Params<"ui.pointer">, owner: string): Promise<Record<string, unknown> | null> {
     const capture = this.browserCapture;
     if (capture && p.phase !== "down") {
       if (capture.owner !== owner) throw new EngineError("BUSY", "This browser pointer belongs to another connected client.");
-      if (!this.embedElement(capture.id)) { this.deactivateEmbed(); this.revision++; return { handled: true, pointerPhase: p.phase, revision: this.revision }; }
+      if (!await this.getInteractiveEmbed(capture.id)) { this.deactivateEmbed(); this.revision++; return { handled: true, pointerPhase: p.phase, revision: this.revision }; }
       const result = this.browserPointer(p, capture.id);
       if (p.phase === "up") this.browserCapture = null;
       return result;
@@ -396,7 +410,7 @@ export class DocumentStore {
     if (p.phase === "down") {
       if (capture && capture.owner !== owner) throw new EngineError("BUSY", "This browser pointer belongs to another connected client.");
       const hit = this.hitTest().getElementAtPosition(p.x, p.y);
-      const ready = hit && this.embedElement(hit.id);
+      const ready = hit && await this.getInteractiveEmbed(hit.id);
       if (ready && ready.id === this.ui.activeEmbedId) {
         this.embedPress = null; this.browserCapture = { id: ready.id, owner };
         return this.browserPointer(p, ready.id);
@@ -413,7 +427,7 @@ export class DocumentStore {
     if (press.button || !["selection", "lasso", "laser"].includes(this.ui.tool) || this.ui.elementLink) return null;
     const elapsed = (p.timeStamp ?? Date.now()) - press.timeStamp;
     if (elapsed < 0 || elapsed > 300 || Math.hypot(p.x - press.x, p.y - press.y) > DRAGGING_THRESHOLD) return null;
-    const hit = this.hitTest().getElementAtPosition(press.x, press.y), element = hit && this.embedElement(hit.id);
+    const hit = this.hitTest().getElementAtPosition(press.x, press.y), element = hit && await this.getInteractiveEmbed(hit.id);
     if (!element) return null;
     const center = !p.alt && !p.shift && !p.ctrl && p.x >= element.x + element.width / 3 && p.x <= element.x + 2 * element.width / 3 && p.y >= element.y + element.height / 3 && p.y <= element.y + 2 * element.height / 3;
     if (!this.ui.viewMode && this.ui.tool !== "laser" && !center) return null;
@@ -422,7 +436,7 @@ export class DocumentStore {
     if (this.ui.tool === "laser") this.laser.end();
     const token = randomUUID(), readyAt = Date.now() + 100;
     this.ui.pendingEmbedActivation = { id: element.id, token, readyAt };
-    const accepted = this.embedElement(element.id)!;
+    const accepted = element;
     this.pendingEmbedVersion = `${accepted.version}:${accepted.versionNonce}`;
     this.revision++; this.refreshDirty();
     return { embedId: element.id, embedActivationDelay: 100, embedActivationToken: token, pointerPhase: p.phase, revision: this.revision };
@@ -959,9 +973,10 @@ export class DocumentStore {
     const elements = this.fontPreview?.elements ?? this.document.elements;
     const editingText = this.textSession ? elements.find(el => el.id === this.textSession!.elementId) : undefined;
     const state = { ...this.appState(), ...(editingText?.type === "text" ? { editingTextElement: editingText } : {}) };
+    const embeds = await this.embedPlans(elements, state);
     if (!this.rendered || this.rendered.revision !== this.revision) {
       const pending = this.flowchart.pendingNodes ?? [];
-      this.rendered = { revision: this.revision, layers: await renderLayers(pending.length ? [...elements, ...pending] : elements, state, this.document.files, { elementsPendingErasure: new Set(this.ui.erasurePendingIds) }) };
+      this.rendered = { revision: this.revision, layers: await renderLayers(pending.length ? [...elements, ...pending] : elements, state, this.document.files, { elementsPendingErasure: new Set(this.ui.erasurePendingIds), liveEmbedIds: new Set(embeds.map(embed => embed.id)) }) };
     }
     const selectedIds = new Set(this.ui.selectedIds);
     const selected = elements.filter(el => !el.isDeleted && selectedIds.has(el.id));
@@ -972,7 +987,7 @@ export class DocumentStore {
     const editingLayer = editingText ? await renderEditingLayer(elements, state, this.document.files, editingText.id) : null;
     const editingTextLayer = editingText && editingTextGeometry?.angle ? await renderEditingTextLayer(elements, state, this.document.files, editingText.id) : null;
     const textFeedbackLayer = renderTextFeedback(elements, state, this.editorInterface(), this.lastPointer);
-    return { enginePid: process.pid, revision: this.revision, document: cloneDocument ? clone(this.document) : this.document, ui: { ...clone(this.ui), gridLines: this.ui.gridSize ? gridDisplayList({ width: this.ui.width, height: this.ui.height, zoom: this.ui.zoom, scrollX: this.ui.scrollX, scrollY: this.ui.scrollY, theme: this.ui.theme, gridSize: this.ui.gridSize, gridStep: state.gridStep, scale: this.ui.scale }) : [], embeds: layoutEmbeds(elements, state, { elementsPendingErasure: new Set(this.ui.erasurePendingIds) }), fontPreview: this.fontPreview ? { fontFamily: this.fontPreview.fontFamily, skipped: this.fontPreview.skipped } : null, selectionOutlines, editingGroupId: state.editingGroupId, selectedGroupIds: state.selectedGroupIds, editingTextGeometry, editingTextStyle, editingLayer, editingTextLayer, textFeedbackLayer, hints: nativeHints(state, new Scene(elements, { skipValidation: true }), this.modifiers, this.selectionTool(), this.gesture?.handle), editingTextColor: editingText ? tinycolor(applyDarkModeFilter(editingText.strokeColor, this.ui.theme === "dark")).toHex8String() : undefined, selectionBounds: selected.length ? getCommonBounds(selected) : null, selectionAngle: selected.length === 1 ? selected[0]!.angle : 0, croppingElementId: this.document.appState.croppingElementId ?? null, handles: this.selectionHandles(elements, state), linearPoints: this.linearPoints(elements, state), linearMidpoints: this.linearMidpoints(elements, state), background: documentBackground({ ...this.document.appState, theme: this.ui.theme }) }, layers: this.rendered.layers, filePath: this.filePath, dirty: this.dirty, persistenceError: this.preferencesError ?? this.persistenceError, recovery: this.recovery, canUndo: this.history.canUndo, canRedo: this.history.canRedo };
+    return { enginePid: process.pid, revision: this.revision, document: cloneDocument ? clone(this.document) : this.document, ui: { ...clone(this.ui), gridLines: this.ui.gridSize ? gridDisplayList({ width: this.ui.width, height: this.ui.height, zoom: this.ui.zoom, scrollX: this.ui.scrollX, scrollY: this.ui.scrollY, theme: this.ui.theme, gridSize: this.ui.gridSize, gridStep: state.gridStep, scale: this.ui.scale }) : [], embeds, fontPreview: this.fontPreview ? { fontFamily: this.fontPreview.fontFamily, skipped: this.fontPreview.skipped } : null, selectionOutlines, editingGroupId: state.editingGroupId, selectedGroupIds: state.selectedGroupIds, editingTextGeometry, editingTextStyle, editingLayer, editingTextLayer, textFeedbackLayer, hints: nativeHints(state, new Scene(elements, { skipValidation: true }), this.modifiers, this.selectionTool(), this.gesture?.handle), editingTextColor: editingText ? tinycolor(applyDarkModeFilter(editingText.strokeColor, this.ui.theme === "dark")).toHex8String() : undefined, selectionBounds: selected.length ? getCommonBounds(selected) : null, selectionAngle: selected.length === 1 ? selected[0]!.angle : 0, croppingElementId: this.document.appState.croppingElementId ?? null, handles: this.selectionHandles(elements, state), linearPoints: this.linearPoints(elements, state), linearMidpoints: this.linearMidpoints(elements, state), background: documentBackground({ ...this.document.appState, theme: this.ui.theme }) }, layers: this.rendered.layers, filePath: this.filePath, dirty: this.dirty, persistenceError: this.preferencesError ?? this.persistenceError, recovery: this.recovery, canUndo: this.history.canUndo, canRedo: this.history.canRedo };
   }
   async execute(methodName: string, input: unknown = {}, context?: { clientId: string }): Promise<unknown> {
     const tracksPreferences = this.preferencesStore && (methodName === "set_style" || methodName === "run_action" || methodName === "batch" || methodName === "set_viewport" && !!input && typeof input === "object" && "theme" in input);
@@ -982,7 +997,8 @@ export class DocumentStore {
     const previewHash = preview ? this.documentHash() : null;
     const result = await this.executeCommand(methodName, input, context);
     const embedChanged = previousTool !== this.ui.tool || methodName === "set_tool" || methodName === "discard_changes" || methodName === "import_file" || methodName === "cancel_gesture" || methodName === "begin_text_edit" || methodName === "get_context_menu"
-      ? this.deactivateEmbed() : this.validateEmbedActivation();
+      ? this.deactivateEmbed() : await this.validateEmbedActivation();
+    this.embedGenerations.retain(this.document.elements);
     if (embedChanged && this.revision === previousRevision) this.revision++;
     if (preview && this.fontPreview === preview && methodName !== "preview_font" && (previewContext !== this.fontPreviewContext() || previewHash !== this.documentHash() || methodName === "set_style" || methodName === "run_action")) {
       this.clearFontPreview();
@@ -1033,7 +1049,7 @@ export class DocumentStore {
       if (expected.length !== selected.length || expected.some((id, index) => id !== selected[index])) throw new EngineError("SELECTION_CONFLICT", "The selection changed while this action was being edited. Reopen the action for the intended elements.");
     }
     if (method === "ui.pointer") {
-      const routed = this.routeEmbedPointer(parseParams("ui.pointer", input), owner);
+      const routed = await this.routeEmbedPointer(parseParams("ui.pointer", input), owner);
       if (routed) return routed;
     }
     if (method === "ui.key" && this.ui.activeEmbedId) {
@@ -1092,19 +1108,19 @@ export class DocumentStore {
         this.fontPreview = { ...preview, owner }; this.rendered = null; this.revision++;
         return { fontPreview: { fontFamily, skipped: preview.skipped }, revision: this.revision };
       }
-      case "get_embeds": return { embeds: layoutEmbeds(this.document.elements, this.appState(), { elementsPendingErasure: new Set(this.ui.erasurePendingIds) }), activeEmbedId: this.ui.activeEmbedId, pendingEmbedActivation: clone(this.ui.pendingEmbedActivation), revision: this.revision };
+      case "get_embeds": return { embeds: await this.embedPlans(), activeEmbedId: this.ui.activeEmbedId, pendingEmbedActivation: clone(this.ui.pendingEmbedActivation), revision: this.revision };
       case "set_active_embed": {
         const { id, activationToken } = parseParams("set_active_embed", input);
         const pending = this.ui.pendingEmbedActivation;
         if (activationToken) {
           if (!pending || pending.id !== id || pending.token !== activationToken) return { activated: false, stale: true, revision: this.revision };
-          if (this.validateEmbedActivation()) { this.revision++; return { activated: false, stale: true, revision: this.revision }; }
+          if (await this.validateEmbedActivation()) { this.revision++; return { activated: false, stale: true, revision: this.revision }; }
           const delay = pending.readyAt - Date.now();
           if (delay > 0) return { activated: false, embedActivationDelay: delay, embedActivationToken: activationToken, revision: this.revision };
         }
         if (id !== null && (this.gesture || this.textSession || this.flowchartSession)) throw new EngineError("BUSY", "Finish the current canvas edit before activating embedded content.");
         const previous = JSON.stringify([this.ui.activeEmbedId, this.ui.pendingEmbedActivation, this.ui.selectedIds]);
-        if (id === null) this.deactivateEmbed(); else this.activateEmbed(id);
+        if (id === null) this.deactivateEmbed(); else await this.activateEmbed(id);
         if (previous !== JSON.stringify([this.ui.activeEmbedId, this.ui.pendingEmbedActivation, this.ui.selectedIds])) this.revision++;
         return { activated: id !== null, activeEmbedId: this.ui.activeEmbedId, embedActivationDelay: 0, revision: this.revision };
       }
@@ -1505,7 +1521,7 @@ export class DocumentStore {
           if (!file) throw new EngineError("NOT_FOUND", "The image source is missing.");
           const decoded = await loadImage(file.dataURL); this.imageSizes.set(image.fileId, { width: decoded.width, height: decoded.height });
         }
-        result = this.pointer(pointer!, before, owner);
+        result = await this.pointer(pointer!, before, owner);
         if (pointer!.phase === "down" && this.gesture) this.gesture.owner = owner;
         if (result && typeof result === "object" && "finalizeLinear" in result) return this.execute("run_action", { name: "finalize" }, context);
         if (pointer!.phase === "down") {
@@ -2071,7 +2087,7 @@ export class DocumentStore {
     if (p.phase === "up") this.setLinearEditor({ ...nextEditor, lastCommittedPoint: current.points.at(-1)! });
     return {};
   }
-  private pointer(p: Params<"ui.pointer">, beforeState?: SavedState, owner = "local") {
+  private async pointer(p: Params<"ui.pointer">, beforeState?: SavedState, owner = "local") {
     this.lastPointer = { x: p.x, y: p.y };
     const state = this.appState();
     if (p.phase === "move") {
@@ -2156,8 +2172,8 @@ export class DocumentStore {
         }
       }
       if (doubleClick && hit && (hit.type === "embeddable" || hit.type === "iframe")) {
-        if (!this.embedElement(hit.id)) return {handled:true};
-        this.activateEmbed(hit.id);
+        if (!await this.getInteractiveEmbed(hit.id)) return {handled:true};
+        await this.activateEmbed(hit.id);
         return { activated: true, embedId: hit.id, embedActivationDelay: 0 };
       }
       if (doubleClick && hit && isLinearElement(hit) && isNonDeletedElement(hit) && !isElbowArrow(hit)) {

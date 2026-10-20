@@ -8,6 +8,9 @@ type Mounted = {
   content: HTMLDivElement;
   iframe: HTMLIFrameElement;
   source: string;
+  pending: HTMLDivElement;
+  pendingMarkup: string | null;
+  interactive: boolean;
 };
 
 const mounted = new Map<string, Mounted>();
@@ -21,15 +24,17 @@ function mount(plan: Plan): Mounted {
   const outer = document.createElement("div");
   const content = document.createElement("div");
   const iframe = document.createElement("iframe");
+  const pending = document.createElement("div");
+  pending.className = "generation-overlay";
   container.className = "embed";
   container.dataset.id = plan.id;
   inner.className = "inner";
   outer.className = "outer";
   content.className = "content";
   iframe.className = "embedded-content";
-  content.append(iframe); outer.append(content); inner.append(outer); container.append(inner);
+  content.append(iframe); outer.append(content); inner.append(outer,pending); container.append(inner);
   document.body.append(container);
-  return { container, inner, outer, content, iframe, source: "" };
+  return { container, inner, outer, content, iframe, source: "", pending, pendingMarkup: null, interactive: plan.interactive !== false };
 }
 
 function update(plans: Plan[], nextActiveId: string | null) {
@@ -42,7 +47,14 @@ function update(plans: Plan[], nextActiveId: string | null) {
     let view = mounted.get(plan.id);
     if (!view && !plan.visible) continue;
     if (!view) { view = mount(plan); mounted.set(plan.id, view); }
-    const { container, inner, outer, content, iframe } = view;
+    const { container, inner, outer, content, iframe, pending } = view;
+    view.interactive = plan.interactive !== false;
+    if (view.pendingMarkup !== plan.pendingMarkup) {
+      // This markup is rendered from the pinned source status component, never document HTML.
+      pending.innerHTML = plan.pendingMarkup ?? "";
+      view.pendingMarkup = plan.pendingMarkup;
+    }
+    pending.hidden = !plan.pendingOverlay;
     const { attributes } = plan.resolution;
     iframe.title = attributes.title;
     iframe.setAttribute("sandbox", attributes.sandbox);
@@ -69,7 +81,7 @@ function update(plans: Plan[], nextActiveId: string | null) {
     inner.style.width = `${plan.visible ? plan.width : 0}px`;
     inner.style.height = `${plan.visible ? plan.height : 0}px`;
     inner.style.transform = plan.visible ? `rotate(${plan.angle}rad)` : "none";
-    inner.style.pointerEvents = plan.id === activeId && !plan.locked ? "auto" : "none";
+    inner.style.pointerEvents = plan.id === activeId && !plan.locked && view.interactive ? "auto" : "none";
     outer.style.padding = `${plan.strokeWidth}px`;
     content.style.width = `${plan.viewportScale * 100}%`;
     content.style.height = `${plan.viewportScale * 100}%`;
@@ -83,7 +95,8 @@ function update(plans: Plan[], nextActiveId: string | null) {
 }
 
 function activate(id: string) {
-  const iframe = mounted.get(id)?.iframe;
+  const view = mounted.get(id);
+  const iframe = view?.interactive ? view.iframe : undefined;
   if (!iframe?.contentWindow) return false;
   if (iframe.src.includes("youtube")) {
     const state = youtubeStates.get(id);

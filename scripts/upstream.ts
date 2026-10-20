@@ -3,7 +3,7 @@ import { join } from "node:path";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const upstream = join(root, "upstream/excalidraw");
-const generatedAssets = ["assets/icons", "assets/fonts", "src/tools_generated.rs"];
+const generatedAssets = ["assets/icons", "assets/fonts", "assets/browser-page.html", "src/tools_generated.rs"];
 
 async function run(command: string[], cwd = upstream) {
   const process = Bun.spawn(command, { cwd, stdout: "pipe", stderr: "pipe" });
@@ -18,7 +18,7 @@ const git = (...args: string[]) => run(["git", ...args]);
 
 export function nativeReviewRequired(paths: readonly string[]) {
   return paths.filter((path) =>
-    /^packages\/excalidraw\/(actions|components|renderer|scene|data|fonts|locales|lasso|eraser)\//.test(path)
+    /^packages\/excalidraw\/(actions|components|renderer|scene|data|fonts|locales|lasso|eraser|css)\//.test(path)
     // Top-level controllers include history, clipboard, snapping and viewport.
     || /^packages\/excalidraw\/[^/]+\.tsx?$/.test(path)
     || /^packages\/(element|common|math|fractional-indexing|utils|laser-pointer)\/src\//.test(path));

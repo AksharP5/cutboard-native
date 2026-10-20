@@ -49,7 +49,7 @@ export async function renderLayers(
   elements: readonly ExcalidrawElement[],
   appState: Partial<AppState>,
   files: BinaryFiles,
-  options: { onlyId?: string; cache?: "editing-container" | "editing-text"; elementsPendingErasure?: ReadonlySet<string> } = {},
+  options: { onlyId?: string; cache?: "editing-container" | "editing-text"; elementsPendingErasure?: ReadonlySet<string>; liveEmbedIds?: ReadonlySet<string> } = {},
 ): Promise<RenderLayer[]> {
   const cache = options.cache === "editing-text" ? editingTextLayers : options.cache === "editing-container" ? editingLayers : layers;
   const live = getNonDeletedElements(elements);
@@ -95,7 +95,8 @@ export async function renderLayers(
     if (options.onlyId && element.id !== options.onlyId) continue;
     if (isTextElement(element) && element.containerId && map.has(element.containerId)) continue;
     const text = getBoundTextElement(element, map);
-    const liveEmbed = (element.type === "embeddable" || element.type === "iframe") && resolveEmbed(element, theme).status === "ready";
+    const liveEmbed = options.liveEmbedIds?.has(element.id)
+      ?? ((element.type === "embeddable" || element.type === "iframe") && resolveEmbed(element, theme).status === "ready");
     const frame = element.frameId ? map.get(element.frameId) : undefined;
     const fileVersion = element.type === "image" && element.fileId ? imageSignatures.get(element.fileId) : undefined;
     const groupContext = element.frameId ? element.groupIds.map((group) => groupMembers.get(group)) : undefined;
@@ -108,7 +109,7 @@ export async function renderLayers(
     const snaps = !options.cache && !text && !clippedFrame && !state.shouldCacheIgnoreZoom && pixelSnapTypes.has(element.type) && isRightAngleRads(element.angle);
     const erasing = elementsPendingErasure.has(element.id) || !!frame && elementsPendingErasure.has(frame.id) || !!text && elementsPendingErasure.has(text.id);
     const version = Bun.hash(JSON.stringify([element, text, frame, theme, state.frameRendering,
-      state.viewBackgroundColor, fileVersion, groupContext, erasing, renderZoom, clippedFrame, snaps])).toString(16);
+      state.viewBackgroundColor, fileVersion, groupContext, erasing, renderZoom, clippedFrame, snaps, liveEmbed])).toString(16);
     const key = `${element.id}:${version}`;
     active.add(key);
     const cached = cache.get(key);

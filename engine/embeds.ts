@@ -21,9 +21,9 @@ function ready(id: string, source: SourceEmbed, theme: AppState["theme"]) {
       sandbox: `${allowSameOrigin ? "allow-same-origin" : ""} allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-presentation allow-downloads`,
       allow: "accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture",
       allowFullScreen: true,
-      referrerPolicy: "no-referrer-when-downgrade",
+      referrerPolicy: "no-referrer-when-downgrade" as const,
       scrolling: "no",
-    } as const,
+    },
     ...(source.error ? { warning: source.error.message } : {}),
   };
 }

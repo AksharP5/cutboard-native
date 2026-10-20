@@ -9,6 +9,7 @@ test("upstream review includes native history, clipboard, selection and shared e
     "packages/excalidraw/history.ts", "packages/excalidraw/clipboard.ts", "packages/excalidraw/snapping.ts",
     "packages/excalidraw/lasso/utils.ts", "packages/excalidraw/components/App.clipboard.ts",
     "packages/excalidraw/locales/en.json", "packages/element/src/embeddable.ts",
+    "packages/excalidraw/css/styles.scss", "packages/excalidraw/components/Spinner.scss",
     "packages/laser-pointer/src/index.ts", "packages/fractional-indexing/src/index.ts",
   ];
   expect(nativeReviewRequired([...source,
@@ -30,6 +31,7 @@ test("update preflight preserves modified, staged, deleted and untracked generat
       ".gitignore": "*.log\n",
       "assets/icons/rectangle.svg": "original icon",
       "assets/fonts/font-5.ttf": "original font",
+      "assets/browser-page.html": "original browser page",
       "src/tools_generated.rs": "original tools",
       "src/main.rs": "original application",
     };
@@ -52,6 +54,12 @@ test("update preflight preserves modified, staged, deleted and untracked generat
     await expect(assertGeneratedAssetsClean(directory)).rejects.toThrow(icon);
     expect(await readFile(join(directory, icon), "utf8")).toBe("custom icon");
     await git("restore", "--staged", "--worktree", "--", icon);
+
+    const browserPage = "assets/browser-page.html";
+    await writeFile(join(directory,browserPage), "local browser changes");
+    await expect(assertGeneratedAssetsClean(directory)).rejects.toThrow(browserPage);
+    expect(await readFile(join(directory,browserPage),"utf8")).toBe("local browser changes");
+    await git("restore", "--worktree", "--", browserPage);
 
     for (const name of ["local-font.ttf", "private-note.log"]) {
       const path = join(directory, "assets/fonts", name);

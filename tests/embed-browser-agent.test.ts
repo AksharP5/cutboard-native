@@ -80,6 +80,9 @@ describe("agent requests to an attached native browser host", () => {
     const generated = (id: string, status: "done" | "pending") => ({ ...newIframeElement({ type: "iframe", x: 10, y: 10, width: 200, height: 120,
       customData: { generationData: status === "done" ? { status, html: "<button>Local fixture</button><input>" } : { status } } }), id });
     await writeFile(file, serializeDocument([generated("ready", "done"), generated("other", "done"), generated("pending", "pending"),
+      { ...newIframeElement({ type: "iframe", x: 10, y: 200, width: 200, height: 120,
+        customData: { generationData: { status: "error", code: "ERR_PROVIDER", message: "Local generation failed" } } }), id: "error-page" },
+      { ...newIframeElement({ type: "iframe", x: 250, y: 200, width: 200, height: 120 }), id: "missing-page" },
       { ...newElement({ type: "rectangle", x: 300, y: 10, width: 100, height: 80 }), id: "shape" }], {}, {}));
     const child = Bun.spawn([process.execPath, join(projectRoot, "engine/server.ts"), "--socket", socket, "--file", file, "--no-autosave"],
       { cwd: projectRoot, env: environment, stdin: "ignore", stdout: "ignore", stderr: "pipe" });
@@ -158,6 +161,45 @@ describe("agent requests to an attached native browser host", () => {
     expect(await state()).toEqual(before);
     expect(Bun.hash(JSON.stringify((await state()).document))).toBe(hash);
   }, 15_000);
+
+  test("CLI and MCP authorize source terminal status pages while pending input is denied before dispatch", async () => {
+    for (const id of ["error-page", "missing-page"]) {
+      await engine.call("set_active_embed", { id });
+      const before = await state();
+      const inspecting = cli({ id, operation: "inspect" });
+      const inspection = await host.request();
+      expect(inspection).toMatchObject({ method: "inspect", params: { id } });
+      const inspected = { activeId: id, title: "Excalidraw Embedded Content" };
+      await respond(inspection, inspected);
+      const cliResult = await inspecting;
+      expect(cliResult).toMatchObject({ code: 0, stderr: "" });
+      expect(JSON.parse(cliResult.stdout)).toEqual(inspected);
+
+      const typing = mcp.callTool({ name: "embed_browser", arguments: { id, operation: "key", input: { phase: "down", key: "Tab" } } });
+      const key = await host.request();
+      expect(key).toMatchObject({ method: "key", params: { id, key: "Tab" } });
+      await respond(key, { handled: true });
+      const reply = await typing;
+      expect(reply.isError).not.toBe(true);
+      expect(reply.structuredContent).toEqual({ handled: true });
+      expect(await state()).toEqual(before);
+    }
+
+    const before = await state();
+    const deniedCli = await cli({ id: "pending", operation: "inspect" });
+    expect(deniedCli.code).toBe(1);
+    expect(deniedCli.stderr).toContain("EMBED_UNAVAILABLE");
+    const deniedMcp = await mcp.callTool({ name: "embed_browser", arguments: { id: "pending", operation: "pointer", input: { phase: "down", x: 20, y: 20 } } });
+    expect(deniedMcp.isError).toBe(true);
+    expect(JSON.stringify(deniedMcp.content)).toContain("EMBED_UNAVAILABLE");
+    expect(await state()).toEqual(before);
+    await engine.call("set_active_embed", { id: "ready" });
+    const authorized = engine.call("embed_browser", { id: "ready", operation: "inspect" });
+    const next = await host.request();
+    expect(next).toMatchObject({ method: "inspect", params: { id: "ready" } });
+    await respond(next, { inspected: true });
+    await expect(authorized).resolves.toEqual({ inspected: true });
+  });
 
   test("authorization and revisions are checked while pending browser IO leaves document commands and completion unblocked", async () => {
     await engine.call("set_active_embed", { id: "ready" });

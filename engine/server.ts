@@ -10,7 +10,6 @@ import { sharedLocaleStore, type LocaleStore } from "./locale";
 import { sharedPreferencesStore, type PreferencesStore } from "./preferences";
 import { claimDocument } from "./ownership";
 import { BrowserHostBroker, type BrowserHostRequest } from "./browser-host";
-import { resolveEmbed } from "./embeds";
 import { EngineError, defaultDocumentPath, defaultSocketPath, parseParams, parseRequest, type Request, type Response } from "./protocol";
 
 const MAX_REQUEST_BYTES = 64 * 1024 * 1024;
@@ -151,7 +150,7 @@ export async function startServer(options: { socket?: string; file?: string; aut
           if (parsed.method === "embed_browser" || parsed.method === "ui.browser_result") {
             // Validate against the ordered scene, then wait for browser IO outside
             // the document queue so the native host can acknowledge the request.
-            queue = queue.then(() => {
+            queue = queue.then(async () => {
               try {
                 if (parsed.method === "ui.browser_result") {
                   const reply = parseParams("ui.browser_result", parsed.params);
@@ -163,8 +162,7 @@ export async function startServer(options: { socket?: string; file?: string; aut
                 }
                 const request = parseParams("embed_browser",parsed.params);
                 if (request.expectedRevision !== undefined && request.expectedRevision !== store.revision) throw new EngineError("REVISION_CONFLICT",`Expected revision ${request.expectedRevision}, current revision is ${store.revision}`);
-                const element = store.document.elements.find(element=>element.id===request.id && !element.isDeleted);
-                if (!element || element.locked || resolveEmbed(element,store.ui.theme).status !== "ready") throw new EngineError("EMBED_UNAVAILABLE","The embedded content is unavailable or locked.");
+                if (!await store.getInteractiveEmbed(request.id)) throw new EngineError("EMBED_UNAVAILABLE","The embedded content is unavailable or locked.");
                 if (store.ui.activeEmbedId !== request.id) throw new EngineError("EMBED_NOT_ACTIVE","Activate this embed with set_active_embed before sending browser input.");
                 const {expectedRevision: _expectedRevision, ...browserRequest} = request;
                 void browser.request(browserRequest,assetRequest.signal).then(result=>send(socket,{id:parsed.id,result})).catch(error=>send(socket,{id:parsed.id,error:{code:error instanceof EngineError?error.code:"BROWSER_FAILED",message:error instanceof Error?error.message:String(error)}})).finally(()=>{queued--;});

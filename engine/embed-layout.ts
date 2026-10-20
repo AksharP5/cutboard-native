@@ -1,6 +1,7 @@
 import { DEFAULT_REDUCED_GLOBAL_ALPHA, arrayToMap, sceneCoordsToViewportCoords } from "@excalidraw/common";
 import { clamp } from "@excalidraw/math";
 import { resolveEmbed } from "./embeds";
+import type { PreparedGenerationDisplay } from "./embed-generation";
 import {
   getCornerRadius, getNonDeletedElements, getRenderElementWithPositionOverride,
   isElementInViewport, isIframeLikeElement, resolveElementRenderState,
@@ -11,14 +12,17 @@ import {
 export function layoutEmbeds(
   elements: readonly ExcalidrawElement[],
   appState: AppState,
-  options: { elementsPendingErasure?: ReadonlySet<string> } = {},
+  options: { elementsPendingErasure?: ReadonlySet<string>; preparedGenerations?: ReadonlyMap<string, PreparedGenerationDisplay> } = {},
 ) {
   const live = getNonDeletedElements(elements), map = arrayToMap(live);
   const renderConfig = { elementsPendingErasure: new Set(options.elementsPendingErasure), pendingFlowchartNodes: null };
   const reduction = appState.openDialog?.name === "elementLinkSelector" ? DEFAULT_REDUCED_GLOBAL_ALPHA : 1;
   return live.filter(isIframeLikeElement).flatMap(element => {
-    const resolution = resolveEmbed(element, appState.theme);
-    if (resolution.status !== "ready") return [];
+    const generation = options.preparedGenerations?.get(element.id);
+    const resolved = generation?.resolution ?? resolveEmbed(element, appState.theme);
+    if (resolved.status !== "ready") return [];
+    const resolution = { ...resolved, content: { ...resolved.content }, attributes: { ...resolved.attributes },
+      intrinsicSize: { ...resolved.intrinsicSize }, sandbox: { ...resolved.sandbox } };
     const renderState = resolveElementRenderState(element, map, renderConfig);
     const position = sceneCoordsToViewportCoords({ sceneX: element.x, sceneY: element.y }, appState);
     return [{
@@ -35,6 +39,10 @@ export function layoutEmbeds(
       opacity: renderState.opacity * reduction,
       viewportScale: clamp(resolution.content.type === "video" ? appState.zoom.value : 1, 0.75, 4),
       locked: element.locked,
+      interactive: generation?.interactive ?? true,
+      pendingOverlay: generation?.pendingOverlay ?? false,
+      pendingText: generation?.pendingText ?? null,
+      pendingMarkup: generation?.pendingMarkup ?? null,
       resolution,
     }];
   });

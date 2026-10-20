@@ -115,17 +115,17 @@ test("stale activation acknowledgements do not finalize a new canvas gesture or 
   expect(store.document.elements[0]!.x).toBe(25);
 });
 
-test("pending, failed, unapproved, deleted and locked content cannot activate while complete generated HTML can", async () => {
+test("pending, unapproved, deleted and locked content cannot activate while complete generated HTML can", async () => {
   for (const element of [
     embed("unapproved", { link: "https://unapproved.example/page" }), embed("locked", { locked: true }), embed("deleted", { isDeleted: true }),
     { ...embed("pending"), type: "iframe", customData: { generationData: { status: "pending" } } },
-    { ...embed("failed"), type: "iframe", customData: { generationData: { status: "error", message: "failed" } } },
   ]) {
     const store = makeStore([element]), before = semanticDocumentHash(store.document);
     await expect(store.execute("set_active_embed", { id: element.id })).rejects.toMatchObject({ code: "EMBED_UNAVAILABLE" });
     if (!("locked" in element && element.locked) && !("isDeleted" in element && element.isDeleted)) await pointer(store, "down", 170, 120, { clickCount: 2 });
     expect(semanticDocumentHash(store.document)).toBe(before); expect(store.dirty).toBe(false);
-    expect((await store.execute("get_embeds") as { embeds: { locked: boolean }[] }).embeds.every(plan => plan.locked)).toBe(true);
+    const plans = (await store.execute("get_embeds") as { embeds: { locked: boolean; interactive: boolean; pendingOverlay: boolean }[] }).embeds;
+    expect(plans.every(plan => plan.locked || !plan.interactive && plan.pendingOverlay)).toBe(true);
   }
   const generated = makeStore([{ ...embed("html"), type: "iframe", customData: { generationData: { status: "done", html: "<input aria-label='Name'>" } } }]);
   await generated.execute("set_active_embed", { id: "html" });

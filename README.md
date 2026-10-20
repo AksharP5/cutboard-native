@@ -74,6 +74,8 @@ MCP tool schemas come from the running engine's command manifest. CLI and MCP ca
 
 Approved provider links and saved generated HTML use upstream iframe permissions, canvas geometry, rounding and video scaling. Activate content with a center click or double-click. Clicking outside returns input to the canvas. Navigation, form input and playback stay outside drawing history. Moving content offscreen retains its page.
 
+Saved generation states display upstream's pending and error pages. Pending content shows the source progress indicator and blocks interaction. The local generation provider workflow and agent streaming commands are still being built.
+
 Open the drawing's native window before controlling its browser through CLI or MCP:
 
 ```sh
