@@ -11,6 +11,7 @@ type Mounted = {
   pending: HTMLDivElement;
   pendingMarkup: string | null;
   interactive: boolean;
+  locked: boolean;
   stream: Plan["resolution"]["generationStream"];
   streamSequence: number;
   loaded: boolean;
@@ -38,7 +39,7 @@ function mount(plan: Plan): Mounted {
   content.append(iframe); outer.append(content); inner.append(outer,pending); container.append(inner);
   document.body.append(container);
   const view: Mounted = { container, inner, outer, content, iframe, source: "", pending, pendingMarkup: null,
-    interactive: plan.interactive !== false, stream: undefined, streamSequence: 0, loaded: false };
+    interactive: plan.interactive !== false, locked: plan.locked, stream: undefined, streamSequence: 0, loaded: false };
   iframe.addEventListener("load", () => { view.loaded = true; view.streamSequence = 0; streamInto(view); });
   return view;
 }
@@ -62,6 +63,7 @@ function update(plans: Plan[], nextActiveId: string | null) {
     if (!view) { view = mount(plan); mounted.set(plan.id, view); }
     const { container, inner, outer, content, iframe, pending } = view;
     view.interactive = plan.interactive !== false;
+    view.locked = plan.locked;
     if (view.pendingMarkup !== plan.pendingMarkup) {
       // This markup is rendered from the pinned source status component, never document HTML.
       pending.innerHTML = plan.pendingMarkup ?? "";
@@ -136,6 +138,25 @@ function hit(x: number, y: number) {
   return element instanceof HTMLIFrameElement ? element.closest<HTMLDivElement>(".embed")?.dataset.id ?? null : null;
 }
 
+function fullscreenId() {
+  for (const [id, view] of mounted) if (view.iframe === document.fullscreenElement) return id;
+  return null;
+}
+
+async function fullscreen(id: string, enabled: boolean) {
+  if (enabled) {
+    const view = mounted.get(id);
+    if (!view || !view.interactive || view.locked || activeId !== id) {
+      throw new DOMException("Fullscreen requires the active, interactive, unlocked iframe", "InvalidStateError");
+    }
+    if (document.fullscreenElement !== view.iframe) await view.iframe.requestFullscreen();
+  } else if (document.fullscreenElement) {
+    if (fullscreenId() !== id) throw new DOMException("Another iframe is fullscreen", "InvalidStateError");
+    await document.exitFullscreen();
+  }
+  return { fullscreenId: fullscreenId() };
+}
+
 addEventListener("message", event => {
   if (event.origin !== "https://player.vimeo.com" && event.origin !== "https://www.youtube.com") return;
   let data: unknown;
@@ -153,7 +174,7 @@ addEventListener("message", event => {
 
 declare global {
   interface Window {
-    cutboardEmbeds: { update: typeof update; activate: typeof activate; hit: typeof hit };
+    cutboardEmbeds: { update: typeof update; activate: typeof activate; hit: typeof hit; fullscreen: typeof fullscreen; fullscreenId: typeof fullscreenId };
   }
 }
-window.cutboardEmbeds = { update, activate, hit };
+window.cutboardEmbeds = { update, activate, hit, fullscreen, fullscreenId };

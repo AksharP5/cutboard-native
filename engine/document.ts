@@ -1135,7 +1135,7 @@ export class DocumentStore {
       const action = parseParams("run_action", input);
       return this.formatText([parseTextFormattingAction(action.name, action.data)]);
     }
-    const preserveInteraction = ["get_generations", "generation_partial", "generation_finish", "generation_cancel", "generation_claim", "get_embeds", "set_active_embed", "preview_font", "ping", "commands", "get_actions", "get_context_menu", "select_link_target", "set_link_url", "confirm_element_link", "cancel_element_link", "get_tools", "get_locales", "set_language", "inspect_file", "follow_link", "get_color_palette", "sample_color", "get_stats", "search", "set_interface", "subscribe", "get_state", "get_scene", "get_selection", "library_get", "library_add", "library_remove", "library_import", "asset_search", "asset_list", "asset_cancel", "export_file", "library_export", "chart_preview", "chart_close", "ui.key", "ui.pointer", "ui.animate", "set_viewport", "ui.scroll", "begin_text_edit", "update_text", "finish_text_edit", "cancel_gesture", "finalize", "discard_changes"].includes(method);
+    const preserveInteraction = ["get_generations", "generation_partial", "generation_finish", "generation_cancel", "generation_claim", "get_embeds", "set_active_embed", "ui.embed_fullscreen", "preview_font", "ping", "commands", "get_actions", "get_context_menu", "select_link_target", "set_link_url", "confirm_element_link", "cancel_element_link", "get_tools", "get_locales", "set_language", "inspect_file", "follow_link", "get_color_palette", "sample_color", "get_stats", "search", "set_interface", "subscribe", "get_state", "get_scene", "get_selection", "library_get", "library_add", "library_remove", "library_import", "asset_search", "asset_list", "asset_cancel", "export_file", "library_export", "chart_preview", "chart_close", "ui.key", "ui.pointer", "ui.animate", "set_viewport", "ui.scroll", "begin_text_edit", "update_text", "finish_text_edit", "cancel_gesture", "finalize", "discard_changes"].includes(method);
     if (this.textSession && !preserveInteraction && method !== "set_tool") throw new EngineError("BUSY", `Text element ${this.textSession.elementId} is being edited. Finish or cancel that text session before editing the document.`);
     if (this.textSession && this.textSession.owner !== owner && ["preview_font", "ui.key", "ui.pointer", "update_text", "finish_text_edit", "set_tool", "finalize"].includes(method) && !(method === "finish_text_edit" && parseParams("finish_text_edit", input).takeover)) throw new EngineError("BUSY", "This text edit belongs to another connected client. Finish it with takeover:true before starting another edit.");
     if (method === "ui.pointer" && !this.ui.viewMode) {
@@ -1237,6 +1237,14 @@ export class DocumentStore {
         }
       }
       case "get_embeds": return { embeds: await this.embedPlans(), activeEmbedId: this.ui.activeEmbedId, pendingEmbedActivation: clone(this.ui.pendingEmbedActivation), revision: this.revision };
+      case "ui.embed_fullscreen": {
+        const { id } = parseParams("ui.embed_fullscreen", input);
+        if (this.gesture || this.textSession || this.flowchartSession) throw new EngineError("BUSY", "Finish the current canvas edit before activating embedded content.");
+        const previous = JSON.stringify([this.ui.activeEmbedId, this.ui.pendingEmbedActivation, this.ui.selectedIds]);
+        await this.activateEmbed(id);
+        if (previous !== JSON.stringify([this.ui.activeEmbedId, this.ui.pendingEmbedActivation, this.ui.selectedIds])) this.revision++;
+        return { browserFullscreen: { id, enabled: true }, revision: this.revision };
+      }
       case "set_active_embed": {
         const { id, activationToken } = parseParams("set_active_embed", input);
         const pending = this.ui.pendingEmbedActivation;

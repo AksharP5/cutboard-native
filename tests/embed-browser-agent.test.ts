@@ -128,7 +128,7 @@ describe("agent requests to an attached native browser host", () => {
     const tool = tools.tools.find(tool => tool.name === "embed_browser");
     expect(tool).toBeDefined();
     const input = JSON.stringify(tool!.inputSchema.properties?.input);
-    for (const field of ["phase", "clickCount", "deltaX", "deltaY", "key", "text", "ctrl", "meta", "action", "cursor", "offset", "count"]) expect(input).toContain(`"${field}"`);
+    for (const field of ["phase", "clickCount", "deltaX", "deltaY", "key", "text", "ctrl", "meta", "action", "cursor", "offset", "count", "enabled"]) expect(input).toContain(`"${field}"`);
     expect(input).toContain('"additionalProperties":false');
 
     const cliPending = cli({ id: "ready", operation: "pointer", input: { phase: "down", x: 30.5, y: 40, button: "left" } });
@@ -168,6 +168,43 @@ describe("agent requests to an attached native browser host", () => {
     expect(await state()).toEqual(before);
     expect(Bun.hash(JSON.stringify((await state()).document))).toBe(hash);
   }, 15_000);
+
+  test("CLI and MCP fullscreen controls require an active interactive target and preserve drawing history", async () => {
+    await engine.call("set_active_embed", { id: null });
+    const inactive = await state();
+    await expect(engine.call("embed_browser", { id: "ready", operation: "fullscreen", input: { enabled: true } }))
+      .rejects.toMatchObject({ code: "EMBED_NOT_ACTIVE" });
+    await expect(engine.call("embed_browser", { id: "pending", operation: "fullscreen", input: { enabled: true } }))
+      .rejects.toMatchObject({ code: "EMBED_UNAVAILABLE" });
+    expect(await state()).toEqual(inactive);
+
+    await engine.call("set_active_embed", { id: "ready" });
+    await engine.call("select", { ids: ["ready"] });
+    const active = await state();
+    for (const input of [undefined, {}, { enabled: "true" }, { enabled: 1 }, { enabled: null }, { enabled: true, script: "document.body.requestFullscreen()" }]) {
+      await expect(engine.call("embed_browser", { id: "ready", operation: "fullscreen", ...(input === undefined ? {} : { input }) }))
+        .rejects.toMatchObject({ code: "INVALID_PARAMS" });
+    }
+    const entering = cli({ id: "ready", operation: "fullscreen", input: { enabled: true } });
+    const enter = await host.request();
+    expect(enter).toMatchObject({ method: "fullscreen", params: { id: "ready", enabled: true } });
+    expect(enter.params).toEqual({ id: "ready", enabled: true });
+    await respond(enter, { fullscreenId: "ready" });
+    const cliResult = await entering;
+    expect(cliResult).toMatchObject({ code: 0, stderr: "" });
+    expect(JSON.parse(cliResult.stdout)).toEqual({ fullscreenId: "ready" });
+
+    const exiting = mcp.callTool({ name: "embed_browser", arguments: { id: "ready", operation: "fullscreen", input: { enabled: false } } });
+    const exit = await host.request();
+    expect(exit).toMatchObject({ method: "fullscreen", params: { id: "ready", enabled: false } });
+    await respond(exit, { fullscreenId: null });
+    const reply = await exiting;
+    expect(reply.isError).not.toBe(true);
+    expect(reply.structuredContent).toEqual({ fullscreenId: null });
+    expect(await state()).toEqual(active);
+    expect(active.ui).toEqual({ activeEmbedId: "ready", selectedIds: ["ready"] });
+    expect(active).toMatchObject({ dirty: false, canUndo: false });
+  });
 
   test("CLI and MCP authorize source terminal status pages while pending input is denied before dispatch", async () => {
     for (const id of ["error-page", "missing-page"]) {

@@ -88,7 +88,7 @@ cutboard-native --file diagram.excalidraw embed_browser '{"id":"embed-id","opera
 cutboard-native --file diagram.excalidraw embed_browser '{"id":"embed-id","operation":"screenshot"}'
 ```
 
-Input coordinates are canvas viewport CSS pixels. `inspect` returns viewport dimensions and embedded-page bounds. `inspect` and `screenshot` also work on inactive or pending content, so your agent can review a stream without activating it. Input still requires an active, interactive embed. Await each input result before dependent input. Screenshots contain the live browser layer; normal SVG/PNG drawing exports retain upstream's embed placeholders. Disconnects and timeouts never replay browser input.
+Input coordinates are browser viewport CSS pixels. `inspect` returns viewport dimensions, the fullscreen iframe id and embedded-page bounds. `inspect` and `screenshot` also work on inactive or pending content, so your agent can review a stream without activating it. Input still requires an active, interactive embed. Await each input result before dependent input. Screenshots contain the live browser layer; normal SVG/PNG drawing exports retain upstream's embed placeholders. Disconnects and timeouts never replay browser input.
 
 Browser commands continue when the window is on another workspace and painting is suspended. Opening another native window for the same document transfers agent browser control to that window. Other documents keep their own browser host.
 
@@ -96,7 +96,9 @@ After a browser failure, use **Restart browser** in the app, or call `embed_brow
 
 Focus an editable field before using `ime`. It supports `preedit` with `text` and a UTF16 `cursor`, `commit` with `text`, `cancel`, `unmark`, and `delete` with UTF16 `offset` and `count` relative to the cursor. Cancel removes the draft; unmark preserves it. Invalid surrogate boundaries and unsupported cursor-only preedit changes return errors. Native text composition uses GPUI's input handler and the same WebKit context.
 
-This host currently keeps audio muted. Exact IME candidate placement, arbitrary marked selections, physical desktop IME acceptance, browser fullscreen/popups, platform clipboard integration and acceptance against external providers remain open in [the parity ledger](docs/parity.md).
+Use **Enter fullscreen** on a completed generated page, its own fullscreen control, or `embed_browser '{"id":"embed-id","operation":"fullscreen","input":{"enabled":true}}'`. Escape or **Exit fullscreen** restores the canvas and the window’s prior fullscreen state. Pass `enabled:false` to exit through CLI/MCP. Fullscreen uses the actual browser API and leaves drawing content and undo unchanged. Recheck `inspect` after the viewport changes before sending coordinates. On the measured WebKit runtime, exit page fullscreen before using a video’s own fullscreen control; a nested fullscreen request is rejected by WebKit.
+
+This host currently keeps audio muted. Fullscreen video uses a helper-only WebKit workaround that keeps invisible videos decoding; the cost of many offscreen videos remains unmeasured. Exact IME candidate placement, arbitrary marked selections, physical desktop IME acceptance, browser popups, platform clipboard integration and acceptance against external providers remain open in [the parity ledger](docs/parity.md).
 
 ## Generate interactive pages
 

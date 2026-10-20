@@ -348,32 +348,43 @@ pub fn inspector(editor: &Editor, cx: &mut Context<Editor>) -> Div {
             } else if element["customData"]["generationData"]["status"] == "done"
                 && element["customData"]["generationData"]["html"].is_string()
             {
-                body = body.child(
-                    editor
-                        .button(
-                            "generation-copy-source",
-                            editor
-                                .locale
-                                .text("labels.copySource", "Copy source to clipboard"),
-                            false,
-                        )
-                        .debug_selector(|| "generation-copy-source".to_owned())
-                        .on_click(cx.listener(move |editor, _, _, cx| {
-                            let source = editor
-                                .elements()
-                                .find(|element| element["id"] == id)
-                                .filter(|element| {
-                                    element["customData"]["generationData"]["status"] == "done"
-                                })
-                                .and_then(|element| {
-                                    element["customData"]["generationData"]["html"].as_str()
-                                })
-                                .map(str::to_owned);
-                            if let Some(source) = source {
-                                cx.write_to_clipboard(ClipboardItem::new_string(source));
-                            }
-                        })),
-                );
+                let fullscreen_id = id.clone();
+                body = body
+                    .child(
+                        editor
+                            .button(
+                                "generation-copy-source",
+                                editor
+                                    .locale
+                                    .text("labels.copySource", "Copy source to clipboard"),
+                                false,
+                            )
+                            .debug_selector(|| "generation-copy-source".to_owned())
+                            .on_click(cx.listener(move |editor, _, _, cx| {
+                                let source = editor
+                                    .elements()
+                                    .find(|element| element["id"] == id)
+                                    .filter(|element| {
+                                        element["customData"]["generationData"]["status"] == "done"
+                                    })
+                                    .and_then(|element| {
+                                        element["customData"]["generationData"]["html"].as_str()
+                                    })
+                                    .map(str::to_owned);
+                                if let Some(source) = source {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(source));
+                                }
+                            })),
+                    )
+                    .child(
+                        editor
+                            .button("generation-fullscreen", "Enter fullscreen", false)
+                            .debug_selector(|| "generation-fullscreen".to_owned())
+                            .on_click(cx.listener(move |editor, _, window, cx| {
+                                editor.request_browser_fullscreen(fullscreen_id.clone());
+                                editor.focus.focus(window, cx);
+                            })),
+                    );
             }
         }
     }

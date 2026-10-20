@@ -595,6 +595,7 @@ impl Client {
                                     | "ime"
                                     | "inspect"
                                     | "screenshot"
+                                    | "fullscreen"
                                     | "restart"
                             ) || !value["params"].is_object()
                             {
@@ -737,7 +738,11 @@ impl Client {
             context,
             coalescing,
         } = command;
-        if matches!(method.as_str(), "asset_search" | "asset_import") {
+        // A browser completion must reach the engine while its original RPC is waiting.
+        if matches!(
+            method.as_str(),
+            "asset_search" | "asset_import" | "ui.browser_result"
+        ) {
             let socket = self.socket.clone();
             let identity = self.identity.clone();
             let events = self.events.clone();
@@ -1005,6 +1010,18 @@ mod tests {
                                     }
                                     json!({"ids":["imported-image"],"tag":params["tag"]})
                                 },
+                                "embed_browser" => {
+                                    calls.send((method.into(), params.clone())).unwrap();
+                                    while !release.load(Ordering::Acquire) {
+                                        std::thread::sleep(Duration::from_millis(5));
+                                    }
+                                    json!({"fullscreenId":params["id"]})
+                                },
+                                "ui.browser_result" => {
+                                    calls.send((method.into(), params)).unwrap();
+                                    release.store(true, Ordering::Release);
+                                    json!({"completed":true})
+                                },
                                 _ => json!({"handled":true}),
                             };
                             if writeln!(reader.get_mut(), "{}", json!({"id":request["id"],"result":response})).is_err() { break; }
@@ -1039,6 +1056,62 @@ mod tests {
             }
             std::fs::remove_dir_all(&self.directory).unwrap();
         }
+    }
+
+    #[test]
+    fn native_browser_reply_unblocks_its_original_fullscreen_request() {
+        let engine = DelayedAssetEngine::start();
+        let (client, events) = Client::start(engine.socket.clone());
+        let (sender, observed) = mpsc::channel();
+        let relay = std::thread::spawn(move || {
+            while let Ok(event) = events.recv_blocking() {
+                if sender.send(event).is_err() {
+                    break;
+                }
+            }
+        });
+        client.send("set_active_embed", json!({"id":"generated"}));
+        client.send("select", json!({"ids":["generated"]}));
+        client.send(
+            "embed_browser",
+            json!({"id":"generated","operation":"fullscreen","input":{"enabled":true}}),
+        );
+        assert_eq!(
+            engine.calls.recv_timeout(Duration::from_secs(3)).unwrap(),
+            (
+                "embed_browser".into(),
+                json!({"id":"generated","operation":"fullscreen","input":{"enabled":true}})
+            )
+        );
+        let completion = json!({"requestId":"request","hostToken":"private-host-token","result":{"fullscreenId":"generated"}});
+        client.send("ui.browser_result", completion.clone());
+        assert_eq!(
+            engine
+                .calls
+                .recv_timeout(Duration::from_secs(3))
+                .expect("The browser completion must bypass the command awaiting its result"),
+            ("ui.browser_result".into(), completion)
+        );
+        let mut completed = false;
+        let mut fullscreen = false;
+        while !completed || !fullscreen {
+            let event = observed.recv_timeout(Duration::from_secs(3)).unwrap();
+            match event {
+                Event::Result { method, value, .. } if method == "ui.browser_result" => {
+                    assert_eq!(value, json!({"completed":true}));
+                    completed = true;
+                }
+                Event::Result { method, value, .. } if method == "embed_browser" => {
+                    assert_eq!(value, json!({"fullscreenId":"generated"}));
+                    fullscreen = true;
+                }
+                Event::CommandError { method, error, .. } => panic!("{method}: {error}"),
+                _ => {}
+            }
+        }
+        client.close();
+        relay.join().unwrap();
+        assert!(engine.calls.try_recv().is_err());
     }
 
     #[test]

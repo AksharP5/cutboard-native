@@ -164,14 +164,6 @@ impl Editor {
     pub fn auxiliary_panels(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
         let mut panels = div();
         let p = self.palette();
-        if self
-            .snapshot
-            .as_ref()
-            .is_some_and(|s| s.ui["fullscreen"].is_boolean())
-            && self.interface("fullscreen") != window.is_fullscreen()
-        {
-            window.toggle_fullscreen();
-        }
         if self.interface("searchOpen") {
             let input = self
                 .search_input

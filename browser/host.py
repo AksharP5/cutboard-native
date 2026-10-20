@@ -129,6 +129,9 @@ def main():
     # A parentless Wayland popup becomes a managed toplevel. An X11 popup is an
     # unmanaged internal rendering window, without changing GPUI's backend.
     os.environ["GDK_BACKEND"] = "x11"
+    # WebKit classifies direct VIDEO fullscreen as invisible in our paint-only
+    # popup. Keep muted playback advancing while GPUI presents its browser frame.
+    os.environ["WEBKIT_GST_ALLOW_PLAYBACK_OF_INVISIBLE_VIDEOS"] = "1"
     # WebKit's website storage is ephemeral. Keep plugin/cache/temp files private too.
     with tempfile.TemporaryDirectory(prefix="cutboard-browser-") as scratch:
         os.chmod(scratch, 0o700)
@@ -278,6 +281,9 @@ def main():
                 self.viewport = None
                 self.zoom = 1.0
                 self.serial = 0
+                self.load_serial = 0
+                self.fullscreen_serial = 0
+                self.fullscreen_id = None
                 self.committed = False
                 self.snapshot_pending = False
                 self.dirty = False
@@ -321,6 +327,8 @@ def main():
                 self.view.connect("load-changed", self.load_changed)
                 self.view.connect("load-failed", self.load_failed)
                 self.view.connect("web-process-terminated", self.process_terminated)
+                self.view.connect("enter-fullscreen", self.enter_fullscreen)
+                self.view.connect("leave-fullscreen", self.leave_fullscreen)
                 self.seat = Gdk.Display.get_default().get_default_seat()
                 self.pointer_device = self.seat.get_pointer()
                 self.keyboard_device = self.seat.get_keyboard()
@@ -342,6 +350,72 @@ def main():
                 else:
                     payload["event"] = "error"
                 output(payload)
+
+            def fullscreen_changed(self, value):
+                if value != self.fullscreen_id:
+                    self.fullscreen_id = value
+                    output({"event": "fullscreen", "id": value})
+
+            def reconcile_fullscreen(self, entered):
+                if self.closed:
+                    return
+                self.fullscreen_serial += 1
+                identity = (self.load_serial, self.fullscreen_serial)
+                # The native signal precedes document.fullscreenElement changing.
+                # Observe that root DOM transition, including opaque child frames.
+                body = """
+const read = () => window.cutboardEmbeds?.fullscreenId?.() ?? null;
+const entered = %s;
+if (!!document.fullscreenElement === entered) return read();
+return await new Promise(resolve => {
+  const finish = () => {
+    clearTimeout(timeout); document.removeEventListener('fullscreenchange', changed);
+    resolve(read());
+  };
+  const changed = () => { if (!!document.fullscreenElement === entered) finish(); };
+  const timeout = setTimeout(finish, 2000);
+  document.addEventListener('fullscreenchange', changed);
+});
+""" % ("true" if entered else "false")
+
+                def reconciled(view, result, _data):
+                    try:
+                        value = view.call_async_javascript_function_finish(result)
+                        if self.closed or identity != (self.load_serial, self.fullscreen_serial):
+                            return
+                        encoded = value.to_json(0)
+                        current = json.loads(encoded) if encoded is not None else None
+                        if current is not None and not isinstance(current, str):
+                            raise RequestError("INVALID_RESULT", "Fullscreen identity must be a string or null")
+                        self.fullscreen_changed(current)
+                    except (GLib.Error, RequestError, ValueError) as error:
+                        if not self.closed and identity == (self.load_serial, self.fullscreen_serial):
+                            self.error("FULLSCREEN_FAILED", str(error))
+
+                self.view.call_async_javascript_function(body, -1, None, None, None, None, reconciled, None)
+
+            def enter_fullscreen(self, _view):
+                self.reconcile_fullscreen(True)
+                return True
+
+            def leave_fullscreen(self, _view):
+                self.reconcile_fullscreen(False)
+                return True
+
+            def fullscreen_completed(self, view, result, request):
+                if self.closed:
+                    return
+                request_id, load_serial = request
+                try:
+                    value = view.call_async_javascript_function_finish(result)
+                    if load_serial != self.load_serial:
+                        raise RequestError("STALE_VIEW", "The browser page changed during fullscreen")
+                    state = json.loads(value.to_json(0))
+                    self.fullscreen_changed(state["fullscreenId"])
+                    output({"id": request_id, "result": state})
+                except (GLib.Error, RequestError, ValueError) as error:
+                    self.error(error.code if isinstance(error, RequestError) else "FULLSCREEN_FAILED", str(error), request_id)
+                self.complete()
 
             def ime_changed(self):
                 self.ime_dirty = True
@@ -434,10 +508,15 @@ def main():
                 pending = self.pending_load
                 matches_pending = pending is not None and self.view.get_uri() == pending.uri
                 self.trace_load(event.value_nick, matches_pending)
-                if event == WebKit2.LoadEvent.COMMITTED:
+                if event == WebKit2.LoadEvent.STARTED:
+                    self.load_serial += 1
+                    self.fullscreen_serial += 1
+                elif event == WebKit2.LoadEvent.COMMITTED:
                     self.committed = pending is None or matches_pending
                     if matches_pending:
                         pending.committed = True
+                    if self.fullscreen_id is not None:
+                        self.reconcile_fullscreen(False)
                     self.dirty = True
                     self.capture()
                 elif event == WebKit2.LoadEvent.FINISHED and matches_pending and pending.committed:
@@ -669,6 +748,8 @@ def main():
                         fields(params, {"html", "width", "height", "dpr", "generation"})
                         markup, viewport = string(params, "html"), Viewport.parse(params)
                         self.apply_viewport(viewport)
+                        self.load_serial += 1
+                        self.fullscreen_serial += 1
                         # Fragment-only changes can stay in the previous document on
                         # older WebKit. Distinct root-level paths keep origin and
                         # relative-resource resolution while forcing a new load.
@@ -691,6 +772,19 @@ def main():
                         if not self.committed:
                             raise RequestError("NOT_READY", "The page has not committed yet")
                         self.view.evaluate_javascript(script, -1, None, None, None, self.evaluated, request_id)
+                        deferred = True
+                        return
+                    elif method == "fullscreen":
+                        fields(params, {"id", "enabled"})
+                        target = string(params, "id")
+                        if "enabled" not in params:
+                            raise RequestError("INVALID_PARAMS", "enabled must be a boolean")
+                        enabled = boolean(params, "enabled")
+                        if not self.committed:
+                            raise RequestError("NOT_READY", "The page has not committed yet")
+                        body = "return await window.cutboardEmbeds.fullscreen(%s,%s)" % (json.dumps(target), "true" if enabled else "false")
+                        self.view.call_async_javascript_function(body, -1, None, None, None, None,
+                                                                 self.fullscreen_completed, (request_id, self.load_serial))
                         deferred = True
                         return
                     elif method == "screenshot":

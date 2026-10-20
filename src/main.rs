@@ -1,6 +1,7 @@
 mod action_form;
 mod asset_panel;
 mod assets;
+mod browser_fullscreen;
 mod browser_input;
 mod chart_panel;
 mod color_picker;
@@ -230,6 +231,9 @@ struct Editor {
     browser_restart: Option<BrowserRestart>,
     browser_text: browser_input::State,
     browser_failed: bool,
+    browser_fullscreen: Option<String>,
+    browser_window_state: browser_fullscreen::WindowState,
+    browser_fullscreen_request: Option<browser_fullscreen::Request>,
     embed_activation_token: Option<String>,
     browser_requests: std::collections::HashMap<u64, (String, String)>,
     browser_wheels: std::collections::HashMap<u64, ScrollWheelEvent>,
@@ -345,6 +349,7 @@ impl Editor {
                                 if entering_view_mode {editor.close_mutating_controls();}
                             }
                             ipc::Event::Error(error) => {
+                                editor.browser_fullscreen_request = None;
                                 editor.pending_viewport.set(None);
                                 editor.viewport.invalidate();
                                 editor.invalidate_text_requests();
@@ -360,6 +365,7 @@ impl Editor {
                                 editor.text_recovery_error("connection", None, cx);
                             }
                             ipc::Event::CommandError {method,context,error}=> {
+                                if method=="ui.embed_fullscreen" { editor.browser_fullscreen_request=None; }
                                 if ["save","discard_changes","get_state"].contains(&method.as_str()) {editor.after_save=None;editor.pending_check=None;editor.resume_after_save=false;}
                                 if ["ui.pointer","ui.key"].contains(&method.as_str()) && (context==Some(editor.text_request) || context.is_none() && !editor.pending_text) {editor.invalidate_text_requests();editor.drawing=false;editor.latest_moves=false;}
                                 if method=="set_viewport" && context==editor.pending_viewport.get() {
@@ -381,6 +387,7 @@ impl Editor {
                                 value,
                                 context,
                             } => {
+                                if value["browserFullscreen"].is_object() { editor.browser_fullscreen_result(&value, context); }
                                 if value["browserPointer"].is_object() {
                                     editor.send_browser("pointer", value["browserPointer"].clone());
                                 }
@@ -581,6 +588,7 @@ impl Editor {
                             }
                         }
                         editor.sync_browser(window, cx);
+                        editor.sync_browser_fullscreen(window);
                         cx.notify();
                     })
                     .is_err()
@@ -664,6 +672,9 @@ impl Editor {
             browser_restart: None,
             browser_text: Default::default(),
             browser_failed: false,
+            browser_fullscreen: None,
+            browser_window_state: Default::default(),
+            browser_fullscreen_request: None,
             embed_activation_token: None,
             browser_requests: Default::default(),
             browser_wheels: Default::default(),
@@ -734,6 +745,13 @@ impl Editor {
                     .send("ime_subscribe", json!({"enabled":true}))
                     .map(|_| ())
             }
+            embeds::Event::Fullscreen(id) => {
+                self.browser_fullscreen = id;
+                if self.browser_fullscreen.is_some() {
+                    self.focus.focus(window, cx);
+                }
+                Ok(())
+            }
             embeds::Event::Ime(metadata) => self.browser_text.receive(metadata),
             embeds::Event::Frame(frame) => browser.receive_frame(frame),
             embeds::Event::Result { id, result } => {
@@ -788,6 +806,7 @@ impl Editor {
             self.error = Some(format!("Embedded browser failed: {error:#}"));
         }
         self.sync_browser(window, cx);
+        self.sync_browser_fullscreen(window);
         cx.notify();
         true
     }
@@ -858,6 +877,7 @@ impl Editor {
                 self.error = Some(format!("Embedded browser failed: {error:#}"));
             }
         }
+        self.dispatch_fullscreen_request();
         if let Some(restart) = &mut self.browser_restart
             && restart.barrier.is_none()
             && let Some(browser) = &self.browser
@@ -950,6 +970,8 @@ impl Editor {
 
     fn discard_browser(&mut self, reason: &str) {
         self.browser_epoch = self.browser_epoch.wrapping_add(1);
+        self.browser_fullscreen = None;
+        self.browser_fullscreen_request = None;
         self.browser_text.sync(None);
         if let Some(mut browser) = self.browser.take() {
             self.browser_retired.append(&mut browser.retired);
@@ -1082,12 +1104,15 @@ impl Editor {
             {
                 anyhow::bail!("The active embed changed before browser input was dispatched");
             }
+            if method == "fullscreen" {
+                return browser.client.send(&method, params);
+            }
             params
                 .as_object_mut()
                 .ok_or_else(|| anyhow::anyhow!("Invalid browser input"))?
                 .remove("id");
             if method == "inspect" {
-                return browser.client.send("evaluate",json!({"script":"({viewport:{width:innerWidth,height:innerHeight,dpr:devicePixelRatio},frames:[...document.querySelectorAll('.embed')].map(container=>{const iframe=container.querySelector('iframe');const rect=iframe.getBoundingClientRect();return {id:container.dataset.id,visible:container.style.display!=='none',url:iframe.getAttribute('src'),title:iframe.title,bounds:{x:rect.x,y:rect.y,width:rect.width,height:rect.height}}})})"}));
+                return browser.client.send("evaluate",json!({"script":"({viewport:{width:innerWidth,height:innerHeight,dpr:devicePixelRatio},fullscreenId:window.cutboardEmbeds.fullscreenId(),frames:[...document.querySelectorAll('.embed')].map(container=>{const iframe=container.querySelector('iframe');const rect=iframe.getBoundingClientRect();return {id:container.dataset.id,visible:container.style.display!=='none',url:iframe.getAttribute('src'),title:iframe.title,bounds:{x:rect.x,y:rect.y,width:rect.width,height:rect.height}}})})"}));
             }
             browser.client.send(&method, params)
         })();
@@ -2155,6 +2180,10 @@ impl Editor {
 impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_browser(window, cx);
+        self.sync_browser_fullscreen(window);
+        if self.browser_fullscreen.is_some() {
+            return self.fullscreen_browser_view(window, cx);
+        }
         self.viewport.begin_frame();
         let chart_dialog = self
             .snapshot
@@ -2273,22 +2302,7 @@ impl Render for Editor {
         };
         let glyph_layer = rotated_input.as_ref().and(self.editing_text_layer.clone());
         let text_feedback_layer = self.text_feedback_layer.clone();
-        let browser_image = self
-            .browser
-            .as_ref()
-            .and_then(|browser| browser.image.clone());
-        let browser_ack = self.browser.as_ref().and_then(|browser| {
-            let sequence = browser
-                .pending_ack
-                .load(std::sync::atomic::Ordering::Acquire);
-            (sequence > 0).then(|| {
-                (
-                    browser.client.clone(),
-                    browser.pending_ack.clone(),
-                    sequence,
-                )
-            })
-        });
+        let browser_presentation = self.browser.as_ref().map(embeds::Browser::presentation);
         let browser_input = (self.browser_focused(window) && self.browser_text.enabled())
             .then(|| (self.focus.clone(), cx.entity()));
         let zoom = self.zoom as f32;
@@ -2365,8 +2379,8 @@ impl Render for Editor {
                     for painted in &layers {
                         painted.paint(bounds, zoom, canvas_scroll, snap_origins, window)?;
                     }
-                    if let Some(image) = &browser_image {
-                        embeds::paint(image, bounds, window)?;
+                    if let Some(presentation) = &browser_presentation {
+                        presentation.paint(bounds, window)?;
                     }
                     feedback::paint(
                         &feedback_ui,
@@ -2391,22 +2405,9 @@ impl Render for Editor {
                     }
                     Ok(())
                 })();
-                let ack_result = if let Some((client, pending, sequence)) = &browser_ack
-                    && pending.load(std::sync::atomic::Ordering::Acquire) == *sequence
-                {
-                    client
-                        .send("frame_ack", json!({"sequence":sequence}))
-                        .map(|_| {
-                            let _ = pending.compare_exchange(
-                                *sequence,
-                                0,
-                                std::sync::atomic::Ordering::AcqRel,
-                                std::sync::atomic::Ordering::Acquire,
-                            );
-                        })
-                } else {
-                    Ok(())
-                };
+                let ack_result = browser_presentation
+                    .as_ref()
+                    .map_or(Ok(()), embeds::Presentation::acknowledge);
                 let result = result.and(ack_result);
                 if let Err(error) = result {
                     let weak = weak.clone();
@@ -2443,29 +2444,8 @@ impl Render for Editor {
             .track_focus(&self.focus)
             .key_context("Canvas")
             .on_key_down(cx.listener(Self::key))
-            .on_key_up(cx.listener(|e, event: &gpui::KeyUpEvent, window, cx| {
-                if e.browser_focused(window) {
-                    let stroke = &event.keystroke;
-                    e.send_browser("key", json!({"phase":"up","key":stroke.key_char.as_deref().unwrap_or(&stroke.key),"shift":stroke.modifiers.shift,"ctrl":stroke.modifiers.control,"alt":stroke.modifiers.alt,"meta":stroke.modifiers.platform}));
-                    cx.stop_propagation();
-                    return;
-                }
-                if event.keystroke.key == "space" {
-                    e.space = false;
-                }
-                if ["control", "ctrl", "alt"].contains(&event.keystroke.key.as_str()) {
-                    e.release_modifiers(event.keystroke.modifiers);
-                }
-            }))
-            .on_modifiers_changed(cx.listener(|e, event: &gpui::ModifiersChangedEvent, window, _| {
-                if e.browser_focused(window) {
-                    for (key, released) in [("Control",!event.modifiers.control),("Alt",!event.modifiers.alt),("Shift",!event.modifiers.shift),("Meta",!event.modifiers.platform)] {
-                        if released {e.send_browser("key",json!({"phase":"up","key":key,"shift":event.modifiers.shift,"ctrl":event.modifiers.control,"alt":event.modifiers.alt,"meta":event.modifiers.platform}));}
-                    }
-                    return;
-                }
-                e.release_modifiers(event.modifiers);
-            }))
+            .on_key_up(cx.listener(Self::key_up))
+            .on_modifiers_changed(cx.listener(Self::modifiers_changed))
             .child(
                 div()
                     .absolute()

@@ -66,6 +66,7 @@ impl Frame {
 
 pub enum Event {
     Ready,
+    Fullscreen(Option<String>),
     Ime(crate::browser_input::Metadata),
     Frame(Frame),
     Result {
@@ -73,6 +74,36 @@ pub enum Event {
         result: std::result::Result<Value, Value>,
     },
     Error(String),
+}
+
+pub struct Presentation {
+    image: Option<Arc<RenderImage>>,
+    client: Client,
+    pending: Arc<AtomicU64>,
+    sequence: u64,
+}
+
+impl Presentation {
+    pub fn paint(&self, bounds: Bounds<Pixels>, window: &mut Window) -> Result<()> {
+        if let Some(image) = &self.image {
+            paint(image, bounds, window)?;
+        }
+        Ok(())
+    }
+
+    pub fn acknowledge(&self) -> Result<()> {
+        if self.sequence > 0 && self.pending.load(Ordering::Acquire) == self.sequence {
+            self.client
+                .send("frame_ack", json!({"sequence":self.sequence}))?;
+            let _ = self.pending.compare_exchange(
+                self.sequence,
+                0,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
@@ -126,6 +157,14 @@ pub struct Browser {
 }
 
 impl Browser {
+    pub fn presentation(&self) -> Presentation {
+        Presentation {
+            image: self.image.clone(),
+            client: self.client.clone(),
+            pending: self.pending_ack.clone(),
+            sequence: self.pending_ack.load(Ordering::Acquire),
+        }
+    }
     #[cfg(test)]
     pub fn process_id(&self) -> u32 {
         self.process.lock().unwrap().id()
@@ -364,6 +403,12 @@ fn receive(
         }
         let event = match message["event"].as_str() {
             Some("ready") => Event::Ready,
+            Some("fullscreen") => Event::Fullscreen(serde_json::from_value(
+                message
+                    .get("id")
+                    .context("Browser fullscreen event has no id")?
+                    .clone(),
+            )?),
             Some("ime") => Event::Ime(serde_json::from_value(message)?),
             Some("error") => Event::Error(format!(
                 "{}: {}",

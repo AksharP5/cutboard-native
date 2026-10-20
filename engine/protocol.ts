@@ -38,6 +38,7 @@ export const browserInputSchemas = {
   ]),
   inspect: z.object({}).strict(),
   screenshot: z.object({}).strict(),
+  fullscreen: z.object({ enabled: z.boolean() }).strict(),
   restart: z.object({}).strict(),
 } as const;
 export const browserOperationSchema = z.object(browserInputSchemas).keyof();
@@ -69,6 +70,7 @@ export const commandSchemas = {
   generation_cancel: command({ jobId: z.string().min(1) }),
   generation_claim: command({ jobId: z.string().min(1) }),
   set_active_embed: command({ id: z.string().min(1).nullable(), activationToken: z.string().min(1).optional() }),
+  "ui.embed_fullscreen": command({ id: z.string().min(1) }),
   embed_browser: command({ id: z.string().min(1), operation: browserOperationSchema, input: browserInput.optional() }),
   get_locales: empty,
   set_language: command({ code: z.string().min(1).max(64) }),
@@ -187,7 +189,7 @@ const descriptions: Record<string, string> = {
   generation_cancel: "Interrupt a pending job owned by this persistent connection and persist its source interrupted state. Later partials or completion for this job are rejected. Disconnect has the same cancellation behavior unless another connection has claimed the job.",
   generation_claim: "Explicitly transfer a pending job to this persistent RPC or MCP connection. The former owner can no longer stream, finish or cancel it, and its disconnect cannot cancel the claimed job. Keep this connection open until generation_finish or generation_cancel.",
   set_active_embed: "Activate ready, approved, unlocked embedded content by id, or pass null to return keyboard input to the canvas. Omit activationToken for explicit immediate activation. Native hosts acknowledge a pending quick click with its token after readyAt; stale tokens are ignored. This does not change saved content or drawing history.",
-  embed_browser: "Send pointer, key, scroll or IME input to the active interactive embedded page, inspect displayed content, capture a screenshot, or explicitly restart the document's browser helper. IME preedit cursors and delete offsets/counts use UTF16 units. Requires an attached native browser host and an eligible unlocked embed id. Inspect and screenshot also allow inactive or pending generation displays without activating them. Restart also allows these displays; its input must be empty, and it discards all embedded pages' ephemeral state without replaying input. Returns the actual browser operation result; does not add drawing history.",
+  embed_browser: "Send pointer, key, scroll or IME input to the active interactive embedded page, enter or exit fullscreen with input:{enabled:boolean}, inspect displayed content, capture a screenshot, or explicitly restart the document's browser helper. IME preedit cursors and delete offsets/counts use UTF16 units. Requires an attached native browser host and an eligible unlocked embed id. Fullscreen also requires an active interactive target and returns {fullscreenId:string|null}. Inspect and screenshot allow inactive or pending generation displays without activating them. Restart also allows these displays; its input must be empty, and it discards all embedded pages' ephemeral state without replaying input. Returns the actual browser operation result; does not add drawing history.",
   get_state: "Read the complete document, UI state, rendered layers, revision, and save status. Pass sinceRevision to avoid unchanged snapshots.",
   get_scene: "Read Excalidraw elements, files, and app state. Optional element ids or type filter.",
   create_elements: "Create upstream Excalidraw element skeletons. Supports labels and bound arrow endpoints. The entire call is one undo step.",

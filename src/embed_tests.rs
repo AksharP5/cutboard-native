@@ -47,6 +47,18 @@ fn browser_pixel(editor: &Editor, x: f64, y: f64) -> Option<[u8; 4]> {
         .ok()
 }
 
+fn click_embed_control(
+    cx: &mut VisualTestContext,
+    editor: &Entity<Editor>,
+    selector: &'static str,
+) {
+    draw(cx, editor);
+    let bounds = cx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("Missing native embed control: {selector}"));
+    cx.simulate_click(bounds.center(), Modifiers::none());
+}
+
 fn wait_browser(
     cx: &mut VisualTestContext,
     editor: &Entity<Editor>,
@@ -563,10 +575,11 @@ fn native_embed_switch_orders_agent_input_and_recovers_after_helper_exit_without
         e.browser_requests.insert(1,("stale-collision".into(),"old-token".into()));
         let old_frame=serde_json::from_value(json!({"sequence":1,"generation":1,"width":1,"height":1,"stride":4,"byteLength":4})).unwrap();
         let old_ime=serde_json::from_value(json!({"generation":1,"serial":999,"afterRequest":999,"focused":true,"purpose":"free-form","surrounding":{"text":"stale","cursor":5,"selection":5},"preedit":null})).unwrap();
-        for event in [embeds::Event::Ready,embeds::Event::Result{id:1,result:Ok(json!("stale"))},embeds::Event::Frame(old_frame),embeds::Event::Ime(old_ime),embeds::Event::Error("late helper EOF".into())] {
+        for event in [embeds::Event::Ready,embeds::Event::Result{id:1,result:Ok(json!("stale"))},embeds::Event::Frame(old_frame),embeds::Event::Ime(old_ime),embeds::Event::Fullscreen(Some("b".into())),embeds::Event::Fullscreen(None),embeds::Event::Error("late helper EOF".into())] {
             assert!(!e.browser_event(old_epoch,event,window,cx));
             assert_eq!(e.browser_epoch,epoch);
             assert!(e.browser.is_some() && e.browser_restart.is_some());
+            assert!(e.browser_fullscreen.is_none(), "An old helper cannot reenter fullscreen after restart");
             assert!(e.browser_requests.contains_key(&1));
         }
         e.browser_requests.remove(&1);
@@ -802,4 +815,277 @@ fn native_inactive_generation_previews_allow_agent_inspect_and_screenshot_withou
             .all(|element| element["isDeleted"] == true),
         "Preview reads must leave the original insertion as the next undo step"
     );
+}
+
+#[test]
+#[ignore = "requires XWayland/X11, GTK/WebKitGTK and a working GPU or software GPU backend"]
+fn native_embed_fullscreen_routes_real_input_and_restores_presentation_without_drawing_edits() {
+    let service = Service::start();
+    fixture(&service, true);
+    service.call("create_elements", json!({"elements":[{
+        "id":"other-page","type":"iframe","x":950,"y":600,"width":280,"height":200,
+        "customData":{"generationData":{"status":"done","html":"<!doctype html><body style='margin:0;background:#008000'>Other page</body>"}}
+    }]}));
+    service.call("select", json!({"ids":["page"]}));
+    service.call("set_interface", json!({"fullscreen":false}));
+    service.call("save", json!({}));
+    let before = service.call("get_state", json!({}));
+    let saved = service.call("export_file", json!({"format":"excalidraw"}));
+    let platform = gpui_platform::current_platform(true);
+    let mut app = TestAppContext::build_with_renderer(
+        TestDispatcher::new(75),
+        Some("native_embed_fullscreen"),
+        platform.text_system(),
+        Box::new(gpui_platform::current_headless_renderer),
+        assets::Assets,
+    );
+    let _shutdown = QuitOnDrop(app.clone());
+    text_input::register_fonts(app.text_system()).unwrap();
+    app.update(text_input::bind_keys);
+    let (client, events) = service.client();
+    let (editor, cx) = app.add_window_view(|window, cx| service.editor(client, events, window, cx));
+    cx.simulate_scale_factor_change(1.5);
+    cx.simulate_resize(size(px(1440.), px(900.)));
+    wait_browser(
+        cx,
+        &editor,
+        "selected done page's red browser pixels",
+        |e| e.ids() == ["page"] && browser_pixel(e, 700., 530.) == Some([0, 0, 255, 255]),
+    );
+    assert!(!cx.update(|window, _| window.is_fullscreen()));
+    assert!(cx.debug_bounds("menu").is_some());
+    let enter = |cx: &mut VisualTestContext| {
+        click_embed_control(cx, &editor, "generation-fullscreen");
+        wait_browser(cx, &editor, "actual native fullscreen event", |e| {
+            e.browser_fullscreen.as_deref() == Some("page")
+                && e.browser
+                    .as_ref()
+                    .is_some_and(|browser| browser.active_id.as_deref() == Some("page"))
+        });
+        assert!(cx.update(|window, _| window.is_fullscreen()));
+    };
+    enter(cx);
+    wait_browser(
+        cx,
+        &editor,
+        "fullscreen pixels outside the original canvas rectangle",
+        |e| browser_pixel(e, 1200., 700.) == Some([0, 0, 255, 255]),
+    );
+    assert!(cx.debug_bounds("exit-browser-fullscreen").is_some());
+    for selector in [
+        "menu",
+        "tool-strip",
+        "native-canvas",
+        "generation-fullscreen",
+    ] {
+        assert!(
+            cx.debug_bounds(selector).is_none(),
+            "Fullscreen retained native control {selector}"
+        );
+    }
+    let scale = cx.update(|window, _| window.scale_factor());
+    let fullscreen = capture(cx, "fullscreen page without canvas feedback");
+    assert_eq!(
+        fullscreen
+            .get_pixel((1200. * scale) as u32, (700. * scale) as u32)
+            .0,
+        [255, 0, 0, 255]
+    );
+    assert_eq!(
+        pixels_in(&fullscreen, (440., 280., 760., 600.), scale, |pixel| pixel
+            != [255, 0, 0, 255]),
+        0,
+        "Fullscreen must hide native selection feedback, frame titles and scene elements"
+    );
+
+    // Both controls are outside the iframe's original canonical bounds.
+    cx.simulate_click(point(px(80.), px(40.)), Modifiers::none());
+    wait_browser(
+        cx,
+        &editor,
+        "fullscreen DOM button receives viewport coordinates",
+        |e| browser_pixel(e, 1200., 700.) == Some([0, 170, 0, 255]),
+    );
+    cx.simulate_click(point(px(80.), px(105.)), Modifiers::none());
+    wait_browser(cx, &editor, "fullscreen editable input metadata", |e| {
+        e.browser_text.enabled()
+    });
+    cx.simulate_keystrokes("ctrl-a e d i t e d");
+    wait_browser(
+        cx,
+        &editor,
+        "fullscreen input replaces text inside the real iframe",
+        |e| {
+            browser_pixel(e, 1200., 700.) == Some([255, 0, 0, 255])
+                && e.browser_text.selected_range() == Some(6..6)
+        },
+    );
+    let edited = capture(cx, "fullscreen edited page");
+    assert_eq!(
+        edited
+            .get_pixel((1200. * scale) as u32, (700. * scale) as u32)
+            .0,
+        [0, 0, 255, 255]
+    );
+    cx.simulate_keystrokes("escape");
+    wait_browser(
+        cx,
+        &editor,
+        "Escape exits actual browser fullscreen and preserves page state",
+        |e| {
+            e.browser_fullscreen.is_none()
+                && browser_pixel(e, 700., 530.) == Some([255, 0, 0, 255])
+                && browser_pixel(e, 1300., 700.) == Some([0, 0, 0, 0])
+        },
+    );
+    assert!(!cx.update(|window, _| window.is_fullscreen()));
+    assert!(cx.debug_bounds("menu").is_some());
+    assert!(cx.debug_bounds("tool-strip").is_some());
+    assert!(cx.debug_bounds("exit-browser-fullscreen").is_none());
+    let restored = capture(cx, "normal canvas with retained edited page");
+    let after = service.call("get_state", json!({}));
+    for key in ["elements", "files"] {
+        assert_eq!(after["document"][key], before["document"][key]);
+    }
+    assert_eq!(
+        service.call("export_file", json!({"format":"excalidraw"})),
+        saved
+    );
+    for key in ["dirty", "canUndo", "canRedo"] {
+        assert_eq!(after[key], before[key]);
+    }
+    assert_eq!(after["ui"]["selectedIds"], json!(["page"]));
+    assert_eq!(after["ui"]["tool"], "selection");
+
+    // The next drawing undo still removes only the most recent insertion.
+    service.call("undo", json!({}));
+    wait_browser(
+        cx,
+        &editor,
+        "browser input leaves the next drawing undo intact",
+        |e| {
+            e.elements().any(|element| element["id"] == "page")
+                && !e.elements().any(|element| element["id"] == "other-page")
+                && browser_pixel(e, 700., 530.) == Some([255, 0, 0, 255])
+        },
+    );
+    service.call("redo", json!({}));
+    service.call("select", json!({"ids":["page"]}));
+    service.call("set_interface", json!({"fullscreen":true}));
+    wait_browser(cx, &editor, "pre-existing native window fullscreen", |e| {
+        e.ids() == ["page"]
+            && e.snapshot
+                .as_ref()
+                .is_some_and(|state| state.ui["fullscreen"] == true)
+    });
+    assert!(cx.update(|window, _| window.is_fullscreen()));
+    enter(cx);
+    click_embed_control(cx, &editor, "exit-browser-fullscreen");
+    wait_browser(
+        cx,
+        &editor,
+        "native Exit fullscreen preserves the earlier window mode",
+        |e| {
+            e.browser_fullscreen.is_none() && browser_pixel(e, 700., 530.) == Some([255, 0, 0, 255])
+        },
+    );
+    assert!(cx.update(|window, _| window.is_fullscreen()));
+    assert_eq!(
+        service.call("get_state", json!({}))["ui"]["fullscreen"],
+        true
+    );
+    service.call("set_interface", json!({"fullscreen":false}));
+    wait_browser(cx, &editor, "ordinary window mode restored", |e| {
+        e.snapshot
+            .as_ref()
+            .is_some_and(|state| state.ui["fullscreen"] == false)
+    });
+    assert!(!cx.update(|window, _| window.is_fullscreen()));
+
+    cx.update(|window, _| window.toggle_fullscreen());
+    draw(cx, &editor);
+    assert!(
+        cx.update(|window, _| window.is_fullscreen()),
+        "A redraw must preserve an independent window-manager fullscreen change"
+    );
+    enter(cx);
+    click_embed_control(cx, &editor, "exit-browser-fullscreen");
+    wait_browser(
+        cx,
+        &editor,
+        "browser exit preserves actual window-manager fullscreen",
+        |e| {
+            e.browser_fullscreen.is_none() && browser_pixel(e, 700., 530.) == Some([255, 0, 0, 255])
+        },
+    );
+    assert!(cx.update(|window, _| window.is_fullscreen()));
+    assert_eq!(
+        service.call("get_state", json!({}))["ui"]["fullscreen"],
+        false
+    );
+    cx.update(|window, _| window.toggle_fullscreen());
+    draw(cx, &editor);
+    assert!(!cx.update(|window, _| window.is_fullscreen()));
+
+    enter(cx);
+    service.call("set_active_embed", json!({"id":"other-page"}));
+    wait_browser(
+        cx,
+        &editor,
+        "changing the active iframe exits old fullscreen",
+        |e| {
+            e.browser_fullscreen.is_none()
+                && e.snapshot
+                    .as_ref()
+                    .is_some_and(|state| state.ui["activeEmbedId"] == "other-page")
+        },
+    );
+    assert!(!cx.update(|window, _| window.is_fullscreen()));
+    service.call("select", json!({"ids":["page"]}));
+    wait_browser(
+        cx,
+        &editor,
+        "original page selected for fullscreen again",
+        |e| e.ids() == ["page"],
+    );
+    enter(cx);
+    service.call("delete_elements", json!({"ids":["page"]}));
+    wait_browser(
+        cx,
+        &editor,
+        "deleting the fullscreen iframe releases native presentation",
+        |e| e.browser_fullscreen.is_none() && !e.elements().any(|element| element["id"] == "page"),
+    );
+    assert!(!cx.update(|window, _| window.is_fullscreen()));
+    assert!(cx.debug_bounds("menu").is_some());
+    service.call("undo", json!({}));
+    wait_browser(
+        cx,
+        &editor,
+        "undo restores the source iframe without reentering fullscreen",
+        |e| e.browser_fullscreen.is_none() && e.elements().any(|element| element["id"] == "page"),
+    );
+    let scene = service.call("get_scene", json!({}));
+    let page = scene["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|element| element["id"] == "page")
+        .unwrap();
+    assert_eq!(page["customData"]["generationData"]["html"], HTML);
+    assert_eq!(service.call("get_state", json!({}))["dirty"], false);
+    assert!(cx.read_entity(&editor, |e, _| e.error.is_none()));
+    if let Some(directory) = std::env::var_os("CUTBOARD_CAPTURE_DIR") {
+        let directory = PathBuf::from(directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        for (name, image) in [
+            ("fullscreen", fullscreen),
+            ("fullscreen-edited", edited),
+            ("fullscreen-restored", restored),
+        ] {
+            image
+                .save(directory.join(format!("embed-{name}-1.5dpr-gpu.png")))
+                .unwrap();
+        }
+    }
 }
