@@ -57,12 +57,24 @@ test("operation-specific schemas reject injection, invalid coordinates and text-
       { id: "embed", operation: "screenshot", input: { path: "/tmp/unrequested-output" } },
       { id: "embed", operation: "inspect", input: null },
       { id: "embed", operation: "inspect", input: { script: "arbitrary" } },
+      { id: "embed", operation: "ime", input: { action: "preedit", text: "😀", cursor: 1 } },
+      { id: "embed", operation: "ime", input: { action: "preedit", text: "a", cursor: 2 } },
+      { id: "embed", operation: "ime", input: { action: "preedit", text: "a", cursor: -1 } },
+      { id: "embed", operation: "ime", input: { action: "preedit", text: "a", cursor: 0.5 } },
+      { id: "embed", operation: "ime", input: { action: "commit", text: "\ud800" } },
+      { id: "embed", operation: "ime", input: { action: "delete", offset: 0, count: -1 } },
+      { id: "embed", operation: "ime", input: { action: "cancel", text: "unexpected" } },
     ]) await expect(broker.request(request)).rejects.toMatchObject({ code: "INVALID_PARAMS" });
     expect(sent).toEqual([]);
     for (const request of [
       { id: "embed", operation: "key", input: { phase: "down", key: "Unidentified", text: "日本語" } },
       { id: "embed", operation: "key", input: { phase: "up", key: "ArrowLeft", shift: true } },
       { id: "embed", operation: "scroll", input: { x: -1.25, y: 2.5, deltaX: 4, deltaY: -80, meta: false } },
+      { id: "embed", operation: "ime", input: { action: "preedit", text: "日本😀", cursor: 4 } },
+      { id: "embed", operation: "ime", input: { action: "commit", text: "日本語😀" } },
+      { id: "embed", operation: "ime", input: { action: "cancel" } },
+      { id: "embed", operation: "ime", input: { action: "unmark" } },
+      { id: "embed", operation: "ime", input: { action: "delete", offset: -2, count: 2 } },
     ]) {
       const pending = broker.request(request);
       const sentRequest = sent.at(-1)!;

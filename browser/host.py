@@ -64,6 +64,35 @@ def boolean(params, name, default=False):
     return value
 
 
+def integer(params, name):
+    value = params.get(name)
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise RequestError("INVALID_PARAMS", name + " must be an integer")
+    return value
+
+
+def ime_text(params):
+    text = string(params, "text")
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        raise RequestError("INVALID_PARAMS", "text must contain valid Unicode") from None
+    return text
+
+
+def utf16_length(text):
+    return len(text.encode("utf-16-le")) // 2
+
+
+def utf16_boundary(text, position):
+    offset = 0
+    for character in text:
+        if offset == position:
+            return True
+        offset += 2 if ord(character) > 0xffff else 1
+    return offset == position
+
+
 @dataclass(frozen=True)
 class Viewport:
     width: float
@@ -124,6 +153,125 @@ def main():
             output({"event": "error", "error": {"code": "UNAVAILABLE", "message": "GTK cannot connect to the current Wayland or X11 display"}})
             return 1
 
+        class NativeContext(WebKit2.InputMethodContext):
+            def __init__(self, changed):
+                super().__init__()
+                self.changed = changed
+                self.focused = False
+                self.preedit = None
+                self.surrounding = None
+                self.caret = None
+                self.enabled = True
+                self.connect("notify::input-purpose", lambda *_args: self.changed())
+                self.connect("notify::input-hints", lambda *_args: self.changed())
+
+            def do_get_preedit(self):
+                if self.preedit is None:
+                    return "", [], 0
+                text, cursor = self.preedit["text"], self.preedit["cursor"]
+                return text, [WebKit2.InputMethodUnderline.new(0, utf16_length(text))], cursor
+
+            def do_filter_key_event(self, _event):
+                return False
+
+            def do_set_enable_preedit(self, enabled):
+                self.enabled = bool(enabled)
+
+            def do_notify_focus_in(self):
+                self.focused = True
+                self.surrounding = None
+                self.caret = None
+                self.changed()
+
+            def do_notify_focus_out(self):
+                self.focused = False
+                self.surrounding = None
+                self.caret = None
+                self.changed()
+
+            def do_notify_surrounding(self, text, _length, cursor, selection):
+                self.surrounding = {"text": text, "cursor": cursor, "selection": selection}
+                self.changed()
+
+            def do_notify_cursor_area(self, x, y, width, height):
+                self.caret = {"x": x, "y": y, "width": width, "height": height}
+                self.changed()
+
+            def do_reset(self):
+                self.preedit = None
+                self.changed()
+
+            def invalidate(self):
+                self.focused = False
+                self.preedit = None
+                self.surrounding = None
+                self.caret = None
+                self.changed()
+
+            def compose(self, params):
+                action = params.get("action")
+                if action == "preedit":
+                    fields(params, {"action", "text", "cursor"})
+                    text, cursor = ime_text(params), integer(params, "cursor")
+                    if not utf16_boundary(text, cursor):
+                        raise RequestError("INVALID_PARAMS", "cursor must be a UTF16 boundary in text")
+                    if not self.enabled:
+                        raise RequestError("UNSUPPORTED", "This input does not support inline preedit")
+                    if self.preedit is not None and self.preedit["text"] == text and self.preedit["cursor"] != cursor:
+                        raise RequestError("UNSUPPORTED", "WebKit cannot move the preedit cursor without changing its text")
+                elif action == "commit":
+                    fields(params, {"action", "text"})
+                    text = ime_text(params)
+                elif action in ("cancel", "unmark"):
+                    fields(params, {"action"})
+                elif action == "delete":
+                    fields(params, {"action", "offset", "count"})
+                    offset, count = integer(params, "offset"), integer(params, "count")
+                    if self.surrounding is None:
+                        raise RequestError("NOT_READY", "The focused input has not supplied surrounding text")
+                    surrounding = self.surrounding
+                    text = surrounding["text"]
+                    cursor = utf16_length(text.encode("utf-8")[:surrounding["cursor"]].decode("utf-8"))
+                    if count < 0 or not utf16_boundary(text, cursor + offset) or not utf16_boundary(text, cursor + offset + count):
+                        raise RequestError("INVALID_PARAMS", "Deletion must stay within surrounding text at UTF16 boundaries")
+                else:
+                    raise RequestError("INVALID_PARAMS", "Unknown IME action")
+                if action in ("cancel", "unmark") and self.preedit is None:
+                    self.changed()
+                    return {}
+                if not self.focused:
+                    raise RequestError("NOT_FOCUSED", "No editable browser field is focused")
+                if action == "preedit":
+                    if not text:
+                        self.cancel()
+                    else:
+                        started = self.preedit is None
+                        self.preedit = {"text": text, "cursor": cursor}
+                        if started:
+                            self.emit("preedit-started")
+                        self.emit("preedit-changed")
+                elif action in ("commit", "unmark"):
+                    committed = text if action == "commit" else self.preedit["text"]
+                    active = self.preedit is not None
+                    # Confirm while WebKit still owns the marked composition.
+                    self.emit("committed", committed)
+                    self.preedit = None
+                    if active:
+                        self.emit("preedit-finished")
+                elif action == "cancel":
+                    self.cancel()
+                elif action == "delete":
+                    self.emit("delete-surrounding", offset, count)
+                self.changed()
+                return {}
+
+            def cancel(self):
+                if self.preedit is None:
+                    return
+                self.preedit = None
+                self.emit("preedit-changed")
+                self.emit("preedit-finished")
+
         class Host:
             def __init__(self):
                 self.closed = False
@@ -141,13 +289,21 @@ def main():
                 self.load_trace_remaining = 32 if os.environ.get("CUTBOARD_BROWSER_TRACE") == "1" else 0
                 self.requests = deque()
                 self.processing = False
+                self.processing_id = None
+                self.after_request = None
                 self.pump_scheduled = False
+                self.ime_subscribed = False
+                self.ime_serial = 0
+                self.ime_idle = None
+                self.ime_dirty = False
                 self.context = WebKit2.WebContext.new_ephemeral()
                 self.view = WebKit2.WebView(web_context=self.context)
                 self.view.get_settings().set_hardware_acceleration_policy(WebKit2.HardwareAccelerationPolicy.NEVER)
                 self.view.get_settings().set_enable_write_console_messages_to_stdout(False)
                 self.view.set_background_color(Gdk.RGBA(0, 0, 0, 0))
                 self.view.set_is_muted(True)
+                self.ime = NativeContext(self.ime_changed)
+                self.view.set_input_method_context(self.ime)
                 # An OffscreenWindow does not set WebKit's IsInWindow activity bit,
                 # which prevents all media loads. The invisible popup supplies it.
                 self.window = Gtk.Window(type=Gtk.WindowType.POPUP)
@@ -187,6 +343,26 @@ def main():
                     payload["event"] = "error"
                 output(payload)
 
+            def ime_changed(self):
+                self.ime_dirty = True
+                if self.ime_subscribed and not self.processing and self.ime_idle is None and not self.closed:
+                    self.ime_idle = GLib.idle_add(self.ime_metadata)
+
+            def ime_metadata(self):
+                self.ime_idle = None
+                if not self.ime_subscribed or self.closed or self.processing:
+                    return False
+                self.ime_dirty = False
+                self.ime_serial += 1
+                context = self.ime
+                focused = context.focused
+                output({"event": "ime", "generation": self.viewport.generation if self.viewport else 0,
+                        "serial": self.ime_serial, "afterRequest": self.after_request, "focused": focused,
+                        "purpose": context.get_input_purpose().value_nick, "hints": int(context.get_input_hints()),
+                        "surrounding": context.surrounding if focused and context.surrounding is not None else {"text": "", "cursor": 0, "selection": 0},
+                        "caret": context.caret if focused else None, "preedit": context.preedit if focused else None})
+                return False
+
             def apply_viewport(self, viewport):
                 scale = self.view.get_scale_factor()
                 zoom = viewport.dpr / scale
@@ -195,6 +371,8 @@ def main():
                 if max(width * scale, height * scale) > MAX_DIMENSION or width * height * scale * scale * 4 > MAX_FRAME_BYTES:
                     raise RequestError("INVALID_PARAMS", "GTK allocation exceeds the frame limit")
                 self.viewport = viewport
+                self.ime.caret = None
+                self.ime_changed()
                 self.zoom = zoom
                 self.serial += 1
                 self.view.set_zoom_level(zoom)
@@ -452,11 +630,19 @@ def main():
                 self.pump_scheduled = False
                 if not self.closed and not self.processing and self.requests:
                     self.processing = True
-                    self.request(self.requests.popleft(), queued=True)
+                    request = self.requests.popleft()
+                    request_id = request.get("id") if isinstance(request, dict) else None
+                    self.processing_id = request_id if isinstance(request_id, (str, int)) and not isinstance(request_id, bool) else None
+                    self.request(request, queued=True)
                 return False
 
             def complete(self):
                 self.processing = False
+                if self.processing_id is not None:
+                    self.after_request = self.processing_id
+                    self.processing_id = None
+                if self.ime_dirty:
+                    self.ime_changed()
                 if self.requests and not self.pump_scheduled:
                     self.pump_scheduled = True
                     GLib.idle_add(self.pump)
@@ -484,6 +670,7 @@ def main():
                         uri = f"http://cutboard-native.localhost/cutboard-load-{self.serial}.html"
                         self.pending_load = PendingLoad(request_id, uri, viewport.generation)
                         self.committed = False
+                        self.ime.invalidate()
                         self.buttons = Gdk.ModifierType(0)
                         self.trace_load("request", True)
                         self.view.load_html(markup, uri)
@@ -529,12 +716,23 @@ def main():
                         event = Gdk.Event.new(Gdk.EventType.FOCUS_CHANGE)
                         event.window, event.send_event, event.in_ = self.view.get_window(), True, focused
                         self.view.event(event)
-                        context = self.view.get_input_method_context()
-                        if focused:
-                            context.notify_focus_in()
-                        else:
-                            context.notify_focus_out()
                         result = {}
+                    elif method == "ime_subscribe":
+                        fields(params, {"enabled"})
+                        if "enabled" not in params:
+                            raise RequestError("INVALID_PARAMS", "enabled must be a boolean")
+                        self.ime_subscribed = boolean(params, "enabled")
+                        if self.ime_subscribed:
+                            self.ime_changed()
+                        elif self.ime_idle is not None:
+                            GLib.source_remove(self.ime_idle)
+                            self.ime_idle = None
+                        result = {}
+                    elif method == "ime":
+                        self.ime_changed()
+                        if not self.committed:
+                            raise RequestError("NOT_READY", "The page has not committed yet")
+                        result = self.ime.compose(params)
                     elif method in ("pointer", "key", "scroll"):
                         if not self.committed:
                             raise RequestError("NOT_READY", "The page has not committed yet")
@@ -546,7 +744,7 @@ def main():
                         return
                     else:
                         raise RequestError("METHOD_NOT_FOUND", "Unknown browser method: " + method)
-                    if method in ("pointer", "key", "scroll", "focus"):
+                    if method in ("pointer", "key", "scroll", "focus", "ime"):
                         # GDK events cross into the WebProcess. Wait for its editor/focus
                         # state before dispatching a following key or native text commit.
                         self.view.evaluate_javascript("null", -1, None, None, None, self.input_completed, (request_id, result))

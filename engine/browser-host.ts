@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
-import { EngineError, browserInputSchemas } from "./protocol";
+import { EngineError, browserInputSchemas, browserOperationSchema } from "./protocol";
 export { browserInputSchemas } from "./protocol";
-const requestSchema = z.object({ id: z.string().min(1), operation: z.enum(["pointer", "key", "scroll", "inspect", "screenshot"]),
+const requestSchema = z.object({ id: z.string().min(1), operation: browserOperationSchema,
   input: z.unknown().optional() }).strict();
 const replySchema = z.object({ requestId: z.uuid(), result: z.unknown().optional(),
   error: z.object({ code: z.string().min(1), message: z.string() }).strict().optional() }).strict()

@@ -13,6 +13,7 @@ const object = z.record(z.string(), z.unknown());
 const number = z.number().finite();
 export const fontFamilySchema = z.enum(FONT_FAMILY);
 const browserModifiers = { shift: z.boolean().optional(), ctrl: z.boolean().optional(), alt: z.boolean().optional(), meta: z.boolean().optional() };
+const imeText = z.string().refine(text => text.isWellFormed(), "IME text must contain valid Unicode");
 export const browserInputSchemas = {
   pointer: z.object({ phase: z.enum(["down", "move", "up"]), x: number, y: number,
     button: z.union([z.enum(["left", "middle", "right"]), z.literal(1), z.literal(2), z.literal(3)]).optional(),
@@ -21,11 +22,20 @@ export const browserInputSchemas = {
     .refine(input => !(input.key === "Unidentified" && input.text !== undefined && (input.ctrl || input.alt || input.meta)),
       "A text commit cannot have ctrl, alt or meta modifiers"),
   scroll: z.object({ x: number, y: number, deltaX: number.optional(), deltaY: number.optional(), ...browserModifiers }).strict(),
+  ime: z.discriminatedUnion("action", [
+    z.object({ action: z.literal("preedit"), text: imeText, cursor: number.int().nonnegative() }).strict()
+      .refine(input => input.cursor <= input.text.length && input.text.slice(0, input.cursor).isWellFormed(),
+        "The cursor must be a valid UTF16 text boundary"),
+    z.object({ action: z.literal("commit"), text: imeText }).strict(),
+    z.object({ action: z.literal("cancel") }).strict(),
+    z.object({ action: z.literal("unmark") }).strict(),
+    z.object({ action: z.literal("delete"), offset: number.int(), count: number.int().nonnegative() }).strict(),
+  ]),
   inspect: z.object({}).strict(),
   screenshot: z.object({}).strict(),
 } as const;
-const browserInput = z.union([browserInputSchemas.pointer, browserInputSchemas.key, browserInputSchemas.scroll,
-  browserInputSchemas.inspect, browserInputSchemas.screenshot]);
+export const browserOperationSchema = z.object(browserInputSchemas).keyof();
+const browserInput = z.union(Object.values(browserInputSchemas));
 const ids = z.array(z.string().min(1)).max(100_000);
 const revision = { expectedRevision: z.number().int().nonnegative().optional() };
 const command = <T extends z.ZodRawShape>(shape: T) => z.object({ ...shape, ...revision });
@@ -46,7 +56,7 @@ export const commandSchemas = {
   get_tools: empty,
   get_embeds: empty,
   set_active_embed: command({ id: z.string().min(1).nullable(), activationToken: z.string().min(1).optional() }),
-  embed_browser: command({ id: z.string().min(1), operation: z.enum(["pointer", "key", "scroll", "inspect", "screenshot"]), input: browserInput.optional() }),
+  embed_browser: command({ id: z.string().min(1), operation: browserOperationSchema, input: browserInput.optional() }),
   get_locales: empty,
   set_language: command({ code: z.string().min(1).max(64) }),
   inspect_file: command({ path: z.string().min(1) }),
@@ -157,7 +167,7 @@ const descriptions: Record<string, string> = {
   set_language: "Change the app language using an upstream language code. This does not change document content or history.",
   get_embeds: "Read ready embedded browser content, its current canvas layout, active id and any delayed activation token. Browser state is transient and is not saved or added to drawing history.",
   set_active_embed: "Activate ready, approved, unlocked embedded content by id, or pass null to return keyboard input to the canvas. Omit activationToken for explicit immediate activation. Native hosts acknowledge a pending quick click with its token after readyAt; stale tokens are ignored. This does not change saved content or drawing history.",
-  embed_browser: "Send pointer, key or scroll input to the active embedded page, or inspect it or capture a screenshot. Requires an attached native browser host and the active embed id. Returns the actual browser operation result; does not add drawing history.",
+  embed_browser: "Send pointer, key, scroll or IME input to the active embedded page, or inspect it or capture a screenshot. IME preedit cursors and delete offsets/counts use UTF16 units. Requires an attached native browser host and the active embed id. Returns the actual browser operation result; does not add drawing history.",
   get_state: "Read the complete document, UI state, rendered layers, revision, and save status. Pass sinceRevision to avoid unchanged snapshots.",
   get_scene: "Read Excalidraw elements, files, and app state. Optional element ids or type filter.",
   create_elements: "Create upstream Excalidraw element skeletons. Supports labels and bound arrow endpoints. The entire call is one undo step.",

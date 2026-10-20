@@ -8,7 +8,7 @@ html,body{margin:0;height:100%;background:#ff0000;font:20px sans-serif}
 button,input{position:absolute;box-sizing:border-box;font:20px sans-serif}
 button{left:20px;top:20px;width:140px;height:48px}input{left:20px;top:88px;width:250px;height:40px}
 </style><script>function paint(color){document.documentElement.style.background=color;document.body.style.background=color}</script>
-<button onclick="paint('#00aa00')">Green</button><input aria-label="Name" value="initial" oninput="paint(this.value==='edited'?'#0000ff':'#ffff00')">"#;
+<button onclick="paint('#00aa00')">Green</button><input aria-label="Name" value="initial" onkeydown="if(event.key==='x'){event.preventDefault();paint('#ff00ff')}" oninput="paint(this.value==='edited'?'#0000ff':this.value==='日本語😀'?'#800080':'#ffff00')">"#;
 
 fn fixture(service: &Service, overlays: bool) {
     let mut elements = vec![
@@ -132,12 +132,85 @@ fn native_opaque_embed_receives_real_pointer_and_keyboard_without_canvas_edits()
         browser_pixel(e, 700., 530.) == Some([0, 170, 0, 255])
     });
     cx.simulate_click(point(px(500.), px(410.)), Modifiers::none());
+    wait_browser(cx, &editor, "editable input metadata", |e| {
+        e.browser_text.enabled()
+    });
     cx.simulate_keystrokes("ctrl-a e d i t e d");
     wait_browser(
         cx,
         &editor,
         "Ctrl+A replacement inside the opaque iframe",
         |e| browser_pixel(e, 700., 530.) == Some([255, 0, 0, 255]),
+    );
+    cx.simulate_keystrokes("x");
+    wait_browser(
+        cx,
+        &editor,
+        "page keydown prevents ordinary character insertion",
+        |e| browser_pixel(e, 700., 530.) == Some([255, 0, 255, 255]),
+    );
+    cx.simulate_keystrokes("ctrl-a");
+    wait_browser(cx, &editor, "browser select-all acknowledgement", |e| {
+        e.browser_text.selected_range() == Some(0..6)
+    });
+    cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            gpui::EntityInputHandler::replace_and_mark_text_in_range(
+                editor,
+                None,
+                "日本😀",
+                None,
+                window,
+                cx,
+            );
+            gpui::EntityInputHandler::replace_and_mark_text_in_range(
+                editor,
+                None,
+                "日本語😀",
+                None,
+                window,
+                cx,
+            );
+            assert_eq!(
+                gpui::EntityInputHandler::marked_text_range(editor, window, cx),
+                Some(0..5)
+            );
+        })
+    });
+    wait_browser(
+        cx,
+        &editor,
+        "trusted preedit input inside the opaque iframe",
+        |e| browser_pixel(e, 700., 530.) == Some([128, 0, 128, 255]),
+    );
+    cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            gpui::EntityInputHandler::replace_text_in_range(editor, None, "日本語😀", window, cx);
+        })
+    });
+    wait_browser(cx, &editor, "native composition commit", |e| {
+        e.browser_text.selected_range() == Some(5..5)
+            && !e.browser_text.composing()
+            && e.browser_text.settled()
+    });
+    cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            gpui::EntityInputHandler::replace_and_mark_text_in_range(
+                editor, None, "中", None, window, cx,
+            );
+            gpui::EntityInputHandler::replace_text_in_range(editor, Some(5..6), "", window, cx);
+        })
+    });
+    wait_browser(
+        cx,
+        &editor,
+        "native empty commit removes only the draft",
+        |e| {
+            browser_pixel(e, 700., 530.) == Some([128, 0, 128, 255])
+                && e.browser_text.selected_range() == Some(5..5)
+                && !e.browser_text.composing()
+                && e.browser_text.settled()
+        },
     );
     let state = service.call("get_state", json!({}));
     assert_eq!(state["document"]["elements"], before);

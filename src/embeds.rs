@@ -66,6 +66,7 @@ impl Frame {
 
 pub enum Event {
     Ready,
+    Ime(crate::browser_input::Metadata),
     Frame(Frame),
     Result {
         id: u64,
@@ -120,6 +121,8 @@ pub struct Browser {
     pub retired: Vec<Arc<RenderImage>>,
     scene: Option<Value>,
     pub active_id: Option<String>,
+    pub ime_boundary: u64,
+    focused: bool,
 }
 
 impl Browser {
@@ -189,6 +192,8 @@ impl Browser {
                 retired: Vec::new(),
                 scene: None,
                 active_id: None,
+                ime_boundary: 0,
+                focused: false,
             },
             updates,
         ))
@@ -201,6 +206,7 @@ impl Browser {
         dpr: f64,
         plans: &Value,
         active: Option<&str>,
+        focused: bool,
     ) -> Result<()> {
         if !self.ready || width <= 0. || height <= 0. {
             return Ok(());
@@ -217,6 +223,7 @@ impl Browser {
                 "resize"
             };
             let id = self.client.send(method, params)?;
+            self.ime_boundary = id;
             if method == "load" {
                 self.loading = Some(id);
             }
@@ -234,7 +241,8 @@ impl Browser {
             let scene = json!([plans, active]);
             let active_changed = active != self.active_id.as_deref();
             if active_changed || self.scene.is_none() {
-                self.client.send("focus", json!({"focused":false}))?;
+                self.ime_boundary = self.client.send("focus", json!({"focused":false}))?;
+                self.focused = false;
             }
             self.client.send(
                 "evaluate",
@@ -242,10 +250,14 @@ impl Browser {
             )?;
             if active_changed && let Some(id) = active {
                 self.client.send("evaluate", json!({"script":format!("window.cutboardEmbeds.activate({})",serde_json::to_string(id)?)}))?;
-                self.client.send("focus", json!({"focused":true}))?;
             }
             self.active_id = active.map(str::to_owned);
             self.scene = Some(scene);
+        }
+        let focused = focused && active.is_some();
+        if self.focused != focused {
+            self.ime_boundary = self.client.send("focus", json!({"focused":focused}))?;
+            self.focused = focused;
         }
         Ok(())
     }
@@ -347,6 +359,7 @@ fn receive(
         }
         let event = match message["event"].as_str() {
             Some("ready") => Event::Ready,
+            Some("ime") => Event::Ime(serde_json::from_value(message)?),
             Some("error") => Event::Error(format!(
                 "{}: {}",
                 message["error"]["code"]

@@ -1,6 +1,7 @@
 mod action_form;
 mod asset_panel;
 mod assets;
+mod browser_input;
 mod chart_panel;
 mod color_picker;
 mod embeds;
@@ -219,6 +220,7 @@ struct Editor {
     drop_request: u64,
     drop_positions: std::collections::HashMap<u64, (f64, f64)>,
     browser: Option<embeds::Browser>,
+    browser_text: browser_input::State,
     browser_failed: bool,
     embed_activation_token: Option<String>,
     browser_requests: std::collections::HashMap<u64, (String, String)>,
@@ -643,6 +645,7 @@ impl Editor {
             drop_request: 0,
             drop_positions: Default::default(),
             browser: None,
+            browser_text: Default::default(),
             browser_failed: false,
             embed_activation_token: None,
             browser_requests: Default::default(),
@@ -724,7 +727,10 @@ impl Editor {
                                     let result = match event {
                                         embeds::Event::Ready => {
                                             browser.ready = true;
-                                            Ok(())
+                                            browser.client.send("ime_subscribe",json!({"enabled":true})).map(|_|())
+                                        }
+                                        embeds::Event::Ime(metadata) => {
+                                            editor.browser_text.receive(metadata)
                                         }
                                         embeds::Event::Frame(frame) => browser.receive_frame(frame),
                                         embeds::Event::Result { id, result } => {
@@ -782,12 +788,20 @@ impl Editor {
                 f64::from(window.scale_factor()),
                 plans,
                 active,
+                self.dialog.is_none() && self.focus.is_focused(window),
             ) {
                 // A partial activation can already have reached the page.
                 self.fail_browser(&error.to_string());
                 self.error = Some(format!("Embedded browser failed: {error:#}"));
             }
         }
+        self.browser_text
+            .sync(self.browser.as_ref().and_then(|browser| {
+                browser
+                    .active_id
+                    .as_ref()
+                    .map(|id| (browser.generation, id.clone(), browser.ime_boundary))
+            }));
         if self
             .browser
             .as_ref()
@@ -860,6 +874,7 @@ impl Editor {
 
     fn fail_browser(&mut self, error: &str) {
         self.browser_failed = true;
+        self.browser_text.sync(None);
         if let Some(mut browser) = self.browser.take() {
             self.browser_retired.append(&mut browser.retired);
             if let Some(image) = browser.image.take() {
@@ -1409,6 +1424,14 @@ impl Editor {
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.browser_focused(window) {
             let stroke = &event.keystroke;
+            if self.browser_text.composing()
+                && stroke.key_char.is_some()
+                && !stroke.modifiers.control
+                && !stroke.modifiers.alt
+                && !stroke.modifiers.platform
+            {
+                return;
+            }
             self.send_browser("key", json!({"phase":"down","key":stroke.key_char.as_deref().unwrap_or(&stroke.key),"shift":stroke.modifiers.shift,"ctrl":stroke.modifiers.control,"alt":stroke.modifiers.alt,"meta":stroke.modifiers.platform}));
             cx.stop_propagation();
             return;
@@ -2093,6 +2116,8 @@ impl Render for Editor {
                 )
             })
         });
+        let browser_input = (self.browser_focused(window) && self.browser_text.enabled())
+            .then(|| (self.focus.clone(), cx.entity()));
         let zoom = self.zoom as f32;
         let scroll = self.scroll;
         let snap_origins = self.pinch.is_none();
@@ -2149,6 +2174,13 @@ impl Render for Editor {
                 });
             },
             move |bounds, _, window, cx| {
+                if let Some((focus, entity)) = &browser_input {
+                    window.handle_input(
+                        focus,
+                        gpui::ElementInputHandler::new(bounds, entity.clone()),
+                        cx,
+                    );
+                }
                 let canvas_scroll = viewport::canvas_scroll(
                     scroll,
                     f64::from(zoom),

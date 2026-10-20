@@ -10,11 +10,12 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { z } from "zod";
 import { EngineClient, projectRoot } from "../agent/client";
+import { browserOperationSchema } from "../engine/protocol";
 import { serializeDocument } from "../engine/files";
 import { createNativeCanvas, newElement, newIframeElement } from "../engine/upstream";
 
 const browserRequest = z.object({ event: z.literal("browser-request"), requestId: z.uuid(), hostToken: z.uuid(),
-  method: z.enum(["pointer", "key", "scroll", "inspect", "screenshot"]), params: z.record(z.string(), z.unknown()) });
+  method: browserOperationSchema, params: z.record(z.string(), z.unknown()) });
 const stateSchema = z.object({ revision: z.number(), document: z.unknown(), dirty: z.boolean(), canUndo: z.boolean(), canRedo: z.boolean() });
 
 function bounded<T>(promise: Promise<T>): Promise<T> {
@@ -117,7 +118,7 @@ describe("agent requests to an attached native browser host", () => {
     const tool = tools.tools.find(tool => tool.name === "embed_browser");
     expect(tool).toBeDefined();
     const input = JSON.stringify(tool!.inputSchema.properties?.input);
-    for (const field of ["phase", "clickCount", "deltaX", "deltaY", "key", "text", "ctrl", "meta"]) expect(input).toContain(`"${field}"`);
+    for (const field of ["phase", "clickCount", "deltaX", "deltaY", "key", "text", "ctrl", "meta", "action", "cursor", "offset", "count"]) expect(input).toContain(`"${field}"`);
     expect(input).toContain('"additionalProperties":false');
 
     const cliPending = cli({ id: "ready", operation: "pointer", input: { phase: "down", x: 30.5, y: 40, button: "left" } });
@@ -133,6 +134,8 @@ describe("agent requests to an attached native browser host", () => {
     for (const [operation, input, result] of [
       ["pointer", { phase: "up", x: 30.5, y: 40 }, { handled: true }],
       ["key", { phase: "down", key: "Unidentified", text: "native input" }, { handled: true, text: "native input" }],
+      ["ime", { action: "preedit", text: "日本😀", cursor: 4 }, { handled: true }],
+      ["ime", { action: "commit", text: "日本語😀" }, { handled: true }],
       ["inspect", {}, { activeId: "ready", title: "Local fixture", count: 1 }],
     ] as const) {
       const pending = mcp.callTool({ name: "embed_browser", arguments: { id: "ready", operation, input } });
