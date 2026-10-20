@@ -20,8 +20,15 @@ test.skipIf(!available)("native input acknowledgements preserve trusted pointer 
   await host.call("focus", { focused: true });
   await host.call("pointer", { phase: "down", x: 120, y: 110 });
   await host.call("pointer", { phase: "up", x: 120, y: 110 });
-  const records = async () => z.array(eventSchema).parse(await host.call("evaluate", { script: "window.records" }));
-  const pointer = await records();
+  async function records(count: number) {
+    let current = z.array(eventSchema).parse(await host.call("evaluate", { script: "window.records" }));
+    for (let attempt = 0; attempt < 100 && current.length < count; attempt++) {
+      await Bun.sleep(20);
+      current = z.array(eventSchema).parse(await host.call("evaluate", { script: "window.records" }));
+    }
+    return current;
+  }
+  const pointer = await records(3);
   expect(pointer.map(event => event.type)).toEqual(["mousedown", "mouseup", "click"]);
   expect(pointer.every(event => event.active)).toBe(true);
   expect(pointer.at(-1)?.detail).toBe(1);
@@ -30,7 +37,7 @@ test.skipIf(!available)("native input acknowledgements preserve trusted pointer 
   // retain browser activation until the default click occurs in the WebProcess.
   await host.call("key", { phase: "down", key: "space" });
   await host.call("key", { phase: "up", key: "space" });
-  const keyboard = (await records()).slice(pointer.length);
+  const keyboard = (await records(6)).slice(pointer.length);
   expect(keyboard.map(event => event.type)).toEqual(["keydown", "keyup", "click"]);
   expect(keyboard.every(event => event.active)).toBe(true);
   expect(keyboard.at(-1)?.detail).toBe(0);
@@ -122,8 +129,15 @@ test.skipIf(!available)("switching or disabling an iframe releases its text focu
   await host.call("evaluate", { script: "window.cutboardEmbeds.activate('B')" });
   expect((await popupState()).selectedPopupId).toBe(popupId);
   await host.call("ime", { popupId, action: "commit", text: "!" });
-  const messages = z.array(z.object({ popupValue: z.string(), trusted: z.literal(true) }).passthrough()).parse(await host.call("evaluate", { script: "window.popupRecords" }));
+  const popupRecords = async () => z.array(z.object({ popupValue: z.string(), trusted: z.literal(true) }).passthrough()).parse(await host.call("evaluate", { script: "window.popupRecords" }));
+  let messages = await popupRecords();
+  // The input ACK does not drain child -> opener -> root posted-message tasks.
+  for (let attempt = 0; attempt < 100 && messages.at(-1)?.popupValue !== "retained!"; attempt++) {
+    await Bun.sleep(20);
+    messages = await popupRecords();
+  }
   expect(messages.at(-1)?.popupValue).toBe("retained!");
+  expect((await popupState()).selectedPopupId).toBe(popupId);
   await host.call("popup_select", { popupId: null });
   await host.call("focus", { focused: true });
   await rejectsEditing();
