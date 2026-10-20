@@ -128,6 +128,8 @@ Spreadsheet paste now uses the actual source parser and bar/line/radar renderers
 
 Actual compositor screenshots exposed and verified the SVG thumbnail size fix, including complete axes/legends. A visible-app scenario opened charts through CLI, previewed and inserted through MCP, observed the same elements through CLI, then restored the saved drawing with one undo. Frame copy/cut uses actual source selection/deletion, including bound labels and children; failed batches restore the prior clipboard.
 
+Native JSON decoding preserves exact floating-point round trips. A reproduced fractional chart seed previously decoded to an adjacent value and caused valid previews to fail their stale-response check. The regression covers that seed; repeated native preview checks also retain all image-size assertions.
+
 Actual browser-to-native copying, platform MIME negotiation, HTML/mixed-content, style paste, all image placement policies, and source synchronous stats-panel remeasurement still need end-to-end comparison. Measured native callbacks establish current geometry; they do not reproduce a synchronous browser React layout pass during a paste transaction.
 
 Acceptance: copy a grouped diagram with bound labels and an image from the upstream browser into native, then back; repeat across two native documents. Compare IDs/remapping, styles, bindings, files, and undo. Sources: [actionClipboard](../upstream/excalidraw/packages/excalidraw/actions/actionClipboard.tsx), [clipboard tests](../upstream/excalidraw/packages/excalidraw/tests/clipboard.test.tsx).

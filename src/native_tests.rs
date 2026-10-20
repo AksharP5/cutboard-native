@@ -591,12 +591,29 @@ fn native_chart_paste_previews_choices_and_inserts_one_undoable_chart() {
     wait_for(cx, &editor, "chart previews drained", |e| {
         e.stats["elements"] == 0
     });
-    for selector in [
+    let previews = [
         "chart-preview-bar",
         "chart-preview-line",
         "chart-preview-radar",
         "chart-preview-plaintext",
-    ] {
+    ];
+    let started = Instant::now();
+    loop {
+        cx.run_until_parked();
+        draw(cx, &editor);
+        if previews
+            .iter()
+            .all(|selector| cx.debug_bounds(selector).is_some())
+        {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "chart images were not rendered"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    for selector in previews {
         let image = cx
             .debug_bounds(selector)
             .expect("chart image must be laid out");

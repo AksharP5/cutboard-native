@@ -201,3 +201,27 @@ pub fn render(editor: &Editor, cx: &mut Context<Editor>) -> gpui::Div {
                 )),
         )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_correlation_retains_fractional_seed_through_json() {
+        let color_seed = 1.8650087719051294;
+        let mut panel = ChartPanel {
+            dialog_id: "chart".into(),
+            theme: "light".into(),
+            color_seed,
+            ..Default::default()
+        };
+        let encoded = serde_json::to_string(&json!({
+            "dialogId": "chart", "theme": "light", "colorSeed": color_seed,
+            "type": "bar", "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1\" height=\"1\"/>"
+        }))
+        .unwrap();
+        let response: Value = serde_json::from_str(&encoded).unwrap();
+        panel.result(&response);
+        assert!(panel.previews.contains_key("bar"));
+    }
+}
