@@ -15,7 +15,7 @@ import { serializeDocument } from "../engine/files";
 import { createNativeCanvas, newElement, newEmbeddableElement, newIframeElement } from "../engine/upstream";
 
 const browserRequest = z.object({ event: z.literal("browser-request"), requestId: z.uuid(), hostToken: z.uuid(),
-  method: z.union([browserOperationSchema, z.templateLiteral(["download_", z.object(browserDownloadInputSchemas).keyof()])]), params: z.record(z.string(), z.unknown()) });
+  method: z.union([browserOperationSchema, z.literal("audio"), z.templateLiteral(["download_", z.object(browserDownloadInputSchemas).keyof()])]), params: z.record(z.string(), z.unknown()) });
 const stateSchema = z.object({ revision: z.number(), document: z.unknown(), dirty: z.boolean(), canUndo: z.boolean(), canRedo: z.boolean(),
   ui: z.object({ activeEmbedId: z.string().nullable(), selectedIds: z.array(z.string()) }) });
 
@@ -472,6 +472,73 @@ describe("agent requests to an attached native browser host", () => {
     await expect(respond(old, { download: { id: "pending-owned", status: "cancelled" } })).rejects.toMatchObject({ code: "BROWSER_HOST_MISMATCH" });
     await respond(request, { downloads: [] });
     await expect(listing).resolves.toEqual({ downloads: [] });
+    expect(await state()).toEqual(before);
+  });
+
+  test("CLI and MCP query and explicitly mute browser audio after iframe deletion without drawing changes", async () => {
+    const before = await state();
+    expect(z.object({ elements: z.array(z.object({ isDeleted: z.boolean() })) }).parse(before.document).elements.every(element => element.isDeleted)).toBe(true);
+    const tools = await mcp.listTools(), tool = tools.tools.find(tool => tool.name === "browser_audio");
+    expect(tool?.inputSchema.type).toBe("object");
+    expect(tool?.inputSchema.additionalProperties).toBe(false);
+    expect(tool?.inputSchema.properties?.muted).toMatchObject({ type: "boolean" });
+    expect(tool?.description).toContain("muted by default");
+    for (const params of [{ muted: "false" }, { muted: 0 }, { muted: null }, { muted: true, id: "deleted" }, { action: "unmute" }]) {
+      await expect(engine.call("browser_audio", params)).rejects.toMatchObject({ code: "INVALID_PARAMS" });
+    }
+    await expect(engine.call("browser_audio", { muted: false, expectedRevision: before.revision - 1 })).rejects.toMatchObject({ code: "REVISION_CONFLICT" });
+    const invalid = await mcp.callTool({ name: "browser_audio", arguments: { muted: "true" } });
+    expect(invalid.isError).toBe(true); expect(JSON.stringify(invalid.content)).toContain("INVALID_PARAMS");
+    expect(await state()).toEqual(before);
+
+    const querying = cli({ expectedRevision: before.revision }, "browser_audio");
+    const query = await host.request();
+    expect(query).toMatchObject({ method: "audio", params: {} });
+    expect(query.params).toEqual({});
+    expect(await bounded(state())).toEqual(before);
+    await respond(query, { muted: true, playingAudio: false });
+    const queried = await querying;
+    expect(queried).toMatchObject({ code: 0, stderr: "" });
+    expect(JSON.parse(queried.stdout)).toEqual({ muted: true, playingAudio: false });
+
+    const unmuting = mcp.callTool({ name: "browser_audio", arguments: { muted: false } });
+    const unmute = await host.request();
+    expect(unmute).toMatchObject({ method: "audio", params: { muted: false } });
+    expect(unmute.params).toEqual({ muted: false });
+    await respond(unmute, { muted: false, playingAudio: false });
+    const unmuted = await unmuting;
+    expect(unmuted.isError).not.toBe(true); expect(unmuted.structuredContent).toEqual({ muted: false, playingAudio: false });
+
+    const muting = cli({ muted: true }, "browser_audio");
+    const mute = await host.request();
+    expect(mute).toMatchObject({ method: "audio", params: { muted: true } });
+    await respond(mute, { muted: true, playingAudio: true });
+    const muted = await muting;
+    expect(muted).toMatchObject({ code: 0, stderr: "" });
+    expect(JSON.parse(muted.stdout)).toEqual({ muted: true, playingAudio: true });
+    expect(await state()).toEqual(before);
+  });
+
+  test("lost audio acknowledgements remain unknown and unmuting is not replayed to a replacement host", async () => {
+    const before = await state();
+    const unmuting = mcp.callTool({ name: "browser_audio", arguments: { muted: false } });
+    const old = await host.request();
+    expect(old).toMatchObject({ method: "audio", params: { muted: false } });
+    host.socket.destroy();
+    const failed = await bounded(unmuting);
+    expect(failed.isError).toBe(true);
+    expect(JSON.stringify(failed.content)).toContain("BROWSER_DISCONNECTED");
+    expect(JSON.stringify(failed.content)).toContain("outcome is unknown");
+    await expect(engine.call("browser_audio")).rejects.toMatchObject({ code: "BROWSER_UNAVAILABLE" });
+    host = await reverseHost(socket); hostSockets.push(host.socket);
+    const querying = engine.call("browser_audio");
+    const query = await host.request();
+    expect(query).toMatchObject({ method: "audio", params: {} });
+    expect(query.params).toEqual({});
+    expect(query.requestId).not.toBe(old.requestId);
+    await expect(respond(old, { muted: false, playingAudio: false })).rejects.toMatchObject({ code: "BROWSER_HOST_MISMATCH" });
+    await respond(query, { muted: true, playingAudio: false });
+    await expect(querying).resolves.toEqual({ muted: true, playingAudio: false });
     expect(await state()).toEqual(before);
   });
 });

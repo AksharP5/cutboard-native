@@ -12,7 +12,7 @@ export type BrowserOperation = keyof typeof browserInputSchemas;
 export type BrowserHostRequest = {
   event: "browser-request";
   requestId: string;
-  method: BrowserOperation | `download_${keyof typeof browserDownloadInputSchemas}`;
+  method: BrowserOperation | `download_${keyof typeof browserDownloadInputSchemas}` | "audio";
   params: Record<string, unknown>;
 };
 type Host = { owner: string; send: (request: BrowserHostRequest) => void };
@@ -62,6 +62,13 @@ export class BrowserHostBroker {
     if (!request.success) throw new EngineError("INVALID_PARAMS", request.error.message);
     const { action, expectedRevision: _revision, ...params } = request.data;
     return this.dispatch(`download_${action}`, params, signal);
+  }
+
+  async requestAudio(input: unknown, signal?: AbortSignal): Promise<unknown> {
+    const request = commandSchemas.browser_audio.safeParse(input);
+    if (!request.success) throw new EngineError("INVALID_PARAMS", request.error.message);
+    const { expectedRevision: _revision, ...params } = request.data;
+    return this.dispatch("audio", params, signal);
   }
 
   private async dispatch(method: BrowserHostRequest["method"], params: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {

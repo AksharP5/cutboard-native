@@ -166,7 +166,7 @@ export async function startServer(options: { socket?: string; file?: string; aut
               send(socket, { id: request.id, error: { code: error instanceof EngineError ? error.code : "INTERNAL_ERROR", message: error instanceof Error ? error.message : String(error) } });
             } finally { queued--; }
           }); };
-          if (parsed.method === "embed_browser" || parsed.method === "browser_download" || parsed.method === "ui.browser_result") {
+          if (parsed.method === "embed_browser" || parsed.method === "browser_download" || parsed.method === "browser_audio" || parsed.method === "ui.browser_result") {
             // Validate against the ordered scene, then wait for browser IO outside
             // the document queue so the native host can acknowledge the request.
             queue = queue.then(async () => {
@@ -179,17 +179,18 @@ export async function startServer(options: { socket?: string; file?: string; aut
                   send(socket,{id:parsed.id,result:{completed:true}}); queued--;
                   return;
                 }
-                const request = parsed.method === "browser_download" ? parseParams("browser_download", parsed.params) : parseParams("embed_browser",parsed.params);
+                const request = parsed.method === "browser_audio" ? parseParams("browser_audio", parsed.params)
+                  : parsed.method === "browser_download" ? parseParams("browser_download", parsed.params) : parseParams("embed_browser",parsed.params);
                 if (request.expectedRevision !== undefined && request.expectedRevision !== store.revision) throw new EngineError("REVISION_CONFLICT",`Expected revision ${request.expectedRevision}, current revision is ${store.revision}`);
                 let pending: Promise<unknown>;
                 if ("action" in request) pending = browser.requestDownload(request, assetRequest.signal);
-                else {
+                else if ("operation" in request) {
                   const requiresInteraction = !["restart", "inspect", "screenshot"].includes(request.operation);
                   if (!await store.getEmbedElement(request.id, requiresInteraction ? "interaction" : "display")) throw new EngineError("EMBED_UNAVAILABLE","The embedded content is unavailable or locked.");
                   if (requiresInteraction && store.ui.activeEmbedId !== request.id) throw new EngineError("EMBED_NOT_ACTIVE","Activate this embed with set_active_embed before sending browser input.");
                   const {expectedRevision: _expectedRevision, ...browserRequest} = request;
                   pending = browser.request(browserRequest, assetRequest.signal);
-                }
+                } else pending = browser.requestAudio(request, assetRequest.signal);
                 void pending.then(result=>send(socket,{id:parsed.id,result})).catch(error=>send(socket,{id:parsed.id,error:{code:error instanceof EngineError?error.code:"BROWSER_FAILED",message:error instanceof Error?error.message:String(error)}})).finally(()=>{queued--;});
               } catch (error) {
                 queued--;

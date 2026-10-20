@@ -352,6 +352,9 @@ def main():
                 self.view.get_settings().set_enable_write_console_messages_to_stdout(False)
                 self.view.set_background_color(Gdk.RGBA(0, 0, 0, 0))
                 self.view.set_is_muted(True)
+                self.audio_emitted = self.audio_state()
+                self.view.connect("notify::is-muted", self.audio_changed)
+                self.view.connect("notify::is-playing-audio", self.audio_changed)
                 self.ime = NativeContext(self.ime_changed)
                 self.view.set_input_method_context(self.ime)
                 # An OffscreenWindow does not set WebKit's IsInWindow activity bit,
@@ -394,6 +397,15 @@ def main():
                 else:
                     payload["event"] = "error"
                 output(payload)
+
+            def audio_state(self):
+                return {"muted": self.view.get_is_muted(), "playingAudio": self.view.is_playing_audio()}
+
+            def audio_changed(self, *_args):
+                state = self.audio_state()
+                if not self.closed and state != self.audio_emitted:
+                    self.audio_emitted = state
+                    output({"event": "audio", "audio": state})
 
             def emit_download(self, transfer):
                 record = transfer.record()
@@ -991,6 +1003,11 @@ return await new Promise(resolve => {
                         for transfer in self.downloads.values():
                             self.refresh_download(transfer)
                         result = {"downloads": [transfer.record() for transfer in self.downloads.values()]}
+                    elif method == "audio":
+                        fields(params, {"muted"})
+                        if "muted" in params:
+                            self.view.set_is_muted(boolean(params, "muted"))
+                        result = self.audio_state()
                     elif method == "download_save":
                         result = self.save_download(params)
                     elif method == "download_cancel":

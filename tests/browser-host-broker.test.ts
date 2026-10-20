@@ -131,7 +131,8 @@ test("cancellation removes only related pending requests and never replays a dis
 
 test("32 pending requests impose backpressure and completing one releases exactly one slot", async () => {
   const { broker, sent } = fixture();
-  const pending = Array.from({ length: 31 }, () => broker.request(inspect).catch(error => error));
+  const pending = Array.from({ length: 30 }, () => broker.request(inspect).catch(error => error));
+  pending.push(broker.requestAudio({ muted: false }).catch(error => error));
   pending.push(broker.requestDownload({ action: "list" }).catch(error => error));
   expect(sent.at(-1)).toMatchObject({ method: "download_list", params: {} });
   await expect(broker.requestDownload({ action: "cancel", downloadId: "one" })).rejects.toMatchObject({ code: "BUSY" });

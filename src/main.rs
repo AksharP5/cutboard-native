@@ -774,6 +774,7 @@ impl Editor {
                         self.browser_downloads
                             .track(id, browser_downloads::Request::List)
                     })
+                    .and_then(|_| browser.request_audio(None))
             }
             embeds::Event::Fullscreen(id) => {
                 self.browser_fullscreen = id;
@@ -784,6 +785,10 @@ impl Editor {
             }
             embeds::Event::Ime(metadata) => self.browser_text.receive(metadata),
             embeds::Event::Download(download) => self.receive_download(download),
+            embeds::Event::Audio(audio) => {
+                browser.audio = Some(audio);
+                Ok(())
+            }
             embeds::Event::Frame(frame) => browser.receive_frame(frame),
             embeds::Event::Result { id, result } => {
                 let loading = browser.receive_result(id);
@@ -799,6 +804,14 @@ impl Editor {
                             self.finish_browser_restart(None);
                             Ok(())
                         }
+                        Err(error) => Err(anyhow::anyhow!("{error}")),
+                    }
+                } else if browser.audio_request == Some(id) {
+                    browser.audio_request = None;
+                    match result {
+                        Ok(value) => serde_json::from_value(value)
+                            .map(|audio| browser.audio = Some(audio))
+                            .map_err(Into::into),
                         Err(error) => Err(anyhow::anyhow!("{error}")),
                     }
                 } else if let Some(request) = self.browser_downloads.complete(id) {
@@ -946,7 +959,7 @@ impl Editor {
             if page_ready
                 || matches!(
                     method.as_str(),
-                    "download_list" | "download_save" | "download_cancel"
+                    "download_list" | "download_save" | "download_cancel" | "audio"
                 ) && self.browser.as_ref().is_some_and(|browser| browser.ready)
             {
                 self.browser_request(request_id, host_token, method, params);
@@ -1120,15 +1133,15 @@ impl Editor {
         mut params: Value,
     ) {
         let outcome = (|| -> anyhow::Result<u64> {
-            let download = matches!(
+            let global = matches!(
                 method.as_str(),
-                "download_list" | "download_save" | "download_cancel"
+                "download_list" | "download_save" | "download_cancel" | "audio"
             );
             let browser = self
                 .browser
                 .as_ref()
                 .filter(|browser| {
-                    if download {
+                    if global {
                         browser.ready
                     } else {
                         browser.loaded()
@@ -1141,7 +1154,7 @@ impl Editor {
                         "The embedded browser is still loading"
                     })
                 })?;
-            if download {
+            if global {
                 return browser.client.send(&method, params);
             }
             let target = params["id"]
@@ -2772,11 +2785,15 @@ impl Render for Editor {
         }
         if self.menu {
             let mut menu = div()
+                .id("main-menu")
+                .debug_selector(|| "main-menu".into())
                 .absolute()
                 .occlude()
                 .left_4()
                 .top(px(62.))
                 .w(px(230.))
+                .max_h((window.viewport_size().height - px(78.)).max(px(1.)))
+                .overflow_y_scroll()
                 .p_2()
                 .flex()
                 .flex_col()
@@ -2787,6 +2804,7 @@ impl Render for Editor {
             menu = menu
                 .child(
                     self.button("open", "Open...    Ctrl+O", false)
+                        .block_mouse_except_scroll()
                         .debug_selector(|| "open".into())
                         .on_click(cx.listener(|e, _, w, cx| {
                             e.menu = false;
@@ -2796,6 +2814,7 @@ impl Render for Editor {
                 )
                 .child(
                     self.button("save", "Save    Ctrl+S", false)
+                        .block_mouse_except_scroll()
                         .debug_selector(|| "save".into())
                         .on_click(cx.listener(|e, _, w, cx| {
                             e.menu = false;
@@ -2806,6 +2825,7 @@ impl Render for Editor {
                 )
                 .child(
                     self.button("saveas", "Save as...", false)
+                        .block_mouse_except_scroll()
                         .debug_selector(|| "saveas".into())
                         .on_click(cx.listener(|e, _, w, cx| {
                             e.menu = false;
@@ -2815,6 +2835,7 @@ impl Render for Editor {
                 )
                 .child(
                     self.button("fit", "Zoom to fit    Shift+1", false)
+                        .block_mouse_except_scroll()
                         .on_click(cx.listener(|e, _, w, cx| {
                             e.menu = false;
                             e.focus.focus(w, cx);
@@ -2823,6 +2844,7 @@ impl Render for Editor {
                 )
                 .child(
                     self.button("grid", "Toggle grid", false)
+                        .block_mouse_except_scroll()
                         .on_click(cx.listener(|e, _, w, cx| {
                             let on = e
                                 .snapshot
@@ -2839,6 +2861,7 @@ impl Render for Editor {
                 )
                 .child(
                     self.button("theme", "Toggle dark mode", false)
+                        .block_mouse_except_scroll()
                         .on_click(cx.listener(|e, _, w, cx| {
                             let dark = e.snapshot.as_ref().is_some_and(|s| s.ui["theme"] == "dark");
                             e.client.send(
@@ -2850,16 +2873,19 @@ impl Render for Editor {
                             cx.notify();
                         })),
                 );
-            menu = menu.child(self.button("export", "Export image...", false).on_click(
-                cx.listener(|e, _, w, cx| {
-                    e.menu = false;
-                    e.focus.focus(w, cx);
-                    e.export_open = true;
-                    cx.notify();
-                }),
-            ));
+            menu = menu.child(
+                self.button("export", "Export image...", false)
+                    .block_mouse_except_scroll()
+                    .on_click(cx.listener(|e, _, w, cx| {
+                        e.menu = false;
+                        e.focus.focus(w, cx);
+                        e.export_open = true;
+                        cx.notify();
+                    })),
+            );
             menu = menu.child(
                 self.button("mermaid", "Mermaid diagram...", false)
+                    .block_mouse_except_scroll()
                     .on_click(cx.listener(|e, _, w, cx| {
                         if e.interface("viewMode") {
                             return;
@@ -2882,6 +2908,7 @@ impl Render for Editor {
             ] {
                 menu = menu.child(
                     self.button(format!("menu-{key}"), label, self.interface(key))
+                        .block_mouse_except_scroll()
                         .on_click(cx.listener(move |e, _, w, cx| {
                             e.menu = false;
                             e.focus.focus(w, cx);
@@ -2896,6 +2923,7 @@ impl Render for Editor {
                     self.locale.text("labels.language", "Language"),
                     false,
                 )
+                .block_mouse_except_scroll()
                 .debug_selector(|| "language".into())
                 .on_click(cx.listener(|e, _, w, cx| {
                     e.menu = false;
@@ -2904,6 +2932,42 @@ impl Render for Editor {
                     cx.notify();
                 })),
             );
+            if let Some(browser) = &self.browser {
+                let audio = browser.audio;
+                let waiting = browser.audio_request.is_some();
+                menu = menu.child(div().text_size(px(11.)).text_color(rgb(p.muted)).child(
+                    if audio.is_some_and(|audio| audio.playing_audio) {
+                        "All embeds in this window, playing"
+                    } else {
+                        "All embeds in this window"
+                    },
+                ));
+                menu = menu.child(
+                    self.button(
+                        "browser-audio-toggle",
+                        match audio {
+                            Some(audio) if audio.muted => "Enable browser audio",
+                            Some(_) => "Mute browser audio",
+                            None => "Checking browser audio",
+                        },
+                        audio.is_some_and(|audio| !audio.muted),
+                    )
+                    .block_mouse_except_scroll()
+                    .debug_selector(|| "browser-audio-toggle".into())
+                    .when(waiting || audio.is_none(), |button| button.opacity(0.4))
+                    .on_click(cx.listener(|editor, _, _, cx| {
+                        if let Some(browser) = &mut editor.browser
+                            && browser.audio_request.is_none()
+                            && let Some(audio) = browser.audio
+                            && let Err(error) = browser.request_audio(Some(!audio.muted))
+                        {
+                            editor.error =
+                                Some(format!("Could not change browser audio: {error:#}"));
+                        }
+                        cx.notify();
+                    })),
+                );
+            }
             root = root.child(menu);
         }
         if self.library && !self.interface("viewMode") {

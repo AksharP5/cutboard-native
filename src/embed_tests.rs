@@ -339,6 +339,172 @@ fn native_browser_downloads_save_exact_blob_bytes_without_drawing_changes() {
 
 #[test]
 #[ignore = "requires XWayland/X11 and installed GTK3, PyGObject and WebKitGTK 4.1"]
+fn native_browser_audio_is_explicit_global_and_muted_after_restart() {
+    let service = Service::start();
+    // No media, WebAudio, network or sound source is present, including while enabled.
+    service.call("create_elements", json!({"elements":[{"id":"silent","type":"iframe","x":400,"y":300,"width":340,"height":260,"customData":{"generationData":{"status":"done","html":"<!doctype html><html><body>Silent browser fixture</body></html>"}}}]}));
+    service.call("save", json!({}));
+    let platform = gpui_platform::current_platform(true);
+    let mut app = TestAppContext::build_with_renderer(
+        TestDispatcher::new(80),
+        Some("native_browser_audio"),
+        platform.text_system(),
+        Box::new(gpui_platform::current_headless_renderer),
+        assets::Assets,
+    );
+    let _shutdown = QuitOnDrop(app.clone());
+    text_input::register_fonts(app.text_system()).unwrap();
+    app.update(text_input::bind_keys);
+    let (client, events) = service.client();
+    let (editor, cx) = app.add_window_view(|window, cx| service.editor(client, events, window, cx));
+    cx.simulate_resize(size(px(476.), px(524.)));
+    let muted = embeds::Audio {
+        muted: true,
+        playing_audio: false,
+    };
+    let enabled = embeds::Audio {
+        muted: false,
+        playing_audio: false,
+    };
+    wait_browser(cx, &editor, "initial actual muted browser state", |e| {
+        e.browser.as_ref().is_some_and(|browser| {
+            browser.loaded() && browser.audio == Some(muted) && browser.audio_request.is_none()
+        })
+    });
+    let before = service.call("get_state", json!({}));
+    let menu = cx.debug_bounds("menu").unwrap();
+    cx.simulate_click(menu.center(), Modifiers::none());
+    draw(cx, &editor);
+    let menu = cx.debug_bounds("main-menu").unwrap();
+    assert!(menu.bottom() <= px(508.));
+    cx.simulate_mouse_move(menu.center(), None, Modifiers::none());
+    cx.simulate_event(ScrollWheelEvent {
+        position: menu.center(),
+        delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-1000.))),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    draw(cx, &editor);
+    let toggle = cx.debug_bounds("browser-audio-toggle").unwrap();
+    assert!(
+        menu.contains(&toggle.center()),
+        "Menu {menu:?}, audio toggle {toggle:?}"
+    );
+    assert!(
+        toggle.bottom() <= px(508.),
+        "Audio must remain reachable in the 524px window"
+    );
+    if let Some(directory) = std::env::var_os("CUTBOARD_CAPTURE_DIR") {
+        let directory = PathBuf::from(directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        capture(cx, "narrow muted browser audio menu")
+            .save(directory.join("embed-audio-muted-476x524-gpu.png"))
+            .unwrap();
+    }
+    let toggle = cx.debug_bounds("browser-audio-toggle").unwrap();
+    cx.simulate_click(toggle.center(), Modifiers::none());
+    wait_browser(cx, &editor, "explicitly enabled silent browser", |e| {
+        e.browser.as_ref().is_some_and(|browser| {
+            browser.audio == Some(enabled) && browser.audio_request.is_none()
+        })
+    });
+    let toggle = cx.debug_bounds("browser-audio-toggle").unwrap();
+    cx.simulate_click(toggle.center(), Modifiers::none());
+    wait_browser(cx, &editor, "explicitly muted browser", |e| {
+        e.browser
+            .as_ref()
+            .is_some_and(|browser| browser.audio == Some(muted) && browser.audio_request.is_none())
+    });
+    let after = service.call("get_state", json!({}));
+    for field in ["document", "dirty", "canUndo", "canRedo", "revision"] {
+        assert_eq!(after[field], before[field], "Audio must not change {field}");
+    }
+
+    service.call("delete_elements", json!({"ids":["silent"]}));
+    wait_browser(cx, &editor, "silent embed deletion", |e| {
+        !e.elements().any(|element| element["id"] == "silent")
+    });
+    let before_agent = service.call("get_state", json!({}));
+    let socket = service.socket.clone();
+    let agent =
+        std::thread::spawn(move || ipc::request(&socket, "browser_audio", json!({"muted":false})));
+    wait_browser(
+        cx,
+        &editor,
+        "agent changes global mute after iframe deletion",
+        |e| {
+            agent.is_finished()
+                && e.browser
+                    .as_ref()
+                    .is_some_and(|browser| browser.audio == Some(enabled))
+        },
+    );
+    assert_eq!(
+        agent.join().unwrap().unwrap(),
+        json!({"muted":false,"playingAudio":false})
+    );
+    let socket = service.socket.clone();
+    let query = std::thread::spawn(move || ipc::request(&socket, "browser_audio", json!({})));
+    wait_browser(cx, &editor, "global actual audio query", |_| {
+        query.is_finished()
+    });
+    assert_eq!(
+        query.join().unwrap().unwrap(),
+        json!({"muted":false,"playingAudio":false})
+    );
+    let after_agent = service.call("get_state", json!({}));
+    for field in ["document", "dirty", "canUndo", "canRedo", "revision"] {
+        assert_eq!(
+            after_agent[field], before_agent[field],
+            "Agent audio must not change {field}"
+        );
+    }
+
+    service.call("undo", json!({}));
+    wait_browser(cx, &editor, "silent embed restored for restart", |e| {
+        e.elements().any(|element| element["id"] == "silent")
+    });
+    let before_restart = service.call("get_state", json!({}));
+    let old_epoch = cx.read_entity(&editor, |e, _| e.browser_epoch);
+    cx.update(|window, cx| {
+        editor.update(cx, |e, cx| {
+            e.menu = false;
+            e.restart_browser(None, window, cx);
+            assert!(
+                e.browser.as_ref().unwrap().audio.is_none(),
+                "Do not replay the old helper's unmuted state"
+            );
+        })
+    });
+    wait_browser(
+        cx,
+        &editor,
+        "restarted browser reports default muted state",
+        |e| {
+            e.browser_epoch != old_epoch
+                && e.browser_restart.is_none()
+                && e.browser.as_ref().is_some_and(|browser| {
+                    browser.audio == Some(muted) && browser.audio_request.is_none()
+                })
+        },
+    );
+    cx.update(|window, cx| {
+        editor.update(cx, |e, cx| {
+            assert!(!e.browser_event(old_epoch, embeds::Event::Audio(enabled), window, cx));
+            assert_eq!(e.browser.as_ref().unwrap().audio, Some(muted));
+        })
+    });
+    let after_restart = service.call("get_state", json!({}));
+    for field in ["document", "dirty", "canUndo", "canRedo", "revision"] {
+        assert_eq!(
+            after_restart[field], before_restart[field],
+            "Browser restart must not change {field}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires XWayland/X11 and installed GTK3, PyGObject and WebKitGTK 4.1"]
 fn native_opaque_embed_receives_real_pointer_and_keyboard_without_canvas_edits() {
     let service = Service::start();
     fixture(&service, false);

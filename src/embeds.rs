@@ -17,6 +17,13 @@ const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 const MAX_HEADER_BYTES: usize = 64 * 1024 * 1024;
 pub const PAGE: &str = include_str!("../assets/browser-page.html");
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Audio {
+    pub muted: bool,
+    pub playing_audio: bool,
+}
+
 #[derive(Deserialize)]
 pub struct Frame {
     pub sequence: u64,
@@ -75,6 +82,7 @@ pub enum Event {
     Fullscreen(Option<String>),
     Ime(crate::browser_input::Metadata),
     Download(crate::browser_downloads::Download),
+    Audio(Audio),
     Frame(Frame),
     Result {
         id: u64,
@@ -160,6 +168,8 @@ pub struct Browser {
     scene: Option<Value>,
     pub active_id: Option<String>,
     pub ime_boundary: u64,
+    pub audio: Option<Audio>,
+    pub audio_request: Option<u64>,
     focused: bool,
 }
 
@@ -244,6 +254,8 @@ impl Browser {
                 scene: None,
                 active_id: None,
                 ime_boundary: 0,
+                audio: None,
+                audio_request: None,
                 focused: false,
             },
             updates,
@@ -336,6 +348,18 @@ impl Browser {
         loading
     }
 
+    pub fn request_audio(&mut self, muted: Option<bool>) -> Result<()> {
+        if !self.ready {
+            bail!("The embedded browser is unavailable");
+        }
+        if self.audio_request.is_some() {
+            bail!("A browser audio request is already pending");
+        }
+        let params = muted.map_or_else(|| json!({}), |muted| json!({"muted":muted}));
+        self.audio_request = Some(self.client.send("audio", params)?);
+        Ok(())
+    }
+
     pub fn loaded(&self) -> bool {
         self.ready && self.viewport.is_some() && self.loading.is_none()
     }
@@ -421,6 +445,7 @@ fn receive(
             Some("download") => Event::Download(crate::browser_downloads::Download::parse(
                 message["download"].clone(),
             )?),
+            Some("audio") => Event::Audio(serde_json::from_value(message["audio"].clone())?),
             Some("error") => Event::Error(format!(
                 "{}: {}",
                 message["error"]["code"]
@@ -453,6 +478,32 @@ fn receive(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browser_stream_audio_is_typed_and_rejects_incomplete_state() {
+        let (sender, receiver) = async_channel::unbounded();
+        let pending = Mutex::new(HashSet::new());
+        receive(
+            b"{\"event\":\"audio\",\"audio\":{\"muted\":true,\"playingAudio\":false}}\n".as_slice(),
+            &sender,
+            &pending,
+        )
+        .unwrap();
+        assert!(matches!(
+            receiver.try_recv().unwrap(),
+            Event::Audio(Audio {
+                muted: true,
+                playing_audio: false
+            })
+        ));
+        for state in [
+            json!({"muted":false}),
+            json!({"muted":"false","playingAudio":false}),
+        ] {
+            let message = format!("{}\n", json!({"event":"audio","audio":state}));
+            assert!(receive(message.as_bytes(), &sender, &pending).is_err());
+        }
+    }
 
     #[test]
     fn browser_stream_decodes_bounded_download_records() {

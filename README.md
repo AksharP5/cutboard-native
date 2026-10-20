@@ -120,7 +120,17 @@ Focus an editable field before using `ime`. It supports `preedit` with `text` an
 
 Use **Enter fullscreen** on a completed generated page, its own fullscreen control, or `embed_browser '{"id":"embed-id","operation":"fullscreen","input":{"enabled":true}}'`. Escape or **Exit fullscreen** restores the canvas and the window’s prior fullscreen state. Pass `enabled:false` to exit through CLI/MCP. Fullscreen uses the actual browser API and leaves drawing content and undo unchanged. Recheck `inspect` after the viewport changes before sending coordinates. On the measured WebKit runtime, exit page fullscreen before using a video’s own fullscreen control; a nested fullscreen request is rejected by WebKit.
 
-This host currently keeps audio muted. Fullscreen video uses a helper-only WebKit workaround that keeps invisible videos decoding; the cost of many offscreen videos remains unmeasured. Exact IME candidate placement, arbitrary marked selections, physical desktop IME acceptance, browser popups, platform clipboard integration and acceptance against external providers remain open in [the parity ledger](docs/parity.md).
+Browser audio starts muted. Choose **Enable browser audio** or **Mute browser audio** in the app menu, or use CLI/MCP:
+
+```sh
+cutboard-native --file diagram.excalidraw browser_audio '{}'
+cutboard-native --file diagram.excalidraw browser_audio '{"muted":false}'
+cutboard-native --file diagram.excalidraw browser_audio '{"muted":true}'
+```
+
+The response contains `muted` and `playingAudio`. Playback can be active while output is muted. This control affects every embed in the attached native window. It changes no drawing content or history, and browser restart always restores mute. After a timeout or disconnect, query the current state before choosing another change.
+
+Fullscreen video uses a helper-only WebKit workaround that keeps invisible videos decoding; the cost of many offscreen videos remains unmeasured. Exact IME candidate placement, arbitrary marked selections, physical desktop IME acceptance, browser popups, platform clipboard integration and acceptance against external providers remain open in [the parity ledger](docs/parity.md).
 
 ## Generate interactive pages
 
