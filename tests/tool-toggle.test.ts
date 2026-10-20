@@ -139,7 +139,7 @@ test("temporary-tool activations retain text ownership and finish the owner's dr
 
 test("unrecognized autoshape sketches allow source tool switching and finalize without a phantom undo", async () => {
   const source = await oracle();
-  expect(source.canSwitch({ ...getDefaultAppState(), activeTool: updateActiveTool(getDefaultAppState(), { type: "autoshape" }), newElement: null },
+  expect(source.canSwitch({ ...source.host.state, activeTool: updateActiveTool(source.host.state, { type: "autoshape" }), newElement: null },
     { ctrlKey: false, altKey: false, metaKey: false })).toBe(true);
   for (const input of ["h", "e"]) {
     const store = new DocumentStore(), hash = semanticDocumentHash(store.document);

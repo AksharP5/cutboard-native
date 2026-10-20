@@ -219,7 +219,7 @@ fn native_repeated_arrow_and_bucket_shortcuts_change_the_next_drawing_without_ex
                 .as_array()
                 .is_some_and(|elements| {
                     elements.iter().any(|element| {
-                        element["id"] == "outline" && element["backgroundColor"] == "#a5d8ff"
+                        element["isDeleted"] == false && element["backgroundColor"] == "#a5d8ff"
                     })
                 })
         })
@@ -232,6 +232,7 @@ fn native_repeated_arrow_and_bucket_shortcuts_change_the_next_drawing_without_ex
         |editor| {
             editor.snapshot.as_ref().is_some_and(|state| {
                 !state.dirty
+                    && editor.elements().count() == 1
                     && state.document["elements"]
                         .as_array()
                         .is_some_and(|elements| {
