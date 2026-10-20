@@ -157,6 +157,86 @@ fn element_content(scene: &Value) -> Value {
 }
 
 #[test]
+fn native_text_tool_uses_the_latest_idle_canvas_pointer() {
+    let service = Service::start();
+    service.call(
+        "create_elements",
+        json!({"elements":[
+            {"id":"old","type":"rectangle","x":400,"y":300,"width":160,"height":100},
+            {"id":"current","type":"rectangle","x":700,"y":300,"width":160,"height":100}
+        ]}),
+    );
+    service.call("set_tool", json!({"tool":"selection"}));
+    service.call("ui.pointer", json!({"phase":"move","x":480,"y":350}));
+    service.call("save", json!({}));
+    let platform = gpui_platform::current_platform(true);
+    let mut app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(29),
+        Some("native_text_stationary_pointer"),
+        platform.text_system(),
+    );
+    let _shutdown = QuitOnDrop(app.clone());
+    text_input::register_fonts(app.text_system()).unwrap();
+    app.update(text_input::bind_keys);
+    let (client, events) = service.client();
+    let (editor, cx) = app.add_window_view(|window, cx| service.editor(client, events, window, cx));
+    cx.simulate_resize(size(px(1440.), px(900.)));
+    wait_for(cx, &editor, "stationary pointer initial state", |e| {
+        e.tool() == "selection" && e.elements().count() == 2
+    });
+    cx.simulate_mouse_move(
+        point(px(780.), px(350.)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    assert_eq!(cx.read_entity(&editor, |e, _| e.pointer), (780., 350.));
+    for (activation, scroll, target) in [
+        ("t", 0., "current"),
+        ("8", 300., "old"),
+        ("toolbar", 0., "current"),
+    ] {
+        if activation != "t" {
+            cx.simulate_keystrokes("v");
+            wait_for(cx, &editor, "selection before stationary text", |e| {
+                e.tool() == "selection"
+            });
+            service.call("set_viewport", json!({"scrollX":scroll}));
+            wait_for(cx, &editor, "pan under the stationary pointer", |e| {
+                e.scroll.0 == scroll
+            });
+        }
+        if activation == "toolbar" {
+            draw(cx, &editor);
+            let text_button = cx.debug_bounds("text").unwrap().center();
+            for position in [point(px(-20.), px(-20.)), text_button] {
+                cx.simulate_mouse_move(position, MouseButton::Left, Modifiers::none());
+                assert_eq!(
+                    cx.read_entity(&editor, |e, _| e.canvas_pointer),
+                    Some(point(px(780.), px(350.))),
+                    "Leaving the canvas must retain its last source hover position"
+                );
+            }
+            click(cx, &editor, "text");
+        } else {
+            cx.simulate_keystrokes(activation);
+        }
+        wait_for(cx, &editor, "stationary text tool", |e| e.tool() == "text");
+        assert_eq!(
+            cx.read_entity(&editor, |e, _| {
+                e.snapshot.as_ref().unwrap().ui["textToolHover"].clone()
+            }),
+            json!({"type":"container","elementId":target}),
+            "Text activation {activation} must use the current canvas pointer"
+        );
+        assert!(cx.read_entity(&editor, |e, _| {
+            e.text_feedback_layer.is_some()
+                && e.dialog.is_none()
+                && !e.snapshot.as_ref().unwrap().dirty
+        }));
+    }
+}
+
+#[test]
 fn native_text_drag_sets_width_and_reset_keeps_the_editor_and_caret() {
     let service = Service::start();
     let platform = gpui_platform::current_platform(true);

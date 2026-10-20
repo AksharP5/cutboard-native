@@ -176,6 +176,7 @@ struct Editor {
     error: Option<String>,
     status: String,
     pointer: (f64, f64),
+    canvas_pointer: Option<Point<Pixels>>,
     pending_text: bool,
     pending_text_up: bool,
     pending_text_edit: Option<TextEditStart>,
@@ -579,6 +580,7 @@ impl Editor {
             error: None,
             status: "Connecting to document".into(),
             pointer: (0., 0.),
+            canvas_pointer: None,
             pending_text: false,
             pending_text_up: false,
             pending_text_edit: None,
@@ -814,6 +816,9 @@ impl Editor {
             return;
         }
         self.commit_text(cx);
+        if tool == "text" {
+            self.seed_pointer(window.modifiers());
+        }
         self.invalidate_text_requests();
         self.drawing = false;
         self.more_tools = false;
@@ -826,6 +831,16 @@ impl Editor {
         }
         self.client.send("set_tool", json!({"tool":tool}));
         self.focus.focus(window, cx);
+    }
+    fn seed_pointer(&self, modifiers: gpui::Modifiers) {
+        if self.drawing || self.pan.is_some() {
+            return;
+        }
+        let Some(position) = self.canvas_pointer else {
+            return;
+        };
+        let (x, y) = self.world(position);
+        self.client.send_pointer_move(json!({"phase":"move","x":x,"y":y,"shift":modifiers.shift,"alt":modifiers.alt,"ctrl":modifiers.control||modifiers.platform}));
     }
     fn invalidate_text_requests(&mut self) {
         self.pending_text = false;
@@ -1009,6 +1024,7 @@ impl Editor {
         self.client.send_with_context("ui.pointer",json!({"phase":"down","x":x,"y":y,"button":0,"shift":event.modifiers.shift,"alt":event.modifiers.alt,"ctrl":event.modifiers.control,"clickCount":event.click_count}),self.text_request);
     }
     fn movement(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.canvas_pointer = Some(event.position);
         self.pointer = self.world(event.position);
         if let Some((start, pan)) = self.pan {
             self.scroll = (
@@ -1291,6 +1307,7 @@ impl Editor {
                 if k == "9" {
                     self.tool_select("image", window, cx);
                 } else if k != "enter" && k != "space" {
+                    self.seed_pointer(m);
                     self.client
                         .send("ui.key", json!({"key":k,"shift":m.shift,"alt":m.alt}));
                 }
