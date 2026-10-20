@@ -1550,6 +1550,8 @@ export class DocumentStore {
           this.finishGesture(); this.document.appState = { ...this.document.appState, croppingElementId: null };
           this.revision++; this.refreshDirty(); return { handled: true, croppingElementId: null, revision: this.revision };
         }
+        // Source deselect and tool-switch gates ignore Escape while this preview is newElement.
+        if (p.key.toLowerCase() === "escape" && this.drawShape?.preview) return { handled: false, revision: this.revision };
         if (!this.textSession && p.key.toLowerCase() === "enter") {
           const scene = this.scene(), state = this.appState(), selected = scene.getSelectedElements(state);
           const element = selected.length === 1 ? selected[0] : null;

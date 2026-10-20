@@ -3,9 +3,11 @@ import { loadImage } from "@napi-rs/canvas";
 import { rasterizeSvg } from "./fixtures/render-svg";
 import { ELEMENT_PENDING_DRAW_SHAPE_OPACITY, updateActiveTool } from "@excalidraw/common";
 import { createRedoAction, createUndoAction } from "@excalidraw/excalidraw/actions/actionHistory";
+import { actionFinalize } from "@excalidraw/excalidraw/actions/actionFinalize";
 import { snapScrollToDevicePixels } from "@excalidraw/excalidraw/renderer/helpers";
 import { CaptureUpdateAction } from "@excalidraw/element";
 import { NativeDrawShape } from "../engine/draw-shape";
+import { resolveShortcut } from "../engine/actions";
 import { DocumentStore } from "../engine/document";
 import { parseDocument, serializeDocument } from "../engine/files";
 import { semanticDocumentHash } from "../engine/history";
@@ -80,6 +82,59 @@ test("shared snapshots show the source rectangle preview without provisional sav
   await store.execute("ui.pointer", { phase: "up", x: 999, y: 999 }, human);
   await store.execute("undo"); expect(live(store)).toHaveLength(0); expect(await store.execute("undo")).toMatchObject({ changed: false });
   await store.execute("redo"); expect(live(store)).toHaveLength(1);
+});
+
+test("recognized Escape matches the source keyboard gate and retains preview, trail and redo until one release capture", async () => {
+  const state = sourceState(), scene = new Scene([]), source = new NativeDrawShape({ scene, state });
+  try {
+    source.start(...rectanglePath[0]);
+    for (const [x, y] of rectanglePath.slice(1)) source.move(x, y);
+    const pendingState = { ...state, newElement: source.preview };
+    expect(source.preview?.type).toBe("rectangle");
+    expect(await resolveShortcut({ elements: [], appState: pendingState }, { key: "Escape" })).toBeNull();
+    expect(actionFinalize.keyTest?.({ key: "Escape" } as KeyboardEvent, pendingState, syncInvalidIndices([]), {} as never)).toBe(false);
+  } finally { source.cancel(); }
+
+  const store = new DocumentStore(parseDocument({ type: "excalidraw", version: 2, elements: [
+    { id: "existing", type: "rectangle", x: 500, y: 300, width: 80, height: 60 },
+  ] }));
+  const baseline = semanticDocumentHash(store.document);
+  await store.execute("update_elements", { updates: [{ id: "existing", fields: { x: 520 } }] }); await store.execute("undo");
+  await sketch(store, rectanglePath);
+  const before = await store.snapshot(), document = structuredClone(store.document), ui = structuredClone(store.ui);
+  expect(before.canRedo).toBe(true); expect(before.canUndo).toBe(false); expect(before.layers).toHaveLength(3);
+  for (const phase of ["down", "up"] as const) {
+    expect(await store.execute("ui.key", { key: "Escape", phase }, human)).toMatchObject({ handled: false });
+    const after = await store.snapshot();
+    expect(store.document).toEqual(document); expect(store.ui).toEqual(ui); expect(after.revision).toBe(before.revision);
+    expect(after.layers).toBe(before.layers); expect(after.canUndo).toBe(false); expect(after.canRedo).toBe(true);
+    expect(after.dirty).toBe(before.dirty); expect(store.ui.tool).toBe("autoshape");
+  }
+  await store.execute("ui.pointer", { phase: "up", x: 999, y: 999 }, human);
+  expect(live(store)).toMatchObject([{ id: "existing", x: 500 }, { type: "rectangle", x: 40, y: 40, width: 200, height: 150 }]);
+  expect((await store.snapshot()).canRedo).toBe(false);
+  await store.execute("ui.pointer", { phase: "up", x: 999, y: 999 }, human);
+  await store.execute("undo"); expect(semanticDocumentHash(store.document)).toBe(baseline);
+  expect(await store.execute("undo")).toMatchObject({ changed: false });
+  await store.execute("redo"); expect(live(store)).toHaveLength(2);
+
+  await store.execute("undo"); await sketch(store, rectanglePath);
+  await store.execute("cancel_gesture", {}, human);
+  expect(semanticDocumentHash(store.document)).toBe(baseline); expect((await store.snapshot()).canRedo).toBe(true);
+  expect((await store.snapshot()).layers!.map(layer => layer.id)).toEqual(["existing"]);
+});
+
+test("the recognized-preview Escape guard retains the existing line and unrecognized cancellation policy", async () => {
+  for (const points of [linePath, smallPath]) {
+    const store = new DocumentStore();
+    await sketch(store, points);
+    expect((await store.snapshot()).layers).toHaveLength(1);
+    expect(await resolveShortcut({ elements: [], appState: sourceState() }, { key: "Escape" })).toEqual({ action: "deselect" });
+    await store.execute("ui.key", { key: "Escape" }, human);
+    expect(store.ui.tool).toBe("selection"); expect((await store.snapshot()).layers).toHaveLength(0);
+    await store.execute("ui.pointer", { phase: "up", x: 999, y: 999 }, human);
+    expect(live(store)).toHaveLength(0); expect((await store.snapshot()).canUndo).toBe(false); expect(store.dirty).toBe(false);
+  }
 });
 
 test("line and unrecognized sketches have only the source trail, while human history stays blocked", async () => {
