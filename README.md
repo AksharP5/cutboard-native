@@ -27,6 +27,8 @@ Installation adds **Cutboard Native** to Omarchy's Apps menu, available through 
 
 After a source update, run `bun run build` before reopening. New CLI, MCP and native connections check the engine’s startup identity. If `ENGINE_OUTDATED` appears, finish pending edits and generation jobs, save through the existing owner, close its clients, then stop the engine identified by its PID/file/socket and reopen. Existing owners keep working; the app does not restart engines or replay edits automatically. Native binaries built from different engine inputs also require rebuilding.
 
+Launcher failures show a silent desktop notification when the system notification service is available. Run `cutboard-native gui` in a terminal for full error details. Set `CUTBOARD_NO_NOTIFICATIONS=1` to suppress these notifications.
+
 Press Q or choose **Lock tool** to keep drawing with the current tool. Unlock returns to your preferred selection tool. Agents use `set_tool_lock` with `{"locked":true}` or `{"locked":false}`; changing the lock does not add a drawing undo step.
 
 ## Agent control

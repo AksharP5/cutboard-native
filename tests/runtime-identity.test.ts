@@ -10,7 +10,7 @@ import { fingerprintRuntime, runtimeIdentity, runtimeIdentitySchema, runtimeInpu
 
 const environment = (directory: string, extra: Record<string, string> = {}) => ({
   ...Object.fromEntries(Object.entries(Bun.env).filter((entry): entry is [string, string] => typeof entry[1] === "string")),
-  XDG_DATA_HOME: join(directory, "data"), XDG_STATE_HOME: join(directory, "state"), XDG_RUNTIME_DIR: join(directory, "run"), ...extra,
+  XDG_DATA_HOME: join(directory, "data"), XDG_STATE_HOME: join(directory, "state"), XDG_RUNTIME_DIR: join(directory, "run"), CUTBOARD_NO_NOTIFICATIONS: "1", ...extra,
 });
 
 async function cli(directory: string, args: string[], extra: Record<string, string> = {}) {

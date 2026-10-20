@@ -24,7 +24,7 @@ describe("external agent integration", () => {
   let transport: StdioClientTransport;
 
   function testEnvironment(overrides: Record<string, string> = {}) {
-    return { ...Object.fromEntries(Object.entries(Bun.env).filter((entry): entry is [string, string] => typeof entry[1] === "string")), XDG_DATA_HOME: join(directory, "data"), XDG_STATE_HOME: join(directory, "state"), XDG_RUNTIME_DIR: join(directory, "run"), ...overrides };
+    return { ...Object.fromEntries(Object.entries(Bun.env).filter((entry): entry is [string, string] => typeof entry[1] === "string")), XDG_DATA_HOME: join(directory, "data"), XDG_STATE_HOME: join(directory, "state"), XDG_RUNTIME_DIR: join(directory, "run"), CUTBOARD_NO_NOTIFICATIONS: "1", ...overrides };
   }
 
   async function cli(args: string[], stdin?: string, environment?: Record<string, string>) {

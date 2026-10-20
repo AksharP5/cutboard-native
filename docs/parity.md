@@ -32,6 +32,8 @@ Startup compatibility now uses an immutable process identity containing a protoc
 
 This is a source-update guard, not hot reload or state migration. Existing development processes can still perform deferred imports from their mutable checkout. Finish/save through the current owner before stopping an old engine; recovery files do not preserve all history, leases, generation or browser state. A release using an immutable source tree and broader upgrade/recovery acceptance remain open.
 
+GUI, file-association and deep-link startup errors now request a silent desktop notification while preserving stderr and the failing exit status. [Startup-error tests](../tests/startup-errors.test.ts) verify stale-owner preservation, escaped text, notification suppression, and bounded failure when the notifier is absent, broken or hung. Actual desktop notification presentation remains unverified.
+
 Native recovery tests now reproduce an agent takeover before snapshot delivery and an actual engine crash followed by reconnection. Unacknowledged local text remains in a private journal and can be edited, deferred, reloaded, kept as a separate copy in one undo step, or explicitly discarded. Canonical agent text remains intact. Journaling failures keep the draft in memory and guard window/document transitions; platform shutdown and disk-failure lifecycle acceptance remain open.
 
 Acceptance: open two different files through the installed launcher and CLI, keep both windows open, edit each through MCP, and confirm that only the intended file/window changes. Reconnect after engine exit without replaying a mutation. Restart after a crash and recover the last saved document. Verify stale socket and startup-lock handling without modifying another document or a shared directory.

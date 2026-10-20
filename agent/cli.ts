@@ -53,6 +53,7 @@ Examples:
 `;
 
 const paramsSchema = z.record(z.string(), z.unknown());
+let guiLaunch = false;
 
 async function main(args: string[]) {
   const { values, positionals } = parseArgs({
@@ -72,6 +73,7 @@ async function main(args: string[]) {
     return;
   }
   const [command = "gui", ...rest] = positionals;
+  guiLaunch = command === "gui" || /^[a-z][a-z\d+.-]*:/i.test(command);
   if (values.help || (command === "help" && !rest.length)) {
     process.stdout.write(usage);
     return;
@@ -226,10 +228,32 @@ async function requireNativeIdentity(executable: string) {
   } finally { clearTimeout(timer!); }
 }
 
+async function notifyStartupError(error: unknown, message: string) {
+  if (process.platform !== "linux" || process.env.CUTBOARD_NO_NOTIFICATIONS === "1" || !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY) return;
+  const executable = Bun.which("notify-send");
+  if (!executable) return;
+  const body = error instanceof RemoteError && error.code === "ENGINE_OUTDATED"
+    ? "ENGINE_OUTDATED: Save this drawing in its existing window or owning agent, close those clients, then restart that engine and reopen. The existing engine was left running."
+    : `${message.replace(/\s+/g, " ").slice(0, 320)}\nRun cutboard-native gui in a terminal for details.`;
+  const plain = body.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+  // AppImage library paths can break the system libnotify executable.
+  const { LD_LIBRARY_PATH: _libraries, LD_PRELOAD: _preload, ...env } = process.env;
+  try {
+    const child = Bun.spawn([executable, "--app-name=Cutboard Native", "--icon=cutboard-native", "--urgency=normal",
+      "--hint=boolean:suppress-sound:true", "--expire-time=12000", "--", "Cutboard Native could not open", plain],
+    { env, stdin: "ignore", stdout: "ignore", stderr: "ignore", timeout: 750, killSignal: "SIGKILL" });
+    await child.exited;
+  } catch {
+    // The original startup error is already on stderr if notifications are unavailable.
+  }
+}
+
 if (import.meta.main) {
-  await main(Bun.argv.slice(2)).catch((error: unknown) => {
+  await main(Bun.argv.slice(2)).catch(async (error: unknown) => {
     const code = error instanceof RemoteError ? `${error.code}: ` : "";
-    console.error(`cutboard-native: ${code}${error instanceof Error ? error.message : String(error)}`);
+    const message = `${code}${error instanceof Error ? error.message : String(error)}`;
+    console.error(`cutboard-native: ${message}`);
     process.exitCode = 1;
+    if (guiLaunch) await notifyStartupError(error, message);
   });
 }
