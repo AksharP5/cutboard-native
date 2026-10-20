@@ -43,8 +43,9 @@ import {
   bindBindingElementToFixedPoint, isBindableElement, isArrowElement, isNonDeletedElement, isLinearElement, isLinearElementType, LinearElementEditor, transformElements, bindOrUnbindBindingElement, renderEnvironment, getTransformHandles, computeBucketFillPolygon, isRestylableFill, getElementLineSegments, convertToShape, cropElement, getUncroppedImageElement,
   getContainerElement, getBoundTextElement, getTextElementAngle, computeBoundTextPosition, getBoundTextMaxWidth, isBoundToContainer, getSelectedGroupIdForElement, getContainerCenter, isValidTextContainer, isFrameLikeElement, isPathALoop, isElbowArrow, isTextBindableContainer, canCreateLinkFromElements, getLinkIdAndTypeFromSelection, getFrameChildren, getElementsInNewFrame, getElementsInResizingFrame, replaceAllElementsInFrame, addElementsToFrame, isCursorInFrame, isElementInFrame, updateFrameMembershipOfSelectedElements, getStickyNoteMinSize, getTransformHandlesFromCoords, getOmitSidesForEditorInterface, getSceneVersion,
 } from "./upstream";
-import { DEFAULT_STICKY_NOTE_SIZE, DEFAULT_UI_OPTIONS, DEFAULT_IMAGE_OPTIONS, DEFAULT_TRANSFORM_HANDLE_SPACING, FRAME_STYLE, capitalizeString, DRAGGING_THRESHOLD, MINIMUM_ARROW_SIZE, LINE_CONFIRM_THRESHOLD, COLOR_PALETTE, DEFAULT_ELEMENT_BACKGROUND_COLOR_INDEX, applyDarkModeFilter, normalizeLink, getStrokeWidthByKey, getGridPoint, sceneCoordsToViewportCoords, viewportCoordsToSceneCoords, isSelectionLikeTool, updateActiveTool, ROUNDNESS, type EditorInterface } from "@excalidraw/common";
+import { ARROW_TYPE, DEFAULT_STICKY_NOTE_SIZE, DEFAULT_UI_OPTIONS, DEFAULT_IMAGE_OPTIONS, DEFAULT_TRANSFORM_HANDLE_SPACING, FRAME_STYLE, capitalizeString, DRAGGING_THRESHOLD, MINIMUM_ARROW_SIZE, LINE_CONFIRM_THRESHOLD, COLOR_PALETTE, DEFAULT_ELEMENT_BACKGROUND_COLOR_INDEX, applyDarkModeFilter, normalizeLink, getStrokeWidthByKey, getGridPoint, sceneCoordsToViewportCoords, viewportCoordsToSceneCoords, isSelectionLikeTool, updateActiveTool, ROUNDNESS, type EditorInterface } from "@excalidraw/common";
 import { TOGGLE_TOOLS } from "@excalidraw/excalidraw/components/Tools";
+import { AppBucketFill } from "@excalidraw/excalidraw/components/App.bucketFill";
 import { AppFlowchart } from "@excalidraw/excalidraw/components/App.flowchart";
 import { AppSelectionTool } from "@excalidraw/excalidraw/components/App.selectionTool";
 import { AppModifiers } from "@excalidraw/excalidraw/components/App.modifiers";
@@ -73,7 +74,7 @@ export type EditorUi = {
   chartDialog?: { id: string; rawText: string; data: Spreadsheet; chartTypes: { type: "bar" | "line" | "radar"; label: string }[]; colorSeed: number };
 };
 type SavedState = { document: SceneDocument; ui: EditorUi; contentHash: string };
-type ToolActivation = { toggle: boolean };
+type ToolActivation = { toggle: boolean; arrowType?: AppState["currentItemArrowType"]; bucketColorCycle?: true };
 type DraggedSelectionState = Pick<PointerDownState, "originalElements" | "hit" | "drag" | "withCmdOrCtrl">;
 type SelectionBox = { element: NonNullable<AppState["selectionElement"]>; pointer: Pick<PointerDownState, "boxSelection" | "withCmdOrCtrl"> & { hit: Pick<PointerDownState["hit"], "element"> } };
 type Gesture = { before: SavedState; x: number; y: number; ids: string[]; kind: "move" | "create" | "marquee" | "erase" | "resize" | "rotate" | "vertex" | "midpoint" | "lasso" | "bucket" | "crop" | "text"; owner?: string; draftId?: string; originals?: ExcalidrawElement[]; corner?: number; pointIndex?: number; moved?: boolean; handle?: Parameters<typeof transformElements>[1]; resizeOffset?: readonly [number, number]; pointerOrigin?: { x: number; y: number }; points?: [number, number][]; cycleTargetId?: string; selectionPointer?: DraggedSelectionState; selectionBox?: SelectionBox };
@@ -1050,7 +1051,7 @@ export class DocumentStore {
     return { enginePid: process.pid, revision: this.revision, document: cloneDocument ? clone(this.document) : this.document, ui: { ...clone(this.ui), generationJobs: this.generations.list("local").map(({ owned: _owned, ...job }) => job), gridLines: this.ui.gridSize ? gridDisplayList({ width: this.ui.width, height: this.ui.height, zoom: this.ui.zoom, scrollX: this.ui.scrollX, scrollY: this.ui.scrollY, theme: this.ui.theme, gridSize: this.ui.gridSize, gridStep: state.gridStep, scale: this.ui.scale }) : [], embeds, fontPreview: this.fontPreview ? { fontFamily: this.fontPreview.fontFamily, skipped: this.fontPreview.skipped } : null, selectionOutlines, editingGroupId: state.editingGroupId, selectedGroupIds: state.selectedGroupIds, editingTextGeometry, editingTextStyle, editingLayer, editingTextLayer, textFeedbackLayer, hints: nativeHints(state, new Scene(elements, { skipValidation: true }), this.modifiers, this.selectionTool(), this.gesture?.handle), editingTextColor: editingText ? tinycolor(applyDarkModeFilter(editingText.strokeColor, this.ui.theme === "dark")).toHex8String() : undefined, selectionBounds: selected.length ? getCommonBounds(selected) : null, selectionAngle: selected.length === 1 ? selected[0]!.angle : 0, croppingElementId: this.document.appState.croppingElementId ?? null, handles: this.selectionHandles(elements, state), linearPoints: this.linearPoints(elements, state), linearMidpoints: this.linearMidpoints(elements, state), background: documentBackground({ ...this.document.appState, theme: this.ui.theme }) }, layers: this.rendered.layers, filePath: this.filePath, dirty: this.dirty, persistenceError: this.preferencesError ?? this.persistenceError, recovery: this.recovery, canUndo: this.history.canUndo, canRedo: this.history.canRedo };
   }
   async execute(methodName: string, input: unknown = {}, context?: { clientId: string }, activation?: ToolActivation): Promise<unknown> {
-    const tracksPreferences = this.preferencesStore && (methodName === "set_style" || methodName === "run_action" || methodName === "batch" || methodName === "set_viewport" && !!input && typeof input === "object" && "theme" in input);
+    const tracksPreferences = this.preferencesStore && (methodName === "set_style" || methodName === "run_action" || methodName === "batch" || methodName === "set_tool" && activation?.arrowType !== undefined || methodName === "set_viewport" && !!input && typeof input === "object" && "theme" in input);
     const before = tracksPreferences ? appPreferences(this.appState()) : null;
     const previousRevision = this.revision, previousTool = this.ui.tool;
     const preview = this.fontPreview, previewContext = preview ? this.fontPreviewContext() : null;
@@ -1148,7 +1149,8 @@ export class DocumentStore {
       const action = parseParams("run_action", input);
       return this.formatText([parseTextFormattingAction(action.name, action.data)]);
     }
-    const preserveInteraction = ["get_generations", "generation_partial", "generation_finish", "generation_cancel", "generation_claim", "get_embeds", "set_active_embed", "ui.embed_fullscreen", "preview_font", "ping", "commands", "get_actions", "get_context_menu", "select_link_target", "set_link_url", "confirm_element_link", "cancel_element_link", "get_tools", "get_locales", "set_language", "inspect_file", "follow_link", "get_color_palette", "sample_color", "get_stats", "search", "set_interface", "subscribe", "get_state", "get_scene", "get_selection", "library_get", "library_add", "library_remove", "library_import", "asset_search", "asset_list", "asset_cancel", "export_file", "library_export", "chart_preview", "chart_close", "ui.key", "ui.pointer", "ui.animate", "set_viewport", "ui.scroll", "set_tool_lock", "begin_text_edit", "update_text", "finish_text_edit", "cancel_gesture", "finalize", "discard_changes"].includes(method);
+    const preserveInteraction = ["get_generations", "generation_partial", "generation_finish", "generation_cancel", "generation_claim", "get_embeds", "set_active_embed", "ui.embed_fullscreen", "preview_font", "ping", "commands", "get_actions", "get_context_menu", "select_link_target", "set_link_url", "confirm_element_link", "cancel_element_link", "get_tools", "get_locales", "set_language", "inspect_file", "follow_link", "get_color_palette", "sample_color", "get_stats", "search", "set_interface", "subscribe", "get_state", "get_scene", "get_selection", "library_get", "library_add", "library_remove", "library_import", "asset_search", "asset_list", "asset_cancel", "export_file", "library_export", "chart_preview", "chart_close", "ui.key", "ui.pointer", "ui.animate", "set_viewport", "ui.scroll", "set_tool_lock", "begin_text_edit", "update_text", "finish_text_edit", "cancel_gesture", "finalize", "discard_changes"].includes(method)
+      || method === "run_action" && activation?.bucketColorCycle === true && parseParams("run_action", input).name === "changeBucketFillBackgroundColor";
     if (this.textSession && !preserveInteraction && method !== "set_tool") throw new EngineError("BUSY", `Text element ${this.textSession.elementId} is being edited. Finish or cancel that text session before editing the document.`);
     if (this.textSession && this.textSession.owner !== owner && ["preview_font", "ui.key", "ui.pointer", "update_text", "finish_text_edit", "set_tool", "set_tool_lock", "finalize"].includes(method) && !(method === "finish_text_edit" && parseParams("finish_text_edit", input).takeover)) throw new EngineError("BUSY", "This text edit belongs to another connected client. Finish it with takeover:true before starting another edit.");
     if (method === "ui.pointer" && !this.ui.viewMode) {
@@ -1503,7 +1505,11 @@ export class DocumentStore {
             const state = this.appState();
             if (state.newElement || state.selectionElement || state.selectedElementsAreBeingDragged
               || this.gesture?.kind === "create" || this.gesture?.kind === "text" || this.gesture?.selectionBox || this.gesture?.selectionPointer?.drag.hasOccurred) return { handled: false, revision: this.revision };
-            return this.execute("set_tool", { tool: shortcut.tool }, context, { toggle: true });
+            if (shortcut.tool === "bucketfill" && state.activeTool.type === "bucketfill") return this.cycleBucketColor(context);
+            const arrowType = shortcut.tool === "arrow" && state.activeTool.type === "arrow"
+              ? state.currentItemArrowType === ARROW_TYPE.sharp ? ARROW_TYPE.round : state.currentItemArrowType === ARROW_TYPE.round ? ARROW_TYPE.elbow : ARROW_TYPE.sharp
+              : undefined;
+            return this.execute("set_tool", { tool: shortcut.tool }, context, { toggle: true, arrowType });
           }
         }
         if (lockShortcut && !this.textSession) return this.execute("set_tool_lock", { locked: !this.ui.toolLocked }, context);
@@ -1951,6 +1957,7 @@ export class DocumentStore {
       ? updateActiveTool(state, { ...tool, lastActiveTool: state.activeTool })
       : updateActiveTool(state, tool);
     this.document.appState = { ...this.document.appState, activeTool, textToolHover: null, snapLines: [], originSnapOffset: null, activeEmbeddable: null, frameToHighlight: null,
+      ...(activation?.arrowType !== undefined ? { currentItemArrowType: activation.arrowType } : {}),
       ...(!isLinearElementType(activeTool.type) ? { suggestedBinding: null } : {}),
       ...(activeTool.type !== "selection" ? { multiElement: null } : {}),
     };
@@ -1962,9 +1969,25 @@ export class DocumentStore {
     });
     this.ui.tool = activeTool.type; this.ui.toolLocked = activeTool.locked; this.ui.lassoFromSelection = activeTool.fromSelection;
     this.ui.textToolHover = null; this.ui.textSizing = null;
+    if (activation?.arrowType !== undefined) this.ui.style = { ...this.ui.style, arrowType: activation.arrowType };
     delete this.ui.snapLines;
     if (activeTool.type !== "selection") delete this.ui.multiElementId;
     return { tool: this.ui.tool, locked: this.ui.toolLocked };
+  }
+  private async cycleBucketColor(context?: { clientId: string }) {
+    const requests: Params<"run_action">[] = [];
+    const values = { state: this.appState(), actionManager: { executeAction: (action: { name: string }, _source: unknown, data: unknown) => { requests.push({ name: action.name, data }); } } };
+    const host = new Proxy(values, { get(target, property, receiver) {
+      if (!(property in target)) throw new EngineError("UPSTREAM_HOST_CHANGED", `Bucket color cycle requires ${String(property)}`);
+      return Reflect.get(target, property, receiver);
+    } });
+    new AppBucketFill(host as unknown as ConstructorParameters<typeof AppBucketFill>[0]).cycleBackgroundColor();
+    const request = requests[0];
+    if (requests.length !== 1 || request?.name !== "changeBucketFillBackgroundColor") throw new EngineError("UPSTREAM_HOST_CHANGED", "Bucket color cycle action changed");
+    const result = await this.execute("run_action", request, context, { toggle: false, bucketColorCycle: true });
+    // Cancelling an armed click must retain the newly chosen drawing default.
+    if (this.gesture?.kind === "bucket") this.gesture.before.document.appState = { ...this.gesture.before.document.appState, currentItemBackgroundColor: this.appState().currentItemBackgroundColor };
+    return result;
   }
   private async finishEditingForViewMode() {
     const owner = this.textSession?.owner ?? this.gesture?.owner ?? "local";

@@ -31,6 +31,8 @@ Launcher failures show a silent desktop notification when the system notificatio
 
 Press Q or choose **Lock tool** to keep drawing with the current tool. Unlock returns to your preferred selection tool. Agents use `set_tool_lock` with `{"locked":true}` or `{"locked":false}`; changing the lock does not add a drawing undo step.
 
+Press H or E again to return from Hand or Eraser to your previous tool. Repeated A or 5 cycles arrow styles; repeated B cycles bucket-fill colors. These default changes leave existing elements and drawing undo unchanged.
+
 ## Agent control
 
 Every command accepts JSON and uses the same document as the native app. Use `--file` or `--socket` consistently to choose the document.

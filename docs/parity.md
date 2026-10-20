@@ -64,6 +64,8 @@ Tool locking now shares the source `updateActiveTool` transition across Q and to
 
 Hand and Eraser shortcuts now use source return-to-last state. [Tool activation tests](../tests/tool-toggle.test.ts) compare the actual source callback for H/E toggling, idempotent explicit activation, retained lock state, selection cleanup, drawing guards, view mode, text ownership and redo. Repeated Rectangle and Free draw shortcuts remain idempotent. Native event acceptance for the new H/E path is pending the rebuilt app check.
 
+Repeated A/5 now cycles the source arrow defaults; repeated B calls the actual source bucket-color controller and its `EVENTUALLY` property action. [Shortcut-style comparisons](../tests/tool-shortcut-style.test.ts) verify source defaults, the next drawn arrow/fill, unchanged selected elements, retained redo, armed bucket-click completion/cancellation and persisted defaults. Ordinary tool selection does not cycle. Cursor-adjacent shortcut hints and autoshape recognition previews remain open.
+
 Acceptance: draw each of the 19 [upstream tools](../upstream/excalidraw/packages/excalidraw/types.ts), including negative-direction drags, click creation, Shift constraints, cancellation, and repeated drawing with tool lock on/off. Compare the scene and visible feedback. See [App.drawshape](../upstream/excalidraw/packages/excalidraw/components/App.drawshape.ts), [App.toolDrag](../upstream/excalidraw/packages/excalidraw/components/App.toolDrag.ts), and [App.bucketFill](../upstream/excalidraw/packages/excalidraw/components/App.bucketFill.ts).
 
 ### E02. Selection, groups, handles, and transforms: OPEN

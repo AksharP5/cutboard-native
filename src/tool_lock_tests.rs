@@ -154,3 +154,94 @@ fn native_temporary_tool_shortcuts_return_to_previous_and_toolbar_choices_are_id
     );
     assert!(cx.read_entity(&editor, |editor, _| editor.error.is_none()));
 }
+
+#[test]
+fn native_repeated_arrow_and_bucket_shortcuts_change_the_next_drawing_without_extra_undo() {
+    let service = Service::start();
+    service.call("create_elements", json!({"elements":[{"id":"outline","type":"rectangle","x":420,"y":300,"width":180,"height":120,"backgroundColor":"transparent"}]}));
+    service.call("save", json!({}));
+    let platform = gpui_platform::current_platform(true);
+    let mut app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(83),
+        Some("native_tool_styles"),
+        platform.text_system(),
+    );
+    let _shutdown = QuitOnDrop(app.clone());
+    text_input::register_fonts(app.text_system()).unwrap();
+    app.update(text_input::bind_keys);
+    let (client, events) = service.client();
+    let (editor, cx) = app.add_window_view(|window, cx| service.editor(client, events, window, cx));
+    cx.simulate_resize(size(px(1440.), px(900.)));
+    wait_for(cx, &editor, "saved outline", |editor| {
+        editor.elements().count() == 1 && editor.snapshot.as_ref().is_some_and(|state| !state.dirty)
+    });
+    cx.simulate_keystrokes("a");
+    wait_for(cx, &editor, "arrow tool", |editor| editor.tool() == "arrow");
+    cx.simulate_keystrokes("a");
+    wait_for(cx, &editor, "elbow arrow default", |editor| {
+        editor
+            .snapshot
+            .as_ref()
+            .is_some_and(|state| state.ui["style"]["arrowType"] == "elbow")
+    });
+    let start = point(px(700.), px(450.));
+    let end = point(px(850.), px(550.));
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+    wait_for(cx, &editor, "new elbow arrow", |editor| {
+        editor.elements().count() == 2
+    });
+    let scene = service.call("get_scene", json!({"type":"arrow"}));
+    assert_eq!(scene["elements"][0]["elbowed"], true);
+    cx.simulate_keystrokes("ctrl-z");
+    wait_for(cx, &editor, "arrow undo", |editor| {
+        editor.elements().count() == 1
+    });
+    cx.simulate_keystrokes("b");
+    wait_for(cx, &editor, "bucket tool", |editor| {
+        editor.tool() == "bucketfill"
+    });
+    cx.simulate_keystrokes("b");
+    wait_for(cx, &editor, "cycled bucket color", |editor| {
+        editor
+            .snapshot
+            .as_ref()
+            .is_some_and(|state| state.ui["style"]["backgroundColor"] == "#a5d8ff")
+    });
+    let state = service.call("get_state", json!({}));
+    assert_eq!(state["dirty"], false);
+    assert_eq!(state["canRedo"], true);
+    cx.simulate_click(point(px(500.), px(350.)), Modifiers::none());
+    wait_for(cx, &editor, "blue bucket fill", |editor| {
+        editor.snapshot.as_ref().is_some_and(|state| {
+            state.document["elements"]
+                .as_array()
+                .is_some_and(|elements| {
+                    elements.iter().any(|element| {
+                        element["id"] == "outline" && element["backgroundColor"] == "#a5d8ff"
+                    })
+                })
+        })
+    });
+    cx.simulate_keystrokes("ctrl-z");
+    wait_for(
+        cx,
+        &editor,
+        "one fill undo restores saved outline",
+        |editor| {
+            editor.snapshot.as_ref().is_some_and(|state| {
+                !state.dirty
+                    && state.document["elements"]
+                        .as_array()
+                        .is_some_and(|elements| {
+                            elements.iter().any(|element| {
+                                element["id"] == "outline"
+                                    && element["backgroundColor"] == "transparent"
+                            })
+                        })
+            })
+        },
+    );
+    assert!(cx.read_entity(&editor, |editor, _| editor.error.is_none()));
+}
