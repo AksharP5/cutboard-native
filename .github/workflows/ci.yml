@@ -19,7 +19,17 @@ jobs:
       - uses: astral-sh/setup-uv@v7
       - run: bun run scripts/native-fonts.ts --check
       - run: bun run typecheck
-      - run: command -v chromium || command -v chromium-browser || command -v google-chrome
+      - name: Configure Chromium for isolated fixture tests
+        run: |
+          browser=$(command -v chromium || command -v chromium-browser || command -v google-chrome)
+          mkdir -p "$RUNNER_TEMP/cutboard-browser"
+          cat > "$RUNNER_TEMP/cutboard-browser/chromium" <<'SH'
+          #!/bin/sh
+          exec "$CUTBOARD_TEST_BROWSER" --no-sandbox "$@"
+          SH
+          chmod +x "$RUNNER_TEMP/cutboard-browser/chromium"
+          echo "CUTBOARD_TEST_BROWSER=$browser" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/cutboard-browser" >> "$GITHUB_PATH"
       - run: bun test
   native:
     runs-on: ubuntu-latest

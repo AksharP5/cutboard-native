@@ -69,7 +69,7 @@ export async function parseMermaidElements(definition: string, options: { fontSi
         boundedOutput(child.stdout, OUTPUT_LIMIT), boundedOutput(child.stderr, 256 * 1024), child.exited,
       ]).catch(error => { child.kill("SIGKILL"); throw error; });
       if (timedOut) throw new EngineError("MERMAID_TIMEOUT", "Mermaid layout exceeded 15 seconds");
-      if (exitCode !== 0) throw new EngineError("MERMAID_HOST_FAILED", `Chromium layout failed: ${stderr.trim().slice(-2000)}`);
+      if (exitCode !== 0) throw new EngineError("MERMAID_HOST_FAILED", `Chromium layout failed: ${stderr.trim().slice(0, 4000)}`);
       output = stdout;
     } finally { clearTimeout(timer); }
     const { document } = parseHTML(output);
