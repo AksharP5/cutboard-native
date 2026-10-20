@@ -1,4 +1,4 @@
-use gpui::{Context, Div, ElementId, div, prelude::*, px, rgb};
+use gpui::{ClipboardItem, Context, Div, ElementId, div, prelude::*, px, rgb};
 use serde_json::{Value, json};
 
 use super::Editor;
@@ -289,7 +289,95 @@ pub fn inspector(editor: &Editor, cx: &mut Context<Editor>) -> Div {
         .flex()
         .flex_col()
         .gap_3()
-        .p_3()
+        .p_3();
+    if let [element] = selected_targets.as_slice()
+        && let Some(id) = element["id"].as_str()
+    {
+        let id = id.to_owned();
+        if element["type"] == "magicframe" {
+            body = body
+                .child(
+                    editor
+                        .button(
+                            "generation-begin",
+                            editor
+                                .locale
+                                .text("labels.convertToCode", "Convert to code"),
+                            false,
+                        )
+                        .debug_selector(|| "generation-begin".to_owned())
+                        .on_click(cx.listener(move |editor, _, _, _| {
+                            editor
+                                .client
+                                .send("generation_begin", json!({"frameId":id}));
+                        })),
+                )
+                .child(
+                    div()
+                        .debug_selector(|| "generation-agent-required".to_owned())
+                        .text_size(px(12.))
+                        .text_color(rgb(palette.muted))
+                        .child("Your agent generates the code."),
+                );
+        } else if element["type"] == "iframe" {
+            let job = editor
+                .snapshot
+                .as_ref()
+                .and_then(|state| state.ui["generationJobs"].as_array())
+                .and_then(|jobs| jobs.iter().find(|job| job["iframeId"] == id));
+            if let Some(job_id) = job.and_then(|job| job["jobId"].as_str()) {
+                let job_id = job_id.to_owned();
+                body = body
+                    .child(
+                        div()
+                            .debug_selector(|| "generation-waiting".to_owned())
+                            .text_size(px(12.))
+                            .text_color(rgb(palette.muted))
+                            .child("Waiting for agent"),
+                    )
+                    .child(
+                        editor
+                            .button("generation-cancel", "Cancel", false)
+                            .debug_selector(|| "generation-cancel".to_owned())
+                            .on_click(cx.listener(move |editor, _, _, _| {
+                                editor
+                                    .client
+                                    .send("generation_claim", json!({"jobId":job_id}));
+                            })),
+                    );
+            } else if element["customData"]["generationData"]["status"] == "done"
+                && element["customData"]["generationData"]["html"].is_string()
+            {
+                body = body.child(
+                    editor
+                        .button(
+                            "generation-copy-source",
+                            editor
+                                .locale
+                                .text("labels.copySource", "Copy source to clipboard"),
+                            false,
+                        )
+                        .debug_selector(|| "generation-copy-source".to_owned())
+                        .on_click(cx.listener(move |editor, _, _, cx| {
+                            let source = editor
+                                .elements()
+                                .find(|element| element["id"] == id)
+                                .filter(|element| {
+                                    element["customData"]["generationData"]["status"] == "done"
+                                })
+                                .and_then(|element| {
+                                    element["customData"]["generationData"]["html"].as_str()
+                                })
+                                .map(str::to_owned);
+                            if let Some(source) = source {
+                                cx.write_to_clipboard(ClipboardItem::new_string(source));
+                            }
+                        })),
+                );
+            }
+        }
+    }
+    body = body
         .child(colors(
             editor,
             &targets,

@@ -15,6 +15,7 @@ import { layoutClipboardText, prepareClipboardPaste, type PreparedClipboardPaste
 import { SceneHitTest } from "./hit";
 import { layoutEmbeds } from "./embed-layout";
 import { EmbedGenerationCache } from "./embed-generation";
+import { GenerationController } from "./generation";
 import { gridDisplayList } from "./grid";
 import { resolveEmbed } from "./embeds";
 import { isTextFormattingAction, parseTextFormattingAction, textFormattingState, textStyleActions, type TextFormattingAction } from "./text-format";
@@ -33,7 +34,7 @@ import tinycolor from "tinycolor2";
 import { exportDocument, importDocument, parseDocument, serializeDocument, type SceneDocument } from "./files";
 import { documentBackground, renderLayers, renderDocumentSvg, renderEditingLayer, renderEditingTextLayer } from "./render";
 import {
-  Scene, BoundElement, isFlowchartNodeElement, getFrameChildrenInsertionIndex, convertToExcalidrawElements, newElement, newElementWith, newTextElement, newEmbeddableElement, isUsingAdaptiveRadius, dragNewElement, duplicateElement, duplicateElements,
+  Scene, BoundElement, isFlowchartNodeElement, getFrameChildrenInsertionIndex, convertToExcalidrawElements, newElement, newElementWith, newTextElement, newEmbeddableElement, newIframeElement, isUsingAdaptiveRadius, dragNewElement, duplicateElement, duplicateElements,
   getCommonBounds, getElementAbsoluteCoords, getResizeOffsetXY, getDefaultAppState, alignElements, distributeElements, isInvisiblySmallElement, isElementInViewport,
   syncInvalidIndices, syncMovedIndices, updateBoundElements,
   fixBindingsAfterDeletion, fixDuplicatedBindingsAfterDuplication,
@@ -101,6 +102,29 @@ export class DocumentStore {
   private browserCapture: { id: string; owner: string } | null = null;
   private pendingEmbedVersion: string | null = null;
   private readonly embedGenerations = new EmbedGenerationCache();
+  private readonly generations = new GenerationController({
+    scene: () => this.scene(),
+    insertIframe: ({ sceneX, sceneY, width, height }) => {
+      const scene = this.scene(), state = this.appState();
+      const [x, y] = getGridPoint(sceneX, sceneY, this.modifiers.get().ctrlOrCmd ? null : this.ui.gridSize as NullableGridSize);
+      const element = newIframeElement({ type: "iframe", x, y, width, height,
+        strokeColor: "transparent", backgroundColor: "transparent", fillStyle: state.currentItemFillStyle,
+        strokeWidth: getStrokeWidthByKey("iframe", state.currentItemStrokeWidthKey), strokeStyle: state.currentItemStrokeStyle,
+        roughness: state.currentItemRoughness, opacity: state.currentItemOpacity, locked: false,
+        roundness: state.currentItemRoundness === "round" ? { type: isUsingAdaptiveRadius("iframe") ? ROUNDNESS.ADAPTIVE_RADIUS : ROUNDNESS.PROPORTIONAL_RADIUS } : null,
+      });
+      scene.insertElementsAtIndex([element], null); this.install(scene);
+      return element;
+    },
+    updateGeneration: (id, data) => {
+      const element = this.require(id);
+      const next = newElementWith(element, { customData: { ...element.customData, generationData: data.status === "pending" ? undefined : structuredClone(data) } });
+      const elements = this.document.elements.map(current => current.id === id ? next : current);
+      assertElementMetadata(elements);
+      this.document.elements = elements;
+    },
+    selectIframe: id => { this.ui.selectedIds = [id]; },
+  });
   private hoverPointer: Pick<PointerEvent, "clientX" | "clientY" | "pointerType"> | null = null;
   private fontPreview: (Awaited<ReturnType<typeof createFontPreview>> & { owner: string }) | null = null;
   private clipboard: ExcalidrawElement[] = [];
@@ -222,22 +246,32 @@ export class DocumentStore {
     }
   }
   async releaseClient(clientId: string): Promise<boolean> {
+    let failure: unknown;
+    const jobs = this.generations.list(clientId).filter(job => job.owned);
+    let changed = jobs.length > 0;
+    for (const job of jobs) {
+      try {
+        const result = await this.generations.cancel(job.jobId, clientId);
+        if (result.data) this.captureGenerationResult([result.iframeId]);
+      } catch (error) { failure ??= error; }
+    }
+    if (changed) this.revision++;
     const browserReleased = this.browserCapture?.owner === clientId;
     if (browserReleased) { this.deactivateEmbed(); this.revision++; }
     if (this.embedPress?.owner === clientId) this.embedPress = null;
     const previewCleared = this.fontPreview?.owner === clientId && this.clearFontPreview();
     if (previewCleared) this.revision++;
-    if (this.flowchartSession?.owner === clientId) { this.clearFlowchart(); this.revision++; return true; }
+    changed ||= !!previewCleared || browserReleased;
+    if (this.flowchartSession?.owner === clientId) { this.clearFlowchart(); this.revision++; changed = true; }
     if (this.gesture?.owner === clientId) {
       if (this.gesture.kind === "erase") this.commitErasure();
       if (this.ui.multiElementId) await this.execute("finalize", {}, { clientId }); else this.finishGesture();
-      this.revision++; this.refreshDirty(); await this.persistRecovery();
-      return true;
+      this.revision++; changed = true;
     }
-    if (this.textSession?.owner !== clientId) return !!previewCleared || browserReleased;
-    this.commitText(); this.revision++; this.refreshDirty();
-    await this.persistRecovery();
-    return true;
+    if (this.textSession?.owner === clientId) { this.commitText(); this.revision++; changed = true; }
+    if (changed) { this.refreshDirty(); await this.persistRecovery(); }
+    if (failure) throw failure;
+    return changed;
   }
   private capture(): SavedState {
     if (!this.gesture && !this.textSession) this.history.observeAppState(this.appState());
@@ -321,6 +355,25 @@ export class DocumentStore {
     this.document = capture.document;
     return capture.recorded;
   }
+  private captureGenerationResult(ids: string[]) {
+    for (const id of ids) {
+      const data = this.require(id).customData?.generationData;
+      this.history.rebaseCustomData(id, { generationData: data });
+      const rebaseElements = (elements: readonly ExcalidrawElement[]) => elements.map(element => element.id === id && !element.isDeleted
+        ? newElementWith(element, { customData: { ...element.customData, generationData: structuredClone(data) } }) : element);
+      const rebase = (saved: SavedState) => {
+        saved.document.elements = rebaseElements(saved.document.elements);
+        saved.contentHash = this.documentHash(saved.document);
+      };
+      if (this.gesture) rebase(this.gesture.before);
+      if (this.textSession) { rebase(this.textSession.before); this.textSession.beforeHash = this.textSession.before.contentHash; }
+      if (this.flowchartSession) rebase(this.flowchartSession.before);
+      for (const scene of [this.textToolGesture?.scene, this.flowchartSession?.scene]) {
+        if (scene) scene.replaceAllElements(rebaseElements(scene.getElementsIncludingDeleted()), { skipValidation: true });
+      }
+    }
+    this.checkpointNeeded = true;
+  }
   private performHistory(redo: boolean) {
     const document = redo ? this.history.redo(this.document, this.appState()) : this.history.undo(this.document, this.appState());
     if (!document) return false;
@@ -361,7 +414,7 @@ export class DocumentStore {
     const element = this.document.elements.find(element => element.id === id && !element.isDeleted && !element.locked);
     if (!element) return null;
     if (element.type === "iframe") {
-      const prepared = await this.embedGenerations.prepare(element, this.ui.theme, { localeRevision: this.ui.localeRevision });
+      const prepared = await this.embedGenerations.prepare(element, this.ui.theme, { localeRevision: this.ui.localeRevision, generation: this.generations.runtime.get(id) });
       return prepared && (mode === "display" || prepared.interactive) ? element : null;
     }
     return resolveEmbed(element, this.ui.theme).status === "ready" ? element : null;
@@ -369,9 +422,13 @@ export class DocumentStore {
   private async embedPlans(elements = this.document.elements, state = this.appState()) {
     this.embedGenerations.retain(elements);
     const prepared = await Promise.all(elements.filter(element => element.type === "iframe" && !element.isDeleted).map(element =>
-      this.embedGenerations.prepare(element, state.theme, { localeRevision: this.ui.localeRevision })));
+      this.embedGenerations.prepare(element, state.theme, { localeRevision: this.ui.localeRevision, generation: this.generations.runtime.get(element.id) })));
     return layoutEmbeds(elements, state, { elementsPendingErasure: new Set(this.ui.erasurePendingIds),
-      preparedGenerations: new Map(prepared.flatMap(display => display ? [[display.id, display] as const] : [])) });
+      preparedGenerations: new Map(prepared.flatMap(display => display ? [[display.id, display] as const] : [])),
+      generationStreams: new Map(elements.flatMap(element => {
+        const stream = this.generations.stream(element.id);
+        return stream ? [[element.id, stream] as const] : [];
+      })) });
   }
   private deactivateEmbed() {
     const changed = !!this.ui.activeEmbedId || !!this.ui.pendingEmbedActivation;
@@ -987,7 +1044,7 @@ export class DocumentStore {
     const editingLayer = editingText ? await renderEditingLayer(elements, state, this.document.files, editingText.id) : null;
     const editingTextLayer = editingText && editingTextGeometry?.angle ? await renderEditingTextLayer(elements, state, this.document.files, editingText.id) : null;
     const textFeedbackLayer = renderTextFeedback(elements, state, this.editorInterface(), this.lastPointer);
-    return { enginePid: process.pid, revision: this.revision, document: cloneDocument ? clone(this.document) : this.document, ui: { ...clone(this.ui), gridLines: this.ui.gridSize ? gridDisplayList({ width: this.ui.width, height: this.ui.height, zoom: this.ui.zoom, scrollX: this.ui.scrollX, scrollY: this.ui.scrollY, theme: this.ui.theme, gridSize: this.ui.gridSize, gridStep: state.gridStep, scale: this.ui.scale }) : [], embeds, fontPreview: this.fontPreview ? { fontFamily: this.fontPreview.fontFamily, skipped: this.fontPreview.skipped } : null, selectionOutlines, editingGroupId: state.editingGroupId, selectedGroupIds: state.selectedGroupIds, editingTextGeometry, editingTextStyle, editingLayer, editingTextLayer, textFeedbackLayer, hints: nativeHints(state, new Scene(elements, { skipValidation: true }), this.modifiers, this.selectionTool(), this.gesture?.handle), editingTextColor: editingText ? tinycolor(applyDarkModeFilter(editingText.strokeColor, this.ui.theme === "dark")).toHex8String() : undefined, selectionBounds: selected.length ? getCommonBounds(selected) : null, selectionAngle: selected.length === 1 ? selected[0]!.angle : 0, croppingElementId: this.document.appState.croppingElementId ?? null, handles: this.selectionHandles(elements, state), linearPoints: this.linearPoints(elements, state), linearMidpoints: this.linearMidpoints(elements, state), background: documentBackground({ ...this.document.appState, theme: this.ui.theme }) }, layers: this.rendered.layers, filePath: this.filePath, dirty: this.dirty, persistenceError: this.preferencesError ?? this.persistenceError, recovery: this.recovery, canUndo: this.history.canUndo, canRedo: this.history.canRedo };
+    return { enginePid: process.pid, revision: this.revision, document: cloneDocument ? clone(this.document) : this.document, ui: { ...clone(this.ui), generationJobs: this.generations.list("local").map(({ owned: _owned, ...job }) => job), gridLines: this.ui.gridSize ? gridDisplayList({ width: this.ui.width, height: this.ui.height, zoom: this.ui.zoom, scrollX: this.ui.scrollX, scrollY: this.ui.scrollY, theme: this.ui.theme, gridSize: this.ui.gridSize, gridStep: state.gridStep, scale: this.ui.scale }) : [], embeds, fontPreview: this.fontPreview ? { fontFamily: this.fontPreview.fontFamily, skipped: this.fontPreview.skipped } : null, selectionOutlines, editingGroupId: state.editingGroupId, selectedGroupIds: state.selectedGroupIds, editingTextGeometry, editingTextStyle, editingLayer, editingTextLayer, textFeedbackLayer, hints: nativeHints(state, new Scene(elements, { skipValidation: true }), this.modifiers, this.selectionTool(), this.gesture?.handle), editingTextColor: editingText ? tinycolor(applyDarkModeFilter(editingText.strokeColor, this.ui.theme === "dark")).toHex8String() : undefined, selectionBounds: selected.length ? getCommonBounds(selected) : null, selectionAngle: selected.length === 1 ? selected[0]!.angle : 0, croppingElementId: this.document.appState.croppingElementId ?? null, handles: this.selectionHandles(elements, state), linearPoints: this.linearPoints(elements, state), linearMidpoints: this.linearMidpoints(elements, state), background: documentBackground({ ...this.document.appState, theme: this.ui.theme }) }, layers: this.rendered.layers, filePath: this.filePath, dirty: this.dirty, persistenceError: this.preferencesError ?? this.persistenceError, recovery: this.recovery, canUndo: this.history.canUndo, canRedo: this.history.canRedo };
   }
   async execute(methodName: string, input: unknown = {}, context?: { clientId: string }): Promise<unknown> {
     const tracksPreferences = this.preferencesStore && (methodName === "set_style" || methodName === "run_action" || methodName === "batch" || methodName === "set_viewport" && !!input && typeof input === "object" && "theme" in input);
@@ -996,6 +1053,8 @@ export class DocumentStore {
     const preview = this.fontPreview, previewContext = preview ? this.fontPreviewContext() : null;
     const previewHash = preview ? this.documentHash() : null;
     const result = await this.executeCommand(methodName, input, context);
+    const stoppedGenerations = await this.generations.reconcile();
+    if (stoppedGenerations.length && this.revision === previousRevision) this.revision++;
     const embedChanged = previousTool !== this.ui.tool || methodName === "set_tool" || methodName === "discard_changes" || methodName === "import_file" || methodName === "cancel_gesture" || methodName === "begin_text_edit" || methodName === "get_context_menu"
       ? this.deactivateEmbed() : await this.validateEmbedActivation();
     this.embedGenerations.retain(this.document.elements);
@@ -1076,7 +1135,7 @@ export class DocumentStore {
       const action = parseParams("run_action", input);
       return this.formatText([parseTextFormattingAction(action.name, action.data)]);
     }
-    const preserveInteraction = ["get_embeds", "set_active_embed", "preview_font", "ping", "commands", "get_actions", "get_context_menu", "select_link_target", "set_link_url", "confirm_element_link", "cancel_element_link", "get_tools", "get_locales", "set_language", "inspect_file", "follow_link", "get_color_palette", "sample_color", "get_stats", "search", "set_interface", "subscribe", "get_state", "get_scene", "get_selection", "library_get", "library_add", "library_remove", "library_import", "asset_search", "asset_list", "asset_cancel", "export_file", "library_export", "chart_preview", "chart_close", "ui.key", "ui.pointer", "ui.animate", "set_viewport", "ui.scroll", "begin_text_edit", "update_text", "finish_text_edit", "cancel_gesture", "finalize", "discard_changes"].includes(method);
+    const preserveInteraction = ["get_generations", "generation_partial", "generation_finish", "generation_cancel", "generation_claim", "get_embeds", "set_active_embed", "preview_font", "ping", "commands", "get_actions", "get_context_menu", "select_link_target", "set_link_url", "confirm_element_link", "cancel_element_link", "get_tools", "get_locales", "set_language", "inspect_file", "follow_link", "get_color_palette", "sample_color", "get_stats", "search", "set_interface", "subscribe", "get_state", "get_scene", "get_selection", "library_get", "library_add", "library_remove", "library_import", "asset_search", "asset_list", "asset_cancel", "export_file", "library_export", "chart_preview", "chart_close", "ui.key", "ui.pointer", "ui.animate", "set_viewport", "ui.scroll", "begin_text_edit", "update_text", "finish_text_edit", "cancel_gesture", "finalize", "discard_changes"].includes(method);
     if (this.textSession && !preserveInteraction && method !== "set_tool") throw new EngineError("BUSY", `Text element ${this.textSession.elementId} is being edited. Finish or cancel that text session before editing the document.`);
     if (this.textSession && this.textSession.owner !== owner && ["preview_font", "ui.key", "ui.pointer", "update_text", "finish_text_edit", "set_tool", "finalize"].includes(method) && !(method === "finish_text_edit" && parseParams("finish_text_edit", input).takeover)) throw new EngineError("BUSY", "This text edit belongs to another connected client. Finish it with takeover:true before starting another edit.");
     if (method === "ui.pointer" && !this.ui.viewMode) {
@@ -1107,6 +1166,46 @@ export class DocumentStore {
         const preview = await createFontPreview(this.document.elements, this.appState(), this.document.files, fontFamily);
         this.fontPreview = { ...preview, owner }; this.rendered = null; this.revision++;
         return { fontPreview: { fontFamily, skipped: preview.skipped }, revision: this.revision };
+      }
+      case "get_generations": return { jobs: this.generations.list(owner), revision: this.revision };
+      case "generation_begin": {
+        const { frameId } = parseParams("generation_begin", input), before = this.capture();
+        try {
+          const result = await this.generations.begin(frameId, owner);
+          this.remember(); this.revision++; this.checkpointNeeded = true; this.refreshDirty();
+          return { ...result, revision: this.revision };
+        } catch (error) { this.restore(before); throw error; }
+      }
+      case "generation_partial": {
+        const { jobId, html } = parseParams("generation_partial", input);
+        const result = this.generations.partial(jobId, owner, html);
+        if (result.changed) {
+          this.revision++;
+          if (this.rendered?.revision === this.revision - 1) this.rendered.revision = this.revision;
+        }
+        return { ...result, revision: this.revision };
+      }
+      case "generation_claim": {
+        const result = this.generations.claim(parseParams("generation_claim", input).jobId, owner);
+        this.revision++;
+        return { ...result, revision: this.revision };
+      }
+      case "generation_finish":
+      case "generation_cancel": {
+        // Validate the next source version before consuming a provider's one-shot completion.
+        const jobId = parseParams(method, input).jobId;
+        const job = this.generations.list(owner).find(job => job.jobId === jobId && job.owned);
+        if (job) assertElementMetadata(this.document.elements.map(element => element.id === job.iframeId ? { ...element, version: element.version + 1 } : element));
+        const terminal = method === "generation_finish" ? parseParams("generation_finish", input).result : null;
+        try {
+          const result = terminal ? await this.generations.finish(jobId, owner, terminal.status === "done" ? { html: terminal.html } : { error: new Error(terminal.message) })
+            : await this.generations.cancel(jobId, owner);
+          this.captureGenerationResult([result.iframeId]); this.revision++; this.refreshDirty();
+          return { ...result, revision: this.revision };
+        } catch (error) {
+          if (job && !this.generations.list(owner).some(current => current.jobId === jobId)) this.revision++;
+          throw error;
+        }
       }
       case "get_embeds": return { embeds: await this.embedPlans(), activeEmbedId: this.ui.activeEmbedId, pendingEmbedActivation: clone(this.ui.pendingEmbedActivation), revision: this.revision };
       case "set_active_embed": {
@@ -1427,6 +1526,7 @@ export class DocumentStore {
         if (this.filePath) await removeRecoveryJournal(recoveryJournalPath(this.filePath));
         const { width, height, scale, assetCatalogRevision, libraryRevision, localeRevision, theme, style } = this.ui;
         const preferences = this.preferencesStore ? appPreferences(this.appState()) : {};
+        await this.generations.reset();
         this.document = { ...fresh.document, appState: { ...fresh.document.appState, ...preferences } }; this.ui = { ...fresh.ui, width, height, scale, assetCatalogRevision, libraryRevision, localeRevision, ...(this.preferencesStore ? { theme, style } : {}) };
         this.diskHash = body === null ? null : hash(body); this.savedHash = fresh.savedHash;
         this.history.reset(this.document); this.gesture = null; this.textToolGesture = null; this.textSession = null; this.laser.clear(); this.clearEraser(); this.clearFlowchart(); this.selectionKey = null;
@@ -1447,6 +1547,7 @@ export class DocumentStore {
           this.document = next; this.ui.selectedIds = []; this.ui.gridSize = next.appState.gridModeEnabled ? next.appState.gridSize ?? 20 : null; this.selectionKey = null;
           this.document = this.history.capture(this.document, { appState: this.appState() }).document;
         } catch (error) { this.restore(before); throw error; }
+        await this.generations.reset();
         this.persistenceError = null; this.checkpointNeeded = true; this.revision++; this.refreshDirty();
         return { importedPath: resolve(p.path), filePath: this.filePath, revision: this.revision, count: next.elements.length };
       }

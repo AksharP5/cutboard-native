@@ -11,6 +11,9 @@ type Mounted = {
   pending: HTMLDivElement;
   pendingMarkup: string | null;
   interactive: boolean;
+  stream: Plan["resolution"]["generationStream"];
+  streamSequence: number;
+  loaded: boolean;
 };
 
 const mounted = new Map<string, Mounted>();
@@ -34,7 +37,17 @@ function mount(plan: Plan): Mounted {
   iframe.className = "embedded-content";
   content.append(iframe); outer.append(content); inner.append(outer,pending); container.append(inner);
   document.body.append(container);
-  return { container, inner, outer, content, iframe, source: "", pending, pendingMarkup: null, interactive: plan.interactive !== false };
+  const view: Mounted = { container, inner, outer, content, iframe, source: "", pending, pendingMarkup: null,
+    interactive: plan.interactive !== false, stream: undefined, streamSequence: 0, loaded: false };
+  iframe.addEventListener("load", () => { view.loaded = true; view.streamSequence = 0; streamInto(view); });
+  return view;
+}
+
+function streamInto(view: Mounted) {
+  const stream = view.stream;
+  if (!view.loaded || !stream || stream.sequence <= view.streamSequence || !view.iframe.contentWindow) return;
+  view.iframe.contentWindow.postMessage({ type: "excalidraw:diagramToCode:partial", html: stream.html }, "*");
+  view.streamSequence = stream.sequence;
 }
 
 function update(plans: Plan[], nextActiveId: string | null) {
@@ -64,6 +77,7 @@ function update(plans: Plan[], nextActiveId: string | null) {
     iframe.setAttribute("scrolling", attributes.scrolling);
     const source = JSON.stringify(plan.resolution.content);
     if (source !== view.source) {
+      view.loaded = false; view.streamSequence = 0;
       const body = plan.resolution.content;
       if (body.type === "document") {
         iframe.removeAttribute("src"); iframe.srcdoc = body.html;
@@ -73,6 +87,8 @@ function update(plans: Plan[], nextActiveId: string | null) {
       view.source = source;
       youtubeStates.delete(plan.id); driveAutoplayed.delete(iframe);
     }
+    view.stream = plan.resolution.generationStream;
+    streamInto(view);
     container.style.transform = plan.visible ? `translate(${plan.x}px,${plan.y}px) scale(${plan.zoom})` : "none";
     container.style.display = plan.visible ? "block" : "none";
     container.style.opacity = String(plan.opacity);

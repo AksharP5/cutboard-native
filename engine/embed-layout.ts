@@ -2,6 +2,7 @@ import { DEFAULT_REDUCED_GLOBAL_ALPHA, arrayToMap, sceneCoordsToViewportCoords }
 import { clamp } from "@excalidraw/math";
 import { resolveEmbed } from "./embeds";
 import type { PreparedGenerationDisplay } from "./embed-generation";
+import type { GenerationStream } from "./generation";
 import {
   getCornerRadius, getNonDeletedElements, getRenderElementWithPositionOverride,
   isElementInViewport, isIframeLikeElement, resolveElementRenderState,
@@ -12,7 +13,7 @@ import {
 export function layoutEmbeds(
   elements: readonly ExcalidrawElement[],
   appState: AppState,
-  options: { elementsPendingErasure?: ReadonlySet<string>; preparedGenerations?: ReadonlyMap<string, PreparedGenerationDisplay> } = {},
+  options: { elementsPendingErasure?: ReadonlySet<string>; preparedGenerations?: ReadonlyMap<string, PreparedGenerationDisplay>; generationStreams?: ReadonlyMap<string, GenerationStream> } = {},
 ) {
   const live = getNonDeletedElements(elements), map = arrayToMap(live);
   const renderConfig = { elementsPendingErasure: new Set(options.elementsPendingErasure), pendingFlowchartNodes: null };
@@ -21,7 +22,8 @@ export function layoutEmbeds(
     const generation = options.preparedGenerations?.get(element.id);
     const resolved = generation?.resolution ?? resolveEmbed(element, appState.theme);
     if (resolved.status !== "ready") return [];
-    const resolution = { ...resolved, content: { ...resolved.content }, attributes: { ...resolved.attributes },
+    const stream = options.generationStreams?.get(element.id);
+    const resolution = { ...resolved, ...(stream ? { generationStream: { ...stream } } : {}), content: { ...resolved.content }, attributes: { ...resolved.attributes },
       intrinsicSize: { ...resolved.intrinsicSize }, sandbox: { ...resolved.sandbox } };
     const renderState = resolveElementRenderState(element, map, renderConfig);
     const position = sceneCoordsToViewportCoords({ sceneX: element.x, sceneY: element.y }, appState);

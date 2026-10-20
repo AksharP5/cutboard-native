@@ -14,6 +14,11 @@ const number = z.number().finite();
 export const fontFamilySchema = z.enum(FONT_FAMILY);
 const browserModifiers = { shift: z.boolean().optional(), ctrl: z.boolean().optional(), alt: z.boolean().optional(), meta: z.boolean().optional() };
 const imeText = z.string().refine(text => text.isWellFormed(), "IME text must contain valid Unicode");
+const generationHtml = z.string().refine(html => html.isWellFormed(), "HTML must contain valid Unicode");
+const generationResult = z.discriminatedUnion("status", [
+  z.object({ status: z.literal("done"), html: generationHtml }).strict(),
+  z.object({ status: z.literal("error"), message: z.string().min(1) }).strict(),
+]);
 export const browserInputSchemas = {
   pointer: z.object({ phase: z.enum(["down", "move", "up"]), x: number, y: number,
     button: z.union([z.enum(["left", "middle", "right"]), z.literal(1), z.literal(2), z.literal(3)]).optional(),
@@ -56,6 +61,12 @@ export const commandSchemas = {
   run_action: command({ name: z.string(), data: z.unknown().optional(), expectedSelection: ids.optional() }),
   get_tools: empty,
   get_embeds: empty,
+  get_generations: empty,
+  generation_begin: command({ frameId: z.string().min(1) }),
+  generation_partial: command({ jobId: z.string().min(1), html: generationHtml }),
+  generation_finish: command({ jobId: z.string().min(1), result: generationResult }),
+  generation_cancel: command({ jobId: z.string().min(1) }),
+  generation_claim: command({ jobId: z.string().min(1) }),
   set_active_embed: command({ id: z.string().min(1).nullable(), activationToken: z.string().min(1).optional() }),
   embed_browser: command({ id: z.string().min(1), operation: browserOperationSchema, input: browserInput.optional() }),
   get_locales: empty,
@@ -167,6 +178,12 @@ const descriptions: Record<string, string> = {
   get_locales: "Read upstream languages and the active translation catalog. Language preferences are separate from drawings.",
   set_language: "Change the app language using an upstream language code. This does not change document content or history.",
   get_embeds: "Read ready embedded browser content, its current canvas layout, active id and any delayed activation token. Browser state is transient and is not saved or added to drawing history.",
+  get_generations: "List pending diagram-to-code jobs with jobId, frameId, iframeId and whether this connection owns each job. Use generation_claim to explicitly take ownership of an existing job. Owner connection identities are not exposed.",
+  generation_begin: "Begin local diagram-to-code generation from a nonempty magic frame. The source algorithm creates a pending iframe and returns jobId, the iframe, frame and source children. No generation provider is invoked. Keep this RPC or MCP connection open, send cumulative HTML with generation_partial, then generation_finish or generation_cancel. Disconnect interrupts jobs unless another persistent connection has explicitly claimed them.",
+  generation_partial: "Publish a cumulative HTML snapshot to a pending job owned by this persistent connection. Upstream recognizes HTML document prefixes; accepted snapshots must append to the previously accepted HTML. Partial output is transient and does not become saved terminal HTML. Keep the connection open until generation_finish or generation_cancel.",
+  generation_finish: "Finish a pending job owned by this persistent connection with result:{status:'done',html} or result:{status:'error',message}. Actual upstream generation handling normalizes completed HTML and error display. Completion ends the job; stale or foreign completion cannot overwrite it. No external provider is invoked.",
+  generation_cancel: "Interrupt a pending job owned by this persistent connection and persist its source interrupted state. Later partials or completion for this job are rejected. Disconnect has the same cancellation behavior unless another connection has claimed the job.",
+  generation_claim: "Explicitly transfer a pending job to this persistent RPC or MCP connection. The former owner can no longer stream, finish or cancel it, and its disconnect cannot cancel the claimed job. Keep this connection open until generation_finish or generation_cancel.",
   set_active_embed: "Activate ready, approved, unlocked embedded content by id, or pass null to return keyboard input to the canvas. Omit activationToken for explicit immediate activation. Native hosts acknowledge a pending quick click with its token after readyAt; stale tokens are ignored. This does not change saved content or drawing history.",
   embed_browser: "Send pointer, key, scroll or IME input to the active embedded page, inspect it, capture a screenshot, or explicitly restart the document's browser helper. IME preedit cursors and delete offsets/counts use UTF16 units. Requires an attached native browser host and an eligible unlocked embed id. Only restart is allowed while the embed is inactive or shows a pending generation display. Restart input must be empty; it discards all embedded pages' ephemeral state and never replays input. Returns the actual browser operation result; does not add drawing history.",
   get_state: "Read the complete document, UI state, rendered layers, revision, and save status. Pass sinceRevision to avoid unchanged snapshots.",

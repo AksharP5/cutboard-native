@@ -33,6 +33,8 @@ use text_input::TextInput;
 #[cfg(test)]
 mod embed_tests;
 #[cfg(test)]
+mod generation_tests;
+#[cfg(test)]
 mod grid_tests;
 #[cfg(test)]
 mod native_tests;
@@ -398,6 +400,11 @@ impl Editor {
                                         editor.viewport_revision=value["revision"].as_u64().unwrap_or(0);
                                     },
                                     "ui.animate" => editor.laser_frame_pending = false,
+                                    "generation_claim" => {
+                                        if let Some(job_id) = value["jobId"].as_str() {
+                                            editor.client.send("generation_cancel", json!({"jobId": job_id}));
+                                        }
+                                    },
                                     "discard_changes" => {
                                         if editor.after_save.is_some() {
                                             editor.resume_after_save = true;

@@ -154,6 +154,16 @@ export class DocumentHistory {
     this.baseline.appState = applyPatch(this.baseline.appState, difference(this.baseline.appState, unobservedAppState({ ...extensions, ...appState })));
   }
 
+  /** Async content joins the committed baseline without capturing an active human draft. */
+  rebaseCustomData(id: string, fields: Record<string, unknown>) {
+    const elements = new Map(this.store.snapshot.elements), element = elements.get(id);
+    if (!element || element.isDeleted) throw new Error(`Cannot rebase missing committed element: ${id}`);
+    elements.set(id, newElementWith(element, { customData: { ...element.customData, ...fields } }));
+    assertElementMetadata([...elements.values()]);
+    this.store.scheduleAction(CaptureUpdateAction.NEVER);
+    this.store.commit(toBrandedType<NonNullable<Parameters<Store["commit"]>[0]>>(elements), undefined);
+  }
+
   reset(document: SceneDocument) {
     const prepared = normalizeDocument(document).accepted;
     this.store.clear(); this.undoStack.length = 0; this.redoStack.length = 0;

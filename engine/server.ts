@@ -80,11 +80,18 @@ export async function startServer(options: { socket?: string; file?: string; aut
         assetRequests.delete(assetRequest);
         clients.delete(socket); subscribers.delete(socket);
         queue = queue.then(async () => {
-          try { if (await store.releaseClient(clientId)) await broadcast(); }
+          const revision = store.revision;
+          try { await store.releaseClient(clientId); }
           catch (error) {
             store.persistenceError = `Disconnected editor recovery failed: ${error instanceof Error ? error.message : String(error)}`;
             store.revision++;
             for (const subscriber of subscribers.keys()) send(subscriber, { id: null, error: { code: "RECOVERY_FAILED", message: store.persistenceError } });
+          }
+          if (store.revision !== revision) {
+            try { await broadcast(); }
+            catch (error) {
+              for (const subscriber of subscribers.keys()) send(subscriber, { id: null, error: { code: "RENDER_FAILED", message: error instanceof Error ? error.message : String(error) } });
+            }
           }
         });
       });

@@ -74,7 +74,7 @@ MCP tool schemas come from the running engine's command manifest. CLI and MCP ca
 
 Approved provider links and saved generated HTML use upstream iframe permissions, canvas geometry, rounding and video scaling. Activate content with a center click or double-click. Clicking outside returns input to the canvas. Navigation, form input and playback stay outside drawing history. Moving content offscreen retains its page.
 
-Saved generation states display upstream's pending and error pages. Pending content shows the source progress indicator and blocks interaction. The local generation provider workflow and agent streaming commands are still being built.
+Saved generation states display upstream's pending and error pages. Pending content shows the source progress indicator and blocks interaction. Agents can supply generated HTML through the generation commands below.
 
 Open the drawing's native window before controlling its browser through CLI or MCP:
 
@@ -97,6 +97,29 @@ After a browser failure, use **Restart browser** in the app, or call `embed_brow
 Focus an editable field before using `ime`. It supports `preedit` with `text` and a UTF16 `cursor`, `commit` with `text`, `cancel`, `unmark`, and `delete` with UTF16 `offset` and `count` relative to the cursor. Cancel removes the draft; unmark preserves it. Invalid surrogate boundaries and unsupported cursor-only preedit changes return errors. Native text composition uses GPUI's input handler and the same WebKit context.
 
 This host currently keeps audio muted. Exact IME candidate placement, arbitrary marked selections, physical desktop IME acceptance, browser fullscreen/popups, platform clipboard integration and acceptance against external providers remain open in [the parity ledger](docs/parity.md).
+
+## Generate interactive pages
+
+Select a magic frame and choose **Convert to code** to create a pending output. Your agent can claim that job through MCP or CLI RPC. The canvas shows streamed content while it waits. **Cancel** interrupts it; **Copy source** copies a completed page. A model is not invoked automatically.
+
+An agent can turn a nonempty magic frame into an HTML page inside the drawing. The commands invoke upstream's generation flow without calling an external provider. Your agent supplies the HTML using its existing model or tools.
+
+Use one persistent MCP connection, or start `cutboard-native --file diagram.excalidraw rpc` and send:
+
+```json
+{"id":"begin","method":"generation_begin","params":{"frameId":"magic-frame-id"}}
+```
+
+The reply contains `jobId`, the new pending `iframe`, the source `frame`, and its `children`. Read that context, then use the returned job ID through the same connection. Await each reply:
+
+```json
+{"id":"partial","method":"generation_partial","params":{"jobId":"returned-job-id","html":"<!DOCTYPE html><html><body>"}}
+{"id":"finish","method":"generation_finish","params":{"jobId":"returned-job-id","result":{"status":"done","html":"<!DOCTYPE html><html><body><button>Run</button></body></html>"}}}
+```
+
+Partial output uses cumulative HTML snapshots that append to the accepted prefix. It stays transient; successful completion saves the HTML on the iframe. To report a provider failure, finish with `result:{"status":"error","message":"Provider unavailable"}`. `generation_cancel` with the job ID records an interrupted result instead.
+
+`get_generations` lists pending jobs and whether your connection owns each one. `generation_claim` explicitly transfers a job to your persistent connection, allowing your agent to continue a job started elsewhere. The former owner's disconnect cannot cancel a claimed job. Otherwise, closing the owner connection interrupts its pending jobs. A one-shot `generation_begin` therefore cannot keep a job alive for later commands.
 
 ## Find and reuse images
 

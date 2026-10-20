@@ -33,3 +33,37 @@ test.skipIf(!available)("source generation pages retain streaming DOM and displa
     expect(await finish()).toBe(0);
   });
 }, 15_000);
+
+test.skipIf(!available)("agent generation snapshots stream through a stable source iframe, survive late mounting, and replace it once on completion", async () => {
+  const store = new DocumentStore(parseDocument({ type: "excalidraw", version: 2, elements: [
+    { id: "frame", type: "magicframe", x: -340, y: 20, width: 320, height: 220 },
+    { id: "shape", type: "rectangle", x: -300, y: 40, width: 40, height: 30, frameId: "frame" },
+  ] }));
+  const owner = { clientId: "provider" };
+  await store.execute("set_viewport", { width: 400, height: 300 });
+  const context = await store.execute("generation_begin", { frameId: "frame" }, owner) as { jobId: string; iframe: { id: string } };
+  const partial = "<!doctype html><html><body style='margin:0;background:#00aa00'><script>parent.postMessage('stream-mounted','*')</script>Stream";
+  await store.execute("generation_partial", { jobId: context.jobId, html: partial }, owner);
+  const plans = async () => (await store.snapshot()).ui!.embeds;
+  const html = await Bun.file(join(project, "assets/browser-page.html")).text();
+  await withBrowser(async ({ call, frame, finish }) => {
+    await call("load", { html, width: 400, height: 300, dpr: 1, generation: 1 });
+    await call("evaluate", { script: "window.streamMounts=0;addEventListener('message',event=>{if(event.data==='stream-mounted')window.streamMounts++});null" });
+    // The stream predates browser mounting and must be delivered after the shell has loaded.
+    await call("evaluate", { script: `window.cutboardEmbeds.update(${JSON.stringify(await plans())},null)` });
+    await frame(value => value.pixels.subarray(60 * value.stride + 60 * 4, 60 * value.stride + 60 * 4 + 4).equals(Buffer.from([0, 170, 0, 255])));
+    expect(await call("evaluate", { script: "window.streamMounts" })).toBe(1);
+    await call("evaluate", { script: "window.savedFrame=document.querySelector('iframe');null" });
+    await store.execute("generation_partial", { jobId: context.jobId, html: partial + "<style>body{background:#2244dd!important}</style> second" }, owner);
+    await call("evaluate", { script: `window.cutboardEmbeds.update(${JSON.stringify(await plans())},null)` });
+    await frame(value => value.pixels.subarray(60 * value.stride + 60 * 4, 60 * value.stride + 60 * 4 + 4).equals(Buffer.from([221, 68, 34, 255])));
+    await store.execute("set_viewport", { scrollX: 5 });
+    await call("evaluate", { script: `window.cutboardEmbeds.update(${JSON.stringify(await plans())},null)` });
+    expect(await call("evaluate", { script: "({mounts:window.streamMounts,same:window.savedFrame===document.querySelector('iframe'),pending:!document.querySelector('.generation-overlay').hidden})" })).toEqual({ mounts: 1, same: true, pending: true });
+    await store.execute("generation_finish", { jobId: context.jobId, result: { status: "done", html: "<!DOCTYPE html><html><body style='margin:0;background:#dd6600'>Done</body></html>" } }, owner);
+    await call("evaluate", { script: `window.cutboardEmbeds.update(${JSON.stringify(await plans())},null)` });
+    await frame(value => value.pixels.subarray(60 * value.stride + 60 * 4, 60 * value.stride + 60 * 4 + 4).equals(Buffer.from([0, 102, 221, 255])));
+    expect(await call("evaluate", { script: "({mounts:window.streamMounts,same:window.savedFrame===document.querySelector('iframe'),pending:!document.querySelector('.generation-overlay').hidden})" })).toEqual({ mounts: 1, same: true, pending: false });
+    expect(await finish()).toBe(0);
+  });
+}, 15_000);
