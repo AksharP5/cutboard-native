@@ -1,7 +1,8 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { ToolSchema } from "@modelcontextprotocol/sdk/types.js";
@@ -20,12 +21,13 @@ describe("external agent integration", () => {
   let mcp: Client;
   let transport: StdioClientTransport;
 
-  async function cli(args: string[], stdin?: string) {
+  async function cli(args: string[], stdin?: string, environment?: Record<string, string>) {
     const child = Bun.spawn([process.execPath, join(projectRoot, "agent/cli.ts"), "--socket", socket, "--file", file, "--json", ...args], {
       cwd: directory,
       stdout: "pipe",
       stderr: "pipe",
       stdin: stdin === undefined ? "ignore" : new Blob([stdin]),
+      env: environment ? { ...Object.fromEntries(Object.entries(Bun.env).filter((entry): entry is [string, string] => typeof entry[1] === "string")), ...environment } : undefined,
     });
     const [stdout, stderr, exitCode] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
     return { stdout, stderr, exitCode };
@@ -131,5 +133,60 @@ describe("external agent integration", () => {
     expect(wrongFile.exitCode).toBe(1);
     expect(wrongFile.stderr).toContain("owns");
     expect(stateSchema.parse(await engine.call("get_state")).revision).toBe(before.revision);
+  }, 30_000);
+
+  test("local links validate their document and select elements or group members before launching", async () => {
+    const executable = join(directory, "native-fixture");
+    const record = join(directory, "native-launch.json");
+    await writeFile(executable, `#!${process.execPath}\nawait Bun.write(process.env.CUTBOARD_LAUNCH_RECORD, JSON.stringify(Bun.argv.slice(2)));\n`);
+    await chmod(executable, 0o700);
+    const environment = { CUTBOARD_BINARY: executable, CUTBOARD_LAUNCH_RECORD: record };
+    const link = (type: string, id: string, document = file) => `cutboard-native://element?${new URLSearchParams({ document, id, type })}`;
+    await engine.call("create_elements", { elements: [
+      { id: "link-one", type: "rectangle", x: 50, y: 50, width: 100, height: 80, groupIds: ["linked-group"] },
+      { id: "link-two", type: "ellipse", x: 250, y: 50, width: 100, height: 80, groupIds: ["linked-group"] },
+    ] });
+    const opened = await cli([link("element", "link-one")], undefined, environment);
+    if (opened.exitCode !== 0) throw new Error(opened.stderr);
+    expect(opened.exitCode).toBe(0);
+    expect(opened.stderr).toBe("");
+    for (let attempt = 0; attempt < 50 && !(await Bun.file(record).exists()); attempt++) await Bun.sleep(20);
+    expect(JSON.parse(await readFile(record, "utf8"))).toEqual(["--socket", socket, "--file", file]);
+    expect(z.object({ ids: z.array(z.string()) }).parse(await engine.call("get_selection")).ids).toContain("link-one");
+    const grouped = await cli([link("group", "linked-group")], undefined, environment);
+    expect(grouped.exitCode).toBe(0);
+    expect(z.object({ ids: z.array(z.string()) }).parse(await engine.call("get_selection")).ids.sort()).toEqual(["link-one", "link-two"]);
+
+    const before = stateSchema.parse(await engine.call("ping"));
+    for (const invalid of [link("element", "missing"), link("group", "missing"), link("element", "link-one", "relative.excalidraw"), `${link("element", "link-one")}&id=other`, link("unexpected", "link-one"), "https://element?document=/tmp/file&id=a&type=element", "cutboard-native://other?document=/tmp/file&id=a&type=element", link("element", "link-one", join(directory, "another.excalidraw"))]) {
+      const rejected = await cli([invalid], undefined, environment);
+      expect(rejected.exitCode).toBe(1);
+      expect(rejected.stderr).not.toBe("");
+    }
+    expect(stateSchema.parse(await engine.call("ping")).revision).toBe(before.revision);
+  }, 30_000);
+
+  test("file association URLs decode spaces, launch the exact document, and reject remote or mismatched files", async () => {
+    const drawing = join(directory, "Drawing with spaces.excalidraw"), otherSocket = join(directory, "file-uri.sock");
+    const executable = join(directory, "file-uri-fixture"), record = join(directory, "file-uri-launch.json");
+    await writeFile(drawing, JSON.stringify({ type: "excalidraw", version: 2, elements: [], appState: {}, files: {} }));
+    await writeFile(executable, `#!${process.execPath}\nawait Bun.write(process.env.CUTBOARD_LAUNCH_RECORD, JSON.stringify(Bun.argv.slice(2)));\n`);
+    await chmod(executable, 0o700);
+    const environment = { CUTBOARD_BINARY: executable, CUTBOARD_LAUNCH_RECORD: record };
+    const client = await EngineClient.connect({ socket: otherSocket, file: drawing });
+    const pid = stateSchema.parse(await client.call("ping")).enginePid;
+    try {
+      const uri = pathToFileURL(drawing).href;
+      const opened = await cli(["--socket", otherSocket, "--file", drawing, uri], undefined, environment);
+      if (opened.exitCode !== 0) throw new Error(opened.stderr);
+      for (let attempt = 0; attempt < 50 && !(await Bun.file(record).exists()); attempt++) await Bun.sleep(20);
+      expect(JSON.parse(await readFile(record, "utf8"))).toEqual(["--socket", otherSocket, "--file", drawing]);
+      const before = stateSchema.parse(await engine.call("ping")).revision;
+      for (const invalid of [uri, uri.replace("file:///", "file://remote.invalid/"), `${uri}?download=1`, `${uri}#element`, "file:///tmp/a%00.excalidraw"]) {
+        const rejected = await cli([invalid], undefined, environment);
+        expect(rejected.exitCode).toBe(1); expect(rejected.stderr).not.toBe("");
+      }
+      expect(stateSchema.parse(await engine.call("ping")).revision).toBe(before);
+    } finally { client.close(); process.kill(pid, "SIGTERM"); }
   }, 30_000);
 });

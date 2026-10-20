@@ -2,13 +2,13 @@
 
 A native GPUI whiteboard that uses the actual Excalidraw TypeScript engine. The canvas and controls run in a native Wayland window. There is no browser or webview in the drawing editor.
 
-The GUI, CLI, and MCP connect to one local document process and share edits, selection, revisions, and undo. Drawings stay on your computer. No account or API key is required.
+The GUI, CLI, and MCP connect to one local document process and share edits, selection, revisions, and undo. Drawings stay on your computer. Local drawing and agent control need no account or API key.
 
 **Status: under active development. Full Excalidraw feature parity is not yet established.** See [the parity ledger](docs/parity.md) for implemented, verified, and open behavior. Do not use a passing build as evidence of full parity.
 
 ## Build and run
 
-Requires Bun, stable Rust, and the usual GPUI Wayland/X11, fontconfig, and xkbcommon development libraries.
+Requires Bun, stable Rust, uv for reproducible font generation, and GPUI's Wayland/X11, fontconfig, and xkbcommon development libraries. Mermaid import uses an installed Chromium executable for SVG layout.
 
 ```sh
 git clone --recurse-submodules https://github.com/AksharP5/cutboard-native.git
@@ -41,6 +41,24 @@ For MCP, configure a stdio server with executable `bun` and arguments:
 ```
 
 MCP tool schemas come from the running engine's command manifest. CLI and MCP capabilities cannot silently drift into separate implementations. PNG export returns an image to MCP clients.
+
+## Find and reuse images
+
+Open **Assets** to find a logo, preview a result, and place it on the canvas. Add context to distinguish namesakes. **Agent research** uses an installed, authenticated Codex CLI to find existing public logos or images; it does not generate images or require a new API key. Ordinary logo discovery uses curated public indexes. Network searches are optional, and local drawings remain local.
+
+The same flow is available through CLI and MCP:
+
+```sh
+cutboard-native --file diagram.excalidraw asset_search '{"query":"Hermes","context":"Nous Research autonomous coding agent","kind":"logo"}'
+cutboard-native --file diagram.excalidraw asset_search '{"query":"Hermes Agent official logo","kind":"logo","research":true,"jobId":"find-hermes"}'
+cutboard-native --file diagram.excalidraw asset_cancel '{"jobId":"find-hermes"}'
+cutboard-native --file diagram.excalidraw asset_import '{"path":"./assets/agent-result.png","title":"Agent result","x":100,"y":100,"width":320}'
+cutboard-native --file diagram.excalidraw asset_list
+```
+
+Import a remote search result with its `assetUrl`, `sourcePageUrl`, `title`, `entity`, `sourceKind`, and `rationale`; published `license`/`licenseUrl` are retained. Add `x`, `y`, and optional `width` for placement. `asset_import` saves and places it in one document undo step. `asset_place` reuses a saved `id`. Local files need `path` and `title`. Your external agent can import images it generated through the same local-file command.
+
+Reusable originals, small PNG previews, and provenance live under `$XDG_DATA_HOME/cutboard-native/assets` (default `~/.local/share`). Imported drawings embed image bytes and provenance, so they continue working without the source website. Inspect candidate previews and identity evidence before use; failed previews are reported in `warnings`. A client can supply `jobId` before research and cancel it from another request. Searches/downloads run outside the document mutation queue.
 
 ## Upstream updates
 

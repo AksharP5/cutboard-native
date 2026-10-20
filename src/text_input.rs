@@ -28,6 +28,8 @@ struct NativeFontCatalog {
 struct NativeFont {
     id: u64,
     family: String,
+    #[serde(rename = "upstreamFamily")]
+    upstream_family: String,
     path: String,
 }
 
@@ -82,6 +84,13 @@ pub fn native_font_family(id: u64) -> SharedString {
         .into()
 }
 
+pub fn native_font_choices() -> impl Iterator<Item = (&'static str, u64)> {
+    font_catalog()
+        .fonts
+        .iter()
+        .map(|font| (font.upstream_family.as_str(), font.id))
+}
+
 actions!(
     text_input,
     [
@@ -123,6 +132,7 @@ pub struct TextInput {
     pub text_align: gpui::TextAlign,
     pub line_height: f32,
     pub soft_wrap: bool,
+    pub single_line: bool,
     pub accessibility_label: SharedString,
     selected_range: Range<usize>,
     selection_reversed: bool,
@@ -134,6 +144,12 @@ pub struct TextInput {
     is_selecting: bool,
     accessible_run: Rc<Cell<Option<gpui::accesskit::NodeId>>>,
 }
+
+pub enum TextInputEvent {
+    Submit,
+}
+
+impl gpui::EventEmitter<TextInputEvent> for TextInput {}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Affinity {
@@ -232,6 +248,7 @@ impl TextInput {
             text_align: gpui::TextAlign::Left,
             line_height: 1.25,
             soft_wrap: true,
+            single_line: false,
             accessibility_label: "Text".into(),
             selection_reversed: false,
             affinity: Affinity::Downstream,
@@ -242,6 +259,29 @@ impl TextInput {
             is_selecting: false,
             accessible_run: Rc::default(),
         }
+    }
+
+    pub fn set_content(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let text = normalize_newlines(text);
+        let text = if self.single_line {
+            text.replace('\n', " ")
+        } else {
+            text
+        };
+        if self.content.as_ref() == text {
+            return;
+        }
+        self.content = text.into();
+        self.selected_range = self.content.len()..self.content.len();
+        self.selection_reversed = false;
+        self.affinity = Affinity::Downstream;
+        self.marked_range = None;
+        self.last_layout = None;
+        self.last_bounds = None;
+        self.preferred_x = None;
+        self.is_selecting = false;
+        window.invalidate_character_coordinates();
+        cx.notify();
     }
 
     fn cursor_offset(&self) -> usize {
@@ -334,6 +374,10 @@ impl TextInput {
     }
 
     fn vertical(&mut self, down: bool, select: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.single_line {
+            cx.propagate();
+            return;
+        }
         self.ensure_layout(window);
         let Some(layout) = self
             .last_layout
@@ -458,9 +502,14 @@ impl TextInput {
         self.replace_text_in_range(None, "", window, cx);
     }
     fn newline(&mut self, _: &Newline, window: &mut Window, cx: &mut Context<Self>) {
-        if self.marked_range.is_none() {
-            self.replace_text_in_range(None, "\n", window, cx);
+        if self.marked_range.is_some() {
+            return;
         }
+        if self.single_line {
+            cx.emit(TextInputEvent::Submit);
+            return;
+        }
+        self.replace_text_in_range(None, "\n", window, cx);
     }
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
@@ -653,7 +702,13 @@ impl EntityInputHandler for TextInput {
             .map(|range| self.range_from_utf16(range))
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
-        self.replace(range, &normalize_newlines(new_text), None, false);
+        let text = normalize_newlines(new_text);
+        let text = if self.single_line {
+            text.replace('\n', " ")
+        } else {
+            text
+        };
+        self.replace(range, &text, None, false);
         cx.notify();
     }
     fn replace_and_mark_text_in_range(
@@ -1009,7 +1064,11 @@ impl Render for TextInput {
         let focus = self.focus_handle.clone();
         div()
             .id("text-input")
-            .role(gpui::Role::MultilineTextInput)
+            .role(if self.single_line {
+                gpui::Role::TextInput
+            } else {
+                gpui::Role::MultilineTextInput
+            })
             .accessibility_id("cutboard.text-input")
             .aria_label(self.accessibility_label.clone())
             .aria_value(self.content.clone())
@@ -1449,5 +1508,47 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn native_font_metrics_match_the_canonical_scene_renderer() {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Metrics {
+            font_size: f32,
+            probes: Vec<Probe>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Probe {
+            id: u64,
+            text: String,
+            width: f32,
+        }
+        let metrics: Metrics =
+            serde_json::from_str(include_str!("../assets/fonts/metrics.json")).unwrap();
+        let platform = gpui_platform::current_platform(true);
+        let system = Arc::new(gpui::TextSystem::new(platform.text_system()));
+        register_fonts(&system).unwrap();
+        let shaper = gpui::WindowTextSystem::new(system);
+        let mut mismatches = Vec::new();
+        for probe in metrics.probes {
+            let text: SharedString = probe.text.clone().into();
+            let run = TextRun {
+                len: text.len(),
+                font: gpui::font(native_font_family(probe.id)),
+                ..Default::default()
+            };
+            let layout = shaper
+                .shape_text(text, px(metrics.font_size), &[run], None, None)
+                .unwrap();
+            let width = f32::from(layout[0].unwrapped_layout.width);
+            if (width - probe.width).abs() > 0.02 {
+                mismatches.push(format!(
+                    "font {} {:?}: native {width}, canonical {}",
+                    probe.id, probe.text, probe.width
+                ));
+            }
+        }
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
     }
 }

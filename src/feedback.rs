@@ -1,4 +1,4 @@
-use gpui::{Bounds, PathBuilder, Pixels, Window, fill, point, px, rgb, rgba, size};
+use gpui::{Bounds, PathBuilder, Pixels, Point, Window, fill, point, px, rgb, rgba, size};
 use serde_json::Value;
 
 pub fn paint(
@@ -66,7 +66,27 @@ pub fn paint(
             );
         }
     }
-    for field in ["handles", "linearPoints"] {
+    if ui["selectedIds"]
+        .as_array()
+        .is_some_and(|ids| ids.len() > 1)
+        && let Some(bounds) = ui["selectionBounds"]
+            .as_array()
+            .filter(|bounds| bounds.len() == 4)
+    {
+        let [x0, y0, x1, y1] = std::array::from_fn(|index| bounds[index].as_f64().unwrap_or(0.));
+        let padding = 4. / zoom as f64;
+        line(
+            vec![
+                (x0 - padding, y0 - padding),
+                (x1 + padding, y0 - padding),
+                (x1 + padding, y1 + padding),
+                (x0 - padding, y1 + padding),
+            ],
+            true,
+            window,
+        );
+    }
+    for field in ["handles", "linearPoints", "linearMidpoints"] {
         if let Some(handles) = ui[field].as_array() {
             for h in handles {
                 let (Some(x), Some(y)) = (h["x"].as_f64(), h["y"].as_f64()) else {
@@ -83,10 +103,17 @@ pub fn paint(
                 } else {
                     Bounds::new(screen(x, y) - point(px(4.), px(4.)), size(px(8.), px(8.)))
                 };
-                let mut quad = fill(b, rgb(0xffffff));
+                let mut quad = fill(
+                    b,
+                    rgb(if h["selected"] == true {
+                        accent
+                    } else {
+                        0xffffff
+                    }),
+                );
                 quad.border_color = rgb(accent).into();
                 quad.border_widths = gpui::Edges::all(px(1.));
-                if h["kind"] == "rotation" || field == "linearPoints" {
+                if h["kind"] == "rotation" || field != "handles" {
                     quad.corner_radii = gpui::Corners::all(px(8.));
                 }
                 window.paint_quad(quad);
@@ -124,6 +151,41 @@ pub fn paint(
                     false,
                     window,
                 );
+            }
+        }
+    }
+    if let Some(outlines) = ui["laserOutlines"].as_array() {
+        for outline in outlines {
+            let Some(points) = outline.as_array().filter(|p| p.len() >= 4) else {
+                continue;
+            };
+            let points = points
+                .iter()
+                .filter_map(|p| Some(screen(p[0].as_f64()?, p[1].as_f64()?)))
+                .collect::<Vec<_>>();
+            if points.len() < 4 {
+                continue;
+            }
+            // Match upstream getSvgPathFromStroke's Q/T midpoint path.
+            let round = |p: Point<Pixels>| {
+                point(
+                    px((f32::from(p.x) * 100.).round() / 100.),
+                    px((f32::from(p.y) * 100.).round() / 100.),
+                )
+            };
+            let mut path = PathBuilder::fill();
+            path.move_to(round(points[0]));
+            let mut control = round(points[1]);
+            let mut target = round((points[1] + points[2]) / 2.);
+            path.curve_to(target, control);
+            for pair in points[2..].windows(2) {
+                control = target * 2. - control;
+                target = round((pair[0] + pair[1]) / 2.);
+                path.curve_to(target, control);
+            }
+            path.close();
+            if let Ok(path) = path.build() {
+                window.paint_path(path, rgb(0xff0000));
             }
         }
     }

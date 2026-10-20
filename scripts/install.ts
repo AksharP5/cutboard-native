@@ -34,13 +34,13 @@ await writeFile(desktop, `[Desktop Entry]
 Type=Application
 Name=Cutboard Native
 Comment=Native Excalidraw canvas with agent control
-Exec="${launcher.replaceAll('"', '\\"')}" %f
+Exec="${launcher.replaceAll('"', '\\"')}" %u
 Icon=cutboard-native
 Terminal=false
 StartupWMClass=dev.akshar.CutboardNative
 Categories=Graphics;2DGraphics;
 Keywords=Excalidraw;Drawing;Whiteboard;
-MimeType=application/vnd.excalidraw+json;
+MimeType=application/vnd.excalidraw+json;x-scheme-handler/cutboard-native;
 `);
 await writeFile(icon, `<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128"><rect width="128" height="128" rx="28" fill="#6965db"/><path d="M27 33l46-3 2 39-48 3zM80 53l23 1-1 42-37-1 1-20M48 52l39 26m-15-1 16 2-4-15" fill="none" stroke="#fff" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/></svg>`);
 await writeFile(mime, `<?xml version="1.0" encoding="UTF-8"?>

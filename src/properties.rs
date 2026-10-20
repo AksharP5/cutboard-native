@@ -81,6 +81,7 @@ fn choices(
                     (*label).to_owned(),
                     selected.as_ref() == Some(&value),
                 )
+                .debug_selector(|| format!("property:{key}:{value}"))
                 .px_2()
                 .py_1()
                 .on_click(cx.listener(move |editor, _, _, _| apply(editor, key, value.clone())))
@@ -113,6 +114,7 @@ fn field(
             format!("{label}: {value}"),
             false,
         )
+        .debug_selector(|| format!("edit-property:{key}"))
         .px_2()
         .py_1()
         .on_click(cx.listener(move |editor, _, window, cx| editor.edit_property(key, window, cx)))
@@ -130,6 +132,7 @@ fn action(
             label.to_owned(),
             false,
         )
+        .debug_selector(|| format!("property-action:{name}"))
         .px_2()
         .py_1()
         .on_click(cx.listener(move |editor, _, _, _| {
@@ -323,26 +326,12 @@ pub fn inspector(editor: &Editor, cx: &mut Context<Editor>) -> Div {
         .child(field(editor, &targets, cx, "opacity", "Percent"));
 
     if text {
-        // These IDs come from pinned upstream FONT_FAMILY in common/constants.ts.
+        let fonts = super::text_input::native_font_choices()
+            .map(|(name, id)| (name, json!(id)))
+            .collect::<Vec<_>>();
         body = body
             .child(heading(editor, "Font"))
-            .child(choices(
-                editor,
-                &targets,
-                cx,
-                "fontFamily",
-                &[
-                    ("Excalifont", json!(5)),
-                    ("Nunito", json!(6)),
-                    ("Lilita One", json!(7)),
-                    ("Comic Shanns", json!(8)),
-                    ("Liberation Sans", json!(9)),
-                    ("Cascadia", json!(3)),
-                    ("Virgil", json!(1)),
-                    ("Helvetica", json!(2)),
-                    ("Assistant", json!(10)),
-                ],
-            ))
+            .child(choices(editor, &targets, cx, "fontFamily", &fonts))
             .child(choices(
                 editor,
                 &targets,
@@ -542,7 +531,7 @@ pub fn inspector(editor: &Editor, cx: &mut Context<Editor>) -> Div {
         }
         if image {
             body = body.child(heading(editor, "Image"))
-                .child(field(editor, &targets, cx, "crop", "Crop values"))
+                .child(action(editor, cx, "cropEditor", "Crop image"))
                 .child(editor.button("uncrop-image", "Reset crop", false).px_2().py_1().on_click(cx.listener(|editor, _, _, _| {
                     let commands = editor.elements().iter().filter(|element| element["type"] == "image" && element["id"].as_str().is_some_and(|id| editor.ids().iter().any(|selected| selected == id)))
                         .map(|element| json!({"method":"uncrop_image","params":{"id":element["id"]}})).collect::<Vec<_>>();
@@ -572,6 +561,7 @@ pub fn inspector(editor: &Editor, cx: &mut Context<Editor>) -> Div {
     }
     div()
         .absolute()
+        .occlude()
         .top(px(76.))
         .left_4()
         .bottom(px(80.))

@@ -1,8 +1,11 @@
 import { createConnection, createServer, type Socket } from "node:net";
 import { chmod, lstat, mkdir, open, readFile, unlink } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
+import { randomUUID } from "node:crypto";
 import { DocumentStore } from "./document";
 import { StateSubscription, type DocumentSnapshot } from "./subscription";
+import { prepareAssetCommand, sharedAssetStore } from "./assets";
+import { claimDocument } from "./ownership";
 import { EngineError, defaultDocumentPath, defaultSocketPath, parseRequest, type Request, type Response } from "./protocol";
 
 const MAX_REQUEST_BYTES = 64 * 1024 * 1024;
@@ -26,6 +29,8 @@ export async function startServer(options: { socket?: string; file?: string; aut
   }
   await lock.writeFile(String(process.pid));
   await lock.close();
+  let releaseDocument: (() => Promise<void>) | undefined;
+  let closeAssetWatcher: (() => void) | undefined;
   try {
     const existing = await lstat(path).catch(error => { if (!hasCode(error, "ENOENT")) throw error; return null; });
     if (existing) {
@@ -33,9 +38,11 @@ export async function startServer(options: { socket?: string; file?: string; aut
       if (await isListening(path)) throw new EngineError("ALREADY_RUNNING", `An engine is already listening at ${path}`);
       await unlink(path);
     }
+    releaseDocument = await claimDocument(file, path);
     const store = await DocumentStore.open(file);
     const subscribers = new Map<Socket, StateSubscription | null>();
     const clients = new Set<Socket>();
+    const assetRequests = new Set<AbortController>();
     let queue: Promise<void> = Promise.resolve();
     let queued = 0;
     let closing = false;
@@ -45,12 +52,34 @@ export async function startServer(options: { socket?: string; file?: string; aut
       if (socket.writableLength > MAX_REQUEST_BYTES) { socket.destroy(); return; }
       socket.write(`${JSON.stringify(response)}\n`);
     };
+    const broadcast = async () => {
+      if (!subscribers.size) return;
+      const state = await store.snapshot(undefined, false);
+      if (!state.document) throw new Error("Subscription state unexpectedly unchanged");
+      for (const [subscriber, cursor] of subscribers) send(subscriber, cursor ? cursor.encode(state) : { event: "state", state });
+    };
     const server = createServer(socket => {
       clients.add(socket);
+      const clientId = randomUUID();
+      const assetRequest = new AbortController();
+      assetRequests.add(assetRequest);
       let pending = Buffer.alloc(0);
       socket.on("error", () => socket.destroy());
-      socket.on("close", () => { clients.delete(socket); subscribers.delete(socket); });
+      socket.on("close", () => {
+        assetRequest.abort(new Error("Asset client disconnected"));
+        assetRequests.delete(assetRequest);
+        clients.delete(socket); subscribers.delete(socket);
+        queue = queue.then(async () => {
+          try { if (await store.releaseClient(clientId)) await broadcast(); }
+          catch (error) {
+            store.persistenceError = `Disconnected editor recovery failed: ${error instanceof Error ? error.message : String(error)}`;
+            store.revision++;
+            for (const subscriber of subscribers.keys()) send(subscriber, { id: null, error: { code: "RECOVERY_FAILED", message: store.persistenceError } });
+          }
+        });
+      });
       socket.on("data", chunk => {
+        if (closing) { socket.destroy(); return; }
         pending = Buffer.concat([pending, typeof chunk === "string" ? Buffer.from(chunk) : chunk]);
         if (pending.length > MAX_REQUEST_BYTES) {
           send(socket, { id: null, error: { code: "REQUEST_TOO_LARGE", message: `Maximum request is ${MAX_REQUEST_BYTES} bytes` } }); socket.end(() => socket.destroy()); return;
@@ -59,18 +88,20 @@ export async function startServer(options: { socket?: string; file?: string; aut
         while ((newline = pending.indexOf(10)) >= 0) {
           const line = pending.subarray(0, newline).toString("utf8"); pending = pending.subarray(newline + 1);
           if (!line.trim()) continue;
+          let parsed: Request;
+          try { parsed = parseRequest(JSON.parse(line)); }
+          catch (error) {
+            send(socket, { id: null, error: { code: "INVALID_REQUEST", message: error instanceof Error ? error.message : String(error) } });
+            continue;
+          }
           if (queued >= MAX_QUEUED_REQUESTS) {
-            let id: Request["id"] | null = null;
-            try { id = parseRequest(JSON.parse(line)).id; } catch {}
-            send(socket, { id, error: { code: "BUSY", message: "Engine request queue is full" } }); continue;
+            send(socket, { id: parsed.id, error: { code: "BUSY", message: "Engine request queue is full" } }); continue;
           }
           queued++;
-          queue = queue.then(async () => {
-            let request: Request | undefined;
+          const enqueue = (request: Request) => { queue = queue.then(async () => {
+            const revision = store.revision;
             try {
-              request = parseRequest(JSON.parse(line));
-              const revision = store.revision;
-              let result = await store.execute(request.method, request.params);
+              let result = await store.execute(request.method, request.params, { clientId });
               if (request.method === "save") autosaveFailed = false;
               const gestureCommitted = request.method !== "ui.pointer" || request.params?.phase === "up";
               if (options.autosave !== false && !autosaveFailed && gestureCommitted && !store.ui.editingTextId && store.dirty && store.filePath === resolve(defaultDocumentPath())) {
@@ -81,24 +112,51 @@ export async function startServer(options: { socket?: string; file?: string; aut
                   if (result && typeof result === "object") result = { ...result, persistenceError: store.persistenceError };
                 }
               }
-              if (result && typeof result === "object" && "revision" in result) result = { ...result, revision: store.revision };
+              if (store.revision !== revision) await store.persistRecovery();
+              if (result && typeof result === "object" && "revision" in result) result = { ...result, revision: store.revision, ...(store.persistenceError ? { persistenceError: store.persistenceError } : {}) };
               if (request.method === "subscribe") {
                 result = await store.snapshot(undefined, false);
                 subscribers.set(socket, request.params?.incremental === true ? new StateSubscription(result as DocumentSnapshot) : null);
               }
               send(socket, { id: request.id, result });
-              if (store.revision !== revision && subscribers.size) {
-                const state = await store.snapshot(undefined, false);
-                if (!state.document) throw new Error("Subscription state unexpectedly unchanged");
-                for (const [subscriber, cursor] of subscribers) send(subscriber, cursor ? cursor.encode(state) : { event: "state", state });
-              }
+              if (store.revision !== revision) await broadcast();
             } catch (error) {
-              send(socket, { id: request?.id ?? null, error: { code: error instanceof EngineError ? error.code : "INTERNAL_ERROR", message: error instanceof Error ? error.message : String(error) } });
+              if (store.revision !== revision) {
+                await store.persistRecovery();
+                try { await broadcast(); }
+                catch (renderError) {
+                  for (const subscriber of subscribers.keys()) send(subscriber, { id: null, error: { code: "RENDER_FAILED", message: renderError instanceof Error ? renderError.message : String(renderError) } });
+                }
+              }
+              send(socket, { id: request.id, error: { code: error instanceof EngineError ? error.code : "INTERNAL_ERROR", message: error instanceof Error ? error.message : String(error) } });
             } finally { queued--; }
-          });
+          }); };
+          if (["asset_search", "asset_list", "asset_import", "asset_cancel"].includes(parsed.method)) {
+            void prepareAssetCommand(parsed.method, parsed.params, assetRequest.signal).then(prepared => {
+              if (closing || socket.destroyed) { queued--; return; }
+              if (prepared && "result" in prepared) { send(socket, { id: parsed.id, result: prepared.result }); queued--; return; }
+              enqueue(prepared ? { ...parsed, method: prepared.method, params: prepared.params } : parsed);
+            }).catch(error => {
+              queued--;
+              send(socket, { id: parsed.id, error: { code: error instanceof EngineError ? error.code : "ASSET_FAILED", message: error instanceof Error ? error.message : String(error) } });
+            });
+          } else enqueue(parsed);
         }
       });
     });
+    const catalogWatcher = await sharedAssetStore.watch(revision => {
+      if (closing) return;
+      queue = queue.then(async () => {
+        if (!store.setAssetCatalogRevision(revision)) return;
+        await broadcast();
+      }).catch(error => {
+        for (const subscriber of subscribers.keys()) send(subscriber, { id: null, error: { code: "ASSET_CATALOG_FAILED", message: error instanceof Error ? error.message : String(error) } });
+      });
+    }, error => {
+      for (const subscriber of subscribers.keys()) send(subscriber, { id: null, error: { code: "ASSET_CATALOG_FAILED", message: error.message } });
+    });
+    closeAssetWatcher = catalogWatcher.close;
+    store.setAssetCatalogRevision(catalogWatcher.revision);
     await new Promise<void>((resolveReady, reject) => {
       server.once("error", reject);
       server.listen(path, () => { server.off("error", reject); resolveReady(); });
@@ -106,14 +164,21 @@ export async function startServer(options: { socket?: string; file?: string; aut
     await chmod(path, 0o600);
     const close = async () => {
       if (closing) return; closing = true;
-      await queue;
-      for (const client of clients) client.destroy();
-      await new Promise<void>(done => server.close(() => done()));
-      await unlink(path).catch(error => { if (!hasCode(error, "ENOENT")) throw error; });
-      await unlink(lockPath).catch(error => { if (!hasCode(error, "ENOENT")) throw error; });
+      try {
+        catalogWatcher.close();
+        for (const request of assetRequests) request.abort(new Error("Document engine is closing"));
+        await queue;
+        for (const client of clients) client.destroy();
+        await new Promise<void>(done => server.close(() => done()));
+        await queue;
+        await unlink(path).catch(error => { if (!hasCode(error, "ENOENT")) throw error; });
+      } finally {
+        await releaseDocument?.();
+        await unlink(lockPath).catch(error => { if (!hasCode(error, "ENOENT")) throw error; });
+      }
     };
     return { store, socketPath: path, server, close };
-  } catch (error) { await unlink(lockPath).catch(() => {}); throw error; }
+  } catch (error) { closeAssetWatcher?.(); await releaseDocument?.(); await unlink(lockPath).catch(() => {}); throw error; }
 }
 function processAlive(pid: number) { try { process.kill(pid, 0); return true; } catch { return false; } }
 function hasCode(error: unknown, code: string) { return typeof error === "object" && error !== null && "code" in error && error.code === code; }

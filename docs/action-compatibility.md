@@ -2,6 +2,8 @@
 
 This audit targets upstream commit `d3a9c2a195182bf65b526ccb7a19de96f4bdfdb3`. Its `ActionName` union declares 101 actions. `actions/index` registers 95 of them; history, several host actions, and an obsolete container action are not registered there. Cutboard also exposes the upstream conversion helper as `changeElementType`, which is outside that union.
 
+The requested application is local only. Hosted multiplayer and collaborator following are outside its scope and must remain explicitly unavailable.
+
 Calling an upstream `perform` function establishes only the engine behavior. A returned dialog flag, successful clipboard payload, or registered action does not establish a working native panel, OS clipboard, gesture, or external service. The broader acceptance ledger is [parity.md](parity.md).
 
 ## Contractual evidence
@@ -17,7 +19,11 @@ Calling an upstream `perform` function establishes only the engine behavior. A r
 
 [upstream.test.ts](../tests/upstream.test.ts) additionally covers actual upstream font measurements, vector text conversion, bound-label cache invalidation, frame clipping, editable JSON/SVG/PNG image round trips, rejection of unknown element types/duplicate IDs, extension preservation, and legacy library migration.
 
-The tests are targeted integration contracts. They do not execute all 101 actions or establish complete UI parity.
+[action-matrix.test.ts](../tests/action-matrix.test.ts) additionally exercises a representative effect for every advertised local action. It checks element changes and undo, actual clipboard/file artifacts, bound-text/frame/linear/crop state, navigation and native interface flags. It checks source context-menu composition and contextual eligibility separately from action availability. The obsolete unregistered `createContainerFromText` and excluded `goToCollaborator` remain explicitly unavailable. `changeArrowProperties` is the upstream inspector container rather than a content-changing action.
+
+These targeted contracts do not establish complete type/modifier coverage or UI parity. Setting a native dialog flag is checked as a flag, not accepted as a working dialog.
+
+[native_tests.rs](../src/native_tests.rs) also renders the actual `Editor` and dispatches GPUI toolbar, pointer, keyboard, text-input, clipboard, asset-panel, and close events against isolated live Bun services. It covers rectangle drawing, bound-label editing, structured copy/paste/undo, live agent edits, queued-edit close protection, discard/recovery cleanup, saved-asset insertion, native image clipboard paste, a locked-element context menu, typed source-action form focus, hex color editing, and canvas eyedropper commit/undo. The headless test platform uses the real font host and mocks GPU presentation; these tests establish native event behavior, not Linux compositor pixel equivalence.
 
 ## Action inventory
 
@@ -33,13 +39,13 @@ Every source action appears once below. “Engine” means its source implementa
 | Frames | `selectAllElementsInFrame`, `removeAllElementsFromFrame`, `updateFrameRendering`, `wrapSelectionInFrame` | Frame membership, selected child groups, wrap/unwrap, clipping, name rendering, and undo. |
 | Image cropping | `cropEditor` | Source action only sets crop state. Native uncropped preview, crop handles, drag modifiers, natural dimensions, clipping, and exit semantics must work. |
 | Clipboard | `copy`, `cut`, `paste`, `copyAsPng`, `copyAsSvg`, `copyText` | Browser effects require native adapters. Verify OS MIME handling and cross-copy with upstream, including image files and bound labels. Focused tests prove returned text/image payloads and file retention. |
-| Library | `addToLibrary` | Native library persistence, rendered previews, selection, insertion, import/export, and publish/browse behavior. |
+| Library | `addToLibrary` | Native library persistence, rendered previews, selection, insertion, and import/export. Hosted publish/browse is excluded by user request. |
 | Content history and files | `undo`, `redo`, `changeProjectName`, `saveToActiveFile`, `saveFileToDisk`, `loadScene`, `clearCanvas` | `undo`/`redo` are constructed separately upstream. Manifest and `run_action` need explicit aliases to the authoritative history. Native pickers must not report success before the file operation completes. Saving an imported editable PNG/SVG must not overwrite it with JSON. |
 | Export options | `changeExportBackground`, `changeExportEmbedScene`, `changeExportScale`, `exportWithDarkMode` | Settings are passed through upstream `getExportConfigFromAppState` for actual native Canvas2D/SVG artifacts. Native export dialog and matching-browser pixel acceptance remain open. |
 | Navigation and display modes | `changeViewBackgroundColor`, `gridMode`, `zenMode`, `objectsSnapMode`, `arrowBinding`, `midpointSnapping`, `zoomIn`, `zoomOut`, `resetZoom`, `zoomToFit`, `zoomToFitSelection`, `zoomToFitSelectionInViewport`, `toggleFullScreen`, `viewMode`, `toggleTheme` | State flags must drive native interaction/rendering. Object snapping, hints, fit viewport accounting, view-only input blocking, and full-screen window effects cannot be inferred from action results. API actions intentionally bypass UI availability checks upstream. |
 | Search, statistics, help, and palette | `showHints`, `stats`, `toggleShortcuts`, `commandPalette`, `elementStats`, `searchMenu` | `commandPalette` and `elementStats` are declared but unregistered. Native panels need actual content, focus/close behavior, search navigation, dimensions, and context availability. |
 | Links | `hyperlink`, `copyElementLink`, `linkToElement` | Native link editor, element target picker, clipboard, URL/deep-link generation, and resolver. Upstream `copyElementLink` catches host errors; a host proxy alone cannot prevent false success. |
-| Collaboration | `goToCollaborator` | Needs a configured collaboration session plus remote state/follow transport. Mark unavailable when no backend exists; do not advertise an implemented action merely because its source is registered. |
+| Collaboration | `goToCollaborator` | Outside the requested local-only scope. Remain explicitly unavailable. |
 
 ## Findings and fixes
 
@@ -52,14 +58,22 @@ The initial bridge had several concrete failures that a registry smoke test woul
 5. Full runtime `AppState` contained viewport dimensions omitted by upstream defaults. Treating these as unknown extensions persisted them and dirtied otherwise unchanged documents. Serialization now excludes those known runtime fields while preserving actual extension data.
 6. Navigation/selection dirtiness and zero-zoom validation have regression tests. Their current test result, rather than successful dispatch, is the acceptance criterion.
 7. Discovery must include all 101 declared names with truthful capability status. Missing native effects should fail explicitly and leave document/selection/history unchanged. Context eligibility is separate from implementation availability.
+8. Source clipboard predicates used browser feature flags to hide working native copy actions, theme options hid a working theme action, and interaction eligibility prevented leaving view mode. Native capability overrides now match actual host support, and the action matrix checks representative enabled contexts.
+9. Local element links now use an authoritative target-selection stage, source group targeting, confirm/cancel validation, and sanitized follow-link results. Same-document links select and fit without consuming content history; links to other documents and external services stay explicit host effects.
 
 ## Render and data review
 
 Native layer generation calls the actual upstream static renderer with full scene maps. Bound labels paint in their container layer; their standalone layer is skipped, matching source behavior. Embeds paint last. Layer hashes include the element, bound label, containing frame, relevant group membership, theme, frame settings, background-dependent arrow label masking, and referenced image content. Unrelated scene edits do not invalidate every layer.
 
+Canonical layers include active text drafts for other attached viewers. The editing owner receives one additional container variant without its bound label, rendered and cached independently. Its native text input replaces that variant locally; free text only requires hiding the owner's corresponding layer. A shared text edit must not remove live text from every client's canvas.
+
 Layer bounds use upstream transformed/common bounds plus stroke padding. Actual clipping is emitted by upstream Canvas2D into SVG and tested at pixels inside/outside a frame. SVG text is converted to paths with pinned upstream fonts. Image bytes are embedded, and image changes invalidate decoded data. This avoids a second drawing or geometry implementation.
 
 The GPUI renderer classifies simple path layers for native vector paint; clips, images, and composite effects use resvg. It must preserve SVG order/transforms and must surface unsupported rendering or allocation errors. Rust tests cover path transforms/even-odd fill/dashed strokes, fallback classification, and bounded tile allocation. These tests do not replace a native-window comparison at several zoom/DPI levels, including cropped images, translucent groups, frame labels, rough strokes, and bound arrow labels.
+
+Native subscriptions negotiate ordered document/layer patches with base revisions; full snapshots remain available to existing clients. [benchmark.ts](../scripts/benchmark.ts) measures actual rough-shape scenes and drag commands. A measured 5,000-shape event shrank from roughly 7.08 MB to 2.63 KB. Hoisting the shared scene map out of each layer render removed quadratic initial work. Engine transactions and native paint timing still require large-scene acceptance beyond payload measurements.
+
+Adjacent geometric pointer moves also coalesce using the actual source interaction mode. Freehand, eraser, recognition, lasso, bucket-fill, and laser samples remain lossless; command and modifier boundaries are preserved. The measured 240-move queue on a 1,000-rectangle scene fell from 2.093 seconds to 124.8 milliseconds. This does not establish long-session memory or every tool's responsiveness.
 
 `renderLayers` currently uses the exporting renderer path. Any editor-only visuals, particularly uncropped image previews while cropping, require explicit native handling and comparison with upstream. Selection handles, snap guides, editors, links, and live embeds are separate host surfaces.
 

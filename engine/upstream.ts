@@ -1,11 +1,12 @@
-import { readdirSync } from "node:fs";
-import { join } from "node:path";
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { createCanvas, GlobalFonts, Image, Path2D, SvgExportFlag } from "@napi-rs/canvas";
 import { setCustomTextMetricsProvider } from "@excalidraw/element";
 import type { RenderEnvironment } from "@excalidraw/element/renderEnvironment";
 import type { FontString } from "@excalidraw/element/types";
 import type { SvgCanvas, Canvas, SKRSContext2D } from "@napi-rs/canvas";
+import { z } from "zod";
+import { applyBrowserTextBehavior } from "./text";
 
 export * from "@excalidraw/element";
 export type {
@@ -22,45 +23,23 @@ export { restoreElements, restoreAppState, restoreLibraryItems } from "@excalidr
 export { pointFrom } from "@excalidraw/math";
 export type { LocalPoint, GlobalPoint, Radians } from "@excalidraw/math";
 
-const fontRoot = fileURLToPath(new URL("../upstream/excalidraw/packages/excalidraw/fonts/", import.meta.url));
-const families = {
-  Excalifont: "Excalifont",
-  Virgil: "Virgil",
-  Nunito: "Nunito",
-  Lilita: "Lilita One",
-  ComicShanns: "Comic Shanns",
-  Cascadia: "Cascadia",
-  Liberation: "Liberation Sans",
-  Xiaolai: "Xiaolai",
-  Emoji: "Segoe UI Emoji",
-  Assistant: "Assistant",
-};
-const fontAliases = new Map<string, string[]>();
-
-for (const [directory, family] of Object.entries(families)) {
-  const aliases: string[] = [];
-  for (const filename of readdirSync(join(fontRoot, directory)).filter((name) => name.endsWith(".woff2") && (directory !== "Assistant" || name === "Assistant-Regular.woff2")).sort()) {
-    // Split fonts must remain separate families. Registering each subset under
-    // one name makes Skia select a subset that may lack the requested glyphs.
-    const alias = `CutboardFont${fontAliases.size}_${aliases.length}`;
-    if (!GlobalFonts.registerFromPath(join(fontRoot, directory, filename), alias)) {
-      throw new Error(`Cannot load upstream font ${directory}/${filename}`);
-    }
-    aliases.push(alias);
-  }
-  if (aliases.length) fontAliases.set(family, aliases);
-}
-if (!GlobalFonts.has("Helvetica")) {
-  const path = fileURLToPath(new URL("../upstream/excalidraw/scripts/woff2/assets/LiberationSans-Regular.ttf", import.meta.url));
-  if (!GlobalFonts.registerFromPath(path, "Helvetica")) throw new Error("Cannot load Helvetica fallback");
+const catalog = z.object({ fonts: z.array(z.object({ upstreamFamily: z.string(), family: z.string(), path: z.string() })) }).parse(
+  JSON.parse(readFileSync(new URL("../assets/fonts/catalog.json", import.meta.url), "utf8")),
+);
+const fontAliases = new Map(catalog.fonts.map(font => [font.upstreamFamily, font.family]));
+for (const font of catalog.fonts) {
+  const path = fileURLToPath(new URL(`../assets/fonts/${font.path}`, import.meta.url));
+  if (!GlobalFonts.registerFromPath(path, font.family)) throw new Error(`Cannot load upstream font ${font.upstreamFamily}`);
 }
 
 export function nativeFont(font: string): string {
-  let result = font;
-  for (const [family, aliases] of fontAliases) {
-    result = result.replaceAll(new RegExp(`(?:["']${family}["']|\\b${family}\\b)`, "g"), aliases.join(", "));
-  }
-  return result;
+  const match = font.match(/^(.*?\d+(?:\.\d+)?px\s+)(.+)$/);
+  if (!match) return font;
+  return match[1] + match[2]!.split(",").map(value => {
+    const family = value.trim().replace(/^["']|["']$/g, "");
+    const alias = fontAliases.get(family);
+    return alias ? `"${alias}"` : value.trim();
+  }).join(", ");
 }
 
 function prepareCanvas<T extends Canvas | SvgCanvas>(canvas: T): T {
@@ -73,6 +52,7 @@ function prepareCanvas<T extends Canvas | SvgCanvas>(canvas: T): T {
     get: () => getFont.call(context) as string,
     set: (value: string) => setFont.call(context, nativeFont(value)),
   });
+  applyBrowserTextBehavior(context);
   return canvas;
 }
 

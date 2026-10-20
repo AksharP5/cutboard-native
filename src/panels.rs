@@ -1,6 +1,115 @@
 use super::*;
 
 impl Editor {
+    pub fn element_link_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
+        let link = self
+            .snapshot
+            .as_ref()
+            .map(|s| s.ui["elementLink"].clone())
+            .unwrap_or_default();
+        let value = link["link"].as_str().unwrap_or("");
+        let input = self
+            .element_link_input
+            .get_or_insert_with(|| {
+                let input = cx.new(|cx| {
+                    let mut input = TextInput::new(value, cx);
+                    input.single_line = true;
+                    input.accessibility_label = "Link to object".into();
+                    input
+                });
+                cx.observe(&input, |e, input, cx| {
+                    let text = input.read(cx).content.to_string();
+                    if let Some(link) = e
+                        .snapshot
+                        .as_ref()
+                        .map(|s| &s.ui["elementLink"])
+                        .filter(|link| link.is_object())
+                        && link["link"].as_str().unwrap_or("") != text
+                    {
+                        e.client.send("set_link_url", json!({"link":text}));
+                    }
+                })
+                .detach();
+                cx.subscribe(&input, |e, _, _: &text_input::TextInputEvent, _| {
+                    e.client.send("confirm_element_link", json!({}))
+                })
+                .detach();
+                input
+            })
+            .clone();
+        if !input.focus_handle(cx).is_focused(window) && input.read(cx).content != value {
+            input.update(cx, |input, cx| input.set_content(value, window, cx));
+        }
+        let p = self.palette();
+        div()
+            .absolute()
+            .occlude()
+            .bottom(px(80.))
+            .left(px(
+                (f32::from(self.bounds.get().size.width) / 2. - 250.).max(8.)
+            ))
+            .w(px(500.))
+            .p_3()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .bg(rgb(p.panel))
+            .border_1()
+            .border_color(rgb(p.border))
+            .rounded_lg()
+            .child(
+                link["title"]
+                    .as_str()
+                    .unwrap_or("Link to object")
+                    .to_owned(),
+            )
+            .child(
+                link["description"]
+                    .as_str()
+                    .unwrap_or("Select an object on the canvas")
+                    .to_owned(),
+            )
+            .child(div().border_1().border_color(rgb(p.border)).child(input))
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        self.button("element-link-clear", "Remove link", false)
+                            .on_click(cx.listener(|e, _, _, _| {
+                                e.client.send("set_link_url", json!({"link":null}))
+                            })),
+                    )
+                    .child(
+                        self.button("element-link-cancel", "Cancel", false)
+                            .on_click(cx.listener(|e, _, _, _| {
+                                e.client.send("cancel_element_link", json!({}))
+                            })),
+                    )
+                    .child(
+                        self.button("element-link-confirm", "Confirm", true)
+                            .on_click(cx.listener(|e, _, _, _| {
+                                e.client.send("confirm_element_link", json!({}))
+                            })),
+                    ),
+            )
+    }
+    pub fn filtered_actions(&self, cx: &App) -> Vec<&Value> {
+        let query = self
+            .command_input
+            .as_ref()
+            .map(|i| i.read(cx).content.to_lowercase())
+            .unwrap_or_default();
+        self.actions
+            .iter()
+            .filter(|a| {
+                a["available"] != false
+                    && a["enabled"] != false
+                    && a.to_string().to_lowercase().contains(&query)
+            })
+            .collect()
+    }
     pub fn interface(&self, key: &str) -> bool {
         self.snapshot.as_ref().is_some_and(|s| s.ui[key] == true)
     }
@@ -13,6 +122,7 @@ impl Editor {
         let p = self.palette();
         div()
             .absolute()
+            .occlude()
             .right_4()
             .top(px(66.))
             .bottom(px(65.))
@@ -63,11 +173,21 @@ impl Editor {
                     let input = cx.new(|cx| {
                         let mut input = TextInput::new("", cx);
                         input.accessibility_label = "Search drawing".into();
+                        input.single_line = true;
                         input
                     });
-                    cx.observe(&input, |e, input, cx| {
-                        e.client
-                            .send("search", json!({"query": input.read(cx).content.as_ref()}));
+                    let mut previous = String::new();
+                    cx.observe(&input, move |e, input, cx| {
+                        let query = input.read(cx).content.to_string();
+                        if previous != query {
+                            previous = query.clone();
+                            e.client.send("search", json!({"query":query}));
+                        }
+                    })
+                    .detach();
+                    cx.subscribe(&input, |e, _, _: &text_input::TextInputEvent, cx| {
+                        e.pending_submit = Some(Submit::Search);
+                        cx.notify();
                     })
                     .detach();
                     input.focus_handle(cx).focus(window, cx);
@@ -199,14 +319,26 @@ impl Editor {
                     let input = cx.new(|cx| {
                         let mut i = TextInput::new("", cx);
                         i.accessibility_label = "Find an action".into();
+                        i.single_line = true;
                         i
                     });
-                    cx.observe(&input, |_, _, cx| cx.notify()).detach();
+                    cx.observe(&input, |e, _, cx| {
+                        e.command_index = 0;
+                        cx.notify();
+                    })
+                    .detach();
+                    cx.subscribe(&input, |e, _, _: &text_input::TextInputEvent, cx| {
+                        e.pending_submit = Some(Submit::Command);
+                        cx.notify();
+                    })
+                    .detach();
                     input.focus_handle(cx).focus(window, cx);
                     input
                 })
                 .clone();
-            let query = input.read(cx).content.to_lowercase();
+            self.command_index = self
+                .command_index
+                .min(self.filtered_actions(cx).len().saturating_sub(1));
             let mut panel = self
                 .panel("Find an action", "commandPaletteOpen", cx)
                 .w(px(480.))
@@ -217,22 +349,20 @@ impl Editor {
                 .overflow_y_scroll()
                 .flex()
                 .flex_col();
-            for action in self.actions.iter().filter(|action| {
-                action["available"] != false
-                    && action["enabled"] != false
-                    && action.to_string().to_lowercase().contains(&query)
-            }) {
+            for (index, action) in self.filtered_actions(cx).into_iter().enumerate() {
                 let Some(name) = action["name"].as_str() else {
                     continue;
                 };
                 let name = name.to_owned();
                 let label = action["label"].as_str().unwrap_or(&name).to_owned();
                 list = list.child(
-                    self.button(format!("action-{name}"), label, false)
+                    self.button(format!("action-{name}"), label, self.command_index == index)
                         .on_click(cx.listener(move |e, _, w, cx| {
                             e.invoke_action(&name, w, cx);
                             e.set_interface("commandPaletteOpen", false);
-                            e.focus.focus(w, cx);
+                            if e.dialog.is_none() {
+                                e.focus.focus(w, cx);
+                            }
                         })),
                 );
             }
@@ -349,12 +479,8 @@ impl Editor {
             .flex()
             .flex_col()
             .gap_2();
-        if let Some(library) = self
-            .snapshot
-            .as_ref()
-            .and_then(|s| s.document["cutboardLibrary"].as_array())
         {
-            for item in library {
+            for item in &self.library_items {
                 let Some(id) = item["id"].as_str() else {
                     continue;
                 };
@@ -362,11 +488,15 @@ impl Editor {
                 let remove_id = id.clone();
                 let name = item["name"].as_str().unwrap_or("Untitled");
                 let count = item["elements"].as_array().map_or(0, Vec::len);
+                let preview = self.library_previews.get(&id).cloned();
                 items = items.child(
                     div()
                         .flex()
                         .flex_col()
                         .gap_1()
+                        .when_some(preview, |d, image| {
+                            d.child(asset_panel::preview(image, 100.))
+                        })
                         .child(format!("{name} ({count})"))
                         .child(
                             div()
@@ -418,6 +548,10 @@ impl Editor {
             return;
         };
         for entry in item.entries() {
+            if let gpui::ClipboardEntry::ExternalPaths(paths) = entry {
+                self.drop_files(paths.paths(), self.pointer, cx);
+                return;
+            }
             if let gpui::ClipboardEntry::Image(image) = entry {
                 use base64::Engine;
                 self.client.send("paste_image",json!({"data":base64::engine::general_purpose::STANDARD.encode(image.bytes()),"mimeType":image.format().mime_type(),"x":self.pointer.0,"y":self.pointer.1}));
@@ -437,22 +571,22 @@ impl Editor {
             && action["requiresData"] == true
         {
             let schema = action["dataSchema"].clone();
-            let initial = schema["default"].clone();
-            let input = cx.new(|cx| {
-                TextInput::new(
-                    &if initial.is_null() {
-                        String::new()
-                    } else {
-                        initial.to_string()
-                    },
-                    cx,
-                )
-            });
-            input.focus_handle(cx).focus(window, cx);
+            let dark = self
+                .snapshot
+                .as_ref()
+                .is_some_and(|s| s.ui["theme"] == "dark");
+            let form = cx.new(|cx| action_form::ActionForm::new(&schema, dark, cx));
+            cx.subscribe(&form, |e, _, _: &action_form::Submit, cx| {
+                e.pending_submit = Some(Submit::Dialog);
+                cx.notify();
+            })
+            .detach();
+            if let Some(focus) = form.read(cx).focus_handle(cx) {
+                focus.focus(window, cx);
+            }
             self.dialog = Some(Dialog::Action {
-                input,
+                form,
                 name: name.to_owned(),
-                schema,
             });
             cx.notify();
             return;

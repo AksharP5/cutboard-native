@@ -1,7 +1,10 @@
 import { createHash } from "node:crypto";
+import { realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { extname, join, resolve } from "node:path";
+import { basename, dirname, extname, join, resolve } from "node:path";
 import { z } from "zod";
+import { assetImportSchema } from "./assets";
+import { assetSearchSchema } from "./asset-search";
 
 const object = z.record(z.string(), z.unknown());
 const number = z.number().finite();
@@ -14,8 +17,22 @@ export const tools = ["selection", "lasso", "rectangle", "diamond", "ellipse", "
 export const commandSchemas = {
   commands: empty,
   get_actions: empty,
+  get_context_menu: command({ x: number, y: number }),
+  select_link_target: command({ ids }),
+  set_link_url: command({ link: z.string().max(100_000).nullable() }),
+  confirm_element_link: empty,
+  cancel_element_link: empty,
   run_action: command({ name: z.string(), data: z.unknown().optional() }),
   get_tools: empty,
+  inspect_file: command({ path: z.string().min(1) }),
+  follow_link: command({ id: z.string().min(1) }),
+  get_color_palette: command({ color: z.string().optional() }),
+  sample_color: command({ x: number, y: number }),
+  asset_search: assetSearchSchema.extend(revision),
+  asset_import: assetImportSchema,
+  asset_list: empty,
+  asset_place: command({ id: z.string().regex(/^[a-f\d]{32}$/), x: number.default(0), y: number.default(0), width: number.positive().optional() }),
+  asset_cancel: command({ jobId: z.string().min(1).max(100) }),
   get_stats: command({ ids: ids.optional() }),
   search: command({ query: z.string(), caseSensitive: z.boolean().default(false) }),
   set_interface: command({ fullscreen: z.boolean().optional(), commandPaletteOpen: z.boolean().optional(), zenMode: z.boolean().optional(), viewMode: z.boolean().optional(), statsOpen: z.boolean().optional(), searchOpen: z.boolean().optional(), shortcutsOpen: z.boolean().optional(), hyperlinkOpen: z.boolean().optional(), shapeSwitchOpen: z.boolean().optional() }),
@@ -33,14 +50,19 @@ export const commandSchemas = {
   connect: command({ fromId: z.string(), toId: z.string(), label: z.string().optional(), elbowed: z.boolean().optional(), style: object.optional() }),
   add_image: command({ path: z.string().min(1), x: number.default(0), y: number.default(0), width: number.positive().optional() }),
   paste_image: command({ data: z.string().min(4).max(44_739_244).regex(/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/, "Expected base64 image data"), mimeType: z.enum(["image/png", "image/jpeg", "image/webp", "image/gif", "image/svg+xml", "image/avif"]), x: number.default(0), y: number.default(0), width: number.positive().optional() }),
-  begin_text_edit: command({ id: z.string().optional(), x: number.default(0), y: number.default(0), style: object.optional() }),
+  import_mermaid: command({ definition: z.string().min(1).max(1_000_000), x: number.default(0), y: number.default(0), fontSize: number.positive().max(10000).default(20) }),
+  begin_text_edit: command({ id: z.string().optional(), hitTest: z.boolean().default(false), x: number.default(0), y: number.default(0), style: object.optional() }),
   update_text: command({ sessionId: z.string(), text: z.string() }),
-  finish_text_edit: command({ sessionId: z.string(), cancel: z.boolean().optional() }),
+  finish_text_edit: command({ sessionId: z.string(), cancel: z.boolean().optional(), takeover: z.boolean().optional() }),
   add_text: command({ text: z.string(), x: number.optional(), y: number.optional(), containerId: z.string().optional(), style: object.optional() }),
   copy: selection,
   cut: selection,
   paste: command({ text: z.string(), x: number.default(0), y: number.default(0) }),
   duplicate: command({ ids: ids.optional(), dx: number.default(20), dy: number.default(20) }),
+  add_points: command({ id: z.string(), points: z.array(z.tuple([number, number])).min(1).max(100_000), coordinates: z.enum(["world", "local"]).default("world") }),
+  delete_points: command({ id: z.string(), indices: z.array(z.number().int().nonnegative()).min(1).max(100_000) }),
+  cancel_gesture: empty,
+  finalize: empty,
   select: command({ ids }),
   group: selection,
   ungroup: selection,
@@ -52,11 +74,13 @@ export const commandSchemas = {
   undo: empty,
   redo: empty,
   batch: command({ commands: z.array(z.object({ method: z.string(), params: object.optional() })).min(1).max(1000) }),
-  set_tool: command({ tool: z.enum(tools) }),
+  set_tool: command({ tool: z.enum(tools), locked: z.boolean().optional() }),
+  set_tool_lock: command({ locked: z.boolean() }),
   set_style: command({ style: object }),
   set_viewport: command({ width: number.positive().optional(), height: number.positive().optional(), zoom: number.min(0.05).max(30).optional(), scrollX: number.optional(), scrollY: number.optional(), theme: z.enum(["light", "dark"]).optional(), gridSize: number.positive().nullable().optional() }),
   import_file: command({ path: z.string().min(1) }),
   save: command({ path: z.string().min(1).optional(), force: z.boolean().optional() }),
+  discard_changes: empty,
   export_file: command({ format: z.enum(["excalidraw", "svg", "png"]), path: z.string().optional(), ids: ids.optional() }),
   library_get: empty,
   library_add: command({ ids: ids.optional(), name: z.string().optional() }),
@@ -65,8 +89,9 @@ export const commandSchemas = {
   library_import: command({ path: z.string() }),
   library_export: command({ path: z.string() }),
   "ui.pointer": command({ phase: z.enum(["down", "move", "up"]), x: number, y: number, button: z.number().int().optional(), pressure: number.min(0).max(1).optional(), shift: z.boolean().optional(), alt: z.boolean().optional(), ctrl: z.boolean().optional(), clickCount: z.number().int().optional() }),
-  "ui.key": command({ key: z.string(), text: z.string().optional(), ctrl: z.boolean().optional(), shift: z.boolean().optional(), alt: z.boolean().optional() }),
+  "ui.key": command({ phase: z.enum(["down", "up"]).default("down"), key: z.string(), text: z.string().optional(), ctrl: z.boolean().optional(), shift: z.boolean().optional(), alt: z.boolean().optional() }),
   "ui.scroll": command({ deltaX: number.default(0), deltaY: number.default(0), zoom: number.min(0.05).max(30).optional() }),
+  "ui.animate": empty,
 } as const;
 export type Method = keyof typeof commandSchemas;
 export type Params<M extends Method> = z.infer<(typeof commandSchemas)[M]>;
@@ -99,7 +124,11 @@ const descriptions: Record<string, string> = {
   batch: "Execute document commands atomically in one shared undo step. A failure rolls back the entire batch.",
   connect: "Connect two existing shapes with an upstream bound arrow and optional label.",
   undo: "Undo the last shared document edit, including edits made by the human or another agent.",
-  save: "Atomically save the current document. Detects external file changes unless force is explicitly true.",
+  save: "Atomically save the current document. A different path writes a copy and keeps the running document identity and dirty state. Detects external changes unless force is explicitly true.",
+  import_file: "Replace this document's scene from a file in one undo step. Keeps the current file and service identity; use --file PATH to open another running document.",
+  discard_changes: "Discard unsaved edits and recovery data, reload current disk contents, and clear history without changing the file or service identity.",
+  begin_text_edit: "Begin one text edit owned by this persistent connection. An active session returns BUSY. hitTest finds a text or bindable container at world coordinates. Disconnect commits the latest draft.",
+  finish_text_edit: "Commit or cancel this connection's text session. takeover:true explicitly finishes another client's session. All typing in a session is one undo step.",
 };
 export function runtimeDirectory() { return join(process.env.XDG_RUNTIME_DIR || join(process.env.XDG_CACHE_HOME || join(homedir(), ".cache"), "cutboard-native"), "cutboard-native"); }
 export function defaultSocketPath(file?: string) {
@@ -108,6 +137,8 @@ export function defaultSocketPath(file?: string) {
   return join(runtimeDirectory(), `${suffix}.sock`);
 }
 export function defaultDocumentPath() { return join(process.env.XDG_DATA_HOME || join(homedir(), ".local", "share"), "cutboard-native", "Untitled.excalidraw"); }
+export function recoveryJournalPath(file: string) { return join(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "cutboard-native", "recovery", `${createHash("sha256").update(editableDocumentPath(file)).digest("hex")}.json`); }
+export const recoveryJournalSchema = z.object({ version: z.literal(1), filePath: z.string(), diskHash: z.string().regex(/^[a-f0-9]{64}$/).nullable(), savedHash: z.string().regex(/^[a-f0-9]{64}$/), document: z.unknown(), updatedAt: z.number().finite(), textEdit: z.object({ beforeElements: z.array(z.object({ id: z.string() }).passthrough()), createdIds: z.array(z.string()), selectedIds: z.array(z.string()) }).optional() });
 
 export const elementFieldsSchema = z.object({
   type: z.enum(["rectangle", "diamond", "ellipse", "arrow", "line", "freedraw", "text", "image", "frame", "magicframe", "embeddable", "iframe", "stickynote"]).optional(),
@@ -122,5 +153,16 @@ export const elementFieldsSchema = z.object({
 
 export function editableDocumentPath(path: string) {
   const absolute = resolve(path), extension = extname(absolute).toLowerCase();
-  return [".png", ".svg"].includes(extension) ? absolute.slice(0, -extension.length) + ".excalidraw" : absolute;
+  const editable = [".png", ".svg"].includes(extension) ? absolute.slice(0, -extension.length) + ".excalidraw" : absolute;
+  let ancestor = editable;
+  const missing: string[] = [];
+  for (;;) {
+    try { return join(realpathSync(ancestor), ...missing.reverse()); }
+    catch (error) {
+      if (!error || typeof error !== "object" || !("code" in error) || error.code !== "ENOENT") throw error;
+      const parent = dirname(ancestor);
+      if (parent === ancestor) return editable;
+      missing.push(basename(ancestor)); ancestor = parent;
+    }
+  }
 }

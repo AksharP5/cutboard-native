@@ -4,10 +4,12 @@ import { access } from "node:fs/promises";
 import { constants } from "node:fs";
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
+import { fileURLToPath } from "node:url";
 import { z } from "zod";
-import { defaultDocumentPath, defaultSocketPath } from "../engine/protocol.ts";
+import { defaultDocumentPath, defaultSocketPath, editableDocumentPath } from "../engine/protocol.ts";
 import { EngineClient, RemoteError, projectRoot, type ConnectionOptions } from "./client.ts";
 import { serveMcp } from "./mcp.ts";
+import { parseDeepLink } from "./deep-link.ts";
 
 const aliases: Record<string, string> = {
   state: "get_state",
@@ -25,6 +27,8 @@ const aliases: Record<string, string> = {
 const usage = `Usage: cutboard-native [--file PATH] [--socket PATH] COMMAND [JSON | @FILE | -]
 
   gui                         Open the native GPUI window (default)
+  file:///ABSOLUTE_PATH       Open a local drawing from its file association
+  cutboard-native://element…   Open a local element or group link
   serve                       Start or connect to the shared document engine
   mcp                         Serve MCP tools over stdin/stdout
   commands                    List every available command and its JSON schema
@@ -69,6 +73,31 @@ async function main(args: string[]) {
     return;
   }
   const options: ConnectionOptions = { file: values.file, socket: values.socket, start: !values["no-start"] };
+  if (/^[a-z][a-z\d+.-]*:/i.test(command)) {
+    if (rest.length) throw new Error("A URL must be the only positional argument.");
+    if (command.toLowerCase().startsWith("file:")) {
+      const url = new URL(command);
+      if (url.hostname || url.href.includes("?") || url.href.includes("#")) throw new Error("Drawing file URLs must be local and have no query or fragment.");
+      const file = fileURLToPath(url);
+      if (file.includes("\0")) throw new Error("Drawing file URLs must not contain null characters.");
+      if (options.file && editableDocumentPath(options.file) !== editableDocumentPath(file)) throw new Error("The URL document does not match --file. Open the link without --file.");
+      await launchGui({ ...options, file });
+      return;
+    }
+    const link = parseDeepLink(command);
+    if (options.file && editableDocumentPath(options.file) !== editableDocumentPath(link.file)) throw new Error("The URL document does not match --file. Open the link without --file.");
+    const linkedOptions = { ...options, file: link.file };
+    const client = await EngineClient.connect(linkedOptions);
+    try {
+      const scene = z.object({ revision: z.number(), elements: z.array(z.object({ id: z.string(), isDeleted: z.boolean(), groupIds: z.array(z.string()) })) }).parse(await client.call("get_scene"));
+      const ids = scene.elements.filter(element => !element.isDeleted && (link.type === "element" ? element.id === link.id : element.groupIds.includes(link.id))).map(element => element.id);
+      if (!ids.length) throw new Error(`The linked ${link.type} ${link.id} does not exist in ${link.file}.`);
+      await client.call("select", { expectedRevision: scene.revision, ids });
+      await client.call("run_action", { name: "zoomToFitSelectionInViewport" });
+    } finally { client.close(); }
+    await launchGui(linkedOptions);
+    return;
+  }
   if (command === "mcp") {
     if (rest.length) throw new Error("mcp does not accept positional arguments. Use --file or --socket to select a document.");
     await serveMcp(options);

@@ -23,6 +23,7 @@ export type RenderLayer = {
 };
 
 const layers = new Map<string, RenderLayer>();
+const editingLayers = new Map<string, RenderLayer>();
 const environment = renderEnvironment();
 const decodedImages: Parameters<typeof updateImageCache>[0]["imageCache"] = new Map();
 const imageVersions = new Map<FileId, string>();
@@ -57,7 +58,9 @@ export async function renderLayers(
   elements: readonly ExcalidrawElement[],
   appState: Partial<AppState>,
   files: BinaryFiles,
+  options: { onlyId?: string; editing?: boolean } = {},
 ): Promise<RenderLayer[]> {
+  const cache = options.editing ? editingLayers : layers;
   const live = getNonDeletedElements(elements);
   const map = arrayToMap(live);
   const orderedSceneMap = toBrandedType<NonDeletedSceneElementsMap>(arrayToMap(syncInvalidIndices(live)));
@@ -92,6 +95,7 @@ export async function renderLayers(
     ...live.filter((element) => element.type === "embeddable" || element.type === "iframe")];
 
   for (const element of ordered) {
+    if (options.onlyId && element.id !== options.onlyId) continue;
     if (isTextElement(element) && element.containerId && map.has(element.containerId)) continue;
     const text = getBoundTextElement(element, map);
     const frame = element.frameId ? map.get(element.frameId) : undefined;
@@ -101,7 +105,7 @@ export async function renderLayers(
       state.viewBackgroundColor, fileVersion, groupContext])).toString(16);
     const key = `${element.id}:${version}`;
     active.add(key);
-    const cached = layers.get(key);
+    const cached = cache.get(key);
     if (cached) { result.push(cached); continue; }
     const label = state.frameRendering.enabled && state.frameRendering.name ? frameLabel(element, theme) : null;
     const visible: NonDeletedExcalidrawElement[] = label ? [element, label] : [element];
@@ -136,11 +140,21 @@ export async function renderLayers(
     });
     const svg = canvas.getContent().toString();
     const layer = { id: element.id, version, x, y, width, height, svg };
-    layers.set(key, layer);
+    cache.set(key, layer);
     result.push(layer);
   }
-  for (const key of layers.keys()) if (!active.has(key)) layers.delete(key);
+  for (const key of cache.keys()) if (!active.has(key)) cache.delete(key);
   return result;
+}
+
+/** The editing owner overlays native text; other clients keep complete layers. */
+export async function renderEditingLayer(
+  elements: readonly ExcalidrawElement[], appState: Partial<AppState>, files: BinaryFiles, textId: string,
+): Promise<RenderLayer | null> {
+  const text = elements.find(element => element.id === textId);
+  if (!text || !isTextElement(text) || !text.containerId) return null;
+  const rendered = await renderLayers(elements.filter(element => element.id !== textId), appState, files, { onlyId: text.containerId, editing: true });
+  return rendered[0] ?? null;
 }
 
 export async function renderDocumentSvg(elements: readonly ExcalidrawElement[], appState: Partial<AppState>, files: BinaryFiles) {

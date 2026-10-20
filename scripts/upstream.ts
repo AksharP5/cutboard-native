@@ -23,8 +23,8 @@ await git("fetch", "--depth=100", "origin", "master");
 const target = await git("rev-parse", "--verify", `${Bun.argv[3] ?? "origin/master"}^{commit}`);
 const changed = original === target ? [] : (await git("diff", "--name-only", original, target)).split("\n").filter(Boolean);
 const needsNativeReview = changed.filter((path) =>
-  /^packages\/excalidraw\/(actions\/|components\/App|types\.ts|renderer\/|scene\/|appState\.ts)/.test(path)
-  || /^packages\/(element|common)\/src\/(types|constants|transform|binding|resize|text|render|shape)/.test(path));
+  /^packages\/excalidraw\/(actions\/|components\/|types\.ts|renderer\/|scene\/|data\/|fonts\/|appState\.ts)/.test(path)
+  || /^packages\/(element|common|math)\/src\//.test(path));
 console.log(JSON.stringify({ pinned: original, latest: target, changedFiles: changed.length,
   nativeReviewRequired: needsNativeReview, updateAvailable: original !== target }, null, 2));
 
@@ -35,8 +35,9 @@ if (mode === "update" && target !== original) {
     await run(["bun", "run", "typecheck"], root);
     // The pin advances only when the native adapter still imports and renders
     // real scenes. New interaction features still need human review above.
-    const result = await run(["bun", "test", "tests/upstream.test.ts", "tests/engine.test.ts", "tests/agent.test.ts"], root);
+    const result = await run(["bun", "test"], root);
     if (result) console.log(result);
+    await run(["cargo", "test", "--locked"], root);
     console.log(`Upstream pin updated to ${target}. Review native changes and commit the submodule pointer.`);
   } catch (error) {
     await git("checkout", "--detach", original);

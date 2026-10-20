@@ -24,3 +24,6 @@ for (const [type, config] of entries) {
   rows.push(`    (${JSON.stringify(type)}, ${JSON.stringify(label)}, ${JSON.stringify(shortcut)}),`);
 }
 await writeFile(join(root, "src/tools_generated.rs"), `// Generated from the pinned upstream Tools.tsx by scripts/generate-assets.ts.\npub const TOOLS: &[(&str, &str, &str)] = &[\n${rows.join("\n")}\n];\n`);
+
+const fonts = Bun.spawn([process.execPath, join(root, "scripts/native-fonts.ts")], { cwd: root, stdout: "inherit", stderr: "inherit" });
+if (await fonts.exited !== 0) throw new Error("Native font generation failed.");

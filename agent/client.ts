@@ -82,7 +82,7 @@ export class EngineClient {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         reject(new Error(`Engine command ${method} timed out. Its outcome is unknown; inspect the document before retrying.`));
-      }, 120_000);
+      }, method === "asset_search" ? 330_000 : 120_000);
       this.pending.set(id, { resolve, reject, timer });
       this.socket.write(`${JSON.stringify({ id, method, params: resolveCommandPaths(method, params) })}\n`, (error) => {
         if (!error) return;

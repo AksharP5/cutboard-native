@@ -8,7 +8,7 @@ import {
   convertToExcalidrawElements, createNativeCanvas, newElementWith, newTextElement,
   renderEnvironment, type BinaryFiles, type FileId, type ExcalidrawElementSkeleton,
 } from "../engine/upstream.ts";
-import { renderLayers, type RenderLayer } from "../engine/render.ts";
+import { renderLayers, renderEditingLayer, type RenderLayer } from "../engine/render.ts";
 import { exportDocument, importDocument, importLibrary, parseDocument, serializeDocument, serializeLibrary } from "../engine/files.ts";
 
 const directory = await mkdtemp(join(tmpdir(), "cutboard-native-upstream-"));
@@ -55,6 +55,21 @@ describe("upstream engine adapter", () => {
     const edge = elements.find((element) => element.id === "edge");
     expect(edge?.type === "arrow" && edge.startBinding?.elementId).toBe("left");
     expect(edge?.type === "arrow" && edge.endBinding?.elementId).toBe("right");
+  });
+
+  test("keeps canonical bound labels visible while the editing owner receives one label-free layer", async () => {
+    const elements = shapes([{ id: "box", type: "rectangle", x: 0, y: 0, width: 180, height: 100, label: { text: "Shared draft" } }]);
+    const text = elements.find(element => element.type === "text")!;
+    const canonical = await renderLayers(elements, {}, {});
+    const editing = await renderEditingLayer(elements, {}, {}, text.id);
+    expect(editing?.id).toBe("box");
+    expect(editing!.svg).not.toBe(canonical[0]!.svg);
+    expect(editing!.version).not.toBe(canonical[0]!.version);
+    expect((await renderLayers(elements, {}, {}))[0]).toBe(canonical[0]);
+    expect(await renderEditingLayer(elements, {}, {}, text.id)).toBe(editing);
+    const unbound = shapes([{ id: "free", type: "text", x: 0, y: 0, text: "Free draft" }]);
+    expect(await renderEditingLayer(unbound, {}, {}, "free")).toBeNull();
+    expect(await renderLayers(unbound, {}, {})).toHaveLength(1);
   });
 
   test("clips native vector content to its upstream frame", async () => {

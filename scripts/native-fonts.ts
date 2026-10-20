@@ -4,7 +4,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { decompress } from "wawoff2";
-import { FONT_FAMILY, getFontString } from "@excalidraw/common";
+import { FONT_FAMILY } from "@excalidraw/common";
+import { createCanvas, GlobalFonts } from "@napi-rs/canvas";
+import { applyBrowserTextBehavior } from "../engine/text.ts";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const source = join(root, "upstream/excalidraw");
@@ -45,11 +47,13 @@ try {
     cwd: root, stdout: "inherit", stderr: "inherit", env: { ...Object.fromEntries(Object.entries(Bun.env).filter((entry): entry is [string, string] => typeof entry[1] === "string")), SOURCE_DATE_EPOCH: "0" },
   });
   if (await process.exited !== 0) throw new Error("Native font generation failed. Generated output must not be published until this command succeeds.");
-  const { createNativeCanvas } = await import("../engine/upstream.ts");
-  const context = createNativeCanvas().getContext("2d");
+  const context = applyBrowserTextBehavior(createCanvas(1, 1).getContext("2d"));
+  for (const job of jobs) {
+    if (!GlobalFonts.registerFromPath(join(staged, job.output), job.family)) throw new Error(`Cannot measure generated font ${job.family}`);
+  }
   const texts = ["Hello WWW iii AV To fi ffi", "Žluťoučký kůň Ελληνικά Привет"];
-  const probes = jobs.flatMap(({ id }) => [...texts, ...(id === FONT_FAMILY.Excalifont ? ["汉字中文"] : [])].map((text) => {
-    context.font = getFontString({ fontFamily: id, fontSize: 20 });
+  const probes = jobs.flatMap(({ id, family }) => [...texts, ...(id === FONT_FAMILY.Excalifont ? ["汉字中文"] : [])].map((text) => {
+    context.font = `20px "${family}"`;
     return { id, text, width: context.measureText(text).width };
   }));
   await writeFile(join(staged, "metrics.json"), `${JSON.stringify({ fontSize: 20, probes }, null, 2)}\n`);

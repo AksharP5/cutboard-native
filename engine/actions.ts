@@ -1,8 +1,9 @@
 import { EngineError, elementFieldsSchema } from "./protocol";
-import { Scene, nativeFont, renderEnvironment, syncInvalidIndices } from "./upstream";
+import { Scene, isTextElement, nativeFont, renderEnvironment, syncInvalidIndices } from "./upstream";
 import { GlobalFonts } from "@napi-rs/canvas";
 import { convertElementTypes, getConversionTypeFromElements } from "@excalidraw/excalidraw/components/ConvertElementTypePopup";
 import { z } from "zod";
+import { parseHTML } from "linkedom";
 import { AppDuplicate } from "@excalidraw/excalidraw/components/App.duplicate";
 import { AppWrap } from "@excalidraw/excalidraw/components/App.wrap";
 import type { AppState, BinaryFiles, ExcalidrawElement } from "./upstream";
@@ -10,6 +11,8 @@ import type { AppClassProperties } from "@excalidraw/excalidraw/types";
 import type { ActionResult } from "@excalidraw/excalidraw/actions/types";
 import type { TranslationKeys } from "@excalidraw/excalidraw/i18n";
 import english from "@excalidraw/excalidraw/locales/en.json";
+import { getShortcutFromShortcutName } from "@excalidraw/excalidraw/actions/shortcuts";
+import type { ShortcutName } from "@excalidraw/excalidraw/actions/shortcuts";
 
 function isTranslationKey(value: string): value is TranslationKeys {
   let entry: unknown = english;
@@ -34,20 +37,30 @@ const actionDataSchemas: Record<string, z.ZodType> = {
   changeArrowhead: z.object({ position: z.enum(["start", "end"]), type: z.enum(["arrow", "bar", "circle", "circle_outline", "triangle", "triangle_outline", "diamond", "diamond_outline", "cardinality_one", "cardinality_many", "cardinality_one_or_many", "cardinality_exactly_one", "cardinality_zero_or_one", "cardinality_zero_or_many"]).nullable() }),
   changeViewBackgroundColor: z.object({ viewBackgroundColor: z.string() }).passthrough(),
   changeProjectName: z.string(), changeExportScale: z.number().min(0.1).max(10),
-  changeExportBackground: z.boolean(), changeExportEmbedScene: z.boolean(),
+  changeExportBackground: z.boolean(), changeExportEmbedScene: z.boolean(), exportWithDarkMode: z.boolean(),
   changeElementType: z.object({ type: z.enum(["rectangle", "diamond", "ellipse", "line", "sharpArrow", "curvedArrow", "elbowArrow"]) }),
 };
 
 const nativeSurfaces: Record<string, string> = {
   goToCollaborator: "remote collaboration",
 };
+const canvasActions = { changeViewBackgroundColor: true, clearCanvas: true, export: { saveFileToDisk: true }, loadScene: true, saveToActiveFile: true, toggleTheme: true, saveAsImage: true };
+export type ActionContext = { elements: ExcalidrawElement[]; appState: AppState; files: BinaryFiles; filePath?: string | null };
+
+function nativeEligibility(name: string, context: ActionContext, scene: Scene): boolean | undefined {
+  if (name === "copyAsPng" || name === "copyAsSvg") return context.elements.some(element => !element.isDeleted);
+  if (name === "copyText") return scene.getSelectedElements({ selectedElementIds: context.appState.selectedElementIds, includeBoundTextElement: true }).some(isTextElement);
+  if (name === "saveToActiveFile") return Boolean(context.filePath) && !context.appState.viewModeEnabled;
+  if (name === "linkToElement" && !context.filePath) return false;
+  return undefined;
+}
 
 async function registry() {
   await import("@excalidraw/excalidraw/actions/index");
   return (await import("@excalidraw/excalidraw/actions/register")).actions;
 }
 
-export async function actionManifest(context?: { elements: ExcalidrawElement[]; appState: AppState; files: BinaryFiles }) {
+export async function actionManifest(context?: ActionContext) {
   const loaded = await registry();
   const { t } = await import("@excalidraw/excalidraw/i18n");
   const source = await Bun.file(new URL("../upstream/excalidraw/packages/excalidraw/actions/types.ts", import.meta.url)).text();
@@ -56,21 +69,26 @@ export async function actionManifest(context?: { elements: ExcalidrawElement[]; 
   const declared = [...union.matchAll(/"([^"]+)"/g)].map(match => match[1]!);
   const native = new Set(["undo", "redo", "elementStats", "toggleFullScreen", "commandPalette"]);
   const scene = context ? new Scene(context.elements, { skipValidation: true }) : null;
-  const props = { UIOptions: { canvasActions: { changeViewBackgroundColor: true, clearCanvas: true, export: { saveFileToDisk: true }, loadScene: true, saveToActiveFile: true, toggleTheme: null } }, gridModeEnabled: undefined, viewModeEnabled: undefined, zenModeEnabled: undefined, userToFollow: null };
-  const app = context && scene ? strictHost({ state: context.appState, scene, props, editorInterface: { formFactor: "desktop", userAgent: { isMobileDevice: false } }, isNavigationEnabled: () => true, isInteractionEnabled: () => !context.appState.viewModeEnabled }, "predicate app") as unknown as AppClassProperties : null;
+  const props = { UIOptions: { canvasActions }, gridModeEnabled: undefined, viewModeEnabled: undefined, zenModeEnabled: undefined, userToFollow: null };
+  const app = context && scene ? strictHost({ state: context.appState, scene, props, editorInterface: { formFactor: "desktop", userAgent: { isMobileDevice: false } }, isNavigationEnabled: () => true, isInteractionEnabled: () => true }, "predicate app") as unknown as AppClassProperties : null;
   return [...new Set([...declared, ...loaded.map(action => action.name), "changeElementType"])].map(name => {
     const action = loaded.find(action => action.name === name);
     let enabled = true;
+    let eligibilityError: string | undefined;
     if (action?.predicate && context && app) {
-      try { enabled = action.predicate(context.elements, context.appState, props as unknown as Parameters<NonNullable<typeof action.predicate>>[2], app); } catch { enabled = false; }
+      try { enabled = action.predicate(context.elements, context.appState, props as unknown as Parameters<NonNullable<typeof action.predicate>>[2], app); }
+      catch (error) { enabled = false; eligibilityError = error instanceof Error ? error.message : String(error); }
     }
+    if (context && scene) enabled = nativeEligibility(name, context, scene) ?? enabled;
     const schema = actionDataSchemas[name];
     let label = typeof action?.label === "string" ? action.label : name;
     if (typeof action?.label === "function" && context && app) { try { label = action.label(context.elements, context.appState, app); } catch {} }
     if (isTranslationKey(label)) label = t(label);
     return {
-      enabled, requiresData: !!schema, dataSchema: schema ? z.toJSONSchema(schema) : undefined,
+      enabled, eligibilityError, requiresData: !!schema, dataSchema: schema ? z.toJSONSchema(schema) : undefined,
       name, label,
+      checked: context && action?.checked ? action.checked(context.appState) : false,
+      shortcut: getShortcutFromShortcutName(name as ShortcutName),
       keywords: action?.keywords ?? [], source: action ? "upstream" : "native",
       available: !nativeSurfaces[name] && (!!action || native.has(name) || name === "changeElementType"),
       nativeSurface: nativeSurfaces[name] ?? (!action && !native.has(name) && name !== "changeElementType" ? "Unregistered upstream action requires native integration" : undefined),
@@ -78,11 +96,64 @@ export async function actionManifest(context?: { elements: ExcalidrawElement[]; 
   });
 }
 
+/** Native composition of pinned App.getContextMenuItems, using source
+ * predicates/labels and the same declared native capability overrides.
+ */
+export async function contextMenuActions(context: ActionContext, type: "canvas" | "element") {
+  const options = ["copyAsPng", "copyAsSvg"];
+  const names = type === "canvas"
+    ? context.appState.viewModeEnabled
+      ? [...options, "gridMode", "zenMode", "viewMode", "stats"]
+      : ["paste", "separator", ...options, "copyText", "separator", "selectAll", "unlockAllElements", "separator", "gridMode", "objectsSnapMode", "arrowBinding", "midpointSnapping", "zenMode", "viewMode", "stats"]
+    : context.appState.viewModeEnabled
+      ? ["copy", ...options, "copyText"]
+      : ["separator", "cut", "copy", "paste", "separator", "selectAllElementsInFrame", "removeAllElementsFromFrame", "wrapSelectionInFrame", "separator", "cropEditor", "separator", ...options, "copyText", "separator", "copyStyles", "pasteStyles", "separator", "group", "autoResize", "unbindText", "bindText", "wrapTextInContainer", "ungroup", "separator", "addToLibrary", "separator", "sendBackward", "bringForward", "sendToBack", "bringToFront", "separator", "flipHorizontal", "flipVertical", "separator", "toggleLinearEditor", "separator", "hyperlink", "copyElementLink", "separator", "duplicateSelection", "toggleElementLock", "separator", "deleteSelectedElements"];
+  const entries = new Map((await actionManifest(context)).map(entry => [entry.name, entry]));
+  const items: (Awaited<ReturnType<typeof actionManifest>>[number] | "separator")[] = [];
+  for (const name of names) {
+    if (name === "separator") {
+      if (items.length && items.at(-1) !== "separator") items.push("separator");
+      continue;
+    }
+    const item = entries.get(name);
+    if (!item) throw new EngineError("UPSTREAM_CONTRACT_CHANGED", `Context menu action ${name} is absent from the pinned registry.`);
+    if (item.available && item.enabled) items.push(item);
+  }
+  if (items.at(-1) === "separator") items.pop();
+  return items;
+}
+
 export class NativeActionSession {
+  constructor(readonly drawShape: { hasPendingGesture: () => boolean; finalize: () => void } = {
+    hasPendingGesture: () => false,
+    finalize: () => { throw new EngineError("NATIVE_EFFECT_REQUIRED", "Autoshape finalization needs the native gesture owner."); },
+  }) {}
   readonly values: Record<string, unknown> = {};
   readonly app = strictHost(this.values, "app") as unknown as AppClassProperties;
   readonly duplicate = new AppDuplicate(this.app as unknown as ConstructorParameters<typeof AppDuplicate>[0], { getPointerCount: () => 0 });
   readonly wrap = new AppWrap(this.app as unknown as ConstructorParameters<typeof AppWrap>[0]);
+  forScene(scene: Scene, state: AppState) {
+    this.values.scene = scene;
+    Object.defineProperty(this.values, "state", { value: state, writable: true, enumerable: true, configurable: true });
+    return this.app;
+  }
+}
+
+const shortcutTarget = parseHTML("<html><body><canvas></canvas></body></html>").document.querySelector("canvas")!;
+
+export async function resolveShortcut(input: { elements: ExcalidrawElement[]; appState: AppState }, key: { key: string; ctrl?: boolean; shift?: boolean; alt?: boolean }) {
+  const { findShapeByKey } = await import("@excalidraw/excalidraw/components/Tools");
+  const app = strictHost({ state: input.appState, scene: new Scene(input.elements, { skipValidation: true }), editorInterface: { formFactor: "desktop", userAgent: { isMobileDevice: false } }, props: { UIOptions: { canvasActions: {} } } }, "shortcut app") as unknown as AppClassProperties;
+  const aliases: Record<string, string> = { space: " ", left: "ArrowLeft", right: "ArrowRight", up: "ArrowUp", down: "ArrowDown", escape: "Escape", enter: "Enter", backspace: "Backspace", delete: "Delete", tab: "Tab", home: "Home", end: "End" };
+  const normalizedKey = aliases[key.key.toLowerCase()] ?? key.key;
+  const event = { key: normalizedKey, code: normalizedKey.length === 1 ? `Key${normalizedKey.toUpperCase()}` : normalizedKey, ctrlKey: !!key.ctrl, metaKey: false, shiftKey: !!key.shift, altKey: !!key.alt, repeat: false, target: shortcutTarget } as unknown as KeyboardEvent;
+  const matches = (await registry()).filter(action => action.keyTest && (!input.appState.viewModeEnabled || action.viewMode === true) && action.keyTest(event, input.appState, syncInvalidIndices(input.elements), app));
+  if (matches.length === 1) return { action: matches[0]!.name };
+  if (!key.ctrl && !key.alt) {
+    const tool = findShapeByKey(key.key, app, !!key.shift);
+    if (tool) return { tool };
+  }
+  return null;
 }
 
 /** Unsupported host operations throw before the caller commits the document. */
@@ -109,7 +180,7 @@ export async function performAction(name: string, data: unknown, input: {
   const editorInterface = { formFactor: "desktop", userAgent: { isMobileDevice: false, isTouchScreen: false } };
   const host = strictHost({}, "app.host");
   const props = strictHost({
-    UIOptions: { canvasActions: { changeViewBackgroundColor: true, clearCanvas: true, export: { saveFileToDisk: true }, loadScene: true, saveToActiveFile: true, toggleTheme: null, saveAsImage: true }, tools: { image: true } },
+    UIOptions: { canvasActions, tools: { image: true } },
     onDuplicate: undefined, onThemeChange: undefined, onLinkOpen: undefined,
     ownerDocument: { fonts: {
       check: (font: string) => nativeFont(font).replace(/^.*?px\s+/, "").split(",").some(family => GlobalFonts.has(family.trim().replaceAll(/["']/g, ""))),
@@ -141,7 +212,7 @@ export async function performAction(name: string, data: unknown, input: {
     cursor: {
       applyForTool: (tool: AppState["activeTool"]) => { state = { ...state, activeTool: tool }; stateChanged = true; },
     },
-    drawShape: { hasPendingGesture: () => false },
+    drawShape: session.drawShape,
     getEffectiveGridSize: () => state.gridModeEnabled ? state.gridSize : null,
     isToolLocked: () => state.activeTool.locked,
     getAppState: () => state,
