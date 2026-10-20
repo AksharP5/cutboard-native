@@ -157,18 +157,29 @@ export async function resolveShortcut(input: { elements: ExcalidrawElement[]; ap
   return null;
 }
 
-/** Unsupported host operations throw before the caller commits the document. */
-export async function performAction(name: string, data: unknown, input: {
+type ActionInput = {
   elements: ExcalidrawElement[];
   appState: AppState;
   files: BinaryFiles;
-}, session = new NativeActionSession()) {
+};
+
+/** Unsupported host operations throw before the caller commits the document. */
+export async function performAction(name: string, data: unknown, input: ActionInput, session = new NativeActionSession()) {
   const dataSchema = actionDataSchemas[name];
   if (dataSchema) {
     const parsed = dataSchema.safeParse(data);
     if (!parsed.success) throw new EngineError("INVALID_ACTION_DATA", `${name}: ${parsed.error.message}`);
     data = parsed.data;
   }
+  return performUpstreamAction(name, data, input, session);
+}
+
+/** Only presentation adapters can request the source's noncommitting hover branch. */
+export async function performFontPreview(fontFamily: z.infer<typeof fontFamilySchema>, input: ActionInput) {
+  return performUpstreamAction("changeFontFamily", { currentHoveredFontFamily: fontFamily }, input, new NativeActionSession());
+}
+
+async function performUpstreamAction(name: string, data: unknown, input: ActionInput, session: NativeActionSession) {
   if (nativeSurfaces[name]) throw new EngineError("NATIVE_EFFECT_REQUIRED", `Action ${name} requires the native ${nativeSurfaces[name]}.`);
   const action = (await registry()).find(action => action.name === name);
   if (!action && name !== "changeElementType") throw new EngineError("ACTION_NOT_FOUND", `No upstream action named ${name}`);
@@ -248,6 +259,7 @@ export async function performAction(name: string, data: unknown, input: {
   if (![nextState.zoom.value, nextState.scrollX, nextState.scrollY, nextState.width, nextState.height].every(Number.isFinite) || nextState.zoom.value < 0.05 || nextState.zoom.value > 30 || nextState.width <= 0 || nextState.height <= 0) throw new EngineError("INVALID_ACTION_RESULT", `${name} produced invalid viewport coordinates`);
   return {
     applied: true, elements,
+    hasElementResult: result.elements !== undefined,
     appState: nextState,
     files: result.files ? result.replaceFiles ? result.files : { ...input.files, ...result.files } : input.files,
     captureUpdate: result.captureUpdate,

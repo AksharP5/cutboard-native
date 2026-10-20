@@ -236,12 +236,38 @@ pub struct PaintedLayer {
     rasters: Arc<Mutex<RasterCache>>,
 }
 
+fn pixel_offset(
+    snap: &crate::ipc::PixelSnap,
+    zoom: f64,
+    scale: f64,
+    scroll: (f64, f64),
+) -> (f64, f64) {
+    let [x, y] = [
+        (snap.origin[0] + scroll.0) * scale - snap.padding,
+        (snap.origin[1] + scroll.1) * scale - snap.padding,
+    ];
+    let [cx, cy] = [
+        (snap.center[0] + scroll.0) * scale,
+        (snap.center[1] + scroll.1) * scale,
+    ];
+    let (sin, cos) = snap.angle.sin_cos();
+    let (a, b, c, d) = (zoom * cos, zoom * sin, -zoom * sin, zoom * cos);
+    let (e, f) = (zoom * cx - a * cx - c * cy, zoom * cy - b * cx - d * cy);
+    let (x, y) = (a * x + c * y + e, b * x + d * y + f);
+    // Canvas uses JavaScript's negative half-tie behavior, unlike f64::round.
+    (
+        ((x + 0.5).floor() - x) / scale,
+        ((y + 0.5).floor() - y) / scale,
+    )
+}
+
 impl PaintedLayer {
     pub fn paint(
         &self,
         viewport: Bounds<Pixels>,
         zoom: f32,
         scroll: (f64, f64),
+        snap_origins: bool,
         window: &mut Window,
     ) -> Result<()> {
         if !zoom.is_finite() || zoom <= 0.0 {
@@ -251,9 +277,25 @@ impl PaintedLayer {
             .lock()
             .map_err(|_| anyhow::anyhow!("Raster cache lock failed"))?
             .retire_from_atlas(window);
+        let offset = self
+            .layer
+            .pixel_snap
+            .as_ref()
+            .filter(|_| snap_origins)
+            .map_or((0., 0.), |snap| {
+                pixel_offset(
+                    snap,
+                    f64::from(zoom),
+                    f64::from(window.scale_factor()),
+                    scroll,
+                )
+            });
+        if !offset.0.is_finite() || !offset.1.is_finite() {
+            bail!("Invalid canvas projection for element {}", self.layer.id);
+        }
         let origin = point(
-            viewport.left() + px(((self.layer.x + scroll.0) * f64::from(zoom)) as f32),
-            viewport.top() + px(((self.layer.y + scroll.1) * f64::from(zoom)) as f32),
+            viewport.left() + px((((self.layer.x + scroll.0) * f64::from(zoom)) + offset.0) as f32),
+            viewport.top() + px((((self.layer.y + scroll.1) * f64::from(zoom)) + offset.1) as f32),
         );
         let bounds = Bounds::new(
             origin,
@@ -610,6 +652,50 @@ fn raster_tile(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bitmap_origin_projection_matches_the_actual_source_canvas() {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Case {
+            snap: crate::ipc::PixelSnap,
+            zoom: f64,
+            scale: f64,
+            scroll: [f64; 2],
+            offset: [f64; 2],
+        }
+        let output = std::process::Command::new("bun")
+            .arg("tests/fixtures/canvas-projection.ts")
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "Source projection fixture failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let cases: Vec<Case> = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(cases.len() >= 12);
+        for case in cases {
+            let actual = pixel_offset(
+                &case.snap,
+                case.zoom,
+                case.scale,
+                (case.scroll[0], case.scroll[1]),
+            );
+            for (actual, expected) in [actual.0, actual.1].into_iter().zip(case.offset) {
+                assert!(
+                    // Napi exposes float32 affine translations; this remains
+                    // far below a pixel and still rejects a wrong snap decision.
+                    (actual - expected).abs() < 1e-4,
+                    "Source bitmap offset {expected}, native {actual}, zoom {}, scale {}, angle {}",
+                    case.zoom,
+                    case.scale,
+                    case.snap.angle
+                );
+            }
+        }
+    }
 
     fn tree(body: &str) -> usvg::Tree {
         usvg::Tree::from_str(

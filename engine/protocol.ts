@@ -61,6 +61,7 @@ export const commandSchemas = {
   paste_image: command({ data: z.string().min(4).max(44_739_244).regex(/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/, "Expected base64 image data"), mimeType: z.enum(IMAGE_MIME_TYPES), x: number.default(0), y: number.default(0), width: number.positive().optional(), positioning: z.enum(["top-left", "cursor"]).default("top-left") }).refine(p => p.positioning !== "cursor" || p.width === undefined, "Cursor insertion uses upstream natural image sizing; omit width."),
   import_mermaid: command({ definition: z.string().min(1).max(1_000_000), x: number.default(0), y: number.default(0), fontSize: number.positive().max(10000).default(20) }),
   begin_text_edit: command({ id: z.string().optional(), hitTest: z.boolean().default(false), x: number.default(0), y: number.default(0), style: object.optional() }),
+  preview_font: command({ fontFamily: fontFamilySchema.nullable() }),
   update_text: command({ sessionId: z.string(), text: z.string() }),
   finish_text_edit: command({ sessionId: z.string(), cancel: z.boolean().optional(), takeover: z.boolean().optional() }),
   add_text: command({ text: z.string(), x: number.optional(), y: number.optional(), containerId: z.string().optional(), style: object.optional() }),
@@ -158,6 +159,7 @@ const descriptions: Record<string, string> = {
   import_file: "Replace this document's scene from a file in one undo step. Keeps the current file and service identity; use --file PATH to open another running document.",
   discard_changes: "Discard unsaved edits and recovery data, reload current disk contents, and clear history without changing the file or service identity.",
   begin_text_edit: "Begin one text edit owned by this persistent connection. An active session returns BUSY. hitTest finds a text or bindable container at world coordinates. Disconnect commits the latest draft.",
+  preview_font: "Preview a font on the current selection or this connection's active text edit without changing saved content, defaults, dirty status, or history. Pass null to discard. Source preview limits apply. Selection, tool, view, lease or content changes clear the preview; commit with the existing changeFontFamily action. Keep the connection open while previewing.",
   finish_text_edit: "Finish the owned text edit, or cancel changes since its latest durable formatting checkpoint. Without formatting, cancel restores the pre-edit scene. takeover:true explicitly finishes another client's lease.",
 };
 export function runtimeDirectory() { return join(process.env.XDG_RUNTIME_DIR || join(process.env.XDG_CACHE_HOME || join(homedir(), ".cache"), "cutboard-native"), "cutboard-native"); }

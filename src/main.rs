@@ -177,6 +177,7 @@ struct Editor {
     status: String,
     pointer: (f64, f64),
     canvas_pointer: Option<Point<Pixels>>,
+    hovered_font: Option<u64>,
     pending_text: bool,
     pending_text_up: bool,
     pending_text_edit: Option<TextEditStart>,
@@ -581,6 +582,7 @@ impl Editor {
             status: "Connecting to document".into(),
             pointer: (0., 0.),
             canvas_pointer: None,
+            hovered_font: None,
             pending_text: false,
             pending_text_up: false,
             pending_text_edit: None,
@@ -679,6 +681,11 @@ impl Editor {
         if let Some(Dialog::Text { input, .. }) = &self.dialog {
             input.focus_handle(cx).focus(window, cx);
         }
+    }
+    fn preview_font(&mut self, family: Option<u64>) {
+        self.hovered_font = family;
+        self.client
+            .send("preview_font", json!({"fontFamily":family}));
     }
     fn edit_property(&mut self, key: &str, _window: &mut Window, cx: &mut Context<Self>) {
         let ids = self.ids();
@@ -1798,6 +1805,7 @@ impl Render for Editor {
         let text_feedback_layer = self.text_feedback_layer.clone();
         let zoom = self.zoom as f32;
         let scroll = self.scroll;
+        let snap_origins = self.pinch.is_none();
         let store = self.bounds.clone();
         let feedback_ui = self
             .snapshot
@@ -1861,7 +1869,7 @@ impl Render for Editor {
                 }
                 let result = (|| -> anyhow::Result<()> {
                     for painted in &layers {
-                        painted.paint(bounds, zoom, canvas_scroll, window)?;
+                        painted.paint(bounds, zoom, canvas_scroll, snap_origins, window)?;
                     }
                     feedback::paint(
                         &feedback_ui,
@@ -1873,16 +1881,16 @@ impl Render for Editor {
                         window,
                     );
                     if let Some(layer) = &text_feedback_layer {
-                        layer.paint(bounds, zoom, canvas_scroll, window)?;
+                        layer.paint(bounds, zoom, canvas_scroll, false, window)?;
                     }
                     for title in &frame_titles {
-                        title.paint(bounds, zoom, scroll, window)?;
+                        title.paint(bounds, zoom, scroll, false, window)?;
                     }
                     if let Some(input) = &rotated_input {
                         input.read(cx).paint_canvas_selection(window);
                     }
                     if let Some(layer) = &glyph_layer {
-                        layer.paint(bounds, zoom, scroll, window)?;
+                        layer.paint(bounds, zoom, scroll, false, window)?;
                     }
                     Ok(())
                 })();
@@ -2364,6 +2372,7 @@ impl Render for Editor {
         {
             let element = self.elements().find(|e| e["id"] == *id);
             let geometry = self.snapshot.as_ref().map(|s| &s.ui["editingTextGeometry"]);
+            let style = self.snapshot.as_ref().map(|s| &s.ui["editingTextStyle"]);
             let x = geometry
                 .and_then(|g| g["x"].as_f64())
                 .or_else(|| element.and_then(|e| e["x"].as_f64()))
@@ -2372,7 +2381,10 @@ impl Render for Editor {
                 .and_then(|g| g["y"].as_f64())
                 .or_else(|| element.and_then(|e| e["y"].as_f64()))
                 .unwrap_or(*y);
-            let width = element.and_then(|e| e["width"].as_f64()).unwrap_or(240.);
+            let width = geometry
+                .and_then(|g| g["width"].as_f64())
+                .or_else(|| element.and_then(|e| e["width"].as_f64()))
+                .unwrap_or(240.);
             let canvas_text = rotated_text.then(|| text_input::CanvasText {
                 bounds: Bounds::new(
                     self.bounds.get().origin
@@ -2397,13 +2409,20 @@ impl Render for Editor {
             });
             let soft_wrap =
                 element.is_some_and(|e| e["autoResize"] == false || !e["containerId"].is_null());
-            let font_size = element.and_then(|e| e["fontSize"].as_f64()).unwrap_or(20.) as f32
+            let font_size = style
+                .and_then(|s| s["fontSize"].as_f64())
+                .or_else(|| element.and_then(|e| e["fontSize"].as_f64()))
+                .unwrap_or(20.) as f32
                 * self.zoom as f32;
             let family = text_input::native_font_family(
-                element.and_then(|e| e["fontFamily"].as_u64()).unwrap_or(5),
+                style
+                    .and_then(|s| s["fontFamily"].as_u64())
+                    .or_else(|| element.and_then(|e| e["fontFamily"].as_u64()))
+                    .unwrap_or(5),
             );
-            let line_height = element
-                .and_then(|e| e["lineHeight"].as_f64())
+            let line_height = style
+                .and_then(|s| s["lineHeight"].as_f64())
+                .or_else(|| element.and_then(|e| e["lineHeight"].as_f64()))
                 .unwrap_or(1.25) as f32;
             let align = match element.and_then(|e| e["textAlign"].as_str()) {
                 Some("center") => gpui::TextAlign::Center,

@@ -675,6 +675,77 @@ fn native_fractional_pan_gpu_aligns_body_and_selection_to_backing_pixels() {
     );
 }
 
+#[test]
+#[ignore = "requires a working GPU or software GPU backend"]
+fn native_fractional_scale_gpu_snaps_element_ink_and_preserves_pinch_motion() {
+    let service = Service::start();
+    service.call("create_elements", json!({"elements":[{"id":"rectangle","type":"rectangle","x":400.2,"y":300.2,"width":100,"height":80,"backgroundColor":"#00ff00","strokeColor":"transparent","fillStyle":"solid","roughness":0}]}));
+    service.call("select", json!({"ids":[]}));
+    let platform = gpui_platform::current_platform(true);
+    let mut app = TestAppContext::build_with_renderer(
+        TestDispatcher::new(27),
+        Some("native_fractional_origin_gpu"),
+        platform.text_system(),
+        Box::new(gpui_platform::current_headless_renderer),
+        assets::Assets,
+    );
+    let _shutdown = QuitOnDrop(app.clone());
+    text_input::register_fonts(app.text_system()).unwrap();
+    app.update(text_input::bind_keys);
+    let (client, events) = service.client();
+    let (editor, cx) = app.add_window_view(|window, cx| service.editor(client, events, window, cx));
+    cx.simulate_scale_factor_change(1.5);
+    cx.simulate_resize(size(px(1440.), px(900.)));
+    wait_for(cx, &editor, "fractional element origin fixture", |e| {
+        e.ids().is_empty()
+            && e.layers
+                .iter()
+                .any(|layer| layer.layer.pixel_snap.is_some())
+    });
+    let snapped = cx.update(|window, _| window.render_to_image().expect("GPU readback failed"));
+    cx.update(|_, cx| {
+        editor.update(cx, |e, cx| {
+            e.pinch = Some(PinchGesture {
+                zoom: e.zoom,
+                scroll: e.scroll,
+                scale: 1.,
+                anchor: (0., 0.),
+            });
+            cx.notify();
+        })
+    });
+    draw(cx, &editor);
+    let pinch = cx.update(|window, _| window.render_to_image().expect("GPU readback failed"));
+    if let Some(directory) = std::env::var_os("CUTBOARD_CAPTURE_DIR") {
+        let directory = PathBuf::from(directory);
+        fs::create_dir_all(&directory).unwrap();
+        snapped
+            .save(directory.join("element-origin-snapped-gpu.png"))
+            .unwrap();
+        pinch
+            .save(directory.join("element-origin-pinch-gpu.png"))
+            .unwrap();
+    }
+    // Actual source blit rounding puts this edge at backing x=600 instead of 600.3.
+    let edge = snapped.get_pixel(600, 510).0;
+    let moving_edge = pinch.get_pixel(600, 510).0;
+    assert!(
+        edge[0] < 5 && edge[1] == 255 && edge[2] < 5,
+        "source-snapped edge: {edge:?}, dimensions {:?}, scale {}",
+        snapped.dimensions(),
+        cx.update(|window, _| window.scale_factor())
+    );
+    assert!(
+        moving_edge[0] > 20 && moving_edge[2] > 20,
+        "pinch must retain the fractional phase: {moving_edge:?}"
+    );
+    assert_eq!(snapped.get_pixel(650, 480), pinch.get_pixel(650, 480));
+    assert_eq!(
+        service.call("get_scene", json!({}))["elements"][0]["x"],
+        400.2
+    );
+}
+
 fn drop_file(
     cx: &mut VisualTestContext,
     editor: &Entity<Editor>,
@@ -1176,6 +1247,270 @@ fn native_chart_paste_previews_choices_and_inserts_one_undoable_chart() {
             .as_ref()
             .is_some_and(|s| !s.ui["chartDialog"].is_object())
     });
+    assert!(cx.read_entity(&editor, |e, _| e.error.is_none()));
+}
+
+#[test]
+fn native_font_hover_previews_without_committing_and_keeps_the_live_text_caret() {
+    let service = Service::start();
+    let content = "WWWWiiii font preview";
+    service.call("create_elements", json!({"elements":[{"id":"text","type":"text","x":500,"y":300,"text":content,"fontFamily":5}]}));
+    service.call("save", json!({}));
+    let original = service.call("get_scene", json!({}))["elements"].clone();
+    let platform = gpui_platform::current_platform(true);
+    let mut app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(31),
+        Some("native_font_preview"),
+        platform.text_system(),
+    );
+    let _shutdown = QuitOnDrop(app.clone());
+    text_input::register_fonts(app.text_system()).unwrap();
+    app.update(text_input::bind_keys);
+    let (client, events) = service.client();
+    let (editor, cx) = app.add_window_view(|window, cx| service.editor(client, events, window, cx));
+    cx.simulate_resize(size(px(1440.), px(1100.)));
+    wait_for(cx, &editor, "selected text for font preview", |e| {
+        e.ids() == ["text"] && !e.layers.is_empty()
+    });
+    let initial_svg = cx.read_entity(&editor, |e, _| e.layers[0].layer.svg.clone());
+    let hover = |cx: &mut VisualTestContext, selector: &'static str| {
+        draw(cx, &editor);
+        let position = cx.debug_bounds(selector).unwrap().center();
+        cx.simulate_mouse_move(position, MouseButton::Left, Modifiers::none());
+    };
+    for (selector, family) in [
+        ("property:fontFamily:6", 6),
+        ("property:fontFamily:8", 8),
+        ("property:fontFamily:6", 6),
+    ] {
+        hover(cx, selector);
+        wait_for(cx, &editor, "source font hover preview", |e| {
+            e.snapshot
+                .as_ref()
+                .is_some_and(|s| s.ui["fontPreview"]["fontFamily"] == family)
+        });
+        assert!(cx.read_entity(&editor, |e, _| e.layers[0].layer.svg != initial_svg));
+        assert_eq!(service.call("get_scene", json!({}))["elements"], original);
+        assert!(cx.read_entity(&editor, |e, _| !e.snapshot.as_ref().unwrap().dirty));
+    }
+    cx.simulate_mouse_move(
+        point(px(900.), px(600.)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    wait_for(
+        cx,
+        &editor,
+        "leaving fonts restores canonical glyphs",
+        |e| {
+            e.snapshot
+                .as_ref()
+                .is_some_and(|s| s.ui["fontPreview"].is_null())
+                && e.layers[0].layer.svg == initial_svg
+        },
+    );
+    cx.simulate_keystrokes("enter");
+    wait_for(cx, &editor, "live text before font preview", |e| {
+        matches!(e.dialog, Some(Dialog::Text { .. }))
+    });
+    let (input, session) = cx.read_entity(&editor, |e, _| match &e.dialog {
+        Some(Dialog::Text {
+            input, session_id, ..
+        }) => (input.clone(), session_id.clone()),
+        _ => unreachable!(),
+    });
+    cx.simulate_keystrokes("home right right");
+    for preview in [true, false, true] {
+        if preview {
+            hover(cx, "property:fontFamily:6");
+        } else {
+            cx.simulate_mouse_move(
+                point(px(900.), px(600.)),
+                MouseButton::Left,
+                Modifiers::none(),
+            );
+        }
+        let family = if preview { 6 } else { 5 };
+        wait_for(
+            cx,
+            &editor,
+            "live native text uses source preview metrics",
+            |e| {
+                let Some(Dialog::Text {
+                    input: current,
+                    session_id,
+                    ..
+                }) = &e.dialog
+                else {
+                    return false;
+                };
+                current == &input
+                    && session_id == &session
+                    && e.snapshot
+                        .as_ref()
+                        .is_some_and(|s| s.ui["editingTextStyle"]["fontFamily"] == family)
+            },
+        );
+        assert_eq!(
+            cx.read_entity(&input, |input, _| input.font_family.clone()),
+            text_input::native_font_family(family)
+        );
+        assert!(cx.update(|window, cx| input.read(cx).focus_handle(cx).is_focused(window)));
+        assert_eq!(service.call("get_scene", json!({}))["elements"], original);
+        let width = cx.read_entity(&editor, |e, _| {
+            e.snapshot.as_ref().unwrap().ui["editingTextGeometry"]["inputWidth"]
+                .as_f64()
+                .unwrap()
+                * e.zoom
+        });
+        let input_width = f64::from(cx.debug_bounds("inline-text").unwrap().size.width);
+        let half_device_pixel = cx.update(|window, _| 0.5 / f64::from(window.scale_factor()));
+        assert!(
+            (input_width - width).abs() <= half_device_pixel,
+            "Native input width {input_width}, source preview width {width}"
+        );
+    }
+    click(cx, &editor, "property:fontFamily:6");
+    wait_for(cx, &editor, "font commit retains the text lease", |e| {
+        matches!(&e.dialog,Some(Dialog::Text{input:current,session_id,..})if current==&input && session_id==&session)
+            && e.elements().any(|element| element["fontFamily"] == 6)
+    });
+    cx.simulate_input("Z");
+    cx.simulate_keystrokes("ctrl-enter");
+    let edited = format!("{}Z{}", &content[..2], &content[2..]);
+    wait_for(
+        cx,
+        &editor,
+        "font hover and commit preserve the middle caret",
+        |e| {
+            e.dialog.is_none()
+                && e.elements()
+                    .any(|element| element["originalText"] == edited)
+        },
+    );
+    cx.simulate_keystrokes("ctrl-z");
+    wait_for(
+        cx,
+        &editor,
+        "later typing undoes to the font checkpoint",
+        |e| {
+            e.elements()
+                .any(|element| element["originalText"] == content && element["fontFamily"] == 6)
+        },
+    );
+    cx.simulate_keystrokes("ctrl-z");
+    wait_for(cx, &editor, "one font undo restores the saved text", |e| {
+        e.elements()
+            .any(|element| element["originalText"] == content && element["fontFamily"] == 5)
+            && !e.snapshot.as_ref().unwrap().dirty
+    });
+    assert!(cx.read_entity(&editor, |e, _| e.error.is_none()));
+}
+
+#[test]
+fn native_font_keyboard_preview_wraps_and_escape_preserves_the_text_editor() {
+    let service = Service::start();
+    service.call("create_elements", json!({"elements":[{"id":"text","type":"text","x":500,"y":300,"text":"Keyboard preview","fontFamily":5}]}));
+    service.call("save", json!({}));
+    let original = service.call("get_scene", json!({}))["elements"].clone();
+    let platform = gpui_platform::current_platform(true);
+    let mut app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(33),
+        Some("native_font_keyboard"),
+        platform.text_system(),
+    );
+    let _shutdown = QuitOnDrop(app.clone());
+    text_input::register_fonts(app.text_system()).unwrap();
+    app.update(text_input::bind_keys);
+    let (client, events) = service.client();
+    let (editor, cx) = app.add_window_view(|window, cx| service.editor(client, events, window, cx));
+    cx.simulate_resize(size(px(1440.), px(1100.)));
+    wait_for(cx, &editor, "keyboard font fixture", |e| {
+        e.ids() == ["text"]
+    });
+    cx.simulate_keystrokes("enter");
+    wait_for(cx, &editor, "keyboard font text lease", |e| {
+        matches!(e.dialog, Some(Dialog::Text { .. }))
+    });
+    let (input, session) = cx.read_entity(&editor, |e, _| match &e.dialog {
+        Some(Dialog::Text {
+            input, session_id, ..
+        }) => (input.clone(), session_id.clone()),
+        _ => unreachable!(),
+    });
+    let focus_choice = |cx: &mut VisualTestContext, selector: &'static str| {
+        draw(cx, &editor);
+        let position = cx.debug_bounds(selector).unwrap().center();
+        cx.simulate_mouse_down(position, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(
+            point(px(900.), px(600.)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        draw(cx, &editor);
+    };
+    focus_choice(cx, "property:fontFamily:9");
+    cx.simulate_keystrokes("tab");
+    assert!(cx.read_entity(&editor, |e, _| e.hovered_font.is_none()));
+    for (key, family) in [("down", 1), ("up", 10)] {
+        cx.simulate_keystrokes(key);
+        wait_for(
+            cx,
+            &editor,
+            "keyboard font preview follows visible order",
+            |e| {
+                e.snapshot
+                    .as_ref()
+                    .is_some_and(|s| s.ui["fontPreview"]["fontFamily"] == family)
+            },
+        );
+        assert_eq!(service.call("get_scene", json!({}))["elements"], original);
+    }
+    cx.simulate_keystrokes("escape");
+    wait_for(
+        cx,
+        &editor,
+        "Escape leaves the source preview without submitting text",
+        |e| {
+            matches!(&e.dialog, Some(Dialog::Text { input: current, session_id, .. }) if current == &input && session_id == &session)
+                && e.snapshot
+                    .as_ref()
+                    .is_some_and(|s| s.ui["fontPreview"].is_null() && !s.dirty)
+        },
+    );
+    assert!(cx.update(|window, cx| input.read(cx).focus_handle(cx).is_focused(window)));
+    focus_choice(cx, "property:fontFamily:6");
+    cx.simulate_keystrokes("down");
+    wait_for(cx, &editor, "next keyboard font preview", |e| {
+        e.snapshot
+            .as_ref()
+            .is_some_and(|s| s.ui["fontPreview"]["fontFamily"] == 7)
+    });
+    cx.simulate_keystrokes("enter");
+    wait_for(
+        cx,
+        &editor,
+        "Enter commits one font while preserving the lease",
+        |e| {
+            matches!(&e.dialog, Some(Dialog::Text { input: current, session_id, .. }) if current == &input && session_id == &session)
+                && e.elements().any(|element| element["fontFamily"] == 7)
+        },
+    );
+    assert!(cx.update(|window, cx| input.read(cx).focus_handle(cx).is_focused(window)));
+    cx.simulate_keystrokes("ctrl-enter");
+    wait_for(cx, &editor, "font keyboard editor finished", |e| {
+        e.dialog.is_none()
+    });
+    cx.simulate_keystrokes("ctrl-z");
+    wait_for(
+        cx,
+        &editor,
+        "one font keyboard undo restores saved content",
+        |e| {
+            e.elements().any(|element| element["fontFamily"] == 5)
+                && !e.snapshot.as_ref().unwrap().dirty
+        },
+    );
     assert!(cx.read_entity(&editor, |e, _| e.error.is_none()));
 }
 

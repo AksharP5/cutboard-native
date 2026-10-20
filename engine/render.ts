@@ -6,11 +6,12 @@ import type { RenderableElementsMap } from "@excalidraw/excalidraw/scene/types";
 import type { AppState, BinaryFiles } from "@excalidraw/excalidraw/types";
 import type { NonDeletedSceneElementsMap, ExcalidrawElement, NonDeletedExcalidrawElement, ExcalidrawTextElement, FileId } from "@excalidraw/element/types";
 import type { SvgCanvas } from "@napi-rs/canvas";
+import { isRightAngleRads } from "@excalidraw/math";
 import { drawFrameLabel, layoutFrameLabel } from "./frame-labels";
 import {
   createVectorCanvas, renderEnvironment, getDefaultAppState, getBoundTextElement,
   getContainerElement, computeBoundTextPosition, getTextElementAngle, isBoundToContainer,
-  getCommonBounds, getInitializedImageElements, getNonDeletedElements,
+  getCommonBounds, getElementAbsoluteCoords, getInitializedImageElements, getNonDeletedElements,
   isFrameLikeElement, isTextElement, updateImageCache, syncInvalidIndices, resolveElementRenderState,
   getTargetFrame, shouldApplyFrameClip,
 } from "./upstream.ts";
@@ -19,6 +20,7 @@ export type RenderLayer = {
   id: string;
   version: string;
   kind?: "frame-title";
+  pixelSnap?: { origin: [number, number]; center: [number, number]; angle: number; padding: number };
   x: number;
   y: number;
   width: number;
@@ -32,6 +34,7 @@ const editingTextLayers = new Map<string, RenderLayer>();
 const environment = renderEnvironment();
 const decodedImages: Parameters<typeof updateImageCache>[0]["imageCache"] = new Map();
 const imageVersions = new Map<FileId, string>();
+const pixelSnapTypes: ReadonlySet<ExcalidrawElement["type"]> = new Set(["rectangle", "diamond", "ellipse", "stickynote", "line"]);
 
 /** Tuple encoding separates title IDs from each other; existing scene IDs remain unrestricted. */
 export function frameLabelLayerId(frameId: string, elementIds: ReadonlySet<string>) {
@@ -98,13 +101,22 @@ export async function renderLayers(
     const clippedFrame = targetFrame && shouldApplyFrameClip(element, targetFrame, state, map) ? targetFrame : null;
     const renderZoom = isFrameLikeElement(element) || clippedFrame ? state.zoom.value : 1;
     const scale = 1 / renderZoom;
+    // Source bitmap origins snap independently. Combined labels and fixed frame
+    // clips need separate paint passes before their vectors can share this path.
+    const snaps = !options.cache && !text && !clippedFrame && !state.shouldCacheIgnoreZoom && pixelSnapTypes.has(element.type) && isRightAngleRads(element.angle);
     const erasing = elementsPendingErasure.has(element.id) || !!frame && elementsPendingErasure.has(frame.id) || !!text && elementsPendingErasure.has(text.id);
     const version = Bun.hash(JSON.stringify([element, text, frame, theme, state.frameRendering,
-      state.viewBackgroundColor, fileVersion, groupContext, erasing, renderZoom, clippedFrame])).toString(16);
+      state.viewBackgroundColor, fileVersion, groupContext, erasing, renderZoom, clippedFrame, snaps])).toString(16);
     const key = `${element.id}:${version}`;
     active.add(key);
     const cached = cache.get(key);
     if (cached) { result.push(cached); continue; }
+    let pixelSnap: RenderLayer["pixelSnap"];
+    if (snaps) {
+      const [x1, y1, x2, y2] = getElementAbsoluteCoords(element, map);
+      const { offset } = resolveElementRenderState(element, map, erasureConfig);
+      pixelSnap = { origin: [x1 + offset.x, y1 + offset.y], center: [(x1 + x2) / 2 + offset.x, (y1 + y2) / 2 + offset.y], angle: element.angle, padding: 20 };
+    }
     const visible = [element];
     const bounds = getCommonBounds(text ? [...visible, text] : visible, map);
     const padding = Math.max(16, element.strokeWidth * 8, isFrameLikeElement(element) ? FRAME_STYLE.strokeWidth / renderZoom : 0);
@@ -136,7 +148,7 @@ export async function renderLayers(
       },
     });
     const svg = canvas.getContent().toString();
-    const layer = { id: element.id, version, x, y, width, height, svg };
+    const layer = { id: element.id, version, x, y, width, height, svg, ...(pixelSnap ? { pixelSnap } : {}) };
     cache.set(key, layer);
     result.push(layer);
   }

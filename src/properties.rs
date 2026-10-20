@@ -69,6 +69,14 @@ fn choices(
     options: &[(&str, Value)],
 ) -> Div {
     let selected = current(editor, targets, key);
+    let font_families = (key == "fontFamily").then(|| {
+        std::rc::Rc::new(
+            options
+                .iter()
+                .filter_map(|(_, value)| value.as_u64())
+                .collect::<Vec<_>>(),
+        )
+    });
     div()
         .flex()
         .flex_wrap()
@@ -84,6 +92,53 @@ fn choices(
                 .debug_selector(|| format!("property:{key}:{value}"))
                 .px_2()
                 .py_1()
+                .when_some(font_families.clone(), |button, families| {
+                    let family = value.as_u64().expect("Font choices have numeric families");
+                    button
+                        .on_hover(cx.listener(move |editor, hovered, _, _| {
+                            if *hovered {
+                                editor.preview_font(Some(family));
+                            } else if editor.hovered_font == Some(family) {
+                                editor.preview_font(None);
+                            }
+                        }))
+                        .on_key_down(cx.listener(
+                            move |editor, event: &gpui::KeyDownEvent, window, cx| {
+                                let current = editor.hovered_font.unwrap_or(family);
+                                match event.keystroke.key.as_str() {
+                                    "up" | "down" => {
+                                        let index = families
+                                            .iter()
+                                            .position(|id| *id == current)
+                                            .unwrap_or(0);
+                                        let next = if event.keystroke.key == "down" {
+                                            (index + 1) % families.len()
+                                        } else {
+                                            (index + families.len() - 1) % families.len()
+                                        };
+                                        editor.preview_font(Some(families[next]));
+                                    }
+                                    "enter" => {
+                                        apply(editor, key, json!(current));
+                                        editor.hovered_font = None;
+                                    }
+                                    "escape" => {
+                                        editor.preview_font(None);
+                                    }
+                                    _ => return,
+                                }
+                                if matches!(event.keystroke.key.as_str(), "enter" | "escape") {
+                                    if matches!(editor.dialog, Some(super::Dialog::Text { .. })) {
+                                        editor.focus_active_text(window, cx);
+                                    } else {
+                                        editor.focus.focus(window, cx);
+                                    }
+                                }
+                                window.prevent_default();
+                                cx.stop_propagation();
+                            },
+                        ))
+                })
                 .on_click(cx.listener(move |editor, _, window, cx| {
                     apply(editor, key, value.clone());
                     editor.focus_active_text(window, cx);

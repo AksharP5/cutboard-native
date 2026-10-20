@@ -44,6 +44,8 @@ Spreadsheet paste opens chart choices. Use `chart_preview` and `chart_insert` wi
 
 Image insertion follows upstream MIME correction, SVG normalization, raster resizing to a 1440-pixel longest edge, and the 4 MiB limit after resizing. `add_images '{"paths":["first.png","second.jpg"],"x":400,"y":300}'` lays out local images together in one undo step. Read `warnings` for failed files; valid images retain their order. Native multi-file drop, file paste, and image selection use the same command.
 
+`preview_font` with `fontFamily` previews the current selection or owned text edit without changing saved content. Send `fontFamily:null` to discard, or commit with `run_action` and `changeFontFamily`. Keep the CLI RPC or MCP connection open while previewing.
+
 During an owned text edit, committed formatting creates an undo boundary while typing continues. A compound `set_style` is one boundary. Cancel discards typing since the latest formatting boundary, or the whole edit when no formatting was committed. Another client must finish the lease with `takeover:true` before editing it.
 
 Use `cutboard-native --file diagram.excalidraw rpc` for gestures or text edits that span requests. It keeps one connection open and reads one JSON object per line from stdin:

@@ -21,6 +21,14 @@ pub enum LayerKind {
 }
 
 #[derive(Clone, Deserialize)]
+pub struct PixelSnap {
+    pub origin: [f64; 2],
+    pub center: [f64; 2],
+    pub angle: f64,
+    pub padding: f64,
+}
+
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Layer {
     pub id: String,
@@ -30,6 +38,7 @@ pub struct Layer {
     pub width: f64,
     pub height: f64,
     pub kind: Option<LayerKind>,
+    pub pixel_snap: Option<PixelSnap>,
     #[serde(deserialize_with = "shared_string")]
     pub svg: Arc<str>,
 }

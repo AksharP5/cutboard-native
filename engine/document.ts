@@ -9,6 +9,7 @@ import { NativeEraser, eraseElements } from "./eraser";
 import { NativeTextTool, textAutoResizeRequest } from "./text-tool";
 import { layoutFrameLabel } from "./frame-labels";
 import { renderTextFeedback } from "./text-feedback";
+import { createFontPreview } from "./font-preview";
 import { DocumentHistory, SemanticDocumentHash } from "./history";
 import { layoutClipboardText, prepareClipboardPaste, type PreparedClipboardPaste } from "./clipboard";
 import { SceneHitTest } from "./hit";
@@ -91,6 +92,7 @@ export class DocumentStore {
   private textToolGesture: NativeTextTool | null = null;
   private lastPointer: { x: number; y: number } | null = null;
   private hoverPointer: Pick<PointerEvent, "clientX" | "clientY" | "pointerType"> | null = null;
+  private fontPreview: (Awaited<ReturnType<typeof createFontPreview>> & { owner: string }) | null = null;
   private clipboard: ExcalidrawElement[] = [];
   private readonly imageSizes = new Map<string, { width: number; height: number }>();
   private readonly libraryPreviews = new Map<string, { signature: string; preview: { svg: string; width: number; height: number } }>();
@@ -210,6 +212,8 @@ export class DocumentStore {
     }
   }
   async releaseClient(clientId: string): Promise<boolean> {
+    const previewCleared = this.fontPreview?.owner === clientId && this.clearFontPreview();
+    if (previewCleared) this.revision++;
     if (this.flowchartSession?.owner === clientId) { this.clearFlowchart(); this.revision++; return true; }
     if (this.gesture?.owner === clientId) {
       if (this.gesture.kind === "erase") this.commitErasure();
@@ -217,7 +221,7 @@ export class DocumentStore {
       this.revision++; this.refreshDirty(); await this.persistRecovery();
       return true;
     }
-    if (this.textSession?.owner !== clientId) return false;
+    if (this.textSession?.owner !== clientId) return !!previewCleared;
     this.commitText(); this.revision++; this.refreshDirty();
     await this.persistRecovery();
     return true;
@@ -803,34 +807,33 @@ export class DocumentStore {
     }
     return { app, event };
   }
-  private selectionHandles() {
-    const selected = this.document.elements.filter(el => this.ui.selectedIds.includes(el.id) && !el.isDeleted);
+  private selectionHandles(elements = this.document.elements, state = this.appState()) {
+    const selected = elements.filter(el => this.ui.selectedIds.includes(el.id) && !el.isDeleted);
     if (!selected.length || selected.every(el => el.locked)) return [];
-    const map = new Map(this.document.elements.map(item => [item.id, item]));
-    const state = this.appState(), omitSides = getOmitSidesForEditorInterface({ formFactor: "desktop", desktopUIMode: "full", userAgent: { isMobileDevice: false, platform: "unknown" }, isTouchScreen: false, canFitSidebar: true, isLandscape: this.ui.width >= this.ui.height });
+    const map = new Map(elements.map(item => [item.id, item]));
+    const omitSides = getOmitSidesForEditorInterface({ formFactor: "desktop", desktopUIMode: "full", userAgent: { isMobileDevice: false, platform: "unknown" }, isTouchScreen: false, canFitSidebar: true, isLandscape: this.ui.width >= this.ui.height });
     if (selected.length === 1 && isLinearElement(selected[0]!) && (selected[0]!.points.length === 2 || state.selectedLinearElement?.isEditing)) return [];
     const [x1, y1, x2, y2] = getCommonBounds(selected, map);
     const handles = selected.length === 1 ? getTransformHandles(selected[0]!, state.zoom, map, "mouse", omitSides) : getTransformHandlesFromCoords([x1, y1, x2, y2, (x1 + x2) / 2, (y1 + y2) / 2], 0 as typeof selected[0]["angle"], state.zoom, "mouse", selected.some(isFrameLikeElement) ? { ...omitSides, rotation: true } : omitSides);
     return Object.entries(handles).flatMap(([kind, bounds]) => bounds ? [{ kind: kind as Exclude<Parameters<typeof transformElements>[1], false>, x: bounds[0], y: bounds[1], width: bounds[2], height: bounds[3] }] : []);
   }
-  private linearPoints() {
+  private linearPoints(elements = this.document.elements, state = this.appState()) {
     if (this.ui.selectedIds.length !== 1) return [];
-    const el = this.document.elements.find(el => el.id === this.ui.selectedIds[0] && !el.isDeleted);
+    const el = elements.find(el => el.id === this.ui.selectedIds[0] && !el.isDeleted);
     if (!el || !isLinearElement(el)) return [];
-    const map = new Map(this.document.elements.map(item => [item.id, item]));
-    const state = this.appState();
+    const map = new Map(elements.map(item => [item.id, item]));
     return el.points.flatMap((_, index) => {
       if (!LinearElementEditor.isPointHandle(el, index)) return [];
       const point = LinearElementEditor.getPointAtIndexGlobalCoordinates(el, index, map);
       return [{ index, x: point[0], y: point[1], selected: !!state.selectedLinearElement?.selectedPointsIndices?.includes(index) }];
     });
   }
-  private linearMidpoints() {
+  private linearMidpoints(elements = this.document.elements, state = this.appState()) {
     if (this.ui.selectedIds.length !== 1) return [];
-    const el = this.document.elements.find(el => el.id === this.ui.selectedIds[0] && !el.isDeleted);
+    const el = elements.find(el => el.id === this.ui.selectedIds[0] && !el.isDeleted);
     if (!el || !isLinearElement(el) || isElbowArrow(el)) return [];
-    const map = new Map(this.document.elements.map(item => [item.id, item]));
-    return LinearElementEditor.getEditorMidPoints(el, map, this.appState()).flatMap((point, index) => point ? [{ index: index + 1, x: point[0], y: point[1] }] : []);
+    const map = new Map(elements.map(item => [item.id, item]));
+    return LinearElementEditor.getEditorMidPoints(el, map, state).flatMap((point, index) => point ? [{ index: index + 1, x: point[0], y: point[1] }] : []);
   }
   private setSelection(state: Pick<AppState, "selectedElementIds" | "selectedGroupIds" | "editingGroupId"> & Partial<Pick<AppState, "selectedLinearElement">>) {
     this.document.appState = { ...this.document.appState, ...state };
@@ -870,27 +873,35 @@ export class DocumentStore {
   }
   async snapshot(sinceRevision?: number, cloneDocument = true) {
     if (sinceRevision === this.revision) return { revision: this.revision, unchanged: true };
-    const state = this.appState();
+    const elements = this.fontPreview?.elements ?? this.document.elements;
+    const editingText = this.textSession ? elements.find(el => el.id === this.textSession!.elementId) : undefined;
+    const state = { ...this.appState(), ...(editingText?.type === "text" ? { editingTextElement: editingText } : {}) };
     if (!this.rendered || this.rendered.revision !== this.revision) {
       const pending = this.flowchart.pendingNodes ?? [];
-      this.rendered = { revision: this.revision, layers: await renderLayers(pending.length ? [...this.document.elements, ...pending] : this.document.elements, state, this.document.files, { elementsPendingErasure: new Set(this.ui.erasurePendingIds) }) };
+      this.rendered = { revision: this.revision, layers: await renderLayers(pending.length ? [...elements, ...pending] : elements, state, this.document.files, { elementsPendingErasure: new Set(this.ui.erasurePendingIds) }) };
     }
     const selectedIds = new Set(this.ui.selectedIds);
-    const selected = this.document.elements.filter(el => !el.isDeleted && selectedIds.has(el.id));
-    const elementsMap = selected.length ? new Map(this.document.elements.map(element => [element.id, element])) : new Map();
+    const selected = elements.filter(el => !el.isDeleted && selectedIds.has(el.id));
+    const elementsMap = selected.length ? new Map(elements.map(element => [element.id, element])) : new Map();
     const selectionOutlines = selected.map(element => ({ id: element.id, coords: getElementAbsoluteCoords(element, elementsMap, true), angle: element.angle, padding: element.type === "image" || element.id === this.document.appState.croppingElementId ? 0 : DEFAULT_TRANSFORM_HANDLE_SPACING * 2 }));
-    const editingText = this.textSession ? this.document.elements.find(el => el.id === this.textSession!.elementId) : undefined;
-    const editingTextGeometry = editingText?.type === "text" ? this.textGeometry(editingText) : null;
-    const editingLayer = editingText ? await renderEditingLayer(this.document.elements, state, this.document.files, editingText.id) : null;
-    const editingTextLayer = editingText && editingTextGeometry?.angle ? await renderEditingTextLayer(this.document.elements, state, this.document.files, editingText.id) : null;
-    const textFeedbackLayer = renderTextFeedback(this.document.elements, state, this.editorInterface(), this.lastPointer);
-    return { enginePid: process.pid, revision: this.revision, document: cloneDocument ? clone(this.document) : this.document, ui: { ...clone(this.ui), selectionOutlines, editingGroupId: state.editingGroupId, selectedGroupIds: state.selectedGroupIds, editingTextGeometry, editingLayer, editingTextLayer, textFeedbackLayer, hints: nativeHints(state, this.scene(), this.modifiers, this.selectionTool(), this.gesture?.handle), editingTextColor: editingText ? tinycolor(applyDarkModeFilter(editingText.strokeColor, this.ui.theme === "dark")).toHex8String() : undefined, selectionBounds: selected.length ? getCommonBounds(selected) : null, selectionAngle: selected.length === 1 ? selected[0]!.angle : 0, croppingElementId: this.document.appState.croppingElementId ?? null, handles: this.selectionHandles(), linearPoints: this.linearPoints(), linearMidpoints: this.linearMidpoints(), background: documentBackground({ ...this.document.appState, theme: this.ui.theme }) }, layers: this.rendered.layers, filePath: this.filePath, dirty: this.dirty, persistenceError: this.preferencesError ?? this.persistenceError, recovery: this.recovery, canUndo: this.history.canUndo, canRedo: this.history.canRedo };
+    const editingTextGeometry = editingText?.type === "text" ? this.textGeometry(editingText, elements) : null;
+    const editingTextStyle = editingText?.type === "text" ? { fontFamily: editingText.fontFamily, fontSize: editingText.fontSize, lineHeight: editingText.lineHeight } : null;
+    const editingLayer = editingText ? await renderEditingLayer(elements, state, this.document.files, editingText.id) : null;
+    const editingTextLayer = editingText && editingTextGeometry?.angle ? await renderEditingTextLayer(elements, state, this.document.files, editingText.id) : null;
+    const textFeedbackLayer = renderTextFeedback(elements, state, this.editorInterface(), this.lastPointer);
+    return { enginePid: process.pid, revision: this.revision, document: cloneDocument ? clone(this.document) : this.document, ui: { ...clone(this.ui), fontPreview: this.fontPreview ? { fontFamily: this.fontPreview.fontFamily, skipped: this.fontPreview.skipped } : null, selectionOutlines, editingGroupId: state.editingGroupId, selectedGroupIds: state.selectedGroupIds, editingTextGeometry, editingTextStyle, editingLayer, editingTextLayer, textFeedbackLayer, hints: nativeHints(state, new Scene(elements, { skipValidation: true }), this.modifiers, this.selectionTool(), this.gesture?.handle), editingTextColor: editingText ? tinycolor(applyDarkModeFilter(editingText.strokeColor, this.ui.theme === "dark")).toHex8String() : undefined, selectionBounds: selected.length ? getCommonBounds(selected) : null, selectionAngle: selected.length === 1 ? selected[0]!.angle : 0, croppingElementId: this.document.appState.croppingElementId ?? null, handles: this.selectionHandles(elements, state), linearPoints: this.linearPoints(elements, state), linearMidpoints: this.linearMidpoints(elements, state), background: documentBackground({ ...this.document.appState, theme: this.ui.theme }) }, layers: this.rendered.layers, filePath: this.filePath, dirty: this.dirty, persistenceError: this.preferencesError ?? this.persistenceError, recovery: this.recovery, canUndo: this.history.canUndo, canRedo: this.history.canRedo };
   }
   async execute(methodName: string, input: unknown = {}, context?: { clientId: string }): Promise<unknown> {
     const tracksPreferences = this.preferencesStore && (methodName === "set_style" || methodName === "run_action" || methodName === "batch" || methodName === "set_viewport" && !!input && typeof input === "object" && "theme" in input);
     const before = tracksPreferences ? appPreferences(this.appState()) : null;
     const previousRevision = this.revision;
+    const preview = this.fontPreview, previewContext = preview ? this.fontPreviewContext() : null;
+    const previewHash = preview ? this.documentHash() : null;
     const result = await this.executeCommand(methodName, input, context);
+    if (preview && this.fontPreview === preview && methodName !== "preview_font" && (previewContext !== this.fontPreviewContext() || previewHash !== this.documentHash() || methodName === "set_style" || methodName === "run_action")) {
+      this.clearFontPreview();
+      if (this.revision === previousRevision) this.revision++;
+    }
     const refreshHover = this.ui.tool === "text"
       ? methodName !== "ui.pointer" && (this.revision !== previousRevision || methodName === "ui.key")
       : !!this.ui.textToolHover;
@@ -899,6 +910,14 @@ export class DocumentStore {
     if (!result || typeof result !== "object") return result;
     if (!before && (!("revision" in result) || result.revision === this.revision)) return result;
     return { ...result, ...("revision" in result ? { revision: this.revision } : {}), ...(this.preferencesError ? { persistenceError: this.preferencesError } : {}) };
+  }
+  private fontPreviewContext() {
+    return JSON.stringify([this.ui.selectedIds, this.ui.tool, this.ui.toolLocked, this.ui.viewMode, this.textSession?.id, this.gesture?.kind]);
+  }
+  private clearFontPreview() {
+    if (!this.fontPreview) return false;
+    this.fontPreview = null; this.rendered = null;
+    return true;
   }
   private refreshTextHover() {
     // A pending source text press owns its affordance even after it reverts the tool.
@@ -947,9 +966,9 @@ export class DocumentStore {
       const action = parseParams("run_action", input);
       return this.formatText([parseTextFormattingAction(action.name, action.data)]);
     }
-    const preserveInteraction = ["ping", "commands", "get_actions", "get_context_menu", "select_link_target", "set_link_url", "confirm_element_link", "cancel_element_link", "get_tools", "get_locales", "set_language", "inspect_file", "follow_link", "get_color_palette", "sample_color", "get_stats", "search", "set_interface", "subscribe", "get_state", "get_scene", "get_selection", "library_get", "library_add", "library_remove", "library_import", "asset_search", "asset_list", "asset_cancel", "export_file", "library_export", "chart_preview", "chart_close", "ui.key", "ui.pointer", "ui.animate", "set_viewport", "ui.scroll", "begin_text_edit", "update_text", "finish_text_edit", "cancel_gesture", "finalize", "discard_changes"].includes(method);
+    const preserveInteraction = ["preview_font", "ping", "commands", "get_actions", "get_context_menu", "select_link_target", "set_link_url", "confirm_element_link", "cancel_element_link", "get_tools", "get_locales", "set_language", "inspect_file", "follow_link", "get_color_palette", "sample_color", "get_stats", "search", "set_interface", "subscribe", "get_state", "get_scene", "get_selection", "library_get", "library_add", "library_remove", "library_import", "asset_search", "asset_list", "asset_cancel", "export_file", "library_export", "chart_preview", "chart_close", "ui.key", "ui.pointer", "ui.animate", "set_viewport", "ui.scroll", "begin_text_edit", "update_text", "finish_text_edit", "cancel_gesture", "finalize", "discard_changes"].includes(method);
     if (this.textSession && !preserveInteraction && method !== "set_tool") throw new EngineError("BUSY", `Text element ${this.textSession.elementId} is being edited. Finish or cancel that text session before editing the document.`);
-    if (this.textSession && this.textSession.owner !== owner && ["ui.key", "ui.pointer", "update_text", "finish_text_edit", "set_tool", "finalize"].includes(method) && !(method === "finish_text_edit" && parseParams("finish_text_edit", input).takeover)) throw new EngineError("BUSY", "This text edit belongs to another connected client. Finish it with takeover:true before starting another edit.");
+    if (this.textSession && this.textSession.owner !== owner && ["preview_font", "ui.key", "ui.pointer", "update_text", "finish_text_edit", "set_tool", "finalize"].includes(method) && !(method === "finish_text_edit" && parseParams("finish_text_edit", input).takeover)) throw new EngineError("BUSY", "This text edit belongs to another connected client. Finish it with takeover:true before starting another edit.");
     if (method === "ui.pointer" && !this.ui.viewMode) {
       const pointer = parseParams("ui.pointer", input);
       if (pointer.phase === "down" && (!pointer.button || pointer.button === 0)) {
@@ -966,6 +985,19 @@ export class DocumentStore {
       else this.finishGesture();
     }
     switch (method) {
+      case "preview_font": {
+        const { fontFamily } = parseParams("preview_font", input);
+        if (this.fontPreview && this.fontPreview.owner !== owner) throw new EngineError("BUSY", "This font preview belongs to another connected client.");
+        if (fontFamily === null) {
+          if (this.clearFontPreview()) this.revision++;
+          return { fontPreview: null, revision: this.revision };
+        }
+        if (this.ui.viewMode || this.gesture) throw new EngineError("BUSY", "Finish the current interaction and leave view mode before previewing a font.");
+        if (this.fontPreview?.fontFamily === fontFamily) return { fontPreview: { fontFamily, skipped: this.fontPreview.skipped }, revision: this.revision };
+        const preview = await createFontPreview(this.document.elements, this.appState(), this.document.files, fontFamily);
+        this.fontPreview = { ...preview, owner }; this.rendered = null; this.revision++;
+        return { fontPreview: { fontFamily, skipped: preview.skipped }, revision: this.revision };
+      }
       case "ping": return { ready: true, enginePid: process.pid, filePath: this.filePath, revision: this.revision };
       case "commands": return { commands: commandManifest() };
       case "chart_preview": {
@@ -1744,8 +1776,8 @@ export class DocumentStore {
       return { textGesture: true };
     } catch (error) { if (p.phase === "down") this.cancelGesture(); throw error; }
   }
-  private textGeometry(text: ExcalidrawTextElement) {
-    const map = new Map(this.document.elements.map(el => [el.id, el])), container = getContainerElement(text, map);
+  private textGeometry(text: ExcalidrawTextElement, elements = this.document.elements) {
+    const map = new Map(elements.map(el => [el.id, el])), container = getContainerElement(text, map);
     const { x, y } = container && isBoundToContainer(text) ? computeBoundTextPosition(container, text, map) : text;
     return {
       x, y, width: text.width, height: text.height, angle: getTextElementAngle(text, container),
