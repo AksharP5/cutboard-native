@@ -241,7 +241,6 @@ test.skipIf(!available)("unsupported child native controls cancel without GTK di
   expect(initialWindows).toHaveLength(1);
   for (const { x, y, code } of [
     { x: 70, y: 125, code: "POPUP_COLOR_CHOOSER_UNSUPPORTED" },
-    { x: 70, y: 175, code: "POPUP_OPTION_MENU_UNSUPPORTED" },
     { x: 230, y: 175, code: "POPUP_PRINT_UNSUPPORTED" },
   ]) {
     await click(browser, x, y, id);

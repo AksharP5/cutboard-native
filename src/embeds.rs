@@ -87,6 +87,7 @@ pub enum Event {
     Dialogs(Vec<crate::browser_dialogs::Record>),
     Popups(crate::browser_popups::Update),
     FileChoosers(Vec<crate::browser_file_chooser::Record>),
+    OptionMenus(Vec<crate::browser_option_menu::Record>),
     PopupError(String),
     Frame(Frame),
     Result {
@@ -170,7 +171,18 @@ pub fn reserved_control(method: &str) -> bool {
             | "file_chooser_list"
             | "file_chooser_select"
             | "file_chooser_cancel"
+            | "option_menu_list"
+            | "option_menu_select"
+            | "option_menu_cancel"
     )
+}
+
+pub fn global_control(method: &str) -> bool {
+    reserved_control(method)
+        || matches!(
+            method,
+            "download_list" | "download_save" | "download_cancel" | "audio"
+        )
 }
 impl Client {
     pub fn send(&self, method: &str, params: Value) -> Result<u64> {
@@ -602,6 +614,9 @@ fn receive(
             Some("file_choosers") => Event::FileChoosers(
                 crate::browser_file_chooser::parse_records(message["choosers"].clone())?,
             ),
+            Some("option_menus") => Event::OptionMenus(crate::browser_option_menu::parse_records(
+                message["menus"].clone(),
+            )?),
             Some("dialogs") => Event::Dialogs(crate::browser_dialogs::parse_records(
                 message["dialogs"].clone(),
             )?),
@@ -860,8 +875,17 @@ mod tests {
         );
         // A JS modal blocks ordinary requests, but its bounded control lane stays live.
         let mut controls = Vec::new();
-        for _ in 0..8 {
-            controls.push(client.send("dialog_respond", json!({})).unwrap());
+        for method in [
+            "dialog_respond",
+            "popup_select",
+            "file_chooser_cancel",
+            "option_menu_list",
+            "option_menu_select",
+            "option_menu_cancel",
+            "dialog_list",
+            "popup_close",
+        ] {
+            controls.push(client.send(method, json!({})).unwrap());
         }
         assert!(
             client

@@ -28,6 +28,8 @@ MAX_POPUPS = 8
 MAX_FILE_CHOOSER_PATHS = 1000
 MAX_FILE_CHOOSER_MIME_TYPES = 128
 MAX_FILE_CHOOSER_MIME_BYTES = 16 * 1024
+MAX_OPTION_MENU_ITEMS = 4096
+MAX_OPTION_MENU_TEXT_BYTES = 256 * 1024
 INPUT_METHODS = {"pointer", "key", "scroll", "ime", "focus"}
 
 
@@ -88,6 +90,17 @@ class FileChooserRequest:
 
     def record(self):
         return {"id": self.id, "popupId": self.popup_id, "multiple": self.multiple, "mimeTypes": self.mime_types}
+
+
+@dataclass
+class OptionMenuRequest:
+    id: str
+    menu: object
+    popup_id: str | None
+    items: list[dict]
+
+    def record(self):
+        return {"id": self.id, "popupId": self.popup_id, "items": self.items}
 
 
 def output(message, pixels=None, max_bytes=None):
@@ -411,6 +424,7 @@ def main():
                 self.dialogs = {}
                 self.dismissed_dialogs = {}
                 self.file_choosers = {}
+                self.option_menus = {}
                 self.popups = {}
                 self.popup_notice = None
                 self.selected_popup_id = None
@@ -431,6 +445,7 @@ def main():
                 self.view.connect("notify::is-playing-audio", self.audio_changed)
                 self.view.connect("script-dialog", self.script_dialog)
                 self.view.connect("run-file-chooser", self.file_chooser)
+                self.view.connect("show-option-menu", self.option_menu)
                 self.ime = NativeContext(lambda: self.ime_changed(None))
                 self.view.set_input_method_context(self.ime)
                 # An OffscreenWindow does not set WebKit's IsInWindow activity bit,
@@ -578,6 +593,7 @@ def main():
                 self.popups[identity] = item
                 view.connect("script-dialog", self.script_dialog, identity)
                 view.connect("run-file-chooser", self.file_chooser, identity)
+                view.connect("show-option-menu", self.option_menu, identity)
                 view.connect("create", self.create_popup)
                 view.connect("ready-to-show", self.popup_ready, identity)
                 view.connect("close", self.popup_closed, identity)
@@ -591,7 +607,7 @@ def main():
                 view.connect("enter-fullscreen", self.popup_fullscreen)
                 view.connect("leave-fullscreen", lambda *_args: True)
                 for signal_name, kind in (("run-color-chooser", "color_chooser"),
-                                          ("show-option-menu", "option_menu"), ("context-menu", "context_menu"), ("print", "print")):
+                                          ("context-menu", "context_menu"), ("print", "print")):
                     view.connect(signal_name, self.popup_native_ui, identity, kind)
                 view.connect_after("draw", self.draw, identity)
                 self.emit_popups()
@@ -612,6 +628,7 @@ def main():
                     return
                 if event == WebKit2.LoadEvent.STARTED:
                     self.cancel_file_choosers(identity)
+                    self.cancel_option_menus(identity)
                     item.navigation_serial += 1
                     item.ime.invalidate()
                     item.buttons = Gdk.ModifierType(0)
@@ -629,6 +646,7 @@ def main():
                 if item is None:
                     return
                 self.cancel_file_choosers(identity)
+                self.cancel_option_menus(identity)
                 if self.closed:
                     del self.popups[identity]
                     GLib.idle_add(lambda: (view.destroy(), False)[1])
@@ -665,12 +683,91 @@ def main():
                 try:
                     if kind == "color_chooser":
                         args[0].finish()
-                    elif kind == "option_menu":
-                        args[0].close()
                     self.popup_error(identity, "POPUP_" + kind.upper() + "_UNSUPPORTED", "Popup " + kind.replace("_", " ") + " is not supported")
                 except Exception as error:
                     self.popup_error(identity, "POPUP_NATIVE_UI_FAILED", str(error))
                 return True
+
+            def option_menu_state(self):
+                return {"menus": [item.record() for item in self.option_menus.values()], "lastNotice": self.popup_notice}
+
+            def emit_option_menus(self):
+                if not self.closed:
+                    output({"event": "option_menus", **self.option_menu_state()})
+
+            def option_menu_closed(self, _menu, identity):
+                if self.option_menus.pop(identity, None) is not None:
+                    self.emit_option_menus()
+
+            def cancel_option_menus(self, popup_id):
+                owned = [item for item in self.option_menus.values() if item.popup_id == popup_id]
+                for item in owned:
+                    del self.option_menus[item.id]
+                    item.menu.close()
+                if owned:
+                    self.emit_option_menus()
+
+            def option_menu(self, _view, menu, _event, _rectangle, popup_id=None):
+                try:
+                    self.cancel_option_menus(popup_id)
+                    if self.closed:
+                        menu.close()
+                        return True
+                    if len(self.option_menus) >= MAX_POPUPS + 1:
+                        raise RequestError("OPTION_MENU_LIMIT", "At most 9 option menus may be pending")
+                    count = menu.get_n_items()
+                    if count > MAX_OPTION_MENU_ITEMS:
+                        raise RequestError("OPTION_MENU_TOO_LARGE", "Option menus may contain at most 4096 items")
+                    items, text_bytes = [], 0
+                    for index in range(count):
+                        native = menu.get_item(index)
+                        label, tooltip = native.get_label(), native.get_tooltip()
+                        text_bytes += len(label.encode("utf-8")) + (len(tooltip.encode("utf-8")) if tooltip is not None else 0)
+                        if text_bytes > MAX_OPTION_MENU_TEXT_BYTES:
+                            raise RequestError("OPTION_MENU_TOO_LARGE", "Option menu labels and tooltips exceed 256 KiB")
+                        items.append({"index": index, "label": label, "tooltip": tooltip,
+                                      "enabled": native.is_enabled(), "selected": native.is_selected(),
+                                      "groupLabel": native.is_group_label(), "groupChild": native.is_group_child()})
+                    item = OptionMenuRequest(str(uuid.uuid4()), menu, popup_id, items)
+                    self.option_menus[item.id] = item
+                    menu.connect("close", self.option_menu_closed, item.id)
+                    self.emit_option_menus()
+                except Exception as error:
+                    menu.close()
+                    code = error.code if isinstance(error, RequestError) else "OPTION_MENU_FAILED"
+                    self.popup_error(popup_id, code, str(error))
+                    self.emit_option_menus()
+                return True
+
+            def decide_option_menu(self, params, select):
+                fields(params, {"menuId", "index"} if select else {"menuId"})
+                identity = string(params, "menuId")
+                try:
+                    if len(identity) != 36:
+                        raise ValueError()
+                    identity = str(uuid.UUID(identity))
+                except ValueError:
+                    raise RequestError("INVALID_PARAMS", "menuId must be a UUID") from None
+                item = self.option_menus.get(identity)
+                if item is None:
+                    raise RequestError("NOT_FOUND", "No pending option menu has this id")
+                if select:
+                    index = integer(params, "index")
+                    if not 0 <= index < len(item.items):
+                        raise RequestError("INVALID_PARAMS", "index must identify an option menu item")
+                    selected = item.items[index]
+                    if not selected["enabled"] or selected["groupLabel"]:
+                        raise RequestError("INVALID_PARAMS", "The option menu item is not selectable")
+                del self.option_menus[identity]
+                try:
+                    if select:
+                        item.menu.activate_item(index)
+                finally:
+                    # select_item previews and close can commit that preview.
+                    # Only an explicit final choice may activate an item.
+                    item.menu.close()
+                    self.emit_option_menus()
+                return {"submitted": True, "menuId": identity, "index": index} if select else {"cancelled": True, "menuId": identity}
 
             def file_chooser_state(self):
                 return {"choosers": [item.record() for item in self.file_choosers.values()], "lastNotice": self.popup_notice}
@@ -1216,6 +1313,7 @@ return await new Promise(resolve => {
                 self.trace_load(event.value_nick, matches_pending)
                 if event == WebKit2.LoadEvent.STARTED:
                     self.cancel_file_choosers(None)
+                    self.cancel_option_menus(None)
                     self.load_serial += 1
                     self.fullscreen_serial += 1
                     self.ime.invalidate()
@@ -1420,7 +1518,7 @@ return await new Promise(resolve => {
                         except RequestError as error:
                             self.error(error.code, str(error), request.get("id"))
                             return
-                if isinstance(request, dict) and request.get("method") in ("frame_ack", "close", "dialog_list", "dialog_respond", "file_chooser_list", "file_chooser_select", "file_chooser_cancel", "popup_list", "popup_select", "popup_close", "popup_resize"):
+                if isinstance(request, dict) and request.get("method") in ("frame_ack", "close", "dialog_list", "dialog_respond", "file_chooser_list", "file_chooser_select", "file_chooser_cancel", "option_menu_list", "option_menu_select", "option_menu_cancel", "popup_list", "popup_select", "popup_close", "popup_resize"):
                     self.request(request, queued=False)
                     return
                 if len(self.requests) + int(self.processing) >= MAX_QUEUED_REQUESTS:
@@ -1488,6 +1586,7 @@ return await new Promise(resolve => {
                         self.buttons = Gdk.ModifierType(0)
                         self.trace_load("request", True)
                         self.cancel_file_choosers(None)
+                        self.cancel_option_menus(None)
                         self.view.load_html(markup, uri)
                         deferred = True
                         return
@@ -1566,6 +1665,11 @@ return await new Promise(resolve => {
                         result = self.file_chooser_state()
                     elif method in ("file_chooser_select", "file_chooser_cancel"):
                         result = self.decide_file_chooser(params, method == "file_chooser_select")
+                    elif method == "option_menu_list":
+                        fields(params, set())
+                        result = self.option_menu_state()
+                    elif method in ("option_menu_select", "option_menu_cancel"):
+                        result = self.decide_option_menu(params, method == "option_menu_select")
                     elif method == "audio":
                         fields(params, {"muted"})
                         if "muted" in params:
@@ -1687,6 +1791,9 @@ return await new Promise(resolve => {
                 if self.closed:
                     return False
                 self.closed = True
+                for item in list(self.option_menus.values()):
+                    item.menu.close()
+                self.option_menus = {}
                 for item in list(self.file_choosers.values()):
                     item.request.cancel()
                 self.file_choosers = {}

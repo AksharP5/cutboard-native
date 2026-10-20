@@ -608,31 +608,21 @@ impl Client {
                                 .as_str()
                                 .context("Browser request has no method")?
                                 .to_owned();
-                            if !matches!(
-                                method.as_str(),
-                                "pointer"
-                                    | "key"
-                                    | "scroll"
-                                    | "ime"
-                                    | "inspect"
-                                    | "screenshot"
-                                    | "fullscreen"
-                                    | "restart"
-                                    | "download_list"
-                                    | "download_save"
-                                    | "download_cancel"
-                                    | "audio"
-                                    | "dialog_list"
-                                    | "dialog_respond"
-                                    | "popup_list"
-                                    | "popup_select"
-                                    | "popup_close"
-                                    | "popup_inspect"
-                                    | "popup_screenshot"
-                                    | "file_chooser_list"
-                                    | "file_chooser_select"
-                                    | "file_chooser_cancel"
-                            ) || !value["params"].is_object()
+                            if !(crate::embeds::global_control(&method)
+                                || matches!(
+                                    method.as_str(),
+                                    "pointer"
+                                        | "key"
+                                        | "scroll"
+                                        | "ime"
+                                        | "inspect"
+                                        | "screenshot"
+                                        | "fullscreen"
+                                        | "restart"
+                                        | "popup_inspect"
+                                        | "popup_screenshot"
+                                ))
+                                || !value["params"].is_object()
                             {
                                 bail!("Invalid browser host request");
                             }

@@ -6,6 +6,7 @@ mod browser_downloads;
 mod browser_file_chooser;
 mod browser_fullscreen;
 mod browser_input;
+mod browser_option_menu;
 mod browser_popups;
 mod chart_panel;
 mod color_picker;
@@ -93,6 +94,7 @@ impl Palette {
 enum Dialog {
     Browser(browser_dialogs::Open),
     BrowserFiles(browser_file_chooser::Open),
+    BrowserOptions(browser_option_menu::Open),
     Text {
         input: gpui::Entity<TextInput>,
         id: String,
@@ -251,6 +253,7 @@ struct Editor {
     browser_downloads: browser_downloads::State,
     browser_dialogs: browser_dialogs::State,
     browser_file_chooser: browser_file_chooser::State,
+    browser_option_menu: browser_option_menu::State,
     popup_bounds: Rc<Cell<Bounds<Pixels>>>,
     popup_scale: Rc<Cell<f64>>,
     popup_switcher: bool,
@@ -717,6 +720,7 @@ impl Editor {
             browser_downloads: Default::default(),
             browser_dialogs: Default::default(),
             browser_file_chooser: Default::default(),
+            browser_option_menu: Default::default(),
             popup_bounds: Default::default(),
             popup_scale: Default::default(),
             popup_switcher: false,
@@ -805,6 +809,8 @@ impl Editor {
                         browser.client.send("popup_list", json!({}))?;
                         let id = browser.client.send("file_chooser_list", json!({}))?;
                         self.browser_file_chooser.track_list(id);
+                        let id = browser.client.send("option_menu_list", json!({}))?;
+                        self.browser_option_menu.track_list(id);
                         browser.request_audio(None)
                     })
             }
@@ -823,6 +829,10 @@ impl Editor {
             }
             embeds::Event::FileChoosers(records) => {
                 self.browser_file_chooser.replace(records);
+                Ok(())
+            }
+            embeds::Event::OptionMenus(records) => {
+                self.browser_option_menu.replace(records);
                 Ok(())
             }
             embeds::Event::Popups(update) => {
@@ -875,6 +885,8 @@ impl Editor {
                     self.browser_dialog_result(request, result, window, cx)
                 } else if let Some(request) = self.browser_file_chooser.complete(id) {
                     self.browser_file_chooser_result(request, result)
+                } else if let Some(request) = self.browser_option_menu.complete(id) {
+                    self.browser_option_menu_result(request, result)
                 } else if let Some(event) = self.browser_wheels.remove(&id) {
                     if result.as_ref().is_ok_and(|result| {
                         result.as_str().is_some_and(|id| {
@@ -1030,21 +1042,8 @@ impl Editor {
                 break;
             };
             if page_ready
-                || matches!(
-                    method.as_str(),
-                    "download_list"
-                        | "download_save"
-                        | "download_cancel"
-                        | "audio"
-                        | "dialog_list"
-                        | "dialog_respond"
-                        | "popup_list"
-                        | "popup_select"
-                        | "popup_close"
-                        | "file_chooser_list"
-                        | "file_chooser_select"
-                        | "file_chooser_cancel"
-                ) && self.browser.as_ref().is_some_and(|browser| browser.ready)
+                || embeds::global_control(&method)
+                    && self.browser.as_ref().is_some_and(|browser| browser.ready)
                 || params["popupId"].is_string()
                     && self.browser.as_ref().is_some_and(|browser| browser.ready)
             {
@@ -1129,6 +1128,7 @@ impl Editor {
         self.browser_downloads.clear();
         self.browser_dialogs.clear();
         self.browser_file_chooser.clear();
+        self.browser_option_menu.clear();
         self.popup_switcher = false;
         self.popup_buttons.clear();
         if let Some(mut browser) = self.browser.take() {
@@ -1231,21 +1231,7 @@ impl Editor {
         mut params: Value,
     ) {
         let outcome = (|| -> anyhow::Result<u64> {
-            let global = matches!(
-                method.as_str(),
-                "download_list"
-                    | "download_save"
-                    | "download_cancel"
-                    | "audio"
-                    | "dialog_list"
-                    | "dialog_respond"
-                    | "popup_list"
-                    | "popup_select"
-                    | "popup_close"
-                    | "file_chooser_list"
-                    | "file_chooser_select"
-                    | "file_chooser_cancel"
-            );
+            let global = embeds::global_control(&method);
             let browser = self
                 .browser
                 .as_ref()
@@ -1634,7 +1620,7 @@ impl Editor {
     fn cancel_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(
             self.dialog,
-            Some(Dialog::Browser(_) | Dialog::BrowserFiles(_))
+            Some(Dialog::Browser(_) | Dialog::BrowserFiles(_) | Dialog::BrowserOptions(_))
         ) {
             return;
         }
@@ -1847,7 +1833,7 @@ impl Editor {
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(
             self.dialog,
-            Some(Dialog::Browser(_) | Dialog::BrowserFiles(_))
+            Some(Dialog::Browser(_) | Dialog::BrowserFiles(_) | Dialog::BrowserOptions(_))
         ) {
             return;
         }
@@ -2077,7 +2063,7 @@ impl Editor {
     fn commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(
             self.dialog,
-            Some(Dialog::Browser(_) | Dialog::BrowserFiles(_))
+            Some(Dialog::Browser(_) | Dialog::BrowserFiles(_) | Dialog::BrowserOptions(_))
         ) {
             return;
         }
@@ -2438,6 +2424,7 @@ impl Render for Editor {
         self.sync_browser(window, cx);
         self.sync_browser_dialog(window, cx);
         self.sync_browser_file_chooser(window, cx);
+        self.sync_browser_option_menu(window, cx);
         self.sync_browser_fullscreen(window);
         if self.browser_fullscreen.is_some() {
             return self.fullscreen_browser_view(window, cx);
@@ -2509,6 +2496,7 @@ impl Render for Editor {
         }
         self.sync_browser_dialog(window, cx);
         self.sync_browser_file_chooser(window, cx);
+        self.sync_browser_option_menu(window, cx);
         let recovery_panel = self.recover_text_panel(window, cx);
         if self.focus_text {
             if let Some(
@@ -3388,12 +3376,18 @@ impl Render for Editor {
         if let Some(dialog) = &self.dialog
             && !matches!(
                 dialog,
-                Dialog::RecoveredText { .. } | Dialog::Browser(_) | Dialog::BrowserFiles(_)
+                Dialog::RecoveredText { .. }
+                    | Dialog::Browser(_)
+                    | Dialog::BrowserFiles(_)
+                    | Dialog::BrowserOptions(_)
             )
         {
             let (title, input) = match dialog {
                 Dialog::Text { input, .. } => ("Edit text", Some(input.clone())),
-                Dialog::RecoveredText { .. } | Dialog::Browser(_) | Dialog::BrowserFiles(_) => {
+                Dialog::RecoveredText { .. }
+                | Dialog::Browser(_)
+                | Dialog::BrowserFiles(_)
+                | Dialog::BrowserOptions(_) => {
                     unreachable!()
                 }
                 Dialog::Property { input, .. } => ("Edit property", Some(input.clone())),
@@ -3574,7 +3568,7 @@ impl Render for Editor {
         if chart_dialog["id"].is_string()
             && !matches!(
                 self.dialog,
-                Some(Dialog::Browser(_) | Dialog::BrowserFiles(_))
+                Some(Dialog::Browser(_) | Dialog::BrowserFiles(_) | Dialog::BrowserOptions(_))
             )
         {
             root = root.child(chart_panel::render(self, cx));
@@ -3584,6 +3578,9 @@ impl Render for Editor {
         }
         if let Some(Dialog::BrowserFiles(open)) = &self.dialog {
             root = root.child(self.browser_file_chooser_panel(open, window, cx));
+        }
+        if let Some(Dialog::BrowserOptions(open)) = &self.dialog {
+            root = root.child(self.browser_option_menu_panel(open, window, cx));
         }
         root.children(self.cursor_hint.element())
             .child(recovery_panel)

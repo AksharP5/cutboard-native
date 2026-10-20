@@ -173,7 +173,17 @@ Selected files become available to the page, which can upload them. Paths resolv
 
 The list exposes pending IDs, owning `popupId` (null for canvas content), multiple-file mode and requested MIME types (null when absent); it omits previous filesystem selections and file bytes. It also projects the same global `lastNotice` as the page list. MIME types are advisory because the GPUI picker does not expose filters. Folder selection and richer browser picker features remain open.
 
-Fullscreen video uses a helper-only WebKit workaround that keeps invisible videos decoding; the cost of many offscreen videos remains unmeasured. Related-page fullscreen, color pickers, option/context menus and printing report explicit unsupported notices. Exact IME candidate placement, arbitrary marked selections, physical desktop input, platform clipboard integration and acceptance against external providers remain open in [the parity ledger](docs/parity.md).
+Web dropdowns use a native options list. Arrow keys, Home/End and typing move the local highlight; Enter, Choose or clicking a row submits that exact native item. Escape or Cancel closes without previewing or selecting. Existing native forms keep their drafts while a request waits. CLI and MCP share those menus:
+
+```sh
+cutboard-native --file diagram.excalidraw browser_option_menu '{"action":"list"}'
+cutboard-native --file diagram.excalidraw browser_option_menu '{"action":"select","menuId":"menu-uuid","index":3}'
+cutboard-native --file diagram.excalidraw browser_option_menu '{"action":"cancel","menuId":"menu-uuid"}'
+```
+
+Use each item's returned native `index`; group labels count as rows, and duplicate labels can represent different values. Disabled items and group labels cannot be chosen. The list preserves labels, tooltips and native grouping/selection flags, with at most 4096 items and 256 KiB of text per menu. Invalid decisions leave the menu pending; the first valid decision wins. `submitted:true` confirms native listener activation, not the page's final value. Resolved, removed or replaced menus expire, and decisions never replay across a disconnect. These operations do not change drawing history. Multi-select listboxes stay inside the web page.
+
+Fullscreen video uses a helper-only WebKit workaround that keeps invisible videos decoding; the cost of many offscreen videos remains unmeasured. Related-page fullscreen, color pickers, context menus and printing report explicit unsupported notices. Exact IME candidate placement, arbitrary marked selections, physical desktop input, platform clipboard integration and acceptance against external providers remain open in [the parity ledger](docs/parity.md).
 
 ## Generate interactive pages
 

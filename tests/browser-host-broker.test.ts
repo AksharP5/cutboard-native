@@ -242,6 +242,35 @@ test("file chooser schemas validate each action and preserve literal paths witho
   } finally { broker.close(); }
 });
 
+test("option menus validate per action and share bounded modal capacity without adding a page identity", async () => {
+  const { broker, sent, detach } = fixture();
+  const menuId = randomUUID();
+  try {
+    for (const input of [
+      { action: "list", menuId }, { action: "list", index: 0 }, { action: "select", menuId },
+      { action: "select", index: 0 }, { action: "select", menuId: "invalid", index: 0 },
+      ...[-1, 0.5, Infinity, "0"].map(index => ({ action: "select", menuId, index })),
+      { action: "cancel" }, { action: "cancel", menuId, index: 0 }, { action: "cancel", menuId, popupId: randomUUID() },
+    ]) await expect(broker.requestOptionMenu(input)).rejects.toMatchObject({ code: "INVALID_PARAMS" });
+    expect(sent).toEqual([]);
+    const ordinary = Array.from({ length: 32 }, () => broker.request(inspect).catch((error: unknown) => error));
+    const controls = [
+      broker.requestOptionMenu({ action: "list", expectedRevision: 9 }).catch((error: unknown) => error),
+      broker.requestOptionMenu({ action: "select", menuId, index: 0 }).catch((error: unknown) => error),
+      broker.requestOptionMenu({ action: "cancel", menuId }).catch((error: unknown) => error),
+      broker.requestDialog({ action: "list" }).catch((error: unknown) => error),
+    ];
+    expect(sent.slice(32).map(({ method, params }) => ({ method, params }))).toEqual([
+      { method: "option_menu_list", params: {} }, { method: "option_menu_select", params: { menuId, index: 0 } },
+      { method: "option_menu_cancel", params: { menuId } }, { method: "dialog_list", params: {} },
+    ]);
+    await expect(broker.requestOptionMenu({ action: "list" })).rejects.toMatchObject({ code: "BUSY" });
+    await expect(broker.request(inspect)).rejects.toMatchObject({ code: "BUSY" });
+    detach();
+    expect((await Promise.all([...ordinary, ...controls])).every(value => value instanceof Error && "code" in value && value.code === "BROWSER_DISCONNECTED")).toBe(true);
+  } finally { broker.close(); }
+});
+
 test("popup targets reuse browser input validation and global controls carry only their actual child identity", async () => {
   const { broker, sent } = fixture();
   const popupId = randomUUID();

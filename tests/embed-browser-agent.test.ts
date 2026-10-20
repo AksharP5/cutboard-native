@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import assert from "node:assert/strict";
 import { once } from "node:events";
 import { randomUUID } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -10,7 +11,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { z } from "zod";
 import { EngineClient, projectRoot } from "../agent/client";
-import { browserDialogInputSchemas, browserDownloadInputSchemas, browserFileChooserInputSchemas, browserOperationSchema, browserPopupInputSchemas, commandSchemas } from "../engine/protocol";
+import { browserDialogInputSchemas, browserDownloadInputSchemas, browserFileChooserInputSchemas, browserOperationSchema, browserOptionMenuInputSchemas, browserPopupInputSchemas, commandSchemas } from "../engine/protocol";
 import { serializeDocument } from "../engine/files";
 import { createNativeCanvas, newElement, newEmbeddableElement, newIframeElement } from "../engine/upstream";
 
@@ -18,6 +19,7 @@ const browserRequest = z.object({ event: z.literal("browser-request"), requestId
   method: z.union([browserOperationSchema, z.literal("audio"), z.templateLiteral(["download_", z.object(browserDownloadInputSchemas).keyof()]),
     z.templateLiteral(["dialog_", z.object(browserDialogInputSchemas).keyof()]), z.templateLiteral(["popup_", z.object(browserPopupInputSchemas).keyof()]),
     z.templateLiteral(["file_chooser_", z.object(browserFileChooserInputSchemas).keyof()]),
+    z.templateLiteral(["option_menu_", z.object(browserOptionMenuInputSchemas).keyof()]),
     z.literal("popup_inspect"), z.literal("popup_screenshot")]), params: z.record(z.string(), z.unknown()) });
 const stateSchema = z.object({ revision: z.number(), document: z.unknown(), dirty: z.boolean(), canUndo: z.boolean(), canRedo: z.boolean(),
   ui: z.object({ activeEmbedId: z.string().nullable(), selectedIds: z.array(z.string()) }) });
@@ -604,6 +606,99 @@ describe("agent requests to an attached native browser host", () => {
     await expect(respond(old, { submitted: true, chooserId })).rejects.toMatchObject({ code: "BROWSER_HOST_MISMATCH" });
     await respond(fresh, { choosers: [], lastNotice: null });
     await expect(listing).resolves.toEqual({ choosers: [], lastNotice: null });
+    expect(await state()).toEqual(before);
+  });
+
+  test("CLI and MCP share exact web option menus after iframe deletion while pending input leaves the document queue free", async () => {
+    const scene = z.object({ elements: z.array(z.object({ id: z.string(), isDeleted: z.boolean() })) }).parse(await engine.call("get_scene"));
+    const liveIds = scene.elements.filter(element => !element.isDeleted).map(element => element.id);
+    if (liveIds.length) { await engine.call("delete_elements", { ids: liveIds }); await engine.call("save"); }
+    const before = await state(), menuId = randomUUID(), popupId = randomUUID();
+    const tools = await mcp.listTools(), tool = tools.tools.find(tool => tool.name === "browser_option_menu");
+    expect(tool?.inputSchema.type).toBe("object");
+    expect(tool?.inputSchema.additionalProperties).toBe(false);
+    expect(tool?.inputSchema.properties).toHaveProperty("index");
+    expect(tool?.description).toContain("not the page's final value");
+    for (const params of [{ action: "list", index: 0 }, { action: "select", menuId }, { action: "cancel", menuId, index: 0 }]) {
+      await assert.rejects(engine.call("browser_option_menu", params), { code: "INVALID_PARAMS" });
+    }
+    await assert.rejects(engine.call("browser_option_menu", { action: "list", expectedRevision: before.revision - 1 }), { code: "REVISION_CONFLICT" });
+    const invalidCli = await cli({ action: "select", menuId, index: -1 }, "browser_option_menu");
+    expect(invalidCli.code).toBe(1); expect(invalidCli.stderr).toContain("INVALID_PARAMS");
+    const invalidMcp = await mcp.callTool({ name: "browser_option_menu", arguments: { action: "select", menuId: "invalid", index: 0 } });
+    expect(invalidMcp.isError).toBe(true); expect(JSON.stringify(invalidMcp.content)).toContain("INVALID_PARAMS");
+
+    const typing = engine.call("embed_browser", { popupId, operation: "key", input: { phase: "down", key: "ArrowDown" } });
+    const key = await host.request(); expect(key.method).toBe("key");
+    const catalog = { menus: [{ id: menuId, popupId, items: [
+      { index: 0, label: "Group Ω", tooltip: null, enabled: true, selected: false, groupLabel: true, groupChild: false },
+      { index: 1, label: "Unavailable", tooltip: "Disabled choice", enabled: false, selected: true, groupLabel: false, groupChild: true },
+      { index: 2, label: "日本𝄞", tooltip: "", enabled: true, selected: false, groupLabel: false, groupChild: true },
+      { index: 3, label: "", tooltip: null, enabled: true, selected: false, groupLabel: false, groupChild: false },
+    ] }], lastNotice: { popupId: randomUUID(), code: "OPTION_MENU_FAILED", message: "A previously closed page's notice" } };
+    const listing = cli({ action: "list", expectedRevision: before.revision }, "browser_option_menu");
+    const list = await host.request();
+    expect(list).toMatchObject({ method: "option_menu_list", params: {} });
+    expect(list.params).toEqual({});
+    expect(await bounded(state())).toEqual(before);
+    await respond(list, catalog);
+    const listed = await bounded(listing);
+    expect(listed).toMatchObject({ code: 0, stderr: "" }); expect(JSON.parse(listed.stdout)).toEqual(catalog);
+    const mcpListing = mcp.callTool({ name: "browser_option_menu", arguments: { action: "list" } });
+    const mcpList = await host.request();
+    await respond(mcpList, catalog);
+    expect((await mcpListing).structuredContent).toEqual(catalog);
+
+    const disabled = mcp.callTool({ name: "browser_option_menu", arguments: { action: "select", menuId, index: 1 } });
+    const invalidItem = await host.request();
+    expect(invalidItem).toMatchObject({ method: "option_menu_select", params: { menuId, index: 1 } });
+    await completion.call("ui.browser_result", { requestId: invalidItem.requestId, hostToken: invalidItem.hostToken,
+      error: { code: "INVALID_PARAMS", message: "This item is disabled" } });
+    const rejectedItem = await disabled;
+    expect(rejectedItem.isError).toBe(true); expect(JSON.stringify(rejectedItem.content)).toContain("INVALID_PARAMS");
+    const selecting = mcp.callTool({ name: "browser_option_menu", arguments: { action: "select", menuId, index: 2 } });
+    const select = await host.request();
+    expect(select).toMatchObject({ method: "option_menu_select", params: { menuId, index: 2 } });
+    expect(select.params).toEqual({ menuId, index: 2 });
+    await respond(select, { submitted: true, menuId, index: 2 });
+    const selected = await bounded(selecting);
+    expect(selected.isError).not.toBe(true); expect(selected.structuredContent).toEqual({ submitted: true, menuId, index: 2 });
+    await respond(key, { handled: true }); await typing;
+
+    const stale = cli({ action: "cancel", menuId }, "browser_option_menu");
+    const expired = await host.request();
+    await completion.call("ui.browser_result", { requestId: expired.requestId, hostToken: expired.hostToken,
+      error: { code: "NOT_FOUND", message: "The native UI has already answered this menu" } });
+    const rejected = await stale;
+    expect(rejected.code).toBe(1); expect(rejected.stderr).toContain("NOT_FOUND");
+    const nextId = randomUUID(), cancelling = cli({ action: "cancel", menuId: nextId }, "browser_option_menu");
+    const cancel = await host.request();
+    expect(cancel).toMatchObject({ method: "option_menu_cancel", params: { menuId: nextId } });
+    await respond(cancel, { cancelled: true, menuId: nextId });
+    const cancelled = await cancelling;
+    expect(cancelled).toMatchObject({ code: 0, stderr: "" }); expect(JSON.parse(cancelled.stdout)).toEqual({ cancelled: true, menuId: nextId });
+    expect(await state()).toEqual(before);
+  }, 15_000);
+
+  test("a lost option selection response stays unknown and is never replayed to a replacement browser host", async () => {
+    const before = await state(), menuId = randomUUID();
+    const selecting = mcp.callTool({ name: "browser_option_menu", arguments: { action: "select", menuId, index: 0 } });
+    const old = await host.request();
+    expect(old).toMatchObject({ method: "option_menu_select", params: { menuId, index: 0 } });
+    host.socket.destroy();
+    const failed = await bounded(selecting);
+    expect(failed.isError).toBe(true);
+    expect(JSON.stringify(failed.content)).toContain("BROWSER_DISCONNECTED");
+    expect(JSON.stringify(failed.content)).toContain("outcome is unknown");
+    await assert.rejects(engine.call("browser_option_menu", { action: "list" }), { code: "BROWSER_UNAVAILABLE" });
+    host = await reverseHost(socket); hostSockets.push(host.socket);
+    const listing = engine.call("browser_option_menu", { action: "list" });
+    const fresh = await host.request();
+    expect(fresh).toMatchObject({ method: "option_menu_list", params: {} });
+    expect(fresh.requestId).not.toBe(old.requestId);
+    await assert.rejects(respond(old, { submitted: true, menuId, index: 0 }), { code: "BROWSER_HOST_MISMATCH" });
+    await respond(fresh, { menus: [], lastNotice: null });
+    expect(await listing).toEqual({ menus: [], lastNotice: null });
     expect(await state()).toEqual(before);
   });
 

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
-import { EngineError, browserDialogInputSchemas, browserDownloadInputSchemas, browserFileChooserInputSchemas, browserInputSchemas, browserPopupInputSchemas, browserRequestSchema, commandSchemas } from "./protocol";
+import { EngineError, browserDialogInputSchemas, browserDownloadInputSchemas, browserFileChooserInputSchemas, browserInputSchemas, browserOptionMenuInputSchemas, browserPopupInputSchemas, browserRequestSchema, commandSchemas } from "./protocol";
 export { browserInputSchemas } from "./protocol";
 const replySchema = z.object({ requestId: z.uuid(), result: z.unknown().optional(),
   error: z.object({ code: z.string().min(1), message: z.string() }).strict().optional() }).strict()
@@ -11,7 +11,8 @@ export type BrowserHostRequest = {
   event: "browser-request";
   requestId: string;
   method: BrowserOperation | `download_${keyof typeof browserDownloadInputSchemas}` | `dialog_${keyof typeof browserDialogInputSchemas}`
-    | `popup_${keyof typeof browserPopupInputSchemas}` | `file_chooser_${keyof typeof browserFileChooserInputSchemas}` | "popup_inspect" | "popup_screenshot" | "audio";
+    | `popup_${keyof typeof browserPopupInputSchemas}` | `file_chooser_${keyof typeof browserFileChooserInputSchemas}`
+    | `option_menu_${keyof typeof browserOptionMenuInputSchemas}` | "popup_inspect" | "popup_screenshot" | "audio";
   params: Record<string, unknown>;
 };
 type Host = { owner: string; send: (request: BrowserHostRequest) => void };
@@ -91,13 +92,21 @@ export class BrowserHostBroker {
     return this.dispatch(`file_chooser_${action}`, params, signal);
   }
 
+  async requestOptionMenu(input: unknown, signal?: AbortSignal): Promise<unknown> {
+    const request = commandSchemas.browser_option_menu.safeParse(input);
+    if (!request.success) throw new EngineError("INVALID_PARAMS", request.error.message);
+    const { action, expectedRevision: _revision, ...params } = request.data;
+    return this.dispatch(`option_menu_${action}`, params, signal);
+  }
+
   private async dispatch(method: BrowserHostRequest["method"], params: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {
     if (signal?.aborted) throw new EngineError("CANCELLED", "The browser request was cancelled before dispatch");
     const host = this.host;
     if (this.closed || !host) throw new EngineError("BROWSER_UNAVAILABLE", "No native browser host is attached; open the document in Cutboard Native");
     // A modal can hold normal input acknowledgements while its controls must still progress.
     const limit = method === "dialog_list" || method === "dialog_respond" || method === "popup_list" || method === "popup_select" || method === "popup_close"
-      || method === "file_chooser_list" || method === "file_chooser_select" || method === "file_chooser_cancel" ? 36 : 32;
+      || method === "file_chooser_list" || method === "file_chooser_select" || method === "file_chooser_cancel"
+      || method === "option_menu_list" || method === "option_menu_select" || method === "option_menu_cancel" ? 36 : 32;
     if (this.pending.size >= limit) throw new EngineError("BUSY", `The native browser already has ${limit} pending requests`);
     const requestId = randomUUID();
     return new Promise((resolve, reject) => {
