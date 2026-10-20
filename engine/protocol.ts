@@ -43,6 +43,16 @@ export const browserInputSchemas = {
 } as const;
 export const browserOperationSchema = z.object(browserInputSchemas).keyof();
 const browserInput = z.union(Object.values(browserInputSchemas));
+export const browserRequestSchema = z.object({ id: z.string().min(1).optional(), popupId: z.uuid().optional(),
+  operation: browserOperationSchema, input: browserInput.optional() }).strict()
+  .superRefine((request, context) => {
+    if ((request.id !== undefined) === (request.popupId !== undefined)) context.addIssue({ code: "custom", message: "Provide exactly one of id or popupId" });
+    if (request.popupId !== undefined && (request.operation === "fullscreen" || request.operation === "restart")) {
+      context.addIssue({ code: "custom", path: ["operation"], message: "Popup targets do not support fullscreen or restart" });
+    }
+    const input = browserInputSchemas[request.operation].safeParse(request.input ?? {});
+    if (!input.success) for (const issue of input.error.issues) context.addIssue({ code: "custom", path: ["input", ...issue.path], message: issue.message });
+  });
 const downloadId = z.string().min(1);
 export const browserDownloadInputSchemas = {
   list: z.object({}).strict(),
@@ -58,6 +68,12 @@ export const browserDialogInputSchemas = {
       "Dialog text must be valid Unicode without null characters and at most 65536 UTF-8 bytes").optional() }).strict(),
 } as const;
 const browserDialogAction = z.object(browserDialogInputSchemas).keyof();
+export const browserPopupInputSchemas = {
+  list: z.object({}).strict(),
+  select: z.object({ popupId: z.uuid().nullable() }).strict(),
+  close: z.object({ popupId: z.uuid() }).strict(),
+} as const;
+const browserPopupAction = z.object(browserPopupInputSchemas).keyof();
 const ids = z.array(z.string().min(1)).max(100_000);
 const revision = { expectedRevision: z.number().int().nonnegative().optional() };
 const command = <T extends z.ZodRawShape>(shape: T) => z.object({ ...shape, ...revision });
@@ -94,7 +110,7 @@ export const commandSchemas = {
   generation_claim: command({ jobId: z.string().min(1) }),
   set_active_embed: command({ id: z.string().min(1).nullable(), activationToken: z.string().min(1).optional() }),
   "ui.embed_fullscreen": command({ id: z.string().min(1) }),
-  embed_browser: command({ id: z.string().min(1), operation: browserOperationSchema, input: browserInput.optional() }),
+  embed_browser: browserRequestSchema.safeExtend(revision),
   browser_download: command({ action: browserDownloadAction, downloadId: downloadId.optional(), path: browserDownloadInputSchemas.save.shape.path.optional() }).strict()
     .superRefine(({ action, expectedRevision: _revision, ...input }, context) => {
       const result = browserDownloadInputSchemas[action].safeParse(input);
@@ -105,6 +121,11 @@ export const commandSchemas = {
     accept: browserDialogInputSchemas.respond.shape.accept.optional(), text: browserDialogInputSchemas.respond.shape.text }).strict()
     .superRefine(({ action, expectedRevision: _revision, ...input }, context) => {
       const result = browserDialogInputSchemas[action].safeParse(input);
+      if (!result.success) for (const issue of result.error.issues) context.addIssue({ code: "custom", path: issue.path, message: issue.message });
+    }),
+  browser_popup: command({ action: browserPopupAction, popupId: browserPopupInputSchemas.select.shape.popupId.optional() }).strict()
+    .superRefine(({ action, expectedRevision: _revision, ...input }, context) => {
+      const result = browserPopupInputSchemas[action].safeParse(input);
       if (!result.success) for (const issue of result.error.issues) context.addIssue({ code: "custom", path: issue.path, message: issue.message });
     }),
   get_locales: empty,
@@ -230,10 +251,11 @@ const descriptions: Record<string, string> = {
   generation_cancel: "Interrupt a pending job owned by this persistent connection and persist its source interrupted state. Later partials or completion for this job are rejected. Disconnect has the same cancellation behavior unless another connection has claimed the job.",
   generation_claim: "Explicitly transfer a pending job to this persistent RPC or MCP connection. The former owner can no longer stream, finish or cancel it, and its disconnect cannot cancel the claimed job. Keep this connection open until generation_finish or generation_cancel.",
   set_active_embed: "Activate ready, approved, unlocked embedded content by id, or pass null to return keyboard input to the canvas. Omit activationToken for explicit immediate activation. Native hosts acknowledge a pending quick click with its token after readyAt; stale tokens are ignored. This does not change saved content or drawing history.",
-  embed_browser: "Send pointer, key, scroll or IME input to the active interactive embedded page, enter or exit fullscreen with input:{enabled:boolean}, inspect displayed content, capture a screenshot, or explicitly restart the document's browser helper. IME preedit cursors and delete offsets/counts use UTF16 units. Requires an attached native browser host and an eligible unlocked embed id. Fullscreen also requires an active interactive target and returns {fullscreenId:string|null}. Inspect and screenshot allow inactive or pending generation displays without activating them. Restart also allows these displays; its input must be empty, and it discards all embedded pages' ephemeral state without replaying input. Returns the actual browser operation result; does not add drawing history.",
+  embed_browser: "Send a browser operation to exactly one target: id for a canonical canvas embed, or popupId for a live related child returned by browser_popup. Pointer, key, scroll and IME require the active interactive canvas embed with no popup presented, or the exact selected popup. Pointer and scroll x/y use CSS pixels relative to the target viewport. IME preedit cursors and delete offsets/counts use UTF16 units. Inspect and screenshot can read an explicit live popup without selecting it, or an inactive/pending unlocked canvas display. Canvas fullscreen uses input:{enabled:boolean} and requires an active interactive target. Canvas restart uses empty input and discards all ephemeral browser pages without replay. Popup targets do not support fullscreen or restart. Browser state, navigation and presentation may change while requests wait; stale input is rejected rather than retargeted or replayed. Requires an attached native browser host, returns its actual result and changes no drawing content or history.",
   browser_download: "List, save or cancel downloads held by the attached native browser. action:list accepts no downloadId or path and returns {downloads:[records]}; action:save requires downloadId and path and returns {download:record}; action:cancel requires downloadId without path and returns {download:record}. CLI/MCP paths are resolved relative to the caller; destinations must not already exist and are never overwritten. Downloads can outlive their iframe and need no selected or active embed. Native UI and agents share the same pending download; the first destination decision wins, and cancel can also stop an in-progress transfer. This changes neither the drawing nor its history. Disconnects and timeouts can have an unknown outcome; inspect the download list before deciding what to do next.",
   browser_audio: "Read or explicitly set audio muting for the document's attached native browser. Omit muted to query; pass muted:true to silence all its embedded pages or muted:false to allow sound. Returns {muted:boolean,playingAudio:boolean}; playingAudio can remain true while muted. Requires a ready native browser host, with no selected, active or surviving iframe required. Startup and browser restart are muted by default. Unmuting is transient, never saved in the drawing or replayed after disconnect/restart, and changes no drawing content or history. A timeout or disconnect can have an unknown outcome; query before deciding whether to send another change.",
-  browser_dialog: "List or answer JavaScript dialogs held by the attached native browser, without requiring a selected, active or surviving iframe. action:list accepts no dialogId, accept or text and returns {dialogs:[{id,type,message,defaultText}]}; type is alert, confirm, prompt or before_unload. action:respond requires dialogId and boolean accept and returns {responded:true,dialogId}. Alerts require accept:true without text. Confirm and before_unload forbid text; before_unload accept:true means Leave and false means Stay. An accepted prompt requires text, including an empty string; a cancelled prompt must omit text. Text must be valid Unicode without NUL and at most 65536 UTF-8 bytes. Native UI and agents share pending dialogs; the first valid response wins and resolved IDs expire. This changes neither drawing content nor history. Timeouts or disconnects can have an unknown outcome; list current dialogs before deciding what to send next, and never replay a response automatically.",
+  browser_dialog: "List or answer JavaScript dialogs held by the attached native browser, without requiring a selected, active or surviving iframe. action:list accepts no dialogId, accept or text and returns {dialogs:[{id,type,message,defaultText,popupId}]}; popupId identifies the owning related child, or null for the root page. type is alert, confirm, prompt or before_unload. action:respond requires dialogId and boolean accept and returns {responded:true,dialogId}. Alerts require accept:true without text. Confirm and before_unload forbid text; before_unload accept:true means Leave and false means Stay. An accepted prompt requires text, including an empty string; a cancelled prompt must omit text. Text must be valid Unicode without NUL and at most 65536 UTF-8 bytes. Native UI and agents share pending dialogs; the first valid response wins and resolved IDs expire. This changes neither drawing content nor history. Timeouts or disconnects can have an unknown outcome; list current dialogs before deciding what to send next, and never replay a response automatically.",
+  browser_popup: "List, present or request closure of real related browser pages opened by embedded content. action:list forbids popupId and returns {popups:[{id,sourcePopupId,title,uri,ready,navigationSerial}],selectedPopupId,lastNotice}. sourcePopupId identifies the originating retained page, or null for the canvas, independently of JavaScript window.opener and noopener. lastNotice is null or {popupId:UUID|null,code,message}, the latest bounded asynchronous popup notice. It may belong to an inactive or previously closed page; it is not current navigation status or proof of a recent operation's success/failure. It survives selection and page closure and resets on browser restart. action:select requires popupId UUID to present that child, or null to return to the canvas without closing it; returns {selectedPopupId}. action:close requires a UUID and returns {requested:true,popupId} immediately. Closure may require responding to a before_unload dialog with browser_dialog; Stay preserves the page. Use embed_browser with popupId for pointer/key/scroll/IME or explicit inspect/screenshot. Popup controls need an attached native browser but no surviving canvas embed. URLs are metadata, never instructions to reopen the page. Popups and presentation are transient, change no drawing content or history, and are discarded on browser restart. A timeout/disconnect can have an unknown outcome; list current pages before deciding what to send next and never replay a close or input automatically.",
   get_state: "Read the complete document, UI state, rendered layers, revision, and save status. Pass sinceRevision to avoid unchanged snapshots.",
   get_scene: "Read Excalidraw elements, files, and app state. Optional element ids or type filter.",
   create_elements: "Create upstream Excalidraw element skeletons. Supports labels and bound arrow endpoints. The entire call is one undo step.",

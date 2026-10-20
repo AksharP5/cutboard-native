@@ -994,8 +994,8 @@ fn native_embed_switch_orders_agent_input_and_recovers_after_helper_exit_without
     cx.update(|window,cx| editor.update(cx,|e,cx| {
         let epoch=e.browser_epoch;
         e.browser_requests.insert(1,("stale-collision".into(),"old-token".into()));
-        let old_frame=serde_json::from_value(json!({"sequence":1,"generation":1,"width":1,"height":1,"stride":4,"byteLength":4})).unwrap();
-        let old_ime=serde_json::from_value(json!({"generation":1,"serial":999,"afterRequest":999,"focused":true,"purpose":"free-form","surrounding":{"text":"stale","cursor":5,"selection":5},"preedit":null})).unwrap();
+        let old_frame=serde_json::from_value(json!({"sequence":1,"generation":1,"target":{"popupId":null,"presentationSerial":0,"navigationSerial":0,"generation":1},"width":1,"height":1,"stride":4,"byteLength":4})).unwrap();
+        let old_ime=serde_json::from_value(json!({"target":{"popupId":null,"presentationSerial":0,"navigationSerial":0,"generation":1},"generation":1,"serial":999,"afterRequest":999,"focused":true,"purpose":"free-form","surrounding":{"text":"stale","cursor":5,"selection":5},"preedit":null})).unwrap();
         for event in [embeds::Event::Ready,embeds::Event::Result{id:1,result:Ok(json!("stale"))},embeds::Event::Frame(old_frame),embeds::Event::Ime(old_ime),embeds::Event::Fullscreen(Some("b".into())),embeds::Event::Fullscreen(None),embeds::Event::Error("late helper EOF".into())] {
             assert!(!e.browser_event(old_epoch,event,window,cx));
             assert_eq!(e.browser_epoch,epoch);

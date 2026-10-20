@@ -18,6 +18,7 @@ pub(super) enum Kind {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Record {
     pub id: String,
+    pub popup_id: Option<String>,
     #[serde(rename = "type")]
     pub kind: Kind,
     pub message: String,
@@ -38,6 +39,13 @@ pub(super) fn parse_records(value: Value) -> Result<Vec<Record>> {
                     }
                 }),
             "Invalid browser dialog ID"
+        );
+        ensure!(
+            record
+                .popup_id
+                .as_deref()
+                .is_none_or(crate::browser_popups::valid_id),
+            "Invalid browser dialog page ID"
         );
         ensure!(
             (record.kind == Kind::Prompt) == record.default_text.is_some(),

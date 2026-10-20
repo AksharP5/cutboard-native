@@ -109,7 +109,11 @@ impl Editor {
                 .snapshot
                 .as_ref()
                 .is_some_and(|state| state.ui["activeEmbedId"] == id)
-                || self.dialog.is_some())
+                || self.dialog.is_some()
+                || self
+                    .browser
+                    .as_ref()
+                    .is_some_and(|browser| browser.popups.selected().is_some()))
         {
             self.send_browser("fullscreen", json!({"id":id,"enabled":false}));
             self.browser_fullscreen = None;
@@ -266,8 +270,11 @@ impl Editor {
     ) {
         if self.browser_focused(window) {
             let stroke = &event.keystroke;
-            self.send_browser("key", json!({"phase":"up","key":stroke.key_char.as_deref().unwrap_or(&stroke.key),"shift":stroke.modifiers.shift,"ctrl":stroke.modifiers.control,"alt":stroke.modifiers.alt,"meta":stroke.modifiers.platform}));
+            self.send_presented_input("key", json!({"phase":"up","key":stroke.key_char.as_deref().unwrap_or(&stroke.key),"shift":stroke.modifiers.shift,"ctrl":stroke.modifiers.control,"alt":stroke.modifiers.alt,"meta":stroke.modifiers.platform}));
             cx.stop_propagation();
+            return;
+        }
+        if self.popup_presented() && self.dialog.is_none() {
             return;
         }
         if event.keystroke.key == "space" {
@@ -292,9 +299,12 @@ impl Editor {
                 ("Meta", !event.modifiers.platform),
             ] {
                 if released {
-                    self.send_browser("key",json!({"phase":"up","key":key,"shift":event.modifiers.shift,"ctrl":event.modifiers.control,"alt":event.modifiers.alt,"meta":event.modifiers.platform}));
+                    self.send_presented_input("key",json!({"phase":"up","key":key,"shift":event.modifiers.shift,"ctrl":event.modifiers.control,"alt":event.modifiers.alt,"meta":event.modifiers.platform}));
                 }
             }
+            return;
+        }
+        if self.popup_presented() && self.dialog.is_none() {
             return;
         }
         self.release_modifiers(event.modifiers);

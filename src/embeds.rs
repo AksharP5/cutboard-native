@@ -8,7 +8,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
 };
@@ -28,6 +28,7 @@ pub struct Audio {
 pub struct Frame {
     pub sequence: u64,
     pub generation: u64,
+    pub target: crate::browser_popups::Target,
     width: u32,
     height: u32,
     stride: usize,
@@ -84,6 +85,8 @@ pub enum Event {
     Download(crate::browser_downloads::Download),
     Audio(Audio),
     Dialogs(Vec<crate::browser_dialogs::Record>),
+    Popups(crate::browser_popups::Update),
+    PopupError(String),
     Frame(Frame),
     Result {
         id: u64,
@@ -92,8 +95,33 @@ pub enum Event {
     Error(String),
 }
 
+#[derive(Clone)]
+pub struct BrowserImage {
+    data: Arc<RenderImage>,
+    painted: Arc<AtomicBool>,
+}
+impl BrowserImage {
+    fn new(data: Arc<RenderImage>) -> Self {
+        Self {
+            data,
+            painted: Arc::new(AtomicBool::new(false)),
+        }
+    }
+    fn retire(self, retired: &mut Vec<Arc<RenderImage>>) {
+        // Never-painted CPU frames have no atlas entry to defer until another paint.
+        if self.painted.load(Ordering::Acquire) {
+            retired.push(self.data);
+        }
+    }
+}
+impl std::ops::Deref for BrowserImage {
+    type Target = RenderImage;
+    fn deref(&self) -> &Self::Target {
+        &self.data
+    }
+}
 pub struct Presentation {
-    image: Option<Arc<RenderImage>>,
+    image: Option<BrowserImage>,
     client: Client,
     pending: Arc<AtomicU64>,
     sequence: u64,
@@ -102,7 +130,8 @@ pub struct Presentation {
 impl Presentation {
     pub fn paint(&self, bounds: Bounds<Pixels>, window: &mut Window) -> Result<()> {
         if let Some(image) = &self.image {
-            paint(image, bounds, window)?;
+            paint(&image.data, bounds, window)?;
+            image.painted.store(true, Ordering::Release);
         }
         Ok(())
     }
@@ -129,6 +158,12 @@ pub struct Client {
     pending: Arc<Mutex<HashMap<u64, bool>>>,
 }
 
+pub fn reserved_control(method: &str) -> bool {
+    matches!(
+        method,
+        "dialog_list" | "dialog_respond" | "popup_list" | "popup_select" | "popup_close"
+    )
+}
 impl Client {
     pub fn send(&self, method: &str, params: Value) -> Result<u64> {
         let id = self.sequence.fetch_add(1, Ordering::Relaxed);
@@ -138,7 +173,7 @@ impl Client {
                 .pending
                 .lock()
                 .map_err(|_| anyhow::anyhow!("Browser request lock failed"))?;
-            let modal = matches!(method, "dialog_list" | "dialog_respond");
+            let modal = reserved_control(method);
             let count = pending
                 .values()
                 .filter(|&&is_modal| is_modal == modal)
@@ -173,7 +208,10 @@ pub struct Browser {
     viewport: Option<(f64, f64, f64)>,
     loading: Option<u64>,
     pub pending_ack: Arc<AtomicU64>,
-    pub image: Option<Arc<RenderImage>>,
+    pub image: Option<BrowserImage>,
+    pub popup_image: Option<BrowserImage>,
+    pub popups: crate::browser_popups::State,
+    pending_popup: bool,
     pub retired: Vec<Arc<RenderImage>>,
     scene: Option<Value>,
     pub active_id: Option<String>,
@@ -181,6 +219,7 @@ pub struct Browser {
     pub audio: Option<Audio>,
     pub audio_request: Option<u64>,
     focused: bool,
+    focus_target: Option<crate::browser_popups::Target>,
 }
 
 impl Browser {
@@ -189,8 +228,40 @@ impl Browser {
             image: self.image.clone(),
             client: self.client.clone(),
             pending: self.pending_ack.clone(),
-            sequence: self.pending_ack.load(Ordering::Acquire),
+            sequence: if self.pending_popup {
+                0
+            } else {
+                self.pending_ack.load(Ordering::Acquire)
+            },
         }
+    }
+    pub fn popup_presentation(&self) -> Presentation {
+        Presentation {
+            image: self.popup_image.clone(),
+            client: self.client.clone(),
+            pending: self.pending_ack.clone(),
+            sequence: if self.pending_popup {
+                self.pending_ack.load(Ordering::Acquire)
+            } else {
+                0
+            },
+        }
+    }
+    pub fn receive_popups(&mut self, update: crate::browser_popups::Update) -> Result<()> {
+        if self.popups.target.as_ref() != Some(&update.target) {
+            let sequence = self.pending_ack.swap(0, Ordering::AcqRel);
+            if sequence > 0 {
+                self.client
+                    .send("frame_ack", json!({"sequence":sequence}))?;
+            }
+            if let Some(image) = self.popup_image.take() {
+                image.retire(&mut self.retired);
+            }
+            self.focus_target = None;
+        }
+        self.popups.records = update.popups;
+        self.popups.target = Some(update.target);
+        Ok(())
     }
     #[cfg(test)]
     pub fn process_id(&self) -> u32 {
@@ -260,6 +331,9 @@ impl Browser {
                 loading: None,
                 pending_ack: Arc::new(AtomicU64::new(0)),
                 image: None,
+                popup_image: None,
+                popups: Default::default(),
+                pending_popup: false,
                 retired: Vec::new(),
                 scene: None,
                 active_id: None,
@@ -267,6 +341,7 @@ impl Browser {
                 audio: None,
                 audio_request: None,
                 focused: false,
+                focus_target: None,
             },
             updates,
         ))
@@ -296,7 +371,9 @@ impl Browser {
                 "resize"
             };
             let id = self.client.send(method, params)?;
-            self.ime_boundary = id;
+            if self.popups.selected().is_none() {
+                self.ime_boundary = id;
+            }
             if method == "load" {
                 self.loading = Some(id);
             }
@@ -313,8 +390,16 @@ impl Browser {
         {
             let scene = json!([plans, active]);
             let active_changed = active != self.active_id.as_deref();
-            if active_changed || self.scene.is_none() {
-                self.ime_boundary = self.client.send("focus", json!({"focused":false}))?;
+            if (active_changed || self.scene.is_none())
+                && self.popups.selected().is_none()
+                && self
+                    .popups
+                    .target
+                    .as_ref()
+                    .is_some_and(|target| target.generation == self.generation)
+                && let Ok(params) = self.popups.input(json!({"focused":false}), None)
+            {
+                self.ime_boundary = self.client.send("focus", params)?;
                 self.focused = false;
             }
             self.client.send(
@@ -327,21 +412,45 @@ impl Browser {
             self.active_id = active.map(str::to_owned);
             self.scene = Some(scene);
         }
-        let focused = focused && active.is_some();
-        if self.focused != focused {
-            self.ime_boundary = self.client.send("focus", json!({"focused":focused}))?;
+        let focused = focused && (active.is_some() || self.popups.selected().is_some());
+        if (self.focused != focused || self.focus_target != self.popups.target)
+            && self.popups.target.as_ref().is_some_and(|target| {
+                target.generation
+                    == if target.popup_id.is_some() {
+                        self.popups.generation
+                    } else {
+                        self.generation
+                    }
+            })
+        {
+            let popup = self.popups.selected().map(|popup| popup.id.as_str());
+            let params = self.popups.input(json!({"focused":focused}), popup)?;
+            self.ime_boundary = self.client.send("focus", params)?;
             self.focused = focused;
+            self.focus_target = self.popups.target.clone();
         }
         Ok(())
     }
 
     pub fn receive_frame(&mut self, frame: Frame) -> Result<()> {
         let sequence = frame.sequence;
-        if frame.generation == self.generation {
-            let image = frame.into_image()?;
-            if let Some(previous) = self.image.replace(image) {
-                self.retired.push(previous);
+        let popup = frame.target.popup_id.is_some();
+        let generation = if popup {
+            self.popups.generation
+        } else {
+            self.generation
+        };
+        if frame.generation == generation && self.popups.target.as_ref() == Some(&frame.target) {
+            let image = BrowserImage::new(frame.into_image()?);
+            let slot = if popup {
+                &mut self.popup_image
+            } else {
+                &mut self.image
+            };
+            if let Some(previous) = slot.replace(image) {
+                previous.retire(&mut self.retired);
             }
+            self.pending_popup = popup;
             self.pending_ack.store(sequence, Ordering::Release);
             return Ok(());
         }
@@ -374,6 +483,15 @@ impl Browser {
         self.ready && self.viewport.is_some() && self.loading.is_none()
     }
 
+    pub fn take_retired_images(&mut self) -> Vec<Arc<RenderImage>> {
+        if let Some(image) = self.image.take() {
+            image.retire(&mut self.retired);
+        }
+        if let Some(image) = self.popup_image.take() {
+            image.retire(&mut self.retired);
+        }
+        std::mem::take(&mut self.retired)
+    }
     pub fn retire_images(&mut self, window: &mut Window) {
         let retired = std::mem::take(&mut self.retired);
         if retired.is_empty() {
@@ -456,6 +574,23 @@ fn receive(
                 message["download"].clone(),
             )?),
             Some("audio") => Event::Audio(serde_json::from_value(message["audio"].clone())?),
+            Some("popup_error") => {
+                let popup: Option<String> = serde_json::from_value(message["popupId"].clone())?;
+                anyhow::ensure!(
+                    popup.as_deref().is_none_or(crate::browser_popups::valid_id),
+                    "Invalid browser page error target"
+                );
+                Event::PopupError(format!(
+                    "{}: {}",
+                    message["error"]["code"]
+                        .as_str()
+                        .context("Browser page error has no code")?,
+                    message["error"]["message"]
+                        .as_str()
+                        .context("Browser page error has no message")?
+                ))
+            }
+            Some("popups") => Event::Popups(crate::browser_popups::Update::parse(message)?),
             Some("dialogs") => Event::Dialogs(crate::browser_dialogs::parse_records(
                 message["dialogs"].clone(),
             )?),
@@ -491,6 +626,85 @@ fn receive(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn frame_browser() -> (Browser, mpsc::Receiver<Value>) {
+        let (commands, receiver) = mpsc::sync_channel(64);
+        (
+            Browser {
+                client: Client {
+                    commands,
+                    sequence: Arc::new(AtomicU64::new(1)),
+                    pending: Arc::new(Mutex::new(HashMap::new())),
+                },
+                process: Arc::new(Mutex::new(Command::new("true").spawn().unwrap())),
+                ready: true,
+                generation: 1,
+                viewport: Some((1., 1., 1.)),
+                loading: None,
+                pending_ack: Arc::new(AtomicU64::new(0)),
+                image: None,
+                popup_image: None,
+                popups: crate::browser_popups::State::default(),
+                pending_popup: false,
+                retired: vec![],
+                scene: None,
+                active_id: None,
+                ime_boundary: 0,
+                audio: None,
+                audio_request: None,
+                focused: false,
+                focus_target: None,
+            },
+            receiver,
+        )
+    }
+    #[test]
+    fn unpainted_popup_switches_do_not_retain_retired_cpu_frames() {
+        let (mut browser, receiver) = frame_browser();
+        browser.popups.generation = 1;
+        let mut previous: Option<std::sync::Weak<RenderImage>> = None;
+        for serial in 1..=80 {
+            let update=crate::browser_popups::Update::parse(json!({"popups":[{"id":"12345678-1234-1234-1234-123456789abc","sourcePopupId":null,"title":"Page","uri":"about:blank","ready":true,"navigationSerial":1}],"selectedPopupId":"12345678-1234-1234-1234-123456789abc","target":{"popupId":"12345678-1234-1234-1234-123456789abc","presentationSerial":serial,"navigationSerial":1,"generation":1}})).unwrap();
+            browser.receive_popups(update).unwrap();
+            assert!(
+                browser.retired.is_empty(),
+                "Unpainted frame was held for a future GPUI frame"
+            );
+            assert!(
+                previous
+                    .take()
+                    .is_none_or(|image| image.upgrade().is_none()),
+                "Retired CPU pixels remain referenced"
+            );
+            browser
+                .receive_frame(Frame {
+                    sequence: serial,
+                    generation: 1,
+                    target: browser.popups.target.clone().unwrap(),
+                    width: 1,
+                    height: 1,
+                    stride: 4,
+                    byte_length: 4,
+                    pixels: vec![0, 128, 255, 255],
+                })
+                .unwrap();
+            previous = Some(Arc::downgrade(&browser.popup_image.as_ref().unwrap().data));
+            while receiver.try_recv().is_ok() {}
+        }
+        let image = browser.popup_image.as_ref().unwrap().clone();
+        image.painted.store(true, Ordering::Release);
+        let weak = Arc::downgrade(&image.data);
+        drop(image);
+        let retirement = browser.take_retired_images();
+        assert_eq!(
+            retirement.len(),
+            1,
+            "Painted texture must remain alive for deferred atlas removal"
+        );
+        assert!(weak.upgrade().is_some());
+        drop(retirement);
+        assert!(weak.upgrade().is_none());
+    }
 
     #[test]
     fn browser_stream_audio_is_typed_and_rejects_incomplete_state() {
@@ -548,7 +762,7 @@ mod tests {
         let (sender, receiver) = async_channel::unbounded();
         let pending = Mutex::new(HashMap::new());
         let pixels = [1_u8, 2, 3, 255, 4, 5, 6, 128];
-        let mut input = b"{\"event\":\"ready\"}\n{\"event\":\"frame\",\"sequence\":1,\"generation\":7,\"width\":2,\"height\":1,\"stride\":8,\"byteLength\":8}\n".to_vec();
+        let mut input = b"{\"event\":\"ready\"}\n{\"event\":\"frame\",\"sequence\":1,\"generation\":7,\"target\":{\"popupId\":null,\"presentationSerial\":0,\"navigationSerial\":0,\"generation\":7},\"width\":2,\"height\":1,\"stride\":8,\"byteLength\":8}\n".to_vec();
         input.extend(pixels);
         input.extend(b"{\"id\":2,\"result\":true}\n");
         input.extend(b"{\"event\":\"error\",\"error\":{\"code\":\"UNAVAILABLE\",\"message\":\"WebKitGTK is required\"}}\n");
@@ -580,10 +794,10 @@ mod tests {
             (2, 1, 8, 7),
             (8192, 8192, 32768, 268435456),
         ] {
-            let mut frame: Frame = serde_json::from_value(json!({"sequence":1,"generation":1,"width":width,"height":height,"stride":stride,"byteLength":length})).unwrap();
+            let mut frame: Frame = serde_json::from_value(json!({"sequence":1,"generation":1,"target":{"popupId":null,"presentationSerial":0,"navigationSerial":0,"generation":1},"width":width,"height":height,"stride":stride,"byteLength":length})).unwrap();
             assert!(frame.read_pixels(&mut &[][..]).is_err());
         }
-        assert!(receive(&b"{\"event\":\"frame\",\"sequence\":1,\"generation\":1,\"width\":2,\"height\":1,\"stride\":8,\"byteLength\":8}\nabc"[..], &sender,&pending).is_err());
+        assert!(receive(&b"{\"event\":\"frame\",\"sequence\":1,\"generation\":1,\"target\":{\"popupId\":null,\"presentationSerial\":0,\"navigationSerial\":0,\"generation\":1},\"width\":2,\"height\":1,\"stride\":8,\"byteLength\":8}\nabc"[..], &sender,&pending).is_err());
     }
 
     #[test]
@@ -591,6 +805,12 @@ mod tests {
         let frame = Frame {
             sequence: 1,
             generation: 1,
+            target: crate::browser_popups::Target {
+                popup_id: None,
+                presentation_serial: 0,
+                navigation_serial: 0,
+                generation: 1,
+            },
             width: 4,
             height: 1,
             stride: 16,

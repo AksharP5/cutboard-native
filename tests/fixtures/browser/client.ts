@@ -8,7 +8,8 @@ export const project = resolve(import.meta.dir, "../../..");
 const python = Bun.env.CUTBOARD_BROWSER_PYTHON ?? Bun.which("python3") ?? "python3";
 export const available = process.platform === "linux" && Boolean(Bun.env.DISPLAY)
   && Bun.spawnSync([python, "-c", 'import gi,cairo;gi.require_version("Gtk","3.0");gi.require_version("WebKit2","4.1");from gi.repository import Gtk,WebKit2'], { stdout: "ignore", stderr: "ignore" }).exitCode === 0;
-const frameSchema = z.object({ event: z.literal("frame"), sequence: z.number().int().positive(), generation: z.number().int().nonnegative(), width: z.number().int().positive().max(16384), height: z.number().int().positive().max(16384), stride: z.number().int().positive(), byteLength: z.number().int().positive().max(64 * 1024 * 1024) });
+const targetSchema = z.object({ popupId: z.string().uuid().nullable(), presentationSerial: z.number().int().nonnegative(), navigationSerial: z.number().int().nonnegative(), generation: z.number().int().nonnegative() });
+const frameSchema = z.object({ event: z.literal("frame"), sequence: z.number().int().positive(), generation: z.number().int().nonnegative(), target: targetSchema.optional(), width: z.number().int().positive().max(16384), height: z.number().int().positive().max(16384), stride: z.number().int().positive(), byteLength: z.number().int().positive().max(64 * 1024 * 1024) });
 const envelopeSchema = z.object({ id: z.union([z.string(), z.number(), z.null()]).optional(), event: z.string().optional(), result: z.unknown().optional(), error: z.object({ code: z.string(), message: z.string() }).optional() }).passthrough();
 export type Frame = z.infer<typeof frameSchema> & { pixels: Buffer };
 

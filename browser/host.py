@@ -24,6 +24,8 @@ MAX_TERMINAL_DOWNLOADS = 64
 MAX_PENDING_DIALOGS = 8
 MAX_DIALOG_MESSAGE_BYTES = 16 * 1024
 MAX_DIALOG_TEXT_BYTES = 64 * 1024
+MAX_POPUPS = 8
+INPUT_METHODS = {"pointer", "key", "scroll", "ime", "focus"}
 
 
 def metadata_text(value, limit):
@@ -67,9 +69,10 @@ class ScriptDialogRequest:
     type: str
     message: str
     default_text: str | None
+    popup_id: str | None = None
 
     def record(self):
-        return {"id": self.id, "type": self.type, "message": self.message, "defaultText": self.default_text}
+        return {"id": self.id, "type": self.type, "message": self.message, "defaultText": self.default_text, "popupId": self.popup_id}
 
 
 def output(message, pixels=None, max_bytes=None):
@@ -176,6 +179,26 @@ class PendingLoad:
     committed: bool = False
 
 
+@dataclass
+class PopupView:
+    id: str
+    source_popup_id: str | None
+    view: object
+    ime: object
+    viewport: Viewport
+    zoom: float = 1.0
+    serial: int = 0
+    navigation_serial: int = 0
+    ready: bool = False
+    dirty: bool = True
+    buttons: int = 0
+
+    def record(self):
+        return {"id": self.id, "sourcePopupId": self.source_popup_id,
+                "title": metadata_text(self.view.get_title(), 1024), "uri": metadata_text(self.view.get_uri(), 4096),
+                "ready": self.ready, "navigationSerial": self.navigation_serial}
+
+
 def main():
     if not os.environ.get("DISPLAY"):
         output({"event": "error", "error": {"code": "UNAVAILABLE", "message": "The embedded browser helper requires XWayland or X11; the GPUI window can remain on Wayland"}})
@@ -218,9 +241,16 @@ def main():
                 self.preedit = None
                 self.surrounding = None
                 self.caret = None
+                self.available = False
                 self.enabled = True
-                self.connect("notify::input-purpose", lambda *_args: self.changed())
+                self.connect("notify::input-purpose", self.purpose_changed)
                 self.connect("notify::input-hints", lambda *_args: self.changed())
+
+            def purpose_changed(self, *_args):
+                self.available = False
+                self.surrounding = None
+                self.caret = None
+                self.changed()
 
             def do_get_preedit(self):
                 if self.preedit is None:
@@ -236,18 +266,15 @@ def main():
 
             def do_notify_focus_in(self):
                 self.focused = True
-                self.surrounding = None
-                self.caret = None
                 self.changed()
 
             def do_notify_focus_out(self):
                 self.focused = False
-                self.surrounding = None
-                self.caret = None
                 self.changed()
 
             def do_notify_surrounding(self, text, _length, cursor, selection):
                 self.surrounding = {"text": text, "cursor": cursor, "selection": selection}
+                self.available = True
                 self.changed()
 
             def do_notify_cursor_area(self, x, y, width, height):
@@ -258,12 +285,19 @@ def main():
                 self.preedit = None
                 self.changed()
 
-            def invalidate(self):
+            def deactivate(self):
                 self.focused = False
                 self.preedit = None
+                # WebKit suppresses unchanged surrounding/caret notifications
+                # across view focus changes. Keep its last observation hidden
+                # while unfocused, rather than discarding the native mirror.
+                self.changed()
+
+            def invalidate(self):
+                self.available = False
                 self.surrounding = None
                 self.caret = None
-                self.changed()
+                self.deactivate()
 
             def compose(self, params):
                 action = params.get("action")
@@ -284,7 +318,7 @@ def main():
                 elif action == "delete":
                     fields(params, {"action", "offset", "count"})
                     offset, count = integer(params, "offset"), integer(params, "count")
-                    if self.surrounding is None:
+                    if not self.available or self.surrounding is None:
                         raise RequestError("NOT_READY", "The focused input has not supplied surrounding text")
                     surrounding = self.surrounding
                     text = surrounding["text"]
@@ -361,6 +395,13 @@ def main():
                 self.live_downloads = {}
                 self.dialogs = {}
                 self.dismissed_dialogs = {}
+                self.popups = {}
+                self.popup_notice = None
+                self.selected_popup_id = None
+                self.presentation_serial = 0
+                self.popup_viewport = Viewport(640, 480, 1.0, 0)
+                self.popups_idle = None
+                self.popups_emitted = None
                 self.close_timeout = None
                 self.context = WebKit2.WebContext.new_ephemeral()
                 self.context.connect("download-started", self.download_started)
@@ -373,7 +414,7 @@ def main():
                 self.view.connect("notify::is-muted", self.audio_changed)
                 self.view.connect("notify::is-playing-audio", self.audio_changed)
                 self.view.connect("script-dialog", self.script_dialog)
-                self.ime = NativeContext(self.ime_changed)
+                self.ime = NativeContext(lambda: self.ime_changed(None))
                 self.view.set_input_method_context(self.ime)
                 # An OffscreenWindow does not set WebKit's IsInWindow activity bit,
                 # which prevents all media loads. The invisible popup supplies it.
@@ -387,13 +428,17 @@ def main():
                 self.window.set_focus_on_map(False)
                 self.window.input_shape_combine_region(cairo.Region())
                 self.window.connect("realize", self.realized)
-                self.window.add(self.view)
+                self.window.connect("set-focus", self.view_focused)
+                self.fixed = Gtk.Fixed()
+                self.window.add(self.fixed)
+                self.fixed.put(self.view, 0, 0)
                 self.view.connect_after("draw", self.draw)
                 self.view.connect("load-changed", self.load_changed)
                 self.view.connect("load-failed", self.load_failed)
                 self.view.connect("web-process-terminated", self.process_terminated)
                 self.view.connect("enter-fullscreen", self.enter_fullscreen)
                 self.view.connect("leave-fullscreen", self.leave_fullscreen)
+                self.view.connect("create", self.create_popup)
                 self.seat = Gdk.Display.get_default().get_default_seat()
                 self.pointer_device = self.seat.get_pointer()
                 self.keyboard_device = self.seat.get_keyboard()
@@ -417,13 +462,216 @@ def main():
                 output(payload)
 
             def audio_state(self):
-                return {"muted": self.view.get_is_muted(), "playingAudio": self.view.is_playing_audio()}
+                return {"muted": self.view.get_is_muted(), "playingAudio": any(view.is_playing_audio() for view in [self.view, *(item.view for item in self.popups.values())])}
 
             def audio_changed(self, *_args):
                 state = self.audio_state()
                 if not self.closed and state != self.audio_emitted:
                     self.audio_emitted = state
                     output({"event": "audio", "audio": state})
+
+            def popup(self, identity):
+                if not isinstance(identity, str) or identity not in self.popups:
+                    raise RequestError("NOT_FOUND", "No live popup has this id")
+                return self.popups[identity]
+
+            def popup_error(self, identity, code, message):
+                if not self.closed:
+                    message = metadata_text(message, 2048)
+                    self.popup_notice = {"popupId": identity, "code": code, "message": message}
+                    output({"event": "popup_error", "popupId": identity,
+                            "error": {"code": code, "message": message}})
+                    self.emit_popups()
+
+            def view_state(self, identity):
+                return self if identity is None else self.popup(identity)
+
+            def target(self, identity=None):
+                state = self.view_state(identity)
+                return {"popupId": identity, "presentationSerial": self.presentation_serial,
+                        "navigationSerial": self.load_serial if identity is None else state.navigation_serial,
+                        "generation": state.viewport.generation if state.viewport else 0}
+
+            def view_identity(self, identity):
+                state = self.view_state(identity)
+                return (identity, state.serial, self.load_serial if identity is None else state.navigation_serial)
+
+            def popup_state(self):
+                return {"popups": [item.record() for item in self.popups.values()],
+                        "selectedPopupId": self.selected_popup_id, "target": self.target(self.selected_popup_id),
+                        "lastNotice": self.popup_notice}
+
+            def emit_popups(self):
+                self.popups_idle = None
+                if self.closed:
+                    return False
+                state = self.popup_state()
+                if state != self.popups_emitted:
+                    self.popups_emitted = state
+                    output({"event": "popups", **state})
+                return False
+
+            def popup_metadata_changed(self, *_args):
+                if not self.closed and self.popups_idle is None:
+                    self.popups_idle = GLib.idle_add(self.emit_popups)
+
+            def view_focused(self, _window, view):
+                if self.closed or view is None:
+                    return
+                identity = None if view == self.view else next((item.id for item in self.popups.values() if item.view == view), False)
+                if identity is not False and identity != self.selected_popup_id:
+                    if identity is None or self.popups[identity].ready:
+                        self.select_popup(identity)
+
+            def select_popup(self, identity):
+                state = self.view_state(identity)
+                if identity is not None and not state.ready:
+                    raise RequestError("NOT_READY", "The popup is not presentable yet")
+                previous = self.view_state(self.selected_popup_id)
+                previous.buttons = Gdk.ModifierType(0)
+                previous.ime.deactivate()
+                self.presentation_serial += 1
+                self.selected_popup_id = identity
+                self.outstanding = None
+                state.dirty = True
+                if state.view.get_realized():
+                    state.view.get_window().raise_()
+                    self.window.set_focus(state.view)
+                    state.view.grab_focus()
+                    event = Gdk.Event.new(Gdk.EventType.FOCUS_CHANGE)
+                    event.window, event.send_event, event.in_ = state.view.get_window(), True, True
+                    state.view.event(event)
+                self.emit_popups()
+                self.ime_changed(identity)
+                self.capture()
+                return {"selectedPopupId": identity}
+
+            def create_popup(self, originating, _action):
+                if self.closed or len(self.popups) >= MAX_POPUPS:
+                    if not self.closed:
+                        self.popup_error(None, "POPUP_LIMIT", "At most 8 popups may be open")
+                    return None
+                identity = str(uuid.uuid4())
+                opener = next((item.id for item in self.popups.values() if item.view == originating), None)
+                view = WebKit2.WebView.new_with_related_view(originating)
+                view.set_is_muted(self.view.get_is_muted())
+                context = NativeContext(lambda: self.ime_changed(identity))
+                view.set_input_method_context(context)
+                item = PopupView(identity, opener, view, context, self.popup_viewport)
+                self.popups[identity] = item
+                view.connect("script-dialog", self.script_dialog, identity)
+                view.connect("create", self.create_popup)
+                view.connect("ready-to-show", self.popup_ready, identity)
+                view.connect("close", self.popup_closed, identity)
+                view.connect("load-changed", self.popup_loaded, identity)
+                view.connect("load-failed", self.popup_load_failed, identity)
+                view.connect("notify::title", self.popup_metadata_changed)
+                view.connect("notify::uri", self.popup_metadata_changed)
+                view.connect("notify::is-muted", self.audio_changed)
+                view.connect("notify::is-playing-audio", self.audio_changed)
+                view.connect("web-process-terminated", self.popup_terminated, identity)
+                view.connect("enter-fullscreen", self.popup_fullscreen)
+                view.connect("leave-fullscreen", lambda *_args: True)
+                for signal_name, kind in (("run-file-chooser", "file_chooser"), ("run-color-chooser", "color_chooser"),
+                                          ("show-option-menu", "option_menu"), ("context-menu", "context_menu"), ("print", "print")):
+                    view.connect(signal_name, self.popup_native_ui, identity, kind)
+                view.connect_after("draw", self.draw, identity)
+                self.emit_popups()
+                return view
+
+            def popup_ready(self, view, identity):
+                if self.closed or identity not in self.popups:
+                    return
+                self.fixed.put(view, 0, 0)
+                view.show()
+                self.apply_viewport(self.popup_viewport, self.popups[identity])
+                self.popups[identity].ready = True
+                self.select_popup(identity)
+
+            def popup_loaded(self, _view, event, identity):
+                item = self.popups.get(identity)
+                if item is None or self.closed:
+                    return
+                if event == WebKit2.LoadEvent.STARTED:
+                    item.navigation_serial += 1
+                    item.ime.invalidate()
+                    item.buttons = Gdk.ModifierType(0)
+                item.dirty = True
+                self.emit_popups()
+                self.capture()
+
+            def popup_load_failed(self, _view, _event, _uri, error, identity):
+                if identity in self.popups and not error.matches(WebKit2.network_error_quark(), WebKit2.NetworkError.CANCELLED):
+                    self.popup_error(identity, "POPUP_LOAD_FAILED", str(error))
+                return False
+
+            def popup_closed(self, view, identity):
+                item = self.popups.get(identity)
+                if item is None:
+                    return
+                if self.closed:
+                    del self.popups[identity]
+                    GLib.idle_add(lambda: (view.destroy(), False)[1])
+                    return
+                if self.selected_popup_id == identity:
+                    opener = self.popups.get(item.source_popup_id)
+                    self.select_popup(opener.id if opener and opener.ready else None)
+                del self.popups[identity]
+                self.emit_popups()
+                self.audio_changed()
+
+                def destroyed():
+                    for key, request in list(self.dialogs.items()):
+                        if request.popup_id == identity:
+                            del self.dialogs[key]
+                            self.settle_dialog(request)
+                    self.emit_dialogs()
+                    view.destroy()
+                    return False
+                GLib.idle_add(destroyed)
+
+            def popup_terminated(self, view, _reason, identity):
+                if not self.closed and identity in self.popups:
+                    self.popup_error(identity, "POPUP_PROCESS_TERMINATED", "The popup WebProcess terminated")
+                    self.popup_closed(view, identity)
+
+            def popup_fullscreen(self, view):
+                identity = next((item.id for item in self.popups.values() if item.view == view), None)
+                self.popup_error(identity, "POPUP_FULLSCREEN_UNSUPPORTED", "Popup fullscreen is not supported")
+                return True
+
+            def popup_native_ui(self, _view, *args):
+                identity, kind = args[-2:]
+                try:
+                    if kind == "file_chooser":
+                        args[0].cancel()
+                    elif kind == "color_chooser":
+                        args[0].finish()
+                    elif kind == "option_menu":
+                        args[0].close()
+                    self.popup_error(identity, "POPUP_" + kind.upper() + "_UNSUPPORTED", "Popup " + kind.replace("_", " ") + " is not supported")
+                except Exception as error:
+                    self.popup_error(identity, "POPUP_NATIVE_UI_FAILED", str(error))
+                return True
+
+            def input_state(self, params):
+                identity = params.get("popupId")
+                target = params.get("target")
+                if not isinstance(target, dict) or target.keys() != {"popupId", "presentationSerial", "navigationSerial", "generation"}:
+                    raise RequestError("INVALID_PARAMS", "target must be a complete browser presentation stamp")
+                for key in ("presentationSerial", "navigationSerial", "generation"):
+                    if isinstance(target[key], bool) or not isinstance(target[key], int) or target[key] < 0:
+                        raise RequestError("INVALID_PARAMS", "target counters must be nonnegative integers")
+                if target["presentationSerial"] != self.presentation_serial or target["popupId"] != identity:
+                    raise RequestError("STALE_VIEW", "The browser presentation changed before input delivery")
+                state = self.view_state(identity)
+                if target != self.target(identity):
+                    raise RequestError("STALE_VIEW", "The browser presentation changed before input delivery")
+                if identity != self.selected_popup_id:
+                    raise RequestError("POPUP_NOT_SELECTED", "Input requires the selected browser view")
+                if identity is None and not self.committed or identity is not None and not state.ready:
+                    raise RequestError("NOT_READY", "The browser view is not ready for input")
+                return state
 
             def emit_dialogs(self):
                 if not self.closed:
@@ -450,12 +698,12 @@ def main():
 
                 GLib.idle_add(dismissed, request.id)
 
-            def script_dialog(self, _view, dialog):
+            def script_dialog(self, _view, dialog, popup_id=None):
                 kind = {WebKit2.ScriptDialogType.ALERT: "alert", WebKit2.ScriptDialogType.CONFIRM: "confirm",
                         WebKit2.ScriptDialogType.PROMPT: "prompt", WebKit2.ScriptDialogType.BEFORE_UNLOAD_CONFIRM: "before_unload"}.get(dialog.get_dialog_type())
                 # ref() returns an owned boxed wrapper. Keeping it alive permits
                 # an asynchronous reply; returning True suppresses GTK's dialog.
-                request = ScriptDialogRequest(str(uuid.uuid4()), dialog.ref(), kind, "", None)
+                request = ScriptDialogRequest(str(uuid.uuid4()), dialog.ref(), kind, "", None, popup_id)
                 if self.closed:
                     self.dismiss_dialog(request)
                     return True
@@ -480,7 +728,10 @@ def main():
                     code = error.code if isinstance(error, RequestError) else "DIALOG_FAILED"
                     message = str(error) if isinstance(error, RequestError) else metadata_text(str(error), 2048)
                     try:
-                        self.error(code, message)
+                        if popup_id is None:
+                            self.error(code, message)
+                        else:
+                            self.popup_error(popup_id, code, message)
                     except OSError:
                         GLib.idle_add(self.close)
                 return True
@@ -739,7 +990,9 @@ return await new Promise(resolve => {
                     self.error(error.code if isinstance(error, RequestError) else "FULLSCREEN_FAILED", str(error), request_id)
                 self.complete()
 
-            def ime_changed(self):
+            def ime_changed(self, popup_id=None):
+                if popup_id != self.selected_popup_id:
+                    return
                 self.ime_dirty = True
                 if self.ime_subscribed and not self.processing and self.ime_idle is None and not self.closed:
                     self.ime_idle = GLib.idle_add(self.ime_metadata)
@@ -750,48 +1003,64 @@ return await new Promise(resolve => {
                     return False
                 self.ime_dirty = False
                 self.ime_serial += 1
-                context = self.ime
+                context = self.view_state(self.selected_popup_id).ime
                 focused = context.focused
-                output({"event": "ime", "generation": self.viewport.generation if self.viewport else 0,
+                purpose = context.get_input_purpose()
+                surrounding = context.surrounding if focused and context.available else None
+                target = self.target(self.selected_popup_id)
+                output({"event": "ime", "generation": target["generation"], "target": target,
                         "serial": self.ime_serial, "afterRequest": self.after_request, "focused": focused,
-                        "purpose": context.get_input_purpose().value_nick, "hints": int(context.get_input_hints()),
-                        "surrounding": context.surrounding if focused and context.surrounding is not None else {"text": "", "cursor": 0, "selection": 0},
+                        "purpose": purpose.value_nick, "hints": int(context.get_input_hints()),
+                        "surrounding": surrounding,
                         "caret": context.caret if focused else None, "preedit": context.preedit if focused else None})
                 return False
 
-            def apply_viewport(self, viewport):
-                scale = self.view.get_scale_factor()
+            def apply_viewport(self, viewport, state=None):
+                state = self if state is None else state
+                identity = None if state is self else state.id
+                scale = state.view.get_scale_factor()
                 zoom = viewport.dpr / scale
                 width, height = math.ceil(viewport.width * zoom), math.ceil(viewport.height * zoom)
                 # Account for GTK's integer allocation, including monitors with GDK scale 2.
                 if max(width * scale, height * scale) > MAX_DIMENSION or width * height * scale * scale * 4 > MAX_FRAME_BYTES:
                     raise RequestError("INVALID_PARAMS", "GTK allocation exceeds the frame limit")
-                self.viewport = viewport
-                self.ime.caret = None
-                self.ime_changed()
-                self.zoom = zoom
-                self.serial += 1
-                self.view.set_zoom_level(zoom)
-                self.view.set_size_request(width, height)
-                self.window.set_default_size(width, height)
-                self.window.resize(width, height)
+                state.viewport = viewport
+                self.ime_changed(identity)
+                state.zoom = zoom
+                state.serial += 1
+                state.view.set_zoom_level(zoom)
+                state.view.set_size_request(width, height)
+                sizes = [self.view.get_size_request(), *(item.view.get_size_request() for item in self.popups.values())]
+                allocation = (max(size[0] for size in sizes), max(size[1] for size in sizes))
+                self.window.set_default_size(*allocation)
+                self.window.resize(*allocation)
                 if not self.window.get_visible():
                     self.window.show_all()
-                self.dirty = True
-                self.view.queue_draw()
+                state.dirty = True
+                if identity == self.selected_popup_id:
+                    self.presentation_serial += 1
+                    self.outstanding = None
+                self.emit_popups()
+                state.view.queue_draw()
 
-            def draw(self, *_args):
-                self.dirty = True
+            def draw(self, _view, _context, popup_id=None):
+                if self.closed or popup_id is not None and popup_id not in self.popups:
+                    return False
+                self.view_state(popup_id).dirty = True
                 self.capture()
                 return False
 
             def capture(self):
-                if self.closed or not self.committed or not self.dirty or self.snapshot_pending or self.outstanding is not None:
+                if self.closed:
                     return
-                self.dirty = False
+                state = self.view_state(self.selected_popup_id)
+                ready = self.committed if state is self else state.ready
+                if self.closed or not ready or not state.viewport or not state.dirty or self.snapshot_pending or self.outstanding is not None:
+                    return
+                state.dirty = False
                 self.snapshot_pending = True
-                self.view.get_snapshot(WebKit2.SnapshotRegion.VISIBLE, WebKit2.SnapshotOptions.TRANSPARENT_BACKGROUND,
-                                       None, self.captured, (self.serial, self.viewport.generation))
+                state.view.get_snapshot(WebKit2.SnapshotRegion.VISIBLE, WebKit2.SnapshotOptions.TRANSPARENT_BACKGROUND,
+                                       None, self.captured, self.target(self.selected_popup_id))
 
             def captured(self, view, result, identity):
                 self.snapshot_pending = False
@@ -799,22 +1068,33 @@ return await new Promise(resolve => {
                     return
                 try:
                     surface = view.get_snapshot_finish(result)
-                    if identity != (self.serial, self.viewport.generation):
+                    if identity != self.target(self.selected_popup_id):
                         self.capture()
                         return
                     if surface.get_format() != cairo.FORMAT_ARGB32:
                         raise RequestError("FRAME_FORMAT", "WebKit returned a non-ARGB32 Cairo frame")
                     width, height, stride = surface.get_width(), surface.get_height(), surface.get_stride()
+                    state = self.view_state(identity["popupId"])
+                    scale = state.view.get_scale_factor()
+                    expected = (math.ceil(state.viewport.width * state.zoom) * scale, math.ceil(state.viewport.height * state.zoom) * scale)
+                    if (width, height) != expected:
+                        state.dirty = True
+                        state.view.queue_draw()
+                        return
                     byte_length = stride * height
                     if max(width, height) > MAX_DIMENSION or byte_length > MAX_FRAME_BYTES:
                         raise RequestError("FRAME_TOO_LARGE", "WebKit frame exceeds the configured limit")
                     pixels = surface.get_data()
                     self.sequence += 1
                     self.outstanding = self.sequence
-                    output({"event": "frame", "sequence": self.sequence, "generation": identity[1],
+                    output({"event": "frame", "sequence": self.sequence, "generation": identity["generation"], "target": identity,
                             "width": width, "height": height, "stride": stride, "byteLength": byte_length}, pixels)
                 except (GLib.Error, RequestError) as error:
-                    self.error(error.code if isinstance(error, RequestError) else "SNAPSHOT_FAILED", str(error))
+                    code = error.code if isinstance(error, RequestError) else "SNAPSHOT_FAILED"
+                    if identity["popupId"] is None:
+                        self.error(code, str(error))
+                    else:
+                        self.popup_error(identity["popupId"], code, str(error))
 
             def trace_load(self, event, matches_pending):
                 if not self.load_trace_remaining:
@@ -833,6 +1113,8 @@ return await new Promise(resolve => {
                 if event == WebKit2.LoadEvent.STARTED:
                     self.load_serial += 1
                     self.fullscreen_serial += 1
+                    self.ime.invalidate()
+                    self.emit_popups()
                 elif event == WebKit2.LoadEvent.COMMITTED:
                     self.committed = pending is None or matches_pending
                     if matches_pending:
@@ -870,16 +1152,16 @@ return await new Promise(resolve => {
                         flags |= flag
                 return flags
 
-            def position(self, event, params):
-                event.window = self.view.get_window()
+            def position(self, event, params, state):
+                event.window = state.view.get_window()
                 event.send_event = True
                 event.time = Gdk.CURRENT_TIME
-                event.x, event.y = number(params, "x") * self.zoom, number(params, "y") * self.zoom
+                event.x, event.y = number(params, "x") * state.zoom, number(params, "y") * state.zoom
                 event.x_root, event.y_root = event.x, event.y
-                event.state = self.modifiers(params) | self.buttons
+                event.state = self.modifiers(params) | state.buttons
                 event.set_device(self.pointer_device)
 
-            def pointer(self, params):
+            def pointer(self, params, state):
                 fields(params, {"phase", "x", "y", "button", "clickCount", "shift", "ctrl", "alt", "meta"})
                 phase = params.get("phase")
                 if phase not in ("down", "move", "up"):
@@ -896,18 +1178,18 @@ return await new Promise(resolve => {
                 if phase == "down" and count > 1:
                     kind = Gdk.EventType.DOUBLE_BUTTON_PRESS if count == 2 else Gdk.EventType.TRIPLE_BUTTON_PRESS
                 event = Gdk.Event.new(kind)
-                self.position(event, params)
+                self.position(event, params, state)
                 if phase != "move":
                     event.button = button
-                handled = self.view.event(event)
+                handled = state.view.event(event)
                 mask = {1: Gdk.ModifierType.BUTTON1_MASK, 2: Gdk.ModifierType.BUTTON2_MASK, 3: Gdk.ModifierType.BUTTON3_MASK}[button]
                 if phase == "down":
-                    self.buttons |= mask
+                    state.buttons |= mask
                 elif phase == "up":
-                    self.buttons &= ~mask
+                    state.buttons &= ~mask
                 return {"handled": bool(handled)}
 
-            def key(self, params):
+            def key(self, params, state):
                 fields(params, {"phase", "key", "text", "shift", "ctrl", "alt", "meta"})
                 phase, key = params.get("phase"), string(params, "key")
                 if phase not in ("down", "up"):
@@ -920,7 +1202,7 @@ return await new Promise(resolve => {
                     if flags & (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.MOD1_MASK | Gdk.ModifierType.META_MASK):
                         raise RequestError("INVALID_PARAMS", "A text commit cannot have ctrl, alt or meta modifiers")
                     if phase == "down":
-                        self.view.get_input_method_context().emit("committed", text)
+                        state.ime.emit("committed", text)
                     return {"handled": True}
                 aliases = {"Enter": "Return", "enter": "Return", "backspace": "BackSpace", "Backspace": "BackSpace",
                            "escape": "Escape", "delete": "Delete", "tab": "Tab", "space": "space", " ": "space",
@@ -940,7 +1222,7 @@ return await new Promise(resolve => {
                     else:
                         raise RequestError("INVALID_PARAMS", "Use key Unidentified for a separate text commit")
                 event = Gdk.Event.new(Gdk.EventType.KEY_PRESS if phase == "down" else Gdk.EventType.KEY_RELEASE)
-                event.window = self.view.get_window()
+                event.window = state.view.get_window()
                 event.send_event = True
                 event.time = Gdk.CURRENT_TIME
                 event.keyval, event.state, event.group = keyval, flags, 0
@@ -949,17 +1231,17 @@ return await new Promise(resolve => {
                 character = chr(Gdk.keyval_to_unicode(keyval)) if Gdk.keyval_to_unicode(keyval) else ""
                 event.string, event.length = character, len(character.encode())
                 event.set_device(self.keyboard_device)
-                return {"handled": bool(self.view.event(event))}
+                return {"handled": bool(state.view.event(event))}
 
-            def scroll(self, params):
+            def scroll(self, params, state):
                 fields(params, {"x", "y", "deltaX", "deltaY", "shift", "ctrl", "alt", "meta"})
                 delta_x, delta_y = number(params, "deltaX", 0), number(params, "deltaY", 0)
                 event = Gdk.Event.new(Gdk.EventType.SCROLL)
-                self.position(event, params)
+                self.position(event, params, state)
                 event.direction = Gdk.ScrollDirection.SMOOTH
                 # GDK smooth deltas use wheel steps, whereas the public API uses CSS pixels.
                 event.delta_x, event.delta_y = delta_x / 40, delta_y / 40
-                return {"handled": bool(self.view.event(event))}
+                return {"handled": bool(state.view.event(event))}
 
             def evaluated(self, view, result, request_id):
                 if self.closed:
@@ -977,7 +1259,7 @@ return await new Promise(resolve => {
             def input_completed(self, view, result, request):
                 if self.closed:
                     return
-                request_id, response = request
+                request_id, response, target = request
                 try:
                     view.send_message_to_page_finish(result)
                 except GLib.Error as error:
@@ -990,16 +1272,21 @@ return await new Promise(resolve => {
                 output({"id": request_id, "result": response})
                 self.complete()
 
-            def screenshot(self, request_id):
-                identity = (self.serial, self.viewport.generation)
+            def screenshot(self, request_id, popup_id=None):
+                state = self.view_state(popup_id)
+                identity = self.view_identity(popup_id)
 
                 def captured(view, result, _data):
                     if self.closed:
                         return
                     try:
                         surface = view.get_snapshot_finish(result)
-                        if identity != (self.serial, self.viewport.generation):
+                        if popup_id is not None and popup_id not in self.popups or identity != self.view_identity(popup_id):
                             raise RequestError("STALE_VIEW", "The browser viewport changed during the screenshot")
+                        scale = state.view.get_scale_factor()
+                        expected = (math.ceil(state.viewport.width * state.zoom) * scale, math.ceil(state.viewport.height * state.zoom) * scale)
+                        if (surface.get_width(), surface.get_height()) != expected:
+                            raise RequestError("STALE_VIEW", "The browser viewport has not finished resizing")
                         encoded = io.BytesIO()
                         surface.write_to_png(encoded)
                         data = base64.b64encode(encoded.getvalue()).decode("ascii")
@@ -1013,14 +1300,22 @@ return await new Promise(resolve => {
 
                 def capture_after_input():
                     if not self.closed:
-                        self.view.get_snapshot(WebKit2.SnapshotRegion.VISIBLE, WebKit2.SnapshotOptions.TRANSPARENT_BACKGROUND,
+                        state.view.get_snapshot(WebKit2.SnapshotRegion.VISIBLE, WebKit2.SnapshotOptions.TRANSPARENT_BACKGROUND,
                                                None, captured, None)
                     return False
 
                 GLib.idle_add(capture_after_input)
 
             def accept(self, request):
-                if isinstance(request, dict) and request.get("method") in ("frame_ack", "close", "dialog_list", "dialog_respond"):
+                if isinstance(request, dict) and request.get("method") in INPUT_METHODS and isinstance(request.get("params"), dict):
+                    params = request["params"]
+                    if "target" not in params:
+                        try:
+                            request = {**request, "params": {**params, "target": self.target(params.get("popupId"))}}
+                        except RequestError as error:
+                            self.error(error.code, str(error), request.get("id"))
+                            return
+                if isinstance(request, dict) and request.get("method") in ("frame_ack", "close", "dialog_list", "dialog_respond", "popup_list", "popup_select", "popup_close", "popup_resize"):
                     self.request(request, queued=False)
                     return
                 if len(self.requests) + int(self.processing) >= MAX_QUEUED_REQUESTS:
@@ -1048,7 +1343,7 @@ return await new Promise(resolve => {
                     self.after_request = self.processing_id
                     self.processing_id = None
                 if self.ime_dirty:
-                    self.ime_changed()
+                    self.ime_changed(self.selected_popup_id)
                 if self.requests and not self.pump_scheduled:
                     self.pump_scheduled = True
                     GLib.idle_add(self.pump)
@@ -1066,6 +1361,12 @@ return await new Promise(resolve => {
                         raise RequestError("INVALID_REQUEST", "method must be a string")
                     if not isinstance(params, dict):
                         raise RequestError("INVALID_PARAMS", "params must be an object")
+                    input_state = None
+                    input_target = None
+                    if method in INPUT_METHODS:
+                        input_state = self.input_state(params)
+                        input_target = params["target"]
+                        params = {key: value for key, value in params.items() if key not in ("popupId", "target")}
                     if method == "load":
                         fields(params, {"html", "width", "height", "dpr", "generation"})
                         markup, viewport = string(params, "html"), Viewport.parse(params)
@@ -1088,6 +1389,41 @@ return await new Promise(resolve => {
                         fields(params, {"width", "height", "dpr", "generation"})
                         self.apply_viewport(Viewport.parse(params))
                         result = {"generation": self.viewport.generation}
+                    elif method == "popup_list":
+                        fields(params, set())
+                        result = self.popup_state()
+                    elif method == "popup_select":
+                        fields(params, {"popupId"})
+                        if "popupId" not in params:
+                            raise RequestError("INVALID_PARAMS", "popupId is required and may be null")
+                        result = self.select_popup(params["popupId"])
+                    elif method == "popup_close":
+                        fields(params, {"popupId"})
+                        identity = string(params, "popupId")
+                        self.popup(identity).view.try_close()
+                        result = {"requested": True, "popupId": identity}
+                    elif method == "popup_resize":
+                        fields(params, {"width", "height", "dpr", "generation"})
+                        viewport = Viewport.parse(params)
+                        self.popup_viewport = viewport
+                        for item in self.popups.values():
+                            self.apply_viewport(viewport, item)
+                        result = {"generation": viewport.generation}
+                    elif method == "popup_inspect":
+                        fields(params, {"popupId"})
+                        item = self.popup(string(params, "popupId"))
+                        record = item.record()
+                        result = {"popupId": item.id, "title": record["title"], "uri": record["uri"], "ready": item.ready,
+                                  "navigationSerial": item.navigation_serial, "viewport": {"width": item.viewport.width,
+                                  "height": item.viewport.height, "dpr": item.viewport.dpr, "generation": item.viewport.generation}}
+                    elif method == "popup_screenshot":
+                        fields(params, {"popupId"})
+                        item = self.popup(string(params, "popupId"))
+                        if not item.ready:
+                            raise RequestError("NOT_READY", "The popup is not presentable yet")
+                        self.screenshot(request_id, item.id)
+                        deferred = True
+                        return
                     elif method == "evaluate":
                         fields(params, {"script"})
                         script = string(params, "script")
@@ -1122,7 +1458,9 @@ return await new Promise(resolve => {
                     elif method == "audio":
                         fields(params, {"muted"})
                         if "muted" in params:
-                            self.view.set_is_muted(boolean(params, "muted"))
+                            muted = boolean(params, "muted")
+                            for view in [self.view, *(item.view for item in self.popups.values())]:
+                                view.set_is_muted(muted)
                         result = self.audio_state()
                     elif method == "download_save":
                         result = self.save_download(params)
@@ -1138,9 +1476,10 @@ return await new Promise(resolve => {
                     elif method == "frame_ack":
                         fields(params, {"sequence"})
                         sequence = params.get("sequence")
-                        if isinstance(sequence, bool) or not isinstance(sequence, int) or sequence != self.outstanding:
-                            raise RequestError("INVALID_PARAMS", "sequence does not match the outstanding frame")
-                        self.outstanding = None
+                        if isinstance(sequence, bool) or not isinstance(sequence, int) or not 0 < sequence <= self.sequence:
+                            raise RequestError("INVALID_PARAMS", "sequence must identify an emitted frame")
+                        if sequence == self.outstanding:
+                            self.outstanding = None
                         result = {}
                         output({"id": request_id, "result": result})
                         self.capture()
@@ -1149,13 +1488,13 @@ return await new Promise(resolve => {
                         fields(params, {"focused"})
                         focused = boolean(params, "focused")
                         if not focused:
-                            self.buttons = Gdk.ModifierType(0)
-                        self.window.set_focus(self.view if focused else None)
+                            input_state.buttons = Gdk.ModifierType(0)
+                        self.window.set_focus(input_state.view if focused else None)
                         if focused:
-                            self.view.grab_focus()
+                            input_state.view.grab_focus()
                         event = Gdk.Event.new(Gdk.EventType.FOCUS_CHANGE)
-                        event.window, event.send_event, event.in_ = self.view.get_window(), True, focused
-                        self.view.event(event)
+                        event.window, event.send_event, event.in_ = input_state.view.get_window(), True, focused
+                        input_state.view.event(event)
                         result = {}
                     elif method == "ime_subscribe":
                         fields(params, {"enabled"})
@@ -1163,20 +1502,16 @@ return await new Promise(resolve => {
                             raise RequestError("INVALID_PARAMS", "enabled must be a boolean")
                         self.ime_subscribed = boolean(params, "enabled")
                         if self.ime_subscribed:
-                            self.ime_changed()
+                            self.ime_changed(self.selected_popup_id)
                         elif self.ime_idle is not None:
                             GLib.source_remove(self.ime_idle)
                             self.ime_idle = None
                         result = {}
                     elif method == "ime":
-                        self.ime_changed()
-                        if not self.committed:
-                            raise RequestError("NOT_READY", "The page has not committed yet")
-                        result = self.ime.compose(params)
+                        self.ime_changed(self.selected_popup_id)
+                        result = input_state.ime.compose(params)
                     elif method in ("pointer", "key", "scroll"):
-                        if not self.committed:
-                            raise RequestError("NOT_READY", "The page has not committed yet")
-                        result = getattr(self, method)(params)
+                        result = getattr(self, method)(params, input_state)
                     elif method == "close":
                         fields(params, set())
                         output({"id": request_id, "result": {}})
@@ -1188,7 +1523,7 @@ return await new Promise(resolve => {
                         # Preserve event order without executing JavaScript, which
                         # clears transient activation between pointer-down and click.
                         message = WebKit2.UserMessage.new("cutboard-native:input-barrier")
-                        self.view.send_message_to_page(message, None, self.input_completed, (request_id, result))
+                        input_state.view.send_message_to_page(message, None, self.input_completed, (request_id, result, input_target))
                         deferred = True
                         return
                     output({"id": request_id, "result": result})

@@ -118,6 +118,8 @@ After a browser failure, use **Restart browser** in the app, or call `embed_brow
 
 Focus an editable field before using `ime`. It supports `preedit` with `text` and a UTF16 `cursor`, `commit` with `text`, `cancel`, `unmark`, and `delete` with UTF16 `offset` and `count` relative to the cursor. Cancel removes the draft; unmark preserves it. Invalid surrogate boundaries and unsupported cursor-only preedit changes return errors. Native text composition uses GPUI's input handler and the same WebKit context.
 
+After navigation or an input-purpose change, surrounding-text reads wait for fresh information from WebKit. If field values are identical, WebKit can omit that update; cached-offset deletion returns `NOT_READY` until a real text or selection change. Direct commit/preedit still use the actual focused page selection. The app does not reuse the previous page's text. Complete surrounding-text support remains open.
+
 Use **Enter fullscreen** on a completed generated page, its own fullscreen control, or `embed_browser '{"id":"embed-id","operation":"fullscreen","input":{"enabled":true}}'`. Escape or **Exit fullscreen** restores the canvas and the window’s prior fullscreen state. Pass `enabled:false` to exit through CLI/MCP. Fullscreen uses the actual browser API and leaves drawing content and undo unchanged. Recheck `inspect` after the viewport changes before sending coordinates. On the measured WebKit runtime, exit page fullscreen before using a video’s own fullscreen control; a nested fullscreen request is rejected by WebKit.
 
 Browser audio starts muted. Choose **Enable browser audio** or **Mute browser audio** in the app menu, or use CLI/MCP:
@@ -128,7 +130,7 @@ cutboard-native --file diagram.excalidraw browser_audio '{"muted":false}'
 cutboard-native --file diagram.excalidraw browser_audio '{"muted":true}'
 ```
 
-The response contains `muted` and `playingAudio`. Playback can be active while output is muted. This control affects every embed in the attached native window. It changes no drawing content or history, and browser restart always restores mute. After a timeout or disconnect, query the current state before choosing another change.
+The response contains `muted` and `playingAudio`. Playback can be active while output is muted. This control affects every embed and retained browser page in the attached native window. New pages inherit the current mute setting. It changes no drawing content or history, and browser restart always restores mute. After a timeout or disconnect, query the current state before choosing another change.
 
 The browser host retains page dialogs for native controls and CLI/MCP responses:
 
@@ -137,11 +139,29 @@ cutboard-native --file diagram.excalidraw browser_dialog '{"action":"list"}'
 cutboard-native --file diagram.excalidraw browser_dialog '{"action":"respond","dialogId":"dialog-uuid","accept":true,"text":"My response"}'
 ```
 
-An accepted prompt requires `text`, including an empty string. Cancelled prompts omit it. Alerts require `accept:true` without text; confirmations omit text. For `before_unload`, `accept:true` means Leave and `false` means Stay. Responses target a live dialog UUID; the first valid response wins. After a timeout or disconnect, list current dialogs before deciding what to send. Responses never replay automatically or change drawing history. If an agent answers while you are editing a native prompt, the app keeps your changed text in memory for Copy or Discard.
+An accepted prompt requires `text`, including an empty string. Cancelled prompts omit it. Alerts require `accept:true` without text; confirmations omit text. For `before_unload`, `accept:true` means Leave and `false` means Stay. Each record identifies its owning page with `popupId`, or null for the canvas browser. Responses target a live dialog UUID; the first valid response wins. After a timeout or disconnect, list current dialogs before deciding what to send. Responses never replay automatically or change drawing history. If an agent answers while you are editing a native prompt, the app keeps your changed text in memory for Copy or Discard.
 
-Excalidraw's source iframe sandbox remains unchanged and excludes `allow-modals`, so ordinary canvas iframe calls to alert, confirm and prompt stay suppressed. The dialog bridge does not grant additional iframe permissions. Related browser popups remain separate acceptance work.
+Excalidraw's source iframe sandbox remains unchanged and excludes `allow-modals`, so ordinary canvas iframe calls to alert, confirm and prompt stay suppressed. Its existing permission for escaped popups lets related pages show dialogs without widening iframe permissions.
 
-Fullscreen video uses a helper-only WebKit workaround that keeps invisible videos decoding; the cost of many offscreen videos remains unmeasured. Exact IME candidate placement, arbitrary marked selections, physical desktop IME acceptance, browser popups, platform clipboard integration and acceptance against external providers remain open in [the parity ledger](docs/parity.md).
+Content can open related browser pages inside the app. Use **Canvas** to return to the drawing without closing them, **Pages** to switch, and **Close** to request closure. From the canvas, **Browser pages** in the menu reopens retained pages. The header shows the page's title and URI. CLI and MCP control the same pages:
+
+~~~sh
+cutboard-native --file diagram.excalidraw browser_popup '{"action":"list"}'
+cutboard-native --file diagram.excalidraw browser_popup '{"action":"select","popupId":"page-uuid"}'
+cutboard-native --file diagram.excalidraw embed_browser '{"popupId":"page-uuid","operation":"inspect"}'
+cutboard-native --file diagram.excalidraw embed_browser '{"popupId":"page-uuid","operation":"screenshot"}'
+cutboard-native --file diagram.excalidraw embed_browser '{"popupId":"page-uuid","operation":"ime","input":{"action":"commit","text":"日本語𝄞"}}'
+cutboard-native --file diagram.excalidraw browser_popup '{"action":"select","popupId":null}'
+cutboard-native --file diagram.excalidraw browser_popup '{"action":"close","popupId":"page-uuid"}'
+~~~
+
+Use exactly one of canvas `id` or browser `popupId` with `embed_browser`. Popup pointer, key, scroll and IME input require that exact page to be selected; canvas input requires returning to the canvas. Click an editable field before IME input. Explicit inspect/screenshot can read any retained page without selecting it. Coordinates use that target's CSS viewport; recheck after resizing or navigation. Queued input with an obsolete page, presentation or viewport is rejected.
+
+At most eight child pages are retained. Records include `sourcePopupId`, the originating browser page or null for the canvas; this is independent of JavaScript's opener/noopener policy. `ready` means presentable and does not promise completed network loading. Related pages retain their real opener, form POST and document state, including after their source iframe is deleted. Returning to the canvas keeps them alive. Closing can produce a `before_unload` dialog; Stay preserves the page. All browser pages disappear on helper restart or application exit, without changing the drawing or its undo history.
+
+The page list also returns `lastNotice`, either null or the latest `{popupId,code,message}` diagnostic. It can report failed navigation or unsupported page controls, including for an inactive or closed page. It is retained until another notice or browser restart, and does not describe the success of your latest command or the current loading status.
+
+Fullscreen video uses a helper-only WebKit workaround that keeps invisible videos decoding; the cost of many offscreen videos remains unmeasured. Related-page fullscreen, file/color pickers, option/context menus and printing report explicit unsupported notices. Exact IME candidate placement, arbitrary marked selections, physical desktop input, platform clipboard integration and acceptance against external providers remain open in [the parity ledger](docs/parity.md).
 
 ## Generate interactive pages
 

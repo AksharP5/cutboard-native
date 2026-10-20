@@ -5,6 +5,7 @@ mod browser_dialogs;
 mod browser_downloads;
 mod browser_fullscreen;
 mod browser_input;
+mod browser_popups;
 mod chart_panel;
 mod color_picker;
 mod cursor_hint;
@@ -247,6 +248,10 @@ struct Editor {
     browser_text: browser_input::State,
     browser_downloads: browser_downloads::State,
     browser_dialogs: browser_dialogs::State,
+    popup_bounds: Rc<Cell<Bounds<Pixels>>>,
+    popup_scale: Rc<Cell<f64>>,
+    popup_switcher: bool,
+    popup_buttons: std::collections::HashMap<MouseButton, browser_popups::Target>,
     browser_failed: bool,
     browser_fullscreen: Option<String>,
     browser_window_state: browser_fullscreen::WindowState,
@@ -281,11 +286,15 @@ impl Editor {
                 if editor
                     .update_in(cx, |editor, window, cx| {
                         match event {
-                            ipc::Event::BrowserRequest {request_id,host_token,method,params} => {
-                                if method == "restart" {
+                            ipc::Event::BrowserRequest {request_id,host_token,method,mut params} => {
+                                if method == "restart" && editor.browser.as_ref().is_some_and(|browser|browser.popups.selected().is_some()) {
+                                    editor.client.send("ui.browser_result",json!({"requestId":request_id,"hostToken":host_token,"error":{"code":"POPUP_NOT_SELECTED","message":"Return to Canvas before restarting its browser"}}));
+                                } else if method == "restart" {
                                     editor.restart_browser(Some((request_id,host_token)),window,cx);
-                                } else if editor.pending_browser_requests.len()>=32 {
-                                    editor.client.send("ui.browser_result",json!({"requestId":request_id,"hostToken":host_token,"error":{"code":"BUSY","message":"The native browser already has 32 requests waiting for its page"}}));
+                                } else if let Err(error) = editor.stamp_browser_request(&method,std::mem::take(&mut params)).map(|stamped| params=stamped) {
+                                    editor.client.send("ui.browser_result",json!({"requestId":request_id,"hostToken":host_token,"error":{"code":"STALE_VIEW","message":error.to_string()}}));
+                                } else if editor.pending_browser_requests.iter().filter(|request|embeds::reserved_control(&request.2)==embeds::reserved_control(&method)).count() >= if embeds::reserved_control(&method){4}else{32} {
+                                    editor.client.send("ui.browser_result",json!({"requestId":request_id,"hostToken":host_token,"error":{"code":"BUSY","message":"The native browser request queue is full"}}));
                                 } else {editor.pending_browser_requests.push_back((request_id,host_token,method,params));}
                             },
                             ipc::Event::State(state) => {
@@ -704,6 +713,10 @@ impl Editor {
             browser_text: Default::default(),
             browser_downloads: Default::default(),
             browser_dialogs: Default::default(),
+            popup_bounds: Default::default(),
+            popup_scale: Default::default(),
+            popup_switcher: false,
+            popup_buttons: Default::default(),
             browser_failed: false,
             browser_fullscreen: None,
             browser_window_state: Default::default(),
@@ -785,6 +798,7 @@ impl Editor {
                         let id = browser.client.send("dialog_list", json!({}))?;
                         self.browser_dialogs
                             .track(id, browser_dialogs::Request::List);
+                        browser.client.send("popup_list", json!({}))?;
                         browser.request_audio(None)
                     })
             }
@@ -799,6 +813,21 @@ impl Editor {
             embeds::Event::Download(download) => self.receive_download(download),
             embeds::Event::Dialogs(dialogs) => {
                 self.browser_dialogs.replace(dialogs);
+                Ok(())
+            }
+            embeds::Event::Popups(update) => {
+                let selected = update.selected_popup_id.clone();
+                if browser.popups.target.as_ref() != Some(&update.target) {
+                    self.popup_buttons.clear();
+                }
+                let result = browser.receive_popups(update);
+                if selected.is_some() && self.dialog.is_none() {
+                    self.focus.focus(window, cx);
+                }
+                result
+            }
+            embeds::Event::PopupError(error) => {
+                self.error = Some(format!("Browser page: {error}"));
                 Ok(())
             }
             embeds::Event::Audio(audio) => {
@@ -856,9 +885,20 @@ impl Editor {
                     });
                     Ok(())
                 } else {
-                    result
-                        .map(|_| ())
-                        .map_err(|error| anyhow::anyhow!("{error}"))
+                    // Native events captured for a retired presentation are cancelled, never replayed.
+                    match result {
+                        Err(error)
+                            if matches!(
+                                error["code"].as_str(),
+                                Some("STALE_VIEW" | "POPUP_NOT_SELECTED")
+                            ) =>
+                        {
+                            Ok(())
+                        }
+                        result => result
+                            .map(|_| ())
+                            .map_err(|error| anyhow::anyhow!("{error}")),
+                    }
                 }
             }
             embeds::Event::Error(error) => Err(anyhow::anyhow!(error)),
@@ -955,13 +995,16 @@ impl Editor {
                 }
             }
         }
-        self.browser_text
-            .sync(self.browser.as_ref().and_then(|browser| {
-                browser
-                    .active_id
-                    .as_ref()
-                    .map(|id| (browser.generation, id.clone(), browser.ime_boundary))
-            }));
+        let identity = self.browser.as_ref().and_then(|browser| {
+            let target = browser.popups.target.as_ref()?;
+            let id = target.popup_id.as_ref().or(browser.active_id.as_ref())?;
+            Some((target.generation, id.clone(), browser.ime_boundary))
+        });
+        let target = self
+            .browser
+            .as_ref()
+            .and_then(|browser| browser.popups.target.clone());
+        self.browser_text.sync(identity, target);
         let page_ready = self
             .browser
             .as_ref()
@@ -983,7 +1026,12 @@ impl Editor {
                         | "audio"
                         | "dialog_list"
                         | "dialog_respond"
+                        | "popup_list"
+                        | "popup_select"
+                        | "popup_close"
                 ) && self.browser.as_ref().is_some_and(|browser| browser.ready)
+                || params["popupId"].is_string()
+                    && self.browser.as_ref().is_some_and(|browser| browser.ready)
             {
                 self.browser_request(request_id, host_token, method, params);
             } else {
@@ -1028,9 +1076,15 @@ impl Editor {
     fn send_browser(&mut self, method: &str, params: Value) {
         if let Some(browser) = &self.browser
             && browser.loaded()
-            && let Err(error) = browser.client.send(method, params)
         {
-            self.error = Some(format!("Embedded browser input failed: {error:#}"));
+            let result = if matches!(method, "pointer" | "key" | "scroll" | "ime" | "focus") {
+                browser.popups.input(params, None)
+            } else {
+                Ok(params)
+            };
+            if let Err(error) = result.and_then(|params| browser.client.send(method, params)) {
+                self.error = Some(format!("Embedded browser input failed: {error:#}"));
+            }
         }
     }
 
@@ -1040,10 +1094,14 @@ impl Editor {
             && self.focus.is_focused(window)
             && self.browser.as_ref().is_some_and(|browser| {
                 browser.loaded()
-                    && browser.active_id.as_deref().is_some_and(|id| {
-                        self.snapshot
-                            .as_ref()
-                            .is_some_and(|state| state.ui["activeEmbedId"] == id)
+                    && (if browser.popups.selected().is_some() {
+                        self.popup_presented() && self.popup_input_ready()
+                    } else {
+                        browser.active_id.as_deref().is_some_and(|id| {
+                            self.snapshot
+                                .as_ref()
+                                .is_some_and(|state| state.ui["activeEmbedId"] == id)
+                        })
                     })
             })
     }
@@ -1052,14 +1110,14 @@ impl Editor {
         self.browser_epoch = self.browser_epoch.wrapping_add(1);
         self.browser_fullscreen = None;
         self.browser_fullscreen_request = None;
-        self.browser_text.sync(None);
+        self.browser_text.sync(None, None);
         self.browser_downloads.clear();
         self.browser_dialogs.clear();
+        self.popup_switcher = false;
+        self.popup_buttons.clear();
         if let Some(mut browser) = self.browser.take() {
-            self.browser_retired.append(&mut browser.retired);
-            if let Some(image) = browser.image.take() {
-                self.browser_retired.push(image);
-            }
+            self.browser_retired
+                .append(&mut browser.take_retired_images());
         }
         self.browser_wheels.clear();
         for (_, (request_id, host_token)) in self.browser_requests.drain() {
@@ -1165,12 +1223,15 @@ impl Editor {
                     | "audio"
                     | "dialog_list"
                     | "dialog_respond"
+                    | "popup_list"
+                    | "popup_select"
+                    | "popup_close"
             );
             let browser = self
                 .browser
                 .as_ref()
                 .filter(|browser| {
-                    if global {
+                    if global || params["popupId"].is_string() {
                         browser.ready
                     } else {
                         browser.loaded()
@@ -1185,6 +1246,35 @@ impl Editor {
                 })?;
             if global {
                 return browser.client.send(&method, params);
+            }
+            if matches!(method.as_str(), "popup_inspect" | "popup_screenshot") {
+                let id = params["popupId"]
+                    .as_str()
+                    .ok_or_else(|| anyhow::anyhow!("Browser page read has no target"))?;
+                anyhow::ensure!(
+                    browser.popups.records.iter().any(|popup| popup.id == id),
+                    "The browser page no longer exists"
+                );
+                return browser.client.send(&method, params);
+            }
+            if matches!(method.as_str(), "pointer" | "key" | "scroll" | "ime") {
+                let stamp: browser_popups::Target =
+                    serde_json::from_value(params["target"].clone())?;
+                anyhow::ensure!(
+                    browser.popups.target.as_ref() == Some(&stamp),
+                    "The browser presentation changed before input was dispatched"
+                );
+                if params["popupId"].is_string() {
+                    anyhow::ensure!(
+                        stamp.popup_id.as_deref() == params["popupId"].as_str(),
+                        "The selected browser page changed"
+                    );
+                    return browser.client.send(&method, params);
+                }
+                anyhow::ensure!(
+                    stamp.popup_id.is_none(),
+                    "Return to Canvas before using the embedded drawing page"
+                );
             }
             let target = params["id"]
                 .as_str()
@@ -1211,6 +1301,10 @@ impl Editor {
                 anyhow::bail!("The active embed changed before browser input was dispatched");
             }
             if method == "fullscreen" {
+                anyhow::ensure!(
+                    browser.popups.selected().is_none(),
+                    "Return to Canvas before changing its fullscreen state"
+                );
                 return browser.client.send(&method, params);
             }
             params
@@ -1742,7 +1836,18 @@ impl Editor {
             {
                 return;
             }
-            self.send_browser("key", json!({"phase":"down","key":stroke.key_char.as_deref().unwrap_or(&stroke.key),"shift":stroke.modifiers.shift,"ctrl":stroke.modifiers.control,"alt":stroke.modifiers.alt,"meta":stroke.modifiers.platform}));
+            self.send_presented_input("key", json!({"phase":"down","key":stroke.key_char.as_deref().unwrap_or(&stroke.key),"shift":stroke.modifiers.shift,"ctrl":stroke.modifiers.control,"alt":stroke.modifiers.alt,"meta":stroke.modifiers.platform}));
+            cx.stop_propagation();
+            return;
+        }
+        if self.popup_presented() && self.dialog.is_none() {
+            if event.keystroke.key == "tab" {
+                if event.keystroke.modifiers.shift {
+                    window.focus_prev(cx);
+                } else {
+                    window.focus_next(cx);
+                }
+            }
             cx.stop_propagation();
             return;
         }
@@ -2622,6 +2727,9 @@ impl Render for Editor {
             )
             .on_drop(
                 cx.listener(|editor, paths: &gpui::ExternalPaths, window, cx| {
+                    if editor.popup_presented() {
+                        return;
+                    }
                     let position = editor.world(window.mouse_position());
                     editor.drop_files(paths.paths(), position, cx);
                 }),
@@ -2958,6 +3066,22 @@ impl Render for Editor {
                         })),
                 );
             }
+            if self
+                .browser
+                .as_ref()
+                .is_some_and(|browser| !browser.popups.records.is_empty())
+            {
+                menu = menu.child(
+                    self.button("browser-pages", "Browser pages", false)
+                        .debug_selector(|| "browser-pages".into())
+                        .block_mouse_except_scroll()
+                        .on_click(cx.listener(|editor, _, _, cx| {
+                            editor.menu = false;
+                            editor.popup_switcher = true;
+                            cx.notify();
+                        })),
+                );
+            }
             menu = menu.child(
                 self.button(
                     "language",
@@ -3216,15 +3340,20 @@ impl Render for Editor {
             );
         }
         root = root.child(self.auxiliary_panels(window, cx));
-        if self.browser_downloads.open {
-            root = root.child(self.downloads_panel(cx));
-        }
         root = root.child(tool_overflow);
         if self.interface("shortcutsOpen") && self.dialog.is_none() {
             self.dialog = Some(Dialog::Help);
         }
         if !self.interface("shortcutsOpen") && matches!(self.dialog, Some(Dialog::Help)) {
             self.dialog = None;
+        }
+        if self.popup_presented() {
+            root = root.child(self.popup_overlay(window, cx));
+        } else if self.popup_switcher {
+            root = root.child(self.popup_list_panel(cx));
+        }
+        if self.browser_downloads.open {
+            root = root.child(self.downloads_panel(cx));
         }
         if let Some(dialog) = &self.dialog
             && !matches!(dialog, Dialog::RecoveredText { .. } | Dialog::Browser(_))

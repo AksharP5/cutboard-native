@@ -10,13 +10,14 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { z } from "zod";
 import { EngineClient, projectRoot } from "../agent/client";
-import { browserDialogInputSchemas, browserDownloadInputSchemas, browserOperationSchema, commandSchemas } from "../engine/protocol";
+import { browserDialogInputSchemas, browserDownloadInputSchemas, browserOperationSchema, browserPopupInputSchemas, commandSchemas } from "../engine/protocol";
 import { serializeDocument } from "../engine/files";
 import { createNativeCanvas, newElement, newEmbeddableElement, newIframeElement } from "../engine/upstream";
 
 const browserRequest = z.object({ event: z.literal("browser-request"), requestId: z.uuid(), hostToken: z.uuid(),
   method: z.union([browserOperationSchema, z.literal("audio"), z.templateLiteral(["download_", z.object(browserDownloadInputSchemas).keyof()]),
-    z.templateLiteral(["dialog_", z.object(browserDialogInputSchemas).keyof()])]), params: z.record(z.string(), z.unknown()) });
+    z.templateLiteral(["dialog_", z.object(browserDialogInputSchemas).keyof()]), z.templateLiteral(["popup_", z.object(browserPopupInputSchemas).keyof()]),
+    z.literal("popup_inspect"), z.literal("popup_screenshot")]), params: z.record(z.string(), z.unknown()) });
 const stateSchema = z.object({ revision: z.number(), document: z.unknown(), dirty: z.boolean(), canUndo: z.boolean(), canRedo: z.boolean(),
   ui: z.object({ activeEmbedId: z.string().nullable(), selectedIds: z.array(z.string()) }) });
 
@@ -624,6 +625,136 @@ describe("agent requests to an attached native browser host", () => {
     await expect(respond(old, { responded: true, dialogId: record.id })).rejects.toMatchObject({ code: "BROWSER_HOST_MISMATCH" });
     await respond(query, { dialogs: [] });
     await expect(querying).resolves.toEqual({ dialogs: [] });
+    expect(await state()).toEqual(before);
+  });
+
+  test("CLI and MCP discover, present, read and close explicit popups after their canvas iframe is deleted", async () => {
+    const before = await state();
+    expect(z.object({ elements: z.array(z.object({ isDeleted: z.boolean() })) }).parse(before.document).elements.every(element => element.isDeleted)).toBe(true);
+    const popupId = randomUUID(), record = { id: popupId, sourcePopupId: null, title: "Related fixture",
+      uri: "https://local.fixture/posted", ready: true, navigationSerial: 2 };
+    const lastNotice = { popupId: randomUUID(), code: "POPUP_LOAD_FAILED", message: "A previously closed fixture page failed to load" };
+    const tools = await mcp.listTools(), tool = tools.tools.find(tool => tool.name === "browser_popup");
+    expect(tool?.inputSchema.type).toBe("object");
+    expect(tool?.inputSchema.additionalProperties).toBe(false);
+    expect(tool?.inputSchema.properties).toHaveProperty("popupId");
+    expect(tool?.description).toContain("without closing it");
+    expect(tool?.description).toContain("not current navigation status");
+    const browser = tools.tools.find(tool => tool.name === "embed_browser");
+    expect(browser?.inputSchema.type).toBe("object");
+    expect(browser?.inputSchema.properties).toHaveProperty("popupId");
+    for (const params of [{ action: "list", popupId }, { action: "select" }, { action: "close", popupId: null }, { action: "close", popupId, force: true }]) {
+      await expect(engine.call("browser_popup", params)).rejects.toMatchObject({ code: "INVALID_PARAMS" });
+    }
+    for (const params of [
+      { operation: "inspect" }, { id: "ready", popupId, operation: "inspect" },
+      { popupId, operation: "fullscreen", input: { enabled: true } }, { popupId, operation: "restart" },
+    ]) await expect(engine.call("embed_browser", params)).rejects.toMatchObject({ code: "INVALID_PARAMS" });
+    const invalid = await mcp.callTool({ name: "embed_browser", arguments: { popupId, operation: "restart" } });
+    expect(invalid.isError).toBe(true); expect(JSON.stringify(invalid.content)).toContain("INVALID_PARAMS");
+    await expect(engine.call("browser_popup", { action: "select", popupId, expectedRevision: before.revision - 1 })).rejects.toMatchObject({ code: "REVISION_CONFLICT" });
+    await expect(engine.call("embed_browser", { popupId, operation: "inspect", expectedRevision: before.revision - 1 })).rejects.toMatchObject({ code: "REVISION_CONFLICT" });
+
+    const listing = cli({ action: "list" }, "browser_popup");
+    const list = await host.request();
+    expect(list).toMatchObject({ method: "popup_list", params: {} });
+    expect(list.params).toEqual({});
+    expect(await bounded(state())).toEqual(before);
+    const listingResult = { popups: [record], selectedPopupId: null, lastNotice };
+    await respond(list, listingResult);
+    const listed = await listing;
+    expect(listed).toMatchObject({ code: 0, stderr: "" });
+    expect(JSON.parse(listed.stdout)).toEqual(listingResult);
+    const readingNotice = mcp.callTool({ name: "browser_popup", arguments: { action: "list" } });
+    const noticeRequest = await host.request();
+    expect(noticeRequest).toMatchObject({ method: "popup_list", params: {} });
+    await respond(noticeRequest, listingResult);
+    const noticeReply = await readingNotice;
+    expect(noticeReply.isError).not.toBe(true);
+    expect(noticeReply.structuredContent).toEqual(listingResult);
+
+    const selecting = mcp.callTool({ name: "browser_popup", arguments: { action: "select", popupId, expectedRevision: before.revision } });
+    const select = await host.request();
+    expect(select).toMatchObject({ method: "popup_select", params: { popupId } });
+    expect(select.params).toEqual({ popupId });
+    await respond(select, { selectedPopupId: popupId });
+    expect((await selecting).structuredContent).toEqual({ selectedPopupId: popupId });
+
+    const clicking = cli({ popupId, operation: "pointer", input: { phase: "down", x: 20.5, y: 30, button: "left" } });
+    const click = await host.request();
+    expect(click).toMatchObject({ method: "pointer", params: { popupId, phase: "down", x: 20.5, y: 30, button: "left" } });
+    expect(click.params).not.toHaveProperty("id");
+    await respond(click, { handled: true });
+    expect(await clicking).toMatchObject({ code: 0, stderr: "" });
+    for (const input of [{ action: "preedit", text: "日本😀", cursor: 4 }, { action: "commit", text: "日本語😀" }]) {
+      const composing = mcp.callTool({ name: "embed_browser", arguments: { popupId, operation: "ime", input } });
+      const composition = await host.request();
+      expect(composition).toMatchObject({ method: "ime", params: { popupId, ...input } });
+      await respond(composition, { handled: true });
+      expect((await composing).isError).not.toBe(true);
+    }
+    const typing = engine.call("embed_browser", { popupId, operation: "key", input: { phase: "down", key: "Enter" } });
+    const key = await host.request();
+    const closing = cli({ action: "close", popupId }, "browser_popup");
+    const close = await host.request();
+    expect(close).toMatchObject({ method: "popup_close", params: { popupId } });
+    expect(await bounded(state())).toEqual(before);
+    await respond(close, { requested: true, popupId });
+    const closed = await bounded(closing);
+    expect(closed).toMatchObject({ code: 0, stderr: "" });
+    expect(JSON.parse(closed.stdout)).toEqual({ requested: true, popupId });
+    await respond(key, { handled: true });
+    await typing;
+
+    const returning = cli({ action: "select", popupId: null }, "browser_popup");
+    const canvas = await host.request();
+    expect(canvas).toMatchObject({ method: "popup_select", params: { popupId: null } });
+    await respond(canvas, { selectedPopupId: null });
+    expect(JSON.parse((await returning).stdout)).toEqual({ selectedPopupId: null });
+    const inspecting = mcp.callTool({ name: "embed_browser", arguments: { popupId, operation: "inspect" } });
+    const inspect = await host.request();
+    expect(inspect).toMatchObject({ method: "popup_inspect", params: { popupId } });
+    await respond(inspect, { popupId, title: record.title, uri: record.uri, ready: true, viewport: { width: 600, height: 400, dpr: 1 } });
+    expect((await inspecting).structuredContent).toMatchObject({ popupId, title: record.title });
+    const capturing = mcp.callTool({ name: "embed_browser", arguments: { popupId, operation: "screenshot" } });
+    const capture = await host.request();
+    expect(capture).toMatchObject({ method: "popup_screenshot", params: { popupId } });
+    await respond(capture, screenshot);
+    const captured = await capturing;
+    expect(captured.isError).not.toBe(true);
+    const png = z.object({ type: z.literal("image"), data: z.string(), mimeType: z.literal("image/png") }).parse(
+      z.array(z.unknown()).parse(captured.content).find(item => typeof item === "object" && item !== null && "type" in item && item.type === "image"));
+    expect(Buffer.from(png.data, "base64")).toEqual(Buffer.from(image, "base64"));
+    expect(captured.structuredContent).not.toHaveProperty("data");
+    expect(await state()).toEqual(before);
+  }, 15_000);
+
+  test("popup target errors survive transport and a lost close acknowledgement is never replayed", async () => {
+    const before = await state(), popupId = randomUUID();
+    for (const code of ["STALE_VIEW", "POPUP_NOT_SELECTED"]) {
+      const typing = mcp.callTool({ name: "embed_browser", arguments: { popupId, operation: "key", input: { phase: "down", key: "a" } } });
+      const request = await host.request();
+      await completion.call("ui.browser_result", { requestId: request.requestId, hostToken: request.hostToken, error: { code, message: "The captured popup target is no longer eligible" } });
+      const rejected = await typing;
+      expect(rejected.isError).toBe(true); expect(JSON.stringify(rejected.content)).toContain(code);
+    }
+    const expired = engine.call("browser_popup", { action: "close", popupId }).catch(error => error);
+    const gone = await host.request();
+    await completion.call("ui.browser_result", { requestId: gone.requestId, hostToken: gone.hostToken, error: { code: "NOT_FOUND", message: "This popup has already closed" } });
+    expect(await expired).toMatchObject({ code: "NOT_FOUND" });
+    const closing = engine.call("browser_popup", { action: "close", popupId }).catch(error => error);
+    const old = await host.request();
+    host.socket.destroy();
+    expect(await bounded(closing)).toMatchObject({ code: "BROWSER_DISCONNECTED", message: expect.stringContaining("outcome is unknown") });
+    await expect(engine.call("browser_popup", { action: "list" })).rejects.toMatchObject({ code: "BROWSER_UNAVAILABLE" });
+    host = await reverseHost(socket); hostSockets.push(host.socket);
+    const listing = engine.call("browser_popup", { action: "list" });
+    const list = await host.request();
+    expect(list).toMatchObject({ method: "popup_list", params: {} });
+    expect(list.requestId).not.toBe(old.requestId);
+    await expect(respond(old, { requested: true, popupId })).rejects.toMatchObject({ code: "BROWSER_HOST_MISMATCH" });
+    await respond(list, { popups: [], selectedPopupId: null, lastNotice: null });
+    await expect(listing).resolves.toEqual({ popups: [], selectedPopupId: null, lastNotice: null });
     expect(await state()).toEqual(before);
   });
 });

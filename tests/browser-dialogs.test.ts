@@ -6,7 +6,7 @@ import { available, withBrowser } from "./fixtures/browser/client";
 
 type Browser = Parameters<Parameters<typeof withBrowser>[0]>[0];
 const dialogSchema = z.object({ id: z.uuid(), type: z.enum(["alert", "confirm", "prompt", "before_unload"]),
-  message: z.string(), defaultText: z.string().nullable() }).strict();
+  message: z.string(), defaultText: z.string().nullable(), popupId: z.uuid().nullable() }).strict();
 const listSchema = z.object({ dialogs: z.array(dialogSchema).max(8) }).strict();
 const eventSchema = z.object({ event: z.literal("dialogs"), dialogs: z.array(dialogSchema).max(8) }).strict();
 

@@ -624,6 +624,11 @@ impl Client {
                                     | "audio"
                                     | "dialog_list"
                                     | "dialog_respond"
+                                    | "popup_list"
+                                    | "popup_select"
+                                    | "popup_close"
+                                    | "popup_inspect"
+                                    | "popup_screenshot"
                             ) || !value["params"].is_object()
                             {
                                 bail!("Invalid browser host request");

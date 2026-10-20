@@ -6,7 +6,7 @@ const metadataSchema = z.object({
   event: z.literal("ime"), generation: z.number().int().nonnegative(), serial: z.number().int().positive(),
   afterRequest: z.union([z.string(), z.number().int(), z.null()]),
   focused: z.boolean(), purpose: z.string(), hints: z.number().int(),
-  surrounding: z.object({ text: z.string(), cursor: z.number().int().nonnegative(), selection: z.number().int().nonnegative() }),
+  surrounding: z.object({ text: z.string(), cursor: z.number().int().nonnegative(), selection: z.number().int().nonnegative() }).nullable(),
   caret: z.object({ x: z.number(), y: z.number(), width: z.number(), height: z.number() }).nullable(),
   preedit: z.object({ text: z.string(), cursor: z.number().int().nonnegative() }).nullable(),
 });
@@ -56,30 +56,30 @@ test.skipIf(!available)("opaque inputs use native composition, selection replace
   await host.call("focus", { focused: true });
   await expect(host.call("ime", { action: "preedit", text: "日", cursor: 1 })).rejects.toMatchObject({ code: "NOT_FOCUSED" });
   await expect(host.call("ime_subscribe", {})).rejects.toMatchObject({ code: "INVALID_PARAMS" });
-  expect(host.events).toEqual([]);
+  expect(host.events.filter(event => event.event === "ime")).toEqual([]);
   await host.call("ime_subscribe", { enabled: true });
   await waitMetadata(value => !value.focused);
   await click(160, 65);
-  await waitMetadata(value => value.focused && value.surrounding.text === "A😀B");
+  await waitMetadata(value => value.focused && value.surrounding?.text === "A😀B");
   await key("End"); await key("ArrowLeft"); await key("ArrowLeft", { shift: true });
   await waitDOM(value => value.target === "entry" && value.start === 1 && value.end === 3 && value.direction === "backward");
-  expect((await waitMetadata(value => value.surrounding.cursor === 1 && value.surrounding.selection === 5)).surrounding.text).toBe("A😀B");
+  expect((await waitMetadata(value => value.surrounding?.cursor === 1 && value.surrounding?.selection === 5)).surrounding?.text).toBe("A😀B");
   await expect(host.call("ime", { action: "preedit", text: "日本😀", cursor: 3 })).rejects.toMatchObject({ code: "INVALID_PARAMS" });
   await expect(host.call("ime", { action: "commit", text: "\ud800" })).rejects.toMatchObject({ code: "INVALID_PARAMS" });
   const preceding = metadata().afterRequest;
   let acknowledged = false;
   const composing = host.call("ime", { action: "preedit", text: "日本😀", cursor: 4 }).then(() => { acknowledged = true; });
-  const composed = await waitMetadata(value => value.preedit?.text === "日本😀" && value.surrounding.text === "AB");
+  const composed = await waitMetadata(value => value.preedit?.text === "日本😀" && value.surrounding?.text === "AB");
   expect(acknowledged).toBe(true);
   expect(typeof composed.afterRequest).toBe("number");
   expect(Number(composed.afterRequest)).toBeGreaterThan(Number(preceding));
-  const firstComposition = host.events.map(event => metadataSchema.parse(event)).find(value => value.preedit?.text === "日本😀");
-  expect(firstComposition?.surrounding.text).toBe("AB");
+  const firstComposition = host.events.filter(event => event.event === "ime").map(event => metadataSchema.parse(event)).find(value => value.preedit?.text === "日本😀");
+  expect(firstComposition?.surrounding?.text).toBe("AB");
   await composing;
   await waitDOM(value => value.value === "A日本😀B");
-  expect((await waitMetadata(value => value.preedit?.text === "日本😀" && value.surrounding.text === "AB")).preedit).toEqual({ text: "日本😀", cursor: 4 });
+  expect((await waitMetadata(value => value.preedit?.text === "日本😀" && value.surrounding?.text === "AB")).preedit).toEqual({ text: "日本😀", cursor: 4 });
   await host.call("ime", { action: "commit", text: "日本😀" });
-  await waitMetadata(value => value.preedit === null && value.surrounding.text === "A日本😀B");
+  await waitMetadata(value => value.preedit === null && value.surrounding?.text === "A日本😀B");
   await key("End");
   await host.call("ime", { action: "preedit", text: "取消😀", cursor: 4 });
   await waitDOM(value => value.value === "A日本😀B取消😀");
@@ -89,12 +89,12 @@ test.skipIf(!available)("opaque inputs use native composition, selection replace
   await waitMetadata(value => value.preedit === null);
 
   await click(160, 155); await key("End");
-  await waitMetadata(value => value.focused && value.surrounding.text === "Edit 😀");
+  await waitMetadata(value => value.focused && value.surrounding?.text === "Edit 😀");
   await host.call("ime", { action: "preedit", text: "é日😀", cursor: 4 });
   await waitDOM(value => value.target === "edit" && value.value === "Edit 😀é日😀");
   await expect(host.call("ime", { action: "preedit", text: "é日😀", cursor: 0 })).rejects.toMatchObject({ code: "UNSUPPORTED" });
   await host.call("ime", { action: "unmark" });
-  await waitMetadata(value => value.preedit === null && value.surrounding.text === "Edit 😀é日😀");
+  await waitMetadata(value => value.preedit === null && value.surrounding?.text === "Edit 😀é日😀");
   await expect(host.call("ime", { action: "delete", offset: -1, count: 1 })).rejects.toMatchObject({ code: "INVALID_PARAMS" });
   await host.call("ime", { action: "delete", offset: -2, count: 2 });
   const final = await waitDOM(value => value.value === "Edit 😀é日");
@@ -109,27 +109,28 @@ test.skipIf(!available)("IME subscriptions preserve editable truth, reset on foc
   const { waitDOM, waitMetadata, metadata, key, click } = controls(host);
   await host.call("load", { html, width: 680, height: 360, dpr: 1, generation: 7 });
   await host.call("focus", { focused: true }); await click(160, 65); await key("End");
-  expect(host.events).toEqual([]);
+  expect(host.events.filter(event => event.event === "ime")).toEqual([]);
   await host.call("ime_subscribe", { enabled: true });
-  const initial = await waitMetadata(value => value.focused && value.surrounding.cursor === 6);
+  const initial = await waitMetadata(value => value.focused && value.surrounding?.cursor === 6);
   expect(initial).toMatchObject({ generation: 7, purpose: "free-form", preedit: null });
   await host.call("resize", { width: 700, height: 380, dpr: 1.5, generation: 8 });
   await waitMetadata(value => value.generation === 8 && value.focused);
   await host.call("ime_subscribe", { enabled: false });
-  const count = host.events.length;
+  const count = host.events.filter(event => event.event === "ime").length;
   await key("x"); await waitDOM(value => value.value === "A😀Bx");
-  expect(host.events.length).toBe(count);
+  expect(host.events.filter(event => event.event === "ime").length).toBe(count);
   await host.call("ime_subscribe", { enabled: true });
-  await waitMetadata(value => value.surrounding.text === "A😀Bx" && value.serial > initial.serial && value.generation === 8);
+  await waitMetadata(value => value.surrounding?.text === "A😀Bx" && value.serial > initial.serial && value.generation === 8);
   await host.call("ime", { action: "preedit", text: "保留😀", cursor: 4 });
   await waitDOM(value => value.value === "A😀Bx保留😀");
   await host.call("focus", { focused: false });
-  expect(await waitMetadata(value => !value.focused)).toMatchObject({ generation: 8, preedit: null, caret: null, surrounding: { text: "", cursor: 0, selection: 0 } });
+  expect(await waitMetadata(value => !value.focused)).toMatchObject({ generation: 8, preedit: null, caret: null, surrounding: null });
   await host.call("evaluate", { script: "window.frames[0].postMessage('report','*')" });
   await waitDOM(value => value.value === "A😀Bx保留😀");
   await expect(host.call("ime", { action: "commit", text: "wrong field" })).rejects.toMatchObject({ code: "NOT_FOCUSED" });
   expect(await host.call("ime", { action: "cancel" })).toEqual({});
-  expect(host.events.map(event => metadataSchema.parse(event).serial)).toEqual([...new Set(host.events.map(event => metadataSchema.parse(event).serial))].sort((a, b) => a - b));
+  const serials = host.events.filter(event => event.event === "ime").map(event => metadataSchema.parse(event).serial);
+  expect(serials).toEqual([...new Set(serials)].sort((a, b) => a - b));
   expect(metadata().generation).toBe(8);
   expect((await host.nativeWindows()).every(window => !window.focused)).toBe(true);
   expect(host.errors).toEqual([]);

@@ -1,9 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
-import { EngineError, browserDialogInputSchemas, browserDownloadInputSchemas, browserInputSchemas, browserOperationSchema, commandSchemas } from "./protocol";
+import { EngineError, browserDialogInputSchemas, browserDownloadInputSchemas, browserInputSchemas, browserPopupInputSchemas, browserRequestSchema, commandSchemas } from "./protocol";
 export { browserInputSchemas } from "./protocol";
-const requestSchema = z.object({ id: z.string().min(1), operation: browserOperationSchema,
-  input: z.unknown().optional() }).strict();
 const replySchema = z.object({ requestId: z.uuid(), result: z.unknown().optional(),
   error: z.object({ code: z.string().min(1), message: z.string() }).strict().optional() }).strict()
   .refine(reply => Object.hasOwn(reply, "result") !== (reply.error !== undefined), "Provide exactly one of result or error");
@@ -12,7 +10,8 @@ export type BrowserOperation = keyof typeof browserInputSchemas;
 export type BrowserHostRequest = {
   event: "browser-request";
   requestId: string;
-  method: BrowserOperation | `download_${keyof typeof browserDownloadInputSchemas}` | `dialog_${keyof typeof browserDialogInputSchemas}` | "audio";
+  method: BrowserOperation | `download_${keyof typeof browserDownloadInputSchemas}` | `dialog_${keyof typeof browserDialogInputSchemas}`
+    | `popup_${keyof typeof browserPopupInputSchemas}` | "popup_inspect" | "popup_screenshot" | "audio";
   params: Record<string, unknown>;
 };
 type Host = { owner: string; send: (request: BrowserHostRequest) => void };
@@ -49,12 +48,12 @@ export class BrowserHostBroker {
   }
 
   async request(input: unknown, signal?: AbortSignal): Promise<unknown> {
-    const request = requestSchema.safeParse(input);
+    const request = browserRequestSchema.safeParse(input);
     if (!request.success) throw new EngineError("INVALID_PARAMS", request.error.message);
-    const { id, operation } = request.data;
-    const params = browserInputSchemas[operation].safeParse(request.data.input === undefined ? {} : request.data.input);
-    if (!params.success) throw new EngineError("INVALID_PARAMS", params.error.message);
-    return this.dispatch(operation, { id, ...params.data }, signal);
+    const { id, popupId, operation, input: params } = request.data;
+    const method = popupId !== undefined && operation === "inspect" ? "popup_inspect"
+      : popupId !== undefined && operation === "screenshot" ? "popup_screenshot" : operation;
+    return this.dispatch(method, { ...(id !== undefined ? { id } : { popupId }), ...params }, signal);
   }
 
   async requestDownload(input: unknown, signal?: AbortSignal): Promise<unknown> {
@@ -78,12 +77,19 @@ export class BrowserHostBroker {
     return this.dispatch(`dialog_${action}`, params, signal);
   }
 
+  async requestPopup(input: unknown, signal?: AbortSignal): Promise<unknown> {
+    const request = commandSchemas.browser_popup.safeParse(input);
+    if (!request.success) throw new EngineError("INVALID_PARAMS", request.error.message);
+    const { action, expectedRevision: _revision, ...params } = request.data;
+    return this.dispatch(`popup_${action}`, params, signal);
+  }
+
   private async dispatch(method: BrowserHostRequest["method"], params: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {
     if (signal?.aborted) throw new EngineError("CANCELLED", "The browser request was cancelled before dispatch");
     const host = this.host;
     if (this.closed || !host) throw new EngineError("BROWSER_UNAVAILABLE", "No native browser host is attached; open the document in Cutboard Native");
-    // A modal can hold every normal input acknowledgement until it is answered.
-    const limit = method === "dialog_list" || method === "dialog_respond" ? 36 : 32;
+    // A modal can hold normal input acknowledgements while popup/dialog controls must still progress.
+    const limit = method === "dialog_list" || method === "dialog_respond" || method === "popup_list" || method === "popup_select" || method === "popup_close" ? 36 : 32;
     if (this.pending.size >= limit) throw new EngineError("BUSY", `The native browser already has ${limit} pending requests`);
     const requestId = randomUUID();
     return new Promise((resolve, reject) => {

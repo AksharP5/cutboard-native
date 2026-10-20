@@ -178,18 +178,22 @@ test("dialog requests validate per action and preserve Unicode text without addi
   } finally { broker.close(); }
 });
 
-test("modal controls retain four bounded slots when ordinary browser acknowledgements are saturated", async () => {
+test("modal and popup controls retain four bounded slots when ordinary browser acknowledgements are saturated", async () => {
   const { broker, sent, detach } = fixture();
   const pending = Array.from({ length: 32 }, () => broker.request({ id: "embed", operation: "key", input: { phase: "down", key: "Enter" } }).catch(error => error));
   await expect(broker.request(inspect)).rejects.toMatchObject({ code: "BUSY" });
-  for (let index = 0; index < 4; index++) {
-    pending.push(broker.requestDialog(index % 2 === 0 ? { action: "list" }
-      : { action: "respond", dialogId: randomUUID(), accept: true }).catch(error => error));
-  }
+  await expect(broker.request({ popupId: randomUUID(), operation: "screenshot" })).rejects.toMatchObject({ code: "BUSY" });
+  pending.push(broker.requestDialog({ action: "list" }).catch(error => error));
+  pending.push(broker.requestPopup({ action: "select", popupId: null }).catch(error => error));
+  pending.push(broker.requestPopup({ action: "close", popupId: randomUUID() }).catch(error => error));
+  pending.push(broker.requestDialog({ action: "respond", dialogId: randomUUID(), accept: true }).catch(error => error));
   expect(sent).toHaveLength(36);
-  expect(sent.slice(32).map(request => request.method)).toEqual(["dialog_list", "dialog_respond", "dialog_list", "dialog_respond"]);
+  expect(sent.slice(32).map(request => request.method)).toEqual(["dialog_list", "popup_select", "popup_close", "dialog_respond"]);
   await expect(broker.requestDialog({ action: "list" })).rejects.toMatchObject({ code: "BUSY" });
   await expect(broker.requestDialog({ action: "respond", dialogId: randomUUID(), accept: true })).rejects.toMatchObject({ code: "BUSY" });
+  for (const request of [{ action: "list" }, { action: "select", popupId: null }, { action: "close", popupId: randomUUID() }]) {
+    await expect(broker.requestPopup(request)).rejects.toMatchObject({ code: "BUSY" });
+  }
   await expect(broker.request(inspect)).rejects.toMatchObject({ code: "BUSY" });
   detach();
   expect((await Promise.all(pending)).every(result => result instanceof Error && "code" in result && result.code === "BROWSER_DISCONNECTED")).toBe(true);
@@ -201,6 +205,49 @@ test("modal controls retain four bounded slots when ordinary browser acknowledge
   broker.complete("replacement", { requestId: replacement[0]!.requestId, result: { dialogs: [] } });
   expect(await fresh).toEqual({ dialogs: [] });
   broker.close();
+});
+
+test("popup targets reuse browser input validation and global controls carry only their actual child identity", async () => {
+  const { broker, sent } = fixture();
+  const popupId = randomUUID();
+  try {
+    for (const input of [
+      { operation: "inspect" }, { id: "embed", popupId, operation: "inspect" },
+      { popupId: null, operation: "inspect" }, { popupId: "not-a-uuid", operation: "inspect" },
+      { popupId, operation: "fullscreen", input: { enabled: true } }, { popupId, operation: "restart" },
+      { popupId, operation: "key", input: { phase: "down", x: 1, y: 2 } },
+      { popupId, operation: "pointer", input: { phase: "down", x: 1, y: 2, target: {} } },
+    ]) await expect(broker.request(input)).rejects.toMatchObject({ code: "INVALID_PARAMS" });
+    for (const input of [
+      { action: "list", popupId }, { action: "select" }, { action: "close" },
+      { action: "close", popupId: null }, { action: "select", popupId: "invalid" },
+      { action: "close", popupId, force: true },
+    ]) await expect(broker.requestPopup(input)).rejects.toMatchObject({ code: "INVALID_PARAMS" });
+    expect(sent).toEqual([]);
+    for (const [operation, input, method] of [
+      ["pointer", { phase: "down", x: 2.5, y: 6, button: "left" }, "pointer"],
+      ["key", { phase: "down", key: "Enter" }, "key"],
+      ["scroll", { x: 2, y: 6, deltaY: 20 }, "scroll"],
+      ["ime", { action: "preedit", text: "😀", cursor: 2 }, "ime"],
+      ["inspect", {}, "popup_inspect"], ["screenshot", {}, "popup_screenshot"],
+    ] as const) {
+      const pending = broker.request({ popupId, operation, input });
+      const request = sent.at(-1)!;
+      expect(request).toMatchObject({ method, params: { popupId, ...input } });
+      expect(request.params).toEqual({ popupId, ...input });
+      broker.complete("native", { requestId: request.requestId, result: { handled: true } });
+      expect(await pending).toEqual({ handled: true });
+    }
+    for (const input of [{ action: "list" }, { action: "select", popupId }, { action: "select", popupId: null }, { action: "close", popupId }] as const) {
+      const pending = broker.requestPopup({ ...input, expectedRevision: 4 });
+      const request = sent.at(-1)!;
+      const { action, ...params } = input;
+      expect(request.method).toBe(`popup_${action}`);
+      expect(request.params).toEqual(params);
+      broker.complete("native", { requestId: request.requestId, result: {} });
+      await pending;
+    }
+  } finally { broker.close(); }
 });
 
 test("timeout reports unknown outcome, rejects late replies and leaves the host available without retry", async () => {

@@ -105,9 +105,11 @@ function update(plans: Plan[], nextActiveId: string | null) {
     content.style.height = `${plan.viewportScale * 100}%`;
     content.style.transform = `scale(${1 / plan.viewportScale})`;
   }
-  if (!activeId) {
-    const focused = document.activeElement;
-    if (focused instanceof HTMLIFrameElement) focused.blur();
+  const focused = document.activeElement;
+  const active = activeId ? mounted.get(activeId) : undefined;
+  if (focused instanceof HTMLIFrameElement && (!active || focused !== active.iframe || !active.interactive || active.locked)) {
+    document.body.tabIndex = -1;
+    document.body.focus({ preventScroll: true });
   }
   return { mountedIds: [...mounted.keys()], activeId };
 }
