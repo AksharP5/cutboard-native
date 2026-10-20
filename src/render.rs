@@ -39,6 +39,23 @@ struct PaintPath {
     color: Rgba,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct RasterRegion {
+    left: f32,
+    top: f32,
+    width: f32,
+    height: f32,
+}
+
+impl RasterRegion {
+    fn tile_origin(self, x: u64, y: u64) -> (f32, f32) {
+        (
+            self.left + x as f32 * TILE_SIZE as f32,
+            self.top + y as f32 * TILE_SIZE as f32,
+        )
+    }
+}
+
 #[derive(Clone, Hash, PartialEq, Eq)]
 struct TileKey {
     drawing: DrawingKey,
@@ -373,17 +390,36 @@ impl PaintedLayer {
         resolution: f32,
         window: &mut Window,
     ) -> Result<()> {
+        let Some(region) = raster_region(&self.drawing.tree, resolution)? else {
+            return Ok(());
+        };
         let source = self.drawing.tree.size();
         let x_scale = f32::from(bounds.size.width) / source.width();
         let y_scale = f32::from(bounds.size.height) / source.height();
+        let content = Bounds::new(
+            point(
+                bounds.left() + px(region.left / resolution * x_scale),
+                bounds.top() + px(region.top / resolution * y_scale),
+            ),
+            size(
+                px(region.width / resolution * x_scale),
+                px(region.height / resolution * y_scale),
+            ),
+        );
+        let visible = visible.intersect(&content);
+        if visible.size.width <= px(0.) || visible.size.height <= px(0.) {
+            return Ok(());
+        }
         let range = tile_range(
             (
-                f32::from(visible.left() - bounds.left()) / x_scale * resolution,
-                f32::from(visible.top() - bounds.top()) / y_scale * resolution,
+                f32::from(visible.left() - bounds.left()) / x_scale * resolution - region.left,
+                f32::from(visible.top() - bounds.top()) / y_scale * resolution - region.top,
             ),
             (
-                f32::from(visible.right() - bounds.left()) / x_scale * resolution,
-                f32::from(visible.bottom() - bounds.top()) / y_scale * resolution,
+                (f32::from(visible.right() - bounds.left()) / x_scale * resolution - region.left)
+                    .min(region.width),
+                (f32::from(visible.bottom() - bounds.top()) / y_scale * resolution - region.top)
+                    .min(region.height),
             ),
         )?;
         let mut cache = self
@@ -402,16 +438,15 @@ impl PaintedLayer {
                 let image = if let Some(image) = cache.get(&key) {
                     image
                 } else {
-                    let (width, height) = tile_dimensions(&self.drawing.tree, resolution, x, y);
+                    let (width, height) = tile_dimensions(region, x, y);
                     let reservation = cache.reserve(width as usize * height as usize * 4);
                     cache.retire_from_atlas(window);
                     reservation?;
-                    let (image, bytes) = raster_tile(&self.drawing.tree, resolution, x, y)?;
+                    let (image, bytes) = raster_tile(&self.drawing.tree, resolution, region, x, y)?;
                     cache.insert(key, image.clone(), bytes)?;
                     image
                 };
-                let tile_x = x as f32 * TILE_SIZE as f32;
-                let tile_y = y as f32 * TILE_SIZE as f32;
+                let (tile_x, tile_y) = region.tile_origin(x, y);
                 let image_bounds = Bounds::new(
                     point(
                         bounds.left() + px((tile_x - GUTTER as f32) / resolution * x_scale),
@@ -608,13 +643,86 @@ fn mesh(path: &tiny_skia::Path, rule: FillRule, scale: f32) -> Result<gpui::Path
     builder.build()
 }
 
-fn tile_dimensions(tree: &usvg::Tree, scale: f32, x: u64, y: u64) -> (u32, u32) {
-    let width = ((tree.size().width() * scale - x as f32 * TILE_SIZE as f32)
+fn painted_bounds(group: &usvg::Group) -> Result<Option<tiny_skia::Rect>> {
+    if group.opacity().get() == 0. {
+        return Ok(None);
+    }
+    // Filters can paint beyond their children, or produce pixels from empty input.
+    if !group.filters().is_empty() {
+        return Ok(Some(group.abs_layer_bounding_box().to_rect()));
+    }
+    let mut content: Option<tiny_skia::Rect> = None;
+    for node in group.children() {
+        let bounds = match node {
+            // Skia serializes clearRect as a fully transparent viewport-sized path.
+            usvg::Node::Path(path)
+                if !path.is_visible()
+                    || path.fill().is_none_or(|fill| fill.opacity().get() == 0.)
+                        && path
+                            .stroke()
+                            .is_none_or(|stroke| stroke.opacity().get() == 0.) =>
+            {
+                continue;
+            }
+            usvg::Node::Group(group) => {
+                let Some(bounds) = painted_bounds(group)? else {
+                    continue;
+                };
+                bounds
+            }
+            node => node.abs_stroke_bounding_box(),
+        };
+        content = Some(match content {
+            Some(current) => current
+                .join(&bounds)
+                .context("Drawing content bounds overflow")?,
+            None => bounds,
+        });
+    }
+    Ok(content)
+}
+
+fn raster_region(tree: &usvg::Tree, scale: f32) -> Result<Option<RasterRegion>> {
+    let viewport = tree.size().to_rect(0., 0.).unwrap();
+    let Some(content) = painted_bounds(tree.root())? else {
+        return Ok(None);
+    };
+    // Keep the full-render pixel phase while bounding allocation to painted layers,
+    // including usvg's stroke/filter extents rather than the SVG's empty viewport.
+    let left = (content.left() * scale).floor() - GUTTER as f32;
+    let top = (content.top() * scale).floor() - GUTTER as f32;
+    let right = (content.right() * scale).ceil() + GUTTER as f32;
+    let bottom = (content.bottom() * scale).ceil() + GUTTER as f32;
+    if ![left, top, right, bottom]
+        .iter()
+        .all(|value| value.is_finite())
+    {
+        bail!("Drawing content exceeds supported raster coordinates");
+    }
+    // Expand before clipping: thin-stroke antialiasing can enter the viewport
+    // even when its exact geometry is entirely outside it.
+    let left = left.max(0.);
+    let top = top.max(0.);
+    let width = right.min((viewport.right() * scale).ceil()) - left;
+    let height = bottom.min((viewport.bottom() * scale).ceil()) - top;
+    if width <= 0. || height <= 0. {
+        return Ok(None);
+    }
+    Ok(Some(RasterRegion {
+        left,
+        top,
+        width,
+        height,
+    }))
+}
+
+fn tile_dimensions(region: RasterRegion, x: u64, y: u64) -> (u32, u32) {
+    let width = ((region.width - x as f32 * TILE_SIZE as f32)
         .ceil()
         .max(1.)
         .min(TILE_SIZE as f32) as u32)
         + GUTTER * 2;
-    let height = ((tree.size().height() * scale - y as f32 * TILE_SIZE as f32)
+    let height = ((region.height - y as f32 * TILE_SIZE as f32)
         .ceil()
         .max(1.)
         .min(TILE_SIZE as f32) as u32)
@@ -625,16 +733,16 @@ fn tile_dimensions(tree: &usvg::Tree, scale: f32, x: u64, y: u64) -> (u32, u32) 
 fn raster_tile(
     tree: &usvg::Tree,
     scale: f32,
+    region: RasterRegion,
     x: u64,
     y: u64,
 ) -> Result<(Arc<gpui::RenderImage>, usize)> {
-    let (width, height) = tile_dimensions(tree, scale, x, y);
+    let (width, height) = tile_dimensions(region, x, y);
     let mut pixels = tiny_skia::Pixmap::new(width, height)
         .context("Could not allocate a visible raster tile")?;
-    let transform = tiny_skia::Transform::from_scale(scale, scale).post_translate(
-        -(x as f32 * TILE_SIZE as f32) + GUTTER as f32,
-        -(y as f32 * TILE_SIZE as f32) + GUTTER as f32,
-    );
+    let (left, top) = region.tile_origin(x, y);
+    let transform = tiny_skia::Transform::from_scale(scale, scale)
+        .post_translate(-left + GUTTER as f32, -top + GUTTER as f32);
     resvg::render(tree, transform, &mut pixels.as_mut());
     let mut bytes = pixels.take();
     for pixel in bytes.as_chunks_mut::<4>().0 {
@@ -777,7 +885,8 @@ mod tests {
         let svg = tree(
             "<g opacity='.5'><path fill='red' d='M0 0H90V90H0Z'/><path fill='red' d='M10 10H100V100H10Z'/></g>",
         );
-        let (raster, bytes) = raster_tile(&svg, 1., 0, 0).unwrap();
+        let (raster, bytes) =
+            raster_tile(&svg, 1., raster_region(&svg, 1.).unwrap().unwrap(), 0, 0).unwrap();
         assert_eq!(bytes, ((100 + GUTTER * 2).pow(2) * 4) as usize);
         let pixel =
             &raster.as_bytes(0).unwrap()[((52 * (100 + GUTTER * 2) + 52) * 4) as usize..][..4];
@@ -789,13 +898,162 @@ mod tests {
     }
 
     #[test]
+    fn source_preview_tiles_allocate_for_content_instead_of_each_transparent_viewport_version() {
+        let output = std::process::Command::new("bun")
+            .args(["-e", r#"
+                const {getDefaultAppState,convertToExcalidrawElements}=await import('./engine/upstream');
+                const {renderDrawShapePreview}=await import('./engine/render');
+                const state={...getDefaultAppState(),width:1440,height:900,offsetLeft:0,offsetTop:0,
+                    newElement:convertToExcalidrawElements([{type:'rectangle',x:400.25,y:300.5,width:200,height:150,
+                        roughness:0,backgroundColor:'#ff0000',fillStyle:'solid'}])[0]};
+                process.stdout.write(renderDrawShapePreview([],state,1.5).svg);
+                process.exit(0);
+            "#])
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "Source preview fixture failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let svg = usvg::Tree::from_data(&output.stdout, &usvg::Options::default()).unwrap();
+        let region = raster_region(&svg, 1.).unwrap().unwrap();
+        assert_eq!((svg.size().width(), svg.size().height()), (2160., 1350.));
+        assert!(region.left > 500. && region.top > 400.);
+        assert!(region.width < 400. && region.height < 350., "{region:?}");
+        let (image, bytes) = raster_tile(&svg, 1., region, 0, 0).unwrap();
+        assert!(bytes < 600_000, "Sparse preview allocated {bytes} bytes");
+        let mut cache = RasterCache::new(RASTER_BUDGET / 2);
+        for version in 0..128 {
+            let drawing = DrawingKey {
+                id: "preview".into(),
+                version: version.to_string(),
+            };
+            cache.retain(&HashSet::from([drawing.clone()]));
+            cache
+                .insert(
+                    TileKey {
+                        drawing,
+                        scale: 1_f32.to_bits(),
+                        x: 0,
+                        y: 0,
+                    },
+                    image.clone(),
+                    bytes,
+                )
+                .unwrap();
+        }
+        assert!(cache.allocated.load(Ordering::Relaxed) < RASTER_BUDGET);
+        assert!(raster_region(&tree(""), 1.).unwrap().is_none());
+        assert!(
+            raster_region(&tree("<rect x='200' y='200' width='20' height='20'/>"), 1.)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn content_tile_origins_preserve_full_render_pixels_across_scales_filters_clips_and_seams() {
+        let cases = [
+            (
+                240,
+                180,
+                "<g opacity='.7'><rect x='30.25' y='40.5' width='80.25' height='50.5' fill='red' stroke='blue' stroke-width='3'/></g>",
+            ),
+            (
+                240,
+                180,
+                "<defs><filter id='blur' x='-40%' y='-40%' width='180%' height='180%'><feGaussianBlur stdDeviation='3'/></filter></defs><rect x='40.25' y='50.5' width='50' height='40' fill='red' filter='url(#blur)'/>",
+            ),
+            (
+                240,
+                180,
+                "<defs><clipPath id='frame'><rect x='20' y='30' width='90' height='70' rx='7'/></clipPath></defs><g clip-path='url(#frame)' opacity='.4'><rect x='-10.25' y='10.5' width='220' height='130' fill='red' transform='rotate(5 60 60)'/></g>",
+            ),
+            (
+                1800,
+                120,
+                "<g opacity='.7'><rect x='400.25' y='30.5' width='1200' height='50' fill='red' stroke='blue' stroke-width='3'/></g>",
+            ),
+            (
+                10,
+                10,
+                "<g opacity='.7'><path d='M-0.2 2V8' fill='none' stroke='red' stroke-width='.25'/></g>",
+            ),
+            (
+                10,
+                10,
+                "<g opacity='.7'><path d='M2 -0.2H8' fill='none' stroke='red' stroke-width='.25'/></g>",
+            ),
+            (
+                10,
+                10,
+                "<g opacity='.7'><path d='M10.2 2V8' fill='none' stroke='red' stroke-width='.25'/></g>",
+            ),
+            (
+                10,
+                10,
+                "<g opacity='.7'><path d='M2 10.2H8' fill='none' stroke='red' stroke-width='.25'/></g>",
+            ),
+        ];
+        for (width, height, body) in cases {
+            let svg = usvg::Tree::from_str(&format!("<svg xmlns='http://www.w3.org/2000/svg' width='{width}' height='{height}'>{body}</svg>"), &usvg::Options::default()).unwrap();
+            for scale in [0.25, 1., 1.5, 2.] {
+                let region = raster_region(&svg, scale).unwrap().unwrap();
+                let full_width = (width as f32 * scale).ceil() as u32;
+                let full_height = (height as f32 * scale).ceil() as u32;
+                let mut full = tiny_skia::Pixmap::new(full_width, full_height).unwrap();
+                resvg::render(
+                    &svg,
+                    tiny_skia::Transform::from_scale(scale, scale),
+                    &mut full.as_mut(),
+                );
+                let mut expected = full.take();
+                for pixel in expected.as_chunks_mut::<4>().0 {
+                    gpui::swap_rgba_pa_to_bgra(pixel);
+                }
+                let mut actual = vec![0; expected.len()];
+                let range = tile_range((0., 0.), (region.width, region.height)).unwrap();
+                for y in range.1.clone() {
+                    for x in range.0.clone() {
+                        let (image, _) = raster_tile(&svg, scale, region, x, y).unwrap();
+                        let (tile_width, tile_height) = tile_dimensions(region, x, y);
+                        let (left, top) = region.tile_origin(x, y);
+                        for row in 0..tile_height - GUTTER * 2 {
+                            let source = (((row + GUTTER) * tile_width + GUTTER) * 4) as usize;
+                            let target =
+                                (((top as u32 + row) * full_width + left as u32) * 4) as usize;
+                            let length = ((tile_width - GUTTER * 2) * 4) as usize;
+                            actual[target..target + length].copy_from_slice(
+                                &image.as_bytes(0).unwrap()[source..source + length],
+                            );
+                        }
+                    }
+                }
+                if let Some(index) = actual.iter().zip(&expected).position(|(a, b)| a != b) {
+                    let pixel = index / 4 * 4;
+                    panic!(
+                        "Cropped raster differs at scale {scale}, pixel {},{}: native {:?} expected {:?}; {region:?}; {body}",
+                        index / 4 % full_width as usize,
+                        index / 4 / full_width as usize,
+                        &actual[pixel..pixel + 4],
+                        &expected[pixel..pixel + 4]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn enormous_drawings_allocate_only_visible_tiles_and_cache_is_bounded() {
         let range = tile_range((1_000_000., 1_000_000.), (1_001_024., 1_000_768.)).unwrap();
         assert!((range.0.end - range.0.start) * (range.1.end - range.1.start) <= 4);
         assert_eq!(scale_bucket(1.25).unwrap(), 2.);
         assert_eq!(scale_bucket(30.).unwrap(), 32.);
         let svg = tree("<rect width='100' height='100'/>");
-        let (image, bytes) = raster_tile(&svg, 1., 0, 0).unwrap();
+        let (image, bytes) =
+            raster_tile(&svg, 1., raster_region(&svg, 1.).unwrap().unwrap(), 0, 0).unwrap();
         let mut cache = RasterCache::new(bytes * 2);
         let key = |x| TileKey {
             drawing: DrawingKey {
