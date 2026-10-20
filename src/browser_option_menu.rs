@@ -72,6 +72,7 @@ pub(super) struct Open {
     epoch: u64,
     record: Arc<Record>,
     focus: FocusHandle,
+    buttons: [FocusHandle; 2],
     highlight: Option<usize>,
     scroll: gpui::UniformListScrollHandle,
     search: String,
@@ -181,6 +182,7 @@ impl Editor {
             epoch: self.browser_epoch,
             record,
             focus,
+            buttons: std::array::from_fn(|_| cx.focus_handle()),
             highlight,
             scroll,
             search: String::new(),
@@ -287,11 +289,16 @@ impl Editor {
         }
         let key = event.keystroke.key.as_str();
         if key == "tab" {
-            if event.keystroke.modifiers.shift {
-                window.focus_prev(cx);
-            } else {
-                window.focus_next(cx);
-            }
+            browser_dialogs::cycle_focus(
+                &[
+                    open.focus.clone(),
+                    open.buttons[0].clone(),
+                    open.buttons[1].clone(),
+                ],
+                event.keystroke.modifiers.shift,
+                window,
+                cx,
+            );
         } else if key == "escape" {
             self.decide_browser_option(epoch, id, None, cx);
         } else if !self.browser_option_menu.pending(id) {
@@ -487,6 +494,7 @@ impl Editor {
                             .gap_2()
                             .child(
                                 self.button("browser-option-cancel", "Cancel", false)
+                                    .track_focus(&open.buttons[0])
                                     .debug_selector(|| "browser-option-cancel".into())
                                     .when(pending, |button| button.opacity(0.4))
                                     .on_click(cx.listener(move |editor, _, _, cx| {
@@ -511,6 +519,7 @@ impl Editor {
                             )
                             .child(
                                 self.button("browser-option-choose", "Choose", true)
+                                    .track_focus(&open.buttons[1])
                                     .debug_selector(|| "browser-option-choose".into())
                                     .when(pending || highlight.is_none(), |button| {
                                         button.opacity(0.4)
@@ -738,6 +747,37 @@ mod tests {
             matches!(e.dialog, Some(Dialog::BrowserOptions(_)))
         });
         draw(cx, &editor);
+        for key in [
+            "shift-tab",
+            "tab",
+            "tab",
+            "tab",
+            "tab",
+            "shift-tab",
+            "shift-tab",
+        ] {
+            cx.simulate_keystrokes(key);
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                editor.read_with(cx, |editor, _| {
+                    let Some(Dialog::BrowserOptions(open)) = &editor.dialog else {
+                        panic!("The options modal closed during focus traversal");
+                    };
+                    assert!(
+                        open.focus.is_focused(window)
+                            || open.buttons.iter().any(|handle| handle.is_focused(window))
+                    );
+                });
+            });
+        }
+        cx.update(|window, cx| {
+            editor.update(cx, |editor, cx| {
+                let Some(Dialog::BrowserOptions(open)) = &editor.dialog else {
+                    unreachable!()
+                };
+                open.focus.focus(window, cx);
+            })
+        });
         let row = cx.debug_bounds("browser-option-3").unwrap();
         let camera = cx.read_entity(&editor, |e, _| (e.zoom, e.scroll));
         cx.simulate_event(ScrollWheelEvent {

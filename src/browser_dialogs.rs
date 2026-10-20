@@ -5,6 +5,22 @@ use std::collections::HashMap;
 
 pub(super) const MAX_TEXT_BYTES: usize = 64 * 1024;
 
+pub(super) fn cycle_focus(
+    handles: &[FocusHandle],
+    reverse: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let current = handles.iter().position(|handle| handle.is_focused(window));
+    let next = match (current, reverse) {
+        (Some(index), true) => (index + handles.len() - 1) % handles.len(),
+        (Some(index), false) => (index + 1) % handles.len(),
+        (None, true) => handles.len() - 1,
+        (None, false) => 0,
+    };
+    handles[next].focus(window, cx);
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Kind {
