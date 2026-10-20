@@ -7,7 +7,7 @@ fn heading(editor: &Editor, title: &str) -> Div {
     div()
         .text_size(px(12.))
         .text_color(rgb(editor.palette().muted))
-        .child(title.to_owned())
+        .child(editor.locale.label(title))
 }
 
 fn current(editor: &Editor, targets: &[&Value], key: &str) -> Option<Value> {
@@ -111,7 +111,7 @@ fn field(
     editor
         .button(
             ElementId::Name(format!("edit-property:{key}").into()),
-            format!("{label}: {value}"),
+            format!("{}: {value}", editor.locale.label(label)),
             false,
         )
         .debug_selector(|| format!("edit-property:{key}"))
@@ -166,7 +166,7 @@ fn colors(
                     div()
                         .id(ElementId::Name(format!("swatch:{key}:{index}").into()))
                         .role(gpui::Role::Button)
-                        .aria_label(format!("{label} {color}"))
+                        .aria_label(format!("{} {color}", editor.locale.label(label)))
                         .focusable()
                         .tab_stop(true)
                         .size(px(26.))

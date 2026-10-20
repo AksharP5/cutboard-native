@@ -47,6 +47,10 @@ Every source action appears once below. “Engine” means its source implementa
 | Links | `hyperlink`, `copyElementLink`, `linkToElement` | Native link editor, element target picker, clipboard, URL/deep-link generation, and resolver. Upstream `copyElementLink` catches host errors; a host proxy alone cannot prevent false success. |
 | Collaboration | `goToCollaborator` | Outside the requested local-only scope. Remain explicitly unavailable. |
 
+Library actions now use an independent user library in production. Add/remove/import operations update its catalog without dirtying the drawing or consuming content undo; source-grid insertion of multiple items is one drawing transaction. Actual two-daemon tests establish cross-document updates, persistence, and legacy migration receipts. Native library controls still need their own interaction acceptance.
+
+Action labels and contextual hints follow the source translator. The native host exposes source language discovery and separately persisted application language, with cross-daemon tests. Native-only wording and ambiguous English labels require explicit fallback or source keys; the translated action registry does not establish complete native localization.
+
 ## Findings and fixes
 
 The initial bridge had several concrete failures that a registry smoke test would miss:

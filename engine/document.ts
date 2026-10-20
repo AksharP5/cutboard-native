@@ -3,49 +3,53 @@ import { chmod, mkdir, open as openFile, readFile, rename, unlink } from "node:f
 import { dirname, extname, resolve } from "node:path";
 import { NativeActionSession, actionManifest, contextMenuActions, performAction, resolveShortcut } from "./actions";
 import { loadImage } from "@napi-rs/canvas";
-import { EngineError, editableDocumentPath, recoveryJournalPath, recoveryJournalSchema, commandManifest, commandSchemas, tools, elementFieldsSchema, parseParams, type Method, type Params } from "./protocol";
+import { EngineError, editableDocumentPath, recoveryJournalPath, recoveryJournalSchema, commandManifest, commandSchemas, tools, elementFieldsSchema, frameChildrenSchema, parseParams, type Method, type Params } from "./protocol";
 import { NativeLaser } from "./laser";
 import { sharedAssetStore } from "./assets";
+import { parseLibraryDocument, prepareLibrarySelection, type LibraryStore, type StoredLibraryItem } from "./library";
+import type { LocaleStore } from "./locale";
 import { searchAssets, cancelAssetSearch } from "./asset-search";
 import { claimDocument } from "./ownership";
 import { nativeHints } from "./hints";
 import tinycolor from "tinycolor2";
-import { exportDocument, importDocument, parseDocument, importLibrary, serializeDocument, type SceneDocument } from "./files";
-import { documentBackground, renderLayers, renderDocumentSvg, renderEditingLayer } from "./render";
+import { exportDocument, importDocument, parseDocument, serializeDocument, type SceneDocument } from "./files";
+import { documentBackground, renderLayers, renderDocumentSvg, renderEditingLayer, renderEditingTextLayer } from "./render";
 import {
-  Scene, BoundElement, isFlowchartNodeElement, getFrameChildrenInsertionIndex, convertToExcalidrawElements, newElementWith, duplicateElement,
-  getCommonBounds, getDefaultAppState, alignElements, distributeElements,
+  Scene, BoundElement, isFlowchartNodeElement, getFrameChildrenInsertionIndex, convertToExcalidrawElements, newElementWith, duplicateElement, duplicateElements,
+  getCommonBounds, getResizeOffsetXY, getDefaultAppState, alignElements, distributeElements,
   syncInvalidIndices, syncMovedIndices, updateBoundElements,
   fixBindingsAfterDeletion, fixDuplicatedBindingsAfterDuplication,
   redrawTextBoundingBox, hitElementItself, pointFrom,
   bindBindingElementToFixedPoint, isBindableElement, isArrowElement, isNonDeletedElement, isLinearElement, LinearElementEditor, transformElements, bindOrUnbindBindingElement, renderEnvironment, getTransformHandles, computeBucketFillPolygon, isRestylableFill, getElementLineSegments, convertToShape, cropElement, getUncroppedImageElement,
-  isFrameLikeElement, isPathALoop, isElbowArrow, isTextBindableContainer, canCreateLinkFromElements, getLinkIdAndTypeFromSelection, getFrameChildren, getElementsInNewFrame, getElementsInResizingFrame, replaceAllElementsInFrame, addElementsToFrame, isCursorInFrame, isElementInFrame, updateFrameMembershipOfSelectedElements, getStickyNoteMinSize, getTransformHandlesFromCoords, getOmitSidesForEditorInterface, getSceneVersion,
+  getContainerElement, getTextElementAngle, computeBoundTextPosition, getBoundTextMaxWidth, isBoundToContainer, getSelectedGroupIdForElement, getContainerCenter, isValidTextContainer, isFrameLikeElement, isPathALoop, isElbowArrow, isTextBindableContainer, canCreateLinkFromElements, getLinkIdAndTypeFromSelection, getFrameChildren, getElementsInNewFrame, getElementsInResizingFrame, replaceAllElementsInFrame, addElementsToFrame, isCursorInFrame, isElementInFrame, updateFrameMembershipOfSelectedElements, getStickyNoteMinSize, getTransformHandlesFromCoords, getOmitSidesForEditorInterface, getSceneVersion,
 } from "./upstream";
-import { DEFAULT_STICKY_NOTE_SIZE, DEFAULT_UI_OPTIONS, DEFAULT_IMAGE_OPTIONS, DRAGGING_THRESHOLD, MINIMUM_ARROW_SIZE, LINE_CONFIRM_THRESHOLD, COLOR_PALETTE, DEFAULT_ELEMENT_BACKGROUND_COLOR_INDEX, applyDarkModeFilter, normalizeLink } from "@excalidraw/common";
+import { DEFAULT_STICKY_NOTE_SIZE, DEFAULT_UI_OPTIONS, DEFAULT_IMAGE_OPTIONS, capitalizeString, DRAGGING_THRESHOLD, MINIMUM_ARROW_SIZE, LINE_CONFIRM_THRESHOLD, COLOR_PALETTE, DEFAULT_ELEMENT_BACKGROUND_COLOR_INDEX, applyDarkModeFilter, normalizeLink } from "@excalidraw/common";
 import { AppFlowchart } from "@excalidraw/excalidraw/components/App.flowchart";
+import { AppSelectionTool } from "@excalidraw/excalidraw/components/App.selectionTool";
+import { AppDuplicate } from "@excalidraw/excalidraw/components/App.duplicate";
 import { zoomToFitBounds } from "@excalidraw/excalidraw/viewport";
 import { isElementCompletelyInViewport } from "@excalidraw/element/sizeHelpers";
-import { selectGroupsForSelectedElements } from "@excalidraw/excalidraw/components/App.selection";
+import { selectGroupsForSelectedElements, getSelectionStateForElements, getSelectionStateAddingElements, getSelectionStateRemovingElements } from "@excalidraw/excalidraw/components/App.selection";
 import { getLassoSelectedElementIds } from "@excalidraw/excalidraw/lasso/utils";
-import { SnapCache, getReferenceSnapPoints, getVisibleGaps, snapDraggedElements, snapNewElement, snapResizingElements, type SnapLine } from "@excalidraw/excalidraw/snapping";
-import type { AppClassProperties, AppProps, NullableGridSize } from "@excalidraw/excalidraw/types";
-import type { AppState, BinaryFiles, LocalPoint, GlobalPoint, ElementUpdate, ExcalidrawElement, ExcalidrawElementSkeleton, FileId } from "./upstream";
+import { SnapCache, isSnappingEnabled, getReferenceSnapPoints, getVisibleGaps, snapDraggedElements, snapNewElement, snapResizingElements, type SnapLine } from "@excalidraw/excalidraw/snapping";
+import type { AppClassProperties, AppProps, NullableGridSize, PointerDownState } from "@excalidraw/excalidraw/types";
+import type { AppState, BinaryFiles, LocalPoint, GlobalPoint, ElementUpdate, ExcalidrawElement, ExcalidrawTextElement, ExcalidrawElementSkeleton, FileId } from "./upstream";
 
 export type EditorUi = {
-  width: number; height: number; tool: string; toolLocked: boolean; selectedIds: string[]; zoom: number; scrollX: number; scrollY: number; assetCatalogRevision: string;
+  width: number; height: number; tool: string; toolLocked: boolean; selectedIds: string[]; zoom: number; scrollX: number; scrollY: number; assetCatalogRevision: string; libraryRevision: string; localeRevision: string;
   fullscreen: boolean; commandPaletteOpen: boolean; zenMode: boolean; viewMode: boolean; statsOpen: boolean; searchOpen: boolean; shortcutsOpen: boolean; hyperlinkOpen: boolean; shapeSwitchOpen: boolean;
   theme: "light" | "dark"; gridSize: number | null; style: Record<string, unknown>;
   snapLines?: SnapLine[]; lassoPath?: [number, number][]; marquee?: [number, number, number, number]; editingTextId?: string; textSessionId?: string; textSessionRevision?: number; textCaret?: number; textSelection?: [number, number];
   laserActive?: boolean; laserOutlines?: [number, number][][];
-  linearEditing?: boolean; selectedPointIndices?: readonly number[]; multiElementId?: string; flowchartActive?: boolean; flowchartPendingIds?: string[];
+  editingGroupId?: string | null; selectedGroupIds?: Record<string, boolean>; linearEditing?: boolean; selectedPointIndices?: readonly number[]; multiElementId?: string; flowchartActive?: boolean; flowchartPendingIds?: string[];
   elementLink?: { sourceId: string; sourceVersion: number; link: string | null; targetIds: string[]; title: string; description: string };
 };
 type SavedState = { document: SceneDocument; ui: EditorUi };
-type LibraryItem = { id: string; name: string; elements: ExcalidrawElement[]; files?: BinaryFiles; created: number };
-type Gesture = { before: SavedState; x: number; y: number; ids: string[]; kind: "move" | "create" | "marquee" | "erase" | "resize" | "rotate" | "vertex" | "midpoint" | "lasso" | "bucket" | "crop"; draftId?: string; originals?: ExcalidrawElement[]; corner?: number; pointIndex?: number; moved?: boolean; handle?: Parameters<typeof transformElements>[1]; points?: [number, number][] };
+type DraggedSelectionState = Pick<PointerDownState, "originalElements" | "hit" | "drag">;
+type Gesture = { before: SavedState; x: number; y: number; ids: string[]; kind: "move" | "create" | "marquee" | "erase" | "resize" | "rotate" | "vertex" | "midpoint" | "lasso" | "bucket" | "crop"; owner?: string; draftId?: string; originals?: ExcalidrawElement[]; corner?: number; pointIndex?: number; moved?: boolean; handle?: Parameters<typeof transformElements>[1]; resizeOffset?: readonly [number, number]; pointerOrigin?: { x: number; y: number }; points?: [number, number][]; cycleTargetId?: string; selectionPointer?: DraggedSelectionState };
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 const clone = <T>(value: T): T => structuredClone(value);
-const contentMethods = new Set(["create_elements", "update_elements", "delete_elements", "cut", "paste", "bucket_fill", "crop_image", "uncrop_image", "connect", "add_text", "add_points", "delete_points", "duplicate", "group", "ungroup", "align", "distribute", "reorder", "lock", "unlock", "set_style", "library_add", "library_remove", "library_insert", "batch"]);
+const contentMethods = new Set(["create_elements", "update_elements", "delete_elements", "cut", "paste", "bucket_fill", "crop_image", "uncrop_image", "connect", "add_text", "add_points", "delete_points", "duplicate", "group", "ungroup", "align", "distribute", "reorder", "lock", "unlock", "set_style", "library_insert", "batch"]);
 const validMethods = new Set(Object.keys(commandSchemas));
 
 export class DocumentStore {
@@ -62,6 +66,12 @@ export class DocumentStore {
   private clipboard: ExcalidrawElement[] = [];
   private readonly imageSizes = new Map<string, { width: number; height: number }>();
   private readonly libraryPreviews = new Map<string, { signature: string; preview: { svg: string; width: number; height: number } }>();
+  private readonly libraryStore: LibraryStore | undefined;
+  private readonly localeStore: LocaleStore | undefined;
+  private language = "en";
+  private memoryLibrary: StoredLibraryItem[] = [];
+  private readonly memoryLibraryMigrations = new Set<string>();
+  private libraryReady = false;
   private textClipboard = "";
   private snappingReady = false;
   private altHeld = false;
@@ -80,17 +90,19 @@ export class DocumentStore {
   private recoveryHash: string | null = null;
   private checkpointNeeded = true;
   private textSession: { id: string; elementId: string; before: SavedState; beforeHash: string; owner: string } | null = null;
-  constructor(document?: SceneDocument) {
+  constructor(document?: SceneDocument, options: { library?: LibraryStore; locale?: LocaleStore } = {}) {
+    this.libraryStore = options.library; this.localeStore = options.locale;
     this.document = document ?? { type: "excalidraw", version: 2, source: "cutboard-native", elements: [], appState: {}, files: {} };
     this.ui = {
-      width: 1280, height: 800, tool: "selection", toolLocked: this.document.appState.activeTool?.locked ?? false, selectedIds: [], zoom: this.document.appState.zoom?.value ?? 1, scrollX: this.document.appState.scrollX ?? 0, scrollY: this.document.appState.scrollY ?? 0, assetCatalogRevision: "",
+      width: 1280, height: 800, tool: "selection", toolLocked: this.document.appState.activeTool?.locked ?? false, selectedIds: [], zoom: this.document.appState.zoom?.value ?? 1, scrollX: this.document.appState.scrollX ?? 0, scrollY: this.document.appState.scrollY ?? 0, assetCatalogRevision: "", libraryRevision: "", localeRevision: "",
       fullscreen: false, commandPaletteOpen: false, zenMode: !!this.document.appState.zenModeEnabled, viewMode: !!this.document.appState.viewModeEnabled, statsOpen: false, searchOpen: false, shortcutsOpen: false, hyperlinkOpen: false, shapeSwitchOpen: false,
       theme: this.document.appState.theme === "dark" ? "dark" : "light", gridSize: this.document.appState.gridModeEnabled ? this.document.appState.gridSize ?? 20 : null,
       style: { strokeColor: "#1e1e1e", backgroundColor: "transparent", fillStyle: "hachure", strokeWidth: 2, strokeStyle: "solid", roughness: 1, opacity: 100, fontSize: 20, fontFamily: 5, textAlign: "left" },
     };
     this.savedHash = this.documentHash();
   }
-  static async open(path: string) {
+  static async open(path: string, options: { library?: LibraryStore; locale?: LocaleStore } = {}) {
+    const locale = options.locale ? await options.locale.activate() : undefined;
     let body: string | null = null;
     try { body = await readFile(path, "utf8"); }
     catch (error) { if (!isMissing(error)) throw error; }
@@ -105,7 +117,7 @@ export class DocumentStore {
       try { diskDocument = await importDocument(path); }
       catch (error) { if (!recoveredDocument) throw error; }
     }
-    const store = new DocumentStore(recoveredDocument ?? diskDocument);
+    const store = new DocumentStore(recoveredDocument ?? diskDocument, options);
     store.filePath = editableDocumentPath(path);
     store.diskHash = body === null || [".png", ".svg"].includes(extname(path).toLowerCase()) ? null : hash(body);
     if (journal && recoveredDocument) {
@@ -124,6 +136,8 @@ export class DocumentStore {
         }
       }
     }
+    await store.ensureLibrary();
+    if (locale) store.setLocaleRevision(locale.localeRevision);
     return store;
   }
   async persistRecovery(): Promise<void> {
@@ -158,6 +172,11 @@ export class DocumentStore {
   }
   async releaseClient(clientId: string): Promise<boolean> {
     if (this.flowchartSession?.owner === clientId) { this.clearFlowchart(); this.revision++; return true; }
+    if (this.gesture?.owner === clientId) {
+      if (this.ui.multiElementId) await this.execute("finalize", {}, { clientId }); else this.finishGesture();
+      this.revision++; this.refreshDirty(); await this.persistRecovery();
+      return true;
+    }
     if (this.textSession?.owner !== clientId) return false;
     this.commitText(); this.revision++; this.refreshDirty();
     await this.persistRecovery();
@@ -170,7 +189,25 @@ export class DocumentStore {
     if (this.rendered) this.rendered.revision = this.revision;
     return true;
   }
-  private restore(state: SavedState) { const { assetCatalogRevision } = this.ui; this.document = clone(state.document); this.ui = { ...clone(state.ui), assetCatalogRevision }; this.selectionKey = null; }
+  setLibraryRevision(revision: string) {
+    if (this.ui.libraryRevision === revision) return false;
+    this.ui.libraryRevision = revision; this.revision++;
+    if (this.rendered) this.rendered.revision = this.revision;
+    return true;
+  }
+  setLocaleRevision(revision: string) {
+    if (this.ui.localeRevision === revision) return false;
+    this.ui.localeRevision = revision; this.revision++;
+    if (this.rendered) this.rendered.revision = this.revision;
+    return true;
+  }
+  private async readLocale(code?: string) {
+    const { loadLocale } = await import("./locale");
+    const data = this.localeStore ? code === undefined ? await this.localeStore.activate() : await this.localeStore.set(code) : { ...await loadLocale(code ?? this.language), localeRevision: hash(code ?? this.language), warnings: [] };
+    this.language = data.language.code; this.setLocaleRevision(data.localeRevision);
+    return { ...data, revision: this.revision };
+  }
+  private restore(state: SavedState) { const { assetCatalogRevision, libraryRevision, localeRevision } = this.ui; this.document = clone(state.document); this.ui = { ...clone(state.ui), assetCatalogRevision, libraryRevision, localeRevision }; this.selectionKey = null; }
   private documentHash(document = this.document) {
     const { elements, appState, files, ...extras } = document;
     return hash(serializeDocument(elements, { ...getDefaultAppState(), ...appState }, files, extras));
@@ -247,6 +284,11 @@ export class DocumentStore {
       if (!fields.data.type) throw new EngineError("INVALID_PARAMS", "Each element needs a type.");
       if (fields.data.type === "text" && typeof fields.data.text !== "string") throw new EngineError("INVALID_PARAMS", "Text elements need text.");
       if (fields.data.type === "image" && typeof fields.data.fileId !== "string") throw new EngineError("INVALID_PARAMS", "Image elements need a fileId. Import an image first.");
+      if (fields.data.type === "frame" || fields.data.type === "magicframe") {
+        const children = frameChildrenSchema.safeParse(fields.data.children);
+        if (!children.success) throw new EngineError("INVALID_PARAMS", children.error.message);
+        fields.data.children = children.data;
+      }
       const id = fields.data.id ?? randomUUID();
       if (knownIds.has(id)) throw new EngineError("DUPLICATE_ID", `Element id already exists: ${id}`);
       knownIds.add(id);
@@ -280,9 +322,35 @@ export class DocumentStore {
     this.ui.selectedIds = copies.filter(el => !("containerId" in el && el.containerId)).map(el => el.id);
     return this.ui.selectedIds;
   }
-  private library(): LibraryItem[] {
-    const items = this.document.cutboardLibrary;
-    return Array.isArray(items) ? items as LibraryItem[] : [];
+  private async migrateLibrary(document: SceneDocument) {
+    if (this.libraryStore) {
+      const result = await this.libraryStore.migrate(document.cutboardLibrary, document.files);
+      this.setLibraryRevision(result.libraryRevision);
+      return;
+    }
+    if (Array.isArray(document.cutboardLibrary) && document.cutboardLibrary.length) {
+      const receipt = hash(JSON.stringify([document.cutboardLibrary, document.files]));
+      if (!this.memoryLibraryMigrations.has(receipt)) {
+        const incoming = parseLibraryDocument({ type: "excalidrawlib", version: 2, libraryItems: document.cutboardLibrary, files: document.files }).items;
+        const known = new Set(this.memoryLibrary.map(item => item.id));
+        this.memoryLibrary = [...this.memoryLibrary, ...incoming.filter(item => !known.has(item.id))];
+        this.memoryLibraryMigrations.add(receipt);
+      }
+    }
+    this.setLibraryRevision(hash(JSON.stringify(this.memoryLibrary)));
+  }
+  private async ensureLibrary() {
+    if (this.libraryReady) return;
+    await this.migrateLibrary(this.document); this.libraryReady = true;
+  }
+  private async readLibrary() {
+    await this.ensureLibrary();
+    if (this.libraryStore) return this.libraryStore.get();
+    return { items: this.memoryLibrary, libraryRevision: this.ui.libraryRevision };
+  }
+  private async librarySelection(ids: string[]) {
+    await this.ensureLibrary();
+    return this.libraryStore ? this.libraryStore.selection(ids) : prepareLibrarySelection(this.memoryLibrary, ids);
   }
   private filesFor(elements: readonly ExcalidrawElement[], files = this.document.files) {
     const ids = new Set(elements.flatMap(el => el.type === "image" && el.fileId ? [el.fileId] : []));
@@ -299,21 +367,17 @@ export class DocumentStore {
     return elements.map(el => el.type === "image" && el.fileId && mapping.get(el.fileId) !== undefined ? newElementWith(el, { fileId: mapping.get(el.fileId)! }) : el);
   }
   private insertElements(incoming: ExcalidrawElement[], files: BinaryFiles, x: number, y: number) {
-    const mapping = new Map<string, string>(), groups = new Map<string, string>();
     const elements = this.mergeImageFiles(incoming, files), bounds = getCommonBounds(elements);
-    const copies = elements.map(el => {
-      const next = duplicateElement(null, groups, el); mapping.set(el.id, next.id);
-      return newElementWith(next, { x: el.x - bounds[0] + x, y: el.y - bounds[1] + y });
-    });
-    this.document.elements.push(...copies);
-    const scene = this.scene(); fixDuplicatedBindingsAfterDuplication(copies, mapping, scene.getNonDeletedElementsMap()); this.install(scene); syncInvalidIndices(this.document.elements);
+    const copies = duplicateElements({ type: "everything", elements, randomizeSeed: true, preserveFrameChildrenOrder: true }).duplicatedElements.map(el => newElementWith(el, { x: el.x - bounds[0] + x, y: el.y - bounds[1] + y }));
+    this.document.elements.push(...copies); syncInvalidIndices(this.document.elements);
     this.ui.selectedIds = copies.filter(el => !("containerId" in el && el.containerId)).map(el => el.id);
     return this.ui.selectedIds;
   }
   private async libraryItems() {
-    const items = this.library();
+    const catalog = await this.readLibrary(), items = catalog.items;
+    this.setLibraryRevision(catalog.libraryRevision);
     for (const id of this.libraryPreviews.keys()) if (!items.some(item => item.id === id)) this.libraryPreviews.delete(id);
-    return Promise.all(items.map(async item => {
+    const previews = await Promise.all(items.map(async item => {
       const files = { ...this.filesFor(item.elements), ...item.files };
       const signature = hash(JSON.stringify([item.elements, files]));
       let cached = this.libraryPreviews.get(item.id);
@@ -325,6 +389,7 @@ export class DocumentStore {
       }
       return { ...clone(item), preview: cached.preview };
     }));
+    return { items: previews, libraryRevision: catalog.libraryRevision, revision: this.revision };
   }
   private async insertImage(bytes: Buffer, mimeType: string, position: { x: number; y: number; width?: number }, customData?: Record<string, unknown>) {
     if (bytes.length > 32 * 1024 * 1024) throw new EngineError("INVALID_PARAMS", "Image must be at most 32 MiB.");
@@ -343,6 +408,88 @@ export class DocumentStore {
   private hit(x: number, y: number, includeLocked = false) {
     const elementsMap = new Map(this.document.elements.map(el => [el.id, el]));
     return [...this.document.elements].reverse().find(el => !el.isDeleted && (includeLocked || !el.locked) && hitElementItself({ element: el, elementsMap, point: pointFrom(x, y), threshold: 8 / this.ui.zoom, overrideShouldTestInside: true }));
+  }
+  private hits(x: number, y: number) {
+    const elementsMap = new Map(this.document.elements.map(el => [el.id, el]));
+    return this.document.elements.filter(isNonDeletedElement).filter(el => !el.locked && !(el.type === "text" && el.containerId) && hitElementItself({ element: el, elementsMap, point: pointFrom(x, y), threshold: 8 / this.ui.zoom, overrideShouldTestInside: true }));
+  }
+  private cycleTarget(p: Params<"ui.pointer">) {
+    if (!p.alt) return null;
+    const selection = this.selectionTool();
+    // The pinned classifier is private to the DOM controller, but has no DOM effects.
+    const classifier: unknown = Reflect.get(selection, "getSelectionCycleTarget");
+    if (typeof classifier !== "function") throw new EngineError("UPSTREAM_HOST_CHANGED", "The upstream selection cycle classifier changed.");
+    const classify = classifier as (event: { altKey: boolean; ctrlKey: boolean; metaKey: boolean; shiftKey: boolean }, hits: ReturnType<DocumentStore["hits"]>) => ReturnType<DocumentStore["hits"]>[number] | null;
+    return classify.call(selection, { altKey: !!p.alt, ctrlKey: !!p.ctrl, metaKey: !!p.ctrl, shiftKey: !!p.shift }, this.hits(p.x, p.y));
+  }
+  private selectionTool() {
+    const values = { state: this.appState(), scene: this.scene(), editorInterface: { formFactor: "desktop", desktopUIMode: "full", userAgent: { isMobileDevice: false, platform: "unknown" }, isTouchScreen: false, canFitSidebar: true, isLandscape: this.ui.width >= this.ui.height } };
+    return new AppSelectionTool(this.selectionHost(values) as unknown as ConstructorParameters<typeof AppSelectionTool>[0]);
+  }
+  private selectionHost(values: Record<string, unknown>) {
+    return new Proxy(values, { get(target, key) {
+      if (typeof key === "string" && Object.hasOwn(target, key)) return target[key];
+      throw new EngineError("UPSTREAM_HOST_CHANGED", `Selection requires a new host property: ${String(key)}`);
+    } });
+  }
+  private duplicateDraggedSelection(gesture: Gesture, p: Params<"ui.pointer">) {
+    const pointer = gesture.selectionPointer;
+    if (!pointer || pointer.hit.hasBeenDuplicated) return;
+    const scene = this.scene();
+    let state = this.appState();
+    const values = {
+      get state() { return state; }, scene, props: { onDuplicate: undefined, gridModeEnabled: undefined },
+      setState: (update: Partial<AppState> | ((previous: AppState) => Partial<AppState>)) => { state = { ...state, ...(typeof update === "function" ? update(state) : update) }; },
+      maybeCacheVisibleGaps: (event: Parameters<typeof isSnappingEnabled>[0]["event"], selectedElements: Parameters<typeof getVisibleGaps>[1], recompute = false) => {
+        if (isSnappingEnabled({ event, app, selectedElements }) && (recompute || !SnapCache.getVisibleGaps())) SnapCache.setVisibleGaps(getVisibleGaps(scene.getNonDeletedElements(), selectedElements, state, scene.getNonDeletedElementsMap()));
+      },
+      maybeCacheReferenceSnapPoints: (event: Parameters<typeof isSnappingEnabled>[0]["event"], selectedElements: Parameters<typeof getReferenceSnapPoints>[1], recompute = false) => {
+        if (isSnappingEnabled({ event, app, selectedElements }) && (recompute || !SnapCache.getReferenceSnapPoints())) SnapCache.setReferenceSnapPoints(getReferenceSnapPoints(scene.getNonDeletedElements(), selectedElements, state, scene.getNonDeletedElementsMap()));
+      },
+    };
+    const app = this.selectionHost(values) as unknown as AppClassProperties;
+    const duplicate = new AppDuplicate(app as unknown as ConstructorParameters<typeof AppDuplicate>[0], { getPointerCount: () => 1 });
+    const event = { clientX: (p.x + state.scrollX) * state.zoom.value + state.offsetLeft, clientY: (p.y + state.scrollY) * state.zoom.value + state.offsetTop, altKey: !!p.alt, ctrlKey: !!p.ctrl, metaKey: false, shiftKey: !!p.shift } as PointerEvent;
+    duplicate.duplicateDraggedSelection(this.selectionHost(pointer) as unknown as PointerDownState, event);
+    this.install(scene); this.setSelection(state);
+    gesture.ids = this.movingElements().map(el => el.id);
+    gesture.originals = [...pointer.originalElements.values()];
+  }
+  private completeDraggedSelection(gesture: Gesture, editText: boolean) {
+    const pointer = gesture.selectionPointer;
+    if (!pointer?.hit.hasBeenDuplicated) return;
+    const scene = this.scene(), callbacks: (() => void)[] = [];
+    let capture: SavedState | null = null;
+    let initialSelection: { kind: "range"; start: number; end: number } | null = null;
+    const values = {
+      scene,
+      setState: (update: Partial<AppState>, callback?: () => void) => {
+        if (typeof update === "function" || Object.keys(update).length) throw new EngineError("UPSTREAM_HOST_CHANGED", "Duplicate completion requires a new editor state update.");
+        if (callback) callbacks.push(callback);
+      },
+      store: { scheduleCapture: () => {
+        if (!capture) throw new EngineError("UPSTREAM_HOST_CHANGED", "Duplicate completion requested capture outside its commit callback.");
+        this.remember(capture); this.checkpointNeeded = true;
+      } },
+      text: { startTextEditing: (options: Parameters<ConstructorParameters<typeof AppDuplicate>[0]["text"]["startTextEditing"]>[0]) => {
+        const text = options.textElement;
+        if (!text) throw new EngineError("UPSTREAM_HOST_CHANGED", "Duplicate completion requires a text element to edit.");
+        this.install(scene); this.startTextSession(text.id, this.capture(), gesture.owner ?? "local");
+        const range = options.initialSelection ?? { start: 0, end: text.originalText.length };
+        this.ui.textSelection = [range.start, range.end]; this.ui.textCaret = range.end;
+        initialSelection = { kind: "range", start: range.start, end: range.end };
+      } },
+    };
+    const duplicate = new AppDuplicate(this.selectionHost(values) as unknown as ConstructorParameters<typeof AppDuplicate>[0], { getPointerCount: () => 0 });
+    duplicate.commitDraggedDuplicates(this.selectionHost(pointer) as unknown as PointerDownState, { editText });
+    this.install(scene);
+    return () => {
+      // Upstream's callbacks run after the drag commit, and may enqueue the text handoff.
+      for (let callback = callbacks.shift(); callback; callback = callbacks.shift()) {
+        capture = this.capture(); callback(); this.install(scene);
+      }
+      return initialSelection ? this.textSessionResult(initialSelection, this.revision + 1) : undefined;
+    };
   }
   private snapping(p: Params<"ui.pointer">, selected: ExcalidrawElement[]) {
     const state = this.appState();
@@ -390,6 +537,13 @@ export class DocumentStore {
     const map = new Map(this.document.elements.map(item => [item.id, item]));
     return LinearElementEditor.getEditorMidPoints(el, map, this.appState()).flatMap((point, index) => point ? [{ index: index + 1, x: point[0], y: point[1] }] : []);
   }
+  private setSelection(state: Pick<AppState, "selectedElementIds" | "selectedGroupIds" | "editingGroupId"> & Partial<Pick<AppState, "selectedLinearElement">>) {
+    this.document.appState = { ...this.document.appState, ...state };
+    this.ui.selectedIds = this.document.elements.filter(el => !el.isDeleted && state.selectedElementIds[el.id] && !("containerId" in el && el.containerId)).map(el => el.id);
+    this.selectedElementIds = state.selectedElementIds; this.selectionKey = [...this.ui.selectedIds].sort().join("\0");
+    this.ui.editingGroupId = state.editingGroupId; this.ui.selectedGroupIds = state.selectedGroupIds;
+    if ("selectedLinearElement" in state) this.setLinearEditor(state.selectedLinearElement ?? null);
+  }
   private setLinearEditor(editor: AppState["selectedLinearElement"]) {
     this.document.appState = { ...this.document.appState, selectedLinearElement: editor };
     this.ui.linearEditing = editor?.isEditing ?? false; this.ui.selectedPointIndices = editor?.selectedPointsIndices ?? [];
@@ -427,8 +581,11 @@ export class DocumentStore {
     }
     const selected = this.document.elements.filter(el => !el.isDeleted && this.ui.selectedIds.includes(el.id));
     const editingText = this.textSession ? this.document.elements.find(el => el.id === this.textSession!.elementId) : undefined;
+    const state = this.appState();
+    const editingTextGeometry = editingText?.type === "text" ? this.textGeometry(editingText) : null;
     const editingLayer = editingText ? await renderEditingLayer(this.document.elements, { ...this.document.appState, theme: this.ui.theme }, this.document.files, editingText.id) : null;
-    return { enginePid: process.pid, revision: this.revision, document: cloneDocument ? clone(this.document) : this.document, ui: { ...clone(this.ui), editingLayer, hints: nativeHints(this.appState(), this.scene(), this.altHeld), editingTextColor: editingText ? tinycolor(applyDarkModeFilter(editingText.strokeColor, this.ui.theme === "dark")).toHex8String() : undefined, selectionBounds: selected.length ? getCommonBounds(selected) : null, selectionAngle: selected.length === 1 ? selected[0]!.angle : 0, croppingElementId: this.document.appState.croppingElementId ?? null, handles: this.selectionHandles(), linearPoints: this.linearPoints(), linearMidpoints: this.linearMidpoints(), background: documentBackground({ ...this.document.appState, theme: this.ui.theme }) }, layers: this.rendered.layers, filePath: this.filePath, dirty: this.dirty, persistenceError: this.persistenceError, recovery: this.recovery, canUndo: this.undoStack.length > 0, canRedo: this.redoStack.length > 0 };
+    const editingTextLayer = editingText && editingTextGeometry?.angle ? await renderEditingTextLayer(this.document.elements, { ...this.document.appState, theme: this.ui.theme }, this.document.files, editingText.id) : null;
+    return { enginePid: process.pid, revision: this.revision, document: cloneDocument ? clone(this.document) : this.document, ui: { ...clone(this.ui), editingGroupId: state.editingGroupId, selectedGroupIds: state.selectedGroupIds, editingTextGeometry, editingLayer, editingTextLayer, hints: nativeHints(state, this.scene(), this.altHeld), editingTextColor: editingText ? tinycolor(applyDarkModeFilter(editingText.strokeColor, this.ui.theme === "dark")).toHex8String() : undefined, selectionBounds: selected.length ? getCommonBounds(selected) : null, selectionAngle: selected.length === 1 ? selected[0]!.angle : 0, croppingElementId: this.document.appState.croppingElementId ?? null, handles: this.selectionHandles(), linearPoints: this.linearPoints(), linearMidpoints: this.linearMidpoints(), background: documentBackground({ ...this.document.appState, theme: this.ui.theme }) }, layers: this.rendered.layers, filePath: this.filePath, dirty: this.dirty, persistenceError: this.persistenceError, recovery: this.recovery, canUndo: this.undoStack.length > 0, canRedo: this.redoStack.length > 0 };
   }
   async execute(methodName: string, input: unknown = {}, context?: { clientId: string }): Promise<unknown> {
     if (!validMethods.has(methodName)) throw new EngineError("METHOD_NOT_FOUND", `Unknown command: ${methodName}`);
@@ -436,7 +593,16 @@ export class DocumentStore {
     const params = parseParams(method, input);
     const owner = context?.clientId ?? "local";
     if (params.expectedRevision !== undefined && params.expectedRevision !== this.revision) throw new EngineError("REVISION_CONFLICT", `Expected revision ${params.expectedRevision}, current revision is ${this.revision}`);
-    const preserveInteraction = ["ping", "commands", "get_actions", "get_context_menu", "select_link_target", "set_link_url", "confirm_element_link", "cancel_element_link", "get_tools", "inspect_file", "follow_link", "get_color_palette", "sample_color", "get_stats", "search", "set_interface", "subscribe", "get_state", "get_scene", "get_selection", "library_get", "asset_search", "asset_list", "asset_cancel", "export_file", "library_export", "ui.key", "ui.pointer", "ui.animate", "set_viewport", "ui.scroll", "begin_text_edit", "update_text", "finish_text_edit", "cancel_gesture", "finalize", "discard_changes"].includes(method);
+    if (this.gesture) {
+      const pointer = method === "ui.pointer" ? parseParams("ui.pointer", input) : null;
+      const competing = owner !== this.gesture.owner;
+      if (competing && (method === "cancel_gesture" || pointer && (pointer.phase !== "down" || this.ui.multiElementId))) throw new EngineError("BUSY", "This gesture belongs to another connected client.");
+      if (pointer?.phase === "down" && !this.ui.multiElementId || competing && method === "ui.key") {
+        if (this.ui.multiElementId) await this.execute("finalize", {}, context); else this.finishGesture();
+        this.revision++; this.refreshDirty();
+      }
+    }
+    const preserveInteraction = ["ping", "commands", "get_actions", "get_context_menu", "select_link_target", "set_link_url", "confirm_element_link", "cancel_element_link", "get_tools", "get_locales", "set_language", "inspect_file", "follow_link", "get_color_palette", "sample_color", "get_stats", "search", "set_interface", "subscribe", "get_state", "get_scene", "get_selection", "library_get", "library_add", "library_remove", "library_import", "asset_search", "asset_list", "asset_cancel", "export_file", "library_export", "ui.key", "ui.pointer", "ui.animate", "set_viewport", "ui.scroll", "begin_text_edit", "update_text", "finish_text_edit", "cancel_gesture", "finalize", "discard_changes"].includes(method);
     if (this.textSession && !preserveInteraction) throw new EngineError("BUSY", `Text element ${this.textSession.elementId} is being edited. Finish or cancel that text session before editing the document.`);
     if (this.textSession && this.textSession.owner !== owner && ["ui.key", "ui.pointer", "update_text", "finish_text_edit"].includes(method) && !(method === "finish_text_edit" && parseParams("finish_text_edit", input).takeover)) throw new EngineError("BUSY", "This text edit belongs to another connected client. Finish it with takeover:true before starting another edit.");
     if (this.flowchartSession && (!preserveInteraction || method === "begin_text_edit" || method === "ui.pointer" && parseParams("ui.pointer", input).phase === "down")) this.flowchartKey({ key: "Control", phase: "up" }, this.flowchartSession.owner);
@@ -447,6 +613,8 @@ export class DocumentStore {
     switch (method) {
       case "ping": return { ready: true, enginePid: process.pid, filePath: this.filePath, revision: this.revision };
       case "commands": return { commands: commandManifest() };
+      case "get_locales": return this.readLocale();
+      case "set_language": return this.readLocale(parseParams("set_language", input).code);
       case "get_color_palette": {
         const { sourceColorPalette, normalizePickerColor } = await import("./color");
         return { ...sourceColorPalette(), color: normalizePickerColor(parseParams("get_color_palette", input).color ?? "#1e1e1e") };
@@ -554,7 +722,7 @@ export class DocumentStore {
           return { ...result, clipboard: { mimeType: result.mimeType, data: result.data, encoding: format === "png" ? "base64" : "utf8" }, revision: this.revision };
         }
         const native = ({ undo: "undo", redo: "redo", elementStats: "get_stats", copy: "copy", cut: "cut", paste: "paste", saveToActiveFile: "save", saveFileToDisk: "save", loadScene: "import_file", addToLibrary: "library_add" } as Record<string, string>)[p.name];
-        if (native) return this.execute(native, p.data ?? {});
+        if (native) return this.execute(native, p.data ?? {}, context);
         const pendingLinear = p.name === "finalize" && this.ui.multiElementId ? this.gesture : null;
         const rollback = this.capture(), before = pendingLinear?.before ?? rollback;
         try {
@@ -566,9 +734,7 @@ export class DocumentStore {
             delete this.ui.snapLines;
           }
           const state = result.appState;
-          this.ui.linearEditing = state.selectedLinearElement?.isEditing ?? false; this.ui.selectedPointIndices = state.selectedLinearElement?.selectedPointsIndices ?? [];
-          this.ui.selectedIds = this.document.elements.filter(el => !el.isDeleted && state.selectedElementIds[el.id] && !("containerId" in el && el.containerId)).map(el => el.id);
-          this.selectedElementIds = state.selectedElementIds; this.selectionKey = [...this.ui.selectedIds].sort().join("\0");
+          this.setSelection(state);
           this.ui.zenMode = state.zenModeEnabled; this.ui.viewMode = state.viewModeEnabled;
           this.ui.statsOpen = !!state.stats.open; this.ui.searchOpen = state.openSidebar?.tab === "search";
           this.ui.shortcutsOpen = state.openDialog?.name === "help"; this.ui.hyperlinkOpen = state.showHyperlinkPopup === "editor";
@@ -598,8 +764,8 @@ export class DocumentStore {
         return searchDocument(this.document.elements, p.query, p.caseSensitive);
       }
       case "get_tools": {
-        const { TOOLS } = await import("@excalidraw/excalidraw/components/Tools");
-        return { tools: tools.map(type => ({ type, label: type === "stickynote" ? "Sticky note" : type === "bucketfill" ? "Bucket fill" : type === "autoshape" ? "Auto shape" : type[0]!.toUpperCase() + type.slice(1), ...(type in TOOLS ? Object.fromEntries(Object.entries(TOOLS[type as keyof typeof TOOLS]).filter(([key]) => key !== "icon")) : {}) })) };
+        const { TOOLS } = await import("@excalidraw/excalidraw/components/Tools"), { t } = await import("@excalidraw/excalidraw/i18n");
+        return { tools: tools.map(type => ({ type, label: capitalizeString(t(`toolBar.${type}`)), ...(type in TOOLS ? Object.fromEntries(Object.entries(TOOLS[type as keyof typeof TOOLS]).filter(([key]) => key !== "icon")) : {}) })) };
       }
       case "cancel_gesture": {
         this.laser.clear(); this.ui.laserActive = false; this.ui.laserOutlines = [];
@@ -626,6 +792,28 @@ export class DocumentStore {
           return { ignored: true, revision: this.revision };
         }
         if (this.ui.multiElementId && ["escape", "enter"].includes(p.key.toLowerCase())) return this.execute("finalize", {}, context);
+        if (!this.textSession && ["enter", "escape"].includes(p.key.toLowerCase()) && this.document.appState.croppingElementId) {
+          this.finishGesture(); this.document.appState = { ...this.document.appState, croppingElementId: null };
+          this.revision++; this.refreshDirty(); return { handled: true, croppingElementId: null, revision: this.revision };
+        }
+        if (!this.textSession && p.key.toLowerCase() === "enter") {
+          const scene = this.scene(), state = this.appState(), selected = scene.getSelectedElements(state);
+          const element = selected.length === 1 ? selected[0] : null;
+          if (element?.type === "image") return this.execute("run_action", { name: "cropEditor" }, context);
+          if (element && !this.ui.viewMode) {
+            if (p.ctrl || element.type === "line") {
+              if (isLinearElement(element) && !isElbowArrow(element) && (!state.selectedLinearElement?.isEditing || state.selectedLinearElement.elementId !== element.id)) return this.execute("run_action", { name: "toggleLinearEditor" }, context);
+              return { handled: true, revision: this.revision };
+            }
+            if (element.type === "text" || isValidTextContainer(element)) {
+              const center = getContainerCenter(element, scene.getNonDeletedElementsMap());
+              await this.execute("begin_text_edit", { id: element.id, x: center.x, y: center.y }, context);
+              this.ui.textSelection = [0, this.ui.textCaret!];
+              return this.textSessionResult({ kind: "all" });
+            }
+            if (isFrameLikeElement(element)) return { editFrameId: element.id, name: element.name ?? "", revision: this.revision };
+          }
+        }
         if (!this.textSession && !(this.gesture && p.key.toLowerCase() === "escape") && !["left", "right", "up", "down", "arrowleft", "arrowright", "arrowup", "arrowdown"].includes(p.key.toLowerCase()) && !(p.ctrl && ["c", "x", "v"].includes(p.key.toLowerCase()))) {
           const shortcut = await resolveShortcut({ elements: this.document.elements, appState: this.appState() }, p);
           if (shortcut && "action" in shortcut) return this.execute("run_action", { name: shortcut.action });
@@ -651,7 +839,7 @@ export class DocumentStore {
         let id = target?.type === "text" ? target.id : target?.boundElements?.find(item => item.type === "text")?.id;
         if (!id) { const result = this.apply("add_text", { text: "", x: p.x, y: p.y, style: p.style, containerId: target?.id }) as { ids: string[] }; id = result.ids[0]!; }
         this.startTextSession(id, before, owner); this.revision++; this.checkpointNeeded = true; this.refreshDirty();
-        return { sessionId: this.textSession!.id, elementId: id, text: this.textContent(id), revision: this.revision };
+        return this.textSessionResult();
       }
       case "update_text": {
         const p = parseParams("update_text", input);
@@ -697,9 +885,10 @@ export class DocumentStore {
           try { body = await readFile(this.filePath, "utf8"); } catch (error) { if (!isMissing(error)) throw error; }
         }
         const fresh = new DocumentStore(body === null ? undefined : parseDocument(JSON.parse(body)));
+        await this.ensureLibrary(); await this.migrateLibrary(fresh.document);
         if (this.filePath) await removeRecoveryJournal(recoveryJournalPath(this.filePath));
-        const { width, height, assetCatalogRevision } = this.ui;
-        this.document = fresh.document; this.ui = { ...fresh.ui, width, height, assetCatalogRevision };
+        const { width, height, assetCatalogRevision, libraryRevision, localeRevision } = this.ui;
+        this.document = fresh.document; this.ui = { ...fresh.ui, width, height, assetCatalogRevision, libraryRevision, localeRevision };
         this.diskHash = body === null ? null : hash(body); this.savedHash = fresh.savedHash;
         this.undoStack = []; this.redoStack = []; this.gesture = null; this.textSession = null; this.laser.clear(); this.clearFlowchart(); this.selectionKey = null;
         this.recovery = null; this.recoveryHash = null; this.checkpointNeeded = false; this.persistenceError = null; this.dirty = false; this.rendered = null; this.revision++;
@@ -713,32 +902,60 @@ export class DocumentStore {
       case "import_file": {
         const p = parseParams("import_file", input);
         const next = await importDocument(p.path);
+        await this.ensureLibrary(); await this.migrateLibrary(next);
         const before = this.capture();
         this.document = next; this.ui.selectedIds = []; this.selectionKey = null;
         if (this.documentHash(before.document) !== this.documentHash()) this.remember(before);
         this.persistenceError = null; this.checkpointNeeded = true; this.revision++; this.refreshDirty();
         return { importedPath: resolve(p.path), filePath: this.filePath, revision: this.revision, count: next.elements.length };
       }
-      case "library_get": return { items: await this.libraryItems() };
+      case "library_get": return this.libraryItems();
+      case "library_add": {
+        await this.ensureLibrary();
+        const p = parseParams("library_add", input), elements = clone(this.selected(p.ids));
+        if (!elements.length) throw new EngineError("EMPTY_SELECTION", "Select elements to add to the library.");
+        const files = this.filesFor(elements);
+        if (this.libraryStore) {
+          const result = await this.libraryStore.add({ elements, files, name: p.name });
+          this.setLibraryRevision(result.libraryRevision); return { ...result, revision: this.revision };
+        }
+        const item = parseLibraryDocument({ type: "excalidrawlib", version: 2, libraryItems: [{ id: randomUUID(), name: p.name ?? "Untitled", elements, files, created: Date.now() }] }).items[0]!;
+        this.memoryLibrary = [item, ...this.memoryLibrary]; this.setLibraryRevision(hash(JSON.stringify(this.memoryLibrary)));
+        return { id: item.id, added: 1, libraryRevision: this.ui.libraryRevision, revision: this.revision };
+      }
+      case "library_remove": {
+        await this.ensureLibrary();
+        const p = parseParams("library_remove", input), ids = p.ids ?? [p.id!];
+        if (this.libraryStore) {
+          const result = await this.libraryStore.remove(ids); this.setLibraryRevision(result.libraryRevision); return { ...result, revision: this.revision };
+        }
+        for (const id of ids) if (!this.memoryLibrary.some(item => item.id === id)) throw new EngineError("NOT_FOUND", `Unknown library item: ${id}`);
+        this.memoryLibrary = this.memoryLibrary.filter(item => !ids.includes(item.id)); this.setLibraryRevision(hash(JSON.stringify(this.memoryLibrary)));
+        return { removed: new Set(ids).size, libraryRevision: this.ui.libraryRevision, revision: this.revision };
+      }
       case "library_import": {
+        await this.ensureLibrary();
         const p = parseParams("library_import", input);
-        const imported = await importLibrary(p.path);
-        const raw: unknown = JSON.parse(await readFile(p.path, "utf8"));
-        const files = parseDocument({ type: "excalidraw", elements: [], files: raw && typeof raw === "object" && "files" in raw ? raw.files : {} }).files;
-        const before = this.capture();
-        const items = imported.map(item => ({ ...item, id: randomUUID(), name: "Imported", elements: [...item.elements], files: this.filesFor(item.elements, files) }));
-        this.document.cutboardLibrary = [...this.library(), ...items]; this.remember(before); this.revision++; this.checkpointNeeded = true; this.refreshDirty();
-        return { count: items.length };
+        if (this.libraryStore) {
+          const result = await this.libraryStore.import(p.path); this.setLibraryRevision(result.libraryRevision); return { ...result, revision: this.revision };
+        }
+        const imported = parseLibraryDocument(JSON.parse(await readFile(p.path, "utf8"))).items;
+        this.memoryLibrary = [...imported, ...this.memoryLibrary]; this.setLibraryRevision(hash(JSON.stringify(this.memoryLibrary)));
+        return { count: imported.length, added: imported.length, libraryRevision: this.ui.libraryRevision, revision: this.revision };
       }
       case "library_export": {
+        await this.ensureLibrary();
         const p = parseParams("library_export", input);
-        const files = Object.assign({}, ...this.library().map(item => ({ ...this.filesFor(item.elements), ...item.files }))) as BinaryFiles;
-        await atomicWrite(resolve(p.path), JSON.stringify({ type: "excalidrawlib", version: 2, source: "cutboard-native", libraryItems: this.library().map(item => ({ ...item, status: "unpublished" })), files }, null, 2));
-        return { path: resolve(p.path), count: this.library().length };
+        if (this.libraryStore) { const result = await this.libraryStore.export(p.path); this.setLibraryRevision(result.libraryRevision); return { ...result, revision: this.revision }; }
+        await atomicWrite(resolve(p.path), (await import("./files")).serializeLibrary(this.memoryLibrary));
+        return { path: resolve(p.path), count: this.memoryLibrary.length, libraryRevision: this.ui.libraryRevision, revision: this.revision };
       }
     }
-    const before = this.capture();
     const pointerRequest = method === "ui.pointer";
+    const pointer = pointerRequest ? parseParams("ui.pointer", input) : null;
+    const movingGesture = pointer?.phase === "move" ? this.gesture : null;
+    const before = movingGesture?.before ?? this.capture();
+    const beforeTheme = this.ui.theme, beforeEditingText = this.ui.editingTextId;
     const beforeVersion = pointerRequest ? getSceneVersion(this.document.elements) : null;
     const beforeHash = pointerRequest ? null : this.documentHash();
     const beforeUi = JSON.stringify(this.ui);
@@ -752,10 +969,10 @@ export class DocumentStore {
           if (!file) throw new EngineError("NOT_FOUND", "The image source is missing.");
           const decoded = await loadImage(file.dataURL); this.imageSizes.set(image.fileId, { width: decoded.width, height: decoded.height });
         }
-        const pointer = parseParams("ui.pointer", input);
-        result = this.pointer(pointer, before, owner);
+        result = this.pointer(pointer!, before, owner);
+        if (pointer!.phase === "down" && this.gesture) this.gesture.owner = owner;
         if (result && typeof result === "object" && "finalizeLinear" in result) return this.execute("run_action", { name: "finalize" }, context);
-        if (pointer.phase === "down") {
+        if (pointer!.phase === "down") {
           const gesture = this.gesture, element = gesture?.draftId ? this.document.elements.find(el => el.id === gesture.draftId) : null;
           const latest = this.ui.multiElementId || gesture && (["move", "marquee", "resize", "rotate", "crop"].includes(gesture.kind) || gesture.kind === "create" && element?.type !== "freedraw");
           result = { ...(result && typeof result === "object" ? result : {}), pointerMode: latest ? "latest" : "samples" };
@@ -768,18 +985,37 @@ export class DocumentStore {
         const state = source.pop();
         if (state) { target.push(before); this.restoreHistory(state); }
         result = { changed: !!state };
+      } else if (method === "library_insert") {
+        const p = parseParams("library_insert", input), selection = await this.librarySelection(p.ids ?? [p.id!]);
+        result = { ids: this.insertElements(selection.elements, selection.files, p.x, p.y) };
+      } else if (method === "batch") {
+        const p = parseParams("batch", input), results: unknown[] = [];
+        for (const item of p.commands) {
+          if (!contentMethods.has(item.method) || item.method === "batch") throw new EngineError("INVALID_PARAMS", `Command ${item.method} is not a document mutation allowed inside a batch.`);
+          if (item.method === "library_insert") {
+            const entry = parseParams("library_insert", item.params), selection = await this.librarySelection(entry.ids ?? [entry.id!]);
+            results.push({ ids: this.insertElements(selection.elements, selection.files, entry.x, entry.y) });
+          } else results.push(this.apply(item.method as Method, item.params ?? {}));
+        }
+        result = { results };
       } else result = this.apply(method, input);
       const changed = pointerRequest ? getSceneVersion(this.document.elements) !== beforeVersion : this.documentHash() !== beforeHash;
       if (changed && !this.gesture) this.checkpointNeeded = true;
       if (changed && (contentMethods.has(method) || method === "ui.key" && !this.textSession && !["z", "y", "escape", "enter"].includes(parseParams("ui.key", input).key.toLowerCase()))) this.remember(before);
       if (changed || JSON.stringify(this.ui) !== beforeUi) {
         this.revision++;
-        if (!changed && before.ui.theme === this.ui.theme && before.ui.editingTextId === this.ui.editingTextId && this.rendered) this.rendered.revision = this.revision;
+        if (!changed && beforeTheme === this.ui.theme && beforeEditingText === this.ui.editingTextId && this.rendered) this.rendered.revision = this.revision;
       }
       if (pointerRequest && (this.gesture || this.textSession)) this.dirty ||= changed;
       else this.refreshDirty();
       return { ...(result && typeof result === "object" ? result : { value: result }), revision: this.revision };
-    } catch (error) { this.restore(before); throw error; }
+    } catch (error) {
+      if (movingGesture && this.gesture === movingGesture) {
+        this.cancelGesture(); this.revision++; this.refreshDirty();
+        throw new EngineError(error instanceof EngineError ? error.code : "GESTURE_FAILED", `The gesture was canceled: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      this.restore(before); throw error;
+    }
   }
   private apply(method: Method, input: unknown): unknown {
     switch (method) {
@@ -844,12 +1080,7 @@ export class DocumentStore {
         try { data = JSON.parse(p.text); } catch { return this.apply("add_text", { text: p.text, x: p.x, y: p.y }); }
         if (!data || typeof data !== "object" || !("elements" in data) || !Array.isArray(data.elements)) return this.apply("add_text", { text: p.text, x: p.x, y: p.y });
         const incoming = parseDocument({ type: "excalidraw", version: 2, source: "clipboard", elements: data.elements, files: "files" in data ? data.files : {} });
-        const library = this.library();
-        const item: LibraryItem = { id: randomUUID(), name: "Clipboard", elements: incoming.elements, files: incoming.files, created: Date.now() };
-        this.document.cutboardLibrary = [...library, item];
-        const result = this.apply("library_insert", { id: item.id, x: p.x, y: p.y });
-        this.document.cutboardLibrary = library;
-        return result;
+        return { ids: this.insertElements(incoming.elements, incoming.files, p.x, p.y) };
       }
       case "select": {
         const p = parseParams(method, input); if (this.ui.elementLink) return this.selectLinkTarget(p.ids);
@@ -882,14 +1113,14 @@ export class DocumentStore {
         this.install(scene); return { id: el.id, points: el.points };
       }
       case "set_style": {
-        const style = parseParams(method, input).style;
-        const parsed = elementFieldsSchema.safeParse(style);
+        const p = parseParams(method, input), parsed = elementFieldsSchema.safeParse(p.style);
         if (!parsed.success) throw new EngineError("INVALID_PARAMS", parsed.error.message);
+        const targets = this.selected(p.ids);
         this.ui.style = { ...this.ui.style, ...parsed.data };
         const scene = this.scene();
-        for (const el of this.selected()) this.patch(el.id, parsed.data, true, scene);
+        for (const el of targets) this.patch(el.id, parsed.data, true, scene);
         this.install(scene);
-        return { style: this.ui.style };
+        return { style: this.ui.style, ids: targets.map(el => el.id) };
       }
       case "set_viewport": {
         const p = parseParams(method, input);
@@ -972,30 +1203,12 @@ export class DocumentStore {
         if (p.label) this.apply("add_text", { text: p.label, containerId: arrow.id });
         return { ids, arrowId: arrow.id };
       }
-      case "batch": {
-        const p = parseParams(method, input);
-        return { results: p.commands.map(item => {
-          if (!contentMethods.has(item.method) || item.method === "batch") throw new EngineError("INVALID_PARAMS", `Command ${item.method} is not a document mutation allowed inside a batch.`);
-          return this.apply(item.method as Method, item.params ?? {});
-        }) };
-      }
-      case "library_add": {
-        const p = parseParams(method, input), elements = clone(this.selected(p.ids)); const item: LibraryItem = { id: randomUUID(), name: p.name ?? "Untitled", elements, files: this.filesFor(elements), created: Date.now() };
-        this.document.cutboardLibrary = [...this.library(), item]; return { id: item.id };
-      }
-      case "library_remove": {
-        const p = parseParams(method, input); if (!this.library().some(item => item.id === p.id)) throw new EngineError("NOT_FOUND", "Unknown library item.");
-        this.document.cutboardLibrary = this.library().filter(item => item.id !== p.id); return {};
-      }
-      case "library_insert": {
-        const p = parseParams(method, input), item = this.library().find(item => item.id === p.id); if (!item) throw new EngineError("NOT_FOUND", "Unknown library item.");
-        return { ids: this.insertElements(item.elements, item.files ?? this.filesFor(item.elements), p.x, p.y) };
-      }
       default: throw new EngineError("METHOD_NOT_FOUND", `Cannot mutate with ${method}`);
     }
   }
-  private finishGesture() {
+  private finishGesture(editDuplicatedText = false) {
     if (!this.gesture) return;
+    const completeDuplicate = this.completeDraggedSelection(this.gesture, editDuplicatedText);
     if (this.gesture.kind === "create" && this.gesture.draftId && this.ui.tool === "autoshape") {
       const draftId = this.gesture.draftId, gesture = this.gesture, scene = this.scene();
       const recognized = convertToShape((gesture.points ?? []).map(point => pointFrom(gesture.x + point[0], gesture.y + point[1])), this.appState(), scene.getNonDeletedElementsMap(), null, scene.getNonDeletedFramesLikes());
@@ -1006,6 +1219,7 @@ export class DocumentStore {
     if (this.documentHash(this.gesture.before.document) !== this.documentHash()) { this.remember(this.gesture.before); this.checkpointNeeded = true; }
     this.gesture = null; SnapCache.destroy(); this.snappingReady = false;
     delete this.ui.snapLines; delete this.ui.marquee; delete this.ui.lassoPath;
+    return completeDuplicate?.();
   }
   private cancelGesture() {
     if (!this.gesture) return false;
@@ -1035,6 +1249,15 @@ export class DocumentStore {
     this.document.elements = elements;
     syncInvalidIndices(elements);
   }
+  private textGeometry(text: ExcalidrawTextElement) {
+    const map = new Map(this.document.elements.map(el => [el.id, el])), container = getContainerElement(text, map);
+    const { x, y } = container && isBoundToContainer(text) ? computeBoundTextPosition(container, text, map) : text;
+    return {
+      x, y, width: text.width, height: text.height, angle: getTextElementAngle(text, container),
+      center: { x: x + text.width / 2, y: y + text.height / 2 }, autoResize: text.autoResize,
+      inputWidth: text.width + (container ? 0.5 : 0), wrapWidth: container ? getBoundTextMaxWidth(container, text) : text.autoResize ? null : text.width,
+    };
+  }
   private textContent(id: string) {
     const el = this.require(id);
     if (el.type !== "text") throw new EngineError("INVALID_PARAMS", "Text editing requires a text element.");
@@ -1045,6 +1268,11 @@ export class DocumentStore {
     this.ui.editingTextId = id; this.ui.textSessionId = this.textSession.id; this.ui.textSessionRevision = this.revision + 1; this.ui.textCaret = this.textContent(id).length;
     const text = this.require(id);
     this.ui.selectedIds = [text.type === "text" && text.containerId ? text.containerId : id]; this.ui.tool = "selection";
+  }
+  private textSessionResult(initialSelection?: { kind: "all" } | { kind: "point"; x: number; y: number } | { kind: "range"; start: number; end: number }, revision = this.revision) {
+    const session = this.textSession;
+    if (!session) throw new EngineError("NO_TEXT_SESSION", "There is no active text edit.");
+    return { sessionId: session.id, elementId: session.elementId, text: this.textContent(session.elementId), revision, ...(initialSelection ? { initialSelection } : {}) };
   }
   private commitText() {
     if (!this.textSession) return;
@@ -1185,12 +1413,21 @@ export class DocumentStore {
       this.commitText(); SnapCache.destroy(); this.snappingReady = false;
       const before = beforeState ?? this.capture();
       const hit = this.hit(x, y);
-      if (p.clickCount === 2 && hit && isLinearElement(hit) && isNonDeletedElement(hit) && !isElbowArrow(hit)) {
+      const selectionHit = hit?.type === "text" && hit.containerId ? this.require(hit.containerId) : hit;
+      const cycleTarget = this.ui.tool === "selection" ? this.cycleTarget(p) : null;
+      if (p.clickCount === 2 && !p.alt && this.ui.tool === this.appState().preferredSelectionTool.type && selectionHit) {
+        const state = this.appState(), group = getSelectedGroupIdForElement(selectionHit, state.selectedGroupIds);
+        if (group) {
+          this.setSelection(selectGroupsForSelectedElements({ editingGroupId: group, selectedElementIds: { [selectionHit.id]: true } }, this.document.elements.filter(isNonDeletedElement), state, null));
+          return { editingGroupId: group };
+        }
+      }
+      if (p.clickCount === 2 && !p.alt && hit && isLinearElement(hit) && isNonDeletedElement(hit) && !isElbowArrow(hit)) {
         this.ui.selectedIds = [hit.id]; this.setLinearEditor(new LinearElementEditor(hit, new Map(this.document.elements.map(el => [el.id, el])), true));
         return { linearEditing: true };
       }
-      if (p.clickCount === 2 && hit?.type === "image") { this.document.appState = { ...this.document.appState, croppingElementId: hit.id }; this.ui.selectedIds = [hit.id]; return {}; }
-      if (this.ui.tool === "text" || p.clickCount === 2 && (!hit || !isLinearElement(hit))) {
+      if (p.clickCount === 2 && !p.alt && hit?.type === "image") { this.document.appState = { ...this.document.appState, croppingElementId: hit.id }; this.ui.selectedIds = [hit.id]; return {}; }
+      if (this.ui.tool === "text" || p.clickCount === 2 && !p.alt && (!hit || !isLinearElement(hit))) {
         const target = hit && (hit.type === "text" || isTextBindableContainer(hit)) ? hit : null;
         let textId = target?.type === "text" ? target.id : target?.boundElements?.find(item => item.type === "text")?.id;
         if (!textId) {
@@ -1198,7 +1435,8 @@ export class DocumentStore {
           textId = result.ids[0]!;
         }
         this.startTextSession(textId, before, owner);
-        return { sessionId: this.textSession!.id, elementId: textId, text: this.textContent(textId), revision: this.revision + 1 };
+        if (p.clickCount === 2) this.ui.textSelection = [0, this.ui.textCaret!];
+        return this.textSessionResult(p.clickCount === 2 ? { kind: "all" } : { kind: "point", x: p.x, y: p.y }, this.revision + 1);
       }
       if (this.ui.tool === "lasso") { this.ui.lassoPath = [[x, y]]; this.gesture = { before, x, y, ids: p.shift ? [...this.ui.selectedIds] : [], kind: "lasso", points: [[x, y]] }; return {}; }
       if (this.ui.tool === "bucketfill") { this.gesture = { before, x, y, ids: [], kind: "bucket" }; return {}; }
@@ -1221,17 +1459,30 @@ export class DocumentStore {
             }
           }
         }
-        const handle = this.selectionHandles().find(handle => x >= handle.x && x <= handle.x + handle.width && y >= handle.y && y <= handle.y + handle.height);
-        if (handle) { this.gesture = { before, x, y, ids: [...this.ui.selectedIds], kind: handle.kind === "rotation" ? "rotate" : this.ui.selectedIds.length === 1 && this.document.appState.croppingElementId === this.ui.selectedIds[0] ? "crop" : "resize", handle: handle.kind }; return {}; }
-        if (hit) {
-          const group = hit.groupIds.at(-1);
-          const picked = group ? this.document.elements.filter(el => !el.isDeleted && el.groupIds.includes(group)).map(el => el.id) : [hit.id];
-          if (p.shift) this.ui.selectedIds = this.ui.selectedIds.includes(hit.id) ? this.ui.selectedIds.filter(id => !picked.includes(id)) : [...new Set([...this.ui.selectedIds, ...picked])];
-          else if (!this.ui.selectedIds.includes(hit.id)) this.ui.selectedIds = picked;
-          if (p.alt) this.duplicate(this.ui.selectedIds, 0, 0);
+        const selected = this.document.elements.filter(isNonDeletedElement).filter(el => this.ui.selectedIds.includes(el.id));
+        const handle = selected.every(el => el.locked) ? null : this.selectionTool().getTransformHandleAt(selected, p.x, p.y, "mouse");
+        if (handle) {
+          const kind = handle.transformHandleType;
+          this.gesture = { before, x, y, ids: [...this.ui.selectedIds], kind: kind === "rotation" ? "rotate" : this.ui.selectedIds.length === 1 && this.document.appState.croppingElementId === this.ui.selectedIds[0] ? "crop" : "resize", handle: kind, resizeOffset: getResizeOffsetXY(kind, selected, new Map(this.document.elements.map(el => [el.id, el])), p.x, p.y), pointerOrigin: { x: p.x, y: p.y }, cycleTargetId: kind !== "rotation" ? cycleTarget?.id : undefined }; return {};
+        }
+        if (selectionHit && isNonDeletedElement(selectionHit)) {
+          const state = this.appState(), elements = this.document.elements.filter(isNonDeletedElement);
+          const outsideGroup = !!state.editingGroupId && !selectionHit.groupIds.includes(state.editingGroupId);
+          const selectionState = outsideGroup ? { ...state, editingGroupId: null, selectedElementIds: {}, selectedGroupIds: {} } : state;
+          if (!cycleTarget) {
+            if (p.ctrl) this.setSelection(getSelectionStateForElements([selectionHit], elements, selectionState, true));
+            else if (p.shift) this.setSelection(selectionState.selectedElementIds[selectionHit.id] ? getSelectionStateRemovingElements([selectionHit], elements, selectionState) : getSelectionStateAddingElements([selectionHit], elements, selectionState));
+            else if (!selectionState.selectedElementIds[selectionHit.id]) this.setSelection(getSelectionStateForElements([selectionHit], elements, selectionState));
+          }
           const moving = this.movingElements();
-          this.gesture = { before, x, y, ids: [...new Set(moving.map(el => el.id))], originals: p.alt ? clone(this.document.elements) : before.document.elements, kind: "move" };
-        } else { if (!p.shift) this.ui.selectedIds = []; this.ui.marquee = [x, y, x, y]; this.gesture = { before, x, y, ids: [...this.ui.selectedIds], kind: "marquee" }; }
+          this.gesture = { before, x, y, ids: [...new Set(moving.map(el => el.id))], originals: before.document.elements, kind: "move", cycleTargetId: cycleTarget?.id, pointerOrigin: { x: p.x, y: p.y },
+            selectionPointer: {
+              originalElements: new Map(before.document.elements.filter(isNonDeletedElement).map(el => [el.id, el])),
+              hit: { element: selectionHit, allHitElements: this.hits(p.x, p.y), wasAddedToSelection: !state.selectedElementIds[selectionHit.id] && !cycleTarget, cycleTarget, hasBeenDuplicated: false, advancedListMarkers: [], editedTextId: null, hasHitCommonBoundingBoxOfSelectedElements: false, arrowLabel: false },
+              drag: { hasOccurred: false, offset: null, origin: { x, y }, lastOffset: { x: 0, y: 0 }, blockDragging: false },
+            },
+          };
+        } else { if (!p.shift) this.setSelection(getSelectionStateForElements([], this.document.elements.filter(isNonDeletedElement), this.appState())); this.ui.marquee = [x, y, x, y]; this.gesture = { before, x, y, ids: [...this.ui.selectedIds], kind: "marquee" }; }
         return {};
       }
       if (this.ui.tool === "eraser") { if (hit) this.apply("delete_elements", { ids: [hit.id] }); this.gesture = { before, x, y, ids: [], kind: "erase" }; return {}; }
@@ -1255,14 +1506,31 @@ export class DocumentStore {
     const gesture = this.gesture;
     if (!gesture) return {};
     const dx = x - gesture.x, dy = y - gesture.y;
+    if (["move", "resize"].includes(gesture.kind) && !gesture.moved) {
+      const origin = gesture.pointerOrigin ?? gesture;
+      const pendingClick = p.phase === "up" && !!gesture.cycleTargetId || p.alt && (p.phase === "up" || Math.hypot(p.x - origin.x, p.y - origin.y) * this.ui.zoom < DRAGGING_THRESHOLD);
+      if (pendingClick) {
+        if (p.phase === "up") {
+          const target = gesture.cycleTargetId ? this.document.elements.filter(isNonDeletedElement).find(el => el.id === gesture.cycleTargetId) : null;
+          if (target) this.setSelection(getSelectionStateForElements([target], this.document.elements.filter(isNonDeletedElement), this.appState()));
+          this.finishGesture();
+        }
+        return {};
+      }
+      gesture.moved = true;
+      if (gesture.selectionPointer) gesture.selectionPointer.drag.hasOccurred = true;
+    }
     if (gesture.kind === "move") {
       const selected = new Set(gesture.ids), originals = gesture.originals ?? gesture.before.document.elements;
       const targets = originals.filter(el => selected.has(el.id)), { app, event } = this.snapping(p, targets);
-      const snapped = snapDraggedElements(originals, { x: dx, y: dy }, app, event, new Map(this.document.elements.map(el => [el.id, el])));
+      const origin = gesture.selectionPointer?.drag.origin ?? gesture;
+      const offset = { x: x - origin.x, y: y - origin.y };
+      const snapped = snapDraggedElements(originals, offset, app, event, new Map(this.document.elements.map(el => [el.id, el])));
       this.ui.snapLines = snapped.snapLines;
       const scene = this.scene();
-      for (const el of originals) if (selected.has(el.id) && !el.locked) this.patch(el.id, { x: el.x + dx + snapped.snapOffset.x, y: el.y + dy + snapped.snapOffset.y }, true, scene);
+      for (const el of originals) if (selected.has(el.id) && !el.locked) this.patch(el.id, { x: el.x + offset.x + snapped.snapOffset.x, y: el.y + offset.y + snapped.snapOffset.y }, true, scene);
       this.install(scene);
+      if (p.phase === "move" && p.alt) this.duplicateDraggedSelection(gesture, p);
     }
     if (gesture.kind === "create" && gesture.draftId) {
       const el = this.require(gesture.draftId);
@@ -1295,7 +1563,7 @@ export class DocumentStore {
       const { app, event } = this.snapping(p, selected);
       const snapped = gesture.kind === "resize" ? snapResizingElements(selected, [...original.values()].filter(el => gesture.ids.includes(el.id)), app, event, { x: dx, y: dy }, gesture.handle ?? false) : { snapOffset: { x: 0, y: 0 }, snapLines: [] };
       this.ui.snapLines = snapped.snapLines;
-      transformElements(original, gesture.handle ?? (gesture.kind === "rotate" ? "rotation" : "se"), selected, scene, !!p.shift, !!p.alt, !!p.shift, x + snapped.snapOffset.x, y + snapped.snapOffset.y, (bounds[0] + bounds[2]) / 2, (bounds[1] + bounds[3]) / 2, renderEnvironment());
+      transformElements(original, gesture.handle ?? (gesture.kind === "rotate" ? "rotation" : "se"), selected, scene, !!p.shift, !!p.alt, !!p.shift, x - (gesture.resizeOffset?.[0] ?? 0) + snapped.snapOffset.x, y - (gesture.resizeOffset?.[1] ?? 0) + snapped.snapOffset.y, (bounds[0] + bounds[2]) / 2, (bounds[1] + bounds[3]) / 2, renderEnvironment());
       this.install(scene);
     }
     if (gesture.kind === "midpoint") {
@@ -1380,7 +1648,7 @@ export class DocumentStore {
       if (!this.ui.toolLocked && !["freedraw", "bucketfill", "lasso", "autoshape"].includes(this.ui.tool)) this.ui.tool = this.appState().preferredSelectionTool.type;
       if (this.ui.toolLocked && gesture.kind === "create") this.ui.selectedIds = [];
       this.document.appState = { ...this.document.appState, newElement: null, multiElement: null };
-      this.finishGesture();
+      return this.finishGesture(true) ?? {};
     }
     return {};
   }
@@ -1437,8 +1705,7 @@ export class DocumentStore {
       if (key === "a") this.ui.selectedIds = this.document.elements.filter(el => !el.isDeleted && !el.locked).map(el => el.id);
       else if (key === "c" || key === "x") { this.clipboard = clone(this.selected()); if (key === "x") this.apply("delete_elements", {}); }
       else if (key === "v" && this.clipboard.length) {
-        const item: LibraryItem = { id: "clipboard", name: "Clipboard", elements: this.clipboard, created: Date.now() };
-        const previous = this.library(); this.document.cutboardLibrary = [...previous, item]; this.apply("library_insert", { id: item.id, x: this.clipboard[0]!.x + 20, y: this.clipboard[0]!.y + 20 }); this.document.cutboardLibrary = previous;
+        this.insertElements(this.clipboard, this.filesFor(this.clipboard), this.clipboard[0]!.x + 20, this.clipboard[0]!.y + 20);
       }
       else if (key === "d") this.apply("duplicate", {});
       else if (key === "g") this.apply(p.shift ? "ungroup" : "group", {});

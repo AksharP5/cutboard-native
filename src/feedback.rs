@@ -87,6 +87,9 @@ pub fn paint(
         );
     }
     for field in ["handles", "linearPoints", "linearMidpoints"] {
+        if field == "handles" && ui["editingTextId"].is_string() {
+            continue;
+        }
         if let Some(handles) = ui[field].as_array() {
             for h in handles {
                 let (Some(x), Some(y)) = (h["x"].as_f64(), h["y"].as_f64()) else {

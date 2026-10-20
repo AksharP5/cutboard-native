@@ -10,6 +10,8 @@ import { parseDocument } from "../engine/files";
 import { startServer } from "../engine/server";
 import { StateSubscription, type DocumentSnapshot } from "../engine/subscription";
 import { EngineClient } from "../agent/client";
+import { LibraryStore } from "../engine/library";
+import { LocaleStore } from "../engine/locale";
 
 type Patch = ReturnType<StateSubscription["encode"]>["patch"];
 async function fullState(store: DocumentStore) {
@@ -20,7 +22,7 @@ async function fullState(store: DocumentStore) {
 
 test("incremental native subscriptions retain full clients and send only one dragged layer", async () => {
   const directory = await mkdtemp(join(tmpdir(), "cutboard-subscription-"));
-  const server = await startServer({ socket: join(directory, "engine.sock"), file: join(directory, "drawing.excalidraw"), autosave: false });
+  const server = await startServer({ socket: join(directory, "engine.sock"), file: join(directory, "drawing.excalidraw"), autosave: false, library: new LibraryStore(join(directory, "library")), locale: new LocaleStore(join(directory, "preferences")) });
   const client = await EngineClient.connect({ socket: server.socketPath, start: false });
   const native = createConnection(server.socketPath);
   const legacy = createConnection(server.socketPath);

@@ -21,7 +21,7 @@ jobs:
       - run: bun run typecheck
       - name: Configure Chromium for isolated fixture tests
         run: |
-          browser=$(command -v chromium || command -v chromium-browser || command -v google-chrome)
+          browser=$(command -v google-chrome || command -v chromium || command -v chromium-browser)
           mkdir -p "$RUNNER_TEMP/cutboard-browser"
           cat > "$RUNNER_TEMP/cutboard-browser/chromium" <<'SH'
           #!/bin/sh
@@ -30,6 +30,17 @@ jobs:
           chmod +x "$RUNNER_TEMP/cutboard-browser/chromium"
           echo "CUTBOARD_TEST_BROWSER=$browser" >> "$GITHUB_ENV"
           echo "$RUNNER_TEMP/cutboard-browser" >> "$GITHUB_PATH"
+      - name: Check cold Chromium startup before layout tests
+        run: |
+          directory=$(mktemp -d "$RUNNER_TEMP/cutboard-browser-check.XXXXXX")
+          trap 'rm -rf "$directory"' EXIT
+          timeout 30s chromium --version
+          printf '<!doctype html><html><body>cutboard-browser-ready</body></html>' > "$directory/index.html"
+          time timeout 30s chromium --headless --disable-gpu --no-first-run --disable-extensions --disable-sync \
+            --disable-background-networking --disable-component-update --disable-default-apps --mute-audio \
+            '--host-resolver-rules=MAP * ~NOTFOUND' --user-data-dir="$directory/profile" \
+            --dump-dom "file://$directory/index.html" > "$directory/output.html"
+          rg -q cutboard-browser-ready "$directory/output.html"
       - run: bun test
   native:
     runs-on: ubuntu-latest

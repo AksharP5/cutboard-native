@@ -3,12 +3,14 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadImage } from "@napi-rs/canvas";
-import { getFontString } from "@excalidraw/common";
+import { getFontString, toBrandedType } from "@excalidraw/common";
 import {
   convertToExcalidrawElements, createNativeCanvas, newElementWith, newTextElement,
+  computeBoundTextPosition, getTextElementAngle, getCommonBounds, getContainerElement, isBoundToContainer, isTextElement, pointFrom,
   renderEnvironment, type BinaryFiles, type FileId, type ExcalidrawElementSkeleton,
+  type LocalPoint, type Radians,
 } from "../engine/upstream.ts";
-import { renderLayers, renderEditingLayer, type RenderLayer } from "../engine/render.ts";
+import { renderLayers, renderEditingLayer, renderEditingTextLayer, type RenderLayer } from "../engine/render.ts";
 import { exportDocument, importDocument, importLibrary, parseDocument, serializeDocument, serializeLibrary } from "../engine/files.ts";
 
 const directory = await mkdtemp(join(tmpdir(), "cutboard-native-upstream-"));
@@ -70,6 +72,67 @@ describe("upstream engine adapter", () => {
     const unbound = shapes([{ id: "free", type: "text", x: 0, y: 0, text: "Free draft" }]);
     expect(await renderEditingLayer(unbound, {}, {}, "free")).toBeNull();
     expect(await renderLayers(unbound, {}, {})).toHaveLength(1);
+  });
+
+  test("editing arrow labels retain the upstream gap while hiding only their glyphs", async () => {
+    const elements = shapes([{ id: "arrow", type: "arrow", x: 0, y: 40, width: 300, height: 0, points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(300, 0)], roughness: 0, strokeWidth: 2, label: { text: "MMMM", fontFamily: 2, fontSize: 30 } }]);
+    const text = elements.find(isTextElement)!;
+    const canonical = (await renderLayers(elements, {}, {}))[0]!;
+    const editing = (await renderEditingLayer(elements, {}, {}, text.id))!;
+    const unbound = (await renderLayers(elements.filter(element => element.id !== text.id), {}, {}))[0]!;
+    const x = text.x - 2;
+    const y = text.y + text.height / 2;
+    expect((await pixel(canonical, x, y))[3]).toBe(0);
+    expect((await pixel(editing, x, y))[3]).toBe(0);
+    expect((await pixel(unbound, x, y))[3]).toBeGreaterThan(0);
+    const image = await loadImage(Buffer.from(canonical.svg));
+    const context = createNativeCanvas(canonical.width, canonical.height).getContext("2d");
+    context.drawImage(image, 0, 0);
+    const left = Math.floor(text.x), top = Math.floor(text.y), width = Math.ceil(text.width);
+    const pixels = context.getImageData(left - canonical.x, top - canonical.y, width, Math.ceil(text.height)).data;
+    const ink = pixels.findIndex((value, index) => index % 4 === 3 && value > 200);
+    expect(ink).toBeGreaterThan(-1);
+    expect((await pixel(editing, left + Math.floor(ink / 4) % width, top + Math.floor(ink / 4 / width)))[3]).toBe(0);
+    expect(await renderEditingLayer(elements, {}, {}, text.id)).toBe(editing);
+  });
+
+  test("editing glyphs use source bound positions and angles without frame clipping or scene occlusion", async () => {
+    const elements = shapes([
+      { id: "frame", type: "frame", x: 0, y: 0, width: 20, height: 20, children: [], opacity: 10 },
+      { id: "box", type: "rectangle", x: 100, y: 100, width: 180, height: 100, angle: toBrandedType<Radians>(Math.PI / 4), frameId: "frame", groupIds: ["group"], label: { text: "Source glyphs", fontFamily: 2, fontSize: 30 } },
+      { id: "cover", type: "rectangle", x: 0, y: 0, width: 500, height: 500, roughness: 0, fillStyle: "solid", backgroundColor: "#0000ff" },
+    ]);
+    const map = new Map(elements.map(element => [element.id, element]));
+    const text = elements.find(isTextElement)!;
+    if (!isBoundToContainer(text)) throw new Error("Fixture must create bound text");
+    const box = getContainerElement(text, map)!;
+    const position = computeBoundTextPosition(box, text, map);
+    const detached = { ...text, ...position, angle: toBrandedType<typeof text.angle>(getTextElementAngle(text, box)), frameId: null, containerId: null, groupIds: [] };
+    const reference = (await renderLayers([detached], {}, {}))[0]!;
+    const canonical = await renderLayers(elements, {}, {});
+    const container = await renderEditingLayer(elements, {}, {}, text.id);
+    const overlay = (await renderEditingTextLayer(elements, {}, {}, text.id))!;
+    const bounds = getCommonBounds([detached]);
+    expect(overlay.x).toBe(Math.floor(bounds[0] - 16));
+    expect(overlay.y).toBe(Math.floor(bounds[1] - 16));
+    expect(overlay.svg).toBe(reference.svg);
+    expect(overlay.svg).toContain("<path");
+    const image = await loadImage(Buffer.from(overlay.svg));
+    const context = createNativeCanvas(overlay.width, overlay.height).getContext("2d");
+    context.drawImage(image, 0, 0);
+    const pixels = context.getImageData(0, 0, overlay.width, overlay.height).data;
+    const ink = pixels.findIndex((value, index) => index % 4 === 3 && value > 200);
+    expect(ink).toBeGreaterThan(-1);
+    const x = overlay.x + Math.floor(ink / 4) % overlay.width;
+    const y = overlay.y + Math.floor(ink / 4 / overlay.width);
+    expect((await pixel(canonical.find(layer => layer.id === "box")!, x, y))[3]).toBe(0);
+    expect(await pixel(canonical.find(layer => layer.id === "cover")!, x, y)).toEqual([0, 0, 255, 255]);
+    expect((await pixel(overlay, x, y))[3]).toBeGreaterThan(200);
+    expect(await renderEditingTextLayer(elements, {}, {}, text.id)).toBe(overlay);
+    expect(await renderEditingLayer(elements, {}, {}, text.id)).toBe(container);
+    expect((await renderLayers(elements, {}, {}))[0]).toBe(canonical[0]);
+    expect(await renderEditingTextLayer(elements, {}, {}, "missing")).toBeNull();
+    expect(await renderEditingTextLayer(elements.map(element => element.id === text.id ? { ...element, isDeleted: true } : element), {}, {}, text.id)).toBeNull();
   });
 
   test("clips native vector content to its upstream frame", async () => {

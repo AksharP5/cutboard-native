@@ -8,6 +8,7 @@ import type { NonDeletedSceneElementsMap, ExcalidrawElement, NonDeletedExcalidra
 import type { SvgCanvas } from "@napi-rs/canvas";
 import {
   createVectorCanvas, renderEnvironment, getDefaultAppState, getBoundTextElement,
+  getContainerElement, computeBoundTextPosition, getTextElementAngle, isBoundToContainer,
   getCommonBounds, getFrameLikeTitle, getInitializedImageElements, getNonDeletedElements,
   isFrameLikeElement, isTextElement, newTextElement, newElementWith, getLineWidth, updateImageCache, syncInvalidIndices,
 } from "./upstream.ts";
@@ -24,6 +25,7 @@ export type RenderLayer = {
 
 const layers = new Map<string, RenderLayer>();
 const editingLayers = new Map<string, RenderLayer>();
+const editingTextLayers = new Map<string, RenderLayer>();
 const environment = renderEnvironment();
 const decodedImages: Parameters<typeof updateImageCache>[0]["imageCache"] = new Map();
 const imageVersions = new Map<FileId, string>();
@@ -58,9 +60,9 @@ export async function renderLayers(
   elements: readonly ExcalidrawElement[],
   appState: Partial<AppState>,
   files: BinaryFiles,
-  options: { onlyId?: string; editing?: boolean } = {},
+  options: { onlyId?: string; cache?: "editing-container" | "editing-text" } = {},
 ): Promise<RenderLayer[]> {
-  const cache = options.editing ? editingLayers : layers;
+  const cache = options.cache === "editing-text" ? editingTextLayers : options.cache === "editing-container" ? editingLayers : layers;
   const live = getNonDeletedElements(elements);
   const map = arrayToMap(live);
   const orderedSceneMap = toBrandedType<NonDeletedSceneElementsMap>(arrayToMap(syncInvalidIndices(live)));
@@ -147,13 +149,37 @@ export async function renderLayers(
   return result;
 }
 
-/** The editing owner overlays native text; other clients keep complete layers. */
+/** Hide glyphs without removing the geometry that cuts an arrow's label gap. */
 export async function renderEditingLayer(
   elements: readonly ExcalidrawElement[], appState: Partial<AppState>, files: BinaryFiles, textId: string,
 ): Promise<RenderLayer | null> {
-  const text = elements.find(element => element.id === textId);
+  const text = elements.find(element => element.id === textId && !element.isDeleted);
   if (!text || !isTextElement(text) || !text.containerId) return null;
-  const rendered = await renderLayers(elements.filter(element => element.id !== textId), appState, files, { onlyId: text.containerId, editing: true });
+  const projected = elements.map(element => element.id === textId ? { ...text, opacity: 0 } : element);
+  const rendered = await renderLayers(projected, appState, files, { onlyId: text.containerId, cache: "editing-container" });
+  return rendered[0] ?? null;
+}
+
+/** Source glyphs at the WYSIWYG editor position, above the owner's canvas. */
+export async function renderEditingTextLayer(
+  elements: readonly ExcalidrawElement[], appState: Partial<AppState>, files: BinaryFiles, textId: string,
+): Promise<RenderLayer | null> {
+  const live = getNonDeletedElements(elements);
+  const map = arrayToMap(live);
+  const text = map.get(textId);
+  if (!text || !isTextElement(text)) return null;
+  const container = getContainerElement(text, map);
+  const position = container && isBoundToContainer(text) ? computeBoundTextPosition(container, text, map) : text;
+  const detached = {
+    ...text, x: position.x, y: position.y, angle: toBrandedType<ExcalidrawTextElement["angle"]>(getTextElementAngle(text, container)),
+    containerId: null, frameId: null, groupIds: [],
+  };
+  const projected = elements.map(element => element.id === textId ? detached : element);
+  const state = {
+    ...appState, frameToHighlight: null,
+    frameRendering: { ...getDefaultAppState().frameRendering, ...appState.frameRendering, clip: false },
+  };
+  const rendered = await renderLayers(projected, state, files, { onlyId: textId, cache: "editing-text" });
   return rendered[0] ?? null;
 }
 

@@ -21,13 +21,17 @@ describe("external agent integration", () => {
   let mcp: Client;
   let transport: StdioClientTransport;
 
+  function testEnvironment(overrides: Record<string, string> = {}) {
+    return { ...Object.fromEntries(Object.entries(Bun.env).filter((entry): entry is [string, string] => typeof entry[1] === "string")), XDG_DATA_HOME: join(directory, "data"), XDG_STATE_HOME: join(directory, "state"), XDG_RUNTIME_DIR: join(directory, "run"), ...overrides };
+  }
+
   async function cli(args: string[], stdin?: string, environment?: Record<string, string>) {
     const child = Bun.spawn([process.execPath, join(projectRoot, "agent/cli.ts"), "--socket", socket, "--file", file, "--json", ...args], {
       cwd: directory,
       stdout: "pipe",
       stderr: "pipe",
       stdin: stdin === undefined ? "ignore" : new Blob([stdin]),
-      env: environment ? { ...Object.fromEntries(Object.entries(Bun.env).filter((entry): entry is [string, string] => typeof entry[1] === "string")), ...environment } : undefined,
+      env: testEnvironment(environment),
     });
     const [stdout, stderr, exitCode] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
     return { stdout, stderr, exitCode };
@@ -56,6 +60,7 @@ describe("external agent integration", () => {
       command: process.execPath,
       args: [join(projectRoot, "agent/cli.ts"), "--socket", socket, "--file", file, "--no-start", "mcp"],
       cwd: directory,
+      env: testEnvironment(),
       stderr: "pipe",
     });
     await mcp.connect(transport);
@@ -173,7 +178,9 @@ describe("external agent integration", () => {
     await writeFile(executable, `#!${process.execPath}\nawait Bun.write(process.env.CUTBOARD_LAUNCH_RECORD, JSON.stringify(Bun.argv.slice(2)));\n`);
     await chmod(executable, 0o700);
     const environment = { CUTBOARD_BINARY: executable, CUTBOARD_LAUNCH_RECORD: record };
-    const client = await EngineClient.connect({ socket: otherSocket, file: drawing });
+    const launched = await cli(["--socket", otherSocket, "--file", drawing, "serve"]);
+    if (launched.exitCode !== 0) throw new Error(launched.stderr);
+    const client = await EngineClient.connect({ socket: otherSocket, file: drawing, start: false });
     const pid = stateSchema.parse(await client.call("ping")).enginePid;
     try {
       const uri = pathToFileURL(drawing).href;

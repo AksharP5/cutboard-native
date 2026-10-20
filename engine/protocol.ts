@@ -24,6 +24,8 @@ export const commandSchemas = {
   cancel_element_link: empty,
   run_action: command({ name: z.string(), data: z.unknown().optional() }),
   get_tools: empty,
+  get_locales: empty,
+  set_language: command({ code: z.string().min(1).max(64) }),
   inspect_file: command({ path: z.string().min(1) }),
   follow_link: command({ id: z.string().min(1) }),
   get_color_palette: command({ color: z.string().optional() }),
@@ -76,7 +78,7 @@ export const commandSchemas = {
   batch: command({ commands: z.array(z.object({ method: z.string(), params: object.optional() })).min(1).max(1000) }),
   set_tool: command({ tool: z.enum(tools), locked: z.boolean().optional() }),
   set_tool_lock: command({ locked: z.boolean() }),
-  set_style: command({ style: object }),
+  set_style: command({ style: object, ids: ids.optional() }),
   set_viewport: command({ width: number.positive().optional(), height: number.positive().optional(), zoom: number.min(0.05).max(30).optional(), scrollX: number.optional(), scrollY: number.optional(), theme: z.enum(["light", "dark"]).optional(), gridSize: number.positive().nullable().optional() }),
   import_file: command({ path: z.string().min(1) }),
   save: command({ path: z.string().min(1).optional(), force: z.boolean().optional() }),
@@ -84,8 +86,8 @@ export const commandSchemas = {
   export_file: command({ format: z.enum(["excalidraw", "svg", "png"]), path: z.string().optional(), ids: ids.optional() }),
   library_get: empty,
   library_add: command({ ids: ids.optional(), name: z.string().optional() }),
-  library_remove: command({ id: z.string() }),
-  library_insert: command({ id: z.string(), x: number.default(0), y: number.default(0) }),
+  library_remove: command({ id: z.string().min(1).optional(), ids: ids.min(1).optional() }).refine(value => Number(!!value.id) + Number(!!value.ids?.length) === 1, "Provide exactly one of id or ids"),
+  library_insert: command({ id: z.string().min(1).optional(), ids: ids.min(1).optional(), x: number.default(0), y: number.default(0) }).refine(value => Number(!!value.id) + Number(!!value.ids?.length) === 1, "Provide exactly one of id or ids"),
   library_import: command({ path: z.string() }),
   library_export: command({ path: z.string() }),
   "ui.pointer": command({ phase: z.enum(["down", "move", "up"]), x: number, y: number, button: z.number().int().optional(), pressure: number.min(0).max(1).optional(), shift: z.boolean().optional(), alt: z.boolean().optional(), ctrl: z.boolean().optional(), clickCount: z.number().int().optional() }),
@@ -117,12 +119,18 @@ export function commandManifest() {
   }));
 }
 const descriptions: Record<string, string> = {
+  get_locales: "Read upstream languages and the active translation catalog. Language preferences are separate from drawings.",
+  set_language: "Change the app language using an upstream language code. This does not change document content or history.",
   get_state: "Read the complete document, UI state, rendered layers, revision, and save status. Pass sinceRevision to avoid unchanged snapshots.",
   get_scene: "Read Excalidraw elements, files, and app state. Optional element ids or type filter.",
   create_elements: "Create upstream Excalidraw element skeletons. Supports labels and bound arrow endpoints. The entire call is one undo step.",
   update_elements: "Patch elements by stable id. Batches validate and commit atomically. Geometry updates recalculate bound elements.",
+  set_style: "Set default style and apply it to optional pinned target ids. Omitted ids uses the current selection; an empty ids array changes defaults only. Unknown or deleted targets reject the entire command.",
   batch: "Execute document commands atomically in one shared undo step. A failure rolls back the entire batch.",
   connect: "Connect two existing shapes with an upstream bound arrow and optional label.",
+  library_add: "Save selected elements to the independent reusable library, including their images and bindings. This does not change document history or save status.",
+  library_remove: "Remove library items by id or ids. Removing reusable items does not delete drawing elements.",
+  library_insert: "Insert library id or ids at x/y. Multiple items use the upstream grid layout and commit as one shared undo step.",
   undo: "Undo the last shared document edit, including edits made by the human or another agent.",
   save: "Atomically save the current document. A different path writes a copy and keeps the running document identity and dirty state. Detects external changes unless force is explicitly true.",
   import_file: "Replace this document's scene from a file in one undo step. Keeps the current file and service identity; use --file PATH to open another running document.",
@@ -140,6 +148,7 @@ export function defaultDocumentPath() { return join(process.env.XDG_DATA_HOME ||
 export function recoveryJournalPath(file: string) { return join(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "cutboard-native", "recovery", `${createHash("sha256").update(editableDocumentPath(file)).digest("hex")}.json`); }
 export const recoveryJournalSchema = z.object({ version: z.literal(1), filePath: z.string(), diskHash: z.string().regex(/^[a-f0-9]{64}$/).nullable(), savedHash: z.string().regex(/^[a-f0-9]{64}$/), document: z.unknown(), updatedAt: z.number().finite(), textEdit: z.object({ beforeElements: z.array(z.object({ id: z.string() }).passthrough()), createdIds: z.array(z.string()), selectedIds: z.array(z.string()) }).optional() });
 
+export const frameChildrenSchema = ids.default([]);
 export const elementFieldsSchema = z.object({
   type: z.enum(["rectangle", "diamond", "ellipse", "arrow", "line", "freedraw", "text", "image", "frame", "magicframe", "embeddable", "iframe", "stickynote"]).optional(),
   id: z.string().min(1).optional(), x: number.optional(), y: number.optional(), width: number.nonnegative().optional(), height: number.nonnegative().optional(), angle: number.optional(),

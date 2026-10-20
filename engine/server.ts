@@ -5,12 +5,14 @@ import { randomUUID } from "node:crypto";
 import { DocumentStore } from "./document";
 import { StateSubscription, type DocumentSnapshot } from "./subscription";
 import { prepareAssetCommand, sharedAssetStore } from "./assets";
+import { sharedLibraryStore, type LibraryStore } from "./library";
+import { sharedLocaleStore, type LocaleStore } from "./locale";
 import { claimDocument } from "./ownership";
 import { EngineError, defaultDocumentPath, defaultSocketPath, parseRequest, type Request, type Response } from "./protocol";
 
 const MAX_REQUEST_BYTES = 64 * 1024 * 1024;
 const MAX_QUEUED_REQUESTS = 64;
-export async function startServer(options: { socket?: string; file?: string; autosave?: boolean } = {}) {
+export async function startServer(options: { socket?: string; file?: string; autosave?: boolean; library?: LibraryStore; locale?: LocaleStore } = {}) {
   const file = resolve(options.file ?? defaultDocumentPath());
   const path = options.socket ?? defaultSocketPath(options.file);
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
@@ -30,7 +32,7 @@ export async function startServer(options: { socket?: string; file?: string; aut
   await lock.writeFile(String(process.pid));
   await lock.close();
   let releaseDocument: (() => Promise<void>) | undefined;
-  let closeAssetWatcher: (() => void) | undefined;
+  const catalogClosers: (() => void)[] = [];
   try {
     const existing = await lstat(path).catch(error => { if (!hasCode(error, "ENOENT")) throw error; return null; });
     if (existing) {
@@ -39,7 +41,9 @@ export async function startServer(options: { socket?: string; file?: string; aut
       await unlink(path);
     }
     releaseDocument = await claimDocument(file, path);
-    const store = await DocumentStore.open(file);
+    const library = options.library ?? sharedLibraryStore;
+    const locale = options.locale ?? sharedLocaleStore;
+    const store = await DocumentStore.open(file, { library, locale });
     const subscribers = new Map<Socket, StateSubscription | null>();
     const clients = new Set<Socket>();
     const assetRequests = new Set<AbortController>();
@@ -144,19 +148,23 @@ export async function startServer(options: { socket?: string; file?: string; aut
         }
       });
     });
-    const catalogWatcher = await sharedAssetStore.watch(revision => {
-      if (closing) return;
-      queue = queue.then(async () => {
-        if (!store.setAssetCatalogRevision(revision)) return;
-        await broadcast();
-      }).catch(error => {
-        for (const subscriber of subscribers.keys()) send(subscriber, { id: null, error: { code: "ASSET_CATALOG_FAILED", message: error instanceof Error ? error.message : String(error) } });
-      });
-    }, error => {
-      for (const subscriber of subscribers.keys()) send(subscriber, { id: null, error: { code: "ASSET_CATALOG_FAILED", message: error.message } });
-    });
-    closeAssetWatcher = catalogWatcher.close;
-    store.setAssetCatalogRevision(catalogWatcher.revision);
+    const observeCatalog = async (catalog: Pick<typeof sharedAssetStore, "watch">, setRevision: (revision: string) => boolean | Promise<boolean>, code: string) => {
+      const reportError = (error: unknown) => {
+        for (const subscriber of subscribers.keys()) send(subscriber, { id: null, error: { code, message: error instanceof Error ? error.message : String(error) } });
+      };
+      const watcher = await catalog.watch(revision => {
+        if (closing) return;
+        queue = queue.then(async () => { if (await setRevision(revision)) await broadcast(); }).catch(reportError);
+      }, reportError);
+      catalogClosers.push(watcher.close);
+      await setRevision(watcher.revision);
+    };
+    await observeCatalog(sharedAssetStore, revision => store.setAssetCatalogRevision(revision), "ASSET_CATALOG_FAILED");
+    await observeCatalog(library, revision => store.setLibraryRevision(revision), "LIBRARY_CATALOG_FAILED");
+    await observeCatalog(locale, async revision => {
+      if (store.ui.localeRevision === revision) return false;
+      return store.setLocaleRevision((await locale.activate()).localeRevision);
+    }, "LOCALE_PREFERENCES_FAILED");
     await new Promise<void>((resolveReady, reject) => {
       server.once("error", reject);
       server.listen(path, () => { server.off("error", reject); resolveReady(); });
@@ -165,7 +173,7 @@ export async function startServer(options: { socket?: string; file?: string; aut
     const close = async () => {
       if (closing) return; closing = true;
       try {
-        catalogWatcher.close();
+        for (const closeCatalog of catalogClosers) closeCatalog();
         for (const request of assetRequests) request.abort(new Error("Document engine is closing"));
         await queue;
         for (const client of clients) client.destroy();
@@ -178,7 +186,7 @@ export async function startServer(options: { socket?: string; file?: string; aut
       }
     };
     return { store, socketPath: path, server, close };
-  } catch (error) { closeAssetWatcher?.(); await releaseDocument?.(); await unlink(lockPath).catch(() => {}); throw error; }
+  } catch (error) { for (const closeCatalog of catalogClosers) closeCatalog(); await releaseDocument?.(); await unlink(lockPath).catch(() => {}); throw error; }
 }
 function processAlive(pid: number) { try { process.kill(pid, 0); return true; } catch { return false; } }
 function hasCode(error: unknown, code: string) { return typeof error === "object" && error !== null && "code" in error && error.code === code; }

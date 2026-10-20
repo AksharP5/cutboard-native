@@ -1,6 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
 import { lookup } from "node:dns/promises";
-import { watch } from "node:fs";
 import { lstat, mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { request as requestHttp } from "node:http";
 import { request as requestHttps } from "node:https";
@@ -9,6 +8,8 @@ import { join, resolve } from "node:path";
 import { createCanvas, loadImage } from "@napi-rs/canvas";
 import { DOMParser } from "linkedom";
 import { z } from "zod";
+import { watchCatalog } from "./catalog";
+import { withFileLock } from "./storage";
 
 const MAX_BYTES = 20 * 1024 * 1024;
 const httpUrl = z.url().refine(value => ["http:", "https:"].includes(new URL(value).protocol), "Expected an HTTP or HTTPS URL");
@@ -217,14 +218,26 @@ export class AssetStore {
     signal?.throwIfAborted();
     const metadata = { ...input, entity: input.entity ?? input.title, sourcePageUrl: input.sourcePageUrl ?? null, rationale: input.rationale ?? "Local image supplied by the user or their agent.", sourceUrl: downloaded.url, ...(input.path ? { sourcePath: resolve(input.path) } : {}) };
     const id = createHash("sha256").update(normalized.bytes).update(JSON.stringify([metadata.entity, metadata.sourcePageUrl, downloaded.url])).digest("hex").slice(0, 32);
-    const asset = storedAssetSchema.parse({ ...metadata, ...normalized, id, createdAt: new Date().toISOString() });
+    const incoming = storedAssetSchema.parse({ ...metadata, ...normalized, id, createdAt: new Date().toISOString() });
     await this.directory();
-    const path = this.path(asset);
-    // Every record is independent, so imports in separate document daemons do
-    // not race a shared read/modify/write catalog.
-    await this.write(path, normalized.bytes);
-    await this.write(join(this.root, `${id}.json`), Buffer.from(JSON.stringify(asset)));
-    return { ...asset, path };
+    const record = join(this.root, `${id}.json`);
+    return withFileLock(record, async () => {
+      const existing = await this.read(id).catch(error => {
+        if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") return null;
+        throw error;
+      });
+      const conflictingLicense = existing && (incoming.license !== undefined && existing.license !== undefined && incoming.license !== existing.license
+        || incoming.licenseUrl !== undefined && existing.licenseUrl !== undefined && incoming.licenseUrl !== existing.licenseUrl);
+      const asset = storedAssetSchema.parse({
+        ...incoming, createdAt: existing?.createdAt ?? incoming.createdAt,
+        license: incoming.license ?? (conflictingLicense ? undefined : existing?.license),
+        licenseUrl: incoming.licenseUrl ?? (conflictingLicense ? undefined : existing?.licenseUrl),
+      });
+      const path = this.path(asset);
+      await this.write(path, normalized.bytes);
+      await this.write(record, Buffer.from(JSON.stringify(asset)));
+      return { ...asset, path };
+    });
   }
   async list(): Promise<StoredAsset[]> {
     await this.directory();
@@ -253,32 +266,7 @@ export class AssetStore {
   }
   async watch(onChange: (revision: string) => void, onError: (error: Error) => void) {
     await this.directory();
-    let revision = "", closed = false, running = false, pending = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const refresh = async () => {
-      running = true;
-      try {
-        do {
-          pending = false;
-          const next = await this.fingerprint();
-          if (!closed && revision !== next) { revision = next; onChange(next); }
-        } while (pending && !closed);
-      } catch (error) { if (!closed) onError(error instanceof Error ? error : new Error(String(error))); }
-      finally { running = false; }
-    };
-    // Atomic record renames publish ready assets. Temporary files and image
-    // writes do not cause preview reloads in every open document.
-    const watcher = watch(this.root, (_event, filename) => {
-      if (filename !== null && !/^[a-f\d]{32}\.json$/.test(filename.toString())) return;
-      pending = true;
-      if (running || timer) return;
-      timer = setTimeout(() => { timer = undefined; void refresh(); }, 25);
-    });
-    watcher.on("error", error => { if (!closed) onError(error); });
-    const close = () => { closed = true; if (timer) clearTimeout(timer); watcher.close(); };
-    try { revision = await this.fingerprint(); }
-    catch (error) { close(); throw error; }
-    return { revision, close };
+    return watchCatalog({ directory: this.root, accepts: filename => /^[a-f\d]{32}\.json$/.test(filename), fingerprint: () => this.fingerprint(), onChange, onError });
   }
   async read(id: string): Promise<StoredAsset> {
     if (!/^[a-f\d]{32}$/.test(id)) throw new Error("Invalid asset id.");

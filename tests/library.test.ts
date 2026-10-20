@@ -1,11 +1,15 @@
 import { expect, test } from "bun:test";
+import { once } from "node:events";
 import { lstat, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createInterface } from "node:readline";
+import { z } from "zod";
 import { LibraryStore } from "../engine/library";
 import { DocumentStore } from "../engine/document";
 import { createNativeCanvas, isArrowElement, isTextElement } from "../engine/upstream";
-import { projectRoot } from "../agent/client";
+import { EngineClient, projectRoot } from "../agent/client";
 
 async function boundFixture() {
   const store = new DocumentStore();
@@ -105,4 +109,71 @@ test("separate processes merge concurrent library writes without losing either c
     }
     expect((await new LibraryStore(root).get()).items).toHaveLength(30);
   } finally { await rm(directory, { recursive: true, force: true }); }
+}, 30_000);
+
+test("live document daemons share library changes without scene history and migrate legacy items only once", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "cutboard-library-daemons-"));
+  const environment = { ...Object.fromEntries(Object.entries(Bun.env).filter((entry): entry is [string, string] => typeof entry[1] === "string")), XDG_DATA_HOME: join(directory, "data"), XDG_STATE_HOME: join(directory, "state"), XDG_RUNTIME_DIR: join(directory, "run") };
+  const processes: ReturnType<typeof Bun.spawn>[] = [], clients: EngineClient[] = [];
+  let subscription: ReturnType<typeof createConnection> | undefined;
+  async function start(name: string, file: string) {
+    const socket = join(directory, `${name}.sock`);
+    const child = Bun.spawn([process.execPath, join(projectRoot, "engine/server.ts"), "--socket", socket, "--file", file], { env: environment, stdout: "ignore", stderr: "pipe" });
+    processes.push(child);
+    for (let attempt = 0; attempt < 100; attempt++) {
+      const client = await EngineClient.connect({ socket, file, start: false }).catch(() => undefined);
+      if (client) { clients.push(client); return { client, child, socket }; }
+      if (child.exitCode !== null) throw new Error(await new Response(child.stderr).text());
+      await Bun.sleep(25);
+    }
+    throw new Error("Shared library test daemon did not start.");
+  }
+  const stateSchema = z.object({ revision: z.number(), ui: z.object({ libraryRevision: z.string().min(1) }), dirty: z.boolean(), canUndo: z.boolean() });
+  const librarySchema = z.object({ libraryRevision: z.string(), items: z.array(z.object({ id: z.string(), name: z.string() })) });
+  try {
+    const fixture = await boundFixture(), firstFile = join(directory, "first.excalidraw"), secondFile = join(directory, "second.excalidraw");
+    const legacy = { id: "legacy-bound-diagram", name: "Migrated diagram", created: 123, elements: fixture.document.elements };
+    await writeFile(firstFile, JSON.stringify({ ...fixture.document, cutboardLibrary: [legacy] }));
+    const first = await start("first", firstFile), second = await start("second", secondFile);
+    const migrated = librarySchema.parse(await second.client.call("library_get"));
+    expect(migrated.items.map(item => item.id)).toEqual([legacy.id]);
+    expect(stateSchema.parse(await first.client.call("get_state"))).toMatchObject({ dirty: false, canUndo: false });
+    subscription = createConnection(second.socket);
+    const lines = createInterface({ input: subscription })[Symbol.asyncIterator]();
+    const next = () => new Promise<unknown>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("No library subscription update arrived.")), 5000);
+      void lines.next().then(line => { if (line.done) throw new Error("Library subscription closed."); resolve(JSON.parse(line.value)); }).catch(reject).finally(() => clearTimeout(timer));
+    });
+    await once(subscription, "connect"); subscription.write(`${JSON.stringify({ id: 1, method: "subscribe", params: { incremental: true } })}\n`);
+    const initial = z.object({ result: stateSchema }).parse(await next()).result;
+    const before = await first.client.call("get_scene");
+    const added = z.object({ id: z.string() }).parse(await first.client.call("library_add", { ids: ["right"], name: "Shared ellipse" }));
+    expect(await first.client.call("get_scene")).toMatchObject(z.object({ elements: z.array(z.unknown()) }).parse(before));
+    expect(stateSchema.parse(await first.client.call("get_state"))).toMatchObject({ dirty: false, canUndo: false });
+    const changed = z.object({ event: z.literal("patch"), patch: stateSchema.extend({
+      document: z.object({ elements: z.object({ upsert: z.array(z.unknown()), removed: z.array(z.string()) }) }),
+      layers: z.object({ upsert: z.array(z.unknown()), removed: z.array(z.string()) }),
+    }) }).parse(await next()).patch;
+    expect(changed.ui.libraryRevision).not.toBe(initial.ui.libraryRevision);
+    expect(changed.document.elements).toEqual({ upsert: [], removed: [] }); expect(changed.layers).toEqual({ upsert: [], removed: [] });
+    expect(changed.dirty).toBe(false); expect(changed.canUndo).toBe(false);
+    const shared = librarySchema.parse(await second.client.call("library_get"));
+    expect(shared.libraryRevision).toBe(changed.ui.libraryRevision); expect(shared.items.map(item => item.id)).toContain(added.id);
+    await second.client.call("library_insert", { ids: [legacy.id, added.id], x: 100, y: 200 });
+    const inserted = z.object({ elements: z.array(z.object({ id: z.string(), type: z.string() })) }).parse(await second.client.call("get_scene"));
+    expect(inserted.elements.length).toBe(fixture.document.elements.length + 1); expect(inserted.elements.some(element => element.type === "arrow")).toBe(true);
+    await second.client.call("undo"); expect(z.object({ elements: z.array(z.unknown()) }).parse(await second.client.call("get_scene")).elements).toEqual([]);
+    await first.client.call("library_remove", { id: legacy.id });
+    expect(stateSchema.parse(await first.client.call("get_state"))).toMatchObject({ dirty: false, canUndo: false });
+    first.client.close(); first.child.kill(); await first.child.exited;
+    const restarted = await start("first-restarted", firstFile);
+    expect(librarySchema.parse(await restarted.client.call("library_get")).items.map(item => item.id)).toEqual([added.id]);
+    expect(stateSchema.parse(await restarted.client.call("get_state"))).toMatchObject({ dirty: false, canUndo: false });
+    expect(JSON.parse(await readFile(firstFile, "utf8")).cutboardLibrary).toHaveLength(1);
+  } finally {
+    subscription?.destroy(); clients.forEach(client => client.close());
+    processes.forEach(child => { if (child.exitCode === null) child.kill(); });
+    await Promise.all(processes.map(child => child.exited));
+    await rm(directory, { recursive: true, force: true });
+  }
 }, 30_000);

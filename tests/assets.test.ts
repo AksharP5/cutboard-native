@@ -54,6 +54,15 @@ test("reusable assets survive concurrent imports with provenance and caller-supp
     expect(restored.sourceUrl).toBe(source.assetUrl);
     expect(restored.sourcePageUrl).toBe(source.sourcePageUrl);
     expect(restored.license).toBe(source.license);
+    const repeated = await store.import(assetImportSchema.parse({ ...source, svgColor: "#111315", license: undefined, licenseUrl: undefined }));
+    expect(repeated.id).toBe(first.id); expect(repeated.license).toBe(source.license); expect(repeated.licenseUrl).toBe(source.licenseUrl);
+    const changedLicense = await store.import(assetImportSchema.parse({ ...source, svgColor: "#111315", license: "New explicit license", licenseUrl: undefined }));
+    expect(changedLicense.license).toBe("New explicit license"); expect(changedLicense.licenseUrl).toBeUndefined();
+    const separateIdentity = await store.import(assetImportSchema.parse({ ...source, entity: "Distinct entity", license: undefined, licenseUrl: undefined }));
+    expect(separateIdentity.id).not.toBe(first.id); expect(separateIdentity.license).toBeUndefined();
+    const sharedIdentity = { ...source, entity: "Concurrent provenance" };
+    const [known] = await Promise.all([store.import(assetImportSchema.parse(sharedIdentity)), store.import(assetImportSchema.parse({ ...sharedIdentity, license: undefined, licenseUrl: undefined }))]);
+    expect((await store.read(known.id)).license).toBe(source.license);
     expect((await lstat(restored.path)).mode & 0o777).toBe(0o600);
     expect((await lstat(store.root)).mode & 0o777).toBe(0o700);
     const local = join(directory, "generated.svg"); await writeFile(local, svg);
@@ -76,6 +85,16 @@ test("search resolves context, reports unavailable previews, and cancels researc
   const cli = searchCatalog({ query: "Gemini", context: "The terminal CLI coding assistant" });
   expect(cli.length).toBeGreaterThan(0);
   expect(cli.every(candidate => candidate.entity === "Gemini CLI")).toBe(true);
+  expect(searchCatalog({ query: "Gemini", context: "Cryptocurrency exchange founded by the Winklevoss twins" })).toEqual([]);
+  expect(searchCatalog({ query: "Claude", context: "Claude Monet the impressionist painter" })).toEqual([]);
+  const crypto = await searchAssets(assetSearchSchema.parse({ query: "Gemini", context: "Cryptocurrency exchange founded by the Winklevoss twins" }), { download: async url => ({
+    bytes: url.startsWith("https://api.svgl.app") ? Buffer.from(JSON.stringify([
+      { title: "Gemini", category: "AI", url: "https://gemini.google.com", route: "https://fixture.example/google-gemini.svg" },
+      { title: "Gemini", category: "Cryptocurrency", url: "https://gemini.com", route: "https://fixture.example/gemini-exchange.svg" },
+      { title: "Unrelated Crypto Exchange", category: "Cryptocurrency", url: "https://fixture.example/winklevoss", route: "https://fixture.example/unrelated.svg" },
+    ])) : svg, contentType: "image/svg+xml", url,
+  }) });
+  expect(crypto.candidates.map(candidate => candidate.sourcePageUrl)).toEqual(["https://gemini.com"]);
   const ambiguous = await searchAssets(assetSearchSchema.parse({ query: "Hermes" }), { download: async () => { throw new Error("An unresolved name must not search a less specific index."); } });
   expect(ambiguous.candidates).toHaveLength(0);
   expect(ambiguous.warnings[0]).toContain("identity");

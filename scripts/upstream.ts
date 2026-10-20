@@ -23,7 +23,7 @@ await git("fetch", "--depth=100", "origin", "master");
 const target = await git("rev-parse", "--verify", `${Bun.argv[3] ?? "origin/master"}^{commit}`);
 const changed = original === target ? [] : (await git("diff", "--name-only", original, target)).split("\n").filter(Boolean);
 const needsNativeReview = changed.filter((path) =>
-  /^packages\/excalidraw\/(actions\/|components\/|types\.ts|renderer\/|scene\/|data\/|fonts\/|appState\.ts)/.test(path)
+  /^packages\/excalidraw\/(actions\/|components\/|types\.ts|renderer\/|scene\/|data\/|fonts\/|locales\/|i18n\.ts|appState\.ts)/.test(path)
   || /^packages\/(element|common|math)\/src\//.test(path));
 console.log(JSON.stringify({ pinned: original, latest: target, changedFiles: changed.length,
   nativeReviewRequired: needsNativeReview, updateAvailable: original !== target }, null, 2));

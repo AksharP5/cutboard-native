@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import { constants, type BigIntStats } from "node:fs";
-import { lstat, mkdir, open, readFile, rename, unlink } from "node:fs/promises";
+import { lstat, mkdir, open } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { z } from "zod";
 import { mergeLibraryItems, distributeLibraryItemsOnSquareGrid } from "@excalidraw/excalidraw/data/library";
 import { parseDocument, serializeLibrary } from "./files";
@@ -11,6 +11,7 @@ import type { BinaryFiles, ExcalidrawElement, FileId, LibraryItem } from "./upst
 import { claimDocument } from "./ownership";
 import { EngineError } from "./protocol";
 import { watchCatalog } from "./catalog";
+import { atomicWrite, withFileLock } from "./storage";
 
 export type StoredLibraryItem = LibraryItem & { name: string; files: BinaryFiles };
 type LibraryData = { items: StoredLibraryItem[]; migrations: string[] };
@@ -29,7 +30,7 @@ const hash = (value: string) => createHash("sha256").update(value).digest("hex")
 const revisionFor = (info: BigIntStats) => hash(`${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`);
 const missing = (error: unknown) => error !== null && typeof error === "object" && "code" in error && error.code === "ENOENT";
 
-function parseLibrary(input: unknown): LibraryData {
+export function parseLibraryDocument(input: unknown): LibraryData {
   const data = envelope.parse(input);
   const source = data.version === 1 ? data.library : data.libraryItems;
   if (!source) throw new Error("Library has no items.");
@@ -44,6 +45,31 @@ function parseLibrary(input: unknown): LibraryData {
     return [{ ...restored, name: metadata.name ?? "Untitled", files }];
   });
   return { items, migrations: data.cutboardMigrations };
+}
+
+export function prepareLibrarySelection(items: readonly StoredLibraryItem[], ids: readonly string[]) {
+  if (!ids.length) throw new EngineError("EMPTY_SELECTION", "Choose library items to insert.");
+  const selected = [...new Set(ids)].map(id => {
+    const item = items.find(item => item.id === id);
+    if (!item) throw new EngineError("NOT_FOUND", `Unknown library item: ${id}`);
+    return item;
+  });
+  const files: BinaryFiles = {};
+  const prepared = selected.map(item => {
+    const mapping = new Map<FileId, FileId>();
+    for (const [id, file] of Object.entries(item.files)) {
+      const next = hash(`${file.mimeType}\0${file.dataURL}`) as FileId;
+      files[next] = { ...file, id: next }; mapping.set(id as FileId, next);
+    }
+    const elements = duplicateElements({ type: "everything", elements: item.elements, randomizeSeed: true, preserveFrameChildrenOrder: true }).duplicatedElements.map(element => {
+      if (element.type !== "image" || !element.fileId) return element;
+      const fileId = mapping.get(element.fileId);
+      if (!fileId) throw new Error(`Library image has no saved image bytes: ${element.id}`);
+      return newElementWith(element, { fileId });
+    });
+    return { ...item, elements };
+  });
+  return { elements: distributeLibraryItemsOnSquareGrid(prepared), files };
 }
 
 function merge(current: StoredLibraryItem[], incoming: StoredLibraryItem[]) {
@@ -68,18 +94,6 @@ function merge(current: StoredLibraryItem[], incoming: StoredLibraryItem[]) {
   return { items: [...added, ...current], added: added.map(item => item.id), resolved };
 }
 
-async function atomicWrite(path: string, body: string) {
-  await mkdir(dirname(path), { recursive: true });
-  const temporary = `${path}.${process.pid}.${randomUUID()}.tmp`;
-  try {
-    const file = await open(temporary, "wx", 0o600);
-    try { await file.writeFile(body); await file.sync(); } finally { await file.close(); }
-    await rename(temporary, path);
-    const directory = await open(dirname(path), "r");
-    try { await directory.sync(); } finally { await directory.close(); }
-  } finally { await unlink(temporary).catch(error => { if (!missing(error)) throw error; }); }
-}
-
 /** One user library, shared across document processes. Kernel locks protect
  * read/merge/rename writes and release automatically after a crash. */
 export class LibraryStore {
@@ -99,7 +113,7 @@ export class LibraryStore {
     try {
       const info = await file.stat({ bigint: true });
       if (!info.isFile() || info.size > BigInt(maximumBytes) || info.uid !== BigInt(process.getuid!()) || info.mode & 0o077n) throw new Error("Saved library must be a private file of at most 128 MiB.");
-      return { ...parseLibrary(JSON.parse(await file.readFile("utf8"))), libraryRevision: revisionFor(info) };
+      return { ...parseLibraryDocument(JSON.parse(await file.readFile("utf8"))), libraryRevision: revisionFor(info) };
     } finally { await file.close(); }
   }
   async get() {
@@ -113,16 +127,7 @@ export class LibraryStore {
   }
   private async mutate<T extends object>(change: (data: LibraryData) => { data: LibraryData; result: T }) {
     await this.directory();
-    const deadline = Date.now() + 5000;
-    let release: (() => Promise<void>) | undefined;
-    while (!release) {
-      try { release = await claimDocument(this.path); }
-      catch (error) {
-        if (!(error instanceof EngineError) || error.code !== "DOCUMENT_BUSY" || Date.now() >= deadline) throw error;
-        await Bun.sleep(10);
-      }
-    }
-    try {
+    return withFileLock(this.path, async () => {
       const current = await this.read();
       const { data, result } = change(current);
       if (JSON.stringify([data.items, data.migrations]) === JSON.stringify([current.items, current.migrations])) return { ...result, libraryRevision: current.libraryRevision };
@@ -131,10 +136,10 @@ export class LibraryStore {
       if (Buffer.byteLength(body) > maximumBytes) throw new Error("Saved library exceeds 128 MiB.");
       await atomicWrite(this.path, body);
       return { ...result, libraryRevision: await this.fingerprint() };
-    } finally { await release(); }
+    });
   }
   async add(input: { elements: readonly ExcalidrawElement[]; files: BinaryFiles; name?: string }) {
-    const item = parseLibrary({ type: "excalidrawlib", version: 2, libraryItems: [{ id: randomUUID(), elements: input.elements, files: input.files, name: input.name }] }).items[0];
+    const item = parseLibraryDocument({ type: "excalidrawlib", version: 2, libraryItems: [{ id: randomUUID(), elements: input.elements, files: input.files, name: input.name }] }).items[0];
     if (!item) throw new EngineError("EMPTY_SELECTION", "Select elements to add to the library.");
     return this.mutate(current => {
       const merged = merge(current.items, [item]);
@@ -158,7 +163,7 @@ export class LibraryStore {
   private async readImport(path: string) {
     const file = Bun.file(path);
     if (file.size > maximumBytes) throw new Error("Library import exceeds 128 MiB.");
-    return parseLibrary(await file.json());
+    return parseLibraryDocument(await file.json());
   }
   async export(path: string) {
     const destination = resolve(path);
@@ -170,7 +175,7 @@ export class LibraryStore {
   }
   async migrate(legacy: unknown, files: BinaryFiles) {
     if (!Array.isArray(legacy) || !legacy.length) return { added: 0, libraryRevision: await this.fingerprint() };
-    const incoming = parseLibrary({ type: "excalidrawlib", version: 2, libraryItems: legacy, files });
+    const incoming = parseLibraryDocument({ type: "excalidrawlib", version: 2, libraryItems: legacy, files });
     const referencedFiles = Object.assign({}, ...incoming.items.map(item => item.files));
     const receipt = hash(JSON.stringify([legacy, referencedFiles]));
     return this.mutate(current => {
@@ -180,29 +185,8 @@ export class LibraryStore {
     });
   }
   async selection(ids: readonly string[]) {
-    if (!ids.length) throw new EngineError("EMPTY_SELECTION", "Choose library items to insert.");
     const { items } = await this.get();
-    const selected = [...new Set(ids)].map(id => {
-      const item = items.find(item => item.id === id);
-      if (!item) throw new EngineError("NOT_FOUND", `Unknown library item: ${id}`);
-      return item;
-    });
-    const files: BinaryFiles = {};
-    const prepared = selected.map(item => {
-      const mapping = new Map<FileId, FileId>();
-      for (const [id, file] of Object.entries(item.files)) {
-        const next = hash(`${file.mimeType}\0${file.dataURL}`) as FileId;
-        files[next] = { ...file, id: next }; mapping.set(id as FileId, next);
-      }
-      const elements = duplicateElements({ type: "everything", elements: item.elements, randomizeSeed: true, preserveFrameChildrenOrder: true }).duplicatedElements.map(element => {
-        if (element.type !== "image" || !element.fileId) return element;
-        const fileId = mapping.get(element.fileId);
-        if (!fileId) throw new Error(`Library image has no saved image bytes: ${element.id}`);
-        return newElementWith(element, { fileId });
-      });
-      return { ...item, elements };
-    });
-    return { elements: distributeLibraryItemsOnSquareGrid(prepared), files };
+    return prepareLibrarySelection(items, ids);
   }
   async watch(onChange: (revision: string) => void, onError: (error: Error) => void) {
     await this.directory();

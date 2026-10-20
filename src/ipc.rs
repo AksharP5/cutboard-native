@@ -219,11 +219,17 @@ pub struct PreparedState {
     pub snapshot: Snapshot,
     pub layers: Vec<crate::render::PaintedLayer>,
     pub editing_layer: Option<crate::render::PaintedLayer>,
+    pub editing_text_layer: Option<crate::render::PaintedLayer>,
 }
 
 pub enum Event {
     State(Box<PreparedState>),
     Error(String),
+    CommandError {
+        method: String,
+        context: Option<u64>,
+        error: String,
+    },
     Result {
         method: String,
         value: Value,
@@ -235,24 +241,31 @@ pub struct Command {
     pub method: String,
     pub params: Value,
     pub context: Option<u64>,
-    coalesce_pointer: bool,
+    coalescing: Option<Coalescing>,
 }
 
-// A queued command is a barrier. Only adjacent, explicitly opted-in geometry
-// moves with identical modifiers can replace each other before transmission.
+#[derive(Clone, Copy, PartialEq)]
+enum Coalescing {
+    Pointer,
+    Viewport,
+}
+
+// Only adjacent updates of the same opted-in kind can replace each other.
+// Geometry modifiers and every other queued command remain barriers.
 fn next_command(
     commands: &mpsc::Receiver<Command>,
     pending: &mut Option<Command>,
 ) -> Option<Command> {
     let mut command = pending.take().or_else(|| commands.recv().ok())?;
-    while command.coalesce_pointer {
+    while let Some(kind) = command.coalescing {
         let Ok(next) = commands.try_recv() else {
             break;
         };
-        if next.coalesce_pointer
-            && ["shift", "alt", "ctrl"]
-                .iter()
-                .all(|key| command.params[key] == next.params[key])
+        if next.coalescing == Some(kind)
+            && (kind == Coalescing::Viewport
+                || ["shift", "alt", "ctrl"]
+                    .iter()
+                    .all(|key| command.params[key] == next.params[key]))
         {
             command = next;
         } else {
@@ -334,7 +347,7 @@ impl ClientLifetime {
             method: String::new(),
             params: Value::Null,
             context: None,
-            coalesce_pointer: false,
+            coalescing: None,
         });
     }
 }
@@ -360,7 +373,7 @@ impl DocumentIdentity {
     }
 
     fn check(&self, other: &Self) -> Result<()> {
-        if self.pid != other.pid && self.file != other.file {
+        if self.file != other.file || self.file.is_none() && self.pid != other.pid {
             bail!("The document engine now owns a different drawing; refusing to attach");
         }
         Ok(())
@@ -421,7 +434,10 @@ impl Client {
                         command.params,
                     )
                 })();
-                if result.is_err() {
+                if result
+                    .as_ref()
+                    .is_err_and(|error| error.downcast_ref::<RequestRejected>().is_none())
+                {
                     connection = None;
                 }
                 let event = match result {
@@ -430,7 +446,11 @@ impl Client {
                         value,
                         context: command.context,
                     },
-                    Err(error) => Event::Error(format!("{error:#}")),
+                    Err(error) => Event::CommandError {
+                        method: command.method,
+                        context: command.context,
+                        error: format!("{error:#}"),
+                    },
                 };
                 if command_events.send_blocking(event).is_err() {
                     break;
@@ -517,7 +537,7 @@ impl Client {
             method: method.into(),
             params,
             context: None,
-            coalesce_pointer: false,
+            coalescing: None,
         });
     }
 
@@ -531,7 +551,7 @@ impl Client {
             method: method.into(),
             params,
             context: Some(context),
-            coalesce_pointer: false,
+            coalescing: None,
         });
     }
 
@@ -540,9 +560,23 @@ impl Client {
     pub fn send_pointer_move(&self, params: Value) {
         self.send_command(Command {
             method: "ui.pointer".into(),
-            coalesce_pointer: params["phase"] == "move",
+            coalescing: (params["phase"] == "move").then_some(Coalescing::Pointer),
             params,
             context: None,
+        });
+    }
+
+    /// Full absolute viewport updates can replace only adjacent viewport updates.
+    /// Partial updates remain ordered commands so omitted properties survive.
+    pub fn send_viewport(&self, params: Value, context: u64) {
+        let complete = ["width", "height", "zoom", "scrollX", "scrollY"]
+            .iter()
+            .all(|key| params[key].as_f64().is_some_and(f64::is_finite));
+        self.send_command(Command {
+            method: "set_viewport".into(),
+            params,
+            context: Some(context),
+            coalescing: complete.then_some(Coalescing::Viewport),
         });
     }
 
@@ -554,9 +588,9 @@ impl Client {
             method,
             params,
             context,
-            coalesce_pointer,
+            coalescing,
         } = command;
-        if method == "asset_search" {
+        if matches!(method.as_str(), "asset_search" | "asset_import") {
             let socket = self.socket.clone();
             let identity = self.identity.clone();
             let events = self.events.clone();
@@ -566,7 +600,9 @@ impl Client {
                 let result = (|| -> Result<Value> {
                     let stream = connect(&socket)?;
                     let _lease = connections.track(&stream)?;
-                    stream.set_read_timeout(Some(Duration::from_secs(300)))?;
+                    stream.set_read_timeout(Some(Duration::from_secs(
+                        if method == "asset_search" { 330 } else { 120 },
+                    )))?;
                     let mut reader = BufReader::new(stream);
                     let actual = DocumentIdentity::from_ping(&request_stream(
                         &mut reader,
@@ -588,10 +624,15 @@ impl Client {
                         value,
                         context,
                     },
-                    Err(error) => Event::Result {
+                    Err(error) if method == "asset_search" => Event::Result {
                         method: "asset_search_failed".into(),
                         value: json!({"jobId":job_id,"error":format!("{error:#}")}),
                         context,
+                    },
+                    Err(error) => Event::CommandError {
+                        method,
+                        context,
+                        error: format!("{error:#}"),
                     },
                 };
                 let _ = events.send_blocking(event);
@@ -602,7 +643,7 @@ impl Client {
             method,
             params,
             context,
-            coalesce_pointer,
+            coalescing,
         });
     }
 }
@@ -619,6 +660,17 @@ fn connect(socket: &Path) -> Result<UnixStream> {
     Ok(stream)
 }
 
+#[derive(Debug)]
+struct RequestRejected(String);
+
+impl std::fmt::Display for RequestRejected {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
+impl std::error::Error for RequestRejected {}
+
 fn request_stream(
     reader: &mut BufReader<UnixStream>,
     method: &str,
@@ -632,13 +684,14 @@ fn request_stream(
     let mut response: Value =
         serde_json::from_str(&response).context("Engine returned invalid JSON")?;
     if let Some(error) = response.get("error") {
-        bail!(
-            "{}",
+        return Err(RequestRejected(
             error
                 .get("message")
                 .and_then(Value::as_str)
                 .unwrap_or("Engine request failed")
-        );
+                .to_owned(),
+        )
+        .into());
     }
     response
         .as_object_mut()
@@ -653,25 +706,26 @@ fn prepare(
 ) -> Result<PreparedState> {
     let zoom = snapshot.ui["zoom"].as_f64().unwrap_or(1.0);
     let layers = renderer.prepare(&snapshot.layers, zoom)?;
-    let editing_layer = match snapshot
-        .ui
-        .get("editingLayer")
-        .filter(|value| !value.is_null())
-    {
-        Some(value) => {
-            let layer: Layer = serde_json::from_value(value.clone())
-                .context("Invalid native text editing layer")?;
-            editing_renderer.prepare(&[layer], zoom)?.into_iter().next()
-        }
-        None => {
-            editing_renderer.prepare(&[], zoom)?;
-            None
-        }
+    let editing_layers = ["editingLayer", "editingTextLayer"]
+        .into_iter()
+        .filter_map(|key| snapshot.ui.get(key).filter(|value| !value.is_null()))
+        .map(|value| {
+            serde_json::from_value::<Layer>(value.clone())
+                .context("Invalid native text editing layer")
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut prepared = editing_renderer.prepare(&editing_layers, zoom)?.into_iter();
+    let editing_layer = if snapshot.ui["editingLayer"].is_object() {
+        prepared.next()
+    } else {
+        None
     };
+    let editing_text_layer = prepared.next();
     Ok(PreparedState {
         snapshot,
         layers,
         editing_layer,
+        editing_text_layer,
     })
 }
 
@@ -711,14 +765,185 @@ pub fn ensure_service(socket: Option<&Path>, file: Option<&Path>) -> Result<Path
 mod tests {
     use super::*;
 
+    struct DelayedAssetEngine {
+        directory: PathBuf,
+        socket: PathBuf,
+        released: Arc<AtomicBool>,
+        stopped: Arc<AtomicBool>,
+        calls: mpsc::Receiver<(String, Value)>,
+        sockets: Arc<Mutex<Vec<UnixStream>>>,
+        workers: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
+        acceptor: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl DelayedAssetEngine {
+        fn start() -> Self {
+            use std::os::unix::fs::DirBuilderExt;
+            let directory = std::env::temp_dir().join(format!(
+                "cutboard-asset-ipc-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&directory)
+                .unwrap();
+            let socket = directory.join("engine.sock");
+            let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+            let released = Arc::new(AtomicBool::new(false));
+            let stopped = Arc::new(AtomicBool::new(false));
+            let sockets = Arc::new(Mutex::new(Vec::new()));
+            let workers = Arc::new(Mutex::new(Vec::new()));
+            let (calls, receiver) = mpsc::channel();
+            let (stop, streams, threads, release) = (
+                stopped.clone(),
+                sockets.clone(),
+                workers.clone(),
+                released.clone(),
+            );
+            let acceptor = std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let stream = stream.unwrap();
+                    streams.lock().unwrap().push(stream.try_clone().unwrap());
+                    let calls = calls.clone();
+                    let release = release.clone();
+                    threads.lock().unwrap().push(std::thread::spawn(move || {
+                        use std::io::Read;
+                        let mut reader = BufReader::new(stream);
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).ok().is_none_or(|size| size == 0) { break; }
+                            let request: Value = serde_json::from_str(&line).unwrap();
+                            let method = request["method"].as_str().unwrap();
+                            let params = request["params"].clone();
+                            let response = match method {
+                                "ping" => json!({"enginePid":99,"filePath":"/tmp/asset-ipc.excalidraw"}),
+                                "subscribe" => json!({"enginePid":99,"revision":0,"document":{"elements":[],"appState":{},"files":{}},"ui":{"zoom":1},"layers":[],"filePath":"/tmp/asset-ipc.excalidraw","dirty":false,"canUndo":false,"canRedo":false}),
+                                "asset_import" => {
+                                    calls.send(("import".into(), params.clone())).unwrap();
+                                    reader.get_mut().set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+                                    while !release.load(Ordering::Acquire) {
+                                        match reader.get_mut().read(&mut [0]) {
+                                            Ok(0) => { let _ = calls.send(("closed".into(), params)); return; }
+                                            Err(error) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+                                            _ => return,
+                                        }
+                                    }
+                                    reader.get_mut().set_read_timeout(None).unwrap();
+                                    if params["reject"] == true {
+                                        let response = json!({"id":request["id"],"error":{"code":"ASSET_FAILED","message":"Fixture import rejected"}});
+                                        if writeln!(reader.get_mut(), "{response}").is_err() { return; }
+                                        continue;
+                                    }
+                                    json!({"ids":["imported-image"],"tag":params["tag"]})
+                                },
+                                _ => json!({"handled":true}),
+                            };
+                            if writeln!(reader.get_mut(), "{}", json!({"id":request["id"],"result":response})).is_err() { break; }
+                        }
+                    }));
+                }
+            });
+            Self {
+                directory,
+                socket,
+                released,
+                stopped,
+                calls: receiver,
+                sockets,
+                workers,
+                acceptor: Some(acceptor),
+            }
+        }
+    }
+
+    impl Drop for DelayedAssetEngine {
+        fn drop(&mut self) {
+            self.stopped.store(true, Ordering::Release);
+            self.released.store(true, Ordering::Release);
+            for socket in self.sockets.lock().unwrap().iter() {
+                let _ = socket.shutdown(std::net::Shutdown::Both);
+            }
+            let _ = UnixStream::connect(&self.socket);
+            self.acceptor.take().unwrap().join().unwrap();
+            for worker in self.workers.lock().unwrap().drain(..) {
+                worker.join().unwrap();
+            }
+            std::fs::remove_dir_all(&self.directory).unwrap();
+        }
+    }
+
+    #[test]
+    fn delayed_asset_import_keeps_native_input_responsive_and_closes_without_replay() {
+        let engine = DelayedAssetEngine::start();
+        let (client, events) = Client::start(engine.socket.clone());
+        let (sender, observed) = mpsc::channel();
+        let relay = std::thread::spawn(move || {
+            while let Ok(event) = events.recv_blocking() {
+                if sender.send(event).is_err() {
+                    break;
+                }
+            }
+        });
+        let next = |method: &str| loop {
+            let event = observed
+                .recv_timeout(Duration::from_secs(3))
+                .expect("Native command was blocked by asset import");
+            if matches!(&event, Event::Result { method: actual, .. } | Event::CommandError { method: actual, .. } if actual == method)
+            {
+                break event;
+            }
+        };
+        client.send_with_context("asset_import", json!({"tag":1}), 41);
+        assert_eq!(
+            engine.calls.recv_timeout(Duration::from_secs(3)).unwrap(),
+            ("import".into(), json!({"tag":1}))
+        );
+        client.send("ui.pointer", json!({"phase":"down","x":20,"y":30}));
+        client.send("get_state", json!({}));
+        assert!(matches!(next("ui.pointer"), Event::Result { .. }));
+        assert!(matches!(next("get_state"), Event::Result { .. }));
+        engine.released.store(true, Ordering::Release);
+        assert!(
+            matches!(next("asset_import"), Event::Result { context: Some(41), value, .. } if value["ids"] == json!(["imported-image"]) && value["tag"] == 1)
+        );
+        client.send_with_context("asset_import", json!({"reject":true}), 42);
+        assert_eq!(
+            engine.calls.recv_timeout(Duration::from_secs(3)).unwrap().0,
+            "import"
+        );
+        assert!(
+            matches!(next("asset_import"), Event::CommandError { context: Some(42), error, .. } if error.contains("Fixture import rejected"))
+        );
+        engine.released.store(false, Ordering::Release);
+        client.send_with_context("asset_import", json!({"tag":2}), 43);
+        assert_eq!(
+            engine.calls.recv_timeout(Duration::from_secs(3)).unwrap(),
+            ("import".into(), json!({"tag":2}))
+        );
+        client.close();
+        assert_eq!(
+            engine.calls.recv_timeout(Duration::from_secs(3)).unwrap(),
+            ("closed".into(), json!({"tag":2}))
+        );
+        relay.join().unwrap();
+        assert!(engine.calls.try_recv().is_err());
+    }
+
     #[test]
     fn pointer_coalescing_retains_barriers_modifiers_and_lossless_samples() {
         let (sender, receiver) = mpsc::channel();
-        let movement = |x, shift, coalesce_pointer| Command {
+        let movement = |x, shift, coalesce_pointer: bool| Command {
             method: "ui.pointer".into(),
             params: json!({"phase":"move","x":x,"shift":shift}),
             context: None,
-            coalesce_pointer,
+            coalescing: coalesce_pointer.then_some(Coalescing::Pointer),
         };
         sender.send(movement(1, false, true)).unwrap();
         sender.send(movement(2, false, true)).unwrap();
@@ -727,7 +952,7 @@ mod tests {
                 method: "save".into(),
                 params: json!({}),
                 context: Some(11),
-                coalesce_pointer: false,
+                coalescing: None,
             })
             .unwrap();
         sender.send(movement(3, false, true)).unwrap();
@@ -750,6 +975,53 @@ mod tests {
                 ("ui.pointer".into(), json!(5), None),
                 ("ui.pointer".into(), json!(6), None),
                 ("ui.pointer".into(), json!(7), None),
+            ]
+        );
+    }
+
+    #[test]
+    fn only_full_absolute_viewports_replace_each_other_and_keep_latest_ack_context() {
+        let (sender, commands) = mpsc::channel();
+        let (events, _) = async_channel::unbounded();
+        let client = Client {
+            sender: sender.clone(),
+            socket: PathBuf::new(),
+            identity: Arc::new(Mutex::new(None)),
+            events: events.clone(),
+            lifetime: Arc::new(ClientLifetime {
+                connections: Arc::new(Connections::default()),
+                events,
+                wake: sender,
+            }),
+        };
+        let viewport =
+            |zoom| json!({"width":800,"height":600,"zoom":zoom,"scrollX":10,"scrollY":20});
+        client.send_viewport(json!({"zoom":0.5}), 1);
+        client.send_viewport(viewport(1), 2);
+        client.send_viewport(viewport(2), 3);
+        client.send_pointer_move(json!({"phase":"move","x":10,"y":20}));
+        client.send_viewport(viewport(3), 4);
+        client.send("save", json!({}));
+        client.send_viewport(viewport(4), 5);
+        let mut pending = None;
+        let mut result = Vec::new();
+        for _ in 0..6 {
+            let command = next_command(&commands, &mut pending).unwrap();
+            result.push((
+                command.method,
+                command.params["zoom"].clone(),
+                command.context,
+            ));
+        }
+        assert_eq!(
+            result,
+            vec![
+                ("set_viewport".into(), json!(0.5), Some(1)),
+                ("set_viewport".into(), json!(2), Some(3)),
+                ("ui.pointer".into(), Value::Null, None),
+                ("set_viewport".into(), json!(3), Some(4)),
+                ("save".into(), Value::Null, None),
+                ("set_viewport".into(), json!(4), Some(5)),
             ]
         );
     }
@@ -844,6 +1116,14 @@ mod tests {
             identity
                 .check(&DocumentIdentity {
                     pid: 2,
+                    file: Some("/tmp/b.excalidraw".into())
+                })
+                .is_err()
+        );
+        assert!(
+            identity
+                .check(&DocumentIdentity {
+                    pid: 1,
                     file: Some("/tmp/b.excalidraw".into())
                 })
                 .is_err()

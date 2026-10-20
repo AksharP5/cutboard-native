@@ -118,7 +118,12 @@ impl Editor {
         self.client.send("set_interface", json!({key:value}));
     }
 
-    fn panel(&self, title: &str, key: &'static str, cx: &mut Context<Self>) -> gpui::Div {
+    pub(super) fn panel(
+        &self,
+        title: &str,
+        key: &'static str,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
         let p = self.palette();
         div()
             .absolute()
@@ -140,7 +145,7 @@ impl Editor {
                     .flex()
                     .justify_between()
                     .items_center()
-                    .child(title.to_owned())
+                    .child(self.locale.label(title))
                     .child(
                         self.button(format!("close-{key}"), "Close", false)
                             .on_click(cx.listener(move |e, _, w, cx| {
@@ -456,91 +461,6 @@ impl Editor {
         }
         self.palette_was_open = self.interface("commandPaletteOpen");
         panels
-    }
-
-    pub fn library_panel(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let mut panel = self.panel("Library", "libraryOpen", cx);
-        panel = panel
-            .child(
-                self.button("library-add", "Add selection", false)
-                    .on_click(cx.listener(|e, _, _, _| e.client.send("library_add", json!({})))),
-            )
-            .child(
-                self.button("library-import", "Import library...", false)
-                    .on_click(cx.listener(|e, _, _, cx| e.open("library_import", cx))),
-            )
-            .child(
-                self.button("library-export", "Export library...", false)
-                    .on_click(cx.listener(|e, _, _, cx| e.export_library(cx))),
-            );
-        let mut items = div()
-            .id("library-items")
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .gap_2();
-        {
-            for item in &self.library_items {
-                let Some(id) = item["id"].as_str() else {
-                    continue;
-                };
-                let id = id.to_owned();
-                let remove_id = id.clone();
-                let name = item["name"].as_str().unwrap_or("Untitled");
-                let count = item["elements"].as_array().map_or(0, Vec::len);
-                let preview = self.library_previews.get(&id).cloned();
-                items = items.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .when_some(preview, |d, image| {
-                            d.child(asset_panel::preview(image, 100.))
-                        })
-                        .child(format!("{name} ({count})"))
-                        .child(
-                            div()
-                                .flex()
-                                .gap_1()
-                                .child(
-                                    self.button(format!("insert-{id}"), "Insert", false)
-                                        .on_click(cx.listener(move |e, _, _, _| {
-                                            e.client.send(
-                                                "library_insert",
-                                                json!({"id":id,"x":e.pointer.0,"y":e.pointer.1}),
-                                            )
-                                        })),
-                                )
-                                .child(
-                                    self.button(format!("remove-{remove_id}"), "Remove", false)
-                                        .on_click(cx.listener(move |e, _, _, _| {
-                                            e.client.send("library_remove", json!({"id":remove_id}))
-                                        })),
-                                ),
-                        ),
-                );
-            }
-        }
-        panel.child(items)
-    }
-
-    fn export_library(&mut self, cx: &mut Context<Self>) {
-        let directory = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_default();
-        let prompt = cx.prompt_for_new_path(&directory, Some("library.excalidrawlib"));
-        let client = self.client.clone();
-        cx.spawn(async move |editor, cx| match prompt.await {
-            Ok(Ok(Some(path))) => client.send("library_export", json!({"path":path})),
-            Ok(Err(error)) => {
-                let _ = editor.update(cx, |e, cx| {
-                    e.error = Some(error.to_string());
-                    cx.notify();
-                });
-            }
-            _ => {}
-        })
-        .detach();
     }
 
     pub fn paste_clipboard(&mut self, cx: &mut Context<Self>) {

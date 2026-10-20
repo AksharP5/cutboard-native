@@ -60,6 +60,22 @@ Import a remote search result with its `assetUrl`, `sourcePageUrl`, `title`, `en
 
 Reusable originals, small PNG previews, and provenance live under `$XDG_DATA_HOME/cutboard-native/assets` (default `~/.local/share`). Imported drawings embed image bytes and provenance, so they continue working without the source website. Inspect candidate previews and identity evidence before use; failed previews are reported in `warnings`. A client can supply `jobId` before research and cancel it from another request. Searches/downloads run outside the document mutation queue.
 
+## Shared library
+
+Library items are saved independently of drawings and are available across open documents. Add a selection, import or export an `.excalidrawlib` file, and insert several items together. Adding, removing, or importing library items leaves the drawing and its undo history unchanged. Inserting items is one undoable drawing edit.
+
+```sh
+cutboard-native --file diagram.excalidraw library_add '{"ids":["api"],"name":"API block"}'
+cutboard-native --file diagram.excalidraw library_get
+cutboard-native --file diagram.excalidraw library_insert '{"ids":["first-item-id","second-item-id"],"x":400,"y":200}'
+```
+
+Use item IDs returned by `library_get`. The private library lives at `$XDG_DATA_HOME/cutboard-native/library/library.excalidrawlib`. Existing drawing-embedded libraries migrate automatically, and updates appear in other open documents.
+
+## Language
+
+Choose a language from the app menu, or run `get_locales` and `set_language '{"code":"fr-FR"}'` through CLI or MCP. Available languages and translations come from pinned Excalidraw. The preference applies across documents and persists separately from scene data. Some native-only labels retain an English fallback; complete localization and RTL layout acceptance remain tracked in [the parity ledger](docs/parity.md).
+
 ## Upstream updates
 
 Excalidraw is pinned as a pristine submodule. Source aliases point directly to its element engine, renderer, and file handling. The native code implements platform integration and editor interactions.
@@ -79,6 +95,8 @@ bun run typecheck
 cargo test
 cargo build --release
 ```
+
+With a working GPU backend, run `cargo test native_rotated_text_gpu_pixels_match_editing_layer_order -- --ignored` for pixel readback. Set `CUTBOARD_CAPTURE_DIR` to save its before/after PNGs. Ordinary native tests exercise layout and input without requiring a GPU.
 
 The test root is limited to this project's tests. Excalidraw's own browser tests require its separate Vitest/browser setup and are not silently run under Bun.
 

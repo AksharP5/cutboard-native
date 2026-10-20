@@ -376,9 +376,7 @@ impl Editor {
                     self.button(format!("asset-use-{saved}-{index}"), "Use on canvas", false)
                         .debug_selector(move || format!("asset-use-{saved}-{index}"))
                         .on_click(cx.listener(move |e, _, _, _| {
-                            let bounds = e.bounds.get();
-                            let x = f64::from(bounds.size.width) / 2. / e.zoom - e.scroll.0;
-                            let y = f64::from(bounds.size.height) / 2. / e.zoom - e.scroll.1;
+                            let (x, y) = e.scene_center();
                             if saved {
                                 e.client.send(
                                     "asset_place",

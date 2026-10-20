@@ -13,9 +13,9 @@ use gpui::{
     App, AvailableSpace, Bounds, ClipboardItem, Context, CursorStyle, ElementId,
     ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, GlobalElementId,
     KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad,
-    Pixels, Point, SharedString, Size, Style, TextInputAction, TextInputConfiguration, TextRun,
-    UTF16Selection, UnderlineStyle, Window, WrappedLine, actions, div, fill, point, prelude::*, px,
-    relative, rgba, size,
+    PathBuilder, Pixels, Point, SharedString, Size, Style, TextInputAction, TextInputConfiguration,
+    TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine, actions, div, fill, point,
+    prelude::*, px, relative, rgba, size,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -134,15 +134,86 @@ pub struct TextInput {
     pub soft_wrap: bool,
     pub single_line: bool,
     pub accessibility_label: SharedString,
+    pub canvas_text: Option<CanvasText>,
+    pub initial_selection: Option<InitialSelection>,
     selected_range: Range<usize>,
     selection_reversed: bool,
     affinity: Affinity,
     marked_range: Option<Range<usize>>,
     last_layout: Option<Arc<TextLayout>>,
     last_bounds: Option<Bounds<Pixels>>,
+    last_ime_bounds: Option<Bounds<Pixels>>,
+    canvas_selection: Vec<PaintQuad>,
     preferred_x: Option<Pixels>,
     is_selecting: bool,
     accessible_run: Rc<Cell<Option<gpui::accesskit::NodeId>>>,
+}
+
+/// Rotated canvas text keeps upstream glyph rendering and native editing geometry.
+#[derive(Clone, Copy, PartialEq)]
+pub struct CanvasText {
+    pub bounds: Bounds<Pixels>,
+    pub input_width: Pixels,
+    pub angle: f32,
+}
+pub enum InitialSelection {
+    All,
+    Point(Point<Pixels>),
+    Range(Range<usize>),
+}
+impl CanvasText {
+    fn rotate(self, position: Point<Pixels>, angle: f32) -> Point<Pixels> {
+        let center = self.bounds.center();
+        let delta = position - center;
+        let (sin, cos) = angle.sin_cos();
+        center + point(delta.x * cos - delta.y * sin, delta.x * sin + delta.y * cos)
+    }
+    fn local(self, position: Point<Pixels>) -> Point<Pixels> {
+        self.rotate(position, -self.angle)
+    }
+    fn corners(self, bounds: Bounds<Pixels>) -> [Point<Pixels>; 4] {
+        [
+            bounds.origin,
+            point(bounds.right(), bounds.top()),
+            point(bounds.right(), bounds.bottom()),
+            point(bounds.left(), bounds.bottom()),
+        ]
+        .map(|p| self.rotate(p, self.angle))
+    }
+    fn rotated_bounds(self, bounds: Bounds<Pixels>) -> Bounds<Pixels> {
+        let corners = self.corners(bounds);
+        let mut left = corners[0].x;
+        let mut right = left;
+        let mut top = corners[0].y;
+        let mut bottom = top;
+        for corner in corners {
+            left = left.min(corner.x);
+            right = right.max(corner.x);
+            top = top.min(corner.y);
+            bottom = bottom.max(corner.y);
+        }
+        Bounds::new(point(left, top), size(right - left, bottom - top))
+    }
+    pub fn hit_bounds(self) -> Bounds<Pixels> {
+        self.rotated_bounds(Bounds::new(
+            self.bounds.origin,
+            size(self.input_width, self.bounds.size.height),
+        ))
+    }
+    fn paint(self, quad: PaintQuad, window: &mut Window) {
+        let corners = self.corners(quad.bounds);
+        let mut path = PathBuilder::fill();
+        path.move_to(corners[0]);
+        for corner in &corners[1..] {
+            path.line_to(*corner);
+        }
+        path.close();
+        window.paint_path(
+            path.build()
+                .expect("Text editing quad must form a valid path"),
+            quad.background,
+        );
+    }
 }
 
 pub enum TextInputEvent {
@@ -250,11 +321,15 @@ impl TextInput {
             soft_wrap: true,
             single_line: false,
             accessibility_label: "Text".into(),
+            canvas_text: None,
+            initial_selection: None,
             selection_reversed: false,
             affinity: Affinity::Downstream,
             marked_range: None,
             last_layout: None,
             last_bounds: None,
+            last_ime_bounds: None,
+            canvas_selection: Vec::new(),
             preferred_x: None,
             is_selecting: false,
             accessible_run: Rc::default(),
@@ -282,6 +357,13 @@ impl TextInput {
         self.is_selecting = false;
         window.invalidate_character_coordinates();
         cx.notify();
+    }
+    pub fn paint_canvas_selection(&self, window: &mut Window) {
+        if let Some(geometry) = self.canvas_text {
+            for quad in &self.canvas_selection {
+                geometry.paint(quad.clone(), window);
+            }
+        }
     }
 
     fn cursor_offset(&self) -> usize {
@@ -531,6 +613,9 @@ impl TextInput {
     }
 
     fn index_for_mouse(&self, position: Point<Pixels>) -> (usize, Affinity) {
+        let position = self
+            .canvas_text
+            .map_or(position, |geometry| geometry.local(position));
         let (Some(bounds), Some(layout)) = (self.last_bounds, self.last_layout.as_ref()) else {
             return (0, Affinity::Downstream);
         };
@@ -548,6 +633,16 @@ impl TextInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.canvas_text.is_some_and(|geometry| {
+            !Bounds::new(
+                geometry.bounds.origin,
+                size(geometry.input_width, geometry.bounds.size.height),
+            )
+            .contains(&geometry.local(event.position))
+        }) {
+            cx.emit(TextInputEvent::Submit);
+            return;
+        }
         self.focus_handle.focus(window, cx);
         cx.stop_propagation();
         self.ensure_layout(window);
@@ -603,6 +698,34 @@ impl TextInput {
     fn range_to_utf16(&self, range: Range<usize>) -> Range<usize> {
         self.content[..range.start].encode_utf16().count()
             ..self.content[..range.end].encode_utf16().count()
+    }
+    fn text_range_bounds(&self, range: Range<usize>) -> Option<Bounds<Pixels>> {
+        let bounds = self.last_bounds?;
+        let layout = self
+            .last_layout
+            .as_ref()
+            .filter(|layout| layout.content == self.content)?;
+        let start = layout.position(
+            range.start,
+            if range.is_empty() {
+                self.affinity
+            } else {
+                Affinity::Downstream
+            },
+        );
+        let end = layout.position(range.end, Affinity::Upstream);
+        let right = if start.y == end.y {
+            end.x.max(start.x + px(1.))
+        } else {
+            layout.size.width.max(start.x + px(1.))
+        };
+        let range_bounds = Bounds::new(
+            bounds.origin + start,
+            size(right - start.x, layout.options.line_height),
+        );
+        Some(self.canvas_text.map_or(range_bounds, |geometry| {
+            geometry.rotated_bounds(range_bounds)
+        }))
     }
 
     fn replace(
@@ -733,30 +856,7 @@ impl EntityInputHandler for TextInput {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let bounds = self.last_bounds?;
-        let layout = self
-            .last_layout
-            .as_ref()
-            .filter(|layout| layout.content == self.content)?;
-        let range = self.range_from_utf16(range_utf16);
-        let start = layout.position(
-            range.start,
-            if range.is_empty() {
-                self.affinity
-            } else {
-                Affinity::Downstream
-            },
-        );
-        let end = layout.position(range.end, Affinity::Upstream);
-        let right = if start.y == end.y {
-            end.x.max(start.x + px(1.))
-        } else {
-            layout.size.width.max(start.x + px(1.))
-        };
-        Some(Bounds::new(
-            bounds.origin + start,
-            size(right - start.x, layout.options.line_height),
-        ))
+        self.text_range_bounds(self.range_from_utf16(range_utf16))
     }
     fn character_index_for_point(
         &mut self,
@@ -764,6 +864,9 @@ impl EntityInputHandler for TextInput {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<usize> {
+        let position = self
+            .canvas_text
+            .map_or(position, |geometry| geometry.local(position));
         let bounds = self.last_bounds?;
         if !bounds.contains(&position) {
             return None;
@@ -908,18 +1011,22 @@ impl Element for TextElement {
         let line_height = px(input.font_size.max(1.) * input.line_height.max(1.));
         let soft_wrap = input.soft_wrap;
         let align = input.text_align;
+        let canvas_text = input.canvas_text;
         let run = window.text_style().to_run(content.len());
         let state: LayoutState = Rc::default();
         let measured = state.clone();
         let mut style = Style::default();
         style.size.width = relative(1.).into();
+        if canvas_text.is_some() {
+            style.size.height = relative(1.).into();
+        }
         let id = window.request_measured_layout(style, move |known, available, window, _| {
-            let align_width = known
-                .width
-                .or(match available.width {
+            let align_width = canvas_text
+                .map(|geometry| geometry.input_width)
+                .or(known.width.or(match available.width {
                     AvailableSpace::Definite(width) => Some(width),
                     _ => None,
-                })
+                }))
                 .map(|width| width.max(px(1.)));
             let wrap = if soft_wrap { align_width } else { None };
             let layout = shape_layout(
@@ -954,6 +1061,7 @@ impl Element for TextElement {
         cx: &mut App,
     ) -> Self::PrepaintState {
         let input = self.input.read(cx);
+        let bounds = input.canvas_text.map_or(bounds, |geometry| geometry.bounds);
         let layout = state.borrow().as_ref().cloned().unwrap_or_else(|| {
             shape_layout(
                 input.content.clone(),
@@ -969,6 +1077,31 @@ impl Element for TextElement {
                 window.text_system(),
             )
         });
+        self.input.update(cx, |input, cx| {
+            input.last_bounds = Some(bounds);
+            input.last_layout = Some(layout.clone());
+            if let Some(selection) = input.initial_selection.take() {
+                input.selection_reversed = false;
+                input.preferred_x = None;
+                match selection {
+                    InitialSelection::All => {
+                        input.selected_range = 0..input.content.len();
+                        input.affinity = Affinity::Downstream;
+                    }
+                    InitialSelection::Point(point) => {
+                        let (index, affinity) = input.index_for_mouse(point);
+                        input.selected_range = index..index;
+                        input.affinity = affinity;
+                    }
+                    InitialSelection::Range(range) => {
+                        input.selected_range = input.range_from_utf16(range);
+                        input.affinity = Affinity::Downstream;
+                    }
+                }
+                cx.notify();
+            }
+        });
+        let input = self.input.read(cx);
         let mut selection = Vec::new();
         for (index, row) in layout.rows.iter().enumerate() {
             let selected =
@@ -1002,6 +1135,13 @@ impl Element for TextElement {
                 window.text_style().color,
             )
         });
+        self.input.update(cx, |input, _| {
+            input.canvas_selection = if input.canvas_text.is_some() {
+                selection.clone()
+            } else {
+                Vec::new()
+            }
+        });
         PrepaintState {
             layout,
             selection,
@@ -1019,36 +1159,81 @@ impl Element for TextElement {
         cx: &mut App,
     ) {
         let focus = self.input.read(cx).focus_handle.clone();
+        let canvas_text = self.input.read(cx).canvas_text;
         window.handle_input(
             &focus,
             ElementInputHandler::new(bounds, self.input.clone()),
             cx,
         );
         for selection in state.selection.drain(..) {
-            window.paint_quad(selection);
+            if canvas_text.is_none() {
+                window.paint_quad(selection);
+            }
         }
-        let mut y = bounds.top();
-        for line in &state.layout.lines {
+        let content_bounds = canvas_text.map_or(bounds, |geometry| geometry.bounds);
+        let mut y = content_bounds.top();
+        for line in state.layout.lines.iter().filter(|_| canvas_text.is_none()) {
             line.paint(
-                point(bounds.left(), y),
+                point(content_bounds.left(), y),
                 state.layout.options.line_height,
                 state.layout.options.align,
-                Some(bounds),
+                Some(content_bounds),
                 window,
                 cx,
             )
             .expect("Could not paint native text");
             y += line.size(state.layout.options.line_height).height;
         }
+        if let Some(geometry) = canvas_text
+            && let Some(marked) = &self.input.read(cx).marked_range
+        {
+            for (index, row) in state.layout.rows.iter().enumerate() {
+                let range = marked.start.max(row.start)..marked.end.min(row.end);
+                if range.is_empty() {
+                    continue;
+                }
+                let left = state.layout.x(row, range.start);
+                let right = state.layout.x(row, range.end);
+                geometry.paint(
+                    fill(
+                        Bounds::new(
+                            content_bounds.origin
+                                + point(
+                                    left.min(right),
+                                    state.layout.options.line_height * (index + 1) - px(1.),
+                                ),
+                            size((right - left).abs().max(px(1.)), px(1.)),
+                        ),
+                        window.text_style().color,
+                    ),
+                    window,
+                );
+            }
+        }
         if focus.is_focused(window)
             && let Some(caret) = state.caret.take()
         {
-            window.paint_quad(caret);
+            if let Some(geometry) = canvas_text {
+                geometry.paint(caret, window);
+            } else {
+                window.paint_quad(caret);
+            }
         }
-        self.input.update(cx, |input, _| {
+        let ime_changed = self.input.update(cx, |input, _| {
             input.last_layout = Some(state.layout.clone());
-            input.last_bounds = Some(bounds);
+            input.last_bounds = Some(content_bounds);
+            let cursor = input.cursor_offset();
+            let bounds =
+                input.text_range_bounds(input.marked_range.clone().unwrap_or(cursor..cursor));
+            if input.last_ime_bounds == bounds {
+                return false;
+            }
+            input.last_ime_bounds = bounds;
+            true
         });
+        if ime_changed && focus.is_focused(window) {
+            window.invalidate_character_coordinates();
+        }
     }
 }
 
@@ -1166,6 +1351,7 @@ impl Render for TextInput {
                     });
             })
             .w_full()
+            .when(self.canvas_text.is_some(), |element| element.h_full())
             .key_context("TextInput")
             .track_focus(&self.focus_handle)
             .cursor(CursorStyle::IBeam)
