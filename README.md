@@ -38,6 +38,14 @@ bun run agent/cli.ts --file diagram.excalidraw export '{"format":"png","path":"d
 
 For selection-based upstream actions, `run_action` also accepts `expectedSelection`, an array of element IDs. A changed selection rejects the action before it can affect a different target.
 
+`paste` accepts clipboard text and scene coordinates. Regular paste uses upstream line layout and supported SVG, Mermaid, and provider-link conversions; `"plain":true` keeps text in one element. The native shortcuts are Ctrl+V and Ctrl+Shift+V. Conversion warnings are returned to agents and shown in the app.
+
+Spreadsheet paste opens chart choices. Use `chart_preview` and `chart_insert` with `"type":"bar"`, `"line"`, `"radar"`, or `"plaintext"`; eligibility follows upstream. `chart_close` cancels without changing the drawing. Pass the returned `dialogId` to reject stale choices and reuse a preview's `colorSeed` to keep its colors. Insertion is one undo step.
+
+Image insertion follows upstream MIME correction, SVG normalization, raster resizing to a 1440-pixel longest edge, and the 4 MiB limit after resizing. `add_images '{"paths":["first.png","second.jpg"],"x":400,"y":300}'` lays out local images together in one undo step. Read `warnings` for failed files; valid images retain their order. Native multi-file drop, file paste, and image selection use the same command.
+
+During an owned text edit, committed formatting creates an undo boundary while typing continues. A compound `set_style` is one boundary. Cancel discards typing since the latest formatting boundary, or the whole edit when no formatting was committed. Another client must finish the lease with `takeover:true` before editing it.
+
 For MCP, configure a stdio server with executable `bun` and arguments:
 
 ```json
@@ -78,7 +86,9 @@ cutboard-native --file diagram.excalidraw library_insert '{"ids":["first-item-id
 
 Use item IDs returned by `library_get`. The private library lives at `$XDG_DATA_HOME/cutboard-native/library/library.excalidrawlib`. Existing drawing-embedded libraries migrate automatically, and updates appear in other open documents.
 
-## Language
+## Preferences
+
+Theme and default drawing styles persist across drawings in the private `$XDG_DATA_HOME/cutboard-native/preferences/app-state.json` file. Open drawings share preference changes. Preferences do not change drawing content or add undo steps; errors remain visible while the drawing stays usable.
 
 Choose a language from the app menu, or run `get_locales` and `set_language '{"code":"fr-FR"}'` through CLI or MCP. Available languages and translations come from pinned Excalidraw. The preference applies across documents and persists separately from scene data. Some native-only labels retain an English fallback; complete localization and RTL layout acceptance remain tracked in [the parity ledger](docs/parity.md).
 

@@ -216,7 +216,12 @@ export class SemanticDocumentHash {
       let cached = this.elements.get(element);
       if (!cached || cached.version !== element.version || cached.nonce !== element.versionNonce) {
         const { version: _version, versionNonce: _nonce, updated: _updated, index: _index, boundElements, ...attributes } = element;
-        const content = { ...attributes, boundElements: boundElements ?? [] };
+        // Source history repairs this reference list without preserving insertion order.
+        const bindings = boundElements?.toSorted((left, right) => {
+          if (left.id !== right.id) return left.id < right.id ? -1 : 1;
+          return left.type < right.type ? -1 : left.type > right.type ? 1 : 0;
+        }) ?? [];
+        const content = { ...attributes, boundElements: bindings };
         cached = { version: element.version, nonce: element.versionNonce, hash: createHash("sha256").update(canonicalJson(content)).digest("hex") };
         this.elements.set(element, cached);
       }

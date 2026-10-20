@@ -3,16 +3,22 @@ import { realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { z } from "zod";
+import { FONT_FAMILY, IMAGE_MIME_TYPES } from "@excalidraw/common";
 import { assetImportSchema } from "./assets";
 import { assetSearchSchema } from "./asset-search";
+import { chartTypeSchema } from "./charts";
+import { sideUiSchema } from "./viewport";
 
 const object = z.record(z.string(), z.unknown());
 const number = z.number().finite();
+export const fontFamilySchema = z.enum(FONT_FAMILY);
 const ids = z.array(z.string().min(1)).max(100_000);
 const revision = { expectedRevision: z.number().int().nonnegative().optional() };
 const command = <T extends z.ZodRawShape>(shape: T) => z.object({ ...shape, ...revision });
 const empty = command({});
 const selection = command({ ids: ids.optional() });
+const chartDialogId = z.string().min(1).optional();
+const chartChoice = command({ type: chartTypeSchema.or(z.literal("plaintext")), colorSeed: number.optional(), dialogId: chartDialogId });
 export const tools = ["selection", "lasso", "rectangle", "diamond", "ellipse", "arrow", "line", "freedraw", "text", "image", "eraser", "hand", "frame", "magicframe", "stickynote", "embeddable", "laser", "autoshape", "bucketfill"] as const;
 export const commandSchemas = {
   commands: empty,
@@ -50,8 +56,9 @@ export const commandSchemas = {
   update_elements: command({ updates: z.array(z.object({ id: z.string(), fields: object })).min(1).max(10_000) }),
   delete_elements: selection,
   connect: command({ fromId: z.string(), toId: z.string(), label: z.string().optional(), elbowed: z.boolean().optional(), style: object.optional() }),
-  add_image: command({ path: z.string().min(1), x: number.default(0), y: number.default(0), width: number.positive().optional() }),
-  paste_image: command({ data: z.string().min(4).max(44_739_244).regex(/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/, "Expected base64 image data"), mimeType: z.enum(["image/png", "image/jpeg", "image/webp", "image/gif", "image/svg+xml", "image/avif"]), x: number.default(0), y: number.default(0), width: number.positive().optional() }),
+  add_image: command({ path: z.string().min(1), x: number.default(0), y: number.default(0), width: number.positive().optional(), positioning: z.enum(["top-left", "cursor"]).default("top-left") }).refine(p => p.positioning !== "cursor" || p.width === undefined, "Cursor insertion uses upstream natural image sizing; omit width."),
+  add_images: command({ paths: z.array(z.string().min(1)).min(1).max(1000), x: number.default(0), y: number.default(0) }),
+  paste_image: command({ data: z.string().min(4).max(44_739_244).regex(/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/, "Expected base64 image data"), mimeType: z.enum(IMAGE_MIME_TYPES), x: number.default(0), y: number.default(0), width: number.positive().optional(), positioning: z.enum(["top-left", "cursor"]).default("top-left") }).refine(p => p.positioning !== "cursor" || p.width === undefined, "Cursor insertion uses upstream natural image sizing; omit width."),
   import_mermaid: command({ definition: z.string().min(1).max(1_000_000), x: number.default(0), y: number.default(0), fontSize: number.positive().max(10000).default(20) }),
   begin_text_edit: command({ id: z.string().optional(), hitTest: z.boolean().default(false), x: number.default(0), y: number.default(0), style: object.optional() }),
   update_text: command({ sessionId: z.string(), text: z.string() }),
@@ -59,7 +66,10 @@ export const commandSchemas = {
   add_text: command({ text: z.string(), x: number.optional(), y: number.optional(), containerId: z.string().optional(), style: object.optional() }),
   copy: selection,
   cut: selection,
-  paste: command({ text: z.string(), x: number.default(0), y: number.default(0) }),
+  paste: command({ text: z.string(), x: number.default(0), y: number.default(0), plain: z.boolean().default(false) }),
+  chart_preview: chartChoice,
+  chart_insert: chartChoice,
+  chart_close: command({ dialogId: chartDialogId }),
   duplicate: command({ ids: ids.optional(), dx: number.default(20), dy: number.default(20) }),
   add_points: command({ id: z.string(), points: z.array(z.tuple([number, number])).min(1).max(100_000), coordinates: z.enum(["world", "local"]).default("world") }),
   delete_points: command({ id: z.string(), indices: z.array(z.number().int().nonnegative()).min(1).max(100_000) }),
@@ -79,7 +89,7 @@ export const commandSchemas = {
   set_tool: command({ tool: z.enum(tools), locked: z.boolean().optional() }),
   set_tool_lock: command({ locked: z.boolean() }),
   set_style: command({ style: object, ids: ids.optional() }),
-  set_viewport: command({ width: number.positive().optional(), height: number.positive().optional(), zoom: number.min(0.05).max(30).optional(), scrollX: number.optional(), scrollY: number.optional(), theme: z.enum(["light", "dark"]).optional(), gridSize: number.positive().nullable().optional() }),
+  set_viewport: command({ width: number.positive().optional(), height: number.positive().optional(), zoom: number.min(0.05).max(30).optional(), scrollX: number.optional(), scrollY: number.optional(), theme: z.enum(["light", "dark"]).optional(), gridSize: number.positive().nullable().optional(), sideUi: sideUiSchema.optional() }),
   import_file: command({ path: z.string().min(1) }),
   save: command({ path: z.string().min(1).optional(), force: z.boolean().optional() }),
   discard_changes: empty,
@@ -130,6 +140,13 @@ const descriptions: Record<string, string> = {
   get_scene: "Read Excalidraw elements, files, and app state. Optional element ids or type filter.",
   create_elements: "Create upstream Excalidraw element skeletons. Supports labels and bound arrow endpoints. The entire call is one undo step.",
   update_elements: "Patch elements by stable id. Batches validate and commit atomically. Geometry updates recalculate bound elements.",
+  paste: "Paste Excalidraw clipboard data or text at world x/y. Text uses upstream multiline layout; supported provider URLs/embed snippets, safe SVG and valid Mermaid can become elements or images in one undo step. Spreadsheet data opens chart choices without changing the drawing; use chart_preview/chart_insert/chart_close. plain:true keeps text in one element, bypasses conversions, and retains structured clipboard seeds. Inspect returned warnings for conversion failures or provider link issues.",
+  add_image: "Insert a local image. x/y specifies its top-left by default and optional width preserves aspect ratio. positioning:'cursor' uses upstream viewport/zoom sizing centered at x/y and assigns its source frame at the snapped placeholder; omit width in that mode. One undo step.",
+  add_images: "Insert local images together using upstream normalization, cursor sizing and grid layout centered at x/y. Valid images commit in one undo step; warnings report unreadable or unsupported files. Existing images are not changed. Read ids and warnings before continuing.",
+  paste_image: "Insert base64 image bytes with a supported mimeType. Default x/y is top-left with optional width. positioning:'cursor' uses upstream cursor-centered viewport/zoom sizing; omit width in that mode. One undo step.",
+  chart_preview: "Read an SVG preview of a pending pasted spreadsheet as an eligible bar, line or radar chart, or plaintext. Preview does not change drawing content or history. Optional colorSeed chooses source chart colors; reuse it on chart_insert to preserve the preview colors. Supply dialogId to reject stale dialog responses; omit it to use the current dialog.",
+  chart_insert: "Insert a pending pasted spreadsheet as an eligible bar, line or radar chart, or plaintext, centered using upstream insertion behavior. This is one drawing undo step and closes the chart dialog. Use the preview's colorSeed to keep its colors. Supply dialogId to reject stale dialog responses; omit it to use the current dialog.",
+  chart_close: "Close the pending spreadsheet chart dialog without inserting anything or changing drawing content or history. Supply dialogId to reject a stale close response; omit it to close the current dialog.",
   set_style: "Set default style and apply it to optional pinned target ids. Omitted ids uses the current selection; an empty ids array changes defaults only. Unknown or deleted targets reject the entire command.",
   batch: "Execute document commands atomically in one shared undo step. A failure rolls back the entire batch.",
   connect: "Connect two existing shapes with an upstream bound arrow and optional label.",
@@ -141,7 +158,7 @@ const descriptions: Record<string, string> = {
   import_file: "Replace this document's scene from a file in one undo step. Keeps the current file and service identity; use --file PATH to open another running document.",
   discard_changes: "Discard unsaved edits and recovery data, reload current disk contents, and clear history without changing the file or service identity.",
   begin_text_edit: "Begin one text edit owned by this persistent connection. An active session returns BUSY. hitTest finds a text or bindable container at world coordinates. Disconnect commits the latest draft.",
-  finish_text_edit: "Commit or cancel this connection's text session. takeover:true explicitly finishes another client's session. All typing in a session is one undo step.",
+  finish_text_edit: "Finish the owned text edit, or cancel changes since its latest durable formatting checkpoint. Without formatting, cancel restores the pre-edit scene. takeover:true explicitly finishes another client's lease.",
 };
 export function runtimeDirectory() { return join(process.env.XDG_RUNTIME_DIR || join(process.env.XDG_CACHE_HOME || join(homedir(), ".cache"), "cutboard-native"), "cutboard-native"); }
 export function defaultSocketPath(file?: string) {
@@ -179,7 +196,7 @@ export const elementFieldsSchema = z.object({
   id: z.string().min(1).optional(), x: number.optional(), y: number.optional(), width: number.nonnegative().optional(), height: number.nonnegative().optional(), angle: number.optional(),
   strokeColor: z.string().optional(), backgroundColor: z.string().optional(), strokeWidth: number.nonnegative().max(1000).optional(), roughness: number.min(0).max(2).optional(), opacity: number.min(0).max(100).optional(),
   fillStyle: z.enum(["solid", "hachure", "cross-hatch", "zigzag"]).optional(), strokeStyle: z.enum(["solid", "dashed", "dotted"]).optional(),
-  fontSize: number.positive().max(10000).optional(), fontFamily: number.int().positive().optional(), lineHeight: number.positive().optional(), text: z.string().optional(), originalText: z.string().optional(),
+  fontSize: number.positive().max(10000).optional(), fontFamily: fontFamilySchema.optional(), lineHeight: number.positive().optional(), text: z.string().optional(), originalText: z.string().optional(),
   textAlign: z.enum(["left", "center", "right"]).optional(), verticalAlign: z.enum(["top", "middle", "bottom"]).optional(),
   points: z.array(z.tuple([number, number])).max(1_000_000).optional(), pressures: z.array(number).optional(), groupIds: ids.optional(), frameId: z.string().nullable().optional(),
   locked: z.boolean().optional(), isDeleted: z.boolean().optional(),

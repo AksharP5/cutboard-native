@@ -140,7 +140,8 @@ export class EngineClient {
 }
 
 function resolveCommandPaths(method: string, params: Record<string, unknown>): Record<string, unknown> {
-  const resolved = typeof params.path === "string" ? { ...params, path: resolve(params.path) } : params;
+  let resolved = typeof params.path === "string" ? { ...params, path: resolve(params.path) } : params;
+  if (method === "add_images" && Array.isArray(params.paths) && params.paths.every(path => typeof path === "string")) resolved = { ...resolved, paths: params.paths.map(path => resolve(path)) };
   if (method !== "batch" || !Array.isArray(params.commands)) return resolved;
   return {
     ...resolved,

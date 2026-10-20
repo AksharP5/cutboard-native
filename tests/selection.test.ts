@@ -66,7 +66,7 @@ describe("native selection matches pinned source geometry and tool transitions",
   });
 
   test("Ctrl+Alt on an existing shape starts temporary lasso without duplicating or moving it", async () => {
-    const store = storeFor([rectangle("pressed", 100, 100, 50, 50), rectangle("enclosed", 220, 100, 20, 20)]);
+    const store = storeFor([{ ...rectangle("pressed", 100, 100, 50, 50), backgroundColor: "#ff0000", fillStyle: "solid" }, rectangle("enclosed", 220, 100, 20, 20)]);
     const before = structuredClone(store.document.elements);
     const path: Point[] = [[120, 120], [200, 50], [300, 50], [300, 180], [200, 180], [120, 120]];
     const source = sourceLasso(store, path, "contain");

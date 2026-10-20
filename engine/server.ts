@@ -7,12 +7,13 @@ import { StateSubscription, type DocumentSnapshot } from "./subscription";
 import { prepareAssetCommand, sharedAssetStore } from "./assets";
 import { sharedLibraryStore, type LibraryStore } from "./library";
 import { sharedLocaleStore, type LocaleStore } from "./locale";
+import { sharedPreferencesStore, type PreferencesStore } from "./preferences";
 import { claimDocument } from "./ownership";
 import { EngineError, defaultDocumentPath, defaultSocketPath, parseRequest, type Request, type Response } from "./protocol";
 
 const MAX_REQUEST_BYTES = 64 * 1024 * 1024;
 const MAX_QUEUED_REQUESTS = 64;
-export async function startServer(options: { socket?: string; file?: string; autosave?: boolean; library?: LibraryStore; locale?: LocaleStore } = {}) {
+export async function startServer(options: { socket?: string; file?: string; autosave?: boolean; library?: LibraryStore; locale?: LocaleStore; preferences?: PreferencesStore } = {}) {
   const file = resolve(options.file ?? defaultDocumentPath());
   const path = options.socket ?? defaultSocketPath(options.file);
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
@@ -43,7 +44,8 @@ export async function startServer(options: { socket?: string; file?: string; aut
     releaseDocument = await claimDocument(file, path);
     const library = options.library ?? sharedLibraryStore;
     const locale = options.locale ?? sharedLocaleStore;
-    const store = await DocumentStore.open(file, { library, locale });
+    const preferences = options.preferences ?? sharedPreferencesStore;
+    const store = await DocumentStore.open(file, { library, locale, preferences });
     const subscribers = new Map<Socket, StateSubscription | null>();
     const clients = new Set<Socket>();
     const assetRequests = new Set<AbortController>();
@@ -148,9 +150,13 @@ export async function startServer(options: { socket?: string; file?: string; aut
         }
       });
     });
-    const observeCatalog = async (catalog: Pick<typeof sharedAssetStore, "watch">, setRevision: (revision: string) => boolean | Promise<boolean>, code: string) => {
-      const reportError = (error: unknown) => {
+    const observeCatalog = async (catalog: Pick<typeof sharedAssetStore, "watch">, setRevision: (revision: string) => boolean | Promise<boolean>, code: string, recordError?: (error: unknown) => boolean) => {
+      const notifyError = (error: unknown) => {
         for (const subscriber of subscribers.keys()) send(subscriber, { id: null, error: { code, message: error instanceof Error ? error.message : String(error) } });
+      };
+      const reportError = (error: unknown) => {
+        notifyError(error);
+        if (recordError && !closing) queue = queue.then(async () => { if (recordError(error)) await broadcast(); }).catch(notifyError);
       };
       const watcher = await catalog.watch(revision => {
         if (closing) return;
@@ -165,6 +171,8 @@ export async function startServer(options: { socket?: string; file?: string; aut
       if (store.ui.localeRevision === revision) return false;
       return store.setLocaleRevision((await locale.activate()).localeRevision);
     }, "LOCALE_PREFERENCES_FAILED");
+    try { await observeCatalog(preferences, revision => store.refreshPreferences(revision), "PREFERENCES_FAILED", error => store.preferencesFailed(error)); }
+    catch (error) { store.preferencesFailed(error); }
     await new Promise<void>((resolveReady, reject) => {
       server.once("error", reject);
       server.listen(path, () => { server.off("error", reject); resolveReady(); });

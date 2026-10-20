@@ -24,8 +24,10 @@ export class StateSubscription {
   private readonly elements = new Map<string, string>();
   private readonly layers = new Map<string, string>();
   private readonly files = new Map<string, string>();
+  private readonly outlines = new Map<string, string>();
   private elementOrder: string[] = [];
   private layerOrder: string[] = [];
+  private outlineOrder: string[] = [];
   private appState = "";
   private extras = "";
   private revision: number;
@@ -37,6 +39,9 @@ export class StateSubscription {
 
   encode(state: DocumentSnapshot) {
     const { document, layers, ...metadata } = state;
+    const { selectionOutlines, ...ui } = metadata.ui;
+    const outlineOrder = selectionOutlines.map(outline => outline.id);
+    const outlineChanges = records(this.outlines, selectionOutlines.map(outline => [outline.id, outline] as const), JSON.stringify);
     const elementOrder = document.elements.map(element => element.id);
     const layerOrder = layers.map(layer => layer.id);
     const elementChanges = records(this.elements, document.elements.map(element => [element.id, element] as const), JSON.stringify);
@@ -46,7 +51,8 @@ export class StateSubscription {
     const { elements: _, appState: __, files: ___, ...extras } = document;
     const encodedExtras = JSON.stringify(extras);
     const patch = {
-      ...metadata, baseRevision: this.revision,
+      ...metadata, ui, baseRevision: this.revision,
+      selectionOutlines: { ...outlineChanges, ...(changedOrder(this.outlineOrder, outlineOrder) ? { order: outlineOrder } : {}) },
       document: {
         elements: { ...elementChanges, ...(changedOrder(this.elementOrder, elementOrder) ? { order: elementOrder } : {}) },
         ...(appState !== this.appState ? { appState: document.appState } : {}),
@@ -58,6 +64,7 @@ export class StateSubscription {
     this.revision = state.revision;
     this.elementOrder = elementOrder;
     this.layerOrder = layerOrder;
+    this.outlineOrder = outlineOrder;
     this.appState = appState;
     this.extras = encodedExtras;
     return { event: "patch" as const, patch };

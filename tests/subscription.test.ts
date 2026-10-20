@@ -12,6 +12,7 @@ import { StateSubscription, type DocumentSnapshot } from "../engine/subscription
 import { EngineClient } from "../agent/client";
 import { LibraryStore } from "../engine/library";
 import { LocaleStore } from "../engine/locale";
+import { PreferencesStore } from "../engine/preferences";
 
 type Patch = ReturnType<StateSubscription["encode"]>["patch"];
 async function fullState(store: DocumentStore) {
@@ -22,7 +23,7 @@ async function fullState(store: DocumentStore) {
 
 test("incremental native subscriptions retain full clients and send only one dragged layer", async () => {
   const directory = await mkdtemp(join(tmpdir(), "cutboard-subscription-"));
-  const server = await startServer({ socket: join(directory, "engine.sock"), file: join(directory, "drawing.excalidraw"), autosave: false, library: new LibraryStore(join(directory, "library")), locale: new LocaleStore(join(directory, "preferences")) });
+  const server = await startServer({ socket: join(directory, "engine.sock"), file: join(directory, "drawing.excalidraw"), autosave: false, library: new LibraryStore(join(directory, "library")), locale: new LocaleStore(join(directory, "preferences")), preferences: new PreferencesStore(join(directory, "preferences")) });
   const client = await EngineClient.connect({ socket: server.socketPath, start: false });
   const native = createConnection(server.socketPath);
   const legacy = createConnection(server.socketPath);
@@ -47,6 +48,9 @@ test("incremental native subscriptions retain full clients and send only one dra
     expect(changed.patch!.baseRevision).toBe(initial.revision);
     expect(changed.patch!.document.elements.upsert.map(element => element.id)).toEqual(["box-0"]);
     expect(changed.patch!.layers.upsert.map(layer => layer.id)).toEqual(["box-0"]);
+    expect(changed.patch!.selectionOutlines.upsert.map(outline => outline.id)).toEqual(["box-0"]);
+    expect(changed.patch!.selectionOutlines.order).toBeUndefined();
+    expect(changed.patch!.ui).not.toHaveProperty("selectionOutlines");
     expect(changed.patch!.layers.order).toBeUndefined();
     expect(changed.patch!.document.files).toEqual({ upsert: {}, removed: [] });
     expect(Buffer.byteLength(JSON.stringify(changed))).toBeLessThan(Buffer.byteLength(JSON.stringify(initial)) / 100);
@@ -58,6 +62,7 @@ test("incremental native subscriptions retain full clients and send only one dra
     expect(navigation.ui.zoom).toBe(2);
     expect(navigation.document.elements.upsert).toEqual([]);
     expect(navigation.layers.upsert).toEqual([]);
+    expect(navigation.selectionOutlines).toEqual({upsert:[],removed:[]});
   } finally {
     native.destroy(); legacy.destroy(); client.close();
     await server.close();

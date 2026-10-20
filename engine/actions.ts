@@ -1,4 +1,4 @@
-import { EngineError, elementFieldsSchema } from "./protocol";
+import { EngineError, elementFieldsSchema, fontFamilySchema } from "./protocol";
 import { Scene, isTextElement, nativeFont, renderEnvironment, syncInvalidIndices } from "./upstream";
 import { GlobalFonts } from "@napi-rs/canvas";
 import { convertElementTypes, getConversionTypeFromElements } from "@excalidraw/excalidraw/components/ConvertElementTypePopup";
@@ -31,7 +31,7 @@ const actionDataSchemas: Record<string, z.ZodType> = {
   changeStrokeWidth: z.enum(["thin", "medium", "bold"]), changeSloppiness: z.number().min(0).max(2),
   changeFreedrawMode: z.enum(["variable", "constant"]), changeStrokeStyle: z.enum(["solid", "dashed", "dotted"]),
   changeOpacity: z.number().min(0).max(100), changeFontSize: z.number().positive().max(10000),
-  changeFontFamily: z.object({ currentItemFontFamily: z.number().int().positive(), currentHoveredFontFamily: z.number().int().positive().nullable().optional() }).passthrough(),
+  changeFontFamily: z.object({ currentItemFontFamily: fontFamilySchema, currentHoveredFontFamily: fontFamilySchema.nullable().optional() }).passthrough(),
   changeTextAlign: z.enum(["left", "center", "right"]), changeVerticalAlign: z.enum(["top", "middle", "bottom"]),
   changeRoundness: z.enum(["round", "sharp"]), changeArrowType: z.enum(["sharp", "round", "elbow"]),
   changeArrowhead: z.object({ position: z.enum(["start", "end"]), type: z.enum(["arrow", "bar", "circle", "circle_outline", "triangle", "triangle_outline", "diamond", "diamond_outline", "cardinality_one", "cardinality_many", "cardinality_one_or_many", "cardinality_exactly_one", "cardinality_zero_or_one", "cardinality_zero_or_many"]).nullable() }),
@@ -87,6 +87,7 @@ export async function actionManifest(context?: ActionContext) {
     return {
       enabled, eligibilityError, requiresData: !!schema, dataSchema: schema ? z.toJSONSchema(schema) : undefined,
       name, label,
+      viewMode: action?.viewMode === true,
       checked: context && action?.checked ? action.checked(context.appState) : false,
       shortcut: getShortcutFromShortcutName(name as ShortcutName),
       keywords: action?.keywords ?? [], source: action ? "upstream" : "native",

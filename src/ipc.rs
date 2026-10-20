@@ -80,6 +80,7 @@ struct StatePatch {
     revision: u64,
     document: DocumentPatch,
     ui: Value,
+    selection_outlines: Option<RecordPatch<Value>>,
     layers: RecordPatch<Layer>,
     file_path: Option<String>,
     dirty: bool,
@@ -151,7 +152,21 @@ impl StateMirror {
                 Ok(layer.id.clone())
             })?;
             state.revision = patch.revision;
-            state.ui = patch.ui;
+            let mut ui = patch.ui;
+            if let Some(outline_patch) = patch.selection_outlines {
+                let mut outlines = match state.ui.get_mut("selectionOutlines").map(Value::take) {
+                    Some(Value::Array(outlines)) => outlines,
+                    _ => Vec::new(),
+                };
+                merge_records(&mut outlines, outline_patch, |value| {
+                    value["id"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .context("Selection outline has no ID")
+                })?;
+                ui["selectionOutlines"] = Value::Array(outlines);
+            }
+            state.ui = ui;
             state.file_path = patch.file_path;
             state.dirty = patch.dirty;
             state.persistence_error = patch.persistence_error;
@@ -1068,7 +1083,7 @@ mod tests {
                 "type":"excalidraw","version":2,"elements":[{"id":"a"},{"id":"b"},{"id":"c"}],
                 "appState":{"vendor":true},"files":{"old":{"id":"old"}},"oldExtension":true
             },
-            "ui":{"zoom":1},"layers":[layer("a"),layer("b"),layer("c")],"filePath":"/tmp/drawing.excalidraw",
+            "ui":{"zoom":1,"selectionOutlines":[{"id":"a"},{"id":"b","coords":[0,0,100,80,50,40]},{"id":"c"}]},"layers":[layer("a"),layer("b"),layer("c")],"filePath":"/tmp/drawing.excalidraw",
             "dirty":false,"persistenceError":null,"canUndo":true,"canRedo":false
         }})
     }
@@ -1081,7 +1096,7 @@ mod tests {
                 "appState":{"vendor":42},"files":{"upsert":{"new":{"id":"new"}},"removed":["old"]},
                 "extras":{"type":"excalidraw","version":2,"newExtension":true}
             },
-            "ui":{"zoom":2},"layers":{"upsert":[{"id":"b","version":"v2","x":25,"y":0,"width":100,"height":80,"svg":"<svg>changed</svg>"}],"removed":["a"],"order":["c","b"]},
+            "ui":{"zoom":2},"selectionOutlines":{"upsert":[{"id":"b","coords":[25,0,125,80,75,40]}],"removed":["a"],"order":["c","b"]},"layers":{"upsert":[{"id":"b","version":"v2","x":25,"y":0,"width":100,"height":80,"svg":"<svg>changed</svg>"}],"removed":["a"],"order":["c","b"]},
             "filePath":"/tmp/drawing.excalidraw","dirty":true,"persistenceError":"Disk full","canUndo":false,"canRedo":true
         }})
     }
@@ -1092,6 +1107,10 @@ mod tests {
         let unchanged = mirror.receive(initial()).unwrap().layers[2].svg.clone();
         let state = mirror.receive(patch()).unwrap();
         assert_eq!(state.revision, 5);
+        assert_eq!(
+            state.ui["selectionOutlines"],
+            json!([{"id":"c"},{"id":"b","coords":[25,0,125,80,75,40]}])
+        );
         assert_eq!(
             state.document["elements"],
             json!([{"id":"c"},{"id":"b","x":25}])

@@ -9,11 +9,13 @@ import { createNativeCanvas, isArrowElement, LinearElementEditor, Scene, compute
 import { claimDocument } from "../engine/ownership";
 import { LibraryStore } from "../engine/library";
 import { LocaleStore } from "../engine/locale";
+import { PreferencesStore } from "../engine/preferences";
 
 const temporary: string[] = [];
 afterEach(async () => { await Promise.all(temporary.splice(0).map(path => rm(path, { recursive: true, force: true }))); });
 async function directory() { const path = await mkdtemp(join(tmpdir(), "cutboard-engine-")); temporary.push(path); return path; }
 const rectangle = (id: string, x = 0) => ({ id, type: "rectangle", x, y: 0, width: 100, height: 80 });
+const filledRectangle = (id: string, x = 0) => ({ ...rectangle(id, x), backgroundColor: "#ff0000", fillStyle: "solid" });
 const liveElements = (elements: readonly ExcalidrawElement[]) => elements.filter(element => !element.isDeleted);
 const sceneContent = (elements: readonly ExcalidrawElement[]) => liveElements(elements).map(({ version: _version, versionNonce: _nonce, updated: _updated, index: _index, boundElements, ...element }) => JSON.parse(JSON.stringify({ ...element, boundElements: boundElements ?? [] })) as unknown);
 
@@ -24,8 +26,8 @@ describe("shared document commands", () => {
     const path = join(folder, "open.excalidraw");
     let engine: Awaited<ReturnType<typeof startServer>> | undefined;
     try {
-      engine = await startServer({ file: path, socket: join(folder, "first.sock"), autosave: false, library: new LibraryStore(join(folder, "library")), locale: new LocaleStore(join(folder, "preferences")) });
-      await expect(startServer({ file: path, socket: join(folder, "second.sock"), autosave: false, library: new LibraryStore(join(folder, "library")), locale: new LocaleStore(join(folder, "preferences")) })).rejects.toThrow("already open in another engine");
+      engine = await startServer({ file: path, socket: join(folder, "first.sock"), autosave: false, library: new LibraryStore(join(folder, "library")), locale: new LocaleStore(join(folder, "preferences")), preferences: new PreferencesStore(join(folder, "preferences")) });
+      await expect(startServer({ file: path, socket: join(folder, "second.sock"), autosave: false, library: new LibraryStore(join(folder, "library")), locale: new LocaleStore(join(folder, "preferences")), preferences: new PreferencesStore(join(folder, "preferences")) })).rejects.toThrow("already open in another engine");
       const store = await DocumentStore.open(join(folder, "source.excalidraw"));
       await store.execute("create_elements", { elements: [rectangle("source")] });
       await expect(store.execute("save", { path })).rejects.toThrow("already open in another engine");
@@ -292,8 +294,8 @@ describe("shared document commands", () => {
     const frame = store.document.elements.find(el => el.type === "frame")!;
     expect(store.document.elements.find(el => el.id === "child")!.frameId).toBe(frame.id);
     await store.execute("select", { ids: [] });
-    await store.execute("ui.pointer", { phase: "down", x: 60, y: 60 });
-    await store.execute("ui.pointer", { phase: "up", x: 80, y: 90 });
+    await store.execute("ui.pointer", { phase: "down", x: 50, y: 100 });
+    await store.execute("ui.pointer", { phase: "up", x: 70, y: 130 });
     const child = store.document.elements.find(el => el.id === "child")!;
     expect([child.x, child.y, child.frameId]).toEqual([120, 130, frame.id]);
     await store.execute("undo"); expect(store.document.elements.find(el => el.id === "child")!.x).toBe(100);
@@ -609,7 +611,7 @@ describe("shared document commands", () => {
   });
   test("Alt-click on a resize handle cycles while a deliberate Alt-resize keeps its center", async () => {
     const store = new DocumentStore();
-    await store.execute("create_elements", { elements: [{ ...rectangle("middle", 10), y: 10, height: 100 }, { ...rectangle("top", 20), y: 20, height: 100 }] });
+    await store.execute("create_elements", { elements: [{ ...filledRectangle("middle", 10), y: 10, height: 100 }, { ...filledRectangle("top", 20), y: 20, height: 100 }] });
     await store.execute("select", { ids: ["middle"] });
     await store.execute("ui.pointer", { phase: "down", x: 113, y: 60, alt: true });
     await store.execute("ui.pointer", { phase: "move", x: 118, y: 60, alt: true });
@@ -624,7 +626,7 @@ describe("shared document commands", () => {
   });
   test("competing keys and replacement pointer presses commit gestures before their own undo steps", async () => {
     const store = new DocumentStore(), human = { clientId: "human" }, agent = { clientId: "agent" };
-    await store.execute("create_elements", { elements: [rectangle("a"), rectangle("b", 300)] });
+    await store.execute("create_elements", { elements: [filledRectangle("a"), filledRectangle("b", 300)] });
     await store.execute("select", { ids: ["a"] });
     const original = structuredClone(store.document.elements);
     await store.execute("ui.pointer", { phase: "down", x: 30, y: 30, alt: true }, human);
@@ -760,7 +762,7 @@ describe("shared document commands", () => {
   });
   test("native context menus select locked targets without consuming undo", async () => {
     const store = new DocumentStore();
-    await store.execute("create_elements", { elements: [rectangle("locked")] });
+    await store.execute("create_elements", { elements: [filledRectangle("locked")] });
     await store.execute("lock"); await store.execute("select", { ids: [] });
     const elementMenu = await store.execute("get_context_menu", { x: 50, y: 40 }) as { type: string; items: ({ name: string } | "separator")[] };
     expect(elementMenu.type).toBe("element"); expect(store.ui.selectedIds).toEqual(["locked"]);
@@ -771,7 +773,7 @@ describe("shared document commands", () => {
   });
   test("element links select source groups, confirm once, and cancel without mutation", async () => {
     const path = join(await directory(), "links.excalidraw"), store = await DocumentStore.open(path);
-    await store.execute("create_elements", { elements: [rectangle("source"), rectangle("a", 300), rectangle("b", 500)] });
+    await store.execute("create_elements", { elements: [rectangle("source"), filledRectangle("a", 300), filledRectangle("b", 500)] });
     await store.execute("group", { ids: ["a", "b"] }); await store.execute("save"); await store.execute("discard_changes");
     await store.execute("select", { ids: ["source"] });
     await store.execute("run_action", { name: "linkToElement" });
@@ -881,7 +883,7 @@ describe("shared document commands", () => {
   });
   test("pointer drag commits one undo step and uses world coordinates", async () => {
     const store = new DocumentStore();
-    await store.execute("create_elements", { elements: [rectangle("a")] });
+    await store.execute("create_elements", { elements: [filledRectangle("a")] });
     await store.execute("select", { ids: [] });
     await store.execute("ui.pointer", { phase: "down", x: 50, y: 40 });
     await store.execute("ui.pointer", { phase: "move", x: 80, y: 90 });
@@ -1002,7 +1004,7 @@ describe("shared document commands", () => {
   });
   test("agent edits interrupt human gestures without corrupting undo order", async () => {
     const store = new DocumentStore();
-    await store.execute("create_elements", { elements: [rectangle("a")] });
+    await store.execute("create_elements", { elements: [filledRectangle("a")] });
     await store.execute("select", { ids: [] });
     await store.execute("ui.pointer", { phase: "down", x: 50, y: 40 });
     await store.execute("ui.pointer", { phase: "move", x: 70, y: 60 });
@@ -1209,11 +1211,11 @@ describe("shared document commands", () => {
   });
   test("Unix service protects socket and refuses a duplicate owner", async () => {
     const folder = await directory(), path = join(folder, "engine.sock");
-    const engine = await startServer({ socket: path, file: join(folder, "scene.excalidraw"), autosave: false, library: new LibraryStore(join(folder, "library")), locale: new LocaleStore(join(folder, "preferences")) });
+    const engine = await startServer({ socket: path, file: join(folder, "scene.excalidraw"), autosave: false, library: new LibraryStore(join(folder, "library")), locale: new LocaleStore(join(folder, "preferences")), preferences: new PreferencesStore(join(folder, "preferences")) });
     try {
       expect((await stat(path)).mode & 0o777).toBe(0o600);
       expect((await stat(folder)).mode & 0o777).toBe(0o700);
-      await expect(startServer({ socket: path, file: join(folder, "other.excalidraw"), library: new LibraryStore(join(folder, "library")), locale: new LocaleStore(join(folder, "preferences")) })).rejects.toThrow("already listening");
+      await expect(startServer({ socket: path, file: join(folder, "other.excalidraw"), library: new LibraryStore(join(folder, "library")), locale: new LocaleStore(join(folder, "preferences")), preferences: new PreferencesStore(join(folder, "preferences")) })).rejects.toThrow("already listening");
     } finally { await engine.close(); }
   });
 });

@@ -106,6 +106,7 @@ impl Editor {
             .filter(|a| {
                 a["available"] != false
                     && a["enabled"] != false
+                    && self.can_invoke_action(a["name"].as_str().unwrap_or_default())
                     && a.to_string().to_lowercase().contains(&query)
             })
             .collect()
@@ -229,7 +230,10 @@ impl Editor {
                         })),
                 );
             }
-            panels = panels.child(panel.child(list));
+            panels = panels.child(
+                self.viewport
+                    .observe(viewport::UiName::Sidebar, panel.child(list)),
+            );
         } else {
             self.search_input = None;
         }
@@ -266,7 +270,7 @@ impl Editor {
                     );
                 }
             }
-            panels = panels.child(panel);
+            panels = panels.child(self.viewport.observe(viewport::UiName::Stats, panel));
         }
         if self.interface("shapeSwitchOpen") {
             let mut panel = self.panel("Change shape", "shapeSwitchOpen", cx);
@@ -290,7 +294,7 @@ impl Editor {
                         })),
                 );
             }
-            panels = panels.child(panel);
+            panels = panels.child(self.viewport.observe(viewport::UiName::Sidebar, panel));
         }
         if self.interface("hyperlinkOpen") {
             let mut panel = self.panel("Link", "hyperlinkOpen", cx);
@@ -311,7 +315,7 @@ impl Editor {
                     );
                 }
             }
-            panels = panels.child(panel);
+            panels = panels.child(self.viewport.observe(viewport::UiName::Sidebar, panel));
         }
         if self.interface("commandPaletteOpen") {
             if !self.palette_was_open {
@@ -456,13 +460,16 @@ impl Editor {
                             cx.listener(move |e, _, w, cx| e.invoke_action(name, w, cx)),
                         ));
             }
-            panels = panels.child(panel);
+            panels = panels.child(self.viewport.observe(viewport::UiName::Sidebar, panel));
         }
         self.palette_was_open = self.interface("commandPaletteOpen");
         panels
     }
 
-    pub fn paste_clipboard(&mut self, cx: &mut Context<Self>) {
+    pub fn paste_clipboard(&mut self, plain: bool, cx: &mut Context<Self>) {
+        if self.interface("viewMode") {
+            return;
+        }
         let Some(item) = cx.read_from_clipboard() else {
             return;
         };
@@ -473,19 +480,48 @@ impl Editor {
             }
             if let gpui::ClipboardEntry::Image(image) = entry {
                 use base64::Engine;
-                self.client.send("paste_image",json!({"data":base64::engine::general_purpose::STANDARD.encode(image.bytes()),"mimeType":image.format().mime_type(),"x":self.pointer.0,"y":self.pointer.1}));
+                self.client.send("paste_image",json!({"data":base64::engine::general_purpose::STANDARD.encode(image.bytes()),"mimeType":image.format().mime_type(),"x":self.pointer.0,"y":self.pointer.1,"positioning":"cursor"}));
                 return;
             }
         }
         if let Some(text) = item.text() {
             self.client.send(
                 "paste",
-                json!({"text":text,"x":self.pointer.0,"y":self.pointer.1}),
+                json!({"text":text,"x":self.pointer.0,"y":self.pointer.1,"plain":plain}),
             );
         }
     }
 
+    pub(super) fn can_invoke_action(&self, name: &str) -> bool {
+        !self.interface("viewMode")
+            || self
+                .actions
+                .iter()
+                .any(|action| action["name"] == name && action["viewMode"] == true)
+            || matches!(
+                name,
+                "copy"
+                    | "copyAsSvg"
+                    | "copyAsPng"
+                    | "copyText"
+                    | "saveToActiveFile"
+                    | "saveFileToDisk"
+                    | "loadScene"
+                    | "changeExportScale"
+                    | "changeExportBackground"
+                    | "changeExportEmbedScene"
+                    | "exportWithDarkMode"
+                    | "toggleFullScreen"
+                    | "commandPalette"
+                    | "elementStats"
+            )
+    }
+
     pub fn invoke_action(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_invoke_action(name) {
+            return;
+        }
+        self.commit_text(cx);
         if let Some(action) = self.actions.iter().find(|a| a["name"] == name)
             && action["requiresData"] == true
         {
@@ -514,8 +550,8 @@ impl Editor {
         match name {
             "loadScene" => self.open("import_file", cx),
             "saveFileToDisk" => self.save_as("excalidraw", cx),
-            "saveToActiveFile" => self.client.send("save", json!({})),
-            "paste" => self.paste_clipboard(cx),
+            "saveToActiveFile" => self.save_current(cx),
+            "paste" => self.paste_clipboard(false, cx),
             "hyperlink" => {
                 self.set_interface("hyperlinkOpen", true);
                 self.edit_property("link", window, cx);

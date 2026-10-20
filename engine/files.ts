@@ -18,6 +18,8 @@ const number = z.number().finite();
 const elementSchema = elementFieldsSchema.extend({
   type: elementFieldsSchema.shape.type.unwrap(), id: z.string().min(1),
   x: number, y: number, width: number, height: number,
+  // Persisted fonts retain upstream migration/fallback; commands choose registered families.
+  fontFamily: number.int().positive().optional(),
 });
 const fileSchema = z.object({
   id: z.string().min(1), mimeType: z.string().regex(/^image\/[a-z0-9.+-]+$/i),

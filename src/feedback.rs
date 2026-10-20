@@ -3,7 +3,6 @@ use serde_json::Value;
 
 pub fn paint(
     ui: &Value,
-    elements: &[Value],
     bounds: Bounds<Pixels>,
     zoom: f32,
     scroll: (f64, f64),
@@ -35,30 +34,31 @@ pub fn paint(
             window.paint_path(path, rgb(accent));
         }
     };
-    if let Some(ids) = ui["selectedIds"].as_array() {
-        for e in elements.iter().filter(|e| ids.contains(&e["id"])) {
-            let x = e["x"].as_f64().unwrap_or(0.);
-            let y = e["y"].as_f64().unwrap_or(0.);
-            let w = e["width"].as_f64().unwrap_or(0.);
-            let h = e["height"].as_f64().unwrap_or(0.);
-            let a = e["angle"].as_f64().unwrap_or(0.);
+    if let Some(outlines) = ui["selectionOutlines"].as_array() {
+        for outline in outlines {
+            let Some(coords) = outline["coords"]
+                .as_array()
+                .filter(|coords| coords.len() == 6)
+            else {
+                continue;
+            };
+            let [x1, y1, x2, y2, cx, cy] =
+                std::array::from_fn(|index| coords[index].as_f64().unwrap_or(0.));
+            let a = outline["angle"].as_f64().unwrap_or(0.);
             let (sin, cos) = a.sin_cos();
-            let padding = 4. / zoom as f64;
+            let padding = outline["padding"].as_f64().unwrap_or(4.) / zoom as f64;
             line(
                 [
-                    (-padding, -padding),
-                    (w + padding, -padding),
-                    (w + padding, h + padding),
-                    (-padding, h + padding),
+                    (x1 - padding, y1 - padding),
+                    (x2 + padding, y1 - padding),
+                    (x2 + padding, y2 + padding),
+                    (x1 - padding, y2 + padding),
                 ]
                 .into_iter()
-                .map(|(dx, dy)| {
-                    let dx = dx - w / 2.;
-                    let dy = dy - h / 2.;
-                    (
-                        x + w / 2. + dx * cos - dy * sin,
-                        y + h / 2. + dx * sin + dy * cos,
-                    )
+                .map(|(x, y)| {
+                    let dx = x - cx;
+                    let dy = y - cy;
+                    (cx + dx * cos - dy * sin, cy + dx * sin + dy * cos)
                 })
                 .collect(),
                 true,

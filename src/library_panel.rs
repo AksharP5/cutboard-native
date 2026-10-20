@@ -227,7 +227,8 @@ impl Editor {
                     ),
             );
         }
-        panel.child(items)
+        self.viewport
+            .observe(viewport::UiName::Sidebar, panel.child(items))
     }
     pub fn insert_library(&self, ids: Vec<String>, position: (f64, f64)) {
         self.client.send(

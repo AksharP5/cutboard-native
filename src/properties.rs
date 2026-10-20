@@ -84,7 +84,10 @@ fn choices(
                 .debug_selector(|| format!("property:{key}:{value}"))
                 .px_2()
                 .py_1()
-                .on_click(cx.listener(move |editor, _, _, _| apply(editor, key, value.clone())))
+                .on_click(cx.listener(move |editor, _, window, cx| {
+                    apply(editor, key, value.clone());
+                    editor.focus_active_text(window, cx);
+                }))
         }))
 }
 
@@ -135,8 +138,9 @@ fn action(
         .debug_selector(|| format!("property-action:{name}"))
         .px_2()
         .py_1()
-        .on_click(cx.listener(move |editor, _, _, _| {
-            editor.client.send("run_action", json!({"name":name}))
+        .on_click(cx.listener(move |editor, _, window, cx| {
+            editor.client.send("run_action", json!({"name":name}));
+            editor.focus_active_text(window, cx);
         }))
 }
 
@@ -165,6 +169,7 @@ fn colors(
                         .unwrap_or(palette.panel);
                     div()
                         .id(ElementId::Name(format!("swatch:{key}:{index}").into()))
+                        .debug_selector(|| format!("swatch:{key}:{index}"))
                         .role(gpui::Role::Button)
                         .aria_label(format!("{} {color}", editor.locale.label(label)))
                         .focusable()
@@ -179,9 +184,10 @@ fn colors(
                             palette.border
                         }))
                         .cursor_pointer()
-                        .on_click(
-                            cx.listener(move |editor, _, _, _| editor.style(key, json!(color))),
-                        )
+                        .on_click(cx.listener(move |editor, _, window, cx| {
+                            editor.style(key, json!(color));
+                            editor.focus_active_text(window, cx);
+                        }))
                 })),
         )
         .child(field(editor, targets, cx, key, "Custom"))
@@ -558,7 +564,7 @@ pub fn inspector(editor: &Editor, cx: &mut Context<Editor>) -> Div {
             );
         }
     }
-    div()
+    let panel = div()
         .absolute()
         .occlude()
         .top(px(76.))
@@ -570,5 +576,8 @@ pub fn inspector(editor: &Editor, cx: &mut Context<Editor>) -> Div {
         .border_1()
         .border_color(rgb(palette.border))
         .overflow_hidden()
-        .child(body)
+        .child(body);
+    editor
+        .viewport
+        .observe(super::viewport::UiName::StylesPanel, panel)
 }

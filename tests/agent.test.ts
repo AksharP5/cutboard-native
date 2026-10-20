@@ -8,6 +8,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { ToolSchema } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { EngineClient, projectRoot } from "../agent/client.ts";
+import { createNativeCanvas } from "../engine/upstream";
 
 const sceneSchema = z.object({ elements: z.array(z.object({ id: z.string(), x: z.number(), isDeleted: z.boolean() }).passthrough()) });
 const stateSchema = z.object({ enginePid: z.number().int().positive(), filePath: z.string(), revision: z.number() });
@@ -108,6 +109,23 @@ describe("external agent integration", () => {
     expect(exported.exitCode).toBe(0);
     expect(await readFile(join(directory, "relative.svg"), "utf8")).toContain("<svg");
   }, 30_000);
+
+  test("CLI and MCP insert image lists relative to their caller and share one undo", async () => {
+    await writeFile(join(directory, "one.png"), createNativeCanvas(8, 16).toBuffer("image/png"));
+    const placed = await cli(["add_images", JSON.stringify({ paths: ["one.png", "one.png"], x: 400, y: 300 })]);
+    expect(placed.exitCode).toBe(0);
+    const result = z.object({ ids: z.array(z.string()).length(2), warnings: z.array(z.string()).length(0) }).parse(JSON.parse(placed.stdout));
+    const observed = sceneSchema.parse((await mcp.callTool({ name: "get_scene", arguments: {} })).structuredContent);
+    expect(result.ids.every(id => observed.elements.some(element => element.id === id && !element.isDeleted))).toBe(true);
+    expect((await mcp.callTool({ name: "undo", arguments: {} })).isError).not.toBe(true);
+    expect(sceneSchema.parse(await engine.call("get_scene")).elements.filter(element => !element.isDeleted).some(element => result.ids.includes(element.id))).toBe(false);
+    const partial = await mcp.callTool({ name: "add_images", arguments: { paths: ["missing.png", "one.png"], x: 500, y: 300 } });
+    expect(partial.isError).not.toBe(true);
+    const inserted = z.object({ ids: z.array(z.string()).length(1), warnings: z.array(z.string()).length(1) }).parse(partial.structuredContent);
+    expect(inserted.warnings[0]).toContain(join(directory, "missing.png"));
+    expect((await cli(["undo"])).exitCode).toBe(0);
+    expect(sceneSchema.parse(await engine.call("get_scene")).elements.filter(element => !element.isDeleted).some(element => inserted.ids.includes(element.id))).toBe(false);
+  });
 
   test("MCP advertises authoritative command schemas and returns visible PNG", async () => {
     const manifest = z.object({ commands: z.array(ToolSchema) }).parse(await engine.call("commands"));

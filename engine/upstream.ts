@@ -84,7 +84,26 @@ if (typeof window === "undefined") {
 export function renderEnvironment(vector = false): RenderEnvironment & { loadFonts: () => Promise<void> } {
   return {
     createCanvas: () => (vector ? createVectorCanvas() : createNativeCanvas()) as unknown as HTMLCanvasElement,
-    createImage: () => new Image() as unknown as HTMLImageElement,
+    createImage: () => {
+      const image = new Image();
+      const descriptor = Object.getOwnPropertyDescriptor(Image.prototype, "src");
+      if (!descriptor?.set) throw new Error("Canvas backend has no image source accessor");
+      const setSource = descriptor.set;
+      let source = "";
+      Object.defineProperty(image, "src", {
+        get: () => source,
+        set: (value: string) => {
+          source = value;
+          const header = value.match(/^data:image\/[^;,]+(?:;[^,]*)?,/i)?.[0];
+          if (!header || !/;base64,$/i.test(header) && !/^data:image\/svg\+xml(?:;[^,]*)?,/i.test(header)) { setSource.call(image, value); return; }
+          // Napi accepts these bytes but rejects SVG URLs and crashes on AVIF URLs.
+          const payload = value.slice(header.length);
+          const bytes = /;base64,$/i.test(header) ? Buffer.from(payload, "base64") : Buffer.from(decodeURIComponent(payload));
+          setSource.call(image, bytes);
+        },
+      });
+      return image as unknown as HTMLImageElement;
+    },
     createPath: (path) => new Path2D(path) as unknown as globalThis.Path2D,
     textMetrics,
     loadFonts: async () => {},

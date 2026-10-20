@@ -1,6 +1,7 @@
 mod action_form;
 mod asset_panel;
 mod assets;
+mod chart_panel;
 mod color_picker;
 mod feedback;
 mod ipc;
@@ -14,6 +15,7 @@ mod text_drafts;
 mod text_input;
 mod text_recovery;
 mod tool_strip;
+mod viewport;
 
 use gpui::{
     App, Bounds, ClipboardItem, Context, FocusHandle, Focusable, KeyDownEvent, MouseButton,
@@ -151,6 +153,7 @@ struct Editor {
     editing_text_layer: Option<render::PaintedLayer>,
     focus: FocusHandle,
     bounds: Rc<Cell<Bounds<Pixels>>>,
+    viewport: viewport::Measurements,
     zoom: f64,
     scroll: (f64, f64),
     pan: Option<(Point<Pixels>, (f64, f64))>,
@@ -173,6 +176,7 @@ struct Editor {
     status: String,
     pointer: (f64, f64),
     pending_text: bool,
+    pending_text_up: bool,
     pending_text_edit: Option<TextEditStart>,
     text_request: u64,
     focus_text: bool,
@@ -181,6 +185,7 @@ struct Editor {
     command_input: Option<gpui::Entity<TextInput>>,
     search_results: Value,
     stats: Value,
+    charts: chart_panel::ChartPanel,
     stats_revision: Option<u64>,
     palette_was_open: bool,
     after_save: Option<PendingAction>,
@@ -230,7 +235,7 @@ impl Editor {
                     .update(cx, |editor, cx| {
                         match event {
                             ipc::Event::State(state) => {
-                                if editor.snapshot.as_ref().is_some_and(|snapshot|snapshot.engine_pid!=state.snapshot.engine_pid) {editor.pending_viewport.set(None);editor.viewport_revision=0;editor.pending_text_edit=None;}
+                                if editor.snapshot.as_ref().is_some_and(|snapshot|snapshot.engine_pid!=state.snapshot.engine_pid) {editor.pending_viewport.set(None);editor.viewport_revision=0;editor.invalidate_text_requests();editor.drawing=false;editor.latest_moves=false;editor.viewport.invalidate();}
                                 if editor.snapshot.as_ref().is_some_and(|current| {
                                     current.engine_pid == state.snapshot.engine_pid
                                         && current.revision > state.snapshot.revision
@@ -301,10 +306,15 @@ impl Editor {
                                     "Saved locally"
                                 }
                                 .into();
+                                let entering_view_mode=state.snapshot.ui["viewMode"]==true && !editor.interface("viewMode");
                                 editor.snapshot = Some(state.snapshot);
+                                if entering_view_mode {editor.close_mutating_controls();}
                             }
                             ipc::Event::Error(error) => {
                                 editor.pending_viewport.set(None);
+                                editor.viewport.invalidate();
+                                editor.invalidate_text_requests();
+                                editor.drawing = false;
                                 editor.latest_moves = false;
                                 editor.drop_positions.clear();
                                 editor.assets.busy = false;
@@ -317,7 +327,7 @@ impl Editor {
                             }
                             ipc::Event::CommandError {method,context,error}=> {
                                 if ["save","discard_changes","get_state"].contains(&method.as_str()) {editor.after_save=None;editor.pending_check=None;editor.resume_after_save=false;}
-                                if ["ui.pointer","ui.key"].contains(&method.as_str()) {editor.pending_text=false;editor.drawing=false;editor.latest_moves=false;}
+                                if ["ui.pointer","ui.key"].contains(&method.as_str()) && (context==Some(editor.text_request) || context.is_none() && !editor.pending_text) {editor.invalidate_text_requests();editor.drawing=false;editor.latest_moves=false;}
                                 if method=="set_viewport" && context==editor.pending_viewport.get() {
                                     editor.pending_viewport.set(None);
                                     if let Some(snapshot)=&editor.snapshot {
@@ -405,8 +415,14 @@ impl Editor {
                                         });
                                     }
                                     "search" => editor.search_results = value.clone(),
+                                    "paste"|"add_images" => {
+                                        if let Some(warnings) = value["warnings"].as_array() {
+                                            let message = warnings.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n");
+                                            if !message.is_empty() { editor.error = Some(message); }
+                                        }
+                                    },
                                     "follow_link" if value["kind"]=="external" => {if let Some(url)=value["url"].as_str() {cx.open_url(url);}},
-                                    "get_color_palette" if context==Some(editor.color_request) && editor.dialog.is_none() && !editor.pending_text => {
+                                    "get_color_palette" if context==Some(editor.color_request) && editor.dialog.is_none() && !editor.pending_text && !editor.interface("viewMode") => {
                                         if let Some((key,ids)) = editor.pending_color.take() {
                                             let picker = (|| -> anyhow::Result<_> {
                                                 let palette=serde_json::from_value::<color_picker::ColorPalette>(value.clone())?;
@@ -429,15 +445,17 @@ impl Editor {
                                     "sample_color" if context==Some(editor.color_request) && matches!(editor.dialog,Some(Dialog::Color{..})) => editor.sampled_color=value["color"].as_str().map(str::to_owned),
                                     "inspect_file" => {
                                         if let (Some(path),Some(position))=(value["path"].as_str(),context.and_then(|context|editor.drop_positions.remove(&context))) {
+                                            if editor.interface("viewMode") {return;}
                                             match value["kind"].as_str() {
                                                 Some("scene")=>editor.request_pending(PendingAction::Open(PathBuf::from(path)),cx),
                                                 Some("library")=>editor.client.send("library_import",json!({"path":path})),
-                                                Some("image")=>editor.client.send("add_image",json!({"path":path,"x":position.0,"y":position.1})),
+                                                Some("image")=>editor.client.send("add_image",json!({"path":path,"x":position.0,"y":position.1,"positioning":"cursor"})),
                                                 _=>editor.error=Some("This file cannot be opened".into()),
                                             }
                                         }
                                     },
                                     "get_stats" => editor.stats = value.clone(),
+                                    "chart_preview" => editor.charts.result(&value),
                                     "library_get" => editor.library_state.result(&value),
                                     _ => {}
                                 }
@@ -445,15 +463,20 @@ impl Editor {
                                     && context == Some(editor.text_request)
                                     && editor.pending_text
                                 {
-                                    editor.pending_text = false;
-                                    editor.latest_moves = value["pointerMode"]=="latest";
+                                    if method == "ui.pointer" && value["pointerPhase"] == "up" {
+                                        editor.pending_text_up = false;
+                                    }
+                                    editor.pending_text = editor.pending_text_up;
+                                    if value["pointerMode"].is_string() {
+                                        editor.latest_moves = value["pointerMode"]=="latest";
+                                    }
                                     if value["sessionId"].is_string() {
                                         editor.queue_native_text(&value);
                                     } else if let Some(id)=value["editFrameId"].as_str() {
                                         editor.start_property("name",json!(value["name"].as_str().unwrap_or("")),vec![id.to_owned()],cx);
                                     }
                                 }
-                                if context.is_none() && ["ui.pointer","run_action"].contains(&method.as_str()) && value["sessionId"].is_string() {editor.queue_native_text(&value);}
+                                if context.is_none() && method=="run_action" && value["sessionId"].is_string() {editor.queue_native_text(&value);}
                                 if (method == "copy" || method == "cut" || method == "run_action")
                                     && let Some(text) =
                                         value.as_str().or_else(|| value["text"].as_str())
@@ -528,6 +551,7 @@ impl Editor {
             editing_text_layer: None,
             focus,
             bounds: Rc::new(Cell::new(Bounds::default())),
+            viewport: viewport::Measurements::default(),
             zoom: 1.,
             scroll: (0., 0.),
             pan: None,
@@ -550,6 +574,7 @@ impl Editor {
             status: "Connecting to document".into(),
             pointer: (0., 0.),
             pending_text: false,
+            pending_text_up: false,
             pending_text_edit: None,
             text_request: 0,
             focus_text: false,
@@ -558,6 +583,7 @@ impl Editor {
             command_input: None,
             search_results: Value::Null,
             stats: Value::Null,
+            charts: chart_panel::ChartPanel::default(),
             stats_revision: None,
             palette_was_open: false,
             after_save: None,
@@ -636,7 +662,15 @@ impl Editor {
         );
     }
     fn style(&self, key: &str, value: Value) {
+        if self.interface("viewMode") {
+            return;
+        }
         self.client.send("set_style", json!({"style":{key:value}}));
+    }
+    fn focus_active_text(&self, window: &mut Window, cx: &mut App) {
+        if let Some(Dialog::Text { input, .. }) = &self.dialog {
+            input.focus_handle(cx).focus(window, cx);
+        }
     }
     fn edit_property(&mut self, key: &str, _window: &mut Window, cx: &mut Context<Self>) {
         let ids = self.ids();
@@ -656,6 +690,10 @@ impl Editor {
         ids: Vec<String>,
         cx: &mut Context<Self>,
     ) {
+        if self.interface("viewMode") {
+            return;
+        }
+        self.commit_text(cx);
         self.color_request = self.color_request.wrapping_add(1);
         self.pending_color = None;
         self.sampled_color = None;
@@ -763,10 +801,11 @@ impl Editor {
             )
     }
     fn tool_select(&mut self, tool: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.interface("viewMode") && !matches!(tool, "hand" | "laser") {
+            return;
+        }
         self.commit_text(cx);
-        self.pending_text = false;
-        self.pending_text_edit = None;
-        self.text_request = self.text_request.wrapping_add(1);
+        self.invalidate_text_requests();
         self.drawing = false;
         self.more_tools = false;
         cx.notify();
@@ -779,9 +818,14 @@ impl Editor {
         self.client.send("set_tool", json!({"tool":tool}));
         self.focus.focus(window, cx);
     }
+    fn invalidate_text_requests(&mut self) {
+        self.pending_text = false;
+        self.pending_text_up = false;
+        self.pending_text_edit = None;
+        self.text_request = self.text_request.wrapping_add(1);
+    }
     fn queue_native_text(&mut self, value: &Value) {
         self.drawing = false;
-        self.pending_text = false;
         match serde_json::from_value(value.clone()) {
             Ok(start) => self.pending_text_edit = Some(start),
             Err(error) => self.error = Some(format!("Invalid text session: {error}")),
@@ -877,9 +921,7 @@ impl Editor {
         self.pending_color = None;
         self.color_request = self.color_request.wrapping_add(1);
         self.sampled_color = None;
-        self.pending_text = false;
-        self.pending_text_edit = None;
-        self.text_request = self.text_request.wrapping_add(1);
+        self.invalidate_text_requests();
         if matches!(self.dialog, Some(Dialog::Text { .. })) {
             self.commit(window, cx);
             return;
@@ -937,8 +979,8 @@ impl Editor {
         }
         self.drawing = true;
         self.latest_moves = false;
+        self.invalidate_text_requests();
         self.pending_text = true;
-        self.text_request = self.text_request.wrapping_add(1);
         self.client.send_with_context("ui.pointer",json!({"phase":"down","x":x,"y":y,"button":0,"shift":event.modifiers.shift,"alt":event.modifiers.alt,"ctrl":event.modifiers.control,"clickCount":event.click_count}),self.text_request);
     }
     fn movement(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -978,8 +1020,10 @@ impl Editor {
             return;
         }
         self.drawing = false;
+        self.pending_text = true;
+        self.pending_text_up = true;
         let (x, y) = self.world(event.position);
-        self.client.send("ui.pointer",json!({"phase":"up","x":x,"y":y,"shift":event.modifiers.shift,"alt":event.modifiers.alt,"ctrl":event.modifiers.control}));
+        self.client.send_with_context("ui.pointer",json!({"phase":"up","x":x,"y":y,"shift":event.modifiers.shift,"alt":event.modifiers.alt,"ctrl":event.modifiers.control}),self.text_request);
     }
     fn wheel(&mut self, event: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
         let delta = event.delta.pixel_delta(px(20.));
@@ -1045,6 +1089,16 @@ impl Editor {
         );
     }
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.ui["chartDialog"]["id"].as_str())
+        {
+            if event.keystroke.key == "escape" {
+                self.client.send("chart_close", json!({"dialogId":id}));
+            }
+            return;
+        }
         let k = event.keystroke.key.as_str();
         let m = event.keystroke.modifiers;
         if k == "escape" && self.more_tools {
@@ -1118,7 +1172,7 @@ impl Editor {
                 if m.shift {
                     self.save_as("excalidraw", cx);
                 } else {
-                    self.client.send("save", json!({}));
+                    self.save_current(cx);
                 }
                 return;
             }
@@ -1130,13 +1184,20 @@ impl Editor {
             }
             return;
         }
+        if self.interface("viewMode")
+            && ((m.control || m.platform)
+                && matches!(k, "z" | "y" | "g" | "d" | "a" | "x" | "v" | "k")
+                || matches!(k, "delete" | "backspace" | "enter" | "9"))
+        {
+            return;
+        }
         if m.control || m.platform {
             match k {
                 "s" => {
                     if m.shift {
                         self.save_as("excalidraw", cx);
                     } else {
-                        self.client.send("save", json!({}));
+                        self.save_current(cx);
                     }
                 }
                 "o" => self.open("import_file", cx),
@@ -1155,7 +1216,7 @@ impl Editor {
                 "c" | "x" => self
                     .client
                     .send(if k == "c" { "copy" } else { "cut" }, json!({})),
-                "v" => self.paste_clipboard(cx),
+                "v" => self.paste_clipboard(m.shift, cx),
                 "k" => self.set_interface("hyperlinkOpen", true),
                 "f" => self.set_interface("searchOpen", true),
                 "/" => self.set_interface("commandPaletteOpen", true),
@@ -1173,8 +1234,7 @@ impl Editor {
         match k {
             "space" if self.focus.is_focused(window) => self.space = true,
             "escape" => {
-                self.pending_text = false;
-                self.text_request = self.text_request.wrapping_add(1);
+                self.invalidate_text_requests();
                 self.menu = false;
                 self.context_menu = None;
                 self.context_request = self.context_request.wrapping_add(1);
@@ -1198,7 +1258,7 @@ impl Editor {
                 "ui.key",
                 json!({"key":format!("Arrow{}{}",&k[..1].to_uppercase(),&k[1..]),"shift":m.shift,"alt":m.alt}),
             ),
-            "enter"=>{self.text_request=self.text_request.wrapping_add(1);self.pending_text=true;self.client.send_with_context("ui.key",json!({"key":"Enter","shift":m.shift,"alt":m.alt}),self.text_request);}
+            "enter"=>{self.invalidate_text_requests();self.pending_text=true;self.client.send_with_context("ui.key",json!({"key":"Enter","shift":m.shift,"alt":m.alt}),self.text_request);}
             _ => {
                 if k == "9" {
                     self.tool_select("image", window, cx);
@@ -1221,6 +1281,9 @@ impl Editor {
     }
     fn commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.pending_submit = None;
+        if self.interface("viewMode") {
+            self.close_mutating_controls();
+        }
         if self.commit_text(cx) {
             self.focus.focus(window, cx);
             cx.notify();
@@ -1288,6 +1351,31 @@ impl Editor {
         self.focus.focus(window, cx);
         cx.notify();
     }
+    fn close_mutating_controls(&mut self) {
+        self.eyedropper = false;
+        self.pending_color = None;
+        self.color_request = self.color_request.wrapping_add(1);
+        self.sampled_color = None;
+        let closes = match &self.dialog {
+            Some(
+                Dialog::Property { .. }
+                | Dialog::Color { .. }
+                | Dialog::Mermaid { .. }
+                | Dialog::RecoveredText { .. }
+                | Dialog::DeleteLibrary(_),
+            ) => true,
+            Some(Dialog::Action { name, .. }) => !self.can_invoke_action(name),
+            _ => false,
+        };
+        if closes {
+            self.dialog = None;
+            self.focus_text = false;
+            self.pending_submit = None;
+        }
+        self.drawing = false;
+        self.latest_moves = false;
+        self.invalidate_text_requests();
+    }
     fn commit_text(&mut self, cx: &App) -> bool {
         if !matches!(self.dialog, Some(Dialog::Text { .. })) {
             return false;
@@ -1320,23 +1408,46 @@ impl Editor {
         true
     }
     fn open(&mut self, method: &'static str, cx: &mut Context<Self>) {
+        self.prepare_file_action(cx);
         let prompt = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
-            multiple: false,
+            multiple: method == "add_image",
             prompt: None,
         });
-        let client = self.client.clone();
-        let position = self.pointer;
+        let position = if method == "add_image" {
+            self.scene_center()
+        } else {
+            self.pointer
+        };
         cx.spawn(async move |editor, cx| match prompt.await {
             Ok(Ok(Some(paths))) => {
+                if method == "add_image" && paths.len() > 1 {
+                    let _ = editor.update(cx, |e, _| {
+                        if !e.interface("viewMode") {
+                            e.client.send(
+                                "add_images",
+                                json!({"paths":paths,"x":position.0,"y":position.1}),
+                            );
+                        }
+                    });
+                    return;
+                }
                 if let Some(path) = paths.first() {
                     if method == "import_file" {
                         let path = path.clone();
                         let _ = editor
                             .update(cx, |e, cx| e.request_pending(PendingAction::Open(path), cx));
                     } else {
-                        client.send(method, json!({"path":path,"x":position.0,"y":position.1}));
+                        let mut params = json!({"path":path,"x":position.0,"y":position.1});
+                        if method == "add_image" {
+                            params["positioning"] = json!("cursor");
+                        }
+                        let _ = editor.update(cx, |e, _| {
+                            if !e.interface("viewMode") {
+                                e.client.send(method, params);
+                            }
+                        });
                     }
                 }
             }
@@ -1350,7 +1461,22 @@ impl Editor {
         })
         .detach();
     }
+    fn prepare_file_action(&mut self, cx: &App) {
+        let pending = self.pending_text || self.pending_text_edit.is_some();
+        self.commit_text(cx);
+        self.invalidate_text_requests();
+        if pending {
+            self.drawing = false;
+            self.latest_moves = false;
+            self.client.send("finalize", json!({}));
+        }
+    }
+    fn save_current(&mut self, cx: &App) {
+        self.prepare_file_action(cx);
+        self.client.send("save", json!({}));
+    }
     fn save_as(&mut self, format: &str, cx: &mut Context<Self>) {
+        self.prepare_file_action(cx);
         let directory = std::env::var_os("HOME")
             .map(PathBuf::from)
             .unwrap_or_default();
@@ -1404,6 +1530,13 @@ impl Editor {
         if self.dialog.is_some() || self.interface("viewMode") {
             return;
         }
+        if paths.len() > 1 {
+            self.client.send(
+                "add_images",
+                json!({"paths":paths,"x":position.0,"y":position.1}),
+            );
+            return;
+        }
         for (index, path) in paths.iter().enumerate() {
             self.drop_request = self.drop_request.wrapping_add(1);
             self.drop_positions.insert(
@@ -1419,7 +1552,7 @@ impl Editor {
         cx.notify();
     }
     fn request_pending(&mut self, action: PendingAction, cx: &mut Context<Self>) {
-        self.commit_text(cx);
+        self.prepare_file_action(cx);
         if matches!(self.dialog, Some(Dialog::RecoveredText { .. })) {
             self.dismiss_text_recovery(cx);
         }
@@ -1441,7 +1574,10 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.commit_text(cx) {
+        if matches!(self.dialog, Some(Dialog::Text { .. }))
+            || self.pending_text
+            || self.pending_text_edit.is_some()
+        {
             self.request_pending(action, cx);
             return;
         }
@@ -1495,6 +1631,18 @@ impl Editor {
 }
 impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.viewport.begin_frame();
+        let chart_dialog = self
+            .snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.ui["chartDialog"].clone())
+            .unwrap_or(Value::Null);
+        let theme = self
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.ui["theme"].as_str())
+            .unwrap_or("light");
+        self.charts.sync(&chart_dialog, theme, &self.client);
         if self.pending_text_edit.as_ref().is_some_and(|start| {
             self.snapshot
                 .as_ref()
@@ -1603,12 +1751,6 @@ impl Render for Editor {
             .as_ref()
             .map(|s| s.ui.clone())
             .unwrap_or(Value::Null);
-        let selected = self.ids();
-        let feedback_elements = self
-            .elements()
-            .filter(|e| selected.iter().any(|id| e["id"] == *id))
-            .cloned()
-            .collect::<Vec<_>>();
         let grid = self
             .snapshot
             .as_ref()
@@ -1624,13 +1766,19 @@ impl Render for Editor {
             .and_then(|s| u32::from_str_radix(s.trim_start_matches('#'), 16).ok())
             .unwrap_or(p.bg);
         let client = self.client.clone();
+        let viewport = self.viewport.clone();
         let weak = cx.weak_entity();
         let board = canvas(
-            move |bounds, _, _| {
-                if store.get().size!=bounds.size {
-                    client.send("set_viewport",json!({"width":f64::from(bounds.size.width),"height":f64::from(bounds.size.height)}));
-                }
+            move |bounds, window, cx| {
                 store.set(bounds);
+                viewport.set_canvas(bounds);
+                let viewport = viewport.clone();
+                let client = client.clone();
+                window.defer(cx, move |_, _| {
+                    if let Some(params) = viewport.take_changed() {
+                        client.send("set_viewport", params);
+                    }
+                });
             },
             move |bounds, _, window, cx| {
                 window.paint_quad(fill(bounds, rgb(background)));
@@ -1653,16 +1801,30 @@ impl Render for Editor {
                         }
                     }
                 }
-                let result=(||->anyhow::Result<()> {
-                    for painted in &layers {painted.paint(bounds,zoom,scroll,window)?;}
-                    feedback::paint(&feedback_ui,&feedback_elements,bounds,zoom,scroll,p.accent,window);
-                    if let Some(input)=&rotated_input {input.read(cx).paint_canvas_selection(window);}
-                    if let Some(layer)=&glyph_layer {layer.paint(bounds,zoom,scroll,window)?;}
+                let result = (|| -> anyhow::Result<()> {
+                    for painted in &layers {
+                        painted.paint(bounds, zoom, scroll, window)?;
+                    }
+                    feedback::paint(&feedback_ui, bounds, zoom, scroll, p.accent, window);
+                    if let Some(input) = &rotated_input {
+                        input.read(cx).paint_canvas_selection(window);
+                    }
+                    if let Some(layer) = &glyph_layer {
+                        layer.paint(bounds, zoom, scroll, window)?;
+                    }
                     Ok(())
                 })();
-                if let Err(error)=result {
-                    let weak=weak.clone();let message=format!("Drawing failed: {error:#}");
-                    cx.defer(move|cx|{let _=weak.update(cx,|editor,cx|{if editor.error.as_ref()!=Some(&message){editor.error=Some(message);cx.notify();}});});
+                if let Err(error) = result {
+                    let weak = weak.clone();
+                    let message = format!("Drawing failed: {error:#}");
+                    cx.defer(move |cx| {
+                        let _ = weak.update(cx, |editor, cx| {
+                            if editor.error.as_ref() != Some(&message) {
+                                editor.error = Some(message);
+                                cx.notify();
+                            }
+                        });
+                    });
                 }
             },
         )
@@ -1743,6 +1905,7 @@ impl Render for Editor {
                     .items_center()
                     .child(
                         self.button("menu", "Menu", self.menu)
+                            .debug_selector(|| "menu".into())
                             .flex_shrink_0()
                             .bg(rgb(p.panel))
                             .border_1()
@@ -1768,6 +1931,9 @@ impl Render for Editor {
                         self.button("assets", "Assets", self.assets.open)
                             .debug_selector(|| "assets".to_owned())
                             .on_click(cx.listener(|e, _, _, cx| {
+                                if e.interface("viewMode") {
+                                    return;
+                                }
                                 e.assets.open = !e.assets.open;
                                 if e.assets.open {
                                     e.library = false;
@@ -1781,6 +1947,9 @@ impl Render for Editor {
                             .debug_selector(|| "library".to_owned())
                             .bg(rgb(p.panel))
                             .on_click(cx.listener(|e, _, _, cx| {
+                                if e.interface("viewMode") {
+                                    return;
+                                }
                                 e.library = !e.library;
                                 if e.library {
                                     e.assets.open = false;
@@ -1827,17 +1996,19 @@ impl Render for Editor {
                     )
                     .child(
                         self.button("undo", "Undo", false)
+                            .debug_selector(|| "undo".into())
                             .when(self.snapshot.as_ref().is_none_or(|s| !s.can_undo), |d| {
                                 d.opacity(0.4)
                             })
-                            .on_click(cx.listener(|e, _, _, _| e.client.send("undo", json!({})))),
+                            .on_click(cx.listener(|e, _, w, cx| e.invoke_action("undo", w, cx))),
                     )
                     .child(
                         self.button("redo", "Redo", false)
+                            .debug_selector(|| "redo".into())
                             .when(self.snapshot.as_ref().is_none_or(|s| !s.can_redo), |d| {
                                 d.opacity(0.4)
                             })
-                            .on_click(cx.listener(|e, _, _, _| e.client.send("redo", json!({})))),
+                            .on_click(cx.listener(|e, _, w, cx| e.invoke_action("redo", w, cx))),
                     ),
             )
             .child(
@@ -1918,6 +2089,7 @@ impl Render for Editor {
             menu = menu
                 .child(
                     self.button("open", "Open...    Ctrl+O", false)
+                        .debug_selector(|| "open".into())
                         .on_click(cx.listener(|e, _, w, cx| {
                             e.menu = false;
                             e.focus.focus(w, cx);
@@ -1926,15 +2098,17 @@ impl Render for Editor {
                 )
                 .child(
                     self.button("save", "Save    Ctrl+S", false)
+                        .debug_selector(|| "save".into())
                         .on_click(cx.listener(|e, _, w, cx| {
                             e.menu = false;
                             e.focus.focus(w, cx);
-                            e.client.send("save", json!({}));
+                            e.save_current(cx);
                             cx.notify();
                         })),
                 )
                 .child(
                     self.button("saveas", "Save as...", false)
+                        .debug_selector(|| "saveas".into())
                         .on_click(cx.listener(|e, _, w, cx| {
                             e.menu = false;
                             e.focus.focus(w, cx);
@@ -1989,6 +2163,9 @@ impl Render for Editor {
             menu = menu.child(
                 self.button("mermaid", "Mermaid diagram...", false)
                     .on_click(cx.listener(|e, _, w, cx| {
+                        if e.interface("viewMode") {
+                            return;
+                        }
                         e.menu = false;
                         e.focus.focus(w, cx);
                         let input =
@@ -2031,7 +2208,7 @@ impl Render for Editor {
             );
             root = root.child(menu);
         }
-        if self.library {
+        if self.library && !self.interface("viewMode") {
             root = root.child(self.library_panel(window, cx));
         }
         if self.context_menu.is_some() {
@@ -2084,7 +2261,7 @@ impl Render for Editor {
         } else {
             self.element_link_input = None;
         }
-        if self.assets.open {
+        if self.assets.open && !self.interface("viewMode") {
             root = root.child(self.assets_panel(window, cx));
         }
         if let Some(error) = &self.error {
@@ -2318,6 +2495,7 @@ impl Render for Editor {
                         .gap_2()
                         .child(
                             self.button("unsaved-cancel", "Cancel", false)
+                                .debug_selector(|| "unsaved-cancel".into())
                                 .on_click(cx.listener(|e, _, w, cx| e.cancel_dialog(w, cx))),
                         )
                         .child(
@@ -2396,6 +2574,9 @@ impl Render for Editor {
                     .bg(rgb(p.panel))
                     .child("Click the canvas to sample a color. Esc to cancel."),
             );
+        }
+        if chart_dialog["id"].is_string() {
+            root = root.child(chart_panel::render(self, cx));
         }
         root.child(recovery_panel)
     }

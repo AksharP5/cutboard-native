@@ -111,7 +111,7 @@ function dimensions(width: number, height: number) {
 }
 
 /** Preserve vector paths while rejecting active content and remote dependencies. */
-export function safeSvg(bytes: Uint8Array, color?: string) {
+export function parseSafeSvg(bytes: Uint8Array) {
   const source = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
   if (/<!doctype|<!entity|<\?xml-stylesheet/i.test(source)) throw new Error("SVG contains active or external content.");
   const document = new DOMParser().parseFromString(source, "image/svg+xml");
@@ -130,6 +130,11 @@ export function safeSvg(bytes: Uint8Array, color?: string) {
     for (const match of css.matchAll(/url\(\s*["']?([^)'"\s]+)/gi)) if (!match[1]?.startsWith("#")) throw new Error("SVG contains an external resource.");
     for (const attribute of element.attributes) for (const match of attribute.value.matchAll(/url\(\s*["']?([^)'"\s]+)/gi)) if (!match[1]?.startsWith("#")) throw new Error("SVG contains an external resource.");
   }
+  return root;
+}
+
+export function safeSvg(bytes: Uint8Array, color?: string) {
+  const root = parseSafeSvg(bytes);
   const viewBox = root.getAttribute("viewBox")?.trim().split(/[\s,]+/).map(Number);
   const number = (value: string | null) => value && /^\d*\.?\d+(?:px)?$/.test(value.trim()) ? parseFloat(value) : undefined;
   const width = number(root.getAttribute("width")) ?? viewBox?.[2];

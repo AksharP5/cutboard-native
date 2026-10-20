@@ -148,6 +148,28 @@ describe("composite upstream document history", () => {
     expect(semanticDocumentHash({ ...image, files: modifiedFiles })).not.toBe(semanticDocumentHash(savedImage));
   });
 
+  test("semantic hashes ignore binding reference order while preserving scene, saved order and custom arrays", async () => {
+    const drawing = document([
+      { ...rectangle("left"), customData: { sequence: [1, 2] }, label: { text: "Bound label" } },
+      rectangle("right", 300),
+      { id: "arrow", type: "arrow", x: 120, y: 40, start: { id: "left" }, end: { id: "right" } },
+    ]);
+    const container = drawing.elements.find(element => element.id === "left")!;
+    expect(container.boundElements).toHaveLength(2);
+    const originalOrder = structuredClone(container.boundElements), hash = new SemanticDocumentHash(), initial = hash.hash(drawing);
+    const { serializeDocument } = await import("../engine/files");
+    const saved = serializeDocument(drawing.elements, drawing.appState, drawing.files);
+    const reordered = { ...drawing, elements: drawing.elements.map(element => element.id === container.id ? newElementWith(element, { boundElements: [...element.boundElements!].reverse() }) : element) };
+    const reorderedOrder = structuredClone(reordered.elements[0]!.boundElements);
+    expect(hash.hash(reordered)).toBe(initial);
+    expect(container.boundElements).toEqual(originalOrder); expect(reordered.elements[0]!.boundElements).toEqual(reorderedOrder);
+    expect(serializeDocument(drawing.elements, drawing.appState, drawing.files)).toBe(saved);
+    const differentRelation = { ...drawing, elements: drawing.elements.map(element => element.id === container.id ? newElementWith(element, { boundElements: element.boundElements!.slice(1) }) : element) };
+    expect(hash.hash(differentRelation)).not.toBe(initial);
+    const differentCustomArray = { ...drawing, elements: drawing.elements.map(element => element.id === container.id ? newElementWith(element, { customData: { sequence: [2, 1] } }) : element) };
+    expect(hash.hash(differentCustomArray)).not.toBe(initial);
+  });
+
   test("baseline updates preserve redo and native changes clear it without leaking across reset", () => {
     let drawing = document(), history = new DocumentHistory(drawing);
     drawing = history.capture(document([rectangle("a")])).document;

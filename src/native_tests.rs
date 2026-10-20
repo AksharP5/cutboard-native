@@ -162,8 +162,16 @@ fn drop_file(
     path: &Path,
     position: Point<Pixels>,
 ) {
-    let mut paths = gpui::ExternalPaths::default();
-    paths.0.push(path.to_owned());
+    drop_paths(cx, editor, vec![path.to_owned()], position);
+}
+
+fn drop_paths(
+    cx: &mut VisualTestContext,
+    editor: &Entity<Editor>,
+    paths: Vec<PathBuf>,
+    position: Point<Pixels>,
+) {
+    let paths = gpui::ExternalPaths(paths.into());
     cx.simulate_event(gpui::FileDropEvent::Entered { position, paths });
     draw(cx, editor);
     cx.simulate_event(gpui::FileDropEvent::Pending { position });
@@ -395,6 +403,414 @@ fn native_tool_switch_commits_last_text_and_cancels_pending_editor_handoff() {
     assert_eq!(
         cx.read_entity(&editor, |editor, _| editor.elements().count()),
         0
+    );
+}
+
+#[test]
+fn native_menu_save_commits_text_and_cancelled_pickers_preserve_the_drawing() {
+    let service = Service::start();
+    service.call("save", json!({}));
+    let platform = gpui_platform::current_platform(true);
+    let mut app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(14),
+        Some("native_menu_file_actions"),
+        platform.text_system(),
+    );
+    let _shutdown = QuitOnDrop(app.clone());
+    text_input::register_fonts(app.text_system()).unwrap();
+    app.update(text_input::bind_keys);
+    let (client, events) = service.client();
+    let (editor, cx) = app.add_window_view(|window, cx| service.editor(client, events, window, cx));
+    cx.simulate_resize(size(px(1440.), px(900.)));
+    wait_for(cx, &editor, "initial state", |editor| {
+        editor.snapshot.is_some()
+    });
+    click(cx, &editor, "text");
+    wait_for(cx, &editor, "text tool", |editor| editor.tool() == "text");
+    cx.simulate_click(point(px(600.), px(400.)), Modifiers::none());
+    wait_for(cx, &editor, "text edit", |editor| {
+        matches!(editor.dialog, Some(Dialog::Text { .. }))
+    });
+    cx.simulate_input("Saved through the menu");
+    click(cx, &editor, "menu");
+    click(cx, &editor, "save");
+    wait_for(cx, &editor, "menu save includes the last text", |editor| {
+        editor.dialog.is_none()
+            && editor
+                .snapshot
+                .as_ref()
+                .is_some_and(|snapshot| !snapshot.dirty)
+            && editor
+                .elements()
+                .any(|el| el["originalText"] == "Saved through the menu")
+    });
+    let saved: Value =
+        serde_json::from_slice(&fs::read(service.directory.join("drawing.excalidraw")).unwrap())
+            .unwrap();
+    assert!(
+        saved["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|el| el["originalText"] == "Saved through the menu")
+    );
+
+    click(cx, &editor, "text");
+    wait_for(cx, &editor, "text tool before immediate save", |editor| {
+        editor.tool() == "text"
+    });
+    cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.down(
+                &MouseDownEvent {
+                    position: point(px(900.), px(600.)),
+                    button: MouseButton::Left,
+                    modifiers: Modifiers::none(),
+                    click_count: 1,
+                    first_mouse: false,
+                },
+                window,
+                cx,
+            );
+            assert!(editor.pending_text);
+            editor.invoke_action("saveToActiveFile", window, cx);
+            editor.stats = Value::Null;
+            editor.client.send("get_stats", json!({}));
+        });
+    });
+    wait_for(cx, &editor, "save before text handoff", |editor| {
+        editor.dialog.is_none()
+            && !editor.pending_text
+            && editor.pending_text_edit.is_none()
+            && editor.stats["elements"] == 1
+            && editor
+                .snapshot
+                .as_ref()
+                .is_some_and(|snapshot| !snapshot.dirty && snapshot.ui["textSessionId"].is_null())
+    });
+    assert!(cx.read_entity(&editor, |editor, _| editor.error.is_none()));
+    let saved: Value =
+        serde_json::from_slice(&fs::read(service.directory.join("drawing.excalidraw")).unwrap())
+            .unwrap();
+    assert_eq!(
+        saved["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|element| element["isDeleted"] != true)
+            .count(),
+        1
+    );
+
+    service.call("create_elements", json!({"elements":[{"id":"unsaved","type":"ellipse","x":800,"y":500,"width":100,"height":80}]}));
+    wait_for(cx, &editor, "unsaved agent change", |editor| {
+        editor.elements().any(|el| el["id"] == "unsaved")
+    });
+    let before = service.call("get_scene", json!({"includeDeleted":true}));
+    click(cx, &editor, "menu");
+    click(cx, &editor, "open");
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|options| {
+        assert!(options.files && !options.directories && !options.multiple);
+        None
+    });
+    cx.run_until_parked();
+    assert!(!cx.did_prompt_for_paths());
+    assert_eq!(
+        service.call("get_scene", json!({"includeDeleted":true}))["elements"],
+        before["elements"]
+    );
+    assert!(
+        cx.read_entity(&editor, |editor, _| editor.pending_check.is_none()
+            && editor.after_save.is_none()
+            && editor.error.is_none())
+    );
+
+    click(cx, &editor, "menu");
+    click(cx, &editor, "saveas");
+    assert!(cx.did_prompt_for_new_path());
+    cx.simulate_new_path_selection(|_| None);
+    cx.run_until_parked();
+    assert!(!cx.did_prompt_for_new_path());
+    let after = service.call("get_state", json!({}));
+    assert_eq!(after["document"]["elements"], before["elements"]);
+    assert_eq!(after["dirty"], true);
+    assert_eq!(
+        after["filePath"],
+        service
+            .directory
+            .join("drawing.excalidraw")
+            .to_str()
+            .unwrap()
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(
+            &fs::read(service.directory.join("drawing.excalidraw")).unwrap()
+        )
+        .unwrap(),
+        saved
+    );
+}
+
+#[test]
+fn native_chart_paste_previews_choices_and_inserts_one_undoable_chart() {
+    let service = Service::start();
+    let platform = gpui_platform::current_platform(true);
+    let mut app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(17),
+        Some("native_chart_paste"),
+        platform.text_system(),
+    );
+    let _shutdown = QuitOnDrop(app.clone());
+    text_input::register_fonts(app.text_system()).unwrap();
+    app.update(text_input::bind_keys);
+    let (client, events) = service.client();
+    let (editor, cx) = app.add_window_view(|window, cx| service.editor(client, events, window, cx));
+    cx.simulate_resize(size(px(1440.), px(1000.)));
+    wait_for(cx, &editor, "chart clipboard state", |e| {
+        e.snapshot.is_some()
+    });
+    let table = "Month\tRevenue\tCosts\nJan\t12\t8\nFeb\t18\t9\nMar\t24\t10";
+    cx.write_to_clipboard(ClipboardItem::new_string(table.to_owned()));
+    cx.simulate_keystrokes("ctrl-v");
+    wait_for(cx, &editor, "native chart choices", |e| {
+        e.snapshot
+            .as_ref()
+            .is_some_and(|s| s.ui["chartDialog"].is_object())
+    });
+    assert!(cx.debug_bounds("chart-bar").is_some());
+    assert!(cx.debug_bounds("chart-line").is_some());
+    assert!(cx.debug_bounds("chart-radar").is_some());
+    assert!(cx.debug_bounds("chart-plaintext").is_some());
+    assert_eq!(service.call("get_state", json!({}))["dirty"], false);
+    click(cx, &editor, "chart-shuffle");
+    editor.update(cx, |e, _| {
+        e.stats = Value::Null;
+        e.client.send("get_stats", json!({}));
+    });
+    wait_for(cx, &editor, "chart previews drained", |e| {
+        e.stats["elements"] == 0
+    });
+    for selector in [
+        "chart-preview-bar",
+        "chart-preview-line",
+        "chart-preview-radar",
+        "chart-preview-plaintext",
+    ] {
+        let image = cx
+            .debug_bounds(selector)
+            .expect("chart image must be laid out");
+        assert!(
+            image.size.height <= px(220.),
+            "{selector} overflows vertically: {image:?}"
+        );
+        assert!(
+            image.size.width <= px(324.),
+            "{selector} overflows horizontally: {image:?}"
+        );
+    }
+    click(cx, &editor, "chart-bar");
+    wait_for(cx, &editor, "chosen chart inserted", |e| {
+        e.snapshot
+            .as_ref()
+            .is_some_and(|s| !s.ui["chartDialog"].is_object())
+            && e.elements().any(|element| element["type"] == "rectangle")
+    });
+    assert!(
+        service.call("get_scene", json!({}))["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|element| element["originalText"] == "Revenue")
+    );
+    cx.simulate_keystrokes("ctrl-z");
+    wait_for(cx, &editor, "chart removed in one undo", |e| {
+        e.elements().count() == 0
+    });
+    assert_eq!(service.call("get_state", json!({}))["dirty"], false);
+    cx.simulate_keystrokes("ctrl-v");
+    wait_for(cx, &editor, "chart choices reopened", |e| {
+        e.snapshot
+            .as_ref()
+            .is_some_and(|s| s.ui["chartDialog"].is_object())
+    });
+    cx.simulate_keystrokes("escape");
+    wait_for(cx, &editor, "chart choices cancelled", |e| {
+        e.snapshot
+            .as_ref()
+            .is_some_and(|s| !s.ui["chartDialog"].is_object())
+    });
+    assert!(cx.read_entity(&editor, |e, _| e.error.is_none()));
+}
+
+#[test]
+fn native_text_formatting_keeps_the_editor_and_container_ink() {
+    let service = Service::start();
+    service.call("create_elements", json!({"elements":[{"id":"box","type":"rectangle","x":500,"y":300,"width":200,"height":100,"label":{"text":"Before"}}]}));
+    let original = service.call("get_scene", json!({}));
+    let box_color = original["elements"][0]["strokeColor"].clone();
+    let platform = gpui_platform::current_platform(true);
+    let mut app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(16),
+        Some("native_text_formatting"),
+        platform.text_system(),
+    );
+    let _shutdown = QuitOnDrop(app.clone());
+    text_input::register_fonts(app.text_system()).unwrap();
+    app.update(text_input::bind_keys);
+    let (client, events) = service.client();
+    let (editor, cx) = app.add_window_view(|window, cx| service.editor(client, events, window, cx));
+    cx.simulate_resize(size(px(1440.), px(1000.)));
+    wait_for(cx, &editor, "bound text scene", |editor| {
+        editor.elements().count() == 2
+    });
+    cx.simulate_event(MouseDownEvent {
+        position: point(px(600.), px(350.)),
+        button: MouseButton::Left,
+        modifiers: Modifiers::none(),
+        click_count: 2,
+        first_mouse: false,
+    });
+    cx.simulate_mouse_up(
+        point(px(600.), px(350.)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    wait_for(cx, &editor, "bound text editor", |editor| {
+        matches!(editor.dialog, Some(Dialog::Text { .. }))
+    });
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input("Draft");
+    let input = cx.read_entity(&editor, |editor, _| match &editor.dialog {
+        Some(Dialog::Text { input, .. }) => input.clone(),
+        _ => panic!("Missing active text input"),
+    });
+    click(cx, &editor, "property:fontFamily:6");
+    wait_for(cx, &editor, "font applied in place", |editor| {
+        editor
+            .elements()
+            .any(|element| element["type"] == "text" && element["fontFamily"] == 6)
+    });
+    click(cx, &editor, "property:fontSize:36");
+    wait_for(cx, &editor, "size applied in place", |editor| {
+        editor
+            .elements()
+            .any(|element| element["type"] == "text" && element["fontSize"] == 36)
+    });
+    click(cx, &editor, "swatch:strokeColor:1");
+    wait_for(cx, &editor, "ink applied in place", |editor| {
+        editor
+            .elements()
+            .any(|element| element["type"] == "text" && element["strokeColor"] == "#e03131")
+    });
+    assert!(cx.read_entity(
+        &editor,
+        |editor, _| matches!(&editor.dialog,Some(Dialog::Text{input:current,..})if current==&input)
+    ));
+    assert_eq!(cx.read_entity(&input, |input, _| input.font_size), 36.);
+    assert_eq!(
+        cx.read_entity(&input, |input, _| input.font_family.clone()),
+        text_input::native_font_family(6)
+    );
+    assert_eq!(
+        service.call("get_scene", json!({}))["elements"][0]["strokeColor"],
+        box_color
+    );
+    cx.simulate_input(" tail");
+    cx.simulate_keystrokes("ctrl-enter");
+    wait_for(cx, &editor, "typing after formatting commits", |editor| {
+        editor.dialog.is_none()
+            && editor
+                .elements()
+                .any(|element| element["originalText"] == "Draft tail")
+    });
+    cx.simulate_keystrokes("ctrl-z");
+    wait_for(
+        cx,
+        &editor,
+        "typing undoes to formatting checkpoint",
+        |editor| {
+            editor.elements().any(|element| {
+                element["originalText"] == "Draft"
+                    && element["fontFamily"] == 6
+                    && element["fontSize"] == 36
+                    && element["strokeColor"] == "#e03131"
+            })
+        },
+    );
+    assert!(cx.read_entity(&editor, |editor, _| editor.error.is_none()));
+}
+
+#[test]
+fn native_clipboard_separates_lines_and_plain_paste_keeps_one_element() {
+    let service = Service::start();
+    let platform = gpui_platform::current_platform(true);
+    let mut app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(15),
+        Some("native_text_clipboard"),
+        platform.text_system(),
+    );
+    let _shutdown = QuitOnDrop(app.clone());
+    text_input::register_fonts(app.text_system()).unwrap();
+    app.update(text_input::bind_keys);
+    let (client, events) = service.client();
+    let (editor, cx) = app.add_window_view(|window, cx| service.editor(client, events, window, cx));
+    cx.simulate_resize(size(px(1440.), px(900.)));
+    wait_for(cx, &editor, "initial clipboard state", |editor| {
+        editor.snapshot.is_some()
+    });
+    let text = "First\nSecond\n\nThird";
+    cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+    cx.simulate_mouse_move(
+        point(px(600.), px(400.)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    cx.simulate_keystrokes("ctrl-v");
+    wait_for(cx, &editor, "multiline source paste", |editor| {
+        editor
+            .elements()
+            .filter(|element| element["type"] == "text")
+            .count()
+            == 3
+    });
+    let scene = service.call("get_scene", json!({}));
+    let texts = scene["elements"].as_array().unwrap();
+    assert_eq!(
+        texts
+            .iter()
+            .map(|element| element["originalText"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["First", "Second", "Third"]
+    );
+    assert!(
+        (texts[0]["x"].as_f64().unwrap() + texts[0]["width"].as_f64().unwrap() / 2. - 600.).abs()
+            < 0.01
+    );
+    assert!(
+        (texts[0]["y"].as_f64().unwrap() + texts[0]["height"].as_f64().unwrap() / 2. - 400.).abs()
+            < 0.01
+    );
+    cx.simulate_keystrokes("ctrl-z");
+    wait_for(cx, &editor, "one undo removes all pasted lines", |editor| {
+        editor.elements().count() == 0
+    });
+    cx.simulate_keystrokes("ctrl-shift-v");
+    wait_for(cx, &editor, "plain source paste", |editor| {
+        editor.elements().count() == 1
+            && editor
+                .elements()
+                .any(|element| element["originalText"] == text)
+    });
+    assert!(cx.read_entity(&editor, |editor, _| editor.error.is_none()));
+    cx.simulate_keystrokes("ctrl-z");
+    wait_for(cx, &editor, "one undo removes plain paste", |editor| {
+        editor.elements().count() == 0
+    });
+    assert!(
+        !service.call("get_state", json!({}))["dirty"]
+            .as_bool()
+            .unwrap()
     );
 }
 
@@ -1589,6 +2005,68 @@ fn native_file_drop_inserts_pixels_imports_library_and_guards_scene_replacement(
         original["elements"]
     );
 
+    drop_paths(
+        cx,
+        &editor,
+        vec![image_path.clone(), image_path.clone()],
+        point(px(800.), px(500.)),
+    );
+    wait_for(
+        cx,
+        &editor,
+        "multiple dropped images selected together",
+        |e| {
+            e.ids().len() == 2
+                && e.elements()
+                    .filter(|element| element["type"] == "image")
+                    .count()
+                    == 2
+        },
+    );
+    let multiple = service.call("get_scene", json!({}));
+    assert_eq!(multiple["files"].as_object().unwrap().len(), 1);
+    let images = multiple["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|element| element["type"] == "image")
+        .collect::<Vec<_>>();
+    assert_ne!(images[0]["x"], images[1]["x"]);
+    cx.simulate_keystrokes("ctrl-z");
+    wait_for(cx, &editor, "multiple dropped images undo together", |e| {
+        e.elements().all(|element| element["type"] != "image")
+    });
+    assert_eq!(
+        service.call("get_scene", json!({}))["elements"],
+        original["elements"]
+    );
+    cx.update(|_, cx| editor.update(cx, |e, cx| e.open("add_image", cx)));
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|options| {
+        assert!(options.files && options.multiple && !options.directories);
+        Some(vec![image_path.clone(), image_path.clone()])
+    });
+    wait_for(
+        cx,
+        &editor,
+        "multiple picker images selected together",
+        |e| {
+            e.ids().len() == 2
+                && e.elements()
+                    .filter(|element| element["type"] == "image")
+                    .count()
+                    == 2
+        },
+    );
+    cx.simulate_keystrokes("ctrl-z");
+    wait_for(cx, &editor, "multiple picker images undo together", |e| {
+        e.elements().all(|element| element["type"] != "image")
+    });
+    assert_eq!(
+        service.call("get_scene", json!({}))["elements"],
+        original["elements"]
+    );
+
     drop_file(cx, &editor, &library_path, point(px(800.), px(500.)));
     let start = Instant::now();
     loop {
@@ -1894,6 +2372,62 @@ fn native_rotated_text_gpu_pixels_match_editing_layer_order() {
 }
 
 #[test]
+#[ignore = "requires a working GPU or software GPU backend"]
+fn native_negative_line_gpu_selection_stays_around_the_actual_ink() {
+    let service = Service::start();
+    service.call("create_elements",json!({"elements":[{"id":"up","type":"line","x":800,"y":400,"points":[[0,0],[0,-150]],"roughness":0}]}));
+    let platform = gpui_platform::current_platform(true);
+    let mut app = TestAppContext::build_with_renderer(
+        TestDispatcher::new(19),
+        Some("native_negative_line_gpu"),
+        platform.text_system(),
+        Box::new(gpui_platform::current_headless_renderer),
+        assets::Assets,
+    );
+    let _shutdown = QuitOnDrop(app.clone());
+    text_input::register_fonts(app.text_system()).unwrap();
+    app.update(text_input::bind_keys);
+    let (client, events) = service.client();
+    let (editor, cx) = app.add_window_view(|window, cx| service.editor(client, events, window, cx));
+    cx.simulate_resize(size(px(1440.), px(900.)));
+    wait_for(cx, &editor, "negative-point line selection", |e| {
+        e.ids() == ["up"]
+    });
+    let capture = cx.update(|window, _| {
+        window
+            .render_to_image()
+            .expect("Headless GPU readback failed")
+    });
+    let scale = cx.update(|window, _| window.scale_factor());
+    let blue_pixels = |top: f32, bottom: f32| {
+        let xs = ((790. * scale) as u32)..((810. * scale) as u32);
+        let ys = ((top * scale) as u32)..((bottom * scale) as u32);
+        xs.flat_map(|x| ys.clone().map(move |y| (x, y)))
+            .filter(|&(x, y)| {
+                let [r, g, b, _] = capture.get_pixel(x, y).0;
+                b > 150 && u16::from(b) > u16::from(r) + 30 && u16::from(b) > u16::from(g) + 30
+            })
+            .count()
+    };
+    assert!(
+        blue_pixels(240., 410.) > 100,
+        "selection must surround the visible upward line"
+    );
+    assert_eq!(
+        blue_pixels(425., 570.),
+        0,
+        "selection must not extend below its origin"
+    );
+    if let Some(directory) = std::env::var_os("CUTBOARD_CAPTURE_DIR") {
+        let directory = PathBuf::from(directory);
+        fs::create_dir_all(&directory).unwrap();
+        capture
+            .save(directory.join("negative-line-selection-gpu.png"))
+            .unwrap();
+    }
+}
+
+#[test]
 fn native_alt_list_duplicate_hands_off_body_selection_and_source_undo_steps() {
     let service = Service::start();
     service.call("create_elements",json!({"elements":[{"id":"first","type":"text","text":"1. First","x":620,"y":320,"fontSize":24,"fontFamily":2}]}));
@@ -1961,6 +2495,469 @@ fn native_alt_list_duplicate_hands_off_body_selection_and_source_undo_steps() {
     });
     assert!(cx.read_entity(&editor, |e, _| e.error.is_none()));
     service.call("discard_changes", json!({}));
+}
+
+#[test]
+fn native_save_drains_pointer_up_text_handoff_without_losing_down_caret() {
+    let service = Service::start();
+    service.call("create_elements",json!({"elements":[
+        {"id":"first","type":"text","text":"1. First","x":620,"y":320,"fontSize":24,"fontFamily":2},
+        {"id":"caret","type":"text","text":"ABCD","x":850,"y":580,"fontSize":30,"fontFamily":2}
+    ]}));
+    service.call("select", json!({"ids":["first"]}));
+    service.call("save", json!({}));
+    let platform = gpui_platform::current_platform(true);
+    let mut app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(14),
+        Some("native_pointer_up_save"),
+        platform.text_system(),
+    );
+    let _shutdown = QuitOnDrop(app.clone());
+    text_input::register_fonts(app.text_system()).unwrap();
+    app.update(text_input::bind_keys);
+    let (client, events) = service.client();
+    let (editor, cx) = app.add_window_view(|window, cx| service.editor(client, events, window, cx));
+    cx.simulate_resize(size(px(1440.), px(900.)));
+    wait_for(cx, &editor, "selected list item", |e| e.ids() == ["first"]);
+    let start = cx.read_entity(&editor, |e, _| {
+        let element = e.elements().find(|v| v["id"] == "first").unwrap();
+        e.bounds.get().origin
+            + point(
+                px(((element["x"].as_f64().unwrap()
+                    + element["width"].as_f64().unwrap() / 2.
+                    + e.scroll.0)
+                    * e.zoom) as f32),
+                px(((element["y"].as_f64().unwrap()
+                    + element["height"].as_f64().unwrap() / 2.
+                    + e.scroll.1)
+                    * e.zoom) as f32),
+            )
+    });
+    let end = start + point(px(120.), px(80.));
+    let alt = Modifiers {
+        alt: true,
+        ..Modifiers::none()
+    };
+    // Keep replies queued until Save has been requested after the physical UP.
+    cx.update(|window, cx| {
+        editor.update(cx, |e, cx| {
+            e.down(
+                &MouseDownEvent {
+                    position: start,
+                    button: MouseButton::Left,
+                    modifiers: alt,
+                    click_count: 1,
+                    first_mouse: false,
+                },
+                window,
+                cx,
+            );
+            e.movement(
+                &MouseMoveEvent {
+                    position: end,
+                    pressed_button: Some(MouseButton::Left),
+                    modifiers: alt,
+                },
+                window,
+                cx,
+            );
+            e.up(
+                &MouseUpEvent {
+                    position: end,
+                    button: MouseButton::Left,
+                    modifiers: alt,
+                    click_count: 1,
+                },
+                window,
+                cx,
+            );
+            assert!(e.pending_text && e.pending_text_up);
+            e.invoke_action("saveToActiveFile", window, cx);
+            e.stats = Value::Null;
+            e.client.send("get_stats", json!({}));
+        })
+    });
+    wait_for(cx, &editor, "Save commits the source UP handoff", |e| {
+        e.dialog.is_none()
+            && !e.pending_text
+            && !e.pending_text_up
+            && e.pending_text_edit.is_none()
+            && e.stats["elements"] == 3
+            && e.snapshot
+                .as_ref()
+                .is_some_and(|s| !s.dirty && s.ui["textSessionId"].is_null())
+    });
+    assert!(cx.read_entity(&editor, |e, _| e.error.is_none()));
+    let saved: Value =
+        serde_json::from_slice(&fs::read(service.directory.join("drawing.excalidraw")).unwrap())
+            .unwrap();
+    assert!(
+        saved["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["originalText"] == "2. First")
+    );
+
+    click(cx, &editor, "text");
+    wait_for(cx, &editor, "Text tool after Save", |e| e.tool() == "text");
+    let caret = cx.read_entity(&editor, |e, _| {
+        let element = e.elements().find(|v| v["id"] == "caret").unwrap();
+        e.bounds.get().origin
+            + point(
+                px(((element["x"].as_f64().unwrap() + 0.5 + e.scroll.0) * e.zoom) as f32),
+                px(((element["y"].as_f64().unwrap()
+                    + element["height"].as_f64().unwrap() / 2.
+                    + e.scroll.1)
+                    * e.zoom) as f32),
+            )
+    });
+    cx.update(|window, cx| {
+        editor.update(cx, |e, cx| {
+            e.down(
+                &MouseDownEvent {
+                    position: caret,
+                    button: MouseButton::Left,
+                    modifiers: Modifiers::none(),
+                    click_count: 1,
+                    first_mouse: false,
+                },
+                window,
+                cx,
+            );
+            e.up(
+                &MouseUpEvent {
+                    position: caret,
+                    button: MouseButton::Left,
+                    modifiers: Modifiers::none(),
+                    click_count: 1,
+                },
+                window,
+                cx,
+            );
+            assert!(e.pending_text && e.pending_text_up);
+        })
+    });
+    wait_for(
+        cx,
+        &editor,
+        "DOWN caret survives its UP acknowledgement",
+        |e| {
+            matches!(&e.dialog,Some(Dialog::Text{id,..})if id=="caret")
+                && !e.pending_text
+                && !e.pending_text_up
+        },
+    );
+    cx.simulate_input("Z");
+    wait_for(cx, &editor, "typing starts at the source DOWN caret", |e| {
+        e.elements()
+            .any(|v| v["id"] == "caret" && v["originalText"] == "ZABCD")
+    });
+    cx.simulate_keystrokes("ctrl-s");
+    wait_for(
+        cx,
+        &editor,
+        "Save closes the live editor without a late reopen",
+        |e| {
+            e.dialog.is_none()
+                && e.pending_text_edit.is_none()
+                && !e.pending_text
+                && e.snapshot
+                    .as_ref()
+                    .is_some_and(|s| !s.dirty && s.ui["textSessionId"].is_null())
+        },
+    );
+    assert!(cx.read_entity(&editor, |e, _| e.error.is_none()));
+
+    cx.update(|window, cx| {
+        editor.update(cx, |e, cx| {
+            e.down(
+                &MouseDownEvent {
+                    position: start,
+                    button: MouseButton::Left,
+                    modifiers: alt,
+                    click_count: 1,
+                    first_mouse: false,
+                },
+                window,
+                cx,
+            );
+            e.movement(
+                &MouseMoveEvent {
+                    position: end + point(px(0.), px(120.)),
+                    pressed_button: Some(MouseButton::Left),
+                    modifiers: alt,
+                },
+                window,
+                cx,
+            );
+            e.up(
+                &MouseUpEvent {
+                    position: end + point(px(0.), px(120.)),
+                    button: MouseButton::Left,
+                    modifiers: alt,
+                    click_count: 1,
+                },
+                window,
+                cx,
+            );
+            e.request_pending(
+                PendingAction::Open(service.directory.join("other.excalidraw")),
+                cx,
+            );
+            e.stats = Value::Null;
+            e.client.send("get_stats", json!({}));
+        });
+    });
+    wait_for(
+        cx,
+        &editor,
+        "Open retains the unsaved guard after a pending text handoff",
+        |e| {
+            matches!(e.dialog, Some(Dialog::Unsaved(PendingAction::Open(_))))
+                && e.stats["elements"] == 4
+                && !e.pending_text
+                && e.pending_text_edit.is_none()
+        },
+    );
+    assert!(service.call("get_state", json!({}))["ui"]["textSessionId"].is_null());
+    click(cx, &editor, "unsaved-cancel");
+    assert!(cx.read_entity(&editor, |e, _| e.dialog.is_none()
+        && e.pending_check.is_none()
+        && e.after_save.is_none()
+        && e.error.is_none()));
+}
+
+#[test]
+fn native_view_mode_blocks_human_edits_and_keeps_copy_navigation_save_and_agent_edits() {
+    let service = Service::start();
+    service.call("create_elements", json!({"elements":[{"id":"figure","type":"rectangle","x":600,"y":300,"width":160,"height":100,"backgroundColor":"#ff0000","label":{"text":"Read only"}}]}));
+    service.call("save", json!({}));
+    let platform = gpui_platform::current_platform(true);
+    let mut app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(14),
+        Some("native_view_mode"),
+        platform.text_system(),
+    );
+    let _shutdown = QuitOnDrop(app.clone());
+    text_input::register_fonts(app.text_system()).unwrap();
+    app.update(text_input::bind_keys);
+    let (client, events) = service.client();
+    let (editor, cx) = app.add_window_view(|window, cx| service.editor(client, events, window, cx));
+    cx.simulate_resize(size(px(1440.), px(900.)));
+    wait_for(
+        cx,
+        &editor,
+        "selected figure and source action metadata",
+        |e| {
+            e.ids() == ["figure"]
+                && e.actions
+                    .iter()
+                    .any(|a| a["name"] == "viewMode" && a["viewMode"] == true)
+        },
+    );
+    cx.simulate_keystrokes("alt-r");
+    wait_for(cx, &editor, "source view mode shortcut", |e| {
+        e.interface("viewMode")
+    });
+    assert!(cx.read_entity(&editor, |e, _| e.ids().is_empty()));
+    service.call("select", json!({"ids":["figure"]}));
+    wait_for(cx, &editor, "agent selection for view-mode Copy", |e| {
+        e.ids() == ["figure"]
+    });
+    let before = service.call("get_scene", json!({}));
+    cx.update(|_, cx| {
+        cx.write_to_clipboard(ClipboardItem::new_string("This must not be pasted".into()))
+    });
+    for key in [
+        "ctrl-v",
+        "ctrl-x",
+        "ctrl-d",
+        "ctrl-g",
+        "ctrl-shift-g",
+        "ctrl-z",
+        "ctrl-y",
+        "ctrl-shift-z",
+        "ctrl-a",
+        "delete",
+        "backspace",
+        "enter",
+        "r",
+        "t",
+        "9",
+    ] {
+        cx.simulate_keystrokes(key);
+    }
+    click(cx, &editor, "rectangle");
+    click(cx, &editor, "undo");
+    click(cx, &editor, "redo");
+    cx.update(|window, cx| {
+        editor.update(cx, |e, cx| {
+            e.invoke_action("duplicateSelection", window, cx);
+            e.invoke_action("changeOpacity", window, cx);
+            e.paste_clipboard(false, cx);
+            e.stats = Value::Null;
+            e.client.send("get_stats", json!({}));
+        })
+    });
+    wait_for(cx, &editor, "blocked edit commands drained", |e| {
+        e.stats["elements"] == 2
+    });
+    assert_eq!(
+        element_content(&service.call("get_scene", json!({}))),
+        element_content(&before)
+    );
+    assert!(cx.read_entity(&editor, |e, _| e.dialog.is_none()
+        && e.tool() == "selection"
+        && e.ids() == ["figure"]));
+    assert!(cx.read_entity(&editor, |e, cx| {
+        e.filtered_actions(cx)
+            .iter()
+            .all(|a| a["name"] != "duplicateSelection" && a["name"] != "changeOpacity")
+    }));
+    cx.update(|window, cx| editor.update(cx, |e, cx| e.tool_select("laser", window, cx)));
+    wait_for(cx, &editor, "laser remains available in view mode", |e| {
+        e.tool() == "laser"
+    });
+    cx.update(|window, cx| editor.update(cx, |e, cx| e.tool_select("hand", window, cx)));
+    wait_for(cx, &editor, "hand remains available in view mode", |e| {
+        e.tool() == "hand"
+    });
+    service.call("select", json!({"ids":["figure"]}));
+    wait_for(cx, &editor, "selection restored after viewing tools", |e| {
+        e.ids() == ["figure"]
+    });
+
+    cx.simulate_keystrokes("ctrl-c");
+    cx.update(|_, cx| {
+        editor.update(cx, |e, _| {
+            e.stats = Value::Null;
+            e.client.send("get_stats", json!({}));
+        })
+    });
+    wait_for(cx, &editor, "copy completed in view mode", |e| {
+        e.stats["elements"] == 2
+    });
+    let copied = cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
+    assert!(copied.is_some_and(|text|text.contains("excalidraw/clipboard") && text.contains("Read only")));
+    cx.update(|window, cx| {
+        editor.update(cx, |e, cx| {
+            e.invoke_action("copyAsSvg", window, cx);
+            e.stats = Value::Null;
+            e.client.send("get_stats", json!({}));
+        })
+    });
+    wait_for(
+        cx,
+        &editor,
+        "SVG export remains available in view mode",
+        |e| e.stats["elements"] == 2,
+    );
+    let exported = cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
+    assert!(exported.is_some_and(|text| text.contains("<svg")));
+    let old_zoom = cx.read_entity(&editor, |e, _| e.zoom);
+    cx.simulate_keystrokes("ctrl-+");
+    wait_for(cx, &editor, "zoom remains available in view mode", |e| {
+        e.zoom > old_zoom
+    });
+
+    service.call(
+        "update_elements",
+        json!({"updates":[{"id":"figure","fields":{"x":800}}]}),
+    );
+    wait_for(cx, &editor, "agent edit remains writable", |e| {
+        e.elements().any(|v| v["id"] == "figure" && v["x"] == 800)
+    });
+    cx.simulate_keystrokes("ctrl-s");
+    wait_for(cx, &editor, "Save remains available in view mode", |e| {
+        e.snapshot.as_ref().is_some_and(|s| !s.dirty)
+    });
+    let saved: Value =
+        serde_json::from_slice(&fs::read(service.directory.join("drawing.excalidraw")).unwrap())
+            .unwrap();
+    assert!(
+        saved["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["id"] == "figure" && v["x"] == 800)
+    );
+    assert!(cx.read_entity(&editor, |e, _| e.error.is_none()));
+    cx.simulate_keystrokes("alt-r");
+    wait_for(cx, &editor, "view mode can be exited", |e| {
+        !e.interface("viewMode")
+    });
+    cx.simulate_keystrokes("ctrl-d");
+    wait_for(
+        cx,
+        &editor,
+        "editing resumes after leaving view mode",
+        |e| e.elements().count() == 4,
+    );
+    service.call("discard_changes", json!({}));
+}
+
+#[test]
+fn native_view_mode_dismisses_existing_edit_dialogs_and_late_color_requests() {
+    let service = Service::start();
+    service.call("create_elements", json!({"elements":[{"id":"figure","type":"rectangle","x":600,"y":300,"width":160,"height":100}]}));
+    service.call("save", json!({}));
+    let platform = gpui_platform::current_platform(true);
+    let mut app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(15),
+        Some("native_view_dialogs"),
+        platform.text_system(),
+    );
+    let _shutdown = QuitOnDrop(app.clone());
+    text_input::register_fonts(app.text_system()).unwrap();
+    app.update(text_input::bind_keys);
+    let (client, events) = service.client();
+    let (editor, cx) = app.add_window_view(|window, cx| service.editor(client, events, window, cx));
+    cx.simulate_resize(size(px(1440.), px(900.)));
+    wait_for(cx, &editor, "source actions", |e| !e.actions.is_empty());
+    let before = element_content(&service.call("get_scene", json!({})));
+    for control in ["property", "action", "color"] {
+        service.call("set_interface", json!({"viewMode":false}));
+        service.call("select", json!({"ids":["figure"]}));
+        wait_for(cx, &editor, "editing resumed", |e| {
+            !e.interface("viewMode") && e.ids() == ["figure"]
+        });
+        cx.update(|window, cx| {
+            editor.update(cx, |e, cx| match control {
+                "action" => e.invoke_action("changeOpacity", window, cx),
+                "color" => e.edit_property("strokeColor", window, cx),
+                _ => e.edit_property("x", window, cx),
+            })
+        });
+        wait_for(cx, &editor, "edit dialog opened", |e| e.dialog.is_some());
+        service.call("set_interface", json!({"viewMode":true}));
+        wait_for(cx, &editor, "view mode closes pending edits", |e| {
+            e.interface("viewMode")
+                && e.dialog.is_none()
+                && e.pending_color.is_none()
+                && !e.eyedropper
+        });
+        cx.simulate_keystrokes("ctrl-enter");
+        cx.update(|window, cx| {
+            editor.update(cx, |e, cx| {
+                e.edit_property("strokeColor", window, cx);
+                e.style("opacity", json!(5));
+                e.stats = Value::Null;
+                e.client.send("get_stats", json!({}));
+            })
+        });
+        wait_for(cx, &editor, "stale edit commands drained", |e| {
+            e.stats["elements"] == 1
+        });
+        assert_eq!(
+            element_content(&service.call("get_scene", json!({}))),
+            before
+        );
+        assert_eq!(service.call("get_state", json!({}))["dirty"], false);
+        assert!(cx.read_entity(&editor, |e, _| e.dialog.is_none()
+            && e.pending_color.is_none()
+            && e.error.is_none()));
+    }
 }
 
 fn rotated_text_scenario(gpu: bool) {

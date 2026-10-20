@@ -42,11 +42,21 @@ pub fn preview(image: Arc<gpui::Image>, height: f32) -> gpui::Div {
             .size_full(),
         )
         .child(
-            div().absolute().inset_0().p_2().child(
-                gpui::img(image)
-                    .size_full()
-                    .object_fit(gpui::ObjectFit::Contain),
-            ),
+            div()
+                .absolute()
+                .inset_0()
+                .p_2()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    gpui::img(image)
+                        .w_full()
+                        .h(px((height - 16.).max(1.)))
+                        .max_h(px((height - 16.).max(1.)))
+                        .min_h_0()
+                        .object_fit(gpui::ObjectFit::Contain),
+                ),
         )
 }
 
@@ -395,7 +405,8 @@ impl Editor {
                 list = list.child(card);
             }
         }
-        panel.child(list)
+        self.viewport
+            .observe(viewport::UiName::Sidebar, panel.child(list))
     }
 }
 
