@@ -86,12 +86,13 @@ export async function withBrowser(run: (host: {
   const pending = new Map<number, { method: string; resolve: (value: unknown) => void; reject: (error: Error) => void }>();
   const readiness = Promise.withResolvers<Record<string, unknown>>();
   const tracing = options.env?.CUTBOARD_BROWSER_QUEUE_DIAGNOSTICS === "1";
+  const observeWrites = tracing && Bun.env.CUTBOARD_BROWSER_QUEUE_STATE_ONLY !== "1";
   const writes = new Set<Promise<unknown>>();
   let writeError: string | undefined;
   const write = (line: string) => {
     const written: unknown = child.stdin.write(`${line}\n`);
     const flushed = child.stdin.flush();
-    if (!tracing) return;
+    if (!observeWrites) return;
     for (const operation of [written, flushed]) {
       if (!(operation instanceof Promise) || writes.has(operation)) continue;
       writes.add(operation);
@@ -196,7 +197,7 @@ export async function withBrowser(run: (host: {
     const ready = await Promise.race([readiness.promise, child.exited.then(code => { throw new Error(`Browser exited ${code}: ${diagnosticTail}`); })]);
     await run({ ready, call, write, frame, latest: () => latest, frameCount: () => count, autoAck: enabled => { automatic = enabled; }, errors, events,
       diagnostics: () => JSON.stringify({ pid: child.pid, pending: [...pending].map(([id, request]) => ({ id, method: request.method })),
-        writes: writes.size, writeError, readingFrame, frames: count, buffered: buffered.length, diagnosticTail }),
+        writesObserved: observeWrites, writes: writes.size, writeError, readingFrame, frames: count, buffered: buffered.length, diagnosticTail }),
       nativeWindows: async () => {
         const inspection = Bun.spawn([python, join(import.meta.dir, "x11-window.py"), String(child.pid)], { env: environment, stdout: "pipe", stderr: "pipe" });
         const [output, diagnostic] = await Promise.all([new Response(inspection.stdout).text(), new Response(inspection.stderr).text()]);

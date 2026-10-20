@@ -10,10 +10,11 @@ concurrency:
 jobs:
   queue:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     env:
       CUTBOARD_BROWSER_PYTHON: /usr/bin/python3
       CUTBOARD_BROWSER_TEST_TRACE: "1"
+      CUTBOARD_BROWSER_QUEUE_STATE_ONLY: "1"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -22,16 +23,40 @@ jobs:
         with:
           bun-version: 1.4.1
       - run: bun install --frozen-lockfile
-      - run: sudo apt-get update && sudo apt-get install -y python3-gi python3-gi-cairo python3-cairo gir1.2-gtk-3.0 gir1.2-webkit2-4.1 xvfb xauth libgl1-mesa-dri libegl-mesa0
-      - name: Repeat actual browser queue and close scenario
+      - uses: astral-sh/setup-uv@v7
+      - run: bun run scripts/native-fonts.ts --check
+      - name: Configure Chromium for isolated fixture tests
+        run: |
+          browser=$(command -v google-chrome || command -v chromium || command -v chromium-browser)
+          mkdir -p "$RUNNER_TEMP/cutboard-browser"
+          cat > "$RUNNER_TEMP/cutboard-browser/chromium" <<'SH'
+          #!/bin/sh
+          exec "$CUTBOARD_TEST_BROWSER" --no-sandbox "$@"
+          SH
+          chmod +x "$RUNNER_TEMP/cutboard-browser/chromium"
+          echo "CUTBOARD_TEST_BROWSER=$browser" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/cutboard-browser" >> "$GITHUB_PATH"
+      - name: Check cold Chromium startup before layout tests
+        run: |
+          directory=$(mktemp -d "$RUNNER_TEMP/cutboard-browser-check.XXXXXX")
+          trap 'rm -rf "$directory"' EXIT
+          timeout 30s chromium --version
+          printf '<!doctype html><html><body>cutboard-browser-ready</body></html>' > "$directory/index.html"
+          timeout 30s chromium --headless --disable-gpu --no-first-run --disable-extensions --disable-sync \
+            --disable-background-networking --disable-component-update --disable-default-apps --mute-audio \
+            '--host-resolver-rules=MAP * ~NOTFOUND' --user-data-dir="$directory/profile" \
+            --dump-dom "file://$directory/index.html" > "$directory/output.html"
+          grep -q cutboard-browser-ready "$directory/output.html"
+      - run: sudo apt-get update && sudo apt-get install -y python3-gi python3-gi-cairo python3-cairo gir1.2-gtk-3.0 gir1.2-webkit2-4.1 xvfb xauth libgl1-mesa-dri libegl-mesa0 librsvg2-bin
+      - name: Compare browser suite, full suite and repeated queue context
         run: |
           status=0
-          for attempt in $(seq 1 10); do
-            printf '\nQueue attempt %s\n' "$attempt"
-            if ! timeout --kill-after=5s 35s xvfb-run -a bun test tests/browser-host.test.ts --test-name-pattern 'caps pending'; then
-              status=1
-            fi
-          done
+          printf '\nBrowser suite\n'
+          if ! timeout --kill-after=5s 120s xvfb-run -a bun test tests/browser-*.test.ts; then status=1; fi
+          printf '\nFull suite\n'
+          if ! timeout --kill-after=5s 300s xvfb-run -a bun test; then status=1; fi
+          printf '\nRepeated queue in one process\n'
+          if ! timeout --kill-after=5s 120s xvfb-run -a bun test tests/browser-host.test.ts --test-name-pattern 'caps pending' --rerun-each=20; then status=1; fi
           exit "$status"
       - name: Show retained diagnostic traces
         if: always()

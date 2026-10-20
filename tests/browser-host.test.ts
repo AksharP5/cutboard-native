@@ -158,9 +158,28 @@ test.skipIf(!available)("browser caps pending commands without delaying frame ac
   const diagnosticDirectory = Bun.env.CUTBOARD_BROWSER_TEST_TRACE ? await mkdtemp(join(tmpdir(), "cutboard-browser-queue-")) : null;
   let watchdog: ReturnType<typeof setTimeout> | undefined;
   if (diagnosticDirectory) {
-    await writeFile(join(diagnosticDirectory, "sitecustomize.py"), `import faulthandler,json,os,sys
+    await writeFile(join(diagnosticDirectory, "sitecustomize.py"), `import faulthandler,json,os,sys,threading,time
 log=open(os.path.join(os.path.dirname(__file__),'python.log'),'w')
-faulthandler.dump_traceback_later(5,repeat=True,file=log)
+def watchdog():
+ for sample in range(6):
+  time.sleep(3)
+  frame=sys._current_frames().get(threading.main_thread().ident)
+  host=None
+  while frame is not None:
+   if frame.f_code.co_filename.endswith('/browser/host.py'):
+    candidate=frame.f_locals.get('host',frame.f_locals.get('self'))
+    if candidate is not None and hasattr(candidate,'processing'):
+     host=candidate
+     break
+   frame=frame.f_back
+  payload={'watchdog':sample,'hostAvailable':host is not None}
+  if host is not None:
+   pending=host.pending_load
+   payload.update(processing=host.processing,processingId=host.processing_id,queued=[request.get('id') for request in list(host.requests)],pendingLoad=pending.request_id if pending else None,pendingCommitted=pending.committed if pending else None,serial=host.serial,loadSerial=host.load_serial,outstanding=host.outstanding,snapshotPending=host.snapshot_pending,committed=host.committed)
+  print(json.dumps(payload),file=log,flush=True)
+  faulthandler.dump_traceback(file=log,all_threads=True)
+  print(json.dumps(payload),file=sys.stderr,flush=True)
+threading.Thread(target=watchdog,daemon=True).start()
 remaining=256
 def trace(frame,event,arg):
  global remaining
@@ -183,7 +202,8 @@ def trace(frame,event,arg):
  print(line,file=sys.stderr,flush=True)
  remaining-=1
  return trace
-sys.settrace(trace)
+if os.environ.get('CUTBOARD_BROWSER_QUEUE_STATE_ONLY')!='1':
+ sys.settrace(trace)
 `);
   }
   function heldScript() {
