@@ -143,6 +143,21 @@ impl State {
 }
 
 impl Editor {
+    pub(super) fn browser_modal_idle(&self) -> bool {
+        !(self.dialog.is_some()
+            || self.browser_dialogs.draft.is_some()
+            || self.drawing
+            || self.pan.is_some()
+            || self.pinch.is_some()
+            || self.pending_text
+            || self.pending_text_edit.is_some()
+            || self
+                .snapshot
+                .as_ref()
+                .is_some_and(|state| state.ui["chartDialog"].is_object())
+            || !self.browser.as_ref().is_some_and(|browser| browser.ready))
+    }
+
     pub(super) fn sync_browser_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let ended = matches!(&self.dialog, Some(Dialog::Browser(open)) if open.epoch != self.browser_epoch || !self.browser_dialogs.contains(&open.record.id));
         if ended && let Some(Dialog::Browser(open)) = self.dialog.take() {
@@ -161,19 +176,7 @@ impl Editor {
             }
             self.focus.focus(window, cx);
         }
-        if self.dialog.is_some()
-            || self.browser_dialogs.draft.is_some()
-            || self.drawing
-            || self.pan.is_some()
-            || self.pinch.is_some()
-            || self.pending_text
-            || self.pending_text_edit.is_some()
-            || self
-                .snapshot
-                .as_ref()
-                .is_some_and(|state| state.ui["chartDialog"].is_object())
-            || !self.browser.as_ref().is_some_and(|browser| browser.ready)
-        {
+        if !self.browser_modal_idle() {
             return;
         }
         let Some(record) = self.browser_dialogs.records.first().cloned() else {

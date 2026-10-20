@@ -86,6 +86,7 @@ pub enum Event {
     Audio(Audio),
     Dialogs(Vec<crate::browser_dialogs::Record>),
     Popups(crate::browser_popups::Update),
+    FileChoosers(Vec<crate::browser_file_chooser::Record>),
     PopupError(String),
     Frame(Frame),
     Result {
@@ -161,7 +162,14 @@ pub struct Client {
 pub fn reserved_control(method: &str) -> bool {
     matches!(
         method,
-        "dialog_list" | "dialog_respond" | "popup_list" | "popup_select" | "popup_close"
+        "dialog_list"
+            | "dialog_respond"
+            | "popup_list"
+            | "popup_select"
+            | "popup_close"
+            | "file_chooser_list"
+            | "file_chooser_select"
+            | "file_chooser_cancel"
     )
 }
 impl Client {
@@ -591,6 +599,9 @@ fn receive(
                 ))
             }
             Some("popups") => Event::Popups(crate::browser_popups::Update::parse(message)?),
+            Some("file_choosers") => Event::FileChoosers(
+                crate::browser_file_chooser::parse_records(message["choosers"].clone())?,
+            ),
             Some("dialogs") => Event::Dialogs(crate::browser_dialogs::parse_records(
                 message["dialogs"].clone(),
             )?),

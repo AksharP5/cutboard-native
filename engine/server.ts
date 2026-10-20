@@ -166,7 +166,7 @@ export async function startServer(options: { socket?: string; file?: string; aut
               send(socket, { id: request.id, error: { code: error instanceof EngineError ? error.code : "INTERNAL_ERROR", message: error instanceof Error ? error.message : String(error) } });
             } finally { queued--; }
           }); };
-          if (parsed.method === "embed_browser" || parsed.method === "browser_download" || parsed.method === "browser_audio" || parsed.method === "browser_dialog" || parsed.method === "browser_popup" || parsed.method === "ui.browser_result") {
+          if (parsed.method === "embed_browser" || parsed.method === "browser_download" || parsed.method === "browser_audio" || parsed.method === "browser_dialog" || parsed.method === "browser_popup" || parsed.method === "browser_file_chooser" || parsed.method === "ui.browser_result") {
             // Validate against the ordered scene, then wait for browser IO outside
             // the document queue so the native host can acknowledge the request.
             queue = queue.then(async () => {
@@ -180,12 +180,14 @@ export async function startServer(options: { socket?: string; file?: string; aut
                   return;
                 }
                 const request = parsed.method === "browser_audio" ? parseParams("browser_audio", parsed.params)
+                  : parsed.method === "browser_file_chooser" ? parseParams("browser_file_chooser", parsed.params)
                   : parsed.method === "browser_dialog" ? parseParams("browser_dialog", parsed.params)
                   : parsed.method === "browser_popup" ? parseParams("browser_popup", parsed.params)
                   : parsed.method === "browser_download" ? parseParams("browser_download", parsed.params) : parseParams("embed_browser",parsed.params);
                 if (request.expectedRevision !== undefined && request.expectedRevision !== store.revision) throw new EngineError("REVISION_CONFLICT",`Expected revision ${request.expectedRevision}, current revision is ${store.revision}`);
                 let pending: Promise<unknown>;
-                if (parsed.method === "browser_popup") pending = browser.requestPopup(request, assetRequest.signal);
+                if (parsed.method === "browser_file_chooser") pending = browser.requestFileChooser(request, assetRequest.signal);
+                else if (parsed.method === "browser_popup") pending = browser.requestPopup(request, assetRequest.signal);
                 else if (parsed.method === "browser_dialog") pending = browser.requestDialog(request, assetRequest.signal);
                 else if ("action" in request) pending = browser.requestDownload(request, assetRequest.signal);
                 else if ("operation" in request) {

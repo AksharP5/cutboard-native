@@ -629,6 +629,9 @@ impl Client {
                                     | "popup_close"
                                     | "popup_inspect"
                                     | "popup_screenshot"
+                                    | "file_chooser_list"
+                                    | "file_chooser_select"
+                                    | "file_chooser_cancel"
                             ) || !value["params"].is_object()
                             {
                                 bail!("Invalid browser host request");

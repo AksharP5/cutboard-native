@@ -3,6 +3,7 @@ mod asset_panel;
 mod assets;
 mod browser_dialogs;
 mod browser_downloads;
+mod browser_file_chooser;
 mod browser_fullscreen;
 mod browser_input;
 mod browser_popups;
@@ -91,6 +92,7 @@ impl Palette {
 }
 enum Dialog {
     Browser(browser_dialogs::Open),
+    BrowserFiles(browser_file_chooser::Open),
     Text {
         input: gpui::Entity<TextInput>,
         id: String,
@@ -248,6 +250,7 @@ struct Editor {
     browser_text: browser_input::State,
     browser_downloads: browser_downloads::State,
     browser_dialogs: browser_dialogs::State,
+    browser_file_chooser: browser_file_chooser::State,
     popup_bounds: Rc<Cell<Bounds<Pixels>>>,
     popup_scale: Rc<Cell<f64>>,
     popup_switcher: bool,
@@ -713,6 +716,7 @@ impl Editor {
             browser_text: Default::default(),
             browser_downloads: Default::default(),
             browser_dialogs: Default::default(),
+            browser_file_chooser: Default::default(),
             popup_bounds: Default::default(),
             popup_scale: Default::default(),
             popup_switcher: false,
@@ -799,6 +803,8 @@ impl Editor {
                         self.browser_dialogs
                             .track(id, browser_dialogs::Request::List);
                         browser.client.send("popup_list", json!({}))?;
+                        let id = browser.client.send("file_chooser_list", json!({}))?;
+                        self.browser_file_chooser.track_list(id);
                         browser.request_audio(None)
                     })
             }
@@ -813,6 +819,10 @@ impl Editor {
             embeds::Event::Download(download) => self.receive_download(download),
             embeds::Event::Dialogs(dialogs) => {
                 self.browser_dialogs.replace(dialogs);
+                Ok(())
+            }
+            embeds::Event::FileChoosers(records) => {
+                self.browser_file_chooser.replace(records);
                 Ok(())
             }
             embeds::Event::Popups(update) => {
@@ -863,6 +873,8 @@ impl Editor {
                     self.download_result(request, result)
                 } else if let Some(request) = self.browser_dialogs.complete(id) {
                     self.browser_dialog_result(request, result, window, cx)
+                } else if let Some(request) = self.browser_file_chooser.complete(id) {
+                    self.browser_file_chooser_result(request, result)
                 } else if let Some(event) = self.browser_wheels.remove(&id) {
                     if result.as_ref().is_ok_and(|result| {
                         result.as_str().is_some_and(|id| {
@@ -1029,6 +1041,9 @@ impl Editor {
                         | "popup_list"
                         | "popup_select"
                         | "popup_close"
+                        | "file_chooser_list"
+                        | "file_chooser_select"
+                        | "file_chooser_cancel"
                 ) && self.browser.as_ref().is_some_and(|browser| browser.ready)
                 || params["popupId"].is_string()
                     && self.browser.as_ref().is_some_and(|browser| browser.ready)
@@ -1113,6 +1128,7 @@ impl Editor {
         self.browser_text.sync(None, None);
         self.browser_downloads.clear();
         self.browser_dialogs.clear();
+        self.browser_file_chooser.clear();
         self.popup_switcher = false;
         self.popup_buttons.clear();
         if let Some(mut browser) = self.browser.take() {
@@ -1226,6 +1242,9 @@ impl Editor {
                     | "popup_list"
                     | "popup_select"
                     | "popup_close"
+                    | "file_chooser_list"
+                    | "file_chooser_select"
+                    | "file_chooser_cancel"
             );
             let browser = self
                 .browser
@@ -1613,7 +1632,10 @@ impl Editor {
         self.focus_text = true;
     }
     fn cancel_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(self.dialog, Some(Dialog::Browser(_))) {
+        if matches!(
+            self.dialog,
+            Some(Dialog::Browser(_) | Dialog::BrowserFiles(_))
+        ) {
             return;
         }
         self.eyedropper = false;
@@ -1823,7 +1845,10 @@ impl Editor {
         );
     }
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(self.dialog, Some(Dialog::Browser(_))) {
+        if matches!(
+            self.dialog,
+            Some(Dialog::Browser(_) | Dialog::BrowserFiles(_))
+        ) {
             return;
         }
         if self.browser_focused(window) {
@@ -2050,7 +2075,10 @@ impl Editor {
         }
     }
     fn commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(self.dialog, Some(Dialog::Browser(_))) {
+        if matches!(
+            self.dialog,
+            Some(Dialog::Browser(_) | Dialog::BrowserFiles(_))
+        ) {
             return;
         }
         self.pending_submit = None;
@@ -2409,6 +2437,7 @@ impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_browser(window, cx);
         self.sync_browser_dialog(window, cx);
+        self.sync_browser_file_chooser(window, cx);
         self.sync_browser_fullscreen(window);
         if self.browser_fullscreen.is_some() {
             return self.fullscreen_browser_view(window, cx);
@@ -2479,6 +2508,7 @@ impl Render for Editor {
             }
         }
         self.sync_browser_dialog(window, cx);
+        self.sync_browser_file_chooser(window, cx);
         let recovery_panel = self.recover_text_panel(window, cx);
         if self.focus_text {
             if let Some(
@@ -3356,11 +3386,16 @@ impl Render for Editor {
             root = root.child(self.downloads_panel(cx));
         }
         if let Some(dialog) = &self.dialog
-            && !matches!(dialog, Dialog::RecoveredText { .. } | Dialog::Browser(_))
+            && !matches!(
+                dialog,
+                Dialog::RecoveredText { .. } | Dialog::Browser(_) | Dialog::BrowserFiles(_)
+            )
         {
             let (title, input) = match dialog {
                 Dialog::Text { input, .. } => ("Edit text", Some(input.clone())),
-                Dialog::RecoveredText { .. } | Dialog::Browser(_) => unreachable!(),
+                Dialog::RecoveredText { .. } | Dialog::Browser(_) | Dialog::BrowserFiles(_) => {
+                    unreachable!()
+                }
                 Dialog::Property { input, .. } => ("Edit property", Some(input.clone())),
                 Dialog::Action { .. } => ("Change property", None),
                 Dialog::Color { .. } => ("Choose color", None),
@@ -3536,11 +3571,19 @@ impl Render for Editor {
                     .child("Click the canvas to sample a color. Esc to cancel."),
             );
         }
-        if chart_dialog["id"].is_string() && !matches!(self.dialog, Some(Dialog::Browser(_))) {
+        if chart_dialog["id"].is_string()
+            && !matches!(
+                self.dialog,
+                Some(Dialog::Browser(_) | Dialog::BrowserFiles(_))
+            )
+        {
             root = root.child(chart_panel::render(self, cx));
         }
         if let Some(Dialog::Browser(open)) = &self.dialog {
             root = root.child(self.browser_dialog_panel(open, window, cx));
+        }
+        if let Some(Dialog::BrowserFiles(open)) = &self.dialog {
+            root = root.child(self.browser_file_chooser_panel(open, window, cx));
         }
         root.children(self.cursor_hint.element())
             .child(recovery_panel)

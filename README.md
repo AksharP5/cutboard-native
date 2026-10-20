@@ -161,7 +161,19 @@ At most eight child pages are retained. Records include `sourcePopupId`, the ori
 
 The page list also returns `lastNotice`, either null or the latest `{popupId,code,message}` diagnostic. It can report failed navigation or unsupported page controls, including for an inactive or closed page. It is retained until another notice or browser restart, and does not describe the success of your latest command or the current loading status.
 
-Fullscreen video uses a helper-only WebKit workaround that keeps invisible videos decoding; the cost of many offscreen videos remains unmeasured. Related-page fullscreen, file/color pickers, option/context menus and printing report explicit unsupported notices. Exact IME candidate placement, arbitrary marked selections, physical desktop input, platform clipboard integration and acceptance against external providers remain open in [the parity ledger](docs/parity.md).
+Pages can request local files. The native request waits while you are editing another form; **Choose files** opens the system picker, and **Cancel** declines the request. CLI and MCP answer the same pending choice:
+
+```sh
+cutboard-native --file diagram.excalidraw browser_file_chooser '{"action":"list"}'
+cutboard-native --file diagram.excalidraw browser_file_chooser '{"action":"select","chooserId":"chooser-uuid","paths":["./photo.png"]}'
+cutboard-native --file diagram.excalidraw browser_file_chooser '{"action":"cancel","chooserId":"chooser-uuid"}'
+```
+
+Selected files become available to the page, which can upload them. Paths resolve relative to the caller. Invalid paths or an invalid file count leave the request pending; the first valid native or agent decision wins. The response `submitted:true` confirms delivery to WebKit, rather than promising an upload: the page can navigate or remove its input. After a disconnect, list current requests before choosing another action. File choices never replay automatically or change drawing history. No file is chosen by default.
+
+The list exposes pending IDs, owning `popupId` (null for canvas content), multiple-file mode and requested MIME types (null when absent); it omits previous filesystem selections and file bytes. It also projects the same global `lastNotice` as the page list. MIME types are advisory because the GPUI picker does not expose filters. Folder selection and richer browser picker features remain open.
+
+Fullscreen video uses a helper-only WebKit workaround that keeps invisible videos decoding; the cost of many offscreen videos remains unmeasured. Related-page fullscreen, color pickers, option/context menus and printing report explicit unsupported notices. Exact IME candidate placement, arbitrary marked selections, physical desktop input, platform clipboard integration and acceptance against external providers remain open in [the parity ledger](docs/parity.md).
 
 ## Generate interactive pages
 

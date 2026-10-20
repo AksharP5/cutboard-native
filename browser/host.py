@@ -25,6 +25,9 @@ MAX_PENDING_DIALOGS = 8
 MAX_DIALOG_MESSAGE_BYTES = 16 * 1024
 MAX_DIALOG_TEXT_BYTES = 64 * 1024
 MAX_POPUPS = 8
+MAX_FILE_CHOOSER_PATHS = 1000
+MAX_FILE_CHOOSER_MIME_TYPES = 128
+MAX_FILE_CHOOSER_MIME_BYTES = 16 * 1024
 INPUT_METHODS = {"pointer", "key", "scroll", "ime", "focus"}
 
 
@@ -73,6 +76,18 @@ class ScriptDialogRequest:
 
     def record(self):
         return {"id": self.id, "type": self.type, "message": self.message, "defaultText": self.default_text, "popupId": self.popup_id}
+
+
+@dataclass
+class FileChooserRequest:
+    id: str
+    request: object
+    popup_id: str | None
+    multiple: bool
+    mime_types: list[str] | None
+
+    def record(self):
+        return {"id": self.id, "popupId": self.popup_id, "multiple": self.multiple, "mimeTypes": self.mime_types}
 
 
 def output(message, pixels=None, max_bytes=None):
@@ -395,6 +410,7 @@ def main():
                 self.live_downloads = {}
                 self.dialogs = {}
                 self.dismissed_dialogs = {}
+                self.file_choosers = {}
                 self.popups = {}
                 self.popup_notice = None
                 self.selected_popup_id = None
@@ -414,6 +430,7 @@ def main():
                 self.view.connect("notify::is-muted", self.audio_changed)
                 self.view.connect("notify::is-playing-audio", self.audio_changed)
                 self.view.connect("script-dialog", self.script_dialog)
+                self.view.connect("run-file-chooser", self.file_chooser)
                 self.ime = NativeContext(lambda: self.ime_changed(None))
                 self.view.set_input_method_context(self.ime)
                 # An OffscreenWindow does not set WebKit's IsInWindow activity bit,
@@ -560,6 +577,7 @@ def main():
                 item = PopupView(identity, opener, view, context, self.popup_viewport)
                 self.popups[identity] = item
                 view.connect("script-dialog", self.script_dialog, identity)
+                view.connect("run-file-chooser", self.file_chooser, identity)
                 view.connect("create", self.create_popup)
                 view.connect("ready-to-show", self.popup_ready, identity)
                 view.connect("close", self.popup_closed, identity)
@@ -572,7 +590,7 @@ def main():
                 view.connect("web-process-terminated", self.popup_terminated, identity)
                 view.connect("enter-fullscreen", self.popup_fullscreen)
                 view.connect("leave-fullscreen", lambda *_args: True)
-                for signal_name, kind in (("run-file-chooser", "file_chooser"), ("run-color-chooser", "color_chooser"),
+                for signal_name, kind in (("run-color-chooser", "color_chooser"),
                                           ("show-option-menu", "option_menu"), ("context-menu", "context_menu"), ("print", "print")):
                     view.connect(signal_name, self.popup_native_ui, identity, kind)
                 view.connect_after("draw", self.draw, identity)
@@ -593,6 +611,7 @@ def main():
                 if item is None or self.closed:
                     return
                 if event == WebKit2.LoadEvent.STARTED:
+                    self.cancel_file_choosers(identity)
                     item.navigation_serial += 1
                     item.ime.invalidate()
                     item.buttons = Gdk.ModifierType(0)
@@ -609,6 +628,7 @@ def main():
                 item = self.popups.get(identity)
                 if item is None:
                     return
+                self.cancel_file_choosers(identity)
                 if self.closed:
                     del self.popups[identity]
                     GLib.idle_add(lambda: (view.destroy(), False)[1])
@@ -643,9 +663,7 @@ def main():
             def popup_native_ui(self, _view, *args):
                 identity, kind = args[-2:]
                 try:
-                    if kind == "file_chooser":
-                        args[0].cancel()
-                    elif kind == "color_chooser":
+                    if kind == "color_chooser":
                         args[0].finish()
                     elif kind == "option_menu":
                         args[0].close()
@@ -653,6 +671,92 @@ def main():
                 except Exception as error:
                     self.popup_error(identity, "POPUP_NATIVE_UI_FAILED", str(error))
                 return True
+
+            def file_chooser_state(self):
+                return {"choosers": [item.record() for item in self.file_choosers.values()], "lastNotice": self.popup_notice}
+
+            def emit_file_choosers(self):
+                if not self.closed:
+                    output({"event": "file_choosers", **self.file_chooser_state()})
+
+            def cancel_file_choosers(self, popup_id):
+                owned = [item for item in self.file_choosers.values() if item.popup_id == popup_id]
+                for item in owned:
+                    del self.file_choosers[item.id]
+                    item.request.cancel()
+                if owned:
+                    self.emit_file_choosers()
+
+            def file_chooser(self, _view, request, popup_id=None):
+                # A strong Python reference retains this GObject. The signal's
+                # next request already invalidated the prior native listener.
+                try:
+                    self.cancel_file_choosers(popup_id)
+                    if self.closed:
+                        request.cancel()
+                        return True
+                    if len(self.file_choosers) >= MAX_POPUPS + 1:
+                        raise RequestError("FILE_CHOOSER_LIMIT", "At most 9 file requests may be pending")
+                    mime_types = request.get_mime_types()
+                    if mime_types is not None and (len(mime_types) > MAX_FILE_CHOOSER_MIME_TYPES
+                            or sum(len(value.encode("utf-8")) for value in mime_types) > MAX_FILE_CHOOSER_MIME_BYTES):
+                        raise RequestError("FILE_CHOOSER_TOO_LARGE", "File request MIME types exceed 128 entries or 16 KiB")
+                    item = FileChooserRequest(str(uuid.uuid4()), request, popup_id, request.get_select_multiple(), mime_types)
+                    self.file_choosers[item.id] = item
+                    self.emit_file_choosers()
+                except Exception as error:
+                    request.cancel()
+                    code = error.code if isinstance(error, RequestError) else "FILE_CHOOSER_FAILED"
+                    self.popup_error(popup_id, code, str(error))
+                    self.emit_file_choosers()
+                return True
+
+            def decide_file_chooser(self, params, select):
+                fields(params, {"chooserId", "paths"} if select else {"chooserId"})
+                identity = string(params, "chooserId")
+                try:
+                    if len(identity) != 36:
+                        raise ValueError()
+                    identity = str(uuid.UUID(identity))
+                except ValueError:
+                    raise RequestError("INVALID_PARAMS", "chooserId must be a UUID") from None
+                item = self.file_choosers.get(identity)
+                if item is None:
+                    raise RequestError("NOT_FOUND", "No pending file request has this id")
+                paths = params.get("paths")
+                if select:
+                    if not isinstance(paths, list) or not 1 <= len(paths) <= MAX_FILE_CHOOSER_PATHS:
+                        raise RequestError("INVALID_PARAMS", "paths must contain 1 to 1000 files")
+                    if not item.multiple and len(paths) != 1:
+                        raise RequestError("INVALID_PARAMS", "This file request accepts only one file")
+                    for path in paths:
+                        if not isinstance(path, str) or "\0" in path or not os.path.isabs(path):
+                            raise RequestError("INVALID_PARAMS", "File paths must be absolute strings without NUL")
+                        try:
+                            path.encode("utf-8")
+                        except UnicodeError:
+                            raise RequestError("INVALID_PARAMS", "File paths must contain valid Unicode") from None
+                        try:
+                            selectable = stat.S_ISREG(os.stat(path).st_mode) and os.access(path, os.R_OK)
+                        except OSError:
+                            selectable = False
+                        if not selectable:
+                            raise RequestError("FILE_NOT_SELECTABLE", "File path is not a readable regular file: " + metadata_text(path, 1024))
+                del self.file_choosers[identity]
+                try:
+                    if select:
+                        # WebKitGTK URL-decodes these filesystem paths. Escape only
+                        # literal percent signs so it reads the validated files.
+                        item.request.select_files([path.replace("%", "%25") for path in paths])
+                    else:
+                        item.request.cancel()
+                except Exception as error:
+                    item.request.cancel()
+                    self.popup_error(item.popup_id, "FILE_CHOOSER_FAILED", str(error))
+                    raise RequestError("FILE_CHOOSER_FAILED", str(error)) from None
+                finally:
+                    self.emit_file_choosers()
+                return {"submitted" if select else "cancelled": True, "chooserId": identity}
 
             def input_state(self, params):
                 identity = params.get("popupId")
@@ -1111,6 +1215,7 @@ return await new Promise(resolve => {
                 matches_pending = pending is not None and self.view.get_uri() == pending.uri
                 self.trace_load(event.value_nick, matches_pending)
                 if event == WebKit2.LoadEvent.STARTED:
+                    self.cancel_file_choosers(None)
                     self.load_serial += 1
                     self.fullscreen_serial += 1
                     self.ime.invalidate()
@@ -1315,7 +1420,7 @@ return await new Promise(resolve => {
                         except RequestError as error:
                             self.error(error.code, str(error), request.get("id"))
                             return
-                if isinstance(request, dict) and request.get("method") in ("frame_ack", "close", "dialog_list", "dialog_respond", "popup_list", "popup_select", "popup_close", "popup_resize"):
+                if isinstance(request, dict) and request.get("method") in ("frame_ack", "close", "dialog_list", "dialog_respond", "file_chooser_list", "file_chooser_select", "file_chooser_cancel", "popup_list", "popup_select", "popup_close", "popup_resize"):
                     self.request(request, queued=False)
                     return
                 if len(self.requests) + int(self.processing) >= MAX_QUEUED_REQUESTS:
@@ -1382,6 +1487,7 @@ return await new Promise(resolve => {
                         self.ime.invalidate()
                         self.buttons = Gdk.ModifierType(0)
                         self.trace_load("request", True)
+                        self.cancel_file_choosers(None)
                         self.view.load_html(markup, uri)
                         deferred = True
                         return
@@ -1455,6 +1561,11 @@ return await new Promise(resolve => {
                         result = {"dialogs": [dialog.record() for dialog in self.dialogs.values()]}
                     elif method == "dialog_respond":
                         result = self.respond_dialog(params)
+                    elif method == "file_chooser_list":
+                        fields(params, set())
+                        result = self.file_chooser_state()
+                    elif method in ("file_chooser_select", "file_chooser_cancel"):
+                        result = self.decide_file_chooser(params, method == "file_chooser_select")
                     elif method == "audio":
                         fields(params, {"muted"})
                         if "muted" in params:
@@ -1576,6 +1687,9 @@ return await new Promise(resolve => {
                 if self.closed:
                     return False
                 self.closed = True
+                for item in list(self.file_choosers.values()):
+                    item.request.cancel()
+                self.file_choosers = {}
                 dialogs = [*self.dialogs.values(), *self.dismissed_dialogs.values()]
                 self.dialogs, self.dismissed_dialogs = {}, {}
                 for dialog in dialogs:

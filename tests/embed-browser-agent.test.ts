@@ -10,13 +10,14 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { z } from "zod";
 import { EngineClient, projectRoot } from "../agent/client";
-import { browserDialogInputSchemas, browserDownloadInputSchemas, browserOperationSchema, browserPopupInputSchemas, commandSchemas } from "../engine/protocol";
+import { browserDialogInputSchemas, browserDownloadInputSchemas, browserFileChooserInputSchemas, browserOperationSchema, browserPopupInputSchemas, commandSchemas } from "../engine/protocol";
 import { serializeDocument } from "../engine/files";
 import { createNativeCanvas, newElement, newEmbeddableElement, newIframeElement } from "../engine/upstream";
 
 const browserRequest = z.object({ event: z.literal("browser-request"), requestId: z.uuid(), hostToken: z.uuid(),
   method: z.union([browserOperationSchema, z.literal("audio"), z.templateLiteral(["download_", z.object(browserDownloadInputSchemas).keyof()]),
     z.templateLiteral(["dialog_", z.object(browserDialogInputSchemas).keyof()]), z.templateLiteral(["popup_", z.object(browserPopupInputSchemas).keyof()]),
+    z.templateLiteral(["file_chooser_", z.object(browserFileChooserInputSchemas).keyof()]),
     z.literal("popup_inspect"), z.literal("popup_screenshot")]), params: z.record(z.string(), z.unknown()) });
 const stateSchema = z.object({ revision: z.number(), document: z.unknown(), dirty: z.boolean(), canUndo: z.boolean(), canRedo: z.boolean(),
   ui: z.object({ activeEmbedId: z.string().nullable(), selectedIds: z.array(z.string()) }) });
@@ -502,6 +503,109 @@ describe("agent requests to an attached native browser host", () => {
     expect(JSON.parse(cancelledReply.stdout)).toEqual({ download: { ...saved, status: "cancelled" } });
     expect(await state()).toEqual(before);
   }, 15_000);
+
+  test("CLI and MCP submit literal caller-relative file choices while browser input is pending and after iframe deletion", async () => {
+    const scene = z.object({ elements: z.array(z.object({ id: z.string(), isDeleted: z.boolean() })) }).parse(await engine.call("get_scene"));
+    const liveIds = scene.elements.filter(element => !element.isDeleted).map(element => element.id);
+    if (liveIds.length) { await engine.call("delete_elements", { ids: liveIds }); await engine.call("save"); }
+    const before = await state();
+    expect(z.object({ elements: z.array(z.object({ isDeleted: z.boolean() })) }).parse(before.document).elements.every(element => element.isDeleted)).toBe(true);
+    const chooserId = randomUUID(), childId = randomUUID();
+    const record = { id: chooserId, popupId: childId, multiple: true, mimeTypes: ["text/plain"] };
+    const lastNotice = { popupId: randomUUID(), code: "FILE_CHOOSER_FAILED", message: "An earlier closed page request failed" };
+    const tools = await mcp.listTools(), tool = tools.tools.find(tool => tool.name === "browser_file_chooser");
+    expect(tool?.inputSchema.type).toBe("object");
+    expect(tool?.inputSchema.additionalProperties).toBe(false);
+    expect(tool?.inputSchema.properties).toHaveProperty("paths");
+    expect(tool?.description).toContain("not page acceptance or upload");
+    for (const params of [
+      { action: "list", chooserId }, { action: "list", paths: [] },
+      { action: "select", chooserId }, { action: "select", paths: ["/tmp/owned"] },
+      { action: "cancel", chooserId, paths: ["/tmp/owned"] }, { action: "cancel", chooserId: "invalid" },
+      { action: "list", popupId: childId },
+    ]) await expect(engine.call("browser_file_chooser", params)).rejects.toMatchObject({ code: "INVALID_PARAMS" });
+    expect(commandSchemas.browser_file_chooser.safeParse({ action: "select", chooserId, paths: ["relative.txt"] }).success).toBe(false);
+    const emptyCli = await cli({ action: "select", chooserId, paths: [""] }, "browser_file_chooser");
+    expect(emptyCli.code).toBe(1); expect(emptyCli.stderr).toContain("INVALID_PARAMS");
+    const invalid = await mcp.callTool({ name: "browser_file_chooser", arguments: { action: "select", chooserId, paths: ["/tmp/null\0path"] } });
+    expect(invalid.isError).toBe(true); expect(JSON.stringify(invalid.content)).toContain("INVALID_PARAMS");
+    await expect(engine.call("browser_file_chooser", { action: "list", expectedRevision: before.revision - 1 })).rejects.toMatchObject({ code: "REVISION_CONFLICT" });
+
+    const typing = engine.call("embed_browser", { popupId: childId, operation: "key", input: { phase: "down", key: "Enter" } });
+    const key = await host.request(); expect(key.method).toBe("key");
+    const listing = cli({ action: "list", expectedRevision: before.revision }, "browser_file_chooser");
+    const list = await host.request();
+    expect(list).toMatchObject({ method: "file_chooser_list", params: {} });
+    expect(list.params).toEqual({});
+    expect(await bounded(state())).toEqual(before);
+    const catalog = { choosers: [record], lastNotice };
+    await respond(list, catalog);
+    const listed = await bounded(listing);
+    expect(listed).toMatchObject({ code: 0, stderr: "" }); expect(JSON.parse(listed.stdout)).toEqual(catalog);
+
+    const relative = "picked files/日本😀 literal%20#?.txt";
+    const selecting = mcp.callTool({ name: "browser_file_chooser", arguments: { action: "select", chooserId, paths: [relative, "second file.txt"] } });
+    const select = await host.request();
+    expect(select).toMatchObject({ method: "file_chooser_select", params: { chooserId, paths: [join(directory, relative), join(directory, "second file.txt")] } });
+    expect(select.params).not.toHaveProperty("popupId");
+    await respond(select, { submitted: true, chooserId });
+    const selected = await bounded(selecting);
+    expect(selected.isError).not.toBe(true); expect(selected.structuredContent).toEqual({ submitted: true, chooserId });
+    await respond(key, { handled: true }); await typing;
+
+    const stale = cli({ action: "cancel", chooserId }, "browser_file_chooser");
+    const expired = await host.request();
+    expect(expired).toMatchObject({ method: "file_chooser_cancel", params: { chooserId } });
+    await completion.call("ui.browser_result", { requestId: expired.requestId, hostToken: expired.hostToken,
+      error: { code: "NOT_FOUND", message: "The native UI has already answered this file request" } });
+    const rejected = await stale;
+    expect(rejected.code).toBe(1); expect(rejected.stderr).toContain("NOT_FOUND");
+
+    const nextId = randomUUID();
+    const rejectedChoice = mcp.callTool({ name: "browser_file_chooser", arguments: { action: "select", chooserId: nextId, paths: ["missing file.txt"] } });
+    const badPath = await host.request();
+    expect(badPath.params).toEqual({ chooserId: nextId, paths: [join(directory, "missing file.txt")] });
+    await completion.call("ui.browser_result", { requestId: badPath.requestId, hostToken: badPath.hostToken,
+      error: { code: "FILE_NOT_SELECTABLE", message: "Choose existing regular files" } });
+    const badChoice = await rejectedChoice;
+    expect(badChoice.isError).toBe(true); expect(JSON.stringify(badChoice.content)).toContain("FILE_NOT_SELECTABLE");
+    const cancelling = mcp.callTool({ name: "browser_file_chooser", arguments: { action: "cancel", chooserId: nextId } });
+    const cancel = await host.request();
+    expect(cancel).toMatchObject({ method: "file_chooser_cancel", params: { chooserId: nextId } });
+    await respond(cancel, { cancelled: true, chooserId: nextId });
+    expect((await cancelling).structuredContent).toEqual({ cancelled: true, chooserId: nextId });
+
+    const cliChoice = cli({ action: "select", chooserId: randomUUID(), paths: [relative] }, "browser_file_chooser");
+    const fromCli = await host.request();
+    expect(fromCli.params.paths).toEqual([join(directory, relative)]);
+    const submitted = { submitted: true, chooserId: fromCli.params.chooserId };
+    await respond(fromCli, submitted);
+    const cliSelected = await cliChoice;
+    expect(cliSelected).toMatchObject({ code: 0, stderr: "" }); expect(JSON.parse(cliSelected.stdout)).toEqual(submitted);
+    expect(await state()).toEqual(before);
+  }, 15_000);
+
+  test("a lost file selection acknowledgement is unknown and is never replayed to a replacement host", async () => {
+    const before = await state(), chooserId = randomUUID();
+    const selecting = mcp.callTool({ name: "browser_file_chooser", arguments: { action: "select", chooserId, paths: ["owned fixture.txt"] } });
+    const old = await host.request();
+    expect(old.method).toBe("file_chooser_select");
+    host.socket.destroy();
+    const failed = await bounded(selecting);
+    expect(failed.isError).toBe(true);
+    expect(JSON.stringify(failed.content)).toContain("BROWSER_DISCONNECTED");
+    expect(JSON.stringify(failed.content)).toContain("outcome is unknown");
+    await expect(engine.call("browser_file_chooser", { action: "list" })).rejects.toMatchObject({ code: "BROWSER_UNAVAILABLE" });
+    host = await reverseHost(socket); hostSockets.push(host.socket);
+    const listing = engine.call("browser_file_chooser", { action: "list" });
+    const fresh = await host.request();
+    expect(fresh).toMatchObject({ method: "file_chooser_list", params: {} });
+    expect(fresh.requestId).not.toBe(old.requestId);
+    await expect(respond(old, { submitted: true, chooserId })).rejects.toMatchObject({ code: "BROWSER_HOST_MISMATCH" });
+    await respond(fresh, { choosers: [], lastNotice: null });
+    await expect(listing).resolves.toEqual({ choosers: [], lastNotice: null });
+    expect(await state()).toEqual(before);
+  });
 
   test("download failures and host loss keep unknown outcomes explicit and never replay decisions", async () => {
     const before = await state();

@@ -178,21 +178,24 @@ test("dialog requests validate per action and preserve Unicode text without addi
   } finally { broker.close(); }
 });
 
-test("modal and popup controls retain four bounded slots when ordinary browser acknowledgements are saturated", async () => {
+test("modal, popup and file chooser controls retain four bounded slots when ordinary browser acknowledgements are saturated", async () => {
   const { broker, sent, detach } = fixture();
   const pending = Array.from({ length: 32 }, () => broker.request({ id: "embed", operation: "key", input: { phase: "down", key: "Enter" } }).catch(error => error));
   await expect(broker.request(inspect)).rejects.toMatchObject({ code: "BUSY" });
   await expect(broker.request({ popupId: randomUUID(), operation: "screenshot" })).rejects.toMatchObject({ code: "BUSY" });
-  pending.push(broker.requestDialog({ action: "list" }).catch(error => error));
-  pending.push(broker.requestPopup({ action: "select", popupId: null }).catch(error => error));
+  pending.push(broker.requestFileChooser({ action: "list" }).catch(error => error));
+  pending.push(broker.requestFileChooser({ action: "select", chooserId: randomUUID(), paths: ["/tmp/owned-fixture"] }).catch(error => error));
   pending.push(broker.requestPopup({ action: "close", popupId: randomUUID() }).catch(error => error));
-  pending.push(broker.requestDialog({ action: "respond", dialogId: randomUUID(), accept: true }).catch(error => error));
+  pending.push(broker.requestFileChooser({ action: "cancel", chooserId: randomUUID() }).catch(error => error));
   expect(sent).toHaveLength(36);
-  expect(sent.slice(32).map(request => request.method)).toEqual(["dialog_list", "popup_select", "popup_close", "dialog_respond"]);
+  expect(sent.slice(32).map(request => request.method)).toEqual(["file_chooser_list", "file_chooser_select", "popup_close", "file_chooser_cancel"]);
   await expect(broker.requestDialog({ action: "list" })).rejects.toMatchObject({ code: "BUSY" });
   await expect(broker.requestDialog({ action: "respond", dialogId: randomUUID(), accept: true })).rejects.toMatchObject({ code: "BUSY" });
   for (const request of [{ action: "list" }, { action: "select", popupId: null }, { action: "close", popupId: randomUUID() }]) {
     await expect(broker.requestPopup(request)).rejects.toMatchObject({ code: "BUSY" });
+  }
+  for (const request of [{ action: "list" }, { action: "select", chooserId: randomUUID(), paths: ["/tmp/owned-fixture"] }, { action: "cancel", chooserId: randomUUID() }]) {
+    await expect(broker.requestFileChooser(request)).rejects.toMatchObject({ code: "BUSY" });
   }
   await expect(broker.request(inspect)).rejects.toMatchObject({ code: "BUSY" });
   detach();
@@ -205,6 +208,38 @@ test("modal and popup controls retain four bounded slots when ordinary browser a
   broker.complete("replacement", { requestId: replacement[0]!.requestId, result: { dialogs: [] } });
   expect(await fresh).toEqual({ dialogs: [] });
   broker.close();
+});
+
+test("file chooser schemas validate each action and preserve literal paths without adding a page identity", async () => {
+  const { broker, sent } = fixture();
+  const chooserId = randomUUID();
+  try {
+    for (const input of [
+      { action: "list", chooserId }, { action: "list", paths: [] }, { action: "select", chooserId },
+      { action: "select", chooserId: "not-a-uuid", paths: ["/tmp/owned"] },
+      { action: "select", chooserId, paths: [] }, { action: "select", chooserId, paths: Array<string>(1001).fill("/tmp/owned") },
+      ...["", "relative", "/tmp/null\0path", "/tmp/\ud800"].map(path => ({ action: "select", chooserId, paths: [path] })),
+      { action: "cancel" }, { action: "cancel", chooserId, paths: ["/tmp/owned"] },
+      { action: "cancel", chooserId, popupId: randomUUID() },
+    ]) await expect(broker.requestFileChooser(input)).rejects.toMatchObject({ code: "INVALID_PARAMS" });
+    expect(sent).toEqual([]);
+    for (const input of [
+      { action: "list" },
+      { action: "select", chooserId, paths: ["/tmp/literal%20 space😀#?.txt"] },
+      { action: "select", chooserId, paths: Array<string>(1000).fill("/tmp/owned") },
+      { action: "cancel", chooserId },
+    ] as const) {
+      const pending = broker.requestFileChooser({ ...input, expectedRevision: 3 });
+      const request = sent.at(-1)!;
+      const { action, ...params } = input;
+      expect(request.method).toBe(`file_chooser_${action}`);
+      expect(request.params).toEqual(params);
+      const result = action === "list" ? { choosers: [], lastNotice: null }
+        : action === "select" ? { submitted: true, chooserId } : { cancelled: true, chooserId };
+      broker.complete("native", { requestId: request.requestId, result });
+      expect(await pending).toEqual(result);
+    }
+  } finally { broker.close(); }
 });
 
 test("popup targets reuse browser input validation and global controls carry only their actual child identity", async () => {

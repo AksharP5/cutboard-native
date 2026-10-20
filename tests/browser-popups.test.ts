@@ -232,7 +232,7 @@ test.skipIf(!available)("named reuse and nested window.close preserve real relat
 
 test.skipIf(!available)("unsupported child native controls cancel without GTK dialogs or losing retained pages", () => withBrowser(async browser => {
   await load(browser, "", `<!doctype html><title>Owned popup</title><style>body{margin:0;background:#0088cc}input,button,select{position:absolute;left:10px;width:140px;height:35px}</style>
-<input id="field" style="top:10px" value="retained"><input type="file" style="top:60px"><input type="color" style="top:110px" value="#0088cc">
+<input id="field" style="top:10px" value="retained"><input type="color" style="top:110px" value="#0088cc">
 <select style="top:160px"><option>First</option><option>Second</option></select><button style="top:160px;left:170px" onclick="print()">Print</button>
 <button id="oversized" style="top:60px;left:170px">Oversized dialog</button>
 <script>field.oninput=()=>opener.postMessage({kind:'control-input',value:field.value},'*');oversized.onclick=()=>opener.postMessage({kind:'oversized-dialog-result',accepted:confirm('Ω'.repeat(8193))},'*')</script>`);
@@ -240,7 +240,6 @@ test.skipIf(!available)("unsupported child native controls cancel without GTK di
   const initialWindows = await browser.nativeWindows();
   expect(initialWindows).toHaveLength(1);
   for (const { x, y, code } of [
-    { x: 70, y: 75, code: "POPUP_FILE_CHOOSER_UNSUPPORTED" },
     { x: 70, y: 125, code: "POPUP_COLOR_CHOOSER_UNSUPPORTED" },
     { x: 70, y: 175, code: "POPUP_OPTION_MENU_UNSUPPORTED" },
     { x: 230, y: 175, code: "POPUP_PRINT_UNSUPPORTED" },
