@@ -27,6 +27,8 @@ Installation adds **Cutboard Native** to Omarchy's Apps menu, available through 
 
 Every command accepts JSON and uses the same document as the native app. Use `--file` or `--socket` consistently to choose the document.
 
+Socket discovery uses `$XDG_RUNTIME_DIR` when set. On Linux, a missing variable uses the current user's verified private `/run/user/<uid>` directory, so MCP clients with a restricted environment still find the GUI's engine. If that directory is unavailable or unsafe, discovery uses the app cache directory. `--socket` or `CUTBOARD_SOCKET` overrides discovery.
+
 ```sh
 bun run agent/cli.ts --file diagram.excalidraw commands
 bun run agent/cli.ts --file diagram.excalidraw create '{"elements":[{"type":"rectangle","id":"api","x":100,"y":100,"width":200,"height":100,"label":{"text":"API"}}]}'

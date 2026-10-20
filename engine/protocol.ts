@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { realpathSync } from "node:fs";
+import { lstatSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { z } from "zod";
@@ -162,7 +162,25 @@ const descriptions: Record<string, string> = {
   preview_font: "Preview a font on the current selection or this connection's active text edit without changing saved content, defaults, dirty status, or history. Pass null to discard. Source preview limits apply. Selection, tool, view, lease or content changes clear the preview; commit with the existing changeFontFamily action. Keep the connection open while previewing.",
   finish_text_edit: "Finish the owned text edit, or cancel changes since its latest durable formatting checkpoint. Without formatting, cancel restores the pre-edit scene. takeover:true explicitly finishes another client's lease.",
 };
-export function runtimeDirectory() { return join(process.env.XDG_RUNTIME_DIR || join(process.env.XDG_CACHE_HOME || join(homedir(), ".cache"), "cutboard-native"), "cutboard-native"); }
+export function isPrivateRuntimeDirectory(path: string, uid: number) {
+  try {
+    const directory = lstatSync(path);
+    return directory.isDirectory() && directory.uid === uid && (directory.mode & 0o7777) === 0o700
+      && realpathSync(path) === resolve(path);
+  } catch (error) {
+    if (error instanceof Error && "code" in error && (error.code === "ENOENT" || error.code === "ENOTDIR")) return false;
+    throw error;
+  }
+}
+export function runtimeDirectory() {
+  if (process.env.XDG_RUNTIME_DIR) return join(process.env.XDG_RUNTIME_DIR, "cutboard-native");
+  const uid = process.getuid?.();
+  if (process.platform === "linux" && uid !== undefined) {
+    const directory = `/run/user/${uid}`;
+    if (isPrivateRuntimeDirectory(directory, uid)) return join(directory, "cutboard-native");
+  }
+  return join(process.env.XDG_CACHE_HOME || join(homedir(), ".cache"), "cutboard-native", "cutboard-native");
+}
 export function defaultSocketPath(file?: string) {
   if (process.env.CUTBOARD_SOCKET) return process.env.CUTBOARD_SOCKET;
   const suffix = file ? createHash("sha256").update(editableDocumentPath(file)).digest("hex").slice(0, 16) : "default";
