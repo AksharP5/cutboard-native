@@ -201,7 +201,10 @@ test.skipIf(!available)("browser caps pending commands without delaying frame ac
       trace("release requested");
       let completed = 0;
       const queued = Array.from({ length: 63 }, (_, index) => call("evaluate", { script: `window.executed.push(${index})` }).then(value => { completed++; return value; }));
-      await expect(call("evaluate", { script: "window.executed.push('rejected')" })).rejects.toMatchObject({ code: "BUSY" });
+      // Settle I/O before matching: Bun 1.4.1 matchers can re-enter the I/O loop.
+      // https://github.com/oven-sh/bun/issues/33261
+      const firstOverflow = await call("evaluate", { script: "window.executed.push('rejected')" }).catch((error: unknown) => error);
+      expect(firstOverflow).toMatchObject({ code: "BUSY" });
       trace("first busy");
       expect(completed).toBe(0);
       await call("frame_ack", { sequence: held.sequence });
@@ -219,11 +222,12 @@ test.skipIf(!available)("browser caps pending commands without delaying frame ac
       await Promise.race([closing.requested, closingLoad.then(() => { throw new Error("Blocked load completed without requesting close.js"); })]);
       trace("close requested");
       for (let index = 0; index < 63; index++) write(JSON.stringify({ id: `closing-queued-${index}`, method: "evaluate", params: { script: "0" } }));
-      await expect(call("evaluate", { script: "0" })).rejects.toMatchObject({ code: "BUSY" });
+      const closingOverflow = await call("evaluate", { script: "0" }).catch((error: unknown) => error);
+      expect(closingOverflow).toMatchObject({ code: "BUSY" });
       trace("second busy");
       expect(await call("close")).toEqual({});
       trace("close acknowledged");
-      await expect(cancelledLoad).resolves.toMatchObject({ code: "BROWSER_CLOSED" });
+      expect(await cancelledLoad).toMatchObject({ code: "BROWSER_CLOSED" });
       trace("pending load cancelled");
       expect(await finish()).toBe(0);
       trace("finished");
