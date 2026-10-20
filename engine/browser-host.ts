@@ -1,0 +1,113 @@
+import { randomUUID } from "node:crypto";
+import { z } from "zod";
+import { EngineError, browserInputSchemas } from "./protocol";
+export { browserInputSchemas } from "./protocol";
+const requestSchema = z.object({ id: z.string().min(1), operation: z.enum(["pointer", "key", "scroll", "inspect", "screenshot"]),
+  input: z.unknown().optional() }).strict();
+const replySchema = z.object({ requestId: z.uuid(), result: z.unknown().optional(),
+  error: z.object({ code: z.string().min(1), message: z.string() }).strict().optional() }).strict()
+  .refine(reply => Object.hasOwn(reply, "result") !== (reply.error !== undefined), "Provide exactly one of result or error");
+
+export type BrowserOperation = keyof typeof browserInputSchemas;
+export type BrowserHostRequest = {
+  event: "browser-request";
+  requestId: string;
+  method: BrowserOperation;
+  params: Record<string, unknown>;
+};
+type Host = { owner: string; send: (request: BrowserHostRequest) => void };
+type Pending = {
+  host: Host;
+  resolve: (value: unknown) => void;
+  reject: (error: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+  signal: AbortSignal | undefined;
+  abort: () => void;
+};
+
+const unknownOutcome = (reason: string) => `${reason} Its outcome is unknown; do not replay it automatically.`;
+
+/** One local native host, with no retries across cancellation, timeout or reconnect. */
+export class BrowserHostBroker {
+  private host: Host | undefined;
+  private pending = new Map<string, Pending>();
+  private closed = false;
+  private readonly timeoutMs: number;
+
+  constructor(options: { timeoutMs?: number } = {}) {
+    this.timeoutMs = options.timeoutMs ?? 30_000;
+    if (!Number.isFinite(this.timeoutMs) || this.timeoutMs <= 0) throw new RangeError("Browser timeout must be positive and finite");
+  }
+
+  attach(owner: string, send: Host["send"]) {
+    if (this.closed) throw new EngineError("BROWSER_UNAVAILABLE", "The browser broker is closed");
+    if (!owner) throw new EngineError("INVALID_PARAMS", "Browser host owner must be nonempty");
+    if (this.host) throw new EngineError("BUSY", "A native browser host is already attached");
+    const host = { owner, send };
+    this.host = host;
+    return () => this.disconnect(host, "The native browser host disconnected after dispatch.");
+  }
+
+  async request(input: unknown, signal?: AbortSignal): Promise<unknown> {
+    const request = requestSchema.safeParse(input);
+    if (!request.success) throw new EngineError("INVALID_PARAMS", request.error.message);
+    const { id, operation } = request.data;
+    const params = browserInputSchemas[operation].safeParse(request.data.input === undefined ? {} : request.data.input);
+    if (!params.success) throw new EngineError("INVALID_PARAMS", params.error.message);
+    if (signal?.aborted) throw new EngineError("CANCELLED", "The browser request was cancelled before dispatch");
+    const host = this.host;
+    if (this.closed || !host) throw new EngineError("BROWSER_UNAVAILABLE", "No native browser host is attached; open the document in Cutboard Native");
+    if (this.pending.size >= 32) throw new EngineError("BUSY", "The native browser already has 32 pending requests");
+    const requestId = randomUUID();
+    return new Promise((resolve, reject) => {
+      const abort = () => this.fail(requestId, new EngineError("CANCELLED", unknownOutcome("The browser request was cancelled after dispatch.")));
+      const timer = setTimeout(() => this.fail(requestId,
+        new EngineError("BROWSER_TIMEOUT", unknownOutcome("The native browser did not reply before the request timed out."))), this.timeoutMs);
+      this.pending.set(requestId, { host, resolve, reject, timer, signal, abort });
+      signal?.addEventListener("abort", abort, { once: true });
+      if (signal?.aborted) { abort(); return; }
+      try { host.send({ event: "browser-request", requestId, method: operation, params: { id, ...params.data } }); }
+      catch (error) {
+        this.disconnect(host, `The native browser transport failed after dispatch: ${error instanceof Error ? error.message : String(error)}.`);
+      }
+    });
+  }
+
+  complete(owner: string, input: unknown) {
+    const host = this.host;
+    if (!host || host.owner !== owner) throw new EngineError("FORBIDDEN", "Only the attached native browser host can complete requests");
+    const reply = replySchema.safeParse(input);
+    if (!reply.success) throw new EngineError("INVALID_PARAMS", reply.error.message);
+    const pending = this.pending.get(reply.data.requestId);
+    if (!pending || pending.host !== host) throw new EngineError("NOT_FOUND", "Unknown or expired browser request");
+    this.remove(reply.data.requestId, pending);
+    if (reply.data.error) pending.reject(new EngineError(reply.data.error.code, reply.data.error.message));
+    else pending.resolve(reply.data.result);
+  }
+
+  close() {
+    this.closed = true;
+    if (this.host) this.disconnect(this.host, "The document browser broker closed after dispatch.");
+  }
+
+  private disconnect(host: Host, reason: string) {
+    if (this.host !== host) return;
+    this.host = undefined;
+    for (const [id, pending] of this.pending) {
+      if (pending.host === host) this.fail(id, new EngineError("BROWSER_DISCONNECTED", unknownOutcome(reason)));
+    }
+  }
+
+  private fail(id: string, error: Error) {
+    const pending = this.pending.get(id);
+    if (!pending) return;
+    this.remove(id, pending);
+    pending.reject(error);
+  }
+
+  private remove(id: string, pending: Pending) {
+    this.pending.delete(id);
+    clearTimeout(pending.timer);
+    pending.signal?.removeEventListener("abort", pending.abort);
+  }
+}

@@ -1,0 +1,457 @@
+use super::native_tests::{QuitOnDrop, Service, draw, wait_for};
+use super::*;
+use gpui::{AppContext, Entity, Modifiers, TestAppContext, TestDispatcher, VisualTestContext};
+use std::time::{Duration, Instant};
+
+const HTML: &str = r#"<!doctype html><meta charset="utf-8"><style>
+html,body{margin:0;height:100%;background:#ff0000;font:20px sans-serif}
+button,input{position:absolute;box-sizing:border-box;font:20px sans-serif}
+button{left:20px;top:20px;width:140px;height:48px}input{left:20px;top:88px;width:250px;height:40px}
+</style><script>function paint(color){document.documentElement.style.background=color;document.body.style.background=color}</script>
+<button onclick="paint('#00aa00')">Green</button><input aria-label="Name" value="initial" oninput="paint(this.value==='edited'?'#0000ff':'#ffff00')">"#;
+
+fn fixture(service: &Service, overlays: bool) {
+    let mut elements = vec![
+        json!({"id":"page","type":"iframe","x":400,"y":300,"width":340,"height":260,
+        "customData":{"generationData":{"status":"done","html":HTML}}}),
+    ];
+    if overlays {
+        elements.extend([
+            json!({"id":"frame","type":"frame","name":"Frame title","x":580,"y":500,"width":120,"height":80,"children":[]}),
+            json!({"id":"feedback","type":"rectangle","x":450,"y":440,"width":130,"height":70,"fillStyle":"solid","backgroundColor":"#ffffff","roughness":0}),
+            json!({"id":"text","type":"text","text":"Native overlay","x":460,"y":480,"fontSize":30,"fontFamily":2}),
+        ]);
+    } else {
+        elements
+            .push(json!({"id":"other","type":"rectangle","x":900,"y":300,"width":80,"height":60}));
+    }
+    service.call("create_elements", json!({"elements":elements}));
+    service.call("set_tool", json!({"tool":"selection"}));
+    service.call("save", json!({}));
+}
+
+fn browser_pixel(editor: &Editor, x: f64, y: f64) -> Option<[u8; 4]> {
+    let image = editor.browser.as_ref()?.image.as_ref()?;
+    let size = image.size(0);
+    let width = usize::try_from(size.width.0).ok()?;
+    let height = usize::try_from(size.height.0).ok()?;
+    let scale = width as f64 / f64::from(editor.bounds.get().size.width);
+    let (x, y) = ((x * scale).floor() as usize, (y * scale).floor() as usize);
+    if x >= width || y >= height {
+        return None;
+    }
+    image
+        .as_bytes(0)?
+        .get((y * width + x) * 4..(y * width + x + 1) * 4)?
+        .try_into()
+        .ok()
+}
+
+fn wait_browser(
+    cx: &mut VisualTestContext,
+    editor: &Entity<Editor>,
+    description: &str,
+    condition: impl Fn(&Editor) -> bool,
+) {
+    let start = Instant::now();
+    loop {
+        cx.run_until_parked();
+        draw(cx, editor);
+        if cx.read_entity(editor, |editor, _| condition(editor)) {
+            return;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(15),
+            "Timed out waiting for {description}; UI error: {:?}; browser pixel: {:?}",
+            cx.read_entity(editor, |editor, _| editor.error.clone()),
+            cx.read_entity(editor, |editor, _| browser_pixel(editor, 700., 530.))
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+#[ignore = "requires XWayland/X11 and installed GTK3, PyGObject and WebKitGTK 4.1"]
+fn native_opaque_embed_receives_real_pointer_and_keyboard_without_canvas_edits() {
+    let service = Service::start();
+    fixture(&service, false);
+    let before = service.call("get_scene", json!({}))["elements"].clone();
+    let platform = gpui_platform::current_platform(true);
+    let mut app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(71),
+        Some("native_embed_input"),
+        platform.text_system(),
+    );
+    let _shutdown = QuitOnDrop(app.clone());
+    text_input::register_fonts(app.text_system()).unwrap();
+    app.update(text_input::bind_keys);
+    let (client, events) = service.client();
+    let (editor, cx) = app.add_window_view(|window, cx| service.editor(client, events, window, cx));
+    cx.simulate_resize(size(px(1440.), px(900.)));
+    let initial: ipc::Snapshot =
+        serde_json::from_value(service.call("get_state", json!({}))).unwrap();
+    cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.snapshot = Some(initial);
+            editor.sync_browser(window, cx);
+            assert!(!editor.browser.as_ref().unwrap().loaded());
+            // Restored active embeds can receive modifier releases during startup.
+            // There is no loaded page to receive these, and they must not be replayed.
+            for key in ["Control", "Alt", "Shift"] {
+                editor.send_browser("key", json!({"phase":"up","key":key}));
+            }
+        })
+    });
+    wait_browser(cx, &editor, "opaque iframe's actual red pixels", |e| {
+        browser_pixel(e, 700., 530.) == Some([0, 0, 255, 255])
+    });
+    let plans = service.call("get_embeds", json!({}));
+    assert_eq!(
+        plans["embeds"][0]["resolution"]["sandbox"]["allowSameOrigin"],
+        false
+    );
+    assert!(
+        !plans["embeds"][0]["resolution"]["attributes"]["sandbox"]
+            .as_str()
+            .unwrap()
+            .contains("allow-same-origin")
+    );
+    service.call("set_active_embed", json!({"id":"page"}));
+    wait_browser(cx, &editor, "browser activation", |e| {
+        e.browser
+            .as_ref()
+            .is_some_and(|browser| browser.active_id.as_deref() == Some("page"))
+    });
+    assert!(
+        cx.debug_bounds("native-canvas")
+            .unwrap()
+            .contains(&point(px(470.), px(350.)))
+    );
+    cx.simulate_click(point(px(470.), px(350.)), Modifiers::none());
+    wait_browser(cx, &editor, "real DOM button click", |e| {
+        browser_pixel(e, 700., 530.) == Some([0, 170, 0, 255])
+    });
+    cx.simulate_click(point(px(500.), px(410.)), Modifiers::none());
+    cx.simulate_keystrokes("ctrl-a e d i t e d");
+    wait_browser(
+        cx,
+        &editor,
+        "Ctrl+A replacement inside the opaque iframe",
+        |e| browser_pixel(e, 700., 530.) == Some([255, 0, 0, 255]),
+    );
+    let state = service.call("get_state", json!({}));
+    assert_eq!(state["document"]["elements"], before);
+    assert_eq!(state["ui"]["selectedIds"], json!(["page"]));
+    assert_eq!(state["ui"]["tool"], "selection");
+    assert_eq!(state["dirty"], false);
+    assert!(cx.read_entity(&editor, |e, _| e.dialog.is_none() && e.error.is_none()));
+    service.call("set_active_embed", json!({"id":null}));
+    service.call("undo", json!({}));
+    assert!(
+        service.call("get_scene", json!({}))["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|element| element["isDeleted"] == true)
+    );
+}
+
+fn capture(cx: &mut VisualTestContext) -> image::RgbaImage {
+    cx.update(|window, _| {
+        window
+            .render_to_image()
+            .expect("Headless GPU readback failed")
+    })
+}
+
+fn pixels_in(
+    image: &image::RgbaImage,
+    bounds: (f32, f32, f32, f32),
+    scale: f32,
+    matches: impl Fn([u8; 4]) -> bool,
+) -> usize {
+    let (left, top, right, bottom) = bounds;
+    ((left * scale).floor().max(0.) as u32..((right * scale).ceil() as u32).min(image.width()))
+        .flat_map(|x| {
+            ((top * scale).floor().max(0.) as u32
+                ..((bottom * scale).ceil() as u32).min(image.height()))
+                .map(move |y| (x, y))
+        })
+        .filter(|&(x, y)| matches(image.get_pixel(x, y).0))
+        .count()
+}
+
+#[test]
+#[ignore = "requires XWayland/X11, GTK/WebKitGTK and a working GPU or software GPU backend"]
+fn native_embed_gpu_composes_below_feedback_titles_dialogs_and_wysiwyg_at_fractional_dpr() {
+    let service = Service::start();
+    fixture(&service, true);
+    let platform = gpui_platform::current_platform(true);
+    let mut app = TestAppContext::build_with_renderer(
+        TestDispatcher::new(72),
+        Some("native_embed_gpu"),
+        platform.text_system(),
+        Box::new(gpui_platform::current_headless_renderer),
+        assets::Assets,
+    );
+    let _shutdown = QuitOnDrop(app.clone());
+    text_input::register_fonts(app.text_system()).unwrap();
+    app.update(text_input::bind_keys);
+    let (client, events) = service.client();
+    let (editor, cx) = app.add_window_view(|window, cx| service.editor(client, events, window, cx));
+    cx.simulate_scale_factor_change(1.5);
+    cx.simulate_resize(size(px(1440.), px(900.)));
+    wait_browser(cx, &editor, "fractional-DPR browser pixels", |e| {
+        browser_pixel(e, 700., 530.) == Some([0, 0, 255, 255])
+    });
+    let scale = cx.update(|window, _| window.scale_factor());
+    assert_eq!(scale, 1.5);
+    let initial = capture(cx);
+    assert_eq!(initial.dimensions(), (2160, 1350));
+    assert_eq!(initial.get_pixel(1050, 795).0, [255, 0, 0, 255]);
+    assert!(
+        pixels_in(&initial, (580., 478., 700., 500.), scale, |[r, g, b, a]| a
+            == 255
+            && r == 153
+            && g == 153
+            && b == 153)
+            > 30,
+        "source frame title must paint above opaque browser content"
+    );
+    service.call("select", json!({"ids":["feedback"]}));
+    wait_for(
+        cx,
+        &editor,
+        "source selection feedback over the browser",
+        |e| e.ids() == ["feedback"],
+    );
+    let feedback = capture(cx);
+    assert!(
+        pixels_in(
+            &feedback,
+            (443., 432., 588., 518.),
+            scale,
+            |[r, g, b, a]| a > 200 && b > r.saturating_add(30) && b > g.saturating_add(30)
+        ) > 50,
+        "native selection feedback must paint above the browser"
+    );
+    draw(cx, &editor);
+    let button = cx
+        .debug_bounds("edit-property:strokeColor")
+        .expect("native property button");
+    cx.simulate_click(button.center(), Modifiers::none());
+    wait_for(cx, &editor, "native color picker above browser", |e| {
+        matches!(e.dialog, Some(Dialog::Color { .. }))
+    });
+    let dialog = capture(cx);
+    let bounds = cx.debug_bounds("dialog").unwrap();
+    let intersection = (
+        f32::from(bounds.left()).max(405.) + 4.,
+        f32::from(bounds.top()).max(305.) + 4.,
+        f32::from(bounds.right()).min(735.) - 4.,
+        f32::from(bounds.bottom()).min(555.) - 4.,
+    );
+    assert!(intersection.0 < intersection.2 && intersection.1 < intersection.3);
+    assert!(
+        pixels_in(&dialog, intersection, scale, |[r, g, b, a]| a == 255
+            && !(r > 240 && g < 10 && b < 10))
+            > 1000,
+        "native modal must occlude browser pixels"
+    );
+    cx.simulate_keystrokes("escape");
+    wait_for(cx, &editor, "color dialog closed", |e| e.dialog.is_none());
+    service.call("select", json!({"ids":["text"]}));
+    wait_for(cx, &editor, "covered native text selected", |e| {
+        e.ids() == ["text"]
+    });
+    let covered = capture(cx);
+    cx.simulate_keystrokes("enter");
+    wait_for(cx, &editor, "native WYSIWYG above browser", |e| {
+        matches!(e.dialog, Some(Dialog::Text { .. }))
+    });
+    let editing = capture(cx);
+    let dark = |[r, g, b, a]: [u8; 4]| a > 200 && r < 80 && g < 80 && b < 80;
+    assert!(
+        pixels_in(&editing, (455., 477., 705., 525.), scale, dark)
+            > pixels_in(&covered, (455., 477., 705., 525.), scale, dark) + 100,
+        "WYSIWYG glyphs must paint above opaque embedded content"
+    );
+    if let Some(directory) = std::env::var_os("CUTBOARD_CAPTURE_DIR") {
+        let directory = PathBuf::from(directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        for (name, image) in [
+            ("browser", initial),
+            ("feedback", feedback),
+            ("dialog", dialog),
+            ("covered", covered),
+            ("editing", editing),
+        ] {
+            image
+                .save(directory.join(format!("embed-{name}-1.5dpr-gpu.png")))
+                .unwrap();
+        }
+    }
+    cx.simulate_keystrokes("escape");
+    wait_for(cx, &editor, "native text finished", |e| e.dialog.is_none());
+}
+
+#[test]
+#[ignore = "requires XWayland/X11 and installed GTK3, PyGObject and WebKitGTK 4.1"]
+fn native_embed_switch_orders_immediate_agent_input_and_clean_eof_restores_canvas_keys() {
+    let service = Service::start();
+    let page = |id: &str, initial: &str, clicked: &str| {
+        let html = format!(
+            "<!doctype html><style>html,body{{margin:0;height:100%;background:{initial}}}</style><body onclick=\"document.documentElement.style.background='{clicked}';this.style.background='{clicked}'\">"
+        );
+        json!({"id":id,"type":"iframe","x":400,"y":300,"width":340,"height":260,
+            "customData":{"generationData":{"status":"done","html":html}}})
+    };
+    service.call(
+        "create_elements",
+        json!({"elements":[page("a","#ff0000","#00ff00"),page("b","#0000ff","#ffff00"),
+        {"id":"other","type":"rectangle","x":900,"y":300,"width":80,"height":60}]}),
+    );
+    service.call("set_tool", json!({"tool":"selection"}));
+    service.call("save", json!({}));
+    let before = service.call("get_scene", json!({}))["elements"].clone();
+    let platform = gpui_platform::current_platform(true);
+    let mut app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(73),
+        Some("native_embed_switch_eof"),
+        platform.text_system(),
+    );
+    let _shutdown = QuitOnDrop(app.clone());
+    text_input::register_fonts(app.text_system()).unwrap();
+    app.update(text_input::bind_keys);
+    let (client, events) = service.client();
+    let (editor, cx) = app.add_window_view(|window, cx| service.editor(client, events, window, cx));
+    cx.simulate_resize(size(px(1440.), px(900.)));
+    wait_browser(cx, &editor, "overlapping opaque iframe B", |e| {
+        browser_pixel(e, 700., 530.) == Some([255, 0, 0, 255])
+    });
+    service.call("set_active_embed", json!({"id":"a"}));
+    wait_browser(cx, &editor, "iframe A active beneath B", |e| {
+        e.browser
+            .as_ref()
+            .is_some_and(|browser| browser.active_id.as_deref() == Some("a"))
+    });
+    let socket = service.socket.clone();
+    let driver = std::thread::spawn(move || -> anyhow::Result<()> {
+        ipc::request(&socket, "set_active_embed", json!({"id":"b"}))?;
+        for phase in ["down", "up"] {
+            let result = ipc::request(
+                &socket,
+                "embed_browser",
+                json!({"id":"b","operation":"pointer","input":{"phase":phase,"x":600,"y":450,"button":"left"}}),
+            )?;
+            assert!(
+                result["handled"].is_boolean(),
+                "Expected a real GDK browser input result: {result}"
+            );
+        }
+        let inspected = ipc::request(
+            &socket,
+            "embed_browser",
+            json!({"id":"b","operation":"inspect"}),
+        )?;
+        assert!(
+            inspected["frames"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|frame| frame["id"] == "b")
+        );
+        let screenshot = ipc::request(
+            &socket,
+            "embed_browser",
+            json!({"id":"b","operation":"screenshot"}),
+        )?;
+        use base64::Engine;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(screenshot["data"].as_str().unwrap())?;
+        let image = image::load_from_memory(&bytes)?.into_rgba8();
+        let dpr = inspected["viewport"]["dpr"].as_f64().unwrap();
+        assert_eq!(
+            image.get_pixel((600. * dpr) as u32, (450. * dpr) as u32).0,
+            [255, 255, 0, 255]
+        );
+        Ok(())
+    });
+    // Wayland may suspend painting on another workspace. Browser commands and
+    // screenshots must complete without a render or a browser-frame paint ACK.
+    let started = Instant::now();
+    while !driver.is_finished() {
+        cx.run_until_parked();
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "Browser control waited for canvas paint"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    driver
+        .join()
+        .expect("Agent input thread panicked")
+        .expect("Agent browser input failed");
+    wait_browser(
+        cx,
+        &editor,
+        "B received the input instead of underlying A",
+        |e| browser_pixel(e, 700., 530.) == Some([0, 255, 255, 255]),
+    );
+    let state = service.call("get_state", json!({}));
+    assert_eq!(state["document"]["elements"], before);
+    assert_eq!(state["ui"]["activeEmbedId"], "b");
+    assert_eq!(state["ui"]["tool"], "selection");
+    assert_eq!(state["dirty"], false);
+    // One undo still removes the original insertion: browser input added no edit.
+    service.call("undo", json!({}));
+    assert!(
+        service.call("get_scene", json!({}))["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|element| element["isDeleted"] == true)
+    );
+    service.call("redo", json!({}));
+    service.call("set_active_embed", json!({"id":"b"}));
+    wait_browser(
+        cx,
+        &editor,
+        "browser focused again after scene restoration",
+        |e| {
+            e.browser
+                .as_ref()
+                .is_some_and(|browser| browser.active_id.as_deref() == Some("b"))
+        },
+    );
+    cx.update(|window, cx| {
+        editor.update(cx, |e, cx| {
+            e.focus.focus(window, cx);
+            assert!(e.browser_focused(window));
+            e.send_browser("close", json!({}));
+        });
+    });
+    wait_browser(
+        cx,
+        &editor,
+        "clean helper EOF releases browser focus",
+        |e| {
+            e.browser.is_none()
+                && e.browser_failed
+                && e.snapshot
+                    .as_ref()
+                    .is_some_and(|state| state.ui["activeEmbedId"].is_null())
+        },
+    );
+    cx.simulate_keystrokes("ctrl-a");
+    wait_for(
+        cx,
+        &editor,
+        "Ctrl+A reaches the canvas after browser exit",
+        |e| e.ids() == ["a", "b", "other"],
+    );
+    let after = service.call("get_state", json!({}));
+    assert_eq!(after["dirty"], false);
+    assert_eq!(after["ui"]["tool"], "selection");
+    assert!(cx.read_entity(&editor, |e, _| e.browser.is_none() && e.dialog.is_none()));
+}

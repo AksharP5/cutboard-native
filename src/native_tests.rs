@@ -8,13 +8,13 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-struct Service {
+pub(super) struct Service {
     child: Child,
-    directory: PathBuf,
-    socket: PathBuf,
+    pub(super) directory: PathBuf,
+    pub(super) socket: PathBuf,
 }
 
-struct QuitOnDrop(TestAppContext);
+pub(super) struct QuitOnDrop(pub(super) TestAppContext);
 
 impl Drop for QuitOnDrop {
     fn drop(&mut self) {
@@ -23,7 +23,7 @@ impl Drop for QuitOnDrop {
 }
 
 impl Service {
-    fn start() -> Self {
+    pub(super) fn start() -> Self {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -67,7 +67,7 @@ impl Service {
         service
     }
 
-    fn editor(
+    pub(super) fn editor(
         &self,
         client: ipc::Client,
         events: async_channel::Receiver<ipc::Event>,
@@ -79,7 +79,7 @@ impl Service {
         editor
     }
 
-    fn client(&self) -> (ipc::Client, async_channel::Receiver<ipc::Event>) {
+    pub(super) fn client(&self) -> (ipc::Client, async_channel::Receiver<ipc::Event>) {
         ipc::Client::start_for_test(
             self.socket.clone(),
             self.directory.join("state"),
@@ -87,7 +87,7 @@ impl Service {
         )
     }
 
-    fn call(&self, method: &str, params: Value) -> Value {
+    pub(super) fn call(&self, method: &str, params: Value) -> Value {
         ipc::request(&self.socket, method, params).unwrap()
     }
 }
@@ -108,14 +108,14 @@ impl Drop for Service {
     }
 }
 
-fn draw(cx: &mut VisualTestContext, _: &Entity<Editor>) {
+pub(super) fn draw(cx: &mut VisualTestContext, _: &Entity<Editor>) {
     cx.update(|window, cx| {
         window.refresh();
         window.draw(cx).clear(cx);
     });
 }
 
-fn wait_for(
+pub(super) fn wait_for(
     cx: &mut VisualTestContext,
     editor: &Entity<Editor>,
     description: &str,

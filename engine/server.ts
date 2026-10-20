@@ -9,7 +9,9 @@ import { sharedLibraryStore, type LibraryStore } from "./library";
 import { sharedLocaleStore, type LocaleStore } from "./locale";
 import { sharedPreferencesStore, type PreferencesStore } from "./preferences";
 import { claimDocument } from "./ownership";
-import { EngineError, defaultDocumentPath, defaultSocketPath, parseRequest, type Request, type Response } from "./protocol";
+import { BrowserHostBroker, type BrowserHostRequest } from "./browser-host";
+import { resolveEmbed } from "./embeds";
+import { EngineError, defaultDocumentPath, defaultSocketPath, parseParams, parseRequest, type Request, type Response } from "./protocol";
 
 const MAX_REQUEST_BYTES = 64 * 1024 * 1024;
 const MAX_QUEUED_REQUESTS = 64;
@@ -49,11 +51,13 @@ export async function startServer(options: { socket?: string; file?: string; aut
     const subscribers = new Map<Socket, StateSubscription | null>();
     const clients = new Set<Socket>();
     const assetRequests = new Set<AbortController>();
+    const browser = new BrowserHostBroker();
+    let browserHost: { owner: string; token: string; socket: Socket; detach: () => void } | undefined;
     let queue: Promise<void> = Promise.resolve();
     let queued = 0;
     let closing = false;
     let autosaveFailed = false;
-    const send = (socket: Socket, response: Response | { event: "state"; state: unknown } | ReturnType<StateSubscription["encode"]>) => {
+    const send = (socket: Socket, response: Response | { event: "state"; state: unknown } | ReturnType<StateSubscription["encode"]> | BrowserHostRequest & {hostToken:string}) => {
       if (socket.destroyed) return;
       if (socket.writableLength > MAX_REQUEST_BYTES) { socket.destroy(); return; }
       socket.write(`${JSON.stringify(response)}\n`);
@@ -72,6 +76,7 @@ export async function startServer(options: { socket?: string; file?: string; aut
       let pending = Buffer.alloc(0);
       socket.on("error", () => socket.destroy());
       socket.on("close", () => {
+        if (browserHost?.socket === socket) { browserHost.detach(); browserHost = undefined; }
         assetRequest.abort(new Error("Asset client disconnected"));
         assetRequests.delete(assetRequest);
         clients.delete(socket); subscribers.delete(socket);
@@ -123,6 +128,12 @@ export async function startServer(options: { socket?: string; file?: string; aut
               if (request.method === "subscribe") {
                 result = await store.snapshot(undefined, false);
                 subscribers.set(socket, request.params?.incremental === true ? new StateSubscription(result as DocumentSnapshot) : null);
+                if (parseParams("subscribe", request.params).browserHost && browserHost?.socket !== socket) {
+                  browserHost?.detach();
+                  const token = randomUUID();
+                  const detach = browser.attach(clientId, request => send(socket, {...request,hostToken:token}));
+                  browserHost = {owner:clientId,token,socket,detach};
+                }
               }
               send(socket, { id: request.id, result });
               if (store.revision !== revision) await broadcast();
@@ -137,7 +148,32 @@ export async function startServer(options: { socket?: string; file?: string; aut
               send(socket, { id: request.id, error: { code: error instanceof EngineError ? error.code : "INTERNAL_ERROR", message: error instanceof Error ? error.message : String(error) } });
             } finally { queued--; }
           }); };
-          if (["asset_search", "asset_list", "asset_import", "asset_cancel"].includes(parsed.method)) {
+          if (parsed.method === "embed_browser" || parsed.method === "ui.browser_result") {
+            // Validate against the ordered scene, then wait for browser IO outside
+            // the document queue so the native host can acknowledge the request.
+            queue = queue.then(() => {
+              try {
+                if (parsed.method === "ui.browser_result") {
+                  const reply = parseParams("ui.browser_result", parsed.params);
+                  if (!browserHost || reply.hostToken !== browserHost.token) throw new EngineError("BROWSER_HOST_MISMATCH", "This browser reply belongs to another host.");
+                  const {hostToken: _hostToken, expectedRevision: _expectedRevision, ...completion} = reply;
+                  browser.complete(browserHost.owner,completion);
+                  send(socket,{id:parsed.id,result:{completed:true}}); queued--;
+                  return;
+                }
+                const request = parseParams("embed_browser",parsed.params);
+                if (request.expectedRevision !== undefined && request.expectedRevision !== store.revision) throw new EngineError("REVISION_CONFLICT",`Expected revision ${request.expectedRevision}, current revision is ${store.revision}`);
+                const element = store.document.elements.find(element=>element.id===request.id && !element.isDeleted);
+                if (!element || element.locked || resolveEmbed(element,store.ui.theme).status !== "ready") throw new EngineError("EMBED_UNAVAILABLE","The embedded content is unavailable or locked.");
+                if (store.ui.activeEmbedId !== request.id) throw new EngineError("EMBED_NOT_ACTIVE","Activate this embed with set_active_embed before sending browser input.");
+                const {expectedRevision: _expectedRevision, ...browserRequest} = request;
+                void browser.request(browserRequest,assetRequest.signal).then(result=>send(socket,{id:parsed.id,result})).catch(error=>send(socket,{id:parsed.id,error:{code:error instanceof EngineError?error.code:"BROWSER_FAILED",message:error instanceof Error?error.message:String(error)}})).finally(()=>{queued--;});
+              } catch (error) {
+                queued--;
+                send(socket,{id:parsed.id,error:{code:error instanceof EngineError?error.code:"BROWSER_FAILED",message:error instanceof Error?error.message:String(error)}});
+              }
+            });
+          } else if (["asset_search", "asset_list", "asset_import", "asset_cancel"].includes(parsed.method)) {
             void prepareAssetCommand(parsed.method, parsed.params, assetRequest.signal).then(prepared => {
               if (closing || socket.destroyed) { queued--; return; }
               if (prepared && "result" in prepared) { send(socket, { id: parsed.id, result: prepared.result }); queued--; return; }
@@ -180,6 +216,7 @@ export async function startServer(options: { socket?: string; file?: string; aut
     await chmod(path, 0o600);
     const close = async () => {
       if (closing) return; closing = true;
+      browser.close();
       try {
         for (const closeCatalog of catalogClosers) closeCatalog();
         for (const request of assetRequests) request.abort(new Error("Document engine is closing"));

@@ -8,6 +8,7 @@ import type { NonDeletedSceneElementsMap, ExcalidrawElement, NonDeletedExcalidra
 import type { SvgCanvas } from "@napi-rs/canvas";
 import { isRightAngleRads } from "@excalidraw/math";
 import { drawFrameLabel, layoutFrameLabel } from "./frame-labels";
+import { resolveEmbed } from "./embeds";
 import {
   createVectorCanvas, renderEnvironment, getDefaultAppState, getBoundTextElement,
   getContainerElement, computeBoundTextPosition, getTextElementAngle, isBoundToContainer,
@@ -94,6 +95,7 @@ export async function renderLayers(
     if (options.onlyId && element.id !== options.onlyId) continue;
     if (isTextElement(element) && element.containerId && map.has(element.containerId)) continue;
     const text = getBoundTextElement(element, map);
+    const liveEmbed = (element.type === "embeddable" || element.type === "iframe") && resolveEmbed(element, theme).status === "ready";
     const frame = element.frameId ? map.get(element.frameId) : undefined;
     const fileVersion = element.type === "image" && element.fileId ? imageSignatures.get(element.fileId) : undefined;
     const groupContext = element.frameId ? element.groupIds.map((group) => groupMembers.get(group)) : undefined;
@@ -143,7 +145,7 @@ export async function renderLayers(
       },
       renderConfig: {
         canvasBackgroundColor: state.viewBackgroundColor, scale, renderEnvironment: environment,
-        imageCache, renderGrid: false, isExporting: true, embedsValidationStatus: new Map(),
+        imageCache, renderGrid: false, isExporting: !liveEmbed, embedsValidationStatus: new Map(liveEmbed ? [[element.id, true]] : []),
         ...erasureConfig, theme,
       },
     });

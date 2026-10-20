@@ -12,6 +12,20 @@ import { sideUiSchema } from "./viewport";
 const object = z.record(z.string(), z.unknown());
 const number = z.number().finite();
 export const fontFamilySchema = z.enum(FONT_FAMILY);
+const browserModifiers = { shift: z.boolean().optional(), ctrl: z.boolean().optional(), alt: z.boolean().optional(), meta: z.boolean().optional() };
+export const browserInputSchemas = {
+  pointer: z.object({ phase: z.enum(["down", "move", "up"]), x: number, y: number,
+    button: z.union([z.enum(["left", "middle", "right"]), z.literal(1), z.literal(2), z.literal(3)]).optional(),
+    clickCount: z.union([z.literal(1), z.literal(2), z.literal(3)]).optional(), ...browserModifiers }).strict(),
+  key: z.object({ phase: z.enum(["down", "up"]), key: z.string().min(1), text: z.string().optional(), ...browserModifiers }).strict()
+    .refine(input => !(input.key === "Unidentified" && input.text !== undefined && (input.ctrl || input.alt || input.meta)),
+      "A text commit cannot have ctrl, alt or meta modifiers"),
+  scroll: z.object({ x: number, y: number, deltaX: number.optional(), deltaY: number.optional(), ...browserModifiers }).strict(),
+  inspect: z.object({}).strict(),
+  screenshot: z.object({}).strict(),
+} as const;
+const browserInput = z.union([browserInputSchemas.pointer, browserInputSchemas.key, browserInputSchemas.scroll,
+  browserInputSchemas.inspect, browserInputSchemas.screenshot]);
 const ids = z.array(z.string().min(1)).max(100_000);
 const revision = { expectedRevision: z.number().int().nonnegative().optional() };
 const command = <T extends z.ZodRawShape>(shape: T) => z.object({ ...shape, ...revision });
@@ -30,6 +44,9 @@ export const commandSchemas = {
   cancel_element_link: empty,
   run_action: command({ name: z.string(), data: z.unknown().optional(), expectedSelection: ids.optional() }),
   get_tools: empty,
+  get_embeds: empty,
+  set_active_embed: command({ id: z.string().min(1).nullable(), activationToken: z.string().min(1).optional() }),
+  embed_browser: command({ id: z.string().min(1), operation: z.enum(["pointer", "key", "scroll", "inspect", "screenshot"]), input: browserInput.optional() }),
   get_locales: empty,
   set_language: command({ code: z.string().min(1).max(64) }),
   inspect_file: command({ path: z.string().min(1) }),
@@ -51,7 +68,7 @@ export const commandSchemas = {
   get_state: command({ sinceRevision: z.number().int().optional() }),
   get_scene: command({ ids: ids.optional(), includeDeleted: z.boolean().optional(), type: z.string().optional() }),
   get_selection: empty,
-  subscribe: command({ incremental: z.boolean().optional() }),
+  subscribe: command({ incremental: z.boolean().optional(), browserHost: z.boolean().optional() }),
   create_elements: command({ elements: z.array(object).min(1).max(10_000) }),
   update_elements: command({ updates: z.array(z.object({ id: z.string(), fields: object })).min(1).max(10_000) }),
   delete_elements: selection,
@@ -90,7 +107,7 @@ export const commandSchemas = {
   set_tool: command({ tool: z.enum(tools), locked: z.boolean().optional() }),
   set_tool_lock: command({ locked: z.boolean() }),
   set_style: command({ style: object, ids: ids.optional() }),
-  set_viewport: command({ width: number.positive().optional(), height: number.positive().optional(), zoom: number.min(0.05).max(30).optional(), scrollX: number.optional(), scrollY: number.optional(), theme: z.enum(["light", "dark"]).optional(), gridSize: number.positive().nullable().optional(), sideUi: sideUiSchema.optional() }),
+  set_viewport: command({ width: number.positive().optional(), height: number.positive().optional(), scale: number.positive().max(16).optional(), zoom: number.min(0.05).max(30).optional(), scrollX: number.optional(), scrollY: number.optional(), theme: z.enum(["light", "dark"]).optional(), gridSize: number.positive().nullable().optional(), sideUi: sideUiSchema.optional() }),
   import_file: command({ path: z.string().min(1) }),
   save: command({ path: z.string().min(1).optional(), force: z.boolean().optional() }),
   discard_changes: empty,
@@ -101,7 +118,8 @@ export const commandSchemas = {
   library_insert: command({ id: z.string().min(1).optional(), ids: ids.min(1).optional(), x: number.default(0), y: number.default(0) }).refine(value => Number(!!value.id) + Number(!!value.ids?.length) === 1, "Provide exactly one of id or ids"),
   library_import: command({ path: z.string() }),
   library_export: command({ path: z.string() }),
-  "ui.pointer": command({ phase: z.enum(["down", "move", "up"]), x: number, y: number, button: z.number().int().optional(), pressure: number.min(0).max(1).optional(), shift: z.boolean().optional(), alt: z.boolean().optional(), ctrl: z.boolean().optional(), clickCount: z.number().int().optional() }),
+  "ui.pointer": command({ phase: z.enum(["down", "move", "up"]), x: number, y: number, button: z.number().int().optional(), pressure: number.min(0).max(1).optional(), shift: z.boolean().optional(), alt: z.boolean().optional(), ctrl: z.boolean().optional(), clickCount: z.number().int().optional(), timeStamp: number.nonnegative().optional() }),
+  "ui.browser_result": command({ requestId: z.string().min(1), hostToken: z.string().min(1), result: z.unknown().optional(), error: z.object({ code: z.string(), message: z.string() }).optional() }),
   "ui.key": command({ phase: z.enum(["down", "up"]).default("down"), key: z.string(), text: z.string().optional(), ctrl: z.boolean().optional(), shift: z.boolean().optional(), alt: z.boolean().optional() }),
   "ui.scroll": command({ deltaX: number.default(0), deltaY: number.default(0), zoom: number.min(0.05).max(30).optional() }),
   "ui.animate": empty,
@@ -137,6 +155,9 @@ const descriptions: Record<string, string> = {
   asset_cancel: "Cancel an active asset_search by its caller-supplied jobId. Send this from another CLI/MCP request to the same drawing engine while the search is pending. Returns cancelled:false when no matching search is running. Cancellation does not change the drawing or remove saved assets.",
   get_locales: "Read upstream languages and the active translation catalog. Language preferences are separate from drawings.",
   set_language: "Change the app language using an upstream language code. This does not change document content or history.",
+  get_embeds: "Read ready embedded browser content, its current canvas layout, active id and any delayed activation token. Browser state is transient and is not saved or added to drawing history.",
+  set_active_embed: "Activate ready, approved, unlocked embedded content by id, or pass null to return keyboard input to the canvas. Omit activationToken for explicit immediate activation. Native hosts acknowledge a pending quick click with its token after readyAt; stale tokens are ignored. This does not change saved content or drawing history.",
+  embed_browser: "Send pointer, key or scroll input to the active embedded page, or inspect it or capture a screenshot. Requires an attached native browser host and the active embed id. Returns the actual browser operation result; does not add drawing history.",
   get_state: "Read the complete document, UI state, rendered layers, revision, and save status. Pass sinceRevision to avoid unchanged snapshots.",
   get_scene: "Read Excalidraw elements, files, and app state. Optional element ids or type filter.",
   create_elements: "Create upstream Excalidraw element skeletons. Supports labels and bound arrow endpoints. The entire call is one undo step.",

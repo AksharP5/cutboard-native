@@ -58,6 +58,7 @@ struct Retained {
 struct Viewport {
     width: f64,
     height: f64,
+    scale: f64,
     #[serde(rename = "sideUi")]
     side_ui: Vec<SideUi>,
 }
@@ -65,6 +66,7 @@ struct Viewport {
 #[derive(Default)]
 struct State {
     canvas: Bounds<Pixels>,
+    scale: Option<f64>,
     panels: Vec<Panel>,
     retained: BTreeMap<UiName, Retained>,
     sent: Option<Viewport>,
@@ -85,6 +87,10 @@ impl Measurements {
 
     pub fn set_canvas(&self, bounds: Bounds<Pixels>) {
         self.0.borrow_mut().canvas = bounds;
+    }
+
+    pub fn set_scale(&self, scale: f64) {
+        self.0.borrow_mut().scale = Some(scale);
     }
 
     pub fn observe(&self, name: UiName, panel: Div) -> Div {
@@ -169,6 +175,7 @@ impl Measurements {
         let viewport = Viewport {
             width,
             height,
+            scale: state.scale.unwrap_or(1.),
             side_ui,
         };
         if state.sent.as_ref() == Some(&viewport) {

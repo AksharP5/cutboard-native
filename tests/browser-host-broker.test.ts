@@ -1,0 +1,157 @@
+import { expect, test } from "bun:test";
+import { randomUUID } from "node:crypto";
+import { BrowserHostBroker, type BrowserHostRequest } from "../engine/browser-host";
+
+function fixture(timeoutMs = 1000) {
+  const broker = new BrowserHostBroker({ timeoutMs });
+  const sent: BrowserHostRequest[] = [];
+  const detach = broker.attach("native", request => { sent.push(request); });
+  return { broker, sent, detach };
+}
+const inspect = { id: "embed", operation: "inspect" };
+
+test("one native host receives validated fixed operations and returns its actual result", async () => {
+  const { broker, sent } = fixture();
+  try {
+    expect(() => broker.attach("other", () => {})).toThrow("already attached");
+    const pending = broker.request({ id: "embed", operation: "pointer", input: { phase: "down", x: 1.5, y: -2, button: "left", ctrl: true } });
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({ event: "browser-request", method: "pointer", params: { id: "embed", phase: "down", x: 1.5, y: -2, button: "left", ctrl: true } });
+    expect(() => broker.complete("other", { requestId: sent[0]!.requestId, result: "forged" })).toThrow("Only the attached");
+    const result = { handled: true, browser: { count: 3 } };
+    broker.complete("native", { requestId: sent[0]!.requestId, result });
+    expect(await pending).toBe(result);
+    expect(() => broker.complete("native", { requestId: sent[0]!.requestId, result: "duplicate" })).toThrow("Unknown or expired");
+  } finally { broker.close(); }
+});
+
+test("native errors propagate, while malformed and foreign replies cannot consume pending requests", async () => {
+  const { broker, sent } = fixture();
+  try {
+    const pending = broker.request(inspect);
+    const requestId = sent[0]!.requestId;
+    expect(() => broker.complete("native", { requestId: "invalid", result: null })).toThrow();
+    expect(() => broker.complete("native", { requestId: randomUUID(), result: null })).toThrow("Unknown or expired");
+    expect(() => broker.complete("native", { requestId })).toThrow("exactly one");
+    expect(() => broker.complete("native", { requestId, result: null, error: { code: "BAD", message: "bad" } })).toThrow("exactly one");
+    broker.complete("native", { requestId, error: { code: "NOT_READY", message: "The page has not committed yet" } });
+    await expect(pending).rejects.toMatchObject({ code: "NOT_READY", message: "The page has not committed yet" });
+    const next = broker.request({ id: "embed", operation: "screenshot", input: {} });
+    broker.complete("native", { requestId: sent[1]!.requestId, result: null });
+    expect(await next).toBeNull();
+  } finally { broker.close(); }
+});
+
+test("operation-specific schemas reject injection, invalid coordinates and text-commit modifiers before dispatch", async () => {
+  const { broker, sent } = fixture();
+  try {
+    for (const request of [
+      { id: "embed", operation: "evaluate", input: { script: "alert(1)" } },
+      { id: "embed", operation: "pointer", input: { phase: "down", x: NaN, y: 0 } },
+      { id: "embed", operation: "pointer", input: { phase: "down", x: 1, y: 2, button: 0 } },
+      { id: "embed", operation: "pointer", input: { phase: "up", x: 1, y: 2, clickCount: 4 } },
+      { id: "embed", operation: "pointer", input: { phase: "down", x: 1, y: 2, id: "other" } },
+      { id: "embed", operation: "key", input: { phase: "down", key: "Unidentified", text: "hello", ctrl: true } },
+      { id: "embed", operation: "key", input: { phase: "down", key: "a", script: "alert(1)" } },
+      { id: "embed", operation: "scroll", input: { x: 1, y: 2, deltaY: Infinity } },
+      { id: "embed", operation: "screenshot", input: { path: "/tmp/unrequested-output" } },
+      { id: "embed", operation: "inspect", input: null },
+      { id: "embed", operation: "inspect", input: { script: "arbitrary" } },
+    ]) await expect(broker.request(request)).rejects.toMatchObject({ code: "INVALID_PARAMS" });
+    expect(sent).toEqual([]);
+    for (const request of [
+      { id: "embed", operation: "key", input: { phase: "down", key: "Unidentified", text: "日本語" } },
+      { id: "embed", operation: "key", input: { phase: "up", key: "ArrowLeft", shift: true } },
+      { id: "embed", operation: "scroll", input: { x: -1.25, y: 2.5, deltaX: 4, deltaY: -80, meta: false } },
+    ]) {
+      const pending = broker.request(request);
+      const sentRequest = sent.at(-1)!;
+      expect(sentRequest).toMatchObject({ method: request.operation, params: { id: request.id, ...request.input } });
+      broker.complete("native", { requestId: sentRequest.requestId, result: { handled: true } });
+      await expect(pending).resolves.toEqual({ handled: true });
+    }
+  } finally { broker.close(); }
+});
+
+test("disconnect rejects dispatched work without replay and stale detach cannot remove a replacement host", async () => {
+  const { broker, sent, detach } = fixture();
+  const pending = broker.request(inspect);
+  detach();
+  await expect(pending).rejects.toMatchObject({ code: "BROWSER_DISCONNECTED" });
+  await expect(broker.request(inspect)).rejects.toMatchObject({ code: "BROWSER_UNAVAILABLE" });
+  const replacement: BrowserHostRequest[] = [];
+  broker.attach("native", request => { replacement.push(request); });
+  detach();
+  expect(replacement).toEqual([]);
+  expect(sent).toHaveLength(1);
+  const next = broker.request(inspect);
+  broker.complete("native", { requestId: replacement[0]!.requestId, result: { mountedIds: ["embed"] } });
+  await expect(next).resolves.toEqual({ mountedIds: ["embed"] });
+  const closing = broker.request(inspect);
+  broker.close();
+  await expect(closing).rejects.toMatchObject({ code: "BROWSER_DISCONNECTED" });
+  expect(() => broker.attach("another", () => {})).toThrow("closed");
+  await expect(broker.request(inspect)).rejects.toMatchObject({ code: "BROWSER_UNAVAILABLE" });
+});
+
+test("cancellation removes only related pending requests and never replays a dispatched mutation", async () => {
+  const { broker, sent } = fixture();
+  try {
+    const alreadyAborted = AbortSignal.abort();
+    await expect(broker.request(inspect, alreadyAborted)).rejects.toMatchObject({ code: "CANCELLED" });
+    expect(sent).toEqual([]);
+    const controller = new AbortController();
+    const first = broker.request({ id: "embed", operation: "key", input: { phase: "down", key: "a" } }, controller.signal).catch(error => error);
+    const second = broker.request(inspect, controller.signal).catch(error => error);
+    const unrelated = broker.request(inspect);
+    controller.abort();
+    for (const result of await Promise.all([first, second])) expect(result).toMatchObject({ code: "CANCELLED", message: expect.stringContaining("outcome is unknown") });
+    expect(sent).toHaveLength(3);
+    expect(() => broker.complete("native", { requestId: sent[0]!.requestId, result: {} })).toThrow("Unknown or expired");
+    broker.complete("native", { requestId: sent[2]!.requestId, result: "unrelated" });
+    expect(await unrelated).toBe("unrelated");
+  } finally { broker.close(); }
+});
+
+test("32 pending requests impose backpressure and completing one releases exactly one slot", async () => {
+  const { broker, sent } = fixture();
+  const pending = Array.from({ length: 32 }, () => broker.request(inspect).catch(error => error));
+  await expect(broker.request(inspect)).rejects.toMatchObject({ code: "BUSY" });
+  expect(sent).toHaveLength(32);
+  broker.complete("native", { requestId: sent[0]!.requestId, result: "first" });
+  const extra = broker.request(inspect).catch(error => error);
+  expect(sent).toHaveLength(33);
+  await expect(broker.request(inspect)).rejects.toMatchObject({ code: "BUSY" });
+  broker.close();
+  const results = await Promise.all([...pending, extra]);
+  expect(results[0]).toBe("first");
+  expect(results.slice(1).every(result => result instanceof Error && "code" in result && result.code === "BROWSER_DISCONNECTED")).toBe(true);
+});
+
+test("timeout reports unknown outcome, rejects late replies and leaves the host available without retry", async () => {
+  const { broker, sent } = fixture(20);
+  try {
+    const pending = broker.request({ id: "embed", operation: "key", input: { phase: "down", key: "a" } });
+    await expect(pending).rejects.toMatchObject({ code: "BROWSER_TIMEOUT", message: expect.stringContaining("outcome is unknown") });
+    expect(sent).toHaveLength(1);
+    expect(() => broker.complete("native", { requestId: sent[0]!.requestId, result: {} })).toThrow("Unknown or expired");
+    const next = broker.request(inspect);
+    broker.complete("native", { requestId: sent[1]!.requestId, result: "new request" });
+    expect(await next).toBe("new request");
+    expect(sent).toHaveLength(2);
+  } finally { broker.close(); }
+});
+
+test("transport failure disconnects the host and rejects all pending work without retry", async () => {
+  const broker = new BrowserHostBroker();
+  let sends = 0;
+  broker.attach("native", () => { if (++sends === 2) throw new Error("socket closed"); });
+  const first = broker.request(inspect).catch(error => error);
+  const second = broker.request(inspect).catch(error => error);
+  for (const result of await Promise.all([first, second])) {
+    expect(result).toMatchObject({ code: "BROWSER_DISCONNECTED", message: expect.stringContaining("socket closed") });
+  }
+  expect(sends).toBe(2);
+  await expect(broker.request(inspect)).rejects.toMatchObject({ code: "BROWSER_UNAVAILABLE" });
+  broker.close();
+});

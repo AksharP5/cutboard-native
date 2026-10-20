@@ -1,0 +1,611 @@
+#!/usr/bin/env python3
+"""Anonymous WebKit view. JSON frame headers are followed by exact Cairo BGRA bytes."""
+
+import base64
+import io
+import json
+import math
+import os
+import signal
+import sys
+import tempfile
+from dataclasses import dataclass
+from collections import deque
+
+MAX_FRAME_BYTES = 64 * 1024 * 1024
+MAX_DIMENSION = 16384
+MAX_REQUEST_BYTES = 32 * 1024 * 1024
+MAX_QUEUED_REQUESTS = 64
+
+
+def output(message, pixels=None, max_bytes=None):
+    stream = sys.stdout.buffer
+    encoded = json.dumps(message, ensure_ascii=False, allow_nan=False).encode()
+    if max_bytes is not None and len(encoded) > max_bytes:
+        raise RequestError("SCREENSHOT_TOO_LARGE", "Encoded screenshot response exceeds 64 MiB")
+    stream.write(encoded + b"\n")
+    if pixels is not None:
+        stream.write(pixels)
+    stream.flush()
+
+
+class RequestError(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
+def fields(params, allowed):
+    if not isinstance(params, dict):
+        raise RequestError("INVALID_PARAMS", "params must be an object")
+    unknown = params.keys() - allowed
+    if unknown:
+        raise RequestError("INVALID_PARAMS", "Unknown parameter: " + sorted(unknown)[0])
+
+
+def number(params, name, default=None):
+    value = params.get(name, default)
+    if isinstance(value, bool) or not isinstance(value, (float, int)) or not math.isfinite(value):
+        raise RequestError("INVALID_PARAMS", name + " must be finite")
+    return value
+
+
+def string(params, name):
+    value = params.get(name)
+    if not isinstance(value, str):
+        raise RequestError("INVALID_PARAMS", name + " must be a string")
+    return value
+
+
+def boolean(params, name, default=False):
+    value = params.get(name, default)
+    if not isinstance(value, bool):
+        raise RequestError("INVALID_PARAMS", name + " must be a boolean")
+    return value
+
+
+@dataclass(frozen=True)
+class Viewport:
+    width: float
+    height: float
+    dpr: float
+    generation: int
+
+    @classmethod
+    def parse(cls, params):
+        width, height, dpr = (number(params, name) for name in ("width", "height", "dpr"))
+        generation = params.get("generation")
+        if isinstance(generation, bool) or not isinstance(generation, int) or generation < 0:
+            raise RequestError("INVALID_PARAMS", "generation must be a nonnegative integer")
+        if not 0 < width <= MAX_DIMENSION or not 0 < height <= MAX_DIMENSION or dpr <= 0:
+            raise RequestError("INVALID_PARAMS", "Viewport dimensions and dpr must be positive; dimensions must be at most 16384")
+        pixels_x, pixels_y = math.ceil(width * dpr), math.ceil(height * dpr)
+        if max(pixels_x, pixels_y) > MAX_DIMENSION or pixels_x * pixels_y * 4 > MAX_FRAME_BYTES:
+            raise RequestError("INVALID_PARAMS", "Viewport exceeds 16384 pixels or the 64 MiB frame limit")
+        return cls(width, height, dpr, generation)
+
+
+@dataclass
+class PendingLoad:
+    request_id: str | int
+    uri: str
+    generation: int
+    committed: bool = False
+
+
+def main():
+    if not os.environ.get("DISPLAY"):
+        output({"event": "error", "error": {"code": "UNAVAILABLE", "message": "The embedded browser helper requires XWayland or X11; the GPUI window can remain on Wayland"}})
+        return 1
+    # A parentless Wayland popup becomes a managed toplevel. An X11 popup is an
+    # unmanaged internal rendering window, without changing GPUI's backend.
+    os.environ["GDK_BACKEND"] = "x11"
+    # WebKit's website storage is ephemeral. Keep plugin/cache/temp files private too.
+    with tempfile.TemporaryDirectory(prefix="cutboard-browser-") as scratch:
+        os.chmod(scratch, 0o700)
+        os.environ["XDG_CACHE_HOME"] = scratch + "/cache"
+        os.environ["TMPDIR"] = scratch
+        try:
+            import gi
+            gi.require_version("Gtk", "3.0")
+            gi.require_version("Gdk", "3.0")
+            gi.require_version("WebKit2", "4.1")
+            import cairo
+            from gi.repository import Gdk, GLib, Gtk, WebKit2
+        except (ImportError, ValueError) as error:
+            output({"event": "error", "error": {"code": "UNAVAILABLE", "message": "WebKitGTK 4.1, GTK3, PyGObject and Pycairo are required: " + str(error)}})
+            return 1
+
+        if sys.byteorder != "little":
+            output({"event": "error", "error": {"code": "UNAVAILABLE", "message": "The browser frame protocol requires little-endian Cairo BGRA"}})
+            return 1
+        initialized, _arguments = Gtk.init_check([])
+        if not initialized:
+            output({"event": "error", "error": {"code": "UNAVAILABLE", "message": "GTK cannot connect to the current Wayland or X11 display"}})
+            return 1
+
+        class Host:
+            def __init__(self):
+                self.closed = False
+                self.viewport = None
+                self.zoom = 1.0
+                self.serial = 0
+                self.committed = False
+                self.snapshot_pending = False
+                self.dirty = False
+                self.outstanding = None
+                self.sequence = 0
+                self.buttons = Gdk.ModifierType(0)
+                self.input_buffer = bytearray()
+                self.pending_load = None
+                self.requests = deque()
+                self.processing = False
+                self.pump_scheduled = False
+                self.context = WebKit2.WebContext.new_ephemeral()
+                self.view = WebKit2.WebView(web_context=self.context)
+                self.view.get_settings().set_hardware_acceleration_policy(WebKit2.HardwareAccelerationPolicy.NEVER)
+                self.view.get_settings().set_enable_write_console_messages_to_stdout(False)
+                self.view.set_background_color(Gdk.RGBA(0, 0, 0, 0))
+                self.view.set_is_muted(True)
+                # An OffscreenWindow does not set WebKit's IsInWindow activity bit,
+                # which prevents all media loads. The invisible popup supplies it.
+                self.window = Gtk.Window(type=Gtk.WindowType.POPUP)
+                self.window.set_title("Cutboard embedded content")
+                self.window.set_opacity(0)
+                self.window.set_decorated(False)
+                self.window.set_skip_taskbar_hint(True)
+                self.window.set_skip_pager_hint(True)
+                self.window.set_accept_focus(False)
+                self.window.set_focus_on_map(False)
+                self.window.input_shape_combine_region(cairo.Region())
+                self.window.connect("realize", self.realized)
+                self.window.add(self.view)
+                self.view.connect_after("draw", self.draw)
+                self.view.connect("load-changed", self.load_changed)
+                self.view.connect("load-failed", self.load_failed)
+                self.view.connect("web-process-terminated", self.process_terminated)
+                self.seat = Gdk.Display.get_default().get_default_seat()
+                self.pointer_device = self.seat.get_pointer()
+                self.keyboard_device = self.seat.get_keyboard()
+                os.set_blocking(sys.stdin.fileno(), False)
+                GLib.io_add_watch(sys.stdin.fileno(), GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, self.read)
+                GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, self.close)
+                GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, self.close)
+
+            def realized(self, widget):
+                # The invisible renderer must never intercept desktop input.
+                native = widget.get_window()
+                native.set_opacity(0)
+                native.input_shape_combine_region(cairo.Region(), 0, 0)
+
+            def error(self, code, message, request_id=None):
+                payload = {"error": {"code": code, "message": message}}
+                if request_id is not None:
+                    payload["id"] = request_id
+                else:
+                    payload["event"] = "error"
+                output(payload)
+
+            def apply_viewport(self, viewport):
+                scale = self.view.get_scale_factor()
+                zoom = viewport.dpr / scale
+                width, height = math.ceil(viewport.width * zoom), math.ceil(viewport.height * zoom)
+                # Account for GTK's integer allocation, including monitors with GDK scale 2.
+                if max(width * scale, height * scale) > MAX_DIMENSION or width * height * scale * scale * 4 > MAX_FRAME_BYTES:
+                    raise RequestError("INVALID_PARAMS", "GTK allocation exceeds the frame limit")
+                self.viewport = viewport
+                self.zoom = zoom
+                self.serial += 1
+                self.view.set_zoom_level(zoom)
+                self.view.set_size_request(width, height)
+                self.window.set_default_size(width, height)
+                self.window.resize(width, height)
+                if not self.window.get_visible():
+                    self.window.show_all()
+                self.dirty = True
+                self.view.queue_draw()
+
+            def draw(self, *_args):
+                self.dirty = True
+                self.capture()
+                return False
+
+            def capture(self):
+                if self.closed or not self.committed or not self.dirty or self.snapshot_pending or self.outstanding is not None:
+                    return
+                self.dirty = False
+                self.snapshot_pending = True
+                self.view.get_snapshot(WebKit2.SnapshotRegion.VISIBLE, WebKit2.SnapshotOptions.TRANSPARENT_BACKGROUND,
+                                       None, self.captured, (self.serial, self.viewport.generation))
+
+            def captured(self, view, result, identity):
+                self.snapshot_pending = False
+                if self.closed:
+                    return
+                try:
+                    surface = view.get_snapshot_finish(result)
+                    if identity != (self.serial, self.viewport.generation):
+                        self.capture()
+                        return
+                    if surface.get_format() != cairo.FORMAT_ARGB32:
+                        raise RequestError("FRAME_FORMAT", "WebKit returned a non-ARGB32 Cairo frame")
+                    width, height, stride = surface.get_width(), surface.get_height(), surface.get_stride()
+                    byte_length = stride * height
+                    if max(width, height) > MAX_DIMENSION or byte_length > MAX_FRAME_BYTES:
+                        raise RequestError("FRAME_TOO_LARGE", "WebKit frame exceeds the configured limit")
+                    pixels = surface.get_data()
+                    self.sequence += 1
+                    self.outstanding = self.sequence
+                    output({"event": "frame", "sequence": self.sequence, "generation": identity[1],
+                            "width": width, "height": height, "stride": stride, "byteLength": byte_length}, pixels)
+                except (GLib.Error, RequestError) as error:
+                    self.error(error.code if isinstance(error, RequestError) else "SNAPSHOT_FAILED", str(error))
+
+            def load_changed(self, _view, event):
+                pending = self.pending_load
+                matches_pending = pending is not None and self.view.get_uri() == pending.uri
+                if event == WebKit2.LoadEvent.COMMITTED:
+                    self.committed = pending is None or matches_pending
+                    if matches_pending:
+                        pending.committed = True
+                    self.dirty = True
+                    self.capture()
+                elif event == WebKit2.LoadEvent.FINISHED and matches_pending and pending.committed:
+                    self.pending_load = None
+                    output({"id": pending.request_id, "result": {"generation": pending.generation}})
+                    self.complete()
+
+            def load_failed(self, _view, _event, uri, error):
+                pending = self.pending_load
+                if pending is not None and uri == pending.uri:
+                    self.pending_load = None
+                    self.error("LOAD_FAILED", str(error), pending.request_id)
+                    self.complete()
+                elif not error.matches(WebKit2.network_error_quark(), WebKit2.NetworkError.CANCELLED):
+                    self.error("LOAD_FAILED", str(error))
+                return False
+
+            def process_terminated(self, _view, reason):
+                if not self.closed:
+                    self.committed = False
+                    self.error("WEB_PROCESS_TERMINATED", str(reason))
+
+            def modifiers(self, params):
+                flags = Gdk.ModifierType(0)
+                for key, flag in (("shift", Gdk.ModifierType.SHIFT_MASK), ("ctrl", Gdk.ModifierType.CONTROL_MASK),
+                                  ("alt", Gdk.ModifierType.MOD1_MASK), ("meta", Gdk.ModifierType.META_MASK)):
+                    if boolean(params, key):
+                        flags |= flag
+                return flags
+
+            def position(self, event, params):
+                event.window = self.view.get_window()
+                event.send_event = True
+                event.time = Gdk.CURRENT_TIME
+                event.x, event.y = number(params, "x") * self.zoom, number(params, "y") * self.zoom
+                event.x_root, event.y_root = event.x, event.y
+                event.state = self.modifiers(params) | self.buttons
+                event.set_device(self.pointer_device)
+
+            def pointer(self, params):
+                fields(params, {"phase", "x", "y", "button", "clickCount", "shift", "ctrl", "alt", "meta"})
+                phase = params.get("phase")
+                if phase not in ("down", "move", "up"):
+                    raise RequestError("INVALID_PARAMS", "pointer phase must be down, move or up")
+                button = params.get("button", "left")
+                buttons = {"left": 1, "middle": 2, "right": 3, 1: 1, 2: 2, 3: 3}
+                if isinstance(button, bool) or not isinstance(button, (str, int)) or button not in buttons:
+                    raise RequestError("INVALID_PARAMS", "button must be left, middle, right, 1, 2 or 3")
+                button = buttons[button]
+                count = params.get("clickCount", 1)
+                if isinstance(count, bool) or not isinstance(count, int) or count not in (1, 2, 3):
+                    raise RequestError("INVALID_PARAMS", "clickCount must be 1, 2 or 3")
+                kind = Gdk.EventType.MOTION_NOTIFY if phase == "move" else Gdk.EventType.BUTTON_PRESS if phase == "down" else Gdk.EventType.BUTTON_RELEASE
+                if phase == "down" and count > 1:
+                    kind = Gdk.EventType.DOUBLE_BUTTON_PRESS if count == 2 else Gdk.EventType.TRIPLE_BUTTON_PRESS
+                event = Gdk.Event.new(kind)
+                self.position(event, params)
+                if phase != "move":
+                    event.button = button
+                handled = self.view.event(event)
+                mask = {1: Gdk.ModifierType.BUTTON1_MASK, 2: Gdk.ModifierType.BUTTON2_MASK, 3: Gdk.ModifierType.BUTTON3_MASK}[button]
+                if phase == "down":
+                    self.buttons |= mask
+                elif phase == "up":
+                    self.buttons &= ~mask
+                return {"handled": bool(handled)}
+
+            def key(self, params):
+                fields(params, {"phase", "key", "text", "shift", "ctrl", "alt", "meta"})
+                phase, key = params.get("phase"), string(params, "key")
+                if phase not in ("down", "up"):
+                    raise RequestError("INVALID_PARAMS", "key phase must be down or up")
+                flags = self.modifiers(params)
+                text = params.get("text")
+                if text is not None and not isinstance(text, str):
+                    raise RequestError("INVALID_PARAMS", "text must be a string")
+                if key == "Unidentified" and text is not None:
+                    if flags & (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.MOD1_MASK | Gdk.ModifierType.META_MASK):
+                        raise RequestError("INVALID_PARAMS", "A text commit cannot have ctrl, alt or meta modifiers")
+                    if phase == "down":
+                        self.view.get_input_method_context().emit("committed", text)
+                    return {"handled": True}
+                aliases = {"Enter": "Return", "enter": "Return", "backspace": "BackSpace", "Backspace": "BackSpace",
+                           "escape": "Escape", "delete": "Delete", "tab": "Tab", "space": "space", " ": "space",
+                           "ArrowLeft": "Left", "left": "Left", "ArrowRight": "Right", "right": "Right",
+                           "ArrowUp": "Up", "up": "Up", "ArrowDown": "Down", "down": "Down", "home": "Home", "end": "End",
+                           "pageup": "Page_Up", "PageUp": "Page_Up", "pagedown": "Page_Down", "PageDown": "Page_Down",
+                           "Control": "Control_L", "control": "Control_L", "ctrl": "Control_L", "Alt": "Alt_L",
+                           "alt": "Alt_L", "Shift": "Shift_L", "shift": "Shift_L", "Meta": "Meta_L", "meta": "Meta_L"}
+                name = aliases.get(key, key)
+                keyval = Gdk.unicode_to_keyval(ord(name)) if len(name) == 1 else Gdk.keyval_from_name(name)
+                if not keyval or keyval == Gdk.KEY_VoidSymbol:
+                    raise RequestError("INVALID_PARAMS", "Unknown key: " + key)
+                character = chr(Gdk.keyval_to_unicode(keyval)) if Gdk.keyval_to_unicode(keyval) else ""
+                if text and text != character and not (name == "Return" and text == "\n"):
+                    if len(text) == 1 and len(name) == 1 and not flags & (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.MOD1_MASK | Gdk.ModifierType.META_MASK):
+                        keyval = Gdk.unicode_to_keyval(ord(text))
+                    else:
+                        raise RequestError("INVALID_PARAMS", "Use key Unidentified for a separate text commit")
+                event = Gdk.Event.new(Gdk.EventType.KEY_PRESS if phase == "down" else Gdk.EventType.KEY_RELEASE)
+                event.window = self.view.get_window()
+                event.send_event = True
+                event.time = Gdk.CURRENT_TIME
+                event.keyval, event.state, event.group = keyval, flags, 0
+                keymap = Gdk.Keymap.get_for_display(Gdk.Display.get_default()).get_entries_for_keyval(keyval)
+                event.hardware_keycode = keymap.keys[0].keycode if keymap[0] and keymap.keys else 0
+                character = chr(Gdk.keyval_to_unicode(keyval)) if Gdk.keyval_to_unicode(keyval) else ""
+                event.string, event.length = character, len(character.encode())
+                event.set_device(self.keyboard_device)
+                return {"handled": bool(self.view.event(event))}
+
+            def scroll(self, params):
+                fields(params, {"x", "y", "deltaX", "deltaY", "shift", "ctrl", "alt", "meta"})
+                delta_x, delta_y = number(params, "deltaX", 0), number(params, "deltaY", 0)
+                event = Gdk.Event.new(Gdk.EventType.SCROLL)
+                self.position(event, params)
+                event.direction = Gdk.ScrollDirection.SMOOTH
+                # GDK smooth deltas use wheel steps, whereas the public API uses CSS pixels.
+                event.delta_x, event.delta_y = delta_x / 40, delta_y / 40
+                return {"handled": bool(self.view.event(event))}
+
+            def evaluated(self, view, result, request_id):
+                if self.closed:
+                    return
+                try:
+                    value = view.evaluate_javascript_finish(result)
+                    encoded = value.to_json(0)
+                    if encoded is None and not (value.is_null() or value.is_undefined()):
+                        raise RequestError("INVALID_RESULT", "JavaScript result is not JSON serializable")
+                    output({"id": request_id, "result": json.loads(encoded) if encoded is not None else None})
+                except (GLib.Error, RequestError, ValueError) as error:
+                    self.error(error.code if isinstance(error, RequestError) else "EVALUATION_FAILED", str(error), request_id)
+                self.complete()
+
+            def input_completed(self, view, result, request):
+                if self.closed:
+                    return
+                request_id, response = request
+                try:
+                    view.evaluate_javascript_finish(result)
+                    output({"id": request_id, "result": response})
+                except GLib.Error as error:
+                    self.error("INPUT_FAILED", str(error), request_id)
+                self.complete()
+
+            def screenshot(self, request_id):
+                identity = (self.serial, self.viewport.generation)
+
+                def captured(view, result, _data):
+                    if self.closed:
+                        return
+                    try:
+                        surface = view.get_snapshot_finish(result)
+                        if identity != (self.serial, self.viewport.generation):
+                            raise RequestError("STALE_VIEW", "The browser viewport changed during the screenshot")
+                        encoded = io.BytesIO()
+                        surface.write_to_png(encoded)
+                        data = base64.b64encode(encoded.getvalue()).decode("ascii")
+                        if len(data) > MAX_FRAME_BYTES - 4096:
+                            raise RequestError("SCREENSHOT_TOO_LARGE", "Encoded screenshot exceeds 64 MiB")
+                        output({"id": request_id, "result": {"format": "png", "mimeType": "image/png", "data": data,
+                                "width": surface.get_width(), "height": surface.get_height()}}, max_bytes=MAX_FRAME_BYTES)
+                    except (GLib.Error, cairo.Error, RequestError) as error:
+                        self.error(error.code if isinstance(error, RequestError) else "SCREENSHOT_FAILED", str(error), request_id)
+                    self.complete()
+
+                def capture_after_input():
+                    if not self.closed:
+                        self.view.get_snapshot(WebKit2.SnapshotRegion.VISIBLE, WebKit2.SnapshotOptions.TRANSPARENT_BACKGROUND,
+                                               None, captured, None)
+                    return False
+
+                GLib.idle_add(capture_after_input)
+
+            def accept(self, request):
+                if isinstance(request, dict) and request.get("method") in ("frame_ack", "close"):
+                    self.request(request, queued=False)
+                    return
+                if len(self.requests) + int(self.processing) >= MAX_QUEUED_REQUESTS:
+                    request_id = request.get("id") if isinstance(request, dict) else None
+                    output({"id": request_id if isinstance(request_id, (str, int)) and not isinstance(request_id, bool) else None,
+                            "error": {"code": "BUSY", "message": "The browser already has 64 pending commands"}})
+                    return
+                self.requests.append(request)
+                if not self.pump_scheduled:
+                    self.pump()
+
+            def pump(self):
+                self.pump_scheduled = False
+                if not self.closed and not self.processing and self.requests:
+                    self.processing = True
+                    self.request(self.requests.popleft(), queued=True)
+                return False
+
+            def complete(self):
+                self.processing = False
+                if self.requests and not self.pump_scheduled:
+                    self.pump_scheduled = True
+                    GLib.idle_add(self.pump)
+
+            def request(self, request, queued):
+                request_id = request.get("id") if isinstance(request, dict) else None
+                deferred = False
+                try:
+                    if not isinstance(request, dict) or request.keys() - {"id", "method", "params"}:
+                        raise RequestError("INVALID_REQUEST", "Request must contain id, method and optional params")
+                    if isinstance(request_id, bool) or not isinstance(request_id, (str, int)):
+                        raise RequestError("INVALID_REQUEST", "id must be a string or integer")
+                    method, params = request.get("method"), request.get("params", {})
+                    if not isinstance(method, str):
+                        raise RequestError("INVALID_REQUEST", "method must be a string")
+                    if not isinstance(params, dict):
+                        raise RequestError("INVALID_PARAMS", "params must be an object")
+                    if method == "load":
+                        fields(params, {"html", "width", "height", "dpr", "generation"})
+                        markup, viewport = string(params, "html"), Viewport.parse(params)
+                        self.apply_viewport(viewport)
+                        # The fragment preserves relative URLs and the origin, while
+                        # distinguishing cancellation/finish events from older loads.
+                        uri = f"http://cutboard-native.localhost/#cutboard-load-{self.serial}"
+                        self.pending_load = PendingLoad(request_id, uri, viewport.generation)
+                        self.committed = False
+                        self.buttons = Gdk.ModifierType(0)
+                        self.view.load_html(markup, uri)
+                        deferred = True
+                        return
+                    elif method == "resize":
+                        fields(params, {"width", "height", "dpr", "generation"})
+                        self.apply_viewport(Viewport.parse(params))
+                        result = {"generation": self.viewport.generation}
+                    elif method == "evaluate":
+                        fields(params, {"script"})
+                        script = string(params, "script")
+                        if not self.committed:
+                            raise RequestError("NOT_READY", "The page has not committed yet")
+                        self.view.evaluate_javascript(script, -1, None, None, None, self.evaluated, request_id)
+                        deferred = True
+                        return
+                    elif method == "screenshot":
+                        fields(params, set())
+                        if not self.committed:
+                            raise RequestError("NOT_READY", "The page has not committed yet")
+                        self.screenshot(request_id)
+                        deferred = True
+                        return
+                    elif method == "frame_ack":
+                        fields(params, {"sequence"})
+                        sequence = params.get("sequence")
+                        if isinstance(sequence, bool) or not isinstance(sequence, int) or sequence != self.outstanding:
+                            raise RequestError("INVALID_PARAMS", "sequence does not match the outstanding frame")
+                        self.outstanding = None
+                        result = {}
+                        output({"id": request_id, "result": result})
+                        self.capture()
+                        return
+                    elif method == "focus":
+                        fields(params, {"focused"})
+                        focused = boolean(params, "focused")
+                        if not focused:
+                            self.buttons = Gdk.ModifierType(0)
+                        self.window.set_focus(self.view if focused else None)
+                        if focused:
+                            self.view.grab_focus()
+                        event = Gdk.Event.new(Gdk.EventType.FOCUS_CHANGE)
+                        event.window, event.send_event, event.in_ = self.view.get_window(), True, focused
+                        self.view.event(event)
+                        context = self.view.get_input_method_context()
+                        if focused:
+                            context.notify_focus_in()
+                        else:
+                            context.notify_focus_out()
+                        result = {}
+                    elif method in ("pointer", "key", "scroll"):
+                        if not self.committed:
+                            raise RequestError("NOT_READY", "The page has not committed yet")
+                        result = getattr(self, method)(params)
+                    elif method == "close":
+                        fields(params, set())
+                        output({"id": request_id, "result": {}})
+                        self.close()
+                        return
+                    else:
+                        raise RequestError("METHOD_NOT_FOUND", "Unknown browser method: " + method)
+                    if method in ("pointer", "key", "scroll", "focus"):
+                        # GDK events cross into the WebProcess. Wait for its editor/focus
+                        # state before dispatching a following key or native text commit.
+                        self.view.evaluate_javascript("null", -1, None, None, None, self.input_completed, (request_id, result))
+                        deferred = True
+                        return
+                    output({"id": request_id, "result": result})
+                except RequestError as error:
+                    output({"id": request_id if isinstance(request_id, (str, int)) and not isinstance(request_id, bool) else None,
+                            "error": {"code": error.code, "message": str(error)}})
+                finally:
+                    if queued and not deferred:
+                        self.complete()
+
+            def read(self, _fd, condition):
+                try:
+                    while True:
+                        try:
+                            data = os.read(sys.stdin.fileno(), 65536)
+                        except BlockingIOError:
+                            break
+                        if not data:
+                            self.close()
+                            return False
+                        self.input_buffer.extend(data)
+                        while b"\n" in self.input_buffer:
+                            line, _, remainder = self.input_buffer.partition(b"\n")
+                            self.input_buffer = bytearray(remainder)
+                            if len(line) > MAX_REQUEST_BYTES:
+                                output({"id": None, "error": {"code": "INVALID_REQUEST", "message": "Request exceeds 32 MiB"}})
+                                continue
+                            try:
+                                request = json.loads(line)
+                            except (ValueError, UnicodeError) as error:
+                                output({"id": None, "error": {"code": "INVALID_REQUEST", "message": str(error)}})
+                                continue
+                            self.accept(request)
+                            if self.closed:
+                                return False
+                        if len(self.input_buffer) > MAX_REQUEST_BYTES:
+                            self.error("INVALID_REQUEST", "Unterminated request exceeds 32 MiB")
+                            self.close()
+                            return False
+                except (BrokenPipeError, OSError) as error:
+                    print("Browser transport closed: " + str(error), file=sys.stderr)
+                    self.close()
+                    return False
+                if condition & (GLib.IO_HUP | GLib.IO_ERR):
+                    self.close()
+                    return False
+                return True
+
+            def close(self):
+                if self.closed:
+                    return False
+                self.closed = True
+                self.view.stop_loading()
+                self.view.terminate_web_process()
+                self.window.destroy()
+                Gtk.main_quit()
+                return False
+
+        host = Host()
+        output({"event": "ready", "pid": os.getpid(), "backend": Gdk.Display.get_default().get_name(), "windowingSystem": "x11",
+                "webkitVersion": ".".join(str(part) for part in (WebKit2.get_major_version(), WebKit2.get_minor_version(), WebKit2.get_micro_version())),
+                "muted": host.view.get_is_muted()})
+        Gtk.main()
+        return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except BrokenPipeError:
+        sys.exit(0)
+    except Exception as error:
+        print("Browser host failed: " + str(error), file=sys.stderr)
+        sys.exit(1)

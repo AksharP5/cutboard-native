@@ -267,6 +267,12 @@ pub enum Event {
         value: Value,
         context: Option<u64>,
     },
+    BrowserRequest {
+        request_id: String,
+        host_token: String,
+        method: String,
+        params: Value,
+    },
 }
 
 pub struct Command {
@@ -516,11 +522,44 @@ impl Client {
                     let mut stream = UnixStream::connect(&socket)?;
                     let _lease = subscription_connections.track(&stream)?;
                     stream.write_all(
-                        b"{\"id\":0,\"method\":\"subscribe\",\"params\":{\"incremental\":true}}\n",
+                        b"{\"id\":0,\"method\":\"subscribe\",\"params\":{\"incremental\":true,\"browserHost\":true}}\n",
                     )?;
                     let mut mirror = StateMirror::default();
                     for line in BufReader::new(stream).lines() {
                         let value: Value = serde_json::from_str(&line?)?;
+                        if value["event"] == "browser-request" {
+                            let request_id = value["requestId"]
+                                .as_str()
+                                .context("Browser request has no id")?
+                                .to_owned();
+                            let host_token = value["hostToken"]
+                                .as_str()
+                                .context("Browser request has no host token")?
+                                .to_owned();
+                            let method = value["method"]
+                                .as_str()
+                                .context("Browser request has no method")?
+                                .to_owned();
+                            if !matches!(
+                                method.as_str(),
+                                "pointer" | "key" | "scroll" | "inspect" | "screenshot"
+                            ) || !value["params"].is_object()
+                            {
+                                bail!("Invalid browser host request");
+                            }
+                            if events
+                                .send_blocking(Event::BrowserRequest {
+                                    request_id,
+                                    host_token,
+                                    method,
+                                    params: value["params"].clone(),
+                                })
+                                .is_err()
+                            {
+                                return Ok(());
+                            }
+                            continue;
+                        }
                         let snapshot = mirror.receive(value)?;
                         let actual = DocumentIdentity {
                             pid: u64::from(snapshot.engine_pid),

@@ -3,7 +3,9 @@ mod asset_panel;
 mod assets;
 mod chart_panel;
 mod color_picker;
+mod embeds;
 mod feedback;
+mod grid;
 mod ipc;
 mod library_panel;
 mod locale;
@@ -27,6 +29,10 @@ use serde_json::{Value, json};
 use std::{cell::Cell, path::PathBuf, rc::Rc};
 use text_input::TextInput;
 
+#[cfg(test)]
+mod embed_tests;
+#[cfg(test)]
+mod grid_tests;
 #[cfg(test)]
 mod native_tests;
 mod tools_generated;
@@ -212,6 +218,13 @@ struct Editor {
     element_link_input: Option<gpui::Entity<TextInput>>,
     drop_request: u64,
     drop_positions: std::collections::HashMap<u64, (f64, f64)>,
+    browser: Option<embeds::Browser>,
+    browser_failed: bool,
+    embed_activation_token: Option<String>,
+    browser_requests: std::collections::HashMap<u64, (String, String)>,
+    browser_wheels: std::collections::HashMap<u64, ScrollWheelEvent>,
+    pending_browser_requests: std::collections::VecDeque<(String, String, String, Value)>,
+    browser_retired: Vec<std::sync::Arc<gpui::RenderImage>>,
 }
 impl Focusable for Editor {
     fn focus_handle(&self, _: &App) -> FocusHandle {
@@ -232,11 +245,16 @@ impl Editor {
     ) -> Self {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
-        cx.spawn(async move |editor, cx| {
+        cx.spawn_in(window, async move |editor, cx| {
             while let Ok(event) = events.recv().await {
                 if editor
-                    .update(cx, |editor, cx| {
+                    .update_in(cx, |editor, window, cx| {
                         match event {
+                            ipc::Event::BrowserRequest {request_id,host_token,method,params} => {
+                                if editor.pending_browser_requests.len()>=32 {
+                                    editor.client.send("ui.browser_result",json!({"requestId":request_id,"hostToken":host_token,"error":{"code":"BUSY","message":"The native browser already has 32 requests waiting for its page"}}));
+                                } else {editor.pending_browser_requests.push_back((request_id,host_token,method,params));}
+                            },
                             ipc::Event::State(state) => {
                                 if editor.snapshot.as_ref().is_some_and(|snapshot|snapshot.engine_pid!=state.snapshot.engine_pid) {editor.pending_viewport.set(None);editor.viewport_revision=0;editor.invalidate_text_requests();editor.drawing=false;editor.latest_moves=false;editor.viewport.invalidate();}
                                 if editor.snapshot.as_ref().is_some_and(|current| {
@@ -351,6 +369,12 @@ impl Editor {
                                 value,
                                 context,
                             } => {
+                                if value["browserPointer"].is_object() {
+                                    editor.send_browser("pointer", value["browserPointer"].clone());
+                                }
+                                if value["browserKey"].is_object() {
+                                    editor.send_browser("key", value["browserKey"].clone());
+                                }
                                 editor.text_recovery_result(&method, &value, context);
                                 if method.starts_with("asset_") {
                                     editor.assets.result(&method, &value);
@@ -539,6 +563,7 @@ impl Editor {
                                 }
                             }
                         }
+                        editor.sync_browser(window, cx);
                         cx.notify();
                     })
                     .is_err()
@@ -617,6 +642,13 @@ impl Editor {
             element_link_input: None,
             drop_request: 0,
             drop_positions: Default::default(),
+            browser: None,
+            browser_failed: false,
+            embed_activation_token: None,
+            browser_requests: Default::default(),
+            browser_wheels: Default::default(),
+            pending_browser_requests: Default::default(),
+            browser_retired: Vec::new(),
         }
     }
     fn palette(&self) -> Palette {
@@ -658,6 +690,226 @@ impl Editor {
             f64::from(pos.x - o.x) / self.zoom - self.scroll.0,
             f64::from(pos.y - o.y) / self.zoom - self.scroll.1,
         )
+    }
+    fn sync_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let retired = std::mem::take(&mut self.browser_retired);
+        if !retired.is_empty() {
+            window.on_next_frame(move |window, _| {
+                for image in retired {
+                    let _ = window.drop_image(image);
+                }
+            });
+        }
+        let empty = json!([]);
+        let plans = self
+            .snapshot
+            .as_ref()
+            .map(|state| &state.ui["embeds"])
+            .unwrap_or(&empty);
+        let visible = plans
+            .as_array()
+            .is_some_and(|plans| plans.iter().any(|plan| plan["visible"] == true));
+        if self.browser.is_none() && visible && !self.browser_failed {
+            match embeds::Browser::start() {
+                Ok((browser, events)) => {
+                    self.browser = Some(browser);
+                    cx.spawn_in(window, async move |editor, cx| {
+                        while let Ok(event) = events.recv().await {
+                            if editor
+                                .update_in(cx, |editor, window, cx| {
+                                    let Some(browser) = &mut editor.browser else {
+                                        return;
+                                    };
+                                    let mut fatal=matches!(&event,embeds::Event::Error(_)|embeds::Event::Frame(_));
+                                    let result = match event {
+                                        embeds::Event::Ready => {
+                                            browser.ready = true;
+                                            Ok(())
+                                        }
+                                        embeds::Event::Frame(frame) => browser.receive_frame(frame),
+                                        embeds::Event::Result { id, result } => {
+                                            let loading=browser.receive_result(id);
+                                            fatal=loading&&result.is_err();
+                                            if let Some(event) = editor.browser_wheels.remove(&id) {
+                                                if result.as_ref().is_ok_and(|result|result.as_str().is_some_and(|id|editor.snapshot.as_ref().is_some_and(|state|state.ui["activeEmbedId"]==id))) {
+                                                    let position=event.position-editor.bounds.get().origin;
+                                                    let delta=event.delta.pixel_delta(px(20.));
+                                                    editor.send_browser("scroll",json!({"x":f64::from(position.x),"y":f64::from(position.y),"deltaX":-f64::from(delta.x),"deltaY":-f64::from(delta.y),"shift":event.modifiers.shift,"ctrl":event.modifiers.control,"alt":event.modifiers.alt,"meta":event.modifiers.platform}));
+                                                } else {editor.canvas_wheel(&event,cx);}
+                                                Ok(())
+                                            } else if let Some((request_id,host_token)) = editor.browser_requests.remove(&id) {
+                                                editor.client.send("ui.browser_result", match result {
+                                                    Ok(result) => json!({"requestId":request_id,"hostToken":host_token,"result":result}),
+                                                    Err(error) => json!({"requestId":request_id,"hostToken":host_token,"error":error}),
+                                                });
+                                                Ok(())
+                                            } else { result.map(|_|()).map_err(|error|anyhow::anyhow!("{error}")) }
+                                        }
+                                        embeds::Event::Error(error) => Err(anyhow::anyhow!(error)),
+                                    };
+                                    if let Err(error) = result {
+                                        if fatal {editor.fail_browser(&error.to_string());}
+                                        editor.error =
+                                            Some(format!("Embedded browser failed: {error:#}"));
+                                    }
+                                    editor.sync_browser(window, cx);
+                                    cx.notify();
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    })
+                    .detach();
+                }
+                Err(error) => {
+                    self.browser_failed = true;
+                    self.error = Some(format!("Embedded browser failed: {error:#}"));
+                }
+            }
+        }
+        if let Some(browser) = &mut self.browser {
+            browser.retire_images(window);
+            let active = self
+                .snapshot
+                .as_ref()
+                .and_then(|state| state.ui["activeEmbedId"].as_str());
+            let size = window.viewport_size();
+            if let Err(error) = browser.sync(
+                f64::from(size.width),
+                f64::from(size.height),
+                f64::from(window.scale_factor()),
+                plans,
+                active,
+            ) {
+                // A partial activation can already have reached the page.
+                self.fail_browser(&error.to_string());
+                self.error = Some(format!("Embedded browser failed: {error:#}"));
+            }
+        }
+        if self
+            .browser
+            .as_ref()
+            .is_some_and(|browser| browser.loaded())
+            || self.browser.is_none()
+            || self.browser_failed
+        {
+            while let Some((request_id, host_token, method, params)) =
+                self.pending_browser_requests.pop_front()
+            {
+                self.browser_request(request_id, host_token, method, params);
+            }
+        }
+        let pending = self
+            .snapshot
+            .as_ref()
+            .map(|state| &state.ui["pendingEmbedActivation"]);
+        let token = pending.and_then(|pending| pending["token"].as_str());
+        if token != self.embed_activation_token.as_deref() {
+            self.embed_activation_token = token.map(str::to_owned);
+            if let Some(pending) = pending
+                && let (Some(id), Some(token), Some(ready_at)) =
+                    (pending["id"].as_str(), token, pending["readyAt"].as_f64())
+            {
+                let (id, token) = (id.to_owned(), token.to_owned());
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs_f64()
+                    * 1000.;
+                let delay =
+                    std::time::Duration::from_millis((ready_at - now).max(0.).ceil() as u64);
+                cx.spawn(async move |editor, cx| {
+                    cx.background_executor().timer(delay).await;
+                    let _ = editor.update(cx, |editor, _| {
+                        if editor.embed_activation_token.as_deref() == Some(&token) {
+                            editor
+                                .client
+                                .send("set_active_embed", json!({"id":id,"activationToken":token}));
+                        }
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    fn send_browser(&mut self, method: &str, params: Value) {
+        if let Some(browser) = &self.browser
+            && browser.loaded()
+            && let Err(error) = browser.client.send(method, params)
+        {
+            self.error = Some(format!("Embedded browser input failed: {error:#}"));
+        }
+    }
+
+    fn browser_focused(&self, window: &Window) -> bool {
+        !self.browser_failed
+            && self.dialog.is_none()
+            && self.focus.is_focused(window)
+            && self.browser.as_ref().is_some_and(|browser| {
+                browser.loaded()
+                    && browser.active_id.as_deref().is_some_and(|id| {
+                        self.snapshot
+                            .as_ref()
+                            .is_some_and(|state| state.ui["activeEmbedId"] == id)
+                    })
+            })
+    }
+
+    fn fail_browser(&mut self, error: &str) {
+        self.browser_failed = true;
+        if let Some(mut browser) = self.browser.take() {
+            self.browser_retired.append(&mut browser.retired);
+            if let Some(image) = browser.image.take() {
+                self.browser_retired.push(image);
+            }
+        }
+        self.client.send("set_active_embed", json!({"id":null}));
+        self.browser_wheels.clear();
+        for (_, (request_id, host_token)) in self.browser_requests.drain() {
+            self.client.send("ui.browser_result",json!({"requestId":request_id,"hostToken":host_token,"error":{"code":"BROWSER_DISCONNECTED","message":format!("The browser disconnected. The operation outcome is unknown; inspect before retrying. {error}")}}));
+        }
+    }
+
+    fn browser_request(
+        &mut self,
+        request_id: String,
+        host_token: String,
+        method: String,
+        mut params: Value,
+    ) {
+        let outcome = (|| -> anyhow::Result<u64> {
+            let browser = self
+                .browser
+                .as_ref()
+                .filter(|browser| browser.loaded())
+                .ok_or_else(|| anyhow::anyhow!("The browser is still loading"))?;
+            let target = params["id"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("Browser input has no target"))?;
+            if browser.active_id.as_deref() != Some(target)
+                || !self
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|state| state.ui["activeEmbedId"] == target)
+            {
+                anyhow::bail!("The active embed changed before browser input was dispatched");
+            }
+            params
+                .as_object_mut()
+                .ok_or_else(|| anyhow::anyhow!("Invalid browser input"))?
+                .remove("id");
+            if method == "inspect" {
+                return browser.client.send("evaluate",json!({"script":"({viewport:{width:innerWidth,height:innerHeight,dpr:devicePixelRatio},frames:[...document.querySelectorAll('.embed')].map(container=>{const iframe=container.querySelector('iframe');const rect=iframe.getBoundingClientRect();return {id:container.dataset.id,visible:container.style.display!=='none',url:iframe.getAttribute('src'),title:iframe.title,bounds:{x:rect.x,y:rect.y,width:rect.width,height:rect.height}}})})"}));
+            }
+            browser.client.send(&method, params)
+        })();
+        match outcome {
+            Ok(id) => {self.browser_requests.insert(id,(request_id,host_token));},
+            Err(error) => self.client.send("ui.browser_result",json!({"requestId":request_id,"hostToken":host_token,"error":{"code":"BROWSER_NOT_READY","message":format!("{error:#}")}})),
+        }
     }
     fn scene_center(&self) -> (f64, f64) {
         self.world(self.bounds.get().center())
@@ -1038,6 +1290,7 @@ impl Editor {
                 pan.0 + f64::from(event.position.x - start.x) / self.zoom,
                 pan.1 + f64::from(event.position.y - start.y) / self.zoom,
             );
+            self.viewport();
             cx.notify();
             return;
         }
@@ -1077,6 +1330,20 @@ impl Editor {
         self.client.send_with_context("ui.pointer",json!({"phase":"up","x":x,"y":y,"shift":event.modifiers.shift,"alt":event.modifiers.alt,"ctrl":event.modifiers.control}),self.text_request);
     }
     fn wheel(&mut self, event: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(browser) = &self.browser
+            && browser.loaded()
+            && browser.active_id.is_some()
+        {
+            let position = event.position - self.bounds.get().origin;
+            match browser.client.send("evaluate",json!({"script":format!("window.cutboardEmbeds.hit({},{})",f64::from(position.x),f64::from(position.y))})) {
+                Ok(id)=>{self.browser_wheels.insert(id,event.clone());},
+                Err(error)=>self.error=Some(format!("Browser scroll failed: {error:#}")),
+            }
+            return;
+        }
+        self.canvas_wheel(event, cx);
+    }
+    fn canvas_wheel(&mut self, event: &ScrollWheelEvent, cx: &mut Context<Self>) {
         let delta = event.delta.pixel_delta(px(20.));
         if event.modifiers.control || event.modifiers.platform {
             let world = self.world(event.position);
@@ -1140,6 +1407,12 @@ impl Editor {
         );
     }
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.browser_focused(window) {
+            let stroke = &event.keystroke;
+            self.send_browser("key", json!({"phase":"down","key":stroke.key_char.as_deref().unwrap_or(&stroke.key),"shift":stroke.modifiers.shift,"ctrl":stroke.modifiers.control,"alt":stroke.modifiers.alt,"meta":stroke.modifiers.platform}));
+            cx.stop_propagation();
+            return;
+        }
         if let Some(id) = self
             .snapshot
             .as_ref()
@@ -1685,6 +1958,7 @@ impl Editor {
 }
 impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_browser(window, cx);
         self.viewport.begin_frame();
         let chart_dialog = self
             .snapshot
@@ -1803,6 +2077,22 @@ impl Render for Editor {
         };
         let glyph_layer = rotated_input.as_ref().and(self.editing_text_layer.clone());
         let text_feedback_layer = self.text_feedback_layer.clone();
+        let browser_image = self
+            .browser
+            .as_ref()
+            .and_then(|browser| browser.image.clone());
+        let browser_ack = self.browser.as_ref().and_then(|browser| {
+            let sequence = browser
+                .pending_ack
+                .load(std::sync::atomic::Ordering::Acquire);
+            (sequence > 0).then(|| {
+                (
+                    browser.client.clone(),
+                    browser.pending_ack.clone(),
+                    sequence,
+                )
+            })
+        });
         let zoom = self.zoom as f32;
         let scroll = self.scroll;
         let snap_origins = self.pinch.is_none();
@@ -1810,12 +2100,28 @@ impl Render for Editor {
         let feedback_ui = self
             .snapshot
             .as_ref()
-            .map(|s| s.ui.clone())
+            .and_then(|s| s.ui.as_object())
+            .map(|ui| {
+                Value::Object(
+                    ui.iter()
+                        .filter(|(key, _)| !matches!(key.as_str(), "embeds" | "gridLines"))
+                        .map(|(key, value)| (key.clone(), value.clone()))
+                        .collect(),
+                )
+            })
             .unwrap_or(Value::Null);
         let grid = self
             .snapshot
             .as_ref()
-            .and_then(|s| s.ui["gridSize"].as_f64());
+            .map(|state| serde_json::from_value::<Vec<grid::Line>>(state.ui["gridLines"].clone()))
+            .transpose();
+        let grid = match grid {
+            Ok(lines) => lines.unwrap_or_default(),
+            Err(error) => {
+                self.error = Some(format!("Invalid grid: {error}"));
+                Vec::new()
+            }
+        };
         let background = self
             .snapshot
             .as_ref()
@@ -1833,6 +2139,7 @@ impl Render for Editor {
             move |bounds, window, cx| {
                 store.set(bounds);
                 viewport.set_canvas(bounds);
+                viewport.set_scale(f64::from(window.scale_factor()));
                 let viewport = viewport.clone();
                 let client = client.clone();
                 window.defer(cx, move |_, _| {
@@ -1848,28 +2155,13 @@ impl Render for Editor {
                     f64::from(window.scale_factor()),
                 );
                 window.paint_quad(fill(bounds, rgb(background)));
-                if let Some(grid) = grid {
-                    let spacing = grid as f32 * zoom;
-                    if spacing >= 8. {
-                        let mut x = f32::from(bounds.left())
-                            + (canvas_scroll.0 as f32 * zoom).rem_euclid(spacing);
-                        while x < f32::from(bounds.right()) {
-                            let mut y = f32::from(bounds.top())
-                                + (canvas_scroll.1 as f32 * zoom).rem_euclid(spacing);
-                            while y < f32::from(bounds.bottom()) {
-                                window.paint_quad(fill(
-                                    Bounds::new(point(px(x), px(y)), size(px(1.), px(1.))),
-                                    rgb(p.border),
-                                ));
-                                y += spacing;
-                            }
-                            x += spacing;
-                        }
-                    }
-                }
                 let result = (|| -> anyhow::Result<()> {
+                    grid::paint(&grid, bounds, window)?;
                     for painted in &layers {
                         painted.paint(bounds, zoom, canvas_scroll, snap_origins, window)?;
+                    }
+                    if let Some(image) = &browser_image {
+                        embeds::paint(image, bounds, window)?;
                     }
                     feedback::paint(
                         &feedback_ui,
@@ -1894,6 +2186,23 @@ impl Render for Editor {
                     }
                     Ok(())
                 })();
+                let ack_result = if let Some((client, pending, sequence)) = &browser_ack
+                    && pending.load(std::sync::atomic::Ordering::Acquire) == *sequence
+                {
+                    client
+                        .send("frame_ack", json!({"sequence":sequence}))
+                        .map(|_| {
+                            let _ = pending.compare_exchange(
+                                *sequence,
+                                0,
+                                std::sync::atomic::Ordering::AcqRel,
+                                std::sync::atomic::Ordering::Acquire,
+                            );
+                        })
+                } else {
+                    Ok(())
+                };
+                let result = result.and(ack_result);
                 if let Err(error) = result {
                     let weak = weak.clone();
                     let message = format!("Drawing failed: {error:#}");
@@ -1929,7 +2238,13 @@ impl Render for Editor {
             .track_focus(&self.focus)
             .key_context("Canvas")
             .on_key_down(cx.listener(Self::key))
-            .on_key_up(cx.listener(|e, event: &gpui::KeyUpEvent, _, _| {
+            .on_key_up(cx.listener(|e, event: &gpui::KeyUpEvent, window, cx| {
+                if e.browser_focused(window) {
+                    let stroke = &event.keystroke;
+                    e.send_browser("key", json!({"phase":"up","key":stroke.key_char.as_deref().unwrap_or(&stroke.key),"shift":stroke.modifiers.shift,"ctrl":stroke.modifiers.control,"alt":stroke.modifiers.alt,"meta":stroke.modifiers.platform}));
+                    cx.stop_propagation();
+                    return;
+                }
                 if event.keystroke.key == "space" {
                     e.space = false;
                 }
@@ -1937,7 +2252,13 @@ impl Render for Editor {
                     e.release_modifiers(event.keystroke.modifiers);
                 }
             }))
-            .on_modifiers_changed(cx.listener(|e, event: &gpui::ModifiersChangedEvent, _, _| {
+            .on_modifiers_changed(cx.listener(|e, event: &gpui::ModifiersChangedEvent, window, _| {
+                if e.browser_focused(window) {
+                    for (key, released) in [("Control",!event.modifiers.control),("Alt",!event.modifiers.alt),("Shift",!event.modifiers.shift),("Meta",!event.modifiers.platform)] {
+                        if released {e.send_browser("key",json!({"phase":"up","key":key,"shift":event.modifiers.shift,"ctrl":event.modifiers.control,"alt":event.modifiers.alt,"meta":event.modifiers.platform}));}
+                    }
+                    return;
+                }
                 e.release_modifiers(event.modifiers);
             }))
             .child(

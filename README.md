@@ -1,6 +1,6 @@
 # Cutboard Native
 
-A native GPUI whiteboard that uses the actual Excalidraw TypeScript engine. The canvas and controls run in a native Wayland window. There is no browser or webview in the drawing editor.
+A native GPUI whiteboard that uses the actual Excalidraw TypeScript engine. The drawing canvas and controls run in a native Wayland window. Interactive web content is composited into the canvas beneath native controls and text editing.
 
 The GUI, CLI, and MCP connect to one local document process and share edits, selection, revisions, and undo. Drawings stay on your computer. Local drawing and agent control need no account or API key.
 
@@ -9,6 +9,8 @@ The GUI, CLI, and MCP connect to one local document process and share edits, sel
 ## Build and run
 
 Requires Bun, stable Rust, uv for reproducible font generation, and GPUI's Wayland/X11, fontconfig, and xkbcommon development libraries. Mermaid import uses an installed Chromium executable for SVG layout.
+
+Interactive embeds additionally require Python 3 with PyGObject and Cairo, GTK 3, WebKitGTK 4.1, and XWayland. The browser helper uses an unmanaged, transparent X11 window with an empty input region; the drawing window stays on Wayland. The helper starts when supported content becomes visible.
 
 ```sh
 git clone --recurse-submodules https://github.com/AksharP5/cutboard-native.git
@@ -66,7 +68,28 @@ For MCP, configure a stdio server with executable `bun` and arguments:
 ["/absolute/path/to/cutboard-native/agent/cli.ts", "--file", "/absolute/path/to/diagram.excalidraw", "mcp"]
 ```
 
-MCP tool schemas come from the running engine's command manifest. CLI and MCP capabilities cannot silently drift into separate implementations. PNG export returns an image to MCP clients.
+MCP tool schemas come from the running engine's command manifest. CLI and MCP capabilities cannot silently drift into separate implementations. PNG export and browser screenshots return images to MCP clients.
+
+## Interactive embeds
+
+Approved provider links and saved generated HTML use upstream iframe permissions, canvas geometry, rounding and video scaling. Activate content with a center click or double-click. Clicking outside returns input to the canvas. Navigation, form input and playback stay outside drawing history. Moving content offscreen retains its page.
+
+Open the drawing's native window before controlling its browser through CLI or MCP:
+
+```sh
+cutboard-native --file diagram.excalidraw get_embeds
+cutboard-native --file diagram.excalidraw set_active_embed '{"id":"embed-id"}'
+cutboard-native --file diagram.excalidraw embed_browser '{"id":"embed-id","operation":"inspect"}'
+cutboard-native --file diagram.excalidraw embed_browser '{"id":"embed-id","operation":"pointer","input":{"phase":"down","x":450,"y":350}}'
+cutboard-native --file diagram.excalidraw embed_browser '{"id":"embed-id","operation":"pointer","input":{"phase":"up","x":450,"y":350}}'
+cutboard-native --file diagram.excalidraw embed_browser '{"id":"embed-id","operation":"screenshot"}'
+```
+
+Input coordinates are canvas viewport CSS pixels. `inspect` returns viewport dimensions and embedded-page bounds. Await each input result before dependent input. Screenshots contain the live browser layer; normal SVG/PNG drawing exports retain upstream's embed placeholders. Disconnects and timeouts never replay browser input.
+
+Browser commands continue when the window is on another workspace and painting is suspended. Opening another native window for the same document transfers agent browser control to that window. Other documents keep their own browser host.
+
+This host currently keeps audio muted. Full IME composition, browser fullscreen/popups, platform clipboard integration and acceptance against external providers remain open in [the parity ledger](docs/parity.md).
 
 ## Find and reuse images
 

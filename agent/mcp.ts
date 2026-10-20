@@ -40,7 +40,7 @@ export async function serveMcp(options: ConnectionOptions) {
     try {
       const client = await connect();
       const result = await client.call(request.params.name, request.params.arguments ?? {});
-      const png = request.params.name === "export_file" ? pngExportSchema.safeParse(result) : undefined;
+      const png = request.params.name === "export_file" || request.params.name === "embed_browser" ? pngExportSchema.safeParse(result) : undefined;
       if (png?.success) {
         const metadata = { format: png.data.format, mimeType: png.data.mimeType, path: png.data.path };
         return {

@@ -1,0 +1,216 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { once } from "node:events";
+import { randomUUID } from "node:crypto";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createConnection, type Socket } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { z } from "zod";
+import { EngineClient, projectRoot } from "../agent/client";
+import { serializeDocument } from "../engine/files";
+import { createNativeCanvas, newElement, newIframeElement } from "../engine/upstream";
+
+const browserRequest = z.object({ event: z.literal("browser-request"), requestId: z.uuid(), hostToken: z.uuid(),
+  method: z.enum(["pointer", "key", "scroll", "inspect", "screenshot"]), params: z.record(z.string(), z.unknown()) });
+const stateSchema = z.object({ revision: z.number(), document: z.unknown(), dirty: z.boolean(), canUndo: z.boolean(), canRedo: z.boolean() });
+
+function bounded<T>(promise: Promise<T>): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("The reverse browser host did not receive a response")), 5000);
+    void promise.then(resolve, reject).finally(() => clearTimeout(timer));
+  });
+}
+
+async function reverseHost(path: string) {
+  const socket = createConnection(path);
+  const lines = createInterface({ input: socket })[Symbol.asyncIterator]();
+  async function next() {
+    const line = await bounded(lines.next());
+    if (line.done) throw new Error("The reverse browser subscription closed");
+    return JSON.parse(line.value) as unknown;
+  }
+  await once(socket, "connect");
+  socket.write(`${JSON.stringify({ id: "host", method: "subscribe", params: { browserHost: true, incremental: true } })}\n`);
+  z.object({ id: z.literal("host"), result: z.object({ revision: z.number() }) }).parse(await next());
+  return {
+    socket,
+    async request() {
+      while (true) {
+        const message = await next();
+        const request = browserRequest.safeParse(message);
+        if (request.success) return request.data;
+        if (message && typeof message === "object" && "error" in message) throw new Error(JSON.stringify(message));
+      }
+    },
+  };
+}
+
+describe("agent requests to an attached native browser host", () => {
+  let directory: string, socket: string, file: string;
+  let daemon: ReturnType<typeof Bun.spawn> | undefined;
+  let engine: EngineClient, completion: EngineClient, mcp: Client;
+  let host: Awaited<ReturnType<typeof reverseHost>>;
+  const hostSockets: Socket[] = [];
+  let environment: Record<string, string>;
+  const image = createNativeCanvas(1, 1).toBuffer("image/png").toString("base64");
+  const screenshot = { format: "png", mimeType: "image/png", data: image, width: 1, height: 1 };
+
+  async function cli(params: Record<string, unknown>) {
+    const child = Bun.spawn([process.execPath, join(projectRoot, "agent/cli.ts"), "--socket", socket, "--file", file,
+      "--no-start", "--json", "call", "embed_browser", JSON.stringify(params)], {
+      cwd: directory, env: environment, stdin: "ignore", stdout: "pipe", stderr: "pipe",
+    });
+    const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+    return { stdout, stderr, code };
+  }
+  const state = async () => stateSchema.parse(await engine.call("get_state"));
+  async function respond(request: z.infer<typeof browserRequest>, result: unknown) {
+    return completion.call("ui.browser_result", { requestId: request.requestId, hostToken: request.hostToken, result });
+  }
+
+  beforeAll(async () => {
+    directory = await mkdtemp(join(tmpdir(), "cutboard-browser-agent-"));
+    socket = join(directory, "engine.sock"); file = join(directory, "drawing.excalidraw");
+    environment = { ...Object.fromEntries(Object.entries(Bun.env).filter((entry): entry is [string, string] => typeof entry[1] === "string")),
+      XDG_DATA_HOME: join(directory, "data"), XDG_STATE_HOME: join(directory, "state"), XDG_RUNTIME_DIR: join(directory, "run") };
+    const generated = (id: string, status: "done" | "pending") => ({ ...newIframeElement({ type: "iframe", x: 10, y: 10, width: 200, height: 120,
+      customData: { generationData: status === "done" ? { status, html: "<button>Local fixture</button><input>" } : { status } } }), id });
+    await writeFile(file, serializeDocument([generated("ready", "done"), generated("other", "done"), generated("pending", "pending"),
+      { ...newElement({ type: "rectangle", x: 300, y: 10, width: 100, height: 80 }), id: "shape" }], {}, {}));
+    const child = Bun.spawn([process.execPath, join(projectRoot, "engine/server.ts"), "--socket", socket, "--file", file, "--no-autosave"],
+      { cwd: projectRoot, env: environment, stdin: "ignore", stdout: "ignore", stderr: "pipe" });
+    daemon = child;
+    for (let attempt = 0; attempt < 200; attempt++) {
+      const connected = await EngineClient.connect({ socket, file, start: false }).catch(() => undefined);
+      if (connected) { engine = connected; break; }
+      if (child.exitCode !== null) throw new Error(await new Response(child.stderr).text());
+      await Bun.sleep(25);
+    }
+    if (!engine) throw new Error("The test document engine did not start");
+    completion = await EngineClient.connect({ socket, file, start: false });
+    host = await reverseHost(socket); hostSockets.push(host.socket);
+    mcp = new Client({ name: "cutboard-browser-agent-test", version: "1.0.0" });
+    await mcp.connect(new StdioClientTransport({ command: process.execPath,
+      args: [join(projectRoot, "agent/cli.ts"), "--socket", socket, "--file", file, "--no-start", "mcp"],
+      cwd: directory, env: environment, stderr: "pipe" }));
+  }, 15_000);
+
+  afterAll(async () => {
+    await mcp?.close();
+    for (const socket of hostSockets) socket.destroy();
+    engine?.close(); completion?.close();
+    if (daemon && daemon.exitCode === null) {
+      daemon.kill("SIGTERM");
+      const kill = setTimeout(() => daemon?.kill("SIGKILL"), 1500);
+      await daemon.exited; clearTimeout(kill);
+    }
+    if (directory) await rm(directory, { recursive: true, force: true });
+  });
+
+  test("CLI and MCP discover typed browser inputs and return real reverse-host results without drawing edits", async () => {
+    await engine.call("set_active_embed", { id: "ready" });
+    const before = await state(), hash = Bun.hash(JSON.stringify(before.document));
+    const tools = await mcp.listTools();
+    const tool = tools.tools.find(tool => tool.name === "embed_browser");
+    expect(tool).toBeDefined();
+    const input = JSON.stringify(tool!.inputSchema.properties?.input);
+    for (const field of ["phase", "clickCount", "deltaX", "deltaY", "key", "text", "ctrl", "meta"]) expect(input).toContain(`"${field}"`);
+    expect(input).toContain('"additionalProperties":false');
+
+    const cliPending = cli({ id: "ready", operation: "pointer", input: { phase: "down", x: 30.5, y: 40, button: "left" } });
+    const down = await host.request();
+    expect(down).toMatchObject({ method: "pointer", params: { id: "ready", phase: "down", x: 30.5, y: 40, button: "left" } });
+    await expect(completion.call("ui.browser_result", { requestId: down.requestId, hostToken: randomUUID(), result: {} }))
+      .rejects.toMatchObject({ code: "BROWSER_HOST_MISMATCH" });
+    await respond(down, { handled: true, count: 1 });
+    const cliResult = await cliPending;
+    expect(cliResult.code).toBe(0); expect(cliResult.stderr).toBe("");
+    expect(JSON.parse(cliResult.stdout)).toEqual({ handled: true, count: 1 });
+
+    for (const [operation, input, result] of [
+      ["pointer", { phase: "up", x: 30.5, y: 40 }, { handled: true }],
+      ["key", { phase: "down", key: "Unidentified", text: "native input" }, { handled: true, text: "native input" }],
+      ["inspect", {}, { activeId: "ready", title: "Local fixture", count: 1 }],
+    ] as const) {
+      const pending = mcp.callTool({ name: "embed_browser", arguments: { id: "ready", operation, input } });
+      const request = await host.request();
+      expect(request).toMatchObject({ method: operation, params: { id: "ready", ...input } });
+      await respond(request, result);
+      const reply = await pending;
+      expect(reply.isError).not.toBe(true); expect(reply.structuredContent).toEqual(result);
+    }
+    const capture = mcp.callTool({ name: "embed_browser", arguments: { id: "ready", operation: "screenshot" } });
+    const request = await host.request(); expect(request.method).toBe("screenshot");
+    await respond(request, screenshot);
+    const reply = await capture;
+    expect(reply.isError).not.toBe(true);
+    const png = z.object({ type: z.literal("image"), data: z.string(), mimeType: z.literal("image/png") }).parse(
+      z.array(z.unknown()).parse(reply.content).find(item => typeof item === "object" && item !== null && "type" in item && item.type === "image"));
+    const bytes = Buffer.from(png.data, "base64");
+    expect(bytes).toEqual(Buffer.from(image, "base64")); expect(bytes.readUInt32BE(16)).toBe(1); expect(bytes.readUInt32BE(20)).toBe(1);
+    expect(reply.structuredContent).not.toHaveProperty("data");
+    expect(await state()).toEqual(before);
+    expect(Bun.hash(JSON.stringify((await state()).document))).toBe(hash);
+  }, 15_000);
+
+  test("authorization and revisions are checked while pending browser IO leaves document commands and completion unblocked", async () => {
+    await engine.call("set_active_embed", { id: "ready" });
+    const before = await state();
+    for (const [id, code] of [["other", "EMBED_NOT_ACTIVE"], ["pending", "EMBED_UNAVAILABLE"], ["shape", "EMBED_UNAVAILABLE"], ["missing", "EMBED_UNAVAILABLE"]] as const) {
+      await expect(engine.call("embed_browser", { id, operation: "inspect" })).rejects.toMatchObject({ code });
+    }
+    await expect(engine.call("embed_browser", { id: "ready", operation: "inspect", expectedRevision: before.revision - 1 }))
+      .rejects.toMatchObject({ code: "REVISION_CONFLICT" });
+    await expect(engine.call("embed_browser", { id: "ready", operation: "pointer", input: { phase: "down", y: 1 } }))
+      .rejects.toMatchObject({ code: "INVALID_PARAMS" });
+    expect(await state()).toEqual(before);
+
+    const pending = engine.call("embed_browser", { id: "ready", operation: "inspect", expectedRevision: before.revision });
+    const request = await host.request();
+    expect(await bounded(state())).toEqual(before);
+    await bounded(engine.call("create_elements", { elements: [{ id: "while-browser-pending", type: "ellipse", x: 500, y: 20, width: 80, height: 60 }] }));
+    const edited = await state(); expect(edited.dirty).toBe(true); expect(edited.canUndo).toBe(true);
+    await bounded(respond(request, { inspected: true }));
+    await expect(pending).resolves.toEqual({ inspected: true });
+    expect(await state()).toEqual(edited);
+    await engine.call("undo");
+    expect(await state()).toMatchObject({ dirty: false, canUndo: false, canRedo: true });
+  });
+
+  test("host disconnect rejects pending work and reattachment cannot replay it or accept an old token", async () => {
+    await engine.call("set_active_embed", { id: "ready" });
+    const pending = engine.call("embed_browser", { id: "ready", operation: "inspect" }).catch(error => error);
+    const old = await host.request();
+    host.socket.destroy();
+    expect(await bounded(pending)).toMatchObject({ code: "BROWSER_DISCONNECTED", message: expect.stringContaining("outcome is unknown") });
+    await expect(engine.call("embed_browser", { id: "ready", operation: "inspect" })).rejects.toMatchObject({ code: "BROWSER_UNAVAILABLE" });
+    host = await reverseHost(socket); hostSockets.push(host.socket);
+    const fresh = engine.call("embed_browser", { id: "ready", operation: "screenshot" });
+    const request = await host.request();
+    expect(request.method).toBe("screenshot"); expect(request.requestId).not.toBe(old.requestId); expect(request.hostToken).not.toBe(old.hostToken);
+    await expect(completion.call("ui.browser_result", { requestId: request.requestId, hostToken: old.hostToken, result: "forged" }))
+      .rejects.toMatchObject({ code: "BROWSER_HOST_MISMATCH" });
+    await respond(request, screenshot);
+    await expect(fresh).resolves.toEqual(screenshot);
+    expect(await state()).toMatchObject({ dirty: false, canUndo: false, canRedo: true });
+  });
+
+  test("a new native window transfers browser ownership without replaying the previous window's input", async () => {
+    const pending = engine.call("embed_browser", { id: "ready", operation: "inspect" }).catch(error => error);
+    const previous = host, old = await previous.request();
+    host = await reverseHost(socket); hostSockets.push(host.socket);
+    expect(await bounded(pending)).toMatchObject({ code: "BROWSER_DISCONNECTED" });
+    previous.socket.destroy();
+    const fresh = engine.call("embed_browser", { id: "ready", operation: "inspect" });
+    const request = await host.request();
+    expect(request.requestId).not.toBe(old.requestId);
+    expect(request.hostToken).not.toBe(old.hostToken);
+    await expect(respond(old, { stale: true })).rejects.toMatchObject({ code: "BROWSER_HOST_MISMATCH" });
+    await respond(request, { currentWindow: true });
+    await expect(fresh).resolves.toEqual({ currentWindow: true });
+    expect(await state()).toMatchObject({ dirty: false, canUndo: false, canRedo: true });
+  });
+});
