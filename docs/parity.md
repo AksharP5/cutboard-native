@@ -62,6 +62,8 @@ The generated toolbar and protocol now enumerate all 19 upstream tool identifier
 
 Tool locking now shares the source `updateActiveTool` transition across Q and toolbar commands. [Source-callback comparisons](../tests/tool-lock.test.ts) verify selection/lasso preferences, retained active-tool fields, idempotent explicit settings, keyboard gates and text ownership. The [native event regression](../src/tool_lock_tests.rs) locks a rectangle with Q, draws twice, unlocks to selection, undoes both shapes separately, and retains redo through toolbar lock/unlock. Toggle-only changes preserve the drawing hash and clean state; ignored Q cannot finalize another client’s drag.
 
+Hand and Eraser shortcuts now use source return-to-last state. [Tool activation tests](../tests/tool-toggle.test.ts) compare the actual source callback for H/E toggling, idempotent explicit activation, retained lock state, selection cleanup, drawing guards, view mode, text ownership and redo. Repeated Rectangle and Free draw shortcuts remain idempotent. Native event acceptance for the new H/E path is pending the rebuilt app check.
+
 Acceptance: draw each of the 19 [upstream tools](../upstream/excalidraw/packages/excalidraw/types.ts), including negative-direction drags, click creation, Shift constraints, cancellation, and repeated drawing with tool lock on/off. Compare the scene and visible feedback. See [App.drawshape](../upstream/excalidraw/packages/excalidraw/components/App.drawshape.ts), [App.toolDrag](../upstream/excalidraw/packages/excalidraw/components/App.toolDrag.ts), and [App.bucketFill](../upstream/excalidraw/packages/excalidraw/components/App.bucketFill.ts).
 
 ### E02. Selection, groups, handles, and transforms: OPEN

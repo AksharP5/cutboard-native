@@ -86,3 +86,71 @@ fn native_q_and_toolbar_lock_repeat_drawing_then_restore_selection_without_extra
     });
     assert!(cx.read_entity(&editor, |editor, _| editor.error.is_none()));
 }
+
+#[test]
+fn native_temporary_tool_shortcuts_return_to_previous_and_toolbar_choices_are_idempotent() {
+    let service = Service::start();
+    service.call(
+        "create_elements",
+        json!({"elements":[{"type":"rectangle","x":400,"y":300,"width":80,"height":60}]}),
+    );
+    service.call("undo", json!({}));
+    service.call("save", json!({}));
+    let platform = gpui_platform::current_platform(true);
+    let mut app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(82),
+        Some("native_tool_toggle"),
+        platform.text_system(),
+    );
+    let _shutdown = QuitOnDrop(app.clone());
+    text_input::register_fonts(app.text_system()).unwrap();
+    app.update(text_input::bind_keys);
+    let (client, events) = service.client();
+    let (editor, cx) = app.add_window_view(|window, cx| service.editor(client, events, window, cx));
+    cx.simulate_resize(size(px(1920.), px(1080.)));
+    wait_for(cx, &editor, "saved empty scene", |editor| {
+        editor.snapshot.as_ref().is_some_and(|state| !state.dirty)
+    });
+    cx.simulate_keystrokes("r");
+    wait_for(cx, &editor, "rectangle tool", |editor| {
+        editor.tool() == "rectangle"
+    });
+    for (key, tool) in [("h", "hand"), ("e", "eraser")] {
+        cx.simulate_keystrokes(key);
+        wait_for(cx, &editor, "temporary tool", |editor| {
+            editor.tool() == tool
+        });
+        cx.simulate_keystrokes(key);
+        wait_for(cx, &editor, "previous rectangle tool", |editor| {
+            editor.tool() == "rectangle"
+        });
+    }
+    draw(cx, &editor);
+    let hand = cx.debug_bounds("hand").unwrap().center();
+    cx.simulate_click(hand, Modifiers::none());
+    wait_for(cx, &editor, "toolbar hand", |editor| {
+        editor.tool() == "hand"
+    });
+    draw(cx, &editor);
+    let hand = cx.debug_bounds("hand").unwrap().center();
+    cx.simulate_click(hand, Modifiers::none());
+    cx.simulate_keystrokes("h");
+    wait_for(
+        cx,
+        &editor,
+        "keyboard restores tool after repeated toolbar choice",
+        |editor| editor.tool() == "rectangle",
+    );
+    let state = service.call("get_state", json!({}));
+    assert_eq!(state["dirty"], false);
+    assert_eq!(state["canUndo"], false);
+    assert_eq!(state["canRedo"], true);
+    cx.simulate_keystrokes("ctrl-shift-z");
+    wait_for(
+        cx,
+        &editor,
+        "temporary tool choices retain drawing redo",
+        |editor| editor.elements().count() == 1,
+    );
+    assert!(cx.read_entity(&editor, |editor, _| editor.error.is_none()));
+}

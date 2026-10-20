@@ -40,10 +40,11 @@ import {
   syncInvalidIndices, syncMovedIndices, updateBoundElements,
   fixBindingsAfterDeletion, fixDuplicatedBindingsAfterDuplication,
   redrawTextBoundingBox, pointFrom,
-  bindBindingElementToFixedPoint, isBindableElement, isArrowElement, isNonDeletedElement, isLinearElement, LinearElementEditor, transformElements, bindOrUnbindBindingElement, renderEnvironment, getTransformHandles, computeBucketFillPolygon, isRestylableFill, getElementLineSegments, convertToShape, cropElement, getUncroppedImageElement,
+  bindBindingElementToFixedPoint, isBindableElement, isArrowElement, isNonDeletedElement, isLinearElement, isLinearElementType, LinearElementEditor, transformElements, bindOrUnbindBindingElement, renderEnvironment, getTransformHandles, computeBucketFillPolygon, isRestylableFill, getElementLineSegments, convertToShape, cropElement, getUncroppedImageElement,
   getContainerElement, getBoundTextElement, getTextElementAngle, computeBoundTextPosition, getBoundTextMaxWidth, isBoundToContainer, getSelectedGroupIdForElement, getContainerCenter, isValidTextContainer, isFrameLikeElement, isPathALoop, isElbowArrow, isTextBindableContainer, canCreateLinkFromElements, getLinkIdAndTypeFromSelection, getFrameChildren, getElementsInNewFrame, getElementsInResizingFrame, replaceAllElementsInFrame, addElementsToFrame, isCursorInFrame, isElementInFrame, updateFrameMembershipOfSelectedElements, getStickyNoteMinSize, getTransformHandlesFromCoords, getOmitSidesForEditorInterface, getSceneVersion,
 } from "./upstream";
-import { DEFAULT_STICKY_NOTE_SIZE, DEFAULT_UI_OPTIONS, DEFAULT_IMAGE_OPTIONS, DEFAULT_TRANSFORM_HANDLE_SPACING, FRAME_STYLE, capitalizeString, DRAGGING_THRESHOLD, MINIMUM_ARROW_SIZE, LINE_CONFIRM_THRESHOLD, COLOR_PALETTE, DEFAULT_ELEMENT_BACKGROUND_COLOR_INDEX, applyDarkModeFilter, normalizeLink, getStrokeWidthByKey, getGridPoint, sceneCoordsToViewportCoords, viewportCoordsToSceneCoords, updateActiveTool, ROUNDNESS, type EditorInterface } from "@excalidraw/common";
+import { DEFAULT_STICKY_NOTE_SIZE, DEFAULT_UI_OPTIONS, DEFAULT_IMAGE_OPTIONS, DEFAULT_TRANSFORM_HANDLE_SPACING, FRAME_STYLE, capitalizeString, DRAGGING_THRESHOLD, MINIMUM_ARROW_SIZE, LINE_CONFIRM_THRESHOLD, COLOR_PALETTE, DEFAULT_ELEMENT_BACKGROUND_COLOR_INDEX, applyDarkModeFilter, normalizeLink, getStrokeWidthByKey, getGridPoint, sceneCoordsToViewportCoords, viewportCoordsToSceneCoords, isSelectionLikeTool, updateActiveTool, ROUNDNESS, type EditorInterface } from "@excalidraw/common";
+import { TOGGLE_TOOLS } from "@excalidraw/excalidraw/components/Tools";
 import { AppFlowchart } from "@excalidraw/excalidraw/components/App.flowchart";
 import { AppSelectionTool } from "@excalidraw/excalidraw/components/App.selectionTool";
 import { AppModifiers } from "@excalidraw/excalidraw/components/App.modifiers";
@@ -72,6 +73,7 @@ export type EditorUi = {
   chartDialog?: { id: string; rawText: string; data: Spreadsheet; chartTypes: { type: "bar" | "line" | "radar"; label: string }[]; colorSeed: number };
 };
 type SavedState = { document: SceneDocument; ui: EditorUi; contentHash: string };
+type ToolActivation = { toggle: boolean };
 type DraggedSelectionState = Pick<PointerDownState, "originalElements" | "hit" | "drag" | "withCmdOrCtrl">;
 type SelectionBox = { element: NonNullable<AppState["selectionElement"]>; pointer: Pick<PointerDownState, "boxSelection" | "withCmdOrCtrl"> & { hit: Pick<PointerDownState["hit"], "element"> } };
 type Gesture = { before: SavedState; x: number; y: number; ids: string[]; kind: "move" | "create" | "marquee" | "erase" | "resize" | "rotate" | "vertex" | "midpoint" | "lasso" | "bucket" | "crop" | "text"; owner?: string; draftId?: string; originals?: ExcalidrawElement[]; corner?: number; pointIndex?: number; moved?: boolean; handle?: Parameters<typeof transformElements>[1]; resizeOffset?: readonly [number, number]; pointerOrigin?: { x: number; y: number }; points?: [number, number][]; cycleTargetId?: string; selectionPointer?: DraggedSelectionState; selectionBox?: SelectionBox };
@@ -1047,13 +1049,13 @@ export class DocumentStore {
     const textFeedbackLayer = renderTextFeedback(elements, state, this.editorInterface(), this.lastPointer);
     return { enginePid: process.pid, revision: this.revision, document: cloneDocument ? clone(this.document) : this.document, ui: { ...clone(this.ui), generationJobs: this.generations.list("local").map(({ owned: _owned, ...job }) => job), gridLines: this.ui.gridSize ? gridDisplayList({ width: this.ui.width, height: this.ui.height, zoom: this.ui.zoom, scrollX: this.ui.scrollX, scrollY: this.ui.scrollY, theme: this.ui.theme, gridSize: this.ui.gridSize, gridStep: state.gridStep, scale: this.ui.scale }) : [], embeds, fontPreview: this.fontPreview ? { fontFamily: this.fontPreview.fontFamily, skipped: this.fontPreview.skipped } : null, selectionOutlines, editingGroupId: state.editingGroupId, selectedGroupIds: state.selectedGroupIds, editingTextGeometry, editingTextStyle, editingLayer, editingTextLayer, textFeedbackLayer, hints: nativeHints(state, new Scene(elements, { skipValidation: true }), this.modifiers, this.selectionTool(), this.gesture?.handle), editingTextColor: editingText ? tinycolor(applyDarkModeFilter(editingText.strokeColor, this.ui.theme === "dark")).toHex8String() : undefined, selectionBounds: selected.length ? getCommonBounds(selected) : null, selectionAngle: selected.length === 1 ? selected[0]!.angle : 0, croppingElementId: this.document.appState.croppingElementId ?? null, handles: this.selectionHandles(elements, state), linearPoints: this.linearPoints(elements, state), linearMidpoints: this.linearMidpoints(elements, state), background: documentBackground({ ...this.document.appState, theme: this.ui.theme }) }, layers: this.rendered.layers, filePath: this.filePath, dirty: this.dirty, persistenceError: this.preferencesError ?? this.persistenceError, recovery: this.recovery, canUndo: this.history.canUndo, canRedo: this.history.canRedo };
   }
-  async execute(methodName: string, input: unknown = {}, context?: { clientId: string }): Promise<unknown> {
+  async execute(methodName: string, input: unknown = {}, context?: { clientId: string }, activation?: ToolActivation): Promise<unknown> {
     const tracksPreferences = this.preferencesStore && (methodName === "set_style" || methodName === "run_action" || methodName === "batch" || methodName === "set_viewport" && !!input && typeof input === "object" && "theme" in input);
     const before = tracksPreferences ? appPreferences(this.appState()) : null;
     const previousRevision = this.revision, previousTool = this.ui.tool;
     const preview = this.fontPreview, previewContext = preview ? this.fontPreviewContext() : null;
     const previewHash = preview ? this.documentHash() : null;
-    const result = await this.executeCommand(methodName, input, context);
+    const result = await this.executeCommand(methodName, input, context, activation);
     const stoppedGenerations = await this.generations.reconcile();
     if (stoppedGenerations.length && this.revision === previousRevision) this.revision++;
     const embedChanged = previousTool !== this.ui.tool || methodName === "set_tool" || methodName === "discard_changes" || methodName === "import_file" || methodName === "cancel_gesture" || methodName === "begin_text_edit" || methodName === "get_context_menu"
@@ -1098,7 +1100,7 @@ export class DocumentStore {
     this.document.appState = { ...this.document.appState, textToolHover: hover };
     return true;
   }
-  private async executeCommand(methodName: string, input: unknown = {}, context?: { clientId: string }): Promise<unknown> {
+  private async executeCommand(methodName: string, input: unknown = {}, context?: { clientId: string }, activation?: ToolActivation): Promise<unknown> {
     if (!validMethods.has(methodName)) throw new EngineError("METHOD_NOT_FOUND", `Unknown command: ${methodName}`);
     const method = methodName as Method;
     const params = parseParams(method, input);
@@ -1497,7 +1499,12 @@ export class DocumentStore {
         if (!this.textSession && !(this.gesture && p.key.toLowerCase() === "escape") && !["left", "right", "up", "down", "arrowleft", "arrowright", "arrowup", "arrowdown"].includes(p.key.toLowerCase()) && !(p.ctrl && ["c", "x", "v"].includes(p.key.toLowerCase()))) {
           const shortcut = await resolveShortcut({ elements: this.document.elements, appState: this.appState() }, p);
           if (shortcut && "action" in shortcut) return this.execute("run_action", { name: shortcut.action });
-          if (shortcut && "tool" in shortcut && (!this.ui.viewMode || shortcut.tool === "hand" || shortcut.tool === "laser")) return this.execute("set_tool", { tool: shortcut.tool }, context);
+          if (shortcut && "tool" in shortcut && (!this.ui.viewMode || shortcut.tool === "hand" || shortcut.tool === "laser")) {
+            const state = this.appState();
+            if (state.newElement || state.selectionElement || state.selectedElementsAreBeingDragged
+              || this.gesture?.kind === "create" || this.gesture?.kind === "text" || this.gesture?.selectionBox || this.gesture?.selectionPointer?.drag.hasOccurred) return { handled: false, revision: this.revision };
+            return this.execute("set_tool", { tool: shortcut.tool }, context, { toggle: true });
+          }
         }
         if (lockShortcut && !this.textSession) return this.execute("set_tool_lock", { locked: !this.ui.toolLocked }, context);
         break;
@@ -1698,7 +1705,7 @@ export class DocumentStore {
           else results.push(this.apply(item.method as Method, item.params ?? {}));
         }
         result = { results };
-      } else result = this.apply(method, input);
+      } else result = this.apply(method, input, activation);
       assertElementMetadata(this.document.elements);
       const changed = pointerRequest ? getSceneVersion(this.document.elements) !== beforeVersion : this.documentHash() !== beforeHash;
       if (changed && !this.gesture) this.checkpointNeeded = true;
@@ -1719,7 +1726,7 @@ export class DocumentStore {
       this.restore(before); throw error;
     }
   }
-  private apply(method: Method, input: unknown): unknown {
+  private apply(method: Method, input: unknown, activation?: ToolActivation): unknown {
     switch (method) {
       case "chart_insert": {
         const p = parseParams("chart_insert", input), chart = this.chartElements(p), bounds = getCommonBounds(chart.elements);
@@ -1809,7 +1816,7 @@ export class DocumentStore {
         this.document.appState = { ...this.document.appState, zenModeEnabled: this.ui.zenMode, viewModeEnabled: this.ui.viewMode, stats: { ...state.stats, open: this.ui.statsOpen }, openSidebar: this.ui.searchOpen ? { name: "default", tab: "search" } : null, openDialog: this.ui.shortcutsOpen ? { name: "help" } : state.openDialog?.name === "elementLinkSelector" ? state.openDialog : null, showHyperlinkPopup: this.ui.hyperlinkOpen ? "editor" : false };
         return { interface: clone(this.ui) };
       }
-      case "set_tool": { const p = parseParams(method, input); this.commitText(); this.ui.textToolHover = null; this.ui.textSizing = null; this.document.appState = { ...this.document.appState, textToolHover: null }; this.ui.tool = p.tool; this.ui.lassoFromSelection = false; if (p.locked !== undefined) this.ui.toolLocked = p.locked; this.ui.selectedIds = []; return { tool: this.ui.tool, locked: this.ui.toolLocked }; }
+      case "set_tool": return this.activateTool(parseParams(method, input), activation);
       case "set_tool_lock": {
         const { locked } = parseParams(method, input);
         if (locked === this.ui.toolLocked) return { locked };
@@ -1933,6 +1940,31 @@ export class DocumentStore {
       }
       default: throw new EngineError("METHOD_NOT_FOUND", `Cannot mutate with ${method}`);
     }
+  }
+  private activateTool(request: Params<"set_tool">, activation?: ToolActivation) {
+    this.commitText();
+    const state = this.appState(), tool = { type: request.tool, ...(request.locked !== undefined ? { locked: request.locked } : {}) };
+    const isToggleTool = TOGGLE_TOOLS.includes(tool.type);
+    const activeTool = activation?.toggle && isToggleTool && state.activeTool.type === tool.type
+      ? updateActiveTool(state, { ...(state.activeTool.lastActiveTool ?? { type: state.preferredSelectionTool.type }), lastActiveTool: null })
+      : isToggleTool && state.activeTool.type !== tool.type
+      ? updateActiveTool(state, { ...tool, lastActiveTool: state.activeTool })
+      : updateActiveTool(state, tool);
+    this.document.appState = { ...this.document.appState, activeTool, textToolHover: null, snapLines: [], originSnapOffset: null, activeEmbeddable: null, frameToHighlight: null,
+      ...(!isLinearElementType(activeTool.type) ? { suggestedBinding: null } : {}),
+      ...(activeTool.type !== "selection" ? { multiElement: null } : {}),
+    };
+    this.setSelection({
+      selectedElementIds: activeTool.type === "selection" ? state.selectedElementIds : {},
+      selectedGroupIds: activeTool.type === "selection" ? state.selectedGroupIds : {},
+      editingGroupId: activeTool.type === "selection" ? state.editingGroupId : null,
+      selectedLinearElement: isSelectionLikeTool(activeTool.type) ? state.selectedLinearElement : null,
+    });
+    this.ui.tool = activeTool.type; this.ui.toolLocked = activeTool.locked; this.ui.lassoFromSelection = activeTool.fromSelection;
+    this.ui.textToolHover = null; this.ui.textSizing = null;
+    delete this.ui.snapLines;
+    if (activeTool.type !== "selection") delete this.ui.multiElementId;
+    return { tool: this.ui.tool, locked: this.ui.toolLocked };
   }
   private async finishEditingForViewMode() {
     const owner = this.textSession?.owner ?? this.gesture?.owner ?? "local";
