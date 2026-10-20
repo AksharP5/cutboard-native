@@ -578,10 +578,15 @@ def main():
                     return
                 request_id, response = request
                 try:
-                    view.evaluate_javascript_finish(result)
-                    output({"id": request_id, "result": response})
+                    view.send_message_to_page_finish(result)
                 except GLib.Error as error:
-                    self.error("INPUT_FAILED", str(error), request_id)
+                    # No extension handles this private roundtrip. Its documented
+                    # UNHANDLED_MESSAGE response confirms WebProcess delivery.
+                    if not error.matches(WebKit2.user_message_error_quark(), WebKit2.UserMessageError.MESSAGE):
+                        self.error("INPUT_FAILED", str(error), request_id)
+                        self.complete()
+                        return
+                output({"id": request_id, "result": response})
                 self.complete()
 
             def screenshot(self, request_id):
@@ -745,9 +750,10 @@ def main():
                     else:
                         raise RequestError("METHOD_NOT_FOUND", "Unknown browser method: " + method)
                     if method in ("pointer", "key", "scroll", "focus", "ime"):
-                        # GDK events cross into the WebProcess. Wait for its editor/focus
-                        # state before dispatching a following key or native text commit.
-                        self.view.evaluate_javascript("null", -1, None, None, None, self.input_completed, (request_id, result))
+                        # Preserve event order without executing JavaScript, which
+                        # clears transient activation between pointer-down and click.
+                        message = WebKit2.UserMessage.new("cutboard-native:input-barrier")
+                        self.view.send_message_to_page(message, None, self.input_completed, (request_id, result))
                         deferred = True
                         return
                     output({"id": request_id, "result": result})
