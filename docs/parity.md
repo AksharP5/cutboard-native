@@ -2,11 +2,11 @@
 
 Cutboard Native does **not** have full Excalidraw feature parity. It has a native GPUI window, a shared document engine, and working CLI/MCP commands. The user clarified on 2026-10-20 that this is a local application: multiplayer, hosted sharing, and a browser embedding API are outside the requested scope. Public asset discovery remains authorized. The unchecked local editor work below remains part of the requested outcome. There is no justified completion percentage.
 
-Baseline: Excalidraw submodule commit `bee01e3a12812c930109aa91242658709480bbf3`, audited on 2026-10-20. [The action registry](../upstream/excalidraw/packages/excalidraw/actions/types.ts) declares 101 actions. [ToolType](../upstream/excalidraw/packages/excalidraw/types.ts) declares 19 tools. These inventories are a starting point; gestures, clipboard formats, accessibility, persistence, and hosted behavior also need coverage.
+Baseline: Excalidraw submodule commit `6f0a4d19b577e781ee5491d6cb89799b3fba7ee8`, audited on 2026-10-20. [The action registry](../upstream/excalidraw/packages/excalidraw/actions/types.ts) declares 101 actions. [ToolType](../upstream/excalidraw/packages/excalidraw/types.ts) declares 19 tools. These inventories are a starting point; gestures, clipboard formats, accessibility, persistence, and hosted behavior also need coverage.
 
 `OPEN` means missing, observably different, or not yet verified. `Verified subset` means only the named tests establish the named behavior. A category closes only when its native interaction, file result, undo behavior, and corresponding agent commands pass the same acceptance scenario against the pinned upstream editor. Passing headless tests cannot close native interaction or visual work.
 
-The latest pin update changes font-set discovery during export. Native SVG/PNG already supply the source render environment and registered fonts. Compatibility checks passed, and all nine font binaries plus native metrics retained their previous hashes.
+The latest pin update broadens browser localStorage quota-error detection in the hosted web application. Native drawing persistence uses filesystem errors, and no imported runtime controller changed. The updater passed asset regeneration, typecheck, Bun tests and native tests. Only the font catalog’s recorded upstream commit changed; all nine font binaries and native metrics retained their previous hashes.
 
 ## Evidence already present
 
