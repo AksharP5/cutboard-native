@@ -7,6 +7,7 @@ import { pathToFileURL } from "node:url";
 import { z } from "zod";
 import { projectRoot } from "../agent/client";
 import { runtimeIdentity } from "../engine/runtime-identity";
+import { executionOrigin } from "../engine/runtime-origin";
 
 const notificationSchema = z.object({ args: z.array(z.string()), pid: z.number(), libraryPath: z.null(), preload: z.null() });
 
@@ -63,7 +64,7 @@ test("GUI, file association and deep-link failures notify silently with applicat
 test("startup notifications preserve remote error codes, stale-owner guards and escaped error text", () => withFixture(async setup => {
   await setup.notifier();
   const launched = join(setup.directory, "graphics-launched");
-  const binary = await setup.executable("native", `if(Bun.argv.includes('--engine-identity'))console.log(${JSON.stringify(JSON.stringify(runtimeIdentity))});else await Bun.write(${JSON.stringify(launched)},'unexpected graphics launch');`);
+  const binary = await setup.executable("native", `if(Bun.argv.includes('--engine-identity'))console.log(${JSON.stringify(JSON.stringify({ engineIdentity: runtimeIdentity, executionOrigin }))});else await Bun.write(${JSON.stringify(launched)},'unexpected graphics launch');`);
   const socketPath = join(setup.directory, "engine.sock"), methods: string[] = [], sockets = new Set<Socket>();
   let mode: "stale" | "message" = "stale";
   const server = createServer(socket => {

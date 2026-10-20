@@ -7,6 +7,7 @@ import { pathToFileURL } from "node:url";
 import { z } from "zod";
 import { EngineClient, projectRoot } from "../agent/client";
 import { fingerprintRuntime, runtimeIdentity, runtimeIdentitySchema, runtimeInputs } from "../engine/runtime-identity";
+import { executionOrigin } from "../engine/runtime-origin";
 
 const environment = (directory: string, extra: Record<string, string> = {}) => ({
   ...Object.fromEntries(Object.entries(Bun.env).filter((entry): entry is [string, string] => typeof entry[1] === "string")),
@@ -86,7 +87,7 @@ test("every new connection validates identity, preserves document-error priority
       let end: number;
       while ((end = buffer.indexOf("\n")) !== -1) {
         const { id, method } = z.object({ id: z.number(), method: z.string() }).parse(JSON.parse(buffer.slice(0, end))); buffer = buffer.slice(end + 1);
-        methods.push(method); socket.write(`${JSON.stringify({ id, result: { enginePid: 123, filePath: file, engineIdentity: identity } })}\n`);
+        methods.push(method); socket.write(`${JSON.stringify({ id, result: { enginePid: 123, filePath: file, engineIdentity: identity, executionOrigin } })}\n`);
       }
     });
   });
@@ -129,7 +130,7 @@ test("new launcher refuses a stale source daemon before mutation or native launc
     const ping = z.object({ enginePid: z.number(), engineIdentity: runtimeIdentitySchema }).parse(await owner.call("ping"));
     expect(ping.engineIdentity).not.toEqual(runtimeIdentity);
     const record = join(directory, "native-launch.json");
-    const binary = await executable(directory, "native", `if(Bun.argv.includes('--engine-identity'))console.log(${JSON.stringify(JSON.stringify(runtimeIdentity))});else await Bun.write(${JSON.stringify(record)},JSON.stringify(Bun.argv.slice(2)));`);
+    const binary = await executable(directory, "native", `if(Bun.argv.includes('--engine-identity'))console.log(${JSON.stringify(JSON.stringify({ engineIdentity: runtimeIdentity, executionOrigin }))});else await Bun.write(${JSON.stringify(record)},JSON.stringify(Bun.argv.slice(2)));`);
     for (const command of [["serve"], ["create", '{"elements":[{"type":"rectangle","x":0,"y":0}]}'], ["gui"]]) {
       const result = await cli(directory, ["--socket", socket, "--file", file, "--json", ...command], { CUTBOARD_BINARY: binary });
       expect(result.code).toBe(1); expect(result.stdout).toBe(""); expect(result.stderr).toContain("ENGINE_OUTDATED");
@@ -161,6 +162,37 @@ test("native identity probes reject legacy and stale binaries safely and have a 
     expect(performance.now() - start).toBeLessThan(8000);
   } finally {
     if (descendant) { try { process.kill(descendant, "SIGKILL"); } catch (error) { if (!(error instanceof Error) || !("code" in error) || error.code !== "ESRCH") throw error; } }
+    await rm(directory, { recursive: true, force: true });
+  }
+}, 15_000);
+
+test("native origin preflight rejects matching content from another runtime before owner startup or link selection", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "cutboard-native-origin-")), socket = join(directory, "engine.sock"), file = join(directory, "drawing.excalidraw");
+  const record = join(directory, "launched");
+  let daemon: Bun.Subprocess<"ignore", "ignore", "pipe"> | undefined, owner: EngineClient | undefined;
+  try {
+    const info = { engineIdentity: runtimeIdentity, executionOrigin: { kind: "checkout", root: join(directory, "different-runtime") } };
+    const binary = await executable(directory, "foreign-native", `if(Bun.argv.includes('--runtime-info'))console.log(${JSON.stringify(JSON.stringify(info))});else await Bun.write(${JSON.stringify(record)},'unexpected launch');`);
+    const rejected = await cli(directory, ["--socket", socket, "--file", file, "gui"], { CUTBOARD_BINARY: binary });
+    expect(rejected.code).toBe(1); expect(rejected.stderr).toContain("different-runtime");
+    expect(await Bun.file(socket).exists()).toBe(false); expect(await Bun.file(file).exists()).toBe(false); expect(await Bun.file(record).exists()).toBe(false);
+    daemon = Bun.spawn([process.execPath, join(projectRoot, "engine/server.ts"), "--socket", socket, "--file", file, "--no-autosave"], { env: environment(directory), stdin: "ignore", stdout: "ignore", stderr: "pipe" });
+    for (let attempt = 0; attempt < 200; attempt++) {
+      owner = await EngineClient.connect({ socket, file, start: false }).catch(() => undefined);
+      if (owner) break;
+      if (daemon.exitCode !== null) throw new Error(await new Response(daemon.stderr).text());
+      await Bun.sleep(15);
+    }
+    if (!owner) throw new Error("Owned engine did not start");
+    await owner.call("create_elements", { elements: [{ id: "target", type: "rectangle", x: 40, y: 50, width: 100, height: 60 }] });
+    await owner.call("select", { ids: [] });
+    const before = await owner.call("get_state");
+    const link = `cutboard-native://element?${new URLSearchParams({ document: file, id: "target", type: "element" })}`;
+    const linked = await cli(directory, ["--socket", socket, link], { CUTBOARD_BINARY: binary });
+    expect(linked.code).toBe(1); expect(linked.stderr).toContain("different-runtime");
+    expect(await owner.call("get_state")).toEqual(before); expect(await Bun.file(record).exists()).toBe(false);
+  } finally {
+    owner?.close(); if (daemon) { if (daemon.exitCode === null) daemon.kill("SIGTERM"); await daemon.exited; }
     await rm(directory, { recursive: true, force: true });
   }
 }, 15_000);

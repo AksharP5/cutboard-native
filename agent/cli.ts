@@ -12,6 +12,7 @@ import { serveMcp } from "./mcp.ts";
 import { serveRpc } from "./rpc.ts";
 import { parseDeepLink } from "./deep-link.ts";
 import { runtimeIdentity, runtimeIdentitySchema, sameRuntimeIdentity } from "../engine/runtime-identity.ts";
+import { executionOrigin, executionOriginSchema, sameExecutionOrigin } from "../engine/runtime-origin.ts";
 
 const aliases: Record<string, string> = {
   state: "get_state",
@@ -92,6 +93,7 @@ async function main(args: string[]) {
     }
     const link = parseDeepLink(command);
     if (options.file && editableDocumentPath(options.file) !== editableDocumentPath(link.file)) throw new Error("The URL document does not match --file. Open the link without --file.");
+    const executable = await nativeExecutable();
     const linkedOptions = { ...options, file: link.file };
     const client = await EngineClient.connect(linkedOptions);
     try {
@@ -101,7 +103,7 @@ async function main(args: string[]) {
       await client.call("select", { expectedRevision: scene.revision, ids });
       await client.call("run_action", { name: "zoomToFitSelectionInViewport" });
     } finally { client.close(); }
-    await launchGui(linkedOptions);
+    await launchGui(linkedOptions, executable);
     return;
   }
   if (command === "mcp") {
@@ -123,7 +125,7 @@ async function main(args: string[]) {
     }
     if (command === "serve") {
       if (rest.length) throw new Error("serve does not accept positional arguments.");
-      const state = z.object({ enginePid: z.number().int().positive(), filePath: z.string().nullable(), revision: z.number(), engineIdentity: runtimeIdentitySchema }).parse(await client.call("ping"));
+      const state = z.object({ enginePid: z.number().int().positive(), filePath: z.string().nullable(), revision: z.number(), engineIdentity: runtimeIdentitySchema, executionOrigin: executionOriginSchema }).parse(await client.call("ping"));
       print({ socketPath: client.socketPath, ...state }, values.json);
       return;
     }
@@ -161,7 +163,7 @@ function print(value: unknown, compact = false) {
   console.log(JSON.stringify(value ?? null, null, compact ? undefined : 2));
 }
 
-async function launchGui(options: ConnectionOptions) {
+async function nativeExecutable() {
   const candidates = process.env.CUTBOARD_BINARY
     ? [resolve(process.env.CUTBOARD_BINARY)]
     : [resolve(projectRoot, "target/release/cutboard-native"), resolve(projectRoot, "target/debug/cutboard-native")];
@@ -174,6 +176,11 @@ async function launchGui(options: ConnectionOptions) {
   }
   if (!executable) throw new Error("Native app is not built. Run cargo build --release in the Cutboard Native repository, then retry.");
   await requireNativeIdentity(executable);
+  return executable;
+}
+
+async function launchGui(options: ConnectionOptions, verifiedExecutable?: string) {
+  const executable = verifiedExecutable ?? await nativeExecutable();
   const socket = resolve(options.socket ?? defaultSocketPath(options.file));
   const file = resolve(options.file ?? defaultDocumentPath());
   const client = await EngineClient.connect(options);
@@ -193,7 +200,7 @@ async function launchGui(options: ConnectionOptions) {
 async function requireNativeIdentity(executable: string) {
   // Legacy binaries recognize --help but ignore the new flag. The help flag
   // prevents an identity probe from accidentally opening their graphics app.
-  const child = Bun.spawn([executable, "--engine-identity", "--help"], { cwd: projectRoot, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+  const child = Bun.spawn([executable, "--runtime-info", "--engine-identity", "--help"], { cwd: projectRoot, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
   const readers = [child.stdout.getReader(), child.stderr.getReader()];
   const read = async (reader: ReadableStreamDefaultReader<Uint8Array>) => {
     const chunks: Uint8Array[] = [];
@@ -219,8 +226,10 @@ async function requireNativeIdentity(executable: string) {
   });
   try {
     const [stdout, stderr, code] = await Promise.race([Promise.all([read(readers[0]!), read(readers[1]!), child.exited]), deadline]);
-    const identity = runtimeIdentitySchema.safeParse(JSON.parse(stdout));
-    if (code !== 0 || !identity.success || !sameRuntimeIdentity(identity.data)) throw new Error(stderr.trim() || `Expected ${JSON.stringify(runtimeIdentity)}; received ${identity.success ? JSON.stringify(identity.data) : "no valid identity"}`);
+    const info = z.object({ engineIdentity: runtimeIdentitySchema, executionOrigin: executionOriginSchema }).safeParse(JSON.parse(stdout));
+    if (code !== 0 || !info.success || !sameRuntimeIdentity(info.data.engineIdentity) || !sameExecutionOrigin(info.data.executionOrigin)) {
+      throw new Error(stderr.trim() || `Expected ${JSON.stringify({ engineIdentity: runtimeIdentity, executionOrigin })}; received ${info.success ? JSON.stringify(info.data) : "no valid runtime info"}`);
+    }
   } catch (error) {
     stop();
     await child.exited;

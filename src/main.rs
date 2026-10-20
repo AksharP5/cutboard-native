@@ -17,6 +17,7 @@ mod native_context;
 mod panels;
 mod properties;
 mod render;
+mod runtime;
 mod text_drafts;
 mod text_input;
 mod text_recovery;
@@ -2173,20 +2174,21 @@ impl Editor {
         self.status = "Opening drawing".into();
         let (sender, receiver) = async_channel::bounded(1);
         std::thread::spawn(move || {
-            let result = std::process::Command::new("bun")
-                .arg(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("agent/cli.ts"))
-                .arg("--file")
-                .arg(path)
-                .arg("gui")
-                .output()
-                .map_err(|e| e.to_string())
-                .and_then(|output| {
-                    if output.status.success() {
-                        Ok(())
-                    } else {
-                        Err(String::from_utf8_lossy(&output.stderr).into_owned())
-                    }
-                });
+            let result = (|| -> anyhow::Result<()> {
+                let runtime = runtime::locate()?;
+                let output = std::process::Command::new(runtime.bun())
+                    .arg(runtime.root().join("agent/cli.ts"))
+                    .arg("--file")
+                    .arg(path)
+                    .arg("gui")
+                    .output()?;
+                if output.status.success() {
+                    Ok(())
+                } else {
+                    anyhow::bail!("{}", String::from_utf8_lossy(&output.stderr));
+                }
+            })()
+            .map_err(|error| format!("{error:#}"));
             let _ = sender.send_blocking(result);
         });
         cx.spawn(async move |editor, cx| {
@@ -3248,6 +3250,13 @@ impl Render for Editor {
 }
 fn main() -> anyhow::Result<()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
+    if args.iter().any(|argument| argument == "--runtime-info") {
+        println!(
+            "{}",
+            json!({"engineIdentity":serde_json::from_str::<Value>(engine_identity::REQUIRED_JSON)?,"executionOrigin":runtime::locate()?.origin()})
+        );
+        return Ok(());
+    }
     if args.iter().any(|argument| argument == "--engine-identity") {
         println!("{}", engine_identity::REQUIRED_JSON);
         return Ok(());

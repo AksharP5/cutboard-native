@@ -21,11 +21,13 @@ bun run scripts/install.ts
 cutboard-native gui
 ```
 
-Open a specific drawing with `bun run agent/cli.ts --file drawing.excalidraw gui`. A new file starts an empty drawing. An explicit file has its own engine socket; the default workspace uses `~/.local/share/cutboard-native/Untitled.excalidraw`.
+Open a specific drawing with `cutboard-native --file drawing.excalidraw gui`. A new file starts an empty drawing. An explicit file has its own engine socket; the default workspace uses `~/.local/share/cutboard-native/Untitled.excalidraw`.
 
 Installation adds **Cutboard Native** to Omarchy's Apps menu, available through Super+Space. Narrow windows keep additional tools in **More options**.
 
-After a source update, run `bun run build` before reopening. New CLI, MCP and native connections check the engine’s startup identity. If `ENGINE_OUTDATED` appears, finish pending edits and generation jobs, save through the existing owner, close its clients, then stop the engine identified by its PID/file/socket and reopen. Existing owners keep working; the app does not restart engines or replay edits automatically. Native binaries built from different engine inputs also require rebuilding.
+Installation copies the native executable, exact Bun executable, dependencies, pinned upstream source, fonts, icons and browser helper into a read-only release under `$XDG_DATA_HOME/cutboard-native/releases`. The launcher names that exact release. Source edits and later installations leave existing releases intact. System GTK/WebKit and Chromium prerequisites still apply.
+
+After a source update, run `bun run build` and `bun run scripts/install.ts`. New CLI, MCP and native connections check both engine content and the exact runtime location. If `ENGINE_OUTDATED` appears, finish pending edits and generation jobs, save through the existing owner, close its clients, then stop the engine identified by its PID/file/socket and reopen. Installation leaves document owners running, and transport failures never replay edits. Development commands through `bun run agent/cli.ts` use the checkout runtime; keep each drawing attached to one runtime.
 
 Launcher failures show a silent desktop notification when the system notification service is available. Run `cutboard-native gui` in a terminal for full error details. Set `CUTBOARD_NO_NOTIFICATIONS=1` to suppress these notifications.
 
@@ -40,10 +42,10 @@ Every command accepts JSON and uses the same document as the native app. Use `--
 Socket discovery uses `$XDG_RUNTIME_DIR` when set. On Linux, a missing variable uses the current user's verified private `/run/user/<uid>` directory, so MCP clients with a restricted environment still find the GUI's engine. If that directory is unavailable or unsafe, discovery uses the app cache directory. `--socket` or `CUTBOARD_SOCKET` overrides discovery.
 
 ```sh
-bun run agent/cli.ts --file diagram.excalidraw commands
-bun run agent/cli.ts --file diagram.excalidraw create '{"elements":[{"type":"rectangle","id":"api","x":100,"y":100,"width":200,"height":100,"label":{"text":"API"}}]}'
-bun run agent/cli.ts --file diagram.excalidraw undo
-bun run agent/cli.ts --file diagram.excalidraw export '{"format":"png","path":"diagram.png"}'
+cutboard-native --file diagram.excalidraw commands
+cutboard-native --file diagram.excalidraw create '{"elements":[{"type":"rectangle","id":"api","x":100,"y":100,"width":200,"height":100,"label":{"text":"API"}}]}'
+cutboard-native --file diagram.excalidraw undo
+cutboard-native --file diagram.excalidraw export '{"format":"png","path":"diagram.png"}'
 ```
 
 `help METHOD` shows that command's schema. `call METHOD @edits.json` reads parameters from a file. Use `-` to read JSON from stdin. `batch` commits several commands atomically in one undo step. Optional `expectedRevision` rejects edits based on stale state. Mutating requests are never automatically retried.
@@ -72,10 +74,10 @@ Each stdout line is `{"id":...,"result":...}` or `{"id":...,"error":{"code":...,
 
 Requests can finish out of order; match replies by ID and await dependent results before sending the next edit. A pending `asset_search` can be interrupted by `asset_cancel` through the same process. Malformed lines return `INVALID_REQUEST` with a null ID and leave later lines usable. EOF waits for accepted requests before closing; a terminated process releases its interaction through normal engine cleanup. Transport failures return `CONNECTION_ERROR` without replaying requests.
 
-For MCP, configure a stdio server with executable `bun` and arguments:
+For MCP, configure a stdio server with executable `/home/akshar/.local/bin/cutboard-native` and arguments:
 
 ```json
-["/absolute/path/to/cutboard-native/agent/cli.ts", "--file", "/absolute/path/to/diagram.excalidraw", "mcp"]
+["--file", "/absolute/path/to/diagram.excalidraw", "mcp"]
 ```
 
 MCP tool schemas come from the running engine's command manifest. CLI and MCP capabilities cannot silently drift into separate implementations. PNG export and browser screenshots return images to MCP clients.
@@ -193,6 +195,7 @@ bun test
 bun run typecheck
 cargo test
 cargo build --release
+CUTBOARD_VERIFY_BUILT_RELEASE=1 bun test tests/installed-runtime.test.ts
 ```
 
 With a working GPU backend, run `cargo test native_rotated_text_gpu_pixels_match_editing_layer_order -- --ignored` for pixel readback. Set `CUTBOARD_CAPTURE_DIR` to save its before/after PNGs. Ordinary native tests exercise layout and input without requiring a GPU.
@@ -200,6 +203,8 @@ With a working GPU backend, run `cargo test native_rotated_text_gpu_pixels_match
 Source drawing feedback has separate GPU checks: run `cargo test native_source_sketch_gpu -- --ignored` and `cargo test native_cursor_hint_gpu -- --ignored` in separate processes. They verify live autoshape transparency, completed pixels, and source cursor icons in both themes. CI runs both cases.
 
 The test root is limited to this project's tests. Excalidraw's own browser tests require its separate Vitest/browser setup and are not silently run under Bun.
+
+The built-release check stages a private runtime and verifies its actual bundled CLI, native runtime identity, locale, saved drawing, PNG export and owner shutdown. It runs after the native release build in CI; ordinary source-only tests skip it.
 
 ## Local state
 

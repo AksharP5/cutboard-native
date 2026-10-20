@@ -43,7 +43,7 @@ fn font_catalog() -> &'static NativeFontCatalog {
 
 /// Register complete native font families before opening the editor.
 pub fn register_fonts(text_system: &gpui::TextSystem) -> anyhow::Result<()> {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/fonts");
+    let root = crate::runtime::locate()?.root().join("assets/fonts");
     let fonts = font_catalog()
         .fonts
         .iter()

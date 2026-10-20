@@ -16,9 +16,7 @@ impl AssetSource for Assets {
         {
             anyhow::bail!("Invalid application asset path");
         }
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("assets")
-            .join(path);
+        let path = crate::runtime::locate()?.root().join("assets").join(path);
         Ok(Some(Cow::Owned(std::fs::read(path)?)))
     }
 

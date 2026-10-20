@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { runtimeIdentity } from "./runtime-identity";
+import { executionOrigin } from "./runtime-origin";
 import { chmod, mkdir, open as openFile, readFile, rename, unlink } from "node:fs/promises";
 import { dirname, extname, resolve } from "node:path";
 import { NativeActionSession, actionManifest, contextMenuActions, performAction, resolveShortcut } from "./actions";
@@ -1343,7 +1344,7 @@ export class DocumentStore {
         return { activated: id !== null, activeEmbedId: this.ui.activeEmbedId, embedActivationDelay: 0, revision: this.revision };
       }
       case "embed_browser": case "ui.browser_result": throw new EngineError("BROWSER_HOST_UNAVAILABLE", "This operation requires an attached native browser host.");
-      case "ping": return { ready: true, enginePid: process.pid, filePath: this.filePath, revision: this.revision, engineIdentity: runtimeIdentity };
+      case "ping": return { ready: true, enginePid: process.pid, filePath: this.filePath, revision: this.revision, engineIdentity: runtimeIdentity, executionOrigin };
       case "commands": return { commands: commandManifest() };
       case "chart_preview": {
         const p = parseParams("chart_preview", input), chart = this.chartElements(p);

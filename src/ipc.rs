@@ -924,8 +924,9 @@ fn ensure_service_with_environment(
     file: Option<&Path>,
     environment: &[(&str, PathBuf)],
 ) -> Result<PathBuf> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut command = std::process::Command::new("bun");
+    let runtime = crate::runtime::locate()?;
+    let root = runtime.root();
+    let mut command = std::process::Command::new(runtime.bun());
     command
         .arg(root.join("agent/cli.ts"))
         .arg("serve")
@@ -940,7 +941,7 @@ fn ensure_service_with_environment(
     let output = command
         .stdin(std::process::Stdio::null())
         .output()
-        .context("Could not start the document engine. Bun must be installed")?;
+        .context("Could not start the runtime's document engine")?;
     if !output.status.success() {
         bail!(
             "Could not open the document: {}",
@@ -981,6 +982,8 @@ mod tests {
         }
 
         fn with_identity(engine_identity: Value) -> Self {
+            let execution_origin =
+                serde_json::to_value(crate::runtime::locate().unwrap().origin()).unwrap();
             use std::os::unix::fs::DirBuilderExt;
             let directory = std::env::temp_dir().join(format!(
                 "cutboard-asset-ipc-{}-{}",
@@ -1017,6 +1020,7 @@ mod tests {
                     let calls = calls.clone();
                     let release = release.clone();
                     let engine_identity = engine_identity.clone();
+                    let execution_origin = execution_origin.clone();
                     threads.lock().unwrap().push(std::thread::spawn(move || {
                         use std::io::Read;
                         let mut reader = BufReader::new(stream);
@@ -1027,7 +1031,7 @@ mod tests {
                             let method = request["method"].as_str().unwrap();
                             let params = request["params"].clone();
                             let response = match method {
-                                "ping" => json!({"enginePid":99,"filePath":"/tmp/asset-ipc.excalidraw","engineIdentity":engine_identity}),
+                                "ping" => json!({"enginePid":99,"filePath":"/tmp/asset-ipc.excalidraw","engineIdentity":engine_identity,"executionOrigin":execution_origin}),
                                 "subscribe" => json!({"enginePid":99,"revision":0,"document":{"elements":[],"appState":{},"files":{}},"ui":{"zoom":1},"layers":[],"filePath":"/tmp/asset-ipc.excalidraw","dirty":false,"canUndo":false,"canRedo":false}),
                                 "asset_import" => {
                                     calls.send(("import".into(), params.clone())).unwrap();

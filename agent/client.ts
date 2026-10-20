@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { defaultDocumentPath, defaultSocketPath, editableDocumentPath } from "../engine/protocol.ts";
 import { runtimeIdentity, runtimeIdentitySchema, sameRuntimeIdentity } from "../engine/runtime-identity.ts";
+import { executionOrigin, executionOriginSchema, sameExecutionOrigin } from "../engine/runtime-origin.ts";
 
 export const projectRoot = fileURLToPath(new URL("../", import.meta.url));
 
@@ -63,13 +64,17 @@ export class EngineClient {
     if (!socket) throw new Error(`No document engine at ${socketPath}. Run cutboard-native serve first.`);
     const client = new EngineClient(socket, socketPath);
     try {
-      const state = z.object({ filePath: z.string().nullable(), enginePid: z.number().int().positive(), engineIdentity: z.unknown().optional() }).parse(await client.call("ping"));
+      const state = z.object({ filePath: z.string().nullable(), enginePid: z.number().int().positive(), engineIdentity: z.unknown().optional(), executionOrigin: z.unknown().optional() }).parse(await client.call("ping"));
       if (options.file && state.filePath !== editableDocumentPath(file)) {
         throw new Error(`The engine at ${socketPath} owns ${state.filePath ?? "an unsaved document"}, not ${file}. Use another --socket.`);
       }
       const identity = runtimeIdentitySchema.safeParse(state.engineIdentity);
       if (!identity.success || !sameRuntimeIdentity(identity.data)) {
         throw new RemoteError("ENGINE_OUTDATED", `Engine ${state.enginePid} at ${socketPath} owns ${state.filePath ?? "an unsaved document"} and was started with different or older code. Finish editing and save in its existing window or owning agent, close those clients, then restart that engine and retry. No engine was stopped. Expected ${JSON.stringify(runtimeIdentity)}; received ${identity.success ? JSON.stringify(identity.data) : "no valid engine identity"}.`);
+      }
+      const origin = executionOriginSchema.safeParse(state.executionOrigin);
+      if (!origin.success || !sameExecutionOrigin(origin.data)) {
+        throw new RemoteError("ENGINE_OUTDATED", `Engine ${state.enginePid} at ${socketPath} owns ${state.filePath ?? "an unsaved document"} from a different runtime location. Finish editing and save through its existing window or owning agent, close those clients, then restart that engine with this runtime. No engine was stopped. Expected ${JSON.stringify(executionOrigin)}; received ${origin.success ? JSON.stringify(origin.data) : "no valid execution origin"}.`);
       }
     } catch (error) {
       client.close();

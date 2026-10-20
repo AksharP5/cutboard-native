@@ -5,7 +5,6 @@ use serde_json::{Value, json};
 use std::{
     collections::HashSet,
     io::{BufRead, BufReader, Read, Write},
-    path::Path,
     process::{Child, Command, Stdio},
     sync::{
         Arc, Mutex,
@@ -178,7 +177,7 @@ impl Browser {
     }
 
     pub fn start() -> Result<(Self, async_channel::Receiver<Event>)> {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let root = crate::runtime::locate()?.root();
         let mut process = Command::new(
             std::env::var_os("CUTBOARD_BROWSER_PYTHON").unwrap_or_else(|| "python3".into()),
         )
