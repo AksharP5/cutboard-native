@@ -1,6 +1,8 @@
 import rough from "roughjs/bin/rough";
 import { FRAME_STYLE, THEME, applyDarkModeFilter, arrayToMap, toBrandedType } from "@excalidraw/common";
 import { renderStaticScene } from "@excalidraw/excalidraw/renderer/staticScene";
+import { renderNewElementScene } from "@excalidraw/excalidraw/renderer/renderNewElementScene";
+import { snapScrollToDevicePixels } from "@excalidraw/excalidraw/renderer/helpers";
 import { exportScene, getExportConfigFromAppState } from "@excalidraw/excalidraw/scene/export";
 import type { RenderableElementsMap } from "@excalidraw/excalidraw/scene/types";
 import type { AppState, BinaryFiles } from "@excalidraw/excalidraw/types";
@@ -223,6 +225,21 @@ export async function renderDocumentSvg(elements: readonly ExcalidrawElement[], 
     },
   });
   return (canvas as unknown as SvgCanvas).getContent().toString();
+}
+
+/** Source's separate transient preview canvas, never an exported scene element. */
+export function renderDrawShapePreview(elements: readonly ExcalidrawElement[], state: AppState, scale: number): RenderLayer | null {
+  const element = state.newElement;
+  if (!element) return null;
+  const canvas = createVectorCanvas(Math.max(1, Math.ceil(state.width * scale)), Math.max(1, Math.ceil(state.height * scale)));
+  const target = canvas as unknown as HTMLCanvasElement;
+  const map = arrayToMap(getNonDeletedElements(elements));
+  renderNewElementScene({ canvas: target, rc: rough.canvas(target), newElement: element,
+    elementsMap: toBrandedType<RenderableElementsMap>(map), allElementsMap: toBrandedType<NonDeletedSceneElementsMap>(arrayToMap(syncInvalidIndices(getNonDeletedElements(elements)))), scale, appState: state,
+    renderConfig: { canvasBackgroundColor: state.viewBackgroundColor, imageCache: decodedImages, renderEnvironment: environment, renderGrid: false, isExporting: false, embedsValidationStatus: new Map(), elementsPendingErasure: new Set(), pendingFlowchartNodes: null, theme: state.theme, scale },
+  });
+  const svg = canvas.getContent().toString(), snapped = snapScrollToDevicePixels(state, scale);
+  return { id: element.id, version: Bun.hash(svg).toString(16), svg, x: -snapped.scrollX, y: -snapped.scrollY, width: state.width / state.zoom.value, height: state.height / state.zoom.value };
 }
 
 export const documentBackground = (appState: Partial<AppState>) =>

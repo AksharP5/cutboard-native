@@ -333,6 +333,7 @@ pub struct Command {
 enum Coalescing {
     Pointer,
     Viewport,
+    CursorHint,
 }
 
 // Only adjacent updates of the same opted-in kind can replace each other.
@@ -731,6 +732,15 @@ impl Client {
             coalescing: (params["phase"] == "move").then_some(Coalescing::Pointer),
             params,
             context: None,
+        });
+    }
+
+    pub fn send_cursor_hint_move(&self, params: Value) {
+        self.send_command(Command {
+            method: "ui.cursor_hint".into(),
+            params,
+            context: None,
+            coalescing: Some(Coalescing::CursorHint),
         });
     }
 

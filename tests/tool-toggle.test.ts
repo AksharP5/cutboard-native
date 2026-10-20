@@ -148,7 +148,7 @@ test("unrecognized autoshape sketches allow source tool switching and finalize w
       await store.execute("ui.pointer", { phase, x, y }, native);
     }
     expect(store.document.appState.newElement ?? null).toBeNull();
-    expect(store.document.elements.filter(element => !element.isDeleted)).toHaveLength(1);
+    expect(store.document.elements.filter(element => !element.isDeleted)).toHaveLength(0);
     await store.execute("ui.key", { key: input }, native);
     expect(store.ui.tool).toBe(input === "h" ? "hand" : "eraser");
     expect(store.document.elements.filter(element => !element.isDeleted)).toHaveLength(0);

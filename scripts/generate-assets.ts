@@ -7,6 +7,8 @@ import { TOOLS } from "@excalidraw/excalidraw/components/Tools";
 import { frameToolIcon } from "@excalidraw/excalidraw/components/icons";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
+const cursorHints = Bun.spawn([process.execPath, join(root, "scripts/cursor-hint-lifecycle.ts")], { cwd: root, stdout: "inherit", stderr: "inherit" });
+if (await cursorHints.exited !== 0) throw new Error("Cursor-hint lifecycle generation failed.");
 const browserPage = Bun.spawn([process.execPath, join(root, "scripts/browser-page.ts")], { cwd: root, stdout: "inherit", stderr: "inherit" });
 if (await browserPage.exited !== 0) throw new Error("Browser page generation failed.");
 await mkdir(join(root, "assets/icons"), { recursive: true });

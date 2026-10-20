@@ -47,6 +47,14 @@ const ids = z.array(z.string().min(1)).max(100_000);
 const revision = { expectedRevision: z.number().int().nonnegative().optional() };
 const command = <T extends z.ZodRawShape>(shape: T) => z.object({ ...shape, ...revision });
 const empty = command({});
+const pointerInput = command({ phase: z.enum(["down", "move", "up"]), x: number, y: number, button: z.number().int().optional(), pressure: number.min(0).max(1).optional(), shift: z.boolean().optional(), alt: z.boolean().optional(), ctrl: z.boolean().optional(), clickCount: z.number().int().optional(), timeStamp: number.nonnegative().optional() });
+const keyInput = command({ phase: z.enum(["down", "up"]).default("down"), key: z.string(), text: z.string().optional(), ctrl: z.boolean().optional(), shift: z.boolean().optional(), alt: z.boolean().optional() });
+const scrollInput = command({ deltaX: number.default(0), deltaY: number.default(0), zoom: number.min(0.05).max(30).optional() });
+const canvasEvent = z.discriminatedUnion("type", [
+  pointerInput.omit({ expectedRevision: true }).extend({ type: z.literal("pointer") }).strict(),
+  keyInput.omit({ expectedRevision: true }).extend({ type: z.literal("key") }).strict(),
+  scrollInput.omit({ expectedRevision: true }).extend({ type: z.literal("scroll") }).strict(),
+]);
 const selection = command({ ids: ids.optional() });
 const chartDialogId = z.string().min(1).optional();
 const chartChoice = command({ type: chartTypeSchema.or(z.literal("plaintext")), colorSeed: number.optional(), dialogId: chartDialogId });
@@ -130,6 +138,7 @@ export const commandSchemas = {
   redo: empty,
   batch: command({ commands: z.array(z.object({ method: z.string(), params: object.optional() })).min(1).max(1000) }),
   set_tool: command({ tool: z.enum(tools), locked: z.boolean().optional() }),
+  canvas_input: command({ event: canvasEvent }).strict(),
   set_tool_lock: command({ locked: z.boolean() }),
   set_style: command({ style: object, ids: ids.optional() }),
   set_viewport: command({ width: number.positive().optional(), height: number.positive().optional(), scale: number.positive().max(16).optional(), zoom: number.min(0.05).max(30).optional(), scrollX: number.optional(), scrollY: number.optional(), theme: z.enum(["light", "dark"]).optional(), gridSize: number.positive().nullable().optional(), sideUi: sideUiSchema.optional() }),
@@ -143,10 +152,14 @@ export const commandSchemas = {
   library_insert: command({ id: z.string().min(1).optional(), ids: ids.min(1).optional(), x: number.default(0), y: number.default(0) }).refine(value => Number(!!value.id) + Number(!!value.ids?.length) === 1, "Provide exactly one of id or ids"),
   library_import: command({ path: z.string() }),
   library_export: command({ path: z.string() }),
-  "ui.pointer": command({ phase: z.enum(["down", "move", "up"]), x: number, y: number, button: z.number().int().optional(), pressure: number.min(0).max(1).optional(), shift: z.boolean().optional(), alt: z.boolean().optional(), ctrl: z.boolean().optional(), clickCount: z.number().int().optional(), timeStamp: number.nonnegative().optional() }),
+  "ui.pointer": pointerInput,
+  "ui.cursor_hint": z.discriminatedUnion("phase", [
+    command({ phase: z.literal("move"), x: number, y: number }).strict(),
+    command({ phase: z.literal("down") }).strict(),
+  ]),
   "ui.browser_result": command({ requestId: z.string().min(1), hostToken: z.string().min(1), result: z.unknown().optional(), error: z.object({ code: z.string(), message: z.string() }).optional() }),
-  "ui.key": command({ phase: z.enum(["down", "up"]).default("down"), key: z.string(), text: z.string().optional(), ctrl: z.boolean().optional(), shift: z.boolean().optional(), alt: z.boolean().optional() }),
-  "ui.scroll": command({ deltaX: number.default(0), deltaY: number.default(0), zoom: number.min(0.05).max(30).optional() }),
+  "ui.key": keyInput,
+  "ui.scroll": scrollInput,
   "ui.animate": empty,
 } as const;
 export type Method = keyof typeof commandSchemas;
@@ -173,6 +186,7 @@ export function commandManifest() {
   }));
 }
 const descriptions: Record<string, string> = {
+  canvas_input: "Send native canvas pointer, key or scroll input through the same source interaction path used by the human editor. Use event:{type:'pointer',phase:'down'|'move'|'up',x,y} with world coordinates, optional pressure/clickCount and shift/ctrl/alt modifiers; event:{type:'key',key,phase?,ctrl?,shift?,alt?}; or event:{type:'scroll',deltaX?,deltaY?,zoom?} with viewport-pixel deltas. Keep one CLI rpc or MCP connection open for the entire gesture or text edit: other connections cannot continue its pointer/text ownership, and disconnect finalizes its latest valid gesture. Key Ctrl+Z/Y follows human pending-gesture gates; the semantic undo/redo commands finalize pending work before traversing shared history. Select a tool first with set_tool. Saved content changes only through the existing interaction/history rules.",
   asset_search: "Find existing public logos or images using query and explicit context. Logo searches use curated indexes by default; research:true uses the installed authenticated Codex CLI, including for photographs. Returns candidates and warnings without placing anything. Inspect preview and entity evidence before importing. Supply jobId to allow cancellation from another request to this engine. Only the supplied query/context are sent for research, never the drawing.",
   asset_import: "Save a reusable asset and place it in this drawing as one undoable edit. Provide exactly one local path or remote assetUrl. Local files need title. Remote results require title, entity, sourcePageUrl and rationale; retain sourceKind, license, licenseUrl and svgColor when supplied. Forward kind and query from the search request: kind:'logo' trims transparent raster margins, while the default is 'image'. Search context remains request-only. Returns asset metadata and placed element ids.",
   asset_list: "List the local reusable asset catalog shared across drawings, including stable ids, decoded PNG previews, provenance and catalogRevision. Reading this catalog does not change drawing content or undo history. Use asset_place to insert a saved id.",

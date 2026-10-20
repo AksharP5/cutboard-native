@@ -7,6 +7,8 @@ import { loadImage } from "@napi-rs/canvas";
 import { EngineError, assertElementMetadata, editableDocumentPath, recoveryJournalPath, recoveryJournalSchema, commandManifest, commandSchemas, tools, elementFieldsSchema, fontFamilySchema, frameChildrenSchema, parseParams, type Method, type Params } from "./protocol";
 import { NativeLaser } from "./laser";
 import { NativeEraser, eraseElements } from "./eraser";
+import { NativeDrawShape } from "./draw-shape";
+import { NativeCursorHints } from "./cursor-hints";
 import { NativeTextTool, textAutoResizeRequest } from "./text-tool";
 import { layoutFrameLabel } from "./frame-labels";
 import { renderTextFeedback } from "./text-feedback";
@@ -33,14 +35,14 @@ import { claimDocument } from "./ownership";
 import { nativeHints } from "./hints";
 import tinycolor from "tinycolor2";
 import { exportDocument, importDocument, parseDocument, serializeDocument, type SceneDocument } from "./files";
-import { documentBackground, renderLayers, renderDocumentSvg, renderEditingLayer, renderEditingTextLayer } from "./render";
+import { documentBackground, renderLayers, renderDocumentSvg, renderEditingLayer, renderEditingTextLayer, renderDrawShapePreview, frameLabelLayerId } from "./render";
 import {
   Scene, BoundElement, isFlowchartNodeElement, getFrameChildrenInsertionIndex, convertToExcalidrawElements, newElement, newElementWith, newTextElement, newEmbeddableElement, newIframeElement, newMagicFrameElement, isMagicFrameElement, isUsingAdaptiveRadius, dragNewElement, duplicateElement, duplicateElements,
   getCommonBounds, getElementAbsoluteCoords, getResizeOffsetXY, getDefaultAppState, alignElements, distributeElements, isInvisiblySmallElement, isElementInViewport,
   syncInvalidIndices, syncMovedIndices, updateBoundElements,
   fixBindingsAfterDeletion, fixDuplicatedBindingsAfterDuplication,
   redrawTextBoundingBox, pointFrom,
-  bindBindingElementToFixedPoint, isBindableElement, isArrowElement, isNonDeletedElement, isLinearElement, isLinearElementType, LinearElementEditor, transformElements, bindOrUnbindBindingElement, renderEnvironment, getTransformHandles, computeBucketFillPolygon, isRestylableFill, getElementLineSegments, convertToShape, cropElement, getUncroppedImageElement,
+  bindBindingElementToFixedPoint, isBindableElement, isArrowElement, isNonDeletedElement, isLinearElement, isLinearElementType, LinearElementEditor, transformElements, bindOrUnbindBindingElement, renderEnvironment, getTransformHandles, computeBucketFillPolygon, isRestylableFill, getElementLineSegments, cropElement, getUncroppedImageElement,
   getContainerElement, getBoundTextElement, getTextElementAngle, computeBoundTextPosition, getBoundTextMaxWidth, isBoundToContainer, getSelectedGroupIdForElement, getContainerCenter, isValidTextContainer, isFrameLikeElement, isPathALoop, isElbowArrow, isTextBindableContainer, canCreateLinkFromElements, getLinkIdAndTypeFromSelection, getFrameChildren, getElementsInNewFrame, getElementsInResizingFrame, replaceAllElementsInFrame, addElementsToFrame, isCursorInFrame, isElementInFrame, updateFrameMembershipOfSelectedElements, getStickyNoteMinSize, getTransformHandlesFromCoords, getOmitSidesForEditorInterface, getSceneVersion,
 } from "./upstream";
 import { ARROW_TYPE, DEFAULT_STICKY_NOTE_SIZE, DEFAULT_UI_OPTIONS, DEFAULT_IMAGE_OPTIONS, DEFAULT_TRANSFORM_HANDLE_SPACING, FRAME_STYLE, capitalizeString, DRAGGING_THRESHOLD, MINIMUM_ARROW_SIZE, LINE_CONFIRM_THRESHOLD, COLOR_PALETTE, DEFAULT_ELEMENT_BACKGROUND_COLOR_INDEX, applyDarkModeFilter, normalizeLink, getStrokeWidthByKey, getGridPoint, sceneCoordsToViewportCoords, viewportCoordsToSceneCoords, isSelectionLikeTool, updateActiveTool, ROUNDNESS, type EditorInterface } from "@excalidraw/common";
@@ -67,6 +69,8 @@ export type EditorUi = {
   textToolHover?: AppState["textToolHover"]; textSizing?: { id: string; x: number; y: number; width: number; height: number } | null;
   laserActive?: boolean; laserOutlines?: [number, number][][];
   eraserActive: boolean; eraserOutlines: [number, number][][]; erasurePendingIds: string[];
+  drawShapeActive?: boolean; drawShapeVersion?: number;
+  cursorHint?: ReturnType<NativeCursorHints["snapshot"]>;
   activeEmbedId: string | null;
   pendingEmbedActivation: { id: string; token: string; readyAt: number } | null;
   editingGroupId?: string | null; selectedGroupIds?: Record<string, boolean>; linearEditing?: boolean; selectedPointIndices?: readonly number[]; multiElementId?: string; flowchartActive?: boolean; flowchartPendingIds?: string[];
@@ -77,7 +81,7 @@ type SavedState = { document: SceneDocument; ui: EditorUi; contentHash: string }
 type ToolActivation = { toggle: boolean; arrowType?: AppState["currentItemArrowType"]; bucketColorCycle?: true };
 type DraggedSelectionState = Pick<PointerDownState, "originalElements" | "hit" | "drag" | "withCmdOrCtrl">;
 type SelectionBox = { element: NonNullable<AppState["selectionElement"]>; pointer: Pick<PointerDownState, "boxSelection" | "withCmdOrCtrl"> & { hit: Pick<PointerDownState["hit"], "element"> } };
-type Gesture = { before: SavedState; x: number; y: number; ids: string[]; kind: "move" | "create" | "marquee" | "erase" | "resize" | "rotate" | "vertex" | "midpoint" | "lasso" | "bucket" | "crop" | "text"; owner?: string; draftId?: string; originals?: ExcalidrawElement[]; corner?: number; pointIndex?: number; moved?: boolean; handle?: Parameters<typeof transformElements>[1]; resizeOffset?: readonly [number, number]; pointerOrigin?: { x: number; y: number }; points?: [number, number][]; cycleTargetId?: string; selectionPointer?: DraggedSelectionState; selectionBox?: SelectionBox };
+type Gesture = { before: SavedState; x: number; y: number; ids: string[]; kind: "move" | "create" | "draw-shape" | "marquee" | "erase" | "resize" | "rotate" | "vertex" | "midpoint" | "lasso" | "bucket" | "crop" | "text"; owner?: string; draftId?: string; originals?: ExcalidrawElement[]; corner?: number; pointIndex?: number; moved?: boolean; handle?: Parameters<typeof transformElements>[1]; resizeOffset?: readonly [number, number]; pointerOrigin?: { x: number; y: number }; points?: [number, number][]; cycleTargetId?: string; selectionPointer?: DraggedSelectionState; selectionBox?: SelectionBox };
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 const clone = <T>(value: T): T => structuredClone(value);
 const contentMethods = new Set(["create_elements", "update_elements", "delete_elements", "cut", "paste", "chart_insert", "bucket_fill", "crop_image", "uncrop_image", "connect", "add_text", "add_points", "delete_points", "duplicate", "group", "ungroup", "align", "distribute", "reorder", "lock", "unlock", "set_style", "library_insert", "batch"]);
@@ -154,11 +158,19 @@ export class DocumentStore {
   private savedHash: string;
   private rendered: { revision: number; layers: Awaited<ReturnType<typeof renderLayers>> } | null = null;
   private readonly actionSession = new NativeActionSession({
-    hasPendingGesture: () => this.gesture?.kind === "create" && this.ui.tool === "autoshape",
+    hasPendingGesture: () => !!this.drawShape?.pending,
     finalize: () => this.finishGesture(),
   });
   private readonly laser = new NativeLaser();
   private eraser: NativeEraser | null = null;
+  private drawShape: NativeDrawShape | null = null;
+  private cursorHints: NativeCursorHints | null = null;
+  private cursorHintsReady: Promise<NativeCursorHints> | null = null;
+  private cursorHintListener: (() => void) | null = null;
+  private cursorHintDirty = false;
+  private cursorPosition: { x: number; y: number } | null = null;
+  private viewportMeasured = false;
+  private disposed = false;
   private flowchartSession: { before: SavedState; scene: Scene; owner: string } | null = null;
   private readonly flowchart = new AppFlowchart(this.flowchartHost());
   private recoveryHash: string | null = null;
@@ -172,7 +184,7 @@ export class DocumentStore {
       width: 1280, height: 800, scale: 1, tool: "selection", toolLocked: this.document.appState.activeTool?.locked ?? false, selectedIds: [], zoom: this.document.appState.zoom?.value ?? 1, scrollX: this.document.appState.scrollX ?? 0, scrollY: this.document.appState.scrollY ?? 0, assetCatalogRevision: "", libraryRevision: "", localeRevision: "",
       fullscreen: false, commandPaletteOpen: false, zenMode: !!this.document.appState.zenModeEnabled, viewMode: !!this.document.appState.viewModeEnabled, statsOpen: false, searchOpen: false, shortcutsOpen: false, hyperlinkOpen: false, shapeSwitchOpen: false,
       theme: this.document.appState.theme === "dark" ? "dark" : "light", gridSize: this.document.appState.gridModeEnabled ? this.document.appState.gridSize ?? 20 : null,
-      eraserActive: false, eraserOutlines: [], erasurePendingIds: [], activeEmbedId: null, pendingEmbedActivation: null,
+      eraserActive: false, eraserOutlines: [], erasurePendingIds: [], activeEmbedId: null, pendingEmbedActivation: null, cursorHint: null,
       style: { strokeColor: "#1e1e1e", backgroundColor: "transparent", fillStyle: "hachure", strokeWidth: 2, strokeStyle: "solid", roughness: 1, opacity: 100, fontSize: 20, fontFamily: 5, textAlign: "left" },
     };
     this.history = new DocumentHistory(this.document);
@@ -342,7 +354,7 @@ export class DocumentStore {
     this.language = data.language.code; this.setLocaleRevision(data.localeRevision);
     return { ...data, revision: this.revision };
   }
-  private restore(state: SavedState) { const { assetCatalogRevision, libraryRevision, localeRevision, activeEmbedId, pendingEmbedActivation } = this.ui; this.document = clone(state.document); this.ui = { ...clone(state.ui), assetCatalogRevision, libraryRevision, localeRevision, activeEmbedId, pendingEmbedActivation }; this.selectionKey = null; }
+  private restore(state: SavedState) { const { assetCatalogRevision, libraryRevision, localeRevision, activeEmbedId, pendingEmbedActivation, cursorHint } = this.ui; this.document = clone(state.document); this.ui = { ...clone(state.ui), assetCatalogRevision, libraryRevision, localeRevision, activeEmbedId, pendingEmbedActivation, cursorHint }; this.selectionKey = null; }
   private documentHash(document = this.document) {
     return this.semanticHash.hash(document);
   }
@@ -390,6 +402,41 @@ export class DocumentStore {
     return true;
   }
   private refreshDirty() { this.dirty = this.documentHash() !== this.savedHash; }
+  get hasPendingGesture() { return !!this.gesture || !!this.ui.multiElementId || !!this.flowchartSession; }
+  setCursorHintListener(listener: (() => void) | null) { this.cursorHintListener = listener; }
+  flushCursorHint() {
+    if (!this.cursorHintDirty || this.disposed) return false;
+    this.cursorHintDirty = false;
+    const hint = this.cursorHints?.snapshot() ?? null;
+    if (JSON.stringify(this.ui.cursorHint ?? null) === JSON.stringify(hint)) return false;
+    this.ui.cursorHint = hint;
+    const previous = this.revision++;
+    if (this.rendered?.revision === previous) this.rendered.revision = this.revision;
+    return true;
+  }
+  private async getCursorHints() {
+    this.cursorHintsReady ??= NativeCursorHints.create(() => {
+      if (this.disposed) return;
+      this.cursorHintDirty = true;
+      this.cursorHintListener?.();
+    }).then(hints => {
+      if (this.disposed) { hints.dispose(); throw new EngineError("ENGINE_CLOSED", "The drawing engine has closed."); }
+      this.cursorHints = hints;
+      if (this.viewportMeasured) hints.setViewport({ left: 0, top: 0, width: this.ui.width, height: this.ui.height }, { width: 28, height: 28 });
+      if (this.cursorPosition) hints.pointerMove(this.cursorPosition);
+      return hints;
+    });
+    return this.cursorHintsReady;
+  }
+  private moveCursorHint(point: { x: number; y: number }) {
+    this.cursorPosition = point;
+    this.cursorHints?.pointerMove(point);
+  }
+  dispose() {
+    if (this.disposed) return;
+    this.disposed = true; this.cursorHintListener = null;
+    this.cursorHints?.dispose(); this.ui.cursorHint = null;
+  }
   private scene() { return new Scene(this.document.elements, { skipValidation: true }); }
   private appState(): AppState {
     const state = { ...getDefaultAppState(), ...this.document.appState };
@@ -401,7 +448,7 @@ export class DocumentStore {
     const selected = this.document.elements.find(el => this.ui.selectedIds.length === 1 && el.id === this.ui.selectedIds[0]);
     const selectedLinearElement = selected && isLinearElement(selected) && isNonDeletedElement(selected) ? state.selectedLinearElement?.elementId === selected.id ? state.selectedLinearElement : new LinearElementEditor(selected, new Map(this.document.elements.map(el => [el.id, el]))) : null;
     const editingText = this.document.elements.find(el => el.id === this.textSession?.elementId);
-    return { ...state, width: this.ui.width, height: this.ui.height, offsetLeft: 0, offsetTop: 0, scrollX: this.ui.scrollX, scrollY: this.ui.scrollY, theme: this.ui.theme, activeTool: { ...state.activeTool, type: this.ui.tool, locked: this.ui.toolLocked, fromSelection: this.ui.tool === "lasso" && !!this.ui.lassoFromSelection }, zoom: { value: this.ui.zoom }, ...groupState, selectedLinearElement, editingTextElement: editingText?.type === "text" && isNonDeletedElement(editingText) ? editingText : this.textToolGesture?.state.editingTextElement ?? null, gridSize: this.ui.gridSize ?? state.gridSize ?? 20, gridModeEnabled: this.ui.gridSize !== null,
+    return { ...state, width: this.ui.width, height: this.ui.height, offsetLeft: 0, offsetTop: 0, scrollX: this.ui.scrollX, scrollY: this.ui.scrollY, theme: this.ui.theme, activeTool: { ...state.activeTool, type: this.ui.tool, locked: this.ui.toolLocked, fromSelection: this.ui.tool === "lasso" && !!this.ui.lassoFromSelection }, newElement: this.drawShape?.pending ? this.drawShape.preview : state.newElement, zoom: { value: this.ui.zoom }, ...groupState, selectedLinearElement, editingTextElement: editingText?.type === "text" && isNonDeletedElement(editingText) ? editingText : this.textToolGesture?.state.editingTextElement ?? null, gridSize: this.ui.gridSize ?? state.gridSize ?? 20, gridModeEnabled: this.ui.gridSize !== null,
       currentItemStrokeColor: style.strokeColor ?? state.currentItemStrokeColor, currentItemBackgroundColor: style.backgroundColor ?? state.currentItemBackgroundColor,
       currentItemFillStyle: style.fillStyle ?? state.currentItemFillStyle, currentItemStrokeWidthKey: style.strokeWidth !== undefined ? style.strokeWidth <= 1 ? "thin" : style.strokeWidth <= 2 ? "medium" : "bold" : state.currentItemStrokeWidthKey,
       currentItemRoughness: style.roughness ?? state.currentItemRoughness, currentItemOpacity: style.opacity ?? state.currentItemOpacity,
@@ -1035,9 +1082,13 @@ export class DocumentStore {
     const editingText = this.textSession ? elements.find(el => el.id === this.textSession!.elementId) : undefined;
     const state = { ...this.appState(), ...(editingText?.type === "text" ? { editingTextElement: editingText } : {}) };
     const embeds = await this.embedPlans(elements, state);
+    this.drawShape?.sync({ scene: this.scene(), state });
     if (!this.rendered || this.rendered.revision !== this.revision) {
       const pending = this.flowchart.pendingNodes ?? [];
-      this.rendered = { revision: this.revision, layers: await renderLayers(pending.length ? [...elements, ...pending] : elements, state, this.document.files, { elementsPendingErasure: new Set(this.ui.erasurePendingIds), liveEmbedIds: new Set(embeds.map(embed => embed.id)) }) };
+      const layers = await renderLayers(pending.length ? [...elements, ...pending] : elements, state, this.document.files, { elementsPendingErasure: new Set(this.ui.erasurePendingIds), liveEmbedIds: new Set(embeds.map(embed => embed.id)) });
+      const preview = this.drawShape?.pending ? renderDrawShapePreview(elements, state, this.ui.scale) : null;
+      const trail = this.drawShape?.layer(frameLabelLayerId("draw-shape-trail", new Set([...elements.map(element => element.id), ...layers.map(layer => layer.id)])), this.ui.scale);
+      this.rendered = { revision: this.revision, layers: [...layers, ...(preview ? [preview] : []), ...(trail ? [trail] : [])] };
     }
     const selectedIds = new Set(this.ui.selectedIds);
     const selected = elements.filter(el => !el.isDeleted && selectedIds.has(el.id));
@@ -1051,6 +1102,18 @@ export class DocumentStore {
     return { enginePid: process.pid, revision: this.revision, document: cloneDocument ? clone(this.document) : this.document, ui: { ...clone(this.ui), generationJobs: this.generations.list("local").map(({ owned: _owned, ...job }) => job), gridLines: this.ui.gridSize ? gridDisplayList({ width: this.ui.width, height: this.ui.height, zoom: this.ui.zoom, scrollX: this.ui.scrollX, scrollY: this.ui.scrollY, theme: this.ui.theme, gridSize: this.ui.gridSize, gridStep: state.gridStep, scale: this.ui.scale }) : [], embeds, fontPreview: this.fontPreview ? { fontFamily: this.fontPreview.fontFamily, skipped: this.fontPreview.skipped } : null, selectionOutlines, editingGroupId: state.editingGroupId, selectedGroupIds: state.selectedGroupIds, editingTextGeometry, editingTextStyle, editingLayer, editingTextLayer, textFeedbackLayer, hints: nativeHints(state, new Scene(elements, { skipValidation: true }), this.modifiers, this.selectionTool(), this.gesture?.handle), editingTextColor: editingText ? tinycolor(applyDarkModeFilter(editingText.strokeColor, this.ui.theme === "dark")).toHex8String() : undefined, selectionBounds: selected.length ? getCommonBounds(selected) : null, selectionAngle: selected.length === 1 ? selected[0]!.angle : 0, croppingElementId: this.document.appState.croppingElementId ?? null, handles: this.selectionHandles(elements, state), linearPoints: this.linearPoints(elements, state), linearMidpoints: this.linearMidpoints(elements, state), background: documentBackground({ ...this.document.appState, theme: this.ui.theme }) }, layers: this.rendered.layers, filePath: this.filePath, dirty: this.dirty, persistenceError: this.preferencesError ?? this.persistenceError, recovery: this.recovery, canUndo: this.history.canUndo, canRedo: this.history.canRedo };
   }
   async execute(methodName: string, input: unknown = {}, context?: { clientId: string }, activation?: ToolActivation): Promise<unknown> {
+    if (methodName === "canvas_input") {
+      const { event, expectedRevision } = parseParams("canvas_input", input);
+      const { type, ...params } = event;
+      return this.execute(`ui.${type}`, { ...params, expectedRevision }, context);
+    }
+    if (methodName === "ui.cursor_hint") {
+      const p = parseParams("ui.cursor_hint", input);
+      if (p.expectedRevision !== undefined && p.expectedRevision !== this.revision) throw new EngineError("REVISION_CONFLICT", `Expected revision ${p.expectedRevision}, current revision is ${this.revision}`);
+      if (p.phase === "move") this.moveCursorHint({ x: p.x, y: p.y }); else this.cursorHints?.pointerDown();
+      this.flushCursorHint();
+      return { revision: this.revision };
+    }
     const tracksPreferences = this.preferencesStore && (methodName === "set_style" || methodName === "run_action" || methodName === "batch" || methodName === "set_tool" && activation?.arrowType !== undefined || methodName === "set_viewport" && !!input && typeof input === "object" && "theme" in input);
     const before = tracksPreferences ? appPreferences(this.appState()) : null;
     const previousRevision = this.revision, previousTool = this.ui.tool;
@@ -1072,6 +1135,7 @@ export class DocumentStore {
       : !!this.ui.textToolHover;
     if (refreshHover && this.refreshTextHover() && this.revision === previousRevision) this.revision++;
     if (before) await this.persistPreferences(before);
+    this.flushCursorHint();
     if (!result || typeof result !== "object") return result;
     if (!before && (!("revision" in result) || result.revision === this.revision)) return result;
     return { ...result, ...("revision" in result ? { revision: this.revision } : {}), ...(this.preferencesError ? { persistenceError: this.preferencesError } : {}) };
@@ -1114,6 +1178,7 @@ export class DocumentStore {
       if (expected.length !== selected.length || expected.some((id, index) => id !== selected[index])) throw new EngineError("SELECTION_CONFLICT", "The selection changed while this action was being edited. Reopen the action for the intended elements.");
     }
     if (method === "ui.pointer") {
+      if (parseParams("ui.pointer", input).phase === "down") this.cursorHints?.pointerDown();
       const routed = await this.routeEmbedPointer(parseParams("ui.pointer", input), owner);
       if (routed) return routed;
     }
@@ -1153,6 +1218,7 @@ export class DocumentStore {
       || method === "run_action" && activation?.bucketColorCycle === true && parseParams("run_action", input).name === "changeBucketFillBackgroundColor";
     if (this.textSession && !preserveInteraction && method !== "set_tool") throw new EngineError("BUSY", `Text element ${this.textSession.elementId} is being edited. Finish or cancel that text session before editing the document.`);
     if (this.textSession && this.textSession.owner !== owner && ["preview_font", "ui.key", "ui.pointer", "update_text", "finish_text_edit", "set_tool", "set_tool_lock", "finalize"].includes(method) && !(method === "finish_text_edit" && parseParams("finish_text_edit", input).takeover)) throw new EngineError("BUSY", "This text edit belongs to another connected client. Finish it with takeover:true before starting another edit.");
+    if (this.drawShape?.pending && method === "run_action" && ["undo", "redo"].includes(parseParams("run_action", input).name)) return { applied: false, revision: this.revision };
     if (method === "ui.pointer" && !this.ui.viewMode) {
       const pointer = parseParams("ui.pointer", input);
       if (pointer.phase === "down" && (!pointer.button || pointer.button === 0)) {
@@ -1164,6 +1230,7 @@ export class DocumentStore {
       }
     }
     if (this.flowchartSession && (!preserveInteraction || method === "begin_text_edit" || method === "ui.pointer" && parseParams("ui.pointer", input).phase === "down")) this.flowchartKey({ key: "Control", phase: "up" }, this.flowchartSession.owner);
+    const finalizeSketch = method === "run_action" && parseParams("run_action", input).name === "finalize" && !!this.drawShape?.pending;
     if (!preserveInteraction && !(method === "run_action" && parseParams("run_action", input).name === "finalize" && this.ui.multiElementId)) {
       if (this.ui.multiElementId) await this.execute("run_action", { name: "finalize" }, context);
       else this.finishGesture();
@@ -1376,6 +1443,7 @@ export class DocumentStore {
       }
       case "run_action": {
         const p = parseParams("run_action", input);
+        if (finalizeSketch) return { applied: true, revision: this.revision };
         if (p.name === "linkToElement" && !this.filePath) throw new EngineError("NEEDS_PATH", "Save the drawing before creating a local element link.");
         if (p.name === "toggleFullScreen" || p.name === "commandPalette" || p.name === "elementStats") {
           if (p.name === "toggleFullScreen") this.ui.fullscreen = !this.ui.fullscreen;
@@ -1464,9 +1532,11 @@ export class DocumentStore {
         }
         return { active: frame.active || !!eraserFrame?.active, revision: this.revision };
       }
-      case "finalize": if (!this.ui.multiElementId) this.finishGesture(); this.commitText(); return this.execute("run_action", { name: "finalize" }, context);
+      case "finalize": { const sketch = this.drawShape?.pending; if (!this.ui.multiElementId) this.finishGesture(); this.commitText(); return sketch ? { applied: true, revision: this.revision } : this.execute("run_action", { name: "finalize" }, context); }
       case "ui.key": {
         const p = parseParams("ui.key", input);
+        // Source history actions also block unrecognized sketches, which have no newElement.
+        if (this.drawShape?.pending && p.ctrl && ["z", "y"].includes(p.key.toLowerCase())) return { handled: false, revision: this.revision };
         this.modifiers.sync({ altKey: !!p.alt, shiftKey: !!p.shift, ctrlKey: !!p.ctrl, metaKey: !!p.ctrl });
         if (!this.textSession && !this.ui.elementLink && !this.ui.viewMode && this.flowchartKey(p, owner)) return { handled: true, revision: this.revision };
         if (p.phase === "up") return { handled: false, revision: this.revision };
@@ -1509,6 +1579,8 @@ export class DocumentStore {
             const arrowType = shortcut.tool === "arrow" && state.activeTool.type === "arrow"
               ? state.currentItemArrowType === ARROW_TYPE.sharp ? ARROW_TYPE.round : state.currentItemArrowType === ARROW_TYPE.round ? ARROW_TYPE.elbow : ARROW_TYPE.sharp
               : undefined;
+            if (arrowType !== undefined) (await this.getCursorHints()).arrowTypeCycled(arrowType);
+            else if (shortcut.tool === "arrow" || shortcut.tool === "line") (await this.getCursorHints()).toolShortcut(shortcut.tool, /^\d$/.test(p.key) ? "digit" : "letter", state.currentItemArrowType);
             return this.execute("set_tool", { tool: shortcut.tool }, context, { toggle: true, arrowType });
           }
         }
@@ -1669,6 +1741,7 @@ export class DocumentStore {
     const movingGesture = pointer?.phase === "move" ? this.gesture : null;
     const before = movingGesture?.before ?? this.capture();
     const beforeTheme = this.ui.theme, beforeZoom = this.ui.zoom, beforeEditingText = this.ui.editingTextId;
+    const beforeDrawShapeViewport = this.drawShape?.pending ? [this.ui.scrollX, this.ui.scrollY, this.ui.width, this.ui.height, this.ui.scale].join(":") : null;
     const beforeVersion = pointerRequest ? getSceneVersion(this.document.elements) : null;
     const beforeHash = pointerRequest ? null : before.contentHash;
     const beforeUi = JSON.stringify(this.ui);
@@ -1718,7 +1791,8 @@ export class DocumentStore {
       if (changed && (contentMethods.has(method) || method === "ui.key" && !this.textSession && !["z", "y", "escape", "enter"].includes(parseParams("ui.key", input).key.toLowerCase()))) this.remember();
       if (changed || JSON.stringify(this.ui) !== beforeUi) {
         this.revision++;
-        if (!changed && beforeTheme === this.ui.theme && beforeZoom === this.ui.zoom && beforeEditingText === this.ui.editingTextId && beforeErasure === this.ui.erasurePendingIds.join("\0") && this.rendered?.revision === this.revision - 1) this.rendered.revision = this.revision;
+        const drawShapeViewport = this.drawShape?.pending ? [this.ui.scrollX, this.ui.scrollY, this.ui.width, this.ui.height, this.ui.scale].join(":") : null;
+        if (!changed && beforeTheme === this.ui.theme && beforeZoom === this.ui.zoom && beforeEditingText === this.ui.editingTextId && beforeErasure === this.ui.erasurePendingIds.join("\0") && beforeDrawShapeViewport === drawShapeViewport && this.rendered?.revision === this.revision - 1) this.rendered.revision = this.revision;
       }
       if (pointerRequest && (this.gesture || this.textSession)) this.dirty ||= changed;
       else this.refreshDirty();
@@ -1729,7 +1803,9 @@ export class DocumentStore {
         this.cancelGesture(); this.revision++; this.refreshDirty();
         throw new EngineError(error instanceof EngineError ? error.code : "GESTURE_FAILED", `The gesture was canceled: ${error instanceof Error ? error.message : String(error)}`);
       }
-      this.restore(before); throw error;
+      this.restore(before);
+      if (activeGesture?.kind === "draw-shape" && !this.drawShape) this.changedDrawShape();
+      throw error;
     }
   }
   private apply(method: Method, input: unknown, activation?: ToolActivation): unknown {
@@ -1866,6 +1942,8 @@ export class DocumentStore {
         for (const key of ["width", "height", "scale", "zoom", "scrollX", "scrollY", "theme", "gridSize"] as const) {
           const value = p[key]; if (value !== undefined) Object.assign(this.ui, { [key]: value });
         }
+        this.viewportMeasured ||= p.width !== undefined && p.height !== undefined;
+        if (this.viewportMeasured && (p.width !== undefined || p.height !== undefined)) this.cursorHints?.setViewport({ left: 0, top: 0, width: this.ui.width, height: this.ui.height }, { width: 28, height: 28 });
         return { viewport: this.ui };
       }
       case "ui.scroll": {
@@ -2023,14 +2101,21 @@ export class DocumentStore {
     // A tool switch or competing semantic command abandons the staged preview.
     // Genuine release and missing-release cleanup commit explicitly first.
     if (this.gesture.kind === "erase" && this.eraser) { this.cancelGesture(); this.revision++; return; }
-    const completeDuplicate = this.completeDraggedSelection(this.gesture, editDuplicatedText);
-    if (this.gesture.kind === "create" && this.gesture.draftId && this.ui.tool === "autoshape") {
-      const draftId = this.gesture.draftId, gesture = this.gesture, scene = this.scene();
-      const recognized = convertToShape((gesture.points ?? []).map(point => pointFrom(gesture.x + point[0], gesture.y + point[1])), this.appState(), scene.getNonDeletedElementsMap(), null, scene.getNonDeletedFramesLikes());
-      this.document.elements = recognized ? this.document.elements.map(el => el.id === draftId ? { ...recognized, id: el.id, index: el.index } : el) : this.document.elements.filter(el => el.id !== draftId);
-      this.ui.selectedIds = recognized ? [draftId] : [];
-      this.revision++;
+    if (this.gesture.kind === "draw-shape" && this.drawShape) {
+      const before = this.gesture.before;
+      try {
+        this.drawShape.sync({ scene: this.scene(), state: this.appState() });
+        const result = this.drawShape.finish();
+        this.document.elements = [...(result.elements ?? this.document.elements)];
+        this.document.appState = { ...this.document.appState, ...result.appState };
+        assertElementMetadata(this.document.elements);
+        this.setSelection(this.appState());
+        if (before.contentHash !== this.documentHash()) { this.remember(); this.checkpointNeeded = true; }
+      } catch (error) { this.restoreHistory(before); this.refreshDirty(); throw error; }
+      finally { this.drawShape.cancel(); this.drawShape = null; this.gesture = null; this.changedDrawShape(); this.revision++; }
+      return;
     }
+    const completeDuplicate = this.completeDraggedSelection(this.gesture, editDuplicatedText);
     if (this.gesture.before.contentHash !== this.documentHash()) { this.remember(); this.checkpointNeeded = true; }
     this.gesture = null; SnapCache.destroy(); this.snappingReady = false;
     delete this.ui.snapLines; delete this.ui.marquee; delete this.ui.lassoPath;
@@ -2041,11 +2126,17 @@ export class DocumentStore {
     const before = this.gesture.before;
     this.textToolGesture?.cancel(); this.textToolGesture = null;
     this.clearEraser();
+    if (this.drawShape) { this.drawShape.cancel(); this.drawShape = null; this.changedDrawShape(); }
     this.gesture = null; this.restoreHistory(before);
     this.ui.textSizing = null; this.ui.textToolHover = null;
     SnapCache.destroy(); this.snappingReady = false;
     delete this.ui.snapLines; delete this.ui.marquee; delete this.ui.lassoPath;
     return true;
+  }
+  private changedDrawShape() {
+    this.ui.drawShapeActive = !!this.drawShape?.pending;
+    this.ui.drawShapeVersion = (this.ui.drawShapeVersion ?? 0) + 1;
+    this.rendered = null;
   }
   private eraserContext() {
     const scene = this.scene(), state = this.appState(), map = scene.getNonDeletedElementsMap();
@@ -2305,6 +2396,7 @@ export class DocumentStore {
     const state = this.appState();
     if (p.phase === "move") {
       const point = sceneCoordsToViewportCoords({ sceneX: p.x, sceneY: p.y }, state);
+      this.moveCursorHint(point);
       this.hoverPointer = { clientX: point.x, clientY: point.y, pointerType: "mouse" };
     }
     this.modifiers.sync({ altKey: !!p.alt, shiftKey: !!p.shift, ctrlKey: !!p.ctrl, metaKey: !!p.ctrl });
@@ -2342,6 +2434,12 @@ export class DocumentStore {
       }
       const frame = this.eraser?.frame();
       this.ui.eraserActive = frame?.active ?? false; this.ui.eraserOutlines = frame?.outlines ?? [];
+      return {};
+    }
+    if (this.gesture?.kind === "draw-shape" && this.drawShape && p.phase !== "down") {
+      this.drawShape.sync({ scene: this.scene(), state: this.appState() });
+      if (p.phase === "move") { this.drawShape.move(p.x, p.y); this.changedDrawShape(); }
+      else this.finishGesture();
       return {};
     }
     if (this.textToolGesture && p.phase !== "down") return this.textPointer(p, this.gesture!.before, owner);
@@ -2405,6 +2503,12 @@ export class DocumentStore {
         this.startTextSession(textId, before, owner);
         this.ui.textSelection = [0, this.ui.textCaret!];
         return this.textSessionResult({ kind: "all" }, this.revision + 1);
+      }
+      if (this.ui.tool === "autoshape") {
+        this.gesture = { before, x: p.x, y: p.y, ids: [], kind: "draw-shape", owner };
+        this.drawShape = new NativeDrawShape({ scene: this.scene(), state: this.appState() });
+        this.drawShape.start(p.x, p.y); this.changedDrawShape();
+        return {};
       }
       if (this.ui.tool === "bucketfill") { this.gesture = { before, x, y, ids: [], kind: "bucket" }; return {}; }
       if (selecting) {
@@ -2471,7 +2575,7 @@ export class DocumentStore {
       }
       if (["hand", "laser"].includes(this.ui.tool)) return {};
       if (this.ui.tool === "image") throw new EngineError("NEEDS_FILE", "Use add_image with an image path or paste_image with image bytes.");
-      const type = this.ui.tool === "autoshape" ? "freedraw" : this.ui.tool;
+      const type = this.ui.tool;
       const ids = this.create([{ type, x, y, width: 1, height: 1, ...(type === "arrow" ? { endArrowhead: this.ui.style.endArrowhead ?? "arrow" } : {}), ...(type === "frame" ? { children: [] } : {}), ...(["arrow", "line", "freedraw"].includes(type) ? { points: type === "freedraw" ? [[0, 0], [1, 1]] : [[0, 0], [0, 0]], pressures: [p.pressure ?? 0.5, p.pressure ?? 0.5], simulatePressure: p.pressure === undefined } : {}) }]);
       this.gesture = { before, x, y, ids, draftId: ids[0], kind: "create", points: [[0, 0]], pointerOrigin: { x: p.x, y: p.y } };
       const element = this.require(ids[0]!);

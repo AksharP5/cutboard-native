@@ -3,7 +3,7 @@ import { join } from "node:path";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const upstream = join(root, "upstream/excalidraw");
-const generatedAssets = ["assets/icons", "assets/fonts", "assets/browser-page.html", "src/tools_generated.rs"];
+const generatedAssets = ["assets/icons", "assets/fonts", "assets/browser-page.html", "src/tools_generated.rs", "engine/cursor-hint-lifecycle.generated.ts"];
 
 async function run(command: string[], cwd = upstream) {
   const process = Bun.spawn(command, { cwd, stdout: "pipe", stderr: "pipe" });
@@ -35,6 +35,7 @@ async function main() {
   const original = await git("rev-parse", "HEAD");
   if (await git("status", "--porcelain")) throw new Error("The upstream submodule has changes. Preserve them before checking or updating the pin.");
   if (mode === "update") await assertGeneratedAssetsClean(root);
+  await run([process.execPath, "run", "scripts/cursor-hint-lifecycle.ts", "--check"], root);
 
   await git("fetch", "--depth=100", "origin", "master");
   const target = await git("rev-parse", "--verify", `${Bun.argv[3] ?? "origin/master"}^{commit}`);

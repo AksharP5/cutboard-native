@@ -68,6 +68,8 @@ Use `cutboard-native --file diagram.excalidraw rpc` for gestures or text edits t
 
 Each stdout line is `{"id":...,"result":...}` or `{"id":...,"error":{"code":...,"message":...}}`. Read the returned `sessionId`, then send `update_text` and `finish_text_edit` through that same process. Pointer down/move/up also share ownership there. One-shot invocations close their connection after each command, which finalizes owned text and gestures.
 
+`canvas_input` exposes drawing gestures through both CLI and MCP. Pass `{"event":{"type":"pointer","phase":"down","x":400,"y":300}}`, followed by pointer `move` and `up` events on the same connection. Pointer coordinates are scene coordinates. Keyboard events use `{"event":{"type":"key","key":"a"}}`; scroll events use `{"event":{"type":"scroll","deltaY":100}}`. These call the same editor handlers as the native canvas. Keep gestures on one RPC or MCP connection, and await dependent replies. Keyboard Undo respects pending drawing gestures; the semantic `undo` command resolves the gesture before applying history.
+
 Requests can finish out of order; match replies by ID and await dependent results before sending the next edit. A pending `asset_search` can be interrupted by `asset_cancel` through the same process. Malformed lines return `INVALID_REQUEST` with a null ID and leave later lines usable. EOF waits for accepted requests before closing; a terminated process releases its interaction through normal engine cleanup. Transport failures return `CONNECTION_ERROR` without replaying requests.
 
 For MCP, configure a stdio server with executable `bun` and arguments:
@@ -184,6 +186,8 @@ The update command reports changed native-facing upstream files, runs compatibil
 
 ## Verification
 
+Vector image pixel comparisons require `rsvg-convert` from librsvg. CI installs it alongside the browser test dependencies.
+
 ```sh
 bun test
 bun run typecheck
@@ -192,6 +196,8 @@ cargo build --release
 ```
 
 With a working GPU backend, run `cargo test native_rotated_text_gpu_pixels_match_editing_layer_order -- --ignored` for pixel readback. Set `CUTBOARD_CAPTURE_DIR` to save its before/after PNGs. Ordinary native tests exercise layout and input without requiring a GPU.
+
+Source drawing feedback has separate GPU checks: run `cargo test native_source_sketch_gpu -- --ignored` and `cargo test native_cursor_hint_gpu -- --ignored` in separate processes. They verify live autoshape transparency, completed pixels, and source cursor icons in both themes. CI runs both cases.
 
 The test root is limited to this project's tests. Excalidraw's own browser tests require its separate Vitest/browser setup and are not silently run under Bun.
 

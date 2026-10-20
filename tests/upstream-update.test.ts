@@ -32,6 +32,7 @@ test("update preflight preserves modified, staged, deleted and untracked generat
       "assets/icons/rectangle.svg": "original icon",
       "assets/fonts/font-5.ttf": "original font",
       "assets/browser-page.html": "original browser page",
+      "engine/cursor-hint-lifecycle.generated.ts": "original cursor-hint lifecycle",
       "src/tools_generated.rs": "original tools",
       "src/main.rs": "original application",
     };
@@ -55,11 +56,12 @@ test("update preflight preserves modified, staged, deleted and untracked generat
     expect(await readFile(join(directory, icon), "utf8")).toBe("custom icon");
     await git("restore", "--staged", "--worktree", "--", icon);
 
-    const browserPage = "assets/browser-page.html";
-    await writeFile(join(directory,browserPage), "local browser changes");
-    await expect(assertGeneratedAssetsClean(directory)).rejects.toThrow(browserPage);
-    expect(await readFile(join(directory,browserPage),"utf8")).toBe("local browser changes");
-    await git("restore", "--worktree", "--", browserPage);
+    for (const path of ["assets/browser-page.html", "engine/cursor-hint-lifecycle.generated.ts"]) {
+      await writeFile(join(directory, path), "local generated changes");
+      await expect(assertGeneratedAssetsClean(directory)).rejects.toThrow(path);
+      expect(await readFile(join(directory, path), "utf8")).toBe("local generated changes");
+      await git("restore", "--worktree", "--", path);
+    }
 
     for (const name of ["local-font.ttf", "private-note.log"]) {
       const path = join(directory, "assets/fonts", name);

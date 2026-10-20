@@ -5,6 +5,7 @@ mod browser_fullscreen;
 mod browser_input;
 mod chart_panel;
 mod color_picker;
+mod cursor_hint;
 mod embeds;
 mod engine_identity;
 mod feedback;
@@ -32,6 +33,8 @@ use serde_json::{Value, json};
 use std::{cell::Cell, path::PathBuf, rc::Rc};
 use text_input::TextInput;
 
+#[cfg(test)]
+mod drawing_feedback_tests;
 #[cfg(test)]
 mod embed_tests;
 #[cfg(test)]
@@ -169,6 +172,7 @@ struct Editor {
     editing_layer: Option<render::PaintedLayer>,
     editing_text_layer: Option<render::PaintedLayer>,
     text_feedback_layer: Option<render::PaintedLayer>,
+    cursor_hint: cursor_hint::State,
     focus: FocusHandle,
     bounds: Rc<Cell<Bounds<Pixels>>>,
     viewport: viewport::Measurements,
@@ -194,6 +198,7 @@ struct Editor {
     status: String,
     pointer: (f64, f64),
     canvas_pointer: Option<Point<Pixels>>,
+    hint_pointer: Option<Point<Pixels>>,
     hovered_font: Option<u64>,
     pending_text: bool,
     pending_text_up: bool,
@@ -282,6 +287,17 @@ impl Editor {
                                 }) {
                                     return;
                                 }
+                                if editor.snapshot.as_ref().is_none_or(|current| current.file_path != state.snapshot.file_path) {
+                                    let name = state.snapshot.file_path.as_deref()
+                                        .and_then(|path| std::path::Path::new(path).file_name())
+                                        .map(|name| name.to_string_lossy())
+                                        .unwrap_or_else(|| "Untitled".into());
+                                    window.set_window_title(&format!("{name} | Cutboard Native"));
+                                }
+                                if let Err(error) = editor.cursor_hint.sync(state.snapshot.engine_pid, &state.snapshot.ui["cursorHint"]) {
+                                    editor.cursor_hint = cursor_hint::State::default();
+                                    editor.error = Some(format!("Could not show cursor hint: {error:#}"));
+                                }
                                 if let Some(Dialog::Text {
                                     session_id,
                                     revision,
@@ -352,6 +368,7 @@ impl Editor {
                                 if entering_view_mode {editor.close_mutating_controls();}
                             }
                             ipc::Event::Error(error) => {
+                                editor.cursor_hint = cursor_hint::State::default();
                                 editor.browser_fullscreen_request = None;
                                 editor.pending_viewport.set(None);
                                 editor.viewport.invalidate();
@@ -610,6 +627,7 @@ impl Editor {
             editing_layer: None,
             editing_text_layer: None,
             text_feedback_layer: None,
+            cursor_hint: cursor_hint::State::default(),
             focus,
             bounds: Rc::new(Cell::new(Bounds::default())),
             viewport: viewport::Measurements::default(),
@@ -635,6 +653,7 @@ impl Editor {
             status: "Connecting to document".into(),
             pointer: (0., 0.),
             canvas_pointer: None,
+            hint_pointer: None,
             hovered_font: None,
             pending_text: false,
             pending_text_up: false,
@@ -1749,10 +1768,10 @@ impl Editor {
                     }
                 }
                 "o" => self.open("import_file", cx),
-                "z" => self
-                    .client
-                    .send(if m.shift { "redo" } else { "undo" }, json!({})),
-                "y" => self.client.send("redo", json!({})),
+                "z" | "y" => self.client.send(
+                    "ui.key",
+                    json!({"key":k,"ctrl":true,"shift":m.shift,"alt":m.alt}),
+                ),
                 "g" => self.client.send(
                     "run_action",
                     json!({"name":if m.shift{"ungroup"}else{"group"}}),
@@ -1812,6 +1831,13 @@ impl Editor {
                     self.tool_select("image", window, cx);
                 } else if k != "enter" && k != "space" {
                     self.seed_pointer(m);
+                    if matches!(k, "a" | "l" | "5" | "6")
+                        && let Some(position) = self.hint_pointer
+                    {
+                        self.client.send_cursor_hint_move(json!({
+                            "phase":"move", "x":f64::from(position.x), "y":f64::from(position.y)
+                        }));
+                    }
                     self.client
                         .send("ui.key", json!({"key":k,"shift":m.shift,"alt":m.alt}));
                 }
@@ -2319,7 +2345,9 @@ impl Render for Editor {
             .map(|ui| {
                 Value::Object(
                     ui.iter()
-                        .filter(|(key, _)| !matches!(key.as_str(), "embeds" | "gridLines"))
+                        .filter(|(key, _)| {
+                            !matches!(key.as_str(), "embeds" | "gridLines" | "cursorHint")
+                        })
                         .map(|(key, value)| (key.clone(), value.clone()))
                         .collect(),
                 )
@@ -2364,6 +2392,20 @@ impl Render for Editor {
                 });
             },
             move |bounds, _, window, cx| {
+                let pointer_target = weak.clone();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                    if phase != gpui::DispatchPhase::Capture || !bounds.contains(&event.position) {
+                        return;
+                    }
+                    let _ = pointer_target.update(cx, |editor, _| {
+                        editor.hint_pointer = Some(event.position);
+                        if editor.cursor_hint.active() {
+                            editor.client.send_cursor_hint_move(json!({
+                                "phase":"move", "x":f64::from(event.position.x), "y":f64::from(event.position.y)
+                            }));
+                        }
+                    });
+                });
                 if let Some((focus, entity)) = &browser_input {
                     window.handle_input(
                         focus,
@@ -2449,6 +2491,14 @@ impl Render for Editor {
             .on_key_down(cx.listener(Self::key))
             .on_key_up(cx.listener(Self::key_up))
             .on_modifiers_changed(cx.listener(Self::modifiers_changed))
+            .capture_any_mouse_down(cx.listener(|editor, _, _, cx| {
+                if editor.cursor_hint.dismiss() {
+                    editor
+                        .client
+                        .send("ui.cursor_hint", json!({"phase":"down"}));
+                    cx.notify();
+                }
+            }))
             .child(
                 div()
                     .absolute()
@@ -3192,7 +3242,8 @@ impl Render for Editor {
         if chart_dialog["id"].is_string() {
             root = root.child(chart_panel::render(self, cx));
         }
-        root.child(recovery_panel)
+        root.children(self.cursor_hint.element())
+            .child(recovery_panel)
     }
 }
 fn main() -> anyhow::Result<()> {

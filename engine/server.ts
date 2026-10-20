@@ -34,6 +34,7 @@ export async function startServer(options: { socket?: string; file?: string; aut
   await lock.writeFile(String(process.pid));
   await lock.close();
   let releaseDocument: (() => Promise<void>) | undefined;
+  let disposeStore: (() => void) | undefined;
   const catalogClosers: (() => void)[] = [];
   try {
     const existing = await lstat(path).catch(error => { if (!hasCode(error, "ENOENT")) throw error; return null; });
@@ -47,6 +48,7 @@ export async function startServer(options: { socket?: string; file?: string; aut
     const locale = options.locale ?? sharedLocaleStore;
     const preferences = options.preferences ?? sharedPreferencesStore;
     const store = await DocumentStore.open(file, { library, locale, preferences });
+    disposeStore = () => store.dispose();
     const subscribers = new Map<Socket, StateSubscription | null>();
     const clients = new Set<Socket>();
     const assetRequests = new Set<AbortController>();
@@ -67,6 +69,17 @@ export async function startServer(options: { socket?: string; file?: string; aut
       if (!state.document) throw new Error("Subscription state unexpectedly unchanged");
       for (const [subscriber, cursor] of subscribers) send(subscriber, cursor ? cursor.encode(state) : { event: "state", state });
     };
+    let cursorHintQueued = false;
+    store.setCursorHintListener(() => {
+      if (closing || cursorHintQueued) return;
+      cursorHintQueued = true;
+      queue = queue.then(async () => {
+        cursorHintQueued = false;
+        if (!closing && store.flushCursorHint()) await broadcast();
+      }).catch(error => {
+        for (const subscriber of subscribers.keys()) send(subscriber, { id: null, error: { code: "CURSOR_HINT_FAILED", message: error instanceof Error ? error.message : String(error) } });
+      });
+    });
     const server = createServer(socket => {
       clients.add(socket);
       const clientId = randomUUID();
@@ -120,8 +133,7 @@ export async function startServer(options: { socket?: string; file?: string; aut
             try {
               let result = await store.execute(request.method, request.params, { clientId });
               if (request.method === "save") autosaveFailed = false;
-              const gestureCommitted = request.method !== "ui.pointer" || request.params?.phase === "up";
-              if (options.autosave !== false && !autosaveFailed && gestureCommitted && !store.ui.editingTextId && store.dirty && store.filePath === resolve(defaultDocumentPath())) {
+              if (options.autosave !== false && !autosaveFailed && !store.hasPendingGesture && !store.ui.editingTextId && store.dirty && store.filePath === resolve(defaultDocumentPath())) {
                 try { await store.save({}); }
                 catch (error) {
                   autosaveFailed = true;
@@ -222,6 +234,7 @@ export async function startServer(options: { socket?: string; file?: string; aut
     await chmod(path, 0o600);
     const close = async () => {
       if (closing) return; closing = true;
+      store.dispose();
       browser.close();
       try {
         for (const closeCatalog of catalogClosers) closeCatalog();
@@ -237,7 +250,7 @@ export async function startServer(options: { socket?: string; file?: string; aut
       }
     };
     return { store, socketPath: path, server, close };
-  } catch (error) { for (const closeCatalog of catalogClosers) closeCatalog(); await releaseDocument?.(); await unlink(lockPath).catch(() => {}); throw error; }
+  } catch (error) { disposeStore?.(); for (const closeCatalog of catalogClosers) closeCatalog(); await releaseDocument?.(); await unlink(lockPath).catch(() => {}); throw error; }
 }
 function processAlive(pid: number) { try { process.kill(pid, 0); return true; } catch { return false; } }
 function hasCode(error: unknown, code: string) { return typeof error === "object" && error !== null && "code" in error && error.code === code; }
