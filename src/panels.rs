@@ -301,7 +301,6 @@ impl Editor {
             let selected = self.ids();
             for element in self
                 .elements()
-                .iter()
                 .filter(|e| selected.iter().any(|id| e["id"] == *id))
             {
                 if let Some(link) = element["link"].as_str() {
@@ -507,6 +506,7 @@ impl Editor {
             self.dialog = Some(Dialog::Action {
                 form,
                 name: name.to_owned(),
+                ids: self.ids(),
             });
             cx.notify();
             return;

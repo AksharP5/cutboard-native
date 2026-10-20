@@ -2,14 +2,16 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { parseHTML } from "linkedom";
 import { HintViewer } from "@excalidraw/excalidraw/components/HintViewer";
+import type { AppModifiers } from "@excalidraw/excalidraw/components/App.modifiers";
+import type { AppSelectionTool } from "@excalidraw/excalidraw/components/App.selectionTool";
 import type { AppState, Scene } from "./upstream";
 
 /** Render upstream's contextual hints as native text, without a DOM host. */
-export function nativeHints(state: AppState, scene: Scene, altHeld = false) {
+export function nativeHints(state: AppState, scene: Scene, modifiers: AppModifiers, selectionTool: AppSelectionTool, activeResizeHandle?: string | false) {
   if (!state.showHints || state.viewModeEnabled || state.zenModeEnabled) return "";
   const app = {
     state, scene, props: { gridModeEnabled: undefined },
-    modifiers: { useHeld: () => altHeld },
+    modifiers, selectionTool, activeResizeHandle,
     getEffectiveGridSize: () => state.gridModeEnabled ? state.gridSize : null,
   };
   const props = {

@@ -382,6 +382,25 @@ impl DocumentIdentity {
 
 impl Client {
     pub fn start(socket: PathBuf) -> (Self, async_channel::Receiver<Event>) {
+        Self::start_with_environment(socket, Vec::new())
+    }
+
+    #[cfg(test)]
+    pub fn start_for_test(
+        socket: PathBuf,
+        state_home: PathBuf,
+        data_home: PathBuf,
+    ) -> (Self, async_channel::Receiver<Event>) {
+        Self::start_with_environment(
+            socket,
+            vec![("XDG_STATE_HOME", state_home), ("XDG_DATA_HOME", data_home)],
+        )
+    }
+
+    fn start_with_environment(
+        socket: PathBuf,
+        restart_environment: Vec<(&'static str, PathBuf)>,
+    ) -> (Self, async_channel::Receiver<Event>) {
         let (sender, commands) = mpsc::channel::<Command>();
         let (events, receiver) = async_channel::unbounded();
         let command_socket = socket.clone();
@@ -511,7 +530,11 @@ impl Client {
                         identity.as_ref().and_then(|identity| identity.file.clone())
                     });
                     if let Some(file) = file
-                        && let Err(error) = ensure_service(Some(&socket), Some(&file))
+                        && let Err(error) = ensure_service_with_environment(
+                            Some(&socket),
+                            Some(&file),
+                            &restart_environment,
+                        )
                     {
                         let _ = events.send_blocking(Event::Error(format!(
                             "Could not reconnect to the drawing: {error:#}"
@@ -730,12 +753,21 @@ fn prepare(
 }
 
 pub fn ensure_service(socket: Option<&Path>, file: Option<&Path>) -> Result<PathBuf> {
+    ensure_service_with_environment(socket, file, &[])
+}
+
+fn ensure_service_with_environment(
+    socket: Option<&Path>,
+    file: Option<&Path>,
+    environment: &[(&str, PathBuf)],
+) -> Result<PathBuf> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut command = std::process::Command::new("bun");
     command
         .arg(root.join("agent/cli.ts"))
         .arg("serve")
-        .arg("--json");
+        .arg("--json")
+        .envs(environment.iter().map(|(key, value)| (key, value)));
     if let Some(socket) = socket {
         command.arg("--socket").arg(socket);
     }

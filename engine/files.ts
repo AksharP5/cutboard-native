@@ -7,7 +7,7 @@ import { VERSIONS } from "@excalidraw/common";
 import { serializeAsJSON, serializeLibraryAsJSON } from "@excalidraw/excalidraw/data/json";
 import { decodePngMetadata, encodePngMetadata } from "@excalidraw/excalidraw/data/image";
 import { decodeSvgBase64Payload, encodeSvgBase64Payload, exportScene, getExportConfigFromAppState } from "@excalidraw/excalidraw/scene/export";
-import { elementFieldsSchema } from "./protocol.ts";
+import { assertElementMetadata, elementFieldsSchema } from "./protocol.ts";
 import { renderDocumentSvg } from "./render.ts";
 import { renderEnvironment, restoreElements, restoreAppState, restoreLibraryItems, getNonDeletedElements, getDefaultAppState } from "./upstream.ts";
 import type { AppState, BinaryFiles, ExcalidrawElement, LibraryItem } from "./upstream.ts";
@@ -60,6 +60,7 @@ export function parseDocument(input: unknown): SceneDocument {
     for (const key of ["font", "rawText", "strokeSharpness", "boundElementIds"]) Reflect.deleteProperty(merged, key);
     return merged;
   });
+  assertElementMetadata(elements);
   return {
     ...data, elements, appState: { ...data.appState, ...restoreAppState(data.appState, null) },
     files: data.files as unknown as BinaryFiles,

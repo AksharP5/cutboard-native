@@ -194,7 +194,6 @@ pub fn inspector(editor: &Editor, cx: &mut Context<Editor>) -> Div {
     let ids = editor.ids();
     let targets = editor
         .elements()
-        .iter()
         .filter(|element| {
             element["id"]
                 .as_str()
@@ -533,7 +532,7 @@ pub fn inspector(editor: &Editor, cx: &mut Context<Editor>) -> Div {
             body = body.child(heading(editor, "Image"))
                 .child(action(editor, cx, "cropEditor", "Crop image"))
                 .child(editor.button("uncrop-image", "Reset crop", false).px_2().py_1().on_click(cx.listener(|editor, _, _, _| {
-                    let commands = editor.elements().iter().filter(|element| element["type"] == "image" && element["id"].as_str().is_some_and(|id| editor.ids().iter().any(|selected| selected == id)))
+                    let commands = editor.elements().filter(|element| element["type"] == "image" && element["id"].as_str().is_some_and(|id| editor.ids().iter().any(|selected| selected == id)))
                         .map(|element| json!({"method":"uncrop_image","params":{"id":element["id"]}})).collect::<Vec<_>>();
                     if !commands.is_empty() { editor.client.send("batch", json!({"commands":commands})); }
                 })));

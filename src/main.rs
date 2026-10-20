@@ -10,7 +10,10 @@ mod native_context;
 mod panels;
 mod properties;
 mod render;
+mod text_drafts;
 mod text_input;
+mod text_recovery;
+mod tool_strip;
 
 use gpui::{
     App, Bounds, ClipboardItem, Context, FocusHandle, Focusable, KeyDownEvent, MouseButton,
@@ -71,6 +74,10 @@ enum Dialog {
         x: f64,
         y: f64,
     },
+    RecoveredText {
+        input: gpui::Entity<TextInput>,
+        draft_id: String,
+    },
     Property {
         input: gpui::Entity<TextInput>,
         key: String,
@@ -80,6 +87,7 @@ enum Dialog {
     Action {
         form: gpui::Entity<action_form::ActionForm>,
         name: String,
+        ids: Vec<String>,
     },
     Color {
         picker: gpui::Entity<color_picker::ColorPicker>,
@@ -154,11 +162,13 @@ struct Editor {
     latest_moves: bool,
     space: bool,
     menu: bool,
+    more_tools: bool,
     context_menu: Option<native_context::ContextMenu>,
     context_request: u64,
     context_position: Point<Pixels>,
     library: bool,
     dialog: Option<Dialog>,
+    text_recovery: text_recovery::RecoveryState,
     error: Option<String>,
     status: String,
     pointer: (f64, f64),
@@ -239,8 +249,10 @@ impl Editor {
                                     && state.snapshot.ui["textSessionId"].as_str()
                                         != Some(session_id.as_str())
                                 {
+                                    editor.preserve_ended_text(&state.snapshot, cx);
                                     editor.dialog = None;
                                 }
+                                editor.sync_text_recovery(&state.snapshot);
                                 if editor.pan.is_none() && editor.pinch.is_none() && !editor.drawing
                                     && editor.pending_viewport.get().is_none() && state.snapshot.revision>=editor.viewport_revision {
                                     editor.zoom =
@@ -301,6 +313,7 @@ impl Editor {
                                 editor.pending_check = None;
                                 editor.resume_after_save = false;
                                 editor.error = Some(error);
+                                editor.text_recovery_error("connection", None, cx);
                             }
                             ipc::Event::CommandError {method,context,error}=> {
                                 if ["save","discard_changes","get_state"].contains(&method.as_str()) {editor.after_save=None;editor.pending_check=None;editor.resume_after_save=false;}
@@ -317,12 +330,14 @@ impl Editor {
                                 if method=="get_locales" {editor.locale_requested=None;}
                                 if method=="ui.animate" {editor.laser_frame_pending=false;}
                                 editor.error=Some(format!("{method}: {error}"));
+                                editor.text_recovery_error(&method,context,cx);
                             }
                             ipc::Event::Result {
                                 method,
                                 value,
                                 context,
                             } => {
+                                editor.text_recovery_result(&method, &value, context);
                                 if method.starts_with("asset_") {
                                     editor.assets.result(&method, &value);
                                     if method == "asset_import" {
@@ -524,11 +539,13 @@ impl Editor {
             latest_moves: false,
             space: false,
             menu: false,
+            more_tools: false,
             context_menu: None,
             context_request: 0,
             context_position: Point::default(),
             library: false,
             dialog: None,
+            text_recovery: text_recovery::RecoveryState::new(),
             error: None,
             status: "Connecting to document".into(),
             pointer: (0., 0.),
@@ -591,12 +608,13 @@ impl Editor {
             })
             .unwrap_or_default()
     }
-    fn elements(&self) -> &[Value] {
+    fn elements(&self) -> impl Iterator<Item = &Value> {
         self.snapshot
             .as_ref()
             .and_then(|s| s.document["elements"].as_array())
-            .map(Vec::as_slice)
-            .unwrap_or_default()
+            .into_iter()
+            .flatten()
+            .filter(|element| element["isDeleted"] != true)
     }
     fn world(&self, pos: Point<Pixels>) -> (f64, f64) {
         let o = self.bounds.get().origin;
@@ -624,7 +642,6 @@ impl Editor {
         let ids = self.ids();
         let value = self
             .elements()
-            .iter()
             .find(|e| ids.iter().any(|id| e["id"] == *id))
             .and_then(|e| e.get(key))
             .or_else(|| self.snapshot.as_ref().and_then(|s| s.ui["style"].get(key)))
@@ -746,8 +763,16 @@ impl Editor {
             )
     }
     fn tool_select(&mut self, tool: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_text(cx);
+        self.pending_text = false;
+        self.pending_text_edit = None;
+        self.text_request = self.text_request.wrapping_add(1);
+        self.drawing = false;
+        self.more_tools = false;
+        cx.notify();
         self.latest_moves = false;
         if tool == "image" {
+            self.client.send("set_tool", json!({"tool":"selection"}));
             self.open("add_image", cx);
             return;
         }
@@ -771,7 +796,7 @@ impl Editor {
             initial_selection,
         } = start;
         let (session, id, text) = (session.as_str(), id.as_str(), text.as_str());
-        let element = self.elements().iter().find(|e| e["id"] == id);
+        let element = self.elements().find(|e| e["id"] == id);
         let x = element
             .and_then(|e| e["x"].as_f64())
             .unwrap_or(self.pointer.0);
@@ -824,6 +849,9 @@ impl Editor {
         }).detach();
         let mut previous = text.to_owned();
         cx.observe(&input, move |editor, input, cx| {
+            if !matches!(&editor.dialog,Some(Dialog::Text{session_id,..})if session_id==&observed_session) {
+                return;
+            }
             let text = input.read(cx).content.to_string();
             if previous != text {
                 previous = text.clone();
@@ -855,6 +883,9 @@ impl Editor {
         if matches!(self.dialog, Some(Dialog::Text { .. })) {
             self.commit(window, cx);
             return;
+        }
+        if matches!(self.dialog, Some(Dialog::RecoveredText { .. })) {
+            self.dismiss_text_recovery(cx);
         }
         self.after_save = None;
         if matches!(self.dialog, Some(Dialog::Help)) {
@@ -927,7 +958,10 @@ impl Editor {
                 .is_some_and(|s| s.ui["multiElementId"].is_string())
         {
             let params = json!({"phase":"move","x":self.pointer.0,"y":self.pointer.1,"shift":event.modifiers.shift,"alt":event.modifiers.alt,"ctrl":event.modifiers.control});
-            if self.latest_moves {
+            // Alt can turn a box selection into a sampled lasso during the drag.
+            if self.latest_moves
+                && !(matches!(self.tool(), "selection" | "lasso") && event.modifiers.alt)
+            {
                 self.client.send_pointer_move(params);
             } else {
                 self.client.send("ui.pointer", params);
@@ -1013,6 +1047,12 @@ impl Editor {
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let k = event.keystroke.key.as_str();
         let m = event.keystroke.modifiers;
+        if k == "escape" && self.more_tools {
+            self.more_tools = false;
+            self.focus.focus(window, cx);
+            cx.notify();
+            return;
+        }
         if k == "tab" {
             if m.shift {
                 window.focus_prev(cx);
@@ -1181,10 +1221,16 @@ impl Editor {
     }
     fn commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.pending_submit = None;
+        if self.commit_text(cx) {
+            self.focus.focus(window, cx);
+            cx.notify();
+            return;
+        }
         if matches!(self.dialog, Some(Dialog::Help)) {
             self.set_interface("shortcutsOpen", false);
         }
         match self.dialog.take() {
+            Some(Dialog::RecoveredText {input,draft_id}) => self.keep_recovered_text(&draft_id, input.read(cx).content.as_ref()),
             Some(Dialog::DeleteLibrary(ids))=>self.client.send("library_remove",json!({"ids":ids})),
             Some(Dialog::Color {picker,key,ids}) => {
                 let value=picker.read(cx).color();
@@ -1194,26 +1240,17 @@ impl Editor {
                 self.color_request=self.color_request.wrapping_add(1);
                 self.sampled_color=None;
             },
-            Some(Dialog::Text {
-                input, session_id, ..
-            }) => {
-                let text = input.read(cx).content.to_string();
-                self.client
-                    .send("update_text", json!({"sessionId":session_id,"text":text}));
-                self.client
-                    .send("finish_text_edit", json!({"sessionId":session_id}));
-            }
             Some(Dialog::Unsaved(action)) => {
                 self.after_save = Some(action);
                 self.client.send("save", json!({}));
             }
             Some(Dialog::Mermaid{input})=>self.client.send("import_mermaid",json!({"definition":input.read(cx).content.as_ref(),"x":self.pointer.0,"y":self.pointer.1})),
-            Some(Dialog::Action { form, name }) => {
+            Some(Dialog::Action { form, name, ids }) => {
                 match form.read(cx).value(cx) {
                     Ok(data) => self
                         .client
-                        .send("run_action", json!({"name":name,"data":data})),
-                    Err(error) => {self.error=Some(error.to_string());self.dialog=Some(Dialog::Action{form,name});cx.notify();return;},
+                        .send("run_action", json!({"name":name,"data":data,"expectedSelection":ids})),
+                    Err(error) => {self.error=Some(error.to_string());self.dialog=Some(Dialog::Action{form,name,ids});cx.notify();return;},
                 }
             }
             Some(Dialog::Property {
@@ -1250,6 +1287,37 @@ impl Editor {
         }
         self.focus.focus(window, cx);
         cx.notify();
+    }
+    fn commit_text(&mut self, cx: &App) -> bool {
+        if !matches!(self.dialog, Some(Dialog::Text { .. })) {
+            return false;
+        }
+        let context = self.track_text_commit(cx);
+        let Some(Dialog::Text {
+            input, session_id, ..
+        }) = self.dialog.take()
+        else {
+            unreachable!()
+        };
+        let text = input.read(cx).content.to_string();
+        if let Some(context) = context {
+            self.client.send_with_context(
+                "update_text",
+                json!({"sessionId":session_id,"text":text}),
+                context,
+            );
+            self.client.send_with_context(
+                "finish_text_edit",
+                json!({"sessionId":session_id}),
+                context,
+            );
+        } else {
+            self.client
+                .send("update_text", json!({"sessionId":session_id,"text":text}));
+            self.client
+                .send("finish_text_edit", json!({"sessionId":session_id}));
+        }
+        true
     }
     fn open(&mut self, method: &'static str, cx: &mut Context<Self>) {
         let prompt = cx.prompt_for_paths(PathPromptOptions {
@@ -1351,16 +1419,42 @@ impl Editor {
         cx.notify();
     }
     fn request_pending(&mut self, action: PendingAction, cx: &mut Context<Self>) {
+        self.commit_text(cx);
+        if matches!(self.dialog, Some(Dialog::RecoveredText { .. })) {
+            self.dismiss_text_recovery(cx);
+        }
+        if !self.text_recovery_can_close() {
+            cx.notify();
+            return;
+        }
         self.pending_check = Some(action);
         self.client.send("get_state", json!({}));
         cx.notify();
     }
-    fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if matches!(self.dialog, Some(Dialog::Text { .. })) {
-            self.commit(window, cx);
-        }
+    fn request_close(&mut self, _: &mut Window, cx: &mut Context<Self>) -> bool {
         self.request_pending(PendingAction::Close, cx);
         false
+    }
+    fn finish_document_action(
+        &mut self,
+        action: PendingAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.commit_text(cx) {
+            self.request_pending(action, cx);
+            return;
+        }
+        if matches!(self.dialog, Some(Dialog::RecoveredText { .. })) {
+            self.dismiss_text_recovery(cx);
+        }
+        if !self.text_recovery_can_close() {
+            return;
+        }
+        match action {
+            PendingAction::Close => window.remove_window(),
+            PendingAction::Open(path) => self.open_document(path, cx),
+        }
     }
     fn open_document(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.status = "Opening drawing".into();
@@ -1448,14 +1542,16 @@ impl Render for Editor {
         if self.resume_after_save {
             self.resume_after_save = false;
             if let Some(action) = self.after_save.take() {
-                match action {
-                    PendingAction::Close => window.remove_window(),
-                    PendingAction::Open(path) => self.open_document(path, cx),
-                }
+                self.finish_document_action(action, window, cx);
             }
         }
+        let recovery_panel = self.recover_text_panel(window, cx);
         if self.focus_text {
-            if let Some(Dialog::Text { input, .. } | Dialog::Property { input, .. }) = &self.dialog
+            if let Some(
+                Dialog::Text { input, .. }
+                | Dialog::Property { input, .. }
+                | Dialog::RecoveredText { input, .. },
+            ) = &self.dialog
             {
                 input.focus_handle(cx).focus(window, cx);
             }
@@ -1510,7 +1606,6 @@ impl Render for Editor {
         let selected = self.ids();
         let feedback_elements = self
             .elements()
-            .iter()
             .filter(|e| selected.iter().any(|id| e["id"] == *id))
             .cloned()
             .collect::<Vec<_>>();
@@ -1633,6 +1728,7 @@ impl Render for Editor {
                     editor.drop_files(paths.paths(), position, cx);
                 }),
             );
+        let (tools, tool_overflow) = self.tool_strip(window, cx);
         let chrome = div()
             .size_full()
             .child(
@@ -1640,11 +1736,14 @@ impl Render for Editor {
                     .absolute()
                     .left_4()
                     .top_4()
+                    .w(px(208.))
+                    .min_w_0()
                     .flex()
                     .gap_2()
                     .items_center()
                     .child(
                         self.button("menu", "Menu", self.menu)
+                            .flex_shrink_0()
                             .bg(rgb(p.panel))
                             .border_1()
                             .border_color(rgb(p.border))
@@ -1655,53 +1754,9 @@ impl Render for Editor {
                                 cx.notify();
                             })),
                     )
-                    .child(filename),
+                    .child(div().flex_1().min_w_0().text_ellipsis().child(filename)),
             )
-            .child(
-                div()
-                    .absolute()
-                    .top_3()
-                    .left(px(240.))
-                    .right(px(150.))
-                    .flex()
-                    .justify_center()
-                    .child(
-                        div()
-                            .occlude()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .p_1()
-                            .bg(rgb(p.panel))
-                            .border_1()
-                            .border_color(rgb(p.border))
-                            .rounded_lg()
-                            .child(
-                                self.button(
-                                    "tool-lock",
-                                    if self.interface("toolLocked") {
-                                        "Unlock tool"
-                                    } else {
-                                        "Lock tool"
-                                    },
-                                    self.interface("toolLocked"),
-                                )
-                                .on_click(cx.listener(
-                                    |e, _, _, _| {
-                                        e.client.send(
-                                            "set_tool_lock",
-                                            json!({"locked":!e.interface("toolLocked")}),
-                                        )
-                                    },
-                                )),
-                            )
-                            .children(TOOLS.iter().map(|(tool, name, shortcut)| {
-                                self.tool_button(tool, name, shortcut).on_click(
-                                    cx.listener(move |e, _, w, cx| e.tool_select(tool, w, cx)),
-                                )
-                            })),
-                    ),
-            )
+            .child(tools)
             .child(
                 div()
                     .absolute()
@@ -1986,7 +2041,7 @@ impl Render for Editor {
         if !selecting_link
             && self.dialog.is_none()
             && selected_ids.len() == 1
-            && let Some(element) = self.elements().iter().find(|element| {
+            && let Some(element) = self.elements().find(|element| {
                 selected_ids[0] == element["id"]
                     && element["link"]
                         .as_str()
@@ -2001,7 +2056,10 @@ impl Render for Editor {
             let id = element["id"].as_str().unwrap_or_default().to_owned();
             let x = ((bounds[2].as_f64().unwrap_or(0.) + self.scroll.0) * self.zoom + 8.)
                 .clamp(8., (f64::from(self.bounds.get().size.width) - 100.).max(8.));
-            let y = ((bounds[1].as_f64().unwrap_or(0.) + self.scroll.1) * self.zoom).max(80.);
+            let y = ((bounds[1].as_f64().unwrap_or(0.) + self.scroll.1) * self.zoom).clamp(
+                80.,
+                (f64::from(self.bounds.get().size.height) - 48.).max(80.),
+            );
             root = root.child(
                 div()
                     .absolute()
@@ -2013,6 +2071,7 @@ impl Render for Editor {
                     .rounded_md()
                     .child(
                         self.button("follow-link", "Open link", false)
+                            .debug_selector(|| "follow-link".into())
                             .on_click(cx.listener(move |e, _, w, cx| {
                                 e.focus.focus(w, cx);
                                 e.client.send("follow_link", json!({"id":id}));
@@ -2054,7 +2113,7 @@ impl Render for Editor {
             input, id, x, y, ..
         }) = &self.dialog
         {
-            let element = self.elements().iter().find(|e| e["id"] == *id);
+            let element = self.elements().find(|e| e["id"] == *id);
             let geometry = self.snapshot.as_ref().map(|s| &s.ui["editingTextGeometry"]);
             let x = geometry
                 .and_then(|g| g["x"].as_f64())
@@ -2152,15 +2211,19 @@ impl Render for Editor {
             );
         }
         root = root.child(self.auxiliary_panels(window, cx));
+        root = root.child(tool_overflow);
         if self.interface("shortcutsOpen") && self.dialog.is_none() {
             self.dialog = Some(Dialog::Help);
         }
         if !self.interface("shortcutsOpen") && matches!(self.dialog, Some(Dialog::Help)) {
             self.dialog = None;
         }
-        if let Some(dialog) = &self.dialog {
+        if let Some(dialog) = &self.dialog
+            && !matches!(dialog, Dialog::RecoveredText { .. })
+        {
             let (title, input) = match dialog {
                 Dialog::Text { input, .. } => ("Edit text", Some(input.clone())),
+                Dialog::RecoveredText { .. } => unreachable!(),
                 Dialog::Property { input, .. } => ("Edit property", Some(input.clone())),
                 Dialog::Action { .. } => ("Change property", None),
                 Dialog::Color { .. } => ("Choose color", None),
@@ -2171,7 +2234,10 @@ impl Render for Editor {
                 Dialog::Unsaved(_) => ("Save changes?", None),
             };
             let mut modal = div()
+                .debug_selector(|| "dialog".into())
                 .w(px(500.))
+                .max_w((window.viewport_size().width - px(32.)).max(px(1.)))
+                .max_h((window.viewport_size().height - px(32.)).max(px(1.)))
                 .p_5()
                 .bg(rgb(p.panel))
                 .rounded_lg()
@@ -2180,15 +2246,23 @@ impl Render for Editor {
                 .flex()
                 .flex_col()
                 .gap_4()
-                .child(self.locale.label(title));
+                .child(div().flex_shrink_0().child(self.locale.label(title)));
+            let mut body = div()
+                .id("dialog-content")
+                .debug_selector(|| "dialog-content".into())
+                .min_h_0()
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap_4();
             if let Dialog::Action { form, .. } = dialog {
-                modal = modal.child(form.clone());
+                body = body.child(form.clone());
             }
             if let Dialog::Color { picker, .. } = dialog {
-                modal = modal.child(picker.clone());
+                body = body.child(picker.clone());
             }
             if matches!(dialog, Dialog::Language) {
-                modal = modal.child(
+                body = body.child(
                     div()
                         .id("languages")
                         .max_h(px(360.))
@@ -2214,28 +2288,31 @@ impl Render for Editor {
                 );
             }
             if let Dialog::DeleteLibrary(ids) = dialog {
-                modal = modal.child(self.locale.text_with(
+                body = body.child(self.locale.text_with(
                     "alerts.removeItemsFromsLibrary",
                     "Delete {{count}} item(s) from library?",
                     &[("count", &ids.len().to_string())],
                 ));
             }
             if let Some(input) = input {
-                modal = modal.child(
+                body = body.child(
                     div()
+                        .flex_shrink_0()
                         .border_1()
                         .border_color(rgb(p.border))
                         .rounded_md()
                         .child(input),
                 );
             } else if matches!(dialog, Dialog::Help) {
-                modal=modal.child("V Select   R Rectangle   D Diamond   O Ellipse\nA Arrow   L Line   P Draw   T Text   E Eraser\nSpace + drag to pan. Ctrl + wheel to zoom.\nShift+1 Fit drawing. Shift+2 Fit selection.\nCtrl+Z Undo. Ctrl+Shift+Z Redo.\nCtrl+G Group. Ctrl+Shift+G Ungroup.\nCtrl+D Duplicate. Ctrl+/ Find an action. Ctrl+F Search. Ctrl+K Link.");
+                body=body.child("V Select   R Rectangle   D Diamond   O Ellipse\nA Arrow   L Line   P Draw   T Text   E Eraser\nSpace + drag to pan. Ctrl + wheel to zoom.\nShift+1 Fit drawing. Shift+2 Fit selection.\nCtrl+Z Undo. Ctrl+Shift+Z Redo.\nCtrl+G Group. Ctrl+Shift+G Ungroup.\nCtrl+D Duplicate. Ctrl+/ Find an action. Ctrl+F Search. Ctrl+K Link.");
             }
+            modal = modal.child(body);
             if let Dialog::Unsaved(action) = dialog {
                 let save_action = action.clone();
                 let discard_action = action.clone();
                 modal = modal.child("Your drawing has unsaved changes.").child(
                     div()
+                        .flex_shrink_0()
                         .flex()
                         .justify_end()
                         .gap_2()
@@ -2271,14 +2348,15 @@ impl Render for Editor {
             if !matches!(dialog, Dialog::Unsaved(_)) {
                 modal = modal.child(
                     div()
+                        .flex_shrink_0()
                         .flex()
                         .justify_end()
                         .gap_2()
-                        .child(self.button("cancel", "Cancel", false).on_click(cx.listener(
-                            |e, _, w, cx| {
-                                e.cancel_dialog(w, cx);
-                            },
-                        )))
+                        .child(
+                            self.button("cancel", "Cancel", false)
+                                .debug_selector(|| "dialog-cancel".into())
+                                .on_click(cx.listener(|e, _, w, cx| e.cancel_dialog(w, cx))),
+                        )
                         .child(
                             self.button(
                                 "done",
@@ -2319,7 +2397,7 @@ impl Render for Editor {
                     .child("Click the canvas to sample a color. Esc to cancel."),
             );
         }
-        root
+        root.child(recovery_panel)
     }
 }
 fn main() -> anyhow::Result<()> {

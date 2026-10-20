@@ -39,6 +39,7 @@ impl Service {
         let socket = directory.join("engine.sock");
         let child = Command::new("bun")
             .env("XDG_DATA_HOME", directory.join("data"))
+            .env("XDG_STATE_HOME", directory.join("state"))
             .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("engine/server.ts"))
             .arg("--socket")
             .arg(&socket)
@@ -66,6 +67,26 @@ impl Service {
         service
     }
 
+    fn editor(
+        &self,
+        client: ipc::Client,
+        events: async_channel::Receiver<ipc::Event>,
+        window: &mut Window,
+        cx: &mut Context<Editor>,
+    ) -> Editor {
+        let mut editor = Editor::new(client, events, window, cx);
+        editor.text_recovery = text_recovery::RecoveryState::at(self.directory.join("text-drafts"));
+        editor
+    }
+
+    fn client(&self) -> (ipc::Client, async_channel::Receiver<ipc::Event>) {
+        ipc::Client::start_for_test(
+            self.socket.clone(),
+            self.directory.join("state"),
+            self.directory.join("data"),
+        )
+    }
+
     fn call(&self, method: &str, params: Value) -> Value {
         ipc::request(&self.socket, method, params).unwrap()
     }
@@ -73,6 +94,14 @@ impl Service {
 
 impl Drop for Service {
     fn drop(&mut self) {
+        if let Ok(state) = ipc::request(&self.socket, "ping", json!({}))
+            && state["filePath"].as_str() == self.directory.join("drawing.excalidraw").to_str()
+            && let Some(pid) = state["enginePid"].as_u64()
+            && pid != u64::from(self.child.id())
+        {
+            // A reconnect may have replaced this test's original child daemon.
+            unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
         let _ = fs::remove_dir_all(&self.directory);
@@ -116,6 +145,17 @@ fn click(cx: &mut VisualTestContext, editor: &Entity<Editor>, selector: &'static
     cx.simulate_click(bounds.center(), Modifiers::none());
 }
 
+fn element_content(scene: &Value) -> Value {
+    let mut elements = scene["elements"].clone();
+    for element in elements.as_array_mut().unwrap() {
+        let element = element.as_object_mut().unwrap();
+        for key in ["version", "versionNonce", "updated", "index"] {
+            element.remove(key);
+        }
+    }
+    elements
+}
+
 fn drop_file(
     cx: &mut VisualTestContext,
     editor: &Entity<Editor>,
@@ -144,8 +184,8 @@ fn native_canvas_text_clipboard_history_and_live_agent_updates_share_one_documen
     let _shutdown = QuitOnDrop(app.clone());
     text_input::register_fonts(app.text_system()).unwrap();
     app.update(text_input::bind_keys);
-    let (client, events) = ipc::Client::start(service.socket.clone());
-    let (editor, cx) = app.add_window_view(|window, cx| Editor::new(client, events, window, cx));
+    let (client, events) = service.client();
+    let (editor, cx) = app.add_window_view(|window, cx| service.editor(client, events, window, cx));
     cx.simulate_resize(size(px(1440.), px(900.)));
     wait_for(cx, &editor, "shared engine snapshot", |editor| {
         editor.snapshot.is_some()
@@ -162,7 +202,7 @@ fn native_canvas_text_clipboard_history_and_live_agent_updates_share_one_documen
     cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
     wait_for(cx, &editor, "drawn rectangle", |editor| {
         editor.snapshot.as_ref().is_some_and(|state| state.can_undo)
-            && editor.elements().iter().any(|element| {
+            && editor.elements().any(|element| {
                 element["type"] == "rectangle"
                     && element["width"] == 180.
                     && element["height"] == 100.
@@ -199,7 +239,6 @@ fn native_canvas_text_clipboard_history_and_live_agent_updates_share_one_documen
         editor.dialog.is_none()
             && editor
                 .elements()
-                .iter()
                 .any(|element| element["originalText"] == "Bound label")
     });
     let scene = service.call("get_scene", json!({}));
@@ -229,7 +268,6 @@ fn native_canvas_text_clipboard_history_and_live_agent_updates_share_one_documen
     wait_for(cx, &editor, "native clipboard paste", |editor| {
         editor
             .elements()
-            .iter()
             .filter(|element| element["isDeleted"] != true)
             .count()
             == 4
@@ -238,7 +276,6 @@ fn native_canvas_text_clipboard_history_and_live_agent_updates_share_one_documen
     wait_for(cx, &editor, "shared clipboard undo", |editor| {
         editor
             .elements()
-            .iter()
             .filter(|element| element["isDeleted"] != true)
             .count()
             == 2
@@ -258,7 +295,6 @@ fn native_canvas_text_clipboard_history_and_live_agent_updates_share_one_documen
     wait_for(cx, &editor, "live external agent update", |editor| {
         editor
             .elements()
-            .iter()
             .any(|element| element["id"] == rectangle_id && element["backgroundColor"] == "#ff0000")
     });
     assert_ne!(
@@ -274,6 +310,92 @@ fn native_canvas_text_clipboard_history_and_live_agent_updates_share_one_documen
     );
     assert!(cx.read_entity(&editor, |editor, _| editor.error.is_none()));
     service.call("discard_changes", json!({}));
+}
+
+#[test]
+fn native_tool_switch_commits_last_text_and_cancels_pending_editor_handoff() {
+    let service = Service::start();
+    let platform = gpui_platform::current_platform(true);
+    let mut app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(13),
+        Some("native_text_tool_switch"),
+        platform.text_system(),
+    );
+    let _shutdown = QuitOnDrop(app.clone());
+    text_input::register_fonts(app.text_system()).unwrap();
+    app.update(text_input::bind_keys);
+    let (client, events) = service.client();
+    let (editor, cx) = app.add_window_view(|window, cx| service.editor(client, events, window, cx));
+    cx.simulate_resize(size(px(1440.), px(900.)));
+    wait_for(cx, &editor, "initial state", |editor| {
+        editor.snapshot.is_some()
+    });
+
+    click(cx, &editor, "text");
+    wait_for(cx, &editor, "text tool", |editor| editor.tool() == "text");
+    cx.simulate_click(point(px(600.), px(400.)), Modifiers::none());
+    wait_for(cx, &editor, "native text editor", |editor| {
+        matches!(editor.dialog, Some(Dialog::Text { .. }))
+    });
+    cx.simulate_input("Last typed characters");
+    click(cx, &editor, "rectangle");
+    wait_for(cx, &editor, "text committed by toolbar", |editor| {
+        editor.tool() == "rectangle"
+            && editor.dialog.is_none()
+            && editor
+                .elements()
+                .any(|el| el["originalText"] == "Last typed characters")
+    });
+    assert!(service.call("get_state", json!({}))["ui"]["textSessionId"].is_null());
+    cx.simulate_keystrokes("ctrl-z");
+    wait_for(
+        cx,
+        &editor,
+        "one undo removes toolbar-committed text",
+        |editor| {
+            editor
+                .elements()
+                .all(|el| el["originalText"] != "Last typed characters")
+        },
+    );
+
+    click(cx, &editor, "text");
+    wait_for(cx, &editor, "text tool before pending handoff", |editor| {
+        editor.tool() == "text"
+    });
+    cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.down(
+                &MouseDownEvent {
+                    position: point(px(700.), px(500.)),
+                    button: MouseButton::Left,
+                    modifiers: Modifiers::none(),
+                    click_count: 1,
+                    first_mouse: false,
+                },
+                window,
+                cx,
+            );
+            assert!(editor.pending_text);
+            editor.tool_select("rectangle", window, cx);
+        });
+    });
+    wait_for(cx, &editor, "tool switch before text reply", |editor| {
+        editor.tool() == "rectangle"
+            && editor.dialog.is_none()
+            && !editor.pending_text
+            && editor.pending_text_edit.is_none()
+            && !editor.drawing
+    });
+    assert!(service.call("get_state", json!({}))["ui"]["textSessionId"].is_null());
+    assert_eq!(
+        cx.read_entity(&editor, |editor, _| editor.error.clone()),
+        None
+    );
+    assert_eq!(
+        cx.read_entity(&editor, |editor, _| editor.elements().count()),
+        0
+    );
 }
 
 #[test]
@@ -298,8 +420,8 @@ fn native_saved_assets_and_image_clipboard_embed_files_and_share_undo() {
     let _shutdown = QuitOnDrop(app.clone());
     text_input::register_fonts(app.text_system()).unwrap();
     app.update(text_input::bind_keys);
-    let (client, events) = ipc::Client::start(service.socket.clone());
-    let (editor, cx) = app.add_window_view(|window, cx| Editor::new(client, events, window, cx));
+    let (client, events) = service.client();
+    let (editor, cx) = app.add_window_view(|window, cx| service.editor(client, events, window, cx));
     cx.simulate_resize(size(px(1440.), px(900.)));
     wait_for(cx, &editor, "initial asset document", |editor| {
         editor.snapshot.is_some()
@@ -314,7 +436,7 @@ fn native_saved_assets_and_image_clipboard_embed_files_and_share_undo() {
     });
     click(cx, &editor, "asset-use-true-0");
     wait_for(cx, &editor, "saved asset insertion", |editor| {
-        editor.elements().iter().any(|element| {
+        editor.elements().any(|element| {
             element["type"] == "image" && element["customData"]["asset"]["id"] == asset_id
         })
     });
@@ -331,7 +453,6 @@ fn native_saved_assets_and_image_clipboard_embed_files_and_share_undo() {
     wait_for(cx, &editor, "asset undo", |editor| {
         editor
             .elements()
-            .iter()
             .all(|element| element["isDeleted"] == true)
     });
 
@@ -343,7 +464,6 @@ fn native_saved_assets_and_image_clipboard_embed_files_and_share_undo() {
     wait_for(cx, &editor, "native image clipboard paste", |editor| {
         editor
             .elements()
-            .iter()
             .filter(|element| element["type"] == "image" && element["isDeleted"] != true)
             .count()
             == 1
@@ -367,7 +487,6 @@ fn native_saved_assets_and_image_clipboard_embed_files_and_share_undo() {
     wait_for(cx, &editor, "clipboard image undo", |editor| {
         editor
             .elements()
-            .iter()
             .all(|element| element["isDeleted"] == true)
     });
     assert!(cx.read_entity(&editor, |editor, _| editor.error.is_none()));
@@ -387,8 +506,8 @@ fn native_close_checks_queued_edits_and_discard_clears_the_shared_document() {
     let _shutdown = QuitOnDrop(app.clone());
     text_input::register_fonts(app.text_system()).unwrap();
     app.update(text_input::bind_keys);
-    let (client, events) = ipc::Client::start(service.socket.clone());
-    let (editor, cx) = app.add_window_view(|window, cx| Editor::new(client, events, window, cx));
+    let (client, events) = service.client();
+    let (editor, cx) = app.add_window_view(|window, cx| service.editor(client, events, window, cx));
     wait_for(cx, &editor, "clean saved document", |editor| {
         editor.snapshot.as_ref().is_some_and(|state| !state.dirty)
     });
@@ -472,8 +591,8 @@ fn native_text_pointer_targets_and_escape_follow_the_actual_hit_element() {
     let _shutdown = QuitOnDrop(app.clone());
     text_input::register_fonts(app.text_system()).unwrap();
     app.update(text_input::bind_keys);
-    let (client, events) = ipc::Client::start(service.socket.clone());
-    let (editor, cx) = app.add_window_view(|window, cx| Editor::new(client, events, window, cx));
+    let (client, events) = service.client();
+    let (editor, cx) = app.add_window_view(|window, cx| service.editor(client, events, window, cx));
     cx.simulate_resize(size(px(1440.), px(900.)));
     wait_for(cx, &editor, "selected original container", |editor| {
         editor.ids() == ["a"]
@@ -491,7 +610,6 @@ fn native_text_pointer_targets_and_escape_follow_the_actual_hit_element() {
         editor.dialog.is_none()
             && editor
                 .elements()
-                .iter()
                 .any(|element| element["originalText"] == "Free label")
     });
     let scene = service.call("get_scene", json!({}));
@@ -511,7 +629,7 @@ fn native_text_pointer_targets_and_escape_follow_the_actual_hit_element() {
         &editor,
         "one undo removes committed free text",
         |editor| {
-            editor.elements().iter().all(|element| {
+            editor.elements().all(|element| {
                 element["originalText"] != "Free label" || element["isDeleted"] == true
             })
         },
@@ -542,7 +660,6 @@ fn native_text_pointer_targets_and_escape_follow_the_actual_hit_element() {
         editor.dialog.is_none()
             && editor
                 .elements()
-                .iter()
                 .any(|element| element["originalText"] == "Bound B")
     });
     let scene = service.call("get_scene", json!({}));
@@ -560,7 +677,6 @@ fn native_text_pointer_targets_and_escape_follow_the_actual_hit_element() {
     wait_for(cx, &editor, "one undo removes B label", |editor| {
         editor
             .elements()
-            .iter()
             .all(|element| element["originalText"] != "Bound B" || element["isDeleted"] == true)
     });
 
@@ -587,13 +703,13 @@ fn native_text_pointer_targets_and_escape_follow_the_actual_hit_element() {
     cx.simulate_keystrokes("escape");
     wait_for(cx, &editor, "double click free text committed", |editor| {
         editor.dialog.is_none()
-            && editor.elements().iter().any(|element| {
+            && editor.elements().any(|element| {
                 element["originalText"] == "Double click" && element["containerId"].is_null()
             })
     });
     cx.simulate_keystrokes("ctrl-z");
     wait_for(cx, &editor, "double click text undo", |editor| {
-        editor.elements().iter().all(|element| {
+        editor.elements().all(|element| {
             element["originalText"] != "Double click" || element["isDeleted"] == true
         })
     });
@@ -655,11 +771,11 @@ fn native_locked_context_menu_and_typed_source_action_preserve_undo() {
     let _shutdown = QuitOnDrop(app.clone());
     text_input::register_fonts(app.text_system()).unwrap();
     app.update(text_input::bind_keys);
-    let (client, events) = ipc::Client::start(service.socket.clone());
-    let (editor, cx) = app.add_window_view(|window, cx| Editor::new(client, events, window, cx));
+    let (client, events) = service.client();
+    let (editor, cx) = app.add_window_view(|window, cx| service.editor(client, events, window, cx));
     cx.simulate_resize(size(px(1440.), px(900.)));
     wait_for(cx, &editor, "locked element snapshot", |editor| {
-        !editor.elements().is_empty()
+        editor.elements().next().is_some()
     });
     let position = cx.read_entity(&editor, |editor, _| {
         let origin = editor.bounds.get().origin;
@@ -680,7 +796,6 @@ fn native_locked_context_menu_and_typed_source_action_preserve_undo() {
     wait_for(cx, &editor, "context menu unlock", |editor| {
         editor
             .elements()
-            .iter()
             .any(|element| element["id"] == "locked" && element["locked"] == false)
     });
     assert_eq!(
@@ -709,7 +824,6 @@ fn native_locked_context_menu_and_typed_source_action_preserve_undo() {
         editor.dialog.is_none()
             && editor
                 .elements()
-                .iter()
                 .any(|element| element["id"] == "locked" && element["opacity"] == 37)
     });
     assert_eq!(
@@ -720,10 +834,64 @@ fn native_locked_context_menu_and_typed_source_action_preserve_undo() {
     wait_for(cx, &editor, "source opacity undo", |editor| {
         editor
             .elements()
-            .iter()
             .any(|element| element["id"] == "locked" && element["opacity"] == 100)
     });
     assert!(cx.read_entity(&editor, |editor, _| editor.error.is_none()));
+    service.call("create_elements", json!({"elements":[{"id":"other","type":"rectangle","x":900,"y":300,"width":120,"height":80}]}));
+    service.call("select", json!({"ids":["locked"]}));
+    wait_for(cx, &editor, "original action target", |e| {
+        e.ids() == ["locked"]
+    });
+    cx.update(|window, cx| editor.update(cx, |e, cx| e.invoke_action("changeOpacity", window, cx)));
+    wait_for(
+        cx,
+        &editor,
+        "pinned source form",
+        |e| matches!(&e.dialog,Some(Dialog::Action{ids,..}) if ids==&["locked"]),
+    );
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input("63");
+    let other_opacity =
+        service.call("get_scene", json!({"ids":["other"]}))["elements"][0]["opacity"].clone();
+    service.call("select", json!({"ids":["other"]}));
+    service.call("set_style", json!({"style":{"opacity":77}}));
+    wait_for(
+        cx,
+        &editor,
+        "agent changed selection during source form",
+        |e| e.ids() == ["other"],
+    );
+    cx.simulate_keystrokes("enter");
+    wait_for(cx, &editor, "stale source form rejected", |e| {
+        e.dialog.is_none()
+            && e.error
+                .as_ref()
+                .is_some_and(|error| error.contains("selection changed"))
+    });
+    let scene = service.call("get_scene", json!({}));
+    for (id, opacity) in [("locked", 100), ("other", 77)] {
+        assert_eq!(
+            scene["elements"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|v| v["id"] == id)
+                .unwrap()["opacity"],
+            opacity
+        );
+    }
+    cx.simulate_keystrokes("ctrl-z");
+    wait_for(
+        cx,
+        &editor,
+        "rejection leaves agent edit as next undo",
+        |e| {
+            e.elements()
+                .any(|v| v["id"] == "locked" && v["opacity"] == 100)
+                && e.elements()
+                    .any(|v| v["id"] == "other" && v["opacity"] == other_opacity)
+        },
+    );
     service.call("discard_changes", json!({}));
 }
 
@@ -747,8 +915,8 @@ fn native_color_hex_and_canvas_eyedropper_commit_one_undoable_draft() {
     let _shutdown = QuitOnDrop(app.clone());
     text_input::register_fonts(app.text_system()).unwrap();
     app.update(text_input::bind_keys);
-    let (client, events) = ipc::Client::start(service.socket.clone());
-    let (editor, cx) = app.add_window_view(|window, cx| Editor::new(client, events, window, cx));
+    let (client, events) = service.client();
+    let (editor, cx) = app.add_window_view(|window, cx| service.editor(client, events, window, cx));
     cx.simulate_resize(size(px(1440.), px(900.)));
     wait_for(cx, &editor, "selected color element", |editor| {
         editor.ids() == ["color"]
@@ -769,14 +937,12 @@ fn native_color_hex_and_canvas_eyedropper_commit_one_undoable_draft() {
         editor.dialog.is_none()
             && editor
                 .elements()
-                .iter()
                 .any(|element| element["strokeColor"] == "#12ab3480")
     });
     cx.simulate_keystrokes("ctrl-z");
     wait_for(cx, &editor, "single color undo", |editor| {
         editor
             .elements()
-            .iter()
             .any(|element| element["strokeColor"] == "#1e1e1e")
     });
 
@@ -816,14 +982,12 @@ fn native_color_hex_and_canvas_eyedropper_commit_one_undoable_draft() {
         editor.dialog.is_none()
             && editor
                 .elements()
-                .iter()
                 .any(|element| element["strokeColor"] == "#ff0000")
     });
     cx.simulate_keystrokes("ctrl-z");
     wait_for(cx, &editor, "one undo removes sampled color", |editor| {
         editor
             .elements()
-            .iter()
             .any(|element| element["strokeColor"] == "#1e1e1e")
     });
     assert!(cx.read_entity(&editor, |editor, _| editor.error.is_none()));
@@ -847,8 +1011,8 @@ fn native_frame_rename_and_color_dialogs_keep_their_targets_during_agent_selecti
     let _shutdown = QuitOnDrop(app.clone());
     text_input::register_fonts(app.text_system()).unwrap();
     app.update(text_input::bind_keys);
-    let (client, events) = ipc::Client::start(service.socket.clone());
-    let (editor, cx) = app.add_window_view(|window, cx| Editor::new(client, events, window, cx));
+    let (client, events) = service.client();
+    let (editor, cx) = app.add_window_view(|window, cx| service.editor(client, events, window, cx));
     cx.simulate_resize(size(px(1440.), px(900.)));
     wait_for(cx, &editor, "selected frame", |e| e.ids() == ["frame"]);
     cx.simulate_keystrokes("enter");
@@ -869,7 +1033,6 @@ fn native_frame_rename_and_color_dialogs_keep_their_targets_during_agent_selecti
     wait_for(cx, &editor, "original frame renamed", |e| {
         e.dialog.is_none()
             && e.elements()
-                .iter()
                 .any(|v| v["id"] == "frame" && v["name"] == "Renamed frame")
     });
     let scene = service.call("get_scene", json!({}));
@@ -888,10 +1051,8 @@ fn native_frame_rename_and_color_dialogs_keep_their_targets_during_agent_selecti
     cx.simulate_keystrokes("ctrl-z");
     wait_for(cx, &editor, "rename undo preserves agent edit", |e| {
         e.elements()
-            .iter()
             .any(|v| v["id"] == "frame" && v["name"] == "Original frame")
             && e.elements()
-                .iter()
                 .any(|v| v["id"] == "other" && v["opacity"] == 63)
     });
 
@@ -912,7 +1073,6 @@ fn native_frame_rename_and_color_dialogs_keep_their_targets_during_agent_selecti
     wait_for(cx, &editor, "color applied to original rectangle", |e| {
         e.dialog.is_none()
             && e.elements()
-                .iter()
                 .any(|v| v["id"] == "other" && v["strokeColor"] == "#123456")
     });
     let scene = service.call("get_scene", json!({}));
@@ -936,7 +1096,6 @@ fn native_frame_rename_and_color_dialogs_keep_their_targets_during_agent_selecti
         "one color undo preserves previous edits",
         |e| {
             e.elements()
-                .iter()
                 .any(|v| v["id"] == "other" && v["strokeColor"] != "#123456" && v["opacity"] == 63)
         },
     );
@@ -955,7 +1114,7 @@ fn native_pointer_queue_preserves_command_barriers_under_backlog() {
     })).collect::<Vec<_>>()}),
     );
     service.call("select", json!({"ids":["queue-0"]}));
-    let (client, events) = ipc::Client::start(service.socket.clone());
+    let (client, events) = service.client();
     let ready = Instant::now();
     loop {
         if let Ok(ipc::Event::State(_)) = events.try_recv() {
@@ -1053,7 +1212,7 @@ fn dropping_native_client_commits_its_text_lease_and_prevents_service_restart() 
     let mut service = Service::start();
     let created = service.call("add_text", json!({"text":"Before","x":10,"y":10}));
     let id = created["ids"][0].as_str().unwrap();
-    let (client, events) = ipc::Client::start(service.socket.clone());
+    let (client, events) = service.client();
     let receive_result = |context| {
         let start = Instant::now();
         loop {
@@ -1179,8 +1338,8 @@ fn native_multipoint_line_and_flowchart_modifier_release_use_source_transactions
     let _shutdown = QuitOnDrop(app.clone());
     text_input::register_fonts(app.text_system()).unwrap();
     app.update(text_input::bind_keys);
-    let (client, events) = ipc::Client::start(service.socket.clone());
-    let (editor, cx) = app.add_window_view(|window, cx| Editor::new(client, events, window, cx));
+    let (client, events) = service.client();
+    let (editor, cx) = app.add_window_view(|window, cx| service.editor(client, events, window, cx));
     cx.simulate_resize(size(px(1440.), px(900.)));
     wait_for(cx, &editor, "line test snapshot", |editor| {
         editor.snapshot.is_some()
@@ -1210,7 +1369,7 @@ fn native_multipoint_line_and_flowchart_modifier_release_use_source_transactions
     cx.simulate_keystrokes("enter");
     wait_for(cx, &editor, "finalized three-point line", |editor| {
         editor.tool() == "selection"
-            && editor.elements().iter().any(|element| {
+            && editor.elements().any(|element| {
                 element["type"] == "line"
                     && element["points"]
                         .as_array()
@@ -1226,7 +1385,6 @@ fn native_multipoint_line_and_flowchart_modifier_release_use_source_transactions
     wait_for(cx, &editor, "single line undo", |editor| {
         editor
             .elements()
-            .iter()
             .all(|element| element["isDeleted"] == true)
     });
 
@@ -1260,7 +1418,6 @@ fn native_multipoint_line_and_flowchart_modifier_release_use_source_transactions
                 .is_some_and(|state| state.ui["flowchartActive"] == false)
                 && editor
                     .elements()
-                    .iter()
                     .filter(|element| element["isDeleted"] != true)
                     .count()
                     == 3
@@ -1283,7 +1440,6 @@ fn native_multipoint_line_and_flowchart_modifier_release_use_source_transactions
     wait_for(cx, &editor, "single flowchart undo", |editor| {
         editor
             .elements()
-            .iter()
             .filter(|element| element["isDeleted"] != true)
             .count()
             == 1
@@ -1308,8 +1464,8 @@ fn native_rapid_draw_tool_change_retains_every_freehand_vertex() {
     let _shutdown = QuitOnDrop(app.clone());
     text_input::register_fonts(app.text_system()).unwrap();
     app.update(text_input::bind_keys);
-    let (client, events) = ipc::Client::start(service.socket.clone());
-    let (editor, cx) = app.add_window_view(|window, cx| Editor::new(client, events, window, cx));
+    let (client, events) = service.client();
+    let (editor, cx) = app.add_window_view(|window, cx| service.editor(client, events, window, cx));
     cx.simulate_resize(size(px(1440.), px(900.)));
     wait_for(cx, &editor, "draw test snapshot", |editor| {
         editor.snapshot.is_some()
@@ -1337,7 +1493,7 @@ fn native_rapid_draw_tool_change_retains_every_freehand_vertex() {
         Modifiers::none(),
     );
     wait_for(cx, &editor, "all freehand vertices", |editor| {
-        editor.elements().iter().any(|element| {
+        editor.elements().any(|element| {
             element["type"] == "freedraw"
                 && element["points"]
                     .as_array()
@@ -1356,7 +1512,6 @@ fn native_rapid_draw_tool_change_retains_every_freehand_vertex() {
     wait_for(cx, &editor, "single freehand undo", |editor| {
         editor
             .elements()
-            .iter()
             .all(|element| element["isDeleted"] == true)
     });
     assert!(cx.read_entity(&editor, |editor, _| editor.error.is_none()));
@@ -1399,21 +1554,15 @@ fn native_file_drop_inserts_pixels_imports_library_and_guards_scene_replacement(
     let _shutdown = QuitOnDrop(app.clone());
     text_input::register_fonts(app.text_system()).unwrap();
     app.update(text_input::bind_keys);
-    let (client, events) = ipc::Client::start(service.socket.clone());
-    let (editor, cx) = app.add_window_view(|window, cx| Editor::new(client, events, window, cx));
+    let (client, events) = service.client();
+    let (editor, cx) = app.add_window_view(|window, cx| service.editor(client, events, window, cx));
     cx.simulate_resize(size(px(1440.), px(900.)));
     wait_for(cx, &editor, "drop test snapshot", |editor| {
-        editor
-            .elements()
-            .iter()
-            .any(|element| element["id"] == "guard")
+        editor.elements().any(|element| element["id"] == "guard")
     });
     drop_file(cx, &editor, &image_path, point(px(800.), px(500.)));
     wait_for(cx, &editor, "plain image drop", |editor| {
-        editor
-            .elements()
-            .iter()
-            .any(|element| element["type"] == "image")
+        editor.elements().any(|element| element["type"] == "image")
     });
     let scene = service.call("get_scene", json!({}));
     let image = scene["elements"]
@@ -1433,7 +1582,6 @@ fn native_file_drop_inserts_pixels_imports_library_and_guards_scene_replacement(
     wait_for(cx, &editor, "single dropped image undo", |editor| {
         editor
             .elements()
-            .iter()
             .all(|element| element["type"] != "image" || element["isDeleted"] == true)
     });
     assert_eq!(
@@ -1523,8 +1671,8 @@ fn native_pinch_after_keyboard_keeps_anchor_and_cancel_restores_viewport_without
     let _shutdown = QuitOnDrop(app.clone());
     text_input::register_fonts(app.text_system()).unwrap();
     app.update(text_input::bind_keys);
-    let (client, events) = ipc::Client::start(service.socket.clone());
-    let (editor, cx) = app.add_window_view(|window, cx| Editor::new(client, events, window, cx));
+    let (client, events) = service.client();
+    let (editor, cx) = app.add_window_view(|window, cx| service.editor(client, events, window, cx));
     cx.simulate_resize(size(px(1440.), px(900.)));
     wait_for(cx, &editor, "pinch test snapshot", |editor| {
         editor.snapshot.is_some()
@@ -1610,8 +1758,8 @@ fn native_library_search_multi_insert_drag_and_remove_keep_content_history_separ
     let _shutdown = QuitOnDrop(app.clone());
     text_input::register_fonts(app.text_system()).unwrap();
     app.update(text_input::bind_keys);
-    let (client, events) = ipc::Client::start(service.socket.clone());
-    let (editor, cx) = app.add_window_view(|window, cx| Editor::new(client, events, window, cx));
+    let (client, events) = service.client();
+    let (editor, cx) = app.add_window_view(|window, cx| service.editor(client, events, window, cx));
     cx.simulate_resize(size(px(1440.), px(900.)));
     wait_for(cx, &editor, "library snapshot", |e| e.snapshot.is_some());
     click(cx, &editor, "library");
@@ -1657,7 +1805,7 @@ fn native_library_search_multi_insert_drag_and_remove_keep_content_history_separ
     }
     click(cx, &editor, "library-insert-selected");
     wait_for(cx, &editor, "two library items inserted", |e| {
-        e.elements().len() == 4
+        e.elements().count() == 4
     });
     assert_eq!(
         service.call("get_selection", json!({}))["ids"]
@@ -1668,11 +1816,11 @@ fn native_library_search_multi_insert_drag_and_remove_keep_content_history_separ
     );
     cx.simulate_keystrokes("ctrl-z");
     wait_for(cx, &editor, "multi-insert removed in one undo", |e| {
-        e.elements().len() == 2
+        e.elements().count() == 2
     });
     assert_eq!(
-        service.call("get_scene", json!({}))["elements"],
-        baseline["elements"]
+        element_content(&service.call("get_scene", json!({}))),
+        element_content(&baseline)
     );
 
     draw(cx, &editor);
@@ -1692,15 +1840,15 @@ fn native_library_search_multi_insert_drag_and_remove_keep_content_history_separ
         cx,
         &editor,
         "selected library items dropped on canvas",
-        |e| e.elements().len() == 4,
+        |e| e.elements().count() == 4,
     );
     cx.simulate_keystrokes("ctrl-z");
     wait_for(cx, &editor, "drop removed in one undo", |e| {
-        e.elements().len() == 2
+        e.elements().count() == 2
     });
     assert_eq!(
-        service.call("get_scene", json!({}))["elements"],
-        baseline["elements"]
+        element_content(&service.call("get_scene", json!({}))),
+        element_content(&baseline)
     );
     click(cx, &editor, "library-remove-selected");
     wait_for(
@@ -1727,8 +1875,8 @@ fn native_library_search_multi_insert_drag_and_remove_keep_content_history_separ
         std::thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(
-        service.call("get_scene", json!({}))["elements"],
-        baseline["elements"]
+        element_content(&service.call("get_scene", json!({}))),
+        element_content(&baseline)
     );
     assert_eq!(service.call("get_state", json!({}))["dirty"], false);
     assert!(cx.read_entity(&editor, |e, _| e.error.is_none()));
@@ -1743,6 +1891,76 @@ fn native_rotated_text_keeps_source_glyphs_and_inverse_pointer_caret_through_one
 #[ignore = "requires a working GPU or software GPU backend"]
 fn native_rotated_text_gpu_pixels_match_editing_layer_order() {
     rotated_text_scenario(true);
+}
+
+#[test]
+fn native_alt_list_duplicate_hands_off_body_selection_and_source_undo_steps() {
+    let service = Service::start();
+    service.call("create_elements",json!({"elements":[{"id":"first","type":"text","text":"1. First","x":620,"y":320,"fontSize":24,"fontFamily":2}]}));
+    let platform = gpui_platform::current_platform(true);
+    let mut app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(14),
+        Some("native_alt_list"),
+        platform.text_system(),
+    );
+    let _shutdown = QuitOnDrop(app.clone());
+    text_input::register_fonts(app.text_system()).unwrap();
+    app.update(text_input::bind_keys);
+    let (client, events) = service.client();
+    let (editor, cx) = app.add_window_view(|window, cx| service.editor(client, events, window, cx));
+    cx.simulate_resize(size(px(1440.), px(900.)));
+    wait_for(cx, &editor, "selected list item", |e| e.ids() == ["first"]);
+    let start = cx.read_entity(&editor, |e, _| {
+        let element = e.elements().find(|v| v["id"] == "first").unwrap();
+        e.bounds.get().origin
+            + point(
+                px(((element["x"].as_f64().unwrap()
+                    + element["width"].as_f64().unwrap() / 2.
+                    + e.scroll.0)
+                    * e.zoom) as f32),
+                px(((element["y"].as_f64().unwrap()
+                    + element["height"].as_f64().unwrap() / 2.
+                    + e.scroll.1)
+                    * e.zoom) as f32),
+            )
+    });
+    let end = start + point(px(120.), px(80.));
+    let alt = Modifiers {
+        alt: true,
+        ..Modifiers::none()
+    };
+    cx.simulate_mouse_down(start, MouseButton::Left, alt);
+    cx.simulate_mouse_move(end, MouseButton::Left, alt);
+    cx.simulate_mouse_up(end, MouseButton::Left, alt);
+    wait_for(cx, &editor, "duplicate list body editor", |e| {
+        matches!(&e.dialog,Some(Dialog::Text{id,..})if id!="first")
+            && e.elements()
+                .any(|v| v["id"] != "first" && v["originalText"] == "2. First")
+    });
+    cx.simulate_input("Second");
+    wait_for(cx, &editor, "only duplicate body replaced", |e| {
+        e.elements()
+            .any(|v| v["id"] != "first" && v["originalText"] == "2. Second")
+    });
+    cx.simulate_keystrokes("escape");
+    wait_for(cx, &editor, "list edit committed", |e| e.dialog.is_none());
+    cx.simulate_keystrokes("ctrl-z");
+    wait_for(cx, &editor, "content undo retains advanced marker", |e| {
+        e.elements()
+            .any(|v| v["id"] != "first" && v["originalText"] == "2. First")
+    });
+    cx.simulate_keystrokes("ctrl-z");
+    wait_for(cx, &editor, "source marker has its own undo", |e| {
+        e.elements().count() == 2 && e.elements().all(|v| v["originalText"] == "1. First")
+    });
+    cx.simulate_keystrokes("ctrl-z");
+    wait_for(cx, &editor, "duplicate undo retains original", |e| {
+        e.elements().count() == 1
+            && e.elements().next().unwrap()["id"] == "first"
+            && e.elements().next().unwrap()["originalText"] == "1. First"
+    });
+    assert!(cx.read_entity(&editor, |e, _| e.error.is_none()));
+    service.call("discard_changes", json!({}));
 }
 
 fn rotated_text_scenario(gpu: bool) {
@@ -1769,8 +1987,8 @@ fn rotated_text_scenario(gpu: bool) {
     let _shutdown = QuitOnDrop(app.clone());
     text_input::register_fonts(app.text_system()).unwrap();
     app.update(text_input::bind_keys);
-    let (client, events) = ipc::Client::start(service.socket.clone());
-    let (editor, cx) = app.add_window_view(|window, cx| Editor::new(client, events, window, cx));
+    let (client, events) = service.client();
+    let (editor, cx) = app.add_window_view(|window, cx| service.editor(client, events, window, cx));
     cx.simulate_resize(size(px(1440.), px(900.)));
     wait_for(cx, &editor, "selected rotated text", |e| {
         e.ids() == ["rotated"]
@@ -1798,7 +2016,6 @@ fn rotated_text_scenario(gpu: bool) {
     cx.simulate_input("Z");
     wait_for(cx, &editor, "typing at rotated leading caret", |e| {
         e.elements()
-            .iter()
             .any(|v| v["id"] == "rotated" && v["originalText"] == "ZABCD")
     });
     assert!(cx.read_entity(&editor, |e, _| {
@@ -1813,12 +2030,11 @@ fn rotated_text_scenario(gpu: bool) {
     cx.simulate_keystrokes("ctrl-z");
     wait_for(cx, &editor, "rotated text one undo", |e| {
         e.elements()
-            .iter()
             .any(|v| v["id"] == "rotated" && v["originalText"] == "ABCD")
     });
     assert_eq!(
-        service.call("get_scene", json!({}))["elements"],
-        before["elements"]
+        element_content(&service.call("get_scene", json!({}))),
+        element_content(&before)
     );
     cx.simulate_keystrokes("enter");
     wait_for(cx, &editor, "Enter selects the existing text", |e| {
@@ -1827,7 +2043,6 @@ fn rotated_text_scenario(gpu: bool) {
     cx.simulate_input("X");
     wait_for(cx, &editor, "typing replaces initial selection", |e| {
         e.elements()
-            .iter()
             .any(|v| v["id"] == "rotated" && v["originalText"] == "X")
     });
     cx.simulate_keystrokes("escape");
@@ -1835,7 +2050,6 @@ fn rotated_text_scenario(gpu: bool) {
     cx.simulate_keystrokes("ctrl-z");
     wait_for(cx, &editor, "replacement one undo", |e| {
         e.elements()
-            .iter()
             .any(|v| v["id"] == "rotated" && v["originalText"] == "ABCD")
     });
     service.call("create_elements",json!({"elements":[{"id":"under","type":"rectangle","x":580,"y":250,"width":250,"height":200,"backgroundColor":"#ffffff","fillStyle":"solid"}]}));
@@ -1846,7 +2060,7 @@ fn rotated_text_scenario(gpu: bool) {
     );
     service.call("select", json!({"ids":["rotated"]}));
     wait_for(cx, &editor, "rotated text above another shape", |e| {
-        e.ids() == ["rotated"] && e.elements().iter().any(|v| v["id"] == "under")
+        e.ids() == ["rotated"] && e.elements().any(|v| v["id"] == "under")
     });
     cx.simulate_keystrokes("enter");
     wait_for(cx, &editor, "45 degree text editor", |e| {
@@ -1888,7 +2102,6 @@ fn rotated_text_scenario(gpu: bool) {
         "Text tool preserves text after the initial point",
         |e| {
             e.elements()
-                .iter()
                 .any(|v| v["id"] == "rotated" && v["originalText"] == "ZABCD")
         },
     );
@@ -1897,14 +2110,13 @@ fn rotated_text_scenario(gpu: bool) {
     cx.simulate_keystrokes("ctrl-z");
     wait_for(cx, &editor, "point edit one undo", |e| {
         e.elements()
-            .iter()
             .any(|v| v["id"] == "rotated" && v["originalText"] == "ABCD")
     });
     if gpu {
         service.call("create_elements",json!({"elements":[{"id":"cover","type":"rectangle","x":600,"y":260,"width":230,"height":240,"backgroundColor":"#cfe2ff","fillStyle":"solid","roughness":0}]}));
         service.call("select", json!({"ids":["rotated"]}));
         wait_for(cx, &editor, "opaque cover above rotated text", |e| {
-            e.ids() == ["rotated"] && e.elements().iter().any(|v| v["id"] == "cover")
+            e.ids() == ["rotated"] && e.elements().any(|v| v["id"] == "cover")
         });
         draw(cx, &editor);
         let before = cx.update(|window, _| {
@@ -1963,6 +2175,601 @@ fn rotated_text_scenario(gpu: bool) {
             e.dialog.is_none()
         });
     }
+    assert!(cx.read_entity(&editor, |e, _| e.error.is_none()));
+    service.call("discard_changes", json!({}));
+}
+
+#[test]
+fn native_interrupted_text_recovery_keeps_a_separate_copy_across_restart() {
+    let service = Service::start();
+    let id = service.call("add_text", json!({"text":"Before","x":500,"y":300}))["ids"][0]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let platform = gpui_platform::current_platform(true);
+    let mut app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(500),
+        Some("text_recovery_takeover"),
+        platform.text_system(),
+    );
+    let _shutdown = QuitOnDrop(app.clone());
+    text_input::register_fonts(app.text_system()).unwrap();
+    app.update(text_input::bind_keys);
+    let (client, events) = service.client();
+    let (editor, cx) = app.add_window_view(|window, cx| service.editor(client, events, window, cx));
+    cx.simulate_resize(size(px(1440.), px(900.)));
+    wait_for(cx, &editor, "selected text", |e| e.ids() == [id.as_str()]);
+    cx.simulate_keystrokes("enter");
+    wait_for(cx, &editor, "active text input", |e| {
+        matches!(e.dialog, Some(Dialog::Text { .. }))
+    });
+    cx.simulate_input("Acknowledged text");
+    wait_for(cx, &editor, "acknowledged text", |e| {
+        e.elements()
+            .any(|v| v["originalText"] == "Acknowledged text")
+    });
+    let (input, session) = cx.read_entity(&editor, |e, _| match &e.dialog {
+        Some(Dialog::Text {
+            input, session_id, ..
+        }) => (input.clone(), session_id.clone()),
+        _ => panic!("No draft"),
+    });
+    service.call(
+        "finish_text_edit",
+        json!({"sessionId":session,"takeover":true}),
+    );
+    service.call("update_elements",json!({"updates":[{"id":id,"fields":{"text":"Agent changed the original","originalText":"Agent changed the original"}}]}));
+    cx.update(|window, cx| {
+        input.update(cx, |input, cx| {
+            input.set_content("Unacknowledged local text", window, cx)
+        })
+    });
+    wait_for(cx, &editor, "recovered draft dialog", |e| {
+        matches!(&e.dialog, Some(Dialog::RecoveredText { .. }))
+    });
+    assert_eq!(
+        service.call("get_scene", json!({}))["elements"][0]["originalText"],
+        "Agent changed the original"
+    );
+    let drafts = text_drafts::TextDrafts::at(service.directory.join("text-drafts"));
+    assert_eq!(
+        drafts
+            .list(&service.directory.join("drawing.excalidraw"))
+            .unwrap()[0]
+            .text,
+        "Unacknowledged local text"
+    );
+    let recovery_input = cx.read_entity(&editor, |e, _| match &e.dialog {
+        Some(Dialog::RecoveredText { input, .. }) => input.clone(),
+        _ => unreachable!(),
+    });
+    cx.update(|window, cx| {
+        recovery_input.update(cx, |input, cx| {
+            input.set_content("Edited recovered draft", window, cx)
+        })
+    });
+    click(cx, &editor, "text-recovery-later");
+    assert!(cx.read_entity(&editor, |e, _| e.dialog.is_none()));
+    assert_eq!(
+        drafts
+            .list(&service.directory.join("drawing.excalidraw"))
+            .unwrap()[0]
+            .text,
+        "Edited recovered draft"
+    );
+    // Recreate the controller exactly as a newly opened native window would.
+    cx.update(|_, cx| {
+        editor.update(cx, |e, cx| {
+            e.text_recovery =
+                text_recovery::RecoveryState::at(service.directory.join("text-drafts"));
+            let snapshot = e.snapshot.clone().unwrap();
+            e.sync_text_recovery(&snapshot);
+            cx.notify();
+        })
+    });
+    wait_for(cx, &editor, "reloaded private draft", |e| {
+        matches!(e.dialog, Some(Dialog::RecoveredText { .. }))
+    });
+    click(cx, &editor, "text-recovery-keep");
+    wait_for(cx, &editor, "explicit recovered copy", |e| {
+        e.dialog.is_none()
+            && e.elements()
+                .any(|v| v["originalText"] == "Edited recovered draft")
+    });
+    let scene = service.call("get_scene", json!({}));
+    assert_eq!(scene["elements"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        scene["elements"][0]["originalText"],
+        "Agent changed the original"
+    );
+    let copy = scene["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["originalText"] == "Edited recovered draft")
+        .unwrap();
+    assert!(copy["containerId"].is_null());
+    assert!(copy["frameId"].is_null());
+    assert_eq!(copy["groupIds"], json!([]));
+    wait_for(cx, &editor, "cleared recovery journal", |_| {
+        drafts
+            .list(&service.directory.join("drawing.excalidraw"))
+            .unwrap()
+            .is_empty()
+    });
+    cx.simulate_keystrokes("ctrl-z");
+    wait_for(cx, &editor, "one recovered-copy undo", |e| {
+        e.elements().count() == 1
+            && e.elements().next().unwrap()["originalText"] == "Agent changed the original"
+    });
+    service.call("discard_changes", json!({}));
+}
+
+#[test]
+fn native_text_after_engine_crash_is_recoverable_without_replaying_it() {
+    let mut service = Service::start();
+    let id = service.call("add_text", json!({"text":"Before","x":500,"y":300}))["ids"][0]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let platform = gpui_platform::current_platform(true);
+    let mut app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(501),
+        Some("text_recovery_crash"),
+        platform.text_system(),
+    );
+    let _shutdown = QuitOnDrop(app.clone());
+    text_input::register_fonts(app.text_system()).unwrap();
+    app.update(text_input::bind_keys);
+    let (client, events) = service.client();
+    let (editor, cx) = app.add_window_view(|window, cx| service.editor(client, events, window, cx));
+    cx.simulate_resize(size(px(1440.), px(900.)));
+    wait_for(cx, &editor, "selected text", |e| e.ids() == [id.as_str()]);
+    cx.simulate_keystrokes("enter");
+    wait_for(cx, &editor, "active text input", |e| {
+        matches!(e.dialog, Some(Dialog::Text { .. }))
+    });
+    cx.simulate_input("Acknowledged text");
+    wait_for(cx, &editor, "acknowledged text", |e| {
+        e.elements()
+            .any(|v| v["originalText"] == "Acknowledged text")
+    });
+    let old_pid = service.child.id();
+    let input = cx.read_entity(&editor, |e, _| match &e.dialog {
+        Some(Dialog::Text { input, .. }) => input.clone(),
+        _ => panic!("No draft"),
+    });
+    service.child.kill().unwrap();
+    service.child.wait().unwrap();
+    cx.update(|window, cx| {
+        input.update(cx, |input, cx| {
+            input.set_content("Unacknowledged text after crash", window, cx)
+        })
+    });
+    wait_for(cx, &editor, "new engine with preserved local draft", |e| {
+        e.snapshot.as_ref().is_some_and(|s| s.engine_pid != old_pid)
+            && matches!(e.dialog, Some(Dialog::RecoveredText { .. }))
+    });
+    assert_eq!(
+        service.call("get_scene", json!({}))["elements"][0]["originalText"],
+        "Acknowledged text"
+    );
+    let drafts = text_drafts::TextDrafts::at(service.directory.join("text-drafts"));
+    assert_eq!(
+        drafts
+            .list(&service.directory.join("drawing.excalidraw"))
+            .unwrap()[0]
+            .text,
+        "Unacknowledged text after crash"
+    );
+    click(cx, &editor, "text-recovery-discard");
+    wait_for(cx, &editor, "explicit discard", |e| e.dialog.is_none());
+    assert!(
+        drafts
+            .list(&service.directory.join("drawing.excalidraw"))
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        service.call("get_scene", json!({}))["elements"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn native_long_dialog_and_offscreen_link_keep_controls_inside_a_tiled_window() {
+    let service = Service::start();
+    service.call("create_elements",json!({"elements":[{"id":"linked","type":"rectangle","x":500,"y":1200,"width":120,"height":80,"link":"https://example.com"}]}));
+    let platform = gpui_platform::current_platform(true);
+    let mut app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(502),
+        Some("tiled_dialogs"),
+        platform.text_system(),
+    );
+    let _shutdown = QuitOnDrop(app.clone());
+    text_input::register_fonts(app.text_system()).unwrap();
+    app.update(text_input::bind_keys);
+    let (client, events) = service.client();
+    let (editor, cx) = app.add_window_view(|window, cx| service.editor(client, events, window, cx));
+    cx.simulate_resize(size(px(956.), px(1050.)));
+    wait_for(cx, &editor, "linked selection", |e| e.ids() == ["linked"]);
+    let link = cx.debug_bounds("follow-link").unwrap();
+    assert!(
+        link.top() >= px(80.) && link.bottom() <= px(1050.),
+        "{link:?}"
+    );
+    let content = (0..60)
+        .map(|i| format!("Node{i} --> Node{}", i + 1))
+        .collect::<Vec<_>>()
+        .join("\n");
+    cx.update(|_, cx| {
+        editor.update(cx, |e, cx| {
+            let input = cx.new(|cx| TextInput::new(&content, cx));
+            e.dialog = Some(Dialog::Mermaid { input });
+            cx.notify();
+        })
+    });
+    draw(cx, &editor);
+    for height in [1050., 500.] {
+        cx.simulate_resize(size(px(956.), px(height)));
+        draw(cx, &editor);
+        let modal = cx.debug_bounds("dialog").unwrap();
+        let body = cx.debug_bounds("dialog-content").unwrap();
+        let done = cx.debug_bounds("dialog-done").unwrap();
+        assert!(
+            modal.top() >= px(0.) && modal.bottom() <= px(height),
+            "modal {modal:?}"
+        );
+        assert!(
+            done.top() >= px(0.) && done.bottom() <= px(height),
+            "done {done:?}"
+        );
+        assert!(
+            body.size.height > px(100.) && body.bottom() <= done.top(),
+            "body {body:?}, done {done:?}"
+        );
+    }
+    click(cx, &editor, "dialog-cancel");
+    wait_for(cx, &editor, "long dialog cancelled", |e| e.dialog.is_none());
+    assert_eq!(
+        service.call("get_scene", json!({}))["elements"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    service.call("discard_changes", json!({}));
+}
+
+#[test]
+fn native_tiled_tool_overflow_keeps_advanced_tools_and_dismissal_reachable() {
+    tiled_tool_scenario(false);
+}
+
+#[test]
+#[ignore = "requires a working GPU or software GPU backend"]
+fn native_tiled_tool_overflow_gpu_capture() {
+    tiled_tool_scenario(true);
+}
+
+fn tiled_tool_scenario(gpu: bool) {
+    let service = Service::start();
+    let platform = gpui_platform::current_platform(true);
+    let dispatcher = TestDispatcher::new(503);
+    let mut app = if gpu {
+        TestAppContext::build_with_renderer(
+            dispatcher,
+            Some("tiled_tools_gpu"),
+            platform.text_system(),
+            Box::new(gpui_platform::current_headless_renderer),
+            assets::Assets,
+        )
+    } else {
+        TestAppContext::build_with_text_system(
+            dispatcher,
+            Some("tiled_tools"),
+            platform.text_system(),
+        )
+    };
+    let _shutdown = QuitOnDrop(app.clone());
+    text_input::register_fonts(app.text_system()).unwrap();
+    app.update(text_input::bind_keys);
+    let (client, events) = service.client();
+    let (editor, cx) = app.add_window_view(|window, cx| service.editor(client, events, window, cx));
+    cx.simulate_resize(size(px(956.), px(1050.)));
+    wait_for(cx, &editor, "tool manifest", |e| e.snapshot.is_some());
+    if gpu && let Some(directory) = std::env::var_os("CUTBOARD_CAPTURE_DIR") {
+        fs::create_dir_all(directory).unwrap();
+    }
+    for width in [956., 640., 480.] {
+        cx.simulate_resize(size(px(width), px(1050.)));
+        draw(cx, &editor);
+        let strip = cx.debug_bounds("tool-strip").unwrap();
+        assert!(
+            strip.left() >= px(240.) && strip.right() <= px(width - 150.),
+            "{strip:?}"
+        );
+        click(cx, &editor, "more-tools");
+        assert!(cx.read_entity(&editor, |e, _| e.more_tools));
+        draw(cx, &editor);
+        let menu = cx.debug_bounds("more-tools-menu").unwrap();
+        assert!(
+            menu.left() >= px(0.) && menu.right() <= px(width),
+            "{menu:?}"
+        );
+        assert!(
+            menu.top() >= px(0.) && menu.bottom() <= px(1050.),
+            "{menu:?}"
+        );
+        if gpu && let Some(directory) = std::env::var_os("CUTBOARD_CAPTURE_DIR") {
+            let image = cx.update(|window, _| {
+                window
+                    .render_to_image()
+                    .expect("Headless GPU readback failed")
+            });
+            image
+                .save(PathBuf::from(directory).join(format!("tools-{width}-gpu.png")))
+                .unwrap();
+        }
+        click(cx, &editor, "more-tool-magicframe");
+        wait_for(cx, &editor, "advanced tool selected", |e| {
+            e.tool() == "magicframe" && !e.more_tools
+        });
+        click(cx, &editor, "more-tools");
+        click(cx, &editor, "more-tools");
+        assert!(cx.read_entity(&editor, |e, _| !e.more_tools));
+        click(cx, &editor, "more-tools");
+        cx.simulate_keystrokes("escape");
+        assert!(cx.read_entity(&editor, |e, _| !e.more_tools && e.tool() == "magicframe"));
+        click(cx, &editor, "more-tools");
+        cx.simulate_click(point(px(width - 20.), px(700.)), Modifiers::none());
+        assert!(cx.read_entity(&editor, |e, _| !e.more_tools));
+    }
+    if gpu {
+        service.call("discard_changes", json!({}));
+        service.call("run_action", json!({"name":"toggleTheme"}));
+        cx.simulate_resize(size(px(956.), px(1050.)));
+        wait_for(cx, &editor, "dark tool menu", |e| {
+            e.snapshot.as_ref().is_some_and(|s| s.ui["theme"] == "dark")
+        });
+        click(cx, &editor, "more-tools");
+        draw(cx, &editor);
+        if let Some(directory) = std::env::var_os("CUTBOARD_CAPTURE_DIR") {
+            cx.update(|window, _| {
+                window
+                    .render_to_image()
+                    .expect("Headless GPU readback failed")
+            })
+            .save(PathBuf::from(directory).join("tools-956-dark-gpu.png"))
+            .unwrap();
+        }
+    }
+    assert!(cx.read_entity(&editor, |e, _| e.error.is_none()));
+}
+#[test]
+fn native_failed_text_journal_blocks_close_and_drawing_switch() {
+    let service = Service::start();
+    let id = service.call("add_text", json!({"text":"Saved original","x":500,"y":300}))["ids"][0]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    service.call("save", json!({}));
+    let blocked = service.directory.join("journal-is-a-file");
+    fs::write(&blocked, b"Existing unrelated file").unwrap();
+    let platform = gpui_platform::current_platform(true);
+    let mut app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(700),
+        Some("failed_text_journal"),
+        platform.text_system(),
+    );
+    let _shutdown = QuitOnDrop(app.clone());
+    text_input::register_fonts(app.text_system()).unwrap();
+    app.update(text_input::bind_keys);
+    let (client, events) = service.client();
+    let (editor, cx) = app.add_window_view(|window, cx| service.editor(client, events, window, cx));
+    cx.simulate_resize(size(px(956.), px(600.)));
+    wait_for(cx, &editor, "saved selected text", |e| {
+        e.ids() == [id.as_str()]
+    });
+    cx.update(|_, cx| {
+        editor.update(cx, |e, _| {
+            e.text_recovery = text_recovery::RecoveryState::at(blocked.clone())
+        })
+    });
+    cx.simulate_keystrokes("enter");
+    wait_for(cx, &editor, "active text", |e| {
+        matches!(e.dialog, Some(Dialog::Text { .. }))
+    });
+    let (input, session) = cx.read_entity(&editor, |e, _| match &e.dialog {
+        Some(Dialog::Text {
+            input, session_id, ..
+        }) => (input.clone(), session_id.clone()),
+        _ => panic!("No active input"),
+    });
+    service.call(
+        "finish_text_edit",
+        json!({"sessionId":session,"takeover":true}),
+    );
+    cx.update(|window, cx| {
+        input.update(cx, |input, cx| {
+            input.set_content("RAM ONLY NEW HUMAN TEXT", window, cx)
+        })
+    });
+    wait_for(cx, &editor, "RAM recovered text", |e| {
+        matches!(e.dialog, Some(Dialog::RecoveredText { .. }))
+    });
+    assert_eq!(
+        service.call("get_scene", json!({}))["elements"][0]["originalText"],
+        "Saved original"
+    );
+    assert_eq!(fs::read(&blocked).unwrap(), b"Existing unrelated file");
+    click(cx, &editor, "text-recovery-later");
+    let close_blocked = cx.update(|window, cx| {
+        editor.update(cx, |e, cx| {
+            assert!(!e.text_recovery_can_close());
+            assert!(!e.request_close(window, cx));
+            e.pending_check.is_none() && e.after_save.is_none() && !e.resume_after_save
+        })
+    });
+    assert!(
+        close_blocked,
+        "Closing scheduled a continuation despite RAM-only recovery"
+    );
+    let open_blocked = cx.update(|_, cx| {
+        editor.update(cx, |e, cx| {
+            e.request_pending(
+                PendingAction::Open(service.directory.join("other.excalidraw")),
+                cx,
+            );
+            e.pending_check.is_none() && e.after_save.is_none() && !e.resume_after_save
+        })
+    });
+    assert!(
+        open_blocked,
+        "Opening another drawing bypassed the RAM-only draft guard"
+    );
+    click(cx, &editor, "text-recovery-open");
+    let input = cx.read_entity(&editor, |e, _| match &e.dialog {
+        Some(Dialog::RecoveredText { input, .. }) => input.clone(),
+        _ => panic!("Missing RAM-only recovery"),
+    });
+    cx.update(|window, cx| {
+        input.update(cx, |input, cx| {
+            input.set_content("Edited while Save As completed", window, cx)
+        });
+        editor.update(cx, |e, cx| {
+            e.after_save = Some(PendingAction::Open(
+                service.directory.join("other.excalidraw"),
+            ));
+            e.resume_after_save = true;
+            cx.notify();
+        });
+    });
+    draw(cx, &editor);
+    assert!(cx.read_entity(&editor, |e, _| e.after_save.is_none()
+        && !e.resume_after_save
+        && e.pending_check.is_none()));
+    click(cx, &editor, "text-recovery-open");
+    assert_eq!(
+        cx.read_entity(&editor, |e, cx| match &e.dialog {
+            Some(Dialog::RecoveredText { input, .. }) => input.read(cx).content.to_string(),
+            _ => panic!("Lost the edited recovery during a file transition"),
+        }),
+        "Edited while Save As completed"
+    );
+    assert_eq!(fs::read(&blocked).unwrap(), b"Existing unrelated file");
+    click(cx, &editor, "text-recovery-discard");
+    wait_for(cx, &editor, "RAM-only draft discarded", |e| {
+        e.dialog.is_none()
+    });
+    assert!(cx.update(|_, cx| editor.update(cx, |e, _| e.text_recovery_can_close())));
+    assert_eq!(fs::read(&blocked).unwrap(), b"Existing unrelated file");
+}
+
+#[test]
+fn native_temporary_lasso_retains_queued_corners_and_never_duplicates_the_pressed_shape() {
+    let service = Service::start();
+    service.call(
+        "create_elements",
+        json!({"elements":[
+            {"id":"pressed","type":"rectangle","x":500,"y":300,"width":50,"height":50},
+            {"id":"enclosed","type":"rectangle","x":650,"y":300,"width":20,"height":20}
+        ]}),
+    );
+    service.call("select", json!({"ids":[]}));
+    let before = service.call("get_scene", json!({}));
+    let platform = gpui_platform::current_platform(true);
+    let mut app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(504),
+        Some("temporary_lasso"),
+        platform.text_system(),
+    );
+    let _shutdown = QuitOnDrop(app.clone());
+    text_input::register_fonts(app.text_system()).unwrap();
+    app.update(text_input::bind_keys);
+    let (client, events) = service.client();
+    let (editor, cx) = app.add_window_view(|window, cx| service.editor(client, events, window, cx));
+    cx.simulate_resize(size(px(1440.), px(900.)));
+    wait_for(cx, &editor, "unselected shapes", |e| {
+        e.snapshot.is_some() && e.ids().is_empty()
+    });
+    let alt = Modifiers {
+        alt: true,
+        ..Modifiers::none()
+    };
+    cx.simulate_mouse_down(
+        point(px(450.), px(250.)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    cx.simulate_mouse_move(
+        point(px(480.), px(250.)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    wait_for(cx, &editor, "box mode permits coalescing", |e| {
+        e.latest_moves
+    });
+    cx.simulate_mouse_move(point(px(480.), px(260.)), MouseButton::Left, alt);
+    wait_for(cx, &editor, "box becomes temporary lasso", |e| {
+        e.tool() == "lasso"
+    });
+    let mut previous = (450., 250.);
+    for target in [(750., 250.), (750., 450.), (450., 450.), (450., 250.)] {
+        for step in 1..=32 {
+            let ratio = step as f32 / 32.;
+            cx.simulate_mouse_move(
+                point(
+                    px(previous.0 + (target.0 - previous.0) * ratio),
+                    px(previous.1 + (target.1 - previous.1) * ratio),
+                ),
+                MouseButton::Left,
+                alt,
+            );
+        }
+        previous = target;
+    }
+    cx.simulate_mouse_up(point(px(450.), px(250.)), MouseButton::Left, alt);
+    wait_for(
+        cx,
+        &editor,
+        "queued lasso corners enclose both shapes",
+        |e| e.tool() == "selection" && e.ids().len() == 2,
+    );
+    assert_eq!(
+        element_content(&service.call("get_scene", json!({}))),
+        element_content(&before)
+    );
+    let modifiers = Modifiers {
+        control: true,
+        alt: true,
+        ..Modifiers::none()
+    };
+    let start = point(px(520.), px(320.));
+    cx.simulate_mouse_down(start, MouseButton::Left, modifiers);
+    for (x, y) in [
+        (620., 250.),
+        (730., 250.),
+        (730., 380.),
+        (620., 380.),
+        (520., 320.),
+    ] {
+        cx.simulate_mouse_move(point(px(x), px(y)), MouseButton::Left, modifiers);
+    }
+    cx.simulate_mouse_up(start, MouseButton::Left, modifiers);
+    wait_for(
+        cx,
+        &editor,
+        "Ctrl Alt uses lasso over an existing shape",
+        |e| e.tool() == "selection" && e.ids() == ["enclosed"],
+    );
+    assert_eq!(
+        element_content(&service.call("get_scene", json!({}))),
+        element_content(&before)
+    );
     assert!(cx.read_entity(&editor, |e, _| e.error.is_none()));
     service.call("discard_changes", json!({}));
 }

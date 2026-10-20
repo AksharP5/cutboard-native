@@ -22,7 +22,7 @@ export const commandSchemas = {
   set_link_url: command({ link: z.string().max(100_000).nullable() }),
   confirm_element_link: empty,
   cancel_element_link: empty,
-  run_action: command({ name: z.string(), data: z.unknown().optional() }),
+  run_action: command({ name: z.string(), data: z.unknown().optional(), expectedSelection: ids.optional() }),
   get_tools: empty,
   get_locales: empty,
   set_language: command({ code: z.string().min(1).max(64) }),
@@ -119,6 +119,11 @@ export function commandManifest() {
   }));
 }
 const descriptions: Record<string, string> = {
+  asset_search: "Find existing public logos or images using query and explicit context. Logo searches use curated indexes by default; research:true uses the installed authenticated Codex CLI, including for photographs. Returns candidates and warnings without placing anything. Inspect preview and entity evidence before importing. Supply jobId to allow cancellation from another request to this engine. Only the supplied query/context are sent for research, never the drawing.",
+  asset_import: "Save a reusable asset and place it in this drawing as one undoable edit. Provide exactly one local path or remote assetUrl. Local files need title. Remote results require title, entity, sourcePageUrl and rationale; retain sourceKind, license, licenseUrl and svgColor when supplied. Forward kind and query from the search request: kind:'logo' trims transparent raster margins, while the default is 'image'. Search context remains request-only. Returns asset metadata and placed element ids.",
+  asset_list: "List the local reusable asset catalog shared across drawings, including stable ids, decoded PNG previews, provenance and catalogRevision. Reading this catalog does not change drawing content or undo history. Use asset_place to insert a saved id.",
+  asset_place: "Place a saved asset id at x/y with optional width, using its locally stored image bytes and provenance. No source download is required. This is one drawing undo step; undoing placement leaves the reusable catalog entry intact.",
+  asset_cancel: "Cancel an active asset_search by its caller-supplied jobId. Send this from another CLI/MCP request to the same drawing engine while the search is pending. Returns cancelled:false when no matching search is running. Cancellation does not change the drawing or remove saved assets.",
   get_locales: "Read upstream languages and the active translation catalog. Language preferences are separate from drawings.",
   set_language: "Change the app language using an upstream language code. This does not change document content or history.",
   get_state: "Read the complete document, UI state, rendered layers, revision, and save status. Pass sinceRevision to avoid unchanged snapshots.",
@@ -149,7 +154,27 @@ export function recoveryJournalPath(file: string) { return join(process.env.XDG_
 export const recoveryJournalSchema = z.object({ version: z.literal(1), filePath: z.string(), diskHash: z.string().regex(/^[a-f0-9]{64}$/).nullable(), savedHash: z.string().regex(/^[a-f0-9]{64}$/), document: z.unknown(), updatedAt: z.number().finite(), textEdit: z.object({ beforeElements: z.array(z.object({ id: z.string() }).passthrough()), createdIds: z.array(z.string()), selectedIds: z.array(z.string()) }).optional() });
 
 export const frameChildrenSchema = ids.default([]);
+const elementMetadataSchema = z.object({ version: z.number().int().nonnegative(), versionNonce: z.number().int(), updated: z.number().int() });
+type ElementMetadata = z.infer<typeof elementMetadataSchema> & { id: string };
+
+/** Validate source-generated counters before a scene or history transaction commits. */
+export function assertElementMetadata(elements: readonly ElementMetadata[]) {
+  let sceneVersion = 0;
+  for (const element of elements) {
+    if (!Number.isSafeInteger(element.version) || element.version < 1) {
+      if (Number.isFinite(element.version) && element.version > Number.MAX_SAFE_INTEGER) throw new EngineError("VERSION_EXHAUSTED", `Element ${element.id} has exhausted its safe version counter; this edit was not committed.`);
+      throw new EngineError("INVALID_ELEMENT_METADATA", `Element ${element.id} version must be a positive safe integer.`);
+    }
+    for (const field of ["versionNonce", "updated"] as const) {
+      if (!Number.isSafeInteger(element[field])) throw new EngineError("INVALID_ELEMENT_METADATA", `Element ${element.id} ${field} must be a finite safe integer.`);
+    }
+    sceneVersion += element.version;
+    if (!Number.isSafeInteger(sceneVersion)) throw new EngineError("VERSION_EXHAUSTED", "The scene has exhausted its safe aggregate version counter; this edit was not committed.");
+  }
+}
+
 export const elementFieldsSchema = z.object({
+  ...elementMetadataSchema.partial().shape,
   type: z.enum(["rectangle", "diamond", "ellipse", "arrow", "line", "freedraw", "text", "image", "frame", "magicframe", "embeddable", "iframe", "stickynote"]).optional(),
   id: z.string().min(1).optional(), x: number.optional(), y: number.optional(), width: number.nonnegative().optional(), height: number.nonnegative().optional(), angle: number.optional(),
   strokeColor: z.string().optional(), backgroundColor: z.string().optional(), strokeWidth: number.nonnegative().max(1000).optional(), roughness: number.min(0).max(2).optional(), opacity: number.min(0).max(100).optional(),

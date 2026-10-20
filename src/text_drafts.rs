@@ -171,6 +171,20 @@ impl TextDrafts {
 
     pub fn remove(&self, id: &str) -> Result<()> {
         validate_id(id)?;
+        ensure!(
+            self.root.is_absolute(),
+            "Text draft directory must be absolute"
+        );
+        // A failed save may leave a RAM-only draft without a journal directory.
+        match fs::symlink_metadata(&self.root) {
+            Ok(metadata) if metadata.is_file() => return Ok(()),
+            Err(error)
+                if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
+            {
+                return Ok(());
+            }
+            _ => {}
+        }
         let directory = self.directory()?;
         if self.read(id)?.is_none() {
             return Ok(());

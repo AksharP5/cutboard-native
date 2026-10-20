@@ -82,7 +82,7 @@ test("changing application language never enters scene persistence or content un
     await store.execute("set_viewport", { zoom: 1.2 }); await store.execute("run_action", { name: "zoomIn" }); await store.execute("select", { ids: ["box"] });
     expect(store.dirty).toBe(false); expect((await store.snapshot()).canUndo).toBe(state.canUndo);
     await store.execute("create_elements", { elements: [{ type: "ellipse", x: 300, y: 0, width: 100, height: 80 }] }); await store.execute("undo");
-    expect(store.document.elements).toHaveLength(1); expect(store.ui.localeRevision).toBe(data.localeRevision); expect(getLanguage().code).toBe("fr-FR");
+    expect(store.document.elements.filter(element => !element.isDeleted)).toHaveLength(1); expect(store.ui.localeRevision).toBe(data.localeRevision); expect(getLanguage().code).toBe("fr-FR");
     await store.execute("discard_changes"); expect(store.ui.localeRevision).toBe(data.localeRevision); expect(store.dirty).toBe(false);
     expect(await readFile(file, "utf8")).not.toContain("localeRevision"); expect(await readFile(file, "utf8")).not.toContain("fr-FR");
   } finally { await rm(directory, { recursive: true, force: true }); }

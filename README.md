@@ -21,6 +21,8 @@ cutboard-native gui
 
 Open a specific drawing with `bun run agent/cli.ts --file drawing.excalidraw gui`. A new file starts an empty drawing. An explicit file has its own engine socket; the default workspace uses `~/.local/share/cutboard-native/Untitled.excalidraw`.
 
+Installation adds **Cutboard Native** to Omarchy's Apps menu, available through Super+Space. Narrow windows keep additional tools in **More options**.
+
 ## Agent control
 
 Every command accepts JSON and uses the same document as the native app. Use `--file` or `--socket` consistently to choose the document.
@@ -33,6 +35,8 @@ bun run agent/cli.ts --file diagram.excalidraw export '{"format":"png","path":"d
 ```
 
 `help METHOD` shows that command's schema. `call METHOD @edits.json` reads parameters from a file. Use `-` to read JSON from stdin. `batch` commits several commands atomically in one undo step. Optional `expectedRevision` rejects edits based on stale state. Mutating requests are never automatically retried.
+
+For selection-based upstream actions, `run_action` also accepts `expectedSelection`, an array of element IDs. A changed selection rejects the action before it can affect a different target.
 
 For MCP, configure a stdio server with executable `bun` and arguments:
 
@@ -56,7 +60,9 @@ cutboard-native --file diagram.excalidraw asset_import '{"path":"./assets/agent-
 cutboard-native --file diagram.excalidraw asset_list
 ```
 
-Import a remote search result with its `assetUrl`, `sourcePageUrl`, `title`, `entity`, `sourceKind`, and `rationale`; published `license`/`licenseUrl` are retained. Add `x`, `y`, and optional `width` for placement. `asset_import` saves and places it in one document undo step. `asset_place` reuses a saved `id`. Local files need `path` and `title`. Your external agent can import images it generated through the same local-file command.
+Import a chosen remote candidate with its `assetUrl`, `sourcePageUrl`, `title`, `entity`, `sourceKind`, and `rationale`. Retain `license`, `licenseUrl`, and `svgColor` when returned. Also forward `kind` and `query` from the search request. Use `"kind":"logo"` for logos so transparent raster margins are trimmed; imports default to `"image"`. Search `context` is request-only and is not stored in asset provenance.
+
+Add `x`, `y`, and optional `width` for placement. You can put these fields and the chosen candidate in a JSON file and run `asset_import @chosen-logo.json`. `asset_import` saves and places it in one document undo step. `asset_place` reuses a saved `id` without downloading again, and Undo leaves the saved catalog entry intact. Local files need `path` and `title`. Your external agent can import images it generated through the same local-file command.
 
 Reusable originals, small PNG previews, and provenance live under `$XDG_DATA_HOME/cutboard-native/assets` (default `~/.local/share`). Imported drawings embed image bytes and provenance, so they continue working without the source website. Inspect candidate previews and identity evidence before use; failed previews are reported in `warnings`. A client can supply `jobId` before research and cancel it from another request. Searches/downloads run outside the document mutation queue.
 
@@ -103,5 +109,7 @@ The test root is limited to this project's tests. Excalidraw's own browser tests
 ## Local state
 
 The engine listens on a user-owned Unix socket in a directory with mode `0700`; socket and lock files use `0600`. It detects duplicate engine owners and external file changes. Save is atomic and refuses unexpected overwrites. Explicit drawings need Save; the default untitled workspace autosaves.
+
+If an engine crash or an agent takeover interrupts native text editing, unconfirmed text appears in **Recover text**. **Keep as new text** creates a separate, undoable copy; **Later** retains the draft for that drawing. Draft journals use `$XDG_STATE_HOME/cutboard-native/text-drafts` (default `~/.local/state`) with private permissions. Recovery does not automatically replay edits or overwrite another client's text. If a draft cannot be saved on disk, closing or switching drawings is blocked until it is kept or discarded.
 
 MIT for original project code. See [third-party notices](THIRD_PARTY_NOTICES.md).

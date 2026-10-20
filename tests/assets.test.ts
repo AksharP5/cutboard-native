@@ -119,7 +119,7 @@ test("real CLI imports and places a local asset through the live engine with one
   const directory = await mkdtemp(join(tmpdir(), "cutboard-asset-engine-"));
   const socket = join(directory, "engine.sock"), file = join(directory, "drawing.excalidraw"), local = join(directory, "agent-result.svg");
   await writeFile(local, svg);
-  const environment = { ...Object.fromEntries(Object.entries(Bun.env).filter((entry): entry is [string, string] => typeof entry[1] === "string")), XDG_DATA_HOME: join(directory, "data") };
+  const environment = { ...Object.fromEntries(Object.entries(Bun.env).filter((entry): entry is [string, string] => typeof entry[1] === "string")), XDG_DATA_HOME: join(directory, "data"), XDG_STATE_HOME: join(directory, "state"), XDG_RUNTIME_DIR: join(directory, "run") };
   const server = Bun.spawn([process.execPath, join(projectRoot, "engine/server.ts"), "--socket", socket, "--file", file], { env: environment, stdout: "ignore", stderr: "pipe" });
   let client: EngineClient | undefined;
   try {
@@ -151,7 +151,7 @@ test("real CLI imports and places a local asset through the live engine with one
 
 test("a different document daemon observes asset catalog changes through an empty scene patch", async () => {
   const directory = await mkdtemp(join(tmpdir(), "cutboard-asset-observer-"));
-  const environment = { ...Object.fromEntries(Object.entries(Bun.env).filter((entry): entry is [string, string] => typeof entry[1] === "string")), XDG_DATA_HOME: join(directory, "data") };
+  const environment = { ...Object.fromEntries(Object.entries(Bun.env).filter((entry): entry is [string, string] => typeof entry[1] === "string")), XDG_DATA_HOME: join(directory, "data"), XDG_STATE_HOME: join(directory, "state"), XDG_RUNTIME_DIR: join(directory, "run") };
   const engines = ["first", "second"].map(name => {
     const socket = join(directory, `${name}.sock`), file = join(directory, `${name}.excalidraw`);
     return { socket, file, process: Bun.spawn([process.execPath, join(projectRoot, "engine/server.ts"), "--socket", socket, "--file", file], { env: environment, stdout: "ignore", stderr: "pipe" }) };

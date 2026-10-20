@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { DocumentStore } from "../engine/document";
 import { startServer } from "../engine/server";
 import { commandManifest, parseRequest, recoveryJournalPath } from "../engine/protocol";
-import { createNativeCanvas, isArrowElement, LinearElementEditor, Scene, computeBoundTextPosition, getBoundTextMaxWidth, isBoundToContainer, isTextElement } from "../engine/upstream";
+import { createNativeCanvas, isArrowElement, LinearElementEditor, Scene, computeBoundTextPosition, getBoundTextMaxWidth, isBoundToContainer, isTextElement, type ExcalidrawElement } from "../engine/upstream";
 import { claimDocument } from "../engine/ownership";
 import { LibraryStore } from "../engine/library";
 import { LocaleStore } from "../engine/locale";
@@ -14,6 +14,8 @@ const temporary: string[] = [];
 afterEach(async () => { await Promise.all(temporary.splice(0).map(path => rm(path, { recursive: true, force: true }))); });
 async function directory() { const path = await mkdtemp(join(tmpdir(), "cutboard-engine-")); temporary.push(path); return path; }
 const rectangle = (id: string, x = 0) => ({ id, type: "rectangle", x, y: 0, width: 100, height: 80 });
+const liveElements = (elements: readonly ExcalidrawElement[]) => elements.filter(element => !element.isDeleted);
+const sceneContent = (elements: readonly ExcalidrawElement[]) => liveElements(elements).map(({ version: _version, versionNonce: _nonce, updated: _updated, index: _index, boundElements, ...element }) => JSON.parse(JSON.stringify({ ...element, boundElements: boundElements ?? [] })) as unknown);
 
 describe("shared document commands", () => {
   test("document kernel locks protect custom sockets and saved-copy targets", async () => {
@@ -71,7 +73,7 @@ describe("shared document commands", () => {
       expect((await stat(join(folder, "cutboard-native", "recovery"))).mode & 0o777).toBe(0o700);
       expect(JSON.parse(await readFile(path, "utf8")).elements).toHaveLength(1);
       const recovered = await DocumentStore.open(path);
-      expect(recovered.document.elements.map(el => el.id)).toEqual(["saved", "unsaved"]);
+      expect(liveElements(recovered.document.elements).map(el => el.id)).toEqual(["saved", "unsaved"]);
       expect(recovered.document.elements.find(el => el.id === "unsaved")!.x).toBe(200);
       expect(recovered.dirty).toBe(true);
       await writeFile(path, (await readFile(path, "utf8")) + " ");
@@ -104,7 +106,7 @@ describe("shared document commands", () => {
     if (image.type !== "image" || !image.fileId) throw new Error("Missing inserted image");
     expect(String(target.document.files[image.fileId]!.dataURL)).toBe(`data:image/png;base64,${data}`);
     expect([image.x, image.y]).toEqual([50, 40]);
-    await target.execute("undo"); expect(target.document.elements).toHaveLength(0);
+    await target.execute("undo"); expect(liveElements(target.document.elements)).toHaveLength(0);
   });
   test("injected library changes stay outside scene history and preserve legacy extensions", async () => {
     const folder = await directory(), library = new LibraryStore(join(folder, "library"));
@@ -148,16 +150,17 @@ describe("shared document commands", () => {
     expect(frame.id).not.toBe("frame"); expect(child.frameId).toBe(frame.id);
     const label = target.document.elements.find(el => el.type === "text");
     expect(label?.type === "text" && label.containerId).toBe(child.id);
-    expect(Math.min(...target.document.elements.map(el => el.x))).toBe(300);
-    await target.execute("undo"); expect(target.document.elements).toEqual([]);
+    expect(Math.min(...liveElements(target.document.elements).map(el => el.x))).toBe(300);
+    await target.execute("undo"); expect(liveElements(target.document.elements)).toEqual([]);
+    const beforeBatch = structuredClone(target.document);
     await expect(target.execute("batch", { commands: [
       { method: "library_insert", params: { id: framed.id } },
       { method: "update_elements", params: { updates: [{ id: "missing", fields: { x: 1 } }] } },
     ] })).rejects.toThrow("Unknown element");
-    expect(target.document.elements).toEqual([]); expect(target.dirty).toBe(false);
+    expect(target.document).toEqual(beforeBatch); expect(target.dirty).toBe(false);
     await target.execute("batch", { commands: [{ method: "library_insert", params: { id: framed.id } }, { method: "library_insert", params: { id: separate.id } }] });
-    expect(target.document.elements).toHaveLength(4);
-    await target.execute("undo"); expect(target.document.elements).toEqual([]);
+    expect(liveElements(target.document.elements)).toHaveLength(4);
+    await target.execute("undo"); expect(liveElements(target.document.elements)).toEqual([]);
   });
   test("discard reloads current disk changes and removes live and recovered edits", async () => {
     const folder = await directory(), path = join(folder, "drawing.excalidraw"), originalStateHome = process.env.XDG_STATE_HOME;
@@ -171,18 +174,18 @@ describe("shared document commands", () => {
       const external = JSON.parse(await readFile(path, "utf8")); external.elements[0].x = 75;
       await writeFile(path, JSON.stringify(external));
       await store.execute("discard_changes");
-      expect(store.document.elements.map(el => [el.id, el.x])).toEqual([["original", 75]]);
+      expect(liveElements(store.document.elements).map(el => [el.id, el.x])).toEqual([["original", 75]]);
       expect(store.dirty).toBe(false);
       expect(await Bun.file(recoveryJournalPath(path)).exists()).toBe(false);
-      await store.execute("undo"); expect(store.document.elements).toHaveLength(1);
+      await store.execute("undo"); expect(liveElements(store.document.elements)).toHaveLength(1);
       const reopened = await DocumentStore.open(path);
-      expect(reopened.document.elements).toHaveLength(1);
+      expect(liveElements(reopened.document.elements)).toHaveLength(1);
       expect(reopened.recovery).toBeNull();
       await store.execute("create_elements", { elements: [rectangle("retained")] });
       await store.persistRecovery();
       await writeFile(path, "broken JSON");
       await expect(store.execute("discard_changes")).rejects.toThrow();
-      expect(store.document.elements).toHaveLength(2);
+      expect(liveElements(store.document.elements)).toHaveLength(2);
       expect(await Bun.file(recoveryJournalPath(path)).exists()).toBe(true);
     } finally {
       if (originalStateHome === undefined) delete process.env.XDG_STATE_HOME; else process.env.XDG_STATE_HOME = originalStateHome;
@@ -196,16 +199,45 @@ describe("shared document commands", () => {
     await imported.execute("create_elements", { elements: [rectangle("b", 300)] }); await imported.execute("save", { path: importedPath });
     await store.execute("import_file", { path: importedPath });
     expect(store.filePath).toBe(path); expect(store.dirty).toBe(true);
-    expect(store.document.elements.map(el => el.id)).toEqual(["b"]);
-    await store.execute("undo"); expect(store.document.elements.map(el => el.id)).toEqual(["a"]);
+    expect(liveElements(store.document.elements).map(el => el.id)).toEqual(["b"]);
+    await store.execute("undo"); expect(liveElements(store.document.elements).map(el => el.id)).toEqual(["a"]);
     await store.execute("redo");
     const copied = await store.execute("save", { path: copyPath }) as { copy: boolean; filePath: string };
     expect(copied).toMatchObject({ copy: true, filePath: path }); expect(store.dirty).toBe(true);
     expect(JSON.parse(await readFile(path, "utf8")).elements[0].id).toBe("a");
-    expect(JSON.parse(await readFile(copyPath, "utf8")).elements[0].id).toBe("b");
+    expect(liveElements(JSON.parse(await readFile(copyPath, "utf8")).elements)[0]!.id).toBe("b");
     await store.execute("save"); expect(store.dirty).toBe(false);
-    expect(JSON.parse(await readFile(path, "utf8")).elements[0].id).toBe("b");
+    expect(liveElements(JSON.parse(await readFile(path, "utf8")).elements)[0]!.id).toBe("b");
     expect((await store.execute("ping") as { filePath: string }).filePath).toBe(path);
+  });
+  test("replacement import history restores saved content, lower-version IDs, files and extensions", async () => {
+    const folder = await directory(), path = join(folder, "owned.excalidraw"), importedPath = join(folder, "import.excalidraw");
+    const store = new DocumentStore({ type: "excalidraw", version: 2, source: "initial", elements: [], files: {}, appState: {}, futureEnvelope: { value: "initial" } });
+    await store.execute("create_elements", { elements: [rectangle("shared")] });
+    for (const x of [10, 20, 30]) await store.execute("update_elements", { updates: [{ id: "shared", fields: { x } }] });
+    await store.execute("save", { path });
+    const version = store.document.elements[0]!.version;
+    const imported = new DocumentStore({ type: "excalidraw", version: 2, source: "external", elements: [], files: {}, appState: {}, futureEnvelope: { value: "imported" } });
+    await imported.execute("create_elements", { elements: [rectangle("shared", 900)] });
+    await imported.execute("paste_image", { data: createNativeCanvas(2, 2).toBuffer("image/png").toString("base64"), mimeType: "image/png", x: 1200, y: 0 });
+    Reflect.set(imported.document.appState, "futureState", { values: [1, 2] });
+    await imported.execute("save", { path: importedPath });
+    await store.execute("import_file", { path: importedPath });
+    expect(store.document.elements.find(el => el.id === "shared")!.version).toBeGreaterThan(version);
+    expect(store.document.elements.find(el => el.id === "shared")!.x).toBe(900);
+    expect(Object.keys(store.document.files)).toHaveLength(1); expect(store.dirty).toBe(true);
+    await store.execute("undo");
+    expect(store.document.elements.find(el => el.id === "shared")!.x).toBe(30);
+    expect(store.document.futureEnvelope).toEqual({ value: "initial" }); expect(Object.keys(store.document.files)).toHaveLength(0);
+    expect(Reflect.get(store.document.appState, "futureState")).toBeUndefined(); expect(store.dirty).toBe(false);
+    await store.execute("redo");
+    expect(store.document.futureEnvelope).toEqual({ value: "imported" }); expect(Object.keys(store.document.files)).toHaveLength(1);
+    expect(Reflect.get(store.document.appState, "futureState")).toEqual({ values: [1, 2] }); expect(store.dirty).toBe(true);
+    expect(store.document.elements.some(el => el.isDeleted)).toBe(false);
+    await store.execute("run_action", { name: "zoomIn" });
+    expect(Reflect.get(store.document.appState, "futureState")).toEqual({ values: [1, 2] });
+    await store.execute("undo"); expect(Reflect.get(store.document.appState, "futureState")).toBeUndefined();
+    await store.execute("redo"); expect(Reflect.get(store.document.appState, "futureState")).toEqual({ values: [1, 2] });
   });
   test("clipboard image bytes remain embedded and share undo", async () => {
     const store = new DocumentStore(), data = createNativeCanvas(8, 4).toBuffer("image/png").toString("base64");
@@ -216,7 +248,7 @@ describe("shared document commands", () => {
     expect(String(store.document.files[image.fileId]!.dataURL)).toBe(`data:image/png;base64,${data}`);
     await expect(store.execute("paste_image", { data: "not base64", mimeType: "image/png" })).rejects.toThrow("Expected base64");
     await store.execute("undo");
-    expect(store.document.elements).toHaveLength(0);
+    expect(liveElements(store.document.elements)).toHaveLength(0);
     expect(Object.keys(store.document.files)).toHaveLength(0);
   });
   test("source shortcuts, tool locking and cancellation preserve committed history", async () => {
@@ -227,7 +259,7 @@ describe("shared document commands", () => {
     await store.execute("ui.pointer", { phase: "down", x: 0, y: 0 });
     await store.execute("ui.pointer", { phase: "move", x: 100, y: 100 });
     await store.execute("cancel_gesture");
-    expect(store.document.elements).toHaveLength(0);
+    expect(liveElements(store.document.elements)).toHaveLength(0);
     await store.execute("set_tool", { tool: "rectangle", locked: true });
     await store.execute("ui.pointer", { phase: "down", x: 0, y: 0 });
     await store.execute("ui.pointer", { phase: "up", x: 100, y: 100 });
@@ -237,19 +269,19 @@ describe("shared document commands", () => {
     await store.execute("ui.pointer", { phase: "up", x: 300, y: 100 });
     expect(store.ui.tool).toBe("selection");
     await store.execute("ui.key", { key: "z", ctrl: true });
-    expect(store.document.elements).toHaveLength(1);
-    await store.execute("undo"); expect(store.document.elements).toHaveLength(0);
+    expect(liveElements(store.document.elements)).toHaveLength(1);
+    await store.execute("undo"); expect(liveElements(store.document.elements)).toHaveLength(0);
   });
   test("frame skeletons default to no children and reject malformed children atomically", async () => {
     const store = new DocumentStore();
     await store.execute("create_elements", { elements: [{ id: "frame", type: "frame", width: 200, height: 150, name: "Empty frame" }, { id: "magic", type: "magicframe", x: 300, width: 200, height: 150 }] });
-    expect(store.document.elements.map(el => el.type)).toEqual(["frame", "magicframe"]);
+    expect(liveElements(store.document.elements).map(el => el.type)).toEqual(["frame", "magicframe"]);
     const before = structuredClone(store.document), revision = store.revision;
     for (const children of ["invalid", {}, [42], [null], ["missing"]]) {
       await expect(store.execute("create_elements", { elements: [rectangle("not-added"), { id: "bad", type: "frame", children }] })).rejects.toThrow();
       expect(store.document).toEqual(before); expect(store.revision).toBe(revision);
     }
-    await store.execute("undo"); expect(store.document.elements).toEqual([]);
+    await store.execute("undo"); expect(liveElements(store.document.elements)).toEqual([]);
   });
   test("source frame membership follows creation and frame movement", async () => {
     const store = new DocumentStore();
@@ -295,17 +327,18 @@ describe("shared document commands", () => {
     expect(store.ui.flowchartPendingIds).toHaveLength(4);
     await store.execute("ui.key", { phase: "up", key: "Control" });
     expect(store.ui.flowchartActive).toBe(false);
-    expect(store.document.elements).toHaveLength(5);
+    expect(liveElements(store.document.elements)).toHaveLength(5);
     const arrows = store.document.elements.filter(isArrowElement);
     expect(arrows.every(el => el.elbowed && el.startBinding?.elementId === "parent" && !!el.endBinding)).toBe(true);
     expect(store.document.elements.find(el => el.id === "parent")!.boundElements?.map(el => el.id).sort()).toEqual(arrows.map(el => el.id).sort());
     await store.execute("ui.key", { key: "ArrowLeft", alt: true });
     expect(store.ui.selectedIds).toEqual(["parent"]);
     await store.execute("ui.key", { phase: "up", key: "Alt" });
-    await store.execute("undo"); expect(store.document.elements).toEqual(before);
+    await store.execute("undo"); expect(sceneContent(store.document.elements)).toEqual(sceneContent(before));
+    const afterUndo = structuredClone(store.document.elements);
     await store.execute("ui.key", { key: "ArrowDown", ctrl: true });
     await store.execute("ui.key", { key: "Escape" });
-    expect(store.ui.flowchartActive).toBe(false); expect(store.document.elements).toEqual(before);
+    expect(store.ui.flowchartActive).toBe(false); expect(store.document.elements).toEqual(afterUndo);
     snapshot = await store.snapshot();
     if ("unchanged" in snapshot) throw new Error("Expected snapshot");
     expect(snapshot.layers).toHaveLength(1);
@@ -316,12 +349,12 @@ describe("shared document commands", () => {
     await store.execute("ui.key", { key: "ArrowDown", ctrl: true }, { clientId: "native" });
     await expect(store.execute("ui.key", { key: "ArrowUp", ctrl: true }, { clientId: "other" })).rejects.toThrow("Another connected client");
     await store.execute("create_elements", { elements: [rectangle("agent", 800)] });
-    expect(store.document.elements).toHaveLength(4);
-    await store.execute("undo"); expect(store.document.elements).toHaveLength(3);
-    await store.execute("undo"); expect(store.document.elements.map(el => el.id)).toEqual(["parent"]);
+    expect(liveElements(store.document.elements)).toHaveLength(4);
+    await store.execute("undo"); expect(liveElements(store.document.elements)).toHaveLength(3);
+    await store.execute("undo"); expect(liveElements(store.document.elements).map(el => el.id)).toEqual(["parent"]);
     await store.execute("ui.key", { key: "ArrowDown", ctrl: true }, { clientId: "native" });
     expect(await store.releaseClient("native")).toBe(true);
-    expect(store.ui.flowchartActive).toBe(false); expect(store.document.elements).toHaveLength(1);
+    expect(store.ui.flowchartActive).toBe(false); expect(liveElements(store.document.elements)).toHaveLength(1);
   });
   test("failed source point movement cancels its gesture and preserves preceding agent history", async () => {
     const store = new DocumentStore();
@@ -338,7 +371,7 @@ describe("shared document commands", () => {
     } finally { LinearElementEditor.handlePointDragging = original; }
     expect(store.document.elements).toEqual(committed); expect(store.revision).toBeGreaterThan(revision);
     await store.execute("undo"); expect(store.document.elements[0]!.x).toBe(0);
-    await store.execute("redo"); expect(store.document.elements).toEqual(committed);
+    await store.execute("redo"); expect(sceneContent(store.document.elements)).toEqual(sceneContent(committed));
   });
   test("a failed multi-point preview removes only its uncommitted drawing", async () => {
     const store = new DocumentStore();
@@ -353,7 +386,7 @@ describe("shared document commands", () => {
       await expect(store.execute("ui.pointer", { phase: "move", x: 300, y: 100 })).rejects.toThrow("The gesture was canceled");
     } finally { LinearElementEditor.handlePointerMove = original; }
     expect(store.document.elements).toEqual(committed); expect(store.ui.multiElementId).toBeUndefined();
-    await store.execute("undo"); expect(store.document.elements).toEqual([]);
+    await store.execute("undo"); expect(liveElements(store.document.elements)).toEqual([]);
   });
   test("click-built lines preview trailing points and finalize as one undo", async () => {
     const store = new DocumentStore();
@@ -371,7 +404,7 @@ describe("shared document commands", () => {
     expect(line.points.map(p => [...p])).toEqual([[0, 0], [100, 0], [100, 100]]);
     expect(store.ui.multiElementId).toBeUndefined();
     expect(store.ui.tool).toBe("selection");
-    await store.execute("undo"); expect(store.document.elements).toHaveLength(0);
+    await store.execute("undo"); expect(liveElements(store.document.elements)).toHaveLength(0);
     await store.execute("redo"); expect(store.document.elements.filter(el => !el.isDeleted)).toHaveLength(1);
   });
   test("click-built polygons close with source geometry and Escape keeps committed points", async () => {
@@ -446,6 +479,8 @@ describe("shared document commands", () => {
     await store.execute("ui.key", { key: "Escape" });
     expect(store.ui.linearEditing).toBe(false);
     await store.execute("undo");
+    expect(store.ui.linearEditing).toBe(true);
+    await store.execute("undo");
     const original = store.document.elements[0]!;
     if (original.type !== "line") throw new Error("Missing line");
     expect(original.points.map(point => [...point])).toEqual([[0, 0], [200, 0]]);
@@ -460,17 +495,18 @@ describe("shared document commands", () => {
     await store.execute("ui.pointer", { phase: "down", x, y });
     await store.execute("ui.pointer", { phase: "move", x: x + 300, y: y + 80 });
     await store.execute("ui.pointer", { phase: "up", x: x + 300, y: y + 80 });
-    expect(store.document.elements.every(el => el.width > 100 && el.height > 80)).toBe(true);
+    expect(liveElements(store.document.elements).every(el => el.width > 100 && el.height > 80)).toBe(true);
     expect(store.document.elements[1]!.x).toBeGreaterThan(200);
     await store.execute("undo");
-    expect(store.document.elements.map(el => [el.x, el.width, el.height])).toEqual([[0, 100, 80], [200, 100, 80]]);
+    expect(liveElements(store.document.elements).map(el => [el.x, el.width, el.height])).toEqual([[0, 100, 80], [200, 100, 80]]);
   });
   test("nested groups enter on double-click, select within the edited group, and unwind with Escape", async () => {
     const store = new DocumentStore();
+    const filled = { backgroundColor: "#ff0000", fillStyle: "solid" };
     await store.execute("create_elements", { elements: [
-      { ...rectangle("a"), groupIds: ["inner", "outer"] },
-      { ...rectangle("b", 180), groupIds: ["outer"] },
-      { ...rectangle("c", 360), groupIds: ["inner", "outer"] },
+      { ...rectangle("a"), ...filled, groupIds: ["inner", "outer"] },
+      { ...rectangle("b", 180), ...filled, groupIds: ["outer"] },
+      { ...rectangle("c", 360), ...filled, groupIds: ["inner", "outer"] },
     ] });
     const click = async (x: number, clickCount = 1) => {
       await store.execute("ui.pointer", { phase: "down", x, y: 40, clickCount });
@@ -485,12 +521,15 @@ describe("shared document commands", () => {
     await store.execute("ui.key", { key: "Escape" }); expect(store.document.appState.editingGroupId).toBe("outer"); expect(store.ui.selectedIds).toEqual(["a", "c"]);
     await store.execute("ui.key", { key: "Escape" }); expect(store.document.appState.editingGroupId).toBeNull(); expect(store.ui.selectedIds).toEqual(["a", "b", "c"]);
     await store.execute("ui.key", { key: "Escape" }); expect(store.ui.selectedIds).toEqual([]);
-    expect(store.document.elements).toHaveLength(3); expect(store.ui.textSessionId).toBeUndefined();
-    await store.execute("undo"); expect(store.document.elements).toEqual([]);
+    expect(liveElements(store.document.elements)).toHaveLength(3); expect(store.ui.textSessionId).toBeUndefined();
+    await store.execute("undo"); expect(store.ui.selectedIds).toEqual(["a", "b", "c"]);
+    await store.execute("undo"); expect(store.document.appState.editingGroupId).toBe("outer");
+    await store.execute("undo"); expect(store.document.appState.editingGroupId).toBe("inner");
+    await store.execute("undo"); expect(liveElements(store.document.elements)).toEqual([]);
   });
   test("source Ctrl-click drills into a nested group and clicking outside exits editing", async () => {
     const store = new DocumentStore();
-    await store.execute("create_elements", { elements: [{ ...rectangle("a"), groupIds: ["inner", "outer"] }, { ...rectangle("b", 180), groupIds: ["inner", "outer"] }, rectangle("outside", 400)] });
+    await store.execute("create_elements", { elements: [{ ...rectangle("a"), groupIds: ["inner", "outer"] }, { ...rectangle("b", 180), groupIds: ["inner", "outer"] }, rectangle("outside", 400)].map(element => ({ ...element, backgroundColor: "#ff0000", fillStyle: "solid" })) });
     await store.execute("select", { ids: [] });
     for (const phase of ["down", "up"]) await store.execute("ui.pointer", { phase, x: 40, y: 40, ctrl: true });
     expect(store.ui.selectedIds).toEqual(["a"]); expect(store.document.appState.editingGroupId).toBe("inner");
@@ -498,7 +537,7 @@ describe("shared document commands", () => {
     expect(store.ui.selectedIds).toEqual(["a", "b"]); expect(store.document.appState.editingGroupId).toBe("inner");
     for (const phase of ["down", "up"]) await store.execute("ui.pointer", { phase, x: 440, y: 40 });
     expect(store.ui.selectedIds).toEqual(["outside"]); expect(store.document.appState.editingGroupId).toBeNull();
-    await store.execute("undo"); expect(store.document.elements).toEqual([]);
+    await store.execute("undo"); expect(liveElements(store.document.elements)).toEqual([]);
   });
   test("Alt-click cycles overlapping source selection units without creating elements", async () => {
     const store = new DocumentStore();
@@ -509,7 +548,7 @@ describe("shared document commands", () => {
     };
     for (const id of ["middle", "bottom", "top"]) { await click({ alt: true }); expect(store.ui.selectedIds).toEqual([id]); }
     await click({ alt: true, clickCount: 2 });
-    expect(store.document.elements).toHaveLength(3); expect(store.ui.editingTextId).toBeUndefined();
+    expect(liveElements(store.document.elements)).toHaveLength(3); expect(store.ui.editingTextId).toBeUndefined();
     await store.execute("update_elements", { updates: ["bottom", "middle"].map(id => ({ id, fields: { groupIds: ["group"] } })) });
     await store.execute("select", { ids: ["top"] });
     await click({ alt: true }); expect(store.ui.selectedIds).toEqual(["bottom", "middle"]);
@@ -519,8 +558,8 @@ describe("shared document commands", () => {
     for (const id of ["bottom", "middle"]) {
       await click({ alt: true }); expect(store.ui.selectedIds).toEqual([id]); expect(store.document.appState.editingGroupId).toBe("group");
     }
-    await store.execute("undo"); expect(store.document.elements.every(el => el.groupIds.length === 0)).toBe(true);
-    await store.execute("undo"); expect(store.document.elements).toEqual([]);
+    await store.execute("undo"); expect(liveElements(store.document.elements).every(el => el.groupIds.length === 0)).toBe(true);
+    await store.execute("undo"); expect(liveElements(store.document.elements)).toEqual([]);
   });
   test("Alt-drag duplicates the original selection only after the source threshold with one undo", async () => {
     const store = new DocumentStore();
@@ -538,7 +577,7 @@ describe("shared document commands", () => {
     await store.execute("ui.pointer", { phase: "move", x: 60, y: 70, alt: true });
     await store.execute("ui.pointer", { phase: "move", x: 80, y: 90, alt: true });
     await store.execute("ui.pointer", { phase: "up", x: 80, y: 90, alt: true });
-    expect(store.document.elements).toHaveLength(count * 2);
+    expect(liveElements(store.document.elements)).toHaveLength(count * 2);
     const originals = new Set(before.map(el => el.id)), copies = store.document.elements.filter(el => !originals.has(el.id));
     for (const original of before) expect(store.document.elements.find(el => el.id === original.id)).toMatchObject({ x: original.x, y: original.y });
     const container = copies.find(el => el.type === "rectangle" && el.boundElements?.some(bound => bound.type === "text"))!;
@@ -548,8 +587,8 @@ describe("shared document commands", () => {
     const arrow = copies.find(isArrowElement)!;
     expect(copies.map(el => el.id)).toContain(arrow.startBinding!.elementId); expect(copies.map(el => el.id)).toContain(arrow.endBinding!.elementId);
     expect(store.ui.selectedIds).not.toContain(label!.id);
-    await store.execute("undo"); expect(store.document.elements).toEqual(before);
-    await store.execute("redo"); expect(store.document.elements).toHaveLength(count * 2);
+    await store.execute("undo"); expect(sceneContent(store.document.elements)).toEqual(sceneContent(before));
+    await store.execute("redo"); expect(liveElements(store.document.elements)).toHaveLength(count * 2);
   });
   test("Alt-drag duplicates the selected unit beneath the topmost hit and excludes bound labels from cycling", async () => {
     const store = new DocumentStore();
@@ -562,11 +601,11 @@ describe("shared document commands", () => {
     expect(store.ui.selectedIds).toEqual(["selected"]);
     await store.execute("ui.pointer", { phase: "move", x: 70, y: 60, alt: true });
     await store.execute("ui.pointer", { phase: "up", x: 70, y: 60, alt: true });
-    expect(store.document.elements).toHaveLength(5);
+    expect(liveElements(store.document.elements)).toHaveLength(5);
     const copy = store.document.elements.find(el => el.id === store.ui.selectedIds[0])!;
     expect(copy).toMatchObject({ type: "rectangle", x: 40, y: 30 }); expect(copy.boundElements).toHaveLength(1);
     expect(store.document.elements.find(el => el.id === "top")).toMatchObject({ x: 10, y: 10, width: 100, height: 80 });
-    await store.execute("undo"); expect(store.document.elements).toEqual(before);
+    await store.execute("undo"); expect(sceneContent(store.document.elements)).toEqual(sceneContent(before));
   });
   test("Alt-click on a resize handle cycles while a deliberate Alt-resize keeps its center", async () => {
     const store = new DocumentStore();
@@ -580,7 +619,7 @@ describe("shared document commands", () => {
     await store.execute("ui.pointer", { phase: "down", x: 113, y: 60, alt: true });
     await store.execute("ui.pointer", { phase: "move", x: 153, y: 60, alt: true });
     await store.execute("ui.pointer", { phase: "up", x: 153, y: 60, alt: true });
-    expect(store.ui.selectedIds).toEqual(["middle"]); expect(store.document.elements).toHaveLength(2);
+    expect(store.ui.selectedIds).toEqual(["middle"]); expect(liveElements(store.document.elements)).toHaveLength(2);
     expect(store.document.elements.find(el => el.id === "middle")).toMatchObject({ x: -30, width: 180 });
   });
   test("competing keys and replacement pointer presses commit gestures before their own undo steps", async () => {
@@ -596,14 +635,14 @@ describe("shared document commands", () => {
     await store.execute("ui.key", { key: "ArrowRight" }, agent);
     await store.execute("cancel_gesture", {}, human);
     await store.execute("undo"); expect(store.document.elements.find(el => el.id === copyId)).toMatchObject({ x: 50, y: 40 });
-    await store.execute("undo"); expect(store.document.elements).toEqual(original);
+    await store.execute("undo"); expect(sceneContent(store.document.elements)).toEqual(sceneContent(original));
     await store.execute("ui.pointer", { phase: "down", x: 30, y: 30, alt: true }, human);
     await store.execute("ui.pointer", { phase: "move", x: 80, y: 70, alt: true }, human);
     await store.execute("ui.pointer", { phase: "down", x: 330, y: 30 }, agent);
     await store.execute("ui.pointer", { phase: "move", x: 350, y: 30 }, agent);
     await store.execute("ui.pointer", { phase: "up", x: 350, y: 30 }, agent);
-    await store.execute("undo"); expect(store.document.elements).toHaveLength(3); expect(store.document.elements.find(el => el.id === "b")!.x).toBe(300);
-    await store.execute("undo"); expect(store.document.elements).toEqual(original);
+    await store.execute("undo"); expect(liveElements(store.document.elements)).toHaveLength(3); expect(store.document.elements.find(el => el.id === "b")!.x).toBe(300);
+    await store.execute("undo"); expect(sceneContent(store.document.elements)).toEqual(sceneContent(original));
   });
   test("Alt-duplicated list items commit the source marker step and hand off its content selection", async () => {
     const store = new DocumentStore(), human = { clientId: "human" };
@@ -616,9 +655,9 @@ describe("shared document commands", () => {
     expect(store.ui.editingTextId).toBe(result.elementId); expect(store.ui.textSelection).toEqual([3, 8]);
     await store.execute("finish_text_edit", { sessionId: result.sessionId, cancel: true }, human);
     await store.execute("undo");
-    expect(store.document.elements).toHaveLength(2);
+    expect(liveElements(store.document.elements)).toHaveLength(2);
     expect(store.document.elements.find(el => el.id === result.elementId)).toMatchObject({ originalText: "1. First", x: 50, y: 50 });
-    await store.execute("undo"); expect(store.document.elements).toEqual(original);
+    await store.execute("undo"); expect(sceneContent(store.document.elements)).toEqual(sceneContent(original));
   });
   test("interrupted Alt-list duplication commits source history without opening another client's editor", async () => {
     const store = new DocumentStore(), human = { clientId: "human" }, agent = { clientId: "agent" };
@@ -631,8 +670,8 @@ describe("shared document commands", () => {
     await store.execute("undo");
     expect(store.document.elements.some(el => isTextElement(el) && el.originalText === "2. First")).toBe(true);
     await store.execute("undo");
-    expect(store.document.elements.every(el => isTextElement(el) && el.originalText === "1. First")).toBe(true);
-    await store.execute("undo"); expect(store.document.elements).toEqual(original);
+    expect(liveElements(store.document.elements).every(el => isTextElement(el) && el.originalText === "1. First")).toBe(true);
+    await store.execute("undo"); expect(sceneContent(store.document.elements)).toEqual(sceneContent(original));
   });
   test("disconnect finalizes an owned gesture and releases it for the next client", async () => {
     const store = new DocumentStore(), human = { clientId: "human" }, agent = { clientId: "agent" };
@@ -642,8 +681,8 @@ describe("shared document commands", () => {
     expect(await store.releaseClient(human.clientId)).toBe(true); expect(store.ui.editingTextId).toBeUndefined();
     await store.execute("ui.pointer", { phase: "down", x: 500, y: 500 }, agent);
     await store.execute("cancel_gesture", {}, agent);
-    await store.execute("undo"); expect(store.document.elements).toHaveLength(2);
-    await store.execute("undo"); expect(store.document.elements).toHaveLength(1);
+    await store.execute("undo"); expect(liveElements(store.document.elements)).toHaveLength(2);
+    await store.execute("undo"); expect(liveElements(store.document.elements)).toHaveLength(1);
     await store.execute("set_tool", { tool: "line" });
     await store.execute("ui.pointer", { phase: "down", x: 400, y: 200 }, human);
     await store.execute("ui.pointer", { phase: "up", x: 400, y: 200 }, human);
@@ -682,6 +721,27 @@ describe("shared document commands", () => {
       await expect(store.execute("set_style", { ids: ["kept", id], style: { strokeColor: "#ff0000" } })).rejects.toThrow(`Unknown element: ${id}`);
       expect(store.document).toEqual(before.document); expect(store.ui).toEqual(before.ui); expect(store.revision).toBe(before.revision);
     }
+  });
+  test("source action selection guards fail before finalizing a gesture and allow unrelated edits", async () => {
+    const store = new DocumentStore();
+    await store.execute("create_elements", { elements: [rectangle("target"), rectangle("other", 300)] });
+    await store.execute("select", { ids: ["target"] });
+    await store.execute("ui.pointer", { phase: "down", x: 40, y: 40 });
+    await store.execute("ui.pointer", { phase: "move", x: 80, y: 40 });
+    const before = { document: structuredClone(store.document), ui: structuredClone(store.ui), revision: store.revision };
+    await expect(store.execute("run_action", { name: "changeStrokeColor", data: { color: "#ff0000" }, expectedSelection: ["other"] })).rejects.toMatchObject({ code: "SELECTION_CONFLICT" });
+    expect(store.document).toEqual(before.document); expect(store.ui).toEqual(before.ui); expect(store.revision).toBe(before.revision);
+    await store.execute("cancel_gesture"); expect(store.document.elements.find(el => el.id === "target")!.x).toBe(0);
+    const revision = store.revision;
+    await store.execute("update_elements", { updates: [{ id: "other", fields: { strokeColor: "#0000ff" } }] });
+    expect(store.revision).toBeGreaterThan(revision);
+    await store.execute("run_action", { name: "changeStrokeColor", data: { color: "#ff0000" }, expectedSelection: ["target", "target"] });
+    expect(store.document.elements.find(el => el.id === "target")!.strokeColor).toBe("#ff0000");
+    await store.execute("undo");
+    expect(store.document.elements.find(el => el.id === "target")!.strokeColor).toBe("#1e1e1e");
+    expect(store.document.elements.find(el => el.id === "other")!.strokeColor).toBe("#0000ff");
+    await store.execute("undo"); expect(store.document.elements.find(el => el.id === "other")!.strokeColor).toBe("#1e1e1e");
+    await store.execute("undo"); expect(liveElements(store.document.elements)).toEqual([]);
   });
   test("explicitly selected locked elements retain source style and keyboard behavior", async () => {
     const store = new DocumentStore();
@@ -771,13 +831,13 @@ describe("shared document commands", () => {
     await store.execute("ui.pointer", { phase: "down", x: 0, y: 0 });
     for (const [x, y] of [[50, 0], [100, 0], [150, 0], [200, 0], [200, 50], [200, 100], [200, 150], [150, 150], [100, 150], [50, 150], [0, 150], [0, 100], [0, 50], [0, 0]]) await store.execute("ui.pointer", { phase: "move", x, y });
     await store.execute("set_tool", { tool: "selection" });
-    expect(store.document.elements.map(el => el.type)).toEqual(["rectangle"]);
+    expect(liveElements(store.document.elements).map(el => el.type)).toEqual(["rectangle"]);
     await store.execute("ui.pointer", { phase: "up", x: 0, y: 0 });
-    expect(store.document.elements).toHaveLength(1);
-    await store.execute("undo"); expect(store.document.elements).toHaveLength(0);
+    expect(liveElements(store.document.elements)).toHaveLength(1);
+    await store.execute("undo"); expect(liveElements(store.document.elements)).toHaveLength(0);
     await store.execute("set_tool", { tool: "autoshape" });
     await store.execute("run_action", { name: "finalize" });
-    expect(store.document.elements).toHaveLength(0);
+    expect(liveElements(store.document.elements)).toHaveLength(0);
   });
   test("batch create is atomic and exactly one undo operation", async () => {
     const store = new DocumentStore();
@@ -831,7 +891,7 @@ describe("shared document commands", () => {
     await store.execute("undo");
     expect(store.document.elements.find(el => el.id === "a")!.x).toBe(0);
     await store.execute("undo");
-    expect(store.document.elements).toHaveLength(0);
+    expect(liveElements(store.document.elements)).toHaveLength(0);
   });
   test("Enter follows source text, linear, image-crop, and frame editing branches", async () => {
     const store = new DocumentStore();
@@ -891,13 +951,13 @@ describe("shared document commands", () => {
     await store.execute("ui.key", { key: "escape" });
     expect(store.document.elements.some(el => el.type === "text" && el.text === "hello")).toBe(true);
     await store.execute("undo");
-    expect(store.document.elements).toHaveLength(0);
+    expect(liveElements(store.document.elements)).toHaveLength(0);
   });
   test("duplicate remaps group and binding references", async () => {
     const store = new DocumentStore();
     await store.execute("create_elements", { elements: [rectangle("a"), rectangle("b", 300)] });
     await store.execute("connect", { fromId: "a", toId: "b" });
-    const originals = store.document.elements.map(el => el.id);
+    const originals = liveElements(store.document.elements).map(el => el.id);
     await store.execute("group", { ids: originals });
     await store.execute("duplicate", { ids: originals });
     const copiedArrow = store.document.elements.find(el => el.type === "arrow" && !originals.includes(el.id));
@@ -925,7 +985,7 @@ describe("shared document commands", () => {
     const store = new DocumentStore();
     await store.execute("create_elements", { elements: [rectangle("a"), rectangle("b", 300)] });
     await store.execute("connect", { fromId: "a", toId: "b", label: "request" });
-    await store.execute("select", { ids: store.document.elements.map(el => el.id) });
+    await store.execute("select", { ids: liveElements(store.document.elements).map(el => el.id) });
     const copied = await store.execute("cut") as { text: string };
     expect(store.document.elements.filter(el => !el.isDeleted)).toHaveLength(0);
     await store.execute("paste", { text: copied.text, x: 500, y: 200 });
@@ -949,7 +1009,7 @@ describe("shared document commands", () => {
     await store.execute("create_elements", { elements: [rectangle("agent", 400)] });
     await store.execute("ui.pointer", { phase: "up", x: 90, y: 80 });
     await store.execute("undo");
-    expect(store.document.elements.map(el => el.id)).toEqual(["a"]);
+    expect(liveElements(store.document.elements).map(el => el.id)).toEqual(["a"]);
     expect(store.document.elements[0]!.x).toBe(20);
     await store.execute("undo");
     expect(store.document.elements[0]!.x).toBe(0);
@@ -980,7 +1040,7 @@ describe("shared document commands", () => {
       const geometry = snapshot.ui.editingTextGeometry!, text = store.document.elements.find(el => el.id === result.elementId);
       if (!text || !isTextElement(text)) throw new Error("Missing editing text");
       const container = id === "free" ? null : store.document.elements.find(el => el.id === id)!;
-      const point = container && isBoundToContainer(text) ? computeBoundTextPosition(container, text, new Map(store.document.elements.map(el => [el.id, el]))) : text;
+      const point = container && isBoundToContainer(text) ? computeBoundTextPosition(container, text, new Map(liveElements(store.document.elements).map(el => [el.id, el]))) : text;
       expect([geometry.x, geometry.y]).toEqual([point.x, point.y]);
       expect([geometry.width, geometry.height]).toEqual([text.width, text.height]);
       expect(geometry.center).toEqual({ x: point.x + text.width / 2, y: point.y + text.height / 2 });
@@ -1013,11 +1073,29 @@ describe("shared document commands", () => {
     await expect(store.execute("update_text", { sessionId: session.sessionId, text: "Stale" })).rejects.toThrow("ended or changed");
     expect(store.document.elements[0]!.type).toBe("text");
     await store.execute("undo");
-    expect(store.document.elements).toHaveLength(0);
+    expect(liveElements(store.document.elements)).toHaveLength(0);
     const canceled = await store.execute("begin_text_edit", { x: 5, y: 5 }) as { sessionId: string };
     await store.execute("update_text", { sessionId: canceled.sessionId, text: "Discard" });
     await store.execute("finish_text_edit", { sessionId: canceled.sessionId, cancel: true });
-    expect(store.document.elements).toHaveLength(0);
+    expect(liveElements(store.document.elements)).toHaveLength(0);
+  });
+  test("switching tools finishes only the owning client's text edit", async () => {
+    const store = new DocumentStore(), native = { clientId: "native" }, agent = { clientId: "agent" };
+    const session = await store.execute("begin_text_edit", { x: 50, y: 40 }, native) as { sessionId: string };
+    await store.execute("update_text", { sessionId: session.sessionId, text: "Last characters" }, native);
+    await expect(store.execute("set_tool", { tool: "rectangle" }, agent)).rejects.toThrow("another connected client");
+    expect(store.ui.editingTextId).toBeDefined();
+    await store.execute("set_tool", { tool: "rectangle" }, native);
+    expect(store.ui.editingTextId).toBeUndefined();
+    expect(store.ui.tool).toBe("rectangle");
+    expect(liveElements(store.document.elements).some(el => el.type === "text" && el.originalText === "Last characters")).toBe(true);
+    await store.execute("undo", {}, native);
+    expect(liveElements(store.document.elements)).toHaveLength(0);
+    await store.execute("begin_text_edit", { x: 100, y: 100 }, native);
+    await store.execute("set_tool", { tool: "ellipse" }, native);
+    expect(store.ui.editingTextId).toBeUndefined();
+    expect(store.ui.tool).toBe("ellipse");
+    expect(liveElements(store.document.elements)).toHaveLength(0);
   });
   test("text leases protect writers and draft recovery retains one undo step", async () => {
     const folder = await directory(), stateHome = process.env.XDG_STATE_HOME;
@@ -1034,11 +1112,11 @@ describe("shared document commands", () => {
       const recovered = await DocumentStore.open(path);
       expect(recovered.document.elements.some(el => el.type === "text" && el.originalText === "Recovered draft")).toBe(true);
       expect(recovered.ui.editingTextId).toBeUndefined();
-      await recovered.execute("undo"); expect(recovered.document.elements).toHaveLength(0);
+      await recovered.execute("undo"); expect(liveElements(recovered.document.elements)).toHaveLength(0);
       expect(await store.releaseClient("agent")).toBe(false);
       expect(await store.releaseClient("native")).toBe(true);
       await store.execute("create_elements", { elements: [rectangle("after-disconnect")] }, agent);
-      await store.execute("undo"); await store.execute("undo"); expect(store.document.elements).toHaveLength(0);
+      await store.execute("undo"); await store.execute("undo"); expect(liveElements(store.document.elements)).toHaveLength(0);
     } finally {
       if (stateHome === undefined) delete process.env.XDG_STATE_HOME; else process.env.XDG_STATE_HOME = stateHome;
     }
@@ -1117,7 +1195,7 @@ describe("shared document commands", () => {
     await store.execute("set_tool", { tool: "rectangle" });
     await store.execute("ui.pointer", { phase: "down", x: 0, y: 0 });
     await store.execute("ui.pointer", { phase: "up", x: 100, y: 100 });
-    expect(store.document.elements).toHaveLength(0);
+    expect(liveElements(store.document.elements)).toHaveLength(0);
     await store.execute("set_interface", { viewMode: false, searchOpen: true, statsOpen: true });
     expect(store.ui.viewMode).toBe(false);
     expect(store.ui.searchOpen).toBe(true);

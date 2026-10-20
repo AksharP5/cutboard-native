@@ -24,6 +24,9 @@ function item(store: DocumentStore, id = "a") {
   return element;
 }
 const live = (store: DocumentStore) => store.document.elements.filter(element => !element.isDeleted);
+function content(store: DocumentStore) {
+  return structuredClone(live(store).map(({ version: _version, versionNonce: _nonce, updated: _updated, index: _index, ...element }) => element));
+}
 const rectangle = (id: string, x = 0, y = 0) => ({ id, type: "rectangle", x, y, width: 100, height: 80 });
 type Fixture = "shape" | "text" | "bound" | "arrow" | "line" | "freehand" | "image" | "three" | "frame";
 async function fixture(type: Fixture = "shape") {
@@ -68,12 +71,12 @@ test("property actions change the intended element and preserve content undo", a
   const failures: string[] = [];
   for (const entry of cases) {
     try {
-      const store = await fixture(entry.fixture); const before = structuredClone(store.document.elements);
+      const store = await fixture(entry.fixture); const before = content(store);
       await action(store, entry.name, entry.data);
       const target = entry.fixture === "bound" ? live(store).find(isTextElement) : item(store);
       expect(target).toMatchObject(entry.patch);
-      expect(store.document.elements).not.toEqual(before);
-      await store.execute("undo"); expect(store.document.elements).toEqual(before);
+      expect(content(store)).not.toEqual(before);
+      await store.execute("undo"); expect(content(store)).toEqual(before);
     } catch (error) { failures.push(`${entry.name}: ${error instanceof Error ? error.message : String(error)}`); }
   }
   const text = await fixture("text"); const original = item(text).height;
@@ -93,10 +96,10 @@ test("ordering, geometry, groups, locks, and style clipboard act on source selec
   const transforms = ["alignTop", "alignBottom", "alignLeft", "alignRight", "alignVerticallyCentered", "alignHorizontallyCentered", "distributeHorizontally", "distributeVertically", "flipHorizontal", "flipVertical"];
   for (const name of transforms) {
     try {
-      const store = await fixture(name.startsWith("flip") ? "arrow" : "three"); const before = structuredClone(store.document.elements);
-      await action(store, name); expect(store.document.elements).not.toEqual(before);
-      expect(live(store)).toHaveLength(before.length); await action(store, "undo"); expect(store.document.elements).toEqual(before);
-      await action(store, "redo"); expect(store.document.elements).not.toEqual(before);
+      const store = await fixture(name.startsWith("flip") ? "arrow" : "three"); const before = content(store);
+      await action(store, name); expect(content(store)).not.toEqual(before);
+      expect(live(store)).toHaveLength(before.length); await action(store, "undo"); expect(content(store)).toEqual(before);
+      await action(store, "redo"); expect(content(store)).not.toEqual(before);
     } catch (error) { failures.push(`${name}: ${error instanceof Error ? error.message : String(error)}`); }
   }
   for (const [name, selected, expected] of [["sendBackward", "b", ["b", "a", "c"]], ["sendToBack", "c", ["c", "a", "b"]], ["bringForward", "a", ["b", "a", "c"]], ["bringToFront", "a", ["b", "c", "a"]]] as const) {
@@ -129,8 +132,8 @@ test("text wrapping, frames, and linear/crop editor state preserve document inva
   await action(store, "toggleWrap"); expect(live(store).map(element => element.id).sort()).toEqual(original.map(element => element.id).sort());
 
   const frame = await fixture("frame"); await action(frame, "selectAllElementsInFrame"); expect(frame.ui.selectedIds.sort()).toEqual(["a", "b"]);
-  await frame.execute("select", { ids: ["frame"] }); const before = structuredClone(frame.document.elements);
-  await action(frame, "removeAllElementsFromFrame"); expect(item(frame).frameId).toBeNull(); await action(frame, "undo"); expect(frame.document.elements).toEqual(before);
+  await frame.execute("select", { ids: ["frame"] }); const before = content(frame);
+  await action(frame, "removeAllElementsFromFrame"); expect(item(frame).frameId).toBeNull(); await action(frame, "undo"); expect(content(frame)).toEqual(before);
   await action(frame, "updateFrameRendering"); expect(frame.document.appState.frameRendering?.enabled).toBe(false);
   const wrapping = await fixture("three"); await action(wrapping, "wrapSelectionInFrame"); const wrappedFrame = live(wrapping).find(element => element.type === "frame"); expect(wrappedFrame).toBeDefined(); expect(item(wrapping).frameId).toBe(wrappedFrame!.id);
   await wrapping.execute("select", { ids: ["a", "b", "c"] }); await action(wrapping, "wrapSelectionInFrame"); expect(live(wrapping).some(element => element.type === "frame")).toBe(false);
@@ -173,8 +176,8 @@ test("clipboard, files, history, clear, and libraries perform their native effec
   const store = await fixture("bound");
   const copied = z.object({ text: z.string() }).parse(await action(store, "copy")); expect(JSON.parse(copied.text).type).toBe("excalidraw/clipboard");
   expect(z.object({ text: z.string() }).parse(await action(store, "copyText")).text).toBe("Bound\nlabel");
-  const before = structuredClone(store.document.elements);
-  await action(store, "cut"); expect(live(store)).toHaveLength(0); await action(store, "undo"); expect(store.document.elements).toEqual(before);
+  const before = content(store);
+  await action(store, "cut"); expect(live(store)).toHaveLength(0); await action(store, "undo"); expect(content(store)).toEqual(before);
   await action(store, "paste", { text: copied.text, x: 300, y: 100 }); expect(live(store)).toHaveLength(before.length * 2);
   for (const [name, format] of [["copyAsPng", "png"], ["copyAsSvg", "svg"]] as const) {
     const result = z.object({ mimeType: z.string(), data: z.string(), clipboard: z.object({ data: z.string() }) }).parse(await action(store, name));
@@ -190,7 +193,7 @@ test("clipboard, files, history, clear, and libraries perform their native effec
   expect(store.filePath).toBe(saved); expect(live(store)).toHaveLength(1); expect(live(store)[0]?.type).toBe("text");
   await store.execute("select", { ids: ["a"] }); const deepLink = z.object({ text: z.string() }).parse(await action(store, "copyElementLink"));
   expect(new URL(deepLink.text).searchParams.get("document")).toBe(saved);
-  const beforeClear = structuredClone(store.document.elements); await action(store, "clearCanvas"); expect(live(store)).toHaveLength(0); await action(store, "undo"); expect(store.document.elements).toEqual(beforeClear);
+  const beforeClear = content(store); await action(store, "clearCanvas"); expect(live(store)).toHaveLength(0); await action(store, "undo"); expect(content(store)).toEqual(beforeClear);
 });
 
 test("every advertised local action has an exercised representative case", async () => {
