@@ -347,6 +347,15 @@ fn receive(
         }
         let event = match message["event"].as_str() {
             Some("ready") => Event::Ready,
+            Some("error") => Event::Error(format!(
+                "{}: {}",
+                message["error"]["code"]
+                    .as_str()
+                    .context("Browser error has no code")?,
+                message["error"]["message"]
+                    .as_str()
+                    .context("Browser error has no message")?,
+            )),
             Some("frame") => {
                 let mut frame: Frame = serde_json::from_value(message)?;
                 frame.read_pixels(&mut reader)?;
@@ -379,6 +388,7 @@ mod tests {
         let mut input = b"{\"event\":\"ready\"}\n{\"event\":\"frame\",\"sequence\":1,\"generation\":7,\"width\":2,\"height\":1,\"stride\":8,\"byteLength\":8}\n".to_vec();
         input.extend(pixels);
         input.extend(b"{\"id\":2,\"result\":true}\n");
+        input.extend(b"{\"event\":\"error\",\"error\":{\"code\":\"UNAVAILABLE\",\"message\":\"WebKitGTK is required\"}}\n");
         receive(input.as_slice(), &sender, &pending).unwrap();
         assert!(matches!(receiver.try_recv().unwrap(), Event::Ready));
         let Event::Frame(frame) = receiver.try_recv().unwrap() else {
@@ -394,6 +404,9 @@ mod tests {
                 result: Ok(Value::Bool(true))
             }
         ));
+        assert!(
+            matches!(receiver.try_recv().unwrap(),Event::Error(message) if message=="UNAVAILABLE: WebKitGTK is required")
+        );
         for (width, height, stride, length) in [
             (0, 1, 0, 0),
             (16_385, 1, 65_540, 65_540),
