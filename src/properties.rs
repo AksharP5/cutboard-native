@@ -89,6 +89,7 @@ fn choices(
                     (*label).to_owned(),
                     selected.as_ref() == Some(&value),
                 )
+                .block_mouse_except_scroll()
                 .debug_selector(|| format!("property:{key}:{value}"))
                 .px_2()
                 .py_1()
@@ -172,6 +173,7 @@ fn field(
             format!("{}: {value}", editor.locale.label(label)),
             false,
         )
+        .block_mouse_except_scroll()
         .debug_selector(|| format!("edit-property:{key}"))
         .px_2()
         .py_1()
@@ -190,6 +192,7 @@ fn action(
             label.to_owned(),
             false,
         )
+        .block_mouse_except_scroll()
         .debug_selector(|| format!("property-action:{name}"))
         .px_2()
         .py_1()
@@ -305,6 +308,7 @@ pub fn inspector(editor: &Editor, cx: &mut Context<Editor>) -> Div {
                                 .text("labels.convertToCode", "Convert to code"),
                             false,
                         )
+                        .block_mouse_except_scroll()
                         .debug_selector(|| "generation-begin".to_owned())
                         .on_click(cx.listener(move |editor, _, _, _| {
                             editor
@@ -338,6 +342,7 @@ pub fn inspector(editor: &Editor, cx: &mut Context<Editor>) -> Div {
                     .child(
                         editor
                             .button("generation-cancel", "Cancel", false)
+                            .block_mouse_except_scroll()
                             .debug_selector(|| "generation-cancel".to_owned())
                             .on_click(cx.listener(move |editor, _, _, _| {
                                 editor
@@ -359,6 +364,7 @@ pub fn inspector(editor: &Editor, cx: &mut Context<Editor>) -> Div {
                                     .text("labels.copySource", "Copy source to clipboard"),
                                 false,
                             )
+                            .block_mouse_except_scroll()
                             .debug_selector(|| "generation-copy-source".to_owned())
                             .on_click(cx.listener(move |editor, _, _, cx| {
                                 let source = editor
@@ -379,6 +385,7 @@ pub fn inspector(editor: &Editor, cx: &mut Context<Editor>) -> Div {
                     .child(
                         editor
                             .button("generation-fullscreen", "Enter fullscreen", false)
+                            .block_mouse_except_scroll()
                             .debug_selector(|| "generation-fullscreen".to_owned())
                             .on_click(cx.listener(move |editor, _, window, cx| {
                                 editor.request_browser_fullscreen(fullscreen_id.clone());
@@ -655,6 +662,7 @@ pub fn inspector(editor: &Editor, cx: &mut Context<Editor>) -> Div {
                                         format!("{label} {name}"),
                                         false,
                                     )
+                                    .block_mouse_except_scroll()
                                     .px_2()
                                     .py_1()
                                     .on_click(cx.listener(move |editor, _, _, _| {
@@ -678,6 +686,7 @@ pub fn inspector(editor: &Editor, cx: &mut Context<Editor>) -> Div {
                                         label,
                                         false,
                                     )
+                                    .block_mouse_except_scroll()
                                     .px_2()
                                     .py_1()
                                     .on_click(cx.listener(move |editor, _, _, _| {
@@ -691,7 +700,7 @@ pub fn inspector(editor: &Editor, cx: &mut Context<Editor>) -> Div {
         if image {
             body = body.child(heading(editor, "Image"))
                 .child(action(editor, cx, "cropEditor", "Crop image"))
-                .child(editor.button("uncrop-image", "Reset crop", false).px_2().py_1().on_click(cx.listener(|editor, _, _, _| {
+                .child(editor.button("uncrop-image", "Reset crop", false).block_mouse_except_scroll().px_2().py_1().on_click(cx.listener(|editor, _, _, _| {
                     let commands = editor.elements().filter(|element| element["type"] == "image" && element["id"].as_str().is_some_and(|id| editor.ids().iter().any(|selected| selected == id)))
                         .map(|element| json!({"method":"uncrop_image","params":{"id":element["id"]}})).collect::<Vec<_>>();
                     if !commands.is_empty() { editor.client.send("batch", json!({"commands":commands})); }

@@ -217,6 +217,7 @@ impl Editor {
             if !layout.lock {
                 menu = menu.child(
                     self.button("more-tool-lock", lock_label, locked)
+                        .block_mouse_except_scroll()
                         .flex_shrink_0()
                         .on_click(cx.listener(|editor, _, window, cx| {
                             editor.client.send(
@@ -232,6 +233,7 @@ impl Editor {
             for &(tool, name, shortcut) in hidden {
                 menu = menu.child(
                     self.button(format!("more-tool-{tool}"), "", self.tool() == tool)
+                        .block_mouse_except_scroll()
                         .debug_selector(move || format!("more-tool-{tool}"))
                         .role(gpui::Role::MenuItem)
                         .aria_label(self.locale.tool(tool, name))

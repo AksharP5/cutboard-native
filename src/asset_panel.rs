@@ -379,11 +379,13 @@ impl Editor {
                     let source = source.to_owned();
                     card = card.child(
                         self.button(format!("asset-source-{saved}-{index}"), "Source", false)
+                            .block_mouse_except_scroll()
                             .on_click(cx.listener(move |_, _, _, cx| cx.open_url(&source))),
                     );
                 }
                 card = card.child(
                     self.button(format!("asset-use-{saved}-{index}"), "Use on canvas", false)
+                        .block_mouse_except_scroll()
                         .debug_selector(move || format!("asset-use-{saved}-{index}"))
                         .on_click(cx.listener(move |e, _, _, _| {
                             let (x, y) = e.scene_center();

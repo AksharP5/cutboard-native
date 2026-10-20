@@ -46,6 +46,8 @@ mod grid_tests;
 #[cfg(test)]
 mod native_tests;
 #[cfg(test)]
+mod scroll_tests;
+#[cfg(test)]
 mod tool_lock_tests;
 mod tools_generated;
 use tools_generated::TOOLS;
@@ -3243,6 +3245,7 @@ impl Render for Editor {
                                 language.label.clone(),
                                 self.locale.code() == code,
                             )
+                            .block_mouse_except_scroll()
                             .on_click(cx.listener(
                                 move |e, _, w, cx| {
                                     e.client.send("set_language", json!({"code":code}));

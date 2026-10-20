@@ -45,6 +45,7 @@ impl Editor {
                 let label = item["label"].as_str().unwrap_or(&name).to_owned();
                 let shortcut = item["shortcut"].as_str().unwrap_or("").to_owned();
                 self.button(format!("context-{index}"), &label, item["checked"] == true)
+                    .block_mouse_except_scroll()
                     .debug_selector(move || format!("context-{name}"))
                     .w_full()
                     .flex()

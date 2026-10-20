@@ -294,7 +294,8 @@ impl Render for ColorPicker {
         };
         let mut picker = div()
             .id("color-picker")
-            .occlude()
+            // The enclosing modal fences the canvas; its scroller needs wheel events.
+            .block_mouse_except_scroll()
             .debug_selector(|| "color-picker".into())
             .w(px(276.))
             .flex()

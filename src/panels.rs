@@ -214,6 +214,7 @@ impl Editor {
                 let label = found["text"].as_str().unwrap_or_default().to_owned();
                 list = list.child(
                     self.button(format!("search-{index}"), label, false)
+                        .block_mouse_except_scroll()
                         .on_click(cx.listener(move |e, _, _, cx| {
                             e.client.send("select", json!({"ids":[id]}));
                             e.client
@@ -357,6 +358,7 @@ impl Editor {
                 let label = action["label"].as_str().unwrap_or(&name).to_owned();
                 list = list.child(
                     self.button(format!("action-{name}"), label, self.command_index == index)
+                        .block_mouse_except_scroll()
                         .on_click(cx.listener(move |e, _, w, cx| {
                             e.invoke_action(&name, w, cx);
                             e.set_interface("commandPaletteOpen", false);

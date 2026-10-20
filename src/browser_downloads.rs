@@ -312,6 +312,7 @@ impl Editor {
                 .child("Downloads")
                 .child(
                     self.button("close-downloads", "Close", false)
+                        .block_mouse_except_scroll()
                         .on_click(cx.listener(|editor, _, _, cx| {
                             editor.browser_downloads.open = false;
                             cx.notify();
@@ -345,6 +346,7 @@ impl Editor {
             if download.status == Status::Requested {
                 actions = actions.child(
                     self.button(format!("download-save-{id}"), "Save", false)
+                        .block_mouse_except_scroll()
                         .when(self.browser_downloads.picker.is_some(), |button| {
                             button.opacity(0.4)
                         })
@@ -359,6 +361,7 @@ impl Editor {
                 let id = download.id.clone();
                 actions = actions.child(
                     self.button(format!("download-cancel-{id}"), "Cancel", false)
+                        .block_mouse_except_scroll()
                         .debug_selector(|| "download-cancel".into())
                         .on_click(cx.listener(move |editor, _, _, cx| {
                             editor.send_download(

@@ -119,6 +119,7 @@ pub fn render(editor: &Editor, cx: &mut Context<Editor>) -> gpui::Div {
                                 .child(
                                     editor
                                         .button("chart-shuffle", "Reshuffle colors", false)
+                                        .block_mouse_except_scroll()
                                         .debug_selector(|| "chart-shuffle".into())
                                         .on_click(cx.listener(|e, _, _, cx| {
                                             e.charts.reshuffle(&e.client);
@@ -128,6 +129,7 @@ pub fn render(editor: &Editor, cx: &mut Context<Editor>) -> gpui::Div {
                                 .child(
                                     editor
                                         .button("chart-close", "Close", false)
+                                        .block_mouse_except_scroll()
                                         .debug_selector(|| "chart-close".into())
                                         .on_click(cx.listener(move |e, _, _, _| {
                                             e.client
@@ -147,6 +149,7 @@ pub fn render(editor: &Editor, cx: &mut Context<Editor>) -> gpui::Div {
                         let available = preview.is_some();
                         editor
                             .button(format!("chart-{kind}"), "", false)
+                            .block_mouse_except_scroll()
                             .debug_selector({
                                 let kind = kind.clone();
                                 move || format!("chart-{kind}")

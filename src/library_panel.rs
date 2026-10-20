@@ -211,6 +211,7 @@ impl Editor {
                             .gap_1()
                             .child(
                                 self.button(format!("library-insert-{id}"), "Insert", false)
+                                    .block_mouse_except_scroll()
                                     .on_click(cx.listener(move |e, _, w, cx| {
                                         e.insert_library(vec![insert_id.clone()], e.scene_center());
                                         e.focus.focus(w, cx);
@@ -218,6 +219,7 @@ impl Editor {
                             )
                             .child(
                                 self.button(format!("library-remove-{id}"), "Remove", false)
+                                    .block_mouse_except_scroll()
                                     .on_click(cx.listener(move |e, _, _, cx| {
                                         e.dialog =
                                             Some(Dialog::DeleteLibrary(vec![remove_id.clone()]));
