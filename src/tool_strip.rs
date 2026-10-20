@@ -104,6 +104,7 @@ impl Editor {
         if layout.lock {
             row = row.child(
                 self.button("tool-lock", lock_label.clone(), locked)
+                    .debug_selector(|| "tool-lock".into())
                     .w(px(lock_width))
                     .h(px(TOOL_SIZE))
                     .py_0()

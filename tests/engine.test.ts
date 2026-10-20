@@ -267,6 +267,8 @@ describe("shared document commands", () => {
     await store.execute("ui.pointer", { phase: "up", x: 100, y: 100 });
     expect(store.ui.tool).toBe("rectangle");
     await store.execute("set_tool_lock", { locked: false });
+    expect(store.ui.tool).toBe("selection");
+    await store.execute("set_tool", { tool: "rectangle" });
     await store.execute("ui.pointer", { phase: "down", x: 200, y: 0 });
     await store.execute("ui.pointer", { phase: "up", x: 300, y: 100 });
     expect(store.ui.tool).toBe("selection");

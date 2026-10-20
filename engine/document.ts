@@ -42,7 +42,7 @@ import {
   bindBindingElementToFixedPoint, isBindableElement, isArrowElement, isNonDeletedElement, isLinearElement, LinearElementEditor, transformElements, bindOrUnbindBindingElement, renderEnvironment, getTransformHandles, computeBucketFillPolygon, isRestylableFill, getElementLineSegments, convertToShape, cropElement, getUncroppedImageElement,
   getContainerElement, getBoundTextElement, getTextElementAngle, computeBoundTextPosition, getBoundTextMaxWidth, isBoundToContainer, getSelectedGroupIdForElement, getContainerCenter, isValidTextContainer, isFrameLikeElement, isPathALoop, isElbowArrow, isTextBindableContainer, canCreateLinkFromElements, getLinkIdAndTypeFromSelection, getFrameChildren, getElementsInNewFrame, getElementsInResizingFrame, replaceAllElementsInFrame, addElementsToFrame, isCursorInFrame, isElementInFrame, updateFrameMembershipOfSelectedElements, getStickyNoteMinSize, getTransformHandlesFromCoords, getOmitSidesForEditorInterface, getSceneVersion,
 } from "./upstream";
-import { DEFAULT_STICKY_NOTE_SIZE, DEFAULT_UI_OPTIONS, DEFAULT_IMAGE_OPTIONS, DEFAULT_TRANSFORM_HANDLE_SPACING, FRAME_STYLE, capitalizeString, DRAGGING_THRESHOLD, MINIMUM_ARROW_SIZE, LINE_CONFIRM_THRESHOLD, COLOR_PALETTE, DEFAULT_ELEMENT_BACKGROUND_COLOR_INDEX, applyDarkModeFilter, normalizeLink, getStrokeWidthByKey, getGridPoint, sceneCoordsToViewportCoords, viewportCoordsToSceneCoords, ROUNDNESS, type EditorInterface } from "@excalidraw/common";
+import { DEFAULT_STICKY_NOTE_SIZE, DEFAULT_UI_OPTIONS, DEFAULT_IMAGE_OPTIONS, DEFAULT_TRANSFORM_HANDLE_SPACING, FRAME_STYLE, capitalizeString, DRAGGING_THRESHOLD, MINIMUM_ARROW_SIZE, LINE_CONFIRM_THRESHOLD, COLOR_PALETTE, DEFAULT_ELEMENT_BACKGROUND_COLOR_INDEX, applyDarkModeFilter, normalizeLink, getStrokeWidthByKey, getGridPoint, sceneCoordsToViewportCoords, viewportCoordsToSceneCoords, updateActiveTool, ROUNDNESS, type EditorInterface } from "@excalidraw/common";
 import { AppFlowchart } from "@excalidraw/excalidraw/components/App.flowchart";
 import { AppSelectionTool } from "@excalidraw/excalidraw/components/App.selectionTool";
 import { AppModifiers } from "@excalidraw/excalidraw/components/App.modifiers";
@@ -1102,6 +1102,8 @@ export class DocumentStore {
     const method = methodName as Method;
     const params = parseParams(method, input);
     const owner = context?.clientId ?? "local";
+    const key = method === "ui.key" ? parseParams("ui.key", input) : null;
+    const lockShortcut = key?.key === "q" && key.phase !== "up" && !key.ctrl && !key.alt && !key.shift;
     if (params.expectedRevision !== undefined && params.expectedRevision !== this.revision) throw new EngineError("REVISION_CONFLICT", `Expected revision ${params.expectedRevision}, current revision is ${this.revision}`);
     if (method === "run_action" && "expectedSelection" in params && params.expectedSelection) {
       const expected = [...new Set(params.expectedSelection)].sort(), selected = [...new Set(this.ui.selectedIds)].sort();
@@ -1115,13 +1117,21 @@ export class DocumentStore {
       const key = parseParams("ui.key", input);
       return { embedId: this.ui.activeEmbedId, browserKey: { phase: key.phase, key: key.key, ...(key.text !== undefined ? { text: key.text } : {}), shift: !!key.shift, ctrl: !!key.ctrl, alt: !!key.alt }, revision: this.revision };
     }
+    if (lockShortcut && !this.textSession) {
+      const state = this.appState();
+      // Source key handling excludes a new element, selection box or dragged selection.
+      if (this.ui.viewMode || this.ui.elementLink || state.newElement || state.selectionElement || state.selectedElementsAreBeingDragged
+        || this.gesture?.kind === "create" || this.gesture?.kind === "text" || this.gesture?.selectionBox || this.gesture?.selectionPointer?.drag.hasOccurred) {
+        return { handled: false, revision: this.revision };
+      }
+    }
     const enteringViewMode = !this.ui.viewMode && (method === "set_interface" && parseParams("set_interface", input).viewMode === true || method === "run_action" && parseParams("run_action", input).name === "viewMode");
     if (enteringViewMode) await this.finishEditingForViewMode();
     if (this.gesture) {
       const pointer = method === "ui.pointer" ? parseParams("ui.pointer", input) : null;
       const competing = owner !== this.gesture.owner;
       if (competing && (method === "cancel_gesture" || pointer && (pointer.phase !== "down" || this.ui.multiElementId))) throw new EngineError("BUSY", "This gesture belongs to another connected client.");
-      if (pointer?.phase === "down" && !this.ui.multiElementId || competing && method === "ui.key") {
+      if (pointer?.phase === "down" && !this.ui.multiElementId || competing && method === "ui.key" && !lockShortcut) {
         if (pointer?.phase === "down" && this.gesture.kind === "erase") this.commitErasure();
         if (this.ui.multiElementId) await this.execute("finalize", {}, context); else this.finishGesture();
         this.revision++; this.refreshDirty();
@@ -1135,9 +1145,9 @@ export class DocumentStore {
       const action = parseParams("run_action", input);
       return this.formatText([parseTextFormattingAction(action.name, action.data)]);
     }
-    const preserveInteraction = ["get_generations", "generation_partial", "generation_finish", "generation_cancel", "generation_claim", "get_embeds", "set_active_embed", "ui.embed_fullscreen", "preview_font", "ping", "commands", "get_actions", "get_context_menu", "select_link_target", "set_link_url", "confirm_element_link", "cancel_element_link", "get_tools", "get_locales", "set_language", "inspect_file", "follow_link", "get_color_palette", "sample_color", "get_stats", "search", "set_interface", "subscribe", "get_state", "get_scene", "get_selection", "library_get", "library_add", "library_remove", "library_import", "asset_search", "asset_list", "asset_cancel", "export_file", "library_export", "chart_preview", "chart_close", "ui.key", "ui.pointer", "ui.animate", "set_viewport", "ui.scroll", "begin_text_edit", "update_text", "finish_text_edit", "cancel_gesture", "finalize", "discard_changes"].includes(method);
+    const preserveInteraction = ["get_generations", "generation_partial", "generation_finish", "generation_cancel", "generation_claim", "get_embeds", "set_active_embed", "ui.embed_fullscreen", "preview_font", "ping", "commands", "get_actions", "get_context_menu", "select_link_target", "set_link_url", "confirm_element_link", "cancel_element_link", "get_tools", "get_locales", "set_language", "inspect_file", "follow_link", "get_color_palette", "sample_color", "get_stats", "search", "set_interface", "subscribe", "get_state", "get_scene", "get_selection", "library_get", "library_add", "library_remove", "library_import", "asset_search", "asset_list", "asset_cancel", "export_file", "library_export", "chart_preview", "chart_close", "ui.key", "ui.pointer", "ui.animate", "set_viewport", "ui.scroll", "set_tool_lock", "begin_text_edit", "update_text", "finish_text_edit", "cancel_gesture", "finalize", "discard_changes"].includes(method);
     if (this.textSession && !preserveInteraction && method !== "set_tool") throw new EngineError("BUSY", `Text element ${this.textSession.elementId} is being edited. Finish or cancel that text session before editing the document.`);
-    if (this.textSession && this.textSession.owner !== owner && ["preview_font", "ui.key", "ui.pointer", "update_text", "finish_text_edit", "set_tool", "finalize"].includes(method) && !(method === "finish_text_edit" && parseParams("finish_text_edit", input).takeover)) throw new EngineError("BUSY", "This text edit belongs to another connected client. Finish it with takeover:true before starting another edit.");
+    if (this.textSession && this.textSession.owner !== owner && ["preview_font", "ui.key", "ui.pointer", "update_text", "finish_text_edit", "set_tool", "set_tool_lock", "finalize"].includes(method) && !(method === "finish_text_edit" && parseParams("finish_text_edit", input).takeover)) throw new EngineError("BUSY", "This text edit belongs to another connected client. Finish it with takeover:true before starting another edit.");
     if (method === "ui.pointer" && !this.ui.viewMode) {
       const pointer = parseParams("ui.pointer", input);
       if (pointer.phase === "down" && (!pointer.button || pointer.button === 0)) {
@@ -1488,6 +1498,7 @@ export class DocumentStore {
           if (shortcut && "action" in shortcut) return this.execute("run_action", { name: shortcut.action });
           if (shortcut && "tool" in shortcut && (!this.ui.viewMode || shortcut.tool === "hand" || shortcut.tool === "laser")) return this.execute("set_tool", { tool: shortcut.tool }, context);
         }
+        if (lockShortcut && !this.textSession) return this.execute("set_tool_lock", { locked: !this.ui.toolLocked }, context);
         break;
       }
       case "subscribe": return this.snapshot();
@@ -1798,7 +1809,15 @@ export class DocumentStore {
         return { interface: clone(this.ui) };
       }
       case "set_tool": { const p = parseParams(method, input); this.commitText(); this.ui.textToolHover = null; this.ui.textSizing = null; this.document.appState = { ...this.document.appState, textToolHover: null }; this.ui.tool = p.tool; this.ui.lassoFromSelection = false; if (p.locked !== undefined) this.ui.toolLocked = p.locked; this.ui.selectedIds = []; return { tool: this.ui.tool, locked: this.ui.toolLocked }; }
-      case "set_tool_lock": this.ui.toolLocked = parseParams(method, input).locked; return { locked: this.ui.toolLocked };
+      case "set_tool_lock": {
+        const { locked } = parseParams(method, input);
+        if (locked === this.ui.toolLocked) return { locked };
+        const state = this.appState();
+        const activeTool = { ...updateActiveTool(state, locked ? state.activeTool : { type: state.preferredSelectionTool.type }), locked };
+        this.document.appState = { ...this.document.appState, activeTool };
+        this.ui.tool = activeTool.type; this.ui.toolLocked = locked; this.ui.lassoFromSelection = activeTool.fromSelection;
+        return { locked };
+      }
       case "add_points": {
         const p = parseParams(method, input), scene = this.scene(), el = scene.getNonDeletedElementsMap().get(p.id);
         if (!el || !isLinearElement(el)) throw new EngineError("INVALID_PARAMS", "Point editing requires a line or arrow.");

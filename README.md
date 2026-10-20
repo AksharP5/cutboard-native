@@ -25,6 +25,8 @@ Open a specific drawing with `bun run agent/cli.ts --file drawing.excalidraw gui
 
 Installation adds **Cutboard Native** to Omarchy's Apps menu, available through Super+Space. Narrow windows keep additional tools in **More options**.
 
+Press Q or choose **Lock tool** to keep drawing with the current tool. Unlock returns to your preferred selection tool. Agents use `set_tool_lock` with `{"locked":true}` or `{"locked":false}`; changing the lock does not add a drawing undo step.
+
 ## Agent control
 
 Every command accepts JSON and uses the same document as the native app. Use `--file` or `--socket` consistently to choose the document.

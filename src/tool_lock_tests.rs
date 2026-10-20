@@ -1,0 +1,88 @@
+use super::native_tests::{QuitOnDrop, Service, draw, wait_for};
+use super::*;
+use gpui::{AppContext, Modifiers, TestAppContext, TestDispatcher};
+
+#[test]
+fn native_q_and_toolbar_lock_repeat_drawing_then_restore_selection_without_extra_undo() {
+    let service = Service::start();
+    service.call("save", json!({}));
+    let platform = gpui_platform::current_platform(true);
+    let mut app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(81),
+        Some("native_tool_lock"),
+        platform.text_system(),
+    );
+    let _shutdown = QuitOnDrop(app.clone());
+    text_input::register_fonts(app.text_system()).unwrap();
+    app.update(text_input::bind_keys);
+    let (client, events) = service.client();
+    let (editor, cx) = app.add_window_view(|window, cx| service.editor(client, events, window, cx));
+    cx.simulate_resize(size(px(1440.), px(900.)));
+    wait_for(cx, &editor, "saved empty scene", |editor| {
+        editor
+            .snapshot
+            .as_ref()
+            .is_some_and(|state| !state.dirty && !state.can_undo)
+    });
+    cx.simulate_keystrokes("r");
+    wait_for(cx, &editor, "rectangle tool", |editor| {
+        editor.tool() == "rectangle"
+    });
+    cx.simulate_keystrokes("q");
+    wait_for(cx, &editor, "keyboard tool lock", |editor| {
+        editor.tool() == "rectangle" && editor.interface("toolLocked")
+    });
+    let state = service.call("get_state", json!({}));
+    assert_eq!(state["dirty"], false);
+    assert_eq!(state["canUndo"], false);
+    for (index, x) in [420., 560.].into_iter().enumerate() {
+        let start = point(px(x), px(300.));
+        let end = point(px(x + 80.), px(360.));
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+        wait_for(cx, &editor, "locked repeated drawing", |editor| {
+            editor.elements().count() == index + 1
+                && editor.tool() == "rectangle"
+                && editor.ids().is_empty()
+        });
+    }
+    cx.simulate_keystrokes("q");
+    wait_for(cx, &editor, "unlock returns to selection", |editor| {
+        editor.tool() == "selection" && !editor.interface("toolLocked")
+    });
+    for count in [1, 0] {
+        cx.simulate_keystrokes("ctrl-z");
+        wait_for(cx, &editor, "one undo per drawing", |editor| {
+            editor.elements().count() == count
+        });
+    }
+    cx.simulate_keystrokes("r");
+    wait_for(cx, &editor, "rectangle for toolbar lock", |editor| {
+        editor.tool() == "rectangle"
+    });
+    draw(cx, &editor);
+    let lock = cx.debug_bounds("tool-lock").unwrap().center();
+    cx.simulate_click(lock, Modifiers::none());
+    wait_for(cx, &editor, "toolbar locks rectangle", |editor| {
+        editor.tool() == "rectangle" && editor.interface("toolLocked")
+    });
+    draw(cx, &editor);
+    let lock = cx.debug_bounds("tool-lock").unwrap().center();
+    cx.simulate_click(lock, Modifiers::none());
+    wait_for(
+        cx,
+        &editor,
+        "toolbar unlock returns to selection",
+        |editor| editor.tool() == "selection" && !editor.interface("toolLocked"),
+    );
+    let state = service.call("get_state", json!({}));
+    assert_eq!(state["dirty"], false);
+    assert_eq!(state["canUndo"], false);
+    assert_eq!(state["canRedo"], true);
+    cx.simulate_keystrokes("ctrl-shift-z");
+    wait_for(cx, &editor, "tool toggles retain drawing redo", |editor| {
+        editor.elements().count() == 1
+    });
+    assert!(cx.read_entity(&editor, |editor, _| editor.error.is_none()));
+}

@@ -39,6 +39,8 @@ mod generation_tests;
 mod grid_tests;
 #[cfg(test)]
 mod native_tests;
+#[cfg(test)]
+mod tool_lock_tests;
 mod tools_generated;
 use tools_generated::TOOLS;
 
