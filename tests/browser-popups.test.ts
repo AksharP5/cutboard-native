@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { createCanvas, loadImage } from "@napi-rs/canvas";
+import { createServer } from "node:net";
 import { z } from "zod";
 import { resolveEmbed } from "../engine/embeds";
 import { newIframeElement } from "../engine/upstream";
@@ -44,14 +45,14 @@ navigate.onclick=()=>{location.href=${JSON.stringify(base + "/navigated")}};
 addEventListener('message',e=>{if(e.data==='ping')report('pong',{value:field.value})});report('child-ready',{hasOpener:!!opener})</script>`;
 }
 
-async function load(browser: Browser, base = "", childHtml = popupHtml(base)) {
+async function load(browser: Browser, base = "", childHtml = popupHtml(base), failureUrl = "about:blank") {
   const markup = JSON.stringify(childHtml).replaceAll("</", "<\\/");
   const source = `<!doctype html><meta charset=utf-8><style>body{margin:0}button{position:absolute;left:10px;width:180px;height:35px}</style><button id="first" style="top:10px">Open first</button><button id="second" style="top:60px">Open second</button><form action="${base}/post" method="POST" target="_blank"><input type="hidden" name="payload" value="form Ω + &amp; &lt; &gt;"><button style="top:110px">POST</button></form><button id="no" style="top:160px">No opener</button><button id="bad" style="top:210px">Failed page</button><script>
 function report(kind,extra={}){parent.postMessage({kind,...extra},'*')}
 function openPage(name){const p=window.open('',name);window.lastPopup=p;const same=p.opener===window;if(!p.document.getElementById('field')){p.document.write(${markup});p.document.close()}p.focus();report('opened',{name,same,returned:!!p,initial:p.location.href})}
 first.onclick=()=>openPage('first-owned');second.onclick=()=>openPage('second-owned');
 no.onclick=()=>report('noopener',{returned:!!window.open(${JSON.stringify(base + "/no-opener")},'_blank','noopener')});
-bad.onclick=()=>window.open('http://127.0.0.1:1/unavailable','_blank');
+bad.onclick=()=>window.open(${JSON.stringify(failureUrl)},'_blank');
 addEventListener('message',e=>report(e.data.kind,{data:e.data,childOrigin:e.origin}));report('ready',{origin:location.origin})</script>`;
   const resolution = resolveEmbed(newIframeElement({ type: "iframe", x: 0, y: 0, width: 320, height: 260,
     customData: { generationData: { status: "done", html: source } } }), "light");
@@ -150,13 +151,22 @@ test.skipIf(!available)("popup presentation stamps reject A-B-A and queued stale
 
 test.skipIf(!available)("source form POST and noopener retain WebKit navigation; child failure is nonfatal and read access stays explicit", async () => {
   const requests: Array<{ method: string; body: string; origin: string | null }> = [];
+  let failedConnections = 0;
+  const failed = createServer(socket => { failedConnections++; socket.destroy(); });
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
     const path = new URL(request.url).pathname;
     if (path === "/post") { const body = await request.text(); requests.push({ method: request.method, body, origin: request.headers.get("origin") }); return new Response("<!doctype html><title>POST preserved</title><body style=background:#7755aa>POST", { headers: { "Content-Type": "text/html" } }); }
     return new Response("<!doctype html><title>No opener</title><body style='margin:0;background:#448899'><button style='position:absolute;left:10px;top:10px;width:150px;height:40px' onclick='document.body.requestFullscreen()'>Fullscreen</button>", { headers: { "Content-Type": "text/html" } });
   } });
-  try { await withBrowser(async browser => {
-    await load(browser, `http://127.0.0.1:${server.port}`);
+  try {
+    await new Promise<void>((resolve, reject) => {
+      failed.once("error", reject);
+      failed.listen(0, "127.0.0.1", () => { failed.off("error", reject); resolve(); });
+    });
+    const address = failed.address();
+    if (!address || typeof address === "string") throw new Error("Expected a local TCP listener");
+    await withBrowser(async browser => {
+    await load(browser, `http://127.0.0.1:${server.port}`, undefined, `http://127.0.0.1:${address.port}/unavailable`);
     await click(browser, 70, 130);
     const post = await waitFor(() => list(browser), value => value.popups.some(item => item.title === "POST preserved"));
     const id = post.selectedPopupId!;
@@ -170,6 +180,7 @@ test.skipIf(!available)("source form POST and noopener retain WebKit navigation;
     await browser.call("popup_select", { popupId: null });
     await click(browser, 70, 230);
     await waitFor(async () => browser.events.filter(value => value.event === "popup_error"), values => values.some(value => value.error && typeof value.error === "object" && "code" in value.error && value.error.code === "POPUP_LOAD_FAILED"));
+    expect(failedConnections).toBeGreaterThan(0);
     expect((await list(browser)).lastNotice).toMatchObject({ code: "POPUP_LOAD_FAILED" });
     expect(await browser.call("popup_inspect", { popupId: id })).toMatchObject({ title: "POST preserved" });
     expect(await browser.call("popup_inspect", { popupId: noId })).toMatchObject({ title: "No opener" });
@@ -188,7 +199,10 @@ test.skipIf(!available)("source form POST and noopener retain WebKit navigation;
     expect(await browser.call("popup_inspect", { popupId: id })).toMatchObject({ title: "POST preserved" });
     expect(browser.errors).toEqual([]);
     expect(await browser.finish()).toBe(0);
-  }); } finally { await server.stop(true); }
+    });
+  } finally {
+    await Promise.all([server.stop(true), failed.listening ? new Promise<void>((resolve, reject) => failed.close(error => error ? reject(error) : resolve())) : Promise.resolve()]);
+  }
 }, 20_000);
 
 test.skipIf(!available)("named reuse and nested window.close preserve real related pages and return presentation to their source", () => withBrowser(async browser => {
