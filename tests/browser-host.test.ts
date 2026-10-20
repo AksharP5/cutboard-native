@@ -153,13 +153,40 @@ test.skipIf(!available)("browser frames obey acknowledgements, recover after bad
 
 test.skipIf(!available)("browser caps pending commands without delaying frame acknowledgements or close", async () => {
   const trace = (stage: string) => { if (Bun.env.CUTBOARD_BROWSER_TEST_TRACE) console.error(`browser-cap ${stage}`); };
-  const release = Promise.withResolvers<Response>(), closing = Promise.withResolvers<Response>();
-  const loading = Promise.withResolvers<void>(), loadingToClose = Promise.withResolvers<void>();
-  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
+  function heldScript() {
+    const requested = Promise.withResolvers<void>();
+    const bodies = new Set<ReadableStreamDefaultController<Uint8Array>>();
+    let released = false;
+    return {
+      requested: requested.promise,
+      response() {
+        requested.resolve();
+        let body: ReadableStreamDefaultController<Uint8Array>;
+        return new Response(new ReadableStream<Uint8Array>({
+          start(controller) {
+            body = controller;
+            controller.enqueue(new TextEncoder().encode("/* held by fixture */\n"));
+            if (released) controller.close();
+            else bodies.add(controller);
+          },
+          cancel() { bodies.delete(body); },
+        }), { headers: { "content-type": "text/javascript", "cache-control": "no-store" } });
+      },
+      release() {
+        released = true;
+        for (const body of bodies) body.close();
+        bodies.clear();
+      },
+    };
+  }
+  const release = heldScript(), closing = heldScript();
+  // Only the fixture releases these bodies; Bun's default idle reset would retry
+  // them: https://bun.sh/docs/runtime/http/server#idletimeout
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, idleTimeout: 0, fetch(request) {
     const path = new URL(request.url).pathname;
     trace(`http ${path}`);
-    if (path === "/release.js") { loading.resolve(); return release.promise; }
-    if (path === "/close.js") { loadingToClose.resolve(); return closing.promise; }
+    if (path === "/release.js") return release.response();
+    if (path === "/close.js") return closing.response();
     return new Response("", { status: 404 });
   } });
   try {
@@ -170,7 +197,7 @@ test.skipIf(!available)("browser caps pending commands without delaying frame ac
       const held = await frame();
       trace("held frame");
       const stalled = call("load", { html: `<!doctype html><script>window.executed=[]</script><script src="http://127.0.0.1:${server.port}/release.js"></script>`, width: 320, height: 240, dpr: 1, generation: 2 });
-      await Promise.race([loading.promise, stalled.then(() => { throw new Error("Blocked load completed without requesting release.js"); })]);
+      await Promise.race([release.requested, stalled.then(() => { throw new Error("Blocked load completed without requesting release.js"); })]);
       trace("release requested");
       let completed = 0;
       const queued = Array.from({ length: 63 }, (_, index) => call("evaluate", { script: `window.executed.push(${index})` }).then(value => { completed++; return value; }));
@@ -180,7 +207,7 @@ test.skipIf(!available)("browser caps pending commands without delaying frame ac
       await call("frame_ack", { sequence: held.sequence });
       trace("frame acknowledged");
       expect(completed).toBe(0);
-      release.resolve(new Response("", { headers: { "content-type": "text/javascript" } }));
+      release.release();
       expect(await stalled).toEqual({ generation: 2 });
       trace("released load");
       expect(await Promise.all(queued)).toEqual(Array.from({ length: 63 }, (_, index) => index + 1));
@@ -189,7 +216,7 @@ test.skipIf(!available)("browser caps pending commands without delaying frame ac
 
       const closingLoad = call("load", { html: `<!doctype html><script src="http://127.0.0.1:${server.port}/close.js"></script>`, width: 320, height: 240, dpr: 1, generation: 3 });
       const cancelledLoad = closingLoad.catch((error: unknown) => error);
-      await Promise.race([loadingToClose.promise, closingLoad.then(() => { throw new Error("Blocked load completed without requesting close.js"); })]);
+      await Promise.race([closing.requested, closingLoad.then(() => { throw new Error("Blocked load completed without requesting close.js"); })]);
       trace("close requested");
       for (let index = 0; index < 63; index++) write(JSON.stringify({ id: `closing-queued-${index}`, method: "evaluate", params: { script: "0" } }));
       await expect(call("evaluate", { script: "0" })).rejects.toMatchObject({ code: "BUSY" });
@@ -204,7 +231,7 @@ test.skipIf(!available)("browser caps pending commands without delaying frame ac
     });
   } finally {
     trace("server stopping");
-    release.resolve(new Response("")); closing.resolve(new Response(""));
+    release.release(); closing.release();
     await server.stop(true);
     trace("server stopped");
   }
