@@ -138,6 +138,7 @@ def main():
                 self.buttons = Gdk.ModifierType(0)
                 self.input_buffer = bytearray()
                 self.pending_load = None
+                self.load_trace_remaining = 32 if os.environ.get("CUTBOARD_BROWSER_TRACE") == "1" else 0
                 self.requests = deque()
                 self.processing = False
                 self.pump_scheduled = False
@@ -241,9 +242,20 @@ def main():
                 except (GLib.Error, RequestError) as error:
                     self.error(error.code if isinstance(error, RequestError) else "SNAPSHOT_FAILED", str(error))
 
+            def trace_load(self, event, matches_pending):
+                if not self.load_trace_remaining:
+                    return
+                self.load_trace_remaining -= 1
+                pending = self.pending_load
+                print(json.dumps({"loadEvent": event, "requestId": str(pending.request_id)[:80] if pending else None,
+                                  "generation": pending.generation if pending else None, "committed": self.committed,
+                                  "pendingCommitted": pending.committed if pending else None,
+                                  "matchesPending": matches_pending}), file=sys.stderr, flush=True)
+
             def load_changed(self, _view, event):
                 pending = self.pending_load
                 matches_pending = pending is not None and self.view.get_uri() == pending.uri
+                self.trace_load(event.value_nick, matches_pending)
                 if event == WebKit2.LoadEvent.COMMITTED:
                     self.committed = pending is None or matches_pending
                     if matches_pending:
@@ -257,6 +269,7 @@ def main():
 
             def load_failed(self, _view, _event, uri, error):
                 pending = self.pending_load
+                self.trace_load(f"failed:{error.code}", pending is not None and uri == pending.uri)
                 if pending is not None and uri == pending.uri:
                     self.pending_load = None
                     self.error("LOAD_FAILED", str(error), pending.request_id)
@@ -465,12 +478,14 @@ def main():
                         fields(params, {"html", "width", "height", "dpr", "generation"})
                         markup, viewport = string(params, "html"), Viewport.parse(params)
                         self.apply_viewport(viewport)
-                        # The fragment preserves relative URLs and the origin, while
-                        # distinguishing cancellation/finish events from older loads.
-                        uri = f"http://cutboard-native.localhost/#cutboard-load-{self.serial}"
+                        # Fragment-only changes can stay in the previous document on
+                        # older WebKit. Distinct root-level paths keep origin and
+                        # relative-resource resolution while forcing a new load.
+                        uri = f"http://cutboard-native.localhost/cutboard-load-{self.serial}.html"
                         self.pending_load = PendingLoad(request_id, uri, viewport.generation)
                         self.committed = False
                         self.buttons = Gdk.ModifierType(0)
+                        self.trace_load("request", True)
                         self.view.load_html(markup, uri)
                         deferred = True
                         return

@@ -43,9 +43,18 @@ async function withBrowser(run: (host: {
   }
   const child = Bun.spawn([python, join(project, "browser/host.py")], {
     cwd: directory, stdin: "pipe", stdout: "pipe", stderr: "pipe",
-    env: { ...environment, XDG_DATA_HOME: join(directory, "data"), XDG_STATE_HOME: join(directory, "state"), XDG_CACHE_HOME: join(directory, "cache"), XDG_RUNTIME_DIR: join(directory, "run"), GDK_BACKEND: environment.WAYLAND_DISPLAY ? "wayland" : "x11" },
+    env: { ...environment, XDG_DATA_HOME: join(directory, "data"), XDG_STATE_HOME: join(directory, "state"), XDG_CACHE_HOME: join(directory, "cache"), XDG_RUNTIME_DIR: join(directory, "run"), GDK_BACKEND: environment.WAYLAND_DISPLAY ? "wayland" : "x11", CUTBOARD_BROWSER_TRACE: "1" },
   });
-  const diagnostic = new Response(child.stderr).text();
+  let diagnosticTail = "";
+  const diagnostic = (async () => {
+    const decoder = new TextDecoder(), reader = child.stderr.getReader();
+    for (;;) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      diagnosticTail = (diagnosticTail + decoder.decode(chunk.value, { stream: true })).slice(-16_384);
+    }
+    return diagnosticTail;
+  })();
   const reader = child.stdout.getReader();
   let buffered = Buffer.alloc(0), serial = 0, latest: Frame | undefined, count = 0, automatic = true;
   const errors: Array<{ code: string; message: string }> = [];
@@ -55,7 +64,7 @@ async function withBrowser(run: (host: {
   const call = (method: string, params: Record<string, unknown> = {}) => {
     const id = ++serial;
     return new Promise<unknown>((resolve, reject) => {
-      const timeout = setTimeout(() => { pending.delete(id); reject(new Error(`Browser ${method} timed out`)); }, 10_000);
+      const timeout = setTimeout(() => { pending.delete(id); reject(new Error(`Browser ${method} timed out\n${diagnosticTail}`)); }, 10_000);
       pending.set(id, { resolve: value => { clearTimeout(timeout); resolve(value); }, reject: error => { clearTimeout(timeout); reject(error); } });
       write(JSON.stringify({ id, method, params }));
     });
@@ -161,6 +170,7 @@ test.skipIf(!available)("replacement loads are not completed by cancellation of 
         call("load", { html, width: 640, height: 480, dpr: 1, generation: 1 }),
         call("evaluate", { script: "typeof window.cutboardEmbeds?.update" }),
       ])).toEqual([{ generation: 1 }, "function"]);
+      const originalPath = await call("evaluate", { script: "location.pathname" });
       await call("evaluate", { script: `location.href='http://127.0.0.1:${server.port}/pending';null` });
       await requested.promise;
       const replacementHtml = html.replace("</head>", `<script src="http://127.0.0.1:${server.port}/replacement.js"></script></head>`);
@@ -173,6 +183,8 @@ test.skipIf(!available)("replacement loads are not completed by cancellation of 
       expect(await Promise.race([loading.then(() => "finished"), Bun.sleep(50).then(() => "loading")])).toBe("loading");
       replacementResponse.resolve(new Response("", { headers: { "content-type": "text/javascript" } }));
       expect(await results).toEqual([{ generation: 2 }, "function"]);
+      expect(await call("evaluate", { script: "location.pathname" })).not.toEqual(originalPath);
+      expect(await call("evaluate", { script: "new URL('fixture.png',document.baseURI).href" })).toBe("http://cutboard-native.localhost/fixture.png");
       expect(errors).toEqual([]);
       expect(await finish()).toBe(0);
     });
