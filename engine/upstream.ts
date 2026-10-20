@@ -57,8 +57,25 @@ function prepareCanvas<T extends Canvas | SvgCanvas>(canvas: T): T {
 }
 
 export const createNativeCanvas = (width = 1, height = 1) => prepareCanvas(createCanvas(width, height));
-export const createVectorCanvas = (width = 1, height = 1) =>
-  prepareCanvas(createCanvas(width, height, SvgExportFlag.ConvertTextToPaths));
+export function createVectorCanvas(width = 1, height = 1) {
+  const canvas = prepareCanvas(createCanvas(width, height, SvgExportFlag.ConvertTextToPaths));
+  const getContent = canvas.getContent.bind(canvas);
+  canvas.getContent = () => {
+    const content = getContent();
+    if (!content.includes("<image") || !content.includes("fill-opacity=")) return content;
+    const svg = content.toString();
+    const images = new Set([...svg.matchAll(/<image\b[^>]*\sid="([^"]+)"/g)].map(match => match[1]));
+    // Skia writes Canvas globalAlpha as fill-opacity on image uses, which SVG ignores.
+    // Correct only references to its generated image definitions, leaving vector paint intact.
+    const corrected = svg.replace(/<use\b[^>]*>/g, tag => {
+      const id = tag.match(/\s(?:xlink:)?href="#([^"]+)"/)?.[1];
+      if (!id || !images.has(id) || /\sopacity=/.test(tag)) return tag;
+      return tag.replace(/\sfill-opacity=("[^"]*")/, " opacity=$1");
+    });
+    return corrected === svg ? content : Buffer.from(corrected);
+  };
+  return canvas;
+}
 
 const metricsContext: SKRSContext2D = createNativeCanvas().getContext("2d");
 const textMetrics = {

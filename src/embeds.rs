@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail};
-use gpui::{Bounds, Corners, Pixels, RenderImage, Window};
+use gpui::{Bounds, Corners, Pixels, RenderImage, Window, swap_rgba_pa_to_bgra};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -56,8 +56,15 @@ impl Frame {
             .context("Browser frame ended before its pixel payload")
     }
 
-    pub fn into_image(self) -> Result<Arc<RenderImage>> {
-        // Cairo and GPUI both consume premultiplied BGRA, without a PNG round trip.
+    pub fn into_image(mut self) -> Result<Arc<RenderImage>> {
+        // Cairo sends premultiplied BGRA; GPUI samples straight BGRA and applies alpha.
+        for pixel in self.pixels.as_chunks_mut::<4>().0 {
+            if matches!(pixel[3], 0 | 255) {
+                continue;
+            }
+            pixel.swap(0, 2);
+            swap_rgba_pa_to_bgra(pixel);
+        }
         let image = image::RgbaImage::from_raw(self.width, self.height, self.pixels)
             .context("Invalid browser image size")?;
         Ok(Arc::new(RenderImage::new([image::Frame::new(image)])))
@@ -459,7 +466,10 @@ mod tests {
         };
         assert_eq!(frame.generation, 7);
         assert_eq!(frame.pixels, pixels);
-        assert_eq!(frame.into_image().unwrap().as_bytes(0).unwrap(), pixels);
+        assert_eq!(
+            frame.into_image().unwrap().as_bytes(0).unwrap(),
+            [1, 2, 3, 255, 7, 9, 11, 128]
+        );
         assert!(matches!(
             receiver.try_recv().unwrap(),
             Event::Result {
@@ -481,6 +491,28 @@ mod tests {
             assert!(frame.read_pixels(&mut &[][..]).is_err());
         }
         assert!(receive(&b"{\"event\":\"frame\",\"sequence\":1,\"generation\":1,\"width\":2,\"height\":1,\"stride\":8,\"byteLength\":8}\nabc"[..], &sender,&pending).is_err());
+    }
+
+    #[test]
+    fn browser_frames_convert_cairo_alpha_to_straight_bgra() {
+        let frame = Frame {
+            sequence: 1,
+            generation: 1,
+            width: 4,
+            height: 1,
+            stride: 16,
+            byte_length: 16,
+            pixels: vec![
+                0, 0, 0, 0, 0, 0, 179, 179, 32, 64, 96, 128, 17, 43, 241, 255,
+            ],
+        };
+        let image = frame.into_image().unwrap();
+        assert_eq!(
+            image.as_bytes(0).unwrap(),
+            [
+                0, 0, 0, 0, 0, 0, 255, 179, 63, 127, 191, 128, 17, 43, 241, 255
+            ]
+        );
     }
 
     #[test]

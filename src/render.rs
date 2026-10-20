@@ -638,7 +638,7 @@ fn raster_tile(
     resvg::render(tree, transform, &mut pixels.as_mut());
     let mut bytes = pixels.take();
     for pixel in bytes.as_chunks_mut::<4>().0 {
-        pixel.swap(0, 2);
+        gpui::swap_rgba_pa_to_bgra(pixel);
     }
     let length = bytes.len();
     let image = image::RgbaImage::from_raw(width, height, bytes)
@@ -781,7 +781,11 @@ mod tests {
         assert_eq!(bytes, ((100 + GUTTER * 2).pow(2) * 4) as usize);
         let pixel =
             &raster.as_bytes(0).unwrap()[((52 * (100 + GUTTER * 2) + 52) * 4) as usize..][..4];
-        assert_eq!(pixel[3], 128);
+        assert_eq!([pixel[0], pixel[1], pixel[3]], [0, 0, 128]);
+        assert!(
+            pixel[2] >= 254,
+            "GPUI requires unpremultiplied color: {pixel:?}"
+        );
     }
 
     #[test]
