@@ -1,0 +1,135 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { ToolSchema } from "@modelcontextprotocol/sdk/types.js";
+import { z } from "zod";
+import { EngineClient, projectRoot } from "../agent/client.ts";
+
+const sceneSchema = z.object({ elements: z.array(z.object({ id: z.string(), x: z.number(), isDeleted: z.boolean() }).passthrough()) });
+const stateSchema = z.object({ enginePid: z.number().int().positive(), filePath: z.string(), revision: z.number() });
+
+describe("external agent integration", () => {
+  let directory: string;
+  let socket: string;
+  let file: string;
+  let engine: EngineClient;
+  let daemonPid: number | undefined;
+  let mcp: Client;
+  let transport: StdioClientTransport;
+
+  async function cli(args: string[], stdin?: string) {
+    const child = Bun.spawn([process.execPath, join(projectRoot, "agent/cli.ts"), "--socket", socket, "--file", file, "--json", ...args], {
+      cwd: directory,
+      stdout: "pipe",
+      stderr: "pipe",
+      stdin: stdin === undefined ? "ignore" : new Blob([stdin]),
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+    return { stdout, stderr, exitCode };
+  }
+
+  beforeAll(async () => {
+    directory = await mkdtemp(join(tmpdir(), "cutboard-agent-"));
+    socket = join(directory, "engine.sock");
+    file = join(directory, "drawing.excalidraw");
+    // Simultaneous clients must attach to one document, including at first launch.
+    const launches = await Promise.all([cli(["serve"]), cli(["serve"])]);
+    for (const launch of launches) {
+      if (launch.exitCode === 0) daemonPid ??= stateSchema.parse(JSON.parse(launch.stdout)).enginePid;
+    }
+    for (const launch of launches) {
+      if (launch.exitCode !== 0) throw new Error(launch.stderr);
+    }
+    const first = stateSchema.parse(JSON.parse(launches[0]!.stdout));
+    const second = stateSchema.parse(JSON.parse(launches[1]!.stdout));
+    daemonPid = first.enginePid;
+    expect(second.enginePid).toBe(daemonPid);
+    expect(first.filePath).toBe(file);
+    engine = await EngineClient.connect({ socket, file, start: false });
+    mcp = new Client({ name: "cutboard-test", version: "1.0.0" });
+    transport = new StdioClientTransport({
+      command: process.execPath,
+      args: [join(projectRoot, "agent/cli.ts"), "--socket", socket, "--file", file, "--no-start", "mcp"],
+      cwd: directory,
+      stderr: "pipe",
+    });
+    await mcp.connect(transport);
+  }, 60_000);
+
+  afterAll(async () => {
+    await mcp?.close();
+    engine?.close();
+    if (daemonPid) process.kill(daemonPid, "SIGTERM");
+    if (directory) await rm(directory, { recursive: true, force: true });
+  });
+
+  test("CLI and MCP share edits, atomic rollback, and undo", async () => {
+    const result = await cli(["create", "-"], JSON.stringify({ elements: [{ id: "shared-shape", type: "rectangle", x: 10, y: 20, width: 180, height: 100 }] }));
+    expect(result.exitCode).toBe(0);
+    expect(result.stderr).toBe("");
+    const observed = await mcp.callTool({ name: "get_scene", arguments: {} });
+    expect(observed.isError).not.toBe(true);
+    expect(sceneSchema.parse(observed.structuredContent).elements.find((element) => element.id === "shared-shape")?.x).toBe(10);
+
+    const failed = await mcp.callTool({ name: "batch", arguments: { commands: [
+      { method: "update_elements", params: { updates: [{ id: "shared-shape", fields: { x: 999 } }] } },
+      { method: "not_a_command", params: {} },
+    ] } });
+    expect(failed.isError).toBe(true);
+    expect(sceneSchema.parse(await engine.call("get_scene")).elements.find((element) => element.id === "shared-shape")?.x).toBe(10);
+
+    const editsPath = join(directory, "edits.json");
+    await writeFile(editsPath, JSON.stringify({ commands: [
+      { method: "update_elements", params: { updates: [{ id: "shared-shape", fields: { x: 45 } }] } },
+      { method: "create_elements", params: { elements: [{ id: "second-shape", type: "ellipse", x: 250, y: 20, width: 120, height: 100 }] } },
+    ] }));
+    const batch = await cli(["call", "batch", `@${editsPath}`]);
+    expect(batch.exitCode).toBe(0);
+    expect(sceneSchema.parse(await engine.call("get_scene")).elements.find((element) => element.id === "shared-shape")?.x).toBe(45);
+    const undo = await mcp.callTool({ name: "undo", arguments: {} });
+    expect(undo.isError).not.toBe(true);
+    const undone = sceneSchema.parse(await engine.call("get_scene"));
+    expect(undone.elements.find((element) => element.id === "shared-shape")?.x).toBe(10);
+    expect(undone.elements.filter((element) => !element.isDeleted).some((element) => element.id === "second-shape")).toBe(false);
+    expect((await cli(["save"])).exitCode).toBe(0);
+    const saved = sceneSchema.parse(JSON.parse(await readFile(file, "utf8")));
+    expect(saved.elements.some((element) => element.id === "shared-shape")).toBe(true);
+    const exported = await cli(["export", '{"format":"svg","path":"relative.svg"}']);
+    expect(exported.exitCode).toBe(0);
+    expect(await readFile(join(directory, "relative.svg"), "utf8")).toContain("<svg");
+  }, 30_000);
+
+  test("MCP advertises authoritative command schemas and returns visible PNG", async () => {
+    const manifest = z.object({ commands: z.array(ToolSchema) }).parse(await engine.call("commands"));
+    const listed = await mcp.listTools();
+    expect(listed.tools.map((tool) => tool.name).sort()).toEqual(manifest.commands.map((command) => command.name).sort());
+    for (const tool of listed.tools) {
+      expect(tool.inputSchema).toEqual(manifest.commands.find((command) => command.name === tool.name)!.inputSchema);
+    }
+    const rendered = await mcp.callTool({ name: "export_file", arguments: { format: "png" } });
+    expect(rendered.isError).not.toBe(true);
+    const image = z.object({ type: z.literal("image"), mimeType: z.literal("image/png"), data: z.string() }).parse(
+      z.array(z.unknown()).parse(rendered.content).find((item) => typeof item === "object" && item !== null && "type" in item && item.type === "image"),
+    );
+    expect(Buffer.from(image.data, "base64").subarray(0, 8)).toEqual(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
+    expect(rendered.structuredContent).not.toHaveProperty("data");
+  }, 30_000);
+
+  test("CLI rejects malformed input and document mismatch without editing", async () => {
+    const before = stateSchema.parse(await engine.call("get_state"));
+    const malformed = await cli(["create", "[]"]);
+    expect(malformed.exitCode).toBe(1);
+    expect(malformed.stdout).toBe("");
+    expect(malformed.stderr).toContain("JSON object");
+    const unknown = await cli(["call", "not_a_command"]);
+    expect(unknown.exitCode).toBe(1);
+    expect(unknown.stderr).toContain("not_a_command");
+    const wrongFile = await cli(["--file", join(directory, "different.excalidraw"), "scene"]);
+    expect(wrongFile.exitCode).toBe(1);
+    expect(wrongFile.stderr).toContain("owns");
+    expect(stateSchema.parse(await engine.call("get_state")).revision).toBe(before.revision);
+  }, 30_000);
+});

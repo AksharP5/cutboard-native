@@ -1,0 +1,22 @@
+// Generated from the pinned upstream Tools.tsx by scripts/generate-assets.ts.
+pub const TOOLS: &[(&str, &str, &str)] = &[
+    ("hand", "Hand", "H"),
+    ("selection", "Selection", "V"),
+    ("rectangle", "Rectangle", "R"),
+    ("diamond", "Diamond", "D"),
+    ("ellipse", "Ellipse", "O"),
+    ("arrow", "Arrow", "A"),
+    ("line", "Line", "L"),
+    ("freedraw", "Draw", "P"),
+    ("text", "Text", "T"),
+    ("stickynote", "Sticky note", "N"),
+    ("image", "Image", "9"),
+    ("eraser", "Eraser", "E"),
+    ("frame", "Frame", "F"),
+    ("autoshape", "Auto shape", "Shift+X"),
+    ("embeddable", "Embeddable", ""),
+    ("laser", "Laser", "K"),
+    ("bucketfill", "Bucket fill", "B"),
+    ("lasso", "Lasso", ""),
+    ("magicframe", "Magicframe", ""),
+];

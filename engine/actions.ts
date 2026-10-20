@@ -1,0 +1,194 @@
+import { EngineError, elementFieldsSchema } from "./protocol";
+import { Scene, nativeFont, renderEnvironment, syncInvalidIndices } from "./upstream";
+import { GlobalFonts } from "@napi-rs/canvas";
+import { convertElementTypes, getConversionTypeFromElements } from "@excalidraw/excalidraw/components/ConvertElementTypePopup";
+import { z } from "zod";
+import { AppDuplicate } from "@excalidraw/excalidraw/components/App.duplicate";
+import { AppWrap } from "@excalidraw/excalidraw/components/App.wrap";
+import type { AppState, BinaryFiles, ExcalidrawElement } from "./upstream";
+import type { AppClassProperties } from "@excalidraw/excalidraw/types";
+import type { ActionResult } from "@excalidraw/excalidraw/actions/types";
+import type { TranslationKeys } from "@excalidraw/excalidraw/i18n";
+import english from "@excalidraw/excalidraw/locales/en.json";
+
+function isTranslationKey(value: string): value is TranslationKeys {
+  let entry: unknown = english;
+  for (const part of value.split(".")) {
+    if (!entry || typeof entry !== "object" || !(part in entry)) return false;
+    entry = Reflect.get(entry, part);
+  }
+  return typeof entry === "string";
+}
+
+const actionDataSchemas: Record<string, z.ZodType> = {
+  changeStrokeColor: z.object({ color: z.string().optional() }).passthrough(),
+  changeBackgroundColor: z.object({ color: z.string().optional() }).passthrough(),
+  changeBucketFillBackgroundColor: z.object({ currentItemBackgroundColor: z.string() }),
+  changeFillStyle: z.enum(["solid", "hachure", "cross-hatch", "zigzag"]),
+  changeStrokeWidth: z.enum(["thin", "medium", "bold"]), changeSloppiness: z.number().min(0).max(2),
+  changeFreedrawMode: z.enum(["variable", "constant"]), changeStrokeStyle: z.enum(["solid", "dashed", "dotted"]),
+  changeOpacity: z.number().min(0).max(100), changeFontSize: z.number().positive().max(10000),
+  changeFontFamily: z.object({ currentItemFontFamily: z.number().int().positive(), currentHoveredFontFamily: z.number().int().positive().nullable().optional() }).passthrough(),
+  changeTextAlign: z.enum(["left", "center", "right"]), changeVerticalAlign: z.enum(["top", "middle", "bottom"]),
+  changeRoundness: z.enum(["round", "sharp"]), changeArrowType: z.enum(["sharp", "round", "elbow"]),
+  changeArrowhead: z.object({ position: z.enum(["start", "end"]), type: z.enum(["arrow", "bar", "circle", "circle_outline", "triangle", "triangle_outline", "diamond", "diamond_outline", "cardinality_one", "cardinality_many", "cardinality_one_or_many", "cardinality_exactly_one", "cardinality_zero_or_one", "cardinality_zero_or_many"]).nullable() }),
+  changeViewBackgroundColor: z.object({ viewBackgroundColor: z.string() }).passthrough(),
+  changeProjectName: z.string(), changeExportScale: z.number().min(0.1).max(10),
+  changeExportBackground: z.boolean(), changeExportEmbedScene: z.boolean(),
+  changeElementType: z.object({ type: z.enum(["rectangle", "diamond", "ellipse", "line", "sharpArrow", "curvedArrow", "elbowArrow"]) }),
+};
+
+const nativeSurfaces: Record<string, string> = {
+  goToCollaborator: "remote collaboration",
+};
+
+async function registry() {
+  await import("@excalidraw/excalidraw/actions/index");
+  return (await import("@excalidraw/excalidraw/actions/register")).actions;
+}
+
+export async function actionManifest(context?: { elements: ExcalidrawElement[]; appState: AppState; files: BinaryFiles }) {
+  const loaded = await registry();
+  const { t } = await import("@excalidraw/excalidraw/i18n");
+  const source = await Bun.file(new URL("../upstream/excalidraw/packages/excalidraw/actions/types.ts", import.meta.url)).text();
+  const union = source.split("export type ActionName =")[1]?.split(";")[0];
+  if (!union) throw new EngineError("UPSTREAM_CONTRACT_CHANGED", "Cannot discover the upstream action-name union.");
+  const declared = [...union.matchAll(/"([^"]+)"/g)].map(match => match[1]!);
+  const native = new Set(["undo", "redo", "elementStats", "toggleFullScreen", "commandPalette"]);
+  const scene = context ? new Scene(context.elements, { skipValidation: true }) : null;
+  const props = { UIOptions: { canvasActions: { changeViewBackgroundColor: true, clearCanvas: true, export: { saveFileToDisk: true }, loadScene: true, saveToActiveFile: true, toggleTheme: null } }, gridModeEnabled: undefined, viewModeEnabled: undefined, zenModeEnabled: undefined, userToFollow: null };
+  const app = context && scene ? strictHost({ state: context.appState, scene, props, editorInterface: { formFactor: "desktop", userAgent: { isMobileDevice: false } }, isNavigationEnabled: () => true, isInteractionEnabled: () => !context.appState.viewModeEnabled }, "predicate app") as unknown as AppClassProperties : null;
+  return [...new Set([...declared, ...loaded.map(action => action.name), "changeElementType"])].map(name => {
+    const action = loaded.find(action => action.name === name);
+    let enabled = true;
+    if (action?.predicate && context && app) {
+      try { enabled = action.predicate(context.elements, context.appState, props as unknown as Parameters<NonNullable<typeof action.predicate>>[2], app); } catch { enabled = false; }
+    }
+    const schema = actionDataSchemas[name];
+    let label = typeof action?.label === "string" ? action.label : name;
+    if (typeof action?.label === "function" && context && app) { try { label = action.label(context.elements, context.appState, app); } catch {} }
+    if (isTranslationKey(label)) label = t(label);
+    return {
+      enabled, requiresData: !!schema, dataSchema: schema ? z.toJSONSchema(schema) : undefined,
+      name, label,
+      keywords: action?.keywords ?? [], source: action ? "upstream" : "native",
+      available: !nativeSurfaces[name] && (!!action || native.has(name) || name === "changeElementType"),
+      nativeSurface: nativeSurfaces[name] ?? (!action && !native.has(name) && name !== "changeElementType" ? "Unregistered upstream action requires native integration" : undefined),
+    };
+  });
+}
+
+export class NativeActionSession {
+  readonly values: Record<string, unknown> = {};
+  readonly app = strictHost(this.values, "app") as unknown as AppClassProperties;
+  readonly duplicate = new AppDuplicate(this.app as unknown as ConstructorParameters<typeof AppDuplicate>[0], { getPointerCount: () => 0 });
+  readonly wrap = new AppWrap(this.app as unknown as ConstructorParameters<typeof AppWrap>[0]);
+}
+
+/** Unsupported host operations throw before the caller commits the document. */
+export async function performAction(name: string, data: unknown, input: {
+  elements: ExcalidrawElement[];
+  appState: AppState;
+  files: BinaryFiles;
+}, session = new NativeActionSession()) {
+  const dataSchema = actionDataSchemas[name];
+  if (dataSchema) {
+    const parsed = dataSchema.safeParse(data);
+    if (!parsed.success) throw new EngineError("INVALID_ACTION_DATA", `${name}: ${parsed.error.message}`);
+    data = parsed.data;
+  }
+  if (nativeSurfaces[name]) throw new EngineError("NATIVE_EFFECT_REQUIRED", `Action ${name} requires the native ${nativeSurfaces[name]}.`);
+  const action = (await registry()).find(action => action.name === name);
+  if (!action && name !== "changeElementType") throw new EngineError("ACTION_NOT_FOUND", `No upstream action named ${name}`);
+  const scene = new Scene(input.elements, { skipValidation: true });
+  let state = input.appState;
+  let stateChanged = false;
+  let captureRequested = false;
+  const environment = renderEnvironment();
+  const imageCache = new Map();
+  const editorInterface = { formFactor: "desktop", userAgent: { isMobileDevice: false, isTouchScreen: false } };
+  const host = strictHost({}, "app.host");
+  const props = strictHost({
+    UIOptions: { canvasActions: { changeViewBackgroundColor: true, clearCanvas: true, export: { saveFileToDisk: true }, loadScene: true, saveToActiveFile: true, toggleTheme: null, saveAsImage: true }, tools: { image: true } },
+    onDuplicate: undefined, onThemeChange: undefined, onLinkOpen: undefined,
+    ownerDocument: { fonts: {
+      check: (font: string) => nativeFont(font).replace(/^.*?px\s+/, "").split(",").some(family => GlobalFonts.has(family.trim().replaceAll(/["']/g, ""))),
+      load: async (font: string) => { throw new EngineError("FONT_NOT_AVAILABLE", `Native font is not registered: ${font}`); },
+    } },
+  }, "app.props");
+  const values = session.values;
+  Object.assign(values, {
+    scene, props, host, editorInterface, imageCache, renderEnvironment: environment, wrap: session.wrap, duplicate: session.duplicate,
+    dismissLinearEditor: () => {
+      if (state.selectedLinearElement?.isEditing) { state = { ...state, selectedLinearElement: { ...state.selectedLinearElement, isEditing: false } }; stateChanged = true; }
+    },
+    files: input.files,
+    viewport: strictHost({
+      getOffsets: () => ({ offsetLeft: state.offsetLeft, offsetTop: state.offsetTop }),
+      getSize: () => ({ width: state.width, height: state.height }),
+    }, "app.viewport"),
+    focusContainer: () => { state = { ...state, openDialog: null }; stateChanged = true; },
+    excalidrawContainerValue: { container: null },
+    isNavigationEnabled: () => true,
+    requestUnfollow: () => {
+      if (state.collaborators.size) throw new EngineError("NATIVE_EFFECT_REQUIRED", "Remote collaborator navigation is unavailable in the native host.");
+    },
+    scheduleCapture: () => { captureRequested = true; },
+    setState: (update: Partial<AppState> | ((previous: AppState) => Partial<AppState> | null)) => {
+      const next = typeof update === "function" ? update(state) : update;
+      if (next) { state = { ...state, ...next }; stateChanged = true; }
+    },
+    cursor: {
+      applyForTool: (tool: AppState["activeTool"]) => { state = { ...state, activeTool: tool }; stateChanged = true; },
+    },
+    drawShape: { hasPendingGesture: () => false },
+    getEffectiveGridSize: () => state.gridModeEnabled ? state.gridSize : null,
+    isToolLocked: () => state.activeTool.locked,
+    getAppState: () => state,
+    getSceneElements: () => scene.getNonDeletedElements(),
+    getSceneElementsIncludingDeleted: () => scene.getElementsIncludingDeleted(),
+    getFiles: () => input.files,
+  });
+  Object.defineProperty(values, "state", { get: () => state, enumerable: true, configurable: true });
+  const app = session.app;
+  let result: ActionResult;
+  try {
+    if (name === "changeElementType") {
+      const value = z.object({ type: z.enum(["rectangle", "diamond", "ellipse", "line", "sharpArrow", "curvedArrow", "elbowArrow"]) }).parse(data);
+      const conversionType = getConversionTypeFromElements(scene.getSelectedElements(state));
+      const applied = convertElementTypes(app as unknown as Parameters<typeof convertElementTypes>[0], { conversionType, nextType: value.type });
+      result = applied ? { elements: scene.getElementsIncludingDeleted(), appState: state, captureUpdate: "IMMEDIATELY" } : false;
+    } else result = await action!.perform(syncInvalidIndices(input.elements), state, data, app);
+  } catch (error) {
+    if (error instanceof EngineError) throw error;
+    throw new EngineError("ACTION_FAILED", `${name}: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  if (result === false) return { applied: false } as const;
+  const elements = result.elements ? [...result.elements] : [...scene.getElementsIncludingDeleted()];
+  for (const element of elements) {
+    const valid = elementFieldsSchema.safeParse(element);
+    if (!valid.success) throw new EngineError("INVALID_ACTION_RESULT", `${name} produced invalid element ${element.id}: ${valid.error.message}`);
+  }
+  const nextState = { ...(stateChanged ? state : input.appState), ...result.appState };
+  const style = elementFieldsSchema.safeParse({ strokeColor: nextState.currentItemStrokeColor, backgroundColor: nextState.currentItemBackgroundColor, fillStyle: nextState.currentItemFillStyle, strokeStyle: nextState.currentItemStrokeStyle, roughness: nextState.currentItemRoughness, opacity: nextState.currentItemOpacity, fontSize: nextState.currentItemFontSize, fontFamily: nextState.currentItemFontFamily, textAlign: nextState.currentItemTextAlign });
+  if (!style.success || !["thin", "medium", "bold"].includes(nextState.currentItemStrokeWidthKey) || !["light", "dark"].includes(nextState.theme)) throw new EngineError("INVALID_ACTION_RESULT", `${name} produced invalid editor properties`);
+  structuredClone(nextState);
+  if (![nextState.zoom.value, nextState.scrollX, nextState.scrollY, nextState.width, nextState.height].every(Number.isFinite) || nextState.zoom.value < 0.05 || nextState.zoom.value > 30 || nextState.width <= 0 || nextState.height <= 0) throw new EngineError("INVALID_ACTION_RESULT", `${name} produced invalid viewport coordinates`);
+  return {
+    applied: true, elements,
+    appState: nextState,
+    files: result.files ? result.replaceFiles ? result.files : { ...input.files, ...result.files } : input.files,
+    captureUpdate: result.captureUpdate,
+    captureRequested,
+  } as const;
+}
+
+function strictHost(values: Record<string, unknown>, path: string) {
+  return new Proxy(values, {
+    get(target, property) {
+      if (typeof property === "symbol") return undefined;
+      if (property in target) return target[property];
+      throw new EngineError("NATIVE_EFFECT_REQUIRED", `Upstream action requires ${path}.${property}; this native host operation has not been implemented.`);
+    },
+  });
+}

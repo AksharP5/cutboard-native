@@ -1,0 +1,158 @@
+#!/usr/bin/env bun
+import { spawn } from "node:child_process";
+import { access } from "node:fs/promises";
+import { constants } from "node:fs";
+import { resolve } from "node:path";
+import { parseArgs } from "node:util";
+import { z } from "zod";
+import { defaultDocumentPath, defaultSocketPath } from "../engine/protocol.ts";
+import { EngineClient, RemoteError, projectRoot, type ConnectionOptions } from "./client.ts";
+import { serveMcp } from "./mcp.ts";
+
+const aliases: Record<string, string> = {
+  state: "get_state",
+  scene: "get_scene",
+  selection: "get_selection",
+  tools: "commands",
+  create: "create_elements",
+  update: "update_elements",
+  delete: "delete_elements",
+  text: "add_text",
+  open: "import_file",
+  export: "export_file",
+};
+
+const usage = `Usage: cutboard-native [--file PATH] [--socket PATH] COMMAND [JSON | @FILE | -]
+
+  gui                         Open the native GPUI window (default)
+  serve                       Start or connect to the shared document engine
+  mcp                         Serve MCP tools over stdin/stdout
+  commands                    List every available command and its JSON schema
+  help [COMMAND]              Show usage or a command's schema
+  call METHOD [JSON]          Call any engine command
+  METHOD [JSON]               Call an engine command directly
+
+Aliases: state, scene, selection, tools, create, update, delete, text, open, export.
+Use @PATH to read JSON from a file, or - to read JSON from stdin.
+--json prints compact JSON. --no-start requires an already running engine.
+
+Examples:
+  cutboard-native create '{"elements":[{"type":"rectangle","x":100,"y":100,"width":200,"height":120}]}'
+  cutboard-native text '{"text":"Hello","x":120,"y":140}'
+  cutboard-native call batch @edits.json
+  cutboard-native export '{"path":"drawing.svg","format":"svg"}'
+  cutboard-native --file drawing.excalidraw mcp
+`;
+
+const paramsSchema = z.record(z.string(), z.unknown());
+
+async function main(args: string[]) {
+  const { values, positionals } = parseArgs({
+    args,
+    allowPositionals: true,
+    options: {
+      file: { type: "string", short: "f" },
+      socket: { type: "string" },
+      json: { type: "boolean" },
+      "no-start": { type: "boolean" },
+      help: { type: "boolean", short: "h" },
+      version: { type: "boolean", short: "v" },
+    },
+  });
+  if (values.version) {
+    console.log("cutboard-native 0.1.0");
+    return;
+  }
+  const [command = "gui", ...rest] = positionals;
+  if (values.help || (command === "help" && !rest.length)) {
+    process.stdout.write(usage);
+    return;
+  }
+  const options: ConnectionOptions = { file: values.file, socket: values.socket, start: !values["no-start"] };
+  if (command === "mcp") {
+    if (rest.length) throw new Error("mcp does not accept positional arguments. Use --file or --socket to select a document.");
+    await serveMcp(options);
+    return;
+  }
+  if (command === "gui") {
+    if (rest.length) throw new Error("Use --file PATH to open a drawing.");
+    await launchGui(options);
+    return;
+  }
+  const client = await EngineClient.connect(options);
+  try {
+    if (command === "serve") {
+      if (rest.length) throw new Error("serve does not accept positional arguments.");
+      const state = z.object({ enginePid: z.number().int().positive(), filePath: z.string().nullable(), revision: z.number() }).parse(await client.call("ping"));
+      print({ socketPath: client.socketPath, ...state }, values.json);
+      return;
+    }
+    if (command === "help") {
+      if (rest.length !== 1) throw new Error("Usage: cutboard-native help METHOD");
+      const method = aliases[rest[0]!] ?? rest[0];
+      const manifest = z.object({ commands: z.array(z.object({ name: z.string() }).passthrough()) }).parse(await client.call("commands"));
+      const entry = manifest.commands.find((item) => item.name === method);
+      if (!entry) throw new Error(`Unknown command ${method}. Run cutboard-native commands to list commands.`);
+      print(entry, values.json);
+      return;
+    }
+    const method = command === "call" ? rest.shift() : aliases[command] ?? command;
+    if (!method) throw new Error("Usage: cutboard-native call METHOD [JSON | @FILE | -]");
+    if (rest.length > 1) throw new Error("Pass command parameters as one JSON object, @PATH, or - for stdin.");
+    print(await client.call(method, await readParams(rest[0])), values.json);
+  } finally {
+    client.close();
+  }
+}
+
+async function readParams(argument: string | undefined): Promise<Record<string, unknown>> {
+  if (argument === undefined) return {};
+  const text = argument === "-"
+    ? await Bun.stdin.text()
+    : argument.startsWith("@") ? await Bun.file(argument.slice(1)).text() : argument;
+  try {
+    return paramsSchema.parse(JSON.parse(text));
+  } catch (error) {
+    throw new Error(`Command parameters must be a JSON object. ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+function print(value: unknown, compact = false) {
+  console.log(JSON.stringify(value ?? null, null, compact ? undefined : 2));
+}
+
+async function launchGui(options: ConnectionOptions) {
+  const candidates = process.env.CUTBOARD_BINARY
+    ? [resolve(process.env.CUTBOARD_BINARY)]
+    : [resolve(projectRoot, "target/release/cutboard-native"), resolve(projectRoot, "target/debug/cutboard-native")];
+  let executable: string | undefined;
+  for (const candidate of candidates) {
+    if (await access(candidate, constants.X_OK).then(() => true).catch(() => false)) {
+      executable = candidate;
+      break;
+    }
+  }
+  if (!executable) throw new Error("Native app is not built. Run cargo build --release in the Cutboard Native repository, then retry.");
+  const socket = resolve(options.socket ?? defaultSocketPath(options.file));
+  const file = resolve(options.file ?? defaultDocumentPath());
+  const client = await EngineClient.connect(options);
+  client.close();
+  const child = spawn(executable, ["--socket", socket, "--file", file], {
+    cwd: projectRoot,
+    detached: true,
+    stdio: "ignore",
+  });
+  await new Promise<void>((resolve, reject) => {
+    child.once("spawn", resolve);
+    child.once("error", reject);
+  });
+  child.unref();
+}
+
+if (import.meta.main) {
+  await main(Bun.argv.slice(2)).catch((error: unknown) => {
+    const code = error instanceof RemoteError ? `${error.code}: ` : "";
+    console.error(`cutboard-native: ${code}${error instanceof Error ? error.message : String(error)}`);
+    process.exitCode = 1;
+  });
+}

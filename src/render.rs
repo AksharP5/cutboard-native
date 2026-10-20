@@ -1,0 +1,731 @@
+use anyhow::{Context, Result, bail};
+use gpui::{
+    Bounds, ContentMask, FillOptions, FillRule, PathBuilder, PathStyle, Pixels, Rgba, Window,
+    point, px, size,
+};
+use resvg::{tiny_skia, usvg};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+
+const TILE_SIZE: u32 = 1024;
+const GUTTER: u32 = 2;
+const RASTER_BUDGET: usize = 128 * 1024 * 1024;
+
+#[derive(Clone, Hash, PartialEq, Eq)]
+struct DrawingKey {
+    id: String,
+    version: String,
+}
+
+struct Drawing {
+    tree: usvg::Tree,
+    vectors: bool,
+    meshes: Mutex<Option<Meshes>>,
+}
+
+struct Meshes {
+    scale: f32,
+    paths: Option<Arc<Vec<PaintPath>>>,
+}
+
+#[derive(Clone)]
+struct PaintPath {
+    path: gpui::Path<Pixels>,
+    color: Rgba,
+}
+
+#[derive(Clone, Hash, PartialEq, Eq)]
+struct TileKey {
+    drawing: DrawingKey,
+    scale: u32,
+    x: u64,
+    y: u64,
+}
+
+struct Tile {
+    image: Arc<gpui::RenderImage>,
+    bytes: usize,
+    used: u64,
+}
+
+struct RasterCache {
+    tiles: HashMap<TileKey, Tile>,
+    bytes: usize,
+    clock: u64,
+    budget: usize,
+    retired: Vec<Tile>,
+    allocated: Arc<AtomicUsize>,
+}
+
+impl RasterCache {
+    fn new(budget: usize) -> Self {
+        Self {
+            tiles: HashMap::new(),
+            bytes: 0,
+            clock: 0,
+            budget,
+            retired: Vec::new(),
+            allocated: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    fn get(&mut self, key: &TileKey) -> Option<Arc<gpui::RenderImage>> {
+        self.clock += 1;
+        let tile = self.tiles.get_mut(key)?;
+        tile.used = self.clock;
+        Some(tile.image.clone())
+    }
+
+    fn remove(&mut self, key: &TileKey) {
+        if let Some(tile) = self.tiles.remove(key) {
+            self.bytes -= tile.bytes;
+            self.retired.push(tile);
+        }
+    }
+
+    fn reserve(&mut self, bytes: usize) -> Result<()> {
+        if bytes > self.budget {
+            bail!("A raster tile exceeds the drawing cache budget");
+        }
+        while self.bytes + bytes > self.budget {
+            let oldest = self
+                .tiles
+                .iter()
+                .min_by_key(|(_, tile)| tile.used)
+                .map(|(key, _)| key.clone())
+                .context("Raster cache has inconsistent accounting")?;
+            self.remove(&oldest);
+        }
+        // Retired atlas tiles stay alive until the next frame. Count those
+        // pixels too, so cache churn cannot turn this into an unbounded queue.
+        if self.allocated.load(Ordering::Relaxed) + bytes > self.budget * 2 {
+            bail!("Visible raster content exceeds the 128 MiB drawing memory budget");
+        }
+        Ok(())
+    }
+
+    fn insert(&mut self, key: TileKey, image: Arc<gpui::RenderImage>, bytes: usize) -> Result<()> {
+        self.remove(&key);
+        self.reserve(bytes)?;
+        self.clock += 1;
+        self.bytes += bytes;
+        self.allocated.fetch_add(bytes, Ordering::Relaxed);
+        self.tiles.insert(
+            key,
+            Tile {
+                image,
+                bytes,
+                used: self.clock,
+            },
+        );
+        Ok(())
+    }
+
+    fn retain(&mut self, active: &HashSet<DrawingKey>) {
+        let stale: Vec<_> = self
+            .tiles
+            .keys()
+            .filter(|key| !active.contains(&key.drawing))
+            .cloned()
+            .collect();
+        for key in stale {
+            self.remove(&key);
+        }
+    }
+
+    fn retire_from_atlas(&mut self, window: &mut Window) {
+        if self.retired.is_empty() {
+            return;
+        }
+        let retired = std::mem::take(&mut self.retired);
+        let bytes: usize = retired.iter().map(|tile| tile.bytes).sum();
+        let allocated = self.allocated.clone();
+        // The current frame may still reference an evicted atlas tile. Remove
+        // it at the next frame boundary, after those paint operations finish.
+        window.on_next_frame(move |window, _| {
+            for tile in retired {
+                let _ = window.drop_image(tile.image);
+            }
+            allocated.fetch_sub(bytes, Ordering::Relaxed);
+        });
+    }
+}
+
+pub struct Renderer {
+    drawings: HashMap<DrawingKey, Arc<Drawing>>,
+    rasters: Arc<Mutex<RasterCache>>,
+}
+
+impl Default for Renderer {
+    fn default() -> Self {
+        Self {
+            drawings: HashMap::new(),
+            rasters: Arc::new(Mutex::new(RasterCache::new(RASTER_BUDGET / 2))),
+        }
+    }
+}
+
+impl Renderer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn prepare(
+        &mut self,
+        layers: &[crate::ipc::Layer],
+        zoom: f64,
+    ) -> Result<Vec<PaintedLayer>> {
+        if !zoom.is_finite() || zoom <= 0.0 {
+            bail!("Drawing zoom must be positive and finite");
+        }
+        let mut active = HashSet::new();
+        let mut result = Vec::with_capacity(layers.len());
+        for layer in layers {
+            if ![layer.x, layer.y, layer.width, layer.height]
+                .iter()
+                .all(|value| value.is_finite())
+                || layer.width <= 0.0
+                || layer.height <= 0.0
+            {
+                bail!("Invalid drawing bounds for element {}", layer.id);
+            }
+            let key = DrawingKey {
+                id: layer.id.clone(),
+                version: layer.version.to_string(),
+            };
+            let drawing = if let Some(drawing) = self.drawings.get(&key) {
+                drawing.clone()
+            } else {
+                let tree = usvg::Tree::from_str(&layer.svg, &usvg::Options::default())
+                    .with_context(|| format!("Invalid drawing for element {}", layer.id))?;
+                let drawing = Arc::new(Drawing {
+                    vectors: supports_vectors(tree.root()),
+                    tree,
+                    meshes: Mutex::new(None),
+                });
+                self.drawings.insert(key.clone(), drawing.clone());
+                drawing
+            };
+            active.insert(key.clone());
+            result.push(PaintedLayer {
+                layer: Arc::new(layer.clone()),
+                drawing,
+                key,
+                rasters: self.rasters.clone(),
+            });
+        }
+        self.drawings.retain(|key, _| active.contains(key));
+        self.rasters
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Raster cache lock failed"))?
+            .retain(&active);
+        Ok(result)
+    }
+}
+
+#[derive(Clone)]
+pub struct PaintedLayer {
+    pub layer: Arc<crate::ipc::Layer>,
+    drawing: Arc<Drawing>,
+    key: DrawingKey,
+    rasters: Arc<Mutex<RasterCache>>,
+}
+
+impl PaintedLayer {
+    pub fn paint(
+        &self,
+        viewport: Bounds<Pixels>,
+        zoom: f32,
+        scroll: (f64, f64),
+        window: &mut Window,
+    ) -> Result<()> {
+        if !zoom.is_finite() || zoom <= 0.0 {
+            bail!("Drawing zoom must be positive and finite");
+        }
+        self.rasters
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Raster cache lock failed"))?
+            .retire_from_atlas(window);
+        let origin = point(
+            viewport.left() + px(((self.layer.x + scroll.0) * f64::from(zoom)) as f32),
+            viewport.top() + px(((self.layer.y + scroll.1) * f64::from(zoom)) as f32),
+        );
+        let bounds = Bounds::new(
+            origin,
+            size(
+                px(self.layer.width as f32 * zoom),
+                px(self.layer.height as f32 * zoom),
+            ),
+        );
+        let visible = bounds.intersect(&viewport);
+        if visible.size.width <= px(0.) || visible.size.height <= px(0.) {
+            return Ok(());
+        }
+        let sx = self.layer.width as f32 / self.drawing.tree.size().width();
+        let sy = self.layer.height as f32 / self.drawing.tree.size().height();
+        let pixel_scale = zoom * window.scale_factor() * sx.max(sy);
+        let resolution = scale_bucket(pixel_scale)?;
+
+        window.with_content_mask(Some(ContentMask { bounds: viewport }), |window| {
+            if self.drawing.vectors {
+                let mut cache = self
+                    .drawing
+                    .meshes
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("Vector cache lock failed"))?;
+                if cache
+                    .as_ref()
+                    .is_none_or(|meshes| meshes.scale != resolution)
+                {
+                    // Tessellation tolerance is measured at the display's pixel
+                    // scale. Zooming never stretches a fixed-resolution mesh.
+                    *cache = Some(Meshes {
+                        scale: resolution,
+                        paths: build_meshes(self.drawing.tree.root(), resolution)
+                            .ok()
+                            .map(Arc::new),
+                    });
+                }
+                let paths = cache
+                    .as_ref()
+                    .context("Native path preparation failed")?
+                    .paths
+                    .clone();
+                drop(cache);
+                let Some(paths) = paths else {
+                    return self.paint_raster(visible, bounds, pixel_scale, window);
+                };
+                for item in paths.iter() {
+                    let mut path = item.path.clone();
+                    let x_scale = zoom * sx / resolution;
+                    let y_scale = zoom * sy / resolution;
+                    path.bounds.origin = point(
+                        origin.x + path.bounds.origin.x * x_scale,
+                        origin.y + path.bounds.origin.y * y_scale,
+                    );
+                    path.bounds.size.width *= x_scale;
+                    path.bounds.size.height *= y_scale;
+                    for vertex in &mut path.vertices {
+                        vertex.xy_position = point(
+                            origin.x + vertex.xy_position.x * x_scale,
+                            origin.y + vertex.xy_position.y * y_scale,
+                        );
+                    }
+                    window.paint_path(path, item.color);
+                }
+                return Ok(());
+            }
+            self.paint_raster(visible, bounds, pixel_scale, window)
+        })
+    }
+
+    fn paint_raster(
+        &self,
+        visible: Bounds<Pixels>,
+        bounds: Bounds<Pixels>,
+        resolution: f32,
+        window: &mut Window,
+    ) -> Result<()> {
+        let source = self.drawing.tree.size();
+        let x_scale = f32::from(bounds.size.width) / source.width();
+        let y_scale = f32::from(bounds.size.height) / source.height();
+        let range = tile_range(
+            (
+                f32::from(visible.left() - bounds.left()) / x_scale * resolution,
+                f32::from(visible.top() - bounds.top()) / y_scale * resolution,
+            ),
+            (
+                f32::from(visible.right() - bounds.left()) / x_scale * resolution,
+                f32::from(visible.bottom() - bounds.top()) / y_scale * resolution,
+            ),
+        )?;
+        let mut cache = self
+            .rasters
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Raster cache lock failed"))?;
+        cache.retire_from_atlas(window);
+        for y in range.1.clone() {
+            for x in range.0.clone() {
+                let key = TileKey {
+                    drawing: self.key.clone(),
+                    scale: resolution.to_bits(),
+                    x,
+                    y,
+                };
+                let image = if let Some(image) = cache.get(&key) {
+                    image
+                } else {
+                    let (width, height) = tile_dimensions(&self.drawing.tree, resolution, x, y);
+                    let reservation = cache.reserve(width as usize * height as usize * 4);
+                    cache.retire_from_atlas(window);
+                    reservation?;
+                    let (image, bytes) = raster_tile(&self.drawing.tree, resolution, x, y)?;
+                    cache.insert(key, image.clone(), bytes)?;
+                    image
+                };
+                let tile_x = x as f32 * TILE_SIZE as f32;
+                let tile_y = y as f32 * TILE_SIZE as f32;
+                let image_bounds = Bounds::new(
+                    point(
+                        bounds.left() + px((tile_x - GUTTER as f32) / resolution * x_scale),
+                        bounds.top() + px((tile_y - GUTTER as f32) / resolution * y_scale),
+                    ),
+                    size(
+                        px(image.size(0).width.0 as f32 / resolution * x_scale),
+                        px(image.size(0).height.0 as f32 / resolution * y_scale),
+                    ),
+                );
+                let interior = Bounds::new(
+                    point(
+                        bounds.left() + px(tile_x / resolution * x_scale),
+                        bounds.top() + px(tile_y / resolution * y_scale),
+                    ),
+                    size(
+                        px(TILE_SIZE as f32 / resolution * x_scale),
+                        px(TILE_SIZE as f32 / resolution * y_scale),
+                    ),
+                )
+                .intersect(&visible);
+                window.paint_image(interior, image_bounds, Default::default(), image, 0, false)?;
+            }
+        }
+        cache.retire_from_atlas(window);
+        Ok(())
+    }
+}
+
+fn scale_bucket(scale: f32) -> Result<f32> {
+    if !scale.is_finite() || scale <= 0.0 {
+        bail!("Invalid drawing resolution");
+    }
+    let bucket = 2.0_f32.powf(scale.log2().ceil());
+    if !bucket.is_finite() {
+        bail!("Drawing resolution exceeds supported coordinates");
+    }
+    Ok(bucket)
+}
+
+fn tile_range(
+    min: (f32, f32),
+    max: (f32, f32),
+) -> Result<(std::ops::Range<u64>, std::ops::Range<u64>)> {
+    if ![min.0, min.1, max.0, max.1]
+        .iter()
+        .all(|number| number.is_finite())
+    {
+        bail!("Invalid visible drawing region");
+    }
+    let first_x = (min.0.max(0.) / TILE_SIZE as f32).floor() as u64;
+    let first_y = (min.1.max(0.) / TILE_SIZE as f32).floor() as u64;
+    let last_x = (max.0.max(0.) / TILE_SIZE as f32).ceil() as u64;
+    let last_y = (max.1.max(0.) / TILE_SIZE as f32).ceil() as u64;
+    // A malformed transform must not turn one frame into an unbounded loop.
+    if last_x
+        .saturating_sub(first_x)
+        .saturating_mul(last_y.saturating_sub(first_y))
+        > 4096
+    {
+        bail!("The visible drawing exceeds the raster tile budget");
+    }
+    Ok((first_x..last_x, first_y..last_y))
+}
+
+fn supports_vectors(group: &usvg::Group) -> bool {
+    if group.opacity().get() != 1.0
+        || group.blend_mode() != usvg::BlendMode::Normal
+        || group.clip_path().is_some()
+        || group.mask().is_some()
+        || !group.filters().is_empty()
+    {
+        return false;
+    }
+    group.children().iter().all(|node| match node {
+        usvg::Node::Group(group) => supports_vectors(group),
+        usvg::Node::Path(path) => {
+            path.fill()
+                .is_none_or(|fill| matches!(fill.paint(), usvg::Paint::Color(_)))
+                && path
+                    .stroke()
+                    .is_none_or(|stroke| matches!(stroke.paint(), usvg::Paint::Color(_)))
+        }
+        _ => false,
+    })
+}
+
+fn build_meshes(group: &usvg::Group, scale: f32) -> Result<Vec<PaintPath>> {
+    let mut paths = Vec::new();
+    append_meshes(group, scale, &mut paths)?;
+    Ok(paths)
+}
+
+fn append_meshes(group: &usvg::Group, scale: f32, paths: &mut Vec<PaintPath>) -> Result<()> {
+    for node in group.children() {
+        match node {
+            usvg::Node::Group(group) => append_meshes(group, scale, paths)?,
+            usvg::Node::Path(path) if path.is_visible() => {
+                if path.paint_order() == usvg::PaintOrder::FillAndStroke {
+                    append_fill(path, scale, paths)?;
+                    append_stroke(path, scale, paths)?;
+                } else {
+                    append_stroke(path, scale, paths)?;
+                    append_fill(path, scale, paths)?;
+                }
+            }
+            usvg::Node::Path(_) => {}
+            _ => bail!("Unsupported node in native vector drawing"),
+        }
+    }
+    Ok(())
+}
+
+fn paint_color(paint: &usvg::Paint, opacity: f32) -> Result<Rgba> {
+    let usvg::Paint::Color(color) = paint else {
+        bail!("Native paths require a solid color");
+    };
+    Ok(Rgba {
+        r: f32::from(color.red) / 255.,
+        g: f32::from(color.green) / 255.,
+        b: f32::from(color.blue) / 255.,
+        a: opacity,
+    })
+}
+
+fn append_fill(path: &usvg::Path, scale: f32, paths: &mut Vec<PaintPath>) -> Result<()> {
+    let Some(fill) = path.fill().filter(|fill| fill.opacity().get() > 0.) else {
+        return Ok(());
+    };
+    let rule = match fill.rule() {
+        usvg::FillRule::NonZero => FillRule::NonZero,
+        usvg::FillRule::EvenOdd => FillRule::EvenOdd,
+    };
+    let geometry = path
+        .data()
+        .clone()
+        .transform(path.abs_transform())
+        .context("Invalid native fill transform")?;
+    paths.push(PaintPath {
+        path: mesh(&geometry, rule, scale)?,
+        color: paint_color(fill.paint(), fill.opacity().get())?,
+    });
+    Ok(())
+}
+
+fn append_stroke(path: &usvg::Path, scale: f32, paths: &mut Vec<PaintPath>) -> Result<()> {
+    let Some(stroke) = path.stroke().filter(|stroke| stroke.opacity().get() > 0.) else {
+        return Ok(());
+    };
+    let (sx, sy) = path.abs_transform().get_scale();
+    let resolution = scale * sx.max(sy);
+    // The same stroker used by resvg expands dashes, caps and joins before
+    // applying SVG transforms. GPUI then only needs an ordinary filled path.
+    let style = stroke.to_tiny_skia();
+    let data = if let Some(dash) = &style.dash {
+        path.data()
+            .dash(dash, resolution)
+            .context("Could not expand SVG dash pattern")?
+    } else {
+        path.data().clone()
+    };
+    let outline = data
+        .stroke(&style, resolution)
+        .context("Could not expand SVG stroke")?
+        .transform(path.abs_transform())
+        .context("Invalid native stroke transform")?;
+    paths.push(PaintPath {
+        path: mesh(&outline, FillRule::NonZero, scale)?,
+        color: paint_color(stroke.paint(), stroke.opacity().get())?,
+    });
+    Ok(())
+}
+
+fn mesh(path: &tiny_skia::Path, rule: FillRule, scale: f32) -> Result<gpui::Path<Pixels>> {
+    let mut builder = PathBuilder::fill().with_style(PathStyle::Fill(
+        FillOptions::default()
+            .with_fill_rule(rule)
+            .with_tolerance(0.1),
+    ));
+    let position = |p: tiny_skia::Point| point(px(p.x * scale), px(p.y * scale));
+    for segment in path.segments() {
+        match segment {
+            tiny_skia::PathSegment::MoveTo(p) => builder.move_to(position(p)),
+            tiny_skia::PathSegment::LineTo(p) => builder.line_to(position(p)),
+            tiny_skia::PathSegment::QuadTo(control, p) => {
+                builder.curve_to(position(p), position(control))
+            }
+            tiny_skia::PathSegment::CubicTo(a, b, p) => {
+                builder.cubic_bezier_to(position(p), position(a), position(b))
+            }
+            tiny_skia::PathSegment::Close => builder.close(),
+        }
+    }
+    builder.build()
+}
+
+fn tile_dimensions(tree: &usvg::Tree, scale: f32, x: u64, y: u64) -> (u32, u32) {
+    let width = ((tree.size().width() * scale - x as f32 * TILE_SIZE as f32)
+        .ceil()
+        .max(1.)
+        .min(TILE_SIZE as f32) as u32)
+        + GUTTER * 2;
+    let height = ((tree.size().height() * scale - y as f32 * TILE_SIZE as f32)
+        .ceil()
+        .max(1.)
+        .min(TILE_SIZE as f32) as u32)
+        + GUTTER * 2;
+    (width, height)
+}
+
+fn raster_tile(
+    tree: &usvg::Tree,
+    scale: f32,
+    x: u64,
+    y: u64,
+) -> Result<(Arc<gpui::RenderImage>, usize)> {
+    let (width, height) = tile_dimensions(tree, scale, x, y);
+    let mut pixels = tiny_skia::Pixmap::new(width, height)
+        .context("Could not allocate a visible raster tile")?;
+    let transform = tiny_skia::Transform::from_scale(scale, scale).post_translate(
+        -(x as f32 * TILE_SIZE as f32) + GUTTER as f32,
+        -(y as f32 * TILE_SIZE as f32) + GUTTER as f32,
+    );
+    resvg::render(tree, transform, &mut pixels.as_mut());
+    let mut bytes = pixels.take();
+    for pixel in bytes.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    let length = bytes.len();
+    let image = image::RgbaImage::from_raw(width, height, bytes)
+        .context("Invalid raster tile dimensions")?;
+    Ok((
+        Arc::new(gpui::RenderImage::new([image::Frame::new(image)])),
+        length,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tree(body: &str) -> usvg::Tree {
+        usvg::Tree::from_str(
+            &format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>{body}</svg>"
+            ),
+            &usvg::Options::default(),
+        )
+        .unwrap()
+    }
+
+    fn mesh_contains(path: &gpui::Path<Pixels>, x: f32, y: f32) -> bool {
+        path.vertices.as_chunks::<3>().0.iter().any(|triangle| {
+            let mut signs = [0.; 3];
+            for edge in 0..3 {
+                let a = triangle[edge].xy_position;
+                let b = triangle[(edge + 1) % 3].xy_position;
+                signs[edge] = (x - f32::from(a.x)) * f32::from(b.y - a.y)
+                    - (y - f32::from(a.y)) * f32::from(b.x - a.x);
+            }
+            signs.iter().all(|value| *value >= -0.001) || signs.iter().all(|value| *value <= 0.001)
+        })
+    }
+
+    #[test]
+    fn native_paths_preserve_transforms_fill_holes_and_stroke_order() {
+        let svg = tree(
+            "<path transform='translate(10 20) scale(2)' fill-rule='evenodd' fill='red' d='M0 0H20V20H0Z M5 5H15V15H5Z'/>",
+        );
+        assert!(supports_vectors(svg.root()));
+        let meshes = build_meshes(svg.root(), 2.).unwrap();
+        let path = &meshes[0].path;
+        let area: f32 = path
+            .vertices
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|triangle| {
+                let a = triangle[0].xy_position;
+                let b = triangle[1].xy_position;
+                let c = triangle[2].xy_position;
+                ((f32::from(b.x - a.x) * f32::from(c.y - a.y))
+                    - (f32::from(c.x - a.x) * f32::from(b.y - a.y)))
+                .abs()
+                    / 2.
+            })
+            .sum();
+        assert!((area - 4800.).abs() < 0.1);
+        assert_eq!(path.bounds.origin, point(px(20.), px(40.)));
+
+        let svg = tree(
+            "<path fill='red' stroke='blue' stroke-width='2' stroke-linecap='round' stroke-linejoin='round' stroke-dasharray='4 4' stroke-dashoffset='2' paint-order='stroke fill' d='M10 10H90V90Z'/>",
+        );
+        let meshes = build_meshes(svg.root(), 4.).unwrap();
+        assert_eq!(meshes.len(), 2);
+        assert_eq!(meshes[0].color.b, 1.);
+        assert_eq!(meshes[1].color.r, 1.);
+        assert!(meshes[0].path.vertices.len() > 12);
+
+        let svg = tree(
+            "<path fill='none' stroke='blue' stroke-width='2' stroke-linecap='round' stroke-dasharray='4 4' d='M10 50H90'/>",
+        );
+        let meshes = build_meshes(svg.root(), 4.).unwrap();
+        assert!(mesh_contains(&meshes[0].path, 12. * 4., 50. * 4.));
+        assert!(!mesh_contains(&meshes[0].path, 16. * 4., 50. * 4.));
+    }
+
+    #[test]
+    fn compositing_that_needs_a_surface_uses_resvg() {
+        for body in [
+            "<g opacity='.5'><path d='M0 0H90V90H0Z'/><path d='M10 10H100V100H10Z'/></g>",
+            "<defs><clipPath id='clip'><circle cx='50' cy='50' r='20'/></clipPath></defs><path clip-path='url(#clip)' d='M0 0H100V100H0Z'/>",
+            "<defs><mask id='mask'><rect width='100' height='100' fill='white'/></mask></defs><path mask='url(#mask)' d='M0 0H100V100H0Z'/>",
+            "<defs><linearGradient id='g'><stop stop-color='red'/><stop offset='1' stop-color='blue'/></linearGradient></defs><path fill='url(#g)' d='M0 0H100V100H0Z'/>",
+            "<image width='16' height='16' href='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAAXNSR0IArs4c6QAAAARzQklUCAgICHwIZIgAAAAdSURBVDiNY2T4z/CfgQLARInmUQNGDRg1YDAZAABXbgIeq3BTpwAAAABJRU5ErkJggg=='/>",
+        ] {
+            assert!(!supports_vectors(tree(body).root()), "{body}");
+        }
+        let svg = tree(
+            "<g opacity='.5'><path fill='red' d='M0 0H90V90H0Z'/><path fill='red' d='M10 10H100V100H10Z'/></g>",
+        );
+        let (raster, bytes) = raster_tile(&svg, 1., 0, 0).unwrap();
+        assert_eq!(bytes, ((100 + GUTTER * 2).pow(2) * 4) as usize);
+        let pixel =
+            &raster.as_bytes(0).unwrap()[((52 * (100 + GUTTER * 2) + 52) * 4) as usize..][..4];
+        assert_eq!(pixel[3], 128);
+    }
+
+    #[test]
+    fn enormous_drawings_allocate_only_visible_tiles_and_cache_is_bounded() {
+        let range = tile_range((1_000_000., 1_000_000.), (1_001_024., 1_000_768.)).unwrap();
+        assert!((range.0.end - range.0.start) * (range.1.end - range.1.start) <= 4);
+        assert_eq!(scale_bucket(1.25).unwrap(), 2.);
+        assert_eq!(scale_bucket(30.).unwrap(), 32.);
+        let svg = tree("<rect width='100' height='100'/>");
+        let (image, bytes) = raster_tile(&svg, 1., 0, 0).unwrap();
+        let mut cache = RasterCache::new(bytes * 2);
+        let key = |x| TileKey {
+            drawing: DrawingKey {
+                id: "a".into(),
+                version: "1".into(),
+            },
+            scale: 1_f32.to_bits(),
+            x,
+            y: 0,
+        };
+        cache.insert(key(0), image.clone(), bytes).unwrap();
+        cache.insert(key(1), image.clone(), bytes).unwrap();
+        cache.get(&key(0));
+        cache.insert(key(2), image, bytes).unwrap();
+        assert!(cache.get(&key(0)).is_some());
+        assert!(cache.get(&key(1)).is_none());
+        assert_eq!(cache.bytes, bytes * 2);
+        let image = cache.get(&key(0)).unwrap();
+        cache.insert(key(3), image.clone(), bytes).unwrap();
+        assert!(cache.insert(key(4), image, bytes).is_err());
+        assert_eq!(cache.allocated.load(Ordering::Relaxed), bytes * 4);
+    }
+}

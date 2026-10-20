@@ -1,0 +1,158 @@
+import rough from "roughjs/bin/rough";
+import { FONT_FAMILY, FRAME_STYLE, THEME, applyDarkModeFilter, removeDarkModeFilter, arrayToMap, toBrandedType, getFontString } from "@excalidraw/common";
+import { renderStaticScene } from "@excalidraw/excalidraw/renderer/staticScene";
+import { exportScene, getExportConfigFromAppState } from "@excalidraw/excalidraw/scene/export";
+import type { RenderableElementsMap } from "@excalidraw/excalidraw/scene/types";
+import type { AppState, BinaryFiles } from "@excalidraw/excalidraw/types";
+import type { NonDeletedSceneElementsMap, ExcalidrawElement, NonDeletedExcalidrawElement, ExcalidrawTextElement, FileId } from "@excalidraw/element/types";
+import type { SvgCanvas } from "@napi-rs/canvas";
+import {
+  createVectorCanvas, renderEnvironment, getDefaultAppState, getBoundTextElement,
+  getCommonBounds, getFrameLikeTitle, getInitializedImageElements, getNonDeletedElements,
+  isFrameLikeElement, isTextElement, newTextElement, newElementWith, getLineWidth, updateImageCache, syncInvalidIndices,
+} from "./upstream.ts";
+
+export type RenderLayer = {
+  id: string;
+  version: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  svg: string;
+};
+
+const layers = new Map<string, RenderLayer>();
+const environment = renderEnvironment();
+const decodedImages: Parameters<typeof updateImageCache>[0]["imageCache"] = new Map();
+const imageVersions = new Map<FileId, string>();
+
+function frameLabel(element: NonDeletedExcalidrawElement, theme: AppState["theme"]) {
+  if (!isFrameLikeElement(element)) return null;
+  const label = newTextElement({
+    x: element.x,
+    y: element.y - FRAME_STYLE.nameOffsetY,
+    fontFamily: FONT_FAMILY.Helvetica,
+    fontSize: FRAME_STYLE.nameFontSize,
+    lineHeight: FRAME_STYLE.nameLineHeight as ExcalidrawTextElement["lineHeight"],
+    strokeColor: theme === THEME.DARK
+      ? removeDarkModeFilter(FRAME_STYLE.nameColorDarkTheme)
+      : FRAME_STYLE.nameColorLightTheme,
+    text: getFrameLikeTitle(element),
+    renderEnvironment: environment,
+  });
+  let text = label.text;
+  const font = getFontString(label);
+  if (label.width > element.width) {
+    for (let length = text.length; length >= 0; length--) {
+      const candidate = `${text.slice(0, length)}...`;
+      if (getLineWidth(candidate, font, environment) <= element.width) { text = candidate; break; }
+      if (!length) text = "";
+    }
+  }
+  return newElementWith(label, { y: label.y - label.height, text, width: Math.min(label.width, element.width) });
+}
+
+export async function renderLayers(
+  elements: readonly ExcalidrawElement[],
+  appState: Partial<AppState>,
+  files: BinaryFiles,
+): Promise<RenderLayer[]> {
+  const live = getNonDeletedElements(elements);
+  const map = arrayToMap(live);
+  const orderedSceneMap = toBrandedType<NonDeletedSceneElementsMap>(arrayToMap(syncInvalidIndices(live)));
+  const theme = appState.theme ?? THEME.LIGHT;
+  const state = { ...getDefaultAppState(), ...appState, theme };
+  const initializedImages = getInitializedImageElements(live);
+  const imageSignatures = new Map(initializedImages.map((element) => {
+    const file = files[element.fileId];
+    return [element.fileId, file ? `${file.mimeType}:${Bun.hash(file.dataURL).toString(16)}` : "missing"];
+  }));
+  const imageChanges = initializedImages.filter((element) => imageVersions.get(element.fileId) !== imageSignatures.get(element.fileId));
+  const { imageCache, erroredFiles } = await updateImageCache({
+    imageCache: decodedImages, fileIds: imageChanges.map((element) => element.fileId),
+    files, createImage: environment.createImage,
+  });
+  if (erroredFiles.size) throw new Error(`Cannot decode image files: ${[...erroredFiles.keys()].join(", ")}`);
+  for (const [id, version] of imageSignatures) imageVersions.set(id, version);
+  for (const id of imageVersions.keys()) if (!imageSignatures.has(id)) {
+    imageVersions.delete(id);
+    imageCache.delete(id);
+  }
+  const groupMembers = new Map<string, NonDeletedExcalidrawElement[]>();
+  for (const element of live) for (const group of element.groupIds) {
+    const members = groupMembers.get(group) ?? [];
+    members.push(element);
+    groupMembers.set(group, members);
+  }
+  const result: RenderLayer[] = [];
+  const active = new Set<string>();
+  // The upstream renderer paints embeds after the ordinary scene.
+  const ordered = [...live.filter((element) => element.type !== "embeddable" && element.type !== "iframe"),
+    ...live.filter((element) => element.type === "embeddable" || element.type === "iframe")];
+
+  for (const element of ordered) {
+    if (isTextElement(element) && element.containerId && map.has(element.containerId)) continue;
+    const text = getBoundTextElement(element, map);
+    const frame = element.frameId ? map.get(element.frameId) : undefined;
+    const fileVersion = element.type === "image" && element.fileId ? imageSignatures.get(element.fileId) : undefined;
+    const groupContext = element.frameId ? element.groupIds.map((group) => groupMembers.get(group)) : undefined;
+    const version = Bun.hash(JSON.stringify([element, text, frame, theme, state.frameRendering,
+      state.viewBackgroundColor, fileVersion, groupContext])).toString(16);
+    const key = `${element.id}:${version}`;
+    active.add(key);
+    const cached = layers.get(key);
+    if (cached) { result.push(cached); continue; }
+    const label = state.frameRendering.enabled && state.frameRendering.name ? frameLabel(element, theme) : null;
+    const visible: NonDeletedExcalidrawElement[] = label ? [element, label] : [element];
+    const layerMap = label ? new Map([...map, [label.id, label]]) : map;
+    const bounds = getCommonBounds(text ? [...visible, text] : visible, layerMap);
+    const padding = Math.max(16, element.strokeWidth * 8);
+    const x = Math.floor(bounds[0] - padding);
+    const y = Math.floor(bounds[1] - padding);
+    const width = Math.max(1, Math.ceil(bounds[2] + padding) - x);
+    const height = Math.max(1, Math.ceil(bounds[3] + padding) - y);
+    if (![x, y, width, height].every(Number.isFinite)) throw new Error(`Invalid rendering bounds for ${element.id}`);
+    const canvas = createVectorCanvas(width, height);
+    // HTMLCanvasElement is upstream's host contract. The native backend
+    // implements the Canvas2D operations used by its renderer.
+    const target = canvas as unknown as HTMLCanvasElement;
+    renderStaticScene({
+      canvas: target, rc: rough.canvas(target),
+      elementsMap: toBrandedType<RenderableElementsMap>(layerMap),
+      allElementsMap: orderedSceneMap,
+      visibleElements: visible,
+      scale: 1,
+      appState: {
+        ...state, width, height, offsetLeft: 0, offsetTop: 0, scrollX: -x, scrollY: -y,
+        zoom: { value: 1 as AppState["zoom"]["value"] }, viewBackgroundColor: "transparent",
+        shouldCacheIgnoreZoom: false,
+      },
+      renderConfig: {
+        canvasBackgroundColor: state.viewBackgroundColor, scale: 1, renderEnvironment: environment,
+        imageCache, renderGrid: false, isExporting: true, embedsValidationStatus: new Map(),
+        elementsPendingErasure: new Set(), pendingFlowchartNodes: null, theme,
+      },
+    });
+    const svg = canvas.getContent().toString();
+    const layer = { id: element.id, version, x, y, width, height, svg };
+    layers.set(key, layer);
+    result.push(layer);
+  }
+  for (const key of layers.keys()) if (!active.has(key)) layers.delete(key);
+  return result;
+}
+
+export async function renderDocumentSvg(elements: readonly ExcalidrawElement[], appState: Partial<AppState>, files: BinaryFiles) {
+  const state = { ...getDefaultAppState(), ...appState };
+  const canvas = await exportScene({
+    type: "canvas", data: { elements: getNonDeletedElements(elements), appState, files },
+    config: {
+      ...getExportConfigFromAppState(state), environment: renderEnvironment(true),
+    },
+  });
+  return (canvas as unknown as SvgCanvas).getContent().toString();
+}
+
+export const documentBackground = (appState: Partial<AppState>) =>
+  applyDarkModeFilter(appState.viewBackgroundColor ?? "#ffffff", appState.theme === "dark");
