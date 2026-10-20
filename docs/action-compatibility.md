@@ -1,6 +1,6 @@
 # Upstream action compatibility
 
-This audit targets upstream commit `d3a9c2a195182bf65b526ccb7a19de96f4bdfdb3`. Its `ActionName` union declares 101 actions. `actions/index` registers 95 of them; history, several host actions, and an obsolete container action are not registered there. Cutboard also exposes the upstream conversion helper as `changeElementType`, which is outside that union.
+This audit targets upstream commit `a3fdf471eefc6552b64736427ba3e00535b9cdc4`. Its `ActionName` union declares 101 actions. `actions/index` registers 95 of them; history, several host actions, and an obsolete container action are not registered there. Cutboard also exposes the upstream conversion helper as `changeElementType`, which is outside that union.
 
 The requested application is local only. Hosted multiplayer and collaborator following are outside its scope and must remain explicitly unavailable.
 
