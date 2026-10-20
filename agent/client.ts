@@ -6,6 +6,7 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { defaultDocumentPath, defaultSocketPath, editableDocumentPath } from "../engine/protocol.ts";
+import { runtimeIdentity, runtimeIdentitySchema, sameRuntimeIdentity } from "../engine/runtime-identity.ts";
 
 export const projectRoot = fileURLToPath(new URL("../", import.meta.url));
 
@@ -61,16 +62,18 @@ export class EngineClient {
     }
     if (!socket) throw new Error(`No document engine at ${socketPath}. Run cutboard-native serve first.`);
     const client = new EngineClient(socket, socketPath);
-    if (options.file) {
-      try {
-        const state = z.object({ filePath: z.string().nullable() }).parse(await client.call("ping"));
-        if (state.filePath !== editableDocumentPath(file)) {
-          throw new Error(`The engine at ${socketPath} owns ${state.filePath ?? "an unsaved document"}, not ${file}. Use another --socket.`);
-        }
-      } catch (error) {
-        client.close();
-        throw error;
+    try {
+      const state = z.object({ filePath: z.string().nullable(), enginePid: z.number().int().positive(), engineIdentity: z.unknown().optional() }).parse(await client.call("ping"));
+      if (options.file && state.filePath !== editableDocumentPath(file)) {
+        throw new Error(`The engine at ${socketPath} owns ${state.filePath ?? "an unsaved document"}, not ${file}. Use another --socket.`);
       }
+      const identity = runtimeIdentitySchema.safeParse(state.engineIdentity);
+      if (!identity.success || !sameRuntimeIdentity(identity.data)) {
+        throw new RemoteError("ENGINE_OUTDATED", `Engine ${state.enginePid} at ${socketPath} owns ${state.filePath ?? "an unsaved document"} and was started with different or older code. Finish editing and save in its existing window or owning agent, close those clients, then restart that engine and retry. No engine was stopped. Expected ${JSON.stringify(runtimeIdentity)}; received ${identity.success ? JSON.stringify(identity.data) : "no valid engine identity"}.`);
+      }
+    } catch (error) {
+      client.close();
+      throw error;
     }
     return client;
   }

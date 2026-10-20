@@ -6,6 +6,7 @@ mod browser_input;
 mod chart_panel;
 mod color_picker;
 mod embeds;
+mod engine_identity;
 mod feedback;
 mod grid;
 mod ipc;
@@ -3196,6 +3197,10 @@ impl Render for Editor {
 }
 fn main() -> anyhow::Result<()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
+    if args.iter().any(|argument| argument == "--engine-identity") {
+        println!("{}", engine_identity::REQUIRED_JSON);
+        return Ok(());
+    }
     let arg = |key: &str| {
         args.windows(2)
             .find(|a| a[0] == key)

@@ -11,6 +11,7 @@ import { EngineClient, RemoteError, projectRoot, type ConnectionOptions } from "
 import { serveMcp } from "./mcp.ts";
 import { serveRpc } from "./rpc.ts";
 import { parseDeepLink } from "./deep-link.ts";
+import { runtimeIdentity, runtimeIdentitySchema, sameRuntimeIdentity } from "../engine/runtime-identity.ts";
 
 const aliases: Record<string, string> = {
   state: "get_state",
@@ -120,7 +121,7 @@ async function main(args: string[]) {
     }
     if (command === "serve") {
       if (rest.length) throw new Error("serve does not accept positional arguments.");
-      const state = z.object({ enginePid: z.number().int().positive(), filePath: z.string().nullable(), revision: z.number() }).parse(await client.call("ping"));
+      const state = z.object({ enginePid: z.number().int().positive(), filePath: z.string().nullable(), revision: z.number(), engineIdentity: runtimeIdentitySchema }).parse(await client.call("ping"));
       print({ socketPath: client.socketPath, ...state }, values.json);
       return;
     }
@@ -170,6 +171,7 @@ async function launchGui(options: ConnectionOptions) {
     }
   }
   if (!executable) throw new Error("Native app is not built. Run cargo build --release in the Cutboard Native repository, then retry.");
+  await requireNativeIdentity(executable);
   const socket = resolve(options.socket ?? defaultSocketPath(options.file));
   const file = resolve(options.file ?? defaultDocumentPath());
   const client = await EngineClient.connect(options);
@@ -184,6 +186,44 @@ async function launchGui(options: ConnectionOptions) {
     child.once("error", reject);
   });
   child.unref();
+}
+
+async function requireNativeIdentity(executable: string) {
+  // Legacy binaries recognize --help but ignore the new flag. The help flag
+  // prevents an identity probe from accidentally opening their graphics app.
+  const child = Bun.spawn([executable, "--engine-identity", "--help"], { cwd: projectRoot, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+  const readers = [child.stdout.getReader(), child.stderr.getReader()];
+  const read = async (reader: ReadableStreamDefaultReader<Uint8Array>) => {
+    const chunks: Uint8Array[] = [];
+    let bytes = 0;
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        bytes += value.byteLength;
+        if (bytes > 16_384) throw new Error("Native identity response exceeds 16 KiB");
+        chunks.push(value);
+      }
+      return Buffer.concat(chunks).toString("utf8");
+    } finally { reader.releaseLock(); }
+  };
+  const stop = () => {
+    if (child.exitCode === null) child.kill("SIGKILL");
+    for (const reader of readers) void reader.cancel().catch(() => {});
+  };
+  let timer: ReturnType<typeof setTimeout>;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => { reject(new Error("Native identity query timed out after 5 seconds")); stop(); }, 5000);
+  });
+  try {
+    const [stdout, stderr, code] = await Promise.race([Promise.all([read(readers[0]!), read(readers[1]!), child.exited]), deadline]);
+    const identity = runtimeIdentitySchema.safeParse(JSON.parse(stdout));
+    if (code !== 0 || !identity.success || !sameRuntimeIdentity(identity.data)) throw new Error(stderr.trim() || `Expected ${JSON.stringify(runtimeIdentity)}; received ${identity.success ? JSON.stringify(identity.data) : "no valid identity"}`);
+  } catch (error) {
+    stop();
+    await child.exited;
+    throw new Error(`Native app ${executable} is outdated or cannot report its engine identity. Run cargo build --release, then retry. ${error instanceof Error ? error.message : String(error)}`);
+  } finally { clearTimeout(timer!); }
 }
 
 if (import.meta.main) {

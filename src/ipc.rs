@@ -490,12 +490,18 @@ impl Client {
         let (events, receiver) = async_channel::unbounded();
         let command_socket = socket.clone();
         let command_events = events.clone();
-        let identity = Arc::new(Mutex::new(
-            request(&socket, "ping", json!({}))
-                .ok()
-                .as_ref()
-                .and_then(DocumentIdentity::from_ping),
-        ));
+        let initial = request(&socket, "ping", json!({})).and_then(|ping| {
+            crate::engine_identity::verify(&ping, &socket)?;
+            DocumentIdentity::from_ping(&ping).context("Engine sent no document identity")
+        });
+        let initial = match initial {
+            Ok(identity) => Some(identity),
+            Err(error) => {
+                let _ = events.send_blocking(Event::Error(format!("{error:#}")));
+                None
+            }
+        };
+        let identity = Arc::new(Mutex::new(initial));
         let command_identity = identity.clone();
         let readonly_identity = identity.clone();
         let readonly_socket = socket.clone();
@@ -521,6 +527,7 @@ impl Client {
                         let lease = command_connections.track(&stream)?;
                         let mut reader = BufReader::new(stream);
                         let ping = request_stream(&mut reader, "ping", json!({}))?;
+                        crate::engine_identity::verify(&ping, &command_socket)?;
                         let actual = DocumentIdentity::from_ping(&ping)
                             .context("Engine sent no document identity")?;
                         let expected = command_identity
@@ -566,13 +573,26 @@ impl Client {
             let mut editing_renderer = crate::render::Renderer::new();
             while !events.is_closed() && !subscription_connections.closed.load(Ordering::Acquire) {
                 let result = (|| -> Result<()> {
-                    let mut stream = UnixStream::connect(&socket)?;
+                    let stream = connect(&socket)?;
                     let _lease = subscription_connections.track(&stream)?;
-                    stream.write_all(
+                    let mut reader = BufReader::new(stream);
+                    let ping = request_stream(&mut reader, "ping", json!({}))?;
+                    crate::engine_identity::verify(&ping, &socket)?;
+                    let actual = DocumentIdentity::from_ping(&ping)
+                        .context("Engine sent no document identity")?;
+                    if let Some(expected) = identity
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("Document identity lock failed"))?
+                        .as_ref()
+                    {
+                        expected.check(&actual)?;
+                    }
+                    reader.get_mut().set_read_timeout(None)?;
+                    reader.get_mut().write_all(
                         b"{\"id\":0,\"method\":\"subscribe\",\"params\":{\"incremental\":true,\"browserHost\":true,\"embedPatches\":true}}\n",
                     )?;
                     let mut mirror = StateMirror::default();
-                    for line in BufReader::new(stream).lines() {
+                    for line in reader.lines() {
                         let value: Value = serde_json::from_str(&line?)?;
                         if value["event"] == "browser-request" {
                             let request_id = value["requestId"]
@@ -756,12 +776,10 @@ impl Client {
                         if method == "asset_search" { 330 } else { 120 },
                     )))?;
                     let mut reader = BufReader::new(stream);
-                    let actual = DocumentIdentity::from_ping(&request_stream(
-                        &mut reader,
-                        "ping",
-                        json!({}),
-                    )?)
-                    .context("Engine sent no document identity")?;
+                    let ping = request_stream(&mut reader, "ping", json!({}))?;
+                    crate::engine_identity::verify(&ping, &socket)?;
+                    let actual = DocumentIdentity::from_ping(&ping)
+                        .context("Engine sent no document identity")?;
                     identity
                         .lock()
                         .map_err(|_| anyhow::anyhow!("Document identity lock failed"))?
@@ -921,11 +939,13 @@ fn ensure_service_with_environment(
     }
     let state: Value =
         serde_json::from_slice(&output.stdout).context("Engine startup returned invalid JSON")?;
-    state
+    let socket = state
         .get("socketPath")
         .and_then(Value::as_str)
         .map(PathBuf::from)
-        .context("Engine startup did not return a socket path")
+        .context("Engine startup did not return a socket path")?;
+    crate::engine_identity::verify(&state, &socket)?;
+    Ok(socket)
 }
 
 #[cfg(test)]
@@ -945,6 +965,12 @@ mod tests {
 
     impl DelayedAssetEngine {
         fn start() -> Self {
+            Self::with_identity(
+                serde_json::from_str(crate::engine_identity::REQUIRED_JSON).unwrap(),
+            )
+        }
+
+        fn with_identity(engine_identity: Value) -> Self {
             use std::os::unix::fs::DirBuilderExt;
             let directory = std::env::temp_dir().join(format!(
                 "cutboard-asset-ipc-{}-{}",
@@ -980,6 +1006,7 @@ mod tests {
                     streams.lock().unwrap().push(stream.try_clone().unwrap());
                     let calls = calls.clone();
                     let release = release.clone();
+                    let engine_identity = engine_identity.clone();
                     threads.lock().unwrap().push(std::thread::spawn(move || {
                         use std::io::Read;
                         let mut reader = BufReader::new(stream);
@@ -990,7 +1017,7 @@ mod tests {
                             let method = request["method"].as_str().unwrap();
                             let params = request["params"].clone();
                             let response = match method {
-                                "ping" => json!({"enginePid":99,"filePath":"/tmp/asset-ipc.excalidraw"}),
+                                "ping" => json!({"enginePid":99,"filePath":"/tmp/asset-ipc.excalidraw","engineIdentity":engine_identity}),
                                 "subscribe" => json!({"enginePid":99,"revision":0,"document":{"elements":[],"appState":{},"files":{}},"ui":{"zoom":1},"layers":[],"filePath":"/tmp/asset-ipc.excalidraw","dirty":false,"canUndo":false,"canRedo":false}),
                                 "asset_import" => {
                                     calls.send(("import".into(), params.clone())).unwrap();
@@ -1021,6 +1048,10 @@ mod tests {
                                     calls.send((method.into(), params)).unwrap();
                                     release.store(true, Ordering::Release);
                                     json!({"completed":true})
+                                },
+                                "set_tool" => {
+                                    calls.send((method.into(), params)).unwrap();
+                                    json!({"handled":true})
                                 },
                                 _ => json!({"handled":true}),
                             };
@@ -1056,6 +1087,37 @@ mod tests {
             }
             std::fs::remove_dir_all(&self.directory).unwrap();
         }
+    }
+
+    #[test]
+    fn incompatible_engine_cannot_receive_native_edits_or_independent_requests() {
+        let engine = DelayedAssetEngine::with_identity(Value::Null);
+        let (client, events) = Client::start(engine.socket.clone());
+        client.send("set_tool", json!({"tool":"rectangle"}));
+        client.send("asset_import", json!({"path":"not-dispatched.png"}));
+        let (sender, observed) = mpsc::channel();
+        let relay = std::thread::spawn(move || {
+            while let Ok(event) = events.recv_blocking() {
+                if sender.send(event).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut rejected = std::collections::HashSet::new();
+        while rejected.len() < 2 {
+            match observed.recv_timeout(Duration::from_secs(3)).unwrap() {
+                Event::CommandError { method, error, .. } => {
+                    assert!(error.contains("ENGINE_OUTDATED"), "{error}");
+                    rejected.insert(method);
+                }
+                Event::State(_) => panic!("A stale engine must not be subscribed"),
+                _ => {}
+            }
+        }
+        assert!(rejected.contains("set_tool") && rejected.contains("asset_import"));
+        assert!(engine.calls.try_recv().is_err());
+        client.close();
+        relay.join().unwrap();
     }
 
     #[test]

@@ -9,6 +9,7 @@ import { ToolSchema } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { EngineClient, projectRoot } from "../agent/client.ts";
 import { createNativeCanvas } from "../engine/upstream";
+import { runtimeIdentity } from "../engine/runtime-identity";
 
 const sceneSchema = z.object({ elements: z.array(z.object({ id: z.string(), x: z.number(), isDeleted: z.boolean() }).passthrough()) });
 const stateSchema = z.object({ enginePid: z.number().int().positive(), filePath: z.string(), revision: z.number() });
@@ -161,7 +162,7 @@ describe("external agent integration", () => {
   test("local links validate their document and select elements or group members before launching", async () => {
     const executable = join(directory, "native-fixture");
     const record = join(directory, "native-launch.json");
-    await writeFile(executable, `#!${process.execPath}\nawait Bun.write(process.env.CUTBOARD_LAUNCH_RECORD, JSON.stringify(Bun.argv.slice(2)));\n`);
+    await writeFile(executable, `#!${process.execPath}\nif(Bun.argv.includes('--engine-identity'))console.log(${JSON.stringify(JSON.stringify(runtimeIdentity))});else await Bun.write(process.env.CUTBOARD_LAUNCH_RECORD, JSON.stringify(Bun.argv.slice(2)));\n`);
     await chmod(executable, 0o700);
     const environment = { CUTBOARD_BINARY: executable, CUTBOARD_LAUNCH_RECORD: record };
     const link = (type: string, id: string, document = file) => `cutboard-native://element?${new URLSearchParams({ document, id, type })}`;
@@ -193,7 +194,7 @@ describe("external agent integration", () => {
     const drawing = join(directory, "Drawing with spaces.excalidraw"), otherSocket = join(directory, "file-uri.sock");
     const executable = join(directory, "file-uri-fixture"), record = join(directory, "file-uri-launch.json");
     await writeFile(drawing, JSON.stringify({ type: "excalidraw", version: 2, elements: [], appState: {}, files: {} }));
-    await writeFile(executable, `#!${process.execPath}\nawait Bun.write(process.env.CUTBOARD_LAUNCH_RECORD, JSON.stringify(Bun.argv.slice(2)));\n`);
+    await writeFile(executable, `#!${process.execPath}\nif(Bun.argv.includes('--engine-identity'))console.log(${JSON.stringify(JSON.stringify(runtimeIdentity))});else await Bun.write(process.env.CUTBOARD_LAUNCH_RECORD, JSON.stringify(Bun.argv.slice(2)));\n`);
     await chmod(executable, 0o700);
     const environment = { CUTBOARD_BINARY: executable, CUTBOARD_LAUNCH_RECORD: record };
     const launched = await cli(["--socket", otherSocket, "--file", drawing, "serve"]);
