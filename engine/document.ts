@@ -1504,7 +1504,7 @@ export class DocumentStore {
           if (shortcut && "tool" in shortcut && (!this.ui.viewMode || shortcut.tool === "hand" || shortcut.tool === "laser")) {
             const state = this.appState();
             if (state.newElement || state.selectionElement || state.selectedElementsAreBeingDragged
-              || this.gesture?.kind === "create" || this.gesture?.kind === "text" || this.gesture?.selectionBox || this.gesture?.selectionPointer?.drag.hasOccurred) return { handled: false, revision: this.revision };
+              || this.gesture?.kind === "create" && this.ui.tool !== "autoshape" || this.gesture?.kind === "text" || this.gesture?.selectionBox || this.gesture?.selectionPointer?.drag.hasOccurred) return { handled: false, revision: this.revision };
             if (shortcut.tool === "bucketfill" && state.activeTool.type === "bucketfill") return this.cycleBucketColor(context);
             const arrowType = shortcut.tool === "arrow" && state.activeTool.type === "arrow"
               ? state.currentItemArrowType === ARROW_TYPE.sharp ? ARROW_TYPE.round : state.currentItemArrowType === ARROW_TYPE.round ? ARROW_TYPE.elbow : ARROW_TYPE.sharp

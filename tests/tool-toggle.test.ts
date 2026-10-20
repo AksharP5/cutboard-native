@@ -136,3 +136,25 @@ test("temporary-tool activations retain text ownership and finish the owner's dr
   await store.execute("ui.key", { key: "h" }, native); expect(store.ui.tool).toBe("selection");
   await store.execute("undo"); expect(store.document.elements.filter(element => !element.isDeleted)).toHaveLength(0);
 });
+
+test("unrecognized autoshape sketches allow source tool switching and finalize without a phantom undo", async () => {
+  const source = await oracle();
+  expect(source.canSwitch({ ...getDefaultAppState(), activeTool: updateActiveTool(getDefaultAppState(), { type: "autoshape" }), newElement: null },
+    { ctrlKey: false, altKey: false, metaKey: false })).toBe(true);
+  for (const input of ["h", "e"]) {
+    const store = new DocumentStore(), hash = semanticDocumentHash(store.document);
+    await store.execute("set_tool", { tool: "autoshape" }, native);
+    for (const [phase, x, y] of [["down", 600, 100], ["move", 610, 105], ["move", 620, 100]] as const) {
+      await store.execute("ui.pointer", { phase, x, y }, native);
+    }
+    expect(store.document.appState.newElement ?? null).toBeNull();
+    expect(store.document.elements.filter(element => !element.isDeleted)).toHaveLength(1);
+    await store.execute("ui.key", { key: input }, native);
+    expect(store.ui.tool).toBe(input === "h" ? "hand" : "eraser");
+    expect(store.document.elements.filter(element => !element.isDeleted)).toHaveLength(0);
+    await store.execute("ui.pointer", { phase: "up", x: 620, y: 100 }, native);
+    expect(semanticDocumentHash(store.document)).toBe(hash);
+    expect(store.dirty).toBe(false);
+    expect(await store.execute("undo")).toMatchObject({ changed: false });
+  }
+});
