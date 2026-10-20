@@ -16,7 +16,8 @@ import { createNativeCanvas, newElement, newEmbeddableElement, newIframeElement 
 
 const browserRequest = z.object({ event: z.literal("browser-request"), requestId: z.uuid(), hostToken: z.uuid(),
   method: browserOperationSchema, params: z.record(z.string(), z.unknown()) });
-const stateSchema = z.object({ revision: z.number(), document: z.unknown(), dirty: z.boolean(), canUndo: z.boolean(), canRedo: z.boolean() });
+const stateSchema = z.object({ revision: z.number(), document: z.unknown(), dirty: z.boolean(), canUndo: z.boolean(), canRedo: z.boolean(),
+  ui: z.object({ activeEmbedId: z.string().nullable(), selectedIds: z.array(z.string()) }) });
 
 function bounded<T>(promise: Promise<T>): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -79,14 +80,17 @@ describe("agent requests to an attached native browser host", () => {
       XDG_DATA_HOME: join(directory, "data"), XDG_STATE_HOME: join(directory, "state"), XDG_RUNTIME_DIR: join(directory, "run") };
     const generated = (id: string, status: "done" | "pending") => ({ ...newIframeElement({ type: "iframe", x: 10, y: 10, width: 200, height: 120,
       customData: { generationData: status === "done" ? { status, html: "<button>Local fixture</button><input>" } : { status } } }), id });
-    await writeFile(file, serializeDocument([generated("ready", "done"), generated("other", "done"), generated("pending", "pending"),
+    const initial = z.object({ elements: z.array(z.unknown()) }).passthrough().parse(JSON.parse(serializeDocument([
+      generated("ready", "done"), generated("other", "done"), generated("pending", "pending"),
       { ...generated("locked", "pending"), locked: true },
       { ...newEmbeddableElement({ type: "embeddable", x: 10, y: 350, width: 200, height: 120,
         link: "https://unapproved.example/page" }), id: "unapproved" },
       { ...newIframeElement({ type: "iframe", x: 10, y: 200, width: 200, height: 120,
         customData: { generationData: { status: "error", code: "ERR_PROVIDER", message: "Local generation failed" } } }), id: "error-page" },
       { ...newIframeElement({ type: "iframe", x: 250, y: 200, width: 200, height: 120 }), id: "missing-page" },
-      { ...newElement({ type: "rectangle", x: 300, y: 10, width: 100, height: 80 }), id: "shape" }], {}, {}));
+      { ...newElement({ type: "rectangle", x: 300, y: 10, width: 100, height: 80 }), id: "shape" }], {}, {})));
+    initial.elements.push({ ...generated("deleted", "done"), isDeleted: true });
+    await writeFile(file, JSON.stringify(initial));
     const child = Bun.spawn([process.execPath, join(projectRoot, "engine/server.ts"), "--socket", socket, "--file", file, "--no-autosave"],
       { cwd: projectRoot, env: environment, stdin: "ignore", stdout: "ignore", stderr: "pipe" });
     daemon = child;
@@ -189,7 +193,7 @@ describe("agent requests to an attached native browser host", () => {
     }
 
     const before = await state();
-    const deniedCli = await cli({ id: "pending", operation: "inspect" });
+    const deniedCli = await cli({ id: "pending", operation: "key", input: { phase: "down", key: "Tab" } });
     expect(deniedCli.code).toBe(1);
     expect(deniedCli.stderr).toContain("EMBED_UNAVAILABLE");
     const deniedMcp = await mcp.callTool({ name: "embed_browser", arguments: { id: "pending", operation: "pointer", input: { phase: "down", x: 20, y: 20 } } });
@@ -204,6 +208,50 @@ describe("agent requests to an attached native browser host", () => {
     await expect(authorized).resolves.toEqual({ inspected: true });
   });
 
+  test("CLI and MCP read inactive pending previews without activating them or changing selection and history", async () => {
+    await engine.call("set_active_embed", { id: null });
+    await engine.call("select", { ids: ["shape"] });
+    const before = await state();
+    expect(before.ui).toEqual({ activeEmbedId: null, selectedIds: ["shape"] });
+    expect(before).toMatchObject({ dirty: false, canUndo: false });
+    const elements = z.object({ elements: z.array(z.object({ id: z.string(), isDeleted: z.boolean() })) }).parse(before.document).elements;
+    expect(elements.find(element => element.id === "deleted")).toEqual({ id: "deleted", isDeleted: true });
+
+    const inspecting = cli({ id: "pending", operation: "inspect" });
+    const inspection = await host.request();
+    expect(inspection).toMatchObject({ method: "inspect", params: { id: "pending" } });
+    const inspected = { activeId: null, title: "Pending local preview", text: "Partial HTML" };
+    await respond(inspection, inspected);
+    const cliResult = await inspecting;
+    expect(cliResult).toMatchObject({ code: 0, stderr: "" });
+    expect(JSON.parse(cliResult.stdout)).toEqual(inspected);
+
+    const capturing = mcp.callTool({ name: "embed_browser", arguments: { id: "pending", operation: "screenshot" } });
+    const capture = await host.request();
+    expect(capture).toMatchObject({ method: "screenshot", params: { id: "pending" } });
+    await respond(capture, screenshot);
+    const reply = await capturing;
+    expect(reply.isError).not.toBe(true);
+    expect(reply.content).toContainEqual({ type: "image", mimeType: "image/png", data: image });
+    expect(await state()).toEqual(before);
+
+    for (const operation of ["inspect", "screenshot"] as const) for (const id of ["locked", "deleted", "unapproved", "shape", "missing"]) {
+      await expect(engine.call("embed_browser", { id, operation })).rejects.toMatchObject({ code: "EMBED_UNAVAILABLE" });
+    }
+    await expect(engine.call("embed_browser", { id: "ready", operation: "key", input: { phase: "down", key: "Tab" } }))
+      .rejects.toMatchObject({ code: "EMBED_NOT_ACTIVE" });
+    expect(await state()).toEqual(before);
+
+    await engine.call("set_active_embed", { id: "ready" });
+    const active = await state();
+    const other = engine.call("embed_browser", { id: "other", operation: "inspect" });
+    const request = await host.request();
+    expect(request).toMatchObject({ method: "inspect", params: { id: "other" } });
+    await respond(request, { inspected: true });
+    await expect(other).resolves.toEqual({ inspected: true });
+    expect(await state()).toEqual(active);
+  });
+
   test("CLI and MCP can restart a displayable pending page without granting input or changing the drawing", async () => {
     await engine.call("set_active_embed", { id: null });
     const before = await state();
@@ -211,7 +259,7 @@ describe("agent requests to an attached native browser host", () => {
     const browserTool = tools.tools.find(tool => tool.name === "embed_browser");
     expect(JSON.stringify(browserTool?.inputSchema.properties?.operation)).toContain('"restart"');
 
-    const deniedCli = await cli({ id: "ready", operation: "inspect" });
+    const deniedCli = await cli({ id: "ready", operation: "key", input: { phase: "down", key: "Tab" } });
     expect(deniedCli.code).toBe(1);
     expect(deniedCli.stderr).toContain("EMBED_NOT_ACTIVE");
     const deniedMcp = await mcp.callTool({ name: "embed_browser", arguments: {
@@ -253,7 +301,7 @@ describe("agent requests to an attached native browser host", () => {
     await engine.call("set_active_embed", { id: "ready" });
     const before = await state();
     for (const [id, code] of [["other", "EMBED_NOT_ACTIVE"], ["pending", "EMBED_UNAVAILABLE"], ["shape", "EMBED_UNAVAILABLE"], ["missing", "EMBED_UNAVAILABLE"]] as const) {
-      await expect(engine.call("embed_browser", { id, operation: "inspect" })).rejects.toMatchObject({ code });
+      await expect(engine.call("embed_browser", { id, operation: "key", input: { phase: "down", key: "Tab" } })).rejects.toMatchObject({ code });
     }
     await expect(engine.call("embed_browser", { id: "ready", operation: "inspect", expectedRevision: before.revision - 1 }))
       .rejects.toMatchObject({ code: "REVISION_CONFLICT" });

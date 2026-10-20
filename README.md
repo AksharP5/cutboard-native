@@ -88,7 +88,7 @@ cutboard-native --file diagram.excalidraw embed_browser '{"id":"embed-id","opera
 cutboard-native --file diagram.excalidraw embed_browser '{"id":"embed-id","operation":"screenshot"}'
 ```
 
-Input coordinates are canvas viewport CSS pixels. `inspect` returns viewport dimensions and embedded-page bounds. Await each input result before dependent input. Screenshots contain the live browser layer; normal SVG/PNG drawing exports retain upstream's embed placeholders. Disconnects and timeouts never replay browser input.
+Input coordinates are canvas viewport CSS pixels. `inspect` returns viewport dimensions and embedded-page bounds. `inspect` and `screenshot` also work on inactive or pending content, so your agent can review a stream without activating it. Input still requires an active, interactive embed. Await each input result before dependent input. Screenshots contain the live browser layer; normal SVG/PNG drawing exports retain upstream's embed placeholders. Disconnects and timeouts never replay browser input.
 
 Browser commands continue when the window is on another workspace and painting is suspended. Opening another native window for the same document transfers agent browser control to that window. Other documents keep their own browser host.
 

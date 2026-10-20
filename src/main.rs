@@ -1061,11 +1061,24 @@ impl Editor {
             let target = params["id"]
                 .as_str()
                 .ok_or_else(|| anyhow::anyhow!("Browser input has no target"))?;
-            if browser.active_id.as_deref() != Some(target)
-                || !self
-                    .snapshot
-                    .as_ref()
-                    .is_some_and(|state| state.ui["activeEmbedId"] == target)
+            let read_only = matches!(method.as_str(), "inspect" | "screenshot");
+            if read_only
+                && !self.snapshot.as_ref().is_some_and(|state| {
+                    state.ui["embeds"].as_array().is_some_and(|embeds| {
+                        embeds
+                            .iter()
+                            .any(|embed| embed["id"] == target && embed["locked"] == false)
+                    })
+                })
+            {
+                anyhow::bail!("The embed changed before its browser preview was read");
+            }
+            if !read_only
+                && (browser.active_id.as_deref() != Some(target)
+                    || !self
+                        .snapshot
+                        .as_ref()
+                        .is_some_and(|state| state.ui["activeEmbedId"] == target))
             {
                 anyhow::bail!("The active embed changed before browser input was dispatched");
             }

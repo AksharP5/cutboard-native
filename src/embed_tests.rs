@@ -656,3 +656,150 @@ fn native_embed_switch_orders_agent_input_and_recovers_after_helper_exit_without
     assert_eq!(after["ui"]["tool"], "selection");
     assert!(cx.read_entity(&editor, |e, _| e.browser.is_none() && e.dialog.is_none()));
 }
+
+#[test]
+#[ignore = "requires XWayland/X11 and installed GTK3, PyGObject and WebKitGTK 4.1"]
+fn native_inactive_generation_previews_allow_agent_inspect_and_screenshot_without_edits() {
+    let service = Service::start();
+    service.call(
+        "create_elements",
+        json!({"elements":[
+            {"id":"pending","type":"iframe","x":400,"y":300,"width":340,"height":260,
+                "customData":{"generationData":{"status":"pending"}}},
+            {"id":"ready","type":"iframe","x":800,"y":300,"width":340,"height":260,
+                "customData":{"generationData":{"status":"done","html":"<!doctype html><style>html,body{margin:0;height:100%;background:#c020e0}</style>"}}}
+        ]}),
+    );
+    service.call("set_tool", json!({"tool":"selection"}));
+    service.call("save", json!({}));
+    let platform = gpui_platform::current_platform(true);
+    let mut app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(74),
+        Some("native_inactive_generation_preview"),
+        platform.text_system(),
+    );
+    let _shutdown = QuitOnDrop(app.clone());
+    text_input::register_fonts(app.text_system()).unwrap();
+    app.update(text_input::bind_keys);
+    let (client, events) = service.client();
+    let (editor, cx) = app.add_window_view(|window, cx| service.editor(client, events, window, cx));
+    cx.simulate_resize(size(px(1440.), px(900.)));
+    wait_browser(cx, &editor, "inactive generated page pixels", |e| {
+        browser_pixel(e, 1000., 430.) == Some([224, 32, 192, 255])
+    });
+    let before = service.call("get_state", json!({}));
+    assert!(before["ui"]["activeEmbedId"].is_null());
+    assert_eq!(before["ui"]["selectedIds"], json!([]));
+    assert_eq!(before["dirty"], false);
+    let pending = before["ui"]["embeds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|plan| plan["id"] == "pending")
+        .unwrap();
+    assert_eq!(pending["pendingOverlay"], true);
+    assert_eq!(pending["interactive"], false);
+
+    let socket = service.socket.clone();
+    let driver = std::thread::spawn(move || -> anyhow::Result<()> {
+        let mut pending_bounds = None;
+        let mut ready_bounds = None;
+        let mut scale = 1.;
+        for id in ["pending", "ready"] {
+            let inspected = ipc::request(
+                &socket,
+                "embed_browser",
+                json!({"id":id,"operation":"inspect"}),
+            )?;
+            scale = inspected["viewport"]["dpr"].as_f64().unwrap() as f32;
+            let frame = inspected["frames"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|frame| frame["id"] == id)
+                .unwrap();
+            assert_eq!(frame["visible"], true);
+            let bounds = &frame["bounds"];
+            let rectangle = (
+                bounds["x"].as_f64().unwrap() as f32,
+                bounds["y"].as_f64().unwrap() as f32,
+                bounds["width"].as_f64().unwrap() as f32,
+                bounds["height"].as_f64().unwrap() as f32,
+            );
+            assert!(rectangle.2 > 0. && rectangle.3 > 0.);
+            if id == "pending" {
+                pending_bounds = Some(rectangle);
+            } else {
+                ready_bounds = Some(rectangle);
+            }
+        }
+        let screenshot = ipc::request(
+            &socket,
+            "embed_browser",
+            json!({"id":"pending","operation":"screenshot"}),
+        )?;
+        assert_eq!(screenshot["format"], "png");
+        assert_eq!(screenshot["mimeType"], "image/png");
+        use base64::Engine;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(screenshot["data"].as_str().unwrap())?;
+        let image = image::load_from_memory(&bytes)?.into_rgba8();
+        assert_eq!(image.width(), screenshot["width"].as_u64().unwrap() as u32);
+        assert_eq!(
+            image.height(),
+            screenshot["height"].as_u64().unwrap() as u32
+        );
+        let (x, y, width, height) = ready_bounds.unwrap();
+        assert_eq!(
+            image
+                .get_pixel(
+                    ((x + width / 2.) * scale) as u32,
+                    ((y + height / 2.) * scale) as u32
+                )
+                .0,
+            [192, 32, 224, 255]
+        );
+        let (x, y, width, height) = pending_bounds.unwrap();
+        assert!(
+            pixels_in(
+                &image,
+                (
+                    x + width - 180.,
+                    y + height - 65.,
+                    x + width - 8.,
+                    y + height - 8.
+                ),
+                scale,
+                |[r, g, b, a]| a > 100 && r < 200 && r.abs_diff(g) < 5 && r.abs_diff(b) < 5,
+            ) > 500,
+            "Agent screenshot must contain the source pending-generation badge"
+        );
+        Ok(())
+    });
+    wait_browser(cx, &editor, "inactive preview broker replies", |_| {
+        driver.is_finished()
+    });
+    driver
+        .join()
+        .expect("Preview broker thread panicked")
+        .expect("Inactive preview broker request failed");
+    let after = service.call("get_state", json!({}));
+    assert_eq!(after["document"], before["document"]);
+    for key in ["dirty", "canUndo", "canRedo"] {
+        assert_eq!(after[key], before[key]);
+    }
+    assert_eq!(after["ui"]["selectedIds"], before["ui"]["selectedIds"]);
+    assert!(after["ui"]["activeEmbedId"].is_null());
+    assert!(cx.read_entity(&editor, |e, _| {
+        e.browser.as_ref().unwrap().active_id.is_none()
+    }));
+    service.call("undo", json!({}));
+    assert!(
+        service.call("get_scene", json!({}))["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|element| element["isDeleted"] == true),
+        "Preview reads must leave the original insertion as the next undo step"
+    );
+}

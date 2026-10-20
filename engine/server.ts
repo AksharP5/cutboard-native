@@ -169,8 +169,9 @@ export async function startServer(options: { socket?: string; file?: string; aut
                 }
                 const request = parseParams("embed_browser",parsed.params);
                 if (request.expectedRevision !== undefined && request.expectedRevision !== store.revision) throw new EngineError("REVISION_CONFLICT",`Expected revision ${request.expectedRevision}, current revision is ${store.revision}`);
-                if (!await store.getEmbedElement(request.id, request.operation === "restart" ? "display" : "interaction")) throw new EngineError("EMBED_UNAVAILABLE","The embedded content is unavailable or locked.");
-                if (request.operation !== "restart" && store.ui.activeEmbedId !== request.id) throw new EngineError("EMBED_NOT_ACTIVE","Activate this embed with set_active_embed before sending browser input.");
+                const requiresInteraction = !["restart", "inspect", "screenshot"].includes(request.operation);
+                if (!await store.getEmbedElement(request.id, requiresInteraction ? "interaction" : "display")) throw new EngineError("EMBED_UNAVAILABLE","The embedded content is unavailable or locked.");
+                if (requiresInteraction && store.ui.activeEmbedId !== request.id) throw new EngineError("EMBED_NOT_ACTIVE","Activate this embed with set_active_embed before sending browser input.");
                 const {expectedRevision: _expectedRevision, ...browserRequest} = request;
                 void browser.request(browserRequest,assetRequest.signal).then(result=>send(socket,{id:parsed.id,result})).catch(error=>send(socket,{id:parsed.id,error:{code:error instanceof EngineError?error.code:"BROWSER_FAILED",message:error instanceof Error?error.message:String(error)}})).finally(()=>{queued--;});
               } catch (error) {
