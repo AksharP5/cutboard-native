@@ -124,6 +124,9 @@ export async function withBrowser(run: (host: {
         else request?.resolve(message.result);
       }
     }
+    const error = Object.assign(new Error(`Browser transport closed with ${pending.size} pending request(s)\n${diagnosticTail}`), { code: "BROWSER_CLOSED" });
+    for (const request of pending.values()) request.reject(error);
+    pending.clear();
   })().catch(error => { streamError = error; readiness.reject(error); for (const request of pending.values()) request.reject(error); pending.clear(); });
   const frame = async (predicate: (value: Frame) => boolean = () => true) => {
     for (let attempt = 0; attempt < 400; attempt++) {

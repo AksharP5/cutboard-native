@@ -152,40 +152,60 @@ test.skipIf(!available)("browser frames obey acknowledgements, recover after bad
 }), 20_000);
 
 test.skipIf(!available)("browser caps pending commands without delaying frame acknowledgements or close", async () => {
+  const trace = (stage: string) => { if (Bun.env.CUTBOARD_BROWSER_TEST_TRACE) console.error(`browser-cap ${stage}`); };
   const release = Promise.withResolvers<Response>(), closing = Promise.withResolvers<Response>();
   const loading = Promise.withResolvers<void>(), loadingToClose = Promise.withResolvers<void>();
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
-    if (new URL(request.url).pathname === "/release.js") { loading.resolve(); return release.promise; }
-    loadingToClose.resolve(); return closing.promise;
+    const path = new URL(request.url).pathname;
+    trace(`http ${path}`);
+    if (path === "/release.js") { loading.resolve(); return release.promise; }
+    if (path === "/close.js") { loadingToClose.resolve(); return closing.promise; }
+    return new Response("", { status: 404 });
   } });
   try {
     await withBrowser(async ({ call, frame, autoAck, write, errors, finish }) => {
+      trace("ready");
       autoAck(false);
       await call("load", { html: "<!doctype html><body>Initial page</body>", width: 320, height: 240, dpr: 1, generation: 1 });
       const held = await frame();
+      trace("held frame");
       const stalled = call("load", { html: `<!doctype html><script>window.executed=[]</script><script src="http://127.0.0.1:${server.port}/release.js"></script>`, width: 320, height: 240, dpr: 1, generation: 2 });
-      await loading.promise;
+      await Promise.race([loading.promise, stalled.then(() => { throw new Error("Blocked load completed without requesting release.js"); })]);
+      trace("release requested");
       let completed = 0;
       const queued = Array.from({ length: 63 }, (_, index) => call("evaluate", { script: `window.executed.push(${index})` }).then(value => { completed++; return value; }));
       await expect(call("evaluate", { script: "window.executed.push('rejected')" })).rejects.toMatchObject({ code: "BUSY" });
+      trace("first busy");
       expect(completed).toBe(0);
       await call("frame_ack", { sequence: held.sequence });
+      trace("frame acknowledged");
       expect(completed).toBe(0);
       release.resolve(new Response("", { headers: { "content-type": "text/javascript" } }));
       expect(await stalled).toEqual({ generation: 2 });
+      trace("released load");
       expect(await Promise.all(queued)).toEqual(Array.from({ length: 63 }, (_, index) => index + 1));
       expect(await call("evaluate", { script: "window.executed" })).toEqual(Array.from({ length: 63 }, (_, index) => index));
+      trace("queue drained");
 
-      write(JSON.stringify({ id: "closing-load", method: "load", params: { html: `<!doctype html><script src="http://127.0.0.1:${server.port}/close.js"></script>`, width: 320, height: 240, dpr: 1, generation: 3 } }));
-      await loadingToClose.promise;
+      const closingLoad = call("load", { html: `<!doctype html><script src="http://127.0.0.1:${server.port}/close.js"></script>`, width: 320, height: 240, dpr: 1, generation: 3 });
+      const cancelledLoad = closingLoad.catch((error: unknown) => error);
+      await Promise.race([loadingToClose.promise, closingLoad.then(() => { throw new Error("Blocked load completed without requesting close.js"); })]);
+      trace("close requested");
       for (let index = 0; index < 63; index++) write(JSON.stringify({ id: `closing-queued-${index}`, method: "evaluate", params: { script: "0" } }));
       await expect(call("evaluate", { script: "0" })).rejects.toMatchObject({ code: "BUSY" });
+      trace("second busy");
       expect(await call("close")).toEqual({});
+      trace("close acknowledged");
+      await expect(cancelledLoad).resolves.toMatchObject({ code: "BROWSER_CLOSED" });
+      trace("pending load cancelled");
       expect(await finish()).toBe(0);
+      trace("finished");
       expect(errors).toEqual([]);
     });
   } finally {
+    trace("server stopping");
     release.resolve(new Response("")); closing.resolve(new Response(""));
     await server.stop(true);
+    trace("server stopped");
   }
 }, 20_000);
