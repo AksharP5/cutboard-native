@@ -14,12 +14,18 @@ const envelopeSchema = z.object({ id: z.union([z.string(), z.number(), z.null()]
 type Frame = z.infer<typeof frameSchema> & { pixels: Buffer };
 
 async function descendants(pid: number): Promise<number[]> {
-  const children = (await readFile(`/proc/${pid}/task/${pid}/children`, "utf8").catch(() => "")).trim().split(/\s+/).filter(Boolean).map(Number);
+  const children = (await readFile(`/proc/${pid}/task/${pid}/children`, "utf8").catch((error: unknown) => {
+    if (error instanceof Error && "code" in error && (error.code === "ENOENT" || error.code === "ESRCH")) return "";
+    throw error;
+  })).trim().split(/\s+/).filter(Boolean).map(Number);
   return [...children, ...(await Promise.all(children.map(descendants))).flat()];
 }
 
 async function running(pid: number) {
-  const status = await readFile(`/proc/${pid}/status`, "utf8").catch(() => "");
+  const status = await readFile(`/proc/${pid}/status`, "utf8").catch((error: unknown) => {
+    if (error instanceof Error && "code" in error && (error.code === "ENOENT" || error.code === "ESRCH")) return "";
+    throw error;
+  });
   return Boolean(status) && !/^State:\s+Z/m.test(status);
 }
 
@@ -138,8 +144,13 @@ async function withBrowser(run: (host: {
       finish: async () => {
         const owned = await descendants(child.pid);
         child.stdin.end(); const code = await child.exited; await stream;
-        for (let attempt = 0; attempt < 100 && (await Promise.all(owned.map(running))).some(Boolean); attempt++) await Bun.sleep(20);
-        expect((await Promise.all(owned.map(running))).some(Boolean)).toBe(false);
+        // One transient /proc sample must not declare shutdown complete.
+        let absent = 0;
+        for (let attempt = 0; attempt < 100 && absent < 3; attempt++) {
+          absent = (await Promise.all(owned.map(running))).some(Boolean) ? 0 : absent + 1;
+          await Bun.sleep(20);
+        }
+        expect(absent, `Browser descendants still running: ${owned.join(", ")}`).toBe(3);
         return code;
       },
     });
