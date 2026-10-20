@@ -3,6 +3,72 @@ use super::*;
 use gpui::{AppContext, Modifiers, TestAppContext, TestDispatcher};
 
 #[test]
+fn native_magicframe_more_tool_wraps_selected_shapes_and_starts_generation() {
+    let service = Service::start();
+    service.call(
+        "create_elements",
+        json!({"elements":[{"id":"source-shape","type":"rectangle","x":100,"y":120,"width":80,"height":40}]}),
+    );
+    service.call("select", json!({"ids":["source-shape"]}));
+    let platform = gpui_platform::current_platform(true);
+    let mut app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(80),
+        Some("native_magicframe_more_tool"),
+        platform.text_system(),
+    );
+    let _shutdown = QuitOnDrop(app.clone());
+    text_input::register_fonts(app.text_system()).unwrap();
+    app.update(text_input::bind_keys);
+    let (client, events) = service.client();
+    let (editor, cx) = app.add_window_view(|window, cx| {
+        let mut editor = service.editor(client, events, window, cx);
+        editor.browser_failed = true;
+        editor
+    });
+    cx.simulate_resize(size(px(956.), px(1050.)));
+    wait_for(cx, &editor, "source shape selected", |editor| {
+        editor.ids() == ["source-shape"]
+    });
+    draw(cx, &editor);
+    let more = cx.debug_bounds("more-tools").unwrap();
+    cx.simulate_click(more.center(), Modifiers::none());
+    draw(cx, &editor);
+    let magicframe = cx.debug_bounds("more-tool-magicframe").unwrap();
+    cx.simulate_click(magicframe.center(), Modifiers::none());
+    wait_for(cx, &editor, "selection wrapped for generation", |editor| {
+        editor.snapshot.as_ref().is_some_and(|state| {
+            state.ui["generationJobs"]
+                .as_array()
+                .is_some_and(|jobs| jobs.len() == 1)
+        }) && editor.elements().any(|element| {
+            element["type"] == "iframe" && editor.ids().iter().any(|id| element["id"] == *id)
+        })
+    });
+    cx.read_entity(&editor, |editor, _| {
+        let frame = editor
+            .elements()
+            .find(|element| element["type"] == "magicframe")
+            .expect("Magic frame wraps the selection");
+        assert_eq!(frame["x"], 50.);
+        assert_eq!(frame["y"], 70.);
+        assert_eq!(frame["width"], 180.);
+        assert_eq!(frame["height"], 140.);
+        let shape = editor
+            .elements()
+            .find(|element| element["id"] == "source-shape")
+            .unwrap();
+        assert_eq!(shape["frameId"], frame["id"]);
+        assert_eq!(editor.tool(), "selection");
+        assert!(!editor.more_tools);
+        assert!(
+            editor.error.is_none(),
+            "Toolbar generation failed: {:?}",
+            editor.error
+        );
+    });
+}
+
+#[test]
 fn native_generation_controls_wait_cancel_and_copy_completed_agent_source() {
     let service = Service::start();
     service.call("create_elements", json!({"elements":[

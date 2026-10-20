@@ -34,7 +34,7 @@ import tinycolor from "tinycolor2";
 import { exportDocument, importDocument, parseDocument, serializeDocument, type SceneDocument } from "./files";
 import { documentBackground, renderLayers, renderDocumentSvg, renderEditingLayer, renderEditingTextLayer } from "./render";
 import {
-  Scene, BoundElement, isFlowchartNodeElement, getFrameChildrenInsertionIndex, convertToExcalidrawElements, newElement, newElementWith, newTextElement, newEmbeddableElement, newIframeElement, isUsingAdaptiveRadius, dragNewElement, duplicateElement, duplicateElements,
+  Scene, BoundElement, isFlowchartNodeElement, getFrameChildrenInsertionIndex, convertToExcalidrawElements, newElement, newElementWith, newTextElement, newEmbeddableElement, newIframeElement, newMagicFrameElement, isMagicFrameElement, isUsingAdaptiveRadius, dragNewElement, duplicateElement, duplicateElements,
   getCommonBounds, getElementAbsoluteCoords, getResizeOffsetXY, getDefaultAppState, alignElements, distributeElements, isInvisiblySmallElement, isElementInViewport,
   syncInvalidIndices, syncMovedIndices, updateBoundElements,
   fixBindingsAfterDeletion, fixDuplicatedBindingsAfterDuplication,
@@ -42,7 +42,7 @@ import {
   bindBindingElementToFixedPoint, isBindableElement, isArrowElement, isNonDeletedElement, isLinearElement, LinearElementEditor, transformElements, bindOrUnbindBindingElement, renderEnvironment, getTransformHandles, computeBucketFillPolygon, isRestylableFill, getElementLineSegments, convertToShape, cropElement, getUncroppedImageElement,
   getContainerElement, getBoundTextElement, getTextElementAngle, computeBoundTextPosition, getBoundTextMaxWidth, isBoundToContainer, getSelectedGroupIdForElement, getContainerCenter, isValidTextContainer, isFrameLikeElement, isPathALoop, isElbowArrow, isTextBindableContainer, canCreateLinkFromElements, getLinkIdAndTypeFromSelection, getFrameChildren, getElementsInNewFrame, getElementsInResizingFrame, replaceAllElementsInFrame, addElementsToFrame, isCursorInFrame, isElementInFrame, updateFrameMembershipOfSelectedElements, getStickyNoteMinSize, getTransformHandlesFromCoords, getOmitSidesForEditorInterface, getSceneVersion,
 } from "./upstream";
-import { DEFAULT_STICKY_NOTE_SIZE, DEFAULT_UI_OPTIONS, DEFAULT_IMAGE_OPTIONS, DEFAULT_TRANSFORM_HANDLE_SPACING, capitalizeString, DRAGGING_THRESHOLD, MINIMUM_ARROW_SIZE, LINE_CONFIRM_THRESHOLD, COLOR_PALETTE, DEFAULT_ELEMENT_BACKGROUND_COLOR_INDEX, applyDarkModeFilter, normalizeLink, getStrokeWidthByKey, getGridPoint, sceneCoordsToViewportCoords, viewportCoordsToSceneCoords, ROUNDNESS, type EditorInterface } from "@excalidraw/common";
+import { DEFAULT_STICKY_NOTE_SIZE, DEFAULT_UI_OPTIONS, DEFAULT_IMAGE_OPTIONS, DEFAULT_TRANSFORM_HANDLE_SPACING, FRAME_STYLE, capitalizeString, DRAGGING_THRESHOLD, MINIMUM_ARROW_SIZE, LINE_CONFIRM_THRESHOLD, COLOR_PALETTE, DEFAULT_ELEMENT_BACKGROUND_COLOR_INDEX, applyDarkModeFilter, normalizeLink, getStrokeWidthByKey, getGridPoint, sceneCoordsToViewportCoords, viewportCoordsToSceneCoords, ROUNDNESS, type EditorInterface } from "@excalidraw/common";
 import { AppFlowchart } from "@excalidraw/excalidraw/components/App.flowchart";
 import { AppSelectionTool } from "@excalidraw/excalidraw/components/App.selectionTool";
 import { AppModifiers } from "@excalidraw/excalidraw/components/App.modifiers";
@@ -1168,6 +1168,35 @@ export class DocumentStore {
         return { fontPreview: { fontFamily, skipped: preview.skipped }, revision: this.revision };
       }
       case "get_generations": return { jobs: this.generations.list(owner), revision: this.revision };
+      case "select_magicframe_tool": {
+        const scene = this.scene();
+        const selected = scene.getSelectedElements({ selectedElementIds: this.appState().selectedElementIds });
+        const existing = selected.length === 1 && isMagicFrameElement(selected[0]!) ? selected[0]! : null;
+        if (!selected.length || !existing && selected.some(element => isFrameLikeElement(element) || element.frameId)) {
+          return this.execute("set_tool", { tool: "magicframe" }, context);
+        }
+        const before = this.capture();
+        try {
+          let frame = existing;
+          if (!frame) {
+            // App.onMagicframeToolSelect is an instance field. Keep its workflow here, using source geometry and construction.
+            const [minX, minY, maxX, maxY] = getCommonBounds(selected);
+            frame = newMagicFrameElement({ ...FRAME_STYLE, x: minX - 50, y: minY - 50,
+              width: maxX - minX + 100, height: maxY - minY + 100, opacity: 100, locked: false });
+            scene.insertElementsAtIndex([frame], null);
+            for (const element of selected) scene.mutateElement(element, { frameId: frame.id });
+            assertElementMetadata(scene.getElementsIncludingDeleted());
+            this.install(scene); this.ui.selectedIds = [frame.id];
+          }
+          const result = await this.generations.begin(frame.id, owner, "upstream");
+          if (!result) return this.execute("set_tool", { tool: "magicframe" }, context);
+          this.remember(); this.revision++; this.checkpointNeeded = true; this.refreshDirty();
+          return { ...result, revision: this.revision };
+        } catch (error) {
+          this.restore(before); await this.generations.reconcile();
+          throw error;
+        }
+      }
       case "generation_begin": {
         const { frameId } = parseParams("generation_begin", input), before = this.capture();
         try {

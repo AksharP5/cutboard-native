@@ -35,9 +35,10 @@ type SourceHost = {
   insertIframeElement: GenerationHost["insertIframe"];
   updateMagicGeneration(input: { frameElement: ExcalidrawIframeElement; data: MagicGenerationData }): void;
   setState(update: Partial<AppState>): void;
+  setActiveTool(tool: { type: "magicframe" }): void;
   getHTMLIFrameElement(): { contentWindow: { postMessage(message: unknown, origin: string): void } };
 };
-type SourceGenerate = (this: SourceHost, frame: ProviderContext["frame"], source: "button") => Promise<void>;
+type SourceGenerate = (this: SourceHost, frame: ProviderContext["frame"], source: "button" | "upstream") => Promise<void>;
 const partialMessage = z.object({ type: z.literal("excalidraw:diagramToCode:partial"), html: z.string() });
 let sourceGenerate: Promise<SourceGenerate> | undefined;
 
@@ -78,7 +79,9 @@ export class GenerationController {
     return value ? { ...value } : null;
   }
 
-  async begin(frameId: string, owner: string): Promise<GenerationContext> {
+  begin(frameId: string, owner: string): Promise<GenerationContext>;
+  begin(frameId: string, owner: string, source: "upstream"): Promise<GenerationContext | null>;
+  async begin(frameId: string, owner: string, source: "button" | "upstream" = "button"): Promise<GenerationContext | null> {
     if (!owner) throw new EngineError("INVALID_PARAMS", "A generation owner is required");
     const generate = await loadSourceGenerate();
     const frame = this.host.scene().getNonDeletedElement(frameId);
@@ -86,6 +89,7 @@ export class GenerationController {
 
     const completion = Promise.withResolvers<{ html: string }>();
     let iframe: Iframe | undefined, context: ProviderContext | undefined, job: Job | undefined, sourceError: string | undefined;
+    let drawingFallback = false;
     const values: SourceHost = {
       get scene() { return controller.host.scene(); },
       magicGenerations: this.generations,
@@ -116,6 +120,10 @@ export class GenerationController {
           this.host.selectIframe(ids[0]!);
         }
       },
+      setActiveTool: tool => {
+        if (tool.type !== "magicframe") throw new EngineError("UPSTREAM_HOST_CHANGED", "Empty generation changed its drawing tool");
+        drawingFallback = true;
+      },
       getHTMLIFrameElement: () => ({ contentWindow: { postMessage: message => {
         const { html } = partialMessage.parse(message);
         if (!job || job.phase !== "pending" || this.jobs.get(job.id) !== job || !this.pendingTarget(job)) return;
@@ -131,10 +139,11 @@ export class GenerationController {
       if (!Object.hasOwn(target, key)) throw new EngineError("UPSTREAM_HOST_CHANGED", `Diagram generation requires a new host property: ${String(key)}`);
       return Reflect.get(target, key, receiver);
     } });
-    const running = generate.call(sourceHost, frame, "button");
+    const running = generate.call(sourceHost, frame, source);
     if (!iframe || !context?.onPartial) {
       try { await running; }
       finally { if (iframe) this.generations.delete(iframe.id); }
+      if (source === "upstream" && drawingFallback) return null;
       throw new EngineError("GENERATION_NOT_STARTED", sourceError ?? "Upstream did not start diagram generation");
     }
     job = { id: randomUUID(), owner, frameId: context.frame.id, iframeId: iframe.id, phase: "pending", completion,

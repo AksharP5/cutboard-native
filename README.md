@@ -100,7 +100,7 @@ This host currently keeps audio muted. Exact IME candidate placement, arbitrary 
 
 ## Generate interactive pages
 
-Select a magic frame and choose **Convert to code** to create a pending output. Your agent can claim that job through MCP or CLI RPC. The canvas shows streamed content while it waits. **Cancel** interrupts it; **Copy source** copies a completed page. A model is not invoked automatically.
+Select shapes and choose **Magic frame** from More tools to wrap them and create a pending output. With no eligible selection, the tool draws a magic frame. Select a nonempty magic frame and choose **Convert to code** to create a pending output. Your agent can claim that job through MCP or CLI RPC. The canvas shows streamed content while it waits. **Cancel** interrupts it; **Copy source** copies a completed page. A model is not invoked automatically.
 
 An agent can turn a nonempty magic frame into an HTML page inside the drawing. The commands invoke upstream's generation flow without calling an external provider. Your agent supplies the HTML using its existing model or tools.
 
@@ -110,7 +110,9 @@ Use one persistent MCP connection, or start `cutboard-native --file diagram.exca
 {"id":"begin","method":"generation_begin","params":{"frameId":"magic-frame-id"}}
 ```
 
-The reply contains `jobId`, the new pending `iframe`, the source `frame`, and its `children`. Read that context, then use the returned job ID through the same connection. Await each reply:
+Call `select_magicframe_tool` through the same persistent connection to use the selection-based toolbar workflow. It wraps eligible unframed selections or reuses a single selected magic frame; empty, frame or frame-member selections enter drawing mode. Wrapping, membership and output form one undo step.
+
+The generation reply contains `jobId`, the new pending `iframe`, the source `frame`, and its `children`. Read that context, then use the returned job ID through the same connection. Await each reply:
 
 ```json
 {"id":"partial","method":"generation_partial","params":{"jobId":"returned-job-id","html":"<!DOCTYPE html><html><body>"}}

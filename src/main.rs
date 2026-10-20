@@ -1273,7 +1273,10 @@ impl Editor {
             self.open("add_image", cx);
             return;
         }
-        self.client.send("set_tool", json!({"tool":tool}));
+        match tool {
+            "magicframe" => self.client.send("select_magicframe_tool", json!({})),
+            _ => self.client.send("set_tool", json!({"tool":tool})),
+        }
         self.focus.focus(window, cx);
     }
     fn seed_pointer(&self, modifiers: gpui::Modifiers) {
