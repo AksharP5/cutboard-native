@@ -77,18 +77,25 @@ export async function withBrowser(run: (host: {
   })();
   const reader = child.stdout.getReader();
   let buffered = Buffer.alloc(0), serial = 0, latest: Frame | undefined, count = 0, automatic = true;
+  let streamError: Error | undefined;
+  const acknowledgements = new Set<Promise<void>>();
   const errors: Array<{ code: string; message: string }> = [];
   const events: Array<Record<string, unknown>> = [];
-  const pending = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void }>();
+  const pending = new Map<number, { method: string; resolve: (value: unknown) => void; reject: (error: Error) => void }>();
   const readiness = Promise.withResolvers<Record<string, unknown>>();
   const write = (line: string) => { child.stdin.write(`${line}\n`); child.stdin.flush(); };
+  const stopAcknowledgements = async () => {
+    automatic = false;
+    await Promise.all(acknowledgements);
+    if (streamError) throw streamError;
+  };
   const call = async (method: string, params: Record<string, unknown> = {}) => {
     // Explicit close can reap Python before finish() inspects its process tree.
-    if (method === "close") await rememberDescendants();
+    if (method === "close") { await stopAcknowledgements(); await rememberDescendants(); }
     const id = ++serial;
     return new Promise<unknown>((resolve, reject) => {
       const timeout = setTimeout(() => { pending.delete(id); reject(new Error(`Browser ${method} timed out\n${diagnosticTail}`)); }, 10_000);
-      pending.set(id, { resolve: value => { clearTimeout(timeout); resolve(value); }, reject: error => { clearTimeout(timeout); reject(error); } });
+      pending.set(id, { method, resolve: value => { clearTimeout(timeout); resolve(value); }, reject: error => { clearTimeout(timeout); reject(error); } });
       write(JSON.stringify({ id, method, params }));
     });
   };
@@ -120,7 +127,6 @@ export async function withBrowser(run: (host: {
     }
     return pixels;
   };
-  let streamError: Error | undefined;
   const stream = (async () => {
     while (true) {
       const next = await line();
@@ -130,7 +136,12 @@ export async function withBrowser(run: (host: {
         const header = frameSchema.parse(message);
         expect(header.byteLength).toBe(header.stride * header.height);
         latest = { ...header, pixels: await exact(header.byteLength) }; count++;
-        if (automatic) void call("frame_ack", { sequence: header.sequence }).catch(error => { streamError = error; });
+        if (automatic) {
+          let acknowledgement: Promise<void>;
+          acknowledgement = call("frame_ack", { sequence: header.sequence }).then(() => {}, error => { streamError = error; })
+            .finally(() => acknowledgements.delete(acknowledgement));
+          acknowledgements.add(acknowledgement);
+        }
       } else if (message.event === "ready") readiness.resolve(message);
       else if (message.event === "error" && message.error) { errors.push(message.error); readiness.reject(new Error(message.error.message)); }
       else if (message.event) events.push(message);
@@ -140,7 +151,8 @@ export async function withBrowser(run: (host: {
         else request?.resolve(message.result);
       }
     }
-    const error = Object.assign(new Error(`Browser transport closed with ${pending.size} pending request(s)\n${diagnosticTail}`), { code: "BROWSER_CLOSED" });
+    const requests = [...pending].map(([id, request]) => `${id}:${request.method}`).join(", ");
+    const error = Object.assign(new Error(`Browser transport closed with ${pending.size} pending request(s) [${requests}]\n${diagnosticTail}`), { code: "BROWSER_CLOSED" });
     for (const request of pending.values()) request.reject(error);
     pending.clear();
   })().catch(error => { streamError = error; readiness.reject(error); for (const request of pending.values()) request.reject(error); pending.clear(); });
@@ -170,6 +182,7 @@ export async function withBrowser(run: (host: {
         return z.array(z.object({ width: z.number(), height: z.number(), overrideRedirect: z.boolean(), inputRectangles: z.number(), focused: z.boolean(), opacity: z.number().nullable() })).parse(JSON.parse(output));
       },
       finish: async () => {
+        await stopAcknowledgements();
         await rememberDescendants();
         child.stdin.end(); const code = await child.exited;
         await requireStoppedDescendants(); await drain(stream, reader);
@@ -178,6 +191,7 @@ export async function withBrowser(run: (host: {
     });
     if (streamError) throw streamError;
   } finally {
+    automatic = false;
     await rememberDescendants();
     if (child.exitCode === null) { child.kill(); await child.exited; }
     try { await requireStoppedDescendants(); }
