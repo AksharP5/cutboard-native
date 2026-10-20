@@ -97,6 +97,7 @@ struct StatePatch {
     document: DocumentPatch,
     ui: Value,
     selection_outlines: Option<RecordPatch<Value>>,
+    embeds: Option<RecordPatch<Value>>,
     layers: RecordPatch<Layer>,
     file_path: Option<String>,
     dirty: bool,
@@ -182,6 +183,14 @@ impl StateMirror {
                 })?;
                 ui["selectionOutlines"] = Value::Array(outlines);
             }
+            if let Some(embed_patch) = patch.embeds {
+                let mut embeds = match state.ui.get_mut("embeds").map(Value::take) {
+                    Some(Value::Array(embeds)) => embeds,
+                    _ => Vec::new(),
+                };
+                merge_embeds(&mut embeds, embed_patch)?;
+                ui["embeds"] = Value::Array(embeds);
+            }
             state.ui = ui;
             state.file_path = patch.file_path;
             state.dirty = patch.dirty;
@@ -203,6 +212,44 @@ impl StateMirror {
             .as_ref()
             .context("Subscription has no document state")
     }
+}
+
+fn merge_embeds(current: &mut Vec<Value>, mut patch: RecordPatch<Value>) -> Result<()> {
+    let indices = current
+        .iter()
+        .enumerate()
+        .map(|(index, embed)| {
+            Ok((
+                embed["id"].as_str().context("Embed has no ID")?.to_owned(),
+                index,
+            ))
+        })
+        .collect::<Result<HashMap<_, _>>>()?;
+    for update in &mut patch.upsert {
+        let id = update["id"]
+            .as_str()
+            .context("Embed update has no ID")?
+            .to_owned();
+        let fields = update.as_object_mut().context("Invalid embed update")?;
+        if !fields.contains_key("resolution") {
+            let index = *indices.get(&id).context("New embed has no content")?;
+            let resolution = current[index]
+                .as_object_mut()
+                .context("Invalid retained embed")?
+                .remove("resolution")
+                .context("Retained embed has no content")?;
+            fields.insert("resolution".into(), resolution);
+        }
+        if !fields["resolution"].is_object() {
+            bail!("Embed content is not an object");
+        }
+    }
+    merge_records(current, patch, |embed| {
+        embed["id"]
+            .as_str()
+            .map(str::to_owned)
+            .context("Embed has no ID")
+    })
 }
 
 fn merge_records<T>(
@@ -522,7 +569,7 @@ impl Client {
                     let mut stream = UnixStream::connect(&socket)?;
                     let _lease = subscription_connections.track(&stream)?;
                     stream.write_all(
-                        b"{\"id\":0,\"method\":\"subscribe\",\"params\":{\"incremental\":true,\"browserHost\":true}}\n",
+                        b"{\"id\":0,\"method\":\"subscribe\",\"params\":{\"incremental\":true,\"browserHost\":true,\"embedPatches\":true}}\n",
                     )?;
                     let mut mirror = StateMirror::default();
                     for line in BufReader::new(stream).lines() {
@@ -1194,6 +1241,58 @@ mod tests {
         assert_eq!(state.layers[1].svg.as_ref(), "<svg>changed</svg>");
         assert!(state.dirty && !state.can_undo && state.can_redo);
         assert_eq!(state.persistence_error.as_deref(), Some("Disk full"));
+    }
+
+    #[test]
+    fn embed_layout_patches_retain_content_and_reject_missing_new_content() {
+        let content =
+            json!({"status":"ready","content":{"type":"document","html":"x".repeat(512*1024)}});
+        let mut first = initial();
+        first["result"]["ui"]["embeds"] = json!([
+            {"id":"old","x":0,"resolution":content},
+            {"id":"page","x":10,"resolution":content}
+        ]);
+        let mut mirror = StateMirror::default();
+        mirror.receive(first.clone()).unwrap();
+        let mut change = patch();
+        change["patch"]["embeds"] = json!({"upsert":[
+            {"id":"page","x":30},
+            {"id":"new","x":50,"resolution":{"content":{"html":"new page"}}}
+        ],"removed":["old"],"order":["new","page"]});
+        let state = mirror.receive(change.clone()).unwrap();
+        assert_eq!(
+            state.ui["embeds"],
+            json!([
+                {"id":"new","x":50,"resolution":{"content":{"html":"new page"}}},
+                {"id":"page","x":30,"resolution":content}
+            ])
+        );
+        change["patch"]["baseRevision"] = json!(5);
+        change["patch"]["revision"] = json!(6);
+        change["patch"]["embeds"] = json!({"upsert":[{"id":"page","x":30,"resolution":{"content":{"html":"updated"}}}],"removed":[]});
+        assert_eq!(
+            mirror.receive(change).unwrap().ui["embeds"][1]["resolution"]["content"]["html"],
+            "updated"
+        );
+        for missing in [
+            json!({"id":"unknown","x":1}),
+            json!({"id":"unknown","x":1,"resolution":null}),
+        ] {
+            let mut mirror = StateMirror::default();
+            mirror.receive(first.clone()).unwrap();
+            let mut invalid = patch();
+            invalid["patch"]["embeds"] = json!({"upsert":[missing],"removed":[]});
+            assert!(mirror.receive(invalid).is_err());
+        }
+        // Older engines keep full embeds in ui without the negotiated patch.
+        let mut legacy = patch();
+        legacy["patch"]["ui"]["embeds"] = json!([{"id":"legacy","resolution":content}]);
+        let mut mirror = StateMirror::default();
+        mirror.receive(first).unwrap();
+        assert_eq!(
+            mirror.receive(legacy).unwrap().ui["embeds"][0]["id"],
+            "legacy"
+        );
     }
 
     #[test]

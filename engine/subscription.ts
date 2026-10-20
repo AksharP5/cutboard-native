@@ -1,6 +1,8 @@
 import type { DocumentStore } from "./document";
 
 export type DocumentSnapshot = Extract<Awaited<ReturnType<DocumentStore["snapshot"]>>, { document: object }>;
+type EmbedPlan = DocumentSnapshot["ui"]["embeds"][number];
+export type EmbedUpsert = Omit<EmbedPlan, "resolution"> & { resolution?: EmbedPlan["resolution"] };
 
 function records<T>(previous: Map<string, string>, entries: readonly (readonly [string, T])[], signature: (value: T) => string) {
   const next = new Map<string, string>();
@@ -25,21 +27,45 @@ export class StateSubscription {
   private readonly layers = new Map<string, string>();
   private readonly files = new Map<string, string>();
   private readonly outlines = new Map<string, string>();
+  private readonly embedLayouts = new Map<string, string>();
+  private readonly embedResolutions = new Map<string, string>();
   private elementOrder: string[] = [];
   private layerOrder: string[] = [];
   private outlineOrder: string[] = [];
+  private embedOrder: string[] = [];
   private appState = "";
   private extras = "";
   private revision: number;
+  private readonly embedPatches: boolean;
 
-  constructor(initial: DocumentSnapshot) {
+  constructor(initial: DocumentSnapshot, options: { embedPatches?: boolean } = {}) {
+    this.embedPatches = options.embedPatches === true;
     this.revision = initial.revision;
     this.encode(initial);
   }
 
+  private encodeEmbeds(embeds: readonly EmbedPlan[]) {
+    const embedOrder = embeds.map(embed => embed.id);
+    const embedEntries = embeds.map(embed => [embed.id, embed] as const);
+    const embedLayouts = records(this.embedLayouts, embedEntries, ({ resolution: _, ...layout }) => JSON.stringify(layout));
+    const embedResolutions = records(this.embedResolutions, embedEntries, embed => JSON.stringify(embed.resolution));
+    const resolutionIds = new Set(embedResolutions.upsert.map(embed => embed.id));
+    const changedEmbeds = new Set([...embedLayouts.upsert, ...embedResolutions.upsert].map(embed => embed.id));
+    const embedUpsert: EmbedUpsert[] = [];
+    for (const embed of embeds) {
+      if (!changedEmbeds.has(embed.id)) continue;
+      const { resolution, ...layout } = embed;
+      embedUpsert.push({ ...layout, ...(resolutionIds.has(embed.id) ? { resolution } : {}) });
+    }
+    const changes = { upsert: embedUpsert, removed: embedLayouts.removed, ...(changedOrder(this.embedOrder, embedOrder) ? { order: embedOrder } : {}) };
+    this.embedOrder = embedOrder;
+    return changes;
+  }
+
   encode(state: DocumentSnapshot) {
     const { document, layers, ...metadata } = state;
-    const { selectionOutlines, ...ui } = metadata.ui;
+    const { selectionOutlines, embeds, ...ui } = metadata.ui;
+    const embedChanges = this.embedPatches ? this.encodeEmbeds(embeds) : null;
     const outlineOrder = selectionOutlines.map(outline => outline.id);
     const outlineChanges = records(this.outlines, selectionOutlines.map(outline => [outline.id, outline] as const), JSON.stringify);
     const elementOrder = document.elements.map(element => element.id);
@@ -51,8 +77,9 @@ export class StateSubscription {
     const { elements: _, appState: __, files: ___, ...extras } = document;
     const encodedExtras = JSON.stringify(extras);
     const patch = {
-      ...metadata, ui, baseRevision: this.revision,
+      ...metadata, ui: this.embedPatches ? ui : { ...ui, embeds }, baseRevision: this.revision,
       selectionOutlines: { ...outlineChanges, ...(changedOrder(this.outlineOrder, outlineOrder) ? { order: outlineOrder } : {}) },
+      ...(embedChanges ? { embeds: embedChanges } : {}),
       document: {
         elements: { ...elementChanges, ...(changedOrder(this.elementOrder, elementOrder) ? { order: elementOrder } : {}) },
         ...(appState !== this.appState ? { appState: document.appState } : {}),

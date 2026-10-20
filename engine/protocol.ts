@@ -68,7 +68,7 @@ export const commandSchemas = {
   get_state: command({ sinceRevision: z.number().int().optional() }),
   get_scene: command({ ids: ids.optional(), includeDeleted: z.boolean().optional(), type: z.string().optional() }),
   get_selection: empty,
-  subscribe: command({ incremental: z.boolean().optional(), browserHost: z.boolean().optional() }),
+  subscribe: command({ incremental: z.boolean().optional(), browserHost: z.boolean().optional(), embedPatches: z.boolean().optional() }),
   create_elements: command({ elements: z.array(object).min(1).max(10_000) }),
   update_elements: command({ updates: z.array(z.object({ id: z.string(), fields: object })).min(1).max(10_000) }),
   delete_elements: selection,

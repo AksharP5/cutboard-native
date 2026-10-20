@@ -127,7 +127,7 @@ export async function startServer(options: { socket?: string; file?: string; aut
               if (result && typeof result === "object" && "revision" in result) result = { ...result, revision: store.revision, ...(store.persistenceError ? { persistenceError: store.persistenceError } : {}) };
               if (request.method === "subscribe") {
                 result = await store.snapshot(undefined, false);
-                subscribers.set(socket, request.params?.incremental === true ? new StateSubscription(result as DocumentSnapshot) : null);
+                subscribers.set(socket, request.params?.incremental === true ? new StateSubscription(result as DocumentSnapshot, {embedPatches:request.params?.embedPatches===true}) : null);
                 if (parseParams("subscribe", request.params).browserHost && browserHost?.socket !== socket) {
                   browserHost?.detach();
                   const token = randomUUID();
