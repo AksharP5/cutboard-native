@@ -183,7 +183,18 @@ cutboard-native --file diagram.excalidraw browser_option_menu '{"action":"cancel
 
 Use each item's returned native `index`; group labels count as rows, and duplicate labels can represent different values. Disabled items and group labels cannot be chosen. The list preserves labels, tooltips and native grouping/selection flags, with at most 4096 items and 256 KiB of text per menu. Invalid decisions leave the menu pending; the first valid decision wins. `submitted:true` confirms native listener activation, not the page's final value. Resolved, removed or replaced menus expire, and decisions never replay across a disconnect. These operations do not change drawing history. Multi-select listboxes stay inside the web page.
 
-Fullscreen video uses a helper-only WebKit workaround that keeps invisible videos decoding; the cost of many offscreen videos remains unmeasured. Related-page fullscreen, color pickers, context menus and printing report explicit unsupported notices. Exact IME candidate placement, arbitrary marked selections, physical desktop input, platform clipboard integration and acceptance against external providers remain open in [the parity ledger](docs/parity.md).
+Web color fields share a native picker with CLI and MCP. Changes preview immediately; **Choose** finishes, while **Cancel** asks WebKit to restore the original color. Existing native forms keep their drafts while the picker waits:
+
+```sh
+cutboard-native --file diagram.excalidraw browser_color_chooser '{"action":"list"}'
+cutboard-native --file diagram.excalidraw browser_color_chooser '{"action":"set","chooserId":"chooser-uuid","rgba":[0.2,0.4,0.8,1]}'
+cutboard-native --file diagram.excalidraw browser_color_chooser '{"action":"finish","chooserId":"chooser-uuid"}'
+cutboard-native --file diagram.excalidraw browser_color_chooser '{"action":"cancel","chooserId":"chooser-uuid"}'
+```
+
+RGBA channels are finite numbers from 0 to 1. `set` previews without closing; `finish` optionally accepts a final `rgba`, and omitting it preserves native precision. The list identifies the owning `popupId`, or null for canvas content. The first valid terminal decision wins; expired IDs reject and decisions never replay automatically. These controls do not change drawing history. HTML fields may serialize fewer channels than the native request exposes. WebKitGTK 2.54.1 has an open lifecycle issue: after a custom picker finishes or cancels, reopening the same field may require a second click, or an ordinary page-focus change first. No synthetic page interaction is applied to hide it.
+
+Fullscreen video uses a helper-only WebKit workaround that keeps invisible videos decoding; the cost of many offscreen videos remains unmeasured. Related-page fullscreen, context menus and printing report explicit unsupported notices. Exact IME candidate placement, arbitrary marked selections, physical desktop input, platform clipboard integration and acceptance against external providers remain open in [the parity ledger](docs/parity.md).
 
 ## Generate interactive pages
 

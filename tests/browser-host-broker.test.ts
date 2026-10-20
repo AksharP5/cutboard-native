@@ -271,6 +271,40 @@ test("option menus validate per action and share bounded modal capacity without 
   } finally { broker.close(); }
 });
 
+test("color previews validate exact native RGBA and leave reserved capacity for terminal controls", async () => {
+  const { broker, sent, detach } = fixture();
+  const chooserId = randomUUID(), rgba = [0.12345678901234566, 1, 0, 0.3333333333333333];
+  try {
+    for (const input of [
+      { action: "list", chooserId }, { action: "list", rgba }, { action: "set", chooserId }, { action: "set", rgba },
+      { action: "set", chooserId: "invalid", rgba },
+      ...[[], [0, 0, 0], [0, 0, 0, 1, 1], [-0.1, 0, 0, 1], [0, 1.1, 0, 1], [NaN, 0, 0, 1], [0, 0, 0, Infinity], [true, 0, 0, 1], [0, 0, 0, "1"]]
+        .map(rgba => ({ action: "set", chooserId, rgba })),
+      { action: "finish" }, { action: "finish", chooserId, rgba: null }, { action: "cancel", chooserId, rgba },
+      { action: "cancel", chooserId, popupId: randomUUID() },
+    ]) await expect(broker.requestColorChooser(input)).rejects.toMatchObject({ code: "INVALID_PARAMS" });
+    expect(sent).toEqual([]);
+    const ordinary = Array.from({ length: 31 }, () => broker.request(inspect).catch((error: unknown) => error));
+    ordinary.push(broker.requestColorChooser({ action: "set", chooserId, rgba }).catch((error: unknown) => error));
+    expect(sent.at(-1)).toMatchObject({ method: "color_chooser_set", params: { chooserId, rgba } });
+    await expect(broker.requestColorChooser({ action: "set", chooserId, rgba })).rejects.toMatchObject({ code: "BUSY" });
+    const controls = [
+      broker.requestColorChooser({ action: "list" }).catch((error: unknown) => error),
+      broker.requestColorChooser({ action: "finish", chooserId, expectedRevision: 3 }).catch((error: unknown) => error),
+      broker.requestColorChooser({ action: "cancel", chooserId }).catch((error: unknown) => error),
+      broker.requestDialog({ action: "list" }).catch((error: unknown) => error),
+    ];
+    expect(sent.slice(32).map(({ method, params }) => ({ method, params }))).toEqual([
+      { method: "color_chooser_list", params: {} }, { method: "color_chooser_finish", params: { chooserId } },
+      { method: "color_chooser_cancel", params: { chooserId } }, { method: "dialog_list", params: {} },
+    ]);
+    await expect(broker.requestColorChooser({ action: "finish", chooserId, rgba })).rejects.toMatchObject({ code: "BUSY" });
+    await expect(broker.requestColorChooser({ action: "set", chooserId, rgba })).rejects.toMatchObject({ code: "BUSY" });
+    detach();
+    expect((await Promise.all([...ordinary, ...controls])).every(value => value instanceof Error && "code" in value && value.code === "BROWSER_DISCONNECTED")).toBe(true);
+  } finally { broker.close(); }
+});
+
 test("popup targets reuse browser input validation and global controls carry only their actual child identity", async () => {
   const { broker, sent } = fixture();
   const popupId = randomUUID();

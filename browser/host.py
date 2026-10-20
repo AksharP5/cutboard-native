@@ -103,6 +103,18 @@ class OptionMenuRequest:
         return {"id": self.id, "popupId": self.popup_id, "items": self.items}
 
 
+@dataclass
+class ColorChooserRequest:
+    id: str
+    request: object
+    popup_id: str | None
+
+    def record(self):
+        color = self.request.get_rgba()
+        return {"id": self.id, "popupId": self.popup_id,
+                "rgba": [color.red, color.green, color.blue, color.alpha]}
+
+
 def output(message, pixels=None, max_bytes=None):
     stream = sys.stdout.buffer
     encoded = json.dumps(message, ensure_ascii=False, allow_nan=False).encode()
@@ -425,6 +437,7 @@ def main():
                 self.dismissed_dialogs = {}
                 self.file_choosers = {}
                 self.option_menus = {}
+                self.color_choosers = {}
                 self.popups = {}
                 self.popup_notice = None
                 self.selected_popup_id = None
@@ -446,6 +459,7 @@ def main():
                 self.view.connect("script-dialog", self.script_dialog)
                 self.view.connect("run-file-chooser", self.file_chooser)
                 self.view.connect("show-option-menu", self.option_menu)
+                self.view.connect("run-color-chooser", self.color_chooser)
                 self.ime = NativeContext(lambda: self.ime_changed(None))
                 self.view.set_input_method_context(self.ime)
                 # An OffscreenWindow does not set WebKit's IsInWindow activity bit,
@@ -594,6 +608,7 @@ def main():
                 view.connect("script-dialog", self.script_dialog, identity)
                 view.connect("run-file-chooser", self.file_chooser, identity)
                 view.connect("show-option-menu", self.option_menu, identity)
+                view.connect("run-color-chooser", self.color_chooser, identity)
                 view.connect("create", self.create_popup)
                 view.connect("ready-to-show", self.popup_ready, identity)
                 view.connect("close", self.popup_closed, identity)
@@ -606,8 +621,7 @@ def main():
                 view.connect("web-process-terminated", self.popup_terminated, identity)
                 view.connect("enter-fullscreen", self.popup_fullscreen)
                 view.connect("leave-fullscreen", lambda *_args: True)
-                for signal_name, kind in (("run-color-chooser", "color_chooser"),
-                                          ("context-menu", "context_menu"), ("print", "print")):
+                for signal_name, kind in (("context-menu", "context_menu"), ("print", "print")):
                     view.connect(signal_name, self.popup_native_ui, identity, kind)
                 view.connect_after("draw", self.draw, identity)
                 self.emit_popups()
@@ -629,6 +643,7 @@ def main():
                 if event == WebKit2.LoadEvent.STARTED:
                     self.cancel_file_choosers(identity)
                     self.cancel_option_menus(identity)
+                    self.cancel_color_choosers(identity)
                     item.navigation_serial += 1
                     item.ime.invalidate()
                     item.buttons = Gdk.ModifierType(0)
@@ -647,6 +662,7 @@ def main():
                     return
                 self.cancel_file_choosers(identity)
                 self.cancel_option_menus(identity)
+                self.cancel_color_choosers(identity)
                 if self.closed:
                     del self.popups[identity]
                     GLib.idle_add(lambda: (view.destroy(), False)[1])
@@ -681,12 +697,88 @@ def main():
             def popup_native_ui(self, _view, *args):
                 identity, kind = args[-2:]
                 try:
-                    if kind == "color_chooser":
-                        args[0].finish()
                     self.popup_error(identity, "POPUP_" + kind.upper() + "_UNSUPPORTED", "Popup " + kind.replace("_", " ") + " is not supported")
                 except Exception as error:
                     self.popup_error(identity, "POPUP_NATIVE_UI_FAILED", str(error))
                 return True
+
+            def color_chooser_state(self):
+                return {"choosers": [item.record() for item in self.color_choosers.values()], "lastNotice": self.popup_notice}
+
+            def emit_color_choosers(self):
+                if not self.closed:
+                    output({"event": "color_choosers", **self.color_chooser_state()})
+
+            def color_chooser_finished(self, _request, identity):
+                if self.color_choosers.pop(identity, None) is not None:
+                    self.emit_color_choosers()
+
+            def color_chooser_changed(self, _request, _property, identity):
+                if identity in self.color_choosers:
+                    self.emit_color_choosers()
+
+            def cancel_color_choosers(self, popup_id):
+                owned = [item for item in self.color_choosers.values() if item.popup_id == popup_id]
+                for item in owned:
+                    del self.color_choosers[item.id]
+                    item.request.cancel()
+                if owned:
+                    self.emit_color_choosers()
+
+            def color_chooser(self, _view, request, popup_id=None):
+                try:
+                    self.cancel_color_choosers(popup_id)
+                    if self.closed:
+                        request.cancel()
+                        return True
+                    if len(self.color_choosers) >= MAX_POPUPS + 1:
+                        raise RequestError("COLOR_CHOOSER_LIMIT", "At most 9 color requests may be pending")
+                    item = ColorChooserRequest(str(uuid.uuid4()), request, popup_id)
+                    self.color_choosers[item.id] = item
+                    request.connect("finished", self.color_chooser_finished, item.id)
+                    request.connect("notify::rgba", self.color_chooser_changed, item.id)
+                    self.emit_color_choosers()
+                except Exception as error:
+                    request.cancel()
+                    code = error.code if isinstance(error, RequestError) else "COLOR_CHOOSER_FAILED"
+                    self.popup_error(popup_id, code, str(error))
+                    self.emit_color_choosers()
+                return True
+
+            def decide_color_chooser(self, params, action):
+                fields(params, {"chooserId", "rgba"} if action != "cancel" else {"chooserId"})
+                identity = string(params, "chooserId")
+                try:
+                    if len(identity) != 36:
+                        raise ValueError()
+                    identity = str(uuid.UUID(identity))
+                except ValueError:
+                    raise RequestError("INVALID_PARAMS", "chooserId must be a UUID") from None
+                color = None
+                if "rgba" in params or action == "set":
+                    values = params.get("rgba")
+                    if not isinstance(values, list) or len(values) != 4 or any(
+                            isinstance(value, bool) or not isinstance(value, (float, int))
+                            or not math.isfinite(value) or not 0 <= value <= 1 for value in values):
+                        raise RequestError("INVALID_PARAMS", "rgba must contain four finite numeric channels between 0 and 1")
+                    color = Gdk.RGBA(*values)
+                item = self.color_choosers.get(identity)
+                if item is None:
+                    raise RequestError("NOT_FOUND", "No pending color request has this id")
+                if action == "set":
+                    item.request.set_rgba(color)
+                    return {"chooser": item.record()}
+                del self.color_choosers[identity]
+                try:
+                    if action == "cancel":
+                        item.request.cancel()
+                    else:
+                        if color is not None:
+                            item.request.set_rgba(color)
+                        item.request.finish()
+                finally:
+                    self.emit_color_choosers()
+                return {"cancelled" if action == "cancel" else "finished": True, "chooserId": identity}
 
             def option_menu_state(self):
                 return {"menus": [item.record() for item in self.option_menus.values()], "lastNotice": self.popup_notice}
@@ -1314,6 +1406,7 @@ return await new Promise(resolve => {
                 if event == WebKit2.LoadEvent.STARTED:
                     self.cancel_file_choosers(None)
                     self.cancel_option_menus(None)
+                    self.cancel_color_choosers(None)
                     self.load_serial += 1
                     self.fullscreen_serial += 1
                     self.ime.invalidate()
@@ -1518,7 +1611,7 @@ return await new Promise(resolve => {
                         except RequestError as error:
                             self.error(error.code, str(error), request.get("id"))
                             return
-                if isinstance(request, dict) and request.get("method") in ("frame_ack", "close", "dialog_list", "dialog_respond", "file_chooser_list", "file_chooser_select", "file_chooser_cancel", "option_menu_list", "option_menu_select", "option_menu_cancel", "popup_list", "popup_select", "popup_close", "popup_resize"):
+                if isinstance(request, dict) and request.get("method") in ("frame_ack", "close", "dialog_list", "dialog_respond", "file_chooser_list", "file_chooser_select", "file_chooser_cancel", "option_menu_list", "option_menu_select", "option_menu_cancel", "color_chooser_list", "color_chooser_set", "color_chooser_finish", "color_chooser_cancel", "popup_list", "popup_select", "popup_close", "popup_resize"):
                     self.request(request, queued=False)
                     return
                 if len(self.requests) + int(self.processing) >= MAX_QUEUED_REQUESTS:
@@ -1587,6 +1680,7 @@ return await new Promise(resolve => {
                         self.trace_load("request", True)
                         self.cancel_file_choosers(None)
                         self.cancel_option_menus(None)
+                        self.cancel_color_choosers(None)
                         self.view.load_html(markup, uri)
                         deferred = True
                         return
@@ -1670,6 +1764,11 @@ return await new Promise(resolve => {
                         result = self.option_menu_state()
                     elif method in ("option_menu_select", "option_menu_cancel"):
                         result = self.decide_option_menu(params, method == "option_menu_select")
+                    elif method == "color_chooser_list":
+                        fields(params, set())
+                        result = self.color_chooser_state()
+                    elif method in ("color_chooser_set", "color_chooser_finish", "color_chooser_cancel"):
+                        result = self.decide_color_chooser(params, method.removeprefix("color_chooser_"))
                     elif method == "audio":
                         fields(params, {"muted"})
                         if "muted" in params:
@@ -1791,6 +1890,9 @@ return await new Promise(resolve => {
                 if self.closed:
                     return False
                 self.closed = True
+                for item in list(self.color_choosers.values()):
+                    item.request.cancel()
+                self.color_choosers = {}
                 for item in list(self.option_menus.values()):
                     item.menu.close()
                 self.option_menus = {}

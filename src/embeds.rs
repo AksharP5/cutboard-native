@@ -88,6 +88,7 @@ pub enum Event {
     Popups(crate::browser_popups::Update),
     FileChoosers(Vec<crate::browser_file_chooser::Record>),
     OptionMenus(Vec<crate::browser_option_menu::Record>),
+    ColorChoosers(Vec<crate::browser_color_chooser::Record>),
     PopupError(String),
     Frame(Frame),
     Result {
@@ -174,6 +175,9 @@ pub fn reserved_control(method: &str) -> bool {
             | "option_menu_list"
             | "option_menu_select"
             | "option_menu_cancel"
+            | "color_chooser_list"
+            | "color_chooser_finish"
+            | "color_chooser_cancel"
     )
 }
 
@@ -181,7 +185,7 @@ pub fn global_control(method: &str) -> bool {
     reserved_control(method)
         || matches!(
             method,
-            "download_list" | "download_save" | "download_cancel" | "audio"
+            "download_list" | "download_save" | "download_cancel" | "audio" | "color_chooser_set"
         )
 }
 impl Client {
@@ -617,6 +621,9 @@ fn receive(
             Some("option_menus") => Event::OptionMenus(crate::browser_option_menu::parse_records(
                 message["menus"].clone(),
             )?),
+            Some("color_choosers") => Event::ColorChoosers(
+                crate::browser_color_chooser::parse_records(message["choosers"].clone())?,
+            ),
             Some("dialogs") => Event::Dialogs(crate::browser_dialogs::parse_records(
                 message["dialogs"].clone(),
             )?),

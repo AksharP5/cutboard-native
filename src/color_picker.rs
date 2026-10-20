@@ -119,6 +119,8 @@ pub struct ColorPicker {
     bounds: [Rc<Cell<Bounds<Pixels>>>; 3],
     focus: [FocusHandle; 3],
     error: bool,
+    edited: bool,
+    eyedropper_enabled: bool,
 }
 
 impl EventEmitter<ColorPickerEvent> for ColorPicker {}
@@ -135,6 +137,12 @@ impl ColorPicker {
         Ok(cx.new(|cx| Self::new(color, palette, dark, cx)))
     }
 
+    pub fn create_browser(initial: &str, dark: bool, cx: &mut App) -> anyhow::Result<Entity<Self>> {
+        let picker = Self::create(initial, ColorPalette { groups: Vec::new() }, dark, cx)?;
+        picker.update(cx, |picker, _| picker.eyedropper_enabled = false);
+        Ok(picker)
+    }
+
     fn new(color: Color, palette: ColorPalette, dark: bool, cx: &mut Context<Self>) -> Self {
         let hex = cx.new(|cx| {
             let mut input = TextInput::new(&color.hex(), cx);
@@ -143,6 +151,7 @@ impl ColorPicker {
             input
         });
         cx.observe(&hex, |picker, input, cx| {
+            picker.edited |= input.read(cx).content.as_ref() != picker.color.hex();
             let parsed = Color::parse(&input.read(cx).content);
             picker.error = parsed.is_err();
             if let Ok(color) = parsed
@@ -172,6 +181,8 @@ impl ColorPicker {
             bounds: std::array::from_fn(|_| Rc::new(Cell::new(Bounds::default()))),
             focus: std::array::from_fn(|_| cx.focus_handle()),
             error: false,
+            edited: false,
+            eyedropper_enabled: true,
         }
     }
 
@@ -183,12 +194,29 @@ impl ColorPicker {
         cx: &mut Context<Self>,
     ) -> anyhow::Result<()> {
         self.color = Color::parse(value)?;
+        self.edited = false;
         self.sync_input(window, cx);
         Ok(())
     }
 
     pub fn color(&self) -> String {
         self.color.hex()
+    }
+
+    /// None preserves an untouched browser request's native floating-point color.
+    pub fn edited_color(&self, cx: &App) -> anyhow::Result<Option<String>> {
+        let content = self.hex.read(cx).content.as_ref();
+        let color = Color::parse(content)?;
+        Ok((self.edited || content != self.color.hex()).then(|| color.hex()))
+    }
+
+    pub fn control_focus_handles(&self, cx: &App) -> [FocusHandle; 4] {
+        [
+            self.focus[0].clone(),
+            self.focus[1].clone(),
+            self.focus[2].clone(),
+            self.hex.focus_handle(cx),
+        ]
     }
 
     fn sync_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -202,6 +230,7 @@ impl ColorPicker {
     }
 
     fn changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.edited = true;
         self.sync_input(window, cx);
         cx.emit(ColorPickerEvent::ColorChanged(self.color.hex()));
     }
@@ -449,27 +478,31 @@ impl Render for ColorPicker {
             .when(self.error, |d| {
                 d.child(div().text_color(rgb(0xe03131)).child("Enter a hex color"))
             })
-            .child(
-                div()
-                    .id("color-eyedropper")
-                    .debug_selector(|| "color-eyedropper".into())
-                    .role(gpui::Role::Button)
-                    .aria_label("Pick color from canvas")
-                    .focusable()
-                    .tab_stop(true)
-                    .cursor_pointer()
-                    .py_1()
-                    .child("Pick from canvas")
-                    .on_click(
-                        cx.listener(|_, _, _, cx| cx.emit(ColorPickerEvent::EyedropperRequested)),
-                    )
-                    .on_key_down(cx.listener(|_, event: &KeyDownEvent, _, cx| {
-                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                            cx.emit(ColorPickerEvent::EyedropperRequested);
-                            cx.stop_propagation();
-                        }
-                    })),
-            )
+            .when(self.eyedropper_enabled, |picker| {
+                picker.child(
+                    div()
+                        .id("color-eyedropper")
+                        .debug_selector(|| "color-eyedropper".into())
+                        .role(gpui::Role::Button)
+                        .aria_label("Pick color from canvas")
+                        .focusable()
+                        .tab_stop(true)
+                        .cursor_pointer()
+                        .py_1()
+                        .child("Pick from canvas")
+                        .on_click(
+                            cx.listener(|_, _, _, cx| {
+                                cx.emit(ColorPickerEvent::EyedropperRequested)
+                            }),
+                        )
+                        .on_key_down(cx.listener(|_, event: &KeyDownEvent, _, cx| {
+                            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                cx.emit(ColorPickerEvent::EyedropperRequested);
+                                cx.stop_propagation();
+                            }
+                        })),
+                )
+            })
             .on_mouse_move(
                 cx.listener(|picker, event: &gpui::MouseMoveEvent, window, cx| {
                     if let Some(control) = picker.dragging {
@@ -557,6 +590,10 @@ mod tests {
             })
         };
         draw(cx);
+        assert_eq!(
+            cx.read_entity(&picker, |picker, cx| picker.edited_color(cx).unwrap()),
+            None
+        );
         let swatch = cx.debug_bounds("color-swatch-0").unwrap();
         cx.simulate_click(swatch.center(), Modifiers::none());
         cx.run_until_parked();
@@ -591,6 +628,28 @@ mod tests {
         assert_eq!(
             events.borrow().last(),
             Some(&ColorPickerEvent::EyedropperRequested)
+        );
+        cx.update(|window, cx| {
+            picker.update(cx, |picker, cx| {
+                picker.set_color("#12345678", window, cx).unwrap()
+            })
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.read_entity(&picker, |picker, cx| picker.edited_color(cx).unwrap()),
+            None
+        );
+        cx.update(|window, cx| picker.focus_handle(cx).focus(window, cx));
+        cx.simulate_keystrokes("ctrl-a");
+        cx.simulate_input("#12");
+        cx.run_until_parked();
+        assert!(cx.read_entity(&picker, |picker, cx| picker.edited_color(cx).is_err()));
+        cx.simulate_keystrokes("ctrl-a");
+        cx.simulate_input("#12345678");
+        cx.run_until_parked();
+        assert_eq!(
+            cx.read_entity(&picker, |picker, cx| picker.edited_color(cx).unwrap()),
+            Some("#12345678".into())
         );
         app.quit();
     }

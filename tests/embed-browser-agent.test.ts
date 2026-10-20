@@ -11,7 +11,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { z } from "zod";
 import { EngineClient, projectRoot } from "../agent/client";
-import { browserDialogInputSchemas, browserDownloadInputSchemas, browserFileChooserInputSchemas, browserOperationSchema, browserOptionMenuInputSchemas, browserPopupInputSchemas, commandSchemas } from "../engine/protocol";
+import { browserColorChooserInputSchemas, browserDialogInputSchemas, browserDownloadInputSchemas, browserFileChooserInputSchemas, browserOperationSchema, browserOptionMenuInputSchemas, browserPopupInputSchemas, commandSchemas } from "../engine/protocol";
 import { serializeDocument } from "../engine/files";
 import { createNativeCanvas, newElement, newEmbeddableElement, newIframeElement } from "../engine/upstream";
 
@@ -20,6 +20,7 @@ const browserRequest = z.object({ event: z.literal("browser-request"), requestId
     z.templateLiteral(["dialog_", z.object(browserDialogInputSchemas).keyof()]), z.templateLiteral(["popup_", z.object(browserPopupInputSchemas).keyof()]),
     z.templateLiteral(["file_chooser_", z.object(browserFileChooserInputSchemas).keyof()]),
     z.templateLiteral(["option_menu_", z.object(browserOptionMenuInputSchemas).keyof()]),
+    z.templateLiteral(["color_chooser_", z.object(browserColorChooserInputSchemas).keyof()]),
     z.literal("popup_inspect"), z.literal("popup_screenshot")]), params: z.record(z.string(), z.unknown()) });
 const stateSchema = z.object({ revision: z.number(), document: z.unknown(), dirty: z.boolean(), canUndo: z.boolean(), canRedo: z.boolean(),
   ui: z.object({ activeEmbedId: z.string().nullable(), selectedIds: z.array(z.string()) }) });
@@ -699,6 +700,88 @@ describe("agent requests to an attached native browser host", () => {
     await assert.rejects(respond(old, { submitted: true, menuId, index: 0 }), { code: "BROWSER_HOST_MISMATCH" });
     await respond(fresh, { menus: [], lastNotice: null });
     expect(await listing).toEqual({ menus: [], lastNotice: null });
+    expect(await state()).toEqual(before);
+  });
+
+  test("CLI and MCP share native color precision, previews and terminal decisions after iframe deletion without drawing changes", async () => {
+    const scene = z.object({ elements: z.array(z.object({ id: z.string(), isDeleted: z.boolean() })) }).parse(await engine.call("get_scene"));
+    const liveIds = scene.elements.filter(element => !element.isDeleted).map(element => element.id);
+    if (liveIds.length) { await engine.call("delete_elements", { ids: liveIds }); await engine.call("save"); }
+    const before = await state(), chooserId = randomUUID(), childChooserId = randomUUID(), popupId = randomUUID();
+    const rgba = [0.12345678901234566, 1, 0, 0.3333333333333333];
+    const nativeRgba = [0.12345679104328156, 1, 0, 0.3333333432674408];
+    const record = { id: chooserId, popupId: null, rgba: [0.07058823529411765, 0.13333333333333333, 0.2, 1] };
+    const childRecord = { id: childChooserId, popupId, rgba: [1, 0, 0.5, 0.75] };
+    const catalog = { choosers: [record, childRecord], lastNotice: { popupId: randomUUID(), code: "COLOR_CHOOSER_FAILED", message: "Earlier inactive page notice" } };
+    const tools = await mcp.listTools(), tool = tools.tools.find(tool => tool.name === "browser_color_chooser");
+    expect(tool?.inputSchema.type).toBe("object"); expect(tool?.inputSchema.additionalProperties).toBe(false);
+    expect(tool?.inputSchema.properties).toHaveProperty("rgba"); expect(tool?.description).toContain("does not promise the request remains pending");
+    for (const params of [{ action: "list", rgba }, { action: "set", chooserId }, { action: "finish", chooserId, rgba: [1, 0, 0] }, { action: "cancel", chooserId, rgba }]) {
+      await assert.rejects(engine.call("browser_color_chooser", params), { code: "INVALID_PARAMS" });
+    }
+    await assert.rejects(engine.call("browser_color_chooser", { action: "set", chooserId, rgba, expectedRevision: before.revision - 1 }), { code: "REVISION_CONFLICT" });
+    const invalidCli = await cli({ action: "set", chooserId, rgba: [1, 0, 0, 1.1] }, "browser_color_chooser");
+    expect(invalidCli.code).toBe(1); expect(invalidCli.stderr).toContain("INVALID_PARAMS");
+    const invalidMcp = await mcp.callTool({ name: "browser_color_chooser", arguments: { action: "finish", chooserId: "invalid" } });
+    expect(invalidMcp.isError).toBe(true); expect(JSON.stringify(invalidMcp.content)).toContain("INVALID_PARAMS");
+
+    const typing = engine.call("embed_browser", { popupId, operation: "key", input: { phase: "down", key: "Enter" } });
+    const key = await host.request(); expect(key.method).toBe("key");
+    const listing = cli({ action: "list", expectedRevision: before.revision }, "browser_color_chooser");
+    const list = await host.request(); expect(list).toMatchObject({ method: "color_chooser_list", params: {} });
+    expect(list.params).toEqual({}); expect(await bounded(state())).toEqual(before);
+    await respond(list, catalog);
+    const listed = await bounded(listing);
+    expect(listed).toMatchObject({ code: 0, stderr: "" }); expect(JSON.parse(listed.stdout)).toEqual(catalog);
+    const previewing = mcp.callTool({ name: "browser_color_chooser", arguments: { action: "set", chooserId, rgba } });
+    const preview = await host.request();
+    expect(preview).toMatchObject({ method: "color_chooser_set", params: { chooserId, rgba } }); expect(preview.params).toEqual({ chooserId, rgba });
+    const snapshot = { chooser: { ...record, rgba: nativeRgba } };
+    await respond(preview, snapshot);
+    const previewed = await bounded(previewing);
+    expect(previewed.isError).not.toBe(true); expect(previewed.structuredContent).toEqual(snapshot);
+    const finishing = cli({ action: "finish", chooserId }, "browser_color_chooser");
+    const finish = await host.request();
+    expect(finish).toMatchObject({ method: "color_chooser_finish", params: { chooserId } }); expect(finish.params).not.toHaveProperty("rgba");
+    await respond(finish, { finished: true, chooserId });
+    const finished = await bounded(finishing);
+    expect(finished).toMatchObject({ code: 0, stderr: "" }); expect(JSON.parse(finished.stdout)).toEqual({ finished: true, chooserId });
+    await respond(key, { handled: true }); await typing;
+
+    const cancelling = mcp.callTool({ name: "browser_color_chooser", arguments: { action: "cancel", chooserId: childChooserId } });
+    const cancel = await host.request(); expect(cancel).toMatchObject({ method: "color_chooser_cancel", params: { chooserId: childChooserId } });
+    await respond(cancel, { cancelled: true, chooserId: childChooserId });
+    expect((await cancelling).structuredContent).toEqual({ cancelled: true, chooserId: childChooserId });
+    const stale = mcp.callTool({ name: "browser_color_chooser", arguments: { action: "set", chooserId: childChooserId, rgba } });
+    const expired = await host.request();
+    await completion.call("ui.browser_result", { requestId: expired.requestId, hostToken: expired.hostToken,
+      error: { code: "NOT_FOUND", message: "The native UI has already finished this color request" } });
+    const rejected = await stale;
+    expect(rejected.isError).toBe(true); expect(JSON.stringify(rejected.content)).toContain("NOT_FOUND");
+
+    const finalId = randomUUID(), finalizing = mcp.callTool({ name: "browser_color_chooser", arguments: { action: "finish", chooserId: finalId, rgba } });
+    const final = await host.request();
+    expect(final).toMatchObject({ method: "color_chooser_finish", params: { chooserId: finalId, rgba } });
+    await respond(final, { finished: true, chooserId: finalId });
+    expect((await finalizing).structuredContent).toEqual({ finished: true, chooserId: finalId });
+    expect(await state()).toEqual(before);
+  }, 15_000);
+
+  test("a lost live color preview remains unknown and is never replayed to a replacement browser host", async () => {
+    const before = await state(), chooserId = randomUUID();
+    const previewing = mcp.callTool({ name: "browser_color_chooser", arguments: { action: "set", chooserId, rgba: [0, 1, 0, 0.5] } });
+    const old = await host.request(); expect(old.method).toBe("color_chooser_set");
+    host.socket.destroy();
+    const failed = await bounded(previewing);
+    expect(failed.isError).toBe(true); expect(JSON.stringify(failed.content)).toContain("BROWSER_DISCONNECTED");
+    expect(JSON.stringify(failed.content)).toContain("outcome is unknown");
+    await assert.rejects(engine.call("browser_color_chooser", { action: "list" }), { code: "BROWSER_UNAVAILABLE" });
+    host = await reverseHost(socket); hostSockets.push(host.socket);
+    const listing = engine.call("browser_color_chooser", { action: "list" });
+    const fresh = await host.request(); expect(fresh).toMatchObject({ method: "color_chooser_list", params: {} });
+    expect(fresh.requestId).not.toBe(old.requestId);
+    await assert.rejects(respond(old, { chooser: { id: chooserId, popupId: null, rgba: [0, 1, 0, 0.5] } }), { code: "BROWSER_HOST_MISMATCH" });
+    await respond(fresh, { choosers: [], lastNotice: null }); expect(await listing).toEqual({ choosers: [], lastNotice: null });
     expect(await state()).toEqual(before);
   });
 
