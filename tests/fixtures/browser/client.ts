@@ -51,11 +51,25 @@ export async function withBrowser(run: (host: {
     cwd: directory, stdin: "pipe", stdout: "pipe", stderr: "pipe",
     env: { ...environment, XDG_DATA_HOME: join(directory, "data"), XDG_STATE_HOME: join(directory, "state"), XDG_CACHE_HOME: join(directory, "cache"), XDG_RUNTIME_DIR: join(directory, "run"), GDK_BACKEND: environment.WAYLAND_DISPLAY ? "wayland" : "x11", CUTBOARD_BROWSER_TRACE: "1" },
   });
+  const owned = new Set<number>();
+  const rememberDescendants = async () => {
+    for (const pid of await descendants(child.pid)) owned.add(pid);
+  };
+  const requireStoppedDescendants = async () => {
+    // One transient /proc sample must not declare shutdown complete.
+    let absent = 0;
+    for (let attempt = 0; attempt < 100 && absent < 3; attempt++) {
+      absent = (await Promise.all([...owned].map(running))).some(Boolean) ? 0 : absent + 1;
+      await Bun.sleep(20);
+    }
+    expect(absent, `Browser descendants still running: ${[...owned].join(", ")}`).toBe(3);
+  };
   let diagnosticTail = "";
+  const diagnosticReader = child.stderr.getReader();
   const diagnostic = (async () => {
-    const decoder = new TextDecoder(), reader = child.stderr.getReader();
+    const decoder = new TextDecoder();
     for (;;) {
-      const chunk = await reader.read();
+      const chunk = await diagnosticReader.read();
       if (chunk.done) break;
       diagnosticTail = (diagnosticTail + decoder.decode(chunk.value, { stream: true })).slice(-16_384);
     }
@@ -68,7 +82,9 @@ export async function withBrowser(run: (host: {
   const pending = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void }>();
   const readiness = Promise.withResolvers<Record<string, unknown>>();
   const write = (line: string) => { child.stdin.write(`${line}\n`); child.stdin.flush(); };
-  const call = (method: string, params: Record<string, unknown> = {}) => {
+  const call = async (method: string, params: Record<string, unknown> = {}) => {
+    // Explicit close can reap Python before finish() inspects its process tree.
+    if (method === "close") await rememberDescendants();
     const id = ++serial;
     return new Promise<unknown>((resolve, reject) => {
       const timeout = setTimeout(() => { pending.delete(id); reject(new Error(`Browser ${method} timed out\n${diagnosticTail}`)); }, 10_000);
@@ -128,17 +144,24 @@ export async function withBrowser(run: (host: {
     for (const request of pending.values()) request.reject(error);
     pending.clear();
   })().catch(error => { streamError = error; readiness.reject(error); for (const request of pending.values()) request.reject(error); pending.clear(); });
+  const drain = async (completion: Promise<unknown>, source: ReadableStreamDefaultReader<Uint8Array>) => {
+    const complete = await Promise.race([completion.then(() => true), Bun.sleep(500).then(() => false)]);
+    // Process closure is checked separately; inherited pipe handles cannot keep
+    // fixture cleanup waiting for EOF after the owned processes have stopped.
+    if (!complete) await source.cancel();
+    await completion;
+  };
   const frame = async (predicate: (value: Frame) => boolean = () => true) => {
     for (let attempt = 0; attempt < 400; attempt++) {
       if (streamError) throw streamError;
       if (latest && predicate(latest)) return latest;
-      if (child.exitCode !== null) throw new Error(`Browser exited ${child.exitCode}: ${await diagnostic}`);
+      if (child.exitCode !== null) throw new Error(`Browser exited ${child.exitCode}: ${diagnosticTail}`);
       await Bun.sleep(20);
     }
     throw new Error(`Expected browser frame was not received: ${JSON.stringify(latest && { ...latest, pixels: undefined })}`);
   };
   try {
-    const ready = await Promise.race([readiness.promise, child.exited.then(async code => { throw new Error(`Browser exited ${code}: ${await diagnostic}`); })]);
+    const ready = await Promise.race([readiness.promise, child.exited.then(code => { throw new Error(`Browser exited ${code}: ${diagnosticTail}`); })]);
     await run({ ready, call, write, frame, latest: () => latest, frameCount: () => count, autoAck: enabled => { automatic = enabled; }, errors, events,
       nativeWindows: async () => {
         const inspection = Bun.spawn([python, join(import.meta.dir, "x11-window.py"), String(child.pid)], { env: environment, stdout: "pipe", stderr: "pipe" });
@@ -147,23 +170,21 @@ export async function withBrowser(run: (host: {
         return z.array(z.object({ width: z.number(), height: z.number(), overrideRedirect: z.boolean(), inputRectangles: z.number(), focused: z.boolean(), opacity: z.number().nullable() })).parse(JSON.parse(output));
       },
       finish: async () => {
-        const owned = await descendants(child.pid);
-        child.stdin.end(); const code = await child.exited; await stream;
-        // One transient /proc sample must not declare shutdown complete.
-        let absent = 0;
-        for (let attempt = 0; attempt < 100 && absent < 3; attempt++) {
-          absent = (await Promise.all(owned.map(running))).some(Boolean) ? 0 : absent + 1;
-          await Bun.sleep(20);
-        }
-        expect(absent, `Browser descendants still running: ${owned.join(", ")}`).toBe(3);
+        await rememberDescendants();
+        child.stdin.end(); const code = await child.exited;
+        await requireStoppedDescendants(); await drain(stream, reader);
         return code;
       },
     });
     if (streamError) throw streamError;
   } finally {
+    await rememberDescendants();
     if (child.exitCode === null) { child.kill(); await child.exited; }
-    await stream;
-    expect(await diagnostic).not.toContain("Traceback");
-    await rm(directory, { recursive: true, force: true });
+    try { await requireStoppedDescendants(); }
+    finally {
+      await drain(stream, reader); await drain(diagnostic, diagnosticReader);
+      expect(diagnosticTail).not.toContain("Traceback");
+      await rm(directory, { recursive: true, force: true });
+    }
   }
 }

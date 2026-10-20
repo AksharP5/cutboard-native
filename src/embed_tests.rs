@@ -684,6 +684,7 @@ fn native_inactive_generation_previews_allow_agent_inspect_and_screenshot_withou
         ]}),
     );
     service.call("set_tool", json!({"tool":"selection"}));
+    service.call("select", json!({"ids":[]}));
     service.call("save", json!({}));
     let platform = gpui_platform::current_platform(true);
     let mut app = TestAppContext::build_with_text_system(
