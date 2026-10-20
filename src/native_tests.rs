@@ -847,6 +847,69 @@ fn native_canvas_text_clipboard_history_and_live_agent_updates_share_one_documen
         .find(|element| element["type"] == "text")
         .unwrap();
     assert_eq!(text["containerId"], rectangle_id);
+    let text_id = text["id"].as_str().unwrap().to_owned();
+    let committed = element_content(&scene);
+
+    cx.simulate_keystrokes("ctrl-z");
+    wait_for(
+        cx,
+        &editor,
+        "first undo removes only bound text",
+        |editor| {
+            editor.elements().count() == 1
+                && editor.elements().any(|element| {
+                    element["id"] == rectangle_id
+                        && element["type"] == "rectangle"
+                        && element["width"] == 180.
+                        && element["height"] == 100.
+                })
+        },
+    );
+    cx.simulate_keystrokes("ctrl-z");
+    wait_for(
+        cx,
+        &editor,
+        "second undo leaves an empty drawing",
+        |editor| {
+            editor.elements().next().is_none()
+                && editor
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|state| !state.can_undo && state.can_redo)
+        },
+    );
+    assert_eq!(service.call("get_state", json!({}))["canUndo"], false);
+
+    cx.simulate_keystrokes("ctrl-shift-z");
+    wait_for(
+        cx,
+        &editor,
+        "first redo restores the same rectangle",
+        |editor| {
+            editor.elements().count() == 1
+                && editor
+                    .elements()
+                    .any(|element| element["id"] == rectangle_id)
+        },
+    );
+    cx.simulate_keystrokes("ctrl-shift-z");
+    wait_for(
+        cx,
+        &editor,
+        "second redo restores the same bound label",
+        |editor| {
+            editor.elements().count() == 2
+                && editor.elements().any(|element| {
+                    element["id"] == text_id
+                        && element["containerId"] == rectangle_id
+                        && element["originalText"] == "Bound label"
+                })
+        },
+    );
+    assert_eq!(
+        element_content(&service.call("get_scene", json!({}))),
+        committed
+    );
 
     cx.simulate_keystrokes("ctrl-c");
     let copied = Instant::now();
