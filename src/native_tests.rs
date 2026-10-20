@@ -156,6 +156,445 @@ fn element_content(scene: &Value) -> Value {
     elements
 }
 
+#[test]
+fn native_text_drag_sets_width_and_reset_keeps_the_editor_and_caret() {
+    let service = Service::start();
+    let platform = gpui_platform::current_platform(true);
+    let mut app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(21),
+        Some("native_text_width"),
+        platform.text_system(),
+    );
+    let _shutdown = QuitOnDrop(app.clone());
+    text_input::register_fonts(app.text_system()).unwrap();
+    app.update(text_input::bind_keys);
+    let (client, events) = service.client();
+    let (editor, cx) = app.add_window_view(|window, cx| service.editor(client, events, window, cx));
+    cx.simulate_resize(size(px(1440.), px(900.)));
+    wait_for(cx, &editor, "text width initial state", |e| {
+        e.snapshot.is_some()
+    });
+    click(cx, &editor, "text");
+    wait_for(cx, &editor, "text width tool", |e| e.tool() == "text");
+    let start = point(px(500.), px(300.));
+    let end = point(px(660.), px(300.));
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::none());
+    wait_for(
+        cx,
+        &editor,
+        "source text width preview before release",
+        |e| {
+            e.dialog.is_none()
+                && e.text_feedback_layer.is_some()
+                && e.snapshot
+                    .as_ref()
+                    .is_some_and(|s| s.ui["textSizing"]["width"] == 160.)
+        },
+    );
+    cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+    wait_for(cx, &editor, "text width editor after release", |e| {
+        matches!(e.dialog, Some(Dialog::Text { .. }))
+    });
+    let session = cx.read_entity(&editor, |e, _| match &e.dialog {
+        Some(Dialog::Text { session_id, .. }) => session_id.clone(),
+        _ => unreachable!(),
+    });
+    let content = "A sentence long enough to wrap within the width I dragged";
+    cx.simulate_input(content);
+    wait_for(cx, &editor, "text width and wrapped source content", |e| {
+        e.elements().any(|element| {
+            element["originalText"] == content
+                && element["width"] == 160.
+                && element["autoResize"] == false
+                && element["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains('\n'))
+        })
+    });
+    let reset = cx.read_entity(&editor, |e, _| {
+        let text = e
+            .elements()
+            .find(|element| element["type"] == "text")
+            .unwrap();
+        e.bounds.get().origin
+            + point(
+                px(((text["x"].as_f64().unwrap() + 160. + 16. + e.scroll.0) * e.zoom) as f32),
+                px(((text["y"].as_f64().unwrap()
+                    + text["height"].as_f64().unwrap() / 2.
+                    + e.scroll.1)
+                    * e.zoom) as f32),
+            )
+    });
+    cx.simulate_click(reset, Modifiers::none());
+    wait_for(
+        cx,
+        &editor,
+        "source reset preserves the live text session",
+        |e| {
+            matches!(&e.dialog, Some(Dialog::Text { session_id, .. }) if session_id == &session)
+                && e.elements().any(|element| {
+                    element["originalText"] == content
+                        && element["autoResize"] == true
+                        && element["width"].as_f64().unwrap_or(0.) > 160.
+                })
+        },
+    );
+    cx.simulate_input(" and keep typing");
+    wait_for(cx, &editor, "typing continues at the retained caret", |e| {
+        e.elements()
+            .any(|element| element["originalText"] == format!("{content} and keep typing"))
+    });
+    cx.simulate_keystrokes("escape");
+    wait_for(cx, &editor, "text width edit completed", |e| {
+        e.dialog.is_none()
+    });
+    cx.simulate_keystrokes("ctrl-z");
+    wait_for(cx, &editor, "undo typing after width reset", |e| {
+        e.elements()
+            .any(|element| element["originalText"] == content && element["autoResize"] == true)
+    });
+    cx.simulate_keystrokes("ctrl-z");
+    wait_for(
+        cx,
+        &editor,
+        "source reset checkpoint groups original creation, sizing, and pre-reset typing",
+        |e| e.elements().next().is_none(),
+    );
+}
+
+#[test]
+fn native_frame_title_at_low_zoom_selects_and_renames_without_creating_text() {
+    let service = Service::start();
+    service.call("create_elements", json!({"elements":[{"id":"frame","type":"frame","name":"Roadmap","x":2000,"y":1600,"width":800,"height":600,"children":[]}]}));
+    service.call("set_viewport", json!({"zoom":0.25,"scrollX":0,"scrollY":0}));
+    let platform = gpui_platform::current_platform(true);
+    let mut app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(22),
+        Some("native_frame_title"),
+        platform.text_system(),
+    );
+    let _shutdown = QuitOnDrop(app.clone());
+    text_input::register_fonts(app.text_system()).unwrap();
+    app.update(text_input::bind_keys);
+    let (client, events) = service.client();
+    let (editor, cx) = app.add_window_view(|window, cx| service.editor(client, events, window, cx));
+    cx.simulate_resize(size(px(1440.), px(900.)));
+    wait_for(cx, &editor, "frame at low zoom", |e| {
+        e.zoom == 0.25 && e.elements().any(|element| element["id"] == "frame")
+    });
+    let position = cx.read_entity(&editor, |e, _| {
+        e.bounds.get().origin + point(px(505.), px(388.))
+    });
+    cx.simulate_click(position, Modifiers::none());
+    wait_for(cx, &editor, "low zoom title selects its frame", |e| {
+        e.ids() == ["frame"] && !e.pending_text
+    });
+    cx.simulate_event(MouseDownEvent {
+        position,
+        button: MouseButton::Left,
+        modifiers: Modifiers::none(),
+        click_count: 2,
+        first_mouse: false,
+    });
+    cx.simulate_mouse_up(position, MouseButton::Left, Modifiers::none());
+    wait_for(
+        cx,
+        &editor,
+        "title opens frame-name input",
+        |e| matches!(&e.dialog, Some(Dialog::Property { key, ids, .. }) if key == "name" && ids == &["frame"]),
+    );
+    cx.simulate_input("  Plan  ");
+    cx.simulate_keystrokes("enter");
+    wait_for(cx, &editor, "frame name committed", |e| {
+        e.dialog.is_none() && e.elements().any(|element| element["name"] == "Plan")
+    });
+    assert_eq!(
+        service.call("get_scene", json!({}))["elements"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    cx.simulate_keystrokes("ctrl-z");
+    wait_for(cx, &editor, "one undo restores the frame name", |e| {
+        e.elements().any(|element| element["name"] == "Roadmap")
+    });
+    cx.simulate_event(MouseDownEvent {
+        position,
+        button: MouseButton::Left,
+        modifiers: Modifiers::none(),
+        click_count: 2,
+        first_mouse: false,
+    });
+    cx.simulate_mouse_up(position, MouseButton::Left, Modifiers::none());
+    wait_for(
+        cx,
+        &editor,
+        "frame name reopened",
+        |e| matches!(&e.dialog, Some(Dialog::Property { key, .. }) if key == "name"),
+    );
+    cx.simulate_input("   ");
+    cx.simulate_keystrokes("escape");
+    wait_for(
+        cx,
+        &editor,
+        "Escape commits an empty frame name as the source default",
+        |e| {
+            e.dialog.is_none()
+                && e.elements()
+                    .any(|element| element["id"] == "frame" && element["name"].is_null())
+        },
+    );
+    cx.simulate_keystrokes("ctrl-z");
+    wait_for(cx, &editor, "empty frame name remains undoable", |e| {
+        e.elements().any(|element| element["name"] == "Roadmap")
+    });
+}
+
+#[test]
+fn native_fast_eraser_stages_crossed_shapes_and_cancels_or_commits_one_undo() {
+    let service = Service::start();
+    service.call("create_elements", json!({"elements":[
+        {"id":"first","type":"rectangle","x":600,"y":300,"width":20,"height":20,"backgroundColor":"#ff0000","fillStyle":"solid"},
+        {"id":"second","type":"rectangle","x":650,"y":300,"width":20,"height":20,"backgroundColor":"#0000ff","fillStyle":"solid"},
+        {"id":"locked","type":"rectangle","x":600,"y":300,"width":20,"height":20,"locked":true}
+    ]}));
+    service.call("save", json!({}));
+    let before = service.call("get_scene", json!({}));
+    let platform = gpui_platform::current_platform(true);
+    let mut app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(24),
+        Some("native_fast_eraser"),
+        platform.text_system(),
+    );
+    let _shutdown = QuitOnDrop(app.clone());
+    text_input::register_fonts(app.text_system()).unwrap();
+    app.update(text_input::bind_keys);
+    let (client, events) = service.client();
+    let (editor, cx) = app.add_window_view(|window, cx| service.editor(client, events, window, cx));
+    cx.simulate_resize(size(px(1440.), px(900.)));
+    wait_for(cx, &editor, "eraser fixture", |e| e.elements().count() == 3);
+    cx.simulate_keystrokes("e");
+    wait_for(cx, &editor, "eraser shortcut", |e| e.tool() == "eraser");
+    let start = point(px(550.), px(310.));
+    let end = point(px(700.), px(310.));
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::none());
+    wait_for(cx, &editor, "crossed shapes staged before release", |e| {
+        e.elements().count() == 3
+            && e.snapshot.as_ref().is_some_and(|s| {
+                s.ui["erasurePendingIds"]
+                    .as_array()
+                    .is_some_and(|ids| ids.len() == 2)
+                    && s.ui["eraserActive"] == true
+                    && !s.dirty
+            })
+    });
+    assert_eq!(
+        element_content(&service.call("get_scene", json!({}))),
+        element_content(&before)
+    );
+    cx.simulate_keystrokes("escape");
+    cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+    wait_for(cx, &editor, "Escape cancels the eraser preview", |e| {
+        e.tool() == "selection"
+            && e.elements().count() == 3
+            && e.snapshot.as_ref().is_some_and(|s| {
+                s.ui["eraserActive"] == false && s.ui["erasurePendingIds"] == json!([]) && !s.dirty
+            })
+    });
+    cx.simulate_keystrokes("e");
+    wait_for(cx, &editor, "eraser reused", |e| e.tool() == "eraser");
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+    wait_for(
+        cx,
+        &editor,
+        "one fast stroke erases both unlocked shapes",
+        |e| {
+            e.tool() == "eraser"
+                && e.elements().count() == 1
+                && e.elements().any(|element| element["id"] == "locked")
+        },
+    );
+    cx.simulate_keystrokes("ctrl-z");
+    wait_for(
+        cx,
+        &editor,
+        "one undo restores the complete eraser stroke",
+        |e| e.elements().count() == 3 && e.snapshot.as_ref().is_some_and(|s| !s.dirty),
+    );
+    assert_eq!(
+        element_content(&service.call("get_scene", json!({}))),
+        element_content(&before)
+    );
+    assert!(cx.read_entity(&editor, |e, _| e.error.is_none()));
+}
+
+#[test]
+#[ignore = "requires a working GPU or software GPU backend"]
+fn native_frame_title_gpu_stays_above_text_tool_hover() {
+    let service = Service::start();
+    service.call("create_elements", json!({"elements":[
+        {"id":"frame","type":"frame","name":"Roadmap","x":500,"y":400,"width":200,"height":150,"children":[]},
+        {"id":"cover","type":"rectangle","x":490,"y":365,"width":240,"height":60,"backgroundColor":"#ffffff","strokeColor":"#ffffff","fillStyle":"solid","roughness":0},
+        {"id":"diamond","type":"diamond","x":500,"y":376,"width":200,"height":40,"roughness":0}
+    ]}));
+    service.call("set_tool", json!({"tool":"text"}));
+    let platform = gpui_platform::current_platform(true);
+    let mut app = TestAppContext::build_with_renderer(
+        TestDispatcher::new(23),
+        Some("native_frame_hover_gpu"),
+        platform.text_system(),
+        Box::new(gpui_platform::current_headless_renderer),
+        assets::Assets,
+    );
+    let _shutdown = QuitOnDrop(app.clone());
+    text_input::register_fonts(app.text_system()).unwrap();
+    app.update(text_input::bind_keys);
+    let (client, events) = service.client();
+    let (editor, cx) = app.add_window_view(|window, cx| service.editor(client, events, window, cx));
+    cx.simulate_resize(size(px(1440.), px(900.)));
+    wait_for(cx, &editor, "frame title GPU fixture", |e| {
+        e.tool() == "text" && e.elements().count() == 3
+    });
+    let before = cx.update(|window, _| {
+        window
+            .render_to_image()
+            .expect("Headless GPU readback failed")
+    });
+    cx.simulate_mouse_move(
+        point(px(600.), px(396.)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    wait_for(cx, &editor, "source diamond hover over the title", |e| {
+        e.text_feedback_layer.is_some()
+            && e.snapshot
+                .as_ref()
+                .is_some_and(|s| s.ui["textToolHover"]["elementId"] == "diamond")
+    });
+    let after = cx.update(|window, _| {
+        window
+            .render_to_image()
+            .expect("Headless GPU readback failed")
+    });
+    let scale = cx.update(|window, _| window.scale_factor());
+    let mut title_pixels = 0;
+    for x in ((500. * scale) as u32)..((560. * scale) as u32) {
+        for y in ((379. * scale) as u32)..((398. * scale) as u32) {
+            let pixel = before.get_pixel(x, y);
+            if pixel.0[..3] == [153, 153, 153] {
+                title_pixels += 1;
+                assert_eq!(
+                    after.get_pixel(x, y),
+                    pixel,
+                    "text-tool hover painted over a frame title"
+                );
+            }
+        }
+    }
+    assert!(
+        title_pixels > 30,
+        "frame title must remain visible above later opaque canvas elements"
+    );
+    if let Some(directory) = std::env::var_os("CUTBOARD_CAPTURE_DIR") {
+        let directory = PathBuf::from(directory);
+        fs::create_dir_all(&directory).unwrap();
+        before
+            .save(directory.join("frame-title-before-hover-gpu.png"))
+            .unwrap();
+        after
+            .save(directory.join("frame-title-hover-gpu.png"))
+            .unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires a working GPU or software GPU backend"]
+fn native_fractional_pan_gpu_aligns_body_and_selection_to_backing_pixels() {
+    let service = Service::start();
+    service.call("create_elements", json!({"elements":[{"id":"rectangle","type":"rectangle","x":2000,"y":1000,"width":320,"height":320,"backgroundColor":"#00ff00","fillStyle":"solid","roughness":0}]}));
+    service.call("set_viewport", json!({"zoom":0.25,"scrollX":0,"scrollY":0}));
+    let platform = gpui_platform::current_platform(true);
+    let mut app = TestAppContext::build_with_renderer(
+        TestDispatcher::new(25),
+        Some("native_fractional_pan_gpu"),
+        platform.text_system(),
+        Box::new(gpui_platform::current_headless_renderer),
+        assets::Assets,
+    );
+    let _shutdown = QuitOnDrop(app.clone());
+    text_input::register_fonts(app.text_system()).unwrap();
+    app.update(text_input::bind_keys);
+    let (client, events) = service.client();
+    let (editor, cx) = app.add_window_view(|window, cx| service.editor(client, events, window, cx));
+    cx.simulate_resize(size(px(1440.), px(900.)));
+    wait_for(cx, &editor, "fractional pan fixture", |e| {
+        e.zoom == 0.25 && e.ids() == ["rectangle"]
+    });
+    let scale = cx.update(|window, _| window.scale_factor());
+    let raw = 0.3125 / (0.25 * f64::from(scale));
+    service.call("set_viewport", json!({"scrollX":raw,"scrollY":-raw}));
+    wait_for(cx, &editor, "fractional scroll received", |e| {
+        e.scroll == (raw, -raw)
+    });
+    let fractional = cx.update(|window, _| {
+        window
+            .render_to_image()
+            .expect("Headless GPU readback failed")
+    });
+    service.call("set_viewport", json!({"scrollX":0,"scrollY":0}));
+    wait_for(cx, &editor, "source-rounded scroll received", |e| {
+        e.scroll == (0., 0.)
+    });
+    let rounded = cx.update(|window, _| {
+        window
+            .render_to_image()
+            .expect("Headless GPU readback failed")
+    });
+    let region = |image: &image::RgbaImage| {
+        image::imageops::crop_imm(
+            image,
+            (480. * scale) as u32,
+            (230. * scale) as u32,
+            (120. * scale) as u32,
+            (120. * scale) as u32,
+        )
+        .to_image()
+    };
+    if let Some(directory) = std::env::var_os("CUTBOARD_CAPTURE_DIR") {
+        let directory = PathBuf::from(directory);
+        fs::create_dir_all(&directory).unwrap();
+        fractional
+            .save(directory.join("fractional-pan-gpu.png"))
+            .unwrap();
+        rounded.save(directory.join("rounded-pan-gpu.png")).unwrap();
+    }
+    assert_eq!(
+        region(&fractional),
+        region(&rounded),
+        "a sub-half-pixel pan must keep source canvas content and feedback on the same backing pixels"
+    );
+    let pixel = 1. / (0.25 * f64::from(scale));
+    service.call("set_viewport", json!({"scrollX":pixel,"scrollY":0}));
+    wait_for(cx, &editor, "one backing pixel pan received", |e| {
+        e.scroll == (pixel, 0.)
+    });
+    let moved = cx.update(|window, _| {
+        window
+            .render_to_image()
+            .expect("Headless GPU readback failed")
+    });
+    assert_ne!(
+        region(&moved),
+        region(&rounded),
+        "a full-pixel pan must move the canvas"
+    );
+}
+
 fn drop_file(
     cx: &mut VisualTestContext,
     editor: &Entity<Editor>,

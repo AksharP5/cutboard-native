@@ -1,21 +1,24 @@
 import rough from "roughjs/bin/rough";
-import { FONT_FAMILY, FRAME_STYLE, THEME, applyDarkModeFilter, removeDarkModeFilter, arrayToMap, toBrandedType, getFontString } from "@excalidraw/common";
+import { FRAME_STYLE, THEME, applyDarkModeFilter, arrayToMap, toBrandedType } from "@excalidraw/common";
 import { renderStaticScene } from "@excalidraw/excalidraw/renderer/staticScene";
 import { exportScene, getExportConfigFromAppState } from "@excalidraw/excalidraw/scene/export";
 import type { RenderableElementsMap } from "@excalidraw/excalidraw/scene/types";
 import type { AppState, BinaryFiles } from "@excalidraw/excalidraw/types";
 import type { NonDeletedSceneElementsMap, ExcalidrawElement, NonDeletedExcalidrawElement, ExcalidrawTextElement, FileId } from "@excalidraw/element/types";
 import type { SvgCanvas } from "@napi-rs/canvas";
+import { drawFrameLabel, layoutFrameLabel } from "./frame-labels";
 import {
   createVectorCanvas, renderEnvironment, getDefaultAppState, getBoundTextElement,
   getContainerElement, computeBoundTextPosition, getTextElementAngle, isBoundToContainer,
-  getCommonBounds, getFrameLikeTitle, getInitializedImageElements, getNonDeletedElements,
-  isFrameLikeElement, isTextElement, newTextElement, newElementWith, getLineWidth, updateImageCache, syncInvalidIndices,
+  getCommonBounds, getInitializedImageElements, getNonDeletedElements,
+  isFrameLikeElement, isTextElement, updateImageCache, syncInvalidIndices, resolveElementRenderState,
+  getTargetFrame, shouldApplyFrameClip,
 } from "./upstream.ts";
 
 export type RenderLayer = {
   id: string;
   version: string;
+  kind?: "frame-title";
   x: number;
   y: number;
   width: number;
@@ -30,44 +33,32 @@ const environment = renderEnvironment();
 const decodedImages: Parameters<typeof updateImageCache>[0]["imageCache"] = new Map();
 const imageVersions = new Map<FileId, string>();
 
-function frameLabel(element: NonDeletedExcalidrawElement, theme: AppState["theme"]) {
-  if (!isFrameLikeElement(element)) return null;
-  const label = newTextElement({
-    x: element.x,
-    y: element.y - FRAME_STYLE.nameOffsetY,
-    fontFamily: FONT_FAMILY.Helvetica,
-    fontSize: FRAME_STYLE.nameFontSize,
-    lineHeight: FRAME_STYLE.nameLineHeight as ExcalidrawTextElement["lineHeight"],
-    strokeColor: theme === THEME.DARK
-      ? removeDarkModeFilter(FRAME_STYLE.nameColorDarkTheme)
-      : FRAME_STYLE.nameColorLightTheme,
-    text: getFrameLikeTitle(element),
-    renderEnvironment: environment,
-  });
-  let text = label.text;
-  const font = getFontString(label);
-  if (label.width > element.width) {
-    for (let length = text.length; length >= 0; length--) {
-      const candidate = `${text.slice(0, length)}...`;
-      if (getLineWidth(candidate, font, environment) <= element.width) { text = candidate; break; }
-      if (!length) text = "";
-    }
-  }
-  return newElementWith(label, { y: label.y - label.height, text, width: Math.min(label.width, element.width) });
+/** Tuple encoding separates title IDs from each other; existing scene IDs remain unrestricted. */
+export function frameLabelLayerId(frameId: string, elementIds: ReadonlySet<string>) {
+  let attempt = 0;
+  let id = `cutboard-frame-label:${JSON.stringify([frameId, attempt])}`;
+  while (elementIds.has(id)) id = `cutboard-frame-label:${JSON.stringify([frameId, ++attempt])}`;
+  return id;
 }
 
 export async function renderLayers(
   elements: readonly ExcalidrawElement[],
   appState: Partial<AppState>,
   files: BinaryFiles,
-  options: { onlyId?: string; cache?: "editing-container" | "editing-text" } = {},
+  options: { onlyId?: string; cache?: "editing-container" | "editing-text"; elementsPendingErasure?: ReadonlySet<string> } = {},
 ): Promise<RenderLayer[]> {
   const cache = options.cache === "editing-text" ? editingTextLayers : options.cache === "editing-container" ? editingLayers : layers;
   const live = getNonDeletedElements(elements);
   const map = arrayToMap(live);
   const orderedSceneMap = toBrandedType<NonDeletedSceneElementsMap>(arrayToMap(syncInvalidIndices(live)));
   const theme = appState.theme ?? THEME.LIGHT;
-  const state = { ...getDefaultAppState(), ...appState, theme };
+  const state = {
+    ...getDefaultAppState(), ...appState, theme,
+    width: appState.width ?? 0, height: appState.height ?? 0,
+    offsetLeft: appState.offsetLeft ?? 0, offsetTop: appState.offsetTop ?? 0,
+  };
+  const elementsPendingErasure = new Set(options.elementsPendingErasure);
+  const erasureConfig = { elementsPendingErasure, pendingFlowchartNodes: null };
   const initializedImages = getInitializedImageElements(live);
   const imageSignatures = new Map(initializedImages.map((element) => {
     const file = files[element.fileId];
@@ -103,17 +94,20 @@ export async function renderLayers(
     const frame = element.frameId ? map.get(element.frameId) : undefined;
     const fileVersion = element.type === "image" && element.fileId ? imageSignatures.get(element.fileId) : undefined;
     const groupContext = element.frameId ? element.groupIds.map((group) => groupMembers.get(group)) : undefined;
+    const targetFrame = state.frameRendering.enabled && state.frameRendering.clip ? getTargetFrame(element, map, state) : null;
+    const clippedFrame = targetFrame && shouldApplyFrameClip(element, targetFrame, state, map) ? targetFrame : null;
+    const renderZoom = isFrameLikeElement(element) || clippedFrame ? state.zoom.value : 1;
+    const scale = 1 / renderZoom;
+    const erasing = elementsPendingErasure.has(element.id) || !!frame && elementsPendingErasure.has(frame.id) || !!text && elementsPendingErasure.has(text.id);
     const version = Bun.hash(JSON.stringify([element, text, frame, theme, state.frameRendering,
-      state.viewBackgroundColor, fileVersion, groupContext])).toString(16);
+      state.viewBackgroundColor, fileVersion, groupContext, erasing, renderZoom, clippedFrame])).toString(16);
     const key = `${element.id}:${version}`;
     active.add(key);
     const cached = cache.get(key);
     if (cached) { result.push(cached); continue; }
-    const label = state.frameRendering.enabled && state.frameRendering.name ? frameLabel(element, theme) : null;
-    const visible: NonDeletedExcalidrawElement[] = label ? [element, label] : [element];
-    const layerMap = label ? new Map([...map, [label.id, label]]) : map;
-    const bounds = getCommonBounds(text ? [...visible, text] : visible, layerMap);
-    const padding = Math.max(16, element.strokeWidth * 8);
+    const visible = [element];
+    const bounds = getCommonBounds(text ? [...visible, text] : visible, map);
+    const padding = Math.max(16, element.strokeWidth * 8, isFrameLikeElement(element) ? FRAME_STYLE.strokeWidth / renderZoom : 0);
     const x = Math.floor(bounds[0] - padding);
     const y = Math.floor(bounds[1] - padding);
     const width = Math.max(1, Math.ceil(bounds[2] + padding) - x);
@@ -125,25 +119,47 @@ export async function renderLayers(
     const target = canvas as unknown as HTMLCanvasElement;
     renderStaticScene({
       canvas: target, rc: rough.canvas(target),
-      elementsMap: toBrandedType<RenderableElementsMap>(layerMap),
+      elementsMap: toBrandedType<RenderableElementsMap>(map),
       allElementsMap: orderedSceneMap,
       visibleElements: visible,
-      scale: 1,
+      scale,
       appState: {
-        ...state, width, height, offsetLeft: 0, offsetTop: 0, scrollX: -x, scrollY: -y,
-        zoom: { value: 1 as AppState["zoom"]["value"] }, viewBackgroundColor: "transparent",
+        ...state, width: width * renderZoom, height: height * renderZoom, offsetLeft: 0, offsetTop: 0, scrollX: -x, scrollY: -y,
+        // Inverse backing scale keeps world coordinates while source frame styles stay screen-sized.
+        zoom: { value: renderZoom as AppState["zoom"]["value"] }, viewBackgroundColor: "transparent",
         shouldCacheIgnoreZoom: false,
       },
       renderConfig: {
-        canvasBackgroundColor: state.viewBackgroundColor, scale: 1, renderEnvironment: environment,
+        canvasBackgroundColor: state.viewBackgroundColor, scale, renderEnvironment: environment,
         imageCache, renderGrid: false, isExporting: true, embedsValidationStatus: new Map(),
-        elementsPendingErasure: new Set(), pendingFlowchartNodes: null, theme,
+        ...erasureConfig, theme,
       },
     });
     const svg = canvas.getContent().toString();
     const layer = { id: element.id, version, x, y, width, height, svg };
     cache.set(key, layer);
     result.push(layer);
+  }
+  // Source frame names are DOM decorations above the complete canvas, including embeds.
+  const elementIds = new Set(live.map(element => element.id));
+  for (const frame of live.filter(isFrameLikeElement)) {
+    if (options.onlyId && frame.id !== options.onlyId) continue;
+    const layout = layoutFrameLabel(frame, state);
+    const label = layout ? { ...layout, opacity: resolveElementRenderState(frame, map, erasureConfig).opacity } : null;
+    if (!label?.screenWidth || !label.screenHeight) continue;
+    const id = frameLabelLayerId(frame.id, elementIds);
+    const version = Bun.hash(JSON.stringify(label)).toString(16), key = `${id}:${version}`;
+    active.add(key);
+    const cached = cache.get(key);
+    if (cached) { result.push(cached); continue; }
+    const padding = 1 / label.zoom;
+    const x = Math.floor(label.bounds.x - padding), y = Math.floor(label.bounds.y - padding);
+    const width = Math.max(1, Math.ceil(label.bounds.x + label.bounds.width + padding) - x);
+    const height = Math.max(1, Math.ceil(label.bounds.y + label.bounds.height + padding) - y);
+    const canvas = createVectorCanvas(width, height), context = canvas.getContext("2d");
+    context.translate(-x, -y); drawFrameLabel(context, label);
+    const layer: RenderLayer = { id, version, kind: "frame-title", x, y, width, height, svg: canvas.getContent().toString() };
+    cache.set(key, layer); result.push(layer);
   }
   for (const key of cache.keys()) if (!active.has(key)) cache.delete(key);
   return result;

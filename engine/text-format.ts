@@ -5,6 +5,7 @@ import { isNonDeletedElement, type AppState, type ExcalidrawTextElement } from "
 const fields = elementFieldsSchema.shape;
 const fontFamily = fields.fontFamily.unwrap();
 const textFormattingSchema = z.discriminatedUnion("name", [
+  z.object({ name: z.literal("autoResize"), data: z.undefined() }),
   z.object({ name: z.literal("changeStrokeColor"), data: z.object({ color: fields.strokeColor.unwrap() }).strict() }),
   z.object({ name: z.literal("changeBackgroundColor"), data: z.object({ color: fields.backgroundColor.unwrap() }).strict() }),
   z.object({ name: z.literal("changeOpacity"), data: fields.opacity.unwrap() }),

@@ -159,6 +159,7 @@ describe("properties during an owned text edit", () => {
     const store = new DocumentStore();
     await store.execute("set_tool", { tool: "text" }, owner);
     await store.execute("ui.pointer", { phase: "down", x: 100, y: 100 }, owner);
+    await store.execute("ui.pointer", { phase: "up", x: 100, y: 100 }, owner);
     expect(store.ui.textSessionId).toBeString();
     await expect(store.execute("save", {}, owner)).rejects.toThrow("is being edited");
     await store.execute("finalize", {}, owner);

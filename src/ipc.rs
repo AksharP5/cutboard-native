@@ -15,6 +15,12 @@ use std::{
 };
 
 #[derive(Clone, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LayerKind {
+    FrameTitle,
+}
+
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Layer {
     pub id: String,
@@ -23,6 +29,7 @@ pub struct Layer {
     pub y: f64,
     pub width: f64,
     pub height: f64,
+    pub kind: Option<LayerKind>,
     #[serde(deserialize_with = "shared_string")]
     pub svg: Arc<str>,
 }
@@ -235,6 +242,7 @@ pub struct PreparedState {
     pub layers: Vec<crate::render::PaintedLayer>,
     pub editing_layer: Option<crate::render::PaintedLayer>,
     pub editing_text_layer: Option<crate::render::PaintedLayer>,
+    pub text_feedback_layer: Option<crate::render::PaintedLayer>,
 }
 
 pub enum Event {
@@ -744,7 +752,7 @@ fn prepare(
 ) -> Result<PreparedState> {
     let zoom = snapshot.ui["zoom"].as_f64().unwrap_or(1.0);
     let layers = renderer.prepare(&snapshot.layers, zoom)?;
-    let editing_layers = ["editingLayer", "editingTextLayer"]
+    let editing_layers = ["editingLayer", "editingTextLayer", "textFeedbackLayer"]
         .into_iter()
         .filter_map(|key| snapshot.ui.get(key).filter(|value| !value.is_null()))
         .map(|value| {
@@ -758,12 +766,18 @@ fn prepare(
     } else {
         None
     };
-    let editing_text_layer = prepared.next();
+    let editing_text_layer = if snapshot.ui["editingTextLayer"].is_object() {
+        prepared.next()
+    } else {
+        None
+    };
+    let text_feedback_layer = prepared.next();
     Ok(PreparedState {
         snapshot,
         layers,
         editing_layer,
         editing_text_layer,
+        text_feedback_layer,
     })
 }
 

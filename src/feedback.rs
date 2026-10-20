@@ -6,25 +6,26 @@ pub fn paint(
     bounds: Bounds<Pixels>,
     zoom: f32,
     scroll: (f64, f64),
+    canvas_scroll: (f64, f64),
     accent: u32,
     window: &mut Window,
 ) {
     if ui["viewMode"] == true {
         return;
     }
-    let screen = |x: f64, y: f64| {
+    let screen = |x: f64, y: f64, scroll: (f64, f64)| {
         point(
             bounds.left() + px(((x + scroll.0) * zoom as f64) as f32),
             bounds.top() + px(((y + scroll.1) * zoom as f64) as f32),
         )
     };
-    let line = |points: Vec<(f64, f64)>, closed: bool, window: &mut Window| {
+    let line = |points: Vec<(f64, f64)>, closed: bool, scroll: (f64, f64), window: &mut Window| {
         let mut path = PathBuilder::stroke(px(1.));
         for (i, (x, y)) in points.iter().enumerate() {
             if i == 0 {
-                path.move_to(screen(*x, *y));
+                path.move_to(screen(*x, *y, scroll));
             } else {
-                path.line_to(screen(*x, *y));
+                path.line_to(screen(*x, *y, scroll));
             }
         }
         if closed {
@@ -62,6 +63,7 @@ pub fn paint(
                 })
                 .collect(),
                 true,
+                canvas_scroll,
                 window,
             );
         }
@@ -83,6 +85,7 @@ pub fn paint(
                 (x0 - padding, y1 + padding),
             ],
             true,
+            canvas_scroll,
             window,
         );
     }
@@ -97,14 +100,17 @@ pub fn paint(
                 };
                 let b = if field == "handles" {
                     Bounds::new(
-                        screen(x, y),
+                        screen(x, y, canvas_scroll),
                         size(
                             px((h["width"].as_f64().unwrap_or(8.) * zoom as f64) as f32),
                             px((h["height"].as_f64().unwrap_or(8.) * zoom as f64) as f32),
                         ),
                     )
                 } else {
-                    Bounds::new(screen(x, y) - point(px(4.), px(4.)), size(px(8.), px(8.)))
+                    Bounds::new(
+                        screen(x, y, canvas_scroll) - point(px(4.), px(4.)),
+                        size(px(8.), px(8.)),
+                    )
                 };
                 let mut quad = fill(
                     b,
@@ -124,8 +130,16 @@ pub fn paint(
         }
     }
     if let Some(m) = ui["marquee"].as_array().filter(|m| m.len() == 4) {
-        let p0 = screen(m[0].as_f64().unwrap_or(0.), m[1].as_f64().unwrap_or(0.));
-        let p1 = screen(m[2].as_f64().unwrap_or(0.), m[3].as_f64().unwrap_or(0.));
+        let p0 = screen(
+            m[0].as_f64().unwrap_or(0.),
+            m[1].as_f64().unwrap_or(0.),
+            canvas_scroll,
+        );
+        let p1 = screen(
+            m[2].as_f64().unwrap_or(0.),
+            m[3].as_f64().unwrap_or(0.),
+            canvas_scroll,
+        );
         let b = Bounds::new(
             point(p0.x.min(p1.x), p0.y.min(p1.y)),
             size((p1.x - p0.x).abs(), (p1.y - p0.y).abs()),
@@ -140,6 +154,7 @@ pub fn paint(
                 .filter_map(|p| Some((p[0].as_f64()?, p[1].as_f64()?)))
                 .collect(),
             false,
+            scroll,
             window,
         );
     }
@@ -152,19 +167,33 @@ pub fn paint(
                         .filter_map(|p| Some((p[0].as_f64()?, p[1].as_f64()?)))
                         .collect(),
                     false,
+                    canvas_scroll,
                     window,
                 );
             }
         }
     }
-    if let Some(outlines) = ui["laserOutlines"].as_array() {
+    for (field, color) in [
+        ("laserOutlines", rgba(0xff0000ff)),
+        (
+            "eraserOutlines",
+            rgba(if ui["theme"] == "dark" {
+                0xffffff33
+            } else {
+                0x00000033
+            }),
+        ),
+    ] {
+        let Some(outlines) = ui[field].as_array() else {
+            continue;
+        };
         for outline in outlines {
             let Some(points) = outline.as_array().filter(|p| p.len() >= 4) else {
                 continue;
             };
             let points = points
                 .iter()
-                .filter_map(|p| Some(screen(p[0].as_f64()?, p[1].as_f64()?)))
+                .filter_map(|p| Some(screen(p[0].as_f64()?, p[1].as_f64()?, scroll)))
                 .collect::<Vec<_>>();
             if points.len() < 4 {
                 continue;
@@ -188,7 +217,7 @@ pub fn paint(
             }
             path.close();
             if let Ok(path) = path.build() {
-                window.paint_path(path, rgb(0xff0000));
+                window.paint_path(path, color);
             }
         }
     }

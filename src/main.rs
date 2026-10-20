@@ -151,6 +151,7 @@ struct Editor {
     layers: Vec<render::PaintedLayer>,
     editing_layer: Option<render::PaintedLayer>,
     editing_text_layer: Option<render::PaintedLayer>,
+    text_feedback_layer: Option<render::PaintedLayer>,
     focus: FocusHandle,
     bounds: Rc<Cell<Bounds<Pixels>>>,
     viewport: viewport::Measurements,
@@ -274,6 +275,7 @@ impl Editor {
                                 editor.layers = state.layers;
                                 editor.editing_layer = state.editing_layer;
                                 editor.editing_text_layer=state.editing_text_layer;
+                                editor.text_feedback_layer=state.text_feedback_layer;
                                 if let Some(revision)=state.snapshot.ui["localeRevision"].as_str()
                                     && revision!=editor.locale_revision && editor.locale_requested.as_deref()!=Some(revision) {
                                     editor.locale_requested=Some(revision.to_owned());editor.client.send("get_locales",json!({}));
@@ -472,6 +474,9 @@ impl Editor {
                                     }
                                     if value["sessionId"].is_string() {
                                         editor.queue_native_text(&value);
+                                    } else if value["textAutoResize"] == true {
+                                        editor.drawing = false;
+                                        editor.focus_text = matches!(editor.dialog, Some(Dialog::Text { .. }));
                                     } else if let Some(id)=value["editFrameId"].as_str() {
                                         editor.start_property("name",json!(value["name"].as_str().unwrap_or("")),vec![id.to_owned()],cx);
                                     }
@@ -549,6 +554,7 @@ impl Editor {
             layers: vec![],
             editing_layer: None,
             editing_text_layer: None,
+            text_feedback_layer: None,
             focus,
             bounds: Rc::new(Cell::new(Bounds::default())),
             viewport: viewport::Measurements::default(),
@@ -714,6 +720,9 @@ impl Editor {
         let input = cx.new(|cx| {
             let mut input = TextInput::new(&content, cx);
             input.single_line = true;
+            if key == "name" {
+                input.initial_selection = Some(text_input::InitialSelection::All);
+            }
             input
         });
         cx.subscribe(&input, |e, _, _: &text_input::TextInputEvent, cx| {
@@ -926,6 +935,10 @@ impl Editor {
             self.commit(window, cx);
             return;
         }
+        if matches!(&self.dialog, Some(Dialog::Property { key, .. }) if key == "name") {
+            self.commit(window, cx);
+            return;
+        }
         if matches!(self.dialog, Some(Dialog::RecoveredText { .. })) {
             self.dismiss_text_recovery(cx);
         }
@@ -952,7 +965,19 @@ impl Editor {
             return;
         }
         if matches!(self.dialog, Some(Dialog::Text { .. })) {
-            self.commit(window, cx);
+            if event.button == MouseButton::Left && !self.space {
+                if let Some(Dialog::Text {
+                    input, session_id, ..
+                }) = &self.dialog
+                {
+                    self.client.send(
+                        "update_text",
+                        json!({"sessionId":session_id,"text":input.read(cx).content.as_ref()}),
+                    );
+                }
+            } else {
+                self.commit(window, cx);
+            }
         } else if self.dialog.is_some() {
             return;
         }
@@ -993,7 +1018,10 @@ impl Editor {
             cx.notify();
             return;
         }
+        let text_hover =
+            self.tool() == "text" && self.dialog.is_none() && !self.interface("viewMode");
         if self.drawing
+            || text_hover
             || self
                 .snapshot
                 .as_ref()
@@ -1001,7 +1029,7 @@ impl Editor {
         {
             let params = json!({"phase":"move","x":self.pointer.0,"y":self.pointer.1,"shift":event.modifiers.shift,"alt":event.modifiers.alt,"ctrl":event.modifiers.control});
             // Alt can turn a box selection into a sampled lasso during the drag.
-            if self.latest_moves
+            if (self.latest_moves || text_hover && !self.drawing)
                 && !(matches!(self.tool(), "selection" | "lasso") && event.modifiers.alt)
             {
                 self.client.send_pointer_move(params);
@@ -1323,7 +1351,9 @@ impl Editor {
                 ids,
             }) => {
                 let text = input.read(cx).content.to_string();
-                let value = if string_value {
+                let value = if key == "name" {
+                    Ok(if text.trim().is_empty() { Value::Null } else { json!(text.trim()) })
+                } else if string_value {
                     Ok(json!(text))
                 } else {
                     serde_json::from_str::<Value>(&text)
@@ -1679,7 +1709,9 @@ impl Render for Editor {
                 }
             }
         }
-        if self.interface("laserActive") && !self.laser_frame_pending {
+        if (self.interface("laserActive") || self.interface("eraserActive"))
+            && !self.laser_frame_pending
+        {
             self.laser_frame_pending = true;
             let editor = cx.weak_entity();
             window.on_next_frame(move |_, cx| {
@@ -1737,12 +1769,16 @@ impl Render for Editor {
         } else {
             self.layers.clone()
         };
+        let (frame_titles, layers): (Vec<_>, Vec<_>) = layers
+            .into_iter()
+            .partition(|layer| matches!(layer.layer.kind, Some(ipc::LayerKind::FrameTitle)));
         let rotated_input = if rotated_text && let Some(Dialog::Text { input, .. }) = &self.dialog {
             Some(input.clone())
         } else {
             None
         };
         let glyph_layer = rotated_input.as_ref().and(self.editing_text_layer.clone());
+        let text_feedback_layer = self.text_feedback_layer.clone();
         let zoom = self.zoom as f32;
         let scroll = self.scroll;
         let store = self.bounds.clone();
@@ -1781,15 +1817,20 @@ impl Render for Editor {
                 });
             },
             move |bounds, _, window, cx| {
+                let canvas_scroll = viewport::canvas_scroll(
+                    scroll,
+                    f64::from(zoom),
+                    f64::from(window.scale_factor()),
+                );
                 window.paint_quad(fill(bounds, rgb(background)));
                 if let Some(grid) = grid {
                     let spacing = grid as f32 * zoom;
                     if spacing >= 8. {
-                        let mut x =
-                            f32::from(bounds.left()) + (scroll.0 as f32 * zoom).rem_euclid(spacing);
+                        let mut x = f32::from(bounds.left())
+                            + (canvas_scroll.0 as f32 * zoom).rem_euclid(spacing);
                         while x < f32::from(bounds.right()) {
                             let mut y = f32::from(bounds.top())
-                                + (scroll.1 as f32 * zoom).rem_euclid(spacing);
+                                + (canvas_scroll.1 as f32 * zoom).rem_euclid(spacing);
                             while y < f32::from(bounds.bottom()) {
                                 window.paint_quad(fill(
                                     Bounds::new(point(px(x), px(y)), size(px(1.), px(1.))),
@@ -1803,9 +1844,23 @@ impl Render for Editor {
                 }
                 let result = (|| -> anyhow::Result<()> {
                     for painted in &layers {
-                        painted.paint(bounds, zoom, scroll, window)?;
+                        painted.paint(bounds, zoom, canvas_scroll, window)?;
                     }
-                    feedback::paint(&feedback_ui, bounds, zoom, scroll, p.accent, window);
+                    feedback::paint(
+                        &feedback_ui,
+                        bounds,
+                        zoom,
+                        scroll,
+                        canvas_scroll,
+                        p.accent,
+                        window,
+                    );
+                    if let Some(layer) = &text_feedback_layer {
+                        layer.paint(bounds, zoom, canvas_scroll, window)?;
+                    }
+                    for title in &frame_titles {
+                        title.paint(bounds, zoom, scroll, window)?;
+                    }
                     if let Some(input) = &rotated_input {
                         input.read(cx).paint_canvas_selection(window);
                     }

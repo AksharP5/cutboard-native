@@ -7,6 +7,17 @@ use std::{
     rc::Rc,
 };
 
+/// Source snapScrollToDevicePixels aligns canvas painting, while DOM overlays keep raw scroll.
+pub fn canvas_scroll(scroll: (f64, f64), zoom: f64, scale: f64) -> (f64, f64) {
+    let pixels = zoom * scale;
+    if pixels <= 0. {
+        return scroll;
+    }
+    // JavaScript Math.round breaks negative half ties toward positive infinity.
+    let snap = |value: f64| (value * pixels + 0.5).floor() / pixels;
+    (snap(scroll.0), snap(scroll.1))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum UiName {
@@ -178,6 +189,67 @@ mod tests {
         VisualTestContext, Window, canvas, point, px, size,
     };
     use serde_json::json;
+
+    #[test]
+    fn canvas_scroll_matches_the_source_at_fractional_scales_and_negative_half_pixels() {
+        use std::{
+            io::Write,
+            process::{Command, Stdio},
+        };
+        let mut cases = Vec::new();
+        for zoom in [0.25, 1., 4.] {
+            for scale in [1., 1.25, 2.] {
+                for pixel in [0.5, -0.5, 1.5, -1.5, 0.3125, -0.3125] {
+                    cases.push(json!({"scrollX":pixel / (zoom * scale),"scrollY":-pixel / (zoom * scale),"zoom":zoom,"scale":scale}));
+                }
+            }
+        }
+        let mut child = Command::new("bun")
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .args([
+                "-e",
+                r#"
+                import {snapScrollToDevicePixels} from '@excalidraw/excalidraw/renderer/helpers';
+                const cases=JSON.parse(await Bun.stdin.text());
+                console.log(JSON.stringify(cases.map(({scrollX,scrollY,zoom,scale})=>{
+                    const state=snapScrollToDevicePixels({scrollX,scrollY,zoom:{value:zoom}},scale);
+                    return [state.scrollX,state.scrollY];
+                })));
+            "#,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&serde_json::to_vec(&cases).unwrap())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let expected: Vec<[f64; 2]> = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(expected.len(), cases.len());
+        for (case, expected) in cases.iter().zip(expected) {
+            assert_eq!(
+                canvas_scroll(
+                    (
+                        case["scrollX"].as_f64().unwrap(),
+                        case["scrollY"].as_f64().unwrap()
+                    ),
+                    case["zoom"].as_f64().unwrap(),
+                    case["scale"].as_f64().unwrap()
+                ),
+                (expected[0], expected[1])
+            );
+        }
+    }
 
     fn bounds(x: f32, y: f32, width: f32, height: f32) -> Bounds<Pixels> {
         Bounds::new(point(px(x), px(y)), size(px(width), px(height)))

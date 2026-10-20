@@ -73,7 +73,8 @@ describe("source hit routing through shared document commands", () => {
       ]);
       await store.execute("select", { ids: ["stale"] });
       await store.execute("set_tool", { tool: "text" });
-      const session = await store.execute("ui.pointer", { phase: "down", x: fixture.x, y: fixture.y, ctrl: fixture.ctrl }) as TextSession;
+      await store.execute("ui.pointer", { phase: "down", x: fixture.x, y: fixture.y, ctrl: fixture.ctrl });
+      const session = await store.execute("ui.pointer", { phase: "up", x: fixture.x, y: fixture.y, ctrl: fixture.ctrl }) as TextSession;
       expect(session.sessionId).toBeString();
       await store.execute("update_text", { sessionId: session.sessionId, text: "Typed once" });
       await store.execute("finish_text_edit", { sessionId: session.sessionId });
@@ -109,7 +110,8 @@ describe("source hit routing through shared document commands", () => {
     ]) {
       const store = storeFor([{ id: "arrow", type: "arrow", x: 0, y: 100, width: 300, height: 0, points: [[0, 0], [300, 0]] }], { bindingPreference: fixture.bindingPreference });
       await store.execute("set_tool", { tool: "text" });
-      const session = await store.execute("ui.pointer", { phase: "down", x: 300, y: 100, ctrl: fixture.ctrl }) as TextSession;
+      await store.execute("ui.pointer", { phase: "down", x: 300, y: 100, ctrl: fixture.ctrl });
+      const session = await store.execute("ui.pointer", { phase: "up", x: 300, y: 100, ctrl: fixture.ctrl }) as TextSession;
       await store.execute("update_text", { sessionId: session.sessionId, text: "Endpoint label" });
       await store.execute("finish_text_edit", { sessionId: session.sessionId });
       const arrow = store.document.elements.find(isArrowElement)!, text = store.document.elements.find(isTextElement)!;

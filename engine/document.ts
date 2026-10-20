@@ -5,9 +5,13 @@ import { NativeActionSession, actionManifest, contextMenuActions, performAction,
 import { loadImage } from "@napi-rs/canvas";
 import { EngineError, assertElementMetadata, editableDocumentPath, recoveryJournalPath, recoveryJournalSchema, commandManifest, commandSchemas, tools, elementFieldsSchema, fontFamilySchema, frameChildrenSchema, parseParams, type Method, type Params } from "./protocol";
 import { NativeLaser } from "./laser";
+import { NativeEraser, eraseElements } from "./eraser";
+import { NativeTextTool, textAutoResizeRequest } from "./text-tool";
+import { layoutFrameLabel } from "./frame-labels";
+import { renderTextFeedback } from "./text-feedback";
 import { DocumentHistory, SemanticDocumentHash } from "./history";
 import { layoutClipboardText, prepareClipboardPaste, type PreparedClipboardPaste } from "./clipboard";
-import { SceneHitTest, type TextToolTarget } from "./hit";
+import { SceneHitTest } from "./hit";
 import { isTextFormattingAction, parseTextFormattingAction, textFormattingState, textStyleActions, type TextFormattingAction } from "./text-format";
 import { nativeViewport, type SideUi } from "./viewport";
 import { renderChart, type Spreadsheet } from "./charts";
@@ -24,15 +28,15 @@ import tinycolor from "tinycolor2";
 import { exportDocument, importDocument, parseDocument, serializeDocument, type SceneDocument } from "./files";
 import { documentBackground, renderLayers, renderDocumentSvg, renderEditingLayer, renderEditingTextLayer } from "./render";
 import {
-  Scene, BoundElement, isFlowchartNodeElement, getFrameChildrenInsertionIndex, convertToExcalidrawElements, newElement, newElementWith, newTextElement, newEmbeddableElement, isUsingAdaptiveRadius, getTextBindingForArrowEndpoint, dragNewElement, duplicateElement, duplicateElements,
-  getCommonBounds, getElementAbsoluteCoords, getResizeOffsetXY, getDefaultAppState, alignElements, distributeElements, isInvisiblySmallElement,
+  Scene, BoundElement, isFlowchartNodeElement, getFrameChildrenInsertionIndex, convertToExcalidrawElements, newElement, newElementWith, newTextElement, newEmbeddableElement, isUsingAdaptiveRadius, dragNewElement, duplicateElement, duplicateElements,
+  getCommonBounds, getElementAbsoluteCoords, getResizeOffsetXY, getDefaultAppState, alignElements, distributeElements, isInvisiblySmallElement, isElementInViewport,
   syncInvalidIndices, syncMovedIndices, updateBoundElements,
   fixBindingsAfterDeletion, fixDuplicatedBindingsAfterDuplication,
   redrawTextBoundingBox, pointFrom,
   bindBindingElementToFixedPoint, isBindableElement, isArrowElement, isNonDeletedElement, isLinearElement, LinearElementEditor, transformElements, bindOrUnbindBindingElement, renderEnvironment, getTransformHandles, computeBucketFillPolygon, isRestylableFill, getElementLineSegments, convertToShape, cropElement, getUncroppedImageElement,
   getContainerElement, getBoundTextElement, getTextElementAngle, computeBoundTextPosition, getBoundTextMaxWidth, isBoundToContainer, getSelectedGroupIdForElement, getContainerCenter, isValidTextContainer, isFrameLikeElement, isPathALoop, isElbowArrow, isTextBindableContainer, canCreateLinkFromElements, getLinkIdAndTypeFromSelection, getFrameChildren, getElementsInNewFrame, getElementsInResizingFrame, replaceAllElementsInFrame, addElementsToFrame, isCursorInFrame, isElementInFrame, updateFrameMembershipOfSelectedElements, getStickyNoteMinSize, getTransformHandlesFromCoords, getOmitSidesForEditorInterface, getSceneVersion,
 } from "./upstream";
-import { DEFAULT_STICKY_NOTE_SIZE, DEFAULT_UI_OPTIONS, DEFAULT_IMAGE_OPTIONS, DEFAULT_TRANSFORM_HANDLE_SPACING, capitalizeString, DRAGGING_THRESHOLD, MINIMUM_ARROW_SIZE, LINE_CONFIRM_THRESHOLD, COLOR_PALETTE, DEFAULT_ELEMENT_BACKGROUND_COLOR_INDEX, applyDarkModeFilter, normalizeLink, getStrokeWidthByKey, getGridPoint, ROUNDNESS, type EditorInterface } from "@excalidraw/common";
+import { DEFAULT_STICKY_NOTE_SIZE, DEFAULT_UI_OPTIONS, DEFAULT_IMAGE_OPTIONS, DEFAULT_TRANSFORM_HANDLE_SPACING, capitalizeString, DRAGGING_THRESHOLD, MINIMUM_ARROW_SIZE, LINE_CONFIRM_THRESHOLD, COLOR_PALETTE, DEFAULT_ELEMENT_BACKGROUND_COLOR_INDEX, applyDarkModeFilter, normalizeLink, getStrokeWidthByKey, getGridPoint, sceneCoordsToViewportCoords, viewportCoordsToSceneCoords, ROUNDNESS, type EditorInterface } from "@excalidraw/common";
 import { AppFlowchart } from "@excalidraw/excalidraw/components/App.flowchart";
 import { AppSelectionTool } from "@excalidraw/excalidraw/components/App.selectionTool";
 import { AppModifiers } from "@excalidraw/excalidraw/components/App.modifiers";
@@ -51,7 +55,9 @@ export type EditorUi = {
   fullscreen: boolean; commandPaletteOpen: boolean; zenMode: boolean; viewMode: boolean; statsOpen: boolean; searchOpen: boolean; shortcutsOpen: boolean; hyperlinkOpen: boolean; shapeSwitchOpen: boolean;
   theme: "light" | "dark"; gridSize: number | null; style: Record<string, unknown>; lassoFromSelection?: boolean;
   snapLines?: SnapLine[]; lassoPath?: [number, number][]; marquee?: [number, number, number, number]; editingTextId?: string; textSessionId?: string; textSessionRevision?: number; textCaret?: number; textSelection?: [number, number];
+  textToolHover?: AppState["textToolHover"]; textSizing?: { id: string; x: number; y: number; width: number; height: number } | null;
   laserActive?: boolean; laserOutlines?: [number, number][][];
+  eraserActive: boolean; eraserOutlines: [number, number][][]; erasurePendingIds: string[];
   editingGroupId?: string | null; selectedGroupIds?: Record<string, boolean>; linearEditing?: boolean; selectedPointIndices?: readonly number[]; multiElementId?: string; flowchartActive?: boolean; flowchartPendingIds?: string[];
   elementLink?: { sourceId: string; sourceVersion: number; link: string | null; targetIds: string[]; title: string; description: string };
   chartDialog?: { id: string; rawText: string; data: Spreadsheet; chartTypes: { type: "bar" | "line" | "radar"; label: string }[]; colorSeed: number };
@@ -59,7 +65,7 @@ export type EditorUi = {
 type SavedState = { document: SceneDocument; ui: EditorUi; contentHash: string };
 type DraggedSelectionState = Pick<PointerDownState, "originalElements" | "hit" | "drag" | "withCmdOrCtrl">;
 type SelectionBox = { element: NonNullable<AppState["selectionElement"]>; pointer: Pick<PointerDownState, "boxSelection" | "withCmdOrCtrl"> & { hit: Pick<PointerDownState["hit"], "element"> } };
-type Gesture = { before: SavedState; x: number; y: number; ids: string[]; kind: "move" | "create" | "marquee" | "erase" | "resize" | "rotate" | "vertex" | "midpoint" | "lasso" | "bucket" | "crop"; owner?: string; draftId?: string; originals?: ExcalidrawElement[]; corner?: number; pointIndex?: number; moved?: boolean; handle?: Parameters<typeof transformElements>[1]; resizeOffset?: readonly [number, number]; pointerOrigin?: { x: number; y: number }; points?: [number, number][]; cycleTargetId?: string; selectionPointer?: DraggedSelectionState; selectionBox?: SelectionBox };
+type Gesture = { before: SavedState; x: number; y: number; ids: string[]; kind: "move" | "create" | "marquee" | "erase" | "resize" | "rotate" | "vertex" | "midpoint" | "lasso" | "bucket" | "crop" | "text"; owner?: string; draftId?: string; originals?: ExcalidrawElement[]; corner?: number; pointIndex?: number; moved?: boolean; handle?: Parameters<typeof transformElements>[1]; resizeOffset?: readonly [number, number]; pointerOrigin?: { x: number; y: number }; points?: [number, number][]; cycleTargetId?: string; selectionPointer?: DraggedSelectionState; selectionBox?: SelectionBox };
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 const clone = <T>(value: T): T => structuredClone(value);
 const contentMethods = new Set(["create_elements", "update_elements", "delete_elements", "cut", "paste", "chart_insert", "bucket_fill", "crop_image", "uncrop_image", "connect", "add_text", "add_points", "delete_points", "duplicate", "group", "ungroup", "align", "distribute", "reorder", "lock", "unlock", "set_style", "library_insert", "batch"]);
@@ -82,6 +88,9 @@ export class DocumentStore {
   private readonly history: DocumentHistory;
   private readonly semanticHash = new SemanticDocumentHash();
   private gesture: Gesture | null = null;
+  private textToolGesture: NativeTextTool | null = null;
+  private lastPointer: { x: number; y: number } | null = null;
+  private hoverPointer: Pick<PointerEvent, "clientX" | "clientY" | "pointerType"> | null = null;
   private clipboard: ExcalidrawElement[] = [];
   private readonly imageSizes = new Map<string, { width: number; height: number }>();
   private readonly libraryPreviews = new Map<string, { signature: string; preview: { svg: string; width: number; height: number } }>();
@@ -109,6 +118,7 @@ export class DocumentStore {
     finalize: () => this.finishGesture(),
   });
   private readonly laser = new NativeLaser();
+  private eraser: NativeEraser | null = null;
   private flowchartSession: { before: SavedState; scene: Scene; owner: string } | null = null;
   private readonly flowchart = new AppFlowchart(this.flowchartHost());
   private recoveryHash: string | null = null;
@@ -122,6 +132,7 @@ export class DocumentStore {
       width: 1280, height: 800, tool: "selection", toolLocked: this.document.appState.activeTool?.locked ?? false, selectedIds: [], zoom: this.document.appState.zoom?.value ?? 1, scrollX: this.document.appState.scrollX ?? 0, scrollY: this.document.appState.scrollY ?? 0, assetCatalogRevision: "", libraryRevision: "", localeRevision: "",
       fullscreen: false, commandPaletteOpen: false, zenMode: !!this.document.appState.zenModeEnabled, viewMode: !!this.document.appState.viewModeEnabled, statsOpen: false, searchOpen: false, shortcutsOpen: false, hyperlinkOpen: false, shapeSwitchOpen: false,
       theme: this.document.appState.theme === "dark" ? "dark" : "light", gridSize: this.document.appState.gridModeEnabled ? this.document.appState.gridSize ?? 20 : null,
+      eraserActive: false, eraserOutlines: [], erasurePendingIds: [],
       style: { strokeColor: "#1e1e1e", backgroundColor: "transparent", fillStyle: "hachure", strokeWidth: 2, strokeStyle: "solid", roughness: 1, opacity: 100, fontSize: 20, fontFamily: 5, textAlign: "left" },
     };
     this.history = new DocumentHistory(this.document);
@@ -201,6 +212,7 @@ export class DocumentStore {
   async releaseClient(clientId: string): Promise<boolean> {
     if (this.flowchartSession?.owner === clientId) { this.clearFlowchart(); this.revision++; return true; }
     if (this.gesture?.owner === clientId) {
+      if (this.gesture.kind === "erase") this.commitErasure();
       if (this.ui.multiElementId) await this.execute("finalize", {}, { clientId }); else this.finishGesture();
       this.revision++; this.refreshDirty(); await this.persistRecovery();
       return true;
@@ -217,26 +229,26 @@ export class DocumentStore {
   setAssetCatalogRevision(revision: string) {
     if (this.ui.assetCatalogRevision === revision) return false;
     this.ui.assetCatalogRevision = revision; this.revision++;
-    if (this.rendered) this.rendered.revision = this.revision;
+    if (this.rendered?.revision === this.revision - 1) this.rendered.revision = this.revision;
     return true;
   }
   setLibraryRevision(revision: string) {
     if (this.ui.libraryRevision === revision) return false;
     this.ui.libraryRevision = revision; this.revision++;
-    if (this.rendered) this.rendered.revision = this.revision;
+    if (this.rendered?.revision === this.revision - 1) this.rendered.revision = this.revision;
     return true;
   }
   setLocaleRevision(revision: string) {
     if (this.ui.localeRevision === revision) return false;
     this.ui.localeRevision = revision; this.revision++;
-    if (this.rendered) this.rendered.revision = this.revision;
+    this.rendered = null;
     return true;
   }
   preferencesFailed(error: unknown) {
     const message = `Drawing preferences could not be saved or loaded: ${error instanceof Error ? error.message : String(error)}`;
     if (this.preferencesError === message) return false;
     this.preferencesError = message; this.revision++;
-    if (this.rendered) this.rendered.revision = this.revision;
+    if (this.rendered?.revision === this.revision - 1) this.rendered.revision = this.revision;
     return true;
   }
   private applyPreferences(saved: Awaited<ReturnType<PreferencesStore["get"]>>) {
@@ -251,7 +263,7 @@ export class DocumentStore {
     const changed = before !== JSON.stringify([this.ui.theme, this.ui.style, appPreferences(this.document.appState)]) || clearedError;
     if (changed) {
       this.revision++;
-      if (theme === this.ui.theme && this.rendered) this.rendered.revision = this.revision;
+      if (theme === this.ui.theme && this.rendered?.revision === this.revision - 1) this.rendered.revision = this.revision;
     }
     return changed;
   }
@@ -315,7 +327,7 @@ export class DocumentStore {
     const selected = this.document.elements.find(el => this.ui.selectedIds.length === 1 && el.id === this.ui.selectedIds[0]);
     const selectedLinearElement = selected && isLinearElement(selected) && isNonDeletedElement(selected) ? state.selectedLinearElement?.elementId === selected.id ? state.selectedLinearElement : new LinearElementEditor(selected, new Map(this.document.elements.map(el => [el.id, el]))) : null;
     const editingText = this.document.elements.find(el => el.id === this.textSession?.elementId);
-    return { ...state, width: this.ui.width, height: this.ui.height, offsetLeft: 0, offsetTop: 0, scrollX: this.ui.scrollX, scrollY: this.ui.scrollY, theme: this.ui.theme, activeTool: { ...state.activeTool, type: this.ui.tool, locked: this.ui.toolLocked, fromSelection: this.ui.tool === "lasso" && !!this.ui.lassoFromSelection }, zoom: { value: this.ui.zoom }, ...groupState, selectedLinearElement, editingTextElement: editingText?.type === "text" && isNonDeletedElement(editingText) ? editingText : null, gridSize: this.ui.gridSize ?? state.gridSize ?? 20, gridModeEnabled: this.ui.gridSize !== null,
+    return { ...state, width: this.ui.width, height: this.ui.height, offsetLeft: 0, offsetTop: 0, scrollX: this.ui.scrollX, scrollY: this.ui.scrollY, theme: this.ui.theme, activeTool: { ...state.activeTool, type: this.ui.tool, locked: this.ui.toolLocked, fromSelection: this.ui.tool === "lasso" && !!this.ui.lassoFromSelection }, zoom: { value: this.ui.zoom }, ...groupState, selectedLinearElement, editingTextElement: editingText?.type === "text" && isNonDeletedElement(editingText) ? editingText : this.textToolGesture?.state.editingTextElement ?? null, gridSize: this.ui.gridSize ?? state.gridSize ?? 20, gridModeEnabled: this.ui.gridSize !== null,
       currentItemStrokeColor: style.strokeColor ?? state.currentItemStrokeColor, currentItemBackgroundColor: style.backgroundColor ?? state.currentItemBackgroundColor,
       currentItemFillStyle: style.fillStyle ?? state.currentItemFillStyle, currentItemStrokeWidthKey: style.strokeWidth !== undefined ? style.strokeWidth <= 1 ? "thin" : style.strokeWidth <= 2 ? "medium" : "bold" : state.currentItemStrokeWidthKey,
       currentItemRoughness: style.roughness ?? state.currentItemRoughness, currentItemOpacity: style.opacity ?? state.currentItemOpacity,
@@ -616,30 +628,12 @@ export class DocumentStore {
     return { formFactor: "desktop", desktopUIMode: "full", userAgent: { isMobileDevice: false, platform: "unknown" }, isTouchScreen: false, canFitSidebar: true, isLandscape: this.ui.width >= this.ui.height };
   }
   private hitTest() {
-    return new SceneHitTest(this.document.elements, this.appState(), { editorInterface: this.editorInterface() });
+    const state = this.appState();
+    return new SceneHitTest(this.document.elements, state, { editorInterface: this.editorInterface(), frameNameBounds: element => layoutFrameLabel(element, state)?.bounds ?? null });
   }
   private textAt(x: number, y: number) {
     const query = this.hitTest();
     return query.getTextElementAtPosition(x, y) ?? query.getTextBindableContainerAtPosition(x, y);
-  }
-  private createEndpointText(endpoint: Extract<TextToolTarget, { type: "endpoint" }>["endpoint"]) {
-    const state = this.appState(), scene = this.scene();
-    const strokeWidth = getStrokeWidthByKey("text", state.currentItemStrokeWidthKey);
-    const binding = getTextBindingForArrowEndpoint(endpoint.arrow, endpoint.startOrEnd, scene.getNonDeletedElementsMap(), strokeWidth);
-    if (!binding) return null;
-    const frame = this.hitTest().getTopLayerFrameAtSceneCoords({ x: binding.anchor[0], y: binding.anchor[1] });
-    const text = newTextElement({
-      x: binding.anchor[0], y: binding.anchor[1], text: "", textAlign: binding.textAlign, verticalAlign: binding.verticalAlign,
-      strokeColor: state.currentItemStrokeColor, backgroundColor: state.currentItemBackgroundColor,
-      fillStyle: state.currentItemFillStyle, strokeWidth, strokeStyle: state.currentItemStrokeStyle,
-      roughness: state.currentItemRoughness, opacity: state.currentItemOpacity,
-      fontSize: state.currentItemFontSize, fontFamily: state.currentItemFontFamily, frameId: frame?.id ?? null,
-      renderEnvironment: renderEnvironment(),
-    });
-    scene.insertElementsAtIndex([text], scene.getElementsIncludingDeleted().length);
-    bindBindingElementToFixedPoint(endpoint.arrow, text, endpoint.startOrEnd, binding.fixedPoint, scene);
-    this.install(scene);
-    return text.id;
   }
   private cycleTarget(p: Params<"ui.pointer">) {
     if (!p.alt) return null;
@@ -676,7 +670,7 @@ export class DocumentStore {
       },
       finishImageCropping: () => { state = { ...state, croppingElementId: null }; },
       getElementHitThreshold: (element: ExcalidrawElement) => this.hitTest().getElementHitThreshold(element),
-      frameNameBoundsCache: new Map(),
+      frameNameBoundsCache: { get: (element: ExcalidrawElement) => layoutFrameLabel(element, state)?.bounds ?? null },
       // Native cursor appearance follows the active tool and hover state.
       cursor: { set: () => {} },
     };
@@ -876,28 +870,52 @@ export class DocumentStore {
   }
   async snapshot(sinceRevision?: number, cloneDocument = true) {
     if (sinceRevision === this.revision) return { revision: this.revision, unchanged: true };
+    const state = this.appState();
     if (!this.rendered || this.rendered.revision !== this.revision) {
       const pending = this.flowchart.pendingNodes ?? [];
-      this.rendered = { revision: this.revision, layers: await renderLayers(pending.length ? [...this.document.elements, ...pending] : this.document.elements, { ...this.document.appState, theme: this.ui.theme }, this.document.files) };
+      this.rendered = { revision: this.revision, layers: await renderLayers(pending.length ? [...this.document.elements, ...pending] : this.document.elements, state, this.document.files, { elementsPendingErasure: new Set(this.ui.erasurePendingIds) }) };
     }
     const selectedIds = new Set(this.ui.selectedIds);
     const selected = this.document.elements.filter(el => !el.isDeleted && selectedIds.has(el.id));
     const elementsMap = selected.length ? new Map(this.document.elements.map(element => [element.id, element])) : new Map();
     const selectionOutlines = selected.map(element => ({ id: element.id, coords: getElementAbsoluteCoords(element, elementsMap, true), angle: element.angle, padding: element.type === "image" || element.id === this.document.appState.croppingElementId ? 0 : DEFAULT_TRANSFORM_HANDLE_SPACING * 2 }));
     const editingText = this.textSession ? this.document.elements.find(el => el.id === this.textSession!.elementId) : undefined;
-    const state = this.appState();
     const editingTextGeometry = editingText?.type === "text" ? this.textGeometry(editingText) : null;
-    const editingLayer = editingText ? await renderEditingLayer(this.document.elements, { ...this.document.appState, theme: this.ui.theme }, this.document.files, editingText.id) : null;
-    const editingTextLayer = editingText && editingTextGeometry?.angle ? await renderEditingTextLayer(this.document.elements, { ...this.document.appState, theme: this.ui.theme }, this.document.files, editingText.id) : null;
-    return { enginePid: process.pid, revision: this.revision, document: cloneDocument ? clone(this.document) : this.document, ui: { ...clone(this.ui), selectionOutlines, editingGroupId: state.editingGroupId, selectedGroupIds: state.selectedGroupIds, editingTextGeometry, editingLayer, editingTextLayer, hints: nativeHints(state, this.scene(), this.modifiers, this.selectionTool(), this.gesture?.handle), editingTextColor: editingText ? tinycolor(applyDarkModeFilter(editingText.strokeColor, this.ui.theme === "dark")).toHex8String() : undefined, selectionBounds: selected.length ? getCommonBounds(selected) : null, selectionAngle: selected.length === 1 ? selected[0]!.angle : 0, croppingElementId: this.document.appState.croppingElementId ?? null, handles: this.selectionHandles(), linearPoints: this.linearPoints(), linearMidpoints: this.linearMidpoints(), background: documentBackground({ ...this.document.appState, theme: this.ui.theme }) }, layers: this.rendered.layers, filePath: this.filePath, dirty: this.dirty, persistenceError: this.preferencesError ?? this.persistenceError, recovery: this.recovery, canUndo: this.history.canUndo, canRedo: this.history.canRedo };
+    const editingLayer = editingText ? await renderEditingLayer(this.document.elements, state, this.document.files, editingText.id) : null;
+    const editingTextLayer = editingText && editingTextGeometry?.angle ? await renderEditingTextLayer(this.document.elements, state, this.document.files, editingText.id) : null;
+    const textFeedbackLayer = renderTextFeedback(this.document.elements, state, this.editorInterface(), this.lastPointer);
+    return { enginePid: process.pid, revision: this.revision, document: cloneDocument ? clone(this.document) : this.document, ui: { ...clone(this.ui), selectionOutlines, editingGroupId: state.editingGroupId, selectedGroupIds: state.selectedGroupIds, editingTextGeometry, editingLayer, editingTextLayer, textFeedbackLayer, hints: nativeHints(state, this.scene(), this.modifiers, this.selectionTool(), this.gesture?.handle), editingTextColor: editingText ? tinycolor(applyDarkModeFilter(editingText.strokeColor, this.ui.theme === "dark")).toHex8String() : undefined, selectionBounds: selected.length ? getCommonBounds(selected) : null, selectionAngle: selected.length === 1 ? selected[0]!.angle : 0, croppingElementId: this.document.appState.croppingElementId ?? null, handles: this.selectionHandles(), linearPoints: this.linearPoints(), linearMidpoints: this.linearMidpoints(), background: documentBackground({ ...this.document.appState, theme: this.ui.theme }) }, layers: this.rendered.layers, filePath: this.filePath, dirty: this.dirty, persistenceError: this.preferencesError ?? this.persistenceError, recovery: this.recovery, canUndo: this.history.canUndo, canRedo: this.history.canRedo };
   }
   async execute(methodName: string, input: unknown = {}, context?: { clientId: string }): Promise<unknown> {
     const tracksPreferences = this.preferencesStore && (methodName === "set_style" || methodName === "run_action" || methodName === "batch" || methodName === "set_viewport" && !!input && typeof input === "object" && "theme" in input);
     const before = tracksPreferences ? appPreferences(this.appState()) : null;
+    const previousRevision = this.revision;
     const result = await this.executeCommand(methodName, input, context);
-    if (!before) return result;
-    await this.persistPreferences(before);
-    return result && typeof result === "object" ? { ...result, ...("revision" in result ? { revision: this.revision } : {}), ...(this.preferencesError ? { persistenceError: this.preferencesError } : {}) } : result;
+    const refreshHover = this.ui.tool === "text"
+      ? methodName !== "ui.pointer" && (this.revision !== previousRevision || methodName === "ui.key")
+      : !!this.ui.textToolHover;
+    if (refreshHover && this.refreshTextHover() && this.revision === previousRevision) this.revision++;
+    if (before) await this.persistPreferences(before);
+    if (!result || typeof result !== "object") return result;
+    if (!before && (!("revision" in result) || result.revision === this.revision)) return result;
+    return { ...result, ...("revision" in result ? { revision: this.revision } : {}), ...(this.preferencesError ? { persistenceError: this.preferencesError } : {}) };
+  }
+  private refreshTextHover() {
+    // A pending source text press owns its affordance even after it reverts the tool.
+    if (this.textToolGesture) return false;
+    let hover: AppState["textToolHover"] = null;
+    if (this.ui.tool === "text" && !this.ui.viewMode && !this.gesture && !this.textSession && this.hoverPointer) {
+      const state = this.appState(), point = viewportCoordsToSceneCoords(this.hoverPointer, state);
+      this.lastPointer = point;
+      const controller = new NativeTextTool(this.document.elements, state, point, this.editorInterface());
+      const held = this.modifiers.get();
+      controller.refresh(this.hoverPointer, { ctrlKey: held.ctrlOrCmd, metaKey: held.ctrlOrCmd });
+      hover = controller.state.textToolHover;
+    }
+    if (JSON.stringify(this.ui.textToolHover ?? null) === JSON.stringify(hover)) return false;
+    this.ui.textToolHover = hover;
+    this.document.appState = { ...this.document.appState, textToolHover: hover };
+    return true;
   }
   private async executeCommand(methodName: string, input: unknown = {}, context?: { clientId: string }): Promise<unknown> {
     if (!validMethods.has(methodName)) throw new EngineError("METHOD_NOT_FOUND", `Unknown command: ${methodName}`);
@@ -916,6 +934,7 @@ export class DocumentStore {
       const competing = owner !== this.gesture.owner;
       if (competing && (method === "cancel_gesture" || pointer && (pointer.phase !== "down" || this.ui.multiElementId))) throw new EngineError("BUSY", "This gesture belongs to another connected client.");
       if (pointer?.phase === "down" && !this.ui.multiElementId || competing && method === "ui.key") {
+        if (pointer?.phase === "down" && this.gesture.kind === "erase") this.commitErasure();
         if (this.ui.multiElementId) await this.execute("finalize", {}, context); else this.finishGesture();
         this.revision++; this.refreshDirty();
       }
@@ -931,6 +950,16 @@ export class DocumentStore {
     const preserveInteraction = ["ping", "commands", "get_actions", "get_context_menu", "select_link_target", "set_link_url", "confirm_element_link", "cancel_element_link", "get_tools", "get_locales", "set_language", "inspect_file", "follow_link", "get_color_palette", "sample_color", "get_stats", "search", "set_interface", "subscribe", "get_state", "get_scene", "get_selection", "library_get", "library_add", "library_remove", "library_import", "asset_search", "asset_list", "asset_cancel", "export_file", "library_export", "chart_preview", "chart_close", "ui.key", "ui.pointer", "ui.animate", "set_viewport", "ui.scroll", "begin_text_edit", "update_text", "finish_text_edit", "cancel_gesture", "finalize", "discard_changes"].includes(method);
     if (this.textSession && !preserveInteraction && method !== "set_tool") throw new EngineError("BUSY", `Text element ${this.textSession.elementId} is being edited. Finish or cancel that text session before editing the document.`);
     if (this.textSession && this.textSession.owner !== owner && ["ui.key", "ui.pointer", "update_text", "finish_text_edit", "set_tool", "finalize"].includes(method) && !(method === "finish_text_edit" && parseParams("finish_text_edit", input).takeover)) throw new EngineError("BUSY", "This text edit belongs to another connected client. Finish it with takeover:true before starting another edit.");
+    if (method === "ui.pointer" && !this.ui.viewMode) {
+      const pointer = parseParams("ui.pointer", input);
+      if (pointer.phase === "down" && (!pointer.button || pointer.button === 0)) {
+        const target = textAutoResizeRequest(this.scene(), this.appState(), pointer, this.editorInterface());
+        if (target) {
+          const result = this.textSession ? await this.formatText([{ name: "autoResize", data: undefined }]) : await this.execute("run_action", { name: "autoResize", data: target }, context);
+          return { ...(result && typeof result === "object" ? result : {}), textAutoResize: true, handled: true };
+        }
+      }
+    }
     if (this.flowchartSession && (!preserveInteraction || method === "begin_text_edit" || method === "ui.pointer" && parseParams("ui.pointer", input).phase === "down")) this.flowchartKey({ key: "Control", phase: "up" }, this.flowchartSession.owner);
     if (!preserveInteraction && !(method === "run_action" && parseParams("run_action", input).name === "finalize" && this.ui.multiElementId)) {
       if (this.ui.multiElementId) await this.execute("run_action", { name: "finalize" }, context);
@@ -1117,15 +1146,18 @@ export class DocumentStore {
       }
       case "ui.animate": {
         const frame = this.laser.frame(this.ui.zoom);
-        if (frame.active || this.ui.laserActive || this.ui.laserOutlines?.length) {
+        const eraserFrame = this.eraser?.frame(this.ui.zoom);
+        if (frame.active || this.ui.laserActive || this.ui.laserOutlines?.length || eraserFrame?.active || this.ui.eraserActive) {
           this.ui.laserActive = frame.active; this.ui.laserOutlines = frame.outlines; this.revision++;
-          if (this.rendered) this.rendered.revision = this.revision;
+          this.ui.eraserActive = eraserFrame?.active ?? false; this.ui.eraserOutlines = eraserFrame?.outlines ?? [];
+          if (this.rendered?.revision === this.revision - 1) this.rendered.revision = this.revision;
         }
-        return { active: frame.active, revision: this.revision };
+        return { active: frame.active || !!eraserFrame?.active, revision: this.revision };
       }
       case "finalize": if (!this.ui.multiElementId) this.finishGesture(); this.commitText(); return this.execute("run_action", { name: "finalize" }, context);
       case "ui.key": {
         const p = parseParams("ui.key", input);
+        this.modifiers.sync({ altKey: !!p.alt, shiftKey: !!p.shift, ctrlKey: !!p.ctrl, metaKey: !!p.ctrl });
         if (!this.textSession && !this.ui.elementLink && !this.ui.viewMode && this.flowchartKey(p, owner)) return { handled: true, revision: this.revision };
         if (p.phase === "up") return { handled: false, revision: this.revision };
         if (this.ui.elementLink) {
@@ -1238,7 +1270,7 @@ export class DocumentStore {
         const preferences = this.preferencesStore ? appPreferences(this.appState()) : {};
         this.document = { ...fresh.document, appState: { ...fresh.document.appState, ...preferences } }; this.ui = { ...fresh.ui, width, height, assetCatalogRevision, libraryRevision, localeRevision, ...(this.preferencesStore ? { theme, style } : {}) };
         this.diskHash = body === null ? null : hash(body); this.savedHash = fresh.savedHash;
-        this.history.reset(this.document); this.gesture = null; this.textSession = null; this.laser.clear(); this.clearFlowchart(); this.selectionKey = null;
+        this.history.reset(this.document); this.gesture = null; this.textToolGesture = null; this.textSession = null; this.laser.clear(); this.clearEraser(); this.clearFlowchart(); this.selectionKey = null;
         this.recovery = null; this.recoveryHash = null; this.checkpointNeeded = false; this.persistenceError = null; this.dirty = false; this.rendered = null; this.revision++;
         return { discarded: true, filePath: this.filePath, revision: this.revision };
       }
@@ -1314,10 +1346,11 @@ export class DocumentStore {
     const activeGesture = pointer && pointer.phase !== "down" ? this.gesture : null;
     const movingGesture = pointer?.phase === "move" ? this.gesture : null;
     const before = movingGesture?.before ?? this.capture();
-    const beforeTheme = this.ui.theme, beforeEditingText = this.ui.editingTextId;
+    const beforeTheme = this.ui.theme, beforeZoom = this.ui.zoom, beforeEditingText = this.ui.editingTextId;
     const beforeVersion = pointerRequest ? getSceneVersion(this.document.elements) : null;
     const beforeHash = pointerRequest ? null : before.contentHash;
     const beforeUi = JSON.stringify(this.ui);
+    const beforeErasure = this.ui.erasurePendingIds.join("\0");
     const beforeClipboard = this.clipboard, beforeTextClipboard = this.textClipboard;
     try {
       let result: unknown;
@@ -1363,7 +1396,7 @@ export class DocumentStore {
       if (changed && (contentMethods.has(method) || method === "ui.key" && !this.textSession && !["z", "y", "escape", "enter"].includes(parseParams("ui.key", input).key.toLowerCase()))) this.remember();
       if (changed || JSON.stringify(this.ui) !== beforeUi) {
         this.revision++;
-        if (!changed && beforeTheme === this.ui.theme && beforeEditingText === this.ui.editingTextId && this.rendered) this.rendered.revision = this.revision;
+        if (!changed && beforeTheme === this.ui.theme && beforeZoom === this.ui.zoom && beforeEditingText === this.ui.editingTextId && beforeErasure === this.ui.erasurePendingIds.join("\0") && this.rendered?.revision === this.revision - 1) this.rendered.revision = this.revision;
       }
       if (pointerRequest && (this.gesture || this.textSession)) this.dirty ||= changed;
       else this.refreshDirty();
@@ -1467,7 +1500,7 @@ export class DocumentStore {
         this.document.appState = { ...this.document.appState, zenModeEnabled: this.ui.zenMode, viewModeEnabled: this.ui.viewMode, stats: { ...state.stats, open: this.ui.statsOpen }, openSidebar: this.ui.searchOpen ? { name: "default", tab: "search" } : null, openDialog: this.ui.shortcutsOpen ? { name: "help" } : state.openDialog?.name === "elementLinkSelector" ? state.openDialog : null, showHyperlinkPopup: this.ui.hyperlinkOpen ? "editor" : false };
         return { interface: clone(this.ui) };
       }
-      case "set_tool": { const p = parseParams(method, input); this.commitText(); this.ui.tool = p.tool; this.ui.lassoFromSelection = false; if (p.locked !== undefined) this.ui.toolLocked = p.locked; this.ui.selectedIds = []; return { tool: this.ui.tool, locked: this.ui.toolLocked }; }
+      case "set_tool": { const p = parseParams(method, input); this.commitText(); this.ui.textToolHover = null; this.ui.textSizing = null; this.document.appState = { ...this.document.appState, textToolHover: null }; this.ui.tool = p.tool; this.ui.lassoFromSelection = false; if (p.locked !== undefined) this.ui.toolLocked = p.locked; this.ui.selectedIds = []; return { tool: this.ui.tool, locked: this.ui.toolLocked }; }
       case "set_tool_lock": this.ui.toolLocked = parseParams(method, input).locked; return { locked: this.ui.toolLocked };
       case "add_points": {
         const p = parseParams(method, input), scene = this.scene(), el = scene.getNonDeletedElementsMap().get(p.id);
@@ -1588,6 +1621,7 @@ export class DocumentStore {
     const owner = this.textSession?.owner ?? this.gesture?.owner ?? "local";
     const hadInteraction = !!this.gesture || !!this.textSession;
     this.commitText();
+    if (this.gesture?.kind === "erase") this.commitErasure();
     if (this.ui.multiElementId) await this.execute("finalize", {}, { clientId: owner });
     else this.finishGesture();
     // App.terminateActiveInteraction discards uncommitted flowchart previews.
@@ -1613,6 +1647,10 @@ export class DocumentStore {
   }
   private finishGesture(editDuplicatedText = false) {
     if (!this.gesture) return;
+    if (this.gesture.kind === "text") { this.cancelGesture(); return; }
+    // A tool switch or competing semantic command abandons the staged preview.
+    // Genuine release and missing-release cleanup commit explicitly first.
+    if (this.gesture.kind === "erase" && this.eraser) { this.cancelGesture(); this.revision++; return; }
     const completeDuplicate = this.completeDraggedSelection(this.gesture, editDuplicatedText);
     if (this.gesture.kind === "create" && this.gesture.draftId && this.ui.tool === "autoshape") {
       const draftId = this.gesture.draftId, gesture = this.gesture, scene = this.scene();
@@ -1629,10 +1667,31 @@ export class DocumentStore {
   private cancelGesture() {
     if (!this.gesture) return false;
     const before = this.gesture.before;
+    this.textToolGesture?.cancel(); this.textToolGesture = null;
+    this.clearEraser();
     this.gesture = null; this.restoreHistory(before);
+    this.ui.textSizing = null; this.ui.textToolHover = null;
     SnapCache.destroy(); this.snappingReady = false;
     delete this.ui.snapLines; delete this.ui.marquee; delete this.ui.lassoPath;
     return true;
+  }
+  private eraserContext() {
+    const scene = this.scene(), state = this.appState(), map = scene.getNonDeletedElementsMap();
+    const visibleElements = scene.getNonDeletedElements().filter(element => isElementInViewport(element, state.width, state.height, state, map));
+    return { scene, state, visibleElements };
+  }
+  private clearEraser() {
+    this.eraser?.cancel(); this.eraser = null;
+    this.ui.eraserActive = false; this.ui.eraserOutlines = []; this.ui.erasurePendingIds = [];
+  }
+  private commitErasure(clickHitIds: readonly string[] = []) {
+    if (!this.eraser) return;
+    const ids = new Set([...this.eraser.pendingIds, ...clickHitIds]);
+    const scene = new Scene(clone(this.document.elements), { skipValidation: true });
+    const deleted = new Set(eraseElements(scene, ids));
+    assertElementMetadata(scene.getElementsIncludingDeleted());
+    this.install(scene); this.clearEraser();
+    this.ui.selectedIds = this.ui.selectedIds.filter(id => !deleted.has(id));
   }
   private updateFrames(gesture: Gesture, x: number, y: number) {
     const scene = this.scene(), map = scene.getNonDeletedElementsMap();
@@ -1654,6 +1713,37 @@ export class DocumentStore {
     this.document.elements = elements;
     syncInvalidIndices(elements);
   }
+  private textPointer(p: Params<"ui.pointer">, before: SavedState, owner: string) {
+    if (p.phase === "down") {
+      this.textToolGesture = new NativeTextTool(this.document.elements, this.appState(), p, this.editorInterface());
+      this.gesture = { before, x: p.x, y: p.y, ids: [], kind: "text", owner };
+    }
+    const controller = this.textToolGesture;
+    if (!controller) return {};
+    try {
+      controller.syncView(this.appState());
+      if (p.phase === "down") controller.down(p);
+      else if (p.phase === "move") controller.move(p);
+      else controller.up(p);
+      assertElementMetadata(controller.scene.getElementsIncludingDeleted());
+      this.install(controller.scene); this.document.appState = { ...this.document.appState, ...controller.state };
+      this.ui.tool = controller.state.activeTool.type; this.ui.toolLocked = controller.state.activeTool.locked;
+      this.ui.textToolHover = controller.state.textToolHover; this.ui.snapLines = [...controller.state.snapLines];
+      const draft = controller.state.newElement;
+      this.ui.textSizing = draft?.type === "text" ? { id: draft.id, x: draft.x, y: draft.y, width: draft.width, height: draft.height } : null;
+      if (controller.edit) {
+        const { elementId, options } = controller.edit;
+        this.gesture = null; this.textToolGesture = null; this.ui.textSizing = null;
+        this.document.appState = { ...this.document.appState, newElement: null };
+        this.startTextSession(elementId, before, owner);
+        if (p.clickCount === 2) this.ui.textSelection = [0, this.ui.textCaret!];
+        const selection = p.clickCount === 2 ? { kind: "all" as const } : options.initialSelection ? { kind: "range" as const, ...options.initialSelection } : options.initialCaretSceneCoords ? { kind: "point" as const, ...options.initialCaretSceneCoords } : { kind: "all" as const };
+        return this.textSessionResult(selection, this.revision + 1);
+      }
+      if (p.phase === "up") { this.cancelGesture(); return {}; }
+      return { textGesture: true };
+    } catch (error) { if (p.phase === "down") this.cancelGesture(); throw error; }
+  }
   private textGeometry(text: ExcalidrawTextElement) {
     const map = new Map(this.document.elements.map(el => [el.id, el])), container = getContainerElement(text, map);
     const { x, y } = container && isBoundToContainer(text) ? computeBoundTextPosition(container, text, map) : text;
@@ -1672,7 +1762,8 @@ export class DocumentStore {
     this.textSession = { id: randomUUID(), elementId: id, before, owner, beforeHash: before.contentHash };
     this.ui.editingTextId = id; this.ui.textSessionId = this.textSession.id; this.ui.textSessionRevision = this.revision + 1; this.ui.textCaret = this.textContent(id).length;
     const text = this.require(id);
-    this.ui.selectedIds = [text.type === "text" && text.containerId ? text.containerId : id]; this.ui.tool = "selection";
+    this.ui.selectedIds = [text.type === "text" && text.containerId ? text.containerId : id];
+    if (this.ui.tool !== "text" || !this.ui.toolLocked) this.ui.tool = this.appState().preferredSelectionTool.type;
   }
   private textSessionResult(initialSelection?: { kind: "all" } | { kind: "point"; x: number; y: number } | { kind: "range"; start: number; end: number }, revision = this.revision) {
     const session = this.textSession;
@@ -1689,7 +1780,7 @@ export class DocumentStore {
       for (const action of actions) {
         const text = this.require(session.elementId);
         if (text.type !== "text") throw new EngineError("INVALID_INTERACTION", "The active text changed type.");
-        const result = await performAction(action.name, action.data, { elements: this.document.elements, appState: textFormattingState(this.appState(), text), files: this.document.files }, this.actionSession);
+        const result = await performAction(action.name, action.name === "autoResize" ? text : action.data, { elements: this.document.elements, appState: textFormattingState(this.appState(), text), files: this.document.files }, this.actionSession);
         if (!result.applied) continue;
         applied = true;
         this.document = { ...this.document, elements: result.elements, appState: result.appState, files: result.files };
@@ -1838,8 +1929,14 @@ export class DocumentStore {
     return {};
   }
   private pointer(p: Params<"ui.pointer">, beforeState?: SavedState, owner = "local") {
+    this.lastPointer = { x: p.x, y: p.y };
+    const state = this.appState();
+    if (p.phase === "move") {
+      const point = sceneCoordsToViewportCoords({ sceneX: p.x, sceneY: p.y }, state);
+      this.hoverPointer = { clientX: point.x, clientY: point.y, pointerType: "mouse" };
+    }
     this.modifiers.sync({ altKey: !!p.alt, shiftKey: !!p.shift, ctrlKey: !!p.ctrl, metaKey: !!p.ctrl });
-    const bindingEnabled = this.appState().bindingPreference === "enabled";
+    const bindingEnabled = state.bindingPreference === "enabled";
     this.document.appState = { ...this.document.appState, isBindingEnabled: p.ctrl ? !bindingEnabled : bindingEnabled };
     if (this.ui.elementLink) {
       if (p.phase === "down") {
@@ -1857,13 +1954,48 @@ export class DocumentStore {
     }
     if (this.document.appState.viewModeEnabled) return {};
     if (p.button && p.button !== 0) return {};
+    if (this.ui.tool === "eraser") {
+      if (p.phase === "down") {
+        this.commitText();
+        this.gesture = { before: beforeState ?? this.capture(), x: p.x, y: p.y, ids: [], kind: "erase", owner };
+        this.eraser = new NativeEraser(this.eraserContext()); this.eraser.start(p.x, p.y);
+      } else if (this.gesture?.kind === "erase" && this.eraser) {
+        this.eraser.sync(this.eraserContext());
+        if (p.phase === "move") this.ui.erasurePendingIds = [...this.eraser.move(p.x, p.y, !!p.alt)];
+        else {
+          const click = p.x === this.gesture.x && p.y === this.gesture.y;
+          this.commitErasure(click ? this.hitTest().getElementsAtPosition(p.x, p.y).map(element => element.id) : []);
+          this.finishGesture(); return {};
+        }
+      }
+      const frame = this.eraser?.frame();
+      this.ui.eraserActive = frame?.active ?? false; this.ui.eraserOutlines = frame?.outlines ?? [];
+      return {};
+    }
+    if (this.textToolGesture && p.phase !== "down") return this.textPointer(p, this.gesture!.before, owner);
+    if (!this.gesture && p.phase === "move" && this.ui.tool === "text") {
+      const hover = new NativeTextTool(this.document.elements, this.appState(), p, this.editorInterface());
+      hover.hover(p); this.ui.textToolHover = hover.state.textToolHover;
+      this.document.appState = { ...this.document.appState, textToolHover: hover.state.textToolHover };
+      return {};
+    }
     const snap = (v: number) => this.ui.gridSize && !p.ctrl ? Math.round(v / this.ui.gridSize) * this.ui.gridSize : v;
     const selecting = this.ui.tool === "selection" || this.ui.tool === "lasso";
     const x = selecting ? p.x : snap(p.x), y = selecting ? p.y : snap(p.y);
     if (this.ui.multiElementId) return this.multiPointer(p, x, y);
     if (p.phase === "down") {
+      const submittingText = this.ui.tool === "text" && !!this.textSession;
       this.commitText(); SnapCache.destroy(); this.snappingReady = false;
+      if (submittingText) return {};
       const before = beforeState ?? this.capture();
+      if (p.clickCount === 2) {
+        const state = this.appState();
+        const frame = this.document.elements.findLast(element => {
+          const bounds = layoutFrameLabel(element, state)?.bounds;
+          return bounds && bounds.width > 0 && bounds.height > 0 && p.x >= bounds.x && p.x <= bounds.x + bounds.width && p.y >= bounds.y && p.y <= bounds.y + bounds.height;
+        });
+        if (frame && isFrameLikeElement(frame)) return { editFrameId: frame.id, name: frame.name ?? "" };
+      }
       let hit = p.clickCount === 2 ? this.hitTest().getTextElementAtPosition(x, y) ?? this.hit(x, y) : this.hit(x, y);
       if (selecting) {
         const query = this.hitTest(), allHitElements = query.getElementsAtPosition(x, y, { includeLockedElements: true });
@@ -1884,24 +2016,17 @@ export class DocumentStore {
         return { linearEditing: true };
       }
       if (p.clickCount === 2 && !p.alt && hit?.type === "image") { this.document.appState = { ...this.document.appState, croppingElementId: hit.id }; this.ui.selectedIds = [hit.id]; return {}; }
-      if (this.ui.tool === "text" || p.clickCount === 2 && !p.alt && (!hit || !isLinearElement(hit))) {
-        const textTarget = this.ui.tool === "text" ? this.hitTest().getTextToolTarget(x, y, { ctrlKey: !!p.ctrl, metaKey: false }) : null;
-        if (textTarget?.type === "endpoint") {
-          const textId = this.createEndpointText(textTarget.endpoint);
-          if (textId) {
-            this.startTextSession(textId, before, owner);
-            return this.textSessionResult({ kind: "point", x: p.x, y: p.y }, this.revision + 1);
-          }
-        }
-        const target = textTarget ? textTarget.type === "text" || textTarget.type === "container" ? textTarget.element : null : this.textAt(x, y);
+      if (this.ui.tool === "text") return this.textPointer(p, before, owner);
+      if (p.clickCount === 2 && !p.alt && (!hit || !isLinearElement(hit))) {
+        const target = this.textAt(x, y);
         let textId = target?.type === "text" ? target.id : target?.boundElements?.find(item => item.type === "text")?.id;
         if (!textId) {
           const result = this.apply("add_text", { text: "", x, y, containerId: target?.type !== "text" ? target?.id : undefined }) as { ids: string[] };
           textId = result.ids[0]!;
         }
         this.startTextSession(textId, before, owner);
-        if (p.clickCount === 2) this.ui.textSelection = [0, this.ui.textCaret!];
-        return this.textSessionResult(p.clickCount === 2 ? { kind: "all" } : { kind: "point", x: p.x, y: p.y }, this.revision + 1);
+        this.ui.textSelection = [0, this.ui.textCaret!];
+        return this.textSessionResult({ kind: "all" }, this.revision + 1);
       }
       if (this.ui.tool === "bucketfill") { this.gesture = { before, x, y, ids: [], kind: "bucket" }; return {}; }
       if (selecting) {
@@ -1966,7 +2091,6 @@ export class DocumentStore {
         }
         return {};
       }
-      if (this.ui.tool === "eraser") { if (hit) this.apply("delete_elements", { ids: [hit.id] }); this.gesture = { before, x, y, ids: [], kind: "erase" }; return {}; }
       if (["hand", "laser"].includes(this.ui.tool)) return {};
       if (this.ui.tool === "image") throw new EngineError("NEEDS_FILE", "Use add_image with an image path or paste_image with image bytes.");
       const type = this.ui.tool === "autoshape" ? "freedraw" : this.ui.tool;
@@ -2106,7 +2230,6 @@ export class DocumentStore {
       } else this.updateLasso(gesture, p);
     }
     if (gesture.kind === "bucket" && p.phase === "up") this.apply("bucket_fill", { x: gesture.x, y: gesture.y });
-    if (gesture.kind === "erase") { const hit = this.hit(x, y); if (hit) this.apply("delete_elements", { ids: [hit.id] }); }
     if (p.phase === "up") {
       if (gesture.kind === "create" && gesture.draftId) {
         const el = this.require(gesture.draftId);

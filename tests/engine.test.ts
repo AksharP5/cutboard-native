@@ -949,6 +949,7 @@ describe("shared document commands", () => {
     const store = new DocumentStore();
     await store.execute("set_tool", { tool: "text" });
     await store.execute("ui.pointer", { phase: "down", x: 50, y: 50 });
+    await store.execute("ui.pointer", { phase: "up", x: 50, y: 50 });
     await store.execute("ui.key", { key: "h", text: "hello" });
     await store.execute("ui.key", { key: "escape" });
     expect(store.document.elements.some(el => el.type === "text" && el.text === "hello")).toBe(true);

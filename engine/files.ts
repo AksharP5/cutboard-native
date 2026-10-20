@@ -1,7 +1,7 @@
 import { mkdir, rename, unlink, writeFile } from "node:fs/promises";
 import { dirname, extname, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
-import { parseHTML } from "linkedom";
+import { DOMParser } from "linkedom";
 import { z } from "zod";
 import { VERSIONS } from "@excalidraw/common";
 import { serializeAsJSON, serializeLibraryAsJSON } from "@excalidraw/excalidraw/data/json";
@@ -123,13 +123,12 @@ export async function exportDocument(options: ExportOptions) {
   let mimeType = "application/vnd.excalidraw+json";
   if (format === "svg") {
     const svg = await renderDocumentSvg(elements, appState, files);
-    const { document } = parseHTML("<html><body></body></html>");
-    document.body.innerHTML = svg;
+    const document = new DOMParser().parseFromString(svg, "image/svg+xml");
     const root = document.querySelector("svg");
     if (!root) throw new Error("Native renderer produced no SVG");
     root.prepend(document.createComment(" svg-source:excalidraw "));
     if (settings.exportEmbedScene) {
-      const metadata = document.createElementNS("http://www.w3.org/2000/svg", "metadata");
+      const metadata = document.createElementNS("http://www.w3.org/2000/svg", "metadata", undefined);
       encodeSvgBase64Payload({ payload: scene, metadataElement: metadata as unknown as SVGMetadataElement });
       root.prepend(metadata);
     }
