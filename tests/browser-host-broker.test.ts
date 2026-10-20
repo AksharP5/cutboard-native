@@ -131,10 +131,11 @@ test("cancellation removes only related pending requests and never replays a dis
 
 test("32 pending requests impose backpressure and completing one releases exactly one slot", async () => {
   const { broker, sent } = fixture();
-  const pending = Array.from({ length: 30 }, () => broker.request(inspect).catch(error => error));
+  const pending = Array.from({ length: 29 }, () => broker.request(inspect).catch(error => error));
   pending.push(broker.requestAudio({ muted: false }).catch(error => error));
   pending.push(broker.requestDownload({ action: "list" }).catch(error => error));
-  expect(sent.at(-1)).toMatchObject({ method: "download_list", params: {} });
+  pending.push(broker.requestDialog({ action: "list" }).catch(error => error));
+  expect(sent.at(-1)).toMatchObject({ method: "dialog_list", params: {} });
   await expect(broker.requestDownload({ action: "cancel", downloadId: "one" })).rejects.toMatchObject({ code: "BUSY" });
   expect(sent).toHaveLength(32);
   broker.complete("native", { requestId: sent[0]!.requestId, result: "first" });
@@ -145,6 +146,61 @@ test("32 pending requests impose backpressure and completing one releases exactl
   const results = await Promise.all([...pending, extra]);
   expect(results[0]).toBe("first");
   expect(results.slice(1).every(result => result instanceof Error && "code" in result && result.code === "BROWSER_DISCONNECTED")).toBe(true);
+});
+
+test("dialog requests validate per action and preserve Unicode text without adding an iframe identity", async () => {
+  const { broker, sent } = fixture();
+  const dialogId = randomUUID();
+  try {
+    for (const input of [
+      { action: "list", accept: true }, { action: "respond", dialogId },
+      { action: "respond", dialogId: "not-a-uuid", accept: true },
+      { action: "respond", dialogId, accept: "true" },
+      ...["null\0text", "\ud800", "😀".repeat(16_385)].map(text => ({ action: "respond", dialogId, accept: true, text })),
+    ]) await expect(broker.requestDialog(input)).rejects.toMatchObject({ code: "INVALID_PARAMS" });
+    expect(sent).toEqual([]);
+    for (const input of [
+      { action: "list" },
+      { action: "respond", dialogId, accept: false },
+      { action: "respond", dialogId, accept: true, text: "" },
+      { action: "respond", dialogId, accept: true, text: "😀".repeat(16_384) },
+    ]) {
+      const pending = broker.requestDialog({ ...input, expectedRevision: 3 });
+      const request = sent.at(-1)!;
+      const { action, ...params } = input;
+      expect(request).toMatchObject({ method: `dialog_${action}`, params });
+      expect(request.params).toEqual(params);
+      const result = action === "list" ? { dialogs: [] } : { responded: true, dialogId };
+      broker.complete("native", { requestId: request.requestId, result });
+      expect(await pending).toEqual(result);
+      expect(() => broker.complete("native", { requestId: request.requestId, result })).toThrow("Unknown or expired");
+    }
+  } finally { broker.close(); }
+});
+
+test("modal controls retain four bounded slots when ordinary browser acknowledgements are saturated", async () => {
+  const { broker, sent, detach } = fixture();
+  const pending = Array.from({ length: 32 }, () => broker.request({ id: "embed", operation: "key", input: { phase: "down", key: "Enter" } }).catch(error => error));
+  await expect(broker.request(inspect)).rejects.toMatchObject({ code: "BUSY" });
+  for (let index = 0; index < 4; index++) {
+    pending.push(broker.requestDialog(index % 2 === 0 ? { action: "list" }
+      : { action: "respond", dialogId: randomUUID(), accept: true }).catch(error => error));
+  }
+  expect(sent).toHaveLength(36);
+  expect(sent.slice(32).map(request => request.method)).toEqual(["dialog_list", "dialog_respond", "dialog_list", "dialog_respond"]);
+  await expect(broker.requestDialog({ action: "list" })).rejects.toMatchObject({ code: "BUSY" });
+  await expect(broker.requestDialog({ action: "respond", dialogId: randomUUID(), accept: true })).rejects.toMatchObject({ code: "BUSY" });
+  await expect(broker.request(inspect)).rejects.toMatchObject({ code: "BUSY" });
+  detach();
+  expect((await Promise.all(pending)).every(result => result instanceof Error && "code" in result && result.code === "BROWSER_DISCONNECTED")).toBe(true);
+  const replacement: BrowserHostRequest[] = [];
+  broker.attach("replacement", request => replacement.push(request));
+  expect(replacement).toEqual([]);
+  const fresh = broker.requestDialog({ action: "list" });
+  expect(replacement).toHaveLength(1);
+  broker.complete("replacement", { requestId: replacement[0]!.requestId, result: { dialogs: [] } });
+  expect(await fresh).toEqual({ dialogs: [] });
+  broker.close();
 });
 
 test("timeout reports unknown outcome, rejects late replies and leaves the host available without retry", async () => {

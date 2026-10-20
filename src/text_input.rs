@@ -133,6 +133,9 @@ pub struct TextInput {
     pub line_height: f32,
     pub soft_wrap: bool,
     pub single_line: bool,
+    /// Browser responses permit at most 64 KiB of UTF-8 and no NUL.
+    pub browser_prompt: bool,
+    pub browser_prompt_error: bool,
     pub accessibility_label: SharedString,
     pub canvas_text: Option<CanvasText>,
     pub initial_selection: Option<InitialSelection>,
@@ -320,6 +323,8 @@ impl TextInput {
             line_height: 1.25,
             soft_wrap: true,
             single_line: false,
+            browser_prompt: false,
+            browser_prompt_error: false,
             accessibility_label: "Text".into(),
             canvas_text: None,
             initial_selection: None,
@@ -343,6 +348,14 @@ impl TextInput {
         } else {
             text
         };
+        if self.browser_prompt
+            && (text.len() > crate::browser_dialogs::MAX_TEXT_BYTES || text.contains('\0'))
+        {
+            self.browser_prompt_error = true;
+            cx.notify();
+            return;
+        }
+        self.browser_prompt_error = false;
         if self.content.as_ref() == text {
             return;
         }
@@ -736,6 +749,14 @@ impl TextInput {
         composing: bool,
     ) {
         let edit = replacement(&self.content, range, text, selection);
+        if self.browser_prompt
+            && (edit.content.len() > crate::browser_dialogs::MAX_TEXT_BYTES
+                || edit.content.contains('\0'))
+        {
+            self.browser_prompt_error = true;
+            return;
+        }
+        self.browser_prompt_error = false;
         self.content = edit.content;
         self.selected_range = edit.selection;
         self.marked_range = (composing && !edit.inserted.is_empty()).then_some(edit.inserted);
@@ -1546,6 +1567,34 @@ fn range_from_utf16(text: &str, range: Range<usize>) -> Range<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn browser_prompt_rejects_oversized_and_nul_edits_without_losing_selection_or_composition() {
+        let mut app = gpui::TestAppContext::single();
+        let input = app.new(|cx| {
+            let mut input = TextInput::new("A😀B", cx);
+            input.browser_prompt = true;
+            input.selected_range = 1..5;
+            input.marked_range = Some(1..5);
+            input
+        });
+        input.update(&mut app, |input, _| {
+            for invalid in ["é".repeat(32 * 1024), "bad\0text".into()] {
+                input.replace(1..5, &invalid, Some(0..1), true);
+                assert_eq!(input.content.as_ref(), "A😀B");
+                assert_eq!(input.selected_range, 1..5);
+                assert_eq!(input.marked_range, Some(1..5));
+                assert!(input.browser_prompt_error);
+            }
+            input.replace(1..5, "中", Some(0..1), true);
+            assert_eq!(input.content.as_ref(), "A中B");
+            assert_eq!(input.marked_range, Some(1..4));
+            assert!(!input.browser_prompt_error);
+            input.browser_prompt = false;
+            input.replace(0..input.content.len(), "other\0input", None, false);
+            assert_eq!(input.content.as_ref(), "other\0input");
+        });
+    }
+
     #[test]
     fn utf16_ranges_do_not_split_surrogates_or_escape_the_document() {
         let text = "a😀é\n中";

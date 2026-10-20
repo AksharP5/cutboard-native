@@ -10,12 +10,13 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { z } from "zod";
 import { EngineClient, projectRoot } from "../agent/client";
-import { browserDownloadInputSchemas, browserOperationSchema, commandSchemas } from "../engine/protocol";
+import { browserDialogInputSchemas, browserDownloadInputSchemas, browserOperationSchema, commandSchemas } from "../engine/protocol";
 import { serializeDocument } from "../engine/files";
 import { createNativeCanvas, newElement, newEmbeddableElement, newIframeElement } from "../engine/upstream";
 
 const browserRequest = z.object({ event: z.literal("browser-request"), requestId: z.uuid(), hostToken: z.uuid(),
-  method: z.union([browserOperationSchema, z.literal("audio"), z.templateLiteral(["download_", z.object(browserDownloadInputSchemas).keyof()])]), params: z.record(z.string(), z.unknown()) });
+  method: z.union([browserOperationSchema, z.literal("audio"), z.templateLiteral(["download_", z.object(browserDownloadInputSchemas).keyof()]),
+    z.templateLiteral(["dialog_", z.object(browserDialogInputSchemas).keyof()])]), params: z.record(z.string(), z.unknown()) });
 const stateSchema = z.object({ revision: z.number(), document: z.unknown(), dirty: z.boolean(), canUndo: z.boolean(), canRedo: z.boolean(),
   ui: z.object({ activeEmbedId: z.string().nullable(), selectedIds: z.array(z.string()) }) });
 
@@ -394,6 +395,57 @@ describe("agent requests to an attached native browser host", () => {
     expect(await state()).toMatchObject({ dirty: false, canUndo: false, canRedo: true });
   });
 
+  test("CLI and MCP can answer dialogs while browser input awaits its acknowledgement", async () => {
+    await engine.call("set_active_embed", { id: "ready" });
+    const before = await state();
+    const tools = await mcp.listTools(), tool = tools.tools.find(tool => tool.name === "browser_dialog");
+    expect(tool?.inputSchema.type).toBe("object");
+    expect(tool?.inputSchema.additionalProperties).toBe(false);
+    expect(tool?.inputSchema.properties?.accept).toMatchObject({ type: "boolean" });
+    expect(tool?.description).toContain("before_unload accept:true means Leave");
+    for (const params of [
+      { action: "list", dialogId: randomUUID() }, { action: "list", text: "unexpected" },
+      { action: "respond", dialogId: randomUUID() }, { action: "respond", accept: true },
+      { action: "respond", dialogId: randomUUID(), accept: true, id: "ready" }, { action: "evaluate" },
+    ]) await expect(engine.call("browser_dialog", params)).rejects.toMatchObject({ code: "INVALID_PARAMS" });
+    const invalid = await mcp.callTool({ name: "browser_dialog", arguments: { action: "respond", dialogId: "not-a-uuid", accept: true } });
+    expect(invalid.isError).toBe(true); expect(JSON.stringify(invalid.content)).toContain("INVALID_PARAMS");
+    await expect(engine.call("browser_dialog", { action: "list", expectedRevision: before.revision - 1 })).rejects.toMatchObject({ code: "REVISION_CONFLICT" });
+    expect(await state()).toEqual(before);
+
+    const typing = engine.call("embed_browser", { id: "ready", operation: "key", input: { phase: "down", key: "Enter" } });
+    const key = await host.request();
+    expect(key.method).toBe("key");
+    const record = { id: randomUUID(), type: "prompt", message: "Choose a label", defaultText: "Original" };
+    const listing = mcp.callTool({ name: "browser_dialog", arguments: { action: "list", expectedRevision: before.revision } });
+    const list = await host.request();
+    expect(list).toMatchObject({ method: "dialog_list", params: {} });
+    expect(list.params).toEqual({});
+    expect(await bounded(state())).toEqual(before);
+    await respond(list, { dialogs: [record] });
+    const listed = await bounded(listing);
+    expect(listed.isError).not.toBe(true); expect(listed.structuredContent).toEqual({ dialogs: [record] });
+
+    const answering = cli({ action: "respond", dialogId: record.id, accept: true, text: "日本😀" }, "browser_dialog");
+    const answer = await host.request();
+    expect(answer).toMatchObject({ method: "dialog_respond", params: { dialogId: record.id, accept: true, text: "日本😀" } });
+    expect(answer.params).not.toHaveProperty("id");
+    await respond(answer, { responded: true, dialogId: record.id });
+    const answered = await bounded(answering);
+    expect(answered).toMatchObject({ code: 0, stderr: "" });
+    expect(JSON.parse(answered.stdout)).toEqual({ responded: true, dialogId: record.id });
+    await respond(key, { handled: true });
+    await expect(typing).resolves.toEqual({ handled: true });
+
+    const stale = mcp.callTool({ name: "browser_dialog", arguments: { action: "respond", dialogId: record.id, accept: false } });
+    const expired = await host.request();
+    await completion.call("ui.browser_result", { requestId: expired.requestId, hostToken: expired.hostToken,
+      error: { code: "NOT_FOUND", message: "This dialog has already been answered" } });
+    const rejected = await stale;
+    expect(rejected.isError).toBe(true); expect(JSON.stringify(rejected.content)).toContain("NOT_FOUND");
+    expect(await state()).toEqual(before);
+  }, 15_000);
+
   test("CLI and MCP control downloads after iframe deletion without changing drawing state or history", async () => {
     const scene = z.object({ elements: z.array(z.object({ id: z.string(), isDeleted: z.boolean() })) }).parse(await engine.call("get_scene"));
     await engine.call("delete_elements", { ids: scene.elements.filter(element => !element.isDeleted).map(element => element.id) });
@@ -539,6 +591,39 @@ describe("agent requests to an attached native browser host", () => {
     await expect(respond(old, { muted: false, playingAudio: false })).rejects.toMatchObject({ code: "BROWSER_HOST_MISMATCH" });
     await respond(query, { muted: true, playingAudio: false });
     await expect(querying).resolves.toEqual({ muted: true, playingAudio: false });
+    expect(await state()).toEqual(before);
+  });
+
+  test("dialogs outlive iframe deletion and a lost response is never replayed to a new browser host", async () => {
+    const before = await state();
+    expect(z.object({ elements: z.array(z.object({ isDeleted: z.boolean() })) }).parse(before.document).elements.every(element => element.isDeleted)).toBe(true);
+    const record = { id: randomUUID(), type: "before_unload", message: "Leave this page?", defaultText: null };
+    const listing = cli({ action: "list" }, "browser_dialog");
+    const list = await host.request();
+    expect(list).toMatchObject({ method: "dialog_list", params: {} });
+    await respond(list, { dialogs: [record] });
+    const listed = await listing;
+    expect(listed).toMatchObject({ code: 0, stderr: "" });
+    expect(JSON.parse(listed.stdout)).toEqual({ dialogs: [record] });
+
+    const answering = mcp.callTool({ name: "browser_dialog", arguments: { action: "respond", dialogId: record.id, accept: false } });
+    const old = await host.request();
+    expect(old).toMatchObject({ method: "dialog_respond", params: { dialogId: record.id, accept: false } });
+    host.socket.destroy();
+    const failed = await bounded(answering);
+    expect(failed.isError).toBe(true);
+    expect(JSON.stringify(failed.content)).toContain("BROWSER_DISCONNECTED");
+    expect(JSON.stringify(failed.content)).toContain("outcome is unknown");
+    await expect(engine.call("browser_dialog", { action: "list" })).rejects.toMatchObject({ code: "BROWSER_UNAVAILABLE" });
+    host = await reverseHost(socket); hostSockets.push(host.socket);
+    const querying = engine.call("browser_dialog", { action: "list" });
+    const query = await host.request();
+    expect(query).toMatchObject({ method: "dialog_list", params: {} });
+    expect(query.params).toEqual({});
+    expect(query.requestId).not.toBe(old.requestId);
+    await expect(respond(old, { responded: true, dialogId: record.id })).rejects.toMatchObject({ code: "BROWSER_HOST_MISMATCH" });
+    await respond(query, { dialogs: [] });
+    await expect(querying).resolves.toEqual({ dialogs: [] });
     expect(await state()).toEqual(before);
   });
 });

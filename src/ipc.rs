@@ -622,6 +622,8 @@ impl Client {
                                     | "download_save"
                                     | "download_cancel"
                                     | "audio"
+                                    | "dialog_list"
+                                    | "dialog_respond"
                             ) || !value["params"].is_object()
                             {
                                 bail!("Invalid browser host request");

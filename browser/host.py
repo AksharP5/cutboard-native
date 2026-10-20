@@ -21,6 +21,9 @@ MAX_REQUEST_BYTES = 32 * 1024 * 1024
 MAX_QUEUED_REQUESTS = 64
 MAX_ACTIVE_DOWNLOADS = 16
 MAX_TERMINAL_DOWNLOADS = 64
+MAX_PENDING_DIALOGS = 8
+MAX_DIALOG_MESSAGE_BYTES = 16 * 1024
+MAX_DIALOG_TEXT_BYTES = 64 * 1024
 
 
 def metadata_text(value, limit):
@@ -55,6 +58,18 @@ class DownloadTransfer:
                 "status": self.status, "destination": self.destination,
                 "receivedBytes": self.received_bytes, "totalBytes": self.total_bytes,
                 "error": self.error}
+
+
+@dataclass
+class ScriptDialogRequest:
+    id: str
+    dialog: object
+    type: str
+    message: str
+    default_text: str | None
+
+    def record(self):
+        return {"id": self.id, "type": self.type, "message": self.message, "defaultText": self.default_text}
 
 
 def output(message, pixels=None, max_bytes=None):
@@ -344,6 +359,8 @@ def main():
                 self.ime_dirty = False
                 self.downloads = {}
                 self.live_downloads = {}
+                self.dialogs = {}
+                self.dismissed_dialogs = {}
                 self.close_timeout = None
                 self.context = WebKit2.WebContext.new_ephemeral()
                 self.context.connect("download-started", self.download_started)
@@ -355,6 +372,7 @@ def main():
                 self.audio_emitted = self.audio_state()
                 self.view.connect("notify::is-muted", self.audio_changed)
                 self.view.connect("notify::is-playing-audio", self.audio_changed)
+                self.view.connect("script-dialog", self.script_dialog)
                 self.ime = NativeContext(self.ime_changed)
                 self.view.set_input_method_context(self.ime)
                 # An OffscreenWindow does not set WebKit's IsInWindow activity bit,
@@ -406,6 +424,99 @@ def main():
                 if not self.closed and state != self.audio_emitted:
                     self.audio_emitted = state
                     output({"event": "audio", "audio": state})
+
+            def emit_dialogs(self):
+                if not self.closed:
+                    output({"event": "dialogs", "dialogs": [dialog.record() for dialog in self.dialogs.values()]})
+
+            def settle_dialog(self, request, accept=False, text=None):
+                if request.type in ("confirm", "before_unload"):
+                    # Actual WebKitGTK: true leaves on beforeunload, false stays.
+                    request.dialog.confirm_set_confirmed(accept)
+                elif request.type == "prompt" and accept:
+                    request.dialog.prompt_set_text(text)
+                request.dialog.close()
+
+            def dismiss_dialog(self, request):
+                # Closing inside script-dialog can invalidate WebKit's borrowed
+                # signal argument. Keep its reference until the next main-loop turn.
+                self.dismissed_dialogs[request.id] = request
+
+                def dismissed(identity):
+                    retained = self.dismissed_dialogs.pop(identity, None)
+                    if retained is not None:
+                        self.settle_dialog(retained)
+                    return False
+
+                GLib.idle_add(dismissed, request.id)
+
+            def script_dialog(self, _view, dialog):
+                kind = {WebKit2.ScriptDialogType.ALERT: "alert", WebKit2.ScriptDialogType.CONFIRM: "confirm",
+                        WebKit2.ScriptDialogType.PROMPT: "prompt", WebKit2.ScriptDialogType.BEFORE_UNLOAD_CONFIRM: "before_unload"}.get(dialog.get_dialog_type())
+                # ref() returns an owned boxed wrapper. Keeping it alive permits
+                # an asynchronous reply; returning True suppresses GTK's dialog.
+                request = ScriptDialogRequest(str(uuid.uuid4()), dialog.ref(), kind, "", None)
+                if self.closed:
+                    self.dismiss_dialog(request)
+                    return True
+                try:
+                    if kind is None:
+                        raise RequestError("DIALOG_UNSUPPORTED", "Unsupported script dialog type")
+                    if len(self.dialogs) >= MAX_PENDING_DIALOGS:
+                        raise RequestError("DIALOG_LIMIT", "At most 8 script dialogs may be pending")
+                    request.message = dialog.get_message()
+                    request.default_text = dialog.prompt_get_default_text() if kind == "prompt" else None
+                    if len(request.message.encode("utf-8")) > MAX_DIALOG_MESSAGE_BYTES:
+                        raise RequestError("DIALOG_TOO_LARGE", "Script dialog message exceeds 16 KiB")
+                    if request.default_text is not None and len(request.default_text.encode("utf-8")) > MAX_DIALOG_TEXT_BYTES:
+                        raise RequestError("DIALOG_TOO_LARGE", "Script dialog default text exceeds 64 KiB")
+                    self.dialogs[request.id] = request
+                    self.emit_dialogs()
+                except Exception as error:
+                    # A Python signal exception would let GTK run its default UI.
+                    # Report it and safely settle the retained native request instead.
+                    self.dialogs.pop(request.id, None)
+                    self.dismiss_dialog(request)
+                    code = error.code if isinstance(error, RequestError) else "DIALOG_FAILED"
+                    message = str(error) if isinstance(error, RequestError) else metadata_text(str(error), 2048)
+                    try:
+                        self.error(code, message)
+                    except OSError:
+                        GLib.idle_add(self.close)
+                return True
+
+            def respond_dialog(self, params):
+                fields(params, {"dialogId", "accept", "text"})
+                identity = string(params, "dialogId")
+                try:
+                    if len(identity) != 36:
+                        raise ValueError()
+                    identity = str(uuid.UUID(identity))
+                except ValueError:
+                    raise RequestError("INVALID_PARAMS", "dialogId must be a UUID") from None
+                if "accept" not in params:
+                    raise RequestError("INVALID_PARAMS", "accept must be a boolean")
+                accept = boolean(params, "accept")
+                request = self.dialogs.get(identity)
+                if request is None:
+                    raise RequestError("NOT_FOUND", "No pending script dialog has this id")
+                if request.type == "alert" and not accept:
+                    raise RequestError("INVALID_PARAMS", "An alert must be acknowledged with accept=true")
+                text = None
+                if request.type == "prompt" and accept:
+                    text = string(params, "text")
+                    try:
+                        encoded = text.encode("utf-8")
+                    except UnicodeError:
+                        raise RequestError("INVALID_PARAMS", "text must contain valid Unicode") from None
+                    if "\0" in text or len(encoded) > MAX_DIALOG_TEXT_BYTES:
+                        raise RequestError("INVALID_PARAMS", "text must not contain NUL or exceed 64 KiB")
+                elif "text" in params:
+                    raise RequestError("INVALID_PARAMS", "text is only allowed when accepting a prompt")
+                del self.dialogs[identity]
+                self.settle_dialog(request, accept, text)
+                self.emit_dialogs()
+                return {"responded": True, "dialogId": identity}
 
             def emit_download(self, transfer):
                 record = transfer.record()
@@ -909,7 +1020,7 @@ return await new Promise(resolve => {
                 GLib.idle_add(capture_after_input)
 
             def accept(self, request):
-                if isinstance(request, dict) and request.get("method") in ("frame_ack", "close"):
+                if isinstance(request, dict) and request.get("method") in ("frame_ack", "close", "dialog_list", "dialog_respond"):
                     self.request(request, queued=False)
                     return
                 if len(self.requests) + int(self.processing) >= MAX_QUEUED_REQUESTS:
@@ -1003,6 +1114,11 @@ return await new Promise(resolve => {
                         for transfer in self.downloads.values():
                             self.refresh_download(transfer)
                         result = {"downloads": [transfer.record() for transfer in self.downloads.values()]}
+                    elif method == "dialog_list":
+                        fields(params, set())
+                        result = {"dialogs": [dialog.record() for dialog in self.dialogs.values()]}
+                    elif method == "dialog_respond":
+                        result = self.respond_dialog(params)
                     elif method == "audio":
                         fields(params, {"muted"})
                         if "muted" in params:
@@ -1125,6 +1241,10 @@ return await new Promise(resolve => {
                 if self.closed:
                     return False
                 self.closed = True
+                dialogs = [*self.dialogs.values(), *self.dismissed_dialogs.values()]
+                self.dialogs, self.dismissed_dialogs = {}, {}
+                for dialog in dialogs:
+                    self.settle_dialog(dialog)
                 self.view.stop_loading()
                 self.close_timeout = GLib.timeout_add(2000, self.finish_close)
                 for transfer in list(self.live_downloads.values()):

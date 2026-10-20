@@ -3,7 +3,7 @@ use gpui::{Bounds, Corners, Pixels, RenderImage, Window, swap_rgba_pa_to_bgra};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    collections::HashSet,
+    collections::HashMap,
     io::{BufRead, BufReader, Read, Write},
     process::{Child, Command, Stdio},
     sync::{
@@ -83,6 +83,7 @@ pub enum Event {
     Ime(crate::browser_input::Metadata),
     Download(crate::browser_downloads::Download),
     Audio(Audio),
+    Dialogs(Vec<crate::browser_dialogs::Record>),
     Frame(Frame),
     Result {
         id: u64,
@@ -125,7 +126,7 @@ impl Presentation {
 pub struct Client {
     commands: mpsc::SyncSender<Value>,
     sequence: Arc<AtomicU64>,
-    pending: Arc<Mutex<HashSet<u64>>>,
+    pending: Arc<Mutex<HashMap<u64, bool>>>,
 }
 
 impl Client {
@@ -137,10 +138,19 @@ impl Client {
                 .pending
                 .lock()
                 .map_err(|_| anyhow::anyhow!("Browser request lock failed"))?;
-            if pending.len() >= 48 {
-                bail!("The browser already has 48 pending requests");
+            let modal = matches!(method, "dialog_list" | "dialog_respond");
+            let count = pending
+                .values()
+                .filter(|&&is_modal| is_modal == modal)
+                .count();
+            if count >= if modal { 8 } else { 48 } {
+                bail!(if modal {
+                    "The browser already has eight pending dialog controls"
+                } else {
+                    "The browser already has 48 pending requests"
+                });
             }
-            pending.insert(id);
+            pending.insert(id, modal);
         }
         if let Err(error) = self
             .commands
@@ -211,7 +221,7 @@ impl Browser {
         let (commands, receiver) = mpsc::sync_channel::<Value>(64);
         let (events, updates) = async_channel::bounded(2);
         let errors = events.clone();
-        let pending = Arc::new(Mutex::new(HashSet::new()));
+        let pending = Arc::new(Mutex::new(HashMap::new()));
         let read_pending = pending.clone();
         std::thread::spawn(move || {
             let mut input = input;
@@ -409,7 +419,7 @@ pub fn paint(image: &Arc<RenderImage>, bounds: Bounds<Pixels>, window: &mut Wind
 fn receive(
     output: impl Read,
     events: &async_channel::Sender<Event>,
-    pending: &Mutex<HashSet<u64>>,
+    pending: &Mutex<HashMap<u64, bool>>,
 ) -> Result<()> {
     let mut reader = BufReader::new(output);
     loop {
@@ -446,6 +456,9 @@ fn receive(
                 message["download"].clone(),
             )?),
             Some("audio") => Event::Audio(serde_json::from_value(message["audio"].clone())?),
+            Some("dialogs") => Event::Dialogs(crate::browser_dialogs::parse_records(
+                message["dialogs"].clone(),
+            )?),
             Some("error") => Event::Error(format!(
                 "{}: {}",
                 message["error"]["code"]
@@ -482,7 +495,7 @@ mod tests {
     #[test]
     fn browser_stream_audio_is_typed_and_rejects_incomplete_state() {
         let (sender, receiver) = async_channel::unbounded();
-        let pending = Mutex::new(HashSet::new());
+        let pending = Mutex::new(HashMap::new());
         receive(
             b"{\"event\":\"audio\",\"audio\":{\"muted\":true,\"playingAudio\":false}}\n".as_slice(),
             &sender,
@@ -508,7 +521,7 @@ mod tests {
     #[test]
     fn browser_stream_decodes_bounded_download_records() {
         let (sender, receiver) = async_channel::unbounded();
-        let pending = Mutex::new(HashSet::new());
+        let pending = Mutex::new(HashMap::new());
         let record = json!({"id":"11111111-1111-4111-8111-111111111111","uri":"blob:local","suggestedName":"data.bin","status":"requested","destination":null,"receivedBytes":0,"totalBytes":256,"error":null});
         let message = format!("{}\n", json!({"event":"download","download":record}));
         receive(message.as_bytes(), &sender, &pending).unwrap();
@@ -533,7 +546,7 @@ mod tests {
     #[test]
     fn browser_stream_preserves_frame_bytes_and_rejects_invalid_lengths() {
         let (sender, receiver) = async_channel::unbounded();
-        let pending = Mutex::new(HashSet::new());
+        let pending = Mutex::new(HashMap::new());
         let pixels = [1_u8, 2, 3, 255, 4, 5, 6, 128];
         let mut input = b"{\"event\":\"ready\"}\n{\"event\":\"frame\",\"sequence\":1,\"generation\":7,\"width\":2,\"height\":1,\"stride\":8,\"byteLength\":8}\n".to_vec();
         input.extend(pixels);
@@ -598,7 +611,7 @@ mod tests {
     #[test]
     fn browser_inflight_limit_reserves_acknowledgements_and_releases_completed_slots() {
         let (commands, receiver) = mpsc::sync_channel(64);
-        let pending = Arc::new(Mutex::new(HashSet::new()));
+        let pending = Arc::new(Mutex::new(HashMap::new()));
         let client = Client {
             commands,
             sequence: Arc::new(AtomicU64::new(1)),
@@ -614,13 +627,32 @@ mod tests {
                 .to_string()
                 .contains("48 pending")
         );
+        // A JS modal blocks ordinary requests, but its bounded control lane stays live.
+        let mut controls = Vec::new();
+        for _ in 0..8 {
+            controls.push(client.send("dialog_respond", json!({})).unwrap());
+        }
+        assert!(
+            client
+                .send("dialog_list", json!({}))
+                .unwrap_err()
+                .to_string()
+                .contains("eight pending")
+        );
         client.send("frame_ack", json!({"sequence":1})).unwrap();
         client.send("close", json!({})).unwrap();
-        assert_eq!(pending.lock().unwrap().len(), 48);
+        assert_eq!(pending.lock().unwrap().len(), 56);
         assert_eq!(receiver.try_recv().unwrap()["id"], 1);
         let (events, _) = async_channel::unbounded();
         receive(&b"{\"id\":1,\"result\":null}\n"[..], &events, &pending).unwrap();
         client.send("evaluate", json!({"script":"null"})).unwrap();
-        assert_eq!(pending.lock().unwrap().len(), 48);
+        assert_eq!(pending.lock().unwrap().len(), 56);
+        let result = format!(
+            "{}\n",
+            json!({"id":controls[0],"result":{"responded":true}})
+        );
+        receive(result.as_bytes(), &events, &pending).unwrap();
+        client.send("dialog_list", json!({})).unwrap();
+        assert_eq!(pending.lock().unwrap().len(), 56);
     }
 }

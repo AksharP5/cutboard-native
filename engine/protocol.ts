@@ -51,6 +51,13 @@ export const browserDownloadInputSchemas = {
 } as const;
 export const browserAudioInputSchema = z.object({ muted: z.boolean().optional() }).strict();
 const browserDownloadAction = z.object(browserDownloadInputSchemas).keyof();
+export const browserDialogInputSchemas = {
+  list: z.object({}).strict(),
+  respond: z.object({ dialogId: z.uuid(), accept: z.boolean(),
+    text: z.string().refine(text => text.isWellFormed() && !text.includes("\0") && Buffer.byteLength(text, "utf8") <= 65_536,
+      "Dialog text must be valid Unicode without null characters and at most 65536 UTF-8 bytes").optional() }).strict(),
+} as const;
+const browserDialogAction = z.object(browserDialogInputSchemas).keyof();
 const ids = z.array(z.string().min(1)).max(100_000);
 const revision = { expectedRevision: z.number().int().nonnegative().optional() };
 const command = <T extends z.ZodRawShape>(shape: T) => z.object({ ...shape, ...revision });
@@ -94,6 +101,12 @@ export const commandSchemas = {
       if (!result.success) for (const issue of result.error.issues) context.addIssue({ code: "custom", path: issue.path, message: issue.message });
     }),
   browser_audio: browserAudioInputSchema.extend(revision),
+  browser_dialog: command({ action: browserDialogAction, dialogId: browserDialogInputSchemas.respond.shape.dialogId.optional(),
+    accept: browserDialogInputSchemas.respond.shape.accept.optional(), text: browserDialogInputSchemas.respond.shape.text }).strict()
+    .superRefine(({ action, expectedRevision: _revision, ...input }, context) => {
+      const result = browserDialogInputSchemas[action].safeParse(input);
+      if (!result.success) for (const issue of result.error.issues) context.addIssue({ code: "custom", path: issue.path, message: issue.message });
+    }),
   get_locales: empty,
   set_language: command({ code: z.string().min(1).max(64) }),
   inspect_file: command({ path: z.string().min(1) }),
@@ -220,6 +233,7 @@ const descriptions: Record<string, string> = {
   embed_browser: "Send pointer, key, scroll or IME input to the active interactive embedded page, enter or exit fullscreen with input:{enabled:boolean}, inspect displayed content, capture a screenshot, or explicitly restart the document's browser helper. IME preedit cursors and delete offsets/counts use UTF16 units. Requires an attached native browser host and an eligible unlocked embed id. Fullscreen also requires an active interactive target and returns {fullscreenId:string|null}. Inspect and screenshot allow inactive or pending generation displays without activating them. Restart also allows these displays; its input must be empty, and it discards all embedded pages' ephemeral state without replaying input. Returns the actual browser operation result; does not add drawing history.",
   browser_download: "List, save or cancel downloads held by the attached native browser. action:list accepts no downloadId or path and returns {downloads:[records]}; action:save requires downloadId and path and returns {download:record}; action:cancel requires downloadId without path and returns {download:record}. CLI/MCP paths are resolved relative to the caller; destinations must not already exist and are never overwritten. Downloads can outlive their iframe and need no selected or active embed. Native UI and agents share the same pending download; the first destination decision wins, and cancel can also stop an in-progress transfer. This changes neither the drawing nor its history. Disconnects and timeouts can have an unknown outcome; inspect the download list before deciding what to do next.",
   browser_audio: "Read or explicitly set audio muting for the document's attached native browser. Omit muted to query; pass muted:true to silence all its embedded pages or muted:false to allow sound. Returns {muted:boolean,playingAudio:boolean}; playingAudio can remain true while muted. Requires a ready native browser host, with no selected, active or surviving iframe required. Startup and browser restart are muted by default. Unmuting is transient, never saved in the drawing or replayed after disconnect/restart, and changes no drawing content or history. A timeout or disconnect can have an unknown outcome; query before deciding whether to send another change.",
+  browser_dialog: "List or answer JavaScript dialogs held by the attached native browser, without requiring a selected, active or surviving iframe. action:list accepts no dialogId, accept or text and returns {dialogs:[{id,type,message,defaultText}]}; type is alert, confirm, prompt or before_unload. action:respond requires dialogId and boolean accept and returns {responded:true,dialogId}. Alerts require accept:true without text. Confirm and before_unload forbid text; before_unload accept:true means Leave and false means Stay. An accepted prompt requires text, including an empty string; a cancelled prompt must omit text. Text must be valid Unicode without NUL and at most 65536 UTF-8 bytes. Native UI and agents share pending dialogs; the first valid response wins and resolved IDs expire. This changes neither drawing content nor history. Timeouts or disconnects can have an unknown outcome; list current dialogs before deciding what to send next, and never replay a response automatically.",
   get_state: "Read the complete document, UI state, rendered layers, revision, and save status. Pass sinceRevision to avoid unchanged snapshots.",
   get_scene: "Read Excalidraw elements, files, and app state. Optional element ids or type filter.",
   create_elements: "Create upstream Excalidraw element skeletons. Supports labels and bound arrow endpoints. The entire call is one undo step.",

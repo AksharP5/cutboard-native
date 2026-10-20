@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
-import { EngineError, browserDownloadInputSchemas, browserInputSchemas, browserOperationSchema, commandSchemas } from "./protocol";
+import { EngineError, browserDialogInputSchemas, browserDownloadInputSchemas, browserInputSchemas, browserOperationSchema, commandSchemas } from "./protocol";
 export { browserInputSchemas } from "./protocol";
 const requestSchema = z.object({ id: z.string().min(1), operation: browserOperationSchema,
   input: z.unknown().optional() }).strict();
@@ -12,7 +12,7 @@ export type BrowserOperation = keyof typeof browserInputSchemas;
 export type BrowserHostRequest = {
   event: "browser-request";
   requestId: string;
-  method: BrowserOperation | `download_${keyof typeof browserDownloadInputSchemas}` | "audio";
+  method: BrowserOperation | `download_${keyof typeof browserDownloadInputSchemas}` | `dialog_${keyof typeof browserDialogInputSchemas}` | "audio";
   params: Record<string, unknown>;
 };
 type Host = { owner: string; send: (request: BrowserHostRequest) => void };
@@ -71,11 +71,20 @@ export class BrowserHostBroker {
     return this.dispatch("audio", params, signal);
   }
 
+  async requestDialog(input: unknown, signal?: AbortSignal): Promise<unknown> {
+    const request = commandSchemas.browser_dialog.safeParse(input);
+    if (!request.success) throw new EngineError("INVALID_PARAMS", request.error.message);
+    const { action, expectedRevision: _revision, ...params } = request.data;
+    return this.dispatch(`dialog_${action}`, params, signal);
+  }
+
   private async dispatch(method: BrowserHostRequest["method"], params: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {
     if (signal?.aborted) throw new EngineError("CANCELLED", "The browser request was cancelled before dispatch");
     const host = this.host;
     if (this.closed || !host) throw new EngineError("BROWSER_UNAVAILABLE", "No native browser host is attached; open the document in Cutboard Native");
-    if (this.pending.size >= 32) throw new EngineError("BUSY", "The native browser already has 32 pending requests");
+    // A modal can hold every normal input acknowledgement until it is answered.
+    const limit = method === "dialog_list" || method === "dialog_respond" ? 36 : 32;
+    if (this.pending.size >= limit) throw new EngineError("BUSY", `The native browser already has ${limit} pending requests`);
     const requestId = randomUUID();
     return new Promise((resolve, reject) => {
       const abort = () => this.fail(requestId, new EngineError("CANCELLED", unknownOutcome("The browser request was cancelled after dispatch.")));

@@ -130,6 +130,17 @@ cutboard-native --file diagram.excalidraw browser_audio '{"muted":true}'
 
 The response contains `muted` and `playingAudio`. Playback can be active while output is muted. This control affects every embed in the attached native window. It changes no drawing content or history, and browser restart always restores mute. After a timeout or disconnect, query the current state before choosing another change.
 
+The browser host retains page dialogs for native controls and CLI/MCP responses:
+
+```sh
+cutboard-native --file diagram.excalidraw browser_dialog '{"action":"list"}'
+cutboard-native --file diagram.excalidraw browser_dialog '{"action":"respond","dialogId":"dialog-uuid","accept":true,"text":"My response"}'
+```
+
+An accepted prompt requires `text`, including an empty string. Cancelled prompts omit it. Alerts require `accept:true` without text; confirmations omit text. For `before_unload`, `accept:true` means Leave and `false` means Stay. Responses target a live dialog UUID; the first valid response wins. After a timeout or disconnect, list current dialogs before deciding what to send. Responses never replay automatically or change drawing history. If an agent answers while you are editing a native prompt, the app keeps your changed text in memory for Copy or Discard.
+
+Excalidraw's source iframe sandbox remains unchanged and excludes `allow-modals`, so ordinary canvas iframe calls to alert, confirm and prompt stay suppressed. The dialog bridge does not grant additional iframe permissions. Related browser popups remain separate acceptance work.
+
 Fullscreen video uses a helper-only WebKit workaround that keeps invisible videos decoding; the cost of many offscreen videos remains unmeasured. Exact IME candidate placement, arbitrary marked selections, physical desktop IME acceptance, browser popups, platform clipboard integration and acceptance against external providers remain open in [the parity ledger](docs/parity.md).
 
 ## Generate interactive pages

@@ -1,6 +1,7 @@
 mod action_form;
 mod asset_panel;
 mod assets;
+mod browser_dialogs;
 mod browser_downloads;
 mod browser_fullscreen;
 mod browser_input;
@@ -88,6 +89,7 @@ impl Palette {
     }
 }
 enum Dialog {
+    Browser(browser_dialogs::Open),
     Text {
         input: gpui::Entity<TextInput>,
         id: String,
@@ -130,6 +132,7 @@ enum PendingAction {
     Open(PathBuf),
 }
 enum Submit {
+    Browser(browser_dialogs::Decision),
     Dialog,
     Command,
     Search,
@@ -243,6 +246,7 @@ struct Editor {
     browser_restart: Option<BrowserRestart>,
     browser_text: browser_input::State,
     browser_downloads: browser_downloads::State,
+    browser_dialogs: browser_dialogs::State,
     browser_failed: bool,
     browser_fullscreen: Option<String>,
     browser_window_state: browser_fullscreen::WindowState,
@@ -699,6 +703,7 @@ impl Editor {
             browser_restart: None,
             browser_text: Default::default(),
             browser_downloads: Default::default(),
+            browser_dialogs: Default::default(),
             browser_failed: false,
             browser_fullscreen: None,
             browser_window_state: Default::default(),
@@ -776,7 +781,12 @@ impl Editor {
                         self.browser_downloads
                             .track(id, browser_downloads::Request::List)
                     })
-                    .and_then(|_| browser.request_audio(None))
+                    .and_then(|_| {
+                        let id = browser.client.send("dialog_list", json!({}))?;
+                        self.browser_dialogs
+                            .track(id, browser_dialogs::Request::List);
+                        browser.request_audio(None)
+                    })
             }
             embeds::Event::Fullscreen(id) => {
                 self.browser_fullscreen = id;
@@ -787,6 +797,10 @@ impl Editor {
             }
             embeds::Event::Ime(metadata) => self.browser_text.receive(metadata),
             embeds::Event::Download(download) => self.receive_download(download),
+            embeds::Event::Dialogs(dialogs) => {
+                self.browser_dialogs.replace(dialogs);
+                Ok(())
+            }
             embeds::Event::Audio(audio) => {
                 browser.audio = Some(audio);
                 Ok(())
@@ -818,6 +832,8 @@ impl Editor {
                     }
                 } else if let Some(request) = self.browser_downloads.complete(id) {
                     self.download_result(request, result)
+                } else if let Some(request) = self.browser_dialogs.complete(id) {
+                    self.browser_dialog_result(request, result, window, cx)
                 } else if let Some(event) = self.browser_wheels.remove(&id) {
                     if result.as_ref().is_ok_and(|result| {
                         result.as_str().is_some_and(|id| {
@@ -961,7 +977,12 @@ impl Editor {
             if page_ready
                 || matches!(
                     method.as_str(),
-                    "download_list" | "download_save" | "download_cancel" | "audio"
+                    "download_list"
+                        | "download_save"
+                        | "download_cancel"
+                        | "audio"
+                        | "dialog_list"
+                        | "dialog_respond"
                 ) && self.browser.as_ref().is_some_and(|browser| browser.ready)
             {
                 self.browser_request(request_id, host_token, method, params);
@@ -1033,6 +1054,7 @@ impl Editor {
         self.browser_fullscreen_request = None;
         self.browser_text.sync(None);
         self.browser_downloads.clear();
+        self.browser_dialogs.clear();
         if let Some(mut browser) = self.browser.take() {
             self.browser_retired.append(&mut browser.retired);
             if let Some(image) = browser.image.take() {
@@ -1137,7 +1159,12 @@ impl Editor {
         let outcome = (|| -> anyhow::Result<u64> {
             let global = matches!(
                 method.as_str(),
-                "download_list" | "download_save" | "download_cancel" | "audio"
+                "download_list"
+                    | "download_save"
+                    | "download_cancel"
+                    | "audio"
+                    | "dialog_list"
+                    | "dialog_respond"
             );
             let browser = self
                 .browser
@@ -1492,6 +1519,9 @@ impl Editor {
         self.focus_text = true;
     }
     fn cancel_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.dialog, Some(Dialog::Browser(_))) {
+            return;
+        }
         self.eyedropper = false;
         self.pending_color = None;
         self.color_request = self.color_request.wrapping_add(1);
@@ -1699,6 +1729,9 @@ impl Editor {
         );
     }
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.dialog, Some(Dialog::Browser(_))) {
+            return;
+        }
         if self.browser_focused(window) {
             let stroke = &event.keystroke;
             if self.browser_text.composing()
@@ -1912,6 +1945,9 @@ impl Editor {
         }
     }
     fn commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.dialog, Some(Dialog::Browser(_))) {
+            return;
+        }
         self.pending_submit = None;
         if self.interface("viewMode") {
             self.close_mutating_controls();
@@ -2267,6 +2303,7 @@ impl Editor {
 impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_browser(window, cx);
+        self.sync_browser_dialog(window, cx);
         self.sync_browser_fullscreen(window);
         if self.browser_fullscreen.is_some() {
             return self.fullscreen_browser_view(window, cx);
@@ -2298,6 +2335,7 @@ impl Render for Editor {
         }
         if let Some(submit) = self.pending_submit.take() {
             match submit {
+                Submit::Browser(decision) => self.respond_browser_dialog(decision, window, cx),
                 Submit::Dialog => self.commit(window, cx),
                 Submit::Search => {
                     if let Some(id) = self.search_results["matches"][0]["id"].as_str() {
@@ -2335,6 +2373,7 @@ impl Render for Editor {
                 self.finish_document_action(action, window, cx);
             }
         }
+        self.sync_browser_dialog(window, cx);
         let recovery_panel = self.recover_text_panel(window, cx);
         if self.focus_text {
             if let Some(
@@ -3188,11 +3227,11 @@ impl Render for Editor {
             self.dialog = None;
         }
         if let Some(dialog) = &self.dialog
-            && !matches!(dialog, Dialog::RecoveredText { .. })
+            && !matches!(dialog, Dialog::RecoveredText { .. } | Dialog::Browser(_))
         {
             let (title, input) = match dialog {
                 Dialog::Text { input, .. } => ("Edit text", Some(input.clone())),
-                Dialog::RecoveredText { .. } => unreachable!(),
+                Dialog::RecoveredText { .. } | Dialog::Browser(_) => unreachable!(),
                 Dialog::Property { input, .. } => ("Edit property", Some(input.clone())),
                 Dialog::Action { .. } => ("Change property", None),
                 Dialog::Color { .. } => ("Choose color", None),
@@ -3368,11 +3407,15 @@ impl Render for Editor {
                     .child("Click the canvas to sample a color. Esc to cancel."),
             );
         }
-        if chart_dialog["id"].is_string() {
+        if chart_dialog["id"].is_string() && !matches!(self.dialog, Some(Dialog::Browser(_))) {
             root = root.child(chart_panel::render(self, cx));
+        }
+        if let Some(Dialog::Browser(open)) = &self.dialog {
+            root = root.child(self.browser_dialog_panel(open, window, cx));
         }
         root.children(self.cursor_hint.element())
             .child(recovery_panel)
+            .child(self.browser_prompt_draft_notice(cx))
     }
 }
 fn main() -> anyhow::Result<()> {
