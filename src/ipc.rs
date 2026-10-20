@@ -618,6 +618,9 @@ impl Client {
                                     | "screenshot"
                                     | "fullscreen"
                                     | "restart"
+                                    | "download_list"
+                                    | "download_save"
+                                    | "download_cancel"
                             ) || !value["params"].is_object()
                             {
                                 bail!("Invalid browser host request");

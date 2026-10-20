@@ -104,6 +104,16 @@ Input coordinates are browser viewport CSS pixels. `inspect` returns viewport di
 
 Browser commands continue when the window is on another workspace and painting is suspended. Opening another native window for the same document transfers agent browser control to that window. Other documents keep their own browser host.
 
+Embedded downloads wait for a destination. Open **Downloads** in the app and choose **Save** or **Cancel**, or use the same transfers through CLI/MCP:
+
+```sh
+cutboard-native --file diagram.excalidraw browser_download '{"action":"list"}'
+cutboard-native --file diagram.excalidraw browser_download '{"action":"save","downloadId":"download-id","path":"./report.csv"}'
+cutboard-native --file diagram.excalidraw browser_download '{"action":"cancel","downloadId":"download-id"}'
+```
+
+Paths are relative to the agent's working directory. The first destination decision wins; cancellation can also stop an active transfer. Downloads write to private temporary storage beside the destination and publish the completed file without replacing an existing path. A collision leaves the existing file intact. No file is written to your default Downloads folder automatically. Transfers remain available after their iframe is deleted, until the browser helper closes or restarts. The helper retains at most 16 active and 64 completed, failed or cancelled records. Browser commands never retry an unknown outcome; inspect the list after a disconnect. Downloads do not change the drawing or its undo history.
+
 After a browser failure, use **Restart browser** in the app, or call `embed_browser '{"id":"embed-id","operation":"restart"}'`. Restart can target inactive or pending content and requires embedded content to be visible. It recreates all embedded pages, clearing their form/media state while preserving the drawing and undo. It never replays interrupted input. The reply confirms the new local host has loaded and applied the current canvas plans; remote pages may still be loading. Activate the desired embed before sending further input.
 
 Focus an editable field before using `ime`. It supports `preedit` with `text` and a UTF16 `cursor`, `commit` with `text`, `cancel`, `unmark`, and `delete` with UTF16 `offset` and `count` relative to the cursor. Cancel removes the draft; unmark preserves it. Invalid surrogate boundaries and unsupported cursor-only preedit changes return errors. Native text composition uses GPUI's input handler and the same WebKit context.

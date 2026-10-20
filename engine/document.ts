@@ -1343,7 +1343,7 @@ export class DocumentStore {
         if (previous !== JSON.stringify([this.ui.activeEmbedId, this.ui.pendingEmbedActivation, this.ui.selectedIds])) this.revision++;
         return { activated: id !== null, activeEmbedId: this.ui.activeEmbedId, embedActivationDelay: 0, revision: this.revision };
       }
-      case "embed_browser": case "ui.browser_result": throw new EngineError("BROWSER_HOST_UNAVAILABLE", "This operation requires an attached native browser host.");
+      case "embed_browser": case "browser_download": case "ui.browser_result": throw new EngineError("BROWSER_HOST_UNAVAILABLE", "This operation requires an attached native browser host.");
       case "ping": return { ready: true, enginePid: process.pid, filePath: this.filePath, revision: this.revision, engineIdentity: runtimeIdentity, executionOrigin };
       case "commands": return { commands: commandManifest() };
       case "chart_preview": {

@@ -10,12 +10,12 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { z } from "zod";
 import { EngineClient, projectRoot } from "../agent/client";
-import { browserOperationSchema } from "../engine/protocol";
+import { browserDownloadInputSchemas, browserOperationSchema, commandSchemas } from "../engine/protocol";
 import { serializeDocument } from "../engine/files";
 import { createNativeCanvas, newElement, newEmbeddableElement, newIframeElement } from "../engine/upstream";
 
 const browserRequest = z.object({ event: z.literal("browser-request"), requestId: z.uuid(), hostToken: z.uuid(),
-  method: browserOperationSchema, params: z.record(z.string(), z.unknown()) });
+  method: z.union([browserOperationSchema, z.templateLiteral(["download_", z.object(browserDownloadInputSchemas).keyof()])]), params: z.record(z.string(), z.unknown()) });
 const stateSchema = z.object({ revision: z.number(), document: z.unknown(), dirty: z.boolean(), canUndo: z.boolean(), canRedo: z.boolean(),
   ui: z.object({ activeEmbedId: z.string().nullable(), selectedIds: z.array(z.string()) }) });
 
@@ -60,9 +60,9 @@ describe("agent requests to an attached native browser host", () => {
   const image = createNativeCanvas(1, 1).toBuffer("image/png").toString("base64");
   const screenshot = { format: "png", mimeType: "image/png", data: image, width: 1, height: 1 };
 
-  async function cli(params: Record<string, unknown>) {
+  async function cli(params: Record<string, unknown>, method = "embed_browser") {
     const child = Bun.spawn([process.execPath, join(projectRoot, "agent/cli.ts"), "--socket", socket, "--file", file,
-      "--no-start", "--json", "call", "embed_browser", JSON.stringify(params)], {
+      "--no-start", "--json", "call", method, JSON.stringify(params)], {
       cwd: directory, env: environment, stdin: "ignore", stdout: "pipe", stderr: "pipe",
     });
     const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
@@ -392,5 +392,86 @@ describe("agent requests to an attached native browser host", () => {
     await respond(request, { currentWindow: true });
     await expect(fresh).resolves.toEqual({ currentWindow: true });
     expect(await state()).toMatchObject({ dirty: false, canUndo: false, canRedo: true });
+  });
+
+  test("CLI and MCP control downloads after iframe deletion without changing drawing state or history", async () => {
+    const scene = z.object({ elements: z.array(z.object({ id: z.string(), isDeleted: z.boolean() })) }).parse(await engine.call("get_scene"));
+    await engine.call("delete_elements", { ids: scene.elements.filter(element => !element.isDeleted).map(element => element.id) });
+    await engine.call("save");
+    const before = await state();
+    expect(z.object({ elements: z.array(z.object({ isDeleted: z.boolean() })) }).parse(before.document).elements.every(element => element.isDeleted)).toBe(true);
+    const tools = await mcp.listTools(), tool = tools.tools.find(tool => tool.name === "browser_download");
+    expect(tool?.inputSchema.type).toBe("object");
+    expect(tool?.inputSchema.properties).toHaveProperty("action");
+    expect(JSON.stringify(tool?.inputSchema.properties?.action)).toContain('"save"');
+    expect(tool?.description).toContain("outlive their iframe");
+
+    for (const params of [
+      { action: "list", downloadId: "unexpected" }, { action: "list", path: "/tmp/unrequested" },
+      { action: "save", downloadId: "missing-path" }, { action: "save", path: "/tmp/missing-id" },
+      { action: "cancel" }, { action: "cancel", downloadId: "one", path: "/tmp/unrequested" },
+      { action: "save", downloadId: "one", path: "/tmp/null\0path" }, { action: "evaluate" },
+      { action: "list", id: "deleted-iframe" },
+    ]) await expect(engine.call("browser_download", params)).rejects.toMatchObject({ code: "INVALID_PARAMS" });
+    expect(commandSchemas.browser_download.safeParse({ action: "save", downloadId: "one", path: "relative.svg" }).success).toBe(false);
+    const invalid = await mcp.callTool({ name: "browser_download", arguments: { action: "cancel", downloadId: "one", path: "/tmp/unrequested" } });
+    expect(invalid.isError).toBe(true); expect(JSON.stringify(invalid.content)).toContain("INVALID_PARAMS");
+    await expect(engine.call("browser_download", { action: "list", expectedRevision: before.revision - 1 })).rejects.toMatchObject({ code: "REVISION_CONFLICT" });
+    expect(await state()).toEqual(before);
+
+    const record = { id: `${randomUUID()}:1`, uri: "blob:https://local.fixture/owned", suggestedName: "logo.svg", status: "requested",
+      destination: null, receivedBytes: 0, totalBytes: null, error: null };
+    const listing = cli({ action: "list", expectedRevision: before.revision }, "browser_download");
+    const list = await host.request();
+    expect(list).toMatchObject({ method: "download_list", params: {} });
+    expect(list.params).toEqual({});
+    expect(await bounded(state())).toEqual(before);
+    await respond(list, { downloads: [record] });
+    const listed = await listing;
+    expect(listed).toMatchObject({ code: 0, stderr: "" });
+    expect(JSON.parse(listed.stdout)).toEqual({ downloads: [record] });
+
+    const saving = mcp.callTool({ name: "browser_download", arguments: { action: "save", downloadId: record.id, path: "exports/logo.svg" } });
+    const save = await host.request(), path = join(directory, "exports/logo.svg");
+    expect(save).toMatchObject({ method: "download_save", params: { downloadId: record.id, path } });
+    expect(save.params).not.toHaveProperty("id");
+    const saved = { ...record, status: "in_progress", destination: path };
+    await respond(save, { download: saved });
+    const savedReply = await saving;
+    expect(savedReply.isError).not.toBe(true); expect(savedReply.structuredContent).toEqual({ download: saved });
+
+    const cancelled = cli({ action: "cancel", downloadId: record.id }, "browser_download");
+    const cancel = await host.request();
+    expect(cancel).toMatchObject({ method: "download_cancel", params: { downloadId: record.id } });
+    await respond(cancel, { download: { ...saved, status: "cancelled" } });
+    const cancelledReply = await cancelled;
+    expect(cancelledReply).toMatchObject({ code: 0, stderr: "" });
+    expect(JSON.parse(cancelledReply.stdout)).toEqual({ download: { ...saved, status: "cancelled" } });
+    expect(await state()).toEqual(before);
+  }, 15_000);
+
+  test("download failures and host loss keep unknown outcomes explicit and never replay decisions", async () => {
+    const before = await state();
+    const saving = mcp.callTool({ name: "browser_download", arguments: { action: "save", downloadId: "already-decided", path: "exists.svg" } });
+    const save = await host.request();
+    await completion.call("ui.browser_result", { requestId: save.requestId, hostToken: save.hostToken,
+      error: { code: "DOWNLOAD_DECIDED", message: "This download already has a destination" } });
+    const rejected = await saving;
+    expect(rejected.isError).toBe(true); expect(JSON.stringify(rejected.content)).toContain("DOWNLOAD_DECIDED");
+    const cancelled = engine.call("browser_download", { action: "cancel", downloadId: "pending-owned" }).catch(error => error);
+    const old = await host.request();
+    expect(old.method).toBe("download_cancel");
+    host.socket.destroy();
+    expect(await bounded(cancelled)).toMatchObject({ code: "BROWSER_DISCONNECTED", message: expect.stringContaining("outcome is unknown") });
+    await expect(engine.call("browser_download", { action: "list" })).rejects.toMatchObject({ code: "BROWSER_UNAVAILABLE" });
+    host = await reverseHost(socket); hostSockets.push(host.socket);
+    const listing = engine.call("browser_download", { action: "list" });
+    const request = await host.request();
+    expect(request).toMatchObject({ method: "download_list", params: {} });
+    expect(request.requestId).not.toBe(old.requestId);
+    await expect(respond(old, { download: { id: "pending-owned", status: "cancelled" } })).rejects.toMatchObject({ code: "BROWSER_HOST_MISMATCH" });
+    await respond(request, { downloads: [] });
+    await expect(listing).resolves.toEqual({ downloads: [] });
+    expect(await state()).toEqual(before);
   });
 });

@@ -40,7 +40,7 @@ export async function withBrowser(run: (host: {
   events: Array<Record<string, unknown>>;
   nativeWindows: () => Promise<Array<{ width: number; height: number; overrideRedirect: boolean; inputRectangles: number; focused: boolean; opacity: number | null }>>;
   finish: () => Promise<number>;
-}) => Promise<void>) {
+}) => Promise<void>, options: { env?: Record<string, string> } = {}) {
   const directory = await mkdtemp(join(tmpdir(), "cutboard-browser-test-"));
   await mkdir(join(directory, "run"), { mode: 0o700 });
   const environment = Object.fromEntries(Object.entries(Bun.env).filter((entry): entry is [string, string] => typeof entry[1] === "string"));
@@ -49,7 +49,7 @@ export async function withBrowser(run: (host: {
   }
   const child = Bun.spawn([python, join(project, "browser/host.py")], {
     cwd: directory, stdin: "pipe", stdout: "pipe", stderr: "pipe",
-    env: { ...environment, XDG_DATA_HOME: join(directory, "data"), XDG_STATE_HOME: join(directory, "state"), XDG_CACHE_HOME: join(directory, "cache"), XDG_RUNTIME_DIR: join(directory, "run"), GDK_BACKEND: environment.WAYLAND_DISPLAY ? "wayland" : "x11", CUTBOARD_BROWSER_TRACE: "1" },
+    env: { ...environment, XDG_DATA_HOME: join(directory, "data"), XDG_STATE_HOME: join(directory, "state"), XDG_CACHE_HOME: join(directory, "cache"), XDG_RUNTIME_DIR: join(directory, "run"), GDK_BACKEND: environment.WAYLAND_DISPLAY ? "wayland" : "x11", CUTBOARD_BROWSER_TRACE: "1", ...options.env },
   });
   const owned = new Set<number>();
   const rememberDescendants = async () => {

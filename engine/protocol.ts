@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { lstatSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, extname, join, resolve } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path";
 import { z } from "zod";
 import { FONT_FAMILY, IMAGE_MIME_TYPES } from "@excalidraw/common";
 import { assetImportSchema } from "./assets";
@@ -43,6 +43,13 @@ export const browserInputSchemas = {
 } as const;
 export const browserOperationSchema = z.object(browserInputSchemas).keyof();
 const browserInput = z.union(Object.values(browserInputSchemas));
+const downloadId = z.string().min(1);
+export const browserDownloadInputSchemas = {
+  list: z.object({}).strict(),
+  save: z.object({ downloadId, path: z.string().min(1).refine(path => path.isWellFormed() && !path.includes("\0") && isAbsolute(path), "Download destinations must be absolute paths without null characters") }).strict(),
+  cancel: z.object({ downloadId }).strict(),
+} as const;
+const browserDownloadAction = z.object(browserDownloadInputSchemas).keyof();
 const ids = z.array(z.string().min(1)).max(100_000);
 const revision = { expectedRevision: z.number().int().nonnegative().optional() };
 const command = <T extends z.ZodRawShape>(shape: T) => z.object({ ...shape, ...revision });
@@ -80,6 +87,11 @@ export const commandSchemas = {
   set_active_embed: command({ id: z.string().min(1).nullable(), activationToken: z.string().min(1).optional() }),
   "ui.embed_fullscreen": command({ id: z.string().min(1) }),
   embed_browser: command({ id: z.string().min(1), operation: browserOperationSchema, input: browserInput.optional() }),
+  browser_download: command({ action: browserDownloadAction, downloadId: downloadId.optional(), path: browserDownloadInputSchemas.save.shape.path.optional() }).strict()
+    .superRefine(({ action, expectedRevision: _revision, ...input }, context) => {
+      const result = browserDownloadInputSchemas[action].safeParse(input);
+      if (!result.success) for (const issue of result.error.issues) context.addIssue({ code: "custom", path: issue.path, message: issue.message });
+    }),
   get_locales: empty,
   set_language: command({ code: z.string().min(1).max(64) }),
   inspect_file: command({ path: z.string().min(1) }),
@@ -204,6 +216,7 @@ const descriptions: Record<string, string> = {
   generation_claim: "Explicitly transfer a pending job to this persistent RPC or MCP connection. The former owner can no longer stream, finish or cancel it, and its disconnect cannot cancel the claimed job. Keep this connection open until generation_finish or generation_cancel.",
   set_active_embed: "Activate ready, approved, unlocked embedded content by id, or pass null to return keyboard input to the canvas. Omit activationToken for explicit immediate activation. Native hosts acknowledge a pending quick click with its token after readyAt; stale tokens are ignored. This does not change saved content or drawing history.",
   embed_browser: "Send pointer, key, scroll or IME input to the active interactive embedded page, enter or exit fullscreen with input:{enabled:boolean}, inspect displayed content, capture a screenshot, or explicitly restart the document's browser helper. IME preedit cursors and delete offsets/counts use UTF16 units. Requires an attached native browser host and an eligible unlocked embed id. Fullscreen also requires an active interactive target and returns {fullscreenId:string|null}. Inspect and screenshot allow inactive or pending generation displays without activating them. Restart also allows these displays; its input must be empty, and it discards all embedded pages' ephemeral state without replaying input. Returns the actual browser operation result; does not add drawing history.",
+  browser_download: "List, save or cancel downloads held by the attached native browser. action:list accepts no downloadId or path and returns {downloads:[records]}; action:save requires downloadId and path and returns {download:record}; action:cancel requires downloadId without path and returns {download:record}. CLI/MCP paths are resolved relative to the caller; destinations must not already exist and are never overwritten. Downloads can outlive their iframe and need no selected or active embed. Native UI and agents share the same pending download; the first destination decision wins, and cancel can also stop an in-progress transfer. This changes neither the drawing nor its history. Disconnects and timeouts can have an unknown outcome; inspect the download list before deciding what to do next.",
   get_state: "Read the complete document, UI state, rendered layers, revision, and save status. Pass sinceRevision to avoid unchanged snapshots.",
   get_scene: "Read Excalidraw elements, files, and app state. Optional element ids or type filter.",
   create_elements: "Create upstream Excalidraw element skeletons. Supports labels and bound arrow endpoints. The entire call is one undo step.",

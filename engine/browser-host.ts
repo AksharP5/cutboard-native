@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
-import { EngineError, browserInputSchemas, browserOperationSchema } from "./protocol";
+import { EngineError, browserDownloadInputSchemas, browserInputSchemas, browserOperationSchema, commandSchemas } from "./protocol";
 export { browserInputSchemas } from "./protocol";
 const requestSchema = z.object({ id: z.string().min(1), operation: browserOperationSchema,
   input: z.unknown().optional() }).strict();
@@ -12,7 +12,7 @@ export type BrowserOperation = keyof typeof browserInputSchemas;
 export type BrowserHostRequest = {
   event: "browser-request";
   requestId: string;
-  method: BrowserOperation;
+  method: BrowserOperation | `download_${keyof typeof browserDownloadInputSchemas}`;
   params: Record<string, unknown>;
 };
 type Host = { owner: string; send: (request: BrowserHostRequest) => void };
@@ -54,6 +54,17 @@ export class BrowserHostBroker {
     const { id, operation } = request.data;
     const params = browserInputSchemas[operation].safeParse(request.data.input === undefined ? {} : request.data.input);
     if (!params.success) throw new EngineError("INVALID_PARAMS", params.error.message);
+    return this.dispatch(operation, { id, ...params.data }, signal);
+  }
+
+  async requestDownload(input: unknown, signal?: AbortSignal): Promise<unknown> {
+    const request = commandSchemas.browser_download.safeParse(input);
+    if (!request.success) throw new EngineError("INVALID_PARAMS", request.error.message);
+    const { action, expectedRevision: _revision, ...params } = request.data;
+    return this.dispatch(`download_${action}`, params, signal);
+  }
+
+  private async dispatch(method: BrowserHostRequest["method"], params: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {
     if (signal?.aborted) throw new EngineError("CANCELLED", "The browser request was cancelled before dispatch");
     const host = this.host;
     if (this.closed || !host) throw new EngineError("BROWSER_UNAVAILABLE", "No native browser host is attached; open the document in Cutboard Native");
@@ -66,7 +77,7 @@ export class BrowserHostBroker {
       this.pending.set(requestId, { host, resolve, reject, timer, signal, abort });
       signal?.addEventListener("abort", abort, { once: true });
       if (signal?.aborted) { abort(); return; }
-      try { host.send({ event: "browser-request", requestId, method: operation, params: { id, ...params.data } }); }
+      try { host.send({ event: "browser-request", requestId, method, params }); }
       catch (error) {
         this.disconnect(host, `The native browser transport failed after dispatch: ${error instanceof Error ? error.message : String(error)}.`);
       }

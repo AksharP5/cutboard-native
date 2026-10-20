@@ -1,6 +1,7 @@
 mod action_form;
 mod asset_panel;
 mod assets;
+mod browser_downloads;
 mod browser_fullscreen;
 mod browser_input;
 mod chart_panel;
@@ -239,6 +240,7 @@ struct Editor {
     browser_epoch: u64,
     browser_restart: Option<BrowserRestart>,
     browser_text: browser_input::State,
+    browser_downloads: browser_downloads::State,
     browser_failed: bool,
     browser_fullscreen: Option<String>,
     browser_window_state: browser_fullscreen::WindowState,
@@ -694,6 +696,7 @@ impl Editor {
             browser_epoch: 0,
             browser_restart: None,
             browser_text: Default::default(),
+            browser_downloads: Default::default(),
             browser_failed: false,
             browser_fullscreen: None,
             browser_window_state: Default::default(),
@@ -766,7 +769,11 @@ impl Editor {
                 browser
                     .client
                     .send("ime_subscribe", json!({"enabled":true}))
-                    .map(|_| ())
+                    .and_then(|_| browser.client.send("download_list", json!({})))
+                    .map(|id| {
+                        self.browser_downloads
+                            .track(id, browser_downloads::Request::List)
+                    })
             }
             embeds::Event::Fullscreen(id) => {
                 self.browser_fullscreen = id;
@@ -776,6 +783,7 @@ impl Editor {
                 Ok(())
             }
             embeds::Event::Ime(metadata) => self.browser_text.receive(metadata),
+            embeds::Event::Download(download) => self.receive_download(download),
             embeds::Event::Frame(frame) => browser.receive_frame(frame),
             embeds::Event::Result { id, result } => {
                 let loading = browser.receive_result(id);
@@ -793,6 +801,8 @@ impl Editor {
                         }
                         Err(error) => Err(anyhow::anyhow!("{error}")),
                     }
+                } else if let Some(request) = self.browser_downloads.complete(id) {
+                    self.download_result(request, result)
                 } else if let Some(event) = self.browser_wheels.remove(&id) {
                     if result.as_ref().is_ok_and(|result| {
                         result.as_str().is_some_and(|id| {
@@ -921,17 +931,28 @@ impl Editor {
                     .as_ref()
                     .map(|id| (browser.generation, id.clone(), browser.ime_boundary))
             }));
-        if self
+        let page_ready = self
             .browser
             .as_ref()
             .is_some_and(|browser| browser.loaded())
             || self.browser.is_none()
-            || self.browser_failed
-        {
-            while let Some((request_id, host_token, method, params)) =
+            || self.browser_failed;
+        for _ in 0..self.pending_browser_requests.len() {
+            let Some((request_id, host_token, method, params)) =
                 self.pending_browser_requests.pop_front()
+            else {
+                break;
+            };
+            if page_ready
+                || matches!(
+                    method.as_str(),
+                    "download_list" | "download_save" | "download_cancel"
+                ) && self.browser.as_ref().is_some_and(|browser| browser.ready)
             {
                 self.browser_request(request_id, host_token, method, params);
+            } else {
+                self.pending_browser_requests
+                    .push_back((request_id, host_token, method, params));
             }
         }
         let pending = self
@@ -996,6 +1017,7 @@ impl Editor {
         self.browser_fullscreen = None;
         self.browser_fullscreen_request = None;
         self.browser_text.sync(None);
+        self.browser_downloads.clear();
         if let Some(mut browser) = self.browser.take() {
             self.browser_retired.append(&mut browser.retired);
             if let Some(image) = browser.image.take() {
@@ -1098,11 +1120,30 @@ impl Editor {
         mut params: Value,
     ) {
         let outcome = (|| -> anyhow::Result<u64> {
+            let download = matches!(
+                method.as_str(),
+                "download_list" | "download_save" | "download_cancel"
+            );
             let browser = self
                 .browser
                 .as_ref()
-                .filter(|browser| browser.loaded())
-                .ok_or_else(|| anyhow::anyhow!("The browser is still loading"))?;
+                .filter(|browser| {
+                    if download {
+                        browser.ready
+                    } else {
+                        browser.loaded()
+                    }
+                })
+                .ok_or_else(|| {
+                    anyhow::anyhow!(if self.browser.is_none() {
+                        "The embedded browser is unavailable. Open embedded content first"
+                    } else {
+                        "The embedded browser is still loading"
+                    })
+                })?;
+            if download {
+                return browser.client.send(&method, params);
+            }
             let target = params["id"]
                 .as_str()
                 .ok_or_else(|| anyhow::anyhow!("Browser input has no target"))?;
@@ -2660,12 +2701,28 @@ impl Render for Editor {
                     .flex()
                     .items_center()
                     .gap_3()
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(rgb(p.muted))
-                            .child(self.status.clone()),
+                    .when(
+                        self.browser_downloads.rows().next().is_none()
+                            || window.viewport_size().width >= px(640.),
+                        |view| {
+                            view.child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(p.muted))
+                                    .child(self.status.clone()),
+                            )
+                        },
                     )
+                    .when(self.browser_downloads.rows().next().is_some(), |view| {
+                        view.child(
+                            self.button("downloads", "Downloads", self.browser_downloads.open)
+                                .debug_selector(|| "downloads".into())
+                                .on_click(cx.listener(|editor, _, _, cx| {
+                                    editor.browser_downloads.open = !editor.browser_downloads.open;
+                                    cx.notify();
+                                })),
+                        )
+                    })
                     .child(
                         self.button("help", "?", false)
                             .on_click(cx.listener(|e, _, _, _| {
@@ -3054,6 +3111,9 @@ impl Render for Editor {
             );
         }
         root = root.child(self.auxiliary_panels(window, cx));
+        if self.browser_downloads.open {
+            root = root.child(self.downloads_panel(cx));
+        }
         root = root.child(tool_overflow);
         if self.interface("shortcutsOpen") && self.dialog.is_none() {
             self.dialog = Some(Dialog::Help);

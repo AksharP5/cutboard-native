@@ -84,6 +84,261 @@ fn wait_browser(
 
 #[test]
 #[ignore = "requires XWayland/X11 and installed GTK3, PyGObject and WebKitGTK 4.1"]
+fn native_browser_downloads_save_exact_blob_bytes_without_drawing_changes() {
+    let service = Service::start();
+    let name = format!("embedded-{}.bin", "x".repeat(240));
+    let html = r#"<!doctype html><meta charset="utf-8"><style>html,body{margin:0;background:white}a{position:absolute;left:20px;top:20px;width:200px;height:60px;font:20px sans-serif}</style><a download="embedded.bin">Download binary</a><script>document.querySelector('a').href=URL.createObjectURL(new Blob([Uint8Array.from({length:256},(_,i)=>i)],{type:'application/octet-stream'}))</script>"#.replace("embedded.bin", &name);
+    service.call("create_elements", json!({"elements":[{"id":"page","type":"iframe","x":400,"y":300,"width":340,"height":260,"customData":{"generationData":{"status":"done","html":html}}}]}));
+    service.call("save", json!({}));
+    let platform = gpui_platform::current_platform(true);
+    let mut app = TestAppContext::build_with_renderer(
+        TestDispatcher::new(79),
+        Some("native_embed_downloads"),
+        platform.text_system(),
+        Box::new(gpui_platform::current_headless_renderer),
+        assets::Assets,
+    );
+    let _shutdown = QuitOnDrop(app.clone());
+    text_input::register_fonts(app.text_system()).unwrap();
+    app.update(text_input::bind_keys);
+    let (client, events) = service.client();
+    let (editor, cx) = app.add_window_view(|window, cx| service.editor(client, events, window, cx));
+    cx.simulate_resize(size(px(1440.), px(900.)));
+    wait_browser(cx, &editor, "download page loaded", |e| {
+        e.browser.as_ref().is_some_and(|browser| browser.loaded())
+    });
+    service.call("set_active_embed", json!({"id":"page"}));
+    wait_browser(cx, &editor, "download page active", |e| {
+        e.browser
+            .as_ref()
+            .is_some_and(|browser| browser.active_id.as_deref() == Some("page"))
+    });
+    let before = service.call("get_state", json!({}));
+    cx.simulate_click(point(px(470.), px(350.)), Modifiers::none());
+    wait_browser(cx, &editor, "blob destination prompt", |e| {
+        e.browser_downloads
+            .rows()
+            .any(|download| download.status == browser_downloads::Status::Requested)
+    });
+    assert!(
+        !cx.did_prompt_for_new_path(),
+        "An agent may decide the destination without an orphaned OS picker"
+    );
+    let id = cx.read_entity(&editor, |e, _| {
+        let download = e.browser_downloads.rows().next().unwrap();
+        assert_eq!(download.suggested_name, name);
+        download.id.clone()
+    });
+    assert!(cx.debug_bounds("browser-downloads").is_some());
+    if let Some(directory) = std::env::var_os("CUTBOARD_CAPTURE_DIR") {
+        cx.simulate_resize(size(px(476.), px(900.)));
+        wait_browser(cx, &editor, "narrow download prompt", |e| {
+            f64::from(e.bounds.get().size.width) == 476.
+        });
+        let directory = PathBuf::from(directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        capture(cx, "narrow downloads popover")
+            .save(directory.join("embed-downloads-476-gpu.png"))
+            .unwrap();
+        cx.simulate_resize(size(px(1440.), px(900.)));
+        wait_browser(cx, &editor, "restored download viewport", |e| {
+            f64::from(e.bounds.get().size.width) == 1440.
+        });
+    }
+    let save = cx.debug_bounds("download-save").unwrap();
+    cx.simulate_click(save.center(), Modifiers::none());
+    assert!(cx.did_prompt_for_new_path());
+    let existing = service.directory.join("existing.bin");
+    std::fs::write(&existing, b"keep existing bytes").unwrap();
+    cx.simulate_new_path_selection(|suggested| {
+        assert!(suggested.is_absolute());
+        Some(existing.clone())
+    });
+    wait_browser(cx, &editor, "existing destination rejected", |e| {
+        e.error
+            .as_ref()
+            .is_some_and(|error| error.contains("exist"))
+    });
+    assert_eq!(std::fs::read(&existing).unwrap(), b"keep existing bytes");
+    assert!(cx.read_entity(&editor, |e, _| e.browser_downloads.requested(&id)));
+    assert!(!cx.did_prompt_for_new_path());
+    cx.update(|_, cx| editor.update(cx, |e, _| e.error = None));
+    draw(cx, &editor);
+    let save = cx.debug_bounds("download-save").unwrap();
+    cx.simulate_click(save.center(), Modifiers::none());
+    let saved = service.directory.join("saved.bin");
+    cx.simulate_new_path_selection(|_| Some(saved.clone()));
+    wait_browser(cx, &editor, "download finished", |e| {
+        e.browser_downloads.rows().any(|download| {
+            download.id == id && download.status == browser_downloads::Status::Finished
+        })
+    });
+    assert_eq!(
+        std::fs::read(&saved).unwrap(),
+        (0..=255_u8).collect::<Vec<_>>()
+    );
+
+    // An agent can save while the human picker is open. Its decision wins;
+    // cancelling that stale picker must not cancel the agent's transfer.
+    cx.simulate_click(point(px(470.), px(350.)), Modifiers::none());
+    wait_browser(cx, &editor, "second blob requested", |e| {
+        e.browser_downloads.rows().any(|download| {
+            download.id != id && download.status == browser_downloads::Status::Requested
+        })
+    });
+    let second = cx.read_entity(&editor, |e, _| {
+        e.browser_downloads
+            .rows()
+            .find(|download| {
+                download.id != id && download.status == browser_downloads::Status::Requested
+            })
+            .unwrap()
+            .id
+            .clone()
+    });
+    let save = cx.debug_bounds("download-save").unwrap();
+    cx.simulate_click(save.center(), Modifiers::none());
+    assert!(cx.did_prompt_for_new_path());
+    let agent_path = service.directory.join("agent.bin");
+    let socket = service.socket.clone();
+    let input = json!({"action":"save","downloadId":second,"path":agent_path});
+    let agent = std::thread::spawn(move || ipc::request(&socket, "browser_download", input));
+    wait_browser(cx, &editor, "agent saves during native picker", |e| {
+        agent.is_finished()
+            && e.browser_downloads.rows().any(|download| {
+                download.id == second && download.status == browser_downloads::Status::Finished
+            })
+    });
+    let result = agent.join().unwrap().unwrap();
+    assert_eq!(result["download"]["id"], second);
+    assert!(matches!(
+        result["download"]["status"].as_str(),
+        Some("in_progress" | "finished")
+    ));
+    cx.simulate_new_path_selection(|_| None);
+    cx.run_until_parked();
+    assert_eq!(
+        std::fs::read(&agent_path).unwrap(),
+        (0..=255_u8).collect::<Vec<_>>()
+    );
+    assert!(cx.read_entity(&editor, |e, _| {
+        e.browser_downloads.rows().any(|download| {
+            download.id == second && download.status == browser_downloads::Status::Finished
+        }) && e.error.is_none()
+    }));
+    cx.simulate_click(point(px(470.), px(350.)), Modifiers::none());
+    wait_browser(cx, &editor, "native cancellation destination prompt", |e| {
+        e.browser_downloads
+            .rows()
+            .any(|download| download.status == browser_downloads::Status::Requested)
+    });
+    let cancel = cx.debug_bounds("download-cancel").unwrap();
+    cx.simulate_click(cancel.center(), Modifiers::none());
+    wait_browser(cx, &editor, "native download cancelled", |e| {
+        e.browser_downloads
+            .rows()
+            .any(|download| download.status == browser_downloads::Status::Cancelled)
+    });
+    assert!(!cx.did_prompt_for_new_path());
+    let after_downloads = service.call("get_state", json!({}));
+    for field in ["document", "dirty", "canUndo", "canRedo"] {
+        assert_eq!(
+            after_downloads[field], before[field],
+            "Downloads must not change {field}"
+        );
+    }
+
+    // Global commands remain usable after the source embed is deleted.
+    service.call("delete_elements", json!({"ids":["page"]}));
+    wait_browser(cx, &editor, "embed deletion observed", |e| {
+        !e.elements().any(|element| element["id"] == "page")
+    });
+    let socket = service.socket.clone();
+    let list = std::thread::spawn(move || {
+        ipc::request(&socket, "browser_download", json!({"action":"list"}))
+    });
+    wait_browser(cx, &editor, "global downloads after embed deletion", |_| {
+        list.is_finished()
+    });
+    assert_eq!(
+        list.join().unwrap().unwrap()["downloads"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    service.call("undo", json!({}));
+    let after = service.call("get_state", json!({}));
+    assert_eq!(after["dirty"], before["dirty"]);
+    assert_eq!(after["canUndo"], before["canUndo"]);
+    assert_eq!(after["document"]["files"], before["document"]["files"]);
+    assert_eq!(
+        service.call("get_scene", json!({}))["elements"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    service.call("set_active_embed", json!({"id":"page"}));
+    wait_browser(cx, &editor, "restored download page active", |e| {
+        e.browser
+            .as_ref()
+            .is_some_and(|browser| browser.active_id.as_deref() == Some("page"))
+    });
+    cx.simulate_click(point(px(470.), px(350.)), Modifiers::none());
+    wait_browser(cx, &editor, "restart fixture blob requested", |e| {
+        e.browser_downloads
+            .rows()
+            .any(|download| download.status == browser_downloads::Status::Requested)
+    });
+    let (old_epoch, pending) = cx.read_entity(&editor, |e, _| {
+        (
+            e.browser_epoch,
+            e.browser_downloads
+                .rows()
+                .find(|download| download.status == browser_downloads::Status::Requested)
+                .unwrap()
+                .clone(),
+        )
+    });
+    let save = cx.debug_bounds("download-save").unwrap();
+    cx.simulate_click(save.center(), Modifiers::none());
+    assert!(cx.did_prompt_for_new_path());
+    cx.update(|window, cx| editor.update(cx, |e, cx| e.restart_browser(None, window, cx)));
+    wait_browser(
+        cx,
+        &editor,
+        "new helper ready while old picker remains",
+        |e| {
+            e.browser_epoch != old_epoch
+                && e.browser_restart.is_none()
+                && e.browser.as_ref().is_some_and(|browser| browser.loaded())
+        },
+    );
+    cx.update(|window, cx| {
+        editor.update(cx, |e, cx| {
+            assert!(!e.browser_event(
+                old_epoch,
+                embeds::Event::Download(pending.clone()),
+                window,
+                cx
+            ));
+            assert!(e.browser_downloads.rows().next().is_none());
+        })
+    });
+    let stale_path = service.directory.join("stale-picker.bin");
+    cx.simulate_new_path_selection(|_| Some(stale_path.clone()));
+    cx.run_until_parked();
+    assert!(!stale_path.exists());
+    assert!(
+        cx.read_entity(&editor, |e, _| e.browser_downloads.rows().next().is_none()
+            && e.error.is_none())
+    );
+}
+
+#[test]
+#[ignore = "requires XWayland/X11 and installed GTK3, PyGObject and WebKitGTK 4.1"]
 fn native_opaque_embed_receives_real_pointer_and_keyboard_without_canvas_edits() {
     let service = Service::start();
     fixture(&service, false);

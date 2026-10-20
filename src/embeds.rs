@@ -74,6 +74,7 @@ pub enum Event {
     Ready,
     Fullscreen(Option<String>),
     Ime(crate::browser_input::Metadata),
+    Download(crate::browser_downloads::Download),
     Frame(Frame),
     Result {
         id: u64,
@@ -358,7 +359,8 @@ impl Drop for Browser {
         let process = self.process.clone();
         // EOF/close normally tears WebKit down; bound shutdown if the child hangs.
         std::thread::spawn(move || {
-            for _ in 0..20 {
+            // Allow the helper's two-second download-cancellation grace to finish.
+            for _ in 0..60 {
                 let finished = process
                     .lock()
                     .ok()
@@ -416,6 +418,9 @@ fn receive(
                     .clone(),
             )?),
             Some("ime") => Event::Ime(serde_json::from_value(message)?),
+            Some("download") => Event::Download(crate::browser_downloads::Download::parse(
+                message["download"].clone(),
+            )?),
             Some("error") => Event::Error(format!(
                 "{}: {}",
                 message["error"]["code"]
@@ -448,6 +453,31 @@ fn receive(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browser_stream_decodes_bounded_download_records() {
+        let (sender, receiver) = async_channel::unbounded();
+        let pending = Mutex::new(HashSet::new());
+        let record = json!({"id":"11111111-1111-4111-8111-111111111111","uri":"blob:local","suggestedName":"data.bin","status":"requested","destination":null,"receivedBytes":0,"totalBytes":256,"error":null});
+        let message = format!("{}\n", json!({"event":"download","download":record}));
+        receive(message.as_bytes(), &sender, &pending).unwrap();
+        let Event::Download(download) = receiver.try_recv().unwrap() else {
+            panic!("Expected download event");
+        };
+        assert_eq!(download.suggested_name, "data.bin");
+        assert_eq!(download.total_bytes, Some(256));
+        for (key, value) in [
+            ("id", json!("not-a-uuid")),
+            ("receivedBytes", json!(-1)),
+            ("suggestedName", json!("x".repeat(256))),
+            ("status", json!("unknown")),
+        ] {
+            let mut record = record.clone();
+            record[key] = value;
+            let message = format!("{}\n", json!({"event":"download","download":record}));
+            assert!(receive(message.as_bytes(), &sender, &pending).is_err());
+        }
+    }
 
     #[test]
     fn browser_stream_preserves_frame_bytes_and_rejects_invalid_lengths() {

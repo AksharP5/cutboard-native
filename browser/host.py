@@ -6,9 +6,12 @@ import io
 import json
 import math
 import os
+import shutil
 import signal
+import stat
 import sys
 import tempfile
+import uuid
 from dataclasses import dataclass
 from collections import deque
 
@@ -16,6 +19,42 @@ MAX_FRAME_BYTES = 64 * 1024 * 1024
 MAX_DIMENSION = 16384
 MAX_REQUEST_BYTES = 32 * 1024 * 1024
 MAX_QUEUED_REQUESTS = 64
+MAX_ACTIVE_DOWNLOADS = 16
+MAX_TERMINAL_DOWNLOADS = 64
+
+
+def metadata_text(value, limit):
+    text = value if isinstance(value, str) else ""
+    return text.replace("\0", "").encode("utf-8", "replace")[:limit].decode("utf-8", "ignore")
+
+
+def download_name(value):
+    name = metadata_text(value, 4096).replace("\\", "/").rsplit("/", 1)[-1]
+    name = metadata_text("".join(character for character in name if ord(character) >= 32), 255)
+    return name if name and name not in (".", "..") else "download"
+
+
+@dataclass
+class DownloadTransfer:
+    id: str
+    download: object | None
+    uri: str
+    suggested_name: str = "download"
+    status: str = "requested"
+    destination: str | None = None
+    received_bytes: int = 0
+    total_bytes: int | None = None
+    error: str | None = None
+    progress_source: int | None = None
+    emitted: dict | None = None
+    staging: str | None = None
+    staging_identity: tuple[int, int] | None = None
+
+    def record(self):
+        return {"id": self.id, "uri": self.uri, "suggestedName": self.suggested_name,
+                "status": self.status, "destination": self.destination,
+                "receivedBytes": self.received_bytes, "totalBytes": self.total_bytes,
+                "error": self.error}
 
 
 def output(message, pixels=None, max_bytes=None):
@@ -143,7 +182,7 @@ def main():
             gi.require_version("Gdk", "3.0")
             gi.require_version("WebKit2", "4.1")
             import cairo
-            from gi.repository import Gdk, GLib, Gtk, WebKit2
+            from gi.repository import Gdk, Gio, GLib, Gtk, WebKit2
         except (ImportError, ValueError) as error:
             output({"event": "error", "error": {"code": "UNAVAILABLE", "message": "WebKitGTK 4.1, GTK3, PyGObject and Pycairo are required: " + str(error)}})
             return 1
@@ -278,6 +317,7 @@ def main():
         class Host:
             def __init__(self):
                 self.closed = False
+                self.stopped = False
                 self.viewport = None
                 self.zoom = 1.0
                 self.serial = 0
@@ -302,7 +342,11 @@ def main():
                 self.ime_serial = 0
                 self.ime_idle = None
                 self.ime_dirty = False
+                self.downloads = {}
+                self.live_downloads = {}
+                self.close_timeout = None
                 self.context = WebKit2.WebContext.new_ephemeral()
+                self.context.connect("download-started", self.download_started)
                 self.view = WebKit2.WebView(web_context=self.context)
                 self.view.get_settings().set_hardware_acceleration_policy(WebKit2.HardwareAccelerationPolicy.NEVER)
                 self.view.get_settings().set_enable_write_console_messages_to_stdout(False)
@@ -350,6 +394,161 @@ def main():
                 else:
                     payload["event"] = "error"
                 output(payload)
+
+            def emit_download(self, transfer):
+                record = transfer.record()
+                if not self.closed and transfer.id in self.downloads and record != transfer.emitted:
+                    transfer.emitted = record
+                    output({"event": "download", "download": record})
+
+            def refresh_download(self, transfer):
+                download = transfer.download
+                if download is None:
+                    return
+                transfer.received_bytes = max(0, download.get_received_data_length())
+                response = download.get_response()
+                length = response.get_content_length() if response is not None else -1
+                transfer.total_bytes = length if length >= 0 else None
+
+            def flush_download(self, transfer):
+                transfer.progress_source = None
+                self.refresh_download(transfer)
+                self.emit_download(transfer)
+                return False
+
+            def received_download(self, _download, _length, transfer):
+                if self.closed or transfer.status not in ("requested", "in_progress"):
+                    return
+                if transfer.progress_source is None:
+                    transfer.progress_source = GLib.timeout_add(100, self.flush_download, transfer)
+
+            def terminal_download(self, transfer, status, error=None):
+                if transfer.status in ("finished", "failed", "cancelled"):
+                    return
+                if transfer.progress_source is not None:
+                    GLib.source_remove(transfer.progress_source)
+                    transfer.progress_source = None
+                self.refresh_download(transfer)
+                if error and transfer.staging is not None:
+                    error = error.replace(os.path.join(transfer.staging, "payload"), transfer.destination)
+                    error = error.replace(transfer.staging, os.path.dirname(transfer.destination))
+                transfer.status, transfer.error = status, metadata_text(error, 2048) if error else None
+                self.emit_download(transfer)
+                terminal = [key for key, value in self.downloads.items()
+                            if value.status not in ("requested", "in_progress")]
+                for key in terminal[:-MAX_TERMINAL_DOWNLOADS]:
+                    del self.downloads[key]
+
+            def failed_download(self, _download, error, transfer):
+                self.terminal_download(transfer, "failed", str(error))
+
+            def finished_download(self, _download, transfer):
+                self.refresh_download(transfer)
+                if transfer.status == "in_progress":
+                    try:
+                        # WebKit's Soup backend can delete an existing destination
+                        # even with allow_overwrite=False. It only sees our private
+                        # staging path; this link is the no-replace publication.
+                        os.link(os.path.join(transfer.staging, "payload"), transfer.destination)
+                    except OSError as error:
+                        self.terminal_download(transfer, "failed", str(error))
+                    else:
+                        self.terminal_download(transfer, "finished")
+                self.emit_download(transfer)
+                transfer.download = None
+                self.cleanup_download(transfer)
+                self.live_downloads.pop(transfer.id, None)
+                if self.closed and not self.live_downloads:
+                    GLib.idle_add(self.finish_close)
+
+            def cleanup_download(self, transfer):
+                if transfer.staging is None:
+                    return
+                try:
+                    current = os.lstat(transfer.staging)
+                    if not stat.S_ISDIR(current.st_mode) or (current.st_dev, current.st_ino) != transfer.staging_identity:
+                        raise OSError("The owned download staging directory changed")
+                    shutil.rmtree(transfer.staging)
+                    transfer.staging = None
+                    transfer.staging_identity = None
+                except OSError as error:
+                    print("Download staging cleanup failed: " + str(error), file=sys.stderr)
+
+            def decide_download(self, _download, suggested_name, transfer):
+                # Returning True suppresses WebKit's default Downloads/HOME write.
+                # An earlier save/cancel is authoritative, even before this response.
+                transfer.suggested_name = download_name(suggested_name)
+                if transfer.status == "in_progress":
+                    # A pre-response destination is stored by WebKit, but its
+                    # deferred destination callback exists only at this signal.
+                    _download.set_destination(Gio.File.new_for_path(os.path.join(transfer.staging, "payload")).get_uri())
+                elif transfer.status in ("failed", "cancelled"):
+                    _download.cancel()
+                self.refresh_download(transfer)
+                self.emit_download(transfer)
+                return True
+
+            def download_started(self, _context, download):
+                request = download.get_request()
+                transfer = DownloadTransfer(str(uuid.uuid4()), download,
+                                            metadata_text(request.get_uri() if request else "", 4096))
+                active = len(self.live_downloads)
+                self.downloads[transfer.id] = transfer
+                # Display history can evict a cancelled record before WebKit's
+                # asynchronous finished signal releases its files and live slot.
+                self.live_downloads[transfer.id] = transfer
+                download.connect("decide-destination", self.decide_download, transfer)
+                download.connect("received-data", self.received_download, transfer)
+                download.connect("failed", self.failed_download, transfer)
+                download.connect("finished", self.finished_download, transfer)
+                if self.closed or active >= MAX_ACTIVE_DOWNLOADS:
+                    self.terminal_download(transfer, "failed", "DOWNLOAD_LIMIT: At most 16 downloads may be active")
+                    download.cancel()
+
+            def find_download(self, params):
+                identity = string(params, "downloadId")
+                transfer = self.downloads.get(identity)
+                if transfer is None:
+                    raise RequestError("NOT_FOUND", "No retained download has this id")
+                return transfer
+
+            def save_download(self, params):
+                fields(params, {"downloadId", "path"})
+                transfer = self.find_download(params)
+                if transfer.status != "requested":
+                    raise RequestError("DOWNLOAD_DECIDED", "The download already has a save or cancel decision")
+                path = string(params, "path")
+                try:
+                    path_bytes = path.encode("utf-8")
+                except UnicodeError:
+                    raise RequestError("INVALID_PARAMS", "path must contain valid Unicode") from None
+                if not os.path.isabs(path) or "\0" in path or len(path_bytes) > 4096:
+                    raise RequestError("INVALID_PARAMS", "path must be an absolute filesystem path of at most 4096 UTF-8 bytes without NUL")
+                if os.path.lexists(path):
+                    raise RequestError("FILE_EXISTS", "The download destination already exists")
+                transfer.status, transfer.destination = "in_progress", path
+                try:
+                    transfer.staging = tempfile.mkdtemp(prefix=".cutboard-download-", dir=os.path.dirname(path))
+                    current = os.lstat(transfer.staging)
+                    transfer.staging_identity = (current.st_dev, current.st_ino)
+                except OSError as error:
+                    self.terminal_download(transfer, "failed", str(error))
+                    transfer.download.cancel()
+                    return {"download": transfer.record()}
+                transfer.download.set_allow_overwrite(False)
+                transfer.download.set_destination(Gio.File.new_for_path(os.path.join(transfer.staging, "payload")).get_uri())
+                self.refresh_download(transfer)
+                self.emit_download(transfer)
+                return {"download": transfer.record()}
+
+            def cancel_download(self, params):
+                fields(params, {"downloadId"})
+                transfer = self.find_download(params)
+                if transfer.status not in ("requested", "in_progress"):
+                    raise RequestError("DOWNLOAD_TERMINAL", "The download already finished, failed, or was cancelled")
+                self.terminal_download(transfer, "cancelled")
+                transfer.download.cancel()
+                return {"download": transfer.record()}
 
             def fullscreen_changed(self, value):
                 if value != self.fullscreen_id:
@@ -787,6 +986,15 @@ return await new Promise(resolve => {
                                                                  self.fullscreen_completed, (request_id, self.load_serial))
                         deferred = True
                         return
+                    elif method == "download_list":
+                        fields(params, set())
+                        for transfer in self.downloads.values():
+                            self.refresh_download(transfer)
+                        result = {"downloads": [transfer.record() for transfer in self.downloads.values()]}
+                    elif method == "download_save":
+                        result = self.save_download(params)
+                    elif method == "download_cancel":
+                        result = self.cancel_download(params)
                     elif method == "screenshot":
                         fields(params, set())
                         if not self.committed:
@@ -901,6 +1109,27 @@ return await new Promise(resolve => {
                     return False
                 self.closed = True
                 self.view.stop_loading()
+                self.close_timeout = GLib.timeout_add(2000, self.finish_close)
+                for transfer in list(self.live_downloads.values()):
+                    if transfer.progress_source is not None:
+                        GLib.source_remove(transfer.progress_source)
+                        transfer.progress_source = None
+                    if transfer.download is not None and transfer.status in ("requested", "in_progress"):
+                        self.terminal_download(transfer, "cancelled")
+                        transfer.download.cancel()
+                if not self.live_downloads:
+                    self.finish_close()
+                return False
+
+            def finish_close(self):
+                if self.stopped:
+                    return False
+                self.stopped = True
+                if self.close_timeout is not None:
+                    GLib.source_remove(self.close_timeout)
+                    self.close_timeout = None
+                if self.live_downloads:
+                    print("Browser shutdown timed out waiting for downloads; owned staging is retained", file=sys.stderr)
                 self.view.terminate_web_process()
                 self.window.destroy()
                 Gtk.main_quit()
