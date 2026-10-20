@@ -46,6 +46,16 @@ Image insertion follows upstream MIME correction, SVG normalization, raster resi
 
 During an owned text edit, committed formatting creates an undo boundary while typing continues. A compound `set_style` is one boundary. Cancel discards typing since the latest formatting boundary, or the whole edit when no formatting was committed. Another client must finish the lease with `takeover:true` before editing it.
 
+Use `cutboard-native --file diagram.excalidraw rpc` for gestures or text edits that span requests. It keeps one connection open and reads one JSON object per line from stdin:
+
+```json
+{"id":"begin","method":"begin_text_edit","params":{"id":"text-element"}}
+```
+
+Each stdout line is `{"id":...,"result":...}` or `{"id":...,"error":{"code":...,"message":...}}`. Read the returned `sessionId`, then send `update_text` and `finish_text_edit` through that same process. Pointer down/move/up also share ownership there. One-shot invocations close their connection after each command, which finalizes owned text and gestures.
+
+Requests can finish out of order; match replies by ID and await dependent results before sending the next edit. A pending `asset_search` can be interrupted by `asset_cancel` through the same process. Malformed lines return `INVALID_REQUEST` with a null ID and leave later lines usable. EOF waits for accepted requests before closing; a terminated process releases its interaction through normal engine cleanup. Transport failures return `CONNECTION_ERROR` without replaying requests.
+
 For MCP, configure a stdio server with executable `bun` and arguments:
 
 ```json

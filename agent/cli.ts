@@ -9,6 +9,7 @@ import { z } from "zod";
 import { defaultDocumentPath, defaultSocketPath, editableDocumentPath } from "../engine/protocol.ts";
 import { EngineClient, RemoteError, projectRoot, type ConnectionOptions } from "./client.ts";
 import { serveMcp } from "./mcp.ts";
+import { serveRpc } from "./rpc.ts";
 import { parseDeepLink } from "./deep-link.ts";
 
 const aliases: Record<string, string> = {
@@ -31,6 +32,7 @@ const usage = `Usage: cutboard-native [--file PATH] [--socket PATH] COMMAND [JSO
   cutboard-native://element…   Open a local element or group link
   serve                       Start or connect to the shared document engine
   mcp                         Serve MCP tools over stdin/stdout
+  rpc                         Keep one connection for NDJSON stdin/stdout
   commands                    List every available command and its JSON schema
   help [COMMAND]              Show usage or a command's schema
   call METHOD [JSON]          Call any engine command
@@ -46,6 +48,7 @@ Examples:
   cutboard-native call batch @edits.json
   cutboard-native export '{"path":"drawing.svg","format":"svg"}'
   cutboard-native --file drawing.excalidraw mcp
+  cutboard-native --file drawing.excalidraw rpc < requests.ndjson
 `;
 
 const paramsSchema = z.record(z.string(), z.unknown());
@@ -110,6 +113,11 @@ async function main(args: string[]) {
   }
   const client = await EngineClient.connect(options);
   try {
+    if (command === "rpc") {
+      if (rest.length) throw new Error("rpc reads NDJSON from stdin and does not accept positional arguments.");
+      await serveRpc(client);
+      return;
+    }
     if (command === "serve") {
       if (rest.length) throw new Error("serve does not accept positional arguments.");
       const state = z.object({ enginePid: z.number().int().positive(), filePath: z.string().nullable(), revision: z.number() }).parse(await client.call("ping"));

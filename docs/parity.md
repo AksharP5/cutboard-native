@@ -202,6 +202,8 @@ Acceptance: launch from Omarchy's application menu, open a drawing through its f
 
 Verified subset: all advertised engine schemas appear as MCP tools; CLI can call every method; tested CLI/MCP/native operations share one daemon. Dynamic upstream actions, image/Mermaid inputs, assets, frame/linear/crop commands, settings, and text sessions now exist. Their complete semantic equivalence still depends on the editor scenarios above. A registered action or tool is not evidence that its required native host operation works.
 
+The persistent CLI `rpc` mode keeps one engine connection for text leases and pointer gestures. Actual-process tests verify begin/update/finish, one-step drag undo, malformed-line recovery, caller IDs, EOF draining, and reading/cancelling a pending asset search through that same process. One-shot commands close their connection after each call.
+
 Acceptance: repeat each editor scenario through CLI and MCP against a visible native window. Check live selection and rendered PNG, use stable IDs, group edits into one undo step, reject stale revisions, and preserve a human edit interleaved with an agent operation. Never replay an operation with an unknown outcome after disconnect. Verify an agent mutation during an active human drag cannot be silently overwritten by the gesture's captured state.
 
 ### E19. Performance and long sessions: OPEN
