@@ -20,7 +20,12 @@ fn native_generation_controls_wait_cancel_and_copy_completed_agent_source() {
     text_input::register_fonts(app.text_system()).unwrap();
     app.update(text_input::bind_keys);
     let (client, events) = service.client();
-    let (editor, cx) = app.add_window_view(|window, cx| service.editor(client, events, window, cx));
+    let (editor, cx) = app.add_window_view(|window, cx| {
+        let mut editor = service.editor(client, events, window, cx);
+        // This mock-platform test exercises controls; ignored embed tests render actual WebKit pages.
+        editor.browser_failed = true;
+        editor
+    });
     cx.simulate_resize(size(px(1440.), px(900.)));
     wait_for(cx, &editor, "selected magic frame", |editor| {
         editor.ids() == ["source-frame"]
@@ -112,5 +117,6 @@ fn native_generation_controls_wait_cancel_and_copy_completed_agent_source() {
             .as_deref(),
         Some(html)
     );
-    assert!(cx.read_entity(&editor, |editor, _| editor.error.is_none()));
+    let error = cx.read_entity(&editor, |editor, _| editor.error.clone());
+    assert!(error.is_none(), "Generation controls failed: {error:?}");
 }
