@@ -35,6 +35,8 @@ Press Q or choose **Lock tool** to keep drawing with the current tool. Unlock re
 
 Press H or E again to return from Hand or Eraser to your previous tool. Repeated A or 5 cycles arrow styles; repeated B cycles bucket-fill colors. These default changes leave existing elements and drawing undo unchanged.
 
+Select an elbow arrow to show its segment knobs. Drag a knob to fix that segment's route; double-click it to restore automatic routing. Ctrl bypasses grid snapping. Each completed drag or reset is one Undo step. Agents can inspect `ui.linearMidpoints` in `get_state` and use `canvas_input` with the same pointer gestures.
+
 ## Agent control
 
 Every command accepts JSON and uses the same document as the native app. Use `--file` or `--socket` consistently to choose the document.

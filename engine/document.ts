@@ -13,6 +13,7 @@ import { NativeCursorHints } from "./cursor-hints";
 import { NativeTextTool, textAutoResizeRequest } from "./text-tool";
 import { layoutFrameLabel } from "./frame-labels";
 import { renderTextFeedback } from "./text-feedback";
+import { renderLinearFeedback } from "./linear-feedback";
 import { createFontPreview } from "./font-preview";
 import { DocumentHistory, SemanticDocumentHash } from "./history";
 import { layoutClipboardText, prepareClipboardPaste, type PreparedClipboardPaste } from "./clipboard";
@@ -1037,9 +1038,9 @@ export class DocumentStore {
   private linearMidpoints(elements = this.document.elements, state = this.appState()) {
     if (this.ui.selectedIds.length !== 1) return [];
     const el = elements.find(el => el.id === this.ui.selectedIds[0] && !el.isDeleted);
-    if (!el || !isLinearElement(el) || isElbowArrow(el)) return [];
+    if (!el || !isLinearElement(el)) return [];
     const map = new Map(elements.map(item => [item.id, item]));
-    return LinearElementEditor.getEditorMidPoints(el, map, state).flatMap((point, index) => point ? [{ index: index + 1, x: point[0], y: point[1] }] : []);
+    return LinearElementEditor.getEditorMidPoints(el, map, state).flatMap((point, index) => point ? [{ index: index + 1, x: point[0], y: point[1], ...(isElbowArrow(el) ? { elbowed: true, phantom: !el.fixedSegments?.some(segment => segment.index === index + 1), radius: LinearElementEditor.POINT_HANDLE_SIZE / 2 } : {}) }] : []);
   }
   private setSelection(state: Pick<AppState, "selectedElementIds" | "selectedGroupIds" | "editingGroupId"> & Partial<Pick<AppState, "selectedLinearElement">>) {
     this.document.appState = { ...this.document.appState, ...state };
@@ -1100,7 +1101,8 @@ export class DocumentStore {
     const editingLayer = editingText ? await renderEditingLayer(elements, state, this.document.files, editingText.id) : null;
     const editingTextLayer = editingText && editingTextGeometry?.angle ? await renderEditingTextLayer(elements, state, this.document.files, editingText.id) : null;
     const textFeedbackLayer = renderTextFeedback(elements, state, this.editorInterface(), this.lastPointer);
-    return { enginePid: process.pid, revision: this.revision, document: cloneDocument ? clone(this.document) : this.document, ui: { ...clone(this.ui), generationJobs: this.generations.list("local").map(({ owned: _owned, ...job }) => job), gridLines: this.ui.gridSize ? gridDisplayList({ width: this.ui.width, height: this.ui.height, zoom: this.ui.zoom, scrollX: this.ui.scrollX, scrollY: this.ui.scrollY, theme: this.ui.theme, gridSize: this.ui.gridSize, gridStep: state.gridStep, scale: this.ui.scale }) : [], embeds, fontPreview: this.fontPreview ? { fontFamily: this.fontPreview.fontFamily, skipped: this.fontPreview.skipped } : null, selectionOutlines, editingGroupId: state.editingGroupId, selectedGroupIds: state.selectedGroupIds, editingTextGeometry, editingTextStyle, editingLayer, editingTextLayer, textFeedbackLayer, hints: nativeHints(state, new Scene(elements, { skipValidation: true }), this.modifiers, this.selectionTool(), this.gesture?.handle), editingTextColor: editingText ? tinycolor(applyDarkModeFilter(editingText.strokeColor, this.ui.theme === "dark")).toHex8String() : undefined, selectionBounds: selected.length ? getCommonBounds(selected) : null, selectionAngle: selected.length === 1 ? selected[0]!.angle : 0, croppingElementId: this.document.appState.croppingElementId ?? null, handles: this.selectionHandles(elements, state), linearPoints: this.linearPoints(elements, state), linearMidpoints: this.linearMidpoints(elements, state), background: documentBackground({ ...this.document.appState, theme: this.ui.theme }) }, layers: this.rendered.layers, filePath: this.filePath, dirty: this.dirty, persistenceError: this.preferencesError ?? this.persistenceError, recovery: this.recovery, canUndo: this.history.canUndo, canRedo: this.history.canRedo };
+    const linearFeedbackLayer = renderLinearFeedback(elements, state, this.editorInterface(), this.lastPointer, this.ui.scale);
+    return { enginePid: process.pid, revision: this.revision, document: cloneDocument ? clone(this.document) : this.document, ui: { ...clone(this.ui), generationJobs: this.generations.list("local").map(({ owned: _owned, ...job }) => job), gridLines: this.ui.gridSize ? gridDisplayList({ width: this.ui.width, height: this.ui.height, zoom: this.ui.zoom, scrollX: this.ui.scrollX, scrollY: this.ui.scrollY, theme: this.ui.theme, gridSize: this.ui.gridSize, gridStep: state.gridStep, scale: this.ui.scale }) : [], embeds, fontPreview: this.fontPreview ? { fontFamily: this.fontPreview.fontFamily, skipped: this.fontPreview.skipped } : null, selectionOutlines, editingGroupId: state.editingGroupId, selectedGroupIds: state.selectedGroupIds, editingTextGeometry, editingTextStyle, editingLayer, editingTextLayer, textFeedbackLayer, linearFeedbackLayer, hints: nativeHints(state, new Scene(elements, { skipValidation: true }), this.modifiers, this.selectionTool(), this.gesture?.handle), editingTextColor: editingText ? tinycolor(applyDarkModeFilter(editingText.strokeColor, this.ui.theme === "dark")).toHex8String() : undefined, selectionBounds: selected.length ? getCommonBounds(selected) : null, selectionAngle: selected.length === 1 ? selected[0]!.angle : 0, croppingElementId: this.document.appState.croppingElementId ?? null, handles: this.selectionHandles(elements, state), linearPoints: this.linearPoints(elements, state), linearMidpoints: this.linearMidpoints(elements, state), background: documentBackground({ ...this.document.appState, theme: this.ui.theme }) }, layers: this.rendered.layers, filePath: this.filePath, dirty: this.dirty, persistenceError: this.preferencesError ?? this.persistenceError, recovery: this.recovery, canUndo: this.history.canUndo, canRedo: this.history.canRedo };
   }
   async execute(methodName: string, input: unknown = {}, context?: { clientId: string }, activation?: ToolActivation): Promise<unknown> {
     if (methodName === "canvas_input") {
@@ -2455,6 +2457,20 @@ export class DocumentStore {
     const snap = (v: number) => this.ui.gridSize && !p.ctrl ? Math.round(v / this.ui.gridSize) * this.ui.gridSize : v;
     const selecting = this.ui.tool === "selection" || this.ui.tool === "lasso";
     const x = selecting ? p.x : snap(p.x), y = selecting ? p.y : snap(p.y);
+    if (!this.gesture && !this.textSession && selecting && p.phase === "move" && state.selectedLinearElement) {
+      const editor = state.selectedLinearElement, scene = this.scene(), map = scene.getNonDeletedElementsMap();
+      const element = LinearElementEditor.getElement(editor.elementId, map);
+      if (element && !element.locked && isElbowArrow(element)) {
+        const hoverPointIndex = LinearElementEditor.getPointIndexUnderCursor(element, map, state.zoom, x, y);
+        const midpoint = LinearElementEditor.isPointHandle(element, hoverPointIndex) ? null : LinearElementEditor.getSegmentMidpointHitCoords(editor, { x, y }, state, map);
+        if (editor.hoverPointIndex !== hoverPointIndex || !LinearElementEditor.arePointsEqual(editor.segmentMidPointHoveredCoords, midpoint)) {
+          this.document.appState = { ...this.document.appState, selectedLinearElement: { ...editor, hoverPointIndex, segmentMidPointHoveredCoords: midpoint } };
+          this.revision++;
+          if (this.rendered?.revision === this.revision - 1) this.rendered.revision = this.revision;
+        }
+        return {};
+      }
+    }
     if (this.ui.multiElementId) return this.multiPointer(p, x, y);
     if (p.phase === "down") {
       const submittingText = this.ui.tool === "text" && !!this.textSession;
@@ -2469,6 +2485,22 @@ export class DocumentStore {
           return bounds && bounds.width > 0 && bounds.height > 0 && p.x >= bounds.x && p.x <= bounds.x + bounds.width && p.y >= bounds.y && p.y <= bounds.y + bounds.height;
         });
         if (frame && isFrameLikeElement(frame)) return { editFrameId: frame.id, name: frame.name ?? "" };
+        const selected = this.ui.selectedIds.length === 1 ? this.require(this.ui.selectedIds[0]!) : null;
+        const editor = state.selectedLinearElement;
+        if (selected && !selected.locked && isElbowArrow(selected) && editor) {
+          const scene = this.scene(), map = scene.getNonDeletedElementsMap();
+          const hitCoords = LinearElementEditor.getSegmentMidpointHitCoords(editor, { x, y }, state, map);
+          const index = hitCoords ? LinearElementEditor.getSegmentMidPointIndex(editor, state, hitCoords, map) : -1;
+          if (index > 0) {
+            LinearElementEditor.deleteFixedSegment(selected, scene, index);
+            const nextCoords = LinearElementEditor.getSegmentMidpointHitCoords({ ...editor, segmentMidPointHoveredCoords: null }, { x, y }, state, map);
+            const nextIndex = nextCoords ? LinearElementEditor.getSegmentMidPointIndex(editor, state, nextCoords, map) : null;
+            this.setLinearEditor({ ...editor, initialState: { ...editor.initialState, segmentMidpoint: { index: nextIndex, value: hitCoords, added: false } }, segmentMidPointHoveredCoords: nextCoords });
+            this.install(scene);
+            if (before.contentHash !== this.documentHash()) { this.remember(); this.checkpointNeeded = true; }
+            return {};
+          }
+        }
       }
       let hit = doubleClick ? this.hitTest().getTextElementAtPosition(x, y) ?? this.hit(x, y) : this.hit(x, y);
       if (selecting) {
@@ -2526,7 +2558,7 @@ export class DocumentStore {
           if (isLinearElement(el) && !el.locked) {
             const scene = this.scene(), map = scene.getNonDeletedElementsMap(), state = this.appState(), editor = state.selectedLinearElement;
             const pointIndex = LinearElementEditor.getPointIndexUnderCursor(el, map, state.zoom, x, y);
-            const midpoint = editor && !isElbowArrow(el) ? LinearElementEditor.getSegmentMidpointHitCoords(editor, { x, y }, state, map) : null;
+            const midpoint = editor ? LinearElementEditor.getSegmentMidpointHitCoords(editor, { x, y }, state, map) : null;
             if (editor && (LinearElementEditor.isPointHandle(el, pointIndex) || midpoint || p.alt && editor.isEditing && !isElbowArrow(el))) {
               const event = { ctrlKey: !!p.ctrl, metaKey: false, shiftKey: !!p.shift, altKey: !!p.alt } as unknown as Parameters<typeof LinearElementEditor.handlePointerDown>[0];
               const app = this.actionSession.forScene(scene, state);
@@ -2671,7 +2703,21 @@ export class DocumentStore {
     }
     if (gesture.kind === "midpoint") {
       const scene = this.scene(), state = this.appState(), editor = state.selectedLinearElement;
-      if (editor && LinearElementEditor.shouldAddMidpoint(editor, { x, y }, state, scene.getNonDeletedElementsMap())) {
+      const el = scene.getNonDeletedElement(gesture.ids[0]!);
+      if (editor && el && isElbowArrow(el)) {
+        if (p.phase === "move" && editor.initialState.segmentMidpoint.index) {
+          const [gridX, gridY] = getGridPoint(x, y, (p.ctrl || !state.gridModeEnabled ? null : state.gridSize) as NullableGridSize);
+          let index = editor.initialState.segmentMidpoint.index;
+          if (index < 0) {
+            const coords = LinearElementEditor.getSegmentMidpointHitCoords({ ...editor, segmentMidPointHoveredCoords: null }, { x: gridX, y: gridY }, state, scene.getNonDeletedElementsMap());
+            index = coords ? LinearElementEditor.getSegmentMidPointIndex(editor, state, coords, scene.getNonDeletedElementsMap()) : -1;
+          }
+          const next = LinearElementEditor.moveFixedSegment(editor, index, gridX, gridY, scene);
+          this.setLinearEditor({ ...editor, isDragging: true, segmentMidPointHoveredCoords: next.segmentMidPointHoveredCoords, initialState: next.initialState });
+          gesture.moved = true;
+        }
+        this.install(scene);
+      } else if (editor && LinearElementEditor.shouldAddMidpoint(editor, { x, y }, state, scene.getNonDeletedElementsMap())) {
         const app = this.actionSession.forScene(scene, state);
         this.actionSession.values.getEffectiveGridSize = () => state.gridModeEnabled ? state.gridSize : null;
         const added = LinearElementEditor.addMidpoint(editor, { x, y }, app, !p.ctrl, scene);
@@ -2696,7 +2742,6 @@ export class DocumentStore {
         if (p.phase === "up") {
           const nextState = this.appState(), nextEditor = nextState.selectedLinearElement!;
           if (gesture.moved && isArrowElement(el)) bindOrUnbindBindingElement(el, new Map((nextEditor.selectedPointsIndices ?? []).map(index => [index, { point: el.points[index]!, isDragging: false }])), x, y, scene, nextState, { altKey: !!p.alt, gridSize: this.ui.gridSize as NullableGridSize });
-          this.setLinearEditor(LinearElementEditor.handlePointerUp(event, nextEditor, nextState, scene));
         }
         this.install(scene);
       }
@@ -2748,6 +2793,15 @@ export class DocumentStore {
         }
       }
       if (["create", "move", "resize"].includes(gesture.kind) && !(gesture.kind === "move" && gesture.selectionPointer?.withCmdOrCtrl)) this.updateFrames(gesture, x, y);
+      const state = this.appState(), editor = state.selectedLinearElement;
+      if (editor) {
+        const scene = this.scene(), element = LinearElementEditor.getElement(editor.elementId, scene.getNonDeletedElementsMap());
+        if (element) {
+          if (isElbowArrow(element) && !editor.isEditing) scene.mutateElement(element, {});
+          if (gesture.kind === "vertex" || gesture.kind === "midpoint" && isElbowArrow(element)) this.setLinearEditor(LinearElementEditor.handlePointerUp({ ctrlKey: !!p.ctrl, metaKey: false, shiftKey: !!p.shift, altKey: !!p.alt } as PointerEvent, editor, state, scene));
+          this.install(scene);
+        }
+      }
       if (!this.ui.toolLocked && (this.ui.tool === "lasso" ? this.ui.lassoFromSelection : !["freedraw", "bucketfill", "autoshape"].includes(this.ui.tool))) { this.ui.tool = this.appState().preferredSelectionTool.type; this.ui.lassoFromSelection = false; }
       if (this.ui.toolLocked && gesture.kind === "create") this.ui.selectedIds = [];
       this.document.appState = { ...this.document.appState, newElement: null, multiElement: null };

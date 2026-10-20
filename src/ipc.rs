@@ -299,6 +299,7 @@ pub struct PreparedState {
     pub editing_layer: Option<crate::render::PaintedLayer>,
     pub editing_text_layer: Option<crate::render::PaintedLayer>,
     pub text_feedback_layer: Option<crate::render::PaintedLayer>,
+    pub linear_feedback_layer: Option<crate::render::PaintedLayer>,
 }
 
 pub enum Event {
@@ -890,14 +891,18 @@ fn prepare(
 ) -> Result<PreparedState> {
     let zoom = snapshot.ui["zoom"].as_f64().unwrap_or(1.0);
     let layers = renderer.prepare(&snapshot.layers, zoom)?;
-    let editing_layers = ["editingLayer", "editingTextLayer", "textFeedbackLayer"]
-        .into_iter()
-        .filter_map(|key| snapshot.ui.get(key).filter(|value| !value.is_null()))
-        .map(|value| {
-            serde_json::from_value::<Layer>(value.clone())
-                .context("Invalid native text editing layer")
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let editing_layers = [
+        "editingLayer",
+        "editingTextLayer",
+        "textFeedbackLayer",
+        "linearFeedbackLayer",
+    ]
+    .into_iter()
+    .filter_map(|key| snapshot.ui.get(key).filter(|value| !value.is_null()))
+    .map(|value| {
+        serde_json::from_value::<Layer>(value.clone()).context("Invalid native interaction layer")
+    })
+    .collect::<Result<Vec<_>>>()?;
     let mut prepared = editing_renderer.prepare(&editing_layers, zoom)?.into_iter();
     let editing_layer = if snapshot.ui["editingLayer"].is_object() {
         prepared.next()
@@ -909,13 +914,18 @@ fn prepare(
     } else {
         None
     };
-    let text_feedback_layer = prepared.next();
+    let text_feedback_layer = snapshot.ui["textFeedbackLayer"]
+        .is_object()
+        .then(|| prepared.next())
+        .flatten();
+    let linear_feedback_layer = prepared.next();
     Ok(PreparedState {
         snapshot,
         layers,
         editing_layer,
         editing_text_layer,
         text_feedback_layer,
+        linear_feedback_layer,
     })
 }
 

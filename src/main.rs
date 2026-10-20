@@ -43,6 +43,8 @@ use text_input::TextInput;
 #[cfg(test)]
 mod drawing_feedback_tests;
 #[cfg(test)]
+mod elbow_tests;
+#[cfg(test)]
 mod embed_tests;
 #[cfg(test)]
 mod generation_tests;
@@ -187,6 +189,7 @@ struct Editor {
     editing_layer: Option<render::PaintedLayer>,
     editing_text_layer: Option<render::PaintedLayer>,
     text_feedback_layer: Option<render::PaintedLayer>,
+    linear_feedback_layer: Option<render::PaintedLayer>,
     cursor_hint: cursor_hint::State,
     focus: FocusHandle,
     bounds: Rc<Cell<Bounds<Pixels>>>,
@@ -359,6 +362,7 @@ impl Editor {
                                 editor.editing_layer = state.editing_layer;
                                 editor.editing_text_layer=state.editing_text_layer;
                                 editor.text_feedback_layer=state.text_feedback_layer;
+                                editor.linear_feedback_layer=state.linear_feedback_layer;
                                 if let Some(revision)=state.snapshot.ui["localeRevision"].as_str()
                                     && revision!=editor.locale_revision && editor.locale_requested.as_deref()!=Some(revision) {
                                     editor.locale_requested=Some(revision.to_owned());editor.client.send("get_locales",json!({}));
@@ -655,6 +659,7 @@ impl Editor {
             editing_layer: None,
             editing_text_layer: None,
             text_feedback_layer: None,
+            linear_feedback_layer: None,
             cursor_hint: cursor_hint::State::default(),
             focus,
             bounds: Rc::new(Cell::new(Bounds::default())),
@@ -1737,10 +1742,13 @@ impl Editor {
             cx.notify();
             return;
         }
-        let text_hover =
-            self.tool() == "text" && self.dialog.is_none() && !self.interface("viewMode");
+        let idle_hover = self.dialog.is_none()
+            && !self.interface("viewMode")
+            && (self.tool() == "text"
+                || matches!(self.tool(), "selection" | "lasso")
+                    && self.linear_feedback_layer.is_some());
         if self.drawing
-            || text_hover
+            || idle_hover
             || self
                 .snapshot
                 .as_ref()
@@ -1748,8 +1756,10 @@ impl Editor {
         {
             let params = json!({"phase":"move","x":self.pointer.0,"y":self.pointer.1,"shift":event.modifiers.shift,"alt":event.modifiers.alt,"ctrl":event.modifiers.control});
             // Alt can turn a box selection into a sampled lasso during the drag.
-            if (self.latest_moves || text_hover && !self.drawing)
-                && !(matches!(self.tool(), "selection" | "lasso") && event.modifiers.alt)
+            if (self.latest_moves || idle_hover && !self.drawing)
+                && !(self.drawing
+                    && matches!(self.tool(), "selection" | "lasso")
+                    && event.modifiers.alt)
             {
                 self.client.send_pointer_move(params);
             } else {
@@ -2583,6 +2593,7 @@ impl Render for Editor {
         };
         let glyph_layer = rotated_input.as_ref().and(self.editing_text_layer.clone());
         let text_feedback_layer = self.text_feedback_layer.clone();
+        let linear_feedback_layer = self.linear_feedback_layer.clone();
         let browser_presentation = self.browser.as_ref().map(embeds::Browser::presentation);
         let browser_input = (self.browser_focused(window) && self.browser_text.enabled())
             .then(|| (self.focus.clone(), cx.entity()));
@@ -2595,14 +2606,25 @@ impl Render for Editor {
             .as_ref()
             .and_then(|s| s.ui.as_object())
             .map(|ui| {
-                Value::Object(
+                let mut feedback = Value::Object(
                     ui.iter()
                         .filter(|(key, _)| {
-                            !matches!(key.as_str(), "embeds" | "gridLines" | "cursorHint")
+                            !matches!(
+                                key.as_str(),
+                                "embeds"
+                                    | "gridLines"
+                                    | "cursorHint"
+                                    | "editingLayer"
+                                    | "editingTextLayer"
+                                    | "textFeedbackLayer"
+                                    | "linearFeedbackLayer"
+                            )
                         })
                         .map(|(key, value)| (key.clone(), value.clone()))
                         .collect(),
-                )
+                );
+                feedback["sourceLinearFeedback"] = json!(linear_feedback_layer.is_some());
+                feedback
             })
             .unwrap_or(Value::Null);
         let grid = self
@@ -2690,6 +2712,9 @@ impl Render for Editor {
                     );
                     if let Some(layer) = &text_feedback_layer {
                         layer.paint(bounds, zoom, canvas_scroll, false, window)?;
+                    }
+                    if let Some(layer) = &linear_feedback_layer {
+                        layer.paint(bounds, zoom, scroll, false, window)?;
                     }
                     for title in &frame_titles {
                         title.paint(bounds, zoom, scroll, false, window)?;

@@ -13,6 +13,7 @@ pub fn paint(
     if ui["viewMode"] == true {
         return;
     }
+    let source_linear = ui["sourceLinearFeedback"] == true;
     let screen = |x: f64, y: f64, scroll: (f64, f64)| {
         point(
             bounds.left() + px(((x + scroll.0) * zoom as f64) as f32),
@@ -35,7 +36,7 @@ pub fn paint(
             window.paint_path(path, rgb(accent));
         }
     };
-    if let Some(outlines) = ui["selectionOutlines"].as_array() {
+    if !source_linear && let Some(outlines) = ui["selectionOutlines"].as_array() {
         for outline in outlines {
             let Some(coords) = outline["coords"]
                 .as_array()
@@ -90,7 +91,7 @@ pub fn paint(
         );
     }
     for field in ["handles", "linearPoints", "linearMidpoints"] {
-        if field == "handles" && ui["editingTextId"].is_string() {
+        if source_linear || field == "handles" && ui["editingTextId"].is_string() {
             continue;
         }
         if let Some(handles) = ui[field].as_array() {
