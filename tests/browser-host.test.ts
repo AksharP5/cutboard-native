@@ -1,4 +1,6 @@
 import { expect, test } from "bun:test";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
 import { createCanvas, loadImage } from "@napi-rs/canvas";
@@ -153,6 +155,37 @@ test.skipIf(!available)("browser frames obey acknowledgements, recover after bad
 
 test.skipIf(!available)("browser caps pending commands without delaying frame acknowledgements or close", async () => {
   const trace = (stage: string) => { if (Bun.env.CUTBOARD_BROWSER_TEST_TRACE) console.error(`browser-cap ${stage}`); };
+  const diagnosticDirectory = Bun.env.CUTBOARD_BROWSER_TEST_TRACE ? await mkdtemp(join(tmpdir(), "cutboard-browser-queue-")) : null;
+  let watchdog: ReturnType<typeof setTimeout> | undefined;
+  if (diagnosticDirectory) {
+    await writeFile(join(diagnosticDirectory, "sitecustomize.py"), `import faulthandler,json,os,sys
+log=open(os.path.join(os.path.dirname(__file__),'python.log'),'w')
+faulthandler.dump_traceback_later(5,repeat=True,file=log)
+remaining=256
+def trace(frame,event,arg):
+ global remaining
+ if not frame.f_code.co_filename.endswith('/browser/host.py') or frame.f_code.co_name not in ('accept','request','complete','load_changed'):
+  return None
+ if event not in ('call','return') or remaining<=0:
+  return trace
+ state=frame.f_locals.get('self')
+ if state is None:
+  return trace
+ request=frame.f_locals.get('request')
+ request=request if isinstance(request,dict) else {}
+ viewport=getattr(state,'viewport',None)
+ if getattr(viewport,'generation',0)<3 and frame.f_code.co_name!='load_changed' and request.get('method')!='load':
+  return trace
+ pending=getattr(state,'pending_load',None)
+ payload={'trace':frame.f_code.co_name,'event':event,'id':request.get('id'),'method':request.get('method'),'processing':state.processing,'processingId':state.processing_id,'queued':len(state.requests),'generation':getattr(viewport,'generation',None),'pendingLoad':pending.request_id if pending else None,'loadEvent':str(frame.f_locals.get('event',''))}
+ line=json.dumps(payload)
+ print(line,file=log,flush=True)
+ print(line,file=sys.stderr,flush=True)
+ remaining-=1
+ return trace
+sys.settrace(trace)
+`);
+  }
   function heldScript() {
     const requested = Promise.withResolvers<void>();
     const bodies = new Set<ReadableStreamDefaultController<Uint8Array>>();
@@ -190,7 +223,7 @@ test.skipIf(!available)("browser caps pending commands without delaying frame ac
     return new Response("", { status: 404 });
   } });
   try {
-    await withBrowser(async ({ call, frame, autoAck, write, errors, finish }) => {
+    await withBrowser(async ({ call, frame, autoAck, write, errors, finish, diagnostics }) => {
       trace("ready");
       autoAck(false);
       await call("load", { html: "<!doctype html><body>Initial page</body>", width: 320, height: 240, dpr: 1, generation: 1 });
@@ -218,8 +251,10 @@ test.skipIf(!available)("browser caps pending commands without delaying frame ac
       const cancelledLoad = closingLoad.catch((error: unknown) => error);
       await Promise.race([closing.requested, closingLoad.then(() => { throw new Error("Blocked load completed without requesting close.js"); })]);
       trace("close requested");
+      if (diagnosticDirectory) watchdog = setTimeout(() => console.error(`browser-cap stalled ${diagnostics()} pythonTrace=${diagnosticDirectory}/python.log`), 3000);
       for (let index = 0; index < 63; index++) write(JSON.stringify({ id: `closing-queued-${index}`, method: "evaluate", params: { script: "0" } }));
       await expect(call("evaluate", { script: "0" })).rejects.toMatchObject({ code: "BUSY" });
+      clearTimeout(watchdog);
       trace("second busy");
       expect(await call("close")).toEqual({});
       trace("close acknowledged");
@@ -228,11 +263,16 @@ test.skipIf(!available)("browser caps pending commands without delaying frame ac
       expect(await finish()).toBe(0);
       trace("finished");
       expect(errors).toEqual([]);
-    });
+    }, diagnosticDirectory ? { env: { PYTHONPATH: diagnosticDirectory + (Bun.env.PYTHONPATH ? `:${Bun.env.PYTHONPATH}` : ""), CUTBOARD_BROWSER_QUEUE_DIAGNOSTICS: "1" } } : {});
+  } catch (error) {
+    if (diagnosticDirectory) console.error("browser-cap Python trace", (await Bun.file(join(diagnosticDirectory, "python.log")).text().catch(reason => String(reason))).slice(-16_384));
+    throw error;
   } finally {
+    clearTimeout(watchdog);
     trace("server stopping");
     release.release(); closing.release();
     await server.stop(true);
     trace("server stopped");
+    if (diagnosticDirectory) await rm(diagnosticDirectory, { recursive: true, force: true });
   }
 }, 20_000);

@@ -39,6 +39,7 @@ export async function withBrowser(run: (host: {
   autoAck: (enabled: boolean) => void;
   errors: Array<{ code: string; message: string }>;
   events: Array<Record<string, unknown>>;
+  diagnostics: () => string;
   nativeWindows: () => Promise<Array<{ width: number; height: number; overrideRedirect: boolean; inputRectangles: number; focused: boolean; opacity: number | null }>>;
   finish: () => Promise<number>;
 }) => Promise<void>, options: { env?: Record<string, string> } = {}) {
@@ -78,13 +79,25 @@ export async function withBrowser(run: (host: {
   })();
   const reader = child.stdout.getReader();
   let buffered = Buffer.alloc(0), serial = 0, latest: Frame | undefined, count = 0, automatic = true;
-  let streamError: Error | undefined;
+  let streamError: Error | undefined, readingFrame: { received: number; total: number } | null = null;
   const acknowledgements = new Set<Promise<void>>();
   const errors: Array<{ code: string; message: string }> = [];
   const events: Array<Record<string, unknown>> = [];
   const pending = new Map<number, { method: string; resolve: (value: unknown) => void; reject: (error: Error) => void }>();
   const readiness = Promise.withResolvers<Record<string, unknown>>();
-  const write = (line: string) => { child.stdin.write(`${line}\n`); child.stdin.flush(); };
+  const tracing = options.env?.CUTBOARD_BROWSER_QUEUE_DIAGNOSTICS === "1";
+  const writes = new Set<Promise<unknown>>();
+  let writeError: string | undefined;
+  const write = (line: string) => {
+    const written: unknown = child.stdin.write(`${line}\n`);
+    const flushed = child.stdin.flush();
+    if (!tracing) return;
+    for (const operation of [written, flushed]) {
+      if (!(operation instanceof Promise) || writes.has(operation)) continue;
+      writes.add(operation);
+      void operation.then(() => writes.delete(operation), error => { writes.delete(operation); writeError = String(error); });
+    }
+  };
   const stopAcknowledgements = async () => {
     automatic = false;
     await Promise.all(acknowledgements);
@@ -95,7 +108,10 @@ export async function withBrowser(run: (host: {
     if (method === "close") { await stopAcknowledgements(); await rememberDescendants(); }
     const id = ++serial;
     return new Promise<unknown>((resolve, reject) => {
-      const timeout = setTimeout(() => { pending.delete(id); reject(new Error(`Browser ${method} timed out\n${diagnosticTail}`)); }, 10_000);
+      const timeout = setTimeout(() => {
+        if (tracing) console.error("browser-fixture RPC timeout", { id, method, writes: writes.size, writeError, readingFrame, diagnosticTail });
+        pending.delete(id); reject(new Error(`Browser ${method} timed out\n${diagnosticTail}`));
+      }, 10_000);
       pending.set(id, { method, resolve: value => { clearTimeout(timeout); resolve(value); }, reject: error => { clearTimeout(timeout); reject(error); } });
       write(JSON.stringify({ id, method, params }));
     });
@@ -121,11 +137,14 @@ export async function withBrowser(run: (host: {
   const exact = async (length: number) => {
     const pixels = Buffer.allocUnsafe(length);
     let offset = 0;
+    readingFrame = { received: 0, total: length };
     while (offset < length) {
       if (!buffered.length && !await refill()) throw new Error("Browser frame ended before its byteLength");
       const take = Math.min(buffered.length, length - offset);
       pixels.set(buffered.subarray(0, take), offset); offset += take; buffered = buffered.subarray(take);
+      readingFrame.received = offset;
     }
+    readingFrame = null;
     return pixels;
   };
   const stream = (async () => {
@@ -176,6 +195,8 @@ export async function withBrowser(run: (host: {
   try {
     const ready = await Promise.race([readiness.promise, child.exited.then(code => { throw new Error(`Browser exited ${code}: ${diagnosticTail}`); })]);
     await run({ ready, call, write, frame, latest: () => latest, frameCount: () => count, autoAck: enabled => { automatic = enabled; }, errors, events,
+      diagnostics: () => JSON.stringify({ pid: child.pid, pending: [...pending].map(([id, request]) => ({ id, method: request.method })),
+        writes: writes.size, writeError, readingFrame, frames: count, buffered: buffered.length, diagnosticTail }),
       nativeWindows: async () => {
         const inspection = Bun.spawn([python, join(import.meta.dir, "x11-window.py"), String(child.pid)], { env: environment, stdout: "pipe", stderr: "pipe" });
         const [output, diagnostic] = await Promise.all([new Response(inspection.stdout).text(), new Response(inspection.stderr).text()]);
@@ -191,10 +212,18 @@ export async function withBrowser(run: (host: {
       },
     });
     if (streamError) throw streamError;
+  } catch (error) {
+    if (tracing) console.error("browser-fixture original failure", error);
+    throw error;
   } finally {
+    if (tracing) console.error("browser-fixture cleanup begin", { pid: child.pid, exitCode: child.exitCode });
     automatic = false;
     await rememberDescendants();
-    if (child.exitCode === null) { child.kill(); await child.exited; }
+    if (child.exitCode === null) {
+      if (tracing) console.error("browser-fixture sending SIGTERM", { pid: child.pid });
+      child.kill(); await child.exited;
+      if (tracing) console.error("browser-fixture helper exited", { exitCode: child.exitCode });
+    }
     try { await requireStoppedDescendants(); }
     finally {
       await drain(stream, reader); await drain(diagnostic, diagnosticReader);
