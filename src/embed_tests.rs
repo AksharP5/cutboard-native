@@ -370,7 +370,7 @@ fn native_embed_gpu_composes_below_feedback_titles_dialogs_and_wysiwyg_at_fracti
 
 #[test]
 #[ignore = "requires XWayland/X11 and installed GTK3, PyGObject and WebKitGTK 4.1"]
-fn native_embed_switch_orders_immediate_agent_input_and_clean_eof_restores_canvas_keys() {
+fn native_embed_switch_orders_agent_input_and_recovers_after_helper_exit_without_replay() {
     let service = Service::start();
     let page = |id: &str, initial: &str, clicked: &str| {
         let html = format!(
@@ -497,25 +497,147 @@ fn native_embed_switch_orders_immediate_agent_input_and_clean_eof_restores_canva
                 .is_some_and(|browser| browser.active_id.as_deref() == Some("b"))
         },
     );
-    cx.update(|window, cx| {
-        editor.update(cx, |e, cx| {
-            e.focus.focus(window, cx);
-            assert!(e.browser_focused(window));
-            e.send_browser("close", json!({}));
-        });
+    let (old_epoch, helper) = cx.read_entity(&editor, |e, _| {
+        (e.browser_epoch, e.browser.as_ref().unwrap().process_id())
+    });
+    // Pause only this test's helper so a real broker request remains in flight.
+    assert_eq!(
+        unsafe { libc::kill(helper as libc::pid_t, libc::SIGSTOP) },
+        0
+    );
+    let socket = service.socket.clone();
+    let interrupted = std::thread::spawn(move || {
+        ipc::request(
+            &socket,
+            "embed_browser",
+            json!({"id":"b","operation":"screenshot"}),
+        )
     });
     wait_browser(
         cx,
         &editor,
-        "clean helper EOF releases browser focus",
+        "agent request dispatched to paused helper",
+        |e| !e.browser_requests.is_empty(),
+    );
+    assert_eq!(
+        unsafe { libc::kill(helper as libc::pid_t, libc::SIGKILL) },
+        0
+    );
+    wait_browser(cx, &editor, "helper crash releases browser focus", |e| {
+        e.browser.is_none()
+            && e.browser_failed
+            && e.snapshot
+                .as_ref()
+                .is_some_and(|state| state.ui["activeEmbedId"].is_null())
+    });
+    let error = interrupted.join().unwrap().unwrap_err().to_string();
+    assert!(error.contains("outcome is unknown"), "{error}");
+    assert!(cx.debug_bounds("restart-browser").is_some());
+    let socket = service.socket.clone();
+    let restarted = std::thread::spawn(move || {
+        ipc::request(
+            &socket,
+            "embed_browser",
+            json!({"id":"b","operation":"restart"}),
+        )
+    });
+    wait_browser(cx, &editor, "explicit agent restart in progress", |e| {
+        e.browser_restart.is_some()
+    });
+    let socket = service.socket.clone();
+    let concurrent = std::thread::spawn(move || {
+        ipc::request(
+            &socket,
+            "embed_browser",
+            json!({"id":"b","operation":"restart"}),
+        )
+    });
+    cx.update(|window,cx| editor.update(cx,|e,cx| {
+        let epoch=e.browser_epoch;
+        e.browser_requests.insert(1,("stale-collision".into(),"old-token".into()));
+        let old_frame=serde_json::from_value(json!({"sequence":1,"generation":1,"width":1,"height":1,"stride":4,"byteLength":4})).unwrap();
+        let old_ime=serde_json::from_value(json!({"generation":1,"serial":999,"afterRequest":999,"focused":true,"purpose":"free-form","surrounding":{"text":"stale","cursor":5,"selection":5},"preedit":null})).unwrap();
+        for event in [embeds::Event::Ready,embeds::Event::Result{id:1,result:Ok(json!("stale"))},embeds::Event::Frame(old_frame),embeds::Event::Ime(old_ime),embeds::Event::Error("late helper EOF".into())] {
+            assert!(!e.browser_event(old_epoch,event,window,cx));
+            assert_eq!(e.browser_epoch,epoch);
+            assert!(e.browser.is_some() && e.browser_restart.is_some());
+            assert!(e.browser_requests.contains_key(&1));
+        }
+        e.browser_requests.remove(&1);
+    }));
+    let started = Instant::now();
+    while !restarted.is_finished() || !concurrent.is_finished() {
+        cx.run_until_parked();
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "Browser restart did not complete"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        restarted.join().unwrap().unwrap(),
+        json!({"restarted":true})
+    );
+    let busy = concurrent.join().unwrap().unwrap_err().to_string();
+    assert!(busy.contains("already restarting"), "{busy}");
+    wait_browser(
+        cx,
+        &editor,
+        "restarted page has its initial blue pixels",
+        |e| browser_pixel(e, 700., 530.) == Some([255, 0, 0, 255]),
+    );
+    assert!(cx.read_entity(&editor, |e, _| e.browser_restart.is_none()
+        && !e.browser_failed
+        && e.error.is_none()));
+    service.call("set_active_embed", json!({"id":"b"}));
+    wait_browser(cx, &editor, "replacement browser is active", |e| {
+        e.browser
+            .as_ref()
+            .is_some_and(|browser| browser.active_id.as_deref() == Some("b"))
+    });
+    cx.simulate_click(point(px(600.), px(450.)), Modifiers::none());
+    wait_browser(cx, &editor, "fresh helper receives pointer input", |e| {
+        browser_pixel(e, 700., 530.) == Some([0, 255, 255, 255])
+    });
+    cx.update(|window, cx| {
+        editor.update(cx, |e, cx| {
+            e.focus.focus(window, cx);
+            e.send_browser("close", json!({}));
+        })
+    });
+    wait_browser(
+        cx,
+        &editor,
+        "clean helper EOF exposes restart control",
+        |e| e.browser_failed && e.browser.is_none(),
+    );
+    let retry = cx.debug_bounds("restart-browser").unwrap();
+    cx.simulate_click(retry.center(), Modifiers::none());
+    wait_browser(
+        cx,
+        &editor,
+        "native restart button restores the browser",
         |e| {
-            e.browser.is_none()
-                && e.browser_failed
-                && e.snapshot
-                    .as_ref()
-                    .is_some_and(|state| state.ui["activeEmbedId"].is_null())
+            e.browser_restart.is_none()
+                && !e.browser_failed
+                && browser_pixel(e, 700., 530.) == Some([255, 0, 0, 255])
         },
     );
+    cx.update(|_, cx| editor.update(cx, |e, _| e.send_browser("close", json!({}))));
+    wait_browser(cx, &editor, "final helper EOF returns canvas keys", |e| {
+        e.browser_failed && e.browser.is_none()
+    });
+    let undo = service.call("undo", json!({}));
+    let scene = service.call("get_scene", json!({}));
+    let live = scene["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|element| element["isDeleted"] != true)
+        .map(|element| element["id"].clone())
+        .collect::<Vec<_>>();
+    assert!(live.is_empty(), "undo={undo}, live={live:?}");
+    service.call("redo", json!({}));
     cx.simulate_keystrokes("ctrl-a");
     wait_for(
         cx,

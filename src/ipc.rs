@@ -589,7 +589,13 @@ impl Client {
                                 .to_owned();
                             if !matches!(
                                 method.as_str(),
-                                "pointer" | "key" | "scroll" | "ime" | "inspect" | "screenshot"
+                                "pointer"
+                                    | "key"
+                                    | "scroll"
+                                    | "ime"
+                                    | "inspect"
+                                    | "screenshot"
+                                    | "restart"
                             ) || !value["params"].is_object()
                             {
                                 bail!("Invalid browser host request");

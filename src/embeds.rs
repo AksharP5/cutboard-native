@@ -126,6 +126,11 @@ pub struct Browser {
 }
 
 impl Browser {
+    #[cfg(test)]
+    pub fn process_id(&self) -> u32 {
+        self.process.lock().unwrap().id()
+    }
+
     pub fn start() -> Result<(Self, async_channel::Receiver<Event>)> {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut process = Command::new(

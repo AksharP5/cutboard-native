@@ -357,12 +357,12 @@ export class DocumentStore {
   private syncStyle(state: AppState) {
     this.ui.style = { ...this.ui.style, strokeColor: state.currentItemStrokeColor, backgroundColor: state.currentItemBackgroundColor, fillStyle: state.currentItemFillStyle, strokeWidth: getStrokeWidthByKey("rectangle", state.currentItemStrokeWidthKey), strokeStyle: state.currentItemStrokeStyle, roughness: state.currentItemRoughness, opacity: state.currentItemOpacity, fontSize: state.currentItemFontSize, fontFamily: state.currentItemFontFamily, textAlign: state.currentItemTextAlign, startArrowhead: state.currentItemStartArrowhead, endArrowhead: state.currentItemEndArrowhead, arrowType: state.currentItemArrowType, roundness: state.currentItemRoundness };
   }
-  async getInteractiveEmbed(id: string) {
+  async getEmbedElement(id: string, mode: "display" | "interaction" = "interaction") {
     const element = this.document.elements.find(element => element.id === id && !element.isDeleted && !element.locked);
     if (!element) return null;
     if (element.type === "iframe") {
       const prepared = await this.embedGenerations.prepare(element, this.ui.theme, { localeRevision: this.ui.localeRevision });
-      return prepared?.interactive ? element : null;
+      return prepared && (mode === "display" || prepared.interactive) ? element : null;
     }
     return resolveEmbed(element, this.ui.theme).status === "ready" ? element : null;
   }
@@ -380,16 +380,16 @@ export class DocumentStore {
     return changed;
   }
   private async validateEmbedActivation() {
-    if (this.ui.activeEmbedId && !await this.getInteractiveEmbed(this.ui.activeEmbedId)) return this.deactivateEmbed();
+    if (this.ui.activeEmbedId && !await this.getEmbedElement(this.ui.activeEmbedId)) return this.deactivateEmbed();
     const pending = this.ui.pendingEmbedActivation;
     if (!pending) return false;
-    const element = await this.getInteractiveEmbed(pending.id);
+    const element = await this.getEmbedElement(pending.id);
     if (element && `${element.version}:${element.versionNonce}` === this.pendingEmbedVersion) return false;
     this.ui.pendingEmbedActivation = null; this.pendingEmbedVersion = null;
     return true;
   }
   private async activateEmbed(id: string) {
-    if (!await this.getInteractiveEmbed(id)) throw new EngineError("EMBED_UNAVAILABLE", "Choose an unlocked embed with interactive, approved content.");
+    if (!await this.getEmbedElement(id)) throw new EngineError("EMBED_UNAVAILABLE", "Choose an unlocked embed with interactive, approved content.");
     this.deactivateEmbed(); this.ui.activeEmbedId = id; this.ui.selectedIds = [id];
     this.document.appState = { ...this.document.appState, newElement: null, selectionElement: null };
   }
@@ -402,7 +402,7 @@ export class DocumentStore {
     const capture = this.browserCapture;
     if (capture && p.phase !== "down") {
       if (capture.owner !== owner) throw new EngineError("BUSY", "This browser pointer belongs to another connected client.");
-      if (!await this.getInteractiveEmbed(capture.id)) { this.deactivateEmbed(); this.revision++; return { handled: true, pointerPhase: p.phase, revision: this.revision }; }
+      if (!await this.getEmbedElement(capture.id)) { this.deactivateEmbed(); this.revision++; return { handled: true, pointerPhase: p.phase, revision: this.revision }; }
       const result = this.browserPointer(p, capture.id);
       if (p.phase === "up") this.browserCapture = null;
       return result;
@@ -410,7 +410,7 @@ export class DocumentStore {
     if (p.phase === "down") {
       if (capture && capture.owner !== owner) throw new EngineError("BUSY", "This browser pointer belongs to another connected client.");
       const hit = this.hitTest().getElementAtPosition(p.x, p.y);
-      const ready = hit && await this.getInteractiveEmbed(hit.id);
+      const ready = hit && await this.getEmbedElement(hit.id);
       if (ready && ready.id === this.ui.activeEmbedId) {
         this.embedPress = null; this.browserCapture = { id: ready.id, owner };
         return this.browserPointer(p, ready.id);
@@ -427,7 +427,7 @@ export class DocumentStore {
     if (press.button || !["selection", "lasso", "laser"].includes(this.ui.tool) || this.ui.elementLink) return null;
     const elapsed = (p.timeStamp ?? Date.now()) - press.timeStamp;
     if (elapsed < 0 || elapsed > 300 || Math.hypot(p.x - press.x, p.y - press.y) > DRAGGING_THRESHOLD) return null;
-    const hit = this.hitTest().getElementAtPosition(press.x, press.y), element = hit && await this.getInteractiveEmbed(hit.id);
+    const hit = this.hitTest().getElementAtPosition(press.x, press.y), element = hit && await this.getEmbedElement(hit.id);
     if (!element) return null;
     const center = !p.alt && !p.shift && !p.ctrl && p.x >= element.x + element.width / 3 && p.x <= element.x + 2 * element.width / 3 && p.y >= element.y + element.height / 3 && p.y <= element.y + 2 * element.height / 3;
     if (!this.ui.viewMode && this.ui.tool !== "laser" && !center) return null;
@@ -2172,7 +2172,7 @@ export class DocumentStore {
         }
       }
       if (doubleClick && hit && (hit.type === "embeddable" || hit.type === "iframe")) {
-        if (!await this.getInteractiveEmbed(hit.id)) return {handled:true};
+        if (!await this.getEmbedElement(hit.id)) return {handled:true};
         await this.activateEmbed(hit.id);
         return { activated: true, embedId: hit.id, embedActivationDelay: 0 };
       }

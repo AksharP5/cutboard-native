@@ -127,6 +127,10 @@ struct PinchGesture {
     scale: f64,
     anchor: (f64, f64),
 }
+struct BrowserRestart {
+    reply: Option<(String, String)>,
+    barrier: Option<u64>,
+}
 #[derive(serde::Deserialize, Default)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 enum TextInitialSelection {
@@ -220,6 +224,8 @@ struct Editor {
     drop_request: u64,
     drop_positions: std::collections::HashMap<u64, (f64, f64)>,
     browser: Option<embeds::Browser>,
+    browser_epoch: u64,
+    browser_restart: Option<BrowserRestart>,
     browser_text: browser_input::State,
     browser_failed: bool,
     embed_activation_token: Option<String>,
@@ -253,7 +259,9 @@ impl Editor {
                     .update_in(cx, |editor, window, cx| {
                         match event {
                             ipc::Event::BrowserRequest {request_id,host_token,method,params} => {
-                                if editor.pending_browser_requests.len()>=32 {
+                                if method == "restart" {
+                                    editor.restart_browser(Some((request_id,host_token)),window,cx);
+                                } else if editor.pending_browser_requests.len()>=32 {
                                     editor.client.send("ui.browser_result",json!({"requestId":request_id,"hostToken":host_token,"error":{"code":"BUSY","message":"The native browser already has 32 requests waiting for its page"}}));
                                 } else {editor.pending_browser_requests.push_back((request_id,host_token,method,params));}
                             },
@@ -645,6 +653,8 @@ impl Editor {
             drop_request: 0,
             drop_positions: Default::default(),
             browser: None,
+            browser_epoch: 0,
+            browser_restart: None,
             browser_text: Default::default(),
             browser_failed: false,
             embed_activation_token: None,
@@ -694,6 +704,87 @@ impl Editor {
             f64::from(pos.y - o.y) / self.zoom - self.scroll.1,
         )
     }
+    fn browser_event(
+        &mut self,
+        epoch: u64,
+        event: embeds::Event,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if epoch != self.browser_epoch {
+            return false;
+        }
+        let Some(browser) = &mut self.browser else {
+            return false;
+        };
+        let mut fatal = self.browser_restart.is_some()
+            || matches!(&event, embeds::Event::Error(_) | embeds::Event::Frame(_));
+        let result = match event {
+            embeds::Event::Ready => {
+                browser.ready = true;
+                browser
+                    .client
+                    .send("ime_subscribe", json!({"enabled":true}))
+                    .map(|_| ())
+            }
+            embeds::Event::Ime(metadata) => self.browser_text.receive(metadata),
+            embeds::Event::Frame(frame) => browser.receive_frame(frame),
+            embeds::Event::Result { id, result } => {
+                let loading = browser.receive_result(id);
+                fatal = result.is_err() && (loading || self.browser_restart.is_some());
+                if self
+                    .browser_restart
+                    .as_ref()
+                    .and_then(|restart| restart.barrier)
+                    == Some(id)
+                {
+                    match result {
+                        Ok(_) => {
+                            self.finish_browser_restart(None);
+                            Ok(())
+                        }
+                        Err(error) => Err(anyhow::anyhow!("{error}")),
+                    }
+                } else if let Some(event) = self.browser_wheels.remove(&id) {
+                    if result.as_ref().is_ok_and(|result| {
+                        result.as_str().is_some_and(|id| {
+                            self.snapshot
+                                .as_ref()
+                                .is_some_and(|state| state.ui["activeEmbedId"] == id)
+                        })
+                    }) {
+                        let position = event.position - self.bounds.get().origin;
+                        let delta = event.delta.pixel_delta(px(20.));
+                        self.send_browser("scroll",json!({"x":f64::from(position.x),"y":f64::from(position.y),"deltaX":-f64::from(delta.x),"deltaY":-f64::from(delta.y),"shift":event.modifiers.shift,"ctrl":event.modifiers.control,"alt":event.modifiers.alt,"meta":event.modifiers.platform}));
+                    } else {
+                        self.canvas_wheel(&event, cx);
+                    }
+                    Ok(())
+                } else if let Some((request_id, host_token)) = self.browser_requests.remove(&id) {
+                    self.client.send("ui.browser_result", match result {
+                        Ok(result) => json!({"requestId":request_id,"hostToken":host_token,"result":result}),
+                        Err(error) => json!({"requestId":request_id,"hostToken":host_token,"error":error}),
+                    });
+                    Ok(())
+                } else {
+                    result
+                        .map(|_| ())
+                        .map_err(|error| anyhow::anyhow!("{error}"))
+                }
+            }
+            embeds::Event::Error(error) => Err(anyhow::anyhow!(error)),
+        };
+        if let Err(error) = result {
+            if fatal {
+                self.fail_browser(&error.to_string());
+            }
+            self.error = Some(format!("Embedded browser failed: {error:#}"));
+        }
+        self.sync_browser(window, cx);
+        cx.notify();
+        true
+    }
+
     fn sync_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let retired = std::mem::take(&mut self.browser_retired);
         if !retired.is_empty() {
@@ -703,65 +794,24 @@ impl Editor {
                 }
             });
         }
-        let empty = json!([]);
-        let plans = self
+        let visible = self
             .snapshot
             .as_ref()
-            .map(|state| &state.ui["embeds"])
-            .unwrap_or(&empty);
-        let visible = plans
-            .as_array()
+            .and_then(|state| state.ui["embeds"].as_array())
             .is_some_and(|plans| plans.iter().any(|plan| plan["visible"] == true));
         if self.browser.is_none() && visible && !self.browser_failed {
             match embeds::Browser::start() {
                 Ok((browser, events)) => {
                     self.browser = Some(browser);
+                    self.browser_epoch = self.browser_epoch.wrapping_add(1);
+                    let epoch = self.browser_epoch;
                     cx.spawn_in(window, async move |editor, cx| {
                         while let Ok(event) = events.recv().await {
-                            if editor
+                            if !editor
                                 .update_in(cx, |editor, window, cx| {
-                                    let Some(browser) = &mut editor.browser else {
-                                        return;
-                                    };
-                                    let mut fatal=matches!(&event,embeds::Event::Error(_)|embeds::Event::Frame(_));
-                                    let result = match event {
-                                        embeds::Event::Ready => {
-                                            browser.ready = true;
-                                            browser.client.send("ime_subscribe",json!({"enabled":true})).map(|_|())
-                                        }
-                                        embeds::Event::Ime(metadata) => {
-                                            editor.browser_text.receive(metadata)
-                                        }
-                                        embeds::Event::Frame(frame) => browser.receive_frame(frame),
-                                        embeds::Event::Result { id, result } => {
-                                            let loading=browser.receive_result(id);
-                                            fatal=loading&&result.is_err();
-                                            if let Some(event) = editor.browser_wheels.remove(&id) {
-                                                if result.as_ref().is_ok_and(|result|result.as_str().is_some_and(|id|editor.snapshot.as_ref().is_some_and(|state|state.ui["activeEmbedId"]==id))) {
-                                                    let position=event.position-editor.bounds.get().origin;
-                                                    let delta=event.delta.pixel_delta(px(20.));
-                                                    editor.send_browser("scroll",json!({"x":f64::from(position.x),"y":f64::from(position.y),"deltaX":-f64::from(delta.x),"deltaY":-f64::from(delta.y),"shift":event.modifiers.shift,"ctrl":event.modifiers.control,"alt":event.modifiers.alt,"meta":event.modifiers.platform}));
-                                                } else {editor.canvas_wheel(&event,cx);}
-                                                Ok(())
-                                            } else if let Some((request_id,host_token)) = editor.browser_requests.remove(&id) {
-                                                editor.client.send("ui.browser_result", match result {
-                                                    Ok(result) => json!({"requestId":request_id,"hostToken":host_token,"result":result}),
-                                                    Err(error) => json!({"requestId":request_id,"hostToken":host_token,"error":error}),
-                                                });
-                                                Ok(())
-                                            } else { result.map(|_|()).map_err(|error|anyhow::anyhow!("{error}")) }
-                                        }
-                                        embeds::Event::Error(error) => Err(anyhow::anyhow!(error)),
-                                    };
-                                    if let Err(error) = result {
-                                        if fatal {editor.fail_browser(&error.to_string());}
-                                        editor.error =
-                                            Some(format!("Embedded browser failed: {error:#}"));
-                                    }
-                                    editor.sync_browser(window, cx);
-                                    cx.notify();
+                                    editor.browser_event(epoch, event, window, cx)
                                 })
-                                .is_err()
+                                .unwrap_or(false)
                             {
                                 break;
                             }
@@ -770,11 +820,17 @@ impl Editor {
                     .detach();
                 }
                 Err(error) => {
-                    self.browser_failed = true;
+                    self.fail_browser(&error.to_string());
                     self.error = Some(format!("Embedded browser failed: {error:#}"));
                 }
             }
         }
+        let empty = json!([]);
+        let plans = self
+            .snapshot
+            .as_ref()
+            .map(|state| &state.ui["embeds"])
+            .unwrap_or(&empty);
         if let Some(browser) = &mut self.browser {
             browser.retire_images(window);
             let active = self
@@ -793,6 +849,19 @@ impl Editor {
                 // A partial activation can already have reached the page.
                 self.fail_browser(&error.to_string());
                 self.error = Some(format!("Embedded browser failed: {error:#}"));
+            }
+        }
+        if let Some(restart) = &mut self.browser_restart
+            && restart.barrier.is_none()
+            && let Some(browser) = &self.browser
+            && browser.loaded()
+        {
+            match browser.client.send("evaluate", json!({"script":"null"})) {
+                Ok(id) => restart.barrier = Some(id),
+                Err(error) => {
+                    self.fail_browser(&error.to_string());
+                    self.error = Some(format!("Embedded browser failed: {error:#}"));
+                }
             }
         }
         self.browser_text
@@ -872,8 +941,8 @@ impl Editor {
             })
     }
 
-    fn fail_browser(&mut self, error: &str) {
-        self.browser_failed = true;
+    fn discard_browser(&mut self, reason: &str) {
+        self.browser_epoch = self.browser_epoch.wrapping_add(1);
         self.browser_text.sync(None);
         if let Some(mut browser) = self.browser.take() {
             self.browser_retired.append(&mut browser.retired);
@@ -881,13 +950,94 @@ impl Editor {
                 self.browser_retired.push(image);
             }
         }
-        self.client.send("set_active_embed", json!({"id":null}));
         self.browser_wheels.clear();
         for (_, (request_id, host_token)) in self.browser_requests.drain() {
-            self.client.send("ui.browser_result",json!({"requestId":request_id,"hostToken":host_token,"error":{"code":"BROWSER_DISCONNECTED","message":format!("The browser disconnected. The operation outcome is unknown; inspect before retrying. {error}")}}));
+            self.client.send("ui.browser_result",json!({"requestId":request_id,"hostToken":host_token,"error":{"code":"BROWSER_DISCONNECTED","message":format!("The browser disconnected. The operation outcome is unknown; inspect before retrying. {reason}")}}));
+        }
+        for (request_id, host_token, _, _) in self.pending_browser_requests.drain(..) {
+            self.client.send("ui.browser_result",json!({"requestId":request_id,"hostToken":host_token,"error":{"code":"BROWSER_DISCONNECTED","message":format!("The browser closed before this request was dispatched. {reason}")}}));
         }
     }
 
+    fn finish_browser_restart(&mut self, error: Option<&str>) {
+        let Some(restart) = self.browser_restart.take() else {
+            return;
+        };
+        if let Some((request_id, host_token)) = restart.reply {
+            let result = match error {
+                Some(message) => {
+                    json!({"requestId":request_id,"hostToken":host_token,"error":{"code":"BROWSER_RESTART_FAILED","message":message}})
+                }
+                None => {
+                    json!({"requestId":request_id,"hostToken":host_token,"result":{"restarted":true}})
+                }
+            };
+            self.client.send("ui.browser_result", result);
+        }
+    }
+
+    fn fail_browser(&mut self, error: &str) {
+        self.browser_failed = true;
+        self.discard_browser(error);
+        self.finish_browser_restart(Some(error));
+        self.client.send("set_active_embed", json!({"id":null}));
+    }
+
+    fn restart_browser(
+        &mut self,
+        reply: Option<(String, String)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rejection = if self.browser_restart.is_some() {
+            Some(("BUSY", "The embedded browser is already restarting"))
+        } else if !self
+            .snapshot
+            .as_ref()
+            .and_then(|state| state.ui["embeds"].as_array())
+            .is_some_and(|plans| plans.iter().any(|plan| plan["visible"] == true))
+        {
+            Some((
+                "BROWSER_NOT_VISIBLE",
+                "Bring embedded content into view before restarting its browser",
+            ))
+        } else {
+            None
+        };
+        if let Some((code, message)) = rejection {
+            if let Some((request_id, host_token)) = reply {
+                self.client.send("ui.browser_result",json!({"requestId":request_id,"hostToken":host_token,"error":{"code":code,"message":message}}));
+            } else {
+                self.error = Some(message.into());
+            }
+            return;
+        }
+        self.discard_browser("The browser was explicitly restarted");
+        self.browser_failed = false;
+        self.error = None;
+        self.browser_restart = Some(BrowserRestart {
+            reply,
+            barrier: None,
+        });
+        self.sync_browser(window, cx);
+        let epoch = self.browser_epoch;
+        cx.spawn(async move |editor, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(20))
+                .await;
+            let _ = editor.update(cx, |editor, cx| {
+                if editor.browser_epoch == epoch && editor.browser_restart.is_some() {
+                    let message =
+                        "The embedded browser did not finish restarting within 20 seconds";
+                    editor.fail_browser(message);
+                    editor.error = Some(message.into());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
     fn browser_request(
         &mut self,
         request_id: String,
@@ -2697,7 +2847,10 @@ impl Render for Editor {
         if self.assets.open && !self.interface("viewMode") {
             root = root.child(self.assets_panel(window, cx));
         }
-        if let Some(error) = &self.error {
+        let stopped_browser = self
+            .browser_failed
+            .then(|| "Embedded browser stopped".to_owned());
+        if let Some(error) = self.error.as_ref().or(stopped_browser.as_ref()) {
             root = root.child(
                 div()
                     .absolute()
@@ -2712,6 +2865,17 @@ impl Render for Editor {
                     .rounded_md()
                     .text_color(rgb(0xe03131))
                     .child(error.clone())
+                    .when(self.browser_failed, |banner| {
+                        banner.child(
+                            self.button("restart-browser", "Restart browser", false)
+                                .debug_selector(|| "restart-browser".into())
+                                .on_click(cx.listener(|editor, _, window, cx| {
+                                    cx.stop_propagation();
+                                    editor.focus.focus(window, cx);
+                                    editor.restart_browser(None, window, cx);
+                                })),
+                        )
+                    })
                     .id("error")
                     .on_click(cx.listener(|e, _, _, cx| {
                         e.error = None;

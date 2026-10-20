@@ -33,6 +33,7 @@ export const browserInputSchemas = {
   ]),
   inspect: z.object({}).strict(),
   screenshot: z.object({}).strict(),
+  restart: z.object({}).strict(),
 } as const;
 export const browserOperationSchema = z.object(browserInputSchemas).keyof();
 const browserInput = z.union(Object.values(browserInputSchemas));
@@ -167,7 +168,7 @@ const descriptions: Record<string, string> = {
   set_language: "Change the app language using an upstream language code. This does not change document content or history.",
   get_embeds: "Read ready embedded browser content, its current canvas layout, active id and any delayed activation token. Browser state is transient and is not saved or added to drawing history.",
   set_active_embed: "Activate ready, approved, unlocked embedded content by id, or pass null to return keyboard input to the canvas. Omit activationToken for explicit immediate activation. Native hosts acknowledge a pending quick click with its token after readyAt; stale tokens are ignored. This does not change saved content or drawing history.",
-  embed_browser: "Send pointer, key, scroll or IME input to the active embedded page, or inspect it or capture a screenshot. IME preedit cursors and delete offsets/counts use UTF16 units. Requires an attached native browser host and the active embed id. Returns the actual browser operation result; does not add drawing history.",
+  embed_browser: "Send pointer, key, scroll or IME input to the active embedded page, inspect it, capture a screenshot, or explicitly restart the document's browser helper. IME preedit cursors and delete offsets/counts use UTF16 units. Requires an attached native browser host and an eligible unlocked embed id. Only restart is allowed while the embed is inactive or shows a pending generation display. Restart input must be empty; it discards all embedded pages' ephemeral state and never replays input. Returns the actual browser operation result; does not add drawing history.",
   get_state: "Read the complete document, UI state, rendered layers, revision, and save status. Pass sinceRevision to avoid unchanged snapshots.",
   get_scene: "Read Excalidraw elements, files, and app state. Optional element ids or type filter.",
   create_elements: "Create upstream Excalidraw element skeletons. Supports labels and bound arrow endpoints. The entire call is one undo step.",

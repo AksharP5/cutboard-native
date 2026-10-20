@@ -92,6 +92,8 @@ Input coordinates are canvas viewport CSS pixels. `inspect` returns viewport dim
 
 Browser commands continue when the window is on another workspace and painting is suspended. Opening another native window for the same document transfers agent browser control to that window. Other documents keep their own browser host.
 
+After a browser failure, use **Restart browser** in the app, or call `embed_browser '{"id":"embed-id","operation":"restart"}'`. Restart can target inactive or pending content and requires embedded content to be visible. It recreates all embedded pages, clearing their form/media state while preserving the drawing and undo. It never replays interrupted input. The reply confirms the new local host has loaded and applied the current canvas plans; remote pages may still be loading. Activate the desired embed before sending further input.
+
 Focus an editable field before using `ime`. It supports `preedit` with `text` and a UTF16 `cursor`, `commit` with `text`, `cancel`, `unmark`, and `delete` with UTF16 `offset` and `count` relative to the cursor. Cancel removes the draft; unmark preserves it. Invalid surrogate boundaries and unsupported cursor-only preedit changes return errors. Native text composition uses GPUI's input handler and the same WebKit context.
 
 This host currently keeps audio muted. Exact IME candidate placement, arbitrary marked selections, physical desktop IME acceptance, browser fullscreen/popups, platform clipboard integration and acceptance against external providers remain open in [the parity ledger](docs/parity.md).

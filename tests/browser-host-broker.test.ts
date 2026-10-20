@@ -57,6 +57,7 @@ test("operation-specific schemas reject injection, invalid coordinates and text-
       { id: "embed", operation: "screenshot", input: { path: "/tmp/unrequested-output" } },
       { id: "embed", operation: "inspect", input: null },
       { id: "embed", operation: "inspect", input: { script: "arbitrary" } },
+      { id: "embed", operation: "restart", input: { force: true } },
       { id: "embed", operation: "ime", input: { action: "preedit", text: "😀", cursor: 1 } },
       { id: "embed", operation: "ime", input: { action: "preedit", text: "a", cursor: 2 } },
       { id: "embed", operation: "ime", input: { action: "preedit", text: "a", cursor: -1 } },
@@ -75,6 +76,7 @@ test("operation-specific schemas reject injection, invalid coordinates and text-
       { id: "embed", operation: "ime", input: { action: "cancel" } },
       { id: "embed", operation: "ime", input: { action: "unmark" } },
       { id: "embed", operation: "ime", input: { action: "delete", offset: -2, count: 2 } },
+      { id: "embed", operation: "restart", input: {} },
     ]) {
       const pending = broker.request(request);
       const sentRequest = sent.at(-1)!;
@@ -87,7 +89,7 @@ test("operation-specific schemas reject injection, invalid coordinates and text-
 
 test("disconnect rejects dispatched work without replay and stale detach cannot remove a replacement host", async () => {
   const { broker, sent, detach } = fixture();
-  const pending = broker.request(inspect);
+  const pending = broker.request({ id: "embed", operation: "restart" });
   detach();
   await expect(pending).rejects.toMatchObject({ code: "BROWSER_DISCONNECTED" });
   await expect(broker.request(inspect)).rejects.toMatchObject({ code: "BROWSER_UNAVAILABLE" });
@@ -97,6 +99,8 @@ test("disconnect rejects dispatched work without replay and stale detach cannot 
   expect(replacement).toEqual([]);
   expect(sent).toHaveLength(1);
   const next = broker.request(inspect);
+  expect(replacement).toHaveLength(1);
+  expect(replacement[0]).toMatchObject({ method: "inspect" });
   broker.complete("native", { requestId: replacement[0]!.requestId, result: { mountedIds: ["embed"] } });
   await expect(next).resolves.toEqual({ mountedIds: ["embed"] });
   const closing = broker.request(inspect);

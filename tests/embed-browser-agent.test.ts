@@ -12,7 +12,7 @@ import { z } from "zod";
 import { EngineClient, projectRoot } from "../agent/client";
 import { browserOperationSchema } from "../engine/protocol";
 import { serializeDocument } from "../engine/files";
-import { createNativeCanvas, newElement, newIframeElement } from "../engine/upstream";
+import { createNativeCanvas, newElement, newEmbeddableElement, newIframeElement } from "../engine/upstream";
 
 const browserRequest = z.object({ event: z.literal("browser-request"), requestId: z.uuid(), hostToken: z.uuid(),
   method: browserOperationSchema, params: z.record(z.string(), z.unknown()) });
@@ -80,6 +80,9 @@ describe("agent requests to an attached native browser host", () => {
     const generated = (id: string, status: "done" | "pending") => ({ ...newIframeElement({ type: "iframe", x: 10, y: 10, width: 200, height: 120,
       customData: { generationData: status === "done" ? { status, html: "<button>Local fixture</button><input>" } : { status } } }), id });
     await writeFile(file, serializeDocument([generated("ready", "done"), generated("other", "done"), generated("pending", "pending"),
+      { ...generated("locked", "pending"), locked: true },
+      { ...newEmbeddableElement({ type: "embeddable", x: 10, y: 350, width: 200, height: 120,
+        link: "https://unapproved.example/page" }), id: "unapproved" },
       { ...newIframeElement({ type: "iframe", x: 10, y: 200, width: 200, height: 120,
         customData: { generationData: { status: "error", code: "ERR_PROVIDER", message: "Local generation failed" } } }), id: "error-page" },
       { ...newIframeElement({ type: "iframe", x: 250, y: 200, width: 200, height: 120 }), id: "missing-page" },
@@ -201,6 +204,51 @@ describe("agent requests to an attached native browser host", () => {
     await expect(authorized).resolves.toEqual({ inspected: true });
   });
 
+  test("CLI and MCP can restart a displayable pending page without granting input or changing the drawing", async () => {
+    await engine.call("set_active_embed", { id: null });
+    const before = await state();
+    const tools = await mcp.listTools();
+    const browserTool = tools.tools.find(tool => tool.name === "embed_browser");
+    expect(JSON.stringify(browserTool?.inputSchema.properties?.operation)).toContain('"restart"');
+
+    const deniedCli = await cli({ id: "ready", operation: "inspect" });
+    expect(deniedCli.code).toBe(1);
+    expect(deniedCli.stderr).toContain("EMBED_NOT_ACTIVE");
+    const deniedMcp = await mcp.callTool({ name: "embed_browser", arguments: {
+      id: "pending", operation: "key", input: { phase: "down", key: "a" },
+    } });
+    expect(deniedMcp.isError).toBe(true);
+    expect(JSON.stringify(deniedMcp.content)).toContain("EMBED_UNAVAILABLE");
+    await expect(engine.call("set_active_embed", { id: "pending" })).rejects.toMatchObject({ code: "EMBED_UNAVAILABLE" });
+    for (const id of ["locked", "unapproved", "shape", "missing"]) {
+      await expect(engine.call("embed_browser", { id, operation: "restart" }))
+        .rejects.toMatchObject({ code: "EMBED_UNAVAILABLE" });
+    }
+    const invalid = await cli({ id: "ready", operation: "restart", input: { phase: "down", key: "x" } });
+    expect(invalid.code).toBe(1);
+    expect(invalid.stderr).toContain("INVALID_PARAMS");
+
+    const restartingCli = cli({ id: "pending", operation: "restart", input: {} });
+    const cliRequest = await host.request();
+    expect(cliRequest).toMatchObject({ method: "restart", params: { id: "pending" } });
+    expect(cliRequest.params).toEqual({ id: "pending" });
+    expect(await bounded(state())).toEqual(before);
+    await respond(cliRequest, { restarted: true });
+    const cliResult = await restartingCli;
+    expect(cliResult).toMatchObject({ code: 0, stderr: "" });
+    expect(JSON.parse(cliResult.stdout)).toEqual({ restarted: true });
+
+    const restartingMcp = mcp.callTool({ name: "embed_browser", arguments: { id: "pending", operation: "restart" } });
+    const mcpRequest = await host.request();
+    expect(mcpRequest).toMatchObject({ method: "restart", params: { id: "pending" } });
+    expect(mcpRequest.requestId).not.toBe(cliRequest.requestId);
+    await respond(mcpRequest, { restarted: true });
+    const mcpResult = await restartingMcp;
+    expect(mcpResult.isError).not.toBe(true);
+    expect(mcpResult.structuredContent).toEqual({ restarted: true });
+    expect(await state()).toEqual(before);
+  });
+
   test("authorization and revisions are checked while pending browser IO leaves document commands and completion unblocked", async () => {
     await engine.call("set_active_embed", { id: "ready" });
     const before = await state();
@@ -226,13 +274,15 @@ describe("agent requests to an attached native browser host", () => {
   });
 
   test("host disconnect rejects pending work and reattachment cannot replay it or accept an old token", async () => {
-    await engine.call("set_active_embed", { id: "ready" });
-    const pending = engine.call("embed_browser", { id: "ready", operation: "inspect" }).catch(error => error);
+    await engine.call("set_active_embed", { id: null });
+    const pending = engine.call("embed_browser", { id: "ready", operation: "restart" }).catch(error => error);
     const old = await host.request();
+    expect(old.method).toBe("restart");
     host.socket.destroy();
     expect(await bounded(pending)).toMatchObject({ code: "BROWSER_DISCONNECTED", message: expect.stringContaining("outcome is unknown") });
-    await expect(engine.call("embed_browser", { id: "ready", operation: "inspect" })).rejects.toMatchObject({ code: "BROWSER_UNAVAILABLE" });
+    await expect(engine.call("embed_browser", { id: "ready", operation: "restart" })).rejects.toMatchObject({ code: "BROWSER_UNAVAILABLE" });
     host = await reverseHost(socket); hostSockets.push(host.socket);
+    await engine.call("set_active_embed", { id: "ready" });
     const fresh = engine.call("embed_browser", { id: "ready", operation: "screenshot" });
     const request = await host.request();
     expect(request.method).toBe("screenshot"); expect(request.requestId).not.toBe(old.requestId); expect(request.hostToken).not.toBe(old.hostToken);
