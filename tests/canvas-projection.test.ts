@@ -117,14 +117,14 @@ test("rectangle-bound body and label metadata matches independently observed sou
   expect(Math.round(label.unrounded.origin[0])).not.toBe(label.snapped.origin[0]);
 });
 
-test("projection metadata permits unclipped rectangle labels while excluding fixed clips, other bound containers, images and WYSIWYG glyphs", async () => {
+test("projection metadata permits unclipped rectangle labels while excluding fixed clips, unsupported bound containers, images and WYSIWYG glyphs", async () => {
   const skeletons: ExcalidrawElementSkeleton[] = [
     ...(["rectangle", "diamond", "ellipse", "stickynote", "line"] as const).map((type, index) => ({ id: type, type, x: index * 120 + 0.2, y: 0.2, width: 80, height: 60 })),
     { id: "labelled", type: "rectangle", x: 0, y: 150, width: 100, height: 80, label: { text: "Label" } },
     { id: "frame", type: "frame", x: 200, y: 150, width: 100, height: 100, children: [] },
     { id: "clipped", type: "rectangle", x: 190, y: 150, width: 120, height: 100, frameId: "frame" },
     { id: "clipped-labelled", type: "rectangle", x: 190, y: 150, width: 120, height: 100, frameId: "frame", label: { text: "Clipped" } },
-    { id: "arrow-labelled", type: "arrow", x: 0, y: 450, width: 180, height: 0, label: { text: "Arrow" } },
+    { id: "oblique-arrow-labelled", type: "arrow", x: 0, y: 450, width: 180, height: 0, angle: toBrandedType<NonNullable<ExcalidrawElementSkeleton["angle"]>>(0.37), label: { text: "Arrow" } },
     { id: "diamond-labelled", type: "diamond", x: 200, y: 450, width: 180, height: 80, label: { text: "Diamond" } },
     { id: "oblique-labelled", type: "rectangle", x: 400, y: 450, width: 180, height: 80, angle: toBrandedType<NonNullable<ExcalidrawElementSkeleton["angle"]>>(0.37), label: { text: "Oblique label" } },
     { id: "image", type: "image", x: 400, y: 150, width: 80, height: 80, fileId: toBrandedType<FileId>("pixel") },
@@ -142,7 +142,7 @@ test("projection metadata permits unclipped rectangle labels while excluding fix
   } };
   const layers = await renderLayers(elements, state(), files);
   for (const id of ["rectangle", "diamond", "ellipse", "stickynote", "line", "text", "labelled"]) expect(layers.find(layer => layer.id === id)?.pixelSnap, id).toBeDefined();
-  for (const id of ["frame", "clipped", "clipped-labelled", "arrow-labelled", "diamond-labelled", "oblique-labelled", "image", "oblique", "oblique-text", "clipped-text", "orphan-label"]) {
+  for (const id of ["frame", "clipped", "clipped-labelled", "oblique-arrow-labelled", "diamond-labelled", "oblique-labelled", "image", "oblique", "oblique-text", "clipped-text", "orphan-label"]) {
     const layer = layers.find(layer => layer.id === id);
     expect(layer, id).toBeDefined();
     expect(layer!.pixelSnap, id).toBeUndefined();
@@ -150,7 +150,7 @@ test("projection metadata permits unclipped rectangle labels while excluding fix
   const label = elements.find(element => element.type === "text" && element.containerId === "labelled")!;
   expect(layers.find(layer => layer.id === label.id)?.pixelSnap?.sharedAnchor).toEqual({ origin: [0, 150], padding: 20 });
   expect((await renderEditingLayer(elements, state(), files, label.id))?.pixelSnap).toEqual(layers.find(layer => layer.id === "labelled")?.pixelSnap);
-  for (const containerId of ["clipped-labelled", "arrow-labelled", "diamond-labelled"]) {
+  for (const containerId of ["clipped-labelled", "oblique-arrow-labelled", "diamond-labelled"]) {
     const text = elements.find(element => element.type === "text" && element.containerId === containerId)!;
     expect(layers.find(layer => layer.id === text.id), containerId).toBeUndefined();
   }

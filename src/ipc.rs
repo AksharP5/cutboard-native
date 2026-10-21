@@ -47,6 +47,7 @@ pub struct Layer {
     pub height: f64,
     pub kind: Option<LayerKind>,
     pub pixel_snap: Option<PixelSnap>,
+    pub fixed_hole: Option<[f64; 4]>,
     #[serde(deserialize_with = "shared_string")]
     pub svg: Arc<str>,
 }

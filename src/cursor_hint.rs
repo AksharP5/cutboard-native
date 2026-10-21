@@ -75,6 +75,7 @@ impl State {
                 height: 16.,
                 kind: None,
                 pixel_snap: None,
+                fixed_hole: None,
                 svg: Arc::from(svg),
             };
             self.icon = self.renderer.prepare(&[layer], 1.)?.pop();

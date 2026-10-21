@@ -11,6 +11,7 @@ import type { SvgCanvas } from "@napi-rs/canvas";
 import { isRightAngleRads } from "@excalidraw/math";
 import { drawFrameLabel, layoutFrameLabel } from "./frame-labels";
 import { resolveEmbed } from "./embeds";
+import { renderArrowWithoutHole } from "./arrow-clip";
 import {
   createVectorCanvas, renderEnvironment, getDefaultAppState, getBoundTextElement,
   getContainerElement, computeBoundTextPosition, getTextElementAngle, isBoundToContainer,
@@ -23,6 +24,7 @@ export type RenderLayer = {
   id: string;
   version: string;
   kind?: "frame-title";
+  fixedHole?: [number, number, number, number];
   pixelSnap?: {
     origin: [number, number]; center: [number, number]; angle: number; padding: number;
     sharedAnchor?: { origin: [number, number]; padding: number };
@@ -107,7 +109,10 @@ export async function renderLayers(
     const groupContext = element.frameId ? element.groupIds.map((group) => groupMembers.get(group)) : undefined;
     const targetFrame = state.frameRendering.enabled && state.frameRendering.clip ? getTargetFrame(element, map, state) : null;
     const clippedFrame = targetFrame && shouldApplyFrameClip(element, targetFrame, state, map) ? targetFrame : null;
-    if (!options.cache && element.type === "rectangle" && text && !clippedFrame) {
+    const editingArrowBody = options.cache === "editing-container" && text?.opacity === 0;
+    const splitArrow = element.type === "arrow" && element.strokeWidth <= 4 && isRightAngleRads(element.angle)
+      && (!options.cache || editingArrowBody);
+    if (text && !clippedFrame && (!options.cache && element.type === "rectangle" || splitArrow)) {
       const renderableMap = toBrandedType<RenderableElementsMap>(map);
       const renderConfig: StaticCanvasRenderConfig = {
         canvasBackgroundColor: state.viewBackgroundColor, scale: 1, renderEnvironment: environment,
@@ -120,26 +125,30 @@ export async function renderLayers(
       const selectionDimming = state.openDialog?.name === "elementLinkSelector"
         ? [state.selectedElementIds[element.id], state.hoveredElementIds[element.id], state.selectedElementIds[text.id], state.hoveredElementIds[text.id]] : null;
       const snaps = !state.shouldCacheIgnoreZoom;
-      const version = Bun.hash(JSON.stringify(["bound-rectangle", element, text, frame, labelFrame, theme,
+      // Mirror the pinned source padding policy; start-only arrowheads use 20.
+      const containerPadding = element.type === "arrow" && element.endArrowhead ? 40 : 20;
+      const version = Bun.hash(JSON.stringify([splitArrow ? "bound-arrow-fixed-hole" : "bound-rectangle", element, text, frame, labelFrame, theme,
         state.frameRendering, state.viewBackgroundColor, groupContext, bodyState, labelState, selectionDimming, snaps])).toString(16);
       // The source paints a bound label immediately after its body, using the
       // complete binding graph. Independent vectors retain their own bitmap anchors.
-      for (const [pass, renderState] of [[element, bodyState], [text, labelState]] as const) {
+      const passes = splitArrow && editingArrowBody ? [[element, bodyState]] as const : [[element, bodyState], [text, labelState]] as const;
+      const rendered: RenderLayer[] = [];
+      let unsupportedClip = false;
+      for (const [pass, renderState] of passes) {
         const key = `${pass.id}:${version}`;
-        active.add(key);
         const cached = cache.get(key);
-        if (cached) { result.push(cached); continue; }
+        if (cached) { rendered.push(cached); continue; }
         let pixelSnap: RenderLayer["pixelSnap"];
         if (snaps && isRightAngleRads(pass.angle)) {
           const [x1, y1, x2, y2] = getElementAbsoluteCoords(pass, map);
           const { offset } = renderState;
           pixelSnap = {
             origin: [x1 + offset.x, y1 + offset.y], center: [(x1 + x2) / 2 + offset.x, (y1 + y2) / 2 + offset.y],
-            angle: pass.angle, padding: isTextElement(pass) ? pass.fontSize / 2 : 20,
+            angle: pass.angle, padding: isTextElement(pass) ? pass.fontSize / 2 : containerPadding,
           };
           if (pass === text && element.angle === 0) {
             const [anchorX, anchorY] = getElementAbsoluteCoords(element, map);
-            pixelSnap.sharedAnchor = { origin: [anchorX + offset.x, anchorY + offset.y], padding: 20 };
+            pixelSnap.sharedAnchor = { origin: [anchorX + offset.x, anchorY + offset.y], padding: containerPadding };
           }
         }
         const bounds = getCommonBounds([pass], map), padding = Math.max(16, pass.strokeWidth * 8);
@@ -150,15 +159,30 @@ export async function renderLayers(
         const canvas = createVectorCanvas(width, height), target = canvas as unknown as HTMLCanvasElement;
         const context = bootstrapCanvas({ canvas: target, scale: 1, normalizedWidth: width, normalizedHeight: height,
           theme, isExporting: true, viewBackgroundColor: "transparent" });
-        renderElement(pass, renderableMap, orderedSceneMap, rough.canvas(target), context, renderConfig, {
+        const draw = () => renderElement(pass, renderableMap, orderedSceneMap, rough.canvas(target), context, renderConfig, {
           ...state, width, height, offsetLeft: 0, offsetTop: 0, scrollX: -x, scrollY: -y,
           zoom: { value: toBrandedType<AppState["zoom"]["value"]>(1) }, viewBackgroundColor: "transparent", shouldCacheIgnoreZoom: false,
         }, renderState);
-        const layer = { id: pass.id, version, x, y, width, height, svg: canvas.getContent().toString(), ...(pixelSnap ? { pixelSnap } : {}) };
-        cache.set(key, layer);
-        result.push(layer);
+        let fixedHole: RenderLayer["fixedHole"] | null = null;
+        if (splitArrow && pass === element) {
+          const [x1, y1, x2, y2] = getElementAbsoluteCoords(pass, map);
+          // The source bound-arrow export centers its nominal dimensions instead of its actual path bounds.
+          fixedHole = renderArrowWithoutHole(context, { x, y, width, height }, draw, {
+            angle: pass.angle, localCorrection: [(pass.width - (x2 - x1)) / 2, (pass.height - (y2 - y1)) / 2],
+          });
+        }
+        if (splitArrow && pass === element && !fixedHole) { unsupportedClip = true; break; }
+        if (!splitArrow || pass !== element) draw();
+        rendered.push({ id: pass.id, version, x, y, width, height, svg: canvas.getContent().toString(),
+          ...(pixelSnap ? { pixelSnap } : {}), ...(fixedHole ? { fixedHole } : {}) });
       }
-      continue;
+      if (!unsupportedClip) {
+        for (const layer of rendered) {
+          const key = `${layer.id}:${version}`;
+          active.add(key); cache.set(key, layer); result.push(layer);
+        }
+        continue;
+      }
     }
     const renderZoom = isFrameLikeElement(element) || clippedFrame ? state.zoom.value : 1;
     const scale = 1 / renderZoom;

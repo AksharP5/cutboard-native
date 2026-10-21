@@ -79,7 +79,7 @@ const boundTextProjectionInputs = [
   { name: "bound-text-quarter-turn", zoom: 0.25, scale: 1.5, x: 101, y: 103, angle: Math.PI / 2, fontSize: 23 },
 ];
 
-function sourceProjectionCase(input: { name: string; zoom: number; scale: number }, element: NonDeletedExcalidrawElement, scroll: Point = [3.123, -2.456], elements: readonly NonDeletedExcalidrawElement[] = [element]) {
+export function sourceProjectionCase(input: { name: string; zoom: number; scale: number }, element: NonDeletedExcalidrawElement, scroll: Point = [3.123, -2.456], elements: readonly NonDeletedExcalidrawElement[] = [element]) {
   const appState = snapScrollToDevicePixels({
     ...getDefaultAppState(), width: 400, height: 300, offsetLeft: 0, offsetTop: 0,
     zoom: { value: toBrandedType<AppState["zoom"]["value"]>(input.zoom) },

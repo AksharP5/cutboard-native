@@ -22,6 +22,11 @@ function shapes(skeletons: ExcalidrawElementSkeleton[]) {
 async function pixel(layer: RenderLayer, x: number, y: number) {
   const image = await loadImage(Buffer.from(layer.svg));
   const context = createNativeCanvas(layer.width, layer.height).getContext("2d");
+  if (layer.fixedHole) {
+    const [x, y, width, height] = layer.fixedHole;
+    context.beginPath(); context.rect(0, 0, layer.width, layer.height);
+    context.rect(x - layer.x, y - layer.y, width, height); context.clip("evenodd");
+  }
   context.drawImage(image, 0, 0);
   return [...context.getImageData(Math.round(x - layer.x), Math.round(y - layer.y), 1, 1).data];
 }
@@ -62,11 +67,12 @@ describe("upstream engine adapter", () => {
       { id: "edge", type: "arrow", x: 120, y: 40, start: { id: "left" }, end: { id: "right" }, label: { text: "before" }, endArrowhead: "triangle" },
     ]);
     const before = await renderLayers(elements, {}, {});
-    expect(before).toHaveLength(3);
     const label = elements.find((element) => element.type === "text")!;
+    expect(before.map(layer => layer.id)).toEqual(["left", "right", "edge", label.id]);
     const changed = elements.map((element) => element.id === label.id ? newElementWith(element, { text: "after" } as Partial<typeof element>) : element);
     const after = await renderLayers(changed, {}, {});
     expect(after.find((layer) => layer.id === "edge")!.version).not.toBe(before.find((layer) => layer.id === "edge")!.version);
+    expect(after.find(layer => layer.id === label.id)!.version).not.toBe(before.find(layer => layer.id === label.id)!.version);
     const edge = elements.find((element) => element.id === "edge");
     expect(edge?.type === "arrow" && edge.startBinding?.elementId).toBe("left");
     expect(edge?.type === "arrow" && edge.endBinding?.elementId).toBe("right");
@@ -97,24 +103,27 @@ describe("upstream engine adapter", () => {
 
   test("editing arrow labels retain the upstream gap while hiding only their glyphs", async () => {
     const elements = shapes([{ id: "arrow", type: "arrow", x: 0, y: 40, width: 300, height: 0, points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(300, 0)], roughness: 0, strokeWidth: 2, label: { text: "MMMM", fontFamily: 2, fontSize: 30 } }]);
-    const text = elements.find(isTextElement)!;
-    const canonical = (await renderLayers(elements, {}, {}))[0]!;
+    const before = structuredClone(elements), text = elements.find(isTextElement)!;
+    const layers = await renderLayers(elements, {}, {});
+    expect(layers.map(layer => layer.id)).toEqual(["arrow", text.id]);
+    const canonical = layers.find(layer => layer.id === "arrow")!, glyphs = layers.find(layer => layer.id === text.id)!;
     const editing = (await renderEditingLayer(elements, {}, {}, text.id))!;
+    expect(editing.fixedHole).toEqual(canonical.fixedHole);
+    expect(editing.svg).toBe(canonical.svg);
+    expect(editing.version).not.toBe(canonical.version);
     const unbound = (await renderLayers(elements.filter(element => element.id !== text.id), {}, {}))[0]!;
     const x = text.x - 2;
     const y = text.y + text.height / 2;
     expect((await pixel(canonical, x, y))[3]).toBe(0);
     expect((await pixel(editing, x, y))[3]).toBe(0);
     expect((await pixel(unbound, x, y))[3]).toBeGreaterThan(0);
-    const image = await loadImage(Buffer.from(canonical.svg));
-    const context = createNativeCanvas(canonical.width, canonical.height).getContext("2d");
-    context.drawImage(image, 0, 0);
-    const left = Math.floor(text.x), top = Math.floor(text.y), width = Math.ceil(text.width);
-    const pixels = context.getImageData(left - canonical.x, top - canonical.y, width, Math.ceil(text.height)).data;
-    const ink = pixels.findIndex((value, index) => index % 4 === 3 && value > 200);
-    expect(ink).toBeGreaterThan(-1);
-    expect((await pixel(editing, left + Math.floor(ink / 4) % width, top + Math.floor(ink / 4 / width)))[3]).toBe(0);
+    const ink = await inkPoint(glyphs);
+    expect(ink).not.toBeNull();
+    expect((await pixel(glyphs, ink!.x, ink!.y))[3]).toBeGreaterThan(200);
+    expect((await pixel(canonical, ink!.x, ink!.y))[3]).toBe(0);
+    expect((await pixel(editing, ink!.x, ink!.y))[3]).toBe(0);
     expect(await renderEditingLayer(elements, {}, {}, text.id)).toBe(editing);
+    expect(elements).toEqual(before);
   });
 
   test("editing glyphs use source bound positions and angles without frame clipping or scene occlusion", async () => {

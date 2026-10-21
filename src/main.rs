@@ -1,6 +1,8 @@
 mod action_form;
 #[cfg(test)]
 mod arrow_label_tests;
+#[cfg(test)]
+mod arrow_projection_tests;
 mod asset_panel;
 mod assets;
 mod browser_color_chooser;

@@ -240,34 +240,42 @@ fn source_gap_pixels(
         wait_for(cx, editor, "arrow-label theme", |editor| {
             editor.snapshot.as_ref().unwrap().ui["theme"] == theme
         });
-        let geometry = source_geometry(&service.call("get_scene", json!({})), id, 0.8, None);
+        let scene = service.call("get_scene", json!({}));
+        let geometry = source_geometry(&scene, id, 0.8, None);
         draw(cx, editor);
         let native = capture(cx, &format!("arrow-label-{theme}-moved"));
         let scale = cx.update(|window, _| window.scale_factor());
-        let layer = cx.read_entity(editor, |editor, _| {
-            editor
-                .layers
-                .iter()
-                .find(|layer| layer.layer.id == id)
-                .unwrap()
-                .layer
-                .clone()
+        let input = cx.read_entity(editor, |editor, _| {
+            let bounds = editor.bounds.get();
+            json!({
+                "elements":scene["elements"], "appState":scene["appState"],
+                "width":f64::from(bounds.size.width), "height":f64::from(bounds.size.height),
+                "left":f64::from(bounds.origin.x), "top":f64::from(bounds.origin.y),
+                "imageWidth":native.width(), "imageHeight":native.height(), "scale":scale,
+                "zoom":editor.zoom, "scrollX":editor.scroll.0, "scrollY":editor.scroll.1,
+                "theme":theme
+            })
         });
-        let tree =
-            resvg::usvg::Tree::from_str(&layer.svg, &resvg::usvg::Options::default()).unwrap();
-        let mut source = resvg::tiny_skia::Pixmap::new(native.width(), native.height()).unwrap();
-        resvg::render(
-            &tree,
-            resvg::tiny_skia::Transform::from_row(
-                layer.width as f32 * scale / tree.size().width(),
-                0.,
-                0.,
-                layer.height as f32 * scale / tree.size().height(),
-                layer.x as f32 * scale,
-                layer.y as f32 * scale,
-            ),
-            &mut source.as_mut(),
+        let output = Command::new("bun")
+            .arg("tests/fixtures/arrow-label-canvas.ts")
+            .arg(input.to_string())
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "Source arrow-label canvas failed: {}",
+            String::from_utf8_lossy(&output.stderr)
         );
+        let source = image::load_from_memory(&output.stdout).unwrap().to_rgba8();
+        assert_eq!(source.dimensions(), native.dimensions());
+        if let Some(directory) = std::env::var_os("CUTBOARD_CAPTURE_DIR") {
+            std::fs::write(
+                PathBuf::from(directory).join(format!("arrow-label-{theme}-source.png")),
+                &output.stdout,
+            )
+            .unwrap();
+        }
         let background = native
             .get_pixel((930. * scale) as u32, (630. * scale) as u32)
             .0;
@@ -276,6 +284,10 @@ fn source_gap_pixels(
             (old_path[0] - 8., old_path[1] - 8., 16., 16.),
         ];
         for (left, top, width, height) in crops {
+            let position = screen(cx, editor, [left, top]);
+            let (left, top) = (f64::from(position.x), f64::from(position.y));
+            let zoom = input["zoom"].as_f64().unwrap();
+            let (width, height) = (width * zoom, height * zoom);
             let mut ink = 0;
             for y in ((top * f64::from(scale)).ceil() as u32 + 1)
                 ..(((top + height) * f64::from(scale)).floor() as u32 - 1)
@@ -283,29 +295,25 @@ fn source_gap_pixels(
                 for x in ((left * f64::from(scale)).ceil() as u32 + 1)
                     ..(((left + width) * f64::from(scale)).floor() as u32 - 1)
                 {
-                    let pixel = source.pixel(x, y).unwrap();
-                    if pixel.alpha() < 250
+                    let pixel = source.get_pixel(x, y).0;
+                    if pixel[3] < 250
                         || ![(-1, 0), (1, 0), (0, -1), (0, 1)]
                             .into_iter()
                             .all(|(dx, dy)| {
                                 source
-                                    .pixel((x as i32 + dx) as u32, (y as i32 + dy) as u32)
-                                    .unwrap()
-                                    .alpha()
+                                    .get_pixel((x as i32 + dx) as u32, (y as i32 + dy) as u32)
+                                    .0[3]
                                     >= 250
                             })
                     {
                         continue;
                     }
                     let actual = native.get_pixel(x, y).0;
-                    for (channel, premultiplied) in [pixel.red(), pixel.green(), pixel.blue()]
-                        .into_iter()
-                        .enumerate()
-                    {
-                        let expected = u16::from(premultiplied)
-                            + (u16::from(background[channel]) * u16::from(255 - pixel.alpha())
-                                + 127)
-                                / 255;
+                    for channel in 0..3 {
+                        let expected = (u16::from(pixel[channel]) * u16::from(pixel[3])
+                            + u16::from(background[channel]) * u16::from(255 - pixel[3])
+                            + 127)
+                            / 255;
                         assert!(
                             i32::from(actual[channel]).abs_diff(i32::from(expected)) <= 5,
                             "{theme} moved label/gap ({x},{y}) differs from source: {actual:?}, {pixel:?}"

@@ -211,6 +211,11 @@ impl Renderer {
             {
                 bail!("Invalid drawing bounds for element {}", layer.id);
             }
+            if let Some(hole) = layer.fixed_hole
+                && (!hole.iter().all(|value| value.is_finite()) || hole[2] <= 0. || hole[3] <= 0.)
+            {
+                bail!("Invalid fixed label hole for element {}", layer.id);
+            }
             let key = DrawingKey {
                 id: layer.id.clone(),
                 version: layer.version.to_string(),
@@ -221,7 +226,9 @@ impl Renderer {
                 let tree = usvg::Tree::from_str(&layer.svg, &usvg::Options::default())
                     .with_context(|| format!("Invalid drawing for element {}", layer.id))?;
                 let drawing = Arc::new(Drawing {
-                    vectors: supports_vectors(tree.root()),
+                    // Bound arrows already used raster clipping. Keep their stroke
+                    // rasterization while applying the fixed hole at native paint time.
+                    vectors: layer.fixed_hole.is_none() && supports_vectors(tree.root()),
                     tree,
                     meshes: Mutex::new(None),
                 });
@@ -295,6 +302,37 @@ fn pixel_offset(
     ((snapped_x - raw_x) / scale, (snapped_y - raw_y) / scale)
 }
 
+fn hole_masks(
+    viewport: Bounds<Pixels>,
+    hole: Option<Bounds<Pixels>>,
+) -> [Option<Bounds<Pixels>>; 4] {
+    let Some(hole) = hole.map(|hole| hole.intersect(&viewport)) else {
+        return [Some(viewport), None, None, None];
+    };
+    if hole.size.width <= px(0.) || hole.size.height <= px(0.) {
+        return [Some(viewport), None, None, None];
+    }
+    [
+        Bounds::new(
+            viewport.origin,
+            size(viewport.size.width, hole.top() - viewport.top()),
+        ),
+        Bounds::new(
+            point(viewport.left(), hole.bottom()),
+            size(viewport.size.width, viewport.bottom() - hole.bottom()),
+        ),
+        Bounds::new(
+            point(viewport.left(), hole.top()),
+            size(hole.left() - viewport.left(), hole.size.height),
+        ),
+        Bounds::new(
+            point(hole.right(), hole.top()),
+            size(viewport.right() - hole.right(), hole.size.height),
+        ),
+    ]
+    .map(|bounds| (bounds.size.width > px(0.) && bounds.size.height > px(0.)).then_some(bounds))
+}
+
 impl PaintedLayer {
     pub fn paint(
         &self,
@@ -346,58 +384,84 @@ impl PaintedLayer {
         let sy = self.layer.height as f32 / self.drawing.tree.size().height();
         let pixel_scale = zoom * window.scale_factor() * sx.max(sy);
         let resolution = scale_bucket(pixel_scale)?;
-
-        window.with_content_mask(Some(ContentMask { bounds: viewport }), |window| {
-            if self.drawing.vectors {
-                let mut cache = self
-                    .drawing
-                    .meshes
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("Vector cache lock failed"))?;
-                if cache
-                    .as_ref()
-                    .is_none_or(|meshes| meshes.scale != resolution)
-                {
-                    // Tessellation tolerance is measured at the display's pixel
-                    // scale. Zooming never stretches a fixed-resolution mesh.
-                    *cache = Some(Meshes {
-                        scale: resolution,
-                        paths: build_meshes(self.drawing.tree.root(), resolution)
-                            .ok()
-                            .map(Arc::new),
-                    });
-                }
-                let paths = cache
-                    .as_ref()
-                    .context("Native path preparation failed")?
-                    .paths
-                    .clone();
-                drop(cache);
-                let Some(paths) = paths else {
-                    return self.paint_raster(visible, bounds, pixel_scale, window);
-                };
-                for item in paths.iter() {
-                    let mut path = item.path.clone();
-                    let x_scale = zoom * sx / resolution;
-                    let y_scale = zoom * sy / resolution;
-                    path.bounds.origin = point(
-                        origin.x + path.bounds.origin.x * x_scale,
-                        origin.y + path.bounds.origin.y * y_scale,
+        let hole = self
+            .layer
+            .fixed_hole
+            .map(|[x, y, width, height]| {
+                let values = [
+                    (x + scroll.0) * f64::from(zoom),
+                    (y + scroll.1) * f64::from(zoom),
+                    width * f64::from(zoom),
+                    height * f64::from(zoom),
+                ]
+                .map(|value| value as f32);
+                if !values.iter().all(|value| value.is_finite()) {
+                    bail!(
+                        "Invalid fixed label hole projection for element {}",
+                        self.layer.id
                     );
-                    path.bounds.size.width *= x_scale;
-                    path.bounds.size.height *= y_scale;
-                    for vertex in &mut path.vertices {
-                        vertex.xy_position = point(
-                            origin.x + vertex.xy_position.x * x_scale,
-                            origin.y + vertex.xy_position.y * y_scale,
-                        );
-                    }
-                    window.paint_path(path, item.color);
                 }
-                return Ok(());
-            }
-            self.paint_raster(visible, bounds, pixel_scale, window)
-        })
+                Ok(Bounds::new(
+                    viewport.origin + point(px(values[0]), px(values[1])),
+                    size(px(values[2]), px(values[3])),
+                ))
+            })
+            .transpose()?;
+
+        for clip in hole_masks(viewport, hole).into_iter().flatten() {
+            window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
+                if self.drawing.vectors {
+                    let mut cache = self
+                        .drawing
+                        .meshes
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("Vector cache lock failed"))?;
+                    if cache
+                        .as_ref()
+                        .is_none_or(|meshes| meshes.scale != resolution)
+                    {
+                        // Tessellation tolerance is measured at the display's pixel
+                        // scale. Zooming never stretches a fixed-resolution mesh.
+                        *cache = Some(Meshes {
+                            scale: resolution,
+                            paths: build_meshes(self.drawing.tree.root(), resolution)
+                                .ok()
+                                .map(Arc::new),
+                        });
+                    }
+                    let paths = cache
+                        .as_ref()
+                        .context("Native path preparation failed")?
+                        .paths
+                        .clone();
+                    drop(cache);
+                    let Some(paths) = paths else {
+                        return self.paint_raster(visible, bounds, pixel_scale, window);
+                    };
+                    for item in paths.iter() {
+                        let mut path = item.path.clone();
+                        let x_scale = zoom * sx / resolution;
+                        let y_scale = zoom * sy / resolution;
+                        path.bounds.origin = point(
+                            origin.x + path.bounds.origin.x * x_scale,
+                            origin.y + path.bounds.origin.y * y_scale,
+                        );
+                        path.bounds.size.width *= x_scale;
+                        path.bounds.size.height *= y_scale;
+                        for vertex in &mut path.vertices {
+                            vertex.xy_position = point(
+                                origin.x + vertex.xy_position.x * x_scale,
+                                origin.y + vertex.xy_position.y * y_scale,
+                            );
+                        }
+                        window.paint_path(path, item.color);
+                    }
+                    return Ok(());
+                }
+                self.paint_raster(visible, bounds, pixel_scale, window)
+            })?;
+        }
+        Ok(())
     }
 
     fn paint_raster(
@@ -790,18 +854,27 @@ mod tests {
             scroll: [f64; 2],
             offset: [f64; 2],
         }
-        let output = std::process::Command::new("bun")
-            .arg("tests/fixtures/canvas-projection.ts")
-            .current_dir(env!("CARGO_MANIFEST_DIR"))
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "Source projection fixture failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let cases: Vec<Case> = serde_json::from_slice(&output.stdout).unwrap();
-        assert!(cases.len() >= 33);
+        let cases = [
+            ("tests/fixtures/canvas-projection.ts", 65),
+            ("tests/fixtures/arrow-projection.ts", 114),
+        ]
+        .into_iter()
+        .flat_map(|(fixture, expected)| {
+            let output = std::process::Command::new("bun")
+                .arg(fixture)
+                .current_dir(env!("CARGO_MANIFEST_DIR"))
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "Source projection fixture {fixture} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let cases: Vec<Case> = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(cases.len(), expected, "Source fixture {fixture}");
+            cases
+        })
+        .collect::<Vec<_>>();
         assert!(cases.iter().any(|case| case.snap.shared_anchor.is_some()));
         for case in cases {
             let actual = pixel_offset(
