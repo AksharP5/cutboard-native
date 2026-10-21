@@ -11,6 +11,8 @@ mod browser_fullscreen;
 mod browser_input;
 mod browser_option_menu;
 mod browser_popups;
+#[cfg(test)]
+mod canvas_projection_tests;
 mod chart_panel;
 mod color_picker;
 mod cursor_hint;

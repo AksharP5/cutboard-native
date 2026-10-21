@@ -37,7 +37,7 @@ const editingTextLayers = new Map<string, RenderLayer>();
 const environment = renderEnvironment();
 const decodedImages: Parameters<typeof updateImageCache>[0]["imageCache"] = new Map();
 const imageVersions = new Map<FileId, string>();
-const pixelSnapTypes: ReadonlySet<ExcalidrawElement["type"]> = new Set(["rectangle", "diamond", "ellipse", "stickynote", "line"]);
+const pixelSnapTypes: ReadonlySet<ExcalidrawElement["type"]> = new Set(["rectangle", "diamond", "ellipse", "stickynote", "line", "text"]);
 
 /** Tuple encoding separates title IDs from each other; existing scene IDs remain unrestricted. */
 export function frameLabelLayerId(frameId: string, elementIds: ReadonlySet<string>) {
@@ -108,7 +108,8 @@ export async function renderLayers(
     const scale = 1 / renderZoom;
     // Source bitmap origins snap independently. Combined labels and fixed frame
     // clips need separate paint passes before their vectors can share this path.
-    const snaps = !options.cache && !text && !clippedFrame && !state.shouldCacheIgnoreZoom && pixelSnapTypes.has(element.type) && isRightAngleRads(element.angle);
+    const snaps = !options.cache && !text && !clippedFrame && !(isTextElement(element) && element.containerId !== null)
+      && !state.shouldCacheIgnoreZoom && pixelSnapTypes.has(element.type) && isRightAngleRads(element.angle);
     const erasing = elementsPendingErasure.has(element.id) || !!frame && elementsPendingErasure.has(frame.id) || !!text && elementsPendingErasure.has(text.id);
     const version = Bun.hash(JSON.stringify([element, text, frame, theme, state.frameRendering,
       state.viewBackgroundColor, fileVersion, groupContext, erasing, renderZoom, clippedFrame, snaps, liveEmbed])).toString(16);
@@ -120,7 +121,7 @@ export async function renderLayers(
     if (snaps) {
       const [x1, y1, x2, y2] = getElementAbsoluteCoords(element, map);
       const { offset } = resolveElementRenderState(element, map, erasureConfig);
-      pixelSnap = { origin: [x1 + offset.x, y1 + offset.y], center: [(x1 + x2) / 2 + offset.x, (y1 + y2) / 2 + offset.y], angle: element.angle, padding: 20 };
+      pixelSnap = { origin: [x1 + offset.x, y1 + offset.y], center: [(x1 + x2) / 2 + offset.x, (y1 + y2) / 2 + offset.y], angle: element.angle, padding: isTextElement(element) ? element.fontSize / 2 : 20 };
     }
     const visible = [element];
     const bounds = getCommonBounds(text ? [...visible, text] : visible, map);

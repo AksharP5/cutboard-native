@@ -58,6 +58,36 @@ export const projectionInputs = [
   { name: "three-quarter-turn", zoom: 4, scale: 2, x: -100.2, y: -100.2, angle: Math.PI * 1.5, type: "line" as const },
 ];
 
+const unboundTextProjectionInputs = [
+  ...[0.25, 1, 4].flatMap(zoom => [1, 1.25, 1.5, 2].map(scale => ({
+    name: `text-zoom-${zoom}-dpr-${scale}`, zoom, scale, x: 100.2, y: -100.2, angle: 0, fontSize: 23,
+  }))),
+  { name: "text-positive-half-tie", zoom: 1, scale: 1.5, x: 101, y: 103, angle: 0, fontSize: 20 },
+  { name: "text-negative-half-tie", zoom: 1, scale: 1.5, x: -101, y: -103, angle: 0, fontSize: 20 },
+  { name: "text-quarter-turn", zoom: 0.25, scale: 1.5, x: 101, y: 103, angle: Math.PI / 2, fontSize: 23 },
+];
+
+function sourceProjectionCase(input: { name: string; zoom: number; scale: number }, element: NonDeletedExcalidrawElement, scroll: Point = [3.123, -2.456]) {
+  const appState = snapScrollToDevicePixels({
+    ...getDefaultAppState(), width: 400, height: 300, offsetLeft: 0, offsetTop: 0,
+    zoom: { value: toBrandedType<AppState["zoom"]["value"]>(input.zoom) },
+    scrollX: scroll[0], scrollY: scroll[1], viewBackgroundColor: "transparent", shouldCacheIgnoreZoom: false,
+  }, input.scale);
+  const snapped = sourceBlit(element, appState, input.scale);
+  const unrounded = sourceBlit(element, { ...appState, shouldCacheIgnoreZoom: true }, input.scale);
+  const map = new Map([[element.id, element]]), [x1, y1, x2, y2] = getElementAbsoluteCoords(element, map);
+  const { offset } = resolveElementRenderState(element, map, { elementsPendingErasure: new Set(), pendingFlowchartNodes: null });
+  // Read padding from the unsnapped draw call, so an upstream cache-layout change is observable.
+  const padding = (x1 + offset.x + appState.scrollX) * input.scale - unrounded.blit.draw[0];
+  return {
+    name: input.name, element,
+    snap: { origin: [x1 + offset.x, y1 + offset.y] as Point, center: [(x1 + x2) / 2 + offset.x, (y1 + y2) / 2 + offset.y] as Point, angle: element.angle, padding },
+    zoom: input.zoom, scale: input.scale, scroll: [appState.scrollX, appState.scrollY] as Point,
+    offset: [(snapped.blit.origin[0] - unrounded.blit.origin[0]) / input.scale, (snapped.blit.origin[1] - unrounded.blit.origin[1]) / input.scale] as Point,
+    snapped: snapped.blit, unrounded: unrounded.blit, cache: snapped.cache,
+  };
+}
+
 /** Expected placements come from two actual source renders, never a copied snap formula. */
 export function sourceProjectionCases() {
   return projectionInputs.map(input => {
@@ -69,28 +99,26 @@ export function sourceProjectionCases() {
       ? { ...common, type: "line", points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(-101, 61)] }
       : input.type === "stickynote" ? { ...common, type: "stickynote" } : { ...common, type: input.type };
     const element = syncInvalidIndices(convertToExcalidrawElements([skeleton], { regenerateIds: false }))[0]!;
-    const appState = snapScrollToDevicePixels({
-      ...getDefaultAppState(), width: 400, height: 300, offsetLeft: 0, offsetTop: 0,
-      zoom: { value: toBrandedType<AppState["zoom"]["value"]>(input.zoom) },
-      scrollX: 3.123, scrollY: -2.456, viewBackgroundColor: "transparent", shouldCacheIgnoreZoom: false,
-    }, input.scale);
-    const snapped = sourceBlit(element, appState, input.scale);
-    const unrounded = sourceBlit(element, { ...appState, shouldCacheIgnoreZoom: true }, input.scale);
-    const map = new Map([[element.id, element]]), [x1, y1, x2, y2] = getElementAbsoluteCoords(element, map);
-    const { offset } = resolveElementRenderState(element, map, { elementsPendingErasure: new Set(), pendingFlowchartNodes: null });
-    // Read padding from the unsnapped draw call, so an upstream cache-layout change is observable.
-    const padding = (x1 + offset.x + appState.scrollX) * input.scale - unrounded.blit.draw[0];
-    return {
-      name: input.name, element,
-      snap: { origin: [x1 + offset.x, y1 + offset.y] as Point, center: [(x1 + x2) / 2 + offset.x, (y1 + y2) / 2 + offset.y] as Point, angle: element.angle, padding },
-      zoom: input.zoom, scale: input.scale, scroll: [appState.scrollX, appState.scrollY] as Point,
-      offset: [(snapped.blit.origin[0] - unrounded.blit.origin[0]) / input.scale, (snapped.blit.origin[1] - unrounded.blit.origin[1]) / input.scale] as Point,
-      snapped: snapped.blit, unrounded: unrounded.blit, cache: snapped.cache,
-    };
+    return sourceProjectionCase(input, element);
   });
 }
 
+export function sourceUnboundTextProjectionCases() {
+  const cases = unboundTextProjectionInputs.map(input => {
+    const [element] = syncInvalidIndices(convertToExcalidrawElements([{
+      id: input.name, type: "text", text: "Unbound text", fontFamily: 5, fontSize: input.fontSize,
+      x: input.x, y: input.y, angle: toBrandedType<NonDeletedExcalidrawElement["angle"]>(input.angle),
+    }], { regenerateIds: false }));
+    return sourceProjectionCase(input, element!);
+  });
+  const [gpuElement] = syncInvalidIndices(convertToExcalidrawElements([{
+    id: "free-text-gpu-half-tie", type: "text", text: "HHHHHHHH", strokeColor: "#000000",
+    fontFamily: 5, fontSize: 20, x: 401, y: 301, angle: toBrandedType<NonDeletedExcalidrawElement["angle"]>(0),
+  }], { regenerateIds: false }));
+  return [...cases, sourceProjectionCase({ name: gpuElement!.id, zoom: 1, scale: 1.5 }, gpuElement!, [0, 0])];
+}
+
 if (import.meta.main) {
-  console.log(JSON.stringify(sourceProjectionCases()));
+  console.log(JSON.stringify([...sourceProjectionCases(), ...sourceUnboundTextProjectionCases()]));
   process.exit(0);
 }
