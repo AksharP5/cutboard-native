@@ -330,7 +330,8 @@ const descriptions: Record<string, string> = {
   library_remove: "Remove library items by id or ids. Removing reusable items does not delete drawing elements.",
   library_insert: "Insert library id or ids at x/y. Multiple items use the upstream grid layout and commit as one shared undo step.",
   undo: "Undo the last shared document edit, including edits made by the human or another agent.",
-  save: "Atomically save the current document. A different path writes a copy and keeps the running document identity and dirty state. Detects external changes unless force is explicitly true.",
+  save: "Atomically save the current document. A different path writes a copy and keeps the running document identity and dirty state. Detects external changes unless force is explicitly true. Other live document owners and recovery journals are protected even with force.",
+  export_file: "Export all elements or ids as Excalidraw JSON, PNG or SVG. Omitting path returns data without writing a file. File output respects live owners and cannot replace the current drawing. Editable exports require a new destination without recovery data; use Save with explicit force to replace a closed drawing. Repeated PNG/SVG image exports can replace the same image output.",
   project_list: "List immediate regular .excalidraw files in a local project folder, sorted by filename. Returns {path,pages:[{name,path}]} with canonical absolute paths and filename names including extensions. CLI/MCP resolve path relative to their working directory. No account or service is required; the current drawing, revision, lease and history are unchanged. Not allowed inside a scene batch.",
   project_create: "Create a local project folder exclusively; its parent must exist. Returns its canonical absolute path. Existing files and folders are never overwritten. CLI/MCP resolve path relative to their working directory. Does not open or switch the current drawing and changes no drawing revision, lease or history. Not allowed inside a scene batch.",
   page_create: "Create a standard empty .excalidraw file exclusively; its parent folder must exist. Returns its canonical absolute path. Existing files, folders, live document owners and recovery journals are protected; RECOVERY_EXISTS means open and recover that drawing before reusing its path. CLI/MCP resolve path relative to their working directory. Use --file PATH to open or edit the new page; creation does not switch the current drawing or change its revision, lease or history. Not allowed inside a scene batch.",
@@ -406,14 +407,19 @@ export const elementFieldsSchema = z.object({
 export function editableDocumentPath(path: string) {
   const absolute = resolve(path), extension = extname(absolute).toLowerCase();
   const editable = [".png", ".svg"].includes(extension) ? absolute.slice(0, -extension.length) + ".excalidraw" : absolute;
-  let ancestor = editable;
+  return canonicalFilePath(editable);
+}
+
+export function canonicalFilePath(path: string) {
+  const absolute = resolve(path);
+  let ancestor = absolute;
   const missing: string[] = [];
   for (;;) {
     try { return join(realpathSync(ancestor), ...missing.reverse()); }
     catch (error) {
       if (!error || typeof error !== "object" || !("code" in error) || error.code !== "ENOENT") throw error;
       const parent = dirname(ancestor);
-      if (parent === ancestor) return editable;
+      if (parent === ancestor) return absolute;
       missing.push(basename(ancestor)); ancestor = parent;
     }
   }

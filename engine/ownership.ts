@@ -3,16 +3,20 @@ import { constants } from "node:fs";
 import { lstat, mkdir, open } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
-import { EngineError, editableDocumentPath, runtimeDirectory } from "./protocol";
+import { EngineError, canonicalFilePath, editableDocumentPath, recoveryJournalPath, runtimeDirectory } from "./protocol";
 
 const libc = dlopen("libc.so.6", {
   flock: { args: ["i32", "i32"], returns: "i32" },
   __errno_location: { args: [], returns: "ptr" },
 });
 
+export function claimDocument(path: string, socket?: string) {
+  return claimFile(editableDocumentPath(path), socket);
+}
+
 /** The kernel owns lifetime and crash recovery; the lock inode is never removed. */
-export async function claimDocument(path: string, socket?: string) {
-  const filePath = editableDocumentPath(path), directory = runtimeDirectory();
+export async function claimFile(path: string, socket?: string) {
+  const filePath = canonicalFilePath(path), directory = runtimeDirectory();
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const info = await lstat(directory);
   if (!info.isDirectory() || info.isSymbolicLink() || info.uid !== process.getuid?.() || (info.mode & 0o777) !== 0o700) throw new EngineError("UNSAFE_OWNERSHIP_DIRECTORY", `Document lock directory must be owned by this user with mode 0700: ${directory}`);
@@ -30,4 +34,13 @@ export async function claimDocument(path: string, socket?: string) {
     let released = false;
     return async () => { if (!released) { released = true; await lock.close(); } };
   } catch (error) { await lock.close(); throw error; }
+}
+
+/** Call under the destination lock before writing a different drawing there. */
+export async function assertNoRecovery(path: string) {
+  const recovery = await lstat(recoveryJournalPath(path)).catch(error => {
+    if (error?.code === "ENOENT") return null;
+    throw error;
+  });
+  if (recovery) throw new EngineError("RECOVERY_EXISTS", `A recovery journal exists for ${path}. Open and recover that drawing before reusing its path.`);
 }

@@ -5,7 +5,7 @@ import { chmod, mkdir, open as openFile, readFile, rename, unlink } from "node:f
 import { dirname, extname, resolve } from "node:path";
 import { NativeActionSession, actionManifest, contextMenuActions, performAction, resolveShortcut } from "./actions";
 import { loadImage } from "@napi-rs/canvas";
-import { EngineError, assertElementMetadata, editableDocumentPath, recoveryJournalPath, recoveryJournalSchema, commandManifest, commandSchemas, tools, elementFieldsSchema, fontFamilySchema, frameChildrenSchema, parseParams, type Method, type Params } from "./protocol";
+import { EngineError, assertElementMetadata, canonicalFilePath, editableDocumentPath, recoveryJournalPath, recoveryJournalSchema, commandManifest, commandSchemas, tools, elementFieldsSchema, fontFamilySchema, frameChildrenSchema, parseParams, type Method, type Params } from "./protocol";
 import { NativeLaser } from "./laser";
 import { NativeEraser, eraseElements } from "./eraser";
 import { NativeDrawShape } from "./draw-shape";
@@ -35,7 +35,7 @@ import { parseLibraryDocument, prepareLibrarySelection, type LibraryStore, type 
 import type { LocaleStore } from "./locale";
 import { appPreferences, changedPreferences, type AppPreferences, type PreferencesStore } from "./preferences";
 import { searchAssets, cancelAssetSearch } from "./asset-search";
-import { claimDocument } from "./ownership";
+import { assertNoRecovery, claimDocument, claimFile } from "./ownership";
 import { nativeHints } from "./hints";
 import tinycolor from "tinycolor2";
 import { exportDocument, importDocument, parseDocument, serializeDocument, type SceneDocument } from "./files";
@@ -1865,8 +1865,17 @@ export class DocumentStore {
       }
       case "export_file": {
         const p = parseParams("export_file", input);
+        const path = p.path ? canonicalFilePath(p.path) : undefined;
+        if (path === this.filePath) throw new EngineError("FILE_CONFLICT", "Use Save to update the open drawing, or choose another export path.");
+        const release = path ? await claimFile(path) : null;
+        try {
+        if (path && (p.format === "excalidraw" || ![".png", ".svg"].includes(extname(path).toLowerCase()))) {
+          await assertNoRecovery(path);
+          if (await Bun.file(path).exists()) throw new EngineError("FILE_CONFLICT", `File already exists: ${path}. Choose another export path, or use Save with explicit force to replace a closed drawing.`);
+        }
         const { elements, appState, files, ...extras } = this.document;
-        return exportDocument({ elements: p.ids ? this.selected(p.ids) : elements, appState, files, extras, format: p.format, path: p.path });
+        return await exportDocument({ elements: p.ids ? this.selected(p.ids) : elements, appState, files, extras, format: p.format, path });
+        } finally { await release?.(); }
       }
       case "import_file": {
         const p = parseParams("import_file", input);
@@ -3103,8 +3112,9 @@ export class DocumentStore {
   async save(p: Params<"save">) {
     const path = p.path ? editableDocumentPath(p.path) : this.filePath;
     if (!path) throw new EngineError("NEEDS_PATH", "No file is open. Provide a save path.");
-    const release = this.filePath && editableDocumentPath(path) !== this.filePath ? await claimDocument(path) : null;
+    const release = path !== this.filePath ? await claimDocument(path) : null;
     try {
+    if (path !== this.filePath) await assertNoRecovery(path);
     let current: string | null = null;
     try { current = hash(await readFile(path, "utf8")); } catch (error) { if (!isMissing(error)) throw error; }
     if (!p.force && (path === this.filePath ? current !== this.diskHash : current !== null)) throw new EngineError("FILE_CONFLICT", `File changed outside Cutboard: ${path}. Save to another path or explicitly force.`);

@@ -1,9 +1,9 @@
-import { link, lstat, mkdir, open, readdir, realpath, unlink } from "node:fs/promises";
+import { link, mkdir, open, readdir, realpath, unlink } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { serializeDocument } from "./files";
-import { claimDocument } from "./ownership";
-import { EngineError, recoveryJournalPath } from "./protocol";
+import { assertNoRecovery, claimDocument } from "./ownership";
+import { EngineError } from "./protocol";
 import { getDefaultAppState } from "./upstream";
 
 export function isProjectMethod(method: string): method is "project_list" | "project_create" | "page_create" {
@@ -30,11 +30,7 @@ export async function projectCommand(method: "project_list" | "project_create" |
     if (extname(path).toLowerCase() !== ".excalidraw") throw new EngineError("INVALID_PARAMS", "A page path must end in .excalidraw.");
     const release = await claimDocument(path);
     try {
-      const recovery = await lstat(recoveryJournalPath(path)).catch(error => {
-        if (error?.code === "ENOENT") return null;
-        throw error;
-      });
-      if (recovery) throw new EngineError("RECOVERY_EXISTS", `A recovery journal exists for ${path}. Open and recover that drawing before reusing its path.`);
+      await assertNoRecovery(path);
       const temporary = join(dirname(path), `.${basename(path)}.${randomUUID()}.tmp`);
       const file = await open(temporary, "wx", 0o600);
       try {
