@@ -256,8 +256,43 @@ fn native_opacity_slider_commits_each_completed_interaction_once_and_cancels_sta
     });
     let original = service.call("get_scene", json!({}));
     let original_state = service.call("get_state", json!({}));
+    // Measure the shape without hint pixels. Cold readback can outlast the 700ms hint lifetime.
+    service.call("ui.cursor_hint", json!({"phase":"down"}));
+    wait_for(cx, &editor, "hint-free opacity baseline", |e| {
+        !e.cursor_hint.active()
+            && e.snapshot
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.ui["cursorHint"].is_null())
+    });
     let original_ink = std::env::var_os("CUTBOARD_CAPTURE_DIR")
         .map(|_| preview_ink(cx, [490., 270., 200., 120.], false));
+    let previous_nonce = cx.read_entity(&editor, |e, _| {
+        e.snapshot.as_ref().unwrap().ui["cursorHint"]["nonce"].clone()
+    });
+    // All blocking baseline work precedes this fresh hint and its selection acknowledgement.
+    cx.simulate_keystrokes("5");
+    cx.update(|_, cx| {
+        editor.update(cx, |editor, _| {
+            editor.client.send("set_tool", json!({"tool":"selection"}));
+            editor
+                .client
+                .send("select", json!({"ids":["first","second"]}));
+        });
+    });
+    wait_for(
+        cx,
+        &editor,
+        "fresh shortcut hint after baseline capture",
+        |e| {
+            e.tool() == "selection"
+                && e.ids() == ["first", "second"]
+                && e.cursor_hint.active()
+                && e.snapshot.as_ref().is_some_and(|snapshot| {
+                    snapshot.ui["cursorHint"]["nonce"] != previous_nonce
+                        && snapshot.ui["cursorHint"]["fading"] == false
+                })
+        },
+    );
     let start = opacity_point(cx, 70.);
     cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
     wait_for(
