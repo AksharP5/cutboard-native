@@ -195,6 +195,7 @@ export class GenerationController {
   /** Undo/deletion/overridden generation data abandon pending work without writing to its target. */
   async reconcile() {
     const stopped = await Promise.all([...this.jobs.values()].filter(job => !this.pendingTarget(job)).map(job => this.stop(job, false)));
+    if (!this.generations.size) return stopped;
     const scene = this.host.scene();
     for (const id of this.generations.keys()) {
       const element = scene.getNonDeletedElement(id);

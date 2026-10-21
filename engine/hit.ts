@@ -30,6 +30,7 @@ export class SceneHitTest {
   private readonly elementsMap: Map<string, NonDeletedExcalidrawElement>;
   private text: AppText | null = null;
   private textTool: AppTextTool | null = null;
+  private arrowText: AppArrowText | null = null;
 
   constructor(private readonly allElements: readonly ExcalidrawElement[], private readonly state: AppState, private readonly host: HitHost) {
     this.elements = this.allElements.filter(isNonDeletedElement);
@@ -46,6 +47,18 @@ export class SceneHitTest {
 
   getTextElementAtPosition(x: number, y: number) {
     return this.sourceText().getTextElementAtPosition(x, y);
+  }
+
+  isBoundTextGrabbable(element: NonDeletedExcalidrawElement, x: number, y: number) {
+    if (!this.arrowText) {
+      const app = strictTextHost({
+        scene: strictTextHost({ getNonDeletedElementsMap: () => this.elementsMap }),
+        getElementsAtPosition: (...args: Parameters<SceneHitTest["getElementsAtPosition"]>) => this.getElementsAtPosition(...args),
+        hitElement: (...args: Parameters<SceneHitTest["hitElement"]>) => this.hitElement(...args),
+      });
+      this.arrowText = new AppArrowText(app as unknown as ConstructorParameters<typeof AppArrowText>[0]);
+    }
+    return this.arrowText.isBoundTextGrabbable(element, x, y);
   }
 
   getTextToolTarget(x: number, y: number, modifiers: Modifiers) {

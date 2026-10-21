@@ -886,31 +886,66 @@ export class DocumentStore {
     values.arrowText = controller;
     return { controller, app: app as unknown as AppClassProperties };
   }
-  private refreshArrowLabelDrag() {
+  private arrowLabelDrag(state?: AppState, pointer = this.lastPointer): EditorUi["arrowLabelDrag"] {
     const arrow = this.ui.selectedIds.length === 1 ? this.document.elements.find(element => element.id === this.ui.selectedIds[0] && !element.isDeleted) : null;
     if (!arrow || !isArrowElement(arrow) || !isNonDeletedElement(arrow) || arrow.locked || this.textSession || this.ui.viewMode || !["selection", "lasso"].includes(this.ui.tool) || !arrow.boundElements?.some(element => element.type === "text")) {
-      if (!this.ui.arrowLabelDrag) return false;
-      this.ui.arrowLabelDrag = null;
-      return true;
+      return null;
     }
-    const state = this.appState(), scene = this.scene(), map = scene.getNonDeletedElementsMap();
+    const currentState = state ?? this.appState();
+    const map = new Map(this.document.elements.filter(isNonDeletedElement).map(element => [element.id, element]));
     const text = getBoundTextElement(arrow, map);
-    let next: EditorUi["arrowLabelDrag"] = null;
     if (text) {
       let cursor: NonNullable<EditorUi["arrowLabelDrag"]>["cursor"] = null;
       if (this.gesture?.kind === "label") cursor = this.ui.arrowLabelDrag?.cursor ?? null;
-      else if (!this.gesture && this.lastPointer && state.selectedLinearElement) {
-        const { x, y } = this.lastPointer, editor = state.selectedLinearElement;
-        const point = LinearElementEditor.getPointIndexUnderCursor(arrow, map, state.zoom, x, y);
-        if (!LinearElementEditor.isPointHandle(arrow, point) && !LinearElementEditor.getSegmentMidpointHitCoords(editor, { x, y }, state, map)
-          && this.arrowText(scene, state).controller.isBoundTextGrabbable(arrow, x, y)) cursor = "grab";
+      else if (!this.gesture && pointer && currentState.selectedLinearElement) {
+        const { x, y } = pointer, editor = currentState.selectedLinearElement;
+        const point = LinearElementEditor.getPointIndexUnderCursor(arrow, map, currentState.zoom, x, y);
+        if (!LinearElementEditor.isPointHandle(arrow, point) && !LinearElementEditor.getSegmentMidpointHitCoords(editor, { x, y }, currentState, map)
+          && new SceneHitTest(this.document.elements, currentState, { editorInterface: this.editorInterface(), frameNameBounds: element => layoutFrameLabel(element, currentState)?.bounds ?? null }).isBoundTextGrabbable(arrow, x, y)) cursor = "grab";
       }
       const position = LinearElementEditor.getBoundTextElementPosition(arrow, text, map);
-      next = { arrowId: arrow.id, textId: text.id, ...position, width: text.width, height: text.height, cursor };
+      return { arrowId: arrow.id, textId: text.id, ...position, width: text.width, height: text.height, cursor };
     }
+    return null;
+  }
+  private refreshArrowLabelDrag() {
+    const next = this.arrowLabelDrag();
     if (JSON.stringify(next) === JSON.stringify(this.ui.arrowLabelDrag)) return false;
     this.ui.arrowLabelDrag = next;
     return true;
+  }
+  private idleLinearHover(p: Params<"ui.pointer">) {
+    if (p.phase !== "move" || p.button && p.button !== 0 || !["selection", "lasso"].includes(this.ui.tool)
+      || this.ui.selectedIds.length !== 1 || this.gesture || this.textSession || this.textToolGesture || this.ui.multiElementId
+      || this.flowchartSession || this.flowchart.isCreatingChart || this.ui.elementLink || this.ui.viewMode || this.fontPreview) return null;
+    const stored = this.document.appState, editor = stored.selectedLinearElement;
+    if (!editor || editor.elementId !== this.ui.selectedIds[0] || editor.isDragging || editor.draggedFocusPointBinding
+      || stored.newElement || stored.multiElement || stored.selectionElement || stored.selectedElementsAreBeingDragged || stored.editingTextElement) return null;
+    const element = this.document.elements.find(element => element.id === editor.elementId && !element.isDeleted);
+    if (!element || !isLinearElement(element) || element.locked || editor.elbowed !== isElbowArrow(element) || element.points.length < 2 || element.points[0]![0] !== 0 || element.points[0]![1] !== 0) return null;
+    const state = this.appState();
+    if (Object.keys(state.selectedElementIds).some(id => id !== element.id && state.selectedElementIds[id])) return null;
+    const map = new Map(this.document.elements.filter(isNonDeletedElement).map(element => [element.id, element]));
+    const hoverPointIndex = LinearElementEditor.getPointIndexUnderCursor(element, map, state.zoom, p.x, p.y);
+    const midpoint = LinearElementEditor.isPointHandle(element, hoverPointIndex) ? null : LinearElementEditor.getSegmentMidpointHitCoords(editor, p, state, map);
+    const nextEditor = { ...editor, hoverPointIndex, segmentMidPointHoveredCoords: midpoint };
+    const bindingEnabled = state.bindingPreference === "enabled";
+    const isBindingEnabled = p.ctrl ? !bindingEnabled : bindingEnabled;
+    const label = this.arrowLabelDrag({ ...state, selectedLinearElement: nextEditor, isBindingEnabled }, p);
+    const viewport = sceneCoordsToViewportCoords({ sceneX: p.x, sceneY: p.y }, state);
+    const editorChanged = editor.hoverPointIndex !== hoverPointIndex || !LinearElementEditor.arePointsEqual(editor.segmentMidPointHoveredCoords, midpoint);
+    const changed = editorChanged || stored.isBindingEnabled !== isBindingEnabled || JSON.stringify(label) !== JSON.stringify(this.ui.arrowLabelDrag);
+    this.lastPointer = { x: p.x, y: p.y };
+    this.hoverPointer = { clientX: viewport.x, clientY: viewport.y, pointerType: "mouse" };
+    this.modifiers.sync({ altKey: !!p.alt, shiftKey: !!p.shift, ctrlKey: !!p.ctrl, metaKey: !!p.ctrl });
+    this.moveCursorHint(viewport);
+    if (editorChanged || stored.isBindingEnabled !== isBindingEnabled) this.document.appState = { ...stored, isBindingEnabled, selectedLinearElement: editorChanged ? nextEditor : editor };
+    this.ui.arrowLabelDrag = label;
+    if (changed) {
+      this.revision++;
+      if (this.rendered?.revision === this.revision - 1) this.rendered.revision = this.revision;
+    }
+    return { pointerPhase: p.phase, revision: this.revision };
   }
   private createSelectionBox(x: number, y: number, ctrl: boolean): SelectionBox {
     return { element: newElement({ type: "selection", x, y }), pointer: { boxSelection: { hasOccurred: false }, withCmdOrCtrl: ctrl, hit: { element: null } } };
@@ -1292,6 +1327,10 @@ export class DocumentStore {
     if (!preserveInteraction && !(method === "run_action" && parseParams("run_action", input).name === "finalize" && this.ui.multiElementId)) {
       if (this.ui.multiElementId) await this.execute("run_action", { name: "finalize" }, context);
       else this.finishGesture();
+    }
+    if (method === "ui.pointer") {
+      const hover = this.idleLinearHover(parseParams("ui.pointer", input));
+      if (hover) return hover;
     }
     switch (method) {
       case "preview_font": {
@@ -2534,14 +2573,14 @@ export class DocumentStore {
     if (!this.gesture && !this.textSession && selecting && p.phase === "move" && state.selectedLinearElement) {
       const editor = state.selectedLinearElement, scene = this.scene(), map = scene.getNonDeletedElementsMap();
       const element = LinearElementEditor.getElement(editor.elementId, map);
-      if (element && !element.locked && isElbowArrow(element)) {
+      if (element && !element.locked && isLinearElement(element)) {
         const hoverPointIndex = LinearElementEditor.getPointIndexUnderCursor(element, map, state.zoom, x, y);
         const midpoint = LinearElementEditor.isPointHandle(element, hoverPointIndex) ? null : LinearElementEditor.getSegmentMidpointHitCoords(editor, { x, y }, state, map);
         if (editor.hoverPointIndex !== hoverPointIndex || !LinearElementEditor.arePointsEqual(editor.segmentMidPointHoveredCoords, midpoint)) {
           this.document.appState = { ...this.document.appState, selectedLinearElement: { ...editor, hoverPointIndex, segmentMidPointHoveredCoords: midpoint } };
           this.revision++;
           if (this.rendered?.revision === this.revision - 1) this.rendered.revision = this.revision;
-        }
+        } else if (this.document.appState.selectedLinearElement !== editor) this.document.appState = { ...this.document.appState, selectedLinearElement: editor };
         return {};
       }
     }

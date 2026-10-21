@@ -363,7 +363,18 @@ The immutable-runtime acceptance release scanned 620 source/dependency/font file
 
 `bun scripts/benchmark.ts --history 5000` now measures 100 single-element edits and undo with upstream history. In an isolated local run, command median/p95 were 25.33/30.09 ms and undo median/p95 were 30.45/35.25 ms; retained heap showed no net growth after garbage collection (32.74 to 31.67 MiB). The earlier full-snapshot implementation measured 52.27 ms command median, 71.89 ms undo median, and 223.62 MiB retained growth. These measure engine commands, excluding RPC, rendering, and file I/O. Full-scene rollback cloning remains the largest measured command cost.
 
-A 5,000-element label-hover fixture measured engine `execute(ui.pointer)` at 24.60 ms median / 28.68 ms p95 for repeated hover and 23.45 / 27.18 ms when entering/leaving the label. The same scene with its label removed measured 22.48 / 25.65 ms and 22.22 / 25.96 ms respectively. These are 60-sample local measurements at zoom/DPR 1, excluding snapshots and painting. Unchanged hover retains one revision; enter/leave publishes cursor changes. The existing full-scene transaction remains above a 60 fps frame budget and requires further work.
+Warmed idle linear hover now uses source point/midpoint and label hit queries through read-only element maps. A missing or unnormalized editor first follows the existing transaction; active gestures and other ambiguous states retain it. Source queries complete before presentation writes. An empty generation cache no longer constructs an unused mutable scene; active generation reconciliation remains unchanged. [Focused regressions](../tests/idle-linear-hover.test.ts) preserve exact element metadata, files/extensions, dirty state, checkpoints, redo and body layers, and cover source-query failure, revision/lease guards and multi-point fallthrough.
+
+The same 5,000-element engine `execute(ui.pointer)` fixture measured:
+
+| Hover case | Before median / p95 | After median / p95 |
+| --- | --- | --- |
+| Repeated label hover | 24.60 / 28.68 ms | 2.89 / 5.09 ms |
+| Enter/leave label | 23.45 / 27.18 ms | 2.61 / 4.38 ms |
+| Repeated hover without label | 22.48 / 25.65 ms | 1.41 / 3.11 ms |
+| Enter/leave without label | 22.22 / 25.96 ms | 1.28 / 2.71 ms |
+
+Each case uses 60 samples after warm-up at zoom/DPR 1. Unchanged hover retains one revision; label enter/leave publishes cursor changes. These measure the engine command, excluding snapshots, painting and physical input; they do not establish full-frame latency.
 
 Acceptance: measure startup, memory, input latency, request bytes, redraw/raster work, export cost, and undo on realistic image-heavy and large diagrams. Drag continuously while another client reads/edits, confirm bounded queues and responsive input, and run a sustained session. Fix measured costs with compact updates or coalesced pointer work before claiming native performance. Avoid a synthetic tiny scene as the only benchmark.
 
