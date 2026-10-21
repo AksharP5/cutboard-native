@@ -47,7 +47,7 @@ export function toolAssetContents(sourceTools: Readonly<Record<string, ToolConfi
   const labels: Record<string, string> = {
     freedraw: "Draw", stickynote: "Sticky note", autoshape: "Auto shape", bucketfill: "Bucket fill",
   };
-  const outputs = new Map<string, string>(), rows: string[] = [];
+  const outputs = new Map<string, string>(), rows: string[] = [], shortcutRows: string[] = [];
   for (const [type, config] of entries) {
     if (!isValidElement(config.icon)) throw new Error(`Upstream tool ${type} has no renderable icon`);
     outputs.set(`assets/icons/${type}.svg`, iconSvg(config.icon));
@@ -56,11 +56,13 @@ export function toolAssetContents(sourceTools: Readonly<Record<string, ToolConfi
     const key = typeof letter === "string" ? letter : letter?.[0];
     const shortcut = key ? `${config.shiftKey ? "Shift+" : ""}${key.toUpperCase()}` : config.numericKey ?? "";
     rows.push(`    (${JSON.stringify(type)}, ${JSON.stringify(label)}, ${JSON.stringify(shortcut)}),`);
+    const letterShortcut = key ? `${config.shiftKey ? "Shift+" : ""}${key.toUpperCase()}` : "";
+    shortcutRows.push(`    (${JSON.stringify(type)}, ${JSON.stringify(letterShortcut)}, ${JSON.stringify(config.numericKey ?? "")}),`);
   }
   for (const [name, icon] of [["font-normal", FontFamilyNormalIcon], ["font-code", FontFamilyCodeIcon], ["font-heading", FontFamilyHeadingIcon]] as const) {
     outputs.set(`assets/icons/${name}.svg`, iconSvg(icon));
   }
-  outputs.set("src/tools_generated.rs", `// Generated from the pinned upstream Tools.tsx by scripts/generate-assets.ts.\npub const TOOLS: &[(&str, &str, &str)] = &[\n${rows.join("\n")}\n];\n`);
+  outputs.set("src/tools_generated.rs", `// Generated from the pinned upstream Tools.tsx by scripts/generate-assets.ts.\npub const TOOLS: &[(&str, &str, &str)] = &[\n${rows.join("\n")}\n];\npub const TOOL_SHORTCUTS: &[(&str, &str, &str)] = &[\n${shortcutRows.join("\n")}\n];\n`);
   const propertyIcons = [
     ["fillStyle", "hachure", icons.FillHachureIcon], ["fillStyle", "cross-hatch", icons.FillCrossHatchIcon],
     ["fillStyle", "solid", icons.FillSolidIcon], ["fillStyle", "zigzag", icons.FillZigZagIcon],
@@ -112,6 +114,12 @@ export function toolAssetContents(sourceTools: Readonly<Record<string, ToolConfi
     const path = `icons/action-${name}.svg`;
     outputs.set(`assets/${path}`, iconSvg(icon));
     actionRows.push(`    (${JSON.stringify(name)}, ${JSON.stringify(path)}),`);
+  }
+  for (const [name, Icon] of [["group", icons.GroupIcon], ["ungroup", icons.UngroupIcon]] as const) {
+    for (const theme of ["light", "dark"] as const) {
+      outputs.set(`assets/icons/action-${name}-${theme}.svg`, iconSvg(createElement(Icon, { theme })));
+    }
+    actionRows.push(`    (${JSON.stringify(name)}, ${JSON.stringify(`icons/action-${name}`)}),`);
   }
   outputs.set("assets/icons/tool-locked.svg", iconSvg(icons.LockedIcon));
   outputs.set("assets/icons/tool-unlocked.svg", iconSvg(icons.UnlockedIcon));

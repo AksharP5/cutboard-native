@@ -25,11 +25,22 @@ fn click(cx: &mut VisualTestContext, editor: &Entity<Editor>, selector: &'static
     draw(cx, editor);
 }
 
+fn hover(cx: &mut VisualTestContext, editor: &Entity<Editor>, selector: &'static str) {
+    draw(cx, editor);
+    let bounds = cx.debug_bounds(selector).expect("Missing hover target");
+    cx.simulate_mouse_move(bounds.center(), None, Modifiers::none());
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(501));
+    cx.run_until_parked();
+    draw(cx, editor);
+}
+
 #[test]
 fn native_source_shape_actions_show_relevant_controls_and_keep_one_click_undoable() {
     let service = Service::start();
     service.call("create_elements", json!({"elements":[
         {"id":"rectangle","type":"rectangle","x":500,"y":280,"width":180,"height":100,"strokeWidth":2},
+        {"id":"rectangle2","type":"rectangle","x":800,"y":500,"width":150,"height":90},
         {"id":"text","type":"text","x":800,"y":280,"text":"Local drawing"},
         {"id":"frame","type":"frame","x":500,"y":500,"width":180,"height":100,"children":[]}
     ]}));
@@ -96,6 +107,9 @@ fn native_source_shape_actions_show_relevant_controls_and_keep_one_click_undoabl
     let strip = cx.debug_bounds("tool-strip").unwrap();
     assert!((f32::from(strip.center().x) - 720.).abs() < 1.);
     capture(cx, "empty");
+    hover(cx, &editor, "rectangle");
+    assert!(cx.debug_bounds("native-tooltip:Rectangle R or 2").is_some());
+    capture(cx, "tool-tooltip");
     click(cx, &editor, "more-tools");
     assert!(cx.debug_bounds("more-tool-image").is_some());
     assert!(cx.debug_bounds("more-tool-frame").is_some());
@@ -115,6 +129,8 @@ fn native_source_shape_actions_show_relevant_controls_and_keep_one_click_undoabl
     assert!(cx.debug_bounds("property:fillStyle:\"hachure\"").is_none());
     assert!(cx.debug_bounds("edit-property:width").is_none());
     capture(cx, "rectangle");
+    hover(cx, &editor, "property:strokeWidthKey:\"bold\"");
+    assert!(cx.debug_bounds("native-tooltip").is_some());
     click(cx, &editor, "property:strokeWidthKey:\"bold\"");
     wait_for(cx, &editor, "one source width action", |e| {
         e.elements()
@@ -133,6 +149,33 @@ fn native_source_shape_actions_show_relevant_controls_and_keep_one_click_undoabl
     for key in ["document", "dirty", "canUndo", "canRedo"] {
         assert_eq!(after[key], before[key], "Disclosure changed {key}");
     }
+
+    service.call("select", json!({"ids":["rectangle","rectangle2"]}));
+    wait_for(cx, &editor, "source primary Group action", |e| {
+        e.shape_action("group")
+    });
+    assert!(cx.debug_bounds("property-action:group").is_some());
+    assert!(cx.debug_bounds("property-action:ungroup").is_none());
+    assert!(!cx.read_entity(&editor, |e, _| e.properties_advanced));
+    click(cx, &editor, "property-action:group");
+    wait_for(cx, &editor, "source primary Ungroup action", |e| {
+        e.shape_action("ungroup")
+    });
+    assert!(cx.debug_bounds("property-action:group").is_none());
+    assert!(cx.debug_bounds("property-action:ungroup").is_some());
+    capture(cx, "group-actions");
+    click(cx, &editor, "property-action:ungroup");
+    wait_for(cx, &editor, "source ungroup restores Group", |e| {
+        e.shape_action("group")
+    });
+    cx.simulate_keystrokes("ctrl-z");
+    wait_for(cx, &editor, "one undo restores the group", |e| {
+        e.shape_action("ungroup")
+    });
+    cx.simulate_keystrokes("ctrl-z");
+    wait_for(cx, &editor, "one undo removes the group", |e| {
+        e.shape_action("group")
+    });
 
     for (id, absent, present) in [
         (

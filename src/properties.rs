@@ -144,6 +144,7 @@ fn choices(
                     selected.as_ref() == Some(&value),
                 )
                 .aria_label(editor.locale.label(label))
+                .tooltip(super::tooltip::builder(editor.locale.label(label)))
                 .block_mouse_except_scroll()
                 .debug_selector(|| format!("property:{key}:{value}"))
                 .px_2()
@@ -228,13 +229,24 @@ fn action(
     label: &str,
 ) -> gpui::Stateful<Div> {
     let icon = ACTION_ICONS.iter().find(|(action, _)| *action == name);
+    let label = editor.locale.label(label);
+    let shortcut = editor
+        .actions
+        .iter()
+        .find(|action| action["name"] == name)
+        .and_then(|action| action["shortcut"].as_str())
+        .filter(|shortcut| !shortcut.is_empty());
+    let hint = shortcut.map_or_else(
+        || label.to_string(),
+        |shortcut| format!("{label} {shortcut}"),
+    );
     editor
         .property_button(
             ElementId::Name(format!("property-action:{name}").into()),
             if icon.is_some() {
                 String::new()
             } else {
-                label.to_owned()
+                label.to_string()
             },
             false,
         )
@@ -242,8 +254,25 @@ fn action(
         .debug_selector(|| format!("property-action:{name}"))
         .px_2()
         .py_1()
-        .aria_label(editor.locale.label(label))
+        .aria_label(label)
+        .tooltip(super::tooltip::builder(hint))
         .when_some(icon, |button, (_, path)| {
+            let path = if matches!(name, "group" | "ungroup") {
+                format!(
+                    "{path}-{}.svg",
+                    if editor
+                        .snapshot
+                        .as_ref()
+                        .is_some_and(|snapshot| snapshot.ui["theme"] == "dark")
+                    {
+                        "dark"
+                    } else {
+                        "light"
+                    }
+                )
+            } else {
+                (*path).to_owned()
+            };
             button
                 .size(px(32.))
                 .p_0()
@@ -252,14 +281,18 @@ fn action(
                 .justify_center()
                 .child(
                     gpui::svg()
-                        .path(*path)
+                        .path(path)
                         .size(px(20.))
                         .text_color(rgb(editor.palette().ink)),
                 )
         })
         .on_click(cx.listener(move |editor, _, window, cx| {
             editor.client.send("run_action", json!({"name":name}));
-            editor.focus_active_text(window, cx);
+            if matches!(editor.dialog, Some(super::Dialog::Text { .. })) {
+                editor.focus_active_text(window, cx);
+            } else {
+                editor.focus.focus(window, cx);
+            }
         }))
 }
 
@@ -291,6 +324,7 @@ fn arrowheads(editor: &Editor, targets: &[&Value], cx: &mut Context<Editor>) -> 
                 .property_button(key, "", editor.properties_arrowhead == Some(key))
                 .debug_selector(move || format!("arrowhead-picker:{key}"))
                 .aria_label(editor.locale.label(label))
+                .tooltip(super::tooltip::builder(editor.locale.label(label)))
                 .block_mouse_except_scroll()
                 .w(px(64.))
                 .h(px(32.))
@@ -843,6 +877,12 @@ pub fn inspector(editor: &Editor, cx: &mut Context<Editor>) -> Div {
             .gap_2()
             .child(action(editor, cx, "duplicateSelection", "Duplicate"))
             .child(action(editor, cx, "deleteSelectedElements", "Delete"));
+        if show("group") {
+            actions = actions.child(action(editor, cx, "group", "Group"));
+        }
+        if show("ungroup") {
+            actions = actions.child(action(editor, cx, "ungroup", "Ungroup"));
+        }
         if show("link") {
             actions = actions.child(action(editor, cx, "hyperlink", "Link"));
         }
@@ -945,8 +985,6 @@ pub fn inspector(editor: &Editor, cx: &mut Context<Editor>) -> Div {
                     .gap_1()
                     .child(action(editor, cx, "flipHorizontal", "Flip horizontal"))
                     .child(action(editor, cx, "flipVertical", "Flip vertical"))
-                    .child(action(editor, cx, "group", "Group"))
-                    .child(action(editor, cx, "ungroup", "Ungroup"))
                     .child(action(editor, cx, "toggleElementLock", "Lock or unlock"))
                     .child(action(editor, cx, "copyStyles", "Copy style"))
                     .child(action(editor, cx, "pasteStyles", "Paste style")),

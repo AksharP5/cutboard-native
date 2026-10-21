@@ -43,6 +43,7 @@ mod text_drafts;
 mod text_input;
 mod text_recovery;
 mod tool_strip;
+mod tooltip;
 mod viewport;
 
 use gpui::{
@@ -74,7 +75,7 @@ mod shape_actions_tests;
 #[cfg(test)]
 mod tool_lock_tests;
 mod tools_generated;
-use tools_generated::TOOLS;
+use tools_generated::{TOOL_SHORTCUTS, TOOLS};
 
 const UI_FONT_ID: u64 = 10;
 
@@ -1531,6 +1532,7 @@ impl Editor {
     ) -> gpui::Stateful<gpui::Div> {
         self.button(id, "", active)
             .aria_label(self.locale.label(label))
+            .tooltip(tooltip::builder(self.locale.label(label)))
             .size(px(36.))
             .p_0()
             .flex()
@@ -1551,12 +1553,33 @@ impl Editor {
     ) -> gpui::Stateful<gpui::Div> {
         let p = self.palette();
         let name = self.locale.tool(tool, name);
+        let shortcuts = TOOL_SHORTCUTS
+            .iter()
+            .find(|(kind, _, _)| *kind == tool)
+            .map_or_else(
+                || shortcut.to_owned(),
+                |(_, letter, number)| match (*letter, *number) {
+                    ("", number) => number.to_owned(),
+                    (letter, "") => letter.to_owned(),
+                    (letter, number) => format!(
+                        "{letter} {} {number}",
+                        self.locale.text("helpDialog.or", "or")
+                    ),
+                },
+            );
+        let hint = if shortcuts.is_empty() {
+            name.to_string()
+        } else {
+            format!("{name} {shortcuts}")
+        };
         div()
             .debug_selector(move || tool.to_owned())
             .id(tool)
             .occlude()
             .role(gpui::Role::Button)
             .aria_label(format!("{name} {shortcut}"))
+            .aria_description(shortcuts)
+            .tooltip(tooltip::builder(hint))
             .aria_selected(self.tool() == tool)
             .focusable()
             .tab_stop(true)

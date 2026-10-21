@@ -75,6 +75,8 @@ pub const ACTION_ICONS: &[(&str, &str)] = &[
     ("alignBottom", "icons/action-alignBottom.svg"),
     ("distributeHorizontally", "icons/action-distributeHorizontally.svg"),
     ("distributeVertically", "icons/action-distributeVertically.svg"),
+    ("group", "icons/action-group"),
+    ("ungroup", "icons/action-ungroup"),
 ];
 #[rustfmt::skip]
 pub const STROKE_WIDTHS: &[(&str, f64, f64)] = &[

@@ -1,6 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { getShapeActionPredicates } from "@excalidraw/excalidraw/components/shapeActionPredicates";
 import { getFormValue } from "@excalidraw/excalidraw/actions/actionProperties";
+import { actionGroup, actionUngroup } from "@excalidraw/excalidraw/actions/actionGroup";
 import { ROUNDNESS } from "@excalidraw/common";
 import { NativeActionSession } from "../engine/actions";
 import { DocumentStore } from "../engine/document";
@@ -35,13 +36,18 @@ function sourceActions(value: Snapshot, override: Partial<AppState> = {}) {
   };
   const targets = getTargetElements(map, state), app = new NativeActionSession().forScene(scene, state);
   const opacity = getFormValue<number | null>(elements, app, element => element.opacity, true, hasSelection => hasSelection ? null : state.currentItemOpacity);
+  const predicates = getShapeActionPredicates(state, targets, map, app);
   return { visible: showSelectedShapeActions(state, scene.getNonDeletedElements()),
-    predicates: getShapeActionPredicates(state, targets, map, app), targets,
+    predicates, targets,
+    grouping: {
+      group: predicates.showExtraActions && actionGroup.predicate(elements, state, {} as Parameters<typeof actionGroup.predicate>[2], app),
+      ungroup: predicates.showExtraActions && actionUngroup.predicate(elements, state),
+    },
     opacity: { opacityValue: opacity ?? state.currentItemOpacity, opacityHasCommonValue: opacity !== null } };
 }
 async function matchesSource(store: DocumentStore) {
   const value = await snapshot(store), expected = sourceActions(value);
-  expect(value.ui.shapeActions).toEqual({ visible: expected.visible, ...expected.predicates, ...expected.opacity });
+  expect(value.ui.shapeActions).toEqual({ visible: expected.visible, ...expected.predicates, ...expected.grouping, ...expected.opacity });
   return { value, targets: expected.targets };
 }
 
@@ -106,7 +112,7 @@ test("drawing and text-edit sessions use actual source targets without mutating 
   const draft = drawing.document.elements.find(element => !before.elements.some(original => original.id === element.id) && isNonDeletedElement(element));
   if (!draft || !isNonDeletedElement(draft) || draft.type === "selection") throw new Error("Expected a live pointer-created draft");
   const expected = sourceActions(drawing, { newElement: draft });
-  expect(drawing.ui.shapeActions).toEqual({ visible: expected.visible, ...expected.predicates, ...expected.opacity });
+  expect(drawing.ui.shapeActions).toEqual({ visible: expected.visible, ...expected.predicates, ...expected.grouping, ...expected.opacity });
   expect(expected.targets.map(element => element.id)).toEqual([draft.id]);
   expect(drawing.ui.shapeActions.showExtraActions).toBe(false);
   expect(store.document).toEqual(during);

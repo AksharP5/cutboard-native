@@ -95,7 +95,15 @@ test("generated tools reject source/command drift and retain a future source mag
   expect(() => toolAssetContents(TOOLS, tools.filter(tool => tool !== "rectangle"))).toThrow("Source only: rectangle");
   const outputs = toolAssetContents({ ...TOOLS, magicframe: extra });
   expect(outputs.get("assets/icons/magicframe.svg")).toBe(renderToStaticMarkup(extra.icon));
-  expect([...outputs.get("src/tools_generated.rs")!.matchAll(/^    \("magicframe",/gm)]).toHaveLength(1);
+  const generated = outputs.get("src/tools_generated.rs")!;
+  expect([...generated.split("pub const TOOL_SHORTCUTS")[0]!.matchAll(/^    \("magicframe",/gm)]).toHaveLength(1);
+  expect(generated).toContain('("rectangle", "R", "2")');
+  expect(generated).toContain('("autoshape", "Shift+X", "")');
+  expect(generated).toContain('("image", "", "9")');
+  for (const theme of ["light", "dark"]) {
+    expect(outputs.get(`assets/icons/action-group-${theme}.svg`)).toContain("<svg");
+    expect(outputs.get(`assets/icons/action-ungroup-${theme}.svg`)).toContain("<svg");
+  }
 });
 
 test("asset checks preserve output bytes and timestamps, reject stale/missing files, and forward check-only child commands", async () => {

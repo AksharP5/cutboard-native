@@ -50,6 +50,10 @@ Press Q or choose **Lock tool** to keep drawing with the current tool. Unlock re
 
 Press H or E again to return from Hand or Eraser to your previous tool. Repeated A or 5 cycles arrow styles; repeated B cycles bucket-fill colors. These default changes leave existing elements and drawing undo unchanged.
 
+Arrow keys move a selection by one pixel, or five with Shift. With the grid enabled, arrows move by the grid size and Shift moves by one pixel. Connected arrows and labels move together; releasing the key repairs source attachment points without adding another Undo step.
+
+Hover toolbar and inspector icons for their names and shortcuts, including numeric tool alternatives. Group and Ungroup appear in the inspector's Actions row when the current selection supports them.
+
 Select an elbow arrow to show its segment knobs. Drag a knob to fix that segment's route; double-click it to restore automatic routing. Ctrl bypasses grid snapping. Each completed drag or reset is one Undo step. Agents can inspect `ui.linearMidpoints` in `get_state` and use `canvas_input` with the same pointer gestures.
 
 Drag a selected arrow's label to move it along a straight, curved or elbow path. The grab offset is preserved, grid snapping does not shift the label, and the endpoints stay bound. Agents can inspect `ui.arrowLabelDrag` for the label's source bounds and grab cursor, then use `canvas_input` through one persistent CLI or MCP connection. Each completed drag is one Undo step; Escape cancels it.

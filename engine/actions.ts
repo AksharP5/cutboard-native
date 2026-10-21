@@ -15,6 +15,7 @@ import { getShortcutFromShortcutName } from "@excalidraw/excalidraw/actions/shor
 import type { ShortcutName } from "@excalidraw/excalidraw/actions/shortcuts";
 import { getShapeActionPredicates } from "@excalidraw/excalidraw/components/shapeActionPredicates";
 import { getFormValue } from "@excalidraw/excalidraw/actions/actionProperties";
+import { actionGroup, actionUngroup } from "@excalidraw/excalidraw/actions/actionGroup";
 
 function isTranslationKey(value: string): value is TranslationKeys {
   let entry: unknown = english;
@@ -149,7 +150,11 @@ export class NativeActionSession {
       // Source's full-panel bucket branch renders only these three controls.
       for (const key of Object.keys(predicates)) Reflect.set(predicates, key, key === "backgroundColor" || key === "fill" || key === "opacity");
     }
+    const elements = scene.getNonDeletedElements();
+    const props = { UIOptions: { canvasActions } } as unknown as Parameters<typeof actionGroup.predicate>[2];
     return { visible: showSelectedShapeActions(state, scene.getNonDeletedElements()), ...predicates,
+      group: predicates.showExtraActions && actionGroup.predicate(elements, state, props, app),
+      ungroup: predicates.showExtraActions && actionUngroup.predicate(elements, state),
       opacityValue: opacity ?? state.currentItemOpacity, opacityHasCommonValue: opacity !== null };
   }
 }

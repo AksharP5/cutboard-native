@@ -281,6 +281,16 @@ impl Editor {
             cx.stop_propagation();
             return;
         }
+        let stroke = &event.keystroke;
+        if self.dialog.is_none()
+            && self.focus.is_focused(window)
+            && ["left", "right", "up", "down"].contains(&stroke.key.as_str())
+        {
+            self.client.send(
+                "ui.key",
+                json!({"key":stroke.key,"phase":"up","ctrl":stroke.modifiers.control||stroke.modifiers.platform,"alt":stroke.modifiers.alt,"shift":stroke.modifiers.shift}),
+            );
+        }
         if event.keystroke.key == "space" {
             self.space = false;
         }

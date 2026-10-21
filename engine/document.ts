@@ -46,10 +46,10 @@ import {
   syncInvalidIndices, syncMovedIndices, updateBoundElements,
   fixBindingsAfterDeletion, fixDuplicatedBindingsAfterDuplication,
   redrawTextBoundingBox, pointFrom,
-  bindBindingElementToFixedPoint, isBindableElement, isArrowElement, isNonDeletedElement, isLinearElement, isLinearElementType, LinearElementEditor, transformElements, bindOrUnbindBindingElement, renderEnvironment, getTransformHandles, computeBucketFillPolygon, isRestylableFill, getElementLineSegments, cropElement, getUncroppedImageElement,
+  bindBindingElementToFixedPoint, isBindableElement, isBindingElement, isArrowElement, isSimpleArrow, isNonDeletedElement, isLinearElement, isLinearElementType, LinearElementEditor, transformElements, bindOrUnbindBindingElement, bindOrUnbindBindingElements, calculateFixedPointForNonElbowArrowBinding, renderEnvironment, getTransformHandles, computeBucketFillPolygon, isRestylableFill, getElementLineSegments, cropElement, getUncroppedImageElement,
   getContainerElement, getBoundTextElement, getTextElementAngle, computeBoundTextPosition, getBoundTextMaxWidth, isBoundToContainer, getSelectedGroupIdForElement, getContainerCenter, isValidTextContainer, isFrameLikeElement, isPathALoop, isElbowArrow, isTextBindableContainer, canCreateLinkFromElements, getLinkIdAndTypeFromSelection, getFrameChildren, getElementsInNewFrame, getElementsInResizingFrame, replaceAllElementsInFrame, addElementsToFrame, isCursorInFrame, isElementInFrame, updateFrameMembershipOfSelectedElements, getStickyNoteMinSize, getTransformHandlesFromCoords, getOmitSidesForEditorInterface, getSceneVersion,
 } from "./upstream";
-import { ARROW_TYPE, DEFAULT_STICKY_NOTE_SIZE, DEFAULT_UI_OPTIONS, DEFAULT_IMAGE_OPTIONS, DEFAULT_TRANSFORM_HANDLE_SPACING, FRAME_STYLE, capitalizeString, DRAGGING_THRESHOLD, MINIMUM_ARROW_SIZE, LINE_CONFIRM_THRESHOLD, COLOR_PALETTE, DEFAULT_ELEMENT_BACKGROUND_COLOR_INDEX, applyDarkModeFilter, normalizeLink, getStrokeWidthByKey, getGridPoint, sceneCoordsToViewportCoords, viewportCoordsToSceneCoords, isSelectionLikeTool, updateActiveTool, ROUNDNESS, type EditorInterface } from "@excalidraw/common";
+import { ARROW_TYPE, DEFAULT_STICKY_NOTE_SIZE, DEFAULT_UI_OPTIONS, DEFAULT_IMAGE_OPTIONS, DEFAULT_TRANSFORM_HANDLE_SPACING, FRAME_STYLE, capitalizeString, DRAGGING_THRESHOLD, MINIMUM_ARROW_SIZE, LINE_CONFIRM_THRESHOLD, ELEMENT_TRANSLATE_AMOUNT, ELEMENT_SHIFT_TRANSLATE_AMOUNT, COLOR_PALETTE, DEFAULT_ELEMENT_BACKGROUND_COLOR_INDEX, applyDarkModeFilter, normalizeLink, getStrokeWidthByKey, getGridPoint, sceneCoordsToViewportCoords, viewportCoordsToSceneCoords, isSelectionLikeTool, updateActiveTool, ROUNDNESS, type EditorInterface } from "@excalidraw/common";
 import { TOGGLE_TOOLS } from "@excalidraw/excalidraw/components/Tools";
 import { AppBucketFill } from "@excalidraw/excalidraw/components/App.bucketFill";
 import { AppFlowchart } from "@excalidraw/excalidraw/components/App.flowchart";
@@ -1732,7 +1732,10 @@ export class DocumentStore {
         if (this.drawShape?.pending && p.ctrl && ["z", "y"].includes(p.key.toLowerCase())) return { handled: false, revision: this.revision };
         this.modifiers.sync({ altKey: !!p.alt, shiftKey: !!p.shift, ctrlKey: !!p.ctrl, metaKey: !!p.ctrl });
         if (!this.textSession && !this.ui.elementLink && !this.ui.viewMode && this.flowchartKey(p, owner)) return { handled: true, revision: this.revision };
-        if (p.phase === "up") return { handled: false, revision: this.revision };
+        if (p.phase === "up") {
+          if (this.textSession || this.ui.elementLink || this.ui.viewMode || !["left", "right", "up", "down", "arrowleft", "arrowright", "arrowup", "arrowdown"].includes(p.key.toLowerCase())) return { handled: false, revision: this.revision };
+          break;
+        }
         if (this.ui.elementLink) {
           if (p.key.toLowerCase() === "enter") return this.execute("confirm_element_link", {}, context);
           if (p.key.toLowerCase() === "escape") return this.execute("cancel_element_link", {}, context);
@@ -1994,8 +1997,15 @@ export class DocumentStore {
       assertElementMetadata(this.document.elements);
       const changed = pointerRequest ? getSceneVersion(this.document.elements) !== beforeVersion : this.documentHash() !== beforeHash;
       if (changed && !this.gesture) this.checkpointNeeded = true;
-      if (changed && (contentMethods.has(method) || method === "ui.key" && !this.textSession && !["z", "y", "escape", "enter"].includes(parseParams("ui.key", input).key.toLowerCase()))) this.remember();
-      if (changed || JSON.stringify(this.ui) !== beforeUi) {
+      if (changed && (contentMethods.has(method) || method === "ui.key" && !this.textSession && !["z", "y", "escape", "enter"].includes(parseParams("ui.key", input).key.toLowerCase()))) {
+        // Active drafts capture their own release repair; an already captured nudge only rebases.
+        if (key?.phase === "up") {
+          if (!this.hasPendingGesture) this.document = this.history.capture(this.document, { action: "NEVER", appState: this.appState() }).document;
+        }
+        else this.remember();
+      }
+      const clearedBindingHint = key?.phase === "up" && !!before.document.appState.suggestedBinding && !this.document.appState.suggestedBinding;
+      if (changed || clearedBindingHint || JSON.stringify(this.ui) !== beforeUi) {
         this.revision++;
         const drawShapeViewport = this.drawShape?.pending ? [this.ui.scrollX, this.ui.scrollY, this.ui.width, this.ui.height, this.ui.scale].join(":") : null;
         if (!changed && beforeTheme === this.ui.theme && beforeZoom === this.ui.zoom && beforeEditingText === this.ui.editingTextId && beforeErasure === this.ui.erasurePendingIds.join("\0") && beforeDrawShapeViewport === drawShapeViewport && this.rendered?.revision === this.revision - 1) this.rendered.revision = this.revision;
@@ -3041,6 +3051,22 @@ export class DocumentStore {
     this.modifiers.sync({ altKey: !!p.alt, shiftKey: !!p.shift, ctrlKey: !!p.ctrl, metaKey: !!p.ctrl });
     const key = p.key.toLowerCase();
     if (this.document.appState.viewModeEnabled && !["escape"].includes(key) && !(p.ctrl && key === "c")) return {};
+    if (p.phase === "up") {
+      const scene = this.scene(), state = this.appState();
+      bindOrUnbindBindingElements(scene.getSelectedElements(state).filter(isArrowElement), scene, state);
+      const elements = scene.getNonDeletedElementsMap();
+      for (const element of scene.getSelectedElements(state).filter(isSimpleArrow)) {
+        for (const end of ["start", "end"] as const) {
+          const field = end === "start" ? "startBinding" : "endBinding", binding = element[field];
+          if (!binding) continue;
+          const target = elements.get(binding.elementId);
+          if (!isBindableElement(target)) throw new EngineError("INVALID_INTERACTION", "The arrow binding target is no longer available.");
+          scene.mutateElement(element, { [field]: { ...binding, ...calculateFixedPointForNonElbowArrowBinding(element, target, end, elements) } });
+        }
+      }
+      this.install(scene); this.document.appState = { ...this.document.appState, suggestedBinding: null };
+      return {};
+    }
     if (this.ui.editingTextId) {
       const el = this.require(this.ui.editingTextId);
       if (el.type !== "text") return {};
@@ -3102,9 +3128,18 @@ export class DocumentStore {
     } else if (key === "delete" || key === "backspace") this.apply("delete_elements", {});
     else if (key === "escape") { this.cancelGesture(); this.document.appState = { ...this.document.appState, croppingElementId: null }; this.ui.selectedIds = []; this.ui.tool = "selection"; }
     else if (["arrowleft", "arrowright", "arrowup", "arrowdown", "left", "right", "up", "down"].includes(key)) {
-      const amount = p.shift ? 10 : 1;
-      const scene = this.scene();
-      for (const el of this.movingElements()) this.patch(el.id, { x: el.x + (key.endsWith("left") ? -amount : key.endsWith("right") ? amount : 0), y: el.y + (key.endsWith("up") ? -amount : key.endsWith("down") ? amount : 0) }, true, scene);
+      const scene = this.scene(), state = this.appState();
+      let selected = scene.getSelectedElements({ selectedElementIds: state.selectedElementIds, includeBoundTextElement: true, includeElementsInFrames: true });
+      const ids = new Set(selected.map(element => element.id));
+      selected = selected.filter(element => !isBindingElement(element)
+        || (!element.startBinding || ids.has(element.startBinding.elementId)) && (!element.endBinding || ids.has(element.endBinding.elementId)));
+      const gridSize = state.gridModeEnabled ? state.gridSize : null;
+      const amount = gridSize ? p.shift ? ELEMENT_TRANSLATE_AMOUNT : gridSize : p.shift ? ELEMENT_SHIFT_TRANSLATE_AMOUNT : ELEMENT_TRANSLATE_AMOUNT;
+      for (const element of selected) {
+        scene.mutateElement(element, { x: element.x + (key.endsWith("left") ? -amount : key.endsWith("right") ? amount : 0), y: element.y + (key.endsWith("up") ? -amount : key.endsWith("down") ? amount : 0) }, { informMutation: false, isDragging: false });
+        updateBoundElements(element, scene, { simultaneouslyUpdated: selected });
+      }
+      scene.triggerUpdate();
       this.install(scene);
     }
     return {};

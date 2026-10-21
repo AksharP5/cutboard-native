@@ -137,6 +137,76 @@ pub(super) fn wait_for(
     }
 }
 
+#[test]
+fn native_arrow_nudge_release_repairs_bindings_in_one_undo() {
+    let service = Service::start();
+    service.call(
+        "create_elements",
+        json!({"elements":[
+            {"id":"left","type":"rectangle","x":0,"y":100,"width":100,"height":80},
+            {"id":"right","type":"rectangle","x":300,"y":100,"width":100,"height":80}
+        ]}),
+    );
+    let connection = service.call(
+        "connect",
+        json!({"fromId":"left","toId":"right","label":"Attached label"}),
+    );
+    let arrow = connection["arrowId"].as_str().unwrap().to_owned();
+    service.call("select", json!({"ids":["left","right",arrow]}));
+    service.call("save", json!({}));
+    let before = service.call("get_scene", json!({}));
+    let binding = before["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|element| element["id"] == arrow)
+        .unwrap()["startBinding"]["fixedPoint"]
+        .clone();
+    let platform = gpui_platform::current_platform(true);
+    let mut app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(184),
+        Some("native_nudge_release"),
+        platform.text_system(),
+    );
+    let _shutdown = QuitOnDrop(app.clone());
+    text_input::register_fonts(app.text_system()).unwrap();
+    app.update(text_input::bind_keys);
+    let (client, events) = service.client();
+    let (editor, cx) = app.add_window_view(|window, cx| service.editor(client, events, window, cx));
+    wait_for(cx, &editor, "connected diagram selection", |editor| {
+        editor.ids().len() == 3
+    });
+    cx.update(|window, cx| editor.update(cx, |editor, cx| editor.focus.focus(window, cx)));
+    let keystroke = gpui::Keystroke::parse("right").unwrap();
+    cx.simulate_event(gpui::KeyDownEvent {
+        keystroke: keystroke.clone(),
+        is_held: false,
+        prefer_character_input: false,
+    });
+    wait_for(cx, &editor, "single source nudge", |editor| {
+        editor
+            .elements()
+            .any(|element| element["id"] == "left" && element["x"].as_f64() == Some(1.))
+    });
+    cx.simulate_event(gpui::KeyUpEvent { keystroke });
+    wait_for(cx, &editor, "source binding repair on release", |editor| {
+        editor.elements().any(|element| {
+            element["id"] == arrow && element["startBinding"]["fixedPoint"] != binding
+        })
+    });
+    let moved = service.call("get_scene", json!({}));
+    service.call("undo", json!({}));
+    assert_eq!(
+        element_content(&service.call("get_scene", json!({}))),
+        element_content(&before)
+    );
+    service.call("redo", json!({}));
+    assert_eq!(
+        element_content(&service.call("get_scene", json!({}))),
+        element_content(&moved)
+    );
+}
+
 fn click(cx: &mut VisualTestContext, editor: &Entity<Editor>, selector: &'static str) {
     draw(cx, editor);
     let bounds = cx
