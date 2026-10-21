@@ -13,6 +13,7 @@ import { serveRpc } from "./rpc.ts";
 import { parseDeepLink } from "./deep-link.ts";
 import { runtimeIdentity, runtimeIdentitySchema, sameRuntimeIdentity } from "../engine/runtime-identity.ts";
 import { executionOrigin, executionOriginSchema, sameExecutionOrigin } from "../engine/runtime-origin.ts";
+import { waitForNativeReady } from "./native-ready.ts";
 
 const aliases: Record<string, string> = {
   state: "get_state",
@@ -43,6 +44,7 @@ const usage = `Usage: cutboard-native [--file PATH] [--socket PATH] COMMAND [JSO
 Aliases: state, scene, selection, tools, create, update, delete, text, open, export.
 Use @PATH to read JSON from a file, or - to read JSON from stdin.
 --json prints compact JSON. --no-start requires an already running engine.
+--wait-ready makes gui wait for the native window's first connected frame.
 
 Examples:
   cutboard-native create '{"elements":[{"type":"rectangle","x":100,"y":100,"width":200,"height":120}]}'
@@ -65,6 +67,7 @@ async function main(args: string[]) {
       socket: { type: "string" },
       json: { type: "boolean" },
       "no-start": { type: "boolean" },
+      "wait-ready": { type: "boolean" },
       help: { type: "boolean", short: "h" },
       version: { type: "boolean", short: "v" },
     },
@@ -113,7 +116,7 @@ async function main(args: string[]) {
   }
   if (command === "gui") {
     if (rest.length) throw new Error("Use --file PATH to open a drawing.");
-    await launchGui(options);
+    await launchGui(options, undefined, values["wait-ready"]);
     return;
   }
   const client = await EngineClient.connect(options);
@@ -179,22 +182,26 @@ async function nativeExecutable() {
   return executable;
 }
 
-async function launchGui(options: ConnectionOptions, verifiedExecutable?: string) {
+async function launchGui(options: ConnectionOptions, verifiedExecutable?: string, waitReady = false) {
   const executable = verifiedExecutable ?? await nativeExecutable();
   const socket = resolve(options.socket ?? defaultSocketPath(options.file));
   const file = resolve(options.file ?? defaultDocumentPath());
   const client = await EngineClient.connect(options);
   client.close();
-  const child = spawn(executable, ["--socket", socket, "--file", file], {
+  const child = spawn(executable, ["--socket", socket, "--file", file, ...(waitReady ? ["--ready-fd", "3"] : [])], {
     cwd: projectRoot,
     detached: true,
-    stdio: "ignore",
+    stdio: waitReady ? ["ignore", "ignore", "ignore", "pipe"] : "ignore",
   });
   await new Promise<void>((resolve, reject) => {
     child.once("spawn", resolve);
     child.once("error", reject);
   });
-  child.unref();
+  try {
+    if (waitReady) await waitForNativeReady(child);
+  } finally {
+    child.unref();
+  }
 }
 
 async function requireNativeIdentity(executable: string) {

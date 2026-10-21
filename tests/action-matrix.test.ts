@@ -71,7 +71,9 @@ test("property actions change the intended element and preserve content undo", a
   const failures: string[] = [];
   for (const entry of cases) {
     try {
-      const store = await fixture(entry.fixture); const before = content(store);
+      const store = await fixture(entry.fixture);
+      if (entry.name === "changeRoundness") await store.execute("update_elements", { updates: [{ id: "a", fields: { roundness: null } }] });
+      const before = content(store);
       await action(store, entry.name, entry.data);
       const target = entry.fixture === "bound" ? live(store).find(isTextElement) : item(store);
       expect(target).toMatchObject(entry.patch);

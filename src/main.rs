@@ -26,11 +26,17 @@ mod font_picker;
 mod font_picker_tests;
 mod grid;
 mod ipc;
+mod launch_ready;
 mod library_panel;
 mod locale;
 mod native_context;
+mod opacity_slider;
 mod panels;
+mod project_panel;
+#[cfg(test)]
+mod project_tests;
 mod properties;
+mod properties_generated;
 mod render;
 mod runtime;
 mod text_drafts;
@@ -64,9 +70,13 @@ mod native_tests;
 #[cfg(test)]
 mod scroll_tests;
 #[cfg(test)]
+mod shape_actions_tests;
+#[cfg(test)]
 mod tool_lock_tests;
 mod tools_generated;
 use tools_generated::TOOLS;
+
+const UI_FONT_ID: u64 = 10;
 
 #[derive(Clone, Copy)]
 struct Palette {
@@ -77,6 +87,7 @@ struct Palette {
     border: u32,
     selected: u32,
     accent: u32,
+    canvas_control: u32,
 }
 impl Palette {
     fn new(dark: bool) -> Self {
@@ -89,6 +100,7 @@ impl Palette {
                 border: 0x44444e,
                 selected: 0x44415e,
                 accent: 0xb8b2ff,
+                canvas_control: 0x232329,
             }
         } else {
             Self {
@@ -99,6 +111,7 @@ impl Palette {
                 border: 0xe4e4e8,
                 selected: 0xe0dfff,
                 accent: 0x6965db,
+                canvas_control: 0xececf4,
             }
         }
     }
@@ -148,6 +161,8 @@ enum Dialog {
 enum PendingAction {
     Close,
     Open(PathBuf),
+    NewProject(PathBuf),
+    NewPage(PathBuf),
 }
 enum Submit {
     Browser(browser_dialogs::Decision),
@@ -194,6 +209,9 @@ struct TextEditStart {
 struct Editor {
     client: ipc::Client,
     snapshot: Option<ipc::Snapshot>,
+    launch_ready: Option<launch_ready::Signal>,
+    projects: project_panel::State,
+    opacity_slider: opacity_slider::State,
     layers: Vec<render::PaintedLayer>,
     editing_layer: Option<render::PaintedLayer>,
     editing_text_layer: Option<render::PaintedLayer>,
@@ -215,6 +233,8 @@ struct Editor {
     space: bool,
     menu: bool,
     more_tools: bool,
+    properties_advanced: bool,
+    properties_arrowhead: Option<&'static str>,
     context_menu: Option<native_context::ContextMenu>,
     context_request: u64,
     context_position: Point<Pixels>,
@@ -429,6 +449,7 @@ impl Editor {
                                 editor.text_recovery_error("connection", None, cx);
                             }
                             ipc::Event::CommandError {method,context,error}=> {
+                                if matches!(method.as_str(), "project_list" | "project_create" | "page_create") { editor.project_error(context); }
                                 if method=="ui.embed_fullscreen" { editor.browser_fullscreen_request=None; }
                                 if ["save","discard_changes","get_state"].contains(&method.as_str()) {editor.after_save=None;editor.pending_check=None;editor.resume_after_save=false;}
                                 if ["ui.pointer","ui.key"].contains(&method.as_str()) && (context==Some(editor.text_request) || context.is_none() && !editor.pending_text) {editor.invalidate_text_requests();editor.drawing=false;editor.latest_moves=false;}
@@ -466,6 +487,7 @@ impl Editor {
                                     }
                                 }
                                 match method.as_str() {
+                                    "project_list" | "project_create" | "page_create" => editor.project_result(&method, value.clone(), context, cx),
                                     "get_font_picker" => editor.font_catalog_result(value.clone(), context),
                                     "set_viewport" if context==editor.pending_viewport.get()=> {
                                         editor.pending_viewport.set(None);
@@ -689,6 +711,8 @@ impl Editor {
             space: false,
             menu: false,
             more_tools: false,
+            properties_advanced: false,
+            properties_arrowhead: None,
             context_menu: None,
             context_request: 0,
             context_position: Point::default(),
@@ -697,6 +721,9 @@ impl Editor {
             text_recovery: text_recovery::RecoveryState::new(),
             error: None,
             status: "Connecting to document".into(),
+            launch_ready: None,
+            projects: Default::default(),
+            opacity_slider: opacity_slider::State::new(cx),
             pointer: (0., 0.),
             canvas_pointer: None,
             hint_pointer: None,
@@ -784,6 +811,11 @@ impl Editor {
                     .collect()
             })
             .unwrap_or_default()
+    }
+    fn shape_action(&self, key: &str) -> bool {
+        self.snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.ui["shapeActions"][key] == true)
     }
     fn elements(&self) -> impl Iterator<Item = &Value> {
         self.snapshot
@@ -1486,6 +1518,27 @@ impl Editor {
             .hover(move |d| d.bg(rgb(p.selected)))
             .child(label)
     }
+    fn icon_button(
+        &self,
+        id: impl Into<gpui::ElementId>,
+        label: &str,
+        icon: &str,
+        active: bool,
+    ) -> gpui::Stateful<gpui::Div> {
+        self.button(id, "", active)
+            .aria_label(self.locale.label(label))
+            .size(px(36.))
+            .p_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                gpui::svg()
+                    .path(format!("icons/chrome-{icon}.svg"))
+                    .size(px(20.))
+                    .text_color(rgb(self.palette().ink)),
+            )
+    }
     fn tool_button(
         &self,
         tool: &'static str,
@@ -1504,6 +1557,7 @@ impl Editor {
             .focusable()
             .tab_stop(true)
             .size(px(36.))
+            .relative()
             .rounded_md()
             .flex()
             .items_center()
@@ -1517,8 +1571,21 @@ impl Editor {
                     .size(px(20.))
                     .text_color(rgb(p.ink)),
             )
+            .when(tool != "hand" && !shortcut.is_empty(), |button| {
+                button.child(
+                    div()
+                        .absolute()
+                        .bottom(px(2.))
+                        .right(px(3.))
+                        .text_size(px(10.))
+                        .text_color(rgb(p.muted))
+                        .debug_selector(move || format!("tool-shortcut:{tool}"))
+                        .child(shortcut),
+                )
+            })
     }
     fn tool_select(&mut self, tool: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_opacity_slider();
         self.dismiss_font_picker();
         if self.interface("viewMode") && !matches!(tool, "hand" | "laser") {
             return;
@@ -1530,6 +1597,8 @@ impl Editor {
         self.invalidate_text_requests();
         self.drawing = false;
         self.more_tools = false;
+        self.projects.open = false;
+        self.properties_arrowhead = None;
         cx.notify();
         self.latest_moves = false;
         if tool == "image" {
@@ -1720,6 +1789,7 @@ impl Editor {
         }
         self.error = None;
         self.menu = false;
+        self.projects.open = false;
         self.context_menu = None;
         self.context_request = self.context_request.wrapping_add(1);
         self.focus.focus(window, cx);
@@ -1746,6 +1816,10 @@ impl Editor {
         self.client.send_with_context("ui.pointer",json!({"phase":"down","x":x,"y":y,"button":0,"shift":event.modifiers.shift,"alt":event.modifiers.alt,"ctrl":event.modifiers.control,"clickCount":event.click_count}),self.text_request);
     }
     fn movement(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.opacity_slider_move(event, cx) {
+            cx.stop_propagation();
+            return;
+        }
         if self.font_drag_move(event.position, cx) {
             return;
         }
@@ -1943,6 +2017,10 @@ impl Editor {
             }
             return;
         }
+        if self.opacity_slider_key(event, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
         let k = event.keystroke.key.as_str();
         let m = event.keystroke.modifiers;
         let query_focused = self
@@ -1972,6 +2050,17 @@ impl Editor {
                 .flatten()
                 .any(|i| i.focus_handle(cx).is_focused(window));
         if self.font_picker_key(event, query_focused, window, cx) {
+            return;
+        }
+        if k == "escape" && self.projects.open {
+            self.projects.open = false;
+            self.focus.focus(window, cx);
+            cx.notify();
+            return;
+        }
+        if k == "escape" && self.properties_arrowhead.take().is_some() {
+            self.focus.focus(window, cx);
+            cx.notify();
             return;
         }
         if k == "escape" && self.more_tools {
@@ -2220,7 +2309,9 @@ impl Editor {
         cx.notify();
     }
     fn close_mutating_controls(&mut self) {
+        self.cancel_opacity_slider();
         self.dismiss_font_picker();
+        self.properties_arrowhead = None;
         self.eyedropper = false;
         self.pending_color = None;
         self.color_request = self.color_request.wrapping_add(1);
@@ -2331,6 +2422,7 @@ impl Editor {
         .detach();
     }
     fn prepare_file_action(&mut self, cx: &App) {
+        self.cancel_opacity_slider();
         let pending = self.pending_text || self.pending_text_edit.is_some();
         self.commit_text(cx);
         self.invalidate_text_requests();
@@ -2459,6 +2551,8 @@ impl Editor {
         match action {
             PendingAction::Close => window.remove_window(),
             PendingAction::Open(path) => self.open_document(path, cx),
+            PendingAction::NewProject(path) => self.create_project(&path, cx),
+            PendingAction::NewPage(path) => self.create_page(&path, cx),
         }
     }
     fn open_document(&mut self, path: PathBuf, cx: &mut Context<Self>) {
@@ -2472,6 +2566,7 @@ impl Editor {
                     .arg("--file")
                     .arg(path)
                     .arg("gui")
+                    .arg("--wait-ready")
                     .output()?;
                 if output.status.success() {
                     Ok(())
@@ -2485,22 +2580,29 @@ impl Editor {
         cx.spawn(async move |editor, cx| {
             if let Ok(result) = receiver.recv().await {
                 let _ = editor.update(cx, |e, cx| {
-                    match result {
-                        Ok(()) => {
-                            e.after_save = Some(PendingAction::Close);
-                            e.resume_after_save = true;
-                        }
-                        Err(error) => e.error = Some(format!("Could not open drawing: {error}")),
-                    }
-                    cx.notify();
+                    e.document_opened(result, cx);
                 });
             }
         })
         .detach();
     }
+
+    fn document_opened(&mut self, result: Result<(), String>, cx: &mut Context<Self>) {
+        match result {
+            // The current drawing remains editable while the destination starts.
+            Ok(()) => self.request_pending(PendingAction::Close, cx),
+            Err(error) => self.error = Some(format!("Could not open drawing: {error}")),
+        }
+        cx.notify();
+    }
 }
 impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.snapshot.is_some()
+            && let Some(signal) = self.launch_ready.take()
+        {
+            window.on_next_frame(move |_, _| signal.ready());
+        }
         if self.font_picker.open && !matches!(self.dialog, None | Some(Dialog::Text { .. })) {
             self.dismiss_font_picker();
         }
@@ -2805,7 +2907,7 @@ impl Render for Editor {
             .relative()
             .bg(rgb(p.bg))
             .text_color(rgb(p.ink))
-            .font_family("Inter")
+            .font_family(text_input::native_font_family(UI_FONT_ID))
             .text_size(px(13.))
             .track_focus(&self.focus)
             .key_context("Canvas")
@@ -2822,16 +2924,28 @@ impl Render for Editor {
                 }
             }))
             .capture_any_mouse_up(cx.listener(|editor, event: &MouseUpEvent, _, cx| {
-                editor.font_drag_up(event.position, cx)
+                if editor.opacity_slider_up(event, cx) {
+                    cx.stop_propagation();
+                } else {
+                    editor.font_drag_up(event.position, cx)
+                }
             }))
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|editor, event: &MouseUpEvent, _, cx| {
-                    editor.font_drag_up(event.position, cx)
+                    if editor.opacity_slider_up(event, cx) {
+                        cx.stop_propagation();
+                    } else {
+                        editor.font_drag_up(event.position, cx)
+                    }
                 }),
             )
             .on_mouse_move(cx.listener(|editor, event: &MouseMoveEvent, _, cx| {
-                editor.font_drag_move(event.position, cx);
+                if editor.opacity_slider_move(event, cx) {
+                    cx.stop_propagation();
+                } else {
+                    editor.font_drag_move(event.position, cx);
+                }
             }))
             .child(
                 div()
@@ -2883,20 +2997,26 @@ impl Render for Editor {
                     .gap_2()
                     .items_center()
                     .child(
-                        self.button("menu", "Menu", self.menu)
+                        self.icon_button("menu", "Menu", "menu", self.menu)
                             .debug_selector(|| "menu".into())
                             .flex_shrink_0()
-                            .bg(rgb(p.panel))
-                            .border_1()
-                            .border_color(rgb(p.border))
+                            .bg(rgb(p.canvas_control))
                             .on_click(cx.listener(|e, _, _, cx| {
+                                e.projects.open = false;
                                 e.context_menu = None;
                                 e.context_request = e.context_request.wrapping_add(1);
                                 e.menu = !e.menu;
                                 cx.notify();
                             })),
                     )
-                    .child(div().flex_1().min_w_0().text_ellipsis().child(filename)),
+                    .child(
+                        self.button("pages", filename, self.projects.open)
+                            .debug_selector(|| "pages".into())
+                            .flex_1()
+                            .min_w_0()
+                            .text_ellipsis()
+                            .on_click(cx.listener(|editor, _, _, cx| editor.toggle_pages(cx))),
+                    ),
             )
             .child(tools)
             .child(
@@ -2922,9 +3042,9 @@ impl Render for Editor {
                             })),
                     )
                     .child(
-                        self.button("library", "Library", self.library)
+                        self.icon_button("library", "Library", "library", self.library)
                             .debug_selector(|| "library".to_owned())
-                            .bg(rgb(p.panel))
+                            .bg(rgb(p.canvas_control))
                             .on_click(cx.listener(|e, _, _, cx| {
                                 if e.interface("viewMode") {
                                     return;
@@ -2947,47 +3067,78 @@ impl Render for Editor {
                     .left_4()
                     .occlude()
                     .flex()
-                    .gap_1()
-                    .bg(rgb(p.panel))
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(rgb(p.border))
+                    .gap(px(10.))
                     .child(
-                        self.button("minus", "-", false)
-                            .on_click(cx.listener(|e, _, _, cx| {
-                                e.client.send("run_action", json!({"name":"zoomOut"}));
-                                cx.notify();
-                            })),
+                        div()
+                            .flex()
+                            .bg(rgb(p.canvas_control))
+                            .rounded_lg()
+                            .overflow_hidden()
+                            .child(
+                                self.icon_button("minus", "Zoom out", "zoom-out", false)
+                                    .rounded_none()
+                                    .on_click(cx.listener(|e, _, _, cx| {
+                                        e.client.send("run_action", json!({"name":"zoomOut"}));
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                self.button(
+                                    "zoom",
+                                    format!("{}%", (self.zoom * 100.).round()),
+                                    false,
+                                )
+                                .w(px(60.))
+                                .h(px(36.))
+                                .p_0()
+                                .rounded_none()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .on_click(cx.listener(
+                                    |e, _, _, cx| {
+                                        e.client.send("run_action", json!({"name":"resetZoom"}));
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .child(
+                                self.icon_button("plus", "Zoom in", "zoom-in", false)
+                                    .rounded_none()
+                                    .on_click(cx.listener(|e, _, _, cx| {
+                                        e.client.send("run_action", json!({"name":"zoomIn"}));
+                                        cx.notify();
+                                    })),
+                            ),
                     )
                     .child(
-                        self.button("zoom", format!("{}%", (self.zoom * 100.).round()), false)
-                            .on_click(cx.listener(|e, _, _, cx| {
-                                e.client.send("run_action", json!({"name":"resetZoom"}));
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        self.button("plus", "+", false)
-                            .on_click(cx.listener(|e, _, _, cx| {
-                                e.client.send("run_action", json!({"name":"zoomIn"}));
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        self.button("undo", "Undo", false)
-                            .debug_selector(|| "undo".into())
-                            .when(self.snapshot.as_ref().is_none_or(|s| !s.can_undo), |d| {
-                                d.opacity(0.4)
-                            })
-                            .on_click(cx.listener(|e, _, w, cx| e.invoke_action("undo", w, cx))),
-                    )
-                    .child(
-                        self.button("redo", "Redo", false)
-                            .debug_selector(|| "redo".into())
-                            .when(self.snapshot.as_ref().is_none_or(|s| !s.can_redo), |d| {
-                                d.opacity(0.4)
-                            })
-                            .on_click(cx.listener(|e, _, w, cx| e.invoke_action("redo", w, cx))),
+                        div()
+                            .flex()
+                            .bg(rgb(p.canvas_control))
+                            .rounded_lg()
+                            .overflow_hidden()
+                            .child(
+                                self.icon_button("undo", "Undo", "undo", false)
+                                    .rounded_none()
+                                    .debug_selector(|| "undo".into())
+                                    .when(self.snapshot.as_ref().is_none_or(|s| !s.can_undo), |d| {
+                                        d.opacity(0.4)
+                                    })
+                                    .on_click(
+                                        cx.listener(|e, _, w, cx| e.invoke_action("undo", w, cx)),
+                                    ),
+                            )
+                            .child(
+                                self.icon_button("redo", "Redo", "redo", false)
+                                    .rounded_none()
+                                    .debug_selector(|| "redo".into())
+                                    .when(self.snapshot.as_ref().is_none_or(|s| !s.can_redo), |d| {
+                                        d.opacity(0.4)
+                                    })
+                                    .on_click(
+                                        cx.listener(|e, _, w, cx| e.invoke_action("redo", w, cx)),
+                                    ),
+                            ),
                     ),
             )
             .child(
@@ -3021,7 +3172,8 @@ impl Render for Editor {
                         )
                     })
                     .child(
-                        self.button("help", "?", false)
+                        self.icon_button("help", "Help", "help", false)
+                            .bg(rgb(p.canvas_control))
                             .on_click(cx.listener(|e, _, _, _| {
                                 e.set_interface("shortcutsOpen", true);
                             })),
@@ -3062,10 +3214,13 @@ impl Render for Editor {
         if !self.interface("zenMode")
             && !self.interface("viewMode")
             && !selecting_link
-            && self.tool() != "hand"
-            && self.tool() != "laser"
+            && self.shape_action("visible")
+            && !self.projects.open
         {
             root = root.child(self.inspector(cx));
+        }
+        if self.projects.open && !self.interface("zenMode") {
+            root = root.child(self.project_panel(window, cx));
         }
         if self.menu {
             let mut menu = div()
@@ -3086,6 +3241,22 @@ impl Render for Editor {
                 .border_1()
                 .border_color(rgb(p.border));
             menu = menu
+                .child(
+                    self.button("new-drawing", "New drawing...", false)
+                        .debug_selector(|| "new-drawing".into())
+                        .block_mouse_except_scroll()
+                        .on_click(cx.listener(|editor, _, _, cx| editor.prompt_page(cx))),
+                )
+                .child(
+                    self.button("menu-new-project", "New project...", false)
+                        .block_mouse_except_scroll()
+                        .on_click(cx.listener(|editor, _, _, cx| editor.prompt_project(true, cx))),
+                )
+                .child(
+                    self.button("menu-open-project", "Open project...", false)
+                        .block_mouse_except_scroll()
+                        .on_click(cx.listener(|editor, _, _, cx| editor.prompt_project(false, cx))),
+                )
                 .child(
                     self.button("open", "Open...    Ctrl+O", false)
                         .block_mouse_except_scroll()
@@ -3739,6 +3910,7 @@ fn main() -> anyhow::Result<()> {
         );
         return Ok(());
     }
+    let launch_ready = launch_ready::Signal::from_args(&args)?;
     let socket = ipc::ensure_service(arg("--socket").as_deref(), arg("--file").as_deref())?;
     let (client, events) = ipc::Client::start(socket);
     let app = gpui_platform::application();
@@ -3757,7 +3929,11 @@ fn main() -> anyhow::Result<()> {
                 ..Default::default()
             },
             move |window, cx| {
-                let editor = cx.new(|cx| Editor::new(client, events, window, cx));
+                let editor = cx.new(|cx| {
+                    let mut editor = Editor::new(client, events, window, cx);
+                    editor.launch_ready = launch_ready;
+                    editor
+                });
                 let weak = editor.downgrade();
                 window.on_window_should_close(cx, move |window, cx| {
                     weak.update(cx, |e, cx| e.request_close(window, cx))

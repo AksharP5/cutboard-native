@@ -23,6 +23,19 @@ cutboard-native gui
 
 Open a specific drawing with `cutboard-native --file drawing.excalidraw gui`. A new file starts an empty drawing. An explicit file has its own engine socket; the default workspace uses `~/.local/share/cutboard-native/Untitled.excalidraw`.
 
+Use **New drawing**, **New project**, or **Open project** from the menu. A project is a local folder; each page is a standard `.excalidraw` file. Click the drawing filename to browse its project and create pages. Switching drawings uses Save/Discard/Cancel and keeps the old window until the destination acknowledges its first connected frame. Explicit drawing files use Save or Ctrl+S; recovery checkpoints are separate from saved files. Projects and pages need no account, subscription, or network connection.
+
+Agents use the same local files through `project_list`, `project_create`, and `page_create`:
+
+```sh
+cutboard-native project_create '{"path":"./Sketches"}'
+cutboard-native page_create '{"path":"./Sketches/Ideas.excalidraw"}'
+cutboard-native project_list '{"path":"./Sketches"}'
+cutboard-native --file './Sketches/Ideas.excalidraw' gui --wait-ready
+```
+
+Creation refuses existing files, active unsaved owners, and recovery journals. These filesystem commands preserve the attached drawing and its history and cannot run inside a scene batch. Use `--file PAGE` to edit a page; CLI `open` imports content into the current drawing.
+
 Installation adds **Cutboard Native** to Omarchy's Apps menu, available through Super+Space. Narrow windows keep additional tools in **More options**.
 
 Installation copies the native executable, exact Bun executable, dependencies, pinned upstream source, fonts, icons and browser helper into a read-only release under `$XDG_DATA_HOME/cutboard-native/releases`. The launcher names that exact release. Source edits and later installations leave existing releases intact. System GTK/WebKit and Chromium prerequisites still apply.

@@ -672,7 +672,7 @@ impl Editor {
                     .map_or_else(|| "Font".into(), |(name, _)| name.into())
             });
             let mut button = self
-                .button(
+                .property_button(
                     ElementId::Name(format!("font-pick-{index}").into()),
                     "",
                     selected == Some(family),
@@ -726,7 +726,7 @@ impl Editor {
         }
         strip
             .child(
-                self.button("font-picker-trigger", "…", self.font_picker.open)
+                self.property_button("font-picker-trigger", "…", self.font_picker.open)
                     .block_mouse_except_scroll()
                     .debug_selector(|| "font-picker-trigger".into())
                     .aria_label("More fonts, Shift+F")
@@ -890,7 +890,7 @@ impl Editor {
                         div()
                             .debug_selector(move || format!("font-old-{family}"))
                             .ml_2()
-                            .font_family("Inter")
+                            .font_family(text_input::native_font_family(UI_FONT_ID))
                             .text_size(px(10.))
                             .text_color(rgb(0xe03131))
                             .child(self.locale.text("fontList.badge.old", "old")),

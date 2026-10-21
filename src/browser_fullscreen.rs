@@ -277,6 +277,10 @@ impl Editor {
         if self.popup_presented() && self.dialog.is_none() {
             return;
         }
+        if self.opacity_slider_key_up(event, cx) {
+            cx.stop_propagation();
+            return;
+        }
         if event.keystroke.key == "space" {
             self.space = false;
         }

@@ -102,6 +102,7 @@ const ids = z.array(z.string().min(1)).max(100_000);
 const revision = { expectedRevision: z.number().int().nonnegative().optional() };
 const command = <T extends z.ZodRawShape>(shape: T) => z.object({ ...shape, ...revision });
 const empty = command({});
+const projectPath = z.string().min(1).refine(path => !path.includes("\0") && path.isWellFormed(), "Path must contain valid Unicode without NUL");
 const pointerInput = command({ phase: z.enum(["down", "move", "up"]), x: number, y: number, button: z.number().int().optional(), pressure: number.min(0).max(1).optional(), shift: z.boolean().optional(), alt: z.boolean().optional(), ctrl: z.boolean().optional(), clickCount: z.number().int().optional(), timeStamp: number.nonnegative().optional() });
 const keyInput = command({ phase: z.enum(["down", "up"]).default("down"), key: z.string(), text: z.string().optional(), ctrl: z.boolean().optional(), shift: z.boolean().optional(), alt: z.boolean().optional() });
 const scrollInput = command({ deltaX: number.default(0), deltaY: number.default(0), zoom: number.min(0.05).max(30).optional() });
@@ -173,6 +174,9 @@ export const commandSchemas = {
   get_locales: empty,
   set_language: command({ code: z.string().min(1).max(64) }),
   inspect_file: command({ path: z.string().min(1) }),
+  project_list: command({ path: projectPath }).strict(),
+  project_create: command({ path: projectPath }).strict(),
+  page_create: command({ path: projectPath }).strict(),
   follow_link: command({ id: z.string().min(1) }),
   get_color_palette: command({ color: z.string().optional() }),
   sample_color: command({ x: number, y: number }),
@@ -322,6 +326,9 @@ const descriptions: Record<string, string> = {
   library_insert: "Insert library id or ids at x/y. Multiple items use the upstream grid layout and commit as one shared undo step.",
   undo: "Undo the last shared document edit, including edits made by the human or another agent.",
   save: "Atomically save the current document. A different path writes a copy and keeps the running document identity and dirty state. Detects external changes unless force is explicitly true.",
+  project_list: "List immediate regular .excalidraw files in a local project folder, sorted by filename. Returns {path,pages:[{name,path}]} with canonical absolute paths and filename names including extensions. CLI/MCP resolve path relative to their working directory. No account or service is required; the current drawing, revision, lease and history are unchanged. Not allowed inside a scene batch.",
+  project_create: "Create a local project folder exclusively; its parent must exist. Returns its canonical absolute path. Existing files and folders are never overwritten. CLI/MCP resolve path relative to their working directory. Does not open or switch the current drawing and changes no drawing revision, lease or history. Not allowed inside a scene batch.",
+  page_create: "Create a standard empty .excalidraw file exclusively; its parent folder must exist. Returns its canonical absolute path. Existing files, folders, live document owners and recovery journals are protected; RECOVERY_EXISTS means open and recover that drawing before reusing its path. CLI/MCP resolve path relative to their working directory. Use --file PATH to open or edit the new page; creation does not switch the current drawing or change its revision, lease or history. Not allowed inside a scene batch.",
   import_file: "Replace this document's scene from a file in one undo step. Keeps the current file and service identity; use --file PATH to open another running document.",
   discard_changes: "Discard unsaved edits and recovery data, reload current disk contents, and clear history without changing the file or service identity.",
   begin_text_edit: "Begin one text edit owned by this persistent connection. An active session returns BUSY. hitTest finds a text or bindable container at world coordinates. Disconnect commits the latest draft.",

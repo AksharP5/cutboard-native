@@ -40,7 +40,7 @@ import tinycolor from "tinycolor2";
 import { exportDocument, importDocument, parseDocument, serializeDocument, type SceneDocument } from "./files";
 import { documentBackground, renderLayers, renderDocumentSvg, renderEditingLayer, renderEditingTextLayer, renderDrawShapePreview, frameLabelLayerId } from "./render";
 import {
-  Scene, BoundElement, isFlowchartNodeElement, getFrameChildrenInsertionIndex, convertToExcalidrawElements, newElement, newElementWith, newTextElement, newEmbeddableElement, newIframeElement, newMagicFrameElement, isMagicFrameElement, isUsingAdaptiveRadius, dragNewElement, duplicateElement, duplicateElements,
+  Scene, BoundElement, isFlowchartNodeElement, getFrameChildrenInsertionIndex, convertToExcalidrawElements, newElement, newElementWith, newTextElement, newEmbeddableElement, newIframeElement, newMagicFrameElement, isMagicFrameElement, isUsingAdaptiveRadius, canChangeRoundness, dragNewElement, duplicateElement, duplicateElements,
   getCommonBounds, getElementAbsoluteCoords, getResizeOffsetXY, getDefaultAppState, alignElements, distributeElements, isInvisiblySmallElement, isElementInViewport,
   syncInvalidIndices, syncMovedIndices, updateBoundElements,
   fixBindingsAfterDeletion, fixDuplicatedBindingsAfterDuplication,
@@ -477,7 +477,7 @@ export class DocumentStore {
       currentItemStrokeStyle: style.strokeStyle ?? state.currentItemStrokeStyle, currentItemStartArrowhead: style.startArrowhead !== undefined ? style.startArrowhead : state.currentItemStartArrowhead,
       currentItemEndArrowhead: style.endArrowhead !== undefined ? style.endArrowhead : state.currentItemEndArrowhead, currentItemArrowType: style.arrowType ?? state.currentItemArrowType,
       currentItemFontFamily: style.fontFamily ?? state.currentItemFontFamily, currentItemFontSize: style.fontSize ?? state.currentItemFontSize, currentItemTextAlign: style.textAlign ?? state.currentItemTextAlign,
-      currentItemRoundness: style.roundness === "round" || style.roundness && typeof style.roundness === "object" ? "round" : "sharp",
+      currentItemRoundness: style.roundness === undefined ? state.currentItemRoundness : style.roundness === "round" || style.roundness && typeof style.roundness === "object" ? "round" : "sharp",
     } as AppState;
   }
   private syncStyle(state: AppState) {
@@ -602,12 +602,14 @@ export class DocumentStore {
   }
   private create(fragments: Record<string, unknown>[]) {
     const knownIds = new Set(this.document.elements.map(el => el.id));
+    const defaultRoundness = this.ui.style.roundness === undefined ? this.appState().currentItemRoundness : undefined;
     const skeletons = fragments.map(fragment => {
       const { arrowType, ...style } = this.ui.style;
       const roundness = fragment.roundness !== undefined ? fragment.roundness : fragment.type === "arrow" && arrowType === "sharp" ? null : style.roundness === "round" ? { type: fragment.type === "rectangle" ? 3 : 2 } : style.roundness === "sharp" ? null : style.roundness;
       const fields = elementFieldsSchema.safeParse({ ...style, ...(roundness !== undefined ? { roundness } : {}), ...(fragment.type === "arrow" && arrowType ? { elbowed: arrowType === "elbow", roundness: arrowType === "round" ? { type: 2 } : null } : {}), ...fragment });
       if (!fields.success) throw new EngineError("INVALID_PARAMS", fields.error.message);
       if (!fields.data.type) throw new EngineError("INVALID_PARAMS", "Each element needs a type.");
+      if (fields.data.roundness === undefined && canChangeRoundness(fields.data.type)) fields.data.roundness = defaultRoundness === "round" ? { type: isUsingAdaptiveRadius(fields.data.type) ? ROUNDNESS.ADAPTIVE_RADIUS : ROUNDNESS.PROPORTIONAL_RADIUS } : null;
       if (fields.data.type === "text" && typeof fields.data.text !== "string") throw new EngineError("INVALID_PARAMS", "Text elements need text.");
       if (fields.data.type === "image" && (typeof fields.data.fileId !== "string" || !fields.data.fileId.length)) throw new EngineError("INVALID_PARAMS", "Image elements need a nonempty fileId. Import an image first.");
       if (fields.data.type === "frame" || fields.data.type === "magicframe") {
@@ -1186,6 +1188,9 @@ export class DocumentStore {
     const elements = this.fontPreview?.elements ?? this.document.elements;
     const editingText = this.textSession ? elements.find(el => el.id === this.textSession!.elementId) : undefined;
     const state = { ...this.appState(), ...(editingText?.type === "text" ? { editingTextElement: editingText } : {}) };
+    const scene = new Scene(elements, { skipValidation: true });
+    const drawingElement = this.gesture?.kind === "create" ? scene.getNonDeletedElementsMap().get(this.gesture.draftId ?? "") : undefined;
+    const shapeActions = this.actionSession.shapeActions(scene, drawingElement && drawingElement.type !== "selection" ? { ...state, newElement: drawingElement } : state);
     const embeds = await this.embedPlans(elements, state);
     this.drawShape?.sync({ scene: this.scene(), state });
     if (!this.rendered || this.rendered.revision !== this.revision) {
@@ -1205,7 +1210,10 @@ export class DocumentStore {
     const editingTextLayer = editingText && editingTextGeometry?.angle ? await renderEditingTextLayer(elements, state, this.document.files, editingText.id) : null;
     const textFeedbackLayer = renderTextFeedback(elements, state, this.editorInterface(), this.lastPointer);
     const linearFeedbackLayer = renderLinearFeedback(elements, state, this.editorInterface(), this.lastPointer, this.ui.scale);
-    return { enginePid: process.pid, revision: this.revision, document: cloneDocument ? clone(this.document) : this.document, ui: { ...clone(this.ui), generationJobs: this.generations.list("local").map(({ owned: _owned, ...job }) => job), gridLines: this.ui.gridSize ? gridDisplayList({ width: this.ui.width, height: this.ui.height, zoom: this.ui.zoom, scrollX: this.ui.scrollX, scrollY: this.ui.scrollY, theme: this.ui.theme, gridSize: this.ui.gridSize, gridStep: state.gridStep, scale: this.ui.scale }) : [], embeds, fontPreview: this.fontPreview ? { fontFamily: this.fontPreview.fontFamily, skipped: this.fontPreview.skipped } : null, selectionOutlines, editingGroupId: state.editingGroupId, selectedGroupIds: state.selectedGroupIds, editingTextGeometry, editingTextStyle, editingLayer, editingTextLayer, textFeedbackLayer, linearFeedbackLayer, hints: nativeHints(state, new Scene(elements, { skipValidation: true }), this.modifiers, this.selectionTool(), this.gesture?.handle), editingTextColor: editingText ? tinycolor(applyDarkModeFilter(editingText.strokeColor, this.ui.theme === "dark")).toHex8String() : undefined, selectionBounds: selected.length ? getCommonBounds(selected) : null, selectionAngle: selected.length === 1 ? selected[0]!.angle : 0, croppingElementId: this.document.appState.croppingElementId ?? null, handles: this.selectionHandles(elements, state), linearPoints: this.linearPoints(elements, state), linearMidpoints: this.linearMidpoints(elements, state), background: documentBackground({ ...this.document.appState, theme: this.ui.theme }) }, layers: this.rendered.layers, filePath: this.filePath, dirty: this.dirty, persistenceError: this.preferencesError ?? this.persistenceError, recovery: this.recovery, canUndo: this.history.canUndo, canRedo: this.history.canRedo };
+    const ui = clone(this.ui);
+    Object.assign(ui.style, { strokeVariability: state.currentItemStrokeVariability, startArrowhead: state.currentItemStartArrowhead,
+      endArrowhead: state.currentItemEndArrowhead, roundness: state.currentItemRoundness });
+    return { enginePid: process.pid, revision: this.revision, document: cloneDocument ? clone(this.document) : this.document, ui: { ...ui, shapeActions, generationJobs: this.generations.list("local").map(({ owned: _owned, ...job }) => job), gridLines: this.ui.gridSize ? gridDisplayList({ width: this.ui.width, height: this.ui.height, zoom: this.ui.zoom, scrollX: this.ui.scrollX, scrollY: this.ui.scrollY, theme: this.ui.theme, gridSize: this.ui.gridSize, gridStep: state.gridStep, scale: this.ui.scale }) : [], embeds, fontPreview: this.fontPreview ? { fontFamily: this.fontPreview.fontFamily, skipped: this.fontPreview.skipped } : null, selectionOutlines, editingGroupId: state.editingGroupId, selectedGroupIds: state.selectedGroupIds, editingTextGeometry, editingTextStyle, editingLayer, editingTextLayer, textFeedbackLayer, linearFeedbackLayer, hints: nativeHints(state, scene, this.modifiers, this.selectionTool(), this.gesture?.handle), editingTextColor: editingText ? tinycolor(applyDarkModeFilter(editingText.strokeColor, this.ui.theme === "dark")).toHex8String() : undefined, selectionBounds: selected.length ? getCommonBounds(selected) : null, selectionAngle: selected.length === 1 ? selected[0]!.angle : 0, croppingElementId: this.document.appState.croppingElementId ?? null, handles: this.selectionHandles(elements, state), linearPoints: this.linearPoints(elements, state), linearMidpoints: this.linearMidpoints(elements, state), background: documentBackground({ ...this.document.appState, theme: this.ui.theme }) }, layers: this.rendered.layers, filePath: this.filePath, dirty: this.dirty, persistenceError: this.preferencesError ?? this.persistenceError, recovery: this.recovery, canUndo: this.history.canUndo, canRedo: this.history.canRedo };
   }
   async execute(methodName: string, input: unknown = {}, context?: { clientId: string }, activation?: ToolActivation): Promise<unknown> {
     if (methodName === "canvas_input") {

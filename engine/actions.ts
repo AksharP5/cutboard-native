@@ -1,5 +1,5 @@
 import { EngineError, elementFieldsSchema, fontFamilySchema } from "./protocol";
-import { Scene, isTextElement, nativeFont, renderEnvironment, syncInvalidIndices } from "./upstream";
+import { Scene, getTargetElements, isTextElement, nativeFont, renderEnvironment, showSelectedShapeActions, syncInvalidIndices } from "./upstream";
 import { GlobalFonts } from "@napi-rs/canvas";
 import { convertElementTypes, getConversionTypeFromElements } from "@excalidraw/excalidraw/components/ConvertElementTypePopup";
 import { z } from "zod";
@@ -13,6 +13,8 @@ import type { TranslationKeys } from "@excalidraw/excalidraw/i18n";
 import english from "@excalidraw/excalidraw/locales/en.json";
 import { getShortcutFromShortcutName } from "@excalidraw/excalidraw/actions/shortcuts";
 import type { ShortcutName } from "@excalidraw/excalidraw/actions/shortcuts";
+import { getShapeActionPredicates } from "@excalidraw/excalidraw/components/shapeActionPredicates";
+import { getFormValue } from "@excalidraw/excalidraw/actions/actionProperties";
 
 function isTranslationKey(value: string): value is TranslationKeys {
   let entry: unknown = english;
@@ -137,6 +139,18 @@ export class NativeActionSession {
     this.values.scene = scene;
     Object.defineProperty(this.values, "state", { value: state, writable: true, enumerable: true, configurable: true });
     return this.app;
+  }
+  shapeActions(scene: Scene, state: AppState) {
+    const map = scene.getNonDeletedElementsMap();
+    const app = this.forScene(scene, state);
+    const predicates = getShapeActionPredicates(state, getTargetElements(map, state), map, app);
+    const opacity = getFormValue<number | null>(scene.getNonDeletedElements(), app, element => element.opacity, true, hasSelection => hasSelection ? null : state.currentItemOpacity);
+    if (state.activeTool.type === "bucketfill") {
+      // Source's full-panel bucket branch renders only these three controls.
+      for (const key of Object.keys(predicates)) Reflect.set(predicates, key, key === "backgroundColor" || key === "fill" || key === "opacity");
+    }
+    return { visible: showSelectedShapeActions(state, scene.getNonDeletedElements()), ...predicates,
+      opacityValue: opacity ?? state.currentItemOpacity, opacityHasCommonValue: opacity !== null };
   }
 }
 

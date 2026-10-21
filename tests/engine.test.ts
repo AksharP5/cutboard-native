@@ -545,7 +545,7 @@ describe("shared document commands", () => {
   });
   test("Alt-click cycles overlapping source selection units without creating elements", async () => {
     const store = new DocumentStore();
-    await store.execute("create_elements", { elements: ["bottom", "middle", "top"].map((id, index) => ({ ...rectangle(id, index * 10), y: index * 10, height: 100, backgroundColor: "red", fillStyle: "solid" })) });
+    await store.execute("create_elements", { elements: ["bottom", "middle", "top"].map((id, index) => ({ ...rectangle(id, index * 10), y: index * 10, height: 100, backgroundColor: "red", fillStyle: "solid", roundness: null })) });
     await store.execute("select", { ids: ["top"] });
     const click = async (extra: { alt?: boolean; ctrl?: boolean; clickCount?: number } = {}, x = 50, y = 50) => {
       for (const phase of ["down", "up"]) await store.execute("ui.pointer", { phase, x, y, ...extra });

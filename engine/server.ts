@@ -9,6 +9,7 @@ import { sharedLibraryStore, type LibraryStore } from "./library";
 import { sharedLocaleStore, type LocaleStore } from "./locale";
 import { sharedPreferencesStore, type PreferencesStore } from "./preferences";
 import { claimDocument } from "./ownership";
+import { isProjectMethod, projectCommand } from "./projects";
 import { BrowserHostBroker, type BrowserHostRequest } from "./browser-host";
 import { EngineError, defaultDocumentPath, defaultSocketPath, parseParams, parseRequest, type Request, type Response } from "./protocol";
 
@@ -131,6 +132,13 @@ export async function startServer(options: { socket?: string; file?: string; aut
           const enqueue = (request: Request) => { queue = queue.then(async () => {
             const revision = store.revision;
             try {
+              if (isProjectMethod(request.method)) {
+                const params = parseParams(request.method, request.params);
+                if (params.expectedRevision !== undefined && params.expectedRevision !== revision) throw new EngineError("REVISION_CONFLICT", `Expected revision ${params.expectedRevision}, current revision is ${revision}`);
+                send(socket, { id: request.id, result: await projectCommand(request.method, params.path) });
+                return;
+              }
+              if (request.method === "batch" && parseParams("batch", request.params).commands.some(command => isProjectMethod(command.method))) throw new EngineError("INVALID_PARAMS", "Project and page filesystem operations are not allowed inside a scene batch.");
               let result = await store.execute(request.method, request.params, { clientId });
               if (request.method === "save") autosaveFailed = false;
               if (options.autosave !== false && !autosaveFailed && !store.hasPendingGesture && !store.ui.editingTextId && store.dirty && store.filePath === resolve(defaultDocumentPath())) {

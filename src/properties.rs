@@ -2,17 +2,51 @@ use gpui::{ClipboardItem, Context, Div, ElementId, div, prelude::*, px, rgb};
 use serde_json::{Value, json};
 
 use super::Editor;
+use super::properties_generated::{ACTION_ICONS, PROPERTY_ICONS, STROKE_WIDTHS};
+
+impl Editor {
+    pub(super) fn property_button(
+        &self,
+        id: impl Into<ElementId>,
+        label: impl Into<gpui::SharedString>,
+        active: bool,
+    ) -> gpui::Stateful<Div> {
+        let dark = self
+            .snapshot
+            .as_ref()
+            .is_some_and(|s| s.ui["theme"] == "dark");
+        // Match the source shape-actions-theme-scope surface tokens.
+        self.button(id, label, active).when(!active, |button| {
+            button.bg(rgb(if dark { 0x2e2d39 } else { 0xf6f6f9 }))
+        })
+    }
+}
 
 fn heading(editor: &Editor, title: &str) -> Div {
     div()
-        .text_size(px(12.))
-        .text_color(rgb(editor.palette().muted))
+        .text_size(px(11.))
+        .text_color(rgb(editor.palette().ink))
         .child(editor.locale.label(title))
 }
 
 fn current(editor: &Editor, targets: &[&Value], key: &str) -> Option<Value> {
     let value = |element: &Value| match key {
-        "roundness" => Some(json!(if element["roundness"].is_null() {
+        "strokeWidthKey" => STROKE_WIDTHS.iter().find_map(|(name, ordinary, freedraw)| {
+            let width = if element["type"] == "freedraw" {
+                *freedraw
+            } else {
+                *ordinary
+            };
+            (element["strokeWidth"].as_f64() == Some(width)).then(|| json!(name))
+        }),
+        "freedrawMode" => Some(
+            element["strokeOptions"]["variability"]
+                .as_str()
+                .map_or_else(|| json!("constant"), |value| json!(value)),
+        ),
+        "roundness" => Some(json!(if element["roundness"].is_null()
+            || element["roundness"] == "sharp"
+        {
             "sharp"
         } else {
             "round"
@@ -40,12 +74,29 @@ fn current(editor: &Editor, targets: &[&Value], key: &str) -> Option<Value> {
         .snapshot
         .as_ref()
         .map(|snapshot| &snapshot.ui["style"]);
+    if key == "freedrawMode" {
+        return defaults
+            .and_then(|style| style.get("strokeVariability"))
+            .cloned();
+    }
+    if key == "arrowType" {
+        return defaults.and_then(|style| style.get(key)).cloned();
+    }
     defaults.and_then(value)
 }
 
 fn apply(editor: &Editor, key: &str, value: Value) {
     let action = match key {
         "fontFamily" => Some(("changeFontFamily", json!({"currentItemFontFamily":value}))),
+        "strokeWidthKey" => Some(("changeStrokeWidth", value.clone())),
+        "freedrawMode" => Some(("changeFreedrawMode", value.clone())),
+        "fillStyle" => Some(("changeFillStyle", value.clone())),
+        "strokeStyle" => Some(("changeStrokeStyle", value.clone())),
+        "roughness" => Some(("changeSloppiness", value.clone())),
+        "fontSize" => Some(("changeFontSize", value.clone())),
+        "textAlign" => Some(("changeTextAlign", value.clone())),
+        "verticalAlign" => Some(("changeVerticalAlign", value.clone())),
+        "opacity" => Some(("changeOpacity", value.clone())),
         "roundness" => Some(("changeRoundness", value.clone())),
         "arrowType" => Some(("changeArrowType", value.clone())),
         "startArrowhead" => Some(("changeArrowhead", json!({"position":"start","type":value}))),
@@ -72,21 +123,66 @@ fn choices(
     div()
         .flex()
         .flex_wrap()
-        .gap_1()
+        .gap_2()
         .children(options.iter().map(|(label, value)| {
             let value = value.clone();
+            let icon_value = value
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| value.to_string());
+            let icon = PROPERTY_ICONS
+                .iter()
+                .find(|(property, option, _, _)| *property == key && *option == icon_value);
             editor
-                .button(
+                .property_button(
                     ElementId::Name(format!("property:{key}:{value}").into()),
-                    (*label).to_owned(),
+                    if icon.is_some() {
+                        String::new()
+                    } else {
+                        (*label).to_owned()
+                    },
                     selected.as_ref() == Some(&value),
                 )
+                .aria_label(editor.locale.label(label))
                 .block_mouse_except_scroll()
                 .debug_selector(|| format!("property:{key}:{value}"))
                 .px_2()
                 .py_1()
+                .h(px(32.))
+                .when_some(icon, |button, (_, _, path, themed)| {
+                    let theme = if editor
+                        .snapshot
+                        .as_ref()
+                        .is_some_and(|s| s.ui["theme"] == "dark")
+                    {
+                        "dark"
+                    } else {
+                        "light"
+                    };
+                    let path = if *themed {
+                        format!("{path}-{theme}.svg")
+                    } else {
+                        format!("{path}.svg")
+                    };
+                    button
+                        .w(px(32.))
+                        .p_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            gpui::svg()
+                                .path(path)
+                                .size(px(20.))
+                                .text_color(rgb(editor.palette().ink)),
+                        )
+                })
                 .on_click(cx.listener(move |editor, _, window, cx| {
                     apply(editor, key, value.clone());
+                    if key == "startArrowhead" || key == "endArrowhead" {
+                        editor.properties_arrowhead = None;
+                        cx.notify();
+                    }
                     editor.focus_active_text(window, cx);
                 }))
         }))
@@ -131,20 +227,152 @@ fn action(
     name: &'static str,
     label: &str,
 ) -> gpui::Stateful<Div> {
+    let icon = ACTION_ICONS.iter().find(|(action, _)| *action == name);
     editor
-        .button(
+        .property_button(
             ElementId::Name(format!("property-action:{name}").into()),
-            label.to_owned(),
+            if icon.is_some() {
+                String::new()
+            } else {
+                label.to_owned()
+            },
             false,
         )
         .block_mouse_except_scroll()
         .debug_selector(|| format!("property-action:{name}"))
         .px_2()
         .py_1()
+        .aria_label(editor.locale.label(label))
+        .when_some(icon, |button, (_, path)| {
+            button
+                .size(px(32.))
+                .p_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    gpui::svg()
+                        .path(*path)
+                        .size(px(20.))
+                        .text_color(rgb(editor.palette().ink)),
+                )
+        })
         .on_click(cx.listener(move |editor, _, window, cx| {
             editor.client.send("run_action", json!({"name":name}));
             editor.focus_active_text(window, cx);
         }))
+}
+
+fn group(editor: &Editor, title: &str, controls: Div) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(heading(editor, title))
+        .child(controls)
+}
+
+fn arrowheads(editor: &Editor, targets: &[&Value], cx: &mut Context<Editor>) -> Div {
+    let mut row = div().flex().gap_2();
+    for (key, label) in [
+        ("startArrowhead", "Start arrowhead"),
+        ("endArrowhead", "End arrowhead"),
+    ] {
+        let selected = current(editor, targets, key).unwrap_or(Value::Null);
+        let value = selected
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| selected.to_string());
+        let icon = PROPERTY_ICONS
+            .iter()
+            .find(|(property, option, _, _)| *property == key && *option == value);
+        row = row.child(
+            editor
+                .property_button(key, "", editor.properties_arrowhead == Some(key))
+                .debug_selector(move || format!("arrowhead-picker:{key}"))
+                .aria_label(editor.locale.label(label))
+                .block_mouse_except_scroll()
+                .w(px(64.))
+                .h(px(32.))
+                .p_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .when_some(icon, |button, (_, _, path, _)| {
+                    button.child(
+                        gpui::svg()
+                            .path(format!("{path}.svg"))
+                            .w(px(40.))
+                            .h(px(20.))
+                            .text_color(rgb(editor.palette().ink)),
+                    )
+                })
+                .on_click(cx.listener(move |editor, _, _, cx| {
+                    editor.properties_arrowhead = if editor.properties_arrowhead == Some(key) {
+                        None
+                    } else {
+                        Some(key)
+                    };
+                    cx.notify();
+                })),
+        );
+    }
+    let mut controls = div().flex().flex_col().gap_2().child(row);
+    if let Some(key) = editor.properties_arrowhead {
+        controls = controls.child(
+            div()
+                .max_h(px(160.))
+                .id("arrowhead-options")
+                .overflow_y_scroll()
+                .child(choices(
+                    editor,
+                    targets,
+                    cx,
+                    key,
+                    &[
+                        ("None", Value::Null),
+                        ("Arrow", json!("arrow")),
+                        ("Bar", json!("bar")),
+                        ("Triangle", json!("triangle")),
+                        ("Triangle outline", json!("triangle_outline")),
+                        ("Circle", json!("circle")),
+                        ("Circle outline", json!("circle_outline")),
+                        ("Diamond", json!("diamond")),
+                        ("Diamond outline", json!("diamond_outline")),
+                        ("One", json!("cardinality_one")),
+                        ("Many", json!("cardinality_many")),
+                        ("One/many", json!("cardinality_one_or_many")),
+                        ("Exactly one", json!("cardinality_exactly_one")),
+                        ("Zero/one", json!("cardinality_zero_or_one")),
+                        ("Zero/many", json!("cardinality_zero_or_many")),
+                    ],
+                )),
+        );
+    }
+    group(editor, "Arrowheads", controls)
+}
+
+fn swatch(color: &str, panel: u32) -> Div {
+    if color == "transparent" {
+        return div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .flex_wrap()
+            .children((0..16).map(move |index| {
+                div()
+                    .w(px(6.))
+                    .h(px(6.))
+                    .bg(rgb(if (index / 4 + index % 4) % 2 == 0 {
+                        0xffffff
+                    } else {
+                        0xe8e8e8
+                    }))
+            }));
+    }
+    div().absolute().inset_0().bg(rgb(
+        u32::from_str_radix(color.trim_start_matches('#'), 16).unwrap_or(panel)
+    ))
 }
 
 fn colors(
@@ -156,44 +384,69 @@ fn colors(
     colors: &[&'static str],
 ) -> Div {
     let selected = current(editor, targets, key);
-    div()
+    let palette = editor.palette();
+    let custom = selected
+        .as_ref()
+        .and_then(Value::as_str)
+        .unwrap_or("transparent");
+    let row = div()
         .flex()
-        .flex_col()
-        .gap_1()
-        .child(heading(editor, label))
+        .items_center()
+        .gap(px(4.))
+        .children(colors.iter().enumerate().map(|(index, color)| {
+            let color = *color;
+            div()
+                .id(ElementId::Name(format!("swatch:{key}:{index}").into()))
+                .debug_selector(|| format!("swatch:{key}:{index}"))
+                .role(gpui::Role::Button)
+                .aria_label(format!("{} {color}", editor.locale.label(label)))
+                .focusable()
+                .tab_stop(true)
+                .size(px(22.))
+                .relative()
+                .overflow_hidden()
+                .rounded_sm()
+                .border_1()
+                .border_color(rgb(if selected == Some(json!(color)) {
+                    palette.accent
+                } else {
+                    palette.border
+                }))
+                .cursor_pointer()
+                .child(swatch(color, palette.panel))
+                .on_click(cx.listener(move |editor, _, window, cx| {
+                    editor.style(key, json!(color));
+                    editor.focus_active_text(window, cx);
+                }))
+        }))
         .child(
             div()
-                .flex()
-                .gap_2()
-                .children(colors.iter().enumerate().map(|(index, color)| {
-                    let color = *color;
-                    let palette = editor.palette();
-                    let fill = u32::from_str_radix(color.trim_start_matches('#'), 16)
-                        .unwrap_or(palette.panel);
-                    div()
-                        .id(ElementId::Name(format!("swatch:{key}:{index}").into()))
-                        .debug_selector(|| format!("swatch:{key}:{index}"))
-                        .role(gpui::Role::Button)
-                        .aria_label(format!("{} {color}", editor.locale.label(label)))
-                        .focusable()
-                        .tab_stop(true)
-                        .size(px(26.))
-                        .rounded_md()
-                        .bg(rgb(fill))
-                        .border_2()
-                        .border_color(rgb(if selected == Some(json!(color)) {
-                            palette.accent
-                        } else {
-                            palette.border
-                        }))
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |editor, _, window, cx| {
-                            editor.style(key, json!(color));
-                            editor.focus_active_text(window, cx);
-                        }))
-                })),
+                .w(px(1.))
+                .h(px(20.))
+                .mx(px(2.))
+                .bg(rgb(palette.border)),
         )
-        .child(field(editor, targets, cx, key, "Custom"))
+        .child(
+            editor
+                .button(
+                    ElementId::Name(format!("edit-property:{key}").into()),
+                    "",
+                    false,
+                )
+                .debug_selector(|| format!("edit-property:{key}"))
+                .aria_label(format!("{}: {custom}", editor.locale.label("Custom")))
+                .block_mouse_except_scroll()
+                .size(px(26.))
+                .p_0()
+                .relative()
+                .overflow_hidden()
+                .rounded_sm()
+                .child(swatch(custom, palette.panel))
+                .on_click(
+                    cx.listener(move |editor, _, window, cx| editor.edit_property(key, window, cx)),
+                ),
+        );
+    group(editor, label, row)
 }
 
 /// Native controls share the engine's document commands with CLI and MCP.
@@ -222,21 +475,20 @@ pub fn inspector(editor: &Editor, cx: &mut Context<Editor>) -> Div {
         })
         .collect::<Vec<_>>();
     let contains = |kind: &str| targets.iter().any(|element| element["type"] == kind);
-    let text = editor.tool() == "text"
-        || editor.tool() == "stickynote"
-        || contains("text")
-        || contains("stickynote");
-    let linear = matches!(editor.tool(), "arrow" | "line") || contains("arrow") || contains("line");
+    let show = |key| editor.shape_action(key);
+    let text = show("text");
+    let linear = contains("arrow") || contains("line");
     let image = contains("image");
     let frame = contains("frame") || contains("magicframe");
     let selected = !ids.is_empty();
     let mut body = div()
         .id("properties-scroll")
-        .size_full()
+        .debug_selector(|| "properties-scroll".to_owned())
+        .w_full()
         .overflow_y_scroll()
         .flex()
         .flex_col()
-        .gap_3()
+        .gap_2()
         .p_3();
     if let [element] = selected_targets.as_slice()
         && let Some(id) = element["id"].as_str()
@@ -340,16 +592,18 @@ pub fn inspector(editor: &Editor, cx: &mut Context<Editor>) -> Div {
             }
         }
     }
-    body = body
-        .child(colors(
+    if show("strokeColor") {
+        body = body.child(colors(
             editor,
             &targets,
             cx,
             "strokeColor",
             "Stroke",
             &["#1e1e1e", "#e03131", "#2f9e44", "#1971c2", "#f08c00"],
-        ))
-        .child(colors(
+        ));
+    }
+    if show("backgroundColor") {
+        body = body.child(colors(
             editor,
             &targets,
             cx,
@@ -357,11 +611,12 @@ pub fn inspector(editor: &Editor, cx: &mut Context<Editor>) -> Div {
             "Background",
             &["transparent", "#ffc9c9", "#b2f2bb", "#a5d8ff", "#ffec99"],
         ));
-
-    if !text || linear {
-        body = body
-            .child(heading(editor, "Fill"))
-            .child(choices(
+    }
+    if show("fill") {
+        body = body.child(group(
+            editor,
+            "Fill",
+            choices(
                 editor,
                 &targets,
                 cx,
@@ -370,11 +625,32 @@ pub fn inspector(editor: &Editor, cx: &mut Context<Editor>) -> Div {
                     ("Hatch", json!("hachure")),
                     ("Cross", json!("cross-hatch")),
                     ("Solid", json!("solid")),
-                    ("Zigzag", json!("zigzag")),
                 ],
-            ))
-            .child(heading(editor, "Stroke"))
-            .child(choices(
+            ),
+        ));
+    }
+    if show("strokeWidth") {
+        body = body.child(group(
+            editor,
+            "Stroke width",
+            choices(
+                editor,
+                &targets,
+                cx,
+                "strokeWidthKey",
+                &[
+                    ("Thin", json!("thin")),
+                    ("Medium", json!("medium")),
+                    ("Thick", json!("bold")),
+                ],
+            ),
+        ));
+    }
+    if show("strokeStyle") {
+        body = body.child(group(
+            editor,
+            "Stroke style",
+            choices(
                 editor,
                 &targets,
                 cx,
@@ -384,21 +660,30 @@ pub fn inspector(editor: &Editor, cx: &mut Context<Editor>) -> Div {
                     ("Dashed", json!("dashed")),
                     ("Dotted", json!("dotted")),
                 ],
-            ))
-            .child(choices(
+            ),
+        ));
+    }
+    if show("freedrawMode") {
+        body = body.child(group(
+            editor,
+            "Pressure",
+            choices(
                 editor,
                 &targets,
                 cx,
-                "strokeWidth",
+                "freedrawMode",
                 &[
-                    ("Thin", json!(1)),
-                    ("Medium", json!(2)),
-                    ("Thick", json!(4)),
+                    ("Constant", json!("constant")),
+                    ("Variable", json!("variable")),
                 ],
-            ))
-            .child(field(editor, &targets, cx, "strokeWidth", "Width"))
-            .child(heading(editor, "Sloppiness"))
-            .child(choices(
+            ),
+        ));
+    }
+    if show("sloppiness") {
+        body = body.child(group(
+            editor,
+            "Sloppiness",
+            choices(
                 editor,
                 &targets,
                 cx,
@@ -408,56 +693,71 @@ pub fn inspector(editor: &Editor, cx: &mut Context<Editor>) -> Div {
                     ("Artist", json!(1)),
                     ("Cartoonist", json!(2)),
                 ],
-            ))
-            .child(field(editor, &targets, cx, "roughness", "Custom"))
-            .child(heading(editor, "Edges"))
-            .child(choices(
+            ),
+        ));
+    }
+    if show("roundness") {
+        body = body.child(group(
+            editor,
+            "Edges",
+            choices(
                 editor,
                 &targets,
                 cx,
                 "roundness",
                 &[("Sharp", json!("sharp")), ("Round", json!("round"))],
-            ));
+            ),
+        ));
     }
-    body = body
-        .child(heading(editor, "Opacity"))
-        .child(choices(
+    if show("arrowType") {
+        body = body.child(group(
             editor,
-            &targets,
-            cx,
-            "opacity",
-            &[
-                ("0", json!(0)),
-                ("25", json!(25)),
-                ("50", json!(50)),
-                ("75", json!(75)),
-                ("100", json!(100)),
-            ],
-        ))
-        .child(field(editor, &targets, cx, "opacity", "Percent"));
-
-    if text {
-        body = body
-            .child(heading(editor, "Font"))
-            .child(editor.font_strip(
-                current(editor, &targets, "fontFamily").and_then(|value| value.as_u64()),
-                cx,
-            ))
-            .child(choices(
+            "Arrow type",
+            choices(
                 editor,
                 &targets,
                 cx,
-                "fontSize",
+                "arrowType",
                 &[
-                    ("S", json!(16)),
-                    ("M", json!(20)),
-                    ("L", json!(28)),
-                    ("XL", json!(36)),
+                    ("Straight", json!("sharp")),
+                    ("Curved", json!("round")),
+                    ("Elbow", json!("elbow")),
                 ],
+            ),
+        ));
+    }
+    if text {
+        body = body
+            .child(group(
+                editor,
+                "Font",
+                editor.font_strip(
+                    current(editor, &targets, "fontFamily").and_then(|value| value.as_u64()),
+                    cx,
+                ),
             ))
-            .child(field(editor, &targets, cx, "fontSize", "Size"))
-            .child(heading(editor, "Text alignment"))
-            .child(choices(
+            .child(group(
+                editor,
+                "Font size",
+                choices(
+                    editor,
+                    &targets,
+                    cx,
+                    "fontSize",
+                    &[
+                        ("S", json!(16)),
+                        ("M", json!(20)),
+                        ("L", json!(28)),
+                        ("XL", json!(36)),
+                    ],
+                ),
+            ));
+    }
+    if show("textAlign") {
+        body = body.child(group(
+            editor,
+            "Text alignment",
+            choices(
                 editor,
                 &targets,
                 cx,
@@ -467,224 +767,240 @@ pub fn inspector(editor: &Editor, cx: &mut Context<Editor>) -> Div {
                     ("Center", json!("center")),
                     ("Right", json!("right")),
                 ],
-            ))
-            .child(choices(
-                editor,
-                &targets,
-                cx,
-                "verticalAlign",
-                &[
-                    ("Top", json!("top")),
-                    ("Middle", json!("middle")),
-                    ("Bottom", json!("bottom")),
-                ],
-            ))
-            .child(field(editor, &targets, cx, "lineHeight", "Line height"));
-        if selected {
-            body = body.child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_1()
-                    .child(action(editor, cx, "autoResize", "Auto size"))
-                    .child(action(editor, cx, "toggleWrap", "Wrap text"))
-                    .child(action(editor, cx, "unbindText", "Unbind text"))
-                    .child(action(editor, cx, "wrapTextInContainer", "Wrap in shape")),
-            );
-        }
+            ),
+        ));
     }
-    if linear {
-        body = body.child(heading(editor, "Arrow type")).child(choices(
+    if show("verticalAlign") {
+        body = body.child(choices(
             editor,
             &targets,
             cx,
-            "arrowType",
+            "verticalAlign",
             &[
-                ("Straight", json!("sharp")),
-                ("Curved", json!("round")),
-                ("Elbow", json!("elbow")),
+                ("Top", json!("top")),
+                ("Middle", json!("middle")),
+                ("Bottom", json!("bottom")),
             ],
         ));
-        let arrowheads = [
-            ("None", Value::Null),
-            ("Arrow", json!("arrow")),
-            ("Bar", json!("bar")),
-            ("Triangle", json!("triangle")),
-            ("Triangle outline", json!("triangle_outline")),
-            ("Circle", json!("circle")),
-            ("Circle outline", json!("circle_outline")),
-            ("Diamond", json!("diamond")),
-            ("Diamond outline", json!("diamond_outline")),
-            ("One", json!("cardinality_one")),
-            ("Many", json!("cardinality_many")),
-            ("One/many", json!("cardinality_one_or_many")),
-            ("Exactly one", json!("cardinality_exactly_one")),
-            ("Zero/one", json!("cardinality_zero_or_one")),
-            ("Zero/many", json!("cardinality_zero_or_many")),
-        ];
-        body = body
-            .child(heading(editor, "Start arrowhead"))
-            .child(choices(editor, &targets, cx, "startArrowhead", &arrowheads))
-            .child(heading(editor, "End arrowhead"))
-            .child(choices(editor, &targets, cx, "endArrowhead", &arrowheads));
-        if selected {
-            body = body
-                .child(action(editor, cx, "toggleLinearEditor", "Edit points"))
-                .child(action(editor, cx, "togglePolygon", "Close polygon"));
-        }
     }
-    if selected {
-        body = body.child(heading(editor, "Position and size"));
-        for pair in [
-            [("x", "X"), ("y", "Y")],
-            [("width", "Width"), ("height", "Height")],
-        ] {
-            body = body.child(
-                div().flex().flex_wrap().gap_1().children(
-                    pair.into_iter()
-                        .map(|(key, label)| field(editor, &selected_targets, cx, key, label)),
-                ),
-            );
-        }
-        body = body.child(field(
+    if show("arrowheads") {
+        body = body.child(arrowheads(editor, &targets, cx));
+    }
+    if show("opacity") {
+        body = body.child(group(
             editor,
-            &selected_targets,
-            cx,
-            "angle",
-            "Angle in radians",
+            "Opacity",
+            super::opacity_slider::view(editor, cx),
         ));
-        if frame {
-            body = body.child(field(editor, &targets, cx, "name", "Frame name"));
+    }
+    if show("layers") {
+        body = body.child(group(
+            editor,
+            "Layers",
+            div()
+                .flex()
+                .gap_2()
+                .child(action(editor, cx, "sendToBack", "Back"))
+                .child(action(editor, cx, "sendBackward", "Backward"))
+                .child(action(editor, cx, "bringForward", "Forward"))
+                .child(action(editor, cx, "bringToFront", "Front")),
+        ));
+    }
+    if show("align") {
+        let mut rows = div().flex().flex_col().gap_2();
+        for actions in [
+            [
+                ("alignLeft", "Align left"),
+                ("alignHorizontallyCentered", "Center horizontally"),
+                ("alignRight", "Align right"),
+            ],
+            [
+                ("alignTop", "Align top"),
+                ("alignVerticallyCentered", "Center vertically"),
+                ("alignBottom", "Align bottom"),
+            ],
+        ] {
+            let mut row = div().flex().gap_2();
+            for (name, label) in actions {
+                row = row.child(action(editor, cx, name, label));
+            }
+            if show("distribute") {
+                let (name, label) = if actions[0].0 == "alignLeft" {
+                    ("distributeHorizontally", "Distribute horizontally")
+                } else {
+                    ("distributeVertically", "Distribute vertically")
+                };
+                row = row.child(action(editor, cx, name, label));
+            }
+            rows = rows.child(row);
         }
-        body = body
-            .child(heading(editor, "Arrange"))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_1()
-                    .child(action(editor, cx, "sendToBack", "Back"))
-                    .child(action(editor, cx, "sendBackward", "Backward"))
-                    .child(action(editor, cx, "bringForward", "Forward"))
-                    .child(action(editor, cx, "bringToFront", "Front")),
+        body = body.child(group(editor, "Align", rows));
+    }
+    if show("showExtraActions") {
+        let mut actions = div()
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .child(action(editor, cx, "duplicateSelection", "Duplicate"))
+            .child(action(editor, cx, "deleteSelectedElements", "Delete"));
+        if show("link") {
+            actions = actions.child(action(editor, cx, "hyperlink", "Link"));
+        }
+        if show("cropEditor") {
+            actions = actions.child(action(editor, cx, "cropEditor", "Crop image"));
+        }
+        if show("lineEditor") {
+            actions = actions.child(action(editor, cx, "toggleLinearEditor", "Edit points"));
+        }
+        body = body.child(group(editor, "Actions", actions));
+    }
+    body = body.child(
+        editor
+            .button(
+                "properties-advanced",
+                if editor.properties_advanced {
+                    "Hide advanced"
+                } else {
+                    "Advanced"
+                },
+                editor.properties_advanced,
             )
-            .child(
+            .debug_selector(|| "properties-advanced".to_owned())
+            .block_mouse_except_scroll()
+            .px_2()
+            .py_1()
+            .on_click(cx.listener(|editor, _, _, cx| {
+                editor.properties_advanced = !editor.properties_advanced;
+                cx.notify();
+            })),
+    );
+    if editor.properties_advanced {
+        let mut advanced = div().flex().flex_col().gap_2();
+        if show("strokeWidth") {
+            advanced = advanced.child(field(editor, &targets, cx, "strokeWidth", "Width"));
+        }
+        if show("sloppiness") {
+            advanced = advanced.child(field(editor, &targets, cx, "roughness", "Sloppiness"));
+        }
+        if show("fill") {
+            advanced = advanced.child(group(
+                editor,
+                "Fill",
+                choices(
+                    editor,
+                    &targets,
+                    cx,
+                    "fillStyle",
+                    &[("Zigzag", json!("zigzag"))],
+                ),
+            ));
+        }
+        if show("opacity") {
+            advanced = advanced.child(field(editor, &targets, cx, "opacity", "Percent"));
+        }
+        if text {
+            advanced = advanced
+                .child(field(editor, &targets, cx, "fontSize", "Size"))
+                .child(field(editor, &targets, cx, "lineHeight", "Line height"));
+            if selected && show("showExtraActions") {
+                advanced = advanced.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_1()
+                        .child(action(editor, cx, "autoResize", "Auto size"))
+                        .child(action(editor, cx, "toggleWrap", "Wrap text"))
+                        .child(action(editor, cx, "unbindText", "Unbind text"))
+                        .child(action(editor, cx, "wrapTextInContainer", "Wrap in shape")),
+                );
+            }
+        }
+        if selected && show("showExtraActions") {
+            advanced = advanced.child(heading(editor, "Position and size"));
+            for pair in [
+                [("x", "X"), ("y", "Y")],
+                [("width", "Width"), ("height", "Height")],
+            ] {
+                advanced = advanced.child(
+                    div().flex().flex_wrap().gap_1().children(
+                        pair.into_iter()
+                            .map(|(key, label)| field(editor, &selected_targets, cx, key, label)),
+                    ),
+                );
+            }
+            advanced = advanced.child(field(
+                editor,
+                &selected_targets,
+                cx,
+                "angle",
+                "Angle in radians",
+            ));
+            if frame {
+                advanced = advanced.child(field(editor, &targets, cx, "name", "Frame name"));
+            }
+            advanced = advanced.child(
                 div()
                     .flex()
                     .flex_wrap()
                     .gap_1()
                     .child(action(editor, cx, "flipHorizontal", "Flip horizontal"))
-                    .child(action(editor, cx, "flipVertical", "Flip vertical")),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_1()
+                    .child(action(editor, cx, "flipVertical", "Flip vertical"))
                     .child(action(editor, cx, "group", "Group"))
                     .child(action(editor, cx, "ungroup", "Ungroup"))
-                    .child(action(editor, cx, "toggleElementLock", "Lock or unlock")),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_1()
+                    .child(action(editor, cx, "toggleElementLock", "Lock or unlock"))
                     .child(action(editor, cx, "copyStyles", "Copy style"))
                     .child(action(editor, cx, "pasteStyles", "Paste style")),
             );
-        if ids.len() >= 2 {
-            body = body.child(heading(editor, "Align"));
-            for (axis, label) in [("x", "Horizontal"), ("y", "Vertical")] {
-                body = body.child(
-                    div().flex().flex_wrap().gap_1().children(
-                        [("start", "Start"), ("center", "Center"), ("end", "End")]
-                            .into_iter()
-                            .map(|(position, name)| {
-                                editor
-                                    .button(
-                                        ElementId::Name(format!("align:{axis}:{position}").into()),
-                                        format!("{label} {name}"),
-                                        false,
-                                    )
-                                    .block_mouse_except_scroll()
-                                    .px_2()
-                                    .py_1()
-                                    .on_click(cx.listener(move |editor, _, _, _| {
-                                        editor
-                                            .client
-                                            .send("align", json!({"axis":axis,"position":position}))
-                                    }))
-                            }),
-                    ),
-                );
+            if linear {
+                advanced = advanced.child(action(editor, cx, "togglePolygon", "Close polygon"));
             }
-            if ids.len() >= 3 {
-                body = body.child(heading(editor, "Distribute")).child(
-                    div().flex().flex_wrap().gap_1().children(
-                        [("x", "Horizontally"), ("y", "Vertically")]
-                            .into_iter()
-                            .map(|(axis, label)| {
-                                editor
-                                    .button(
-                                        ElementId::Name(format!("distribute:{axis}").into()),
-                                        label,
-                                        false,
-                                    )
-                                    .block_mouse_except_scroll()
-                                    .px_2()
-                                    .py_1()
-                                    .on_click(cx.listener(move |editor, _, _, _| {
-                                        editor.client.send("distribute", json!({"axis":axis}))
-                                    }))
-                            }),
-                    ),
-                );
-            }
-        }
-        if image {
-            body = body.child(heading(editor, "Image"))
-                .child(action(editor, cx, "cropEditor", "Crop image"))
-                .child(editor.button("uncrop-image", "Reset crop", false).block_mouse_except_scroll().px_2().py_1().on_click(cx.listener(|editor, _, _, _| {
+            if image {
+                advanced = advanced.child(editor.button("uncrop-image", "Reset crop", false).block_mouse_except_scroll().px_2().py_1().on_click(cx.listener(|editor, _, _, _| {
                     let commands = editor.elements().filter(|element| element["type"] == "image" && element["id"].as_str().is_some_and(|id| editor.ids().iter().any(|selected| selected == id)))
                         .map(|element| json!({"method":"uncrop_image","params":{"id":element["id"]}})).collect::<Vec<_>>();
                     if !commands.is_empty() { editor.client.send("batch", json!({"commands":commands})); }
                 })));
+            }
+            if frame {
+                advanced = advanced.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_1()
+                        .child(action(
+                            editor,
+                            cx,
+                            "selectAllElementsInFrame",
+                            "Select contents",
+                        ))
+                        .child(action(
+                            editor,
+                            cx,
+                            "removeAllElementsFromFrame",
+                            "Remove contents",
+                        )),
+                );
+            }
         }
-        if frame {
-            body = body.child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_1()
-                    .child(action(
-                        editor,
-                        cx,
-                        "selectAllElementsInFrame",
-                        "Select contents",
-                    ))
-                    .child(action(
-                        editor,
-                        cx,
-                        "removeAllElementsFromFrame",
-                        "Remove contents",
-                    )),
-            );
-        }
+        body = body.child(advanced);
     }
+    let height = editor
+        .snapshot
+        .as_ref()
+        .and_then(|s| s.ui["height"].as_f64())
+        .unwrap_or(900.) as f32;
     let panel = div()
         .absolute()
         .occlude()
         .top(px(76.))
         .left_4()
-        .bottom(px(80.))
-        .w(px(252.))
+        .w(px(196.))
         .bg(rgb(palette.panel))
         .rounded_lg()
         .border_1()
         .border_color(rgb(palette.border))
         .overflow_hidden()
-        .child(body);
+        .child(body.max_h(px((height - 166.).max(32.))));
     editor
         .viewport
         .observe(super::viewport::UiName::StylesPanel, panel)

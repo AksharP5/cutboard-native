@@ -3,8 +3,22 @@ use super::*;
 const TOOL_SIZE: f32 = 36.;
 const GAP: f32 = 4.;
 const ROW_INSET: f32 = 5.;
-const ROW_TOP: f32 = 12.;
+const ROW_TOP: f32 = 16.;
 const LEADING_SPACE: f32 = 240.;
+// Upstream Toolbar.tsx composes these primary slots independently of its tool inventory.
+const PRIMARY_TOOLS: &[&str] = &[
+    "hand",
+    "selection",
+    "rectangle",
+    "diamond",
+    "ellipse",
+    "arrow",
+    "line",
+    "freedraw",
+    "text",
+    "stickynote",
+    "eraser",
+];
 
 struct StripLayout {
     left: f32,
@@ -16,26 +30,20 @@ struct StripLayout {
 
 fn layout(width: f32, trailing: f32, lock_width: f32) -> StripLayout {
     let available = (width - LEADING_SPACE - trailing).max(TOOL_SIZE + ROW_INSET * 2.);
-    let full = ROW_INSET * 2. + lock_width + TOOLS.len() as f32 * (TOOL_SIZE + GAP);
-    let (visible, lock, more, row_width) = if full <= available {
-        (TOOLS.len(), true, false, full)
-    } else {
-        let lock = available >= ROW_INSET * 2. + lock_width + GAP + TOOL_SIZE;
-        let reserved = ROW_INSET * 2. + TOOL_SIZE + if lock { lock_width + GAP } else { 0. };
-        let visible = ((available - reserved) / (TOOL_SIZE + GAP)).floor().max(0.) as usize;
-        (
-            visible.min(TOOLS.len()),
-            lock,
-            true,
-            reserved + visible as f32 * (TOOL_SIZE + GAP),
-        )
-    };
+    let lock = available >= ROW_INSET * 2. + lock_width + GAP + TOOL_SIZE + 18.;
+    let reserved = ROW_INSET * 2. + TOOL_SIZE + 9. + if lock { lock_width + GAP + 9. } else { 0. };
+    let visible = (((available - reserved) / (TOOL_SIZE + GAP)).floor().max(0.) as usize)
+        .min(PRIMARY_TOOLS.len());
+    let row_width = reserved + visible as f32 * (TOOL_SIZE + GAP);
     StripLayout {
-        left: LEADING_SPACE + (available - row_width) / 2.,
+        left: ((width - row_width) / 2.).clamp(
+            LEADING_SPACE,
+            (width - trailing - row_width).max(LEADING_SPACE),
+        ),
         width: row_width,
         visible,
         lock,
-        more,
+        more: true,
     }
 }
 
@@ -43,7 +51,7 @@ fn label_width(label: &str, window: &Window) -> f32 {
     let text: gpui::SharedString = label.to_owned().into();
     let run = gpui::TextRun {
         len: text.len(),
-        font: gpui::font("Inter"),
+        font: gpui::font(text_input::native_font_family(UI_FONT_ID)),
         ..Default::default()
     };
     f32::from(
@@ -67,7 +75,7 @@ impl Editor {
         let lock_label = self
             .locale
             .label(if locked { "Unlock tool" } else { "Lock tool" });
-        let lock_width = label_width(&lock_label, window);
+        let lock_width = TOOL_SIZE;
         let trailing = (label_width(&self.locale.label("Assets"), window)
             + label_width(&self.locale.label("Library"), window)
             + 8.
@@ -75,7 +83,21 @@ impl Editor {
             .max(150.);
         let viewport = window.viewport_size();
         let layout = layout(f32::from(viewport.width), trailing, lock_width);
-        let hidden = TOOLS.get(layout.visible..).unwrap_or_default();
+        let primary = TOOLS
+            .iter()
+            .copied()
+            .filter(|(tool, _, _)| PRIMARY_TOOLS.contains(tool))
+            .collect::<Vec<_>>();
+        let hidden = primary[layout.visible..]
+            .iter()
+            .copied()
+            .chain(
+                TOOLS
+                    .iter()
+                    .copied()
+                    .filter(|(tool, _, _)| !PRIMARY_TOOLS.contains(tool)),
+            )
+            .collect::<Vec<_>>();
         let active_extra = hidden.iter().find(|(tool, _, _)| *tool == self.tool());
         let more_label = self.locale.text("labels.more_options", "More options");
         let more_bounds = Bounds::new(
@@ -103,7 +125,8 @@ impl Editor {
             .rounded_lg();
         if layout.lock {
             row = row.child(
-                self.button("tool-lock", lock_label.clone(), locked)
+                self.button("tool-lock", "", locked)
+                    .aria_label(format!("{lock_label} Q"))
                     .debug_selector(|| "tool-lock".into())
                     .w(px(lock_width))
                     .h(px(TOOL_SIZE))
@@ -112,6 +135,16 @@ impl Editor {
                     .flex()
                     .items_center()
                     .justify_center()
+                    .child(
+                        gpui::svg()
+                            .path(if locked {
+                                "icons/tool-locked.svg"
+                            } else {
+                                "icons/tool-unlocked.svg"
+                            })
+                            .size(px(20.))
+                            .text_color(rgb(palette.ink)),
+                    )
                     .on_click(cx.listener(|editor, _, _, _| {
                         editor.client.send(
                             "set_tool_lock",
@@ -119,8 +152,16 @@ impl Editor {
                         )
                     })),
             );
+            row = row.child(
+                div()
+                    .w(px(1.))
+                    .h(px(24.))
+                    .mx(px(2.))
+                    .flex_shrink_0()
+                    .bg(rgb(palette.border)),
+            );
         }
-        for &(tool, name, shortcut) in &TOOLS[..layout.visible] {
+        for &(tool, name, shortcut) in &primary[..layout.visible] {
             row = row.child(
                 self.tool_button(tool, name, shortcut)
                     .flex_shrink_0()
@@ -138,6 +179,14 @@ impl Editor {
             );
         }
         if layout.more {
+            row = row.child(
+                div()
+                    .w(px(1.))
+                    .h(px(24.))
+                    .mx(px(2.))
+                    .flex_shrink_0()
+                    .bg(rgb(palette.border)),
+            );
             let icon = if let Some((tool, _, _)) = active_extra {
                 gpui::svg()
                     .path(format!("icons/{tool}.svg"))
@@ -145,7 +194,11 @@ impl Editor {
                     .text_color(rgb(palette.ink))
                     .into_any_element()
             } else {
-                div().child("...").into_any_element()
+                gpui::svg()
+                    .path("icons/chrome-more.svg")
+                    .size(px(20.))
+                    .text_color(rgb(palette.ink))
+                    .into_any_element()
             };
             let accessible = active_extra.map_or_else(
                 || more_label.clone(),
@@ -230,7 +283,7 @@ impl Editor {
                         })),
                 );
             }
-            for &(tool, name, shortcut) in hidden {
+            for &(tool, name, shortcut) in &hidden {
                 menu = menu.child(
                     self.button(format!("more-tool-{tool}"), "", self.tool() == tool)
                         .block_mouse_except_scroll()
@@ -296,13 +349,13 @@ mod tests {
             let strip = layout(width, 150., 90.);
             assert!(strip.left >= LEADING_SPACE);
             assert!(strip.left + strip.width <= width - 150. + 0.01);
-            assert!(strip.visible <= TOOLS.len());
-            assert_eq!(strip.more, strip.visible < TOOLS.len() || !strip.lock);
+            assert!(strip.visible <= PRIMARY_TOOLS.len());
+            assert!(strip.more);
         }
         let tiled = layout(956., 150., 90.);
-        assert!(tiled.visible >= 9 && tiled.visible < TOOLS.len());
+        assert!(tiled.visible >= 9 && tiled.visible <= PRIMARY_TOOLS.len());
         assert!(tiled.more);
-        assert_eq!(layout(1440., 150., 90.).visible, TOOLS.len());
+        assert_eq!(layout(1440., 150., 36.).visible, PRIMARY_TOOLS.len());
         assert!(!layout(480., 150., 90.).lock);
     }
 
