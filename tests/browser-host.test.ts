@@ -44,6 +44,7 @@ test.skipIf(!available)("replacement loads are not completed by cancellation of 
 }, 15_000);
 
 test.skipIf(!available)("live browser helper keeps opaque iframe input, media, WebGL and fractional DPR inside a damage-driven view", async () => {
+  // At 10 fps, the final decoded frame ends exactly at the WebM's 3 s duration.
   const video = Bun.file(join(import.meta.dir, "fixtures/browser/silent.webm"));
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response(video, { headers: { "content-type": "video/webm" } }) });
   try {
