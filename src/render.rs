@@ -274,7 +274,20 @@ fn pixel_offset(
         (snap.center[0] + scroll.0) * scale,
         (snap.center[1] + scroll.1) * scale,
     ];
-    let (sin, cos) = snap.angle.sin_cos();
+    let quarter_turn = (snap.angle / std::f64::consts::FRAC_PI_2).round();
+    let (sin, cos) = if snap.angle.abs() <= std::f64::consts::TAU
+        && snap.angle == quarter_turn * std::f64::consts::FRAC_PI_2
+    {
+        // Canvas keeps cardinal rotations exact; trig residue can flip a half tie.
+        match quarter_turn.rem_euclid(4.) as u8 {
+            0 => (0., 1.),
+            1 => (1., 0.),
+            2 => (0., -1.),
+            _ => (-1., 0.),
+        }
+    } else {
+        snap.angle.sin_cos()
+    };
     let (a, b, c, d) = (zoom * cos, zoom * sin, -zoom * sin, zoom * cos);
     let (e, f) = (zoom * cx - a * cx - c * cy, zoom * cy - b * cx - d * cy);
     let (raw_x, raw_y) = (a * x + c * y + e, b * x + d * y + f);
@@ -858,6 +871,7 @@ mod tests {
             ("tests/fixtures/canvas-projection.ts", 65),
             ("tests/fixtures/arrow-projection.ts", 114),
             ("tests/fixtures/bound-shape-projection.ts", 56),
+            ("tests/fixtures/freehand-projection.ts", 153),
         ]
         .into_iter()
         .flat_map(|(fixture, expected)| {

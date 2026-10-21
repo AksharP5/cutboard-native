@@ -8,10 +8,146 @@ struct SourceCase {
     name: String,
     element: Value,
     elements: Option<Vec<Value>>,
+    snap: ipc::PixelSnap,
     zoom: f64,
     scale: f32,
     scroll: [f64; 2],
     offset: [f64; 2],
+}
+
+#[test]
+#[ignore = "requires a working GPU or software GPU backend"]
+fn native_freehand_gpu_uses_source_origin_without_changing_the_drawing() {
+    let output = std::process::Command::new("bun")
+        .arg("tests/fixtures/freehand-projection.ts")
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let case = serde_json::from_slice::<Vec<SourceCase>>(&output.stdout)
+        .unwrap()
+        .into_iter()
+        .find(|case| case.name == "freehand-gpu-half-tie")
+        .expect("Missing pinned-source freehand GPU fixture");
+    assert!(case.offset.iter().all(|value| value.abs() > 0.1));
+    let id = case.element["id"].as_str().unwrap();
+    let service = Service::start();
+    let path = service.directory.join("source-freehand.excalidraw");
+    fs::write(
+        &path,
+        serde_json::to_vec(&json!({
+            "type":"excalidraw", "version":2, "source":"cutboard-native-test",
+            "elements":case.elements, "appState":{}, "files":{}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    service.call("import_file", json!({"path":path}));
+    service.call("select", json!({"ids":[]}));
+    service.call(
+        "set_viewport",
+        json!({"zoom":case.zoom,"scrollX":case.scroll[0],"scrollY":case.scroll[1]}),
+    );
+    service.call("save", json!({}));
+    let scene = service.call("get_scene", json!({}));
+    let before = service.call("get_state", json!({}));
+    let platform = gpui_platform::current_platform(true);
+    let mut app = TestAppContext::build_with_renderer(
+        TestDispatcher::new(149),
+        Some("native_freehand_projection"),
+        platform.text_system(),
+        Box::new(gpui_platform::current_headless_renderer),
+        assets::Assets,
+    );
+    let _shutdown = QuitOnDrop(app.clone());
+    text_input::register_fonts(app.text_system()).unwrap();
+    app.update(text_input::bind_keys);
+    let (client, events) = service.client();
+    let (editor, cx) = app.add_window_view(|window, cx| service.editor(client, events, window, cx));
+    cx.simulate_scale_factor_change(case.scale);
+    cx.simulate_resize(size(px(1440.), px(900.)));
+    let region = [560, 390, 260, 200];
+    for theme in ["light", "dark"] {
+        service.call("set_viewport", json!({"theme":theme}));
+        wait_for(cx, &editor, "source-snapped freehand", |e| {
+            e.snapshot.as_ref().is_some_and(|snapshot| {
+                snapshot.ui["theme"] == theme
+                    && snapshot.ui["scale"] == case.scale
+                    && snapshot.ui["width"] == 1440
+            }) && e
+                .layers
+                .iter()
+                .any(|layer| layer.layer.id == id && layer.layer.pixel_snap.is_some())
+        });
+        let original = cx.read_entity(&editor, |e, _| e.layers.clone());
+        let layer = &original
+            .iter()
+            .find(|layer| layer.layer.id == id)
+            .unwrap()
+            .layer;
+        let snap = layer.pixel_snap.as_ref().unwrap();
+        assert_eq!(snap.origin, case.snap.origin);
+        assert_eq!(snap.center, case.snap.center);
+        assert_eq!(snap.padding, case.snap.padding);
+        assert_eq!(snap.angle, case.snap.angle);
+        assert!(snap.shared_anchor.is_none() && layer.fixed_hole.is_none());
+        let snapped = capture(cx, &format!("freehand-{theme}-snapped"), region);
+        let mut controls = original
+            .iter()
+            .map(|layer| (*layer.layer).clone())
+            .collect::<Vec<_>>();
+        for layer in &mut controls {
+            if layer.id == id {
+                layer.pixel_snap = None;
+                layer.x += case.offset[0] / case.zoom;
+                layer.y += case.offset[1] / case.zoom;
+            }
+        }
+        let mut renderer = render::Renderer::new();
+        let controls = renderer.prepare(&controls, case.zoom).unwrap();
+        cx.update(|_, cx| {
+            editor.update(cx, |e, cx| {
+                e.layers = controls;
+                cx.notify();
+            })
+        });
+        draw(cx, &editor);
+        let control = capture(cx, &format!("freehand-{theme}-source-placement"), region);
+        let [left, top, width, height] = region;
+        let a = image::imageops::crop_imm(&snapped, left, top, width, height).to_image();
+        let b = image::imageops::crop_imm(&control, left, top, width, height).to_image();
+        let background = a.get_pixel(0, 0).0;
+        let ink = a
+            .pixels()
+            .filter(|pixel| {
+                (0..3).any(|channel| pixel.0[channel].abs_diff(background[channel]) > 24)
+            })
+            .count();
+        assert!(ink > 500, "The freehand capture omitted the stroke");
+        let differences = a.pixels().zip(b.pixels()).filter(|(a, b)| a != b).count();
+        assert_eq!(
+            differences, 0,
+            "{theme}: freehand differs from actual source blit placement"
+        );
+        cx.update(|_, cx| {
+            editor.update(cx, |e, cx| {
+                e.layers = original;
+                cx.notify();
+            })
+        });
+        draw(cx, &editor);
+    }
+    let after_scene = service.call("get_scene", json!({}));
+    assert_eq!(after_scene["elements"], scene["elements"]);
+    assert_eq!(after_scene["files"], scene["files"]);
+    let after = service.call("get_state", json!({}));
+    assert_eq!(after["dirty"], false);
+    assert_eq!(after["canUndo"], before["canUndo"]);
+    assert_eq!(after["canRedo"], before["canRedo"]);
 }
 
 fn ink_center(image: &image::RgbaImage, region: [u32; 4]) -> [f64; 2] {

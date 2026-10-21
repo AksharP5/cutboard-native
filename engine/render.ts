@@ -42,7 +42,7 @@ const editingTextLayers = new Map<string, RenderLayer>();
 const environment = renderEnvironment();
 const decodedImages: Parameters<typeof updateImageCache>[0]["imageCache"] = new Map();
 const imageVersions = new Map<FileId, string>();
-const pixelSnapTypes: ReadonlySet<ExcalidrawElement["type"]> = new Set(["rectangle", "diamond", "ellipse", "stickynote", "line", "text"]);
+const pixelSnapTypes: ReadonlySet<ExcalidrawElement["type"]> = new Set(["rectangle", "diamond", "ellipse", "stickynote", "line", "text", "freedraw"]);
 
 /** Tuple encoding separates title IDs from each other; existing scene IDs remain unrestricted. */
 export function frameLabelLayerId(frameId: string, elementIds: ReadonlySet<string>) {
@@ -202,8 +202,12 @@ export async function renderLayers(
     let pixelSnap: RenderLayer["pixelSnap"];
     if (snaps) {
       const [x1, y1, x2, y2] = getElementAbsoluteCoords(element, map);
-      const { offset } = resolveElementRenderState(element, map, erasureConfig);
-      pixelSnap = { origin: [x1 + offset.x, y1 + offset.y], center: [(x1 + x2) / 2 + offset.x, (y1 + y2) / 2 + offset.y], angle: element.angle, padding: isTextElement(element) ? element.fontSize / 2 : 20 };
+      // Source cached freehand origins diverge when either local point minimum is positive.
+      if (element.type !== "freedraw" || x1 <= element.x && y1 <= element.y) {
+        const { offset } = resolveElementRenderState(element, map, erasureConfig);
+        const padding = isTextElement(element) ? element.fontSize / 2 : element.type === "freedraw" ? element.strokeWidth * 12 : 20;
+        pixelSnap = { origin: [x1 + offset.x, y1 + offset.y], center: [(x1 + x2) / 2 + offset.x, (y1 + y2) / 2 + offset.y], angle: element.angle, padding };
+      }
     }
     const visible = [element];
     const bounds = getCommonBounds(text ? [...visible, text] : visible, map);
