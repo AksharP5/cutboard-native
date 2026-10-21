@@ -21,10 +21,18 @@ pub enum LayerKind {
 }
 
 #[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PixelSnap {
     pub origin: [f64; 2],
     pub center: [f64; 2],
     pub angle: f64,
+    pub padding: f64,
+    pub shared_anchor: Option<PixelSnapAnchor>,
+}
+
+#[derive(Clone, Deserialize)]
+pub struct PixelSnapAnchor {
+    pub origin: [f64; 2],
     pub padding: f64,
 }
 

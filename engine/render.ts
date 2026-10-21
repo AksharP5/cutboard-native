@@ -2,9 +2,9 @@ import rough from "roughjs/bin/rough";
 import { FRAME_STYLE, THEME, applyDarkModeFilter, arrayToMap, toBrandedType } from "@excalidraw/common";
 import { renderStaticScene } from "@excalidraw/excalidraw/renderer/staticScene";
 import { renderNewElementScene } from "@excalidraw/excalidraw/renderer/renderNewElementScene";
-import { snapScrollToDevicePixels } from "@excalidraw/excalidraw/renderer/helpers";
+import { bootstrapCanvas, snapScrollToDevicePixels } from "@excalidraw/excalidraw/renderer/helpers";
 import { exportScene, getExportConfigFromAppState } from "@excalidraw/excalidraw/scene/export";
-import type { RenderableElementsMap } from "@excalidraw/excalidraw/scene/types";
+import type { RenderableElementsMap, StaticCanvasRenderConfig } from "@excalidraw/excalidraw/scene/types";
 import type { AppState, BinaryFiles } from "@excalidraw/excalidraw/types";
 import type { NonDeletedSceneElementsMap, ExcalidrawElement, NonDeletedExcalidrawElement, ExcalidrawTextElement, FileId } from "@excalidraw/element/types";
 import type { SvgCanvas } from "@napi-rs/canvas";
@@ -16,14 +16,17 @@ import {
   getContainerElement, computeBoundTextPosition, getTextElementAngle, isBoundToContainer,
   getCommonBounds, getElementAbsoluteCoords, getInitializedImageElements, getNonDeletedElements,
   isFrameLikeElement, isTextElement, updateImageCache, syncInvalidIndices, resolveElementRenderState,
-  getTargetFrame, shouldApplyFrameClip,
+  getTargetFrame, shouldApplyFrameClip, renderElement,
 } from "./upstream.ts";
 
 export type RenderLayer = {
   id: string;
   version: string;
   kind?: "frame-title";
-  pixelSnap?: { origin: [number, number]; center: [number, number]; angle: number; padding: number };
+  pixelSnap?: {
+    origin: [number, number]; center: [number, number]; angle: number; padding: number;
+    sharedAnchor?: { origin: [number, number]; padding: number };
+  };
   x: number;
   y: number;
   width: number;
@@ -104,11 +107,65 @@ export async function renderLayers(
     const groupContext = element.frameId ? element.groupIds.map((group) => groupMembers.get(group)) : undefined;
     const targetFrame = state.frameRendering.enabled && state.frameRendering.clip ? getTargetFrame(element, map, state) : null;
     const clippedFrame = targetFrame && shouldApplyFrameClip(element, targetFrame, state, map) ? targetFrame : null;
+    if (!options.cache && element.type === "rectangle" && text && !clippedFrame) {
+      const renderableMap = toBrandedType<RenderableElementsMap>(map);
+      const renderConfig: StaticCanvasRenderConfig = {
+        canvasBackgroundColor: state.viewBackgroundColor, scale: 1, renderEnvironment: environment,
+        imageCache, renderGrid: false, isExporting: true, renderLinks: false,
+        embedsValidationStatus: new Map(), ...erasureConfig, theme,
+      };
+      const bodyState = resolveElementRenderState(element, map, renderConfig, orderedSceneMap);
+      const labelState = resolveElementRenderState(text, map, renderConfig, orderedSceneMap);
+      const labelFrame = text.frameId ? map.get(text.frameId) : undefined;
+      const selectionDimming = state.openDialog?.name === "elementLinkSelector"
+        ? [state.selectedElementIds[element.id], state.hoveredElementIds[element.id], state.selectedElementIds[text.id], state.hoveredElementIds[text.id]] : null;
+      const snaps = !state.shouldCacheIgnoreZoom;
+      const version = Bun.hash(JSON.stringify(["bound-rectangle", element, text, frame, labelFrame, theme,
+        state.frameRendering, state.viewBackgroundColor, groupContext, bodyState, labelState, selectionDimming, snaps])).toString(16);
+      // The source paints a bound label immediately after its body, using the
+      // complete binding graph. Independent vectors retain their own bitmap anchors.
+      for (const [pass, renderState] of [[element, bodyState], [text, labelState]] as const) {
+        const key = `${pass.id}:${version}`;
+        active.add(key);
+        const cached = cache.get(key);
+        if (cached) { result.push(cached); continue; }
+        let pixelSnap: RenderLayer["pixelSnap"];
+        if (snaps && isRightAngleRads(pass.angle)) {
+          const [x1, y1, x2, y2] = getElementAbsoluteCoords(pass, map);
+          const { offset } = renderState;
+          pixelSnap = {
+            origin: [x1 + offset.x, y1 + offset.y], center: [(x1 + x2) / 2 + offset.x, (y1 + y2) / 2 + offset.y],
+            angle: pass.angle, padding: isTextElement(pass) ? pass.fontSize / 2 : 20,
+          };
+          if (pass === text && element.angle === 0) {
+            const [anchorX, anchorY] = getElementAbsoluteCoords(element, map);
+            pixelSnap.sharedAnchor = { origin: [anchorX + offset.x, anchorY + offset.y], padding: 20 };
+          }
+        }
+        const bounds = getCommonBounds([pass], map), padding = Math.max(16, pass.strokeWidth * 8);
+        const x = Math.floor(bounds[0] + renderState.offset.x - padding), y = Math.floor(bounds[1] + renderState.offset.y - padding);
+        const width = Math.max(1, Math.ceil(bounds[2] + renderState.offset.x + padding) - x);
+        const height = Math.max(1, Math.ceil(bounds[3] + renderState.offset.y + padding) - y);
+        if (![x, y, width, height].every(Number.isFinite)) throw new Error(`Invalid rendering bounds for ${pass.id}`);
+        const canvas = createVectorCanvas(width, height), target = canvas as unknown as HTMLCanvasElement;
+        const context = bootstrapCanvas({ canvas: target, scale: 1, normalizedWidth: width, normalizedHeight: height,
+          theme, isExporting: true, viewBackgroundColor: "transparent" });
+        renderElement(pass, renderableMap, orderedSceneMap, rough.canvas(target), context, renderConfig, {
+          ...state, width, height, offsetLeft: 0, offsetTop: 0, scrollX: -x, scrollY: -y,
+          zoom: { value: toBrandedType<AppState["zoom"]["value"]>(1) }, viewBackgroundColor: "transparent", shouldCacheIgnoreZoom: false,
+        }, renderState);
+        const layer = { id: pass.id, version, x, y, width, height, svg: canvas.getContent().toString(), ...(pixelSnap ? { pixelSnap } : {}) };
+        cache.set(key, layer);
+        result.push(layer);
+      }
+      continue;
+    }
     const renderZoom = isFrameLikeElement(element) || clippedFrame ? state.zoom.value : 1;
     const scale = 1 / renderZoom;
     // Source bitmap origins snap independently. Combined labels and fixed frame
     // clips need separate paint passes before their vectors can share this path.
-    const snaps = !options.cache && !text && !clippedFrame && !(isTextElement(element) && element.containerId !== null)
+    const editingRectangleBody = options.cache === "editing-container" && element.type === "rectangle" && text?.opacity === 0 && !clippedFrame;
+    const snaps = (!options.cache || editingRectangleBody) && (!text || editingRectangleBody) && !clippedFrame && !(isTextElement(element) && element.containerId !== null)
       && !state.shouldCacheIgnoreZoom && pixelSnapTypes.has(element.type) && isRightAngleRads(element.angle);
     const erasing = elementsPendingErasure.has(element.id) || !!frame && elementsPendingErasure.has(frame.id) || !!text && elementsPendingErasure.has(text.id);
     const version = Bun.hash(JSON.stringify([element, text, frame, theme, state.frameRendering,

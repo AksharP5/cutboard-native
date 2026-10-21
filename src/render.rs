@@ -270,12 +270,29 @@ fn pixel_offset(
     let (sin, cos) = snap.angle.sin_cos();
     let (a, b, c, d) = (zoom * cos, zoom * sin, -zoom * sin, zoom * cos);
     let (e, f) = (zoom * cx - a * cx - c * cy, zoom * cy - b * cx - d * cy);
-    let (x, y) = (a * x + c * y + e, b * x + d * y + f);
+    let (raw_x, raw_y) = (a * x + c * y + e, b * x + d * y + f);
+    let (snapped_x, snapped_y) = if let Some(anchor) = &snap.shared_anchor {
+        let (anchor_x, anchor_y) = (
+            (anchor.origin[0] + scroll.0) * scale - anchor.padding,
+            (anchor.origin[1] + scroll.1) * scale - anchor.padding,
+        );
+        let (dx, dy) = (
+            (snap.origin[0] - anchor.origin[0]) * scale + anchor.padding - snap.padding,
+            (snap.origin[1] - anchor.origin[1]) * scale + anchor.padding - snap.padding,
+        );
+        // Source labels round their container anchor and relative vector separately.
+        // Its relative-vector bias keeps near-half ties stable before scroll enters.
+        (
+            (a * anchor_x + c * anchor_y + e + 0.5).floor()
+                + (a * dx + c * dy + 1e-6 + 0.5).floor(),
+            (b * anchor_x + d * anchor_y + f + 0.5).floor()
+                + (b * dx + d * dy + 1e-6 + 0.5).floor(),
+        )
+    } else {
+        ((raw_x + 0.5).floor(), (raw_y + 0.5).floor())
+    };
     // Canvas uses JavaScript's negative half-tie behavior, unlike f64::round.
-    (
-        ((x + 0.5).floor() - x) / scale,
-        ((y + 0.5).floor() - y) / scale,
-    )
+    ((snapped_x - raw_x) / scale, (snapped_y - raw_y) / scale)
 }
 
 impl PaintedLayer {
@@ -766,6 +783,7 @@ mod tests {
         #[derive(serde::Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Case {
+            name: String,
             snap: crate::ipc::PixelSnap,
             zoom: f64,
             scale: f64,
@@ -783,7 +801,8 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         let cases: Vec<Case> = serde_json::from_slice(&output.stdout).unwrap();
-        assert!(cases.len() >= 12);
+        assert!(cases.len() >= 33);
+        assert!(cases.iter().any(|case| case.snap.shared_anchor.is_some()));
         for case in cases {
             let actual = pixel_offset(
                 &case.snap,
@@ -796,7 +815,8 @@ mod tests {
                     // Napi exposes float32 affine translations; this remains
                     // far below a pixel and still rejects a wrong snap decision.
                     (actual - expected).abs() < 1e-4,
-                    "Source bitmap offset {expected}, native {actual}, zoom {}, scale {}, angle {}",
+                    "{}: source bitmap offset {expected}, native {actual}, zoom {}, scale {}, angle {}",
+                    case.name,
                     case.zoom,
                     case.scale,
                     case.snap.angle

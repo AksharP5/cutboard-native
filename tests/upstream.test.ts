@@ -25,6 +25,14 @@ async function pixel(layer: RenderLayer, x: number, y: number) {
   context.drawImage(image, 0, 0);
   return [...context.getImageData(Math.round(x - layer.x), Math.round(y - layer.y), 1, 1).data];
 }
+async function inkPoint(layer: RenderLayer) {
+  const image = await loadImage(Buffer.from(layer.svg));
+  const context = createNativeCanvas(layer.width, layer.height).getContext("2d");
+  context.drawImage(image, 0, 0);
+  const pixels = context.getImageData(0, 0, layer.width, layer.height).data;
+  const ink = pixels.findIndex((value, index) => index % 4 === 3 && value > 200);
+  return ink < 0 ? null : { x: layer.x + Math.floor(ink / 4) % layer.width, y: layer.y + Math.floor(ink / 4 / layer.width) };
+}
 
 describe("upstream engine adapter", () => {
   test("uses actual upstream fonts for measured layout and native vector text", async () => {
@@ -34,12 +42,17 @@ describe("upstream engine adapter", () => {
     const metrics = renderEnvironment().textMetrics!;
     expect(wide.width).toBeCloseTo(metrics.getLineWidth(wide.text, getFontString(wide)), 4);
     const elements = shapes([{ id: "box", type: "rectangle", x: 0, y: 0, width: 180, height: 100, label: { text: "Hello мир" } }]);
+    const before = structuredClone(elements), label = elements.find(isTextElement)!;
     const layers = await renderLayers(elements, {}, {});
-    expect(layers).toHaveLength(1);
-    expect(layers[0]!.svg).toContain("<path");
-    expect(layers[0]!.svg).not.toContain("<text");
+    expect(layers.map(layer => layer.id)).toEqual(["box", label.id]);
+    for (const layer of layers) {
+      expect(layer.svg).toContain("<path");
+      expect(layer.svg).not.toContain("<text");
+    }
+    expect(await inkPoint(layers.find(layer => layer.id === label.id)!)).not.toBeNull();
     const again = await renderLayers(elements, {}, {});
-    expect(again[0]).toBe(layers[0]);
+    for (const [index, layer] of again.entries()) expect(layer).toBe(layers[index]);
+    expect(elements).toEqual(before);
   });
 
   test("uses upstream bindings and invalidates a native layer when its label changes", async () => {
@@ -61,14 +74,22 @@ describe("upstream engine adapter", () => {
 
   test("keeps canonical bound labels visible while the editing owner receives one label-free layer", async () => {
     const elements = shapes([{ id: "box", type: "rectangle", x: 0, y: 0, width: 180, height: 100, label: { text: "Shared draft" } }]);
-    const text = elements.find(element => element.type === "text")!;
+    const before = structuredClone(elements), text = elements.find(isTextElement)!;
     const canonical = await renderLayers(elements, {}, {});
+    expect(canonical.map(layer => layer.id)).toEqual(["box", text.id]);
+    const body = canonical.find(layer => layer.id === "box")!, glyphs = canonical.find(layer => layer.id === text.id)!;
     const editing = await renderEditingLayer(elements, {}, {}, text.id);
     expect(editing?.id).toBe("box");
-    expect(editing!.svg).not.toBe(canonical[0]!.svg);
-    expect(editing!.version).not.toBe(canonical[0]!.version);
-    expect((await renderLayers(elements, {}, {}))[0]).toBe(canonical[0]);
+    expect(editing!.svg).toBe(body.svg);
+    expect(editing!.version).not.toBe(body.version);
+    const ink = await inkPoint(glyphs);
+    expect(ink).not.toBeNull();
+    expect((await pixel(body, ink!.x, ink!.y))[3]).toBe(0);
+    expect((await pixel(editing!, ink!.x, ink!.y))[3]).toBe(0);
+    const again = await renderLayers(elements, {}, {});
+    for (const [index, layer] of again.entries()) expect(layer).toBe(canonical[index]);
     expect(await renderEditingLayer(elements, {}, {}, text.id)).toBe(editing);
+    expect(elements).toEqual(before);
     const unbound = shapes([{ id: "free", type: "text", x: 0, y: 0, text: "Free draft" }]);
     expect(await renderEditingLayer(unbound, {}, {}, "free")).toBeNull();
     expect(await renderLayers(unbound, {}, {})).toHaveLength(1);
