@@ -276,7 +276,7 @@ bun run scripts/upstream.ts check
 bun run scripts/upstream.ts update origin/master
 ```
 
-The update command reports changed native-facing upstream files, runs compatibility tests, and restores the previous pin if checks fail. Review native interaction and visual changes before committing a new pin. An upstream React interaction change still needs a corresponding native implementation and acceptance check.
+The update command reports changed native-facing upstream files, checks the supported tool inventory, and runs compatibility tests. Failures restore the previous pin and completed generated outputs; incomplete generation or later edits are preserved and reported for review. `bun run scripts/generate-assets.ts --check` verifies toolbar rows, icons, fonts and browser assets without rewriting them; CI runs this check. Review native interaction and visual changes before committing a new pin. An upstream React interaction change still needs a corresponding native implementation and acceptance check.
 
 ## Verification
 
