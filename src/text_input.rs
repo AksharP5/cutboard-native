@@ -653,7 +653,7 @@ impl TextInput {
             )
             .contains(&geometry.local(event.position))
         }) {
-            cx.emit(TextInputEvent::Submit);
+            // The canvas pointer handler commits this session as the click passes through.
             return;
         }
         self.focus_handle.focus(window, cx);

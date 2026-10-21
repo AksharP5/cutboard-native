@@ -3985,12 +3985,26 @@ fn rotated_text_scenario(gpu: bool) {
     wait_for(cx, &editor, "45 degree text editor", |e| {
         matches!(e.dialog, Some(Dialog::Text { .. }))
     });
-    let geometry = cx.read_entity(&editor, |e, cx| match &e.dialog {
-        Some(Dialog::Text { input, .. }) => input.read(cx).canvas_text.unwrap(),
+    let (input, geometry) = cx.read_entity(&editor, |e, cx| match &e.dialog {
+        Some(Dialog::Text { input, .. }) => (input.clone(), input.read(cx).canvas_text.unwrap()),
         _ => panic!("Missing text session"),
+    });
+    let corner_submits = Rc::new(Cell::new(0));
+    let submits = corner_submits.clone();
+    cx.update(|_, cx| {
+        cx.subscribe(&input, move |_, _: &text_input::TextInputEvent, _| {
+            submits.set(submits.get() + 1);
+        })
+        .detach();
     });
     let corner = geometry.hit_bounds().origin + point(px(1.), px(1.));
     cx.simulate_click(corner, Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(
+        corner_submits.get(),
+        0,
+        "An empty rotated corner must leave text completion to the canvas pointer handler"
+    );
     wait_for(
         cx,
         &editor,
