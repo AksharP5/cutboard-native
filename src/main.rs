@@ -455,7 +455,7 @@ impl Editor {
                                 if matches!(method.as_str(), "project_list" | "project_create" | "page_create") { editor.project_error(context); }
                                 if method=="ui.embed_fullscreen" { editor.browser_fullscreen_request=None; }
                                 if ["save","discard_changes","get_state"].contains(&method.as_str()) {editor.after_save=None;editor.pending_check=None;editor.resume_after_save=false;}
-                                if ["ui.pointer","ui.key"].contains(&method.as_str()) && (context==Some(editor.text_request) || context.is_none() && !editor.pending_text) {editor.invalidate_text_requests();editor.drawing=false;editor.latest_moves=false;}
+                                if ["ui.pointer","ui.pointer_moves","ui.key"].contains(&method.as_str()) && (context==Some(editor.text_request) || context.is_none() && !editor.pending_text) {editor.invalidate_text_requests();editor.drawing=false;editor.latest_moves=false;}
                                 if method=="set_viewport" && context==editor.pending_viewport.get() {
                                     editor.pending_viewport.set(None);
                                     if let Some(snapshot)=&editor.snapshot {
@@ -1862,6 +1862,8 @@ impl Editor {
                     && event.modifiers.alt)
             {
                 self.client.send_pointer_move(params);
+            } else if self.drawing && self.tool() == "freedraw" {
+                self.client.send_sampled_pointer_move(params);
             } else {
                 self.client.send("ui.pointer", params);
             }

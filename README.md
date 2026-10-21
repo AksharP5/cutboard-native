@@ -97,6 +97,8 @@ Each stdout line is `{"id":...,"result":...}` or `{"id":...,"error":{"code":...,
 
 `canvas_input` exposes drawing gestures through both CLI and MCP. Pass `{"event":{"type":"pointer","phase":"down","x":400,"y":300}}`, followed by pointer `move` and `up` events on the same connection. Pointer coordinates are scene coordinates. Keyboard events use `{"event":{"type":"key","key":"a"}}`; scroll events use `{"event":{"type":"scroll","deltaY":100}}`. These call the same editor handlers as the native canvas. Keep gestures on one RPC or MCP connection, and await dependent replies. Keyboard Undo respects pending drawing gestures; the semantic `undo` command resolves the gesture before applying history.
 
+During an owned free draw stroke, `{"event":{"type":"pointer_moves","moves":[{"x":410,"y":310,"pressure":0.5},{"x":420,"y":305,"pressure":0.7}]}}` processes up to 64 ordered moves with one presentation update. Each move accepts the usual coordinates, pressure, timestamp and modifiers. Send the ordinary pointer `up` afterward. The native app batches pending moves automatically, preserving every sample and command boundary.
+
 Requests can finish out of order; match replies by ID and await dependent results before sending the next edit. A pending `asset_search` can be interrupted by `asset_cancel` through the same process. Malformed lines return `INVALID_REQUEST` with a null ID and leave later lines usable. EOF waits for accepted requests before closing; a terminated process releases its interaction through normal engine cleanup. Transport failures return `CONNECTION_ERROR` without replaying requests.
 
 For MCP, configure a stdio server with executable `/home/akshar/.local/bin/cutboard-native` and arguments:

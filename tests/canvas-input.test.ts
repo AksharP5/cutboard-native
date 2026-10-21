@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import assert from "node:assert/strict";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -22,6 +23,7 @@ const replySchema = z.union([
 test("public canvas input derives native event defaults and validation while keeping host-only messages private", () => {
   for (const event of [
     { type: "pointer", phase: "move", x: -20, y: 15, pressure: 0.5, shift: true },
+    { type: "pointer_moves", moves: [{ x: -20, y: 15, pressure: 0.5, timeStamp: 100 }] },
     { type: "key", key: "z", ctrl: true },
     { type: "scroll", deltaY: 20 },
   ] as const) {
@@ -34,6 +36,8 @@ test("public canvas input derives native event defaults and validation while kee
   for (const event of [
     { type: "pointer", phase: "move", x: Infinity, y: 0 },
     { type: "pointer", phase: "down", x: 0, y: 0, pressure: 2 },
+    { type: "pointer_moves", moves: [{ x: 0, y: 0 }, { x: 1, y: Infinity }] },
+    { type: "pointer_moves", moves: [] },
     { type: "key", key: "r", phase: "move" },
     { type: "scroll", zoom: 0.01 },
   ] as const) {
@@ -189,4 +193,30 @@ describe("persistent CLI and MCP canvas input", () => {
     expect((await scene()).elements).toEqual(beforeScroll.elements);
     expect((await state()).canRedo).toBe(true);
   }, 15_000);
+
+  test("CLI batches free draw samples while MCP observes the same stroke and one-step history", async () => {
+    const before = (await scene()).elements.map(element => element.id);
+    const rpc = startRpc();
+    await rpc.call("set_tool", { tool: "freedraw" });
+    await rpc.call("canvas_input", { event: { type: "pointer", phase: "down", x: 300, y: 300, pressure: .2 } });
+    const moves = Array.from({ length: 64 }, (_, index) => ({ x: 301 + index, y: 300 + index % 5, pressure: (index % 9 + 1) / 10, timeStamp: index }));
+    const foreign = await mcp.callTool({ name: "canvas_input", arguments: { event: { type: "pointer_moves", moves } } });
+    expect(foreign.isError).toBe(true);
+    expect(JSON.stringify(foreign.content)).toContain("BUSY");
+    await rpc.call("canvas_input", { event: { type: "pointer_moves", moves } });
+    const during = await tool("get_scene");
+    const stroke = z.object({ elements: z.array(z.object({ id: z.string(), type: z.string(), points: z.array(z.tuple([z.number(), z.number()])).optional(), pressures: z.array(z.number()).optional() })) })
+      .parse(during).elements.find(element => element.type === "freedraw");
+    assert(stroke?.points && stroke.pressures);
+    expect(stroke.points.slice(1)).toEqual(moves.map(move => [move.x - 300, move.y - 300]));
+    expect(stroke.pressures.slice(1)).toEqual(moves.map(move => move.pressure));
+    await rpc.call("canvas_input", { event: { type: "pointer", phase: "up", ...moves.at(-1)! } });
+    await rpc.close();
+    expect((await scene()).elements.map(element => element.id)).toEqual([...before, stroke.id]);
+    await tool("undo");
+    expect((await scene()).elements.map(element => element.id)).toEqual(before);
+    await tool("redo");
+    expect((await scene()).elements.map(element => element.id)).toEqual([...before, stroke.id]);
+  });
+
 });

@@ -104,10 +104,12 @@ const command = <T extends z.ZodRawShape>(shape: T) => z.object({ ...shape, ...r
 const empty = command({});
 const projectPath = z.string().min(1).refine(path => !path.includes("\0") && path.isWellFormed(), "Path must contain valid Unicode without NUL");
 const pointerInput = command({ phase: z.enum(["down", "move", "up"]), x: number, y: number, button: z.number().int().optional(), pressure: number.min(0).max(1).optional(), shift: z.boolean().optional(), alt: z.boolean().optional(), ctrl: z.boolean().optional(), clickCount: z.number().int().optional(), timeStamp: number.nonnegative().optional() });
+const pointerMoves = command({ moves: z.array(pointerInput.omit({ phase: true, expectedRevision: true }).strict()).min(1).max(64) }).strict();
 const keyInput = command({ phase: z.enum(["down", "up"]).default("down"), key: z.string(), text: z.string().optional(), ctrl: z.boolean().optional(), shift: z.boolean().optional(), alt: z.boolean().optional() });
 const scrollInput = command({ deltaX: number.default(0), deltaY: number.default(0), zoom: number.min(0.05).max(30).optional() });
 const canvasEvent = z.discriminatedUnion("type", [
   pointerInput.omit({ expectedRevision: true }).extend({ type: z.literal("pointer") }).strict(),
+  pointerMoves.omit({ expectedRevision: true }).extend({ type: z.literal("pointer_moves") }).strict(),
   keyInput.omit({ expectedRevision: true }).extend({ type: z.literal("key") }).strict(),
   scrollInput.omit({ expectedRevision: true }).extend({ type: z.literal("scroll") }).strict(),
 ]);
@@ -251,6 +253,7 @@ export const commandSchemas = {
   library_import: command({ path: z.string() }),
   library_export: command({ path: z.string() }),
   "ui.pointer": pointerInput,
+  "ui.pointer_moves": pointerMoves,
   "ui.cursor_hint": z.discriminatedUnion("phase", [
     command({ phase: z.literal("move"), x: number, y: number }).strict(),
     command({ phase: z.literal("down") }).strict(),
@@ -284,7 +287,7 @@ export function commandManifest() {
   }));
 }
 const descriptions: Record<string, string> = {
-  canvas_input: "Send native canvas pointer, key or scroll input through the same source interaction path used by the human editor. Use event:{type:'pointer',phase:'down'|'move'|'up',x,y} with world coordinates, optional pressure/clickCount and shift/ctrl/alt modifiers; event:{type:'key',key,phase?,ctrl?,shift?,alt?}; or event:{type:'scroll',deltaX?,deltaY?,zoom?} with viewport-pixel deltas. Keep one CLI rpc or MCP connection open for the entire gesture or text edit: other connections cannot continue its pointer/text ownership, and disconnect finalizes its latest valid gesture. Key Ctrl+Z/Y follows human pending-gesture gates; the semantic undo/redo commands finalize pending work before traversing shared history. Select a tool first with set_tool. Saved content changes only through the existing interaction/history rules.",
+  canvas_input: "Send native canvas pointer, key or scroll input through the same source interaction path used by the human editor. Use event:{type:'pointer',phase:'down'|'move'|'up',x,y} with world coordinates, optional pressure/clickCount and shift/ctrl/alt modifiers; event:{type:'key',key,phase?,ctrl?,shift?,alt?}; or event:{type:'scroll',deltaX?,deltaY?,zoom?} with viewport-pixel deltas. An owned free draw stroke also accepts event:{type:'pointer_moves',moves:[{x,y,pressure?,timeStamp?,shift?,ctrl?,alt?}]} with 1 to 64 ordered moves, retaining all samples with one presentation publication. Keep one CLI rpc or MCP connection open for the entire gesture or text edit: other connections cannot continue its pointer/text ownership, and disconnect finalizes its latest valid gesture. Key Ctrl+Z/Y follows human pending-gesture gates; the semantic undo/redo commands finalize pending work before traversing shared history. Select a tool first with set_tool. Saved content changes only through the existing interaction/history rules.",
   asset_search: "Find existing public logos or images using query and explicit context. Logo searches use curated indexes by default; research:true uses the installed authenticated Codex CLI, including for photographs. Returns candidates and warnings without placing anything. Inspect preview and entity evidence before importing. Supply jobId to allow cancellation from another request to this engine. Only the supplied query/context are sent for research, never the drawing.",
   asset_import: "Save a reusable asset and place it in this drawing as one undoable edit. Provide exactly one local path or remote assetUrl. Local files need title. Remote results require title, entity, sourcePageUrl and rationale; retain sourceKind, license, licenseUrl and svgColor when supplied. Forward kind and query from the search request: kind:'logo' trims transparent raster margins, while the default is 'image'. Search context remains request-only. Returns asset metadata and placed element ids.",
   asset_list: "List the local reusable asset catalog shared across drawings, including stable ids, decoded PNG previews, provenance and catalogRevision. Reading this catalog does not change drawing content or undo history. Use asset_place to insert a saved id.",

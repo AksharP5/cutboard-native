@@ -350,17 +350,46 @@ pub struct Command {
 #[derive(Clone, Copy, PartialEq)]
 enum Coalescing {
     Pointer,
+    Samples,
     Viewport,
     CursorHint,
 }
 
-// Only adjacent updates of the same opted-in kind can replace each other.
+// Adjacent geometry updates replace one another; free draw samples stay ordered.
 // Geometry modifiers and every other queued command remain barriers.
 fn next_command(
     commands: &mpsc::Receiver<Command>,
     pending: &mut Option<Command>,
 ) -> Option<Command> {
     let mut command = pending.take().or_else(|| commands.recv().ok())?;
+    if command.coalescing == Some(Coalescing::Samples) {
+        let mut moves = vec![command.params.take()];
+        while moves.len() < 64 {
+            let Ok(next) = commands.try_recv() else { break };
+            if next.coalescing == Some(Coalescing::Samples)
+                && next.context.is_none()
+                && command.context.is_none()
+                && ["shift", "alt", "ctrl"]
+                    .iter()
+                    .all(|key| moves[0][key] == next.params[key])
+            {
+                moves.push(next.params);
+            } else {
+                *pending = Some(next);
+                break;
+            }
+        }
+        if moves.len() == 1 {
+            command.params = moves.pop().unwrap();
+        } else {
+            for sample in &mut moves {
+                sample.as_object_mut().unwrap().remove("phase");
+            }
+            command.method = "ui.pointer_moves".into();
+            command.params = json!({"moves": moves});
+        }
+        return Some(command);
+    }
     while let Some(kind) = command.coalescing {
         let Ok(next) = commands.try_recv() else {
             break;
@@ -760,6 +789,16 @@ impl Client {
         self.send_command(Command {
             method: "ui.pointer".into(),
             coalescing: (params["phase"] == "move").then_some(Coalescing::Pointer),
+            params,
+            context: None,
+        });
+    }
+
+    /// Keep every free draw sample, sharing a publication for adjacent queued moves.
+    pub fn send_sampled_pointer_move(&self, params: Value) {
+        self.send_command(Command {
+            method: "ui.pointer".into(),
+            coalescing: (params["phase"] == "move").then_some(Coalescing::Samples),
             params,
             context: None,
         });
@@ -1293,6 +1332,80 @@ mod tests {
         );
         relay.join().unwrap();
         assert!(engine.calls.try_recv().is_err());
+    }
+
+    #[test]
+    fn sampled_moves_keep_every_value_and_stop_at_size_modifiers_and_commands() {
+        let (sender, receiver) = mpsc::channel();
+        let movement = |x, shift| Command {
+            method: "ui.pointer".into(),
+            params: json!({"phase":"move","x":x,"y":20,"pressure":x as f64/100.,"timeStamp":x,"shift":shift}),
+            context: None,
+            coalescing: Some(Coalescing::Samples),
+        };
+        for x in 1..=70 {
+            sender.send(movement(x, false)).unwrap();
+        }
+        sender.send(movement(71, true)).unwrap();
+        sender.send(movement(72, true)).unwrap();
+        sender
+            .send(Command {
+                method: "save".into(),
+                params: json!({}),
+                context: Some(11),
+                coalescing: None,
+            })
+            .unwrap();
+        sender.send(movement(73, true)).unwrap();
+        sender
+            .send(Command {
+                method: "ui.pointer".into(),
+                params: json!({"phase":"up","x":73,"y":20}),
+                context: None,
+                coalescing: None,
+            })
+            .unwrap();
+        drop(sender);
+        let mut pending = None;
+        let mut commands = Vec::new();
+        while let Some(command) = next_command(&receiver, &mut pending) {
+            commands.push(command);
+        }
+        assert_eq!(
+            commands
+                .iter()
+                .map(|c| c.method.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "ui.pointer_moves",
+                "ui.pointer_moves",
+                "ui.pointer_moves",
+                "save",
+                "ui.pointer",
+                "ui.pointer"
+            ]
+        );
+        assert_eq!(
+            commands[..3]
+                .iter()
+                .map(|c| c.params["moves"].as_array().unwrap().len())
+                .collect::<Vec<_>>(),
+            [64, 6, 2]
+        );
+        let samples: Vec<_> = commands[..3]
+            .iter()
+            .flat_map(|c| c.params["moves"].as_array().unwrap())
+            .collect();
+        for (index, sample) in samples.into_iter().enumerate() {
+            let x = index + 1;
+            assert_eq!(
+                *sample,
+                json!({"x":x,"y":20,"pressure":x as f64/100.,"timeStamp":x,"shift":x>70})
+            );
+        }
+        assert_eq!(commands[3].context, Some(11));
+        assert_eq!(commands[4].params["x"], 73);
+        assert_eq!(commands[5].params["phase"], "up");
     }
 
     #[test]

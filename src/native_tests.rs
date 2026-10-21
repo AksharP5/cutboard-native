@@ -2817,18 +2817,23 @@ fn native_rapid_draw_tool_change_retains_every_freehand_vertex() {
         MouseButton::Left,
         Modifiers::none(),
     );
-    for index in 1..=40 {
+    let samples = 1419;
+    let queued_at = Instant::now();
+    for index in 1..=samples {
         cx.simulate_mouse_move(
             point(
-                px(600. + index as f32 * 3.),
-                px(if index % 2 == 0 { 370. } else { 330. }),
+                px(600. + index as f32 * 0.25),
+                px(350. + (index as f32 / 12.).sin() * 50.),
             ),
             MouseButton::Left,
             Modifiers::none(),
         );
     }
     cx.simulate_mouse_up(
-        point(px(720.), px(370.)),
+        point(
+            px(600. + samples as f32 * 0.25),
+            px(350. + (samples as f32 / 12.).sin() * 50.),
+        ),
         MouseButton::Left,
         Modifiers::none(),
     );
@@ -2837,13 +2842,17 @@ fn native_rapid_draw_tool_change_retains_every_freehand_vertex() {
             element["type"] == "freedraw"
                 && element["points"]
                     .as_array()
-                    .is_some_and(|points| points.len() >= 41)
+                    .is_some_and(|points| points.len() == samples + 2)
         })
     });
     let scene = service.call("get_scene", json!({}));
     let stroke = &scene["elements"][0];
     assert_eq!(stroke["type"], "freedraw");
-    assert!(stroke["points"].as_array().unwrap().len() >= 41);
+    assert_eq!(stroke["points"].as_array().unwrap().len(), samples + 2);
+    eprintln!(
+        "FREE_DRAW_QUEUE samples={samples} elapsed_ms={:.2}",
+        queued_at.elapsed().as_secs_f64() * 1000.
+    );
     assert_eq!(
         stroke["points"].as_array().unwrap().len(),
         stroke["pressures"].as_array().unwrap().len()

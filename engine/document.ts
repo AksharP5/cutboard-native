@@ -1224,6 +1224,19 @@ export class DocumentStore {
   }
   async execute(methodName: string, input: unknown = {}, context?: { clientId: string }, activation?: ToolActivation): Promise<unknown> {
     this.expireOpacityPreview();
+    if (methodName === "ui.pointer_moves") {
+      const { moves, expectedRevision } = parseParams("ui.pointer_moves", input);
+      if (expectedRevision !== undefined && expectedRevision !== this.revision) throw new EngineError("REVISION_CONFLICT", `Expected revision ${expectedRevision}, current revision is ${this.revision}`);
+      const gesture = this.gesture;
+      if (gesture?.kind !== "create" || gesture.owner !== (context?.clientId ?? "local")
+        || !gesture.draftId || this.require(gesture.draftId).type !== "freedraw") {
+        throw new EngineError("BUSY", "Pointer samples require this connection's active free draw stroke.");
+      }
+      let result: unknown;
+      // Retain every source sample, while the server publishes only the completed chunk.
+      for (const move of moves) result = await this.execute("ui.pointer", { ...move, phase: "move" }, context);
+      return result;
+    }
     if (methodName === "preview_opacity") return this.previewOpacity(parseParams("preview_opacity", input), context?.clientId ?? "local");
     if (methodName === "canvas_input") {
       const { event, expectedRevision } = parseParams("canvas_input", input);
