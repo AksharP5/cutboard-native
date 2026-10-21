@@ -427,10 +427,12 @@ impl Editor {
                                 .into();
                                 let entering_view_mode=state.snapshot.ui["viewMode"]==true && !editor.interface("viewMode");
                                 editor.font_picker_snapshot(&state.snapshot, state.elements_changed);
+                                editor.opacity_slider_snapshot(&state.snapshot, cx);
                                 editor.snapshot = Some(state.snapshot);
                                 if entering_view_mode {editor.close_mutating_controls();}
                             }
                             ipc::Event::Error(error) => {
+                                editor.cancel_opacity_slider();
                                 editor.dismiss_font_picker();
                                 editor.cursor_hint = cursor_hint::State::default();
                                 editor.browser_fullscreen_request = None;
@@ -448,7 +450,8 @@ impl Editor {
                                 editor.error = Some(error);
                                 editor.text_recovery_error("connection", None, cx);
                             }
-                            ipc::Event::CommandError {method,context,error}=> {
+                            ipc::Event::CommandError {method,context,code,error}=> {
+                                let opacity_handled = editor.opacity_slider_error(&method, context, code.as_deref());
                                 if matches!(method.as_str(), "project_list" | "project_create" | "page_create") { editor.project_error(context); }
                                 if method=="ui.embed_fullscreen" { editor.browser_fullscreen_request=None; }
                                 if ["save","discard_changes","get_state"].contains(&method.as_str()) {editor.after_save=None;editor.pending_check=None;editor.resume_after_save=false;}
@@ -464,7 +467,7 @@ impl Editor {
                                 if method=="get_color_palette" && context==Some(editor.color_request) {editor.pending_color=None;}
                                 if method=="get_locales" {editor.locale_requested=None;}
                                 if method=="ui.animate" {editor.laser_frame_pending=false;}
-                                editor.error=Some(format!("{method}: {error}"));
+                                if !opacity_handled { editor.error=Some(format!("{method}: {error}")); }
                                 editor.text_recovery_error(&method,context,cx);
                             }
                             ipc::Event::Result {
@@ -472,6 +475,7 @@ impl Editor {
                                 value,
                                 context,
                             } => {
+                                editor.opacity_slider_result(&method, &value, context, cx);
                                 if value["browserFullscreen"].is_object() { editor.browser_fullscreen_result(&value, context); }
                                 if value["browserPointer"].is_object() {
                                     editor.send_browser("pointer", value["browserPointer"].clone());
@@ -723,7 +727,7 @@ impl Editor {
             status: "Connecting to document".into(),
             launch_ready: None,
             projects: Default::default(),
-            opacity_slider: opacity_slider::State::new(cx),
+            opacity_slider: opacity_slider::State::new(window, cx),
             pointer: (0., 0.),
             canvas_pointer: None,
             hint_pointer: None,
@@ -2917,9 +2921,14 @@ impl Render for Editor {
             .capture_any_mouse_down(cx.listener(|editor, event: &MouseDownEvent, window, cx| {
                 editor.font_picker_outside(event.position, window, cx);
                 if editor.cursor_hint.dismiss() {
-                    editor
-                        .client
-                        .send("ui.cursor_hint", json!({"phase":"down"}));
+                    // The guarded opacity preview dismisses the source hint atomically.
+                    if event.button != MouseButton::Left
+                        || !editor.opacity_slider_hit(event.position)
+                    {
+                        editor
+                            .client
+                            .send("ui.cursor_hint", json!({"phase":"down"}));
+                    }
                     cx.notify();
                 }
             }))
@@ -3619,7 +3628,13 @@ impl Render for Editor {
                 .and_then(|s| s.ui["editingTextColor"].as_str())
                 .and_then(|c| gpui::Rgba::try_from(c).ok())
                 .unwrap_or_else(|| rgb(p.ink));
-            let opacity = element.and_then(|e| e["opacity"].as_f64()).unwrap_or(100.) as f32 / 100.;
+            let opacity = self
+                .snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.ui["editingTextStyle"]["opacity"].as_f64())
+                .or_else(|| element.and_then(|element| element["opacity"].as_f64()))
+                .unwrap_or(100.) as f32
+                / 100.;
             let overlay_bounds = canvas_text.map(|g| g.hit_bounds());
             root = root.child(
                 div()

@@ -90,7 +90,7 @@ test("owned text preview uses source metrics without changing its draft, caret, 
   await drawing.execute("preview_font", { fontFamily: 6 }, owner);
   const preview = await snapshot(drawing), lineHeight = getLineHeight(6);
   const measured = measureText(text.originalText, getFontString({ fontSize: text.fontSize, fontFamily: 6 }), lineHeight);
-  expect(preview.ui.editingTextStyle).toEqual({ fontFamily: 6, fontSize: text.fontSize, lineHeight });
+    expect(preview.ui.editingTextStyle).toEqual({ fontFamily: 6, fontSize: text.fontSize, lineHeight, opacity: text.opacity });
   expect(preview.ui.editingTextGeometry?.width).toBeCloseTo(measured.width, 5);
   expect([drawing.ui.textSessionId, drawing.ui.textCaret, drawing.ui.textSelection]).toEqual([sessionId, caret, selection]);
   expect(drawing.document).toEqual(canonical); expect(preview.canUndo).toBe(before.canUndo);

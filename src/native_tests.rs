@@ -2586,10 +2586,12 @@ fn dropping_native_client_commits_its_text_lease_and_prevents_service_restart() 
             Ok(ipc::Event::CommandError {
                 method,
                 context,
+                code,
                 error,
             }) => {
                 assert_eq!(method, "sample_color");
                 assert_eq!(context, Some(3));
+                assert_eq!(code.as_deref(), Some("INVALID_PARAMS"));
                 assert!(!error.is_empty());
                 break;
             }

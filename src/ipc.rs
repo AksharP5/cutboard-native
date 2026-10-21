@@ -324,6 +324,7 @@ pub enum Event {
     CommandError {
         method: String,
         context: Option<u64>,
+        code: Option<String>,
         error: String,
     },
     Result {
@@ -578,6 +579,9 @@ impl Client {
                     Err(error) => Event::CommandError {
                         method: command.method,
                         context: command.context,
+                        code: error
+                            .downcast_ref::<RequestRejected>()
+                            .and_then(|error| error.code.clone()),
                         error: format!("{error:#}"),
                     },
                 };
@@ -838,6 +842,9 @@ impl Client {
                     Err(error) => Event::CommandError {
                         method,
                         context,
+                        code: error
+                            .downcast_ref::<RequestRejected>()
+                            .and_then(|error| error.code.clone()),
                         error: format!("{error:#}"),
                     },
                 };
@@ -867,11 +874,14 @@ fn connect(socket: &Path) -> Result<UnixStream> {
 }
 
 #[derive(Debug)]
-struct RequestRejected(String);
+struct RequestRejected {
+    message: String,
+    code: Option<String>,
+}
 
 impl std::fmt::Display for RequestRejected {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(formatter)
+        self.message.fmt(formatter)
     }
 }
 
@@ -890,13 +900,14 @@ fn request_stream(
     let mut response: Value =
         serde_json::from_str(&response).context("Engine returned invalid JSON")?;
     if let Some(error) = response.get("error") {
-        return Err(RequestRejected(
-            error
+        return Err(RequestRejected {
+            message: error
                 .get("message")
                 .and_then(Value::as_str)
                 .unwrap_or("Engine request failed")
                 .to_owned(),
-        )
+            code: error.get("code").and_then(Value::as_str).map(str::to_owned),
+        }
         .into());
     }
     response

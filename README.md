@@ -54,6 +54,8 @@ Drag a selected arrow's label to move it along a straight, curved or elbow path.
 
 The font inspector shows three quick picks. Open **More fonts** to search the source font catalog. From the canvas, Shift+F opens it when using Text or selecting text. Hover or use the arrow keys to preview; Enter applies and Escape closes. Drag a font onto a quick pick to replace it, or drag picks to reorder them. The strip's context menu resets its choices. These preferences are shared across local drawings and stay outside drawing history.
 
+The opacity slider previews the drawing while you drag or hold a range key, including text being edited. Release commits one Undo step. Escape, loss of focus, or an intervening agent edit cancels the preview without restoring stale drawing content.
+
 ## Agent control
 
 Every command accepts JSON and uses the same document as the native app. Use `--file` or `--socket` consistently to choose the document.
@@ -78,6 +80,8 @@ Spreadsheet paste opens chart choices. Use `chart_preview` and `chart_insert` wi
 Image insertion follows upstream MIME correction, SVG normalization, raster resizing to a 1440-pixel longest edge, and the 4 MiB limit after resizing. `add_images '{"paths":["first.png","second.jpg"],"x":400,"y":300}'` lays out local images together in one undo step. Read `warnings` for failed files; valid images retain their order. Native multi-file drop, file paste, and image selection use the same command.
 
 `preview_font` with `fontFamily` previews the current selection or owned text edit without changing saved content. Send `fontFamily:null` to discard, or commit with `run_action` and `changeFontFamily`. Keep the CLI RPC or MCP connection open while previewing.
+
+`preview_opacity` takes a unique `previewId`, numeric `opacity` from 0 to 100, the current `expectedRevision`, and optional `expectedSelection`. Await each reply and use its returned revision for the next request. The preview appears in `get_state` layers and `ui.opacityPreview`; saved content, `get_scene`, defaults, dirty state and Undo stay unchanged. Send the same `previewId` with `opacity:null` to cancel, or commit once with guarded `run_action` and `changeOpacity`. Keep one RPC or MCP connection open throughout. Another edit invalidates the preview and makes a stale commit fail; disconnecting also clears it.
 
 `get_font_picker` returns scene-used fonts first, available fonts, and the three quick picks; optional `query` filters names. Internal and fallback fonts stay hidden, and deprecated fonts appear when used in the drawing. `set_font_top_picks '{"fontFamilies":[7,6,8]}'` sets the shared strip order; `[]` resets it. This changes no drawing content, current font, active preview, text lease or Undo step. Both commands are available through CLI and MCP.
 

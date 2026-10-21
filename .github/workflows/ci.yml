@@ -69,6 +69,13 @@ jobs:
       - run: cargo fmt --check
       - run: cargo test --locked
       - run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Verify live opacity and inspector pixels
+        run: |
+          cargo test --locked shape_actions_tests:: -- --list | sed -n -E '/^shape_actions_tests::/s/: test$//p' > "$RUNNER_TEMP/cutboard-inspector-tests.txt"
+          test -s "$RUNNER_TEMP/cutboard-inspector-tests.txt"
+          while IFS= read -r test_name; do
+            CUTBOARD_CAPTURE_DIR="$RUNNER_TEMP/cutboard-shape-actions" timeout --kill-after=10s 120s xvfb-run -a cargo test --locked "$test_name" -- --exact --nocapture
+          done < "$RUNNER_TEMP/cutboard-inspector-tests.txt"
       - name: Verify source drawing feedback pixels
         run: |
           cargo test --locked -- --ignored --list | sed -n -E '/^(drawing_feedback_tests|elbow_tests|arrow_label_tests|font_picker_tests|canvas_projection_tests|arrow_projection_tests)::/s/: test$//p' > "$RUNNER_TEMP/cutboard-drawing-tests.txt"

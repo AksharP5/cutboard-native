@@ -15,6 +15,7 @@ import { layoutFrameLabel } from "./frame-labels";
 import { renderTextFeedback } from "./text-feedback";
 import { renderLinearFeedback } from "./linear-feedback";
 import { createFontPreview } from "./font-preview";
+import { createOpacityPreview } from "./opacity-preview";
 import { defaultFontTopPicks, fontPicker, fontTopPicksState, restoreFontTopPicks } from "./font-picker";
 import { DocumentHistory, SemanticDocumentHash } from "./history";
 import { layoutClipboardText, prepareClipboardPaste, type PreparedClipboardPaste } from "./clipboard";
@@ -142,6 +143,7 @@ export class DocumentStore {
   });
   private hoverPointer: Pick<PointerEvent, "clientX" | "clientY" | "pointerType"> | null = null;
   private fontPreview: (Awaited<ReturnType<typeof createFontPreview>> & { owner: string }) | null = null;
+  private opacityPreview: { owner: string; previewId: string; opacity: number; revision: number; elements: ExcalidrawElement[] } | null = null;
   private clipboard: ExcalidrawElement[] = [];
   private readonly imageSizes = new Map<string, { width: number; height: number }>();
   private readonly libraryPreviews = new Map<string, { signature: string; preview: { svg: string; width: number; height: number } }>();
@@ -284,7 +286,9 @@ export class DocumentStore {
     if (this.embedPress?.owner === clientId) this.embedPress = null;
     const previewCleared = this.fontPreview?.owner === clientId && this.clearFontPreview();
     if (previewCleared) this.revision++;
-    changed ||= !!previewCleared || browserReleased;
+    const opacityCleared = this.opacityPreview?.owner === clientId && this.clearOpacityPreview();
+    if (opacityCleared) this.revision++;
+    changed ||= !!previewCleared || !!opacityCleared || browserReleased;
     if (this.flowchartSession?.owner === clientId) { this.clearFlowchart(); this.revision++; changed = true; }
     if (this.gesture?.owner === clientId) {
       if (this.gesture.kind === "erase") this.commitErasure();
@@ -292,6 +296,7 @@ export class DocumentStore {
       this.revision++; changed = true;
     }
     if (this.textSession?.owner === clientId) { this.commitText(); this.revision++; changed = true; }
+    if (this.expireOpacityPreview()) changed = true;
     if (changed) { this.refreshDirty(); await this.persistRecovery(); }
     if (failure) throw failure;
     return changed;
@@ -458,6 +463,7 @@ export class DocumentStore {
     if (this.disposed) return;
     this.disposed = true; this.cursorHintListener = null;
     this.cursorHints?.dispose(); this.ui.cursorHint = null;
+    this.clearOpacityPreview();
   }
   private scene() { return new Scene(this.document.elements, { skipValidation: true }); }
   private appState(): AppState {
@@ -1184,8 +1190,9 @@ export class DocumentStore {
       this.revision++;
       if (this.rendered?.revision === this.revision - 1) this.rendered.revision = this.revision;
     }
+    this.expireOpacityPreview();
     if (sinceRevision === this.revision) return { revision: this.revision, unchanged: true };
-    const elements = this.fontPreview?.elements ?? this.document.elements;
+    const elements = this.opacityPreview?.elements ?? this.fontPreview?.elements ?? this.document.elements;
     const editingText = this.textSession ? elements.find(el => el.id === this.textSession!.elementId) : undefined;
     const state = { ...this.appState(), ...(editingText?.type === "text" ? { editingTextElement: editingText } : {}) };
     const scene = new Scene(elements, { skipValidation: true });
@@ -1205,17 +1212,19 @@ export class DocumentStore {
     const elementsMap = selected.length ? new Map(elements.map(element => [element.id, element])) : new Map();
     const selectionOutlines = selected.map(element => ({ id: element.id, coords: getElementAbsoluteCoords(element, elementsMap, true), angle: element.angle, padding: element.type === "image" || element.id === this.document.appState.croppingElementId ? 0 : DEFAULT_TRANSFORM_HANDLE_SPACING * 2 }));
     const editingTextGeometry = editingText?.type === "text" ? this.textGeometry(editingText, elements) : null;
-    const editingTextStyle = editingText?.type === "text" ? { fontFamily: editingText.fontFamily, fontSize: editingText.fontSize, lineHeight: editingText.lineHeight } : null;
+    const editingTextStyle = editingText?.type === "text" ? { fontFamily: editingText.fontFamily, fontSize: editingText.fontSize, lineHeight: editingText.lineHeight, opacity: editingText.opacity } : null;
     const editingLayer = editingText ? await renderEditingLayer(elements, state, this.document.files, editingText.id) : null;
     const editingTextLayer = editingText && editingTextGeometry?.angle ? await renderEditingTextLayer(elements, state, this.document.files, editingText.id) : null;
     const textFeedbackLayer = renderTextFeedback(elements, state, this.editorInterface(), this.lastPointer);
     const linearFeedbackLayer = renderLinearFeedback(elements, state, this.editorInterface(), this.lastPointer, this.ui.scale);
-    const ui = clone(this.ui);
+    const ui = { ...clone(this.ui), opacityPreview: this.opacityPreviewState() };
     Object.assign(ui.style, { strokeVariability: state.currentItemStrokeVariability, startArrowhead: state.currentItemStartArrowhead,
       endArrowhead: state.currentItemEndArrowhead, roundness: state.currentItemRoundness });
     return { enginePid: process.pid, revision: this.revision, document: cloneDocument ? clone(this.document) : this.document, ui: { ...ui, shapeActions, generationJobs: this.generations.list("local").map(({ owned: _owned, ...job }) => job), gridLines: this.ui.gridSize ? gridDisplayList({ width: this.ui.width, height: this.ui.height, zoom: this.ui.zoom, scrollX: this.ui.scrollX, scrollY: this.ui.scrollY, theme: this.ui.theme, gridSize: this.ui.gridSize, gridStep: state.gridStep, scale: this.ui.scale }) : [], embeds, fontPreview: this.fontPreview ? { fontFamily: this.fontPreview.fontFamily, skipped: this.fontPreview.skipped } : null, selectionOutlines, editingGroupId: state.editingGroupId, selectedGroupIds: state.selectedGroupIds, editingTextGeometry, editingTextStyle, editingLayer, editingTextLayer, textFeedbackLayer, linearFeedbackLayer, hints: nativeHints(state, scene, this.modifiers, this.selectionTool(), this.gesture?.handle), editingTextColor: editingText ? tinycolor(applyDarkModeFilter(editingText.strokeColor, this.ui.theme === "dark")).toHex8String() : undefined, selectionBounds: selected.length ? getCommonBounds(selected) : null, selectionAngle: selected.length === 1 ? selected[0]!.angle : 0, croppingElementId: this.document.appState.croppingElementId ?? null, handles: this.selectionHandles(elements, state), linearPoints: this.linearPoints(elements, state), linearMidpoints: this.linearMidpoints(elements, state), background: documentBackground({ ...this.document.appState, theme: this.ui.theme }) }, layers: this.rendered.layers, filePath: this.filePath, dirty: this.dirty, persistenceError: this.preferencesError ?? this.persistenceError, recovery: this.recovery, canUndo: this.history.canUndo, canRedo: this.history.canRedo };
   }
   async execute(methodName: string, input: unknown = {}, context?: { clientId: string }, activation?: ToolActivation): Promise<unknown> {
+    this.expireOpacityPreview();
+    if (methodName === "preview_opacity") return this.previewOpacity(parseParams("preview_opacity", input), context?.clientId ?? "local");
     if (methodName === "canvas_input") {
       const { event, expectedRevision } = parseParams("canvas_input", input);
       const { type, ...params } = event;
@@ -1254,6 +1263,7 @@ export class DocumentStore {
     }
     if (before) await this.persistPreferences(before);
     this.flushCursorHint();
+    this.expireOpacityPreview();
     if (!result || typeof result !== "object") return result;
     if (!before && (!("revision" in result) || result.revision === this.revision)) return result;
     return { ...result, ...("revision" in result ? { revision: this.revision } : {}), ...(this.preferencesError ? { persistenceError: this.preferencesError } : {}) };
@@ -1265,6 +1275,44 @@ export class DocumentStore {
     if (!this.fontPreview) return false;
     this.fontPreview = null; this.rendered = null;
     return true;
+  }
+  private opacityPreviewState() {
+    if (!this.opacityPreview) return null;
+    const { previewId, opacity, revision } = this.opacityPreview;
+    return { previewId, opacity, revision };
+  }
+  private clearOpacityPreview() {
+    if (!this.opacityPreview) return false;
+    this.opacityPreview = null; this.rendered = null;
+    return true;
+  }
+  private expireOpacityPreview() {
+    if (!this.opacityPreview || this.opacityPreview.revision === this.revision) return false;
+    this.clearOpacityPreview(); this.revision++;
+    return true;
+  }
+  private async previewOpacity(params: Params<"preview_opacity">, owner: string) {
+    const { previewId, opacity } = params;
+    if (opacity === null) {
+      if (this.opacityPreview?.owner === owner && this.opacityPreview.previewId === previewId && this.clearOpacityPreview()) this.revision++;
+    } else {
+      if (params.expectedRevision !== this.revision) throw new EngineError("REVISION_CONFLICT", `Expected revision ${params.expectedRevision}, current revision is ${this.revision}`);
+      if (params.expectedSelection) {
+        const expected = [...new Set(params.expectedSelection)].sort(), selected = [...new Set(this.ui.selectedIds)].sort();
+        if (expected.length !== selected.length || expected.some((id, index) => id !== selected[index])) throw new EngineError("SELECTION_CONFLICT", "The selection changed before the opacity preview.");
+      }
+      if (this.ui.viewMode || this.hasPendingGesture || this.drawShape?.pending || this.textToolGesture || this.browserCapture) throw new EngineError("BUSY", "Finish the current interaction and leave view mode before previewing opacity.");
+      if (this.textSession && this.textSession.owner !== owner) throw new EngineError("BUSY", "This text edit belongs to another connected client.");
+      if (this.fontPreview || this.opacityPreview && (this.opacityPreview.owner !== owner || this.opacityPreview.previewId !== previewId)) throw new EngineError("BUSY", "Finish the existing property preview before previewing opacity.");
+      if (this.opacityPreview?.opacity !== opacity) {
+        const elements = await createOpacityPreview(this.document.elements, this.appState(), this.document.files, opacity);
+        this.cursorHints?.pointerDown();
+        this.flushCursorHint();
+        this.opacityPreview = { owner, previewId, opacity, elements, revision: ++this.revision };
+        this.rendered = null;
+      }
+    }
+    return { previewId, opacityPreview: this.opacityPreviewState(), revision: this.revision };
   }
   private refreshTextHover() {
     // A pending source text press owns its affordance even after it reverts the tool.
@@ -1374,6 +1422,7 @@ export class DocumentStore {
           if (this.clearFontPreview()) this.revision++;
           return { fontPreview: null, revision: this.revision };
         }
+        if (this.opacityPreview) throw new EngineError("BUSY", "Finish the opacity preview before previewing a font.");
         if (this.ui.viewMode || this.gesture) throw new EngineError("BUSY", "Finish the current interaction and leave view mode before previewing a font.");
         if (this.fontPreview?.fontFamily === fontFamily) return { fontPreview: { fontFamily, skipped: this.fontPreview.skipped }, revision: this.revision };
         const preview = await createFontPreview(this.document.elements, this.appState(), this.document.files, fontFamily);
@@ -1449,7 +1498,7 @@ export class DocumentStore {
           throw error;
         }
       }
-      case "get_embeds": return { embeds: await this.embedPlans(), activeEmbedId: this.ui.activeEmbedId, pendingEmbedActivation: clone(this.ui.pendingEmbedActivation), revision: this.revision };
+      case "get_embeds": return { embeds: await this.embedPlans(this.opacityPreview?.elements ?? this.document.elements), activeEmbedId: this.ui.activeEmbedId, pendingEmbedActivation: clone(this.ui.pendingEmbedActivation), revision: this.revision };
       case "ui.embed_fullscreen": {
         const { id } = parseParams("ui.embed_fullscreen", input);
         if (this.gesture || this.textSession || this.flowchartSession) throw new EngineError("BUSY", "Finish the current canvas edit before activating embedded content.");
