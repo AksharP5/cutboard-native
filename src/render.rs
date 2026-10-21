@@ -857,6 +857,7 @@ mod tests {
         let cases = [
             ("tests/fixtures/canvas-projection.ts", 65),
             ("tests/fixtures/arrow-projection.ts", 114),
+            ("tests/fixtures/bound-shape-projection.ts", 56),
         ]
         .into_iter()
         .flat_map(|(fixture, expected)| {

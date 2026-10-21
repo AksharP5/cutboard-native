@@ -109,10 +109,11 @@ export async function renderLayers(
     const groupContext = element.frameId ? element.groupIds.map((group) => groupMembers.get(group)) : undefined;
     const targetFrame = state.frameRendering.enabled && state.frameRendering.clip ? getTargetFrame(element, map, state) : null;
     const clippedFrame = targetFrame && shouldApplyFrameClip(element, targetFrame, state, map) ? targetFrame : null;
+    const shapeContainer = element.type === "rectangle" || element.type === "diamond" || element.type === "ellipse";
     const editingArrowBody = options.cache === "editing-container" && text?.opacity === 0;
     const splitArrow = element.type === "arrow" && element.strokeWidth <= 4 && isRightAngleRads(element.angle)
       && (!options.cache || editingArrowBody);
-    if (text && !clippedFrame && (!options.cache && element.type === "rectangle" || splitArrow)) {
+    if (text && !clippedFrame && (!options.cache && shapeContainer || splitArrow)) {
       const renderableMap = toBrandedType<RenderableElementsMap>(map);
       const renderConfig: StaticCanvasRenderConfig = {
         canvasBackgroundColor: state.viewBackgroundColor, scale: 1, renderEnvironment: environment,
@@ -127,7 +128,7 @@ export async function renderLayers(
       const snaps = !state.shouldCacheIgnoreZoom;
       // Mirror the pinned source padding policy; start-only arrowheads use 20.
       const containerPadding = element.type === "arrow" && element.endArrowhead ? 40 : 20;
-      const version = Bun.hash(JSON.stringify([splitArrow ? "bound-arrow-fixed-hole" : "bound-rectangle", element, text, frame, labelFrame, theme,
+      const version = Bun.hash(JSON.stringify([splitArrow ? "bound-arrow-fixed-hole" : "bound-shape", element, text, frame, labelFrame, theme,
         state.frameRendering, state.viewBackgroundColor, groupContext, bodyState, labelState, selectionDimming, snaps])).toString(16);
       // The source paints a bound label immediately after its body, using the
       // complete binding graph. Independent vectors retain their own bitmap anchors.
@@ -188,8 +189,8 @@ export async function renderLayers(
     const scale = 1 / renderZoom;
     // Source bitmap origins snap independently. Combined labels and fixed frame
     // clips need separate paint passes before their vectors can share this path.
-    const editingRectangleBody = options.cache === "editing-container" && element.type === "rectangle" && text?.opacity === 0 && !clippedFrame;
-    const snaps = (!options.cache || editingRectangleBody) && (!text || editingRectangleBody) && !clippedFrame && !(isTextElement(element) && element.containerId !== null)
+    const editingShapeBody = options.cache === "editing-container" && shapeContainer && text?.opacity === 0 && !clippedFrame;
+    const snaps = (!options.cache || editingShapeBody) && (!text || editingShapeBody) && !clippedFrame && !(isTextElement(element) && element.containerId !== null)
       && !state.shouldCacheIgnoreZoom && pixelSnapTypes.has(element.type) && isRightAngleRads(element.angle);
     const erasing = elementsPendingErasure.has(element.id) || !!frame && elementsPendingErasure.has(frame.id) || !!text && elementsPendingErasure.has(text.id);
     const version = Bun.hash(JSON.stringify([element, text, frame, theme, state.frameRendering,

@@ -157,65 +157,24 @@ fn native_free_text_gpu_uses_source_origin_and_keeps_pinch_unsnapped() {
 #[test]
 #[ignore = "requires a working GPU or software GPU backend"]
 fn native_bound_text_gpu_uses_separate_source_origins_and_keeps_editing_body_still() {
-    let output = std::process::Command::new("bun")
-        .arg("tests/fixtures/canvas-projection.ts")
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let cases = serde_json::from_slice::<Vec<SourceCase>>(&output.stdout).unwrap();
-    let body = cases
-        .iter()
-        .find(|case| case.name == "bound-text-gpu-half-tie-body")
-        .unwrap();
-    let label = cases
-        .iter()
-        .find(|case| case.name == "bound-text-gpu-half-tie-label")
-        .unwrap();
-    assert_ne!(
-        body.offset, label.offset,
-        "The fixture must need independent corrections"
-    );
-    let service = Service::start();
-    let fixture = service.directory.join("source-projection.excalidraw");
-    fs::write(
-        &fixture,
-        serde_json::to_vec(&json!({
-            "type":"excalidraw", "version":2, "source":"cutboard-native-test",
-            "elements":body.elements.as_ref().unwrap(), "appState":{}, "files":{}
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    service.call("import_file", json!({"path":fixture}));
-    service.call("select", json!({"ids":[]}));
-    service.call(
-        "set_viewport",
-        json!({"zoom":body.zoom,"scrollX":body.scroll[0],"scrollY":body.scroll[1]}),
-    );
-    service.call("save", json!({}));
-    let scene = service.call("get_scene", json!({}));
-    let before = service.call("get_state", json!({}));
-    let body_id = body.element["id"].as_str().unwrap();
-    let label_id = label.element["id"].as_str().unwrap();
-    for case in [body, label] {
-        let element = scene["elements"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|element| element["id"] == case.element["id"])
+    let mut cases = Vec::new();
+    for fixture in [
+        "tests/fixtures/canvas-projection.ts",
+        "tests/fixtures/bound-shape-projection.ts",
+    ] {
+        let output = std::process::Command::new("bun")
+            .arg(fixture)
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .output()
             .unwrap();
-        for key in ["x", "y", "width", "height", "containerId", "textAlign"] {
-            assert_eq!(
-                element[key], case.element[key],
-                "The loaded source fixture changed {key}"
-            );
-        }
+        assert!(
+            output.status.success(),
+            "{fixture}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        cases.extend(serde_json::from_slice::<Vec<SourceCase>>(&output.stdout).unwrap());
     }
+    let service = Service::start();
     let platform = gpui_platform::current_platform(true);
     let mut app = TestAppContext::build_with_renderer(
         TestDispatcher::new(143),
@@ -229,106 +188,164 @@ fn native_bound_text_gpu_uses_separate_source_origins_and_keeps_editing_body_sti
     app.update(text_input::bind_keys);
     let (client, events) = service.client();
     let (editor, cx) = app.add_window_view(|window, cx| service.editor(client, events, window, cx));
-    cx.simulate_scale_factor_change(body.scale);
+    cx.simulate_scale_factor_change(1.5);
     cx.simulate_resize(size(px(1440.), px(900.)));
     let region = [590, 435, 390, 220];
-    for theme in ["light", "dark"] {
-        service.call("set_viewport", json!({"theme":theme}));
-        wait_for(cx, &editor, "independent bound text source layers", |e| {
-            e.snapshot
-                .as_ref()
-                .is_some_and(|snapshot| snapshot.ui["theme"] == theme)
-                && [body_id, label_id].iter().all(|id| {
-                    e.layers
-                        .iter()
-                        .any(|layer| layer.layer.id == *id && layer.layer.pixel_snap.is_some())
-                })
-        });
-        let original_layers = cx.read_entity(&editor, |e, _| e.layers.clone());
-        let snapped = capture(cx, &format!("bound-text-{theme}-snapped"), region);
-        cx.update(|_, cx| {
-            editor.update(cx, |e, cx| {
-                e.pinch = Some(PinchGesture {
-                    zoom: e.zoom,
-                    scroll: e.scroll,
-                    scale: 1.,
-                    anchor: (0., 0.),
-                });
-                cx.notify();
-            })
-        });
-        draw(cx, &editor);
-        let pinch = capture(cx, &format!("bound-text-{theme}-pinch"), region);
+    for (pair, prefix) in [
+        ("bound-text-gpu-half-tie", "bound-text"),
+        ("bound-diamond-gpu", "bound-diamond"),
+        ("bound-ellipse-gpu", "bound-ellipse"),
+    ] {
+        let body = cases
+            .iter()
+            .find(|case| case.name == format!("{pair}-body"))
+            .unwrap();
+        let label = cases
+            .iter()
+            .find(|case| case.name == format!("{pair}-label"))
+            .unwrap();
         assert_ne!(
-            snapped, pinch,
-            "The fixture must expose the native snap phase"
+            body.offset, label.offset,
+            "The fixture must need independent corrections"
         );
-        // Compare native snapping with raw vectors translated by independently
-        // observed source blit offsets. This keeps glyph antialiasing out of the oracle.
-        cx.update(|_, cx| {
-            editor.update(cx, |e, cx| {
-                for layer in &mut e.layers {
-                    if let Some(case) = [body, label]
-                        .into_iter()
-                        .find(|case| case.element["id"] == layer.layer.id)
-                    {
-                        let layer = std::sync::Arc::make_mut(&mut layer.layer);
-                        layer.x += case.offset[0] / case.zoom;
-                        layer.y += case.offset[1] / case.zoom;
-                        layer.pixel_snap = None;
-                    }
-                }
-                cx.notify();
-            })
-        });
-        draw(cx, &editor);
-        let source_placed = capture(cx, &format!("bound-text-{theme}-source-placement"), region);
-        let [left, top, width, height] = region;
-        assert_eq!(
-            image::imageops::crop_imm(&snapped, left, top, width, height).to_image(),
-            image::imageops::crop_imm(&source_placed, left, top, width, height).to_image(),
-            "The native layer projection differs from actual source blit placement"
-        );
-        cx.update(|_, cx| {
-            editor.update(cx, |e, cx| {
-                e.layers = original_layers;
-                e.pinch = None;
-                cx.notify();
-            })
-        });
-        draw(cx, &editor);
-        service.call("select", json!({"ids":[body_id]}));
-        wait_for(cx, &editor, "selected text container", |e| {
-            e.snapshot.as_ref().is_some_and(|snapshot| {
-                snapshot.ui["selectedIds"]
-                    .as_array()
-                    .is_some_and(|ids| ids.iter().any(|id| id == body_id))
-            })
-        });
-        cx.simulate_keystrokes("enter");
-        wait_for(cx, &editor, "native bound text edit", |e| {
-            matches!(&e.dialog, Some(Dialog::Text { id, .. }) if id == label_id)
-                && e.editing_layer
-                    .as_ref()
-                    .is_some_and(|layer| layer.layer.pixel_snap.is_some())
-        });
-        let editing = capture(cx, &format!("bound-text-{theme}-editing"), region);
-        assert_eq!(
-            image::imageops::crop_imm(&snapped, 650, 448, 250, 10).to_image(),
-            image::imageops::crop_imm(&editing, 650, 448, 250, 10).to_image(),
-            "Entering text edit moved the container's top edge"
-        );
-        cx.simulate_keystrokes("escape");
-        wait_for(cx, &editor, "bound text editing finished", |e| {
-            e.dialog.is_none()
-        });
+        assert_eq!(body.scale, 1.5);
+        assert_eq!(label.scale, body.scale);
+        let fixture = service.directory.join("source-projection.excalidraw");
+        fs::write(
+            &fixture,
+            serde_json::to_vec(&json!({
+                "type":"excalidraw", "version":2, "source":"cutboard-native-test",
+                "elements":body.elements.as_ref().unwrap(), "appState":{}, "files":{}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        service.call("import_file", json!({"path":fixture}));
         service.call("select", json!({"ids":[]}));
+        service.call(
+            "set_viewport",
+            json!({"zoom":body.zoom,"scrollX":body.scroll[0],"scrollY":body.scroll[1]}),
+        );
+        service.call("save", json!({}));
+        let scene = service.call("get_scene", json!({}));
+        let before = service.call("get_state", json!({}));
+        let body_id = body.element["id"].as_str().unwrap();
+        let label_id = label.element["id"].as_str().unwrap();
+        for case in [body, label] {
+            let element = scene["elements"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|element| element["id"] == case.element["id"])
+                .unwrap();
+            for key in ["x", "y", "width", "height", "containerId", "textAlign"] {
+                assert_eq!(
+                    element[key], case.element[key],
+                    "The loaded source fixture changed {key}"
+                );
+            }
+        }
+        for theme in ["light", "dark"] {
+            service.call("set_viewport", json!({"theme":theme}));
+            wait_for(cx, &editor, "independent bound text source layers", |e| {
+                e.snapshot
+                    .as_ref()
+                    .is_some_and(|snapshot| snapshot.ui["theme"] == theme)
+                    && [body_id, label_id].iter().all(|id| {
+                        e.layers
+                            .iter()
+                            .any(|layer| layer.layer.id == *id && layer.layer.pixel_snap.is_some())
+                    })
+            });
+            let original_layers = cx.read_entity(&editor, |e, _| e.layers.clone());
+            let snapped = capture(cx, &format!("{prefix}-{theme}-snapped"), region);
+            cx.update(|_, cx| {
+                editor.update(cx, |e, cx| {
+                    e.pinch = Some(PinchGesture {
+                        zoom: e.zoom,
+                        scroll: e.scroll,
+                        scale: 1.,
+                        anchor: (0., 0.),
+                    });
+                    cx.notify();
+                })
+            });
+            draw(cx, &editor);
+            let pinch = capture(cx, &format!("{prefix}-{theme}-pinch"), region);
+            assert_ne!(
+                snapped, pinch,
+                "The fixture must expose the native snap phase"
+            );
+            // Compare native snapping with raw vectors translated by independently
+            // observed source blit offsets. This keeps glyph antialiasing out of the oracle.
+            cx.update(|_, cx| {
+                editor.update(cx, |e, cx| {
+                    for layer in &mut e.layers {
+                        if let Some(case) = [body, label]
+                            .into_iter()
+                            .find(|case| case.element["id"] == layer.layer.id)
+                        {
+                            let layer = std::sync::Arc::make_mut(&mut layer.layer);
+                            layer.x += case.offset[0] / case.zoom;
+                            layer.y += case.offset[1] / case.zoom;
+                            layer.pixel_snap = None;
+                        }
+                    }
+                    cx.notify();
+                })
+            });
+            draw(cx, &editor);
+            let source_placed = capture(cx, &format!("{prefix}-{theme}-source-placement"), region);
+            let [left, top, width, height] = region;
+            assert_eq!(
+                image::imageops::crop_imm(&snapped, left, top, width, height).to_image(),
+                image::imageops::crop_imm(&source_placed, left, top, width, height).to_image(),
+                "The native layer projection differs from actual source blit placement"
+            );
+            cx.update(|_, cx| {
+                editor.update(cx, |e, cx| {
+                    e.layers = original_layers;
+                    e.pinch = None;
+                    cx.notify();
+                })
+            });
+            draw(cx, &editor);
+            service.call("select", json!({"ids":[body_id]}));
+            wait_for(cx, &editor, "selected text container", |e| {
+                e.snapshot.as_ref().is_some_and(|snapshot| {
+                    snapshot.ui["selectedIds"]
+                        .as_array()
+                        .is_some_and(|ids| ids.iter().any(|id| id == body_id))
+                })
+            });
+            cx.simulate_keystrokes("enter");
+            wait_for(cx, &editor, "native bound text edit", |e| {
+                matches!(&e.dialog, Some(Dialog::Text { id, .. }) if id == label_id)
+                    && e.editing_layer
+                        .as_ref()
+                        .is_some_and(|layer| layer.layer.pixel_snap.is_some())
+            });
+            let editing = capture(cx, &format!("{prefix}-{theme}-editing"), region);
+            assert_eq!(
+                image::imageops::crop_imm(&snapped, 650, 448, 250, 10).to_image(),
+                image::imageops::crop_imm(&editing, 650, 448, 250, 10).to_image(),
+                "Entering text edit moved the container's top edge"
+            );
+            cx.simulate_keystrokes("escape");
+            wait_for(cx, &editor, "bound text editing finished", |e| {
+                e.dialog.is_none()
+                    && e.snapshot
+                        .as_ref()
+                        .is_some_and(|s| s.ui["textSessionId"].is_null())
+            });
+            service.call("select", json!({"ids":[]}));
+        }
+        let after_scene = service.call("get_scene", json!({}));
+        assert_eq!(after_scene["elements"], scene["elements"]);
+        assert_eq!(after_scene["files"], scene["files"]);
+        let after = service.call("get_state", json!({}));
+        assert_eq!(after["dirty"], false);
+        assert_eq!(after["canUndo"], before["canUndo"]);
+        assert_eq!(after["canRedo"], before["canRedo"]);
     }
-    let after_scene = service.call("get_scene", json!({}));
-    assert_eq!(after_scene["elements"], scene["elements"]);
-    assert_eq!(after_scene["files"], scene["files"]);
-    let after = service.call("get_state", json!({}));
-    assert_eq!(after["dirty"], false);
-    assert_eq!(after["canUndo"], before["canUndo"]);
-    assert_eq!(after["canRedo"], before["canRedo"]);
 }
