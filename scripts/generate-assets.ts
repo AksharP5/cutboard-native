@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { isValidElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { TOOLS } from "@excalidraw/excalidraw/components/Tools";
-import { frameToolIcon } from "@excalidraw/excalidraw/components/icons";
+import { FontFamilyCodeIcon, FontFamilyHeadingIcon, FontFamilyNormalIcon, frameToolIcon } from "@excalidraw/excalidraw/components/icons";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const cursorHints = Bun.spawn([process.execPath, join(root, "scripts/cursor-hint-lifecycle.ts")], { cwd: root, stdout: "inherit", stderr: "inherit" });
@@ -26,6 +26,9 @@ for (const [type, config] of entries) {
   const shortcut = key ? `${"shiftKey" in config && config.shiftKey ? "Shift+" : ""}${key.toUpperCase()}`
     : "numericKey" in config ? config.numericKey ?? "" : "";
   rows.push(`    (${JSON.stringify(type)}, ${JSON.stringify(label)}, ${JSON.stringify(shortcut)}),`);
+}
+for (const [name, icon] of [["font-normal", FontFamilyNormalIcon], ["font-code", FontFamilyCodeIcon], ["font-heading", FontFamilyHeadingIcon]] as const) {
+  await writeFile(join(root, `assets/icons/${name}.svg`), renderToStaticMarkup(icon));
 }
 await writeFile(join(root, "src/tools_generated.rs"), `// Generated from the pinned upstream Tools.tsx by scripts/generate-assets.ts.\npub const TOOLS: &[(&str, &str, &str)] = &[\n${rows.join("\n")}\n];\n`);
 

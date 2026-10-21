@@ -161,6 +161,7 @@ impl State {
 impl Editor {
     pub(super) fn browser_modal_idle(&self) -> bool {
         !(self.dialog.is_some()
+            || self.font_picker.is_open()
             || self.browser_dialogs.draft.is_some()
             || self.drawing
             || self.pan.is_some()
@@ -625,6 +626,46 @@ mod tests {
         cx.simulate_resize(size(px(476.), px(524.)));
         wait(cx, &editor, "helper ready", |e| {
             e.browser.as_ref().is_some_and(|browser| browser.loaded())
+        });
+        cx.update(|window, cx| editor.update(cx, |e, cx| e.open_font_picker(window, cx)));
+        cx.simulate_input("Nunito");
+        let font_input = cx.update(|_, cx| {
+            editor.update(cx, |e, _| {
+                install_modal_fixture(
+                    e,
+                    r#"<script>onmessage=()=>prompt('After font search','deferred')</script>"#,
+                );
+                e.font_picker.input.clone().unwrap()
+            })
+        });
+        wait(cx, &editor, "prompt deferred behind font search", |e| {
+            e.browser_dialogs
+                .records
+                .iter()
+                .any(|record| record.message == "After font search")
+        });
+        assert!(cx.update(|window, cx| {
+            let e = editor.read(cx);
+            e.dialog.is_none()
+                && e.font_picker.open
+                && font_input.read(cx).content.as_ref() == "Nunito"
+                && font_input.read(cx).focus_handle(cx).is_focused(window)
+        }));
+        cx.simulate_keystrokes("escape");
+        wait(
+            cx,
+            &editor,
+            "prompt after font search closes",
+            |e| matches!(&e.dialog, Some(Dialog::Browser(open)) if open.record.message == "After font search"),
+        );
+        let cancel = cx.debug_bounds("browser-dialog-cancel").unwrap().center();
+        cx.simulate_click(cancel, Modifiers::none());
+        wait(cx, &editor, "font-search prompt cancelled", |e| {
+            e.dialog.is_none()
+                && e.browser_dialogs.records.is_empty()
+                && e.snapshot
+                    .as_ref()
+                    .is_some_and(|state| state.ui["fontPreview"].is_null())
         });
         let before = service.call("get_state", json!({}));
         let property_input = cx.update(|_, cx| editor.update(cx, |e, cx| {

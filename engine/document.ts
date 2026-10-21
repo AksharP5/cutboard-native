@@ -15,6 +15,7 @@ import { layoutFrameLabel } from "./frame-labels";
 import { renderTextFeedback } from "./text-feedback";
 import { renderLinearFeedback } from "./linear-feedback";
 import { createFontPreview } from "./font-preview";
+import { defaultFontTopPicks, fontPicker, fontTopPicksState, restoreFontTopPicks } from "./font-picker";
 import { DocumentHistory, SemanticDocumentHash } from "./history";
 import { layoutClipboardText, prepareClipboardPaste, type PreparedClipboardPaste } from "./clipboard";
 import { SceneHitTest } from "./hit";
@@ -75,6 +76,7 @@ export type EditorUi = {
   eraserActive: boolean; eraserOutlines: [number, number][][]; erasurePendingIds: string[];
   drawShapeActive?: boolean; drawShapeVersion?: number;
   cursorHint?: ReturnType<NativeCursorHints["snapshot"]>;
+  fontTopPicks: ReturnType<typeof fontTopPicksState>;
   arrowLabelDrag: { arrowId: string; textId: string; x: number; y: number; width: number; height: number; cursor: "grab" | "grabbing" | null } | null;
   activeEmbedId: string | null;
   pendingEmbedActivation: { id: string; token: string; readyAt: number } | null;
@@ -189,7 +191,7 @@ export class DocumentStore {
       width: 1280, height: 800, scale: 1, tool: "selection", toolLocked: this.document.appState.activeTool?.locked ?? false, selectedIds: [], zoom: this.document.appState.zoom?.value ?? 1, scrollX: this.document.appState.scrollX ?? 0, scrollY: this.document.appState.scrollY ?? 0, assetCatalogRevision: "", libraryRevision: "", localeRevision: "",
       fullscreen: false, commandPaletteOpen: false, zenMode: !!this.document.appState.zenModeEnabled, viewMode: !!this.document.appState.viewModeEnabled, statsOpen: false, searchOpen: false, shortcutsOpen: false, hyperlinkOpen: false, shapeSwitchOpen: false,
       theme: this.document.appState.theme === "dark" ? "dark" : "light", gridSize: this.document.appState.gridModeEnabled ? this.document.appState.gridSize ?? 20 : null,
-      eraserActive: false, eraserOutlines: [], erasurePendingIds: [], activeEmbedId: null, pendingEmbedActivation: null, cursorHint: null, arrowLabelDrag: null,
+      eraserActive: false, eraserOutlines: [], erasurePendingIds: [], activeEmbedId: null, pendingEmbedActivation: null, cursorHint: null, arrowLabelDrag: null, fontTopPicks: fontTopPicksState(restoreFontTopPicks(this.document.appState.fontTopPicks)),
       style: { strokeColor: "#1e1e1e", backgroundColor: "transparent", fillStyle: "hachure", strokeWidth: 2, strokeStyle: "solid", roughness: 1, opacity: 100, fontSize: 20, fontFamily: 5, textAlign: "left" },
     };
     this.history = new DocumentHistory(this.document);
@@ -323,12 +325,16 @@ export class DocumentStore {
     if (this.rendered?.revision === this.revision - 1) this.rendered.revision = this.revision;
     return true;
   }
+  private syncFontTopPicks() {
+    const next = fontTopPicksState(this.document.appState.fontTopPicks);
+    if (JSON.stringify(this.ui.fontTopPicks) !== JSON.stringify(next)) this.ui.fontTopPicks = next;
+  }
   private applyPreferences(saved: Awaited<ReturnType<PreferencesStore["get"]>>) {
     const before = JSON.stringify([this.ui.theme, this.ui.style, appPreferences(this.document.appState)]), theme = this.ui.theme;
     this.preferencesRevision = saved.revision;
     this.document.appState = { ...this.document.appState, ...saved.appState, ...this.pendingPreferences };
     const state = { ...getDefaultAppState(), ...this.document.appState } as AppState;
-    this.ui.theme = state.theme; this.syncStyle(state);
+    this.ui.theme = state.theme; this.syncStyle(state); this.syncFontTopPicks();
     const clearedError = !Object.keys(this.pendingPreferences).length && this.preferencesError !== null;
     if (clearedError) this.preferencesError = null;
     if (this.persistenceError?.startsWith("PREFERENCES_FAILED:")) this.persistenceError = null;
@@ -359,13 +365,24 @@ export class DocumentStore {
     this.language = data.language.code; this.setLocaleRevision(data.localeRevision);
     return { ...data, revision: this.revision };
   }
-  private restore(state: SavedState) { const { assetCatalogRevision, libraryRevision, localeRevision, activeEmbedId, pendingEmbedActivation, cursorHint } = this.ui; this.document = clone(state.document); this.ui = { ...clone(state.ui), assetCatalogRevision, libraryRevision, localeRevision, activeEmbedId, pendingEmbedActivation, cursorHint }; this.selectionKey = null; }
+  private restore(state: SavedState, { preserveFontTopPicks = false } = {}) {
+    const { assetCatalogRevision, libraryRevision, localeRevision, activeEmbedId, pendingEmbedActivation, cursorHint } = this.ui;
+    const currentAppState = this.document.appState;
+    this.document = clone(state.document);
+    this.ui = { ...clone(state.ui), assetCatalogRevision, libraryRevision, localeRevision, activeEmbedId, pendingEmbedActivation, cursorHint };
+    if (preserveFontTopPicks) {
+      if (Object.hasOwn(currentAppState, "fontTopPicks")) this.document.appState.fontTopPicks = currentAppState.fontTopPicks;
+      else delete this.document.appState.fontTopPicks;
+      this.syncFontTopPicks();
+    }
+    this.selectionKey = null;
+  }
   private documentHash(document = this.document) {
     return this.semanticHash.hash(document);
   }
   private restoreHistory(state: SavedState) {
     const { zoom, scrollX, scrollY, width, height, scale, theme, style, tool, lassoFromSelection } = this.ui;
-    this.restore(state);
+    this.restore(state, { preserveFontTopPicks: true });
     Object.assign(this.ui, { zoom, scrollX, scrollY, width, height, scale, theme, style, tool, lassoFromSelection });
     delete this.ui.elementLink;
     if (this.document.appState.openDialog?.name === "elementLinkSelector") this.document.appState = { ...this.document.appState, openDialog: null };
@@ -1203,7 +1220,7 @@ export class DocumentStore {
       this.flushCursorHint();
       return { revision: this.revision };
     }
-    const tracksPreferences = this.preferencesStore && (methodName === "set_style" || methodName === "run_action" || methodName === "batch" || methodName === "set_tool" && activation?.arrowType !== undefined || methodName === "set_viewport" && !!input && typeof input === "object" && "theme" in input);
+    const tracksPreferences = this.preferencesStore && (methodName === "set_font_top_picks" || methodName === "set_style" || methodName === "run_action" || methodName === "batch" || methodName === "set_tool" && activation?.arrowType !== undefined || methodName === "set_viewport" && !!input && typeof input === "object" && "theme" in input);
     const before = tracksPreferences ? appPreferences(this.appState()) : null;
     const previousRevision = this.revision, previousTool = this.ui.tool;
     const preview = this.fontPreview, previewContext = preview ? this.fontPreviewContext() : null;
@@ -1307,7 +1324,7 @@ export class DocumentStore {
       const action = parseParams("run_action", input);
       return this.formatText([parseTextFormattingAction(action.name, action.data)]);
     }
-    const preserveInteraction = ["get_generations", "generation_partial", "generation_finish", "generation_cancel", "generation_claim", "get_embeds", "set_active_embed", "ui.embed_fullscreen", "preview_font", "ping", "commands", "get_actions", "get_context_menu", "select_link_target", "set_link_url", "confirm_element_link", "cancel_element_link", "get_tools", "get_locales", "set_language", "inspect_file", "follow_link", "get_color_palette", "sample_color", "get_stats", "search", "set_interface", "subscribe", "get_state", "get_scene", "get_selection", "library_get", "library_add", "library_remove", "library_import", "asset_search", "asset_list", "asset_cancel", "export_file", "library_export", "chart_preview", "chart_close", "ui.key", "ui.pointer", "ui.animate", "set_viewport", "ui.scroll", "set_tool_lock", "begin_text_edit", "update_text", "finish_text_edit", "cancel_gesture", "finalize", "discard_changes"].includes(method)
+    const preserveInteraction = ["get_font_picker", "set_font_top_picks", "get_generations", "generation_partial", "generation_finish", "generation_cancel", "generation_claim", "get_embeds", "set_active_embed", "ui.embed_fullscreen", "preview_font", "ping", "commands", "get_actions", "get_context_menu", "select_link_target", "set_link_url", "confirm_element_link", "cancel_element_link", "get_tools", "get_locales", "set_language", "inspect_file", "follow_link", "get_color_palette", "sample_color", "get_stats", "search", "set_interface", "subscribe", "get_state", "get_scene", "get_selection", "library_get", "library_add", "library_remove", "library_import", "asset_search", "asset_list", "asset_cancel", "export_file", "library_export", "chart_preview", "chart_close", "ui.key", "ui.pointer", "ui.animate", "set_viewport", "ui.scroll", "set_tool_lock", "begin_text_edit", "update_text", "finish_text_edit", "cancel_gesture", "finalize", "discard_changes"].includes(method)
       || method === "run_action" && activation?.bucketColorCycle === true && parseParams("run_action", input).name === "changeBucketFillBackgroundColor";
     if (this.textSession && !preserveInteraction && method !== "set_tool") throw new EngineError("BUSY", `Text element ${this.textSession.elementId} is being edited. Finish or cancel that text session before editing the document.`);
     if (this.textSession && this.textSession.owner !== owner && ["preview_font", "ui.key", "ui.pointer", "update_text", "finish_text_edit", "set_tool", "set_tool_lock", "finalize"].includes(method) && !(method === "finish_text_edit" && parseParams("finish_text_edit", input).takeover)) throw new EngineError("BUSY", "This text edit belongs to another connected client. Finish it with takeover:true before starting another edit.");
@@ -1333,6 +1350,15 @@ export class DocumentStore {
       if (hover) return hover;
     }
     switch (method) {
+      case "get_font_picker": return { ...fontPicker(this.document.elements, this.document.appState.fontTopPicks, parseParams("get_font_picker", input).query), revision: this.revision };
+      case "set_font_top_picks": {
+        const fontTopPicks = restoreFontTopPicks(parseParams("set_font_top_picks", input).fontFamilies);
+        if (JSON.stringify(this.document.appState.fontTopPicks ?? null) !== JSON.stringify(fontTopPicks)) {
+          this.document.appState = { ...this.document.appState, fontTopPicks }; this.syncFontTopPicks(); this.revision++;
+          if (this.rendered?.revision === this.revision - 1) this.rendered.revision = this.revision;
+        }
+        return { topPicks: this.ui.fontTopPicks.picks, defaultTopPicks: defaultFontTopPicks, customized: this.ui.fontTopPicks.customized, revision: this.revision };
+      }
       case "preview_font": {
         const { fontFamily } = parseParams("preview_font", input);
         if (this.fontPreview && this.fontPreview.owner !== owner) throw new EngineError("BUSY", "This font preview belongs to another connected client.");
@@ -1723,7 +1749,7 @@ export class DocumentStore {
         const p = parseParams("finish_text_edit", input);
         if (!this.textSession || this.textSession.id !== p.sessionId) throw new EngineError("TEXT_SESSION_CONFLICT", "This text edit session has ended or changed.");
         const elementId = this.textSession.elementId;
-        if (p.cancel) { const before = this.textSession.before; this.textSession = null; this.restore(before); clearTextUi(this.ui); this.document.appState = { ...this.document.appState, editingTextElement: null }; }
+        if (p.cancel) { const before = this.textSession.before; this.textSession = null; this.restore(before, { preserveFontTopPicks: true }); clearTextUi(this.ui); this.document.appState = { ...this.document.appState, editingTextElement: null }; }
         else this.commitText();
         this.revision++; this.checkpointNeeded = true; this.refreshDirty();
         return { elementId, revision: this.revision, canceled: !!p.cancel };
@@ -1760,7 +1786,8 @@ export class DocumentStore {
         const { width, height, scale, assetCatalogRevision, libraryRevision, localeRevision, theme, style } = this.ui;
         const preferences = this.preferencesStore ? appPreferences(this.appState()) : {};
         await this.generations.reset();
-        this.document = { ...fresh.document, appState: { ...fresh.document.appState, ...preferences } }; this.ui = { ...fresh.ui, width, height, scale, assetCatalogRevision, libraryRevision, localeRevision, ...(this.preferencesStore ? { theme, style } : {}) };
+        this.document = { ...fresh.document, appState: { ...fresh.document.appState, ...preferences, fontTopPicks: this.document.appState.fontTopPicks } }; this.ui = { ...fresh.ui, width, height, scale, assetCatalogRevision, libraryRevision, localeRevision, ...(this.preferencesStore ? { theme, style } : {}) };
+        this.syncFontTopPicks();
         this.diskHash = body === null ? null : hash(body); this.savedHash = fresh.savedHash;
         this.history.reset(this.document); this.gesture = null; this.textToolGesture = null; this.textSession = null; this.laser.clear(); this.clearEraser(); this.clearFlowchart(); this.selectionKey = null;
         this.recovery = null; this.recoveryHash = null; this.checkpointNeeded = false; this.persistenceError = null; this.dirty = false; this.rendered = null; this.revision++;
@@ -1773,7 +1800,8 @@ export class DocumentStore {
       }
       case "import_file": {
         const p = parseParams("import_file", input);
-        const next = this.history.prepareReplacement(await importDocument(p.path));
+        const imported = await importDocument(p.path);
+        const next = this.history.prepareReplacement({ ...imported, appState: { ...imported.appState, fontTopPicks: this.document.appState.fontTopPicks } });
         await this.ensureLibrary(); await this.migrateLibrary(next);
         const before = this.capture();
         try {
@@ -2307,7 +2335,7 @@ export class DocumentStore {
       else if (p.phase === "move") controller.move(p);
       else controller.up(p);
       assertElementMetadata(controller.scene.getElementsIncludingDeleted());
-      this.install(controller.scene); this.document.appState = { ...this.document.appState, ...controller.state };
+      this.install(controller.scene); this.document.appState = { ...this.document.appState, ...controller.state, fontTopPicks: this.document.appState.fontTopPicks };
       this.ui.tool = controller.state.activeTool.type; this.ui.toolLocked = controller.state.activeTool.locked;
       this.ui.textToolHover = controller.state.textToolHover; this.ui.snapLines = [...controller.state.snapLines];
       const draft = controller.state.newElement;

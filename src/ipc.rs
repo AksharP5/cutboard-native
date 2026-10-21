@@ -110,6 +110,7 @@ struct StatePatch {
 #[derive(Default)]
 struct StateMirror {
     snapshot: Option<Snapshot>,
+    elements_changed: bool,
 }
 
 impl StateMirror {
@@ -133,6 +134,9 @@ impl StateMirror {
             {
                 bail!("Document stream revision gap; reconnecting for a complete snapshot");
             }
+            let elements_changed = !patch.document.elements.upsert.is_empty()
+                || !patch.document.elements.removed.is_empty()
+                || patch.document.elements.order.is_some();
             let document = state
                 .document
                 .as_object_mut()
@@ -198,6 +202,7 @@ impl StateMirror {
             state.recovery = patch.recovery;
             state.can_undo = patch.can_undo;
             state.can_redo = patch.can_redo;
+            self.elements_changed = elements_changed;
         } else {
             let state = envelope
                 .remove("state")
@@ -207,6 +212,7 @@ impl StateMirror {
                 serde_json::from_value(state)
                     .context("Engine returned an invalid document snapshot")?,
             );
+            self.elements_changed = true;
         }
         self.snapshot
             .as_ref()
@@ -295,6 +301,7 @@ fn merge_records<T>(
 
 pub struct PreparedState {
     pub snapshot: Snapshot,
+    pub elements_changed: bool,
     pub layers: Vec<crate::render::PaintedLayer>,
     pub editing_layer: Option<crate::render::PaintedLayer>,
     pub editing_text_layer: Option<crate::render::PaintedLayer>,
@@ -640,7 +647,8 @@ impl Client {
                             }
                             continue;
                         }
-                        let snapshot = mirror.receive(value)?;
+                        let snapshot = mirror.receive(value)?.clone();
+                        let elements_changed = mirror.elements_changed;
                         let actual = DocumentIdentity {
                             pid: u64::from(snapshot.engine_pid),
                             file: snapshot.file_path.as_ref().map(PathBuf::from),
@@ -654,8 +662,12 @@ impl Client {
                             }
                             *expected = Some(actual);
                         }
-                        let state =
-                            prepare(snapshot.clone(), &mut renderer, &mut editing_renderer)?;
+                        let state = prepare(
+                            snapshot,
+                            elements_changed,
+                            &mut renderer,
+                            &mut editing_renderer,
+                        )?;
                         if events.send_blocking(Event::State(Box::new(state))).is_err() {
                             return Ok(());
                         }
@@ -886,6 +898,7 @@ fn request_stream(
 
 fn prepare(
     snapshot: Snapshot,
+    elements_changed: bool,
     renderer: &mut crate::render::Renderer,
     editing_renderer: &mut crate::render::Renderer,
 ) -> Result<PreparedState> {
@@ -921,6 +934,7 @@ fn prepare(
     let linear_feedback_layer = prepared.next();
     Ok(PreparedState {
         snapshot,
+        elements_changed,
         layers,
         editing_layer,
         editing_text_layer,
@@ -1377,6 +1391,23 @@ mod tests {
             "ui":{"zoom":2},"selectionOutlines":{"upsert":[{"id":"b","coords":[25,0,125,80,75,40]}],"removed":["a"],"order":["c","b"]},"layers":{"upsert":[{"id":"b","version":"v2","x":25,"y":0,"width":100,"height":80,"svg":"<svg>changed</svg>"}],"removed":["a"],"order":["c","b"]},
             "filePath":"/tmp/drawing.excalidraw","dirty":true,"persistenceError":"Disk full","canUndo":false,"canRedo":true
         }})
+    }
+
+    #[test]
+    fn element_inventory_changes_exclude_ui_and_other_document_metadata() {
+        let mut mirror = StateMirror::default();
+        mirror.receive(initial()).unwrap();
+        assert!(mirror.elements_changed);
+        let mut ui = patch();
+        ui["patch"]["document"]["elements"] = json!({"upsert":[],"removed":[]});
+        ui["patch"]["layers"] = json!({"upsert":[],"removed":[]});
+        mirror.receive(ui).unwrap();
+        assert!(!mirror.elements_changed);
+        let mut elements = patch();
+        elements["patch"]["baseRevision"] = json!(5);
+        elements["patch"]["revision"] = json!(6);
+        mirror.receive(elements).unwrap();
+        assert!(mirror.elements_changed);
     }
 
     #[test]

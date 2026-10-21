@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import assert from "node:assert/strict";
 import { chmod, lstat, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,7 +9,7 @@ import { appPreferences } from "../engine/preferences";
 import { getDefaultAppState } from "../engine/upstream";
 
 const stateSchema = z.object({
-  ui: z.object({ theme: z.enum(["light", "dark"]), style: z.record(z.string(), z.unknown()) }),
+  ui: z.object({ theme: z.enum(["light", "dark"]), style: z.record(z.string(), z.unknown()), fontTopPicks: z.object({ picks: z.array(z.number()), customized: z.boolean() }) }),
   dirty: z.boolean(), canUndo: z.boolean(), canRedo: z.boolean(), persistenceError: z.string().nullable(),
   document: z.object({ elements: z.array(z.object({ id: z.string(), isDeleted: z.boolean() }).passthrough()) }),
 });
@@ -57,7 +58,7 @@ async function fixture(run: (value: {
 test("source preference projection excludes drawing identity, navigation and selections; in-memory editing never persists it", async () => {
   const projected = appPreferences({ ...getDefaultAppState(), theme: "dark", name: "private drawing", selectedElementIds: { secret: true }, scrollX: 700 });
   expect(projected.theme).toBe("dark"); expect(projected.currentItemFontSize).toBe(20);
-  expect(Object.keys(projected).every(key => key === "theme" || key.startsWith("currentItem"))).toBe(true);
+  expect(Object.keys(projected).every(key => key === "theme" || key === "fontTopPicks" || key.startsWith("currentItem"))).toBe(true);
   await fixture(async ({ environment, preferencePath }) => {
     const code = `import {DocumentStore} from ${JSON.stringify(join(projectRoot, "engine/document.ts"))}; const store=new DocumentStore(); await store.execute("set_viewport",{theme:"dark"}); await store.execute("set_style",{ids:[],style:{strokeColor:"#e03131",fontSize:32}}); if(await Bun.file(${JSON.stringify(preferencePath)}).exists()) throw new Error("In-memory editing wrote preferences");`;
     const child = Bun.spawn([process.execPath, "-e", code], { env: environment, stdout: "ignore", stderr: "pipe" });
@@ -141,5 +142,36 @@ test("failed preference writes retain committed drawing edits and retry only on 
     await engine.client.call("set_style", { ids: [], style: { strokeColor: "#00ff00" } });
     expect((await state(engine.client)).persistenceError).toBeNull(); expect(JSON.parse(await readFile(preferencePath, "utf8")).appState.currentItemStrokeColor).toBe("#00ff00");
     expect((await state(engine.client)).dirty).toBe(false);
+  });
+}, 30_000);
+
+
+test("font top picks synchronize between daemons and restart without preview, content or preference churn", async () => {
+  await fixture(async ({ directory, preferencePath, start }) => {
+    const first = await start("picks-first"), second = await start("picks-second");
+    await first.client.call("create_elements", { elements: [{ id: "text", type: "text", text: "Private text", x: 100, y: 100 }] });
+    await first.client.call("select", { ids: ["text"] }); await first.client.call("save"); await second.client.call("save");
+    const before = await state(first.client);
+    await first.client.call("preview_font", { fontFamily: 6 });
+    await second.client.call("set_font_top_picks", { fontFamilies: [7, 1] });
+    const updated = await until(first.client, value => value.ui.fontTopPicks.picks.join() === "7,1,5");
+    expect(updated.ui.fontTopPicks.customized).toBe(true);
+    expect([updated.dirty, updated.canUndo, updated.canRedo]).toEqual([false, before.canUndo, before.canRedo]);
+    expect(await first.client.call("get_state")).toMatchObject({ ui: { fontPreview: { fontFamily: 6 } } });
+    const saved = await readFile(preferencePath, "utf8"), inode = (await lstat(preferencePath)).ino;
+    expect(JSON.parse(saved).appState.fontTopPicks).toEqual([7, 1]); expect(saved).not.toContain("Private text");
+    await first.client.call("set_font_top_picks", { fontFamilies: [7, 1] });
+    await first.client.call("set_style", { ids: [], style: { opacity: updated.ui.style.opacity } });
+    expect((await lstat(preferencePath)).ino).toBe(inode);
+    await assert.rejects(first.client.call("set_font_top_picks", { fontFamilies: [9] }), { code: "INVALID_PARAMS" });
+    expect(await readFile(preferencePath, "utf8")).toBe(saved);
+    await first.stop();
+    const restarted = await start("picks-restart", join(directory, "picks-first.excalidraw"));
+    expect((await state(restarted.client)).ui.fontTopPicks).toEqual({ picks: [7, 1, 5], customized: true });
+    await second.client.call("set_font_top_picks", { fontFamilies: [] });
+    for (const client of [second.client, restarted.client]) {
+      const reset = await until(client, value => !value.ui.fontTopPicks.customized);
+      expect(reset.ui.fontTopPicks.picks).toEqual([5, 6, 8]); expect(reset.dirty).toBe(false);
+    }
   });
 }, 30_000);

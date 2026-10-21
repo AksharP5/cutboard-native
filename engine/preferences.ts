@@ -3,6 +3,7 @@ import { constants, readFileSync } from "node:fs";
 import { lstat, mkdir, open } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { ARROW_TYPE, STROKE_WIDTH_KEYS } from "@excalidraw/common";
 import { clearAppStateForLocalStorage, getDefaultAppState } from "@excalidraw/excalidraw/appState";
@@ -10,10 +11,11 @@ import type { AppState } from "./upstream";
 import { elementFieldsSchema } from "./protocol";
 import { watchCatalog } from "./catalog";
 import { atomicWrite, withFileLock } from "./storage";
+import { restoreFontTopPicks } from "./font-picker";
 
-type PreferenceKey = Extract<keyof AppState, `currentItem${string}`> | "theme";
+type PreferenceKey = Extract<keyof AppState, `currentItem${string}`> | "theme" | "fontTopPicks";
 export type AppPreferences = Partial<Pick<AppState, PreferenceKey>>;
-const keys = Object.keys(clearAppStateForLocalStorage(getDefaultAppState())).filter(key => key === "theme" || key.startsWith("currentItem"));
+const keys = Object.keys(clearAppStateForLocalStorage(getDefaultAppState())).filter(key => key === "theme" || key === "fontTopPicks" || key.startsWith("currentItem"));
 // Source exposes arrowhead types only as literal unions, not a runtime catalog.
 const elementTypes = readFileSync(new URL("../upstream/excalidraw/packages/element/src/types.ts", import.meta.url), "utf8");
 const arrowheads = ["Arrowhead", "CardinalityArrowhead"].flatMap(name => {
@@ -24,6 +26,7 @@ const arrowheads = ["Arrowhead", "CardinalityArrowhead"].flatMap(name => {
 const arrowheadSchema = z.enum(arrowheads).nullable();
 const special: Record<string, z.ZodType> = {
   theme: z.enum(["light", "dark"]),
+  fontTopPicks: z.unknown().transform(restoreFontTopPicks),
   currentItemRoundness: z.enum(["round", "sharp"]),
   currentItemArrowType: z.enum(ARROW_TYPE),
   currentItemStrokeWidthKey: z.enum(STROKE_WIDTH_KEYS),
@@ -49,7 +52,7 @@ export function appPreferences(state: Partial<AppState>): AppPreferences {
 }
 
 export function changedPreferences(before: AppPreferences, after: AppPreferences): AppPreferences {
-  return Object.fromEntries(Object.entries(after).filter(([key, value]) => Reflect.get(before, key) !== value)) as AppPreferences;
+  return Object.fromEntries(Object.entries(after).filter(([key, value]) => !isDeepStrictEqual(Reflect.get(before, key), value))) as AppPreferences;
 }
 
 export class PreferencesStore {

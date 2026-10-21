@@ -17,6 +17,9 @@ mod cursor_hint;
 mod embeds;
 mod engine_identity;
 mod feedback;
+mod font_picker;
+#[cfg(test)]
+mod font_picker_tests;
 mod grid;
 mod ipc;
 mod library_panel;
@@ -220,6 +223,7 @@ struct Editor {
     canvas_pointer: Option<Point<Pixels>>,
     hint_pointer: Option<Point<Pixels>>,
     hovered_font: Option<u64>,
+    font_picker: font_picker::State,
     pending_text: bool,
     pending_text_up: bool,
     pending_text_edit: Option<TextEditStart>,
@@ -398,10 +402,12 @@ impl Editor {
                                 }
                                 .into();
                                 let entering_view_mode=state.snapshot.ui["viewMode"]==true && !editor.interface("viewMode");
+                                editor.font_picker_snapshot(&state.snapshot, state.elements_changed);
                                 editor.snapshot = Some(state.snapshot);
                                 if entering_view_mode {editor.close_mutating_controls();}
                             }
                             ipc::Event::Error(error) => {
+                                editor.dismiss_font_picker();
                                 editor.cursor_hint = cursor_hint::State::default();
                                 editor.browser_fullscreen_request = None;
                                 editor.pending_viewport.set(None);
@@ -456,6 +462,7 @@ impl Editor {
                                     }
                                 }
                                 match method.as_str() {
+                                    "get_font_picker" => editor.font_catalog_result(value.clone(), context),
                                     "set_viewport" if context==editor.pending_viewport.get()=> {
                                         editor.pending_viewport.set(None);
                                         editor.viewport_revision=value["revision"].as_u64().unwrap_or(0);
@@ -690,6 +697,7 @@ impl Editor {
             canvas_pointer: None,
             hint_pointer: None,
             hovered_font: None,
+            font_picker: Default::default(),
             pending_text: false,
             pending_text_up: false,
             pending_text_edit: None,
@@ -1507,6 +1515,7 @@ impl Editor {
             )
     }
     fn tool_select(&mut self, tool: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss_font_picker();
         if self.interface("viewMode") && !matches!(tool, "hand" | "laser") {
             return;
         }
@@ -1733,6 +1742,9 @@ impl Editor {
         self.client.send_with_context("ui.pointer",json!({"phase":"down","x":x,"y":y,"button":0,"shift":event.modifiers.shift,"alt":event.modifiers.alt,"ctrl":event.modifiers.control,"clickCount":event.click_count}),self.text_request);
     }
     fn movement(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.font_drag_move(event.position, cx) {
+            return;
+        }
         self.canvas_pointer = Some(event.position);
         self.pointer = self.world(event.position);
         if let Some((start, pan)) = self.pan {
@@ -1929,21 +1941,6 @@ impl Editor {
         }
         let k = event.keystroke.key.as_str();
         let m = event.keystroke.modifiers;
-        if k == "escape" && self.more_tools {
-            self.more_tools = false;
-            self.focus.focus(window, cx);
-            cx.notify();
-            return;
-        }
-        if k == "tab" {
-            if m.shift {
-                window.focus_prev(cx);
-            } else {
-                window.focus_next(cx);
-            }
-            cx.stop_propagation();
-            return;
-        }
         let query_focused = self
             .search_input
             .as_ref()
@@ -1970,6 +1967,24 @@ impl Editor {
                 .into_iter()
                 .flatten()
                 .any(|i| i.focus_handle(cx).is_focused(window));
+        if self.font_picker_key(event, query_focused, window, cx) {
+            return;
+        }
+        if k == "escape" && self.more_tools {
+            self.more_tools = false;
+            self.focus.focus(window, cx);
+            cx.notify();
+            return;
+        }
+        if k == "tab" {
+            if m.shift {
+                window.focus_prev(cx);
+            } else {
+                window.focus_next(cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
         if query_focused && k != "escape" {
             if self.interface("commandPaletteOpen") {
                 match k {
@@ -2201,6 +2216,7 @@ impl Editor {
         cx.notify();
     }
     fn close_mutating_controls(&mut self) {
+        self.dismiss_font_picker();
         self.eyedropper = false;
         self.pending_color = None;
         self.color_request = self.color_request.wrapping_add(1);
@@ -2481,6 +2497,9 @@ impl Editor {
 }
 impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.font_picker.open && !matches!(self.dialog, None | Some(Dialog::Text { .. })) {
+            self.dismiss_font_picker();
+        }
         self.sync_browser(window, cx);
         self.sync_browser_dialog(window, cx);
         self.sync_browser_file_chooser(window, cx);
@@ -2789,13 +2808,26 @@ impl Render for Editor {
             .on_key_down(cx.listener(Self::key))
             .on_key_up(cx.listener(Self::key_up))
             .on_modifiers_changed(cx.listener(Self::modifiers_changed))
-            .capture_any_mouse_down(cx.listener(|editor, _, _, cx| {
+            .capture_any_mouse_down(cx.listener(|editor, event: &MouseDownEvent, window, cx| {
+                editor.font_picker_outside(event.position, window, cx);
                 if editor.cursor_hint.dismiss() {
                     editor
                         .client
                         .send("ui.cursor_hint", json!({"phase":"down"}));
                     cx.notify();
                 }
+            }))
+            .capture_any_mouse_up(cx.listener(|editor, event: &MouseUpEvent, _, cx| {
+                editor.font_drag_up(event.position, cx)
+            }))
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|editor, event: &MouseUpEvent, _, cx| {
+                    editor.font_drag_up(event.position, cx)
+                }),
+            )
+            .on_mouse_move(cx.listener(|editor, event: &MouseMoveEvent, _, cx| {
+                editor.font_drag_move(event.position, cx);
             }))
             .child(
                 div()
@@ -3673,6 +3705,7 @@ impl Render for Editor {
         if let Some(Dialog::BrowserColor(open)) = &self.dialog {
             root = root.child(self.browser_color_chooser_panel(open, window, cx));
         }
+        root = root.child(self.font_picker_overlay(window, cx));
         root.children(self.cursor_hint.element())
             .child(recovery_panel)
             .child(self.browser_prompt_draft_notice(cx))

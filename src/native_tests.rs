@@ -1335,17 +1335,15 @@ fn native_font_hover_previews_without_committing_and_keeps_the_live_text_caret()
     wait_for(cx, &editor, "selected text for font preview", |e| {
         e.ids() == ["text"] && !e.layers.is_empty()
     });
+    click(cx, &editor, "font-picker-trigger");
+    super::font_picker_tests::catalog_ready(cx, &editor);
     let initial_svg = cx.read_entity(&editor, |e, _| e.layers[0].layer.svg.clone());
     let hover = |cx: &mut VisualTestContext, selector: &'static str| {
         draw(cx, &editor);
         let position = cx.debug_bounds(selector).unwrap().center();
         cx.simulate_mouse_move(position, MouseButton::Left, Modifiers::none());
     };
-    for (selector, family) in [
-        ("property:fontFamily:6", 6),
-        ("property:fontFamily:8", 8),
-        ("property:fontFamily:6", 6),
-    ] {
+    for (selector, family) in [("font-row-6", 6), ("font-row-8", 8), ("font-row-6", 6)] {
         hover(cx, selector);
         wait_for(cx, &editor, "source font hover preview", |e| {
             e.snapshot
@@ -1372,7 +1370,7 @@ fn native_font_hover_previews_without_committing_and_keeps_the_live_text_caret()
                 && e.layers[0].layer.svg == initial_svg
         },
     );
-    cx.simulate_keystrokes("enter");
+    cx.simulate_keystrokes("escape enter");
     wait_for(cx, &editor, "live text before font preview", |e| {
         matches!(e.dialog, Some(Dialog::Text { .. }))
     });
@@ -1383,9 +1381,11 @@ fn native_font_hover_previews_without_committing_and_keeps_the_live_text_caret()
         _ => unreachable!(),
     });
     cx.simulate_keystrokes("home right right");
+    click(cx, &editor, "font-picker-trigger");
+    super::font_picker_tests::catalog_ready(cx, &editor);
     for preview in [true, false, true] {
         if preview {
-            hover(cx, "property:fontFamily:6");
+            hover(cx, "font-row-6");
         } else {
             cx.simulate_mouse_move(
                 point(px(900.), px(600.)),
@@ -1418,7 +1418,6 @@ fn native_font_hover_previews_without_committing_and_keeps_the_live_text_caret()
             cx.read_entity(&input, |input, _| input.font_family.clone()),
             text_input::native_font_family(family)
         );
-        assert!(cx.update(|window, cx| input.read(cx).focus_handle(cx).is_focused(window)));
         assert_eq!(service.call("get_scene", json!({}))["elements"], original);
         let width = cx.read_entity(&editor, |e, _| {
             e.snapshot.as_ref().unwrap().ui["editingTextGeometry"]["inputWidth"]
@@ -1433,7 +1432,7 @@ fn native_font_hover_previews_without_committing_and_keeps_the_live_text_caret()
             "Native input width {input_width}, source preview width {width}"
         );
     }
-    click(cx, &editor, "property:fontFamily:6");
+    click(cx, &editor, "font-row-6");
     wait_for(cx, &editor, "font commit retains the text lease", |e| {
         matches!(&e.dialog,Some(Dialog::Text{input:current,session_id,..})if current==&input && session_id==&session)
             && e.elements().any(|element| element["fontFamily"] == 6)
@@ -1501,21 +1500,9 @@ fn native_font_keyboard_preview_wraps_and_escape_preserves_the_text_editor() {
         }) => (input.clone(), session_id.clone()),
         _ => unreachable!(),
     });
-    let focus_choice = |cx: &mut VisualTestContext, selector: &'static str| {
-        draw(cx, &editor);
-        let position = cx.debug_bounds(selector).unwrap().center();
-        cx.simulate_mouse_down(position, MouseButton::Left, Modifiers::none());
-        cx.simulate_mouse_up(
-            point(px(900.), px(600.)),
-            MouseButton::Left,
-            Modifiers::none(),
-        );
-        draw(cx, &editor);
-    };
-    focus_choice(cx, "property:fontFamily:9");
-    cx.simulate_keystrokes("tab");
-    assert!(cx.read_entity(&editor, |e, _| e.hovered_font.is_none()));
-    for (key, family) in [("down", 1), ("up", 10)] {
+    click(cx, &editor, "font-picker-trigger");
+    super::font_picker_tests::catalog_ready(cx, &editor);
+    for (key, family) in [("down", 8), ("up", 5)] {
         cx.simulate_keystrokes(key);
         wait_for(
             cx,
@@ -1542,12 +1529,13 @@ fn native_font_keyboard_preview_wraps_and_escape_preserves_the_text_editor() {
         },
     );
     assert!(cx.update(|window, cx| input.read(cx).focus_handle(cx).is_focused(window)));
-    focus_choice(cx, "property:fontFamily:6");
-    cx.simulate_keystrokes("down");
+    click(cx, &editor, "font-picker-trigger");
+    super::font_picker_tests::catalog_ready(cx, &editor);
+    cx.simulate_keystrokes("up");
     wait_for(cx, &editor, "next keyboard font preview", |e| {
         e.snapshot
             .as_ref()
-            .is_some_and(|s| s.ui["fontPreview"]["fontFamily"] == 7)
+            .is_some_and(|s| s.ui["fontPreview"]["fontFamily"] == 6)
     });
     cx.simulate_keystrokes("enter");
     wait_for(
@@ -1556,7 +1544,7 @@ fn native_font_keyboard_preview_wraps_and_escape_preserves_the_text_editor() {
         "Enter commits one font while preserving the lease",
         |e| {
             matches!(&e.dialog, Some(Dialog::Text { input: current, session_id, .. }) if current == &input && session_id == &session)
-                && e.elements().any(|element| element["fontFamily"] == 7)
+                && e.elements().any(|element| element["fontFamily"] == 6)
         },
     );
     assert!(cx.update(|window, cx| input.read(cx).focus_handle(cx).is_focused(window)));

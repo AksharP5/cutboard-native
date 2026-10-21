@@ -3,7 +3,7 @@ import { lstatSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path";
 import { z } from "zod";
-import { FONT_FAMILY, IMAGE_MIME_TYPES } from "@excalidraw/common";
+import { FONT_FAMILY, FONT_METADATA, IMAGE_MIME_TYPES } from "@excalidraw/common";
 import { assetImportSchema } from "./assets";
 import { assetSearchSchema } from "./asset-search";
 import { chartTypeSchema } from "./charts";
@@ -12,6 +12,8 @@ import { sideUiSchema } from "./viewport";
 const object = z.record(z.string(), z.unknown());
 const number = z.number().finite();
 export const fontFamilySchema = z.enum(FONT_FAMILY);
+const pickerFontFamilySchema = z.enum(Object.fromEntries(Object.entries(FONT_FAMILY)
+  .filter(([, family]) => !FONT_METADATA[family]?.private && !FONT_METADATA[family]?.fallback)));
 const browserModifiers = { shift: z.boolean().optional(), ctrl: z.boolean().optional(), alt: z.boolean().optional(), meta: z.boolean().optional() };
 const imeText = z.string().refine(text => text.isWellFormed(), "IME text must contain valid Unicode");
 const generationHtml = z.string().refine(html => html.isWellFormed(), "HTML must contain valid Unicode");
@@ -200,6 +202,8 @@ export const commandSchemas = {
   import_mermaid: command({ definition: z.string().min(1).max(1_000_000), x: number.default(0), y: number.default(0), fontSize: number.positive().max(10000).default(20) }),
   begin_text_edit: command({ id: z.string().optional(), hitTest: z.boolean().default(false), x: number.default(0), y: number.default(0), style: object.optional() }),
   preview_font: command({ fontFamily: fontFamilySchema.nullable() }),
+  get_font_picker: command({ query: z.string().optional() }).strict(),
+  set_font_top_picks: command({ fontFamilies: z.array(pickerFontFamilySchema) }).strict(),
   update_text: command({ sessionId: z.string(), text: z.string() }),
   finish_text_edit: command({ sessionId: z.string(), cancel: z.boolean().optional(), takeover: z.boolean().optional() }),
   add_text: command({ text: z.string(), x: number.optional(), y: number.optional(), containerId: z.string().optional(), style: object.optional() }),
@@ -322,6 +326,8 @@ const descriptions: Record<string, string> = {
   discard_changes: "Discard unsaved edits and recovery data, reload current disk contents, and clear history without changing the file or service identity.",
   begin_text_edit: "Begin one text edit owned by this persistent connection. An active session returns BUSY. hitTest finds a text or bindable container at world coordinates. Disconnect commits the latest draft.",
   preview_font: "Preview a font on the current selection or this connection's active text edit without changing saved content, defaults, dirty status, or history. Pass null to discard. Source preview limits apply. Selection, tool, view, lease or content changes clear the preview; commit with the existing changeFontFamily action. Keep the connection open while previewing.",
+  get_font_picker: "Read font-picker rows in source order: scene-used fonts first, then available fonts alphabetically. Deprecated fonts appear only when used; internal and fallback fonts stay hidden. Optional query matches trimmed, case-insensitive names. Returns fonts with value/text/scene/deprecated/icon, normalized three topPicks, defaultTopPicks, customized and revision. This does not change selection, an active preview, text editing or drawing history.",
+  set_font_top_picks: "Set the font-picker strip order using public fontFamilies, including deprecated fonts, or pass [] to reset. Unknown, internal and fallback families are rejected. Source restoration removes duplicates, keeps at most three choices, and pads remaining visible slots with defaults. An explicit default order remains customized. This is a shared local preference and changes neither the current font/default drawing style nor selection, active preview/text lease, saved content or undo/redo. Use preview_font and changeFontFamily to preview or apply a font.",
   finish_text_edit: "Finish the owned text edit, or cancel changes since its latest durable formatting checkpoint. Without formatting, cancel restores the pre-edit scene. takeover:true explicitly finishes another client's lease.",
 };
 export function isPrivateRuntimeDirectory(path: string, uid: number) {
