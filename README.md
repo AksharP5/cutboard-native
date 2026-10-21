@@ -37,6 +37,8 @@ Press H or E again to return from Hand or Eraser to your previous tool. Repeated
 
 Select an elbow arrow to show its segment knobs. Drag a knob to fix that segment's route; double-click it to restore automatic routing. Ctrl bypasses grid snapping. Each completed drag or reset is one Undo step. Agents can inspect `ui.linearMidpoints` in `get_state` and use `canvas_input` with the same pointer gestures.
 
+Drag a selected arrow's label to move it along a straight, curved or elbow path. The grab offset is preserved, grid snapping does not shift the label, and the endpoints stay bound. Agents can inspect `ui.arrowLabelDrag` for the label's source bounds and grab cursor, then use `canvas_input` through one persistent CLI or MCP connection. Each completed drag is one Undo step; Escape cancels it.
+
 ## Agent control
 
 Every command accepts JSON and uses the same document as the native app. Use `--file` or `--socket` consistently to choose the document.

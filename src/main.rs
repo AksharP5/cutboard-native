@@ -1,4 +1,6 @@
 mod action_form;
+#[cfg(test)]
+mod arrow_label_tests;
 mod asset_panel;
 mod assets;
 mod browser_color_chooser;
@@ -1746,7 +1748,11 @@ impl Editor {
             && !self.interface("viewMode")
             && (self.tool() == "text"
                 || matches!(self.tool(), "selection" | "lasso")
-                    && self.linear_feedback_layer.is_some());
+                    && (self.linear_feedback_layer.is_some()
+                        || self
+                            .snapshot
+                            .as_ref()
+                            .is_some_and(|s| s.ui["arrowLabelDrag"].is_object())));
         if self.drawing
             || idle_hover
             || self
@@ -1765,6 +1771,21 @@ impl Editor {
             } else {
                 self.client.send("ui.pointer", params);
             }
+        }
+    }
+    fn arrow_label_cursor(&self) -> Option<gpui::CursorStyle> {
+        if self.dialog.is_some()
+            || self.interface("viewMode")
+            || !matches!(self.tool(), "selection" | "lasso")
+            || self.space
+            || self.pan.is_some()
+        {
+            return None;
+        }
+        match self.snapshot.as_ref()?.ui["arrowLabelDrag"]["cursor"].as_str()? {
+            "grab" => Some(gpui::CursorStyle::OpenHand),
+            "grabbing" => Some(gpui::CursorStyle::ClosedHand),
+            _ => None,
         }
     }
     fn up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -2780,6 +2801,9 @@ impl Render for Editor {
                 div()
                     .absolute()
                     .inset_0()
+                    .when_some(self.arrow_label_cursor(), |canvas, cursor| {
+                        canvas.cursor(cursor)
+                    })
                     .child(board)
                     .debug_selector(|| "native-canvas".to_owned())
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::down))

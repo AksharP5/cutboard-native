@@ -52,9 +52,11 @@ import { TOGGLE_TOOLS } from "@excalidraw/excalidraw/components/Tools";
 import { AppBucketFill } from "@excalidraw/excalidraw/components/App.bucketFill";
 import { AppFlowchart } from "@excalidraw/excalidraw/components/App.flowchart";
 import { AppSelectionTool } from "@excalidraw/excalidraw/components/App.selectionTool";
+import { AppArrowText } from "@excalidraw/excalidraw/components/App.arrowText";
 import { AppModifiers } from "@excalidraw/excalidraw/components/App.modifiers";
 import { AppDuplicate } from "@excalidraw/excalidraw/components/App.duplicate";
 import { actionDeleteSelected } from "@excalidraw/excalidraw/actions/actionDeleteSelected";
+import { actionFinalize } from "@excalidraw/excalidraw/actions/actionFinalize";
 import { zoomToFitBounds } from "@excalidraw/excalidraw/viewport";
 import { isElementCompletelyInViewport } from "@excalidraw/element/sizeHelpers";
 import { AppSelection, selectGroupsForSelectedElements, getSelectionStateForElements, getSelectionStateAddingElements, getSelectionStateRemovingElements } from "@excalidraw/excalidraw/components/App.selection";
@@ -73,6 +75,7 @@ export type EditorUi = {
   eraserActive: boolean; eraserOutlines: [number, number][][]; erasurePendingIds: string[];
   drawShapeActive?: boolean; drawShapeVersion?: number;
   cursorHint?: ReturnType<NativeCursorHints["snapshot"]>;
+  arrowLabelDrag: { arrowId: string; textId: string; x: number; y: number; width: number; height: number; cursor: "grab" | "grabbing" | null } | null;
   activeEmbedId: string | null;
   pendingEmbedActivation: { id: string; token: string; readyAt: number } | null;
   editingGroupId?: string | null; selectedGroupIds?: Record<string, boolean>; linearEditing?: boolean; selectedPointIndices?: readonly number[]; multiElementId?: string; flowchartActive?: boolean; flowchartPendingIds?: string[];
@@ -83,7 +86,7 @@ type SavedState = { document: SceneDocument; ui: EditorUi; contentHash: string }
 type ToolActivation = { toggle: boolean; arrowType?: AppState["currentItemArrowType"]; bucketColorCycle?: true };
 type DraggedSelectionState = Pick<PointerDownState, "originalElements" | "hit" | "drag" | "withCmdOrCtrl">;
 type SelectionBox = { element: NonNullable<AppState["selectionElement"]>; pointer: Pick<PointerDownState, "boxSelection" | "withCmdOrCtrl"> & { hit: Pick<PointerDownState["hit"], "element"> } };
-type Gesture = { before: SavedState; x: number; y: number; ids: string[]; kind: "move" | "create" | "draw-shape" | "marquee" | "erase" | "resize" | "rotate" | "vertex" | "midpoint" | "lasso" | "bucket" | "crop" | "text"; owner?: string; draftId?: string; originals?: ExcalidrawElement[]; corner?: number; pointIndex?: number; moved?: boolean; handle?: Parameters<typeof transformElements>[1]; resizeOffset?: readonly [number, number]; pointerOrigin?: { x: number; y: number }; points?: [number, number][]; cycleTargetId?: string; selectionPointer?: DraggedSelectionState; selectionBox?: SelectionBox };
+type Gesture = { before: SavedState; x: number; y: number; ids: string[]; kind: "move" | "create" | "draw-shape" | "marquee" | "erase" | "resize" | "rotate" | "vertex" | "midpoint" | "label" | "lasso" | "bucket" | "crop" | "text"; owner?: string; draftId?: string; originals?: ExcalidrawElement[]; corner?: number; pointIndex?: number; moved?: boolean; handle?: Parameters<typeof transformElements>[1]; resizeOffset?: readonly [number, number]; pointerOrigin?: { x: number; y: number }; points?: [number, number][]; cycleTargetId?: string; selectionPointer?: DraggedSelectionState; selectionBox?: SelectionBox; labelPointer?: Pick<PointerDownState, "origin"> & { hit: Pick<PointerDownState["hit"], "arrowLabel">; drag: Pick<PointerDownState["drag"], "hasOccurred"> } };
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 const clone = <T>(value: T): T => structuredClone(value);
 const contentMethods = new Set(["create_elements", "update_elements", "delete_elements", "cut", "paste", "chart_insert", "bucket_fill", "crop_image", "uncrop_image", "connect", "add_text", "add_points", "delete_points", "duplicate", "group", "ungroup", "align", "distribute", "reorder", "lock", "unlock", "set_style", "library_insert", "batch"]);
@@ -186,7 +189,7 @@ export class DocumentStore {
       width: 1280, height: 800, scale: 1, tool: "selection", toolLocked: this.document.appState.activeTool?.locked ?? false, selectedIds: [], zoom: this.document.appState.zoom?.value ?? 1, scrollX: this.document.appState.scrollX ?? 0, scrollY: this.document.appState.scrollY ?? 0, assetCatalogRevision: "", libraryRevision: "", localeRevision: "",
       fullscreen: false, commandPaletteOpen: false, zenMode: !!this.document.appState.zenModeEnabled, viewMode: !!this.document.appState.viewModeEnabled, statsOpen: false, searchOpen: false, shortcutsOpen: false, hyperlinkOpen: false, shapeSwitchOpen: false,
       theme: this.document.appState.theme === "dark" ? "dark" : "light", gridSize: this.document.appState.gridModeEnabled ? this.document.appState.gridSize ?? 20 : null,
-      eraserActive: false, eraserOutlines: [], erasurePendingIds: [], activeEmbedId: null, pendingEmbedActivation: null, cursorHint: null,
+      eraserActive: false, eraserOutlines: [], erasurePendingIds: [], activeEmbedId: null, pendingEmbedActivation: null, cursorHint: null, arrowLabelDrag: null,
       style: { strokeColor: "#1e1e1e", backgroundColor: "transparent", fillStyle: "hachure", strokeWidth: 2, strokeStyle: "solid", roughness: 1, opacity: 100, fontSize: 20, fontFamily: 5, textAlign: "left" },
     };
     this.history = new DocumentHistory(this.document);
@@ -865,6 +868,50 @@ export class DocumentStore {
       throw new EngineError("UPSTREAM_HOST_CHANGED", `Selection requires a new host property: ${String(key)}`);
     } });
   }
+  private arrowText(scene = this.scene(), state = this.appState()) {
+    const query = new SceneHitTest(scene.getElementsIncludingDeleted(), state, { editorInterface: this.editorInterface(), frameNameBounds: element => layoutFrameLabel(element, state)?.bounds ?? null });
+    const values: Record<string, unknown> = {
+      get state() { return state; }, scene,
+      focusContainer: () => {},
+      getEffectiveGridSize: () => state.gridModeEnabled ? state.gridSize : null,
+      getElementsAtPosition: (...args: Parameters<SceneHitTest["getElementsAtPosition"]>) => query.getElementsAtPosition(...args),
+      hitElement: (...args: Parameters<SceneHitTest["hitElement"]>) => query.hitElement(...args),
+      cursor: { set: (cursor: string) => { if (this.ui.arrowLabelDrag && cursor === "grabbing") this.ui.arrowLabelDrag.cursor = cursor; } },
+      setState: (patch: Partial<AppState>) => {
+        state = { ...state, ...patch };
+        if ("selectedLinearElement" in patch) this.setLinearEditor(patch.selectedLinearElement ?? null);
+      },
+    };
+    const app = this.selectionHost(values), controller = new AppArrowText(app as unknown as ConstructorParameters<typeof AppArrowText>[0]);
+    values.arrowText = controller;
+    return { controller, app: app as unknown as AppClassProperties };
+  }
+  private refreshArrowLabelDrag() {
+    const arrow = this.ui.selectedIds.length === 1 ? this.document.elements.find(element => element.id === this.ui.selectedIds[0] && !element.isDeleted) : null;
+    if (!arrow || !isArrowElement(arrow) || !isNonDeletedElement(arrow) || arrow.locked || this.textSession || this.ui.viewMode || !["selection", "lasso"].includes(this.ui.tool) || !arrow.boundElements?.some(element => element.type === "text")) {
+      if (!this.ui.arrowLabelDrag) return false;
+      this.ui.arrowLabelDrag = null;
+      return true;
+    }
+    const state = this.appState(), scene = this.scene(), map = scene.getNonDeletedElementsMap();
+    const text = getBoundTextElement(arrow, map);
+    let next: EditorUi["arrowLabelDrag"] = null;
+    if (text) {
+      let cursor: NonNullable<EditorUi["arrowLabelDrag"]>["cursor"] = null;
+      if (this.gesture?.kind === "label") cursor = this.ui.arrowLabelDrag?.cursor ?? null;
+      else if (!this.gesture && this.lastPointer && state.selectedLinearElement) {
+        const { x, y } = this.lastPointer, editor = state.selectedLinearElement;
+        const point = LinearElementEditor.getPointIndexUnderCursor(arrow, map, state.zoom, x, y);
+        if (!LinearElementEditor.isPointHandle(arrow, point) && !LinearElementEditor.getSegmentMidpointHitCoords(editor, { x, y }, state, map)
+          && this.arrowText(scene, state).controller.isBoundTextGrabbable(arrow, x, y)) cursor = "grab";
+      }
+      const position = LinearElementEditor.getBoundTextElementPosition(arrow, text, map);
+      next = { arrowId: arrow.id, textId: text.id, ...position, width: text.width, height: text.height, cursor };
+    }
+    if (JSON.stringify(next) === JSON.stringify(this.ui.arrowLabelDrag)) return false;
+    this.ui.arrowLabelDrag = next;
+    return true;
+  }
   private createSelectionBox(x: number, y: number, ctrl: boolean): SelectionBox {
     return { element: newElement({ type: "selection", x, y }), pointer: { boxSelection: { hasOccurred: false }, withCmdOrCtrl: ctrl, hit: { element: null } } };
   }
@@ -1079,6 +1126,10 @@ export class DocumentStore {
     this.document.appState = { ...this.document.appState, openDialog: null, selectedElementIds: {}, selectedGroupIds: {}, hoveredElementIds: {} };
   }
   async snapshot(sinceRevision?: number, cloneDocument = true) {
+    if (this.refreshArrowLabelDrag()) {
+      this.revision++;
+      if (this.rendered?.revision === this.revision - 1) this.rendered.revision = this.revision;
+    }
     if (sinceRevision === this.revision) return { revision: this.revision, unchanged: true };
     const elements = this.fontPreview?.elements ?? this.document.elements;
     const editingText = this.textSession ? elements.find(el => el.id === this.textSession!.elementId) : undefined;
@@ -1137,6 +1188,10 @@ export class DocumentStore {
       ? methodName !== "ui.pointer" && (this.revision !== previousRevision || methodName === "ui.key")
       : !!this.ui.textToolHover;
     if (refreshHover && this.refreshTextHover() && this.revision === previousRevision) this.revision++;
+    if (this.refreshArrowLabelDrag() && this.revision === previousRevision) {
+      this.revision++;
+      if (this.rendered?.revision === this.revision - 1) this.rendered.revision = this.revision;
+    }
     if (before) await this.persistPreferences(before);
     this.flushCursorHint();
     if (!result || typeof result !== "object") return result;
@@ -1767,7 +1822,7 @@ export class DocumentStore {
         if (result && typeof result === "object" && "finalizeLinear" in result) return this.execute("run_action", { name: "finalize" }, context);
         if (pointer!.phase === "down") {
           const gesture = this.gesture, element = gesture?.draftId ? this.document.elements.find(el => el.id === gesture.draftId) : null;
-          const latest = this.ui.multiElementId || gesture && (["move", "marquee", "resize", "rotate", "crop"].includes(gesture.kind) || gesture.kind === "create" && element?.type !== "freedraw");
+          const latest = this.ui.multiElementId || gesture && (["move", "marquee", "resize", "rotate", "crop", "label"].includes(gesture.kind) || gesture.kind === "create" && element?.type !== "freedraw");
           result = { ...(result && typeof result === "object" ? result : {}), pointerMode: latest ? "latest" : "samples" };
         }
         result = { ...(result && typeof result === "object" ? result : {}), pointerPhase: pointer!.phase };
@@ -1804,8 +1859,9 @@ export class DocumentStore {
       return { ...(result && typeof result === "object" ? result : { value: result }), revision: this.revision };
     } catch (error) {
       this.clipboard = beforeClipboard; this.textClipboard = beforeTextClipboard;
-      if (activeGesture && this.gesture === activeGesture) {
-        this.cancelGesture(); this.revision++; this.refreshDirty();
+      if (activeGesture && (this.gesture === activeGesture || activeGesture.kind === "label")) {
+        if (this.gesture === activeGesture) this.cancelGesture(); else this.restoreHistory(activeGesture.before);
+        this.revision++; this.refreshDirty();
         throw new EngineError(error instanceof EngineError ? error.code : "GESTURE_FAILED", `The gesture was canceled: ${error instanceof Error ? error.message : String(error)}`);
       }
       this.restore(before);
@@ -2119,6 +2175,24 @@ export class DocumentStore {
       } catch (error) { this.restoreHistory(before); this.refreshDirty(); throw error; }
       finally { this.drawShape.cancel(); this.drawShape = null; this.gesture = null; this.changedDrawShape(); this.revision++; }
       return;
+    }
+    if (this.gesture.kind === "label") {
+      try {
+        const scene = this.scene(), state = this.appState(), editor = state.selectedLinearElement;
+        const element = editor && LinearElementEditor.getElement(editor.elementId, scene.getNonDeletedElementsMap());
+        if (element) {
+          if (isElbowArrow(element) && !editor.isEditing) scene.mutateElement(element, {});
+          const event = { ctrlKey: false, metaKey: false, shiftKey: false, altKey: false } as PointerEvent;
+          const result = actionFinalize.perform(scene.getElementsIncludingDeleted(), state, { event, sceneCoords: this.lastPointer ?? this.gesture, hitBoundText: true }, this.arrowText(scene, state).app);
+          if (result instanceof Promise) throw new EngineError("UPSTREAM_HOST_CHANGED", "Label finalization must remain synchronous.");
+          if (result) {
+            if (result.elements) scene.replaceAllElements(result.elements);
+            this.document.appState = { ...this.document.appState, ...result.appState };
+            this.setLinearEditor(result.appState?.selectedLinearElement ?? null);
+          }
+          this.install(scene);
+        }
+      } catch (error) { this.cancelGesture(); this.refreshDirty(); throw error; }
     }
     const completeDuplicate = this.completeDraggedSelection(this.gesture, editDuplicatedText);
     if (this.gesture.before.contentHash !== this.documentHash()) { this.remember(); this.checkpointNeeded = true; }
@@ -2555,18 +2629,20 @@ export class DocumentStore {
         }
         if (this.ui.selectedIds.length === 1) {
           const el = this.require(this.ui.selectedIds[0]!);
-          if (isLinearElement(el) && !el.locked) {
+          if (isLinearElement(el) && isNonDeletedElement(el) && !el.locked) {
             const scene = this.scene(), map = scene.getNonDeletedElementsMap(), state = this.appState(), editor = state.selectedLinearElement;
             const pointIndex = LinearElementEditor.getPointIndexUnderCursor(el, map, state.zoom, x, y);
             const midpoint = editor ? LinearElementEditor.getSegmentMidpointHitCoords(editor, { x, y }, state, map) : null;
-            if (editor && (LinearElementEditor.isPointHandle(el, pointIndex) || midpoint || p.alt && editor.isEditing && !isElbowArrow(el))) {
+            const source = isArrowElement(el) && getBoundTextElement(el, map) ? this.arrowText(scene, state) : null;
+            if (editor && (LinearElementEditor.isPointHandle(el, pointIndex) || midpoint || source?.controller.isBoundTextGrabbable(el, x, y) || p.alt && editor.isEditing && !isElbowArrow(el))) {
               const event = { ctrlKey: !!p.ctrl, metaKey: false, shiftKey: !!p.shift, altKey: !!p.alt } as unknown as Parameters<typeof LinearElementEditor.handlePointerDown>[0];
-              const app = this.actionSession.forScene(scene, state);
+              const app = source?.app ?? this.actionSession.forScene(scene, state);
               this.actionSession.values.getEffectiveGridSize = () => state.gridModeEnabled ? state.gridSize : null;
               const capture = { scheduleCapture: () => { this.checkpointNeeded = true; } } as unknown as Parameters<typeof LinearElementEditor.handlePointerDown>[2];
               const result = LinearElementEditor.handlePointerDown(event, app, capture, { x, y }, editor, scene);
               this.setLinearEditor(result.linearElementEditor); this.install(scene);
-              this.gesture = { before, x, y, ids: [el.id], kind: midpoint ? "midpoint" : "vertex", pointIndex: result.didAddPoint ? el.points.length - 1 : pointIndex };
+              this.gesture = { before, x, y, ids: [el.id], kind: result.hitBoundText ? "label" : midpoint ? "midpoint" : "vertex", pointIndex: result.didAddPoint ? el.points.length - 1 : pointIndex,
+                ...(result.hitBoundText ? { labelPointer: { origin: { x: p.x, y: p.y }, hit: { arrowLabel: true }, drag: { hasOccurred: false } } } : {}) };
               return {};
             }
           }
@@ -2701,6 +2777,11 @@ export class DocumentStore {
       transformElements(original, gesture.handle ?? (gesture.kind === "rotate" ? "rotation" : "se"), selected, scene, !!p.shift, !!p.alt, !!p.shift, x - (gesture.resizeOffset?.[0] ?? 0) + snapped.snapOffset.x, y - (gesture.resizeOffset?.[1] ?? 0) + snapped.snapOffset.y, (bounds[0] + bounds[2]) / 2, (bounds[1] + bounds[3]) / 2, renderEnvironment());
       this.install(scene);
     }
+    if (gesture.kind === "label" && p.phase === "move") {
+      const scene = this.scene(), state = this.appState(), editor = state.selectedLinearElement;
+      if (editor && gesture.labelPointer) this.arrowText(scene, state).controller.maybeDragLabel(editor, this.selectionHost(gesture.labelPointer) as unknown as PointerDownState, { x: p.x, y: p.y });
+      this.install(scene);
+    }
     if (gesture.kind === "midpoint") {
       const scene = this.scene(), state = this.appState(), editor = state.selectedLinearElement;
       const el = scene.getNonDeletedElement(gesture.ids[0]!);
@@ -2794,11 +2875,12 @@ export class DocumentStore {
       }
       if (["create", "move", "resize"].includes(gesture.kind) && !(gesture.kind === "move" && gesture.selectionPointer?.withCmdOrCtrl)) this.updateFrames(gesture, x, y);
       const state = this.appState(), editor = state.selectedLinearElement;
-      if (editor) {
+      if (editor && gesture.kind !== "label") {
         const scene = this.scene(), element = LinearElementEditor.getElement(editor.elementId, scene.getNonDeletedElementsMap());
         if (element) {
           if (isElbowArrow(element) && !editor.isEditing) scene.mutateElement(element, {});
-          if (gesture.kind === "vertex" || gesture.kind === "midpoint" && isElbowArrow(element)) this.setLinearEditor(LinearElementEditor.handlePointerUp({ ctrlKey: !!p.ctrl, metaKey: false, shiftKey: !!p.shift, altKey: !!p.alt } as PointerEvent, editor, state, scene));
+          const event = { ctrlKey: !!p.ctrl, metaKey: false, shiftKey: !!p.shift, altKey: !!p.alt } as PointerEvent;
+          if (gesture.kind === "vertex" || gesture.kind === "midpoint" && isElbowArrow(element)) this.setLinearEditor(LinearElementEditor.handlePointerUp(event, editor, state, scene));
           this.install(scene);
         }
       }
