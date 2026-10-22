@@ -219,6 +219,7 @@ export class AssetStore {
       if (!file.isFile() || file.size > MAX_BYTES) throw new Error("Local asset must be an image file of at most 20 MiB.");
     }
     const downloaded = input.assetUrl ? await this.download(input.assetUrl, { signal }) : { bytes: await readFile(resolve(input.path!)), url: null };
+    signal?.throwIfAborted();
     const normalized = await normalizeAsset(downloaded.bytes, input.kind, input.svgColor);
     signal?.throwIfAborted();
     const metadata = { ...input, entity: input.entity ?? input.title, sourcePageUrl: input.sourcePageUrl ?? null, rationale: input.rationale ?? "Local image supplied by the user or their agent.", sourceUrl: downloaded.url, ...(input.path ? { sourcePath: resolve(input.path) } : {}) };
@@ -227,6 +228,7 @@ export class AssetStore {
     await this.directory();
     const record = join(this.root, `${id}.json`);
     return withFileLock(record, async () => {
+      signal?.throwIfAborted();
       const existing = await this.read(id).catch(error => {
         if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") return null;
         throw error;
@@ -239,8 +241,16 @@ export class AssetStore {
         licenseUrl: incoming.licenseUrl ?? (conflictingLicense ? undefined : existing?.licenseUrl),
       });
       const path = this.path(asset);
-      await this.write(path, normalized.bytes);
-      await this.write(record, Buffer.from(JSON.stringify(asset)));
+      const sameBytes = existing && normalized.bytes.equals(await readFile(path));
+      const serialized = JSON.stringify(asset);
+      // Once publication starts, finish both files even if the caller disconnects.
+      signal?.throwIfAborted();
+      if (!sameBytes) await this.write(path, normalized.bytes);
+      if (existing) {
+        const { path: _path, ...metadata } = existing;
+        if (serialized === JSON.stringify(metadata)) return { ...asset, path };
+      }
+      await this.write(record, Buffer.from(serialized));
       return { ...asset, path };
     });
   }
