@@ -14,13 +14,13 @@ use std::{
     time::Duration,
 };
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, PartialEq)]
 #[serde(rename_all = "kebab-case")]
 pub enum LayerKind {
     FrameTitle,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct PixelSnap {
     pub origin: [f64; 2],
@@ -30,13 +30,13 @@ pub struct PixelSnap {
     pub shared_anchor: Option<PixelSnapAnchor>,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, PartialEq)]
 pub struct PixelSnapAnchor {
     pub origin: [f64; 2],
     pub padding: f64,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Layer {
     pub id: String,
@@ -63,7 +63,7 @@ fn shared_string<'de, D: Deserializer<'de>>(
 pub struct Snapshot {
     pub engine_pid: u32,
     pub revision: u64,
-    pub document: Value,
+    pub document: Arc<Value>,
     pub ui: Value,
     pub layers: Vec<Layer>,
     pub file_path: Option<String>,
@@ -80,6 +80,12 @@ struct RecordPatch<T> {
     upsert: Vec<T>,
     removed: Vec<String>,
     order: Option<Vec<String>>,
+}
+
+impl<T> RecordPatch<T> {
+    fn is_empty(&self) -> bool {
+        self.upsert.is_empty() && self.removed.is_empty() && self.order.is_none()
+    }
 }
 
 #[derive(Deserialize)]
@@ -143,40 +149,45 @@ impl StateMirror {
             {
                 bail!("Document stream revision gap; reconnecting for a complete snapshot");
             }
-            let elements_changed = !patch.document.elements.upsert.is_empty()
-                || !patch.document.elements.removed.is_empty()
-                || patch.document.elements.order.is_some();
-            let document = state
-                .document
-                .as_object_mut()
-                .context("Invalid document state")?;
-            merge_records(
-                document
-                    .get_mut("elements")
-                    .and_then(Value::as_array_mut)
-                    .context("Document has no elements")?,
-                patch.document.elements,
-                |value| {
-                    value["id"]
-                        .as_str()
-                        .map(str::to_owned)
-                        .context("Element has no ID")
-                },
-            )?;
-            if let Some(app_state) = patch.document.app_state {
-                document.insert("appState".into(), app_state);
-            }
-            let files = document
-                .get_mut("files")
-                .and_then(Value::as_object_mut)
-                .context("Document has no files")?;
-            for id in patch.document.files.removed {
-                files.remove(&id);
-            }
-            files.extend(patch.document.files.upsert);
-            if let Some(extras) = patch.document.extras {
-                document.retain(|key, _| matches!(key.as_str(), "elements" | "appState" | "files"));
-                document.extend(extras);
+            let elements_changed = !patch.document.elements.is_empty();
+            let document_changed = elements_changed
+                || patch.document.app_state.is_some()
+                || !patch.document.files.upsert.is_empty()
+                || !patch.document.files.removed.is_empty()
+                || patch.document.extras.is_some();
+            if document_changed {
+                let document = Arc::make_mut(&mut state.document)
+                    .as_object_mut()
+                    .context("Invalid document state")?;
+                merge_records(
+                    document
+                        .get_mut("elements")
+                        .and_then(Value::as_array_mut)
+                        .context("Document has no elements")?,
+                    patch.document.elements,
+                    |value| {
+                        value["id"]
+                            .as_str()
+                            .map(str::to_owned)
+                            .context("Element has no ID")
+                    },
+                )?;
+                if let Some(app_state) = patch.document.app_state {
+                    document.insert("appState".into(), app_state);
+                }
+                let files = document
+                    .get_mut("files")
+                    .and_then(Value::as_object_mut)
+                    .context("Document has no files")?;
+                for id in patch.document.files.removed {
+                    files.remove(&id);
+                }
+                files.extend(patch.document.files.upsert);
+                if let Some(extras) = patch.document.extras {
+                    document
+                        .retain(|key, _| matches!(key.as_str(), "elements" | "appState" | "files"));
+                    document.extend(extras);
+                }
             }
             merge_records(&mut state.layers, patch.layers, |layer| {
                 Ok(layer.id.clone())
@@ -230,6 +241,9 @@ impl StateMirror {
 }
 
 fn merge_embeds(current: &mut Vec<Value>, mut patch: RecordPatch<Value>) -> Result<()> {
+    if patch.is_empty() {
+        return Ok(());
+    }
     let indices = current
         .iter()
         .enumerate()
@@ -272,6 +286,9 @@ fn merge_records<T>(
     patch: RecordPatch<T>,
     id: impl Fn(&T) -> Result<String>,
 ) -> Result<()> {
+    if patch.is_empty() {
+        return Ok(());
+    }
     let mut order = current.iter().map(&id).collect::<Result<Vec<_>>>()?;
     let removed = patch.removed.into_iter().collect::<HashSet<_>>();
     order.retain(|key| !removed.contains(key));
@@ -1577,6 +1594,38 @@ mod tests {
     }
 
     #[test]
+    fn ui_updates_preserve_drawings_and_later_edits_do_not_change_delivered_snapshots() {
+        let mut mirror = StateMirror::default();
+        let before = mirror.receive(initial()).unwrap().clone();
+        let mut ui = patch();
+        ui["patch"]["document"] = json!({
+            "elements":{"upsert":[],"removed":[]},"files":{"upsert":{},"removed":[]}
+        });
+        ui["patch"]["layers"] = json!({"upsert":[],"removed":[]});
+        let moved = mirror.receive(ui).unwrap().clone();
+        assert_eq!(moved.document, before.document);
+        assert!(Arc::ptr_eq(&moved.document, &before.document));
+        assert_eq!(moved.ui["zoom"], 2);
+        assert_eq!(before.ui["zoom"], 1);
+        assert_eq!(moved.layers.len(), before.layers.len());
+        let mut edit = patch();
+        edit["patch"]["baseRevision"] = json!(5);
+        edit["patch"]["revision"] = json!(6);
+        let changed = mirror.receive(edit).unwrap();
+        assert_eq!(
+            changed.document["elements"],
+            json!([{"id":"c"},{"id":"b","x":25}])
+        );
+        assert_eq!(
+            moved.document["elements"],
+            json!([{"id":"a"},{"id":"b"},{"id":"c"}])
+        );
+        assert_eq!(moved.document["files"], json!({"old":{"id":"old"}}));
+        assert_eq!(moved.document["oldExtension"], true);
+        assert!(!Arc::ptr_eq(&changed.document, &moved.document));
+    }
+
+    #[test]
     fn embed_layout_patches_retain_content_and_reject_missing_new_content() {
         let content =
             json!({"status":"ready","content":{"type":"document","html":"x".repeat(512*1024)}});
@@ -1681,5 +1730,66 @@ mod tests {
                 })
                 .is_ok()
         );
+    }
+
+    #[test]
+    #[ignore = "Manual full-UI update benchmark; requires CUTBOARD_NATIVE_BENCHMARK_FIXTURE"]
+    fn benchmark_unchanged_drawing_updates() {
+        use std::{hint::black_box, time::Instant};
+        let fixture = std::fs::read_to_string(
+            std::env::var_os("CUTBOARD_NATIVE_BENCHMARK_FIXTURE")
+                .expect("Missing benchmark fixture"),
+        )
+        .unwrap();
+        let cases: Vec<Value> = serde_json::from_str(&fixture).unwrap();
+        for case in cases {
+            let name = case["name"].as_str().unwrap();
+            let mut mirror = StateMirror::default();
+            mirror.receive(json!({"state":case["snapshot"]})).unwrap();
+            let mut renderer = crate::render::Renderer::new();
+            let mut editing_renderer = crate::render::Renderer::new();
+            let state = mirror.snapshot.as_ref().unwrap();
+            let baseline = state.document.clone();
+            let engine_pid = state.engine_pid;
+            let initial_revision = state.revision;
+            let ui = state.ui.clone();
+            let _ = prepare(state.clone(), false, &mut renderer, &mut editing_renderer).unwrap();
+            let mut merge_ms = Vec::new();
+            let mut copy_ms = Vec::new();
+            let mut prepare_ms = Vec::new();
+            for index in 0..80 {
+                let revision = initial_revision + index;
+                let update = json!({"patch":{
+                    "enginePid":engine_pid,"baseRevision":revision,"revision":revision+1,
+                    "document":{"elements":{"upsert":[],"removed":[]},"files":{"upsert":{},"removed":[]}},
+                    "ui":ui,"layers":{"upsert":[],"removed":[]},"dirty":false,
+                    "canUndo":true,"canRedo":false
+                }});
+                let start = Instant::now();
+                let state = mirror.receive(update).unwrap();
+                let merged = Instant::now();
+                let snapshot = state.clone();
+                let copied = Instant::now();
+                let prepared =
+                    prepare(snapshot, false, &mut renderer, &mut editing_renderer).unwrap();
+                let finished = Instant::now();
+                if index >= 20 {
+                    merge_ms.push((merged - start).as_secs_f64() * 1000.);
+                    copy_ms.push((copied - merged).as_secs_f64() * 1000.);
+                    prepare_ms.push((finished - copied).as_secs_f64() * 1000.);
+                }
+                black_box(prepared);
+            }
+            assert_eq!(mirror.snapshot.as_ref().unwrap().document, baseline);
+            let statistics = |mut values: Vec<f64>| {
+                values.sort_by(f64::total_cmp);
+                json!({"medianMs":values[values.len()/2],"p95Ms":values[values.len()*95/100]})
+            };
+            println!(
+                "NATIVE_UPDATE_BENCH {}",
+                json!({"case":name,"samples":60,"uiFormat":"full",
+                "merge":statistics(merge_ms),"copy":statistics(copy_ms),"prepare":statistics(prepare_ms)})
+            );
+        }
     }
 }

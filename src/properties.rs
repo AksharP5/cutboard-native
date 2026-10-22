@@ -1,5 +1,6 @@
 use gpui::{ClipboardItem, Context, Div, ElementId, div, prelude::*, px, rgb};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 
 use super::Editor;
 use super::properties_generated::{ACTION_ICONS, PROPERTY_ICONS, STROKE_WIDTHS};
@@ -483,31 +484,33 @@ fn colors(
     group(editor, label, row)
 }
 
-/// Native controls share the engine's document commands with CLI and MCP.
-/// Semantic changes use upstream actions; raw property edits use the shared field editor.
-pub fn inspector(editor: &Editor, cx: &mut Context<Editor>) -> Div {
-    let palette = editor.palette();
-    let ids = editor.ids();
-    let targets = editor
-        .elements()
+fn selection_targets<'a>(
+    elements: impl Iterator<Item = &'a Value>,
+    ids: &[String],
+) -> (Vec<&'a Value>, Vec<&'a Value>) {
+    let ids = ids.iter().map(String::as_str).collect::<HashSet<_>>();
+    let targets = elements
         .filter(|element| {
-            element["id"]
-                .as_str()
-                .is_some_and(|id| ids.iter().any(|selected| selected == id))
+            element["id"].as_str().is_some_and(|id| ids.contains(id))
                 || element["containerId"]
                     .as_str()
-                    .is_some_and(|id| ids.iter().any(|selected| selected == id))
+                    .is_some_and(|id| ids.contains(id))
         })
         .collect::<Vec<_>>();
     let selected_targets = targets
         .iter()
         .copied()
-        .filter(|element| {
-            element["id"]
-                .as_str()
-                .is_some_and(|id| ids.iter().any(|selected| selected == id))
-        })
+        .filter(|element| element["id"].as_str().is_some_and(|id| ids.contains(id)))
         .collect::<Vec<_>>();
+    (targets, selected_targets)
+}
+
+/// Native controls share the engine's document commands with CLI and MCP.
+/// Semantic changes use upstream actions; raw property edits use the shared field editor.
+pub fn inspector(editor: &Editor, cx: &mut Context<Editor>) -> Div {
+    let palette = editor.palette();
+    let ids = editor.ids();
+    let (targets, selected_targets) = selection_targets(editor.elements(), &ids);
     let contains = |kind: &str| targets.iter().any(|element| element["type"] == kind);
     let show = |key| editor.shape_action(key);
     let text = show("text");
@@ -1042,4 +1045,39 @@ pub fn inspector(editor: &Editor, cx: &mut Context<Editor>) -> Div {
     editor
         .viewport
         .observe(super::viewport::UiName::StylesPanel, panel)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inspector_targets_keep_scene_order_and_include_bound_labels_once() {
+        let elements = json!([
+            {"id":"other","type":"rectangle"},
+            {"id":"label-b","type":"text","containerId":"node-b"},
+            {"id":"node-a","type":"rectangle"},
+            {"id":"deleted","type":"rectangle","isDeleted":true},
+            {"id":"label-a","type":"text","containerId":"node-a"},
+            {"id":"node-b","type":"rectangle"}
+        ]);
+        let elements = elements.as_array().unwrap();
+        let live = || {
+            elements
+                .iter()
+                .filter(|element| element["isDeleted"] != true)
+        };
+        let ids = ["node-b", "node-a", "label-a", "deleted", "missing"].map(str::to_owned);
+        let (targets, selected) = selection_targets(live(), &ids);
+        let names = |elements: Vec<&Value>| {
+            elements
+                .iter()
+                .map(|element| element["id"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(targets), ["label-b", "node-a", "label-a", "node-b"]);
+        assert_eq!(names(selected), ["node-a", "label-a", "node-b"]);
+        let (targets, selected) = selection_targets(live(), &[]);
+        assert!(targets.is_empty() && selected.is_empty());
+    }
 }

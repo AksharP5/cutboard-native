@@ -686,7 +686,7 @@ mod tests {
         let mut snapshot = ipc::Snapshot {
             engine_pid: 1,
             revision: 2,
-            document: json!({"elements":[{"id":"original","type":"text","originalText":"Local draft","isDeleted":false}]}),
+            document: json!({"elements":[{"id":"original","type":"text","originalText":"Local draft","isDeleted":false}]}).into(),
             ui: json!({"textSessionId":"session-fixture"}),
             layers: vec![],
             file_path: Some(draft.document.to_string_lossy().into_owned()),
@@ -699,14 +699,17 @@ mod tests {
         assert!(!durable(&snapshot, &draft));
         snapshot.ui = json!({});
         assert!(durable(&snapshot, &draft));
-        snapshot.document["elements"][0]["originalText"] = json!("Agent text");
+        std::sync::Arc::make_mut(&mut snapshot.document)["elements"][0]["originalText"] =
+            json!("Agent text");
         assert!(!durable(&snapshot, &draft));
-        snapshot.document["elements"][0]["originalText"] = json!("Local draft");
-        snapshot.document["elements"][0]["id"] = json!(copy_id(&draft));
+        std::sync::Arc::make_mut(&mut snapshot.document)["elements"][0]["originalText"] =
+            json!("Local draft");
+        std::sync::Arc::make_mut(&mut snapshot.document)["elements"][0]["id"] =
+            json!(copy_id(&draft));
         assert!(durable(&snapshot, &draft));
-        snapshot.document["elements"][0]["isDeleted"] = json!(true);
+        std::sync::Arc::make_mut(&mut snapshot.document)["elements"][0]["isDeleted"] = json!(true);
         assert!(!durable(&snapshot, &draft));
-        snapshot.document["elements"][0]["isDeleted"] = json!(false);
+        std::sync::Arc::make_mut(&mut snapshot.document)["elements"][0]["isDeleted"] = json!(false);
         snapshot.persistence_error = Some("Recovery write failed".into());
         assert!(!durable(&snapshot, &draft));
         snapshot.persistence_error = None;

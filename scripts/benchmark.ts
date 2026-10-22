@@ -1,8 +1,11 @@
 import { DocumentStore } from "../engine/document";
 import { StateSubscription } from "../engine/subscription";
+import { parseDocument } from "../engine/files";
 
 const history = process.argv.includes("--history");
-const counts = process.argv.slice(2).filter(argument => argument !== "--history").map(Number);
+const commands = process.argv.includes("--commands");
+if (history && commands) throw new Error("Choose either --history or --commands");
+const counts = process.argv.slice(2).filter(argument => argument !== "--history" && argument !== "--commands").map(Number);
 if (counts.some(count => !Number.isInteger(count) || count < 1 || count > 10_000)) throw new Error("Scene sizes must be integers between 1 and 10000");
 function statistics(values: number[]) {
   const sorted = [...values].sort((left, right) => left - right);
@@ -10,7 +13,55 @@ function statistics(values: number[]) {
 }
 function heapMiB() { Bun.gc(true); return +(process.memoryUsage().heapUsed / 1048576).toFixed(2); }
 
+function commandFixture(count: number) {
+  const elements = Array.from({ length: count }, (_, index) => {
+    const x = (Math.floor(index / 5) % 20) * 360, y = Math.floor(index / 100) * 180;
+    const common = { id: `item-${index}`, x, y, customData: { fixture: "command-benchmark", order: index } };
+    switch (index % 5) {
+      case 0: return { ...common, type: "rectangle", width: 140, height: 80, boundElements: [{ id: `item-${index + 1}`, type: "text" }] };
+      case 1: return { ...common, type: "text", width: 120, height: 25, text: `Node ${index}`, containerId: `item-${index - 1}` };
+      case 2: return { ...common, type: "arrow", x: x + 145, y: y + 40, width: 120, height: 0, points: [[0, 0], [120, 0]] };
+      case 3: return { ...common, type: "diamond", x: x + 270, width: 60, height: 80 };
+      default: return { ...common, type: "freedraw", y: y + 120, width: 100, height: 30,
+        points: Array.from({ length: 24 }, (_, sample) => [sample * 4, Math.sin(sample / 4) * 15]), simulatePressure: true };
+    }
+  });
+  return new DocumentStore(parseDocument({ type: "excalidraw", version: 2, source: "cutboard-command-benchmark", elements, appState: {}, files: {} }));
+}
+
+async function benchmarkCommands(count: number) {
+  const owner = { clientId: "benchmark" };
+  const scope = "DocumentStore.execute only; excludes RPC, snapshots, rendering and file IO";
+  const run = async (name: string, setup: (store: DocumentStore) => Promise<void>, command: (store: DocumentStore, index: number) => Promise<unknown>, samples = 100, warmup = 20) => {
+    const store = commandFixture(count), elapsed: number[] = [];
+    try {
+      await setup(store);
+      for (let index = 0; index < warmup + samples; index++) {
+        const start = performance.now();
+        await command(store, index);
+        if (index >= warmup) elapsed.push(performance.now() - start);
+      }
+      console.log(JSON.stringify({ mode: "commands", scope, elements: count, name, warmup, samples, ...statistics(elapsed) }));
+    } finally { store.dispose(); }
+  };
+  await run("pan", async () => {}, store => store.execute("ui.scroll", { deltaX: 2, deltaY: -3 }, owner));
+  await run("viewport-pan", async () => {}, (store, index) => store.execute("set_viewport", { scrollX: index * 2, scrollY: index * -3 }, owner));
+  await run("draw-rectangle", async store => {
+    await store.execute("set_tool", { tool: "rectangle" }, owner);
+    await store.execute("ui.pointer", { phase: "down", x: -300, y: -300 }, owner);
+  }, (store, index) => store.execute("ui.pointer", { phase: "move", x: -200 + index / 2, y: -240 + index / 3 }, owner));
+  await run("move-bound-node", async store => {
+    await store.execute("select", { ids: ["item-0"] }, owner);
+    await store.execute("ui.pointer", { phase: "down", x: 5, y: 5 }, owner);
+  }, (store, index) => store.execute("ui.pointer", { phase: "move", x: 25 + index / 2, y: 25 + index / 3 }, owner));
+  await run("long-freehand-sample", async store => {
+    await store.execute("set_tool", { tool: "freedraw" }, owner);
+    await store.execute("ui.pointer", { phase: "down", x: -600, y: -600, pressure: .2 }, owner);
+  }, (store, index) => store.execute("ui.pointer", { phase: "move", x: -600 + index / 4, y: -600 + Math.sin(index / 12) * 50, pressure: (index % 9 + 1) / 10 }, owner), 1419, 0);
+}
+
 for (const count of counts.length ? counts : [1000, 5000]) {
+  if (commands) { await benchmarkCommands(count); continue; }
   const store = new DocumentStore();
   await store.execute("create_elements", { elements: Array.from({ length: count }, (_, index) => ({
     id: `box-${index}`, type: "rectangle", x: (index % 100) * 140, y: Math.floor(index / 100) * 100, width: 100, height: 70,

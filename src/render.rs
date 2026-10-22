@@ -174,14 +174,14 @@ impl RasterCache {
 }
 
 pub struct Renderer {
-    drawings: HashMap<DrawingKey, Arc<Drawing>>,
+    layers: HashMap<DrawingKey, PaintedLayer>,
     rasters: Arc<Mutex<RasterCache>>,
 }
 
 impl Default for Renderer {
     fn default() -> Self {
         Self {
-            drawings: HashMap::new(),
+            layers: HashMap::new(),
             rasters: Arc::new(Mutex::new(RasterCache::new(RASTER_BUDGET / 2))),
         }
     }
@@ -220,8 +220,11 @@ impl Renderer {
                 id: layer.id.clone(),
                 version: layer.version.to_string(),
             };
-            let drawing = if let Some(drawing) = self.drawings.get(&key) {
-                drawing.clone()
+            let prepared = if let Some(cached) = self.layers.get_mut(&key) {
+                if cached.layer.as_ref() != layer {
+                    cached.layer = Arc::new(layer.clone());
+                }
+                cached.clone()
             } else {
                 let tree = usvg::Tree::from_str(&layer.svg, &usvg::Options::default())
                     .with_context(|| format!("Invalid drawing for element {}", layer.id))?;
@@ -232,18 +235,19 @@ impl Renderer {
                     tree,
                     meshes: Mutex::new(None),
                 });
-                self.drawings.insert(key.clone(), drawing.clone());
-                drawing
+                let prepared = PaintedLayer {
+                    layer: Arc::new(layer.clone()),
+                    drawing,
+                    key: key.clone(),
+                    rasters: self.rasters.clone(),
+                };
+                self.layers.insert(key.clone(), prepared.clone());
+                prepared
             };
-            active.insert(key.clone());
-            result.push(PaintedLayer {
-                layer: Arc::new(layer.clone()),
-                drawing,
-                key,
-                rasters: self.rasters.clone(),
-            });
+            active.insert(key);
+            result.push(prepared);
         }
-        self.drawings.retain(|key, _| active.contains(key));
+        self.layers.retain(|key, _| active.contains(key));
         self.rasters
             .lock()
             .map_err(|_| anyhow::anyhow!("Raster cache lock failed"))?
@@ -921,6 +925,41 @@ mod tests {
             &usvg::Options::default(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn unchanged_layers_reuse_preparation_and_metadata_changes_preserve_delivered_layers() {
+        let mut renderer = Renderer::new();
+        let mut layer: crate::ipc::Layer = serde_json::from_value(serde_json::json!({
+            "id":"shape","version":"first","x":10,"y":20,"width":100,"height":100,
+            "svg":"<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'><path d='M10 10H90V90H10Z'/></svg>"
+        })).unwrap();
+        let first = renderer
+            .prepare(std::slice::from_ref(&layer), 1.)
+            .unwrap()
+            .remove(0);
+        let unchanged = renderer
+            .prepare(std::slice::from_ref(&layer), 2.)
+            .unwrap()
+            .remove(0);
+        assert!(Arc::ptr_eq(&first.layer, &unchanged.layer));
+        layer.x = 80.;
+        layer.fixed_hole = Some([100., 40., 20., 10.]);
+        let moved = renderer
+            .prepare(std::slice::from_ref(&layer), 2.)
+            .unwrap()
+            .remove(0);
+        assert_eq!(moved.layer.x, 80.);
+        assert_eq!(moved.layer.fixed_hole, layer.fixed_hole);
+        assert_eq!(first.layer.x, 10.);
+        assert!(first.layer.fixed_hole.is_none());
+        assert!(Arc::ptr_eq(&first.drawing, &moved.drawing));
+        layer.version = serde_json::json!("second");
+        layer.svg = "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'><circle cx='50' cy='50' r='30'/></svg>".into();
+        let changed = renderer.prepare(&[layer], 2.).unwrap().remove(0);
+        assert!(!Arc::ptr_eq(&moved.drawing, &changed.drawing));
+        renderer.prepare(&[], 1.).unwrap();
+        assert!(renderer.layers.is_empty());
     }
 
     fn mesh_contains(path: &gpui::Path<Pixels>, x: f32, y: f32) -> bool {

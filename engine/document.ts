@@ -301,9 +301,12 @@ export class DocumentStore {
     if (failure) throw failure;
     return changed;
   }
-  private capture(): SavedState {
+  private capture({ viewportOnly = false } = {}): SavedState {
     if (!this.gesture && !this.textSession) this.history.observeAppState(this.appState());
-    return { document: clone(this.document), ui: clone(this.ui), contentHash: this.documentHash() };
+    // Scroll/viewport commands only write UI and app state. Keep scene rollback
+    // copies for every command that can call a source element mutator.
+    const document = viewportOnly ? { ...this.document, appState: clone(this.document.appState) } : clone(this.document);
+    return { document, ui: clone(this.ui), contentHash: this.documentHash() };
   }
   setAssetCatalogRevision(revision: string) {
     if (this.ui.assetCatalogRevision === revision) return false;
@@ -1948,7 +1951,7 @@ export class DocumentStore {
     const pointer = pointerRequest ? parseParams("ui.pointer", input) : null;
     const activeGesture = pointer && pointer.phase !== "down" ? this.gesture : null;
     const movingGesture = pointer?.phase === "move" ? this.gesture : null;
-    const before = movingGesture?.before ?? this.capture();
+    const before = movingGesture?.before ?? this.capture({ viewportOnly: method === "ui.scroll" || method === "set_viewport" });
     const beforeTheme = this.ui.theme, beforeZoom = this.ui.zoom, beforeEditingText = this.ui.editingTextId;
     const beforeDrawShapeViewport = this.drawShape?.pending ? [this.ui.scrollX, this.ui.scrollY, this.ui.width, this.ui.height, this.ui.scale].join(":") : null;
     const beforeVersion = pointerRequest ? getSceneVersion(this.document.elements) : null;
