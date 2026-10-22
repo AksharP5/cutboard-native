@@ -97,11 +97,22 @@ fn native_temporary_tool_shortcuts_return_to_previous_and_toolbar_choices_are_id
     service.call("undo", json!({}));
     service.call("save", json!({}));
     let platform = gpui_platform::current_platform(true);
-    let mut app = TestAppContext::build_with_text_system(
-        TestDispatcher::new(82),
-        Some("native_tool_toggle"),
-        platform.text_system(),
-    );
+    let dispatcher = TestDispatcher::new(82);
+    let mut app = if std::env::var_os("CUTBOARD_CAPTURE_DIR").is_some() {
+        TestAppContext::build_with_renderer(
+            dispatcher,
+            Some("native_tool_toggle"),
+            platform.text_system(),
+            Box::new(gpui_platform::current_headless_renderer),
+            assets::Assets,
+        )
+    } else {
+        TestAppContext::build_with_text_system(
+            dispatcher,
+            Some("native_tool_toggle"),
+            platform.text_system(),
+        )
+    };
     let _shutdown = QuitOnDrop(app.clone());
     text_input::register_fonts(app.text_system()).unwrap();
     app.update(text_input::bind_keys);
@@ -140,6 +151,42 @@ fn native_temporary_tool_shortcuts_return_to_previous_and_toolbar_choices_are_id
         &editor,
         "keyboard restores tool after repeated toolbar choice",
         |editor| editor.tool() == "rectangle",
+    );
+    draw(cx, &editor);
+    let selection = cx.debug_bounds("selection").unwrap().center();
+    cx.simulate_click(selection, Modifiers::none());
+    wait_for(cx, &editor, "toolbar selects the pointer", |editor| {
+        editor.tool() == "selection"
+    });
+    cx.simulate_keystrokes("v");
+    wait_for(
+        cx,
+        &editor,
+        "pointer shortcut remains selection",
+        |editor| editor.tool() == "selection",
+    );
+    draw(cx, &editor);
+    let selection = cx.debug_bounds("selection").unwrap().center();
+    cx.simulate_click(selection, Modifiers::none());
+    wait_for(
+        cx,
+        &editor,
+        "selected pointer click activates lasso",
+        |editor| editor.tool() == "lasso",
+    );
+    if let Some(directory) = std::env::var_os("CUTBOARD_CAPTURE_DIR") {
+        std::fs::create_dir_all(&directory).unwrap();
+        draw(cx, &editor);
+        cx.update(|window, _| window.render_to_image().unwrap())
+            .save(PathBuf::from(directory).join("selected-pointer-lasso.png"))
+            .unwrap();
+    }
+    cx.simulate_keystrokes("v");
+    wait_for(
+        cx,
+        &editor,
+        "pointer shortcut returns from lasso",
+        |editor| editor.tool() == "selection",
     );
     let state = service.call("get_state", json!({}));
     assert_eq!(state["dirty"], false);

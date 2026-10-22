@@ -165,7 +165,15 @@ impl Editor {
             row = row.child(
                 self.tool_button(tool, name, shortcut)
                     .flex_shrink_0()
-                    .on_click(cx.listener(move |editor, _, window, cx| {
+                    .on_click(cx.listener(move |editor, event, window, cx| {
+                        let tool = if tool == "selection"
+                            && editor.tool() == "selection"
+                            && !matches!(event, gpui::ClickEvent::Keyboard(_))
+                        {
+                            "lasso"
+                        } else {
+                            tool
+                        };
                         editor.tool_select(tool, window, cx)
                     }))
                     .on_key_down(

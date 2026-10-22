@@ -54,6 +54,8 @@ Arrow keys move a selection by one pixel, or five with Shift. With the grid enab
 
 Hover toolbar and inspector icons for their names and shortcuts, including numeric tool alternatives. Group and Ungroup appear in the inspector's Actions row when the current selection supports them.
 
+Click the active pointer tool to switch to lasso. Press V to return to selection.
+
 Ctrl+Alt+C copies the selected element's styles; Ctrl+Alt+V applies them to the selection in one Undo step. These shortcuts leave the system clipboard intact.
 
 Select an elbow arrow to show its segment knobs. Drag a knob to fix that segment's route; double-click it to restore automatic routing. Ctrl bypasses grid snapping. Each completed drag or reset is one Undo step. Agents can inspect `ui.linearMidpoints` in `get_state` and use `canvas_input` with the same pointer gestures.
