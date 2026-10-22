@@ -1,5 +1,7 @@
 import { expect, test } from "bun:test";
 import { loadImage } from "@napi-rs/canvas";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { mkdir, readFile, realpath } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { z } from "zod";
@@ -14,10 +16,11 @@ const elementSchema = z.object({ id: z.string(), type: z.string(), x: z.number()
 const sceneSchema = z.object({ elements: z.array(elementSchema) });
 const stateSchema = z.object({ enginePid: z.number().int().positive(), filePath: z.string(), revision: z.number(), dirty: z.boolean(), canUndo: z.boolean(), canRedo: z.boolean(), document: sceneSchema });
 
-test.skipIf(process.env.CUTBOARD_VERIFY_BUILT_RELEASE !== "1")("built release runs its bundled engine, locales, drawing history, save and PNG export", async () => {
+test.skipIf(process.env.CUTBOARD_VERIFY_BUILT_RELEASE !== "1")("built release shares its bundled CLI/MCP engine, locales, drawing history, save and PNG export", async () => {
   const workspace = await releaseWorkspace("cutboard-built-release-");
   let launchAttempted = false, stopped = false;
   let daemonPid: number | undefined;
+  let mcp: Client | undefined;
   try {
     const release = await stageRelease({ sourceRoot: resolve(import.meta.dir, ".."), releasesRoot: join(workspace.directory, "releases") });
     const bun = join(release.root, "bin/bun"), file = join(workspace.directory, "drawing.excalidraw"), socket = join(workspace.directory, "engine.sock");
@@ -61,6 +64,11 @@ test.skipIf(process.env.CUTBOARD_VERIFY_BUILT_RELEASE !== "1")("built release ru
     expect(service).toMatchObject({ ...expectedRuntime, socketPath: socket, filePath: file });
     const { socketPath: _socketPath, ...initialPing } = service;
     expect(serviceSchema.parse(await cli("ping"))).toEqual(initialPing);
+    mcp = new Client({ name: "cutboard-built-release", version: "1.0.0" });
+    await mcp.connect(new StdioClientTransport({ command: bun, args: [join(release.root, "agent/cli.ts"), "--socket", socket, "--file", file, "--no-start", "mcp"], cwd: workspace.directory,
+      env: Object.fromEntries(Object.entries(environment).filter((entry): entry is [string, string] => typeof entry[1] === "string")), stderr: "pipe" }));
+    expect((await mcp.listTools()).tools.map(tool => tool.name)).toEqual(expect.arrayContaining(["canvas_input", "asset_search", "asset_import", "asset_place"]));
+    expect(serviceSchema.parse((await mcp.callTool({ name: "ping", arguments: {} })).structuredContent)).toEqual(initialPing);
 
     const locales = z.object({ language: z.object({ code: z.string() }), translations: z.record(z.string(), z.string()) });
     expect(locales.parse(await cli("get_locales")).language.code).toBe("en");
@@ -75,7 +83,8 @@ test.skipIf(process.env.CUTBOARD_VERIFY_BUILT_RELEASE !== "1")("built release ru
     const drawing = sceneSchema.parse(await cli("get_scene"));
     expect(drawing.elements.map(element => element.id).sort()).toEqual(["release-box", ...textIds].sort());
     expect(drawing.elements.find(element => element.id === textIds[0])?.text).toBe("Bundled release");
-    await cli("undo");
+    expect(sceneSchema.parse((await mcp.callTool({ name: "get_scene", arguments: {} })).structuredContent)).toEqual(drawing);
+    expect((await mcp.callTool({ name: "undo", arguments: {} })).isError).not.toBe(true);
     expect(sceneSchema.parse(await cli("get_scene")).elements.map(element => element.id)).toEqual(["release-box"]);
     expect(stateSchema.parse(await cli("get_state"))).toMatchObject({ dirty: true, canRedo: true });
     await cli("redo");
@@ -99,6 +108,7 @@ test.skipIf(process.env.CUTBOARD_VERIFY_BUILT_RELEASE !== "1")("built release ru
     expect((await readFile(`/proc/${daemonPid}/cmdline`, "utf8")).split("\0").filter(Boolean)).toEqual([bun, join(release.root, "engine/server.ts"), "--socket", socket, "--file", file]);
     expect(await realpath(`/proc/${daemonPid}/exe`)).toBe(bun);
     expect(await realpath(`/proc/${daemonPid}/cwd`)).toBe(release.root);
+    await mcp.close(); mcp = undefined;
     process.kill(daemonPid, "SIGTERM");
     for (let attempt = 0; attempt < 100; attempt++) {
       const status = await readFile(`/proc/${daemonPid}/status`, "utf8").catch(error => { if (error.code !== "ENOENT") throw error; return ""; });
@@ -107,6 +117,7 @@ test.skipIf(process.env.CUTBOARD_VERIFY_BUILT_RELEASE !== "1")("built release ru
     }
     expect(stopped, `Fixture engine ${daemonPid} did not stop`).toBe(true);
   } finally {
+    await mcp?.close();
     if (!launchAttempted || stopped) await workspace.cleanup();
     else console.error(`Built-release fixture preserved at ${workspace.directory}; engine PID ${daemonPid ?? "unknown"} was not proven stopped. Inspect it before cleanup.`);
   }
