@@ -1,6 +1,17 @@
-use super::native_tests::{QuitOnDrop, Service, draw, wait_for};
+use super::native_tests::{QuitOnDrop, Service, click, draw, wait_for};
 use super::*;
 use gpui::{AppContext, Modifiers, TestAppContext, TestDispatcher};
+
+fn capture(cx: &mut gpui::VisualTestContext, editor: &gpui::Entity<Editor>, name: &str) {
+    let Some(directory) = std::env::var_os("CUTBOARD_CAPTURE_DIR") else {
+        return;
+    };
+    std::fs::create_dir_all(&directory).unwrap();
+    draw(cx, editor);
+    cx.update(|window, _| window.render_to_image().unwrap())
+        .save(PathBuf::from(directory).join(format!("{name}.png")))
+        .unwrap();
+}
 
 #[test]
 fn native_q_and_toolbar_lock_repeat_drawing_then_restore_selection_without_extra_undo() {
@@ -174,13 +185,7 @@ fn native_temporary_tool_shortcuts_return_to_previous_and_toolbar_choices_are_id
         "selected pointer click activates lasso",
         |editor| editor.tool() == "lasso",
     );
-    if let Some(directory) = std::env::var_os("CUTBOARD_CAPTURE_DIR") {
-        std::fs::create_dir_all(&directory).unwrap();
-        draw(cx, &editor);
-        cx.update(|window, _| window.render_to_image().unwrap())
-            .save(PathBuf::from(directory).join("selected-pointer-lasso.png"))
-            .unwrap();
-    }
+    capture(cx, &editor, "selected-pointer-lasso");
     cx.simulate_keystrokes("v");
     wait_for(
         cx,
@@ -188,6 +193,22 @@ fn native_temporary_tool_shortcuts_return_to_previous_and_toolbar_choices_are_id
         "pointer shortcut returns from lasso",
         |editor| editor.tool() == "selection",
     );
+    click(cx, &editor, "menu");
+    assert!(cx.read_entity(&editor, |editor, _| editor.menu));
+    click(cx, &editor, "more-tools");
+    wait_for(
+        cx,
+        &editor,
+        "More tools dismisses the main menu",
+        |editor| editor.more_tools && !editor.menu,
+    );
+    capture(cx, &editor, "more-tools-after-main-menu");
+    click(cx, &editor, "menu");
+    wait_for(cx, &editor, "main menu dismisses More tools", |editor| {
+        editor.menu && !editor.more_tools
+    });
+    click(cx, &editor, "menu");
+    assert!(!cx.read_entity(&editor, |editor, _| editor.menu));
     let state = service.call("get_state", json!({}));
     assert_eq!(state["dirty"], false);
     assert_eq!(state["canUndo"], false);

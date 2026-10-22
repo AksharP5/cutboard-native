@@ -99,7 +99,7 @@ impl Editor {
             )
             .collect::<Vec<_>>();
         let active_extra = hidden.iter().find(|(tool, _, _)| *tool == self.tool());
-        let more_label = self.locale.text("labels.more_options", "More options");
+        let more_label = self.locale.text("toolBar.extraTools", "More tools");
         let more_bounds = Bounds::new(
             point(
                 px(layout.left + layout.width - ROW_INSET - TOOL_SIZE),
@@ -216,6 +216,7 @@ impl Editor {
                 self.button("more-tools", "", self.more_tools || active_extra.is_some())
                     .debug_selector(|| "more-tools".into())
                     .aria_label(accessible)
+                    .tooltip(tooltip::builder(more_label.clone()))
                     .aria_selected(active_extra.is_some())
                     .size(px(TOOL_SIZE))
                     .p_0()

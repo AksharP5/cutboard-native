@@ -3261,6 +3261,10 @@ impl Render for Editor {
             root = root.child(self.project_panel(window, cx));
         }
         if self.menu {
+            let trigger = Bounds::new(
+                point(window.rem_size(), window.rem_size()),
+                size(px(36.), px(36.)),
+            );
             let mut menu = div()
                 .id("main-menu")
                 .debug_selector(|| "main-menu".into())
@@ -3277,7 +3281,14 @@ impl Render for Editor {
                 .bg(rgb(p.panel))
                 .rounded_lg()
                 .border_1()
-                .border_color(rgb(p.border));
+                .border_color(rgb(p.border))
+                .on_mouse_down_out(cx.listener(move |editor, event: &MouseDownEvent, _, cx| {
+                    // Let the trigger's click toggle the menu after outside-press capture.
+                    if !trigger.contains(&event.position) {
+                        editor.menu = false;
+                        cx.notify();
+                    }
+                }));
             menu = menu
                 .child(
                     self.button("new-drawing", "New drawing...", false)

@@ -313,7 +313,7 @@ fn native_style_shortcuts_preserve_clipboard_elements_and_one_step_history() {
     );
 }
 
-fn click(cx: &mut VisualTestContext, editor: &Entity<Editor>, selector: &'static str) {
+pub(super) fn click(cx: &mut VisualTestContext, editor: &Entity<Editor>, selector: &'static str) {
     draw(cx, editor);
     let bounds = cx
         .debug_bounds(selector)

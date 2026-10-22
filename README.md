@@ -38,7 +38,7 @@ Creation refuses existing files, active unsaved owners, and recovery journals. T
 
 Save As also protects live owners and recovery drafts, even with `force`. Editable exports require a new destination; use Save with explicit `force` to replace a closed drawing after resolving its recovery data. Exports cannot replace the current drawing. Repeated PNG/SVG exports can replace their image output without changing the saved drawing or its Undo history.
 
-Installation adds **Cutboard Native** to Omarchy's Apps menu, available through Super+Space. Narrow windows keep additional tools in **More options**.
+Installation adds **Cutboard Native** to Omarchy's Apps menu, available through Super+Space. Narrow windows keep additional tools in **More tools**.
 
 Installation copies the native executable, exact Bun executable, dependencies, pinned upstream source, fonts, icons and browser helper into a read-only release under `$XDG_DATA_HOME/cutboard-native/releases`. The launcher names that exact release. Source edits and later installations leave existing releases intact. System GTK/WebKit and Chromium prerequisites still apply.
 
