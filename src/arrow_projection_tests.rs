@@ -338,6 +338,9 @@ fn native_arrow_label_gpu_keeps_independent_source_origins_and_raw_holes() {
             cx.simulate_keystrokes("escape");
             wait_for(cx, &editor, "unchanged label edit closed", |e| {
                 e.dialog.is_none()
+                    && e.snapshot
+                        .as_ref()
+                        .is_some_and(|state| state.ui["textSessionId"].is_null())
             });
             service.call("select", json!({"ids":[]}));
         }
