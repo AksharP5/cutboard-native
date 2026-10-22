@@ -156,6 +156,8 @@ Toolbar and property icons now expose localized names through GPUI tooltips. Too
 
 The native inspector now includes arbitrary color/numeric field editing, generated upstream font choices, text alignment/line height, roundness, arrowheads/types, geometry, ordering, grouping, locks, alignment/distribution, frame naming, native crop mode/reset, and mixed-selection display. The native color picker has pointer/keyboard/hex tests; the actual Editor test covers hex editing, canvas eyedropper, and one undoable color draft. Representative source action effects and undo are exercised by the action matrix. These do not establish every control's real-window behavior, all mixed-selection invariants, or crop-handle semantics. Passing arbitrary fields through `set_style` is not equivalent to all upstream property invariants.
 
+Ctrl+Alt+C/V now reaches the pinned source Copy/Paste styles actions through both native keys and public canvas input, including Shift-modified variants. [Engine comparisons](../tests/style-shortcuts.test.ts) and the [native shortcut regression](../src/native_tests.rs) verify source-matching styles, unchanged element IDs/count and native clipboard, plus one-step Undo/Redo. Active freehand drafts retain ownership and accept further samples; Cancel removes the entire draft, and release remains one undoable stroke. Foreign style actions and shortcuts return `BUSY` without changing the drawing or revision. The headless GPU capture was visually checked; physical key delivery remains open.
+
 Acceptance: apply every property action to the relevant element types and mixed selections, verify defaults for newly drawn elements, copy/paste styles, and compare geometry after font, roundness, arrow type, and shape changes. Source: [actionProperties](../upstream/excalidraw/packages/excalidraw/actions/actionProperties.tsx), [actionStyles](../upstream/excalidraw/packages/excalidraw/actions/actionStyles.ts), [ConvertElementTypePopup](../upstream/excalidraw/packages/excalidraw/components/ConvertElementTypePopup.tsx).
 
 ### E07. Ordering, grouping, alignment, distribution, and locks: OPEN
@@ -400,6 +402,20 @@ The same 5,000-element engine `execute(ui.pointer)` fixture measured:
 
 Each case uses 60 samples after warm-up at zoom/DPR 1. Unchanged hover retains one revision; label enter/leave publishes cursor changes. These measure the engine command, excluding snapshots, painting and physical input; they do not establish full-frame latency.
 
+Viewport-only transactions now copy app/UI state while retaining unchanged elements, files and document extensions. Content edits keep full rollback copies. [Viewport regressions](../tests/viewport-commands.test.ts) cover ownership, cancellation, active drafts, recovery, redo, rollback and saved settings. Matched mixed-scene `bun scripts/benchmark.ts --commands 1000 5000` measurements were:
+
+| Engine command | Before median / p95 | After median / p95 |
+| --- | --- | --- |
+| Pan, 1,000 elements | 6.35 / 9.43 ms | 1.00 / 3.60 ms |
+| Pan, 5,000 elements | 35.36 / 56.77 ms | 3.71 / 12.87 ms |
+| Set viewport, 5,000 elements | 31.90 / 39.37 ms | 3.46 / 13.55 ms |
+
+These measure `DocumentStore.execute`, excluding RPC, snapshots, painting and file I/O. Source scene construction during drawing remains costly.
+
+Native snapshots share unchanged canonical document data, copy on content changes, and reuse prepared layer descriptors. Empty record patches avoid rebuilding unchanged lists. [Native mirror and renderer tests](../src/ipc.rs) verify that later edits cannot mutate already delivered scenes or layers. An optimized native component benchmark with 1,000 rectangles and one 960×960 PNG reduced merge median/p95 from 0.912/1.649 to 0.016/0.032 ms, snapshot copy from 2.270/3.953 to 0.064/0.095 ms, and layer preparation from 0.660/0.989 to 0.401/0.639 ms. With 5,000 selected rectangles, copy fell from 13.501/16.284 to 4.485/5.307 ms; layer preparation remained about 4.5 ms median. These 60-sample fixtures send full UI records, including outlines, rather than the compact outline/embed protocol negotiated by native subscriptions. They exclude decoding, RPC, layout, painting and physical input; they are not frame-latency measurements. [Fixture generation](../scripts/benchmark-native.ts) and the ignored `benchmark_unchanged_drawing_updates` test reproduce the workload.
+
+The inspector now builds one ID set and preserves scene order when collecting selected elements and their bound labels. An extracted production-filter benchmark with 5,000 selected elements fell from 65.72 to 0.67 ms median. [Selection regressions](../src/properties.rs) verify ordering, bound-label inclusion and deleted-element exclusion. This excludes control construction, GPUI layout and painting.
+
 Acceptance: measure startup, memory, input latency, request bytes, redraw/raster work, export cost, and undo on realistic image-heavy and large diagrams. Drag continuously while another client reads/edits, confirm bounded queues and responsive input, and run a sustained session. Fix measured costs with compact updates or coalesced pointer work before claiming native performance. Avoid a synthetic tiny scene as the only benchmark.
 
 ## Hosted and browser-specific behavior
@@ -419,6 +435,8 @@ Verified subset: five [asset tests](../tests/assets.test.ts), dynamic MCP schema
 [CLI/MCP acceptance](../tests/asset-acceptance.test.ts) also verifies relative-path image import, catalog reuse after removing the original input, exported PNG pixels, interleaved edits, and insertion-specific undo. The optional public-network case passed with actual logo search, preview decoding, remote import and export; it runs with `CUTBOARD_PUBLIC_ASSET_ACCEPTANCE=1` and stays outside network-independent default verification.
 
 Four [controlled Codex-process tests](../tests/asset-research.test.ts) verify query/context-only arguments and an empty temporary workspace except for the output schema, auth-expired/offline/nonzero diagnostics, malformed/incomplete/missing output rejection, and cancellation cleanup. A child that ignores SIGTERM is force-stopped after one second; the caller retains its cancellation reason and the temporary workspace is removed. These fixtures use no real authentication or network requests. A [native IPC transport test](../src/ipc.rs) holds an import response while pointer/get-state requests complete through the same client, checks correlated success/error results, and verifies close cancels the auxiliary connection without replay.
+
+Identical remote imports now retain existing image/metadata files and the catalog revision. Eight repeated imports fell from eight image replacements, eight metadata replacements and eight notifications to zero each. [Store regressions](../tests/asset-store.test.ts) also verify changed provenance, concurrent imports, damaged-cache repair, cancellation before publication, and retention of download cancellation reasons. Repeated remote imports still download/decode; `asset_place` reuses the saved asset without that work.
 
 Acceptance still open: real Wayland search/result selection/cancel/focus; agent import while a visible pane and human edit remain active; actual-provider auth expiry/offline recovery; ambiguous identities beyond the regression cases; image quality/transparency across real examples. Search candidates with failed previews remain explicitly warned and must not be treated as verified usable files. Local application scope does not mean private diagram contents should be sent to public search without the user's chosen query/context.
 

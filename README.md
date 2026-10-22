@@ -54,6 +54,8 @@ Arrow keys move a selection by one pixel, or five with Shift. With the grid enab
 
 Hover toolbar and inspector icons for their names and shortcuts, including numeric tool alternatives. Group and Ungroup appear in the inspector's Actions row when the current selection supports them.
 
+Ctrl+Alt+C copies the selected element's styles; Ctrl+Alt+V applies them to the selection in one Undo step. These shortcuts leave the system clipboard intact.
+
 Select an elbow arrow to show its segment knobs. Drag a knob to fix that segment's route; double-click it to restore automatic routing. Ctrl bypasses grid snapping. Each completed drag or reset is one Undo step. Agents can inspect `ui.linearMidpoints` in `get_state` and use `canvas_input` with the same pointer gestures.
 
 Drag a selected arrow's label to move it along a straight, curved or elbow path. The grab offset is preserved, grid snapping does not shift the label, and the endpoints stay bound. Agents can inspect `ui.arrowLabelDrag` for the label's source bounds and grab cursor, then use `canvas_input` through one persistent CLI or MCP connection. Each completed drag is one Undo step; Escape cancels it.
@@ -321,7 +323,17 @@ Source drawing feedback has separate GPU checks: run `cargo test native_source_s
 
 The test root is limited to this project's tests. Excalidraw's own browser tests require its separate Vitest/browser setup and are not silently run under Bun.
 
-The built-release check stages a private runtime and verifies its actual bundled CLI, native runtime identity, locale, saved drawing, PNG export and owner shutdown. It runs after the native release build in CI; ordinary source-only tests skip it.
+The built-release check stages a private runtime and verifies its actual bundled CLI and MCP share one engine, native runtime identity, locale, saved drawing, PNG export and owner shutdown. It runs after the native release build in CI; ordinary source-only tests skip it.
+
+Measure command execution with `bun scripts/benchmark.ts --commands 1000 5000`. For the native merge/copy/preparation workload, generate a source fixture and run the ignored component benchmark:
+
+```sh
+bun scripts/benchmark-native.ts /tmp/cutboard-native-fixtures.json
+CUTBOARD_NATIVE_BENCHMARK_FIXTURE=/tmp/cutboard-native-fixtures.json CARGO_PROFILE_TEST_OPT_LEVEL=2 cargo test benchmark_unchanged_drawing_updates -- --ignored --nocapture
+rm /tmp/cutboard-native-fixtures.json
+```
+
+This native benchmark sends full UI records and excludes decoding, IPC, GPUI layout and painting. See the parity ledger for measured results and remaining performance work. Temporary packaged test runtimes are removed after their owners stop; retained verification receipts do not require keeping their build directories.
 
 ## Local state
 
