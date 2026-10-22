@@ -41,7 +41,7 @@ async function benchmarkCommands(count: number) {
         await command(store, index);
         if (index >= warmup) elapsed.push(performance.now() - start);
       }
-      console.log(JSON.stringify({ mode: "commands", scope, elements: count, name, warmup, samples, ...statistics(elapsed) }));
+      console.log(JSON.stringify({ mode: "commands", scope, elements: count, name, warmup, samples, totalMs: +elapsed.reduce((sum, value) => sum + value, 0).toFixed(2), ...statistics(elapsed) }));
     } finally { store.dispose(); }
   };
   await run("pan", async () => {}, store => store.execute("ui.scroll", { deltaX: 2, deltaY: -3 }, owner));
@@ -58,6 +58,13 @@ async function benchmarkCommands(count: number) {
     await store.execute("set_tool", { tool: "freedraw" }, owner);
     await store.execute("ui.pointer", { phase: "down", x: -600, y: -600, pressure: .2 }, owner);
   }, (store, index) => store.execute("ui.pointer", { phase: "move", x: -600 + index / 4, y: -600 + Math.sin(index / 12) * 50, pressure: (index % 9 + 1) / 10 }, owner), 1419, 0);
+  const moves = Array.from({ length: 1419 }, (_, index) => ({
+    x: -600 + index / 4, y: -600 + Math.sin(index / 12) * 50, pressure: (index % 9 + 1) / 10,
+  }));
+  await run("long-freehand-chunk", async store => {
+    await store.execute("set_tool", { tool: "freedraw" }, owner);
+    await store.execute("ui.pointer", { phase: "down", x: -600, y: -600, pressure: .2 }, owner);
+  }, (store, index) => store.execute("ui.pointer_moves", { moves: moves.slice(index * 64, (index + 1) * 64) }, owner), Math.ceil(moves.length / 64), 0);
 }
 
 for (const count of counts.length ? counts : [1000, 5000]) {

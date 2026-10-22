@@ -1225,7 +1225,7 @@ export class DocumentStore {
       endArrowhead: state.currentItemEndArrowhead, roundness: state.currentItemRoundness });
     return { enginePid: process.pid, revision: this.revision, document: cloneDocument ? clone(this.document) : this.document, ui: { ...ui, shapeActions, generationJobs: this.generations.list("local").map(({ owned: _owned, ...job }) => job), gridLines: this.ui.gridSize ? gridDisplayList({ width: this.ui.width, height: this.ui.height, zoom: this.ui.zoom, scrollX: this.ui.scrollX, scrollY: this.ui.scrollY, theme: this.ui.theme, gridSize: this.ui.gridSize, gridStep: state.gridStep, scale: this.ui.scale }) : [], embeds, fontPreview: this.fontPreview ? { fontFamily: this.fontPreview.fontFamily, skipped: this.fontPreview.skipped } : null, selectionOutlines, editingGroupId: state.editingGroupId, selectedGroupIds: state.selectedGroupIds, editingTextGeometry, editingTextStyle, editingLayer, editingTextLayer, textFeedbackLayer, linearFeedbackLayer, hints: nativeHints(state, scene, this.modifiers, this.selectionTool(), this.gesture?.handle), editingTextColor: editingText ? tinycolor(applyDarkModeFilter(editingText.strokeColor, this.ui.theme === "dark")).toHex8String() : undefined, selectionBounds: selected.length ? getCommonBounds(selected) : null, selectionAngle: selected.length === 1 ? selected[0]!.angle : 0, croppingElementId: this.document.appState.croppingElementId ?? null, handles: this.selectionHandles(elements, state), linearPoints: this.linearPoints(elements, state), linearMidpoints: this.linearMidpoints(elements, state), background: documentBackground({ ...this.document.appState, theme: this.ui.theme }) }, layers: this.rendered.layers, filePath: this.filePath, dirty: this.dirty, persistenceError: this.preferencesError ?? this.persistenceError, recovery: this.recovery, canUndo: this.history.canUndo, canRedo: this.history.canRedo };
   }
-  async execute(methodName: string, input: unknown = {}, context?: { clientId: string }, activation?: ToolActivation): Promise<unknown> {
+  async execute(methodName: string, input: unknown = {}, context?: { clientId: string }, activation?: ToolActivation, freehandScene?: () => Scene): Promise<unknown> {
     this.expireOpacityPreview();
     if (methodName === "ui.pointer_moves") {
       const { moves, expectedRevision } = parseParams("ui.pointer_moves", input);
@@ -1236,8 +1236,11 @@ export class DocumentStore {
         throw new EngineError("BUSY", "Pointer samples require this connection's active free draw stroke.");
       }
       let result: unknown;
+      let scene: Scene | undefined;
+      // A chunk changes only freehand geometry; its membership and ordering stay fixed.
+      const getScene = () => scene ??= this.scene();
       // Retain every source sample, while the server publishes only the completed chunk.
-      for (const move of moves) result = await this.execute("ui.pointer", { ...move, phase: "move" }, context);
+      for (const move of moves) result = await this.execute("ui.pointer", { ...move, phase: "move" }, context, undefined, getScene);
       return result;
     }
     if (methodName === "preview_opacity") return this.previewOpacity(parseParams("preview_opacity", input), context?.clientId ?? "local");
@@ -1258,7 +1261,7 @@ export class DocumentStore {
     const previousRevision = this.revision, previousTool = this.ui.tool;
     const preview = this.fontPreview, previewContext = preview ? this.fontPreviewContext() : null;
     const previewHash = preview ? this.documentHash() : null;
-    const result = await this.executeCommand(methodName, input, context, activation);
+    const result = await this.executeCommand(methodName, input, context, activation, freehandScene);
     const stoppedGenerations = await this.generations.reconcile();
     if (stoppedGenerations.length && this.revision === previousRevision) this.revision++;
     const embedChanged = previousTool !== this.ui.tool || methodName === "set_tool" || methodName === "discard_changes" || methodName === "import_file" || methodName === "cancel_gesture" || methodName === "begin_text_edit" || methodName === "get_context_menu"
@@ -1347,7 +1350,7 @@ export class DocumentStore {
     this.document.appState = { ...this.document.appState, textToolHover: hover };
     return true;
   }
-  private async executeCommand(methodName: string, input: unknown = {}, context?: { clientId: string }, activation?: ToolActivation): Promise<unknown> {
+  private async executeCommand(methodName: string, input: unknown = {}, context?: { clientId: string }, activation?: ToolActivation, freehandScene?: () => Scene): Promise<unknown> {
     if (!validMethods.has(methodName)) throw new EngineError("METHOD_NOT_FOUND", `Unknown command: ${methodName}`);
     const method = methodName as Method;
     const params = parseParams(method, input);
@@ -1975,7 +1978,7 @@ export class DocumentStore {
           if (!file) throw new EngineError("NOT_FOUND", "The image source is missing.");
           const decoded = await loadImage(file.dataURL); this.imageSizes.set(image.fileId, { width: decoded.width, height: decoded.height });
         }
-        result = await this.pointer(pointer!, before, owner);
+        result = await this.pointer(pointer!, before, owner, freehandScene);
         if (pointer!.phase === "down" && this.gesture) this.gesture.owner = owner;
         if (result && typeof result === "object" && "finalizeLinear" in result) return this.execute("run_action", { name: "finalize" }, context);
         if (pointer!.phase === "down") {
@@ -2635,7 +2638,7 @@ export class DocumentStore {
     if (p.phase === "up") this.setLinearEditor({ ...nextEditor, lastCommittedPoint: current.points.at(-1)! });
     return {};
   }
-  private async pointer(p: Params<"ui.pointer">, beforeState?: SavedState, owner = "local") {
+  private async pointer(p: Params<"ui.pointer">, beforeState?: SavedState, owner = "local", freehandScene?: () => Scene) {
     this.lastPointer = { x: p.x, y: p.y };
     const state = this.appState();
     if (p.phase === "move") {
@@ -2905,7 +2908,10 @@ export class DocumentStore {
     if (gesture.kind === "create" && gesture.draftId) {
       const el = this.require(gesture.draftId);
       if (el.type === "freedraw") {
-        gesture.points!.push([dx, dy]); this.patch(el.id, { points: gesture.points, pressures: [...el.pressures, p.pressure ?? 0.5].slice(-gesture.points!.length), simulatePressure: p.pressure === undefined, width: Math.max(1, Math.abs(dx)), height: Math.max(1, Math.abs(dy)) }, false);
+        gesture.points!.push([dx, dy]);
+        const scene = freehandScene?.();
+        this.patch(el.id, { points: gesture.points, pressures: [...el.pressures, p.pressure ?? 0.5].slice(-gesture.points!.length), simulatePressure: p.pressure === undefined, width: Math.max(1, Math.abs(dx)), height: Math.max(1, Math.abs(dy)) }, false, scene);
+        if (scene) this.install(scene);
       } else if (el.type === "arrow" || el.type === "line") {
         this.moveLinearPointer(p, x, y);
       } else {
