@@ -1380,8 +1380,10 @@ export class DocumentStore {
     if (enteringViewMode) await this.finishEditingForViewMode();
     if (this.gesture) {
       const pointer = method === "ui.pointer" ? parseParams("ui.pointer", input) : null;
+      const key = method === "ui.key" ? parseParams("ui.key", input) : null;
       const competing = owner !== this.gesture.owner;
-      if (competing && (method === "cancel_gesture" || pointer && (pointer.phase !== "down" || this.ui.multiElementId))) throw new EngineError("BUSY", "This gesture belongs to another connected client.");
+      if (competing && (method === "cancel_gesture" || pointer && (pointer.phase !== "down" || this.ui.multiElementId)
+        || key?.ctrl && key.alt && ["c", "v"].includes(key.key.toLowerCase()))) throw new EngineError("BUSY", "This gesture belongs to another connected client.");
       if (pointer?.phase === "down" && !this.ui.multiElementId || competing && method === "ui.key" && !lockShortcut) {
         if (pointer?.phase === "down" && this.gesture.kind === "erase") this.commitErasure();
         if (this.ui.multiElementId) await this.execute("finalize", {}, context); else this.finishGesture();
@@ -1396,7 +1398,9 @@ export class DocumentStore {
       const action = parseParams("run_action", input);
       return this.formatText([parseTextFormattingAction(action.name, action.data)]);
     }
-    const preserveInteraction = ["get_font_picker", "set_font_top_picks", "get_generations", "generation_partial", "generation_finish", "generation_cancel", "generation_claim", "get_embeds", "set_active_embed", "ui.embed_fullscreen", "preview_font", "ping", "commands", "get_actions", "get_context_menu", "select_link_target", "set_link_url", "confirm_element_link", "cancel_element_link", "get_tools", "get_locales", "set_language", "inspect_file", "follow_link", "get_color_palette", "sample_color", "get_stats", "search", "set_interface", "subscribe", "get_state", "get_scene", "get_selection", "library_get", "library_add", "library_remove", "library_import", "asset_search", "asset_list", "asset_cancel", "export_file", "library_export", "chart_preview", "chart_close", "ui.key", "ui.pointer", "ui.animate", "set_viewport", "ui.scroll", "set_tool_lock", "begin_text_edit", "update_text", "finish_text_edit", "cancel_gesture", "finalize", "discard_changes"].includes(method)
+    const styleAction = method === "run_action" && ["copyStyles", "pasteStyles"].includes(parseParams("run_action", input).name);
+    if (styleAction && this.gesture && this.gesture.owner !== owner) throw new EngineError("BUSY", "This gesture belongs to another connected client.");
+    const preserveInteraction = styleAction && !!this.gesture || ["get_font_picker", "set_font_top_picks", "get_generations", "generation_partial", "generation_finish", "generation_cancel", "generation_claim", "get_embeds", "set_active_embed", "ui.embed_fullscreen", "preview_font", "ping", "commands", "get_actions", "get_context_menu", "select_link_target", "set_link_url", "confirm_element_link", "cancel_element_link", "get_tools", "get_locales", "set_language", "inspect_file", "follow_link", "get_color_palette", "sample_color", "get_stats", "search", "set_interface", "subscribe", "get_state", "get_scene", "get_selection", "library_get", "library_add", "library_remove", "library_import", "asset_search", "asset_list", "asset_cancel", "export_file", "library_export", "chart_preview", "chart_close", "ui.key", "ui.pointer", "ui.animate", "set_viewport", "ui.scroll", "set_tool_lock", "begin_text_edit", "update_text", "finish_text_edit", "cancel_gesture", "finalize", "discard_changes"].includes(method)
       || method === "run_action" && activation?.bucketColorCycle === true && parseParams("run_action", input).name === "changeBucketFillBackgroundColor";
     if (this.textSession && !preserveInteraction && method !== "set_tool") throw new EngineError("BUSY", `Text element ${this.textSession.elementId} is being edited. Finish or cancel that text session before editing the document.`);
     if (this.textSession && this.textSession.owner !== owner && ["preview_font", "ui.key", "ui.pointer", "update_text", "finish_text_edit", "set_tool", "set_tool_lock", "finalize"].includes(method) && !(method === "finish_text_edit" && parseParams("finish_text_edit", input).takeover)) throw new EngineError("BUSY", "This text edit belongs to another connected client. Finish it with takeover:true before starting another edit.");
@@ -1693,9 +1697,11 @@ export class DocumentStore {
           } else if (state.openDialog?.name !== "elementLinkSelector") delete this.ui.elementLink;
           this.syncStyle(state);
           assertElementMetadata(this.document.elements);
-          const captured = this.history.capture(this.document, { appState: this.appState(), action: pendingLinear ? "IMMEDIATELY" : result.captureUpdate });
-          this.document = captured.document;
-          if (captured.recorded || result.captureUpdate === "EVENTUALLY") this.checkpointNeeded = true;
+          if (!(styleAction && this.gesture)) {
+            const captured = this.history.capture(this.document, { appState: this.appState(), action: pendingLinear ? "IMMEDIATELY" : result.captureUpdate });
+            this.document = captured.document;
+            if (captured.recorded || result.captureUpdate === "EVENTUALLY") this.checkpointNeeded = true;
+          }
           this.revision++; this.refreshDirty();
           return { applied: true, revision: this.revision };
         } catch (error) { this.restore(rollback); if (pendingLinear) this.gesture = pendingLinear; throw error; }
@@ -1769,9 +1775,9 @@ export class DocumentStore {
             if (isFrameLikeElement(element)) return { editFrameId: element.id, name: element.name ?? "", revision: this.revision };
           }
         }
-        if (!this.textSession && !(this.gesture && p.key.toLowerCase() === "escape") && !["left", "right", "up", "down", "arrowleft", "arrowright", "arrowup", "arrowdown"].includes(p.key.toLowerCase()) && !(p.ctrl && ["c", "x", "v"].includes(p.key.toLowerCase()))) {
+        if (!this.textSession && !(this.gesture && p.key.toLowerCase() === "escape") && !["left", "right", "up", "down", "arrowleft", "arrowright", "arrowup", "arrowdown"].includes(p.key.toLowerCase()) && !(p.ctrl && !p.alt && ["c", "x", "v"].includes(p.key.toLowerCase()))) {
           const shortcut = await resolveShortcut({ elements: this.document.elements, appState: this.appState() }, p);
-          if (shortcut && "action" in shortcut) return this.execute("run_action", { name: shortcut.action });
+          if (shortcut && "action" in shortcut) return this.execute("run_action", { name: shortcut.action }, context);
           if (shortcut && "tool" in shortcut && (!this.ui.viewMode || shortcut.tool === "hand" || shortcut.tool === "laser")) {
             const state = this.appState();
             if (state.newElement || state.selectionElement || state.selectedElementsAreBeingDragged

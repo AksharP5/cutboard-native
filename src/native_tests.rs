@@ -207,6 +207,112 @@ fn native_arrow_nudge_release_repairs_bindings_in_one_undo() {
     );
 }
 
+#[test]
+fn native_style_shortcuts_preserve_clipboard_elements_and_one_step_history() {
+    let service = Service::start();
+    service.call("create_elements", json!({"elements":[
+        {"id":"source","type":"rectangle","x":300,"y":200,"width":100,"height":80,
+         "strokeColor":"#e03131","backgroundColor":"#ffc9c9","strokeWidth":4,"strokeStyle":"dashed","roughness":2,"opacity":70},
+        {"id":"target","type":"rectangle","x":600,"y":200,"width":100,"height":80,
+         "strokeColor":"#1971c2","backgroundColor":"transparent","strokeWidth":1,"strokeStyle":"solid","roughness":0,"opacity":100}
+    ]}));
+    service.call("select", json!({"ids":["source"]}));
+    service.call("run_action", json!({"name":"copyStyles"}));
+    service.call("select", json!({"ids":["target"]}));
+    service.call("run_action", json!({"name":"pasteStyles"}));
+    let expected = element_content(&service.call("get_scene", json!({})));
+    service.call("undo", json!({}));
+    let baseline = element_content(&service.call("get_scene", json!({})));
+    service.call("select", json!({"ids":["source"]}));
+    let platform = gpui_platform::current_platform(true);
+    let dispatcher = TestDispatcher::new(185);
+    let mut app = if std::env::var_os("CUTBOARD_CAPTURE_DIR").is_some() {
+        TestAppContext::build_with_renderer(
+            dispatcher,
+            Some("native_style_shortcuts"),
+            platform.text_system(),
+            Box::new(gpui_platform::current_headless_renderer),
+            assets::Assets,
+        )
+    } else {
+        TestAppContext::build_with_text_system(
+            dispatcher,
+            Some("native_style_shortcuts"),
+            platform.text_system(),
+        )
+    };
+    let _shutdown = QuitOnDrop(app.clone());
+    text_input::register_fonts(app.text_system()).unwrap();
+    app.update(text_input::bind_keys);
+    let (client, events) = service.client();
+    let (editor, cx) = app.add_window_view(|window, cx| service.editor(client, events, window, cx));
+    wait_for(cx, &editor, "source style selection", |editor| {
+        editor.ids() == ["source"]
+    });
+    cx.update(|window, cx| {
+        cx.write_to_clipboard(ClipboardItem::new_string("Keep clipboard".into()));
+        editor.update(cx, |editor, cx| editor.focus.focus(window, cx));
+    });
+    let revision = cx.read_entity(&editor, |editor, _| {
+        editor.snapshot.as_ref().unwrap().revision
+    });
+    cx.simulate_keystrokes("ctrl-alt-c");
+    wait_for(cx, &editor, "source copy-style shortcut", |editor| {
+        editor.snapshot.as_ref().unwrap().revision > revision
+    });
+    assert_eq!(
+        element_content(&service.call("get_scene", json!({}))),
+        baseline
+    );
+    service.call("select", json!({"ids":["target"]}));
+    wait_for(cx, &editor, "target style selection", |editor| {
+        editor.ids() == ["target"]
+    });
+    cx.simulate_keystrokes("ctrl-alt-v");
+    wait_for(cx, &editor, "source paste-style shortcut", |editor| {
+        editor
+            .elements()
+            .any(|element| element["id"] == "target" && element["strokeColor"] == "#e03131")
+    });
+    assert_eq!(
+        element_content(&service.call("get_scene", json!({}))),
+        expected
+    );
+    assert_eq!(
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some("Keep clipboard")
+    );
+    if let Some(directory) = std::env::var_os("CUTBOARD_CAPTURE_DIR") {
+        draw(cx, &editor);
+        std::fs::create_dir_all(&directory).unwrap();
+        cx.update(|window, _| window.render_to_image().unwrap())
+            .save(PathBuf::from(directory).join("native-style-shortcuts.png"))
+            .unwrap();
+    }
+    cx.simulate_keystrokes("ctrl-z");
+    wait_for(cx, &editor, "one undo restores target styles", |editor| {
+        editor
+            .elements()
+            .any(|element| element["id"] == "target" && element["strokeColor"] == "#1971c2")
+    });
+    assert_eq!(
+        element_content(&service.call("get_scene", json!({}))),
+        baseline
+    );
+    cx.simulate_keystrokes("ctrl-shift-z");
+    wait_for(cx, &editor, "redo restores pasted styles", |editor| {
+        editor
+            .elements()
+            .any(|element| element["id"] == "target" && element["strokeColor"] == "#e03131")
+    });
+    assert_eq!(
+        element_content(&service.call("get_scene", json!({}))),
+        expected
+    );
+}
+
 fn click(cx: &mut VisualTestContext, editor: &Entity<Editor>, selector: &'static str) {
     draw(cx, editor);
     let bounds = cx

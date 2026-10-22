@@ -2178,6 +2178,10 @@ impl Editor {
                     .client
                     .send("run_action", json!({"name":"duplicateSelection"})),
                 "a" => self.client.send("run_action", json!({"name":"selectAll"})),
+                "c" | "v" if m.alt => self.client.send(
+                    "ui.key",
+                    json!({"key":k,"ctrl":true,"shift":m.shift,"alt":true}),
+                ),
                 "c" | "x" => self
                     .client
                     .send(if k == "c" { "copy" } else { "cut" }, json!({})),
