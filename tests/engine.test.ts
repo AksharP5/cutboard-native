@@ -10,6 +10,7 @@ import { claimDocument } from "../engine/ownership";
 import { LibraryStore } from "../engine/library";
 import { LocaleStore } from "../engine/locale";
 import { PreferencesStore } from "../engine/preferences";
+import { StateSubscription } from "../engine/subscription";
 
 const temporary: string[] = [];
 afterEach(async () => { await Promise.all(temporary.splice(0).map(path => rm(path, { recursive: true, force: true }))); });
@@ -297,6 +298,7 @@ describe("shared document commands", () => {
     expect(store.document.elements.find(el => el.id === "child")!.frameId).toBe(frame.id);
     await store.execute("select", { ids: [] });
     await store.execute("ui.pointer", { phase: "down", x: 50, y: 100 });
+    await store.execute("ui.pointer", { phase: "move", x: 70, y: 130 });
     await store.execute("ui.pointer", { phase: "up", x: 70, y: 130 });
     const child = store.document.elements.find(el => el.id === "child")!;
     expect([child.x, child.y, child.frameId]).toEqual([120, 130, frame.id]);
@@ -660,7 +662,7 @@ describe("shared document commands", () => {
     await store.execute("finish_text_edit", { sessionId: result.sessionId, cancel: true }, human);
     await store.execute("undo");
     expect(liveElements(store.document.elements)).toHaveLength(2);
-    expect(store.document.elements.find(el => el.id === result.elementId)).toMatchObject({ originalText: "1. First", x: 50, y: 50 });
+    expect(store.document.elements.find(el => el.id === result.elementId)).toMatchObject({ originalText: "1. First", x: 40, y: 40 });
     await store.execute("undo"); expect(sceneContent(store.document.elements)).toEqual(sceneContent(original));
   });
   test("interrupted Alt-list duplication commits source history without opening another client's editor", async () => {
@@ -868,6 +870,40 @@ describe("shared document commands", () => {
     expect(store.document.elements[0]!.isDeleted).toBe(false);
     expect(await store.snapshot(store.revision)).toEqual({ revision: store.revision, unchanged: true });
   });
+  test("modifier-only keys publish binding state without hover or content changes, including release after Undo", async () => {
+    const store = new DocumentStore();
+    try {
+      await store.execute("create_elements", { elements: [rectangle("a")] });
+      const initial = await store.snapshot();
+      if (!initial.document) throw new Error("Expected full snapshot");
+      const subscription = new StateSubscription(initial);
+      for (const key of [{ key: "Control", ctrl: true }, { key: "Control", phase: "up" }, { key: "z", ctrl: true }, { key: "Control", phase: "up" }]) {
+        const previous = await store.snapshot();
+        if (!previous.document) throw new Error("Expected full snapshot");
+        const result = await store.execute("ui.key", key);
+        const current = await store.snapshot(previous.revision);
+        if (!current.document) throw new Error("Binding change was not published");
+        const patch = subscription.encode(current).patch;
+        expect(result).toMatchObject({ revision: current.revision });
+        expect(current.revision).toBeGreaterThan(previous.revision);
+        expect(current.ui.textToolHover ?? null).toBeNull(); expect(current.ui.arrowLabelDrag).toBeNull();
+        expect(patch.document.appState?.isBindingEnabled).toBe(!key.ctrl);
+        expect(await store.execute("get_scene")).toMatchObject({ revision: current.revision, appState: current.document.appState });
+        if (key.key === "Control") {
+          expect(current.document.elements).toEqual(previous.document.elements);
+          expect([current.dirty, current.canUndo, current.canRedo]).toEqual([previous.dirty, previous.canUndo, previous.canRedo]);
+          expect(patch.document.elements).toEqual({ upsert: [], removed: [] });
+          expect(patch.layers).toEqual({ upsert: [], removed: [] });
+        } else {
+          expect(liveElements(current.document.elements)).toEqual([]); expect(current.canRedo).toBe(true);
+        }
+      }
+      const revision = store.revision;
+      await store.execute("ui.key", { key: "Control", phase: "up" });
+      expect(await store.snapshot(revision)).toEqual({ revision, unchanged: true });
+      await store.execute("redo"); expect(liveElements(store.document.elements).map(element => element.id)).toEqual(["a"]);
+    } finally { store.dispose(); }
+  });
   test("bound arrows and labels move with their container", async () => {
     const store = new DocumentStore();
     await store.execute("create_elements", { elements: [rectangle("a"), rectangle("b", 300)] });
@@ -890,8 +926,8 @@ describe("shared document commands", () => {
     await store.execute("ui.pointer", { phase: "down", x: 50, y: 40 });
     await store.execute("ui.pointer", { phase: "move", x: 80, y: 90 });
     await store.execute("ui.pointer", { phase: "up", x: 100, y: 100 });
-    expect(store.document.elements.find(el => el.id === "a")!.x).toBe(50);
-    expect(store.document.elements.find(el => el.id === "a")!.y).toBe(60);
+    expect(store.document.elements.find(el => el.id === "a")!.x).toBe(30);
+    expect(store.document.elements.find(el => el.id === "a")!.y).toBe(50);
     await store.execute("undo");
     expect(store.document.elements.find(el => el.id === "a")!.x).toBe(0);
     await store.execute("undo");

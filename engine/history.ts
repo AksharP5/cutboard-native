@@ -73,16 +73,14 @@ function normalizeDocument(document: SceneDocument) {
 
 /** Source Store owns element snapshots. Native-only data joins the same undo entry. */
 export class DocumentHistory {
-  private readonly store: Store;
-  private readonly undoStack: Entry[] = [];
-  private readonly redoStack: Entry[] = [];
+  private store: Store;
+  private undoStack: Entry[] = [];
+  private redoStack: Entry[] = [];
   private baseline: Complement;
   private increment: StoreDelta | null = null;
 
   constructor(document: SceneDocument) {
-    const host = new Proxy({}, { get(_target, key) { throw new Error(`History Store requires a new host property: ${String(key)}`); } });
-    this.store = new Store(host as ConstructorParameters<typeof Store>[0]);
-    this.store.onDurableIncrementEmitter.on(increment => { this.increment = increment.delta; });
+    this.store = this.createStore();
     this.baseline = structuredClone(complement(document));
     this.reset(document);
   }
@@ -90,6 +88,29 @@ export class DocumentHistory {
   get canUndo() { return this.undoStack.length > 0; }
   get canRedo() { return this.redoStack.length > 0; }
   get size() { return { undo: this.undoStack.length, redo: this.redoStack.length }; }
+
+  private createStore() {
+    const host = new Proxy({}, { get(_target, key) { throw new Error(`History Store requires a new host property: ${String(key)}`); } });
+    const store = new Store(host as ConstructorParameters<typeof Store>[0]);
+    store.onDurableIncrementEmitter.on(increment => { this.increment = increment.delta; });
+    return store;
+  }
+
+  /** Synchronous multi-capture operation. Failed source callbacks discard their queued actions too. */
+  transaction<T>(run: () => T): T {
+    const previous = { store: this.store, undo: this.undoStack, redo: this.redoStack, baseline: this.baseline, increment: this.increment };
+    const { elements, appState, metadata } = previous.store.snapshot;
+    // Every public history operation commits its actions before returning. Isolate the next sequence's queues.
+    this.store = this.createStore();
+    this.store.snapshot = StoreSnapshot.create(elements, appState, metadata);
+    this.undoStack = [...previous.undo]; this.redoStack = [...previous.redo]; this.baseline = { ...previous.baseline };
+    try { return run(); }
+    catch (error) {
+      this.store = previous.store; this.undoStack = previous.undo; this.redoStack = previous.redo;
+      this.baseline = previous.baseline; this.increment = previous.increment;
+      throw error;
+    }
+  }
 
   prepareReplacement(document: SceneDocument) {
     const elements = document.elements.map(element => {

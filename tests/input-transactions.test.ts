@@ -54,7 +54,7 @@ test("idle pointer movement retains scene objects and redo without copying docum
   } finally { store.dispose(); }
 });
 
-test("idle failure restores binding and UI state; text and linear hover retain a full rollback graph", async () => {
+test("idle failure restores binding and UI state; linear hover retains a full rollback graph", async () => {
   const store = fixture();
   try {
     await store.execute("select", { ids: ["node"] }, owner);
@@ -64,7 +64,7 @@ test("idle failure restores binding and UI state; text and linear hover retain a
       await assert.rejects(store.execute("ui.pointer", { phase: "move", x: 70, y: 80, ctrl: true }, owner), /Hover validation failed/);
     } finally { validate.mockRestore(); }
     expect(store.document).toEqual(before); expect(store.ui).toEqual(ui); expect(store.revision).toBe(revision);
-    for (const { tool, ids } of [{ tool: "text", ids: [] }, { tool: "selection", ids: ["arrow"] }]) {
+    for (const { tool, ids } of [{ tool: "selection", ids: ["arrow"] }]) {
       await store.execute("set_tool", { tool }, owner);
       await store.execute("select", { ids }, owner);
       Reflect.set(store.document.elements[0]!, "index", null);

@@ -18,6 +18,26 @@ function strictHost(values: Record<string, unknown>) {
   } });
 }
 
+/** Hover uses source queries without constructing a Scene that could repair saved indices. */
+export function resolveTextHover(elements: readonly ExcalidrawElement[], state: AppState, editorInterface: EditorInterface,
+  input: { point: Pointer } | { pointer: Pick<PointerEvent, "clientX" | "clientY" | "pointerType">; modifiers: Parameters<AppTextTool["refresh"]>[0] }) {
+  let query: SceneHitTest | null = null;
+  const host = strictHost({
+    get state() { return state; },
+    setState: (update: Partial<AppState>) => { state = { ...state, ...update }; query = null; },
+    lastPointerMoveEvent: "pointer" in input ? input.pointer : null,
+    pan: { isNavigating: () => false }, cursor: { set: () => {} },
+  }) as unknown as ConstructorParameters<typeof AppTextTool>[0];
+  const tool = new AppTextTool(host);
+  tool.getTargetAt = (point, modifiers) => {
+    query ??= new SceneHitTest(elements, state, { editorInterface });
+    return query.getTextToolTarget(point.x, point.y, modifiers);
+  };
+  if ("pointer" in input) tool.refresh(input.modifiers);
+  else tool.updateHover(input.point, { ctrlKey: !!input.point.ctrl, metaKey: !!input.point.ctrl });
+  return state.textToolHover;
+}
+
 /** A source text-tool press; the document owns cancellation and its eventual edit lease. */
 export class NativeTextTool {
   readonly scene: Scene;

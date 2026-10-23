@@ -4,7 +4,7 @@ import ts from "typescript";
 import { ELEMENT_SHIFT_TRANSLATE_AMOUNT, ELEMENT_TRANSLATE_AMOUNT, KEYS } from "@excalidraw/common";
 import { DocumentStore } from "../engine/document";
 import { History } from "@excalidraw/excalidraw/history";
-import { getDefaultAppState, isBindingElement, isArrowElement, isSimpleArrow, bindOrUnbindBindingElements, calculateFixedPointForNonElbowArrowBinding, newElement, Scene, Store, updateBoundElements, type AppState, type ExcalidrawElement } from "../engine/upstream";
+import { getDefaultAppState, isBindingElement, isArrowElement, isSimpleArrow, isBoundToContainer, LinearElementEditor, bindOrUnbindBindingElements, calculateFixedPointForNonElbowArrowBinding, newElement, Scene, Store, updateBoundElements, type AppState, type ExcalidrawElement } from "../engine/upstream";
 
 // Execute the pinned keyboard branch itself, independently of native orchestration.
 type SourceHost = { scene: Scene; state: AppState; getEffectiveGridSize(): number | null; setState(update: Partial<AppState>): void };
@@ -206,6 +206,14 @@ test("arrow release during an owned pointer draft preserves one drag Undo and ca
   const document = structuredClone(seed.document); seed.dispose();
   for (const cancel of [false, true]) {
     const store = new DocumentStore(structuredClone(document));
+    const displayedContent = () => {
+      const elements = new Map(store.document.elements.map(element => [element.id, element]));
+      return content(store.document.elements.map(element => {
+        const container = isBoundToContainer(element) ? elements.get(element.containerId) : null;
+        return container && isArrowElement(container) && isBoundToContainer(element)
+          ? { ...element, ...LinearElementEditor.getBoundTextElementPosition(container, element, elements) } : element;
+      }));
+    };
     try {
       await store.execute("select", { ids: ["left", "right", arrowId] });
       await store.execute("run_action", { name: "changeStrokeColor", data: { color: "#ff0000" } }); await store.execute("undo");
@@ -222,11 +230,11 @@ test("arrow release during an owned pointer draft preserves one drag Undo and ca
         await store.execute("redo"); expect(store.document.elements.find(element => element.id === "left")?.strokeColor).toBe("#ff0000");
       } else {
         await store.execute("ui.pointer", { phase: "up", x: 70, y: 160 }, owner);
-        const moved = content(store.document.elements);
+        const moved = displayedContent();
         expect(store.document.elements.filter(element => element.type === "rectangle").map(element => [element.x, element.y])).toEqual([[30, 130], [330, 130]]);
         await store.execute("undo"); expect(content(store.document.elements)).toEqual(before);
         const state = await store.snapshot(); expect([state.canUndo, state.canRedo]).toEqual([false, true]);
-        await store.execute("redo"); expect(content(store.document.elements)).toEqual(moved);
+        await store.execute("redo"); expect(displayedContent()).toEqual(moved);
       }
     } finally { store.dispose(); }
   }

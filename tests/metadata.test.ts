@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -6,7 +6,7 @@ import { DocumentStore } from "../engine/document";
 import { parseDocument } from "../engine/files";
 import { DocumentHistory } from "../engine/history";
 import { assertElementMetadata } from "../engine/protocol";
-import { getDefaultAppState, newElementWith, type AppState } from "../engine/upstream";
+import { getDefaultAppState, newElementWith, Store, StoreChange, StoreDelta, StoreSnapshot, type AppState } from "../engine/upstream";
 
 const temporary: string[] = [];
 afterEach(async () => { await Promise.all(temporary.splice(0).map(path => rm(path, { recursive: true, force: true }))); });
@@ -95,16 +95,87 @@ describe("element metadata boundaries", () => {
     expect((await store.execute("library_get") as { items: unknown[] }).items).toEqual([]);
   });
 
-  test("aggregate overflow rejects pointer moves and releases before they become committed content", async () => {
+  test("aggregate overflow cancels pointer moves and restores the exact document on every retry", async () => {
     const store = new DocumentStore(), first = Math.floor(Number.MAX_SAFE_INTEGER / 2);
     await store.execute("create_elements", { elements: [{ ...rectangle, version: first }, { ...rectangle, id: "b", index: "a1", x: 300, version: Number.MAX_SAFE_INTEGER - first }] });
     const before = structuredClone(store.document);
-    for (const phase of ["move", "up"] as const) {
+    for (let attempt = 0; attempt < 2; attempt++) {
       await store.execute("ui.pointer", { phase: "down", x: 40, y: 40 });
-      await expect(store.execute("ui.pointer", { phase, x: 70, y: 70 })).rejects.toMatchObject({ code: "VERSION_EXHAUSTED" });
+      await expect(store.execute("ui.pointer", { phase: "move", x: 70, y: 70 })).rejects.toMatchObject({ code: "VERSION_EXHAUSTED" });
       expect(store.document).toEqual(before);
-      await store.execute("cancel_gesture");
+      expect(store.hasPendingGesture).toBe(false);
+      expect(await store.snapshot()).toMatchObject({ canUndo: true, canRedo: false });
     }
+    store.dispose();
+  });
+
+  test.each([10, 11])("aggregate overflow with %i remaining versions rolls back both list-duplicate captures and preserves history and extensions", async remaining => {
+    const document = parseDocument({ ...envelope([]), extension: { retained: [1, 2] }, appState: { futureSetting: { retained: true } } });
+    const store = new DocumentStore(document);
+    try {
+      await store.execute("add_text", { text: "1. First", x: 0, y: 0 });
+      const textId = store.document.elements[0]!.id;
+      await store.execute("create_elements", { elements: [{ ...rectangle, id: "padding", index: "a1", x: 1000, y: 1000, version: Number.MAX_SAFE_INTEGER - remaining }] });
+      const before = structuredClone(store.document), dirty = store.dirty;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        await store.execute("ui.pointer", { phase: "down", x: 30, y: 12, alt: true });
+        await store.execute("ui.pointer", { phase: "move", x: 70, y: 52, alt: true });
+        expect(store.document.elements.some(element => element.type === "text" && element.originalText === "2. First")).toBe(true);
+        expect(store.hasPendingGesture).toBe(true);
+        // Drop restores the original marker for the drag's capture, then advances it in its own undo step.
+        await expect(store.execute("ui.pointer", { phase: "up", x: 80, y: 62, alt: true })).rejects.toMatchObject({ code: "VERSION_EXHAUSTED" });
+        expect(store.document).toEqual(before); expect(store.dirty).toBe(dirty);
+        expect(store.hasPendingGesture).toBe(false); expect(store.ui.textSessionId).toBeUndefined();
+        expect(await store.snapshot()).toMatchObject({ canUndo: true, canRedo: false });
+      }
+      await store.execute("undo");
+      expect(store.document.elements.filter(element => !element.isDeleted).map(element => element.id)).toEqual([textId]);
+      await store.execute("redo");
+      expect(store.document.elements.filter(element => !element.isDeleted).map(element => element.id)).toEqual([textId, "padding"]);
+      expect(store.document.extension).toEqual(before.extension);
+      expect(Reflect.get(store.document.appState, "futureSetting")).toEqual({ retained: true });
+    } finally { store.dispose(); }
+  });
+
+  test("a failed second duplicate capture discards queued source actions and preserves redo and retry", async () => {
+    const store = new DocumentStore();
+    try {
+      await store.execute("add_text", { text: "1. First", x: 0, y: 0 });
+      const textId = store.document.elements[0]!.id;
+      await store.execute("create_elements", { elements: [{ ...rectangle, id: "redo", index: "a1", x: 1000 }] });
+      await store.execute("undo");
+      await store.execute("select", { ids: [textId] });
+      const before = structuredClone(store.document), dirty = store.dirty;
+      await store.execute("ui.pointer", { phase: "down", x: 30, y: 12, alt: true });
+      await store.execute("ui.pointer", { phase: "move", x: 70, y: 52, alt: true });
+      let commits = 0, leaked = false;
+      const commit = Store.prototype.commit;
+      const failure = spyOn(Store.prototype, "commit").mockImplementation(function(this: Store, ...args: Parameters<Store["commit"]>) {
+        if (++commits === 2) {
+          const next = StoreSnapshot.create(this.snapshot.elements, { ...this.snapshot.appState, viewBackgroundColor: "#ff0000" });
+          this.scheduleMicroAction({ action: "IMMEDIATELY", change: StoreChange.create(this.snapshot, next), delta: StoreDelta.calculate(this.snapshot, next) });
+          this.onDurableIncrementEmitter.on(() => { leaked = true; });
+          throw new Error("second capture failed with queued source actions");
+        }
+        return commit.apply(this, args);
+      });
+      try { await expect(store.execute("ui.pointer", { phase: "up", x: 80, y: 62, alt: true })).rejects.toThrow("second capture failed with queued source actions"); }
+      finally { failure.mockRestore(); }
+      expect(commits).toBe(2); expect(store.document).toEqual(before); expect(store.dirty).toBe(dirty);
+      expect(store.hasPendingGesture).toBe(false); expect(store.ui.textSessionId).toBeUndefined();
+      expect(await store.snapshot()).toMatchObject({ canUndo: true, canRedo: true });
+      await store.execute("redo");
+      expect(store.document.elements.filter(element => !element.isDeleted).map(element => element.id)).toEqual([textId, "redo"]);
+      await store.execute("undo");
+      for (const phase of ["down", "move", "up"]) await store.execute("ui.pointer", { phase, x: phase === "down" ? 30 : 70, y: phase === "down" ? 12 : 52, alt: true });
+      expect(store.ui.textSessionId).toBeDefined();
+      await store.execute("finish_text_edit", { sessionId: store.ui.textSessionId, cancel: true });
+      await store.execute("undo");
+      expect(store.document.elements.flatMap(element => !element.isDeleted && element.type === "text" ? [element.originalText] : [])).toEqual(["1. First", "1. First"]);
+      await store.execute("undo");
+      expect(store.document.elements.filter(element => !element.isDeleted).map(element => element.id)).toEqual([textId]);
+      expect(leaked).toBe(false);
+    } finally { store.dispose(); }
   });
 
   test("failed text updates retain the last valid draft and lease, and failed bound-text entry restores its container", async () => {
