@@ -6,7 +6,7 @@ import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { z } from "zod";
 import { EngineClient, projectRoot } from "../agent/client";
-import { fingerprintRuntime, runtimeIdentity, runtimeIdentitySchema, runtimeInputs } from "../engine/runtime-identity";
+import { dependencyPatchPaths, fingerprintRuntime, runtimeIdentity, runtimeIdentitySchema, runtimeInputs } from "../engine/runtime-identity";
 import { executionOrigin } from "../engine/runtime-origin";
 
 const environment = (directory: string, extra: Record<string, string> = {}) => ({
@@ -33,7 +33,8 @@ test("runtime fingerprint observes actual source, dependency and font bytes but 
     "engine/runtime.ts": "export const value = 1;", "agent/client.ts": "export const client = 1;",
     "upstream/excalidraw/packages/element/src/shape.ts": "export const shape = 1;",
     "assets/fonts/catalog.json": "{}", "assets/fonts/font-1.ttf": "actual font bytes", "assets/catalog/logos.json": "{}",
-    "package.json": "{}", "bun.lock": "lock", "tsconfig.json": "{}",
+    "package.json": JSON.stringify({ patchedDependencies: { "dependency@1": "patches/dependency.patch" } }),
+    "patches/dependency.patch": "dependency patch bytes", "bun.lock": "lock", "tsconfig.json": "{}",
   };
   try {
     for (const [path, value] of Object.entries(files).reverse()) { await mkdir(dirname(join(directory, path)), { recursive: true }); await writeFile(join(directory, path), value); }
@@ -42,7 +43,7 @@ test("runtime fingerprint observes actual source, dependency and font bytes but 
     expect(Object.isFrozen(runtimeIdentity)).toBe(true);
     expect(runtimeInputs(directory).files).toEqual(Object.keys(files).sort());
     for (const [path, value] of Object.entries(files)) {
-      await writeFile(join(directory, path), `${value} dirty`);
+      await writeFile(join(directory, path), path === "package.json" ? JSON.stringify({ ...JSON.parse(value), description: "Changed package" }) : `${value} dirty`);
       expect(fingerprintRuntime(directory)).not.toEqual(original);
       await writeFile(join(directory, path), value);
       expect(fingerprintRuntime(directory)).toEqual(original);
@@ -54,6 +55,9 @@ test("runtime fingerprint observes actual source, dependency and font bytes but 
       await mkdir(dirname(join(directory, path)), { recursive: true }); await writeFile(join(directory, path), "ignored");
     }
     expect(fingerprintRuntime(directory)).toEqual(original);
+    await rm(join(directory, "patches/dependency.patch"));
+    expect(() => fingerprintRuntime(directory)).toThrow("dependency.patch");
+    await writeFile(join(directory, "patches/dependency.patch"), files["patches/dependency.patch"]);
     const before = runtimeIdentity.fingerprint;
     fingerprintRuntime(directory);
     expect(runtimeIdentity.fingerprint).toBe(before);
@@ -72,6 +76,7 @@ test("identity executable and Cargo output share exact inputs and observe the Bu
   expect(lines).toContain("cargo:rerun-if-changed=engine");
   expect(lines).toContain("cargo:rerun-if-changed=agent");
   expect(lines).toContain("cargo:rerun-if-changed=assets/fonts/font-1.ttf");
+  for (const path of dependencyPatchPaths(projectRoot)) expect(lines).toContain(`cargo:rerun-if-changed=${path}`);
   expect(lines.at(-1)).toBe(`cargo:rustc-env=CUTBOARD_ENGINE_IDENTITY=${json.trim()}`);
 });
 
@@ -111,7 +116,7 @@ test("new launcher refuses a stale source daemon before mutation or native launc
   let daemon: Bun.Subprocess<"ignore", "ignore", "pipe"> | undefined, owner: EngineClient | undefined;
   try {
     await mkdir(fixture);
-    for (const path of ["engine", "agent", "package.json", "bun.lock", "tsconfig.json"]) await cp(join(projectRoot, path), join(fixture, path), { recursive: true });
+    for (const path of ["engine", "agent", "patches", "package.json", "bun.lock", "tsconfig.json"]) await cp(join(projectRoot, path), join(fixture, path), { recursive: true });
     for (const path of ["upstream", "assets", "node_modules"]) await symlink(join(projectRoot, path), join(fixture, path));
     const source = join(fixture, "engine/document.ts"); await writeFile(source, `${await readFile(source, "utf8")}\n// Controlled older source identity.\n`);
     const old = z.object({ EngineClient: z.custom<typeof EngineClient>(value => typeof value === "function") }).parse(await import(pathToFileURL(join(fixture, "agent/client.ts")).href));

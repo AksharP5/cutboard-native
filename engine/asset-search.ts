@@ -157,10 +157,13 @@ export async function searchAssets(input: Search, dependencies: { download?: typ
         catch (error) { controller.signal.throwIfAborted(); warnings.push(`Logo index unavailable: ${error instanceof Error ? error.message : String(error)}`); }
       }
     } else if (input.kind === "image") warnings.push("Enable research to find existing images with the authenticated Codex agent, or import a verified URL or local file.");
+    controller.signal.throwIfAborted();
     if (!candidates.length && !warnings.length) warnings.push("No unambiguous identity match. Add context or enable agent research.");
     candidates = await Promise.all(candidates.map(async candidate => {
       try {
+        controller.signal.throwIfAborted();
         const response = await download(candidate.assetUrl, { signal: controller.signal });
+        controller.signal.throwIfAborted();
         const image = await normalizeAsset(response.bytes, input.kind, candidate.svgColor);
         return { ...candidate, previewDataURL: image.previewDataURL };
       } catch (error) {
@@ -168,6 +171,7 @@ export async function searchAssets(input: Search, dependencies: { download?: typ
         return candidate;
       }
     }));
+    controller.signal.throwIfAborted();
     return { jobId: id, candidates, warnings };
   } finally { clearTimeout(timeout); signal?.removeEventListener("abort", disconnected); active.delete(id); }
 }

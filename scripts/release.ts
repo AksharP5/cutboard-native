@@ -5,7 +5,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { getSystemErrorName } from "node:util";
 import { dlopen, FFIType, ptr, read } from "bun:ffi";
 import { z } from "zod";
-import { runtimeIdentitySchema } from "../engine/runtime-identity";
+import { dependencyPatchPaths, runtimeIdentitySchema } from "../engine/runtime-identity";
 
 const manifestName = "cutboard-release.json";
 const runtimePaths = ["engine", "agent", "upstream/excalidraw/packages", "node_modules", "assets", "browser", "package.json", "bun.lock", "tsconfig.json"];
@@ -91,7 +91,7 @@ async function sourceInventory(root: string, bunPath: string, nativePath: string
     files.push({ path, ...await hashFile(source), executable: Boolean(info.mode & 0o111), source });
     addParents(directories, path);
   };
-  for (const path of runtimePaths) await visit(await resolveSource(root, join(root, path)), path, new Set());
+  for (const path of [...runtimePaths, ...dependencyPatchPaths(root)]) await visit(await resolveSource(root, join(root, path)), path, new Set());
   // These explicitly named artifacts may live outside the checkout.
   for (const [input, path] of [[bunPath, "bin/bun"], [nativePath, "target/release/cutboard-native"]] as const) {
     const source = await realpath(input), info = await lstat(source);

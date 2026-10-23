@@ -2722,6 +2722,161 @@ fn native_pointer_queue_preserves_command_barriers_under_backlog() {
 }
 
 #[test]
+fn mcp_eof_commits_its_draft_and_native_text_editing_can_continue() {
+    use std::io::{BufRead, BufReader, Write};
+
+    struct McpProcess(Child);
+    impl Drop for McpProcess {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let service = Service::start();
+    let created = service.call("add_text", json!({"text":"Before","x":400,"y":300}));
+    let id = created["ids"][0].as_str().unwrap();
+    let mut mcp = McpProcess(
+        Command::new("bun")
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("agent/cli.ts"))
+            .args([
+                "--socket",
+                service.socket.to_str().unwrap(),
+                "--no-start",
+                "mcp",
+            ])
+            .env("XDG_DATA_HOME", service.directory.join("data"))
+            .env("XDG_STATE_HOME", service.directory.join("state"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap(),
+    );
+    let mut input = mcp.0.stdin.take().unwrap();
+    let output = mcp.0.stdout.take().unwrap();
+    let (sender, responses) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        for line in BufReader::new(output).lines() {
+            if sender.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let mut sequence = 0;
+    let mut request = |method: &str, params: Value| {
+        sequence += 1;
+        writeln!(
+            input,
+            "{}",
+            json!({"jsonrpc":"2.0","id":sequence,"method":method,"params":params})
+        )
+        .unwrap();
+        input.flush().unwrap();
+        let line = responses
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .unwrap();
+        let response: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(response["id"], sequence);
+        assert!(response["error"].is_null(), "{response}");
+        assert_ne!(response["result"]["isError"], true, "{response}");
+        response["result"].clone()
+    };
+    request(
+        "initialize",
+        json!({"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"native-mcp-eof-test","version":"1"}}),
+    );
+    let session = request(
+        "tools/call",
+        json!({"name":"begin_text_edit","arguments":{"id":id}}),
+    )["structuredContent"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    request(
+        "tools/call",
+        json!({"name":"update_text","arguments":{"sessionId":session,"text":"MCP draft"}}),
+    );
+    assert!(ipc::request(&service.socket, "begin_text_edit", json!({"id":id})).is_err());
+
+    let platform = gpui_platform::current_platform(true);
+    let mut app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(0),
+        Some("native_mcp_eof"),
+        platform.text_system(),
+    );
+    let _shutdown = QuitOnDrop(app.clone());
+    text_input::register_fonts(app.text_system()).unwrap();
+    app.update(text_input::bind_keys);
+    let (client, events) = service.client();
+    let (editor, cx) = app.add_window_view(|window, cx| service.editor(client, events, window, cx));
+    cx.simulate_resize(size(px(1440.), px(900.)));
+    wait_for(cx, &editor, "MCP-owned draft", |editor| {
+        editor
+            .snapshot
+            .as_ref()
+            .is_some_and(|state| state.ui["textSessionId"] == session)
+    });
+    drop(input);
+    let started = Instant::now();
+    loop {
+        if let Some(status) = mcp.0.try_wait().unwrap() {
+            assert!(status.success(), "MCP failed after EOF: {status}");
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "MCP retained its connection after EOF"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    reader.join().unwrap();
+    wait_for(cx, &editor, "released MCP text lease", |editor| {
+        editor
+            .snapshot
+            .as_ref()
+            .is_some_and(|state| state.ui["textSessionId"].is_null())
+            && editor
+                .elements()
+                .any(|element| element["originalText"] == "MCP draft")
+    });
+    cx.simulate_event(MouseDownEvent {
+        position: point(px(410.), px(310.)),
+        button: MouseButton::Left,
+        modifiers: Modifiers::none(),
+        click_count: 2,
+        first_mouse: false,
+    });
+    cx.simulate_mouse_up(
+        point(px(410.), px(310.)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    wait_for(cx, &editor, "native text edit after MCP EOF", |editor| {
+        matches!(editor.dialog, Some(Dialog::Text { .. }))
+    });
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input("Native continuation");
+    cx.simulate_keystrokes("ctrl-enter");
+    wait_for(cx, &editor, "native continuation", |editor| {
+        editor.dialog.is_none()
+            && editor
+                .elements()
+                .any(|element| element["originalText"] == "Native continuation")
+    });
+    for expected in ["MCP draft", "Before"] {
+        cx.simulate_keystrokes("ctrl-z");
+        wait_for(cx, &editor, "independent text undo", |editor| {
+            editor
+                .elements()
+                .any(|element| element["id"] == id && element["originalText"] == expected)
+        });
+    }
+    assert!(cx.read_entity(&editor, |editor, _| editor.error.is_none()));
+}
+
+#[test]
 fn dropping_native_client_commits_its_text_lease_and_prevents_service_restart() {
     let mut service = Service::start();
     let created = service.call("add_text", json!({"text":"Before","x":10,"y":10}));

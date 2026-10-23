@@ -7,12 +7,15 @@ import { releaseFixture } from "./fixtures/release";
 test("staging seals a complete independent runtime and reuses it without changing published files", async () => {
   const fixture = await releaseFixture();
   try {
+    await fixture.write("package.json", JSON.stringify({ type: "module", patchedDependencies: { "dependency@1": "patches/dependency.patch" } }));
+    await fixture.write("patches/dependency.patch", "checked-in dependency fix");
     await symlink("dependency", join(fixture.sourceRoot, "node_modules/alias"));
     await link(join(fixture.sourceRoot, "assets/icon.svg"), join(fixture.sourceRoot, "assets/same-icon.svg"));
     const release = await stageRelease(fixture);
     expect(release.root).toBe(join(fixture.releasesRoot, release.releaseId));
     expect(release.manifest.engineIdentity).toEqual(fixture.identity);
     expect(release.manifest.files.map(file => file.path)).toContain("node_modules/alias/index.js");
+    expect(await readFile(join(release.root, "patches/dependency.patch"), "utf8")).toBe("checked-in dependency fix");
     for (const path of ["bin/bun", "target/release/cutboard-native", "browser/host.py", "upstream/excalidraw/packages"]) {
       expect((await lstat(join(release.root, path))).isSymbolicLink()).toBe(false);
     }
@@ -27,6 +30,10 @@ test("staging seals a complete independent runtime and reuses it without changin
     expect(await stageRelease(fixture)).toEqual(release);
     const after = await lstat(manifestPath);
     expect([after.ino, after.ctimeMs, after.mode]).toEqual([before.ino, before.ctimeMs, before.mode]);
+    await fixture.write("patches/dependency.patch", "later dependency fix");
+    const patched = await stageRelease(fixture);
+    expect(patched.releaseId).not.toBe(release.releaseId);
+    expect(await readFile(join(release.root, "patches/dependency.patch"), "utf8")).toBe("checked-in dependency fix");
     await fixture.write("assets/icon.svg", "changed source bytes");
     expect(await readFile(join(release.root, "assets/icon.svg"), "utf8")).toContain("<svg");
     expect(await verifyRelease(release.root)).toEqual(release.manifest);

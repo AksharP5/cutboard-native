@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { readFileSync, readdirSync } from "node:fs";
-import { extname, join } from "node:path";
+import { extname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
 
@@ -14,13 +14,22 @@ const root = fileURLToPath(new URL("../", import.meta.url));
 const protocol = 1;
 const sourceExtensions = new Set([".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".json"]);
 const excludedDirectories = new Set(["tests", "__tests__", "__snapshots__", "node_modules", "dist"]);
+const packageSchema = z.object({ patchedDependencies: z.record(z.string(), z.string().min(1).refine(
+  path => !path.includes("\0") && !isAbsolute(path) && path.split("/").every(part => part !== "" && part !== "." && part !== ".."),
+  "Expected a relative dependency patch path",
+)).default({}) });
+
+export function dependencyPatchPaths(directory: string) {
+  const config = packageSchema.parse(JSON.parse(readFileSync(join(directory, "package.json"), "utf8")));
+  return [...new Set(Object.values(config.patchedDependencies))].sort();
+}
 
 /** Actual runtime source and font bytes, including dirty/untracked source files.
- * Dependencies use bun.lock; node_modules, tests, docs, Rust and browser assets
+ * Dependencies use bun.lock and declared patch bytes; node_modules, tests, docs, Rust and browser assets
  * are outside this engine identity. No Git metadata or generated timestamps.
  */
 export function runtimeInputs(directory = root) {
-  const files = ["package.json", "bun.lock", "tsconfig.json"];
+  const files = ["package.json", "bun.lock", "tsconfig.json", ...dependencyPatchPaths(directory)];
   const directories: string[] = [];
   const walk = (path: string, accepts: (name: string) => boolean) => {
     directories.push(path);
