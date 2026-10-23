@@ -41,7 +41,8 @@ const editingLayers = new Map<string, RenderLayer>();
 const editingTextLayers = new Map<string, RenderLayer>();
 const environment = renderEnvironment();
 const decodedImages: Parameters<typeof updateImageCache>[0]["imageCache"] = new Map();
-const imageVersions = new Map<FileId, string>();
+type ImageSource = Pick<BinaryFiles[string], "dataURL" | "mimeType"> & { version: string };
+const imageSources = new Map<FileId, ImageSource>();
 const pixelSnapTypes: ReadonlySet<ExcalidrawElement["type"]> = new Set(["rectangle", "diamond", "ellipse", "stickynote", "line", "text", "freedraw"]);
 
 /** Tuple encoding separates title IDs from each other; existing scene IDs remain unrestricted. */
@@ -70,22 +71,38 @@ export async function renderLayers(
   };
   const elementsPendingErasure = new Set(options.elementsPendingErasure);
   const erasureConfig = { elementsPendingErasure, pendingFlowchartNodes: null };
-  const initializedImages = getInitializedImageElements(live);
-  const imageSignatures = new Map(initializedImages.map((element) => {
-    const file = files[element.fileId];
-    return [element.fileId, file ? `${file.mimeType}:${Bun.hash(file.dataURL).toString(16)}` : "missing"];
-  }));
-  const imageChanges = initializedImages.filter((element) => imageVersions.get(element.fileId) !== imageSignatures.get(element.fileId));
+  const imageSignatures = new Map<FileId, string>();
+  const imageChanges = new Map<FileId, ImageSource>();
+  for (const { fileId } of getInitializedImageElements(live)) {
+    if (imageSignatures.has(fileId)) continue;
+    const file = files[fileId], cached = imageSources.get(fileId);
+    if (!file) {
+      imageSignatures.set(fileId, "missing");
+      imageSources.delete(fileId); decodedImages.delete(fileId);
+      continue;
+    }
+    // Retain primitive content values so in-place file replacement also invalidates.
+    if (cached?.dataURL === file.dataURL && cached.mimeType === file.mimeType) {
+      imageSignatures.set(fileId, cached.version);
+      continue;
+    }
+    const version = `${file.mimeType}:${Bun.hash(file.dataURL).toString(16)}`;
+    imageSignatures.set(fileId, version);
+    imageChanges.set(fileId, { dataURL: file.dataURL, mimeType: file.mimeType, version });
+  }
   const { imageCache, erroredFiles } = await updateImageCache({
-    imageCache: decodedImages, fileIds: imageChanges.map((element) => element.fileId),
+    imageCache: decodedImages, fileIds: [...imageChanges.keys()],
     files, createImage: environment.createImage,
   });
-  if (erroredFiles.size) throw new Error(`Cannot decode image files: ${[...erroredFiles.keys()].join(", ")}`);
-  for (const [id, version] of imageSignatures) imageVersions.set(id, version);
-  for (const id of imageVersions.keys()) if (!imageSignatures.has(id)) {
-    imageVersions.delete(id);
+  for (const [id, source] of imageChanges) {
+    if (erroredFiles.has(id)) { imageSources.delete(id); imageCache.delete(id); }
+    else imageSources.set(id, source);
+  }
+  for (const id of imageSources.keys()) if (!imageSignatures.has(id)) {
+    imageSources.delete(id);
     imageCache.delete(id);
   }
+  if (erroredFiles.size) throw new Error(`Cannot decode image files: ${[...erroredFiles.keys()].join(", ")}`);
   const groupMembers = new Map<string, NonDeletedExcalidrawElement[]>();
   for (const element of live) for (const group of element.groupIds) {
     const members = groupMembers.get(group) ?? [];
@@ -102,6 +119,8 @@ export async function renderLayers(
     if (options.onlyId && element.id !== options.onlyId) continue;
     if (isTextElement(element) && element.containerId && map.has(element.containerId)) continue;
     const text = getBoundTextElement(element, map);
+    const selectionDimming = state.openDialog?.name === "elementLinkSelector"
+      ? [state.selectedElementIds[element.id], state.hoveredElementIds[element.id], text && state.selectedElementIds[text.id], text && state.hoveredElementIds[text.id]] : null;
     const liveEmbed = options.liveEmbedIds?.has(element.id)
       ?? ((element.type === "embeddable" || element.type === "iframe") && resolveEmbed(element, theme).status === "ready");
     const frame = element.frameId ? map.get(element.frameId) : undefined;
@@ -123,8 +142,6 @@ export async function renderLayers(
       const bodyState = resolveElementRenderState(element, map, renderConfig, orderedSceneMap);
       const labelState = resolveElementRenderState(text, map, renderConfig, orderedSceneMap);
       const labelFrame = text.frameId ? map.get(text.frameId) : undefined;
-      const selectionDimming = state.openDialog?.name === "elementLinkSelector"
-        ? [state.selectedElementIds[element.id], state.hoveredElementIds[element.id], state.selectedElementIds[text.id], state.hoveredElementIds[text.id]] : null;
       const snaps = !state.shouldCacheIgnoreZoom;
       // Mirror the pinned source padding policy; start-only arrowheads use 20.
       const containerPadding = element.type === "arrow" && element.endArrowhead ? 40 : 20;
@@ -194,7 +211,7 @@ export async function renderLayers(
       && !state.shouldCacheIgnoreZoom && pixelSnapTypes.has(element.type) && isRightAngleRads(element.angle);
     const erasing = elementsPendingErasure.has(element.id) || !!frame && elementsPendingErasure.has(frame.id) || !!text && elementsPendingErasure.has(text.id);
     const version = Bun.hash(JSON.stringify([element, text, frame, theme, state.frameRendering,
-      state.viewBackgroundColor, fileVersion, groupContext, erasing, renderZoom, clippedFrame, snaps, liveEmbed])).toString(16);
+      state.viewBackgroundColor, fileVersion, groupContext, erasing, renderZoom, clippedFrame, snaps, liveEmbed, selectionDimming])).toString(16);
     const key = `${element.id}:${version}`;
     active.add(key);
     const cached = cache.get(key);

@@ -116,6 +116,8 @@ export function renderEnvironment(vector = false): RenderEnvironment & { loadFon
           // Napi accepts these bytes but rejects SVG URLs and crashes on AVIF URLs.
           const payload = value.slice(header.length);
           const bytes = /;base64,$/i.test(header) ? Buffer.from(payload, "base64") : Buffer.from(decodeURIComponent(payload));
+          // The pinned backend probes the first five bytes without a length check.
+          if (bytes.length < 5) throw new Error("Image data is too short");
           setSource.call(image, bytes);
         },
       });
