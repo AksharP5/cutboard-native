@@ -115,6 +115,36 @@ use wayland_protocols::wp::linux_dmabuf::zv1::client::{
 
 #[path = "tablet.rs"]
 mod tablet;
+#[path = "touch.rs"]
+mod touch;
+
+/// One namespace for all raw contacts, retained across seat/device replacement.
+#[derive(Default)]
+struct TouchIdAllocator(u64);
+
+impl TouchIdAllocator {
+    fn next_id(&mut self) -> gpui::TouchId {
+        self.0 = self.0.checked_add(1).expect("touch contact ID exhausted");
+        gpui::TouchId(self.0)
+    }
+}
+
+/// Extend each ordered protocol stream's millisecond clock across u32 wrap.
+#[derive(Default)]
+struct TouchTimestamp(Option<(u32, Duration)>);
+
+impl TouchTimestamp {
+    fn extend(&mut self, time: u32) -> Duration {
+        let timestamp = self.0.map_or_else(
+            || Duration::from_millis(u64::from(time)),
+            |(previous, elapsed)| {
+                elapsed + Duration::from_millis(u64::from(time.wrapping_sub(previous)))
+            },
+        );
+        self.0 = Some((time, timestamp));
+        timestamp
+    }
+}
 
 /// Used to convert evdev scancode to xkb scancode
 const MIN_KEYCODE: u32 = 8;
@@ -372,6 +402,8 @@ pub(crate) struct WaylandClientState {
     wl_seat: wl_seat::WlSeat, // TODO: Multi seat support
     seat_global: u32,
     tablet: tablet::TabletSeat,
+    touch: touch::TouchSeat,
+    touch_ids: TouchIdAllocator,
     wl_pointer: Option<wl_pointer::WlPointer>,
     pinch_gesture: Option<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1>,
     pinch_scale: f32,
@@ -815,6 +847,7 @@ impl WaylandClientStatePtr {
         // GPUI has already cancelled its capture when removing this window.
         // Clear source state too, including samples still awaiting a frame.
         state.tablet.cancel_window(surface_id);
+        state.touch.cancel_window(surface_id);
         let closed_window = state.windows.remove(surface_id).unwrap();
         if let Some(window) = state.mouse_focused_window.take()
             && !window.ptr_eq(&closed_window)
@@ -837,8 +870,12 @@ impl WaylandClientStatePtr {
         let Some(client) = self.try_get_client() else {
             return;
         };
-        let events = client.borrow_mut().tablet.cancel_window(surface_id);
-        tablet::deliver(self, events);
+        let mut state = client.borrow_mut();
+        let tablet_events = state.tablet.cancel_window(surface_id);
+        let touch_events = state.touch.cancel_window(surface_id);
+        drop(state);
+        tablet::deliver(self, tablet_events);
+        touch::deliver(self, touch_events);
     }
 }
 
@@ -914,8 +951,13 @@ impl Drop for WaylandConnection {
             loop_handle.remove(token);
         }
 
-        let events = self.0.borrow_mut().tablet.teardown();
-        tablet::deliver(&WaylandClientStatePtr(Rc::downgrade(&self.0)), events);
+        let mut state = self.0.borrow_mut();
+        let tablet_events = state.tablet.teardown();
+        let touch_events = state.touch.teardown();
+        drop(state);
+        let client_ptr = WaylandClientStatePtr(Rc::downgrade(&self.0));
+        tablet::deliver(&client_ptr, tablet_events);
+        touch::deliver(&client_ptr, touch_events);
         let mut state = self.0.borrow_mut();
         state.windows.clear();
 
@@ -1099,6 +1141,8 @@ impl WaylandConnection {
             wl_seat: seat,
             seat_global,
             tablet,
+            touch: touch::TouchSeat::default(),
+            touch_ids: TouchIdAllocator::default(),
             wl_pointer: None,
             wl_keyboard: None,
             pinch_gesture: None,
@@ -1479,7 +1523,7 @@ impl WaylandConnection {
             state.clipboard.set_primary(item);
             let Some(serial) = state.serial_tracker.selection_serial() else {
                 log::warn!(
-                    "Skipping Wayland primary selection ownership request because no keyboard or pointer press serial has been received"
+                    "Skipping Wayland primary selection ownership request because no eligible input press serial has been received"
                 );
                 return;
             };
@@ -1504,7 +1548,7 @@ impl WaylandConnection {
             state.clipboard.set(item);
             let Some(serial) = state.serial_tracker.selection_serial() else {
                 log::warn!(
-                    "Skipping Wayland clipboard ownership request because no keyboard or pointer press serial has been received"
+                    "Skipping Wayland clipboard ownership request because no eligible input press serial has been received"
                 );
                 return;
             };
@@ -1635,6 +1679,7 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandClientStat
         let client = this.get_client();
         let mut state = client.borrow_mut();
         let mut tablet_events = Vec::new();
+        let mut touch_events = SmallVec::new();
 
         match event {
             wl_registry::Event::Global {
@@ -1654,6 +1699,7 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandClientStat
                         wl_keyboard.release();
                     }
                     tablet_events = state.tablet.teardown();
+                    touch_events = state.touch.teardown();
                     state.wl_seat.release();
                     state.wl_seat = registry.bind::<wl_seat::WlSeat, _, _>(name, version, qh, ());
                     state.seat_global = name;
@@ -1695,6 +1741,7 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandClientStat
                     tablet_events = state.tablet.teardown();
                     if name == state.seat_global {
                         state.seat_global = 0;
+                        touch_events = state.touch.teardown();
                     }
                     if Some(name) == state.globals.tablet_manager_global {
                         if let Some(manager) = state.globals.tablet_manager.take() {
@@ -1704,6 +1751,7 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandClientStat
                     }
                     drop(state);
                     tablet::deliver(this, tablet_events);
+                    touch::deliver(this, touch_events);
                     return;
                 }
                 let Some(id) = state.output_globals.remove(&name) else {
@@ -1726,6 +1774,7 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandClientStat
         }
         drop(state);
         tablet::deliver(this, tablet_events);
+        touch::deliver(this, touch_events);
     }
 }
 
@@ -2047,7 +2096,7 @@ impl Dispatch<xdg_activation_token_v1::XdgActivationTokenV1, ()> for WaylandClie
 
 impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
     fn event(
-        state: &mut Self,
+        this: &mut Self,
         seat: &wl_seat::WlSeat,
         event: wl_seat::Event,
         _: &(),
@@ -2058,7 +2107,7 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
             capabilities: WEnum::Value(capabilities),
         } = event
         {
-            let client = state.get_client();
+            let client = this.get_client();
             let mut state = client.borrow_mut();
             if state.seat_global == 0 || state.wl_seat != *seat {
                 return;
@@ -2109,6 +2158,13 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
 
                 state.wl_pointer = Some(pointer);
             }
+            let events = state.touch.set_capability(
+                capabilities.contains(wl_seat::Capability::Touch),
+                seat,
+                qh,
+            );
+            drop(state);
+            touch::deliver(this, events);
         }
     }
 }

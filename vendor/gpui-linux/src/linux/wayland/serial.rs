@@ -7,6 +7,7 @@ pub(crate) enum SerialKind {
     MouseEnter,
     MousePress,
     KeyPress,
+    TouchPress,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -45,7 +46,10 @@ impl SerialTracker {
     pub fn update(&mut self, kind: SerialKind, value: u32) {
         let serial = Serial(value);
 
-        if matches!(&kind, SerialKind::KeyPress | SerialKind::MousePress) {
+        if matches!(
+            &kind,
+            SerialKind::KeyPress | SerialKind::MousePress | SerialKind::TouchPress
+        ) {
             self.selection_serial = Some(SelectionSerial(serial));
         }
 
@@ -92,6 +96,20 @@ mod tests {
         serial_tracker.update(SerialKind::MousePress, 3783);
 
         assert_eq!(raw_selection_serial(&serial_tracker), Some(3783));
+    }
+
+    #[test]
+    fn test_selection_serial_accepts_touch_and_orders_all_press_kinds_across_zero() {
+        let mut serial_tracker = SerialTracker::new();
+        serial_tracker.update(SerialKind::TouchPress, u32::MAX);
+        assert_eq!(raw_selection_serial(&serial_tracker), Some(u32::MAX));
+        serial_tracker.update(SerialKind::MousePress, 0);
+        assert_eq!(raw_selection_serial(&serial_tracker), Some(0));
+        serial_tracker.update(SerialKind::TouchPress, 1);
+        assert_eq!(raw_selection_serial(&serial_tracker), Some(1));
+        serial_tracker.update(SerialKind::KeyPress, 2);
+        assert_eq!(raw_selection_serial(&serial_tracker), Some(2));
+        assert_eq!(serial_tracker.get(SerialKind::TouchPress).as_raw(), 1);
     }
 
     #[test]

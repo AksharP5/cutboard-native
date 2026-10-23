@@ -17,7 +17,7 @@ struct TabletContact<T> {
     pending: SmallVec<[(T, TouchEvent); 2]>,
     axis_sample: Option<usize>,
     delivered: Option<(T, TouchEvent)>,
-    frame_time: Option<(u32, Duration)>,
+    frame_time: TouchTimestamp,
 }
 
 impl<T: Clone + PartialEq> TabletContact<T> {
@@ -31,7 +31,7 @@ impl<T: Clone + PartialEq> TabletContact<T> {
             pending: SmallVec::new(),
             axis_sample: None,
             delivered: None,
-            frame_time: None,
+            frame_time: TouchTimestamp::default(),
         }
     }
 
@@ -121,13 +121,7 @@ impl<T: Clone + PartialEq> TabletContact<T> {
     }
 
     fn frame(&mut self, time: u32, modifiers: Modifiers) -> SmallVec<[(T, TouchEvent); 2]> {
-        let timestamp = self.frame_time.map_or_else(
-            || Duration::from_millis(u64::from(time)),
-            |(previous, elapsed)| {
-                elapsed + Duration::from_millis(u64::from(time.wrapping_sub(previous)))
-            },
-        );
-        self.frame_time = Some((time, timestamp));
+        let timestamp = self.frame_time.extend(time);
         let mut events = std::mem::take(&mut self.pending);
         self.axis_sample = None;
         for (target, event) in &mut events {
@@ -183,7 +177,6 @@ pub(super) struct TabletSeat {
     seat: Option<zwp_tablet_seat_v2::ZwpTabletSeatV2>,
     tablets: HashMap<ObjectId, zwp_tablet_v2::ZwpTabletV2>,
     tools: HashMap<ObjectId, TabletTool>,
-    next_contact: u64,
 }
 
 impl TabletSeat {
@@ -196,12 +189,58 @@ impl TabletSeat {
         self.seat = manager.map(|manager| manager.get_tablet_seat(seat, qh, ()));
     }
 
-    fn next_id(&mut self) -> TouchId {
-        self.next_contact = self
-            .next_contact
-            .checked_add(1)
-            .expect("tablet contact ID exhausted");
-        TouchId(self.next_contact)
+    pub(super) fn handle_tool_event(
+        &mut self,
+        proxy: &zwp_tablet_tool_v2::ZwpTabletToolV2,
+        event: zwp_tablet_tool_v2::Event,
+        ids: &mut TouchIdAllocator,
+        modifiers: Modifiers,
+    ) -> SmallVec<[(TabletTarget, TouchEvent); 2]> {
+        if let zwp_tablet_tool_v2::Event::Removed = event {
+            return self.remove_tool(&proxy.id()).into_iter().collect();
+        }
+        let Some(tool) = self.tools.get_mut(&proxy.id()) else {
+            return SmallVec::new();
+        };
+        match event {
+            zwp_tablet_tool_v2::Event::Type { tool_type } => {
+                tool.is_pen = tool_type == WEnum::Value(zwp_tablet_tool_v2::Type::Pen);
+            }
+            zwp_tablet_tool_v2::Event::Capability { capability } => {
+                if capability == WEnum::Value(zwp_tablet_tool_v2::Capability::Pressure) {
+                    tool.contact.supports_pressure = true;
+                }
+            }
+            zwp_tablet_tool_v2::Event::ProximityIn {
+                serial,
+                tablet,
+                surface,
+            } => {
+                tool.proximity_serial = Some(serial);
+                tool.contact.proximity_in(TabletTarget {
+                    tablet: tablet.id(),
+                    surface: surface.id(),
+                });
+            }
+            zwp_tablet_tool_v2::Event::ProximityOut => {
+                tool.proximity_serial = None;
+                tool.contact.proximity_out();
+            }
+            zwp_tablet_tool_v2::Event::Down { .. } if tool.is_pen => {
+                tool.contact.down(ids.next_id())
+            }
+            zwp_tablet_tool_v2::Event::Up => tool.contact.up(),
+            zwp_tablet_tool_v2::Event::Motion { x, y } => {
+                tool.contact.motion(point(px(x as f32), px(y as f32)))
+            }
+            zwp_tablet_tool_v2::Event::Pressure { pressure } => tool.contact.pressure(pressure),
+            zwp_tablet_tool_v2::Event::Frame { time } => {
+                return tool.contact.frame(time, modifiers);
+            }
+            // Eraser, barrel buttons, tilt and hover UX remain separate work.
+            _ => {}
+        }
+        SmallVec::new()
     }
 
     fn cancel_matching(
@@ -341,56 +380,15 @@ impl Dispatch<zwp_tablet_tool_v2::ZwpTabletToolV2, ()> for WaylandClientStatePtr
     ) {
         let client = this.get_client();
         let mut state = client.borrow_mut();
-        if let zwp_tablet_tool_v2::Event::Removed = event {
-            let cancelled = state.tablet.remove_tool(&proxy.id());
-            drop(state);
-            deliver(this, cancelled);
-            return;
-        }
-        let id =
-            matches!(event, zwp_tablet_tool_v2::Event::Down { .. }).then(|| state.tablet.next_id());
-        let modifiers = state.modifiers;
-        let Some(tool) = state.tablet.tools.get_mut(&proxy.id()) else {
-            return;
-        };
-        match event {
-            zwp_tablet_tool_v2::Event::Type { tool_type } => {
-                tool.is_pen = tool_type == WEnum::Value(zwp_tablet_tool_v2::Type::Pen);
-            }
-            zwp_tablet_tool_v2::Event::Capability { capability } => {
-                if capability == WEnum::Value(zwp_tablet_tool_v2::Capability::Pressure) {
-                    tool.contact.supports_pressure = true;
-                }
-            }
-            zwp_tablet_tool_v2::Event::ProximityIn {
-                serial,
-                tablet,
-                surface,
-            } => {
-                tool.proximity_serial = Some(serial);
-                tool.contact.proximity_in(TabletTarget {
-                    tablet: tablet.id(),
-                    surface: surface.id(),
-                });
-            }
-            zwp_tablet_tool_v2::Event::ProximityOut => {
-                tool.proximity_serial = None;
-                tool.contact.proximity_out();
-            }
-            zwp_tablet_tool_v2::Event::Down { .. } if tool.is_pen => tool.contact.down(id.unwrap()),
-            zwp_tablet_tool_v2::Event::Up => tool.contact.up(),
-            zwp_tablet_tool_v2::Event::Motion { x, y } => {
-                tool.contact.motion(point(px(x as f32), px(y as f32)))
-            }
-            zwp_tablet_tool_v2::Event::Pressure { pressure } => tool.contact.pressure(pressure),
-            zwp_tablet_tool_v2::Event::Frame { time } => {
-                let events = tool.contact.frame(time, modifiers);
-                drop(state);
-                deliver(this, events);
-            }
-            // Eraser, barrel buttons, tilt and hover UX remain separate work.
-            _ => {}
-        }
+        let WaylandClientState {
+            tablet,
+            touch_ids,
+            modifiers,
+            ..
+        } = &mut *state;
+        let events = tablet.handle_tool_event(proxy, event, touch_ids, *modifiers);
+        drop(state);
+        deliver(this, events);
     }
 }
 
@@ -634,10 +632,11 @@ mod tests {
     #[test]
     fn tablet_ids_remain_fresh_after_seat_teardown_and_timestamp_wrap_is_monotonic() {
         let mut seat = TabletSeat::default();
-        let first = seat.next_id();
-        let second = seat.next_id();
+        let mut ids = TouchIdAllocator::default();
+        let first = ids.next_id();
+        let second = ids.next_id();
         assert!(seat.teardown().is_empty());
-        let third = seat.next_id();
+        let third = ids.next_id();
         assert_ne!(first, second);
         assert_ne!(first, third);
         assert_ne!(second, third);
@@ -651,6 +650,83 @@ mod tests {
             after[0].1.timestamp.unwrap() - before[0].1.timestamp.unwrap(),
             Duration::from_millis(5)
         );
+    }
+
+    #[test]
+    fn tablet_and_touch_dispatch_share_ids_across_seat_teardown() {
+        use super::super::touch::tests::TouchFixture;
+        use wayland_client::protocol::wl_touch;
+
+        let mut f = TouchFixture::new();
+        let mut ids = TouchIdAllocator::default();
+        let tool = zwp_tablet_tool_v2::ZwpTabletToolV2::inert(f.surfaces[0].backend().clone());
+        let tablet_proxy = zwp_tablet_v2::ZwpTabletV2::inert(f.surfaces[0].backend().clone());
+        let mut tablet = TabletSeat::default();
+        tablet.tools.insert(
+            tool.id(),
+            TabletTool {
+                proxy: tool.clone(),
+                is_pen: true,
+                proximity_serial: None,
+                contact: TabletContact::new(),
+            },
+        );
+        for event in [
+            zwp_tablet_tool_v2::Event::ProximityIn {
+                serial: 1,
+                tablet: tablet_proxy.clone(),
+                surface: f.surfaces[0].clone(),
+            },
+            zwp_tablet_tool_v2::Event::Down { serial: 2 },
+        ] {
+            assert!(
+                tablet
+                    .handle_tool_event(&tool, event, &mut ids, Modifiers::default())
+                    .is_empty()
+            );
+        }
+        let pen = tablet.handle_tool_event(
+            &tool,
+            zwp_tablet_tool_v2::Event::Frame { time: 1 },
+            &mut ids,
+            Modifiers::default(),
+        );
+        f.send(f.down(0, 0, 1), &mut ids, Modifiers::default());
+        let touch = f.send(wl_touch::Event::Frame, &mut ids, Modifiers::default());
+        assert_eq!(pen[0].1.id, TouchId(1));
+        assert_eq!(pen[0].1.source, TouchSource::Pen);
+        assert_eq!(touch[0].1.id, TouchId(2));
+        assert_eq!(touch[0].1.source, TouchSource::Touch);
+        assert_eq!(tablet.teardown()[0].1.id, TouchId(1));
+        assert_eq!(f.touch.teardown()[0].1.id, TouchId(2));
+        // A new tablet tool after seat loss still uses the client allocator.
+        let mut replacement = TabletSeat::default();
+        replacement.tools.insert(
+            tool.id(),
+            TabletTool {
+                proxy: tool.clone(),
+                is_pen: true,
+                proximity_serial: None,
+                contact: TabletContact::new(),
+            },
+        );
+        for event in [
+            zwp_tablet_tool_v2::Event::ProximityIn {
+                serial: 3,
+                tablet: tablet_proxy,
+                surface: f.surfaces[0].clone(),
+            },
+            zwp_tablet_tool_v2::Event::Down { serial: 4 },
+        ] {
+            replacement.handle_tool_event(&tool, event, &mut ids, Modifiers::default());
+        }
+        let next = replacement.handle_tool_event(
+            &tool,
+            zwp_tablet_tool_v2::Event::Frame { time: 2 },
+            &mut ids,
+            Modifiers::default(),
+        );
+        assert_eq!(next[0].1.id, TouchId(3));
     }
 
     #[test]
@@ -672,7 +748,7 @@ mod tests {
                     id.clone(),
                     zwp_tablet_v2::ZwpTabletV2::inert(backend.clone()),
                 );
-                let touch = seat.next_id();
+                let touch = TouchIdAllocator::default().next_id();
                 let mut contact = TabletContact::new();
                 contact.supports_pressure = true;
                 contact.proximity_in(TabletTarget {
