@@ -17,6 +17,7 @@ mod browser_popups;
 mod canvas_projection_tests;
 mod chart_panel;
 mod color_picker;
+mod contact_input;
 mod cursor_hint;
 mod embeds;
 mod engine_identity;
@@ -32,7 +33,6 @@ mod locale;
 mod native_context;
 mod opacity_slider;
 mod panels;
-mod pen_input;
 #[cfg(test)]
 mod pen_tests;
 mod project_panel;
@@ -50,6 +50,8 @@ mod text_input;
 mod text_recovery;
 mod tool_strip;
 mod tooltip;
+#[cfg(test)]
+mod touch_tests;
 mod viewport;
 
 use gpui::{
@@ -237,7 +239,7 @@ struct Editor {
     scroll: (f64, f64),
     pan: Option<(Point<Pixels>, (f64, f64))>,
     pinch: Option<PinchGesture>,
-    pen: pen_input::State,
+    contacts: contact_input::State,
     pending_tool: Option<PendingTool>,
     tool_request: u64,
     viewport_request: Cell<u64>,
@@ -356,7 +358,7 @@ impl Editor {
                                 } else {editor.pending_browser_requests.push_back((request_id,host_token,method,params));}
                             },
                             ipc::Event::State(state) => {
-                                if editor.snapshot.as_ref().is_some_and(|snapshot|snapshot.engine_pid!=state.snapshot.engine_pid) {editor.pending_viewport.set(None);editor.viewport_revision=0;editor.invalidate_text_requests();editor.drawing=false;editor.latest_moves=false;editor.pen.forget();editor.pending_tool=None;editor.viewport.invalidate();}
+                                if editor.snapshot.as_ref().is_some_and(|snapshot|snapshot.engine_pid!=state.snapshot.engine_pid) {editor.pending_viewport.set(None);editor.viewport_revision=0;editor.invalidate_text_requests();editor.drawing=false;editor.latest_moves=false;editor.contacts.forget();editor.pending_tool=None;editor.viewport.invalidate();}
                                 if editor.snapshot.as_ref().is_some_and(|current| {
                                     current.engine_pid == state.snapshot.engine_pid
                                         && current.revision > state.snapshot.revision
@@ -390,7 +392,7 @@ impl Editor {
                                     editor.dialog = None;
                                 }
                                 editor.sync_text_recovery(&state.snapshot);
-                                if editor.pan.is_none() && editor.pinch.is_none() && !editor.drawing
+                                if editor.pan.is_none() && editor.pinch.is_none() && (!editor.drawing || editor.contacts.active())
                                     && editor.pending_viewport.get().is_none() && state.snapshot.revision>=editor.viewport_revision {
                                     editor.zoom =
                                         state.snapshot.ui["zoom"].as_f64().unwrap_or(editor.zoom);
@@ -457,7 +459,7 @@ impl Editor {
                                 editor.invalidate_text_requests();
                                 editor.drawing = false;
                                 editor.latest_moves = false;
-                                editor.pen.forget();
+                                editor.contacts.forget();
                                 editor.pending_tool = None;
                                 editor.drop_positions.clear();
                                 editor.assets.connection_error(&error);
@@ -631,7 +633,7 @@ impl Editor {
                                     && context == Some(editor.text_request)
                                     && editor.pending_text
                                 {
-                                    if method == "ui.pointer" && value["pointerPhase"] == "up" {
+                                    if method == "ui.pointer" && matches!(value["pointerPhase"].as_str(), Some("up" | "cancel")) {
                                         editor.pending_text_up = false;
                                     }
                                     editor.pending_text = editor.pending_text_up;
@@ -732,7 +734,7 @@ impl Editor {
             scroll: (0., 0.),
             pan: None,
             pinch: None,
-            pen: pen_input::State::new(window, cx),
+            contacts: contact_input::State::new(window, cx),
             pending_tool: None,
             tool_request: 0,
             viewport_request: Cell::new(0),
@@ -1644,7 +1646,7 @@ impl Editor {
             })
     }
     fn tool_select(&mut self, tool: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.finish_pen_contact();
+        self.finish_contacts();
         self.cancel_opacity_slider();
         self.dismiss_font_picker();
         if self.interface("viewMode") && !matches!(tool, "hand" | "laser") {
@@ -1859,7 +1861,7 @@ impl Editor {
         cx.notify();
     }
     fn down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.pen.active() {
+        if self.contacts.active() {
             return;
         }
         if self.eyedropper {
@@ -1916,7 +1918,7 @@ impl Editor {
         self.client.send_with_context("ui.pointer",json!({"phase":"down","x":x,"y":y,"button":0,"shift":event.modifiers.shift,"alt":event.modifiers.alt,"ctrl":event.modifiers.control,"clickCount":event.click_count}),self.text_request);
     }
     fn movement(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if self.pen.active() {
+        if self.contacts.active() {
             return;
         }
         if self.opacity_slider_move(event, cx) {
@@ -1984,7 +1986,7 @@ impl Editor {
         }
     }
     fn up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if self.pen.active() {
+        if self.contacts.active() {
             return;
         }
         if self.pan.take().is_some() {
@@ -2016,6 +2018,9 @@ impl Editor {
         self.canvas_wheel(event, cx);
     }
     fn canvas_wheel(&mut self, event: &ScrollWheelEvent, cx: &mut Context<Self>) {
+        if self.contacts.active() {
+            return;
+        }
         let delta = event.delta.pixel_delta(px(20.));
         if event.modifiers.control || event.modifiers.platform {
             let world = self.world(event.position);
@@ -2035,6 +2040,9 @@ impl Editor {
         cx.notify();
     }
     fn pinch(&mut self, event: &gpui::PinchEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.contacts.active() {
+            return;
+        }
         if event.phase == gpui::TouchPhase::Cancelled {
             if let Some(gesture) = self.pinch.take() {
                 self.zoom = gesture.zoom;
@@ -2280,7 +2288,10 @@ impl Editor {
             return;
         }
         match k {
-            "space" if self.focus.is_focused(window) && !self.pen.active() => self.space = true,
+            "space" if self.focus.is_focused(window) && !self.contacts.active() && !self.space => {
+                self.space = true;
+                self.client.send("ui.key", json!({"key":"space","phase":"down"}));
+            },
             "escape" => {
                 self.invalidate_text_requests();
                 self.menu = false;
@@ -2346,6 +2357,14 @@ impl Editor {
                 self.client.send("ui.key",json!({"key":key,"phase":"up","ctrl":modifiers.control||modifiers.platform,"alt":modifiers.alt,"shift":modifiers.shift}));
             }
         }
+    }
+    fn release_space(&mut self) {
+        if !self.space {
+            return;
+        }
+        self.space = false;
+        self.client
+            .send("ui.key", json!({"key":"space","phase":"up"}));
     }
     fn commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(
@@ -2433,7 +2452,7 @@ impl Editor {
         cx.notify();
     }
     fn close_mutating_controls(&mut self) {
-        self.finish_pen_contact();
+        self.finish_contacts();
         self.cancel_opacity_slider();
         self.dismiss_font_picker();
         self.properties_arrowhead = None;
@@ -2547,7 +2566,7 @@ impl Editor {
         .detach();
     }
     fn prepare_file_action(&mut self, cx: &App) {
-        self.finish_pen_contact();
+        self.finish_contacts();
         self.cancel_opacity_slider();
         let pending = self.pending_text || self.pending_text_edit.is_some();
         self.commit_text(cx);
@@ -2737,7 +2756,7 @@ impl Render for Editor {
         self.sync_browser_file_chooser(window, cx);
         self.sync_browser_option_menu(window, cx);
         self.sync_browser_color_chooser(window, cx);
-        self.sync_pen_contact();
+        self.sync_contacts();
         self.sync_browser_fullscreen(window);
         if self.browser_fullscreen.is_some() {
             return self.fullscreen_browser_view(window, cx);
@@ -2919,9 +2938,9 @@ impl Render for Editor {
                 window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal)
             },
             move |bounds, hitbox, window, cx| {
-                let pen_target = weak.clone();
+                let contact_target = weak.clone();
                 window.on_raw_touch(&hitbox, move |event, window, cx| {
-                    pen_target.update(cx, |editor, cx| editor.raw_pen(event, window, cx)).unwrap_or(false)
+                    contact_target.update(cx, |editor, cx| editor.raw_contact(event, window, cx)).unwrap_or(false)
                 });
                 let pointer_target = weak.clone();
                 window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {

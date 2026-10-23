@@ -69,7 +69,7 @@ fn native_pen_pressure_samples_keep_capture_and_one_undo() {
     // A pen tap on toolbar chrome must remain an ordinary button tap.
     let rectangle = cx.debug_bounds("rectangle").unwrap().center();
     pen(cx, 10, TouchPhase::Started, rectangle, 0.25);
-    assert!(!cx.read_entity(&editor, |editor, _| editor.pen.active()));
+    assert!(!cx.read_entity(&editor, |editor, _| editor.contacts.active()));
     pen(cx, 10, TouchPhase::Ended, rectangle, 0.);
     wait_for(cx, &editor, "pen toolbar tap", |editor| {
         editor.tool() == "rectangle"
@@ -85,7 +85,7 @@ fn native_pen_pressure_samples_keep_capture_and_one_undo() {
 
     let queued_at = Instant::now();
     pen(cx, 11, TouchPhase::Started, point(px(600.), px(350.)), 0.25);
-    assert!(cx.read_entity(&editor, |editor, _| editor.pen.active()));
+    assert!(cx.read_entity(&editor, |editor, _| editor.contacts.active()));
     pen(cx, 11, TouchPhase::Moved, point(px(600.), px(350.)), 1.);
     pen(cx, 11, TouchPhase::Moved, point(px(620.), px(370.)), 0.75);
     cx.simulate_event(gpui::KeyDownEvent {
@@ -106,7 +106,7 @@ fn native_pen_pressure_samples_keep_capture_and_one_undo() {
         MouseButton::Left,
         Modifiers::none(),
     );
-    assert!(cx.read_entity(&editor, |editor, _| editor.pen.active()));
+    assert!(cx.read_entity(&editor, |editor, _| editor.contacts.active()));
     cx.update(|window, cx| editor.update(cx, |editor, cx| editor.toggle_assets(window, cx)));
     draw(cx, &editor);
     for index in 0..128 {
@@ -239,12 +239,12 @@ fn native_pen_cancel_focus_cleanup_and_stale_delivery_keep_source_endpoints() {
     pen(cx, 21, TouchPhase::Started, point(px(700.), px(450.)), 0.25);
     pen(cx, 21, TouchPhase::Moved, point(px(740.), px(490.)), 0.75);
     cx.deactivate_window();
-    assert!(cx.read_entity(&editor, |editor, _| editor.pen.active()));
+    assert!(cx.read_entity(&editor, |editor, _| editor.contacts.active()));
     pen(cx, 21, TouchPhase::Moved, point(px(760.), px(510.)), 0.5);
     cx.update(|window, _| window.activate_window());
     cx.run_until_parked();
     wait_for(cx, &editor, "focus missing-up cleanup", |editor| {
-        !editor.pen.active()
+        !editor.contacts.active()
             && editor.snapshot.as_ref().unwrap().can_undo
             && editor.elements().any(|element| {
                 element["points"]
@@ -311,7 +311,7 @@ fn native_pen_can_start_before_tool_selection_is_acknowledged() {
                     (TouchPhase::Moved, 640.),
                     (TouchPhase::Ended, 660.),
                 ] {
-                    assert!(editor.raw_pen(
+                    assert!(editor.raw_contact(
                         &TouchEvent {
                             id: TouchId(30),
                             source: TouchSource::Pen,
@@ -362,7 +362,7 @@ fn native_pen_can_start_before_tool_selection_is_acknowledged() {
                         cx,
                     );
                 }
-                assert!(!editor.raw_pen(
+                assert!(!editor.raw_contact(
                     &TouchEvent {
                         id: TouchId(31),
                         source: TouchSource::Pen,
@@ -417,7 +417,7 @@ fn native_pen_can_start_before_tool_selection_is_acknowledged() {
                         (TouchPhase::Ended, 660.),
                     ] {
                         assert!(
-                            editor.raw_pen(
+                            editor.raw_contact(
                                 &TouchEvent {
                                     id: TouchId(32),
                                     source: TouchSource::Pen,

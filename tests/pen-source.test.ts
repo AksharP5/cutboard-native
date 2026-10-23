@@ -355,7 +355,7 @@ test("contact identities reject foreign injection and ignore stale samples, rele
   } finally { store.dispose(); }
 });
 
-test("pen wire validates safe contact IDs, finite samples, coordinate space and reserved touch", async () => {
+test("pen wire validates safe contact IDs, finite samples, coordinate space and complete touch identity", async () => {
   const store = await setup({ name: "boundary", events: [] });
   try {
     const before = structuredClone(store.document), revision = store.revision;
@@ -363,7 +363,7 @@ test("pen wire validates safe contact IDs, finite samples, coordinate space and 
       { pointerId: -1 }, { pointerId: .5 }, { pointerId: Number.MAX_SAFE_INTEGER + 1 }, { pointerId: Infinity },
       { pointerType: "stylus" }, { coordinateSpace: "screen" }, { pressure: -0.1 }, { pressure: 1.1 }, { x: Infinity },
     ]) await expect(store.execute("ui.pointer", { phase: "down", x: 1, y: 2, ...invalid }, owner)).rejects.toMatchObject({ code: "INVALID_PARAMS" });
-    await expect(store.execute("ui.pointer", { phase: "down", x: 1, y: 2, pointerType: "touch" }, owner)).rejects.toMatchObject({ code: "UNSUPPORTED_POINTER" });
+    await expect(store.execute("ui.pointer", { phase: "down", x: 1, y: 2, pointerType: "touch" }, owner)).rejects.toMatchObject({ code: "INVALID_PARAMS" });
     expect(store.document).toEqual(before); expect(store.revision).toBe(revision);
   } finally { store.dispose(); }
 });

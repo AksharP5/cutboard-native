@@ -8,7 +8,7 @@ import type { ExcalidrawElement, ExcalidrawFreeDrawElement, NonDeleted } from "@
 import { actionFinalize } from "@excalidraw/excalidraw/actions/actionFinalize";
 import type { NativeFreehand, FreehandEvent, FreehandCanvasEvent } from "./freehand";
 
-export function detectPen(this: NativeFreehand, event: FreehandEvent) {
+export function detectPen(this: Pick<NativeFreehand, "state" | "setState">, event: FreehandEvent) {
 if (!this.state.penDetected && event.pointerType === "pen") {
       this.setState(() => {
         return {
@@ -133,6 +133,7 @@ const pointerCoords = viewportCoordsToSceneCoords(event, this.state);
 }
 
 export function releaseFreehand(this: NativeFreehand, childEvent: FreehandEvent, newElement: NonDeleted<ExcalidrawFreeDrawElement>) {
+this.removePointer(childEvent);
 this.setState((prevState) => ({
         isResizing: false,
         isRotating: false,

@@ -95,6 +95,8 @@ if (typeof window === "undefined") {
     btoa: globalThis.btoa,
     atob: globalThis.atob,
     crypto: globalThis.crypto,
+    setTimeout: globalThis.setTimeout,
+    clearTimeout: globalThis.clearTimeout,
   });
 }
 

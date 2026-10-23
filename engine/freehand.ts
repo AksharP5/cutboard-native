@@ -5,22 +5,22 @@ import type { ActionResult } from "@excalidraw/excalidraw/actions/types";
 import { actionFinalize } from "@excalidraw/excalidraw/actions/actionFinalize";
 import { AppSelection } from "@excalidraw/excalidraw/components/App.selection";
 import type { ExcalidrawFreeDrawElement, ExcalidrawFrameLikeElement, NonDeleted } from "@excalidraw/element/types";
-import type { AppState, Scene } from "./upstream";
+import type { AppState, Scene, ExcalidrawElement, CaptureUpdateActionType } from "./upstream";
 import { SceneHitTest } from "./hit";
 import { EngineError } from "./protocol";
+import { discardIncidentalFreehand } from "./touch-lifecycle.generated";
 import { cancelFreehandPointer, cleanupFreehandPointer, detectPen, freehandStrokeWidth, insertFreehandElement, insertFreehandElements, moveFreehand, releaseFreehand, startFreehand } from "./freehand-lifecycle.generated";
 
-export type FreehandEvent = Pick<PointerEvent, "clientX" | "clientY" | "pressure" | "type" | "timeStamp" | "button" | "altKey" | "shiftKey" | "ctrlKey" | "metaKey"> & { pointerType: "mouse" | "pen"; pointerId?: number };
+export type FreehandEvent = Pick<PointerEvent, "clientX" | "clientY" | "pressure" | "type" | "timeStamp" | "button" | "altKey" | "shiftKey" | "ctrlKey" | "metaKey"> & { pointerType: "mouse" | "pen" | "touch"; pointerId?: number };
 export type FreehandCanvasEvent = FreehandEvent & { nativeEvent: FreehandEvent };
 type StateUpdate = Partial<AppState> | ((previous: AppState) => Partial<AppState>);
 
 /** Typed host for the generated App branches and the actual source finalize action. */
 export class NativeFreehand {
   readonly missingPointerEventCleanupEmitter = new Emitter<[FreehandEvent | null]>();
-  // DocumentStore owns contact routing. There is no browser pan/listener to tear down here.
-  readonly pan = { end() {} };
+  readonly pan = { end: () => this.contacts?.endPan() };
   readonly host = { runPendingPointerUp() {} };
-  removePointer(_event: FreehandEvent) {}
+  removePointer(event: FreehandEvent) { this.contacts?.remove(event); }
   readonly maybeCleanupAfterMissingPointerUp = cleanupFreehandPointer;
   readonly insertNewElements = insertFreehandElements;
   readonly insertNewElement = insertFreehandElement;
@@ -30,7 +30,7 @@ export class NativeFreehand {
   private downUpdates: StateUpdate[] | null = null;
   result: Exclude<ActionResult, false> | null = null;
 
-  constructor(public scene: Scene, public state: AppState, private readonly editorInterface: EditorInterface) {
+  constructor(public scene: Scene, public state: AppState, private readonly editorInterface: EditorInterface, private readonly contacts?: { remove: (event: FreehandEvent) => void; endPan: () => void }) {
     const native = this;
     const values = {
       get scene() { return native.scene; },
@@ -59,7 +59,22 @@ export class NativeFreehand {
 
   setState(update: StateUpdate) {
     if (this.downUpdates) { this.downUpdates.push(update); return; }
-    this.state = { ...this.state, ...(typeof update === "function" ? update(this.state) : update) };
+    const patch = typeof update === "function" ? update(this.state) : update;
+    this.state = { ...this.state, ...patch };
+  }
+  updateScene(update: { elements?: readonly ExcalidrawElement[]; appState: Partial<AppState>; captureUpdate: CaptureUpdateActionType }) {
+    if (update.elements) this.scene.replaceAllElements(update.elements);
+    this.setState(update.appState);
+  }
+  cleanupForTouch(event: FreehandEvent) {
+    this.downUpdates = [];
+    try {
+      this.maybeCleanupAfterMissingPointerUp(event);
+      discardIncidentalFreehand.call(this, event);
+    } finally {
+      const updates = this.downUpdates; this.downUpdates = null;
+      for (const update of updates) this.setState(update);
+    }
   }
   updateFrameToHighlight(frame: NonDeleted<ExcalidrawFrameLikeElement> | null) { this.setState({ frameToHighlight: frame }); }
   getTopLayerFrameAtSceneCoords(point: { x: number; y: number }) {

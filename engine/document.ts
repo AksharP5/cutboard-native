@@ -11,6 +11,10 @@ import { NativeEraser, eraseElements } from "./eraser";
 import { NativeDrawShape } from "./draw-shape";
 import { NativeFreehand } from "./freehand";
 import type { FreehandEvent } from "./freehand";
+import { NativeTouch } from "./touch";
+import type { ContactEvent } from "./touch";
+import { allowsTouchTool } from "./touch-lifecycle.generated";
+import { detectPen } from "./freehand-lifecycle.generated";
 import { NativeCursorHints } from "./cursor-hints";
 import { NativeTextTool, resolveTextHover, textAutoResizeRequest } from "./text-tool";
 import { layoutFrameLabel } from "./frame-labels";
@@ -91,7 +95,7 @@ type SavedState = { document: SceneDocument; ui: EditorUi; contentHash: string }
 type ToolActivation = { toggle: boolean; arrowType?: AppState["currentItemArrowType"]; bucketColorCycle?: true };
 type DraggedSelectionState = Pick<PointerDownState, "originalElements" | "hit" | "drag" | "withCmdOrCtrl">;
 type SelectionBox = { element: NonNullable<AppState["selectionElement"]>; pointer: Pick<PointerDownState, "boxSelection" | "withCmdOrCtrl"> & { hit: Pick<PointerDownState["hit"], "element"> } };
-type Gesture = { before: SavedState; x: number; y: number; ids: string[]; kind: "move" | "create" | "freehand" | "draw-shape" | "marquee" | "erase" | "resize" | "rotate" | "vertex" | "midpoint" | "label" | "lasso" | "bucket" | "crop" | "text"; owner?: string; pointerId?: number; pointerType?: "mouse" | "pen"; draftId?: string; corner?: number; pointIndex?: number; moved?: boolean; handle?: Parameters<typeof transformElements>[1]; resizeOffset?: readonly [number, number]; pointerOrigin?: { x: number; y: number }; points?: [number, number][]; cycleTargetId?: string; selectionPointer?: DraggedSelectionState; selectionBox?: SelectionBox; labelPointer?: Pick<PointerDownState, "origin"> & { hit: Pick<PointerDownState["hit"], "arrowLabel">; drag: Pick<PointerDownState["drag"], "hasOccurred"> } };
+type Gesture = { before: SavedState; x: number; y: number; ids: string[]; kind: "move" | "create" | "freehand" | "draw-shape" | "marquee" | "erase" | "resize" | "rotate" | "vertex" | "midpoint" | "label" | "lasso" | "bucket" | "crop" | "text"; owner?: string; pointerId?: number; pointerType?: "mouse" | "pen" | "touch"; draftId?: string; corner?: number; pointIndex?: number; moved?: boolean; handle?: Parameters<typeof transformElements>[1]; resizeOffset?: readonly [number, number]; pointerOrigin?: { x: number; y: number }; points?: [number, number][]; cycleTargetId?: string; selectionPointer?: DraggedSelectionState; selectionBox?: SelectionBox; labelPointer?: Pick<PointerDownState, "origin"> & { hit: Pick<PointerDownState["hit"], "arrowLabel">; drag: Pick<PointerDownState["drag"], "hasOccurred"> } };
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 const clone = <T>(value: T): T => structuredClone(value);
 const contentMethods = new Set(["create_elements", "update_elements", "delete_elements", "cut", "paste", "chart_insert", "bucket_fill", "crop_image", "uncrop_image", "connect", "add_text", "add_points", "delete_points", "duplicate", "group", "ungroup", "align", "distribute", "reorder", "lock", "unlock", "set_style", "library_insert", "batch"]);
@@ -115,6 +119,12 @@ export class DocumentStore {
   private readonly semanticHash = new SemanticDocumentHash();
   private gesture: Gesture | null = null;
   private freehand: NativeFreehand | null = null;
+  private touch: NativeTouch | null = null;
+  private contactOwner: string | null = null;
+  private laserContactId: number | null = null;
+  private spaceOwner: string | null = null;
+  private readonly contacts = new Map<number, { down: ContactEvent; latest: ContactEvent }>();
+  private isTouchScreen = false;
   private readonly lastContactIds = new Map<string, number>();
   private textToolGesture: NativeTextTool | null = null;
   private lastPointer: { x: number; y: number } | null = null;
@@ -295,10 +305,14 @@ export class DocumentStore {
     changed ||= !!previewCleared || !!opacityCleared || browserReleased;
     if (this.flowchartSession?.owner === clientId) { this.clearFlowchart(); this.revision++; changed = true; }
     if (this.gesture?.owner === clientId) {
-      if (this.gesture.kind === "erase") this.commitErasure();
-      if (this.ui.multiElementId) await this.execute("finalize", {}, { clientId }); else this.finishGesture();
-      this.revision++; changed = true;
+      try {
+        if (this.gesture.kind === "erase") this.commitErasure();
+        if (this.ui.multiElementId) await this.execute("finalize", {}, { clientId }); else this.finishGesture();
+        this.revision++; changed = true;
+      } finally { if (this.contactOwner === clientId) this.retireContacts(); }
     }
+    if (this.contactOwner === clientId) { this.retireContacts(); changed = true; }
+    if (this.spaceOwner === clientId) { this.touch?.pan.setSpaceHeld(false); this.spaceOwner = null; }
     if (this.textSession?.owner === clientId) { this.commitText(); this.revision++; changed = true; }
     if (this.expireOpacityPreview()) changed = true;
     if (changed) { this.refreshDirty(); await this.persistRecovery(); }
@@ -470,7 +484,7 @@ export class DocumentStore {
     if (this.disposed) return;
     this.disposed = true; this.cursorHintListener = null;
     this.cursorHints?.dispose(); this.ui.cursorHint = null;
-    this.freehand?.dispose();
+    this.freehand?.dispose(); this.touch?.dispose();
     this.clearOpacityPreview();
   }
   private scene() { return new Scene(this.document.elements, { skipValidation: true }); }
@@ -872,7 +886,7 @@ export class DocumentStore {
     return this.hitTest().getElementsAtPosition(x, y);
   }
   private editorInterface(): EditorInterface {
-    return { formFactor: "desktop", desktopUIMode: "full", userAgent: { isMobileDevice: false, platform: "unknown" }, isTouchScreen: false, canFitSidebar: true, isLandscape: this.ui.width >= this.ui.height };
+    return { formFactor: "desktop", desktopUIMode: "full", userAgent: { isMobileDevice: false, platform: "unknown" }, isTouchScreen: this.isTouchScreen, canFitSidebar: true, isLandscape: this.ui.width >= this.ui.height };
   }
   private hitTest() {
     const state = this.appState();
@@ -1002,7 +1016,7 @@ export class DocumentStore {
     };
     const host = this.selectionHost(values);
     values.selection = new AppSelection(host as unknown as ConstructorParameters<typeof AppSelection>[0]);
-    const event = this.selectionHost({ shiftKey: !!p.shift, altKey: !!p.alt, ctrlKey: !!p.ctrl, metaKey: false });
+    const event = this.selectionHost({ pointerType: p.pointerType ?? "mouse", shiftKey: !!p.shift, altKey: !!p.alt, ctrlKey: !!p.ctrl, metaKey: false });
     const sourcePointer = this.selectionHost({ ...pointer, origin: { x: gesture.x, y: gesture.y }, boxSelection: { hasOccurred: false } });
     new AppSelectionTool(host as unknown as ConstructorParameters<typeof AppSelectionTool>[0]).handleSelectionOnPointerUp(
       event as unknown as PointerEvent,
@@ -1027,13 +1041,21 @@ export class DocumentStore {
     });
     dragNewElement({ newElement: box.element, elementType: "selection", originX: gesture.x, originY: gesture.y, x: p.x, y: p.y, width: Math.abs(p.x - gesture.x), height: Math.abs(p.y - gesture.y), shouldMaintainAspectRatio: !!p.shift, shouldResizeFromCenter: false, zoom: state.zoom.value, scene, informMutation: false });
     const pointer = this.selectionHost({ ...box.pointer, boxSelection: this.selectionHost(box.pointer.boxSelection), hit: this.selectionHost(box.pointer.hit) });
-    const event = this.selectionHost({ shiftKey: !!p.shift, altKey: !!p.alt, ctrlKey: !!p.ctrl, metaKey: false });
+    const event = this.selectionHost({ pointerType: p.pointerType ?? "mouse", shiftKey: !!p.shift, altKey: !!p.alt, ctrlKey: !!p.ctrl, metaKey: false });
     new AppSelectionTool(host as unknown as ConstructorParameters<typeof AppSelectionTool>[0]).handleBoxSelectionOnPointerMove(
       event as unknown as PointerEvent,
       pointer as unknown as PointerDownState,
     );
     this.document.appState = { ...this.document.appState, ...updates };
     this.setSelection({ selectedElementIds: state.selectedElementIds, selectedGroupIds: state.selectedGroupIds, editingGroupId: state.editingGroupId, selectedLinearElement: state.selectedLinearElement });
+  }
+  private clearTouchSelection() {
+    let state = this.appState();
+    const updates: (Partial<AppState> | ((state: AppState) => Partial<AppState>))[] = [];
+    const host = this.selectionHost({ state, setState: (update: typeof updates[number]) => updates.push(update) });
+    new AppSelectionTool(host as unknown as ConstructorParameters<typeof AppSelectionTool>[0]).clearSelection(null);
+    for (const update of updates) state = { ...state, ...(typeof update === "function" ? update(state) : update) };
+    this.document.appState = { ...this.document.appState, ...state }; this.setSelection(state);
   }
   private startLasso(gesture: Gesture, keepSelection: boolean, temporary: boolean) {
     gesture.kind = "lasso"; gesture.points = [[gesture.x, gesture.y]];
@@ -1264,24 +1286,164 @@ export class DocumentStore {
       endArrowhead: state.currentItemEndArrowhead, roundness: state.currentItemRoundness });
     return { enginePid: process.pid, revision: this.revision, document: cloneDocument ? clone(this.document) : this.document, ui: { ...ui, shapeActions, generationJobs: this.generations.list("local").map(({ owned: _owned, ...job }) => job), gridLines: this.ui.gridSize ? gridDisplayList({ width: this.ui.width, height: this.ui.height, zoom: this.ui.zoom, scrollX: this.ui.scrollX, scrollY: this.ui.scrollY, theme: this.ui.theme, gridSize: this.ui.gridSize, gridStep: state.gridStep, scale: this.ui.scale }) : [], embeds, fontPreview: this.fontPreview ? { fontFamily: this.fontPreview.fontFamily, skipped: this.fontPreview.skipped } : null, selectionOutlines, editingGroupId: state.editingGroupId, selectedGroupIds: state.selectedGroupIds, editingTextGeometry, editingTextStyle, editingLayer, editingTextLayer, textFeedbackLayer, linearFeedbackLayer, hints: nativeHints(state, scene, this.modifiers, this.selectionTool(), this.gesture?.handle), editingTextColor: editingText ? tinycolor(applyDarkModeFilter(editingText.strokeColor, this.ui.theme === "dark")).toHex8String() : undefined, selectionBounds: selected.length ? getCommonBounds(selected) : null, selectionAngle: selected.length === 1 ? selected[0]!.angle : 0, croppingElementId: this.document.appState.croppingElementId ?? null, handles: this.selectionHandles(elements, state), linearPoints: this.linearPoints(elements, state), linearMidpoints: this.linearMidpoints(elements, state), background: documentBackground({ ...this.document.appState, theme: this.ui.theme }) }, layers: this.rendered.layers, filePath: this.filePath, dirty: this.dirty, persistenceError: this.preferencesError ?? this.persistenceError, recovery: this.recovery, canUndo: this.history.canUndo, canRedo: this.history.canRedo };
   }
-  async execute(methodName: string, input: unknown = {}, context?: { clientId: string }, activation?: ToolActivation, freehandScene?: () => Scene): Promise<unknown> {
+  private contactViewport() { return { zoom: this.ui.zoom, scrollX: this.ui.scrollX, scrollY: this.ui.scrollY }; }
+  private contactState() {
+    const touch = this.touch;
+    if (!touch) return this.appState();
+    // Navigation changes small AppState/UI fields, without rebuilding selection or a Scene.
+    return { ...touch.state, ...this.document.appState, width: this.ui.width, height: this.ui.height,
+      offsetLeft: 0, offsetTop: 0, zoom: { value: this.ui.zoom } as AppState["zoom"], scrollX: this.ui.scrollX, scrollY: this.ui.scrollY,
+      viewModeEnabled: this.ui.viewMode, activeTool: { ...touch.state.activeTool, type: this.ui.tool, locked: this.ui.toolLocked } as AppState["activeTool"] };
+  }
+  private touchController() {
+    if (!this.touch) this.touch = new NativeTouch(this.appState(), (patch, state) => {
+      const previous = this.document.appState;
+      const changed = Object.entries(patch).filter(([key, value]) => Reflect.get(previous, key) !== value);
+      if (!changed.length) return;
+      const renderChanged = changed.some(([key]) => key === "zoom"
+        ? patch.zoom?.value !== this.ui.zoom
+        : !["scrollX", "scrollY", "cursorButton", "lastPointerDownWith"].includes(key));
+      const revision = this.revision;
+      this.document.appState = { ...previous, ...patch };
+      if (patch.zoom) this.ui.zoom = patch.zoom.value;
+      if (patch.scrollX !== undefined) this.ui.scrollX = patch.scrollX;
+      if (patch.scrollY !== undefined) this.ui.scrollY = patch.scrollY;
+      if (patch.selectedElementIds) this.setSelection(state);
+      if (patch.activeEmbeddable === null) this.deactivateEmbed();
+      if (patch.zoom || patch.scrollX !== undefined || patch.scrollY !== undefined) {
+        if (this.drawShape?.pending) { this.drawShape.sync({ scene: this.scene(), state: this.appState() }); this.changedDrawShape(); }
+        this.refreshTextHover();
+      }
+      this.revision++;
+      if (!renderChanged && !this.drawShape?.pending && this.rendered?.revision === revision) this.rendered.revision = this.revision;
+    }, () => {
+      if (this.gesture?.kind === "bucket") this.cancelGesture();
+      if (this.gesture?.kind === "text") this.textToolGesture?.cancel();
+    });
+    this.touch.sync(this.contactState());
+    return this.touch;
+  }
+  private retireContacts() {
+    this.contacts.clear(); this.contactOwner = null;
+    if (this.laserContactId !== null) { this.laser.end(); this.laserContactId = null; }
+    this.touch?.retire();
+  }
+  private async contactPointer(pointer: Params<"ui.pointer">, context?: { clientId: string }, freehandScene?: () => Scene): Promise<unknown> {
+    const owner = context?.clientId ?? "local", pointerType = pointer.pointerType ?? "mouse", id = pointer.pointerId;
+    if (pointer.expectedRevision !== undefined && pointer.expectedRevision !== this.revision) throw new EngineError("REVISION_CONFLICT", `Expected revision ${pointer.expectedRevision}, current revision is ${this.revision}`);
+    if (this.contactOwner && this.contactOwner !== owner || this.gesture && this.gesture.owner !== owner) throw new EngineError("BUSY", "This contact session belongs to another connected client.");
+    const ignored = { handled: false, ignored: true, pointerPhase: pointer.phase, revision: this.revision, viewport: this.contactViewport() };
+    if (id === undefined) {
+      if (pointerType === "touch") throw new EngineError("INVALID_PARAMS", "Touch samples require a fresh safe pointerId and matching contact identity.");
+      return ignored;
+    }
+    const contact = this.contacts.get(id);
+    if (pointer.phase === "down") {
+      if (id <= (this.lastContactIds.get(owner) ?? -1)) return ignored;
+    } else if (!contact || contact.down.pointerType !== pointerType) return ignored;
+    const touch = this.touchController(), state = touch.state;
+    const viewport = pointer.coordinateSpace === "viewport" ? pointer : sceneCoordsToViewportCoords({ sceneX: pointer.x, sceneY: pointer.y }, state);
+    const event: ContactEvent = { type: `pointer${pointer.phase}`, pointerId: id, pointerType,
+      clientX: viewport.x, clientY: viewport.y, pressure: pointer.pressure ?? .5,
+      button: pointer.button ?? 0, timeStamp: pointer.timeStamp ?? 0,
+      shiftKey: !!pointer.shift, altKey: !!pointer.alt, ctrlKey: !!pointer.ctrl, metaKey: !!pointer.ctrl };
+    const scenePoint = viewportCoordsToSceneCoords(event, state);
+    if (![viewport.x, viewport.y, scenePoint.x, scenePoint.y].every(Number.isFinite)) {
+      if (this.cancelGesture()) { this.revision++; this.refreshDirty(); }
+      this.retireContacts();
+      throw new EngineError("INVALID_PARAMS", "Pointer coordinate conversion exceeded the finite numeric range; the gesture was canceled.");
+    }
+    let result: unknown;
+    try {
+      if (pointer.phase === "down") {
+        // A pen-only replacement is the accepted missing-up device generation.
+        // Touch sessions retain every contact, including a simultaneously held pen.
+        if (pointerType === "pen" && [...this.contacts.values()].every(item => item.down.pointerType === "pen")) {
+          for (const previousId of this.contacts.keys()) touch.gesture.pointers.delete(previousId);
+          this.contacts.clear();
+        }
+        touch.pan.end();
+        touch.pan.setSpaceHeld(this.spaceOwner === owner);
+        if (this.laserContactId !== null) { this.laser.end(); this.laserContactId = null; }
+        const incidental = pointerType === "touch" && this.gesture?.kind === "freehand";
+        if (this.gesture) {
+          if (this.gesture.kind === "erase") this.commitErasure();
+          result = this.finishGesture(false, event, incidental);
+          this.revision++; this.refreshDirty();
+        }
+        touch.sync(this.appState());
+        this.contactOwner = owner; this.lastContactIds.set(owner, id);
+        this.contacts.set(id, { down: event, latest: event });
+        touch.lifecycle.down(event);
+        this.isTouchScreen ||= pointerType !== "mouse";
+        if (!incidental) {
+          // Tool down sees the pre-event pen default. Freehand owns its own
+          // batched first-pen detection; other/suppressed tools detect below.
+          let panning = false;
+          touch.batch(() => {
+            panning = touch.startPan(event);
+            if (!panning) touch.setState({ lastPointerDownWith: pointerType, cursorButton: "down" });
+          });
+          if (!panning && touch.gesture.pointers.size <= 1) {
+            if (allowsTouchTool.call(touch, event)) {
+              result = await this.execute("ui.pointer", { ...pointer, x: scenePoint.x, y: scenePoint.y, coordinateSpace: "scene" }, context, undefined, freehandScene, event);
+              if (this.ui.tool === "laser") this.laserContactId = id;
+            } else touch.selection.clear();
+          }
+          touch.sync(this.contactState());
+          detectPen.call(touch, event);
+        }
+      } else {
+        contact!.latest = event;
+        if (pointer.phase === "move") touch.move(event);
+        else touch.release(event);
+        if ((this.gesture?.pointerId === id && this.gesture.pointerType === pointerType || this.laserContactId === id)
+          && (pointer.phase !== "move" || touch.gesture.pointers.size <= 1)) {
+          // Pinch may have changed the viewport earlier in this very sample.
+          const point = viewportCoordsToSceneCoords(event, this.contactState());
+          result = await this.execute("ui.pointer", { ...pointer, x: point.x, y: point.y, coordinateSpace: "scene" }, context, undefined, freehandScene, event);
+        }
+        if (pointer.phase === "up" || pointer.phase === "cancel") {
+          this.contacts.delete(id);
+          if (this.laserContactId === id) this.laserContactId = null;
+        }
+      }
+      touch.sync(this.contactState());
+      if (pointerType === "touch" && (pointer.phase === "down" || pointer.phase === "up")) {
+        const touches = [...this.contacts.values()].filter(item => item.down.pointerType === "touch").map(item => item.latest);
+        touch.batch(() => pointer.phase === "down" ? touch.lifecycle.start({ touches }) : touch.lifecycle.end({ touches }));
+      }
+      if (!this.contacts.size) this.contactOwner = null;
+      return { ...(result && typeof result === "object" ? result : {}), handled: true, pointerPhase: pointer.phase,
+        pointerMode: "samples", viewport: this.contactViewport(), revision: this.revision };
+    } catch (error) {
+      if (this.cancelGesture()) { this.revision++; this.refreshDirty(); }
+      this.retireContacts();
+      throw error;
+    }
+  }
+  async execute(methodName: string, input: unknown = {}, context?: { clientId: string }, activation?: ToolActivation, freehandScene?: () => Scene, routedPointer?: FreehandEvent): Promise<unknown> {
     this.expireOpacityPreview();
     if (methodName === "ui.pointer_moves") {
       const { moves, expectedRevision } = parseParams("ui.pointer_moves", input);
       if (expectedRevision !== undefined && expectedRevision !== this.revision) throw new EngineError("REVISION_CONFLICT", `Expected revision ${expectedRevision}, current revision is ${this.revision}`);
       const gesture = this.gesture;
-      if (gesture?.kind !== "freehand" && moves.every(move => move.pointerId !== undefined)) return { handled: false, ignored: true, pointerPhase: "move", revision: this.revision };
-      if (gesture?.kind !== "freehand" || gesture.owner !== (context?.clientId ?? "local")
-        || !gesture.draftId || this.require(gesture.draftId).type !== "freedraw") {
+      const raw = moves.every(move => move.pointerId !== undefined);
+      if (!raw && (gesture?.kind !== "freehand" || gesture.owner !== (context?.clientId ?? "local")
+        || !gesture.draftId || this.require(gesture.draftId).type !== "freedraw")) {
         throw new EngineError("BUSY", "Pointer samples require this connection's active free draw stroke.");
       }
       let result: unknown;
       let scene: Scene | undefined;
-      // A chunk changes only freehand geometry; its membership and ordering stay fixed.
+      // Only actual freehand moves ask for a Scene; raw navigation allocates none.
       const getScene = () => scene ??= this.scene();
       // Retain every source sample, while the server publishes only the completed chunk.
       for (const move of moves) result = await this.execute("ui.pointer", { ...move, phase: "move" }, context, undefined, getScene);
       return result;
+    }
+    if (methodName === "ui.pointer" && !routedPointer) {
+      const pointer = parseParams("ui.pointer", input);
+      if (pointer.pointerType === "touch" || pointer.pointerId !== undefined || this.contacts.size) return this.contactPointer(pointer, context, freehandScene);
     }
     if (methodName === "preview_opacity") return this.previewOpacity(parseParams("preview_opacity", input), context?.clientId ?? "local");
     if (methodName === "canvas_input") {
@@ -1302,7 +1464,7 @@ export class DocumentStore {
     const previousBindingEnabled = this.document.appState.isBindingEnabled;
     const preview = this.fontPreview, previewContext = preview ? this.fontPreviewContext() : null;
     const previewHash = preview ? this.documentHash() : null;
-    const result = await this.executeCommand(methodName, input, context, activation, freehandScene);
+    const result = await this.executeCommand(methodName, input, context, activation, freehandScene, routedPointer);
     if (methodName === "ui.key" && !this.ui.activeEmbedId) {
       this.syncBindingModifier();
       if (this.document.appState.isBindingEnabled !== previousBindingEnabled && this.revision === previousRevision) this.revision++;
@@ -1401,7 +1563,7 @@ export class DocumentStore {
     const enabled = ctrl ? !preference : preference;
     if ((state.isBindingEnabled ?? defaults.isBindingEnabled) !== enabled) this.document.appState = { ...state, isBindingEnabled: enabled };
   }
-  private async executeCommand(methodName: string, input: unknown = {}, context?: { clientId: string }, activation?: ToolActivation, freehandScene?: () => Scene): Promise<unknown> {
+  private async executeCommand(methodName: string, input: unknown = {}, context?: { clientId: string }, activation?: ToolActivation, freehandScene?: () => Scene, routedPointer?: FreehandEvent): Promise<unknown> {
     if (!validMethods.has(methodName)) throw new EngineError("METHOD_NOT_FOUND", `Unknown command: ${methodName}`);
     const method = methodName as Method;
     const params = parseParams(method, input);
@@ -1409,10 +1571,21 @@ export class DocumentStore {
     const key = method === "ui.key" ? parseParams("ui.key", input) : null;
     const lockShortcut = key?.key === "q" && key.phase !== "up" && !key.ctrl && !key.alt && !key.shift;
     if (params.expectedRevision !== undefined && params.expectedRevision !== this.revision) throw new EngineError("REVISION_CONFLICT", `Expected revision ${params.expectedRevision}, current revision is ${this.revision}`);
-    let sourcePointer: FreehandEvent | undefined;
-    if (method === "ui.pointer") {
+    if (key && [" ", "space"].includes(key.key.toLowerCase())) {
+      if (key.phase === "up") {
+        if (this.spaceOwner !== owner) return { handled: false, revision: this.revision };
+        this.touch?.pan.setSpaceHeld(false); this.spaceOwner = null;
+        return { handled: true, revision: this.revision };
+      }
+      if (key.ctrl || key.alt || this.contacts.size || this.gesture || this.textSession || this.ui.elementLink || this.ui.activeEmbedId
+        || this.ui.commandPaletteOpen || this.ui.shortcutsOpen || this.ui.hyperlinkOpen || this.ui.shapeSwitchOpen || this.ui.chartDialog) return { handled: false, revision: this.revision };
+      if (this.spaceOwner && this.spaceOwner !== owner) throw new EngineError("BUSY", "Space navigation belongs to another connected client.");
+      this.touchController().pan.setSpaceHeld(true); this.spaceOwner = owner;
+      return { handled: true, revision: this.revision };
+    }
+    let sourcePointer: FreehandEvent | undefined = routedPointer;
+    if (method === "ui.pointer" && !routedPointer) {
       const pointer = parseParams("ui.pointer", input), pointerType = pointer.pointerType ?? "mouse";
-      if (pointerType === "touch") throw new EngineError("UNSUPPORTED_POINTER", "Touch contacts are reserved for the next input increment.");
       const gesture = this.gesture;
       if (gesture && gesture.owner !== owner && (gesture.kind === "freehand" || gesture.pointerId !== undefined || pointer.phase !== "down")) throw new EngineError("BUSY", "This gesture belongs to another connected client.");
       const ignored = { handled: false, ignored: true, pointerPhase: pointer.phase, revision: this.revision };
@@ -1457,8 +1630,8 @@ export class DocumentStore {
       }
     }
     const enteringViewMode = !this.ui.viewMode && (method === "set_interface" && parseParams("set_interface", input).viewMode === true || method === "run_action" && parseParams("run_action", input).name === "viewMode");
-    if (enteringViewMode) await this.finishEditingForViewMode();
-    if (this.gesture) {
+    if (enteringViewMode) { await this.finishEditingForViewMode(); this.retireContacts(); }
+    if (this.gesture && !routedPointer) {
       const pointer = method === "ui.pointer" ? parseParams("ui.pointer", input) : null;
       const key = method === "ui.key" ? parseParams("ui.key", input) : null;
       const competing = owner !== this.gesture.owner;
@@ -1482,6 +1655,11 @@ export class DocumentStore {
     if (styleAction && this.gesture && this.gesture.owner !== owner) throw new EngineError("BUSY", "This gesture belongs to another connected client.");
     const preserveInteraction = styleAction && !!this.gesture || ["get_font_picker", "set_font_top_picks", "get_generations", "generation_partial", "generation_finish", "generation_cancel", "generation_claim", "get_embeds", "set_active_embed", "ui.embed_fullscreen", "preview_font", "ping", "commands", "get_actions", "get_context_menu", "select_link_target", "set_link_url", "confirm_element_link", "cancel_element_link", "get_tools", "get_locales", "set_language", "inspect_file", "follow_link", "get_color_palette", "sample_color", "get_stats", "search", "set_interface", "subscribe", "get_state", "get_scene", "get_selection", "library_get", "library_add", "library_remove", "library_import", "asset_search", "asset_list", "asset_cancel", "export_file", "library_export", "chart_preview", "chart_close", "ui.key", "ui.pointer", "ui.animate", "set_viewport", "ui.scroll", "set_tool_lock", "begin_text_edit", "update_text", "finish_text_edit", "cancel_gesture", "finalize", "discard_changes"].includes(method)
       || method === "run_action" && activation?.bucketColorCycle === true && parseParams("run_action", input).name === "changeBucketFillBackgroundColor";
+    const modalTakeover = method === "set_interface" && Object.entries(parseParams("set_interface", input)).some(([key, value]) => value === true && ["commandPaletteOpen", "shortcutsOpen", "hyperlinkOpen", "shapeSwitchOpen"].includes(key));
+    if (this.contactOwner && (!preserveInteraction || ["finalize", "discard_changes", "begin_text_edit"].includes(method) || enteringViewMode || modalTakeover)) {
+      this.finishGesture(); this.retireContacts();
+    }
+    if (this.contactOwner && method === "cancel_gesture" && this.contactOwner !== owner) throw new EngineError("BUSY", "This contact session belongs to another connected client.");
     if (this.textSession && !preserveInteraction && method !== "set_tool") throw new EngineError("BUSY", `Text element ${this.textSession.elementId} is being edited. Finish or cancel that text session before editing the document.`);
     if (this.textSession && this.textSession.owner !== owner && ["preview_font", "ui.key", "ui.pointer", "update_text", "finish_text_edit", "set_tool", "set_tool_lock", "finalize"].includes(method) && !(method === "finish_text_edit" && parseParams("finish_text_edit", input).takeover)) throw new EngineError("BUSY", "This text edit belongs to another connected client. Finish it with takeover:true before starting another edit.");
     if (this.drawShape?.pending && method === "run_action" && ["undo", "redo"].includes(parseParams("run_action", input).name)) return { applied: false, revision: this.revision };
@@ -1800,7 +1978,8 @@ export class DocumentStore {
       }
       case "cancel_gesture": {
         this.laser.clear(); this.ui.laserActive = false; this.ui.laserOutlines = [];
-        const canceled = this.clearFlowchart() || this.cancelGesture();
+        const canceled = this.clearFlowchart() || this.cancelGesture() || !!this.contactOwner;
+        this.retireContacts();
         this.revision++; this.refreshDirty();
         return { canceled, revision: this.revision };
       }
@@ -1814,7 +1993,15 @@ export class DocumentStore {
         }
         return { active: frame.active || !!eraserFrame?.active, revision: this.revision };
       }
-      case "finalize": { const sketch = this.drawShape?.pending; if (!this.ui.multiElementId) this.finishGesture(); this.commitText(); return sketch ? { applied: true, revision: this.revision } : this.execute("run_action", { name: "finalize" }, context); }
+      case "finalize": {
+        const sketch = this.drawShape?.pending;
+        if (!this.ui.multiElementId) this.finishGesture();
+        if (this.textSession) {
+          this.commitText(); this.revision++; this.refreshDirty();
+          return { applied: true, revision: this.revision };
+        }
+        return sketch ? { applied: true, revision: this.revision } : this.execute("run_action", { name: "finalize" }, context);
+      }
       case "ui.key": {
         const p = parseParams("ui.key", input);
         // Source history actions also block unrecognized sketches, which have no newElement.
@@ -2408,14 +2595,15 @@ export class DocumentStore {
     delete this.ui.marquee; delete this.ui.lassoPath; delete this.ui.snapLines;
     if (hadInteraction) this.checkpointNeeded = true;
   }
-  private finishGesture(editDuplicatedText = false, freehandEvent?: FreehandEvent) {
+  private finishGesture(editDuplicatedText = false, freehandEvent?: FreehandEvent, secondTouch = false) {
     if (!this.gesture) return;
     if (this.gesture.kind === "freehand" && this.freehand) {
       const before = this.gesture.before, freehand = this.freehand, checkpointNeeded = this.checkpointNeeded;
       try {
         this.history.transaction(() => {
           freehand.sync(this.scene(), this.appState());
-          if (freehandEvent?.type === "pointerup") freehand.release(freehandEvent);
+          if (secondTouch && freehandEvent) freehand.cleanupForTouch(freehandEvent);
+          else if (freehandEvent?.type === "pointerup") freehand.release(freehandEvent);
           else if (freehandEvent?.type === "pointercancel") freehand.cancelPointer(freehandEvent);
           else freehand.maybeCleanupAfterMissingPointerUp(freehandEvent ?? null);
           this.install(freehand.scene);
@@ -2432,7 +2620,13 @@ export class DocumentStore {
       finally { freehand.dispose(); this.freehand = null; this.gesture = null; }
       return;
     }
-    if (this.gesture.kind === "text") { this.cancelGesture(); return; }
+    if (this.gesture.kind === "text") {
+      if (!freehandEvent) { this.cancelGesture(); return; }
+      const point = viewportCoordsToSceneCoords(freehandEvent, this.appState());
+      return this.textPointer({ phase: "up", ...point, pointerType: freehandEvent.pointerType,
+        shift: freehandEvent.shiftKey, alt: freehandEvent.altKey, ctrl: freehandEvent.ctrlKey },
+        this.gesture.before, this.gesture.owner ?? "local", freehandEvent.type as "pointerdown" | "pointerup" | "pointercancel");
+    }
     // A tool switch or competing semantic command abandons the staged preview.
     // Genuine release and missing-release cleanup commit explicitly first.
     if (this.gesture.kind === "erase" && this.eraser) { this.cancelGesture(); this.revision++; return; }
@@ -2496,11 +2690,13 @@ export class DocumentStore {
   private cancelGesture() {
     if (!this.gesture) return false;
     const before = this.gesture.before;
+    const viewport = { zoom: this.ui.zoom, scrollX: this.ui.scrollX, scrollY: this.ui.scrollY };
     this.freehand?.dispose(); this.freehand = null;
     this.textToolGesture?.cancel(); this.textToolGesture = null;
     this.clearEraser();
     if (this.drawShape) { this.drawShape.cancel(); this.drawShape = null; this.changedDrawShape(); }
     this.gesture = null; this.restoreHistory(before);
+    if (this.contactOwner) Object.assign(this.ui, viewport);
     this.ui.textSizing = null; this.ui.textToolHover = null;
     SnapCache.destroy(); this.snappingReady = false;
     delete this.ui.snapLines; delete this.ui.marquee; delete this.ui.lassoPath;
@@ -2549,7 +2745,7 @@ export class DocumentStore {
     this.document.elements = elements;
     syncInvalidIndices(elements);
   }
-  private textPointer(p: Params<"ui.pointer">, before: SavedState, owner: string) {
+  private textPointer(p: Params<"ui.pointer">, before: SavedState, owner: string, terminalType: "pointerdown" | "pointerup" | "pointercancel" = "pointerup") {
     if (p.phase === "down") {
       this.textToolGesture = new NativeTextTool(this.document.elements, this.appState(), p, this.editorInterface());
       this.gesture = { before, x: p.x, y: p.y, ids: [], kind: "text", owner };
@@ -2560,7 +2756,7 @@ export class DocumentStore {
       controller.syncView(this.appState());
       if (p.phase === "down") controller.down(p);
       else if (p.phase === "move") controller.move(p);
-      else controller.up(p);
+      else controller.up(p, terminalType);
       assertElementMetadata(controller.scene.getElementsIncludingDeleted());
       this.install(controller.scene); this.document.appState = { ...this.document.appState, ...controller.state, fontTopPicks: this.document.appState.fontTopPicks };
       this.ui.tool = controller.state.activeTool.type; this.ui.toolLocked = controller.state.activeTool.locked;
@@ -2800,8 +2996,8 @@ export class DocumentStore {
       return {};
     }
     if (p.phase === "cancel") {
-      if (this.gesture?.kind === "bucket" || this.gesture?.kind === "text") this.cancelGesture();
-      else this.finishGesture(false, sourcePointer);
+      if (this.gesture?.kind === "bucket") this.cancelGesture();
+      else return this.finishGesture(false, sourcePointer) ?? {};
       return {};
     }
     if (this.ui.tool === "eraser") {
@@ -2858,7 +3054,10 @@ export class DocumentStore {
       if (submittingText) return {};
       const before = beforeState ?? this.capture();
       if (this.ui.tool === "freedraw" && sourcePointer) {
-        const freehand = new NativeFreehand(this.scene(), this.appState(), this.editorInterface());
+        const freehand = new NativeFreehand(this.scene(), this.appState(), this.editorInterface(), {
+          remove: event => { if (event.pointerId !== undefined) this.touch?.lifecycle.remove(event as ContactEvent); },
+          endPan: () => this.touch?.pan.end(),
+        });
         const element = freehand.start(sourcePointer);
         this.freehand = freehand;
         this.install(freehand.scene);
@@ -2867,7 +3066,7 @@ export class DocumentStore {
         this.gesture = { before, x: p.x, y: p.y, ids: [element.id], draftId: element.id, kind: "freehand", owner };
         return {};
       }
-      const doubleClick = p.clickCount === 2 && !p.alt && (this.ui.tool === this.appState().preferredSelectionTool.type || this.ui.tool === "autoshape");
+      const doubleClick = p.pointerType !== "touch" && p.clickCount === 2 && !p.alt && (this.ui.tool === this.appState().preferredSelectionTool.type || this.ui.tool === "autoshape");
       if (doubleClick) {
         const state = this.appState();
         const frame = this.document.elements.findLast(element => {
@@ -2938,7 +3137,7 @@ export class DocumentStore {
       if (this.ui.tool === "bucketfill") { this.gesture = { before, x, y, ids: [], kind: "bucket" }; return {}; }
       if (selecting) {
         const selected = this.document.elements.filter(isNonDeletedElement).filter(el => this.ui.selectedIds.includes(el.id));
-        const handle = selected.every(el => el.locked) ? null : this.selectionTool().getTransformHandleAt(selected, p.x, p.y, "mouse");
+        const handle = selected.every(el => el.locked) ? null : this.selectionTool().getTransformHandleAt(selected, p.x, p.y, p.pointerType ?? "mouse");
         if (handle) {
           const kind = handle.transformHandleType;
           this.gesture = { before, x, y, ids: [...this.ui.selectedIds], kind: kind === "rotation" ? "rotate" : this.ui.selectedIds.length === 1 && this.document.appState.croppingElementId === this.ui.selectedIds[0] ? "crop" : "resize", handle: kind, resizeOffset: getResizeOffsetXY(kind, selected, new Map(this.document.elements.map(el => [el.id, el])), p.x, p.y), pointerOrigin: { x: p.x, y: p.y }, cycleTargetId: kind !== "rotation" ? cycleTarget?.id : undefined }; return {};
@@ -2964,6 +3163,7 @@ export class DocumentStore {
           }
         }
         const state = this.appState();
+        if (p.pointerType === "touch") this.document.appState = { ...this.document.appState, previousSelectedElementIds: state.selectedElementIds };
         const selection = new AppSelection(this.selectionHost({ state }) as unknown as ConstructorParameters<typeof AppSelection>[0]);
         const commonBoxHit = selection.isHittingCommonBoundingBoxOfSelectedElements({ x, y }, selected);
         const forceLasso = !!p.ctrl && !!p.alt;
@@ -2994,7 +3194,10 @@ export class DocumentStore {
           };
         } else {
           const state = this.appState();
-          if (!p.shift && !state.selectedLinearElement?.isEditing) this.setSelection(getSelectionStateForElements([], this.document.elements.filter(isNonDeletedElement), state));
+          if (!p.shift && !state.selectedLinearElement?.isEditing) {
+            if (p.pointerType === "touch") this.clearTouchSelection();
+            else this.setSelection(getSelectionStateForElements([], this.document.elements.filter(isNonDeletedElement), state));
+          }
           this.ui.marquee = [x, y, x, y];
           this.gesture = { before, x, y, ids: [], kind: "marquee", selectionBox: this.createSelectionBox(x, y, !!p.ctrl) };
         }
@@ -3012,7 +3215,7 @@ export class DocumentStore {
       }
       if (isLinearElement(element) && isNonDeletedElement(element)) {
         const scene = this.scene(), editor = new LinearElementEditor(element, scene.getNonDeletedElementsMap());
-        this.document.appState = { ...this.document.appState, newElement: element, lastPointerDownWith: "mouse" };
+        this.document.appState = { ...this.document.appState, newElement: element, lastPointerDownWith: p.pointerType ?? "mouse" };
         this.setLinearEditor({ ...editor, selectedPointsIndices: [1], initialState: { ...editor.initialState, lastClickedPoint: 1, origin: pointFrom<GlobalPoint>(x, y), arrowStartIsInside: !!p.alt } });
         if (isArrowElement(element)) {
           bindOrUnbindBindingElement(element, new Map([[0, { point: element.points[0]!, isDragging: false }]]), x, y, scene, this.appState(), { newArrow: true, initialBinding: true, altKey: !!p.alt, angleLocked: !!p.shift });

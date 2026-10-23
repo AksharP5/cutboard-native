@@ -268,6 +268,9 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if event.keystroke.key == "space" {
+            self.release_space();
+        }
         if self.browser_focused(window) {
             let stroke = &event.keystroke;
             self.send_presented_input("key", json!({"phase":"up","key":stroke.key_char.as_deref().unwrap_or(&stroke.key),"shift":stroke.modifiers.shift,"ctrl":stroke.modifiers.control,"alt":stroke.modifiers.alt,"meta":stroke.modifiers.platform}));
@@ -290,9 +293,6 @@ impl Editor {
                 "ui.key",
                 json!({"key":stroke.key,"phase":"up","ctrl":stroke.modifiers.control||stroke.modifiers.platform,"alt":stroke.modifiers.alt,"shift":stroke.modifiers.shift}),
             );
-        }
-        if event.keystroke.key == "space" {
-            self.space = false;
         }
         if ["control", "ctrl", "alt"].contains(&event.keystroke.key.as_str()) {
             self.release_modifiers(event.keystroke.modifiers);

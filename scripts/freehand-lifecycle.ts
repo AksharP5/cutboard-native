@@ -51,7 +51,7 @@ import type { ExcalidrawElement, ExcalidrawFreeDrawElement, NonDeleted } from "@
 import { actionFinalize } from "@excalidraw/excalidraw/actions/actionFinalize";
 import type { NativeFreehand, FreehandEvent, FreehandCanvasEvent } from "./freehand";
 
-export function detectPen(this: NativeFreehand, event: FreehandEvent) {
+export function detectPen(this: Pick<NativeFreehand, "state" | "setState">, event: FreehandEvent) {
 ${pen.getText(file)}
 }
 
@@ -69,6 +69,7 @@ ${move.thenStatement.getText(file)}
 }
 
 export function releaseFreehand(this: NativeFreehand, childEvent: FreehandEvent, newElement: NonDeleted<ExcalidrawFreeDrawElement>) {
+this.removePointer(childEvent);
 ${reset.getText(file)}
 this.missingPointerEventCleanupEmitter.clear();
 ${release.getText(file)}

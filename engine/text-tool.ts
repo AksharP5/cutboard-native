@@ -9,7 +9,7 @@ import { SceneHitTest } from "./hit";
 import { EngineError } from "./protocol";
 import { Scene, dragNewElement, getFrameChildrenInsertionIndex, getMinTextElementWidth, isTextElement, renderEnvironment, type AppState, type ExcalidrawElement } from "./upstream";
 
-type Pointer = { x: number; y: number; ctrl?: boolean; alt?: boolean; shift?: boolean };
+type Pointer = { pointerType?: "mouse" | "pen" | "touch"; x: number; y: number; ctrl?: boolean; alt?: boolean; shift?: boolean };
 type EditRequest = { elementId: string; options: Parameters<AppText["handleTextWysiwyg"]>[1] };
 function strictHost(values: Record<string, unknown>) {
   return new Proxy(values, { get(target, key) {
@@ -100,9 +100,9 @@ export class NativeTextTool {
     // Source callbacks query once per element; retain their lookup only for this operation.
     try { operation(); } finally { this.hitQuery = null; }
   }
-  private event(point: Pointer, type: "pointerdown" | "pointermove" | "pointerup") {
+  private event(point: Pointer, type: "pointerdown" | "pointermove" | "pointerup" | "pointercancel") {
     const cursor = sceneCoordsToViewportCoords({ sceneX: point.x, sceneY: point.y }, this.state);
-    return { type, clientX: cursor.x, clientY: cursor.y, ctrlKey: !!point.ctrl, metaKey: !!point.ctrl, shiftKey: !!point.shift, altKey: !!point.alt } as PointerEvent;
+    return { type, pointerType: point.pointerType ?? "mouse", clientX: cursor.x, clientY: cursor.y, ctrlKey: !!point.ctrl, metaKey: !!point.ctrl, shiftKey: !!point.shift, altKey: !!point.alt } as PointerEvent;
   }
   syncView(state: AppState) {
     const { width, height, offsetLeft, offsetTop, zoom, scrollX, scrollY, gridSize, gridModeEnabled, isBindingEnabled } = state;
@@ -116,9 +116,9 @@ export class NativeTextTool {
     const event = this.event(point, "pointermove");
     this.withHitQuery(() => { if (!this.tool.handlePointerMove(event, this.pointer)) this.drag(event); });
   }
-  up(point: Pointer) {
+  up(point: Pointer, type: "pointerdown" | "pointerup" | "pointercancel" = "pointerup") {
     this.withHitQuery(() => {
-      this.tool.handlePointerUp(this.event(point, "pointerup"), this.pointer);
+      this.tool.handlePointerUp(this.event(point, type), this.pointer);
       const element = this.state.newElement;
       if (element && isTextElement(element) && !this.edit) {
         const minWidth = getMinTextElementWidth(getFontString(element), element.lineHeight, renderEnvironment());
