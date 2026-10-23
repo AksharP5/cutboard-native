@@ -26,7 +26,7 @@ use crate::{
 };
 
 use crate::gestures::{GestureTuning, RecognizedTouchGesture, TouchGestureRecognizer};
-use crate::interactive::TouchEvent;
+use crate::interactive::{TouchEvent, TouchId, TouchPhase};
 use anyhow::{Context as _, Result, anyhow};
 use collections::{FxHashMap, FxHashSet};
 use derive_more::{Deref, DerefMut};
@@ -1034,12 +1034,31 @@ pub(crate) struct DeferredDraw {
     paint_range: Range<PaintIndex>,
 }
 
+type RawTouchCallback = Rc<dyn Fn(&TouchEvent, &mut Window, &mut App) -> bool>;
+
+#[derive(Clone)]
+struct RawTouchListener {
+    hitbox_id: HitboxId,
+    callback: RawTouchCallback,
+}
+
+struct RawTouchCapture {
+    callback: RawTouchCallback,
+    last_event: TouchEvent,
+}
+
+enum TouchTarget {
+    Raw(RawTouchCapture),
+    Gesture,
+}
+
 pub(crate) struct Frame {
     pub(crate) focus: Option<FocusId>,
     pub(crate) window_active: bool,
     pub(crate) element_states: FxHashMap<(GlobalElementId, TypeId), ElementStateBox>,
     accessed_element_states: Vec<(GlobalElementId, TypeId)>,
     pub(crate) mouse_listeners: Vec<Option<AnyMouseListener>>,
+    raw_touch_listeners: Vec<RawTouchListener>,
     pub(crate) dispatch_tree: DispatchTree,
     pub(crate) scene: Scene,
     pub(crate) hitboxes: Vec<Hitbox>,
@@ -1075,6 +1094,7 @@ pub(crate) struct PaintIndex {
     #[cfg(any(test, feature = "test-support"))]
     debug_bounds_index: usize,
     mouse_listeners_index: usize,
+    raw_touch_listeners_index: usize,
     input_handlers_index: usize,
     cursor_styles_index: usize,
     accessed_element_states_index: usize,
@@ -1096,6 +1116,7 @@ impl Frame {
             element_states: FxHashMap::default(),
             accessed_element_states: Vec::new(),
             mouse_listeners: Vec::new(),
+            raw_touch_listeners: Vec::new(),
             dispatch_tree,
             scene: Scene::default(),
             hitboxes: Vec::new(),
@@ -1123,6 +1144,7 @@ impl Frame {
         self.element_states.clear();
         self.accessed_element_states.clear();
         self.mouse_listeners.clear();
+        self.raw_touch_listeners.clear();
         self.dispatch_tree.clear();
         self.scene.clear();
         self.input_handlers.clear();
@@ -1280,6 +1302,7 @@ pub struct Window {
     pub(crate) window_profiler: profiler::WindowProfiler,
     last_input_modality: InputModality,
     touch_gestures: TouchGestureRecognizer,
+    touch_targets: FxHashMap<TouchId, TouchTarget>,
     touch_prediction_enabled: bool,
     long_press_timer: Option<Task<()>>,
     long_press_capture: Option<EntityId>,
@@ -1751,7 +1774,10 @@ impl Window {
             let window_id = handle.window_id();
             let mut cx = cx.to_async();
             move || {
-                let _ = handle.update(&mut cx, |_, window, _| window.remove_window());
+                let _ = handle.update(&mut cx, |_, window, cx| {
+                    window.cancel_raw_touches(cx);
+                    window.remove_window();
+                });
                 let _ = cx.update(|cx| {
                     SystemWindowTabController::remove_tab(cx, window_id);
                 });
@@ -2182,6 +2208,7 @@ impl Window {
                     .map_or_else(GestureTuning::default, |gestures| gestures.tuning()),
             ),
             touch_prediction_enabled: true,
+            touch_targets: FxHashMap::default(),
             long_press_timer: None,
             long_press_capture: None,
             refreshing: false,
@@ -2267,6 +2294,9 @@ impl Window {
         let visibility = self.platform_window.visibility();
         if self.visibility != visibility {
             self.visibility = visibility;
+            if !visibility.is_visible() {
+                self.cancel_raw_touches(cx);
+            }
             #[cfg(feature = "profiler")]
             profiler::journal::record_window_visibility(self.handle.window_id(), visibility);
             self.visibility_observers
@@ -4050,6 +4080,7 @@ impl Window {
             #[cfg(any(test, feature = "test-support"))]
             debug_bounds_index: self.next_frame.debug_bounds_records.len(),
             mouse_listeners_index: self.next_frame.mouse_listeners.len(),
+            raw_touch_listeners_index: self.next_frame.raw_touch_listeners.len(),
             input_handlers_index: self.next_frame.input_handlers.len(),
             cursor_styles_index: self.next_frame.cursor_styles.len(),
             accessed_element_states_index: self.next_frame.accessed_element_states.len(),
@@ -4084,6 +4115,12 @@ impl Window {
                 [range.start.mouse_listeners_index..range.end.mouse_listeners_index]
                 .iter_mut()
                 .map(|listener| listener.take()),
+        );
+        self.next_frame.raw_touch_listeners.extend(
+            self.rendered_frame.raw_touch_listeners
+                [range.start.raw_touch_listeners_index..range.end.raw_touch_listeners_index]
+                .iter()
+                .cloned(),
         );
         self.next_frame.accessed_element_states.extend(
             self.rendered_frame.accessed_element_states[range.start.accessed_element_states_index
@@ -5444,6 +5481,31 @@ impl Window {
         )));
     }
 
+    /// Register a raw contact listener during element painting for the next frame.
+    /// Insert `hitbox` during prepaint, using the normal hitbox occlusion rules.
+    ///
+    /// At [`TouchPhase::Started`], only the last registered listener whose hitbox
+    /// is visible at the contact position is offered the event. Returning true
+    /// captures this ID and bypasses gesture recognition. Returning false leaves
+    /// the contact to the existing recognizer. Return values on later events
+    /// are ignored.
+    ///
+    /// A captured contact keeps this exact callback until Ended or Cancelled,
+    /// including across redraws, bounds changes, and overlays. Loss of window
+    /// visibility or window removal cancels existing captures. Keyboard focus
+    /// and window activation do not affect contact capture.
+    pub fn on_raw_touch(
+        &mut self,
+        hitbox: &Hitbox,
+        listener: impl Fn(&TouchEvent, &mut Window, &mut App) -> bool + 'static,
+    ) {
+        self.invalidator.debug_assert_paint();
+        self.next_frame.raw_touch_listeners.push(RawTouchListener {
+            hitbox_id: hitbox.id,
+            callback: Rc::new(listener),
+        });
+    }
+
     /// Register a key event listener on this node for the next frame. The type of event
     /// is determined by the first parameter of the given listener. When the next frame is rendered
     /// the listener will be cleared.
@@ -5807,10 +5869,65 @@ impl Window {
         self.touch_prediction_enabled = enabled;
     }
 
-    /// Runs the portable gesture recognizer over a raw touch event and
-    /// dispatches whatever it resolves (scroll steps, synthesized taps)
-    /// through the ordinary mouse-event path.
+    /// Routes a contact to its captured listener or the portable recognizer.
     fn dispatch_touch_event(&mut self, event: &TouchEvent, cx: &mut App) {
+        if event.phase == TouchPhase::Started {
+            if self.touch_targets.contains_key(&event.id)
+                || self.removed
+                || !self.visibility.is_visible()
+            {
+                return;
+            }
+            let hit_test = self.rendered_frame.hit_test(event.position);
+            let callback = self
+                .rendered_frame
+                .raw_touch_listeners
+                .iter()
+                .rev()
+                .find(|listener| {
+                    hit_test.ids[..hit_test.hover_hitbox_count].contains(&listener.hitbox_id)
+                })
+                .map(|listener| listener.callback.clone());
+            if let Some(callback) = callback
+                && callback(event, self, cx)
+            {
+                self.touch_targets.insert(
+                    event.id,
+                    TouchTarget::Raw(RawTouchCapture {
+                        callback,
+                        last_event: event.clone(),
+                    }),
+                );
+                if self.removed {
+                    self.cancel_raw_touches(cx);
+                }
+                self.prevent_default();
+                cx.stop_propagation();
+                return;
+            }
+            self.touch_targets.insert(event.id, TouchTarget::Gesture);
+        } else {
+            let Some(target) = self.touch_targets.get_mut(&event.id) else {
+                return;
+            };
+            let callback = match target {
+                TouchTarget::Raw(capture) => {
+                    capture.last_event = event.clone();
+                    Some(capture.callback.clone())
+                }
+                TouchTarget::Gesture => None,
+            };
+            if matches!(event.phase, TouchPhase::Ended | TouchPhase::Cancelled) {
+                self.touch_targets.remove(&event.id);
+            }
+            if let Some(callback) = callback {
+                callback(event, self, cx);
+                self.prevent_default();
+                cx.stop_propagation();
+                return;
+            }
+        }
+
         let mut event = event.clone();
         if !self.touch_prediction_enabled {
             event.predicted_position = None;
@@ -5846,6 +5963,29 @@ impl Window {
         }
         if self.touch_gestures.has_momentum() {
             self.schedule_touch_momentum_tick();
+        }
+    }
+
+    pub(crate) fn cancel_raw_touches(&mut self, cx: &mut App) {
+        let mut cancelled = Vec::new();
+        self.touch_targets.retain(|_, target| {
+            let TouchTarget::Raw(capture) = target else {
+                return true;
+            };
+            cancelled.push((
+                capture.callback.clone(),
+                TouchEvent {
+                    phase: TouchPhase::Cancelled,
+                    timestamp: None,
+                    predicted_position: None,
+                    ..capture.last_event.clone()
+                },
+            ));
+            false
+        });
+        cancelled.sort_unstable_by_key(|(_, event)| event.id);
+        for (callback, event) in cancelled {
+            callback(&event, self, cx);
         }
     }
 
@@ -9609,6 +9749,7 @@ mod tests {
                         position: point(px(x), px(0.)),
                         predicted_position: None,
                         force: None,
+                        ..Default::default()
                     }
                     .to_platform_input(),
                     cx,
@@ -9617,6 +9758,10 @@ mod tests {
             .unwrap();
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/raw_touch.rs"]
+mod raw_touch_tests;
 
 #[cfg(all(test, any(feature = "inspector", debug_assertions)))]
 mod inspector_tests {

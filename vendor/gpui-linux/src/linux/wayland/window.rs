@@ -1553,8 +1553,12 @@ impl WaylandWindowStatePtr {
         // Closing is deferred to a task, which can run after the client is dropped by a switch to
         // headless mode. The client's window map, and so any child window, is gone with it.
         let client = state.client.try_get_client();
+        let client_ptr = state.client.clone();
+        let surface_id = state.surface.id();
         let children = state.children.keys().cloned().collect::<Vec<_>>();
         drop(state);
+
+        client_ptr.cancel_tablet_window(&surface_id);
 
         if let Some(client) = client {
             for child in children {
@@ -1574,7 +1578,11 @@ impl WaylandWindowStatePtr {
     }
 
     pub fn handle_input(&self, input: PlatformInput) {
-        if self.is_blocked() {
+        // A modal may appear during a captured pen contact. Always release
+        // that capture even while ordinary input to its parent is blocked.
+        let terminal_contact = matches!(&input, PlatformInput::Touch(event)
+            if matches!(event.phase, gpui::TouchPhase::Ended | gpui::TouchPhase::Cancelled));
+        if self.is_blocked() && !terminal_contact {
             return;
         }
         let callback = self.callbacks.borrow_mut().input.take();

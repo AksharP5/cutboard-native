@@ -1165,6 +1165,13 @@ impl App {
 
         let mut futures: Vec<LocalBoxFuture<'static, ()>> = Vec::new();
 
+        // End contacts before quit observers tear down their application resources.
+        for handle in self.windows() {
+            handle
+                .update(self, |_, window, cx| window.cancel_raw_touches(cx))
+                .log_err();
+        }
+
         for observer in self.quit_observers.remove(&()) {
             futures.push(observer(self));
         }
@@ -3152,10 +3159,11 @@ impl App {
 
             cx.window_update_stack.push(window.handle.id);
             update(Some((root_view, &mut window, cx)));
-            fn trail(window_id: WindowId, window: Box<Window>, cx: &mut App) -> Option<()> {
+            fn trail(window_id: WindowId, mut window: Box<Window>, cx: &mut App) -> Option<()> {
                 cx.window_update_stack.pop();
 
                 if window.removed {
+                    window.cancel_raw_touches(cx);
                     cx.end_platform_drag(window_id);
                     cx.window_handles.remove(&window_id);
                     cx.windows.remove(window_id);

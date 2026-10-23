@@ -51,6 +51,7 @@ use wayland_protocols::wp::primary_selection::zv1::client::{
     zwp_primary_selection_device_manager_v1, zwp_primary_selection_device_v1,
     zwp_primary_selection_source_v1,
 };
+use wayland_protocols::wp::tablet::zv2::client::zwp_tablet_manager_v2;
 use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::{
     ContentHint, ContentPurpose,
 };
@@ -111,6 +112,9 @@ use gpui_wgpu::{CompositorGpuHint, GpuContext};
 use wayland_protocols::wp::linux_dmabuf::zv1::client::{
     zwp_linux_dmabuf_feedback_v1, zwp_linux_dmabuf_v1,
 };
+
+#[path = "tablet.rs"]
+mod tablet;
 
 /// Used to convert evdev scancode to xkb scancode
 const MIN_KEYCODE: u32 = 8;
@@ -256,6 +260,8 @@ pub struct Globals {
     pub blur_manager: Option<org_kde_kwin_blur_manager::OrgKdeKwinBlurManager>,
     pub text_input_manager: Option<zwp_text_input_manager_v3::ZwpTextInputManagerV3>,
     pub gesture_manager: Option<zwp_pointer_gestures_v1::ZwpPointerGesturesV1>,
+    tablet_manager: Option<zwp_tablet_manager_v2::ZwpTabletManagerV2>,
+    tablet_manager_global: Option<u32>,
     pub dialog: Option<xdg_wm_dialog_v1::XdgWmDialogV1>,
     pub system_bell: Option<xdg_system_bell_v1::XdgSystemBellV1>,
     pub executor: ForegroundExecutor,
@@ -271,6 +277,11 @@ impl Globals {
         frame_ping: Ping,
     ) -> anyhow::Result<Self> {
         let dialog_v = XdgWmDialogV1::interface().version;
+        let tablet_manager_global = globals.contents().with_list(|list| {
+            list.iter()
+                .find(|global| global.interface == "zwp_tablet_manager_v2")
+                .map(|global| global.name)
+        });
         Ok(Globals {
             activation: globals.bind(&qh, 1..=1, ()).ok(),
             compositor: globals
@@ -306,6 +317,8 @@ impl Globals {
             blur_manager: globals.bind(&qh, 1..=1, ()).ok(),
             text_input_manager: globals.bind(&qh, 1..=1, ()).ok(),
             gesture_manager: globals.bind(&qh, 1..=3, ()).ok(),
+            tablet_manager: globals.bind(&qh, 1..=1, ()).ok(),
+            tablet_manager_global,
             dialog: globals.bind(&qh, dialog_v..=dialog_v, ()).ok(),
             system_bell: globals.bind(&qh, 1..=1, ()).ok(),
             executor,
@@ -357,6 +370,8 @@ pub(crate) struct WaylandClientState {
     pub gpu_context: GpuContext,
     pub compositor_gpu: Option<CompositorGpuHint>,
     wl_seat: wl_seat::WlSeat, // TODO: Multi seat support
+    seat_global: u32,
+    tablet: tablet::TabletSeat,
     wl_pointer: Option<wl_pointer::WlPointer>,
     pinch_gesture: Option<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1>,
     pinch_scale: f32,
@@ -797,6 +812,9 @@ impl WaylandClientStatePtr {
     pub fn drop_window(&self, surface_id: &ObjectId) {
         let client = self.get_client();
         let mut state = client.borrow_mut();
+        // GPUI has already cancelled its capture when removing this window.
+        // Clear source state too, including samples still awaiting a frame.
+        state.tablet.cancel_window(surface_id);
         let closed_window = state.windows.remove(surface_id).unwrap();
         if let Some(window) = state.mouse_focused_window.take()
             && !window.ptr_eq(&closed_window)
@@ -813,6 +831,14 @@ impl WaylandClientStatePtr {
         {
             state.cursor_hidden_window = Some(window);
         }
+    }
+
+    pub fn cancel_tablet_window(&self, surface_id: &ObjectId) {
+        let Some(client) = self.try_get_client() else {
+            return;
+        };
+        let events = client.borrow_mut().tablet.cancel_window(surface_id);
+        tablet::deliver(self, events);
     }
 }
 
@@ -888,8 +914,14 @@ impl Drop for WaylandConnection {
             loop_handle.remove(token);
         }
 
+        let events = self.0.borrow_mut().tablet.teardown();
+        tablet::deliver(&WaylandClientStatePtr(Rc::downgrade(&self.0)), events);
         let mut state = self.0.borrow_mut();
         state.windows.clear();
+
+        if let Some(manager) = state.globals.tablet_manager.take() {
+            manager.destroy();
+        }
 
         if let Some(wl_pointer) = &state.wl_pointer {
             wl_pointer.release();
@@ -992,6 +1024,7 @@ impl WaylandConnection {
         let qh = event_queue.handle();
 
         let mut seat: Option<wl_seat::WlSeat> = None;
+        let mut seat_global = 0;
         #[allow(clippy::mutable_key_type)]
         let mut in_progress_outputs = HashMap::default();
         #[allow(clippy::mutable_key_type)]
@@ -1002,6 +1035,7 @@ impl WaylandConnection {
             for global in list {
                 match &global.interface[..] {
                     "wl_seat" => {
+                        seat_global = global.name;
                         seat = Some(globals.registry().bind::<wl_seat::WlSeat, _, _>(
                             global.name,
                             wl_seat_version(global.version)?,
@@ -1054,6 +1088,8 @@ impl WaylandConnection {
             .map(|primary_selection_manager| primary_selection_manager.get_device(&seat, &qh, ()));
 
         let cursor = Cursor::new(&conn, &globals, 24);
+        let mut tablet = tablet::TabletSeat::default();
+        tablet.bind(globals.tablet_manager.as_ref(), &seat, &qh);
 
         let state = Rc::new(RefCell::new(WaylandClientState {
             serial_tracker: SerialTracker::new(),
@@ -1061,6 +1097,8 @@ impl WaylandConnection {
             gpu_context,
             compositor_gpu,
             wl_seat: seat,
+            seat_global,
+            tablet,
             wl_pointer: None,
             wl_keyboard: None,
             pinch_gesture: None,
@@ -1596,6 +1634,7 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandClientStat
     ) {
         let client = this.get_client();
         let mut state = client.borrow_mut();
+        let mut tablet_events = Vec::new();
 
         match event {
             wl_registry::Event::Global {
@@ -1614,8 +1653,27 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandClientStat
                     if let Some(wl_keyboard) = state.wl_keyboard.take() {
                         wl_keyboard.release();
                     }
+                    tablet_events = state.tablet.teardown();
                     state.wl_seat.release();
                     state.wl_seat = registry.bind::<wl_seat::WlSeat, _, _>(name, version, qh, ());
+                    state.seat_global = name;
+                    let manager = state.globals.tablet_manager.clone();
+                    let seat = state.wl_seat.clone();
+                    state.tablet.bind(manager.as_ref(), &seat, qh);
+                }
+                "zwp_tablet_manager_v2" if state.globals.tablet_manager.is_none() => {
+                    let manager = registry.bind::<zwp_tablet_manager_v2::ZwpTabletManagerV2, _, _>(
+                        name,
+                        1,
+                        qh,
+                        (),
+                    );
+                    if state.seat_global != 0 {
+                        let seat = state.wl_seat.clone();
+                        state.tablet.bind(Some(&manager), &seat, qh);
+                    }
+                    state.globals.tablet_manager = Some(manager);
+                    state.globals.tablet_manager_global = Some(name);
                 }
                 "wl_output" => {
                     let Ok(version) = wl_output_version(version) else {
@@ -1633,6 +1691,21 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandClientStat
                 _ => {}
             },
             wl_registry::Event::GlobalRemove { name } => {
+                if name == state.seat_global || Some(name) == state.globals.tablet_manager_global {
+                    tablet_events = state.tablet.teardown();
+                    if name == state.seat_global {
+                        state.seat_global = 0;
+                    }
+                    if Some(name) == state.globals.tablet_manager_global {
+                        if let Some(manager) = state.globals.tablet_manager.take() {
+                            manager.destroy();
+                        }
+                        state.globals.tablet_manager_global = None;
+                    }
+                    drop(state);
+                    tablet::deliver(this, tablet_events);
+                    return;
+                }
                 let Some(id) = state.output_globals.remove(&name) else {
                     return;
                 };
@@ -1646,10 +1719,13 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandClientStat
                 if was_complete {
                     drop(state);
                     this.report_displays_changed();
+                    return;
                 }
             }
             _ => {}
         }
+        drop(state);
+        tablet::deliver(this, tablet_events);
     }
 }
 
@@ -1984,6 +2060,9 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
         {
             let client = state.get_client();
             let mut state = client.borrow_mut();
+            if state.seat_global == 0 || state.wl_seat != *seat {
+                return;
+            }
             if capabilities.contains(wl_seat::Capability::Keyboard) {
                 let keyboard = seat.get_keyboard(qh, ());
 

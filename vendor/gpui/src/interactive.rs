@@ -93,9 +93,9 @@ pub enum TouchPhase {
     Moved,
     /// The touch phase has ended
     Ended,
-    /// The touch was cancelled: the system took it and it will not end
-    /// normally. Consumers must fully unwind any in-progress interaction,
-    /// treating the touch as if it never committed.
+    /// The contact was interrupted and will not end normally. Consumers
+    /// should finish local interaction state; cancellation does not imply
+    /// that previously applied changes can be rolled back.
     Cancelled,
 }
 
@@ -108,19 +108,35 @@ pub enum TouchPhase {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TouchId(pub u64);
 
+/// The input source producing a contact.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TouchSource {
+    /// A finger or another direct touch contact.
+    #[default]
+    Touch,
+    /// A stylus contact.
+    Pen,
+}
+
 /// A raw touch event from the platform.
 ///
-///
-/// Dispatch contract (core implementation pending): a touch is hit-tested
-/// once, at [`TouchPhase::Started`], occlusion-aware; all subsequent events
-/// for the same [`TouchId`] are delivered to the elements under the starting
-/// position, even after the touch moves outside them.
+/// [`Window::on_raw_touch`] offers the starting event to the last registered
+/// listener whose hitbox is visible at the contact position. A listener that
+/// claims it receives the remaining events for that [`TouchId`], even outside
+/// its bounds or after a redraw. Unclaimed contacts use gesture recognition.
 #[derive(Clone, Debug, Default)]
 pub struct TouchEvent {
     /// Which touch this event belongs to.
     pub id: TouchId,
     /// The phase of the touch.
     pub phase: TouchPhase,
+    /// The input source producing this contact.
+    pub source: TouchSource,
+    /// Time in the input source's clock, if provided. Its origin is platform
+    /// specific and must not be compared with wall-clock time.
+    pub timestamp: Option<std::time::Duration>,
+    /// The modifier keys held when the event was produced.
+    pub modifiers: Modifiers,
     /// The position of the touch in window coordinates.
     pub position: Point<Pixels>,
     /// Where the platform predicts the touch will be roughly one frame from
