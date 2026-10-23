@@ -687,7 +687,7 @@ mod tests {
             engine_pid: 1,
             revision: 2,
             document: json!({"elements":[{"id":"original","type":"text","originalText":"Local draft","isDeleted":false}]}).into(),
-            ui: json!({"textSessionId":"session-fixture"}),
+            ui: json!({"textSessionId":"session-fixture"}).into(),
             layers: vec![],
             file_path: Some(draft.document.to_string_lossy().into_owned()),
             dirty: true,
@@ -697,7 +697,7 @@ mod tests {
             can_redo: false,
         };
         assert!(!durable(&snapshot, &draft));
-        snapshot.ui = json!({});
+        snapshot.ui = json!({}).into();
         assert!(durable(&snapshot, &draft));
         std::sync::Arc::make_mut(&mut snapshot.document)["elements"][0]["originalText"] =
             json!("Agent text");

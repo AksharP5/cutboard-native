@@ -64,7 +64,7 @@ pub struct Snapshot {
     pub engine_pid: u32,
     pub revision: u64,
     pub document: Arc<Value>,
-    pub ui: Value,
+    pub ui: Arc<Value>,
     pub layers: Vec<Layer>,
     pub file_path: Option<String>,
     pub dirty: bool,
@@ -195,10 +195,7 @@ impl StateMirror {
             state.revision = patch.revision;
             let mut ui = patch.ui;
             if let Some(outline_patch) = patch.selection_outlines {
-                let mut outlines = match state.ui.get_mut("selectionOutlines").map(Value::take) {
-                    Some(Value::Array(outlines)) => outlines,
-                    _ => Vec::new(),
-                };
+                let mut outlines = ui_records(&mut state.ui, "selectionOutlines");
                 merge_records(&mut outlines, outline_patch, |value| {
                     value["id"]
                         .as_str()
@@ -208,14 +205,11 @@ impl StateMirror {
                 ui["selectionOutlines"] = Value::Array(outlines);
             }
             if let Some(embed_patch) = patch.embeds {
-                let mut embeds = match state.ui.get_mut("embeds").map(Value::take) {
-                    Some(Value::Array(embeds)) => embeds,
-                    _ => Vec::new(),
-                };
+                let mut embeds = ui_records(&mut state.ui, "embeds");
                 merge_embeds(&mut embeds, embed_patch)?;
                 ui["embeds"] = Value::Array(embeds);
             }
-            state.ui = ui;
+            state.ui = ui.into();
             state.file_path = patch.file_path;
             state.dirty = patch.dirty;
             state.persistence_error = patch.persistence_error;
@@ -237,6 +231,17 @@ impl StateMirror {
         self.snapshot
             .as_ref()
             .context("Subscription has no document state")
+    }
+}
+
+fn ui_records(ui: &mut Arc<Value>, field: &str) -> Vec<Value> {
+    let records = match Arc::get_mut(ui) {
+        Some(ui) => ui.get_mut(field).map(Value::take),
+        None => ui.get(field).cloned(),
+    };
+    match records {
+        Some(Value::Array(records)) => records,
+        _ => Vec::new(),
     }
 }
 
@@ -1597,6 +1602,10 @@ mod tests {
     fn ui_updates_preserve_drawings_and_later_edits_do_not_change_delivered_snapshots() {
         let mut mirror = StateMirror::default();
         let before = mirror.receive(initial()).unwrap().clone();
+        assert!(Arc::ptr_eq(
+            &before.ui,
+            &mirror.snapshot.as_ref().unwrap().ui
+        ));
         let mut ui = patch();
         ui["patch"]["document"] = json!({
             "elements":{"upsert":[],"removed":[]},"files":{"upsert":{},"removed":[]}
@@ -1607,6 +1616,14 @@ mod tests {
         assert!(Arc::ptr_eq(&moved.document, &before.document));
         assert_eq!(moved.ui["zoom"], 2);
         assert_eq!(before.ui["zoom"], 1);
+        assert_eq!(
+            before.ui["selectionOutlines"],
+            initial()["result"]["ui"]["selectionOutlines"]
+        );
+        assert_eq!(
+            moved.ui["selectionOutlines"],
+            json!([{"id":"c"},{"id":"b","coords":[25,0,125,80,75,40]}])
+        );
         assert_eq!(moved.layers.len(), before.layers.len());
         let mut edit = patch();
         edit["patch"]["baseRevision"] = json!(5);
@@ -1635,13 +1652,13 @@ mod tests {
             {"id":"page","x":10,"resolution":content}
         ]);
         let mut mirror = StateMirror::default();
-        mirror.receive(first.clone()).unwrap();
+        let before = mirror.receive(first.clone()).unwrap().clone();
         let mut change = patch();
         change["patch"]["embeds"] = json!({"upsert":[
             {"id":"page","x":30},
             {"id":"new","x":50,"resolution":{"content":{"html":"new page"}}}
         ],"removed":["old"],"order":["new","page"]});
-        let state = mirror.receive(change.clone()).unwrap();
+        let state = mirror.receive(change.clone()).unwrap().clone();
         assert_eq!(
             state.ui["embeds"],
             json!([
@@ -1649,6 +1666,7 @@ mod tests {
                 {"id":"page","x":30,"resolution":content}
             ])
         );
+        assert_eq!(before.ui["embeds"], first["result"]["ui"]["embeds"]);
         change["patch"]["baseRevision"] = json!(5);
         change["patch"]["revision"] = json!(6);
         change["patch"]["embeds"] = json!({"upsert":[{"id":"page","x":30,"resolution":{"content":{"html":"updated"}}}],"removed":[]});
@@ -1656,6 +1674,7 @@ mod tests {
             mirror.receive(change).unwrap().ui["embeds"][1]["resolution"]["content"]["html"],
             "updated"
         );
+        assert_eq!(state.ui["embeds"][1]["resolution"], content);
         for missing in [
             json!({"id":"unknown","x":1}),
             json!({"id":"unknown","x":1,"resolution":null}),

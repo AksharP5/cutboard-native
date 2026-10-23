@@ -2783,29 +2783,8 @@ impl Render for Editor {
         let feedback_ui = self
             .snapshot
             .as_ref()
-            .and_then(|s| s.ui.as_object())
-            .map(|ui| {
-                let mut feedback = Value::Object(
-                    ui.iter()
-                        .filter(|(key, _)| {
-                            !matches!(
-                                key.as_str(),
-                                "embeds"
-                                    | "gridLines"
-                                    | "cursorHint"
-                                    | "editingLayer"
-                                    | "editingTextLayer"
-                                    | "textFeedbackLayer"
-                                    | "linearFeedbackLayer"
-                            )
-                        })
-                        .map(|(key, value)| (key.clone(), value.clone()))
-                        .collect(),
-                );
-                feedback["sourceLinearFeedback"] = json!(linear_feedback_layer.is_some());
-                feedback
-            })
-            .unwrap_or(Value::Null);
+            .map(|s| s.ui.clone())
+            .unwrap_or_default();
         let grid = self
             .snapshot
             .as_ref()

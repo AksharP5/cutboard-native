@@ -13,7 +13,7 @@ pub fn paint(
     if ui["viewMode"] == true {
         return;
     }
-    let source_linear = ui["sourceLinearFeedback"] == true;
+    let source_linear = ui["linearFeedbackLayer"].is_object();
     let screen = |x: f64, y: f64, scroll: (f64, f64)| {
         point(
             bounds.left() + px(((x + scroll.0) * zoom as f64) as f32),
