@@ -40,6 +40,8 @@ test("update preflight preserves modified, staged, deleted and untracked generat
       "assets/fonts/font-5.ttf": "original font",
       "assets/browser-page.html": "original browser page",
       "engine/cursor-hint-lifecycle.generated.ts": "original cursor-hint lifecycle",
+      "engine/freehand-lifecycle.generated.ts": "original freehand lifecycle",
+      "engine/touch-lifecycle.generated.ts": "original touch lifecycle",
       "src/tools_generated.rs": "original tools",
       "src/main.rs": "original application",
     };
@@ -63,7 +65,7 @@ test("update preflight preserves modified, staged, deleted and untracked generat
     expect(await readFile(join(directory, icon), "utf8")).toBe("custom icon");
     await git("restore", "--staged", "--worktree", "--", icon);
 
-    for (const path of ["assets/browser-page.html", "engine/cursor-hint-lifecycle.generated.ts"]) {
+    for (const path of ["assets/browser-page.html", "engine/cursor-hint-lifecycle.generated.ts", "engine/freehand-lifecycle.generated.ts", "engine/touch-lifecycle.generated.ts"]) {
       await writeFile(join(directory, path), "local generated changes");
       await rejects(assertGeneratedAssetsClean(directory), new RegExp(path));
       expect(await readFile(join(directory, path), "utf8")).toBe("local generated changes");
@@ -111,7 +113,7 @@ test("asset checks preserve output bytes and timestamps, reject stale/missing fi
   const directory = await mkdtemp(join(tmpdir(), "cutboard-assets-check-"));
   const root = new URL("../", import.meta.url).pathname;
   const outputs = toolAssetContents();
-  const childScripts = ["cursor-hint-lifecycle.ts", "freehand-lifecycle.ts", "browser-page.ts", "native-fonts.ts"];
+  const childScripts = ["cursor-hint-lifecycle.ts", "freehand-lifecycle.ts", "touch-lifecycle.ts", "browser-page.ts", "native-fonts.ts"];
   const run = async (...args: string[]) => {
     const child = Bun.spawn([process.execPath, join(directory, "scripts/generate-assets.ts"), ...args], { cwd: directory, stdout: "pipe", stderr: "pipe" });
     const [status, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
@@ -162,6 +164,8 @@ async function assetFixture() {
     "assets/icons/rectangle.svg": "original icon", "assets/icons/custom.svg": "keep custom icon",
     "assets/fonts/font-1.ttf": "original font", "assets/fonts/custom-license.txt": "keep custom license",
     "src/tools_generated.rs": "original tools", "src/main.rs": "user source",
+    "engine/freehand-lifecycle.generated.ts": "original freehand lifecycle",
+    "engine/touch-lifecycle.generated.ts": "original touch lifecycle",
   })) {
     await mkdir(dirname(join(directory, path)), { recursive: true });
     await writeFile(join(directory, path), content);
@@ -171,7 +175,7 @@ async function assetFixture() {
   return directory;
 }
 
-const candidateOutputs = ["assets/icons/rectangle.svg", "assets/icons/new-tool.svg", "assets/fonts/font-123.ttf", "src/tools_generated.rs"];
+const candidateOutputs = ["assets/icons/rectangle.svg", "assets/icons/new-tool.svg", "assets/fonts/font-123.ttf", "src/tools_generated.rs", "engine/freehand-lifecycle.generated.ts", "engine/touch-lifecycle.generated.ts"];
 
 test("completed-generation rollback restores exact original files and removes only candidate-created declared outputs", async () => {
   const directory = await assetFixture();
