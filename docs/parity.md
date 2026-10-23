@@ -96,6 +96,8 @@ Acceptance: draw each of the 19 [upstream tools](../upstream/excalidraw/packages
 
 ### E02. Selection, groups, handles, and transforms: OPEN
 
+Selection movement now hosts actual `AppSelectionTool` drag and release methods. [Source comparisons](../tests/selection-drag-source.test.ts) cover Shift/grid/Ctrl, bound straight and elbow arrows, labels, grouped and framed selections, frame eligibility, and rotated/flipped crop panning. Pointer release commits the last delivered move, matching App. [Alt-list comparisons](../tests/drag-duplicate-source.test.ts) additionally run actual App/AppDuplicate and Store/History through duplication, text handoff and two Undo/Redo steps. These establish the named controller scenarios; physical delivery remains unverified.
+
 [Keyboard nudge comparisons](../tests/keyboard-nudge.test.ts) execute the pinned App key-down and key-up branches directly. They verify source grid/Shift steps, simultaneous bound-arrow/label movement, frame children, binding repair on release, ownership and overflow rollback. Native keeps its existing immediate key-down capture and applies release repair through source `NEVER`; actual source Store/History comparisons verify that one Undo restores the graph and Redo retains repaired fixed points. Release repair during an active pointer or multipoint draft stays within that draft's commit/cancel boundary. This establishes the named keyboard cases rather than complete transform parity.
 
 [Hit tests](../tests/hit.test.ts) and [document interaction tests](../tests/hit-application.test.ts) use source collision/frame/text controllers for transparent interiors, overlapping figures, selected bounds, zoom/stroke thresholds, locked elements, bound-label positioning, and frame clipping. Actual document tests cover click-through dragging, clipped-out context/erase rejection, centered Text-tool entry, double-click arrow labels, and endpoint text bindings with Ctrl/preference toggles and undo/redo. Frame-title rendering, hit queries, and pointer-up selection now share measured screen-space bounds. Complete physical gesture comparison remains open.
@@ -129,6 +131,8 @@ Acceptance: draw and bind both ends interactively, drag either bound shape, chan
 ### E04. Freehand, eraser, shape recognition, and laser: OPEN
 
 The pointer protocol accepts pressure, and the engine hosts upstream lasso, shape recognition, bucket-fill geometry, and laser geometry/decay. Native laser feedback is transient rather than stored drawing data. Linux stylus/touch delivery is missing software at the platform boundary: the [vendored Wayland seat](../vendor/gpui-linux/src/linux/wayland/client.rs) handles keyboard and pointer capabilities, and the native canvas does not forward pen kind or pressure. Touch/tablet SDK integration and hardware acceptance are both required. Recognition/fill edge cases, temporary eyedropper, and complete matching visual feedback also remain open.
+
+The 2026-10-23 source audit also found freehand lifecycle differences before platform delivery: pressure simulation is chosen differently, grid handling and repeated-position samples differ, and source release finalization is not fully hosted. Existing [sample-batching tests](../tests/freehand-samples.test.ts) compare batching against the native single-sample implementation; they are not an independent full-App freehand oracle. Correcting those source differences is required before claiming pressure-stroke parity.
 
 The eraser now uses actual source `EraserTrail` segment collision, group/label targeting, and Alt restoration. Pending deletion dims source-rendered layers without changing canonical opacity or saved content; release commits one undoable deletion. [Eraser application tests](../tests/eraser-application.test.ts) cover fast crossings, overlaps, raw coordinates with a grid, locked shapes, frame/label dimming, cancellation, ownership, interrupted gestures, persistence and metadata rollback. Native GPUI events verify staging, Escape, release, retained eraser tool, and one undo. Physical pen/mouse delivery and comprehensive visual comparison remain open.
 
@@ -225,6 +229,8 @@ Verified subset: atomic batch history, extension preservation, and save conflict
 Acceptance: load representative old/current files, edit and save back to upstream, preserve unsupported extension data, undo/redo across text/gesture/import/save boundaries, reopen, and compare settings. Test failures while writing and importing without losing the old document. Sources: [actionHistory](../upstream/excalidraw/packages/excalidraw/actions/actionHistory.tsx), [actionCanvas](../upstream/excalidraw/packages/excalidraw/actions/actionCanvas.tsx), [data/restore](../upstream/excalidraw/packages/excalidraw/data/restore.ts).
 
 ### E13. Exports and rendered appearance: OPEN
+
+[Cache regressions](../tests/render-cache.test.ts) now compare cached output with fresh source rendering when body, label or frame erasure targets change independently, and when grouped elements change frame clipping. [Arrow-bound checks](../tests/render-bounds.test.ts) cover reproduced rough bar-head pixels clipped by insufficient layer padding. [Export checks](../tests/render-export.test.ts) verify canonical JSON bytes, retained extension fields, and editable metadata while ordinary serialization avoids a redundant JSON parse/write and noneditable PNG/SVG exports skip scene metadata serialization.
 
 Verified subset: editable metadata and native renderer pixel checks in adapter tests, plus a browser comparison for the reproduced font-kerning case. Export controls now expose background, embedded scene, dark mode, scale, and SVG/PNG copy/save. Selected/frame export and all option combinations still require comparison. Native layer preparation now lives in [src/render.rs](../src/render.rs), with zoom-dependent caching; high-zoom, large-shape, and HiDPI appearance still need visual acceptance.
 
@@ -389,6 +395,19 @@ Acceptance: repeat each editor scenario through CLI and MCP against a visible na
 
 ### E19. Performance and long sessions: OPEN
 
+Grouped frame cache keys no longer serialize every sibling for every element. Three alternating baseline/current process pairs with 500 elements measured the following medians. Fixture hashes matched in each pair.
+
+| Render workload | Before | After |
+| --- | --- | --- |
+| Warm grouped text | 415.99 ms | 4.59 ms |
+| One text edit in that group | 1,193.63 ms | 6.58 ms |
+| Warm grouped mixed content | 322.51 ms | 3.24 ms |
+| One edit in that mixed group | 687.65 ms | 5.23 ms |
+
+The text edit now publishes one changed layer instead of 500, reducing its layer JSON from 25,518,415 to 48,790 bytes. Ungrouped text timings were essentially unchanged at 2.41 versus 2.51 ms. These measure the engine renderer and layer payload, excluding RPC, native preparation and painting. A separate 500-label native probe measured cold SVG preparation at 100.32 ms and cached preparation at 0.31 ms; JSON decoding plus layer conversion took 7.45 ms. Cold text creation and complete frame latency remain open.
+
+Idle Text-tool hover now uses a read-only host of actual App text queries without constructing a mutable Scene or cloning drawing contents. [Readonly hover tests](../tests/text-hover-readonly.test.ts) compare source queries, frozen/invalid-index inputs, modifiers, failure rollback and redo preservation. The measured 5,000-shape command median fell from 25.95 to 5.29 ms; p95 was 33.88 versus 30.30 ms. Drawing and drag measurements did not show a uniform speedup. These are command timings, excluding rendering, IPC and physical input.
+
 Native raster tiles now allocate around actual painted source content, excluding the transparent viewport clear while retaining filter bounds and antialiased edge pixels. A real 2160×1350 source preview fell from 11,798,304 to 380,016 allocated bytes, a 96.78% reduction. [Renderer regressions](../src/render.rs) keep 128 queued versions below the unchanged 128 MiB limit and compare stitched pixels exactly with full resvg output across fractional scales, filters, frame clips, tile seams and all four viewport edges. This fixes the preview-memory failure reproduced in hosted native tests; sustained drawing and arbitrary image-heavy scenes remain open.
 
 Native IPC now uses a long-lived incremental subscription with revision checks, cached layers, and separate tracked asset-search/import connections. Server preprocessing keeps asset network/research work outside the document queue. Adjacent geometric pointer moves now coalesce according to source interaction mode, while sample-sensitive tools retain every sample and command/modifier barriers stay ordered. The measured 240-move queue on a 1,000-rectangle scene fell from 2.093 seconds to 124.8 milliseconds. Incremental subscription tests, pointer-order tests, and [benchmark tooling](../scripts/benchmark.ts) establish their measured cases; history cost, memory growth, sustained drawing, and arbitrary large-scene performance remain open.
@@ -467,6 +486,10 @@ The user explicitly excluded multiplayer and hosted sharing on 2026-10-20. These
 - **H03 Browser/React host embedding API: OUT OF SCOPE for this local native application.** Literal React props, DOM UI slots, and browser iframe host callbacks are not the native CLI/MCP contract. Interactive web/video embeds inside a drawing are explicitly required in E16; they remain local app browser content rather than the browser/React embedding API.
 
 ## E20. Cutboard asset discovery and reuse: OPEN
+
+The native result list now builds visible rows and retains at most 32 decoded previews. Tab and arrow/Page/Home/End navigation use the current result identity; reopening restores query focus. Insertion tracks one correlated request at a time, retains useful failure status and does not replay unknown outcomes. [Asset-quality regressions](../tests/asset-quality.test.ts) reject normalized output over the cache limit before publication, preserve provenance while repairing missing cached bytes, and reject the reproduced Google Gemini/cryptocurrency-exchange namesake mismatch.
+
+The [native asset regression](../src/asset_panel.rs) `native_asset_keyboard_reopen_long_list_and_insertion_share_one_undo` passes with GPU rendering and 1,000 distinct previews. It checks decoded-preview retirement, first/last-result navigation, query focus on reopening, failure recovery, duplicate-Enter suppression, embedded provenance, and exact scene restoration after one Undo. Light and dark captures at 1000×900 and 476×400 were visually inspected. Small windows scroll the header and results together, keeping the query and selected Use button reachable by keyboard. CI repeats this GPU case. Physical Wayland keyboard and assistive-technology behavior remain unverified.
 
 The restored flow searches logos by identity/context, optionally asks the existing authenticated Codex CLI to research public images, validates and normalizes downloaded bytes, keeps source-page/direct-URL/entity/license provenance, and saves a private reusable catalog. CLI/MCP use the authoritative `asset_search`, `asset_cancel`, `asset_import`, `asset_list`, and `asset_place` commands. Native Assets controls show decoded previews and reuse saved assets. Imports embed image bytes and provenance in the document, so reopening a drawing does not depend on the original URL.
 
