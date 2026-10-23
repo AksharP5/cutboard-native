@@ -200,7 +200,9 @@ export async function normalizeAsset(input: Buffer, kind: "logo" | "image", svgC
   const previewScale = Math.min(1, 160 / Math.max(width, height));
   const preview = createCanvas(Math.max(1, Math.round(width * previewScale)), Math.max(1, Math.round(height * previewScale)));
   preview.getContext("2d").drawImage(normalized, 0, 0, preview.width, preview.height);
-  return { bytes: vector ? source : await normalized.encode("png"), mimeType: vector ? "image/svg+xml" as const : "image/png" as const, width, height, hasAlpha, previewDataURL: `data:image/png;base64,${(await preview.encode("png")).toString("base64")}` };
+  const bytes = vector ? source : await normalized.encode("png");
+  if (bytes.length > MAX_BYTES) throw new Error("Normalized asset exceeds 20 MiB. Choose a smaller image.");
+  return { bytes, mimeType: vector ? "image/svg+xml" as const : "image/png" as const, width, height, hasAlpha, previewDataURL: `data:image/png;base64,${(await preview.encode("png")).toString("base64")}` };
 }
 
 export class AssetStore {
@@ -229,9 +231,14 @@ export class AssetStore {
     const record = join(this.root, `${id}.json`);
     return withFileLock(record, async () => {
       signal?.throwIfAborted();
-      const existing = await this.read(id).catch(error => {
-        if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") return null;
-        throw error;
+      const existing = await this.read(id).catch(async error => {
+        if (!(error && typeof error === "object" && "code" in error && error.code === "ENOENT")) throw error;
+        // A missing image can be repaired without replacing its existing provenance.
+        const metadata = await this.metadata(id).catch(error => {
+          if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") return null;
+          throw error;
+        });
+        return metadata ? { ...metadata, path: this.path(metadata) } : null;
       });
       const conflictingLicense = existing && (incoming.license !== undefined && existing.license !== undefined && incoming.license !== existing.license
         || incoming.licenseUrl !== undefined && existing.licenseUrl !== undefined && incoming.licenseUrl !== existing.licenseUrl);
@@ -241,7 +248,12 @@ export class AssetStore {
         licenseUrl: incoming.licenseUrl ?? (conflictingLicense ? undefined : existing?.licenseUrl),
       });
       const path = this.path(asset);
-      const sameBytes = existing && normalized.bytes.equals(await readFile(path));
+      const cachedFile = existing ? await lstat(path).catch(error => {
+        if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") return null;
+        throw error;
+      }) : null;
+      if (cachedFile && (!cachedFile.isFile() || cachedFile.isSymbolicLink() || cachedFile.size > MAX_BYTES)) throw new Error("Asset file is not a valid local image.");
+      const sameBytes = cachedFile && normalized.bytes.equals(await readFile(path));
       const serialized = JSON.stringify(asset);
       // Once publication starts, finish both files even if the caller disconnects.
       signal?.throwIfAborted();
@@ -284,12 +296,16 @@ export class AssetStore {
     return watchCatalog({ directory: this.root, accepts: filename => /^[a-f\d]{32}\.json$/.test(filename), fingerprint: () => this.fingerprint(), onChange, onError });
   }
   async read(id: string): Promise<StoredAsset> {
-    if (!/^[a-f\d]{32}$/.test(id)) throw new Error("Invalid asset id.");
-    const asset = storedAssetSchema.parse(JSON.parse(await readFile(join(this.root, `${id}.json`), "utf8")));
-    if (asset.id !== id) throw new Error("Asset record identity does not match its filename.");
+    const asset = await this.metadata(id);
     const path = this.path(asset); const info = await lstat(path);
     if (!info.isFile() || info.isSymbolicLink() || info.size > MAX_BYTES) throw new Error("Asset file is not a valid local image.");
     return { ...asset, path };
+  }
+  private async metadata(id: string) {
+    if (!/^[a-f\d]{32}$/.test(id)) throw new Error("Invalid asset id.");
+    const asset = storedAssetSchema.parse(JSON.parse(await readFile(join(this.root, `${id}.json`), "utf8")));
+    if (asset.id !== id) throw new Error("Asset record identity does not match its filename.");
+    return asset;
   }
   private path(asset: z.infer<typeof storedAssetSchema>) { return join(this.root, `${asset.id}.${asset.mimeType === "image/svg+xml" ? "svg" : "png"}`); }
   private async write(path: string, bytes: Buffer) {

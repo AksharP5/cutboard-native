@@ -443,7 +443,7 @@ impl Editor {
                                 editor.drawing = false;
                                 editor.latest_moves = false;
                                 editor.drop_positions.clear();
-                                editor.assets.busy = false;
+                                editor.assets.connection_error(&error);
                                 editor.laser_frame_pending = false;
                                 editor.after_save = None;
                                 editor.pending_check = None;
@@ -453,6 +453,7 @@ impl Editor {
                             }
                             ipc::Event::CommandError {method,context,code,error}=> {
                                 let opacity_handled = editor.opacity_slider_error(&method, context, code.as_deref());
+                                let asset_handled = editor.assets.command_error(&method, &error, context);
                                 if matches!(method.as_str(), "project_list" | "project_create" | "page_create") { editor.project_error(context); }
                                 if method=="ui.embed_fullscreen" { editor.browser_fullscreen_request=None; }
                                 if ["save","discard_changes","get_state"].contains(&method.as_str()) {editor.after_save=None;editor.pending_check=None;editor.resume_after_save=false;}
@@ -468,7 +469,7 @@ impl Editor {
                                 if method=="get_color_palette" && context==Some(editor.color_request) {editor.pending_color=None;}
                                 if method=="get_locales" {editor.locale_requested=None;}
                                 if method=="ui.animate" {editor.laser_frame_pending=false;}
-                                if !opacity_handled { editor.error=Some(format!("{method}: {error}")); }
+                                if !opacity_handled && !asset_handled { editor.error=Some(format!("{method}: {error}")); }
                                 editor.text_recovery_error(&method,context,cx);
                             }
                             ipc::Event::Result {
@@ -486,7 +487,7 @@ impl Editor {
                                 }
                                 editor.text_recovery_result(&method, &value, context);
                                 if method.starts_with("asset_") {
-                                    editor.assets.result(&method, &value);
+                                    editor.assets.result(&method, &value, context);
                                     if method == "asset_import" {
                                         editor.client.send("asset_list", json!({}));
                                     }
@@ -3046,16 +3047,11 @@ impl Render for Editor {
                     .child(
                         self.button("assets", "Assets", self.assets.open)
                             .debug_selector(|| "assets".to_owned())
-                            .on_click(cx.listener(|e, _, _, cx| {
+                            .on_click(cx.listener(|e, _, window, cx| {
                                 if e.interface("viewMode") {
                                     return;
                                 }
-                                e.assets.open = !e.assets.open;
-                                if e.assets.open {
-                                    e.library = false;
-                                    e.client.send("asset_list", json!({}));
-                                }
-                                cx.notify();
+                                e.toggle_assets(window, cx);
                             })),
                     )
                     .child(

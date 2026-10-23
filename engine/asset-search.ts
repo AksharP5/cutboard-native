@@ -74,15 +74,19 @@ async function searchSvgl(input: Search, download: typeof fetchPublicBytes, sign
   const result = await download(url.toString(), { accept: "application/json", maxBytes: 3 * 1024 * 1024, signal });
   const logos = svglSchema.parse(JSON.parse(result.bytes.toString("utf8")));
   const context = words(input.context).filter(word => !query.includes(word) && !stop.has(word));
+  const alternatives = query.flatMap(word => alternate[word] ?? []).filter(word => context.includes(word));
   const matches = logos.flatMap(logo => {
     const title = words(logo.title), exact = title.join("") === query.join("");
     if (!exact && !query.every(word => title.includes(word))) return [];
-    return [{ logo, exact, context: context.filter(word => words(`${logo.title} ${logo.url} ${logo.brandUrl ?? ""} ${logo.category}`).includes(word)).length }];
+    const identity = words(`${logo.title} ${logo.category} ${[logo.url, logo.brandUrl].filter(Boolean).map(url => {
+      const parsed = new URL(url!);
+      return `${parsed.hostname.split(".").slice(0, -1).join(" ")} ${parsed.pathname}`;
+    }).join(" ")}`);
+    if (alternatives.length && !alternatives.some(word => identity.includes(word))) return [];
+    return [{ logo, exact, context: context.filter(word => identity.includes(word)).length }];
   });
   const exact = matches.filter(match => match.exact);
   const best = Math.max(0, ...matches.map(match => match.context));
-  const conflictingIdentity = query.some(word => alternate[word]?.some(conflict => context.includes(conflict)));
-  if (conflictingIdentity && !best) return [];
   const resolved = best ? matches.filter(match => match.context === best) : exact;
   return resolved.flatMap(({ logo }) => {
     const route = words(input.query).includes("wordmark") ? logo.wordmark ?? logo.route : logo.route;

@@ -262,6 +262,8 @@ Partial output uses cumulative HTML snapshots that append to the accepted prefix
 
 Open **Assets** to find a logo, preview a result, and place it on the canvas. Add context to distinguish namesakes. **Agent research** uses an installed, authenticated Codex CLI to find existing public logos or images; it does not generate images or require a new API key. Ordinary logo discovery uses curated public indexes. Network searches are optional, and local drawings remain local.
 
+Press Down from the search field or Tab into the results, use arrows/Page Up/Page Down/Home/End to choose an asset, and press Enter to insert it. Escape returns to the canvas. Reopening Assets restores the query field without clearing your search. Insertion is one Undo step.
+
 The same flow is available through CLI and MCP:
 
 ```sh
