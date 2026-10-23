@@ -377,6 +377,20 @@ enum Coalescing {
     CursorHint,
 }
 
+fn same_pointer_stream(previous: &Value, next: &Value) -> bool {
+    [
+        "pointerId",
+        "pointerType",
+        "coordinateSpace",
+        "button",
+        "shift",
+        "alt",
+        "ctrl",
+    ]
+    .iter()
+    .all(|key| previous[key] == next[key])
+}
+
 // Adjacent geometry updates replace one another; free draw samples stay ordered.
 // Geometry modifiers and every other queued command remain barriers.
 fn next_command(
@@ -391,9 +405,7 @@ fn next_command(
             if next.coalescing == Some(Coalescing::Samples)
                 && next.context.is_none()
                 && command.context.is_none()
-                && ["shift", "alt", "ctrl"]
-                    .iter()
-                    .all(|key| moves[0][key] == next.params[key])
+                && same_pointer_stream(&moves[0], &next.params)
             {
                 moves.push(next.params);
             } else {
@@ -417,10 +429,7 @@ fn next_command(
             break;
         };
         if next.coalescing == Some(kind)
-            && (kind == Coalescing::Viewport
-                || ["shift", "alt", "ctrl"]
-                    .iter()
-                    .all(|key| command.params[key] == next.params[key]))
+            && (kind == Coalescing::Viewport || same_pointer_stream(&command.params, &next.params))
         {
             command = next;
         } else {
@@ -1471,6 +1480,81 @@ mod tests {
                 ("ui.pointer".into(), json!(7), None),
             ]
         );
+    }
+
+    #[test]
+    fn pointer_queues_keep_contact_device_coordinate_and_button_boundaries() {
+        for mode in [Coalescing::Pointer, Coalescing::Samples] {
+            let (sender, receiver) = mpsc::channel();
+            let streams = [
+                json!({"pointerId":1,"pointerType":"pen","coordinateSpace":"viewport","button":0}),
+                json!({"pointerId":2,"pointerType":"pen","coordinateSpace":"viewport","button":0}),
+                json!({"pointerId":2,"pointerType":"mouse","coordinateSpace":"viewport","button":0}),
+                json!({"pointerId":2,"pointerType":"mouse","coordinateSpace":"scene","button":0}),
+                json!({"pointerId":2,"pointerType":"mouse","coordinateSpace":"scene","button":1}),
+            ];
+            for stream in &streams {
+                for (x, pressure) in [(10, 0.25), (20, 0.75)] {
+                    let mut params = stream.clone();
+                    params.as_object_mut().unwrap().extend(
+                        json!({"phase":"move","x":x,"y":30,"pressure":pressure})
+                            .as_object()
+                            .unwrap()
+                            .clone(),
+                    );
+                    sender
+                        .send(Command {
+                            method: "ui.pointer".into(),
+                            params,
+                            context: None,
+                            coalescing: Some(mode),
+                        })
+                        .unwrap();
+                }
+            }
+            for phase in ["up", "cancel"] {
+                sender
+                    .send(Command {
+                        method: "ui.pointer".into(),
+                        params: json!({"phase":phase,"pointerId":2,"x":20,"y":30}),
+                        context: None,
+                        coalescing: None,
+                    })
+                    .unwrap();
+            }
+            drop(sender);
+            let mut pending = None;
+            for stream in &streams {
+                let command = next_command(&receiver, &mut pending).unwrap();
+                let samples = if mode == Coalescing::Samples {
+                    assert_eq!(command.method, "ui.pointer_moves");
+                    let samples = command.params["moves"].as_array().unwrap().clone();
+                    assert_eq!(samples.len(), 2);
+                    assert_eq!(samples[0]["x"], 10);
+                    assert_eq!(samples[0]["pressure"], 0.25);
+                    samples
+                } else {
+                    assert_eq!(command.method, "ui.pointer");
+                    vec![command.params]
+                };
+                assert_eq!(samples.last().unwrap()["x"], 20);
+                assert_eq!(samples.last().unwrap()["pressure"], 0.75);
+                for sample in samples {
+                    for (key, expected) in stream.as_object().unwrap() {
+                        assert_eq!(&sample[key], expected);
+                    }
+                }
+            }
+            assert_eq!(
+                next_command(&receiver, &mut pending).unwrap().params["phase"],
+                "up"
+            );
+            assert_eq!(
+                next_command(&receiver, &mut pending).unwrap().params["phase"],
+                "cancel"
+            );
+            assert!(next_command(&receiver, &mut pending).is_none());
+        }
     }
 
     #[test]

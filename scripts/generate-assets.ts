@@ -62,7 +62,8 @@ export function toolAssetContents(sourceTools: Readonly<Record<string, ToolConfi
   for (const [name, icon] of [["font-normal", FontFamilyNormalIcon], ["font-code", FontFamilyCodeIcon], ["font-heading", FontFamilyHeadingIcon]] as const) {
     outputs.set(`assets/icons/${name}.svg`, iconSvg(icon));
   }
-  outputs.set("src/tools_generated.rs", `// Generated from the pinned upstream Tools.tsx by scripts/generate-assets.ts.\npub const TOOLS: &[(&str, &str, &str)] = &[\n${rows.join("\n")}\n];\npub const TOOL_SHORTCUTS: &[(&str, &str, &str)] = &[\n${shortcutRows.join("\n")}\n];\n`);
+  const toggleTools = entries.filter(([, config]) => config.toggle).map(([type]) => JSON.stringify(type));
+  outputs.set("src/tools_generated.rs", `// Generated from the pinned upstream Tools.tsx by scripts/generate-assets.ts.\npub const TOOLS: &[(&str, &str, &str)] = &[\n${rows.join("\n")}\n];\npub const TOOL_SHORTCUTS: &[(&str, &str, &str)] = &[\n${shortcutRows.join("\n")}\n];\npub const TOGGLE_TOOLS: &[&str] = &[${toggleTools.join(", ")}];\n`);
   const propertyIcons = [
     ["fillStyle", "hachure", icons.FillHachureIcon], ["fillStyle", "cross-hatch", icons.FillCrossHatchIcon],
     ["fillStyle", "solid", icons.FillSolidIcon], ["fillStyle", "zigzag", icons.FillZigZagIcon],
@@ -158,12 +159,12 @@ async function main() {
   if (manifest) {
     // Written before generators run, so even a partial failure has a bounded cleanup inventory.
     await writeFile(manifest, JSON.stringify([
-      ...outputs.keys(), "engine/cursor-hint-lifecycle.generated.ts", "assets/browser-page.html",
+      ...outputs.keys(), "engine/cursor-hint-lifecycle.generated.ts", "engine/freehand-lifecycle.generated.ts", "assets/browser-page.html",
       ...Object.values(FONT_FAMILY).map(id => `assets/fonts/font-${id}.ttf`),
       "assets/fonts/catalog.json", "assets/fonts/metrics.json", "assets/fonts/LICENSES.txt",
     ]));
   }
-  for (const script of ["cursor-hint-lifecycle.ts", "browser-page.ts"]) {
+  for (const script of ["cursor-hint-lifecycle.ts", "freehand-lifecycle.ts", "browser-page.ts"]) {
     const child = Bun.spawn([process.execPath, join(root, "scripts", script), ...(check ? ["--check"] : [])], { cwd: root, stdout: "inherit", stderr: "inherit" });
     if (await child.exited !== 0) throw new Error(`${script} generation failed.`);
   }

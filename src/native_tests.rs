@@ -3184,10 +3184,8 @@ fn native_rapid_draw_tool_change_retains_every_freehand_vertex() {
         "FREE_DRAW_QUEUE samples={samples} elapsed_ms={:.2}",
         queued_at.elapsed().as_secs_f64() * 1000.
     );
-    assert_eq!(
-        stroke["points"].as_array().unwrap().len(),
-        stroke["pressures"].as_array().unwrap().len()
-    );
+    assert_eq!(stroke["simulatePressure"], true);
+    assert!(stroke["pressures"].as_array().unwrap().is_empty());
     cx.simulate_keystrokes("ctrl-z");
     wait_for(cx, &editor, "single freehand undo", |editor| {
         editor

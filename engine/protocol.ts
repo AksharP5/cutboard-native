@@ -103,7 +103,10 @@ const revision = { expectedRevision: z.number().int().nonnegative().optional() }
 const command = <T extends z.ZodRawShape>(shape: T) => z.object({ ...shape, ...revision });
 const empty = command({});
 const projectPath = z.string().min(1).refine(path => !path.includes("\0") && path.isWellFormed(), "Path must contain valid Unicode without NUL");
-const pointerInput = command({ phase: z.enum(["down", "move", "up"]), x: number, y: number, button: z.number().int().optional(), pressure: number.min(0).max(1).optional(), shift: z.boolean().optional(), alt: z.boolean().optional(), ctrl: z.boolean().optional(), clickCount: z.number().int().optional(), timeStamp: number.nonnegative().optional() });
+const pointerInput = command({ phase: z.enum(["down", "move", "up", "cancel"]), x: number, y: number,
+  pointerType: z.enum(["mouse", "pen", "touch"]).optional(), pointerId: number.int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
+  coordinateSpace: z.enum(["scene", "viewport"]).optional(),
+  button: z.number().int().optional(), pressure: number.min(0).max(1).optional(), shift: z.boolean().optional(), alt: z.boolean().optional(), ctrl: z.boolean().optional(), clickCount: z.number().int().optional(), timeStamp: number.nonnegative().optional() });
 const pointerMoves = command({ moves: z.array(pointerInput.omit({ phase: true, expectedRevision: true }).strict()).min(1).max(64) }).strict();
 const keyInput = command({ phase: z.enum(["down", "up"]).default("down"), key: z.string(), text: z.string().optional(), ctrl: z.boolean().optional(), shift: z.boolean().optional(), alt: z.boolean().optional() });
 const scrollInput = command({ deltaX: number.default(0), deltaY: number.default(0), zoom: number.min(0.05).max(30).optional() });

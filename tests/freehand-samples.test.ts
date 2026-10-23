@@ -29,7 +29,7 @@ function shape(store: DocumentStore) {
   return element;
 }
 
-test("ordered free draw chunks retain every source point and pressure, final geometry, cancellation and one stroke history", async () => {
+test("ordered free draw chunks retain source point filtering and pressures, final geometry, cancellation and one stroke history", async () => {
   const document = fixture(), individual = await start(structuredClone(document)), batched = await start(structuredClone(document));
   try {
     const moves = Array.from({ length: 1419 }, (_, index) => ({
@@ -65,7 +65,8 @@ test("ordered free draw chunks retain every source point and pressure, final geo
     for (const key of ["points", "pressures", "simulatePressure", "x", "y", "width", "height", "strokeWidth", "version", "frameId"] as const) {
       expect(actual[key]).toEqual(expected[key]);
     }
-    expect(actual.points.length).toBe(moves.length + 2);
+    // The first move repeats the down position and the source discards it.
+    expect(actual.points.length).toBe(moves.length + 1);
     const retainedDraft = retained.elements.at(-1);
     assert(retainedDraft?.type === "freedraw");
     expect(retainedDraft.points).toEqual(initialPoints);
@@ -82,7 +83,7 @@ test("ordered free draw chunks retain every source point and pressure, final geo
   } finally { individual.dispose(); batched.dispose(); }
 });
 
-test("freehand Scenes are lazy and chunk-local across ignored buttons, source style replacement and navigation", async () => {
+test("freehand Scenes are lazy and chunk-local across ignored buttons, unselected paste styles and navigation", async () => {
   const document = fixture(), individual = new DocumentStore(structuredClone(document)), batched = new DocumentStore(structuredClone(document));
   const scenes: Scene[] = [];
   const compareChunk = async (moves: Params<"ui.pointer_moves">["moves"]) => {
@@ -121,8 +122,9 @@ test("freehand Scenes are lazy and chunk-local across ignored buttons, source st
       await store.execute("ui.scroll", { deltaX: 10, deltaY: 15 }, { clientId: "navigation" });
       await store.execute("set_viewport", { gridSize: 20, zoom: 2 }, { clientId: "navigation" });
     }
-    expect(shape(batched)).not.toBe(oldDraft);
-    expect(shape(batched).strokeColor).toBe("#e03131");
+    // Source freehand drafts are not selected, so Paste Styles has no target.
+    expect(shape(batched)).toBe(oldDraft);
+    expect(shape(batched).strokeColor).toBe("#1e1e1e");
     await compareChunk([
       { x: 290, y: 270, button: 2 }, { x: 280, y: 260, pressure: 0, ctrl: true, alt: true, shift: true },
       { x: 275, y: 255 }, { x: 260, y: 240, pressure: .4, shift: true },

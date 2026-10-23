@@ -93,13 +93,14 @@ test("generated tools reject source/command drift and retain a future source mag
   const extra = { icon: createElement("svg", { "data-source": "new-tool" }) };
   expect(() => toolAssetContents({ ...TOOLS, futuretool: extra })).toThrow("Source only: futuretool");
   expect(() => toolAssetContents(TOOLS, tools.filter(tool => tool !== "rectangle"))).toThrow("Source only: rectangle");
-  const outputs = toolAssetContents({ ...TOOLS, magicframe: extra });
+  const outputs = toolAssetContents({ ...TOOLS, magicframe: { ...extra, toggle: true } });
   expect(outputs.get("assets/icons/magicframe.svg")).toBe(renderToStaticMarkup(extra.icon));
   const generated = outputs.get("src/tools_generated.rs")!;
   expect([...generated.split("pub const TOOL_SHORTCUTS")[0]!.matchAll(/^    \("magicframe",/gm)]).toHaveLength(1);
   expect(generated).toContain('("rectangle", "R", "2")');
   expect(generated).toContain('("autoshape", "Shift+X", "")');
   expect(generated).toContain('("image", "", "9")');
+  expect(generated).toContain('pub const TOGGLE_TOOLS: &[&str] = &["hand", "eraser", "magicframe"]');
   for (const theme of ["light", "dark"]) {
     expect(outputs.get(`assets/icons/action-group-${theme}.svg`)).toContain("<svg");
     expect(outputs.get(`assets/icons/action-ungroup-${theme}.svg`)).toContain("<svg");
@@ -110,6 +111,7 @@ test("asset checks preserve output bytes and timestamps, reject stale/missing fi
   const directory = await mkdtemp(join(tmpdir(), "cutboard-assets-check-"));
   const root = new URL("../", import.meta.url).pathname;
   const outputs = toolAssetContents();
+  const childScripts = ["cursor-hint-lifecycle.ts", "freehand-lifecycle.ts", "browser-page.ts", "native-fonts.ts"];
   const run = async (...args: string[]) => {
     const child = Bun.spawn([process.execPath, join(directory, "scripts/generate-assets.ts"), ...args], { cwd: directory, stdout: "pipe", stderr: "pipe" });
     const [status, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
@@ -123,14 +125,14 @@ test("asset checks preserve output bytes and timestamps, reject stale/missing fi
     await writeFile(join(directory, "tsconfig.json"), JSON.stringify(config));
     await writeFile(join(directory, "scripts/generate-assets.ts"), await readFile(new URL("../scripts/generate-assets.ts", import.meta.url)));
     await writeFile(join(directory, "engine/protocol.ts"), `export const tools = ${JSON.stringify(tools)} as const;`);
-    for (const script of ["cursor-hint-lifecycle.ts", "browser-page.ts", "native-fonts.ts"]) {
+    for (const script of childScripts) {
       await writeFile(join(directory, "scripts", script), `import {appendFile} from 'node:fs/promises'; if(JSON.stringify(Bun.argv.slice(2))!=='["--check"]')throw Error('Expected check-only child'); await appendFile(${JSON.stringify(join(directory, "checks.log"))},${JSON.stringify(`${script}\n`)});`);
     }
     await writeToolAssets(directory, outputs, false);
     const stamps = await Promise.all([...outputs.keys()].map(async path => [path, (await lstat(join(directory, path))).mtimeMs] as const));
     const checked = await run("--check");
     expect(checked.status).toBe(0); expect(checked.stderr).toBe("");
-    expect((await readFile(join(directory, "checks.log"), "utf8")).trim().split("\n")).toEqual(["cursor-hint-lifecycle.ts", "browser-page.ts", "native-fonts.ts"]);
+    expect((await readFile(join(directory, "checks.log"), "utf8")).trim().split("\n")).toEqual(childScripts);
     for (const [path, stamp] of stamps) {
       expect(await readFile(join(directory, path), "utf8")).toBe(outputs.get(path)!);
       expect((await lstat(join(directory, path))).mtimeMs).toBe(stamp);
@@ -149,7 +151,7 @@ test("asset checks preserve output bytes and timestamps, reject stale/missing fi
     const drifted = await run();
     expect(drifted.status).not.toBe(0); expect(drifted.stderr).toContain("tool inventory differs");
     // The mismatch must fail before any child generator or asset write runs.
-    expect((await readFile(join(directory, "checks.log"), "utf8")).trim().split("\n")).toEqual(["cursor-hint-lifecycle.ts", "browser-page.ts", "native-fonts.ts"]);
+    expect((await readFile(join(directory, "checks.log"), "utf8")).trim().split("\n")).toEqual(childScripts);
     expect(await Bun.file(join(directory, icon)).exists()).toBe(false);
   } finally { await rm(directory, { recursive: true, force: true }); }
 });

@@ -32,11 +32,17 @@ mod locale;
 mod native_context;
 mod opacity_slider;
 mod panels;
+mod pen_input;
+#[cfg(test)]
+mod pen_tests;
 mod project_panel;
 #[cfg(test)]
 mod project_tests;
 mod properties;
 mod properties_generated;
+#[cfg(test)]
+#[path = "../vendor/gpui/tests/raw_touch.rs"]
+mod raw_touch_tests;
 mod render;
 mod runtime;
 mod text_drafts;
@@ -75,7 +81,7 @@ mod shape_actions_tests;
 #[cfg(test)]
 mod tool_lock_tests;
 mod tools_generated;
-use tools_generated::{TOOL_SHORTCUTS, TOOLS};
+use tools_generated::{TOGGLE_TOOLS, TOOL_SHORTCUTS, TOOLS};
 
 const UI_FONT_ID: u64 = 10;
 
@@ -207,6 +213,11 @@ struct TextEditStart {
     #[serde(default)]
     initial_selection: TextInitialSelection,
 }
+struct PendingTool {
+    name: String,
+    previous: Option<String>,
+    revision: Option<u64>,
+}
 struct Editor {
     client: ipc::Client,
     snapshot: Option<ipc::Snapshot>,
@@ -226,6 +237,9 @@ struct Editor {
     scroll: (f64, f64),
     pan: Option<(Point<Pixels>, (f64, f64))>,
     pinch: Option<PinchGesture>,
+    pen: pen_input::State,
+    pending_tool: Option<PendingTool>,
+    tool_request: u64,
     viewport_request: Cell<u64>,
     pending_viewport: Cell<Option<u64>>,
     viewport_revision: u64,
@@ -342,7 +356,7 @@ impl Editor {
                                 } else {editor.pending_browser_requests.push_back((request_id,host_token,method,params));}
                             },
                             ipc::Event::State(state) => {
-                                if editor.snapshot.as_ref().is_some_and(|snapshot|snapshot.engine_pid!=state.snapshot.engine_pid) {editor.pending_viewport.set(None);editor.viewport_revision=0;editor.invalidate_text_requests();editor.drawing=false;editor.latest_moves=false;editor.viewport.invalidate();}
+                                if editor.snapshot.as_ref().is_some_and(|snapshot|snapshot.engine_pid!=state.snapshot.engine_pid) {editor.pending_viewport.set(None);editor.viewport_revision=0;editor.invalidate_text_requests();editor.drawing=false;editor.latest_moves=false;editor.pen.forget();editor.pending_tool=None;editor.viewport.invalidate();}
                                 if editor.snapshot.as_ref().is_some_and(|current| {
                                     current.engine_pid == state.snapshot.engine_pid
                                         && current.revision > state.snapshot.revision
@@ -429,6 +443,7 @@ impl Editor {
                                 let entering_view_mode=state.snapshot.ui["viewMode"]==true && !editor.interface("viewMode");
                                 editor.font_picker_snapshot(&state.snapshot, state.elements_changed);
                                 editor.opacity_slider_snapshot(&state.snapshot, cx);
+                                if editor.pending_tool.as_ref().and_then(|tool| tool.revision).is_some_and(|revision| state.snapshot.revision >= revision) { editor.pending_tool = None; }
                                 editor.snapshot = Some(state.snapshot);
                                 if entering_view_mode {editor.close_mutating_controls();}
                             }
@@ -442,6 +457,8 @@ impl Editor {
                                 editor.invalidate_text_requests();
                                 editor.drawing = false;
                                 editor.latest_moves = false;
+                                editor.pen.forget();
+                                editor.pending_tool = None;
                                 editor.drop_positions.clear();
                                 editor.assets.connection_error(&error);
                                 editor.laser_frame_pending = false;
@@ -452,6 +469,7 @@ impl Editor {
                                 editor.text_recovery_error("connection", None, cx);
                             }
                             ipc::Event::CommandError {method,context,code,error}=> {
+                                if matches!(method.as_str(), "set_tool" | "select_magicframe_tool" | "ui.key") && context == Some(editor.tool_request) { editor.pending_tool = None; }
                                 let opacity_handled = editor.opacity_slider_error(&method, context, code.as_deref());
                                 let asset_handled = editor.assets.command_error(&method, &error, context);
                                 if matches!(method.as_str(), "project_list" | "project_create" | "page_create") { editor.project_error(context); }
@@ -477,6 +495,11 @@ impl Editor {
                                 value,
                                 context,
                             } => {
+                                if matches!(method.as_str(), "set_tool" | "select_magicframe_tool" | "ui.key") && context == Some(editor.tool_request) {
+                                    if let Some(revision) = value["revision"].as_u64().filter(|revision| editor.snapshot.as_ref().is_none_or(|snapshot| snapshot.revision < *revision)) {
+                                        if let Some(tool) = &mut editor.pending_tool { tool.revision = Some(revision); }
+                                    } else { editor.pending_tool = None; }
+                                }
                                 editor.opacity_slider_result(&method, &value, context, cx);
                                 if value["browserFullscreen"].is_object() { editor.browser_fullscreen_result(&value, context); }
                                 if value["browserPointer"].is_object() {
@@ -709,6 +732,9 @@ impl Editor {
             scroll: (0., 0.),
             pan: None,
             pinch: None,
+            pen: pen_input::State::new(window, cx),
+            pending_tool: None,
+            tool_request: 0,
             viewport_request: Cell::new(0),
             pending_viewport: Cell::new(None),
             viewport_revision: 0,
@@ -805,6 +831,11 @@ impl Editor {
             .as_ref()
             .and_then(|s| s.ui["tool"].as_str())
             .unwrap_or("selection")
+    }
+    fn freehand_input(&self) -> bool {
+        self.pending_tool
+            .as_ref()
+            .map_or_else(|| self.tool() == "freedraw", |tool| tool.name == "freedraw")
     }
     fn ids(&self) -> Vec<String> {
         self.snapshot
@@ -1613,6 +1644,7 @@ impl Editor {
             })
     }
     fn tool_select(&mut self, tool: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.finish_pen_contact();
         self.cancel_opacity_slider();
         self.dismiss_font_picker();
         if self.interface("viewMode") && !matches!(tool, "hand" | "laser") {
@@ -1630,15 +1662,52 @@ impl Editor {
         cx.notify();
         self.latest_moves = false;
         if tool == "image" {
-            self.client.send("set_tool", json!({"tool":"selection"}));
+            self.request_tool("set_tool", json!({"tool":"selection"}), "selection");
             self.open("add_image", cx);
             return;
         }
         match tool {
-            "magicframe" => self.client.send("select_magicframe_tool", json!({})),
-            _ => self.client.send("set_tool", json!({"tool":tool})),
+            "magicframe" => self.request_tool("select_magicframe_tool", json!({}), tool),
+            _ => self.request_tool("set_tool", json!({"tool":tool}), tool),
         }
         self.focus.focus(window, cx);
+    }
+    fn request_tool(&mut self, method: &'static str, params: Value, tool: &str) {
+        let current = self
+            .pending_tool
+            .as_ref()
+            .map_or_else(|| self.tool(), |tool| tool.name.as_str())
+            .to_owned();
+        let previous = self.pending_tool.as_ref().map_or_else(
+            || {
+                self.snapshot
+                    .as_ref()
+                    .and_then(|state| {
+                        state.document["appState"]["activeTool"]["lastActiveTool"]["type"].as_str()
+                    })
+                    .map(str::to_owned)
+            },
+            |tool| tool.previous.clone(),
+        );
+        let escape = method == "ui.key" && params["key"] == "Escape";
+        let returning = TOGGLE_TOOLS.contains(&current.as_str())
+            && (escape || method == "ui.key" && current == tool);
+        let (name, previous) = if returning {
+            (previous.unwrap_or_else(|| "selection".into()), None)
+        } else if TOGGLE_TOOLS.contains(&tool) && current != tool {
+            (tool.to_owned(), Some(current))
+        } else {
+            (tool.to_owned(), previous)
+        };
+        self.invalidate_text_requests();
+        self.tool_request = self.text_request;
+        self.pending_tool = Some(PendingTool {
+            name,
+            previous,
+            revision: None,
+        });
+        self.client
+            .send_with_context(method, params, self.tool_request);
     }
     fn seed_pointer(&self, modifiers: gpui::Modifiers) {
         if self.drawing || self.pan.is_some() {
@@ -1790,6 +1859,9 @@ impl Editor {
         cx.notify();
     }
     fn down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pen.active() {
+            return;
+        }
         if self.eyedropper {
             let (x, y) = self.world(event.position);
             self.client
@@ -1844,6 +1916,9 @@ impl Editor {
         self.client.send_with_context("ui.pointer",json!({"phase":"down","x":x,"y":y,"button":0,"shift":event.modifiers.shift,"alt":event.modifiers.alt,"ctrl":event.modifiers.control,"clickCount":event.click_count}),self.text_request);
     }
     fn movement(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.pen.active() {
+            return;
+        }
         if self.opacity_slider_move(event, cx) {
             cx.stop_propagation();
             return;
@@ -1886,7 +1961,7 @@ impl Editor {
                     && event.modifiers.alt)
             {
                 self.client.send_pointer_move(params);
-            } else if self.drawing && self.tool() == "freedraw" {
+            } else if self.drawing && self.freehand_input() {
                 self.client.send_sampled_pointer_move(params);
             } else {
                 self.client.send("ui.pointer", params);
@@ -1909,6 +1984,9 @@ impl Editor {
         }
     }
     fn up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.pen.active() {
+            return;
+        }
         if self.pan.take().is_some() {
             self.viewport();
             cx.notify();
@@ -2202,7 +2280,7 @@ impl Editor {
             return;
         }
         match k {
-            "space" if self.focus.is_focused(window) => self.space = true,
+            "space" if self.focus.is_focused(window) && !self.pen.active() => self.space = true,
             "escape" => {
                 self.invalidate_text_requests();
                 self.menu = false;
@@ -2212,7 +2290,11 @@ impl Editor {
                 self.export_open = false;
                 self.assets.open = false;
                 self.client.send("set_interface",json!({"searchOpen":false,"statsOpen":false,"hyperlinkOpen":false,"shapeSwitchOpen":false,"shortcutsOpen":false,"commandPaletteOpen":false}));
-                self.client.send("ui.key", json!({"key":"Escape"}));
+                if self.drawing {
+                    self.client.send("ui.key", json!({"key":"Escape"}));
+                } else {
+                    self.request_tool("ui.key", json!({"key":"Escape"}), "selection");
+                }
                 cx.notify();
             }
             "delete" | "backspace" => self.client.send(
@@ -2241,8 +2323,16 @@ impl Editor {
                             "phase":"move", "x":f64::from(position.x), "y":f64::from(position.y)
                         }));
                     }
-                    self.client
-                        .send("ui.key", json!({"key":k,"shift":m.shift,"alt":m.alt}));
+                    let params = json!({"key":k,"shift":m.shift,"alt":m.alt});
+                    let shortcut = TOOL_SHORTCUTS.iter().find(|(_, letter, number)| {
+                        let shifted = letter.strip_prefix("Shift+");
+                        m.shift == shifted.is_some() && (k.eq_ignore_ascii_case(shifted.unwrap_or(letter)) || k == *number)
+                    });
+                    if let Some((tool, _, _)) = shortcut && !m.alt && !self.drawing && !self.interface("viewMode") {
+                        self.request_tool("ui.key", params, tool);
+                    } else {
+                        self.client.send("ui.key", params);
+                    }
                 }
             }
         }
@@ -2343,6 +2433,7 @@ impl Editor {
         cx.notify();
     }
     fn close_mutating_controls(&mut self) {
+        self.finish_pen_contact();
         self.cancel_opacity_slider();
         self.dismiss_font_picker();
         self.properties_arrowhead = None;
@@ -2456,6 +2547,7 @@ impl Editor {
         .detach();
     }
     fn prepare_file_action(&mut self, cx: &App) {
+        self.finish_pen_contact();
         self.cancel_opacity_slider();
         let pending = self.pending_text || self.pending_text_edit.is_some();
         self.commit_text(cx);
@@ -2645,6 +2737,7 @@ impl Render for Editor {
         self.sync_browser_file_chooser(window, cx);
         self.sync_browser_option_menu(window, cx);
         self.sync_browser_color_chooser(window, cx);
+        self.sync_pen_contact();
         self.sync_browser_fullscreen(window);
         if self.browser_fullscreen.is_some() {
             return self.fullscreen_browser_view(window, cx);
@@ -2823,8 +2916,13 @@ impl Render for Editor {
                         client.send("set_viewport", params);
                     }
                 });
+                window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal)
             },
-            move |bounds, _, window, cx| {
+            move |bounds, hitbox, window, cx| {
+                let pen_target = weak.clone();
+                window.on_raw_touch(&hitbox, move |event, window, cx| {
+                    pen_target.update(cx, |editor, cx| editor.raw_pen(event, window, cx)).unwrap_or(false)
+                });
                 let pointer_target = weak.clone();
                 window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
                     if phase != gpui::DispatchPhase::Capture || !bounds.contains(&event.position) {

@@ -9,6 +9,8 @@ import { EngineError, assertElementMetadata, canonicalFilePath, editableDocument
 import { NativeLaser } from "./laser";
 import { NativeEraser, eraseElements } from "./eraser";
 import { NativeDrawShape } from "./draw-shape";
+import { NativeFreehand } from "./freehand";
+import type { FreehandEvent } from "./freehand";
 import { NativeCursorHints } from "./cursor-hints";
 import { NativeTextTool, resolveTextHover, textAutoResizeRequest } from "./text-tool";
 import { layoutFrameLabel } from "./frame-labels";
@@ -89,7 +91,7 @@ type SavedState = { document: SceneDocument; ui: EditorUi; contentHash: string }
 type ToolActivation = { toggle: boolean; arrowType?: AppState["currentItemArrowType"]; bucketColorCycle?: true };
 type DraggedSelectionState = Pick<PointerDownState, "originalElements" | "hit" | "drag" | "withCmdOrCtrl">;
 type SelectionBox = { element: NonNullable<AppState["selectionElement"]>; pointer: Pick<PointerDownState, "boxSelection" | "withCmdOrCtrl"> & { hit: Pick<PointerDownState["hit"], "element"> } };
-type Gesture = { before: SavedState; x: number; y: number; ids: string[]; kind: "move" | "create" | "draw-shape" | "marquee" | "erase" | "resize" | "rotate" | "vertex" | "midpoint" | "label" | "lasso" | "bucket" | "crop" | "text"; owner?: string; draftId?: string; corner?: number; pointIndex?: number; moved?: boolean; handle?: Parameters<typeof transformElements>[1]; resizeOffset?: readonly [number, number]; pointerOrigin?: { x: number; y: number }; points?: [number, number][]; cycleTargetId?: string; selectionPointer?: DraggedSelectionState; selectionBox?: SelectionBox; labelPointer?: Pick<PointerDownState, "origin"> & { hit: Pick<PointerDownState["hit"], "arrowLabel">; drag: Pick<PointerDownState["drag"], "hasOccurred"> } };
+type Gesture = { before: SavedState; x: number; y: number; ids: string[]; kind: "move" | "create" | "freehand" | "draw-shape" | "marquee" | "erase" | "resize" | "rotate" | "vertex" | "midpoint" | "label" | "lasso" | "bucket" | "crop" | "text"; owner?: string; pointerId?: number; pointerType?: "mouse" | "pen"; draftId?: string; corner?: number; pointIndex?: number; moved?: boolean; handle?: Parameters<typeof transformElements>[1]; resizeOffset?: readonly [number, number]; pointerOrigin?: { x: number; y: number }; points?: [number, number][]; cycleTargetId?: string; selectionPointer?: DraggedSelectionState; selectionBox?: SelectionBox; labelPointer?: Pick<PointerDownState, "origin"> & { hit: Pick<PointerDownState["hit"], "arrowLabel">; drag: Pick<PointerDownState["drag"], "hasOccurred"> } };
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 const clone = <T>(value: T): T => structuredClone(value);
 const contentMethods = new Set(["create_elements", "update_elements", "delete_elements", "cut", "paste", "chart_insert", "bucket_fill", "crop_image", "uncrop_image", "connect", "add_text", "add_points", "delete_points", "duplicate", "group", "ungroup", "align", "distribute", "reorder", "lock", "unlock", "set_style", "library_insert", "batch"]);
@@ -112,6 +114,8 @@ export class DocumentStore {
   private readonly history: DocumentHistory;
   private readonly semanticHash = new SemanticDocumentHash();
   private gesture: Gesture | null = null;
+  private freehand: NativeFreehand | null = null;
+  private readonly lastContactIds = new Map<string, number>();
   private textToolGesture: NativeTextTool | null = null;
   private lastPointer: { x: number; y: number } | null = null;
   private embedPress: (Params<"ui.pointer"> & { owner: string; timeStamp: number }) | null = null;
@@ -466,6 +470,7 @@ export class DocumentStore {
     if (this.disposed) return;
     this.disposed = true; this.cursorHintListener = null;
     this.cursorHints?.dispose(); this.ui.cursorHint = null;
+    this.freehand?.dispose();
     this.clearOpacityPreview();
   }
   private scene() { return new Scene(this.document.elements, { skipValidation: true }); }
@@ -1265,7 +1270,8 @@ export class DocumentStore {
       const { moves, expectedRevision } = parseParams("ui.pointer_moves", input);
       if (expectedRevision !== undefined && expectedRevision !== this.revision) throw new EngineError("REVISION_CONFLICT", `Expected revision ${expectedRevision}, current revision is ${this.revision}`);
       const gesture = this.gesture;
-      if (gesture?.kind !== "create" || gesture.owner !== (context?.clientId ?? "local")
+      if (gesture?.kind !== "freehand" && moves.every(move => move.pointerId !== undefined)) return { handled: false, ignored: true, pointerPhase: "move", revision: this.revision };
+      if (gesture?.kind !== "freehand" || gesture.owner !== (context?.clientId ?? "local")
         || !gesture.draftId || this.require(gesture.draftId).type !== "freedraw") {
         throw new EngineError("BUSY", "Pointer samples require this connection's active free draw stroke.");
       }
@@ -1403,6 +1409,32 @@ export class DocumentStore {
     const key = method === "ui.key" ? parseParams("ui.key", input) : null;
     const lockShortcut = key?.key === "q" && key.phase !== "up" && !key.ctrl && !key.alt && !key.shift;
     if (params.expectedRevision !== undefined && params.expectedRevision !== this.revision) throw new EngineError("REVISION_CONFLICT", `Expected revision ${params.expectedRevision}, current revision is ${this.revision}`);
+    let sourcePointer: FreehandEvent | undefined;
+    if (method === "ui.pointer") {
+      const pointer = parseParams("ui.pointer", input), pointerType = pointer.pointerType ?? "mouse";
+      if (pointerType === "touch") throw new EngineError("UNSUPPORTED_POINTER", "Touch contacts are reserved for the next input increment.");
+      const gesture = this.gesture;
+      if (gesture && gesture.owner !== owner && (gesture.kind === "freehand" || gesture.pointerId !== undefined || pointer.phase !== "down")) throw new EngineError("BUSY", "This gesture belongs to another connected client.");
+      const ignored = { handled: false, ignored: true, pointerPhase: pointer.phase, revision: this.revision };
+      if (pointer.phase === "down") {
+        if (pointer.pointerId !== undefined && pointer.pointerId <= (this.lastContactIds.get(owner) ?? -1)) return ignored;
+        if (gesture?.pointerId !== undefined && pointer.pointerId === undefined) return ignored;
+        if (pointer.pointerId !== undefined) this.lastContactIds.set(owner, pointer.pointerId);
+      } else if (gesture
+        ? pointer.pointerId !== gesture.pointerId || pointerType !== (gesture.pointerType ?? "mouse")
+        : pointer.pointerId !== undefined || pointer.phase === "cancel") return ignored;
+      const state = this.appState();
+      const viewport = pointer.coordinateSpace === "viewport" ? pointer : sceneCoordsToViewportCoords({ sceneX: pointer.x, sceneY: pointer.y }, state);
+      sourcePointer = { type: `pointer${pointer.phase}`, clientX: viewport.x, clientY: viewport.y, pointerId: pointer.pointerId, pointerType,
+        pressure: pointer.pressure ?? 0.5, button: pointer.button ?? 0, timeStamp: pointer.timeStamp ?? 0,
+        altKey: !!pointer.alt, shiftKey: !!pointer.shift, ctrlKey: !!pointer.ctrl, metaKey: !!pointer.ctrl };
+      const scenePoint = pointer.coordinateSpace === "viewport" ? viewportCoordsToSceneCoords(sourcePointer, state) : pointer;
+      if (![viewport.x, viewport.y, scenePoint.x, scenePoint.y].every(Number.isFinite)) {
+        if (this.cancelGesture()) { this.revision++; this.refreshDirty(); }
+        throw new EngineError("INVALID_PARAMS", "Pointer coordinate conversion exceeded the finite numeric range; the gesture was canceled.");
+      }
+      if (pointer.coordinateSpace === "viewport") input = { ...pointer, x: scenePoint.x, y: scenePoint.y, coordinateSpace: "scene" };
+    }
     if (method === "run_action" && "expectedSelection" in params && params.expectedSelection) {
       const expected = [...new Set(params.expectedSelection)].sort(), selected = [...new Set(this.ui.selectedIds)].sort();
       if (expected.length !== selected.length || expected.some((id, index) => id !== selected[index])) throw new EngineError("SELECTION_CONFLICT", "The selection changed while this action was being edited. Reopen the action for the intended elements.");
@@ -1434,7 +1466,7 @@ export class DocumentStore {
         || key?.ctrl && key.alt && ["c", "v"].includes(key.key.toLowerCase()))) throw new EngineError("BUSY", "This gesture belongs to another connected client.");
       if (pointer?.phase === "down" && !this.ui.multiElementId || competing && method === "ui.key" && !lockShortcut) {
         if (pointer?.phase === "down" && this.gesture.kind === "erase") this.commitErasure();
-        if (this.ui.multiElementId) await this.execute("finalize", {}, context); else this.finishGesture();
+        if (this.ui.multiElementId) await this.execute("finalize", {}, context); else this.finishGesture(false, sourcePointer);
         this.revision++; this.refreshDirty();
       }
     }
@@ -1803,8 +1835,8 @@ export class DocumentStore {
           this.finishGesture(); this.document.appState = { ...this.document.appState, croppingElementId: null };
           this.revision++; this.refreshDirty(); return { handled: true, croppingElementId: null, revision: this.revision };
         }
-        // Source deselect and tool-switch gates ignore Escape while this preview is newElement.
-        if (p.key.toLowerCase() === "escape" && this.drawShape?.preview) return { handled: false, revision: this.revision };
+        // Source deselect and tool-switch gates ignore Escape while drawing a newElement.
+        if (p.key.toLowerCase() === "escape" && (this.drawShape?.preview || this.freehand)) return { handled: false, revision: this.revision };
         if (!this.textSession && p.key.toLowerCase() === "enter") {
           const scene = this.scene(), state = this.appState(), selected = scene.getSelectedElements(state);
           const element = selected.length === 1 ? selected[0] : null;
@@ -2028,8 +2060,10 @@ export class DocumentStore {
           if (!file) throw new EngineError("NOT_FOUND", "The image source is missing.");
           const decoded = await loadImage(file.dataURL); this.imageSizes.set(image.fileId, { width: decoded.width, height: decoded.height });
         }
-        result = await this.pointer(pointer!, before, owner, freehandScene);
-        if (pointer!.phase === "down" && this.gesture) this.gesture.owner = owner;
+        result = await this.pointer(pointer!, before, owner, freehandScene, sourcePointer);
+        if (pointer!.phase === "down" && this.gesture) {
+          this.gesture.owner = owner; this.gesture.pointerId = pointer!.pointerId; this.gesture.pointerType = sourcePointer!.pointerType;
+        }
         if (result && typeof result === "object" && "finalizeLinear" in result) return this.execute("run_action", { name: "finalize" }, context);
         if (pointer!.phase === "down") {
           const gesture = this.gesture, element = gesture?.draftId ? this.document.elements.find(el => el.id === gesture.draftId) : null;
@@ -2077,7 +2111,7 @@ export class DocumentStore {
       return { ...(result && typeof result === "object" ? result : { value: result }), revision: this.revision };
     } catch (error) {
       this.clipboard = beforeClipboard; this.textClipboard = beforeTextClipboard;
-      if (activeGesture && (this.gesture === activeGesture || activeGesture.kind === "label" || activeGesture.selectionPointer?.hit.hasBeenDuplicated)) {
+      if (activeGesture && (this.gesture === activeGesture || activeGesture.kind === "label" || activeGesture.kind === "freehand" || activeGesture.selectionPointer?.hit.hasBeenDuplicated)) {
         if (this.gesture === activeGesture) this.cancelGesture(); else this.restoreHistory(activeGesture.before);
         this.revision++; this.refreshDirty();
         throw new EngineError(error instanceof EngineError ? error.code : "GESTURE_FAILED", `The gesture was canceled: ${error instanceof Error ? error.message : String(error)}`);
@@ -2374,8 +2408,30 @@ export class DocumentStore {
     delete this.ui.marquee; delete this.ui.lassoPath; delete this.ui.snapLines;
     if (hadInteraction) this.checkpointNeeded = true;
   }
-  private finishGesture(editDuplicatedText = false) {
+  private finishGesture(editDuplicatedText = false, freehandEvent?: FreehandEvent) {
     if (!this.gesture) return;
+    if (this.gesture.kind === "freehand" && this.freehand) {
+      const before = this.gesture.before, freehand = this.freehand, checkpointNeeded = this.checkpointNeeded;
+      try {
+        this.history.transaction(() => {
+          freehand.sync(this.scene(), this.appState());
+          if (freehandEvent?.type === "pointerup") freehand.release(freehandEvent);
+          else if (freehandEvent?.type === "pointercancel") freehand.cancelPointer(freehandEvent);
+          else freehand.maybeCleanupAfterMissingPointerUp(freehandEvent ?? null);
+          this.install(freehand.scene);
+          this.document.appState = { ...this.document.appState, ...freehand.state };
+          this.setSelection(freehand.state);
+          this.ui.tool = freehand.state.activeTool.type;
+          assertElementMetadata(this.document.elements);
+          if (before.contentHash !== this.documentHash()) {
+            this.document = this.history.capture(this.document, { appState: freehand.state, action: freehand.result?.captureUpdate }).document;
+            this.checkpointNeeded = true;
+          }
+        });
+      } catch (error) { this.checkpointNeeded = checkpointNeeded; this.restoreHistory(before); this.refreshDirty(); throw error; }
+      finally { freehand.dispose(); this.freehand = null; this.gesture = null; }
+      return;
+    }
     if (this.gesture.kind === "text") { this.cancelGesture(); return; }
     // A tool switch or competing semantic command abandons the staged preview.
     // Genuine release and missing-release cleanup commit explicitly first.
@@ -2440,6 +2496,7 @@ export class DocumentStore {
   private cancelGesture() {
     if (!this.gesture) return false;
     const before = this.gesture.before;
+    this.freehand?.dispose(); this.freehand = null;
     this.textToolGesture?.cancel(); this.textToolGesture = null;
     this.clearEraser();
     if (this.drawShape) { this.drawShape.cancel(); this.drawShape = null; this.changedDrawShape(); }
@@ -2707,13 +2764,13 @@ export class DocumentStore {
     if (p.phase === "up") this.setLinearEditor({ ...nextEditor, lastCommittedPoint: current.points.at(-1)! });
     return {};
   }
-  private async pointer(p: Params<"ui.pointer">, beforeState?: SavedState, owner = "local", freehandScene?: () => Scene) {
+  private async pointer(p: Params<"ui.pointer">, beforeState?: SavedState, owner = "local", freehandScene?: () => Scene, sourcePointer?: FreehandEvent) {
     this.lastPointer = { x: p.x, y: p.y };
     const state = this.appState();
     if (p.phase === "move") {
       const point = sceneCoordsToViewportCoords({ sceneX: p.x, sceneY: p.y }, state);
       this.moveCursorHint(point);
-      this.hoverPointer = { clientX: point.x, clientY: point.y, pointerType: "mouse" };
+      this.hoverPointer = { clientX: point.x, clientY: point.y, pointerType: sourcePointer?.pointerType ?? "mouse" };
     }
     this.modifiers.sync({ altKey: !!p.alt, shiftKey: !!p.shift, ctrlKey: !!p.ctrl, metaKey: !!p.ctrl });
     const bindingEnabled = state.bindingPreference === "enabled";
@@ -2734,6 +2791,19 @@ export class DocumentStore {
     }
     if (this.document.appState.viewModeEnabled) return {};
     if (p.button && p.button !== 0) return {};
+    if (this.gesture?.kind === "freehand" && this.freehand && sourcePointer) {
+      if (p.phase === "move") {
+        this.freehand.sync(freehandScene?.() ?? this.scene(), this.appState());
+        this.freehand.move(sourcePointer);
+        this.document.appState = { ...this.document.appState, ...this.freehand.state };
+      } else this.finishGesture(false, sourcePointer);
+      return {};
+    }
+    if (p.phase === "cancel") {
+      if (this.gesture?.kind === "bucket" || this.gesture?.kind === "text") this.cancelGesture();
+      else this.finishGesture(false, sourcePointer);
+      return {};
+    }
     if (this.ui.tool === "eraser") {
       if (p.phase === "down") {
         this.commitText();
@@ -2787,6 +2857,16 @@ export class DocumentStore {
       this.commitText(); SnapCache.destroy(); this.snappingReady = false;
       if (submittingText) return {};
       const before = beforeState ?? this.capture();
+      if (this.ui.tool === "freedraw" && sourcePointer) {
+        const freehand = new NativeFreehand(this.scene(), this.appState(), this.editorInterface());
+        const element = freehand.start(sourcePointer);
+        this.freehand = freehand;
+        this.install(freehand.scene);
+        this.document.appState = { ...this.document.appState, ...freehand.state };
+        this.setSelection(freehand.state);
+        this.gesture = { before, x: p.x, y: p.y, ids: [element.id], draftId: element.id, kind: "freehand", owner };
+        return {};
+      }
       const doubleClick = p.clickCount === 2 && !p.alt && (this.ui.tool === this.appState().preferredSelectionTool.type || this.ui.tool === "autoshape");
       if (doubleClick) {
         const state = this.appState();
@@ -2923,7 +3003,7 @@ export class DocumentStore {
       if (["hand", "laser"].includes(this.ui.tool)) return {};
       if (this.ui.tool === "image") throw new EngineError("NEEDS_FILE", "Use add_image with an image path or paste_image with image bytes.");
       const type = this.ui.tool;
-      const ids = this.create([{ type, x, y, width: 1, height: 1, ...(type === "arrow" ? { endArrowhead: this.ui.style.endArrowhead ?? "arrow" } : {}), ...(type === "frame" ? { children: [] } : {}), ...(["arrow", "line", "freedraw"].includes(type) ? { points: type === "freedraw" ? [[0, 0], [1, 1]] : [[0, 0], [0, 0]], pressures: [p.pressure ?? 0.5, p.pressure ?? 0.5], simulatePressure: p.pressure === undefined } : {}) }]);
+      const ids = this.create([{ type, x, y, width: 1, height: 1, ...(type === "arrow" ? { endArrowhead: this.ui.style.endArrowhead ?? "arrow" } : {}), ...(type === "frame" ? { children: [] } : {}), ...(["arrow", "line"].includes(type) ? { points: [[0, 0], [0, 0]] } : {}) }]);
       this.gesture = { before, x, y, ids, draftId: ids[0], kind: "create", points: [[0, 0]], pointerOrigin: { x: p.x, y: p.y } };
       const element = this.require(ids[0]!);
       if (!isLinearElement(element) && element.type !== "freedraw") {
@@ -2963,12 +3043,7 @@ export class DocumentStore {
     if (gesture.kind === "move" && p.phase === "move") this.dragSelection(gesture, p);
     if (gesture.kind === "create" && gesture.draftId) {
       const el = this.require(gesture.draftId);
-      if (el.type === "freedraw") {
-        gesture.points!.push([dx, dy]);
-        const scene = freehandScene?.();
-        this.patch(el.id, { points: gesture.points, pressures: [...el.pressures, p.pressure ?? 0.5].slice(-gesture.points!.length), simulatePressure: p.pressure === undefined, width: Math.max(1, Math.abs(dx)), height: Math.max(1, Math.abs(dy)) }, false, scene);
-        if (scene) this.install(scene);
-      } else if (el.type === "arrow" || el.type === "line") {
+      if (el.type === "arrow" || el.type === "line") {
         this.moveLinearPointer(p, x, y);
       } else {
         const { app, event } = this.snapping(p, [el]);

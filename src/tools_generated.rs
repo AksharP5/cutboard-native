@@ -41,3 +41,4 @@ pub const TOOL_SHORTCUTS: &[(&str, &str, &str)] = &[
     ("lasso", "", ""),
     ("magicframe", "", ""),
 ];
+pub const TOGGLE_TOOLS: &[&str] = &["hand", "eraser"];

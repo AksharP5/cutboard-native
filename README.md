@@ -50,6 +50,8 @@ Press Q or choose **Lock tool** to keep drawing with the current tool. Unlock re
 
 Press H or E again to return from Hand or Eraser to your previous tool. Repeated A or 5 cycles arrow styles; repeated B cycles bucket-fill colors. These default changes leave existing elements and drawing undo unchanged.
 
+Free draw accepts Wayland pen pressure and keeps a stroke captured when it crosses controls. One completed stroke is one Undo step. First-pen detection and constant/variable width follow the pinned Excalidraw behavior. Touchscreen gestures, tablet erasers/buttons and physical tablet acceptance remain open.
+
 Arrow keys move a selection by one pixel, or five with Shift. With the grid enabled, arrows move by the grid size and Shift moves by one pixel. Connected arrows and labels move together; releasing the key repairs source attachment points without adding another Undo step.
 
 Hover toolbar and inspector icons for their names and shortcuts, including numeric tool alternatives. Group and Ungroup appear in the inspector's Actions row when the current selection supports them.
@@ -105,7 +107,9 @@ Use `cutboard-native --file diagram.excalidraw rpc` for gestures or text edits t
 
 Each stdout line is `{"id":...,"result":...}` or `{"id":...,"error":{"code":...,"message":...}}`. Read the returned `sessionId`, then send `update_text` and `finish_text_edit` through that same process. Pointer down/move/up also share ownership there. One-shot invocations close their connection after each command, which finalizes owned text and gestures.
 
-`canvas_input` exposes drawing gestures through both CLI and MCP. Pass `{"event":{"type":"pointer","phase":"down","x":400,"y":300}}`, followed by pointer `move` and `up` events on the same connection. Pointer coordinates are scene coordinates. Keyboard events use `{"event":{"type":"key","key":"a"}}`; scroll events use `{"event":{"type":"scroll","deltaY":100}}`. These call the same editor handlers as the native canvas. Keep gestures on one RPC or MCP connection, and await dependent replies. Keyboard Undo respects pending drawing gestures; the semantic `undo` command resolves the gesture before applying history.
+`canvas_input` exposes drawing gestures through both CLI and MCP. Pass `{"event":{"type":"pointer","phase":"down","x":400,"y":300}}`, followed by pointer `move` and `up` events on the same connection. Coordinates default to scene space; `coordinateSpace:"viewport"` uses canvas-local logical pixels and the engine's current zoom/pan. Keyboard events use `{"event":{"type":"key","key":"a"}}`; scroll events use `{"event":{"type":"scroll","deltaY":100}}`. These call the same editor handlers as the native canvas. Keep gestures on one RPC or MCP connection, and await dependent replies. Keyboard Undo respects pending drawing gestures; the semantic `undo` command resolves the gesture before applying history.
+
+Pen events add `pointerType:"pen"`, optional `pressure` from 0 to 1, and a fresh nonnegative safe-integer `pointerId` for each contact. Keep that ID on every move, release and cancellation; IDs increase within a connection. Stale contact events have no effect. `phase:"cancel"` finalizes freehand at the supplied terminal sample, following source device cancellation; `cancel_gesture` explicitly rolls the stroke back. Disconnect cleanup finalizes at the original down sample. `pointerType:"touch"` is reserved and currently rejected.
 
 During an owned free draw stroke, `{"event":{"type":"pointer_moves","moves":[{"x":410,"y":310,"pressure":0.5},{"x":420,"y":305,"pressure":0.7}]}}` processes up to 64 ordered moves with one presentation update. Each move accepts the usual coordinates, pressure, timestamp and modifiers. Send the ordinary pointer `up` afterward. The native app batches pending moves automatically, preserving every sample and command boundary.
 
