@@ -6,7 +6,7 @@ import { bootstrapCanvas, snapScrollToDevicePixels } from "@excalidraw/excalidra
 import { exportScene, getExportConfigFromAppState } from "@excalidraw/excalidraw/scene/export";
 import type { RenderableElementsMap, StaticCanvasRenderConfig } from "@excalidraw/excalidraw/scene/types";
 import type { AppState, BinaryFiles } from "@excalidraw/excalidraw/types";
-import type { NonDeletedSceneElementsMap, ExcalidrawElement, NonDeletedExcalidrawElement, ExcalidrawTextElement, FileId } from "@excalidraw/element/types";
+import type { NonDeletedSceneElementsMap, ExcalidrawElement, ExcalidrawTextElement, FileId } from "@excalidraw/element/types";
 import type { SvgCanvas } from "@napi-rs/canvas";
 import { isRightAngleRads } from "@excalidraw/math";
 import { drawFrameLabel, layoutFrameLabel } from "./frame-labels";
@@ -103,12 +103,6 @@ export async function renderLayers(
     imageCache.delete(id);
   }
   if (erroredFiles.size) throw new Error(`Cannot decode image files: ${[...erroredFiles.keys()].join(", ")}`);
-  const groupMembers = new Map<string, NonDeletedExcalidrawElement[]>();
-  for (const element of live) for (const group of element.groupIds) {
-    const members = groupMembers.get(group) ?? [];
-    members.push(element);
-    groupMembers.set(group, members);
-  }
   const result: RenderLayer[] = [];
   const active = new Set<string>();
   // The upstream renderer paints embeds after the ordinary scene.
@@ -125,13 +119,18 @@ export async function renderLayers(
       ?? ((element.type === "embeddable" || element.type === "iframe") && resolveEmbed(element, theme).status === "ready");
     const frame = element.frameId ? map.get(element.frameId) : undefined;
     const fileVersion = element.type === "image" && element.fileId ? imageSignatures.get(element.fileId) : undefined;
-    const groupContext = element.frameId ? element.groupIds.map((group) => groupMembers.get(group)) : undefined;
     const targetFrame = state.frameRendering.enabled && state.frameRendering.clip ? getTargetFrame(element, map, state) : null;
+    // Group geometry affects the source clip decision, not the element's paint.
+    // Key that decision below instead of serializing every sibling per layer.
     const clippedFrame = targetFrame && shouldApplyFrameClip(element, targetFrame, state, map) ? targetFrame : null;
+    const bodyState = resolveElementRenderState(element, map, erasureConfig, orderedSceneMap);
+    const labelState = text ? resolveElementRenderState(text, map, erasureConfig, orderedSceneMap) : null;
     const shapeContainer = element.type === "rectangle" || element.type === "diamond" || element.type === "ellipse";
     const editingArrowBody = options.cache === "editing-container" && text?.opacity === 0;
     const splitArrow = element.type === "arrow" && element.strokeWidth <= 4 && isRightAngleRads(element.angle)
       && (!options.cache || editingArrowBody);
+    // Mirror the pinned source padding policy; start-only arrowheads use 20.
+    const containerPadding = element.type === "arrow" && element.endArrowhead ? 40 : 20;
     if (text && !clippedFrame && (!options.cache && shapeContainer || splitArrow)) {
       const renderableMap = toBrandedType<RenderableElementsMap>(map);
       const renderConfig: StaticCanvasRenderConfig = {
@@ -139,17 +138,13 @@ export async function renderLayers(
         imageCache, renderGrid: false, isExporting: true, renderLinks: false,
         embedsValidationStatus: new Map(), ...erasureConfig, theme,
       };
-      const bodyState = resolveElementRenderState(element, map, renderConfig, orderedSceneMap);
-      const labelState = resolveElementRenderState(text, map, renderConfig, orderedSceneMap);
       const labelFrame = text.frameId ? map.get(text.frameId) : undefined;
       const snaps = !state.shouldCacheIgnoreZoom;
-      // Mirror the pinned source padding policy; start-only arrowheads use 20.
-      const containerPadding = element.type === "arrow" && element.endArrowhead ? 40 : 20;
       const version = Bun.hash(JSON.stringify([splitArrow ? "bound-arrow-fixed-hole" : "bound-shape", element, text, frame, labelFrame, theme,
-        state.frameRendering, state.viewBackgroundColor, groupContext, bodyState, labelState, selectionDimming, snaps])).toString(16);
+        state.frameRendering, state.viewBackgroundColor, bodyState, labelState, selectionDimming, snaps])).toString(16);
       // The source paints a bound label immediately after its body, using the
       // complete binding graph. Independent vectors retain their own bitmap anchors.
-      const passes = splitArrow && editingArrowBody ? [[element, bodyState]] as const : [[element, bodyState], [text, labelState]] as const;
+      const passes = splitArrow && editingArrowBody ? [[element, bodyState]] as const : [[element, bodyState], [text, labelState!]] as const;
       const rendered: RenderLayer[] = [];
       let unsupportedClip = false;
       for (const [pass, renderState] of passes) {
@@ -169,7 +164,7 @@ export async function renderLayers(
             pixelSnap.sharedAnchor = { origin: [anchorX + offset.x, anchorY + offset.y], padding: containerPadding };
           }
         }
-        const bounds = getCommonBounds([pass], map), padding = Math.max(16, pass.strokeWidth * 8);
+        const bounds = getCommonBounds([pass], map), padding = Math.max(16, pass.strokeWidth * 8, pass.type === "arrow" ? containerPadding : 0);
         const x = Math.floor(bounds[0] + renderState.offset.x - padding), y = Math.floor(bounds[1] + renderState.offset.y - padding);
         const width = Math.max(1, Math.ceil(bounds[2] + renderState.offset.x + padding) - x);
         const height = Math.max(1, Math.ceil(bounds[3] + renderState.offset.y + padding) - y);
@@ -209,9 +204,8 @@ export async function renderLayers(
     const editingShapeBody = options.cache === "editing-container" && shapeContainer && text?.opacity === 0 && !clippedFrame;
     const snaps = (!options.cache || editingShapeBody) && (!text || editingShapeBody) && !clippedFrame && !(isTextElement(element) && element.containerId !== null)
       && !state.shouldCacheIgnoreZoom && pixelSnapTypes.has(element.type) && isRightAngleRads(element.angle);
-    const erasing = elementsPendingErasure.has(element.id) || !!frame && elementsPendingErasure.has(frame.id) || !!text && elementsPendingErasure.has(text.id);
     const version = Bun.hash(JSON.stringify([element, text, frame, theme, state.frameRendering,
-      state.viewBackgroundColor, fileVersion, groupContext, erasing, renderZoom, clippedFrame, snaps, liveEmbed, selectionDimming])).toString(16);
+      state.viewBackgroundColor, fileVersion, bodyState, labelState, renderZoom, clippedFrame, snaps, liveEmbed, selectionDimming])).toString(16);
     const key = `${element.id}:${version}`;
     active.add(key);
     const cached = cache.get(key);
@@ -221,14 +215,15 @@ export async function renderLayers(
       const [x1, y1, x2, y2] = getElementAbsoluteCoords(element, map);
       // Source cached freehand origins diverge when either local point minimum is positive.
       if (element.type !== "freedraw" || x1 <= element.x && y1 <= element.y) {
-        const { offset } = resolveElementRenderState(element, map, erasureConfig);
+        const { offset } = bodyState;
         const padding = isTextElement(element) ? element.fontSize / 2 : element.type === "freedraw" ? element.strokeWidth * 12 : 20;
         pixelSnap = { origin: [x1 + offset.x, y1 + offset.y], center: [(x1 + x2) / 2 + offset.x, (y1 + y2) / 2 + offset.y], angle: element.angle, padding };
       }
     }
     const visible = [element];
     const bounds = getCommonBounds(text ? [...visible, text] : visible, map);
-    const padding = Math.max(16, element.strokeWidth * 8, isFrameLikeElement(element) ? FRAME_STYLE.strokeWidth / renderZoom : 0);
+    const padding = Math.max(16, element.strokeWidth * 8, element.type === "arrow" ? containerPadding : 0,
+      isFrameLikeElement(element) ? FRAME_STYLE.strokeWidth / renderZoom : 0);
     const x = Math.floor(bounds[0] - padding);
     const y = Math.floor(bounds[1] - padding);
     const width = Math.max(1, Math.ceil(bounds[2] + padding) - x);

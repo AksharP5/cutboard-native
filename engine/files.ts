@@ -32,6 +32,8 @@ const envelopeSchema = z.object({
   appState: z.record(z.string(), z.unknown()).default({}),
   files: z.record(z.string(), fileSchema).default({}),
 }).passthrough();
+const documentFields = new Set(Object.keys(envelopeSchema.shape));
+const appStateFields = new Set([...Object.keys(restoreAppState({}, null)), "width", "height", "offsetLeft", "offsetTop"]);
 
 export type SceneDocument = {
   type: "excalidraw";
@@ -83,12 +85,12 @@ export function serializeDocument(
   elements: readonly ExcalidrawElement[], appState: Partial<AppState>, files: BinaryFiles,
   extras: Record<string, unknown> = {},
 ): string {
-  const canonical: unknown = JSON.parse(serializeAsJSON(elements, appState, files, "local"));
-  const output = z.record(z.string(), z.unknown()).parse(canonical);
+  const canonical = serializeAsJSON(elements, appState, files, "local");
   // Keep extension data at the document and app-state boundaries. Canonical
   // fields win, so an imported extension cannot replace the current scene.
-  const knownState = new Set([...Object.keys(restoreAppState({}, null)), "width", "height", "offsetLeft", "offsetTop"]);
-  const extensions = Object.fromEntries(Object.entries(appState).filter(([key]) => !knownState.has(key)));
+  const extensions = Object.fromEntries(Object.entries(appState).filter(([key]) => !appStateFields.has(key)));
+  if (!Object.keys(extensions).length && Object.keys(extras).every(key => documentFields.has(key))) return canonical;
+  const output = z.record(z.string(), z.unknown()).parse(JSON.parse(canonical));
   return JSON.stringify({ ...extras, ...output, appState: { ...extensions, ...z.record(z.string(), z.unknown()).parse(output.appState) } }, null, 2);
 }
 
@@ -117,7 +119,7 @@ export type ExportOptions = {
 export async function exportDocument(options: ExportOptions) {
   const { elements, appState, files, format } = options;
   const settings = { ...getDefaultAppState(), ...appState };
-  const scene = serializeDocument(elements, appState, files, options.extras);
+  const scene = format === "excalidraw" || settings.exportEmbedScene ? serializeDocument(elements, appState, files, options.extras) : "";
   let data = scene;
   let bytes: string | Uint8Array = scene;
   let mimeType = "application/vnd.excalidraw+json";
