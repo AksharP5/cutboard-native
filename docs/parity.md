@@ -4,6 +4,8 @@ Cutboard Native does **not** have full Excalidraw feature parity. It has a nativ
 
 Baseline: Excalidraw submodule commit `1d4dc2c0e6e476911d0760e9c3cf3694f2d43384`, audited on 2026-10-21. [The action registry](../upstream/excalidraw/packages/excalidraw/actions/types.ts) declares 101 actions. [ToolType](../upstream/excalidraw/packages/excalidraw/types.ts) declares 19 tools. These inventories are a starting point; gestures, clipboard formats, accessibility, persistence, and hosted behavior also need coverage.
 
+The 2026-10-23 upstream check found `b7de45e88111f5680ae4bb3c3f3541c7d3b279fe`, which changes short-segment arrowhead sizing and outline fills. That update needs native compatibility review; the measurements and acceptance below retain the pinned baseline.
+
 The latest update changes web Mermaid loading/retry states, clipboard load-failure fallback, Firebase loading and PWA caching. Native clipboard conversion already catches local parser-load errors and falls back to text. The browser-only loading machinery needs no native adapter change; this review does not establish native text-to-diagram dialog parity. Magic-frame and iframe source controllers are unchanged.
 
 `OPEN` means missing, observably different, or not yet verified. `Verified subset` means only the named tests establish the named behavior. A category closes only when its native interaction, file result, undo behavior, and corresponding agent commands pass the same acceptance scenario against the pinned upstream editor. Passing headless tests cannot close native interaction or visual work.
@@ -154,6 +156,8 @@ New text is drag-sized before the native editor opens on release; creation, widt
 
 ### E06. Properties, colors, and styles: OPEN
 
+Arrow-type values now ignore non-arrow selections and bound labels. Edge roundness uses directly selected non-arrow elements, so a container's label cannot clear its active choice. The [native inspector regression](../src/properties.rs) covers bound arrows and rectangles, mixed selections, both themes, actual button pixels and unchanged drawing/history state. This verifies those geometry controls; broader mixed-property equivalence remains open.
+
 Toolbar and property icons now expose localized names through GPUI tooltips. Tool shortcut alternatives are generated from source and included in accessible descriptions. Native tooltip presentation follows the source font, padding and colors. [Shape-action tests](../tests/shape-actions.test.ts) compare fresh Group/Ungroup eligibility with the actual source predicates; applicable controls appear in the primary Actions row instead of an unconditional Advanced pair. Native hover and Group/Ungroup interaction regressions are in [shape_actions_tests.rs](../src/shape_actions_tests.rs).
 
 The native inspector now includes arbitrary color/numeric field editing, generated upstream font choices, text alignment/line height, roundness, arrowheads/types, geometry, ordering, grouping, locks, alignment/distribution, frame naming, native crop mode/reset, and mixed-selection display. The native color picker has pointer/keyboard/hex tests; the actual Editor test covers hex editing, canvas eyedropper, and one undoable color draft. Representative source action effects and undo are exercised by the action matrix. These do not establish every control's real-window behavior, all mixed-selection invariants, or crop-handle semantics. Passing arbitrary fields through `set_style` is not equivalent to all upstream property invariants.
@@ -223,6 +227,8 @@ Acceptance: load representative old/current files, edit and save back to upstrea
 ### E13. Exports and rendered appearance: OPEN
 
 Verified subset: editable metadata and native renderer pixel checks in adapter tests, plus a browser comparison for the reproduced font-kerning case. Export controls now expose background, embedded scene, dark mode, scale, and SVG/PNG copy/save. Selected/frame export and all option combinations still require comparison. Native layer preparation now lives in [src/render.rs](../src/render.rs), with zoom-dependent caching; high-zoom, large-shape, and HiDPI appearance still need visual acceptance.
+
+[Image-cache regressions](../tests/image-render-cache.test.ts) compare current pixels with fresh upstream rendering after image replacement, missing bytes, failed decoding and restoration. Missing and failed entries no longer retain stale image content. The same checks cover link-selector dimming on entry, hover, selection and exit. Payloads shorter than five decoded bytes reject before reaching the pinned native decoder, which aborted on the reproduced three-byte input.
 
 SVG metadata insertion uses XML parsing so case-sensitive elements such as `clipPath` survive serialization. [The export regression](../tests/svg-export.test.ts) verifies clipped pixels agree with PNG and embedded scene data remains readable. Native canvas painting also matches source scroll alignment to backing pixels, including negative half-pixel ties; source-function and GPU tests cover fractional scroll. Frame titles, text editing and SVG trails retain their source raw-scroll projection. Independent rectangle, diamond, ellipse, sticky-note and line bodies, plus unbound text, use source bitmap-origin rounding during native paint. Text retains the source padding of half its font size. [Sixty-five actual source blit captures](../tests/canvas-projection.test.ts) cover fractional display scales, variable text padding, negative half ties, quarter turns and bound rectangle labels; a Rust test consumes the same source oracle. This projection preserves SVG cache reuse and bypasses snapping during native pinch. GPU readback at 1.5x display scale verifies body edges and the free-text half-pixel phase in both themes, with text ink-centroid offsets within 0.06 backing pixels of the source offset. [The native text cases](../src/canvas_projection_tests.rs) preserve element metadata, files and history; they measure placement, not identical glyph rasterization.
 
@@ -377,6 +383,8 @@ The public `canvas_input` command now exposes pointer, key and scroll events thr
 
 The persistent CLI `rpc` mode keeps one engine connection for text leases and pointer gestures. Actual-process tests verify begin/update/finish, one-step drag undo, malformed-line recovery, caller IDs, EOF draining, and reading/cancelling a pending asset search through that same process. One-shot commands close their connection after each call.
 
+MCP stdin EOF now closes its engine connection and prevents requests waiting for a connection from dispatching afterward. [Lifecycle regressions](../tests/agent-mcp-lifecycle.test.ts) also cover cancellation before dispatch, including numeric zero and empty-string request IDs, concurrent reads and ID reuse. A tracked patch fixes the pinned MCP SDK's cancellation guard in both module formats; runtime fingerprints and sealed releases include its bytes. [Native acceptance](../src/native_tests.rs) closes an actual MCP process after an acknowledged draft, resumes editing through the GPUI text field, and undoes the native and MCP edits separately. Cancellation does not retract an edit already sent to the engine.
+
 Acceptance: repeat each editor scenario through CLI and MCP against a visible native window. Check live selection and rendered PNG, use stable IDs, group edits into one undo step, reject stale revisions, and preserve a human edit interleaved with an agent operation. Never replay an operation with an unknown outcome after disconnect. Verify an agent mutation during an active human drag cannot be silently overwritten by the gesture's captured state.
 
 ### E19. Performance and long sessions: OPEN
@@ -431,6 +439,23 @@ Native snapshots share unchanged canonical document data, copy on content change
 
 The inspector now builds one ID set and preserves scene order when collecting selected elements and their bound labels. An extracted production-filter benchmark with 5,000 selected elements fell from 65.72 to 0.67 ms median. [Selection regressions](../src/properties.rs) verify ordering, bound-label inclusion and deleted-element exclusion. This excludes control construction, GPUI layout and painting.
 
+Ordinary idle hover now retains unchanged document data for rollback, and navigation reuses its existing content hash. [Input transaction tests](../tests/input-transactions.test.ts) cover failed queries, active gestures, history, saved settings and source metadata. Three alternating process pairs against `d7a3264`, using the same 5,000-element mixed fixture, measured these medians of run medians:
+
+| Engine command | Before | After |
+| --- | --- | --- |
+| Selection-tool hover | 26.52 ms | 3.19 ms |
+| Rectangle-tool hover | 28.30 ms | 2.84 ms |
+| Scroll pan | 3.38 ms | 1.54 ms |
+| Set viewport | 3.62 ms | 1.54 ms |
+
+These measure command execution only. Drawing, dragging and freehand command ranges overlapped, so this change makes no speed claim for those cases. `--pipeline` additionally measures snapshot preparation and subscription encoding when a command changes revision; it still excludes RPC and native painting.
+
+The text tool now shares one hit-test lookup within each source operation, invalidates it when the source scene or app state changes, and releases it on success or failure. [Text-query comparisons](../tests/text-hover-queries.test.ts) exercise the real pinned App controller. On the same 5,000-element fixture, constructor plus one hover fell from 2,066.88 to 9.39 ms, with one lookup instead of 6,001. This excludes the surrounding document transaction, snapshots, IPC and painting.
+
+Image rendering now hashes changed image bytes once per unique file and reuses their decoded pixels. Three matched warm-cache process pairs with 96 images referencing eight files, 240 shapes, 12 bound labels and one stroke reduced render medians from 6.79 to 2.06 ms for pan, 6.56 to 1.22 ms for selection, and 7.17 to 1.96 ms for freehand. SVG and geometry digests matched in every pair. [Image-cache regressions](../tests/image-render-cache.test.ts) separately compare source pixels and cover replaced, missing, invalid and restored images. These timings exclude native rasterization, IPC and fixture setup.
+
+Native snapshots and feedback painting now share immutable UI records. Later compact updates copy only retained outline/embed records when an older snapshot still owns them. Three matched optimized component pairs with 5,000 selected outlines reduced patch merge, snapshot copy and feedback capture together from 4.23 to 1.11 ms. [Mirror regressions](../src/ipc.rs) preserve previously delivered outlines and embedded content. This excludes wire decoding, layer changes, layout and painting. All four measurements describe component work on this machine, not physical input or full-frame latency.
+
 Acceptance: measure startup, memory, input latency, request bytes, redraw/raster work, export cost, and undo on realistic image-heavy and large diagrams. Drag continuously while another client reads/edits, confirm bounded queues and responsive input, and run a sustained session. Fix measured costs with compact updates or coalesced pointer work before claiming native performance. Avoid a synthetic tiny scene as the only benchmark.
 
 ## Hosted and browser-specific behavior
@@ -452,6 +477,8 @@ Verified subset: five [asset tests](../tests/assets.test.ts), dynamic MCP schema
 Four [controlled Codex-process tests](../tests/asset-research.test.ts) verify query/context-only arguments and an empty temporary workspace except for the output schema, auth-expired/offline/nonzero diagnostics, malformed/incomplete/missing output rejection, and cancellation cleanup. A child that ignores SIGTERM is force-stopped after one second; the caller retains its cancellation reason and the temporary workspace is removed. These fixtures use no real authentication or network requests. A [native IPC transport test](../src/ipc.rs) holds an import response while pointer/get-state requests complete through the same client, checks correlated success/error results, and verifies close cancels the auxiliary connection without replay.
 
 Identical remote imports now retain existing image/metadata files and the catalog revision. Eight repeated imports fell from eight image replacements, eight metadata replacements and eight notifications to zero each. [Store regressions](../tests/asset-store.test.ts) also verify changed provenance, concurrent imports, damaged-cache repair, cancellation before publication, and retention of download cancellation reasons. Repeated remote imports still download/decode; `asset_place` reuses the saved asset without that work.
+
+[Search cancellation tests](../tests/asset-search.test.ts) cover completed research, preview downloads and preview decoding. Each boundary rechecks cancellation before publishing results and retains the caller's cancellation reason. An in-progress decode still finishes before its cancelled result is discarded.
 
 Acceptance still open: real Wayland search/result selection/cancel/focus; agent import while a visible pane and human edit remain active; actual-provider auth expiry/offline recovery; ambiguous identities beyond the regression cases; image quality/transparency across real examples. Search candidates with failed previews remain explicitly warned and must not be treated as verified usable files. Local application scope does not mean private diagram contents should be sent to public search without the user's chosen query/context.
 
