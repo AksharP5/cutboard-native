@@ -45,6 +45,7 @@ fn current(editor: &Editor, targets: &[&Value], key: &str) -> Option<Value> {
                 .as_str()
                 .map_or_else(|| json!("constant"), |value| json!(value)),
         ),
+        "roundness" if element["type"] == "arrow" || element.get("roundness").is_none() => None,
         "roundness" => Some(json!(if element["roundness"].is_null()
             || element["roundness"] == "sharp"
         {
@@ -52,6 +53,7 @@ fn current(editor: &Editor, targets: &[&Value], key: &str) -> Option<Value> {
         } else {
             "round"
         })),
+        "arrowType" if element["type"] != "arrow" => None,
         "arrowType" => Some(json!(if element["elbowed"] == true {
             "elbow"
         } else if !element["roundness"].is_null() {
@@ -739,7 +741,7 @@ pub fn inspector(editor: &Editor, cx: &mut Context<Editor>) -> Div {
             "Edges",
             choices(
                 editor,
-                &targets,
+                &selected_targets,
                 cx,
                 "roundness",
                 &[("Sharp", json!("sharp")), ("Round", json!("round"))],
@@ -1050,6 +1052,142 @@ pub fn inspector(editor: &Editor, cx: &mut Context<Editor>) -> Div {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::native_tests::{QuitOnDrop, Service, draw, wait_for};
+    use crate::{assets, text_input};
+    use gpui::{TestAppContext, TestDispatcher, size};
+
+    #[test]
+    fn bound_labels_do_not_clear_geometry_property_selection() {
+        let service = Service::start();
+        service.call("create_elements", json!({"elements":[
+            {"id":"node","type":"rectangle","x":400,"y":200,"width":160,"height":100,"roundness":{"type":3},"label":{"text":"Node"}},
+            {"id":"end","type":"rectangle","x":800,"y":400,"width":160,"height":100,"roundness":null},
+            {"id":"straight","type":"arrow","x":400,"y":500,"width":160,"height":0,"points":[[0,0],[160,0]],"roundness":null}
+        ]}));
+        let connected = service.call(
+            "connect",
+            json!({"fromId":"node","toId":"end","elbowed":true,"label":"Route"}),
+        );
+        let arrow = connected["arrowId"].as_str().unwrap();
+        service.call("set_tool", json!({"tool":"selection"}));
+        service.call("save", json!({}));
+        let before = service.call("get_state", json!({}));
+        let platform = gpui_platform::current_platform(true);
+        let dispatcher = TestDispatcher::new(611);
+        let captures = std::env::var_os("CUTBOARD_CAPTURE_DIR");
+        let mut app = if captures.is_some() {
+            TestAppContext::build_with_renderer(
+                dispatcher,
+                Some("bound_geometry_properties"),
+                platform.text_system(),
+                Box::new(gpui_platform::current_headless_renderer),
+                assets::Assets,
+            )
+        } else {
+            TestAppContext::build_with_text_system(
+                dispatcher,
+                Some("bound_geometry_properties"),
+                platform.text_system(),
+            )
+        };
+        let _shutdown = QuitOnDrop(app.clone());
+        text_input::register_fonts(app.text_system()).unwrap();
+        app.update(text_input::bind_keys);
+        let (client, events) = service.client();
+        let (editor, cx) =
+            app.add_window_view(|window, cx| service.editor(client, events, window, cx));
+        cx.simulate_resize(size(px(1440.), px(900.)));
+        for theme in ["light", "dark"] {
+            service.call("set_viewport", json!({"theme":theme}));
+            for (ids, key, expected) in [
+                (vec![arrow], "arrowType", Some("elbow")),
+                (vec![arrow, "node"], "arrowType", Some("elbow")),
+                (vec![arrow, "straight"], "arrowType", None),
+                (vec!["node"], "roundness", Some("round")),
+                (vec!["node", "straight"], "roundness", Some("round")),
+                (vec!["node", "end"], "roundness", None),
+            ] {
+                service.call("select", json!({"ids":ids}));
+                wait_for(cx, &editor, "geometry property selection", |editor| {
+                    editor.ids() == ids
+                        && editor
+                            .snapshot
+                            .as_ref()
+                            .is_some_and(|s| s.ui["theme"] == theme)
+                });
+                cx.read_entity(&editor, |editor, _| {
+                    let (targets, selected) = selection_targets(editor.elements(), &editor.ids());
+                    let targets = if key == "roundness" {
+                        &selected
+                    } else {
+                        &targets
+                    };
+                    assert_eq!(
+                        current(editor, targets, key),
+                        expected.map(|value| json!(value)),
+                        "{key} for {ids:?}"
+                    );
+                });
+                draw(cx, &editor);
+                if let Some(directory) = captures.as_ref() {
+                    let (image, scale) = cx.update(|window, _| {
+                        (window.render_to_image().unwrap(), window.scale_factor())
+                    });
+                    let active = cx.read_entity(&editor, |editor, _| editor.palette().selected);
+                    let choices: &[(&str, &str)] = if key == "arrowType" {
+                        &[
+                            ("sharp", "property:arrowType:\"sharp\""),
+                            ("round", "property:arrowType:\"round\""),
+                            ("elbow", "property:arrowType:\"elbow\""),
+                        ]
+                    } else {
+                        &[
+                            ("sharp", "property:roundness:\"sharp\""),
+                            ("round", "property:roundness:\"round\""),
+                        ]
+                    };
+                    for (value, selector) in choices {
+                        let bounds = cx.debug_bounds(selector).unwrap();
+                        let pixel = image
+                            .get_pixel(
+                                (f32::from(bounds.center().x) * scale).round() as u32,
+                                ((f32::from(bounds.top()) + 3.) * scale).round() as u32,
+                            )
+                            .0;
+                        let color = if expected == Some(*value) {
+                            active
+                        } else if theme == "dark" {
+                            0x2e2d39
+                        } else {
+                            0xf6f6f9
+                        };
+                        assert_eq!(
+                            &pixel[..3],
+                            &[(color >> 16) as u8, (color >> 8) as u8, color as u8],
+                            "{theme} {key} {value} for {ids:?}"
+                        );
+                    }
+                    if ids.len() == 1 {
+                        std::fs::create_dir_all(directory).unwrap();
+                        image
+                            .save(
+                                std::path::Path::new(directory)
+                                    .join(format!("bound-{key}-{theme}.png")),
+                            )
+                            .unwrap();
+                    }
+                }
+            }
+        }
+        let final_state = service.call("get_state", json!({}));
+        assert_eq!(final_state["dirty"], false);
+        for key in ["canUndo", "canRedo"] {
+            assert_eq!(final_state[key], before[key]);
+        }
+        for key in ["elements", "files"] {
+            assert_eq!(final_state["document"][key], before["document"][key]);
+        }
+    }
 
     #[test]
     fn inspector_targets_keep_scene_order_and_include_bound_labels_once() {
