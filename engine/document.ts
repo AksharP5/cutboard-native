@@ -301,11 +301,11 @@ export class DocumentStore {
     if (failure) throw failure;
     return changed;
   }
-  private capture({ viewportOnly = false } = {}): SavedState {
+  private capture({ appStateOnly = false } = {}): SavedState {
     if (!this.gesture && !this.textSession) this.history.observeAppState(this.appState());
-    // Scroll/viewport commands only write UI and app state. Keep scene rollback
-    // copies for every command that can call a source element mutator.
-    const document = viewportOnly ? { ...this.document, appState: clone(this.document.appState) } : clone(this.document);
+    // Navigation and idle nontext/nonlinear hover only write UI and app state.
+    // Source element mutators still require a full scene rollback copy.
+    const document = appStateOnly ? { ...this.document, appState: clone(this.document.appState) } : clone(this.document);
     return { document, ui: clone(this.ui), contentHash: this.documentHash() };
   }
   setAssetCatalogRevision(revision: string) {
@@ -431,7 +431,7 @@ export class DocumentStore {
     if (this.document.appState.openDialog?.name === "elementLinkSelector") this.document.appState = { ...this.document.appState, openDialog: null };
     return true;
   }
-  private refreshDirty() { this.dirty = this.documentHash() !== this.savedHash; }
+  private refreshDirty(contentHash = this.documentHash()) { this.dirty = contentHash !== this.savedHash; }
   get hasPendingGesture() { return !!this.gesture || !!this.ui.multiElementId || !!this.flowchartSession; }
   setCursorHintListener(listener: (() => void) | null) { this.cursorHintListener = listener; }
   flushCursorHint() {
@@ -1960,7 +1960,12 @@ export class DocumentStore {
     const pointer = pointerRequest ? parseParams("ui.pointer", input) : null;
     const activeGesture = pointer && pointer.phase !== "down" ? this.gesture : null;
     const movingGesture = pointer?.phase === "move" ? this.gesture : null;
-    const before = movingGesture?.before ?? this.capture({ viewportOnly: method === "ui.scroll" || method === "set_viewport" });
+    const idlePointer = pointer?.phase === "move" && !this.hasPendingGesture && !this.textSession && !this.textToolGesture
+      && !this.drawShape?.pending && this.ui.tool !== "text"
+      && (this.ui.selectedIds.length !== 1 || !this.document.elements.some(element => element.id === this.ui.selectedIds[0] && !element.isDeleted && isLinearElement(element)));
+    // Grid changes persist in the drawing; other viewport fields only affect presentation.
+    const navigation = method === "ui.scroll" || method === "set_viewport" && parseParams("set_viewport", input).gridSize === undefined;
+    const before = movingGesture?.before ?? this.capture({ appStateOnly: idlePointer || method === "ui.scroll" || method === "set_viewport" });
     const beforeTheme = this.ui.theme, beforeZoom = this.ui.zoom, beforeEditingText = this.ui.editingTextId;
     const beforeDrawShapeViewport = this.drawShape?.pending ? [this.ui.scrollX, this.ui.scrollY, this.ui.width, this.ui.height, this.ui.scale].join(":") : null;
     const beforeVersion = pointerRequest ? getSceneVersion(this.document.elements) : null;
@@ -2007,7 +2012,7 @@ export class DocumentStore {
         result = { results };
       } else result = this.apply(method, input, activation);
       assertElementMetadata(this.document.elements);
-      const changed = pointerRequest ? getSceneVersion(this.document.elements) !== beforeVersion : this.documentHash() !== beforeHash;
+      const changed = pointerRequest ? getSceneVersion(this.document.elements) !== beforeVersion : !navigation && this.documentHash() !== beforeHash;
       if (changed && !this.gesture) this.checkpointNeeded = true;
       if (changed && (contentMethods.has(method) || method === "ui.key" && !this.textSession && !["z", "y", "escape", "enter"].includes(parseParams("ui.key", input).key.toLowerCase()))) {
         // Active drafts capture their own release repair; an already captured nudge only rebases.
@@ -2023,7 +2028,7 @@ export class DocumentStore {
         if (!changed && beforeTheme === this.ui.theme && beforeZoom === this.ui.zoom && beforeEditingText === this.ui.editingTextId && beforeErasure === this.ui.erasurePendingIds.join("\0") && beforeDrawShapeViewport === drawShapeViewport && this.rendered?.revision === this.revision - 1) this.rendered.revision = this.revision;
       }
       if (pointerRequest && (this.gesture || this.textSession)) this.dirty ||= changed;
-      else this.refreshDirty();
+      else this.refreshDirty(navigation ? before.contentHash : undefined);
       return { ...(result && typeof result === "object" ? result : { value: result }), revision: this.revision };
     } catch (error) {
       this.clipboard = beforeClipboard; this.textClipboard = beforeTextClipboard;

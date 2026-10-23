@@ -29,6 +29,7 @@ export class NativeTextTool {
   private readonly pointer: PointerDownState;
   private readonly host: ConstructorParameters<typeof AppTextTool>[0];
   private hoverPointer: Pick<PointerEvent, "clientX" | "clientY" | "pointerType"> | null = null;
+  private hitQuery: { state: AppState; sceneNonce: ReturnType<Scene["getSceneNonce"]>; query: SceneHitTest } | null = null;
 
   constructor(elements: readonly ExcalidrawElement[], state: AppState, point: Pointer, private readonly editorInterface: EditorInterface) {
     this.scene = new Scene(elements, { skipValidation: true });
@@ -66,7 +67,19 @@ export class NativeTextTool {
     this.tool = new AppTextTool(host);
   }
   private gridSize() { return (this.state.gridModeEnabled ? this.state.gridSize : null) as NullableGridSize; }
-  private query() { return new SceneHitTest(this.scene.getElementsIncludingDeleted(), this.state, { editorInterface: this.editorInterface }); }
+  private query() {
+    const sceneNonce = this.scene.getSceneNonce();
+    if (!this.hitQuery || this.hitQuery.state !== this.state || this.hitQuery.sceneNonce !== sceneNonce) {
+      this.hitQuery = { state: this.state, sceneNonce,
+        query: new SceneHitTest(this.scene.getElementsIncludingDeleted(), this.state, { editorInterface: this.editorInterface }),
+      };
+    }
+    return this.hitQuery.query;
+  }
+  private withHitQuery(operation: () => void) {
+    // Source callbacks query once per element; retain their lookup only for this operation.
+    try { operation(); } finally { this.hitQuery = null; }
+  }
   private event(point: Pointer, type: "pointerdown" | "pointermove" | "pointerup") {
     const cursor = sceneCoordsToViewportCoords({ sceneX: point.x, sceneY: point.y }, this.state);
     return { type, clientX: cursor.x, clientY: cursor.y, ctrlKey: !!point.ctrl, metaKey: !!point.ctrl, shiftKey: !!point.shift, altKey: !!point.alt } as PointerEvent;
@@ -75,25 +88,29 @@ export class NativeTextTool {
     const { width, height, offsetLeft, offsetTop, zoom, scrollX, scrollY, gridSize, gridModeEnabled, isBindingEnabled } = state;
     this.state = { ...this.state, width, height, offsetLeft, offsetTop, zoom, scrollX, scrollY, gridSize, gridModeEnabled, isBindingEnabled };
   }
-  down(point: Pointer) { this.tool.handlePointerDown(this.event(point, "pointerdown") as unknown as Parameters<AppTextTool["handlePointerDown"]>[0], this.pointer); }
+  down(point: Pointer) {
+    this.withHitQuery(() => this.tool.handlePointerDown(this.event(point, "pointerdown") as unknown as Parameters<AppTextTool["handlePointerDown"]>[0], this.pointer));
+  }
   move(point: Pointer) {
     this.pointer.lastCoords.x = point.x; this.pointer.lastCoords.y = point.y;
     const event = this.event(point, "pointermove");
-    if (!this.tool.handlePointerMove(event, this.pointer)) this.drag(event);
+    this.withHitQuery(() => { if (!this.tool.handlePointerMove(event, this.pointer)) this.drag(event); });
   }
   up(point: Pointer) {
-    this.tool.handlePointerUp(this.event(point, "pointerup"), this.pointer);
-    const element = this.state.newElement;
-    if (element && isTextElement(element) && !this.edit) {
-      const minWidth = getMinTextElementWidth(getFontString(element), element.lineHeight, renderEnvironment());
-      if (element.width < minWidth) this.scene.mutateElement(element, { autoResize: true });
-      this.text.handleTextWysiwyg(element, { isExistingElement: true });
-    }
+    this.withHitQuery(() => {
+      this.tool.handlePointerUp(this.event(point, "pointerup"), this.pointer);
+      const element = this.state.newElement;
+      if (element && isTextElement(element) && !this.edit) {
+        const minWidth = getMinTextElementWidth(getFontString(element), element.lineHeight, renderEnvironment());
+        if (element.width < minWidth) this.scene.mutateElement(element, { autoResize: true });
+        this.text.handleTextWysiwyg(element, { isExistingElement: true });
+      }
+    });
   }
-  hover(point: Pointer) { this.tool.updateHover(point, this.event(point, "pointermove")); }
+  hover(point: Pointer) { this.withHitQuery(() => { this.tool.updateHover(point, this.event(point, "pointermove")); }); }
   refresh(pointer: NonNullable<NativeTextTool["hoverPointer"]>, modifiers: Parameters<AppTextTool["refresh"]>[0]) {
     this.hoverPointer = pointer;
-    this.tool.refresh(modifiers);
+    this.withHitQuery(() => this.tool.refresh(modifiers));
   }
   cancel() { this.tool.cancel(); this.tool.clearHover(); }
   private drag(event: PointerEvent) {

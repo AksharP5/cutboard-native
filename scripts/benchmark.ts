@@ -3,9 +3,10 @@ import { StateSubscription } from "../engine/subscription";
 import { parseDocument } from "../engine/files";
 
 const history = process.argv.includes("--history");
-const commands = process.argv.includes("--commands");
-if (history && commands) throw new Error("Choose either --history or --commands");
-const counts = process.argv.slice(2).filter(argument => argument !== "--history" && argument !== "--commands").map(Number);
+const pipeline = process.argv.includes("--pipeline");
+const commands = process.argv.includes("--commands") || pipeline;
+if (history && commands) throw new Error("Choose either --history, --commands or --pipeline");
+const counts = process.argv.slice(2).filter(argument => !["--history", "--commands", "--pipeline"].includes(argument)).map(Number);
 if (counts.some(count => !Number.isInteger(count) || count < 1 || count > 10_000)) throw new Error("Scene sizes must be integers between 1 and 10000");
 function statistics(values: number[]) {
   const sorted = [...values].sort((left, right) => left - right);
@@ -31,19 +32,39 @@ function commandFixture(count: number) {
 
 async function benchmarkCommands(count: number) {
   const owner = { clientId: "benchmark" };
-  const scope = "DocumentStore.execute only; excludes RPC, snapshots, rendering and file IO";
+  const scope = pipeline
+    ? "In-memory execute, then snapshot(false) and subscription encoding plus JSON serialization when the revision changes; excludes RPC, file IO and native paint"
+    : "DocumentStore.execute only; excludes RPC, snapshots, rendering and file IO";
   const run = async (name: string, setup: (store: DocumentStore) => Promise<void>, command: (store: DocumentStore, index: number) => Promise<unknown>, samples = 100, warmup = 20) => {
-    const store = commandFixture(count), elapsed: number[] = [];
+    const store = commandFixture(count), elapsed: number[] = [], snapshotMs: number[] = [], encodeMs: number[] = [];
     try {
       await setup(store);
+      const initial = pipeline ? await store.snapshot(undefined, false) : null;
+      if (initial && !initial.document) throw new Error("Expected a complete snapshot");
+      const cursor = initial?.document ? new StateSubscription(initial) : null;
+      let eventBytes = 0;
       for (let index = 0; index < warmup + samples; index++) {
-        const start = performance.now();
+        const revision = store.revision, start = performance.now();
         await command(store, index);
-        if (index >= warmup) elapsed.push(performance.now() - start);
+        const executed = performance.now();
+        if (index >= warmup) elapsed.push(executed - start);
+        if (cursor && store.revision !== revision) {
+          const state = await store.snapshot(undefined, false), rendered = performance.now();
+          if (!state.document) throw new Error("Expected a complete snapshot");
+          eventBytes = Buffer.byteLength(JSON.stringify(cursor.encode(state)));
+          if (index >= warmup) { snapshotMs.push(rendered - executed); encodeMs.push(performance.now() - rendered); }
+        }
       }
-      console.log(JSON.stringify({ mode: "commands", scope, elements: count, name, warmup, samples, totalMs: +elapsed.reduce((sum, value) => sum + value, 0).toFixed(2), ...statistics(elapsed) }));
+      const execute = { totalMs: +elapsed.reduce((sum, value) => sum + value, 0).toFixed(2), ...statistics(elapsed) };
+      console.log(JSON.stringify({ mode: pipeline ? "pipeline" : "commands", scope, elements: count, name, warmup, samples,
+        ...(cursor ? { execute, publications: snapshotMs.length, eventBytes,
+          snapshot: snapshotMs.length ? statistics(snapshotMs) : null, encode: encodeMs.length ? statistics(encodeMs) : null } : execute),
+      }));
     } finally { store.dispose(); }
   };
+  await run("idle-selection", async () => {}, (store, index) => store.execute("ui.pointer", { phase: "move", x: -300 + index, y: -300 }, owner));
+  await run("idle-rectangle", async store => { await store.execute("set_tool", { tool: "rectangle" }, owner); },
+    (store, index) => store.execute("ui.pointer", { phase: "move", x: -300 + index, y: -300 }, owner));
   await run("pan", async () => {}, store => store.execute("ui.scroll", { deltaX: 2, deltaY: -3 }, owner));
   await run("viewport-pan", async () => {}, (store, index) => store.execute("set_viewport", { scrollX: index * 2, scrollY: index * -3 }, owner));
   await run("draw-rectangle", async store => {
@@ -54,7 +75,7 @@ async function benchmarkCommands(count: number) {
     await store.execute("select", { ids: ["item-0"] }, owner);
     await store.execute("ui.pointer", { phase: "down", x: 5, y: 5 }, owner);
   }, (store, index) => store.execute("ui.pointer", { phase: "move", x: 25 + index / 2, y: 25 + index / 3 }, owner));
-  await run("long-freehand-sample", async store => {
+  if (!pipeline) await run("long-freehand-sample", async store => {
     await store.execute("set_tool", { tool: "freedraw" }, owner);
     await store.execute("ui.pointer", { phase: "down", x: -600, y: -600, pressure: .2 }, owner);
   }, (store, index) => store.execute("ui.pointer", { phase: "move", x: -600 + index / 4, y: -600 + Math.sin(index / 12) * 50, pressure: (index % 9 + 1) / 10 }, owner), 1419, 0);
