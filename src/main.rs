@@ -14,6 +14,8 @@ mod browser_input;
 mod browser_option_menu;
 mod browser_popups;
 #[cfg(test)]
+mod camera_tests;
+#[cfg(test)]
 mod canvas_projection_tests;
 mod chart_panel;
 mod color_picker;
@@ -392,19 +394,6 @@ impl Editor {
                                     editor.dialog = None;
                                 }
                                 editor.sync_text_recovery(&state.snapshot);
-                                if editor.pan.is_none() && editor.pinch.is_none() && (!editor.drawing || editor.contacts.active())
-                                    && editor.pending_viewport.get().is_none() && state.snapshot.revision>=editor.viewport_revision {
-                                    editor.zoom =
-                                        state.snapshot.ui["zoom"].as_f64().unwrap_or(editor.zoom);
-                                    editor.scroll = (
-                                        state.snapshot.ui["scrollX"]
-                                            .as_f64()
-                                            .unwrap_or(editor.scroll.0),
-                                        state.snapshot.ui["scrollY"]
-                                            .as_f64()
-                                            .unwrap_or(editor.scroll.1),
-                                    );
-                                }
                                 editor.layers = state.layers;
                                 editor.editing_layer = state.editing_layer;
                                 editor.editing_text_layer=state.editing_text_layer;
@@ -447,6 +436,7 @@ impl Editor {
                                 editor.opacity_slider_snapshot(&state.snapshot, cx);
                                 if editor.pending_tool.as_ref().and_then(|tool| tool.revision).is_some_and(|revision| state.snapshot.revision >= revision) { editor.pending_tool = None; }
                                 editor.snapshot = Some(state.snapshot);
+                                editor.sync_camera();
                                 if entering_view_mode {editor.close_mutating_controls();}
                             }
                             ipc::Event::Error(error) => {
@@ -523,6 +513,7 @@ impl Editor {
                                     "set_viewport" if context==editor.pending_viewport.get()=> {
                                         editor.pending_viewport.set(None);
                                         editor.viewport_revision=value["revision"].as_u64().unwrap_or(0);
+                                        editor.sync_camera();
                                     },
                                     "ui.animate" => editor.laser_frame_pending = false,
                                     "generation_claim" => {
@@ -1432,6 +1423,27 @@ impl Editor {
     }
     fn scene_center(&self) -> (f64, f64) {
         self.world(self.bounds.get().center())
+    }
+    fn sync_camera(&mut self) {
+        if self.pan.is_some()
+            || self.pinch.is_some()
+            || self.drawing && !self.contacts.active()
+            || self.pending_viewport.get().is_some()
+        {
+            return;
+        }
+        let Some(snapshot) = self
+            .snapshot
+            .as_ref()
+            .filter(|snapshot| snapshot.revision >= self.viewport_revision)
+        else {
+            return;
+        };
+        self.zoom = snapshot.ui["zoom"].as_f64().unwrap_or(self.zoom);
+        self.scroll = (
+            snapshot.ui["scrollX"].as_f64().unwrap_or(self.scroll.0),
+            snapshot.ui["scrollY"].as_f64().unwrap_or(self.scroll.1),
+        );
     }
     fn viewport(&self) {
         let request = self.viewport_request.get().wrapping_add(1);
