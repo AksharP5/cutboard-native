@@ -6,7 +6,7 @@ import { performAction } from "../engine/actions";
 import {
   CaptureUpdateAction, Store, getDefaultAppState, Scene, convertToExcalidrawElements, newElementWith,
   syncInvalidIndices, syncMovedIndices, updateBoundElements, redrawTextBoundingBox,
-  getContainerElement, isTextElement, isArrowElement,
+  getContainerElement, isTextElement, isArrowElement, isImageElement,
   type ExcalidrawElementSkeleton, type ExcalidrawElement, type BinaryFiles, type FileId, type AppState,
 } from "../engine/upstream";
 import type { SceneDocument } from "../engine/files";
@@ -225,6 +225,46 @@ describe("composite upstream document history", () => {
     drawing.elements[0] = newElementWith(element, { boundElements: [] });
     expect(hash.hash(drawing)).toBe(before);
   });
+
+  test("cached image metadata preserves historical digests through in-place edits and missing files", async () => {
+    const { parseDocument } = await import("../engine/files");
+    const drawing = parseDocument({ type: "excalidraw", elements: [{
+      id: "photo", type: "image", fileId: "image", x: 10, y: 20, width: 100, height: 80,
+      seed: 1, version: 1, versionNonce: 1, updated: 1, status: "saved",
+    }], files: { image: { id: "image", created: 1, mimeType: "image/png", dataURL: "data:image/png;base64,AQID", vendor: { label: "original" } } } });
+    const hash = new SemanticDocumentHash(), file = drawing.files.image!, vendor = { label: "original" };
+    Reflect.set(file, "vendor", vendor);
+    // Recorded with the pre-cache implementation; recovery journals retain these hashes.
+    const original = "2526483bda1753b3bf5303c313fcea7ef782e44baa93a5d9f32b1898c7eb2acc";
+    expect(hash.hash(drawing)).toBe(original);
+    drawing.appState.scrollX = 99;
+    expect(hash.hash(drawing)).toBe(original);
+    vendor.label = "updated";
+    expect(hash.hash(drawing)).toBe("ce5ef100059aa32d107326b11a7bfbb12a0b86d672716693528f89bcfc5785bb");
+    file.dataURL = parseDocument({ type: "excalidraw", elements: [], files: {
+      image: { ...file, dataURL: "data:image/png;base64,BAUG" },
+    } }).files.image!.dataURL;
+    expect(hash.hash(drawing)).toBe("389fec32e2f591e46b5e69e9bb46d64ac8076b92fc8412037be4ec8ff353c60a");
+    drawing.future = { ordered: [1, 2] };
+    const extended = "b930dfe1444f5f703961530b45ba7189e37714a11d1602fb3769353aec6133e4";
+    expect(hash.hash(drawing)).toBe(extended);
+    drawing.files = {};
+    expect(hash.hash(drawing)).toBe("b55af4d356501c869f833c3027c89667a32d36c5fbcba779a005676cc2fe30fc");
+    drawing.files = { image: file };
+    expect(hash.hash(drawing)).toBe(extended);
+    drawing.files.alias = { ...file, id: toBrandedType<FileId>("alias-id") };
+    expect(hash.hash(drawing)).toBe(extended);
+    const photo = drawing.elements.find(isImageElement)!;
+    const aliased = newElementWith(photo, { fileId: toBrandedType<FileId>("alias") });
+    drawing.elements[0] = aliased;
+    expect(hash.hash(drawing)).toBe("ec52ff14a1fa89e69473df69657ffba2a1a701dc08d34b2eea73659223798ae7");
+    const deleted = newElementWith(aliased, { isDeleted: true });
+    drawing.elements[0] = deleted;
+    expect(hash.hash(drawing)).toBe("833567cf940164d01511d956e031d9d6a58f8a89f89f25bab64176ba0e49d9cb");
+    drawing.elements[0] = newElementWith(deleted, { isDeleted: false, x: 50 });
+    expect(hash.hash(drawing)).toBe("e1d1e7b75366296237b080d4c5013719a8109bb20b5ecfa8487bb23eafc0ab00");
+  });
+
   test("compact history retains more than 100 edits and unknown state across native UI observation", () => {
     let drawing = document([rectangle("a")]);
     Reflect.set(drawing.appState, "futureState", { nested: ["preserved"] });

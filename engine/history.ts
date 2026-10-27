@@ -231,17 +231,40 @@ function canonicalJson(value: unknown) {
 
 /** Source versions invalidate only the changed element's saved-content fingerprint. */
 export class SemanticDocumentHash {
+  private fileInputs = new Map<string, { dataURL: string; metadata: string }>();
+  private prefix: { signature: string; hash: ReturnType<typeof createHash> } | null = null;
   private readonly elements = new WeakMap<SceneDocument["elements"][number], { version: number; nonce: number; hash: string }>();
 
   hash(document: SceneDocument) {
     const { elements, appState, files, type: _type, version: _version, source: _source, ...extras } = document;
     const extensions = Object.fromEntries(Object.entries(appState).filter(([key]) => !knownAppStateKeys.has(key)));
-    // The source serializer owns canonical envelope metadata and persisted image references.
-    const exported = JSON.parse(serializeAsJSON(elements.filter(element => "fileId" in element), {}, files, "local")) as ExportedDataState;
-    const hash = createHash("sha256").update(canonicalJson({
-      ...extras, type: exported.type, version: exported.version, source: exported.source, files: exported.files,
-      appState: { ...extensions, ...cleanAppStateForExport({ ...getDefaultAppState(), ...appState }) },
-    }));
+    const imageElements = elements.filter(element => "fileId" in element);
+    const savedAppState = { ...extensions, ...cleanAppStateForExport({ ...getDefaultAppState(), ...appState }) };
+    const envelope = JSON.parse(serializeAsJSON([], {}, {}, "local")) as ExportedDataState;
+    // Pinned data/json.ts filters files by fileId and isDeleted; geometry has its own element hash.
+    const imageReferences = imageElements.map(element => [element.fileId, element.isDeleted]);
+    const signature = canonicalJson({ extras, type: envelope.type, version: envelope.version, source: envelope.source,
+      appState: savedAppState, imageReferences });
+    const nextFiles = new Map<string, { dataURL: string; metadata: string }>();
+    let changedFiles = Object.keys(files).length !== this.fileInputs.size;
+    for (const [id, file] of Object.entries(files)) {
+      const { dataURL, ...metadata } = file;
+      const fingerprint = canonicalJson(metadata);
+      const previous = this.fileInputs.get(id);
+      if (!previous || previous.dataURL !== dataURL || previous.metadata !== fingerprint) changedFiles = true;
+      nextFiles.set(id, { dataURL, metadata: fingerprint });
+    }
+    if (!this.prefix || this.prefix.signature !== signature || changedFiles) {
+      // Source serialization still owns file selection and the exact saved hash prefix.
+      const exported = JSON.parse(serializeAsJSON(imageElements, {}, files, "local")) as ExportedDataState;
+      const hash = createHash("sha256").update(canonicalJson({
+        ...extras, type: exported.type, version: exported.version, source: exported.source, files: exported.files,
+        appState: savedAppState,
+      }));
+      this.prefix = { signature, hash };
+    }
+    this.fileInputs = nextFiles;
+    const hash = this.prefix.hash.copy();
     for (const element of elements) {
       if (element.isDeleted) continue;
       let cached = this.elements.get(element);

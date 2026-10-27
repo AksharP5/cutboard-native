@@ -3,6 +3,7 @@ import { DocumentStore } from "../engine/document";
 import { parseDocument } from "../engine/files";
 import { StateSubscription } from "../engine/subscription";
 
+const commands = Bun.argv.includes("--commands");
 const files: Record<string, { id: string; created: number; mimeType: string; dataURL: string }> = {};
 for (let index = 0; index < 8; index++) {
   const canvas = createCanvas(512, 512), context = canvas.getContext("2d");
@@ -30,26 +31,31 @@ try {
   if (!state.document) throw new Error("Expected a complete source snapshot");
   const warmup = 20, samples = 60;
   for (let trial = 0; trial < 3; trial++) {
-    const cursor = new StateSubscription(state), elapsed: number[] = [];
+    const cursor: StateSubscription | null = commands ? null : new StateSubscription(state);
+    const elapsed: number[] = [];
     let patchBytes = 0;
     for (let index = 0; index < warmup + samples; index++) {
-      state.revision++;
-      state.ui.scrollX++;
-      state.document.appState.scrollX = state.ui.scrollX;
+      if (cursor) {
+        state.revision++;
+        state.ui.scrollX++;
+        state.document.appState.scrollX = state.ui.scrollX;
+      }
       const start = performance.now();
-      const event = cursor.encode(state);
+      const event = cursor?.encode(state);
+      if (commands) await store.execute("set_viewport", { scrollX: trial * (warmup + samples) + index + 1 });
       const duration = performance.now() - start;
       if (index < warmup) continue;
       elapsed.push(duration);
-      if (Object.keys(event.patch.document.files.upsert).length || event.patch.document.files.removed.length) {
+      if (event && (Object.keys(event.patch.document.files.upsert).length || event.patch.document.files.removed.length)) {
         throw new Error("Pan replay unexpectedly changed image files");
       }
-      patchBytes = Buffer.byteLength(JSON.stringify(event));
+      if (event) patchBytes = Buffer.byteLength(JSON.stringify(event));
     }
     elapsed.sort((a, b) => a - b);
-    console.log(JSON.stringify({ scope: "StateSubscription.encode on replayed source snapshot; excludes commands, rendering, wire serialization, RPC and native paint",
+    console.log(JSON.stringify({ scope: commands ? "DocumentStore.execute(set_viewport) only; excludes snapshots, rendering, wire serialization, RPC and native paint"
+      : "StateSubscription.encode on replayed source snapshot; excludes commands, rendering, wire serialization, RPC and native paint",
       trial, elements: state.document.elements.length, imageFiles: Object.keys(files).length,
-      fileBytes: Buffer.byteLength(JSON.stringify(files)), patchBytes, warmup, samples,
+      fileBytes: Buffer.byteLength(JSON.stringify(files)), ...(cursor ? { patchBytes } : {}), warmup, samples,
       medianMs: elapsed[Math.floor(samples / 2)], p95Ms: elapsed[Math.floor(samples * 0.95)], minMs: elapsed[0], maxMs: elapsed.at(-1) }));
   }
 } finally { store.dispose(); }
