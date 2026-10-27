@@ -25,7 +25,7 @@ const changedOrder = (before: readonly string[], after: readonly string[]) =>
 export class StateSubscription {
   private readonly elements = new Map<string, string>();
   private readonly layers = new Map<string, string>();
-  private readonly files = new Map<string, string>();
+  private readonly files = new Map<string, { dataURL: string; metadata: string }>();
   private readonly outlines = new Map<string, string>();
   private readonly embedLayouts = new Map<string, string>();
   private readonly embedResolutions = new Map<string, string>();
@@ -42,6 +42,22 @@ export class StateSubscription {
     this.embedPatches = options.embedPatches === true;
     this.revision = initial.revision;
     this.encode(initial);
+  }
+
+  private encodeFiles(files: DocumentSnapshot["document"]["files"]) {
+    const upsert: [string, typeof files[string]][] = [];
+    const removed = [...this.files.keys()].filter(id => !Object.hasOwn(files, id));
+    for (const id of removed) this.files.delete(id);
+    for (const [id, file] of Object.entries(files)) {
+      // Image bytes are immutable strings; only metadata needs JSON fingerprints
+      // to detect changes inside mutable extension fields.
+      const { dataURL, ...metadata } = file;
+      const fingerprint = JSON.stringify(metadata);
+      const previous = this.files.get(id);
+      if (!previous || previous.dataURL !== dataURL || previous.metadata !== fingerprint) upsert.push([id, file]);
+      this.files.set(id, { dataURL, metadata: fingerprint });
+    }
+    return { upsert: Object.fromEntries(upsert), removed };
   }
 
   private encodeEmbeds(embeds: readonly EmbedPlan[]) {
@@ -72,7 +88,7 @@ export class StateSubscription {
     const layerOrder = layers.map(layer => layer.id);
     const elementChanges = records(this.elements, document.elements.map(element => [element.id, element] as const), JSON.stringify);
     const layerChanges = records(this.layers, layers.map(layer => [layer.id, layer] as const), layer => layer.version);
-    const fileChanges = records(this.files, Object.entries(document.files).map(([id, value]) => [id, { id, value }] as const), file => JSON.stringify(file.value));
+    const fileChanges = this.encodeFiles(document.files);
     const appState = JSON.stringify(document.appState);
     const { elements: _, appState: __, files: ___, ...extras } = document;
     const encodedExtras = JSON.stringify(extras);
@@ -83,7 +99,7 @@ export class StateSubscription {
       document: {
         elements: { ...elementChanges, ...(changedOrder(this.elementOrder, elementOrder) ? { order: elementOrder } : {}) },
         ...(appState !== this.appState ? { appState: document.appState } : {}),
-        files: { upsert: Object.fromEntries(fileChanges.upsert.map(file => [file.id, file.value])), removed: fileChanges.removed },
+        files: fileChanges,
         ...(encodedExtras !== this.extras ? { extras } : {}),
       },
       layers: { ...layerChanges, ...(changedOrder(this.layerOrder, layerOrder) ? { order: layerOrder } : {}) },
