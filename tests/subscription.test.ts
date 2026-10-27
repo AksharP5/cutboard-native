@@ -100,6 +100,40 @@ test("patch fingerprints preserve in-place extension changes, file keys, deletio
   expect(cursor.encode(await fullState(store)).patch.document.files.removed).toEqual(["alias"]);
 });
 
+test("file patches track image bytes and mutable metadata independently for each subscriber", async () => {
+  const store = new DocumentStore(parseDocument({ type: "excalidraw", elements: [], files: {
+    alias: { id: "file-id", created: 1, mimeType: "image/png", dataURL: "data:image/png;base64,AA==", vendor: { label: "original" } },
+  } }));
+  try {
+    const state = await fullState(store);
+    const first = new StateSubscription(state), second = new StateSubscription(state);
+    const file = state.document.files.alias!;
+    const vendor = { label: "original" };
+    Reflect.set(file, "vendor", vendor);
+    expect(first.encode(state).patch.document.files).toEqual({ upsert: {}, removed: [] });
+
+    file.dataURL = parseDocument({ type: "excalidraw", elements: [], files: {
+      replacement: { ...file, dataURL: "data:image/png;base64,AQ==" },
+    } }).files.replacement!.dataURL;
+    expect(first.encode(state).patch.document.files).toEqual({ upsert: { alias: file }, removed: [] });
+    expect(first.encode(state).patch.document.files.upsert).toEqual({});
+    file.lastRetrieved = 2;
+    expect(first.encode(state).patch.document.files.upsert).toEqual({ alias: file });
+    vendor.label = "changed in place";
+    expect(first.encode(state).patch.document.files.upsert).toEqual({ alias: file });
+    expect(second.encode(state).patch.document.files.upsert).toEqual({ alias: file });
+
+    delete state.document.files.alias;
+    expect(first.encode(state).patch.document.files).toEqual({ upsert: {}, removed: ["alias"] });
+    expect(second.encode(state).patch.document.files.removed).toEqual(["alias"]);
+    state.document.files.alias = file;
+    expect(first.encode(state).patch.document.files).toEqual({ upsert: { alias: file }, removed: [] });
+    expect(second.encode(state).patch.document.files.upsert).toEqual({ alias: file });
+    state.document.files.alias = structuredClone(file);
+    expect(first.encode(state).patch.document.files.upsert).toEqual({});
+  } finally { store.dispose(); }
+});
+
 test("opt-in embed patches send small pan layouts while retaining full snapshots and older incremental clients", async () => {
   const html = `<!doctype html><body>Local content<!--${"x".repeat(512 * 1024)}--></body>`;
   const store = new DocumentStore(parseDocument({ type: "excalidraw", elements: [
