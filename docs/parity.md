@@ -2,15 +2,20 @@
 
 Cutboard Native does **not** have full Excalidraw feature parity. It has a native GPUI window, a shared document engine, and working CLI/MCP commands. The user clarified on 2026-10-20 that this is a local application: multiplayer, hosted sharing, and a browser embedding API are outside the requested scope. Public asset discovery remains authorized. The unchecked local editor work below remains part of the requested outcome. There is no justified completion percentage.
 
-Baseline: Excalidraw submodule commit `1d4dc2c0e6e476911d0760e9c3cf3694f2d43384`, audited on 2026-10-21. [The action registry](../upstream/excalidraw/packages/excalidraw/actions/types.ts) declares 101 actions. [ToolType](../upstream/excalidraw/packages/excalidraw/types.ts) declares 19 tools. These inventories are a starting point; gestures, clipboard formats, accessibility, persistence, and hosted behavior also need coverage.
+Baseline: Excalidraw submodule commit `b7de45e88111f5680ae4bb3c3f3541c7d3b279fe`, updated on 2026-10-27. [The action registry](../upstream/excalidraw/packages/excalidraw/actions/types.ts) declares 101 actions. [ToolType](../upstream/excalidraw/packages/excalidraw/types.ts) declares 19 tools. These inventories are a starting point; gestures, clipboard formats, accessibility, persistence, and hosted behavior also need coverage.
 
-The 2026-10-23 upstream check found `b7de45e88111f5680ae4bb3c3f3541c7d3b279fe`, which changes short-segment arrowhead sizing and outline fills. That update needs native compatibility review; the measurements and acceptance below retain the pinned baseline.
+The 2026-10-27 update advances the pristine submodule from `1d4dc2c0e6e476911d0760e9c3cf3694f2d43384` through [upstream #12439](https://github.com/excalidraw/excalidraw/pull/12439). Short-segment arrowheads retain readable sizes, and rough triangle/diamond/circle fills follow their outlines. The two changed runtime modules are imported directly. No native algorithm replacement was needed. The official updater passed asset regeneration, typecheck, the full Bun suite and native tests. Only the font catalog's recorded upstream commit changed; all nine font binaries and native metrics retained their previous hashes.
 
-The latest update changes web Mermaid loading/retry states, clipboard load-failure fallback, Firebase loading and PWA caching. Native clipboard conversion already catches local parser-load errors and falls back to text. The browser-only loading machinery needs no native adapter change; this review does not establish native text-to-diagram dialog parity. Magic-frame and iframe source controllers are unchanged.
+[The native-layer regression](../tests/upstream-arrowheads.test.ts) renders a triangle head after a 7 px final segment in both themes. A pixel beside the shaft is transparent on the previous pin and opaque on the new pin, while the document remains unchanged. The matched captures below use source SVG layers rasterized at 4x, with identical geometry and seeds. They are engine-layer captures; physical input and compositor acceptance remain open.
+
+| Theme | Previous pin | Updated pin |
+| --- | --- | --- |
+| Light | [Before](verification/arrowheads-before-light.png) | [After](verification/arrowheads-after-light.png) |
+| Dark | [Before](verification/arrowheads-before-dark.png) | [After](verification/arrowheads-after-dark.png) |
+
+The [GPUI arrow projection regression](../src/arrow_projection_tests.rs) also passes on the new pin at 1.5x scale. Straight, curved and elbow bodies/labels match the source projection with zero differing pixels in both themes, including text editing. This establishes those rendered cases only.
 
 `OPEN` means missing, observably different, or not yet verified. `Verified subset` means only the named tests establish the named behavior. A category closes only when its native interaction, file result, undo behavior, and corresponding agent commands pass the same acceptance scenario against the pinned upstream editor. Passing headless tests cannot close native interaction or visual work.
-
-The latest pin update broadens browser localStorage quota-error detection in the hosted web application. Native drawing persistence uses filesystem errors, and no imported runtime controller changed. The updater passed asset regeneration, typecheck, Bun tests and native tests. Only the font catalog’s recorded upstream commit changed; all nine font binaries and native metrics retained their previous hashes.
 
 ## Evidence already present
 
