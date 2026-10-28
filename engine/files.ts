@@ -61,7 +61,7 @@ export function parseDocument(input: unknown): SceneDocument {
   const elements = restored.map((element) => {
     const merged = { ...originals.get(element.id), ...element };
     // These legacy fields override their migrated replacements on next import.
-    for (const key of ["font", "rawText", "strokeSharpness", "boundElementIds"]) Reflect.deleteProperty(merged, key);
+    for (const key of ["font", "rawText", "strokeSharpness", "boundElementIds", "moveMidPointsWithElement"]) Reflect.deleteProperty(merged, key);
     return merged;
   });
   assertElementMetadata(elements);

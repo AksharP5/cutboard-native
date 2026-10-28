@@ -4,8 +4,8 @@ import { DocumentHistory, semanticDocumentHash } from "../engine/history";
 import type { SceneDocument } from "../engine/files";
 import {
   addElementsToFrame, convertToExcalidrawElements, getDefaultAppState, isArrowElement,
-  isFrameLikeElement, isTextElement, Scene, syncInvalidIndices,
-  type AppState, type ExcalidrawElementSkeleton,
+  isFrameLikeElement, isTextElement, Scene, syncInvalidIndices, renderEnvironment, pointFrom,
+  type AppState, type ExcalidrawElementSkeleton, type LocalPoint,
 } from "../engine/upstream";
 
 const rectangle = (id: string, x = 40, y = 40) => ({
@@ -13,7 +13,7 @@ const rectangle = (id: string, x = 40, y = 40) => ({
   backgroundColor: "#ff0000", fillStyle: "solid" as const,
 });
 function drawing(skeletons: ExcalidrawElementSkeleton[]): SceneDocument {
-  const elements = convertToExcalidrawElements(skeletons, { regenerateIds: false });
+  const elements = convertToExcalidrawElements(skeletons, { regenerateIds: false, renderEnvironment: renderEnvironment() });
   syncInvalidIndices(elements);
   return { type: "excalidraw", version: 2, source: "eraser-test", elements, files: {}, appState: {} };
 }
@@ -62,10 +62,11 @@ test("source erasure clears reciprocal arrow bindings and deletes frame contents
   for (const target of ["left", "arrow"] as const) {
     const document = drawing([
       { ...rectangle("left"), label: { text: "Label" } }, rectangle("right", 400),
-      { id: "arrow", type: "arrow", x: 120, y: 70, start: { id: "left" }, end: { id: "right" } },
+      { id: "arrow", type: "arrow", x: 120, y: 70, points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(280, 0)], start: { id: "left" }, end: { id: "right" } },
     ]);
     const scene = new Scene(document.elements), arrow = scene.getElement("arrow");
     if (!isArrowElement(arrow)) throw new Error("Missing bound arrow");
+    expect(arrow.startBinding?.elementId).toBe("left"); expect(arrow.endBinding?.elementId).toBe("right");
     const label = scene.getNonDeletedElements().find(isTextElement)!;
     const ids = target === "left" ? [target, label.id] : [target];
     expect(new Set(eraseElements(scene, ids))).toEqual(new Set(ids));

@@ -6,7 +6,7 @@ import { toBrandedType } from "@excalidraw/common";
 import {
   CaptureUpdateAction, Store, StoreDelta, StoreSnapshot, getObservedAppState,
   getDefaultAppState, cleanAppStateForExport, restoreAppState,
-  newElementWith, syncInvalidIndicesImmutable,
+  newElementWith, syncInvalidIndicesImmutable, renderEnvironment,
 } from "./upstream";
 import type { CaptureUpdateActionType } from "@excalidraw/element";
 import type { AppState, BinaryFiles } from "./upstream";
@@ -200,7 +200,7 @@ export class DocumentHistory {
       const entry = source.at(-offset)!;
       const elements = syncInvalidIndicesImmutable(result.elements);
       if (!elements) throw new Error("History could not normalize scene order.");
-      const [nextElements, nextAppState, visible] = entry.core.applyTo(elements, appState ?? { ...getDefaultAppState(), ...result.appState } as AppState, snapshot);
+      const [nextElements, nextAppState, visible] = entry.core.applyTo(elements, appState ?? { ...getDefaultAppState(), ...result.appState } as AppState, snapshot, renderEnvironment());
       const generated = [...nextElements.values()];
       assertElementMetadata(generated);
       appState = undefined;

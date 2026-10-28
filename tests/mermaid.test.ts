@@ -28,3 +28,15 @@ test("Mermaid image fallback is explicit and invalid source reports its real err
   await expect(parseMermaidElements("flowchart LR\nA[broken")).rejects.toThrow("Parse error");
   await expect(parseMermaidElements(" ")).rejects.toThrow("1 to 50000");
 }, 30_000);
+
+test("Pele sequence and swimlane imports remain editable local elements", async () => {
+  for (const [definition, labels] of [
+    ["sequenceDiagram\nAlice->>Bob: Ping\nBob-->>Alice: Pong", ["Alice", "Bob", "Ping", "Pong"]],
+    ["swimlane-beta LR\nsubgraph Customer\nA[Request]\nend\nsubgraph Support\nB[Reply]\nend\nA --> B", ["Request", "Reply"]],
+  ] as const) {
+    const result = await parseMermaidElements(definition);
+    expect(result.editable).toBe(true);
+    const text = new Set(result.elements.filter(element => element.type === "text").map(element => element.originalText));
+    for (const label of labels) expect(text.has(label)).toBe(true);
+  }
+}, 30_000);

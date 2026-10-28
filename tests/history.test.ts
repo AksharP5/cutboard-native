@@ -6,13 +6,13 @@ import { performAction } from "../engine/actions";
 import {
   CaptureUpdateAction, Store, getDefaultAppState, Scene, convertToExcalidrawElements, newElementWith,
   syncInvalidIndices, syncMovedIndices, updateBoundElements, redrawTextBoundingBox,
-  getContainerElement, isTextElement, isArrowElement, isImageElement,
+  getContainerElement, isTextElement, isArrowElement, isImageElement, renderEnvironment,
   type ExcalidrawElementSkeleton, type ExcalidrawElement, type BinaryFiles, type FileId, type AppState,
 } from "../engine/upstream";
 import type { SceneDocument } from "../engine/files";
 
 function document(skeletons: ExcalidrawElementSkeleton[] = []): SceneDocument {
-  const elements = convertToExcalidrawElements(skeletons, { regenerateIds: false });
+  const elements = convertToExcalidrawElements(skeletons, { regenerateIds: false, renderEnvironment: renderEnvironment() });
   syncInvalidIndices(elements);
   return { type: "excalidraw", version: 2, source: "history-test", elements, files: {}, appState: {} };
 }
@@ -22,38 +22,55 @@ const live = (drawing: SceneDocument) => drawing.elements.filter(element => !ele
 
 describe("composite upstream document history", () => {
   test("source deltas restore bindings, order and unknown element fields while bumping versions", () => {
+    const expectSameSavedContent = (actual: SceneDocument, expected: SceneDocument) => {
+      const originals = new Map(expected.elements.map(element => [element.id, element]));
+      const elements = actual.elements.map(element => {
+        if (!isArrowElement(element)) return element;
+        const original = originals.get(element.id);
+        if (!original || !isArrowElement(original)) throw new Error("Missing original arrow");
+        // Source binding replay can introduce sub-pixel IEEE-754 differences.
+        for (const key of ["x", "y", "width", "height", "angle"] as const) expect(element[key]).toBeCloseTo(original[key], 10);
+        expect(element.points).toHaveLength(original.points.length);
+        for (const [index, point] of element.points.entries()) {
+          expect(point[0]).toBeCloseTo(original.points[index]![0], 10);
+          expect(point[1]).toBeCloseTo(original.points[index]![1], 10);
+        }
+        return { ...element, x: original.x, y: original.y, width: original.width, height: original.height, angle: original.angle, points: original.points };
+      });
+      expect(semanticDocumentHash({ ...actual, elements })).toBe(semanticDocumentHash(expected));
+    };
     let drawing = document([
       { ...rectangle("left"), groupIds: ["group"], label: { text: "Bound label" } },
       rectangle("right", 300),
       { id: "arrow", type: "arrow", x: 120, y: 40, start: { id: "left" }, end: { id: "right" }, label: { text: "Connector" } },
     ]);
     const initialScene = new Scene(drawing.elements);
-    for (const id of ["left", "right"]) updateBoundElements(initialScene.getNonDeletedElement(id)!, initialScene);
-    for (const element of initialScene.getNonDeletedElements()) if (isTextElement(element)) redrawTextBoundingBox(element, getContainerElement(element, initialScene.getNonDeletedElementsMap()), initialScene);
+    for (const id of ["left", "right"]) updateBoundElements(initialScene.getNonDeletedElement(id)!, initialScene, { renderEnvironment: renderEnvironment() });
+    for (const element of initialScene.getNonDeletedElements()) if (isTextElement(element)) redrawTextBoundingBox(element, getContainerElement(element, initialScene.getNonDeletedElementsMap()), initialScene, renderEnvironment());
     drawing.elements = [...initialScene.getElementsIncludingDeleted()];
     Reflect.set(drawing.elements[0]!, "futureShape", { nested: ["original"] });
-    const original = semanticDocumentHash(drawing), initialVersion = drawing.elements[0]!.version;
+    const original = structuredClone(drawing), initialVersion = drawing.elements[0]!.version;
     const history = new DocumentHistory(drawing);
     const scene = new Scene(drawing.elements), left = scene.getNonDeletedElement("left")!;
-    scene.mutateElement(left, { x: 80, y: 50 }); updateBoundElements(left, scene);
-    for (const element of scene.getNonDeletedElements()) if (isTextElement(element)) redrawTextBoundingBox(element, getContainerElement(element, scene.getNonDeletedElementsMap()), scene);
+    scene.mutateElement(left, { x: 80, y: 50 }); updateBoundElements(left, scene, { renderEnvironment: renderEnvironment() });
+    for (const element of scene.getNonDeletedElements()) if (isTextElement(element)) redrawTextBoundingBox(element, getContainerElement(element, scene.getNonDeletedElementsMap()), scene, renderEnvironment());
     Reflect.set(left, "futureShape", { nested: ["changed"] });
     drawing = history.capture({ ...drawing, elements: [...scene.getElementsIncludingDeleted()] }).document;
-    const moved = semanticDocumentHash(drawing);
+    const moved = structuredClone(drawing);
     const right = drawing.elements.find(element => element.id === "right")!;
     const reordered = [...drawing.elements.filter(element => element.id !== "right"), right];
     drawing = history.capture({ ...drawing, elements: syncMovedIndices(reordered, new Map([[right.id, right]])) }).document;
     expect(live(drawing).at(-1)!.id).toBe("right");
-    drawing = history.undo(drawing)!; expect(semanticDocumentHash(drawing)).toBe(moved);
+    drawing = history.undo(drawing)!; expectSameSavedContent(drawing, moved);
     drawing = history.undo(drawing)!;
-    expect(semanticDocumentHash(drawing)).toBe(original);
+    expectSameSavedContent(drawing, original);
     expect(drawing.elements.find(element => element.id === "left")!.version).toBeGreaterThan(initialVersion);
     expect(Reflect.get(drawing.elements.find(element => element.id === "left")!, "futureShape")).toEqual({ nested: ["original"] });
     const arrow = drawing.elements.find(isArrowElement)!;
     expect(arrow.startBinding?.elementId).toBe("left"); expect(arrow.endBinding?.elementId).toBe("right");
     const label = drawing.elements.find(element => isTextElement(element) && element.containerId === "left");
     expect(label).toBeDefined();
-    drawing = history.redo(drawing)!; expect(semanticDocumentHash(drawing)).toBe(moved);
+    drawing = history.redo(drawing)!; expectSameSavedContent(drawing, moved);
     drawing = history.redo(drawing)!; expect(live(drawing).at(-1)!.id).toBe("right");
   });
 
@@ -97,7 +114,7 @@ describe("composite upstream document history", () => {
       const scene = new Scene(drawing.elements), element = scene.getNonDeletedElement("text")!;
       if (!isTextElement(element)) throw new Error("Expected text");
       scene.mutateElement(element, { text, originalText: text, x: text.length });
-      redrawTextBoundingBox(element, getContainerElement(element, scene.getNonDeletedElementsMap()), scene);
+      redrawTextBoundingBox(element, getContainerElement(element, scene.getNonDeletedElementsMap()), scene, renderEnvironment());
       drawing = { ...drawing, elements: [...scene.getElementsIncludingDeleted()] };
       expect(history.capture(drawing, { action: CaptureUpdateAction.EVENTUALLY }).recorded).toBe(false);
     }

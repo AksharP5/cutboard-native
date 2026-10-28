@@ -132,7 +132,7 @@ export class NativeActionSession {
     hasPendingGesture: () => false,
     finalize: () => { throw new EngineError("NATIVE_EFFECT_REQUIRED", "Autoshape finalization needs the native gesture owner."); },
   }) {}
-  readonly values: Record<string, unknown> = {};
+  readonly values: Record<string, unknown> = { renderEnvironment: renderEnvironment() };
   readonly app = strictHost(this.values, "app") as unknown as AppClassProperties;
   readonly duplicate = new AppDuplicate(this.app as unknown as ConstructorParameters<typeof AppDuplicate>[0], { getPointerCount: () => 0 });
   readonly wrap = new AppWrap(this.app as unknown as ConstructorParameters<typeof AppWrap>[0]);
