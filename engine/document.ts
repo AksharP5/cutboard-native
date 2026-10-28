@@ -2450,17 +2450,21 @@ export class DocumentStore {
       }
       case "duplicate": { const p = parseParams(method, input); return { ids: this.duplicate(p.ids, p.dx, p.dy) }; }
       case "group": {
-        const p = parseParams(method, input), groupId = randomUUID();
-        for (const el of this.selected(p.ids)) this.patch(el.id, { groupIds: [...el.groupIds, groupId] }, false);
+        const p = parseParams(method, input), groupId = randomUUID(), targets = this.selected(p.ids), scene = this.scene();
+        for (const el of targets) this.patch(el.id, { groupIds: [...el.groupIds, groupId] }, false, scene);
+        this.install(scene);
         return { groupId };
       }
       case "ungroup": {
-        const p = parseParams(method, input);
-        for (const el of this.selected(p.ids)) this.patch(el.id, { groupIds: el.groupIds.slice(0, -1) }, false);
+        const p = parseParams(method, input), targets = this.selected(p.ids), scene = this.scene();
+        for (const el of targets) this.patch(el.id, { groupIds: el.groupIds.slice(0, -1) }, false, scene);
+        this.install(scene);
         return {};
       }
       case "lock": case "unlock": {
-        const p = parseParams(method, input); for (const el of this.selected(p.ids)) this.patch(el.id, { locked: method === "lock" }, false); return {};
+        const p = parseParams(method, input), targets = this.selected(p.ids), scene = this.scene();
+        for (const el of targets) this.patch(el.id, { locked: method === "lock" }, false, scene);
+        this.install(scene); return {};
       }
       case "align": {
         const p = parseParams(method, input), scene = this.scene();
