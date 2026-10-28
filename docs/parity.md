@@ -510,6 +510,17 @@ Selection handles now reuse the snapshot's already-selected elements and element
 
 The transport now defers its initial subscription snapshot until command reconciliation and autosave finish, retaining validation while avoiding a discarded cloned snapshot. Three alternating comparisons attaching to a warm engine with 5,000 selected rectangles at roughness 0 measured subscribe-reply medians of 194.12–286.03 ms before and 119.46–131.22 ms after, with p95 ranges of 283.71–368.27 and 133.24–142.49 ms. Each used 10 warmups and 30 samples. The median of run medians fell from 225.59 to 127.38 ms. All 90 reply fingerprints matched after normalizing only process ID and drawing path. [Subscription checks](../tests/subscription.test.ts) reproduce four snapshots for two attachments before the fix and two afterward, and retain malformed-input/revision rejection and incremental/full-client compatibility. [The benchmark](../scripts/benchmark-attachment.ts) includes snapshot work, encoding, socket transport and reply parsing; it excludes engine/client startup, connection handshakes and native painting. This is a warm-engine attachment measurement, not cold startup or frame latency.
 
+Bulk `group`, `ungroup`, `lock` and `unlock` commands now reuse one upstream Scene per command instead of rebuilding it for every target. Three alternating baseline/patched process pairs used 256 selected rectangles, five warmup cycles and 20 measured cycles per pair. Median-of-trial-median command times were:
+
+| Command | Before | After |
+| --- | ---: | ---: |
+| Group | 307.64 ms | 56.13 ms |
+| Lock | 289.47 ms | 55.18 ms |
+| Unlock | 288.49 ms | 58.93 ms |
+| Ungroup | 299.67 ms | 52.47 ms |
+
+Across the four commands, trial medians ranged from 229.50–339.57 ms before and 33.74–70.80 ms after; p95 values ranged from 538.32–922.86 and 99.43–232.89 ms on the contended host. Sixteen-element controls overlapped for locking, unlocking and ungrouping, so this establishes the bulk-command improvement only. [The benchmark](../scripts/benchmark-bulk-edits.ts), run with `256`, measures `DocumentStore.execute`, including validation, rollback capture and history, while excluding snapshots, RPC and native paint. Twenty-nine before/after document/UI/revision/dirty/reply observations matched after normalizing generated group IDs, element timestamps and version nonces; element versions and all other document fields were retained. PNG exports were byte-identical. [Bulk edit regressions](../tests/bulk-edits.test.ts) cover bound labels, nested groups, duplicate IDs, one-step undo/redo, empty selections, missing/deleted IDs and atomic failed batches. This does not change source grouping algorithms or establish complete native grouping parity.
+
 Acceptance: measure startup, memory, input latency, request bytes, redraw/raster work, export cost, and undo on realistic image-heavy and large diagrams. Drag continuously while another client reads/edits, confirm bounded queues and responsive input, and run a sustained session. Fix measured costs with compact updates or coalesced pointer work before claiming native performance. Avoid a synthetic tiny scene as the only benchmark.
 
 ## Hosted and browser-specific behavior
