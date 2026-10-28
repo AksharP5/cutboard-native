@@ -159,7 +159,7 @@ export class DocumentStore {
   private fontPreview: (Awaited<ReturnType<typeof createFontPreview>> & { owner: string }) | null = null;
   private opacityPreview: { owner: string; previewId: string; opacity: number; revision: number; elements: ExcalidrawElement[] } | null = null;
   private clipboard: ExcalidrawElement[] = [];
-  private readonly imageSizes = new Map<string, { width: number; height: number }>();
+  private readonly imageSizes = new WeakMap<BinaryFiles[string], Pick<BinaryFiles[string], "dataURL" | "mimeType"> & { width: number; height: number }>();
   private readonly libraryPreviews = new Map<string, { signature: string; preview: { svg: string; width: number; height: number } }>();
   private readonly libraryStore: LibraryStore | undefined;
   private readonly localeStore: LocaleStore | undefined;
@@ -778,13 +778,20 @@ export class DocumentStore {
     if (position.positioning === "cursor") this.positionImages([{ id: result.ids[0]!, image }], position, frameId);
     return result;
   }
+  private imageSize(fileId: string) {
+    const file = this.document.files[fileId];
+    if (!file) return;
+    const cached = this.imageSizes.get(file);
+    if (cached && cached.dataURL === file.dataURL && cached.mimeType === file.mimeType) return cached;
+  }
   private appendImage(image: Awaited<ReturnType<typeof prepareImageFile>>, position: { x: number; y: number; width?: number; positioning?: "top-left" | "cursor" }, customData?: Record<string, unknown>) {
     const { fileId, width: naturalWidth, height: naturalHeight } = image;
     this.document.files = { ...this.document.files, [fileId]: this.document.files[fileId] ?? image.file };
     const width = position.positioning === "cursor" ? 100 / this.ui.zoom : position.width ?? Math.min(naturalWidth, 1024);
     const height = position.positioning === "cursor" ? width : width * naturalHeight / naturalWidth;
     const ids = this.create([{ type: "image", x: position.x, y: position.y, width, height, roundness: null, fileId, status: "saved", scale: [1, 1], ...(customData ? { customData } : {}) }]);
-    this.imageSizes.set(fileId, { width: naturalWidth, height: naturalHeight });
+    const file = this.document.files[fileId]!;
+    this.imageSizes.set(file, { dataURL: file.dataURL, mimeType: file.mimeType, width: naturalWidth, height: naturalHeight });
     return { ids, fileId };
   }
   private imageFrameAt(point: { x: number; y: number }) {
@@ -1099,7 +1106,7 @@ export class DocumentStore {
       updateFrameToHighlight: (frameToHighlight: AppState["frameToHighlight"]) => { if (state.frameToHighlight !== frameToHighlight) setState({ frameToHighlight }); },
       lassoTrail: { hasCurrentTrail: false, endPath: () => {} },
       imageCache: { get: (id: string) => {
-        const size = this.imageSizes.get(id);
+        const size = this.imageSize(id);
         return size ? { image: { naturalWidth: size.width, naturalHeight: size.height } } : undefined;
       } },
       maybeCacheVisibleGaps: (event: Parameters<typeof isSnappingEnabled>[0]["event"], selectedElements: Parameters<typeof getVisibleGaps>[1], recompute = false) => {
@@ -2247,10 +2254,10 @@ export class DocumentStore {
       if (method === "ui.pointer") {
         const croppingId = this.document.appState.croppingElementId;
         const image = croppingId ? this.document.elements.find(el => el.id === croppingId) : undefined;
-        if (image?.type === "image" && image.fileId && !this.imageSizes.has(image.fileId)) {
+        if (image?.type === "image" && image.fileId && !this.imageSize(image.fileId)) {
           const file = this.document.files[image.fileId];
           if (!file) throw new EngineError("NOT_FOUND", "The image source is missing.");
-          const decoded = await loadImage(file.dataURL); this.imageSizes.set(image.fileId, { width: decoded.width, height: decoded.height });
+          const decoded = await loadImage(file.dataURL); this.imageSizes.set(file, { dataURL: file.dataURL, mimeType: file.mimeType, width: decoded.width, height: decoded.height });
         }
         result = await this.pointer(pointer!, before, owner, freehandScene, sourcePointer);
         if (pointer!.phase === "down" && this.gesture) {
@@ -3274,7 +3281,7 @@ export class DocumentStore {
     }
     if (gesture.kind === "crop") {
       const el = gesture.before.document.elements.find(el => el.id === gesture.ids[0]);
-      const dimensions = el?.type === "image" && el.fileId ? this.imageSizes.get(el.fileId) : null;
+      const dimensions = el?.type === "image" && el.fileId ? this.imageSize(el.fileId) : null;
       if (el?.type === "image" && dimensions && gesture.handle && gesture.handle !== "rotation") {
         const map = new Map(this.document.elements.map(item => [item.id, item]));
         this.patch(el.id, cropElement(el, map, gesture.handle, dimensions.width, dimensions.height, x, y, { shouldMaintainAspectRatio: !!p.shift, shouldResizeFromCenter: !!p.alt }));
