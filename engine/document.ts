@@ -1420,7 +1420,7 @@ export class DocumentStore {
       throw error;
     }
   }
-  async execute(methodName: string, input: unknown = {}, context?: { clientId: string }, activation?: ToolActivation, freehandScene?: () => Scene, routedPointer?: FreehandEvent): Promise<unknown> {
+  async execute(methodName: string, input: unknown = {}, context?: { clientId: string; deferSubscriptionSnapshot?: boolean }, activation?: ToolActivation, freehandScene?: () => Scene, routedPointer?: FreehandEvent): Promise<unknown> {
     this.expireOpacityPreview();
     if (methodName === "ui.pointer_moves") {
       const { moves, expectedRevision } = parseParams("ui.pointer_moves", input);
@@ -1561,7 +1561,7 @@ export class DocumentStore {
     const enabled = ctrl ? !preference : preference;
     if ((state.isBindingEnabled ?? defaults.isBindingEnabled) !== enabled) this.document.appState = { ...state, isBindingEnabled: enabled };
   }
-  private async executeCommand(methodName: string, input: unknown = {}, context?: { clientId: string }, activation?: ToolActivation, freehandScene?: () => Scene, routedPointer?: FreehandEvent): Promise<unknown> {
+  private async executeCommand(methodName: string, input: unknown = {}, context?: { clientId: string; deferSubscriptionSnapshot?: boolean }, activation?: ToolActivation, freehandScene?: () => Scene, routedPointer?: FreehandEvent): Promise<unknown> {
     if (!validMethods.has(methodName)) throw new EngineError("METHOD_NOT_FOUND", `Unknown command: ${methodName}`);
     const method = methodName as Method;
     const params = parseParams(method, input);
@@ -2059,7 +2059,8 @@ export class DocumentStore {
         if (lockShortcut && !this.textSession) return this.execute("set_tool_lock", { locked: !this.ui.toolLocked }, context);
         break;
       }
-      case "subscribe": return this.snapshot();
+      // The transport snapshots after command reconciliation and autosave finish.
+      case "subscribe": return context?.deferSubscriptionSnapshot ? { revision: this.revision } : this.snapshot();
       case "get_state": return this.snapshot(parseParams("get_state", input).sinceRevision);
       case "get_selection": return { ids: [...this.ui.selectedIds], elements: clone(this.selected()) };
       case "get_scene": {
