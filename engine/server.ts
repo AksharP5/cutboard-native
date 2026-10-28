@@ -139,7 +139,7 @@ export async function startServer(options: { socket?: string; file?: string; aut
                 return;
               }
               if (request.method === "batch" && parseParams("batch", request.params).commands.some(command => isProjectMethod(command.method))) throw new EngineError("INVALID_PARAMS", "Project and page filesystem operations are not allowed inside a scene batch.");
-              let result = await store.execute(request.method, request.params, { clientId });
+              let result = await store.execute(request.method, request.params, { clientId, deferSubscriptionSnapshot: request.method === "subscribe" });
               if (request.method === "save") autosaveFailed = false;
               if (options.autosave !== false && !autosaveFailed && !store.hasPendingGesture && !store.ui.editingTextId && store.dirty && store.filePath === resolve(defaultDocumentPath())) {
                 try { await store.save({}); }

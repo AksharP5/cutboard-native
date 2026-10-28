@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { once } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createConnection } from "node:net";
@@ -29,6 +29,7 @@ test("incremental native subscriptions retain full clients and send only one dra
   const legacy = createConnection(server.socketPath);
   const nativeLines = createInterface({ input: native })[Symbol.asyncIterator]();
   const legacyLines = createInterface({ input: legacy })[Symbol.asyncIterator]();
+  const snapshots = spyOn(server.store, "snapshot");
   const next = async (lines: typeof nativeLines) => {
     const line = await lines.next();
     if (line.done) throw new Error("Subscription ended unexpectedly");
@@ -37,10 +38,14 @@ test("incremental native subscriptions retain full clients and send only one dra
   try {
     await Promise.all([once(native, "connect"), once(legacy, "connect")]);
     await client.call("create_elements", { elements: Array.from({ length: 1000 }, (_, index) => ({ id: `box-${index}`, type: "rectangle", x: index * 150, y: 0, width: 100, height: 80 })) });
+    await expect(client.call("subscribe", { incremental: "yes" })).rejects.toMatchObject({ code: "INVALID_PARAMS" });
+    await expect(client.call("subscribe", { expectedRevision: server.store.revision + 1 })).rejects.toMatchObject({ code: "REVISION_CONFLICT" });
+    expect(snapshots).not.toHaveBeenCalled();
     native.write(`${JSON.stringify({ id: 1, method: "subscribe", params: { incremental: true, embedPatches: true } })}\n`);
     legacy.write(`${JSON.stringify({ id: 2, method: "subscribe", params: {} })}\n`);
     const initial = (await next(nativeLines)).result!;
     expect((await next(legacyLines)).result!.revision).toBe(initial.revision);
+    expect(snapshots).toHaveBeenCalledTimes(2);
     await client.call("update_elements", { updates: [{ id: "box-0", fields: { x: 25 } }] });
     const changed = await next(nativeLines);
     const compatible = await next(legacyLines);
@@ -66,6 +71,7 @@ test("incremental native subscriptions retain full clients and send only one dra
     expect(navigation.layers.upsert).toEqual([]);
     expect(navigation.selectionOutlines).toEqual({upsert:[],removed:[]});
   } finally {
+    snapshots.mockRestore();
     native.destroy(); legacy.destroy(); client.close();
     await server.close();
     await rm(directory, { recursive: true, force: true });
