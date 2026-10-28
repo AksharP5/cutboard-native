@@ -4,10 +4,10 @@ import ts from "typescript";
 import { ELEMENT_SHIFT_TRANSLATE_AMOUNT, ELEMENT_TRANSLATE_AMOUNT, KEYS } from "@excalidraw/common";
 import { DocumentStore } from "../engine/document";
 import { History } from "@excalidraw/excalidraw/history";
-import { getDefaultAppState, isBindingElement, isArrowElement, isSimpleArrow, isBoundToContainer, LinearElementEditor, bindOrUnbindBindingElements, calculateFixedPointForNonElbowArrowBinding, newElement, Scene, Store, updateBoundElements, type AppState, type ExcalidrawElement } from "../engine/upstream";
+import { getDefaultAppState, isBindingElement, isArrowElement, isSimpleArrow, isBoundToContainer, LinearElementEditor, bindOrUnbindBindingElements, calculateFixedPointForNonElbowArrowBinding, newElement, Scene, Store, updateBoundElements, renderEnvironment, type AppState, type ExcalidrawElement } from "../engine/upstream";
 
 // Execute the pinned keyboard branch itself, independently of native orchestration.
-type SourceHost = { scene: Scene; state: AppState; getEffectiveGridSize(): number | null; setState(update: Partial<AppState>): void };
+type SourceHost = { scene: Scene; state: AppState; renderEnvironment: ReturnType<typeof renderEnvironment>; getEffectiveGridSize(): number | null; setState(update: Partial<AppState>): void };
 type SourceKey = (this: SourceHost, event: { key: string; shiftKey: boolean; preventDefault(): void }) => void;
 const sourceKeys = (async () => {
   const text = await Bun.file(new URL("../upstream/excalidraw/packages/excalidraw/components/App.tsx", import.meta.url)).text();
@@ -28,7 +28,7 @@ function oracle(store: DocumentStore) {
   const state: AppState = { ...getDefaultAppState(), ...store.document.appState, width: 1280, height: 800, offsetLeft: 0, offsetTop: 0,
     selectedElementIds: Object.fromEntries(store.ui.selectedIds.map(id => [id, true])), gridModeEnabled: store.ui.gridSize !== null, gridSize: store.ui.gridSize ?? 20 };
   const scene = new Scene(structuredClone(store.document.elements));
-  const host: SourceHost = { state, scene, getEffectiveGridSize: () => state.gridModeEnabled ? state.gridSize : null, setState(update) { this.state = { ...this.state, ...update }; } };
+  const host: SourceHost = { state, scene, renderEnvironment: renderEnvironment(), getEffectiveGridSize: () => state.gridModeEnabled ? state.gridSize : null, setState(update) { this.state = { ...this.state, ...update }; } };
   const strict = new Proxy(host, { get(target, key, receiver) {
     if (!(key in target)) throw new Error(`Unexpected source keyboard host property: ${String(key)}`);
     return Reflect.get(target, key, receiver);

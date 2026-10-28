@@ -33,12 +33,18 @@ test("arrow layer bounds retain the rough bar pixels painted by the full source 
     const native = createNativeCanvas(512, 512).getContext("2d");
     native.drawImage(await loadImage(Buffer.from(layer!.svg)), layer!.x, layer!.y);
     const actual = native.getImageData(0, 0, 512, 512).data;
-    const points = seed === 1 ? [[153, 168]] : [[146, 169], [147, 169]];
-    for (const [x, y] of points) {
-      const index = (y! * 512 + x!) * 4 + 3;
-      expect(expected[index]).toBeGreaterThan(0);
-      expect(actual[index], `seed ${seed} at ${x},${y}`).toBe(expected[index]);
+    let painted = 0, clipped = 0, missing = 0;
+    for (let index = 3; index < expected.length; index += 4) {
+      if (!expected[index]) continue;
+      painted++;
+      const pixel = (index - 3) / 4, x = pixel % 512, y = Math.floor(pixel / 512);
+      if (x < Math.floor(layer!.x) || y < Math.floor(layer!.y)
+        || x >= Math.ceil(layer!.x + layer!.width) || y >= Math.ceil(layer!.y + layer!.height)) clipped++;
+      if (expected[index]! >= 128 && !actual[index]) missing++;
     }
+    expect(painted).toBeGreaterThan(0);
+    expect(clipped, `seed ${seed} source ink outside native layer bounds`).toBe(0);
+    expect(missing, `seed ${seed} opaque source ink missing from native output`).toBe(0);
     expect(elements).toEqual(before);
   }
 });

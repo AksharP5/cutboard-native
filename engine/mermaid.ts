@@ -6,11 +6,13 @@ import { parseHTML } from "linkedom";
 import { z } from "zod";
 import { parseDocument } from "./files";
 import { EngineError, elementFieldsSchema } from "./protocol";
-import { convertToExcalidrawElements, type ExcalidrawElementSkeleton } from "./upstream";
+import { convertToExcalidrawElements, renderEnvironment, type ExcalidrawElementSkeleton } from "./upstream";
 import { chromiumExecutable } from "./chromium";
 
 const MAX_SOURCE = 50_000;
 const OUTPUT_LIMIT = 16 * 1024 * 1024;
+// Source skeleton arrows can have signed dimensions before normalization.
+const skeletonSchema = elementFieldsSchema.extend({ width: z.number().finite().optional(), height: z.number().finite().optional() });
 let bundle: Promise<string> | undefined;
 
 async function parserBundle() {
@@ -39,19 +41,19 @@ async function boundedOutput(stream: ReadableStream<Uint8Array>, limit: number) 
   } finally { reader.releaseLock(); }
 }
 
-/** Chromium supplies real SVG/CSS layout only for this one-shot import. */
+/** Chromium supplies the pinned parser's DOM APIs for this one-shot import. */
 export async function parseMermaidElements(definition: string, options: { fontSize?: number } = {}) {
   if (!definition.trim() || definition.length > MAX_SOURCE) throw new EngineError("INVALID_PARAMS", `Mermaid definition must contain 1 to ${MAX_SOURCE} characters`);
   const fontSize = z.number().finite().min(4).max(200).parse(options.fontSize ?? 20);
   const chromium = chromiumExecutable();
-  if (!chromium) throw new EngineError("MERMAID_HOST_UNAVAILABLE", "Mermaid import requires an existing Chromium executable for SVG layout");
+  if (!chromium) throw new EngineError("MERMAID_HOST_UNAVAILABLE", "Mermaid import requires an installed Chromium executable");
   const directory = await mkdtemp(join(tmpdir(), "cutboard-mermaid-"));
   try {
     bundle ??= parserBundle().catch(error => { bundle = undefined; throw error; });
     await Bun.write(join(directory, "parser.mjs"), await bundle);
     const runner = `import {parseMermaidToExcalidraw} from './parser.mjs';
       const finish = (value) => { const result = document.createElement('pre'); result.id = 'cutboard-result'; result.textContent = JSON.stringify(value); document.body.replaceChildren(result); };
-      try { const result = await parseMermaidToExcalidraw(${JSON.stringify(definition)}, {startOnLoad:false,maxEdges:500,maxTextSize:${MAX_SOURCE},themeVariables:{fontSize:${JSON.stringify(`${fontSize}px`)}}}); finish({ok:true,...result}); }
+      try { const result = await parseMermaidToExcalidraw(${JSON.stringify(definition)}, {maxEdges:500,maxTextSize:${MAX_SOURCE},themeVariables:{fontSize:${JSON.stringify(`${fontSize}px`)}}}); finish({ok:true,...result}); }
       catch(error) { finish({ok:false,error:String(error?.message ?? error)}); }`;
     await Bun.write(join(directory, "runner.mjs"), runner);
     await Bun.write(join(directory, "index.html"), `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src file:; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; object-src 'none'; frame-src 'none';"></head><body><script type="module" src="./runner.mjs"></script></body></html>`);
@@ -76,11 +78,11 @@ export async function parseMermaidElements(definition: string, options: { fontSi
     const text = document.getElementById("cutboard-result")?.textContent;
     if (!text) throw new EngineError("MERMAID_LAYOUT_FAILED", "Mermaid layout did not produce a result");
     const response = z.discriminatedUnion("ok", [
-      z.object({ ok: z.literal(true), elements: z.array(elementFieldsSchema).max(10_000), files: z.record(z.string(), z.unknown()).default({}) }),
+      z.object({ ok: z.literal(true), elements: z.array(skeletonSchema).max(10_000), files: z.record(z.string(), z.unknown()).default({}) }),
       z.object({ ok: z.literal(false), error: z.string() }),
     ]).parse(JSON.parse(text));
     if (!response.ok) throw new EngineError("MERMAID_PARSE_FAILED", response.error);
-    const elements = convertToExcalidrawElements(response.elements as ExcalidrawElementSkeleton[], { regenerateIds: true });
+    const elements = convertToExcalidrawElements(response.elements as ExcalidrawElementSkeleton[], { regenerateIds: true, renderEnvironment: renderEnvironment() });
     const files = z.record(z.string(), z.object({ created: z.number().finite().default(Date.now) }).passthrough()).parse(response.files);
     const scene = parseDocument({ type: "excalidraw", elements, files });
     return { elements: scene.elements, files: scene.files, editable: scene.elements.some(element => element.type !== "image") };

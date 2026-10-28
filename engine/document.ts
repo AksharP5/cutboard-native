@@ -623,9 +623,9 @@ export class DocumentStore {
     if (el.type === "text" && typeof parsed.data.text === "string" && parsed.data.originalText === undefined) parsed.data.originalText = parsed.data.text;
     const next = scene.mutateElement(el, parsed.data as ElementUpdate<ExcalidrawElement>);
     if (next.type === "text") {
-      redrawTextBoundingBox(next, next.containerId ? scene.getNonDeletedElementsMap().get(next.containerId) ?? null : null, scene);
+      redrawTextBoundingBox(next, next.containerId ? scene.getNonDeletedElementsMap().get(next.containerId) ?? null : null, scene, renderEnvironment());
     }
-    if (updateBindings && isNonDeletedElement(next)) updateBoundElements(next, scene);
+    if (updateBindings && isNonDeletedElement(next)) updateBoundElements(next, scene, { renderEnvironment: renderEnvironment() });
     if (!sharedScene) this.install(scene);
   }
   private create(fragments: Record<string, unknown>[]) {
@@ -650,7 +650,7 @@ export class DocumentStore {
       knownIds.add(id);
       return { x: 0, y: 0, ...fields.data, id };
     });
-    const elements = convertToExcalidrawElements(skeletons as ExcalidrawElementSkeleton[], { regenerateIds: false });
+    const elements = convertToExcalidrawElements(skeletons as ExcalidrawElementSkeleton[], { regenerateIds: false, renderEnvironment: renderEnvironment() });
     if (elements.length < fragments.length) throw new EngineError("INVALID_PARAMS", "Upstream could not construct every requested element.");
     for (const el of elements) {
       if (el.type === "text" && !fontFamilySchema.safeParse(el.fontFamily).success) throw new EngineError("INVALID_PARAMS", `Unsupported font family in generated text: ${el.fontFamily}`);
@@ -906,7 +906,7 @@ export class DocumentStore {
     return classify.call(selection, { altKey: !!p.alt, ctrlKey: !!p.ctrl, metaKey: !!p.ctrl, shiftKey: !!p.shift }, this.hits(p.x, p.y));
   }
   private selectionTool() {
-    const values = { state: this.appState(), scene: this.scene(), editorInterface: this.editorInterface() };
+    const values = { state: this.appState(), scene: this.scene(), editorInterface: this.editorInterface(), renderEnvironment: renderEnvironment() };
     return new AppSelectionTool(this.selectionHost(values) as unknown as ConstructorParameters<typeof AppSelectionTool>[0]);
   }
   private selectionHost(values: Record<string, unknown>) {
@@ -1086,7 +1086,7 @@ export class DocumentStore {
       Object.assign(updates, patch); state = { ...state, ...patch };
     };
     const values: Record<string, unknown> = {
-      get state() { return state; }, scene, props: { onDuplicate: undefined, gridModeEnabled: undefined }, editorInterface: this.editorInterface(),
+      get state() { return state; }, scene, props: { onDuplicate: undefined, gridModeEnabled: undefined }, editorInterface: this.editorInterface(), renderEnvironment: renderEnvironment(),
       setState,
       getEffectiveGridSize: () => state.gridModeEnabled ? state.gridSize : null,
       getTopLayerFrameAtSceneCoords: (...args: Parameters<SceneHitTest["getTopLayerFrameAtSceneCoords"]>) => new SceneHitTest(scene.getElementsIncludingDeleted(), state, { editorInterface: this.editorInterface(), frameNameBounds: element => layoutFrameLabel(element, state)?.bounds ?? null }).getTopLayerFrameAtSceneCoords(...args),
@@ -1139,7 +1139,7 @@ export class DocumentStore {
     let committing = false;
     let initialSelection: { kind: "range"; start: number; end: number } | null = null;
     const values = {
-      scene,
+      scene, renderEnvironment: renderEnvironment(),
       setState: (update: Partial<AppState>, callback?: () => void) => {
         if (typeof update === "function" || Object.keys(update).length) throw new EngineError("UPSTREAM_HOST_CHANGED", "Duplicate completion requires a new editor state update.");
         if (callback) callbacks.push(callback);
@@ -2464,13 +2464,13 @@ export class DocumentStore {
       }
       case "align": {
         const p = parseParams(method, input), scene = this.scene();
-        alignElements(this.selected(p.ids).filter(el => !el.isDeleted) as Parameters<typeof alignElements>[0], { axis: p.axis, position: p.position }, scene, this.appState());
+        alignElements(this.selected(p.ids).filter(el => !el.isDeleted) as Parameters<typeof alignElements>[0], { axis: p.axis, position: p.position }, scene, this.appState(), renderEnvironment());
         this.install(scene); return {};
       }
       case "distribute": {
         const p = parseParams(method, input), scene = this.scene();
         if (this.selected(p.ids).length < 3) throw new EngineError("INVALID_PARAMS", "Distribution requires at least three elements.");
-        distributeElements(this.selected(p.ids) as Parameters<typeof distributeElements>[0], scene.getElementsMapIncludingDeleted(), { axis: p.axis, space: "between" }, this.appState(), scene);
+        distributeElements(this.selected(p.ids) as Parameters<typeof distributeElements>[0], scene.getElementsMapIncludingDeleted(), { axis: p.axis, space: "between" }, this.appState(), scene, renderEnvironment());
         this.install(scene); return {};
       }
       case "reorder": {
@@ -2498,7 +2498,7 @@ export class DocumentStore {
           this.patch(text.id, { containerId: container.id, textAlign: "center", verticalAlign: "middle" }, false);
           this.patch(container.id, { boundElements: [...(container.boundElements ?? []).filter(item => item.type !== "text"), { id: text.id, type: "text" }] }, false);
           const scene = this.scene(), bound = scene.getNonDeletedElementsMap().get(text.id);
-          if (bound?.type === "text") redrawTextBoundingBox(bound, scene.getNonDeletedElementsMap().get(container.id) ?? null, scene);
+          if (bound?.type === "text") redrawTextBoundingBox(bound, scene.getNonDeletedElementsMap().get(container.id) ?? null, scene, renderEnvironment());
           this.install(scene);
           const frame = container.frameId ? this.document.elements.find(element => element.id === container.frameId) : undefined;
           if (frame && isFrameLikeElement(frame)) this.document.elements = addElementsToFrame(this.document.elements, [container, this.require(text.id)], frame);
@@ -2517,7 +2517,7 @@ export class DocumentStore {
         const positive = horizontal ? target.x >= source.x : target.y >= source.y;
         bindBindingElementToFixedPoint(arrow, source, "start", horizontal ? [positive ? 1 : 0, 0.5] : [0.5, positive ? 1 : 0], scene);
         bindBindingElementToFixedPoint(arrow, target, "end", horizontal ? [positive ? 0 : 1, 0.5] : [0.5, positive ? 0 : 1], scene);
-        updateBoundElements(source, scene); updateBoundElements(target, scene); this.install(scene);
+        updateBoundElements(source, scene, { renderEnvironment: renderEnvironment() }); updateBoundElements(target, scene, { renderEnvironment: renderEnvironment() }); this.install(scene);
         if (p.label) this.apply("add_text", { text: p.label, containerId: arrow.id });
         return { ids, arrowId: arrow.id };
       }
@@ -3486,7 +3486,7 @@ export class DocumentStore {
       const amount = gridSize ? p.shift ? ELEMENT_TRANSLATE_AMOUNT : gridSize : p.shift ? ELEMENT_SHIFT_TRANSLATE_AMOUNT : ELEMENT_TRANSLATE_AMOUNT;
       for (const element of selected) {
         scene.mutateElement(element, { x: element.x + (key.endsWith("left") ? -amount : key.endsWith("right") ? amount : 0), y: element.y + (key.endsWith("up") ? -amount : key.endsWith("down") ? amount : 0) }, { informMutation: false, isDragging: false });
-        updateBoundElements(element, scene, { simultaneouslyUpdated: selected });
+        updateBoundElements(element, scene, { simultaneouslyUpdated: selected, renderEnvironment: renderEnvironment() });
       }
       scene.triggerUpdate();
       this.install(scene);

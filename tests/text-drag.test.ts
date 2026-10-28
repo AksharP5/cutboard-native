@@ -221,7 +221,7 @@ test("new text reset captures pending creation and typing in the same upstream h
 
   const scene=new Scene([]), environment=renderEnvironment();
   let sourceState=structuredClone(state);
-  const host=new Proxy({scene,get state(){return sourceState;}},{get(target,key,receiver){
+  const host=new Proxy({scene,renderEnvironment:environment,get state(){return sourceState;}},{get(target,key,receiver){
     if(!Reflect.has(target,key))throw new Error(`Unexpected source history host ${String(key)}`);
     return Reflect.get(target,key,receiver);
   }}) as unknown as ConstructorParameters<typeof Store>[0];
