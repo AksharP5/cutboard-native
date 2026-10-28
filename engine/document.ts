@@ -602,8 +602,14 @@ export class DocumentStore {
   private install(scene: Scene) { this.document.elements = [...scene.getElementsIncludingDeleted()]; }
   private selected(ids?: string[], includeBound = true) {
     const wanted = new Set(ids ?? this.ui.selectedIds);
-    for (const id of wanted) if (!this.document.elements.some(el => el.id === id && !el.isDeleted)) throw new EngineError("NOT_FOUND", `Unknown element: ${id}`);
-    return this.document.elements.filter(el => !el.isDeleted && (wanted.has(el.id) || includeBound && "containerId" in el && el.containerId !== null && wanted.has(el.containerId)));
+    const missing = new Set(wanted);
+    const elements = this.document.elements.filter(el => {
+      if (el.isDeleted) return false;
+      missing.delete(el.id);
+      return wanted.has(el.id) || includeBound && "containerId" in el && el.containerId !== null && wanted.has(el.containerId);
+    });
+    if (missing.size) throw new EngineError("NOT_FOUND", `Unknown element: ${missing.values().next().value}`);
+    return elements;
   }
   private movingElements() {
     return [...new Map(this.selected().flatMap(el => isFrameLikeElement(el) ? [el, ...getFrameChildren(this.document.elements, el.id)] : [el]).map(el => [el.id, el])).values()];
