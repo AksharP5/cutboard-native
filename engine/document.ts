@@ -4,6 +4,7 @@ import { executionOrigin } from "./runtime-origin";
 import { chmod, mkdir, open as openFile, readFile, rename, unlink } from "node:fs/promises";
 import { dirname, extname, resolve } from "node:path";
 import { NativeActionSession, actionManifest, contextMenuActions, performAction, resolveShortcut } from "./actions";
+import { bindTextToContainer } from "@excalidraw/excalidraw/actions/actionBoundText";
 import { EngineError, assertElementMetadata, canonicalFilePath, editableDocumentPath, recoveryJournalPath, recoveryJournalSchema, commandManifest, commandSchemas, tools, elementFieldsSchema, fontFamilySchema, frameChildrenSchema, parseParams, type Method, type Params } from "./protocol";
 import { NativeLaser } from "./laser";
 import { NativeEraser, eraseElements } from "./eraser";
@@ -2507,15 +2508,18 @@ export class DocumentStore {
       }
       case "add_text": {
         const p = parseParams(method, input);
+        if (p.style && "containerId" in p.style) throw new EngineError("INVALID_PARAMS", "Use the containerId parameter to bind text.");
+        const container = p.containerId ? this.require(p.containerId) : null;
+        if (container && !isTextBindableContainer(container)) throw new EngineError("INVALID_PARAMS", "This element cannot contain bound text.");
+        if (container && getBoundTextElement(container, new Map(this.document.elements.filter(isNonDeletedElement).map(element => [element.id, element])))) throw new EngineError("INVALID_PARAMS", "This element already has a label.");
         const ids = this.create([{ type: "text", x: p.x ?? 0, y: p.y ?? 0, text: p.text, ...p.style }]);
-        if (p.containerId) {
-          const container = this.require(p.containerId), text = this.require(ids[0]!);
+        if (container) {
+          const scene = this.scene(), state = this.appState(), text = this.require(ids[0]!);
           if (text.type !== "text") throw new EngineError("INVALID_PARAMS", "Expected text.");
-          this.patch(text.id, { containerId: container.id, textAlign: "center", verticalAlign: "middle" }, false);
-          this.patch(container.id, { boundElements: [...(container.boundElements ?? []).filter(item => item.type !== "text"), { id: text.id, type: "text" }] }, false);
-          const scene = this.scene(), bound = scene.getNonDeletedElementsMap().get(text.id);
-          if (bound?.type === "text") redrawTextBoundingBox(bound, scene.getNonDeletedElementsMap().get(container.id) ?? null, scene, renderEnvironment());
-          this.install(scene);
+          const result = bindTextToContainer(scene.getElementsIncludingDeleted(), state, text, container as Parameters<typeof bindTextToContainer>[3], this.selectionHost({ scene, renderEnvironment: renderEnvironment() }) as unknown as AppClassProperties);
+          if (!result) throw new EngineError("UPSTREAM_HOST_CHANGED", "Text binding did not return its source result.");
+          this.document.elements = [...(result.elements ?? scene.getElementsIncludingDeleted())];
+          this.setSelection({ ...state, ...result.appState });
           const frame = container.frameId ? this.document.elements.find(element => element.id === container.frameId) : undefined;
           if (frame && isFrameLikeElement(frame)) this.document.elements = addElementsToFrame(this.document.elements, [container, this.require(text.id)], frame);
         }
