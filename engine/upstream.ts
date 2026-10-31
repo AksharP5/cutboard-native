@@ -27,8 +27,9 @@ const catalog = z.object({ fonts: z.array(z.object({ upstreamFamily: z.string(),
   JSON.parse(readFileSync(new URL("../assets/fonts/catalog.json", import.meta.url), "utf8")),
 );
 const fontAliases = new Map(catalog.fonts.map(font => [font.upstreamFamily, font.family]));
+export const nativeFontFiles = new Map(catalog.fonts.map(font => [font.upstreamFamily, new URL(`../assets/fonts/${font.path}`, import.meta.url)]));
 for (const font of catalog.fonts) {
-  const path = fileURLToPath(new URL(`../assets/fonts/${font.path}`, import.meta.url));
+  const path = fileURLToPath(nativeFontFiles.get(font.upstreamFamily)!);
   if (!GlobalFonts.registerFromPath(path, font.family)) throw new Error(`Cannot load upstream font ${font.upstreamFamily}`);
 }
 
