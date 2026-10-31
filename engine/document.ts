@@ -672,9 +672,10 @@ export class DocumentStore {
     });
     const elements = convertToExcalidrawElements(skeletons as ExcalidrawElementSkeleton[], { regenerateIds: false, renderEnvironment: renderEnvironment() });
     if (elements.length < fragments.length) throw new EngineError("INVALID_PARAMS", "Upstream could not construct every requested element.");
+    const skeletonMap = new Map(skeletons.map(item => [item.id, item]));
     for (const el of elements) {
       if (el.type === "text" && !fontFamilySchema.safeParse(el.fontFamily).success) throw new EngineError("INVALID_PARAMS", `Unsupported font family in generated text: ${el.fontFamily}`);
-      const raw = skeletons.find(item => item.id === el.id);
+      const raw = skeletonMap.get(el.id);
       if (raw) for (const [key, value] of Object.entries(raw)) if (!(key in el)) Reflect.set(el, key, value);
     }
     assertElementMetadata(elements);
