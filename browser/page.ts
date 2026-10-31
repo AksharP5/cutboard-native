@@ -1,6 +1,7 @@
 import type { layoutEmbeds } from "../engine/embed-layout";
 
 type Plan = ReturnType<typeof layoutEmbeds>[number];
+export type UpdatePlan = Omit<Plan, "resolution"> & { resolution?: Plan["resolution"] };
 type Mounted = {
   container: HTMLDivElement;
   inner: HTMLDivElement;
@@ -22,7 +23,7 @@ const youtubeStates = new Map<string, number>();
 const driveAutoplayed = new WeakSet<HTMLIFrameElement>();
 let activeId: string | null = null;
 
-function mount(plan: Plan): Mounted {
+function mount(plan: UpdatePlan): Mounted {
   const container = document.createElement("div");
   const inner = document.createElement("div");
   const outer = document.createElement("div");
@@ -51,7 +52,7 @@ function streamInto(view: Mounted) {
   view.streamSequence = stream.sequence;
 }
 
-function update(plans: Plan[], nextActiveId: string | null) {
+function update(plans: UpdatePlan[], nextActiveId: string | null) {
   const retained = new Set(plans.map(plan => plan.id));
   for (const [id, view] of mounted) if (!retained.has(id)) {
     view.container.remove(); mounted.delete(id); youtubeStates.delete(id);
@@ -60,7 +61,10 @@ function update(plans: Plan[], nextActiveId: string | null) {
   for (const [index, plan] of plans.entries()) {
     let view = mounted.get(plan.id);
     if (!view && !plan.visible) continue;
-    if (!view) { view = mount(plan); mounted.set(plan.id, view); }
+    if (!view) {
+      if (!plan.resolution) throw new Error(`New visible embed has no content: ${plan.id}`);
+      view = mount(plan); mounted.set(plan.id, view);
+    }
     const { container, inner, outer, content, iframe, pending } = view;
     view.interactive = plan.interactive !== false;
     view.locked = plan.locked;
@@ -70,26 +74,28 @@ function update(plans: Plan[], nextActiveId: string | null) {
       view.pendingMarkup = plan.pendingMarkup;
     }
     pending.hidden = !plan.pendingOverlay;
-    const { attributes } = plan.resolution;
-    iframe.title = attributes.title;
-    iframe.setAttribute("sandbox", attributes.sandbox);
-    iframe.setAttribute("allow", attributes.allow);
-    iframe.allowFullscreen = attributes.allowFullScreen;
-    iframe.referrerPolicy = attributes.referrerPolicy;
-    iframe.setAttribute("scrolling", attributes.scrolling);
-    const source = JSON.stringify(plan.resolution.content);
-    if (source !== view.source) {
-      view.loaded = false; view.streamSequence = 0;
-      const body = plan.resolution.content;
-      if (body.type === "document") {
-        iframe.removeAttribute("src"); iframe.srcdoc = body.html;
-      } else {
-        iframe.removeAttribute("srcdoc"); iframe.src = body.link;
+    if (plan.resolution) {
+      const { attributes } = plan.resolution;
+      iframe.title = attributes.title;
+      iframe.setAttribute("sandbox", attributes.sandbox);
+      iframe.setAttribute("allow", attributes.allow);
+      iframe.allowFullscreen = attributes.allowFullScreen;
+      iframe.referrerPolicy = attributes.referrerPolicy;
+      iframe.setAttribute("scrolling", attributes.scrolling);
+      const source = JSON.stringify(plan.resolution.content);
+      if (source !== view.source) {
+        view.loaded = false; view.streamSequence = 0;
+        const body = plan.resolution.content;
+        if (body.type === "document") {
+          iframe.removeAttribute("src"); iframe.srcdoc = body.html;
+        } else {
+          iframe.removeAttribute("srcdoc"); iframe.src = body.link;
+        }
+        view.source = source;
+        youtubeStates.delete(plan.id); driveAutoplayed.delete(iframe);
       }
-      view.source = source;
-      youtubeStates.delete(plan.id); driveAutoplayed.delete(iframe);
+      view.stream = plan.resolution.generationStream;
     }
-    view.stream = plan.resolution.generationStream;
     streamInto(view);
     container.style.transform = plan.visible ? `translate(${plan.x}px,${plan.y}px) scale(${plan.zoom})` : "none";
     container.style.display = plan.visible ? "block" : "none";

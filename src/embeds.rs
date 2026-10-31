@@ -246,6 +246,46 @@ pub struct Browser {
     focus_target: Option<crate::browser_popups::Target>,
 }
 
+fn embed_updates(plans: &Value, previous: &Value) -> Value {
+    let Some(plans) = plans.as_array() else {
+        return plans.clone();
+    };
+    let previous: HashMap<_, _> = previous
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|plan| Some((plan["id"].as_str()?, plan)))
+        .collect();
+    Value::Array(
+        plans
+            .iter()
+            .map(|plan| {
+                let Some(fields) = plan.as_object() else {
+                    return plan.clone();
+                };
+                let reusable = plan["id"]
+                    .as_str()
+                    .and_then(|id| previous.get(id))
+                    .is_some_and(|previous| {
+                        // Offscreen embeds may not have mounted yet.
+                        previous["resolution"] == plan["resolution"]
+                            && (plan["visible"] != true || previous["visible"] == true)
+                    });
+                if !reusable {
+                    return plan.clone();
+                }
+                Value::Object(
+                    fields
+                        .iter()
+                        .filter(|(key, _)| key.as_str() != "resolution")
+                        .map(|(key, value)| (key.clone(), value.clone()))
+                        .collect(),
+                )
+            })
+            .collect(),
+    )
+}
+
 impl Browser {
     pub fn presentation(&self) -> Presentation {
         Presentation {
@@ -412,6 +452,10 @@ impl Browser {
             .as_ref()
             .is_none_or(|scene| scene[0] != *plans || scene[1].as_str() != active)
         {
+            let update = self
+                .scene
+                .as_ref()
+                .map(|scene| Value::Array(vec![embed_updates(plans, &scene[0]), json!(active)]));
             let scene = json!([plans, active]);
             let active_changed = active != self.active_id.as_deref();
             if (active_changed || self.scene.is_none())
@@ -428,7 +472,7 @@ impl Browser {
             }
             self.client.send(
                 "evaluate",
-                json!({"script":format!("window.cutboardEmbeds.update(...{})",scene)}),
+                json!({"script":format!("window.cutboardEmbeds.update(...{})",update.as_ref().unwrap_or(&scene))}),
             )?;
             if active_changed && let Some(id) = active {
                 self.client.send("evaluate", json!({"script":format!("window.cutboardEmbeds.activate({})",serde_json::to_string(id)?)}))?;
@@ -690,6 +734,98 @@ mod tests {
             },
             receiver,
         )
+    }
+    fn scene_command(receiver: &mpsc::Receiver<Value>) -> Value {
+        let command = receiver
+            .try_iter()
+            .find(|command| {
+                command["method"] == "evaluate"
+                    && command["params"]["script"].as_str().is_some_and(|script| {
+                        script.starts_with("window.cutboardEmbeds.update(...")
+                    })
+            })
+            .expect("Missing embed scene update");
+        let script = command["params"]["script"].as_str().unwrap();
+        serde_json::from_str(
+            script
+                .strip_prefix("window.cutboardEmbeds.update(...")
+                .unwrap()
+                .strip_suffix(')')
+                .unwrap(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn embed_layout_updates_retain_resolution_until_visibility_or_content_changes() {
+        let (mut browser, receiver) = frame_browser();
+        let mut plans = json!([
+            {"id":"visible","visible":true,"x":10,"futureField":{"preserved":true},"resolution":{"content":{"type":"document","html":"<input>"}}},
+            {"id":"offscreen","visible":false,"x":1000,"resolution":{"content":{"type":"document","html":"<table>"}}}
+        ]);
+        plans[0]["resolution"]["content"]["html"] =
+            json!(format!("<input><!--{}-->", "x".repeat(512 * 1024)));
+        browser.sync(1., 1., 1., &plans, None, false).unwrap();
+        let initial = scene_command(&receiver);
+        assert!(serde_json::to_vec(&initial).unwrap().len() > 512 * 1024);
+        assert_eq!(initial, json!([plans, null]));
+        plans[0]["x"] = json!(20);
+        browser
+            .sync(1., 1., 1., &plans, Some("visible"), false)
+            .unwrap();
+        let update = scene_command(&receiver);
+        assert!(serde_json::to_vec(&update).unwrap().len() < 1024);
+        assert_eq!(update[1], "visible");
+        assert_eq!(update[0][0]["x"], 20);
+        assert_eq!(update[0][0]["futureField"], plans[0]["futureField"]);
+        assert!(update[0][0].get("resolution").is_none());
+        assert!(update[0][1].get("resolution").is_none());
+        plans[1]["visible"] = json!(true);
+        browser
+            .sync(1., 1., 1., &plans, Some("visible"), false)
+            .unwrap();
+        let update = scene_command(&receiver);
+        assert_eq!(update[0][1]["resolution"], plans[1]["resolution"]);
+        assert!(update[0][0].get("resolution").is_none());
+        plans[0]["resolution"]["generationStream"] = json!({"sequence":1,"html":"partial"});
+        browser
+            .sync(1., 1., 1., &plans, Some("visible"), false)
+            .unwrap();
+        assert_eq!(
+            scene_command(&receiver)[0][0]["resolution"],
+            plans[0]["resolution"]
+        );
+        plans[0]["resolution"]["content"]["html"] = json!("<input value=changed>");
+        plans[0]["visible"] = json!(false);
+        browser
+            .sync(1., 1., 1., &plans, Some("visible"), false)
+            .unwrap();
+        assert_eq!(
+            scene_command(&receiver)[0][0]["resolution"],
+            plans[0]["resolution"]
+        );
+        plans[0]["visible"] = json!(true);
+        browser
+            .sync(1., 1., 1., &plans, Some("visible"), false)
+            .unwrap();
+        assert_eq!(
+            scene_command(&receiver)[0][0]["resolution"],
+            plans[0]["resolution"]
+        );
+        plans.as_array_mut().unwrap().swap(0, 1);
+        browser
+            .sync(1., 1., 1., &plans, Some("visible"), false)
+            .unwrap();
+        let update = scene_command(&receiver);
+        assert_eq!(update[0][0]["id"], "offscreen");
+        assert!(update[0][0].get("resolution").is_none());
+        assert!(update[0][1].get("resolution").is_none());
+        browser.sync(1., 1., 1., &json!([]), None, false).unwrap();
+        assert_eq!(scene_command(&receiver)[0], json!([]));
+        browser.sync(1., 1., 1., &plans, None, false).unwrap();
+        assert_eq!(scene_command(&receiver)[0], plans);
+        browser.sync(2., 1., 1., &plans, None, false).unwrap();
+        assert_eq!(scene_command(&receiver)[0], plans);
     }
     #[test]
     fn unpainted_popup_switches_do_not_retain_retired_cpu_frames() {
