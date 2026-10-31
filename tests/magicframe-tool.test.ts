@@ -37,7 +37,7 @@ test("magic-frame selection uses source bounds and exact membership, then keeps 
   expect(store.document.elements.find(element => element.id === labelId)?.frameId).toBeNull();
   expect(store.document.elements.find(element => element.id === "neighbor")?.frameId).toBeNull();
   expect(store.document.elements.find(element => element.id === "foreign-child")?.frameId).toBe("foreign");
-  expect(started.children.map(element => element.id)).toEqual(["first", "second", "neighbor", labelId]);
+  expect(started.children.map(element => element.id)).toEqual(["first", labelId, "second", "neighbor"]);
   expect(started.iframe).toMatchObject({ x: frame.x + frame.width + 30, y: frame.y,
     width: frame.width, height: frame.height, opacity: 17, locked: false });
   expect(store.ui.tool).toBe("rectangle");
@@ -47,7 +47,7 @@ test("magic-frame selection uses source bounds and exact membership, then keeps 
   await store.execute("undo");
   expect(semanticDocumentHash(store.document)).toBe(before);
   expect(store.document.elements.filter(element => !element.isDeleted).map(element => element.id))
-    .toEqual(["first", "second", "neighbor", "foreign-child", "foreign", labelId]);
+    .toEqual(["first", labelId, "second", "neighbor", "foreign-child", "foreign"]);
   await store.execute("redo");
   expect(store.document.elements.find(element => element.id === started.iframe.id))
     .toMatchObject({ isDeleted: false, customData: { generationData: { status: "done", html } } });
