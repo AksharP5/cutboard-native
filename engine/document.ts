@@ -98,7 +98,7 @@ type SelectionBox = { element: NonNullable<AppState["selectionElement"]>; pointe
 type Gesture = { before: SavedState; x: number; y: number; ids: string[]; kind: "move" | "create" | "freehand" | "draw-shape" | "marquee" | "erase" | "resize" | "rotate" | "vertex" | "midpoint" | "label" | "lasso" | "bucket" | "crop" | "text"; owner?: string; pointerId?: number; pointerType?: "mouse" | "pen" | "touch"; draftId?: string; corner?: number; pointIndex?: number; moved?: boolean; handle?: Parameters<typeof transformElements>[1]; resizeOffset?: readonly [number, number]; pointerOrigin?: { x: number; y: number }; points?: [number, number][]; cycleTargetId?: string; selectionPointer?: DraggedSelectionState; selectionBox?: SelectionBox; labelPointer?: Pick<PointerDownState, "origin"> & { hit: Pick<PointerDownState["hit"], "arrowLabel">; drag: Pick<PointerDownState["drag"], "hasOccurred"> } };
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 const clone = <T>(value: T): T => structuredClone(value);
-const contentMethods = new Set(["create_elements", "update_elements", "delete_elements", "cut", "paste", "chart_insert", "bucket_fill", "crop_image", "uncrop_image", "connect", "add_text", "add_points", "delete_points", "duplicate", "group", "ungroup", "align", "distribute", "reorder", "lock", "unlock", "set_style", "library_insert", "batch"]);
+const contentMethods = new Set(["create_elements", "update_elements", "delete_elements", "cut", "paste", "chart_insert", "bucket_fill", "crop_image", "uncrop_image", "uncrop_images", "connect", "add_text", "add_points", "delete_points", "duplicate", "group", "ungroup", "align", "distribute", "reorder", "lock", "unlock", "set_style", "library_insert", "batch"]);
 const validMethods = new Set(Object.keys(commandSchemas));
 function assertMutableElementFields(fields: Record<string, unknown>) {
   if (["id", "type", "index", "version", "versionNonce", "updated"].some(key => key in fields)) throw new EngineError("INVALID_PARAMS", "Element identity, ordering, and version fields are managed by the engine; use create or reorder.");
@@ -633,6 +633,20 @@ export class DocumentStore {
     }
     if (updateBindings && isNonDeletedElement(next)) updateBoundElements(next, scene, { renderEnvironment: renderEnvironment() });
     if (!sharedScene) this.install(scene);
+  }
+  private uncropImages(ids: string[]) {
+    const images = this.selected(ids, false).map(element => {
+      if (element.type !== "image") throw new EngineError("INVALID_PARAMS", "Uncrop requires an image element.");
+      return element;
+    });
+    if (!images.length) return [];
+    const scene = this.scene(), map = scene.getNonDeletedElementsMap();
+    for (const image of images) {
+      const restored = getUncroppedImageElement(image, map);
+      this.patch(image.id, { x: restored.x, y: restored.y, width: restored.width, height: restored.height, crop: null }, true, scene);
+    }
+    this.install(scene);
+    return images.map(image => image.id);
   }
   private create(fragments: Record<string, unknown>[]) {
     const knownIds = new Set(this.document.elements.map(el => el.id));
@@ -2355,12 +2369,10 @@ export class DocumentStore {
         this.patch(el.id, updates); return { id: el.id };
       }
       case "uncrop_image": {
-        const p = parseParams(method, input), el = this.require(p.id);
-        if (el.type !== "image") throw new EngineError("INVALID_PARAMS", "Uncrop requires an image element.");
-        const map = new Map(this.document.elements.map(item => [item.id, item]));
-        const restored = getUncroppedImageElement(el, map);
-        this.patch(el.id, { x: restored.x, y: restored.y, width: restored.width, height: restored.height, crop: null }); return { id: el.id };
+        const p = parseParams(method, input);
+        this.uncropImages([p.id]); return { id: p.id };
       }
+      case "uncrop_images": return { ids: this.uncropImages(parseParams(method, input).ids) };
       case "create_elements": return { ids: this.create(parseParams(method, input).elements) };
       case "update_elements": {
         const p = parseParams(method, input);

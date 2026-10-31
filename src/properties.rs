@@ -5,6 +5,10 @@ use std::collections::HashSet;
 use super::Editor;
 use super::properties_generated::{ACTION_ICONS, PROPERTY_ICONS, STROKE_WIDTHS};
 
+#[cfg(test)]
+#[path = "crop_reset_tests.rs"]
+mod crop_reset_tests;
+
 impl Editor {
     pub(super) fn property_button(
         &self,
@@ -998,11 +1002,26 @@ pub fn inspector(editor: &Editor, cx: &mut Context<Editor>) -> Div {
                 advanced = advanced.child(action(editor, cx, "togglePolygon", "Close polygon"));
             }
             if image {
-                advanced = advanced.child(editor.button("uncrop-image", "Reset crop", false).block_mouse_except_scroll().px_2().py_1().on_click(cx.listener(|editor, _, _, _| {
-                    let commands = editor.elements().filter(|element| element["type"] == "image" && element["id"].as_str().is_some_and(|id| editor.ids().iter().any(|selected| selected == id)))
-                        .map(|element| json!({"method":"uncrop_image","params":{"id":element["id"]}})).collect::<Vec<_>>();
-                    if !commands.is_empty() { editor.client.send("batch", json!({"commands":commands})); }
-                })));
+                advanced = advanced.child(
+                    editor
+                        .button("uncrop-image", "Reset crop", false)
+                        .debug_selector(|| "uncrop-image".to_owned())
+                        .block_mouse_except_scroll()
+                        .px_2()
+                        .py_1()
+                        .on_click(cx.listener(|editor, _, _, _| {
+                            let selected = editor.ids().into_iter().collect::<HashSet<_>>();
+                            let ids = editor
+                                .elements()
+                                .filter(|element| element["type"] == "image")
+                                .filter_map(|element| element["id"].as_str())
+                                .filter(|id| selected.contains(*id))
+                                .collect::<Vec<_>>();
+                            if !ids.is_empty() {
+                                editor.client.send("uncrop_images", json!({"ids":ids}));
+                            }
+                        })),
+                );
             }
             if frame {
                 advanced = advanced.child(
