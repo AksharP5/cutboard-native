@@ -237,6 +237,10 @@ Tiny BMP, ICO, GIF, JFIF, WebP and AVIF fixtures now pass native decoding/source
 
 [Isolated crop decoder checks](../tests/image-crop-decoder.test.ts) also route intrinsic-size loading through the upstream image loader and guarded native environment. Truncated data URLs reject without aborting the engine or changing document/UI/revision/dirty state, and subsequent edits still work. PNG, AVIF and both base64 and percent-encoded SVG inputs retain original bytes, crop with current intrinsic dimensions, export PNG and undo exactly. The former direct decoder aborted on a three-byte input and rejected percent-encoded SVG. These checks cover the named inputs only.
 
+Reset crop now sends explicit image IDs to `uncrop_images`, which uses one upstream Scene/map and commits one undo step. The previous per-image batch rejected selections over 1,000 images. [Engine regressions](../tests/image-uncrop.test.ts) and the actual [native button regression](../src/crop_reset_tests.rs) verify 1,001 images, mixed selection, untouched/deleted content, files and undo/redo. Original single-image API behavior remains supported. Old/new document, UI and PNG observations match through forward/undo/redo, including rotated/flipped/framed images and bound arrows.
+
+The [engine benchmark](../scripts/benchmark-uncrop.ts) measured 1,000-image reset execution at 755.31 to 48.58 ms; the separate native click benchmark measured 105.87 to 27.31 ms in an optimized test build. Both use medians of three trials, three warmups and nine samples. RPC and painting remain outside these component measurements. CLI and MCP advertise/use the same bulk command and share its undo history. Full physical-input and image-format acceptance remains open.
+
 Acceptance: pick, drop, and paste PNG/JPEG/WebP/SVG images; crop/uncrop/flip/resize them; duplicate and copy them to another document; reopen and export them. Compare data references and pixels with [actionCropEditor](../upstream/excalidraw/packages/excalidraw/actions/actionCropEditor.tsx) and [App.clipboard](../upstream/excalidraw/packages/excalidraw/components/App.clipboard.ts).
 
 ### E10. Clipboard interoperability: OPEN
