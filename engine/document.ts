@@ -4,7 +4,6 @@ import { executionOrigin } from "./runtime-origin";
 import { chmod, mkdir, open as openFile, readFile, rename, unlink } from "node:fs/promises";
 import { dirname, extname, resolve } from "node:path";
 import { NativeActionSession, actionManifest, contextMenuActions, performAction, resolveShortcut } from "./actions";
-import { loadImage } from "@napi-rs/canvas";
 import { EngineError, assertElementMetadata, canonicalFilePath, editableDocumentPath, recoveryJournalPath, recoveryJournalSchema, commandManifest, commandSchemas, tools, elementFieldsSchema, fontFamilySchema, frameChildrenSchema, parseParams, type Method, type Params } from "./protocol";
 import { NativeLaser } from "./laser";
 import { NativeEraser, eraseElements } from "./eraser";
@@ -51,7 +50,7 @@ import {
   getCommonBounds, getElementAbsoluteCoords, getResizeOffsetXY, getDefaultAppState, alignElements, distributeElements, isInvisiblySmallElement, isElementInViewport,
   syncInvalidIndices, syncMovedIndices, updateBoundElements,
   fixBindingsAfterDeletion, fixDuplicatedBindingsAfterDuplication,
-  redrawTextBoundingBox, pointFrom,
+  redrawTextBoundingBox, pointFrom, loadHTMLImageElement,
   bindBindingElementToFixedPoint, isBindableElement, isBindingElement, isArrowElement, isSimpleArrow, isNonDeletedElement, isLinearElement, isLinearElementType, LinearElementEditor, transformElements, bindOrUnbindBindingElement, bindOrUnbindBindingElements, calculateFixedPointForNonElbowArrowBinding, renderEnvironment, getTransformHandles, computeBucketFillPolygon, isRestylableFill, getElementLineSegments, cropElement, getUncroppedImageElement,
   getContainerElement, getBoundTextElement, getTextElementAngle, computeBoundTextPosition, getBoundTextMaxWidth, isBoundToContainer, getSelectedGroupIdForElement, getContainerCenter, isValidTextContainer, isFrameLikeElement, isPathALoop, isElbowArrow, isTextBindableContainer, canCreateLinkFromElements, getLinkIdAndTypeFromSelection, getFrameChildren, getElementsInNewFrame, getElementsInResizingFrame, replaceAllElementsInFrame, addElementsToFrame, isCursorInFrame, isElementInFrame, updateFrameMembershipOfSelectedElements, getStickyNoteMinSize, getTransformHandlesFromCoords, getOmitSidesForEditorInterface, getSceneVersion,
 } from "./upstream";
@@ -2257,7 +2256,7 @@ export class DocumentStore {
         if (image?.type === "image" && image.fileId && !this.imageSize(image.fileId)) {
           const file = this.document.files[image.fileId];
           if (!file) throw new EngineError("NOT_FOUND", "The image source is missing.");
-          const decoded = await loadImage(file.dataURL); this.imageSizes.set(file, { dataURL: file.dataURL, mimeType: file.mimeType, width: decoded.width, height: decoded.height });
+          const decoded = await loadHTMLImageElement(file.dataURL, renderEnvironment().createImage); this.imageSizes.set(file, { dataURL: file.dataURL, mimeType: file.mimeType, width: decoded.naturalWidth, height: decoded.naturalHeight });
         }
         result = await this.pointer(pointer!, before, owner, freehandScene, sourcePointer);
         if (pointer!.phase === "down" && this.gesture) {

@@ -225,6 +225,8 @@ Verified subset: scene image decoding/rendering, editable export round trips, na
 
 Tiny BMP, ICO, GIF, JFIF, WebP and AVIF fixtures now pass native decoding/source initialization. Local path MIME labels follow upstream to avoid platform BMP/JFIF aliases. Base64 image URLs decode to original bytes at the native image boundary, fixing a reproduced AVIF process crash while retaining callbacks and the URL getter. An isolated AVIF regression covers insertion, snapshot, SVG/PNG export pixels and undo/redo. Animated images, broad encodings and physical file delivery remain open.
 
+[Isolated crop decoder checks](../tests/image-crop-decoder.test.ts) also route intrinsic-size loading through the upstream image loader and guarded native environment. Truncated data URLs reject without aborting the engine or changing document/UI/revision/dirty state, and subsequent edits still work. PNG, AVIF and both base64 and percent-encoded SVG inputs retain original bytes, crop with current intrinsic dimensions, export PNG and undo exactly. The former direct decoder aborted on a three-byte input and rejected percent-encoded SVG. These checks cover the named inputs only.
+
 Acceptance: pick, drop, and paste PNG/JPEG/WebP/SVG images; crop/uncrop/flip/resize them; duplicate and copy them to another document; reopen and export them. Compare data references and pixels with [actionCropEditor](../upstream/excalidraw/packages/excalidraw/actions/actionCropEditor.tsx) and [App.clipboard](../upstream/excalidraw/packages/excalidraw/components/App.clipboard.ts).
 
 ### E10. Clipboard interoperability: OPEN
