@@ -1,7 +1,14 @@
 use super::*;
 use gpui::{Div, ElementId, Entity, ScrollHandle, Stateful, svg};
 use serde::Deserialize;
-use std::{collections::BTreeSet, time::Instant};
+use std::{
+    collections::{BTreeSet, HashSet},
+    time::Instant,
+};
+
+#[cfg(test)]
+#[path = "font_picker_selection_tests.rs"]
+mod selection_tests;
 
 #[derive(Clone, Deserialize)]
 pub(super) struct Font {
@@ -198,12 +205,17 @@ impl Editor {
                 .filter_map(|element| element["fontFamily"].as_u64())
                 .collect();
         }
-        let ids = snapshot.ui["selectedIds"].as_array();
         let editing = snapshot.ui["editingTextId"].as_str();
         let target_changed = elements_changed
             || self.font_picker.context[2] != snapshot.ui["selectedIds"]
             || self.font_picker.context[3] != snapshot.ui["editingTextId"];
         if target_changed {
+            let ids: HashSet<_> = snapshot.ui["selectedIds"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
             let targets = snapshot.document["elements"]
                 .as_array()
                 .into_iter()
@@ -212,10 +224,10 @@ impl Editor {
                     element["type"] == "text"
                         && element["isDeleted"] != true
                         && (editing.is_some_and(|id| element["id"] == id)
-                            || ids.is_some_and(|ids| {
-                                ids.contains(&element["id"])
-                                    || ids.contains(&element["containerId"])
-                            }))
+                            || element["id"].as_str().is_some_and(|id| ids.contains(id))
+                            || element["containerId"]
+                                .as_str()
+                                .is_some_and(|id| ids.contains(id)))
                 });
             self.font_picker.target_families = targets
                 .filter_map(|element| element["fontFamily"].as_u64())
