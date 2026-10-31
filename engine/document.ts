@@ -3292,11 +3292,13 @@ export class DocumentStore {
     }
     if (gesture.kind === "resize" || gesture.kind === "rotate") {
       const scene = this.scene();
-      const selected = scene.getNonDeletedElements().filter(el => gesture.ids.includes(el.id));
+      const selectedIds = new Set(gesture.ids);
+      const selected = scene.getNonDeletedElements().filter(el => selectedIds.has(el.id));
       const original = new Map(gesture.before.document.elements.filter(isNonDeletedElement).map(el => [el.id, el]));
-      const bounds = getCommonBounds([...original.values()].filter(el => gesture.ids.includes(el.id)));
+      const originalSelected = [...original.values()].filter(el => selectedIds.has(el.id));
+      const bounds = getCommonBounds(originalSelected);
       const { app, event } = this.snapping(p, selected);
-      const snapped = gesture.kind === "resize" ? snapResizingElements(selected, [...original.values()].filter(el => gesture.ids.includes(el.id)), app, event, { x: dx, y: dy }, gesture.handle ?? false) : { snapOffset: { x: 0, y: 0 }, snapLines: [] };
+      const snapped = gesture.kind === "resize" ? snapResizingElements(selected, originalSelected, app, event, { x: dx, y: dy }, gesture.handle ?? false) : { snapOffset: { x: 0, y: 0 }, snapLines: [] };
       this.ui.snapLines = snapped.snapLines;
       transformElements(original, gesture.handle ?? (gesture.kind === "rotate" ? "rotation" : "se"), selected, scene, !!p.shift, !!p.alt, !!p.shift, x - (gesture.resizeOffset?.[0] ?? 0) + snapped.snapOffset.x, y - (gesture.resizeOffset?.[1] ?? 0) + snapped.snapOffset.y, (bounds[0] + bounds[2]) / 2, (bounds[1] + bounds[3]) / 2, renderEnvironment());
       this.install(scene);
