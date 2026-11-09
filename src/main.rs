@@ -252,7 +252,6 @@ struct Editor {
     space: bool,
     menu: bool,
     more_tools: bool,
-    properties_advanced: bool,
     properties_arrowhead: Option<&'static str>,
     context_menu: Option<native_context::ContextMenu>,
     context_request: u64,
@@ -736,7 +735,6 @@ impl Editor {
             space: false,
             menu: false,
             more_tools: false,
-            properties_advanced: false,
             properties_arrowhead: None,
             context_menu: None,
             context_request: 0,
@@ -1472,13 +1470,23 @@ impl Editor {
     }
     fn edit_property(&mut self, key: &str, _window: &mut Window, cx: &mut Context<Self>) {
         let ids = self.ids();
-        let value = self
-            .elements()
-            .find(|e| ids.iter().any(|id| e["id"] == *id))
-            .and_then(|e| e.get(key))
-            .or_else(|| self.snapshot.as_ref().and_then(|s| s.ui["style"].get(key)))
-            .cloned()
-            .unwrap_or(Value::Null);
+        let value = if matches!(key, "x" | "y") {
+            let Some(position) = self
+                .snapshot
+                .as_ref()
+                .and_then(|s| s.ui["inspectorPosition"].as_object())
+            else {
+                return;
+            };
+            position.get(key).cloned().unwrap_or(Value::Null)
+        } else {
+            self.elements()
+                .find(|e| ids.iter().any(|id| e["id"] == *id))
+                .and_then(|e| e.get(key))
+                .or_else(|| self.snapshot.as_ref().and_then(|s| s.ui["style"].get(key)))
+                .cloned()
+                .unwrap_or(Value::Null)
+        };
         self.start_property(key, value, ids, cx);
     }
     fn start_property(
@@ -1496,10 +1504,14 @@ impl Editor {
         self.pending_color = None;
         self.sampled_color = None;
         self.eyedropper = false;
-        let content = value
-            .as_str()
-            .map(str::to_owned)
-            .unwrap_or_else(|| value.to_string());
+        let content = if matches!(key, "x" | "y") && value.is_null() {
+            String::new()
+        } else {
+            value
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| value.to_string())
+        };
         if ["strokeColor", "backgroundColor", "viewBackgroundColor"].contains(&key) {
             self.pending_color = Some((key.to_owned(), ids));
             self.client.send_with_context(
@@ -2442,7 +2454,9 @@ impl Editor {
                 };
                 match value {
                     Ok(value) => {
-                        if ["x", "y", "width", "height", "angle", "name", "crop", "link"]
+                        if matches!(key.as_str(), "x" | "y") {
+                            self.client.send("set_position", json!({"ids":ids,"property":key,"value":value}));
+                        } else if ["width", "height", "angle", "name", "crop", "link"]
                             .contains(&key.as_str())
                         {
                             self.client.send("update_elements", json!({"updates": ids.into_iter().map(|id| json!({"id":id,"fields":{key.clone():value.clone()}})).collect::<Vec<_>>() }));

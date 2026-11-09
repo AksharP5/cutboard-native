@@ -66,6 +66,9 @@ fn with_editor(
     draw(cx, &editor);
     let advanced = cx.debug_bounds("properties-advanced").unwrap();
     cx.simulate_click(advanced.center(), Modifiers::none());
+    wait_for(cx, &editor, "advanced properties opened", |editor| {
+        editor.interface("inspectorOpen")
+    });
     draw(cx, &editor);
     let panel = cx.debug_bounds("properties-scroll").unwrap();
     cx.simulate_event(ScrollWheelEvent {

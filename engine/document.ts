@@ -37,6 +37,7 @@ import { renderChart, type Spreadsheet } from "./charts";
 import { layoutPastedImages } from "./image-paste";
 import { prepareImageFile, prepareImagePath } from "./image-normalization";
 import { sharedAssetStore } from "./assets";
+import { InspectorPosition, setPosition } from "./position";
 import { parseLibraryDocument, prepareLibrarySelection, type LibraryStore, type StoredLibraryItem } from "./library";
 import type { LocaleStore } from "./locale";
 import { appPreferences, changedPreferences, type AppPreferences, type PreferencesStore } from "./preferences";
@@ -75,7 +76,7 @@ import type { AppState, BinaryFiles, CaptureUpdateActionType, LocalPoint, Global
 
 export type EditorUi = {
   width: number; height: number; scale: number; tool: string; toolLocked: boolean; selectedIds: string[]; zoom: number; scrollX: number; scrollY: number; assetCatalogRevision: string; libraryRevision: string; localeRevision: string;
-  fullscreen: boolean; commandPaletteOpen: boolean; zenMode: boolean; viewMode: boolean; statsOpen: boolean; searchOpen: boolean; shortcutsOpen: boolean; hyperlinkOpen: boolean; shapeSwitchOpen: boolean;
+  fullscreen: boolean; commandPaletteOpen: boolean; zenMode: boolean; viewMode: boolean; statsOpen: boolean; searchOpen: boolean; shortcutsOpen: boolean; hyperlinkOpen: boolean; shapeSwitchOpen: boolean; inspectorOpen: boolean;
   theme: "light" | "dark"; gridSize: number | null; style: Record<string, unknown>; lassoFromSelection?: boolean;
   snapLines?: SnapLine[]; lassoPath?: [number, number][]; marquee?: [number, number, number, number]; editingTextId?: string; textSessionId?: string; textSessionRevision?: number; textCaret?: number; textSelection?: [number, number];
   textToolHover?: AppState["textToolHover"]; textSizing?: { id: string; x: number; y: number; width: number; height: number } | null;
@@ -98,7 +99,7 @@ type SelectionBox = { element: NonNullable<AppState["selectionElement"]>; pointe
 type Gesture = { before: SavedState; x: number; y: number; ids: string[]; kind: "move" | "create" | "freehand" | "draw-shape" | "marquee" | "erase" | "resize" | "rotate" | "vertex" | "midpoint" | "label" | "lasso" | "bucket" | "crop" | "text"; owner?: string; pointerId?: number; pointerType?: "mouse" | "pen" | "touch"; draftId?: string; corner?: number; pointIndex?: number; moved?: boolean; handle?: Parameters<typeof transformElements>[1]; resizeOffset?: readonly [number, number]; pointerOrigin?: { x: number; y: number }; points?: [number, number][]; cycleTargetId?: string; selectionPointer?: DraggedSelectionState; selectionBox?: SelectionBox; labelPointer?: Pick<PointerDownState, "origin"> & { hit: Pick<PointerDownState["hit"], "arrowLabel">; drag: Pick<PointerDownState["drag"], "hasOccurred"> } };
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 const clone = <T>(value: T): T => structuredClone(value);
-const contentMethods = new Set(["create_elements", "update_elements", "delete_elements", "cut", "paste", "chart_insert", "bucket_fill", "crop_image", "uncrop_image", "uncrop_images", "connect", "add_text", "add_points", "delete_points", "duplicate", "group", "ungroup", "align", "distribute", "reorder", "lock", "unlock", "set_style", "library_insert", "batch"]);
+const contentMethods = new Set(["create_elements", "update_elements", "set_position", "delete_elements", "cut", "paste", "chart_insert", "bucket_fill", "crop_image", "uncrop_image", "uncrop_images", "connect", "add_text", "add_points", "delete_points", "duplicate", "group", "ungroup", "align", "distribute", "reorder", "lock", "unlock", "set_style", "library_insert", "batch"]);
 const validMethods = new Set(Object.keys(commandSchemas));
 function assertMutableElementFields(fields: Record<string, unknown>) {
   if (["id", "type", "index", "version", "versionNonce", "updated"].some(key => key in fields)) throw new EngineError("INVALID_PARAMS", "Element identity, ordering, and version fields are managed by the engine; use create or reorder.");
@@ -117,6 +118,7 @@ export class DocumentStore {
   recovery: { path: string; recovered: boolean; diskConflict: boolean; updatedAt: number } | null = null;
   private readonly history: DocumentHistory;
   private readonly semanticHash = new SemanticDocumentHash();
+  private readonly inspectorPosition = new InspectorPosition();
   private gesture: Gesture | null = null;
   private freehand: NativeFreehand | null = null;
   private touch: NativeTouch | null = null;
@@ -205,7 +207,7 @@ export class DocumentStore {
     assertElementMetadata(this.document.elements);
     this.ui = {
       width: 1280, height: 800, scale: 1, tool: "selection", toolLocked: this.document.appState.activeTool?.locked ?? false, selectedIds: [], zoom: this.document.appState.zoom?.value ?? 1, scrollX: this.document.appState.scrollX ?? 0, scrollY: this.document.appState.scrollY ?? 0, assetCatalogRevision: "", libraryRevision: "", localeRevision: "",
-      fullscreen: false, commandPaletteOpen: false, zenMode: !!this.document.appState.zenModeEnabled, viewMode: !!this.document.appState.viewModeEnabled, statsOpen: false, searchOpen: false, shortcutsOpen: false, hyperlinkOpen: false, shapeSwitchOpen: false,
+      fullscreen: false, commandPaletteOpen: false, zenMode: !!this.document.appState.zenModeEnabled, viewMode: !!this.document.appState.viewModeEnabled, statsOpen: false, searchOpen: false, shortcutsOpen: false, hyperlinkOpen: false, shapeSwitchOpen: false, inspectorOpen: false,
       theme: this.document.appState.theme === "dark" ? "dark" : "light", gridSize: this.document.appState.gridModeEnabled ? this.document.appState.gridSize ?? 20 : null,
       eraserActive: false, eraserOutlines: [], erasurePendingIds: [], activeEmbedId: null, pendingEmbedActivation: null, cursorHint: null, arrowLabelDrag: null, fontTopPicks: fontTopPicksState(restoreFontTopPicks(this.document.appState.fontTopPicks)),
       style: { strokeColor: "#1e1e1e", backgroundColor: "transparent", fillStyle: "hachure", strokeWidth: 2, strokeStyle: "solid", roughness: 1, opacity: 100, fontSize: 20, fontFamily: 5, textAlign: "left" },
@@ -1310,7 +1312,10 @@ export class DocumentStore {
     const ui = { ...clone(this.ui), opacityPreview: this.opacityPreviewState() };
     Object.assign(ui.style, { strokeVariability: state.currentItemStrokeVariability, startArrowhead: state.currentItemStartArrowhead,
       endArrowhead: state.currentItemEndArrowhead, roundness: state.currentItemRoundness });
-    return { enginePid: process.pid, revision: this.revision, document: cloneDocument ? clone(this.document) : this.document, ui: { ...ui, shapeActions, generationJobs: this.generations.list("local").map(({ owned: _owned, ...job }) => job), gridLines: this.ui.gridSize ? gridDisplayList({ width: this.ui.width, height: this.ui.height, zoom: this.ui.zoom, scrollX: this.ui.scrollX, scrollY: this.ui.scrollY, theme: this.ui.theme, gridSize: this.ui.gridSize, gridStep: state.gridStep, scale: this.ui.scale }) : [], embeds, fontPreview: this.fontPreview ? { fontFamily: this.fontPreview.fontFamily, skipped: this.fontPreview.skipped } : null, selectionOutlines, editingGroupId: state.editingGroupId, selectedGroupIds: state.selectedGroupIds, editingTextGeometry, editingTextStyle, editingLayer, editingTextLayer, textFeedbackLayer, linearFeedbackLayer, hints: nativeHints(state, scene, this.modifiers, this.selectionTool(), this.gesture?.handle), editingTextColor: editingText ? tinycolor(applyDarkModeFilter(editingText.strokeColor, this.ui.theme === "dark")).toHex8String() : undefined, selectionBounds: selected.length ? getCommonBounds(selected) : null, selectionAngle: selected.length === 1 ? selected[0]!.angle : 0, croppingElementId: this.document.appState.croppingElementId ?? null, handles: this.selectionHandles(selected, elementsMap, state), linearPoints: this.linearPoints(elements, state), linearMidpoints: this.linearMidpoints(elements, state), background: documentBackground({ ...this.document.appState, theme: this.ui.theme }) }, layers: this.rendered.layers, filePath: this.filePath, dirty: this.dirty, persistenceError: this.preferencesError ?? this.persistenceError, recovery: this.recovery, canUndo: this.history.canUndo, canRedo: this.history.canRedo };
+    const inspectorElements = scene.getSelectedElements({ selectedElementIds: state.selectedElementIds, includeBoundTextElement: false });
+    const inspectorPosition = inspectorElements.length < 2 || this.ui.inspectorOpen && shapeActions.visible && shapeActions.showExtraActions && !this.ui.viewMode && !this.ui.zenMode && !this.ui.elementLink
+      ? this.inspectorPosition.read(inspectorElements, elementsMap, state) : null;
+    return { enginePid: process.pid, revision: this.revision, document: cloneDocument ? clone(this.document) : this.document, ui: { ...ui, shapeActions, inspectorPosition, generationJobs: this.generations.list("local").map(({ owned: _owned, ...job }) => job), gridLines: this.ui.gridSize ? gridDisplayList({ width: this.ui.width, height: this.ui.height, zoom: this.ui.zoom, scrollX: this.ui.scrollX, scrollY: this.ui.scrollY, theme: this.ui.theme, gridSize: this.ui.gridSize, gridStep: state.gridStep, scale: this.ui.scale }) : [], embeds, fontPreview: this.fontPreview ? { fontFamily: this.fontPreview.fontFamily, skipped: this.fontPreview.skipped } : null, selectionOutlines, editingGroupId: state.editingGroupId, selectedGroupIds: state.selectedGroupIds, editingTextGeometry, editingTextStyle, editingLayer, editingTextLayer, textFeedbackLayer, linearFeedbackLayer, hints: nativeHints(state, scene, this.modifiers, this.selectionTool(), this.gesture?.handle), editingTextColor: editingText ? tinycolor(applyDarkModeFilter(editingText.strokeColor, this.ui.theme === "dark")).toHex8String() : undefined, selectionBounds: selected.length ? getCommonBounds(selected) : null, selectionAngle: selected.length === 1 ? selected[0]!.angle : 0, croppingElementId: this.document.appState.croppingElementId ?? null, handles: this.selectionHandles(selected, elementsMap, state), linearPoints: this.linearPoints(elements, state), linearMidpoints: this.linearMidpoints(elements, state), background: documentBackground({ ...this.document.appState, theme: this.ui.theme }) }, layers: this.rendered.layers, filePath: this.filePath, dirty: this.dirty, persistenceError: this.preferencesError ?? this.persistenceError, recovery: this.recovery, canUndo: this.history.canUndo, canRedo: this.history.canRedo };
   }
   private contactViewport() { return { zoom: this.ui.zoom, scrollX: this.ui.scrollX, scrollY: this.ui.scrollY }; }
   private contactState() {
@@ -2382,6 +2387,14 @@ export class DocumentStore {
         this.install(scene);
         return { ids: p.updates.map(item => item.id) };
       }
+      case "set_position": {
+        const p = parseParams(method, input), targets = this.selected(p.ids, false).filter(isNonDeletedElement);
+        const scene = this.scene(), current = this.appState();
+        const state = p.ids ? { ...current, ...selectGroupsForSelectedElements({ selectedElementIds: Object.fromEntries(targets.map(element => [element.id, true])), editingGroupId: current.editingGroupId }, scene.getNonDeletedElements(), current, null) } : current;
+        setPosition(scene, scene.getSelectedElements({ selectedElementIds: state.selectedElementIds, includeBoundTextElement: false }), state, p.property, p.value);
+        this.install(scene);
+        return { ids: targets.map(element => element.id) };
+      }
       case "delete_elements": {
         const p = parseParams(method, input); const removed = this.selected(p.ids);
         const ids = new Set(removed.map(el => el.id));
@@ -2417,10 +2430,12 @@ export class DocumentStore {
       }
       case "set_interface": {
         const p = parseParams(method, input);
-        const keys = ["fullscreen", "commandPaletteOpen", "zenMode", "viewMode", "statsOpen", "searchOpen", "shortcutsOpen", "hyperlinkOpen", "shapeSwitchOpen"] as const;
+        const keys = ["fullscreen", "commandPaletteOpen", "zenMode", "viewMode", "statsOpen", "searchOpen", "shortcutsOpen", "hyperlinkOpen", "shapeSwitchOpen", "inspectorOpen"] as const;
         for (const key of keys) if (p[key] !== undefined) this.ui[key] = p[key];
-        const state = this.appState();
-        this.document.appState = { ...this.document.appState, zenModeEnabled: this.ui.zenMode, viewModeEnabled: this.ui.viewMode, stats: { ...state.stats, open: this.ui.statsOpen }, openSidebar: this.ui.searchOpen ? { name: "default", tab: "search" } : null, openDialog: this.ui.shortcutsOpen ? { name: "help" } : state.openDialog?.name === "elementLinkSelector" ? state.openDialog : null, showHyperlinkPopup: this.ui.hyperlinkOpen ? "editor" : false };
+        if (p.inspectorOpen === undefined || keys.some(key => key !== "inspectorOpen" && p[key] !== undefined)) {
+          const state = this.appState();
+          this.document.appState = { ...this.document.appState, zenModeEnabled: this.ui.zenMode, viewModeEnabled: this.ui.viewMode, stats: { ...state.stats, open: this.ui.statsOpen }, openSidebar: this.ui.searchOpen ? { name: "default", tab: "search" } : null, openDialog: this.ui.shortcutsOpen ? { name: "help" } : state.openDialog?.name === "elementLinkSelector" ? state.openDialog : null, showHyperlinkPopup: this.ui.hyperlinkOpen ? "editor" : false };
+        }
         return { interface: clone(this.ui) };
       }
       case "set_tool": return this.activateTool(parseParams(method, input), activation);

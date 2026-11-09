@@ -143,8 +143,15 @@ fn native_source_shape_actions_show_relevant_controls_and_keep_one_click_undoabl
     });
     let before = service.call("get_state", json!({}));
     click(cx, &editor, "properties-advanced");
+    wait_for(cx, &editor, "advanced properties opened", |e| {
+        e.interface("inspectorOpen")
+    });
     assert!(cx.debug_bounds("edit-property:width").is_some());
+    capture(cx, "advanced");
     click(cx, &editor, "properties-advanced");
+    wait_for(cx, &editor, "advanced properties closed", |e| {
+        !e.interface("inspectorOpen")
+    });
     let after = service.call("get_state", json!({}));
     for key in ["document", "dirty", "canUndo", "canRedo"] {
         assert_eq!(after[key], before[key], "Disclosure changed {key}");
@@ -156,7 +163,7 @@ fn native_source_shape_actions_show_relevant_controls_and_keep_one_click_undoabl
     });
     assert!(cx.debug_bounds("property-action:group").is_some());
     assert!(cx.debug_bounds("property-action:ungroup").is_none());
-    assert!(!cx.read_entity(&editor, |e, _| e.properties_advanced));
+    assert!(!cx.read_entity(&editor, |e, _| e.interface("inspectorOpen")));
     click(cx, &editor, "property-action:group");
     wait_for(cx, &editor, "source primary Ungroup action", |e| {
         e.shape_action("ungroup")
