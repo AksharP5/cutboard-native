@@ -6,15 +6,24 @@ import { waitForNativeReady } from "../agent/native-ready";
 
 test("native launch waits for the private rendered-window acknowledgement and rejects failed launches", async () => {
   for (const [body, accepted] of [
-    ['writeSync(3,"re");writeSync(3,"ady\\n");', true],
+    // Process exit can precede buffered pipe data; model a window that stays alive.
+    ['writeSync(3,"re");writeSync(3,"ady\\n");await Bun.stdin.text();', true],
     ['writeSync(3,"spawned\\n");', false],
     ['process.exit(7);', false],
   ] as const) {
-    const child = spawn(process.execPath, ["-e", `import {writeSync} from "node:fs";${body}`], { stdio: ["ignore", "ignore", "ignore", "pipe"] });
+    const child = spawn(process.execPath, ["-e", `import {writeSync} from "node:fs";${body}`], { stdio: ["pipe", "ignore", "ignore", "pipe"] });
     const exited = once(child, "exit");
-    if (accepted) await waitForNativeReady(child);
-    else await assert.rejects(waitForNativeReady(child), /readiness|before becoming ready/);
-    const [code] = await exited;
+    let code: unknown;
+    try {
+      if (accepted) {
+        await waitForNativeReady(child);
+        expect(child.exitCode).toBeNull();
+        expect(child.signalCode).toBeNull();
+      } else await assert.rejects(waitForNativeReady(child), /readiness|before becoming ready/);
+    } finally {
+      child.stdin?.end();
+      [code] = await exited;
+    }
     expect(code).toBe(body.includes("exit(7)") ? 7 : 0);
   }
 });
