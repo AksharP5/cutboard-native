@@ -37,6 +37,7 @@ import { renderChart, type Spreadsheet } from "./charts";
 import { layoutPastedImages } from "./image-paste";
 import { prepareImageFile, prepareImagePath } from "./image-normalization";
 import { sharedAssetStore } from "./assets";
+import { InspectorPosition, setPosition } from "./position";
 import { parseLibraryDocument, prepareLibrarySelection, type LibraryStore, type StoredLibraryItem } from "./library";
 import type { LocaleStore } from "./locale";
 import { appPreferences, changedPreferences, type AppPreferences, type PreferencesStore } from "./preferences";
@@ -98,7 +99,7 @@ type SelectionBox = { element: NonNullable<AppState["selectionElement"]>; pointe
 type Gesture = { before: SavedState; x: number; y: number; ids: string[]; kind: "move" | "create" | "freehand" | "draw-shape" | "marquee" | "erase" | "resize" | "rotate" | "vertex" | "midpoint" | "label" | "lasso" | "bucket" | "crop" | "text"; owner?: string; pointerId?: number; pointerType?: "mouse" | "pen" | "touch"; draftId?: string; corner?: number; pointIndex?: number; moved?: boolean; handle?: Parameters<typeof transformElements>[1]; resizeOffset?: readonly [number, number]; pointerOrigin?: { x: number; y: number }; points?: [number, number][]; cycleTargetId?: string; selectionPointer?: DraggedSelectionState; selectionBox?: SelectionBox; labelPointer?: Pick<PointerDownState, "origin"> & { hit: Pick<PointerDownState["hit"], "arrowLabel">; drag: Pick<PointerDownState["drag"], "hasOccurred"> } };
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 const clone = <T>(value: T): T => structuredClone(value);
-const contentMethods = new Set(["create_elements", "update_elements", "delete_elements", "cut", "paste", "chart_insert", "bucket_fill", "crop_image", "uncrop_image", "uncrop_images", "connect", "add_text", "add_points", "delete_points", "duplicate", "group", "ungroup", "align", "distribute", "reorder", "lock", "unlock", "set_style", "library_insert", "batch"]);
+const contentMethods = new Set(["create_elements", "update_elements", "set_position", "delete_elements", "cut", "paste", "chart_insert", "bucket_fill", "crop_image", "uncrop_image", "uncrop_images", "connect", "add_text", "add_points", "delete_points", "duplicate", "group", "ungroup", "align", "distribute", "reorder", "lock", "unlock", "set_style", "library_insert", "batch"]);
 const validMethods = new Set(Object.keys(commandSchemas));
 function assertMutableElementFields(fields: Record<string, unknown>) {
   if (["id", "type", "index", "version", "versionNonce", "updated"].some(key => key in fields)) throw new EngineError("INVALID_PARAMS", "Element identity, ordering, and version fields are managed by the engine; use create or reorder.");
@@ -117,6 +118,7 @@ export class DocumentStore {
   recovery: { path: string; recovered: boolean; diskConflict: boolean; updatedAt: number } | null = null;
   private readonly history: DocumentHistory;
   private readonly semanticHash = new SemanticDocumentHash();
+  private readonly inspectorPosition = new InspectorPosition();
   private gesture: Gesture | null = null;
   private freehand: NativeFreehand | null = null;
   private touch: NativeTouch | null = null;
@@ -1310,7 +1312,7 @@ export class DocumentStore {
     const ui = { ...clone(this.ui), opacityPreview: this.opacityPreviewState() };
     Object.assign(ui.style, { strokeVariability: state.currentItemStrokeVariability, startArrowhead: state.currentItemStartArrowhead,
       endArrowhead: state.currentItemEndArrowhead, roundness: state.currentItemRoundness });
-    return { enginePid: process.pid, revision: this.revision, document: cloneDocument ? clone(this.document) : this.document, ui: { ...ui, shapeActions, generationJobs: this.generations.list("local").map(({ owned: _owned, ...job }) => job), gridLines: this.ui.gridSize ? gridDisplayList({ width: this.ui.width, height: this.ui.height, zoom: this.ui.zoom, scrollX: this.ui.scrollX, scrollY: this.ui.scrollY, theme: this.ui.theme, gridSize: this.ui.gridSize, gridStep: state.gridStep, scale: this.ui.scale }) : [], embeds, fontPreview: this.fontPreview ? { fontFamily: this.fontPreview.fontFamily, skipped: this.fontPreview.skipped } : null, selectionOutlines, editingGroupId: state.editingGroupId, selectedGroupIds: state.selectedGroupIds, editingTextGeometry, editingTextStyle, editingLayer, editingTextLayer, textFeedbackLayer, linearFeedbackLayer, hints: nativeHints(state, scene, this.modifiers, this.selectionTool(), this.gesture?.handle), editingTextColor: editingText ? tinycolor(applyDarkModeFilter(editingText.strokeColor, this.ui.theme === "dark")).toHex8String() : undefined, selectionBounds: selected.length ? getCommonBounds(selected) : null, selectionAngle: selected.length === 1 ? selected[0]!.angle : 0, croppingElementId: this.document.appState.croppingElementId ?? null, handles: this.selectionHandles(selected, elementsMap, state), linearPoints: this.linearPoints(elements, state), linearMidpoints: this.linearMidpoints(elements, state), background: documentBackground({ ...this.document.appState, theme: this.ui.theme }) }, layers: this.rendered.layers, filePath: this.filePath, dirty: this.dirty, persistenceError: this.preferencesError ?? this.persistenceError, recovery: this.recovery, canUndo: this.history.canUndo, canRedo: this.history.canRedo };
+    return { enginePid: process.pid, revision: this.revision, document: cloneDocument ? clone(this.document) : this.document, ui: { ...ui, shapeActions, inspectorPosition: this.inspectorPosition.read(scene.getSelectedElements({ selectedElementIds: state.selectedElementIds, includeBoundTextElement: false }), elementsMap, state), generationJobs: this.generations.list("local").map(({ owned: _owned, ...job }) => job), gridLines: this.ui.gridSize ? gridDisplayList({ width: this.ui.width, height: this.ui.height, zoom: this.ui.zoom, scrollX: this.ui.scrollX, scrollY: this.ui.scrollY, theme: this.ui.theme, gridSize: this.ui.gridSize, gridStep: state.gridStep, scale: this.ui.scale }) : [], embeds, fontPreview: this.fontPreview ? { fontFamily: this.fontPreview.fontFamily, skipped: this.fontPreview.skipped } : null, selectionOutlines, editingGroupId: state.editingGroupId, selectedGroupIds: state.selectedGroupIds, editingTextGeometry, editingTextStyle, editingLayer, editingTextLayer, textFeedbackLayer, linearFeedbackLayer, hints: nativeHints(state, scene, this.modifiers, this.selectionTool(), this.gesture?.handle), editingTextColor: editingText ? tinycolor(applyDarkModeFilter(editingText.strokeColor, this.ui.theme === "dark")).toHex8String() : undefined, selectionBounds: selected.length ? getCommonBounds(selected) : null, selectionAngle: selected.length === 1 ? selected[0]!.angle : 0, croppingElementId: this.document.appState.croppingElementId ?? null, handles: this.selectionHandles(selected, elementsMap, state), linearPoints: this.linearPoints(elements, state), linearMidpoints: this.linearMidpoints(elements, state), background: documentBackground({ ...this.document.appState, theme: this.ui.theme }) }, layers: this.rendered.layers, filePath: this.filePath, dirty: this.dirty, persistenceError: this.preferencesError ?? this.persistenceError, recovery: this.recovery, canUndo: this.history.canUndo, canRedo: this.history.canRedo };
   }
   private contactViewport() { return { zoom: this.ui.zoom, scrollX: this.ui.scrollX, scrollY: this.ui.scrollY }; }
   private contactState() {
@@ -2381,6 +2383,14 @@ export class DocumentStore {
         for (const update of p.updates) this.patch(update.id, update.fields, true, scene);
         this.install(scene);
         return { ids: p.updates.map(item => item.id) };
+      }
+      case "set_position": {
+        const p = parseParams(method, input), targets = this.selected(p.ids, false).filter(isNonDeletedElement);
+        const scene = this.scene(), current = this.appState();
+        const state = p.ids ? { ...current, ...selectGroupsForSelectedElements({ selectedElementIds: Object.fromEntries(targets.map(element => [element.id, true])), editingGroupId: current.editingGroupId }, scene.getNonDeletedElements(), current, null) } : current;
+        setPosition(scene, scene.getSelectedElements({ selectedElementIds: state.selectedElementIds, includeBoundTextElement: false }), state, p.property, p.value);
+        this.install(scene);
+        return { ids: targets.map(element => element.id) };
       }
       case "delete_elements": {
         const p = parseParams(method, input); const removed = this.selected(p.ids);

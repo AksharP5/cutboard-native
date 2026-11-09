@@ -321,7 +321,7 @@ pub(super) fn click(cx: &mut VisualTestContext, editor: &Entity<Editor>, selecto
     cx.simulate_click(bounds.center(), Modifiers::none());
 }
 
-fn element_content(scene: &Value) -> Value {
+pub(super) fn element_content(scene: &Value) -> Value {
     let mut elements = scene["elements"].clone();
     for element in elements.as_array_mut().unwrap() {
         let element = element.as_object_mut().unwrap();

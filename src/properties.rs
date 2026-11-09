@@ -9,6 +9,10 @@ use super::properties_generated::{ACTION_ICONS, PROPERTY_ICONS, STROKE_WIDTHS};
 #[path = "crop_reset_tests.rs"]
 mod crop_reset_tests;
 
+#[cfg(test)]
+#[path = "position_tests.rs"]
+mod position_tests;
+
 impl Editor {
     pub(super) fn property_button(
         &self,
@@ -35,6 +39,14 @@ fn heading(editor: &Editor, title: &str) -> Div {
 }
 
 fn current(editor: &Editor, targets: &[&Value], key: &str) -> Option<Value> {
+    if matches!(key, "x" | "y") {
+        return editor
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.ui["inspectorPosition"].get(key))
+            .filter(|value| value.is_number())
+            .cloned();
+    }
     let value = |element: &Value| match key {
         "strokeWidthKey" => STROKE_WIDTHS.iter().find_map(|(name, ordinary, freedraw)| {
             let width = if element["type"] == "freedraw" {
@@ -965,25 +977,31 @@ pub fn inspector(editor: &Editor, cx: &mut Context<Editor>) -> Div {
             }
         }
         if selected && show("showExtraActions") {
-            advanced = advanced.child(heading(editor, "Position and size"));
-            for pair in [
-                [("x", "X"), ("y", "Y")],
-                [("width", "Width"), ("height", "Height")],
-            ] {
-                advanced = advanced.child(
-                    div().flex().flex_wrap().gap_1().children(
-                        pair.into_iter()
-                            .map(|(key, label)| field(editor, &selected_targets, cx, key, label)),
-                    ),
-                );
+            if editor
+                .snapshot
+                .as_ref()
+                .is_some_and(|s| s.ui["inspectorPosition"].is_object())
+            {
+                advanced = advanced.child(heading(editor, "Position and size"));
+                for pair in [
+                    [("x", "X"), ("y", "Y")],
+                    [("width", "Width"), ("height", "Height")],
+                ] {
+                    advanced =
+                        advanced.child(div().flex().flex_wrap().gap_1().children(
+                            pair.into_iter().map(|(key, label)| {
+                                field(editor, &selected_targets, cx, key, label)
+                            }),
+                        ));
+                }
+                advanced = advanced.child(field(
+                    editor,
+                    &selected_targets,
+                    cx,
+                    "angle",
+                    "Angle in radians",
+                ));
             }
-            advanced = advanced.child(field(
-                editor,
-                &selected_targets,
-                cx,
-                "angle",
-                "Angle in radians",
-            ));
             if frame {
                 advanced = advanced.child(field(editor, &targets, cx, "name", "Frame name"));
             }
