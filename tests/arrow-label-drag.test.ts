@@ -150,8 +150,8 @@ test("source hit precedence respects knobs, endpoints, z-order, frame clipping, 
   await clipped.execute("update_elements", { updates: [arrow(clipped), label(clipped)].map(element => ({ id: element.id, fields: { frameId: "frame" } })) });
   await clipped.execute("select", { ids: [arrow(clipped).id] });
   expect(point.y).toBeGreaterThan(bounds.y);
-  const clippedOracle = source(clipped); expect(clippedOracle.controller.isBoundTextGrabbable(clippedOracle.element, point.x, point.y)).toBe(false);
-  await pointer(clipped, "move", point); expect(clipped.ui.arrowLabelDrag?.cursor).toBeNull();
+  const clippedOracle = source(clipped); expect(clippedOracle.controller.isBoundTextGrabbable(clippedOracle.element, point.x, point.y)).toBe(true);
+  await pointer(clipped, "move", point); expect(clipped.ui.arrowLabelDrag?.cursor).toBe("grab");
 });
 
 test("clicks and subthreshold label motion preserve redo; cancellation, errors and ownership roll back drafts", async () => {

@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseHTML } from "linkedom";
+import { MERMAID_TO_EXCALIDRAW_CONFIG } from "@excalidraw/excalidraw/mermaid";
 import { z } from "zod";
 import { parseDocument } from "./files";
 import { EngineError, elementFieldsSchema } from "./protocol";
@@ -56,7 +57,7 @@ export async function parseMermaidElements(definition: string, options: { fontSi
     const runner = `import {parseMermaidToExcalidraw} from './parser.mjs';
       const finish = (value) => { const result = document.createElement('pre'); result.id = 'cutboard-result'; result.textContent = JSON.stringify(value); document.body.replaceChildren(result); };
       try { const font = new FontFace('Excalifont', ${JSON.stringify(`url("${font.href}")`)}); await font.load(); document.fonts.add(font); await document.fonts.ready;
-        const result = await parseMermaidToExcalidraw(${JSON.stringify(definition)}, {maxEdges:500,maxTextSize:${MAX_SOURCE},themeVariables:{fontSize:${JSON.stringify(`${fontSize}px`)}}}); finish({ok:true,...result}); }
+        const result = await parseMermaidToExcalidraw(${JSON.stringify(definition)}, {...${JSON.stringify(MERMAID_TO_EXCALIDRAW_CONFIG)},maxEdges:500,maxTextSize:${MAX_SOURCE},themeVariables:{fontSize:${JSON.stringify(`${fontSize}px`)}}}); finish({ok:true,...result}); }
       catch(error) { finish({ok:false,error:String(error?.message ?? error)}); }`;
     await Bun.write(join(directory, "runner.mjs"), runner);
     await Bun.write(join(directory, "index.html"), `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src file:; style-src 'unsafe-inline'; img-src data:; font-src data: file:; connect-src 'none'; object-src 'none'; frame-src 'none';"></head><body><script type="module" src="./runner.mjs"></script></body></html>`);

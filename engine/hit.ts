@@ -7,7 +7,7 @@ import type App from "@excalidraw/excalidraw/components/App";
 import { EngineError } from "./protocol";
 import {
   getContainingFrame, hasBoundingBox, hitElementBoundText, hitElementBoundingBox,
-  hitElementItself, isCursorInFrame, isFrameLikeElement, isIframeLikeElement,
+  hitElementItself, isCursorInFrame, isFrameClippable, isFrameLikeElement, isIframeLikeElement,
   isNonDeletedElement, isTextElement, pointFrom,
   type AppState, type ExcalidrawElement, type GlobalPoint, type NonDeletedExcalidrawElement,
 } from "./upstream";
@@ -95,7 +95,7 @@ export class SceneHitTest {
   isClippedByFrameAt(x: number, y: number, element: ExcalidrawElement) {
     const frame = getContainingFrame(element, this.elementsMap);
     return !!frame && isNonDeletedElement(frame) && this.state.frameRendering.enabled && this.state.frameRendering.clip &&
-      !isIframeLikeElement(element) && !isCursorInFrame({ x, y }, frame, this.elementsMap);
+      !isIframeLikeElement(element) && isFrameClippable(element, this.elementsMap) && !isCursorInFrame({ x, y }, frame, this.elementsMap);
   }
 
   hitElement(x: number, y: number, element: NonDeletedExcalidrawElement, considerBoundingBox = true) {

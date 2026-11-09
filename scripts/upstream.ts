@@ -14,7 +14,7 @@ async function run(command: string[], cwd = upstream) {
   const [status, stdout, stderr] = await Promise.all([
     process.exited, new Response(process.stdout).text(), new Response(process.stderr).text(),
   ]);
-  if (status) throw new Error(`${command.join(" ")} failed (${status}): ${stderr.trim() || stdout.trim()}`);
+  if (status) throw new Error(`${command.join(" ")} failed (${status}): ${[stderr.trim(), stdout.trim()].filter(Boolean).join("\n")}`);
   return stdout.trim();
 }
 
