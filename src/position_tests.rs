@@ -36,6 +36,9 @@ fn native_position_fields_move_frame_contents_with_one_undo() {
     draw(cx, &editor);
     let advanced = cx.debug_bounds("properties-advanced").unwrap().center();
     cx.simulate_click(advanced, Modifiers::none());
+    wait_for(cx, &editor, "advanced properties opened", |editor| {
+        editor.interface("inspectorOpen")
+    });
     for (key, selector, original, next, child) in [
         ("x", "edit-property:x", "400", "500", 550),
         ("y", "edit-property:y", "250", "350", 400),

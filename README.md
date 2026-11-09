@@ -83,7 +83,7 @@ cutboard-native --file diagram.excalidraw export '{"format":"png","path":"diagra
 
 `help METHOD` shows that command's schema. `call METHOD @edits.json` reads parameters from a file. Use `-` to read JSON from stdin. `batch` commits several commands atomically in one undo step. Optional `expectedRevision` rejects edits based on stale state. Mutating requests are never automatically retried.
 
-`set_position '{"ids":["frame"],"property":"x","value":500}'` uses the numeric inspector's upstream movement rules. Frames carry their contents, groups retain their spacing, rotated elements use their displayed top-left corner, and active image cropping edits crop coordinates. Omit `ids` to use the current selection. A frame and its child cannot be positioned together. This is one undo step. `update_elements` remains a raw property patch.
+`set_position '{"ids":["frame"],"property":"x","value":500}'` uses the numeric inspector's upstream movement rules. Frames carry their contents, groups retain their spacing, rotated elements use their displayed top-left corner, and active image cropping edits crop coordinates. Omit `ids` to use the current selection. A frame and its child cannot be positioned together. This is one undo step. `update_elements` remains a raw property patch. Advanced properties use shared transient UI state, `set_interface '{"inspectorOpen":true}'`. Group display coordinates are deferred while those controls are closed or hidden.
 
 For selection-based upstream actions, `run_action` also accepts `expectedSelection`, an array of element IDs. A changed selection rejects the action before it can affect a different target.
 

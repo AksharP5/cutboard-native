@@ -919,23 +919,22 @@ pub fn inspector(editor: &Editor, cx: &mut Context<Editor>) -> Div {
         editor
             .button(
                 "properties-advanced",
-                if editor.properties_advanced {
+                if editor.interface("inspectorOpen") {
                     "Hide advanced"
                 } else {
                     "Advanced"
                 },
-                editor.properties_advanced,
+                editor.interface("inspectorOpen"),
             )
             .debug_selector(|| "properties-advanced".to_owned())
             .block_mouse_except_scroll()
             .px_2()
             .py_1()
-            .on_click(cx.listener(|editor, _, _, cx| {
-                editor.properties_advanced = !editor.properties_advanced;
-                cx.notify();
+            .on_click(cx.listener(|editor, _, _, _| {
+                editor.set_interface("inspectorOpen", !editor.interface("inspectorOpen"));
             })),
     );
-    if editor.properties_advanced {
+    if editor.interface("inspectorOpen") {
         let mut advanced = div().flex().flex_col().gap_2();
         if show("strokeWidth") {
             advanced = advanced.child(field(editor, &targets, cx, "strokeWidth", "Width"));

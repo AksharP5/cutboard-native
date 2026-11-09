@@ -194,7 +194,7 @@ export const commandSchemas = {
   asset_cancel: command({ jobId: z.string().min(1).max(100) }),
   get_stats: command({ ids: ids.optional() }),
   search: command({ query: z.string(), caseSensitive: z.boolean().default(false) }),
-  set_interface: command({ fullscreen: z.boolean().optional(), commandPaletteOpen: z.boolean().optional(), zenMode: z.boolean().optional(), viewMode: z.boolean().optional(), statsOpen: z.boolean().optional(), searchOpen: z.boolean().optional(), shortcutsOpen: z.boolean().optional(), hyperlinkOpen: z.boolean().optional(), shapeSwitchOpen: z.boolean().optional() }),
+  set_interface: command({ fullscreen: z.boolean().optional(), commandPaletteOpen: z.boolean().optional(), zenMode: z.boolean().optional(), viewMode: z.boolean().optional(), statsOpen: z.boolean().optional(), searchOpen: z.boolean().optional(), shortcutsOpen: z.boolean().optional(), hyperlinkOpen: z.boolean().optional(), shapeSwitchOpen: z.boolean().optional(), inspectorOpen: z.boolean().optional() }),
   bucket_fill: command({ x: number, y: number, style: object.optional() }),
   crop_image: command({ id: z.string(), handle: z.enum(["n", "s", "e", "w", "nw", "ne", "se", "sw"]), x: number, y: number, naturalWidth: number.positive(), naturalHeight: number.positive(), maintainAspectRatio: z.boolean().optional(), fromCenter: z.boolean().optional() }),
   uncrop_image: command({ id: z.string() }),

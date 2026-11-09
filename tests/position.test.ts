@@ -104,6 +104,7 @@ test("numeric coordinates match source rotated corners, group bounds and indepen
       ] }));
       try {
         await store.execute("select", { ids });
+        await store.execute("set_interface", { inspectorOpen: true });
         const before = content(store.document.elements), expected = content((await sourcePosition(store, property, 250)).forward);
         await store.execute("set_position", { ids, property, value: 250 });
         expect(content(store.document.elements)).toEqual(expected);
@@ -149,6 +150,7 @@ test("group coordinates include implicitly selected arrow labels in source bound
     await store.execute("add_text", { containerId: "arrow", text: "A long arrow label extending beyond the arrow" });
     await store.execute("group", { ids: ["arrow", "rectangle"] });
     await store.execute("select", { ids: ["arrow", "rectangle"] });
+    await store.execute("set_interface", { inspectorOpen: true });
     const source = await sourcePosition(store, "x", 250, undefined, true), before = await store.snapshot();
     if (!("ui" in before) || !before.ui) throw new Error("Expected a full snapshot");
     await store.execute("set_position", { ids: ["arrow", "rectangle"], property: "x", value: 250 });
@@ -192,6 +194,7 @@ test("the source's unavailable frame-and-child numeric selection rejects without
   ] }));
   try {
     await store.execute("select", { ids: ["frame", "child"] });
+    await store.execute("set_interface", { inspectorOpen: true });
     const before = semanticDocumentHash(store.document), revision = store.revision, snapshot = await store.snapshot();
     if (!("ui" in snapshot) || !snapshot.ui) throw new Error("Expected a full snapshot");
     expect(snapshot.ui.inspectorPosition).toBeNull();
@@ -259,4 +262,40 @@ test("inspector memo switches crop coordinates and observes in-place crop update
   scene.mutateElement(image, { crop: { ...image.crop, x: 2, y: 0 } });
   expect(memo.read(elements, map, cropState)).toEqual({ x: 40, y: 0 });
   expect(memo.read(elements, map, state)).toEqual({ x: 100, y: 150 });
+});
+
+test("shared inspector disclosure defers group positions and preserves document, dirty state and redo", async () => {
+  const store = new DocumentStore(parseDocument({ type: "excalidraw", futureScene: { retained: true }, elements: [
+    { id: "first", type: "rectangle", x: 20, y: 30, width: 80, height: 60, groupIds: ["group"] },
+    { id: "second", type: "rectangle", x: 160, y: 50, width: 80, height: 60, groupIds: ["group"] },
+  ] }));
+  const native = { clientId: "native" }, cli = { clientId: "cli" };
+  try {
+    await store.execute("select", { ids: ["first", "second"] });
+    await store.execute("set_position", { property: "x", value: 300 });
+    await store.execute("undo");
+    const document = structuredClone(store.document), before = await store.snapshot();
+    if (!("ui" in before) || !before.ui) throw new Error("Expected a full snapshot");
+    expect(before.ui.inspectorOpen).toBe(false);
+    expect(before.ui.inspectorPosition).toBeNull();
+    expect(before.canRedo).toBe(true);
+    await store.execute("set_interface", { inspectorOpen: true }, native);
+    expect(await store.execute("get_state", {}, cli)).toMatchObject({ ui: { inspectorOpen: true, inspectorPosition: { x: 20, y: 30 } }, dirty: before.dirty, canUndo: before.canUndo, canRedo: true });
+    const revision = store.revision;
+    await store.execute("set_interface", { inspectorOpen: true }, cli);
+    expect(store.revision).toBe(revision);
+    await store.execute("set_interface", { inspectorOpen: false }, cli);
+    expect(await store.execute("get_state", {}, native)).toMatchObject({ ui: { inspectorOpen: false, inspectorPosition: null }, dirty: before.dirty, canUndo: before.canUndo, canRedo: true });
+    expect(store.document).toEqual(document);
+    await store.execute("redo");
+    await store.execute("set_interface", { inspectorOpen: true }, native);
+    expect(await store.execute("get_state", {}, cli)).toMatchObject({ ui: { inspectorOpen: true, inspectorPosition: { x: 300, y: 30 } } });
+    for (const mode of [{ viewMode: true }, { viewMode: false, zenMode: true }]) {
+      await store.execute("set_interface", mode);
+      await store.execute("select", { ids: ["first", "second"] });
+      expect(await store.execute("get_state")).toMatchObject({ ui: { inspectorOpen: true, inspectorPosition: null } });
+    }
+    await store.execute("set_interface", { zenMode: false });
+    expect(await store.execute("get_state")).toMatchObject({ ui: { inspectorOpen: true, inspectorPosition: { x: 300, y: 30 } } });
+  } finally { store.dispose(); }
 });
