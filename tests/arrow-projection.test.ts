@@ -92,7 +92,7 @@ test("arrow vector caches and fixed holes survive camera changes while cache-ign
   }
 });
 
-test("arrow projection keeps oblique, clipped and wide-stroke bodies on the combined source path", async () => {
+test("arrow projection keeps oblique and wide strokes combined while frame arrows remain unclipped", async () => {
   const fixture = cases.find(value => value.name === "arrow-gpu-straight-body")!;
   for (const fields of [{ angle: toBrandedType<typeof fixture.element.angle>(0.37) }, { strokeWidth: 5 }]) {
     const elements = fixture.elements.map(element => element.id === fixture.bodyId ? { ...element, ...fields } : element);
@@ -110,9 +110,10 @@ test("arrow projection keeps oblique, clipped and wide-stroke bodies on the comb
 
   const [frame] = convertToExcalidrawElements([{ id: "frame", type: "frame", x: 400, y: 290, width: 100, height: 60, children: [] }], { regenerateIds: false });
   const framed = syncInvalidIndices([...fixture.elements.map(element => ({ ...element, frameId: frame!.id })), frame!]);
-  const before = structuredClone(framed), clipped = await renderLayers(framed, state(), {}), body = clipped.find(layer => layer.id === fixture.bodyId)!;
-  expect(body.pixelSnap).toBeUndefined();
-  expect(body.fixedHole).toBeUndefined();
-  expect(clipped.find(layer => layer.id === fixture.labelId)).toBeUndefined();
+  const before = structuredClone(framed), frameLayers = await renderLayers(framed, state(), {}), body = frameLayers.find(layer => layer.id === fixture.bodyId)!;
+  const unframed = (await renderLayers(fixture.elements, state(), {})).find(layer => layer.id === fixture.bodyId)!;
+  expect(body.pixelSnap).toEqual(unframed.pixelSnap);
+  expect(body.fixedHole).toEqual(unframed.fixedHole);
+  expect(frameLayers.find(layer => layer.id === fixture.labelId)).toBeDefined();
   expect(framed).toEqual(before);
 });

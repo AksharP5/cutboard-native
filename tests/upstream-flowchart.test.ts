@@ -2,6 +2,42 @@ import { expect, test } from "bun:test";
 import { DocumentStore } from "../engine/document";
 import { semanticDocumentHash } from "../engine/history";
 
+test("Alt arrows navigate the visually adjacent flowchart sibling without changing content or redo", async () => {
+  const store = new DocumentStore();
+  try {
+    await store.execute("create_elements", { elements: [
+      { id: "parent", type: "rectangle", x: 0, y: 0, width: 200, height: 100 },
+    ] });
+    for (let index = 0; index < 2; index++) await store.execute("ui.key", { key: "ArrowRight", ctrl: true });
+    await store.execute("ui.key", { key: "Control", phase: "up" });
+    const [upper, lower] = store.document.elements.filter(element => element.type === "rectangle" && element.id !== "parent").toSorted((a, b) => a.y - b.y);
+    if (!upper || !lower) throw new Error("Expected two source-created siblings");
+    await store.execute("create_elements", { elements: [
+      { id: "redo", type: "rectangle", x: 1000, y: 0, width: 100, height: 80 },
+    ] });
+    const redone = semanticDocumentHash(store.document);
+    await store.execute("undo");
+    await store.execute("select", { ids: [upper.id] });
+    const before = semanticDocumentHash(store.document), elements = structuredClone(store.document.elements), dirty = store.dirty;
+    const history = await store.snapshot();
+    expect(history.canRedo).toBe(true);
+    await store.execute("ui.key", { key: "ArrowDown", alt: true });
+    expect(store.ui.selectedIds).toEqual([lower.id]);
+    await store.execute("ui.key", { key: "ArrowUp", alt: true });
+    expect(store.ui.selectedIds).toEqual([upper.id]);
+    await store.execute("ui.key", { key: "ArrowRight", alt: true });
+    expect(store.ui.selectedIds).toEqual([upper.id]);
+    await store.execute("ui.key", { key: "Alt", phase: "up" });
+    expect(store.document.elements).toEqual(elements);
+    expect(semanticDocumentHash(store.document)).toBe(before);
+    expect(store.dirty).toBe(dirty);
+    const navigated = await store.snapshot();
+    expect([navigated.canUndo, navigated.canRedo]).toEqual([history.canUndo, history.canRedo]);
+    await store.execute("redo");
+    expect(semanticDocumentHash(store.document)).toBe(redone);
+  } finally { store.dispose(); }
+});
+
 test("flowchart growth centers pending children on the parent and commits one undo step", async () => {
   for (const positions of [[0], [-100, 100], [-200, 0, 200]]) {
     const store = new DocumentStore();

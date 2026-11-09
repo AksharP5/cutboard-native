@@ -49,7 +49,7 @@ import { documentBackground, renderLayers, renderDocumentSvg, renderEditingLayer
 import {
   Scene, BoundElement, isFlowchartNodeElement, getFrameChildrenInsertionIndex, convertToExcalidrawElements, newElement, newElementWith, newTextElement, newEmbeddableElement, newIframeElement, newMagicFrameElement, isMagicFrameElement, isUsingAdaptiveRadius, canChangeRoundness, dragNewElement, duplicateElement, duplicateElements,
   getCommonBounds, getElementAbsoluteCoords, getResizeOffsetXY, getDefaultAppState, alignElements, distributeElements, isInvisiblySmallElement, isElementInViewport,
-  syncInvalidIndices, syncMovedIndices, updateBoundElements,
+  syncInvalidIndices, syncMovedIndices, updateBoundElements, getFrameArrowIdsToReattach, isBoundToElementNotIn, moveFrameArrows, removeArrowsWithoutEndInFrame,
   fixBindingsAfterDeletion, fixDuplicatedBindingsAfterDuplication,
   redrawTextBoundingBox, pointFrom, loadHTMLImageElement,
   bindBindingElementToFixedPoint, isBindableElement, isBindingElement, isArrowElement, isSimpleArrow, isNonDeletedElement, isLinearElement, isLinearElementType, LinearElementEditor, transformElements, bindOrUnbindBindingElement, bindOrUnbindBindingElements, calculateFixedPointForNonElbowArrowBinding, renderEnvironment, getTransformHandles, computeBucketFillPolygon, isRestylableFill, getElementLineSegments, cropElement, getUncroppedImageElement,
@@ -3420,6 +3420,7 @@ export class DocumentStore {
           if (isElbowArrow(element) && !editor.isEditing) scene.mutateElement(element, {});
           const event = { ctrlKey: !!p.ctrl, metaKey: false, shiftKey: !!p.shift, altKey: !!p.alt } as PointerEvent;
           if (gesture.kind === "vertex" || gesture.kind === "midpoint" && isElbowArrow(element)) this.setLinearEditor(LinearElementEditor.handlePointerUp(event, editor, state, scene));
+          if (gesture.kind === "create" || gesture.kind === "vertex" || gesture.kind === "midpoint") removeArrowsWithoutEndInFrame([element], scene.getNonDeletedElementsMap());
           this.install(scene);
         }
       }
@@ -3513,16 +3514,20 @@ export class DocumentStore {
     else if (key === "escape") { this.cancelGesture(); this.document.appState = { ...this.document.appState, croppingElementId: null }; this.ui.selectedIds = []; this.ui.tool = "selection"; }
     else if (["arrowleft", "arrowright", "arrowup", "arrowdown", "left", "right", "up", "down"].includes(key)) {
       const scene = this.scene(), state = this.appState();
-      let selected = scene.getSelectedElements({ selectedElementIds: state.selectedElementIds, includeBoundTextElement: true, includeElementsInFrames: true });
+      const selected = scene.getSelectedElements({ selectedElementIds: state.selectedElementIds, includeBoundTextElement: true, includeElementsInFrames: true });
       const ids = new Set(selected.map(element => element.id));
-      selected = selected.filter(element => !isBindingElement(element)
-        || (!element.startBinding || ids.has(element.startBinding.elementId)) && (!element.endBinding || ids.has(element.endBinding.elementId)));
+      const frameArrowIds = getFrameArrowIdsToReattach(selected);
+      const moved = selected.filter(element => !isBindingElement(element) || frameArrowIds.has(element.id) || !isBoundToElementNotIn(element, ids));
       const gridSize = state.gridModeEnabled ? state.gridSize : null;
       const amount = gridSize ? p.shift ? ELEMENT_TRANSLATE_AMOUNT : gridSize : p.shift ? ELEMENT_SHIFT_TRANSLATE_AMOUNT : ELEMENT_TRANSLATE_AMOUNT;
-      for (const element of selected) {
-        scene.mutateElement(element, { x: element.x + (key.endsWith("left") ? -amount : key.endsWith("right") ? amount : 0), y: element.y + (key.endsWith("up") ? -amount : key.endsWith("down") ? amount : 0) }, { informMutation: false, isDragging: false });
-        updateBoundElements(element, scene, { simultaneouslyUpdated: selected, renderEnvironment: renderEnvironment() });
+      const offset = { x: key.endsWith("left") ? -amount : key.endsWith("right") ? amount : 0, y: key.endsWith("up") ? -amount : key.endsWith("down") ? amount : 0 };
+      for (const element of moved) {
+        if (frameArrowIds.has(element.id)) continue;
+        scene.mutateElement(element, { x: element.x + offset.x, y: element.y + offset.y }, { informMutation: false, isDragging: false });
+        updateBoundElements(element, scene, { simultaneouslyUpdated: moved, renderEnvironment: renderEnvironment() });
       }
+      moveFrameArrows(frameArrowIds, offset, scene, { renderEnvironment: renderEnvironment() });
+      removeArrowsWithoutEndInFrame(moved, scene.getNonDeletedElementsMap());
       scene.triggerUpdate();
       this.install(scene);
     }

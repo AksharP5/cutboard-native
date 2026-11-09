@@ -4,7 +4,7 @@ import ts from "typescript";
 import { ELEMENT_SHIFT_TRANSLATE_AMOUNT, ELEMENT_TRANSLATE_AMOUNT, KEYS } from "@excalidraw/common";
 import { DocumentStore } from "../engine/document";
 import { History } from "@excalidraw/excalidraw/history";
-import { getDefaultAppState, isBindingElement, isArrowElement, isSimpleArrow, isBoundToContainer, LinearElementEditor, bindOrUnbindBindingElements, calculateFixedPointForNonElbowArrowBinding, newElement, Scene, Store, updateBoundElements, renderEnvironment, type AppState, type ExcalidrawElement } from "../engine/upstream";
+import { getDefaultAppState, isBindingElement, isArrowElement, isSimpleArrow, isBoundToContainer, LinearElementEditor, bindOrUnbindBindingElements, calculateFixedPointForNonElbowArrowBinding, getFrameArrowIdsToReattach, isBoundToElementNotIn, moveFrameArrows, removeArrowsWithoutEndInFrame, newElement, Scene, Store, updateBoundElements, renderEnvironment, type AppState, type ExcalidrawElement } from "../engine/upstream";
 
 // Execute the pinned keyboard branch itself, independently of native orchestration.
 type SourceHost = { scene: Scene; state: AppState; renderEnvironment: ReturnType<typeof renderEnvironment>; getEffectiveGridSize(): number | null; setState(update: Partial<AppState>): void };
@@ -21,7 +21,7 @@ const sourceKeys = (async () => {
   visit(file);
   if (!body || !release) throw new Error("Pinned source keyboard nudge/release changed");
   const compiled = new Bun.Transpiler({ loader: "tsx" }).transformSync(`return {down:function(event: KeyboardEvent) ${body}, up:function(event: KeyboardEvent) ${release}}`);
-  return new Function("KEYS", "ELEMENT_TRANSLATE_AMOUNT", "ELEMENT_SHIFT_TRANSLATE_AMOUNT", "isBindingElement", "updateBoundElements", "isArrowElement", "isSimpleArrow", "bindOrUnbindBindingElements", "calculateFixedPointForNonElbowArrowBinding", compiled)(KEYS, ELEMENT_TRANSLATE_AMOUNT, ELEMENT_SHIFT_TRANSLATE_AMOUNT, isBindingElement, updateBoundElements, isArrowElement, isSimpleArrow, bindOrUnbindBindingElements, calculateFixedPointForNonElbowArrowBinding) as { down: SourceKey; up: SourceKey };
+  return new Function("KEYS", "ELEMENT_TRANSLATE_AMOUNT", "ELEMENT_SHIFT_TRANSLATE_AMOUNT", "isBindingElement", "updateBoundElements", "isArrowElement", "isSimpleArrow", "bindOrUnbindBindingElements", "calculateFixedPointForNonElbowArrowBinding", "getFrameArrowIdsToReattach", "isBoundToElementNotIn", "moveFrameArrows", "removeArrowsWithoutEndInFrame", compiled)(KEYS, ELEMENT_TRANSLATE_AMOUNT, ELEMENT_SHIFT_TRANSLATE_AMOUNT, isBindingElement, updateBoundElements, isArrowElement, isSimpleArrow, bindOrUnbindBindingElements, calculateFixedPointForNonElbowArrowBinding, getFrameArrowIdsToReattach, isBoundToElementNotIn, moveFrameArrows, removeArrowsWithoutEndInFrame) as { down: SourceKey; up: SourceKey };
 })();
 
 function oracle(store: DocumentStore) {
@@ -116,6 +116,32 @@ test("connected arrow, labels and frame children follow source simultaneous sele
       }
     } finally { store.dispose(); }
   }
+});
+
+test("nudging a frame follows source external orbit binding and one-step undo and redo", async () => {
+  const store = new DocumentStore();
+  try {
+    await store.execute("create_elements", { elements: [
+      { id: "external", type: "rectangle", x: 600, y: 100, width: 100, height: 100 },
+      { id: "frame", type: "frame", x: 0, y: 0, width: 300, height: 300, children: [] },
+      { id: "arrow", type: "arrow", x: 100, y: 150, points: [[0, 0], [550, 0]], frameId: "frame", end: { id: "external" }, roughness: 0 },
+    ] });
+    await store.execute("select", { ids: ["frame"] });
+    const before = structuredClone(store.document.elements);
+    const arrow = before.find(isArrowElement)!;
+    const start = LinearElementEditor.getPointAtIndexGlobalCoordinates(arrow, 0, new Map(before.map(element => [element.id, element])));
+    const source = await expected(store, KEYS.ARROW_DOWN), history = await expectedHistory(store, KEYS.ARROW_DOWN);
+    await store.execute("ui.key", { key: KEYS.ARROW_DOWN });
+    expect(content(store.document.elements)).toEqual(content(source));
+    await store.execute("ui.key", { key: KEYS.ARROW_DOWN, phase: "up" });
+    expect(content(store.document.elements)).toEqual(content(history.released));
+    const moved = store.document.elements.find(isArrowElement)!;
+    expect([...LinearElementEditor.getPointAtIndexGlobalCoordinates(moved, 0, new Map(store.document.elements.map(element => [element.id, element])))]).toEqual([start[0], start[1] + 1]);
+    expect(moved).toMatchObject({ frameId: "frame", endBinding: { elementId: "external" } });
+    expect(content(store.document.elements.filter(element => element.id === "external"))).toEqual(content(before.filter(element => element.id === "external")));
+    await store.execute("undo"); expect(content(store.document.elements)).toEqual(content(history.undone));
+    await store.execute("redo"); expect(content(store.document.elements)).toEqual(content(history.redone));
+  } finally { store.dispose(); }
 });
 
 test("nudge failures remain atomic and text/view/gesture ownership gates remain intact", async () => {
