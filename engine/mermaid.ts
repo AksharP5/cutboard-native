@@ -1,6 +1,6 @@
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { copyFile, mkdir, mkdtemp, rm } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
+import { basename, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseHTML } from "linkedom";
 import { MERMAID_TO_EXCALIDRAW_CONFIG } from "@excalidraw/excalidraw/mermaid";
@@ -48,15 +48,20 @@ export async function parseMermaidElements(definition: string, options: { fontSi
   const fontSize = z.number().finite().min(4).max(200).parse(options.fontSize ?? 20);
   const chromium = chromiumExecutable();
   if (!chromium) throw new EngineError("MERMAID_HOST_UNAVAILABLE", "Mermaid import requires an installed Chromium executable");
-  const directory = await mkdtemp(join(tmpdir(), "cutboard-mermaid-"));
+  // Snap packages cannot read /tmp or hidden directories, but can read their own private ~/snap/<name>/common.
+  const base = chromium.startsWith("/snap/bin/") ? join(homedir(), "snap", basename(chromium), "common") : tmpdir();
+  await mkdir(base, { recursive: true });
+  const directory = await mkdtemp(join(base, "cutboard-mermaid-"));
   try {
     bundle ??= parserBundle().catch(error => { bundle = undefined; throw error; });
     await Bun.write(join(directory, "parser.mjs"), await bundle);
     const font = nativeFontFiles.get("Excalifont");
     if (!font) throw new Error("The native font catalog has no Excalifont");
+    // Installed releases keep fonts under ~/.local/share, which sandboxed browsers cannot read.
+    await copyFile(font, join(directory, "excalifont"));
     const runner = `import {parseMermaidToExcalidraw} from './parser.mjs';
       const finish = (value) => { const result = document.createElement('pre'); result.id = 'cutboard-result'; result.textContent = JSON.stringify(value); document.body.replaceChildren(result); };
-      try { const font = new FontFace('Excalifont', ${JSON.stringify(`url("${font.href}")`)}); await font.load(); document.fonts.add(font); await document.fonts.ready;
+      try { const font = new FontFace('Excalifont', 'url("./excalifont")'); await font.load(); document.fonts.add(font); await document.fonts.ready;
         const result = await parseMermaidToExcalidraw(${JSON.stringify(definition)}, {...${JSON.stringify(MERMAID_TO_EXCALIDRAW_CONFIG)},maxEdges:500,maxTextSize:${MAX_SOURCE},themeVariables:{fontSize:${JSON.stringify(`${fontSize}px`)}}}); finish({ok:true,...result}); }
       catch(error) { finish({ok:false,error:String(error?.message ?? error)}); }`;
     await Bun.write(join(directory, "runner.mjs"), runner);
