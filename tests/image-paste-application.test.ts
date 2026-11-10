@@ -56,3 +56,17 @@ test("cursor image insertion resolves source frame ownership before new images c
     expect(image.frameId).toBe(cover === "none" ? "frame" : null);
   }
 });
+
+test("pasting a 4K screenshot over 8 MB of base64 inserts it, while malformed data still rejects", async () => {
+  const canvas = createNativeCanvas(3840, 2160); const context = canvas.getContext("2d");
+  const noise = context.createImageData(3840, 500);
+  for (let index = 0; index < noise.data.length; index++) noise.data[index] = (Math.random() * 256) | 0;
+  context.putImageData(noise, 0, 0);
+  const screenshot = canvas.toBuffer("image/png").toString("base64");
+  expect(screenshot.length).toBeGreaterThan(8 * 1024 * 1024);
+  const store = new DocumentStore();
+  await store.execute("paste_image", { data: screenshot, mimeType: "image/png" });
+  expect(store.document.elements.map(element => element.type)).toEqual(["image"]);
+  for (const malformed of ["A===", "AA=A", "AAA", "AA*A"])
+    await expect(store.execute("paste_image", { data: malformed, mimeType: "image/png" })).rejects.toMatchObject({ code: "INVALID_PARAMS" });
+}, 30_000);

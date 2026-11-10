@@ -99,6 +99,8 @@ export const browserColorChooserInputSchemas = {
 } as const;
 const browserColorChooserAction = z.object(browserColorChooserInputSchemas).keyof();
 const ids = z.array(z.string().min(1)).max(100_000);
+// A grouped base64 pattern stops matching valid input near 8 MB in JavaScriptCore; this one scans linearly.
+const base64Image = z.string().min(4).max(44_739_244).regex(/^[A-Za-z0-9+/]*={0,2}$/, "Expected base64 image data").refine(data => data.length % 4 === 0, "Expected base64 image data");
 const revision = { expectedRevision: z.number().int().nonnegative().optional() };
 const command = <T extends z.ZodRawShape>(shape: T) => z.object({ ...shape, ...revision });
 const empty = command({});
@@ -211,7 +213,7 @@ export const commandSchemas = {
   connect: command({ fromId: z.string(), toId: z.string(), label: z.string().optional(), elbowed: z.boolean().optional(), style: object.optional() }),
   add_image: command({ path: z.string().min(1), x: number.default(0), y: number.default(0), width: number.positive().optional(), positioning: z.enum(["top-left", "cursor"]).default("top-left") }).refine(p => p.positioning !== "cursor" || p.width === undefined, "Cursor insertion uses upstream natural image sizing; omit width."),
   add_images: command({ paths: z.array(z.string().min(1)).min(1).max(1000), x: number.default(0), y: number.default(0) }),
-  paste_image: command({ data: z.string().min(4).max(44_739_244).regex(/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/, "Expected base64 image data"), mimeType: z.enum(IMAGE_MIME_TYPES), x: number.default(0), y: number.default(0), width: number.positive().optional(), positioning: z.enum(["top-left", "cursor"]).default("top-left") }).refine(p => p.positioning !== "cursor" || p.width === undefined, "Cursor insertion uses upstream natural image sizing; omit width."),
+  paste_image: command({ data: base64Image, mimeType: z.enum(IMAGE_MIME_TYPES), x: number.default(0), y: number.default(0), width: number.positive().optional(), positioning: z.enum(["top-left", "cursor"]).default("top-left") }).refine(p => p.positioning !== "cursor" || p.width === undefined, "Cursor insertion uses upstream natural image sizing; omit width."),
   import_mermaid: command({ definition: z.string().min(1).max(1_000_000), x: number.default(0), y: number.default(0), fontSize: number.positive().max(10000).default(20) }),
   begin_text_edit: command({ id: z.string().optional(), hitTest: z.boolean().default(false), x: number.default(0), y: number.default(0), style: object.optional() }),
   preview_font: command({ fontFamily: fontFamilySchema.nullable() }),
