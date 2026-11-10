@@ -3124,6 +3124,15 @@ impl Render for Editor {
                     .on_mouse_up(MouseButton::Left, cx.listener(Self::up))
                     .on_mouse_up_out(MouseButton::Left, cx.listener(Self::up))
                     .on_mouse_up(MouseButton::Middle, cx.listener(Self::up))
+                    .on_mouse_up_out(
+                        MouseButton::Middle,
+                        cx.listener(|editor, _: &MouseUpEvent, _, cx| {
+                            if editor.pan.take().is_some() {
+                                editor.viewport();
+                                cx.notify();
+                            }
+                        }),
+                    )
                     .on_scroll_wheel(cx.listener(Self::wheel))
                     .on_pinch(cx.listener(Self::pinch))
                     .on_drop(cx.listener(

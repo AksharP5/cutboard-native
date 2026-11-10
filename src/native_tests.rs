@@ -3473,6 +3473,43 @@ fn native_pinch_after_keyboard_keeps_anchor_and_cancel_restores_viewport_without
 }
 
 #[test]
+fn native_middle_button_pan_ends_when_released_over_controls() {
+    let service = Service::start();
+    let platform = gpui_platform::current_platform(true);
+    let mut app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(10),
+        Some("native_middle_pan"),
+        platform.text_system(),
+    );
+    let _shutdown = QuitOnDrop(app.clone());
+    text_input::register_fonts(app.text_system()).unwrap();
+    app.update(text_input::bind_keys);
+    let (client, events) = service.client();
+    let (editor, cx) = app.add_window_view(|window, cx| service.editor(client, events, window, cx));
+    cx.simulate_resize(size(px(1440.), px(900.)));
+    wait_for(cx, &editor, "middle pan snapshot", |editor| {
+        editor.snapshot.is_some()
+    });
+    let menu = cx.debug_bounds("menu").unwrap().center();
+    cx.simulate_mouse_down(
+        point(px(800.), px(500.)),
+        MouseButton::Middle,
+        Modifiers::none(),
+    );
+    cx.simulate_mouse_move(menu, MouseButton::Middle, Modifiers::none());
+    cx.simulate_mouse_up(menu, MouseButton::Middle, Modifiers::none());
+    let released = cx.read_entity(&editor, |editor, _| editor.scroll);
+    cx.simulate_mouse_move(point(px(900.), px(600.)), None, Modifiers::none());
+    cx.run_until_parked();
+    let after = cx.read_entity(&editor, |editor, _| (editor.pan.is_some(), editor.scroll));
+    assert_eq!(
+        after,
+        (false, released),
+        "an unpressed move must not keep panning"
+    );
+}
+
+#[test]
 fn native_library_search_multi_insert_drag_and_remove_keep_content_history_separate() {
     let service = Service::start();
     service.call("create_elements",json!({"elements":[
