@@ -16,6 +16,7 @@ test("staging seals a complete independent runtime and reuses it without changin
     expect(release.manifest.engineIdentity).toEqual(fixture.identity);
     expect(release.manifest.files.map(file => file.path)).toContain("node_modules/alias/index.js");
     expect(await readFile(join(release.root, "patches/dependency.patch"), "utf8")).toBe("checked-in dependency fix");
+    for (const path of ["LICENSE", "LICENSE-APACHE", "THIRD_PARTY_NOTICES.md", "vendor/GPUI.md", "upstream/excalidraw/LICENSE"]) expect(await readFile(join(release.root, path), "utf8")).toBe(`${path} fixture\n`);
     for (const path of ["bin/bun", "target/release/cutboard-native", "browser/host.py", "upstream/excalidraw/packages"]) {
       expect((await lstat(join(release.root, path))).isSymbolicLink()).toBe(false);
     }
@@ -34,6 +35,7 @@ test("staging seals a complete independent runtime and reuses it without changin
     const patched = await stageRelease(fixture);
     expect(patched.releaseId).not.toBe(release.releaseId);
     expect(await readFile(join(release.root, "patches/dependency.patch"), "utf8")).toBe("checked-in dependency fix");
+    for (const path of ["LICENSE", "LICENSE-APACHE", "THIRD_PARTY_NOTICES.md", "vendor/GPUI.md", "upstream/excalidraw/LICENSE"]) expect(await readFile(join(release.root, path), "utf8")).toBe(`${path} fixture\n`);
     await fixture.write("assets/icon.svg", "changed source bytes");
     expect(await readFile(join(release.root, "assets/icon.svg"), "utf8")).toContain("<svg");
     expect(await verifyRelease(release.root)).toEqual(release.manifest);

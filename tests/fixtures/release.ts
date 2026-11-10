@@ -38,6 +38,7 @@ export async function releaseFixture(name = "cutboard-release-") {
   await write("package.json", '{"type":"module"}\n');
   await write("bun.lock", "fixture lock\n");
   await write("tsconfig.json", "{}\n");
+  for (const path of ["LICENSE", "LICENSE-APACHE", "THIRD_PARTY_NOTICES.md", "vendor/GPUI.md", "upstream/excalidraw/LICENSE"]) await write(path, `${path} fixture\n`);
   await write("engine/payload.txt", "engine fixture");
   await write("engine/runtime-identity.ts", `import {createHash} from 'node:crypto'; import {readFileSync} from 'node:fs'; console.log(JSON.stringify({protocol:1,fingerprint:createHash('sha256').update(readFileSync('engine/payload.txt')).digest('hex')}));\n`);
   await write("agent/cli.ts", "console.log(JSON.stringify(Bun.argv.slice(2)));\n");
