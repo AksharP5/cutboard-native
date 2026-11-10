@@ -91,5 +91,5 @@ async function atomicWrite(path: string, text: string, mode = 0o644) {
 
 if (import.meta.main) {
   const installed = await installApp();
-  console.log(`Installed ${installed.desktop}. Runtime ${installed.releaseId} is available in Omarchy's application menu.`);
+  console.log(`Installed ${installed.desktop}. Runtime ${installed.releaseId} is available in your application menu.`);
 }
