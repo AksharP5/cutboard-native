@@ -1258,3 +1258,28 @@ describe("shared document commands", () => {
     } finally { await engine.close(); }
   });
 });
+
+test("requests split across socket chunks keep multibyte text and the following request", async () => {
+  const { createConnection } = await import("node:net");
+  const { createInterface } = await import("node:readline");
+  const directory = await mkdtemp(join(tmpdir(), "cutboard-framing-"));
+  const server = await startServer({ socket: join(directory, "engine.sock"), file: join(directory, "drawing.excalidraw"), autosave: false, library: new LibraryStore(join(directory, "library")), locale: new LocaleStore(join(directory, "preferences")), preferences: new PreferencesStore(join(directory, "preferences")) });
+  const socket = createConnection(server.socketPath);
+  const lines = createInterface({ input: socket })[Symbol.asyncIterator]();
+  try {
+    await new Promise(resolve => socket.once("connect", resolve));
+    const create = Buffer.from(`${JSON.stringify({ id: 1, method: "create_elements", params: { elements: [{ id: "label", type: "text", x: 0, y: 0, text: "日本語".repeat(2000) }] } })}\n`);
+    const follow = Buffer.from(`${JSON.stringify({ id: 2, method: "get_scene", params: { ids: ["label"] } })}\n`);
+    const bytes = Buffer.concat([create, follow]);
+    // Split inside a three-byte character, and deliver the next request in the same write as the first newline.
+    const cuts = [37, 38, 1000, create.length - 1, bytes.length];
+    let start = 0;
+    for (const end of cuts) { socket.write(bytes.subarray(start, end)); start = end; await Bun.sleep(5); }
+    const reply = async () => JSON.parse((await lines.next()).value ?? "");
+    const replies = [await reply(), await reply()];
+    expect(replies.map(reply => reply.id)).toEqual([1, 2]);
+    expect(replies[1].result.elements[0].text).toBe("日本語".repeat(2000));
+  } finally {
+    socket.destroy(); await server.close(); await rm(directory, { recursive: true, force: true });
+  }
+});

@@ -86,7 +86,8 @@ export async function startServer(options: { socket?: string; file?: string; aut
       const clientId = randomUUID();
       const assetRequest = new AbortController();
       assetRequests.add(assetRequest);
-      let pending = Buffer.alloc(0);
+      // Bytes of the current unfinished line; concatenated once when its newline arrives.
+      let pending: Buffer[] = [], pendingBytes = 0;
       socket.on("error", () => socket.destroy());
       socket.on("close", () => {
         if (browserHost?.socket === socket) { browserHost.detach(); browserHost = undefined; }
@@ -109,15 +110,17 @@ export async function startServer(options: { socket?: string; file?: string; aut
           }
         });
       });
-      socket.on("data", chunk => {
+      socket.on("data", data => {
         if (closing) { socket.destroy(); return; }
-        pending = Buffer.concat([pending, typeof chunk === "string" ? Buffer.from(chunk) : chunk]);
-        if (pending.length > MAX_REQUEST_BYTES) {
-          send(socket, { id: null, error: { code: "REQUEST_TOO_LARGE", message: `Maximum request is ${MAX_REQUEST_BYTES} bytes` } }); socket.end(() => socket.destroy()); return;
-        }
+        let chunk = typeof data === "string" ? Buffer.from(data) : data;
+        const rejectTooLarge = () => {
+          send(socket, { id: null, error: { code: "REQUEST_TOO_LARGE", message: `Maximum request is ${MAX_REQUEST_BYTES} bytes` } }); socket.end(() => socket.destroy());
+        };
         let newline;
-        while ((newline = pending.indexOf(10)) >= 0) {
-          const line = pending.subarray(0, newline).toString("utf8"); pending = pending.subarray(newline + 1);
+        while ((newline = chunk.indexOf(10)) >= 0) {
+          if (pendingBytes + newline > MAX_REQUEST_BYTES) { rejectTooLarge(); return; }
+          const line = Buffer.concat([...pending, chunk.subarray(0, newline)]).toString("utf8");
+          pending = []; pendingBytes = 0; chunk = chunk.subarray(newline + 1);
           if (!line.trim()) continue;
           let parsed: Request;
           try { parsed = parseRequest(JSON.parse(line)); }
@@ -228,6 +231,9 @@ export async function startServer(options: { socket?: string; file?: string; aut
             });
           } else enqueue(parsed);
         }
+        if (!chunk.length) return;
+        pending.push(chunk); pendingBytes += chunk.length;
+        if (pendingBytes > MAX_REQUEST_BYTES) rejectTooLarge();
       });
     });
     const observeCatalog = async (catalog: Pick<typeof sharedAssetStore, "watch">, setRevision: (revision: string) => boolean | Promise<boolean>, code: string, recordError?: (error: unknown) => boolean) => {
