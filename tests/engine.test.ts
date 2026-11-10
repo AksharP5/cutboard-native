@@ -1283,3 +1283,20 @@ test("requests split across socket chunks keep multibyte text and the following 
     socket.destroy(); await server.close(); await rm(directory, { recursive: true, force: true });
   }
 });
+
+test("a request line over 64 MiB is rejected even when split across chunks", async () => {
+  const { createConnection } = await import("node:net");
+  const { createInterface } = await import("node:readline");
+  const directory = await mkdtemp(join(tmpdir(), "cutboard-limit-"));
+  const server = await startServer({ socket: join(directory, "engine.sock"), file: join(directory, "drawing.excalidraw"), autosave: false, library: new LibraryStore(join(directory, "library")), locale: new LocaleStore(join(directory, "preferences")), preferences: new PreferencesStore(join(directory, "preferences")) });
+  const socket = createConnection(server.socketPath);
+  const lines = createInterface({ input: socket })[Symbol.asyncIterator]();
+  try {
+    await new Promise(resolve => socket.once("connect", resolve));
+    const prefix = '{"id":1,"method":"ping","params":{"pad":"';
+    socket.write(`${prefix}${"A".repeat(64 * 1024 * 1024 - prefix.length + 1)}"}}\n`);
+    expect(JSON.parse((await lines.next()).value ?? "").error.code).toBe("REQUEST_TOO_LARGE");
+  } finally {
+    socket.destroy(); await server.close(); await rm(directory, { recursive: true, force: true });
+  }
+});
