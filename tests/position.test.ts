@@ -215,12 +215,12 @@ test("inspector memo reuses viewport reads and invalidates selection, group stat
   const scene = new Scene(elements), memo = new InspectorPosition(), map = scene.getNonDeletedElementsMap();
   const state: AppState = { ...getDefaultAppState(), width: 1280, height: 800, offsetLeft: 0, offsetTop: 0, selectedGroupIds: { group: true } };
   const original = memo.read(elements, map, state);
-  expect(original).toEqual({ x: 20, y: 30 });
+  expect(original).toEqual({ x: 20, y: 30, width: 220, height: 80 });
   expect(memo.read([...elements], map, { ...state, scrollX: 400, selectedGroupIds: { group: true } })).toBe(original);
-  expect(memo.read(elements, map, { ...state, selectedGroupIds: {} })).toEqual({ x: null, y: null });
-  expect(memo.read(elements.slice(1), map, state)).toEqual({ x: 160, y: 50 });
+  expect(memo.read(elements, map, { ...state, selectedGroupIds: {} })).toEqual({ x: null, y: null, width: null, height: null });
+  expect(memo.read(elements.slice(1), map, state)).toEqual({ x: 160, y: 50, width: 80, height: 60 });
   const replacement = elements.map(element => ({ ...element, x: element.x + 100 }));
-  expect(memo.read(replacement, new Map(replacement.map(element => [element.id, element])), state)).toEqual({ x: 120, y: 30 });
+  expect(memo.read(replacement, new Map(replacement.map(element => [element.id, element])), state)).toEqual({ x: 120, y: 30, width: 220, height: 80 });
 });
 
 test("inspector snapshots invalidate in-place geometry changes and history while reusing pan-only values", async () => {
@@ -238,12 +238,12 @@ test("inspector snapshots invalidate in-place geometry changes and history while
     await store.execute("set_viewport", { scrollX: 100, scrollY: 40, zoom: 2 });
     expect(await read()).toBe(original);
     await store.execute("set_position", { property: "x", value: 150 });
-    expect(await read()).toEqual({ x: 150, y: 30 });
+    expect(await read()).toEqual({ x: 150, y: 30, width: 80, height: 60 });
     await store.execute("update_elements", { updates: [{ id: "rectangle", fields: { angle: Math.PI / 2 } }] });
-    expect(await read()).toEqual({ x: 220, y: 20 });
-    await store.execute("undo"); expect(await read()).toEqual({ x: 150, y: 30 });
+    expect(await read()).toEqual({ x: 220, y: 20, width: 80, height: 60 });
+    await store.execute("undo"); expect(await read()).toEqual({ x: 150, y: 30, width: 80, height: 60 });
     await store.execute("undo"); expect(await read()).toEqual(original);
-    await store.execute("redo"); expect(await read()).toEqual({ x: 150, y: 30 });
+    await store.execute("redo"); expect(await read()).toEqual({ x: 150, y: 30, width: 80, height: 60 });
   } finally { store.dispose(); }
 });
 
@@ -256,12 +256,12 @@ test("inspector memo switches crop coordinates and observes in-place crop update
   if (!image || !isImageElement(image) || !image.crop) throw new Error("Expected a cropped image");
   const scene = new Scene(elements), memo = new InspectorPosition(), map = scene.getNonDeletedElementsMap();
   const state: AppState = { ...getDefaultAppState(), width: 1280, height: 800, offsetLeft: 0, offsetTop: 0 };
-  expect(memo.read(elements, map, state)).toEqual({ x: 100, y: 150 });
+  expect(memo.read(elements, map, state)).toEqual({ x: 100, y: 150, width: 40, height: 40 });
   const cropState = { ...state, croppingElementId: "image" };
-  expect(memo.read(elements, map, cropState)).toEqual({ x: 20, y: 40 });
+  expect(memo.read(elements, map, cropState)).toEqual({ x: 20, y: 40, width: 40, height: 40 });
   scene.mutateElement(image, { crop: { ...image.crop, x: 2, y: 0 } });
-  expect(memo.read(elements, map, cropState)).toEqual({ x: 40, y: 0 });
-  expect(memo.read(elements, map, state)).toEqual({ x: 100, y: 150 });
+  expect(memo.read(elements, map, cropState)).toEqual({ x: 40, y: 0, width: 40, height: 40 });
+  expect(memo.read(elements, map, state)).toEqual({ x: 100, y: 150, width: 40, height: 40 });
 });
 
 test("shared inspector disclosure defers group positions and preserves document, dirty state and redo", async () => {

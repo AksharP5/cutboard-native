@@ -13,6 +13,10 @@ mod crop_reset_tests;
 #[path = "position_tests.rs"]
 mod position_tests;
 
+#[cfg(test)]
+#[path = "dimension_tests.rs"]
+mod dimension_tests;
+
 impl Editor {
     pub(super) fn property_button(
         &self,
@@ -39,7 +43,7 @@ fn heading(editor: &Editor, title: &str) -> Div {
 }
 
 fn current(editor: &Editor, targets: &[&Value], key: &str) -> Option<Value> {
-    if matches!(key, "x" | "y") {
+    if matches!(key, "x" | "y" | "width" | "height") {
         return editor
             .snapshot
             .as_ref()

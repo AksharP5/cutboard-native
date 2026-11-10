@@ -156,12 +156,12 @@ async function main() {
   if (manifest) {
     // Written before generators run, so even a partial failure has a bounded cleanup inventory.
     await writeFile(manifest, JSON.stringify([
-      ...outputs.keys(), "engine/cursor-hint-lifecycle.generated.ts", "engine/freehand-lifecycle.generated.ts", "engine/touch-lifecycle.generated.ts", "assets/browser-page.html",
+      ...outputs.keys(), "engine/cursor-hint-lifecycle.generated.ts", "engine/dimension-lifecycle.generated.ts", "engine/freehand-lifecycle.generated.ts", "engine/touch-lifecycle.generated.ts", "assets/browser-page.html",
       ...Object.values(FONT_FAMILY).map(id => `assets/fonts/font-${id}.ttf`),
       "assets/fonts/catalog.json", "assets/fonts/metrics.json", "assets/fonts/LICENSES.txt",
     ]));
   }
-  for (const script of ["cursor-hint-lifecycle.ts", "freehand-lifecycle.ts", "touch-lifecycle.ts", "browser-page.ts"]) {
+  for (const script of ["cursor-hint-lifecycle.ts", "dimension-lifecycle.ts", "freehand-lifecycle.ts", "touch-lifecycle.ts", "browser-page.ts"]) {
     const child = Bun.spawn([process.execPath, join(root, "scripts", script), ...(check ? ["--check"] : [])], { cwd: root, stdout: "inherit", stderr: "inherit" });
     if (await child.exited !== 0) throw new Error(`${script} generation failed.`);
   }

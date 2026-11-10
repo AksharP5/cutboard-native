@@ -38,6 +38,7 @@ import { layoutPastedImages } from "./image-paste";
 import { prepareImageFile, prepareImagePath } from "./image-normalization";
 import { sharedAssetStore } from "./assets";
 import { InspectorPosition, setPosition } from "./position";
+import { setDimension } from "./dimension";
 import { parseLibraryDocument, prepareLibrarySelection, type LibraryStore, type StoredLibraryItem } from "./library";
 import type { LocaleStore } from "./locale";
 import { appPreferences, changedPreferences, type AppPreferences, type PreferencesStore } from "./preferences";
@@ -99,7 +100,7 @@ type SelectionBox = { element: NonNullable<AppState["selectionElement"]>; pointe
 type Gesture = { before: SavedState; x: number; y: number; ids: string[]; kind: "move" | "create" | "freehand" | "draw-shape" | "marquee" | "erase" | "resize" | "rotate" | "vertex" | "midpoint" | "label" | "lasso" | "bucket" | "crop" | "text"; owner?: string; pointerId?: number; pointerType?: "mouse" | "pen" | "touch"; draftId?: string; corner?: number; pointIndex?: number; moved?: boolean; handle?: Parameters<typeof transformElements>[1]; resizeOffset?: readonly [number, number]; pointerOrigin?: { x: number; y: number }; points?: [number, number][]; cycleTargetId?: string; selectionPointer?: DraggedSelectionState; selectionBox?: SelectionBox; labelPointer?: Pick<PointerDownState, "origin"> & { hit: Pick<PointerDownState["hit"], "arrowLabel">; drag: Pick<PointerDownState["drag"], "hasOccurred"> } };
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 const clone = <T>(value: T): T => structuredClone(value);
-const contentMethods = new Set(["create_elements", "update_elements", "set_position", "delete_elements", "cut", "paste", "chart_insert", "bucket_fill", "crop_image", "uncrop_image", "uncrop_images", "connect", "add_text", "add_points", "delete_points", "duplicate", "group", "ungroup", "align", "distribute", "reorder", "lock", "unlock", "set_style", "library_insert", "batch"]);
+const contentMethods = new Set(["create_elements", "update_elements", "set_position", "set_dimension", "delete_elements", "cut", "paste", "chart_insert", "bucket_fill", "crop_image", "uncrop_image", "uncrop_images", "connect", "add_text", "add_points", "delete_points", "duplicate", "group", "ungroup", "align", "distribute", "reorder", "lock", "unlock", "set_style", "library_insert", "batch"]);
 const validMethods = new Set(Object.keys(commandSchemas));
 function assertMutableElementFields(fields: Record<string, unknown>) {
   if (["id", "type", "index", "version", "versionNonce", "updated"].some(key => key in fields)) throw new EngineError("INVALID_PARAMS", "Element identity, ordering, and version fields are managed by the engine; use create or reorder.");
@@ -2387,11 +2388,13 @@ export class DocumentStore {
         this.install(scene);
         return { ids: p.updates.map(item => item.id) };
       }
-      case "set_position": {
+      case "set_position": case "set_dimension": {
         const p = parseParams(method, input), targets = this.selected(p.ids, false).filter(isNonDeletedElement);
         const scene = this.scene(), current = this.appState();
         const state = p.ids ? { ...current, ...selectGroupsForSelectedElements({ selectedElementIds: Object.fromEntries(targets.map(element => [element.id, true])), editingGroupId: current.editingGroupId }, scene.getNonDeletedElements(), current, null) } : current;
-        setPosition(scene, scene.getSelectedElements({ selectedElementIds: state.selectedElementIds, includeBoundTextElement: false }), state, p.property, p.value);
+        const elements = scene.getSelectedElements({ selectedElementIds: state.selectedElementIds, includeBoundTextElement: false });
+        if (p.property === "x" || p.property === "y") setPosition(scene, elements, state, p.property, p.value);
+        else setDimension(scene, elements, state, p.property, p.value, this.actionSession.forScene(scene, state), this.inspectorPosition.read(elements, scene.getNonDeletedElementsMap(), state)?.[p.property] ?? null);
         this.install(scene);
         return { ids: targets.map(element => element.id) };
       }

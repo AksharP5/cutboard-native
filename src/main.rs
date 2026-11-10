@@ -1470,7 +1470,7 @@ impl Editor {
     }
     fn edit_property(&mut self, key: &str, _window: &mut Window, cx: &mut Context<Self>) {
         let ids = self.ids();
-        let value = if matches!(key, "x" | "y") {
+        let value = if matches!(key, "x" | "y" | "width" | "height") {
             let Some(position) = self
                 .snapshot
                 .as_ref()
@@ -1504,7 +1504,7 @@ impl Editor {
         self.pending_color = None;
         self.sampled_color = None;
         self.eyedropper = false;
-        let content = if matches!(key, "x" | "y") && value.is_null() {
+        let content = if matches!(key, "x" | "y" | "width" | "height") && value.is_null() {
             String::new()
         } else {
             value
@@ -2456,7 +2456,9 @@ impl Editor {
                     Ok(value) => {
                         if matches!(key.as_str(), "x" | "y") {
                             self.client.send("set_position", json!({"ids":ids,"property":key,"value":value}));
-                        } else if ["width", "height", "angle", "name", "crop", "link"]
+                        } else if matches!(key.as_str(), "width" | "height") {
+                            self.client.send("set_dimension", json!({"ids":ids,"property":key,"value":value}));
+                        } else if ["angle", "name", "crop", "link"]
                             .contains(&key.as_str())
                         {
                             self.client.send("update_elements", json!({"updates": ids.into_iter().map(|id| json!({"id":id,"fields":{key.clone():value.clone()}})).collect::<Vec<_>>() }));
