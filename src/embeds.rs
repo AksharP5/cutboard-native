@@ -39,6 +39,7 @@ pub struct Frame {
 }
 
 impl Frame {
+    /// Runs on the browser reader thread, so per-pixel conversion never blocks the UI.
     fn read_pixels(&mut self, reader: &mut impl Read) -> Result<()> {
         let row = usize::try_from(self.width)?
             .checked_mul(4)
@@ -60,10 +61,7 @@ impl Frame {
         self.pixels.resize(expected, 0);
         reader
             .read_exact(&mut self.pixels)
-            .context("Browser frame ended before its pixel payload")
-    }
-
-    pub fn into_image(mut self) -> Result<Arc<RenderImage>> {
+            .context("Browser frame ended before its pixel payload")?;
         // Cairo sends premultiplied BGRA; GPUI samples straight BGRA and applies alpha.
         for pixel in self.pixels.as_chunks_mut::<4>().0 {
             if matches!(pixel[3], 0 | 255) {
@@ -72,6 +70,10 @@ impl Frame {
             pixel.swap(0, 2);
             swap_rgba_pa_to_bgra(pixel);
         }
+        Ok(())
+    }
+
+    pub fn into_image(self) -> Result<Arc<RenderImage>> {
         let image = image::RgbaImage::from_raw(self.width, self.height, self.pixels)
             .context("Invalid browser image size")?;
         Ok(Arc::new(RenderImage::new([image::Frame::new(image)])))
@@ -941,7 +943,6 @@ mod tests {
             panic!("Expected frame")
         };
         assert_eq!(frame.generation, 7);
-        assert_eq!(frame.pixels, pixels);
         assert_eq!(
             frame.into_image().unwrap().as_bytes(0).unwrap(),
             [1, 2, 3, 255, 7, 9, 11, 128]
@@ -971,7 +972,7 @@ mod tests {
 
     #[test]
     fn browser_frames_convert_cairo_alpha_to_straight_bgra() {
-        let frame = Frame {
+        let mut frame = Frame {
             sequence: 1,
             generation: 1,
             target: crate::browser_popups::Target {
@@ -984,10 +985,12 @@ mod tests {
             height: 1,
             stride: 16,
             byte_length: 16,
-            pixels: vec![
-                0, 0, 0, 0, 0, 0, 179, 179, 32, 64, 96, 128, 17, 43, 241, 255,
-            ],
+            pixels: Vec::new(),
         };
+        let cairo: &[u8] = &[
+            0, 0, 0, 0, 0, 0, 179, 179, 32, 64, 96, 128, 17, 43, 241, 255,
+        ];
+        frame.read_pixels(&mut &cairo[..]).unwrap();
         let image = frame.into_image().unwrap();
         assert_eq!(
             image.as_bytes(0).unwrap(),
