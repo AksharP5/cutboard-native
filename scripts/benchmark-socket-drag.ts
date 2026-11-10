@@ -22,7 +22,8 @@ try {
     const socket = createConnection(engine.socketPath);
     try {
       await new Promise(resolve => socket.once("connect", resolve));
-      let buffered = "", nextId = 1, patchBytes = 0;
+      let buffered = "", nextId = 1, patchBytes = 0, patches = 0;
+      let patchArrived: (() => void) | undefined;
       const waiting = new Map<number, (reply: { error?: unknown }) => void>();
       socket.on("data", data => {
         buffered += data;
@@ -30,7 +31,7 @@ try {
           const line = buffered.slice(0, newline);
           buffered = buffered.slice(newline + 1);
           const message = JSON.parse(line);
-          if (message.event) patchBytes += line.length;
+          if (message.event) { patchBytes += line.length; patches++; patchArrived?.(); }
           else if (message.id !== null) waiting.get(message.id)?.(message);
         }
       });
@@ -53,11 +54,12 @@ try {
       if (mode === "drag") await call("ui.pointer", { phase: "down", x: 140, y: 35, button: 0 });
       const times: number[] = [], bytes: number[] = [];
       for (let step = 1; step <= warmup + samples; step++) {
-        const before = patchBytes, start = performance.now();
+        const before = patchBytes, expected = patches + 1, start = performance.now();
+        // The engine replies first and then broadcasts, so a step ends when its patch arrives.
+        const patched = new Promise<void>(resolve => { patchArrived = () => { if (patches >= expected) resolve(); }; });
         if (mode === "drag") await call("ui.pointer", { phase: "move", x: 140 + step * 3, y: 35 + step * 2 });
         else await call("ui.scroll", { deltaX: 3, deltaY: 2 });
-        // Patches are written before replies; yield so this one is counted.
-        await new Promise(resolve => setTimeout(resolve, 0));
+        await patched;
         if (step > warmup) { times.push(performance.now() - start); bytes.push(patchBytes - before); }
       }
       if (mode === "drag") await call("ui.pointer", { phase: "up", x: 140 + (warmup + samples) * 3, y: 35 + (warmup + samples) * 2 });
