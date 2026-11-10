@@ -40,7 +40,7 @@ Save As also protects live owners and recovery drafts, even with `force`. Editab
 
 Installation adds **Cutboard Native** to your desktop's application menu and associates `.excalidraw` files with it. Narrow windows keep additional tools in **More tools**.
 
-Installation copies the native executable, exact Bun executable, dependencies and their declared patches, pinned upstream source, fonts, icons and browser helper into a read-only release under `$XDG_DATA_HOME/cutboard-native/releases`. The launcher names that exact release. Source edits and later installations leave existing releases intact. System GTK/WebKit and Chromium prerequisites still apply.
+Installation copies the native executable, exact Bun executable, dependencies and their declared patches, pinned upstream source, fonts, icons and browser helper into a read-only release under `$XDG_DATA_HOME/cutboard-native/releases`. The launcher names that exact release. Source edits and later installations leave existing releases intact. Reinstalling unchanged sources verifies and reuses the matching release instead of copying another. System GTK/WebKit and Chromium prerequisites still apply.
 
 After a source update, run `bun run build` and `bun run scripts/install.ts`. New CLI, MCP and native connections check both engine content and the exact runtime location. If `ENGINE_OUTDATED` appears, finish pending edits and generation jobs, save through the existing owner, close its clients, then stop the engine identified by its PID/file/socket and reopen. Installation leaves document owners running, and transport failures never replay edits. Development commands through `bun run agent/cli.ts` use the checkout runtime; keep each drawing attached to one runtime.
 
