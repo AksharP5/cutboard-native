@@ -1,3 +1,4 @@
+// Modified by Cutboard Native from gpui-pre 0.3.9 (Apache-2.0) for Wayland pen and touch input; see THIRD_PARTY_NOTICES.md.
 use crate::{
     Bounds, Capslock, Context, Empty, IntoElement, Keystroke, LongPressEvent, Modifiers, Pixels,
     Point, Render, TouchDragEvent, Window, point, seal::Sealed,

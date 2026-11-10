@@ -1,3 +1,4 @@
+// Modified by Cutboard Native from gpui-pre-linux 0.3.9 (Apache-2.0) for Wayland pen and touch input; see THIRD_PARTY_NOTICES.md.
 use std::{
     cell::{RefCell, RefMut},
     hash::Hash,

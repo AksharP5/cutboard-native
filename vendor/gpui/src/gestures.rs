@@ -1,3 +1,4 @@
+// Modified by Cutboard Native from gpui-pre 0.3.9 (Apache-2.0) for Wayland pen and touch input; see THIRD_PARTY_NOTICES.md.
 //! Touch gesture recognition vocabulary.
 //!
 //! GPUI recognizes gestures from raw [`TouchEvent`](crate::TouchEvent)s in a
