@@ -9,7 +9,7 @@ import { dependencyPatchPaths, runtimeIdentitySchema } from "../engine/runtime-i
 
 const manifestName = "cutboard-release.json";
 // License and attribution files travel with every installed copy.
-const noticePaths = ["LICENSE", "LICENSE-APACHE", "THIRD_PARTY_NOTICES.md", "upstream/excalidraw/LICENSE"];
+const noticePaths = ["LICENSE", "LICENSE-APACHE", "THIRD_PARTY_NOTICES.md", "vendor/GPUI.md", "upstream/excalidraw/LICENSE"];
 const runtimePaths = ["engine", "agent", "upstream/excalidraw/packages", "node_modules", "assets", "browser", "package.json", "bun.lock", "tsconfig.json", ...noticePaths];
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
 const fileSchema = z.object({
