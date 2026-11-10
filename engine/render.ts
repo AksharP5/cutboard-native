@@ -12,7 +12,7 @@ import { isRightAngleRads } from "@excalidraw/math";
 import { drawFrameLabel, layoutFrameLabel } from "./frame-labels";
 import { resolveEmbed } from "./embeds";
 import { renderArrowWithoutHole } from "./arrow-clip";
-import { elementJson } from "./element-json";
+import { elementFingerprint } from "./element-json";
 import {
   createVectorCanvas, renderEnvironment, getDefaultAppState, getBoundTextElement,
   getContainerElement, computeBoundTextPosition, getTextElementAngle, isBoundToContainer,
@@ -142,7 +142,7 @@ export async function renderLayers(
       };
       const labelFrame = text.frameId ? map.get(text.frameId) : undefined;
       const snaps = !state.shouldCacheIgnoreZoom;
-      const version = Bun.hash(`[${[element, text, frame, labelFrame].map(elementJson)},${sharedKey},${JSON.stringify([splitArrow ? "bound-arrow-fixed-hole" : "bound-shape",
+      const version = Bun.hash(`[${[element, text, frame, labelFrame].map(elementFingerprint)},${sharedKey},${JSON.stringify([splitArrow ? "bound-arrow-fixed-hole" : "bound-shape",
         bodyState, labelState, selectionDimming, snaps])}]`).toString(16);
       // The source paints a bound label immediately after its body, using the
       // complete binding graph. Independent vectors retain their own bitmap anchors.
@@ -206,7 +206,7 @@ export async function renderLayers(
     const editingShapeBody = options.cache === "editing-container" && shapeContainer && text?.opacity === 0 && !clippedFrame;
     const snaps = (!options.cache || editingShapeBody) && (!text || editingShapeBody) && !clippedFrame && !(isTextElement(element) && element.containerId !== null)
       && !state.shouldCacheIgnoreZoom && pixelSnapTypes.has(element.type) && isRightAngleRads(element.angle);
-    const version = Bun.hash(`[${[element, text, frame, clippedFrame].map(elementJson)},${sharedKey},${JSON.stringify([fileVersion,
+    const version = Bun.hash(`[${[element, text, frame, clippedFrame].map(elementFingerprint)},${sharedKey},${JSON.stringify([fileVersion,
       bodyState, labelState, renderZoom, snaps, liveEmbed, selectionDimming])}]`).toString(16);
     const key = `${element.id}:${version}`;
     active.add(key);
