@@ -1,3 +1,4 @@
+// Modified by Cutboard Native from the published 0.3.9 crate (Apache-2.0); see vendor/GPUI.md.
 use crate::{
     Bounds, Capslock, Context, Empty, IntoElement, Keystroke, LongPressEvent, Modifiers, Pixels,
     Point, Render, TouchDragEvent, Window, point, seal::Sealed,

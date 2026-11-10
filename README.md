@@ -38,7 +38,7 @@ Creation refuses existing files, active unsaved owners, and recovery journals. T
 
 Save As also protects live owners and recovery drafts, even with `force`. Editable exports require a new destination; use Save with explicit `force` to replace a closed drawing after resolving its recovery data. Exports cannot replace the current drawing. Repeated PNG/SVG exports can replace their image output without changing the saved drawing or its Undo history.
 
-Installation adds **Cutboard Native** to Omarchy's Apps menu, available through Super+Space. Narrow windows keep additional tools in **More tools**.
+Installation adds **Cutboard Native** to your desktop's application menu and associates `.excalidraw` files with it. Narrow windows keep additional tools in **More tools**.
 
 Installation copies the native executable, exact Bun executable, dependencies and their declared patches, pinned upstream source, fonts, icons and browser helper into a read-only release under `$XDG_DATA_HOME/cutboard-native/releases`. The launcher names that exact release. Source edits and later installations leave existing releases intact. System GTK/WebKit and Chromium prerequisites still apply.
 
@@ -117,7 +117,7 @@ During an owned free draw stroke, `{"event":{"type":"pointer_moves","moves":[{"x
 
 Requests can finish out of order; match replies by ID and await dependent results before sending the next edit. A pending `asset_search` can be interrupted by `asset_cancel` through the same process. Malformed lines return `INVALID_REQUEST` with a null ID and leave later lines usable. EOF waits for accepted requests before closing; a terminated process releases its interaction through normal engine cleanup. Transport failures return `CONNECTION_ERROR` without replaying requests.
 
-For MCP, configure a stdio server with executable `/home/akshar/.local/bin/cutboard-native` and arguments:
+For MCP, configure a stdio server whose executable is the installed launcher, `~/.local/bin/cutboard-native` expanded to an absolute path, with arguments:
 
 ```json
 ["--file", "/absolute/path/to/diagram.excalidraw", "mcp"]
