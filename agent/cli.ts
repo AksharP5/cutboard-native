@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 import { spawn } from "node:child_process";
-import { access } from "node:fs/promises";
+import { access, stat } from "node:fs/promises";
 import { constants } from "node:fs";
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
@@ -170,13 +170,9 @@ async function nativeExecutable() {
   const candidates = process.env.CUTBOARD_BINARY
     ? [resolve(process.env.CUTBOARD_BINARY)]
     : [resolve(projectRoot, "target/release/cutboard-native"), resolve(projectRoot, "target/debug/cutboard-native")];
-  let executable: string | undefined;
-  for (const candidate of candidates) {
-    if (await access(candidate, constants.X_OK).then(() => true).catch(() => false)) {
-      executable = candidate;
-      break;
-    }
-  }
+  // Launch the most recent build, so a debug build made after a release build is the one that runs.
+  const built = await Promise.all(candidates.map(path => access(path, constants.X_OK).then(() => stat(path)).then(info => ({ path, modified: info.mtimeMs }), () => null)));
+  const executable = built.filter(build => build !== null).sort((left, right) => right.modified - left.modified)[0]?.path;
   if (!executable) throw new Error("Native app is not built. Run cargo build --release in the Cutboard Native repository, then retry.");
   await requireNativeIdentity(executable);
   return executable;
