@@ -8,7 +8,9 @@ import { z } from "zod";
 import { dependencyPatchPaths, runtimeIdentitySchema } from "../engine/runtime-identity";
 
 const manifestName = "cutboard-release.json";
-const runtimePaths = ["engine", "agent", "upstream/excalidraw/packages", "node_modules", "assets", "browser", "package.json", "bun.lock", "tsconfig.json"];
+// License and attribution files travel with every installed copy.
+const noticePaths = ["LICENSE", "LICENSE-APACHE", "THIRD_PARTY_NOTICES.md", "upstream/excalidraw/LICENSE"];
+const runtimePaths = ["engine", "agent", "upstream/excalidraw/packages", "node_modules", "assets", "browser", "package.json", "bun.lock", "tsconfig.json", ...noticePaths];
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
 const fileSchema = z.object({
   path: z.string().min(1).refine(path => !path.includes("\0") && !isAbsolute(path) && path.split("/").every(part => part !== "" && part !== "." && part !== ".."), "Expected a relative inventory path"),
