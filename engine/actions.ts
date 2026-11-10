@@ -159,6 +159,7 @@ export class NativeActionSession {
   }
 }
 
+const SHIFTED_DIGITS = ")!@#$%^&*(";
 const shortcutTarget = parseHTML("<html><body><canvas></canvas></body></html>").document.querySelector("canvas")!;
 
 export async function resolveShortcut(input: { elements: ExcalidrawElement[]; appState: AppState }, key: { key: string; ctrl?: boolean; shift?: boolean; alt?: boolean }) {
@@ -166,7 +167,12 @@ export async function resolveShortcut(input: { elements: ExcalidrawElement[]; ap
   const app = strictHost({ state: input.appState, scene: new Scene(input.elements, { skipValidation: true }), editorInterface: { formFactor: "desktop", userAgent: { isMobileDevice: false } }, props: { UIOptions: { canvasActions: {} } } }, "shortcut app") as unknown as AppClassProperties;
   const aliases: Record<string, string> = { space: " ", left: "ArrowLeft", right: "ArrowRight", up: "ArrowUp", down: "ArrowDown", escape: "Escape", enter: "Enter", backspace: "Backspace", delete: "Delete", tab: "Tab", home: "Home", end: "End" };
   const normalizedKey = aliases[key.key.toLowerCase()] ?? key.key;
-  const event = { key: normalizedKey, code: normalizedKey.length === 1 ? `Key${normalizedKey.toUpperCase()}` : normalizedKey, ctrlKey: !!key.ctrl, metaKey: false, shiftKey: !!key.shift, altKey: !!key.alt, repeat: false, target: shortcutTarget } as unknown as KeyboardEvent;
+  // Source zoom shortcuts test physical Digit codes. Linux key events report Shift+1 as "!" with Shift
+  // consumed, so recover the digit key from its US-layout symbol.
+  const shiftedDigit = normalizedKey.length === 1 ? SHIFTED_DIGITS.indexOf(normalizedKey) : -1;
+  const digit = /^\d$/.test(normalizedKey) ? normalizedKey : shiftedDigit >= 0 ? String(shiftedDigit) : null;
+  const code = digit !== null ? `Digit${digit}` : normalizedKey.length === 1 ? `Key${normalizedKey.toUpperCase()}` : normalizedKey;
+  const event = { key: normalizedKey, code, ctrlKey: !!key.ctrl, metaKey: false, shiftKey: !!key.shift || shiftedDigit >= 0, altKey: !!key.alt, repeat: false, target: shortcutTarget } as unknown as KeyboardEvent;
   const matches = (await registry()).filter(action => action.keyTest && (!input.appState.viewModeEnabled || action.viewMode === true) && action.keyTest(event, input.appState, syncInvalidIndices(input.elements), app));
   if (matches.length === 1) return { action: matches[0]!.name };
   if (!key.ctrl && !key.alt) {

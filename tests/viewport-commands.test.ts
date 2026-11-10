@@ -145,3 +145,33 @@ test("panning keeps the committed recovery checkpoint while a long stroke is act
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+test("Shift+digit zoom shortcuts reach their source actions from Linux symbols and physical digits", async () => {
+  const viewport = (store: DocumentStore) => [store.ui.zoom, store.ui.scrollX, store.ui.scrollY];
+  const fixture = async () => {
+    const store = new DocumentStore();
+    await store.execute("set_viewport", { width: 1000, height: 800, zoom: 0.5, scrollX: 3000, scrollY: -2000 });
+    await store.execute("create_elements", { elements: [
+      { id: "a", type: "rectangle", x: 0, y: 0, width: 100, height: 80 },
+      { id: "b", type: "rectangle", x: 900, y: 700, width: 100, height: 80 },
+    ] });
+    await store.execute("select", { ids: ["b"] });
+    return store;
+  };
+  for (const [action, symbol, digit] of [["zoomToFit", "!", "1"], ["zoomToFitSelectionInViewport", "@", "2"], ["zoomToFitSelection", "#", "3"], ["resetZoom", ")", "0"]] as const) {
+    const expected = await fixture();
+    await expected.execute("run_action", { name: action });
+    const before = await fixture();
+    expect(viewport(expected)).not.toEqual(viewport(before));
+    for (const key of [{ key: symbol }, { key: digit, shift: true }]) {
+      const store = await fixture();
+      await store.execute("canvas_input", { event: { type: "key", ...key } });
+      expect([action, key, viewport(store)]).toEqual([action, key, viewport(expected)]);
+    }
+  }
+  for (const key of ["", "!@"]) {
+    const store = await fixture(), before = viewport(store);
+    await store.execute("canvas_input", { event: { type: "key", key } });
+    expect([key, viewport(store)]).toEqual([key, before]);
+  }
+});

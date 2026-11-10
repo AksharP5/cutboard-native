@@ -3510,6 +3510,40 @@ fn native_middle_button_pan_ends_when_released_over_controls() {
 }
 
 #[test]
+fn native_shift_one_symbol_fits_the_drawing() {
+    let service = Service::start();
+    service.call(
+        "create_elements",
+        json!({"elements":[{"id":"far","type":"rectangle","x":5000,"y":4000,"width":100,"height":80}]}),
+    );
+    let platform = gpui_platform::current_platform(true);
+    let mut app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(10),
+        Some("native_shift_one"),
+        platform.text_system(),
+    );
+    let _shutdown = QuitOnDrop(app.clone());
+    text_input::register_fonts(app.text_system()).unwrap();
+    app.update(text_input::bind_keys);
+    let (client, events) = service.client();
+    let (editor, cx) = app.add_window_view(|window, cx| service.editor(client, events, window, cx));
+    cx.simulate_resize(size(px(1440.), px(900.)));
+    wait_for(cx, &editor, "shift-one snapshot", |editor| {
+        editor.snapshot.is_some()
+    });
+    let before = service.call("get_state", json!({}))["ui"]["scrollX"].clone();
+    // Linux delivers Shift+1 on a US layout as "!" with Shift consumed.
+    cx.simulate_keystrokes("!");
+    wait_for(cx, &editor, "zoom to fit", |editor| {
+        editor
+            .snapshot
+            .as_ref()
+            .is_some_and(|state| state.ui["scrollX"] != before)
+    });
+    assert!(cx.read_entity(&editor, |editor, _| editor.error.is_none()));
+}
+
+#[test]
 fn native_library_search_multi_insert_drag_and_remove_keep_content_history_separate() {
     let service = Service::start();
     service.call("create_elements",json!({"elements":[

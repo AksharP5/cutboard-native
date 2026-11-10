@@ -2109,11 +2109,8 @@ impl Editor {
         self.viewport();
         cx.notify();
     }
-    fn fit(&self, selected: bool, _: &mut Context<Self>) {
-        self.client.send(
-            "run_action",
-            json!({"name":if selected {"zoomToFitSelection"} else {"zoomToFit"}}),
-        );
+    fn fit(&self) {
+        self.client.send("run_action", json!({"name":"zoomToFit"}));
     }
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(
@@ -2341,8 +2338,6 @@ impl Editor {
                 "ui.key",
                 json!({"key":if k=="delete"{"Delete"}else{"Backspace"}}),
             ),
-            "1" if m.shift => self.fit(false, cx),
-            "2" if m.shift => self.fit(true, cx),
             "?" => {
                 self.set_interface("shortcutsOpen", true);
             }
@@ -3466,7 +3461,7 @@ impl Render for Editor {
                         .on_click(cx.listener(|e, _, w, cx| {
                             e.menu = false;
                             e.focus.focus(w, cx);
-                            e.fit(false, cx);
+                            e.fit();
                         })),
                 )
                 .child(
