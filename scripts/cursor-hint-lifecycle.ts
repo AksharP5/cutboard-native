@@ -52,11 +52,8 @@ export function generateCursorHintLifecycle(source: string) {
 
 if (import.meta.main) {
   const generated = generateCursorHintLifecycle(await Bun.file(sourcePath).text());
-  if (Bun.argv.includes("--check")) {
-    if (!await Bun.file(outputPath).exists() || await Bun.file(outputPath).text() !== generated) {
-      throw new Error("Cursor-hint lifecycle is stale. Run bun scripts/cursor-hint-lifecycle.ts and review the source change.");
-    }
-  } else {
+  if (!await Bun.file(outputPath).exists() || await Bun.file(outputPath).text() !== generated) {
+    if (Bun.argv.includes("--check")) throw new Error("Cursor-hint lifecycle is stale. Run bun scripts/cursor-hint-lifecycle.ts and review the source change.");
     await Bun.write(outputPath, generated);
   }
 }

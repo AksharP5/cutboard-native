@@ -22,6 +22,7 @@ iframe{display:block;width:100%;height:100%;border:0}
 @keyframes dash{0%{stroke-dasharray:1,300;stroke-dashoffset:0}50%{stroke-dasharray:150,300;stroke-dashoffset:-200}100%{stroke-dasharray:1,300;stroke-dashoffset:-280}}
 </style></head><body><script>${script}</script></body></html>\n`;
 const output = Bun.file(`${root}/assets/browser-page.html`);
-if (process.argv.includes("--check")) {
-  if (!await output.exists() || await output.text() !== html) throw new Error("Browser page is stale. Run bun scripts/browser-page.ts");
-} else await Bun.write(output, html);
+if (!await output.exists() || await output.text() !== html) {
+  if (process.argv.includes("--check")) throw new Error("Browser page is stale. Run bun scripts/browser-page.ts");
+  await Bun.write(output, html);
+}

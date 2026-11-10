@@ -90,7 +90,8 @@ return { down: down.bind(host), move: move.bind(host), remove: remove.bind(host)
 }
 if (import.meta.main) {
   const generated = generateTouchLifecycle(await Bun.file(sourcePath).text());
-  if (Bun.argv.includes("--check")) {
-    if (!await Bun.file(outputPath).exists() || await Bun.file(outputPath).text() !== generated) throw new Error("Touch lifecycle is stale. Run bun scripts/touch-lifecycle.ts and review the source change.");
-  } else await Bun.write(outputPath, generated);
+  if (!await Bun.file(outputPath).exists() || await Bun.file(outputPath).text() !== generated) {
+    if (Bun.argv.includes("--check")) throw new Error("Touch lifecycle is stale. Run bun scripts/touch-lifecycle.ts and review the source change.");
+    await Bun.write(outputPath, generated);
+  }
 }
