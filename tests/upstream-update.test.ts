@@ -109,7 +109,7 @@ test("generated tools reject source/command drift and retain a future source mag
   }
 });
 
-test("asset checks preserve output bytes and timestamps, reject stale/missing files, and forward check-only child commands", async () => {
+test("asset checks and regeneration preserve unchanged output bytes and timestamps, reject stale/missing files, and forward check-only child commands", async () => {
   const directory = await mkdtemp(join(tmpdir(), "cutboard-assets-check-"));
   const root = new URL("../", import.meta.url).pathname;
   const outputs = toolAssetContents();
@@ -139,6 +139,9 @@ test("asset checks preserve output bytes and timestamps, reject stale/missing fi
       expect(await readFile(join(directory, path), "utf8")).toBe(outputs.get(path)!);
       expect((await lstat(join(directory, path))).mtimeMs).toBe(stamp);
     }
+    // Rewriting identical outputs would force Cargo to rebuild the native app.
+    await writeToolAssets(directory, outputs, false);
+    for (const [path, stamp] of stamps) expect((await lstat(join(directory, path))).mtimeMs).toBe(stamp);
     const icon = "assets/icons/rectangle.svg";
     await writeFile(join(directory, icon), "stale, preserve this edit");
     await rejects(writeToolAssets(directory, outputs, true), /assets\/icons\/rectangle\.svg/);

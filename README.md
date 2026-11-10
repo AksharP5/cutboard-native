@@ -21,6 +21,8 @@ bun run scripts/install.ts
 cutboard-native gui
 ```
 
+`bun run build` leaves generated files untouched when their bytes are unchanged, so Cargo rebuilds only what changed. Font generation is skipped while its inputs and outputs match the last run recorded in `target/native-fonts.json`; delete that file to force it.
+
 Open a specific drawing with `cutboard-native --file drawing.excalidraw gui`. A new file starts an empty drawing. An explicit file has its own engine socket; the default workspace uses `~/.local/share/cutboard-native/Untitled.excalidraw`.
 
 Use **New drawing**, **New project**, or **Open project** from the menu. A project is a local folder; each page is a standard `.excalidraw` file. Click the drawing filename to browse its project and create pages. Switching drawings uses Save/Discard/Cancel and keeps the old window until the destination acknowledges its first connected frame. Explicit drawing files use Save or Ctrl+S; recovery checkpoints are separate from saved files. Projects and pages need no account, subscription, or network connection.

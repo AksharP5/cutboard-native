@@ -135,17 +135,14 @@ export function toolAssetContents(sourceTools: Readonly<Record<string, ToolConfi
 }
 
 export async function writeToolAssets(projectRoot: string, outputs: ReadonlyMap<string, string>, check: boolean) {
-  if (check) {
-    for (const [path, content] of outputs) {
-      const current = await readFile(join(projectRoot, path)).catch((error: NodeJS.ErrnoException) => {
-        if (error.code !== "ENOENT") throw error;
-        return null;
-      });
-      if (!current?.equals(Buffer.from(content))) throw new Error(`Generated asset is stale: ${path}. Run bun scripts/generate-assets.ts and review the change.`);
-    }
-    return;
-  }
   for (const [path, content] of outputs) {
+    const current = await readFile(join(projectRoot, path)).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+      return null;
+    });
+    // Unchanged outputs keep their timestamps, so Cargo does not rebuild the native app.
+    if (current?.equals(Buffer.from(content))) continue;
+    if (check) throw new Error(`Generated asset is stale: ${path}. Run bun scripts/generate-assets.ts and review the change.`);
     await mkdir(dirname(join(projectRoot, path)), { recursive: true });
     await writeFile(join(projectRoot, path), content);
   }
