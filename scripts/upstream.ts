@@ -7,7 +7,7 @@ import { z } from "zod";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const upstream = join(root, "upstream/excalidraw");
-const generatedAssets = ["assets/icons", "assets/fonts", "assets/browser-page.html", "src/tools_generated.rs", "src/properties_generated.rs", "engine/cursor-hint-lifecycle.generated.ts", "engine/freehand-lifecycle.generated.ts", "engine/touch-lifecycle.generated.ts"];
+const generatedAssets = ["assets/icons", "assets/fonts", "assets/browser-page.html", "src/tools_generated.rs", "src/properties_generated.rs", "engine/cursor-hint-lifecycle.generated.ts", "engine/dimension-lifecycle.generated.ts", "engine/freehand-lifecycle.generated.ts", "engine/touch-lifecycle.generated.ts"];
 
 async function run(command: string[], cwd = upstream) {
   const process = Bun.spawn(command, { cwd, stdout: "pipe", stderr: "pipe" });
@@ -30,7 +30,7 @@ export function nativeReviewRequired(paths: readonly string[]) {
 }
 
 const generatedManifestSchema = z.array(z.string().regex(
-  /^(?:assets\/icons\/[^/.][^/]*\.svg|assets\/fonts\/(?:font-\d+\.ttf|catalog\.json|metrics\.json|LICENSES\.txt)|assets\/browser-page\.html|src\/(?:tools|properties)_generated\.rs|engine\/(?:cursor-hint|freehand|touch)-lifecycle\.generated\.ts)$/,
+  /^(?:assets\/icons\/[^/.][^/]*\.svg|assets\/fonts\/(?:font-\d+\.ttf|catalog\.json|metrics\.json|LICENSES\.txt)|assets\/browser-page\.html|src\/(?:tools|properties)_generated\.rs|engine\/(?:cursor-hint|dimension|freehand|touch)-lifecycle\.generated\.ts)$/,
 )).max(1000).refine(paths => new Set(paths).size === paths.length, "Duplicate generated output paths");
 
 type AssetFile = { bytes: Buffer; mode: number };

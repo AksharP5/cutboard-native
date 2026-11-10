@@ -112,6 +112,27 @@ describe("external agent integration", () => {
     expect(await readFile(join(directory, "relative.svg"), "utf8")).toContain("<svg");
   }, 30_000);
 
+  test("CLI and MCP resize the same rotated shape with source anchors and shared undo", async () => {
+    const shape = z.object({ id: z.string(), x: z.number(), y: z.number(), width: z.number(), height: z.number() });
+    const scene = z.object({ elements: z.array(shape) });
+    const read = async () => scene.parse(await engine.call("get_scene")).elements.find(element => element.id === "shared-size");
+    const created = await cli(["create", JSON.stringify({ elements: [
+      { id: "shared-size", type: "rectangle", x: 400, y: 250, width: 100, height: 60, angle: Math.PI / 2 },
+    ] })]);
+    expect(created.exitCode).toBe(0);
+    const original = await read();
+    const resized = await cli(["set_dimension", JSON.stringify({ ids: ["shared-size"], property: "width", value: 200 })]);
+    expect(resized.exitCode).toBe(0);
+    const wider = await read();
+    expect(wider).toEqual({ id: "shared-size", x: 350, y: 300, width: 200, height: 60 });
+    expect((await mcp.callTool({ name: "set_dimension", arguments: { ids: ["shared-size"], property: "height", value: 120 } })).isError).not.toBe(true);
+    expect(await read()).toEqual({ id: "shared-size", x: 320, y: 270, width: 200, height: 120 });
+    expect((await mcp.callTool({ name: "undo", arguments: {} })).isError).not.toBe(true);
+    expect(await read()).toEqual(wider);
+    expect((await cli(["undo"])).exitCode).toBe(0);
+    expect(await read()).toEqual(original);
+  }, 30_000);
+
   test("CLI and MCP insert image lists relative to their caller and share one undo", async () => {
     await writeFile(join(directory, "one.png"), createNativeCanvas(8, 16).toBuffer("image/png"));
     const placed = await cli(["add_images", JSON.stringify({ paths: ["one.png", "one.png"], x: 400, y: 300 })]);

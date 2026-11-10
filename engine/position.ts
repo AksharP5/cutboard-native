@@ -10,26 +10,35 @@ const topLeft = (element: ExcalidrawElement) => pointRotateRads(
   element.angle,
 );
 
-/** Values shown by the pinned Position/MultiPosition inputs, including crop mode. */
+/** Values shown by the pinned position and dimension inputs, including crop mode. */
 export function inspectorPosition(elements: readonly ExcalidrawElement[], elementsMap: ElementsMap, state: AppState) {
   if (frameAndChildrenSelectedTogether(elements)) return null;
-  if (!elements.length) return { x: null, y: null };
+  if (!elements.length) return { x: null, y: null, width: null, height: null };
   if (elements.length === 1) {
     const element = elements[0]!;
     const crop = state.croppingElementId === element.id && isImageElement(element) && element.crop
       ? getFlipAdjustedCropPosition(element) : null;
     const [x, y] = crop ? [crop.x, crop.y] : topLeft(element);
-    return { x: round(x, 2), y: round(y, 2) };
+    let width = element.width, height = element.height;
+    if (crop && isImageElement(element) && element.crop) {
+      const uncropped = getUncroppedWidthAndHeight(element);
+      width = element.crop.width * (uncropped.width / element.crop.naturalWidth);
+      height = element.crop.height * (uncropped.height / element.crop.naturalHeight);
+    }
+    return { x: round(x, 2), y: round(y, 2), width: round(width, 2), height: round(height, 2) };
   }
   const positions = getAtomicUnits(elements, state).flatMap(unit => {
     const members = getElementsInAtomicUnit(unit, elementsMap).map(member => member.latest);
     if (!members.length) return [];
-    const [x, y] = members.length > 1 ? getCommonBounds(members) : topLeft(members[0]!);
-    return [{ x: Math.round(x * 100) / 100, y: Math.round(y * 100) / 100 }];
+    const bounds = members.length > 1 ? getCommonBounds(members) : null;
+    const [x, y] = bounds ?? topLeft(members[0]!);
+    return [{ x: Math.round(x * 100) / 100, y: Math.round(y * 100) / 100,
+      width: Math.round((bounds ? bounds[2] - bounds[0] : members[0]!.width) * 100) / 100,
+      height: Math.round((bounds ? bounds[3] - bounds[1] : members[0]!.height) * 100) / 100 }];
   });
+  const common = (property: "x" | "y" | "width" | "height") => positions.length && positions.every(position => position[property] === positions[0]![property]) ? positions[0]![property] : null;
   return {
-    x: positions.length && positions.every(position => position.x === positions[0]!.x) ? positions[0]!.x : null,
-    y: positions.length && positions.every(position => position.y === positions[0]!.y) ? positions[0]!.y : null,
+    x: common("x"), y: common("y"), width: common("width"), height: common("height"),
   };
 }
 
