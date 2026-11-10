@@ -1954,6 +1954,11 @@ impl Editor {
         }
         self.canvas_pointer = Some(event.position);
         self.pointer = self.world(event.position);
+        // A release over controls or outside the window never reaches `up`.
+        if event.pressed_button.is_none() && self.pan.take().is_some() {
+            self.viewport();
+            cx.notify();
+        }
         if let Some((start, pan)) = self.pan {
             self.scroll = (
                 pan.0 + f64::from(event.position.x - start.x) / self.zoom,
@@ -3124,15 +3129,6 @@ impl Render for Editor {
                     .on_mouse_up(MouseButton::Left, cx.listener(Self::up))
                     .on_mouse_up_out(MouseButton::Left, cx.listener(Self::up))
                     .on_mouse_up(MouseButton::Middle, cx.listener(Self::up))
-                    .on_mouse_up_out(
-                        MouseButton::Middle,
-                        cx.listener(|editor, _: &MouseUpEvent, _, cx| {
-                            if editor.pan.take().is_some() {
-                                editor.viewport();
-                                cx.notify();
-                            }
-                        }),
-                    )
                     .on_scroll_wheel(cx.listener(Self::wheel))
                     .on_pinch(cx.listener(Self::pinch))
                     .on_drop(cx.listener(
