@@ -169,4 +169,9 @@ test("Shift+digit zoom shortcuts reach their source actions from Linux symbols a
       expect([action, key, viewport(store)]).toEqual([action, key, viewport(expected)]);
     }
   }
+  for (const key of ["", "!@"]) {
+    const store = await fixture(), before = viewport(store);
+    await store.execute("canvas_input", { event: { type: "key", key } });
+    expect([key, viewport(store)]).toEqual([key, before]);
+  }
 });

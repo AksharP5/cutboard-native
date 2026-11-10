@@ -169,7 +169,7 @@ export async function resolveShortcut(input: { elements: ExcalidrawElement[]; ap
   const normalizedKey = aliases[key.key.toLowerCase()] ?? key.key;
   // Source zoom shortcuts test physical Digit codes. Linux key events report Shift+1 as "!" with Shift
   // consumed, so recover the digit key from its US-layout symbol.
-  const shiftedDigit = SHIFTED_DIGITS.indexOf(normalizedKey);
+  const shiftedDigit = normalizedKey.length === 1 ? SHIFTED_DIGITS.indexOf(normalizedKey) : -1;
   const digit = /^\d$/.test(normalizedKey) ? normalizedKey : shiftedDigit >= 0 ? String(shiftedDigit) : null;
   const code = digit !== null ? `Digit${digit}` : normalizedKey.length === 1 ? `Key${normalizedKey.toUpperCase()}` : normalizedKey;
   const event = { key: normalizedKey, code, ctrlKey: !!key.ctrl, metaKey: false, shiftKey: !!key.shift || shiftedDigit >= 0, altKey: !!key.alt, repeat: false, target: shortcutTarget } as unknown as KeyboardEvent;
