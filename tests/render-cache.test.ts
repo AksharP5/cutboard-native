@@ -7,7 +7,7 @@ import type { RenderableElementsMap } from "@excalidraw/excalidraw/scene/types";
 import { renderLayers, type RenderLayer } from "../engine/render";
 import {
   convertToExcalidrawElements, createNativeCanvas, createVectorCanvas, getDefaultAppState,
-  getNonDeletedElements, isTextElement, renderEnvironment, syncInvalidIndices,
+  getNonDeletedElements, isTextElement, renderEnvironment, Scene, syncInvalidIndices,
   type AppState, type ExcalidrawElement, type NonDeletedSceneElementsMap,
 } from "../engine/upstream";
 
@@ -83,4 +83,29 @@ test("dragging a grouped sibling changes another layer when source frame clippin
   expect(next.version).not.toBe(initial.version);
   expect((await pixels(next)).equals(await pixels({ ...next, svg: sourceSvg(changed, next, state) }))).toBe(true);
   expect((await pixels(initial)).equals(await pixels(next))).toBe(false);
+});
+
+test("render copies with matching IDs and source counters still paint their own content", async () => {
+  const drawing = syncInvalidIndices(convertToExcalidrawElements([
+    { id: "copy-body", type: "rectangle", x: 20, y: 20, width: 180, height: 100,
+      roughness: 0, fillStyle: "solid", backgroundColor: "#ff0000", seed: 1 },
+  ], { regenerateIds: false }));
+  const original = drawing[0]!;
+  const [initial] = await renderLayers(drawing, {}, {});
+  // Preview/editing renderers clone elements without changing their source counters.
+  const copy = { ...original, backgroundColor: "#0000ff" };
+  const [changed] = await renderLayers([copy], {}, {});
+  expect(copy.version).toBe(original.version);
+  expect(copy.versionNonce).toBe(original.versionNonce);
+  expect(changed!.version).not.toBe(initial!.version);
+  expect((await pixels(initial!)).equals(await pixels(changed!))).toBe(false);
+  expect((await pixels(changed!)).equals(await pixels({ ...changed!, svg: sourceSvg([copy], changed!, {}) }))).toBe(true);
+  const [restored] = await renderLayers(drawing, {}, {});
+  expect(await pixels(restored!)).toEqual(await pixels(initial!));
+  const scene = new Scene(drawing);
+  scene.mutateElement(original, { backgroundColor: "#00ff00" });
+  const [mutated] = await renderLayers(drawing, {}, {});
+  expect((await pixels(mutated!)).equals(await pixels(restored!))).toBe(false);
+  expect((await pixels(mutated!)).equals(await pixels({ ...mutated!, svg: sourceSvg(drawing, mutated!, {}) }))).toBe(true);
+  expect((await renderLayers(drawing, {}, {}))[0]).toBe(mutated);
 });
