@@ -70,6 +70,13 @@ export async function startServer(options: { socket?: string; file?: string; aut
       if (!state.document) throw new Error("Subscription state unexpectedly unchanged");
       for (const [subscriber, cursor] of subscribers) send(subscriber, cursor ? cursor.encode(state) : { event: "state", state });
     };
+    // A failed broadcast never changes the outcome of the request that caused it.
+    const broadcastOrReport = async () => {
+      try { await broadcast(); }
+      catch (error) {
+        for (const subscriber of subscribers.keys()) send(subscriber, { id: null, error: { code: "RENDER_FAILED", message: error instanceof Error ? error.message : String(error) } });
+      }
+    };
     let cursorHintQueued = false;
     store.setCursorHintListener(() => {
       if (closing || cursorHintQueued) return;
@@ -102,12 +109,7 @@ export async function startServer(options: { socket?: string; file?: string; aut
             store.revision++;
             for (const subscriber of subscribers.keys()) send(subscriber, { id: null, error: { code: "RECOVERY_FAILED", message: store.persistenceError } });
           }
-          if (store.revision !== revision) {
-            try { await broadcast(); }
-            catch (error) {
-              for (const subscriber of subscribers.keys()) send(subscriber, { id: null, error: { code: "RENDER_FAILED", message: error instanceof Error ? error.message : String(error) } });
-            }
-          }
+          if (store.revision !== revision) await broadcastOrReport();
         });
       });
       socket.on("data", data => {
@@ -165,14 +167,11 @@ export async function startServer(options: { socket?: string; file?: string; aut
                 }
               }
               send(socket, { id: request.id, result });
-              if (store.revision !== revision) await broadcast();
+              if (store.revision !== revision) await broadcastOrReport();
             } catch (error) {
               if (store.revision !== revision) {
                 await store.persistRecovery();
-                try { await broadcast(); }
-                catch (renderError) {
-                  for (const subscriber of subscribers.keys()) send(subscriber, { id: null, error: { code: "RENDER_FAILED", message: renderError instanceof Error ? renderError.message : String(renderError) } });
-                }
+                await broadcastOrReport();
               }
               send(socket, { id: request.id, error: { code: error instanceof EngineError ? error.code : "INTERNAL_ERROR", message: error instanceof Error ? error.message : String(error) } });
             } finally { queued--; }

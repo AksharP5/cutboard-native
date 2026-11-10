@@ -1300,3 +1300,30 @@ test("a request line over 64 MiB is rejected even when split across chunks", asy
     socket.destroy(); await server.close(); await rm(directory, { recursive: true, force: true });
   }
 });
+
+test("a committed edit whose broadcast fails gets one success reply and subscribers get the render error", async () => {
+  const { createConnection } = await import("node:net");
+  const { createInterface } = await import("node:readline");
+  const directory = await mkdtemp(join(tmpdir(), "cutboard-reply-"));
+  const server = await startServer({ socket: join(directory, "engine.sock"), file: join(directory, "drawing.excalidraw"), autosave: false, library: new LibraryStore(join(directory, "library")), locale: new LocaleStore(join(directory, "preferences")), preferences: new PreferencesStore(join(directory, "preferences")) });
+  const socket = createConnection(server.socketPath);
+  const lines = createInterface({ input: socket })[Symbol.asyncIterator]();
+  const next = async () => JSON.parse((await lines.next()).value ?? "");
+  try {
+    await new Promise(resolve => socket.once("connect", resolve));
+    socket.write(`${JSON.stringify({ id: 1, method: "subscribe", params: { incremental: true } })}\n`);
+    expect((await next()).id).toBe(1);
+    const snapshot = server.store.snapshot.bind(server.store);
+    let failures = 0;
+    server.store.snapshot = async (...args) => { if (failures++ < 2) throw new Error("render exploded"); return snapshot(...args); };
+    socket.write(`${JSON.stringify({ id: 2, method: "create_elements", params: { elements: [{ id: "box", type: "rectangle", x: 0, y: 0, width: 10, height: 10 }] } })}\n`);
+    socket.write(`${JSON.stringify({ id: 3, method: "ping", params: {} })}\n`);
+    const messages = [];
+    for (let message = await next(); message.id !== 3; message = await next()) messages.push(message);
+    expect(messages.filter(message => message.id === 2).map(message => message.error?.code ?? "result")).toEqual(["result"]);
+    expect(messages.some(message => message.id === null && message.error?.code === "RENDER_FAILED")).toBe(true);
+    expect(server.store.document.elements.map(element => element.id)).toEqual(["box"]);
+  } finally {
+    socket.destroy(); await server.close(); await rm(directory, { recursive: true, force: true });
+  }
+});
