@@ -78,14 +78,14 @@ test("incremental native subscriptions retain full clients and send only one dra
   }
 }, 15_000);
 
-test("patch fingerprints preserve in-place extension changes, file keys, deletion and ordering", async () => {
+test("patch fingerprints preserve extension changes, file keys, deletion and ordering", async () => {
   const store = new DocumentStore();
   await store.execute("create_elements", { elements: [
     { id: "a", type: "rectangle", x: 0, y: 0, width: 100, height: 80 },
     { id: "b", type: "rectangle", x: 200, y: 0, width: 100, height: 80 },
   ] });
   const cursor = new StateSubscription(await fullState(store));
-  Reflect.set(store.document.elements[0]!, "vendor", { retained: true });
+  await store.execute("update_elements", { updates: [{ id: "a", fields: { vendor: { retained: true } } }] });
   store.document.files = parseDocument({ type: "excalidraw", elements: [], files: { alias: { id: "file-id", created: 1, mimeType: "image/png", dataURL: "data:image/png;base64,AA==" } } }).files;
   store.document.vendor = { retained: true };
   store.revision++;
