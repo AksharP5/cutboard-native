@@ -1954,6 +1954,11 @@ impl Editor {
         }
         self.canvas_pointer = Some(event.position);
         self.pointer = self.world(event.position);
+        // A release over controls or outside the window never reaches `up`.
+        if event.pressed_button.is_none() && self.pan.take().is_some() {
+            self.viewport();
+            cx.notify();
+        }
         if let Some((start, pan)) = self.pan {
             self.scroll = (
                 pan.0 + f64::from(event.position.x - start.x) / self.zoom,
