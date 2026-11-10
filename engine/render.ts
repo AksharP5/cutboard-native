@@ -12,6 +12,7 @@ import { isRightAngleRads } from "@excalidraw/math";
 import { drawFrameLabel, layoutFrameLabel } from "./frame-labels";
 import { resolveEmbed } from "./embeds";
 import { renderArrowWithoutHole } from "./arrow-clip";
+import { elementJson } from "./element-json";
 import {
   createVectorCanvas, renderEnvironment, getDefaultAppState, getBoundTextElement,
   getContainerElement, computeBoundTextPosition, getTextElementAngle, isBoundToContainer,
@@ -69,6 +70,7 @@ export async function renderLayers(
     width: appState.width ?? 0, height: appState.height ?? 0,
     offsetLeft: appState.offsetLeft ?? 0, offsetTop: appState.offsetTop ?? 0,
   };
+  const sharedKey = JSON.stringify([theme, state.frameRendering, state.viewBackgroundColor]);
   const elementsPendingErasure = new Set(options.elementsPendingErasure);
   const erasureConfig = { elementsPendingErasure, pendingFlowchartNodes: null };
   const imageSignatures = new Map<FileId, string>();
@@ -140,8 +142,8 @@ export async function renderLayers(
       };
       const labelFrame = text.frameId ? map.get(text.frameId) : undefined;
       const snaps = !state.shouldCacheIgnoreZoom;
-      const version = Bun.hash(JSON.stringify([splitArrow ? "bound-arrow-fixed-hole" : "bound-shape", element, text, frame, labelFrame, theme,
-        state.frameRendering, state.viewBackgroundColor, bodyState, labelState, selectionDimming, snaps])).toString(16);
+      const version = Bun.hash(`[${[element, text, frame, labelFrame].map(elementJson)},${sharedKey},${JSON.stringify([splitArrow ? "bound-arrow-fixed-hole" : "bound-shape",
+        bodyState, labelState, selectionDimming, snaps])}]`).toString(16);
       // The source paints a bound label immediately after its body, using the
       // complete binding graph. Independent vectors retain their own bitmap anchors.
       const passes = splitArrow && editingArrowBody ? [[element, bodyState]] as const : [[element, bodyState], [text, labelState!]] as const;
@@ -204,8 +206,8 @@ export async function renderLayers(
     const editingShapeBody = options.cache === "editing-container" && shapeContainer && text?.opacity === 0 && !clippedFrame;
     const snaps = (!options.cache || editingShapeBody) && (!text || editingShapeBody) && !clippedFrame && !(isTextElement(element) && element.containerId !== null)
       && !state.shouldCacheIgnoreZoom && pixelSnapTypes.has(element.type) && isRightAngleRads(element.angle);
-    const version = Bun.hash(JSON.stringify([element, text, frame, theme, state.frameRendering,
-      state.viewBackgroundColor, fileVersion, bodyState, labelState, renderZoom, clippedFrame, snaps, liveEmbed, selectionDimming])).toString(16);
+    const version = Bun.hash(`[${[element, text, frame, clippedFrame].map(elementJson)},${sharedKey},${JSON.stringify([fileVersion,
+      bodyState, labelState, renderZoom, snaps, liveEmbed, selectionDimming])}]`).toString(16);
     const key = `${element.id}:${version}`;
     active.add(key);
     const cached = cache.get(key);

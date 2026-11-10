@@ -1,3 +1,4 @@
+import { elementJson } from "./element-json";
 import type { DocumentStore } from "./document";
 
 export type DocumentSnapshot = Extract<Awaited<ReturnType<DocumentStore["snapshot"]>>, { document: object }>;
@@ -21,7 +22,7 @@ function records<T>(previous: Map<string, string>, entries: readonly (readonly [
 const changedOrder = (before: readonly string[], after: readonly string[]) =>
   before.length !== after.length || before.some((id, index) => id !== after[index]);
 
-/** One ordered stream cursor. Fingerprints retain values, not mutable scene references. */
+/** One ordered stream cursor. Fingerprints retain serialized values, not mutable scene references. */
 export class StateSubscription {
   private readonly elements = new Map<string, string>();
   private readonly layers = new Map<string, string>();
@@ -86,7 +87,7 @@ export class StateSubscription {
     const outlineChanges = records(this.outlines, selectionOutlines.map(outline => [outline.id, outline] as const), JSON.stringify);
     const elementOrder = document.elements.map(element => element.id);
     const layerOrder = layers.map(layer => layer.id);
-    const elementChanges = records(this.elements, document.elements.map(element => [element.id, element] as const), JSON.stringify);
+    const elementChanges = records(this.elements, document.elements.map(element => [element.id, element] as const), elementJson);
     const layerChanges = records(this.layers, layers.map(layer => [layer.id, layer] as const), layer => layer.version);
     const fileChanges = this.encodeFiles(document.files);
     const appState = JSON.stringify(document.appState);
