@@ -201,7 +201,7 @@ async function removeStaging(root: string, owner: { dev: number; ino: number }) 
   await writable(root); await rm(root, { recursive: true });
 }
 
-/** Copy, validate and atomically publish one immutable runtime; never update a launcher. */
+/** Reuse a verified identical release, or copy, validate and atomically publish one immutable runtime; never update a launcher. */
 export async function stageRelease(options: StageReleaseOptions) {
   if (process.platform !== "linux") throw new Error("Atomic release staging requires Linux renameat2");
   for (const path of [options.sourceRoot, options.releasesRoot, options.bunPath, options.nativePath]) {
@@ -212,10 +212,22 @@ export async function stageRelease(options: StageReleaseOptions) {
   await mkdir(options.releasesRoot, { recursive: true, mode: 0o700 });
   const releasesRoot = await realpath(options.releasesRoot);
   if (runtimePaths.some(path => contains(join(sourceRoot, path), releasesRoot))) throw new Error("Releases must be staged outside the copied runtime trees");
+  const source = await sourceInventory(sourceRoot, bunPath, nativePath), expected = publicInventory(source);
+  const manifestFor = (engineIdentity: ReleaseManifest["engineIdentity"]) =>
+    releaseManifestSchema.parse({ version: 1, releaseId: releaseId(engineIdentity, expected.files), engineIdentity, files: expected.files });
+  // Unchanged sources name an existing release. It passed native validation when published with these exact bytes.
+  const candidate = manifestFor(await probe([bunPath, "engine/runtime-identity.ts"], sourceRoot));
+  const existing = join(releasesRoot, candidate.releaseId);
+  const found = await lstat(existing).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOENT") throw error;
+    return null;
+  });
+  if (found) {
+    return { root: existing, releaseId: candidate.releaseId, manifest: await verifyRelease(existing, candidate) };
+  }
   const staging = await mkdtemp(join(releasesRoot, ".staging-")), owner = await lstat(staging);
   let published = false, failure: unknown;
   try {
-    const source = await sourceInventory(sourceRoot, bunPath, nativePath), expected = publicInventory(source);
     for (const path of expected.directories) await mkdir(join(staging, path), { recursive: true, mode: 0o700 });
     for (const file of source.files) {
       const target = join(staging, file.path);
@@ -224,7 +236,7 @@ export async function stageRelease(options: StageReleaseOptions) {
     }
     requireInventory(await inventory(staging, false), expected);
     const engineIdentity = await probe([join(staging, "bin/bun"), "engine/runtime-identity.ts"], staging);
-    const manifest = releaseManifestSchema.parse({ version: 1, releaseId: releaseId(engineIdentity, expected.files), engineIdentity, files: expected.files });
+    const manifest = manifestFor(engineIdentity);
     await writeFile(join(staging, manifestName), `${JSON.stringify(manifest, null, 2)}\n`, { flag: "wx", mode: 0o600 });
     const nativeIdentity = await probe([join(staging, "target/release/cutboard-native"), "--engine-identity", "--help"], staging);
     if (JSON.stringify(nativeIdentity) !== JSON.stringify(engineIdentity)) throw new Error("Native executable does not match the staged engine identity; rebuild it before installation");

@@ -106,6 +106,9 @@ test("reuse rejects hardlinked or modified releases without rewriting the existi
     await chmod(path, 0o644); await writeFile(path, bytes); await chmod(path, 0o444);
     if (process.getuid?.() !== 0) {
       await chmod(fixture.releasesRoot, 0o555);
+      // Unchanged sources reuse the verified release without staging a copy.
+      expect(await stageRelease(fixture)).toEqual(release);
+      await fixture.write("assets/icon.svg", "changed source bytes");
       await expect(stageRelease(fixture)).rejects.toThrow();
       expect(await verifyRelease(release.root)).toEqual(release.manifest);
       await chmod(fixture.releasesRoot, 0o700);
