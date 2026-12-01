@@ -8,7 +8,7 @@ The GUI, CLI, and MCP connect to one local document process and share edits, sel
 
 ## Build and run
 
-Requires Bun, stable Rust, uv for reproducible font generation, and GPUI's Wayland/X11, fontconfig, and xkbcommon development libraries. Mermaid import uses the pinned Pele converter in an installed Chromium executable for its DOM APIs.
+Requires Bun 1.4.3 or newer, stable Rust, uv for reproducible font generation, and GPUI's Wayland/X11, fontconfig, and xkbcommon development libraries. The [CI Bun pin](.bun-version) includes the fix for Bun's `--tsconfig-override` error. Mermaid import uses the pinned Pele converter in an installed Chromium executable for its DOM APIs.
 
 Interactive embeds additionally require Python 3 with PyGObject and Cairo, GTK 3, WebKitGTK 4.1, and XWayland. The browser helper uses an unmanaged, transparent X11 window with an empty input region; the drawing window stays on Wayland. The helper starts when supported content becomes visible.
 
