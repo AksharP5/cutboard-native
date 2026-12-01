@@ -46,6 +46,47 @@ function sourceRelease(source: ReturnType<typeof sourceGesture>) {
   if (element) source.scene.mutateElement(element, {});
 }
 
+test("elbow creation retains inside bindings for shapes that enclosed the start of the gesture", async () => {
+  const store = new DocumentStore();
+  await store.execute("create_elements", { elements: [
+    { id: "outer", type: "rectangle", x: 0, y: 0, width: 600, height: 400 },
+    { id: "inner", type: "rectangle", x: 60, y: 100, width: 120, height: 120, backgroundColor: "#a5d8ff" },
+    { id: "sibling", type: "rectangle", x: 360, y: 100, width: 120, height: 120 },
+  ] });
+  const before = semanticDocumentHash(store.document);
+  await store.execute("run_action", { name: "changeArrowType", data: "elbow" });
+  await store.execute("set_tool", { tool: "arrow" });
+  await pointer(store, "down", 110, 160);
+  await pointer(store, "move", 150, 160);
+  expect(store.document.appState.suggestedBinding).toMatchObject({ element: { id: "inner" }, inside: true });
+  await pointer(store, "move", 410, 160);
+  expect(store.document.appState.suggestedBinding).toMatchObject({ element: { id: "sibling" }, inside: false });
+  await pointer(store, "move", 260, 160);
+  expect(store.document.appState.suggestedBinding).toMatchObject({ element: { id: "outer" }, inside: true });
+  await pointer(store, "up", 260, 160);
+  expect(arrow(store).startBinding).toMatchObject({ elementId: "inner", mode: "orbit" });
+  expect(arrow(store).endBinding).toMatchObject({ elementId: "outer", mode: "inside" });
+  await store.execute("undo");
+  expect(semanticDocumentHash(store.document)).toBe(before);
+});
+
+test("click-placed elbows commit both inside bindings on the second press", async () => {
+  const store = new DocumentStore();
+  await store.execute("create_elements", { elements: [{ id: "box", type: "rectangle", x: 100, y: 100, width: 200, height: 200 }] });
+  const before = semanticDocumentHash(store.document);
+  await store.execute("run_action", { name: "changeArrowType", data: "elbow" });
+  await store.execute("set_tool", { tool: "arrow" });
+  await pointer(store, "down", 220, 200);
+  await pointer(store, "up", 220, 200);
+  await pointer(store, "move", 260, 220);
+  await pointer(store, "down", 260, 220);
+  expect(arrow(store).startBinding).toMatchObject({ elementId: "box", mode: "inside" });
+  expect(arrow(store).endBinding).toMatchObject({ elementId: "box", mode: "inside" });
+  expect(store.ui.multiElementId).toBeUndefined();
+  await store.execute("undo");
+  expect(semanticDocumentHash(store.document)).toBe(before);
+});
+
 test("elbow knobs expose actual source midpoints and distinguish fixed, phantom and short segments", async () => {
   const store = fixture();
   await store.execute("select", { ids: ["elbow"] });

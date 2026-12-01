@@ -29,7 +29,7 @@ async function sourceTopPicks() {
   inspect(file);
   assert.equal(expressions.size, names.length, "Pinned source font-picker normalization changed");
   const compiled = new Bun.Transpiler({ loader: "tsx" }).transformSync(`const DEFAULT_FONTS=${expressions.get("DEFAULT_FONTS")}; const DEFAULT_FONT_TOP_PICKS=DEFAULT_FONTS.map(font=>font.value); const getFontTopPicks=${expressions.get("getFontTopPicks")};`);
-  return new Function("FONT_FAMILY", "FONT_TOP_PICKS_SLOTS", "t", "FreedrawIcon", "FontFamilyNormalIcon", "FontFamilyCodeIcon", `${compiled};return {defaults:DEFAULT_FONT_TOP_PICKS,normalize:getFontTopPicks};`)(FONT_FAMILY, FONT_TOP_PICKS_SLOTS, () => "", null, null, null) as { defaults: number[]; normalize: (families: number[]) => number[] };
+  return new Function("FONT_FAMILY", "FONT_TOP_PICKS_SLOTS", "t", "FreedrawIcon", "FontFamilyNormalIcon", "FontFamilyCodeIcon", `${compiled};return {defaults:DEFAULT_FONT_TOP_PICKS,normalize:getFontTopPicks};`)(FONT_FAMILY, FONT_TOP_PICKS_SLOTS, () => "", null, null, null) as { defaults: number[]; normalize: (families: NonNullable<AppState["fontTopPicks"]>) => NonNullable<AppState["fontTopPicks"]> };
 }
 
 test("picker defaults and normalization match the pinned source; catalog keeps source visibility, grouping, order and search", async () => {
@@ -37,7 +37,7 @@ test("picker defaults and normalization match the pinned source; catalog keeps s
   expect([...defaultFontTopPicks]).toEqual(source.defaults);
   for (const families of [[], [7], [7, 7, 6, 5, 8], [5, 6, 8], [1, 3]]) {
     const restored = restoreFontTopPicks(families);
-    expect(fontTopPicksState(restored).picks).toEqual(source.normalize(restored ? [...restored] : []));
+    expect<NonNullable<AppState["fontTopPicks"]>>(fontTopPicksState(restored).picks).toEqual(source.normalize(restored ?? []));
     expect(fontTopPicksState(restored).customized).toBe(!!restored?.length);
   }
   expect(restoreFontTopPicks([7, "7", 7, 4, FONT_FAMILY.Assistant, FONT_FAMILY_FALLBACKS.Xiaolai, 1])).toEqual([7, 1]);

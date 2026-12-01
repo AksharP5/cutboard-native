@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { fileURLToPath } from "node:url";
+import { pointFrom, pointRotateRads } from "@excalidraw/math";
 import { DocumentStore } from "../engine/document";
 import { convertToExcalidrawElements, getDefaultAppState, type AppState, type ExcalidrawElement, type ExcalidrawTextElement } from "../engine/upstream";
 
@@ -172,12 +173,17 @@ test("the source reset handle unwraps rotated text while preserving alignment an
     await drawing.execute("select",{ids:[element.id]});
     const before=text(drawing)!;
     const ratio=textAlign==="left"?0:textAlign==="center"?0.5:1;
-    const anchor=before.x+before.width*ratio;
+    const anchor = (el: ExcalidrawTextElement) => pointRotateRads(
+      pointFrom(el.x + el.width * ratio, el.y),
+      pointFrom(el.x + el.width / 2, el.y + el.height / 2),
+      el.angle,
+    );
     const handle=getTextAutoResizeHandle(before,drawing.ui.zoom,"desktop");if(!handle)throw new Error("Missing source handle");
     expect(await drawing.execute("ui.pointer",{phase:"down",x:handle.center[0],y:handle.center[1]})).toMatchObject({textAutoResize:true,handled:true});
     const after=text(drawing)!;
     expect(after.autoResize).toBe(true);expect(after.text).toBe(after.originalText);expect(after.width).not.toBe(before.width);
-    expect(after.x+after.width*ratio).toBeCloseTo(anchor,6);
+    expect(anchor(after)[0]).toBeCloseTo(anchor(before)[0], 6);
+    expect(anchor(after)[1]).toBeCloseTo(anchor(before)[1], 6);
     expect(drawing.ui.selectedIds).toEqual([element.id]);
     await drawing.execute("ui.pointer",{phase:"up",x:handle.center[0],y:handle.center[1]});
     await drawing.execute("undo");expect(text(drawing)?.autoResize).toBe(false);expect(text(drawing)?.width).toBe(120);expect(drawing.dirty).toBe(false);

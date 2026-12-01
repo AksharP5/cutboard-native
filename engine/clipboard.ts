@@ -5,7 +5,7 @@ import { prepareImageFile } from "./image-normalization";
 import { parseDocument } from "./files";
 import { parseMermaidElements } from "./mermaid";
 import { parseChartPaste } from "./charts";
-import { Scene, convertToExcalidrawElements, embeddableURLValidator, getEmbedLink, getFrameChildrenInsertionIndex, isTextElement, maybeParseEmbedSrc, renderEnvironment, type AppState, type ExcalidrawElement } from "./upstream";
+import { Scene, convertToExcalidrawElements, embeddableURLValidator, getEmbedLink, getFrameChildrenInsertionIndex, isTextElement, maybeParseEmbedSrc, nativeFonts, renderEnvironment, type AppState, type ExcalidrawElement } from "./upstream";
 import { AppClipboard } from "@excalidraw/excalidraw/components/App.clipboard";
 import { AppText } from "@excalidraw/excalidraw/components/App.text";
 import type { AppViewport } from "@excalidraw/excalidraw/components/App.viewport";
@@ -85,7 +85,7 @@ export function layoutClipboardText(input: TextPasteContext) {
   const toasts: Parameters<ClipboardHost["setToast"]>[0][] = [];
   const cursor = sceneCoordsToViewportCoords({ sceneX: input.point.x, sceneY: input.point.y }, state);
   const values: Record<string, unknown> = {
-    scene,
+    scene, fonts: nativeFonts,
     renderEnvironment: renderEnvironment(),
     viewport: { getSideInsets: input.viewport.getSideInsets, getSideUIRect: input.viewport.getSideUIRect, lastPosition: { x: cursor.x, y: cursor.y } },
     editorInterface: { formFactor: "desktop" },

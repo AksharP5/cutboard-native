@@ -414,6 +414,15 @@ fn native_text_tool_uses_the_latest_idle_canvas_pointer() {
 
 #[test]
 fn native_text_drag_sets_width_and_reset_keeps_the_editor_and_caret() {
+    native_text_wrap_reset(false);
+}
+
+#[test]
+fn native_text_edit_alt_w_toggles_wrap_and_keeps_the_caret() {
+    native_text_wrap_reset(true);
+}
+
+fn native_text_wrap_reset(use_shortcut: bool) {
     let service = Service::start();
     let platform = gpui_platform::current_platform(true);
     let mut app = TestAppContext::build_with_text_system(
@@ -482,7 +491,11 @@ fn native_text_drag_sets_width_and_reset_keeps_the_editor_and_caret() {
                     * e.zoom) as f32),
             )
     });
-    cx.simulate_click(reset, Modifiers::none());
+    if use_shortcut {
+        cx.simulate_keystrokes("alt-w");
+    } else {
+        cx.simulate_click(reset, Modifiers::none());
+    }
     wait_for(
         cx,
         &editor,
@@ -1840,7 +1853,7 @@ fn native_text_formatting_keeps_the_editor_and_container_ink() {
 }
 
 #[test]
-fn native_clipboard_separates_lines_and_plain_paste_keeps_one_element() {
+fn native_clipboard_keeps_multiline_text_in_one_element() {
     let service = Service::start();
     let platform = gpui_platform::current_platform(true);
     let mut app = TestAppContext::build_with_text_system(
@@ -1870,7 +1883,7 @@ fn native_clipboard_separates_lines_and_plain_paste_keeps_one_element() {
             .elements()
             .filter(|element| element["type"] == "text")
             .count()
-            == 3
+            == 1
     });
     let scene = service.call("get_scene", json!({}));
     let texts = scene["elements"].as_array().unwrap();
@@ -1879,7 +1892,7 @@ fn native_clipboard_separates_lines_and_plain_paste_keeps_one_element() {
             .iter()
             .map(|element| element["originalText"].as_str().unwrap())
             .collect::<Vec<_>>(),
-        ["First", "Second", "Third"]
+        [text]
     );
     assert!(
         (texts[0]["x"].as_f64().unwrap() + texts[0]["width"].as_f64().unwrap() / 2. - 600.).abs()
@@ -1890,7 +1903,7 @@ fn native_clipboard_separates_lines_and_plain_paste_keeps_one_element() {
             < 0.01
     );
     cx.simulate_keystrokes("ctrl-z");
-    wait_for(cx, &editor, "one undo removes all pasted lines", |editor| {
+    wait_for(cx, &editor, "one undo removes pasted text", |editor| {
         editor.elements().count() == 0
     });
     cx.simulate_keystrokes("ctrl-shift-v");

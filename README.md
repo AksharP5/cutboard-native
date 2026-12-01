@@ -68,6 +68,8 @@ Drag a selected arrow's label to move it along a straight, curved or elbow path.
 
 The font inspector shows three quick picks. Open **More fonts** to search the source font catalog. From the canvas, Shift+F opens it when using Text or selecting text. Hover or use the arrow keys to preview; Enter applies and Escape closes. Drag a font onto a quick pick to replace it, or drag picks to reorder them. The strip's context menu resets its choices. These preferences are shared across local drawings and stay outside drawing history.
 
+Imported provider fonts keep their original family IDs and display using the bundled sans fallback. Press Alt+W to toggle automatic width for free text, including while editing it.
+
 The opacity slider previews the drawing while you drag or hold a range key, including text being edited. Release commits one Undo step. Escape, loss of focus, or an intervening agent edit cancels the preview without restoring stale drawing content.
 
 ## Agent control
@@ -91,7 +93,7 @@ cutboard-native --file diagram.excalidraw export '{"format":"png","path":"diagra
 
 For selection-based upstream actions, `run_action` also accepts `expectedSelection`, an array of element IDs. A changed selection rejects the action before it can affect a different target.
 
-`paste` accepts clipboard text and scene coordinates. Regular paste uses upstream line layout and supported SVG, Mermaid, and provider-link conversions; `"plain":true` keeps text in one element. The native shortcuts are Ctrl+V and Ctrl+Shift+V. Conversion warnings are returned to agents and shown in the app.
+`paste` accepts clipboard text and scene coordinates. Multiline text stays in one element. Regular paste also supports SVG, Mermaid, and provider-link conversions. Use Ctrl+V for regular paste and Ctrl+Shift+V for plain paste, or pass `"plain":true` through the command. Conversion warnings appear in the app and in agent replies.
 
 Spreadsheet paste opens chart choices. Use `chart_preview` and `chart_insert` with `"type":"bar"`, `"line"`, `"radar"`, or `"plaintext"`; eligibility follows upstream. `chart_close` cancels without changing the drawing. Pass the returned `dialogId` to reject stale choices and reuse a preview's `colorSeed` to keep its colors. Insertion is one undo step.
 

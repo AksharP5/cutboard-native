@@ -1775,8 +1775,8 @@ impl Editor {
             .and_then(|e| e["y"].as_f64())
             .unwrap_or(self.pointer.1);
         let font_size = element.and_then(|e| e["fontSize"].as_f64()).unwrap_or(20.) as f32;
-        let font_family = text_input::native_font_family(
-            element.and_then(|e| e["fontFamily"].as_u64()).unwrap_or(5),
+        let font_family = text_input::drawing_font_family(
+            element.map(|e| &e["fontFamily"]).unwrap_or(&Value::Null),
         );
         let line_height = element
             .and_then(|e| e["lineHeight"].as_f64())
@@ -2240,6 +2240,31 @@ impl Editor {
             if self.eyedropper && k == "escape" {
                 self.eyedropper = false;
                 cx.notify();
+                return;
+            }
+            if k.eq_ignore_ascii_case("w")
+                && m.alt
+                && !m.shift
+                && !m.control
+                && !m.platform
+                && let Some(Dialog::Text {
+                    id,
+                    input,
+                    session_id,
+                    ..
+                }) = &self.dialog
+                && input.focus_handle(cx).is_focused(window)
+                && self
+                    .elements()
+                    .any(|element| element["id"] == *id && element["containerId"].is_null())
+            {
+                self.client.send(
+                    "update_text",
+                    json!({"sessionId":session_id,"text":input.read(cx).content.as_ref()}),
+                );
+                self.client.send("ui.key", json!({"key":k,"alt":true}));
+                window.prevent_default();
+                cx.stop_propagation();
                 return;
             }
             if k == "s"
@@ -3750,11 +3775,11 @@ impl Render for Editor {
                 .or_else(|| element.and_then(|e| e["fontSize"].as_f64()))
                 .unwrap_or(20.) as f32
                 * self.zoom as f32;
-            let family = text_input::native_font_family(
+            let family = text_input::drawing_font_family(
                 style
-                    .and_then(|s| s["fontFamily"].as_u64())
-                    .or_else(|| element.and_then(|e| e["fontFamily"].as_u64()))
-                    .unwrap_or(5),
+                    .and_then(|s| s.get("fontFamily"))
+                    .or_else(|| element.and_then(|e| e.get("fontFamily")))
+                    .unwrap_or(&Value::Null),
             );
             let line_height = style
                 .and_then(|s| s["lineHeight"].as_f64())

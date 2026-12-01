@@ -21,7 +21,9 @@ test("locales use source eligibility, source translations and explicit English f
   expect(languages).toEqual(sourceLanguages.filter(language => !language.code.startsWith("__test__")));
   expect(french.translations["labels.copy"]).toBe("Copier"); expect(t("labels.copy")).toBe("Copier");
   expect((await actionManifest()).find(action => action.name === "copy")!.label).toBe("Copier");
-  expect(french.translations["labels.signUp"]).toBe(englishSource.labels.signUp); expect(french.fallbackKeys).toContain("labels.signUp");
+  expect(french.translations["labels.signUp"]).toBe("S'inscrire");
+  expect(french.translations["toast.splitIntoTextElements"]).toBe(englishSource.toast.splitIntoTextElements);
+  expect(french.fallbackKeys).toContain("toast.splitIntoTextElements");
   const values = new Map<string, number>();
   function count(source: unknown) {
     if (typeof source === "string") { values.set(source, (values.get(source) ?? 0) + 1); return; }

@@ -20,6 +20,22 @@ async function editingLabel() {
 }
 
 describe("properties during an owned text edit", () => {
+  test("Alt+W toggles the edited free text's wrap mode without ending its edit", async () => {
+    const store = new DocumentStore();
+    await store.execute("create_elements", { elements: [{ id: "text", type: "text", x: 100, y: 100, text: "Wider text", autoResize: false }] }, owner);
+    const session = await store.execute("begin_text_edit", { id: "text" }, owner) as TextSession;
+    await store.execute("ui.key", { key: "w", alt: true }, owner);
+    expect(store.document.elements.find(isTextElement)?.autoResize).toBe(true);
+    expect(store.ui.textSessionId).toBe(session.sessionId);
+    await store.execute("ui.key", { key: "w", alt: true }, owner);
+    expect(store.document.elements.find(isTextElement)?.autoResize).toBe(false);
+    expect(store.ui.textSessionId).toBe(session.sessionId);
+    await store.execute("finish_text_edit", { sessionId: session.sessionId }, owner);
+    await store.execute("undo", {}, owner);
+    expect(store.document.elements.find(isTextElement)?.autoResize).toBe(true);
+    await store.execute("undo", {}, owner);
+    expect(store.document.elements.find(isTextElement)?.autoResize).toBe(false);
+  });
   test("source actions format the active text without selecting its container and request immediate history", async () => {
     const elements = convertToExcalidrawElements([{ id: "box", type: "rectangle", x: 0, y: 0, width: 200, height: 100, label: { text: "Draft" } }], { regenerateIds: false });
     const editingTextElement = elements.find(isTextElement)!;

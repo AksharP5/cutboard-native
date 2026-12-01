@@ -7,7 +7,7 @@ import { VERSIONS } from "@excalidraw/common";
 import { serializeAsJSON, serializeLibraryAsJSON } from "@excalidraw/excalidraw/data/json";
 import { decodePngMetadata, encodePngMetadata } from "@excalidraw/excalidraw/data/image";
 import { decodeSvgBase64Payload, encodeSvgBase64Payload, exportScene, getExportConfigFromAppState } from "@excalidraw/excalidraw/scene/export";
-import { assertElementMetadata, elementFieldsSchema } from "./protocol.ts";
+import { assertElementMetadata, elementFieldsSchema, persistedFontFamilySchema } from "./protocol.ts";
 import { renderDocumentSvg } from "./render.ts";
 import { renderEnvironment, restoreElements, restoreAppState, restoreLibraryItems, getNonDeletedElements, getDefaultAppState } from "./upstream.ts";
 import type { AppState, BinaryFiles, ExcalidrawElement, LibraryItem } from "./upstream.ts";
@@ -19,7 +19,7 @@ const elementSchema = elementFieldsSchema.extend({
   type: elementFieldsSchema.shape.type.unwrap(), id: z.string().min(1),
   x: number, y: number, width: number, height: number,
   // Persisted fonts retain upstream migration/fallback; commands choose registered families.
-  fontFamily: number.int().positive().optional(),
+  fontFamily: persistedFontFamilySchema.optional(),
 });
 const fileSchema = z.object({
   id: z.string().min(1), mimeType: z.string().regex(/^image\/[a-z0-9.+-]+$/i),

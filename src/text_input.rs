@@ -84,6 +84,15 @@ pub fn native_font_family(id: u64) -> SharedString {
         .into()
 }
 
+pub fn drawing_font_family(value: &serde_json::Value) -> SharedString {
+    // Provider fonts use the bundled sans face in the engine's canvas too.
+    native_font_family(if value.is_string() {
+        9
+    } else {
+        value.as_u64().unwrap_or(5)
+    })
+}
+
 pub fn native_font_choices() -> impl Iterator<Item = (&'static str, u64)> {
     font_catalog()
         .fonts

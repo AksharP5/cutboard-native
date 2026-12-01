@@ -72,19 +72,22 @@ test.skipIf(!chromiumExecutable())("valid Mermaid uses the existing local parser
   expect(await prepareClipboardPaste({ text: "flowchart TD\nA", plain: true })).toMatchObject({ kind: "text", plain: true });
 }, 30_000);
 
-test("actual source text paste separates lines and paragraphs, while plain paste creates one text", () => {
+test("source multiline paste defaults to one text and plain paste keeps it together even with split enabled", () => {
   const appState: AppState = { ...getDefaultAppState(), width: 800, height: 600, offsetLeft: 37, offsetTop: 19 };
   const input = { appState, point: { x: 300, y: 200 }, elements: [], viewport: { getSideInsets: () => ({ left: 0, right: 0 }), getSideUIRect: () => null }, frameAt: () => null };
   const text = "First\nSecond\n\nThird\n\n\nFourth", before = structuredClone(appState);
   const regular = layoutClipboardText({ ...input, text });
-  expect(regular.elements.map(element => element.originalText)).toEqual(["First", "Second", "Third", "Fourth"]);
-  const [first, second, third, fourth] = regular.elements;
+  expect(regular.elements).toHaveLength(1);
+  const [first] = regular.elements;
+  expect(first!.originalText).toBe(text);
   expect(first!.x + first!.width / 2).toBeCloseTo(300, 6); expect(first!.y + first!.height / 2).toBe(200);
-  expect(second!.y - first!.y).toBe(first!.height + 10);
-  expect(third!.y - second!.y).toBe(2 * (first!.height + 10)); expect(fourth!.y - third!.y).toBe(2 * (first!.height + 10));
   expect(Object.keys(regular.selectedElementIds).sort()).toEqual(regular.elements.map(element => element.id).sort()); expect(regular.captureRequested).toBe(true);
-  const plain = layoutClipboardText({ ...input, text, plain: true });
+  expect(regular.toasts.at(-1)?.action?.label).toBeDefined();
+  const splitOnPaste = { ...appState, splitOnPaste: true };
+  expect(layoutClipboardText({ ...input, text, appState: splitOnPaste }).elements.map(element => element.originalText)).toEqual(["First", "Second", "Third", "Fourth"]);
+  const plain = layoutClipboardText({ ...input, text, appState: splitOnPaste, plain: true });
   expect(plain.elements).toHaveLength(1); expect(plain.elements[0]!.originalText).toBe(text);
+  expect(plain.toasts).toHaveLength(0);
   const empty = layoutClipboardText({ ...input, text: " \n\n " }); expect(empty.elements).toEqual([]); expect(empty.captureRequested).toBe(false);
   expect(appState).toEqual(before); expect(typeof document).toBe("undefined");
 });

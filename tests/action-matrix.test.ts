@@ -201,7 +201,7 @@ test("clipboard, files, history, clear, and libraries perform their native effec
 test("every advertised local action has an exercised representative case", async () => {
   const manifest = z.object({ actions: z.array(z.object({ name: z.string(), available: z.boolean() })) }).parse(await new DocumentStore().execute("get_actions"));
   expect(manifest.actions.filter(entry => entry.available && !covered.has(entry.name)).map(entry => entry.name)).toEqual([]);
-  expect(manifest.actions.filter(entry => !entry.available).map(entry => entry.name).sort()).toEqual(["createContainerFromText", "goToCollaborator"]);
+  expect(manifest.actions.filter(entry => !entry.available).map(entry => entry.name).sort()).toEqual(["createContainerFromText", "goToCollaborator", "minimap"]);
   expect([...disabled]).toEqual([]);
 });
 

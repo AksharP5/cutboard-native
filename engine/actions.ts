@@ -1,11 +1,12 @@
-import { EngineError, elementFieldsSchema, fontFamilySchema } from "./protocol";
-import { Scene, getTargetElements, isTextElement, nativeFont, renderEnvironment, showSelectedShapeActions, syncInvalidIndices } from "./upstream";
-import { GlobalFonts } from "@napi-rs/canvas";
+import { EngineError, elementFieldsSchema, fontFamilySchema, persistedFontFamilySchema } from "./protocol";
+import { Scene, getTargetElements, isTextElement, nativeFonts, nativeFontFaceSet, renderEnvironment, showSelectedShapeActions, syncInvalidIndices } from "./upstream";
 import { convertElementTypes, getConversionTypeFromElements } from "@excalidraw/excalidraw/components/ConvertElementTypePopup";
 import { z } from "zod";
 import { parseHTML } from "linkedom";
 import { AppDuplicate } from "@excalidraw/excalidraw/components/App.duplicate";
+import { AppText } from "@excalidraw/excalidraw/components/App.text";
 import { AppWrap } from "@excalidraw/excalidraw/components/App.wrap";
+import { nativeViewport, type SideUi } from "./viewport";
 import type { AppState, BinaryFiles, ExcalidrawElement } from "./upstream";
 import type { AppClassProperties } from "@excalidraw/excalidraw/types";
 import type { ActionResult } from "@excalidraw/excalidraw/actions/types";
@@ -46,7 +47,9 @@ const actionDataSchemas: Record<string, z.ZodType> = {
 
 const nativeSurfaces: Record<string, string> = {
   goToCollaborator: "remote collaboration",
+  minimap: "minimap",
 };
+const actionElementSchema = elementFieldsSchema.extend({ fontFamily: persistedFontFamilySchema.optional() });
 const canvasActions = { changeViewBackgroundColor: true, clearCanvas: true, export: { saveFileToDisk: true }, loadScene: true, saveToActiveFile: true, toggleTheme: true, saveAsImage: true };
 export type ActionContext = { elements: ExcalidrawElement[]; appState: AppState; files: BinaryFiles; filePath?: string | null };
 
@@ -73,7 +76,7 @@ export async function actionManifest(context?: ActionContext) {
   const native = new Set(["undo", "redo", "elementStats", "toggleFullScreen", "commandPalette"]);
   const scene = context ? new Scene(context.elements, { skipValidation: true }) : null;
   const props = { UIOptions: { canvasActions }, gridModeEnabled: undefined, viewModeEnabled: undefined, zenModeEnabled: undefined, userToFollow: null };
-  const app = context && scene ? strictHost({ state: context.appState, scene, props, editorInterface: { formFactor: "desktop", userAgent: { isMobileDevice: false } }, isNavigationEnabled: () => true, isInteractionEnabled: () => true }, "predicate app") as unknown as AppClassProperties : null;
+  const app = context && scene ? strictHost({ state: context.appState, scene, props, editorInterface: { formFactor: "desktop", userAgent: { isMobileDevice: false } }, isNavigationEnabled: () => true, isInteractionEnabled: () => true, isUIControlEnabled: (name: string) => !nativeSurfaces[name] }, "predicate app") as unknown as AppClassProperties : null;
   return [...new Set([...declared, ...loaded.map(action => action.name), "changeElementType"])].map(name => {
     const action = loaded.find(action => action.name === name);
     let enabled = true;
@@ -136,6 +139,7 @@ export class NativeActionSession {
   readonly app = strictHost(this.values, "app") as unknown as AppClassProperties;
   readonly duplicate = new AppDuplicate(this.app as unknown as ConstructorParameters<typeof AppDuplicate>[0], { getPointerCount: () => 0 });
   readonly wrap = new AppWrap(this.app as unknown as ConstructorParameters<typeof AppWrap>[0]);
+  readonly text = new AppText(this.app as unknown as ConstructorParameters<typeof AppText>[0], { getContainer: () => null, getStylesPanelMode: () => "full" });
   forScene(scene: Scene, state: AppState) {
     this.values.scene = scene;
     Object.defineProperty(this.values, "state", { value: state, writable: true, enumerable: true, configurable: true });
@@ -173,7 +177,7 @@ export async function resolveShortcut(input: { elements: ExcalidrawElement[]; ap
   const digit = /^\d$/.test(normalizedKey) ? normalizedKey : shiftedDigit >= 0 ? String(shiftedDigit) : null;
   const code = digit !== null ? `Digit${digit}` : normalizedKey.length === 1 ? `Key${normalizedKey.toUpperCase()}` : normalizedKey;
   const event = { key: normalizedKey, code, ctrlKey: !!key.ctrl, metaKey: false, shiftKey: !!key.shift || shiftedDigit >= 0, altKey: !!key.alt, repeat: false, target: shortcutTarget } as unknown as KeyboardEvent;
-  const matches = (await registry()).filter(action => action.keyTest && (!input.appState.viewModeEnabled || action.viewMode === true) && action.keyTest(event, input.appState, syncInvalidIndices(input.elements), app));
+  const matches = (await registry()).filter(action => !nativeSurfaces[action.name] && action.keyTest && (!input.appState.viewModeEnabled || action.viewMode === true) && action.keyTest(event, input.appState, syncInvalidIndices(input.elements), app));
   if (matches.length === 1) return { action: matches[0]!.name };
   if (!key.ctrl && !key.alt) {
     const tool = findShapeByKey(key.key, app, !!key.shift);
@@ -186,6 +190,7 @@ type ActionInput = {
   elements: ExcalidrawElement[];
   appState: AppState;
   files: BinaryFiles;
+  sideUi?: SideUi;
 };
 
 /** Unsupported host operations throw before the caller commits the document. */
@@ -219,25 +224,24 @@ async function performUpstreamAction(name: string, data: unknown, input: ActionI
   const props = strictHost({
     UIOptions: { canvasActions, tools: { image: true } },
     onDuplicate: undefined, onThemeChange: undefined, onLinkOpen: undefined,
-    ownerDocument: { fonts: {
-      check: (font: string) => nativeFont(font).replace(/^.*?px\s+/, "").split(",").some(family => GlobalFonts.has(family.trim().replaceAll(/["']/g, ""))),
-      load: async (font: string) => { throw new EngineError("FONT_NOT_AVAILABLE", `Native font is not registered: ${font}`); },
-    } },
+    ownerDocument: { fonts: nativeFontFaceSet },
   }, "app.props");
   const values = session.values;
   Object.assign(values, {
-    scene, props, host, editorInterface, imageCache, renderEnvironment: environment, wrap: session.wrap, duplicate: session.duplicate,
+    scene, props, host, editorInterface, imageCache, fonts: nativeFonts, renderEnvironment: environment, wrap: session.wrap, duplicate: session.duplicate, text: session.text,
     dismissLinearEditor: () => {
       if (state.selectedLinearElement?.isEditing) { state = { ...state, selectedLinearElement: { ...state.selectedLinearElement, isEditing: false } }; stateChanged = true; }
     },
     files: input.files,
     viewport: strictHost({
+      ...nativeViewport(state.width, input.sideUi),
       getOffsets: () => ({ offsetLeft: state.offsetLeft, offsetTop: state.offsetTop }),
       getSize: () => ({ width: state.width, height: state.height }),
     }, "app.viewport"),
     focusContainer: () => { state = { ...state, openDialog: null }; stateChanged = true; },
     excalidrawContainerValue: { container: null },
     isNavigationEnabled: () => true,
+    isDefaultUIEnabled: () => true,
     requestUnfollow: () => {
       if (state.collaborators.size) throw new EngineError("NATIVE_EFFECT_REQUIRED", "Remote collaborator navigation is unavailable in the native host.");
     },
@@ -274,7 +278,7 @@ async function performUpstreamAction(name: string, data: unknown, input: ActionI
   if (result === false) return { applied: false } as const;
   const elements = result.elements ? [...result.elements] : [...scene.getElementsIncludingDeleted()];
   for (const element of elements) {
-    const valid = elementFieldsSchema.safeParse(element);
+    const valid = actionElementSchema.safeParse(element);
     if (!valid.success) throw new EngineError("INVALID_ACTION_RESULT", `${name} produced invalid element ${element.id}: ${valid.error.message}`);
   }
   const nextState = { ...(stateChanged ? state : input.appState), ...result.appState };

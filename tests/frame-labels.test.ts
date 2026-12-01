@@ -1,13 +1,12 @@
 import { expect, test } from "bun:test";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { copyFile, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { loadImage } from "@napi-rs/canvas";
 import { FRAME_STYLE, toBrandedType } from "@excalidraw/common";
 import { z } from "zod";
 import { projectRoot } from "../agent/client";
-import { chromiumExecutable } from "../engine/chromium";
+import { chromiumExecutable, chromiumScratchDirectory } from "../engine/chromium";
 import { drawFrameLabel, layoutFrameLabel } from "../engine/frame-labels";
 import { SceneHitTest } from "../engine/hit";
 import { frameLabelLayerId, renderLayers } from "../engine/render";
@@ -84,7 +83,7 @@ test("renderer titles overlay shapes and embeds with collision-free IDs while zo
 });
 
 test.skipIf(!chromiumExecutable())("offline Chromium frame-title boxes and glyph placement agree with native vectors", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "cutboard-frame-browser-"));
+  const directory = await chromiumScratchDirectory(chromiumExecutable()!, "cutboard-frame-browser-");
   const cases = [
     { text: "Roadmap", width: 200, zoom: 0.25 },
     { text: "Hello WWW iii AV To fi ffi", width: 500, zoom: 1 },
@@ -96,7 +95,9 @@ test.skipIf(!chromiumExecutable())("offline Chromium frame-title boxes and glyph
   ];
   try {
     const html = join(directory, "probe.html"), screenshot = join(directory, "browser.png");
-    const fontUrl = pathToFileURL(join(projectRoot, "assets/fonts/font-10.ttf")).toString();
+    const fontPath = join(directory, "probe.ttf");
+    await copyFile(join(projectRoot, "assets/fonts/font-10.ttf"), fontPath);
+    const fontUrl = pathToFileURL(fontPath).toString();
     await writeFile(html, `<!doctype html><style>body{margin:0;background:white}</style><pre id="output" hidden>pending</pre><script>(async()=>{const font=new FontFace('Assistant',${JSON.stringify(`url(${fontUrl})`)});await font.load();document.fonts.add(font);const result=${JSON.stringify(cases)}.map((item,index)=>{const node=document.createElement('div');node.textContent=item.text;Object.assign(node.style,{position:'absolute',left:'20px',top:30+index*40+'px',fontFamily:'Assistant',fontSize:'14px',lineHeight:'1.25',width:'max-content',maxWidth:item.width*item.zoom+'px',whiteSpace:'nowrap',overflow:'hidden',textOverflow:'ellipsis',color:'#999999'});document.body.appendChild(node);const box=node.getBoundingClientRect();const marker=document.createElement('span');Object.assign(marker.style,{display:'inline-block',width:'0px',height:'0px'});node.appendChild(marker);return{width:box.width,height:box.height,baseline:marker.getBoundingClientRect().top-box.top}});document.getElementById('output').textContent=JSON.stringify(result)})().catch(error=>document.getElementById('output').textContent=String(error))</script>`);
     const browser = Bun.spawn([chromiumExecutable()!, "--headless", "--disable-gpu", "--no-sandbox", `--user-data-dir=${join(directory, "profile")}`, "--allow-file-access-from-files", "--force-device-scale-factor=1", "--hide-scrollbars", "--window-size=800,600", `--screenshot=${screenshot}`, "--virtual-time-budget=5000", "--dump-dom", pathToFileURL(html).toString()], { stdout: "pipe", stderr: "pipe" });
     const [stdout, stderr, code] = await Promise.all([new Response(browser.stdout).text(), new Response(browser.stderr).text(), browser.exited]);

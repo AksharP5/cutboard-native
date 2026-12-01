@@ -1,13 +1,12 @@
 import { expect, test } from "bun:test";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { copyFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createCanvas, GlobalFonts, loadImage, SvgExportFlag } from "@napi-rs/canvas";
 import { z } from "zod";
 import { applyBrowserTextBehavior } from "../engine/text.ts";
 import { projectRoot } from "../agent/client.ts";
-import { chromiumExecutable } from "../engine/chromium.ts";
+import { chromiumExecutable, chromiumScratchDirectory } from "../engine/chromium.ts";
 
 const font = "Cutboard text regression";
 GlobalFonts.registerFromPath(join(projectRoot, "assets/fonts/font-9.ttf"), font);
@@ -31,11 +30,13 @@ test("default canvas kerning matches recorded Chromium word-shaping advances", (
 });
 
 test.skipIf(!chromiumExecutable())("actual Chromium advances and vector glyph positions agree", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "cutboard-browser-font-"));
+  const directory = await chromiumScratchDirectory(chromiumExecutable()!, "cutboard-browser-font-");
   try {
     const html = join(directory, "probe.html");
+    const fontPath = join(directory, "probe.ttf");
+    await copyFile(join(projectRoot, "assets/fonts/font-9.ttf"), fontPath);
     const texts = ["AV", "To", " A", " T", phrase];
-    await writeFile(html, `<!doctype html><pre id="output">pending</pre><script>(async()=>{const font=new FontFace('Probe',${JSON.stringify(`url(${pathToFileURL(join(projectRoot, "assets/fonts/font-9.ttf"))})`)});await font.load();document.fonts.add(font);const canvas=document.createElement('canvas');canvas.width=1000;canvas.height=160;const context=canvas.getContext('2d');context.font='20px Probe';const probes=${JSON.stringify(texts)}.map(text=>({text,width:context.measureText(text).width,right:context.measureText(text).actualBoundingBoxRight}));context.font='80px Probe';const ink={};for(const method of ['fillText','strokeText']){context.clearRect(0,0,1000,160);context[method](${JSON.stringify(phrase)},20,120);const data=context.getImageData(0,0,1000,160).data;let right=0;for(let i=3;i<data.length;i+=4)if(data[i]>32)right=Math.max(right,((i-3)/4)%1000+1);ink[method]=right;}document.getElementById('output').textContent=JSON.stringify({probes,ink})})().catch(error=>document.getElementById('output').textContent=String(error))</script>`);
+    await writeFile(html, `<!doctype html><pre id="output">pending</pre><script>(async()=>{const font=new FontFace('Probe',${JSON.stringify(`url(${pathToFileURL(fontPath)})`)});await font.load();document.fonts.add(font);const canvas=document.createElement('canvas');canvas.width=1000;canvas.height=160;const context=canvas.getContext('2d');context.font='20px Probe';const probes=${JSON.stringify(texts)}.map(text=>({text,width:context.measureText(text).width,right:context.measureText(text).actualBoundingBoxRight}));context.font='80px Probe';const ink={};for(const method of ['fillText','strokeText']){context.clearRect(0,0,1000,160);context[method](${JSON.stringify(phrase)},20,120);const data=context.getImageData(0,0,1000,160).data;let right=0;for(let i=3;i<data.length;i+=4)if(data[i]>32)right=Math.max(right,((i-3)/4)%1000+1);ink[method]=right;}document.getElementById('output').textContent=JSON.stringify({probes,ink})})().catch(error=>document.getElementById('output').textContent=String(error))</script>`);
     const browser = Bun.spawn([chromiumExecutable()!, "--headless", "--disable-gpu", "--no-sandbox", `--user-data-dir=${join(directory, "profile")}`, "--allow-file-access-from-files", "--virtual-time-budget=5000", "--dump-dom", pathToFileURL(html).toString()], { stdout: "pipe", stderr: "pipe" });
     const [stdout, stderr, code] = await Promise.all([new Response(browser.stdout).text(), new Response(browser.stderr).text(), browser.exited]);
     if (code !== 0) throw new Error(stderr);

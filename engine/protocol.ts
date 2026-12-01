@@ -12,6 +12,7 @@ import { sideUiSchema } from "./viewport";
 const object = z.record(z.string(), z.unknown());
 const number = z.number().finite();
 export const fontFamilySchema = z.enum(FONT_FAMILY);
+export const persistedFontFamilySchema = z.union([number.int().positive(), z.string()]);
 const pickerFontFamilySchema = z.enum(Object.fromEntries(Object.entries(FONT_FAMILY)
   .filter(([, family]) => !FONT_METADATA[family]?.private && !FONT_METADATA[family]?.fallback)));
 const browserModifiers = { shift: z.boolean().optional(), ctrl: z.boolean().optional(), alt: z.boolean().optional(), meta: z.boolean().optional() };
