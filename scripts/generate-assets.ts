@@ -142,7 +142,7 @@ export async function writeToolAssets(projectRoot: string, outputs: ReadonlyMap<
     });
     // Unchanged outputs keep their timestamps, so Cargo does not rebuild the native app.
     if (current?.equals(Buffer.from(content))) continue;
-    if (check) throw new Error(`Generated asset is stale: ${path}. Run bun scripts/generate-assets.ts and review the change.`);
+    if (check) throw new Error(`Generated asset is stale: ${path}. Run bun run assets:generate and review the change.`);
     await mkdir(dirname(join(projectRoot, path)), { recursive: true });
     await writeFile(join(projectRoot, path), content);
   }
@@ -151,7 +151,7 @@ export async function writeToolAssets(projectRoot: string, outputs: ReadonlyMap<
 async function main() {
   const args = Bun.argv.slice(2), check = args.length === 1 && args[0] === "--check";
   const manifest = args.length === 2 && args[0] === "--manifest" ? args[1] : undefined;
-  if (args.length && !check && !manifest) throw new Error("Usage: bun scripts/generate-assets.ts [--check | --manifest PATH]");
+  if (args.length && !check && !manifest) throw new Error("Usage: bun run assets:generate [--check | --manifest PATH]");
   const outputs = toolAssetContents();
   if (manifest) {
     // Written before generators run, so even a partial failure has a bounded cleanup inventory.
@@ -166,7 +166,7 @@ async function main() {
     if (await child.exited !== 0) throw new Error(`${script} generation failed.`);
   }
   await writeToolAssets(root, outputs, check);
-  const fonts = Bun.spawn([process.execPath, join(root, "scripts/native-fonts.ts"), ...(check ? ["--check"] : [])], { cwd: root, stdout: "inherit", stderr: "inherit" });
+  const fonts = Bun.spawn([process.execPath, "--tsconfig-override", join(root, "tsconfig.json"), join(root, "scripts/native-fonts.ts"), ...(check ? ["--check"] : [])], { cwd: root, stdout: "inherit", stderr: "inherit" });
   if (await fonts.exited !== 0) throw new Error("Native font generation failed.");
 }
 

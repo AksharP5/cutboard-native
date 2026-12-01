@@ -44,7 +44,7 @@ Installation adds **Cutboard Native** to your desktop's application menu and ass
 
 Installation copies the native executable, exact Bun executable, dependencies and their declared patches, pinned upstream source, fonts, icons and browser helper into a read-only release under `$XDG_DATA_HOME/cutboard-native/releases`. The launcher names that exact release. Source edits and later installations leave existing releases intact. Reinstalling unchanged sources verifies and reuses the matching release instead of copying another. System GTK/WebKit and Chromium prerequisites still apply.
 
-After a source update, run `bun run build` and `bun run scripts/install.ts`. New CLI, MCP and native connections check both engine content and the exact runtime location. If `ENGINE_OUTDATED` appears, finish pending edits and generation jobs, save through the existing owner, close its clients, then stop the engine identified by its PID/file/socket and reopen. Installation leaves document owners running, and transport failures never replay edits. Development commands through `bun run agent/cli.ts` use the checkout runtime and launch whichever of `target/release` and `target/debug` was built most recently; set `CUTBOARD_BINARY` to choose one explicitly. Keep each drawing attached to one runtime.
+After a source update, run `bun run build` and `bun run scripts/install.ts`. New CLI, MCP and native connections check both engine content and the exact runtime location. If `ENGINE_OUTDATED` appears, finish pending edits and generation jobs, save through the existing owner, close its clients, then stop the engine identified by its PID/file/socket and reopen. Installation leaves document owners running, and transport failures never replay edits. Development commands through `bun run start` use the checkout runtime and launch whichever of `target/release` and `target/debug` was built most recently; set `CUTBOARD_BINARY` to choose one explicitly. Keep each drawing attached to one runtime.
 
 Launcher failures show a silent desktop notification when the system notification service is available. Run `cutboard-native gui` in a terminal for full error details. Set `CUTBOARD_NO_NOTIFICATIONS=1` to suppress these notifications.
 
@@ -319,18 +319,20 @@ bun run scripts/upstream.ts check
 bun run scripts/upstream.ts update origin/master
 ```
 
-The update command reports changed native-facing upstream files, checks the supported tool inventory, and runs compatibility tests. Failures restore the previous pin and completed generated outputs; incomplete generation or later edits are preserved and reported for review. `bun run scripts/generate-assets.ts --check` verifies toolbar rows, icons, fonts and browser assets without rewriting them; CI runs this check. Review native interaction and visual changes before committing a new pin. An upstream React interaction change still needs a corresponding native implementation and acceptance check.
+The update command reports changed native-facing upstream files, checks the supported tool inventory, and runs compatibility tests. Failures restore the previous pin and completed generated outputs; incomplete generation or later edits are preserved and reported for review. `bun run assets:generate --check` verifies toolbar rows, icons, fonts and browser assets without rewriting them; CI runs this check. Review native interaction and visual changes before committing a new pin. An upstream React interaction change still needs a corresponding native implementation and acceptance check.
+
+Use `bun run start`, `bun run engine`, and `bun run test` in the checkout. These scripts give Bun the checkout's source aliases after Excalidraw moved to package exports. Installed launchers and engine processes use the config from their own release directory.
 
 ## Verification
 
 Vector image pixel comparisons require `rsvg-convert` from librsvg. CI installs it alongside the browser test dependencies.
 
 ```sh
-bun test
+bun run test
 bun run typecheck
 cargo test
 cargo build --release
-CUTBOARD_VERIFY_BUILT_RELEASE=1 bun test tests/installed-runtime.test.ts
+CUTBOARD_VERIFY_BUILT_RELEASE=1 bun run test tests/installed-runtime.test.ts
 ```
 
 With a working GPU backend, run `cargo test native_rotated_text_gpu_pixels_match_editing_layer_order -- --ignored` for pixel readback. Set `CUTBOARD_CAPTURE_DIR` to save its before/after PNGs. Ordinary native tests exercise layout and input without requiring a GPU.
@@ -341,10 +343,10 @@ The test root is limited to this project's tests. Excalidraw's own browser tests
 
 The built-release check stages a private runtime and verifies its actual bundled CLI and MCP share one engine, native runtime identity, locale, saved drawing, PNG export and owner shutdown. It runs after the native release build in CI; ordinary source-only tests skip it.
 
-Measure command execution with `bun scripts/benchmark.ts --commands 1000 5000`. Use `--pipeline` instead to include source snapshots and subscription encoding after revision changes, with each stage reported separately. These in-memory runs exclude RPC and native painting. For the native merge/copy/preparation workload, generate a source fixture and run the ignored component benchmark:
+Measure command execution with `bun --tsconfig-override=tsconfig.json scripts/benchmark.ts --commands 1000 5000`. Use `--pipeline` instead to include source snapshots and subscription encoding after revision changes, with each stage reported separately. These in-memory runs exclude RPC and native painting. For the native merge/copy/preparation workload, generate a source fixture and run the ignored component benchmark:
 
 ```sh
-bun scripts/benchmark-native.ts /tmp/cutboard-native-fixtures.json
+bun --tsconfig-override=tsconfig.json scripts/benchmark-native.ts /tmp/cutboard-native-fixtures.json
 CUTBOARD_NATIVE_BENCHMARK_FIXTURE=/tmp/cutboard-native-fixtures.json CARGO_PROFILE_TEST_OPT_LEVEL=2 cargo test benchmark_unchanged_drawing_updates -- --ignored --nocapture
 rm /tmp/cutboard-native-fixtures.json
 ```

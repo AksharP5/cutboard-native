@@ -57,7 +57,8 @@ import {
   bindBindingElementToFixedPoint, isBindableElement, isBindingElement, isArrowElement, isSimpleArrow, isNonDeletedElement, isLinearElement, isLinearElementType, LinearElementEditor, transformElements, bindOrUnbindBindingElement, bindOrUnbindBindingElements, calculateFixedPointForNonElbowArrowBinding, renderEnvironment, getTransformHandles, computeBucketFillPolygon, isRestylableFill, getElementLineSegments, cropElement, getUncroppedImageElement,
   getContainerElement, getBoundTextElement, getTextElementAngle, computeBoundTextPosition, getBoundTextMaxWidth, isBoundToContainer, getSelectedGroupIdForElement, getContainerCenter, isValidTextContainer, isFrameLikeElement, isPathALoop, isElbowArrow, isTextBindableContainer, canCreateLinkFromElements, getLinkIdAndTypeFromSelection, getFrameChildren, getElementsInNewFrame, getElementsInResizingFrame, replaceAllElementsInFrame, addElementsToFrame, isCursorInFrame, isElementInFrame, updateFrameMembershipOfSelectedElements, getStickyNoteMinSize, getTransformHandlesFromCoords, getOmitSidesForEditorInterface, getSceneVersion,
 } from "./upstream";
-import { ARROW_TYPE, DEFAULT_FONT_FAMILY, DEFAULT_STICKY_NOTE_SIZE, DEFAULT_UI_OPTIONS, DEFAULT_IMAGE_OPTIONS, DEFAULT_TRANSFORM_HANDLE_SPACING, FRAME_STYLE, capitalizeString, DRAGGING_THRESHOLD, MINIMUM_ARROW_SIZE, LINE_CONFIRM_THRESHOLD, ELEMENT_TRANSLATE_AMOUNT, ELEMENT_SHIFT_TRANSLATE_AMOUNT, COLOR_PALETTE, DEFAULT_ELEMENT_BACKGROUND_COLOR_INDEX, applyDarkModeFilter, normalizeLink, getStrokeWidthByKey, getGridPoint, sceneCoordsToViewportCoords, viewportCoordsToSceneCoords, isSelectionLikeTool, updateActiveTool, ROUNDNESS, type EditorInterface } from "@excalidraw/common";
+import { ARROW_TYPE, DEFAULT_FONT_FAMILY, DEFAULT_STICKY_NOTE_SIZE, DEFAULT_TRANSFORM_HANDLE_SPACING, FRAME_STYLE, capitalizeString, DRAGGING_THRESHOLD, MINIMUM_ARROW_SIZE, LINE_CONFIRM_THRESHOLD, ELEMENT_TRANSLATE_AMOUNT, ELEMENT_SHIFT_TRANSLATE_AMOUNT, COLOR_PALETTE, DEFAULT_ELEMENT_BACKGROUND_COLOR_INDEX, applyDarkModeFilter, normalizeLink, getStrokeWidthByKey, getGridPoint, sceneCoordsToViewportCoords, viewportCoordsToSceneCoords, ROUNDNESS, type EditorInterface } from "@excalidraw/common";
+import { DEFAULT_UI_OPTIONS, DEFAULT_IMAGE_OPTIONS, isSelectionLikeTool, updateActiveTool } from "@excalidraw/excalidraw/appState";
 import { TOGGLE_TOOLS } from "@excalidraw/excalidraw/components/Tools";
 import { AppBucketFill } from "@excalidraw/excalidraw/components/App.bucketFill";
 import { AppFlowchart } from "@excalidraw/excalidraw/components/App.flowchart";
@@ -69,7 +70,7 @@ import { actionDeleteSelected } from "@excalidraw/excalidraw/actions/actionDelet
 import { actionFinalize } from "@excalidraw/excalidraw/actions/actionFinalize";
 import { isTextAutoResizeShortcut } from "@excalidraw/excalidraw/actions/actionTextAutoResize";
 import { zoomToFitBounds } from "@excalidraw/excalidraw/viewport";
-import { isElementCompletelyInViewport } from "@excalidraw/element/sizeHelpers";
+import { isElementCompletelyInViewport } from "@excalidraw/element/viewport";
 import { AppSelection, selectGroupsForSelectedElements, getSelectionStateForElements, getSelectionStateAddingElements, getSelectionStateRemovingElements } from "@excalidraw/excalidraw/components/App.selection";
 import { getLassoSelectedElementIds } from "@excalidraw/excalidraw/lasso/utils";
 import { SnapCache, isSnappingEnabled, getReferenceSnapPoints, getVisibleGaps, snapNewElement, snapResizingElements, type SnapLine } from "@excalidraw/excalidraw/snapping";

@@ -62,7 +62,12 @@ function nativeEligibility(name: string, context: ActionContext, scene: Scene): 
 }
 
 async function registry() {
-  await import("@excalidraw/excalidraw/actions/index");
+  await Promise.all([
+    import("@excalidraw/excalidraw/actions/index"),
+    import("@excalidraw/excalidraw/actions/actionElementLink"),
+    import("@excalidraw/excalidraw/actions/actionToggleShapeSwitch"),
+    import("@excalidraw/excalidraw/actions/actionToggleViewMode"),
+  ]);
   return (await import("@excalidraw/excalidraw/actions/register")).actions;
 }
 

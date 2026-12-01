@@ -10,6 +10,7 @@ import { z } from "zod";
 import { applyBrowserTextBehavior } from "./text";
 
 export * from "@excalidraw/element";
+export * from "@excalidraw/history";
 export type {
   ExcalidrawElement, ExcalidrawArrowElement, ExcalidrawImageElement, ExcalidrawTextElement,
   ExcalidrawLinearElement, ExcalidrawFreeDrawElement, ExcalidrawFrameElement,

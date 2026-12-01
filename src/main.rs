@@ -2760,6 +2760,8 @@ impl Editor {
             let result = (|| -> anyhow::Result<()> {
                 let runtime = runtime::locate()?;
                 let output = std::process::Command::new(runtime.bun())
+                    .arg("--tsconfig-override")
+                    .arg(runtime.root().join("tsconfig.json"))
                     .arg(runtime.root().join("agent/cli.ts"))
                     .arg("--file")
                     .arg(path)
@@ -4106,7 +4108,7 @@ fn main() -> anyhow::Result<()> {
     };
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
-            "Cutboard Native\n\ncutboard-native [--socket PATH] [--file DRAWING.excalidraw]\n\nAgent commands: bun run agent/cli.ts --help"
+            "Cutboard Native\n\ncutboard-native [--socket PATH] [--file DRAWING.excalidraw]\n\nAgent commands: bun run start --help"
         );
         return Ok(());
     }

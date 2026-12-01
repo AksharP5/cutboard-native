@@ -38,7 +38,7 @@ async function sourcePixels(elements: readonly ExcalidrawElement[], appState: Ap
   const live = syncInvalidIndices(getNonDeletedElements(elements)), map = new Map(live.map(element => [element.id, element]));
   renderStaticScene({ canvas: target, rc: rough.canvas(target), elementsMap: toBrandedType<RenderableElementsMap>(map),
     allElementsMap: toBrandedType<NonDeletedSceneElementsMap>(map), visibleElements: onlyId ? live.filter(element => element.id === onlyId) : live,
-    scale: 1, appState: { ...appState, width: viewport.width, height: viewport.height, scrollX: -viewport.x, scrollY: -viewport.y },
+    scale: 1, appState: { ...appState, scrollX: -viewport.x, scrollY: -viewport.y },
     renderConfig: { canvasBackgroundColor: "transparent", scale: 1, renderEnvironment: renderEnvironment(),
       imageCache: new Map(), renderGrid: false, isExporting: true, renderLinks: false, embedsValidationStatus: new Map(),
       elementsPendingErasure: new Set(), pendingFlowchartNodes: null, theme: appState.theme } });
@@ -53,7 +53,7 @@ function sourcePass(elements: readonly ExcalidrawElement[], appState: AppState, 
     canvasBackgroundColor: "transparent", scale: 1, renderEnvironment: renderEnvironment(), imageCache: new Map(),
     renderGrid: false, isExporting: true, renderLinks: false, embedsValidationStatus: new Map(),
     elementsPendingErasure: new Set(), pendingFlowchartNodes: null, theme: appState.theme,
-  }, { ...appState, width: viewport.width, height: viewport.height, scrollX: -viewport.x, scrollY: -viewport.y });
+  }, { ...appState, scrollX: -viewport.x, scrollY: -viewport.y });
   return { x: viewport.x, y: viewport.y, svg: canvas.getContent().toString() };
 }
 function difference(actual: Uint8ClampedArray, expected: Uint8ClampedArray) {

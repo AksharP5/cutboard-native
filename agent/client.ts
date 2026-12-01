@@ -211,7 +211,7 @@ async function startEngine(socketPath: string, file: string) {
       const logPath = `${socketPath}.log`;
       const log = openSync(logPath, "a", 0o600);
       let launchError: Error | undefined;
-      const child = spawn(process.execPath, [resolve(projectRoot, "engine/server.ts"), "--socket", socketPath, "--file", file], {
+      const child = spawn(process.execPath, ["--tsconfig-override", resolve(projectRoot, "tsconfig.json"), resolve(projectRoot, "engine/server.ts"), "--socket", socketPath, "--file", file], {
         cwd: projectRoot,
         detached: true,
         stdio: ["ignore", log, log],

@@ -40,6 +40,8 @@ impl Service {
         let child = Command::new("bun")
             .env("XDG_DATA_HOME", directory.join("data"))
             .env("XDG_STATE_HOME", directory.join("state"))
+            .arg("--tsconfig-override")
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tsconfig.json"))
             .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("engine/server.ts"))
             .arg("--socket")
             .arg(&socket)
@@ -2751,6 +2753,8 @@ fn mcp_eof_commits_its_draft_and_native_text_editing_can_continue() {
     let id = created["ids"][0].as_str().unwrap();
     let mut mcp = McpProcess(
         Command::new("bun")
+            .arg("--tsconfig-override")
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tsconfig.json"))
             .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("agent/cli.ts"))
             .args([
                 "--socket",

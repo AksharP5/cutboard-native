@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import ts from "typescript";
 import { ELEMENT_SHIFT_TRANSLATE_AMOUNT, ELEMENT_TRANSLATE_AMOUNT, KEYS } from "@excalidraw/common";
 import { DocumentStore } from "../engine/document";
-import { History } from "@excalidraw/excalidraw/history";
+import { History } from "@excalidraw/history";
 import { getDefaultAppState, isBindingElement, isArrowElement, isSimpleArrow, isBoundToContainer, LinearElementEditor, bindOrUnbindBindingElements, calculateFixedPointForNonElbowArrowBinding, getFrameArrowIdsToReattach, isBoundToElementNotIn, moveFrameArrows, removeArrowsWithoutEndInFrame, newElement, Scene, Store, updateBoundElements, renderEnvironment, type AppState, type ExcalidrawElement } from "../engine/upstream";
 
 // Execute the pinned keyboard branch itself, independently of native orchestration.
@@ -51,7 +51,7 @@ async function expectedHistory(store: DocumentStore, key: string) {
   const released = [...host.scene.getElementsIncludingDeleted()];
   const apply = (result: ReturnType<History["undo"]>) => {
     if (!result) throw new Error("Expected source history entry");
-    host.scene.replaceAllElements([...result[0].values()]); host.state = result[1]; commit("NEVER");
+    host.scene.replaceAllElements([...result[0].values()]); host.state = { ...host.state, ...result[1] }; commit("NEVER");
     return [...host.scene.getElementsIncludingDeleted()];
   };
   const undone = apply(history.undo(host.scene.getElementsMapIncludingDeleted(), host.state));

@@ -120,7 +120,7 @@ test("new launcher refuses a stale source daemon before mutation or native launc
     for (const path of ["upstream", "assets", "node_modules"]) await symlink(join(projectRoot, path), join(fixture, path));
     const source = join(fixture, "engine/document.ts"); await writeFile(source, `${await readFile(source, "utf8")}\n// Controlled older source identity.\n`);
     const old = z.object({ EngineClient: z.custom<typeof EngineClient>(value => typeof value === "function") }).parse(await import(pathToFileURL(join(fixture, "agent/client.ts")).href));
-    daemon = Bun.spawn([process.execPath, join(fixture, "engine/server.ts"), "--socket", socket, "--file", file, "--no-autosave"], { cwd: fixture, env: environment(directory), stdin: "ignore", stdout: "ignore", stderr: "pipe" });
+    daemon = Bun.spawn([process.execPath, "--tsconfig-override", join(fixture, "tsconfig.json"), join(fixture, "engine/server.ts"), "--socket", socket, "--file", file, "--no-autosave"], { cwd: fixture, env: environment(directory), stdin: "ignore", stdout: "ignore", stderr: "pipe" });
     for (let attempt = 0; attempt < 200; attempt++) {
       owner = await old.EngineClient.connect({ socket, file, start: false }).catch(() => undefined);
       if (owner) break;

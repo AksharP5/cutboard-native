@@ -121,7 +121,8 @@ test("later hover and stationary-pointer refresh observe scene membership, clipp
 const source = String.raw`
 import { parseHTML } from 'linkedom';
 import App from '@excalidraw/excalidraw/components/App';
-import { DEFAULT_UI_OPTIONS, DEFAULT_IMAGE_OPTIONS, getFontString } from '@excalidraw/common';
+import { getFontString } from '@excalidraw/common';
+import { DEFAULT_UI_OPTIONS, DEFAULT_IMAGE_OPTIONS } from '@excalidraw/excalidraw/appState';
 import { createNativeCanvas, renderEnvironment, getDefaultAppState, getMinTextElementWidth } from './engine/upstream';
 const inputs = JSON.parse(await Bun.stdin.text());
 const { document, window } = parseHTML('<html><body></body></html>');
@@ -195,7 +196,7 @@ test("hover, text press, signed drag and endpoint binding match actual App sourc
     { elements: elements([{ id: "text", type: "text", x: 100, y: 100, width: 120, height: 25, text: "Existing", angle: Math.PI / 2 }]), down: { x: 160, y: 112 }, moves: [], up: { x: 160, y: 112 } },
     { elements: elements([{ id: "inner", type: "diamond", x: 100, y: 100, width: 100, height: 100 }, { id: "outer", type: "rectangle", x: 0, y: 0, width: 300, height: 300 }]), down: { x: 150, y: 150 }, moves: [], up: { x: 150, y: 150 }, hoverOnly: true },
   ].map(input => ({ state: state(), ...input }));
-  const child = Bun.spawn([process.execPath, "--no-install", "-e", source], { cwd: fileURLToPath(new URL("../", import.meta.url)), stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+  const child = Bun.spawn([process.execPath, "--no-install", "-e", source], { cwd: fileURLToPath(new URL("../", import.meta.url)), env: process.env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
   child.stdin.write(JSON.stringify(cases)); child.stdin.end();
   const [status, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
   expect({ status, stderr }).toEqual({ status: 0, stderr: "" });

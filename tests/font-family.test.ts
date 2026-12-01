@@ -57,7 +57,7 @@ test("invalid font commands preserve scene, defaults, revision and redo without 
     await Bun.sleep(50);
     console.log(JSON.stringify({accepted,rejected,asynchronous,redo,finalFont:store.document.elements.find(element=>element.id==="text").fontFamily}));
     process.exit(0);
-  `], { cwd: fileURLToPath(new URL("../", import.meta.url)), stdout: "pipe", stderr: "pipe" });
+  `], { cwd: fileURLToPath(new URL("../", import.meta.url)), env: process.env, stdout: "pipe", stderr: "pipe" });
   const [status, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
   expect({ status, stderr }).toEqual({ status: 0, stderr: "" });
   const result = JSON.parse(stdout) as { accepted: number[]; rejected: { method: string; rejected: boolean; unchanged?: boolean }[]; asynchronous: string[]; redo: { changed: boolean }; finalFont: number };

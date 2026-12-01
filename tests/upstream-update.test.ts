@@ -12,7 +12,7 @@ import { assertGeneratedAssetsClean, nativeReviewRequired, restoreGeneratedAsset
 
 test("upstream review includes native history, clipboard, selection and shared engine dependencies", () => {
   const source = [
-    "packages/excalidraw/history.ts", "packages/excalidraw/clipboard.ts", "packages/excalidraw/snapping.ts",
+    "packages/history/src/history.ts", "packages/excalidraw/clipboard.ts", "packages/excalidraw/snapping.ts",
     "packages/excalidraw/lasso/utils.ts", "packages/excalidraw/components/App.clipboard.ts",
     "packages/excalidraw/locales/en.json", "packages/element/src/embeddable.ts",
     "packages/excalidraw/css/styles.scss", "packages/excalidraw/components/Spinner.scss",
@@ -116,7 +116,7 @@ test("asset checks and regeneration preserve unchanged output bytes and timestam
   const outputs = toolAssetContents();
   const childScripts = ["cursor-hint-lifecycle.ts", "dimension-lifecycle.ts", "freehand-lifecycle.ts", "touch-lifecycle.ts", "browser-page.ts", "native-fonts.ts"];
   const run = async (...args: string[]) => {
-    const child = Bun.spawn([process.execPath, join(directory, "scripts/generate-assets.ts"), ...args], { cwd: directory, stdout: "pipe", stderr: "pipe" });
+    const child = Bun.spawn([process.execPath, "--tsconfig-override", join(directory, "tsconfig.json"), join(directory, "scripts/generate-assets.ts"), ...args], { cwd: directory, stdout: "pipe", stderr: "pipe" });
     const [status, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
     return { status, stdout, stderr };
   };

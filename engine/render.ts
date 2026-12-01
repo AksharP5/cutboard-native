@@ -175,8 +175,8 @@ export async function renderLayers(
         const context = bootstrapCanvas({ canvas: target, scale: 1, normalizedWidth: width, normalizedHeight: height,
           theme, isExporting: true, viewBackgroundColor: "transparent" });
         const draw = () => renderElement(pass, renderableMap, orderedSceneMap, rough.canvas(target), context, renderConfig, {
-          ...state, width, height, offsetLeft: 0, offsetTop: 0, scrollX: -x, scrollY: -y,
-          zoom: { value: toBrandedType<AppState["zoom"]["value"]>(1) }, viewBackgroundColor: "transparent", shouldCacheIgnoreZoom: false,
+          ...state, scrollX: -x, scrollY: -y,
+          zoom: { value: toBrandedType<AppState["zoom"]["value"]>(1) }, shouldCacheIgnoreZoom: false,
         }, renderState);
         let fixedHole: RenderLayer["fixedHole"] | null = null;
         if (splitArrow && pass === element) {

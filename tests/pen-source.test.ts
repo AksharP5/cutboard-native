@@ -11,8 +11,8 @@ import { generateFreehandLifecycle } from "../scripts/freehand-lifecycle";
 const sourceOracle = String.raw`
 import { parseHTML } from 'linkedom';
 import App from '@excalidraw/excalidraw/components/App';
-import { DEFAULT_UI_OPTIONS, DEFAULT_IMAGE_OPTIONS } from '@excalidraw/common';
-import { History } from '@excalidraw/excalidraw/history';
+import { DEFAULT_UI_OPTIONS, DEFAULT_IMAGE_OPTIONS } from '@excalidraw/excalidraw/appState';
+import { History } from '@excalidraw/history';
 import { createNativeCanvas, renderEnvironment, getDefaultAppState } from './engine/upstream';
 const inputs = JSON.parse(await Bun.stdin.text());
 const { document, window } = parseHTML('<html><body><canvas></canvas></body></html>');
@@ -115,7 +115,7 @@ async function oracle(fixtures: Fixture[], stores: DocumentStore[]) {
         : { ...event, viewportUpdate, x: (event.x + view.scrollX) * view.zoom, y: (event.y + view.scrollY) * view.zoom };
     }) };
   });
-  const child = Bun.spawn([process.execPath, "--no-install", "-e", sourceOracle], { cwd: fileURLToPath(new URL("../", import.meta.url)), stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+  const child = Bun.spawn([process.execPath, "--no-install", "-e", sourceOracle], { cwd: fileURLToPath(new URL("../", import.meta.url)), env: process.env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
   child.stdin.write(JSON.stringify(inputs)); child.stdin.end();
   const [status, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
   expect({ status, stderr }).toEqual({ status: 0, stderr: "" });

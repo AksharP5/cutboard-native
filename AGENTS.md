@@ -4,7 +4,7 @@ This is a native GPUI client of the pinned upstream Excalidraw engine. Do not re
 
 Read `docs/parity.md` before claiming compatibility. Missing or unverified behavior stays explicitly open. Passing a small test suite does not establish complete parity.
 
-Commands: `bun install`, `bun test`, `bun run typecheck`, `cargo check`, `cargo test`, `cargo build --release`.
+Commands: `bun install`, `bun run test`, `bun run typecheck`, `cargo check`, `cargo test`, `cargo build --release`.
 
 The upstream submodule is unmodified. Updates go through `scripts/upstream.ts` and compatibility checks. Preserve unknown document properties. Validate inputs at the command boundary. Mutations must be atomic, undoable, and observable by all attached clients.
 

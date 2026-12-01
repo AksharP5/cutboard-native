@@ -10,7 +10,7 @@ const editorInterface = { formFactor: "desktop", desktopUIMode: "full", userAgen
 const source = String.raw`
 import { parseHTML } from 'linkedom';
 import App from '@excalidraw/excalidraw/components/App';
-import { DEFAULT_UI_OPTIONS, DEFAULT_IMAGE_OPTIONS } from '@excalidraw/common';
+import { DEFAULT_UI_OPTIONS, DEFAULT_IMAGE_OPTIONS } from '@excalidraw/excalidraw/appState';
 import { createNativeCanvas, renderEnvironment, getDefaultAppState } from './engine/upstream';
 const inputs=JSON.parse(await Bun.stdin.text());
 const {document,window}=parseHTML('<html><body></body></html>');
@@ -54,7 +54,7 @@ test("read-only text hover matches actual App queries and refresh without repair
   }
   for (const pointerType of ["mouse", "pen", "touch"]) for (const zoom of [0.5, 1, 2]) inputs.push({ elements, state: { ...state, zoom: { value: zoom as AppState["zoom"]["value"] }, scrollX: 10, scrollY: 20 },
     hover: { pointer: { clientX: 70 * zoom, clientY: 80 * zoom, pointerType }, modifiers: { ctrlKey: false, metaKey: false } } });
-  const child = Bun.spawn([process.execPath, "--no-install", "-e", source], { cwd: fileURLToPath(new URL("../", import.meta.url)), stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+  const child = Bun.spawn([process.execPath, "--no-install", "-e", source], { cwd: fileURLToPath(new URL("../", import.meta.url)), env: process.env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
   child.stdin.write(JSON.stringify(inputs)); child.stdin.end();
   const [status, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
   expect({ status, stderr }).toEqual({ status: 0, stderr: "" });

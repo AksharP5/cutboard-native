@@ -9,7 +9,7 @@ import { nativeReviewRequired } from "../scripts/upstream";
 const oracle = String.raw`
 import { parseHTML } from "linkedom";
 import App from "@excalidraw/excalidraw/components/App";
-import { DEFAULT_UI_OPTIONS, DEFAULT_IMAGE_OPTIONS } from "@excalidraw/common";
+import { DEFAULT_UI_OPTIONS, DEFAULT_IMAGE_OPTIONS } from "@excalidraw/excalidraw/appState";
 import { createNativeCanvas, getDefaultAppState, renderEnvironment } from "./engine/upstream";
 const cases = JSON.parse(await Bun.stdin.text());
 const { document, window } = parseHTML("<html><body></body></html>");
@@ -59,7 +59,7 @@ test("frame targets match actual App for locks, occlusion, nesting, exclusions a
     { name: "elements below frame do not occlude", elements: [cover(), lower], point, expected: "lower" },
   ];
   const before = structuredClone(cases);
-  const child = Bun.spawn([process.execPath, "-e", oracle], { cwd: fileURLToPath(new URL("../", import.meta.url)), stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+  const child = Bun.spawn([process.execPath, "-e", oracle], { cwd: fileURLToPath(new URL("../", import.meta.url)), env: process.env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
   child.stdin.write(JSON.stringify(cases)); child.stdin.end();
   const [status, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
   expect({ status, stderr }).toEqual({ status: 0, stderr: "" });

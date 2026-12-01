@@ -24,6 +24,8 @@ test.skipIf(process.env.CUTBOARD_VERIFY_BUILT_RELEASE !== "1")("built release sh
   try {
     const release = await stageRelease({ sourceRoot: resolve(import.meta.dir, ".."), releasesRoot: join(workspace.directory, "releases") });
     const bun = join(release.root, "bin/bun"), file = join(workspace.directory, "drawing.excalidraw"), socket = join(workspace.directory, "engine.sock");
+    const sourceOptions = ["--tsconfig-override", join(release.root, "tsconfig.json")];
+    const cliArgs = [...sourceOptions, join(release.root, "agent/cli.ts"), "--socket", socket, "--file", file];
     const environment = { ...process.env, XDG_DATA_HOME: join(workspace.directory, "data"), XDG_STATE_HOME: join(workspace.directory, "state"), XDG_CACHE_HOME: join(workspace.directory, "cache"), XDG_RUNTIME_DIR: join(workspace.directory, "run"), CUTBOARD_NO_NOTIFICATIONS: "1", BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0" };
     await mkdir(environment.XDG_RUNTIME_DIR, { mode: 0o700 });
     const expectedRuntime = { engineIdentity: release.manifest.engineIdentity, executionOrigin: { kind: "release", root: release.root, releaseId: release.releaseId } } satisfies z.infer<typeof runtimeSchema>;
@@ -56,16 +58,16 @@ test.skipIf(process.env.CUTBOARD_VERIFY_BUILT_RELEASE !== "1")("built release sh
         await Promise.allSettled(readers.map(reader => reader.cancel()));
       }
     }
-    const cli = (method: string, params?: Record<string, unknown>) => run([bun, join(release.root, "agent/cli.ts"), "--socket", socket, "--file", file, "--json", "--no-start", "call", method, JSON.stringify(params ?? {})]);
+    const cli = (method: string, params?: Record<string, unknown>) => run([bun, ...cliArgs, "--json", "--no-start", "call", method, JSON.stringify(params ?? {})]);
     expect(runtimeSchema.parse(await run([join(release.root, "target/release/cutboard-native"), "--runtime-info"]))).toEqual(expectedRuntime);
     launchAttempted = true;
-    const service = serviceSchema.extend({ socketPath: z.string() }).parse(await run([bun, join(release.root, "agent/cli.ts"), "--socket", socket, "--file", file, "--json", "serve"], 35_000));
+    const service = serviceSchema.extend({ socketPath: z.string() }).parse(await run([bun, ...cliArgs, "--json", "serve"], 35_000));
     daemonPid = service.enginePid;
     expect(service).toMatchObject({ ...expectedRuntime, socketPath: socket, filePath: file });
     const { socketPath: _socketPath, ...initialPing } = service;
     expect(serviceSchema.parse(await cli("ping"))).toEqual(initialPing);
     mcp = new Client({ name: "cutboard-built-release", version: "1.0.0" });
-    await mcp.connect(new StdioClientTransport({ command: bun, args: [join(release.root, "agent/cli.ts"), "--socket", socket, "--file", file, "--no-start", "mcp"], cwd: workspace.directory,
+    await mcp.connect(new StdioClientTransport({ command: bun, args: [...cliArgs, "--no-start", "mcp"], cwd: workspace.directory,
       env: Object.fromEntries(Object.entries(environment).filter((entry): entry is [string, string] => typeof entry[1] === "string")), stderr: "pipe" }));
     expect((await mcp.listTools()).tools.map(tool => tool.name)).toEqual(expect.arrayContaining(["canvas_input", "asset_search", "asset_import", "asset_place"]));
     expect(serviceSchema.parse((await mcp.callTool({ name: "ping", arguments: {} })).structuredContent)).toEqual(initialPing);
@@ -105,7 +107,7 @@ test.skipIf(process.env.CUTBOARD_VERIFY_BUILT_RELEASE !== "1")("built release sh
     expect(final).toMatchObject({ enginePid: daemonPid, filePath: file, dirty: false, canUndo: true, canRedo: false });
     expect(final.revision).toBeGreaterThan(service.revision);
     expect(final.document.elements.filter(element => !element.isDeleted)).toEqual(saved.elements);
-    expect((await readFile(`/proc/${daemonPid}/cmdline`, "utf8")).split("\0").filter(Boolean)).toEqual([bun, join(release.root, "engine/server.ts"), "--socket", socket, "--file", file]);
+    expect((await readFile(`/proc/${daemonPid}/cmdline`, "utf8")).split("\0").filter(Boolean)).toEqual([bun, ...sourceOptions, join(release.root, "engine/server.ts"), "--socket", socket, "--file", file]);
     expect(await realpath(`/proc/${daemonPid}/exe`)).toBe(bun);
     expect(await realpath(`/proc/${daemonPid}/cwd`)).toBe(release.root);
     await mcp.close(); mcp = undefined;

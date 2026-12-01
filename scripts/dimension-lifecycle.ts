@@ -9,10 +9,10 @@ export function generateDimensionLifecycle(singleSource: string, multipleSource:
   const singleHash = createHash("sha256").update(singleSource).digest("hex");
   const multipleHash = createHash("sha256").update(multipleSource).digest("hex");
   const inputHash = createHash("sha256").update(inputSource).digest("hex");
-  // Reviewed against pristine upstream 701b901a0f1ba3d0b390d9cdf63d112e25abac4b.
+  // Reviewed against pristine upstream 30a4c631a5e4ffc1c1f9dab6a54b6dca495bc676.
   if (singleHash !== "840f4b4babb70f698a70876fef2f401a7513d25c1a21c1e820114d27bdd4c88e"
-    || multipleHash !== "8de99e922a42e37f03ccff0842cf2b839905406255e8e3d16e2a92bb109a55f8"
-    || inputHash !== "e216b8411814d6f6d7376ec14c3c65406bca6ba388208e7bebd8480fcffff88a") {
+    || multipleHash !== "2859c8f4d2dc38f0b6479c03e3f597cd28adfbee19468f2edeb4a78042ee6a46"
+    || inputHash !== "e87af7a0fd7d9713b343ec6b96f1be7cdf56dc4d1db693d90ae9fd2ff4241481") {
     throw new Error("Pinned numeric dimension source changed. Review the extraction and independent Stats oracle before updating this pin.");
   }
   const extract = (source: string, name: string, interfaceName: string, symbols: readonly string[]) => {

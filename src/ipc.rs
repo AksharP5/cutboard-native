@@ -1050,6 +1050,8 @@ fn ensure_service_with_environment(
     let root = runtime.root();
     let mut command = std::process::Command::new(runtime.bun());
     command
+        .arg("--tsconfig-override")
+        .arg(root.join("tsconfig.json"))
         .arg(root.join("agent/cli.ts"))
         .arg("serve")
         .arg("--json")

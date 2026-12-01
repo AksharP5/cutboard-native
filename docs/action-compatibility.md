@@ -1,6 +1,6 @@
 # Upstream action compatibility
 
-This audit targets upstream commit `ea74995af2260a06eae269a4fc814d7b574dbd71`. Its `ActionName` union declares 102 actions. `actions/index` registers 96 of them. Cutboard also exposes the upstream conversion helper as `changeElementType`.
+This audit targets upstream commit `30a4c631a5e4ffc1c1f9dab6a54b6dca495bc676`. Its `ActionName` union declares 102 actions. Cutboard explicitly loads view mode, element links, and the shape switch alongside `actions/index`. It also exposes the source conversion helper as `changeElementType`.
 
 The requested application is local only. Hosted multiplayer and collaborator following are outside its scope and must remain explicitly unavailable.
 
