@@ -52,7 +52,7 @@ pub fn register_fonts(text_system: &gpui::TextSystem) -> anyhow::Result<()> {
             std::fs::read(&path)
                 .with_context(|| {
                     format!(
-                        "Cannot read native font {}. Run bun scripts/native-fonts.ts.",
+                        "Cannot read native font {}. Run bun run assets:generate.",
                         path.display()
                     )
                 })

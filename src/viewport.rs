@@ -199,10 +199,7 @@ mod tests {
 
     #[test]
     fn canvas_scroll_matches_the_source_at_fractional_scales_and_negative_half_pixels() {
-        use std::{
-            io::Write,
-            process::{Command, Stdio},
-        };
+        use std::{io::Write, process::Stdio};
         let mut cases = Vec::new();
         for zoom in [0.25, 1., 4.] {
             for scale in [1., 1.25, 2.] {
@@ -211,8 +208,7 @@ mod tests {
                 }
             }
         }
-        let mut child = Command::new("bun")
-            .current_dir(env!("CARGO_MANIFEST_DIR"))
+        let mut child = crate::native_tests::source_bun()
             .args([
                 "-e",
                 r#"

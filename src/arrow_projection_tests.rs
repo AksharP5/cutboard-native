@@ -232,9 +232,8 @@ fn compare_projection(
 #[test]
 #[ignore = "requires a working GPU or software GPU backend"]
 fn native_arrow_label_gpu_keeps_independent_source_origins_and_raw_holes() {
-    let output = std::process::Command::new("bun")
+    let output = crate::native_tests::source_bun()
         .arg("tests/fixtures/arrow-projection.ts")
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
         .output()
         .unwrap();
     assert!(

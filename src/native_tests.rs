@@ -8,6 +8,16 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+pub(crate) fn source_bun() -> Command {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut command = Command::new("bun");
+    command
+        .current_dir(root)
+        .arg("--tsconfig-override")
+        .arg(root.join("tsconfig.json"));
+    command
+}
+
 pub(super) struct Service {
     child: Child,
     pub(super) directory: PathBuf,
@@ -37,12 +47,10 @@ impl Service {
             .create(&directory)
             .unwrap();
         let socket = directory.join("engine.sock");
-        let child = Command::new("bun")
+        let child = source_bun()
             .env("XDG_DATA_HOME", directory.join("data"))
             .env("XDG_STATE_HOME", directory.join("state"))
-            .arg("--tsconfig-override")
-            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tsconfig.json"))
-            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("engine/server.ts"))
+            .arg("engine/server.ts")
             .arg("--socket")
             .arg(&socket)
             .arg("--file")
@@ -2752,10 +2760,8 @@ fn mcp_eof_commits_its_draft_and_native_text_editing_can_continue() {
     let created = service.call("add_text", json!({"text":"Before","x":400,"y":300}));
     let id = created["ids"][0].as_str().unwrap();
     let mut mcp = McpProcess(
-        Command::new("bun")
-            .arg("--tsconfig-override")
-            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tsconfig.json"))
-            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("agent/cli.ts"))
+        source_bun()
+            .arg("agent/cli.ts")
             .args([
                 "--socket",
                 service.socket.to_str().unwrap(),

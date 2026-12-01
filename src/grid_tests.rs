@@ -1,13 +1,12 @@
 use super::native_tests::{QuitOnDrop, Service, draw, wait_for};
 use super::*;
 use gpui::{AppContext, TestAppContext, TestDispatcher};
-use std::{process::Command, time::Instant};
+use std::time::Instant;
 
 fn source_grid(parameters: &Value) -> image::RgbaImage {
-    let output = Command::new("bun")
+    let output = crate::native_tests::source_bun()
         .arg("tests/fixtures/grid-projection.ts")
         .arg(parameters.to_string())
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
         .output()
         .unwrap();
     assert!(

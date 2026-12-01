@@ -2,7 +2,6 @@ use super::native_tests::{QuitOnDrop, Service, draw, wait_for};
 use super::*;
 use gpui::{AppContext, Entity, Modifiers, TestAppContext, TestDispatcher, VisualTestContext};
 use serde::Deserialize;
-use std::process::Command;
 
 const SOURCE_GEOMETRY: &str = r#"
 import { Scene, LinearElementEditor, getBoundTextElement, isArrowElement } from './engine/upstream';
@@ -51,11 +50,10 @@ fn source_geometry(
 ) -> Geometry {
     let input = json!({"elements":scene["elements"],"id":id,"fraction":fraction,
         "drag":drag.map(|(grab,pointer)| json!({"grab":grab,"pointer":pointer}))});
-    let output = Command::new("bun")
+    let output = crate::native_tests::source_bun()
         .arg("--eval")
         .arg(SOURCE_GEOMETRY)
         .arg(input.to_string())
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
         .output()
         .unwrap();
     assert!(
@@ -256,10 +254,9 @@ fn source_gap_pixels(
                 "theme":theme
             })
         });
-        let output = Command::new("bun")
+        let output = crate::native_tests::source_bun()
             .arg("tests/fixtures/arrow-label-canvas.ts")
             .arg(input.to_string())
-            .current_dir(env!("CARGO_MANIFEST_DIR"))
             .output()
             .unwrap();
         assert!(
