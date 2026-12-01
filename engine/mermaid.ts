@@ -1,6 +1,5 @@
-import { copyFile, mkdir, mkdtemp, rm } from "node:fs/promises";
-import { homedir, tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { copyFile, rm } from "node:fs/promises";
+import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseHTML } from "linkedom";
 import { MERMAID_TO_EXCALIDRAW_CONFIG } from "@excalidraw/excalidraw/mermaid";
@@ -8,7 +7,7 @@ import { z } from "zod";
 import { parseDocument } from "./files";
 import { EngineError, elementFieldsSchema } from "./protocol";
 import { convertToExcalidrawElements, nativeFontFiles, renderEnvironment, type ExcalidrawElementSkeleton } from "./upstream";
-import { chromiumExecutable } from "./chromium";
+import { chromiumExecutable, chromiumScratchDirectory } from "./chromium";
 
 const MAX_SOURCE = 50_000;
 const OUTPUT_LIMIT = 16 * 1024 * 1024;
@@ -48,10 +47,7 @@ export async function parseMermaidElements(definition: string, options: { fontSi
   const fontSize = z.number().finite().min(4).max(200).parse(options.fontSize ?? 20);
   const chromium = chromiumExecutable();
   if (!chromium) throw new EngineError("MERMAID_HOST_UNAVAILABLE", "Mermaid import requires an installed Chromium executable");
-  // Snap packages cannot read /tmp or hidden directories, but can read their own private ~/snap/<name>/common.
-  const base = chromium.startsWith("/snap/bin/") ? join(homedir(), "snap", basename(chromium), "common") : tmpdir();
-  await mkdir(base, { recursive: true });
-  const directory = await mkdtemp(join(base, "cutboard-mermaid-"));
+  const directory = await chromiumScratchDirectory(chromium, "cutboard-mermaid-");
   try {
     bundle ??= parserBundle().catch(error => { bundle = undefined; throw error; });
     await Bun.write(join(directory, "parser.mjs"), await bundle);

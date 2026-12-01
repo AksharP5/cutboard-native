@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadImage } from "@napi-rs/canvas";
-import { DEFAULT_IMAGE_OPTIONS } from "@excalidraw/common";
+import { DEFAULT_IMAGE_OPTIONS } from "@excalidraw/excalidraw/appState";
 import { prepareImageFile, prepareImagePath } from "../engine/image-normalization";
 import { createNativeCanvas, type BinaryFiles } from "../engine/upstream";
 
@@ -15,7 +15,7 @@ const oracle = String.raw`
 import { parseHTML, DOMParser } from "linkedom";
 import { Image as NativeImage, loadImage } from "@napi-rs/canvas";
 import App from "@excalidraw/excalidraw/components/App";
-import { DEFAULT_UI_OPTIONS, DEFAULT_IMAGE_OPTIONS } from "@excalidraw/common";
+import { DEFAULT_UI_OPTIONS, DEFAULT_IMAGE_OPTIONS } from "@excalidraw/excalidraw/appState";
 import { normalizeFile } from "@excalidraw/excalidraw/data/blob";
 import { createNativeCanvas, renderEnvironment, newImageElement } from "./engine/upstream";
 const cases = JSON.parse(await Bun.stdin.text());
@@ -105,7 +105,7 @@ function fixture(bytes: Buffer | string, name: string, type: string): Fixture {
   return { bytes: Buffer.from(bytes).toString("base64"), name, type };
 }
 async function sourceResults(cases: Fixture[]) {
-  const child = Bun.spawn([process.execPath, "-e", oracle], { cwd: fileURLToPath(new URL("../", import.meta.url)), stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+  const child = Bun.spawn([process.execPath, "-e", oracle], { cwd: fileURLToPath(new URL("../", import.meta.url)), env: process.env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
   child.stdin.write(JSON.stringify(cases)); child.stdin.end();
   const [status, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
   expect({ status, stderr }).toEqual({ status: 0, stderr: "" });
@@ -213,7 +213,7 @@ await store.execute('redo'); const redone = (await store.snapshot()).layers.leng
 console.log(JSON.stringify({ loads, getter: nativeImage.src === dataURL, size: [nativeImage.naturalWidth, nativeImage.naturalHeight], layers: snapshot.layers.length, pngLayer: snapshot.layers[0].svg.includes('data:image/png;base64,'), originalBytes: stored.dataURL === dataURL, svg: svg.data.includes('<image'), pixels, undone, redone }));
 process.exit(0);
 `;
-  const child = Bun.spawn([process.execPath, "-e", script], { cwd: fileURLToPath(new URL("../", import.meta.url)), stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+  const child = Bun.spawn([process.execPath, "-e", script], { cwd: fileURLToPath(new URL("../", import.meta.url)), env: process.env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
   child.stdin.write(formats.avif.bytes); child.stdin.end();
   const [status, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
   expect({ status, stderr }).toEqual({ status: 0, stderr: "" });

@@ -52,7 +52,7 @@ pub fn register_fonts(text_system: &gpui::TextSystem) -> anyhow::Result<()> {
             std::fs::read(&path)
                 .with_context(|| {
                     format!(
-                        "Cannot read native font {}. Run bun scripts/native-fonts.ts.",
+                        "Cannot read native font {}. Run bun run assets:generate.",
                         path.display()
                     )
                 })
@@ -82,6 +82,15 @@ pub fn native_font_family(id: u64) -> SharedString {
         .family
         .clone()
         .into()
+}
+
+pub fn drawing_font_family(value: &serde_json::Value) -> SharedString {
+    // Provider fonts use the bundled sans face in the engine's canvas too.
+    native_font_family(if value.is_string() {
+        9
+    } else {
+        value.as_u64().unwrap_or(5)
+    })
 }
 
 pub fn native_font_choices() -> impl Iterator<Item = (&'static str, u64)> {

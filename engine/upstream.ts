@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { createCanvas, GlobalFonts, Image, Path2D, SvgExportFlag } from "@napi-rs/canvas";
+import { FONT_FAMILY } from "@excalidraw/common";
 import { setCustomTextMetricsProvider } from "@excalidraw/element";
 import type { RenderEnvironment } from "@excalidraw/element/renderEnvironment";
 import type { FontString } from "@excalidraw/element/types";
@@ -9,6 +10,7 @@ import { z } from "zod";
 import { applyBrowserTextBehavior } from "./text";
 
 export * from "@excalidraw/element";
+export * from "@excalidraw/history";
 export type {
   ExcalidrawElement, ExcalidrawArrowElement, ExcalidrawImageElement, ExcalidrawTextElement,
   ExcalidrawLinearElement, ExcalidrawFreeDrawElement, ExcalidrawFrameElement,
@@ -38,10 +40,28 @@ export function nativeFont(font: string): string {
   if (!match) return font;
   return match[1] + match[2]!.split(",").map(value => {
     const family = value.trim().replace(/^["']|["']$/g, "");
-    const alias = fontAliases.get(family);
+    // An unresolved provider family uses the same bundled sans face as GPUI.
+    const alias = fontAliases.get(family.startsWith("xf-") ? "Liberation Sans" : family);
     return alias ? `"${alias}"` : value.trim();
   }).join(", ");
 }
+
+// Bundled font bytes are registered synchronously; there is no browser face
+// download or deferred scene repair in the native font host.
+const bundledFontIds = new Set<number>(Object.values(FONT_FAMILY));
+export const nativeFonts = {
+  instance: {
+    isFamilyLoaded: (family: number | string) => typeof family === "number" && bundledFontIds.has(family),
+    retryFailedFontFaces: () => {},
+  },
+  repairTextOnFontLoad: () => {},
+  onElementsDuplicated: () => {},
+};
+export const nativeFontFaceSet = Object.assign([] as readonly FontFace[], {
+  check: (font: string) => nativeFont(font).replace(/^.*?px\s+/, "").split(",")
+    .some(family => GlobalFonts.has(family.trim().replaceAll(/["']/g, ""))),
+  load: async () => [] as readonly FontFace[],
+});
 
 function prepareCanvas<T extends Canvas | SvgCanvas>(canvas: T): T {
   const context = canvas.getContext("2d");

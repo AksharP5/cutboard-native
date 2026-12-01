@@ -1,12 +1,13 @@
 import { expect, test } from "bun:test";
 import { fileURLToPath } from "node:url";
+import { pointFrom, pointRotateRads } from "@excalidraw/math";
 import { DocumentStore } from "../engine/document";
 import { convertToExcalidrawElements, getDefaultAppState, type AppState, type ExcalidrawElement, type ExcalidrawTextElement } from "../engine/upstream";
 
 const oracle = String.raw`
 import { parseHTML } from 'linkedom';
 import App from '@excalidraw/excalidraw/components/App';
-import { DEFAULT_UI_OPTIONS, DEFAULT_IMAGE_OPTIONS } from '@excalidraw/common';
+import { DEFAULT_UI_OPTIONS, DEFAULT_IMAGE_OPTIONS } from '@excalidraw/excalidraw/appState';
 import { createNativeCanvas, renderEnvironment, getDefaultAppState, getMinTextElementWidth } from './engine/upstream';
 const cases = JSON.parse(await Bun.stdin.text());
 const { document, window } = parseHTML('<html><body></body></html>');
@@ -64,7 +65,7 @@ test("text gestures match actual App controllers for centered clicks, threshold,
     {elements:[],state:{...state,gridModeEnabled:true,gridSize:24 as AppState["gridSize"]},down:{x:113,y:86},moves:[],up:{x:113,y:86},gridOrigin:[120,96]},
     {elements:container(),state,down:{...point,ctrl:true},moves:[{x:430,y:300,ctrl:true}],up:{x:430,y:300,ctrl:true},gridOrigin:[350,300]},
   ] satisfies {elements:ExcalidrawElement[];state:AppState;down:Point;moves:Point[];up:Point;gridOrigin:number[];locked?:boolean}[];
-  const child=Bun.spawn([process.execPath,"-e",oracle],{cwd:fileURLToPath(new URL("../",import.meta.url)),stdin:"pipe",stdout:"pipe",stderr:"pipe"});
+  const child=Bun.spawn([process.execPath,"-e",oracle],{cwd:fileURLToPath(new URL("../",import.meta.url)),env:process.env,stdin:"pipe",stdout:"pipe",stderr:"pipe"});
   child.stdin.write(JSON.stringify(cases));child.stdin.end();
   const [status,stdout,stderr]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
   expect({status,stderr}).toEqual({status:0,stderr:""});
@@ -172,12 +173,17 @@ test("the source reset handle unwraps rotated text while preserving alignment an
     await drawing.execute("select",{ids:[element.id]});
     const before=text(drawing)!;
     const ratio=textAlign==="left"?0:textAlign==="center"?0.5:1;
-    const anchor=before.x+before.width*ratio;
+    const anchor = (el: ExcalidrawTextElement) => pointRotateRads(
+      pointFrom(el.x + el.width * ratio, el.y),
+      pointFrom(el.x + el.width / 2, el.y + el.height / 2),
+      el.angle,
+    );
     const handle=getTextAutoResizeHandle(before,drawing.ui.zoom,"desktop");if(!handle)throw new Error("Missing source handle");
     expect(await drawing.execute("ui.pointer",{phase:"down",x:handle.center[0],y:handle.center[1]})).toMatchObject({textAutoResize:true,handled:true});
     const after=text(drawing)!;
     expect(after.autoResize).toBe(true);expect(after.text).toBe(after.originalText);expect(after.width).not.toBe(before.width);
-    expect(after.x+after.width*ratio).toBeCloseTo(anchor,6);
+    expect(anchor(after)[0]).toBeCloseTo(anchor(before)[0], 6);
+    expect(anchor(after)[1]).toBeCloseTo(anchor(before)[1], 6);
     expect(drawing.ui.selectedIds).toEqual([element.id]);
     await drawing.execute("ui.pointer",{phase:"up",x:handle.center[0],y:handle.center[1]});
     await drawing.execute("undo");expect(text(drawing)?.autoResize).toBe(false);expect(text(drawing)?.width).toBe(120);expect(drawing.dirty).toBe(false);
@@ -210,7 +216,7 @@ test("reset during text editing keeps its lease, rejects foreign clicks, and che
 
 test("new text reset captures pending creation and typing in the same upstream history entry", async () => {
   const { Store, Scene, CaptureUpdateAction, newElementWith, refreshTextDimensions, renderEnvironment } = await import("../engine/upstream");
-  const { History } = await import("@excalidraw/excalidraw/history");
+  const { History } = await import("@excalidraw/history");
   const { actionTextAutoResize } = await import("@excalidraw/excalidraw/actions/actionTextAutoResize");
   const drawing=store();
   await drawing.execute("set_tool",{tool:"text"});
@@ -224,7 +230,7 @@ test("new text reset captures pending creation and typing in the same upstream h
   const host=new Proxy({scene,renderEnvironment:environment,get state(){return sourceState;}},{get(target,key,receiver){
     if(!Reflect.has(target,key))throw new Error(`Unexpected source history host ${String(key)}`);
     return Reflect.get(target,key,receiver);
-  }}) as unknown as ConstructorParameters<typeof Store>[0];
+  }}) as unknown as Parameters<typeof actionTextAutoResize.perform>[3];
   const sourceStore=new Store(host), history=new History(sourceStore);
   sourceStore.onDurableIncrementEmitter.on(({delta})=>history.record(delta));
   const commit=()=>sourceStore.commit(scene.getElementsMapIncludingDeleted(),sourceState);

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { loadImage } from "@napi-rs/canvas";
-import { decodeSvgBase64Payload } from "@excalidraw/excalidraw/scene/export";
+import { decodeSvgBase64Payload } from "@excalidraw/excalidraw/data/encode";
 import { exportDocument, parseDocument } from "../engine/files";
 import { createNativeCanvas } from "../engine/upstream";
 

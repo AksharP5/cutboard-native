@@ -879,9 +879,8 @@ mod tests {
         ]
         .into_iter()
         .flat_map(|(fixture, expected)| {
-            let output = std::process::Command::new("bun")
+            let output = crate::native_tests::source_bun()
                 .arg(fixture)
-                .current_dir(env!("CARGO_MANIFEST_DIR"))
                 .output()
                 .unwrap();
             assert!(
@@ -1046,7 +1045,7 @@ mod tests {
 
     #[test]
     fn source_preview_tiles_allocate_for_content_instead_of_each_transparent_viewport_version() {
-        let output = std::process::Command::new("bun")
+        let output = crate::native_tests::source_bun()
             .args(["-e", r#"
                 const {getDefaultAppState,convertToExcalidrawElements}=await import('./engine/upstream');
                 const {renderDrawShapePreview}=await import('./engine/render');
@@ -1056,7 +1055,6 @@ mod tests {
                 process.stdout.write(renderDrawShapePreview([],state,1.5).svg);
                 process.exit(0);
             "#])
-            .current_dir(env!("CARGO_MANIFEST_DIR"))
             .output()
             .unwrap();
         assert!(

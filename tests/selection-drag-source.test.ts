@@ -7,9 +7,9 @@ import { createNativeCanvas, getDefaultAppState, type ExcalidrawElement } from "
 const source = String.raw`
 import { parseHTML } from 'linkedom';
 import App from '@excalidraw/excalidraw/components/App';
-import { DEFAULT_UI_OPTIONS, DEFAULT_IMAGE_OPTIONS } from '@excalidraw/common';
+import { DEFAULT_UI_OPTIONS, DEFAULT_IMAGE_OPTIONS } from '@excalidraw/excalidraw/appState';
 import { SnapCache } from '@excalidraw/excalidraw/snapping';
-import { History } from '@excalidraw/excalidraw/history';
+import { History } from '@excalidraw/history';
 import { Store, createNativeCanvas, renderEnvironment, getDefaultAppState, LinearElementEditor, isLinearElement } from './engine/upstream';
 const inputs = JSON.parse(await Bun.stdin.text());
 const { document, window } = parseHTML('<html><body></body></html>');
@@ -108,7 +108,7 @@ test("selection drag uses actual App axis locking, grid placement, simultaneous 
       return { ...fixture, down: fixture.down ?? { x: 53, y: 57 }, hitId: fixture.hitId ?? "a", elements: store.document.elements,
         state: { ...getDefaultAppState(), ...store.document.appState, width: 1280, height: 800, offsetLeft: 0, offsetTop: 0, selectedElementIds: Object.fromEntries(fixture.selected.map(id => [id, true])) } };
     });
-    const child = Bun.spawn([process.execPath, "--no-install", "-e", source], { cwd: fileURLToPath(new URL("../", import.meta.url)), stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+    const child = Bun.spawn([process.execPath, "--no-install", "-e", source], { cwd: fileURLToPath(new URL("../", import.meta.url)), env: process.env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
     child.stdin.write(JSON.stringify(inputs)); child.stdin.end();
     const [status, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
     expect({ status, stderr }).toEqual({ status: 0, stderr: "" });

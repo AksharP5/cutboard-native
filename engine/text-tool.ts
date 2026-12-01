@@ -7,7 +7,7 @@ import { SnapCache, getReferenceSnapPoints, getVisibleGaps, isSnappingEnabled, s
 import type { NullableGridSize, PointerDownState } from "@excalidraw/excalidraw/types";
 import { SceneHitTest } from "./hit";
 import { EngineError } from "./protocol";
-import { Scene, dragNewElement, getFrameChildrenInsertionIndex, getMinTextElementWidth, isTextElement, renderEnvironment, type AppState, type ExcalidrawElement } from "./upstream";
+import { Scene, dragNewElement, getFrameChildrenInsertionIndex, getMinTextElementWidth, isTextElement, nativeFonts, renderEnvironment, type AppState, type ExcalidrawElement } from "./upstream";
 
 type Pointer = { pointerType?: "mouse" | "pen" | "touch"; x: number; y: number; ctrl?: boolean; alt?: boolean; shift?: boolean };
 type EditRequest = { elementId: string; options: Parameters<AppText["handleTextWysiwyg"]>[1] };
@@ -58,7 +58,7 @@ export class NativeTextTool {
     this.pointer = strictHost({ origin: { x: point.x, y: point.y }, originInGrid: { x, y }, lastCoords: { x: point.x, y: point.y } }) as unknown as PointerDownState;
     const controller = this;
     const values: Record<string, unknown> = {
-      get state() { return controller.state; }, scene: this.scene, props: {}, editorInterface,
+      get state() { return controller.state; }, scene: this.scene, props: {}, editorInterface, fonts: nativeFonts,
       renderEnvironment: renderEnvironment(),
       setState: (update: Partial<AppState> | ((state: AppState) => Partial<AppState> | null), callback?: () => void) => {
         const patch = typeof update === "function" ? update(this.state) : update;
@@ -159,7 +159,7 @@ export class NativeTextTool {
 /** Resolve the source handle before a canvas click deselects or submits its text. */
 export function textAutoResizeRequest(scene: Scene, state: AppState, point: { x: number; y: number }, editorInterface: EditorInterface) {
   let target: Parameters<AppText["handleTextWysiwyg"]>[0] | null = null;
-  const host = strictHost({ state, editorInterface, cursor: { reset: () => {} },
+  const host = strictHost({ state, scene, editorInterface, cursor: { reset: () => {} },
     actionManager: { executeAction: (action: typeof actionTextAutoResize, _source: string, element: Parameters<AppText["handleTextWysiwyg"]>[0]) => {
       if (action !== actionTextAutoResize) throw new EngineError("UPSTREAM_HOST_CHANGED", "The source text handle requested an unsupported action.");
       target = element;

@@ -8,6 +8,16 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+pub(crate) fn source_bun() -> Command {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut command = Command::new("bun");
+    command
+        .current_dir(root)
+        .arg("--tsconfig-override")
+        .arg(root.join("tsconfig.json"));
+    command
+}
+
 pub(super) struct Service {
     child: Child,
     pub(super) directory: PathBuf,
@@ -37,10 +47,10 @@ impl Service {
             .create(&directory)
             .unwrap();
         let socket = directory.join("engine.sock");
-        let child = Command::new("bun")
+        let child = source_bun()
             .env("XDG_DATA_HOME", directory.join("data"))
             .env("XDG_STATE_HOME", directory.join("state"))
-            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("engine/server.ts"))
+            .arg("engine/server.ts")
             .arg("--socket")
             .arg(&socket)
             .arg("--file")
@@ -414,6 +424,15 @@ fn native_text_tool_uses_the_latest_idle_canvas_pointer() {
 
 #[test]
 fn native_text_drag_sets_width_and_reset_keeps_the_editor_and_caret() {
+    native_text_wrap_reset(false);
+}
+
+#[test]
+fn native_text_edit_alt_w_toggles_wrap_and_keeps_the_caret() {
+    native_text_wrap_reset(true);
+}
+
+fn native_text_wrap_reset(use_shortcut: bool) {
     let service = Service::start();
     let platform = gpui_platform::current_platform(true);
     let mut app = TestAppContext::build_with_text_system(
@@ -482,7 +501,11 @@ fn native_text_drag_sets_width_and_reset_keeps_the_editor_and_caret() {
                     * e.zoom) as f32),
             )
     });
-    cx.simulate_click(reset, Modifiers::none());
+    if use_shortcut {
+        cx.simulate_keystrokes("alt-w");
+    } else {
+        cx.simulate_click(reset, Modifiers::none());
+    }
     wait_for(
         cx,
         &editor,
@@ -1840,7 +1863,7 @@ fn native_text_formatting_keeps_the_editor_and_container_ink() {
 }
 
 #[test]
-fn native_clipboard_separates_lines_and_plain_paste_keeps_one_element() {
+fn native_clipboard_keeps_multiline_text_in_one_element() {
     let service = Service::start();
     let platform = gpui_platform::current_platform(true);
     let mut app = TestAppContext::build_with_text_system(
@@ -1870,7 +1893,7 @@ fn native_clipboard_separates_lines_and_plain_paste_keeps_one_element() {
             .elements()
             .filter(|element| element["type"] == "text")
             .count()
-            == 3
+            == 1
     });
     let scene = service.call("get_scene", json!({}));
     let texts = scene["elements"].as_array().unwrap();
@@ -1879,7 +1902,7 @@ fn native_clipboard_separates_lines_and_plain_paste_keeps_one_element() {
             .iter()
             .map(|element| element["originalText"].as_str().unwrap())
             .collect::<Vec<_>>(),
-        ["First", "Second", "Third"]
+        [text]
     );
     assert!(
         (texts[0]["x"].as_f64().unwrap() + texts[0]["width"].as_f64().unwrap() / 2. - 600.).abs()
@@ -1890,7 +1913,7 @@ fn native_clipboard_separates_lines_and_plain_paste_keeps_one_element() {
             < 0.01
     );
     cx.simulate_keystrokes("ctrl-z");
-    wait_for(cx, &editor, "one undo removes all pasted lines", |editor| {
+    wait_for(cx, &editor, "one undo removes pasted text", |editor| {
         editor.elements().count() == 0
     });
     cx.simulate_keystrokes("ctrl-shift-v");
@@ -2737,8 +2760,8 @@ fn mcp_eof_commits_its_draft_and_native_text_editing_can_continue() {
     let created = service.call("add_text", json!({"text":"Before","x":400,"y":300}));
     let id = created["ids"][0].as_str().unwrap();
     let mut mcp = McpProcess(
-        Command::new("bun")
-            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("agent/cli.ts"))
+        source_bun()
+            .arg("agent/cli.ts")
             .args([
                 "--socket",
                 service.socket.to_str().unwrap(),

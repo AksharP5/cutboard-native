@@ -1,11 +1,12 @@
 import { expect, test } from "bun:test";
 import { loadImage } from "@napi-rs/canvas";
 import { rasterizeSvg } from "./fixtures/render-svg";
-import { ELEMENT_PENDING_DRAW_SHAPE_OPACITY, updateActiveTool } from "@excalidraw/common";
+import { ELEMENT_PENDING_DRAW_SHAPE_OPACITY } from "@excalidraw/common";
+import { updateActiveTool } from "@excalidraw/excalidraw/appState";
 import { createRedoAction, createUndoAction } from "@excalidraw/excalidraw/actions/actionHistory";
 import { actionFinalize } from "@excalidraw/excalidraw/actions/actionFinalize";
 import { snapScrollToDevicePixels } from "@excalidraw/excalidraw/renderer/helpers";
-import { CaptureUpdateAction } from "@excalidraw/element";
+import { CaptureUpdateAction } from "@excalidraw/history";
 import { NativeDrawShape } from "../engine/draw-shape";
 import { resolveShortcut } from "../engine/actions";
 import { DocumentStore } from "../engine/document";

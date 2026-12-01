@@ -8,7 +8,7 @@ import { nativeReviewRequired } from "../scripts/upstream";
 // Run its reference host in a child so neither DOM globals nor editor state leak into other tests.
 const oracle = String.raw`
 import { parseHTML } from "linkedom";
-import { DEFAULT_UI_OPTIONS, DEFAULT_IMAGE_OPTIONS } from "@excalidraw/common";
+import { DEFAULT_UI_OPTIONS, DEFAULT_IMAGE_OPTIONS } from "@excalidraw/excalidraw/appState";
 import App from "@excalidraw/excalidraw/components/App";
 import { createNativeCanvas, getDefaultAppState, positionElementsOnGrid, renderEnvironment } from "./engine/upstream";
 const cases = JSON.parse(await Bun.stdin.text());
@@ -55,7 +55,7 @@ test("native image sizing and grid layout match actual private App policy across
     { images: [image(2400, 1600)], appState: { ...state, height: 801 }, point: { x: 650, y: 400 }, scene: [] },
     { images: [image(2400, 1600)], appState: { ...state, height: 200, zoom: { value: 0.25 as AppState["zoom"]["value"] } }, point: { x: 650, y: 400 }, scene: [] },
   ];
-  const before = structuredClone(cases), child = Bun.spawn([process.execPath, "-e", oracle], { cwd: fileURLToPath(new URL("../", import.meta.url)), stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+  const before = structuredClone(cases), child = Bun.spawn([process.execPath, "-e", oracle], { cwd: fileURLToPath(new URL("../", import.meta.url)), env: process.env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
   child.stdin.write(JSON.stringify(cases)); child.stdin.end();
   const [status, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
   expect({ status, stderr }).toEqual({ status: 0, stderr: "" });

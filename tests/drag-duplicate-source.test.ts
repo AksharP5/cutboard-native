@@ -6,9 +6,9 @@ import { getDefaultAppState, type ExcalidrawElement } from "../engine/upstream";
 const source = String.raw`
 import { parseHTML } from 'linkedom';
 import App from '@excalidraw/excalidraw/components/App';
-import { DEFAULT_UI_OPTIONS, DEFAULT_IMAGE_OPTIONS } from '@excalidraw/common';
+import { DEFAULT_UI_OPTIONS, DEFAULT_IMAGE_OPTIONS } from '@excalidraw/excalidraw/appState';
 import { SnapCache } from '@excalidraw/excalidraw/snapping';
-import { History } from '@excalidraw/excalidraw/history';
+import { History } from '@excalidraw/history';
 import { Store, createNativeCanvas, renderEnvironment, getDefaultAppState } from './engine/upstream';
 const inputs = JSON.parse(await Bun.stdin.text());
 const { document, window } = parseHTML('<html><body></body></html>');
@@ -88,7 +88,7 @@ test("Alt-list duplication matches actual App movement, release, marker history 
           state: { ...getDefaultAppState(), ...store.document.appState, ...viewport, zoom: { value: viewport.zoom }, width: 1280, height: 800, offsetLeft: 17, offsetTop: 29, selectedElementIds: { [id]: true } } });
       }
     }
-    const child = Bun.spawn([process.execPath, "--no-install", "-e", source], { cwd: fileURLToPath(new URL("../", import.meta.url)), stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+    const child = Bun.spawn([process.execPath, "--no-install", "-e", source], { cwd: fileURLToPath(new URL("../", import.meta.url)), env: process.env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
     child.stdin.write(JSON.stringify(inputs)); child.stdin.end();
     const [status, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
     expect({ status, stderr }).toEqual({ status: 0, stderr: "" });

@@ -10,6 +10,7 @@ import { isPrivateRuntimeDirectory } from "../engine/protocol";
 
 const project = resolve(import.meta.dir, "..");
 const cliPath = join(project, "agent/cli.ts");
+const sourceOptions = ["--tsconfig-override", join(project, "tsconfig.json")];
 const uid = process.getuid?.();
 const standardRuntime = uid === undefined ? undefined : `/run/user/${uid}`;
 const standardAvailable = process.platform === "linux" && uid !== undefined && standardRuntime !== undefined
@@ -43,12 +44,12 @@ test("explicit runtime configuration takes precedence and missing Linux runtime 
   const module = new URL("../engine/protocol.ts", import.meta.url).href;
   const environment = { HOME: directory, PATH: Bun.env.PATH ?? "", XDG_CACHE_HOME: join(directory, "cache") };
   try {
-    const explicit = Bun.spawn([process.execPath, "-e", `import {runtimeDirectory} from ${JSON.stringify(module)};console.log(runtimeDirectory())`], {
+    const explicit = Bun.spawn([process.execPath, ...sourceOptions, "-e", `import {runtimeDirectory} from ${JSON.stringify(module)};console.log(runtimeDirectory())`], {
       env: { ...environment, XDG_RUNTIME_DIR: join(directory, "explicit") }, stdout: "pipe", stderr: "pipe",
     });
     expect((await new Response(explicit.stdout).text()).trim()).toBe(join(directory, "explicit", "cutboard-native"));
     expect(await explicit.exited).toBe(0);
-    const fallback = Bun.spawn([process.execPath, "-e", `import {runtimeDirectory} from ${JSON.stringify(module)};process.getuid=()=>Number.MAX_SAFE_INTEGER;console.log(runtimeDirectory())`], {
+    const fallback = Bun.spawn([process.execPath, ...sourceOptions, "-e", `import {runtimeDirectory} from ${JSON.stringify(module)};process.getuid=()=>Number.MAX_SAFE_INTEGER;console.log(runtimeDirectory())`], {
       env: environment, stdout: "pipe", stderr: "pipe",
     });
     expect((await new Response(fallback.stdout).text()).trim()).toBe(join(directory, "cache", "cutboard-native", "cutboard-native"));
@@ -67,7 +68,7 @@ test.skipIf(!standardAvailable)("CLI and SDK-default MCP discover the same engin
   const privateEnvironment = { XDG_DATA_HOME: environment.XDG_DATA_HOME, XDG_STATE_HOME: environment.XDG_STATE_HOME, XDG_CACHE_HOME: environment.XDG_CACHE_HOME };
   let daemonPid: number | undefined;
   const client = new Client({ name: "cutboard-runtime-test", version: "1.0.0" });
-  const transport = new StdioClientTransport({ command: process.execPath, args: [cliPath, "--file", file, "--no-start", "mcp"], cwd: directory, env: privateEnvironment, stderr: "pipe" });
+  const transport = new StdioClientTransport({ command: process.execPath, args: [...sourceOptions, cliPath, "--file", file, "--no-start", "mcp"], cwd: directory, env: privateEnvironment, stderr: "pipe" });
   async function cli(start: boolean, runtime?: string) {
     const child = Bun.spawn([process.execPath, cliPath, "--file", file, "--json", ...(start ? [] : ["--no-start"]), "serve"], {
       env: runtime ? { ...environment, XDG_RUNTIME_DIR: runtime } : environment, cwd: directory, stdout: "pipe", stderr: "pipe",

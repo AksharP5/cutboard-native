@@ -1,5 +1,5 @@
 // Generated from pinned components/CursorHint.tsx by scripts/cursor-hint-lifecycle.ts.
-// Source SHA-256: 4dd1b753618aeee305b5dc880cafcade30fd624d4cd19d154a207552cbcd2a41
+// Source SHA-256: 2c0116a6df55aaedce3ea8bf3ce04097bf30538f7722224dd6e800c11e5205af
 import { EVENT } from "@excalidraw/common";
 
 export const CURSOR_HINT_DURATION = 700;

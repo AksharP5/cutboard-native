@@ -4,7 +4,7 @@ import { clamp, pointFrom, round } from "@excalidraw/math";
 import { MIN_WIDTH_OR_HEIGHT } from "@excalidraw/common";
 import { getAtomicUnits, getElementsInAtomicUnit, getStepSizedValue, isPropertyEditable, SMALLEST_DELTA } from "@excalidraw/excalidraw/components/Stats/utils";
 import { selectGroupsForSelectedElements } from "@excalidraw/excalidraw/components/App.selection";
-import { History } from "@excalidraw/excalidraw/history";
+import { History } from "@excalidraw/history";
 import { DocumentStore } from "../engine/document";
 import { parseDocument } from "../engine/files";
 import { semanticDocumentHash } from "../engine/history";
@@ -111,7 +111,7 @@ async function sourceDimension(store: DocumentStore, property: Property, value: 
   const forward = structuredClone([...scene.getElementsIncludingDeleted()]);
   const apply = (result: ReturnType<History["undo"]>) => {
     if (!result) throw new Error("Expected a source numeric undo entry");
-    scene.replaceAllElements([...result[0].values()]); app.state = result[1];
+    scene.replaceAllElements([...result[0].values()]); app.state = { ...app.state, ...result[1] };
     source.scheduleAction("NEVER"); source.commit(scene.getElementsMapIncludingDeleted(), app.state);
     return structuredClone([...scene.getElementsIncludingDeleted()]);
   };

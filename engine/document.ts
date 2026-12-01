@@ -49,7 +49,7 @@ import tinycolor from "tinycolor2";
 import { exportDocument, importDocument, parseDocument, serializeDocument, type SceneDocument } from "./files";
 import { documentBackground, renderLayers, renderDocumentSvg, renderEditingLayer, renderEditingTextLayer, renderDrawShapePreview, frameLabelLayerId } from "./render";
 import {
-  Scene, BoundElement, isFlowchartNodeElement, getFrameChildrenInsertionIndex, convertToExcalidrawElements, newElement, newElementWith, newTextElement, newEmbeddableElement, newIframeElement, newMagicFrameElement, isMagicFrameElement, isUsingAdaptiveRadius, canChangeRoundness, dragNewElement, duplicateElement, duplicateElements,
+  Scene, BoundElement, isFlowchartNodeElement, getFrameChildrenInsertionIndex, convertToExcalidrawElements, newElement, newElementWith, newTextElement, newEmbeddableElement, newIframeElement, newMagicFrameElement, isMagicFrameElement, isUsingAdaptiveRadius, canChangeRoundness, dragNewElement, duplicateElement, duplicateElements, getElbowDragEnclosingIds, nativeFonts,
   getCommonBounds, getElementAbsoluteCoords, getResizeOffsetXY, getDefaultAppState, alignElements, distributeElements, isInvisiblySmallElement, isElementInViewport,
   syncInvalidIndices, syncMovedIndices, updateBoundElements, getFrameArrowIdsToReattach, isBoundToElementNotIn, moveFrameArrows, removeArrowsWithoutEndInFrame,
   fixBindingsAfterDeletion, fixDuplicatedBindingsAfterDuplication,
@@ -57,7 +57,8 @@ import {
   bindBindingElementToFixedPoint, isBindableElement, isBindingElement, isArrowElement, isSimpleArrow, isNonDeletedElement, isLinearElement, isLinearElementType, LinearElementEditor, transformElements, bindOrUnbindBindingElement, bindOrUnbindBindingElements, calculateFixedPointForNonElbowArrowBinding, renderEnvironment, getTransformHandles, computeBucketFillPolygon, isRestylableFill, getElementLineSegments, cropElement, getUncroppedImageElement,
   getContainerElement, getBoundTextElement, getTextElementAngle, computeBoundTextPosition, getBoundTextMaxWidth, isBoundToContainer, getSelectedGroupIdForElement, getContainerCenter, isValidTextContainer, isFrameLikeElement, isPathALoop, isElbowArrow, isTextBindableContainer, canCreateLinkFromElements, getLinkIdAndTypeFromSelection, getFrameChildren, getElementsInNewFrame, getElementsInResizingFrame, replaceAllElementsInFrame, addElementsToFrame, isCursorInFrame, isElementInFrame, updateFrameMembershipOfSelectedElements, getStickyNoteMinSize, getTransformHandlesFromCoords, getOmitSidesForEditorInterface, getSceneVersion,
 } from "./upstream";
-import { ARROW_TYPE, DEFAULT_STICKY_NOTE_SIZE, DEFAULT_UI_OPTIONS, DEFAULT_IMAGE_OPTIONS, DEFAULT_TRANSFORM_HANDLE_SPACING, FRAME_STYLE, capitalizeString, DRAGGING_THRESHOLD, MINIMUM_ARROW_SIZE, LINE_CONFIRM_THRESHOLD, ELEMENT_TRANSLATE_AMOUNT, ELEMENT_SHIFT_TRANSLATE_AMOUNT, COLOR_PALETTE, DEFAULT_ELEMENT_BACKGROUND_COLOR_INDEX, applyDarkModeFilter, normalizeLink, getStrokeWidthByKey, getGridPoint, sceneCoordsToViewportCoords, viewportCoordsToSceneCoords, isSelectionLikeTool, updateActiveTool, ROUNDNESS, type EditorInterface } from "@excalidraw/common";
+import { ARROW_TYPE, DEFAULT_FONT_FAMILY, DEFAULT_STICKY_NOTE_SIZE, DEFAULT_TRANSFORM_HANDLE_SPACING, FRAME_STYLE, capitalizeString, DRAGGING_THRESHOLD, MINIMUM_ARROW_SIZE, LINE_CONFIRM_THRESHOLD, ELEMENT_TRANSLATE_AMOUNT, ELEMENT_SHIFT_TRANSLATE_AMOUNT, COLOR_PALETTE, DEFAULT_ELEMENT_BACKGROUND_COLOR_INDEX, applyDarkModeFilter, normalizeLink, getStrokeWidthByKey, getGridPoint, sceneCoordsToViewportCoords, viewportCoordsToSceneCoords, ROUNDNESS, type EditorInterface } from "@excalidraw/common";
+import { DEFAULT_UI_OPTIONS, DEFAULT_IMAGE_OPTIONS, isSelectionLikeTool, updateActiveTool } from "@excalidraw/excalidraw/appState";
 import { TOGGLE_TOOLS } from "@excalidraw/excalidraw/components/Tools";
 import { AppBucketFill } from "@excalidraw/excalidraw/components/App.bucketFill";
 import { AppFlowchart } from "@excalidraw/excalidraw/components/App.flowchart";
@@ -67,8 +68,9 @@ import { AppModifiers } from "@excalidraw/excalidraw/components/App.modifiers";
 import { AppDuplicate } from "@excalidraw/excalidraw/components/App.duplicate";
 import { actionDeleteSelected } from "@excalidraw/excalidraw/actions/actionDeleteSelected";
 import { actionFinalize } from "@excalidraw/excalidraw/actions/actionFinalize";
+import { isTextAutoResizeShortcut } from "@excalidraw/excalidraw/actions/actionTextAutoResize";
 import { zoomToFitBounds } from "@excalidraw/excalidraw/viewport";
-import { isElementCompletelyInViewport } from "@excalidraw/element/sizeHelpers";
+import { isElementCompletelyInViewport } from "@excalidraw/element/viewport";
 import { AppSelection, selectGroupsForSelectedElements, getSelectionStateForElements, getSelectionStateAddingElements, getSelectionStateRemovingElements } from "@excalidraw/excalidraw/components/App.selection";
 import { getLassoSelectedElementIds } from "@excalidraw/excalidraw/lasso/utils";
 import { SnapCache, isSnappingEnabled, getReferenceSnapPoints, getVisibleGaps, snapNewElement, snapResizingElements, type SnapLine } from "@excalidraw/excalidraw/snapping";
@@ -512,7 +514,8 @@ export class DocumentStore {
     } as AppState;
   }
   private syncStyle(state: AppState) {
-    this.ui.style = { ...this.ui.style, strokeColor: state.currentItemStrokeColor, backgroundColor: state.currentItemBackgroundColor, fillStyle: state.currentItemFillStyle, strokeWidth: getStrokeWidthByKey("rectangle", state.currentItemStrokeWidthKey), strokeStyle: state.currentItemStrokeStyle, roughness: state.currentItemRoughness, opacity: state.currentItemOpacity, fontSize: state.currentItemFontSize, fontFamily: state.currentItemFontFamily, textAlign: state.currentItemTextAlign, startArrowhead: state.currentItemStartArrowhead, endArrowhead: state.currentItemEndArrowhead, arrowType: state.currentItemArrowType, roundness: state.currentItemRoundness };
+    const fontFamily = fontFamilySchema.safeParse(state.currentItemFontFamily).data ?? DEFAULT_FONT_FAMILY;
+    this.ui.style = { ...this.ui.style, strokeColor: state.currentItemStrokeColor, backgroundColor: state.currentItemBackgroundColor, fillStyle: state.currentItemFillStyle, strokeWidth: getStrokeWidthByKey("rectangle", state.currentItemStrokeWidthKey), strokeStyle: state.currentItemStrokeStyle, roughness: state.currentItemRoughness, opacity: state.currentItemOpacity, fontSize: state.currentItemFontSize, fontFamily, textAlign: state.currentItemTextAlign, startArrowhead: state.currentItemStartArrowhead, endArrowhead: state.currentItemEndArrowhead, arrowType: state.currentItemArrowType, roundness: state.currentItemRoundness };
   }
   async getEmbedElement(id: string, mode: "display" | "interaction" = "interaction") {
     const element = this.document.elements.find(element => element.id === id && !element.isDeleted && !element.locked);
@@ -1117,7 +1120,7 @@ export class DocumentStore {
       Object.assign(updates, patch); state = { ...state, ...patch };
     };
     const values: Record<string, unknown> = {
-      get state() { return state; }, scene, props: { onDuplicate: undefined, gridModeEnabled: undefined }, editorInterface: this.editorInterface(), renderEnvironment: renderEnvironment(),
+      get state() { return state; }, scene, props: { onDuplicate: undefined, gridModeEnabled: undefined }, editorInterface: this.editorInterface(), renderEnvironment: renderEnvironment(), fonts: nativeFonts,
       setState,
       getEffectiveGridSize: () => state.gridModeEnabled ? state.gridSize : null,
       getTopLayerFrameAtSceneCoords: (...args: Parameters<SceneHitTest["getTopLayerFrameAtSceneCoords"]>) => new SceneHitTest(scene.getElementsIncludingDeleted(), state, { editorInterface: this.editorInterface(), frameNameBounds: element => layoutFrameLabel(element, state)?.bounds ?? null }).getTopLayerFrameAtSceneCoords(...args),
@@ -1965,7 +1968,7 @@ export class DocumentStore {
         const pendingLinear = p.name === "finalize" && this.ui.multiElementId ? this.gesture : null;
         const rollback = this.capture();
         try {
-          const result = await performAction(p.name, p.data, { elements: this.document.elements, appState: this.appState(), files: this.document.files }, this.actionSession);
+          const result = await performAction(p.name, p.data, { elements: this.document.elements, appState: this.appState(), files: this.document.files, sideUi: this.sideUi }, this.actionSession);
           if (!result.applied) return { applied: false, revision: this.revision };
           this.document.elements = result.elements; this.document.appState = result.appState; this.document.files = result.files;
           if (pendingLinear) {
@@ -2039,6 +2042,11 @@ export class DocumentStore {
         // Source history actions also block unrecognized sketches, which have no newElement.
         if (this.drawShape?.pending && p.ctrl && ["z", "y"].includes(p.key.toLowerCase())) return { handled: false, revision: this.revision };
         this.modifiers.sync({ altKey: !!p.alt, shiftKey: !!p.shift, ctrlKey: !!p.ctrl, metaKey: !!p.ctrl });
+        if (this.textSession && p.phase !== "up" && isTextAutoResizeShortcut({ key: p.key, altKey: !!p.alt, ctrlKey: !!p.ctrl, metaKey: !!p.ctrl, shiftKey: !!p.shift } as KeyboardEvent)) {
+          const text = this.require(this.textSession.elementId);
+          if (text.type === "text" && !isBoundToContainer(text)) return this.formatText([{ name: "autoResize", data: undefined }]);
+          return { handled: false, revision: this.revision };
+        }
         if (!this.textSession && !this.ui.elementLink && !this.ui.viewMode && this.flowchartKey(p, owner)) return { handled: true, revision: this.revision };
         if (p.phase === "up") {
           if (this.textSession || this.ui.elementLink || this.ui.viewMode || !["left", "right", "up", "down", "arrowleft", "arrowright", "arrowup", "arrowdown"].includes(p.key.toLowerCase())) return { handled: false, revision: this.revision };
@@ -2284,7 +2292,7 @@ export class DocumentStore {
         if (pointer!.phase === "down" && this.gesture) {
           this.gesture.owner = owner; this.gesture.pointerId = pointer!.pointerId; this.gesture.pointerType = sourcePointer!.pointerType;
         }
-        if (result && typeof result === "object" && "finalizeLinear" in result) return this.execute("run_action", { name: "finalize" }, context);
+        if (result && typeof result === "object" && "finalizeLinear" in result) return this.execute("run_action", { name: "finalize", data: result.finalizeLinear === true ? undefined : result.finalizeLinear }, context);
         if (pointer!.phase === "down") {
           const gesture = this.gesture, element = gesture?.draftId ? this.document.elements.find(el => el.id === gesture.draftId) : null;
           const latest = this.ui.multiElementId || gesture && (["move", "marquee", "resize", "rotate", "crop", "label"].includes(gesture.kind) || gesture.kind === "create" && element?.type !== "freedraw");
@@ -2862,7 +2870,7 @@ export class DocumentStore {
       for (const action of actions) {
         const text = this.require(session.elementId);
         if (text.type !== "text") throw new EngineError("INVALID_INTERACTION", "The active text changed type.");
-        const result = await performAction(action.name, action.name === "autoResize" ? text : action.data, { elements: this.document.elements, appState: textFormattingState(this.appState(), text), files: this.document.files }, this.actionSession);
+        const result = await performAction(action.name, action.name === "autoResize" ? text : action.data, { elements: this.document.elements, appState: textFormattingState(this.appState(), text), files: this.document.files, sideUi: this.sideUi }, this.actionSession);
         if (!result.applied) continue;
         applied = true;
         this.document = { ...this.document, elements: result.elements, appState: result.appState, files: result.files };
@@ -2982,7 +2990,7 @@ export class DocumentStore {
     if (result) { this.document.appState = { ...this.document.appState, suggestedBinding: result.suggestedBinding }; this.setLinearEditor(result.selectedLinearElement); }
     this.install(scene);
   }
-  private multiPointer(p: Params<"ui.pointer">, x: number, y: number): { finalizeLinear?: true } {
+  private multiPointer(p: Params<"ui.pointer">, x: number, y: number): { finalizeLinear?: true | Parameters<typeof actionFinalize.perform>[2] } {
     const scene = this.scene(), element = scene.getNonDeletedElementsMap().get(this.ui.multiElementId!), editor = this.appState().selectedLinearElement;
     if (!element || !isLinearElement(element) || !editor) throw new EngineError("INVALID_INTERACTION", "The active multi-point line no longer exists.");
     const points = element.points, last = points.at(-1)!, committed = editor.lastCommittedPoint;
@@ -3003,7 +3011,13 @@ export class DocumentStore {
     const current = this.require(element.id);
     if (!isLinearElement(current)) throw new EngineError("INVALID_INTERACTION", "The active line changed type.");
     const nextEditor = this.appState().selectedLinearElement!;
-    if (p.phase === "down" && (p.clickCount === 2 || isElbowArrow(current) || current.points.length > 1 && distance < LINE_CONFIRM_THRESHOLD || current.type === "line" && isPathALoop(current.points, this.appState().zoom.value))) {
+    if (p.phase === "down" && isElbowArrow(current)) {
+      return { finalizeLinear: {
+        event: { ctrlKey: !!p.ctrl, metaKey: false, shiftKey: !!p.shift, altKey: !!p.alt } as PointerEvent,
+        sceneCoords: { x: p.x, y: p.y },
+      } };
+    }
+    if (p.phase === "down" && (p.clickCount === 2 || current.points.length > 1 && distance < LINE_CONFIRM_THRESHOLD || current.type === "line" && isPathALoop(current.points, this.appState().zoom.value))) {
       if (current.type === "line" && isPathALoop(current.points, this.appState().zoom.value)) this.setLinearEditor({ ...nextEditor, lastCommittedPoint: current.points.at(-1)! });
       return { finalizeLinear: true };
     }
@@ -3264,13 +3278,19 @@ export class DocumentStore {
         Object.assign(element, { x, y, width: 0, height: 0, ...(element.type === "stickynote" ? { baseHeight: 0 } : {}) });
       }
       if (isLinearElement(element) && isNonDeletedElement(element)) {
-        const scene = this.scene(), editor = new LinearElementEditor(element, scene.getNonDeletedElementsMap());
+        const scene = this.scene(), map = scene.getNonDeletedElementsMap();
         this.document.appState = { ...this.document.appState, newElement: element, lastPointerDownWith: p.pointerType ?? "mouse" };
-        this.setLinearEditor({ ...editor, selectedPointsIndices: [1], initialState: { ...editor.initialState, lastClickedPoint: 1, origin: pointFrom<GlobalPoint>(x, y), arrowStartIsInside: !!p.alt } });
         if (isArrowElement(element)) {
           bindOrUnbindBindingElement(element, new Map([[0, { point: element.points[0]!, isDragging: false }]]), x, y, scene, this.appState(), { newArrow: true, initialBinding: true, altKey: !!p.alt, angleLocked: !!p.shift });
           this.install(scene);
         }
+        const origin = pointFrom<GlobalPoint>(x, y);
+        const editor = new LinearElementEditor(element, map);
+        const end = element.points.length - 1;
+        const elbowDragEnclosingIds = isElbowArrow(element)
+          ? getElbowDragEnclosingIds(origin, element.startBinding, scene.getNonDeletedElements(), map, state.zoom)
+          : null;
+        this.setLinearEditor({ ...editor, selectedPointsIndices: [end], initialState: { ...editor.initialState, lastClickedPoint: end, origin, arrowStartIsInside: !!p.alt, elbowDragEnclosingIds } });
       }
       return {};
     }
@@ -3410,11 +3430,15 @@ export class DocumentStore {
         }
       }
       if (gesture.kind === "create" && gesture.draftId) {
-        const scene = this.scene(), el = scene.getNonDeletedElementsMap().get(gesture.draftId);
-        if (el && isArrowElement(el)) {
-          const updates = new Map([[0, { point: el.points[0]!, isDragging: false }], [el.points.length - 1, { point: el.points.at(-1)!, isDragging: false }]]);
-          bindOrUnbindBindingElement(el, updates, x, y, scene, this.appState(), { newArrow: true, altKey: !!p.alt, gridSize: this.ui.gridSize as NullableGridSize });
-          this.install(scene);
+        const element = this.require(gesture.draftId);
+        if (isArrowElement(element)) {
+          const event = { ctrlKey: !!p.ctrl, metaKey: false, shiftKey: !!p.shift, altKey: !!p.alt } as PointerEvent;
+          const finalized = await performAction("finalize", { event, sceneCoords: { x: p.x, y: p.y } },
+            { elements: this.document.elements, appState: this.appState(), files: this.document.files }, this.actionSession);
+          if (finalized.applied) {
+            this.document.elements = finalized.elements;
+            this.setLinearEditor(finalized.appState.selectedLinearElement);
+          }
         }
       }
       if (gesture.kind === "create" && gesture.draftId) {

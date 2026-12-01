@@ -2,7 +2,8 @@ import { expect, test } from "bun:test";
 import { fileURLToPath } from "node:url";
 import { FONT_FAMILY } from "@excalidraw/common";
 import { actionManifest } from "../engine/actions";
-import { parseDocument } from "../engine/files";
+import { DocumentStore } from "../engine/document";
+import { parseDocument, serializeDocument } from "../engine/files";
 import { fontFamilySchema, elementFieldsSchema } from "../engine/protocol";
 import { convertToExcalidrawElements, isTextElement, restoreElements } from "../engine/upstream";
 
@@ -56,7 +57,7 @@ test("invalid font commands preserve scene, defaults, revision and redo without 
     await Bun.sleep(50);
     console.log(JSON.stringify({accepted,rejected,asynchronous,redo,finalFont:store.document.elements.find(element=>element.id==="text").fontFamily}));
     process.exit(0);
-  `], { cwd: fileURLToPath(new URL("../", import.meta.url)), stdout: "pipe", stderr: "pipe" });
+  `], { cwd: fileURLToPath(new URL("../", import.meta.url)), env: process.env, stdout: "pipe", stderr: "pipe" });
   const [status, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
   expect({ status, stderr }).toEqual({ status: 0, stderr: "" });
   const result = JSON.parse(stdout) as { accepted: number[]; rejected: { method: string; rejected: boolean; unchanged?: boolean }[]; asynchronous: string[]; redo: { changed: boolean }; finalFont: number };
@@ -67,11 +68,32 @@ test("invalid font commands preserve scene, defaults, revision and redo without 
 
 test("persisted unknown and legacy font families retain actual source migration behavior", () => {
   const text = convertToExcalidrawElements([{ id: "text", type: "text", x: 0, y: 0, text: "Imported font" }], { regenerateIds: false })[0]!;
-  for (const fields of [{ fontFamily: 4 }, { fontFamily: 999 }, { font: "20px UnrecognizedLegacyFont" }]) {
+  for (const fields of [{ fontFamily: 4 }, { fontFamily: 999 }, { fontFamily: "google:Roboto" }, { fontFamily: "Unresolved Legacy Face" }, { font: "20px UnrecognizedLegacyFont" }]) {
     const input = { ...text, ...fields };
-    const source = restoreElements([input], null, { repairBindings: true })[0]!;
+    const source = restoreElements([input as NonNullable<Parameters<typeof restoreElements>[0]>[number]], null, { repairBindings: true })[0]!;
     const restored = parseDocument({ type: "excalidraw", elements: [input] }).elements[0]!;
     if (!isTextElement(source) || !isTextElement(restored)) throw new Error("Expected imported text");
     expect([restored.fontFamily, restored.fontSize, restored.lineHeight, restored.originalText]).toEqual([source.fontFamily, source.fontSize, source.lineHeight, source.originalText]);
   }
+});
+
+test("imported provider fonts render locally and survive clipboard, edits, undo and re-export", async () => {
+  const fontFamily = "google:Roboto";
+  const [element] = convertToExcalidrawElements([{ id: "text", type: "text", x: 30, y: 30, text: "Provider font" }], { regenerateIds: false });
+  const document = parseDocument({ type: "excalidraw", elements: [{ ...element, fontFamily }] });
+  const store = new DocumentStore(document);
+  const { layers } = await store.snapshot();
+  expect(layers).toHaveLength(1);
+  expect(layers?.[0]?.svg).toContain("<path");
+  await store.execute("select", { ids: ["text"] });
+  await store.execute("run_action", { name: "changeOpacity", data: 75 });
+  expect(store.document.elements[0]).toMatchObject({ opacity: 75, fontFamily });
+  const { text } = await store.execute("copy") as { text: string };
+  await store.execute("paste", { text, x: 180, y: 130 });
+  expect(store.document.elements.filter(element => !element.isDeleted)).toHaveLength(2);
+  await store.execute("undo");
+  const saved = parseDocument(JSON.parse(serializeDocument(store.document.elements, store.document.appState, store.document.files)));
+  const live = saved.elements.filter(element => !element.isDeleted);
+  expect(live).toHaveLength(1);
+  expect(live[0]).toMatchObject({ opacity: 75, fontFamily });
 });

@@ -3,7 +3,7 @@ import ts from "typescript";
 import { clamp, pointFrom, pointRotateRads } from "@excalidraw/math";
 import { getAtomicUnits, getElementsInAtomicUnit, isPropertyEditable, moveElement } from "@excalidraw/excalidraw/components/Stats/utils";
 import { selectGroupsForSelectedElements } from "@excalidraw/excalidraw/components/App.selection";
-import { History } from "@excalidraw/excalidraw/history";
+import { History } from "@excalidraw/history";
 import { DocumentStore } from "../engine/document";
 import { parseDocument } from "../engine/files";
 import { semanticDocumentHash } from "../engine/history";
@@ -55,7 +55,7 @@ async function sourcePosition(store: DocumentStore, property: "x" | "y", value: 
   commit("IMMEDIATELY");
   const apply = (result: ReturnType<History["undo"]>) => {
     if (!result) throw new Error("Expected source history entry");
-    scene.replaceAllElements([...result[0].values()]); app.state = result[1]; commit("NEVER");
+    scene.replaceAllElements([...result[0].values()]); app.state = { ...app.state, ...result[1] }; commit("NEVER");
     return structuredClone([...scene.getElementsIncludingDeleted()]);
   };
   const undone = apply(history.undo(scene.getElementsMapIncludingDeleted(), app.state));

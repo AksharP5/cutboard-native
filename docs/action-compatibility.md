@@ -1,6 +1,6 @@
 # Upstream action compatibility
 
-This audit targets upstream commit `bee01e3a12812c930109aa91242658709480bbf3`. Its `ActionName` union declares 101 actions. `actions/index` registers 95 of them; history, several host actions, and an obsolete container action are not registered there. Cutboard also exposes the upstream conversion helper as `changeElementType`, which is outside that union.
+This audit targets upstream commit `30a4c631a5e4ffc1c1f9dab6a54b6dca495bc676`. Its `ActionName` union declares 102 actions. Cutboard explicitly loads view mode, element links, and the shape switch alongside `actions/index`. It also exposes the source conversion helper as `changeElementType`.
 
 The requested application is local only. Hosted multiplayer and collaborator following are outside its scope and must remain explicitly unavailable.
 
@@ -43,6 +43,7 @@ Every source action appears once below. “Engine” means its source implementa
 | Content history and files | `undo`, `redo`, `changeProjectName`, `saveToActiveFile`, `saveFileToDisk`, `loadScene`, `clearCanvas` | `undo`/`redo` are constructed separately upstream. Manifest and `run_action` need explicit aliases to the authoritative history. Native pickers must not report success before the file operation completes. Saving an imported editable PNG/SVG must not overwrite it with JSON. |
 | Export options | `changeExportBackground`, `changeExportEmbedScene`, `changeExportScale`, `exportWithDarkMode` | Settings are passed through upstream `getExportConfigFromAppState` for actual native Canvas2D/SVG artifacts. Native export dialog and matching-browser pixel acceptance remain open. |
 | Navigation and display modes | `changeViewBackgroundColor`, `gridMode`, `zenMode`, `objectsSnapMode`, `arrowBinding`, `midpointSnapping`, `zoomIn`, `zoomOut`, `resetZoom`, `zoomToFit`, `zoomToFitSelection`, `zoomToFitSelectionInViewport`, `toggleFullScreen`, `viewMode`, `toggleTheme` | State flags must drive native interaction/rendering. Object snapping, hints, fit viewport accounting, view-only input blocking, and full-screen window effects cannot be inferred from action results. API actions intentionally bypass UI availability checks upstream. |
+| Minimap | `minimap` | Unavailable until the native canvas can display and navigate an overview. |
 | Search, statistics, help, and palette | `showHints`, `stats`, `toggleShortcuts`, `commandPalette`, `elementStats`, `searchMenu` | `commandPalette` and `elementStats` are declared but unregistered. Native panels need actual content, focus/close behavior, search navigation, dimensions, and context availability. |
 | Links | `hyperlink`, `copyElementLink`, `linkToElement` | Native link editor, element target picker, clipboard, URL/deep-link generation, and resolver. Upstream `copyElementLink` catches host errors; a host proxy alone cannot prevent false success. |
 | Collaboration | `goToCollaborator` | Outside the requested local-only scope. Remain explicitly unavailable. |
@@ -61,7 +62,7 @@ The initial bridge had several concrete failures that a registry smoke test woul
 4. Export actions changed flags without changing output. Native exports now consume upstream export config, including embedded-scene opt-in; artifact-level regressions pass.
 5. Full runtime `AppState` contained viewport dimensions omitted by upstream defaults. Treating these as unknown extensions persisted them and dirtied otherwise unchanged documents. Serialization now excludes those known runtime fields while preserving actual extension data.
 6. Navigation/selection dirtiness and zero-zoom validation have regression tests. Their current test result, rather than successful dispatch, is the acceptance criterion.
-7. Discovery must include all 101 declared names with truthful capability status. Missing native effects should fail explicitly and leave document/selection/history unchanged. Context eligibility is separate from implementation availability.
+7. Discovery includes all 102 declared names with capability status. Missing native effects fail explicitly and leave document/selection/history unchanged. Context eligibility is separate from implementation availability.
 8. Source clipboard predicates used browser feature flags to hide working native copy actions, theme options hid a working theme action, and interaction eligibility prevented leaving view mode. Native capability overrides now match actual host support, and the action matrix checks representative enabled contexts.
 9. Local element links now use an authoritative target-selection stage, source group targeting, confirm/cancel validation, and sanitized follow-link results. Same-document links select and fit without consuming content history; links to other documents and external services stay explicit host effects.
 

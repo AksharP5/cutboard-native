@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { HistoryDelta } from "@excalidraw/excalidraw/history";
+import { HistoryDelta } from "@excalidraw/history";
 import { serializeAsJSON } from "@excalidraw/excalidraw/data/json";
 import { toBrandedType } from "@excalidraw/common";
 import {
@@ -8,7 +8,7 @@ import {
   getDefaultAppState, cleanAppStateForExport, restoreAppState,
   newElementWith, syncInvalidIndicesImmutable, renderEnvironment,
 } from "./upstream";
-import type { CaptureUpdateActionType } from "@excalidraw/element";
+import type { CaptureUpdateActionType } from "@excalidraw/history";
 import type { AppState, BinaryFiles } from "./upstream";
 import type { SceneDocument } from "./files";
 import type { ExportedDataState } from "@excalidraw/excalidraw/data/types";

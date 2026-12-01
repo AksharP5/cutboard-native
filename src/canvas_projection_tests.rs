@@ -18,9 +18,8 @@ struct SourceCase {
 #[test]
 #[ignore = "requires a working GPU or software GPU backend"]
 fn native_freehand_gpu_uses_source_origin_without_changing_the_drawing() {
-    let output = std::process::Command::new("bun")
+    let output = crate::native_tests::source_bun()
         .arg("tests/fixtures/freehand-projection.ts")
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
         .output()
         .unwrap();
     assert!(
@@ -188,9 +187,8 @@ fn capture(cx: &mut gpui::VisualTestContext, name: &str, region: [u32; 4]) -> im
 #[ignore = "requires a working GPU or software GPU backend"]
 fn native_free_text_gpu_uses_source_origin_and_keeps_pinch_unsnapped() {
     let region = [560, 400, 370, 160];
-    let output = std::process::Command::new("bun")
+    let output = crate::native_tests::source_bun()
         .arg("tests/fixtures/canvas-projection.ts")
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
         .output()
         .unwrap();
     assert!(
@@ -298,9 +296,8 @@ fn native_bound_text_gpu_uses_separate_source_origins_and_keeps_editing_body_sti
         "tests/fixtures/canvas-projection.ts",
         "tests/fixtures/bound-shape-projection.ts",
     ] {
-        let output = std::process::Command::new("bun")
+        let output = crate::native_tests::source_bun()
             .arg(fixture)
-            .current_dir(env!("CARGO_MANIFEST_DIR"))
             .output()
             .unwrap();
         assert!(

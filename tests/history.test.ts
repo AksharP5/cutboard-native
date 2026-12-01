@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { toBrandedType } from "@excalidraw/common";
 import { DocumentHistory, SemanticDocumentHash, semanticDocumentHash } from "../engine/history";
-import { History } from "@excalidraw/excalidraw/history";
+import { History } from "@excalidraw/history";
 import { performAction } from "../engine/actions";
 import {
   CaptureUpdateAction, Store, getDefaultAppState, Scene, convertToExcalidrawElements, newElementWith,

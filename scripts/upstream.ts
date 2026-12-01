@@ -25,7 +25,7 @@ export function nativeReviewRequired(paths: readonly string[]) {
     /^packages\/excalidraw\/(actions|components|renderer|scene|data|fonts|locales|lasso|eraser|css)\//.test(path)
     // Top-level controllers include history, clipboard, snapping and viewport.
     || /^packages\/excalidraw\/[^/]+\.tsx?$/.test(path)
-    || /^packages\/(element|common|math|fractional-indexing|utils|laser-pointer)\/src\//.test(path)
+    || /^packages\/(element|history|common|math|fractional-indexing|utils|laser-pointer)\/src\//.test(path)
     || /^scripts\/woff2\/assets\//.test(path));
 }
 
@@ -165,12 +165,12 @@ async function main() {
     let generated: AssetSnapshot | undefined;
     try {
       await git("checkout", "--detach", target);
-      await run([process.execPath, "run", "scripts/generate-assets.ts", "--manifest", manifestPath], root);
+      await run([process.execPath, "run", "assets:generate", "--manifest", manifestPath], root);
       generated = await snapshotGeneratedAssets(root);
       await run(["bun", "run", "typecheck"], root);
       // The pin advances only when the native adapter still imports and renders
       // real scenes. New interaction features still need human review above.
-      const result = await run(["bun", "test"], root);
+      const result = await run(["bun", "run", "test"], root);
       if (result) console.log(result);
       await run(["cargo", "test", "--locked"], root);
       console.log(`Upstream pin updated to ${target}. Review native changes and commit the submodule pointer.`);

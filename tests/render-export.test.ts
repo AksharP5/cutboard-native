@@ -3,7 +3,7 @@ import { loadImage } from "@napi-rs/canvas";
 import { toBrandedType } from "@excalidraw/common";
 import { serializeAsJSON } from "@excalidraw/excalidraw/data/json";
 import { decodePngMetadata } from "@excalidraw/excalidraw/data/image";
-import { decodeSvgBase64Payload } from "@excalidraw/excalidraw/scene/export";
+import { decodeSvgBase64Payload } from "@excalidraw/excalidraw/data/encode";
 import { exportDocument, parseDocument, serializeDocument } from "../engine/files";
 import { convertToExcalidrawElements, createNativeCanvas, getDefaultAppState, type BinaryFiles, type FileId } from "../engine/upstream";
 

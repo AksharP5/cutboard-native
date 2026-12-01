@@ -42,7 +42,7 @@ process.exit(0);
 
 async function run(input: { mimeType: string; dataURL: string; width: number; height: number; invalid?: boolean }): Promise<unknown> {
   const child = Bun.spawn([process.execPath, "-e", script], {
-    cwd: fileURLToPath(new URL("../", import.meta.url)), stdin: "pipe", stdout: "pipe", stderr: "pipe",
+    cwd: fileURLToPath(new URL("../", import.meta.url)), env: process.env, stdin: "pipe", stdout: "pipe", stderr: "pipe",
   });
   const timer = setTimeout(() => child.kill("SIGKILL"), 10_000);
   try {

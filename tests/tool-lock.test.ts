@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import ts from "typescript";
-import { updateActiveTool } from "@excalidraw/common";
+import { updateActiveTool } from "@excalidraw/excalidraw/appState";
 import type App from "@excalidraw/excalidraw/components/App";
 import { DocumentStore } from "../engine/document";
 import { parseDocument } from "../engine/files";

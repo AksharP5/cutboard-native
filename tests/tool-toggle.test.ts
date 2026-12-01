@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
 import ts from "typescript";
 import { parseHTML } from "linkedom";
-import { CURSOR_TYPE, isSelectionLikeTool, isToolIcon, updateActiveTool } from "@excalidraw/common";
+import { CURSOR_TYPE, isToolIcon } from "@excalidraw/common";
+import { isSelectionLikeTool, updateActiveTool } from "@excalidraw/excalidraw/appState";
 import { findShapeByKey, TOGGLE_TOOLS } from "@excalidraw/excalidraw/components/Tools";
 import type App from "@excalidraw/excalidraw/components/App";
 import { DocumentStore } from "../engine/document";

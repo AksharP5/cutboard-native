@@ -47,11 +47,13 @@ describe("upstream action compatibility", () => {
     const wrapped = new DocumentStore();
     await wrapped.execute("create_elements", { elements: [{ id: "diamond", type: "diamond", x: 0, y: 0, width: 180, height: 100, label: { text: "Original container" } }] });
     const originalIds = wrapped.document.elements.map(element => element.id);
+    const label = wrapped.document.elements.find(element => element.type === "text")!;
     await action(wrapped, "toggleWrap");
-    expect(wrapped.document.elements.find(element => element.id === "diamond")!.isDeleted).toBe(true);
+    expect(wrapped.document.elements.find(element => element.id === "diamond")).toMatchObject({ isDeleted: false, boundElements: [] });
+    expect(wrapped.document.elements.find(element => element.id === label.id)).toMatchObject({ containerId: null });
     await action(wrapped, "toggleWrap");
     expect(wrapped.document.elements.filter(element => !element.isDeleted).map(element => element.id)).toEqual(originalIds);
-    expect(wrapped.document.elements.find(element => element.id === "diamond")!.type).toBe("diamond");
+    expect(wrapped.document.elements.find(element => element.id === label.id)).toMatchObject({ containerId: "diamond" });
   });
 
   test("navigation and selection do not dirty a saved drawing or consume content undo", async () => {

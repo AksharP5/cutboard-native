@@ -33,14 +33,15 @@ export async function installApp(options: { sourceRoot?: string; dataHome?: stri
 
   const release = await stageRelease({ sourceRoot, releasesRoot: join(data, "cutboard-native/releases") });
   const executable = quote(join(release.root, "bin/bun"));
+  const config = quote(join(release.root, "tsconfig.json"));
   const cli = quote(join(release.root, "agent/cli.ts"));
   const launch = `#!/bin/sh
 # ${marker}
 set -eu
 if [ "$#" -eq 1 ] && [ -f "$1" ]; then
-  exec ${executable} ${cli} --file "$1" gui
+  exec ${executable} --tsconfig-override ${config} ${cli} --file "$1" gui
 fi
-exec ${executable} ${cli} "$@"
+exec ${executable} --tsconfig-override ${config} ${cli} "$@"
 `;
   await atomicWrite(icon, `${originalIcon}\n<!-- ${integrationMarker} -->\n`);
   await atomicWrite(mime, originalMime.replace("<mime-info", `<!-- ${integrationMarker} -->\n<mime-info`));

@@ -13,7 +13,7 @@ export function restoreFontTopPicks(value: unknown) {
 }
 
 export function fontTopPicksState(topPicks: AppState["fontTopPicks"] | undefined) {
-  const picks = [...new Set(topPicks ?? [])].slice(0, FONT_TOP_PICKS_SLOTS);
+  const picks = [...new Set(topPicks?.filter(family => typeof family === "number"))].slice(0, FONT_TOP_PICKS_SLOTS);
   for (const family of defaultFontTopPicks) {
     if (picks.length === FONT_TOP_PICKS_SLOTS) break;
     if (!picks.includes(family)) picks.push(family);
