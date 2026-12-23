@@ -1,0 +1,185 @@
+/// Timelines as element skeletons. Port of the converter's `pele/timeline.ts` and `converter/types/timeline.ts`.
+namespace mermaid
+
+/// The fills of a section's header, a period and an event, the outline, and the color of the text in the first two.
+struct TimelineColors { section: str, period: str, event: str, stroke: str, text: str = TEXT_COLOR }
+
+/// Pele's series colors as the closest ones of Excalidraw's palette.
+const SERIES_SHADES: [(str, str, str, str); 8] = [
+    ("#4dabf7", "#a5d8ff", "#e7f5ff", "#1971c2"), ("#ffa94d", "#ffd8a8", "#fff4e6", "#e8590c"), ("#69db7c", "#b2f2bb", "#ebfbee", "#2f9e44")
+    ("#ff8787", "#ffc9c9", "#fff5f5", "#e03131"), ("#38d9a9", "#96f2d7", "#e6fcf5", "#099268"), ("#ffd43b", "#ffec99", "#fff9db", "#f08c00")
+    ("#da77f2", "#eebefa", "#f8f0fc", "#9c36b5"), ("#d2bab0", "#eaddd7", "#f8f1ee", "#846358")
+]
+const TIMELINE_STROKE: f64 = 2.0
+const CONNECTOR_COLOR: str = "#868e96"
+
+struct TimelineBox { box: Area, label: Option<DrawnText> }
+
+struct TimelineDot { center: geo.Point, radius: f64 }
+
+struct TimelineAxis { start: geo.Point, end: geo.Point }
+
+fn Svg.timeline_box(s: Svg, group: u64) -> Option<TimelineBox> {
+    let found = s.bounds(s.first(group, ":scope > rect"))
+    let .Some(box) = found else { return .None }
+    .Some(TimelineBox { box, label: s.shown_text(s.first(group, ":scope > text")) })
+}
+
+/// `readColor` and `getColors`: Excalidraw's colors for a series, or the color the definition gave the series, which Pele sets on the root.
+fn Svg.timeline_colors(s: Svg, group: u64) -> TimelineColors {
+    let muted = TimelineColors { section: "#ced4da", period: "#e9ecef", event: "#f8f9fa", stroke: "#868e96" }
+    let fill = trim(s.attr(s.first(group, ":scope > rect"), "fill"))
+    let found = rx("^var\\(\\s*--pele-series-(\\d+)\\b").find(fill)
+    let .Some(m) = found else { return muted }
+    let series = m.text(fill, 1)
+    let themed = s.style(0, "--pele-series-$series")
+    if is_usable_color(themed) {
+        let ink = trim(s.attr(s.first(group, ":scope > text"), "fill"))
+        let text = if rx("^var\\(\\s*--[\\w-]+\\s*,\\s*(.+?)\\s*\\)$$").find(ink) is .Some(f) { f.text(ink, 1) } else { "" }
+        return TimelineColors {
+            section: themed.clone(), period: themed.clone(), event: color_or(over_white(themed, 0.16), NODE_FILL), stroke: themed.clone()
+            text: if is_usable_color(text) { text } else { TEXT_COLOR }
+        }
+    }
+    let (section, period, event, stroke) = SERIES_SHADES[(to_number(series) - 1.0).to_u64() % 8]
+    TimelineColors { section, period, event, stroke }
+}
+
+/// `readAxis`: from its start to the tip of its arrowhead, which is a shape of its own.
+fn Svg.timeline_axis(s: Svg) -> Option<TimelineAxis> {
+    let line = s.first(0, ":scope > path.pele-axis")
+    if line == NONE { return .None }
+    let points = simplify_route(s.path_route(line))
+    if points.len() < 2 { return .None }
+    let start = points[0]
+    let end = points[points.len() - 1]
+    let marker = s.first(0, ":scope > path.pele-marker")
+    let offset = s.offset(marker)
+    for g in parse_path(s.attr(marker, "d")) {
+        let p = g.last()
+        p.x += offset.x
+        p.y += offset.y
+        if gap(p, start) > gap(end, start) { end = p }
+    }
+    .Some(TimelineAxis { start, end })
+}
+
+/// `toBox`: a box with its text in it.
+priv fn timeline_box_skeleton(b: TimelineBox, fill: str, stroke: str, text_color: str, id: str = "") -> model.Skeleton {
+    let e = skeleton(.Rectangle, b.box)
+    e.id = some_text(id)
+    e.background_color = .Some(fill[..].clone())
+    e.fill_style = .Some(.Solid)
+    e.stroke_color = .Some(stroke[..].clone())
+    e.stroke_width = .Some(TIMELINE_STROKE)
+    e.roundness = .Some(.Some(model.Roundness { ty: 3 }))
+    if b.label is .Some(t) {
+        let label = label_skeleton(t.text, t.font_size, text_color)
+        label.text_align = .Some(.Center)
+        label.vertical_align = .Some(.Middle)
+        e.label = .Some(Box.new(label))
+    }
+    e
+}
+
+/// An arrow along a route, without a size of its own.
+priv fn timeline_arrow(route: [geo.Point], color: str, head: Option<model.Arrowhead>) -> model.Skeleton {
+    let points: Vec<geo.Point> = []
+    for p in route { points.push(geo.Point { x: p.x - route[0].x, y: p.y - route[0].y }) }
+    model.Skeleton {
+        ty: .Some(.Arrow), x: .Some(route[0].x), y: .Some(route[0].y), points: .Some(points), stroke_color: .Some(color[..].clone()), stroke_width: .Some(TIMELINE_STROKE)
+        start_arrowhead: .Some(.None), end_arrowhead: .Some(head)
+    }
+}
+
+/// `toLink`: an elbow arrow without heads, bound to what it connects.
+priv fn timeline_link(route: [geo.Point], start: str, end: str) -> model.Skeleton {
+    let e = timeline_arrow(route, CONNECTOR_COLOR, .None)
+    let points = e.points ?? []
+    make_elbow(mut e, points)
+    e.start = .Some(Box.new(model.Skeleton { id: .Some(start[..].clone()) }))
+    e.end = .Some(Box.new(model.Skeleton { id: .Some(end[..].clone()) }))
+    e
+}
+
+/// `getLinkRoutes`: down from the period to its first event and on from one event to the next, or, when the timeline runs down, across the axis to
+/// each event, along a bracket halfway between the axis and the events.
+priv fn link_routes(boxes: [Area], down: bool, axis_x: f64) -> Vec<Vec<geo.Point>> {
+    let out: Vec<Vec<geo.Point>> = []
+    let first = boxes[0]
+    let start = geo.Point { x: first.x + first.width, y: first.center().y }
+    for i in 1..boxes.len() {
+        let to = boxes[i]
+        if !down {
+            let from = boxes[i - 1]
+            let x = from.center().x
+            out.push([geo.Point { x, y: from.y + from.height }, geo.Point { x, y: to.y }])
+            continue
+        }
+        let end = geo.Point { x: to.x, y: to.center().y }
+        if (end.y - start.y).abs() < 1.0 {
+            out.push([start, geo.Point { x: end.x, y: start.y }])
+        } else {
+            let x = (axis_x + end.x) / 2.0
+            out.push([start, geo.Point { x, y: start.y }, geo.Point { x, y: end.y }, end])
+        }
+    }
+    out
+}
+
+/// `convertPeriod`: a period, its events and the arrows between them, and its dot on the axis, to which it is connected when it has no events.
+fn Svg.period_skeletons(s: Svg, group: u64, axis: Option<TimelineAxis>, down: bool, mut ids: NewIds) -> Vec<model.Skeleton> {
+    let found = s.timeline_box(group)
+    let .Some(period) = found else { return [] }
+    let colors = s.timeline_colors(group)
+    let events: Vec<TimelineBox> = []
+    for event in s.all(group, ":scope > g.pele-event") { if s.timeline_box(event) is .Some(b) { events.push(b) } }
+    let names: Vec<str> = [ids.next()]
+    let boxes: Vec<Area> = [period.box]
+    for event in events {
+        names.push(ids.next())
+        boxes.push(event.box)
+    }
+    let dot_id = ids.next()
+    let dot = s.bounds(s.first(group, ":scope > circle.pele-dot"))
+    let out: Vec<model.Skeleton> = []
+    let routes = link_routes(boxes, down, if axis is .Some(a) { a.start.x } else { period.box.x + period.box.width })
+    for i in 0..routes.len() { out.push(timeline_link(routes[i], names[if down { 0 } else { i }], names[i + 1])) }
+    if routes.is_empty() && dot is .Some(b) {
+        let to = b.center()
+        let from = if down { geo.Point { x: period.box.x + period.box.width, y: to.y } } else { geo.Point { x: to.x, y: period.box.y + period.box.height } }
+        out.push(timeline_link([from, to], names[0], dot_id))
+    }
+    out.push(timeline_box_skeleton(period, colors.period, colors.stroke, colors.text, names[0]))
+    if dot is .Some(b) {
+        let c = b.center()
+        let radius = b.width / 2.0
+        let e = skeleton(.Ellipse, Area { x: c.x - radius, y: c.y - radius, width: radius * 2.0, height: radius * 2.0 })
+        e.id = .Some(dot_id)
+        e.background_color = .Some(colors.stroke.clone())
+        e.fill_style = .Some(.Solid)
+        e.stroke_color = .Some(colors.stroke.clone())
+        e.stroke_width = .Some(TIMELINE_STROKE)
+        out.push(e)
+    }
+    for i in 0..events.len() { out.push(timeline_box_skeleton(events[i], colors.event, colors.stroke, TEXT_COLOR, names[i + 1])) }
+    out
+}
+
+priv fn convert_timeline(s: Svg) -> Vec<model.Skeleton> {
+    let out: Vec<model.Skeleton> = []
+    let axis = s.timeline_axis()
+    let down = axis is .Some(a) && (a.end.x - a.start.x).abs() < (a.end.y - a.start.y).abs()
+    // The axis is behind the sections' headers, which it runs through when the timeline runs down.
+    if axis is .Some(a) { out.push(timeline_arrow([a.start, a.end], TEXT_COLOR, .Some(.Triangle))) }
+    for group in s.all(0, "g.pele-section") {
+        if s.timeline_box(group) is .Some(b) {
+            let colors = s.timeline_colors(group)
+            out.push(timeline_box_skeleton(b, colors.section, colors.stroke, colors.text))
+        }
+    }
+    let ids = NewIds {}
+    for group in s.all(0, "g.pele-period") { out.append_move(s.period_skeletons(group, axis, down, mut ids)) }
+    if s.shown_text(s.first(0, ":scope > text.pele-title")) is .Some(t) { out.push(colored_text(t)) }
+    out
+}

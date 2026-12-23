@@ -50,7 +50,41 @@ fn MarkScan.emit_run(mut l: MarkScan, name: str, fits: fn(u8) -> bool) {
     l.emit(name, e)
 }
 
-/// A parser's place among tokens.
+/// Passes over comments and white space, up to a line break that isn't part of white space: that one is a token.
+fn MarkScan.skip_trivia(mut l: MarkScan) {
+    while !l.done() {
+        let c = l.byte()
+        if c == '%' && l.byte(1) != '{' || c == '#' {
+            l.p = index_or_end(l.src, "\n", l.p)
+        } else if c != '\n' && is_space(l.src, l.p) {
+            l.p = skip_space(l.src, l.p)
+        } else {
+            return
+        }
+    }
+}
+
+/// An `accTitle` or `accDescr` statement of the grammars that share these rules; false when there is none here.
+fn MarkScan.accessibility(mut l: MarkScan) -> bool {
+    let descr = l.sees_word("accdescr")
+    if !descr && !l.sees_word("acctitle") { return false }
+    let q = skip_space(l.src, l.p + 8)
+    if at(l.src, q) == ':' {
+        l.emit(if descr { "acc_descr" } else { "acc_title" }, skip_space(l.src, q + 1))
+        l.emit_until(if descr { "acc_descr_value" } else { "acc_title_value" }, "\n")
+        return true
+    }
+    if !descr || at(l.src, q) != '{' { return false }
+    l.p = skip_space(l.src, q + 1)
+    while l.byte() != '}' {
+        l.emit_until("acc_descr_multiline_value", "}")
+        if l.done() { return true }
+    }
+    l.p += 1
+    true
+}
+
+/// A parser's place among tokens. One without a name is what the lexer has no rule for.
 struct MarkReader { marks: Vec<Mark>, i: u64 = 0 }
 
 fn MarkReader.name(r: MarkReader, ahead: u64 = 0) -> str { r.marks[r.i + ahead].name.clone() }
@@ -61,7 +95,7 @@ fn MarkReader.sees(r: MarkReader, name: str) -> bool { r.marks[r.i].name == name
 
 fn MarkReader.wrong(r: MarkReader, expected: str) -> Fault {
     let m = r.marks[r.i]
-    if m.name == "INVALID" { lexical_fault(m.start) } else { syntax_fault(m.start, "Expecting $expected, got '${m.name}'") }
+    if m.name.is_empty() { lexical_fault(m.start) } else { syntax_fault(m.start, "Expecting $expected, got '${m.name}'") }
 }
 
 fn MarkReader.next(mut r: MarkReader) -> str {
