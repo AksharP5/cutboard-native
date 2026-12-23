@@ -1,0 +1,148 @@
+/// Updating elbow arrows, which route themselves whenever their ends, segments or bindings change. Port of
+/// `updateElbowArrowPoints` of `element/src/elbowArrow.ts` and the routing of `element/src/mutateElement.ts`.
+namespace shape
+
+/// `updateElbowArrowPoints`: what else changes when `updates` is applied to an elbow arrow. Only the points, fixed
+/// segments and bindings of `updates` are read; the arrow stands at `updates`' position if it has one. Two updated
+/// points are the new ends; otherwise there is one for each of the arrow's. None where upstream throws: no route
+/// exists, or the arrow is malformed.
+pub fn update_elbow_arrow_points(
+    arrow: model.Element,
+    scene: model.Scene,
+    updates: model.ElementUpdate,
+    options: ElbowOptions = ElbowOptions {},
+) -> Option<model.ElementUpdate> {
+    let start = if updates.start_binding is .Some(b) { elbow_end(b, arrow.start_arrowhead, scene) } else { elbow_end(arrow.start_binding, arrow.start_arrowhead, scene) }
+    let end = if updates.end_binding is .Some(b) { elbow_end(b, arrow.end_arrowhead, scene) } else { elbow_end(arrow.end_binding, arrow.end_arrowhead, scene) }
+    update_elbow_arrow_between(arrow, start, end, scene, updates, options)
+}
+
+/// `update_elbow_arrow_points` with the elements at the ends given, so they need not be in the scene.
+priv fn update_elbow_arrow_between(
+    arrow: model.Element,
+    start: ElbowEnd,
+    end: ElbowEnd,
+    scene: model.Scene,
+    updates: model.ElementUpdate,
+    options: ElbowOptions,
+) -> Option<model.ElementUpdate> {
+    let n = arrow.points.len()
+    if n < 2 {
+        let points = if updates.points is .Some(p) { p.clone() } else { arrow.points.clone() }
+        return .Some(model.ElementUpdate { points: .Some(move points), width: .Some(arrow.width), height: .Some(arrow.height) })
+    }
+    let at = geo.pt(updates.x ?? arrow.x, updates.y ?? arrow.y)
+    let segments: Vec<model.FixedSegment> = []
+    let sets_segments = false
+    if updates.fixed_segments is .Some(.Some(list)) {
+        segments = list.clone()
+        sets_segments = true
+    } else if arrow.fixed_segments is .Some(list) {
+        segments = list.clone()
+    }
+    let updated = arrow.points.clone()
+    if updates.points is .Some(points) {
+        if points.len() == 2 {
+            updated[0] = points[0]
+            updated[n - 1] = points[1]
+        } else {
+            if points.len() == 0 { return .None }
+            updated = points.clone()
+        }
+    }
+
+    let start_is_missing = start.fixed.is_some() && start.element.is_none()
+    let end_is_missing = end.fixed.is_some() && end.element.is_none()
+    let valid = validate_elbow_points(updated)
+    let only_bindings = updates.points.is_none() && updates.fixed_segments.is_none()
+    if (start_is_missing || end_is_missing) && (valid || only_bindings) || valid && !has_live_element(scene) {
+        let route = [at.add(p) for p in updated]
+        return normalize_arrow_element_update(route, arrow.fixed_segments.clone(), arrow.start_is_special, arrow.end_is_special)
+    }
+
+    let sets_start = if updates.start_binding is .Some(b) { b.is_some() } else { false }
+    let sets_end = if updates.end_binding is .Some(b) { b.is_some() } else { false }
+    if updates.points.is_none() && !sets_segments && !sets_start && !sets_end {
+        return handle_segment_renormalization(arrow, at, own_end(arrow.start_binding, arrow.start_arrowhead, start, scene), own_end(arrow.end_binding, arrow.end_arrowhead, end, scene), scene)
+    }
+    if valid && keeps_binding(updates.start_binding, arrow.start_binding, options) && keeps_binding(updates.end_binding, arrow.end_binding, options)
+        && keeps_points(updates.points, arrow.points) {
+        return .Some(model.ElementUpdate {})
+    }
+
+    let data = get_elbow_arrow_data(at, start, end, updated[0], updated[updated.len() - 1], updated.len() < 2, scene, options)
+    if segments.len() == 0 {
+        let route = get_elbow_arrow_route(data, arrow.start_arrowhead, arrow.end_arrowhead, arrow.start_binding.is_some(), scene)
+        return normalize_arrow_element_update(route, .None, .None, .None)
+    }
+    if (if arrow.fixed_segments is .Some(old) { old.len() } else { 0 }) > segments.len() { return handle_segment_release(arrow, at, segments, scene) }
+    if updates.points.is_none() { return handle_segment_move(arrow, at, move segments, data) }
+    // Resizing gives both, and they are taken as they are.
+    if sets_segments {
+        return .Some(model.ElementUpdate { angle: updates.angle, width: .Some(updates.width ?? arrow.width), height: .Some(updates.height ?? arrow.height) })
+    }
+    handle_endpoint_drag(arrow, at, updated, segments, data)
+}
+
+/// The end as the arrow itself has it bound: an update that only unbinds is not looked at when renormalizing.
+priv fn own_end(binding: Option<model.Binding>, arrowhead: Option<model.Arrowhead>, given: ElbowEnd, scene: model.Scene) -> ElbowEnd from { given, scene } {
+    if binding.is_some() && given.fixed.is_none() { return elbow_end(binding, arrowhead, scene) }
+    ElbowEnd { fixed: given.fixed, inside: given.inside, arrowhead: given.arrowhead, element: given.element }
+}
+
+priv fn has_live_element(scene: model.Scene) -> bool { scene.elements.any({ e => !e.is_deleted }) }
+
+/// Whether the update passes the arrow's own binding, which upstream tells by identity.
+priv fn keeps_binding(update: Option<Option<model.Binding>>, own: Option<model.Binding>, options: ElbowOptions) -> bool {
+    let .Some(next) = update else { return false }
+    if next.is_none() || own.is_none() { return next.is_none() && own.is_none() }
+    options.keeps_bindings
+}
+
+priv fn keeps_points(update: Option<Vec<geo.Point>>, points: [geo.Point]) -> bool {
+    let .Some(next) = update else { return true }
+    if next.len() > points.len() { return false }
+    for i in 0..next.len() {
+        if !geo.points_equal(next[i], points[i]) { return false }
+    }
+    true
+}
+
+/// `updateElbowArrowRoute`: the update routing an elbow arrow again where it is, as when its arrowheads change.
+pub fn update_elbow_arrow_route(arrow: model.Element, scene: model.Scene) -> Option<model.ElementUpdate> {
+    let n = arrow.points.len()
+    if n == 0 { return .None }
+    update_elbow_arrow_points(arrow, scene, model.ElementUpdate { points: .Some([arrow.points[0], arrow.points[n - 1]]) })
+}
+
+/// Puts what routing changed over the update that asked for it.
+priv fn merge_route(mut u: model.ElementUpdate, move route: model.ElementUpdate) {
+    u.angle = .Some(route.angle ?? 0.0)
+    if route.x.is_some() { u.x = route.x }
+    if route.y.is_some() { u.y = route.y }
+    if route.width.is_some() { u.width = route.width }
+    if route.height.is_some() { u.height = route.height }
+    if route.points.is_some() { u.points = std.mem.take(mut route.points) }
+    if route.fixed_segments.is_some() { u.fixed_segments = std.mem.take(mut route.fixed_segments) }
+    if route.start_is_special.is_some() { u.start_is_special = route.start_is_special }
+    if route.end_is_special.is_some() { u.end_is_special = route.end_is_special }
+}
+
+/// `mutateElement` for the element at position `i`: an elbow arrow whose points or fixed segments change is routed
+/// again. Returns whether the element changed.
+pub fn mutate_element(mut scene: model.Scene, i: u64, move u: model.ElementUpdate, options: ElbowOptions = ElbowOptions {}) -> bool {
+    if scene.elements[i].is_elbow_arrow() && (u.points.is_some() || u.fixed_segments.is_some()) {
+        let .Some(route) = update_elbow_arrow_points(scene.elements[i], scene, u, options) else { return false }
+        merge_route(mut u, move route)
+    }
+    scene.mutate(i, move u)
+}
+
+/// `mutateElement` with an empty update: tidies an elbow arrow's segments up, or routes it again if none is fixed.
+pub fn renormalize_elbow_arrow(mut scene: model.Scene, i: u64) -> bool {
+    if !scene.elements[i].is_elbow_arrow() { return false }
+    let u = model.ElementUpdate {}
+    let .Some(route) = update_elbow_arrow_points(scene.elements[i], scene, u) else { return false }
+    merge_route(mut u, move route)
+    scene.mutate(i, move u)
+}

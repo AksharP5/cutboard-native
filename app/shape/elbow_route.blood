@@ -1,0 +1,361 @@
+/// What an elbow arrow has to go around, and the route it takes. Port of `getElbowArrowData`, `getElbowArrowRoute`
+/// and `normalizeArrowElementUpdate` of `element/src/elbowArrow.ts`.
+namespace shape
+
+/// Points of a route closer than this are one point.
+const DEDUP_THRESHOLD: f64 = 1.0
+/// `BASE_PADDING`: how far an elbow arrow keeps from what it goes around.
+pub const BASE_PADDING: f64 = 40.0
+const MAX_POS: f64 = 1e6
+
+/// How an elbow arrow's update is being made.
+@derive(Copy)
+pub struct ElbowOptions {
+    /// An end is following the pointer: what is under the ends counts, not what they are bound to.
+    pub is_dragging: bool = false
+    pub is_binding_enabled: bool = true
+    pub is_midpoint_snapping_enabled: bool = true
+    /// Whether the start binds inside the shape it is dragged into. Overrides the binding's mode, which is only
+    /// written on drop.
+    pub start_inside: Option<bool> = .None
+    pub end_inside: Option<bool> = .None
+    /// The update passes the arrow's own bindings along rather than new ones, so that with the same points too
+    /// there is nothing to route.
+    pub keeps_bindings: bool = false
+    /// Mutations never set it, so they snap as at zoom 1.
+    pub zoom: f64 = 1.0
+}
+
+/// One end of an arrow being routed. `fixed` is there when the end is bound, `element` when what it is bound to
+/// exists.
+priv struct ElbowEnd {
+    fixed: Option<geo.Point> = .None
+    inside: bool = false
+    arrowhead: Option<model.Arrowhead> = .None
+    element: Option<view model.Element> = .None
+}
+
+priv struct ElbowData {
+    aabbs: [geo.Bounds; 2]
+    common: geo.Bounds
+    start: geo.Point
+    start_heading: Heading
+    start_dongle: geo.Point
+    start_element: Option<view model.Element>
+    end: geo.Point
+    end_heading: Heading
+    end_dongle: geo.Point
+    end_element: Option<view model.Element>
+}
+
+/// `getBindableElementForId`.
+priv fn bindable_element(id: str, scene: model.Scene) -> Option<view model.Element> {
+    if scene.get(id) is .Some(e) {
+        if e.is_bindable() { return .Some(e) }
+    }
+    .None
+}
+
+priv fn elbow_end(binding: Option<model.Binding>, arrowhead: Option<model.Arrowhead>, scene: model.Scene) -> ElbowEnd from scene {
+    let .Some(b) = binding else { return ElbowEnd { arrowhead } }
+    ElbowEnd { fixed: .Some(b.fixed_point), inside: b.mode is .Inside, arrowhead, element: bindable_element(b.element_id, scene) }
+}
+
+priv fn hovered_element(p: geo.Point, scene: model.Scene, zoom: f64) -> Option<view model.Element> {
+    if get_hovered_element_for_binding(p, scene, zoom) is .Some(i) { scene.elements.get_view(i) } else { .None }
+}
+
+/// `getGlobalPoint`: where the end is, on the outline of `element` while dragged and at its fixed point otherwise.
+priv fn elbow_end_point(
+    initial: geo.Point,
+    fixed: Option<geo.Point>,
+    element: Option<view model.Element>,
+    scene: model.Scene,
+    options: ElbowOptions,
+    snaps: bool,
+    bare: bool,
+) -> geo.Point {
+    let .Some(e) = element else { return initial }
+    if options.is_dragging {
+        if !snaps { return initial }
+        let tip = ArrowTip { point: initial, adjacent: initial, elbowed: true, bare }
+        return snap_tip(tip, e, scene, options.zoom, .None, options.is_midpoint_snapping_enabled)
+    }
+    get_global_fixed_point_for_bindable_element(fixed ?? geo.Point.ZERO, e, scene)
+}
+
+/// `getBindPointHeading`.
+priv fn bind_point_heading(p: geo.Point, other: geo.Point, element: Option<view model.Element>, scene: model.Scene, zoom: f64) -> Heading {
+    let aabb = if element is .Some(e) {
+        let d = distance_to_element(e, scene, p)
+        aabb_for_element(e, scene, Offsets { top: d, right: d, bottom: d, left: d })
+    } else {
+        geo.Bounds {}
+    }
+    get_heading_for_elbow_arrow_snap(p, other, element, aabb, p, scene, zoom)
+}
+
+priv fn box_around(p: geo.Point) -> geo.Bounds { geo.Bounds { x1: p.x - 2.0, y1: p.y - 2.0, x2: p.x + 2.0, y2: p.y + 2.0 } }
+
+/// `getElbowArrowData` for the arrow at `at` whose first and last points become `first` and `last`.
+priv fn get_elbow_arrow_data(
+    at: geo.Point,
+    start_end: ElbowEnd,
+    end_end: ElbowEnd,
+    first: geo.Point,
+    last: geo.Point,
+    bare: bool,
+    scene: model.Scene,
+    options: ElbowOptions,
+) -> ElbowData from { start_end, end_end, scene } {
+    let orig_start = first.add(at)
+    let orig_end = last.add(at)
+    let start_inside = options.start_inside ?? start_end.inside
+    let end_inside = options.end_inside ?? end_end.inside
+    // A start that is not dragged but goes from inside back to orbiting orbits the shape it is bound to.
+    let start_reverts = options.start_inside == .Some(false) && options.end_inside.is_some()
+
+    let start_element = start_end.element
+    let end_element = end_end.element
+    if options.is_dragging && options.is_binding_enabled {
+        start_element = if start_inside {
+            .None
+        } else if start_reverts && start_end.fixed.is_some() {
+            start_end.element
+        } else {
+            hovered_element(orig_start, scene, options.zoom)
+        }
+        end_element = if end_inside { .None } else { hovered_element(orig_end, scene, options.zoom) }
+    }
+
+    // An inside end that is not dragged stays pinned to its fixed point; a dragged one stays where it is.
+    let pinned = ElbowOptions { is_dragging: false, ..options }
+    let pins_start = start_inside && options.is_dragging && options.start_inside.is_none() && start_end.element.is_some()
+    let pins_end = end_inside && options.is_dragging && options.end_inside.is_none() && end_end.element.is_some()
+    let start = if pins_start {
+        elbow_end_point(orig_start, start_end.fixed, start_end.element, scene, pinned, false, bare)
+    } else {
+        elbow_end_point(orig_start, start_end.fixed, start_element, scene, options, start_reverts || options.is_binding_enabled, bare)
+    }
+    let end = if pins_end {
+        elbow_end_point(orig_end, end_end.fixed, end_end.element, scene, pinned, false, bare)
+    } else {
+        elbow_end_point(orig_end, end_end.fixed, end_element, scene, options, options.is_binding_enabled, bare)
+    }
+    // Routes start right where inside ends are, so what they are in is not routed around.
+    if start_inside { start_element = .None }
+    if end_inside { end_element = .None }
+
+    let start_heading = bind_point_heading(start, end, start_element, scene, options.zoom)
+    let end_heading = bind_point_heading(end, start, end_element, scene, options.zoom)
+    let start_box = box_around(start)
+    let end_box = box_around(end)
+    let overlap = point_inside_bounds(start, padded_box(end_element, end_heading, end_box, scene))
+        || point_inside_bounds(end, padded_box(start_element, start_heading, start_box, scene))
+    let start_bounds = if overlap { start_box } else { tight_box(start_element, start_heading, start_end.arrowhead.is_some(), start_box, scene) }
+    let end_bounds = if overlap { end_box } else { tight_box(end_element, end_heading, end_end.arrowhead.is_some(), end_box, scene) }
+    let common = start_bounds.union(end_bounds)
+    let free = start_element.is_none() && end_element.is_none()
+    let aabbs = generate_dynamic_aabbs(
+        start_bounds,
+        end_bounds,
+        common,
+        room_ahead(start_heading, start_end.arrowhead.is_some(), overlap, free),
+        room_ahead(end_heading, end_end.arrowhead.is_some(), overlap, free),
+        overlap,
+        if start_element is .Some(e) { aabb_for_element(e, scene) } else { start_bounds },
+        if end_element is .Some(e) { aabb_for_element(e, scene) } else { end_bounds },
+    )
+    ElbowData {
+        aabbs
+        common
+        start
+        start_heading
+        start_dongle: get_dongle_position(aabbs[0], start_heading, start)
+        start_element
+        end
+        end_heading
+        end_dongle: get_dongle_position(aabbs[1], end_heading, end)
+        end_element
+    }
+}
+
+/// The element's box with the padding arrows keep, or `otherwise` without an element.
+priv fn padded_box(element: Option<view model.Element>, heading: Heading, otherwise: geo.Bounds, scene: model.Scene) -> geo.Bounds {
+    let .Some(e) = element else { return otherwise }
+    aabb_for_element(e, scene, offset_from_heading(heading, BASE_PADDING, BASE_PADDING))
+}
+
+/// The element's box with just enough room on the arrow's side, or `otherwise` without an element.
+priv fn tight_box(element: Option<view model.Element>, heading: Heading, has_arrowhead: bool, otherwise: geo.Bounds, scene: model.Scene) -> geo.Bounds {
+    let .Some(e) = element else { return otherwise }
+    let gap = get_binding_gap(e.stroke_width)
+    aabb_for_element(e, scene, offset_from_heading(heading, if has_arrowhead { gap * 6.0 } else { gap * 2.0 }, 1.0))
+}
+
+/// How far an end's box may grow when nothing is in the way.
+priv fn room_ahead(heading: Heading, has_arrowhead: bool, overlap: bool, free: bool) -> Offsets {
+    if overlap { return offset_from_heading(heading, if free { 0.0 } else { BASE_PADDING }, 0.0) }
+    let taken = if has_arrowhead { BASE_BINDING_GAP * 6.0 } else { BASE_BINDING_GAP * 2.0 }
+    offset_from_heading(heading, if free { 0.0 } else { BASE_PADDING - taken }, BASE_PADDING)
+}
+
+/// `segmentCrossesBounds`, for a segment along an axis.
+priv fn segment_crosses_bounds(a: geo.Point, b: geo.Point, bounds: geo.Bounds) -> bool {
+    do_bounds_intersect(geo.Bounds.EMPTY.include(a).include(b), bounds)
+}
+
+/// `getSimpleRoute`: the route between two bound elements with one corner, or with two when the arrow leaves and
+/// enters them heading the same way, if it is clear of both and leaves its arrowheads room.
+priv fn get_simple_route(
+    d: ElbowData,
+    start_arrowhead: Option<model.Arrowhead>,
+    end_arrowhead: Option<model.Arrowhead>,
+    scene: model.Scene,
+) -> Option<Vec<geo.Point>> {
+    let .Some(start_element) = d.start_element else { return .None }
+    let .Some(end_element) = d.end_element else { return .None }
+    let one_corner = d.start_heading.is_horizontal() != d.end_heading.is_horizontal()
+    if start_element.id == end_element.id || !one_corner && d.start_heading != d.end_heading.flip() { return .None }
+
+    let out = d.start_heading.vector()
+    let in_ = d.end_heading.vector()
+    let ahead = (d.end.x - d.start.x) * out.x + (d.end.y - d.start.y) * out.y
+    let first_leg = ahead
+    let last_leg = (d.start.x - d.end.x) * in_.x + (d.start.y - d.end.y) * in_.y
+    if !one_corner {
+        // Halfway, unless that leaves the only arrowhead less than the padding and the other end can spare some.
+        first_leg = ahead / 2.0
+        if start_arrowhead.is_none() != end_arrowhead.is_none() {
+            let arrowhead_leg = geo.js.max(ahead / 2.0, geo.js.min(BASE_PADDING, ahead - ELBOW_ARROW_CORNER_RADIUS * 2.0))
+            first_leg = if start_arrowhead.is_some() { arrowhead_leg } else { ahead - arrowhead_leg }
+        }
+        last_leg = ahead - first_leg
+    }
+    if first_leg <= shortest_leg(start_arrowhead) || last_leg <= shortest_leg(end_arrowhead) { return .None }
+
+    let first_turn = geo.pt(d.start.x + out.x * first_leg, d.start.y + out.y * first_leg)
+    let last_turn = geo.pt(d.end.x + in_.x * last_leg, d.end.y + in_.y * last_leg)
+    let start_bounds = gapped_box(start_element, scene)
+    let end_bounds = gapped_box(end_element, scene)
+    if segment_crosses_bounds(d.start, first_turn, end_bounds)
+        || segment_crosses_bounds(first_turn, last_turn, start_bounds)
+        || segment_crosses_bounds(first_turn, last_turn, end_bounds)
+        || segment_crosses_bounds(last_turn, d.end, start_bounds) {
+        return .None
+    }
+    .Some([d.start, first_turn, last_turn, d.end])
+}
+
+/// A leg has to keep its corner rounded and fit its arrowhead.
+priv fn shortest_leg(arrowhead: Option<model.Arrowhead>) -> f64 {
+    geo.js.max(ELBOW_ARROW_CORNER_RADIUS / 2.0, if arrowhead is .Some(head) { get_arrowhead_size(head) } else { 0.0 })
+}
+
+priv fn gapped_box(e: model.Element, scene: model.Scene) -> geo.Bounds {
+    let gap = get_binding_gap(e.stroke_width)
+    aabb_for_element(e, scene, Offsets { top: gap, right: gap, bottom: gap, left: gap })
+}
+
+/// `getElbowArrowGridRoute`: the route that keeps a padding around the elements it connects.
+priv fn get_grid_route(d: ElbowData, start_is_bound: bool) -> Option<Vec<geo.Point>> {
+    let grid = calculate_grid(d.aabbs[..], d.start_dongle, d.start_heading, d.end_dongle, d.end_heading, d.common)
+    let start_dongle = node_at(grid, d.start_dongle)
+    let end_dongle = node_at(grid, d.end_dongle)
+    // The true ends must not be stepped on.
+    let end_node = node_at(grid, d.end)
+    if end_node is .Some(n) {
+        if d.end_element.is_some() { grid.nodes[n].closed = true }
+    }
+    let start_node = node_at(grid, d.start)
+    if start_node is .Some(n) {
+        if start_is_bound { grid.nodes[n].closed = true }
+    }
+    let overlap = start_dongle.is_some() && end_dongle.is_some()
+        && (point_inside_bounds(d.start_dongle, d.aabbs[1]) || point_inside_bounds(d.end_dongle, d.aabbs[0]))
+    let .Some(from) = (if start_dongle.is_some() { start_dongle } else { start_node }) else { return .None }
+    let .Some(to) = (if end_dongle.is_some() { end_dongle } else { end_node }) else { return .None }
+    let .Some(path) = astar(from, to, mut grid, d.start_heading, d.end_heading, d.aabbs[0..if overlap { 0 } else { 2 }]) else { return .None }
+    let points: Vec<geo.Point> = Vec.with_capacity(path.len() + 2)
+    if start_dongle.is_some() { points.push(d.start) }
+    for p in path { points.push(p) }
+    if end_dongle.is_some() { points.push(d.end) }
+    .Some(points)
+}
+
+/// `getElbowArrowRoute`, in the scene. Empty when there is no way through, where upstream throws.
+priv fn get_elbow_arrow_route(
+    d: ElbowData,
+    start_arrowhead: Option<model.Arrowhead>,
+    end_arrowhead: Option<model.Arrowhead>,
+    start_is_bound: bool,
+    scene: model.Scene,
+) -> Vec<geo.Point> {
+    if get_simple_route(d, start_arrowhead, end_arrowhead, scene) is .Some(route) { return corner_points(without_short_segments(route)) }
+    if get_grid_route(d, start_is_bound) is .Some(route) { return corner_points(without_short_segments(route)) }
+    []
+}
+
+priv fn runs_across(a: geo.Point, b: geo.Point) -> bool { (a.y - b.y).abs() < (a.x - b.x).abs() }
+
+/// `getElbowArrowCornerPoints`: leaves out the points between collinear segments.
+priv fn corner_points(points: [geo.Point]) -> Vec<geo.Point> {
+    let n = points.len()
+    if n < 2 { return points.to_vec() }
+    let previous = runs_across(points[0], points[1])
+    let out: Vec<geo.Point> = [points[0]]
+    for i in 1..n - 1 {
+        let next = runs_across(points[i], points[i + 1])
+        if previous != next { out.push(points[i]) }
+        previous = next
+    }
+    out.push(points[n - 1])
+    out
+}
+
+/// `removeElbowArrowShortSegments`.
+priv fn without_short_segments(points: [geo.Point]) -> Vec<geo.Point> {
+    let n = points.len()
+    if n < 4 { return points.to_vec() }
+    [points[i] for i in 0..n if i == 0 || i == n - 1 || geo.point_distance(points[i - 1], points[i]) > DEDUP_THRESHOLD]
+}
+
+/// `normalizeArrowElementUpdate`: the update placing the arrow along `route`, given in the scene. None for an empty
+/// route, where upstream throws.
+priv fn normalize_arrow_element_update(
+    route: [geo.Point],
+    move fixed_segments: Option<Vec<model.FixedSegment>>,
+    start_is_special: Option<bool>,
+    end_is_special: Option<bool>,
+) -> Option<model.ElementUpdate> {
+    if route.len() == 0 { return .None }
+    let origin = route[0]
+    let back = origin.scale(-1.0)
+    let points: Vec<geo.Point> = Vec.with_capacity(route.len())
+    for p in route {
+        let q = p.add(back)
+        points.push(geo.pt(geo.clamp(q.x, -MAX_POS, MAX_POS), geo.clamp(q.y, -MAX_POS, MAX_POS)))
+    }
+    let size = geo.get_size_from_points(points)
+    let keeps_fixed = if fixed_segments is .Some(segments) { segments.len() > 0 } else { false }
+    .Some(model.ElementUpdate {
+        x: .Some(geo.clamp(origin.x, -MAX_POS, MAX_POS))
+        y: .Some(geo.clamp(origin.y, -MAX_POS, MAX_POS))
+        width: .Some(size.width)
+        height: .Some(size.height)
+        points: .Some(move points)
+        fixed_segments: .Some(if keeps_fixed { move fixed_segments } else { .None })
+        start_is_special: .Some(start_is_special)
+        end_is_special: .Some(end_is_special)
+    })
+}
+
+/// `validateElbowPoints`: whether every segment runs along an axis, give or take.
+pub fn validate_elbow_points(points: [geo.Point], tolerance: f64 = 1.0) -> bool {
+    for i in 1..points.len() {
+        let a = points[i - 1]
+        let b = points[i]
+        if !((b.x - a.x).abs() < tolerance || (b.y - a.y).abs() < tolerance) { return false }
+    }
+    true
+}
