@@ -8,7 +8,7 @@ const fonts = resolve(import.meta.dir, "../app/typeface/fixtures/color");
 const paints: string[] = JSON.parse(readFileSync(join(fonts, "paints.json"), "utf8"));
 const at = (names: string[]) => names.map((name, i) => ({ name, text: String.fromCodePoint(0xe000 + i) }));
 const pages = [
-  { file: "bitmaps", size: 109, room: 150, x: 8, y: 118, glyphs: ["😀", "👍", "👍🏽", "🇺🇸", "❤️"].map(text => ({ name: text, text })) },
+  { file: "NotoColorEmoji", size: 109, room: 150, x: 8, y: 118, glyphs: ["😀", "👍", "👍🏽", "🇺🇸", "❤️"].map(text => ({ name: text, text })) },
   { file: "layers", size: 64, room: 72, x: 4, y: 58, glyphs: at(["one", "two", "three", "plain"]) },
   { file: "paints", size: 64, room: 72, x: 4, y: 58, glyphs: at(paints) },
   // FreeType doesn't follow a bitmap that says it is the same as another, so the second is left out.
@@ -29,5 +29,5 @@ const drawn = await inBrowser<typeof pages, string[][]>(pages, `
     }));
   }
   return out;
-`, ["bitmaps", "layers", "paints", "strikes"].map(family => ({ family, uri: join(fonts, `${family}.ttf`), descriptors: {} })));
+`, ["NotoColorEmoji", "layers", "paints", "strikes"].map(family => ({ family, uri: join(fonts, `${family}.ttf`), descriptors: {} })));
 writeFixture("typeface", "color/drawn", pages.map(({ glyphs, ...page }, i) => ({ ...page, glyphs: glyphs.map((glyph, j) => ({ ...glyph, png: drawn[i]![j] })) })));
