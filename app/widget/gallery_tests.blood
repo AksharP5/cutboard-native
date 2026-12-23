@@ -26,6 +26,13 @@ struct Gallery {
     mix: Mix = Mix { hue: 0.58, saturation: 0.7, value: 0.8, alpha: 0.6 }
     is_open: bool = true
     log: Vec<str> = []
+    order: Vec<u64> = [0, 1, 2, 3, 4]
+    x: f64 = 412.25
+    zoom: f64 = 100.0
+    font: u64 = 1
+    toast: str = ""
+    /// The time in tests that drive this.
+    clock: f64 = 0.0
 }
 
 priv const TOOLS: [(str, Icon, str); 11] = [
@@ -54,13 +61,17 @@ fn properties(mut g: Gallery, mut ui: Ui) {
         section(mut ui, "Stroke", 4.0) { ui =>
             ui.row(w: .Fill, h: .Px(34.0), justify: .Between) { ui =>
                 let colors: [u32] = [0x1e1e1e, 0xe03131, 0x2f9e44, 0x1971c2, 0xf08c00]
-                let _ = ui.strip("Top picks", [1, 2, 3, 4, 5], gap: 5.0) { ui, i => { let _ = ui.swatch("#${i}", hex(colors[i]), is_on: i == 0, roves: true) } }
+                let order = g.order.clone()
+                let done = ui.strip("Top picks", order, gap: 5.0) { ui, i => { let _ = ui.swatch("#${order[i]}", hex(colors[order[i]]), is_on: order[i] == 0, roves: true) } }
+                if done.moved is .Some((from, to)) {
+                    let it = g.order[from]
+                    let _ = try g.order.remove(from)
+                    let _ = try g.order.insert(to, it)
+                }
                 ui.separator(length: .Px(16.0), is_upright: true)
                 if ui.swatch("Stroke", hex(0x1e1e1e), size: .Trigger, opens: .Some(g.is_popover_open)) { g.is_popover_open = !g.is_popover_open }
             }
         }
-        let anchor = ui.id("Stroke")
-        let _ = anchor
         section(mut ui, "Background", 4.0) { ui =>
             ui.row(w: .Fill, h: .Px(34.0), justify: .Between) { ui =>
                 let _ = ui.swatch("transparent", CLEAR, is_on: true)
@@ -87,13 +98,15 @@ fn properties(mut g: Gallery, mut ui: Ui) {
     }
 }
 
-fn numbers(mut ui: Ui) {
+fn numbers(mut g: Gallery, mut ui: Ui) {
     ui.island(Box { key: "stats", w: .Px(204.0), pad: Pad.all(12.0), gap: 5.0 }) { ui =>
         ui.row(w: .Fill, justify: .Between) { ui =>
             ui.text("Properties", size: 18.0, weight: .Bold)
             ui.icon(Icon.Close)
         }
-        let _ = ui.number_input("X", .Some(412.25), label: "X")
+        let x = ui.number_input("X", .Some(g.x), label: "X")
+        if x.dragged is .Some((_, step)) { g.x += step }
+        if x.typed is .Some(to) { g.x = to }
         let _ = ui.number_input("W", .None, label: "W")
         let _ = ui.number_input("Angle", .Some(45.0), icon: .Some(Icon.Angle), unit: "°")
         let _ = ui.number_input("Zoom", .Some(100.0), label: "Z", unit: "%", disabled: true)
@@ -116,8 +129,8 @@ fn buttons(mut ui: Ui) {
             let _ = ui.button("Off", skin: .Filled(.Primary), disabled: true)
         }
         ui.row(gap: 8.0) { ui =>
-            let _ = ui.button("Cancel", skin: .Action(.None))
-            let _ = ui.button("Confirm", skin: .Action(.Some(.Danger)))
+            let _ = ui.button("Discard", skin: .Action(.None))
+            let _ = ui.button("Remove", skin: .Action(.Some(.Danger)))
             let _ = ui.button("Save", skin: .Action(.Some(.Primary)))
         }
         ui.row(gap: 12.0) { ui =>
@@ -164,10 +177,11 @@ fn writing(mut g: Gallery, mut ui: Ui) {
             let query = ""
             let _ = ui.quick_search("Quick search", mut query)
             let _ = ui.virtual_list(Box { key: "fonts", w: .Fill, h: .Px(120.0), pad: Pad.all(4.0) }, 200, 32.0) { ui, i =>
-                let _ = ui.list_row("Font ${i}", h: .Px(32.0), is_on: i == 1, radius: 6.0, gap: 8.0) { ui =>
+                let is_picked = ui.list_row("Font ${i}", h: .Px(32.0), is_on: i == g.font, radius: 6.0, gap: 8.0) { ui =>
                     ui.icon(Icon.FontFamilyNormal)
-                    ui.text("Font ${i}")
+                    ui.text("Font ${i}", is_hidden: true)
                 }
+                if is_picked { g.font = i }
             }
         }
     }
@@ -232,7 +246,7 @@ fn gallery(mut g: Gallery, mut ui: Ui) {
         ui.row(gap: 24.0, align: .Start) { ui =>
             properties(mut g, mut ui)
             ui.column(gap: 16.0) { ui =>
-                numbers(mut ui)
+                numbers(mut g, mut ui)
                 buttons(mut ui)
             }
             choosing(mut g, mut ui)
@@ -240,6 +254,7 @@ fn gallery(mut g: Gallery, mut ui: Ui) {
         }
     }
     aside(mut g, mut ui)
+    if !g.toast.is_empty() { if ui.toast(g.toast, action: "Undo it").closed { g.toast = "" } }
     g.is_dialog_open = ui.dialog(g.is_dialog_open, "Clear canvas", size: .Small) { ui =>
         ui.text("This will clear the whole canvas. Are you sure?", size: 16.0)
         ui.block(h: .Px(16.0))
