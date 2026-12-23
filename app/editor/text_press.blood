@@ -99,8 +99,29 @@ priv fn text_editor_move(mut e: Editor, event: Pointer, at: geo.Point) -> bool {
     e.pointers.position = geo.pt(event.x, event.y)
     e.sync_modifiers(event.mods)
     e.pointers.coords = .Some(at)
-    e.set_cursor(.Text)
+    prime_cursor_around_edited_text(mut e, at)
     true
+}
+
+/// `primeCursorAroundEditedText`: gives the canvas the cursor that the pointer needs where it would leave the text, of
+/// a side if one is nearest.
+priv fn prime_cursor_around_edited_text(mut e: Editor, p: geo.Point) {
+    let .Some(i) = edited_free_text(e) else { return }
+    let x = e.scene.elements[i]
+    let at = geo.point_rotate_rads(p, geo.pt(x.x + x.width / 2.0, x.y + x.height / 2.0), -x.angle)
+    let to_left = at.x - x.x
+    let to_right = x.x + x.width - at.x
+    if geo.js.min(to_left, to_right) < geo.js.min(at.y - x.y, x.y + x.height - at.y) {
+        if shape.get_cursor_for_resizing_element(.Some(x), if to_left < to_right { .W } else { .E }) is .Some(c) { e.set_cursor(Cursor.of(c)) }
+        return
+    }
+    e.reset_cursor()
+}
+
+/// What the pointer looks like: over the text being edited it is always the one for text.
+pub fn Editor.visible_cursor(e: Editor) -> Cursor {
+    let p = e.pointers.position
+    if is_over_edited_text(e, e.state.to_scene(p.x, p.y)) { .Text } else { e.cursor.shown.clone() }
 }
 
 priv fn text_editor_up(mut e: Editor, is_release: bool) -> bool {
@@ -117,8 +138,9 @@ priv fn text_editor_up(mut e: Editor, is_release: bool) -> bool {
     }
 }
 
-/// The free text being edited: only its sides can be pulled.
+/// `getEditedTextResizableFromSides`: the free text being edited.
 priv fn edited_free_text(e: Editor) -> Option<u64> {
+    if e.ui.form_factor is .Phone && e.ui.is_mobile_device { return .None }
     let i = e.find(e.state.editing_text_element)?
     if is_free_text(e.scene.elements[i]) && e.scene.elements[i].container_id.is_none() { .Some(i) } else { .None }
 }

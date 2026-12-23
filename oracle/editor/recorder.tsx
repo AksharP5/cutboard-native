@@ -5,6 +5,7 @@
 import React from "react";
 import { vi } from "vitest";
 import { reseed, setDateTimeForTests } from "@excalidraw/common";
+import { newElementWith, syncInvalidIndices } from "@excalidraw/element";
 import { CaptureUpdateAction } from "@excalidraw/history";
 import type { ExcalidrawElement } from "@excalidraw/element/types";
 
@@ -29,7 +30,10 @@ type PointerOptions = {
   /** 2 for the second press of a double click; the browser then says so after the release */
   clicks?: number;
   wait?: number;
+  /** what the pointer is over, if not the canvas: the text being edited */
+  on?: "text";
 };
+type Rect = readonly [left: number, top: number, right: number, bottom: number];
 type Step = { do: string; wait?: number; [key: string]: unknown };
 type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 type Record_ = { [key: string]: Json };
@@ -71,6 +75,8 @@ export class Recorder {
 
   get h() { return h; }
   get canvas() { return GlobalTestState.interactiveCanvas; }
+  /** The text area over the text being edited. */
+  get typing() { return document.querySelector<HTMLTextAreaElement>("textarea.excalidraw-wysiwyg"); }
   /** The live elements of the scene, in order. */
   get elements() { return h.elements.filter(element => !element.isDeleted); }
 
@@ -90,6 +96,19 @@ export class Recorder {
       return Object.fromEntries(Object.entries(value).filter(([, v]) => v !== undefined).map(([k, v]) => [k, this.rename(v)]));
     }
     return value as Json;
+  }
+
+  /** Whether the mouse is over the text area, which shows a cursor of its own. */
+  private isOverTyping() {
+    const area = this.typing;
+    const [, x, y, degrees, zoom, dx] = /^translate\((\S+)px, (\S+)px\) rotate\((\S+)deg\) scale\((\S+)\) translate\((\S+)px/.exec(area?.style.transform ?? "")?.map(Number) ?? [];
+    if (!area || x === undefined) return false;
+    const angle = (degrees! * Math.PI) / 180;
+    const { x: px, y: py } = h.app.viewport.lastPosition;
+    const [u, v] = [px - x, py - y!];
+    const left = (u * Math.cos(angle) + v * Math.sin(angle)) / zoom! - dx!;
+    const top = (v * Math.cos(angle) - u * Math.sin(angle)) / zoom!;
+    return left >= 0 && top >= 0 && left <= parseFloat(area.style.width) && top <= parseFloat(area.style.height);
   }
 
   private state(): Record_ {
@@ -138,7 +157,9 @@ export class Recorder {
       cursorButton: s.cursorButton,
       scrolledOutside: s.scrolledOutside,
       erasing: [...app.elementsPendingErasure].map(this.named).sort(),
-      cursor: cursorName(this.canvas.style.cursor),
+      cursor: this.isOverTyping() ? "text" : cursorName(this.canvas.style.cursor),
+      typed: this.typing?.value,
+      textHover: s.textToolHover ? [s.textToolHover.type, s.textToolHover.elementId, (s.textToolHover as { anchor?: string }).anchor ?? null] : null,
     }) as Record_;
   }
 
@@ -189,10 +210,11 @@ export class Recorder {
     this.after.push(entry);
   }
 
-  private async step(step: Step, play: () => void) {
+  /** Each event of a step is seen by React before the next one comes, as in the browser. */
+  private async step(step: Step, ...events: (() => void)[]) {
     const { wait } = step;
     if (wait) await act(async () => { await vi.advanceTimersByTimeAsync(wait); });
-    act(play);
+    for (const event of events) act(event);
     await act(async () => { await vi.advanceTimersByTimeAsync(0); });
     this.steps.push(JSON.parse(JSON.stringify(step)));
     this.note();
@@ -209,8 +231,10 @@ export class Recorder {
       button: phase === "move" ? -1 : button, ...held(mods),
     };
     const touch = { identifier: id, clientX: x, clientY: y, target: this.canvas };
+    const { typing } = this;
+    const canvas = (options.on && typing) || this.canvas;
+    const isClick = phase === "up" && device !== "touch" && button === 0;
     await this.step({ do: phase, x, y, ...options }, () => {
-      const { canvas } = this;
       if (phase === "down") {
         this.clicks = clicks;
         fireEvent.pointerDown(canvas, event);
@@ -229,15 +253,18 @@ export class Recorder {
         if (device === "touch") {
           this.fingers.delete(id);
           fireEvent.touchEnd(canvas, { touches: [...this.fingers.values()], changedTouches: [touch] });
-        } else if (button === 0) {
-          fireEvent.click(canvas, { ...event, detail: this.clicks });
-          if (this.clicks === 2) fireEvent.doubleClick(canvas, { ...event, detail: 2 });
         }
       }
       if (phase === "cancel") {
         this.fingers.delete(id);
         fireEvent.pointerCancel(canvas, event);
       }
+    }, () => {
+      // A press beside the text area takes the keyboard from it, which jsdom leaves out.
+      if (phase === "down" && !options.on && typing?.isConnected) h.app.focusContainer();
+      if (isClick) fireEvent.click(canvas, { ...event, detail: this.clicks });
+    }, () => {
+      if (isClick && this.clicks === 2) fireEvent.doubleClick(canvas, { ...event, detail: 2 });
     });
   }
 
@@ -285,8 +312,9 @@ export class Recorder {
     const code = options.code ?? codeOf(key);
     return this.step({ do: "key", key, ...options, code }, () => {
       const event = { key, code, ...held(options.mods) };
-      if (options.up) fireEvent.keyUp(document, event);
-      else fireEvent.keyDown(document, event);
+      const target = this.typing ?? document;
+      if (options.up) fireEvent.keyUp(target, event);
+      else fireEvent.keyDown(target, event);
     });
   }
 
@@ -295,6 +323,70 @@ export class Recorder {
     await this.key(key, options);
     const { wait: _, ...rest } = options;
     await this.key(key, { ...rest, up: true });
+  }
+
+  /** Types into the text being edited: `text` takes the place of its selection, as the browser does by itself. */
+  type(text: string) {
+    return this.step({ do: "type", text }, () => {
+      const area = this.typing!;
+      area.setRangeText(text, area.selectionStart, area.selectionEnd, "end");
+      fireEvent.input(area);
+    });
+  }
+
+  /** Selects a part of the text being edited, in UTF-16 units; all of it when not told. */
+  select(from = 0, to = this.typing!.value.length) {
+    const count = (end: number) => new TextEncoder().encode(this.typing!.value.slice(0, end)).length;
+    return this.step({ do: "select", from: count(from), to: count(to) }, () => { this.typing!.setSelectionRange(from, to); });
+  }
+
+  /** Writes down where the caret of the text being edited is. Only what upstream itself moves is right in jsdom. */
+  caret() {
+    const { value, selectionStart, selectionEnd } = this.typing!;
+    const count = (end: number) => new TextEncoder().encode(value.slice(0, end)).length;
+    return this.step({ do: "caret", from: count(selectionStart), to: count(selectionEnd) }, () => {});
+  }
+
+  /** Pastes into the text being edited. `elements` is our own clipboard format, which goes along as plain text too. */
+  async paste(text: string, elements = "") {
+    const types = ["text/plain", ...(elements ? ["application/vnd.excalidraw.clipboard+json"] : [])];
+    const data = () => elements || text;
+    const items = types.map(type => ({ kind: "string", type, getAsString: (done: (value: string) => void) => done(data()) }));
+    await this.step({ do: "paste", text, elements }, () => {
+      const area = this.typing!;
+      const isUnhandled = fireEvent.paste(area, { clipboardData: { types, items, files: [], getData: data } });
+      if (!isUnhandled) return;
+      area.setRangeText(text, area.selectionStart, area.selectionEnd, "end");
+      fireEvent.input(area);
+    });
+  }
+
+  /** The keyboard goes somewhere else in the page: to a field, or a dialog. */
+  leave() { return this.step({ do: "leave" }, () => { h.app.focusContainer(); }); }
+
+  /** The window goes away and stays the page's active one. */
+  away() { return this.step({ do: "away" }, () => { fireEvent.blur(window); fireEvent.blur(this.typing ?? window); }); }
+
+  /** Something outside changes an element, as a collaborator does. */
+  change(id: string, update: Record<string, unknown>) {
+    return this.step({ do: "change", id: this.named(id), update: this.rename(update) }, () => {
+      const elements = h.elements.map(element => (element.id === id ? newElementWith(element, update as any) : element));
+      h.app.updateScene({ elements, captureUpdate: CaptureUpdateAction.NEVER });
+    });
+  }
+
+  /** Puts panels beside the canvas: `[left, top, right, bottom]` in the window. */
+  panels(panels: { sidebar?: Rect; stats?: Rect; stylesPanel?: Rect }) {
+    return this.step({ do: "panels", ...panels }, () => {
+      document.querySelectorAll("[data-recorder]").forEach(node => node.remove());
+      const container = document.querySelector<HTMLElement>(".excalidraw-container") ?? document.querySelector<HTMLElement>(".excalidraw")!;
+      for (const [name, [left, top, right, bottom]] of Object.entries(panels)) {
+        const node = document.createElement("div");
+        Object.assign(node.dataset, { recorder: "", viewportUi: "side", viewportUiName: name });
+        node.getBoundingClientRect = () => ({ x: left, y: top, left, top, right, bottom, width: right - left, height: bottom - top, toJSON() {} }) as DOMRect;
+        container.prepend(node);
+      }
+    });
   }
 
   tool(tool: ToolType, options: { locked?: boolean } = {}) {
@@ -330,6 +422,9 @@ const codeOf = (key: string) => {
     "\\": "Backslash", Shift: "ShiftLeft", Control: "ControlLeft", Alt: "AltLeft", Meta: "MetaLeft" } as Record<string, string>)[key] ?? key;
 };
 
+// jsdom has no layout: the pointer is over the text area while there is one.
+document.elementFromPoint ??= () => document.querySelector("textarea.excalidraw-wysiwyg") ?? GlobalTestState.interactiveCanvas;
+
 const START = Date.UTC(2026, 0, 1);
 
 /** Runs one case in a fresh editor. */
@@ -341,7 +436,7 @@ export async function record({ name, setup, script }: Case) {
   const container = document.querySelector<HTMLElement>(".excalidraw-container") ?? document.querySelector<HTMLElement>(".excalidraw")!;
   container.getBoundingClientRect = () => ({ x: 0, y: 0, left: 0, top: 0, right: WIDTH, bottom: HEIGHT, width: WIDTH, height: HEIGHT, toJSON() {} }) as DOMRect;
   vi.useFakeTimers({ now: START, toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date", "performance", "requestAnimationFrame", "cancelAnimationFrame"] });
-  const errors: string[] = [];
+  const recorder = new Recorder();
   try {
     act(() => {
       h.app.refreshEditorInterface();
@@ -349,11 +444,10 @@ export async function record({ name, setup, script }: Case) {
     });
     const { elements = [], state = {} } = typeof setup === "function" ? setup() : setup ?? {};
     await act(async () => {
-      h.app.updateScene({ elements, appState: state as any, captureUpdate: CaptureUpdateAction.NEVER });
+      h.app.updateScene({ elements: syncInvalidIndices(elements), appState: state as any, captureUpdate: CaptureUpdateAction.NEVER });
       await vi.advanceTimersByTimeAsync(1000);
     });
     h.history.clear();
-    const recorder = new Recorder();
     const initial = JSON.parse(JSON.stringify(h.elements));
     const before = recorder.begin();
     await script(recorder);
@@ -367,8 +461,8 @@ export async function record({ name, setup, script }: Case) {
       after: recorder.after,
     };
   } catch (error) {
-    errors.push(String((error as Error).stack));
-    throw new Error(`${name}: ${errors.join("\n")}`);
+    const last = recorder.steps.slice(-6).map(step => JSON.stringify(step)).join("\n");
+    throw new Error(`${name}, after\n${last}\n${(error as Error).stack}`);
   } finally {
     vi.useRealTimers();
     unmountComponent();

@@ -169,7 +169,7 @@ priv fn is_asked(mut e: Editor, id: u32) -> bool {
 /// Pastes into the edited text. Of elements only their texts are pasted, and nothing when they have none.
 pub fn text_editor_paste(mut e: Editor, content: ClipboardContent) {
     let words = content.text.clone()
-    if content.elements != "" { if texts_of_elements(content.elements) is .Some(texts) { words = move texts } }
+    if content.elements != "" { words = texts_of_elements(content.elements) ?? "" }
     let words = plain_text(words)
     if words == "" { return }
     e.text_editor.field.preedit = .None
@@ -177,9 +177,11 @@ pub fn text_editor_paste(mut e: Editor, content: ClipboardContent) {
     text_changed(mut e)
 }
 
-/// `getTextFromElements` of our clipboard format, `.None` if it is something else.
+/// `getTextFromElements` of our clipboard formats, `.None` if it is something else.
 priv fn texts_of_elements(json: str) -> Option<str> {
     let .Ok(doc) = try std.json.Value.parse(json) else { return .None }
+    let format = (doc.get_view("type")?).as_str()?
+    if format != "excalidraw" && format != "excalidraw/clipboard" && format != "excalidraw-api/clipboard" { return .None }
     let elements = doc.get_view("elements")?
     if !elements.is_array() { return .None }
     let out: Vec<str> = []
