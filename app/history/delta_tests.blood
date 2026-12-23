@@ -1,0 +1,127 @@
+/// Squashing, unknown properties and scheduling, apart from whole sessions. The squash cases are those of
+/// `tests/history/delta.test.tsx`.
+namespace history
+
+fn moved(kind: ChangeKind, id: str, from: Patch, to: Patch) -> ElementsDelta {
+    let d = ElementsDelta {}
+    d.put(kind, id.clone(), Delta { deleted: Patch { has: from.has, props: from.props.clone() }, inserted: Patch { has: to.has, props: to.props.clone() } })
+    d
+}
+
+fn at_version(version: u64, move prop: Prop, is_deleted: Option<bool>) -> Patch {
+    let p = Patch { has: key_bit(prop.key()) | key_bit(model.KEY_VERSION), props: [move prop, .Version(version)] }
+    if is_deleted is .Some(v) {
+        p.has |= key_bit(model.KEY_IS_DELETED)
+        p.props.push(.IsDeleted(v))
+    }
+    p
+}
+
+fn both(change: Option<view Delta>) -> str {
+    if change is .Some(c) { "${patch_text(c.deleted, .Rectangle)} > ${patch_text(c.inserted, .Rectangle)}" } else { "nothing" }
+}
+
+test "squashing files a change under what happened last and keeps both changes" {
+    let d = moved(.Added, "id1", at_version(1, .X(100.0), .Some(true)), at_version(2, .X(101.0), .Some(false)))
+    d.squash(moved(.Removed, "id2", at_version(1, .X(200.0), .Some(false)), at_version(2, .X(201.0), .Some(true))))
+    d.squash(moved(.Updated, "id3", at_version(1, .X(300.0), .None), at_version(2, .X(301.0), .None)))
+    assert d.added.len() == 1 && d.removed.len() == 1 && d.updated.len() == 1
+    d.squash(moved(.Added, "id2", at_version(2, .Y(200.0), .Some(true)), at_version(3, .Y(201.0), .Some(false))))
+    d.squash(moved(.Removed, "id3", at_version(2, .Y(300.0), .Some(false)), at_version(3, .Y(301.0), .Some(true))))
+    d.squash(moved(.Updated, "id1", at_version(2, .Y(100.0), .None), at_version(3, .Y(101.0), .None)))
+    assert d.added.len() == 2 && d.removed.len() == 1 && d.updated.is_empty()
+    assert both(d.added.get_view("id1")) == "isDeleted=true;version=2;x=100;y=100 > isDeleted=false;version=3;x=101;y=101"
+    assert both(d.added.get_view("id2")) == "isDeleted=true;version=2;x=200;y=200 > isDeleted=false;version=3;x=201;y=201"
+    assert both(d.removed.get_view("id3")) == "isDeleted=false;version=2;x=300;y=300 > isDeleted=true;version=3;x=301;y=301"
+}
+
+test "squashing unites bound elements and selections" {
+    let bound = bound_to("t1", .Text)
+    let d = moved(.Updated, "id1", at_version(1, move bound, .None), at_version(2, bound_to("t2", .Text), .None))
+    d.squash(moved(.Updated, "id1", at_version(2, bound_to("a1", .Arrow), .None), at_version(3, bound_to("a2", .Arrow), .None)))
+    let .Some(change) = d.updated.get_view("id1") else { fail std.NotFound {} }
+    assert [b.id.clone() for b in change.deleted.bound_elements()] == ["t1", "a1"]
+    assert [b.id.clone() for b in change.inserted.bound_elements()] == ["t2", "a2"]
+
+    let first = ObservedAppState { selected_element_ids: ["id1"], locked_multi_selections: ["g1"] }
+    let second = ObservedAppState { selected_element_ids: ["id2"], selected_group_ids: ["g1"], name: .Some("titled") }
+    let third = ObservedAppState { selected_element_ids: ["id3"], selected_group_ids: ["g3", "g2"], name: .Some("titled") }
+    let state = AppStateDelta.calculate(first, second)
+    state.squash(AppStateDelta.calculate(second, third))
+    let ids = APP_SELECTED_ELEMENT_IDS | APP_SELECTED_GROUP_IDS | APP_LOCKED_MULTI_SELECTIONS | APP_NAME
+    assert state.deleted.has == ids && state.inserted.has == ids
+    assert state.deleted.values.selected_element_ids == ["id1", "id2"] && state.inserted.values.selected_element_ids == ["id2", "id3"]
+    assert state.deleted.values.selected_group_ids == ["g1"] && state.inserted.values.selected_group_ids == ["g1", "g2", "g3"]
+    assert state.deleted.values.locked_multi_selections == ["g1"] && state.inserted.values.name == .Some("titled")
+}
+
+fn bound_to(id: str, ty: model.BoundType) -> Prop { .BoundElements(.Some([model.BoundElement { id: id.clone(), ty }])) }
+
+fn commit(mut r: Replay, action: CaptureUpdateAction) {
+    r.store.schedule(action)
+    r.store.commit(mut r.history, r.scene, r.state)
+}
+
+fn toggle(mut r: Replay, undo: bool) {
+    if undo {
+        r.history.undo(mut r.store, mut r.scene, mut r.state, { mut _s, _, _ => {} })
+    } else {
+        r.history.redo(mut r.store, mut r.scene, mut r.state, { mut _s, _, _ => {} })
+    }
+    r.store.commit(mut r.history, r.scene, r.state)
+}
+
+fn json_of(e: model.Element) -> str {
+    let out = std.bytes.Bytes.new()
+    let w = model.ElementWriter.new()
+    w.push(mut out, e, 0)
+    out.into_str() ?? ""
+}
+
+test "undo brings back properties this app does not know" {
+    let text = "{\"id\":\"a\",\"type\":\"rectangle\",\"index\":\"a0\",\"version\":3,\"customData\":{\"tag\":1},\"plugin\":{\"level\":[1]},\"note\":\"x\"}"
+    let r = Replay { scene: model.Scene.new([model.read_element(text)?]) }
+    commit(mut r, .Never)
+    let next = model.read_element("{\"id\":\"a\",\"type\":\"rectangle\",\"index\":\"a0\",\"version\":4,\"versionNonce\":9,\"plugin\":{\"level\":[2]},\"other\":true}")?
+    r.scene.elements[0].extra = next.extra.clone()
+    r.scene.elements[0].custom_data = .None
+    r.scene.touch(0)
+    commit(mut r, .Immediately)
+    toggle(mut r, true)
+    let undone = json_of(r.scene.elements[0])
+    assert undone.contains("\"tag\": 1") && undone.contains("\"note\": \"x\"") && !undone.contains("other")
+    assert read_extra(r.scene.elements[0], "plugin") == read_extra(model.read_element(text)?, "plugin")
+    toggle(mut r, false)
+    let redone = json_of(r.scene.elements[0])
+    assert !redone.contains("tag") && !redone.contains("note") && redone.contains("\"other\": true")
+    assert read_extra(r.scene.elements[0], "plugin") == read_extra(next, "plugin")
+}
+
+test "an update without indices is captured with the ones it will get" {
+    let r = Replay {}
+    r.scene.replace_all_elements([model.Element { id: "a", version_nonce: 1 }, model.Element { id: "b", version_nonce: 2 }])
+    commit(mut r, .Never)
+    let next = r.scene.elements.clone()
+    next.push(model.Element { id: "c", version_nonce: 3 })
+    r.store.schedule_update(.Immediately, mut r.scene, r.state, .Some(next.view_of()), .None)
+    r.scene.replace_all_elements(move next)
+    commit(mut r, .Eventually)
+    assert r.history.undo_stack.len() == 1
+    let .Some(captured) = r.store.snapshot.get("c") else { fail std.NotFound {} }
+    assert captured.index.is_some() && captured.index == r.scene.elements[2].index
+    commit(mut r, .Immediately)
+    assert r.history.undo_stack.len() == 1
+}
+
+test "an image is captured once it has its file" {
+    let r = Replay {}
+    r.scene.replace_all_elements([model.Element { id: "a", ty: .Image, version_nonce: 1 }])
+    commit(mut r, .Immediately)
+    assert r.history.undo_stack.is_empty() && r.store.snapshot.len() == 0
+    r.scene.elements[0].file_id = .Some("file")
+    r.scene.touch(0)
+    commit(mut r, .Immediately)
+    assert r.history.undo_stack.len() == 1
+    toggle(mut r, true)
+    assert r.scene.elements[0].is_deleted
+}
