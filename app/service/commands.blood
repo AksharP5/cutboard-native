@@ -46,29 +46,16 @@ pub fn Commands.find(c: Commands, name: str) -> Option<u64> { c.places.lookup(na
 
 /// The parameters of a call, checked and with what was left out filled in.
 pub fn Command.accept(c: Command, params: std.json.Value) -> std.json.Value fails { Failure } {
-    let given = if params.is_null() { std.json.object().finish() } else { params.clone() }
-    if !given.is_object() { fail failure("INVALID_PARAMS", "The parameters of ${c.name} must be an object.") }
-    check_fields(c.fields, false, given) catch {
+    if !params.is_null() && !params.is_object() { fail failure("INVALID_PARAMS", "The parameters of ${c.name} must be an object.") }
+    let given = Fields.of(params)
+    for f in c.fields {
+        if !f.fallback.is_null() && !given.has(f.name) { given.set(f.name, f.fallback.clone()) }
+    }
+    let out = (move given).finish()
+    check_fields(c.fields, false, out) catch {
         Misfit { path, what } => fail Failure { code: "INVALID_PARAMS", message: "${c.name}: $path $what." }
     }
-    for f in c.fields {
-        if !f.fallback.is_null() && given.get_view(f.name).is_none() { set_field(mut given, f.name, f.fallback.clone()) }
-    }
-    given
-}
-
-/// Sets a field of an object, in place if it is there.
-pub fn set_field(mut object: std.json.Value, name: str, move value: std.json.Value) {
-    if object is .Object { keys, values } {
-        for i in 0..keys.len() {
-            if keys[i] == name {
-                values[i] = move value
-                return
-            }
-        }
-        keys.push(name.clone())
-        values.push(move value)
-    }
+    out
 }
 
 /// `{"commands":[{"name","description","inputSchema"}]}`, the form MCP lists tools in. `hosted` includes the commands

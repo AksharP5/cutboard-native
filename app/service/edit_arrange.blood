@@ -1,0 +1,185 @@
+/// Commands that arrange elements: position and size, groups, locks, alignment and order.
+namespace service
+
+/// Refuses a selection that holds a frame together with some of its children, which can't be measured as one.
+priv fn refuse_frame_with_children(e: editor.Editor, positions: [u64]) fails { Failure } {
+    if shape.frame_and_children_selected_together(e.scene, positions) {
+        fail invalid("A frame and its children can't be placed or sized together; name one or the other.")
+    }
+}
+
+/// The elements as units that move as one: the groups that are selected whole, and the others by themselves.
+priv fn units_of(e: editor.Editor, positions: [u64], has_ids: bool) -> Vec<Vec<u64>> {
+    if has_ids {
+        let state = state_selecting(e, positions)
+        return shape.get_selected_elements_by_group(e.scene, positions, state.editing_group_id, state.selected_group_ids)
+    }
+    shape.get_selected_elements_by_group(e.scene, positions, e.state.editing_group_id, e.state.selected_group_ids)
+}
+
+/// Where a unit is: the corner of its box, or of the element turned with it.
+priv fn corner_of(e: editor.Editor, unit: [u64]) -> geo.Point {
+    if unit.len() > 1 {
+        let b = shape.get_common_bounds(e.scene, unit)
+        return geo.pt(b.x1, b.y1)
+    }
+    let x = e.scene.elements[unit[0]]
+    geo.point_rotate_rads(geo.pt(x.x, x.y), middle(x), x.angle)
+}
+
+priv fn move_unit(mut e: editor.Editor, unit: [u64], by: geo.Point) {
+    if by.x == 0.0 && by.y == 0.0 { return }
+    let drag = shape.ElementsDrag.begin(e.scene, unit)
+    shape.drag_selected_elements(mut e.scene, mut drag, by, geo.Point.ZERO, .None, mut e.fonts)
+}
+
+/// `set_position`
+priv fn set_position(mut e: editor.Editor, p: std.json.Value) -> Vec<str> fails { Failure } {
+    let positions = targets(e, p, false)?
+    refuse_frame_with_children(e, positions)?
+    let value = number_of(p, "value")
+    let is_x = text_of_field(p, "property") == "x"
+    for unit in units_of(e, positions, has_field(p, "ids")) {
+        let at = corner_of(e, unit)
+        move_unit(mut e, unit, if is_x { geo.pt(value - at.x, 0.0) } else { geo.pt(0.0, value - at.y) })
+    }
+    ids_at(e, positions)
+}
+
+/// `set_dimension`
+priv fn set_dimension(mut e: editor.Editor, p: std.json.Value) -> Vec<str> fails { Failure } {
+    let positions = targets(e, p, false)?
+    refuse_frame_with_children(e, positions)?
+    let is_width = text_of_field(p, "property") == "width"
+    let value = geo.js.max((number_of(p, "value") * 100.0).round() / 100.0, model.MIN_WIDTH_OR_HEIGHT)
+    let handle: shape.TransformHandle = if is_width { .E } else { .S }
+    for unit in units_of(e, positions, has_field(p, "ids")) {
+        let originals = shape.Originals.of(e.scene, unit)
+        if unit.len() == 1 {
+            let i = unit[0]
+            let x = e.scene.elements[i]
+            let keeps = x.ty is .Image
+            let ratio = x.width / x.height
+            let size = if is_width {
+                geo.Size { width: value, height: if keeps { value / ratio } else { x.height } }
+            } else {
+                geo.Size { width: if keeps { value * ratio } else { x.width }, height: value }
+            }
+            if x.ty is .Text && !is_width { handle = .Se }
+            if x.ty is .Text && !is_width { size.width = x.width * value / x.height }
+            let options = shape.ResizeOptions { should_maintain_aspect_ratio: keeps }
+            shape.resize_single_element(mut e.scene, originals, i, size, handle, options, mut e.fonts)
+            follow_arrows(mut e, i, Set.new())
+            continue
+        }
+        let b = shape.get_common_bounds(e.scene, unit)
+        let scale = if is_width { value / b.width() } else { value / b.height() }
+        if !scale.is_finite() || scale <= 0.0 { fail invalid("A group without ${if is_width { "width" } else { "height" }} can't be scaled.") }
+        let resize = shape.MultipleResize {
+            size: .Some(geo.Size { width: b.width() * scale, height: b.height() * scale })
+            options: shape.ResizeOptions { should_maintain_aspect_ratio: true }
+        }
+        shape.resize_multiple_elements(mut e.scene, originals, unit, .Se, resize, mut e.fonts)
+    }
+    ids_at(e, positions)
+}
+
+/// `group`: puts the elements in a new group around the ones they are in. Returns its id.
+priv fn group_elements(mut e: editor.Editor, positions: [u64]) -> str {
+    let id = e.scene.env.random_id()
+    for i in positions {
+        let groups = e.scene.elements[i].group_ids.clone()
+        groups.push(id.clone())
+        e.scene.mutate(i, model.ElementUpdate { group_ids: .Some(move groups) })
+    }
+    raise_together(mut e, positions)
+    id
+}
+
+/// The members of a group lie next to each other, where the topmost was.
+priv fn raise_together(mut e: editor.Editor, positions: [u64]) {
+    if positions.is_empty() { return }
+    let last = positions[positions.len() - 1]
+    let members: Set<u64> = Set.new()
+    for i in positions { members.insert(i) }
+    let order: Vec<u64> = [i for i in 0..last + 1 if !members.contains(i)]
+    for i in positions { order.push(i) }
+    for i in last + 1..e.scene.elements.len() { order.push(i) }
+    put_in_order(mut e, order, positions)
+}
+
+/// Rearranges the scene. `moved` are the elements that need new indices.
+priv fn put_in_order(mut e: editor.Editor, order: [u64], moved: [u64]) {
+    let is_same = true
+    for i in 0..order.len() { if order[i] != i { is_same = false } }
+    if is_same { return }
+    let ids: Set<str> = Set.new()
+    for i in moved { ids.insert(e.scene.elements[i].id.clone()) }
+    model.permute(mut e.scene.elements, order)
+    model.sync_moved_indices(mut e.scene.elements, ids, mut e.scene.env)
+    e.scene.replace_all_elements(std.mem.take(mut e.scene.elements))
+}
+
+/// `ungroup`: takes the elements out of their outermost group.
+priv fn ungroup_elements(mut e: editor.Editor, positions: [u64]) {
+    for i in positions {
+        let groups = e.scene.elements[i].group_ids.clone()
+        if groups.is_empty() { continue }
+        groups.truncate(groups.len() - 1)
+        e.scene.mutate(i, model.ElementUpdate { group_ids: .Some(move groups) })
+    }
+}
+
+priv fn axis_of(p: std.json.Value) -> geo.Axis { if text_of_field(p, "axis") == "x" { .X } else { .Y } }
+
+/// `align`
+priv fn align(mut e: editor.Editor, p: std.json.Value) fails { Failure } {
+    let positions = targets(e, p, false)?
+    let position: shape.AlignPosition = match text_of_field(p, "position") {
+        "start" => .Start
+        "end" => .End
+        _ => .Center
+    }
+    let state = state_selecting(e, positions)
+    shape.align_elements(mut e.scene, positions, shape.Alignment { position, axis: axis_of(p) }, .None, state.selected_group_ids, mut e.fonts)
+}
+
+/// `distribute`
+priv fn distribute(mut e: editor.Editor, p: std.json.Value) fails { Failure } {
+    let positions = targets(e, p, false)?
+    if positions.len() < 3 { fail invalid("Distribution needs at least three elements.") }
+    let state = state_selecting(e, positions)
+    shape.distribute_elements(mut e.scene, positions, axis_of(p), .None, state.selected_group_ids, mut e.fonts)
+}
+
+/// `reorder`: labels go with what holds them.
+priv fn reorder(mut e: editor.Editor, p: std.json.Value) fails { Failure } {
+    let positions = targets(e, p, true)?
+    if positions.is_empty() { return }
+    let moved: Set<u64> = Set.new()
+    for i in positions { moved.insert(i) }
+    let count = e.scene.elements.len()
+    let order: Vec<u64> = [i for i in 0..count]
+    match text_of_field(p, "position") {
+        "front" => {
+            order = [i for i in 0..count if !moved.contains(i)]
+            for i in positions { order.push(i) }
+        }
+        "back" => {
+            order = positions.clone()
+            for i in 0..count { if !moved.contains(i) { order.push(i) } }
+        }
+        "forward" => {
+            for back in 1..count {
+                let i = count - 1 - back
+                if moved.contains(order[i]) && !moved.contains(order[i + 1]) { order.swap(i, i + 1) }
+            }
+        }
+        _ => {
+            for i in 1..count {
+                if moved.contains(order[i]) && !moved.contains(order[i - 1]) { order.swap(i, i - 1) }
+            }
+        }
+    }
+    put_in_order(mut e, order, positions)
+}
