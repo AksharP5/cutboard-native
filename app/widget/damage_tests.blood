@@ -1,0 +1,70 @@
+/// What is repainted after each event has to leave the picture a full repaint gives.
+namespace widget
+
+/// The first place two pictures differ, and how far that goes.
+priv fn difference(a: raster.Pixels, b: raster.Pixels, width: u64) -> str {
+    let (x1, y1, x2, y2) = (std.u64.MAX, std.u64.MAX, 0u64, 0u64)
+    let most: i64 = 0
+    for i in 0..a.data.len() / 4 {
+        let k = i * 4
+        if a.data[k] == b.data[k] && a.data[k + 1] == b.data[k + 1] && a.data[k + 2] == b.data[k + 2] { continue }
+        let by: i64 = 0
+        for c in k..k + 3 { by = std.num.max(by, (a.data[c].to_i64() - b.data[c].to_i64()).abs()) }
+        // Where a path starts within the area that is drawn can round the last bit of its coverage another way.
+        if by <= 1 { continue }
+        most = std.num.max(most, by)
+        x1 = std.num.min(x1, i % width)
+        x2 = std.num.max(x2, i % width)
+        y1 = std.num.min(y1, i / width)
+        y2 = std.num.max(y2, i / width)
+    }
+    if x1 == std.u64.MAX { "" } else { "by $most from $x1 $y1 to $x2 $y2" }
+}
+
+/// Moves over, presses and types, and compares after every step and halfway through what moves.
+fn walk(scale: f64, is_rtl: bool) needs { std.sys.Fs, std.tasks.Tasks, std.test.Asserts } fails { std.sys.IoError, NotFound } {
+    let fonts = typeface.Fonts.open("assets/fonts/bundled.ttc")?
+    defer fonts.close()
+    let ui = Ui.new()
+    ui.is_rtl = is_rtl
+    let g = Gallery { toast: "Copied" }
+    let screen = Screen { scale, ..PAGE }
+    let w = (screen.w * scale).to_u32()
+    let h = (screen.h * scale).to_u32()
+    ui.frame(screen, 0.0, mut fonts) { ui => gallery(mut g, mut ui) }
+    let kept = raster.Pixels.new(w, h)
+    let full = raster.Pixels.new(w, h)
+    let _ = ui.take_damage()
+    let renderer = raster.Renderer.new()
+    shoot(mut ui, mut fonts, mut renderer, mut kept, everything(ui))
+    let targets: [(Role, str); 14] = [
+        (.Button, "Rectangle"), (.Button, "Diamond"), (.Radio, "#1"), (.Radio, "Bold"), (.Slider, "Opacity"), (.Button, "Retry"), (.Switch, "Dark mode"), (.Checkbox, "Only selected")
+        (.TextField, "Name"), (.Tab, "Markdown"), (.ListItem, "Font 2"), (.Button, "Main menu"), (.MenuItem, "Preferences"), (.Button, "Zoom")
+    ]
+    let n: u64 = 0
+    for (role, name) in targets {
+        let a = ui.find(role, name) ?? fail NotFound {}
+        let p = geo.pt((a.bounds.x1 + a.bounds.x2) / 2.0, a.bounds.y1 + 14.0)
+        let events: [Event] = [.Pointer(Pointer { x: p.x, y: p.y }), .Pointer(Pointer { phase: .Down, x: p.x, y: p.y }), .Pointer(Pointer { phase: .Up, x: p.x, y: p.y }), .Wheel(Wheel { x: p.x, y: p.y, dy: 45.0, is_precise: true }), .Key(Key { key: "ArrowDown" }), .Text("w")]
+        for event in events {
+            let _ = ui.event(event, ui.now() + 5.0)
+            for wait in [0.0f64, 70.0, 400.0] {
+                let _ = ui.advance(ui.now() + wait)
+                if ui.is_stale() { ui.frame(screen, ui.now(), mut fonts) { ui => gallery(mut g, mut ui) } }
+                let areas = ui.take_damage()
+                for area in areas {
+                    // A renderer that has drawn wider areas before can run out of its mask buffers (app/raster/band.blood).
+                    let once = raster.Renderer.new()
+                    shoot(mut ui, mut fonts, mut once, mut kept, [area])
+                }
+                shoot(mut ui, mut fonts, mut renderer, mut full, everything(ui))
+                n += 1
+                let off = difference(kept, full, w.to_u64())
+                if !off.is_empty() { std.test.fail_msg("$off after $n $name $wait $areas") }
+            }
+        }
+    }
+}
+
+test "partial repaints are exact" { provide { std.sys.Host, std.tasks.PoolTasks } { walk(1.0, false)? } }
+test "partial repaints are exact at one and a half, from right to left" { provide { std.sys.Host, std.tasks.PoolTasks } { walk(1.5, true)? } }

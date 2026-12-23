@@ -13,6 +13,8 @@ struct Scroll {
     inner: f64 = 0.0
     view: f64 = 0.0
     is_wanted: bool = true
+    /// Where the bar was last.
+    bar: geo.Bounds = geo.Bounds {}
 }
 
 /// A finger that scrolls, and the momentum it leaves behind.
@@ -228,6 +230,19 @@ fn Ui.thumb(ui: Ui, i: u64) -> Option<(geo.Bounds, f64)> {
     }
     let x = if ui.is_rtl { r.x1 + b } else { r.x2 - b - BAR }
     .Some((geo.Bounds { x1: x, y1: r.y1 + b + from, x2: x + BAR, y2: r.y1 + b + from + size }, length - size))
+}
+
+/// Repaints the bars that moved or changed.
+fn Ui.compare_bars(mut ui: Ui) {
+    for k in 0..ui.scrolls.len() {
+        let before = ui.scrolls[k].bar
+        let i = ui.index(ui.scrolls[k].id)
+        let now = if i is .Some(i) { if ui.thumb(i) is .Some((t, _)) { t } else { geo.Bounds {} } } else { geo.Bounds {} }
+        if now == before { continue }
+        ui.scrolls[k].bar = now
+        ui.touch(grown(before, 1.0))
+        ui.touch(grown(now, 1.0))
+    }
 }
 
 /// The scrolling box whose bar is at a point.

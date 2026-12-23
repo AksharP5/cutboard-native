@@ -269,7 +269,7 @@ fn gallery(mut g: Gallery, mut ui: Ui) {
 }
 
 /// Paints the whole interface, or the parts of it that `areas` touches, over `pixels`.
-fn shoot(mut ui: Ui, mut fonts: typeface.Fonts, mut pixels: raster.Pixels, areas: [geo.Bounds]) needs { std.tasks.Tasks } {
+fn shoot(mut ui: Ui, mut fonts: typeface.Fonts, mut renderer: raster.Renderer, mut pixels: raster.Pixels, areas: [geo.Bounds]) needs { std.tasks.Tasks } {
     let s = ui.screen().scale
     let rects: Vec<raster.IntRect> = []
     let lists = raster.ListStore.new()
@@ -283,7 +283,6 @@ fn shoot(mut ui: Ui, mut fonts: typeface.Fonts, mut pixels: raster.Pixels, areas
     }
     ui.paint(mut list, whole, lists)
     let images = raster.ImageStore.new()
-    let renderer = raster.Renderer.new()
     renderer.render(list, geo.Affine { a: s, b: 0.0, c: 0.0, d: s, e: 0.0, f: 0.0 }, mut pixels, rects, .Some(if ui.theme.is_dark { hex(0x121212) } else { hex(0xffffff) }), images, lists, Outlines { fonts })
 }
 
@@ -319,7 +318,8 @@ priv fn page(scale: f64, is_dark: bool, state: str, path: str) needs { std.sys.F
     let w = (screen.w * scale).to_u32()
     let h = (screen.h * scale).to_u32()
     let pixels = raster.Pixels.new(w, h)
-    shoot(mut ui, mut fonts, mut pixels, everything(ui))
+    let renderer = raster.Renderer.new()
+    shoot(mut ui, mut fonts, mut renderer, mut pixels, everything(ui))
     let file = std.bytes.Bytes.new()
     file.push_str("P7\nWIDTH ${w}\nHEIGHT ${h}\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n")
     file.push_bytes(pixels.data)
