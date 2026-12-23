@@ -41,6 +41,10 @@ pub struct StaticScene {
     priv height: u32 = 0
     priv drawings: Drawings = Drawings {}
     priv bounds: shape.BoundsCache = shape.BoundsCache.new()
+    /// The bounds of every element in scene order, for finding the visible ones without touching the elements.
+    priv boxes: Vec<geo.Bounds> = []
+    priv boxes_key: Option<(u64, u64, u64, u32)> = .None
+    priv is_lost: bool = false
     priv visible: Vec<u64> = []
     priv items: Vec<Item> = []
     priv shown: Vec<Item> = []
@@ -51,6 +55,14 @@ pub struct StaticScene {
 }
 
 pub fn StaticScene.new() -> StaticScene { StaticScene {} }
+
+/// Call when another document is opened: positions and versions of the old one mean nothing in it.
+pub fn StaticScene.reset(mut s: StaticScene) { s = StaticScene.new() }
+
+/// How many drawings are on screen.
+pub fn StaticScene.drawn(s: StaticScene) -> u64 { s.items.len() }
+/// The picture of the last update was lost: the next one is all new.
+pub fn StaticScene.forget_picture(mut s: StaticScene) { s.is_lost = true }
 
 /// The drawings `list` refers to.
 pub fn StaticScene.lists(s: StaticScene) -> view raster.ListStore { s.drawings.lists }
@@ -72,7 +84,8 @@ pub fn StaticScene.update(
     let height = device_size(state.height, input.dpr)
     let is_dark = state.theme is .Dark
     let background = canvas_background(state.view_background_color, is_dark)
-    s.is_new = s.width != width || s.height != height || s.grid.k() != grid.k() || s.background != background || s.items.is_empty()
+    s.is_new = s.width != width || s.height != height || s.grid.k() != grid.k() || s.background != background || s.items.is_empty() || s.is_lost
+    s.is_lost = false
     s.width = width
     s.height = height
     s.grid = grid
@@ -124,17 +137,34 @@ priv fn StaticScene.refresh_look(mut s: StaticScene, state: model.AppState, inpu
 
 fn is_element(id: Option<str>, e: model.Element) -> bool { if id is .Some(x) { x == e.id } else { false } }
 
+/// `getVisibleCanvasElements`, with room for what is drawn outside of an element's bounds.
+priv fn StaticScene.find_visible(mut s: StaticScene, scene: model.Scene, state: model.AppState) {
+    let n = scene.elements.len()
+    let key = (scene.nonce, scene.structure, n, if n > 0 { scene.elements[n - 1].version_nonce } else { 0u32 })
+    if s.boxes_key != .Some(key) {
+        s.boxes_key = .Some(key)
+        s.boxes.clear()
+        for i in 0..n { s.boxes.push(if scene.elements[i].is_deleted { NOWHERE } else { s.bounds.bounds(scene, i) }) }
+    }
+    let v = shape.Viewport.of(state).visible_scene_bounds()
+    s.visible.clear()
+    for i in 0..n {
+        let b = s.boxes[i]
+        if b.x2 >= v.x1 - CULL_MARGIN && b.x1 <= v.x2 + CULL_MARGIN && b.y2 >= v.y1 - CULL_MARGIN && b.y1 <= v.y2 + CULL_MARGIN {
+            s.visible.push(i)
+        }
+    }
+}
+
+priv const NOWHERE: geo.Bounds = geo.Bounds {
+    x1: std.f64.INFINITY, y1: std.f64.INFINITY, x2: -std.f64.INFINITY, y2: -std.f64.INFINITY
+}
+
 /// `getRenderableElements` and the three layers of `prepareStaticScene`.
 priv fn StaticScene.collect(
     mut s: StaticScene, scene: model.Scene, state: model.AppState, input: SceneInput, mut fonts: typeface.Fonts, images: ImageCache
 ) {
-    let around = shape.Viewport.of(state)
-    around.scroll_x += CULL_MARGIN
-    around.scroll_y += CULL_MARGIN
-    around.width += CULL_MARGIN * 2.0 * state.zoom
-    around.height += CULL_MARGIN * 2.0 * state.zoom
-    s.visible.clear()
-    shape.push_elements_in_viewport(scene, around, mut s.bounds, mut s.visible)
+    s.find_visible(scene, state)
     // The element being drawn comes last, unless it is in a frame.
     let new_at: Option<u64> = .None
     s.visible.retain({ i =>

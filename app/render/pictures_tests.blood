@@ -1,0 +1,95 @@
+/// The scenes of `oracle/render-pixels.ts`, drawn here and by upstream's renderer on Skia.
+namespace render
+
+struct PictureCase { name: str, scene: model.Scene, images: ImageCache, state: model.AppState, dpr: f64, picture: Vec<u8> }
+
+priv fn view_number(v: std.json.Value, key: str) -> f64 {
+    let .Some(x) = v.get_view(key) else { return 0.0 }
+    x.as_f64() ?? 0.0
+}
+
+fn test_state(v: std.json.Value) -> model.AppState {
+    let state = model.AppState {
+        theme: if v.get_view("theme") is .Some(theme) && theme.as_str() == .Some("dark") { .Dark } else { .Light }
+        zoom: view_number(v, "zoom")
+        scroll_x: view_number(v, "scrollX")
+        scroll_y: view_number(v, "scrollY")
+        width: view_number(v, "width")
+        height: view_number(v, "height")
+        grid_mode_enabled: if v.get_view("grid") is .Some(grid) { grid.as_bool() ?? false } else { false }
+        view_background_color: if v.get_view("background") is .Some(color) { color.as_str() ?? "" } else { "#ffffff" }
+    }
+    state.frame_rendering.name = false
+    state
+}
+
+fn read_files(files: model.Files) -> ImageCache {
+    let images = ImageCache.new()
+    for file in files.by_id.values_view() {
+        try { images.insert(file.id, decode_image(file.bytes, file.mime_type)?) } catch { BadImage.Unsupported | BadImage.Unreadable => {} }
+    }
+    images
+}
+
+fn load_pictures() -> Vec<PictureCase>
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, model.InvalidFile }
+{
+    let source: str = std.sys.Fs.read_text("app/render/fixtures/pictures.json")?
+    let cases = std.json.Cursor.new(source)
+    let out: Vec<PictureCase> = []
+    while cases.next_elem()? is .Some(c) {
+        let name = c.field("name")?.as_str()?
+        let doc = model.read_document(std.bytes.to_str(c.field("doc")?.raw()?) ?? "")?
+        let v = std.json.Value.parse(std.bytes.to_str(c.field("view")?.raw()?) ?? "")?
+        let png = c.field("picture")?.as_str()?
+        out.push(PictureCase {
+            name
+            images: read_files(doc.files)
+            scene: model.Scene.new(doc.elements)
+            state: test_state(v)
+            dpr: view_number(v, "dpr")
+            picture: std.enc.base64_decode_vec(png, .Standard) ?? []
+        })
+    }
+    out
+}
+
+/// The mean difference of the channels, and how many pixels per thousand are off by more than 48.
+priv fn difference(a: [u8], b: [u8]) -> (f64, f64) {
+    let sum: u64 = 0
+    let far: u64 = 0
+    for i in 0..a.len() / 4 {
+        let most: i32 = 0
+        for k in 0..3 {
+            let d = a[i * 4 + k].to_i32() - b[i * 4 + k].to_i32()
+            most = std.num.max(most, if d < 0 { -d } else { d })
+        }
+        sum += most.to_u64()
+        if most > 48 { far += 1 }
+    }
+    let pixels = (a.len() / 4).to_f64()
+    (sum.to_f64() / pixels, far.to_f64() * 1000.0 / pixels)
+}
+
+test "scenes look as upstream draws them" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let fonts = typeface.Fonts.open("assets/fonts/bundled.ttc")?
+        defer fonts.close()
+        let wrong: Vec<str> = []
+        let count: u64 = 0
+        for c in load_pictures()? {
+            let canvas = Canvas.new()
+            let input = SceneInput { dpr: c.dpr, clock: shape.LocalTime { now: 1.8e12 } }
+            let _ = canvas.paint(c.scene, c.state, input, mut fonts, c.images)
+            let theirs = image.decode(c.picture, image.Caps.default())?
+            let ours = canvas.picture.to_straight()
+            assert ours.len() == theirs.pixels.len()
+            let (mean, far) = difference(ours, theirs.pixels)
+            if mean > 3.0 || far > 8.0 { wrong.push("${c.name}: mean $mean, far $far") }
+            count += 1
+        }
+        for line in wrong { std.sys.Stdio.write_out("$line\n")? }
+        assert wrong.is_empty()
+        assert count == 30
+    }
+}

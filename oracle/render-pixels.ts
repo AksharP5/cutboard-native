@@ -1,24 +1,28 @@
 /**
  * Draws random scenes with upstream's own renderer and with `app/render`, and compares the pictures.
  *
- *   bun oracle/render-pixels.ts <out dir> <case count> [name filter]
+ *   bun oracle/render-pixels.ts <out dir> <case count> [name filter]     BROWSER=1 to draw upstream's in Chromium, not with Skia
+ *   bun oracle/render-pixels.ts fixture     writes `app/render/fixtures/pictures.json`
  */
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { resolve } from "node:path";
-import { arrayToMap, applyDarkModeFilter } from "@excalidraw/common";
+import { loadImage } from "@napi-rs/canvas";
+import { arrayToMap } from "@excalidraw/common";
 import { getDefaultAppState } from "@excalidraw/excalidraw/appState";
 import { renderStaticScene } from "@excalidraw/excalidraw/renderer/staticScene";
 import { rough } from "@excalidraw/sloppy";
 import { isElementInViewport, updateImageCache } from "@excalidraw/element";
 
 import { createNativeCanvas, renderEnvironment } from "../engine/upstream";
-import { rng } from "./fixture";
+import { rng, writeFixture } from "./fixture";
+import { inBrowser } from "./typeface-browser";
 import { randomScene, sceneMaker } from "./render-scene";
 
-const out = resolve(process.argv[2]!);
-const count = Number(process.argv[3] ?? 20);
+const isFixture = process.argv[2] === "fixture";
+const out = isFixture ? "" : resolve(process.argv[2]!);
+const count = isFixture ? 10 : Number(process.argv[3] ?? 20);
 const filter = process.argv[4] ?? "";
-mkdirSync(out, { recursive: true });
 const environment = renderEnvironment();
 
 type View = {
@@ -26,7 +30,9 @@ type View = {
   background: string;
 };
 const cases: { name: string; doc: any; view: View }[] = [];
-const base: View = { dpr: 1, theme: "light", zoom: 1, scrollX: 320, scrollY: 240, width: 640, height: 480, grid: false, background: "#ffffff" };
+/** Fixtures show less of the scenes to stay small. */
+const [W, H] = isFixture ? [320, 240] : [640, 480];
+const base: View = { dpr: 1, theme: "light", zoom: 1, scrollX: W / 2, scrollY: H / 2, width: W, height: H, grid: false, background: "#ffffff" };
 const push = (name: string, scene: { elements: any[]; files: any }, view: Partial<View> = {}) => {
   if (name.includes(filter)) cases.push({ name, doc: { type: "excalidraw", version: 2, source: "x", appState: {}, ...scene }, view: { ...base, ...view } });
 };
@@ -61,18 +67,11 @@ const push = (name: string, scene: { elements: any[]; files: any }, view: Partia
 for (let i = 0; i < count; i++) {
   const r = rng(9000 + i);
   push(`scene ${i}`, randomScene(r, r.int(6, 24)), {
-    dpr: r.pick([1, 1, 2]), theme: r.pick(["light", "dark"]), zoom: r.pick([1, 1, 0.5, 0.83, 1.5, 2.4]), scrollX: r.range(150, 350), scrollY: r.range(100, 300),
+    dpr: isFixture && i > 1 ? 1 : r.pick([1, 1, 2]), theme: r.pick(["light", "dark"]), zoom: r.pick([1, 1, 0.5, 0.83, 1.5, 2.4]), scrollX: W * r.range(0.2, 0.6), scrollY: H * r.range(0.2, 0.6),
     background: r.pick(["#ffffff", "#ffffff", "#fdf8f6"]),
   });
 }
-writeFileSync(`${out}/cases.json`, JSON.stringify(cases));
-
-const tool = resolve(import.meta.dir, "../../../render/bl");
-const run = Bun.spawnSync([tool, "run", "--release", "app/render_dev", "--", `${out}/cases.json`, out], { stdout: "inherit", stderr: "inherit" });
-if (run.exitCode) process.exit(run.exitCode);
-
-const summary: [string, number, number, number][] = [];
-for (const [index, { name, doc, view }] of cases.entries()) {
+async function drawUpstream(doc: any, view: View) {
   const imageCache = new Map();
   await updateImageCache({ fileIds: Object.keys(doc.files) as any, files: doc.files, imageCache, createImage: environment.createImage } as any);
   const canvas = createNativeCanvas(Math.floor(view.width * view.dpr), Math.floor(view.height * view.dpr));
@@ -91,6 +90,59 @@ for (const [index, { name, doc, view }] of cases.entries()) {
       isExporting: false, embedsValidationStatus: new Map(), elementsPendingErasure: new Set(), pendingFlowchartNodes: null, theme: view.theme,
     },
   } as any);
+  return canvas;
+}
+
+/** The pictures of all cases by upstream's renderer in headless Chromium. */
+async function drawInBrowser(): Promise<Uint8Array[]> {
+  const built = await Bun.build({
+    entrypoints: [resolve(import.meta.dir, "render-browser-page.ts")], target: "browser", format: "iife", tsconfig: resolve(import.meta.dir, "tsconfig.json"),
+    define: { "import.meta.env": "{}", "process.env.NODE_ENV": '"production"' },
+  });
+  const directory = mkdtempSync(`${tmpdir()}/render-page-`);
+  try {
+    writeFileSync(`${directory}/page.js`, await built.outputs[0]!.text());
+    const pictures = await inBrowser<unknown, string[]>(cases, `
+      await new Promise((resolve, reject) => {
+        const script = document.createElement("script");
+        script.src = "file://${directory}/page.js"; script.onload = resolve; script.onerror = reject;
+        document.head.append(script);
+      });
+      return await globalThis.drawCases(input);`);
+    return pictures.map((picture) => Buffer.from(picture, "base64"));
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+}
+
+if (isFixture) {
+  const fixture = [];
+  for (const { name, doc, view } of cases) {
+    const picture = (await drawUpstream(doc, view)).toBuffer("image/png").toString("base64");
+    fixture.push({ name, doc, view, picture });
+  }
+  writeFixture("render", "pictures", fixture);
+  process.exit(0);
+}
+
+mkdirSync(out, { recursive: true });
+writeFileSync(`${out}/cases.json`, JSON.stringify(cases));
+
+const tool = resolve(import.meta.dir, "../../../render/bl");
+const run = Bun.spawnSync([tool, "run", "--release", "app/render_dev", "--", `${out}/cases.json`, out], { stdout: "inherit", stderr: "inherit" });
+if (run.exitCode) process.exit(run.exitCode);
+
+const browser = process.env.BROWSER ? await drawInBrowser() : null;
+const summary: [string, number, number, number][] = [];
+for (const [index, { name, doc, view }] of cases.entries()) {
+  const canvas = browser
+    ? await (async () => {
+        const image = await loadImage(browser[index]!);
+        const canvas = createNativeCanvas(image.width, image.height);
+        canvas.getContext("2d").drawImage(image, 0, 0);
+        return canvas;
+      })()
+    : await drawUpstream(doc, view);
   const { width, height } = canvas;
   const context = canvas.getContext("2d");
   const theirs = context.getImageData(0, 0, width, height);

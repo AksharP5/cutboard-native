@@ -13,9 +13,47 @@ pub struct Canvas {
     priv last_scroll: geo.Point = geo.Point.ZERO
     priv nothing: raster.List = raster.List.new()
     priv had_grid: Option<(f64, f64)> = .None
+    /// The last sharp picture and the view it shows, while `picture` is a scaled copy of it.
+    priv sharp: raster.Pixels = raster.Pixels {}
+    priv sharp_k: f64 = 0.0
+    priv sharp_scroll: geo.Point = geo.Point.ZERO
+    /// `picture` is only a preview: paint again, without `should_cache_ignore_zoom`, to get the real one.
+    pub is_preview: bool = false
 }
 
 pub fn Canvas.new() -> Canvas { Canvas {} }
+
+/// With more drawings than this on screen a repaint can take longer than a frame.
+priv const HEAVY_SCENE: u64 = 1500
+
+/// Whether to stretch the last picture instead of drawing the scene at a new zoom: only during a zoom gesture and
+/// only for scenes too large to redraw at every step of one.
+priv fn Canvas.wants_preview(c: Canvas, state: model.AppState, input: SceneInput, width: u32, height: u32) -> bool {
+    let shown = if c.is_preview { c.sharp.width == width && c.sharp.height == height } else { c.picture.width == width && c.picture.height == height }
+    state.should_cache_ignore_zoom && shown && c.scene.drawn() > HEAVY_SCENE && c.scene.grid.k() != state.zoom * input.dpr
+        || c.is_preview && state.should_cache_ignore_zoom && shown
+}
+
+priv fn Canvas.preview(mut c: Canvas, state: model.AppState, input: SceneInput) needs { std.tasks.Tasks } {
+    if !c.is_preview {
+        std.mem.swap(mut c.sharp, mut c.picture)
+        c.picture.resize(c.sharp.width, c.sharp.height)
+        c.sharp_k = c.scene.grid.k()
+        c.sharp_scroll = c.scene.scroll
+        c.is_preview = true
+    }
+    let grid = PixelGrid { zoom: state.zoom, dpr: input.dpr }
+    let ratio = grid.k() / c.sharp_k
+    let scroll = grid.scroll(state.scroll_x, state.scroll_y)
+    let place = geo.Affine { a: ratio, d: ratio, e: scroll.x - c.sharp_scroll.x * ratio, f: scroll.y - c.sharp_scroll.y * ratio }
+    stretch(mut c.picture, c.sharp, place, c.scene.background ?? raster.Color.TRANSPARENT)
+}
+
+/// Call when another document is opened.
+pub fn Canvas.reset(mut c: Canvas) {
+    c.scene.reset()
+    c.is_preview = false
+}
 
 /// What `paint` did: the pixels moved by `dx`, `dy`, and then `rects`, which don't overlap, were drawn again.
 pub struct Painted { pub dx: i32, pub dy: i32, pub rects: Vec<raster.IntRect> }
@@ -25,6 +63,13 @@ pub fn Canvas.paint(
 ) -> Painted needs { std.tasks.Tasks } {
     let width = device_size(state.width, input.dpr)
     let height = device_size(state.height, input.dpr)
+    if c.wants_preview(state, input, width, height) {
+        c.preview(state, input)
+        return Painted { dx: 0, dy: 0, rects: [c.picture.rect()] }
+    }
+    let was_preview = c.is_preview
+    c.is_preview = false
+    if was_preview { c.scene.forget_picture() }
     if c.picture.width != width || c.picture.height != height { c.picture.resize(width, height) }
     c.damage.reset(width, height)
     c.scene.update(scene, state, input, mut fonts, images, mut c.damage)
