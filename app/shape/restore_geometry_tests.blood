@@ -1,0 +1,53 @@
+/// Opens documents of every age with texts, notes, bindings and elbow arrows really measured and routed:
+/// `oracle/text-restore.ts`, over the documents of `oracle/model_restore.ts`.
+namespace shape
+
+fn elements_of(text: str) -> Vec<model.Element> fails { model.InvalidFile } {
+    model.read_document("{\"type\":\"excalidraw\",\"elements\":$text}")?.elements
+}
+
+fn element_json(e: model.Element) -> std.json.Value {
+    let out = std.bytes.Bytes.new()
+    let w = model.ElementWriter.new()
+    w.push(mut out, e, 0)
+    std.json.Value.parse(out.into_str() ?? "") ?? std.json.Value.Null
+}
+
+/// Every property of a document's element, those this version doesn't know included.
+fn Report.same_document_element(mut r: Report, label: str, got: std.json.Value, want: std.json.Value) {
+    let .Object { keys, values } = want else { return r.same(label, got.encode(), want.encode()) }
+    r.same("$label properties", got.len(), want.len())
+    for i in 0..keys.len() {
+        let name = keys.get(i)
+        let .Some(have) = got.get_view(name) else {
+            r.same("$label.$name", "missing", values.get(i).encode())
+            continue
+        }
+        if !same_json(have, values.get(i), WIDTH_SLACK) { r.same("$label.$name", have.encode(), values.get(i).encode()) }
+    }
+}
+
+test "documents of every age are measured and bound as upstream does" {
+    provide { std.sys.SystemFs } {
+        let cases = read_fixture("restore")?
+        let fonts = open_test_fonts()?
+        defer fonts.close()
+        let r = Report {}
+        for i in 0..cases.len() {
+            let c = nth(cases, i)?
+            let options = model.RestoreOptions {
+                refresh_dimensions: true, repair_bindings: true, delete_invisible_elements: flag_of(at(c, "invisible")?)
+            }
+            let env = model.Env.for_tests(num_of(at(c, "seed")?).to_u32())
+            let existing = model.Scene.new(elements_of(str_of(at(c, "existing")?))?)
+            let got = restore_elements(elements_of(str_of(at(c, "elements")?))?, existing, options, mut env, mut fonts)
+            let want = at(c, "after")?
+            r.same("document $i elements", got.len(), want.len())
+            for j in 0..std.num.min<u64>(got.len(), want.len()) {
+                r.same_document_element("document $i ${got[j].ty} ${got[j].id}", element_json(got[j]), nth(want, j)?)
+            }
+        }
+        r.verify()
+        assert cases.len() == 126
+    }
+}
