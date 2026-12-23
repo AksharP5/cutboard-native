@@ -73,10 +73,31 @@ fn SvgPainter.draw_all(mut p: SvgPainter, mut fonts: typeface.Fonts, zoom: f64) 
 
 /// A color under the dark mode filter, which leaves the opacity alone.
 fn SvgPainter.color(p: SvgPainter, text: str, ink: SvgInk, opacity: f64) -> raster.Color {
-    let shown = if std.text.lower(text) == "currentcolor" { ink.color.clone() } else { text.clone() }
-    let c = model.parse_color(shown)
-    if c.format is .Invalid { return raster.Color.TRANSPARENT }
-    themed(shown, p.is_dark, opacity)
+    let color = p.light_color(text, ink, opacity)
+    if p.is_dark { darkened(color) } else { color }
+}
+
+fn SvgPainter.light_color(p: SvgPainter, text: str, ink: SvgInk, opacity: f64) -> raster.Color {
+    let shown = with_commas(if std.text.lower(text) == "currentcolor" { ink.color } else { text })
+    if model.parse_color(shown).format is .Invalid { return raster.Color.TRANSPARENT }
+    themed(shown, false, opacity)
+}
+
+/// `rgb(1 2 3 / 40%)` the old way, `rgba(1,2,3,0.4)`.
+priv fn with_commas(color: str) -> str {
+    let open = color.find("(") ?? return color.clone()
+    let close = color.find(")") ?? return color.clone()
+    let list = color[open + 1..close].clone()
+    let parts = [part.clone() for part in list.replace("/", " ").replace(",", " ").split(" ") if part != ""]
+    if parts.len() < 3 { return color.clone() }
+    let name = std.text.lower(color[0..open]).replace("a", "")
+    if parts.len() == 3 { return "$name(${parts[0]},${parts[1]},${parts[2]})" }
+    "${name}a(${parts[0]},${parts[1]},${parts[2]},${share_of(parts[3])})"
+}
+
+fn darkened(color: raster.Color) -> raster.Color {
+    let c = model.Color { r: color.r.to_f64(), g: color.g.to_f64(), b: color.b.to_f64() }.dark_mode()
+    raster.Color { r: std.f64.round(c.r).to_u8(), g: std.f64.round(c.g).to_u8(), b: std.f64.round(c.b).to_u8(), a: color.a }
 }
 
 fn SvgPainter.ink_of(p: SvgPainter, at: u32, around: SvgInk) -> SvgInk {
@@ -307,7 +328,7 @@ priv fn darken(mut pixels: raster.Pixels) {
     while at < straight.len() {
         let color = straight[at].to_u32() << 16 | straight[at + 1].to_u32() << 8 | straight[at + 2].to_u32()
         if !has_last || color != last {
-            let c = model.Color { r: straight[at].to_f64(), g: straight[at + 1].to_f64(), b: straight[at + 2].to_f64() }.dark_mode()
+            let c = darkened(raster.Color.rgb(straight[at], straight[at + 1], straight[at + 2]))
             shown = c.r.to_u32() << 16 | c.g.to_u32() << 8 | c.b.to_u32()
             last = color
             has_last = true
