@@ -1,0 +1,407 @@
+/// Text fields and text areas: what is in them, how it is laid out, and how it is painted.
+namespace widget
+
+/// A text and its selection, kept to go back to.
+struct Edit { text: str, anchor: u64, head: u64 }
+
+@derive(Copy, Eq)
+enum EditKind { None, Type, Erase }
+
+/// What the pointer selects by: characters, words, or lines.
+@derive(Copy, Eq)
+enum Grain { Char, Word, Line }
+
+struct Preedit { text: str, cursor: u64, selected: u64 }
+
+struct Field {
+    id: u64
+    is_area: bool = false
+    selects_all: bool = false
+    is_readonly: bool = false
+    text: str = ""
+    /// The selection goes from `anchor` to `head`, where the caret is.
+    anchor: u64 = 0
+    head: u64 = 0
+    /// Where the pointer put the caret, for offsets with two places.
+    near: Option<f64> = .None
+    undo: Vec<Edit> = []
+    redo: Vec<Edit> = []
+    kind: EditKind = .None
+    preedit: Option<Preedit> = .None
+    /// The column that moving up and down keeps to.
+    column: Option<f64> = .None
+    grain: Grain = .Char
+    /// Where the drag began: what was selected then.
+    pivot_from: u64 = 0
+    pivot_to: u64 = 0
+    offset: f64 = 0.0
+    lines: Vec<SetLine> = []
+    hint: Vec<SetLine> = []
+    setting: Setting = Setting { family: 10, size: 14.0, weight: .Regular, line: 18.0, spacing: 0.0 }
+    laid: u64 = 0
+    /// Since when the caret has been still, to blink from.
+    still: f64 = 0.0
+    has_changed: bool = false
+    must_reveal: bool = false
+    is_wanted: bool = true
+}
+
+/// How a text field looks and behaves.
+pub struct FieldStyle {
+    /// Shown while it is empty.
+    pub placeholder: str = ""
+    pub placeholder_ink: raster.Color = CLEAR
+    pub size: f64 = 14.0
+    pub weight: Weight = .Regular
+    pub line: f64 = 0.0
+    pub spacing: f64 = 0.0
+    pub family: u32 = 0
+    pub ink: raster.Color = CLEAR
+    pub style: Option<Style> = .None
+    pub pad: Pad = Pad {}
+    pub w: Size = .Fill
+    /// A fixed height; without one a single line is as tall as its text and an area grows with it.
+    pub h: Size = .Hug
+    pub min_w: f64 = 0.0
+    pub min_h: f64 = 0.0
+    pub max_h: f64 = std.f64.INFINITY
+    pub align: Align = .Start
+    /// Takes more than one line.
+    pub area: bool = false
+    /// Gets the focus when the dialog it is in opens.
+    pub autofocus: bool = false
+    /// Selects everything whenever it gets the focus, not just from the keyboard.
+    pub select_all: bool = false
+    pub disabled: bool = false
+    /// Can be selected and copied, but not changed.
+    pub readonly: bool = false
+    pub key: str = ""
+    pub pin: Option<Pin> = .None
+}
+
+/// What happened to a field.
+@derive(Copy)
+pub struct FieldReply {
+    pub id: u64 = 0
+    /// The value was edited.
+    pub changed: bool = false
+    /// Enter was pressed in a single line.
+    pub submitted: bool = false
+    /// The focus arrived, or left.
+    pub entered: bool = false
+    pub left: bool = false
+}
+
+/// A text field called `name` that edits `value`. A `value` the application changes itself replaces the text.
+pub fn Ui.field(mut ui: Ui, name: str, mut value: str, f: FieldStyle = FieldStyle {}) -> FieldReply {
+    let id = ui.make_id(if f.key.is_empty() { name } else { f.key })
+    let k = ui.field_of(id) ?? {
+        ui.fields.push(Field { id, text: value.clone(), anchor: value.len(), head: value.len() })
+        ui.fields.len() - 1
+    }
+    ui.fields[k].is_wanted = true
+    ui.fields[k].is_area = f.area
+    ui.fields[k].selects_all = f.select_all || f.readonly
+    ui.fields[k].is_readonly = f.readonly
+    let is_changed = ui.fields[k].has_changed
+    if is_changed {
+        ui.fields[k].has_changed = false
+        ui.was_heard = true
+        value = ui.fields[k].text.clone()
+    } else if ui.fields[k].text != value {
+        ui.fields[k].replace(value)
+        if ui.rect(id) is .Some(r) { ui.touch(r) }
+    }
+    let kind = Type { size: f.size, weight: f.weight, line: f.line, spacing: f.spacing, family: f.family }
+    let setting = ui.set_font(kind)
+    if ui.fields[k].setting != setting {
+        ui.fields[k].setting = setting
+        ui.must_layout = true
+    }
+    if ui.fields[k].hint.is_empty() != f.placeholder.is_empty() || !f.placeholder.is_empty() && ui.fields[k].laid == 0 { ui.must_layout = true }
+    let span = ui.say(name)
+    let shown = ui.say(value)
+    let hint = ui.say(f.placeholder)
+    let flow = Flow {
+        w: f.w, h: f.h, min_w: f.min_w, min_h: f.min_h, max_h: f.max_h, pad: f.pad
+        align: f.align, is_shrinkable: true, pin: f.pin
+    }
+    let style = NOBODY
+    if f.style is .Some(s) {
+        style = ui.push_style(s)
+        let w = s.border_width
+        flow.pad = Pad { l: flow.pad.l + w, t: flow.pad.t + w, r: flow.pad.r + w, b: flow.pad.b + w }
+    }
+    let flags = FOCUSABLE | PRESSABLE | SOLID | (if f.disabled { DISABLED } else { 0 }) | (if f.autofocus { AUTOFOCUS } else { 0 })
+    let _ = ui.push(Node { id, parent: 0, flags, what: .Field { hint, ink: f.placeholder_ink }, ink: f.ink, style, flow, role: .TextField, name: span, value: shown, cursor: .Text })
+    let submitted = ui.hear(id, { a => a is .Submit }) is .Some(_)
+    let entered = ui.hear(id, { a => a is .Focus }) is .Some(_)
+    let left = ui.hear(id, { a => a is .Blur }) is .Some(_)
+    FieldReply { id, changed: is_changed, submitted, entered, left }
+}
+
+@inline
+fn Ui.field_of(ui: Ui, id: u64) -> Option<u64> { ui.fields.find_index({ f => f.id == id }) }
+
+/// The field being typed in.
+fn Ui.focused_field(ui: Ui) -> Option<u64> { if ui.focus == 0 { .None } else { ui.field_of(ui.focus) } }
+
+/// Takes text from outside, keeping the caret where that makes sense.
+fn Field.replace(mut f: Field, text: str) {
+    f.text = text.clone()
+    f.anchor = floor_char(text, f.anchor)
+    f.head = floor_char(text, f.head)
+    f.undo.clear()
+    f.redo.clear()
+    f.kind = .None
+    f.preedit = .None
+}
+
+/// The nearest character edge at or before an offset.
+priv fn floor_char(text: str, offset: u64) -> u64 {
+    let at = std.num.min(offset, text.len())
+    let bytes: [u8] = text
+    while at > 0 && at < bytes.len() && bytes[at] & 0xc0 == 0x80 { at -= 1 }
+    at
+}
+
+@inline
+fn Field.range(f: Field) -> (u64, u64) { (std.num.min(f.anchor, f.head), std.num.max(f.anchor, f.head)) }
+
+/// The text with what is being composed in it, and where that is.
+fn Field.shown(f: Field) -> (str, u64, u64) {
+    if f.preedit is .Some(p) {
+        let (from, to) = f.range()
+        return ("${f.text[0..from]}${p.text}${f.text[to..]}", from, from + p.text.len())
+    }
+    (f.text.clone(), 0, 0)
+}
+
+/// The byte offset of the `n`th character of `text`.
+priv fn char_offset(text: str, n: u64) -> u64 {
+    let bytes: [u8] = text
+    let seen: u64 = 0
+    for i in 0..bytes.len() {
+        if bytes[i] & 0xc0 == 0x80 { continue }
+        if seen == n { return i }
+        seen += 1
+    }
+    bytes.len()
+}
+
+/// Where the caret is in the shown text.
+fn Field.caret(f: Field) -> u64 {
+    if f.preedit is .Some(p) {
+        let (from, _) = f.range()
+        return from + char_offset(p.text, p.cursor)
+    }
+    f.head
+}
+
+// Layout
+
+/// Lays the field's text out for its width and returns the height it asks for.
+fn Ui.field_height(mut ui: Ui, said: str, mut fonts: typeface.Fonts, i: u64) -> f64 {
+    let node = ui.nodes[i]
+    let k = ui.field_of(node.id) ?? return 0.0
+    let pad = node.flow.pad
+    let width = std.num.max(ui.places[i].w - pad.l - pad.r, 1.0)
+    let hint = if node.what is .Field { hint, .. } { hint } else { Span {} }
+    ui.fields[k].lay(mut fonts, said[hint.from.to_u64()..hint.to.to_u64()].clone(), width)
+    ui.fields[k].count().to_f64() * ui.fields[k].setting.line + pad.t + pad.b
+}
+
+/// How many lines it takes.
+fn Field.count(f: Field) -> u64 {
+    if f.text.is_empty() && f.preedit is .None { std.num.max(f.hint.len(), 1) } else { f.lines.len() }
+}
+
+fn Field.lay(mut f: Field, mut fonts: typeface.Fonts, hint: str, width: f64) {
+    let (text, _, _) = f.shown()
+    let key = block_key(text, f.setting, if f.is_area { 3 } else { 4 }, if f.is_area { width } else { 0.0 }) ^ std.hash.wyhash(hint, 7)
+    if key == f.laid { return }
+    f.laid = key
+    f.lines = set_lines(mut fonts, text, f.setting, f.is_area, width)
+    f.hint = if hint.is_empty() { [] } else { set_lines(mut fonts, hint, f.setting, f.is_area, width) }
+}
+
+priv fn set_lines(mut fonts: typeface.Fonts, text: str, set: Setting, is_area: bool, width: f64) -> Vec<SetLine> {
+    if is_area { wrap_lines(mut fonts, text, set, width) } else { [set_line(mut fonts, text, 0, text.len(), set)] }
+}
+
+/// The line that shows an offset: of two that meet there, the later.
+fn Field.line_of(f: Field, offset: u64) -> u64 {
+    let at: u64 = 0
+    for k in 0..f.lines.len() { if f.lines[k].from <= offset { at = k } }
+    at
+}
+
+/// Where the caret before an offset of the shown text stands, from the start of the text.
+fn Field.place_of(f: Field, offset: u64) -> (u64, f64) {
+    if f.lines.is_empty() { return (0, 0.0) }
+    let k = f.line_of(offset)
+    let line = f.lines[k]
+    let at = std.num.min(offset, line.to) - line.from
+    let x = if f.near is .Some(x) { line.layout.caret_near(at, x) } else { line.layout.caret_x(at) }
+    (k, x)
+}
+
+/// The offset nearest to a point measured from the start of the text.
+fn Field.offset_at(f: Field, x: f64, y: f64) -> u64 {
+    if f.lines.is_empty() { return 0 }
+    let k = clamp((y / f.setting.line).floor(), 0.0, (f.lines.len() - 1).to_f64()).to_u64()
+    let line = f.lines[k]
+    std.num.min(line.from + line.layout.offset_at(x), f.text.len())
+}
+
+/// The rectangle the text is seen in, and where its first line starts, scrolled.
+fn Ui.field_area(ui: Ui, i: u64, k: u64) -> (geo.Bounds, geo.Point) {
+    let r = ui.places[i].rect()
+    let node = ui.nodes[i]
+    let pad = node.flow.pad
+    let area = geo.Bounds { x1: r.x1 + pad.l, y1: r.y1 + pad.t, x2: r.x2 - pad.r, y2: r.y2 - pad.b }
+    let f = ui.fields[k]
+    if f.is_area { return (area, geo.pt(area.x1, area.y1 - f.offset)) }
+    let y = area.y1 + (area.y2 - area.y1 - f.setting.line) / 2.0
+    let width = if f.lines.is_empty() { 0.0 } else { f.lines[0].layout.width }
+    let free = area.x2 - area.x1 - width
+    let x = if free > 0.0 { ui.lead_in(node.flow.align, free, f.text) } else { -f.offset }
+    (area, geo.pt(area.x1 + x, y))
+}
+
+/// The space before a line that is shorter than its field. Text that runs from right to left starts at the right.
+fn Ui.lead_in(ui: Ui, align: Align, free: f64, text: str) -> f64 {
+    let is_rtl = if text.is_empty() { ui.is_rtl } else { typeface.is_rtl(text) }
+    match align {
+        .Center => free / 2.0
+        .End => if is_rtl { 0.0 } else { free }
+        _ => if is_rtl { free } else { 0.0 }
+    }
+}
+
+/// The space before line `n` of a text area.
+fn Ui.line_lead(ui: Ui, f: Field, n: u64, width: f64) -> f64 {
+    if !f.is_area || n >= f.lines.len() { return 0.0 }
+    let line = f.lines[n]
+    let text = if line.from < line.to && line.to <= f.text.len() { f.text[line.from..line.to] } else { "" }
+    ui.lead_in(.Start, std.num.max(width - line.layout.width, 0.0), text)
+}
+
+/// Scrolls the focused field to its caret, after the layout.
+fn Ui.settle_fields(mut ui: Ui) {
+    ui.fields.retain { f => f.is_wanted }
+    let k = ui.focused_field() ?? return
+    if !ui.fields[k].must_reveal { return }
+    ui.fields[k].must_reveal = false
+    let i = ui.index(ui.focus) ?? return
+    let (area, _) = ui.field_area(i, k)
+    let f = ui.fields[k]
+    let (line, x) = f.place_of(f.caret())
+    let before = f.offset
+    let (low, high, view, size) = if f.is_area {
+        (line.to_f64() * f.setting.line, (line + 1).to_f64() * f.setting.line, area.y2 - area.y1, f.lines.len().to_f64() * f.setting.line)
+    } else {
+        (x, x + 1.0, area.x2 - area.x1, f.lines[0].layout.width + 1.0)
+    }
+    let to = if low < before { low } else if high > before + view { high - view } else { before }
+    let to = clamp(to, 0.0, std.num.max(size - view, 0.0))
+    if to != before {
+        ui.fields[k].offset = to
+        ui.touch(ui.places[i].reach)
+    }
+}
+
+// Painting
+
+/// What Chromium puts behind selected text, which it turns white.
+priv const SELECTED: raster.Color = raster.Color { r: 51, g: 103, b: 209, a: 255 }
+priv const BLINK: f64 = 500.0
+
+fn Ui.paint_field(mut ui: Ui, mut list: raster.List, i: u64, ink: raster.Color) {
+    let node = ui.nodes[i]
+    let k = ui.field_of(node.id) ?? return
+    let (area, start) = ui.field_area(i, k)
+    let f = ui.fields[k]
+    let is_focused = ui.focus == node.id
+    let set = f.setting
+    let up = baseline(set)
+    let (text, from, to) = f.shown()
+    list.push_clip_rect(grown(ui.snapped(area), 1.0))
+    if text.is_empty() {
+        let hint_ink = if node.what is .Field { ink: c, .. } { if c.a != 0 { c } else { ink.fade(0.5) } } else { ink }
+        for n in 0..f.hint.len() {
+            let free = area.x2 - area.x1 - f.hint[n].layout.width
+            let x = area.x1 + (if free > 0.0 { ui.lead_in(node.flow.align, free, "") } else { 0.0 })
+            paint_line(mut list, f.hint[n].layout, set, x, ui.snap(start.y + n.to_f64() * set.line + up), hint_ink)
+        }
+    } else {
+        let (low, high) = if f.preedit is .Some(p) { (from + char_offset(p.text, p.cursor), from + char_offset(p.text, p.cursor + p.selected)) } else { f.range() }
+        for n in 0..f.lines.len() {
+            let line = f.lines[n]
+            let y = start.y + n.to_f64() * set.line
+            if y > area.y2 || y + set.line < area.y1 { continue }
+            let x = start.x + ui.line_lead(f, n, area.x2 - area.x1)
+            paint_line(mut list, line.layout, set, x, ui.snap(y + up), ink)
+            if is_focused && low < high && low <= line.to && high >= line.from {
+                let a = std.num.max(low, line.from) - line.from
+                let b = std.num.min(high, line.to) - line.from
+                for part in line.layout.selection(a, b) {
+                    let r = ui.snapped(geo.Bounds { x1: x + part.0, y1: y, x2: x + part.1, y2: y + set.line })
+                    list.fill_rect(r, SELECTED)
+                    list.push_clip_rect(r)
+                    paint_line(mut list, line.layout, set, x, ui.snap(y + up), raster.Color.WHITE)
+                    list.pop()
+                }
+                // The line break itself.
+                if high > line.to && f.is_area { list.fill_rect(ui.snapped(geo.Bounds { x1: x + line.layout.width, y1: y, x2: x + line.layout.width + set.size * 0.3, y2: y + set.line }), SELECTED) }
+            }
+            if from < to && from <= line.to && to >= line.from {
+                for part in line.layout.selection(std.num.max(from, line.from) - line.from, std.num.min(to, line.to) - line.from) {
+                    list.fill_rect(ui.snapped(geo.Bounds { x1: x + part.0, y1: y + up + 2.0, x2: x + part.1, y2: y + up + 3.0 }), ink)
+                }
+            }
+        }
+    }
+    let (low, high) = f.range()
+    if is_focused && (low == high || f.preedit is .Some(_)) && ui.is_caret_lit(f) {
+        let c = ui.caret_box(i, k)
+        list.fill_rect(ui.snapped(c), ink)
+    }
+    list.pop()
+}
+
+fn Ui.caret_box(ui: Ui, i: u64, k: u64) -> geo.Bounds {
+    let f = ui.fields[k]
+    let (area, start) = ui.field_area(i, k)
+    let (n, x) = f.place_of(f.caret())
+    let lead = if f.is_area { ui.line_lead(f, n, area.x2 - area.x1) } else { 0.0 }
+    let x = std.num.min(start.x + lead + x, area.x2 - 1.0)
+    let tall = std.num.min(normal_line(f.setting.family, f.setting.size), f.setting.line)
+    let y = start.y + n.to_f64() * f.setting.line + (f.setting.line - tall) / 2.0
+    geo.Bounds { x1: x, y1: y, x2: x + 1.0, y2: y + tall }
+}
+
+/// Where the caret of the focused field is, for the window of an input method.
+pub fn Ui.caret(ui: Ui) -> Option<geo.Bounds> {
+    let k = ui.focused_field()?
+    let i = ui.index(ui.focus)?
+    .Some(ui.caret_box(i, k))
+}
+
+fn Ui.is_caret_lit(ui: Ui, f: Field) -> bool { ui.is_calm || ((ui.now - f.still) / BLINK).floor() % 2.0 == 0.0 }
+
+fn Ui.next_blink(ui: Ui) -> Option<f64> {
+    let k = ui.focused_field()?
+    if ui.is_calm { return .None }
+    let still = ui.fields[k].still
+    .Some(still + (((ui.now - still) / BLINK).floor() + 1.0) * BLINK)
+}
+
+/// Repaints the caret when it went on or off since `before`.
+fn Ui.blink(mut ui: Ui, before: f64) {
+    let k = ui.focused_field() ?? return
+    let still = ui.fields[k].still
+    if ui.is_calm || ((before - still) / BLINK).floor() == ((ui.now - still) / BLINK).floor() { return }
+    let i = ui.index(ui.focus) ?? return
+    if i < ui.places.len() { ui.touch(grown(ui.caret_box(i, k), 1.0)) }
+}
