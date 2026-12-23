@@ -66,7 +66,7 @@ priv fn read_html(html: str) -> Vec<HtmlPiece> {
                 tree.end(name)
             }
             .Comment => {
-                if tree.stage is .Body && tree.templates == 0 { tree.split_at(tree.is_before_table() && !tree.is_in_table_part()) }
+                if tree.stage is .Body && tree.templates == 0 { tree.split_here() }
             }
             .Doctype(name) => {
                 if !tree.has_begun && name == "html" { tree.is_quirky = false }
@@ -80,6 +80,13 @@ priv fn is_blank(text: str) -> bool {
     let bytes: [u8] = text
     for c in bytes { if !is_html_space(c) && c != '\r' { return false } }
     true
+}
+
+priv fn without_leading_blanks(text: str) -> str {
+    let bytes: [u8] = text
+    let from: u64 = 0
+    while from < bytes.len() && (is_html_space(bytes[from]) || bytes[from] == '\r') { from += 1 }
+    text[from..].clone()
 }
 
 priv fn is_table_part(name: str) -> bool {
@@ -180,6 +187,9 @@ priv fn HtmlTree.split_at(mut t: HtmlTree, before_table: bool) {
 
 /// Something is between the text so far and what comes next.
 priv fn HtmlTree.split(mut t: HtmlTree) { t.split_at(t.is_before_table()) }
+
+/// The same for the few things that a table can have between its rows.
+priv fn HtmlTree.split_here(mut t: HtmlTree) { t.split_at(t.is_before_table() && !t.is_in_table_part()) }
 
 priv fn HtmlTree.add(mut t: HtmlTree, move piece: HtmlPiece) {
     let is_text = !piece.is_image
@@ -404,7 +414,10 @@ priv fn HtmlTree.text(mut t: HtmlTree, move text: str) {
     if shown == "" { return }
     if t.is_in_table_part() && !(t.mode() is .Cell | .Caption) {
         if is_blank(shown) { return }
-        if t.mode() is .Columns { t.pop() }
+        if t.mode() is .Columns {
+            t.pop()
+            shown = without_leading_blanks(shown)
+        }
     }
     t.reopen_formatting()
     t.add(HtmlPiece { text: move shown })
@@ -413,7 +426,7 @@ priv fn HtmlTree.text(mut t: HtmlTree, move text: str) {
 /// A tag whose content is only text.
 priv fn HtmlTree.start_raw(mut t: HtmlTree, name: str, decodes: bool, in_place: bool = false) {
     let text = read_raw_text(mut t.reader, name, decodes)
-    if in_place {
+    if in_place && t.is_in_table_part() {
         t.pieces.push(HtmlPiece { text: move text })
         t.joins = false
         return
@@ -601,12 +614,17 @@ priv fn HtmlTree.start_in_table(mut t: HtmlTree, move tag: HtmlTag) {
                 return
             }
             "template" => {
+                t.split_here()
                 t.templates += 1
                 return
             }
-            "input" if (if attribute_of(tag, "type") is .Some(ty) { ty.eq_ignore_ascii_case("hidden") } else { false }) => return
+            "input" if (if attribute_of(tag, "type") is .Some(ty) { ty.eq_ignore_ascii_case("hidden") } else { false }) => {
+                t.split_here()
+                return
+            }
             "form" => {
                 if t.form.is_none() {
+                    t.split_here()
                     t.last_id += 1
                     t.form = .Some(t.last_id)
                 }

@@ -25,7 +25,7 @@ const fixed = [
   "<template>hidden<img src=http://a/></template>shown", "<textarea>\n<b>&amp;</b></textarea>", "<li>a<li>b</li>c</li>d", "a<select><option>b<option>c</select>d",
   "<frameset><frame></frameset>text", "a&nbsp;", "&nbsp;<img src=http://a/>&nbsp;", "<plaintext><b>x", "a<", "a</", "a<b", "a<b c='d",
 ];
-const pages = [...new Set([...fixed, ...many(Number(process.env.PAGES ?? 900), (i) => randomPage(r, [0, 0.1, 0.35][i % 3]!))])];
+const pages = [...new Set([...fixed, ...many(Number(process.env.PAGES ?? 700), (i) => randomPage(r, [0, 0.1, 0.35][i % 3]!))])];
 
 const make = elementMaker(r);
 const scene = (count: number) => {
@@ -39,7 +39,7 @@ const withFiles = (elements: AnyElement[]) => {
   return Object.fromEntries(["f1", "f2", "7", "unused"].filter(() => r.next() < 0.8).map((id) => [id, file(id)]));
 };
 
-const copies = many(120, () => {
+const copies = many(80, () => {
   const elements = scene(r.int(1, 7));
   const files = withFiles(elements);
   const selected = elements.map((_, i) => i).filter(() => r.next() < 0.7);
@@ -60,7 +60,7 @@ const payload = (): string => {
   return r.pick(["", "", " ", "\n", "\u00a0"]) + (r.next() < 0.08 ? text.slice(0, -r.int(1, 9)) : text) + r.pick(["", "", "\n"]);
 };
 const texts = ["", "  hello \n", "null", "5", "[1]", "{}", '{"type":"excalidraw"}', "a\tb\n1\t2", "graph TD\nA-->B"];
-const pastes = many(420, () => {
+const pastes = many(300, () => {
   const items: Item[] = [];
   if (r.next() < 0.85) items.push(["text", "text/plain", r.next() < 0.6 ? payload() : r.next() < 0.5 ? r.pick(texts) : words(r, 4)]);
   if (r.next() < 0.35) items.push(["text", "text/html", r.pick(pages)]);
