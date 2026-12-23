@@ -1,0 +1,110 @@
+/// Putting elements and files from outside into the drawing: pasted, dropped, from the library or made from a diagram.
+/// Port of `addElementsFromPasteOrLibrary`, `insertNewElements` and `addMissingFiles` in `components/App.tsx`, and of
+/// `duplicateAtSceneCoords` in `components/App.duplicate.ts`.
+namespace editor
+
+/// Where the middle of the new elements goes.
+@derive(Copy, Eq, Show) pub enum InsertAt { Cursor, Center, Window(geo.Point) }
+
+@derive(Copy)
+pub struct InsertOptions {
+    pub at: InsertAt = .Center
+    /// The copies look exactly like what they are copies of.
+    pub retain_seed: bool = false
+    pub preserve_frame_children_order: bool = false
+    /// Shows all of the new elements, zooming out if it has to.
+    pub reveals: bool = false
+}
+
+/// `addElementsFromPasteOrLibrary`: inserts copies with ids of their own, in the frame at that place if there is one,
+/// and selects them.
+pub fn Editor.insert_elements(mut e: Editor, move elements: Vec<model.Element>, move files: model.Files, options: InsertOptions = InsertOptions {}) {
+    let nothing = model.Scene.new([])
+    let restore = model.RestoreOptions { delete_invisible_elements: true }
+    let source = model.Scene.new(shape.restore_elements(move elements, nothing, restore, mut e.scene.env, mut e.fonts))
+    let window = match options.at {
+        .Cursor => e.pointers.position
+        .Center => geo.pt(e.state.width / 2.0 + e.state.offset_left, e.state.height / 2.0 + e.state.offset_top)
+        .Window(p) => p
+    }
+    let at = e.state.to_scene(window.x, window.y)
+
+    let everything = [i for i in 0..source.elements.len()]
+    let b = shape.get_common_bounds(source, everything)
+    let corner = geo.get_grid_point(at.x - (b.x2 - b.x1).abs() / 2.0, at.y - (b.y2 - b.y1).abs() / 2.0, e.grid_size())
+    std.mem.swap(mut source.env, mut e.scene.env)
+    for i in everything {
+        let x = source.elements[i].x + corner.x - b.x1
+        let y = source.elements[i].y + corner.y - b.y1
+        let _ = source.mutate(i, model.ElementUpdate { x: .Some(x), y: .Some(y) })
+    }
+    let mode = shape.DuplicateMode.Everything { preserve_frame_children_order: options.preserve_frame_children_order }
+    let copies = shape.duplicate_elements(mut source, mode, !options.retain_seed).copies
+    std.mem.swap(mut source.env, mut e.scene.env)
+
+    let ids = [x.id.clone() for x in copies.elements]
+    let frame: Option<str> = if e.get_top_layer_frame_at(at) is .Some(f) { .Some(e.scene.elements[f].id.clone()) } else { .None }
+    e.scene.insert_elements_at_index(std.mem.take(mut copies.elements), .None)
+    if frame is .Some(id) {
+        let inserted = e.positions(ids)
+        if e.scene.position(id) is .Some(f) {
+            let eligible = shape.filter_elements_eligible_as_frame_children(e.scene, inserted, e.scene.elements[f])
+            shape.add_elements_to_frame(mut e.scene, eligible, id)
+        }
+    }
+    add_missing_files(mut e, move files)
+
+    let inserted = e.positions(ids)
+    e.store.schedule_capture()
+    if !e.ui.keeps_sidebar { e.state.open_sidebar = .None }
+    let selected = model.exclude_elements_in_frames_from_selection(e.scene, inserted)
+    e.apply_selection(selection_of(e.scene, selected, e.state.editing_group_id, false))
+    e.set_active_tool(e.preferred_selection_tool(), ToolChoice { keep_selection: true })
+    if options.reveals { e.set_viewport(SetViewport { target: .Elements(ids), animation: .None, offsets: e.ui_offsets() }) }
+}
+
+/// Where these elements are now, leaving out those that are gone.
+pub fn Editor.positions(e: Editor, ids: [str]) -> Vec<u64> {
+    let found: Vec<u64> = []
+    for id in ids { if e.scene.position(id) is .Some(i) { found.push(i) } }
+    found
+}
+
+/// `insertNewElements`: on top, or among the children of their frames.
+pub fn Editor.insert_new_elements(mut e: Editor, move elements: Vec<model.Element>) {
+    let chunk: Vec<model.Element> = []
+    for x in move elements {
+        if chunk.len() > 0 && chunk[0].frame_id != x.frame_id { e.insert_chunk(std.mem.take(mut chunk)) }
+        chunk.push(move x)
+    }
+    if chunk.len() > 0 { e.insert_chunk(move chunk) }
+}
+
+priv fn Editor.insert_chunk(mut e: Editor, move chunk: Vec<model.Element>) {
+    let index: Option<u64> = .None
+    if chunk[0].frame_id is .Some(id) {
+        let all = [i for i in 0..e.scene.elements.len()]
+        index = shape.get_frame_children_insertion_index(e.scene, all, id)
+    }
+    e.scene.insert_elements_at_index(move chunk, index)
+}
+
+/// `addMissingFiles`: a file the drawing already has stays as it is.
+pub fn add_missing_files(mut e: Editor, move files: model.Files) {
+    let model.Files { by_id } = move files
+    for (_, given) in move by_id {
+        if e.files.has(given.id) { continue }
+        let file = move given
+        if file.mime_type == data.MIME_SVG {
+            if shape.normalize_svg(std.bytes.to_str(file.bytes) ?? "") is .Some(text) {
+                let bytes: [u8] = text
+                if file.bytes.view_of() != bytes {
+                    file.bytes = bytes.to_vec()
+                    file.url = .None
+                    file.version = .Some((file.version ?? 1.0) + 1.0)
+                }
+            }
+        }
+        e.files.insert(move file)
+    }
+}

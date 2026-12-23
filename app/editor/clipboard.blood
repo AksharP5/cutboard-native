@@ -1,31 +1,193 @@
-/// The clipboard, dropped content, images, the library, opening, saving and exporting. Port of `App.clipboard.ts`, the
-/// image and drop parts of `App.tsx`, and `actionClipboard.tsx`, `actionAddToLibrary.ts`, `actionExport.tsx`. Open.
+/// Copy, cut and paste. Port of `components/App.clipboard.ts` and `actions/actionClipboard.tsx`; what is on the
+/// clipboard is read and written by `data`.
 namespace editor
 
 pub struct Clipboard {
-    /// `isPlainPaste`: Shift was held with the paste shortcut.
-    pub is_plain_paste: bool = false
-    /// Where the drawing was opened from or saved to (`fileHandle`).
-    pub active_file: Option<str> = .None
+    /// The paste whose content was asked for.
+    priv paste: Option<Paste> = .None
+    /// The last text pasted, while the message about it is shown.
+    pub pasted_text: Option<PastedText> = .None
+    /// Copies the outside is making, by request.
+    priv copying: Set<u32> = Set.new()
 }
 
-/// `onPasteShortcut`: Cmd or Ctrl and V went down.
-pub fn on_paste_shortcut(mut e: Editor, key: Key) {}
+@derive(Copy) priv struct Paste { id: u32, is_plain: bool }
 
-/// `onImageToolbarButtonClick`: the image tool was chosen, which asks for files.
-pub fn on_image_tool(mut e: Editor) {}
+/// `onCopy` and `pasteFromClipboard`, which a browser calls for Cmd or Ctrl with C or V outside of a field. Whether the
+/// key is used up.
+pub fn on_clipboard_key(mut e: Editor, key: Key) -> bool {
+    if key.target is .Field || key.mods.alt { return false }
+    match std.text.lower(key.key) {
+        "c" if !key.mods.shift => {
+            let _ = perform(mut e, .Do(.Copy), .Keyboard)
+            true
+        }
+        "v" => {
+            let is_over_canvas = if e.pointers.moved is .Some(m) { m.target is .Canvas } else { true }
+            if is_over_canvas && !e.state.view_mode_enabled { ask_to_paste(mut e, key.mods.shift) }
+            true
+        }
+        _ => false
+    }
+}
 
-/// `handleAppOnDrop`.
-pub fn on_drop(mut e: Editor, move drop: Drop) {}
-
-/// The answer to `ReadClipboard`, `WriteClipboard`, `OpenFiles`, `SaveFile` or `PickColor`.
-pub fn on_reply(mut e: Editor, move reply: Reply) {}
+priv fn ask_to_paste(mut e: Editor, is_plain: bool) {
+    let id = e.next_id()
+    e.clipboard.paste = .Some(Paste { id, is_plain })
+    e.request(.ReadClipboard { id })
+}
 
 /// `Copy`, `Cut`, `Paste`, `CopyAsPng`, `CopyAsSvg` and `CopyText`.
-pub fn action_clipboard(mut e: Editor, move action: Action) -> ActionResult { .Unavailable }
+pub fn action_clipboard(mut e: Editor, move action: Action) -> ActionResult {
+    match action.name() {
+        .Copy => copy_selection(mut e)
+        .Cut => {
+            copy_selection(mut e)
+            return perform_action(mut e, .DeleteSelectedElements { with_frame_children: true })
+        }
+        .Paste => ask_to_paste(mut e, false)
+        .CopyText => {
+            let texts = e.selection(model.SelectionOptions { include_bound_text_element: true })
+            write_clipboard(mut e, ClipboardContent { text: shape.get_text_from_elements(e.scene, texts) })
+        }
+        .CopyAsPng => copy_as_image(mut e, .Png)
+        .CopyAsSvg => copy_as_image(mut e, .Svg)
+        _ => { return .Unavailable }
+    }
+    .Done(.Eventually)
+}
 
-/// `AddToLibrary`.
-pub fn action_library(mut e: Editor, move action: Action) -> ActionResult { .Unavailable }
+priv fn copy_selection(mut e: Editor) {
+    let selected = e.selection(model.SelectionOptions { include_bound_text_element: true, include_elements_in_frames: true })
+    let env = std.mem.replace(mut e.scene.env, model.Env.for_tests(1))
+    let json = data.serialize_as_clipboard_json(e.scene, selected, .Some(e.files), mut env)
+    e.scene.env = move env
+    write_clipboard(mut e, ClipboardContent { text: json.clone(), elements: move json })
+}
 
-/// The export settings, `SaveToActiveFile`, `SaveFileToDisk` and `LoadScene`.
-pub fn action_export(mut e: Editor, move action: Action) -> ActionResult { .Unavailable }
+pub fn write_clipboard(mut e: Editor, move content: ClipboardContent) {
+    let id = e.next_id()
+    e.clipboard.copying.insert(id)
+    e.request(.WriteClipboard { id, content: move content })
+}
+
+/// The answer to a copy. `false` when somebody else asked for it.
+priv fn on_copied(mut e: Editor, id: u32, ok: bool) -> bool {
+    if !e.clipboard.copying.contains(id) { return false }
+    e.clipboard.copying.remove(id)
+    if !ok { e.state.error_message = .Some("errors.copyToSystemClipboardFailed") }
+    true
+}
+
+/// The content that was asked for. `false` when somebody else asked for it.
+priv fn on_paste(mut e: Editor, id: u32, move content: ClipboardContent) -> bool {
+    let .Some(paste) = e.clipboard.paste else { return false }
+    if paste.id != id { return false }
+    e.clipboard.paste = .None
+    if e.state.view_mode_enabled { return true }
+    withdraw_paste_offer(mut e)
+    insert_clipboard_content(mut e, paste_items(move content), paste.is_plain)
+    e.set_active_tool(e.preferred_selection_tool(), ToolChoice { keep_selection: true })
+    true
+}
+
+/// The button to have a pasted text the other way is for the last paste only.
+priv fn withdraw_paste_offer(mut e: Editor) {
+    if e.clipboard.pasted_text.is_none() { return }
+    e.clipboard.pasted_text = .None
+    if e.state.toast is .Some(toast) && toast.action is .Some(action) {
+        if action.command == SPLIT_PASTED_TEXT || action.command == JOIN_PASTED_TEXT { e.state.toast = .None }
+    }
+}
+
+priv fn paste_items(move content: ClipboardContent) -> Vec<data.PasteItem> {
+    let items: Vec<data.PasteItem> = []
+    // Our own format is the same JSON as the text, which another program may have dropped.
+    let text = if content.text == "" { content.elements.clone() } else { content.text.clone() }
+    if text != "" { items.push(.Text { mime: data.MIME_TEXT.clone(), value: move text }) }
+    if content.html != "" { items.push(.Text { mime: data.MIME_HTML.clone(), value: content.html.clone() }) }
+    if content.svg != "" && items.is_empty() { items.push(.Text { mime: data.MIME_TEXT.clone(), value: content.svg.clone() }) }
+    for file in content.files {
+        let mime = data.normalize_file_type(file.name, file.mime_type, file.bytes)
+        items.push(.File { mime: move mime, name: file.name.clone(), bytes: file.bytes.clone() })
+    }
+    items
+}
+
+/// `insertClipboardContent`.
+priv fn insert_clipboard_content(mut e: Editor, move items: Vec<data.PasteItem>, is_plain: bool) {
+    let at = e.state.to_scene(e.pointers.position.x, e.pointers.position.y)
+    let read = try data.parse_clipboard(items, is_plain)
+    let .Ok(content) = move read else {
+        e.state.error_message = .Some("errors.asyncPasteFailedOnParse")
+        return
+    }
+    let files: Vec<File> = []
+    for item in items {
+        if item is .File { mime, name, bytes } { files.push(File { name: name.clone(), mime_type: mime.clone(), bytes: bytes.clone() }) }
+    }
+    if !is_plain && files.is_empty() && content is .Mixed(parts) {
+        paste_mixed(mut e, parts, at)
+        return
+    }
+    let text = match content {
+        .Elements { text, .. } => text.clone() ?? ""
+        .Skeletons { text, .. } => text.clone() ?? ""
+        .Mixed(_) => ""
+        .Text(text) => text.clone()
+    }
+    if !is_plain && text != "" && (try data.try_parse_spreadsheet(text)).is_ok() {
+        e.state.open_dialog = .Some(.Charts { raw_text: move text })
+        return
+    }
+    if files.is_empty() && !is_plain {
+        let trimmed = model.js_trim(text)
+        if trimmed.starts_with("<svg") && trimmed.ends_with("</svg>") {
+            let bytes: [u8] = trimmed
+            files.push(File { mime_type: data.MIME_SVG.clone(), bytes: bytes.to_vec() })
+        }
+    }
+    if files.len() > 0 {
+        insert_images(mut e, move files, at)
+        return
+    }
+    let options = InsertOptions {
+        at: if e.ui.form_factor is .Desktop { .Cursor } else { .Center }
+        retain_seed: is_plain
+        preserve_frame_children_order: true
+    }
+    match move content {
+        .Elements { elements, files: attached, .. } => e.insert_elements(move elements, move attached, options)
+        .Skeletons { skeletons, files: attached, .. } => {
+            let made = try shape.convert_to_excalidraw_elements(skeletons, mut e.scene.env, mut e.fonts)
+            match move made {
+                .Ok(elements) => e.insert_elements(move elements, move attached, options)
+                .Err(_) => { e.state.error_message = .Some("errors.asyncPasteFailedOnParse") }
+            }
+        }
+        _ => {
+            if text == "" { return }
+            if !is_plain && (paste_mermaid(mut e, text) || paste_embeds(mut e, text, at)) { return }
+            paste_text(mut e, text, is_plain)
+        }
+    }
+}
+
+/// `addElementsFromMixedContentPaste`: the pictures of a page, or else its texts.
+priv fn paste_mixed(mut e: Editor, parts: [data.MixedContent], at: geo.Point) {
+    let urls: Vec<str> = []
+    let texts: Vec<str> = []
+    for part in parts {
+        match part {
+            .ImageUrl(url) => urls.push(url.clone())
+            .Text(text) => texts.push(text.clone())
+        }
+    }
+    if urls.len() > 0 { fetch_images(mut e, move urls, at) } else if texts.len() > 0 { paste_text(mut e, std.text.join(texts, "\n\n"), false) }
+}
+
+/// The button in the message on screen was pressed.
+pub fn on_toast_button(mut e: Editor) {
+    let command = if e.state.toast is .Some(toast) && toast.action is .Some(action) { action.command.clone() } else { "" }
+    if command == SPLIT_PASTED_TEXT || command == JOIN_PASTED_TEXT { change_pasted_text(mut e, command) }
+}
