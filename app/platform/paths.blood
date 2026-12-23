@@ -1,0 +1,133 @@
+/// Where each system keeps per-user files.
+namespace platform
+
+/// Directories for one app. None is created; make one before writing to it.
+@derive(Eq, Show)
+pub struct Dirs {
+    /// Documents, libraries and other files worth backing up.
+    pub data: str
+    /// Preferences.
+    pub config: str
+    /// Safe to delete at any time.
+    pub cache: str
+    /// Recovery journals and window state: kept between runs, not worth backing up.
+    pub state: str
+    /// Sockets. Private to the user.
+    pub runtime: str
+}
+
+/// `app` is the directory name, such as `cutboard`. Fails when the environment names no home directory.
+pub fn app_dirs(app: str) -> Dirs needs { std.sys.Env } fails { Error } { app_dirs_on(std.os.target(), app)? }
+
+priv fn app_dirs_on(os: std.os.Os, app: str) -> Dirs needs { std.sys.Env } fails { Error } {
+    if os is .Windows {
+        let roaming = std.sys.Env.var("APPDATA") ?? "${home_of("USERPROFILE")?}\\AppData\\Roaming"
+        let local = std.sys.Env.var("LOCALAPPDATA") ?? "${home_of("USERPROFILE")?}\\AppData\\Local"
+        return Dirs {
+            data: "$roaming\\$app"
+            config: "$roaming\\$app\\config"
+            cache: "$local\\$app\\cache"
+            state: "$local\\$app\\state"
+            runtime: "$local\\$app\\run"
+        }
+    }
+    if os is .MacOs {
+        let library = "${home_of("HOME")?}/Library"
+        return Dirs {
+            data: "$library/Application Support/$app"
+            config: "$library/Application Support/$app/config"
+            cache: "$library/Caches/$app"
+            state: "$library/Application Support/$app/state"
+            runtime: "$library/Caches/$app/run"
+        }
+    }
+    let cache = xdg("XDG_CACHE_HOME", ".cache", app)?
+    Dirs {
+        data: xdg("XDG_DATA_HOME", ".local/share", app)?
+        config: xdg("XDG_CONFIG_HOME", ".config", app)?
+        state: xdg("XDG_STATE_HOME", ".local/state", app)?
+        runtime: match absolute("XDG_RUNTIME_DIR") {
+            .Some(dir) => "$dir/$app"
+            .None => "$cache/run"
+        }
+        cache
+    }
+}
+
+priv fn home_of(name: str) -> str needs { std.sys.Env } fails { Error } {
+    match std.sys.Env.var(name) {
+        .Some(home) => if home.is_empty() { fail no_home(name) } else { home }
+        .None => fail no_home(name)
+    }
+}
+
+priv fn no_home(name: str) -> Error { Error { action: "find the home directory", reason: "$name is not set" } }
+
+/// The XDG base directory specification ignores relative paths.
+priv fn absolute(name: str) -> Option<str> needs { std.sys.Env } {
+    let .Some(dir) = std.sys.Env.var(name) else { return .None }
+    if dir.starts_with("/") { .Some(dir) } else { .None }
+}
+
+priv fn xdg(name: str, fallback: str, app: str) -> str needs { std.sys.Env } fails { Error } {
+    match absolute(name) {
+        .Some(dir) => "$dir/$app"
+        .None => "${home_of("HOME")?}/$fallback/$app"
+    }
+}
+
+/// The user's Documents folder, where a save dialog starts.
+pub fn documents_dir() -> Option<str> needs { Sdl } { user_folder(2) }
+
+pub fn home_dir() -> Option<str> needs { Sdl } { user_folder(0) }
+
+priv fn user_folder(id: i32) -> Option<str> needs { Sdl } {
+    let .Some(raw) = Sdl.get_user_folder(id) else { return .None }
+    let path = raw.to_str() ?? ""
+    let root = path.len() <= 3
+    if path.is_empty() { return .None }
+    if !root && (path.ends_with("/") || path.ends_with("\\")) { .Some(path[0..path.len() - 1].clone()) } else { .Some(path) }
+}
+
+/// The directory of the running program, or `Contents/Resources` inside a macOS bundle.
+pub fn resource_dir() -> str needs { Sdl } {
+    match Sdl.get_base_path() {
+        .Some(path) => path.to_str() ?? ""
+        .None => ""
+    }
+}
+
+/// Opens a web address, or a `file:` address made by `file_url`, in the system's handler.
+pub fn open_url(url: str) needs { Sdl } fails { Error } {
+    provide { std.mem.Arena } { if !Sdl.open_url(c_str(url)) { fail sdl_error("open $url") } }
+}
+
+/// Shows a folder, or opens a file with its default app.
+pub fn open_path(path: str) needs { Sdl } fails { Error } { open_url(file_url(path))? }
+
+/// The `file:` address of an absolute path.
+pub fn file_url(path: str) -> str {
+    let out = if path.starts_with("/") { "file://" } else if path.starts_with("\\\\") { "file:" } else { "file:///" }
+    let hex: [u8] = "0123456789ABCDEF"
+    let encoded = std.bytes.Bytes.new()
+    let bytes: [u8] = path
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        let drive_colon = b == ':' && i == 1
+        if b == '\\' && !path.starts_with("/") {
+            encoded.push_byte('/')
+        } else if drive_colon || is_unreserved(b) {
+            encoded.push_byte(b)
+        } else {
+            encoded.push_byte('%')
+            encoded.push_byte(hex[(b >> 4).to_u64()])
+            encoded.push_byte(hex[(b & 15).to_u64()])
+        }
+    }
+    out.push(encoded.to_str() ?? "")
+    out
+}
+
+priv fn is_unreserved(b: u8) -> bool {
+    b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '/' || b == '-' || b == '_' || b == '.' || b == '~'
+}

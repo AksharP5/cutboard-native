@@ -1,0 +1,562 @@
+/// Display lists: append-only drawing commands in flat arrays, so clearing keeps every allocation
+/// and one list goes into another as block copies.
+namespace raster
+
+@derive(Copy, Eq)
+priv enum Kind {
+    FillPath
+    StrokePath
+    FillRect
+    StrokeRect
+    FillRRect
+    StrokeRRect
+    Glyphs
+    Image
+    Shadow
+    Ref
+    ClipPath
+    ClipRRect
+    Layer
+    Pop
+}
+
+priv const NONE: u32 = 0xffff_ffff
+
+/// `bounds` is in list space, after `xform` and including stroke width. `at` and `n` index the array the
+/// kind uses. For `ClipPath`, `ClipRRect` and `Layer`, `end` is the index of the matching `Pop`.
+@derive(Copy)
+priv struct Op {
+    kind: Kind
+    rule: Rule = .NonZero
+    aa: bool = true
+    blend: Blend = .SrcOver
+    color: Color = Color.TRANSPARENT
+    xform: u32 = 0
+    at: u32 = 0
+    n: u32 = 0
+    style: u32 = NONE
+    gradient: u32 = NONE
+    end: u32 = NONE
+    alpha: f32 = 1.0
+    bounds: geo.Bounds = geo.Bounds {}
+}
+
+priv const VERB_MOVE: u8 = 0
+priv const VERB_LINE: u8 = 1
+priv const VERB_QUAD: u8 = 2
+priv const VERB_CUBIC: u8 = 3
+priv const VERB_CLOSE: u8 = 4
+
+@derive(Copy)
+priv struct PathRec { verbs: u32, verbs_end: u32, points: u32, points_end: u32 }
+
+@derive(Copy)
+priv struct StrokeRec { width: f64, miter_limit: f64, dash_offset: f64, dash: u32, dash_n: u32, cap: Cap, join: Join }
+
+@derive(Copy)
+priv struct ShapeRec { rect: geo.Bounds, radii: Radii }
+
+@derive(Copy)
+priv struct ShadowRec { rect: geo.Bounds, radii: Radii, sigma: f64, dx: f64, dy: f64, spread: f64 }
+
+@derive(Copy)
+priv struct ImageRec { src: geo.Bounds, dst: geo.Bounds, image: u32, smooth: bool }
+
+@derive(Copy)
+priv struct RunRec { font: u32, size: f64 }
+
+@derive(Copy)
+priv struct GradientRec { p0: geo.Point, p1: geo.Point, stops: u32, stops_n: u32 }
+
+@derive(Copy, Eq)
+priv enum Scope { Transform, Op(u32) }
+
+pub struct List {
+    priv ops: Vec<Op> = []
+    priv xforms: Vec<geo.Affine> = []
+    priv paths: Vec<PathRec> = []
+    priv verbs: Vec<u8> = []
+    priv points: Vec<geo.Point> = []
+    priv strokes: Vec<StrokeRec> = []
+    priv dashes: Vec<f64> = []
+    priv shapes: Vec<ShapeRec> = []
+    priv shadows: Vec<ShadowRec> = []
+    priv images: Vec<ImageRec> = []
+    priv runs: Vec<RunRec> = []
+    priv glyphs: Vec<GlyphPos> = []
+    priv gradients: Vec<GradientRec> = []
+    priv stops: Vec<Stop> = []
+    // Builder state: the transform in force and what each open push must restore.
+    priv current: geo.Affine = geo.Affine.IDENTITY
+    priv current_at: u32 = NONE
+    priv saved: Vec<geo.Affine> = []
+    priv scopes: Vec<Scope> = []
+    priv extent: Option<geo.Bounds> = .None
+    // The extents around each open clip or layer; `extent` is then the innermost one's content.
+    priv outer: Vec<Option<geo.Bounds>> = []
+}
+
+pub fn List.new() -> List { List {} }
+
+/// Empties the list and keeps its memory.
+pub fn List.clear(mut l: List) {
+    l.ops.clear()
+    l.xforms.clear()
+    l.paths.clear()
+    l.verbs.clear()
+    l.points.clear()
+    l.strokes.clear()
+    l.dashes.clear()
+    l.shapes.clear()
+    l.shadows.clear()
+    l.images.clear()
+    l.runs.clear()
+    l.glyphs.clear()
+    l.gradients.clear()
+    l.stops.clear()
+    l.saved.clear()
+    l.scopes.clear()
+    l.current = geo.Affine.IDENTITY
+    l.current_at = NONE
+    l.extent = .None
+    l.outer.clear()
+}
+
+pub fn List.is_empty(l: List) -> bool { l.ops.is_empty() }
+/// The number of recorded commands.
+pub fn List.len(l: List) -> u64 { l.ops.len() }
+/// What the list may touch, in its own coordinates. `None` when it draws nothing.
+pub fn List.bounds(l: List) -> Option<geo.Bounds> { l.extent }
+
+// Shapes
+
+pub fn List.fill(mut l: List, path: geo.Path, rule: Rule, color: Color) {
+    if color.a == 0 { return }
+    let .Some((at, bounds)) = add_path(mut l, path) else { return }
+    draw(mut l, Op { kind: .FillPath, rule, color, at, bounds })
+}
+
+pub fn List.stroke(mut l: List, path: geo.Path, style: StrokeStyle, color: Color) {
+    if color.a == 0 || !(style.width > 0.0) { return }
+    let .Some((at, bounds)) = add_path(mut l, path) else { return }
+    let reach = stroke_reach(style)
+    let s = add_stroke(mut l, style)
+    draw(mut l, Op { kind: .StrokePath, color, at, style: s, bounds: grow(bounds, reach) })
+}
+
+pub fn List.fill_rect(mut l: List, rect: geo.Bounds, color: Color) {
+    if color.a == 0 { return }
+    let rect = normalized(rect)
+    let at = add_shape(mut l, rect, Radii {})
+    draw(mut l, Op { kind: .FillRect, color, at, bounds: rect })
+}
+
+pub fn List.stroke_rect(mut l: List, rect: geo.Bounds, style: StrokeStyle, color: Color) {
+    if color.a == 0 || !(style.width > 0.0) { return }
+    let rect = normalized(rect)
+    let at = add_shape(mut l, rect, Radii {})
+    let s = add_stroke(mut l, style)
+    draw(mut l, Op { kind: .StrokeRect, color, at, style: s, bounds: grow(rect, style.width) })
+}
+
+pub fn List.fill_rrect(mut l: List, rect: geo.Bounds, radii: Radii, color: Color) {
+    if color.a == 0 { return }
+    let rect = normalized(rect)
+    let at = add_shape(mut l, rect, fit_radii(rect, radii))
+    draw(mut l, Op { kind: .FillRRect, color, at, bounds: rect })
+}
+
+pub fn List.stroke_rrect(mut l: List, rect: geo.Bounds, radii: Radii, style: StrokeStyle, color: Color) {
+    if color.a == 0 || !(style.width > 0.0) { return }
+    let rect = normalized(rect)
+    let at = add_shape(mut l, rect, fit_radii(rect, radii))
+    let s = add_stroke(mut l, style)
+    draw(mut l, Op { kind: .StrokeRRect, color, at, style: s, bounds: grow(rect, style.width) })
+}
+
+pub fn List.fill_circle(mut l: List, center: geo.Point, radius: f64, color: Color) {
+    if !(radius > 0.0) { return }
+    l.fill_rrect(square(center, radius), Radii.all(radius), color)
+}
+
+pub fn List.stroke_circle(mut l: List, center: geo.Point, radius: f64, style: StrokeStyle, color: Color) {
+    if !(radius > 0.0) { return }
+    l.stroke_rrect(square(center, radius), Radii.all(radius), style, color)
+}
+
+/// Fills a rounded rectangle with a linear gradient from `p0` to `p1` in the current coordinates, padded past
+/// both ends. Colors are interpolated without premultiplying, as canvas gradients are.
+pub fn List.gradient_rrect(mut l: List, rect: geo.Bounds, radii: Radii, p0: geo.Point, p1: geo.Point, stops: [Stop]) {
+    if stops.len() == 0 { return }
+    let rect = normalized(rect)
+    let gradient = add_gradient(mut l, p0, p1, stops)
+    let at = add_shape(mut l, rect, fit_radii(rect, radii))
+    draw(mut l, Op { kind: .FillRRect, color: Color.BLACK, at, gradient, bounds: rect })
+}
+
+/// Fills a path with a linear gradient, see `gradient_rrect`.
+pub fn List.gradient_fill(mut l: List, path: geo.Path, rule: Rule, p0: geo.Point, p1: geo.Point, stops: [Stop]) {
+    if stops.len() == 0 { return }
+    let .Some((at, bounds)) = add_path(mut l, path) else { return }
+    let gradient = add_gradient(mut l, p0, p1, stops)
+    draw(mut l, Op { kind: .FillPath, rule, color: Color.BLACK, at, gradient, bounds })
+}
+
+/// A CSS `box-shadow` of `rect`: grown by `spread`, moved by `offset`, blurred with `sigma` (half the CSS blur
+/// radius) and left out under `rect` itself.
+pub fn List.shadow(mut l: List, rect: geo.Bounds, radii: Radii, sigma: f64, offset: geo.Point, spread: f64, color: Color) {
+    if color.a == 0 { return }
+    let rect = normalized(rect)
+    let at = l.shadows.len().to_u32()
+    let sigma = if sigma > 0.0 { sigma } else { 0.0 }
+    l.shadows.push(ShadowRec { rect, radii: fit_radii(rect, radii), sigma, dx: offset.x, dy: offset.y, spread })
+    let moved = geo.Bounds { x1: rect.x1 + offset.x, y1: rect.y1 + offset.y, x2: rect.x2 + offset.x, y2: rect.y2 + offset.y }
+    draw(mut l, Op { kind: .Shadow, color, at, bounds: grow(moved, spread + SHADOW_REACH * sigma + 1.0) })
+}
+
+/// Glyphs of one font at `size` pixels per em. Positions are baseline origins.
+pub fn List.glyph_run(mut l: List, font: u32, size: f64, glyphs: [GlyphPos], color: Color) {
+    if color.a == 0 || glyphs.len() == 0 || !(size > 0.0) { return }
+    let from = l.glyphs.len()
+    let b = geo.Bounds { x1: std.f64.INFINITY, y1: std.f64.INFINITY, x2: std.f64.NEG_INFINITY, y2: std.f64.NEG_INFINITY }
+    for g in glyphs {
+        l.glyphs.push(g)
+        b = geo.Bounds { x1: least(b.x1, g.x), y1: least(b.y1, g.y), x2: most(b.x2, g.x), y2: most(b.y2, g.y) }
+    }
+    let style = l.runs.len().to_u32()
+    l.runs.push(RunRec { font, size })
+    draw(mut l, Op {
+        kind: .Glyphs
+        color
+        at: from.to_u32()
+        n: glyphs.len().to_u32()
+        style
+        bounds: grow(b, GLYPH_REACH * size)
+    })
+}
+
+/// `drawImage`: the `src` rectangle of the image, in image pixels, stretched over `dst`.
+pub fn List.image(mut l: List, image: u32, src: geo.Bounds, dst: geo.Bounds, alpha: f64, smoothing: bool) {
+    if !(alpha > 0.0) || !(src.x2 > src.x1) || !(src.y2 > src.y1) { return }
+    let at = l.images.len().to_u32()
+    l.images.push(ImageRec { src, dst, image, smooth: smoothing })
+    draw(mut l, Op { kind: .Image, at, alpha: least(alpha, 1.0).to_f32(), bounds: normalized(dst) })
+}
+
+// Scopes. Every push is closed by one `pop`, innermost first.
+
+/// Applies `m` to everything drawn until the matching `pop`, inside the transforms already pushed.
+pub fn List.push_transform(mut l: List, m: geo.Affine) {
+    l.saved.push(l.current)
+    l.scopes.push(.Transform)
+    l.current = l.current.then_inner(m)
+    l.current_at = NONE
+}
+
+pub fn List.push_clip_path(mut l: List, path: geo.Path, rule: Rule, antialiased: bool) {
+    match add_path(mut l, path) {
+        .Some((at, bounds)) => open(mut l, Op { kind: .ClipPath, rule, aa: antialiased, at, bounds })
+        .None => open(mut l, Op { kind: .ClipRRect, at: add_shape(mut l, geo.Bounds {}, Radii {}) })
+    }
+}
+
+pub fn List.push_clip_rrect(mut l: List, rect: geo.Bounds, radii: Radii, antialiased: bool) {
+    let rect = normalized(rect)
+    let at = add_shape(mut l, rect, fit_radii(rect, radii))
+    open(mut l, Op { kind: .ClipRRect, aa: antialiased, at, bounds: rect })
+}
+
+pub fn List.push_clip_rect(mut l: List, rect: geo.Bounds) { l.push_clip_rrect(rect, Radii {}, true) }
+
+/// Draws everything until the matching `pop` into its own transparent layer, then blends that with `opacity`.
+pub fn List.push_layer(mut l: List, opacity: f64, blend: Blend) {
+    let alpha = least(most(opacity, 0.0), 1.0).to_f32()
+    open(mut l, Op { kind: .Layer, blend, alpha })
+}
+
+/// Closes the innermost `push_transform`, `push_clip_*` or `push_layer`.
+pub fn List.pop(mut l: List) {
+    let .Some(scope) = l.scopes.try_pop() else { return }
+    match scope {
+        .Transform => {
+            l.current = l.saved.try_pop() ?? geo.Affine.IDENTITY
+            l.current_at = NONE
+        }
+        .Op(at) => {
+            l.ops[at].end = l.ops.len().to_u32()
+            l.ops.push(Op { kind: .Pop, at })
+            let content = l.extent
+            l.extent = l.outer.try_pop() ?? .None
+            let .Some(b) = content else {
+                l.ops[at].bounds = geo.Bounds {}
+                return
+            }
+            if l.ops[at].kind is .Layer { l.ops[at].bounds = b }
+            let seen = common(b, l.ops[at].bounds)
+            if seen.x2 > seen.x1 && seen.y2 > seen.y1 { extend(mut l, seen) }
+        }
+    }
+}
+
+// Composition
+
+/// Copies `other` into this list under `m`. Its path data is copied as whole blocks, not command by command.
+pub fn List.append(mut l: List, other: List, m: geo.Affine) {
+    if other.ops.is_empty() { return }
+    let base = l.current.then_inner(m)
+    let xform = l.xforms.len().to_u32()
+    for x in other.xforms { l.xforms.push(base.then_inner(x)) }
+    let verbs = l.verbs.len().to_u32()
+    let points = l.points.len().to_u32()
+    let path = l.paths.len().to_u32()
+    for p in other.paths {
+        l.paths.push(PathRec {
+            verbs: p.verbs + verbs
+            verbs_end: p.verbs_end + verbs
+            points: p.points + points
+            points_end: p.points_end + points
+        })
+    }
+    let dash = l.dashes.len().to_u32()
+    let stroke = l.strokes.len().to_u32()
+    for s in other.strokes { l.strokes.push(StrokeRec { dash: s.dash + dash, ..s }) }
+    let stop = l.stops.len().to_u32()
+    let gradient = l.gradients.len().to_u32()
+    for g in other.gradients { l.gradients.push(GradientRec { stops: g.stops + stop, ..g }) }
+    let shape = l.shapes.len().to_u32()
+    let shadow = l.shadows.len().to_u32()
+    let image = l.images.len().to_u32()
+    let run = l.runs.len().to_u32()
+    let glyph = l.glyphs.len().to_u32()
+    let op_base = l.ops.len().to_u32()
+    l.verbs.append_copy(other.verbs)
+    l.points.append_copy(other.points)
+    l.dashes.append_copy(other.dashes)
+    l.stops.append_copy(other.stops)
+    l.shapes.append_copy(other.shapes)
+    l.shadows.append_copy(other.shadows)
+    l.images.append_copy(other.images)
+    l.runs.append_copy(other.runs)
+    l.glyphs.append_copy(other.glyphs)
+    for op in other.ops {
+        let o = op
+        o.xform += xform
+        o.bounds = mapped(base, o.bounds)
+        match o.kind {
+            .FillPath | .StrokePath | .ClipPath => o.at += path
+            .FillRect | .StrokeRect | .FillRRect | .StrokeRRect | .ClipRRect => o.at += shape
+            .Shadow => o.at += shadow
+            .Image => o.at += image
+            .Glyphs => o.at += glyph
+            .Pop => o.at += op_base
+            .Ref | .Layer => ()
+        }
+        if o.kind is .Glyphs { o.style += run } else if o.style != NONE { o.style += stroke }
+        if o.gradient != NONE { o.gradient += gradient }
+        if o.end != NONE { o.end += op_base }
+        l.ops.push(o)
+    }
+    if other.extent is .Some(b) { extend(mut l, mapped(base, b)) }
+}
+
+/// Draws list `id` of `lists` under `m` without copying it. `lists` goes to `Renderer.render` with this list, and
+/// the entry must still be there then. This is how a scene is composed from cached per-element lists.
+pub fn List.append_ref(mut l: List, lists: ListStore, id: u32, m: geo.Affine) {
+    let .Some(b) = lists.bounds(id) else { return }
+    l.push_transform(m)
+    draw(mut l, Op { kind: .Ref, at: id, bounds: b })
+    l.pop()
+}
+
+/// Lists kept between frames and drawn by id with `List.append_ref`.
+pub struct ListStore { priv slots: Vec<List> = [], priv free: Vec<u32> = [] }
+
+pub fn ListStore.new() -> ListStore { ListStore {} }
+
+pub fn ListStore.insert(mut s: ListStore, move list: List) -> u32 {
+    if s.free.try_pop() is .Some(id) {
+        s.slots[id] = move list
+        return id
+    }
+    s.slots.push(move list)
+    (s.slots.len() - 1).to_u32()
+}
+
+/// Rebuilds list `id` in place: `build` gets it empty, with the memory it already had.
+pub fn ListStore.rebuild(mut s: ListStore, id: u32, build: (mut List) -> ()) {
+    s.slots[id].clear()
+    build(mut s.slots[id])
+}
+
+/// Frees `id` for the next `insert`.
+pub fn ListStore.remove(mut s: ListStore, id: u32) {
+    s.slots[id] = List.new()
+    s.free.push(id)
+}
+
+pub fn ListStore.bounds(s: ListStore, id: u32) -> Option<geo.Bounds> { s.slots[id].extent }
+pub fn ListStore.get(s: ListStore, id: u32) -> view List { s.slots[id] }
+
+// Recording
+
+/// How far a blur reaches, in sigmas: past this the shadow rounds to nothing.
+priv const SHADOW_REACH: f64 = 3.0
+/// Ink of any glyph we expect lies within this many ems of its origin.
+priv const GLYPH_REACH: f64 = 3.0
+
+priv fn current_xform(mut l: List) -> u32 {
+    if l.current_at == NONE {
+        l.current_at = l.xforms.len().to_u32()
+        l.xforms.push(l.current)
+    }
+    l.current_at
+}
+
+priv fn draw(mut l: List, op: Op) {
+    let o = op
+    o.xform = current_xform(mut l)
+    o.bounds = mapped(l.current, op.bounds)
+    if !std.f64.is_finite(o.bounds.x1 + o.bounds.y1 + o.bounds.x2 + o.bounds.y2) { return }
+    extend(mut l, o.bounds)
+    l.ops.push(o)
+}
+
+priv fn open(mut l: List, op: Op) {
+    let o = op
+    o.xform = current_xform(mut l)
+    o.bounds = mapped(l.current, op.bounds)
+    l.scopes.push(.Op(l.ops.len().to_u32()))
+    l.outer.push(l.extent)
+    l.extent = .None
+    l.ops.push(o)
+}
+
+priv fn common(a: geo.Bounds, b: geo.Bounds) -> geo.Bounds {
+    geo.Bounds { x1: most(a.x1, b.x1), y1: most(a.y1, b.y1), x2: least(a.x2, b.x2), y2: least(a.y2, b.y2) }
+}
+
+priv fn extend(mut l: List, b: geo.Bounds) {
+    l.extent = .Some(if l.extent is .Some(e) {
+        geo.Bounds { x1: least(e.x1, b.x1), y1: least(e.y1, b.y1), x2: most(e.x2, b.x2), y2: most(e.y2, b.y2) }
+    } else {
+        b
+    })
+}
+
+/// Copies the path and returns it with the bounds of its control points. `None` when it has no points.
+priv fn add_path(mut l: List, path: geo.Path) -> Option<(u32, geo.Bounds)> {
+    let verbs = l.verbs.len().to_u32()
+    let points = l.points.len().to_u32()
+    for seg in path.segs {
+        match seg {
+            .Move(p) => {
+                l.verbs.push(VERB_MOVE)
+                l.points.push(p)
+            }
+            .Line(p) => {
+                l.verbs.push(VERB_LINE)
+                l.points.push(p)
+            }
+            .Quad { c, p } => {
+                l.verbs.push(VERB_QUAD)
+                l.points.push(c)
+                l.points.push(p)
+            }
+            .Cubic { c1, c2, p } => {
+                l.verbs.push(VERB_CUBIC)
+                l.points.push(c1)
+                l.points.push(c2)
+                l.points.push(p)
+            }
+            .Close => l.verbs.push(VERB_CLOSE)
+        }
+    }
+    let points_end = l.points.len()
+    if points_end == points.to_u64() {
+        l.verbs.truncate(verbs.to_u64())
+        return .None
+    }
+    let b = geo.Bounds { x1: std.f64.INFINITY, y1: std.f64.INFINITY, x2: std.f64.NEG_INFINITY, y2: std.f64.NEG_INFINITY }
+    for i in points.to_u64()..points_end {
+        let p = l.points[i]
+        b = geo.Bounds { x1: least(b.x1, p.x), y1: least(b.y1, p.y), x2: most(b.x2, p.x), y2: most(b.y2, p.y) }
+    }
+    l.paths.push(PathRec { verbs, verbs_end: l.verbs.len().to_u32(), points, points_end: points_end.to_u32() })
+    .Some(((l.paths.len() - 1).to_u32(), b))
+}
+
+priv fn add_shape(mut l: List, rect: geo.Bounds, radii: Radii) -> u32 {
+    l.shapes.push(ShapeRec { rect, radii })
+    (l.shapes.len() - 1).to_u32()
+}
+
+priv fn add_stroke(mut l: List, style: StrokeStyle) -> u32 {
+    let dash = l.dashes.len()
+    let total: f64 = 0.0
+    let usable = true
+    for d in style.dash {
+        if !(d >= 0.0) || !std.f64.is_finite(d) { usable = false }
+        total += d
+    }
+    if usable && total > 0.0 {
+        for d in style.dash { l.dashes.push(d) }
+        if style.dash.len() % 2 == 1 { for d in style.dash { l.dashes.push(d) } }
+    }
+    l.strokes.push(StrokeRec {
+        width: style.width
+        miter_limit: style.miter_limit
+        dash_offset: if std.f64.is_finite(style.dash_offset) { style.dash_offset } else { 0.0 }
+        dash: dash.to_u32()
+        dash_n: (l.dashes.len() - dash).to_u32()
+        cap: style.cap
+        join: style.join
+    })
+    (l.strokes.len() - 1).to_u32()
+}
+
+priv fn add_gradient(mut l: List, p0: geo.Point, p1: geo.Point, stops: [Stop]) -> u32 {
+    let at = l.stops.len().to_u32()
+    for s in stops { l.stops.push(s) }
+    l.gradients.push(GradientRec { p0, p1, stops: at, stops_n: stops.len().to_u32() })
+    (l.gradients.len() - 1).to_u32()
+}
+
+priv fn stroke_reach(style: StrokeStyle) -> f64 {
+    let k = if style.join is .Miter { most(style.miter_limit, 1.0) } else { 1.0 }
+    let cap = if style.cap is .Square { std.f64.sqrt(2.0) } else { 1.0 }
+    style.width / 2.0 * most(k, cap)
+}
+
+@inline
+priv fn least(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+@inline
+priv fn most(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+
+priv fn grow(b: geo.Bounds, by: f64) -> geo.Bounds {
+    geo.Bounds { x1: b.x1 - by, y1: b.y1 - by, x2: b.x2 + by, y2: b.y2 + by }
+}
+priv fn normalized(b: geo.Bounds) -> geo.Bounds {
+    geo.Bounds { x1: least(b.x1, b.x2), y1: least(b.y1, b.y2), x2: most(b.x1, b.x2), y2: most(b.y1, b.y2) }
+}
+priv fn square(c: geo.Point, r: f64) -> geo.Bounds { geo.Bounds { x1: c.x - r, y1: c.y - r, x2: c.x + r, y2: c.y + r } }
+
+/// The bounding box of a transformed rectangle.
+priv fn mapped(m: geo.Affine, b: geo.Bounds) -> geo.Bounds {
+    let cx = m.a * (b.x1 + b.x2) / 2.0 + m.c * (b.y1 + b.y2) / 2.0 + m.e
+    let cy = m.b * (b.x1 + b.x2) / 2.0 + m.d * (b.y1 + b.y2) / 2.0 + m.f
+    let hx = (std.f64.abs(m.a) * (b.x2 - b.x1) + std.f64.abs(m.c) * (b.y2 - b.y1)) / 2.0
+    let hy = (std.f64.abs(m.b) * (b.x2 - b.x1) + std.f64.abs(m.d) * (b.y2 - b.y1)) / 2.0
+    geo.Bounds { x1: cx - hx, y1: cy - hy, x2: cx + hx, y2: cy + hy }
+}
+
+priv fn fit_radii(rect: geo.Bounds, r: Radii) -> Radii {
+    let tl = most(r.tl, 0.0)
+    let tr = most(r.tr, 0.0)
+    let br = most(r.br, 0.0)
+    let bl = most(r.bl, 0.0)
+    let w = rect.width()
+    let h = rect.height()
+    let k = least(least(ratio(w, tl + tr), ratio(w, bl + br)), least(ratio(h, tl + bl), ratio(h, tr + br)))
+    Radii { tl: tl * k, tr: tr * k, br: br * k, bl: bl * k }
+}
+priv fn ratio(side: f64, sum: f64) -> f64 { if sum > side { side / sum } else { 1.0 } }

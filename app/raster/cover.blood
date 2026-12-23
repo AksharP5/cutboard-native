@@ -1,0 +1,296 @@
+/// Exact area coverage. Edges add signed area to a band of cells; summing a row from the left then gives the
+/// winding-weighted coverage of every pixel. Cells are grouped in blocks of 8 and only touched blocks are read back.
+namespace raster
+
+/// `cells` holds `BAND` rows of `stride`, `marks` one byte per block of 8 cells. Both are zero between shapes.
+priv struct Cover {
+    cells: Vec<i32> = []
+    marks: Vec<u8> = []
+    stride: u64 = 0
+}
+
+priv fn cover_reserve(mut c: Cover, w: i32) {
+    // Two spare cells for edges on the right side; whole words of marks per row.
+    let stride = (w.to_u64() + 2 + 63) / 64 * 64
+    let n = stride * BAND.to_u64()
+    c.stride = stride
+    if c.cells.len() < n {
+        c.cells = Vec.filled<i32>(n, 0)
+        c.marks = Vec.filled<u8>(n / 8, 0)
+    }
+}
+
+/// Adds the part of `e` between `top` and `bottom` (fixed point); row 0 is at `base`.
+@overflow(wrap)
+priv fn add_edge(mut cells: [i32], mut marks: [u8], stride: u64, e: Edge, base: i32, top: i32, bottom: i32) {
+    let down = e.y0 < e.y1
+    let (x0, y0, x1, y1) = if down { (e.x0, e.y0, e.x1, e.y1) } else { (e.x1, e.y1, e.x0, e.y0) }
+    if y1 <= top || y0 >= bottom { return }
+    let ya = if y0 > top { y0 } else { top }
+    let yb = if y1 < bottom { y1 } else { bottom }
+    let y = ya - base
+    let end = yb - base
+    let row = (y >> FX).to_u64() * stride
+    if x0 == x1 {
+        let c = (x0 >> FX).to_u64()
+        let f = x0 & (ONE - 1)
+        while y < end {
+            let next = (y & -ONE) + ONE
+            let stop = if next < end { next } else { end }
+            let d = if down { stop - y } else { y - stop }
+            let part = (d * f) >> FX
+            cells[row + c] += d - part
+            cells[row + c + 1] += part
+            marks[(row + c) >> 3] = 1
+            marks[(row + c + 1) >> 3] = 1
+            y = stop
+            row += stride
+        }
+        return
+    }
+    // x in 32.32, stepped by the truncated slope, so it never passes the far end.
+    let slope = ((x1 - x0).to_i64() << 20) / (y1 - y0).to_i64()
+    let x = (x0.to_i64() << 20) + slope * (ya - y0).to_i64()
+    while y < end {
+        let next = (y & -ONE) + ONE
+        let stop = if next < end { next } else { end }
+        let h = stop - y
+        let to = x + slope * h.to_i64()
+        let xa = (x >> 20).to_i32()
+        let xb = (to >> 20).to_i32()
+        let c = xa >> FX
+        if c == xb >> FX {
+            let d = if down { h } else { -h }
+            let part = (d * ((xa & (ONE - 1)) + (xb & (ONE - 1)))) >> (FX + 1)
+            let at = row + c.to_u64()
+            cells[at] += d - part
+            cells[at + 1] += part
+            marks[at >> 3] = 1
+            marks[(at + 1) >> 3] = 1
+        } else {
+            add_shallow(mut cells, mut marks, row, if xa < xb { xa } else { xb }, if xa < xb { xb } else { xa }, h, down)
+        }
+        x = to
+        y = stop
+        row += stride
+    }
+}
+
+/// One row of an edge that crosses several cells, from `xa` to `xb`, dropping `h`.
+@overflow(wrap)
+priv fn add_shallow(mut cells: [i32], mut marks: [u8], row: u64, xa: i32, xb: i32, h: i32, down: bool) {
+    let c0 = xa >> FX
+    let c1 = xb >> FX
+    let sign: i32 = if down { 1 } else { -1 }
+    // Height gained per fixed-point step of x, with 28 more bits.
+    let rise = (h.to_i64() << 28) / (xb - xa).to_i64()
+    let first = (ONE - (xa & (ONE - 1))).to_i64()
+    // Height at the right side of the current cell, and the coverage already handed out.
+    let height = rise * first
+    let given = ((height >> 16) * first >> 25).to_i32()
+    let at = row + c0.to_u64()
+    cells[at] += sign * given
+    for c in c0 + 1..c1 {
+        let next = height + rise * ONE.to_i64()
+        let area = ((height + next) >> 29).to_i32()
+        cells[row + c.to_u64()] += sign * (area - given)
+        given = area
+        height = next
+    }
+    let f = xb & (ONE - 1)
+    let before = (height >> 28).to_i32()
+    let area = h - (((h - before) * f) >> (FX + 1))
+    let end = row + c1.to_u64()
+    cells[end] += sign * (area - given)
+    cells[end + 1] += sign * (h - area)
+    let from = at >> 3
+    let to = (end + 1) >> 3
+    for b in from..=to { marks[b] = 1 }
+}
+
+/// Coverage 0..255 of 8 pixels from their accumulated winding area.
+@inline(always)
+@overflow(wrap)
+priv fn alpha8(p: simd<i32, 8>, rule: Rule) -> simd<u32, 8> {
+    let zero = std.simd.i32x8.splat(0)
+    let one = std.simd.i32x8.splat(ONE)
+    let a = std.simd.i32x8.select(p < zero, zero - p, p)
+    let c = if rule is .NonZero {
+        std.simd.i32x8.select(a < one, a, one)
+    } else {
+        let t = a & std.simd.i32x8.splat(2 * ONE - 1)
+        std.simd.i32x8.select(t > one, std.simd.i32x8.splat(2 * ONE) - t, t)
+    }
+    as_u32((c * std.simd.i32x8.splat(255) + std.simd.i32x8.splat(ONE / 2)) >> FX)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn alpha1(p: i32, rule: Rule) -> u32 {
+    let a = if p < 0 { -p } else { p }
+    let c = if rule is .NonZero {
+        if a < ONE { a } else { ONE }
+    } else {
+        let t = a & (2 * ONE - 1)
+        if t > ONE { 2 * ONE - t } else { t }
+    }
+    ((c * 255 + ONE / 2) >> FX).to_u32()
+}
+
+@inline(always)
+priv fn as_u32(v: simd<i32, 8>) -> simd<u32, 8> {
+    let a = v.to_array()
+    std.simd.u32x8.from_array([
+        a[0].to_u32(), a[1].to_u32(), a[2].to_u32(), a[3].to_u32(),
+        a[4].to_u32(), a[5].to_u32(), a[6].to_u32(), a[7].to_u32(),
+    ])
+}
+
+/// Reads and zeroes the 8 cells at `at` and returns the running sums after each, starting from `carry`.
+@inline(always)
+@overflow(wrap)
+priv fn take_block(mut cells: [i32], at: u64, carry: i32) -> simd<i32, 8> {
+    let v = std.simd.i32x8.load_slice(cells, at)
+    std.simd.i32x8.store_slice(std.simd.i32x8.splat(0), mut cells, at)
+    let a = v.to_array()
+    let v = v + std.simd.i32x8.from_array([0, a[0], a[1], a[2], 0, a[4], a[5], a[6]])
+    let a = v.to_array()
+    let v = v + std.simd.i32x8.from_array([0, 0, a[0], a[1], 0, 0, a[4], a[5]])
+    let a = v.to_array()
+    v + std.simd.i32x8.from_array([0, 0, 0, 0, a[3], a[3], a[3], a[3]]) + std.simd.i32x8.splat(carry)
+}
+
+/// Adds every edge to the band whose first row is at `base`, limited to `top..bottom`.
+priv fn cover_edges(mut c: Cover, edges: [Edge], base: i32, top: i32, bottom: i32) {
+    let n = c.cells.len()
+    let stride = c.stride
+    let marks: [u8] = c.marks.slice_mut(0, n / 8)
+    for e in edges { add_edge(mut c.cells.slice_mut(0, n), mut marks, stride, e, base, top, bottom) }
+}
+
+/// The word of marks at `at`, which is zeroed.
+@inline(always)
+priv fn take_marks(mut marks: [u8], at: u64) -> u64 {
+    let bits = std.bytes.load_u64_le(marks, at)
+    if bits != 0 { std.bytes.store_u64_le_slice(mut marks, at, 0) }
+    bits
+}
+
+/// Paints one color through the coverage of rows `from..to` of the band. Cells from `x0` to `x1` may be touched;
+/// pixels outside `lo..hi` are left alone. `dst` starts at row 0 of the band.
+@overflow(wrap)
+priv fn resolve_solid(
+    mut dst: [u8], rows: Rows, mut c: Cover, from: i32, to: i32, x0: i32, x1: i32, lo: i32, hi: i32, rule: Rule, src: u32,
+) {
+    let n = c.cells.len()
+    let stride = c.stride
+    let cells: [i32] = c.cells.slice_mut(0, n)
+    let marks: [u8] = c.marks.slice_mut(0, n / 8)
+    let word0 = (x0 >> 6).to_u64()
+    let word1 = std.num.min(((x1 + 63) >> 6).to_u64(), stride / 64)
+    let color = std.simd.u32x8.splat(src)
+    let opaque = src >> 24 == 255
+    let zero = std.simd.u32x8.splat(0)
+    let full = std.simd.u32x8.splat(255)
+    let (left, right) = (lo.to_u64(), hi.to_u64())
+    for y in from.to_u64()..to.to_u64() {
+        let row = y * stride
+        let out = y * rows.stride + rows.x0 * 4
+        let carry: i32 = 0
+        let run: u32 = 0
+        let pos = left
+        for w in word0..word1 {
+            let bits = take_marks(mut marks, (row >> 3) + w * 8)
+            while bits != 0 {
+                let x = w * 64 + (bits.trailing_zeros() & 56)
+                bits &= bits - 1
+                if run != 0 && x > pos {
+                    let stop = if x < right { x } else { right }
+                    if stop > pos { fill_run(mut dst, out + pos * 4, stop - pos, src, run) }
+                }
+                let sums = take_block(mut cells, row + x, carry)
+                carry = sums.lane(7)
+                run = alpha1(carry, rule)
+                let a = alpha8(sums, rule)
+                pos = x + 8
+                if x >= left && pos <= right {
+                    let at = out + x * 4
+                    if opaque {
+                        if (a == full).bitmask() == 255 {
+                            std.simd.u32x8.store(color, mut dst, at)
+                        } else if (a != zero).bitmask() != 0 {
+                            std.simd.u32x8.store(mix8(std.simd.u32x8.load(dst, at), color, a), mut dst, at)
+                        }
+                    } else if (a != zero).bitmask() != 0 {
+                        std.simd.u32x8.store(over8(std.simd.u32x8.load(dst, at), color, a), mut dst, at)
+                    }
+                } else {
+                    let lanes = a.to_array()
+                    for i in 0..8 {
+                        let px = x + i
+                        if lanes[i] != 0 && px >= left && px < right {
+                            let at = out + px * 4
+                            std.bytes.store_u32_le_slice(mut dst, at, over1(std.bytes.load_u32_le(dst, at), src, lanes[i]))
+                        }
+                    }
+                    if pos < left { pos = left }
+                }
+            }
+        }
+        if run != 0 && pos < right { fill_run(mut dst, out + pos * 4, right - pos, src, run) }
+    }
+}
+
+/// Writes the coverage of band row `y` as bytes into `out[lo..hi]` (whole blocks around it may be written too).
+/// `out` has at least `stride` bytes.
+@overflow(wrap)
+priv fn resolve_bytes(mut out: [u8], mut c: Cover, y: i32, x0: i32, x1: i32, lo: i32, hi: i32, rule: Rule) {
+    let n = c.cells.len()
+    let stride = c.stride
+    let cells: [i32] = c.cells.slice_mut(0, n)
+    let marks: [u8] = c.marks.slice_mut(0, n / 8)
+    let row = y.to_u64() * stride
+    let carry: i32 = 0
+    let run: u32 = 0
+    let pos = lo.to_u64()
+    let right = hi.to_u64()
+    for w in (x0 >> 6).to_u64()..std.num.min(((x1 + 63) >> 6).to_u64(), stride / 64) {
+        let bits = take_marks(mut marks, (row >> 3) + w * 8)
+        while bits != 0 {
+            let x = w * 64 + (bits.trailing_zeros() & 56)
+            bits &= bits - 1
+            if x > pos && pos < right { set_bytes(mut out, pos, if x < right { x } else { right }, run.to_u8()) }
+            let sums = take_block(mut cells, row + x, carry)
+            carry = sums.lane(7)
+            run = alpha1(carry, rule)
+            let a = alpha8(sums, rule).to_array()
+            std.bytes.store_u32_le_slice(mut out, x, a[0] | (a[1] << 8) | (a[2] << 16) | (a[3] << 24))
+            std.bytes.store_u32_le_slice(mut out, x + 4, a[4] | (a[5] << 8) | (a[6] << 16) | (a[7] << 24))
+            if x + 8 > pos { pos = x + 8 }
+        }
+    }
+    if pos < right { set_bytes(mut out, pos, right, run.to_u8()) }
+}
+
+@overflow(wrap)
+priv fn set_bytes(mut out: [u8], from: u64, to: u64, v: u8) {
+    let i = from
+    let wide = std.simd.u8x32.splat(v)
+    while i + 32 <= to {
+        std.simd.u8x32.store(wide, mut out, i)
+        i += 32
+    }
+    while i < to {
+        out[i] = v
+        i += 1
+    }
+}
+
+/// `out[lo..hi] *= by[from + lo..from + hi] / 255`.
+@overflow(wrap)
+priv fn scale_bytes(mut out: [u8], by: [u8], from: u64, lo: i32, hi: i32) {
+    for i in lo.to_u64()..hi.to_u64() {
+        let k = by[from + i].to_u32()
+        if k != 255 { out[i] = div255(out[i].to_u32() * k).to_u8() }
+    }
+}
