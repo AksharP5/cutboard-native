@@ -31,6 +31,7 @@ pub struct Plan {
     shaper: Shaper = .Default
     gsub: Vec<Lookup> = []
     gpos: Vec<Lookup> = []
+    uses_gpos: bool = false
     /// Kerning comes from the `kern` table.
     uses_kern_table: bool = false
     has_marks: bool = false
@@ -138,6 +139,12 @@ priv fn build_plan(d: [u8], f: Face, face: u32, script: u32, is_rtl: bool) -> Pl
             add_lookups(d, f.gpos.at, name, table, features, mut plan.gpos)
         }
         finish_lookups(d, true, mut plan.gpos)
+        // Hebrew marks are better placed by hand than by tables made for another script.
+        plan.uses_gpos = shaper != .Hebrew || has_script(d, f.gpos, own)
+        if !plan.uses_gpos {
+            plan.gpos.clear()
+            has_kern = false
+        }
     }
     plan.uses_kern_table = f.kern.exists() && !has_kern
     plan
