@@ -1,0 +1,148 @@
+/// Arrow bindings of every schema there has been. Port of `repairBinding` in `excalidraw/data/restore.ts`.
+namespace model
+
+priv fn binding_key(end: ArrowEnd) -> u8 { if end is .Start { KEY_START_BINDING } else { KEY_END_BINDING } }
+
+priv fn put_binding(mut e: Element, end: ArrowEnd, move binding: Option<Binding>) {
+    drop_raw(mut e, binding_key(end))
+    if end is .Start { e.start_binding = move binding } else { e.end_binding = move binding }
+}
+
+priv fn binding_at(e: Element, end: ArrowEnd) -> Option<view Binding> {
+    if end is .Start {
+        if e.start_binding is .Some(b) { return .Some(b) }
+        return .None
+    }
+    if e.end_binding is .Some(b) { return .Some(b) }
+    .None
+}
+
+/// The id a binding names, whatever its schema; empty for one that names none.
+priv fn binding_target(e: Element, end: ArrowEnd) -> str {
+    if e.raw_field(binding_key(end)) is .Some(raw) { return text_value(raw.get_view("elementId")) ?? "" }
+    if binding_at(e, end) is .Some(b) { b.element_id.clone() } else { "" }
+}
+
+/// Whether the binding predates modes and fixed points.
+priv fn is_legacy_binding(e: Element, end: ArrowEnd) -> bool {
+    let .Some(raw) = e.raw_field(binding_key(end)) else { return false }
+    if !raw.is_object() { return false }
+    let .Some(mode) = raw.get_view("mode") else { return true }
+    is_falsy(mode)
+}
+
+/// The elements that legacy bindings name, copied before restoring changes them.
+priv fn legacy_binding_targets(elements: Vec<Element>) -> Scene {
+    let ids: Set<str> = Set.new()
+    for i in 0..elements.len() {
+        if !(elements[i].ty is .Arrow) { continue }
+        for end in [ArrowEnd.Start, ArrowEnd.End] {
+            if is_legacy_binding(elements[i], end) {
+                ids.insert(binding_target(elements[i], .Start))
+                ids.insert(binding_target(elements[i], .End))
+            }
+        }
+    }
+    if ids.is_empty() { return Scene {} }
+    Scene.new([e.clone() for e in elements if e.id != "" && ids.contains(e.id)])
+}
+
+/// `targets` are the elements being restored, `existing` those already in the editor.
+priv fn restore_bindings(mut e: Element, targets: Scene, existing: Scene) needs { RestoreGeometry } {
+    let start = repair_binding(e, .Start, targets, existing)
+    let end = repair_binding(e, .End, targets, existing)
+    put_repaired(mut e, .Start, move start)
+    put_repaired(mut e, .End, move end)
+}
+
+priv enum Repaired { Typed(Option<Binding>), Raw(std.json.Value) }
+
+priv fn put_repaired(mut e: Element, end: ArrowEnd, move repaired: Repaired) {
+    match repaired {
+        .Typed(binding) => put_binding(mut e, end, move binding)
+        .Raw(value) => {
+            put_binding(mut e, end, .None)
+            set_raw(mut e, binding_key(end), move value)
+        }
+    }
+}
+
+priv fn repair_binding(e: Element, end: ArrowEnd, targets: Scene, existing: Scene) -> Repaired needs { RestoreGeometry } {
+    let .Some(raw) = e.raw_field(binding_key(end)) else {
+        let .Some(b) = binding_at(e, end) else { return .Typed(.None) }
+        if !e.elbowed && b.element_id == "" { return .Typed(.None) }
+        return .Typed(.Some(Binding {
+            element_id: b.element_id.clone(),
+            fixed_point: normalize_fixed_point(.Some(b.fixed_point)),
+            mode: b.mode,
+            order: if e.elbowed { b.order } else { .ElementModePoint },
+        }))
+    }
+    if is_falsy(raw) { return .Typed(.None) }
+    let fixed = normalize_fixed_point(point_value(raw.get_view("fixedPoint")))
+    let mode = raw.get_view("mode")
+    let has_mode = if mode is .Some(m) { !is_falsy(m) } else { false }
+    if e.elbowed { return .Raw(elbow_binding(raw, fixed, has_mode)) }
+    if has_mode {
+        let .Some(id) = raw.get_view("elementId") else { return .Typed(.None) }
+        if is_falsy(id) { return .Typed(.None) }
+        let o = std.json.object()
+        o.push("elementId", id.clone())
+        if mode is .Some(m) { o.push("mode", m.clone()) }
+        o.push("fixedPoint", point_json(fixed))
+        return .Raw(o.finish())
+    }
+    let target = binding_target(e, end)
+    let scene = if targets.get_any(target).is_some() { targets } else { existing }
+    if target == "" || scene.get_any(target).is_none() { return .Typed(.None) }
+    let arrow = e.clone()
+    for side in [ArrowEnd.Start, ArrowEnd.End] {
+        let id = binding_target(e, side)
+        let point: Option<geo.Point> = if e.raw_field(binding_key(side)) is .Some(json) {
+            point_value(json.get_view("fixedPoint"))
+        } else {
+            known_fixed_point(e, side)
+        }
+        put_binding(mut arrow, side, if id == "" {
+            .None
+        } else {
+            .Some(Binding { element_id: move id, fixed_point: normalize_fixed_point(point), mode: .Orbit })
+        })
+    }
+    .Typed(RestoreGeometry.migrate_binding(arrow, end, scene))
+}
+
+priv fn known_fixed_point(e: Element, end: ArrowEnd) -> Option<geo.Point> {
+    if binding_at(e, end) is .Some(b) { .Some(b.fixed_point) } else { .None }
+}
+
+/// Elbow arrows keep whatever else their binding holds.
+priv fn elbow_binding(raw: std.json.Value, fixed: geo.Point, has_mode: bool) -> std.json.Value {
+    let o = std.json.object()
+    let placed = false
+    let moded = false
+    if raw is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let key = keys.get(i)
+            if key == "fixedPoint" {
+                placed = true
+                o.push(key, point_json(fixed))
+            } else if key == "mode" && !has_mode {
+                moded = true
+                o.push(key, .Str { value: "orbit" })
+            } else {
+                o.push(key, values.get(i).clone())
+            }
+        }
+    }
+    if !placed { o.push("fixedPoint", point_json(fixed)) }
+    if !has_mode && !moded { o.push("mode", .Str { value: "orbit" }) }
+    o.finish()
+}
+
+priv fn point_json(p: geo.Point) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    items.push(std.json.Value.from_f64(p.x))
+    items.push(std.json.Value.from_f64(p.y))
+    .List { items }
+}

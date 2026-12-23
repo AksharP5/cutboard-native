@@ -1,0 +1,387 @@
+/// Brings one element of any age up to today's schema. Port of `restoreElement` in `excalidraw/data/restore.ts`, which
+/// also decides where in the document each added property goes.
+namespace model
+
+/// `MAX_LINEAR_PX`: a dashed line longer than this would freeze the editor.
+priv const MAX_LINEAR_SIZE: f64 = 75_000.0
+
+/// `restoreElement`, in place. False when the element cannot be kept: the old selection element, an unknown type or a
+/// `font` that is no text. `targets` hold what legacy arrow bindings name.
+priv fn restore_element(
+    mut e: Element, targets: Scene, existing: Scene, delete_invisible: bool, mut env: Env,
+) -> bool needs { RestoreGeometry } {
+    let was_draw = false
+    if e.ty is .Selection {
+        if !is_legacy_draw(e) { return false }
+        e = read_legacy_draw(e) ?? { return false }
+        was_draw = true
+    }
+    let present = present_keys(e)
+    match e.ty {
+        .Text => return restore_text(mut e, present, delete_invisible, mut env)
+        .Freedraw => {
+            restore_freedraw_points(mut e)
+            restore_base(mut e, present, mut env)
+            add_key(mut e, KEY_POINTS)
+            if !(given(e, present, KEY_STROKE_OPTIONS) is .Truthy) { add_key(mut e, KEY_STROKE_OPTIONS) }
+            drop_raw(mut e, KEY_STROKE_OPTIONS)
+            add_key(mut e, KEY_PRESSURES)
+        }
+        .Image => {
+            restore_base(mut e, present, mut env)
+            if lacks(mut e, present, KEY_STATUS, .Falsy) { e.status = .Pending }
+            if lacks(mut e, present, KEY_SCALE, .Falsy) { e.scale = geo.pt(1.0, 1.0) }
+            let _ = lacks(mut e, present, KEY_CROP, .Nullish)
+        }
+        .Line => restore_line(mut e, present, was_draw, mut env)
+        .Arrow => restore_arrow(mut e, present, targets, existing, mut env)
+        .Ellipse => {
+            restore_base(mut e, present, mut env)
+            add_key(mut e, KEY_ARC)
+            drop_raw(mut e, KEY_ARC)
+            e.arc = normalize_ellipse_arc(e.arc)
+        }
+        .StickyNote => {
+            let height = e.height
+            restore_base(mut e, present, mut env)
+            if lacks(mut e, present, KEY_BASE_HEIGHT, .Nullish) {
+                e.base_height = finite_number(extra_value(e, "maxHeight")) ?? height
+            }
+            if e.raw_field(KEY_FILL_STYLE).is_some() {
+                drop_raw(mut e, KEY_FILL_STYLE)
+                e.fill_style = .Hachure
+            }
+            normalize_sticky_note(mut e, mut env)
+        }
+        .Frame | .MagicFrame => {
+            restore_base(mut e, present, mut env)
+            let _ = lacks(mut e, present, KEY_NAME, .Nullish)
+        }
+        _ => restore_base(mut e, present, mut env)
+    }
+    true
+}
+
+/// Freehand lines were called "draw" and had the properties of a line.
+priv fn is_legacy_draw(e: Element) -> bool {
+    (text_value(e.raw_field(KEY_TYPE)) ?? "") == "draw"
+}
+
+priv fn read_legacy_draw(e: Element) -> Element fails { std.json.Bad } {
+    let line = e.clone()
+    drop_raw(mut line, KEY_TYPE)
+    line.ty = .Line
+    let out = std.bytes.Bytes.new()
+    let w = ElementWriter.new()
+    w.push(mut out, line, 0)
+    read_element(out.into_str() ?? "")?
+}
+
+/// `restoreElementWithProperties` without its `extra`: the properties every element has, in upstream's order.
+priv fn restore_base(mut e: Element, present: u64, mut env: Env, keeps_position: bool = false) {
+    if lacks(mut e, present, KEY_VERSION, .Falsy) { e.version = 1 }
+    if lacks(mut e, present, KEY_VERSION_NONCE, .Nullish) { e.version_nonce = 0 }
+    if lacks(mut e, present, KEY_INDEX, .Nullish) { e.index = .None }
+    let _ = lacks(mut e, present, KEY_IS_DELETED, .Nullish)
+    if lacks(mut e, present, KEY_ID, .Falsy) { e.id = env.random_id() }
+    if lacks(mut e, present, KEY_FILL_STYLE, .Falsy) { e.fill_style = .Solid }
+    if lacks(mut e, present, KEY_STROKE_WIDTH, .Falsy) { e.stroke_width = StrokeWidthKey.Medium.width() }
+    let _ = lacks(mut e, present, KEY_STROKE_STYLE, .Nullish)
+    let _ = lacks(mut e, present, KEY_ROUGHNESS, .Nullish)
+    let _ = lacks(mut e, present, KEY_OPACITY, .Nullish)
+    if lacks(mut e, present, KEY_ANGLE, .Falsy) { e.angle = 0.0 }
+    if !keeps_position {
+        let _ = lacks(mut e, present, KEY_X, .Nullish)
+        let _ = lacks(mut e, present, KEY_Y, .Nullish)
+    }
+    if lacks(mut e, present, KEY_STROKE_COLOR, .Falsy) { e.stroke_color = "#1e1e1e" }
+    if lacks(mut e, present, KEY_BACKGROUND_COLOR, .Falsy) { e.background_color = "transparent" }
+    if lacks(mut e, present, KEY_WIDTH, .Falsy) { e.width = 0.0 }
+    if lacks(mut e, present, KEY_HEIGHT, .Falsy) { e.height = 0.0 }
+    let _ = lacks(mut e, present, KEY_SEED, .Nullish)
+    let _ = lacks(mut e, present, KEY_GROUP_IDS, .Nullish)
+    let _ = lacks(mut e, present, KEY_FRAME_ID, .Nullish)
+    restore_roundness(mut e, present)
+    restore_bound_elements(mut e, present)
+    if lacks(mut e, present, KEY_UPDATED, .Nullish) { e.updated = env.now }
+    let _ = lacks(mut e, present, KEY_CREATED, .Nullish)
+    if lacks(mut e, present, KEY_LINK, .Falsy) {
+        e.link = .None
+    } else if e.link is .Some(link) {
+        let normalized = normalize_link(link)
+        e.link = .Some(move normalized)
+    }
+    let _ = lacks(mut e, present, KEY_LOCKED, .Nullish)
+    if e.width < 0.0 {
+        e.width = -e.width
+        if !e.is_linear() { e.x -= e.width }
+    }
+    if e.height < 0.0 {
+        e.height = -e.height
+        if !e.is_linear() { e.y -= e.height }
+    }
+    if e.extra.len() > 0 {
+        for name in ["strokeSharpness", "boundElementIds", "moveMidPointsWithElement"] { let _ = take_extra(mut e, name) }
+    }
+}
+
+/// Before `roundness` there was `strokeSharpness`.
+priv fn restore_roundness(mut e: Element, present: u64) {
+    if !lacks(mut e, present, KEY_ROUNDNESS, .Falsy) { return }
+    e.roundness = .None
+    if (text_value(extra_value(e, "strokeSharpness")) ?? "") == "round" {
+        e.roundness = .Some(Roundness { ty: if is_using_adaptive_radius(e.ty) { ROUNDNESS_LEGACY } else { ROUNDNESS_PROPORTIONAL_RADIUS } })
+    }
+}
+
+/// Before `boundElements` there was `boundElementIds`, which only ever named arrows.
+priv fn restore_bound_elements(mut e: Element, present: u64) {
+    if extra_value(e, "boundElementIds") is .Some(ids) {
+        if !is_falsy(ids) {
+            let items: Vec<BoundElement> = []
+            for i in 0..ids.len() {
+                if text_value(ids.at_view(i)) is .Some(id) { items.push(BoundElement { id, ty: .Arrow, type_first: true }) }
+            }
+            drop_raw(mut e, KEY_BOUND_ELEMENTS)
+            add_key(mut e, KEY_BOUND_ELEMENTS)
+            e.bound_elements = .Some(move items)
+            return
+        }
+    }
+    if lacks(mut e, present, KEY_BOUND_ELEMENTS, .Nullish) { e.bound_elements = .Some([]) }
+}
+
+priv fn restore_text(mut e: Element, present: u64, delete_invisible: bool, mut env: Env) -> bool {
+    let _ = take_extra(mut e, "rawText")
+    let sized = given(e, present, KEY_FONT_SIZE) is .Truthy | .Falsy && e.raw_field(KEY_FONT_SIZE).is_none()
+    let font_size = if sized { e.font_size } else { DEFAULT_FONT_SIZE }
+    let default_family = false
+    if extra_value(e, "font") is .Some(font) {
+        let .Some(value) = font.as_str() else { return false }
+        let parts = value.split(" ")
+        let size = js_parse_float(parts[0])
+        font_size = if std.f64.is_finite(size) { size } else { DEFAULT_FONT_SIZE }
+        let family: Option<u32> = if parts.len() > 1 { font_family_by_name(parts[1]) } else { .None }
+        drop_raw(mut e, KEY_FONT_FAMILY)
+        e.font_family = .BuiltIn(family ?? DEFAULT_FONT_FAMILY)
+    } else {
+        default_family = given(e, present, KEY_FONT_FAMILY) is .Missing | .Null
+    }
+    let height = e.height
+    let has_text = e.raw_field(KEY_TEXT).is_none()
+
+    restore_base(mut e, present, mut env)
+    add_key(mut e, KEY_FONT_SIZE)
+    drop_raw(mut e, KEY_FONT_SIZE)
+    e.font_size = font_size
+    add_key(mut e, KEY_FONT_FAMILY)
+    if default_family {
+        drop_raw(mut e, KEY_FONT_FAMILY)
+        e.font_family = .BuiltIn(DEFAULT_FONT_FAMILY)
+    }
+    add_key(mut e, KEY_TEXT)
+    if !has_text {
+        drop_raw(mut e, KEY_TEXT)
+        e.text = ""
+    }
+    if lacks(mut e, present, KEY_TEXT_ALIGN, .Falsy) { e.text_align = .Left }
+    if lacks(mut e, present, KEY_VERTICAL_ALIGN, .Falsy) { e.vertical_align = .Top }
+    let _ = lacks(mut e, present, KEY_CONTAINER_ID, .Nullish)
+    if lacks(mut e, present, KEY_ORIGINAL_TEXT, .Falsy) { e.original_text = e.text.clone() }
+    let _ = lacks(mut e, present, KEY_AUTO_RESIZE, .Nullish)
+    if lacks(mut e, present, KEY_LINE_HEIGHT, .Falsy) { e.line_height = restore_line_height(e, height) }
+    add_key(mut e, KEY_LABEL_POSITION)
+    drop_raw(mut e, KEY_LABEL_POSITION)
+    if e.label_position is .Some(at) { e.label_position = .Some(geo.clamp(at, 0.0, 1.0)) }
+    add_key(mut e, KEY_BASE_FONT_SIZE)
+    drop_raw(mut e, KEY_BASE_FONT_SIZE)
+    if e.base_font_size is .Some(size) { e.base_font_size = .Some(normalize_sticky_note_font_size(size)) }
+
+    if delete_invisible && e.text == "" && !(given(e, present, KEY_IS_DELETED) is .Truthy) {
+        drop_raw(mut e, KEY_ORIGINAL_TEXT)
+        e.original_text = ""
+        e.is_deleted = true
+        bump_version(mut e, mut env)
+    }
+    true
+}
+
+/// Texts from before `lineHeight` keep the height they were drawn with.
+priv fn restore_line_height(e: Element, height: f64) -> f64 {
+    let detected = if height != 0.0 { detect_line_height(e.text, height, e.font_size) } else { 0.0 }
+    if std.f64.is_finite(detected) && detected > 0.0 { detected } else { get_line_height(e.font_family) }
+}
+
+/// `detectLineHeight`: the unitless line height of a text `height` pixels tall.
+pub fn detect_line_height(text: str, height: f64, font_size: f64) -> f64 {
+    let bytes: [u8] = text
+    let lines: u64 = 1
+    for i in 0..bytes.len() {
+        if bytes[i] == '\n' && !(i > 0 && bytes[i - 1] == '\r') || bytes[i] == '\r' { lines += 1 }
+    }
+    height / lines.to_f64() / font_size
+}
+
+/// `restoreFreedrawPoints`: drops points that are none, and their pressures with them.
+priv fn restore_freedraw_points(mut e: Element) {
+    let points: Vec<geo.Point> = []
+    let pressures: Vec<f64> = []
+    let is_list = e.raw_field(KEY_POINTS).is_none()
+    let count = e.points.len()
+    if e.raw_field(KEY_POINTS) is .Some(raw) {
+        is_list = raw.is_array()
+        count = if is_list { raw.len() } else { 0 }
+    } else if e.raw_field(KEY_PRESSURES).is_none() {
+        if e.pressures.len() > count { e.pressures.truncate(count) }
+        return
+    }
+    for i in 0..count {
+        let point = if e.raw_field(KEY_POINTS) is .Some(raw) { point_value(raw.at_view(i)) } else { Option.Some(e.points[i]) }
+        let .Some(p) = point else { continue }
+        points.push(p)
+        if e.raw_field(KEY_PRESSURES) is .Some(raw) {
+            if raw.is_array() && i < raw.len() { pressures.push(finite_number(raw.at_view(i)) ?? 0.5) }
+        } else if i < e.pressures.len() {
+            pressures.push(e.pressures[i])
+        }
+    }
+    drop_raw(mut e, KEY_POINTS)
+    drop_raw(mut e, KEY_PRESSURES)
+    e.points = move points
+    e.pressures = move pressures
+}
+
+/// `restoreLinearElementPoints`: drops points that are none; what is left with fewer than two becomes a diagonal.
+priv fn restore_linear_points(mut e: Element, present: u64) {
+    if e.raw_field(KEY_POINTS) is .Some(raw) {
+        let points: Vec<geo.Point> = []
+        if raw.is_array() {
+            for i in 0..raw.len() {
+                if point_value(raw.at_view(i)) is .Some(p) { points.push(p) }
+            }
+        }
+        drop_raw(mut e, KEY_POINTS)
+        e.points = move points
+    }
+    if e.points.len() >= 2 { return }
+    let width = if e.raw_field(KEY_WIDTH).is_none() { e.width } else { 0.0 }
+    let height = if e.raw_field(KEY_HEIGHT).is_none() { e.height } else { 0.0 }
+    e.points = [geo.pt(0.0, 0.0), geo.pt(width, height)]
+}
+
+/// `getNormalizeElementPointsAndCoords`: moves the element so that its first point is (0, 0).
+priv fn normalize_points(mut e: Element) {
+    let offset = e.points[0]
+    if offset == geo.pt(0.0, 0.0) { return }
+    for i in 0..e.points.len() { e.points[i] = geo.pt(e.points[i].x - offset.x, e.points[i].y - offset.y) }
+    e.x += offset.x
+    e.y += offset.y
+}
+
+/// `normalizeArrowhead` for both ends: circles and crow's feet used to have other names.
+priv fn restore_arrowhead(mut e: Element, present: u64, key: u8, missing: Option<Arrowhead>) {
+    let state = given(e, present, key)
+    add_key(mut e, key)
+    let head: Option<Arrowhead> = .None
+    if state is .Missing {
+        head = missing
+    } else if state is .Truthy {
+        let .Some(raw) = e.raw_field(key) else { return }
+        let renamed = legacy_arrowhead(raw.as_str() ?? "")
+        if renamed.is_none() { return }
+        head = renamed
+    } else if state is .Falsy {
+        return
+    }
+    drop_raw(mut e, key)
+    if key == KEY_START_ARROWHEAD { e.start_arrowhead = head } else { e.end_arrowhead = head }
+}
+
+priv fn legacy_arrowhead(name: str) -> Option<Arrowhead> {
+    match name {
+        "dot" => .Some(.Circle)
+        "crowfoot_one" => .Some(.CardinalityOne)
+        "crowfoot_many" => .Some(.CardinalityMany)
+        "crowfoot_one_or_many" => .Some(.CardinalityOneOrMany)
+        _ => .None
+    }
+}
+
+/// Sets the size from the points.
+priv fn restore_linear_size(mut e: Element) {
+    let size = geo.get_size_from_points(e.points)
+    drop_raw(mut e, KEY_WIDTH)
+    drop_raw(mut e, KEY_HEIGHT)
+    e.width = size.width
+    e.height = size.height
+}
+
+/// `handleOversizedLinearElements`: replaces a line too long to draw by a small deleted one.
+priv fn handle_oversized(mut e: Element) {
+    if e.width <= MAX_LINEAR_SIZE && e.height <= MAX_LINEAR_SIZE { return }
+    for key in [KEY_X, KEY_Y, KEY_IS_DELETED] {
+        drop_raw(mut e, key)
+        add_key(mut e, key)
+    }
+    e.x = 0.0
+    e.y = 0.0
+    e.width = 100.0
+    e.height = 100.0
+    e.points = [geo.pt(0.0, 0.0), geo.pt(100.0, 100.0)]
+    e.is_deleted = true
+}
+
+priv fn restore_line(mut e: Element, present: u64, was_draw: bool, mut env: Env) {
+    restore_linear_points(mut e, present)
+    let shifts = e.points[0] != geo.pt(0.0, 0.0)
+    restore_base(mut e, present, mut env, !shifts)
+    put_binding(mut e, .Start, .None)
+    put_binding(mut e, .End, .None)
+    add_key(mut e, KEY_START_BINDING)
+    add_key(mut e, KEY_END_BINDING)
+    restore_arrowhead(mut e, present, KEY_START_ARROWHEAD, .None)
+    restore_arrowhead(mut e, present, KEY_END_ARROWHEAD, .None)
+    add_key(mut e, KEY_POINTS)
+    normalize_points(mut e)
+    if !was_draw {
+        if lacks(mut e, present, KEY_POLYGON, .Nullish) { e.polygon = false }
+        if !is_valid_polygon(e.points) {
+            drop_raw(mut e, KEY_POLYGON)
+            e.polygon = false
+        }
+    }
+    restore_linear_size(mut e)
+    handle_oversized(mut e)
+}
+
+priv fn restore_arrow(mut e: Element, present: u64, targets: Scene, existing: Scene, mut env: Env) needs { RestoreGeometry } {
+    restore_linear_points(mut e, present)
+    let elbowed = given(e, present, KEY_ELBOWED) is .Truthy
+    if elbowed {
+        drop_raw(mut e, KEY_ELBOWED)
+        e.elbowed = true
+    }
+    restore_bindings(mut e, targets, existing)
+    restore_base(mut e, present, mut env)
+    add_key(mut e, KEY_START_BINDING)
+    add_key(mut e, KEY_END_BINDING)
+    restore_arrowhead(mut e, present, KEY_START_ARROWHEAD, .None)
+    restore_arrowhead(mut e, present, KEY_END_ARROWHEAD, .Some(.Arrow))
+    add_key(mut e, KEY_POINTS)
+    if elbowed {
+        add_key(mut e, KEY_FIXED_SEGMENTS)
+        if e.points.len() < 4 || !has_length(e, KEY_FIXED_SEGMENTS) {
+            drop_raw(mut e, KEY_FIXED_SEGMENTS)
+            e.fixed_segments = .None
+        }
+    }
+    restore_linear_size(mut e)
+    normalize_points(mut e)
+    handle_oversized(mut e)
+}
+
+/// `e.fixedSegments?.length` as a condition.
+priv fn has_length(e: Element, key: u8) -> bool {
+    if e.raw_field(key) is .Some(raw) { return (raw.is_array() || raw.is_str()) && raw.len() > 0 }
+    if e.fixed_segments is .Some(segments) { segments.len() > 0 } else { false }
+}
