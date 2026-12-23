@@ -1,0 +1,157 @@
+/// Where upstream puts what isn't an element: `oracle/render-numbers.ts`.
+namespace render
+
+priv fn field(v: std.json.Value, key: str) -> std.json.Value { (v.get_view(key) ?? std.json.Value.Null).to_owned() }
+priv fn num(v: std.json.Value, key: str) -> f64 { field(v, key).as_f64() ?? 0.0 }
+priv fn nth(v: std.json.Value, i: u64) -> f64 { if v.at_view(i) is .Some(x) { x.as_f64() ?? 0.0 } else { 0.0 } }
+priv fn near(a: f64, b: f64, by: f64 = 1.0e-6) -> bool { (a - b).abs() <= by * std.num.max(1.0f64, b.abs()) }
+
+priv fn numbers() -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let source: str = std.sys.Fs.read_text("app/render/fixtures/numbers.json")?
+    std.json.Value.parse(source)?
+}
+
+priv fn element_of(v: std.json.Value) -> model.Element fails { std.json.Bad } {
+    model.read_element(std.json.encode(v))?
+}
+
+priv fn is_bar(bar: Option<ScrollBar>, v: std.json.Value) -> bool {
+    let b = bar ?? return v.is_null()
+    !v.is_null() && near(b.x, num(v, "x")) && near(b.y, num(v, "y")) && near(b.width, num(v, "width"))
+        && near(b.height, num(v, "height")) && near(b.delta_multiplier, num(v, "deltaMultiplier"))
+}
+
+test "scrollbars are where upstream's are" {
+    provide { std.sys.Host } {
+        let wrong: Vec<str> = []
+        let list = field(numbers()?, "scrollBars")
+        assert list.len() == 60
+        for i in 0..list.len() {
+            let c = (list.at_view(i) ?? continue).to_owned()
+            let content = field(c, "content")
+            let view = field(c, "view")
+            let safe = field(c, "safe")
+            let input = OverlayInput { safe_area: model.Offsets { top: num(safe, "top"), right: num(safe, "right"), bottom: num(safe, "bottom"), left: num(safe, "left") } }
+            let bounds = geo.Bounds { x1: nth(content, 0), y1: nth(content, 1), x2: nth(content, 2), y2: nth(content, 3) }
+            let bars = get_scroll_bars(bounds, num(view, "width"), num(view, "height"), geo.pt(num(view, "scrollX"), num(view, "scrollY")), num(view, "zoom"), input)
+            if !(is_bar(bars.horizontal, field(field(c, "bars"), "horizontal"))) { wrong.push("horizontal $i") }
+            if !(is_bar(bars.vertical, field(field(c, "bars"), "vertical"))) { wrong.push("vertical $i") }
+        }
+        for line in wrong { std.sys.Stdio.write_out("$line\n")? }
+        assert wrong.is_empty()
+    }
+}
+
+/// The numbers of a path of `M`, `L`, `Q` and `T`, with the control points `T` implies.
+priv fn path_numbers(d: str) -> Vec<f64> {
+    let raw: Vec<f64> = []
+    let out: Vec<f64> = []
+    let command: u8 = ' '
+    let control = geo.Point.ZERO
+    let here = geo.Point.ZERO
+    let text = "$d "
+    let from: u64 = 0
+    for i in 0..text.len() {
+        let c = std.bytes.of_str(text)[i]
+        if (c >= '0' && c <= '9') || c == '.' || c == '-' { continue }
+        if i > from { raw.push(std.num.parse_f64(text[from..i]) ?? 0.0) }
+        from = i + 1
+        let was = command
+        if c >= 'A' && c <= 'Z' { command = c }
+        let wanted: u64 = if was == 'Q' { 4 } else { 2 }
+        if raw.len() < wanted { continue }
+        if was == 'T' {
+            let mirrored = here.scale(2.0).sub(control)
+            control = mirrored
+            out.push(mirrored.x)
+            out.push(mirrored.y)
+        }
+        if was == 'Q' { control = geo.pt(raw[0], raw[1]) }
+        for x in raw { out.push(x) }
+        here = geo.pt(raw[raw.len() - 2], raw[raw.len() - 1])
+        raw.clear()
+    }
+    out
+}
+
+test "the lasso's dashes run where upstream's do" {
+    provide { std.sys.Host } {
+        let wrong: Vec<str> = []
+        let list = field(numbers()?, "lassos")
+        assert list.len() == 40
+        for i in 0..list.len() {
+            let c = (list.at_view(i) ?? continue).to_owned()
+            let points = field(c, "points")
+            let view = field(c, "view")
+            let now = num(c, "now")
+            let trail = sketch.AnimatedTrail.new(lasso_options())
+            for k in 0..points.len() {
+                let p = points.at_view(k) ?? continue
+                let x = nth(p.to_owned(), 0)
+                let y = nth(p.to_owned(), 1)
+                if k == 0 { trail.start_path(x, y, now) } else { trail.add_point(x, y, now) }
+            }
+            let state = model.AppState { zoom: num(view, "zoom"), scroll_x: num(view, "scrollX"), scroll_y: num(view, "scrollY") }
+            let d = field(c, "d").as_str() ?? ""
+            if lasso_shape(trail, state, now, "#6965db") is .Some(shape) {
+                let ours: Vec<f64> = []
+                for s in shape.path.segs {
+                    match s {
+                        .Move(p) => { ours.push(p.x); ours.push(p.y) }
+                        .Line(p) => { ours.push(p.x); ours.push(p.y) }
+                        .Quad { c: a, p: b } => { ours.push(a.x); ours.push(a.y); ours.push(b.x); ours.push(b.y) }
+                        _ => {}
+                    }
+                }
+                let theirs = path_numbers(d)
+                if !(ours.len() == theirs.len()) { wrong.push("$i: ${ours.len()} numbers, upstream ${theirs.len()}: $d") }
+                for k in 0..ours.len() { if !(near(ours[k], theirs[k], 1.0e-4)) { wrong.push("$i, $k: ${ours[k]} for ${theirs[k]}") } }
+                let offset = std.num.parse_f64(field(c, "offset").as_str() ?? "0") ?? 0.0
+                if !(near(shape.dash_offset, offset, 1.0e-4)) { wrong.push("$i: offset ${shape.dash_offset} for $offset") }
+            } else { if !(d == "") { wrong.push("$i: nothing for $d") } }
+        }
+        for line in wrong { std.sys.Stdio.write_out("$line\n")? }
+        assert wrong.is_empty()
+    }
+}
+
+test "the label of a sweep goes where upstream puts it" {
+    provide { std.sys.Host } {
+        let wrong: Vec<str> = []
+        let list = field(numbers()?, "labels")
+        assert list.len() == 80
+        for i in 0..list.len() {
+            let c = (list.at_view(i) ?? continue).to_owned()
+            let e = element_of(field(c, "element"))?
+            let size = geo.Size { width: num(field(c, "size"), "width"), height: num(field(c, "size"), "height") }
+            let scene = model.Scene.new([e.clone()])
+            let p = get_ellipse_arc_sweep_label_position(e, scene, size, num(c, "zoom"))
+            let theirs = field(c, "at")
+            if !(near(p.x, nth(theirs, 0), 1.0e-4) && near(p.y, nth(theirs, 1), 1.0e-4)) { wrong.push("$i: ${p.x}, ${p.y} for ${nth(theirs, 0)}, ${nth(theirs, 1)}") }
+        }
+        for line in wrong { std.sys.Stdio.write_out("$line\n")? }
+        assert wrong.is_empty()
+    }
+}
+
+test "the handle that makes a text fit is where upstream's is" {
+    provide { std.sys.Host } {
+        let wrong: Vec<str> = []
+        let list = field(numbers()?, "handles")
+        assert list.len() == 40
+        for i in 0..list.len() {
+            let c = (list.at_view(i) ?? continue).to_owned()
+            let e = element_of(field(c, "element"))?
+            let zoom = num(c, "zoom")
+            let theirs = field(c, "handle")
+            if get_text_auto_resize_handle(e, zoom) is .Some(h) {
+                assert !theirs.is_null()
+                if !(near(h.start.x, nth(field(theirs, "start"), 0)) && near(h.end.y, nth(field(theirs, "end"), 1))) { wrong.push("$i") }
+            } else { if !(theirs.is_null()) { wrong.push("$i") } }
+            let p = geo.pt(nth(field(c, "near"), 0), nth(field(c, "near"), 1))
+            if !(is_point_hitting_text_auto_resize_handle(p, e, zoom) == (field(c, "hit").as_bool() ?? false)) { wrong.push("$i") }
+        }
+        for line in wrong { std.sys.Stdio.write_out("$line\n")? }
+        assert wrong.is_empty()
+    }
+}

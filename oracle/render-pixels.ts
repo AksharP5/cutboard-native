@@ -17,6 +17,7 @@ import { isElementInViewport, updateImageCache } from "@excalidraw/element";
 import { createNativeCanvas, renderEnvironment } from "../engine/upstream";
 import { rng, writeFixture } from "./fixture";
 import { inBrowser, upstreamFaces } from "./typeface-browser";
+import { overlayCases } from "./render-overlay";
 import { randomScene, sceneMaker } from "./render-scene";
 
 const isFixture = process.argv[2] === "fixture";
@@ -27,7 +28,7 @@ const environment = renderEnvironment();
 
 type View = {
   dpr: number; theme: "light" | "dark"; zoom: number; scrollX: number; scrollY: number; width: number; height: number; grid: boolean;
-  background: string;
+  background: string; overlay?: Record<string, unknown>;
 };
 const cases: { name: string; doc: any; view: View }[] = [];
 /** Fixtures show less of the scenes to stay small. */
@@ -64,6 +65,7 @@ const push = (name: string, scene: { elements: any[]; files: any }, view: Partia
   push("grid zoomed", { elements: [], files: {} }, { grid: true, scrollX: 7, scrollY: 13.4, zoom: 1.37, dpr: 2 });
   push("grid far", { elements: [], files: {} }, { grid: true, scrollX: 7, scrollY: 13.4, zoom: 0.4, theme: "dark" });
 }
+for (const { name, scene, view } of overlayCases(W, H)) push(name, scene, view);
 for (let i = 0; i < count; i++) {
   const r = rng(9000 + i);
   push(`scene ${i}`, randomScene(r, r.int(6, 24)), {

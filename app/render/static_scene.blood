@@ -297,6 +297,10 @@ priv fn StaticScene.push_body(
         return
     }
     if !(opacity > 0.0) { return }
+    if e.ty is .Image && e.crop.is_some() && is_element(state.cropping_element_id, e) {
+        s.push_crop_editor(e, scene, opacity, mut fonts, images, clip)
+        return
+    }
     let slot = s.drawings.find(e.id, .Body)
     s.redraw(slot, e, e, input, mut fonts, images)
 
@@ -323,6 +327,43 @@ priv fn StaticScene.push_body(
         s.drawings.slots[slot].gap = if label_gap(e, scene) is .Some(gap) { .Some(scale_bounds(gap, s.grid.k())) } else { .None }
     }
     s.push_item(slot, opacity, clip)
+}
+
+/// The image being cropped: all of it, faded but for the crop.
+priv fn StaticScene.push_crop_editor(
+    mut s: StaticScene, e: model.Element, scene: model.Scene, opacity: f64, mut fonts: typeface.Fonts, images: ImageCache,
+    clip: Option<geo.Bounds>
+) {
+    let at = shape.get_uncropped_image_element(e, scene) ?? return ()
+    let crop = e.crop ?? return ()
+    let whole = model.Element {
+        id: e.id.clone(), ty: .Image, x: at.x, y: at.y, width: at.width, height: at.height, angle: e.angle, scale: e.scale
+        roundness: e.roundness, file_id: e.file_id.clone(), status: e.status
+    }
+    let kx = whole.width / crop.natural_width
+    let ky = whole.height / crop.natural_height
+    let box = geo.Bounds { x1: crop.x * kx, y1: crop.y * ky, x2: (crop.x + crop.width) * kx, y2: (crop.y + crop.height) * ky }
+    let slot = s.drawings.find(e.id, .Whole)
+    let h = shape.KeyHash {}
+    h.word(draw_key(whole, s.look, images))
+    h.num(box.x1)
+    h.num(box.y1)
+    h.num(box.x2)
+    h.num(box.y2)
+    h.num(opacity)
+    if s.drawings.renew(slot, h.state) {
+        let list = s.drawings.slots[slot].list
+        let look = std.mem.replace(mut s.look, Look {})
+        s.drawings.lists.rebuild(list, { mut out =>
+            push_element(mut out, mut fonts, images, whole, look, 0.1)
+            out.push_clip_rect(box)
+            push_element(mut out, mut fonts, images, whole, look, opacity)
+            out.pop()
+        })
+        s.look = move look
+    }
+    s.drawings.put(slot, place_element(whole, scene, s.grid, !images.has(e.file_id ?? "")))
+    s.push_item(slot, 1.0, clip)
 }
 
 /// Brings a drawing up to date with `e`, which `owner` is drawn as.

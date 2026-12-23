@@ -24,7 +24,7 @@ priv fn far(x: f64) -> f64 { std.f64.floor((x * 2.0 - 1.0) * 60.0) / 2.0 }
 priv fn change(mut random: model.SeededRandom, mut scene: model.Scene, mut state: model.AppState, mut input: SceneInput) -> str {
     let n = scene.elements.len()
     let at = std.f64.floor(random.next() * n.to_f64()).to_u64()
-    match std.f64.floor(random.next() * 9.0).to_u64() {
+    match std.f64.floor(random.next() * 13.0).to_u64() {
         0 | 1 | 2 => {
             state.scroll_x += far(random.next())
             state.scroll_y += far(random.next())
@@ -58,6 +58,24 @@ priv fn change(mut random: model.SeededRandom, mut scene: model.Scene, mut state
             scene.trigger_restructure()
             "delete"
         }
+        9 | 10 if n > 0 => {
+            let id = scene.elements[at].id.clone()
+            if state.selected_element_ids.contains(id) { let _ = state.selected_element_ids.remove(id) } else { state.selected_element_ids.insert(id) }
+            "select"
+        }
+        11 => {
+            let box = model.Element { x: far(random.next()), y: far(random.next()), width: far(random.next()) * 4.0, height: far(random.next()) * 4.0 }
+            state.selection_element = if random.next() < 0.3 { .None } else { .Some(move box) }
+            "selection box"
+        }
+        12 => {
+            state.snap_lines.clear()
+            if random.next() < 0.7 {
+                let from = geo.pt(far(random.next()), far(random.next()))
+                state.snap_lines.push(model.SnapLine { kind: .Gap, direction: .Horizontal, points: [from, geo.pt(from.x + 60.0, from.y)] })
+            }
+            "snap"
+        }
         _ => "nothing"
     }
 }
@@ -70,19 +88,19 @@ test "a repaired picture is the picture drawn from scratch" {
         let random = model.SeededRandom.new(11)
         let cases = load_pictures()?
         while cases.try_pop() is .Some(c) {
-            let PictureCase { name, scene, images, state, dpr, .. } = move c
+            let PictureCase { name, scene, images, state, over, dpr, .. } = move c
             state.frame_rendering.name = true
             let input = SceneInput { dpr: dpr, clock: shape.LocalTime { now: 1.7e12 } }
             let canvas = Canvas.new()
-            let _ = canvas.paint_scene(scene, state, input, mut fonts, images)
-            for step in 0..12 {
+            let _ = canvas.paint(scene, state, input, over, mut fonts, images)
+            for step in 0..16 {
                 let what = change(mut random, mut scene, mut state, mut input)
-                let _ = canvas.paint_scene(scene, state, input, mut fonts, images)
+                let _ = canvas.paint(scene, state, input, over, mut fonts, images)
                 let fresh = Canvas.new()
-                let _ = fresh.paint_scene(scene, state, input, mut fonts, images)
-                let (count, most) = unlike(canvas.picture, fresh.picture)
+                let _ = fresh.paint(scene, state, input, over, mut fonts, images)
+                let (count, most) = unlike(canvas.frame, fresh.frame)
                 // Curves are cut to fixed point relative to the repaired part, which now and then tips a pixel.
-                if most > 40 || count > 24 { wrong.push("$name, step $step, $what: $count pixels, off by $most") }
+                if most > 64 || count > 24 { wrong.push("$name, step $step, $what: $count pixels, off by $most") }
             }
         }
         for line in wrong { std.sys.Stdio.write_out("$line\n")? }

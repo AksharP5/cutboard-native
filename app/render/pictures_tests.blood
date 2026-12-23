@@ -1,27 +1,7 @@
 /// The scenes of `oracle/render-pixels.ts`, drawn here and by upstream's renderer in Chromium.
 namespace render
 
-struct PictureCase { name: str, scene: model.Scene, images: ImageCache, state: model.AppState, dpr: f64, picture: Vec<u8> }
-
-priv fn view_number(v: std.json.Value, key: str) -> f64 {
-    let .Some(x) = v.get_view(key) else { return 0.0 }
-    x.as_f64() ?? 0.0
-}
-
-fn test_state(v: std.json.Value) -> model.AppState {
-    let state = model.AppState {
-        theme: if v.get_view("theme") is .Some(theme) && theme.as_str() == .Some("dark") { .Dark } else { .Light }
-        zoom: view_number(v, "zoom")
-        scroll_x: view_number(v, "scrollX")
-        scroll_y: view_number(v, "scrollY")
-        width: view_number(v, "width")
-        height: view_number(v, "height")
-        grid_mode_enabled: if v.get_view("grid") is .Some(grid) { grid.as_bool() ?? false } else { false }
-        view_background_color: if v.get_view("background") is .Some(color) { color.as_str() ?? "" } else { "#ffffff" }
-    }
-    state.frame_rendering.name = false
-    state
-}
+struct PictureCase { name: str, scene: model.Scene, images: ImageCache, state: model.AppState, over: OverlayInput, has_overlay: bool, dpr: f64, picture: Vec<u8> }
 
 fn read_files(files: model.Files) -> ImageCache {
     let images = ImageCache.new()
@@ -42,12 +22,15 @@ fn load_pictures() -> Vec<PictureCase>
         let doc = model.read_document(std.bytes.to_str(c.field("doc")?.raw()?) ?? "")?
         let v = std.json.Value.parse(std.bytes.to_str(c.field("view")?.raw()?) ?? "")?
         let png = c.field("picture")?.as_str()?
+        let OverlayCase { state, over } = read_view(v)
         out.push(PictureCase {
             name
             images: read_files(doc.files)
             scene: model.Scene.new(doc.elements)
-            state: test_state(v)
-            dpr: view_number(v, "dpr")
+            state
+            over
+            has_overlay: v.get_view("overlay").is_some()
+            dpr: if v.get_view("dpr") is .Some(dpr) { dpr.as_f64() ?? 1.0 } else { 1.0 }
             picture: std.enc.base64_decode_vec(png, .Standard) ?? []
         })
     }
@@ -80,17 +63,18 @@ test "scenes look as upstream draws them" {
         for c in load_pictures()? {
             let canvas = Canvas.new()
             let input = SceneInput { dpr: c.dpr, location: "", clock: shape.LocalTime { now: 1.8e12 } }
-            let _ = canvas.paint_scene(c.scene, c.state, input, mut fonts, c.images)
+            let _ = canvas.paint(c.scene, c.state, input, c.over, mut fonts, c.images)
             let theirs = image.decode(c.picture, image.Caps.default())?
-            let ours = canvas.picture.to_straight()
+            let ours = if c.has_overlay { canvas.frame.to_straight() } else { canvas.picture.to_straight() }
             assert ours.len() == theirs.pixels.len()
             let (mean, far) = difference(ours, theirs.pixels)
-            let (most_mean, most_far) = if c.name.starts_with("text") || c.name.starts_with("sticky") || c.name.starts_with("grid") { (0.5f64, 3.0f64) } else { (4.5f64, 10.0f64) }
+            let is_exact = c.name.starts_with("text") || c.name.starts_with("sticky") || c.name.starts_with("grid")
+            let (most_mean, most_far) = if is_exact { (0.5f64, 3.0f64) } else if c.has_overlay { (0.7f64, 6.0f64) } else { (4.5f64, 10.0f64) }
             if mean > most_mean || far > most_far { wrong.push("${c.name}: mean $mean, far $far") }
             count += 1
         }
         for line in wrong { std.sys.Stdio.write_out("$line\n")? }
         assert wrong.is_empty()
-        assert count == 30
+        assert count == 75
     }
 }
