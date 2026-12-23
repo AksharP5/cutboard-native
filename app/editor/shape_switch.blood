@@ -1,7 +1,359 @@
 /// Changing rectangles into ellipses, lines into arrows and so on. Port of `components/ConvertElementTypePopup.tsx`
-/// without its panel, which `chrome` draws while `ui.shape_switch` is on. Open.
+/// without its panel, which `chrome` draws while `ui.shape_switch` is on. Tab converts too while the panel is open.
 namespace editor
 
-/// `convertElementTypes`: turns the selection into the next kind of its family, or the one before. `false` when nothing
-/// changed. Tab does this while the panel is open.
-pub fn convert_element_types(mut e: Editor, backward: bool) -> bool { false }
+/// `ConversionType`: the family the selection is changed within. One closed shape decides against the lines.
+@derive(Copy, Eq, Show) pub enum ShapeFamily { Generic, Linear }
+
+/// `ConvertibleTypes`, in the order of the panel and of Tab.
+@derive(Copy, Eq, Show) pub enum ShapeTarget { Rectangle, Diamond, Ellipse, Line, SharpArrow, CurvedArrow, ElbowArrow }
+
+const GENERIC_TARGETS: [ShapeTarget; 3] = [.Rectangle, .Diamond, .Ellipse]
+const LINEAR_TARGETS: [ShapeTarget; 4] = [.Line, .SharpArrow, .CurvedArrow, .ElbowArrow]
+
+/// What the open panel remembers, so that switching back brings back what a switch lost.
+pub struct ShapeSwitch {
+    /// The family the panel opened for. The panel closes when the selection leaves it.
+    priv family: Option<ShapeFamily> = .None
+    /// `FONT_SIZE_CONVERSION_CACHE`: by container.
+    priv font_sizes: Map<str, f64> = Map.new()
+    /// `LINEAR_ELEMENT_CONVERSION_CACHE`: what each line was as each of the targets.
+    priv lines: Map<str, model.Element> = Map.new()
+}
+
+pub fn ShapeTarget.family(t: ShapeTarget) -> ShapeFamily {
+    if t is .Rectangle | .Diamond | .Ellipse { .Generic } else { .Linear }
+}
+
+/// The targets to offer for the selection. Empty when nothing in it can change.
+pub fn Editor.shape_targets(mut e: Editor) -> Vec<ShapeTarget> {
+    let selected = e.selection()
+    match shape_family(e, selected) {
+        .Some(.Generic) => GENERIC_TARGETS.to_vec()
+        .Some(.Linear) => LINEAR_TARGETS.to_vec()
+        .None => []
+    }
+}
+
+/// What the selection is now, if all of it is the same.
+pub fn Editor.shape_target(mut e: Editor) -> Option<ShapeTarget> {
+    let selected = e.selection()
+    let family = shape_family(e, selected)?
+    common_target(e, convertible(e, selected, family))
+}
+
+/// Where to put the panel: the bottom left corner of what it changes, in the window.
+pub fn Editor.shape_switch_anchor(mut e: Editor) -> Option<geo.Point> {
+    let selected = e.selection()
+    let changing = convertible(e, selected, shape_family(e, selected)?)
+    let at = if changing.len() == 1 {
+        let x = e.scene.elements[changing[0]]
+        let c = shape.get_element_absolute_coords(x, e.scene)
+        geo.point_rotate_rads(geo.pt(c.x1, c.y2), geo.pt(c.cx, c.cy), x.angle)
+    } else {
+        let b = geo.Bounds.EMPTY
+        for i in changing { b = b.union(shape.get_element_bounds(e.scene.elements[i], e.scene)) }
+        geo.pt(b.x1, b.y2)
+    }
+    .Some(e.state.to_viewport(at.x, at.y))
+}
+
+/// `convertElementTypes` for Tab: the next kind of the family, or the one before. `false` when nothing can change.
+pub fn convert_element_types(mut e: Editor, backward: bool) -> bool {
+    let selected = e.selection()
+    let family = shape_family(e, selected) ?? return false
+    let targets: [ShapeTarget] = if family is .Generic { GENERIC_TARGETS } else { LINEAR_TARGETS }
+    let now = common_target(e, convertible(e, selected, family))
+    let count = targets.len()
+    // Without a common kind, forward starts at the first and backward at the one before the last, as upstream does.
+    let index = if now is .Some(t) { index_of(targets, t) } else { count - 1 }
+    convert_selection(mut e, targets[(index + (if backward { count - 1 } else { 1 })) % count])
+}
+
+priv fn index_of(targets: [ShapeTarget], target: ShapeTarget) -> u64 {
+    for i in 0..targets.len() { if targets[i] == target { return i } }
+    0
+}
+
+/// `convertElementTypes` for a button of the panel.
+pub fn convert_selection(mut e: Editor, target: ShapeTarget) -> bool {
+    let selected = e.selection()
+    let family = shape_family(e, selected) ?? return false
+    if family != target.family() { return false }
+    let changing = convertible(e, selected, family)
+    if family is .Generic {
+        convert_closed_shapes(mut e, changing, target)
+    } else {
+        convert_lines(mut e, changing, target)
+        e.state.selected_linear_element = if changing.len() == 1 { .Some(model.LinearElementEditor.new(e.scene.elements[changing[0]])) } else { .None }
+    }
+    e.state.selected_element_ids.clear()
+    for i in selected { e.state.selected_element_ids.insert(e.scene.elements[i].id.clone()) }
+    e.state.active_tool = model.update_active_tool(e.state.active_tool, .Selection)
+    true
+}
+
+/// `getConversionTypeFromElements`.
+priv fn shape_family(e: Editor, elements: [u64]) -> Option<ShapeFamily> {
+    let has_line = false
+    for i in elements {
+        if is_closed_shape(e.scene.elements[i]) { return .Some(.Generic) }
+        if can_convert_line(e, e.scene.elements[i]) { has_line = true }
+    }
+    if has_line { .Some(.Linear) } else { .None }
+}
+
+priv fn is_closed_shape(x: model.Element) -> bool { x.ty is .Rectangle | .Diamond | .Ellipse }
+
+/// `isEligibleLinearElement`: a line, or an arrow with nothing bound to it.
+priv fn can_convert_line(e: Editor, x: model.Element) -> bool {
+    if x.ty is .Line { return true }
+    x.ty is .Arrow && x.start_binding.is_none() && x.end_binding.is_none() && e.scene.get_bound_text_element(x).is_none()
+}
+
+priv fn convertible(e: Editor, elements: [u64], family: ShapeFamily) -> Vec<u64> {
+    [i for i in elements if if family is .Generic { is_closed_shape(e.scene.elements[i]) } else { can_convert_line(e, e.scene.elements[i]) }]
+}
+
+priv fn target_of(x: model.Element) -> ShapeTarget {
+    match x.ty {
+        .Rectangle => .Rectangle
+        .Diamond => .Diamond
+        .Ellipse => .Ellipse
+        _ => match x.linear_sub_type() {
+            .Line => .Line
+            .SharpArrow => .SharpArrow
+            .CurvedArrow => .CurvedArrow
+            .ElbowArrow => .ElbowArrow
+        }
+    }
+}
+
+priv fn common_target(e: Editor, elements: [u64]) -> Option<ShapeTarget> {
+    if elements.is_empty() { return .None }
+    let first = target_of(e.scene.elements[elements[0]])
+    if elements.all({ i => target_of(e.scene.elements[i]) == first }) { .Some(first) } else { .None }
+}
+
+priv fn line_key(id: str, target: ShapeTarget) -> str { "{id}:{target}" }
+
+/// What the panel does by itself after each change: it closes when the selection leaves its family, and remembers what
+/// it sees for the first time.
+pub fn follow_shape_switch(mut e: Editor) {
+    if !e.ui.shape_switch { return forget_shapes(mut e) }
+    let selected = e.selection()
+    let family = shape_family(e, selected)
+    if family.is_none() || e.shape_switch.family.is_some() && family != e.shape_switch.family {
+        e.ui.shape_switch = false
+        return forget_shapes(mut e)
+    }
+    e.shape_switch.family = family
+    for i in selected {
+        let x = e.scene.elements[i]
+        if family == .Some(.Linear) {
+            if !can_convert_line(e, x) { continue }
+            let key = line_key(x.id, target_of(x))
+            if !e.shape_switch.lines.contains(key) { e.shape_switch.lines.insert(move key, x.clone()) }
+        } else if is_closed_shape(x) && !e.shape_switch.font_sizes.contains(x.id) {
+            if e.scene.get_bound_text_element(x) is .Some(label) { e.shape_switch.font_sizes.insert(x.id.clone(), label.font_size) }
+        }
+    }
+}
+
+priv fn forget_shapes(mut e: Editor) {
+    if e.shape_switch.family.is_some() { e.shape_switch = ShapeSwitch {} }
+}
+
+priv fn convert_closed_shapes(mut e: Editor, changing: [u64], target: ShapeTarget) {
+    let ty: model.ElementType = match target {
+        .Diamond => .Diamond
+        .Ellipse => .Ellipse
+        _ => .Rectangle
+    }
+    for i in changing {
+        let old = e.scene.elements[i]
+        if old.ty == ty { continue }
+        let opts = old.clone()
+        opts.ty = ty
+        if old.roundness.is_some() {
+            opts.roundness = .Some(model.Roundness { ty: if model.is_using_adaptive_radius(ty) { model.ROUNDNESS_ADAPTIVE_RADIUS } else { model.ROUNDNESS_PROPORTIONAL_RADIUS } })
+        }
+        let created = old.created
+        let next = model.new_element(move opts, mut e.scene.env, .Some(old.seed))
+        next.created = created
+        model.bump_version(mut next, mut e.scene.env)
+        e.scene.elements[i] = move next
+    }
+    e.scene.trigger_restructure()
+
+    let labels: Vec<u64> = []
+    for i in changing {
+        shape.reanchor_bindings_to_outline(mut e.scene, i, e.state.zoom)
+        shape.update_bindings(mut e.scene, i, e.state, Set.new(), mut labels)
+        if e.label_position(i) is .Some(label) {
+            if e.shape_switch.font_sizes.lookup(e.scene.elements[i].id) is .Some(size) {
+                e.scene.mutate(label, model.ElementUpdate { font_size: .Some(size) })
+            }
+            adjust_bound_text_size(mut e, i, label)
+        }
+    }
+    shape.wrap_arrow_labels(mut e.scene, labels, mut e.fonts)
+}
+
+/// `adjustBoundTextSize`: the largest font, from the current one down, at which the label fits its shape.
+priv fn adjust_bound_text_size(mut e: Editor, container: u64, label: u64) {
+    let text = e.scene.elements[label].text.clone()
+    let family = e.scene.elements[label].font_family.clone()
+    let line_height = e.scene.elements[label].line_height
+    let size = e.scene.elements[label].font_size
+    let max_width = shape.get_bound_text_max_width(e.scene.elements[container], size)
+    let max_height = shape.get_bound_text_max_height(e.scene.elements[container], e.scene.elements[label].height)
+
+    let font = e.fonts.font(family, size)
+    let wrapped = typeface.wrap_text(mut e.fonts, text, font, max_width)
+    let measured = typeface.measure_text(mut e.fonts, wrapped, font, line_height)
+    while (measured.width > max_width || measured.height > max_height) && size > 0.0 {
+        size -= 1.0
+        measured = typeface.measure_text(mut e.fonts, text, e.fonts.font(family, size), line_height)
+    }
+    e.scene.mutate(label, model.ElementUpdate { font_size: .Some(size), width: .Some(measured.width), height: .Some(measured.height) })
+    let _ = shape.redraw_text_bounding_box(mut e.scene, label, .Some(container), mut e.fonts)
+}
+
+priv fn convert_lines(mut e: Editor, changing: [u64], target: ShapeTarget) {
+    for i in changing {
+        let old = e.scene.elements[i]
+        // The panel saw the line when it opened. It may have been moved since.
+        e.shape_switch.lines.insert(line_key(old.id, target_of(old)), old.clone())
+        let version = old.version
+        if e.shape_switch.lines.lookup(line_key(old.id, target)) is .Some(known) {
+            let next = known.clone()
+            model.bump_version(mut next, mut e.scene.env, .Some(if next.version > version { next.version } else { version }))
+            e.scene.elements[i] = move next
+        } else {
+            e.scene.elements[i] = as_line_target(e.scene.elements[i], target, e.state, mut e.scene.env)
+        }
+    }
+    e.scene.trigger_restructure()
+    for i in changing {
+        if target is .ElbowArrow {
+            route_as_elbow(mut e, i)
+            continue
+        }
+        let id = e.scene.elements[i].id.clone()
+        for t in LINEAR_TARGETS {
+            if t is .ElbowArrow { continue }
+            let .Some(similar) = e.shape_switch.lines.lookup(line_key(id, t)) else { continue }
+            e.scene.mutate(i, model.ElementUpdate { points: .Some(similar.points.clone()) })
+            break
+        }
+    }
+}
+
+/// `convertElementType` for lines.
+priv fn as_line_target(old: model.Element, target: ShapeTarget, app: model.AppState, mut env: model.Env) -> model.Element {
+    let opts = old.clone()
+    if target is .SharpArrow | .CurvedArrow {
+        opts.elbowed = false
+        opts.start_arrowhead = app.current_item_start_arrowhead
+        opts.end_arrowhead = app.current_item_end_arrowhead
+    }
+    match target {
+        .SharpArrow => { opts.roundness = .None }
+        .CurvedArrow => { opts.roundness = .Some(model.Roundness { ty: model.ROUNDNESS_PROPORTIONAL_RADIUS }) }
+        .ElbowArrow => {
+            opts.elbowed = true
+            opts.fixed_segments = .None
+            opts.roundness = .None
+        }
+        _ => {}
+    }
+    let next = if target is .Line { model.new_linear_element(move opts, mut env, .Some(old.seed)) } else { model.new_arrow_element(move opts, mut env, .Some(old.seed)) }
+    next.created = old.created
+    model.bump_version(mut next, mut env)
+    next
+}
+
+/// Routes the new elbow arrow along the line it was, all of its inner segments fixed.
+priv fn route_as_elbow(mut e: Editor, i: u64) {
+    let points = convert_line_to_elbow(e.scene.elements[i].points)
+    if points.len() < 2 { return }
+    // Upstream moves the first point in place.
+    e.scene.elements[i].points[0] = points[0]
+    let fixed: Vec<model.FixedSegment> = []
+    for k in 2..points.len() - 1 { fixed.push(model.FixedSegment { start: points[k - 1], end: points[k], index: k }) }
+    let update = model.ElementUpdate { points: .Some(move points), fixed_segments: .Some(.Some(move fixed)) }
+    let .Some(route) = shape.update_elbow_arrow_points(e.scene.elements[i], e.scene, update) else { return }
+    route.end_arrowhead = .Some(.Some(.Arrow))
+    let _ = shape.mutate_element(mut e.scene, i, move route)
+}
+
+/// Offsets below this are straightened (`THRESHOLD`).
+const ELBOW_SNAP: f64 = 20.0
+
+/// `convertLineToElbow`: a route of level and upright segments near the line.
+fn convert_line_to_elbow(line: [geo.Point]) -> Vec<geo.Point> {
+    if line.len() == 0 { return [] }
+    let ortho: Vec<geo.Point> = [line[0]]
+    let last = line[0]
+    for k in 1..line.len() {
+        if line[k].x == last.x && line[k].y == last.y { continue }
+        last = line[k]
+        let start = ortho[ortho.len() - 1]
+        let end = last
+        if (end.x - start.x).abs() < ELBOW_SNAP { end.x = start.x } else if (end.y - start.y).abs() < ELBOW_SNAP { end.y = start.y }
+        if start.x != end.x && start.y != end.y { ortho.push(geo.pt(start.x, end.y)) }
+        ortho.push(end)
+    }
+
+    let trimmed: Vec<geo.Point> = [ortho[0]]
+    for k in 1..ortho.len() {
+        if k + 1 < ortho.len() {
+            let (a, b, c) = (ortho[k - 1], ortho[k], ortho[k + 1])
+            if a.x == b.x && b.x == c.x || a.y == b.y && b.y == c.y { continue }
+        }
+        trimmed.push(ortho[k])
+    }
+    if ortho.len() == 1 { trimmed.push(ortho[0]) }
+
+    // Short legs between two others are taken out.
+    let clean: Vec<geo.Point> = [trimmed[0]]
+    for k in 1..trimmed.len() - 1 {
+        let (a, b, c) = (clean[clean.len() - 1], trimmed[k], trimmed[k + 1])
+        let first_upright = a.x == b.x
+        let second_upright = b.x == c.x
+        if first_upright != second_upright {
+            let first = leg_length(a, b)
+            let second = leg_length(b, c)
+            if first < ELBOW_SNAP || second < ELBOW_SNAP {
+                if second < first {
+                    if first_upright { trimmed[k + 1].x = a.x } else { trimmed[k + 1].y = a.y }
+                } else {
+                    slide_back(mut clean, b, second_upright)
+                }
+                continue
+            }
+        }
+        clean.push(b)
+    }
+    clean.push(trimmed[trimmed.len() - 1])
+    clean
+}
+
+priv fn leg_length(a: geo.Point, b: geo.Point) -> f64 { if a.x == b.x { (a.y - b.y).abs() } else { (a.x - b.x).abs() } }
+
+/// Moves the last points that are on one line onto the line through `b`.
+priv fn slide_back(mut points: Vec<geo.Point>, b: geo.Point, upright: bool) {
+    let from = points[points.len() - 1]
+    let k = points.len()
+    while k > 0 {
+        k -= 1
+        if upright {
+            if points[k].x != from.x { return }
+            points[k].x = b.x
+        } else {
+            if points[k].y != from.y { return }
+            points[k].y = b.y
+        }
+    }
+}
