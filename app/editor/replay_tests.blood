@@ -16,7 +16,7 @@ struct Expected {
 }
 
 /// The mouse button and fingers that are down.
-struct Player { now: f64, buttons: Map<u64, u32> = Map.new() }
+struct Player { now: f64, buttons: Map<u64, u32> = Map.new(), outside: Outside = Outside {} }
 
 fn json_part(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> { c.get_field(key) ?? .None }
 
@@ -70,7 +70,7 @@ fn advance(mut e: Editor, mut p: Player, by: f64) {
         }
         if next > end { break }
         p.now = next
-        let _ = e.tick(next)
+        p.outside.sent.append_move(e.tick(next))
     }
     p.now = end
 }
@@ -91,11 +91,13 @@ fn play(mut e: Editor, mut p: Player, names: Names, step: std.json.Cursor) -> st
             start_event(mut e, p.now)
             e.set_active_tool(tool_named(json_text(step, "tool")), ToolChoice { locked })
             settle(mut e)
+            p.outside.sent.append_move(std.mem.take(mut e.requests))
             return ""
         }
         "action" => {
             let .Some(name) = ActionName.parse(json_text(step, "name")) else { return "no action ${json_text(step, "name")}" }
-            let _ = e.run(.Do(name), .Api, p.now)
+            let (_, sent) = e.run(.Do(name), .Api, p.now)
+            p.outside.sent.append_move(move sent)
             return ""
         }
         "state" => {
@@ -105,9 +107,9 @@ fn play(mut e: Editor, mut p: Player, names: Names, step: std.json.Cursor) -> st
             return if unknown is .Some(key) { "no state $key" } else { "" }
         }
         "wait" => { return "" }
-        other => { return "no step $other" }
+        other => outside_event(e, names, step, other) ?? return "no step $other"
     }
-    let _ = e.handle(move event, p.now)
+    p.outside.sent.append_move(e.handle(move event, p.now))
     ""
 }
 
@@ -168,11 +170,15 @@ fn same_json(want: std.json.Cursor, got: std.json.Cursor, names: Names) -> bool 
     }
 }
 
+/// Not compared: random, or a clock.
+fn is_random(key: str) -> bool { key == "seed" || key == "versionNonce" || key == "updated" || key == "created" || key == "lastRetrieved" }
+
 /// Every field of `a` is the same in `b`.
 fn same_fields(a: std.json.Cursor, b: std.json.Cursor, names: Names) -> bool {
     let fields = a
     while (fields.next_field() ?? .None) is .Some(f) {
         let key = f.key_str() ?? ""
+        if is_random(key) { continue }
         if json_part(b, key) is .Some(other) {
             if !same_json(f.value, other, names) && !same_json(other, f.value, names) { return false }
         } else if !((f.value.kind() ?? .Null) is .Null) {
@@ -202,7 +208,7 @@ fn name_all(e: Editor, mut names: Names) {
 }
 
 /// What is different, in one line each.
-fn compare(e: Editor, names: Names, want: Expected) -> Vec<str> {
+fn compare(e: Editor, names: Names, words: std.json.Value, want: Expected) -> Vec<str> {
     let out: Vec<str> = []
     let order = [names.of(x.id) for x in e.scene.elements]
     if order != want.order { out.push("order: ${std.text.join(order, " ")} instead of ${std.text.join(want.order, " ")}") }
@@ -221,7 +227,7 @@ fn compare(e: Editor, names: Names, want: Expected) -> Vec<str> {
         }
     }
     want.state.for_each { key, theirs =>
-        if state_json(e, names, key) is .Some(mine) {
+        if state_json(e, names, words, key) is .Some(mine) {
             if !same_text(theirs, mine, names) { out.push("state $key: $mine instead of $theirs") }
         } else {
             out.push("state $key is not compared")
@@ -234,7 +240,9 @@ fn compare(e: Editor, names: Names, want: Expected) -> Vec<str> {
 }
 
 /// Plays one case. Returns the first step that went wrong, and how.
-fn replay_case(case: std.json.Cursor, move fonts: typeface.Fonts, mut steps: u64) -> (str, typeface.Fonts) {
+fn replay_case(case: std.json.Cursor, words: std.json.Value, move fonts: typeface.Fonts, mut steps: u64) -> (str, typeface.Fonts)
+    needs { std.tasks.Tasks }
+{
     let elements: Vec<model.Element> = []
     if json_part(case, "elements") is .Some(list) {
         let all = list
@@ -246,6 +254,7 @@ fn replay_case(case: std.json.Cursor, move fonts: typeface.Fonts, mut steps: u64
     let state = model.AppState { width: 1400.0, height: 900.0, current_item_roundness: .Sharp }
     let e = Editor.new(move scene, move state, move fonts)
     e.ui.shows_frame_names = false
+    e.links.location = "http://localhost:3000/"
     let names = Names {}
     name_all(e, mut names)
     let p = Player { now: REPLAY_START }
@@ -260,17 +269,24 @@ fn replay_case(case: std.json.Cursor, move fonts: typeface.Fonts, mut steps: u64
 
     let want = Expected {}
     if json_part(case, "before") is .Some(before) { expect(mut want, before) }
-    let wrong = compare(e, names, want)
+    let wrong = compare(e, names, words, want)
     if wrong.len() > 0 { return ("before the first step\n    ${std.text.join(wrong, "\n    ")}", (move e).close()) }
     let after = json_part(case, "after") ?? case
     let list = json_part(case, "steps") ?? case
+    let watches = json_flag(case, "watches")
     let n: u64 = 0
     while (list.next_elem() ?? .None) is .Some(step) {
         let failure = play(mut e, mut p, names, step)
         if failure != "" { return ("step $n: $failure", (move e).close()) }
+        let out = if watches { answer_requests(mut e, mut p, step) } else { "[]" }
         name_all(e, mut names)
-        if (after.next_elem() ?? .None) is .Some(entry) { expect(mut want, entry) }
-        let differences = compare(e, names, want)
+        let want_out = "[]"
+        if (after.next_elem() ?? .None) is .Some(entry) {
+            expect(mut want, entry)
+            if json_part(entry, "out") is .Some(list) { want_out = raw_text(list) }
+        }
+        let differences = compare(e, names, words, want)
+        if watches && !same_text(want_out, out, names) { differences.push("out: $out\n        instead of $want_out") }
         if differences.len() > 0 {
             return ("step $n ${raw_text(step)}\n    ${std.text.join(differences, "\n    ")}", (move e).close())
         }
@@ -281,15 +297,18 @@ fn replay_case(case: std.json.Cursor, move fonts: typeface.Fonts, mut steps: u64
 }
 
 /// Plays the cases of `app/editor/fixtures/<suite>.json`.
-fn check_suite(suite: str) needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.Malformed } {
+fn check_suite(suite: str)
+    needs { std.sys.Fs, std.test.Asserts, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, std.json.Bad }
+{
     let text = std.sys.Fs.read_text("app/editor/fixtures/$suite.json")?
     let cases = std.json.Cursor.new(std.bytes.of_str(text))
+    let words = std.json.Value.parse(std.sys.Fs.read_text("app/editor/fixtures/words.json")?)?
     let fonts = typeface.Fonts.open("assets/fonts/bundled.ttc")?
     let count: u64 = 0
     let steps: u64 = 0
     let problems: Vec<str> = []
     while (cases.next_elem() ?? .None) is .Some(case) {
-        let (problem, back) = replay_case(case, move fonts, mut steps)
+        let (problem, back) = replay_case(case, words, move fonts, mut steps)
         fonts = move back
         count += 1
         if problem != "" { problems.push("${json_text(case, "name")}, $problem") }
@@ -299,12 +318,13 @@ fn check_suite(suite: str) needs { std.sys.Fs, std.test.Asserts } fails { std.sy
     std.test.assert_msg(problems.is_empty(), "$suite: ${problems.len()} of $count cases differ, $steps steps agree")
 }
 
-test "basics" { provide { std.sys.SystemFs } { check_suite("basics")? } }
-test "select" { provide { std.sys.SystemFs } { check_suite("select")? } }
-test "transform" { provide { std.sys.SystemFs } { check_suite("transform")? } }
-test "snapping" { provide { std.sys.SystemFs } { check_suite("snapping")? } }
-test "frames" { provide { std.sys.SystemFs } { check_suite("frames")? } }
-test "create" { provide { std.sys.SystemFs } { check_suite("create")? } }
-test "view" { provide { std.sys.SystemFs } { check_suite("view")? } }
-test "trails" { provide { std.sys.SystemFs } { check_suite("trails")? } }
-test "groups" { provide { std.sys.SystemFs } { check_suite("groups")? } }
+test "basics" { provide { std.sys.SystemFs, std.tasks.PoolTasks } { check_suite("basics")? } }
+test "select" { provide { std.sys.SystemFs, std.tasks.PoolTasks } { check_suite("select")? } }
+test "transform" { provide { std.sys.SystemFs, std.tasks.PoolTasks } { check_suite("transform")? } }
+test "snapping" { provide { std.sys.SystemFs, std.tasks.PoolTasks } { check_suite("snapping")? } }
+test "frames" { provide { std.sys.SystemFs, std.tasks.PoolTasks } { check_suite("frames")? } }
+test "create" { provide { std.sys.SystemFs, std.tasks.PoolTasks } { check_suite("create")? } }
+test "view" { provide { std.sys.SystemFs, std.tasks.PoolTasks } { check_suite("view")? } }
+test "trails" { provide { std.sys.SystemFs, std.tasks.PoolTasks } { check_suite("trails")? } }
+test "groups" { provide { std.sys.SystemFs, std.tasks.PoolTasks } { check_suite("groups")? } }
+test "clipboard" { provide { std.sys.SystemFs, std.tasks.PoolTasks } { check_suite("clipboard")? } }

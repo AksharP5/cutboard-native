@@ -33,7 +33,8 @@ let library: LibraryItems = [];
 /** Lets promises, file readers and timers that are due finish. */
 async function settle() {
   await act(async () => {
-    for (let i = 0; i < 12; i++) {
+    const isBusy = () => h.state.isLoading || h.elements.some(element => element.type === "image" && !element.isDeleted && !element.fileId);
+    for (let i = 0; i < 12 || (i < 1000 && isBusy()); i++) {
       await new Promise(done => later(done, 1));
       await vi.advanceTimersByTimeAsync(0);
     }
@@ -46,13 +47,13 @@ export const watch: Case["watch"] = () => {
   return {
     linkPopup: s.showHyperlinkPopup || null,
     embed: s.activeEmbeddable && [s.activeEmbeddable.element.id, s.activeEmbeddable.state],
-    sidebar: s.openSidebar?.name ?? null,
+    sidebar: s.openSidebar?.tab ?? null,
     error: s.errorMessage,
     files: Object.values(h.app.files).map(file => `${file.id} ${file.mimeType}`).sort(),
     splits: s.splitOnPaste,
     background: s.viewBackgroundColor,
     grid: s.gridModeEnabled,
-    name: s.name,
+    name: h.app.getName(),
     activeFile: s.fileHandle?.name ?? null,
     toastButton: s.toast?.action?.label ?? null,
     library: library.map(({ status, name, elements }) => withoutRandom({ status, name, elements })),
@@ -79,6 +80,7 @@ export function outside(r: Recorder) {
     r.out.push({ asked: "replace" });
     return world.answers.confirm ?? false;
   });
+  window.EXCALIDRAW_EXPORT_SOURCE = "https://excalidraw.com";
   world.out = r.out;
   library = [];
 

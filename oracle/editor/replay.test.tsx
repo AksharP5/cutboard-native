@@ -9,12 +9,13 @@ import type { Case } from "./recorder";
 
 // Upstream looks for the clipboard when it loads.
 await vi.hoisted(async () => {
-  const { clipboard, fetchPicture, LoadingImage, objectUrls } = await import("./browser");
+  const { clipboard, completeClasses, fetchPicture, LoadingImage, objectUrls } = await import("./browser");
   Object.defineProperty(navigator, "clipboard", { configurable: true, value: clipboard });
   vi.stubGlobal("ClipboardItem", class { constructor(readonly data: Record<string, Blob>) {} });
   vi.stubGlobal("Image", LoadingImage);
   vi.stubGlobal("fetch", fetchPicture);
   Object.assign(URL, objectUrls);
+  completeClasses();
 });
 vi.mock("browser-fs-access", async () => (await import("./browser")).fileSystem);
 vi.mock("image-blob-reduce", async () => (await import("./browser")).reducer);

@@ -373,6 +373,7 @@ export async function record({ name, setup, watch, script }: Case) {
     await script(recorder);
     return {
       name,
+      watches: Boolean(watch),
       formFactor: h.app.editorInterface.formFactor,
       elements: initial,
       state: recorder.patch(state),

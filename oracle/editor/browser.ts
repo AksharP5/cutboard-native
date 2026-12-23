@@ -106,6 +106,24 @@ export const fileSystem = {
   },
 };
 
+const read = <T extends string | ArrayBuffer>(blob: Blob, how: "readAsText" | "readAsArrayBuffer") => new Promise<T>((done, fail) => {
+  const reader = new FileReader();
+  reader.onload = () => done(reader.result as T);
+  reader.onerror = () => fail(reader.error);
+  reader[how](blob);
+});
+
+/** Parts of the browser's classes that jsdom leaves out. */
+export function completeClasses() {
+  Object.assign(Blob.prototype, {
+    text(this: Blob) { return read<string>(this, "readAsText"); },
+    arrayBuffer(this: Blob) { return read<ArrayBuffer>(this, "readAsArrayBuffer"); },
+  });
+  Object.assign(DataTransferItem.prototype, {
+    async getAsFileSystemHandle(this: DataTransferItem) { return (this.getAsFile() as { handle?: unknown } | null)?.handle ?? null; },
+  });
+}
+
 const sizeOf = (url: string): { width: number; height: number } | null => {
   const [head, body] = url.split(/,(.*)/s) as [string, string];
   const bytes = head.endsWith(";base64") ? Buffer.from(body, "base64") : Buffer.from(decodeURIComponent(body));
