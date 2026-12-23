@@ -22,7 +22,7 @@ def ranged(name, wanted=None, column=1):
                 yield code, fields[column] if len(fields) > column else fields[1]
 
 
-GC = ["Other", "Letter", "Mn", "Mc", "Me", "Nd", "Zs", "Cf", "Cc"]
+GC = ["Other", "Letter", "Mn", "Mc", "Me", "Nd", "Zs", "Cf", "Cc", "Punctuation", "Symbol"]
 BIDI = ["L", "R", "AL", "EN", "ES", "ET", "AN", "CS", "NSM", "BN", "B", "S", "WS", "ON", "LRE", "LRO", "RLE", "RLO", "PDF", "LRI", "RLI", "FSI", "PDI"]
 JOIN = ["U", "R", "D", "C", "L", "T"]
 WORD = ["Other", "CR", "LF", "Newline", "Extend", "ZWJ", "Format", "Regional_Indicator", "Katakana", "Hebrew_Letter", "ALetter", "Single_Quote", "Double_Quote", "MidNumLet", "MidLetter", "MidNum", "Numeric", "ExtendNumLet", "WSegSpace"]
@@ -37,7 +37,7 @@ for fields in rows("UnicodeData.txt"):
         start = code
         continue
     for each in range(start if fields[1].endswith("Last>") else code, code + 1):
-        gc[each], ccc[each] = "Letter" if fields[2][0] == "L" else fields[2] if fields[2] in GC else "Other", int(fields[3])
+        gc[each], ccc[each] = {"L": "Letter", "P": "Punctuation", "S": "Symbol"}.get(fields[2][0]) or fields[2] if fields[2][0] in "LPS" or fields[2] in GC else "Other", int(fields[3])
     if fields[5] and not fields[5].startswith("<"):
         decompositions[code] = [int(part, 16) for part in fields[5].split()]
 
