@@ -48,6 +48,8 @@ pub fn Chrome.handle(mut c: Chrome, mut e: editor.Editor, move event: editor.Eve
     c.parts.now = now
     if c.take_reply(mut e, event) { return std.mem.take(mut c.parts.requests) }
     let is_typing = c.ui.is_typing()
+    if event is .Pointer(x) { c.parts.clicked_with = .Some(x.device) }
+    if event is .Key(_) { c.parts.clicked_with = .None }
     let route = if widget_event(event) is .Some(w) { c.ui.event(w, now) } else { widget.Route.Canvas }
     // What the interface makes of it comes first: a field left by a press must still find its element selected.
     if c.ui.is_stale() { c.describe(mut e) }
@@ -57,6 +59,7 @@ pub fn Chrome.handle(mut c: Chrome, mut e: editor.Editor, move event: editor.Eve
         if !passes { passes = (is_typing || target is .Dialog) && k.mods.command() && !is_editing_key(k.key) }
         if passes { event = .Key(editor.Key { target, ..k.clone() }) }
     }
+    if event is .Pointer(x) { c.follow_tool_drag(mut e, x, mut passes) }
     if passes {
         let asked = e.handle(move event, now)
         c.is_behind = true
@@ -76,7 +79,7 @@ priv fn Chrome.take_reply(mut c: Chrome, mut e: editor.Editor, event: editor.Eve
 }
 
 /// Requests that the interface answers itself are answered; the window gets the rest.
-priv fn Chrome.keep(mut c: Chrome, move asked: Vec<editor.Request>) {
+fn Chrome.keep(mut c: Chrome, move asked: Vec<editor.Request>) {
     for r in move asked {
         if r is .FocusCanvas {
             c.ui.set_focus(0, false)
@@ -87,7 +90,7 @@ priv fn Chrome.keep(mut c: Chrome, move asked: Vec<editor.Request>) {
 }
 
 /// What the text fields want of the clipboard, as requests of the editor.
-priv fn Chrome.keep_widget_requests(mut c: Chrome, mut e: editor.Editor) {
+fn Chrome.keep_widget_requests(mut c: Chrome, mut e: editor.Editor) {
     for r in c.ui.take_requests() {
         let id = e.next_id()
         match r {
@@ -98,4 +101,20 @@ priv fn Chrome.keep_widget_requests(mut c: Chrome, mut e: editor.Editor) {
             }
         }
     }
+}
+
+/// A tool's button that is held may end up as an element on the canvas: the editor follows the pointer from there.
+priv fn Chrome.follow_tool_drag(mut c: Chrome, mut e: editor.Editor, x: editor.Pointer, mut passes: bool) {
+    let .Some(tool) = c.parts.dragged_tool else { return }
+    if x.phase is .Down {
+        let asked = e.handle(.DragTool { tool, pointer: x.clone() }, c.parts.now)
+        c.keep(move asked)
+        return
+    }
+    let over = editor.Pointer { target: if c.ui.covers(x.x, x.y) { .Chrome } else { .Canvas }, ..x.clone() }
+    let asked = e.handle(.Pointer(move over), c.parts.now)
+    c.keep(move asked)
+    c.is_behind = true
+    passes = false
+    if x.phase is .Up | .Cancel { c.parts.dragged_tool = .None }
 }

@@ -65,19 +65,23 @@ pub fn Chrome.paint(mut c: Chrome, mut list: raster.List, area: geo.Bounds, list
 /// The cursor over the interface; `.None` where the editor's shows.
 pub fn Chrome.cursor(c: Chrome) -> Option<widget.Cursor> { c.ui.cursor() }
 
-priv fn Chrome.describe(mut c: Chrome, mut e: editor.Editor) {
-    // What a part does while it is described may change what an earlier one said.
-    for _ in 0..2 {
-        c.is_behind = false
-        c.set_device(mut e)
-        c.ui.invalidate()
-        c.ui.frame(c.screen, c.parts.now, mut c.fonts) { ui => describe(mut c.parts, mut e, mut ui) }
-        c.keep_widget_requests(mut e)
-        let asked = std.mem.take(mut c.parts.requests)
-        c.keep(move asked)
-        if !c.is_behind { break }
-    }
-    e.ui.insets = c.parts.regions.insets(c.screen)
+fn Chrome.describe(mut c: Chrome, mut e: editor.Editor) {
+    c.is_behind = false
+    c.parts.follow_theme(mut e)
+    c.set_device(mut e)
+    c.ui.invalidate()
+    draw_frame(mut c.ui, mut c.parts, mut c.fonts, mut e, c.screen)
+    c.keep_widget_requests(mut e)
+    let asked = std.mem.take(mut c.parts.requests)
+    c.keep(move asked)
+    c.parts.has_drawn = true
+    if e.state.zen_mode_enabled { c.parts.was_zen = true }
+    e.ui.insets = c.parts.regions.insets(c.ui.is_rtl)
+}
+
+priv fn draw_frame(mut ui: widget.Ui, mut p: Parts, mut fonts: typeface.Fonts, mut e: editor.Editor, screen: widget.Screen) {
+    let now = p.now
+    ui.frame(screen, now, mut fonts) { ui => describe_all(mut p, mut e, mut ui) }
 }
 
 priv fn Chrome.set_device(mut c: Chrome, mut e: editor.Editor) {
