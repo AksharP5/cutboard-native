@@ -1,0 +1,111 @@
+/// Undo can leave an arrow bound to an element that is deleted or gone, where upstream sometimes throws. Everything done
+/// to such an arrow has to leave it whole.
+namespace shape
+
+fn lost_scene(elbowed: bool, lost: model.ArrowEnd, gone: bool, angle: f64) -> model.Scene {
+    let list: Vec<model.BoundElement> = [model.BoundElement { id: "a1", ty: .Arrow }, model.BoundElement { id: "a9", ty: .Arrow }]
+    let shape = model.Element { id: "e0", ty: .Diamond, x: 0.0, y: 0.0, width: 100.0, height: 80.0, bound_elements: .Some(move list) }
+    let other: Vec<model.BoundElement> = [model.BoundElement { id: "a1", ty: .Arrow }]
+    let deleted = model.Element { id: "e2", ty: .Rectangle, x: 300.0, y: 60.0, width: 90.0, height: 70.0, bound_elements: .Some(move other), is_deleted: true }
+    let live = model.Binding { element_id: "e0", fixed_point: geo.pt(1.05, 0.4), mode: .Orbit }
+    let lost_id = if gone { "e7" } else { "e2" }
+    let missing = model.Binding { element_id: lost_id.clone(), fixed_point: geo.pt(-0.05, 0.6), mode: .Orbit }
+    let label: Vec<model.BoundElement> = [model.BoundElement { id: "t3", ty: .Text }]
+    let arrow = model.Element {
+        id: "a1", ty: .Arrow, x: 105.0, y: 32.0, width: 180.0, height: 60.0, points: [geo.Point.ZERO, geo.pt(180.0, 60.0)], angle: if elbowed { 0.0 } else { angle }
+        elbowed, bound_elements: .Some(move label)
+    }
+    if lost is .Start {
+        arrow.start_binding = .Some(move missing)
+        arrow.end_binding = .Some(move live)
+    } else {
+        arrow.start_binding = .Some(move live)
+        arrow.end_binding = .Some(move missing)
+    }
+    let text = model.Element { id: "t3", ty: .Text, text: "label", x: 150.0, y: 50.0, width: 50.0, height: 25.0, container_id: .Some("a1"), angle }
+    if gone { model.Scene.new([shape, arrow, text]) } else { model.Scene.new([shape, arrow, deleted, text]) }
+}
+
+fn check_whole(label: str, scene: model.Scene) needs { std.test.Asserts } {
+    let e = scene.elements[at_id(scene, "a1")]
+    let finite = e.points.all({ p => p.is_finite() }) && geo.pt(e.x, e.y).is_finite() && geo.pt(e.width, e.height).is_finite()
+    if !finite || e.points.len() < 2 { std.test.fail_msg("$label: ${e.points.len()} points at ${e.x} ${e.y}") }
+}
+
+fn lost_editor(scene: model.Scene, i: u64, end: model.ArrowEnd) -> model.AppState {
+    let app = model.AppState {}
+    let editor = model.LinearElementEditor.new(scene.elements[i])
+    app.selected_linear_element = .Some(move editor)
+    hold_focus_point(mut app, scene.elements[i], end, geo.Point.ZERO)
+    app
+}
+
+test "arrows bound to something deleted or gone stay whole" {
+    let nothing: Set<str> = Set.new()
+    for turn in 0u64..16 {
+        let elbowed = turn % 2 == 1
+        let lost: model.ArrowEnd = if turn / 2 % 2 == 0 { .Start } else { .End }
+        let gone = turn / 4 % 2 == 1
+        let angle = if turn / 8 == 1 { 0.7 } else { 0.0 }
+        let fresh = lost_scene(elbowed, lost, gone, angle)
+        let i = at_id(fresh, "a1")
+        for step in 0u64..15 {
+            let scene = lost_scene(elbowed, lost, gone, angle)
+            let labels: Vec<u64> = []
+            let app = lost_editor(scene, i, if step % 2 == 0 { .Start } else { .End })
+            let p = geo.pt(260.0, 90.0)
+            match step {
+                0 => {
+                    scene.elements[0].x = 40.0
+                    update_bound_elements(mut scene, 0, nothing, mut labels)
+                    if labels != [i] { std.test.fail_msg("$turn: the label isn't wrapped again") }
+                }
+                1 => { update_bound_arrow(mut scene, i, mut labels) }
+                2 => update_bindings(mut scene, i, app, nothing, mut labels)
+                3 | 4 => handle_focus_point_drag(mut scene, app, p, turn % 3 == 0)
+                5 | 6 => {
+                    let start = get_point_global_coordinates(scene.elements[i], scene.elements[i].points[if step == 5 { 0 } else { 1 }])
+                    app = lost_editor(scene, i, .Start)
+                    let _ = handle_linear_pointer_down(mut scene, mut app, PointerInput { point: start }, false)
+                    for k in 0u64..4 { let _ = handle_point_dragging(mut scene, mut app, PointerInput { point: start.add(geo.pt(k.to_f64() * 30.0, -20.0)) }, mut labels) }
+                    let editor = std.mem.take(mut app.selected_linear_element) ?? { return }
+                    handle_linear_pointer_up(mut scene, mut editor, false, 1.0)
+                }
+                7 => {
+                    let editor = std.mem.take(mut app.selected_linear_element) ?? { return }
+                    let _ = handle_bound_text_dragging(mut scene, mut editor, p)
+                }
+                8 => {
+                    let editor = std.mem.take(mut app.selected_linear_element) ?? { return }
+                    handle_focus_point_pointer_up(mut scene, mut editor)
+                }
+                9 => for end in BOTH_ENDS { let _ = unbind_binding_element(mut scene, i, end) }
+                10 => fix_bindings_after_deletion(mut scene, [0])
+                11 => {
+                    reanchor_bindings_to_outline(mut scene, 0, 1.0)
+                    let originals = [scene.elements[i].clone()]
+                    flip_bindings_to_element(mut scene, 0, Flip { x: true, y: false }, originals)
+                    move_frame_arrows(mut scene, ["a1", "a9"], geo.pt(5.0, 5.0), originals, mut labels)
+                }
+                12 => { let _ = update_elbow_arrow_route(scene.elements[i], scene) }
+                13 => {
+                    let _ = get_editor_mid_points(scene.elements[i], scene, false, 1.0)
+                    let _ = get_focus_point_at(scene.elements[i], p, scene, app)
+                    let _ = get_global_fixed_points(scene.elements[i], scene)
+                    for end in BOTH_ENDS {
+                        let _ = get_bound_end_extension(scene.elements[i], end, scene)
+                        let _ = is_end_bound_beyond_binding_area(scene.elements[i], end, scene, 1.0)
+                        if binding_at(scene.elements[i], end) is .Some(b) { let _ = get_binding_side_mid_point(b, scene) }
+                    }
+                }
+                _ => {
+                    let creator = FlowChartCreator {}
+                    creator.create_nodes(mut scene, 0, app, .Right)
+                    assert creator.finish().len() == 2
+                    assert explore_flowchart(scene, 0, .Right).is_none()
+                }
+            }
+            check_whole("$turn.$step", scene)
+        }
+    }
+}
