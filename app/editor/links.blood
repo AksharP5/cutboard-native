@@ -1,29 +1,311 @@
-/// Links of elements and embedded pages. Port of the link and embed parts of `App.tsx`, `components/hyperlink` and
-/// `element/src/elementLink.ts`. Open: no element shows a link icon yet, so nothing is hit.
+/// Links of elements: the icon beside them, the popup to change them and the dialog to point them at another element.
+/// Port of the link parts of `components/App.tsx`, `components/hyperlink`, `components/ElementLinkDialog.tsx`,
+/// `actions/actionLink.tsx` and `actions/actionElementLink.ts`.
 namespace editor
 
 pub struct Links {
     /// `hitLinkElement`: the element whose link icon is under the pointer.
     pub hit: Option<str> = .None
+    /// The element to show the tooltip of: `link_tooltip` has its text and place.
+    pub tooltip: Option<str> = .None
+    /// The address of the drawing (`window.location`). Links to its elements are made from it.
+    pub location: str = "https://excalidraw.com/"
+    /// `embeddableLinkCache`: the last link of an embed whose new one can't be embedded.
+    priv embedded: Map<str, str> = Map.new()
+    /// The element whose popup is about to hide.
+    priv hiding: Option<str> = .None
+}
+
+/// What a person does in the popup of a link or in the dialog that picks the element to link to.
+@derive(Eq, Show)
+pub enum LinkEdit {
+    /// The popup went away while its field was open, or the element changed: keeps what was typed.
+    Submit { element: str, text: str }
+    /// Enter or Escape in the field.
+    Enter { element: str, text: str }
+    /// The pencil: shows the field.
+    Edit
+    Remove { element: str }
+    /// The link itself was clicked.
+    Follow { element: str }
+    /// Picks the element to link to on the canvas.
+    PickTarget { element: str }
+    /// The dialog is confirmed with a link, or with none after the person emptied its field.
+    ConfirmTarget { link: Option<str> }
+    CancelTarget
+}
+
+pub const LINK_POPUP_WIDTH: f64 = 380.0
+pub const LINK_POPUP_PADDING: f64 = 5.0
+priv const LINK_POPUP_HEIGHT: f64 = 42.0
+priv const SPACE_BOTTOM: f64 = 85.0
+priv const AUTO_HIDE_TIMEOUT: f64 = 500.0
+priv const HYPERLINK_TOOLTIP_DELAY: f64 = 300.0
+
+/// `isPointHittingLinkIcon`.
+priv fn hits_link_icon(e: Editor, i: u64, p: geo.Point) -> bool {
+    let threshold = 4.0 / e.state.zoom
+    let x = e.scene.elements[i]
+    let icon = render.get_link_handle_from_coords(shape.get_element_absolute_coords(x, e.scene).bounds(), x.angle, e.state.zoom)
+    p.x > icon.x1 - threshold && p.x < icon.x2 + threshold && p.y > icon.y1 - threshold && p.y < icon.y2 + threshold
+}
+
+/// `isPointHittingLink`: on the icon, or in view mode anywhere on the element.
+priv fn hits_link(e: Editor, i: u64, p: geo.Point) -> bool {
+    let x = e.scene.elements[i]
+    if (x.link ?? "") == "" || e.is_selected(x.id) { return false }
+    if !(e.ui.form_factor is .Phone) && e.state.view_mode_enabled && shape.hit_element_bounding_box(p, x, e.scene) { return true }
+    hits_link_icon(e, i, p)
 }
 
 /// `getElementLinkAtPosition`: the element whose link is at the point, looking no lower than `hit`.
-pub fn get_element_link_at_position(e: Editor, p: geo.Point, hit: Option<u64>) -> Option<str> { .None }
+pub fn get_element_link_at_position(e: Editor, p: geo.Point, hit: Option<u64>) -> Option<str> {
+    let lowest: u64 = 0
+    if hit is .Some(i) {
+        if e.scene.elements[i].locked { return .None }
+        lowest = i
+    }
+    let i = e.scene.elements.len()
+    while i > lowest {
+        i -= 1
+        let x = e.scene.elements[i]
+        if x.link.is_some() && !x.is_deleted && hits_link(e, i, p) { return .Some(x.id.clone()) }
+    }
+    .None
+}
 
 /// `applyElementLinkHoverAffordance`: `true` when a link is hovered, after setting the cursor and the tooltip.
-pub fn apply_link_hover(mut e: Editor) -> bool { false }
+pub fn apply_link_hover(mut e: Editor) -> bool {
+    if e.find(e.links.hit) is .Some(i) {
+        let id = e.scene.elements[i].id.clone()
+        if !e.is_selected(id) {
+            e.set_cursor(.Pointer)
+            if e.links.tooltip.is_some() && !is_id(e.links.tooltip, id) { e.links.tooltip = .None }
+            e.set_timer(.LinkTooltip, HYPERLINK_TOOLTIP_DELAY)
+            return true
+        }
+    }
+    hide_link_tooltip(mut e)
+    false
+}
+
+/// `hideHyperlinkToolip`.
+pub fn hide_link_tooltip(mut e: Editor) {
+    e.links.tooltip = .None
+    e.clear_timer(.LinkTooltip)
+}
+
+/// The text of the tooltip, as a key of the translations or as it is, and the icon it belongs to, in the window.
+pub fn Editor.link_tooltip(e: Editor) -> Option<(str, geo.Bounds)> {
+    let .Some(i) = e.find(e.links.tooltip) else { return .None }
+    let x = e.scene.elements[i]
+    let .Some(link) = x.link else { return .None }
+    let icon = render.get_link_handle_from_coords(shape.get_element_absolute_coords(x, e.scene).bounds(), x.angle, e.state.zoom)
+    let at = e.state.to_viewport(icon.x1, icon.y1)
+    let text = if shape.is_element_link(link, e.links.location) { "labels.link.goToElement" } else { link.clone() }
+    .Some((text, geo.Bounds { x1: at.x, y1: at.y, x2: at.x + icon.x2 - icon.x1, y2: at.y + icon.y2 - icon.y1 }))
+}
 
 /// `maybeHandleElementLinkClick`: `true` when the release was a click on a link.
-pub fn maybe_click_link(mut e: Editor, event: Pointer, p: geo.Point) -> bool { false }
+pub fn maybe_click_link(mut e: Editor, event: Pointer, p: geo.Point) -> bool {
+    if e.ui.is_touch_screen {
+        let hit = e.get_element_at_position(p, HitOptions { include_locked: true })
+        e.links.hit = get_element_link_at_position(e, p, hit)
+    }
+    let .Some(i) = e.find(e.links.hit) else { return false }
+    let .Some(down) = e.pointers.down else { return false }
+    if e.is_selected(e.scene.elements[i].id) { return false }
+    let from = geo.pt(down.x, down.y)
+    let to = geo.pt(event.x, event.y)
+    if geo.point_distance(from, to) > model.DRAGGING_THRESHOLD { return true }
+    if hits_link(e, i, e.state.to_scene(from.x, from.y)) && hits_link(e, i, e.state.to_scene(to.x, to.y)) {
+        hide_link_tooltip(mut e)
+        follow_link(mut e, e.scene.elements[i].link.clone() ?? "")
+    }
+    true
+}
 
-/// `handleIframeLikeElementHover`: `true` when an embedded page is hovered at its middle.
-pub fn embeddable_hover(mut e: Editor, hit: Option<u64>, p: geo.Point) -> bool { false }
+/// Goes to the element a link points at (`onLinkOpen` of `excalidraw-app`), or opens the page.
+priv fn follow_link(mut e: Editor, link: str) {
+    let url = model.normalize_link(link)
+    if url == "" { return }
+    if shape.is_element_link(url, e.links.location) {
+        e.set_viewport(SetViewport { target: .Link(url) })
+        return
+    }
+    let new_window = !model.is_local_link(.Some(url.clone()), location_origin(e.links.location))
+    e.request(.OpenUrl { url, new_window })
+}
 
-/// `handleIframeLikeCenterClick`: `true` when the release activated an embedded page.
-pub fn maybe_click_embeddable(mut e: Editor) -> bool { false }
+/// `location.origin`.
+priv fn location_origin(location: str) -> str {
+    let .Some(scheme) = location.find("://") else { return "" }
+    let start = scheme + 3
+    let end = location[start..location.len()].find("/") ?? (location.len() - start)
+    location[0..start + end].clone()
+}
 
-/// `Hyperlink`, `CopyElementLink` and `LinkToElement` (`actionLink.tsx`, `actionElementLink.ts`).
-pub fn action_links(mut e: Editor, move action: Action) -> ActionResult { .Unavailable }
+/// `Hyperlink`, `CopyElementLink` and `LinkToElement`.
+pub fn action_links(mut e: Editor, move action: Action) -> ActionResult {
+    match action.name() {
+        .Hyperlink => {
+            if e.state.show_hyperlink_popup is .Editor { return .Nothing }
+            e.state.show_hyperlink_popup = .Editor
+            e.state.open_menu = .None
+            .Done(.Immediately)
+        }
+        .CopyElementLink => {
+            if e.selected_link() is .Some(link) {
+                write_clipboard(mut e, ClipboardContent { text: link })
+                e.toast(model.Toast { message: "toast.elementLinkCopied", closable: true })
+            }
+            .Done(.Eventually)
+        }
+        .LinkToElement => {
+            let selected = e.selection()
+            if selected.len() != 1 { return .Done(.Eventually) }
+            e.state.open_dialog = .Some(.ElementLinkSelector { source_element_id: e.scene.elements[selected[0]].id.clone() })
+            .Done(.Immediately)
+        }
+        _ => .Unavailable
+    }
+}
 
-/// `isIframeLikeInteractive`: a double click lets the pointer into the embedded page.
-pub fn is_embeddable_interactive(e: Editor, i: u64) -> bool { false }
+/// The link to the selected element or group: what the dialog offers, and what is copied.
+pub fn Editor.selected_link(mut e: Editor) -> Option<str> {
+    let selected = e.selection()
+    let .Some(target) = shape.get_link_id_and_type_from_selection(e.scene, selected, e.state) else { return .None }
+    .Some(shape.default_get_element_link_from_selection(target.id, e.links.location))
+}
+
+/// `getCoordsForPopover`: the corner of the popup on the canvas, while it shows.
+pub fn Editor.link_popup_position(mut e: Editor) -> Option<geo.Point> {
+    let .Some(i) = link_popup_element(mut e) else { return .None }
+    if e.state.context_menu.is_some() || e.state.selected_elements_are_being_dragged || e.state.resizing_element.is_some()
+        || e.state.is_rotating || e.state.open_menu.is_some() || e.state.view_mode_enabled { return .None }
+    .Some(popup_corner(e, i))
+}
+
+priv fn link_popup_element(mut e: Editor) -> Option<u64> {
+    if e.state.show_hyperlink_popup is .Hidden || e.is_linking() { return .None }
+    let selected = e.selection()
+    if selected.len() == 1 { .Some(selected[0]) } else { .None }
+}
+
+priv fn popup_corner(e: Editor, i: u64) -> geo.Point {
+    let x = e.scene.elements[i]
+    let b = shape.get_element_absolute_coords(x, e.scene).bounds()
+    let at = e.state.to_viewport(b.x1 + x.width / 2.0, b.y1)
+    geo.pt(at.x - e.state.offset_left - LINK_POPUP_WIDTH / 2.0, at.y - e.state.offset_top - SPACE_BOTTOM)
+}
+
+/// The popup hides when the pointer stays away from it and its element for a while. Runs on every move.
+priv fn link_popup_pointer_move(mut e: Editor, event: Pointer) {
+    let shown = link_popup_element(mut e)
+    if shown.is_none() || e.state.show_hyperlink_popup is .Editor {
+        if e.links.hiding.is_some() { keep_link_popup(mut e) }
+        return
+    }
+    let i = shown ?? 0
+    keep_link_popup(mut e)
+    if !should_hide_link_popup(e, i, geo.pt(event.x, event.y)) { return }
+    e.links.hiding = .Some(e.scene.elements[i].id.clone())
+    e.set_timer(.HideLinkPopup, AUTO_HIDE_TIMEOUT)
+}
+
+priv fn keep_link_popup(mut e: Editor) {
+    e.links.hiding = .None
+    e.clear_timer(.HideLinkPopup)
+}
+
+/// `shouldHideLinkPopup`.
+priv fn should_hide_link_popup(e: Editor, i: u64, at: geo.Point) -> bool {
+    let x = e.scene.elements[i]
+    let p = e.state.to_scene(at.x, at.y)
+    if shape.hit_element_bounding_box(p, x, e.scene) { return false }
+    let b = shape.get_element_absolute_coords(x, e.scene).bounds()
+    if p.x >= b.x1 && p.x <= b.x2 && p.y >= b.y1 - SPACE_BOTTOM && p.y <= b.y1 { return false }
+    let threshold = 15.0 / e.state.zoom
+    let corner = popup_corner(e, i)
+    let is_near = at.x >= corner.x - threshold && at.x <= corner.x + LINK_POPUP_WIDTH + LINK_POPUP_PADDING * 2.0 + threshold
+        && at.y >= corner.y - threshold && at.y <= corner.y + threshold + LINK_POPUP_PADDING * 2.0 + LINK_POPUP_HEIGHT
+    !is_near
+}
+
+/// The timer of `link_popup_pointer_move`.
+priv fn hide_link_popup(mut e: Editor) {
+    let element = std.mem.take(mut e.links.hiding)
+    let .Some(i) = link_popup_element(mut e) else { return }
+    if is_id(element, e.scene.elements[i].id) && e.state.show_hyperlink_popup is .Info { e.state.show_hyperlink_popup = .Hidden }
+}
+
+priv fn on_link_edit(mut e: Editor, move edit: LinkEdit) {
+    match move edit {
+        .Submit { element, text } => submit_link(mut e, element, text)
+        .Enter { element, text } => {
+            submit_link(mut e, element, text)
+            e.state.show_hyperlink_popup = .Info
+        }
+        .Edit => { e.state.show_hyperlink_popup = .Editor }
+        .Remove { element } => {
+            set_link(mut e, element, .None)
+            e.state.show_hyperlink_popup = .Hidden
+        }
+        .Follow { element } => {
+            if e.find(.Some(element)) is .Some(i) { follow_link(mut e, e.scene.elements[i].link.clone() ?? "") }
+        }
+        .PickTarget { element } => { e.state.open_dialog = .Some(.ElementLinkSelector { source_element_id: element }) }
+        .ConfirmTarget { link } => {
+            let source: Option<str> = .None
+            if e.state.open_dialog is .Some(.ElementLinkSelector { source_element_id }) { source = .Some(source_element_id.clone()) }
+            let .Some(id) = source else { return }
+            set_link(mut e, id, if (link ?? "") == "" { .None } else { link })
+            e.state.open_dialog = .None
+        }
+        .CancelTarget => { if e.is_linking() { e.state.open_dialog = .None } }
+    }
+}
+
+priv fn set_link(mut e: Editor, id: str, link: Option<str>) {
+    let .Some(i) = e.find(.Some(id.clone())) else { return }
+    if e.scene.elements[i].link == link { return }
+    let _ = e.scene.mutate(i, model.ElementUpdate { link: .Some(link) })
+}
+
+/// `handleSubmit`: takes the typed link. An embedded video takes the proportions of its new page.
+priv fn submit_link(mut e: Editor, id: str, text: str) {
+    let .Some(i) = e.find(.Some(id.clone())) else { return }
+    let typed = model.normalize_link(text)
+    let link: Option<str> = if typed == "" { .None } else { .Some(typed.clone()) }
+    if !(e.scene.elements[i].ty is .Embeddable) || typed == "" {
+        if e.scene.elements[i].ty is .Embeddable { forget_active_embed(mut e, id) }
+        set_link(mut e, id, link)
+        return
+    }
+    forget_active_embed(mut e, id)
+    let before = e.scene.elements[i].link.clone() ?? ""
+    if !shape.embeddable_url_validator(typed) {
+        e.toast(model.Toast { message: "toast.unableToEmbed", closable: true })
+        if before != "" { e.links.embedded.insert(id.clone(), before) }
+        set_link(mut e, id, link)
+        return
+    }
+    let update = model.ElementUpdate { link: .Some(link) }
+    if shape.get_embed_link(typed) is .Some(embed) {
+        if embed.is_invalid { e.toast(model.Toast { message: "toast.unrecognizedLinkFormat", closable: true }) }
+        let cached = e.links.embedded.lookup(id) ?? ""
+        if embed.kind is .Video && (cached == "" || cached != before) {
+            let ratio = embed.intrinsic_size.width / embed.intrinsic_size.height
+            let width = e.scene.elements[i].width
+            let height = e.scene.elements[i].height
+            if width > height { update.height = .Some(width / ratio) } else { update.width = .Some(height * ratio) }
+        }
+    }
+    let _ = e.scene.mutate(i, move update)
+    e.links.embedded.remove(id)
+}
+
+priv fn forget_active_embed(mut e: Editor, id: str) {
+    let is_active = if e.state.active_embeddable is .Some(active) { active.element_id == id } else { false }
+    if is_active { e.state.active_embeddable = .None }
+}

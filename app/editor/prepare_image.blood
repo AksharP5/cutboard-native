@@ -1,0 +1,110 @@
+/// Reading a picture that is inserted, and making it smaller. Port of `resizeImageFile` in `data/blob.ts`. It takes
+/// long enough that the outside may want to run it in the background.
+namespace editor
+
+pub struct PreparedImage {
+    /// The file to keep: the one given, or a smaller one.
+    pub mime_type: str
+    pub bytes: Vec<u8>
+    /// What it shows, for the `render.ImageCache`. `.None` when it can't be read.
+    pub picture: Option<render.DecodedImage>
+}
+
+/// Carries out `Request.PrepareImage`. A picture with a side longer than `max_side` is made that long.
+pub fn prepare_image(mime_type: str, move bytes: Vec<u8>, max_side: Option<f64>) -> PreparedImage {
+    let mime = mime_type.clone()
+    if max_side is .Some(most) {
+        if reduce(bytes, mime, most) is .Some((kept_mime, smaller)) {
+            mime = kept_mime
+            bytes = move smaller
+        }
+    }
+    let read = try render.decode_image(bytes, mime)
+    PreparedImage { mime_type: mime, bytes: move bytes, picture: if move read is .Ok(p) { .Some(move p) } else { .None } }
+}
+
+/// `.None` when the picture is small enough or can't be read.
+priv fn reduce(bytes: [u8], mime: str, most: f64) -> Option<(str, Vec<u8>)> {
+    let caps = image.Caps.default()
+    let header = image.probe(bytes, caps) ?? return .None
+    let longest = std.num.max<u32>(header.w, header.h).to_f64()
+    if longest <= most { return .None }
+    let scale = most / longest
+    let width = geo.js.max(geo.js.round(header.w.to_f64() * scale), 1.0).to_u32()
+    let height = geo.js.max(geo.js.round(header.h.to_f64() * scale), 1.0).to_u32()
+    let made = try {
+        let small = image.resize(image.decode(bytes, caps)?, width, height)?
+        if mime == data.MIME_JPG {
+            (mime.clone(), image.jpeg_encode(turned(move small, jpeg_orientation(bytes)), 92)?)
+        } else if mime == "image/webp" {
+            (mime.clone(), image.webp_encode(small)?)
+        } else {
+            (data.MIME_PNG.clone(), image.png_encode(small)?)
+        }
+    }
+    (move made).ok()
+}
+
+/// How a camera was held: the orientation tag of Exif, 1 for upright. The smaller file has no such tag, so its pixels
+/// are turned instead.
+priv fn jpeg_orientation(bytes: [u8]) -> u32 {
+    let at: u64 = 2
+    while at + 4 <= bytes.len() && bytes[at] == 0xFF {
+        let marker = bytes[at + 1]
+        let length = bytes[at + 2].to_u64() << 8 | bytes[at + 3].to_u64()
+        if marker == 0xDA || length < 2 || at + 2 + length > bytes.len() { return 1 }
+        if marker == 0xE1 && length > 16 && bytes[at + 4..at + 10] == [69u8, 120, 105, 102, 0, 0] {
+            return exif_orientation(bytes[at + 10..at + 2 + length])
+        }
+        at += 2 + length
+    }
+    1
+}
+
+priv fn exif_orientation(tiff: [u8]) -> u32 {
+    if tiff.len() < 10 { return 1 }
+    let is_little = tiff[0] == 'I'
+    let start = (tiff_u16(tiff, if is_little { 6 } else { 4 }, is_little).to_u64() << 16) | tiff_u16(tiff, if is_little { 4 } else { 6 }, is_little).to_u64()
+    for k in 0..tiff_u16(tiff, start, is_little).to_u64() {
+        let entry = start + 2 + k * 12
+        if tiff_u16(tiff, entry, is_little) != 0x0112 { continue }
+        let value = tiff_u16(tiff, entry + 8, is_little)
+        return if value >= 1 && value <= 8 { value } else { 1 }
+    }
+    1
+}
+
+/// Two bytes of the tags, or 0 past their end.
+priv fn tiff_u16(tiff: [u8], at: u64, is_little: bool) -> u32 {
+    if at + 2 > tiff.len() { return 0 }
+    let a = tiff[at].to_u32()
+    let b = tiff[at + 1].to_u32()
+    if is_little { a | b << 8 } else { a << 8 | b }
+}
+
+/// The picture turned and mirrored as the orientation says.
+priv fn turned(move picture: image.Image, orientation: u32) -> image.Image {
+    if orientation < 2 { return picture }
+    let w = picture.w.to_u64()
+    let h = picture.h.to_u64()
+    let is_sideways = orientation >= 5
+    let width = if is_sideways { h } else { w }
+    let height = if is_sideways { w } else { h }
+    let pixels: Vec<u8> = Vec.with_capacity(picture.pixels.len())
+    for y in 0..height {
+        for x in 0..width {
+            let (from_x, from_y) = match orientation {
+                2 => (w - 1 - x, y)
+                3 => (w - 1 - x, h - 1 - y)
+                4 => (x, h - 1 - y)
+                5 => (y, x)
+                6 => (y, h - 1 - x)
+                7 => (w - 1 - y, h - 1 - x)
+                _ => (w - 1 - y, x)
+            }
+            let at = (from_y * w + from_x) * 4
+            pixels.append_copy(picture.pixels[at..at + 4])
+        }
+    }
+    image.Image { w: width.to_u32(), h: height.to_u32(), pixels: move pixels }
+}
