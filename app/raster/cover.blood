@@ -106,43 +106,48 @@ priv fn add_steep(
     let cell = at_top.to_i32() >> FX
     let from = (at_top - (cell << FX).to_f64()).to_f32()
     let one = std.simd.i32x8.splat(ONE)
-    let sides = std.simd.i32x8.from_array([0, ONE, 2 * ONE, 3 * ONE, 4 * ONE, 5 * ONE, 6 * ONE, 7 * ONE])
-    let top = sides.max(std.simd.i32x8.splat(a)).min(std.simd.i32x8.splat(b))
-    let bottom = (sides + one).max(std.simd.i32x8.splat(a)).min(std.simd.i32x8.splat(b))
-    let h = bottom - top
-    let k = std.simd.f32x8.splat(slope.to_f32())
-    let x = std.simd.f32x8.splat(from)
-    let xa = (x + k * (top - std.simd.i32x8.splat(a)).to_f32())
-    let xb = (x + k * (bottom - std.simd.i32x8.splat(a)).to_f32())
-    // Rounding may step a hair left of the first cell; on the right there are spare ones.
-    let lo = whole8(xa.min(xb)).max(std.simd.i32x8.splat(-(cell << FX)))
-    let w = (whole8(xa.max(xb)) - lo).max(std.simd.i32x8.splat(0))
-    let start = lo & std.simd.i32x8.splat(ONE - 1)
-    let first = one - start
-    let wf = w.to_f32()
-    let h = (h ^ std.simd.i32x8.splat(flip)) - std.simd.i32x8.splat(flip)
-    let hf = h.to_f32() * std.simd.f32x8.splat(1.0 / 4096.0)
-    let q = hf * std.simd.f32x8.splat(0.5) / wf.max(std.simd.f32x8.splat(1.0))
-    let t0 = first.to_f32()
-    let t1 = t0 + std.simd.f32x8.splat(4096.0)
-    let t2 = t0 + std.simd.f32x8.splat(8192.0)
-    let g0 = area_left(t0, wf, q, hf)
-    // Exact past the end of the edge, so cells it doesn't reach get nothing.
-    let g1 = std.simd.i32x8.select(w < first, g0 + h, area_left(t1, wf, q, hf))
-    let g2 = std.simd.i32x8.select(w < first + one, g1 + h, area_left(t2, wf, q, hf))
-    let v0 = g0.to_array()
-    let v1 = (g1 - g0 - g0).to_array()
-    let v2 = (g2 - g1 - g1 + g0).to_array()
-    let v3 = (h - g2 + g1).to_array()
-    let columns = ((lo >> FX) + std.simd.i32x8.splat(cell)).to_array()
-    let last = (((start + w) >> FX) + (lo >> FX) + std.simd.i32x8.splat(cell + 1)).to_array()
-    let r1 = ((b - 1) >> FX).to_u64()
-    for r in (a >> FX).to_u64()..=r1 {
-        let row = r * stride
-        let at = row + columns[r].to_u64()
-        add_cells(mut cells[at..at + 4], v0[r], v1[r], v2[r], v3[r])
-        marks[at >> 3] = 1
-        marks[(row + last[r].to_u64()) >> 3] = 1
+    for group in (a >> (FX + 3))..=((b - 1) >> (FX + 3)) {
+        let sides = std.simd.i32x8.from_array([0, ONE, 2 * ONE, 3 * ONE, 4 * ONE, 5 * ONE, 6 * ONE, 7 * ONE]) + std.simd.i32x8.splat(group << (FX + 3))
+        let top = sides.max(std.simd.i32x8.splat(a)).min(std.simd.i32x8.splat(b))
+        let bottom = (sides + one).max(std.simd.i32x8.splat(a)).min(std.simd.i32x8.splat(b))
+        let h = bottom - top
+        let k = std.simd.f32x8.splat(slope.to_f32())
+        let x = std.simd.f32x8.splat(from)
+        let xa = (x + k * (top - std.simd.i32x8.splat(a)).to_f32())
+        let xb = (x + k * (bottom - std.simd.i32x8.splat(a)).to_f32())
+        // Rounding may step a hair left of the first cell; on the right there are spare ones.
+        let lo = whole8(xa.min(xb)).max(std.simd.i32x8.splat(-(cell << FX)))
+        let w = (whole8(xa.max(xb)) - lo).max(std.simd.i32x8.splat(0))
+        let start = lo & std.simd.i32x8.splat(ONE - 1)
+        let first = one - start
+        let wf = w.to_f32()
+        let h = (h ^ std.simd.i32x8.splat(flip)) - std.simd.i32x8.splat(flip)
+        let hf = h.to_f32() * std.simd.f32x8.splat(1.0 / 4096.0)
+        let q = hf * std.simd.f32x8.splat(0.5) / wf.max(std.simd.f32x8.splat(1.0))
+        let t0 = first.to_f32()
+        let t1 = t0 + std.simd.f32x8.splat(4096.0)
+        let t2 = t0 + std.simd.f32x8.splat(8192.0)
+        let g0 = area_left(t0, wf, q, hf)
+        // Exact past the end of the edge, so cells it doesn't reach get nothing.
+        let g1 = std.simd.i32x8.select(w < first, g0 + h, area_left(t1, wf, q, hf))
+        let g2 = std.simd.i32x8.select(w < first + one, g1 + h, area_left(t2, wf, q, hf))
+        let v0 = g0.to_array()
+        let v1 = (g1 - g0 - g0).to_array()
+        let v2 = (g2 - g1 - g1 + g0).to_array()
+        let v3 = (h - g2 + g1).to_array()
+        let lanes = std.simd.i32x8.from_array([0, 1, 2, 3, 4, 5, 6, 7]) + std.simd.i32x8.splat(group * 8)
+        let columns = (lo >> FX) + std.simd.i32x8.splat(cell) + lanes * std.simd.i32x8.splat(stride.to_i32())
+        let from = columns.to_array()
+        let mark = (columns >> 3).to_array()
+        let last = ((columns + ((start + w) >> FX) + std.simd.i32x8.splat(1)) >> 3).to_array()
+        let r0 = std.num.max((a >> FX) - group * 8, 0).to_u64()
+        let r1 = std.num.min(((b - 1) >> FX) - group * 8, 7).to_u64()
+        for r in r0..=r1 {
+            let at = from[r].to_u64()
+            add_cells(mut cells[at..at + 4], v0[r], v1[r], v2[r], v3[r])
+            marks[mark[r].to_u64()] = 1
+            marks[last[r].to_u64()] = 1
+        }
     }
 }
 
