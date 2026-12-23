@@ -816,3 +816,11 @@ const listLabel = (owner: AnyElement, undo: number) => (doc: TestDocument) => {
 };
 scenarios["visibility: listing an empty label on an arrow"] = listLabel(arrow("w"), 1);
 scenarios["visibility: listing an empty label on a rectangle"] = listLabel(rect("w"), 0);
+
+scenarios["visibility: a deleted label that gets text"] = (doc) => {
+  doc.update("NEVER", [rect("a"), rect("w", listed("t")), text("t", "", { containerId: "w", isDeleted: true })]);
+  edit(doc, { a: { x: 10 } });
+  edit(doc, { t: { text: "hello", originalText: "hello" } });
+  doc.undo();
+  expect(doc, 0, 2, { "a.x": 0, "t.text": "" });
+};
