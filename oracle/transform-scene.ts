@@ -52,7 +52,8 @@ export function groupScene(r: Rng, { area = 260, count = [3, 11], frames = [0, 2
     const arrow = label.containerId && all.find((e) => e.id === label.containerId);
     if (arrow?.type === "arrow") Object.assign(label, LinearElementEditor.getBoundTextElementPosition(arrow, label, arrayToMap(all) as any));
   }
-  const targets = all.filter((e) => (BINDABLES as readonly string[]).includes(e.type) && !e.containerId);
+  // Deleting an element unbinds its arrows.
+  const targets = all.filter((e) => (BINDABLES as readonly string[]).includes(e.type) && !e.containerId && !e.isDeleted);
   for (const arrow of all) {
     if (arrow.type !== "arrow" || !targets.length) continue;
     for (const end of ["startBinding", "endBinding"] as const) {

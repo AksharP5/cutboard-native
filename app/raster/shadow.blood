@@ -19,6 +19,8 @@ priv struct Patch {
 priv struct ShadowCache { patches: Vec<Patch> = [] }
 
 priv const MAX_PATCHES: u64 = 64
+/// The softest blur worked out at full size, in device pixels.
+priv const MAX_SIGMA: f64 = 24.0
 
 /// Key resolution, in steps per pixel.
 priv const SHADOW_STEPS: f64 = 16.0
@@ -28,7 +30,11 @@ priv fn shadow_cache_trim(mut c: ShadowCache) { if c.patches.len() > MAX_PATCHES
 priv fn add_shadow_draw(mut f: Frame, mut c: ShadowCache, s: ShadowRec, m: geo.Affine) -> u32 {
     let sx = std.f64.sqrt(m.a * m.a + m.b * m.b)
     let sy = std.f64.sqrt(m.c * m.c + m.d * m.d)
-    let straight = m.b == 0.0 && m.c == 0.0 && m.a > 0.0 && m.d > 0.0
+    // Very soft shadows are made small and enlarged.
+    let shrink = least(1.0, MAX_SIGMA / most(s.sigma * std.f64.sqrt(sx * sy), 1.0))
+    sx *= shrink
+    sy *= shrink
+    let straight = m.b == 0.0 && m.c == 0.0 && m.a > 0.0 && m.d > 0.0 && shrink == 1.0
     let scale = std.f64.sqrt(sx * sy)
     let rect = grow(s.rect, s.spread)
     let rect = geo.Bounds { x1: rect.x1 + s.dx, y1: rect.y1 + s.dy, x2: rect.x2 + s.dx, y2: rect.y2 + s.dy }

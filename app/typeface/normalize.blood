@@ -143,8 +143,7 @@ priv fn space_kind(cp: u32) -> u32 {
 
 /// HarfBuzz's own order for marks, which differs from Unicode's for Hebrew, Arabic, Thai and Tibetan.
 priv fn mark_order(cp: u32, class: u32) -> u32 {
-    // Two Tibetan vowels and a Myanmar mark whose classes would misplace them.
-    if cp == 0x1037 { return 0 }
+    // Tai Tham and Tibetan marks whose classes would misplace them.
     if cp == 0x1A60 { return 254 }
     if cp == 0x0FC6 { return 254 }
     if cp == 0x0F39 { return 127 }
@@ -172,7 +171,8 @@ priv fn mark_order(cp: u32, class: u32) -> u32 {
         31 => 32
         32 => 33
         33 => 27
-        84 | 91 => 0
+        84 => 4
+        91 => 5
         103 => 3
         130 => 132
         132 => 131
@@ -196,7 +196,8 @@ priv fn normalize_run(d: [u8], mut f: Face, mut b: Buffer, plan: Plan, mut scrat
     while at < b.glyphs.len() {
         let end = at + 1
         while end < b.glyphs.len() && b.glyphs[end].has(IS_UNICODE_MARK) { end += 1 }
-        let is_simple = end == at + 1
+        // Scripts that reorder always want the parts, to compose what they can afterwards.
+        let is_simple = end == at + 1 && !(plan.shaper is .Indic | .Khmer | .Myanmar | .Universal)
         while at < end {
             if at + 1 < end && is_variation_selector(b.glyphs[at + 1].cp) {
                 if f.variant_glyph(d, b.glyphs[at].cp, b.glyphs[at + 1].cp) is .Some(id) {
@@ -290,7 +291,7 @@ priv fn sort_glyph_marks(mut b: Buffer, plan: Plan) {
         while end < b.glyphs.len() && b.glyphs[end].ccc != 0 { end += 1 }
         for j in i + 1..end {
             let at = j
-            while at > i && b.glyphs[at - 1].ccc > b.glyphs[at].ccc { at -= 1 }
+            while at > i && b.glyphs[at - 1].ccc > b.glyphs[j].ccc { at -= 1 }
             if at < j {
                 b.merge_clusters(at, j + 1)
                 b.shift(j, at)
@@ -337,7 +338,8 @@ priv fn shaper_decompose(shaper: Shaper, cp: u32) -> Option<(u32, u32)> {
 
 priv fn shaper_compose(plan: Plan, a: u32, b: u32) -> u32 {
     match plan.shaper {
-        .Indic | .Khmer => indic_compose(a, b)
+        .Indic => indic_compose(a, b)
+        .Khmer | .Universal => syllabic_compose(a, b)
         .Hebrew => hebrew_compose(a, b, plan.has_marks)
         _ => compose_pair(a, b)
     }

@@ -1,0 +1,755 @@
+/// Layered (Sugiyama-style) layout of one flat graph. Ranks run down the y axis; callers rotate the result for other directions.
+/// Port of Pele's `layout/layered.ts`, whose head comment lists what the layout of edges aims for, most important first.
+namespace mermaid
+
+@derive(Copy, Eq)
+enum Kind { Node, Dummy, Label, StartPort, EndPort }
+
+/// Stands for no node, edge, group or rank.
+const NONE: u64 = 0xffff_ffff_ffff_ffff
+
+@derive(Copy)
+struct LNode {
+    w: f64
+    h: f64
+    kind: Kind = Kind.Node
+    pin: f64 = 0.0
+    /// A port's cross-flow destination; NaN if unknown. Fully hinted port ranks keep this order.
+    hint: f64 = std.f64.NAN
+    /// Initial cross-flow position; NaN if unknown. Used only when every node in a rank has one.
+    key: f64 = std.f64.NAN
+    /// How much of the side that edges meet may be shared out between them; 0 keeps them all at its middle.
+    span: f64 = 0.0
+    x: f64 = 0.0
+    y: f64 = 0.0
+    rank: u64 = 0
+}
+
+struct LEdge {
+    tail: u64
+    head: u64
+    minlen: u64 = 1
+    label_w: f64 = 0.0
+    label_h: f64 = 0.0
+    tail_dx: f64 = 0.0
+    head_dx: f64 = 0.0
+    /// An end that is held where its offset puts it takes no part in sharing out a node's side.
+    tail_fixed: bool = false
+    head_fixed: bool = false
+    reversed: bool = false
+    /// The route as x, y pairs.
+    points: Vec<f64> = []
+    label_x: f64 = 0.0
+    label_y: f64 = 0.0
+}
+
+struct LayeredOptions {
+    node_sep: f64
+    edge_sep: f64
+    rank_sep: f64
+    port_sep: f64
+    /// Route edges at right angles, each on a track of its own across the gap between two ranks.
+    tracks: bool = false
+    /// Draw every edge straight from point to point: none is given a level to turn onto.
+    straight: bool = false
+    /// The caller sets the ends of the edges on one side of a node apart itself, so two edges between the same two nodes need no
+    /// bend to keep them from being drawn as one.
+    apart: bool = false
+    /// The room that the marker at the head of an edge takes. A rank of labels whose edges all head the same way sits half of
+    /// this nearer their tails.
+    head_room: f64 = 0.0
+    /// Keep each group contiguous within ranks: the group of each node, and the parent of each group.
+    grouped: bool = false
+    group_of: Vec<u64> = []
+    group_parent: Vec<u64> = []
+    /// Compute cross-flow positions in `x` without full routing.
+    order_only: bool = false
+}
+
+struct LayeredResult { width: f64 = 0.0, height: f64 = 0.0, crossings: u64 = 0, declared: u64 = 0 }
+
+/// An edge gets a bend point in every rank it skips. Past this many, the longest edges are drawn as one direct curve instead.
+const MAX_DUMMIES: u64 = 20000
+/// Where edges are not given levels, a gap between ranks grows to keep the edges that cross it at least this steep, up to
+/// this many times its usual height.
+const MIN_SLOPE: f64 = 0.125
+const MAX_GAP: f64 = 3.0
+/// Tracks: the room kept clear between a rank and the nearest track, the room between two tracks when the gap has to grow to
+/// hold them, and the most they spread to when it has room to spare.
+const TRACK_MARGIN: f64 = 18.0
+const TRACK_PITCH: f64 = 10.0
+const TRACK_SPREAD: f64 = 14.0
+/// A curve turns onto a level of its own once it runs more than this many times as far across as the gap is high, and another
+/// does too. Levels keep these distances from the ranks and from each other.
+const LEVEL_WIDE: f64 = 2.0
+const LEVEL_MARGIN: f64 = 28.0
+const LEVEL_PITCH: f64 = 12.0
+/// How far out of line two points may be and still count as in line.
+const IN_LINE: f64 = 0.5
+/// How far apart two edges may be at both ends and still count as twins.
+const TWIN: f64 = 1.0
+
+@derive(Copy, Eq)
+enum End { Held, Leaves, Arrives }
+
+/// The graph that gets ordered and positioned: every edge cut into rank-to-rank segments.
+struct Graph {
+    n: u64
+    real: u64
+    max_rank: u64
+    width: Vec<f64>
+    height: Vec<f64>
+    kind: Vec<Kind>
+    rank: Vec<u64>
+    /// Segment ends, and where each segment attaches on them.
+    from: Vec<u64>
+    to: Vec<u64>
+    from_dx: Vec<f64>
+    to_dx: Vec<f64>
+    /// What each segment's end is to the node it meets, for the ends that may move along the node's side. Only used if `spans`.
+    spans: bool
+    from_end: Vec<End>
+    to_end: Vec<End>
+    succ_start: Vec<u64> = []
+    succ: Vec<u64> = []
+    pred_start: Vec<u64> = []
+    pred: Vec<u64> = []
+    layer_start: Vec<u64> = []
+    order: Vec<u64> = []
+    pos: Vec<u64> = []
+    /// Ranks that hold nothing but the bends of edges.
+    empty: Vec<bool> = []
+    offsets: bool = false
+    /// Ranks whose order must remain fixed.
+    fixed: Vec<bool> = []
+    grouped: bool = false
+    group: Vec<u64> = []
+    group_parent: Vec<u64> = []
+}
+
+fn is_dummy(kind: Kind) -> bool { kind == Kind.Dummy || kind == Kind.Label }
+
+/// Orders two numbers.
+fn compare(a: f64, b: f64) -> std.Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+
+/// The segment that leads up out of a bend, and the one that leads down.
+fn Graph.up(g: Graph, v: u64) -> u64 { g.pred[g.pred_start[v]] }
+fn Graph.down(g: Graph, v: u64) -> u64 { g.succ[g.succ_start[v]] }
+
+/// The bends of the edge cut at `first`, which spans `span` ranks.
+@derive(Copy)
+struct Bends { first: u64 = NONE, end: u64 = NONE }
+
+/// Where each edge went when it was cut into segments.
+struct Cuts {
+    bends: Vec<Bends>
+    first: Vec<u64>
+    last: Vec<u64>
+    label: Vec<u64>
+    direct: Vec<bool>
+}
+
+/// Whether some edge needs a middle rank: for its label, or to keep it apart from another between the same two nodes.
+priv fn needs_middle(edges: [LEdge], real: u64) -> bool {
+    let seen: Set<u64> = Set.new()
+    for e in edges {
+        if e.label_w > 0.0 { return true }
+        let key = if e.tail < e.head { e.tail * real + e.head } else { e.head * real + e.tail }
+        if seen.contains(key) { return true }
+        seen.insert(key)
+    }
+    false
+}
+
+/// The edges drawn as one direct curve, so that there are no more than `MAX_DUMMIES` bends.
+priv fn direct_edges(span: [u64]) -> Vec<bool> {
+    let direct: Vec<bool> = std.Vec.filled(span.len(), false)
+    let dummies: u64 = 0
+    let longest: Vec<u64> = []
+    for i in 0..span.len() {
+        if span[i] > 1 {
+            dummies += span[i] - 1
+            longest.push(i)
+        }
+    }
+    if dummies <= MAX_DUMMIES { return direct }
+    longest.sort_by { a, b => if span[a] != span[b] { span[b].cmp(span[a]) } else { a.cmp(b) } }
+    for i in longest {
+        if dummies <= MAX_DUMMIES { break }
+        direct[i] = true
+        dummies -= span[i] - 1
+    }
+    direct
+}
+
+/// The rank that an edge between ranks `ra` and `rb` has its label in: halfway along, in a rank of nodes where the edge passes one.
+priv fn label_rank(ra: u64, rb: u64, step: u64, reversed: bool) -> u64 {
+    let r = ra + (rb - ra) / 2
+    let move_on = step == 2 && (if rb - ra >= 4 { r % 2 == 1 } else { r % 2 == 0 })
+    if !move_on { return r }
+    if reversed { r + 1 } else { r - 1 }
+}
+
+struct Laid { graph: Graph, cuts: Cuts, key: Vec<f64>, heads: Vec<u8> }
+
+/// Cuts every edge into segments that each cross one gap between ranks.
+priv fn cut_edges(nodes: [LNode], edges: [LEdge], step: u64) -> Laid {
+    let real = nodes.len()
+    let m = edges.len()
+    let span: Vec<u64> = []
+    for e in edges {
+        let a = nodes[e.tail].rank
+        let b = nodes[e.head].rank
+        span.push(if a < b { b - a } else { a - b })
+    }
+    let g = Graph { n: real, real, max_rank: 0, width: [], height: [], kind: [], rank: [], from: [], to: [], from_dx: [], to_dx: [], spans: false, from_end: [], to_end: [] }
+    let key: Vec<f64> = []
+    for node in nodes {
+        g.width.push(node.w)
+        g.height.push(node.h)
+        g.kind.push(node.kind)
+        g.rank.push(node.rank)
+        key.push(node.key)
+        if node.rank > g.max_rank { g.max_rank = node.rank }
+        if node.span > 0.0 && node.kind == Kind.Node { g.spans = true }
+    }
+    let cuts = Cuts { bends: std.Vec.filled(m, Bends {}), first: std.Vec.filled(m, NONE), last: std.Vec.filled(m, NONE), label: std.Vec.filled(m, NONE), direct: direct_edges(span) }
+    // Which way the edges with a label in each rank head: 1 down, 2 up, 3 both.
+    let heads: Vec<u8> = std.Vec.filled(g.max_rank + 1, 0)
+    for i in 0..m {
+        if cuts.direct[i] { continue }
+        let e = edges[i]
+        let a = if e.reversed { e.head } else { e.tail }
+        let b = if e.reversed { e.tail } else { e.head }
+        let a_dx = if e.reversed { e.head_dx } else { e.tail_dx }
+        let b_dx = if e.reversed { e.tail_dx } else { e.head_dx }
+        if a_dx != 0.0 || b_dx != 0.0 { g.offsets = true }
+        let ra = nodes[a].rank
+        let rb = nodes[b].rank
+        let at_label = if e.label_w > 0.0 { label_rank(ra, rb, step, e.reversed) } else { NONE }
+        let prev = a
+        cuts.first[i] = g.from.len()
+        if rb - ra > 1 { cuts.bends[i] = Bends { first: g.width.len(), end: g.width.len() + rb - ra - 1 } }
+        let held_a = if e.reversed { e.head_fixed } else { e.tail_fixed }
+        let held_b = if e.reversed { e.tail_fixed } else { e.head_fixed }
+        for r in ra + 1..rb + 1 {
+            g.from.push(prev)
+            g.from_dx.push(if prev == a { a_dx } else { 0.0 })
+            g.from_end.push(if r > ra + 1 || held_a { End.Held } else if e.reversed { End.Arrives } else { End.Leaves })
+            if r == rb { break }
+            let d = g.width.len()
+            g.rank.push(r)
+            key.push(key[a] + (key[b] - key[a]) * (r - ra).to_f64() / (rb - ra).to_f64())
+            if r == at_label {
+                g.width.push(e.label_w)
+                g.height.push(e.label_h)
+                g.kind.push(Kind.Label)
+                cuts.label[i] = d
+                heads[r] |= if e.reversed { 2 } else { 1 }
+            } else {
+                g.width.push(0.0)
+                g.height.push(0.0)
+                g.kind.push(Kind.Dummy)
+            }
+            g.to.push(d)
+            g.to_dx.push(0.0)
+            g.to_end.push(End.Held)
+            prev = d
+        }
+        g.to.push(b)
+        g.to_dx.push(b_dx)
+        g.to_end.push(if held_b { End.Held } else if e.reversed { End.Leaves } else { End.Arrives })
+        cuts.last[i] = g.from.len() - 1
+    }
+    g.n = g.width.len()
+    Laid { graph: g, cuts, key, heads }
+}
+
+/// Bends belong to the innermost group containing both ends of their edge.
+priv fn group_bends(mut g: Graph, edges: [LEdge], cuts: Cuts, opt: LayeredOptions) {
+    g.grouped = true
+    g.group = opt.group_of.clone()
+    while g.group.len() < g.n { g.group.push(NONE) }
+    g.group_parent = opt.group_parent.clone()
+    for i in 0..edges.len() {
+        if cuts.bends[i].first == NONE { continue }
+        let group = common_group(opt.group_parent, opt.group_of[edges[i].tail], opt.group_of[edges[i].head])
+        for d in cuts.bends[i].first..cuts.bends[i].end { g.group[d] = group }
+    }
+}
+
+/// How many groups deep a group is, itself included.
+fn group_depth(parent: [u64], group: u64) -> u64 {
+    let depth: u64 = 0
+    let at = group
+    while at != NONE {
+        depth += 1
+        at = parent[at]
+    }
+    depth
+}
+
+/// The innermost group that holds both groups.
+fn common_group(parent: [u64], a: u64, b: u64) -> u64 {
+    let x = a
+    let y = b
+    let dx = group_depth(parent, x)
+    let dy = group_depth(parent, y)
+    while dx > dy {
+        x = parent[x]
+        dx -= 1
+    }
+    while dy > dx {
+        y = parent[y]
+        dy -= 1
+    }
+    while x != y {
+        x = parent[x]
+        y = parent[y]
+    }
+    x
+}
+
+/// Lists the segments at each node, and the nodes of each rank.
+priv fn index_graph(mut g: Graph) {
+    let n = g.n
+    let segments = g.from.len()
+    g.succ_start = std.Vec.filled(n + 1, 0)
+    g.pred_start = std.Vec.filled(n + 1, 0)
+    for e in 0..segments {
+        g.succ_start[g.from[e] + 1] += 1
+        g.pred_start[g.to[e] + 1] += 1
+    }
+    running_total(mut g.succ_start)
+    running_total(mut g.pred_start)
+    g.succ = std.Vec.filled(segments, 0)
+    g.pred = std.Vec.filled(segments, 0)
+    let succ_fill = g.succ_start.clone()
+    let pred_fill = g.pred_start.clone()
+    for e in 0..segments {
+        let a = g.from[e]
+        let b = g.to[e]
+        g.succ[succ_fill[a]] = e
+        succ_fill[a] += 1
+        g.pred[pred_fill[b]] = e
+        pred_fill[b] += 1
+    }
+    g.layer_start = std.Vec.filled(g.max_rank + 2, 0)
+    for i in 0..n { g.layer_start[g.rank[i] + 1] += 1 }
+    running_total(mut g.layer_start)
+    g.order = std.Vec.filled(n, 0)
+    g.pos = std.Vec.filled(n, 0)
+}
+
+/// Depth-first from the top so that subtrees start out contiguous.
+priv fn first_order(mut g: Graph) {
+    let by_rank: Vec<u64> = std.Vec.filled(g.n, 0)
+    let fill = g.layer_start.clone()
+    for i in 0..g.n {
+        by_rank[fill[g.rank[i]]] = i
+        fill[g.rank[i]] += 1
+    }
+    for r in 0..fill.len() { fill[r] = g.layer_start[r] }
+    let visited: Vec<bool> = std.Vec.filled(g.n, false)
+    let stack: Vec<u64> = []
+    for k in 0..g.n {
+        if visited[by_rank[k]] { continue }
+        stack.push(by_rank[k])
+        while stack.len() > 0 {
+            let v = stack[stack.len() - 1]
+            stack.truncate(stack.len() - 1)
+            if visited[v] { continue }
+            visited[v] = true
+            g.order[fill[g.rank[v]]] = v
+            fill[g.rank[v]] += 1
+            let j = g.succ_start[v + 1]
+            while j > g.succ_start[v] {
+                j -= 1
+                let w = g.to[g.succ[j]]
+                if !visited[w] { stack.push(w) }
+            }
+        }
+    }
+}
+
+/// The nodes of a rank, in order.
+fn Graph.layer(g: Graph, r: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in g.layer_start[r]..g.layer_start[r + 1] { out.push(g.order[i]) }
+    out
+}
+
+fn Graph.set_layer(mut g: Graph, r: u64, layer: [u64]) { for i in 0..layer.len() { g.order[g.layer_start[r] + i] = layer[i] } }
+
+/// Notes each node's place in its rank.
+fn Graph.settle_positions(mut g: Graph) {
+    for r in 0..g.max_rank + 1 {
+        let s = g.layer_start[r]
+        for i in s..g.layer_start[r + 1] { g.pos[g.order[i]] = i - s }
+    }
+}
+
+/// Sorts a rank by a key, if every node in it has one.
+priv fn sort_rank(mut g: Graph, r: u64, key: [f64]) -> bool {
+    let layer = g.layer(r)
+    if layer.len() < 2 { return false }
+    for v in layer { if key[v].is_nan() { return false } }
+    layer.sort_by { a, b => compare(key[a], key[b]) }
+    g.set_layer(r, layer)
+    true
+}
+
+/// Keeps the nodes in the order they were given where that says anything: by key, by pin, and ports by hint.
+priv fn starting_order(mut g: Graph, nodes: [LNode], key: [f64]) {
+    first_order(mut g)
+    for r in 0..g.max_rank + 1 { let _ = sort_rank(mut g, r, key) }
+    let pins: Vec<f64> = std.Vec.filled(g.n, 0.0)
+    let hints: Vec<f64> = std.Vec.filled(g.n, std.f64.NAN)
+    let pinned = false
+    for i in 0..g.real {
+        pins[i] = nodes[i].pin
+        if pins[i] != 0.0 { pinned = true }
+        if nodes[i].kind == Kind.StartPort || nodes[i].kind == Kind.EndPort { hints[i] = nodes[i].hint }
+    }
+    if pinned { for r in 0..g.max_rank + 1 { let _ = sort_rank(mut g, r, pins) } }
+    // Preserve port order to avoid crossings outside the group.
+    g.fixed = std.Vec.filled(g.max_rank + 1, false)
+    if sort_rank(mut g, 0, hints) { g.fixed[0] = true }
+    if sort_rank(mut g, g.max_rank, hints) { g.fixed[g.max_rank] = true }
+    g.settle_positions()
+}
+
+/// Marks the ranks that hold nothing but the bends of edges.
+priv fn empty_ranks(g: Graph) -> Vec<bool> {
+    let empty: Vec<bool> = std.Vec.filled(g.max_rank + 1, false)
+    for r in 1..g.max_rank {
+        let only = g.layer_start[r + 1] > g.layer_start[r]
+        for i in g.layer_start[r]..g.layer_start[r + 1] { if g.kind[g.order[i]] != Kind.Dummy { only = false } }
+        empty[r] = only
+    }
+    empty
+}
+
+/// The pieces of edges that each cross one gap: where they leave the rank above and reach the one below, the rank above, the
+/// bend they end at, and the track they run across on (or -1 when they have none). Where only some pieces are given a level to
+/// turn onto, `wide` marks those that run far across, `levels` is how many tracks the group a piece belongs to takes, or 0 for a
+/// piece that needs none, and each piece's track counts from its group's first. A piece that is not `wide` curves from the level
+/// above its own.
+@derive(Default)
+struct Pieces {
+    from: Vec<f64> = []
+    to: Vec<f64> = []
+    rank: Vec<u64> = []
+    lower: Vec<u64> = []
+    track: Vec<i64> = []
+    levels: Vec<i64> = []
+    wide: Vec<bool> = []
+    /// Where every edge's run of pieces begins.
+    start: Vec<u64> = []
+}
+
+fn Pieces.add(mut p: Pieces, from: f64, to: f64, rank: u64, lower: u64) {
+    p.from.push(from)
+    p.to.push(to)
+    p.rank.push(rank)
+    p.lower.push(lower)
+}
+
+/// Cuts each edge where it passes a rank that holds something.
+priv fn cut_pieces(g: Graph, cuts: Cuts, xs: [f64], on_line: [bool], tracks: bool) -> Pieces {
+    let p = Pieces {}
+    for i in 0..cuts.first.len() {
+        p.start.push(p.from.len())
+        if cuts.direct[i] { continue }
+        let bends = cuts.bends[i]
+        // An edge that keeps a bend to stay clear of its twin is drawn through the bend, as it is. So is one that has a bend left
+        // out in a rank of labels: its curve crosses that rank.
+        let twin = false
+        for d in bends.first..bends.end { if !tracks && g.empty[g.rank[d]] != on_line[d] { twin = true } }
+        if twin { continue }
+        let first = cuts.first[i]
+        let last = cuts.last[i]
+        let x = xs[g.from[first]] + g.from_dx[first]
+        let rank = g.rank[g.from[first]]
+        for d in bends.first..bends.end {
+            if g.empty[g.rank[d]] { continue }
+            p.add(x, xs[d], rank, d)
+            x = xs[d]
+            rank = g.rank[d]
+        }
+        p.add(x, xs[g.to[last]] + g.to_dx[last], rank, NONE)
+    }
+    p.start.push(p.from.len())
+    p
+}
+
+/// Whether a rank holds only ports of `kind` and bends that pass them.
+priv fn port_only(g: Graph, r: u64, kind: Kind) -> bool {
+    let found = false
+    for i in g.layer_start[r]..g.layer_start[r + 1] {
+        let k = g.kind[g.order[i]]
+        if k == kind {
+            found = true
+        } else if k != Kind.Dummy {
+            return false
+        }
+    }
+    found
+}
+
+/// Lays out one flat graph: places the nodes and routes the edges.
+fn layered(mut nodes: Vec<LNode>, mut edges: Vec<LEdge>, opt: LayeredOptions) -> LayeredResult {
+    let real = nodes.len()
+    if real == 0 { return LayeredResult {} }
+    let m = edges.len()
+    if real == 1 && m == 0 && nodes[0].kind == Kind.Node {
+        nodes[0].rank = 0
+        nodes[0].x = nodes[0].w / 2.0
+        nodes[0].y = nodes[0].h / 2.0
+        return LayeredResult { width: nodes[0].w, height: nodes[0].h }
+    }
+    // Every edge gets a middle rank of its own when labels or parallel edges need the room.
+    let step: u64 = if needs_middle(edges, real) { 2 } else { 1 }
+    orient(nodes, mut edges)
+    rank_nodes(mut nodes, edges, step)
+    let laid = cut_edges(nodes, edges, step)
+    let g = laid.graph.clone()
+    let cuts = laid.cuts.clone()
+    if opt.grouped { group_bends(mut g, edges, cuts, opt) }
+    index_graph(mut g)
+    starting_order(mut g, nodes, laid.key)
+
+    let crossed: (u64, u64) = (0, 0)
+    if g.from.len() > 0 && g.max_rank > 0 {
+        crossed = reduce_crossings(mut g, nodes)
+        g.settle_positions()
+    }
+    if opt.order_only {
+        // Points are (rank, cross-flow position) pairs.
+        let at = position(mut g, opt)
+        for i in 0..real { nodes[i].x = at[i] }
+        for i in 0..m {
+            let a = if edges[i].reversed { edges[i].head } else { edges[i].tail }
+            let b = if edges[i].reversed { edges[i].tail } else { edges[i].head }
+            let points: Vec<f64> = [g.rank[a].to_f64(), at[a]]
+            for d in cuts.bends[i].first..cuts.bends[i].end { push_all(mut points, [g.rank[d].to_f64(), at[d]]) }
+            push_all(mut points, [g.rank[b].to_f64(), at[b]])
+            edges[i].points = points
+        }
+        return LayeredResult { crossings: crossed.0, declared: crossed.1 }
+    }
+    if g.spans { spread(mut g, nodes) }
+    let xs = position(mut g, opt)
+    g.empty = empty_ranks(g)
+    if g.spans {
+        let free = free_ends(g)
+        align_labels(g, nodes, mut xs, free, opt)
+        settle(mut g, nodes, xs, free)
+        snap(g, mut xs, opt)
+        for i in 0..m {
+            if cuts.direct[i] { continue }
+            let a_dx = g.from_dx[cuts.first[i]]
+            let b_dx = g.to_dx[cuts.last[i]]
+            edges[i].tail_dx = if edges[i].reversed { b_dx } else { a_dx }
+            edges[i].head_dx = if edges[i].reversed { a_dx } else { b_dx }
+        }
+    }
+    align_ports(g, mut xs)
+
+    // A rank that holds nothing but the bends of edges is only there because some other edge has a label or a twin. Its bends move
+    // onto the straight line between the ends of their edges, and one that gets there is left out of the route, so that the edge is
+    // drawn as a single curve.
+    let on_line: Vec<bool> = std.Vec.filled(g.n, false)
+    if !opt.tracks {
+        straighten(g, mut xs, cuts.bends, if opt.apart { 0.0 } else { opt.edge_sep }, mut on_line)
+        past_labels(g, mut xs, cuts.bends, opt.edge_sep, mut on_line)
+    }
+    // With `tracks`, every piece that does not run straight gets a track to run across on at right angles. Otherwise, where edges
+    // spread along their nodes, a piece gets one only if it needs a level to turn onto.
+    let cut = opt.tracks || g.spans && !opt.straight
+    let pieces = if cut { cut_pieces(g, cuts, xs, on_line, opt.tracks) } else { Pieces {} }
+    let bands = stack_ranks(g, nodes, xs, laid.heads, mut pieces, cut, step, opt)
+
+    let min_x = std.f64.INFINITY
+    let max_x = std.f64.NEG_INFINITY
+    for i in 0..g.n {
+        let half = g.width[i] / 2.0
+        if xs[i] - half < min_x { min_x = xs[i] - half }
+        if xs[i] + half > max_x { max_x = xs[i] + half }
+    }
+    place_nodes(g, mut nodes, xs, bands, min_x)
+    for i in 0..m {
+        let e = edges[i].clone()
+        let first = nodes[if e.reversed { e.head } else { e.tail }]
+        let last = nodes[if e.reversed { e.tail } else { e.head }]
+        let points: Vec<f64> = [first.x + (if e.reversed { e.head_dx } else { e.tail_dx }), first.y + first.h / 2.0]
+        if cut && pieces.start[i + 1] > pieces.start[i] {
+            for k in pieces.start[i]..pieces.start[i + 1] {
+                if pieces.track[k] >= 0 && (opt.tracks || pieces.wide[k]) {
+                    let across = bands.track_y(pieces, k, pieces.track[k])
+                    push_all(mut points, [pieces.from[k] - min_x, across, pieces.to[k] - min_x, across])
+                } else if pieces.track[k] > 0 {
+                    // A short piece among levels runs straight until it is past the level before its own, and turns in one S from
+                    // there, so that it crosses none of them.
+                    push_all(mut points, [pieces.from[k] - min_x, bands.track_y(pieces, k, pieces.track[k] - 1)])
+                }
+                if pieces.lower[k] != NONE { bands.pass(g, pieces.lower[k], xs[pieces.lower[k]] - min_x, mut points) }
+            }
+        } else {
+            for d in cuts.bends[i].first..cuts.bends[i].end { if !on_line[d] { bands.pass(g, d, xs[d] - min_x, mut points) } }
+        }
+        push_all(mut points, [last.x + (if e.reversed { e.tail_dx } else { e.head_dx }), last.y - last.h / 2.0])
+        if e.reversed { reverse_route(mut points, 2) }
+        let label = cuts.label[i]
+        if label != NONE {
+            edges[i].label_x = xs[label] - min_x
+            edges[i].label_y = (bands.top[g.rank[label]] + bands.bottom[g.rank[label]]) / 2.0
+        } else if e.label_w > 0.0 {
+            edges[i].label_x = (points[0] + points[points.len() - 2]) / 2.0
+            edges[i].label_y = (points[1] + points[points.len() - 1]) / 2.0
+        }
+        edges[i].points = points
+    }
+    LayeredResult { width: max_x - min_x, height: bands.height }
+}
+
+fn push_all(mut list: Vec<f64>, more: [f64]) { for x in more { list.push(x) } }
+
+/// Turns a route of points with `size` values each around.
+fn reverse_route(mut points: Vec<f64>, size: u64) {
+    let out: Vec<f64> = []
+    let i = points.len()
+    while i > 0 {
+        i -= size
+        for k in 0..size { out.push(points[i + k]) }
+    }
+    points = out
+}
+
+/// Where each rank begins and ends along the flow, and how the pieces that cross the gaps between are stacked.
+struct Bands {
+    top: Vec<f64>
+    bottom: Vec<f64>
+    height: f64
+    /// The rank that the pieces leaving each rank arrive at, past any that hold only bends.
+    below: Vec<u64>
+    track_count: Vec<i64>
+    /// Ranks between two ranks of nodes, which hold labels and bends only.
+    between: Vec<bool>
+    tracks: bool
+}
+
+/// Where a piece runs across its gap, on a track of its group: its tracks sit in the middle of the gap, the first at the top.
+fn Bands.track_y(b: Bands, p: Pieces, k: u64, track: i64) -> f64 {
+    let r = p.rank[k]
+    let top = b.bottom[r]
+    let bottom = b.top[b.below[r]]
+    let count = if b.tracks { b.track_count[r] } else { p.levels[k] }
+    let margin = if b.tracks { TRACK_MARGIN } else { LEVEL_MARGIN }
+    let most = if b.tracks { TRACK_SPREAD } else { LEVEL_PITCH }
+    let pitch = if count > 1 { geo.js.min(most, (bottom - top - 2.0 * margin) / (count - 1).to_f64()) } else { 0.0 }
+    (top + bottom) / 2.0 + (track.to_f64() - (count - 1).to_f64() / 2.0) * pitch
+}
+
+/// Runs an edge straight through its rank at a bend or label. A bare bend beside labels keeps to the middle half, which leaves the
+/// curves either side of it more room and still keeps them clear of the labels' corners.
+fn Bands.pass(b: Bands, g: Graph, d: u64, x: f64, mut points: Vec<f64>) {
+    let r = g.rank[d]
+    let inset = if g.kind[d] == Kind.Dummy && b.between[r] && !b.tracks { (b.bottom[r] - b.top[r]) / 4.0 } else { 0.0 }
+    push_all(mut points, [x, b.top[r] + inset])
+    if b.bottom[r] > b.top[r] { push_all(mut points, [x, b.bottom[r] - inset]) }
+}
+
+/// Stacks the ranks, with room between them for the edges that cross.
+priv fn stack_ranks(g: Graph, nodes: [LNode], xs: [f64], heads: [u8], mut pieces: Pieces, cut: bool, step: u64, opt: LayeredOptions) -> Bands {
+    let last = g.max_rank
+    let steps = step.to_f64()
+    // Ranks that hold only border ports or their pass-through dummies need little room of their own.
+    let start_ranks = if port_only(g, 0, Kind.StartPort) { step } else { 0 }
+    let end_ranks = if port_only(g, last, Kind.EndPort) { step } else { 0 }
+    // The longest way across that any edge travels in the gap below each rank.
+    let run: Vec<f64> = std.Vec.filled(last + 1, 0.0)
+    for e in 0..g.from.len() {
+        let across = (xs[g.from[e]] + g.from_dx[e] - xs[g.to[e]] - g.to_dx[e]).abs()
+        let r = g.rank[g.from[e]]
+        if across > run[r] { run[r] = across }
+    }
+    // The room under each rank. Edges that are not cut into pieces need more where they run far across.
+    let gap: Vec<f64> = std.Vec.filled(last + 1, 0.0)
+    for r in 0..last {
+        let usual = (if r < start_ranks || r + end_ranks >= last { opt.port_sep } else { opt.rank_sep }) / steps
+        gap[r] = if cut { usual } else { geo.js.max(usual, geo.js.min(MAX_GAP * opt.rank_sep / steps, run[r] * MIN_SLOPE)) }
+    }
+    let between: Vec<bool> = std.Vec.filled(last + 1, true)
+    for node in nodes { between[node.rank] = false }
+    for r in 1..last {
+        if opt.tracks || !between[r] || heads[r] != 1 && heads[r] != 2 { continue }
+        let down = heads[r] == 1
+        let shift = geo.js.min(opt.head_room / 2.0, gap[if down { r - 1 } else { r }] / 2.0)
+        gap[r - 1] += if down { -shift } else { shift }
+        gap[r] += if down { shift } else { -shift }
+    }
+    let below: Vec<u64> = std.Vec.filled(last + 1, 0)
+    let track_count: Vec<i64> = std.Vec.filled(last + 1, 0)
+    if cut {
+        // The room between the ranks a piece runs between grows to hold the gap's tracks or levels.
+        let margin = if opt.tracks { TRACK_MARGIN } else { LEVEL_MARGIN }
+        let pitch = if opt.tracks { TRACK_PITCH } else { LEVEL_PITCH }
+        let room: Vec<f64> = std.Vec.filled(last + 1, 0.0)
+        for r in 0..last {
+            if g.empty[r] { continue }
+            let next = r + 1
+            room[r] = gap[r]
+            while next < last && g.empty[next] {
+                room[r] += gap[next]
+                next += 1
+            }
+            below[r] = next
+        }
+        for k in 0..pieces.from.len() { pieces.wide.push((pieces.from[k] - pieces.to[k]).abs() > LEVEL_WIDE * room[pieces.rank[k]]) }
+        let tall: Vec<f64> = std.Vec.filled(last + 1, 0.0)
+        assign_tracks(mut pieces, mut track_count, !opt.tracks, room, mut tall)
+        for r in 0..last {
+            if track_count[r] > 0 {
+                gap[r] += geo.js.max(0.0, 2.0 * margin + (track_count[r] - 1).to_f64() * pitch - room[r])
+            } else if tall[r] > 0.0 {
+                gap[r] += geo.js.max(0.0, geo.js.min(MAX_GAP * opt.rank_sep, tall[r]) - room[r])
+            }
+        }
+    }
+    let bands = Bands { top: [], bottom: [], height: 0.0, below, track_count, between, tracks: opt.tracks }
+    let y: f64 = 0.0
+    for r in 0..last + 1 {
+        let h: f64 = 0.0
+        for i in g.layer_start[r]..g.layer_start[r + 1] { if g.height[g.order[i]] > h { h = g.height[g.order[i]] } }
+        bands.top.push(y)
+        bands.bottom.push(y + h)
+        y += h + gap[r]
+    }
+    bands.height = y
+    bands
+}
+
+/// Where edges spread along their nodes, a rank whose nodes only send edges on stands on one line, and a rank whose nodes only
+/// receive them hangs from one, so that the edges of nodes of different heights set out from, or arrive at, the same level. In any
+/// other rank the nodes are centered.
+priv fn place_nodes(g: Graph, mut nodes: Vec<LNode>, xs: [f64], bands: Bands, min_x: f64) {
+    let arrives: Vec<bool> = std.Vec.filled(g.max_rank + 1, false)
+    let leaves: Vec<bool> = std.Vec.filled(g.max_rank + 1, false)
+    for i in 0..g.real {
+        if g.kind[i] != Kind.Node || !g.spans { continue }
+        if g.pred_start[i + 1] > g.pred_start[i] { arrives[g.rank[i]] = true }
+        if g.succ_start[i + 1] > g.succ_start[i] { leaves[g.rank[i]] = true }
+    }
+    for i in 0..g.real {
+        let r = nodes[i].rank
+        nodes[i].x = xs[i] - min_x
+        nodes[i].y = if g.kind[i] == Kind.Node && leaves[r] && !arrives[r] {
+            bands.bottom[r] - nodes[i].h / 2.0
+        } else if g.kind[i] == Kind.Node && arrives[r] && !leaves[r] {
+            bands.top[r] + nodes[i].h / 2.0
+        } else {
+            (bands.top[r] + bands.bottom[r]) / 2.0
+        }
+    }
+}

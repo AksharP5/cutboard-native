@@ -1,0 +1,188 @@
+/// Labels in boxes of a set width. Port of Pele's `diagrams/common/fit.ts`, `fit-text.ts` and `literal-label.ts`.
+namespace mermaid
+
+/// Text the way Mermaid's journey and timeline draw it: only `<br>` is markup, so other tags and icon names show as written.
+priv fn plain_label(raw: str, face: Face, size: f64, max: f64, base: u8 = 0) -> Label needs { Widths } {
+    let text = if raw.contains("<") { rx("<(?!br\\s*/?>)", "i").replace_all(raw, "&lt;") } else { raw[..].clone() }
+    if text.contains(":fa-") { text = text.replace(":fa-", "&colon;fa-") }
+    layout_label(text, false, face, size, max, base)
+}
+
+/// `plain_label` that also cuts any word too long to fit.
+priv fn fit_label(raw: str, face: Face, size: f64, max: f64, base: u8 = 0) -> Label needs { Widths } {
+    let label = plain_label(raw, face, size, max, base)
+    if raw.is_empty() || label.width <= max { return label }
+    let out = ""
+    let width: f64 = 0.0
+    for m in rx("<br\\s*/?>|ﬂ°°?\\w+¶ß|&#?\\w+;|[\\s\\S]", "i").find_all(raw) {
+        let unit = m.text(raw, 0)
+        let len = units(unit)
+        if is_blank_text(unit) || len > 2 && unit.starts_with("<") {
+            width = 0.0
+        } else {
+            let w = text_width(if len > 2 { "x" } else { unit[..] }, size, base, face)
+            if width > 0.0 && width + w > max {
+                out.push("\n")
+                width = 0.0
+            }
+            width += w
+        }
+        out.push(unit)
+    }
+    plain_label(out, face, size, max, base)
+}
+
+struct Fitted { text: str, size: f64, width: f64 }
+
+/// Where each character of the text starts, and the end.
+priv fn char_offsets(text: str) -> Vec<u64> {
+    let out: Vec<u64> = [0]
+    let i: u64 = 0
+    while i < text.len() {
+        i += char_len(text, i)
+        out.push(i)
+    }
+    out
+}
+
+/// Fits one line into a width: first by a smaller size, down to `min`, then by cutting it short with an ellipsis. None when
+/// not even one character fits.
+priv fn fit_text(text: str, max: f64, size: f64, min: f64, face: Face, style: u8 = 0) -> Option<Fitted> needs { Widths } {
+    if text.is_empty() || max <= 0.0 { return .None }
+    let width = text_width(text, size, style, face)
+    if width <= max { return .Some(Fitted { text: text[..].clone(), size, width }) }
+    let fitted = geo.js.max(min, std.f64.floor(size * max / width))
+    while fitted >= min {
+        width = text_width(text, fitted, style, face)
+        if width <= max { return .Some(Fitted { text: text[..].clone(), size: fitted, width }) }
+        fitted -= 1.0
+    }
+    let ends = char_offsets(text)
+    let low: u64 = 0
+    let high = ends.len() - 2
+    while low < high {
+        let mid = (low + high + 1) / 2
+        if text_width("${trim_end(text[..ends[mid]])}…", min, style, face) <= max { low = mid } else { high = mid - 1 }
+    }
+    if low == 0 { return .None }
+    let cut = "${trim_end(text[..ends[low]])}…"
+    width = text_width(cut, min, style, face)
+    if width <= max { .Some(Fitted { text: cut, size: min, width }) } else { .None }
+}
+
+/// Text that keeps every character but the spaces a line breaks at, such as file names. Long words break between characters.
+priv fn literal_label(text: str, face: Face, size: f64, room: f64, style: u8 = 0) -> Label needs { Widths } {
+    let lines: Vec<str> = []
+    if !text.is_empty() {
+        for raw in split(text, "\n") {
+            let ends = char_offsets(raw)
+            let count = ends.len() - 1
+            if count == 0 { lines.push("") }
+            let from: u64 = 0
+            while from < count {
+                let hi: u64 = 1
+                while hi < count - from && text_width(raw[ends[from]..ends[from + hi]], size, style, face) <= room { hi = std.num.min<u64>(count - from, hi * 2) }
+                let lo: u64 = 1
+                while lo < hi {
+                    let mid = (lo + hi + 1) / 2
+                    if text_width(raw[ends[from]..ends[from + mid]], size, style, face) <= room { lo = mid } else { hi = mid - 1 }
+                }
+                let take = lo
+                let wraps = from + take < count
+                if wraps && !is_space(raw, ends[from + take]) {
+                    let i = take - 1
+                    while i > 0 {
+                        if is_space(raw, ends[from + i]) {
+                            take = i + 1
+                            break
+                        }
+                        i -= 1
+                    }
+                }
+                let line = raw[ends[from]..ends[from + take]].clone()
+                let short = trim_end(line)
+                lines.push(if wraps && !short.is_empty() { short } else { line })
+                from += take
+                while wraps && from < count && is_space(raw, ends[from]) { from += 1 }
+            }
+        }
+    }
+    let widths: Vec<f64> = []
+    let spans: Vec<Vec<Span>> = []
+    let width = 0.0
+    for line in lines {
+        let w = text_width(line, size, style, face)
+        width = geo.js.max(width, w)
+        widths.push(w)
+        spans.push([Span { text: line.clone(), style, width: w }])
+    }
+    let line_height = geo.js.round(size * 1.5)
+    let height = lines.len().to_f64() * line_height
+    Label { lines: spans, widths, width, height, size, line_height }
+}
+
+/// The label with lines wider than `room` cut between characters.
+priv fn break_label(label: Label, face: Face, room: f64) -> Label needs { Widths } {
+    if label.width <= room { return label.clone() }
+    let lines: Vec<Vec<Span>> = []
+    let widths: Vec<f64> = []
+    for i in 0..label.lines.len() {
+        if label.widths[i] <= room {
+            lines.push(label.lines[i].clone())
+            widths.push(label.widths[i])
+            continue
+        }
+        let current: Vec<Span> = []
+        let width = 0.0
+        for span in label.lines[i] {
+            let ends = char_offsets(span.text)
+            for k in 1..ends.len() {
+                let c = span.text[ends[k - 1]..ends[k]].clone()
+                let n = current.len()
+                let joined = n > 0 && current[n - 1].style == span.style
+                let added = text_width(if joined { "${current[n - 1].text}$c" } else { c.clone() }, label.size, span.style, face)
+                if joined { added -= current[n - 1].width }
+                if n > 0 && width + added > room {
+                    lines.push(std.mem.take(mut current))
+                    widths.push(width)
+                    width = 0.0
+                    joined = false
+                    added = text_width(c, label.size, span.style, face)
+                }
+                if joined {
+                    current[n - 1].text.push(c)
+                    current[n - 1].width += added
+                } else {
+                    current.push(Span { text: c, style: span.style, width: added })
+                }
+                width += added
+            }
+        }
+        if !current.is_empty() || label.lines[i].is_empty() {
+            lines.push(move current)
+            widths.push(width)
+        }
+    }
+    let width = 0.0
+    for w in widths { width = geo.js.max(width, w) }
+    let height = lines.len().to_f64() * label.line_height
+    Label { lines, widths, width, height, size: label.size, line_height: label.line_height }
+}
+
+/// Writes a label with every line starting at `x`, keeping its spaces.
+priv fn left_label_svg(label: Label, x: f64, top: f64, attrs: str) -> str {
+    let shared = shared_style(label)
+    let open = "<text${text_style(attrs, shared)}"
+    let out = ""
+    for i in 0..label.lines.len() {
+        let text = ""
+        for span in label.lines[i] {
+            let own = span_style(span.style & (255 - shared))
+            if own.is_empty() { push_esc(mut text, span.text) } else { text.push("<tspan$own>${esc(span.text)}</tspan>") }
+        }
+        if text.is_empty() { continue }
+        let y = top + (i.to_f64() + 0.5) * label.line_height + label.size * 0.35
+        out.push("$open x=\"${num(x)}\" y=\"${num(y)}\" text-anchor=\"start\" xml:space=\"preserve\">$text</text>")
+    }
+    out
+}

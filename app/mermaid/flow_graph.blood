@@ -1,0 +1,201 @@
+/// Resolves a parsed flowchart into the nodes and edges that are drawn: group membership, collapsed subgraphs, class styles and edge
+/// defaults. Port of Pele's `diagrams/flowchart/graph.ts`.
+namespace mermaid
+
+struct GraphNode {
+    id: str
+    label: str = ""
+    label_type: LabelType = LabelType.Text
+    shape: str = "rect"
+    is_group: bool = false
+    /// Empty when no group holds the node.
+    parent: str = ""
+    /// Declarations of its classes, then its own.
+    styles: Vec<str> = []
+    classes: str = ""
+    dir: str = ""
+    link: str = ""
+    link_target: str = ""
+    tooltip: str = ""
+    icon: str = ""
+    pos: str = ""
+    img: str = ""
+    asset_width: f64 = 0.0
+    asset_height: f64 = 0.0
+    constraint: str = ""
+}
+
+struct GraphEdge {
+    id: str
+    start: str
+    end: str
+    label: str
+    label_type: LabelType
+    stroke: str
+    minlen: u64
+    start_marker: str
+    end_marker: str
+    styles: Vec<str>
+    curve: str
+}
+
+struct FlowGraph { nodes: Vec<GraphNode> = [], edges: Vec<GraphEdge> = [] }
+
+priv fn drawn_shape(node: FlowNode) -> str {
+    if !node.img.is_empty() { return "imageSquare" }
+    if !node.icon.is_empty() {
+        return match node.form {
+            "circle" => "iconCircle"
+            "square" => "iconSquare"
+            "rounded" => "iconRounded"
+            _ => "icon"
+        }
+    }
+    match node.shape {
+        "square" | "" => "squareRect"
+        "round" => "roundedRect"
+        _ => node.shape.clone()
+    }
+}
+
+/// The declarations that classes add up to.
+priv fn compiled(db: FlowDb, names: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in names {
+        for def in db.classes {
+            if def.id != name { continue }
+            for s in def.styles { out.push(trim(s)) }
+            for s in def.text_styles { out.push(trim(s)) }
+        }
+    }
+    out
+}
+
+priv fn is_collapsed(db: FlowDb, id: str) -> bool {
+    let .Some(k) = db.subgraph(id) else { return false }
+    db.subgraphs[k].metadata.get("view").text() == .Some("collapsed")
+}
+
+/// Every node and subgraph that a collapsed subgraph hides, with the outermost one that does.
+priv fn collapsed_into(db: FlowDb) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let any = false
+    for sg in db.subgraphs { if is_collapsed(db, sg.id) { any = true } }
+    if !any { return out }
+    let parent: Map<str, str> = Map.new()
+    for sg in db.subgraphs { for id in sg.nodes { if db.subgraph(id) is .Some(_) { parent.insert(id.clone(), sg.id.clone()) } } }
+    for sg in db.subgraphs {
+        let outermost = ""
+        let seen: Set<str> = Set.new()
+        let at = sg.id.clone()
+        while !seen.contains(at) {
+            seen.insert(at.clone())
+            if is_collapsed(db, at) { outermost = at.clone() }
+            let .Some(up) = parent.lookup(at) else { break }
+            at = up
+        }
+        if outermost.is_empty() { continue }
+        if sg.id != outermost { out.insert(sg.id.clone(), outermost.clone()) }
+        for id in sg.nodes { if id != outermost { out.insert(id.clone(), outermost.clone()) } }
+    }
+    out
+}
+
+/// The markers at the ends of an edge.
+priv fn end_marker_types(arrow: str, stroke: str) -> (str, str) {
+    if stroke == "invisible" || arrow == "arrow_open" { return ("none", "none") }
+    match arrow {
+        "arrow_point" | "arrow_circle" | "arrow_cross" => ("none", arrow[..].clone())
+        "double_arrow_point" => ("arrow_point", "arrow_point")
+        "double_arrow_circle" => ("arrow_circle", "arrow_circle")
+        "double_arrow_cross" => ("arrow_cross", "arrow_cross")
+        _ => ("none", "arrow_point")
+    }
+}
+
+fn build_flow_graph(db: FlowDb, default_curve: str) -> FlowGraph {
+    let out = FlowGraph {}
+    let hidden = collapsed_into(db)
+    let parent_of: Map<str, str> = Map.new()
+    for back in 0..db.subgraphs.len() {
+        let sg = db.subgraphs[db.subgraphs.len() - 1 - back].clone()
+        if hidden.contains(sg.id) { continue }
+        for id in sg.nodes { parent_of.insert(id.clone(), sg.id.clone()) }
+    }
+    let by_id: Map<str, u64> = Map.new()
+    for back in 0..db.subgraphs.len() {
+        let sg = db.subgraphs[db.subgraphs.len() - 1 - back].clone()
+        if hidden.contains(sg.id) { continue }
+        let collapsed = is_collapsed(db, sg.id)
+        by_id.insert(sg.id.clone(), out.nodes.len())
+        out.nodes.push(GraphNode {
+            id: sg.id.clone()
+            label: sg.title.clone()
+            label_type: sg.label_type
+            parent: parent_of.lookup(sg.id) ?? ""
+            styles: compiled(db, sg.classes)
+            classes: join(sg.classes, " ")
+            shape: if collapsed { "collapsedGroup" } else { "rect" }
+            dir: sg.dir.clone()
+            is_group: !collapsed
+        })
+    }
+    for node in db.nodes {
+        if hidden.contains(node.id) { continue }
+        let names = node.classes.clone()
+        let own = by_id.lookup(node.id)
+        if own is .Some(k) {
+            let styles = compiled(db, names)
+            for s in node.styles { styles.push(s.clone()) }
+            out.nodes[k].styles = styles
+            out.nodes[k].classes = join(names, " ")
+            continue
+        }
+        let styles = compiled(db, ["default", "node"])
+        for s in compiled(db, names) { styles.push(s.clone()) }
+        for s in node.styles { styles.push(s.clone()) }
+        out.nodes.push(GraphNode {
+            id: node.id.clone()
+            label: node.text.clone()
+            label_type: node.label_type
+            parent: parent_of.lookup(node.id) ?? ""
+            styles
+            classes: "default ${join(names, " ")}"
+            link: node.link.clone()
+            link_target: node.link_target.clone()
+            tooltip: db.tooltips.lookup(node.id) ?? ""
+            icon: node.icon.clone()
+            pos: node.pos.clone()
+            img: node.img.clone()
+            asset_width: node.asset_width
+            asset_height: node.asset_height
+            constraint: node.constraint.clone()
+            shape: drawn_shape(node)
+        })
+    }
+    for i in 0..db.edges.len() {
+        let raw = db.edges[i].clone()
+        let start = hidden.lookup(raw.start) ?? raw.start.clone()
+        let end = hidden.lookup(raw.end) ?? raw.end.clone()
+        if start == end && (hidden.contains(raw.start) || hidden.contains(raw.end)) { continue }
+        let (start_marker, end_marker) = end_marker_types(raw.arrow, raw.stroke)
+        let styles = compiled(db, raw.classes)
+        for s in db.default_edge_style { styles.push(s.clone()) }
+        for s in raw.style { styles.push(s.clone()) }
+        let curve = if !raw.curve.is_empty() { raw.curve.clone() } else if !db.default_curve.is_empty() { db.default_curve.clone() } else { default_curve[..].clone() }
+        out.edges.push(GraphEdge {
+            id: if raw.id.is_empty() { "L_${start}_${end}_$i" } else { raw.id.clone() }
+            start
+            end
+            label: raw.text.clone()
+            label_type: raw.label_type
+            stroke: raw.stroke.clone()
+            minlen: raw.length
+            start_marker
+            end_marker
+            styles
+            curve
+        })
+    }
+    out
+}

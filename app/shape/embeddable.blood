@@ -1,0 +1,285 @@
+/// Port of `element/src/embeddable.ts`: which links can be embedded, as what, and how large.
+namespace shape
+
+const RE_YOUTUBE: str = "^(?:http(?:s)?:\\/\\/)?(?:www\\.)?youtu(?:be\\.com|\\.be)\\/(embed\\/|watch\\?v=|shorts\\/|live\\/|playlist\\?list=|embed\\/videoseries\\?list=)?([a-zA-Z0-9_-]+)"
+const RE_VIMEO: str = "^(?:http(?:s)?:\\/\\/)?(?:(?:w){3}\\.)?(?:player\\.)?vimeo\\.com\\/(?:video\\/)?([^?\\s]+)(?:\\?.*)?$"
+const RE_FIGMA: str = "^https:\\/\\/(?:www\\.)?figma\\.com"
+const RE_GH_GIST: str = "^https:\\/\\/gist\\.github\\.com\\/([\\w_-]+)\\/([\\w_-]+)"
+const RE_GH_GIST_EMBED: str = "^<script[\\s\\S]*?\\ssrc=[\"'](https:\\/\\/gist\\.github\\.com\\/.*?)\\.js[\"']"
+const RE_MSFORMS: str = "^(?:https?:\\/\\/)?forms\\.microsoft\\.com\\/"
+/// Not anchored, for the `<blockquote>` that Twitter gives out.
+const RE_TWITTER: str = "(?:https?:\\/\\/)?(?:(?:w){3}\\.)?(?:twitter|x)\\.com\\/[^/]+\\/status\\/(\\d+)"
+const RE_TWITTER_EMBED: str = "^<blockquote[\\s\\S]*?\\shref=[\"'](https?:\\/\\/(?:twitter|x)\\.com\\/[^\"']*)"
+const RE_VALTOWN: str = "^https:\\/\\/(?:www\\.)?val\\.town\\/(v|embed)\\/[a-zA-Z_$][0-9a-zA-Z_$]+\\.[a-zA-Z_$][0-9a-zA-Z_$]+"
+const RE_GENERIC_EMBED: str = "^<(?:iframe|blockquote)[\\s\\S]*?\\s(?:src|href)=[\"']([^\"']*)[\"'][\\s\\S]*?>$"
+const RE_GIPHY: str = "giphy.com\\/(?:clips|embed|gifs)\\/[a-zA-Z0-9]*?-?([a-zA-Z0-9]+)(?:[^a-zA-Z0-9]|$)"
+const RE_REDDIT: str = "^(?:http(?:s)?:\\/\\/)?(?:www\\.)?reddit\\.com\\/r\\/([a-zA-Z0-9_]+)\\/comments\\/([a-zA-Z0-9_]+)\\/([a-zA-Z0-9_]+)\\/?(?:\\?[^#\\s]*)?(?:#[^\\s]*)?$"
+const RE_REDDIT_EMBED: str = "^<blockquote[\\s\\S]*?\\shref=[\"'](https?:\\/\\/(?:www\\.)?reddit\\.com\\/[^\"']*)"
+/// Shared links can have the author's name before the post.
+const RE_INSTAGRAM: str = "^(?:https?:\\/\\/)?(?:www\\.)?instagram\\.com\\/(?:[\\w.]+\\/)?(p|reels?|tv)\\/([\\w-]+)"
+
+const ALLOWED_DOMAINS: [str; 17] = [
+    "youtube.com", "youtu.be", "vimeo.com", "player.vimeo.com", "drive.google.com", "figma.com", "link.excalidraw.com",
+    "gist.github.com", "twitter.com", "x.com", "*.simplepdf.eu", "stackblitz.com", "val.town", "giphy.com", "reddit.com",
+    "forms.microsoft.com", "instagram.com",
+]
+
+const ALLOW_SAME_ORIGIN: [str; 13] = [
+    "youtube.com", "youtu.be", "vimeo.com", "player.vimeo.com", "drive.google.com", "figma.com", "twitter.com", "x.com",
+    "*.simplepdf.eu", "stackblitz.com", "reddit.com", "forms.microsoft.com", "instagram.com",
+]
+
+@derive(Copy, Eq, Show) pub enum EmbeddedDocument { Tweet, RedditPost, Gist }
+
+@derive(Copy, Eq, Show) pub enum EmbedKind { Video, Generic, Document(EmbeddedDocument) }
+
+/// What to load for a link: `IframeDataWithSandbox`.
+@derive(Eq, Show)
+pub struct EmbedLink {
+    pub kind: EmbedKind = .Generic
+    /// The page to load, or the post that `srcdoc` shows.
+    pub link: str
+    pub intrinsic_size: geo.Size = geo.Size { width: 560.0, height: 840.0 }
+    pub allow_same_origin: bool = false
+    /// Upstream's `error`: the link names no video. It is embedded anyway.
+    pub is_invalid: bool = false
+}
+
+/// The page that shows a post which can't be loaded itself. None for links that can.
+pub fn EmbedLink.srcdoc(e: EmbedLink, theme: model.Theme) -> Option<str> {
+    let .Document(document) = e.kind else { return .None }
+    let color = if theme is .Dark { "dark" } else { "light" }
+    let body = match document {
+        .Tweet => "<blockquote class=\"twitter-tweet\" data-dnt=\"true\" data-theme=\"$color\"><a href=\"${e.link}\"></a></blockquote> <script async src=\"https://platform.twitter.com/widgets.js\" charset=\"utf-8\"></script>"
+        .RedditPost => "<blockquote class=\"reddit-embed-bq\" data-embed-theme=\"$color\"><a href=\"${e.link}\"></a><br></blockquote><script async=\"\" src=\"https://embed.reddit.com/widgets.js\" charset=\"UTF-8\"></script>"
+        .Gist => "\n          <script src=\"${e.link}.js\"></script>\n          <style type=\"text/css\">\n            * { margin: 0px; }\n            table, .gist { height: 100%; }\n            .gist .gist-file { height: calc(100vh - 2px); padding: 0px; display: grid; grid-template-rows: 1fr auto; }\n          </style>\n        "
+    }
+    .Some("<html><body>$body</body></html>")
+}
+
+/// Links as `get_embed_link` reads them, kept for drawing the same ones on every frame.
+pub struct EmbedLinks { by_link: Map<str, Option<EmbedLink>> = Map.new() }
+
+pub fn EmbedLinks.new() -> EmbedLinks { EmbedLinks {} }
+
+pub fn EmbedLinks.get(mut c: EmbedLinks, link: str) -> Option<view EmbedLink> from { c } {
+    if !c.by_link.contains(link) { c.by_link.insert(link.clone(), get_embed_link(link)) }
+    let .Some(kept) = c.by_link.get_view(link) else { return .None }
+    if kept is .Some(e) { .Some(e) } else { .None }
+}
+
+priv fn parse_link(url: str) -> Option<std.url.Url> { if (try std.url.parse(url)) is .Ok(parsed) { .Some(move parsed) } else { .None } }
+
+/// The link as a URL, taking one without a scheme as `https`.
+priv fn parse_shared_link(url: str) -> Option<std.url.Url> { if url.starts_with("http") { parse_link(url) } else { parse_link("https://$url") } }
+
+/// Decodes a name or value as `URLSearchParams` does, which keeps a `%` that starts no byte.
+priv fn decode_form(text: str) -> str {
+    let out = ""
+    std.enc.push_percent_decode_form_lossy(mut out, text)
+    out
+}
+
+/// `url.searchParams.get(name)`
+priv fn search_param(url: std.url.Url, name: str) -> Option<str> {
+    let .Some(query) = url.query else { return .None }
+    for pair in query.split("&") {
+        if pair == "" { continue }
+        let split = pair.find("=") ?? pair.len()
+        if decode_form(pair[0..split]) != name { continue }
+        return .Some(if split < pair.len() { decode_form(pair[split + 1..pair.len()]) } else { "" })
+    }
+    .None
+}
+
+priv fn non_empty(text: Option<str>) -> Option<str> { if text is .Some(t) && t != "" { .Some(t.clone()) } else { .None } }
+
+priv fn decimal(text: Option<str>) -> f64 { std.num.parse_f64(text ?? "0") ?? 0.0 }
+
+/// `parseYouTubeLikeTimestamp`: `90` or `1h2m3s` in seconds, or 0.
+priv fn parse_youtube_like_timestamp(url: str) -> f64 {
+    let param = if parse_shared_link(url) is .Some(parsed) {
+        non_empty(search_param(parsed, "t")) ?? search_param(parsed, "start") ?? ""
+    } else if Pattern.of("[?&#](?:t|start)=([^&#\\s]+)").find(url) is .Some(m) {
+        m.group(url, 1) ?? ""
+    } else {
+        ""
+    }
+    if Pattern.of("^\\d+$").is_in(param) { return decimal(.Some(param)) }
+    let .Some(m) = Pattern.of("^(?:(\\d+)h)?(?:(\\d+)m)?(?:(\\d+)s)?$").find(param) else { return 0.0 }
+    decimal(m.group(param, 1)) * 3600.0 + decimal(m.group(param, 2)) * 60.0 + decimal(m.group(param, 3))
+}
+
+/// `parseGoogleDriveVideoLink`: the link to embed a video on Google Drive with.
+priv fn google_drive_embed(link: str) -> Option<str> {
+    let url = parse_shared_link(link) ?? return .None
+    if strip_www(url.host) != "drive.google.com" { return .None }
+    let file: Option<str> = if Pattern.of("^\\/file\\/d\\/([^/]+)(?:\\/|$)").find(url.path) is .Some(m) {
+        m.group(url.path, 1)
+    } else if url.path == "/open" || url.path == "/uc" {
+        search_param(url, "id")
+    } else {
+        .None
+    }
+    let id_pattern = Pattern.of("^[a-zA-Z0-9_-]+$")
+    let id = file ?? return .None
+    if !id_pattern.is_in(id) { return .None }
+    let query = ""
+    if search_param(url, "resourcekey") is .Some(key) { if id_pattern.is_in(key) { query = "?resourcekey=$key" } }
+    let time = parse_youtube_like_timestamp(url.text)
+    if time > 0.0 { query.push("${if query == "" { "?" } else { "&" }}t=${encode_uri_component(model.js_number_str(time))}") }
+    .Some("https://drive.google.com/file/d/$id/preview$query")
+}
+
+/// `encodeURIComponent`
+priv fn encode_uri_component(text: str) -> str {
+    let hex: [u8] = "0123456789ABCDEF"
+    let out: Vec<u8> = []
+    let bytes: [u8] = text
+    for c in bytes {
+        if std.text.is_ascii_alnum(c) || c == '-' || c == '_' || c == '.' || c == '!' || c == '~' || c == '*' || c == '\'' || c == '(' || c == ')' {
+            out.push(c)
+        } else {
+            out.push('%')
+            out.push(hex[(c >> 4).to_u64()])
+            out.push(hex[(c & 15).to_u64()])
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// `getEmbedLink`: what to load for a link. None for no link.
+pub fn get_embed_link(link: str) -> Option<EmbedLink> {
+    if link == "" { return .None }
+    let allow_same_origin = if match_hostname(link) is .Some(domain) { is_listed(ALLOW_SAME_ORIGIN, domain) } else { false }
+    let e = read_embed_link(link)
+    e.allow_same_origin = allow_same_origin
+    .Some(move e)
+}
+
+priv fn read_embed_link(link: str) -> EmbedLink {
+    let video = geo.Size { width: 560.0, height: 315.0 }
+    if Pattern.of(RE_YOUTUBE).find(link) is .Some(m) {
+        let id = m.group(link, 2) ?? ""
+        let start = parse_youtube_like_timestamp(link)
+        let time = if start > 0.0 { "&start=${model.js_number_str(start)}" } else { "" }
+        let is_playlist = (m.group(link, 1) ?? "") is "playlist?list=" | "embed/videoseries?list="
+        return EmbedLink {
+            kind: .Video
+            link: if is_playlist { "https://www.youtube.com/embed/videoseries?list=$id&enablejsapi=1$time" } else { "https://www.youtube.com/embed/$id?enablejsapi=1$time" }
+            intrinsic_size: if link.contains("shorts") { geo.Size { width: 315.0, height: 560.0 } } else { video }
+        }
+    }
+    if Pattern.of(RE_VIMEO).find(link) is .Some(m) {
+        let target = m.group(link, 1) ?? ""
+        return EmbedLink {
+            kind: .Video
+            link: "https://player.vimeo.com/video/$target?api=1"
+            intrinsic_size: video
+            is_invalid: !Pattern.of("^\\d+$").is_in(target)
+        }
+    }
+    if google_drive_embed(link) is .Some(preview) { return EmbedLink { kind: .Video, link: preview, intrinsic_size: video } }
+    if Pattern.of(RE_FIGMA).is_in(link) {
+        return EmbedLink {
+            link: "https://www.figma.com/embed?embed_host=share&url=${encode_uri_component(link)}"
+            intrinsic_size: geo.Size { width: 550.0, height: 550.0 }
+        }
+    }
+    if Pattern.of(RE_INSTAGRAM).find(link) is .Some(m) {
+        let kind = m.group(link, 1) ?? ""
+        // Without the caption, whose height can't be known.
+        return EmbedLink {
+            link: "https://www.instagram.com/${if kind == "reels" { "reel" } else { kind }}/${m.group(link, 2) ?? ""}/embed/"
+            intrinsic_size: geo.Size { width: 400.0, height: 720.0 }
+        }
+    }
+    if Pattern.of(RE_VALTOWN).find(link) is .Some(m) {
+        let whole = m.group(link, 0) ?? ""
+        if (m.group(link, 1) ?? "") == "embed" { return EmbedLink { link: whole } }
+        // Without `www.`, the first "/v" is that of "//val.town".
+        let at = whole.find("/v") ?? 0
+        return EmbedLink { link: "${whole[0..at]}/embed${whole[at + 2..whole.len()]}" }
+    }
+
+    let page = link.clone()
+    if Pattern.of(RE_MSFORMS).is_in(page) && !page.contains("embed=true") {
+        page.push(if page.contains("?") { "&embed=true" } else { "?embed=true" })
+    }
+    let post = geo.Size { width: 480.0, height: 480.0 }
+    if Pattern.of(RE_TWITTER).find(page) is .Some(m) {
+        return EmbedLink { kind: .Document(.Tweet), link: "https://twitter.com/x/status/${m.group(page, 1) ?? ""}", intrinsic_size: post }
+    }
+    if Pattern.of(RE_REDDIT).find(page) is .Some(m) {
+        let title = m.group(page, 3) ?? ""
+        return EmbedLink {
+            kind: .Document(.RedditPost)
+            link: "https://reddit.com/r/${m.group(page, 1) ?? ""}/comments/${m.group(page, 2) ?? ""}/$title"
+            intrinsic_size: post
+        }
+    }
+    if Pattern.of(RE_GH_GIST).find(page) is .Some(m) {
+        return EmbedLink {
+            kind: .Document(.Gist)
+            link: "https://gist.github.com/${m.group(page, 1) ?? ""}/${m.group(page, 2) ?? ""}"
+            intrinsic_size: geo.Size { width: 550.0, height: 720.0 }
+        }
+    }
+    EmbedLink { link: page }
+}
+
+priv fn is_listed(domains: [str], domain: str) -> bool {
+    for d in domains { if d == domain { return true } }
+    false
+}
+
+priv fn strip_www(host: str) -> str { if host.starts_with("www.") { host[4..host.len()].clone() } else { host.clone() } }
+
+/// `matchHostname`: the allowed domain that a URL is on, `*` standing for any one subdomain.
+priv fn match_hostname(url: str) -> Option<str> {
+    let parsed = parse_link(url) ?? return .None
+    let domain = strip_www(parsed.host)
+    if is_listed(ALLOWED_DOMAINS, domain) { return .Some(move domain) }
+    if domain == "" || domain.starts_with(".") { return .None }
+    let dot = domain.find(".") ?? domain.len()
+    let any = "*${domain[dot..domain.len()]}"
+    if is_listed(ALLOWED_DOMAINS, any) { .Some(move any) } else { .None }
+}
+
+/// `embeddableURLValidator`, without the validator that a host page can add.
+pub fn embeddable_url_validator(url: str) -> bool { match_hostname(url).is_some() }
+
+/// `maybeParseEmbedSrc`: the link inside an embed code, or the text itself if it isn't one.
+pub fn maybe_parse_embed_src(text: str) -> str {
+    for source in [RE_TWITTER_EMBED, RE_REDDIT_EMBED, RE_GH_GIST_EMBED] {
+        if Pattern.of(source, true).find(text) is .Some(m) { return m.group(text, 1) ?? "" }
+    }
+    if Pattern.of(RE_GIPHY).find(text) is .Some(m) { return "https://giphy.com/embed/${m.group(text, 1) ?? ""}" }
+    if Pattern.of(RE_GENERIC_EMBED, true).find(text) is .Some(m) { return m.group(text, 1) ?? "" }
+    text.clone()
+}
+
+/// `createPlaceholderEmbeddableLabel`: the text to draw in an embed while it isn't loaded.
+pub fn create_placeholder_embeddable_label(e: model.Element, mut fonts: typeface.Fonts, mut env: model.Env) -> model.Element {
+    let text = if e.ty is .Iframe { "IFrame element" } else { non_empty(e.link) ?? "Empty Web-Embed" }
+    let length = model.utf16_units(text).len().to_f64()
+    let size = geo.js.max(geo.js.min(e.width / 2.0, e.width / length), e.width / 30.0)
+    let family: model.FontFamily = .BuiltIn(model.FONT_HELVETICA)
+    let font = fonts.font(family, size)
+    let wrapped = typeface.wrap_text(mut fonts, text, font, e.width - 20.0)
+    let label = model.Element {
+        x: e.x + e.width / 2.0
+        y: e.y + e.height / 2.0
+        stroke_color: if e.stroke_color == "transparent" { "black" } else { e.stroke_color.clone() }
+        background_color: "transparent"
+        font_family: family
+        font_size: size
+        text: move wrapped
+        text_align: .Center
+        vertical_align: .Middle
+        angle: e.angle
+        line_height: typeface.get_line_height(font.family)
+    }
+    let measured = typeface.measure_text(mut fonts, label.text, font, label.line_height)
+    model.new_text_element(move label, geo.Size { width: measured.width, height: measured.height }, mut env)
+}

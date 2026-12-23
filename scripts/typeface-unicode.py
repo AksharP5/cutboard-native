@@ -22,12 +22,17 @@ def ranged(name, wanted=None, column=1):
                 yield code, fields[column] if len(fields) > column else fields[1]
 
 
-GC = ["Other", "Letter", "Mn", "Mc", "Me", "Nd", "Zs", "Cf", "Cc", "Punctuation", "Symbol"]
+GC = ["Other", "Letter", "Mn", "Mc", "Me", "Nd", "Zs", "Cf", "Cc", "Punctuation", "Symbol", "Number"]
 BIDI = ["L", "R", "AL", "EN", "ES", "ET", "AN", "CS", "NSM", "BN", "B", "S", "WS", "ON", "LRE", "LRO", "RLE", "RLO", "PDF", "LRI", "RLI", "FSI", "PDI"]
 JOIN = ["U", "R", "D", "C", "L", "T"]
 WORD = ["Other", "CR", "LF", "Newline", "Extend", "ZWJ", "Format", "Regional_Indicator", "Katakana", "Hebrew_Letter", "ALetter", "Single_Quote", "Double_Quote", "MidNumLet", "MidLetter", "MidNum", "Numeric", "ExtendNumLet", "WSegSpace"]
-ISC = ["Other", "Avagraha", "Bindu", "Brahmi_Joining_Number", "Cantillation_Mark", "Consonant", "Consonant_Dead", "Consonant_Final", "Consonant_Head_Letter", "Consonant_Initial_Postfixed", "Consonant_Killer", "Consonant_Medial", "Consonant_Placeholder", "Consonant_Preceding_Repha", "Consonant_Prefixed", "Consonant_Subjoined", "Consonant_Succeeding_Repha", "Consonant_With_Stacker", "Gemination_Mark", "Invisible_Stacker", "Joiner", "Modifying_Letter", "Non_Joiner", "Nukta", "Number", "Number_Joiner", "Pure_Killer", "Register_Shifter", "Reordering_Killer", "Syllable_Modifier", "Tone_Letter", "Tone_Mark", "Virama", "Visarga", "Vowel", "Vowel_Dependent", "Vowel_Independent"]
-IPC = ["NA", "Right", "Left", "Visual_Order_Left", "Left_And_Right", "Top", "Bottom", "Top_And_Bottom", "Top_And_Right", "Top_And_Left", "Top_And_Left_And_Right", "Bottom_And_Right", "Bottom_And_Left", "Top_And_Bottom_And_Right", "Top_And_Bottom_And_Left", "Overstruck"]
+
+
+def kind(category):
+    if category in GC:
+        return category
+    return {"L": "Letter", "P": "Punctuation", "S": "Symbol", "N": "Number"}.get(category[0], "Other")
+
 
 gc, ccc, decompositions = ["Other"] * LIMIT, [0] * LIMIT, {}
 start = None
@@ -37,7 +42,7 @@ for fields in rows("UnicodeData.txt"):
         start = code
         continue
     for each in range(start if fields[1].endswith("Last>") else code, code + 1):
-        gc[each], ccc[each] = {"L": "Letter", "P": "Punctuation", "S": "Symbol"}.get(fields[2][0]) or fields[2] if fields[2][0] in "LPS" or fields[2] in GC else "Other", int(fields[3])
+        gc[each], ccc[each] = kind(fields[2]), int(fields[3])
     if fields[5] and not fields[5].startswith("<"):
         decompositions[code] = [int(part, 16) for part in fields[5].split()]
 
@@ -48,8 +53,8 @@ for low, high, kind in [(0x590, 0x5FF, "R"), (0x7C0, 0x85F, "R"), (0xFB1D, 0xFB4
 for code, kind in ranged("DerivedBidiClass.txt"):
     bidi[code] = kind
 
-join, word, isc, ipc = ["U"] * LIMIT, ["Other"] * LIMIT, ["Other"] * LIMIT, ["NA"] * LIMIT
-for table, name in [(join, "DerivedJoiningType.txt"), (word, "WordBreakProperty.txt"), (isc, "IndicSyllabicCategory.txt"), (ipc, "IndicPositionalCategory.txt")]:
+join, word = ["U"] * LIMIT, ["Other"] * LIMIT
+for table, name in [(join, "DerivedJoiningType.txt"), (word, "WordBreakProperty.txt")]:
     for code, value in ranged(name):
         table[code] = value
 
@@ -70,12 +75,12 @@ for bit, (name, prop) in enumerate([("emoji-data.txt", "Emoji"), ("emoji-data.tx
     for code, _ in ranged(name, prop):
         flags[code] |= 1 << bit
 
-# One record per distinct combination: gc 4, bidi 5, join 3, ccc 8, word 5, flags 5, script 8, isc 6, ipc 4.
+# One record per distinct combination: gc 4, bidi 5, join 3, ccc 8, word 5, flags 5, script 8.
 records, starts, kinds = {}, [], []
 previous = None
 for code in range(LIMIT):
     value, shift = 0, 0
-    for part, bits in [(GC.index(gc[code]), 4), (BIDI.index(bidi[code]), 5), (JOIN.index(join[code]), 3), (ccc[code], 8), (WORD.index(word[code]), 5), (flags[code], 5), (scripts.index(script[code]), 8), (ISC.index(isc[code]), 6), (IPC.index(ipc[code]), 4)]:
+    for part, bits in [(GC.index(gc[code]), 4), (BIDI.index(bidi[code]), 5), (JOIN.index(join[code]), 3), (ccc[code], 8), (WORD.index(word[code]), 5), (flags[code], 5), (scripts.index(script[code]), 8)]:
         assert part < 1 << bits
         value |= part << shift
         shift += bits
@@ -114,7 +119,7 @@ lines += table("SCRIPT_TAGS", "u32", [tag(TAGS.get(name, name.lower())) for name
 
 used_scripts = ["Zyyy", "Zinh", "Zzzz", "Arab", "Beng", "Cyrl", "Deva", "Grek", "Gujr", "Guru", "Hang", "Hani", "Hebr", "Hira", "Kana", "Khmr", "Knda", "Laoo", "Latn", "Mlym", "Mong", "Mymr", "Nkoo", "Orya", "Phag", "Sinh", "Syrc", "Taml", "Telu", "Thaa", "Thai", "Tibt", "Bopo", "Armn", "Geor", "Ethi"]
 lines = [head, "namespace typeface", ""]
-lines += names_of("GC", GC) + names_of("BIDI", BIDI) + names_of("JOIN", JOIN) + names_of("WB", WORD) + names_of("ISC", ISC) + names_of("IPC", IPC)
+lines += names_of("GC", GC) + names_of("BIDI", BIDI) + names_of("JOIN", JOIN) + names_of("WB", WORD)
 lines += [f"priv const SCRIPT_{name.upper()}: u32 = {scripts.index(name)}" for name in used_scripts] + [""]
 (out / "unicode_names.blood").write_text("\n".join(lines))
 

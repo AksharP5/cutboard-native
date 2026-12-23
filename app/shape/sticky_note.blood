@@ -82,6 +82,30 @@ pub struct StickyNoteLayout {
     pub label: Option<StickyNoteLabelLayout> = .None
 }
 
+/// The layout as changes to the note and its label.
+pub fn StickyNoteLayout.into_updates(move layout: StickyNoteLayout) -> model.StickyNoteLayout {
+    let label: Option<model.ElementUpdate> = .None
+    if std.mem.take(mut layout.label) is .Some(placed) {
+        label = .Some(model.ElementUpdate {
+            text: .Some(move placed.text)
+            font_size: .Some(placed.font_size)
+            base_font_size: .Some(.Some(placed.base_font_size))
+            width: .Some(placed.width)
+            height: .Some(placed.height)
+            x: .Some(placed.x)
+            y: .Some(placed.y)
+            angle: .Some(placed.angle)
+        })
+    }
+    model.StickyNoteLayout {
+        note: model.ElementUpdate {
+            x: .Some(layout.x), y: .Some(layout.y), width: .Some(layout.width), height: .Some(layout.height)
+            base_height: .Some(layout.base_height)
+        }
+        label: move label
+    }
+}
+
 priv struct FontFit { text: str, font_size: f64, width: f64, height: f64 }
 
 priv fn fit_font(mut fonts: typeface.Fonts, label: model.Element, text: str, font_size: f64, max_width: f64) -> FontFit {
@@ -258,22 +282,11 @@ pub fn lay_out_sticky_note(
 ) {
     let label: Option<view model.Element> = if text is .Some(i) { scene.elements.get_view(i) } else { .None }
     let layout = get_sticky_note_layout(scene.elements[container], label, options, mut fonts)
-    scene.mutate(container, model.ElementUpdate {
-        x: .Some(layout.x), y: .Some(layout.y), width: .Some(layout.width), height: .Some(layout.height)
-        base_height: .Some(layout.base_height)
-    })
+    let model.StickyNoteLayout { note, label: placed } = (move layout).into_updates()
+    scene.mutate(container, move note)
     let i = text ?? return
-    let placed = std.mem.take(mut layout.label) ?? return
-    let _ = scene.mutate(i, model.ElementUpdate {
-        text: .Some(move placed.text)
-        font_size: .Some(placed.font_size)
-        base_font_size: .Some(.Some(placed.base_font_size))
-        width: .Some(placed.width)
-        height: .Some(placed.height)
-        x: .Some(placed.x)
-        y: .Some(placed.y)
-        angle: .Some(placed.angle)
-    })
+    let placed = move placed ?? return
+    let _ = scene.mutate(i, move placed)
 }
 
 /// `updateStickyNoteLayout`: lays the note out and takes the arrows bound to it along, except those in

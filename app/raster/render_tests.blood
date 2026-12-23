@@ -1,0 +1,282 @@
+/// What callers rely on besides looking like Skia: partial redraws, composed lists, text, layers of reuse.
+namespace raster
+
+/// The largest difference of any channel inside `at`, and whether anything outside it differs at all.
+priv fn apart(a: Pixels, b: Pixels, at: IntRect) -> (i32, bool) {
+    let worst: i32 = 0
+    let outside = false
+    for y in 0..a.height {
+        for x in 0..a.width {
+            let p = a.at(x, y)
+            let q = b.at(x, y)
+            if p == q { continue }
+            let (px, py) = (x.to_i32(), y.to_i32())
+            if px < at.x || py < at.y || px >= at.x + at.w || py >= at.y + at.h { outside = true }
+            for shift in [0u32, 8, 16, 24] {
+                let d = ((p >> shift) & 255).to_i32() - ((q >> shift) & 255).to_i32()
+                worst = std.num.max(worst, std.num.max(d, -d))
+            }
+        }
+    }
+    (worst, outside)
+}
+
+priv fn drawn(list: List, view: geo.Affine, w: u32, h: u32, lists: ListStore, images: ImageStore) -> Pixels needs { std.tasks.Tasks } {
+    let r = Renderer.new()
+    let out = Pixels.new(w, h)
+    r.render(list, view, mut out, [out.rect()], .Some(Color.WHITE), images, lists, TestFont {})
+    out
+}
+
+priv fn plain(list: List, w: u32, h: u32) -> Pixels needs { std.tasks.Tasks } {
+    drawn(list, geo.Affine.IDENTITY, w, h, ListStore.new(), ImageStore.new())
+}
+
+test "redrawing a part gives the pixels of the whole and leaves the rest alone" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let images = test_images()
+        let r = Renderer.new()
+        let dice = Dice { state: 3 }
+        let rough: Vec<str> = []
+        for scene in load_scenes()? {
+            let list = replay(scene.nums)
+            let clear = if scene.background is .Some(_) { Color.WHITE } else { Color.TRANSPARENT }
+            let whole = Pixels.new(SIZE, SIZE)
+            r.render(list, geo.Affine.IDENTITY, mut whole, [whole.rect()], .Some(clear), images, ListStore.new(), NoGlyphs {})
+            let part = whole.clone()
+            let x = roll(mut dice, 0.0, 60.0).to_i32()
+            let y = roll(mut dice, 0.0, 60.0).to_i32()
+            let first = IntRect { x, y, w: 25, h: 19 }
+            let second = IntRect { x: x + 10, y: y + 7, w: 30, h: 40 }
+            r.render(list, geo.Affine.IDENTITY, mut part, [first, second], .Some(clear), images, ListStore.new(), NoGlyphs {})
+            let (worst, outside) = apart(whole, part, first.union(second))
+            if worst > 2 || outside { rough.push("${scene.name}: $worst $outside") }
+        }
+        assert rough == Vec<str>.new()
+    }
+}
+
+test "appended and referenced lists draw what drawing their content in place draws" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let images = test_images()
+        let place = geo.Affine.translation(31.0, 12.5).then_inner(geo.Affine.rotation(0.3)).then_inner(geo.Affine.scaling(1.2, 1.2))
+        let rough: Vec<str> = []
+        for scene in load_scenes()? {
+            let content = replay(scene.nums)
+            let lists = ListStore.new()
+            let id = lists.insert(replay(scene.nums))
+            let copied = List.new()
+            let referenced = List.new()
+            let window = geo.Bounds { x1: 5.0, y1: 5.0, x2: 150.0, y2: 140.0 }
+            copied.push_clip_rect(window)
+            referenced.push_clip_rect(window)
+            copied.append(content, place)
+            referenced.append_ref(lists, id, place)
+            copied.pop()
+            referenced.pop()
+            let direct = drawn(content, place, 160, 150, lists, images)
+            let a = drawn(copied, geo.Affine.IDENTITY, 160, 150, lists, images)
+            let b = drawn(referenced, geo.Affine.IDENTITY, 160, 150, lists, images)
+            // The clip hides the same margin of the direct drawing.
+            for y in 0..150u32 { for x in 0..160u32 { if x < 5 || y < 5 || x >= 150 || y >= 140 { std.bytes.store_u32_le(mut direct.data.items, (y * 160 + x).to_u64() * 4, 0xffff_ffff) } } }
+            let (one, _) = apart(direct, a, direct.rect())
+            let (two, _) = apart(direct, b, direct.rect())
+            if one > 1 || two > 1 { rough.push("${scene.name}: $one $two") }
+        }
+        assert rough == Vec<str>.new()
+    }
+}
+
+/// Glyph `id` of the test font as a path, its origin at (`x`, `y`).
+priv fn letter(id: u32, x: f64, y: f64, size: f64) -> geo.Path {
+    let k = size / 1000.0
+    let p = geo.Path.new()
+    let font = TestFont {}
+    let outline = font.outline(0, id)
+    for s in outline.segs {
+        match s {
+            .Move(a) => p.move_to(x + a.x * k, y - a.y * k)
+            .Line(a) => p.line_to(x + a.x * k, y - a.y * k)
+            .Quad { c, p: to } => p.quad_to(x + c.x * k, y - c.y * k, x + to.x * k, y - to.y * k)
+            .Cubic { c1, c2, p: to } => p.cubic_to(x + c1.x * k, y - c1.y * k, x + c2.x * k, y - c2.y * k, x + to.x * k, y - to.y * k)
+            .Close => p.close()
+        }
+    }
+    p
+}
+
+test "text of every size and angle matches its outlines" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ink = Color.rgba(30, 60, 90, 200)
+        for (size, angle) in [(11.0f64, 0.0f64), (16.0, 0.0), (63.0, 0.0), (90.0, 0.0), (20.0, 0.5), (140.0, 1.1)] {
+            let text = List.new()
+            let paths = List.new()
+            let turn = geo.Affine.rotation_about(angle, geo.pt(150.0, 80.0))
+            text.push_transform(turn)
+            paths.push_transform(turn)
+            let at: Vec<GlyphPos> = Vec.from_fn(4, { i => GlyphPos { glyph: 17 + i.to_u32() * 2, x: 20.0 + i.to_f64() * size * 0.75, y: 120.0 } })
+            text.glyph_run(4, size, at, ink)
+            for g in at { paths.fill(letter(g.glyph, g.x, g.y, size), .NonZero, ink) }
+            text.pop()
+            paths.pop()
+            let a = plain(text, 300, 180)
+            assert a.data != plain(List.new(), 300, 180).data
+            let (worst, _) = apart(a, plain(paths, 300, 180), a.rect())
+            assert worst <= 2
+        }
+    }
+}
+
+test "small text sits on quarter pixels" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let list = List.new()
+        let same = List.new()
+        list.glyph_run(0, 14.0, [GlyphPos { glyph: 5, x: 10.3, y: 20.4 }, GlyphPos { glyph: 5, x: 20.6, y: 20.0 }], Color.BLACK)
+        for x in [10.25f64, 20.5] { same.fill(letter(5, x, 20.0, 14.0), .NonZero, Color.BLACK) }
+        let (worst, _) = apart(plain(list, 40, 30), plain(same, 40, 30), IntRect { x: 0, y: 0, w: 40, h: 30 })
+        assert worst <= 2
+    }
+}
+
+test "the picture is the same however many threads draw it" {
+    let whole = IntRect { x: 0, y: 0, w: 900, h: 700 }
+    let lists = ListStore.new()
+    let list = sketch_scene(mut lists)
+    list.append(chrome(), geo.Affine.translation(-850.0, 0.0))
+    let alone = Pixels.new(0, 0)
+    let shared = Pixels.new(0, 0)
+    provide { std.tasks.Tasks.Deterministic } { alone = drawn(list, geo.Affine.IDENTITY, 900, 700, lists, ImageStore.new()) }
+    provide { std.tasks.PoolTasks } { shared = drawn(list, geo.Affine.IDENTITY, 900, 700, lists, ImageStore.new()) }
+    let (worst, _) = apart(alone, shared, whole)
+    assert worst == 0
+}
+
+test "a warmed up renderer allocates nothing that grows with the scene" {
+    provide { std.tasks.PoolTasks } {
+        let lists = ListStore.new()
+        let list = sketch_scene(mut lists)
+        list.append(chrome(), geo.Affine.IDENTITY)
+        list.append(text_page(), geo.Affine.IDENTITY)
+        let r = Renderer.new()
+        let out = Pixels.new(1600, 1000)
+        let images = ImageStore.new()
+        for _ in 0..3 { r.render(list, geo.Affine.IDENTITY, mut out, [out.rect()], .Some(Color.WHITE), images, lists, TestFont {}) }
+        let before = std.perf.heap_allocs()
+        r.render(list, geo.Affine.IDENTITY, mut out, [out.rect()], .Some(Color.WHITE), images, lists, TestFont {})
+        assert std.perf.heap_allocs() - before <= 8
+    }
+}
+
+test "a rebuilt list and a replaced image show in the next frame, removed ones draw nothing" {
+    provide { std.tasks.PoolTasks } {
+        let lists = ListStore.new()
+        let images = ImageStore.new()
+        let inner = List.new()
+        inner.fill_rect(geo.Bounds { x1: 0.0, y1: 0.0, x2: 10.0, y2: 10.0 }, Color.rgb(200, 0, 0))
+        let id = lists.insert(move inner)
+        let picture = images.insert(Pixels.from_straight(1, 1, [0, 200, 0, 255]))
+        let list = List.new()
+        list.append_ref(lists, id, geo.Affine.IDENTITY)
+        list.image(picture, geo.Bounds { x1: 0.0, y1: 0.0, x2: 1.0, y2: 1.0 }, geo.Bounds { x1: 10.0, y1: 0.0, x2: 20.0, y2: 10.0 }, 1.0, true)
+        let r = Renderer.new()
+        let out = Pixels.new(20, 10)
+        let right = IntRect { x: 11, y: 0, w: 9, h: 10 }
+        r.render(list, geo.Affine.IDENTITY, mut out, [out.rect()], .Some(Color.WHITE), images, lists, NoGlyphs {})
+        assert out.at(5, 5) == Color.rgb(200, 0, 0).premultiplied()
+        assert out.at(15, 5) == Color.rgb(0, 200, 0).premultiplied()
+        lists.rebuild(id, { mut l => l.fill_rect(geo.Bounds { x1: 0.0, y1: 0.0, x2: 18.0, y2: 10.0 }, Color.rgb(0, 0, 200)) })
+        images.remove(picture)
+        r.render(list, geo.Affine.IDENTITY, mut out, [out.rect()], .Some(Color.WHITE), images, lists, NoGlyphs {})
+        assert out.at(5, 5) == Color.rgb(0, 0, 200).premultiplied()
+        assert out.at(19, 5) == Color.WHITE.premultiplied()
+        r.render(list, geo.Affine.IDENTITY, mut out, [right], .Some(Color.WHITE), images, lists, NoGlyphs {})
+        assert out.at(15, 5) == Color.rgb(0, 0, 200).premultiplied()
+        lists.remove(id)
+        r.render(list, geo.Affine.IDENTITY, mut out, [out.rect()], .Some(Color.WHITE), images, lists, NoGlyphs {})
+        assert out.at(5, 5) == Color.WHITE.premultiplied()
+    }
+}
+
+test "scrolling moves the picture and names the strips to redraw" {
+    let p = Pixels.new(30, 20)
+    for i in 0..600u64 { std.bytes.store_u32_le(mut p.data.items, i * 4, i.to_u32() + 1) }
+    for (dx, dy) in [(5i32, 3i32), (-7, 2), (4, -9), (-3, -1), (0, 6), (11, 0)] {
+        let q = p.clone()
+        let (rows, columns) = q.scroll(dx, dy)
+        for y in 0..20i32 {
+            for x in 0..30i32 {
+                let bare = !rows.intersect(IntRect { x, y, w: 1, h: 1 }).is_empty() || !columns.intersect(IntRect { x, y, w: 1, h: 1 }).is_empty()
+                let known = x - dx >= 0 && x - dx < 30 && y - dy >= 0 && y - dy < 20
+                assert bare != known
+                if known { assert q.at(x.to_u32(), y.to_u32()) == p.at((x - dx).to_u32(), (y - dy).to_u32()) }
+            }
+        }
+    }
+}
+
+test "blits are clipped on both sides, and straight pixels survive premultiplying" {
+    let src = Pixels.new(4, 4)
+    for i in 0..16u64 { std.bytes.store_u32_le(mut src.data.items, i * 4, i.to_u32() + 1) }
+    let dst = Pixels.new(5, 5)
+    dst.blit(src, IntRect { x: -1, y: 1, w: 9, h: 9 }, 2, 3)
+    assert dst.at(3, 3) == 5
+    assert dst.at(4, 4) == 10
+    assert dst.at(2, 3) == 0
+    let straight: Vec<u8> = [200, 100, 50, 128, 9, 9, 9, 0, 1, 2, 3, 255]
+    let back = Pixels.from_straight(3, 1, straight.clone()).to_straight()
+    assert back[0..4] == [199u8, 100, 50, 128][0..4]
+    assert back[4..8] == [0u8, 0, 0, 0][0..4]
+    assert back[8..12] == straight[8..12]
+}
+
+test "input no canvas would draw is skipped, not trapped on" {
+    provide { std.tasks.PoolTasks } {
+        let nan = std.f64.INFINITY - std.f64.INFINITY
+        let style = StrokeStyle { width: 3.0, dash: [1.0e-7] }
+        let list = List.new()
+        let path = geo.Path.new()
+        path.move_to(10.0, 10.0)
+        path.line_to(nan, 20.0)
+        path.line_to(30.0, 10.0)
+        path.cubic_to(1.0, 2.0, std.f64.INFINITY, 4.0, 5.0, 6.0)
+        path.line_to(30.0, 30.0)
+        list.fill(path, .NonZero, Color.BLACK)
+        let line = geo.Path.new()
+        line.move_to(-1.0e9, 50.0)
+        line.line_to(1.0e9, 50.0)
+        list.stroke(line, style, Color.BLACK)
+        for bad in [nan, std.f64.INFINITY, -1.0, 0.0] {
+            list.fill_circle(geo.pt(20.0, bad), bad, Color.BLACK)
+            list.stroke_rect(geo.Bounds { x1: bad, y1: 0.0, x2: 5.0, y2: bad }, StrokeStyle { width: bad }, Color.BLACK)
+            list.fill_rrect(geo.Bounds { x1: 0.0, y1: bad, x2: 0.0, y2: 0.0 }, Radii.all(bad), Color.BLACK)
+            list.shadow(geo.Bounds { x1: 70.0, y1: 70.0, x2: 70.0, y2: 70.0 }, Radii.all(3.0), bad, geo.pt(0.0, 0.0), -4.0, Color.BLACK)
+            list.glyph_run(0, 12.0, [GlyphPos { glyph: 3, x: bad, y: nan }], Color.BLACK)
+            list.push_transform(geo.Affine.scaling(bad, 0.0))
+            list.fill_rect(geo.Bounds { x1: 0.0, y1: 0.0, x2: 9.0, y2: 9.0 }, Color.BLACK)
+            list.stroke(path, StrokeStyle.round(2.0), Color.BLACK)
+            list.push_clip_rect(geo.Bounds { x1: 0.0, y1: 0.0, x2: 9.0, y2: 9.0 })
+            list.fill_rect(geo.Bounds { x1: 0.0, y1: 0.0, x2: 9.0, y2: 9.0 }, Color.BLACK)
+            list.pop()
+            list.pop()
+        }
+        list.pop()
+        let out = plain(list, 80, 80)
+        assert out.at(28, 15) == Color.BLACK.premultiplied()
+        assert out.at(40, 50) == Color.BLACK.premultiplied()
+        assert out.at(40, 20) == Color.WHITE.premultiplied()
+        assert out.at(70, 70) == Color.WHITE.premultiplied()
+    }
+}
+
+test "a shadow blurred at a reduced size is as soft as asked" {
+    provide { std.tasks.PoolTasks } {
+        let list = List.new()
+        // The left half of the plane, seen as black fading out over the blur; at the shape's side it is half gone.
+        list.shadow(geo.Bounds { x1: -4000.0, y1: -4000.0, x2: -2000.0, y2: 4000.0 }, Radii {}, 60.0, geo.pt(2200.0, 0.0), 0.0, Color.BLACK)
+        let out = plain(list, 400, 10)
+        for (x, level) in [(200u32, 127.5f64), (260, 214.5), (140, 40.5), (320, 249.2)] {
+            let shade = (out.at(x, 5) & 255).to_f64()
+            assert std.f64.abs(shade - level) <= 3.0
+        }
+    }
+}

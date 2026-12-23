@@ -1,0 +1,525 @@
+/// Layout for swimlanes. Every top-level group is a lane: a band that runs the length of the diagram along the flow. Ranks are shared by
+/// all lanes, so a step sits level with the steps that happen at the same time in other lanes, and each node stays inside its own
+/// lane. Port of Pele's `layout/lanes.ts`.
+namespace mermaid
+
+const LANE_HEAD: f64 = 34.0
+const LANE_PAD: f64 = 24.0
+const LANE_SWEEPS: u64 = 8
+const MAX_LANE_HOPS: u64 = 10000
+const ROUTE_BUDGET: u64 = 2000000
+const ROUTE_ROUNDS: u64 = 3
+const RELAY: u64 = 8
+const TURN: f64 = 20.0
+/// The room a lane keeps beside a handoff along its margin, and how much of it is between the handoff and the lane's items.
+const MARGIN: f64 = 20.0
+const LEG: f64 = 14.0
+const CLOSE: f64 = 3.0
+
+/// What stays the same however often the lanes are laid out.
+struct LaneGraph {
+    sideways: bool
+    flipped: bool
+    /// The group of each lane, in the order they were written.
+    lanes: Vec<u64>
+    lane_count: u64
+    /// Which lane a group is, or `NONE`.
+    slot: Vec<u64>
+    /// Room a lane keeps around its items, so that the groups drawn around them stay inside it.
+    pads: Vec<f64>
+    end_pad: f64
+    /// What gets ranked and placed: nodes, and groups that are empty and so act as nodes.
+    real: Vec<u64> = []
+    item_of: Vec<u64>
+    lane: Vec<u64> = []
+    nodes: Vec<LNode> = []
+    links: Vec<LEdge> = []
+    /// The edge that each link stands for.
+    edge_of: Vec<u64> = []
+    step: u64 = 1
+    opt: LayeredOptions
+}
+
+/// The nodes an edge joins, the one in the higher rank first.
+fn LEdge.down_ends(e: LEdge) -> (u64, u64) { if e.reversed { (e.head, e.tail) } else { (e.tail, e.head) } }
+
+/// The lane a node is in, whose padding grows to hold the groups around the node.
+fn LaneGraph.find_lane(mut g: LaneGraph, nodes: [CNode], i: u64) -> u64 {
+    let t = i
+    let room = LANE_PAD
+    for _ in 0..MAX_LANE_HOPS {
+        if nodes[t].parent == NONE { break }
+        t = nodes[t].parent
+        if g.slot[t] == NONE { room += geo.js.max(geo.js.max(nodes[t].pad_x, nodes[t].pad_top), nodes[t].pad_bottom) }
+    }
+    let lane = if g.slot[t] == NONE { 0 } else { g.slot[t] }
+    if room > g.pads[lane] { g.pads[lane] = room }
+    if room > g.end_pad { g.end_pad = room }
+    lane
+}
+
+priv fn read_lanes(nodes: [CNode], edges: [CEdge], dir: Dir, opt: LayeredOptions) -> LaneGraph {
+    let n = nodes.len()
+    let sideways = dir.is_sideways()
+    let lanes: Vec<u64> = []
+    // The graph lists groups last-declared first.
+    for back in 0..n { if nodes[n - 1 - back].parent == NONE && nodes[n - 1 - back].is_group { lanes.push(n - 1 - back) } }
+    let lane_count: u64 = if lanes.len() > 1 { lanes.len() } else { 1 }
+    let g = LaneGraph {
+        sideways, flipped: dir == Dir.BT || dir == Dir.RL, lane_count
+        slot: std.Vec.filled(n, NONE), pads: std.Vec.filled(lane_count, LANE_PAD), end_pad: LANE_PAD, item_of: std.Vec.filled(n, NONE)
+        lanes, opt: opt.clone()
+    }
+    for k in 0..g.lanes.len() { g.slot[g.lanes[k]] = k }
+    let has_child: Vec<bool> = std.Vec.filled(n, false)
+    for node in nodes { if node.parent != NONE { has_child[node.parent] = true } }
+    for i in 0..n {
+        if g.slot[i] != NONE || nodes[i].is_group && has_child[i] { continue }
+        g.item_of[i] = g.real.len()
+        g.real.push(i)
+        g.nodes.push(LNode { w: if sideways { nodes[i].h } else { nodes[i].w }, h: if sideways { nodes[i].w } else { nodes[i].h } })
+    }
+    let seen: Set<u64> = Set.new()
+    for i in 0..edges.len() {
+        let e = edges[i].clone()
+        let a = g.item_of[e.src]
+        let b = g.item_of[e.dst]
+        if a == NONE || b == NONE || a == b { continue }
+        let key = if a < b { a * g.real.len() + b } else { b * g.real.len() + a }
+        if e.label_w > 0.0 || seen.contains(key) { g.step = 2 }
+        seen.insert(key)
+        g.links.push(LEdge { tail: a, head: b, minlen: e.minlen, label_w: if sideways { e.label_h } else { e.label_w }, label_h: if sideways { e.label_w } else { e.label_h } })
+        g.edge_of.push(i)
+    }
+    orient(g.nodes, mut g.links)
+    rank_nodes(mut g.nodes, g.links, g.step)
+    for i in g.real.clone() { g.lane.push(g.find_lane(nodes, i)) }
+    g
+}
+
+/// One way of laying the lanes out: the items, which are the real ones and then a dummy for every rank an edge passes through.
+struct Placing {
+    pad: Vec<f64>
+    rank: Vec<u64> = []
+    lane: Vec<u64> = []
+    size: Vec<f64> = []
+    depth: Vec<f64> = []
+    dummy: Vec<bool> = []
+    max_rank: u64 = 0
+    /// How many ranks each link crosses, its dummies, and the item its label is.
+    span: Vec<u64> = []
+    bends: Vec<Bends> = []
+    label: Vec<u64> = []
+    /// The items above and below each one.
+    above: Vec<Vec<u64>> = []
+    below: Vec<Vec<u64>> = []
+    rows: Vec<Vec<u64>> = []
+    /// Where each item stands across the flow.
+    at: Vec<f64> = []
+    lane_start: Vec<f64> = []
+    head: f64 = 0.0
+    band_start: Vec<f64> = []
+    band_end: Vec<f64> = []
+    length: f64 = 0.0
+}
+
+fn Placing.add(mut p: Placing, rank: u64, lane: u64, size: f64, depth: f64, dummy: bool) {
+    p.rank.push(rank)
+    p.lane.push(lane)
+    p.size.push(size)
+    p.depth.push(depth)
+    p.dummy.push(dummy)
+    p.above.push([])
+    p.below.push([])
+}
+
+fn Placing.join(mut p: Placing, a: u64, b: u64) {
+    p.below[a].push(b)
+    p.above[b].push(a)
+}
+
+/// Lists the items and what joins them. A plain link is a handoff that takes a simple route of its own, and so keeps no room through the
+/// ranks it passes.
+priv fn list_items(g: LaneGraph, plain: [bool], mut p: Placing) {
+    let dummies: u64 = 0
+    for k in 0..g.links.len() {
+        let (a, b) = g.links[k].down_ends()
+        p.span.push(g.nodes[b].rank - g.nodes[a].rank)
+        if !plain[k] { dummies += p.span[k] - 1 }
+    }
+    let direct = dummies > MAX_DUMMIES
+    for k in 0..g.real.len() {
+        p.add(g.nodes[k].rank, g.lane[k], g.nodes[k].w, g.nodes[k].h, false)
+        if g.nodes[k].rank > p.max_rank { p.max_rank = g.nodes[k].rank }
+    }
+    p.bends = std.Vec.filled(g.links.len(), Bends {})
+    p.label = std.Vec.filled(g.links.len(), NONE)
+    for k in 0..g.links.len() {
+        let e = g.links[k].clone()
+        let (a, b) = e.down_ends()
+        if direct || p.span[k] < 2 || plain[k] {
+            p.join(a, b)
+            continue
+        }
+        let ra = p.rank[a]
+        let rb = p.rank[b]
+        let label_rank = NONE
+        if e.label_w > 0.0 {
+            label_rank = ra + (rb - ra) / 2
+            if g.step == 2 && label_rank % 2 == 0 { label_rank -= 1 }
+        }
+        p.bends[k] = Bends { first: p.rank.len(), end: p.rank.len() + p.span[k] - 1 }
+        let prev = a
+        for r in ra + 1..rb {
+            let d = p.rank.len()
+            // The edge crosses from its first lane to its last one evenly along the way.
+            let lane = p.lane[a].to_f64() + geo.js.round((p.lane[b].to_f64() - p.lane[a].to_f64()) * (r - ra).to_f64() / (rb - ra).to_f64())
+            let labelled = r == label_rank
+            p.add(r, lane.to_u64(), if labelled { e.label_w } else { 0.0 }, if labelled { e.label_h } else { 0.0 }, true)
+            if labelled { p.label[k] = d }
+            p.join(prev, d)
+            prev = d
+        }
+        p.join(prev, b)
+    }
+}
+
+/// Order within each rank: by lane first, then by where the item's neighbours sit.
+priv fn order_rows(mut p: Placing) {
+    let total = p.rank.len()
+    p.rows = std.Vec.filled(p.max_rank + 1, [])
+    for i in 0..total { p.rows[p.rank[i]].push(i) }
+    let pos: Vec<f64> = std.Vec.filled(total, 0.0)
+    let key: Vec<f64> = std.Vec.filled(total, 0.0)
+    for r in 0..p.rows.len() {
+        for k in 0..p.rows[r].len() { key[p.rows[r][k]] = k.to_f64() }
+        settle_row(mut p, r, key, mut pos)
+    }
+    if p.max_rank == 0 { return }
+    for sweep in 0..LANE_SWEEPS {
+        for s in 1..p.max_rank + 1 {
+            let down = sweep % 2 == 0
+            let r = if down { s } else { p.max_rank - s }
+            for i in p.rows[r] {
+                let near = if down { p.above[i].clone() } else { p.below[i].clone() }
+                let sum: f64 = 0.0
+                for u in near { sum += pos[u] }
+                key[i] = if near.len() > 0 { sum / near.len().to_f64() } else { pos[i] }
+            }
+            settle_row(mut p, r, key, mut pos)
+        }
+    }
+}
+
+priv fn settle_row(mut p: Placing, r: u64, key: [f64], mut pos: Vec<f64>) {
+    let row = p.rows[r].clone()
+    row.sort_by { a, b => if p.lane[a] != p.lane[b] { p.lane[a].cmp(p.lane[b]) } else if key[a] != key[b] { compare(key[a], key[b]) } else { a.cmp(b) } }
+    for k in 0..row.len() { pos[row[k]] = k.to_f64() }
+    p.rows[r] = row
+}
+
+fn Placing.gap(p: Placing, opt: LayeredOptions, a: u64, b: u64) -> f64 { if p.dummy[a] || p.dummy[b] { opt.edge_sep } else { opt.node_sep } }
+
+/// The items of one rank that share a lane sit side by side as a run.
+fn Placing.runs(p: Placing, r: u64) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    for i in p.rows[r] {
+        let last = out.len()
+        if last > 0 && p.lane[out[last - 1][0]] == p.lane[i] { out[last - 1].push(i) } else { out.push([i]) }
+    }
+    out
+}
+
+fn Placing.run_size(p: Placing, opt: LayeredOptions, run: [u64]) -> f64 {
+    let size = p.size[run[0]]
+    for k in 1..run.len() { size += p.gap(opt, run[k - 1], run[k]) + p.size[run[k]] }
+    size
+}
+
+/// Lane breadth: enough for its fullest rank, and for its title.
+priv fn size_lanes(g: LaneGraph, nodes: [CNode], mut p: Placing) {
+    let breadth: Vec<f64> = std.Vec.filled(g.lane_count, 0.0)
+    p.head = if g.lanes.len() > 0 { LANE_HEAD } else { 0.0 }
+    for k in 0..g.lanes.len() {
+        let lane = nodes[g.lanes[k]]
+        breadth[k] = geo.js.max(0.0, lane.min_w - 2.0 * p.pad[k])
+        if lane.pad_top > p.head { p.head = lane.pad_top }
+    }
+    for r in 0..p.rows.len() {
+        for run in p.runs(r) {
+            let size = p.run_size(g.opt, run)
+            let lane = p.lane[run[0]]
+            if size > breadth[lane] { breadth[lane] = size }
+        }
+    }
+    p.lane_start.push(0.0)
+    for k in 0..g.lane_count { p.lane_start.push(p.lane_start[k] + breadth[k] + 2.0 * p.pad[k]) }
+}
+
+/// Each lane's items start centered, then line up with their neighbours in the same lane as far as the lane and the items beside them
+/// allow.
+priv fn place_across(g: LaneGraph, mut p: Placing) {
+    p.at = std.Vec.filled(p.rank.len(), 0.0)
+    for r in 0..p.rows.len() {
+        for run in p.runs(r) {
+            let lane = p.lane[run[0]]
+            let at = (p.lane_start[lane] + p.pad[lane] + (p.lane_start[lane + 1] - p.pad[lane]) - p.run_size(g.opt, run)) / 2.0
+            for k in 0..run.len() {
+                p.at[run[k]] = at + p.size[run[k]] / 2.0
+                if k + 1 < run.len() { at += p.size[run[k]] + p.gap(g.opt, run[k], run[k + 1]) }
+            }
+        }
+    }
+    if p.max_rank == 0 { return }
+    let want: Vec<f64> = std.Vec.filled(p.rank.len(), 0.0)
+    for pass in 0..4 {
+        for s in 1..p.max_rank + 1 {
+            let down = pass % 2 == 0
+            let r = if down { s } else { p.max_rank - s }
+            for i in p.rows[r] {
+                let sum: f64 = 0.0
+                let count: f64 = 0.0
+                for u in if down { p.above[i].clone() } else { p.below[i].clone() } {
+                    if p.lane[u] != p.lane[i] { continue }
+                    sum += p.at[u]
+                    count += 1.0
+                }
+                want[i] = if count > 0.0 { sum / count } else { p.at[i] }
+            }
+            for run in p.runs(r) { align_run(g.opt, mut p, run, want) }
+        }
+    }
+}
+
+priv fn align_run(opt: LayeredOptions, mut p: Placing, run: [u64], want: [f64]) {
+    let lane = p.lane[run[0]]
+    let floor = p.lane_start[lane] + p.pad[lane]
+    for k in 0..run.len() {
+        let i = run[k]
+        p.at[i] = geo.js.max(want[i], floor + p.size[i] / 2.0)
+        if k + 1 < run.len() { floor = p.at[i] + p.size[i] / 2.0 + p.gap(opt, i, run[k + 1]) }
+    }
+    let ceil = p.lane_start[lane + 1] - p.pad[lane]
+    let k = run.len()
+    while k > 0 {
+        k -= 1
+        let i = run[k]
+        p.at[i] = geo.js.min(p.at[i], ceil - p.size[i] / 2.0)
+        if k > 0 { ceil = p.at[i] - p.size[i] / 2.0 - p.gap(opt, run[k - 1], i) }
+    }
+}
+
+/// The room after each rank, for the links that turn there or are only as long as they were asked to be. Where just plain handoffs and
+/// straight lines pass, the ranks close up, as far as the label of a handoff between them leaves it a line to sit on.
+priv fn rank_gaps(g: LaneGraph, p: Placing, plain: [bool]) -> Vec<f64> {
+    let full = g.opt.rank_sep / g.step.to_f64()
+    if !plain.any({ on => on }) { return std.Vec.filled(p.max_rank + 1, full) }
+    let sep: Vec<f64> = std.Vec.filled(p.max_rank + 1, full / CLOSE)
+    for k in 0..g.links.len() {
+        let e = g.links[k].clone()
+        let (a, b) = e.down_ends()
+        if plain[k] {
+            if e.label_h <= 0.0 || p.span[k] > g.step { continue }
+            let room = geo.js.min(full, (e.label_h + 2.0 * TURN - geo.js.min(p.depth[a], p.depth[b]) / 2.0) / p.span[k].to_f64())
+            for r in p.rank[a]..p.rank[b] { if room > sep[r] { sep[r] = room } }
+            continue
+        }
+        let bends = p.bends[k]
+        if bends.first == NONE || p.span[k] <= g.step * e.minlen {
+            for r in p.rank[a]..p.rank[b] { sep[r] = full }
+            continue
+        }
+        let u = a
+        for d in bends.first..bends.end + 1 {
+            let v = if d < bends.end { d } else { b }
+            if p.lane[u] != p.lane[v] || (p.at[u] - p.at[v]).abs() >= 0.5 { sep[p.rank[u]] = full }
+            u = v
+        }
+    }
+    sep
+}
+
+/// Along the flow: one band per rank, after the lane titles.
+priv fn place_along(g: LaneGraph, mut p: Placing, plain: [bool]) {
+    let sep = rank_gaps(g, p, plain)
+    let at = p.head + g.end_pad
+    for r in 0..p.max_rank + 1 {
+        let depth: f64 = 0.0
+        for i in p.rows[r] { if p.depth[i] > depth { depth = p.depth[i] } }
+        p.band_start.push(at)
+        p.band_end.push(at + depth)
+        at += depth + (if r == p.max_rank { 0.0 } else { sep[r] })
+    }
+    p.length = at + g.end_pad
+}
+
+/// The middle of the rank an item stands in.
+fn Placing.amid(p: Placing, i: u64) -> f64 { (p.band_start[p.rank[i]] + p.band_end[p.rank[i]]) / 2.0 }
+fn Placing.breadth(p: Placing) -> f64 { p.lane_start[p.lane_start.len() - 1] }
+fn Placing.flip(p: Placing, g: LaneGraph, a: f64) -> f64 { if g.flipped { p.head + p.length - a } else { a } }
+
+/// A place across and along the flow, in the drawing.
+fn Placing.point(p: Placing, g: LaneGraph, c: f64, a: f64) -> (f64, f64) { if g.sideways { (p.flip(g, a), c) } else { (c, p.flip(g, a)) } }
+
+/// Moves the nodes to their places, and draws the lanes and the groups inside them around theirs.
+priv fn place_boxes(g: LaneGraph, p: Placing, mut nodes: Vec<CNode>) {
+    for k in 0..g.real.len() {
+        let (x, y) = p.point(g, p.at[k], p.amid(k))
+        nodes[g.real[k]].x = x
+        nodes[g.real[k]].y = y
+    }
+    for k in 0..g.lanes.len() {
+        let i = g.lanes[k]
+        let c = (p.lane_start[k] + p.lane_start[k + 1]) / 2.0
+        let size = p.lane_start[k + 1] - p.lane_start[k]
+        nodes[i].x = if g.sideways { p.length / 2.0 } else { c }
+        nodes[i].y = if g.sideways { c } else { p.length / 2.0 }
+        nodes[i].w = if g.sideways { p.length } else { size }
+        nodes[i].h = if g.sideways { size } else { p.length }
+        nodes[i].pad_top = p.head
+    }
+    // Groups inside a lane are drawn around their members, deepest first.
+    let inner: Vec<(u64, u64)> = []
+    for i in 0..nodes.len() {
+        if !nodes[i].is_group || g.slot[i] != NONE || g.item_of[i] != NONE { continue }
+        let depth: u64 = 0
+        let up = nodes[i].parent
+        while up != NONE && depth < MAX_LANE_HOPS {
+            depth += 1
+            up = nodes[up].parent
+        }
+        inner.push((depth, i))
+    }
+    inner.sort_by { a, b => if a.0 != b.0 { b.0.cmp(a.0) } else { a.1.cmp(b.1) } }
+    let boxes: Vec<Part> = std.Vec.filled(nodes.len(), Part { left: std.f64.INFINITY, top: std.f64.INFINITY, right: std.f64.NEG_INFINITY, bottom: std.f64.NEG_INFINITY })
+    for i in g.real { if nodes[i].parent != NONE && g.slot[nodes[i].parent] == NONE { boxes[nodes[i].parent].include(nodes[i]) } }
+    for (_, i) in inner {
+        let b = boxes[i]
+        if b.left == std.f64.INFINITY { continue }
+        let c = nodes[i]
+        nodes[i].x = (b.left + b.right) / 2.0
+        nodes[i].w = geo.js.max(b.right - b.left + 2.0 * c.pad_x, c.min_w)
+        nodes[i].y = (b.top - c.pad_top + b.bottom + c.pad_bottom) / 2.0
+        nodes[i].h = b.bottom - b.top + c.pad_top + c.pad_bottom
+        if c.parent != NONE && g.slot[c.parent] == NONE { boxes[c.parent].include(nodes[i]) }
+    }
+}
+
+/// The room some nodes take together.
+@derive(Copy)
+struct Part { left: f64, top: f64, right: f64, bottom: f64 }
+
+fn Part.include(mut p: Part, c: CNode) {
+    if c.x - c.w / 2.0 < p.left { p.left = c.x - c.w / 2.0 }
+    if c.y - c.h / 2.0 < p.top { p.top = c.y - c.h / 2.0 }
+    if c.x + c.w / 2.0 > p.right { p.right = c.x + c.w / 2.0 }
+    if c.y + c.h / 2.0 > p.bottom { p.bottom = c.y + c.h / 2.0 }
+}
+
+/// Routes each edge through the ranks it passes.
+priv fn route_ranked(g: LaneGraph, p: Placing, nodes: [CNode], mut edges: Vec<CEdge>) {
+    let axis: f64 = if g.sideways { 1.0 } else { 0.0 }
+    for i in 0..edges.len() { edges[i].route = [] }
+    for k in 0..g.links.len() {
+        let (a, b) = g.links[k].down_ends()
+        let i = g.edge_of[k]
+        let ra = p.rank[a]
+        let rb = p.rank[b]
+        let points: Vec<(f64, f64)> = [(p.at[a], p.band_end[ra] - (p.band_end[ra] - p.band_start[ra] - p.depth[a]) / 2.0)]
+        for d in p.bends[k].first..p.bends[k].end {
+            let r = p.rank[d]
+            points.push((p.at[d], p.band_start[r]))
+            if p.band_end[r] > p.band_start[r] { points.push((p.at[d], p.band_end[r])) }
+        }
+        points.push((p.at[b], p.band_start[rb] + (p.band_end[rb] - p.band_start[rb] - p.depth[b]) / 2.0))
+        let route: Vec<f64> = []
+        for (c, along) in points {
+            let (x, y) = p.point(g, c, along)
+            push_all(mut route, [x, y, axis])
+        }
+        if g.links[k].reversed { reverse_route(mut route, 3) }
+        let label = p.label[k]
+        if label != NONE {
+            let (x, y) = p.point(g, p.at[label], p.amid(label))
+            edges[i].label_x = x
+            edges[i].label_y = y
+        } else {
+            edges[i].label_x = (route[0] + route[route.len() - 3]) / 2.0
+            edges[i].label_y = (route[1] + route[route.len() - 2]) / 2.0
+        }
+        edges[i].route = route
+    }
+    // An edge that starts or ends at a lane or a group runs straight to its border.
+    for i in 0..edges.len() {
+        if edges[i].route.len() > 0 || edges[i].src == edges[i].dst { continue }
+        let a = nodes[edges[i].src]
+        let b = nodes[edges[i].dst]
+        let (ax, ay) = lane_border(a, b)
+        let (bx, by) = lane_border(b, a)
+        let flat: f64 = if (bx - ax).abs() > (by - ay).abs() { 1.0 } else { 0.0 }
+        edges[i].route = [ax, ay, flat, bx, by, flat]
+        edges[i].label_x = (ax + bx) / 2.0
+        edges[i].label_y = (ay + by) / 2.0
+    }
+}
+
+/// The point where the line from one box's center to another's leaves the first box. When the other center is inside the box, the point is
+/// on the nearest side instead.
+priv fn lane_border(from: CNode, to: CNode) -> (f64, f64) {
+    let dx = to.x - from.x
+    let dy = to.y - from.y
+    let hw = geo.js.max(from.w / 2.0, 0.5)
+    let hh = geo.js.max(from.h / 2.0, 0.5)
+    if dx.abs() < hw && dy.abs() < hh {
+        return if hw - dx.abs() < hh - dy.abs() { (from.x + (if dx < 0.0 { -hw } else { hw }), to.y) } else { (to.x, from.y + (if dy < 0.0 { -hh } else { hh })) }
+    }
+    let scale = geo.js.min(if dx != 0.0 { hw / dx.abs() } else { std.f64.INFINITY }, if dy != 0.0 { hh / dy.abs() } else { std.f64.INFINITY })
+    (from.x + dx * scale, from.y + dy * scale)
+}
+
+struct Placed { size: CompoundResult, routed: Vec<bool>, margins: Vec<bool>, work: f64 }
+
+/// Lays the ranked items out and routes the links.
+priv fn place_lanes(g: LaneGraph, mut nodes: Vec<CNode>, mut edges: Vec<CEdge>, plain: [bool], margins: [bool]) -> Placed {
+    let p = Placing { pad: [] }
+    for k in 0..g.lane_count { p.pad.push(if margins[k] { geo.js.max(g.pads[k], MARGIN) } else { g.pads[k] }) }
+    list_items(g, plain, mut p)
+    order_rows(mut p)
+    size_lanes(g, nodes, mut p)
+    place_across(g, mut p)
+    place_along(g, mut p, plain)
+    place_boxes(g, p, mut nodes)
+    route_ranked(g, p, nodes, mut edges)
+    let points: u64 = 0
+    for e in edges { points += e.route.len() / 3 }
+    let work = g.links.len() * (g.real.len() + edges.len() + points)
+    let used: Vec<bool> = std.Vec.filled(g.lane_count, false)
+    let routed = if work <= ROUTE_BUDGET { route_handoffs(g, p, mut edges, work <= ROUTE_BUDGET / RELAY, mut used) } else { std.Vec.filled(g.links.len(), false) }
+    let size = if g.sideways { CompoundResult { width: p.length, height: p.breadth() } } else { CompoundResult { width: p.breadth(), height: p.length } }
+    Placed { size, routed, margins: used, work: work.to_f64() }
+}
+
+fn lane_layout(mut nodes: Vec<CNode>, mut edges: Vec<CEdge>, dir: Dir, opt: LayeredOptions) -> CompoundResult {
+    if nodes.len() == 0 { return CompoundResult {} }
+    let g = read_lanes(nodes, edges, dir, opt)
+    let none: Vec<bool> = std.Vec.filled(g.links.len(), false)
+    let plain = none.clone()
+    let margins: Vec<bool> = std.Vec.filled(g.lane_count, false)
+    let placed = place_lanes(g, mut nodes, mut edges, plain, margins)
+    // A handoff that was given a simple route needs no room kept for it through the ranks it passes, so the lanes are laid out again
+    // without it. A handoff that then loses its route goes back to the ranked one. Routing is most of the work, so a large graph is
+    // laid out once.
+    for round in 0..ROUTE_ROUNDS {
+        if placed.work > (ROUTE_BUDGET / RELAY).to_f64() { break }
+        let next = placed.routed.clone()
+        if round > 0 { for k in 0..next.len() { next[k] = next[k] && plain[k] } }
+        if next.view_of() == plain.view_of() && placed.margins.view_of() == margins.view_of() { break }
+        plain = next
+        margins = placed.margins.clone()
+        placed = place_lanes(g, mut nodes, mut edges, plain, margins)
+    }
+    let lost = false
+    for k in 0..plain.len() { if plain[k] && !placed.routed[k] { lost = true } }
+    if lost { placed = place_lanes(g, mut nodes, mut edges, none, std.Vec.filled(g.lane_count, false)) }
+    placed.size
+}
