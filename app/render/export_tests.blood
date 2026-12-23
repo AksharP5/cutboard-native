@@ -62,14 +62,15 @@ priv fn with_readable_scene(svg: str) -> str fails { BadSceneImage } {
 priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
 priv fn is_numeric(c: u8) -> bool { is_digit(c) || c == '.' || c == 'e' || c == '-' || c == '+' }
 
-/// The number around position `at`, and where it ends.
-priv fn number_around(d: [u8], at: u64) -> Option<(f64, u64)> {
+/// The number around position `at`, where it ends, and whether chance made it.
+priv fn number_around(d: [u8], at: u64) -> Option<(f64, u64, bool)> {
     let from = at
     while from > 0 && is_numeric(d[from - 1]) { from -= 1 }
     let to = at
     while to < d.len() && is_numeric(d[to]) { to += 1 }
     let x = std.num.parse_f64(std.bytes.to_str(d[from..to]) ?? "") catch { _ => return .None }
-    .Some((x, to))
+    let label = b"\"versionNonce\": "
+    .Some((x, to, from > label.len() && d[from - label.len()..from] == label))
 }
 
 /// Where two texts differ in more than the last digits of a number: the sines of V8, which made the fixtures, aren't
@@ -83,9 +84,9 @@ priv fn first_difference(a: [u8], b: [u8]) -> Option<u64> {
             k += 1
             continue
         }
-        let (x, x_end) = number_around(a, i) ?? return .Some(i)
-        let (y, y_end) = number_around(b, k) ?? return .Some(i)
-        if !((x - y).abs() <= 1e-9 * geo.js.max(1.0, x.abs())) { return .Some(i) }
+        let (x, x_end, is_random) = number_around(a, i) ?? return .Some(i)
+        let (y, y_end, _) = number_around(b, k) ?? return .Some(i)
+        if !is_random && !((x - y).abs() <= 1e-9 * geo.js.max(1.0, x.abs())) { return .Some(i) }
         i = x_end
         k = y_end
     }

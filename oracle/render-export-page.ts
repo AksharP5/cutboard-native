@@ -2,12 +2,23 @@
 import { getFontString } from "@excalidraw/common";
 import { exportScene, serializeSvg } from "@excalidraw/excalidraw/scene/export";
 
-const base64 = async (blob: Blob) =>
-  new Promise<string>((resolve) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result).replace(/^.*?,/, ""));
-    reader.readAsDataURL(blob);
-  });
+/** Reading a real blob takes seconds of the page's virtual time, sometimes all of it. */
+class MemoryBlob {
+  bytes: Uint8Array;
+  constructor(parts: (MemoryBlob | Uint8Array | ArrayBuffer)[]) {
+    const all = parts.map((part) => (part instanceof MemoryBlob ? part.bytes : new Uint8Array(part as ArrayBuffer)));
+    this.bytes = new Uint8Array(all.reduce((sum, part) => sum + part.length, 0));
+    all.reduce((at, part) => (this.bytes.set(part, at), at + part.length), 0);
+  }
+  slice(from?: number, to?: number) { return new MemoryBlob([this.bytes.slice(from, to)]); }
+  async arrayBuffer() { return this.bytes.slice().buffer; }
+}
+Reflect.set(globalThis, "Blob", MemoryBlob);
+HTMLCanvasElement.prototype.toBlob = function (callback, type, quality) {
+  const [, data] = this.toDataURL(type, quality).split(",");
+  callback(new MemoryBlob([Uint8Array.from(atob(data!), (c) => c.charCodeAt(0))]) as unknown as Blob);
+};
+const base64 = ({ bytes }: MemoryBlob) => btoa(Array.from(bytes, (byte) => String.fromCharCode(byte)).join(""));
 
 /** Loads an SVG as a picture and draws it on white, as a viewer would. */
 const drawSvg = async (svg: string) => {
@@ -24,11 +35,7 @@ const drawSvg = async (svg: string) => {
   return canvas.toDataURL("image/png").slice(22);
 };
 
-// The original takes seconds of the page's virtual time, and so do blobs.
-HTMLCanvasElement.prototype.toBlob = function (callback, type, quality) {
-  const [, data] = this.toDataURL(type, quality).split(",");
-  callback(new Blob([Uint8Array.from(atob(data!), (c) => c.charCodeAt(0))], { type }));
-};
+Date.now = () => 1;
 Reflect.set(globalThis, "EXCALIDRAW_EXPORT_SOURCE", "https://excalidraw.com");
 Reflect.set(globalThis, "run", async (cases: any[]) => {
   const out: unknown[] = [];
@@ -40,15 +47,14 @@ Reflect.set(globalThis, "run", async (cases: any[]) => {
     for (const e of c.doc.elements) if (e.type === "text") await document.fonts.load(getFontString(e), e.text);
     await document.fonts.load("20px Helvetica", "a");
     const { frame, ...config } = c.config;
-    const isPlain = c.type === "png" && !config.embedScene;
     const exported: any = await exportScene({
-      type: isPlain ? "canvas" : c.type, data: c.doc,
+      type: c.type, data: c.doc,
       config: {
         ...config, environment: { loadFonts: async () => {} }, exportingFrame: c.doc.elements.find((e: any) => e.id === frame) ?? null,
         ...(c.type === "svg" ? { skipInliningFonts: true } : {}),
       },
     } as any);
-    out.push(c.type === "svg" ? serializeSvg(exported) : isPlain ? exported.toDataURL("image/png").slice(22) : await base64(exported));
+    out.push(c.type === "svg" ? serializeSvg(exported) : base64(exported));
   }
   return out;
 });

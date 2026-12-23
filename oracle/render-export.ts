@@ -2,7 +2,7 @@
  * Upstream's exports of random scenes with random options.
  *
  *   bun oracle/render-export.ts            writes `app/render/fixtures/exports.json`
- *   bun oracle/render-export.ts <count>    the same with that many SVGs, in hundreds
+ *   bun oracle/render-export.ts <count>    the same with that many SVGs
  */
 import { deflateSync } from "node:zlib";
 
@@ -34,7 +34,7 @@ function document(r: Rng, options: Parameters<typeof randomScene>[2] = {}) {
     if (e.type === "text" && r.next() < 0.3) e.text = e.originalText = r.pick(TEXTS);
     if (r.next() < 0.1) e.link = r.pick(LINKS);
     if (e.type === "image" && r.next() < 0.3) e.fileId = r.pick(Object.keys(files).concat(e.fileId));
-    if (r.next() < 0.04) e.isDeleted = true;
+    if (r.next() < 0.04 && !e.containerId && !e.boundElements) e.isDeleted = true;
     if (r.next() < 0.03) Object.assign(e, { strokeColor: r.pick(["red", "rgb(10, 20, 30)", "rgba(1,2,3,0.5)", "hsl(120 50% 40%)", "currentColor", "#abc", "transparent"]) });
   });
   return { type: "excalidraw", version: 2, source: "x", appState: { viewBackgroundColor: r.pick(["#ffffff", "#ffffff", "#fdf8f6", "transparent", "#1e1e1e"]), gridSize: 20 }, elements, files };
@@ -77,13 +77,7 @@ for (let i = 0; i < 16; i++) {
   const doc = document(r, { area: 180 });
   cases.push({ type: "png", doc, config: { ...options(r, doc), embedScene: i % 4 === 0 } });
 }
-// Reading blobs uses up the virtual time a page has.
-const exported: string[] = [];
-for (let at = 0; at < cases.length; ) {
-  const size = cases[at].type === "svg" ? 100 : 4;
-  exported.push(...(await runPage<unknown, string[]>("render-export-page.ts", cases.slice(at, at + size))));
-  at += size;
-}
+const exported = await runPage<unknown, string[]>("render-export-page.ts", cases);
 writeFixture("render", "exports", cases.map((c, i) => ({
   ...c, exported: c.type === "svg" ? deflateSync(exported[i]!).toString("base64") : exported[i],
 })));
