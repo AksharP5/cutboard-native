@@ -46,7 +46,7 @@ fn Svg.read_class(s: Svg, group: u64, mut ids: NewIds, mut out: ClassChart) {
         texts.append_move(annotations.clone())
         if title != NONE { texts.push(title) }
     }
-    for element in texts { out.texts.push(s.class_text(element, group_id, mut ids)) }
+    for element in texts { out.texts.push(s.grouped_text(element, group_id, mut ids)) }
     let e = if annotations.is_empty() {
         container_skeleton(.Rectangle, id, area, join(s.text_lines(title), "\n"), .Some(s.font_size(title, FONT_SIZE)), s.style_color(title, "fill"), group_id, .Top)
     } else {
@@ -61,17 +61,25 @@ fn Svg.read_class(s: Svg, group: u64, mut ids: NewIds, mut out: ClassChart) {
             out.lines.push(DrawnLine { start: line.start, end: line.end, id: ids.next(), color: stroke.clone(), width: e.stroke_width, style: e.stroke_style, group: group_id.clone() })
         }
     }
-    for member in s.all(group, ".pele-member") { out.texts.push(s.class_text(member, group_id, mut ids)) }
+    for member in s.all(group, ".pele-member") { out.texts.push(s.grouped_text(member, group_id, mut ids)) }
     out.boxes.push(e)
     out.class_at.insert(id, area)
 }
 
-/// A text of a class, in its group.
-fn Svg.class_text(s: Svg, element: u64, group: str, mut ids: NewIds) -> DrawnText {
+/// A text of a shape, in its group.
+fn Svg.grouped_text(s: Svg, element: u64, group: str, mut ids: NewIds) -> DrawnText {
     let t = s.text_block(element, FONT_SIZE)
     t.id = ids.next()
     t.group = group.clone()
     t
+}
+
+/// Edges by the number their id ends with.
+fn Svg.numbered_edges(s: Svg, selector: str) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    let edges = s.by_id(selector)
+    for i in 0..edges.ids.len() { if rx("_(\\d+)$$").find(edges.ids[i]) is .Some(m) { out.insert(m.text(edges.ids[i], 1), edges.nodes[i]) } }
+    out
 }
 
 /// Relations, and the labels of those from a class to itself: small loops, which their labels would cover, so these are put where Pele
@@ -80,9 +88,7 @@ fn Svg.read_relations(s: Svg, db: ClassDb, mut out: ClassChart) -> Vec<DrawnText
     let labels = s.by_id("g.pele-edge-label[data-id]")
     let loops: Vec<DrawnText> = []
     // Relation ids end with the relation's place, counted from 1.
-    let edges = s.by_id("g.pele-edge.pele-relation[data-id]")
-    let groups: Map<str, u64> = Map.new()
-    for i in 0..edges.ids.len() { if rx("_(\\d+)$$").find(edges.ids[i]) is .Some(m) { groups.insert(m.text(edges.ids[i], 1), edges.nodes[i]) } }
+    let groups = s.numbered_edges("g.pele-edge.pele-relation[data-id]")
     for i in 0..db.relations.len() {
         let r = db.relations[i]
         let group = groups.lookup("${i + 1}") ?? NONE

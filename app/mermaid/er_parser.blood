@@ -1,0 +1,221 @@
+/// Reads an ER diagram's statements. Port of Pele's `diagrams/er/parser.ts`.
+namespace mermaid
+
+const ER_NAME: str = "'UNICODE_TEXT', 'NUM', 'ENTITY_NAME', 'DECIMAL_NUM', 'ENTITY_ONE'"
+const ER_LINE: str = "'EOF', 'NEWLINE', 'title', 'acc_title', 'acc_descr', 'acc_descr_multiline_value', 'SUBGRAPH', 'direction_tb', 'direction_bt', 'direction_rl', 'direction_lr', 'CLASSDEF', 'CLASS', 'STYLE', "
+
+/// A subgraph being read, and the value of every statement in it as Mermaid's grammar gives them: besides entity names that is
+/// accessibility text and the keywords `style`, `class` and `classDef`.
+struct ErFrame { id: str = "", title: str = "", list: Vec<DocItem> = [] }
+
+struct ErParser { c: Cursor<ErToken>, db: ErDb, frames: Vec<ErFrame> = [] }
+
+fn ErToken.is_name(t: ErToken) -> bool { t is .UnicodeText | .EntityName | .Num | .DecimalNum | .EntityOne }
+fn ErToken.is_style(t: ErToken) -> bool { t is .StyleText | .Num | .Colon | .Brkt }
+
+fn ErToken.cardinality(t: ErToken) -> Option<ErCardinality> {
+    match t {
+        .ZeroOrOne => .Some(.ZeroOrOne)
+        .ZeroOrMore => .Some(.ZeroOrMore)
+        .OneOrMore => .Some(.OneOrMore)
+        .OnlyOne => .Some(.OnlyOne)
+        .MdParent => .Some(.MdParent)
+        _ => .None
+    }
+}
+
+fn ErParser.kind(p: ErParser) -> ErToken { p.c.kind() }
+
+fn ErParser.separator(mut p: ErParser) fails { Fault } {
+    if !(p.kind() is .Newline | .Semi | .Eof) { fail p.c.wrong("'EOF', 'NEWLINE', 'SEMI'") }
+    p.c.i += 1
+}
+
+fn ErParser.name(mut p: ErParser) -> str fails { Fault } {
+    if !p.kind().is_name() { fail p.c.wrong(ER_NAME) }
+    let quoted = p.kind() is .EntityName
+    let text = p.c.take()
+    if quoted { text[1..text.len() - 1].clone() } else { text }
+}
+
+fn ErParser.ids(mut p: ErParser) -> Vec<str> fails { Fault } {
+    let out: Vec<str> = []
+    while true {
+        if !(p.kind() is .UnicodeText | .StyleText) { fail p.c.wrong("'UNICODE_TEXT', 'STYLE_TEXT'") }
+        out.push(p.c.take())
+        if !p.c.eat(.Comma) { break }
+    }
+    out
+}
+
+fn ErParser.styles(mut p: ErParser) -> Vec<str> fails { Fault } {
+    let out: Vec<str> = []
+    while true {
+        if !p.kind().is_style() { fail p.c.wrong("'STYLE_TEXT', 'COLON', 'NUM', 'BRKT'") }
+        let s = p.c.take()
+        while p.kind().is_style() { s.push(p.c.take()) }
+        out.push(s)
+        if !p.c.eat(.Comma) { break }
+    }
+    out
+}
+
+/// The classes after `:::`, if any.
+fn ErParser.classes(mut p: ErParser) -> Vec<str> fails { Fault } { if p.c.eat(.StyleSeparator) { p.ids()? } else { [] } }
+
+fn ErParser.role(mut p: ErParser) -> str fails { Fault } {
+    if !(p.kind() is .Word | .EntityName | .UnicodeText) { fail p.c.wrong("'UNICODE_TEXT', 'ENTITY_NAME', 'WORD'") }
+    let bare = p.kind() is .UnicodeText
+    let text = p.c.take()
+    if bare { text } else { text[1..text.len() - 1].clone() }
+}
+
+fn ErParser.is_char(p: ErParser, c: str) -> bool { p.kind() is .Char && p.c.t.texts[p.c.i] == c }
+
+/// The attributes in braces, when they are there.
+fn ErParser.block(mut p: ErParser) -> Vec<ErAttribute> fails { Fault } {
+    let out: Vec<ErAttribute> = []
+    if !p.c.eat(.BlockStart) || p.c.eat(.BlockStop) { return out }
+    while !p.c.eat(.BlockStop) {
+        let type_name = p.c.expect(.AttributeWord)?
+        if p.is_char("?") { type_name.push(p.c.take()) }
+        if !(p.kind() is .AttributeWord) { fail p.c.wrong(if type_name.ends_with("?") { "'ATTRIBUTE_WORD'" } else { "'ATTRIBUTE_WORD', '?'" }) }
+        let a = ErAttribute { type_name, name: p.c.take() }
+        if p.kind() is .AttributeKey {
+            a.keys.push(p.c.take())
+            while p.is_char(",") {
+                p.c.i += 1
+                a.keys.push(p.c.expect(.AttributeKey)?)
+            }
+        }
+        if p.c.optional(.Comment) is .Some(text) { a.comment = text[1..text.len() - 1].clone() }
+        out.push(a)
+    }
+    out
+}
+
+fn ErParser.entity_statement(mut p: ErParser) -> Vec<str> fails { Fault } {
+    let a = p.name()?
+    let alias = ""
+    let named = p.c.eat(.Sqs)
+    if named {
+        alias = p.name()?
+        p.c.expect(.Sqe)?
+    }
+    let classes = p.classes()?
+    if !named && p.kind().cardinality() is .Some(card_b) {
+        p.c.i += 1
+        if !(p.kind() is .Identifying | .NonIdentifying) { fail p.c.wrong("'NON_IDENTIFYING', 'IDENTIFYING'") }
+        let identifying = p.kind() is .Identifying
+        p.c.i += 1
+        let .Some(card_a) = p.kind().cardinality() else { fail p.c.wrong("'ZERO_OR_ONE', 'ZERO_OR_MORE', 'ONE_OR_MORE', 'ONLY_ONE', 'MD_PARENT'") }
+        p.c.i += 1
+        let b = p.name()?
+        let classes_b = p.classes()?
+        p.c.expect(.Colon)?
+        let role = p.role()?
+        p.db.add_entity(a)
+        p.db.add_entity(b)
+        p.db.relationships.push(ErRelationship { a: p.db.end_id(a), role, b: p.db.end_id(b), card_a, card_b, identifying })
+        p.db.set_class([a.clone()], classes)
+        p.db.set_class([b.clone()], classes_b)
+        return [a, b]
+    }
+    let attributes = p.block()?
+    let k = p.db.add_entity(a, alias)
+    p.db.entities[k].attributes.append_move(attributes)
+    p.db.set_class([a.clone()], classes)
+    [a]
+}
+
+/// Records what a statement in a subgraph gives.
+fn ErParser.note(mut p: ErParser, move item: DocItem) { if p.frames.len() > 0 { p.frames[p.frames.len() - 1].list.push(move item) } }
+
+fn ErParser.subgraph_statement(mut p: ErParser) fails { Fault } {
+    let id = p.name()?
+    let title = id.clone()
+    if p.c.eat(.Sqs) {
+        title = p.name()?
+        while p.kind().is_name() { title.push(" ${p.name()?}") }
+        p.c.expect(.Sqe)?
+    }
+    p.separator()?
+    p.frames.push(ErFrame { id, title })
+}
+
+fn ErParser.end_statement(mut p: ErParser) {
+    let k = p.frames.len() - 1
+    let id = p.db.add_subgraph(p.frames[k].id, p.frames[k].list, p.frames[k].title)
+    p.frames.truncate(k)
+    p.note(.Text(id))
+}
+
+fn ErParser.set_descr(mut p: ErParser, raw: str) {
+    let value = trim(raw)
+    set_accessible_descr(mut p.db.acc, value)
+    p.note(.Text(value))
+}
+
+fn ErParser.statement(mut p: ErParser) fails { Fault } {
+    let t = p.kind()
+    let nested = !p.frames.is_empty()
+    match t {
+        .EndKw => {
+            if !nested { fail p.c.wrong("$ER_LINE$ER_NAME") }
+            p.c.i += 1
+            p.end_statement()
+        }
+        .Subgraph => {
+            p.c.i += 1
+            p.subgraph_statement()?
+        }
+        .AccTitle => {
+            p.c.i += 1
+            let value = trim(p.c.expect(.AccTitleValue)?)
+            p.db.acc.title = value.clone()
+            p.note(.Text(value))
+        }
+        .AccDescr => {
+            p.c.i += 1
+            p.set_descr(p.c.expect(.AccDescrValue)?)
+        }
+        .AccDescrMultilineValue => p.set_descr(p.c.take())
+        .DirectionTb | .DirectionBt | .DirectionRl | .DirectionLr => {
+            p.c.i += 1
+            let dir = match t {
+                .DirectionTb => "TB"
+                .DirectionBt => "BT"
+                .DirectionRl => "RL"
+                _ => "LR"
+            }
+            if nested { p.note(.Dir(dir)) } else { p.db.direction = dir }
+        }
+        .Class => {
+            let word = p.c.take()
+            let ids = p.ids()?
+            let names = p.ids()?
+            p.db.set_class(ids, names)
+            p.note(.Text(word))
+        }
+        .Classdef | .Style => {
+            let word = p.c.take()
+            let ids = p.ids()?
+            let styles = p.styles()?
+            p.separator()?
+            if t is .Style { p.db.add_styles(ids, styles) } else { p.db.add_class(ids, styles) }
+            p.note(.Text(word))
+        }
+        _ => {
+            if !t.is_name() { fail p.c.wrong("${if nested { "'END', " } else { "" }}$ER_LINE$ER_NAME") }
+            for name in p.entity_statement()? { p.note(.Text(name.clone())) }
+        }
+    }
+}
+
+fn parse_er(source: str, title: str) -> ErDb fails { Fault } {
+    let p = ErParser { c: Cursor { t: tokenize_er(source), invalid: .Invalid }, db: ErDb { title: title.clone() } }
+    p.c.expect(.ErDiagram)?
+    while !p.c.eat(.Eof) { if !p.c.eat(.Newline) { p.statement()? } }
+    if !p.frames.is_empty() { fail p.c.wrong("'END', $ER_LINE$ER_NAME") }
+    p.db
+}

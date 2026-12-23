@@ -87,11 +87,27 @@ fn Scan.line_end<K, S>(l: Scan<K, S>) -> u64 {
     q
 }
 
+/// A `direction` statement, which takes its whole line from any place before the word on. No such statement starts before `failed`.
+fn Scan.direction<K: std.Copy, S>(mut l: Scan<K, S>, mut failed: u64, words: [(str, K)], flags: str = "") -> bool {
+    if l.p < failed { return false }
+    let end = l.line_end()
+    let line = l.src[l.p..end]
+    if if flags.is_empty() { line.contains("direction") } else { std.text.lower(line).contains("direction") } {
+        for (name, kind) in words {
+            let e = rx(".*direction\\s+$name[^\\n]*", flags).end_at(l.src, l.p)
+            if e >= 0 { return l.emit(kind, e.to_u64()) }
+        }
+    }
+    failed = end + 1
+    false
+}
+
 /// The name Mermaid's grammar gives a token, as its messages show it, from how its variant shows: `ClassToken.ClassDiagram` is `CLASS_DIAGRAM`, and
 /// the ones it writes in lower case stay so.
 priv fn grammar_name(shown: str) -> str {
     let variant = shown[(last_index_of(shown, ".") + 1).to_u64()..]
     if variant == "End" { return "$$end" }
+    if variant == "EndKw" { return "END" }
     let lower = variant.starts_with("Acc") || variant.starts_with("Direction")
     let out: Vec<u8> = []
     let b: [u8] = variant
@@ -111,7 +127,9 @@ fn Cursor.kind<K: std.Copy>(c: Cursor<K>, ahead: u64 = 0) -> K { c.t.kinds[c.i +
 fn Cursor.wrong<K: std.Copy + std.Eq + std.Show>(c: Cursor<K>, expected: str) -> Fault {
     let kind = c.t.kinds[c.i]
     if kind == c.invalid { return lexical_fault(c.t.starts[c.i]) }
-    syntax_fault(c.t.starts[c.i], "Expecting $expected, got '${grammar_name("$kind")}'")
+    let name = grammar_name("$kind")
+    // A character no rule names is shown as itself.
+    syntax_fault(c.t.starts[c.i], "Expecting $expected, got '${if name == "CHAR" { c.t.texts[c.i].clone() } else { name }}'")
 }
 
 fn Cursor.take<K: std.Copy>(mut c: Cursor<K>) -> str {
