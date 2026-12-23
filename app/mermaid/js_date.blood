@@ -1,0 +1,415 @@
+/// JavaScript's `Date`, as Gantt charts use it: calendar fields of a time, and `Date.parse`. Times are milliseconds since 1970, NaN for an invalid
+/// date. There is no time zone here: local time is taken to be UTC, so days all have 24 hours.
+namespace mermaid
+
+const SECOND_MS: f64 = 1000.0
+const MINUTE_MS: f64 = 60_000.0
+const HOUR_MS: f64 = 3_600_000.0
+const DAY_MS: f64 = 86_400_000.0
+
+/// The calendar fields of a time. Months count from 0, and weekdays from Sunday.
+@derive(Copy)
+struct DateFields { year: f64, month: f64, day: f64, weekday: f64, hours: f64, minutes: f64, seconds: f64, ms: f64 }
+
+/// What `a % b` leaves with a `b` above 0, never negative.
+priv fn modulo(a: f64, b: f64) -> f64 { a - std.f64.floor(a / b) * b }
+
+/// Days from 1970 to the first day of a month, by the usual count of days from March on in eras of 400 years.
+priv fn month_start(year: f64, month: f64) -> f64 {
+    let y = year + std.f64.floor(month / 12.0)
+    let m = modulo(month, 12.0)
+    let shifted = if m < 2.0 { y - 1.0 } else { y }
+    let era = std.f64.floor(shifted / 400.0)
+    let of_era = shifted - era * 400.0
+    let of_year = std.f64.floor((153.0 * (if m < 2.0 { m + 10.0 } else { m - 2.0 }) + 2.0) / 5.0)
+    era * 146_097.0 + of_era * 365.0 + std.f64.floor(of_era / 4.0) - std.f64.floor(of_era / 100.0) + of_year - 719_468.0
+}
+
+/// `TimeClip`: no date is further than 100 million days from 1970.
+priv fn time_clip(t: f64) -> f64 { if t.abs() <= 8.64e15 { std.f64.trunc(t) + 0.0 } else { std.f64.NAN } }
+
+/// A time from fields that may be out of range, or not whole.
+fn time_of(year: f64, month: f64, day: f64, hours: f64 = 0.0, minutes: f64 = 0.0, seconds: f64 = 0.0, ms: f64 = 0.0) -> f64 {
+    let days = month_start(std.f64.trunc(year), std.f64.trunc(month)) + std.f64.trunc(day) - 1.0
+    time_clip(days * DAY_MS + std.f64.trunc(hours) * HOUR_MS + std.f64.trunc(minutes) * MINUTE_MS + std.f64.trunc(seconds) * SECOND_MS + std.f64.trunc(ms))
+}
+
+/// `new Date(year, ...)`, which takes the years 0 to 99 for the 1900s.
+fn new_date(year: f64, month: f64, day: f64, hours: f64 = 0.0, minutes: f64 = 0.0, seconds: f64 = 0.0, ms: f64 = 0.0) -> f64 {
+    let whole = std.f64.trunc(year)
+    time_of(if whole >= 0.0 && whole <= 99.0 { 1900.0 + whole } else { year }, month, day, hours, minutes, seconds, ms)
+}
+
+fn date_fields(t: f64) -> DateFields {
+    let days = std.f64.floor(t / DAY_MS)
+    let rest = t - days * DAY_MS
+    let z = days + 719_468.0
+    let era = std.f64.floor(z / 146_097.0)
+    let of_era = z - era * 146_097.0
+    let years = std.f64.floor((of_era - std.f64.floor(of_era / 1460.0) + std.f64.floor(of_era / 36_524.0) - std.f64.floor(of_era / 146_096.0)) / 365.0)
+    let of_year = of_era - (365.0 * years + std.f64.floor(years / 4.0) - std.f64.floor(years / 100.0))
+    let m = std.f64.floor((5.0 * of_year + 2.0) / 153.0)
+    let month = if m < 10.0 { m + 2.0 } else { m - 10.0 }
+    DateFields {
+        year: years + era * 400.0 + (if month < 2.0 { 1.0 } else { 0.0 }), month, day: of_year - std.f64.floor((153.0 * m + 2.0) / 5.0) + 1.0
+        weekday: modulo(days + 4.0, 7.0), hours: std.f64.floor(rest / HOUR_MS), minutes: modulo(std.f64.floor(rest / MINUTE_MS), 60.0)
+        seconds: modulo(std.f64.floor(rest / SECOND_MS), 60.0), ms: modulo(rest, SECOND_MS)
+    }
+}
+
+/// `setFullYear`, `setMonth` and `setDate` at once, keeping the time of day.
+fn with_date(t: f64, year: f64, month: f64, day: f64) -> f64 { time_clip(time_of(year, month, day) + modulo(t, DAY_MS)) }
+
+/// `setHours(0, 0, 0, 0)`.
+fn start_of_day(t: f64) -> f64 { std.f64.floor(t / DAY_MS) * DAY_MS }
+
+@derive(Copy, Eq)
+enum DateTokenKind { End, Number, Symbol, Space, Word, Unknown }
+
+/// A piece of a date: a number with its count of digits, a symbol, or a word by its first three letters, padded with spaces.
+struct DateToken { kind: DateTokenKind, number: f64 = 0.0, len: u64 = 0, symbol: u8 = 0, word: str = "" }
+
+priv fn next_date_token(text: str, mut i: u64) -> DateToken {
+    let b: [u8] = text
+    if i >= b.len() || b[i] == 0 { return DateToken { kind: .End } }
+    let from = i
+    if is_digit(b[i]) {
+        while at(b, i) == '0' { i += 1 }
+        let n: f64 = 0.0
+        let digits: u64 = 0
+        while is_digit(at(b, i)) {
+            if digits < 9 { n = n * 10.0 + (b[i] - '0').to_f64() }
+            digits += 1
+            i += 1
+        }
+        return DateToken { kind: .Number, number: n, len: i - from }
+    }
+    if is_space(b, i) {
+        i += space_len(b, i)
+        return DateToken { kind: .Space }
+    }
+    if b[i] >= 'A' {
+        while i < b.len() && b[i] >= 'A' && !is_space(b, i) { i += char_len(b, i) }
+        let word = std.text.lower(text[from..i])
+        return DateToken { kind: .Word, word, len: units(text[from..i]) }
+    }
+    if b[i] == '(' {
+        let depth: u64 = 0
+        while i < b.len() {
+            if b[i] == '(' { depth += 1 }
+            if b[i] == ')' { depth -= 1 }
+            i += 1
+            if depth == 0 { break }
+        }
+        return DateToken { kind: .Unknown }
+    }
+    i += 1
+    DateToken { kind: .Symbol, symbol: b[from] }
+}
+
+const MONTH_WORDS: str = "janfebmaraprmayjunjulaugsepoctnovdec"
+
+/// The hours a time zone's name stands for.
+priv fn zone_hours(word: str) -> Option<f64> {
+    match word {
+        "ut" | "utc" | "z" | "gmt" => .Some(0.0)
+        "cdt" | "est" => .Some(-5.0)
+        "cst" | "mdt" => .Some(-6.0)
+        "edt" => .Some(-4.0)
+        "mst" | "pdt" => .Some(-7.0)
+        "pst" => .Some(-8.0)
+        _ => .None
+    }
+}
+
+/// `Date.parse` in the way V8 reads dates: the format of ECMAScript, or else month names, numbers and times in many orders.
+struct DateReader {
+    tokens: Vec<DateToken>
+    i: u64 = 0
+    day: Vec<f64> = []
+    month_name: f64 = 0.0
+    iso: bool = false
+    time: Vec<f64> = []
+    /// 0 or 12 with `am` or `pm`.
+    noon: Option<f64> = .None
+    sign: f64 = 0.0
+    zone_hour: Option<f64> = .None
+    zone_minute: Option<f64> = .None
+}
+
+fn DateReader.peek(r: DateReader) -> DateToken { r.tokens[r.i].clone() }
+
+fn DateReader.next(mut r: DateReader) -> DateToken {
+    let t = r.tokens[r.i].clone()
+    if r.i + 1 < r.tokens.len() { r.i += 1 }
+    t
+}
+
+fn DateReader.sees_symbol(r: DateReader, c: u8) -> bool { r.tokens[r.i].kind is .Symbol && r.tokens[r.i].symbol == c }
+
+fn DateReader.skip(mut r: DateReader, c: u8) -> bool {
+    if !r.sees_symbol(c) { return false }
+    r.i += 1
+    true
+}
+
+/// A number of just so many digits within a range, for the strict format.
+fn DateReader.fixed(mut r: DateReader, len: u64, lo: f64, hi: f64) -> Option<f64> {
+    let t = r.tokens[r.i]
+    if !(t.kind is .Number) || t.len != len || t.number < lo || t.number > hi { return .None }
+    r.i += 1
+    .Some(r.tokens[r.i - 1].number)
+}
+
+priv fn date_milliseconds(t: DateToken) -> f64 {
+    match t.len {
+        1 => t.number * 100.0
+        2 => t.number * 10.0
+        3 => t.number
+        _ => std.f64.floor(t.number / std.f64.pow(10.0, (if t.len > 9 { 9 } else { t.len }).to_f64() - 3.0))
+    }
+}
+
+/// What the strict format makes of the text: all of it, nothing it can't pass on, or a mistake.
+@derive(Copy, Eq)
+enum StrictDate { Whole, Rest, Wrong }
+
+/// The strict format's time, from after its `T` on.
+fn DateReader.strict_time(mut r: DateReader) -> bool {
+    let .Some(hour) = r.fixed(2, 0.0, 24.0) else { return false }
+    let most = if hour == 24.0 { 0.0 } else { 59.0 }
+    if !r.skip(':') { return false }
+    let .Some(minute) = r.fixed(2, 0.0, most) else { return false }
+    r.time.push(hour)
+    r.time.push(minute)
+    if r.skip(':') {
+        let .Some(second) = r.fixed(2, 0.0, most) else { return false }
+        r.time.push(second)
+        if r.skip('.') {
+            let t = r.next()
+            if !(t.kind is .Number) || hour == 24.0 && t.number > 0.0 { return false }
+            r.time.push(date_milliseconds(t))
+        }
+    }
+    let t = r.peek()
+    if t.kind is .Word && t.word == "z" {
+        r.i += 1
+        r.set_zone(0.0)
+    } else if r.sees_symbol('+') || r.sees_symbol('-') {
+        r.sign = if r.next().symbol == '+' { 1.0 } else { -1.0 }
+        if r.fixed(4, 0.0, 2359.0) is .Some(both) {
+            if modulo(both, 100.0) > 59.0 { return false }
+            r.zone_hour = .Some(std.f64.floor(both / 100.0))
+            r.zone_minute = .Some(modulo(both, 100.0))
+        } else {
+            r.zone_hour = r.fixed(2, 0.0, 23.0)
+            if r.zone_hour is .None || !r.skip(':') { return false }
+            r.zone_minute = r.fixed(2, 0.0, 59.0)
+            if r.zone_minute is .None { return false }
+        }
+    }
+    r.peek().kind is .End
+}
+
+fn DateReader.strict(mut r: DateReader) -> StrictDate {
+    if r.sees_symbol('+') || r.sees_symbol('-') {
+        let t = r.tokens[r.i + 1]
+        if !(t.kind is .Number) || t.len != 6 { return .Rest }
+        let before = r.next().symbol == '-'
+        r.i += 1
+        if before && t.number == 0.0 { return .Rest }
+        r.day.push(if before { -t.number } else { t.number })
+    } else {
+        let .Some(year) = r.fixed(4, 0.0, 9999.0) else { return .Rest }
+        r.day.push(year)
+    }
+    if r.skip('-') {
+        let .Some(month) = r.fixed(2, 1.0, 12.0) else { return .Rest }
+        r.day.push(month)
+        if r.skip('-') {
+            let .Some(day) = r.fixed(2, 1.0, 31.0) else { return .Rest }
+            r.day.push(day)
+        }
+    }
+    let t = r.peek()
+    if t.kind is .Word && t.word == "t" {
+        r.i += 1
+        if !r.strict_time() { return .Wrong }
+    } else if !(t.kind is .End) {
+        return .Rest
+    }
+    r.iso = true
+    .Whole
+}
+
+fn DateReader.set_zone(mut r: DateReader, hours: f64) {
+    r.sign = if hours < 0.0 { -1.0 } else { 1.0 }
+    r.zone_hour = .Some(hours.abs())
+    r.zone_minute = .Some(0.0)
+}
+
+/// Whether a number can be the next part of the time.
+fn DateReader.expects_time(r: DateReader, n: f64) -> bool {
+    match r.time.len() {
+        1 | 2 => n < 60.0
+        3 => n < 1000.0
+        _ => false
+    }
+}
+
+fn DateReader.finish_time(mut r: DateReader, n: f64) {
+    if r.time.len() < 4 { r.time.push(n) }
+    while r.time.len() < 4 { r.time.push(0.0) }
+}
+
+/// A number outside the strict format; false when it has no place.
+fn DateReader.number(mut r: DateReader, n: f64) -> bool {
+    if r.skip(':') {
+        if r.skip(':') {
+            if !r.time.is_empty() { return false }
+            r.time = [n, 0.0]
+            return true
+        }
+        if r.time.len() == 4 { return false }
+        r.time.push(n)
+        r.skip('.')
+        return true
+    }
+    if r.sees_symbol('.') && r.expects_time(n) {
+        r.i += 1
+        r.time.push(n)
+        let t = r.next()
+        if !(t.kind is .Number) { return false }
+        r.finish_time(date_milliseconds(t))
+        return true
+    }
+    if r.zone_hour is .Some(_) && r.zone_minute is .None && n < 60.0 {
+        r.zone_minute = .Some(n)
+        return true
+    }
+    if r.expects_time(n) {
+        r.finish_time(n)
+        let t = r.peek()
+        return t.kind is .End | .Space || t.kind is .Word && t.word == "z" || r.sees_symbol('+') || r.sees_symbol('-')
+    }
+    if r.day.len() == 3 { return false }
+    r.day.push(n)
+    r.skip('-')
+    true
+}
+
+/// A word: a month, a time zone after a number, `am` or `pm` after a time, or one to skip before any number.
+fn DateReader.word(mut r: DateReader, t: DateToken, numbered: bool) -> bool {
+    let head = if t.word.len() > 3 { t.word[..char_floor(t.word, 3)].clone() } else { t.word.clone() }
+    if t.word is "am" | "pm" && !r.time.is_empty() {
+        r.noon = .Some(if t.word == "pm" { 12.0 } else { 0.0 })
+        return true
+    }
+    let month = if head.len() == 3 { index_of(MONTH_WORDS, head) } else { -1 }
+    if month >= 0 && month % 3 == 0 {
+        r.month_name = (month / 3 + 1).to_f64()
+        r.skip('-')
+        return true
+    }
+    if numbered && zone_hours(t.word) is .Some(hours) {
+        r.set_zone(hours)
+        return true
+    }
+    !numbered && !(r.peek().kind is .Number)
+}
+
+/// The end of the last whole character within `most` bytes.
+priv fn char_floor(text: str, most: u64) -> u64 {
+    let k: u64 = 0
+    while k + char_len(text, k) <= most { k += char_len(text, k) }
+    k
+}
+
+/// An offset from UTC after its sign.
+fn DateReader.offset(mut r: DateReader, sign: u8) -> bool {
+    r.sign = if sign == '+' { 1.0 } else { -1.0 }
+    let t = if r.peek().kind is .Number { r.next() } else { DateToken { kind: .End } }
+    if r.sees_symbol(':') {
+        r.zone_hour = .Some(t.number)
+        r.zone_minute = .None
+        return true
+    }
+    r.zone_hour = .Some(if t.len <= 2 { t.number } else { std.f64.floor(t.number / 100.0) })
+    r.zone_minute = .Some(if t.len <= 2 { 0.0 } else { modulo(t.number, 100.0) })
+    t.len >= 1 && t.len <= 4
+}
+
+fn DateReader.loose(mut r: DateReader) -> bool {
+    let numbered = !r.day.is_empty()
+    while !(r.peek().kind is .End) {
+        let t = r.next()
+        match t.kind {
+            .Number => {
+                numbered = true
+                if !r.number(t.number) { return false }
+            }
+            .Word => if !r.word(t, numbered) { return false }
+            .Symbol => {
+                let signs = t.symbol == '+' || t.symbol == '-'
+                if signs && (r.zone_hour == .Some(0.0) && r.zone_minute == .Some(0.0) || !r.time.is_empty()) {
+                    if !r.offset(t.symbol) { return false }
+                    numbered = true
+                } else if (signs || t.symbol == ')') && numbered {
+                    return false
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+/// The year, month and day, which may come in any order that tells them apart.
+fn DateReader.date(r: DateReader) -> Option<(f64, f64, f64)> {
+    if r.day.is_empty() { return .None }
+    let c: Vec<f64> = r.day.clone()
+    while c.len() < 3 { c.push(1.0) }
+    let is_day = c[0] >= 1.0 && c[0] <= 31.0
+    let (year, month, day) = if r.month_name == 0.0 {
+        if r.iso || !is_day { (c[0], c[1], c[2]) } else { (c[2], c[0], c[1]) }
+    } else if !is_day {
+        (c[0], r.month_name, c[1])
+    } else {
+        (c[1], r.month_name, c[0])
+    }
+    if !r.iso { year += if year >= 0.0 && year <= 49.0 { 2000.0 } else if year >= 50.0 && year <= 99.0 { 1900.0 } else { 0.0 } }
+    if month < 1.0 || month > 12.0 || day < 1.0 || day > 31.0 { return .None }
+    .Some((year, month, day))
+}
+
+fn DateReader.finish(r: DateReader) -> f64 {
+    let .Some(ymd) = r.date() else { return std.f64.NAN }
+    let c: Vec<f64> = r.time.clone()
+    while c.len() < 4 { c.push(0.0) }
+    let hour = c[0]
+    if r.noon is .Some(half) {
+        if hour > 12.0 { return std.f64.NAN }
+        hour = modulo(hour, 12.0) + half
+    }
+    if (hour > 23.0 || c[1] > 59.0 || c[2] > 59.0 || c[3] > 999.0) && !(hour == 24.0 && c[1] == 0.0 && c[2] == 0.0 && c[3] == 0.0) { return std.f64.NAN }
+    let shift = r.sign * ((r.zone_hour ?? 0.0) * HOUR_MS + (r.zone_minute ?? 0.0) * MINUTE_MS)
+    time_clip(time_of(ymd.0, ymd.1 - 1.0, ymd.2, hour, c[1], c[2], c[3]) - shift)
+}
+
+/// `Date.parse`.
+fn parse_js_date(text: str) -> f64 {
+    let r = DateReader { tokens: [] }
+    let i: u64 = 0
+    while true {
+        let t = next_date_token(text, mut i)
+        let last = t.kind is .End
+        r.tokens.push(t)
+        if last { break }
+    }
+    match r.strict() {
+        .Wrong => return std.f64.NAN
+        .Rest => if !r.loose() { return std.f64.NAN }
+        .Whole => {}
+    }
+    r.finish()
+}

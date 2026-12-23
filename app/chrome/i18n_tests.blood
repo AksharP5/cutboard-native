@@ -1,0 +1,66 @@
+/// Every text of every language against upstream's `t` (`oracle/chrome-words.ts`), and the keys this package asks for.
+namespace chrome
+
+test "every language says what upstream says" { provide { std.sys.SystemFs } {
+    let source = std.sys.Fs.read_text("app/chrome/fixtures/words.json")?
+    let root = std.json.Cursor.new(source)
+    let keys: Vec<str> = []
+    let named = root.field("keys")?
+    while named.next_elem()? is .Some(key) { keys.push(key.as_str()?) }
+    let listed = languages()
+    let cases = root.field("cases")?
+    let at: u64 = 0
+    while cases.next_elem()? is .Some(item) {
+        let lang = listed[at]
+        assert lang.code() == item.field("code")?.as_str()? && lang.label() == item.field("label")?.as_str()?
+        assert lang.is_rtl() == item.field("rtl")?.as_bool()? && Lang.of(lang.code()) == lang
+        let words = item.field("words")?
+        let word: u64 = 0
+        while words.next_elem()? is .Some(hash) {
+            if word_hash(t(lang, keys[word])).to_u64() != hash.as_u64()? { std.test.fail_msg("${lang.code()} ${keys[word]}: ${t(lang, keys[word])}") }
+            word += 1
+        }
+        assert word == keys.len() && word == WORD_COUNT
+        let fills = item.field("fills")?
+        while fills.next_elem()? is .Some(fill) {
+            let values: Vec<(str, str)> = []
+            let pairs = fill.field("values")?
+            while pairs.next_elem()? is .Some(pair) { values.push((pair.index(0)?.as_str()?, pair.index(1)?.as_str()?)) }
+            assert t_with(lang, fill.field("key")?.as_str()?, values) == fill.field("text")?.as_str()?
+        }
+        at += 1
+    }
+    assert at == 30 && at == listed.len()
+} }
+
+test "the system's locale picks the language" {
+    let picked: [(str, str)] = [
+        ("de_DE.UTF-8", "de-DE"), ("de_AT@euro", "de-DE"), ("de", "de-DE"), ("pt", "pt-PT"), ("pt_BR.UTF-8", "pt-BR"), ("zh-TW", "zh-TW")
+        ("ar", "ar-SA"), ("en_US.UTF-8", "en"), ("en_GB", "en"), ("C.UTF-8", "en"), ("POSIX", "en"), ("", "en"), ("da_DK.UTF-8", "en")
+    ]
+    for (locale, code) in picked { assert Lang.for_locale(locale).code() == code }
+}
+
+/// Looks through the source for `t(…, "key"` and `t_with(…, "key"`: a wrong key would only show as itself on screen.
+test "every key asked for exists" { provide { std.sys.SystemFs } {
+    let unknown = ""
+    let files = std.sys.Fs.list("app/chrome")?
+    for file in files {
+        if !file.name.ends_with(".blood") { continue }
+        let source = std.sys.Fs.read_text("app/chrome/${file.name}")?
+        for call in source.split("t(p.lang, \"") { check_key(call, mut unknown) }
+        for call in source.split("t_with(p.lang, \"") { check_key(call, mut unknown) }
+        for call in source.split("p.t(\"") { check_key(call, mut unknown) }
+    }
+    if !unknown.is_empty() { std.test.fail_msg(unknown) }
+    assert has_word("labels.duplicateSelection") && has_word("app.savedHere") && !has_word("labels.nothing")
+} }
+
+priv fn check_key(call: str, mut unknown: str) {
+    let end = call.find("\"") ?? 0
+    let key: view str = call[..end]
+    let bytes: [u8] = key
+    let is_key = !key.is_empty() && key.contains(".")
+    for byte in bytes { is_key = is_key && (byte >= 'a' && byte <= 'z' || byte >= 'A' && byte <= 'Z' || byte >= '0' && byte <= '9' || byte == '.' || byte == '_') }
+    if is_key && !has_word(key) { unknown.push(" $key") }
+}

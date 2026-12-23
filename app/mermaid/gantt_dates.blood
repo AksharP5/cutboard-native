@@ -1,0 +1,336 @@
+/// Dates in the formats a Gantt chart names. Port of Pele's `diagrams/gantt/dates.ts`: the parts of dayjs that Mermaid's Gantt code relies on, with
+/// their quirks, because a date is accepted only when formatting the parsed result gives back the input.
+namespace mermaid
+
+const MONTHS: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+const WEEKDAYS: [str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+const WEEK_MS: f64 = 604_800_000.0
+
+priv fn month_name(month: f64) -> str { MONTHS[month.to_u64()].clone() }
+priv fn day_name(weekday: f64) -> str { WEEKDAYS[weekday.to_u64()].clone() }
+
+/// A number with fill before it up to a width, after its sign.
+priv fn pad_number(value: f64, fill: str, width: u64) -> str {
+    let digits = number_text(value.abs())
+    "${if value < 0.0 { "-" } else { "" }}${repeat(fill, width.saturating_sub(digits.len()))}$digits"
+}
+
+/// dayjs pads what a number shows as, its sign too.
+priv fn pad_text(value: f64, width: u64) -> str {
+    let shown = number_text(value)
+    "${repeat("0", width.saturating_sub(shown.len()))}$shown"
+}
+
+priv fn ordinal(n: f64) -> str {
+    let v = modulo(n, 100.0)
+    let last = if v > 3.0 && v < 21.0 { 0.0 } else { modulo(v, 10.0) }
+    "${number_text(n)}${if last == 1.0 { "st" } else if last == 2.0 { "nd" } else if last == 3.0 { "rd" } else { "th" }}"
+}
+
+priv fn iso_weekday(d: DateFields) -> f64 { if d.weekday == 0.0 { 7.0 } else { d.weekday } }
+
+fn add_days(t: f64, days: f64) -> f64 { time_clip(t + std.f64.trunc(days) * DAY_MS) }
+
+/// Adds months or years, keeping the day of the month unless the new month is shorter.
+priv fn add_months(t: f64, years: f64, months: f64) -> f64 {
+    let d = date_fields(t)
+    let first = date_fields(with_date(t, d.year + years, d.month + months, 1.0))
+    let last = date_fields(new_date(first.year, first.month + 1.0, 0.0)).day
+    with_date(t, first.year, first.month, geo.js.min(d.day, last))
+}
+
+/// Adds an amount of `ms`, `s`, `m`, `h`, `d`, `w`, `M` or `y`.
+fn add_duration(t: f64, amount: f64, unit: str) -> f64 {
+    match unit {
+        "M" => add_months(t, 0.0, amount)
+        "y" => add_months(t, amount, 0.0)
+        "d" => add_days(t, geo.js.round(amount))
+        "w" => add_days(t, geo.js.round(7.0 * amount))
+        "h" => time_clip(t + amount * HOUR_MS)
+        "m" => time_clip(t + amount * MINUTE_MS)
+        "s" => time_clip(t + amount * SECOND_MS)
+        _ => time_clip(t + amount)
+    }
+}
+
+/// The Thursday of a date's week, whose year the week belongs to.
+priv fn week_thursday(t: f64) -> f64 { add_days(t, 4.0 - iso_weekday(date_fields(t))) }
+
+priv fn iso_week(t: f64) -> f64 {
+    let thursday = week_thursday(t)
+    let jan1 = new_date(date_fields(thursday).year, 0.0, 1.0)
+    let weekday = iso_weekday(date_fields(jan1))
+    let first = add_days(jan1, 4.0 - weekday + (if weekday > 4.0 { 7.0 } else { 0.0 }))
+    std.f64.trunc((thursday - first) / WEEK_MS) + 1.0
+}
+
+fn iso_date(t: f64) -> str {
+    let d = date_fields(t)
+    "${pad_text(d.year, 4)}-${pad_text(d.month + 1.0, 2)}-${pad_text(d.day, 2)}"
+}
+
+/// A token of the plugin that reads the format first; none for one that needs a plugin Mermaid doesn't load, and so fails there.
+priv fn advanced_token(token: str, t: f64) -> Option<str> {
+    let d = date_fields(t)
+    let hours = if d.hours == 0.0 { 24.0 } else { d.hours }
+    match token {
+        "Q" => .Some(number_text(std.f64.ceil((d.month + 1.0) / 3.0)))
+        "Do" => .Some("[${ordinal(d.day)}]")
+        "GGGG" => .Some(number_text(date_fields(week_thursday(t)).year))
+        "W" => .Some(number_text(iso_week(t)))
+        "WW" => .Some(pad_text(iso_week(t), 2))
+        "k" => .Some(number_text(hours))
+        "kk" => .Some(pad_text(hours, 2))
+        "X" => .Some(number_text(std.f64.floor(t / 1000.0)))
+        "x" => .Some(number_text(t))
+        "gggg" | "wo" | "w" | "ww" | "z" | "zzz" => .None
+        _ => .Some(token[..].clone())
+    }
+}
+
+priv fn format_token(token: str, d: DateFields) -> str {
+    let twelve = if modulo(d.hours, 12.0) == 0.0 { 12.0 } else { modulo(d.hours, 12.0) }
+    let year = number_text(d.year)
+    match token {
+        "YY" => if year.len() > 2 { year[year.len() - 2..].clone() } else { year }
+        "YYYY" => pad_text(d.year, 4)
+        "M" => number_text(d.month + 1.0)
+        "MM" => pad_text(d.month + 1.0, 2)
+        "MMM" => month_name(d.month)[..3].clone()
+        "MMMM" => month_name(d.month)
+        "D" => number_text(d.day)
+        "DD" => pad_text(d.day, 2)
+        "d" => number_text(d.weekday)
+        "dd" => day_name(d.weekday)[..2].clone()
+        "ddd" => day_name(d.weekday)[..3].clone()
+        "dddd" => day_name(d.weekday)
+        "H" => number_text(d.hours)
+        "HH" => pad_text(d.hours, 2)
+        "h" => number_text(twelve)
+        "hh" => pad_text(twelve, 2)
+        "a" => if d.hours < 12.0 { "am" } else { "pm" }
+        "A" => if d.hours < 12.0 { "AM" } else { "PM" }
+        "m" => number_text(d.minutes)
+        "mm" => pad_text(d.minutes, 2)
+        "s" => number_text(d.seconds)
+        "ss" => pad_text(d.seconds, 2)
+        "SSS" => pad_text(d.ms, 3)
+        "Z" => "+00:00"
+        _ => "+0000"
+    }
+}
+
+/// Formats a date; none for a format with tokens that Mermaid fails on.
+fn format_date(t: f64, template: str) -> Option<str> {
+    let source = if template.is_empty() { "YYYY-MM-DDTHH:mm:ssZ" } else { template[..].clone() }
+    if source == "YYYY-MM-DD" { return .Some(iso_date(t)) }
+    let advanced = ""
+    let last: u64 = 0
+    for m in rx("\\[([^\\]]+)]|Q|wo|ww|w|WW|W|zzz|z|gggg|GGGG|Do|X|x|k{1,2}|S").find_all(source) {
+        let .Some(out) = advanced_token(m.text(source, 0), t) else { return .None }
+        advanced.push(source[last..m.start()])
+        advanced.push(out)
+        last = m.end()
+    }
+    advanced.push(source[last..])
+    let d = date_fields(t)
+    let out = ""
+    last = 0
+    for m in rx("\\[([^\\]]+)]|YYYY|YY|M{1,4}|D{1,2}|d{1,4}|H{1,2}|h{1,2}|a|A|m{1,2}|s{1,2}|Z{1,2}|SSS").find_all(advanced) {
+        out.push(advanced[last..m.start()])
+        let literal = m.text(advanced, 1)
+        out.push(if literal.is_empty() { format_token(m.text(advanced, 0), d) } else { literal })
+        last = m.end()
+    }
+    out.push(advanced[last..])
+    .Some(out)
+}
+
+/// What a token of a format takes from the text.
+@derive(Copy, Eq)
+enum DateMatch { Digits(u64), OneOrTwo, Signed, Offset, Word }
+
+/// The steps of a format: tokens, and the text between them, which is only passed over.
+struct DateFormat { template: str, steps: Vec<DateStep>, valid: bool }
+struct DateStep { token: str = "", passed: u64 = 0 }
+
+fn compile_date_format(template: str) -> DateFormat {
+    let out = DateFormat { template: template[..].clone(), steps: [], valid: false }
+    // dayjs expands localized tokens through a locale table the English locale does not have, and fails.
+    if rx("[Ll]").test(rx("\\[[^\\]]+]").replace_all(template, "")) { return out }
+    for m in rx("(\\[[^[]*\\])|([-_:/.,()\\s]+)|(A|a|Q|YYYY|YY?|ww?|MM?M?M?|Do|DD?|hh?|HH?|mm?|ss?|S{1,3}|z|ZZ?)").find_all(template) {
+        let token = m.text(template, 0)
+        out.valid = true
+        if token_match(token) is .Some(_) {
+            out.steps.push(DateStep { token })
+        } else {
+            out.steps.push(DateStep { passed: units(rx("^\\[|\\]$$").replace_all(token, "")) })
+        }
+    }
+    out
+}
+
+priv fn token_match(token: str) -> Option<DateMatch> {
+    match token {
+        "Q" | "S" => .Some(.Digits(1))
+        "SS" | "DD" | "ww" | "MM" | "YY" => .Some(.Digits(2))
+        "SSS" => .Some(.Digits(3))
+        "YYYY" => .Some(.Digits(4))
+        "s" | "ss" | "m" | "mm" | "H" | "h" | "HH" | "hh" | "D" | "w" | "M" => .Some(.OneOrTwo)
+        "A" | "a" | "Do" | "MMM" | "MMMM" => .Some(.Word)
+        "Y" => .Some(.Signed)
+        "Z" | "ZZ" => .Some(.Offset)
+        _ => .None
+    }
+}
+
+priv fn digits_at(b: [u8], i: u64) -> u64 {
+    let k = i
+    while is_digit(at(b, k)) { k += 1 }
+    k - i
+}
+
+/// The end of what a token takes at just this place, or 0.
+priv fn match_end(b: [u8], i: u64, how: DateMatch) -> u64 {
+    let c = at(b, i)
+    let n = digits_at(b, i)
+    match how {
+        .Digits(want) => if n >= want { i + want } else { 0 }
+        .OneOrTwo => if n == 0 { 0 } else { i + std.num.min<u64>(n, 2) }
+        .Signed => {
+            let sign: u64 = if c == '+' || c == '-' { 1 } else { 0 }
+            let digits = digits_at(b, i + sign)
+            if digits > 0 { i + sign + digits } else { 0 }
+        }
+        .Offset => {
+            if c == 'Z' { return i + 1 }
+            if c != '+' && c != '-' || digits_at(b, i + 1) < 2 { return 0 }
+            let colon: u64 = if at(b, i + 3) == ':' { 4 } else { 3 }
+            if digits_at(b, i + colon) >= 2 { i + colon + 2 } else { i + colon }
+        }
+        .Word => {
+            let k = i + n
+            while k < b.len() && !has_byte("-_:/,()0123456789", b[k]) && !is_space(b, k) { k += char_len(b, k) }
+            if k > i + n { k } else { 0 }
+        }
+    }
+}
+
+/// The parts of a date that a text gives; 0 for most that it doesn't.
+@derive(Default)
+struct DateParts {
+    year: f64 = 0.0
+    month: f64 = 0.0
+    day: f64 = 0.0
+    day_given: bool = false
+    hours: Option<f64> = .None
+    minutes: f64 = 0.0
+    seconds: f64 = 0.0
+    ms: f64 = 0.0
+    week: f64 = 0.0
+    offset: Option<f64> = .None
+    afternoon: Option<bool> = .None
+}
+
+/// Takes in what a token matched; false for a month that isn't one.
+fn DateParts.read(mut f: DateParts, token: str, text: str) -> bool {
+    let n = to_number(text)
+    match token {
+        "A" => f.afternoon = .Some(text == "PM")
+        "a" => f.afternoon = .Some(text == "pm")
+        "Q" => f.month = (n - 1.0) * 3.0 + 1.0
+        "S" => f.ms = n * 100.0
+        "SS" => f.ms = n * 10.0
+        "SSS" => f.ms = n
+        "s" | "ss" => f.seconds = n
+        "m" | "mm" => f.minutes = n
+        "H" | "h" | "HH" | "hh" => f.hours = .Some(n)
+        "D" | "DD" => f.day = n
+        "w" | "ww" => f.week = n
+        "M" | "MM" => f.month = n
+        "Y" | "YYYY" => f.year = n
+        "YY" => f.year = n + (if n > 68.0 { 1900.0 } else { 2000.0 })
+        "Do" => {
+            let .Some(m) = rx("\\d+").find(text) else { return false }
+            f.day = to_number(m.text(text, 0))
+            f.day_given = true
+        }
+        "MMM" | "MMMM" => {
+            let found = NONE
+            for i in 0..MONTHS.len() { if text == (if token == "MMM" { MONTHS[i][..3] } else { MONTHS[i][..] }) { found = i } }
+            if found == NONE { return false }
+            f.month = found.to_f64() + 1.0
+        }
+        _ => {
+            let parts = rx("[+-]|\\d\\d").find_all(text)
+            let minutes = if parts.is_empty() { 0.0 } else { to_number(parts[1].text(text, 0)) * 60.0 + (if parts.len() > 2 { to_number(parts[2].text(text, 0)) } else { 0.0 }) }
+            f.offset = .Some(if text.starts_with("+") { -minutes } else { minutes })
+        }
+    }
+    true
+}
+
+/// The time these parts give, with what is missing from `now`; NaN when a week is given, which needs a plugin Mermaid doesn't load.
+fn DateParts.time(f: DateParts, now: f64) -> f64 {
+    let hours = f.hours ?? 0.0
+    if f.hours is .Some(_) && f.afternoon is .Some(late) {
+        if late {
+            if hours < 12.0 { hours += 12.0 }
+        } else if hours == 12.0 {
+            hours = 0.0
+        }
+    }
+    let today = date_fields(now)
+    let day = if f.day_given || f.day != 0.0 { f.day } else if f.year == 0.0 && f.month == 0.0 { today.day } else { 1.0 }
+    let month = if f.year != 0.0 && f.month == 0.0 { 0.0 } else if f.month > 0.0 { f.month - 1.0 } else { today.month }
+    if f.week != 0.0 && f.offset is .None { return std.f64.NAN }
+    new_date(if f.year == 0.0 { today.year } else { f.year }, month, day, hours, f.minutes, f.seconds, f.ms + (f.offset ?? 0.0) * MINUTE_MS)
+}
+
+/// The byte that so many UTF-16 units come before.
+priv fn unit_offset(text: str, count: u64) -> u64 {
+    let k: u64 = 0
+    let n: u64 = 0
+    while k < text.len() && n < count {
+        let len = char_len(text, k)
+        n += if len == 4 { 2 } else { 1 }
+        k += len
+    }
+    k
+}
+
+priv fn read_loosely(text: str, format: DateFormat, now: f64) -> f64 {
+    if format.template == "x" { return time_clip(to_number(text)) }
+    if format.template == "X" { return time_clip(1000.0 * to_number(text)) }
+    if !format.valid { return std.f64.NAN }
+    let f = DateParts {}
+    let rest = text[..].clone()
+    let start: u64 = 0
+    for step in format.steps {
+        let .Some(how) = token_match(step.token) else {
+            start += step.passed
+            continue
+        }
+        let i = unit_offset(rest, start)
+        let end: u64 = 0
+        while i < rest.len() {
+            end = match_end(rest, i, how)
+            if end > 0 { break }
+            i += char_len(rest, i)
+        }
+        if end == 0 { return std.f64.NAN }
+        let found = rest[i..end].clone()
+        if !f.read(step.token, found) { return std.f64.NAN }
+        // dayjs drops the first occurrence of the matched text, wherever it is, and does not move `start`.
+        let first = index_of(rest, found).to_u64()
+        rest = "${rest[..first]}${rest[first + found.len()..]}"
+    }
+    f.time(now)
+}
+
+/// Parses the way `dayjs(input, format, true)` does; NaN when the text doesn't fit the format.
+fn parse_strict(text: str, format: DateFormat, now: f64) -> f64 {
+    let t = read_loosely(text, format, now)
+    if t.is_nan() { return t }
+    if format_date(t, format.template) == .Some(text[..].clone()) { t } else { std.f64.NAN }
+}
