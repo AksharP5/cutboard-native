@@ -82,7 +82,7 @@ for key, (name, rtl, blocks, words) in SCRIPTS.items():
         font = TTFont(path, recalcTimestamp=False)
         # Random cases only from the letters the words need keep the fonts small.
         cutter = subset.Subsetter(options)
-        cutter.populate(text="".join(texts) + "\u25cc")
+        cutter.populate(text="".join(texts) + " \u25cc")
         cutter.subset(font)
         path = fixtures / "fonts" / f"{name}.ttf"
         path.parent.mkdir(exist_ok=True)

@@ -1,0 +1,172 @@
+/// The scripts without a shaper of their own, from Sinhala and Tibetan to N'Ko and Javanese. Port of
+/// `hb-ot-shaper-use.cc`, Microsoft's Universal Shaping Engine.
+namespace typeface
+
+priv const UNIVERSAL_LAST_STAGE: u32 = 7
+
+/// The bits below are those of the joined forms, which some of these scripts have too.
+priv const USE_RPHF: u32 = 4096
+
+priv const USE_B: u32 = 1
+priv const USE_CGJ: u32 = 6
+priv const USE_H: u32 = 12
+priv const USE_ZWNJ: u32 = 14
+priv const USE_R: u32 = 18
+priv const USE_VPRE: u32 = 22
+priv const USE_VMPRE: u32 = 23
+priv const USE_IS: u32 = 44
+priv const USE_HVM: u32 = 53
+
+/// Kinds of syllables in the grammar.
+priv const USE_SYMBOL: u32 = 5
+priv const USE_HIEROGLYPH: u32 = 6
+priv const USE_BROKEN: u32 = 7
+priv const USE_OTHER: u32 = 8
+
+/// Their OpenType tags.
+priv const UNIVERSAL_SCRIPTS: [str; 88] = [
+    "tibt", "mong", "sinh", "buhd", "hano", "tglg", "tagb", "limb", "tale", "bugi", "khar", "sylo", "tfng", "bali",
+    "nko ", "phag", "cham", "kali", "lepc", "rjng", "saur", "sund", "egyp", "java", "kthi", "mtei", "lana", "tavt",
+    "batk", "brah", "mand", "cakm", "plrd", "shrd", "takr", "dupl", "gran", "khoj", "sind", "mahj", "mani", "modi",
+    "hmng", "phlp", "sidd", "tirh", "ahom", "mult", "adlm", "bhks", "marc", "newa", "gonm", "soyo", "zanb", "dogr",
+    "gong", "rohg", "maka", "medf", "sogo", "sogd", "elym", "nand", "hmnp", "wcho", "chrs", "diak", "kits", "yezi",
+    "cpmn", "ougr", "tnsa", "toto", "vith", "kawi", "nagm", "gara", "gukh", "krai", "onao", "sunu", "todr", "tutg",
+    "berf", "sidt", "tayo", "tols",
+]
+/// Those whose letters join like Arabic ones.
+priv const JOINED_SCRIPTS: [str; 10] = [
+    "chrs", "rohg", "mand", "mani", "mong", "nko ", "ougr", "phag", "phlp", "sogd",
+]
+
+priv fn is_universal(script: u32) -> bool { is_in_tags(UNIVERSAL_SCRIPTS, script) }
+
+priv fn is_in_tags(tags: [str], script: u32) -> bool { tags.any({ name => tag(name) == SCRIPT_TAGS[script.to_u64()] }) }
+
+priv fn push_universal_features(mut features: Vec<Feature>) {
+    for name in [b"locl", b"ccmp", b"nukt"] { push_syllable_feature(mut features, name, MASK_ALL, 2, false, false) }
+    push_syllable_feature(mut features, b"akhn", MASK_ALL, 2, true, false)
+    push_syllable_feature(mut features, b"rphf", USE_RPHF, 3, true, false)
+    push_syllable_feature(mut features, b"pref", MASK_ALL, 4, true, false)
+    for name in [b"rkrf", b"abvf", b"blwf", b"half", b"pstf", b"vatu", b"cjct"] {
+        push_syllable_feature(mut features, name, MASK_ALL, 5, true, false)
+    }
+    features.push(Feature { tag: tag(b"isol"), mask: FORM_ISOL, stage: 6 })
+    features.push(Feature { tag: tag(b"init"), mask: FORM_INIT, stage: 6 })
+    features.push(Feature { tag: tag(b"medi"), mask: FORM_MEDI, stage: 6 })
+    features.push(Feature { tag: tag(b"fina"), mask: FORM_FINA, stage: 6 })
+    for name in [b"abvs", b"blws", b"haln", b"pres", b"psts"] {
+        features.push(Feature { tag: tag(name), stage: UNIVERSAL_LAST_STAGE, manual_zwj: true })
+    }
+}
+
+priv fn shape_universal(d: [u8], mut f: Face, mut b: Buffer, plan: Plan) {
+    let is_joined = is_in_tags(JOINED_SCRIPTS, plan.script)
+    if is_joined { join_arabic(mut b, plan.script) }
+    for g in mut b.glyphs { g.category = range_value(USE_STARTS, USE_VALUES, g.cp) }
+    run_stages(d, f, mut b, plan, 0, 1)
+    let grammar = Grammar { columns: USE_COLUMNS, accepts: USE_ACCEPTS, states: USE_STATES, width: USE_WIDTH }
+    find_syllables(mut b, grammar, USE_CGJ, true)
+    let has_rphf = plan.present & USE_RPHF != 0
+    if has_rphf { mask_repha(mut b) }
+    if !is_joined && plan.present & FORMS != 0 { mask_word_forms(mut b) }
+    run_stages(d, f, mut b, plan, 2, 2)
+    clear_substituted(mut b)
+    run_stages(d, f, mut b, plan, 3, 3)
+    if has_rphf { mark_substituted(mut b, USE_RPHF, USE_R) }
+    clear_substituted(mut b)
+    run_stages(d, f, mut b, plan, 4, 4)
+    // A form that goes before its letter moves like a vowel sign that does.
+    mark_substituted(mut b, std.u32.MAX, USE_VPRE)
+    run_stages(d, f, mut b, plan, 5, 5)
+    insert_dotted_circles(d, mut f, mut b, USE_BROKEN, USE_B, .Some(USE_R), 0)
+    let start: u64 = 0
+    while start < b.glyphs.len() {
+        let end = syllable_end(b, start)
+        order_universal(mut b, start, end)
+        start = end
+    }
+    run_stages(d, f, mut b, plan, 6, UNIVERSAL_LAST_STAGE)
+}
+
+priv fn mask_repha(mut b: Buffer) {
+    let start: u64 = 0
+    while start < b.glyphs.len() {
+        let end = syllable_end(b, start)
+        let limit = if b.glyphs[start].category == USE_R { start + 1 } else { std.num.min(start + 3, end) }
+        for i in start..limit { b.glyphs[i].mask = b.glyphs[i].mask | USE_RPHF }
+        start = end
+    }
+}
+
+/// Syllables in a row take the forms of the start, middle and end of a word.
+priv fn mask_word_forms(mut b: Buffer) {
+    let start: u64 = 0
+    let last_start: u64 = 0
+    let last_form: u32 = 0
+    while start < b.glyphs.len() {
+        let end = syllable_end(b, start)
+        if b.glyphs[start].syllable & 15 is USE_HIEROGLYPH | USE_OTHER {
+            last_form = 0
+        } else {
+            let joins = last_form == FORM_FINA || last_form == FORM_ISOL
+            if joins {
+                let form = if last_form == FORM_FINA { FORM_MEDI } else { FORM_INIT }
+                for i in last_start..start { set_form(mut b.glyphs[i], form) }
+            }
+            last_form = if joins { FORM_FINA } else { FORM_ISOL }
+            for i in start..end { set_form(mut b.glyphs[i], last_form) }
+        }
+        last_start = start
+        start = end
+    }
+}
+
+priv fn clear_substituted(mut b: Buffer) { for g in mut b.glyphs { g.flags = g.flags & ~IS_SUBSTITUTED } }
+
+/// Gives the first glyph of each syllable that was just substituted another category, looking only at the
+/// glyphs from its start that have `mask`.
+priv fn mark_substituted(mut b: Buffer, mask: u32, category: u32) {
+    let start: u64 = 0
+    while start < b.glyphs.len() {
+        let end = syllable_end(b, start)
+        for i in start..end {
+            if b.glyphs[i].mask & mask == 0 { break }
+            if b.glyphs[i].has(IS_SUBSTITUTED) {
+                b.glyphs[i].category = category
+                break
+            }
+        }
+        start = end
+    }
+}
+
+@inline priv fn is_universal_virama(g: Glyph) -> bool {
+    g.category is USE_H | USE_HVM | USE_IS && !g.has(IS_LIGATED)
+}
+
+/// Finals, medials, vowel signs and vowel modifiers.
+@inline priv fn is_after_base(category: u32) -> bool {
+    category >= 22 && category <= 30 || category is 33 | 34 | 35 | 37 | 38 | 39 | 45 | 46 | 47
+}
+
+priv fn order_universal(mut b: Buffer, start: u64, end: u64) {
+    if !(b.glyphs[start].syllable & 15 is 0 | 1 | 2 | USE_SYMBOL | USE_BROKEN) { return }
+    if b.glyphs[start].category == USE_R && end - start > 1 {
+        // A repha goes to the end, but before anything drawn after the base.
+        let to = start + 1
+        while to < end - 1 && !is_after_base(b.glyphs[to].category) && !is_universal_virama(b.glyphs[to]) { to += 1 }
+        if is_after_base(b.glyphs[to].category) || is_universal_virama(b.glyphs[to]) { to -= 1 }
+        b.merge_clusters(start, to + 1)
+        b.shift(start, to)
+    }
+    let place = start
+    for i in start..end {
+        let g = b.glyphs[i]
+        if is_universal_virama(g) {
+            place = i + 1
+        } else if g.category is USE_VPRE | USE_VMPRE && g.component() == 0 && place < i {
+            b.merge_clusters(place, i + 1)
+            b.shift(i, place)
+        }
+    }
+}

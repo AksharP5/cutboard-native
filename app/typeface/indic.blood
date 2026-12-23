@@ -1,0 +1,562 @@
+/// Devanagari, Bengali, Gurmukhi, Gujarati, Oriya, Tamil, Telugu, Kannada and Malayalam. Port of
+/// `hb-ot-shaper-indic.cc`.
+namespace typeface
+
+priv const INDIC_LAST_STAGE: u32 = 14
+
+/// Features that only apply to some letters of a syllable.
+priv const INDIC_RPHF: u32 = 16
+priv const INDIC_PREF: u32 = 32
+priv const INDIC_BLWF: u32 = 64
+priv const INDIC_ABVF: u32 = 128
+priv const INDIC_HALF: u32 = 256
+priv const INDIC_PSTF: u32 = 512
+priv const INDIC_INIT: u32 = 1024
+
+priv const STAGE_RPHF: u32 = 5
+priv const STAGE_PREF: u32 = 7
+priv const STAGE_BLWF: u32 = 8
+priv const STAGE_PSTF: u32 = 11
+priv const STAGE_VATU: u32 = 12
+
+/// Syllable categories, shared with Khmer and Myanmar.
+priv const CAT_C: u32 = 1
+priv const CAT_V: u32 = 2
+priv const CAT_N: u32 = 3
+priv const CAT_H: u32 = 4
+priv const CAT_ZWNJ: u32 = 5
+priv const CAT_ZWJ: u32 = 6
+priv const CAT_M: u32 = 7
+priv const CAT_SM: u32 = 8
+priv const CAT_A: u32 = 9
+priv const CAT_PLACEHOLDER: u32 = 10
+priv const CAT_CIRCLE: u32 = 11
+priv const CAT_RS: u32 = 12
+priv const CAT_MPST: u32 = 13
+priv const CAT_REPHA: u32 = 14
+priv const CAT_RA: u32 = 15
+priv const CAT_CM: u32 = 16
+priv const CAT_CS: u32 = 18
+
+/// Places in a syllable from left to right.
+priv const POS_REPH: u32 = 1
+priv const POS_PRE_M: u32 = 2
+priv const POS_PRE_C: u32 = 3
+priv const POS_BASE_C: u32 = 4
+priv const POS_AFTER_MAIN: u32 = 5
+priv const POS_BEFORE_SUB: u32 = 7
+priv const POS_BELOW_C: u32 = 8
+priv const POS_AFTER_SUB: u32 = 9
+priv const POS_BEFORE_POST: u32 = 10
+priv const POS_POST_C: u32 = 11
+priv const POS_AFTER_POST: u32 = 12
+priv const POS_SMVD: u32 = 13
+priv const POS_END: u32 = 14
+
+priv const INDIC_BROKEN: u32 = 4
+
+priv fn push_indic_features(mut features: Vec<Feature>) {
+    push_syllable_feature(mut features, b"locl", MASK_ALL, 2, false, false)
+    push_syllable_feature(mut features, b"ccmp", MASK_ALL, 2, false, false)
+    let stage: u32 = 3
+    for name in [b"nukt", b"akhn", b"rphf", b"rkrf", b"pref", b"blwf", b"abvf", b"half", b"pstf", b"vatu", b"cjct"] {
+        push_syllable_feature(mut features, name, indic_mask(tag(name)), stage, true, true)
+        stage += 1
+    }
+    for name in [b"init", b"pres", b"abvs", b"blws", b"psts", b"haln"] {
+        push_syllable_feature(mut features, name, indic_mask(tag(name)), stage, true, true)
+    }
+}
+
+priv fn push_syllable_feature(mut features: Vec<Feature>, name: [u8], mask: u32, stage: u32, zwj: bool, zwnj: bool) {
+    features.push(Feature { tag: tag(name), mask, stage, manual_zwj: zwj, manual_zwnj: zwnj, per_syllable: true })
+}
+
+priv fn indic_mask(name: u32) -> u32 {
+    if name == tag(b"rphf") { return INDIC_RPHF }
+    if name == tag(b"pref") { return INDIC_PREF }
+    if name == tag(b"blwf") { return INDIC_BLWF }
+    if name == tag(b"abvf") { return INDIC_ABVF }
+    if name == tag(b"half") { return INDIC_HALF }
+    if name == tag(b"pstf") { return INDIC_PSTF }
+    if name == tag(b"init") { return INDIC_INIT }
+    MASK_ALL
+}
+
+priv fn indic_decompose(cp: u32) -> Option<(u32, u32)> {
+    // These letters have glyphs of their own that their parts would not make.
+    if cp is 0x0931 | 0x09DC | 0x09DD | 0x0B94 { .None } else { decompose_pair(cp) }
+}
+
+/// Vowel signs split on purpose stay split.
+priv fn syllabic_compose(a: u32, b: u32) -> u32 { if props(a).is_mark() { 0 } else { compose_pair(a, b) } }
+
+priv fn indic_compose(a: u32, b: u32) -> u32 {
+    if a == 0x09AF && b == 0x09BC { 0x09DF } else { syllabic_compose(a, b) }
+}
+
+priv fn virama_of(script: u32) -> u32 {
+    match script {
+        SCRIPT_DEVA => 0x094D
+        SCRIPT_BENG => 0x09CD
+        SCRIPT_GURU => 0x0A4D
+        SCRIPT_GUJR => 0x0ACD
+        SCRIPT_ORYA => 0x0B4D
+        SCRIPT_TAML => 0x0BCD
+        SCRIPT_TELU => 0x0C4D
+        SCRIPT_KNDA => 0x0CCD
+        SCRIPT_MLYM => 0x0D4D
+        _ => 0
+    }
+}
+
+/// Where a script puts the sign an initial ra turns into.
+priv fn reph_position(script: u32) -> u32 {
+    match script {
+        SCRIPT_BENG => POS_AFTER_SUB
+        SCRIPT_GURU => POS_BEFORE_SUB
+        SCRIPT_ORYA | SCRIPT_MLYM => POS_AFTER_MAIN
+        SCRIPT_TAML | SCRIPT_TELU | SCRIPT_KNDA => POS_AFTER_POST
+        _ => POS_BEFORE_POST
+    }
+}
+
+@inline priv fn cat_bit(category: u32) -> u64 {
+    let one: u64 = 1
+    one << category.to_u64()
+}
+
+/// Whether the glyph still is a character of this category; a ligature could be anything.
+@inline pub fn Glyph.is_cat(g: Glyph, category: u32) -> bool { g.category == category && !g.has(IS_LIGATED) }
+@inline pub fn Glyph.is_joiner(g: Glyph) -> bool { g.is_cat(CAT_ZWJ) || g.is_cat(CAT_ZWNJ) }
+@inline pub fn Glyph.is_matra(g: Glyph) -> bool { g.category == CAT_M || g.category == CAT_MPST }
+@inline pub fn Glyph.is_consonant(g: Glyph) -> bool {
+    !g.has(IS_LIGATED) && g.category is CAT_C | CAT_CS | CAT_RA | CAT_CM | CAT_V | CAT_PLACEHOLDER | CAT_CIRCLE
+}
+
+priv fn shape_indic(d: [u8], mut f: Face, mut b: Buffer, plan: Plan) {
+    for g in mut b.glyphs {
+        let value = range_value(INDIC_STARTS, INDIC_VALUES, g.cp)
+        g.category = value & 255
+        g.position = value >> 8
+    }
+    run_stages(d, f, mut b, plan, 0, 1)
+    let grammar = Grammar { columns: INDIC_COLUMNS, accepts: INDIC_ACCEPTS, states: INDIC_STATES, width: INDIC_WIDTH }
+    find_syllables(mut b, grammar, std.u32.MAX, false)
+    run_stages(d, f, mut b, plan, 2, 2)
+    let virama = f.cached_glyph(d, virama_of(plan.script))
+    if virama != 0 {
+        for g in mut b.glyphs {
+            if g.position == POS_BASE_C { g.position = consonant_position(d, plan, g.id, virama) }
+        }
+    }
+    insert_dotted_circles(d, mut f, mut b, INDIC_BROKEN, CAT_CIRCLE, .Some(CAT_REPHA), POS_END)
+    let start: u64 = 0
+    while start < b.glyphs.len() {
+        let end = syllable_end(b, start)
+        if b.glyphs[start].syllable & 15 is 0 | 1 | 2 | 4 { order_indic(d, mut b, plan, start, end) }
+        start = end
+    }
+    run_stages(d, f, mut b, plan, 3, 13)
+    start = 0
+    while start < b.glyphs.len() {
+        let end = syllable_end(b, start)
+        settle_indic(mut b, plan, virama, start, end)
+        start = end
+    }
+    run_stages(d, f, mut b, plan, INDIC_LAST_STAGE, INDIC_LAST_STAGE)
+}
+
+/// Whether the font draws a consonant below or after the one before it, in either order of consonant and virama:
+/// old and new fonts differ, and some copied their lookups without changing them.
+priv fn consonant_position(d: [u8], plan: Plan, consonant: u32, virama: u32) -> u32 {
+    if would_attach(d, plan, STAGE_BLWF, consonant, virama) || would_attach(d, plan, STAGE_VATU, consonant, virama) {
+        return POS_BELOW_C
+    }
+    if would_attach(d, plan, STAGE_PSTF, consonant, virama) || would_attach(d, plan, STAGE_PREF, consonant, virama) {
+        return POS_POST_C
+    }
+    POS_BASE_C
+}
+
+priv fn would_attach(d: [u8], plan: Plan, stage: u32, consonant: u32, virama: u32) -> bool {
+    let strict = !plan.is_old && plan.script != SCRIPT_MLYM
+    would_substitute(d, plan, stage, [virama, consonant], strict)
+        || would_substitute(d, plan, stage, [consonant, virama], strict)
+}
+
+/// The base consonant of a syllable, and whether an initial ra becomes a reph.
+priv fn find_indic_base(d: [u8], b: Buffer, plan: Plan, start: u64, end: u64) -> (u64, bool) {
+    let strict = !plan.is_old && plan.script != SCRIPT_MLYM
+    let explicit = plan.script == SCRIPT_TELU
+    let limit = start
+    let base = end
+    let has_reph = false
+    if plan.script != SCRIPT_MLYM && plan.present & INDIC_RPHF != 0 && start + 3 <= end
+        && (if explicit { b.glyphs[start + 2].category == CAT_ZWJ } else { !b.glyphs[start + 2].is_joiner() }) {
+        let ids = [b.glyphs[start].id, b.glyphs[start + 1].id, b.glyphs[start + 2].id]
+        has_reph = would_substitute(d, plan, STAGE_RPHF, ids[0..2], strict)
+            || explicit && would_substitute(d, plan, STAGE_RPHF, ids, strict)
+        if has_reph { limit += 2 }
+    } else if plan.script == SCRIPT_MLYM && b.glyphs[start].category == CAT_REPHA {
+        has_reph = true
+        limit += 1
+    }
+    if has_reph {
+        while limit < end && b.glyphs[limit].is_joiner() { limit += 1 }
+        base = start
+    }
+    let i = end
+    let seen_below = false
+    while true {
+        i -= 1
+        let g = b.glyphs[i]
+        if g.is_consonant() {
+            base = i
+            if g.position != POS_BELOW_C && (g.position != POS_POST_C || seen_below) { break }
+            if g.position == POS_BELOW_C { seen_below = true }
+        } else if start < i && g.category == CAT_ZWJ && b.glyphs[i - 1].category == CAT_H {
+            // A joiner after a virama asks for a half form.
+            break
+        }
+        if i <= limit { break }
+    }
+    // A reph needs another consonant to sit on.
+    if has_reph && base == start && limit - base <= 2 { has_reph = false }
+    (base, has_reph)
+}
+
+/// Puts a syllable's characters in the order the font's basic features expect. `initial_reordering_syllable_indic`.
+priv fn order_indic(d: [u8], mut b: Buffer, plan: Plan, start: u64, end: u64) {
+    if plan.script == SCRIPT_KNDA && start + 3 <= end && b.glyphs[start].is_cat(CAT_RA)
+        && b.glyphs[start + 1].is_cat(CAT_H) && b.glyphs[start + 2].is_cat(CAT_ZWJ) {
+        b.merge_clusters(start + 1, start + 3)
+        b.glyphs.swap(start + 1, start + 2)
+    }
+    let (base, has_reph) = find_indic_base(d, b, plan, start, end)
+    for i in start..base { b.glyphs[i].position = std.num.min(POS_PRE_C, b.glyphs[i].position) }
+    if base < end { b.glyphs[base].position = POS_BASE_C }
+    if has_reph { b.glyphs[start].position = POS_REPH }
+    if plan.is_old { move_old_virama(mut b, plan, base, end) }
+    attach_indic_signs(mut b, start, base, end)
+    base = sort_indic(mut b, plan, start, end)
+    mask_indic(d, mut b, plan, start, base, end)
+}
+
+/// Fonts of the older kind expect the first virama after the base behind the last consonant.
+priv fn move_old_virama(mut b: Buffer, plan: Plan, base: u64, end: u64) {
+    let single = plan.script == SCRIPT_KNDA
+    for i in base + 1..end {
+        if b.glyphs[i].category != CAT_H { continue }
+        let j = end - 1
+        while j > i && !b.glyphs[j].is_consonant() && !(single && b.glyphs[j].category == CAT_H) { j -= 1 }
+        if j > i && b.glyphs[j].category != CAT_H { b.shift(i, j) }
+        return
+    }
+}
+
+/// Signs take the place of what they belong to.
+priv fn attach_indic_signs(mut b: Buffer, start: u64, base: u64, end: u64) {
+    let last_position: u32 = 0
+    for i in start..end {
+        let g = b.glyphs[i]
+        if g.category is CAT_ZWJ | CAT_ZWNJ | CAT_N | CAT_RS | CAT_CM | CAT_H {
+            b.glyphs[i].position = last_position
+            if g.category == CAT_H && last_position == POS_PRE_M {
+                // The virama doesn't move with a left vowel sign.
+                let j = i
+                while j > start && b.glyphs[j - 1].position == POS_PRE_M { j -= 1 }
+                if j > start { b.glyphs[i].position = b.glyphs[j - 1].position }
+            }
+        } else if g.position != POS_SMVD {
+            if g.category == CAT_MPST && i > start && b.glyphs[i - 1].category == CAT_SM {
+                b.glyphs[i - 1].position = g.position
+            }
+            last_position = g.position
+        }
+    }
+    let last = base
+    for i in base + 1..end {
+        if b.glyphs[i].is_consonant() {
+            for j in last + 1..i {
+                if b.glyphs[j].position < POS_SMVD { b.glyphs[j].position = b.glyphs[i].position }
+            }
+            last = i
+        } else if b.glyphs[i].is_matra() {
+            last = i
+        }
+    }
+}
+
+/// Sorts a syllable by position, turns a row of left vowel signs around and answers where the base is now.
+priv fn sort_indic(mut b: Buffer, plan: Plan, start: u64, end: u64) -> u64 {
+    let syllable = b.glyphs[start].syllable
+    for i in start..end { b.glyphs[i].syllable = (i - start).to_u32() }
+    for i in start + 1..end {
+        let j = i
+        while j > start && b.glyphs[j - 1].position > b.glyphs[i].position { j -= 1 }
+        if j < i { b.shift(i, j) }
+    }
+    let base = start
+    while base < end && b.glyphs[base].position != POS_BASE_C { base += 1 }
+    turn_left_matras(mut b, start, base, end)
+    if plan.is_old || end - start > 127 {
+        if base < end { b.merge_clusters(base, end) }
+    } else {
+        // Each cycle of the reordering that touches what follows the base becomes one cluster.
+        for i in base..end {
+            if b.glyphs[i].syllable == 255 { continue }
+            let low = i
+            let high = i
+            let j = start + b.glyphs[i].syllable.to_u64()
+            while j != i {
+                low = std.num.min(low, j)
+                high = std.num.max(high, j)
+                let next = start + b.glyphs[j].syllable.to_u64()
+                b.glyphs[j].syllable = 255
+                j = next
+            }
+            b.merge_clusters(std.num.max(base, low), high + 1)
+        }
+    }
+    for i in start..end { b.glyphs[i].syllable = syllable }
+    base
+}
+
+/// Several left vowel signs are stored first to last but drawn from the letter outwards.
+priv fn turn_left_matras(mut b: Buffer, start: u64, base: u64, end: u64) {
+    let first = end
+    let last = end
+    for i in start..base {
+        if b.glyphs[i].position == POS_PRE_M {
+            if first == end { first = i }
+            last = i
+        }
+    }
+    if first >= last { return }
+    b.reverse_range(first, last + 1)
+    let from = first
+    for j in first..last + 1 {
+        if b.glyphs[j].is_matra() {
+            b.reverse_range(from, j + 1)
+            from = j + 1
+        }
+    }
+}
+
+/// Says which features apply to which glyphs of a sorted syllable.
+priv fn mask_indic(d: [u8], mut b: Buffer, plan: Plan, start: u64, base: u64, end: u64) {
+    let reph = start
+    while reph < end && b.glyphs[reph].position == POS_REPH {
+        b.glyphs[reph].mask = b.glyphs[reph].mask | INDIC_RPHF
+        reph += 1
+    }
+    let below_too = !plan.is_old && plan.script != SCRIPT_TELU && plan.script != SCRIPT_KNDA
+    let before = if below_too { INDIC_HALF | INDIC_BLWF } else { INDIC_HALF }
+    for i in start..base { b.glyphs[i].mask = b.glyphs[i].mask | before }
+    for i in base + 1..end { b.glyphs[i].mask = b.glyphs[i].mask | INDIC_BLWF | INDIC_ABVF | INDIC_PSTF }
+    if plan.is_old && plan.script == SCRIPT_DEVA {
+        for i in start..end {
+            if i + 1 >= base { break }
+            if b.glyphs[i].category == CAT_RA && !b.glyphs[i].has(IS_LIGATED) && b.glyphs[i + 1].category == CAT_H
+                && (i + 2 == base || b.glyphs[i + 2].category != CAT_ZWJ) {
+                b.glyphs[i].mask = b.glyphs[i].mask | INDIC_BLWF
+                b.glyphs[i + 1].mask = b.glyphs[i + 1].mask | INDIC_BLWF
+            }
+        }
+    }
+    if plan.present & INDIC_PREF != 0 && base + 2 < end {
+        let strict = !plan.is_old && plan.script != SCRIPT_MLYM
+        for i in base + 1..end - 1 {
+            if would_substitute(d, plan, STAGE_PREF, [b.glyphs[i].id, b.glyphs[i + 1].id], strict) {
+                b.glyphs[i].mask = b.glyphs[i].mask | INDIC_PREF
+                b.glyphs[i + 1].mask = b.glyphs[i + 1].mask | INDIC_PREF
+                break
+            }
+        }
+    }
+    for i in start + 1..end {
+        if !b.glyphs[i].is_cat(CAT_ZWNJ) { continue }
+        // A non-joiner keeps the consonant before it from its half form.
+        let j = i
+        while true {
+            j -= 1
+            b.glyphs[j].mask = b.glyphs[j].mask & ~INDIC_HALF
+            if j <= start || b.glyphs[j].is_consonant() { break }
+        }
+    }
+}
+
+/// Moves vowel signs, reph and pre-base ra to where the shaped syllable wants them.
+/// `final_reordering_syllable_indic`.
+priv fn settle_indic(mut b: Buffer, plan: Plan, virama: u32, start: u64, end: u64) {
+    if virama != 0 {
+        for i in start..end {
+            if b.glyphs[i].id == virama && b.glyphs[i].has(IS_LIGATED) && b.glyphs[i].has(IS_MULTIPLIED) {
+                b.glyphs[i].category = CAT_H
+                b.glyphs[i].flags = b.glyphs[i].flags & ~(IS_LIGATED | IS_MULTIPLIED)
+            }
+        }
+    }
+    let (base, tries_pref) = find_shaped_base(mut b, plan, start, end)
+    if start + 1 < end && start < base { base = settle_left_matras(mut b, plan, start, base, end) }
+    let first = b.glyphs[start]
+    if start + 1 < end && first.position == POS_REPH && (first.category == CAT_REPHA) != first.is_whole_ligature() {
+        let to = reph_target(b, plan, start, base, end)
+        b.merge_clusters(start, to + 1)
+        b.shift(start, to)
+        if start < base && base <= to { base -= 1 }
+    }
+    if tries_pref { settle_pre_base_ra(mut b, plan, start, base, end) }
+    if b.glyphs[start].position == POS_PRE_M {
+        // The form for the start of a word.
+        if start == 0 || !is_word_part(b.glyphs[start - 1]) { b.glyphs[start].mask = b.glyphs[start].mask | INDIC_INIT }
+    }
+}
+
+@inline pub fn Glyph.is_whole_ligature(g: Glyph) -> bool { g.has(IS_LIGATED) && !g.has(IS_MULTIPLIED) }
+
+/// Format characters, letters, marks and characters Unicode doesn't know continue a word.
+priv fn is_word_part(g: Glyph) -> bool { props(g.cp).gc() is GC_LETTER | GC_MN | GC_MC | GC_ME | GC_CF | GC_OTHER }
+
+priv fn find_shaped_base(mut b: Buffer, plan: Plan, start: u64, end: u64) -> (u64, bool) {
+    let tries_pref = plan.present & INDIC_PREF != 0
+    let base = start
+    while base < end && b.glyphs[base].position < POS_BASE_C { base += 1 }
+    if base < end {
+        if tries_pref {
+            for i in base + 1..end {
+                if b.glyphs[i].mask & INDIC_PREF == 0 { continue }
+                if !(b.glyphs[i].has(IS_SUBSTITUTED) && b.glyphs[i].is_whole_ligature()) {
+                    // The font didn't make a pre-base form of it after all.
+                    base = i
+                    while base < end && b.glyphs[base].is_cat(CAT_H) { base += 1 }
+                    if base < end { b.glyphs[base].position = POS_BASE_C }
+                    tries_pref = false
+                }
+                break
+            }
+        }
+        if base < end {
+            if plan.script == SCRIPT_MLYM { base = skip_unformed(mut b, base, end) }
+            if start < base && b.glyphs[base].position > POS_BASE_C { base -= 1 }
+        }
+    }
+    if base == end && start < base && b.glyphs[base - 1].is_cat(CAT_ZWJ) { base -= 1 }
+    if base < end {
+        while start < base && (b.glyphs[base].is_cat(CAT_N) || b.glyphs[base].is_cat(CAT_H)) { base -= 1 }
+    }
+    (base, tries_pref)
+}
+
+/// Malayalam consonants whose below form the font didn't make are the base instead.
+priv fn skip_unformed(mut b: Buffer, from: u64, end: u64) -> u64 {
+    let base = from
+    let i = from + 1
+    while i < end {
+        while i < end && b.glyphs[i].is_joiner() { i += 1 }
+        if i == end || !b.glyphs[i].is_cat(CAT_H) { break }
+        i += 1
+        while i < end && b.glyphs[i].is_joiner() { i += 1 }
+        if i < end && b.glyphs[i].is_consonant() && b.glyphs[i].position == POS_BELOW_C {
+            base = i
+            b.glyphs[base].position = POS_BASE_C
+        }
+        i += 1
+    }
+    base
+}
+
+/// Left vowel signs move next to the base, behind half forms the font drew with a visible virama.
+priv fn settle_left_matras(mut b: Buffer, plan: Plan, start: u64, from: u64, end: u64) -> u64 {
+    let base = from
+    // Only reachable without a base when the syllable has at least two glyphs.
+    let to = if base == end { base - 2 } else { base - 1 }
+    if plan.script != SCRIPT_MLYM && plan.script != SCRIPT_TAML {
+        while true {
+            while to > start && !(!b.glyphs[to].has(IS_LIGATED) && (b.glyphs[to].is_matra() || b.glyphs[to].category == CAT_H)) {
+                to -= 1
+            }
+            if !b.glyphs[to].is_cat(CAT_H) || b.glyphs[to].position == POS_PRE_M {
+                to = start
+                break
+            }
+            if to + 1 < end && b.glyphs[to + 1].category == CAT_ZWJ && to > start {
+                to -= 1
+                continue
+            }
+            break
+        }
+    }
+    if start < to && b.glyphs[to].position != POS_PRE_M {
+        let i = to
+        while i > start {
+            if b.glyphs[i - 1].position == POS_PRE_M {
+                let old = i - 1
+                if old < base && base <= to { base -= 1 }
+                b.shift(old, to)
+                b.merge_clusters(to, std.num.min(end, base + 1))
+                to -= 1
+            }
+            i -= 1
+        }
+    } else {
+        for i in start..base {
+            if b.glyphs[i].position == POS_PRE_M {
+                b.merge_clusters(i, std.num.min(end, base + 1))
+                break
+            }
+        }
+    }
+    base
+}
+
+/// Where the reph goes, by the numbered steps of the OpenType specification.
+priv fn reph_target(b: Buffer, plan: Plan, start: u64, base: u64, end: u64) -> u64 {
+    let place = reph_position(plan.script)
+    let to = start + 1
+    while to < base && !b.glyphs[to].is_cat(CAT_H) { to += 1 }
+    if to < base {
+        return if to + 1 < base && b.glyphs[to + 1].is_joiner() { to + 1 } else { to }
+    }
+    if place == POS_AFTER_MAIN {
+        to = base
+        while to + 1 < end && b.glyphs[to + 1].position <= POS_AFTER_MAIN { to += 1 }
+        if to < end { return to }
+    }
+    if place == POS_AFTER_SUB {
+        to = base
+        while to + 1 < end && !(b.glyphs[to + 1].position is POS_POST_C | POS_AFTER_POST | POS_SMVD) { to += 1 }
+        if to < end { return to }
+    }
+    to = end - 1
+    while to > start && b.glyphs[to].position == POS_SMVD { to -= 1 }
+    if b.glyphs[to].is_cat(CAT_H) {
+        // Before a virama that follows a vowel sign, so that the two still meet.
+        let i = base + 1
+        while i < to {
+            if b.glyphs[i].is_matra() { to -= 1 }
+            i += 1
+        }
+    }
+    to
+}
+
+priv fn settle_pre_base_ra(mut b: Buffer, plan: Plan, start: u64, base: u64, end: u64) {
+    for i in base + 1..end {
+        if b.glyphs[i].mask & INDIC_PREF == 0 { continue }
+        if !b.glyphs[i].is_whole_ligature() { return }
+        let to = base
+        if plan.script != SCRIPT_MLYM && plan.script != SCRIPT_TAML {
+            while to > start {
+                let g = b.glyphs[to - 1]
+                if !g.has(IS_LIGATED) && (g.is_matra() || g.category == CAT_H) { break }
+                to -= 1
+            }
+        }
+        if to > start && b.glyphs[to - 1].is_cat(CAT_H) && to < end && b.glyphs[to].is_joiner() { to += 1 }
+        b.merge_clusters(to, i + 1)
+        b.shift(i, to)
+        return
+    }
+}
