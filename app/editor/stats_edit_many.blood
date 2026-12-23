@@ -1,0 +1,161 @@
+/// Changing several elements at once from the stats panel. A selected group is moved and sized as one. Port of
+/// `components/Stats/Multi*.tsx`.
+namespace editor
+
+fn change_many(mut e: Editor, edit: StatsEdit, change: StatsChange) {
+    match edit.target.property {
+        .X | .Y => if change.typed is .Some(to) { move_units_to(mut e, edit, to) } else { move_all_by(mut e, edit, change) }
+        .Width | .Height => resize_units(mut e, edit, change)
+        .Angle => turn_all(mut e, edit, change)
+        .FontSize => {
+            for Kept { now: i, was: k } in still_there(e, edit, positions_before(edit)) {
+                // Upstream takes a typed 0 for no change.
+                let c = if change.typed == .Some(0.0) { StatsChange {} } else { change }
+                change_font_size_of(mut e, edit, i, k, c)
+            }
+        }
+        .ArcSweep | .ArcStart | .GridStep => {}
+    }
+}
+
+/// The elements of the change, as positions in `edit.before`.
+priv fn positions_before(edit: StatsEdit) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for id in edit.target.elements { if edit.before.position(id) is .Some(k) { out.push(k) } }
+    out
+}
+
+/// An element, as its position in the scene and in `edit.before`.
+@derive(Copy)
+priv struct Kept { now: u64, was: u64 }
+
+/// `getElementsInAtomicUnit`: those that are not deleted by now.
+priv fn still_there(e: Editor, edit: StatsEdit, elements: [u64]) -> Vec<Kept> {
+    let out: Vec<Kept> = []
+    for k in elements { if e.find(.Some(edit.before.elements[k].id.clone())) is .Some(i) { out.push(Kept { now: i, was: k }) } }
+    out
+}
+
+priv fn bounds_before(edit: StatsEdit, elements: [Kept]) -> geo.Bounds {
+    let positions = [x.was for x in elements]
+    shape.get_common_bounds(edit.before, positions)
+}
+
+priv fn move_all_by(mut e: Editor, edit: StatsEdit, change: StatsChange) {
+    let by = if change.is_stepped { step_sized(change.total, 10.0) } else { change.total }
+    for k in positions_before(edit) {
+        let from = top_left(edit.before.elements[k])
+        let to = if edit.target.property is .X { geo.pt(geo.js.round(from.x + by), from.y) } else { geo.pt(from.x, geo.js.round(from.y + by)) }
+        move_element(mut e, edit, k, to)
+    }
+}
+
+priv fn move_units_to(mut e: Editor, edit: StatsEdit, to: f64) {
+    let is_x = edit.target.property is .X
+    for unit in atomic_units(edit.before, positions_before(edit), edit.target) {
+        let elements = still_there(e, edit, unit)
+        if elements.is_empty() { continue }
+        if elements.len() == 1 {
+            let k = elements[0].was
+            let from = top_left(edit.before.elements[k])
+            move_element(mut e, edit, k, if is_x { geo.pt(to, from.y) } else { geo.pt(from.x, to) })
+            continue
+        }
+        let positions = [x.now for x in elements]
+        let now = shape.get_common_bounds(e.scene, positions)
+        let was = bounds_before(edit, elements)
+        let by = geo.pt((if is_x { to } else { now.x1 }) - was.x1, (if is_x { now.y1 } else { to }) - was.y1)
+        for Kept { now: i, was: k } in elements {
+            // Labels move with their containers.
+            if e.scene.elements[i].is_bound_to_container() { continue }
+            move_element(mut e, edit, k, top_left(e.scene.elements[i]).add(by))
+        }
+    }
+}
+
+priv fn resize_units(mut e: Editor, edit: StatsEdit, change: StatsChange) {
+    let is_width = edit.target.property is .Width
+    let frames: Vec<u64> = []
+    for unit in atomic_units(edit.before, positions_before(edit), edit.target) {
+        let elements = still_there(e, edit, unit)
+        if elements.is_empty() { continue }
+        if elements.len() > 1 {
+            resize_group(mut e, edit, elements, change)
+            continue
+        }
+        let Kept { now: i, was: k } = elements[0]
+        let was = edit.before.elements[k]
+        let size = if change.typed is .Some(value) {
+            // Here upstream goes by the size the other way as it is now, and rounds what was typed.
+            let to = settled(geo.js.max(0.0, value), change, 10.0)
+            let now = e.scene.elements[i]
+            if is_width { geo.Size { width: to, height: now.height } } else { geo.Size { width: now.width, height: to } }
+        } else if is_width {
+            geo.Size { width: settled(geo.js.max(0.0, was.width + change.total), change, 10.0), height: geo.js.max(0.0, was.height) }
+        } else {
+            geo.Size { width: geo.js.max(0.0, was.width), height: settled(geo.js.max(0.0, was.height + change.total), change, 10.0) }
+        }
+        let at_least = geo.Size { width: geo.js.max(1.0, size.width), height: geo.js.max(1.0, size.height) }
+        shape.resize_single_element(mut e.scene, edit.originals, i, at_least, pulled_side(edit.target.property), shape.ResizeOptions {}, mut e.fonts)
+        if !e.scene.elements[i].is_frame_like() { continue }
+        if change.typed.is_some() { refill_frame(mut e, i) } else { frames.push(i) }
+    }
+    if change.typed.is_none() { highlight_in_frames(mut e, frames) }
+}
+
+/// `resizeGroup`: scales the elements away from the top left corner of all of them, in proportion.
+priv fn resize_group(mut e: Editor, edit: StatsEdit, elements: [Kept], change: StatsChange) {
+    let b = bounds_before(edit, elements)
+    let width = b.x2 - b.x1
+    let height = b.y2 - b.y1
+    let is_width = edit.target.property is .Width
+    let side = if is_width { width } else { height }
+    let to = geo.js.max(1.0, if change.typed is .Some(value) { geo.js.max(0.0, value) } else { settled(geo.js.max(0.0, side + change.total), change, 10.0) })
+    let next_height = if is_width { two_digits(to / (width / height)) } else { to }
+    let scale = next_height / height
+    for Kept { now: i, was: k } in elements { scale_element(mut e, edit, i, k, geo.pt(b.x1, b.y1), scale) }
+}
+
+/// `resizeElementInGroup`
+priv fn scale_element(mut e: Editor, edit: StatsEdit, i: u64, k: u64, anchor: geo.Point, scale: f64) {
+    // The label of a note is up to the note.
+    if e.scene.get_container_element(e.scene.elements[i]) is .Some(container) {
+        if e.scene.elements[i].ty is .Text && container.ty is .StickyNote { return }
+    }
+    let was = edit.before.elements[k]
+    let width = was.width * scale
+    let height = was.height * scale
+    let update = model.ElementUpdate {
+        width: .Some(width)
+        height: .Some(height)
+        x: .Some(anchor.x + (was.x - anchor.x) * scale)
+        y: .Some(anchor.y + (was.y - anchor.y) * scale)
+        points: shape.rescale_points_in_element(was, width, height, false)
+    }
+    if was.ty is .Text { update.font_size = .Some(was.font_size * scale) }
+    let _ = shape.mutate_element(mut e.scene, i, move update)
+
+    let handle = pulled_side(edit.target.property)
+    let before = edit.before.get_bound_text_element(was)
+    if e.scene.elements[i].ty is .StickyNote {
+        let intent = shape.get_sticky_note_resize_intent(e.scene.elements[i], was, before, shape.StickyNoteResize { handle, proportional: true })
+        let options = shape.StickyNoteLayoutOptions { anchor: .Top, ..intent }
+        let text = shape.bound_text_position_in_scene(e.scene, i)
+        shape.update_sticky_note_layout(mut e.scene, i, text, options, Set.new(), mut e.fonts)
+        return
+    }
+    let .Some(label) = before else { return }
+    follow_bound_arrows(mut e, i)
+    let t = e.find(.Some(label.id.clone())) ?? return
+    if !(e.scene.elements[t].ty is .Text) { return }
+    let _ = e.scene.mutate(t, model.ElementUpdate { font_size: .Some(label.font_size * scale) })
+    shape.handle_bind_text_resize(mut e.scene, i, shape.BindTextResize { handle: .Some(handle), should_maintain_aspect_ratio: true }, mut e.fonts)
+}
+
+/// Arrows bound to what is turned stay where they are, unlike when one element alone is.
+priv fn turn_all(mut e: Editor, edit: StatsEdit, change: StatsChange) {
+    for Kept { now: i, was: k } in still_there(e, edit, angle_elements(edit.before, positions_before(edit))) {
+        let _ = e.scene.mutate(i, model.ElementUpdate { angle: .Some(turned_angle(edit.before.elements[k].angle, change)) })
+        turn_label(mut e, i)
+    }
+}
