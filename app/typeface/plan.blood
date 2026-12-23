@@ -5,6 +5,9 @@ namespace typeface
 @derive(Copy, Eq)
 priv enum Shaper { Default, Arabic, Hebrew, Thai, Hangul, Indic, Khmer, Myanmar, Universal }
 
+@derive(Copy, Eq)
+priv enum ZeroMarks { Never, Early, Late }
+
 /// Feature bits in `Glyph.mask` and `Lookup.mask`; bit 1 is on for every glyph.
 priv const MASK_ALL: u32 = 1
 priv const MASK_FRAC: u32 = 2
@@ -35,6 +38,11 @@ pub struct Plan {
     /// Kerning comes from the `kern` table.
     uses_kern_table: bool = false
     has_marks: bool = false
+    /// Marks take no room, before or after the font's positioning.
+    zero_marks: ZeroMarks = .Never
+    /// Marks the font has no positions for are placed by hand.
+    places_marks: bool = false
+    uses_morx: bool = false
     /// The font only has an Indic script's older layout tables.
     is_old: bool = false
     has_fractions: bool = false
@@ -141,14 +149,24 @@ priv fn chosen_script(d: [u8], table: Table, script: u32) -> u32 {
 
 priv fn build_plan(d: [u8], f: Face, face: u32, script: u32, is_rtl: bool) -> Plan {
     let chosen = chosen_script(d, f.gsub, script)
-    let shaper = shaper_for(script, chosen)
-    let plan = Plan { face, script, is_rtl, shaper, is_old: shaper == .Indic && chosen & 255 != '2' }
+    let uses_morx = f.morx.exists() && be16(d, f.morx.at) != 0
+    let own_shaper = shaper_for(script, chosen)
+    // Apple's tables do what the script needs themselves.
+    let shaper: Shaper = if uses_morx { .Default } else { own_shaper }
+    let zero_marks: ZeroMarks = match own_shaper {
+        .Myanmar | .Universal => if uses_morx { .Never } else { .Early }
+        .Arabic | .Hebrew | .Thai => if uses_morx { .Never } else { .Late }
+        .Default => .Late
+        _ => .Never
+    }
+    let is_plain = own_shaper is .Default | .Arabic | .Hebrew | .Hangul
+    let plan = Plan { face, script, is_rtl, shaper, is_old: shaper == .Indic && chosen & 255 != '2', zero_marks, uses_morx }
     let features = default_features(shaper, is_rtl)
     let kern = tag(b"kern")
     let mark = tag(b"mark")
     let frac = tag(b"frac")
     let has_kern = false
-    if f.gsub.exists() {
+    if f.gsub.exists() && !uses_morx {
         each_feature(d, f.gsub.at, language_system(d, f.gsub.at, chosen)) { name, table =>
             if name == frac { plan.has_fractions = true }
             plan.present = plan.present | add_lookups(d, f.gsub.at, name, table, features, mut plan.gsub)
@@ -169,7 +187,8 @@ priv fn build_plan(d: [u8], f: Face, face: u32, script: u32, is_rtl: bool) -> Pl
             has_kern = false
         }
     }
-    plan.uses_kern_table = f.kern.exists() && !has_kern
+    plan.uses_kern_table = f.kern.exists() && !has_kern && is_plain
+    plan.places_marks = !plan.uses_gpos && is_plain
     plan
 }
 

@@ -24,6 +24,12 @@ priv fn shape_run(d: [u8], mut f: Face, plan: Plan, mut b: Buffer, mut scratch: 
     } else {
         for g in mut b.glyphs { g.props = if g.has(IS_UNICODE_MARK) && g.ccc != 0 || is_spacing_free_mark(g) { CLASS_MARK } else { CLASS_BASE } }
     }
+    if plan.uses_morx {
+        apply_morx(d, f, mut b)
+        if plan.uses_gpos { remove_deleted(mut b) }
+        place_glyphs(d, mut f, mut b, plan)
+        return
+    }
     match plan.shaper {
         .Indic => shape_indic(d, mut f, mut b, plan)
         .Khmer => shape_khmer(d, mut f, mut b, plan)
@@ -60,9 +66,9 @@ priv fn buffer_digest(b: Buffer) -> Digest {
 
 priv fn place_glyphs(d: [u8], mut f: Face, mut b: Buffer, plan: Plan) {
     for g in mut b.glyphs { g.advance = f.advance(d, g.id) }
-    let marks_early = plan.shaper is .Myanmar | .Universal
-    let marks_late = plan.shaper is .Default | .Arabic | .Hebrew | .Thai
-    if marks_early { zero_marks(mut b, !plan.uses_gpos && !b.is_rtl) }
+    // Apple's emoji count on marks staying where they are.
+    let adjusts = !plan.uses_gpos && !b.is_rtl && !plan.uses_morx
+    if plan.zero_marks == .Early { zero_marks(mut b, adjusts) }
     if plan.uses_gpos {
         let present = buffer_digest(b)
         for i in 0..plan.gpos.len() {
@@ -70,7 +76,7 @@ priv fn place_glyphs(d: [u8], mut f: Face, mut b: Buffer, plan: Plan) {
         }
     }
     if plan.uses_kern_table { apply_kern_table(d, f, mut b) }
-    if marks_late { zero_marks(mut b, !plan.uses_gpos && !b.is_rtl) }
+    if plan.zero_marks == .Late { zero_marks(mut b, adjusts) }
     for g in mut b.glyphs {
         if g.has(IS_IGNORABLE) && !g.has(IS_SUBSTITUTED) {
             g.advance = 0
@@ -80,11 +86,12 @@ priv fn place_glyphs(d: [u8], mut f: Face, mut b: Buffer, plan: Plan) {
         }
     }
     finish_attachments(mut b)
-    if !plan.uses_gpos && marks_late && plan.shaper != .Thai { place_marks(d, f, mut b) }
+    if plan.places_marks { place_marks(d, f, mut b) }
     for i in 0..b.glyphs.len() {
         if b.glyphs[i].space > SPACE_PLAIN { size_space(d, mut f, mut b.glyphs[i]) }
     }
     if b.is_rtl { b.glyphs.reverse() }
+    if plan.uses_morx { remove_deleted(mut b) }
 }
 
 priv fn zero_marks(mut b: Buffer, adjust: bool) {

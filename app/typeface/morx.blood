@@ -1,0 +1,265 @@
+/// Apple's substitution table, which macOS fonts have instead of GSUB: state machines that swap, replace, join and
+/// insert glyphs. Follows HarfBuzz's `hb-aat-layout-morx-table.hh`.
+namespace typeface
+
+priv const DELETED_GLYPH: u32 = 0xFFFF
+priv const NO_INDEX: u32 = 0xFFFF
+/// Entry flags; the first bit marks the glyph for a later action, `STAY` runs the next state on the same glyph.
+priv const MARK_GLYPH: u32 = 0x8000
+priv const STAY: u32 = 0x4000
+priv const LONGEST_ACTION: u64 = 64
+
+priv enum MachineKind { Rearrange, Replace, Ligate, Insert }
+
+/// Applies the subtables that are on by default. Glyphs they delete are left as `DELETED_GLYPH`.
+priv fn apply_morx(d: [u8], f: Face, mut b: Buffer) {
+    let chain = f.morx.at + 8
+    for _ in 0..off32(d, f.morx.at + 4) {
+        if !b.may_go_on() || chain >= d.len() { return }
+        let wanted = be32(d, chain)
+        let subtable = chain + 16 + 12 * off32(d, chain + 8)
+        for _ in 0..off32(d, chain + 12) {
+            if !b.may_go_on() || subtable >= d.len() { return }
+            let coverage = be32(d, subtable + 4)
+            let is_vertical = coverage & 0xA0000000 == 0x80000000
+            if be32(d, subtable + 8) & wanted != 0 && !is_vertical {
+                let is_logical = coverage & 0x10000000 != 0
+                let is_backwards = coverage & 0x40000000 != 0
+                let is_reversed = if is_logical { is_backwards } else { is_backwards != b.is_rtl }
+                if is_reversed { b.glyphs.reverse() }
+                apply_subtable(d, f, mut b, subtable + 12, coverage & 255)
+                if is_reversed { b.glyphs.reverse() }
+            }
+            subtable += off32(d, subtable)
+        }
+        chain += off32(d, chain + 4)
+    }
+}
+
+priv fn apply_subtable(d: [u8], f: Face, mut b: Buffer, at: u64, kind: u32) {
+    match kind {
+        0 => run_machine(d, f, mut b, at, .Rearrange)
+        1 => run_machine(d, f, mut b, at, .Replace)
+        2 => run_machine(d, f, mut b, at, .Ligate)
+        5 => run_machine(d, f, mut b, at, .Insert)
+        4 => for i in 0..b.glyphs.len() { replace_from(d, f, mut b, i, at) }
+        _ => ()
+    }
+}
+
+/// The value a lookup table has for a glyph.
+priv fn lookup_value(d: [u8], f: Face, at: u64, glyph: u32) -> Option<u32> {
+    let g = glyph.to_u64()
+    let format = be16(d, at)
+    if format == 0 { return if glyph < f.glyph_count { .Some(be16(d, at + 2 + 2 * g)) } else { .None } }
+    if format == 8 {
+        let first = be16(d, at + 2)
+        let is_covered = glyph >= first && glyph - first < be16(d, at + 4)
+        return if is_covered { .Some(be16(d, at + 6 + 2 * (g - first.to_u64()))) } else { .None }
+    }
+    if format != 2 && format != 4 && format != 6 || glyph == DELETED_GLYPH { return .None }
+    let size = off16(d, at + 2)
+    let low: u64 = 0
+    let high = off16(d, at + 4)
+    while low < high {
+        let middle = (low + high) / 2
+        let entry = at + 12 + middle * size
+        let last = be16(d, entry)
+        let first = if format == 6 { last } else { be16(d, entry + 2) }
+        if glyph > last {
+            low = middle + 1
+        } else if glyph < first {
+            high = middle
+        } else if format == 6 {
+            return .Some(be16(d, entry + 2))
+        } else if format == 2 {
+            return .Some(be16(d, entry + 4))
+        } else {
+            return .Some(be16(d, at + off16(d, entry + 4) + 2 * (g - first.to_u64())))
+        }
+    }
+    .None
+}
+
+priv fn set_glyph(d: [u8], f: Face, mut b: Buffer, at: u64, glyph: u32) {
+    b.glyphs[at].id = glyph
+    if f.has_glyph_classes(d) { b.glyphs[at].props = glyph_props(d, f, glyph) }
+}
+
+priv fn replace_from(d: [u8], f: Face, mut b: Buffer, at: u64, table: u64) {
+    if lookup_value(d, f, table, b.glyphs[at].id) is .Some(glyph) { set_glyph(d, f, mut b, at, glyph) }
+}
+
+/// Runs a state machine over the glyphs. `pos` is the glyph it looks at, one past the last at the end of the text.
+priv fn run_machine(d: [u8], f: Face, mut b: Buffer, at: u64, kind: MachineKind) {
+    let class_count = be32(d, at)
+    let classes = at + off32(d, at + 4)
+    let states = at + off32(d, at + 8)
+    let entries = at + off32(d, at + 12)
+    let entry_size: u64 = match kind { .Rearrange => 4, .Ligate => 6, _ => 8 }
+    let state: u64 = 0
+    let pos: u64 = 0
+    let has_mark = false
+    let mark: u64 = 0
+    let end: u64 = 0
+    let components: Vec<u64> = []
+    while b.may_go_on() {
+        let class: u32 = if pos >= b.glyphs.len() {
+            0
+        } else if b.glyphs[pos].id == DELETED_GLYPH {
+            2
+        } else {
+            lookup_value(d, f, classes, b.glyphs[pos].id) ?? 1
+        }
+        let column = if class < class_count { class.to_u64() } else { 1 }
+        let entry = entries + entry_size * off16(d, states + 2 * (state * class_count.to_u64() + column))
+        let flags = be16(d, entry + 2)
+        match kind {
+            .Rearrange => {
+                if flags & MARK_GLYPH != 0 { mark = pos }
+                if flags & 0x2000 != 0 { end = std.num.min(pos + 1, b.glyphs.len()) }
+                if flags & 15 != 0 { rearrange(mut b, mark, end, pos, (flags & 15).to_u64()) }
+            }
+            .Replace => {
+                // The end of the text changes nothing until a glyph was marked.
+                if pos < b.glyphs.len() || has_mark {
+                    let tables = at + off32(d, at + 16)
+                    let marked = be16(d, entry + 4)
+                    let current = be16(d, entry + 6)
+                    if marked != NO_INDEX && mark < b.glyphs.len() {
+                        replace_from(d, f, mut b, mark, tables + off32(d, tables + 4 * marked.to_u64()))
+                    }
+                    if current != NO_INDEX && b.glyphs.len() > 0 {
+                        let i = std.num.min(pos, b.glyphs.len() - 1)
+                        replace_from(d, f, mut b, i, tables + off32(d, tables + 4 * current.to_u64()))
+                    }
+                    if flags & MARK_GLYPH != 0 {
+                        has_mark = true
+                        mark = pos
+                    }
+                }
+            }
+            .Ligate => {
+                if flags & MARK_GLYPH != 0 {
+                    if components.len() == 0 || components[components.len() - 1] != pos { components.push(pos) }
+                    if components.len() > LONGEST_ACTION { drop_at(mut components, 0) }
+                }
+                if flags & 0x2000 != 0 && pos < b.glyphs.len() {
+                    join_components(d, f, mut b, at, off16(d, entry + 4), mut components)
+                }
+            }
+            .Insert => {
+                let glyphs = at + off32(d, at + 16)
+                let here = pos
+                let marked = be16(d, entry + 6)
+                if marked != NO_INDEX {
+                    let count = (flags & 31).to_u64()
+                    pos += insert_glyphs(d, f, mut b, mark, glyphs + 2 * marked.to_u64(), count, flags & 0x400 != 0)
+                }
+                if flags & MARK_GLYPH != 0 { mark = here }
+                let current = be16(d, entry + 4)
+                if current != NO_INDEX {
+                    let count = ((flags >> 5) & 31).to_u64()
+                    let added = insert_glyphs(d, f, mut b, pos, glyphs + 2 * current.to_u64(), count, flags & 0x800 != 0)
+                    // Without moving on, the glyphs just inserted are looked at next.
+                    if flags & STAY == 0 { pos += added }
+                }
+            }
+        }
+        if pos >= b.glyphs.len() { return }
+        state = off16(d, entry)
+        if flags & STAY == 0 { pos += 1 }
+    }
+}
+
+/// How many glyphs of the start and of the end change sides; 3 is two that also swap places.
+priv const VERBS_START: [u64; 16] = [0, 1, 0, 1, 2, 3, 0, 0, 1, 1, 2, 3, 2, 3, 2, 3]
+priv const VERBS_END: [u64; 16] = [0, 0, 1, 1, 0, 0, 2, 3, 2, 3, 1, 1, 2, 2, 3, 3]
+
+priv fn rearrange(mut b: Buffer, start: u64, end: u64, pos: u64, verb: u64) {
+    let left = std.num.min(VERBS_START[verb], 2)
+    let right = std.num.min(VERBS_END[verb], 2)
+    if start >= end || end - start < left + right || end - start > LONGEST_ACTION { return }
+    let reach = std.num.min(pos + 1, b.glyphs.len())
+    if reach > start { b.merge_clusters(start, reach) }
+    b.merge_clusters(start, end)
+    let old: Vec<Glyph> = [b.glyphs[i] for i in start..end]
+    let count = old.len()
+    for i in 0..right { b.glyphs[start + i] = old[count - right + i] }
+    for i in left..count - right { b.glyphs[start + right + i - left] = old[i] }
+    for i in 0..left { b.glyphs[end - left + i] = old[i] }
+    if VERBS_START[verb] == 3 { b.glyphs.swap(end - 1, end - 2) }
+    if VERBS_END[verb] == 3 { b.glyphs.swap(start, start + 1) }
+}
+
+/// Joins the glyphs in `components`, last one first, as the action list at `action` says.
+priv fn join_components(d: [u8], f: Face, mut b: Buffer, at: u64, action: u64, mut components: Vec<u64>) {
+    let actions = at + off32(d, at + 16)
+    let parts = at + off32(d, at + 20)
+    let ligatures = at + off32(d, at + 24)
+    let cursor = components.len()
+    let ligature: u64 = 0
+    let step = action
+    while cursor > 0 && b.may_go_on() {
+        cursor -= 1
+        let place = components[cursor]
+        if place >= b.glyphs.len() || actions + 4 * step + 4 > d.len() { return }
+        let word = be32(d, actions + 4 * step)
+        // A signed offset of 30 bits.
+        let offset = ((word << 2).to_i32() >> 2).to_i64()
+        let part = b.glyphs[place].id.to_i64() + offset
+        if part < 0 { return }
+        ligature += off16(d, parts + 2 * part.to_u64())
+        if word & 0xC0000000 != 0 {
+            let last = components[components.len() - 1]
+            set_glyph(d, f, mut b, place, be16(d, ligatures + 2 * ligature))
+            while components.len() - 1 > cursor {
+                let gone = components.pop() ?? 0
+                if gone < b.glyphs.len() { set_glyph(d, f, mut b, gone, DELETED_GLYPH) }
+            }
+            b.merge_clusters(place, std.num.min(last + 1, b.glyphs.len()))
+        }
+        if word & 0x80000000 != 0 { return }
+        step += 1
+    }
+    components.clear()
+}
+
+/// Puts `count` glyphs of the list at `list` before or after the glyph at `at`, as copies of it. Answers how many.
+priv fn insert_glyphs(d: [u8], f: Face, mut b: Buffer, at: u64, list: u64, count: u64, is_before: bool) -> u64 {
+    if count == 0 || b.glyphs.len() == 0 || at > b.glyphs.len() || count > b.room || list + 2 * count > d.len() { return 0 }
+    b.room -= count
+    let model = b.glyphs[std.num.min(at, b.glyphs.len() - 1)]
+    let place = if is_before || at == b.glyphs.len() { at } else { at + 1 }
+    b.effort -= std.num.min(b.effort, count * (b.glyphs.len() - place) / 32)
+    for i in 0..count {
+        put_at(mut b.glyphs, place + i, model)
+        set_glyph(d, f, mut b, place + i, be16(d, list + 2 * i))
+    }
+    count
+}
+
+/// Takes out what the table deleted. The characters go to the glyph before, or to the next when there is none.
+priv fn remove_deleted(mut b: Buffer) {
+    let kept: u64 = 0
+    for i in 0..b.glyphs.len() {
+        let glyph = b.glyphs[i]
+        if glyph.id != DELETED_GLYPH {
+            b.glyphs[kept] = glyph
+            kept += 1
+            continue
+        }
+        if i + 1 < b.glyphs.len() && b.glyphs[i + 1].cluster == glyph.cluster { continue }
+        if kept == 0 {
+            if i + 1 < b.glyphs.len() { b.merge_clusters(i, i + 2) }
+            continue
+        }
+        let old = b.glyphs[kept - 1].cluster
+        let j = kept
+        while glyph.cluster < old && j > 0 && b.glyphs[j - 1].cluster == old {
+            j -= 1
+            b.glyphs[j].cluster = glyph.cluster
+        }
+    }
+    b.glyphs.truncate(kept)
+}
