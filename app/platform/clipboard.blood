@@ -1,0 +1,197 @@
+/// The clipboard: text and any MIME type, rendered when another app asks for it, and the Linux primary selection.
+namespace platform
+
+/// One format offered to other apps.
+pub struct ClipItem { pub mime: str, pub data: ClipData }
+
+pub enum ClipData {
+    Bytes(Vec<u8>)
+    /// Made on demand, at most once. `render` is an `@c_fn` that calls `answer_clip`; `seed` is what it needs, because the app may have moved on by then.
+    /// Windows asks for every format at once, so there it runs during the copy.
+    Lazy { render: std.ffi.CFn<fn(u64) -> ()>, seed: Vec<u8> }
+}
+
+priv struct ClipBoard { items: Vec<ClipItem>, lent: u64 = 0 }
+
+/// A lazy format being rendered.
+priv struct ClipRequest { mime: str, seed: Vec<u8>, answer: Vec<u8> = [] }
+
+priv extern service ClipHook {
+    @c_symbol("platform_clip_provide")
+    fn provide_symbol() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>;
+    @c_symbol("platform_clip_cleanup")
+    fn cleanup_symbol() -> std.ffi.CFn<fn(u64) -> ()>;
+}
+
+priv extern service ClipCall {
+    @indirect fn render(function: u64, request: u64);
+}
+
+/// Every name Linux apps look for text under. macOS and Windows need the first two at most.
+priv const TEXT_NAMES: [str; 5] = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "TEXT", "STRING"]
+
+/// `text/plain` for any of its names, otherwise the MIME type without parameters.
+priv fn plain_mime(mime: str) -> str {
+    for name in TEXT_NAMES { if mime == name { return "text/plain" } }
+    match try mime.find(";") {
+        .Ok(at) => mime[0..at].trim()
+        .Err(_) => mime.clone()
+    }
+}
+
+/// Replaces the clipboard with plain text.
+pub fn write_clipboard_text(text: str) needs { Sdl } fails { Error } {
+    provide { std.mem.Arena } { if !Sdl.set_clipboard_text(c_str(text)) { fail sdl_error("copy") } }
+}
+
+/// Replaces the clipboard with one thing in several formats, best first.
+pub fn App.write_clipboard(mut app: App, window: Window, move items: Vec<ClipItem>) needs { Sdl } fails { Error } {
+    if items.is_empty() { return }
+    if std.os.target() is .Windows {
+        write_windows_clipboard(window, move items)?
+        return
+    }
+    let text_only = items.len() == 1 && plain_mime(items[0].mime) == "text/plain"
+    if text_only && items[0].data is .Bytes(bytes) {
+        write_clipboard_text(std.text.from_utf8_lossy(bytes))?
+        return
+    }
+    let names: Vec<str> = []
+    for item in items {
+        if plain_mime(item.mime) != "text/plain" {
+            names.push(item.mime.clone())
+            continue
+        }
+        let known: u64 = if std.os.target() is .Linux { 5 } else { 2 }
+        for name in TEXT_NAMES[..known] { names.push(name.clone()) }
+    }
+    let board = std.hot.box_new(ClipBoard { items: move items })
+    let offered = provide { std.mem.Arena, ClipHook } {
+        let pointers = [c_str(name).as_ptr() for name in names]
+        Sdl.set_clipboard_data(ClipHook.provide_symbol(), ClipHook.cleanup_symbol(), board, pointers, std.ffi.CSize.from_u64(pointers.len()))
+    }
+    if !offered { fail sdl_error("copy") }
+}
+
+/// SDL calls this on the main thread while it pumps events. The answer must outlive the call, so the board keeps it until the next one.
+@c_fn("platform_clip_provide")
+priv fn clip_provide(board: u64, mime: u64, size: u64) -> u64 {
+    provide { Sdl } {
+        let zero: std.bytes.Bytes = std.bytes.Bytes.zeroed(8)
+        let _ = Sdl.write_mem(size, zero, std.ffi.CSize.from_u64(8))
+        let .Some(clip) = std.hot.try_box_take<ClipBoard>(board) else { return 0 }
+        if clip.lent != 0 { Sdl.free(clip.lent) }
+        clip.lent = 0
+        let wanted = plain_mime(read_c_str(mime))
+        if clip.items.find_index({ i => plain_mime(i.mime) == wanted }) is .Some(at) {
+            render_item(mut clip.items[at])
+            if clip.items[at].data is .Bytes(bytes) {
+                // A NUL ends it for the readers that expect C text.
+                clip.lent = Sdl.malloc(std.ffi.CSize.from_u64(bytes.len() + 1))
+                let _ = Sdl.write_mem(clip.lent, bytes, std.ffi.CSize.from_u64(bytes.len()))
+                let _ = Sdl.write_mem(clip.lent + bytes.len(), [0u8], std.ffi.CSize.from_u64(1))
+                let length = std.bytes.Bytes.new()
+                length.push_u64_le(bytes.len())
+                let _ = Sdl.write_mem(size, length, std.ffi.CSize.from_u64(8))
+            }
+        }
+        let answer = clip.lent
+        std.hot.box_put(board, move clip)
+        answer
+    }
+}
+
+@c_fn("platform_clip_cleanup")
+priv fn clip_cleanup(board: u64) {
+    provide { Sdl } {
+        let .Some(clip) = std.hot.try_box_into_inner<ClipBoard>(board) else { return }
+        if clip.lent != 0 { Sdl.free(clip.lent) }
+    }
+}
+
+/// Runs a lazy item's renderer and keeps the result.
+priv fn render_item(mut item: ClipItem) {
+    let function: u64 = 0
+    let taken: Vec<u8> = []
+    match item.data {
+        .Bytes(_) => return
+        .Lazy { render, seed } => {
+            function = render.raw()
+            taken = seed.clone()
+        }
+    }
+    let request = std.hot.box_new(ClipRequest { mime: item.mime.clone(), seed: move taken })
+    provide { ClipCall } { ClipCall.render(function, request) }
+    let done = std.hot.box_into_inner<ClipRequest>(request)
+    item.data = .Bytes(move done.answer)
+}
+
+/// Fills in the lazy format an `@c_fn` was asked for: `render` gets the MIME type and the seed.
+pub fn answer_clip(request: u64, render: (str, [u8]) -> Vec<u8>) {
+    std.hot.with_box_mut<ClipRequest>(request) { mut r => r.answer = render(r.mime, r.seed) }
+}
+
+/// Formats on the clipboard, as MIME types. Text in any encoding is `text/plain`.
+pub fn clipboard_types() -> Vec<str> needs { Sdl } {
+    if std.os.target() is .Windows { return windows_clipboard_types() }
+    let count = std.ffi.CSize.from_u64(0)
+    let list = Sdl.get_clipboard_mime_types(mut count)
+    let types: Vec<str> = []
+    if list == 0 { return types }
+    for i in 0..count.to_u64() {
+        let mime = plain_mime(read_c_str(c_word(list + i * 8)))
+        if !types.contains(mime) { types.push(mime) }
+    }
+    Sdl.free(list)
+    types
+}
+
+/// The clipboard in one format. Waits for the app that owns it.
+pub fn read_clipboard(mime: str) -> Option<Vec<u8>> needs { Sdl } {
+    if std.os.target() is .Windows { return read_windows_clipboard(plain_mime(mime)) }
+    if plain_mime(mime) == "text/plain" {
+        let text = clipboard_text()
+        return if text.is_empty() { .None } else { .Some(str_bytes(text)) }
+    }
+    provide { std.mem.Arena } {
+        let name = c_str(mime)
+        if !Sdl.has_clipboard_data(name) { return .None }
+        let size = std.ffi.CSize.from_u64(0)
+        let data = Sdl.get_clipboard_data(name, mut size)
+        if data == 0 { return .None }
+        let bytes = read_bytes(data, size.to_u64())
+        Sdl.free(data)
+        .Some(bytes)
+    }
+}
+
+/// The clipboard as text, or an empty string.
+pub fn clipboard_text() -> str needs { Sdl } { take_c_str(Sdl.get_clipboard_text()) }
+
+/// Middle-click paste on X11 and Wayland. Elsewhere it only works inside the app.
+pub fn write_primary_text(text: str) needs { Sdl } {
+    provide { std.mem.Arena } { let _ = Sdl.set_primary_selection_text(c_str(text)) }
+}
+
+pub fn primary_text() -> str needs { Sdl } { take_c_str(Sdl.get_primary_selection_text()) }
+
+/// Local paths in a `text/uri-list`, which is how file managers put copied files on the clipboard.
+pub fn paths_from_uri_list(list: str) -> Vec<str> {
+    let paths: Vec<str> = []
+    for line in list.lines() {
+        let uri = line.trim()
+        if !uri.starts_with("file://") { continue }
+        let rest: view str = uri[7..]
+        let from = rest.find("/") ?? rest.len()
+        let host: view str = rest[0..from]
+        if !host.is_empty() && host != "localhost" { continue }
+        let path = ""
+        if try std.url.decode_component(rest[from..], mut path) is .Err(_) { continue }
+        // `/C:/x` names a Windows drive.
+        let drive = path.len() > 2 && path.byte(0) == '/' && path.byte(2) == ':'
+        paths.push(if drive { path[1..].clone() } else { path })
+    }
+    paths
+}
+
+priv fn str_bytes(text: str) -> Vec<u8> { std.slice.to_vec(std.str.as_bytes(text)) }

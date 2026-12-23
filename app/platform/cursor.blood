@@ -1,0 +1,183 @@
+/// Mouse cursors, by the names CSS gives them, and custom ones from pixels.
+namespace platform
+
+@derive(Copy, Eq, Show)
+pub enum Cursor {
+    Default, Pointer, Text, Crosshair, Move, Grab, Grabbing, NotAllowed, Wait, Progress
+    EwResize, NsResize, NeswResize, NwseResize
+    NResize, SResize, EResize, WResize, NeResize, NwResize, SeResize, SwResize
+    /// `cursor: none`.
+    Hidden
+    Custom(CustomCursor)
+}
+
+/// A cursor made by `App.add_cursor`.
+@derive(Copy, Eq, Show)
+pub struct CustomCursor { priv key: u32 }
+
+priv struct CursorSlot { cursor: Cursor, handle: u64 }
+
+/// The cursor for a CSS `cursor` value. Empty, `auto` and unknown values are the default arrow, as in upstream.
+pub fn Cursor.from_css(css: str) -> Cursor {
+    match css {
+        "pointer" => .Pointer
+        "text" => .Text
+        "crosshair" => .Crosshair
+        "move" | "all-scroll" => .Move
+        "grab" => .Grab
+        "grabbing" => .Grabbing
+        "not-allowed" | "no-drop" => .NotAllowed
+        "wait" => .Wait
+        "progress" => .Progress
+        "ew-resize" | "col-resize" => .EwResize
+        "ns-resize" | "row-resize" => .NsResize
+        "nesw-resize" => .NeswResize
+        "nwse-resize" => .NwseResize
+        "n-resize" => .NResize
+        "s-resize" => .SResize
+        "e-resize" => .EResize
+        "w-resize" => .WResize
+        "ne-resize" => .NeResize
+        "nw-resize" => .NwResize
+        "se-resize" => .SeResize
+        "sw-resize" => .SwResize
+        "none" => .Hidden
+        _ => .Default
+    }
+}
+
+/// `SDL_SystemCursor`, or -1 for the ones made from pixels.
+priv fn system_cursor(c: Cursor) -> i32 {
+    match c {
+        .Default => 0
+        .Text => 1
+        .Wait => 2
+        .Crosshair => 3
+        .Progress => 4
+        .NwseResize => 5
+        .NeswResize => 6
+        .EwResize => 7
+        .NsResize => 8
+        .Move => 9
+        .NotAllowed => 10
+        .Pointer => 11
+        .NwResize => 12
+        .NResize => 13
+        .NeResize => 14
+        .EResize => 15
+        .SeResize => 16
+        .SResize => 17
+        .SwResize => 18
+        .WResize => 19
+        .Grab | .Grabbing | .Hidden | .Custom(_) => -1
+    }
+}
+
+/// Shows `cursor` over every window of the app. Cheap to call on each pointer move.
+pub fn App.set_cursor(mut app: App, cursor: Cursor) needs { Sdl } {
+    if app.cursor == cursor { return }
+    if cursor is .Hidden {
+        app.cursor = cursor
+        let _ = Sdl.hide_cursor()
+        return
+    }
+    let handle = cursor_handle(mut app, cursor)
+    if handle == 0 { return }
+    if app.cursor is .Hidden { let _ = Sdl.show_cursor() }
+    app.cursor = cursor
+    let _ = Sdl.set_cursor(handle)
+}
+
+priv fn cursor_handle(mut app: App, cursor: Cursor) -> u64 needs { Sdl } {
+    for slot in app.cursors { if slot.cursor == cursor { return slot.handle } }
+    let handle = match cursor {
+        .Grab => hand_cursor(false)
+        .Grabbing => hand_cursor(true)
+        .Custom(_) | .Hidden => 0
+        _ => Sdl.create_system_cursor(system_cursor(cursor))
+    }
+    if handle != 0 { app.cursors.push(CursorSlot { cursor, handle }) }
+    handle
+}
+
+priv fn hand_cursor(closed: bool) -> u64 needs { Sdl } {
+    let base = surface_from(hand_image(closed, 1.0), HAND_SIZE, HAND_SIZE)
+    for scale in [1.5, 2.0, 3.0] {
+        let side = (HAND_SIZE.to_f64() * scale).to_u32()
+        let sharp = surface_from(hand_image(closed, scale), side, side)
+        let _ = Sdl.add_surface_alternate(base, sharp)
+        Sdl.destroy_surface(sharp)
+    }
+    let middle = HAND_SIZE.to_i32() / 2
+    let handle = Sdl.create_color_cursor(base, middle, middle)
+    Sdl.destroy_surface(base)
+    handle
+}
+
+/// A cursor image: straight-alpha RGBA of `width * scale` by `height * scale` pixels. Sizes and hot spot are logical.
+pub struct CursorImage {
+    pub rgba: Vec<u8>
+    pub width: u32
+    pub height: u32
+    pub hot_x: u32
+    pub hot_y: u32
+    pub scale: f64 = 1.0
+}
+
+/// Makes a cursor to show with `.Custom`. Keep it for as long as its image is wanted, then `remove_cursor`.
+pub fn App.add_cursor(mut app: App, image: CursorImage) -> CustomCursor needs { Sdl } fails { Error } {
+    let sharp_w = (image.width.to_f64() * image.scale + 0.5).to_u32()
+    let sharp_h = (image.height.to_f64() * image.scale + 0.5).to_u32()
+    let sharp = surface_from(image.rgba, sharp_w, sharp_h)
+    if sharp == 0 { fail sdl_error("make a cursor") }
+    let base = if image.scale == 1.0 {
+        sharp
+    } else {
+        let small = surface_from(shrink(image.rgba, sharp_w, sharp_h, image.width, image.height), image.width, image.height)
+        let _ = Sdl.add_surface_alternate(small, sharp)
+        Sdl.destroy_surface(sharp)
+        small
+    }
+    let handle = Sdl.create_color_cursor(base, image.hot_x.to_i32(), image.hot_y.to_i32())
+    Sdl.destroy_surface(base)
+    if handle == 0 { fail sdl_error("make a cursor") }
+    let made = CustomCursor { key: app.next_cursor }
+    app.next_cursor += 1
+    app.cursors.push(CursorSlot { cursor: .Custom(made), handle })
+    made
+}
+
+pub fn App.remove_cursor(mut app: App, custom: CustomCursor) needs { Sdl } {
+    let gone: Cursor = .Custom(custom)
+    if app.cursor == gone { app.set_cursor(.Default) }
+    if app.cursors.find_index({ s => s.cursor == gone }) is .Some(i) {
+        Sdl.destroy_cursor(app.cursors[i].handle)
+        let _ = app.cursors.swap_remove(i)
+    }
+}
+
+/// Box filter over straight-alpha pixels, weighting colour by alpha.
+priv fn shrink(rgba: [u8], from_w: u32, from_h: u32, to_w: u32, to_h: u32) -> Vec<u8> {
+    let fw = from_w.to_u64()
+    let out = Vec.with_capacity<u8>(to_w.to_u64() * to_h.to_u64() * 4)
+    for y in 0..to_h.to_u64() {
+        let y0 = y * from_h.to_u64() / to_h.to_u64()
+        let y1 = std.num.max(y0 + 1, (y + 1) * from_h.to_u64() / to_h.to_u64())
+        for x in 0..to_w.to_u64() {
+            let x0 = x * fw / to_w.to_u64()
+            let x1 = std.num.max(x0 + 1, (x + 1) * fw / to_w.to_u64())
+            let sum: [u64; 4] = [0; 4]
+            for sy in y0..y1 {
+                for sx in x0..x1 {
+                    let at = (sy * fw + sx) * 4
+                    let a = rgba[at + 3].to_u64()
+                    for c in 0..3u64 { sum[c] += rgba[at + c].to_u64() * a }
+                    sum[3] += a
+                }
+            }
+            for c in 0..3u64 { out.push(if sum[3] == 0 { 0 } else { (sum[c] / sum[3]).to_u8() }) }
+            out.push((sum[3] / ((y1 - y0) * (x1 - x0))).to_u8())
+        }
+    }
+    out
+}

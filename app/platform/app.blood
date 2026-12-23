@@ -1,0 +1,185 @@
+/// The connection to the desktop: start-up, the blocking event queue, timers and wake-ups.
+namespace platform
+
+/// Who the app is, for window grouping, the taskbar and the desktop file.
+pub struct AppInfo {
+    pub name: str
+    pub version: str
+    /// Reverse-DNS id. The Linux desktop file and the macOS bundle carry the same one.
+    pub id: str
+}
+
+/// One per process, on the main thread. Close it last.
+pub struct App {
+    priv raw: [u64; 16] = [0; 16]
+    priv held: Option<Event> = .None
+    priv samples: Vec<Sample> = []
+    priv timers: Vec<TimerSlot> = []
+    priv user_event: u32
+    priv mods: Mods = Mods {}
+    priv composing: bool = false
+    priv mouse_x: f64 = 0.0
+    priv mouse_y: f64 = 0.0
+    priv wheel: WheelSense = WheelSense {}
+    priv pinch_total: f64 = 1.0
+    priv x11: bool
+    priv wayland: bool
+    priv pens: Vec<Pointer> = []
+    priv fingers: Vec<Pointer> = []
+    priv tap: Pointer = Pointer {}
+    priv drop: DropState = DropState {}
+    priv next_dialog: u32 = 1
+    priv open_dialogs: u32 = 0
+    priv clip: u64 = 0
+    priv cursors: Vec<CursorSlot> = []
+    priv cursor: Cursor = .Default
+    priv next_cursor: u32 = 1
+}
+
+@derive(Copy)
+priv struct TimerSlot { id: u32, due_ns: u64 }
+
+/// How long `pull` may block.
+@derive(Copy)
+priv enum Patience { None, Forever }
+
+priv const WAKE: u32 = 0
+priv const DIALOG_DONE: u32 = 1
+
+/// Dialog replies on Linux arrive over D-Bus, which does not wake SDL's event wait.
+priv const DIALOG_POLL_MS: i64 = 50
+
+pub fn App.open(info: AppInfo) -> App needs { Sdl, std.sys.Env } fails { Error } {
+    let chosen = Sdl.set_hint(c"SDL_PEN_MOUSE_EVENTS", c"0")
+        && Sdl.set_hint(c"SDL_PEN_TOUCH_EVENTS", c"0")
+        && Sdl.set_hint(c"SDL_TOUCH_MOUSE_EVENTS", c"0")
+        && Sdl.set_hint(c"SDL_MOUSE_TOUCH_EVENTS", c"0")
+        && Sdl.set_hint(c"SDL_VIDEO_ALLOW_SCREENSAVER", c"1")
+        && Sdl.set_hint(c"SDL_VIDEO_X11_NET_WM_BYPASS_COMPOSITOR", c"0")
+        && Sdl.set_hint(c"SDL_QUIT_ON_LAST_WINDOW_CLOSE", c"0")
+        && Sdl.set_hint(c"SDL_MAC_SCROLL_MOMENTUM", c"1")
+        && Sdl.set_hint(c"SDL_IME_IMPLEMENTED_UI", c"composition")
+    if !chosen { fail sdl_error("configure input") }
+    if prefers_wayland() && !Sdl.set_hint(c"SDL_VIDEO_DRIVER", c"wayland,x11") {
+        fail sdl_error("choose the display server")
+    }
+    provide { std.mem.Arena } {
+        if !Sdl.set_app_metadata(c_str(info.name), c_str(info.version), c_str(info.id)) {
+            fail sdl_error("name the app")
+        }
+    }
+    let video: u32 = 0x20
+    if !Sdl.init(video) { fail sdl_error("connect to the display") }
+    let driver = driver_name()
+    App {
+        user_event: Sdl.register_events(2)
+        x11: driver == "x11"
+        wayland: driver == "wayland"
+    }
+}
+
+/// SDL falls back to XWayland on some compositors, which blurs fractional scales.
+priv fn prefers_wayland() -> bool needs { std.sys.Env } {
+    std.os.target() is .Linux
+        && std.sys.Env.var("WAYLAND_DISPLAY").is_some()
+        && std.sys.Env.var("SDL_VIDEO_DRIVER").is_none()
+        && std.sys.Env.var("SDL_VIDEODRIVER").is_none()
+}
+
+/// SDL's name for the display server: `wayland`, `x11`, `windows`, `cocoa`, `offscreen` or `dummy`.
+pub fn driver_name() -> str needs { Sdl } {
+    match Sdl.get_current_video_driver() {
+        .Some(name) => name.to_str() ?? ""
+        .None => ""
+    }
+}
+
+/// Frees everything. Windows must be closed first.
+pub fn App.close(move app: App) needs { Sdl } {
+    for slot in app.cursors { Sdl.destroy_cursor(slot.handle) }
+    if app.clip != 0 { let _ = Sdl.clear_clipboard_data() }
+    Sdl.quit()
+}
+
+pub fn system_theme() -> Theme needs { Sdl } { if Sdl.get_system_theme() == 2 { .Dark } else { .Light } }
+
+/// Nanoseconds since start-up, the clock of every `time_ns`.
+pub fn now_ns() -> u64 needs { Sdl } { Sdl.get_ticks_ns() }
+
+/// Blocks, using no CPU, until something happens.
+pub fn App.next(mut app: App) -> Event needs { Sdl } {
+    loop {
+        if pull(mut app, .Forever) is .Some(e) { return e }
+    }
+}
+
+/// The next event if one is already waiting.
+pub fn App.poll(mut app: App) -> Option<Event> needs { Sdl } { pull(mut app, .None) }
+
+/// Every motion folded into the last `Move` returned, oldest first, for freehand drawing. Valid until the next event.
+pub fn App.samples(app: App) -> [Sample] { app.samples }
+
+/// Modifiers held after the last event.
+pub fn App.mods(app: App) -> Mods { app.mods }
+
+/// Delivers `Event.Timer { id }` once, `delay_ns` from now. Setting a pending id moves it.
+pub fn App.set_timer(mut app: App, id: u32, delay_ns: u64) needs { Sdl } {
+    app.clear_timer(id)
+    app.timers.push(TimerSlot { id, due_ns: Sdl.get_ticks_ns() + delay_ns })
+}
+
+pub fn App.clear_timer(mut app: App, id: u32) { app.timers.retain { t => t.id != id } }
+
+/// Wakes the event queue from any thread.
+@derive(Copy)
+pub struct Waker { priv event: u32 }
+
+pub fn App.waker(app: App) -> Waker { Waker { event: app.user_event + WAKE } }
+
+/// Queues `Event.Wake { code }`.
+pub fn Waker.wake(w: Waker, code: i32) needs { Sdl } {
+    let e: [u64; 16] = [0; 16]
+    e[0] = w.event.to_u64()
+    e[2] = code.to_u32().to_u64() << 32
+    let _ = Sdl.push_event(e)
+}
+
+priv fn pull(mut app: App, patience: Patience) -> Option<Event> needs { Sdl } {
+    if app.held.is_some() { return std.mem.take(mut app.held) }
+    loop {
+        if due_timer(mut app) is .Some(id) { return .Some(.Timer { id }) }
+        let wait_ms: i32 = match patience {
+            .None => 0
+            .Forever => next_wake_ms(app)
+        }
+        if !Sdl.wait_event(mut app.raw, wait_ms) {
+            if patience is .None { return .None }
+            continue
+        }
+        if translate(mut app) is .Some(e) { return .Some(e) }
+    }
+}
+
+priv fn due_timer(mut app: App) -> Option<u32> needs { Sdl } {
+    if app.timers.is_empty() { return .None }
+    let first: u64 = 0
+    for i in 1..app.timers.len() {
+        if app.timers[i].due_ns < app.timers[first].due_ns { first = i }
+    }
+    if app.timers[first].due_ns > Sdl.get_ticks_ns() { return .None }
+    let id = app.timers[first].id
+    let _ = app.timers.remove(first)
+    .Some(id)
+}
+
+/// Milliseconds until the next timer, rounded up, or -1 to wait for an event.
+priv fn next_wake_ms(app: App) -> i32 needs { Sdl } {
+    let wait: i64 = if app.open_dialogs > 0 { DIALOG_POLL_MS } else { -1 }
+    if app.timers.is_empty() { return wait.to_i32() }
+    let now = Sdl.get_ticks_ns()
+    for t in app.timers {
+        let left = if t.due_ns > now { ((t.due_ns - now + 999_999) / 1_000_000).to_i64() } else { 0 }
+        if wait < 0 || left < wait { wait = left }
+    }
+    std.num.min(wait, 1_000_000_000).to_i32()
+}
