@@ -1,0 +1,294 @@
+/// What GSUB and GPOS share: coverage and class tables, script and feature selection, and lookup matching. Follows
+/// HarfBuzz, whose results a browser shows.
+namespace typeface
+
+priv const NOT_COVERED: u32 = 0xFFFFFFFF
+
+/// The glyph's index in a coverage table, or `NOT_COVERED`.
+priv fn coverage(d: [u8], at: u64, glyph: u32) -> u32 {
+    let low: u64 = 0
+    let high = off16(d, at + 2)
+    if be16(d, at) == 1 {
+        while low < high {
+            let middle = (low + high) / 2
+            let found = be16(d, at + 4 + 2 * middle)
+            if found == glyph { return middle.to_u32() }
+            if found < glyph { low = middle + 1 } else { high = middle }
+        }
+        return NOT_COVERED
+    }
+    while low < high {
+        let middle = (low + high) / 2
+        let range = at + 4 + 6 * middle
+        let first = be16(d, range)
+        if glyph < first {
+            high = middle
+        } else if glyph > be16(d, range + 2) {
+            low = middle + 1
+        } else {
+            return be16(d, range + 4) + glyph - first
+        }
+    }
+    NOT_COVERED
+}
+
+@inline priv fn covers(d: [u8], at: u64, glyph: u32) -> bool { coverage(d, at, glyph) != NOT_COVERED }
+
+priv fn class_of(d: [u8], at: u64, glyph: u32) -> u32 {
+    if be16(d, at) == 1 {
+        let first = be16(d, at + 2)
+        return if glyph >= first && glyph - first < be16(d, at + 4) { be16(d, at + 6 + 2 * (glyph - first).to_u64()) } else { 0 }
+    }
+    let low: u64 = 0
+    let high = off16(d, at + 2)
+    while low < high {
+        let middle = (low + high) / 2
+        let range = at + 4 + 6 * middle
+        if glyph < be16(d, range) {
+            high = middle
+        } else if glyph > be16(d, range + 2) {
+            low = middle + 1
+        } else {
+            return be16(d, range + 4)
+        }
+    }
+    0
+}
+
+/// A small filter that says "certainly not covered" without reading the font.
+@derive(Copy)
+priv struct Digest { a: u64 = 0, b: u64 = 0, c: u64 = 0 }
+
+@inline priv fn digest_bit(value: u32) -> u64 {
+    let one: u64 = 1
+    one << (value & 63).to_u64()
+}
+@inline priv fn Digest.of(glyph: u32) -> Digest {
+    Digest { a: digest_bit(glyph), b: digest_bit(glyph >> 4), c: digest_bit(glyph >> 9) }
+}
+@inline priv fn Digest.join(x: Digest, y: Digest) -> Digest { Digest { a: x.a | y.a, b: x.b | y.b, c: x.c | y.c } }
+@inline priv fn Digest.meets(x: Digest, y: Digest) -> bool { x.a & y.a != 0 && x.b & y.b != 0 && x.c & y.c != 0 }
+priv fn Digest.add_range(mut x: Digest, first: u32, last: u32) {
+    if last < first { return }
+    if last - first >= 1024 {
+        x = Digest { a: std.u64.MAX, b: std.u64.MAX, c: std.u64.MAX }
+        return
+    }
+    for glyph in first..last + 1 { x = x.join(Digest.of(glyph)) }
+}
+priv fn Digest.add_coverage(mut x: Digest, d: [u8], at: u64) {
+    let is_list = be16(d, at) == 1
+    for i in 0..off16(d, at + 2) {
+        if is_list {
+            x = x.join(Digest.of(be16(d, at + 4 + 2 * i)))
+        } else {
+            x.add_range(be16(d, at + 4 + 6 * i), be16(d, at + 6 + 6 * i))
+        }
+    }
+}
+
+/// A lookup chosen for a run: where it is, which glyphs it may start at, and which feature bit turns it on.
+@derive(Copy)
+priv struct Lookup {
+    index: u32
+    mask: u32
+    stage: u32 = 0
+    at: u64 = 0
+    /// Lookup flags, with the mark filtering set in the high half.
+    props: u32 = 0
+    digest: Digest = Digest {}
+    /// Whether the feature sees joiners as characters instead of skipping them.
+    manual_zwj: bool = false
+    manual_zwnj: bool = false
+    /// Matches stay inside one syllable (Indic scripts).
+    per_syllable: bool = false
+}
+
+/// Reads lookup `index` of a GSUB or GPOS table.
+priv fn read_lookup(d: [u8], table: u64, index: u32, mask: u32) -> Lookup {
+    let list = table + off16(d, table + 8)
+    if index >= be16(d, list) { return Lookup { index, mask } }
+    let at = list + off16(d, list + 2 + 2 * index.to_u64())
+    let flags = be16(d, at + 2)
+    let count = off16(d, at + 4)
+    let filter_set: u32 = if flags & 16 != 0 { be16(d, at + 6 + 2 * count) } else { 0 }
+    Lookup { index, mask, at, props: flags | (filter_set << 16) }
+}
+
+/// Whether a lookup of this feature may start at the glyph.
+priv fn lookup_digest(d: [u8], at: u64, is_gpos: bool) -> Digest {
+    let digest = Digest {}
+    let ty = be16(d, at)
+    for i in 0..off16(d, at + 4) {
+        let sub = at + off16(d, at + 6 + 2 * i)
+        let kind = ty
+        if ty == (if is_gpos { 9 } else { 7 }) {
+            kind = be16(d, sub + 2)
+            sub += off32(d, sub + 4)
+        }
+        let format = be16(d, sub)
+        let is_context = kind == (if is_gpos { 7 } else { 5 })
+        let is_chain = kind == (if is_gpos { 8 } else { 6 })
+        if is_context && format == 3 {
+            digest.add_coverage(d, sub + off16(d, sub + 6))
+        } else if is_chain && format == 3 {
+            digest.add_coverage(d, sub + off16(d, sub + 6 + 2 * off16(d, sub + 2)))
+        } else {
+            digest.add_coverage(d, sub + off16(d, sub + 2))
+        }
+    }
+    digest
+}
+
+/// The language system for a script, falling back to the table's default script and then to Latin.
+priv fn language_system(d: [u8], table: u64, tags: [u32]) -> u64 {
+    let list = table + off16(d, table + 4)
+    for wanted in tags {
+        for i in 0..off16(d, list) {
+            let record = list + 2 + 6 * i
+            if be32(d, record) != wanted { continue }
+            let script = list + off16(d, record + 4)
+            let default = off16(d, script)
+            if default != 0 { return script + default }
+            if be16(d, script + 2) > 0 { return 0 }
+        }
+    }
+    0
+}
+
+/// Which of `tags` the table has a script for; 0 when none.
+priv fn has_script(d: [u8], table: Table, wanted: u32) -> bool {
+    if !table.exists() { return false }
+    let list = table.at + off16(d, table.at + 4)
+    for i in 0..off16(d, list) {
+        if be32(d, list + 2 + 6 * i) == wanted { return true }
+    }
+    false
+}
+
+/// Calls `f` with each feature tag of a language system and the feature table it names.
+priv fn each_feature(d: [u8], table: u64, system: u64, f: (u32, u64) -> ()) {
+    if system == 0 { return }
+    let list = table + off16(d, table + 6)
+    let count = be16(d, list)
+    let required = be16(d, system + 2)
+    if required < count {
+        let record = list + 2 + 6 * required.to_u64()
+        f(0, list + off16(d, record + 4))
+    }
+    for i in 0..off16(d, system + 4) {
+        let index = be16(d, system + 6 + 2 * i)
+        if index >= count { continue }
+        let record = list + 2 + 6 * index.to_u64()
+        f(be32(d, record), list + off16(d, record + 4))
+    }
+}
+
+priv fn glyph_props(d: [u8], f: Face, glyph: u32) -> u32 {
+    let at = f.gdef.at
+    let classes = off16(d, at + 4)
+    if classes == 0 { return 0 }
+    match class_of(d, at + classes, glyph) {
+        1 => CLASS_BASE
+        2 => CLASS_LIGATURE
+        3 => {
+            let marks = off16(d, at + 10)
+            CLASS_MARK | (if marks == 0 { 0 } else { class_of(d, at + marks, glyph) << 8 })
+        }
+        _ => 0
+    }
+}
+
+@inline priv fn Face.has_glyph_classes(f: Face, d: [u8]) -> bool { f.gdef.exists() && be16(d, f.gdef.at + 4) != 0 }
+
+/// Whether a lookup with these flags sees the glyph at all.
+@inline
+priv fn is_seen(d: [u8], f: Face, g: Glyph, props: u32) -> bool {
+    if g.props & props & 14 != 0 { return false }
+    if g.props & CLASS_MARK == 0 { return true }
+    is_mark_seen(d, f, g, props)
+}
+
+priv fn is_mark_seen(d: [u8], f: Face, g: Glyph, props: u32) -> bool {
+    if props & 16 != 0 {
+        let sets = off16(d, f.gdef.at + 12)
+        if sets == 0 { return false }
+        let at = f.gdef.at + sets
+        let index = (props >> 16).to_u64()
+        return index < off16(d, at + 2) && covers(d, at + off32(d, at + 4 + 4 * index), g.id)
+    }
+    props & 0xFF00 == 0 || props & 0xFF00 == g.props & 0xFF00
+}
+
+/// What a glyph must be to continue a match.
+@derive(Copy)
+priv enum Want {
+    Any
+    Glyph(u32)
+    Class { table: u64, class: u32 }
+    Covered(u64)
+}
+
+@inline
+priv fn Want.holds(want: Want, d: [u8], glyph: u32) -> bool {
+    match want {
+        .Any => true
+        .Glyph(id) => id == glyph
+        .Class { table, class } => class_of(d, table, glyph) == class
+        .Covered(at) => covers(d, at, glyph)
+    }
+}
+
+priv const NO_MATCH: u64 = std.u64.MAX
+
+/// Steps from `from` over glyphs the lookup ignores to the next one it sees, and answers where that is if it is
+/// what `want` asks for. `is_context` is set for the glyphs around the match, which are looked at but not used.
+priv fn step(
+    d: [u8], f: Face, b: Buffer, use_: Lookup, from: u64, forward: bool, is_context: bool, is_gpos: bool, want: Want,
+) -> u64 {
+    let at = from
+    let syllable = if use_.per_syllable && !is_context { b.glyphs[from].syllable } else { 0 }
+    let mask = if is_context { std.u32.MAX } else { use_.mask }
+    while true {
+        if forward {
+            at += 1
+            if at >= b.glyphs.len() { return NO_MATCH }
+        } else {
+            if at == 0 { return NO_MATCH }
+            at -= 1
+        }
+        let g = b.glyphs[at]
+        if !is_seen(d, f, g, use_.props) { continue }
+        let may_skip = g.has(IS_IGNORABLE) && !g.has(IS_SUBSTITUTED)
+            && (is_gpos || is_context && !use_.manual_zwnj || !g.has(IS_ZWNJ))
+            && (is_context || !use_.manual_zwj || !g.has(IS_ZWJ))
+        let fits = g.mask & mask != 0 && (syllable == 0 || syllable == g.syllable) && want.holds(d, g.id)
+        if fits && !(want is .Any && may_skip) { return at }
+        if !may_skip { return NO_MATCH }
+    }
+    NO_MATCH
+}
+
+@derive(Copy)
+priv enum SequenceKind { Glyphs, Classes, Coverages }
+
+/// Matches `count` glyphs onwards from `from` (which stays unmatched) against the 16-bit values at `values`.
+/// `base` is the class table or what coverage offsets count from. Records positions when `keep` is set.
+priv fn match_sequence(
+    d: [u8], f: Face, mut b: Buffer, use_: Lookup, from: u64, count: u64, values: u64, kind: SequenceKind, base: u64,
+    forward: bool, is_context: bool, is_gpos: bool, keep: bool,
+) -> u64 {
+    let at = from
+    for i in 0..count {
+        let value = be16(d, values + 2 * i)
+        let want: Want = match kind {
+            .Glyphs => .Glyph(value)
+            .Classes => .Class { table: base, class: value }
+            .Coverages => .Covered(base + value.to_u64())
+        }
+        at = step(d, f, b, use_, at, forward, is_context, is_gpos, want)
+        if at == NO_MATCH { return NO_MATCH }
+        if keep { b.matched.push(at) }
+    }
+    at
+}

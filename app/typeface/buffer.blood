@@ -1,0 +1,127 @@
+/// The glyphs of one run while it is being shaped, in the manner of HarfBuzz's `hb_buffer_t`: every step edits
+/// them in place and positions stay in font units.
+namespace typeface
+
+/// `Glyph.props`: OpenType glyph class bits (the same bits a lookup's ignore flags use) and the mark attachment
+/// class in the second byte.
+priv const CLASS_BASE: u32 = 2
+priv const CLASS_LIGATURE: u32 = 4
+priv const CLASS_MARK: u32 = 8
+
+/// `Glyph.flags`.
+priv const IS_IGNORABLE: u32 = 1
+priv const IS_ZWJ: u32 = 2
+priv const IS_ZWNJ: u32 = 4
+priv const IS_UNICODE_MARK: u32 = 8
+priv const IS_SUBSTITUTED: u32 = 16
+priv const IS_LIGATED: u32 = 32
+priv const IS_MULTIPLIED: u32 = 64
+/// The ignorable was drawn as the font's own glyph by a substitution, so it stays visible.
+priv const IS_HIDDEN: u32 = 128
+priv const IS_LIGATURE_BASE: u32 = 256
+
+@derive(Copy)
+priv struct Glyph {
+    id: u32
+    cp: u32
+    /// Byte offset of the first character this glyph stands for.
+    cluster: u32
+    /// Features that apply to this glyph.
+    mask: u32 = 1
+    props: u32 = 0
+    flags: u32 = 0
+    ccc: u32 = 0
+    lig_id: u32 = 0
+    lig_comp: u32 = 0
+    syllable: u32 = 0
+    category: u32 = 0
+    position: u32 = 0
+    /// A space the font lacks, drawn as an ordinary space of another width (`SPACE_*`).
+    space: u32 = 0
+    /// The font's advance, then what positioning added to it.
+    advance: i32 = 0
+    kern: i32 = 0
+    x: i32 = 0
+    y: i32 = 0
+    /// Distance to the glyph this one hangs on, 0 for none.
+    attached_to: i32 = 0
+    is_cursive: bool = false
+}
+
+@inline priv fn Glyph.has(g: Glyph, flag: u32) -> bool { g.flags & flag != 0 }
+@inline priv fn Glyph.is_mark(g: Glyph) -> bool { g.props & CLASS_MARK != 0 }
+@inline priv fn Glyph.width(g: Glyph) -> i32 { g.advance + g.kern }
+@inline priv fn Glyph.set_width(mut g: Glyph, width: i32) { g.kern = width - g.advance }
+/// Which component of its ligature a mark sits on; 0 for the ligature itself.
+@inline priv fn Glyph.component(g: Glyph) -> u32 { if g.has(IS_LIGATURE_BASE) { 0 } else { g.lig_comp } }
+@inline priv fn Glyph.component_count(g: Glyph) -> u32 {
+    if g.props & CLASS_LIGATURE != 0 && g.has(IS_LIGATURE_BASE) { g.lig_comp } else { 1 }
+}
+priv fn Glyph.set_component(mut g: Glyph, lig_id: u32, component: u32) {
+    g.lig_id = lig_id
+    g.lig_comp = component
+    g.flags = g.flags & ~IS_LIGATURE_BASE
+}
+
+priv struct Buffer {
+    glyphs: Vec<Glyph> = []
+    is_rtl: bool = false
+    script: u32 = 0
+    lig_serial: u32 = 0
+    /// Glyph positions of the lookup being matched, one stretch per nesting level.
+    matched: Vec<u64> = []
+    /// Characters outside the run that Arabic letters join to.
+    before: u32 = 0
+    after: u32 = 0
+}
+
+priv fn Buffer.reset(mut b: Buffer, script: u32, is_rtl: bool) {
+    b.glyphs.clear()
+    b.matched.clear()
+    b.script = script
+    b.is_rtl = is_rtl
+    b.lig_serial = 0
+}
+
+priv fn Buffer.next_ligature(mut b: Buffer) -> u32 {
+    b.lig_serial += 1
+    b.lig_serial
+}
+
+/// Gives `from..to` the smallest cluster among them, widened over neighbours of the same cluster.
+priv fn Buffer.merge_clusters(mut b: Buffer, from: u64, to: u64) {
+    if to - from < 2 { return }
+    let cluster = b.glyphs[from].cluster
+    for i in from + 1..to { cluster = std.num.min(cluster, b.glyphs[i].cluster) }
+    let start = from
+    let end = to
+    if cluster != b.glyphs[end - 1].cluster {
+        while end < b.glyphs.len() && b.glyphs[end - 1].cluster == b.glyphs[end].cluster { end += 1 }
+    }
+    if cluster != b.glyphs[start].cluster {
+        while start > 0 && b.glyphs[start - 1].cluster == b.glyphs[start].cluster { start -= 1 }
+    }
+    for i in start..end { b.glyphs[i].cluster = cluster }
+}
+
+/// Moves the glyph at `from` to `to`, sliding the ones between.
+priv fn Buffer.shift(mut b: Buffer, from: u64, to: u64) {
+    let moving = b.glyphs[from]
+    if from < to {
+        for i in from..to { b.glyphs[i] = b.glyphs[i + 1] }
+    } else {
+        let i = from
+        while i > to {
+            b.glyphs[i] = b.glyphs[i - 1]
+            i -= 1
+        }
+    }
+    b.glyphs[to] = moving
+}
+
+/// `insert` and `remove` for positions known to be in range.
+priv fn put_at<T: std.Copy>(mut v: Vec<T>, at: u64, x: T) { v.insert_copy(at, x) ?? () }
+priv fn drop_at<T: std.Copy>(mut v: Vec<T>, at: u64) {
+    for i in at + 1..v.len() { v[i - 1] = v[i] }
+    v.truncate(v.len() - 1)
+}

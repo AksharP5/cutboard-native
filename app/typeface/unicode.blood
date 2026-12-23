@@ -1,0 +1,56 @@
+/// Character properties read from the generated Unicode tables.
+namespace typeface
+
+/// Packed properties of one character; the accessors unpack them.
+@derive(Copy)
+priv struct Prop { bits: u64 }
+
+priv fn props(cp: u32) -> Prop {
+    let low: u64 = 0
+    let high = PROP_STARTS.len()
+    while high - low > 1 {
+        let middle = (low + high) / 2
+        if PROP_STARTS[middle] <= cp { low = middle } else { high = middle }
+    }
+    Prop { bits: PROP_RECORDS[PROP_KINDS[low].to_u64()] }
+}
+
+@inline priv fn Prop.field(p: Prop, shift: u64, mask: u64) -> u32 { ((p.bits >> shift) & mask).to_u32() }
+@inline priv fn Prop.gc(p: Prop) -> u32 { p.field(0, 15) }
+@inline priv fn Prop.bidi(p: Prop) -> u32 { p.field(4, 31) }
+@inline priv fn Prop.joining(p: Prop) -> u32 { p.field(9, 7) }
+@inline priv fn Prop.ccc(p: Prop) -> u32 { p.field(12, 255) }
+@inline priv fn Prop.word(p: Prop) -> u32 { p.field(20, 31) }
+@inline priv fn Prop.is_emoji(p: Prop) -> bool { p.field(25, 1) == 1 }
+@inline priv fn Prop.is_emoji_presentation(p: Prop) -> bool { p.field(26, 1) == 1 }
+@inline priv fn Prop.is_emoji_modifier(p: Prop) -> bool { p.field(27, 1) == 1 }
+@inline priv fn Prop.is_pictographic(p: Prop) -> bool { p.field(28, 1) == 1 }
+@inline priv fn Prop.is_ignorable(p: Prop) -> bool { p.field(29, 1) == 1 }
+@inline priv fn Prop.script(p: Prop) -> u32 { p.field(30, 255) }
+@inline priv fn Prop.syllabic(p: Prop) -> u32 { p.field(38, 63) }
+@inline priv fn Prop.positional(p: Prop) -> u32 { p.field(44, 15) }
+@inline priv fn Prop.is_mark(p: Prop) -> bool { p.gc() == GC_MN || p.gc() == GC_MC || p.gc() == GC_ME }
+
+/// Index of `x` in the ascending `xs`.
+priv fn position_u32(xs: [u32], x: u32) -> Option<u64> {
+    let low: u64 = 0
+    let high = xs.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if xs[middle] == x { return .Some(middle) }
+        if xs[middle] < x { low = middle + 1 } else { high = middle }
+    }
+    .None
+}
+
+priv fn mirrored(cp: u32) -> u32 {
+    if position_u32(MIRROR_FROM, cp) is .Some(i) { MIRROR_TO[i] } else { cp }
+}
+
+test "properties of a few characters" {
+    assert props('A').script() == SCRIPT_LATN && props(0x0628).joining() == JOIN_D
+    assert props(0x0301).ccc() == 230 && props(0x0301).gc() == GC_MN
+    assert props(0x1F600).is_emoji_presentation() && !props(0x2602).is_emoji_presentation()
+    assert props(0x05D0).bidi() == BIDI_R && props(0x200D).is_ignorable()
+    assert mirrored('(') == ')' && mirrored('a') == 'a'
+}
