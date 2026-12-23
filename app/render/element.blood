@@ -21,10 +21,10 @@ pub fn get_canvas_padding(e: model.Element) -> f64 {
 /// `drawElementOnCanvas`: adds the element to `out`, relative to its own position and unrotated, under the
 /// `globalAlpha` given. Frames draw nothing here.
 pub fn push_element(
-    mut out: raster.List, mut fonts: typeface.Fonts, images: ImageCache, e: model.Element, look: Look, alpha: f64 = 1.0
-) {
+    mut out: raster.List, mut fonts: typeface.Fonts, mut images: ImageCache, e: model.Element, look: Look, alpha: f64 = 1.0
+) needs { std.tasks.Tasks } {
     match e.ty {
-        .StickyNote => push_sticky_note(mut out, mut fonts, e, look, alpha)
+        .StickyNote => push_sticky_note(mut out, mut fonts, mut images, e, look, alpha)
         .Rectangle | .Iframe | .Embeddable | .Diamond | .Ellipse | .Arrow | .Line => {
             let drawn = shape.generate_element_shape(e, look.style)
             for d in drawn.drawables { push_drawable(mut out, d, true, alpha) }
@@ -35,12 +35,14 @@ pub fn push_element(
             out.fill(sketch.freedraw_path(drawn.ink), .NonZero, themed(e.stroke_color, look.style.is_dark, alpha))
         }
         .Image => push_image(mut out, images, e, look, alpha)
-        .Text => push_text(mut out, mut fonts, e, look, alpha)
+        .Text => push_text(mut out, mut fonts, mut images, e, look, alpha)
         .Frame | .MagicFrame | .Selection => {}
     }
 }
 
-priv fn push_sticky_note(mut out: raster.List, mut fonts: typeface.Fonts, e: model.Element, look: Look, alpha: f64) {
+priv fn push_sticky_note(
+    mut out: raster.List, mut fonts: typeface.Fonts, mut images: ImageCache, e: model.Element, look: Look, alpha: f64
+) needs { std.tasks.Tasks } {
     let is_dark = look.style.is_dark
     let shadow = raster.Color.BLACK.fade(model.STICKY_NOTE_SHADOW_OPACITY * alpha)
     out.fill(shape.get_sticky_note_path(e, true), .NonZero, shadow)
@@ -54,7 +56,7 @@ priv fn push_sticky_note(mut out: raster.List, mut fonts: typeface.Fonts, e: mod
     let .Some(footer) = shape.get_sticky_note_footer(e, look.clock) else { return }
     let font = fonts.font(.Custom(model.STICKY_NOTE_FOOTER_FONT_FAMILY), model.STICKY_NOTE_FOOTER_FONT_SIZE)
     let color = themed(e.stroke_color, is_dark, alpha * model.STICKY_NOTE_FOOTER_OPACITY)
-    push_line(mut out, mut fonts, footer.text, font, footer.at, .Right, false, color)
+    push_line(mut out, mut fonts, mut images, footer.text, font, footer.at, .Right, false, color)
 }
 
 priv fn push_image(mut out: raster.List, images: ImageCache, e: model.Element, look: Look, alpha: f64) {
@@ -68,15 +70,26 @@ priv fn push_image(mut out: raster.List, images: ImageCache, e: model.Element, l
         let radius = shape.get_corner_radius(geo.js.min(e.width, e.height), e)
         out.push_clip_rrect(box, raster.Radii.all(radius), true)
     }
-    let stored = images.store.size(picture.image)
-    let kx = stored.0.to_f64() / picture.width
-    let ky = stored.1.to_f64() / picture.height
-    let from = if e.crop is .Some(c) {
-        geo.Bounds { x1: c.x * kx, y1: c.y * ky, x2: (c.x + c.width) * kx, y2: (c.y + c.height) * ky }
-    } else {
-        geo.Bounds { x2: stored.0.to_f64(), y2: stored.1.to_f64() }
+    let from = if e.crop is .Some(c) { geo.Bounds { x1: c.x, y1: c.y, x2: c.x + c.width, y2: c.y + c.height } } else {
+        geo.Bounds { x2: picture.width, y2: picture.height }
     }
-    out.image(if is_dark { picture.dark ?? picture.image } else { picture.image }, from, box, alpha, true)
+    match if is_dark { picture.dark } else { picture.light } {
+        .Pixels(id) => {
+            let stored = images.store.size(id)
+            let kx = stored.0.to_f64() / picture.width
+            let ky = stored.1.to_f64() / picture.height
+            out.image(id, geo.Bounds { x1: from.x1 * kx, y1: from.y1 * ky, x2: from.x2 * kx, y2: from.y2 * ky }, box, alpha, true)
+        }
+        .Drawing(id) => {
+            let kx = e.width / from.width()
+            let ky = e.height / from.height()
+            if alpha < 1.0 { out.push_layer(alpha, .SrcOver) }
+            out.push_clip_rect(box)
+            out.append(images.drawings.get(id), geo.Affine { a: kx, d: ky, e: -from.x1 * kx, f: -from.y1 * ky })
+            out.pop()
+            if alpha < 1.0 { out.pop() }
+        }
+    }
     if e.roundness.is_some() { out.pop() }
 }
 
@@ -107,7 +120,9 @@ priv fn push_image_placeholder(mut out: raster.List, e: model.Element, is_dark: 
     out.pop()
 }
 
-priv fn push_text(mut out: raster.List, mut fonts: typeface.Fonts, e: model.Element, look: Look, alpha: f64) {
+priv fn push_text(
+    mut out: raster.List, mut fonts: typeface.Fonts, mut images: ImageCache, e: model.Element, look: Look, alpha: f64
+) needs { std.tasks.Tasks } {
     let is_rtl = typeface.is_rtl(e.text)
     let font = fonts.font(e.font_family, e.font_size)
     let color = themed(e.stroke_color, look.style.is_dark, alpha)
@@ -121,16 +136,16 @@ priv fn push_text(mut out: raster.List, mut fonts: typeface.Fonts, e: model.Elem
     let text = e.text.replace("\r\n", "\n").replace("\r", "\n").replace("\t", " ")
     let row: f64 = 0.0
     for line in text.split("\n") {
-        if !line.is_empty() { push_line(mut out, mut fonts, line, font, geo.pt(x, row * line_height + baseline), e.text_align, is_rtl, color) }
+        if !line.is_empty() { push_line(mut out, mut fonts, mut images, line, font, geo.pt(x, row * line_height + baseline), e.text_align, is_rtl, color) }
         row += 1.0
     }
 }
 
 /// `fillText`: one line with its baseline at `at`, which it starts, is centered on or ends at.
 pub fn push_line(
-    mut out: raster.List, mut fonts: typeface.Fonts, line: str, font: typeface.Font, at: geo.Point, align: model.TextAlign,
+    mut out: raster.List, mut fonts: typeface.Fonts, mut images: ImageCache, line: str, font: typeface.Font, at: geo.Point, align: model.TextAlign,
     is_rtl: bool, color: raster.Color
-) {
+) needs { std.tasks.Tasks } {
     let laid = typeface.layout_line(mut fonts, line, font, is_rtl)
     let shift = match align {
         .Left => 0.0
@@ -138,6 +153,29 @@ pub fn push_line(
         .Right => laid.width
     }
     out.push_transform(geo.Affine.translation(at.x - shift, at.y))
-    for run in laid.runs { out.glyph_run(run.face, font.size, run.glyphs, color) }
+    push_runs(mut out, mut fonts, mut images, laid, font.size, color)
     out.pop()
+}
+
+/// Draws a line of text from the origin on.
+fn push_runs(
+    mut out: raster.List, mut fonts: typeface.Fonts, mut images: ImageCache, line: typeface.LineLayout, size: f64, color: raster.Color
+) needs { std.tasks.Tasks } {
+    for run in line.runs {
+        if !run.is_color {
+            out.glyph_run(run.face, size, run.glyphs, color)
+            continue
+        }
+        for g in run.glyphs {
+            let .Some(drawn) = images.color_glyph(mut fonts, run.face, g.glyph, size, color) else {
+                out.glyph_run(run.face, size, [g], color)
+                continue
+            }
+            let (width, height) = images.store.size(drawn.image)
+            let left = g.x + drawn.left * size
+            let top = g.y + drawn.top * size
+            let place = geo.Bounds { x1: left, y1: top, x2: left + drawn.width * size, y2: top + drawn.height * size }
+            out.image(drawn.image, geo.Bounds { x2: width.to_f64(), y2: height.to_f64() }, place, color.a.to_f64() / 255.0, true)
+        }
+    }
 }

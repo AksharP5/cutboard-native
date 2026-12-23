@@ -35,7 +35,7 @@ pub struct ExportPicture {
 }
 
 /// `prepareCanvasExport`
-pub fn ExportPicture.new(plan: ExportPlan, options: ExportOptions, mut fonts: typeface.Fonts, images: ImageCache) -> ExportPicture {
+pub fn ExportPicture.new(plan: ExportPlan, options: ExportOptions, mut fonts: typeface.Fonts, mut images: ImageCache) -> ExportPicture needs { std.tasks.Tasks } {
     let (width, height) = plan.pixels()
     let k = plan.scale
     let to_pixels = geo.Affine { a: k, d: k, e: (plan.padding - plan.x) * k, f: (plan.padding - plan.y) * k }
@@ -67,13 +67,13 @@ pub fn ExportPicture.new(plan: ExportPlan, options: ExportOptions, mut fonts: ty
                 if plan.frames.outline { p.add_outline(e, scene, to_pixels, plan.is_dark) }
                 continue
             }
-            p.add(e, resolve_opacity(e, scene, SceneInput {}), scene, to_pixels, clip, look, mut fonts, images)
+            p.add(e, resolve_opacity(e, scene, SceneInput {}), scene, to_pixels, clip, look, mut fonts, mut images)
             if is_embed && e.width != 0.0 && e.height != 0.0 {
                 let label = create_placeholder_embeddable_label(e, mut fonts)
-                p.add(label, opacity_within(e, 100.0, scene, SceneInput {}), scene, to_pixels, clip, look, mut fonts, images)
+                p.add(label, opacity_within(e, 100.0, scene, SceneInput {}), scene, to_pixels, clip, look, mut fonts, mut images)
             }
             if shape.get_bound_text_element(e, scene) is .Some(label) {
-                p.add(label, resolve_opacity(label, scene, SceneInput {}), scene, to_pixels, clip, look, mut fonts, images)
+                p.add(label, resolve_opacity(label, scene, SceneInput {}), scene, to_pixels, clip, look, mut fonts, mut images)
             }
         }
     }
@@ -82,11 +82,11 @@ pub fn ExportPicture.new(plan: ExportPlan, options: ExportOptions, mut fonts: ty
 
 priv fn ExportPicture.add(
     mut p: ExportPicture, e: model.Element, opacity: f64, scene: model.Scene, to_pixels: geo.Affine, clip: Option<geo.Bounds>, look: Look,
-    mut fonts: typeface.Fonts, images: ImageCache
-) {
+    mut fonts: typeface.Fonts, mut images: ImageCache
+) needs { std.tasks.Tasks } {
     if !(opacity > 0.0) { return }
     let list = raster.List.new()
-    push_element(mut list, mut fonts, images, e, look, opacity)
+    push_element(mut list, mut fonts, mut images, e, look, opacity)
     let gap: Option<geo.Bounds> = if label_gap(e, scene) is .Some(gap) { .Some(map_bounds(to_pixels, gap)) } else { .None }
     p.add_list(move list, to_pixels.then_inner(place_element_exactly(e, scene)), clip, gap)
 }
@@ -149,11 +149,11 @@ pub struct PngExport {
 }
 
 pub fn PngExport.new(
-    plan: ExportPlan, options: ExportOptions, mut fonts: typeface.Fonts, images: ImageCache, allows_large: bool = false
-) -> PngExport fails { BadExport } {
+    plan: ExportPlan, options: ExportOptions, mut fonts: typeface.Fonts, mut images: ImageCache, allows_large: bool = false
+) -> PngExport needs { std.tasks.Tasks } fails { BadExport } {
     let (width, height) = plan.pixels()
     if !is_png_size_supported(width, height, plan.scale, allows_large) { fail BadExport.TooBig }
-    let picture = ExportPicture.new(plan, options, mut fonts, images)
+    let picture = ExportPicture.new(plan, options, mut fonts, mut images)
     let rows = std.num.clamp(STEP_PIXELS / picture.width.to_u64(), 1, picture.height.to_u64()).to_u32()
     let is_opaque = if picture.background is .Some(color) { color.a == 255 } else { false }
     PngExport {
@@ -186,10 +186,10 @@ pub fn PngExport.finish(move x: PngExport) -> Vec<u8> {
 /// `exportScene({ type: "png" })`: the drawing as a PNG file, with the document in it if `options` asks for that.
 pub fn export_png(
     elements: Vec<model.Element>, state: model.AppState, files: model.Files, options: ExportOptions, mut env: model.Env,
-    mut fonts: typeface.Fonts, images: ImageCache, allows_large: bool = false
+    mut fonts: typeface.Fonts, mut images: ImageCache, allows_large: bool = false
 ) -> Vec<u8> needs { std.tasks.Tasks } fails { BadExport } {
     let plan = plan_export(elements, state, options, mut env, mut fonts)
-    let export = PngExport.new(plan, options, mut fonts, images, allows_large)?
+    let export = PngExport.new(plan, options, mut fonts, mut images, allows_large)?
     while !export.step(fonts, images) {}
     let png = export.finish()
     if options.embeds_scene { add_png_scene(mut png, scene_document(elements, state, files, options, mut env, mut fonts)) }
@@ -207,13 +207,13 @@ pub fn scene_document(
 /// `exportScene({ type: "jpeg" })`. Without transparency, a drawing without background gets the document's.
 pub fn export_jpeg(
     elements: Vec<model.Element>, state: model.AppState, options: ExportOptions, mut env: model.Env, mut fonts: typeface.Fonts,
-    images: ImageCache, quality: f64 = 0.92
+    mut images: ImageCache, quality: f64 = 0.92
 ) -> Vec<u8> needs { std.tasks.Tasks } fails { BadExport } {
     let plan = plan_export(elements, state, options, mut env, mut fonts)
     if options.background is .None { plan.painted = plan.background.clone() }
     let (width, height) = plan.pixels()
     if geo.js.max(width, height) > 65535.0 || width * height > MAX_PNG_PIXELS / 8.0 { fail BadExport.TooBig }
-    let picture = ExportPicture.new(plan, options, mut fonts, images)
+    let picture = ExportPicture.new(plan, options, mut fonts, mut images)
     if picture.background is .Some(color) { if color.a < 255 { picture.background = .Some(raster.Color.BLACK) } }
     let all = picture.pixels(fonts, images)
     let source = image.Image { w: all.width, h: all.height, pixels: all.to_straight() }

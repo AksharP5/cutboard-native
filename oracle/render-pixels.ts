@@ -18,6 +18,7 @@ import { rng, writeFixture } from "./fixture";
 import { runPage } from "./render-browser";
 import { overlayCases } from "./render-overlay";
 import { randomScene, sceneMaker } from "./render-scene";
+import { svgPictures } from "./render-svg-images";
 
 const isFixture = process.argv[2] === "fixture";
 const out = isFixture ? "" : resolve(process.argv[2]!);
@@ -60,6 +61,14 @@ const push = (name: string, scene: { elements: any[]; files: any }, view: Partia
   push("lines", only(13, 14, (m) => m.shape("line")));
   push("arrows", only(14, 14, (m) => m.shape("arrow")));
   push("embeds", only(15, 6, (m) => m.shape("embeddable", { width: 200, height: 120, link: "https://example.com/some/embed" })));
+  for (const [name, svg] of Object.entries(svgPictures)) {
+    const m = sceneMaker(rng(16), { opacity: false, links: false });
+    const element = m.image({ x: -100, y: -75, width: 200, height: 150, angle: 0, crop: null, roundness: null, scale: [1, 1], strokeColor: "transparent", backgroundColor: "transparent" });
+    const files = { [element.fileId]: { id: element.fileId, mimeType: "image/svg+xml", dataURL: `data:image/svg+xml;base64,${btoa(svg)}`, created: 1 } };
+    const small = { width: 200, height: 150, scrollX: 100, scrollY: 75 };
+    push(`svg ${name}`, { elements: [element], files }, small);
+    push(`svg ${name} dark`, { elements: [element], files }, { ...small, theme: "dark" });
+  }
   push("grid", { elements: [], files: {} }, { grid: true, scrollX: 7, scrollY: 13.4 });
   push("grid zoomed", { elements: [], files: {} }, { grid: true, scrollX: 7, scrollY: 13.4, zoom: 1.37, dpr: 2 });
   push("grid far", { elements: [], files: {} }, { grid: true, scrollX: 7, scrollY: 13.4, zoom: 0.4, theme: "dark" });

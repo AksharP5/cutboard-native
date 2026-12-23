@@ -30,8 +30,12 @@ const drawSvg = async (svg: string) => {
   canvas.height = image.naturalHeight;
   const context = canvas.getContext("2d", { willReadFrequently: true })!;
   context.fillStyle = "#ffffff";
-  context.fillRect(0, 0, canvas.width, canvas.height);
-  context.drawImage(image, 0, 0);
+  // Fonts with a unicode-range only start loading when the first picture needs them.
+  for (const wait of [300, 0]) {
+    context.fillRect(0, 0, canvas.width, canvas.height);
+    context.drawImage(image, 0, 0);
+    await new Promise((resolve) => setTimeout(resolve, wait));
+  }
   return canvas.toDataURL("image/png").slice(22);
 };
 

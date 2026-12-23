@@ -165,7 +165,7 @@ pub fn Ink.circle(mut k: Ink, center: geo.Point, radius: f64, fill: Option<raste
     if stroke is .Some(color) { k.list.stroke_circle(center, radius, raster.StrokeStyle { width }, color) }
 }
 
-/// One line of text; see `push_line`.
+/// One line of text without emojis; see `push_line`.
 pub fn Ink.line(
     mut k: Ink, mut fonts: typeface.Fonts, text: str, font: typeface.Font, at: geo.Point, align: model.TextAlign, color: raster.Color
 ) {
@@ -177,7 +177,11 @@ pub fn Ink.line(
     h.num(at.y)
     let wide = typeface.get_line_width(mut fonts, text, font) + font.size
     if !k.mark(geo.Bounds { x1: at.x - wide, y1: at.y - font.size, x2: at.x + wide, y2: at.y + font.size }, 0.0, h) { return }
-    push_line(mut k.list, mut fonts, text, font, at, align, typeface.is_rtl(text), color)
+    let laid = typeface.layout_line(mut fonts, text, font, typeface.is_rtl(text))
+    let shift = match align { .Left => 0.0, .Center => laid.width / 2.0, .Right => laid.width }
+    k.list.push_transform(geo.Affine.translation(at.x - shift, at.y))
+    for run in laid.runs { k.list.glyph_run(run.face, font.size, run.glyphs, color) }
+    k.list.pop()
 }
 
 priv fn Ink.open_scope(mut k: Ink, hash: u64) {
