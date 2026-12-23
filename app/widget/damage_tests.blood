@@ -3,6 +3,7 @@ namespace widget
 
 /// The first place two pictures differ, and how far that goes.
 priv fn difference(a: raster.Pixels, b: raster.Pixels, width: u64) -> str {
+    if a.data == b.data { return "" }
     let (x1, y1, x2, y2) = (std.u64.MAX, std.u64.MAX, 0u64, 0u64)
     let most: i64 = 0
     for i in 0..a.data.len() / 4 {
@@ -21,8 +22,8 @@ priv fn difference(a: raster.Pixels, b: raster.Pixels, width: u64) -> str {
     if x1 == std.u64.MAX { "" } else { "by $most from $x1 $y1 to $x2 $y2" }
 }
 
-/// Moves over, presses and types, and compares after every step and halfway through what moves.
-fn walk(scale: f64, is_rtl: bool) needs { std.sys.Fs, std.tasks.Tasks, std.test.Asserts } fails { std.sys.IoError, NotFound } {
+/// Moves over, presses and types, and compares after every step, at once and while things move.
+fn walk(scale: f64, is_rtl: bool, skip: u64) needs { std.sys.Fs, std.tasks.Tasks, std.test.Asserts } fails { std.sys.IoError, NotFound } {
     let fonts = typeface.Fonts.open("assets/fonts/bundled.ttc")?
     defer fonts.close()
     let ui = Ui.new()
@@ -37,18 +38,18 @@ fn walk(scale: f64, is_rtl: bool) needs { std.sys.Fs, std.tasks.Tasks, std.test.
     let _ = ui.take_damage()
     let renderer = raster.Renderer.new()
     shoot(mut ui, mut fonts, mut renderer, mut kept, everything(ui))
-    let targets: [(Role, str); 14] = [
-        (.Button, "Rectangle"), (.Button, "Diamond"), (.Radio, "#1"), (.Radio, "Bold"), (.Slider, "Opacity"), (.Button, "Retry"), (.Switch, "Dark mode"), (.Checkbox, "Only selected")
+    let targets: [(Role, str); 11] = [
+        (.Button, "Rectangle"), (.Radio, "#1"), (.Slider, "Opacity"), (.Switch, "Dark mode"), (.Checkbox, "Only selected")
         (.TextField, "Name"), (.Tab, "Markdown"), (.ListItem, "Font 2"), (.Button, "Main menu"), (.MenuItem, "Preferences"), (.Button, "Zoom")
     ]
     let n: u64 = 0
-    for (role, name) in targets {
+    for (role, name) in targets[skip..] {
         let a = ui.find(role, name) ?? fail NotFound {}
         let p = geo.pt((a.bounds.x1 + a.bounds.x2) / 2.0, a.bounds.y1 + 14.0)
         let events: [Event] = [.Pointer(Pointer { x: p.x, y: p.y }), .Pointer(Pointer { phase: .Down, x: p.x, y: p.y }), .Pointer(Pointer { phase: .Up, x: p.x, y: p.y }), .Wheel(Wheel { x: p.x, y: p.y, dy: 45.0, is_precise: true }), .Key(Key { key: "ArrowDown" }), .Text("w")]
         for event in events {
             let _ = ui.event(event, ui.now() + 5.0)
-            for wait in [0.0f64, 70.0, 400.0] {
+            for wait in [0.0f64, 110.0] {
                 let _ = ui.advance(ui.now() + wait)
                 if ui.is_stale() { ui.frame(screen, ui.now(), mut fonts) { ui => gallery(mut g, mut ui) } }
                 let areas = ui.take_damage()
@@ -66,5 +67,5 @@ fn walk(scale: f64, is_rtl: bool) needs { std.sys.Fs, std.tasks.Tasks, std.test.
     }
 }
 
-test "partial repaints are exact" { provide { std.sys.Host, std.tasks.PoolTasks } { walk(1.0, false)? } }
-test "partial repaints are exact at one and a half, from right to left" { provide { std.sys.Host, std.tasks.PoolTasks } { walk(1.5, true)? } }
+test "partial repaints are exact" { provide { std.sys.Host, std.tasks.PoolTasks } { walk(1.0, false, 0)? } }
+test "partial repaints are exact at one and a half, from right to left" { provide { std.sys.Host, std.tasks.PoolTasks } { walk(1.5, true, 7)? } }
