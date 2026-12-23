@@ -6,6 +6,7 @@ import { cut, elementMaker, short, slim, type AnyElement, type Type } from "./sh
 // Production behaviour: upstream's development build throws on inputs that its production build routes.
 process.env.PROD = "1";
 process.env.MODE = "production";
+(globalThis as { window?: unknown }).window ??= globalThis;
 export const silence = () => { console.error = () => {}; console.warn = () => {}; };
 
 type Rng = ReturnType<typeof rng>;
@@ -53,7 +54,7 @@ const special = (e: AnyElement) => ({
 export const written = (e: AnyElement): AnyElement => {
   const { fixedSegments, startIsSpecial: _s, endIsSpecial: _e, seed, updated: _u, index: _i, ...rest } = slim(e);
   if (rest.endArrowhead === null) delete rest.endArrowhead;
-  return JSON.parse(JSON.stringify({ ...rest, ...(e.roundness || e.type === "line" || e.type === "arrow" ? { seed } : {}), ...segments(fixedSegments), ...special(e) }));
+  return JSON.parse(JSON.stringify({ ...rest, ...(e.roundness || e.type === "line" || e.type === "arrow" ? { seed } : {}), ...(e.boundElements ? { boundElements: e.boundElements } : {}), ...segments(fixedSegments), ...special(e) }));
 };
 
 export const bind = (arrow: AnyElement, end: "startBinding" | "endBinding", target: AnyElement, fixedPoint: number[], mode: string) => {
@@ -77,3 +78,31 @@ export const shapes = (r: Rng, count: number, area = 400, make = elementMaker(r,
   }
   return list;
 };
+
+/** What the editor's state has a say in: the grid, zoom, modes and how the gesture started. */
+export const appStates = (r: Rng, ids: () => string[]): AnyElement => {
+  const start: AnyElement = {};
+  if (r.next() < 0.4) start.origin = [cut(r.range(-400, 400)), cut(r.range(-400, 400))];
+  if (r.next() < 0.3) start.arrowStartIsInside = true;
+  if (r.next() < 0.3) start.altFocusPoint = [cut(r.range(-400, 400)), cut(r.range(-400, 400))];
+  if (r.next() < 0.4) start.arrowOtherEndpointInitialBinding = { elementId: ids()[0], fixedPoint: [0.3, 0.4], mode: r.pick(["inside", "orbit"]) };
+  if (r.next() < 0.4) start.elbowDragEnclosingIds = ids();
+  return {
+    bindMode: r.pick(["orbit", "orbit", "inside", "skip"]),
+    gridModeEnabled: r.next() < 0.2,
+    gridSize: r.pick([10, 20, 35]),
+    isBindingEnabled: r.next() < 0.92,
+    isMidpointSnappingEnabled: r.next() < 0.7,
+    zoom: { value: r.pick([0.1, 0.4, 1, 1, 2, 6]) },
+    selectedLinearElement: r.next() < 0.85
+      ? { initialState: { origin: null, arrowStartIsInside: false, altFocusPoint: null, arrowOtherEndpointInitialBinding: null, elbowDragEnclosingIds: null, ...start } }
+      : null,
+  };
+};
+
+/** Every element's place, version and `boundElements`; elements are named by the number in their id. */
+export const worldOf = (scene: Scene): number[] =>
+  scene.getElementsIncludingDeleted().flatMap((e: AnyElement) => {
+    const bound: AnyElement[] | null = e.boundElements ?? null;
+    return [Number(e.id.slice(1)), e.version, bound ? bound.length : -1, ...(bound ?? []).map((b) => Number(b.id.slice(1)))];
+  });
