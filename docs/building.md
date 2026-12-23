@@ -33,7 +33,7 @@ The scripts build `cutboard.main`, or the platform demo while `app/cutboard` doe
 
 Blood builds for the instruction sets of the last ten years: x86-64-v3 (AVX2, Intel Haswell and AMD Excavator onwards), Armv8.2 with dot products (Raspberry Pi 5, Graviton 2) and the Apple M1. On an older processor the program stops at the first instruction it does not have. `BLOOD_CPU` lowers the level.
 
-Fonts and other files read at run time are listed in `ASSETS` in `release.env`. They go to `assets/` beside the program, and on macOS to `Contents/Resources/assets`. `platform.resource_dir()` finds the folder that holds `assets/` on each system. A file that is missing from the checkout is reported and left out.
+Fonts and other files read at run time are listed in `ASSETS` in `release.env`. They go to `assets/` beside the program, and on macOS to `Contents/Resources/assets`. `platform.resource_dir()` finds the folder that holds `assets/` on each system. A file that is missing from the checkout is reported and left out. Licences go to `licenses/`: the project's own, SDL's, Blood's, and every `app/*/LICENSES.txt`.
 
 ### Linux
 
