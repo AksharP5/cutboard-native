@@ -1,0 +1,131 @@
+/// The values a display list is made of. Coordinates are `f64`, y grows downwards, colors are sRGB.
+namespace raster
+
+/// Straight (not premultiplied) sRGB color.
+@derive(Copy, Eq, Show)
+pub struct Color { pub r: u8 = 0, pub g: u8 = 0, pub b: u8 = 0, pub a: u8 = 255 }
+
+pub const Color.BLACK: Color = Color { r: 0, g: 0, b: 0, a: 255 }
+pub const Color.WHITE: Color = Color { r: 255, g: 255, b: 255, a: 255 }
+pub const Color.TRANSPARENT: Color = Color { r: 0, g: 0, b: 0, a: 0 }
+
+pub fn Color.rgb(r: u8, g: u8, b: u8) -> Color { Color { r, g, b, a: 255 } }
+pub fn Color.rgba(r: u8, g: u8, b: u8, a: u8) -> Color { Color { r, g, b, a } }
+/// `0xRRGGBB`, opaque.
+pub fn Color.hex(rgb: u32) -> Color {
+    Color { r: (rgb >> 16).to_u8(), g: (rgb >> 8).to_u8(), b: rgb.to_u8(), a: 255 }
+}
+/// `globalAlpha`: scales the alpha by `opacity`, clamped to 0..1.
+pub fn Color.fade(c: Color, opacity: f64) -> Color {
+    let k = if opacity >= 1.0 { 1.0 } else if opacity > 0.0 { opacity } else { 0.0 }
+    Color { a: (c.a.to_f64() * k + 0.5).to_u8(), ..c }
+}
+
+/// Packed little-endian premultiplied RGBA, the pixel format of `Pixels`.
+pub fn Color.premultiplied(c: Color) -> u32 {
+    let a = c.a.to_u32()
+    div255(c.r.to_u32() * a) | (div255(c.g.to_u32() * a) << 8) | (div255(c.b.to_u32() * a) << 16) | (a << 24)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn div255(x: u32) -> u32 {
+    let t = x + 128
+    (t + (t >> 8)) >> 8
+}
+
+@derive(Copy, Eq, Show)
+pub enum Rule { NonZero, EvenOdd }
+
+@derive(Copy, Eq, Show)
+pub enum Cap { Butt, Round, Square }
+
+@derive(Copy, Eq, Show)
+pub enum Join { Miter, Round, Bevel }
+
+/// How a layer is put onto what is below it. `DestinationOut` erases by the layer's alpha.
+@derive(Copy, Eq, Show)
+pub enum Blend { SrcOver, DestinationOut, Multiply }
+
+/// Canvas2D stroke state with Canvas2D's defaults. An odd `dash` repeats itself, as `setLineDash` does.
+@derive(Eq)
+pub struct StrokeStyle {
+    pub width: f64 = 1.0
+    pub cap: Cap = .Butt
+    pub join: Join = .Miter
+    pub miter_limit: f64 = 10.0
+    pub dash: Vec<f64> = []
+    pub dash_offset: f64 = 0.0
+}
+
+/// The stroke of every rough shape: round caps and joins.
+pub fn StrokeStyle.round(width: f64) -> StrokeStyle { StrokeStyle { width, cap: .Round, join: .Round } }
+
+/// Corner radii, clockwise from the top left. Radii that don't fit are scaled down together, as `roundRect` does.
+@derive(Copy, Eq, Show)
+pub struct Radii { pub tl: f64 = 0.0, pub tr: f64 = 0.0, pub br: f64 = 0.0, pub bl: f64 = 0.0 }
+
+pub fn Radii.all(r: f64) -> Radii { Radii { tl: r, tr: r, br: r, bl: r } }
+
+/// One glyph of a run: its id and the baseline origin in the run's coordinates.
+@derive(Copy, Eq, Show)
+pub struct GlyphPos { pub glyph: u32, pub x: f64, pub y: f64 }
+
+@derive(Copy, Eq, Show)
+pub struct Stop { pub at: f64, pub color: Color }
+
+/// Where glyph shapes come from. Outlines are asked for once per cached glyph, from the calling thread.
+pub trait GlyphSource {
+    /// The outline in font units with y up, as fonts store it. Nonzero winding. Empty for blanks.
+    fn outline(source: Self, font: u32, glyph: u32) -> geo.Path
+    fn units_per_em(source: Self, font: u32) -> f64
+}
+
+/// A `GlyphSource` for lists without text.
+@derive(Copy)
+pub struct NoGlyphs {}
+
+impl GlyphSource for NoGlyphs {
+    fn outline(source: NoGlyphs, font: u32, glyph: u32) -> geo.Path { geo.Path.new() }
+    fn units_per_em(source: NoGlyphs, font: u32) -> f64 { 1000.0 }
+}
+
+/// Device pixels: `w` by `h` from (`x`, `y`).
+@derive(Copy, Eq, Show)
+pub struct IntRect { pub x: i32 = 0, pub y: i32 = 0, pub w: i32 = 0, pub h: i32 = 0 }
+
+pub fn IntRect.new(x: i32, y: i32, w: i32, h: i32) -> IntRect { IntRect { x, y, w, h } }
+pub fn IntRect.is_empty(r: IntRect) -> bool { r.w <= 0 || r.h <= 0 }
+pub fn IntRect.intersect(a: IntRect, b: IntRect) -> IntRect {
+    let x = std.num.max(a.x, b.x)
+    let y = std.num.max(a.y, b.y)
+    let r = IntRect { x, y, w: std.num.min(a.x + a.w, b.x + b.w) - x, h: std.num.min(a.y + a.h, b.y + b.h) - y }
+    if r.is_empty() { IntRect {} } else { r }
+}
+/// The smallest rectangle holding both; an empty one adds nothing.
+pub fn IntRect.union(a: IntRect, b: IntRect) -> IntRect {
+    if a.is_empty() { return b }
+    if b.is_empty() { return a }
+    let x = std.num.min(a.x, b.x)
+    let y = std.num.min(a.y, b.y)
+    IntRect { x, y, w: std.num.max(a.x + a.w, b.x + b.w) - x, h: std.num.max(a.y + a.h, b.y + b.h) - y }
+}
+/// The pixels a device-space rectangle touches, clamped to +-16 million.
+pub fn IntRect.covering(b: geo.Bounds) -> IntRect {
+    if !(b.x2 > b.x1) || !(b.y2 > b.y1) { return IntRect {} }
+    let x = std.f64.floor(clamp(b.x1, -DEVICE_LIMIT, DEVICE_LIMIT)).to_i32()
+    let y = std.f64.floor(clamp(b.y1, -DEVICE_LIMIT, DEVICE_LIMIT)).to_i32()
+    IntRect {
+        x
+        y
+        w: std.f64.ceil(clamp(b.x2, -DEVICE_LIMIT, DEVICE_LIMIT)).to_i32() - x
+        h: std.f64.ceil(clamp(b.y2, -DEVICE_LIMIT, DEVICE_LIMIT)).to_i32() - y
+    }
+}
+
+priv const DEVICE_LIMIT: f64 = 16_000_000.0
+
+@inline
+priv fn clamp(x: f64, lo: f64, hi: f64) -> f64 {
+    if x > lo { if x < hi { x } else { hi } } else { lo }
+}

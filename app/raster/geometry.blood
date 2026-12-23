@@ -1,0 +1,164 @@
+/// Stage one of a frame: shapes become edges, grouped by band. Units run in parallel and own their output.
+namespace raster
+
+@derive(Copy, Eq)
+priv enum Shape { Fill, Stroke, Rect, StrokeRect, Quad, Outlines, Hole }
+
+/// One shape to outline. `list` is `NONE` for the list being drawn, else an id in the store.
+@derive(Copy)
+priv struct Job { shape: Shape, list: u32, op: u32, m: geo.Affine, draw: u32, weight: u32 }
+
+/// Where a job's edges are: `bins[at + i]..bins[at + i + 1]` of the unit's edges cross band `band + i`.
+@derive(Copy)
+priv struct Mesh { band: i32, bands: i32, at: u32, x0: i32, x1: i32 }
+
+priv const NO_MESH: Mesh = Mesh { band: 0, bands: 0, at: 0, x0: 0, x1: 0 }
+
+priv struct Unit {
+    from: u64 = 0
+    to: u64 = 0
+    edges: Vec<Edge> = []
+    used: u64 = 0
+    bins: Vec<u32> = []
+    meshes: Vec<Mesh> = []
+    sink: Sink = Sink {}
+    stroke: StrokeScratch = StrokeScratch {}
+    verbs: Vec<u8> = []
+    points: Vec<geo.Point> = []
+    counts: Vec<u32> = []
+}
+
+priv fn build_unit(mut u: Unit, f: Frame, root: List, lists: ListStore, glyphs: GlyphCache) {
+    u.used = 0
+    u.bins.clear()
+    u.meshes.clear()
+    for j in u.from..u.to {
+        let job = f.jobs[j]
+        sink_reset(mut u.sink, f.w, f.h)
+        if job.list == NONE { outline(mut u, job, f, root, glyphs) } else { outline(mut u, job, f, lists.slots[job.list], glyphs) }
+        bin_edges(mut u, f.h)
+    }
+}
+
+priv fn outline(mut u: Unit, job: Job, f: Frame, l: List, glyphs: GlyphCache) {
+    let op = l.ops[job.op]
+    match job.shape {
+        .Fill => {
+            let p = l.paths[op.at]
+            fill_path(mut u.sink, l.verbs.view_of()[p.verbs.to_u64()..p.verbs_end.to_u64()], l.points.view_of()[p.points.to_u64()..p.points_end.to_u64()], job.m)
+        }
+        .Stroke => {
+            let p = l.paths[op.at]
+            stroke_path(
+                mut u.sink, mut u.stroke, l.verbs.view_of()[p.verbs.to_u64()..p.verbs_end.to_u64()],
+                l.points.view_of()[p.points.to_u64()..p.points_end.to_u64()], l.strokes[op.style], l.dashes, job.m,
+            )
+        }
+        .Rect => {
+            let s = l.shapes[op.at]
+            fill_shape(mut u, s.rect, s.radii, job.m)
+        }
+        .StrokeRect => {
+            let s = l.shapes[op.at]
+            rrect_path(mut u.verbs, mut u.points, s.rect, s.radii)
+            stroke_path(mut u.sink, mut u.stroke, u.verbs, u.points, l.strokes[op.style], l.dashes, job.m)
+        }
+        .Quad => fill_shape(mut u, l.images[op.at].dst, Radii {}, job.m)
+        .Hole => {
+            let s = l.shadows[op.at]
+            fill_shape(mut u, s.rect, s.radii, job.m)
+        }
+        .Outlines => {
+            let d = f.draws[job.draw]
+            for i in d.at.to_u64()..(d.at + d.n).to_u64() {
+                let g = f.glyph_paths[i]
+                let o = glyphs.outlines[g.outline]
+                fill_path(mut u.sink, glyphs.verbs.view_of()[o.path.verbs.to_u64()..o.path.verbs_end.to_u64()], glyphs.points.view_of()[o.path.points.to_u64()..o.path.points_end.to_u64()], g.m)
+            }
+        }
+    }
+}
+
+priv fn fill_shape(mut u: Unit, b: geo.Bounds, r: Radii, m: geo.Affine) {
+    if is_square(r) {
+        let p0 = m.apply(geo.pt(b.x1, b.y1))
+        let p1 = m.apply(geo.pt(b.x2, b.y1))
+        let p2 = m.apply(geo.pt(b.x2, b.y2))
+        let p3 = m.apply(geo.pt(b.x1, b.y2))
+        add_line(mut u.sink, p0, p1)
+        add_line(mut u.sink, p1, p2)
+        add_line(mut u.sink, p2, p3)
+        add_line(mut u.sink, p3, p0)
+        return
+    }
+    rrect_path(mut u.verbs, mut u.points, b, r)
+    fill_path(mut u.sink, u.verbs, u.points, m)
+}
+
+/// Moves the sink's edges into the unit, one group per band they cross.
+priv fn bin_edges(mut u: Unit, h: i32) {
+    if u.sink.edges.is_empty() {
+        u.meshes.push(NO_MESH)
+        return
+    }
+    let shift = FX + 4
+    let band = u.sink.min_y >> shift
+    let last = std.num.min((u.sink.max_y - 1) >> shift, (h - 1) / BAND)
+    let bands = last - band + 1
+    let at = u.bins.len().to_u32()
+    u.meshes.push(Mesh { band, bands, at, x0: u.sink.min_x >> FX, x1: (u.sink.max_x >> FX) + 2 })
+    if bands == 1 {
+        let n = u.sink.edges.len()
+        reserve_edges(mut u, n)
+        let _ = std.slice.copy_from(mut u.edges.slice_mut(u.used, u.used + n), u.sink.edges)
+        u.bins.push(u.used.to_u32())
+        u.used += n
+        u.bins.push(u.used.to_u32())
+        return
+    }
+    u.counts.clear()
+    for _ in 0..bands + 1 { u.counts.push(0) }
+    for e in u.sink.edges {
+        let (lo, hi) = edge_bands(e, band, shift)
+        for b in lo..=hi { u.counts[b] += 1 }
+    }
+    let next = u.used.to_u32()
+    for b in 0..bands.to_u64() {
+        u.bins.push(next)
+        let n = u.counts[b]
+        u.counts[b] = next
+        next += n
+    }
+    u.bins.push(next)
+    let total = next.to_u64() - u.used
+    reserve_edges(mut u, total)
+    place_edges(mut u.edges.slice_mut(0, next.to_u64()), u.sink.edges, mut u.counts.slice_mut(0, bands.to_u64()), band, shift)
+    u.used = next.to_u64()
+}
+
+@inline
+@overflow(wrap)
+priv fn edge_bands(e: Edge, band: i32, shift: i32) -> (u64, u64) {
+    let (y0, y1) = if e.y0 < e.y1 { (e.y0, e.y1) } else { (e.y1, e.y0) }
+    (((y0 >> shift) - band).to_u64(), (((y1 - 1) >> shift) - band).to_u64())
+}
+
+@overflow(wrap)
+priv fn place_edges(mut out: [Edge], edges: [Edge], mut next: [u32], band: i32, shift: i32) {
+    for e in edges {
+        let (lo, hi) = edge_bands(e, band, shift)
+        for b in lo..=hi {
+            out[next[b]] = e
+            next[b] += 1
+        }
+    }
+}
+
+/// `edges` only ever grows; `used` says how much of it this frame filled.
+priv fn reserve_edges(mut u: Unit, n: u64) {
+    let need = u.used + n
+    if u.edges.len() < need {
+        let more = std.num.max(need - u.edges.len(), std.num.max(u.edges.len(), 1024))
+        u.edges.append_copy(Vec.filled<Edge>(more, Edge { x0: 0, y0: 0, x1: 0, y1: 0 }))
+    }
+}

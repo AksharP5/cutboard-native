@@ -1,0 +1,98 @@
+namespace sketch
+
+/// The options Excalidraw passes for a thin stroke, with a new seed for every shape `drawn`.
+priv fn excalidraw_options(drawn: u64) -> Options {
+    Options { seed: (drawn % 1000 + 1).to_i64(), stroke_width: 2.0, fill_weight: 1.0, hachure_gap: 8.0, roughness: 1.0, curve_fitting: 1.0, preserve_vertices: false }
+}
+
+/// Reads every op, so none of the drawing can be optimized away.
+priv fn drawn_ops(d: Drawable) -> u64 {
+    let count: u64 = 0
+    let reach = 0.0
+    for set in d.sets {
+        count += set.path.segs.len()
+        for seg in set.path.segs {
+            match seg {
+                .Move(p) => reach += p.x
+                .Line(p) => reach += p.x + p.y
+                .Cubic { c1, c2, p } => reach += c1.x + c2.y + p.x + p.y
+                _ => {}
+            }
+        }
+    }
+    count + reach.to_bits() % 2
+}
+
+priv fn wave(count: u64) -> Vec<geo.Point> {
+    [geo.pt(i.to_f64() * 2.5, sin_cos(i.to_f64() * 0.13).0 * 60.0 + sin_cos(i.to_f64() * 0.7).1 * 6.0) for i in 0..count]
+}
+
+pub fn bench_rectangle(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    while b.step() { acc += drawn_ops(rectangle(0.0, 0.0, 200.0, 120.0, excalidraw_options(acc))) }
+    acc
+}
+
+pub fn bench_rectangle_hachure(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    while b.step() {
+        let o = excalidraw_options(acc)
+        o.fill = "#a5d8ff"
+        acc += drawn_ops(rectangle(0.0, 0.0, 200.0, 120.0, move o))
+    }
+    acc
+}
+
+pub fn bench_rounded_rectangle(mut b: std.perf.Bencher) -> u64 {
+    let d = "M 30 0 L 170 0 Q 200 0, 200 30 L 200 90 Q 200 120, 170 120 L 30 120 Q 0 120, 0 90 L 0 30 Q 0 0, 30 0"
+    let commands = parse_path(d) catch { BadPath { .. } => return 0 }
+    let outline = normalize(absolutize(commands))
+    let acc: u64 = 0
+    while b.step() {
+        let o = excalidraw_options(acc)
+        o.preserve_vertices = true
+        acc += drawn_ops(path_of(outline, move o))
+    }
+    acc
+}
+
+pub fn bench_ellipse(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    while b.step() { acc += drawn_ops(ellipse(100.0, 60.0, 200.0, 120.0, excalidraw_options(acc))) }
+    acc
+}
+
+pub fn bench_curve(mut b: std.perf.Bencher) -> u64 {
+    let points = wave(4)
+    let acc: u64 = 0
+    while b.step() { acc += drawn_ops(curve(points, excalidraw_options(acc))) }
+    acc
+}
+
+pub fn bench_freedraw_200(mut b: std.perf.Bencher) -> u64 {
+    let points = wave(200)
+    let acc: u64 = 0
+    while b.step() { acc += freedraw_path(freedraw_outline_points(points, [], Freedraw { stroke_width: 2.0 })).segs.len() }
+    acc
+}
+
+pub fn bench_freedraw_constant_200(mut b: std.perf.Bencher) -> u64 {
+    let points = wave(200)
+    let acc: u64 = 0
+    while b.step() { acc += freedraw_outline_points(points, [], Freedraw { stroke_width: 2.0, constant: true }).len() }
+    acc
+}
+
+pub fn bench_laser_frame_100(mut b: std.perf.Bencher) -> u64 {
+    let trail = AnimatedTrail.new(LaserOptions { size: 5.0, streamline: 0.4, simplify: 0.0, size_mapping: .Decay { time: 1000.0, length: 50.0 } })
+    let points = wave(100)
+    trail.start_path(0.0, 0.0, 0.0)
+    for i in 0..points.len() { trail.add_point(points[i].x, points[i].y, i.to_f64() * 8.0) }
+    let acc: u64 = 0
+    while b.step() {
+        let out = geo.Path.new()
+        let _ = trail.frame(TrailView {}, 810.0 + (acc % 8).to_f64(), mut out)
+        acc += out.segs.len()
+    }
+    acc
+}
