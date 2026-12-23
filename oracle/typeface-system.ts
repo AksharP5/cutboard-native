@@ -21,4 +21,12 @@ const lines = fonts.flatMap(group => Array.from({ length: 24 }, () => {
 const sans = resolve(root, "upstream/excalidraw/scripts/woff2/assets/LiberationSans-Regular-2048.ttf");
 const widths = await browserWidths(lines.map(line => ({ font: bundledFont(line.family, line.size), text: line.text })),
   [sans, ...fonts.map(group => join(root, group.font))]);
-writeFixture("typeface", "system_widths", lines.map((line, i) => ({ ...line, width: Number(widths[i]!.toFixed(6)) })));
+
+// The bundled fonts have emoji without color, which a browser would find before the system's.
+const emoji = Array.from({ length: 60 }, () => {
+  const words = Array.from({ length: random.int(1, 5) }, () => random.pick(["😀", "👍🏽", "🇺🇸", "❤️", "👍", "😀😀", "x😀", "1", "ok", "(👍)"]));
+  return { family: random.pick([FONT_FAMILY.Excalifont, FONT_FAMILY.Nunito, FONT_FAMILY.Helvetica]), size: random.pick([16, 20, 28, 36, 109, 200]), text: words.join(" ") };
+});
+const emojiWidths = await browserWidths(emoji.map(line => ({ font: bundledFont(line.family, line.size).replace(/, "Sans Full".*/, ""), text: line.text })),
+  [join(root, "app/typeface/fixtures/color/NotoColorEmoji.ttf"), ...fonts.map(group => join(root, group.font))]);
+writeFixture("typeface", "system_widths", [...lines, ...emoji].map((line, i) => ({ ...line, width: Number([...widths, ...emojiWidths][i]!.toFixed(6)) })));

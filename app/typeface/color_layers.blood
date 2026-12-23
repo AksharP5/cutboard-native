@@ -1,0 +1,283 @@
+/// Glyphs made of colored layers: `COLR` versions 0 and 1 with the colors of `CPAL`. A variable font is drawn as its
+/// default instance.
+namespace typeface
+
+priv const MAX_PAINT_DEPTH: u32 = 64
+priv const MAX_PAINTS: u32 = 16384
+
+/// The picture being drawn and what it takes to draw outlines on it.
+priv struct Painter {
+    width: u32
+    height: u32
+    text_color: raster.Color
+    renderer: raster.Renderer
+    shape: raster.Pixels
+    images: raster.ImageStore
+    lists: raster.ListStore
+    /// How many more paints to follow, so that a damaged font comes to an end.
+    left: u32 = MAX_PAINTS
+}
+
+/// The layers of a version 0 glyph: where the first is and how many there are.
+priv fn plain_layers(d: [u8], colr: u64, glyph: u32) -> (u64, u64) {
+    let records = colr + off32(d, colr + 4)
+    let low: u64 = 0
+    let high = off16(d, colr + 2)
+    while low < high {
+        let middle = (low + high) / 2
+        let record = records + 6 * middle
+        let found = be16(d, record)
+        if found == glyph { return (colr + off32(d, colr + 8) + 4 * off16(d, record + 2), off16(d, record + 4)) }
+        if found < glyph { low = middle + 1 } else { high = middle }
+    }
+    (0, 0)
+}
+
+/// Where the paint of a version 1 glyph is, 0 when it has none.
+priv fn base_paint(d: [u8], colr: u64, glyph: u32) -> u64 {
+    if be16(d, colr) == 0 || be32(d, colr + 14) == 0 { return 0 }
+    let list = colr + off32(d, colr + 14)
+    let low: u64 = 0
+    let high = off32(d, list)
+    while low < high {
+        let middle = (low + high) / 2
+        let record = list + 4 + 6 * middle
+        let found = be16(d, record)
+        if found == glyph { return list + off32(d, record + 2) }
+        if found < glyph { low = middle + 1 } else { high = middle }
+    }
+    0
+}
+
+/// The box in font units the font promises to stay in.
+priv fn clip_box(d: [u8], colr: u64, glyph: u32) -> Option<geo.Bounds> {
+    if be16(d, colr) == 0 || be32(d, colr + 22) == 0 { return .None }
+    let list = colr + off32(d, colr + 22)
+    let low: u64 = 0
+    let high = off32(d, list + 1)
+    while low < high {
+        let middle = (low + high) / 2
+        let clip = list + 5 + 7 * middle
+        if glyph < be16(d, clip) {
+            high = middle
+        } else if glyph > be16(d, clip + 2) {
+            low = middle + 1
+        } else {
+            let at = list + be24(d, clip + 4).to_u64()
+            return .Some(geo.Bounds {
+                x1: int16(d, at + 1).to_f64(), y1: int16(d, at + 3).to_f64(), x2: int16(d, at + 5).to_f64(), y2: int16(d, at + 7).to_f64()
+            })
+        }
+    }
+    .None
+}
+
+priv fn draw_layers(d: [u8], f: Face, glyph: u32, ppem: f64, text_color: raster.Color) -> Option<ColorGlyph> needs { std.tasks.Tasks } {
+    let colr = f.colr.at
+    let paint = base_paint(d, colr, glyph)
+    let (layers, count) = if paint == 0 { plain_layers(d, colr, glyph) } else { (0u64, 0u64) }
+    if paint == 0 && count == 0 { return .None }
+    let clip: Option<geo.Bounds> = if paint == 0 { .None } else { clip_box(d, colr, glyph) }
+    let bounds = clip
+    if bounds is .None {
+        for i in 0..count { include_outline(mut bounds, d, f, be16(d, layers + 4 * i), geo.Affine.IDENTITY) }
+        let left = MAX_PAINTS
+        if paint != 0 { include_paint(mut bounds, mut left, d, f, paint, geo.Affine.IDENTITY, 0) }
+    }
+    let .Some(box) = bounds else { return .None }
+    let scale = ppem / f.upem
+    let rect = raster.IntRect.covering(geo.Bounds { x1: box.x1 * scale, y1: -box.y2 * scale, x2: box.x2 * scale, y2: -box.y1 * scale })
+    if rect.is_empty() || rect.w > 4096 || rect.h > 4096 { return .None }
+    let to_sheet = geo.Affine { a: scale, d: -scale, e: -rect.x.to_f64(), f: -rect.y.to_f64() }
+    let painter = Painter {
+        width: rect.w.to_u32(), height: rect.h.to_u32(), text_color, renderer: raster.Renderer.new()
+        shape: raster.Pixels.new(rect.w.to_u32(), rect.h.to_u32()), images: raster.ImageStore.new(), lists: raster.ListStore.new()
+    }
+    let sheet = painter.new_sheet()
+    for i in 0..count {
+        let mask = painter.outline_mask(d, f, be16(d, layers + 4 * i), to_sheet, [])
+        shade(mut sheet, painter.width, mask, .Solid(palette_color(d, f, be16(d, layers + 4 * i + 2), 1.0, text_color)))
+    }
+    if paint != 0 {
+        let mask: Vec<f32> = if clip is .Some(b) { painter.box_mask(b, to_sheet, []) } else { [] }
+        painter.paint(d, f, paint, to_sheet, mask, mut sheet, 0)
+    }
+    .Some(ColorGlyph {
+        image: to_pixels(sheet, painter.width, painter.height)
+        left: rect.x.to_f64() / ppem
+        top: rect.y.to_f64() / ppem
+        width: rect.w.to_f64() / ppem
+        height: rect.h.to_f64() / ppem
+    })
+}
+
+priv fn palette_color(d: [u8], f: Face, index: u32, alpha: f64, text_color: raster.Color) -> Rgba {
+    let a = std.num.min(std.num.max(alpha, 0.0), 1.0)
+    if index == 0xFFFF { return rgba_of(text_color, a) }
+    if index >= be16(d, f.cpal.at + 2) { return rgba_of(raster.Color.BLACK, 0.0) }
+    let at = f.cpal.at + off32(d, f.cpal.at + 8) + 4 * (off16(d, f.cpal.at + 12) + index.to_u64())
+    rgba_of(raster.Color.rgba(be8(d, at + 2).to_u8(), be8(d, at + 1).to_u8(), be8(d, at).to_u8(), be8(d, at + 3).to_u8()), a)
+}
+
+pub fn Painter.new_sheet(p: Painter) -> Vec<f32> { Vec.filled<f32>(p.width.to_u64() * p.height.to_u64() * 4, 0.0) }
+
+/// How much of each pixel a shape covers, within `mask`. An empty mask stands for one that covers everything.
+pub fn Painter.path_mask(mut p: Painter, path: geo.Path, m: geo.Affine, mask: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let list = raster.List.new()
+    list.fill(path, .NonZero, raster.Color.WHITE)
+    let whole = [p.shape.rect()]
+    p.renderer.render(list, m, mut p.shape, whole, .Some(raster.Color.TRANSPARENT), p.images, p.lists, raster.NoGlyphs {})
+    let out: Vec<f32> = []
+    for i in 0..p.width.to_u64() * p.height.to_u64() {
+        let covered = p.shape.data[4 * i + 3].to_f32() / 255.0
+        out.push(if mask.len() == 0 { covered } else { covered * mask[i] })
+    }
+    out
+}
+
+pub fn Painter.outline_mask(mut p: Painter, d: [u8], f: Face, glyph: u32, m: geo.Affine, mask: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let path = glyph_outline(d, f, glyph)
+    p.path_mask(path, m, mask)
+}
+
+pub fn Painter.box_mask(mut p: Painter, b: geo.Bounds, m: geo.Affine, mask: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let path = geo.Path.new()
+    path.move_to(b.x1, b.y1)
+    path.line_to(b.x2, b.y1)
+    path.line_to(b.x2, b.y2)
+    path.line_to(b.x1, b.y2)
+    path.close()
+    p.path_mask(path, m, mask)
+}
+
+/// Draws the paint at `at` and everything under it onto `sheet`. `m` goes from the paint's units to pixels.
+pub fn Painter.paint(
+    mut p: Painter, d: [u8], f: Face, at: u64, m: geo.Affine, mask: [f32], mut sheet: Vec<f32>, depth: u32,
+) needs { std.tasks.Tasks } {
+    if p.left == 0 || depth > MAX_PAINT_DEPTH { return }
+    p.left -= 1
+    let format = be8(d, at)
+    if format == 1 {
+        let list = f.colr.at + off32(d, f.colr.at + 18)
+        for i in 0..be8(d, at + 1).to_u64() {
+            let layer = off32(d, at + 2) + i
+            if layer >= off32(d, list) { return }
+            p.paint(d, f, list + off32(d, list + 4 + 4 * layer), m, mask, mut sheet, depth + 1)
+        }
+        return
+    }
+    if format >= 2 && format <= 9 {
+        if read_shading(d, f, at, m, p.text_color) is .Some(shading) { shade(mut sheet, p.width, mask, shading) }
+        return
+    }
+    if format == 10 {
+        let inside = p.outline_mask(d, f, be16(d, at + 4), m, mask)
+        p.paint(d, f, at + be24(d, at + 1).to_u64(), m, inside, mut sheet, depth + 1)
+        return
+    }
+    if format == 11 {
+        let glyph = be16(d, at + 1)
+        let base = base_paint(d, f.colr.at, glyph)
+        if base == 0 { return }
+        if clip_box(d, f.colr.at, glyph) is .Some(b) {
+            let inside = p.box_mask(b, m, mask)
+            p.paint(d, f, base, m, inside, mut sheet, depth + 1)
+        } else {
+            p.paint(d, f, base, m, mask, mut sheet, depth + 1)
+        }
+        return
+    }
+    if format == 32 {
+        let below = p.new_sheet()
+        p.paint(d, f, at + be24(d, at + 5).to_u64(), m, [], mut below, depth + 1)
+        let above = p.new_sheet()
+        p.paint(d, f, at + be24(d, at + 1).to_u64(), m, [], mut above, depth + 1)
+        composite(mut below, above, be8(d, at + 4))
+        lay_over(mut sheet, below, mask)
+        return
+    }
+    if paint_transform(d, at) is .Some(own) {
+        p.paint(d, f, at + be24(d, at + 1).to_u64(), m.then_inner(own), mask, mut sheet, depth + 1)
+    }
+}
+
+@inline priv fn fraction(d: [u8], at: u64) -> f64 { int16(d, at).to_f64() / 16384.0 }
+@inline priv fn fixed(d: [u8], at: u64) -> f64 { be32(d, at).to_i32().to_f64() / 65536.0 }
+
+priv fn about(own: geo.Affine, x: f64, y: f64) -> geo.Affine {
+    geo.Affine.translation(x, y).then_inner(own).then_inner(geo.Affine.translation(-x, -y))
+}
+
+priv fn skew(x: f64, y: f64) -> geo.Affine {
+    geo.Affine { b: std.f64.tan(y * std.f64.PI), c: -std.f64.tan(x * std.f64.PI) }
+}
+
+/// What the paints that only move, scale, turn or skew another do. Odd formats are the variable twins of even ones.
+priv fn paint_transform(d: [u8], at: u64) -> Option<geo.Affine> {
+    let a = at + 4
+    match be8(d, at) {
+        12 | 13 => {
+            let matrix = at + be24(d, a).to_u64()
+            .Some(geo.Affine {
+                a: fixed(d, matrix), b: fixed(d, matrix + 4), c: fixed(d, matrix + 8), d: fixed(d, matrix + 12), e: fixed(d, matrix + 16)
+                f: fixed(d, matrix + 20)
+            })
+        }
+        14 | 15 => .Some(geo.Affine.translation(int16(d, a).to_f64(), int16(d, a + 2).to_f64()))
+        16 | 17 => .Some(geo.Affine.scaling(fraction(d, a), fraction(d, a + 2)))
+        18 | 19 => .Some(about(geo.Affine.scaling(fraction(d, a), fraction(d, a + 2)), int16(d, a + 4).to_f64(), int16(d, a + 6).to_f64()))
+        20 | 21 => .Some(geo.Affine.scaling(fraction(d, a), fraction(d, a)))
+        22 | 23 => .Some(about(geo.Affine.scaling(fraction(d, a), fraction(d, a)), int16(d, a + 2).to_f64(), int16(d, a + 4).to_f64()))
+        24 | 25 => .Some(geo.Affine.rotation(fraction(d, a) * std.f64.PI))
+        26 | 27 => .Some(about(geo.Affine.rotation(fraction(d, a) * std.f64.PI), int16(d, a + 2).to_f64(), int16(d, a + 4).to_f64()))
+        28 | 29 => .Some(skew(fraction(d, a), fraction(d, a + 2)))
+        30 | 31 => .Some(about(skew(fraction(d, a), fraction(d, a + 2)), int16(d, a + 4).to_f64(), int16(d, a + 6).to_f64()))
+        _ => .None
+    }
+}
+
+priv fn include_outline(mut bounds: Option<geo.Bounds>, d: [u8], f: Face, glyph: u32, m: geo.Affine) {
+    let points: Vec<geo.Point> = []
+    for seg in glyph_outline(d, f, glyph).segs {
+        match seg {
+            .Move(p) | .Line(p) => points.push(m.apply(p))
+            .Quad { c, p } => {
+                points.push(m.apply(c))
+                points.push(m.apply(p))
+            }
+            .Cubic { c1, c2, p } => {
+                points.push(m.apply(c1))
+                points.push(m.apply(c2))
+                points.push(m.apply(p))
+            }
+            .Close => ()
+        }
+    }
+    if points.is_empty() { return }
+    let own = geo.Bounds.of_points(points)
+    bounds = .Some(if bounds is .Some(b) { b.union(own) } else { own })
+}
+
+/// Grows `bounds` by the outlines a paint fills, for fonts that don't say how large a glyph is.
+priv fn include_paint(mut bounds: Option<geo.Bounds>, mut left: u32, d: [u8], f: Face, at: u64, m: geo.Affine, depth: u32) {
+    if left == 0 || depth > MAX_PAINT_DEPTH { return }
+    left -= 1
+    let format = be8(d, at)
+    if format == 1 {
+        let list = f.colr.at + off32(d, f.colr.at + 18)
+        for i in 0..be8(d, at + 1).to_u64() {
+            let layer = off32(d, at + 2) + i
+            if layer < off32(d, list) { include_paint(mut bounds, mut left, d, f, list + off32(d, list + 4 + 4 * layer), m, depth + 1) }
+        }
+    } else if format == 10 {
+        include_outline(mut bounds, d, f, be16(d, at + 4), m)
+    } else if format == 11 {
+        let base = base_paint(d, f.colr.at, be16(d, at + 1))
+        if base != 0 { include_paint(mut bounds, mut left, d, f, base, m, depth + 1) }
+    } else if format == 32 {
+        include_paint(mut bounds, mut left, d, f, at + be24(d, at + 1).to_u64(), m, depth + 1)
+        include_paint(mut bounds, mut left, d, f, at + be24(d, at + 5).to_u64(), m, depth + 1)
+    } else if paint_transform(d, at) is .Some(own) {
+        include_paint(mut bounds, mut left, d, f, at + be24(d, at + 1).to_u64(), m.then_inner(own), depth + 1)
+    }
+}

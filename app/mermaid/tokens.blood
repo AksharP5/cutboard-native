@@ -26,6 +26,15 @@ fn Scan.emit<K: std.Copy, S>(mut l: Scan<K, S>, kind: K, end: u64) -> bool {
     true
 }
 
+/// A token up to `end` that reads as `text`.
+fn Scan.emit_as<K: std.Copy, S>(mut l: Scan<K, S>, kind: K, text: str, end: u64) -> bool {
+    l.out.kinds.push(kind.clone())
+    l.out.texts.push(text[..].clone())
+    l.out.starts.push(l.p)
+    l.p = end
+    true
+}
+
 /// A token of the next `len` bytes.
 fn Scan.take<K: std.Copy, S>(mut l: Scan<K, S>, kind: K, len: u64) -> bool { l.emit(kind, l.p + len) }
 
@@ -74,6 +83,16 @@ fn Scan.keyword<K: std.Copy, S>(mut l: Scan<K, S>, words: [(str, K)]) -> bool {
     false
 }
 
+/// Whether `word`, in lower case, is at the current place in either case.
+fn Scan.sees_word<K, S>(l: Scan<K, S>, word: str) -> bool { word_at(l.src, word, l.p) }
+
+/// The end of white space that follows `word`, or 0 when it isn't there in either case with space after it.
+fn Scan.spaced<K, S>(l: Scan<K, S>, word: str) -> u64 {
+    if !l.sees_word(word) { return 0 }
+    let e = l.past_space(word.len())
+    if e > l.p + word.len() { e } else { 0 }
+}
+
 /// The next `stop` from the current place, or the end of the text.
 fn Scan.until<K, S>(l: Scan<K, S>, stop: str) -> u64 { index_or_end(l.src, stop, l.p) }
 
@@ -103,12 +122,14 @@ fn Scan.direction<K: std.Copy, S>(mut l: Scan<K, S>, mut failed: u64, words: [(s
 }
 
 /// The name Mermaid's grammar gives a token, as its messages show it, from how its variant shows: `ClassToken.ClassDiagram` is `CLASS_DIAGRAM`, and
-/// the ones it writes in lower case stay so.
+/// the ones it writes in lower case stay so. Words that would read as another token's name end in `Kw`.
 priv fn grammar_name(shown: str) -> str {
     let variant = shown[(last_index_of(shown, ".") + 1).to_u64()..]
     if variant == "End" { return "$$end" }
     if variant == "EndKw" { return "END" }
-    let lower = variant.starts_with("Acc") || variant.starts_with("Direction")
+    if variant == "Connector" { return "-->" }
+    if variant.ends_with("Kw") { return "${std.text.lower(variant[..1])}${variant[1..variant.len() - 2]}" }
+    let lower = variant.starts_with("Acc") || variant.starts_with("Direction") || variant == "LeftOf" || variant == "RightOf"
     let out: Vec<u8> = []
     let b: [u8] = variant
     for i in 0..b.len() {

@@ -1,0 +1,286 @@
+/// State diagrams as element skeletons. Port of the converter's `pele/state.ts` and `converter/types/state.ts`.
+namespace mermaid
+
+@derive(Copy, Eq)
+enum StateBoxShape { Plain, Titled, Composite, Start, End, Choice, Fork, Join, Note }
+
+/// A state as Pele drew it.
+struct StateBox {
+    id: str
+    shape: StateBoxShape
+    text: str
+    size: f64
+    area: Area
+    style: BoxStyle
+    color: str
+    /// The line below a title.
+    divider: Option<DrawnLine> = .None
+}
+
+fn Svg.state_box(s: Svg, group: u64, composite: bool) -> Option<StateBox> {
+    let found = s.bounds(group)
+    let .Some(area) = found else { return .None }
+    let described = s.all(group, ".pele-state-description")
+    let shape: StateBoxShape = if composite { .Composite } else if described.is_empty() { .Plain } else { .Titled }
+    if !composite {
+        for (name, own) in [("pele-state-start", StateBoxShape.Start), ("pele-state-end", .End), ("pele-state-choice", .Choice), ("pele-state-fork", .Fork), ("pele-state-join", .Join), ("pele-note", .Note)] {
+            if s.has_class(group, name) {
+                shape = own
+                break
+            }
+        }
+    }
+    let label = s.first(group, ".pele-label, .pele-cluster-label")
+    let lines = s.text_lines(label)
+    if shape is .Titled { for element in described { lines.append_move(s.text_lines(element)) } }
+    let divider = NONE
+    if shape is .Titled | .Composite {
+        for child in s.children(group) { if divider == NONE && s.tag(child) == "path" && s.attr(child, "class").is_empty() && s.attr(child, "fill") == "none" { divider = child } }
+    }
+    let rules = if divider == NONE { [] } else { s.path_lines(divider) }
+    .Some(StateBox {
+        id: s.attr(group, "data-id"), shape, text: join(lines, "\n"), size: if label == NONE { FONT_SIZE } else { s.font_size(label, FONT_SIZE) }, area
+        style: s.box_style(s.first(group, "rect, circle, polygon, path")), color: s.label_color(label), divider: if rules.is_empty() { .None } else { .Some(rules[0].clone()) }
+    })
+}
+
+/// How far a point is from a box's outline, inside or out.
+priv fn distance_to_outline(p: geo.Point, a: Area) -> f64 {
+    let right = a.x + a.width
+    let bottom = a.y + a.height
+    if p.x >= a.x && p.x <= right && p.y >= a.y && p.y <= bottom { return geo.js.min(geo.js.min(p.x - a.x, right - p.x), geo.js.min(p.y - a.y, bottom - p.y)) }
+    area_distance(p, a)
+}
+
+/// The state whose outline a transition's end touches, the smallest if many.
+priv fn state_at(p: geo.Point, boxes: [StateBox]) -> u64 {
+    let best = NONE
+    let least = 0.0
+    for i in 0..boxes.len() {
+        let a = boxes[i].area
+        let distance = distance_to_outline(p, a)
+        if best == NONE || distance < least - 0.5 || distance < least + 0.5 && a.width * a.height < boxes[best].area.width * boxes[best].area.height {
+            best = i
+            least = distance
+        }
+    }
+    best
+}
+
+/// `measureLabelLineWidthAtFontSize`.
+priv fn label_line_width(text: str, size: f64) -> f64 needs { Widths } { Widths.width(text, size, 0, .Excalifont) }
+
+/// How many lines a line takes in a width, as `wrapLabelLine` breaks it.
+priv fn wrapped_line_count(line: str, size: f64, max: f64) -> u64 needs { Widths } {
+    if trim_view(line).is_empty() || label_line_width(line, size) <= max { return 1 }
+    let count: u64 = 0
+    let current = ""
+    for word in rx("\\s+").split(line) {
+        if word.is_empty() { continue }
+        let parts: Vec<str> = []
+        if label_line_width(word, size) <= max {
+            parts.push(word.clone())
+        } else {
+            let part = ""
+            let i: u64 = 0
+            while i < word.len() {
+                let c = word[i..i + char_len(word, i)]
+                i += c.len()
+                if !part.is_empty() && label_line_width("$part$c", size) > max {
+                    parts.push(part)
+                    part = ""
+                }
+                part.push(c)
+            }
+            if !part.is_empty() { parts.push(part) }
+        }
+        for k in 0..parts.len() {
+            let candidate = if current.is_empty() { parts[k].clone() } else { "$current${if k == 0 { " " } else { "" }}${parts[k]}" }
+            if label_line_width(candidate, size) <= max {
+                current = candidate
+                continue
+            }
+            if !current.is_empty() { count += 1 }
+            current = parts[k].clone()
+        }
+    }
+    count + 1
+}
+
+const LEAST_STATE_SIZE: f64 = 14.0
+
+/// `getNodeLabelFontSize`: the largest size at which a label fits its box.
+fn StateBox.label_size(b: StateBox) -> f64 needs { Widths } {
+    let width = geo.js.max(1.0, b.area.width - TEXT_PADDING)
+    let height = geo.js.max(1.0, b.area.height - TEXT_PADDING)
+    let lines = split(b.text, "\n")
+    if lines.len() > 1 && widest_line(b.text, b.size) <= width { return b.size }
+    let size = b.size
+    while size >= LEAST_STATE_SIZE {
+        let count: u64 = 0
+        for line in lines { count += wrapped_line_count(line, size, width) }
+        if count.to_f64() * size * EXCALIDRAW_LINE <= height { return size }
+        size -= 1.0
+    }
+    if lines.len() == 1 { b.size } else { LEAST_STATE_SIZE }
+}
+
+fn StateBox.label(b: StateBox) -> Option<model.Skeleton> needs { Widths } {
+    if b.shape is .Start | .End | .Choice | .Fork | .Join || b.text.is_empty() { return .None }
+    let out = label_skeleton(b.text, b.label_size(), b.color)
+    out.vertical_align = .Some(if b.shape is .Titled | .Composite { .Top } else { .Middle })
+    .Some(out)
+}
+
+/// `createContainerElement`.
+fn StateBox.container(b: StateBox) -> model.Skeleton needs { Widths } {
+    let e = skeleton(if b.shape is .Choice { .Diamond } else if b.shape is .Start | .End { .Ellipse } else { .Rectangle }, b.area)
+    e.id = .Some(b.id.clone())
+    if b.shape is .End { e.group_ids = .Some(["state_end_group_${b.id}"]) }
+    if !(b.shape is .Composite) && b.label() is .Some(label) { e.label = .Some(Box.new(label.clone())) }
+    // These are drawn above the transitions, unlike composites, which are behind them.
+    if b.shape is .Plain | .Titled | .Choice | .Note {
+        e.background_color = .Some(NODE_FILL)
+        e.fill_style = .Some(.Solid)
+    }
+    paint(mut e, b.style)
+    if b.shape is .Plain | .Titled | .Composite { e.roundness = .Some(.Some(model.Roundness { ty: 3 })) }
+    if b.shape is .Start | .Fork | .Join {
+        e.background_color = .Some(color_or(b.style.fill, color_or(b.style.stroke, "#000000")))
+        e.stroke_color = .Some(color_or(b.style.stroke, color_or(b.style.fill, "#000000")))
+        e.fill_style = .Some(.Solid)
+    }
+    e
+}
+
+/// `createCompositeTitleElement`: a composite's title on an opaque band, in its fill, above the transitions that would otherwise cross it. The
+/// band covers the title area between the box's rounded corners.
+fn StateBox.title(b: StateBox) -> Option<model.Skeleton> needs { Widths } {
+    let found = b.label()
+    let .Some(own) = found else { return .None }
+    let label = own.clone()
+    let a = b.area
+    let stroke = stroke_pixels(b.style) ?? 2.0
+    let size = label.font_size ?? FONT_SIZE
+    let bottom = if b.divider is .Some(line) { line.start.y } else { a.y + split(b.text, "\n").len().to_f64() * size * EXCALIDRAW_LINE + TEXT_PADDING }
+    let least = geo.js.min(a.width, a.height)
+    let corner = if least <= 128.0 { least * 0.25 } else { 32.0 }
+    let width = geo.js.min(a.width - stroke * 2.0, geo.js.max(a.width - corner * 2.0, widest_line(b.text, size) + TEXT_PADDING + 2.0))
+    let e = skeleton(.Rectangle, Area { x: a.x + (a.width - width) / 2.0, y: a.y + stroke + TITLE_CLEARANCE, width, height: geo.js.max(1.0, bottom - a.y - stroke - TITLE_CLEARANCE) })
+    e.id = .Some("${b.id}__title")
+    if label.stroke_color is .None { label.stroke_color = .Some(color_or(b.style.stroke, TEXT_COLOR)) }
+    label.vertical_align = .Some(.Middle)
+    e.label = .Some(Box.new(label))
+    e.stroke_color = .Some("transparent")
+    e.background_color = .Some(color_or(b.style.fill, NODE_FILL))
+    e.fill_style = .Some(.Solid)
+    e.roughness = .Some(0.0)
+    .Some(e)
+}
+
+/// `createDividerLineElement`.
+fn StateBox.divider_line(b: StateBox) -> Option<model.Skeleton> {
+    let .Some(line) = b.divider else { return .None }
+    let e = line_skeleton(line)
+    e.id = .Some("${b.id}__divider")
+    e.stroke_style = .None
+    e.stroke_color = .Some(color_or(b.style.stroke, "#000"))
+    let width = stroke_pixels(b.style) ?? 0.0
+    e.stroke_width = .Some(if width == 0.0 || width.is_nan() { 1.0 } else { width })
+    .Some(e)
+}
+
+/// `createEndStateInnerEllipse`.
+fn StateBox.end_dot(b: StateBox) -> model.Skeleton {
+    let a = b.area
+    let inset = geo.js.max(2.0, geo.js.min(a.width, a.height) * 0.32)
+    let e = skeleton(.Ellipse, Area { x: a.x + inset, y: a.y + inset, width: geo.js.max(1.0, a.width - inset * 2.0), height: geo.js.max(1.0, a.height - inset * 2.0) })
+    let color = color_or(b.style.stroke, color_or(b.style.fill, "#000000"))
+    e.id = .Some("${b.id}__inner")
+    e.group_ids = .Some(["state_end_group_${b.id}"])
+    e.background_color = .Some(color.clone())
+    e.stroke_color = .Some(color)
+    e.fill_style = .Some(.Solid)
+    e.stroke_width = .Some(1.0)
+    e
+}
+
+struct StateTransition { group: u64, route: Vec<geo.Point>, start: u64, end: u64 }
+
+/// Transitions, whose ends are found from where they are drawn, and the labels of those from a state to itself: small loops, which their labels
+/// would cover, so these are put where Pele drew them.
+fn Svg.read_transitions(s: Svg, boxes: [StateBox], p: Parsed, extra: Conf, mut texts: Vec<DrawnText>) -> Vec<model.Skeleton> needs { Widths } {
+    let labels = s.by_id("g.pele-edge-label[data-id]")
+    let samples: Vec<CurveSample> = []
+    let found: Vec<StateTransition> = []
+    for group in s.all(0, "g.pele-edges > g.pele-edge[data-id]") {
+        let read = s.read_edge(group)
+        let .Some(edge) = read else { continue }
+        if edge.route.len() < 2 { continue }
+        let route = lengthen_route_ends(edge.route.clone())
+        let start = state_at(route[0], boxes)
+        let end = state_at(route[route.len() - 1], boxes)
+        if start == NONE || end == NONE { continue }
+        samples.push(CurveSample { path: s.attr(edge.line, "d"), route: route.clone(), is_loop: start == end })
+        found.push(StateTransition { group, route, start, end })
+    }
+    let told = drawn_stepped(samples)
+    let stepped = if told is .Some(t) { t } else { is_stepped_definition(p.text, extra) }
+    let out: Vec<model.Skeleton> = []
+    for t in found {
+        let id = s.attr(t.group, "data-id")
+        // Stepped routes stay orthogonal, but a loop is still a curve.
+        let orthogonal = stepped && is_orthogonal_route(t.route)
+        let label = s.first(labels.get(id), "text")
+        let own = t.start == t.end
+        if label != NONE && own { texts.push(s.text_block(label, FONT_SIZE)) }
+        let note = s.has_class(t.group, "pele-note-edge")
+        let text = if label != NONE && !own { join(s.text_lines(label), "\n") } else { "" }
+        let position: Option<f64> = if label != NONE && !own { s.label_position(t.route, labels.get(id)) } else { .None }
+        let e = route_arrow(if orthogonal { t.route.clone() } else { even_out_route(t.route) }, .None, if note { .None } else { .Some(.Triangle) }, text, position)
+        e.id = .Some(id)
+        e.start_arrowhead = .None
+        e.stroke_color = .Some(color_or(s.style_color(t.group, "stroke"), "#000"))
+        e.stroke_width = .Some(2.0)
+        if note { e.stroke_style = .Some(.Dashed) }
+        if text.is_empty() { e.label = .None }
+        if orthogonal { make_elbow(mut e, e.points ?? []) }
+        e.start = .Some(Box.new(model.Skeleton { id: .Some(boxes[t.start].id.clone()) }))
+        e.end = .Some(Box.new(model.Skeleton { id: .Some(boxes[t.end].id.clone()) }))
+        out.push(e)
+    }
+    out
+}
+
+priv fn convert_state(s: Svg, p: Parsed, extra: Conf) -> Vec<model.Skeleton> needs { Widths } {
+    let boxes: Vec<StateBox> = []
+    for group in s.all(0, "g.pele-cluster.pele-state-composite[data-id]") { if s.state_box(group, true) is .Some(b) { boxes.push(b.clone()) } }
+    for group in s.all(0, "g.pele-nodes > g.pele-node[data-id], g.pele-nodes > g.pele-note[data-id]") { if s.state_box(group, false) is .Some(b) { boxes.push(b.clone()) } }
+    let texts: Vec<DrawnText> = []
+    let arrows = s.read_transitions(boxes, p, extra, mut texts)
+
+    // Composites lie behind the transitions, but their titles and the other states above them.
+    let out: Vec<model.Skeleton> = []
+    for b in boxes { if b.shape is .Composite { out.push(b.container()) } }
+    for divider in s.all(0, "path.pele-divider") {
+        for line in s.path_lines(divider) {
+            let dashed = line.clone()
+            dashed.style = .Some(.Dashed)
+            out.push(line_skeleton(dashed))
+        }
+    }
+    out.append_move(arrows)
+    for b in boxes {
+        if !(b.shape is .Composite) { continue }
+        if b.title() is .Some(e) { out.push(e.clone()) }
+        if b.divider_line() is .Some(e) { out.push(e.clone()) }
+    }
+    for b in boxes {
+        if b.shape is .Composite { continue }
+        out.push(b.container())
+        if b.divider_line() is .Some(e) { out.push(e.clone()) }
+        if b.shape is .End { out.push(b.end_dot()) }
+    }
+    for t in texts { out.push(text_skeleton(t)) }
+    out
+}
