@@ -12,8 +12,31 @@ priv fn glyph_outline(d: [u8], f: Face, glyph: u32) -> geo.Path {
     }
     let points: Vec<OutlinePoint> = []
     push_points(d, f, glyph, 0, mut points)
+    let shift = bearing_shift(d, f, glyph, 0)
+    if shift != 0 { for p in mut points { p.x += shift.to_f64() } }
     trace(points, mut path)
     path
+}
+
+/// A glyph's leftmost point goes where its metrics say it is, or the metrics of the part it takes them from.
+priv fn bearing_shift(d: [u8], f: Face, glyph: u32, depth: u32) -> i32 {
+    let at = glyph_at(d, f, glyph)
+    if at == 0 || depth > MAX_PARTS { return 0 }
+    if int16(d, at) < 0 {
+        let read = at + 10
+        for _ in 0..256 {
+            let flags = be16(d, read)
+            if flags & 0x200 != 0 { return bearing_shift(d, f, be16(d, read + 2), depth + 1) }
+            if flags & 0x20 == 0 { break }
+            read += part_size(flags)
+        }
+    }
+    f.left_bearing(d, glyph) - int16(d, at + 2)
+}
+
+priv fn part_size(flags: u32) -> u64 {
+    let arguments: u64 = if flags & 1 != 0 { 4 } else { 2 }
+    4 + arguments + (if flags & 8 != 0 { 2 } else if flags & 0x40 != 0 { 4 } else if flags & 0x80 != 0 { 8 } else { 0 })
 }
 
 @derive(Copy)
