@@ -1,0 +1,76 @@
+/// Elbow arrows against `oracle/arrows-elbow.ts`: every arrow goes through a series of updates and is compared
+/// after each.
+namespace shape
+
+/// The segment ending at point `index`, moved sideways by `by`.
+fn displaced_segment(arrow: model.Element, index: u64, by: f64) -> model.FixedSegment {
+    let a = arrow.points[index - 1]
+    let b = arrow.points[index]
+    if (a.x - b.x).abs() > (a.y - b.y).abs() {
+        return model.FixedSegment { index, start: geo.pt(a.x, a.y + by), end: geo.pt(b.x, a.y + by) }
+    }
+    model.FixedSegment { index, start: geo.pt(a.x + by, a.y), end: geo.pt(a.x + by, b.y) }
+}
+
+test "elbow arrows route as upstream does" {
+    provide { std.sys.SystemFs } {
+        let source: str = std.sys.Fs.read_text("app/shape/fixtures/elbow.json")?
+        let doc = std.json.Cursor.new(source)
+        let cases = doc.field("cases")?
+        let n: u64 = 0
+        let checked: u64 = 0
+        while cases.next_elem()? is .Some(c) {
+            let scene = arrow_scene_of(c.field("elements")?)
+            let arrow = number_of(c.field("arrow")?).to_u64()
+            let steps = c.field("steps")?
+            let step: u64 = 0
+            while steps.next_elem()? is .Some(row) {
+                let name = row.index(0)?.as_str()?
+                let label = "$n.$step $name"
+                step += 1
+                if name == "shape" {
+                    let _ = mutate_element(mut scene, number_of(row.index(1)?).to_u64(), update_of(row.index(2)?))
+                    continue
+                }
+                let args = row.index(1)?
+                if name == "route" {
+                    let u = update_of(args)
+                    scene.elements[arrow].start_arrowhead = u.start_arrowhead ?? .None
+                    scene.elements[arrow].end_arrowhead = u.end_arrowhead ?? .None
+                    let version = scene.elements[arrow].version
+                    if update_elbow_arrow_route(scene.elements[arrow], scene) is .Some(route) { let _ = scene.mutate(arrow, move route) }
+                    scene.elements[arrow].version = version
+                    check_state(label, scene, arrow, row.index(2)?)
+                } else {
+                    let u = update_of(args)
+                    if optional_field(args, "fix") is .Some(s) {
+                        let at = numbers_of(s)
+                        let fixed = displaced_segment(scene.elements[arrow], at[0].to_u64(), at[1])
+                        let list = [s for s in scene.elements[arrow].fixed_segments ?? [] if s.index != fixed.index]
+                        list.push(fixed)
+                        list.sort_by({ a, b => if a.index < b.index { .Less } else { .Greater } })
+                        u.fixed_segments = .Some(.Some(move list))
+                    }
+                    if number_field(args, "release") is .Some(out) {
+                        let list = scene.elements[arrow].fixed_segments.clone() ?? []
+                        let _ = list.remove(out.to_u64())?
+                        u.fixed_segments = .Some(.Some(move list))
+                    }
+                    let options = elbow_options_of(row.index(2)?)
+                    let is_empty = u.points.is_none() && u.fixed_segments.is_none()
+                    let _ = if is_empty { renormalize_elbow_arrow(mut scene, arrow) } else { mutate_element(mut scene, arrow, move u, options) }
+                    check_state(label, scene, arrow, row.index(3)?)
+                }
+                checked += 1
+            }
+            n += 1
+        }
+        assert n > 300 && checked > 2000
+        let rows = doc.field("validate")?
+        while rows.next_elem()? is .Some(row) {
+            let points = points_of(row.index(0)?)
+            assert validate_elbow_points(points) == row.index(1)?.as_bool()?
+            assert validate_elbow_points(points, 0.1) == row.index(2)?.as_bool()?
+        }
+    }
+}
