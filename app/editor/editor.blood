@@ -1,0 +1,439 @@
+/// The headless editor. Port of the `App` class (`components/App.tsx`): one struct with the document, the state and
+/// whatever a gesture in progress needs. Events go in through `Editor.handle`, time through `Editor.tick`, and what
+/// only the outside can do comes out as `Request`s. See `docs/architecture.md` for how the files divide the work.
+namespace editor
+
+pub linear struct Editor {
+    pub scene: model.Scene
+    pub state: model.AppState
+    pub files: model.Files
+    /// `imageCache`: the natural size of each decoded image, by file id.
+    pub image_sizes: Map<str, geo.Size>
+    pub library: Vec<model.LibraryItem>
+    pub store: history.Store
+    pub history: history.History
+    pub fonts: typeface.Fonts
+    /// What the outside knows and tells the editor: device, panels.
+    pub ui: Ui
+
+    /// Milliseconds since 1970 of the event being handled.
+    pub now: f64
+    pub cursor: ToolCursor
+    pub press: Option<Press>
+    pub pointers: Pointers
+    pub modifiers: HeldModifiers
+    pub touch: TouchGesture
+    pub pan: Pan
+    pub viewport: ViewportMotion
+    pub trails: Trails
+    /// `elementsPendingErasure`.
+    pub pending_erasure: Set<str>
+
+    // the state of each tool, owned by the file of the same name
+    pub text_tool: TextTool
+    pub text_editor: TextEditor
+    pub linear_tool: LinearTool
+    pub flowchart: Flowchart
+    pub draw_shape: DrawShape
+    pub ellipse_arc: EllipseArcTool
+    pub bucket_fill: BucketFill
+    pub duplicate: Duplicate
+    pub links: Links
+    pub clipboard: Clipboard
+
+    // caches
+    pub bounds: shape.BoundsCache
+    pub selected: model.SelectedElements
+    pub snap: shape.SnapCache
+
+    priv requests: Vec<Request>
+    priv next_request: u32
+    priv timers: Vec<Timer>
+    priv deferred: Vec<Deferred>
+    priv seen: Seen
+}
+
+@derive(Copy, Eq, Show) pub enum FormFactor { Desktop, Tablet, Phone }
+
+/// What the outside measured or shows by itself.
+pub struct Ui {
+    pub form_factor: FormFactor = .Desktop
+    pub is_touch_screen: bool = false
+    /// `userAgent.isMobileDevice`.
+    pub is_mobile_device: bool = false
+    /// How far the visible panels reach into the canvas from each edge.
+    pub insets: model.Offsets = model.Offsets {}
+    /// `convertElementTypePopupAtom`: the panel that changes the shape of the selection is open.
+    pub shape_switch: bool = false
+    /// `activeConfirmDialogAtom` is asking whether to clear the canvas.
+    pub clear_canvas_confirm: bool = false
+    /// The colour picker on the screen is open, for the stroke or the background.
+    pub eye_dropper: Option<EyeDropper> = .None
+}
+
+@derive(Copy, Eq, Show) pub enum EyeDropper { Stroke, Background, BucketFill }
+
+/// The last events of the pointer that later ones are compared with.
+pub struct Pointers {
+    pub down: Option<Pointer> = .None
+    pub down_at: f64 = 0.0
+    pub up: Option<Pointer> = .None
+    pub up_at: f64 = 0.0
+    pub up_is_double_click: bool = false
+    pub moved: Option<Pointer> = .None
+    /// `lastPointerMoveCoords`, in the scene.
+    pub coords: Option<geo.Point> = .None
+    /// `viewport.lastPosition`, in the window.
+    pub position: geo.Point = geo.Point.ZERO
+    /// `lastCompletedCanvasClicks`: the last two, in the window.
+    pub clicks: Vec<geo.Point> = []
+}
+
+/// `HeldModifiers`: kept for hints, and to tell what a still pointer would do.
+@derive(Copy, Eq, Show)
+pub struct HeldModifiers { pub alt: bool = false, pub shift: bool = false, pub command: bool = false }
+
+/// What happens after a while (`setTimeout`). Each kind has at most one timer.
+@derive(Copy, Eq, Show)
+pub enum TimerKind {
+    /// `resetShouldCacheIgnoreZoomDebounced`.
+    SettleZoom
+    /// `snapBackDebounced`: the viewport returns inside its bounds.
+    SnapBack
+    /// `resetTapTwice`.
+    ForgetTap
+    /// Opens the context menu under a finger that stays put.
+    LongPress
+    /// Ends a wheel gesture.
+    WheelEnd
+    ToastEnd
+}
+
+@derive(Copy)
+priv struct Timer { kind: TimerKind, due: f64 }
+
+/// What runs right after the event being handled and its commit (`setTimeout(…, 0)`, `queueMicrotask`), followed by
+/// another commit.
+pub enum Deferred {
+    Perform(Action)
+    /// Ends text editing if the editor that was open is still the one open.
+    SubmitText { session: u64 }
+    Handle(Event)
+}
+
+/// What the last commit saw, to notice changes (`prevState` of `componentDidUpdate`).
+priv struct Seen {
+    tool: model.ToolType = .Selection
+    theme: model.Theme = .Light
+    background: str = ""
+    viewport: (f64, f64, f64) = (0.0, 0.0, 1.0)
+    view_mode: bool = false
+    linking: bool = false
+    /// What `scrolledOutside` was computed for.
+    outside_of: (u64, f64, f64, f64, f64, f64) = (0xffff_ffff_ffff_ffff, 0.0, 0.0, 1.0, 0.0, 0.0)
+    is_outside: bool = false
+}
+
+/// `scene` should have been restored. Its `env` is the only source of random numbers.
+pub fn Editor.new(move scene: model.Scene, move state: model.AppState, move fonts: typeface.Fonts) -> Editor {
+    Editor {
+        scene: move scene
+        state: move state
+        files: model.Files.new()
+        image_sizes: Map.new()
+        library: []
+        store: history.Store {}
+        history: history.History {}
+        fonts: move fonts
+        ui: Ui {}
+        now: 0.0
+        cursor: ToolCursor {}
+        press: .None
+        pointers: Pointers {}
+        modifiers: HeldModifiers {}
+        touch: TouchGesture {}
+        pan: Pan {}
+        viewport: ViewportMotion {}
+        trails: Trails {}
+        pending_erasure: Set.new()
+        text_tool: TextTool {}
+        text_editor: TextEditor {}
+        linear_tool: LinearTool {}
+        flowchart: Flowchart {}
+        draw_shape: DrawShape {}
+        ellipse_arc: EllipseArcTool {}
+        bucket_fill: BucketFill {}
+        duplicate: Duplicate {}
+        links: Links {}
+        clipboard: Clipboard {}
+        bounds: shape.BoundsCache.new()
+        selected: model.SelectedElements.new()
+        snap: shape.SnapCache.new()
+        requests: []
+        next_request: 1
+        timers: []
+        deferred: []
+        seen: Seen {}
+    }
+}
+
+/// Gives back the fonts, which have to be closed.
+pub fn Editor.close(move e: Editor) -> typeface.Fonts {
+    let Editor { fonts, .. } = move e
+    fonts
+}
+
+/// Takes one event through, and everything that follows from it. `now` is in milliseconds since 1970 and never goes
+/// back.
+pub fn Editor.handle(mut e: Editor, move event: Event, now: f64) -> Vec<Request> {
+    e.start(now)
+    dispatch(mut e, move event)
+    e.settle()
+    std.mem.take(mut e.requests)
+}
+
+/// Runs an action for a button, a menu, a shortcut of `chrome`, the CLI or an agent.
+pub fn Editor.run(mut e: Editor, move action: Action, source: ActionSource, now: f64) -> (Outcome, Vec<Request>) {
+    e.start(now)
+    let outcome = perform(mut e, move action, source)
+    e.settle()
+    (outcome, std.mem.take(mut e.requests))
+}
+
+/// Timers that are due and one step of every animation. Call it at `next_deadline`, and on every frame while
+/// `is_animating`.
+pub fn Editor.tick(mut e: Editor, now: f64) -> Vec<Request> {
+    e.start(now)
+    while true {
+        let .Some(i) = e.timers.find_index { t => t.due <= now } else { break }
+        let kind = e.timers[i].kind
+        e.timers.remove(i)
+        fire(mut e, kind)
+        e.settle()
+    }
+    animate_viewport(mut e)
+    animate_trails(mut e)
+    e.settle()
+    std.mem.take(mut e.requests)
+}
+
+pub fn Editor.next_deadline(e: Editor) -> Option<f64> {
+    let next: Option<f64> = .None
+    for t in e.timers {
+        if t.due < (next ?? std.f64.INFINITY) { next = .Some(t.due) }
+    }
+    next
+}
+
+pub fn Editor.is_animating(e: Editor) -> bool { e.viewport.is_animating() || e.trails.is_animating() }
+
+/// Starts the timer over, as a debounced function does.
+pub fn Editor.set_timer(mut e: Editor, kind: TimerKind, after: f64) {
+    e.clear_timer(kind)
+    e.timers.push(Timer { kind, due: e.now + after })
+}
+
+pub fn Editor.clear_timer(mut e: Editor, kind: TimerKind) { e.timers.retain { t => t.kind != kind } }
+
+pub fn Editor.has_timer(e: Editor, kind: TimerKind) -> bool { e.timers.any { t => t.kind == kind } }
+
+pub fn Editor.defer(mut e: Editor, move task: Deferred) { e.deferred.push(move task) }
+
+pub fn Editor.request(mut e: Editor, move r: Request) { e.requests.push(move r) }
+
+/// The number of a request that will be answered.
+pub fn Editor.next_id(mut e: Editor) -> u32 {
+    let id = e.next_request
+    e.next_request += 1
+    id
+}
+
+priv fn Editor.start(mut e: Editor, now: f64) {
+    e.now = now
+    e.scene.env.now = now
+}
+
+/// Commits, then runs what was put off, until there is nothing left.
+priv fn Editor.settle(mut e: Editor) {
+    commit(mut e)
+    while e.deferred.len() > 0 {
+        let task = e.deferred.remove(0)
+        match move task {
+            .Perform(action) => { let _ = perform(mut e, move action, .Api) }
+            .SubmitText { session } => submit_text_session(mut e, session)
+            .Handle(event) => dispatch(mut e, move event)
+        }
+        commit(mut e)
+    }
+    let css = e.cursor.shown
+    if e.cursor.sent != css {
+        e.cursor.sent = css
+        e.requests.push(.SetCursor(css))
+    }
+}
+
+priv fn fire(mut e: Editor, kind: TimerKind) {
+    match kind {
+        .SettleZoom => { e.state.should_cache_ignore_zoom = false }
+        .SnapBack => snap_back(mut e)
+        .ForgetTap => { e.touch.tapped_twice_at = .None }
+        .LongPress => long_press(mut e)
+        .WheelEnd => end_wheel_gesture(mut e)
+        .ToastEnd => { e.state.toast = .None }
+    }
+}
+
+/// `componentDidUpdate`: what follows from a change of state, and the commit of the store. What it changes itself is
+/// seen by the next round, as upstream's nested `setState` is.
+priv fn commit(mut e: Editor) {
+    for _ in 0..8 {
+        let after = follow_ups(mut e)
+        e.store.commit(mut e.history, e.scene, e.state)
+        if after.is_empty() { return }
+        for f in move after { apply_follow_up(mut e, move f) }
+    }
+}
+
+priv enum FollowUp {
+    ExportTheme(bool)
+    WelcomeScreen
+    SelectionTool
+    HideLinkPopup
+    ClearLinkHover
+    Deselect(Vec<str>)
+    ForgetEditedText
+    ScrolledOutside(bool)
+    EndInteraction
+    RefreshTextTool
+    CancelTextTool
+}
+
+priv fn follow_ups(mut e: Editor) -> Vec<FollowUp> {
+    let out: Vec<FollowUp> = []
+    if e.seen.view_mode != e.state.view_mode_enabled {
+        e.seen.view_mode = e.state.view_mode_enabled
+        if e.state.view_mode_enabled { out.push(.EndInteraction) }
+    }
+    let is_dark = e.state.theme is .Dark
+    if e.state.export_with_dark_mode != (e.ui_export_theme() ?? is_dark) { out.push(.ExportTheme(!e.state.export_with_dark_mode)) }
+    if !e.state.show_welcome_screen && e.scene.elements.is_empty() { out.push(.WelcomeScreen) }
+
+    let tool = e.state.active_tool.ty
+    let was = e.seen.tool
+    e.seen.tool = tool
+    if was is .Text && !(tool is .Text) { out.push(.CancelTextTool) }
+    let viewport = (e.state.scroll_x, e.state.scroll_y, e.state.zoom)
+    if viewport != e.seen.viewport {
+        e.seen.viewport = viewport
+        if tool is .Text { out.push(.RefreshTextTool) }
+    }
+    if tool is .Eraser && e.state.selected_element_ids.len() > 0 { out.push(.SelectionTool) }
+    if e.seen.theme != e.state.theme || e.seen.background != e.state.current_item_background_color {
+        e.seen.theme = e.state.theme
+        e.seen.background = e.state.current_item_background_color.clone()
+        if tool is .Eraser | .BucketFill { apply_tool_cursor(mut e, tool) }
+    }
+    if was is .Selection && !(tool is .Selection) && !(e.state.show_hyperlink_popup is .Hidden) { out.push(.HideLinkPopup) }
+    if was is .Eraser && !(tool is .Eraser) { e.trails.eraser.end_path(e.now) }
+    let linking = e.is_linking()
+    if linking != e.seen.linking {
+        e.seen.linking = linking
+        out.push(.ClearLinkHover)
+    }
+    if e.state.selected_linear_element is .Some(editing) {
+        if editing.is_editing && !e.state.selected_element_ids.contains(editing.element_id) {
+            e.deferred.push(.Perform(.Finalize(FinalizeInput { only_if_editing: true })))
+        }
+    }
+    let stale = [id.clone() for id in e.state.selected_element_ids.items_view() if e.scene.get(id).is_none()]
+    if stale.len() > 0 { out.push(.Deselect(move stale)) }
+    if e.state.editing_text_element is .Some(id) {
+        if e.scene.get(id).is_none() { out.push(.ForgetEditedText) }
+    }
+    let outside = if e.state.editing_text_element.is_some() || e.viewport.is_animating() { false } else { is_scrolled_outside(mut e) }
+    if e.state.scrolled_outside != outside { out.push(.ScrolledOutside(outside)) }
+    out
+}
+
+priv fn apply_follow_up(mut e: Editor, move f: FollowUp) {
+    match move f {
+        .ExportTheme(dark) => { e.state.export_with_dark_mode = dark }
+        .WelcomeScreen => { e.state.show_welcome_screen = true }
+        .SelectionTool => { e.state.active_tool = model.update_active_tool(e.state.active_tool, .Selection) }
+        .HideLinkPopup => { e.state.show_hyperlink_popup = .Hidden }
+        .ClearLinkHover => {
+            clear_selection(mut e)
+            e.state.hovered_element_ids.clear()
+        }
+        .Deselect(stale) => {
+            for id in stale { e.state.selected_element_ids.remove(id) }
+        }
+        .ForgetEditedText => { e.state.editing_text_element = .None }
+        .ScrolledOutside(outside) => { e.state.scrolled_outside = outside }
+        .EndInteraction => terminate_active_interaction(mut e)
+        .RefreshTextTool => text_tool_refresh(mut e)
+        .CancelTextTool => text_tool_cancel(mut e)
+    }
+}
+
+/// Nothing of the drawing is in view, though there is one. Costs the scene only after something changed, and then up
+/// to the first visible element.
+priv fn is_scrolled_outside(mut e: Editor) -> bool {
+    let key = (e.scene.nonce, e.state.scroll_x, e.state.scroll_y, e.state.zoom, e.state.width, e.state.height)
+    if e.seen.outside_of == key { return e.seen.is_outside }
+    e.seen.outside_of = key
+    let view = shape.Viewport.of(e.state).visible_scene_bounds()
+    let has_any = false
+    let is_outside = true
+    for i in 0..e.scene.elements.len() {
+        if e.scene.elements[i].is_deleted { continue }
+        has_any = true
+        let b = e.bounds.bounds(e.scene, i)
+        if view.x1 <= b.x2 && view.y1 <= b.y2 && view.x2 >= b.x1 && view.y2 >= b.y1 {
+            is_outside = false
+            break
+        }
+    }
+    e.seen.is_outside = has_any && is_outside
+    e.seen.is_outside
+}
+
+/// The element link selector is open (`openDialog.name === "elementLinkSelector"`).
+pub fn Editor.is_linking(e: Editor) -> bool {
+    if e.state.open_dialog is .Some(dialog) { dialog is .ElementLinkSelector { .. } } else { false }
+}
+
+/// The selection as positions in z-order (`scene.getSelectedElements`).
+pub fn Editor.selection(mut e: Editor, options: model.SelectionOptions = model.SelectionOptions {}) -> Vec<u64> {
+    e.selected.update(e.scene, e.state.selected_element_ids, options)
+    e.selected.list(options).to_vec()
+}
+
+pub fn Editor.is_selected(e: Editor, id: str) -> bool { e.state.selected_element_ids.contains(id) }
+
+/// `getEffectiveGridSize`: `.None` while the grid is off.
+pub fn Editor.grid_size(e: Editor) -> Option<f64> { if e.state.grid_mode_enabled { .Some(e.state.grid_size) } else { .None } }
+
+/// `getGridPoint` for a pointer: the grid does not hold while Cmd or Ctrl is held.
+pub fn Editor.grid_point(e: Editor, p: geo.Point, mods: Mods) -> geo.Point {
+    get_grid_point(p, if mods.command() { .None } else { e.grid_size() })
+}
+
+/// `getGridPoint`.
+pub fn get_grid_point(p: geo.Point, grid_size: Option<f64>) -> geo.Point {
+    let .Some(size) = grid_size else { return p }
+    if size == 0.0 { return p }
+    geo.pt(geo.js.round(p.x / size) * size, geo.js.round(p.y / size) * size)
+}
+
+/// `isToolLocked`.
+pub fn Editor.is_tool_locked(e: Editor) -> bool { e.state.active_tool.locked }
+
+/// Shows a message for `duration` milliseconds, five seconds when not told (`setToast`).
+pub fn Editor.toast(mut e: Editor, move toast: model.Toast) {
+    let duration = toast.duration ?? DEFAULT_TOAST_TIMEOUT
+    e.state.toast = .Some(move toast)
+    if std.f64.is_finite(duration) { e.set_timer(.ToastEnd, duration) } else { e.clear_timer(.ToastEnd) }
+}
+
+pub const DEFAULT_TOAST_TIMEOUT: f64 = 5000.0
