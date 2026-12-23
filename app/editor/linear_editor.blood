@@ -149,9 +149,9 @@ pub fn drag_linear_editor(mut e: Editor, mut p: Press, pointer: geo.Point, event
 /// `LinearElementEditor.handleBoxSelection`: selects the points of the edited line inside the box.
 pub fn box_select_points(mut e: Editor, event: Pointer) { let _ = shape.handle_box_selection(e.scene, mut e.state, event.mods.shift) }
 
-/// The release, for the selected line: closes loops, binds ends, ends drags.
-pub fn linear_editor_pointer_up(mut e: Editor, mut p: Press, event: Pointer) {
-    let .Some(line) = e.state.selected_linear_element else { return }
+/// The release, for the selected line: closes loops, binds ends, ends drags. `true` when it was finished.
+pub fn linear_editor_pointer_up(mut e: Editor, mut p: Press, event: Pointer) -> bool {
+    let .Some(line) = e.state.selected_linear_element else { return false }
     let is_editing = line.is_editing
     let is_dragging = line.is_dragging
     let is_elbow = line.elbowed
@@ -161,7 +161,7 @@ pub fn linear_editor_pointer_up(mut e: Editor, mut p: Press, event: Pointer) {
     if is_editing && e.state.new_element.is_none() && !holds_focus {
         if !p.box_selected && !is_hit {
             let _ = perform(mut e, .Finalize(FinalizeInput {}), .Api)
-            return
+            return true
         }
         // Finishing would leave the editor, so it goes on from what the release made of it.
         let now = line.clone()
@@ -169,7 +169,7 @@ pub fn linear_editor_pointer_up(mut e: Editor, mut p: Press, event: Pointer) {
         finalize_at(mut e, event, at, p.hit.arrow_label)
         e.state.selected_linear_element = .Some(move now)
         e.state.suggested_binding = .None
-        return
+        return true
     }
 
     // Segments that ended up on one line become one.
@@ -187,14 +187,16 @@ pub fn linear_editor_pointer_up(mut e: Editor, mut p: Press, event: Pointer) {
     } else if is_dragging {
         finalize_at(mut e, event, at, p.hit.arrow_label)
     }
-    if e.state.new_element.is_none() { return }
-    let .Some(i) = e.find(e.state.multi_element) else { return }
-    if !e.scene.elements[i].is_linear() { return }
+    let is_finished = !holds_focus && is_hit && is_dragging
+    if e.state.new_element.is_none() { return is_finished }
+    let .Some(i) = e.find(e.state.multi_element) else { return is_finished }
+    if !e.scene.elements[i].is_linear() { return is_finished }
     if std.mem.take(mut e.state.selected_linear_element) is .Some(now) {
         let points = e.scene.elements[i].points
         now.last_committed_point = .Some(points[points.len() - 1])
         e.state.selected_linear_element = .Some(move now)
     }
+    is_finished
 }
 
 /// `maybeHandleArrowPointlikeDrag`: a modifier changed under a still pointer while an end is placed or dragged.

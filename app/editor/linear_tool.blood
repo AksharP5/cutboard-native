@@ -16,7 +16,10 @@ priv fn finalize_at(mut e: Editor, event: Pointer, at: geo.Point, hit_bound_text
 
 /// `handleLinearElementOnPointerDown`: starts a line, or adds a point to the one being drawn.
 pub fn linear_tool_pointer_down(mut e: Editor, mut p: Press, event: Pointer) {
-    if event.mods.ctrl { e.state.is_binding_enabled = !(e.state.binding_preference is .Enabled) }
+    if event.mods.ctrl {
+        e.state.is_binding_enabled = !(e.state.binding_preference is .Enabled)
+        commit(mut e)
+    }
     if e.find(e.state.multi_element) is .Some(i) { place_point(mut e, p, i, event) } else { start_line(mut e, p, event) }
 }
 
@@ -31,6 +34,7 @@ priv fn place_point(mut e: Editor, p: Press, i: u64, event: Pointer) {
             line.initial_state.last_clicked_point = .None
             e.state.selected_linear_element = .Some(move line)
         }
+        commit(mut e)
         let _ = perform(mut e, .Finalize(FinalizeInput {}), .Api)
         return
     }
@@ -63,7 +67,9 @@ priv fn place_point(mut e: Editor, p: Press, i: u64, event: Pointer) {
         finalize_at(mut e, event, p.origin)
         return
     }
-    e.state.selected_element_ids.insert(x.id.clone())
+    let id = x.id.clone()
+    e.clear_selection()
+    e.state.selected_element_ids.insert(move id)
     e.set_cursor(.Pointer)
 }
 
@@ -184,7 +190,9 @@ priv fn preview_next_point(mut e: Editor, i: u64, pointer: geo.Point, event: Poi
         }
         e.store.schedule_capture()
         follow_with_point(mut e, .Some([n]), n, last)
-        let points = x.points.clone()
+        // One step of undo goes back to the click, without the point that follows the pointer.
+        commit(mut e)
+        let points = e.scene.elements[i].points.clone()
         points.push(at)
         let _ = shape.mutate_element(mut e.scene, i, model.ElementUpdate { points: .Some(move points) })
         return
@@ -242,9 +250,10 @@ pub fn drag_new_linear_element(mut e: Editor, mut p: Press, new_element: u64, po
 }
 
 /// The release of a line that was being drawn: one that was dragged out is finished, and after a click it goes on with
-/// the next. A finger has no hover to go on with, so a tap makes a short line instead.
-pub fn finish_new_linear_element(mut e: Editor, mut p: Press, new_element: u64, was_multi_element: bool, event: Pointer) {
-    if was_multi_element { return }
+/// the next. A finger has no hover to go on with, so a tap makes a short line instead. `true` when the
+/// line was finished.
+pub fn finish_new_linear_element(mut e: Editor, mut p: Press, new_element: u64, was_multi_element: bool, event: Pointer) -> bool {
+    if was_multi_element { return false }
     let at = e.state.to_scene(event.x, event.y)
     let x = e.scene.elements[new_element]
     let id = x.id.clone()
@@ -252,13 +261,13 @@ pub fn finish_new_linear_element(mut e: Editor, mut p: Press, new_element: u64, 
     if !p.drag.has_occurred || distance < model.MINIMUM_ARROW_SIZE {
         if !e.ui.is_touch_screen {
             e.state.multi_element = .Some(move id)
-            return
+            return false
         }
         let width = geo.js.min(e.state.width * 0.7 / e.state.zoom, 100.0)
         let update = model.ElementUpdate { x: .Some(x.x - width / 2.0), points: .Some([geo.Point.ZERO, geo.pt(width, 0.0)]) }
         let _ = shape.mutate_element(mut e.scene, new_element, move update)
         let _ = perform(mut e, .Finalize(FinalizeInput {}), .Api)
-        return
+        return true
     }
     e.store.schedule_capture()
     finalize_at(mut e, event, at)
@@ -271,4 +280,5 @@ pub fn finish_new_linear_element(mut e: Editor, mut p: Press, new_element: u64, 
         e.reset_cursor()
     }
     e.scene.trigger_update()
+    true
 }
