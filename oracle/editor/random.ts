@@ -169,7 +169,7 @@ export async function randomDrag(r: Recorder, rng: Rng, from: [number, number], 
   }
 }
 
-type Move = (r: Recorder, rng: Rng) => Promise<unknown>;
+export type Move = (r: Recorder, rng: Rng) => Promise<unknown>;
 
 /** What a random hand may do. */
 export const moves = {
@@ -182,6 +182,20 @@ export const moves = {
   },
   hover: async (r, rng) => r.move(...somewhere(r, rng), { mods: rng.pick(MODS), wait: 100 }),
   nudge: async (r, rng) => r.press(rng.pick(["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"]), { mods: rng.pick(["", "", "shift"]) }),
+  /** Goes into groups; anywhere else it would start a text. */
+  into: async (r, rng) => {
+    const grouped = r.elements.filter(element => element.groupIds.length && !element.locked);
+    if (!grouped.length) return;
+    const element = rng.pick(grouped);
+    const [x, y] = onScreen(r, element.x + element.width / 2, element.y + (element.strokeWidth ? 1 : 0)).map(Math.round);
+    if (!inView([x, y])) return;
+    await r.click(x, y);
+    const { zoom, scrollX, scrollY, selectedGroupIds } = r.h.state;
+    const hit = (r.h.app as any).getElementAtPosition(x / zoom.value - scrollX, y / zoom.value - scrollY);
+    if (!hit?.groupIds.some((id: string) => selectedGroupIds[id])) return;
+    await r.down(x, y, { wait: 60, clicks: 2 });
+    await r.up(x, y, { wait: 60, clicks: 2 });
+  },
   escape: async r => r.press("Escape"),
   undo: async r => r.press("z", { mods: "ctrl" }),
   redo: async r => r.press("z", { mods: "ctrl shift" }),
@@ -192,9 +206,14 @@ async function clickSomewhere(r: Recorder, rng: Rng) {
   if (inView([x, y])) await r.click(x, y, { mods: rng.pick(MODS), wait: 700 });
 }
 
+/** `REPLAY_FROM` and `REPLAY_TIMES` look at other seeds than the ones the fixtures have. */
+const FROM = Number(process.env.REPLAY_FROM ?? 0);
+const TIMES = Number(process.env.REPLAY_TIMES ?? 1);
+
 /** Cases of random moves; those named more often come up more often. */
 export function randomCases(name: string, seeds: number, length: number, setup: (rng: Rng) => Setup, hands: Move[]): Case[] {
-  return Array.from({ length: seeds }, (_, seed) => {
+  return Array.from({ length: seeds * TIMES }, (_, i) => {
+    const seed = FROM + i;
     const rng = rngOf(seed * 7919 + name.length * 31 + 1);
     return {
       name: `${name} ${seed}`,
