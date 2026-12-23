@@ -1,7 +1,8 @@
 /// Glyph outlines from `glyf` tables: contours of quadratic curves, and glyphs made of other glyphs.
 namespace typeface
 
-priv const MAX_PARTS: u32 = 16
+priv const MAX_PART_DEPTH: u32 = 16
+priv const MAX_PARTS: u32 = 1024
 
 /// The outline in font units with y up; empty for a blank.
 priv fn glyph_outline(d: [u8], f: Face, glyph: u32) -> geo.Path {
@@ -11,7 +12,8 @@ priv fn glyph_outline(d: [u8], f: Face, glyph: u32) -> geo.Path {
         return path
     }
     let points: Vec<OutlinePoint> = []
-    push_points(d, f, glyph, 0, mut points)
+    let left = MAX_PARTS
+    push_points(d, f, glyph, 0, mut left, mut points)
     let shift = bearing_shift(d, f, glyph, 0)
     if shift != 0 { for p in mut points { p.x += shift.to_f64() } }
     trace(points, mut path)
@@ -21,7 +23,7 @@ priv fn glyph_outline(d: [u8], f: Face, glyph: u32) -> geo.Path {
 /// A glyph's leftmost point goes where its metrics say it is, or the metrics of the part it takes them from.
 priv fn bearing_shift(d: [u8], f: Face, glyph: u32, depth: u32) -> i32 {
     let at = glyph_at(d, f, glyph)
-    if at == 0 || depth > MAX_PARTS { return 0 }
+    if at == 0 || depth > MAX_PART_DEPTH { return 0 }
     if int16(d, at) < 0 {
         let read = at + 10
         for _ in 0..256 {
@@ -43,12 +45,12 @@ priv fn part_size(flags: u32) -> u64 {
 priv struct OutlinePoint { x: f64, y: f64, is_on: bool, ends: bool }
 
 /// The glyph's contour points. A part's points are transformed and appended to the whole's.
-priv fn push_points(d: [u8], f: Face, glyph: u32, depth: u32, mut out: Vec<OutlinePoint>) {
+priv fn push_points(d: [u8], f: Face, glyph: u32, depth: u32, mut left: u32, mut out: Vec<OutlinePoint>) {
     let at = glyph_at(d, f, glyph)
-    if at == 0 || depth > MAX_PARTS || out.len() > 65536 { return }
+    if at == 0 || depth > MAX_PART_DEPTH || out.len() > 65536 { return }
     let contours = int16(d, at)
     if contours < 0 {
-        push_parts_of(d, f, at + 10, depth, mut out)
+        push_parts_of(d, f, at + 10, depth, mut left, mut out)
         return
     }
     let ends = at + 10
@@ -100,10 +102,11 @@ priv fn push_points(d: [u8], f: Face, glyph: u32, depth: u32, mut out: Vec<Outli
     }
 }
 
-priv fn push_parts_of(d: [u8], f: Face, start: u64, depth: u32, mut out: Vec<OutlinePoint>) {
+priv fn push_parts_of(d: [u8], f: Face, start: u64, depth: u32, mut left: u32, mut out: Vec<OutlinePoint>) {
     let read = start
     let whole = out.len()
-    for _ in 0..256 {
+    while left > 0 {
+        left -= 1
         let flags = be16(d, read)
         let glyph = be16(d, read + 2)
         read += 4
@@ -127,7 +130,7 @@ priv fn push_parts_of(d: [u8], f: Face, start: u64, depth: u32, mut out: Vec<Out
             read += 8
         }
         let part = out.len()
-        push_points(d, f, glyph, depth + 1, mut out)
+        push_points(d, f, glyph, depth + 1, mut left, mut out)
         if flags & 2 != 0 {
             m.e = (if has_words { int16(d, first) } else { int8(d, first) }).to_f64()
             m.f = (if has_words { int16(d, first + 2) } else { int8(d, first + 1) }).to_f64()

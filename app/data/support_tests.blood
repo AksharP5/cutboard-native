@@ -91,3 +91,34 @@ fn Report.same_element(mut r: Report, label: str, got: model.Element, want: std.
         }
     }
 }
+
+fn elements_from(v: std.json.Value) -> Vec<model.Element> fails { std.json.Bad, NotFound } {
+    let out: Vec<model.Element> = []
+    for i in 0..v.len() { out.push(model.read_element(nth(v, i)?.encode())?) }
+    out
+}
+
+fn files_from(v: std.json.Value) -> model.Files fails { std.json.Bad } {
+    let files = model.Files.new()
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let source = std.bytes.of_str(values.get(i).encode())
+            let p = std.json.Pull.new(source.view_of())
+            if model.read_file(keys.get(i), mut p)? is .Some(file) { files.insert(file) }
+        }
+    }
+    files
+}
+
+/// The elements as a document has them.
+fn json_of(elements: Vec<model.Element>) -> std.json.Value {
+    let out = std.bytes.Bytes.new()
+    let writer = model.ElementWriter.new()
+    out.push_byte('[')
+    for i in 0..elements.len() {
+        if i > 0 { out.push_byte(',') }
+        writer.push(mut out, elements[i], 0)
+    }
+    out.push_byte(']')
+    std.json.Value.parse(out.into_str() ?? "") ?? std.json.Value.Null
+}

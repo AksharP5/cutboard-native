@@ -1,0 +1,230 @@
+/// What is on the clipboard, and what goes there. Port of `excalidraw/clipboard.ts`; the clipboard itself is `platform`'s.
+namespace data
+
+/// One thing on the clipboard or in a drop, in the order they were offered.
+pub enum PasteItem {
+    Text { mime: str, value: str }
+    File { mime: str, name: str, bytes: Vec<u8> }
+}
+
+pub enum MixedContent {
+    Text(str)
+    ImageUrl(str)
+}
+
+pub enum ClipboardContent {
+    /// Copied from a drawing. `text` is what to insert instead when pasting without formatting.
+    Elements { elements: Vec<model.Element>, files: model.Files, text: Option<str> }
+    /// Elements described in part, as scripts write them; for `shape.convert_to_excalidraw_elements`.
+    Skeletons { skeletons: Vec<model.Skeleton>, files: model.Files, text: Option<str> }
+    /// Texts and pictures of a web page, in reading order.
+    Mixed(Vec<MixedContent>)
+    /// Anything else; tables and Mermaid diagrams are recognized from this.
+    Text(str)
+}
+
+/// One format to put on the clipboard.
+pub struct ClipboardFormat { pub mime: str, pub text: str }
+
+pub fn PasteItem.mime(item: PasteItem) -> str {
+    match item {
+        .Text { mime, .. } => mime.clone()
+        .File { mime, .. } => mime.clone()
+    }
+}
+
+/// `parseDataTransferEventMimeTypes`: the types that are offered, each once.
+pub fn get_paste_mime_types(items: [PasteItem]) -> Set<str> {
+    let types: Set<str> = Set.new()
+    for item in items { types.insert(item.mime()) }
+    types
+}
+
+/// What `readSystemClipboard` keeps: text, HTML and pictures, the last of each type.
+pub fn filter_paste_items(move items: Vec<PasteItem>) -> Vec<PasteItem> {
+    let kept: Vec<PasteItem> = []
+    for item in move items {
+        let mime = item.mime()
+        if mime != MIME_TEXT && mime != MIME_HTML && !is_supported_image_file_type(mime) { continue }
+        if kept.find_index({ k => k.mime() == mime }) is .Some(at) { kept[at] = move item } else { kept.push(move item) }
+    }
+    kept
+}
+
+/// The text of the first item of the type; nothing if that is a file.
+priv fn text_of(items: [PasteItem], wanted: str) -> Option<view str> {
+    for item in items {
+        match item {
+            .Text { mime, value } if mime == wanted => return .Some(value)
+            .File { mime, .. } if mime == wanted => return .None
+            _ => {}
+        }
+    }
+    .None
+}
+
+/// The texts and pictures of a page. Only pictures that can be fetched count.
+pub fn parse_html(html: str) -> Vec<MixedContent> {
+    let content: Vec<MixedContent> = []
+    for piece in read_html(html) {
+        if piece.is_image {
+            content.push(.ImageUrl(piece.text.clone()))
+        } else {
+            let text = model.js_trim(piece.text)
+            if text != "" { content.push(.Text(move text)) }
+        }
+    }
+    content
+}
+
+/// `parseClipboard`. With `is_plain_paste` (Ctrl+Shift+V) the formatting of a page is left out.
+pub fn parse_clipboard(items: [PasteItem], is_plain_paste: bool = false) -> ClipboardContent fails { shape.SkeletonError } {
+    let plain = text_of(items, MIME_TEXT)
+    let text = if plain is .Some(value) { model.js_trim(value) } else { "" }
+    if !is_plain_paste && text_of(items, MIME_HTML) is .Some(html) {
+        let content = parse_html(html)
+        if content.any({ part => part is .ImageUrl(_) }) { return .Mixed(move content) }
+        if !content.is_empty() {
+            text = if plain is .Some(value) { value.to_owned() } else {
+                let lines: Vec<str> = []
+                for part in content { if part is .Text(line) { lines.push(line.clone()) } }
+                std.text.join(lines, "\n")
+            }
+        }
+    }
+    let copied = try { read_clipboard_json(text, is_plain_paste)? } catch {
+        std.json.Bad { .. } => .None
+        _ => ?
+    }
+    if copied is .Some(content) { return content }
+    .Text(move text)
+}
+
+/// Reads copied elements, or nothing if the text is something else.
+priv fn read_clipboard_json(text: str, is_plain_paste: bool) -> Option<ClipboardContent> fails { std.json.Bad, shape.SkeletonError } {
+    let source: [u8] = text
+    let p = std.json.Pull.new(source)
+    if !(p.peek_kind()? is .Object) { return .None }
+    let ty = ""
+    let listed: Option<std.json.Pull> = .None
+    let files = model.Files.new()
+    p.enter_object()?
+    while p.next_field_key()? is .Some(raw) {
+        let name = (std.bytes.to_str(raw) ?? "").clone()
+        let kind = p.peek_kind()?
+        match name {
+            "type" => {
+                ty = ""
+                if kind is .Str { ty = p.read_str()? } else { p.skip_value()? }
+            }
+            "elements" => {
+                listed = if kind is .Array { .Some(p) } else { .None }
+                p.skip_value()?
+            }
+            "files" => {
+                files = model.Files.new()
+                if kind is .Object { read_files(mut files, mut p)? } else { p.skip_value()? }
+            }
+            _ => p.skip_value()?
+        }
+    }
+    if !p.at_end() { return .None }
+    let is_described = ty == "excalidraw-api/clipboard"
+    if !is_described && ty != "excalidraw/clipboard" && ty != "excalidraw" { return .None }
+    let .Some(from) = listed else { return .None }
+
+    let plain: Option<str> = .None
+    if is_plain_paste {
+        let probe = from
+        let out = std.bytes.Bytes.new()
+        model.push_js_value(mut out, probe.decode<std.json.Value>()?, 0)
+        plain = .Some(out.into_str() ?? "")
+    }
+    if is_described {
+        let skeletons = shape.read_skeletons(from.decode<std.json.Value>()?.encode())?
+        return .Some(.Skeletons { skeletons: move skeletons, files: move files, text: move plain })
+    }
+    let elements: Vec<model.Element> = []
+    let reader = model.ElementReader.new()
+    from.enter_array()?
+    while from.next_elem_kind()? is .Some(kind) {
+        if kind is .Object { elements.push(reader.read(source, mut from)?) } else { from.skip_value()? }
+    }
+    .Some(.Elements { elements: move elements, files: move files, text: move plain })
+}
+
+priv fn read_files(mut files: model.Files, mut p: std.json.Pull) fails { std.json.Bad } {
+    p.enter_object()?
+    while p.next_field_key()? is .Some(raw) {
+        let id = (std.bytes.to_str(raw) ?? "").clone()
+        if model.read_file(id, mut p)? is .Some(file) { files.by_id.insert(move id, move file) }
+    }
+}
+
+/// `serializeAsClipboardJSON`: the elements at `selected`, with the files their pictures use if `files` are given.
+pub fn serialize_as_clipboard_json(scene: model.Scene, selected: [u64], files: Option<view model.Files>, mut env: model.Env) -> str {
+    let out = std.bytes.Bytes.with_capacity(256 + selected.len() * 1024)
+    let writer = model.ElementWriter.new()
+    let ids: Set<str> = Set.new()
+    let copied: Map<str, u64> = Map.new()
+    for i in selected { copied.insert(scene.elements[i].id.clone(), i) }
+    out.push_str("{\"type\":\"excalidraw/clipboard\",\"elements\":[")
+    for k in 0..selected.len() {
+        if k > 0 { out.push_byte(',') }
+        let e = scene.elements[selected[k]]
+        if e.ty is .Image && e.file_id is .Some(id) && id != "" { ids.insert(id.clone()) }
+        // Upstream only takes an element out of its frame if what the frame's id belongs to is copied and is no frame.
+        let frame = copied.lookup(e.frame_id.clone() ?? "")
+        if frame is .Some(at) && !scene.elements[at].is_frame_like() {
+            let free = e.clone()
+            model.mutate_element(mut free, model.ElementUpdate { frame_id: .Some(.None) }, mut env)
+            writer.push(mut out, free, 0)
+        } else {
+            writer.push(mut out, e, 0)
+        }
+    }
+    out.push_byte(']')
+    if files is .Some(known) {
+        out.push_str(",\"files\":{")
+        let names = ids.items()
+        let is_first = true
+        for at in model.js_key_positions(names.view_of()) {
+            let .Some(file) = known.get(names[at]) else { continue }
+            if !is_first { out.push_byte(',') }
+            is_first = false
+            std.json.push_str(mut out, names[at])
+            out.push_byte(':')
+            model.push_file(mut out, file, 0)
+        }
+        out.push_byte('}')
+    }
+    out.push_byte('}')
+    without_layout(out.view_of())
+}
+
+/// The JSON without the spaces and line breaks between its parts.
+priv fn without_layout(json: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(json.len())
+    let in_text = false
+    let i: u64 = 0
+    while i < json.len() {
+        let c = json[i]
+        if in_text && c == '\\' {
+            out.push_byte(c)
+            i += 1
+            out.push_byte(json[i])
+        } else if in_text || c != ' ' && c != '\n' {
+            if c == '"' { in_text = !in_text }
+            out.push_byte(c)
+        }
+        i += 1
+    }
+    out.into_str() ?? ""
+}
+
+/// `copyToClipboard`: the formats to offer for copied elements. The same JSON as plain text pastes into other
+/// programs and Excalidraw in a browser.
+pub fn get_clipboard_formats(scene: model.Scene, selected: [u64], files: Option<view model.Files>, mut env: model.Env) -> Vec<ClipboardFormat> {
+    let json = serialize_as_clipboard_json(scene, selected, files, mut env)
+    [ClipboardFormat { mime: MIME_EXCALIDRAW_CLIPBOARD, text: json.clone() }, ClipboardFormat { mime: MIME_TEXT, text: move json }]
+}

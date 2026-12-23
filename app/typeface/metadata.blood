@@ -1,25 +1,9 @@
-/// What upstream records about each font family: its vertical metrics, its fallbacks and its CSS name. Port of
-/// `packages/common/src/font-metadata.ts` and the font parts of `constants.ts` and `utils.ts`.
+/// Font families by the number a `Font` has, and which way text runs. Port of `isRTL` and `hasRTLChars` in
+/// `packages/common/src/utils.ts`; the metrics themselves are `model`'s.
 namespace typeface
 
-/// Vertical metrics in font units, and the line height a text in the family starts with.
-@derive(Copy)
-pub struct FontMetrics { pub units_per_em: f64, pub ascender: f64, pub descender: f64, pub line_height: f64 }
-
-/// Metrics of a `FONT_FAMILY` number; an unknown one gets Excalifont's.
-pub fn font_metrics(family: u32) -> FontMetrics {
-    match family {
-        2 => FontMetrics { units_per_em: 2048.0, ascender: 1577.0, descender: -471.0, line_height: 1.15 }
-        3 => FontMetrics { units_per_em: 2048.0, ascender: 1900.0, descender: -480.0, line_height: 1.2 }
-        6 => FontMetrics { units_per_em: 1000.0, ascender: 1011.0, descender: -353.0, line_height: 1.25 }
-        7 => FontMetrics { units_per_em: 1000.0, ascender: 923.0, descender: -220.0, line_height: 1.15 }
-        8 => FontMetrics { units_per_em: 1000.0, ascender: 750.0, descender: -250.0, line_height: 1.25 }
-        9 => FontMetrics { units_per_em: 2048.0, ascender: 1854.0, descender: -434.0, line_height: 1.15 }
-        10 => FontMetrics { units_per_em: 2048.0, ascender: 1021.0, descender: -287.0, line_height: 1.25 }
-        100 => FontMetrics { units_per_em: 1000.0, ascender: 880.0, descender: -144.0, line_height: 1.25 }
-        _ => FontMetrics { units_per_em: 1000.0, ascender: 886.0, descender: -374.0, line_height: 1.25 }
-    }
-}
+/// Metrics of a `Font.family`; a family upstream doesn't know has Excalifont's.
+pub fn font_metrics(family: u32) -> model.FontMetadata { model.get_font_metadata(.BuiltIn(family)) }
 
 /// `getLineHeight`: the unitless line height of a family.
 pub fn get_line_height(family: u32) -> f64 { font_metrics(family).line_height }
@@ -28,83 +12,11 @@ pub fn get_line_height_in_px(font_size: f64, line_height: f64) -> f64 { font_siz
 
 /// `getVerticalOffset`: how far below the top of a line its baseline is.
 pub fn get_vertical_offset(family: u32, font_size: f64, line_height_px: f64) -> f64 {
-    let metrics = font_metrics(family)
-    let em = font_size / metrics.units_per_em
-    let line_gap = (line_height_px - em * metrics.ascender + em * metrics.descender) / 2.0
-    em * metrics.ascender + line_gap
+    font_metrics(family).vertical_offset(font_size, line_height_px)
 }
 
-/// `getFontFamilyString`: the CSS `font-family` value, with fallbacks. Empty for a number upstream doesn't have.
-pub fn get_font_family_string(family: model.FontFamily) -> str {
-    match family {
-        .BuiltIn(id) => {
-            let name = match id {
-                1 => "Virgil"
-                2 => "Helvetica"
-                3 => "Cascadia"
-                5 => "Excalifont"
-                6 => "Nunito"
-                7 => "Lilita One"
-                8 => "Comic Shanns"
-                9 => "Liberation Sans"
-                10 => "Assistant"
-                _ => return WINDOWS_EMOJI.clone()
-            }
-            let generic = if id == 3 || id == 8 { "monospace" } else { "sans-serif" }
-            if id == 5 { "${name}, Xiaolai, ${generic}, ${WINDOWS_EMOJI}" } else { "${name}, ${generic}, ${WINDOWS_EMOJI}" }
-        }
-        .Custom(name) => "${custom_font_css_family(name)}, sans-serif, ${WINDOWS_EMOJI}"
-    }
-}
-
-priv const WINDOWS_EMOJI: str = "Segoe UI Emoji"
-
-/// `getFontString`: the CSS `font` value.
-pub fn get_font_string(family: model.FontFamily, font_size: f64) -> str {
-    let size = if font_size == std.f64.trunc(font_size) { "${font_size.to_i64()}" } else { "${font_size}" }
-    "${size}px ${get_font_family_string(family)}"
-}
-
-/// `getCustomFontCSSFamily`: a plain CSS name for a custom family, a readable part and a hash of the whole id.
-priv fn custom_font_css_family(id: str) -> str {
-    let hash: u32 = 0x811C9DC5
-    for c in id.chars() {
-        if c < 0x10000 {
-            hash = (hash ^ c).wrapping_mul(0x01000193)
-        } else {
-            hash = (hash ^ (0xD800 + ((c - 0x10000) >> 10))).wrapping_mul(0x01000193)
-            hash = (hash ^ (0xDC00 + (c & 0x3FF))).wrapping_mul(0x01000193)
-        }
-    }
-    let family_at: u64 = match try { id.find(":")? } {
-        .Ok(at) => if at > 0 && at + 1 < id.len() { at + 1 } else { 0 }
-        .Err(_) => 0
-    }
-    let slug = std.bytes.Bytes.new()
-    for c in std.text.lower(id[family_at..]).chars() {
-        if slug.len() == 40 { break }
-        if c >= 'a' && c <= 'z' || c >= '0' && c <= '9' {
-            slug.push_byte(c.to_u8())
-        } else if slug.is_empty() || slug.view_of()[slug.len() - 1] != '-' {
-            slug.push_byte('-')
-        }
-    }
-    let name = trim_dashes(slug.to_str() ?? "")
-    let digits = "0123456789abcdef"
-    let hex = std.bytes.Bytes.new()
-    for i in 0..8u32 { hex.push_byte(digits.byte(((hash >> (28 - 4 * i)) & 15).to_u64())) }
-    let tail = hex.to_str() ?? ""
-    if name.is_empty() { "xf-${tail}" } else { "xf-${name}-${tail}" }
-}
-
-priv fn trim_dashes(text: str) -> str {
-    let bytes: [u8] = text
-    let start: u64 = 0
-    let end = bytes.len()
-    while start < end && bytes[start] == '-' { start += 1 }
-    while end > start && bytes[end - 1] == '-' { end -= 1 }
-    text[start..end].clone()
-}
+/// `getFontFamilyString`: the CSS `font-family` value, with fallbacks.
+pub fn get_font_family_string(family: model.FontFamily) -> str { model.get_font_family_string(family) }
 
 @inline
 priv fn is_rtl_char(c: u32) -> bool { c >= 0x591 && c <= 0x7FF || c >= 0xFB1D && c <= 0xFDFD || c >= 0xFE70 && c <= 0xFEFC }
