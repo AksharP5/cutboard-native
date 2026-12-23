@@ -13,7 +13,7 @@ const edge = (from: P, to: P, steps: number): P[] =>
 const outline = (corners: P[], steps: number): P[] => [...corners.flatMap((c, i) => edge(c, corners[(i + 1) % corners.length]!, steps)), corners[0]!];
 const smooth = (points: P[], window: number): P[] =>
   points.map((_, i) => {
-    const near = Array.from({ length: 2 * window + 1 }, (_, k) => points[(i + k - window + points.length) % points.length]!);
+    const near = Array.from({ length: 2 * window + 1 }, (_, k) => points[(i + k - window + 3 * points.length) % points.length]!);
     return [near.reduce((s, p) => s + p[0], 0) / near.length, near.reduce((s, p) => s + p[1], 0) / near.length];
   });
 
