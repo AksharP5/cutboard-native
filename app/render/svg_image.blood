@@ -29,7 +29,7 @@ struct SvgPainter {
     doc: SvgDocument
     is_dark: bool
     /// Pictures the lists refer to. A drawing with any is baked.
-    images: raster.ImageStore = raster.ImageStore.new()
+    images: ImageCache = ImageCache.new()
     has_images: bool = false
     /// Elements that may still be drawn: a few `use` elements inside each other can stand for billions.
     left: u64 = 300_000
@@ -288,7 +288,7 @@ priv fn SvgPainter.draw_image(mut p: SvgPainter, at: u32, ink: SvgInk, mut out: 
     let whole = geo.Bounds { x2: width, y2: height }
     let fit = fit_box(whole, place, p.doc.value(at, "preserveAspectRatio") ?? "")
     if p.is_dark { darken(mut read) }
-    let id = p.images.insert(move read)
+    let id = p.images.store.insert(move read)
     p.has_images = true
     out.push_clip_rect(place)
     out.push_transform(fit)
@@ -354,7 +354,7 @@ priv fn SvgPainter.collect_text(mut p: SvgPainter, at: u32, ink: SvgInk, mut out
 
 priv fn first_word(list: str) -> str { list.replace(",", " ").trim().split(" ")[0].clone() }
 
-priv fn SvgPainter.draw_text(mut p: SvgPainter, at: u32, ink: SvgInk, mut out: raster.List, mut fonts: typeface.Fonts) {
+priv fn SvgPainter.draw_text(mut p: SvgPainter, at: u32, ink: SvgInk, mut out: raster.List, mut fonts: typeface.Fonts) needs { std.tasks.Tasks } {
     let pieces: Vec<SvgPiece> = []
     let start = SvgPiece { text: "", ink: ink.clone(), x: .Some(0.0), y: .Some(0.0), dx: 0.0, dy: 0.0 }
     p.collect_text(at, ink, mut pieces, mut start)
@@ -371,6 +371,7 @@ priv fn SvgPainter.draw_text(mut p: SvgPainter, at: u32, ink: SvgInk, mut out: r
             let font = fonts.font(.BuiltIn(svg_font_family(pieces[i].ink.family)), pieces[i].ink.size)
             let line = typeface.layout_line(mut fonts, pieces[i].text, font, typeface.is_rtl(pieces[i].text))
             width += line.width + (if i > from { pieces[i].dx } else { 0.0 })
+            for run in line.runs { p.has_images = p.has_images || run.is_color }
             lines.push(move line)
         }
         pen.x = pieces[from].x ?? pen.x
@@ -383,7 +384,7 @@ priv fn SvgPainter.draw_text(mut p: SvgPainter, at: u32, ink: SvgInk, mut out: r
                 let paint = if piece.ink.fill.starts_with("url(") { piece.ink.color.clone() } else { piece.ink.fill.clone() }
                 let color = p.color(paint, piece.ink, piece.ink.fill_opacity)
                 out.push_transform(geo.Affine.translation(pen.x, pen.y))
-                push_runs(mut out, mut fonts, lines[i - from], piece.ink.size, color)
+                push_runs(mut out, mut fonts, mut p.images, lines[i - from], piece.ink.size, color)
                 out.pop()
             }
             pen.x += lines[i - from].width

@@ -77,9 +77,9 @@ priv const CULL_MARGIN: f64 = 128.0
 /// Composes the scene for the canvas size and scroll in `state`, and adds to `damage` what looks different than
 /// after the last call. When only the scroll changed that is nothing: the picture moves by the change of `scroll`.
 pub fn StaticScene.update(
-    mut s: StaticScene, scene: model.Scene, state: model.AppState, input: SceneInput, mut fonts: typeface.Fonts, images: ImageCache,
+    mut s: StaticScene, scene: model.Scene, state: model.AppState, input: SceneInput, mut fonts: typeface.Fonts, mut images: ImageCache,
     mut damage: Damage
-) {
+) needs { std.tasks.Tasks } {
     s.frame += 1
     let grid = PixelGrid { zoom: state.zoom, dpr: input.dpr, is_loose: state.should_cache_ignore_zoom }
     let width = device_size(state.width, input.dpr)
@@ -97,7 +97,7 @@ pub fn StaticScene.update(
 
     std.mem.swap(mut s.items, mut s.shown)
     s.items.clear()
-    s.collect(scene, state, input, mut fonts, images)
+    s.collect(scene, state, input, mut fonts, mut images)
     s.compose()
     if s.is_new { damage.add_all() } else { s.compare(mut damage) }
     for i in 0..s.items.len() {
@@ -178,8 +178,8 @@ priv const NOWHERE: geo.Bounds = geo.Bounds {
 
 /// `getRenderableElements` and the three layers of `prepareStaticScene`.
 priv fn StaticScene.collect(
-    mut s: StaticScene, scene: model.Scene, state: model.AppState, input: SceneInput, mut fonts: typeface.Fonts, images: ImageCache
-) {
+    mut s: StaticScene, scene: model.Scene, state: model.AppState, input: SceneInput, mut fonts: typeface.Fonts, mut images: ImageCache
+) needs { std.tasks.Tasks } {
     s.find_visible(scene, state)
     // The element being drawn comes last, unless it is in a frame.
     let new_at: Option<u64> = .None
@@ -205,9 +205,9 @@ priv fn StaticScene.collect(
         // Labels are drawn with their containers.
         if e.ty is .Text && shape.get_container_element(e, scene).is_some() { continue }
         let clip = s.clip_of(e, scene, state, mut checked)
-        s.push_body(e, scene, state, input, mut fonts, images, clip)
+        s.push_body(e, scene, state, input, mut fonts, mut images, clip)
         if shape.get_bound_text_element(e, scene) is .Some(label) {
-            if !is_element(state.editing_text_element, label) { s.push_body(label, scene, state, input, mut fonts, images, clip) }
+            if !is_element(state.editing_text_element, label) { s.push_body(label, scene, state, input, mut fonts, mut images, clip) }
         }
         s.push_link(e, scene, state, input, .None)
     }
@@ -216,20 +216,20 @@ priv fn StaticScene.collect(
             let e = scene.elements[s.visible[n]]
             if !e.is_iframe_like() { continue }
             let clip = s.clip_of(e, scene, state, mut checked)
-            s.push_body(e, scene, state, input, mut fonts, images, clip)
+            s.push_body(e, scene, state, input, mut fonts, mut images, clip)
             if e.ty is .Embeddable && !input.valid_embeds.contains(e.id) && e.width != 0.0 && e.height != 0.0 {
-                s.push_embed_label(e, scene, state, input, mut fonts, images, clip)
+                s.push_embed_label(e, scene, state, input, mut fonts, mut images, clip)
             }
             s.push_link(e, scene, state, input, clip)
         }
     }
-    for node in input.pending_flowchart_nodes { s.push_body(node, scene, state, input, mut fonts, images, .None) }
+    for node in input.pending_flowchart_nodes { s.push_body(node, scene, state, input, mut fonts, mut images, .None) }
     if new_at is .Some(i) {
         let e = scene.elements[i]
         let clip = s.clip_of(e, scene, state, mut checked)
-        s.push_body(e, scene, state, input, mut fonts, images, clip)
+        s.push_body(e, scene, state, input, mut fonts, mut images, clip)
     }
-    s.push_titles(scene, state, input, mut fonts)
+    s.push_titles(scene, state, input, mut fonts, mut images)
 }
 
 /// `sortSelectedElementsIntoHighlightedFrame`: elements dragged over a frame are drawn where they would end up.
@@ -289,8 +289,8 @@ priv fn scale_bounds(b: geo.Bounds, k: f64) -> geo.Bounds { geo.Bounds { x1: b.x
 /// `renderElement`.
 priv fn StaticScene.push_body(
     mut s: StaticScene, e: model.Element, scene: model.Scene, state: model.AppState, input: SceneInput, mut fonts: typeface.Fonts,
-    images: ImageCache, clip: Option<geo.Bounds>
-) {
+    mut images: ImageCache, clip: Option<geo.Bounds>
+) needs { std.tasks.Tasks } {
     let opacity = resolve_opacity(e, scene, input) * selection_dimming(e, state)
     if e.is_frame_like() {
         s.push_frame_outline(e, state, opacity)
@@ -298,11 +298,11 @@ priv fn StaticScene.push_body(
     }
     if !(opacity > 0.0) { return }
     if e.ty is .Image && e.crop.is_some() && is_element(state.cropping_element_id, e) {
-        s.push_crop_editor(e, scene, opacity, mut fonts, images, clip)
+        s.push_crop_editor(e, scene, opacity, mut fonts, mut images, clip)
         return
     }
     let slot = s.drawings.find(e.id, .Body)
-    s.redraw(slot, e, e, input, mut fonts, images)
+    s.redraw(slot, e, e, input, mut fonts, mut images)
 
     let h = shape.KeyHash {}
     h.num(s.grid.zoom)
@@ -331,9 +331,9 @@ priv fn StaticScene.push_body(
 
 /// The image being cropped: all of it, faded but for the crop.
 priv fn StaticScene.push_crop_editor(
-    mut s: StaticScene, e: model.Element, scene: model.Scene, opacity: f64, mut fonts: typeface.Fonts, images: ImageCache,
+    mut s: StaticScene, e: model.Element, scene: model.Scene, opacity: f64, mut fonts: typeface.Fonts, mut images: ImageCache,
     clip: Option<geo.Bounds>
-) {
+) needs { std.tasks.Tasks } {
     let at = shape.get_uncropped_image_element(e, scene) ?? return ()
     let crop = e.crop ?? return ()
     let whole = model.Element {
@@ -354,12 +354,12 @@ priv fn StaticScene.push_crop_editor(
     if s.drawings.renew(slot, h.state) {
         let list = s.drawings.slots[slot].list
         let look = std.mem.replace(mut s.look, Look {})
-        s.drawings.lists.rebuild(list, { mut out =>
-            push_element(mut out, mut fonts, images, whole, look, 0.1)
-            out.push_clip_rect(box)
-            push_element(mut out, mut fonts, images, whole, look, opacity)
-            out.pop()
-        })
+        let drawn = raster.List.new()
+        push_element(mut drawn, mut fonts, mut images, whole, look, 0.1)
+        drawn.push_clip_rect(box)
+        push_element(mut drawn, mut fonts, mut images, whole, look, opacity)
+        drawn.pop()
+        s.drawings.lists.rebuild(list, { mut out => std.mem.swap(mut out, mut drawn) })
         s.look = move look
     }
     s.drawings.put(slot, place_element(whole, scene, s.grid, !images.has(e.file_id ?? "")))
@@ -368,15 +368,17 @@ priv fn StaticScene.push_crop_editor(
 
 /// Brings a drawing up to date with `e`, which `owner` is drawn as.
 fn StaticScene.redraw(
-    mut s: StaticScene, slot: u32, owner: model.Element, e: model.Element, input: SceneInput, mut fonts: typeface.Fonts, images: ImageCache
-) {
+    mut s: StaticScene, slot: u32, owner: model.Element, e: model.Element, input: SceneInput, mut fonts: typeface.Fonts, mut images: ImageCache
+) needs { std.tasks.Tasks } {
     let was = s.drawings.slots[slot]
     if was.generation > 0 && was.version == owner.version && was.nonce == owner.version_nonce && was.look_epoch == s.look_epoch { return }
     s.look.style.is_embed_valid = e.ty is .Embeddable && input.valid_embeds.contains(e.id)
     if s.drawings.renew(slot, draw_key(e, s.look, images)) {
         let list = s.drawings.slots[slot].list
         let look = std.mem.replace(mut s.look, Look {})
-        s.drawings.lists.rebuild(list, { mut out => push_element(mut out, mut fonts, images, e, look) })
+        let drawn = raster.List.new()
+        push_element(mut drawn, mut fonts, mut images, e, look)
+        s.drawings.lists.rebuild(list, { mut out => std.mem.swap(mut out, mut drawn) })
         s.look = move look
     }
     s.drawings.slots[slot].version = owner.version

@@ -90,8 +90,8 @@ priv const HELVETICA: u32 = 2
 
 fn StaticScene.push_embed_label(
     mut s: StaticScene, e: model.Element, scene: model.Scene, state: model.AppState, input: SceneInput, mut fonts: typeface.Fonts,
-    images: ImageCache, clip: Option<geo.Bounds>
-) {
+    mut images: ImageCache, clip: Option<geo.Bounds>
+) needs { std.tasks.Tasks } {
     let opacity = opacity_within(e, 100.0, scene, input) * selection_dimming(e, state)
     if !(opacity > 0.0) { return }
     let slot = s.drawings.find(e.id, .Label)
@@ -103,7 +103,7 @@ fn StaticScene.push_embed_label(
     h.word(e.version_nonce.to_u64())
     if s.drawings.slots[slot].place_key != h.state || s.drawings.slots[slot].look_epoch != s.look_epoch {
         let label = create_placeholder_embeddable_label(e, mut fonts)
-        s.redraw(slot, e, label, input, mut fonts, images)
+        s.redraw(slot, e, label, input, mut fonts, mut images)
         s.drawings.slots[slot].place_key = h.state
         s.drawings.put(slot, place_element(label, scene, s.grid, false))
     }
@@ -113,7 +113,7 @@ fn StaticScene.push_embed_label(
 priv const ASSISTANT: u32 = 10
 
 /// `renderFrameNames` of `components/App.tsx`: the names above the frames on screen, but for the one being edited.
-fn StaticScene.push_titles(mut s: StaticScene, scene: model.Scene, state: model.AppState, input: SceneInput, mut fonts: typeface.Fonts) {
+fn StaticScene.push_titles(mut s: StaticScene, scene: model.Scene, state: model.AppState, input: SceneInput, mut fonts: typeface.Fonts, mut images: ImageCache) needs { std.tasks.Tasks } {
     if !state.frame_rendering.enabled || !state.frame_rendering.name { return }
     let viewport = shape.Viewport.of(state)
     for i in scene.frames() {
@@ -137,7 +137,7 @@ fn StaticScene.push_titles(mut s: StaticScene, scene: model.Scene, state: model.
             let shown = fit_title(mut fonts, title, font, most)
             let list = raster.List.new()
             list.push_transform(geo.Affine.scaling(s.grid.dpr, s.grid.dpr))
-            push_line(mut list, mut fonts, shown, font, geo.Point.ZERO, .Left, typeface.is_rtl(shown), color)
+            push_line(mut list, mut fonts, mut images, shown, font, geo.Point.ZERO, .Left, typeface.is_rtl(shown), color)
             list.pop()
             s.drawings.lists.rebuild(s.drawings.slots[slot].list, { mut out => out.append(list, geo.Affine.IDENTITY) })
         }
