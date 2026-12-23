@@ -1,0 +1,204 @@
+/// Pressing and letting go of the pointer on a line or arrow, and drawing on from its last point. Port of
+/// `handlePointerDown`, `handlePointerUp` and `handlePointerMoveInEditMode` of
+/// `element/src/linearElementEditor.ts` and of `element/src/arrows/helpers.ts`.
+namespace shape
+
+/// What pressing the pointer did.
+@derive(Copy, Eq, Show)
+pub struct LinearPointerDown {
+    pub did_add_point: bool = false
+    /// The pointer is on a point, a midpoint or the label of the line.
+    pub hit_element: bool = false
+    /// It is on the arrow's label, which can now be dragged.
+    pub hit_bound_text: bool = false
+    /// The caller has to record an undo step (`store.scheduleCapture`).
+    pub captures: bool = false
+}
+
+priv fn bound_ids(scene: model.Scene, positions: [u64]) -> Option<Vec<str>> {
+    if positions.len() == 0 { return .None }
+    .Some([scene.elements[at].id.clone() for at in positions])
+}
+
+/// `LinearElementEditor.handlePointerDown` for the line in `app.selected_linear_element`, which it updates.
+/// `is_label_grabbable` says whether the arrow's label is under the pointer and can be dragged.
+pub fn handle_linear_pointer_down(mut scene: model.Scene, mut app: model.AppState, input: PointerInput, is_label_grabbable: bool) -> LinearPointerDown {
+    let out = LinearPointerDown {}
+    let .Some(editor) = app.selected_linear_element else { return out }
+    let i = editor_element(editor, scene) ?? { return out }
+    let is_editing = editor.is_editing
+    let p = input.point
+    let middle = get_segment_midpoint_hit_coords(editor, p, scene, is_editing, app.zoom)
+    let start = model.LinearEditorStart {
+        prev_selected_points_indices: editor.selected_points_indices.clone()
+        origin: .Some(p)
+        arrow_start_is_inside: app.new_element.is_some() && binds_freely(app)
+    }
+
+    if middle is .None && input.alt && is_editing {
+        if editor.last_uncommitted_point.is_none() {
+            let next = scene.elements[i].points.clone()
+            next.push(create_point_at(scene.elements[i], p, pointer_grid(app, input)))
+            mutate_element(mut scene, i, model.ElementUpdate { points: .Some(move next) })
+        }
+        start.arrow_other_endpoint_initial_binding = scene.elements[i].start_binding.clone()
+        let changed = std.mem.take(mut app.selected_linear_element) ?? { return out }
+        changed.initial_state = move start
+        changed.selected_points_indices = .Some([last_index(scene.elements[i])])
+        changed.last_uncommitted_point = .None
+        app.selected_linear_element = .Some(move changed)
+        return LinearPointerDown { did_add_point: true, captures: true }
+    }
+
+    let e = scene.elements[i]
+    if middle is .Some(m) {
+        start.segment_midpoint = model.SegmentMidpoint { value: middle, index: get_segment_mid_point_index(e, m, scene, is_editing, app.zoom) }
+    }
+    let clicked = get_point_index_under_cursor(e, p, app.zoom)
+    let on_handle = if clicked is .Some(k) { is_point_handle(e, k) } else { false }
+    let grab_offset: Option<geo.Point> = .None
+    // A midpoint on top of the label goes first, so that an arrow with a label can still be bent there.
+    if is_label_grabbable && !input.alt && !on_handle && middle.is_none() && e.ty is .Arrow {
+        if get_bound_text_element(e, scene) is .Some(label) {
+            let at = get_bound_text_element_position(e, label)
+            grab_offset = .Some(p.sub(geo.pt(at.x + label.width / 2.0, at.y + label.height / 2.0)))
+            // The label may lie over a point of an elbow arrow's route, which isn't a handle.
+            clicked = .None
+        }
+    }
+    out.hit_bound_text = grab_offset.is_some()
+    out.hit_element = clicked.is_some() || middle.is_some() || grab_offset.is_some()
+
+    let selected: Vec<u64> = editor.selected_points_indices.clone() ?? []
+    let next: Option<Vec<u64>> = .None
+    if clicked is .Some(k) {
+        if input.shift || selected.contains(k) {
+            if !selected.contains(k) { selected.push(k) }
+            next = normalize_selected_points(move selected)
+        } else {
+            next = .Some([k])
+        }
+    } else if input.shift {
+        next = normalize_selected_points(move selected)
+    }
+
+    let offset = grab_offset ?? geo.Point.ZERO
+    if clicked is .Some(k) {
+        let target = get_point_global_coordinates(e, e.points[k])
+        offset = p.sub(target)
+        if e.is_elbow_arrow() && (k == 0 || k + 1 == e.points.len()) {
+            let dragged = if k == 0 { e.start_binding.clone() } else { e.end_binding.clone() }
+            start.elbow_drag_enclosing_ids = bound_ids(scene, get_elbow_drag_enclosing(target, dragged, scene, app.zoom))
+        }
+    }
+    let holds_start = if next is .Some(list) { list.contains(0) } else { false }
+    start.last_clicked_point = clicked
+    start.arrow_other_endpoint_initial_binding = if holds_start { e.end_binding.clone() } else { e.start_binding.clone() }
+    let changed = std.mem.take(mut app.selected_linear_element) ?? { return out }
+    changed.initial_state = move start
+    changed.selected_points_indices = move next
+    changed.pointer_offset = offset
+    app.selected_linear_element = .Some(move changed)
+    out
+}
+
+/// `normalizeSelectedPoints`: in order and without repeats; none at all is `.None`.
+priv fn normalize_selected_points(move points: Vec<u64>) -> Option<Vec<u64>> {
+    points.sort()
+    let out: Vec<u64> = []
+    for p in points { if out.is_empty() || out[out.len() - 1] != p { out.push(p) } }
+    if out.is_empty() { .None } else { .Some(move out) }
+}
+
+/// `LinearElementEditor.handlePointerUp`: ends a drag or a click on points. A line whose ends were brought together
+/// is closed; a click selects just the point it was on, and with Shift adds or takes it out.
+pub fn handle_linear_pointer_up(mut scene: model.Scene, mut editor: model.LinearElementEditor, shift: bool, zoom: f64) {
+    let i = editor_element(editor, scene) ?? { return }
+    let selected: Vec<u64> = editor.selected_points_indices.clone() ?? []
+    if editor.is_dragging {
+        for k in selected {
+            if k != 0 && k + 1 != scene.elements[i].points.len() || !is_path_a_loop(scene.elements[i].points, zoom) { continue }
+            if scene.elements[i].ty is .Line {
+                if toggle_line_polygon_state(scene.elements[i], true) is .Some(points) {
+                    mutate_element(mut scene, i, model.ElementUpdate { polygon: .Some(true), points: .Some(points.clone()) })
+                }
+            }
+            let points = scene.elements[i].points.view_of()
+            let joined = PointMove { index: k, point: if k == 0 { points[points.len() - 1] } else { points[0] } }
+            move_points(mut scene, i, [joined])
+        }
+    }
+    let clicked = editor.initial_state.last_clicked_point
+    if !editor.is_dragging && clicked is .Some(at) && selected.contains(at) {
+        if !shift {
+            editor.selected_points_indices = .Some([at])
+        } else if editor.initial_state.prev_selected_points_indices is .Some(before) {
+            if before.contains(at) { editor.selected_points_indices = .Some([k for k in selected if k != at]) }
+        }
+    }
+    editor.segment_mid_point_hovered_coords = .None
+    editor.hover_point_index = .None
+    editor.is_dragging = false
+    editor.custom_line_angle = .None
+    editor.initial_state.origin = .None
+    editor.initial_state.arrow_start_is_inside = false
+    editor.initial_state.arrow_other_endpoint_initial_binding = .None
+    editor.initial_state.elbow_drag_enclosing_ids = .None
+}
+
+/// Whether the line's last point is the one following the pointer while it is edited.
+pub fn has_uncommitted_point(e: model.Element, editor: model.LinearElementEditor) -> bool {
+    if e.points.len() == 0 { return false }
+    editor.is_editing && editor.last_uncommitted_point == .Some(e.points[e.points.len() - 1])
+}
+
+/// `LinearElementEditor.handlePointerMoveInEditMode`: while a line is edited, Alt puts a new last point under the
+/// pointer, and letting go of it takes that point away again.
+pub fn handle_pointer_move_in_edit_mode(mut scene: model.Scene, mut app: model.AppState, input: PointerInput) {
+    let .Some(editor) = app.selected_linear_element else { return }
+    if !editor.is_editing { return }
+    let i = editor_element(editor, scene) ?? { return }
+    let e = scene.elements[i]
+    let n = e.points.len()
+    let uncommitted = has_uncommitted_point(e, editor)
+    let next: Option<geo.Point> = .None
+    if !input.alt {
+        if uncommitted { delete_points(mut scene, i, [n - 1], true) }
+    } else {
+        let grid = pointer_grid(app, input)
+        let p = if input.shift && n >= 2 {
+            let anchor = e.points[n - 2]
+            anchor.add(shift_locked_delta(e, anchor, input.point, grid))
+        } else {
+            create_point_at(e, input.point.sub(editor.pointer_offset), if e.is_elbow_arrow() { .None } else { grid })
+        }
+        if uncommitted { move_points(mut scene, i, [PointMove { index: n - 1, point: p }]) } else { add_points(mut scene, i, [p]) }
+        next = .Some(scene.elements[i].points[last_index(scene.elements[i])])
+    }
+    let changed = std.mem.take(mut app.selected_linear_element) ?? { return }
+    changed.last_uncommitted_point = next
+    app.selected_linear_element = .Some(move changed)
+}
+
+/// `maybeHandleArrowPointlikeDrag`: when a modifier key goes down or up without the pointer moving, does the drag
+/// or preview in progress over with it. `input` has the keys as they are now and where the pointer was last. Returns
+/// whether there was one.
+pub fn maybe_handle_arrow_pointlike_drag(mut scene: model.Scene, mut app: model.AppState, input: PointerInput, mut labels: Vec<u64>, complex_bindings: bool = false) -> bool {
+    let .Some(editor) = app.selected_linear_element else { return false }
+    if editor.dragged_focus_point_binding.is_some() {
+        handle_focus_point_drag(mut scene, app, input.point, input.alt)
+        return true
+    }
+    if app.multi_element == .Some(editor.element_id.clone()) {
+        if editor_element(editor, scene) is .Some(i) {
+            let e = scene.elements[i]
+            if e.points.len() > 0 && editor.last_committed_point != .Some(e.points[e.points.len() - 1]) {
+                let _ = handle_pointer_move(mut scene, mut app, input, complex_bindings)
+                return true
+            }
+        }
+    }
+    if editor.initial_state.last_clicked_point.is_none() || !editor.is_dragging { return false }
+    let _ = handle_point_dragging(mut scene, mut app, input, mut labels, complex_bindings)
+    true
+}

@@ -482,20 +482,26 @@ priv fn joining_neighbour(chars: Vec<Glyph>, at: u64, forward: bool) -> u32 {
     0
 }
 
+priv const LARGEST_KEPT_SIZE: f64 = 256.0
+priv const OUTLINE_SIZE: f64 = 64.0
+
 /// Adds shaped glyphs to the line. Distances round as Skia and HarfBuzz round them, to 1/65536 pixel.
 priv fn place_run(mut fonts: Fonts, face: u32, size: f64, from: u64, to: u64, mut pen: i64) {
     let f = fonts.faces[face.to_u64()]
-    // FreeType's arithmetic: the size in whole 1/64 pixels, then a scale in 1/65536.
+    // Blink cuts sizes to hundredths of a pixel.
+    let size = std.f32.floor(size.to_f32() * 100.0).to_f64() / 100.0
+    // FreeType's arithmetic: the size in whole 1/64 pixels, then a scale in 1/65536. Skia has it work out glyphs too
+    // large to keep as pictures at one size and scales those.
     let em = if f.strike is .Some(strike) { strike.ppem } else { f.upem }
-    let advance_scale = std.f64.round(std.f64.floor(size * 64.0) * 65536.0 / em) / 64.0
+    let advance_scale = std.f64.round(std.f64.floor((if size > LARGEST_KEPT_SIZE { OUTLINE_SIZE } else { size }) * 64.0) * 65536.0 / em) / 64.0
     let up = size / f.upem
     for i in from..to {
         let g = fonts.buffer.glyphs[i]
         let base = if f.strike is .Some(strike) && g.advance != 0 { strike.advance } else { g.advance.to_f64() }
-        let advance = std.f64.round(base * advance_scale).to_i64()
+        let advance = scale_advance(base, advance_scale, size)
         if g.space > SPACE_PLAIN {
             if g.space == SPACE_FIGURE || g.space == SPACE_PUNCTUATION {
-                advance = std.f64.round(g.width().to_f64() * advance_scale).to_i64()
+                advance = scale_advance(g.width().to_f64(), advance_scale, size)
             }
             advance = space_advance(g, (size * 65536.0).to_i64(), advance)
         } else if g.kern != 0 {
@@ -508,6 +514,12 @@ priv fn place_run(mut fonts: Fonts, face: u32, size: f64, from: u64, to: u64, mu
         })
         pen += advance
     }
+}
+
+@inline
+priv fn scale_advance(units: f64, scale: f64, size: f64) -> i64 {
+    let advance = std.f64.round(units * scale)
+    (if size > LARGEST_KEPT_SIZE { std.f64.round(advance * size / OUTLINE_SIZE) } else { advance }).to_i64()
 }
 
 /// A stand-in space's advance in 1/65536 pixel, which unlike font units divides an em evenly.

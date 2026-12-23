@@ -93,6 +93,47 @@ priv fn text_skeleton(t: DrawnText) -> model.Skeleton {
     e
 }
 
+/// `transformToExcalidrawContainerSkeleton`: a shape with a label. `group` is the group both are in.
+priv fn container_skeleton(ty: model.ElementType, id: str, area: Area, text: str, size: Option<f64> = .None, color: str = "", group: str = "", vertical: model.VerticalAlign = .Middle, align: Option<model.TextAlign> = .None) -> model.Skeleton {
+    let label = model.Skeleton { text: .Some(text[..].clone()), font_size: size, vertical_align: .Some(vertical), text_align: align, stroke_color: .Some(color_or(color, "#000")) }
+    let e = skeleton(ty, area)
+    e.id = .Some(id[..].clone())
+    e.fill_style = .Some(.Solid)
+    if !group.is_empty() {
+        label.group_ids = .Some([group.clone()])
+        e.group_ids = .Some([group.clone()])
+    }
+    e.label = .Some(Box.new(label))
+    e
+}
+
+/// `transformToExcalidrawArrowSkeleton`, over `routeToArrow`: an arrow along a route of at least two points.
+priv fn route_arrow(route: [geo.Point], start: Option<model.Arrowhead>, end: Option<model.Arrowhead>, text: str = "", label_position: Option<f64> = .None, align: Option<model.TextAlign> = .None) -> model.Skeleton {
+    let first = route[0]
+    let last = route[route.len() - 1]
+    let points: Vec<geo.Point> = []
+    for p in route { points.push(geo.Point { x: p.x - first.x, y: p.y - first.y }) }
+    let e = skeleton(.Arrow, Area { x: first.x, y: first.y, width: last.x - first.x, height: last.y - first.y })
+    e.points = .Some(points)
+    e.stroke_style = .Some(.Solid)
+    e.start_arrowhead = .Some(start)
+    e.end_arrowhead = .Some(end)
+    e.roundness = .Some(.Some(model.Roundness { ty: 2 }))
+    e.label = .Some(Box.new(model.Skeleton { text: .Some(text[..].clone()), font_size: .Some(16.0), label_position, text_align: align }))
+    e
+}
+
+/// What an arrow's end binds to.
+priv fn bound_to(ty: model.ElementType, id: str) -> Option<Box<model.Skeleton>> { .Some(Box.new(model.Skeleton { ty: .Some(ty), id: .Some(id[..].clone()) })) }
+
+/// Stand-ins for the random ids the converter gives elements and groups; what completes the skeletons gives them ids of its own.
+struct NewIds { count: u64 = 0 }
+
+fn NewIds.next(mut ids: NewIds) -> str {
+    ids.count += 1
+    "nanoid~${ids.count}"
+}
+
 /// `normalizeLinearElementPoints`: lines and arrows without repeated points.
 priv fn dedupe_points(mut elements: Vec<model.Skeleton>) {
     for i in 0..elements.len() {

@@ -1,0 +1,43 @@
+/// A map from 64-bit hashes to indices that is emptied and refilled each time the interface is described.
+namespace widget
+
+@derive(Copy)
+struct Slot { id: u64 = 0, at: u32 = 0, epoch: u32 = 0 }
+
+struct Ids { slots: Vec<Slot> = [], len: u64 = 0, epoch: u32 = 0 }
+
+fn Ids.clear(mut m: Ids) {
+    m.epoch += 1
+    m.len = 0
+}
+
+/// The slot of `id`, or the free one where it would go.
+@inline
+fn Ids.probe(m: Ids, id: u64) -> u64 {
+    let mask = m.slots.len() - 1
+    let i = (id ^ (id >> 32)) & mask
+    while m.slots[i].epoch == m.epoch && m.slots[i].id != id { i = (i + 1) & mask }
+    i
+}
+
+fn Ids.get(m: Ids, id: u64) -> Option<u32> {
+    if m.len == 0 { return .None }
+    let s = m.slots[m.probe(id)]
+    if s.epoch == m.epoch { .Some(s.at) } else { .None }
+}
+
+fn Ids.set(mut m: Ids, id: u64, at: u32) {
+    if (m.len + 1) * 2 > m.slots.len() { m.grow() }
+    let i = m.probe(id)
+    if m.slots[i].epoch != m.epoch { m.len += 1 }
+    m.slots[i] = Slot { id, at, epoch: m.epoch }
+}
+
+fn Ids.grow(mut m: Ids) {
+    let size = if m.slots.is_empty() { 64 } else { m.slots.len() * 2 }
+    let old = std.mem.replace(mut m.slots, Vec.filled(size, Slot {}))
+    if m.epoch == 0 { m.epoch = 1 }
+    for s in old {
+        if s.epoch == m.epoch && s.id != 0 { m.slots[m.probe(s.id)] = s }
+    }
+}

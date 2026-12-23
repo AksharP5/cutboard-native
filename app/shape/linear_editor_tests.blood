@@ -1,0 +1,268 @@
+/// Editing lines and arrows with the pointer, against `oracle/arrows-editor.ts`: whole gestures, with the line, its
+/// label, the scene and the editor's state compared after every event.
+namespace shape
+
+fn end_number(end: Option<model.ArrowEnd>) -> f64 {
+    let .Some(e) = end else { return -1.0 }
+    if e is .Start { 0.0 } else { 1.0 }
+}
+
+fn Got.index(mut g: Got, k: Option<u64>) { g.num(if k is .Some(i) { i.to_f64() } else { -1.0 }) }
+
+fn Got.indices(mut g: Got, list: Option<Vec<u64>>) {
+    let .Some(items) = list else {
+        g.num(-1.0)
+        return
+    }
+    g.num(items.len().to_f64())
+    for k in items { g.num(k.to_f64()) }
+}
+
+fn Got.maybe(mut g: Got, p: Option<geo.Point>) { if p is .Some(at) { g.point(at) } else { g.num(-1.0) } }
+
+/// `editorOf` of `oracle/arrows-editor.ts`.
+fn editor_numbers(app: model.AppState) -> Vec<f64> {
+    let g = Got {}
+    let .Some(e) = app.selected_linear_element else { return [] }
+    let start = e.initial_state
+    g.indices(e.selected_points_indices)
+    g.indices(start.prev_selected_points_indices)
+    g.index(start.last_clicked_point)
+    g.maybe(start.origin)
+    g.maybe(start.segment_midpoint.value)
+    g.index(start.segment_midpoint.index)
+    g.flag(start.segment_midpoint.added)
+    g.flag(start.arrow_start_is_inside)
+    g.maybe(start.alt_focus_point)
+    if start.arrow_other_endpoint_initial_binding is .Some(b) {
+        g.num(id_number(b.element_id))
+        g.num(match b.mode {
+            .Inside => 0.0
+            .Orbit => 1.0
+            .Skip => 2.0
+        })
+    } else {
+        g.num(-1.0)
+        g.num(-1.0)
+    }
+    if start.elbow_drag_enclosing_ids is .Some(ids) {
+        g.num(ids.len().to_f64())
+        for id in ids { g.num(id_number(id)) }
+    } else {
+        g.num(-1.0)
+    }
+    g.flag(e.is_dragging)
+    g.maybe(e.last_uncommitted_point)
+    g.maybe(e.last_committed_point)
+    g.point(e.pointer_offset)
+    g.index(e.hover_point_index)
+    g.maybe(e.segment_mid_point_hovered_coords)
+    g.num(e.custom_line_angle ?? -99.0)
+    g.flag(e.is_editing)
+    g.num(end_number(e.hovered_focus_point_binding))
+    g.num(end_number(e.dragged_focus_point_binding))
+    if app.suggested_binding is .Some(s) {
+        g.num(id_number(s.element_id))
+        g.maybe(s.mid_point)
+        g.flag(s.inside)
+    } else {
+        g.num(-1.0)
+    }
+    g.nums
+}
+
+fn hover_midpoint(mut app: model.AppState, p: Option<geo.Point>) {
+    let editor = std.mem.take(mut app.selected_linear_element) ?? { return }
+    editor.segment_mid_point_hovered_coords = p
+    app.selected_linear_element = .Some(move editor)
+}
+
+fn input_of(p: std.json.Cursor, keys: std.json.Cursor) -> PointerInput {
+    PointerInput { point: point_of(p), shift: flag_field(keys, "shift"), alt: flag_field(keys, "alt"), ctrl_or_cmd: flag_field(keys, "ctrl") }
+}
+
+fn hold_focus_point(mut app: model.AppState, arrow: model.Element, end: model.ArrowEnd, offset: geo.Point) {
+    let editor = std.mem.take(mut app.selected_linear_element) ?? { return }
+    editor.hovered_focus_point_binding = .Some(end)
+    editor.dragged_focus_point_binding = .Some(end)
+    editor.pointer_offset = offset
+    editor.initial_state.arrow_other_endpoint_initial_binding = if end is .Start { arrow.end_binding.clone() } else { arrow.start_binding.clone() }
+    app.selected_linear_element = .Some(move editor)
+}
+
+test "lines and arrows are edited with the pointer as upstream does" {
+    provide { std.sys.SystemFs } {
+        let source: str = std.sys.Fs.read_text("app/shape/fixtures/linear-editor.json")?
+        let cases = std.json.Cursor.new(source).field("cases")?
+        let n: u64 = 0
+        let checked: u64 = 0
+        while cases.next_elem()? is .Some(c) {
+            let scene = arrow_scene_of(c.field("elements")?)
+            let id = c.field("line")?.as_str()?
+            let label_id = if optional_field(c, "label") is .Some(v) { text_of(v) } else { "" }
+            let setup = c.field("setup")?
+            let complex = flag_field(setup, "complex")
+            let app = model.AppState {}
+            app.bind_mode = bind_mode_of(text_of(setup.field("bindMode")?))
+            app.grid_mode_enabled = flag_field(setup, "gridModeEnabled")
+            app.grid_size = number_field(setup, "gridSize") ?? 20.0
+            app.is_binding_enabled = flag_field(setup, "isBindingEnabled")
+            app.is_midpoint_snapping_enabled = flag_field(setup, "isMidpointSnappingEnabled")
+            app.zoom = number_field(setup, "zoom") ?? 1.0
+            let expected = numbers_of(setup.field("editor")?)
+            let first = at_id(scene, id)
+            let editor = model.LinearElementEditor.new(scene.elements[first], expected[expected.len() - 4] == 1.0)
+            if flag_field(setup, "creating") {
+                app.new_element = .Some(id.clone())
+                if flag_field(setup, "placing") { app.multi_element = .Some(id.clone()) }
+                editor.selected_points_indices = .Some([1])
+                editor.initial_state.last_clicked_point = .Some(1)
+                editor.initial_state.origin = .Some(geo.pt(scene.elements[first].x, scene.elements[first].y))
+                // After the two selections, the point, the origin and the midpoint.
+                editor.initial_state.arrow_start_is_inside = expected[9] == 1.0
+            }
+            app.selected_linear_element = .Some(move editor)
+            check_numbers("$n setup", editor_numbers(app), expected)
+
+            let steps = c.field("steps")?
+            let step: u64 = 0
+            while steps.next_elem()? is .Some(row) {
+                let name = row.index(0)?.as_str()?
+                let label = "$n.$step $name"
+                step += 1
+                checked += 1
+                let args = row.index(1)?
+                let result = row.index(2)?
+                let i = at_id(scene, id)
+                let labels: Vec<u64> = []
+                match name {
+                    "hover" => {
+                        let p = point_of(args.index(0)?)
+                        let is_editing = is_editing_points(app)
+                        let .Some(selected) = app.selected_linear_element else { return }
+                        let middle = get_segment_midpoint_hit_coords(selected, p, scene, is_editing, app.zoom)
+                        let g = Got {}
+                        g.index(if middle is .Some(m) { get_segment_mid_point_index(scene.elements[i], m, scene, is_editing, app.zoom) } else { .None })
+                        g.index(get_point_index_under_cursor(scene.elements[i], p, app.zoom))
+                        let hit: Option<model.ArrowEnd> = .None
+                        if scene.elements[i].ty is .Arrow { if get_focus_point_at(scene.elements[i], p, scene, app) is .Some(h) { hit = .Some(h.end) } }
+                        g.num(end_number(hit))
+                        check_numbers("$label hits", g.nums, [number_of(result.index(0)?), number_of(result.index(1)?), number_of(result.index(3)?)])
+                        let middles = Got {}
+                        for m in get_editor_mid_points(scene.elements[i], scene, is_editing, app.zoom) { middles.maybe(m) }
+                        let want: Vec<f64> = []
+                        let list = result.index(2)?
+                        while list.next_elem()? is .Some(m) { for x in numbers_of(m) { want.push(x) } }
+                        check_numbers("$label midpoints", middles.nums, want)
+                        hover_midpoint(mut app, middle)
+                    }
+                    "down" => {
+                        let did = handle_linear_pointer_down(mut scene, mut app, input_of(args.index(0)?, args.index(1)?), args.index(2)?.as_bool()?)
+                        let got = [did.did_add_point, did.hit_element, did.hit_bound_text, did.captures]
+                        for k in 0..4 { if got[k] != result.index(k)?.as_bool()? { std.test.fail_msg("$label result $k: got ${got[k]}") } }
+                    }
+                    "drag" => {
+                        let _ = handle_point_dragging(mut scene, mut app, input_of(args.index(0)?, args.index(1)?), mut labels, complex)
+                    }
+                    "move" => {
+                        let did = handle_pointer_move(mut scene, mut app, input_of(args.index(0)?, args.index(1)?), complex)
+                        if did != result.as_bool()? { std.test.fail_msg("$label result: got $did") }
+                    }
+                    "up" => {
+                        let changed = std.mem.take(mut app.selected_linear_element) ?? { return }
+                        handle_linear_pointer_up(mut scene, mut changed, args.index(0)?.as_bool()?, app.zoom)
+                        app.selected_linear_element = .Some(move changed)
+                    }
+                    "rekey" => {
+                        let did = maybe_handle_arrow_pointlike_drag(mut scene, mut app, input_of(args.index(0)?, args.index(1)?), mut labels, complex)
+                        if did != result.as_bool()? { std.test.fail_msg("$label result: got $did") }
+                    }
+                    "draw" => handle_pointer_move_in_edit_mode(mut scene, mut app, input_of(args.index(0)?, args.index(1)?))
+                    "begin" => {
+                        let keys = args.index(1)?
+                        let options = StrategyOptions { new_arrow: true, initial_binding: true, alt_key: flag_field(keys, "alt"), angle_locked: flag_field(keys, "shift"), complex_bindings: complex }
+                        let _ = bind_or_unbind_binding_element(mut scene, i, [PointMove { index: 0, point: geo.Point.ZERO }], point_of(args.index(0)?), app, options)
+                    }
+                    "commit" => {
+                        let points = scene.elements[i].points.clone()
+                        let last = points[points.len() - 1]
+                        points.push(last.add(point_of(args.index(0)?)))
+                        let changed = std.mem.take(mut app.selected_linear_element) ?? { return }
+                        changed.last_committed_point = .Some(last)
+                        app.selected_linear_element = .Some(move changed)
+                        mutate_element(mut scene, i, model.ElementUpdate { points: .Some(move points) })
+                    }
+                    "middle" => {
+                        let p = point_of(args.index(0)?)
+                        let adds = should_add_midpoint(scene, app, p)
+                        if adds != result.as_bool()? { std.test.fail_msg("$label result: got $adds") }
+                        if adds {
+                            add_midpoint(mut scene, mut app, p, args.index(1)?.as_bool()?)
+                            hover_midpoint(mut app, .None)
+                        }
+                    }
+                    "segment" => {
+                        let changed = std.mem.take(mut app.selected_linear_element) ?? { return }
+                        move_fixed_segment(mut scene, mut changed, number_of(args.index(0)?).to_u64(), point_of(args.index(1)?))
+                        app.selected_linear_element = .Some(move changed)
+                    }
+                    "unfix" => { delete_fixed_segment(mut scene, i, number_of(args.index(0)?).to_u64()) }
+                    "label" => {
+                        let changed = std.mem.take(mut app.selected_linear_element) ?? { return }
+                        let did = handle_bound_text_dragging(mut scene, mut changed, point_of(args.index(0)?))
+                        app.selected_linear_element = .Some(move changed)
+                        if did != result.as_bool()? { std.test.fail_msg("$label result: got $did") }
+                    }
+                    "box" => {
+                        let area = numbers_of(args.index(0)?)
+                        app.selection_element = .Some(model.Element { id: "box", ty: .Selection, x: area[0], y: area[1], width: area[2], height: area[3] })
+                        handle_box_selection(scene, mut app, args.index(1)?.as_bool()?)
+                        app.selection_element = .None
+                    }
+                    "duplicate" => {
+                        let changed = std.mem.take(mut app.selected_linear_element) ?? { return }
+                        duplicate_selected_points(mut scene, mut changed)
+                        app.selected_linear_element = .Some(move changed)
+                    }
+                    "delete" => delete_points(mut scene, i, positions_of(args.index(0)?))
+                    "focus down" => {
+                        let p = point_of(args.index(0)?)
+                        let hit = get_focus_point_at(scene.elements[i], p, scene, app)
+                        check_numbers("$label end", [end_number(if hit is .Some(h) { .Some(h.end) } else { .None })], [number_of(result)])
+                        if hit is .Some(h) { hold_focus_point(mut app, scene.elements[i], h.end, p.sub(h.focus)) }
+                    }
+                    "focus take" => hold_focus_point(mut app, scene.elements[i], end_of(args.index(0)?), geo.Point.ZERO)
+                    "focus drag" => handle_focus_point_drag(mut scene, app, point_of(args.index(0)?), args.index(1)?.as_bool()?)
+                    "focus up" => {
+                        let changed = std.mem.take(mut app.selected_linear_element) ?? { return }
+                        handle_focus_point_pointer_up(mut scene, mut changed)
+                        changed.hovered_focus_point_binding = .None
+                        changed.dragged_focus_point_binding = .None
+                        app.selected_linear_element = .Some(move changed)
+                    }
+                    _ => std.test.fail_msg("unknown step $name")
+                }
+                check_state(label, scene, at_id(scene, id), row.index(3)?)
+                if label_id != "" {
+                    let want = numbers_of(row.index(6)?)
+                    let at = at_id(scene, label_id)
+                    // Wrapping the label is the caller's: what it came to is taken from upstream.
+                    if labels.len() > 0 {
+                        assert labels == [at_id(scene, id)]
+                        scene.elements[at].width = want[0]
+                        scene.elements[at].height = want[1]
+                        scene.elements[at].version = want[2].to_u64()
+                    }
+                    let e = scene.elements[at]
+                    check_numbers("$label text", [e.width, e.height, e.version.to_f64(), e.x, e.y, e.label_position ?? -1.0], want)
+                } else {
+                    assert labels.is_empty()
+                }
+                check_numbers("$label world", world_of(scene), numbers_of(row.index(4)?))
+                check_numbers("$label editor", editor_numbers(app), numbers_of(row.index(5)?))
+            }
+            n += 1
+        }
+        assert n >= 250 && checked > 2000
+    }
+}

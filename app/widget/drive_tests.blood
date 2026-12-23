@@ -1,0 +1,39 @@
+/// Drives an interface as a person would: controls are found by role and name, and everything goes through events.
+namespace widget
+
+priv const TEST_SCREEN: Screen = Screen { w: 800.0, h: 600.0 }
+
+priv fn test_fonts() -> typeface.Fonts needs { std.sys.Fs } fails { std.sys.IoError } { typeface.Fonts.open("assets/fonts/bundled.ttc")? }
+
+/// The middle of a control. Fails the test when there is none.
+priv fn middle(ui: Ui, role: Role, name: str) -> geo.Point fails { NotFound } {
+    let a = ui.find(role, name) ?? fail NotFound {}
+    geo.pt((a.bounds.x1 + a.bounds.x2) / 2.0, (a.bounds.y1 + a.bounds.y2) / 2.0)
+}
+
+priv struct App { log: Vec<str> = [], count: u64 = 0 }
+
+priv fn small(mut app: App, mut ui: Ui) {
+    ui.row(gap: 4.0, pad: Pad.all(8.0)) { ui =>
+        if ui.control(Box { name: "Undo", w: .Px(32.0), h: .Px(32.0) }, Control {}, { _ui => () }) { app.count += 1 }
+        ui.text("Count ${app.count}")
+    }
+}
+
+test "a click reaches the control under it" { provide { std.sys.SystemFs } {
+    let fonts = test_fonts()?
+    defer fonts.close()
+    let ui = Ui.new()
+    let app = App {}
+    ui.frame(TEST_SCREEN, 0.0, mut fonts) { ui => small(mut app, mut ui) }
+    let p = middle(ui, .Button, "Undo")?
+    assert p == geo.pt(24.0, 24.0)
+    assert ui.event(.Pointer(Pointer { phase: .Down, x: p.x, y: p.y }), 1.0) == .Ui
+    ui.frame(TEST_SCREEN, 1.0, mut fonts) { ui => small(mut app, mut ui) }
+    assert app.count == 0
+    assert ui.event(.Pointer(Pointer { phase: .Up, x: p.x, y: p.y }), 2.0) == .Ui
+    ui.frame(TEST_SCREEN, 2.0, mut fonts) { ui => small(mut app, mut ui) }
+    assert app.count == 1
+    assert ui.find(.None, "Count 1") is .Some(_)
+    assert ui.event(.Pointer(Pointer { phase: .Down, x: 500.0, y: 500.0 }), 3.0) == .Canvas
+} }

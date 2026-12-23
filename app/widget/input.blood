@@ -1,0 +1,299 @@
+/// The pointer: what is under it, what it holds, and who gets the event.
+namespace widget
+
+/// Gives the interface an input event. `Route.Canvas` means it did not take it.
+pub fn Ui.event(mut ui: Ui, event: Event, now: f64) -> Route {
+    let _ = ui.advance(now)
+    if ui.nodes.is_empty() { return .Canvas }
+    match event {
+        .Pointer(p) => match p.phase {
+            .Down => ui.on_down(p)
+            .Move => ui.on_move(p)
+            .Up => ui.on_up(p)
+            .Cancel => ui.on_cancel(p)
+        }
+        .Leave => {
+            ui.pointer = .None
+            ui.set_hover([])
+            .Canvas
+        }
+        .Wheel(w) => ui.on_wheel(w)
+        .Key(k) => ui.on_key(k)
+        .Text(text) => ui.on_text(text)
+        .Compose { text, cursor, selected } => ui.on_compose(text, cursor, selected)
+        .Paste(text) => ui.on_paste(text)
+        .Blur => {
+            for h in ui.holds { if h.id != 0 && h.is_drag { ui.signals.push(Signal { id: h.id, act: .Drag(drag_of(h, .Cancel, Mods {})) }) } }
+            ui.holds.clear()
+            let _ = ui.lift_cancel()
+            ui.is_space_down = false
+            ui.set_hover([])
+            .Canvas
+        }
+    }
+}
+
+/// The frontmost node at a point that keeps it from the canvas.
+fn Ui.hit(ui: Ui, p: geo.Point) -> Option<u64> {
+    let best: Option<u64> = .None
+    let layer: u32 = 0
+    let is_hole = false
+    for i in 0..ui.nodes.len() {
+        let node = ui.nodes[i]
+        let is_opening = node.what is .Hole
+        if !is_opening && node.flags & (SOLID | PRESSABLE | FOCUSABLE | SCROLLS_X | SCROLLS_Y) == 0 { continue }
+        let place = ui.places[i]
+        if place.layer < layer || !contains(place.rect(), p) || !contains(place.clip, p) { continue }
+        layer = place.layer
+        is_hole = is_opening
+        best = .Some(i)
+    }
+    if is_hole { .None } else { best }
+}
+
+/// Whether the interface is at this point, as opposed to the canvas.
+pub fn Ui.covers(ui: Ui, x: f64, y: f64) -> bool { ui.hit(geo.pt(x, y)) is .Some(_) }
+
+@inline
+fn Ui.index(ui: Ui, id: u64) -> Option<u64> {
+    let at = ui.ids.get(id)?
+    .Some(at.to_u64())
+}
+
+/// Whether node `i` is node `of` or inside it.
+@inline
+fn Ui.is_within(ui: Ui, i: u64, of: u64) -> bool { i >= of && i < ui.nodes[of].end.to_u64() }
+
+/// The control at node `i`, unless it is disabled.
+fn Ui.control_at(ui: Ui, i: u64) -> Option<u64> {
+    let at = ui.nodes[i].owner
+    while at != NOBODY {
+        let node = ui.nodes[at.to_u64()]
+        if node.has(PRESSABLE | FOCUSABLE) { return if node.has(DISABLED) { .None } else { .Some(at.to_u64()) } }
+        at = if at == 0 { NOBODY } else { ui.nodes[node.parent.to_u64()].owner }
+    }
+    .None
+}
+
+/// The controls around node `i`, innermost first.
+fn Ui.owners(ui: Ui, i: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at = ui.nodes[i].owner
+    while at != NOBODY {
+        let node = ui.nodes[at.to_u64()]
+        out.push(node.id)
+        at = if at == 0 { NOBODY } else { ui.nodes[node.parent.to_u64()].owner }
+    }
+    out
+}
+
+fn Ui.set_hover(mut ui: Ui, move next: Vec<u64>) {
+    if next == ui.hover { return }
+    let before = std.mem.replace(mut ui.hover, move next)
+    for id in before { if !has_id(ui.hover, id) { ui.restate(id) } }
+    for i in 0..ui.hover.len() { if !has_id(before, ui.hover[i]) { ui.restate(ui.hover[i]) } }
+    ui.aim_tip()
+}
+
+/// Repaints a control whose state changed, and has the interface described again if that asked for the state.
+fn Ui.restate(mut ui: Ui, id: u64) {
+    if has_id(ui.watched, id) { ui.is_dirty = true }
+    let i = ui.index(id) ?? return
+    let node = ui.nodes[i]
+    if i >= ui.places.len() { return }
+    let area = geo.Bounds {}
+    for c in i..node.end.to_u64() {
+        let child = ui.nodes[c]
+        if child.owner.to_u64() != i || child.style == NOBODY { continue }
+        let s = ui.styles[child.style.to_u64()]
+        if s.hover is .None && s.press is .None && s.focus is .None { continue }
+        area = join(area, ui.places[c].reach)
+        if s.ease > 0.0 { ui.retarget(c) }
+    }
+    ui.touch(area)
+}
+
+fn Ui.hover_at(mut ui: Ui, p: geo.Point) -> bool {
+    ui.pointer = .Some(p)
+    let at = ui.hit(p)
+    ui.set_hover(if at is .Some(i) { ui.owners(i) } else { [] })
+    at is .Some(_)
+}
+
+/// Looks again at what is under a pointer that did not move, after the layout did.
+fn Ui.refresh_hover(mut ui: Ui) {
+    if !ui.holds.is_empty() { return }
+    if ui.pointer is .Some(p) { let _ = ui.hover_at(p) }
+}
+
+/// The cursor for where the pointer is, or `None` over the canvas.
+pub fn Ui.cursor(ui: Ui) -> Option<Cursor> {
+    if ui.is_lifting() { return .Some(.Grabbing) }
+    for h in ui.holds {
+        if h.id == 0 && h.bar == 0 { return .None }
+        if ui.index(h.id) is .Some(i) { return .Some(ui.cursor_of(i)) }
+        return .Some(.Default)
+    }
+    let i = ui.hit(ui.pointer?)?
+    .Some(ui.cursor_of(i))
+}
+
+fn Ui.cursor_of(ui: Ui, i: u64) -> Cursor {
+    let at = i
+    while at != 0 {
+        let node = ui.nodes[at]
+        if node.has(DISABLED) || !(node.cursor is .Default) { return if node.has(DISABLED) { .Default } else { node.cursor } }
+        at = node.parent.to_u64()
+    }
+    .Default
+}
+
+fn Ui.on_down(mut ui: Ui, p: Pointer) -> Route {
+    let at = geo.pt(p.x, p.y)
+    let _ = ui.hover_at(at)
+    ui.hide_tip()
+    ui.is_focus_visible = false
+    let hit = ui.hit(at)
+    ui.dismiss_outside(hit)
+    let i = hit ?? {
+        ui.set_focus(0, false)
+        ui.holds.push(Hold { pointer: p.id, id: 0, from: at, at })
+        return .Canvas
+    }
+    if p.button is .Left {
+        if ui.bar_at(at) is .Some((id, is_across)) {
+            ui.grab_bar(id, is_across, p)
+            return .Ui
+        }
+        ui.stop_scroll(i)
+    }
+    let control = ui.control_at(i) ?? {
+        // A press on a panel takes the focus away from a field, but stays in the dialog it is in.
+        if !ui.is_in_trap(i) { ui.set_focus(0, false) }
+        if p.button is .Left { ui.holds.push(Hold { pointer: p.id, id: 0, bar: 1, from: at, at, is_touch: p.is_touch }) }
+        return .Ui
+    }
+    let node = ui.nodes[control]
+    if p.button is .Right {
+        ui.signals.push(Signal { id: node.id, act: .Context { x: p.x, y: p.y } })
+        return .Ui
+    }
+    if !(p.button is .Left) { return .Ui }
+    let is_field = node.what is .Field
+    let is_first = ui.focus != node.id
+    if is_field || ui.nodes[control].has(FOCUSABLE) && ui.is_in_trap(control) { ui.set_focus(node.id, false) } else if !ui.is_in_trap(control) { ui.set_focus(0, false) }
+    ui.holds.push(Hold { pointer: p.id, id: node.id, from: at, at, is_touch: p.is_touch, is_field, is_drag: node.has(DRAGGABLE) })
+    ui.signals.push(Signal { id: node.id, act: .Press(p) })
+    if node.has(DRAGGABLE) { ui.signals.push(Signal { id: node.id, act: .Drag(Drag { phase: .Down, x: p.x, y: p.y, from_x: p.x, from_y: p.y, mods: p.mods }) }) }
+    // A field that selects all of itself keeps that on the press that focused it.
+    if !is_field { ui.lift_down(control, p) }
+    if is_field { ui.field_down(control, p, is_first) }
+    ui.restate(node.id)
+    .Ui
+}
+
+priv fn drag_of(h: Hold, phase: Phase, mods: Mods) -> Drag {
+    Drag { phase, x: h.at.x, y: h.at.y, from_x: h.from.x, from_y: h.from.y, mods }
+}
+
+/// How far a finger moves before it scrolls instead of pressing.
+priv const TOUCH_SLOP: f64 = 10.0
+
+fn Ui.on_move(mut ui: Ui, p: Pointer) -> Route {
+    let at = geo.pt(p.x, p.y)
+    let k = ui.holds.find_index({ h => h.pointer == p.id }) ?? {
+        let before = ui.hover.clone()
+        let is_over = ui.hover_at(at)
+        ui.follow_pointer(at, before)
+        return if is_over { .Ui } else { .Canvas }
+    }
+    let before = ui.holds[k].at
+    ui.holds[k].at = at
+    ui.pointer = .Some(at)
+    if ui.lift_move(p) { return .Ui }
+    let h = ui.holds[k]
+    if h.id == 0 && h.bar == 0 { return .Canvas }
+    if h.bar > 1 {
+        ui.drag_bar(h)
+        return .Ui
+    }
+    if h.is_touch && !h.is_drag && !h.is_field {
+        let moved = geo.pt(at.x - h.from.x, at.y - h.from.y)
+        if ui.is_flinging(h.pointer) || moved.x.abs() > TOUCH_SLOP || moved.y.abs() > TOUCH_SLOP {
+            if ui.finger_scroll(h, before) {
+                if h.id != 0 {
+                    ui.holds[k].id = 0
+                    ui.holds[k].bar = 1
+                    ui.restate(h.id)
+                }
+                return .Ui
+            }
+        }
+    }
+    if h.id == 0 { return .Ui }
+    let hit = ui.hit(at)
+    ui.set_hover(if hit is .Some(i) { ui.owners(i) } else { [] })
+    if h.is_drag { ui.say_drag(h.id, drag_of(h, .Move, p.mods)) }
+    if h.is_field { ui.field_drag(h) }
+    .Ui
+}
+
+/// Reports a drag, in place of the last report if nobody has heard that yet.
+fn Ui.say_drag(mut ui: Ui, id: u64, d: Drag) {
+    let last = ui.signals.len()
+    if last > 0 && ui.signals[last - 1].id == id {
+        if ui.signals[last - 1].act is .Drag(before) {
+            if before.phase is .Move {
+                ui.signals[last - 1].act = .Drag(d)
+                return
+            }
+        }
+    }
+    ui.signals.push(Signal { id, act: .Drag(d) })
+}
+
+fn Ui.on_up(mut ui: Ui, p: Pointer) -> Route {
+    let at = geo.pt(p.x, p.y)
+    let k = ui.holds.find_index({ h => h.pointer == p.id }) ?? {
+        return if ui.hover_at(at) { .Ui } else { .Canvas }
+    }
+    let h = ui.holds[k]
+    // Another button of the same mouse: the press goes on.
+    if h.id != 0 && !(p.button is .Left) { return .Ui }
+    let _ = ui.holds.swap_remove(k) ?? h
+    ui.let_go(h.pointer)
+    let hit = ui.hit(at)
+    if ui.lift_up(p.id) {
+        ui.restate(h.id)
+    } else if h.id != 0 {
+        if h.is_drag { ui.say_drag(h.id, drag_of(Hold { at, ..h }, .Up, p.mods)) }
+        if hit is .Some(i) && ui.index(h.id) is .Some(owner) {
+            if ui.is_within(i, owner) && ui.control_at(i) == .Some(owner) {
+                ui.signals.push(Signal { id: h.id, act: .Click { count: p.clicks, mods: p.mods } })
+            }
+        }
+        ui.restate(h.id)
+    }
+    if p.is_touch {
+        ui.pointer = .None
+        ui.set_hover([])
+    } else {
+        let _ = ui.hover_at(at)
+    }
+    if h.id == 0 && h.bar == 0 { .Canvas } else { .Ui }
+}
+
+fn Ui.on_cancel(mut ui: Ui, p: Pointer) -> Route {
+    let k = ui.holds.find_index({ h => h.pointer == p.id }) ?? return .Canvas
+    let h = ui.holds[k]
+    let _ = ui.holds.swap_remove(k) ?? h
+    ui.let_go(h.pointer)
+    let _ = ui.lift_cancel()
+    if h.id != 0 {
+        if h.is_drag { ui.say_drag(h.id, drag_of(h, .Cancel, p.mods)) }
+        ui.restate(h.id)
+    }
+    ui.pointer = .None
+    ui.set_hover([])
+    if h.id == 0 && h.bar == 0 { .Canvas } else { .Ui }
+}

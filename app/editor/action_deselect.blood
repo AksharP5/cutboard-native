@@ -1,0 +1,48 @@
+/// What Escape leaves: the tool, the group being edited one level at a time, or the selection. Port of
+/// `actionDeselect.ts`.
+namespace editor
+
+priv fn action_deselect(mut e: Editor) -> ActionResult {
+    let current = e.state.active_tool
+    let tool = if is_toggle_tool(current.ty) {
+        model.update_active_tool(current, current.last_active_tool ?? e.preferred_selection_tool(), model.ToolOptions { last_active_tool: .Some(.None) })
+    } else {
+        model.update_active_tool(current, e.preferred_selection_tool())
+    }
+    apply_tool_cursor(mut e, tool.ty)
+
+    let next = Selection {}
+    if e.state.editing_group_id is .Some(editing) {
+        let group = editing.clone()
+        let ids = e.state.selected_element_ids.clone()
+        if ids.is_empty() {
+            for i in shape.get_elements_in_group(e.scene, group) { ids.insert(e.scene.elements[i].id.clone()) }
+        }
+        let parent = parent_group(e, group, ids)
+        next = select_groups_for_selected_elements(e.scene, move ids, move parent)
+    }
+    let Selection { ids, groups, editing_group } = move next
+    e.state.selected_element_ids = move ids
+    e.state.selected_group_ids = move groups
+    e.state.editing_group_id = move editing_group
+    e.state.active_tool = tool
+    e.state.active_embeddable = .None
+    e.state.selected_linear_element = .None
+    e.state.selection_element = .None
+    e.state.show_hyperlink_popup = .Hidden
+    e.state.suggested_binding = .None
+    e.state.frame_to_highlight = .None
+    .Done(.Immediately)
+}
+
+/// `getParentEditingGroupId`: the group around the one being edited.
+priv fn parent_group(e: Editor, editing: str, ids: Set<str>) -> Option<str> {
+    let candidates = model.get_selected_elements(e.scene, ids)
+    if candidates.is_empty() { candidates = shape.get_elements_in_group(e.scene, editing) }
+    for i in candidates {
+        let groups = e.scene.elements[i].group_ids
+        let .Some(at) = groups.find_index { g => g == editing } else { continue }
+        if at + 1 < groups.len() { return .Some(groups[at + 1].clone()) }
+    }
+    .None
+}
