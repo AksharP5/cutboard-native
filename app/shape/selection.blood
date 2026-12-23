@@ -1,9 +1,8 @@
-/// Port of `element/src/selection.ts` and `frameChildren.ts`. Selected ids are a set; `makeNextSelectedElementIds`,
-/// which only keeps object identity for memoization, has no counterpart.
+/// The parts of `element/src/selection.ts` that need geometry; `model` has the rest.
 namespace shape
 
-/// The children of a frame, deleted ones included, in order.
-pub fn get_frame_children(scene: model.Scene, elements: [u64], frame_id: str) -> Vec<u64> {
+/// `getFrameChildren` among `elements`, in order.
+priv fn children_among(scene: model.Scene, elements: [u64], frame_id: str) -> Vec<u64> {
     let out: Vec<u64> = []
     for i in elements {
         if is_child_of(scene.elements[i], frame_id) { out.push(i) }
@@ -13,26 +12,12 @@ pub fn get_frame_children(scene: model.Scene, elements: [u64], frame_id: str) ->
 
 priv fn is_child_of(e: model.Element, frame_id: str) -> bool { if e.frame_id is .Some(id) { id == frame_id } else { false } }
 
-/// Leaves out the children of frames that are themselves among the elements.
-pub fn exclude_elements_in_frames_from_selection(scene: model.Scene, elements: [u64]) -> Vec<u64> {
-    let frames: Set<str> = Set.new()
-    for i in elements {
-        if scene.elements[i].is_frame_like() { frames.insert(scene.elements[i].id.clone()) }
-    }
-    let out: Vec<u64> = []
-    for i in elements {
-        let inside = if scene.elements[i].frame_id is .Some(id) { frames.contains(id) } else { false }
-        if !inside { out.push(i) }
-    }
-    out
-}
-
 /// Those of `elements` a selection box takes in.
 pub fn get_elements_within_selection(
     scene: model.Scene,
     elements: [u64],
     selection: model.Element,
-    mode: BoxSelectionMode,
+    mode: model.BoxSelectionMode,
     mut cache: BoundsCache,
 ) -> Vec<u64> {
     let c = get_element_absolute_coords(selection, scene)
@@ -62,72 +47,4 @@ pub fn get_visible_and_non_selected_elements(
         if !skipped.contains(i) && is_in_view(view_bounds, cache.bounds(scene, i)) { out.push(i) }
     }
     out
-}
-
-/// Whether any live element is selected.
-pub fn is_some_element_selected(scene: model.Scene, selected_element_ids: Set<str>) -> bool {
-    for id in selected_element_ids.items_view() {
-        if scene.get(id).is_some() { return true }
-    }
-    false
-}
-
-@derive(Copy, Eq, Show)
-pub struct SelectedOptions {
-    /// Adds the labels of selected containers and arrows.
-    pub include_bound_text_element: bool = false
-    /// Adds the children of selected frames, before the frame.
-    pub include_elements_in_frames: bool = false
-}
-
-/// The live selected elements, in order.
-pub fn get_selected_elements(scene: model.Scene, selected_element_ids: Set<str>, options: SelectedOptions = SelectedOptions {}) -> Vec<u64> {
-    let selected: Vec<u64> = []
-    if selected_element_ids.len() == 0 { return selected }
-    for id in selected_element_ids.items_view() {
-        if live_position(scene, id) is .Some(i) { selected.push(i) }
-    }
-    if options.include_bound_text_element {
-        for i in 0..scene.elements.len() {
-            let e = scene.elements[i]
-            if !(e.ty is .Text) || e.is_deleted { continue }
-            if e.container_id is .Some(id) {
-                if selected_element_ids.contains(id) && !selected_element_ids.contains(e.id) { selected.push(i) }
-            }
-        }
-    }
-    selected.sort()
-    if !options.include_elements_in_frames { return selected }
-
-    let added: Set<u64> = Set.new()
-    for i in selected { added.insert(i) }
-    let out: Vec<u64> = []
-    for i in selected {
-        if scene.elements[i].is_frame_like() {
-            for j in 0..scene.elements.len() {
-                if is_child_of(scene.elements[j], scene.elements[i].id) && !added.contains(j) { out.push(j) }
-            }
-        }
-        out.push(i)
-    }
-    out
-}
-
-/// What an action applies to: the text being edited, else the element being drawn, else the selection with its
-/// labels. Pass no `new_element` for the `autoshape` tool, whose element is only a preview.
-pub fn get_target_elements(
-    scene: model.Scene,
-    selected_element_ids: Set<str>,
-    editing_text_element: Option<u64>,
-    new_element: Option<u64>,
-) -> Vec<u64> {
-    if editing_text_element is .Some(i) { return [i] }
-    if new_element is .Some(i) { return [i] }
-    get_selected_elements(scene, selected_element_ids, SelectedOptions { include_bound_text_element: true })
-}
-
-/// The text being edited, else the only selected element if it is a text.
-pub fn get_active_text_element(scene: model.Scene, selected: [u64], editing_text_element: Option<u64>) -> Option<u64> {
-    if editing_text_element.is_some() { return editing_text_element }
-    if selected.len() == 1 && scene.elements[selected[0]].ty is .Text { .Some(selected[0]) } else { .None }
 }

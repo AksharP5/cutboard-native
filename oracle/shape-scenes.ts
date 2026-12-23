@@ -3,10 +3,10 @@ import * as bounds from "@excalidraw/element/bounds";
 import * as collision from "@excalidraw/element/collision";
 import * as frames from "@excalidraw/element/frame";
 import * as selection from "@excalidraw/element/selection";
-import * as sort from "@excalidraw/element/sortElements";
 import * as utils from "@excalidraw/element/utils";
 import * as viewport from "@excalidraw/element/viewport";
 import { getGlobalFixedPointForBindableElement, normalizeFixedPoint, maxBindingDistance_simple } from "@excalidraw/element/binding";
+import { syncInvalidIndices } from "@excalidraw/element/fractionalIndex";
 import { LinearElementEditor } from "@excalidraw/element/linearElementEditor";
 import { sceneCoordsToViewportCoords, viewportCoordsToSceneCoords } from "@excalidraw/common";
 import { pointRotateRads } from "@excalidraw/math";
@@ -74,6 +74,8 @@ function scene() {
       target.boundElements = [...(target.boundElements ?? []).filter((b: AnyElement) => b.id !== arrow.id), { type: "arrow", id: arrow.id }];
     }
   }
+  syncInvalidIndices(all);
+  for (const e of all) e.version = 1;
   return all;
 }
 
@@ -109,8 +111,6 @@ for (let n = 0; n < 130; n++) {
   // Selection
   const chosen = all.filter(() => r.next() < 0.4);
   const selectedElementIds = Object.fromEntries(chosen.map((e) => [e.id, true])) as any;
-  const selected = [[false, false], [true, false], [false, true], [true, true]].map(([includeBoundTextElement, includeElementsInFrames]) =>
-    ids(selection.getSelectedElements(all, { selectedElementIds }, { includeBoundTextElement, includeElementsInFrames })));
   const picks = some(0.5);
   const view = { scrollX: cut(r.range(-200, 300)), scrollY: cut(r.range(-200, 300)), zoom: { value: r.pick([0.5, 1, 1.7]) as any }, width: 400, height: 260, offsetLeft: 12, offsetTop: 7 };
   const padding = { top: 1, right: 20, bottom: 3, left: 4 };
@@ -161,9 +161,7 @@ for (let n = 0; n < 130; n++) {
         const change = (act: (elements: AnyElement[], own: (list: AnyElement[]) => AnyElement[]) => AnyElement[] | void) => {
           const copy = structuredClone(all);
           const result = act(copy, (list) => list.map((e) => copy[at.get(e.id)!])) || copy;
-          // Version bumps less those of syncing fractional indices, which callers do.
-          const bumps = result.map((e) => e.version - 1 - (e.index === all[at.get(e.id)!].index ? 0 : 1));
-          return [ids(result), result.map((e) => at.get(e.frameId) ?? (e.frameId ? -1 : null)), bumps];
+          return [ids(result), result.map((e) => at.get(e.frameId) ?? (e.frameId ? -1 : null)), result.map((e) => e.version - 1), result.map((e) => e.index)];
         };
         const same = (elements: AnyElement[]) => elements[at.get(frame.id)!];
         return [
@@ -177,14 +175,12 @@ for (let n = 0; n < 130; n++) {
             const app = { scene: { getSelectedElements: (o: any) => selection.getSelectedElements(o.elements, o) } } as any;
             frames.updateFrameMembershipOfSelectedElements(elements, state, app);
           }),
+          change((elements, own) => frames.bindElementsToFramesAfterDuplication(elements, own(picks), new Map(all.map((e, i) => [e.id, all.at(-1 - i).id])))),
         ];
       })(),
     };
   });
   const byFrame = [...frames.groupByFrameLikes(all)].map(([id, list]) => [id, ids(list)]);
-
-  // Order
-  const shuffled = [...all].sort(() => r.next() - 0.5);
 
   // Binding
   const targets = live.filter((e) => BINDABLE.includes(e.type) && !e.containerId);
@@ -231,8 +227,7 @@ for (let n = 0; n < 130; n++) {
 
   scenes.push({
     elements: all.map(slim), boxes,
-    chosen: ids(chosen), selected, picks: ids(picks),
-    outsideFrames: ids(selection.excludeElementsInFramesFromSelection(picks)),
+    chosen: ids(chosen), picks: ids(picks),
     view: numbers([view.scrollX, view.scrollY, view.zoom.value, view.width, view.height, view.offsetLeft, view.offsetTop]),
     inView: ids(live.filter((e) => viewport.isElementInViewport(e, view.width, view.height, view, map))),
     snapTo: ids(selection.getVisibleAndNonSelectedElements(live, picks, view, map)),
@@ -246,7 +241,6 @@ for (let n = 0; n < 130; n++) {
     common: at.get(frames.getCommonFrameId(picks) as string) ?? -1, commonOfFew: at.get(frames.getCommonFrameId(picks.slice(0, 2)) as string) ?? -1,
     together: frames.frameAndChildrenSelectedTogether(picks),
     ungrouped: ids(frames.omitGroupsContainingFrameLikes(live, picks)),
-    shuffled: ids(shuffled), ordered: ids(sort.normalizeElementOrder(shuffled)), labelled: ids(sort.normalizeBoundElementsOrder(shuffled)),
     hovers, snaps,
   });
 }
