@@ -1,0 +1,253 @@
+/// The nodes a description is made of, and how they say where they go and how they look.
+namespace widget
+
+const CLEAR: raster.Color = raster.Color { r: 0, g: 0, b: 0, a: 0 }
+/// Stands for a distance that was not given.
+pub const UNSET: f64 = std.f64.INFINITY
+
+/// How long a side is. `Part` is a fraction of the space inside the parent.
+@derive(Copy, Eq)
+pub enum Size { Hug, Px(f64), Fill, Part(f64) }
+
+@derive(Copy, Eq)
+priv enum Axis { Column, Row, Stack }
+
+/// Where children go across the axis, or in both directions of a stack. `Auto` stretches in a column, centers in a
+/// row and starts in a stack.
+@derive(Copy, Eq)
+pub enum Align { Auto, Start, Center, End, Stretch }
+
+@derive(Copy, Eq)
+pub enum Justify { Start, Center, End, Between }
+
+@derive(Copy, Eq)
+pub struct Pad { pub l: f64 = 0.0, pub t: f64 = 0.0, pub r: f64 = 0.0, pub b: f64 = 0.0 }
+
+pub fn Pad.all(n: f64) -> Pad { Pad { l: n, t: n, r: n, b: n } }
+pub fn Pad.xy(x: f64, y: f64) -> Pad { Pad { l: x, t: y, r: x, b: y } }
+
+/// Takes a child out of the flow and holds it at these distances from the parent's edges. With neither side of a
+/// direction given it is centered there, with both it is stretched.
+@derive(Copy, Eq)
+pub struct Pin { pub l: f64 = UNSET, pub t: f64 = UNSET, pub r: f64 = UNSET, pub b: f64 = UNSET }
+
+@derive(Copy, Eq, Show)
+pub enum Role {
+    None, Button, Checkbox, Switch, Radio, RadioGroup, Slider, SpinButton, TextField, Tab, TabList, TabPanel, Menu, MenuItem
+    MenuItemCheckbox, MenuItemRadio, List, ListItem, Dialog, Tooltip, Status, Alert, Heading, Separator, Image, Group
+    Toolbar, Link, Progress, Region
+}
+
+/// How a box is painted. Colors with no alpha paint nothing; `ink`, the color of text and icons, is then the
+/// parent's.
+@derive(Copy, Eq)
+pub struct Look {
+    pub fill: raster.Color = CLEAR
+    pub ink: raster.Color = CLEAR
+    pub border: raster.Color = CLEAR
+    /// `box-shadow: 0 0 0 <ring_width> <ring>`, or inside the box when the width is negative.
+    pub ring: raster.Color = CLEAR
+    pub ring_width: f32 = 0.0
+    pub opacity: f32 = 1.0
+    pub dx: f32 = 0.0
+    pub dy: f32 = 0.0
+    pub scale: f32 = 1.0
+}
+
+@derive(Copy, Eq)
+pub enum Shadow { None, Island, IslandStronger, Modal, Dropdown, Message }
+
+/// How a box appears.
+@derive(Copy, Eq)
+pub enum Enter {
+    None
+    /// Fades in over this many milliseconds.
+    Fade(f32)
+    /// As upstream's dialogs: a fade while it grows past its size and settles.
+    Pop
+    /// Grows from nothing with a bounce, as the check mark of a finished button.
+    Bounce
+}
+
+/// The looks of a box as the pointer and keyboard reach it. A look not given is `base`; `press` comes before
+/// `hover`, which comes before `focus`, and `focus` shows only for the keyboard. Inside a control it is the control's
+/// state that counts.
+@derive(Copy, Eq)
+pub struct Style {
+    pub base: Look = Look {}
+    pub hover: Option<Look> = .None
+    pub press: Option<Look> = .None
+    pub focus: Option<Look> = .None
+    pub radii: raster.Radii = raster.Radii {}
+    pub border_width: f64 = 0.0
+    /// Dash and gap of the border, 0 for a solid one, and whether the dashes march.
+    pub dash: f64 = 0.0
+    pub is_marching: bool = false
+    pub shadow: Shadow = .None
+    /// Milliseconds a change of look takes, eased out.
+    pub ease: f32 = 0.0
+    pub enter: Enter = .None
+}
+
+pub fn Style.fill(color: raster.Color, radius: f64) -> Style { Style { base: Look { fill: color }, radii: raster.Radii.all(radius) } }
+
+/// Everything about a container. Sizes include the border and the padding.
+pub struct Box {
+    /// Tells it apart from its siblings when their number changes, and names what it holds: scroll offsets, focus.
+    pub key: str = ""
+    pub w: Size = .Hug
+    pub h: Size = .Hug
+    pub min_w: f64 = 0.0
+    pub max_w: f64 = std.f64.INFINITY
+    pub min_h: f64 = 0.0
+    pub max_h: f64 = std.f64.INFINITY
+    /// Its share of the space left along the parent's axis.
+    pub grow: f64 = 0.0
+    /// Gives up space along the parent's axis when there is not enough.
+    pub shrink: bool = false
+    pub pad: Pad = Pad {}
+    pub gap: f64 = 0.0
+    /// Between the lines of a wrapped row; `gap` when not given.
+    pub line_gap: f64 = UNSET
+    pub align: Align = .Auto
+    pub justify: Justify = .Start
+    /// Overrides the parent's `align`.
+    pub align_self: Align = .Auto
+    pub wrap: bool = false
+    pub pin: Option<Pin> = .None
+    pub style: Option<Style> = .None
+    /// Cuts off what sticks out.
+    pub clip: bool = false
+    /// Stops the pointer from reaching the canvas even where nothing is painted.
+    pub is_solid: bool = false
+    pub role: Role = .None
+    pub name: str = ""
+    pub cursor: Cursor = .Default
+}
+
+/// A stretch of `Ui.words`.
+@derive(Copy, Eq)
+priv struct Span { from: u32 = 0, to: u32 = 0 }
+
+@derive(Copy, Eq)
+pub enum Weight { Regular, Medium, SemiBold, Bold }
+
+/// How text is set. `line` is the line height in pixels, 0 for the font's own.
+@derive(Copy, Eq)
+pub struct Type {
+    pub size: f64 = 14.0
+    pub weight: Weight = .Regular
+    pub line: f64 = 0.0
+    pub spacing: f64 = 0.0
+    /// A `typeface.Font.family`; 0 for the interface's font.
+    pub family: u32 = 0
+}
+
+@derive(Copy, Eq)
+priv enum Overflow { Clip, Ellipsis, Wrap }
+
+@derive(Copy, Eq)
+priv enum What {
+    Box
+    Text { words: Span, kind: Type, overflow: Overflow, align: Align }
+    Icon(Icon)
+    /// Index into `Ui.fields`.
+    Field(u32)
+    /// Index into `Ui.drawings`.
+    Drawing(u32)
+    /// A list or an image of the caller's stores, at `scale` from its own origin.
+    Picture { list: u32, x: f64, y: f64, scale: f64 }
+    Image(u32)
+    Hole
+    Spinner
+    /// The hue strip, the saturation square at this hue, the transparency strip of a color, and the checkerboard.
+    Hues
+    Shades(f64)
+    Fade(raster.Color)
+    Checkers
+}
+
+/// Where a box goes that is not part of its parent's flow at all, see `overlay.blood`.
+@derive(Copy, Eq)
+priv struct Afloat {
+    /// The box it hangs on, or 0 for the rectangle.
+    anchor: u64 = 0
+    x: f64 = 0.0
+    y: f64 = 0.0
+    side: Side = .Below
+    align: Align = .Start
+    gap: f64 = 0.0
+    shift: f64 = 0.0
+    margin: f64 = 0.0
+    is_flippable: bool = true
+    is_centered: bool = false
+    has_anchor_width: bool = false
+    z: u32 = 0
+    order: u32 = 0
+}
+
+@derive(Copy, Eq)
+priv struct Flow {
+    axis: Axis = .Stack
+    w: Size = .Hug
+    h: Size = .Hug
+    min_w: f64 = 0.0
+    max_w: f64 = std.f64.INFINITY
+    min_h: f64 = 0.0
+    max_h: f64 = std.f64.INFINITY
+    grow: f64 = 0.0
+    pad: Pad = Pad {}
+    gap: f64 = 0.0
+    line_gap: f64 = 0.0
+    align: Align = .Auto
+    justify: Justify = .Start
+    align_self: Align = .Auto
+    is_shrinkable: bool = false
+    is_wrapped: bool = false
+    pin: Option<Pin> = .None
+}
+
+const NOBODY: u32 = 0xffff_ffff
+
+const PRESSABLE: u32 = 1
+const FOCUSABLE: u32 = 2
+const DRAGGABLE: u32 = 4
+const DISABLED: u32 = 8
+const SOLID: u32 = 16
+const CLIPS: u32 = 32
+const SCROLLS_X: u32 = 64
+const SCROLLS_Y: u32 = 128
+const CHECKED: u32 = 256
+const MIXED: u32 = 512
+const EXPANDED: u32 = 1024
+const HAS_CHECK: u32 = 2048
+/// Reached with the arrow keys from the one focusable control of its group, not with Tab.
+const ROVING: u32 = 4096
+const HAS_POPUP: u32 = 8192
+const AUTOFOCUS: u32 = 16384
+/// Not part of the accessibility tree.
+const HIDDEN: u32 = 32768
+
+/// One box of the description. Children follow their parent; `end` is past its last descendant.
+@derive(Copy, Eq)
+priv struct Node {
+    id: u64
+    parent: u32
+    end: u32 = 0
+    /// The innermost control this is in, itself included.
+    owner: u32 = NOBODY
+    flags: u32 = 0
+    what: What = .Box
+    ink: raster.Color = CLEAR
+    /// Index into `Ui.styles`, or `NOBODY`.
+    style: u32 = NOBODY
+    flow: Flow = Flow {}
+    afloat: Option<Afloat> = .None
+    role: Role = .None
+    name: Span = Span {}
+    value: Span = Span {}
+    cursor: Cursor = .Default
+}
+
+@inline
+priv fn Node.has(n: Node, flag: u32) -> bool { n.flags & flag != 0 }

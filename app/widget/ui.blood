@@ -1,0 +1,396 @@
+/// The interface as a whole. An application keeps one `Ui`, hands it every input event, and describes the whole
+/// interface to it when something changed:
+///
+///     let route = ui.event(event, now)
+///     if ui.is_stale() { ui.frame(screen, now, mut fonts) { ui => describe(mut app, mut ui) } }
+///
+/// The description is plain calls: `if ui.button("Undo") { app.undo() }`. The values shown live in the application;
+/// the `Ui` remembers only what belongs to the interface itself, by the keys and names in the description: which
+/// control has the focus, how far a list is scrolled, the text being edited.
+namespace widget
+
+priv struct Open { at: u32, children: u32, scope: u64 }
+
+/// Sizes that upstream changes with the kind of screen.
+@derive(Copy, Eq)
+pub struct Metrics {
+    /// `--default-button-size` and `--default-icon-size`
+    pub button: f64 = 32.0
+    pub icon: f64 = 16.0
+    /// `--lg-button-size` and `--lg-icon-size`: the toolbar and the corners of the screen.
+    pub large_button: f64 = 36.0
+    pub large_icon: f64 = 16.0
+    /// `--editor-container-padding`
+    pub margin: f64 = 16.0
+}
+
+/// The sizes for a display `device_width` logical pixels wide.
+pub fn Metrics.of(device_width: f64, is_phone: bool) -> Metrics {
+    let margin = if is_phone { 12.0 } else { 16.0 }
+    if device_width < 1921.0 { return Metrics { margin } }
+    Metrics { button: 36.0, icon: 20.0, large_button: 38.0, large_icon: 20.0, margin }
+}
+
+pub struct Ui {
+    pub theme: Theme = LIGHT
+    pub metrics: Metrics = Metrics {}
+    /// Which editing keys text fields follow.
+    pub keys: Keys = .Pc
+    /// Mirrors the whole layout, for languages written right to left.
+    pub is_rtl: bool = false
+    /// The person asked for less motion: only fades remain.
+    pub is_calm: bool = false
+    /// The `typeface.Font.family` of the interface.
+    pub font: u32 = 10
+    priv screen: Screen = Screen { w: 0.0, h: 0.0 }
+    priv now: f64 = 0.0
+
+    // The description, and the one before it.
+    priv nodes: Vec<Node> = []
+    priv styles: Vec<Style> = []
+    priv words: str = ""
+    priv drawings: Vec<Drawing> = []
+    priv bindings: Vec<Binding> = []
+    priv ids: Ids = Ids {}
+    priv open: Vec<Open> = []
+    priv last: u64 = 0
+    priv old_nodes: Vec<Node> = []
+    priv old_styles: Vec<Style> = []
+    priv old_words: str = ""
+    priv old_ids: Ids = Ids {}
+    priv is_settled: bool = false
+    priv old_drawings: Vec<Drawing> = []
+
+    // Where everything went.
+    priv places: Vec<Place> = []
+    /// The floating boxes, back to front.
+    priv floats: Vec<u32> = []
+    priv old_places: Vec<Place> = []
+    priv scratch: Vec<Share> = []
+    priv damage: Vec<geo.Bounds> = []
+    priv shapes: Shapes = Shapes {}
+    priv icons: IconCache = IconCache {}
+
+    // What the pointer and the keyboard are doing.
+    priv signals: Vec<Signal> = []
+    priv was_heard: bool = false
+    priv is_dirty: bool = true
+    priv must_layout: bool = true
+    priv hover: Vec<u64> = []
+    priv pointer: Option<geo.Point> = .None
+    priv holds: Vec<Hold> = []
+    priv watched: Vec<u64> = []
+    priv focus: u64 = 0
+    priv is_focus_visible: bool = false
+    priv is_space_down: bool = false
+    priv stack: Vec<Standing> = []
+    priv timers: Vec<Timer> = []
+    priv scrolls: Vec<Scroll> = []
+    priv flings: Vec<Fling> = []
+    priv eases: Vec<Ease> = []
+    priv fields: Vec<Field> = []
+    priv requests: Vec<Request> = []
+    priv warm_until: f64 = std.f64.NEG_INFINITY
+    priv typed: str = ""
+    priv typed_until: f64 = std.f64.NEG_INFINITY
+}
+
+pub fn Ui.new() -> Ui { Ui {} }
+
+/// Whether the interface must be described again: something was clicked, typed or is due.
+pub fn Ui.is_stale(ui: Ui) -> bool { ui.is_dirty || !ui.signals.is_empty() }
+
+/// Has the interface described again, for changes that did not come through `event`.
+pub fn Ui.invalidate(mut ui: Ui) { ui.is_dirty = true }
+
+/// The rectangle the interface is laid out in.
+pub fn Ui.screen(ui: Ui) -> Screen { ui.screen }
+
+/// The time given to the last `event`, `frame` or `advance`.
+pub fn Ui.now(ui: Ui) -> f64 { ui.now }
+
+/// Describes, lays out and compares. `describe` runs again when it acted on input, so that what it says after the
+/// change is what is shown. Read `take_damage` afterwards to learn what to repaint.
+pub fn Ui.frame(mut ui: Ui, screen: Screen, now: f64, mut fonts: typeface.Fonts, describe: (mut Ui) -> ()) {
+    ui.advance(now)
+    if screen != ui.screen {
+        if screen.scale != ui.screen.scale { ui.shapes.clear() }
+        ui.screen = screen
+        ui.must_layout = true
+        ui.damage.clear()
+        ui.damage.push(geo.Bounds { x1: 0.0, y1: 0.0, x2: screen.w, y2: screen.h })
+    }
+    // Twice settles what a click changed, and once more what only the new layout tells, as which rows are in view.
+    for _ in 0..4 {
+        ui.is_dirty = false
+        ui.describe_once(describe)
+        let was_heard = ui.was_heard
+        ui.signals.clear()
+        if was_heard { continue }
+        ui.settle(mut fonts)
+        if !ui.is_dirty { break }
+    }
+    ui.is_dirty = false
+}
+
+priv fn Ui.describe_once(mut ui: Ui, describe: (mut Ui) -> ()) {
+    if ui.is_settled {
+        std.mem.swap(mut ui.nodes, mut ui.old_nodes)
+        std.mem.swap(mut ui.styles, mut ui.old_styles)
+        std.mem.swap(mut ui.words, mut ui.old_words)
+        std.mem.swap(mut ui.drawings, mut ui.old_drawings)
+        std.mem.swap(mut ui.ids, mut ui.old_ids)
+        ui.is_settled = false
+    }
+    ui.nodes.clear()
+    ui.styles.clear()
+    std.text.clear(mut ui.words)
+    ui.drawings.clear()
+    ui.bindings.clear()
+    ui.floats.clear()
+    ui.watched.clear()
+    ui.ids.clear()
+    ui.open.clear()
+    ui.was_heard = false
+    for timer in mut ui.timers { timer.is_wanted = false }
+    let flow = Flow { w: .Px(ui.screen.w), h: .Px(ui.screen.h), align: .Stretch }
+    ui.nodes.push(Node { id: 1, parent: NOBODY, flow })
+    ui.ids.set(1, 0)
+    ui.open.push(Open { at: 0, children: 0, scope: 1 })
+    describe(mut ui)
+    ui.nodes[0].end = ui.nodes.len().to_u32()
+    ui.timers.retain { timer => timer.is_wanted }
+}
+
+// Building
+
+/// The id a child of the open box gets for `key`, or for its place among its siblings when that is empty.
+priv fn Ui.make_id(mut ui: Ui, key: str) -> u64 {
+    let last = ui.open.len() - 1
+    let id = if key.is_empty() {
+        ui.open[last].children += 1
+        std.hash.mix64(ui.nodes[ui.open[last].at.to_u64()].id ^ ui.open[last].children.to_u64())
+    } else {
+        std.hash.wyhash(key, ui.open[last].scope)
+    }
+    while ui.ids.get(id) is .Some(_) { id = std.hash.mix64(id +% 0x9e37_79b9) }
+    id
+}
+
+/// The id of the control called `key` next to the ones described now, to ask about it before or after it.
+pub fn Ui.id(ui: Ui, key: str) -> u64 { std.hash.wyhash(key, ui.open[ui.open.len() - 1].scope) }
+
+/// The id of what was described last: a control just returned from, or the container just closed.
+pub fn Ui.last(ui: Ui) -> u64 { ui.last }
+
+priv fn Ui.say(mut ui: Ui, words: str) -> Span {
+    let from = ui.words.len().to_u32()
+    ui.words.push_str(words)
+    Span { from, to: ui.words.len().to_u32() }
+}
+
+@inline
+priv fn Ui.said(ui: Ui, span: Span) -> view str { ui.words[span.from.to_u64()..span.to.to_u64()] }
+
+priv fn Ui.push(mut ui: Ui, move node: Node) -> u32 {
+    let at = ui.nodes.len().to_u32()
+    let parent = ui.open[ui.open.len() - 1].at
+    let owner = if node.has(PRESSABLE | FOCUSABLE) { at } else { ui.nodes[parent.to_u64()].owner }
+    ui.ids.set(node.id, at)
+    ui.last = node.id
+    ui.nodes.push(Node { parent, end: at + 1, owner, ..node })
+    at
+}
+
+priv fn Ui.push_style(mut ui: Ui, style: Style) -> u32 {
+    ui.styles.push(style)
+    ui.styles.len().to_u32() - 1
+}
+
+priv fn flow_of(b: Box, axis: Axis) -> Flow {
+    Flow {
+        axis
+        w: b.w
+        h: b.h
+        min_w: b.min_w
+        max_w: b.max_w
+        min_h: b.min_h
+        max_h: b.max_h
+        grow: b.grow
+        pad: b.pad
+        gap: b.gap
+        line_gap: if b.line_gap == UNSET { b.gap } else { b.line_gap }
+        align: b.align
+        justify: b.justify
+        align_self: b.align_self
+        is_shrinkable: b.shrink
+        is_wrapped: b.wrap
+        pin: b.pin
+    }
+}
+
+/// Opens a box; everything up to `finish` goes inside it.
+priv fn Ui.begin(mut ui: Ui, b: Box, axis: Axis, flags: u32) -> u32 {
+    let id = ui.make_id(b.key)
+    let name = ui.say(b.name)
+    let flags = flags | (if b.clip { CLIPS } else { 0 }) | (if b.is_solid { SOLID } else { 0 })
+    let style = NOBODY
+    let ink = CLEAR
+    let flow = flow_of(b, axis)
+    if b.style is .Some(s) {
+        style = ui.push_style(s)
+        ink = s.base.ink
+        if s.base.fill.a != 0 { flags |= SOLID }
+        if s.border_width > 0.0 {
+            let w = s.border_width
+            flow.pad = Pad { l: flow.pad.l + w, t: flow.pad.t + w, r: flow.pad.r + w, b: flow.pad.b + w }
+        }
+    }
+    let at = ui.push(Node { id, parent: 0, flags, ink, style, flow, role: b.role, name, cursor: b.cursor })
+    let scope = if b.key.is_empty() { ui.open[ui.open.len() - 1].scope } else { id }
+    ui.open.push(Open { at, children: 0, scope })
+    at
+}
+
+priv fn Ui.finish(mut ui: Ui) {
+    let at = (ui.open.pop() ?? Open { at: 0, children: 0, scope: 1 }).at.to_u64()
+    ui.nodes[at].end = ui.nodes.len().to_u32()
+    ui.last = ui.nodes[at].id
+}
+
+/// Children side by side.
+pub fn Ui.row(mut ui: Ui, b: Box = Box {}, body: (mut Ui) -> ()) {
+    let _ = ui.begin(b, .Row, 0)
+    body(mut ui)
+    ui.finish()
+}
+
+/// Children below each other.
+pub fn Ui.column(mut ui: Ui, b: Box = Box {}, body: (mut Ui) -> ()) {
+    let _ = ui.begin(b, .Column, 0)
+    body(mut ui)
+    ui.finish()
+}
+
+/// Children on top of each other, the last in front.
+pub fn Ui.stack(mut ui: Ui, b: Box = Box {}, body: (mut Ui) -> ()) {
+    let _ = ui.begin(b, .Stack, 0)
+    body(mut ui)
+    ui.finish()
+}
+
+/// An empty box, painted with its style.
+pub fn Ui.block(mut ui: Ui, b: Box = Box {}) {
+    let _ = ui.begin(b, .Stack, 0)
+    ui.finish()
+}
+
+/// Takes the space that is left in a row or column.
+pub fn Ui.spacer(mut ui: Ui) { ui.block(grow: 1.0) }
+
+/// Keeps the names of controls inside apart from the same names outside, without a box of its own.
+pub fn Ui.scope(mut ui: Ui, key: str, body: (mut Ui) -> ()) {
+    let last = ui.open.len() - 1
+    let before = ui.open[last].scope
+    ui.open[last].scope = std.hash.wyhash(key, before)
+    body(mut ui)
+    ui.open[last].scope = before
+}
+
+/// How a run of text is set and what it does when there is not enough room.
+pub struct TextStyle {
+    pub size: f64 = 14.0
+    pub weight: Weight = .Regular
+    pub line: f64 = 0.0
+    pub spacing: f64 = 0.0
+    pub family: u32 = 0
+    /// The color; the parent's when it has no alpha.
+    pub ink: raster.Color = CLEAR
+    /// Breaks into lines at the width it gets.
+    pub wrap: bool = false
+    /// Ends in an ellipsis when it is too long, and gives up space in a row.
+    pub ellipsis: bool = false
+    pub align: Align = .Start
+    pub grow: f64 = 0.0
+    pub w: Size = .Hug
+    pub min_w: f64 = 0.0
+    pub max_w: f64 = std.f64.INFINITY
+    pub pin: Option<Pin> = .None
+    pub role: Role = .None
+    /// Left out of the accessibility tree, for text that repeats a name.
+    pub is_hidden: bool = false
+}
+
+pub fn Ui.text(mut ui: Ui, words: str, t: TextStyle = TextStyle {}) {
+    let id = ui.make_id("")
+    let span = ui.say(words)
+    let overflow: Overflow = if t.wrap { .Wrap } else if t.ellipsis { .Ellipsis } else { .Clip }
+    let kind = Type { size: t.size, weight: t.weight, line: t.line, spacing: t.spacing, family: t.family }
+    let flow = Flow {
+        w: t.w
+        min_w: t.min_w
+        max_w: t.max_w
+        grow: t.grow
+        is_shrinkable: t.wrap || t.ellipsis
+        pin: t.pin
+    }
+    let what: What = .Text { words: span, kind, overflow, align: t.align }
+    let flags = if t.is_hidden { HIDDEN } else { 0 }
+    let _ = ui.push(Node { id, parent: 0, flags, what, ink: t.ink, flow, role: t.role, name: span })
+}
+
+/// Size, color and place of an icon.
+pub struct IconStyle {
+    pub size: f64 = 16.0
+    pub ink: raster.Color = CLEAR
+    pub pin: Option<Pin> = .None
+    /// Upstream's "fillable" tools fill their icon when chosen.
+    pub is_filled: bool = false
+}
+
+pub fn Ui.icon(mut ui: Ui, icon: Icon, i: IconStyle = IconStyle {}) {
+    let id = ui.make_id("")
+    let flow = Flow { w: .Px(i.size), h: .Px(i.size), pin: i.pin }
+    let _ = ui.push(Node { id, parent: 0, flags: if i.is_filled { CHECKED } else { 0 }, what: .Icon(icon), ink: i.ink, flow })
+}
+
+/// A list of the `raster.ListStore` given to `paint`, moved by `x, y` and scaled inside a box of `w` by `h`.
+pub fn Ui.picture(mut ui: Ui, list: u32, w: f64, h: f64, x: f64, y: f64, scale: f64) {
+    let id = ui.make_id("")
+    let flow = Flow { w: .Px(w), h: .Px(h) }
+    let _ = ui.push(Node { id, parent: 0, flags: CLIPS, what: .Picture { list, x, y, scale }, flow })
+}
+
+/// An image of the `raster.ImageStore` that the painted list is rendered with, stretched over `w` by `h`.
+pub fn Ui.image(mut ui: Ui, image: u32, w: f64, h: f64, name: str) {
+    let id = ui.make_id("")
+    let name = ui.say(name)
+    let _ = ui.push(Node { id, parent: 0, what: .Image(image), flow: Flow { w: .Px(w), h: .Px(h) }, role: .Image, name })
+}
+
+/// Commands a `draw` recorded, and the version of what they show.
+priv struct Drawing { version: u64, list: raster.List }
+
+/// A box the caller paints, from its own top left. `version` is a hash of whatever the drawing depends on: the box is
+/// repainted when that changes.
+pub fn Ui.draw(mut ui: Ui, w: Size, h: Size, version: u64, paint: (mut raster.List) -> ()) {
+    let id = ui.make_id("")
+    let list = raster.List.new()
+    paint(mut list)
+    ui.drawings.push(Drawing { version, list: move list })
+    let _ = ui.push(Node { id, parent: 0, what: .Drawing(ui.drawings.len().to_u32() - 1), flow: Flow { w, h } })
+}
+
+/// Leaves a rectangle free, even inside a painted panel, where the canvas shows and gets the input. Returns where it
+/// was laid out last.
+pub fn Ui.hole(mut ui: Ui, key: str, b: Box = Box {}) -> Option<geo.Bounds> {
+    let id = ui.make_id(key)
+    let _ = ui.push(Node { id, parent: 0, what: .Hole, flow: flow_of(b, .Stack) })
+    ui.rect(id)
+}
+
+/// Where the box was laid out last, in window coordinates.
+pub fn Ui.rect(ui: Ui, id: u64) -> Option<geo.Bounds> {
+    let at = (if ui.is_settled { ui.ids.get(id) } else { ui.old_ids.get(id) }) ?? return .None
+    .Some(ui.places[at.to_u64()].rect())
+}
