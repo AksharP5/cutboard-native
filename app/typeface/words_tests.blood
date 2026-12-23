@@ -40,3 +40,25 @@ test "words around line breaks" {
     assert next_word("one  two", 0, true) == 5 && next_word("one  ", 0, true) == 5
     assert word_at("one two", 7) == (4, 7) && word_at("", 0) == (0, 0) && word_at("a\n\nb", 2) == (2, 2)
 }
+
+priv fn text_of_codes(codes: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for code in codes.split(" ") { push_char(mut out, (std.num.parse_u64_radix(code, 16) ?? 0).to_u32()) }
+    out.to_str() ?? ""
+}
+
+test "text is composed as Unicode's test file composes it" {
+    provide { std.sys.SystemFs } {
+        let report = Report {}
+        let seen: u64 = 0
+        for line in std.sys.Fs.read_text("app/typeface/fixtures/composed.txt")?.split("\n") {
+            if line.is_empty() || line.starts_with("#") { continue }
+            let parts = line.split(";")
+            let text = text_of_codes(parts[0])
+            let want = text_of_codes(parts[1])
+            seen += 1
+            if (nfc(text) ?? text) != want { note(mut report, line) }
+        }
+        assert "${report.wrong} of ${seen}${report.sample}" == "0 of ${seen}"
+    }
+}
