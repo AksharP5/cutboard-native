@@ -54,7 +54,7 @@ const age = (g: Generator, source: any, ids: string[]): any => {
       if (g.chance(0.1)) drop("x", "y");
       if (g.chance(0.2)) e.points = e.points.map(([x, y]: number[]) => [x! + 5, y! - 7.5]);
       if (g.chance(0.1)) e.points = g.pick<unknown>([null, [], [[1, 2]], [[0, 0], [null, 3], "x", [4, 5, 6], [7, 8]], [[0, 0], [90000, 1]]]);
-      if (g.chance(0.1)) e.points.push?.([...(e.points[0] ?? [0, 0])]), (e.polygon = true);
+      if (g.chance(0.1)) e.points?.push?.([...(e.points?.[0] ?? [0, 0])]), (e.polygon = true);
       const old = (binding: any) => (g.chance(0.6) ? { elementId: binding.elementId, focus: g.range(-1, 1), gap: g.range(0, 10), ...(g.chance(0.3) ? { fixedPoint: g.pick([null, [0.5, 0.25], [20, -20]]) } : {}) } : { ...binding, gap: 3 });
       for (const side of ["startBinding", "endBinding"]) if (e[side] && g.chance(0.6)) e[side] = old(e[side]);
       if (g.chance(0.05)) e.endBinding = { elementId: "gone", mode: "orbit", fixedPoint: [0.2, 0.3] };
@@ -109,11 +109,26 @@ const written: any[][] = [
   [{ ...plain, id: "p", type: "line", points: [[0, 0], [5, 0], [5, 5], [0, 0]], polygon: true }, { ...plain, id: "q", type: "line", points: [[3, 3], [5, 0]], polygon: true, x: null }, { ...plain, id: "r", type: "line", points: [[3, 3], [5, 0], [5, 5], [3, 3]], x: 1 }],
 ];
 
+/** Leaves out junk that JavaScript would calculate with ("x" + 1); such ids and numbers fall back to defaults here. */
+const interpretable = (e: any) => {
+  if (typeof e.id !== "string") delete e.id;
+  for (const key of ["x", "y", "width", "height", "angle"]) if (e[key] !== null && typeof e[key] !== "number") delete e[key];
+  if (!Number.isInteger(e.version) || e.version < 0 || e.version > 1e9) delete e.version;
+  return e;
+};
+
 const optionSets = [{}, { repairBindings: true }, { repairBindings: true, deleteInvisibleElements: true }, { repairBindings: true, refreshDimensions: true }, { deleteInvisibleElements: true }];
 
 /** `[elements, existing, options, seed, restored, answers to migrate_binding]`; restored elements answer the rest. */
 const cases: unknown[] = [];
 let skipped = 0;
+const migrated = (restore: () => unknown): any => {
+  try {
+    return restore();
+  } catch {
+    return null;
+  }
+};
 const record = (elements: any[], existing: any[], options: object, seed: number) => {
   common.reseed(seed);
   let restored;
@@ -130,7 +145,7 @@ const record = (elements: any[], existing: any[], options: object, seed: number)
     if (e.type !== "arrow" || e.elbowed) continue;
     for (const side of ["startBinding", "endBinding"]) {
       if (typeof e[side] !== "object" || !e[side] || e[side].mode) continue;
-      const answer = (restoreElement(clone(e), targets as any, others as any) as any)?.[side];
+      const answer = migrated(() => restoreElement(clone(e), targets as any, others as any))?.[side];
       if (answer) migrations.push([e.id ?? "", side, answer]);
     }
   }
@@ -144,7 +159,7 @@ for (let i = 0; i < 115; i++) {
   const existing = g.chance(0.4) ? clone(elements).filter(() => g.chance(0.7)).map((e: any) => ({ ...e, version: e.version + g.int(0, 4) })) : [];
   const ids = elements.map((e) => e.id);
   if (i % 4 !== 0) elements = elements.map((e) => age(g, e, ids));
-  if (i % 4 === 3) elements = elements.map((e) => (e.type === "stickynote" ? e : g.damage(e, 0.1)));
+  if (i % 4 === 3) elements = elements.map((e) => (e.type === "stickynote" ? e : interpretable(g.damage(e, 0.1))));
   if (g.chance(0.2)) elements.sort(() => g.next() - 0.5);
   if (g.chance(0.15) && elements.length > 1) elements[1].id = elements[0].id;
   record(elements, existing, g.pick(optionSets), i + 1);

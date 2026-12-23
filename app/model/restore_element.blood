@@ -90,13 +90,17 @@ priv fn read_legacy_draw(e: Element) -> Element fails { std.json.Bad } {
     read_element(out.into_str() ?? "")?
 }
 
-/// `restoreElementWithProperties` without its `extra`: the properties every element has, in upstream's order.
+/// `restoreElementWithProperties` without its `extra`: the properties every element has, in upstream's order. An id
+/// that is no text, which upstream keeps, is replaced. A line without a position stays without one (`keeps_position`).
 priv fn restore_base(mut e: Element, present: u64, mut env: Env, keeps_position: bool = false) {
     if lacks(mut e, present, KEY_VERSION, .Falsy) { e.version = 1 }
     if lacks(mut e, present, KEY_VERSION_NONCE, .Nullish) { e.version_nonce = 0 }
     if lacks(mut e, present, KEY_INDEX, .Nullish) { e.index = .None }
     let _ = lacks(mut e, present, KEY_IS_DELETED, .Nullish)
-    if lacks(mut e, present, KEY_ID, .Falsy) { e.id = env.random_id() }
+    if lacks(mut e, present, KEY_ID, .Falsy) || e.raw_field(KEY_ID).is_some() {
+        drop_raw(mut e, KEY_ID)
+        e.id = env.random_id()
+    }
     if lacks(mut e, present, KEY_FILL_STYLE, .Falsy) { e.fill_style = .Solid }
     if lacks(mut e, present, KEY_STROKE_WIDTH, .Falsy) { e.stroke_width = StrokeWidthKey.Medium.width() }
     let _ = lacks(mut e, present, KEY_STROKE_STYLE, .Nullish)
@@ -264,7 +268,7 @@ priv fn restore_freedraw_points(mut e: Element) {
 }
 
 /// `restoreLinearElementPoints`: drops points that are none; what is left with fewer than two becomes a diagonal.
-priv fn restore_linear_points(mut e: Element, present: u64) {
+priv fn restore_linear_points(mut e: Element) {
     if e.raw_field(KEY_POINTS) is .Some(raw) {
         let points: Vec<geo.Point> = []
         if raw.is_array() {
@@ -285,7 +289,7 @@ priv fn restore_linear_points(mut e: Element, present: u64) {
 priv fn normalize_points(mut e: Element) {
     let offset = e.points[0]
     if offset == geo.pt(0.0, 0.0) { return }
-    for i in 0..e.points.len() { e.points[i] = geo.pt(e.points[i].x - offset.x, e.points[i].y - offset.y) }
+    for p in mut e.points { p = p.sub(offset) }
     e.x += offset.x
     e.y += offset.y
 }
@@ -344,9 +348,11 @@ priv fn handle_oversized(mut e: Element) {
 }
 
 priv fn restore_line(mut e: Element, present: u64, was_draw: bool, mut env: Env) {
-    restore_linear_points(mut e, present)
+    restore_linear_points(mut e)
     let shifts = e.points[0] != geo.pt(0.0, 0.0)
-    restore_base(mut e, present, mut env, !shifts)
+    let size = geo.get_size_from_points(e.points)
+    let resets = size.width > MAX_LINEAR_SIZE || size.height > MAX_LINEAR_SIZE
+    restore_base(mut e, present, mut env, !shifts && !resets)
     put_binding(mut e, .Start, .None)
     put_binding(mut e, .End, .None)
     add_key(mut e, KEY_START_BINDING)
@@ -367,7 +373,7 @@ priv fn restore_line(mut e: Element, present: u64, was_draw: bool, mut env: Env)
 }
 
 priv fn restore_arrow(mut e: Element, present: u64, targets: Scene, existing: Scene, mut env: Env) needs { RestoreGeometry } {
-    restore_linear_points(mut e, present)
+    restore_linear_points(mut e)
     let elbowed = given(e, present, KEY_ELBOWED) is .Truthy
     if elbowed {
         drop_raw(mut e, KEY_ELBOWED)
