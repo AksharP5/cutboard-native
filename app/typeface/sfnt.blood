@@ -1,0 +1,263 @@
+/// Font files: the table directory, character map and horizontal metrics. Reads past the end of a table answer
+/// zero, so a damaged system font draws wrongly instead of stopping the program.
+namespace typeface
+
+@inline priv fn be8(d: [u8], at: u64) -> u32 { if at < d.len() { d[at].to_u32() } else { 0 } }
+@inline priv fn be16(d: [u8], at: u64) -> u32 {
+    if at + 2 <= d.len() { std.bytes.load_u16_be(d, at).to_u32() } else { 0 }
+}
+@inline priv fn be24(d: [u8], at: u64) -> u32 { (be8(d, at) << 16) | be16(d, at + 1) }
+@inline priv fn be32(d: [u8], at: u64) -> u32 {
+    if at + 4 <= d.len() { std.bytes.load_u32_be(d, at) } else { 0 }
+}
+@inline priv fn off16(d: [u8], at: u64) -> u64 { be16(d, at).to_u64() }
+@inline priv fn off32(d: [u8], at: u64) -> u64 { be32(d, at).to_u64() }
+@inline priv fn int16(d: [u8], at: u64) -> i32 { be16(d, at).to_i16().to_i32() }
+@inline priv fn int8(d: [u8], at: u64) -> i32 { be8(d, at).to_i8().to_i32() }
+
+/// Where a table starts and how long it is; an absent table has length 0.
+@derive(Copy)
+pub struct Table { at: u64 = 0, len: u64 = 0 }
+@inline pub fn Table.exists(t: Table) -> bool { t.len > 0 }
+
+priv const LATIN_CACHED: u32 = 0x250
+priv const UNREAD_GLYPH: u16 = 0xFFFF
+
+pub struct Face {
+    /// Position in `Fonts.files` and in the file's collection.
+    file: u32
+    index: u32
+    is_open: bool = false
+    upem: f64 = 1000.0
+    ascender: i32 = 0
+    descender: i32 = 0
+    glyph_count: u32 = 0
+    advance_count: u32 = 0
+    long_loca: bool = false
+    cmap: u64 = 0
+    cmap_format: u32 = 0
+    /// Symbol fonts keep their characters at U+F000 and up.
+    is_symbol: bool = false
+    variations: u64 = 0
+    hmtx: Table = Table {}
+    loca: Table = Table {}
+    glyf: Table = Table {}
+    cff: Table = Table {}
+    gdef: Table = Table {}
+    gsub: Table = Table {}
+    gpos: Table = Table {}
+    kern: Table = Table {}
+    colr: Table = Table {}
+    cpal: Table = Table {}
+    cblc: Table = Table {}
+    cbdt: Table = Table {}
+    sbix: Table = Table {}
+    latin: Vec<u16> = []
+    /// Pixels per em and advance scale of a bitmap-only font's strike.
+    strike: Option<Strike> = .None
+}
+
+priv fn tag(name: [u8]) -> u32 { be32(name, 0) }
+
+/// Number of faces in a font file: 0 when it isn't one.
+priv fn face_count(d: [u8]) -> u32 {
+    let version = be32(d, 0)
+    if version == tag(b"ttcf") { return be32(d, 8) }
+    if version == 0x00010000 || version == tag(b"OTTO") || version == tag(b"true") { 1 } else { 0 }
+}
+
+/// Reads the table directory and the fixed-size headers. Nothing that grows with the font is touched.
+pub fn Face.open(mut f: Face, d: [u8]) {
+    if f.is_open { return }
+    f.is_open = true
+    let start = if be32(d, 0) == tag(b"ttcf") { off32(d, 12 + 4 * f.index.to_u64()) } else { 0 }
+    let head = Table {}
+    let hhea = Table {}
+    let maxp = Table {}
+    let cmap = Table {}
+    for i in 0..off16(d, start + 4) {
+        let record = start + 12 + 16 * i
+        let table = Table { at: off32(d, record + 8), len: off32(d, record + 12) }
+        if table.at > d.len() { continue }
+        let name: view [u8] = d[record..record + 4]
+        if name == b"head" {
+            head = table
+        } else if name == b"hhea" {
+            hhea = table
+        } else if name == b"maxp" {
+            maxp = table
+        } else if name == b"cmap" {
+            cmap = table
+        } else if name == b"hmtx" {
+            f.hmtx = table
+        } else if name == b"loca" {
+            f.loca = table
+        } else if name == b"glyf" {
+            f.glyf = table
+        } else if name == b"CFF " {
+            f.cff = table
+        } else if name == b"GDEF" {
+            f.gdef = table
+        } else if name == b"GSUB" {
+            f.gsub = table
+        } else if name == b"GPOS" {
+            f.gpos = table
+        } else if name == b"kern" {
+            f.kern = table
+        } else if name == b"COLR" {
+            f.colr = table
+        } else if name == b"CPAL" {
+            f.cpal = table
+        } else if name == b"CBLC" {
+            f.cblc = table
+        } else if name == b"CBDT" {
+            f.cbdt = table
+        } else if name == b"sbix" {
+            f.sbix = table
+        }
+    }
+    let upem = be16(d, head.at + 18)
+    f.upem = if upem > 0 { upem.to_f64() } else { 1000.0 }
+    f.long_loca = be16(d, head.at + 50) == 1
+    f.ascender = int16(d, hhea.at + 4)
+    f.descender = int16(d, hhea.at + 6)
+    f.advance_count = be16(d, hhea.at + 34)
+    f.glyph_count = be16(d, maxp.at + 4)
+    f.pick_cmap(d, cmap.at)
+    f.latin = Vec.filled(LATIN_CACHED.to_u64(), UNREAD_GLYPH)
+    if !f.glyf.exists() && !f.cff.exists() { f.strike = read_strike(d, f) }
+}
+
+/// Prefers a full Unicode map (format 12) to a basic-plane one (format 4), and either to a symbol map.
+pub fn Face.pick_cmap(mut f: Face, d: [u8], cmap: u64) {
+    let best: u32 = 0
+    for i in 0..off16(d, cmap + 2) {
+        let record = cmap + 4 + 8 * i
+        let platform = be16(d, record)
+        let encoding = be16(d, record + 2)
+        let at = cmap + off32(d, record + 4)
+        let format = be16(d, at)
+        if platform == 0 && encoding == 5 && format == 14 {
+            f.variations = at
+            continue
+        }
+        if format != 4 && format != 12 && format != 6 { continue }
+        let rank: u32 = if format == 12 && (platform == 0 || platform == 3) {
+            4
+        } else if platform == 3 && encoding == 1 || platform == 0 {
+            3
+        } else if platform == 3 && encoding == 0 {
+            2
+        } else {
+            1
+        }
+        if rank > best {
+            best = rank
+            f.cmap = at
+            f.cmap_format = format
+            f.is_symbol = rank == 2
+        }
+    }
+}
+
+/// The glyph of a character, 0 when the face has none.
+pub fn Face.glyph(f: Face, d: [u8], cp: u32) -> u32 {
+    if f.cmap == 0 { return 0 }
+    let glyph = f.lookup(d, cp)
+    if glyph == 0 && f.is_symbol && cp <= 0xFF { f.lookup(d, 0xF000 + cp) } else { glyph }
+}
+
+/// `glyph` through the cache of the first Unicode blocks.
+@inline
+pub fn Face.cached_glyph(mut f: Face, d: [u8], cp: u32) -> u32 {
+    if cp >= LATIN_CACHED { return f.glyph(d, cp) }
+    let known = f.latin[cp.to_u64()]
+    if known != UNREAD_GLYPH { return known.to_u32() }
+    let glyph = f.glyph(d, cp)
+    f.latin[cp.to_u64()] = glyph.to_u16()
+    glyph
+}
+
+pub fn Face.lookup(f: Face, d: [u8], cp: u32) -> u32 {
+    let at = f.cmap
+    if f.cmap_format == 12 {
+        let low: u64 = 0
+        let high = off32(d, at + 12)
+        while low < high {
+            let middle = (low + high) / 2
+            let group = at + 16 + 12 * middle
+            if cp < be32(d, group) {
+                high = middle
+            } else if cp > be32(d, group + 4) {
+                low = middle + 1
+            } else {
+                return (be32(d, group + 8) + (cp - be32(d, group))) & 0xFFFF
+            }
+        }
+        return 0
+    }
+    if cp > 0xFFFF { return 0 }
+    if f.cmap_format == 6 {
+        let first = be16(d, at + 6)
+        return if cp >= first && cp - first < be16(d, at + 8) { be16(d, at + 10 + 2 * (cp - first).to_u64()) } else { 0 }
+    }
+    let doubled = off16(d, at + 6)
+    let low: u64 = 0
+    let high = doubled / 2
+    while low < high {
+        let middle = (low + high) / 2
+        if be16(d, at + 14 + 2 * middle) < cp { low = middle + 1 } else { high = middle }
+    }
+    if low >= doubled / 2 { return 0 }
+    let first = be16(d, at + 16 + doubled + 2 * low)
+    if cp < first { return 0 }
+    let delta = be16(d, at + 16 + 2 * doubled + 2 * low)
+    let range_at = at + 16 + 3 * doubled + 2 * low
+    let range = off16(d, range_at)
+    if range == 0 { return (cp + delta) & 0xFFFF }
+    let glyph = be16(d, range_at + range + 2 * (cp - first).to_u64())
+    if glyph == 0 { 0 } else { (glyph + delta) & 0xFFFF }
+}
+
+/// The glyph for a character followed by a variation selector; `.None` when the font doesn't list the pair.
+pub fn Face.variant_glyph(f: Face, d: [u8], cp: u32, selector: u32) -> Option<u32> {
+    if f.variations == 0 { return .None }
+    let at = f.variations
+    for i in 0..off32(d, at + 6) {
+        let record = at + 10 + 11 * i
+        if be24(d, record) != selector { continue }
+        let defaults = off32(d, record + 3)
+        if defaults != 0 {
+            for j in 0..off32(d, at + defaults) {
+                let range = at + defaults + 4 + 4 * j
+                let first = be24(d, range)
+                if cp >= first && cp <= first + be8(d, range + 3) {
+                    let glyph = f.glyph(d, cp)
+                    return if glyph == 0 { .None } else { .Some(glyph) }
+                }
+            }
+        }
+        let mapped = off32(d, record + 7)
+        if mapped != 0 {
+            let low: u64 = 0
+            let high = off32(d, at + mapped)
+            while low < high {
+                let middle = (low + high) / 2
+                let pair = at + mapped + 4 + 5 * middle
+                let found = be24(d, pair)
+                if found == cp { return .Some(be16(d, pair + 3)) }
+                if found < cp { low = middle + 1 } else { high = middle }
+            }
+        }
+        return .None
+    }
+    .None
+}
+
+/// Advance width in font units.
+@inline
+pub fn Face.advance(f: Face, d: [u8], glyph: u32) -> i32 {
+    if f.advance_count == 0 || glyph >= f.glyph_count { return 0 }
+    let at = if glyph < f.advance_count { glyph } else { f.advance_count - 1 }
+    be16(d, f.hmtx.at + 4 * at.to_u64()).to_i32()
+}
