@@ -1,9 +1,196 @@
-/// The style of the selection and of new elements. Port of `actionProperties.tsx`. Open.
+/// The style of the selection and of new elements. Port of `actionProperties.tsx` and `actions/colorTargets.ts`;
+/// `action_text_style.blood` has the font actions and `action_arrow_style.blood` those on arrows.
 namespace editor
-
-pub fn action_properties(mut e: Editor, move action: Action) -> ActionResult { .Unavailable }
 
 /// What actions on style remember from one to the next.
 pub struct Properties {
     pub copied: Option<CopiedStyles> = .None
+    /// The texts and their containers as they were before the font under the pointer was tried on them.
+    pub before_preview: Vec<model.Element> = []
+}
+
+pub fn action_properties(mut e: Editor, move action: Action) -> ActionResult {
+    if restyle(mut e, action) { return .Done(.Immediately) }
+    match move action {
+        .ChangeStrokeColor(change) => change_stroke_color(mut e, move change)
+        .ChangeBackgroundColor(change) => change_background_color(mut e, move change)
+        .ChangeBucketFillBackgroundColor { color } => {
+            e.state.current_item_background_color = color
+            .Done(.Eventually)
+        }
+        .ChangeArrowhead { end, arrowhead } => change_arrowhead(mut e, end, arrowhead)
+        .ChangeArrowType(ty) => change_arrow_type(mut e, ty)
+        .ChangeFontSize(size) => change_font_size(mut e, .To(size))
+        .ChangeFontFamily(change) => change_font_family(mut e, move change)
+        .ChangeTextAlign(align) => {
+            restyle_texts(mut e, model.ElementUpdate { text_align: .Some(align) })
+            e.state.current_item_text_align = align
+            .Done(.Immediately)
+        }
+        .ChangeVerticalAlign(align) => {
+            restyle_texts(mut e, model.ElementUpdate { vertical_align: .Some(align) })
+            .Done(.Immediately)
+        }
+        .Do(name) => match name {
+            .IncreaseFontSize => change_font_size(mut e, .Larger)
+            .DecreaseFontSize => change_font_size(mut e, .Smaller)
+            // Only a place for the controls on arrows.
+            .ChangeArrowProperties => .Nothing
+            _ => .Unavailable
+        }
+        _ => .Unavailable
+    }
+}
+
+/// The changes that every element takes by itself. `false` for any other action.
+priv fn restyle(mut e: Editor, action: Action) -> bool {
+    match action {
+        .ChangeFillStyle(style) => { e.state.current_item_fill_style = style }
+        .ChangeStrokeWidth(key) => { e.state.current_item_stroke_width_key = key }
+        .ChangeStrokeStyle(style) => { e.state.current_item_stroke_style = style }
+        .ChangeSloppiness(roughness) => { e.state.current_item_roughness = roughness }
+        .ChangeFreedrawMode(variability) => { e.state.current_item_stroke_variability = variability }
+        .ChangeOpacity(opacity) => { e.state.current_item_opacity = opacity }
+        .ChangeRoundness(roundness) => { e.state.current_item_roundness = roundness }
+        _ => { return false }
+    }
+    for i in e.styled_elements(action is .ChangeOpacity(_)) {
+        if new_style(e.scene.elements[i], action, mut e.scene.env) is .Some(update) { e.update_element(i, move update) }
+        normalize_note(mut e, i)
+    }
+    true
+}
+
+priv fn new_style(x: model.Element, action: Action, mut env: model.Env) -> Option<model.ElementUpdate> {
+    match action {
+        .ChangeFillStyle(style) => if shape.has_fill_style(x.ty) { .Some(model.ElementUpdate { fill_style: .Some(style) }) } else { .None }
+        .ChangeStrokeWidth(key) => .Some(model.ElementUpdate { stroke_width: .Some(model.get_stroke_width_by_key(x.ty, key)) })
+        .ChangeStrokeStyle(style) => .Some(model.ElementUpdate { stroke_style: .Some(style) })
+        .ChangeSloppiness(roughness) => .Some(model.ElementUpdate { seed: .Some(env.random_integer()), roughness: .Some(roughness) })
+        .ChangeFreedrawMode(variability) => {
+            if x.ty is .Freedraw { .Some(model.ElementUpdate { stroke_variability: .Some(variability) }) } else { .None }
+        }
+        .ChangeOpacity(opacity) => .Some(model.ElementUpdate { opacity: .Some(opacity) })
+        .ChangeRoundness(roundness) => {
+            if x.is_elbow_arrow() { .None } else { .Some(model.ElementUpdate { roundness: .Some(roundness_for(x.ty, roundness)) }) }
+        }
+        _ => .None
+    }
+}
+
+/// What `changeProperty` changes: the selection, with its labels if asked, and the text being edited. In scene order.
+pub fn Editor.styled_elements(mut e: Editor, include_bound_text: bool) -> Vec<u64> {
+    let out = e.selection(model.SelectionOptions { include_bound_text_element: include_bound_text })
+    if e.find(e.state.editing_text_element) is .Some(i) {
+        if !out.any({ j => j == i }) {
+            out.push(i)
+            out.sort()
+        }
+    }
+    out
+}
+
+/// A note stays filled, solid and large enough whatever is done to it.
+priv fn normalize_note(mut e: Editor, i: u64) {
+    if !(e.scene.elements[i].ty is .StickyNote) { return }
+    if model.normalize_sticky_note(mut e.scene.elements[i], mut e.scene.env) { e.scene.trigger_update() }
+}
+
+priv fn roundness_for(ty: model.ElementType, roundness: model.StrokeRoundness) -> Option<model.Roundness> {
+    match roundness {
+        .Sharp => .None
+        .Round => .Some(model.Roundness {
+            ty: if model.is_using_adaptive_radius(ty) { model.ROUNDNESS_ADAPTIVE_RADIUS } else { model.ROUNDNESS_PROPORTIONAL_RADIUS }
+        })
+    }
+}
+
+/// Notes have their own colours: other defaults, other picks, never transparent. A pick lands on notes, on the rest, or
+/// on both.
+@derive(Copy, Eq, Show) pub enum ColorTarget { Regular, Sticky, Mixed }
+
+priv fn is_colored_by(property: shape.ColorProperty, ty: model.ElementType) -> bool {
+    match property {
+        .Stroke => shape.has_stroke_color(ty)
+        .Background => shape.has_background(ty)
+    }
+}
+
+/// `resolveColorTarget`: what a pick would colour, which without a target depends on the tool.
+pub fn Editor.color_target(mut e: Editor, property: shape.ColorProperty) -> ColorTarget {
+    let targets = e.selection(model.SelectionOptions { include_bound_text_element: property is .Stroke })
+    targets.retain { i => is_colored_by(property, e.scene.elements[i].ty) }
+    if e.find(e.state.editing_text_element) is .Some(text) {
+        let editing = shape.get_color_target_element(e.scene, text, property)
+        if !e.scene.elements[editing].is_deleted && is_colored_by(property, e.scene.elements[editing].ty) && !targets.any({ i => i == editing }) {
+            targets.push(editing)
+        }
+    }
+    if targets.is_empty() { return if e.state.active_tool.ty is .StickyNote { .Sticky } else { .Regular } }
+    let notes: u64 = 0
+    for i in targets {
+        let x = e.scene.elements[i]
+        if x.ty is .StickyNote || (x.ty is .Text && model.is_sticky_note_bound_text(x, e.scene)) { notes += 1 }
+    }
+    if notes == 0 { .Regular } else if notes == targets.len() { .Sticky } else { .Mixed }
+}
+
+/// `getColorTargetAppStateUpdates`.
+priv fn remember_color(mut e: Editor, property: shape.ColorProperty, target: ColorTarget, color: str) {
+    if !(target is .Sticky) {
+        match property {
+            .Stroke => { e.state.current_item_stroke_color = color.clone() }
+            .Background => { e.state.current_item_background_color = color.clone() }
+        }
+    }
+    if target is .Regular { return }
+    match property {
+        .Stroke => { e.state.current_item_stickynote_stroke_color = model.normalize_sticky_note_stroke_color(color) }
+        .Background => { e.state.current_item_stickynote_background_color = model.normalize_sticky_note_background_color(color) }
+    }
+}
+
+priv fn change_stroke_color(mut e: Editor, move change: ColorChange) -> ActionResult {
+    let ColorChange { color: picked, open_popup } = move change
+    if open_popup is .Some(popup) { e.state.open_popup = popup }
+    let .Some(color) = picked else { return .Done(.Eventually) }
+    let target = e.color_target(.Stroke)
+    let changed = e.styled_elements(true)
+    let before = shape.StickyNotesBefore.of(e.scene, changed)
+    // A label that cannot be transparent takes its note's ink, and that is the ink from before.
+    let updates = [shape.get_color_update(e.scene, i, .Stroke, color) for i in changed]
+    for k in 0..changed.len() {
+        let i = changed[k]
+        if shape.has_stroke_color(e.scene.elements[i].ty) { e.update_element(i, updates[k].clone()) }
+        normalize_note(mut e, i)
+    }
+    shape.sync_sticky_note_ink(mut e.scene, before)
+    remember_color(mut e, .Stroke, target, color)
+    .Done(.Immediately)
+}
+
+priv fn change_background_color(mut e: Editor, move change: ColorChange) -> ActionResult {
+    let ColorChange { color: picked, open_popup } = move change
+    if open_popup is .Some(popup) { e.state.open_popup = popup }
+    let .Some(color) = picked else { return .Done(.Eventually) }
+    let target = e.color_target(.Background)
+    let selected = e.selection()
+    let closes_lines = !model.is_transparent(color) && selected.len() > 0
+        && selected.all { i => e.scene.elements[i].ty is .Line && model.can_become_polygon(e.scene.elements[i].points) }
+    if closes_lines {
+        // A line has to be closed to hold a colour.
+        for i in selected {
+            let points = shape.toggle_line_polygon_state(e.scene.elements[i], true)
+            e.update_element(i, model.ElementUpdate { background_color: .Some(color.clone()), polygon: .Some(true), points })
+        }
+    } else {
+        for i in e.styled_elements(false) {
+            let lands_on = shape.get_color_target_element(e.scene, i, .Background)
+            if lands_on != i && !is_id(e.state.editing_text_element, e.scene.elements[i].id) { continue }
+            e.update_element(lands_on, shape.get_color_update(e.scene, lands_on, .Background, color))
+            normalize_note(mut e, i)
+        }
+    }
+    remember_color(mut e, .Background, target, color)
+    .Done(.Immediately)
 }
