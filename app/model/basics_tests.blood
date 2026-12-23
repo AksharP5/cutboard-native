@@ -1,0 +1,309 @@
+/// Compares constants, colours, fonts, links, ids and type checks with upstream: `oracle/model_basics.ts`.
+namespace model
+
+fn fixture(name: str) -> std.json.Value needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("app/model/fixtures/$name.json") ?? ""
+    std.json.Value.parse(text) ?? .Null
+}
+
+/// `v[key]`, or null.
+fn field(v: std.json.Value, key: str) -> std.json.Value {
+    if v.get_view(key) is .Some(x) { return x.to_owned() }
+    .Null
+}
+fn item(v: std.json.Value, i: u64) -> std.json.Value {
+    if v.at_view(i) is .Some(x) { return x.to_owned() }
+    .Null
+}
+fn text_at(v: std.json.Value, i: u64) -> str { item(v, i).as_str() ?? "" }
+fn opt_text_at(v: std.json.Value, i: u64) -> Option<str> { item(v, i).as_str() }
+fn num_at(v: std.json.Value, i: u64) -> f64 { item(v, i).as_f64() ?? std.f64.NAN }
+fn flag_at(v: std.json.Value, i: u64) -> bool { item(v, i).as_bool() ?? false }
+
+fn close(a: f64, b: f64) -> bool {
+    a == b || (a - b).abs() <= 1e-9 * geo.js.max(1.0, geo.js.max(a.abs(), b.abs()))
+}
+
+/// Reports a difference and answers whether there was none, so that one run shows every failing case.
+fn same(label: str, got: str, want: str) -> bool needs { std.sys.Stdio } {
+    if got == want { return true }
+    std.sys.Stdio.write_out("$label\n  got  $got\n  want $want\n") ?? ()
+    false
+}
+
+fn show(move v: Option<str>) -> str { v ?? "<none>" }
+
+fn numeric_constants() -> Vec<(str, f64)> {
+    [
+        ("TEXT_AUTOWRAP_THRESHOLD", TEXT_AUTOWRAP_THRESHOLD),
+        ("TEXT_VIEWPORT_PADDING", TEXT_VIEWPORT_PADDING),
+        ("TEXT_MAX_WRAP_WIDTH", TEXT_MAX_WRAP_WIDTH),
+        ("TEXT_MAX_WRAP_WIDTH_ZOOMED_OUT", TEXT_MAX_WRAP_WIDTH_ZOOMED_OUT),
+        ("DRAGGING_THRESHOLD", DRAGGING_THRESHOLD),
+        ("MINIMUM_ARROW_SIZE", MINIMUM_ARROW_SIZE),
+        ("LINE_CONFIRM_THRESHOLD", LINE_CONFIRM_THRESHOLD),
+        ("ELEMENT_SHIFT_TRANSLATE_AMOUNT", ELEMENT_SHIFT_TRANSLATE_AMOUNT),
+        ("ELEMENT_TRANSLATE_AMOUNT", ELEMENT_TRANSLATE_AMOUNT),
+        ("TEXT_TO_CENTER_SNAP_THRESHOLD", TEXT_TO_CENTER_SNAP_THRESHOLD),
+        ("SHIFT_LOCKING_ANGLE", SHIFT_LOCKING_ANGLE),
+        ("DEFAULT_TRANSFORM_HANDLE_SPACING", DEFAULT_TRANSFORM_HANDLE_SPACING),
+        ("SIDE_RESIZING_THRESHOLD", SIDE_RESIZING_THRESHOLD),
+        ("EPSILON", EPSILON),
+        ("DEFAULT_COLLISION_THRESHOLD", DEFAULT_COLLISION_THRESHOLD),
+        ("MIN_WIDTH_OR_HEIGHT", MIN_WIDTH_OR_HEIGHT),
+        ("LINE_POLYGON_POINT_MERGE_DISTANCE", LINE_POLYGON_POINT_MERGE_DISTANCE),
+        ("DOUBLE_TAP_POSITION_THRESHOLD", DOUBLE_TAP_POSITION_THRESHOLD),
+        ("FONT_SIZE_SM", FONT_SIZE_SM),
+        ("FONT_SIZE_MD", FONT_SIZE_MD),
+        ("FONT_SIZE_LG", FONT_SIZE_LG),
+        ("FONT_SIZE_XL", FONT_SIZE_XL),
+        ("MIN_FONT_SIZE", MIN_FONT_SIZE),
+        ("DEFAULT_FONT_SIZE", DEFAULT_FONT_SIZE),
+        ("BOUND_TEXT_PADDING", BOUND_TEXT_PADDING),
+        ("ARROW_LABEL_WIDTH_FRACTION", ARROW_LABEL_WIDTH_FRACTION),
+        ("ARROW_LABEL_FONT_SIZE_TO_MIN_WIDTH_RATIO", ARROW_LABEL_FONT_SIZE_TO_MIN_WIDTH_RATIO),
+        ("STICKY_NOTE_MIN_FONT_SIZE", STICKY_NOTE_MIN_FONT_SIZE),
+        ("STICKY_NOTE_MAX_FONT_SIZE", STICKY_NOTE_MAX_FONT_SIZE),
+        ("STICKY_NOTE_FALLBACK_FONT_SIZE", STICKY_NOTE_FALLBACK_FONT_SIZE),
+        ("STICKY_NOTE_FONT_STEP", STICKY_NOTE_FONT_STEP),
+        ("STICKY_NOTE_PADDING", STICKY_NOTE_PADDING),
+        ("STICKY_NOTE_FOOTER_HEIGHT", STICKY_NOTE_FOOTER_HEIGHT),
+        ("STICKY_NOTE_FOOTER_FONT_SIZE", STICKY_NOTE_FOOTER_FONT_SIZE),
+        ("STICKY_NOTE_FOOTER_BASELINE_FROM_BOTTOM", STICKY_NOTE_FOOTER_BASELINE_FROM_BOTTOM),
+        ("STICKY_NOTE_FOOTER_OPACITY", STICKY_NOTE_FOOTER_OPACITY),
+        ("STICKY_NOTE_FOOTER_MIN_BODY_WIDTH_FOR_YEAR", STICKY_NOTE_FOOTER_MIN_BODY_WIDTH_FOR_YEAR),
+        ("STICKY_NOTE_BODY_INSET_Y", STICKY_NOTE_BODY_INSET_Y),
+        ("DEFAULT_STICKY_NOTE_SIZE", DEFAULT_STICKY_NOTE_SIZE),
+        ("STICKY_NOTE_MIN_SIZE", STICKY_NOTE_MIN_SIZE),
+        ("STICKY_NOTE_SHADOW_OFFSET", STICKY_NOTE_SHADOW_OFFSET),
+        ("STICKY_NOTE_SHADOW_OPACITY", STICKY_NOTE_SHADOW_OPACITY),
+        ("STICKY_NOTE_EDGE_SHADOW_WIDTH", STICKY_NOTE_EDGE_SHADOW_WIDTH),
+        ("STICKY_NOTE_EDGE_SHADOW_OPACITY", STICKY_NOTE_EDGE_SHADOW_OPACITY),
+        ("FRAME_STROKE_WIDTH", FRAME_STROKE_WIDTH),
+        ("FRAME_ROUGHNESS", FRAME_ROUGHNESS),
+        ("FRAME_RADIUS", FRAME_RADIUS),
+        ("FRAME_NAME_OFFSET_Y", FRAME_NAME_OFFSET_Y),
+        ("FRAME_NAME_FONT_SIZE", FRAME_NAME_FONT_SIZE),
+        ("FRAME_NAME_LINE_HEIGHT", FRAME_NAME_LINE_HEIGHT),
+        ("DEFAULT_GRID_SIZE", DEFAULT_GRID_SIZE),
+        ("DEFAULT_GRID_STEP", DEFAULT_GRID_STEP),
+        ("ZOOM_STEP", ZOOM_STEP),
+        ("MIN_ZOOM", MIN_ZOOM),
+        ("MAX_ZOOM", MAX_ZOOM),
+        ("TAP_TWICE_TIMEOUT", TAP_TWICE_TIMEOUT),
+        ("TOUCH_CTX_MENU_TIMEOUT", TOUCH_CTX_MENU_TIMEOUT),
+        ("TITLE_TIMEOUT", TITLE_TIMEOUT),
+        ("VERSION_TIMEOUT", VERSION_TIMEOUT),
+        ("SCROLL_TIMEOUT", SCROLL_TIMEOUT),
+        ("ZEN_MODE_TRANSITION_DURATION", ZEN_MODE_TRANSITION_DURATION),
+        ("HYPERLINK_TOOLTIP_DELAY", HYPERLINK_TOOLTIP_DELAY),
+        ("BIND_MODE_TIMEOUT", BIND_MODE_TIMEOUT),
+        ("IMAGE_RENDER_TIMEOUT", IMAGE_RENDER_TIMEOUT),
+        ("IDLE_THRESHOLD", IDLE_THRESHOLD),
+        ("ACTIVE_THRESHOLD", ACTIVE_THRESHOLD),
+        ("DEFAULT_EXPORT_PADDING", DEFAULT_EXPORT_PADDING),
+        ("ELEMENT_READY_TO_ERASE_OPACITY", ELEMENT_READY_TO_ERASE_OPACITY),
+        ("ELEMENT_PENDING_DRAW_SHAPE_OPACITY", ELEMENT_PENDING_DRAW_SHAPE_OPACITY),
+        ("DEFAULT_REDUCED_GLOBAL_ALPHA", DEFAULT_REDUCED_GLOBAL_ALPHA),
+        ("DEFAULT_PROPORTIONAL_RADIUS", DEFAULT_PROPORTIONAL_RADIUS),
+        ("DEFAULT_ADAPTIVE_RADIUS", DEFAULT_ADAPTIVE_RADIUS),
+        ("ROUGHNESS_ARCHITECT", ROUGHNESS_ARCHITECT),
+        ("ROUGHNESS_ARTIST", ROUGHNESS_ARTIST),
+        ("ROUGHNESS_CARTOONIST", ROUGHNESS_CARTOONIST),
+        ("DEFAULT_STROKE_STREAMLINE", DEFAULT_STROKE_STREAMLINE),
+        ("DEFAULT_STROKE_STREAMLINE_PRECISE", DEFAULT_STROKE_STREAMLINE_PRECISE),
+        ("STROKE_WIDTH_EXTRA_BOLD", STROKE_WIDTH_EXTRA_BOLD),
+        ("FREEDRAW_STROKE_WIDTH_EXTRA_BOLD", FREEDRAW_STROKE_WIDTH_EXTRA_BOLD),
+    ]
+}
+
+fn text_constants() -> Vec<(str, str)> {
+    [
+        ("APP_NAME", APP_NAME),
+        ("DEFAULT_FILENAME", DEFAULT_FILENAME),
+        ("DEFAULT_LASER_COLOR", DEFAULT_LASER_COLOR),
+        ("STICKY_NOTE_FOOTER_FONT_FAMILY", STICKY_NOTE_FOOTER_FONT_FAMILY),
+        ("FRAME_STROKE_COLOR", FRAME_STROKE_COLOR),
+        ("FRAME_BACKGROUND_COLOR", FRAME_BACKGROUND_COLOR),
+        ("FRAME_NAME_COLOR_LIGHT_THEME", FRAME_NAME_COLOR_LIGHT_THEME),
+        ("FRAME_NAME_COLOR_DARK_THEME", FRAME_NAME_COLOR_DARK_THEME),
+        ("SVG_NS", SVG_NS),
+        ("SVG_DOCUMENT_PREAMBLE", SVG_DOCUMENT_PREAMBLE),
+        ("DARK_THEME_FILTER", DARK_THEME_FILTER),
+        ("DEFAULT_SIDEBAR_NAME", DEFAULT_SIDEBAR_NAME),
+        ("LIBRARY_SIDEBAR_TAB", LIBRARY_SIDEBAR_TAB),
+        ("CANVAS_SEARCH_TAB", CANVAS_SEARCH_TAB),
+        ("ELEMENT_LINK_KEY", ELEMENT_LINK_KEY),
+        ("EXPORT_DATA_EXCALIDRAW", EXPORT_DATA_EXCALIDRAW),
+        ("EXPORT_DATA_CLIPBOARD", EXPORT_DATA_CLIPBOARD),
+        ("EXPORT_DATA_LIBRARY", EXPORT_DATA_LIBRARY),
+        ("EXPORT_DATA_CLIPBOARD_WITH_API", EXPORT_DATA_CLIPBOARD_WITH_API),
+        ("MIME_TEXT", MIME_TEXT),
+        ("MIME_HTML", MIME_HTML),
+        ("MIME_JSON", MIME_JSON),
+        ("MIME_EXCALIDRAW", MIME_EXCALIDRAW),
+        ("MIME_EXCALIDRAW_CLIPBOARD", MIME_EXCALIDRAW_CLIPBOARD),
+        ("MIME_EXCALIDRAWLIB", MIME_EXCALIDRAWLIB),
+        ("MIME_EXCALIDRAWLIB_IDS", MIME_EXCALIDRAWLIB_IDS),
+        ("MIME_BINARY", MIME_BINARY),
+        ("MIME_SVG", MIME_SVG),
+        ("MIME_PNG", MIME_PNG),
+        ("MIME_JPG", MIME_JPG),
+        ("MIME_GIF", MIME_GIF),
+        ("MIME_WEBP", MIME_WEBP),
+        ("MIME_BMP", MIME_BMP),
+        ("MIME_ICO", MIME_ICO),
+        ("MIME_AVIF", MIME_AVIF),
+        ("MIME_JFIF", MIME_JFIF),
+    ]
+}
+
+test "constants equal upstream's" {
+    provide { std.sys.SystemFs } {
+        let want = field(fixture("basics"), "constants")
+        for c in numeric_constants() { assert field(want, c.0).as_f64() == .Some(c.1) }
+        for c in text_constants() { assert field(want, c.0).as_str() == .Some(c.1.clone()) }
+        assert want.len() == numeric_constants().len() + text_constants().len()
+    }
+}
+
+test "colours parse and convert as tinycolor does" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        let cases = field(fixture("basics"), "colors")
+        let failed: u64 = 0
+        for i in 0..cases.len() {
+            let c = item(cases, i)
+            let color = text_at(c, 0)
+            let got = [
+                apply_dark_mode_filter(color),
+                remove_dark_mode_filter(color),
+                show(color_to_hex(color)),
+                set_color_alpha(color, 0.3),
+                "${is_transparent(color)}",
+                "${is_opaque_color(color)}",
+                "${is_color_dark(color)}",
+                show(normalize_input_color(color)),
+                get_most_readable_color(color, ["#ffffff", "#1e1e1e", "#e03131", "#ffec99"]),
+            ]
+            for k in 0..got.len() {
+                let want = if k >= 4 && k <= 6 { "${flag_at(c, k + 1)}" } else { show(opt_text_at(c, k + 1)) }
+                if !same("color '$color' #$k", got[k], want) { failed += 1 }
+            }
+        }
+        assert cases.len() > 400 && failed == 0
+    }
+}
+
+fn family_of(v: std.json.Value) -> FontFamily {
+    if v.as_str() is .Some(name) { return .Custom(name) }
+    .BuiltIn((v.as_u64() ?? 0).to_u32())
+}
+
+test "font families resolve to upstream's metrics and CSS names" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        let cases = field(fixture("basics"), "fonts")
+        for i in 0..cases.len() {
+            let c = item(cases, i)
+            let family = family_of(item(c, 0))
+            let metadata = get_font_metadata(family)
+            assert get_line_height(family) == num_at(c, 1)
+            assert close(metadata.vertical_offset(20.0, 25.0), num_at(c, 2))
+            assert close(metadata.vertical_offset(13.7, 13.7 * 1.15), num_at(c, 3))
+            assert same("font", get_font_string(17.5, family), text_at(c, 4))
+            if family is .Custom(name) { assert is_provider_qualified_font_family(name) == flag_at(c, 5) }
+        }
+        assert cases.len() > 20
+    }
+}
+
+test "links are normalised and sanitised as upstream does" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        let cases = field(fixture("basics"), "urls")
+        let failed: u64 = 0
+        for i in 0..cases.len() {
+            let c = item(cases, i)
+            let link = text_at(c, 0)
+            if !same("normalize '$link'", normalize_link(link), text_at(c, 1)) { failed += 1 }
+            if is_local_link(.Some(link.clone()), "https://example.org") != flag_at(c, 2) { failed += 1 }
+            if !same("valid '$link'", to_valid_url(link, "https://example.org"), text_at(c, 3)) { failed += 1 }
+        }
+        assert cases.len() > 40 && failed == 0
+    }
+}
+
+test "random integers repeat upstream's sequence" {
+    provide { std.sys.SystemFs } {
+        let basics = fixture("basics")
+        let env = Env.for_tests(12345)
+        let integers = field(basics, "integers")
+        for i in 0..integers.len() { assert env.random_integer().to_f64() == num_at(integers, i) }
+        let seeded = field(basics, "seeded")
+        for i in 0..seeded.len() {
+            let random = SeededRandom.new(num_at(item(seeded, i), 0).to_u32())
+            let want = item(item(seeded, i), 1)
+            for k in 0..want.len() { assert random.next() == num_at(want, k) }
+        }
+        assert integers.len() == 20 && seeded.len() == 4
+    }
+}
+
+test "numbers print as String(x)" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        let cases = field(fixture("basics"), "numbers")
+        for i in 0..cases.len() {
+            assert same("number", js_number_str(num_at(item(cases, i), 0)), text_at(item(cases, i), 1))
+        }
+        assert cases.len() > 300
+    }
+}
+
+test "type checks agree with upstream" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        let cases = field(fixture("basics"), "checks")
+        for i in 0..cases.len() {
+            let c = item(cases, i)
+            let e = read_element(item(c, 0).encode())?
+            let checks = [
+                e.is_initialized_image(), e.is_ellipse_arc(), e.is_simple_arrow(), e.is_sharp_arrow(), e.is_curved_arrow(),
+                e.is_elbow_arrow(), e.is_linear(), e.is_binding(), e.is_binding(false), e.is_bindable(), e.is_unlocked_bindable(),
+                e.is_rectanguloid(), e.is_rectangular(), e.is_text_bindable_container(), e.is_text_bindable_container(false),
+                e.is_flowchart_node(), e.has_bound_text(), e.is_bound_to_container(), e.is_bound_arrow(), e.is_iframe_like(),
+                e.is_frame_like(), is_eligible_frame_child_type(e.ty), is_using_adaptive_radius(e.ty),
+                can_apply_roundness_type(1, e.ty), can_apply_roundness_type(2, e.ty), can_apply_roundness_type(3, e.ty),
+            ]
+            let bits = ""
+            for on in checks { bits.push(if on { "1" } else { "0" }) }
+            assert same("checks of ${item(c, 0).encode()}", bits, text_at(c, 1))
+            let roundness: u8 = if get_default_roundness(e.ty) is .Some(r) { r.ty } else { 0 }
+            assert roundness.to_f64() == num_at(c, 2)
+        }
+        assert cases.len() == 84
+    }
+}
+
+fn arc_equals(got: Option<EllipseArc>, want: std.json.Value) -> bool {
+    if got is .Some(arc) {
+        return close(arc.start, field(want, "start").as_f64() ?? -1.0) && close(arc.sweep, field(want, "sweep").as_f64() ?? -1.0)
+    }
+    want.is_null()
+}
+
+test "ellipse arcs normalise, flip and test angles as upstream does" {
+    provide { std.sys.SystemFs } {
+        let cases = field(fixture("basics"), "arcs")
+        let e = Element { ty: .Ellipse, x: 3.0, y: -4.0, width: 50.0, height: 20.0, angle: 0.4 }
+        for i in 0..cases.len() {
+            let c = item(cases, i)
+            let arc = EllipseArc { start: num_at(c, 0), sweep: num_at(c, 1) }
+            let angle = num_at(c, 2)
+            assert arc_equals(normalize_ellipse_arc(.Some(arc)), item(c, 3))
+            assert arc_equals(flip_ellipse_arc(arc, true, false), item(c, 4))
+            assert arc_equals(flip_ellipse_arc(arc, false, true), item(c, 5))
+            assert arc_equals(flip_ellipse_arc(arc, true, true), item(c, 6))
+            assert ellipse_arc_includes_angle(arc, angle) == flag_at(c, 7)
+            let p = e.ellipse_arc_point(angle)
+            assert close(p.x, num_at(item(c, 8), 0)) && close(p.y, num_at(item(c, 8), 1))
+        }
+        assert cases.len() == 60
+    }
+}

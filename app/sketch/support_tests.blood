@@ -1,0 +1,130 @@
+/// Reads the fixtures `oracle/sketch.ts` writes.
+namespace sketch
+
+priv fn fixture(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("app/sketch/fixtures/$name.json")?
+}
+
+/// JSON has no NaN; `JSON.stringify` writes null for it.
+priv fn number_of(n: std.json.DocNode) -> f64 { n.as_f64() ?? std.f64.NAN }
+
+priv fn item(n: std.json.DocNode, i: u64) -> std.json.DocNode from { n } fails { NotFound } {
+    if n.at(i) is .Some(x) { x } else { fail NotFound {} }
+}
+
+priv fn field(n: std.json.DocNode, key: str) -> std.json.DocNode from { n } fails { NotFound } {
+    if n.get(key) is .Some(x) { x } else { fail NotFound {} }
+}
+
+priv fn str_at(n: std.json.DocNode, i: u64) -> str fails { NotFound } { item(n, i)?.as_str() ?? "" }
+
+priv fn at(n: std.json.DocNode, i: u64) -> f64 { if n.at(i) is .Some(x) { number_of(x) } else { std.f64.NAN } }
+
+priv fn num(n: std.json.DocNode, key: str, fallback: f64) -> f64 {
+    if n.get(key) is .Some(x) && !x.is_null() { number_of(x) } else { fallback }
+}
+
+priv fn flag(n: std.json.DocNode, key: str, fallback: bool) -> bool {
+    if n.get(key) is .Some(x) { x.as_bool() ?? fallback } else { fallback }
+}
+
+priv fn text(n: std.json.DocNode, key: str, fallback: str) -> str {
+    if n.get(key) is .Some(x) { x.as_str() ?? fallback.clone() } else { fallback.clone() }
+}
+
+priv fn numbers(n: std.json.DocNode) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(n.len())
+    let it = n.elems()
+    while it.next(n) is .Some(x) { out.push(number_of(x)) }
+    out
+}
+
+priv fn number_list(n: std.json.DocNode, key: str) -> Vec<f64> {
+    if n.get(key) is .Some(x) { numbers(x) } else { [] }
+}
+
+/// `[[x, y], ...]`.
+priv fn pairs(n: std.json.DocNode) -> Vec<geo.Point> {
+    let out: Vec<geo.Point> = Vec.with_capacity(n.len())
+    let it = n.elems()
+    while it.next(n) is .Some(p) { out.push(geo.pt(at(p, 0), at(p, 1))) }
+    out
+}
+
+/// `[x, y, x, y, ...]`.
+priv fn flat_pairs(values: [f64]) -> Vec<geo.Point> { [geo.pt(values[i * 2], values[i * 2 + 1]) for i in 0..values.len() / 2] }
+
+priv fn flatten_points(points: [geo.Point]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(points.len() * 2)
+    for p in points {
+        out.push(p.x)
+        out.push(p.y)
+    }
+    out
+}
+
+priv fn flatten_segs(segs: [geo.Seg]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(segs.len() * 5)
+    for seg in segs {
+        match seg {
+            .Move(p) => push_all(mut out, 0.0, [p])
+            .Line(p) => push_all(mut out, 1.0, [p])
+            .Cubic { c1, c2, p } => push_all(mut out, 2.0, [c1, c2, p])
+            .Quad { c, p } => push_all(mut out, 4.0, [c, p])
+            .Close => out.push(3.0)
+        }
+    }
+    out
+}
+
+priv fn push_all(mut out: Vec<f64>, tag: f64, points: [geo.Point]) {
+    out.push(tag)
+    for p in points {
+        out.push(p.x)
+        out.push(p.y)
+    }
+}
+
+@overflow(wrap)
+priv fn hash_number(hash: u32, x: f64) -> u32 {
+    let bits = (if x == 0.0 { 0.0 } else { x }).to_bits()
+    let high = (hash ^ (bits >> 32).to_u32()) * 16777619
+    (high ^ bits.to_u32()) * 16777619
+}
+
+@derive(Copy)
+priv struct Score { cases: u64 = 0, exact: u64 = 0, close: u64 = 0, worst: f64 = 0.0 }
+
+/// Compares with a `[count, exact hash, grid hash, grid shift]` digest starting at `from`.
+priv fn score_digest(mut score: Score, got: [f64], want: std.json.DocNode, from: u64) -> bool {
+    score.cases += 1
+    let shift = at(want, from + 3)
+    let exact: u32 = 2166136261
+    let grid: u32 = 2166136261
+    for x in got {
+        exact = hash_number(exact, x)
+        grid = hash_number(grid, std.f64.floor(x * 1e6 + shift))
+    }
+    if got.len().to_f64() != at(want, from) || grid.to_f64() != at(want, from + 2) { return false }
+    score.close += 1
+    if exact.to_f64() == at(want, from + 1) { score.exact += 1 }
+    true
+}
+
+/// Compares value by value within 1e-9, relative above 1.
+priv fn score_values(mut score: Score, got: [f64], want: [f64]) -> bool {
+    score.cases += 1
+    if got.len() != want.len() { return false }
+    let exact = true
+    let close = true
+    for i in 0..got.len() {
+        if got[i] == want[i] || std.f64.is_nan(got[i]) && std.f64.is_nan(want[i]) { continue }
+        exact = false
+        let error = (got[i] - want[i]).abs() / std.f64.max(1.0, want[i].abs())
+        score.worst = std.f64.max(score.worst, error)
+        if !(error <= 1e-9) { close = false }
+    }
+    if exact { score.exact += 1 }
+    if close { score.close += 1 }
+    close
+}

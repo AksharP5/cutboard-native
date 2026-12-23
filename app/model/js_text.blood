@@ -1,0 +1,85 @@
+/// JavaScript string behaviour that ports depend on.
+namespace model
+
+/// The characters `\s` and `String.prototype.trim` treat as white space.
+pub fn is_js_space(c: u32) -> bool {
+    c >= 9 && c <= 13 || c == 32 || c == 0xA0 || c == 0x1680 || c >= 0x2000 && c <= 0x200A || c == 0x2028 ||
+        c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000 || c == 0xFEFF
+}
+
+/// `String.prototype.trim`.
+pub fn js_trim(s: str) -> str {
+    let start: u64 = s.len()
+    let end: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        let c = s.decode_char(at)
+        if !is_js_space(c.c) {
+            if start > at { start = at }
+            end = at + c.len
+        }
+        at += c.len
+    }
+    if start >= end { "" } else { s[start..end].clone() }
+}
+
+/// `parseFloat`: the longest numeric prefix after leading white space, NaN without one.
+pub fn js_parse_float(s: str) -> f64 {
+    let text = js_trim(s)
+    let bytes: [u8] = text
+    let n = bytes.len()
+    let at: u64 = 0
+    if at < n && (bytes[at] == '-' || bytes[at] == '+') { at += 1 }
+    if text[at..n].starts_with("Infinity") {
+        return if bytes[0] == '-' { std.f64.NEG_INFINITY } else { std.f64.INFINITY }
+    }
+    let digits: u64 = 0
+    while at < n && std.text.is_ascii_digit(bytes[at]) {
+        at += 1
+        digits += 1
+    }
+    if at < n && bytes[at] == '.' {
+        let dot = at
+        at += 1
+        while at < n && std.text.is_ascii_digit(bytes[at]) {
+            at += 1
+            digits += 1
+        }
+        if at == dot + 1 { at = dot }
+    }
+    if digits == 0 { return std.f64.NAN }
+    if at < n && (bytes[at] == 'e' || bytes[at] == 'E') {
+        let end = at + 1
+        if end < n && (bytes[end] == '-' || bytes[end] == '+') { end += 1 }
+        let first = end
+        while end < n && std.text.is_ascii_digit(bytes[end]) { end += 1 }
+        if end > first { at = end }
+    }
+    let number = text[(if bytes[0] == '+' { 1u64 } else { 0u64 })..at].clone()
+    let padded = if number.starts_with(".") { "0$number" } else { std.text.replace(number, "-.", "-0.") }
+    js_parse_number(padded)
+}
+
+/// The UTF-16 code units of `s`, which is what JavaScript hashes and counts.
+pub fn utf16_units(s: str) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(s.len())
+    let at: u64 = 0
+    while at < s.len() {
+        let c = s.decode_char(at)
+        at += c.len
+        if c.c < 0x10000 {
+            out.push(c.c.to_u16())
+        } else {
+            out.push((0xD800 + (c.c - 0x10000 >> 10)).to_u16())
+            out.push((0xDC00 + (c.c - 0x10000 & 0x3FF)).to_u16())
+        }
+    }
+    out
+}
+
+test "parseFloat takes the numeric prefix" {
+    assert js_parse_float(" 12.5px") == 12.5 && js_parse_float("-.5") == -0.5 && js_parse_float("1e") == 1.0
+    assert js_parse_float("5.") == 5.0 && js_parse_float("+3e2x") == 300.0
+    assert js_parse_float("px").is_nan() && js_parse_float("").is_nan()
+    assert js_trim("\u{FEFF} a b\n") == "a b"
+}

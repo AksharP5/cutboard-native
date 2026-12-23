@@ -1,0 +1,177 @@
+/// Image files attached to a scene. Port of `BinaryFileData` (`excalidraw/types.ts`) holding decoded bytes; a data
+/// URL is only built when a document is written.
+namespace model
+
+pub struct BinaryFileData {
+    pub id: str
+    pub mime_type: str
+    pub bytes: Vec<u8> = []
+    /// Epoch milliseconds.
+    pub created: f64 = 0.0
+    pub last_retrieved: Option<f64> = .None
+    /// Present when the file's content was replaced after creation.
+    pub version: Option<f64> = .None
+    /// The document's data URL when encoding `bytes` would not give it back exactly.
+    pub url: Option<str> = .None
+    /// Unknown or malformed properties, in order.
+    pub extra: Vec<Extra> = []
+    /// The document's property order; empty means the order `addMissingFiles` callers create.
+    pub keys: Vec<u8> = []
+}
+
+/// A file as the editor adds one, stamped with `now`.
+pub fn BinaryFileData.new(move id: str, move mime_type: str, move bytes: Vec<u8>, now: f64) -> BinaryFileData {
+    BinaryFileData {
+        id: move id,
+        mime_type: move mime_type,
+        bytes: move bytes,
+        created: now,
+        last_retrieved: .Some(now),
+    }
+}
+
+/// Every file known to the document by id, referenced or not.
+pub struct Files { pub by_id: Map<str, BinaryFileData> = Map.new() }
+
+pub fn Files.new() -> Files { Files {} }
+pub fn Files.get(f: Files, id: str) -> Option<view BinaryFileData> { f.by_id.get_view(id) }
+pub fn Files.has(f: Files, id: str) -> bool { f.by_id.contains(id) }
+pub fn Files.len(f: Files) -> u64 { f.by_id.len() }
+
+pub fn Files.insert(mut f: Files, move file: BinaryFileData) {
+    f.by_id.insert(file.id.clone(), move file)
+}
+
+priv const FILE_MIME_TYPE: u8 = 0
+priv const FILE_ID: u8 = 1
+priv const FILE_DATA_URL: u8 = 2
+priv const FILE_CREATED: u8 = 3
+priv const FILE_LAST_RETRIEVED: u8 = 4
+priv const FILE_VERSION: u8 = 5
+priv const FILE_EXTRA: u8 = 6
+priv const FILE_KEYS: [str; 6] = ["mimeType", "id", "dataURL", "created", "lastRetrieved", "version"]
+
+pub struct DataUrl { pub mime_type: str, pub bytes: Vec<u8> }
+
+/// `data:<mime>;base64,<bytes>`.
+pub fn data_url(mime_type: str, bytes: [u8]) -> str {
+    let out = "data:"
+    out.push(mime_type)
+    out.push(";base64,")
+    std.enc.push_base64(mut out, bytes, bytes.len(), .Standard)
+    out
+}
+
+/// Decodes base64 and percent-encoded data URLs. Base64 is read as leniently as `atob` reads it.
+pub fn parse_data_url(url: str) -> Option<DataUrl> {
+    let text: [u8] = url
+    let comma = std.bytes.find_byte(text, 0, text.len(), ',')
+    if comma == text.len() || !url.starts_with("data:") { return .None }
+    let head = std.bytes.to_str(text[5..comma]) ?? ""
+    let semicolon = head.find(";") ?? head.len()
+    let mime_type = head[0..semicolon].clone()
+    let body = text[comma + 1..text.len()]
+    if !head.ends_with(";base64") {
+        let decoded = ""
+        std.enc.push_percent_decode_lossy(mut decoded, std.bytes.to_str(body) ?? "")
+        let raw: [u8] = decoded
+        return .Some(DataUrl { mime_type: move mime_type, bytes: [b for b in raw] })
+    }
+    let bytes = std.enc.base64_decode_vec(body, .Standard) ?? {
+        let packed: Vec<u8> = [c for c in body if !std.bytes.is_space(c)]
+        std.enc.base64_decode_vec_with(packed.view_of(), .Standard, .Lenient) ?? { return .None }
+    }
+    .Some(DataUrl { mime_type: move mime_type, bytes: move bytes })
+}
+
+/// Reads one entry of a document's `files` map.
+pub fn read_file(id: str, mut p: std.json.Pull) -> Option<BinaryFileData> fails { std.json.Bad } {
+    if !(p.peek_kind()? is .Object) {
+        p.skip_value()?
+        return .None
+    }
+    let file = BinaryFileData { id: id.clone(), mime_type: "" }
+    p.enter_object()?
+    while p.next_field_key()? is .Some(raw) {
+        let name = key_text(raw)
+        let kind = p.peek_kind()?
+        let key: u8 = match name {
+            "mimeType" if kind is .Str => FILE_MIME_TYPE
+            "id" if kind is .Str => FILE_ID
+            "dataURL" if kind is .Str => FILE_DATA_URL
+            "created" if kind is .Number => FILE_CREATED
+            "lastRetrieved" if kind is .Number => FILE_LAST_RETRIEVED
+            "version" if kind is .Number => FILE_VERSION
+            _ => FILE_EXTRA
+        }
+        match key {
+            FILE_MIME_TYPE => { file.mime_type = p.read_str()? }
+            FILE_ID => { file.id = p.read_str()? }
+            FILE_DATA_URL => { file.set_url(p.read_str()?) }
+            FILE_CREATED => { file.created = p.read_f64()? }
+            FILE_LAST_RETRIEVED => { file.last_retrieved = .Some(p.read_f64()?) }
+            FILE_VERSION => { file.version = .Some(p.read_f64()?) }
+            _ => file.extra.push(Extra { key: move name, value: p.decode<std.json.Value>()? })
+        }
+        if key == FILE_EXTRA || !file.keys.contains(key) { file.keys.push(key) }
+    }
+    .Some(move file)
+}
+
+priv fn BinaryFileData.set_url(mut file: BinaryFileData, move url: str) {
+    if parse_data_url(url) is .Some(data) {
+        if data_url(data.mime_type, data.bytes.view_of()) != url { file.url = .Some(url.clone()) }
+        if file.mime_type == "" { file.mime_type = data.mime_type.clone() }
+        file.bytes = data.bytes
+        return
+    }
+    file.url = .Some(move url)
+}
+
+/// Appends the entry's value; its braces open at `level`.
+pub fn push_file(mut out: std.bytes.Bytes, file: BinaryFileData, level: u64) {
+    let keys: Vec<u8> = file.keys.clone()
+    if keys.is_empty() { keys = [FILE_MIME_TYPE, FILE_ID, FILE_DATA_URL, FILE_CREATED] }
+    if file.last_retrieved.is_some() && !keys.contains(FILE_LAST_RETRIEVED) { keys.push(FILE_LAST_RETRIEVED) }
+    if file.version.is_some() && !keys.contains(FILE_VERSION) { keys.push(FILE_VERSION) }
+    let extras: u64 = 0
+    let first = true
+    out.push_byte('{')
+    for key in keys {
+        if key == FILE_EXTRA {
+            push_extra(mut out, mut first, file.extra[extras], level + 1)
+            extras += 1
+            continue
+        }
+        push_key(mut out, mut first, FILE_KEYS[key.to_u64()], level + 1)
+        match key {
+            FILE_MIME_TYPE => std.json.push_str(mut out, file.mime_type)
+            FILE_ID => std.json.push_str(mut out, file.id)
+            FILE_DATA_URL => push_url(mut out, file)
+            FILE_CREATED => push_js_number(mut out, file.created)
+            FILE_LAST_RETRIEVED => push_opt_number(mut out, file.last_retrieved)
+            _ => push_opt_number(mut out, file.version)
+        }
+    }
+    push_newline(mut out, level)
+    out.push_byte('}')
+}
+
+priv fn push_url(mut out: std.bytes.Bytes, file: BinaryFileData) {
+    if file.url is .Some(url) {
+        std.json.push_str(mut out, url)
+        return
+    }
+    out.push_byte('"')
+    out.push_str(data_url(file.mime_type, file.bytes.view_of()))
+    out.push_byte('"')
+}
+
+test "data URLs decode to bytes and encode back" {
+    let .Some(png) = parse_data_url("data:image/png;base64,iVBORw0KGgo=") else { assert false }
+    assert png.mime_type == "image/png" && png.bytes.len() == 8 && png.bytes[1] == 'P'
+    assert data_url("image/png", png.bytes.view_of()) == "data:image/png;base64,iVBORw0KGgo="
+    let .Some(svg) = parse_data_url("data:image/svg+xml;charset=utf-8,%3Csvg%2F%3E") else { assert false }
+    assert svg.mime_type == "image/svg+xml" && svg.bytes.len() == 6
+    assert parse_data_url("hello").is_none()
+}
