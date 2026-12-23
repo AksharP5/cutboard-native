@@ -75,24 +75,24 @@ pub fn freedraw_max_stroke_radius(f: Freedraw) -> f64 {
 }
 
 /// `getFreedrawFillCurvePoints`: the points a closed freedraw's fill is drawn along.
-pub fn freedraw_fill_curve_points(points: [geo.Point]) -> Vec<geo.Point> {
-    let out: Vec<geo.Point> = []
-    simplify_into(points, 0.75, mut out)
-    out
-}
+pub fn freedraw_fill_curve_points(points: [geo.Point]) -> Vec<geo.Point> { geo.simplify(points, 0.75) }
 
 /// `getFreedrawFillPolygon` without its cache: the closed outline of that fill, without roughness.
 pub fn freedraw_fill_polygon(points: [geo.Point]) -> Vec<geo.Point> {
     let pen = pen_of(Options { roughness: 0.0, disable_multi_stroke: true })
-    let out: Vec<geo.Point> = []
-    let from = geo.Point.ZERO
+    let controls: Vec<geo.Point> = []
     for seg in rough_curve(mut pen, freedraw_fill_curve_points(points)) {
-        if seg is .Move(p) { from = p }
-        if seg is .Cubic { c1, c2, p } {
-            flatten(from, c1, c2, p, 0.5, mut out)
-            from = p
+        match seg {
+            .Move(p) => controls.push(p)
+            .Cubic { c1, c2, p } => {
+                controls.push(c1)
+                controls.push(c2)
+                controls.push(p)
+            }
+            _ => {}
         }
     }
+    let out = geo.points_on_bezier_curves(controls, 0.5)
     if out.len() > 0 && !same_place(out[0], out[out.len() - 1]) { out.push(out[0]) }
     out
 }
