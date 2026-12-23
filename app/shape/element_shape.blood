@@ -1,0 +1,195 @@
+/// Port of the shape generation in `element/src/shape.ts`: what an element is drawn as, relative to its own position.
+namespace shape
+
+/// What shapes depend on besides their element.
+pub struct ShapeStyle {
+    pub is_exporting: bool = false
+    pub is_dark: bool = false
+    /// The canvas background, which outlined arrowheads are filled with.
+    pub background: str = "#ffffff"
+    /// Whether this embeddable's link is allowed (`embedsValidationStatus`).
+    pub is_embed_valid: bool = false
+}
+
+/// `ElementShape`. Both parts are empty for the types that aren't drawn from shapes.
+@derive(Eq)
+pub struct ElementShape {
+    /// Rough drawings, back to front.
+    pub drawables: Vec<sketch.Drawable> = []
+    /// The outline of a freedraw stroke, on top of its fill. `sketch.freedraw_path` and `sketch.freedraw_svg_path`
+    /// turn it into what is drawn.
+    pub ink: Vec<geo.Point> = []
+}
+
+/// `applyDarkModeFilter(color, isDarkMode)`.
+pub fn themed_color(color: str, is_dark: bool) -> str { if is_dark { model.apply_dark_mode_filter(color) } else { color.clone() } }
+
+/// The colors and fill an element is drawn with, which differ from its own for iframes.
+priv struct Look { stroke: str, background: str, fill_style: model.FillStyle, roughness: f64, is_plain: bool }
+
+/// `modifyIframeLikeForRoughOptions`.
+priv fn look_of(e: model.Element, style: ShapeStyle) -> Look {
+    if e.is_iframe_like()
+        && (style.is_exporting || e.ty is .Embeddable && !style.is_embed_valid)
+        && model.is_transparent(e.background_color)
+        && model.is_transparent(e.stroke_color) {
+        return Look { stroke: e.stroke_color.clone(), background: "#d3d3d3", fill_style: .Solid, roughness: 0.0, is_plain: true }
+    }
+    let look = Look {
+        stroke: e.stroke_color.clone()
+        background: e.background_color.clone()
+        fill_style: e.fill_style
+        roughness: e.roughness
+        is_plain: false
+    }
+    if e.ty is .Iframe {
+        if model.is_transparent(look.stroke) { look.stroke = "#000000" }
+        if model.is_transparent(look.background) { look.background = "#f4f4f6" }
+    }
+    look
+}
+
+priv fn rough_fill_style(fill: model.FillStyle) -> sketch.FillStyle {
+    match fill {
+        .Hachure => .Hachure
+        .CrossHatch => .CrossHatch
+        .Solid => .Solid
+        .Zigzag => .Zigzag
+    }
+}
+
+/// `getDashArrayDashed` and `getDashArrayDotted`.
+pub fn get_dash_array(style: model.StrokeStyle, stroke_width: f64) -> Vec<f64> {
+    match style {
+        .Solid => []
+        .Dashed => [8.0, 8.0 + stroke_width]
+        .Dotted => [1.5, 6.0 + stroke_width]
+    }
+}
+
+/// `generateRoughOptions`.
+pub fn generate_rough_options(e: model.Element, continuous_path: bool, style: ShapeStyle) -> sketch.Options {
+    let look = look_of(e, style)
+    let is_solid = e.stroke_style is .Solid
+    let options = sketch.Options {
+        seed: e.seed.to_i64()
+        stroke_line_dash: get_dash_array(e.stroke_style, e.stroke_width)
+        disable_multi_stroke: !is_solid
+        stroke_width: if is_solid { e.stroke_width } else { e.stroke_width + 0.5 }
+        fill_weight: e.stroke_width / 2.0
+        hachure_gap: e.stroke_width * 4.0
+        roughness: if look.is_plain { 0.0 } else { adjust_roughness(e) }
+        stroke: themed_color(look.stroke, style.is_dark)
+        preserve_vertices: continuous_path || look.roughness < model.ROUGHNESS_CARTOONIST
+    }
+    match e.ty {
+        .Rectangle | .Iframe | .Embeddable | .Diamond | .Ellipse => {
+            options.fill_style = rough_fill_style(look.fill_style)
+            if !model.is_transparent(look.background) { options.fill = themed_color(look.background, style.is_dark) }
+            if e.ty is .Ellipse { options.curve_fitting = 1.0 }
+        }
+        .Line | .Freedraw => {
+            if is_path_a_loop(e.points) {
+                options.fill_style = rough_fill_style(look.fill_style)
+                if look.background != "transparent" { options.fill = themed_color(look.background, style.is_dark) }
+            }
+        }
+        _ => {}
+    }
+    options
+}
+
+/// `_generateElementShape`.
+pub fn generate_element_shape(e: model.Element, style: ShapeStyle) -> ElementShape {
+    match e.ty {
+        .Rectangle | .Iframe | .Embeddable => {
+            if e.roundness.is_none() {
+                return one_shape(sketch.rectangle(0.0, 0.0, e.width, e.height, generate_rough_options(e, false, style)))
+            }
+            one_shape(sketch.path_of(rounded_rectangle(e), generate_rough_options(e, true, style)))
+        }
+        .Diamond => one_shape(diamond_shape(e, style))
+        .Ellipse => {
+            let options = generate_rough_options(e, false, style)
+            let x = e.width / 2.0
+            let y = e.height / 2.0
+            if ellipse_wedge(e) is .Some(arc) {
+                return one_shape(sketch.ellipse_arc(x, y, e.width, e.height, arc.start, arc.sweep, move options))
+            }
+            one_shape(sketch.ellipse(x, y, e.width, e.height, move options))
+        }
+        .Line | .Arrow => linear_shape(e, style)
+        .Freedraw => {
+            let shape = ElementShape { ink: sketch.freedraw_outline_points(e.points, e.pressures, freedraw_options(e)) }
+            if is_path_a_loop(e.points) {
+                let options = sketch.Options { stroke: "none", ..generate_rough_options(e, false, style) }
+                shape.drawables.push(sketch.curve(sketch.freedraw_fill_curve_points(e.points), move options))
+            }
+            shape
+        }
+        .StickyNote | .Frame | .MagicFrame | .Text | .Image | .Selection => ElementShape {}
+    }
+}
+
+priv fn one_shape(move drawable: sketch.Drawable) -> ElementShape { ElementShape { drawables: [move drawable] } }
+
+priv fn rounded_rectangle(e: model.Element) -> geo.Path {
+    let w = e.width
+    let h = e.height
+    let r = get_corner_radius(geo.js.min(w, h), e)
+    let path = geo.Path { segs: Vec.with_capacity(9) }
+    path.move_to(r, 0.0)
+    path.line_to(w - r, 0.0)
+    path.quad_to(w, 0.0, w, r)
+    path.line_to(w, h - r)
+    path.quad_to(w, h, w - r, h)
+    path.line_to(r, h)
+    path.quad_to(0.0, h, 0.0, h - r)
+    path.line_to(0.0, r)
+    path.quad_to(0.0, 0.0, r, 0.0)
+    path
+}
+
+priv fn diamond_shape(e: model.Element, style: ShapeStyle) -> sketch.Drawable {
+    let d = get_diamond_points(e)
+    if e.roundness.is_none() {
+        return sketch.polygon([d.top, d.right, d.bottom, d.left], generate_rough_options(e, false, style))
+    }
+    let v = get_corner_radius((d.top.x - d.left.x).abs(), e)
+    let h = get_corner_radius((d.right.y - d.top.y).abs(), e)
+    let path = geo.Path { segs: Vec.with_capacity(9) }
+    path.move_to(d.top.x + v, d.top.y + h)
+    path.line_to(d.right.x - v, d.right.y - h)
+    path.cubic_to(d.right.x, d.right.y, d.right.x, d.right.y, d.right.x - v, d.right.y + h)
+    path.line_to(d.bottom.x + v, d.bottom.y - h)
+    path.cubic_to(d.bottom.x, d.bottom.y, d.bottom.x, d.bottom.y, d.bottom.x - v, d.bottom.y - h)
+    path.line_to(d.left.x + v, d.left.y + h)
+    path.cubic_to(d.left.x, d.left.y, d.left.x, d.left.y, d.left.x + v, d.left.y - h)
+    path.line_to(d.top.x - v, d.top.y + h)
+    path.cubic_to(d.top.x, d.top.y, d.top.x, d.top.y, d.top.x + v, d.top.y + h)
+    sketch.path_of(path, generate_rough_options(e, true, style))
+}
+
+priv fn linear_shape(e: model.Element, style: ShapeStyle) -> ElementShape {
+    let options = generate_rough_options(e, false, style)
+    let points = if e.points.len() == 0 { ORIGIN[..] } else { e.points.view_of() }
+    let shape = ElementShape {}
+    if e.is_elbow_arrow() {
+        // Upstream draws no line at all for a route this far out.
+        if !points.any({ p => !(p.x.abs() <= 1e6 && p.y.abs() <= 1e6) }) {
+            let route = generate_elbow_arrow_shape(points, ELBOW_ARROW_CORNER_RADIUS)
+            shape.drawables.push(sketch.path_of(route, generate_rough_options(e, true, style)))
+        }
+    } else if e.roundness.is_some() {
+        shape.drawables.push(sketch.curve(points, options.clone()))
+    } else if options.fill != "" {
+        shape.drawables.push(sketch.polygon(points, options.clone()))
+    } else {
+        shape.drawables.push(sketch.linear_path(points, options.clone()))
+    }
+    if e.ty is .Arrow {
+        if e.start_arrowhead is .Some(head) { push_arrowhead_shapes(e, .Start, head, options, style, mut shape.drawables) }
+        if e.end_arrowhead is .Some(head) { push_arrowhead_shapes(e, .End, head, options, style, mut shape.drawables) }
+    }
+    shape
+}
