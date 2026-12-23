@@ -1,0 +1,447 @@
+/// Elements as `JSON.stringify(element, null, 2)` prints them.
+namespace model
+
+/// Buffers reused between elements so that writing a scene allocates only its output.
+pub struct ElementWriter {
+    priv keys: Vec<u8> = []
+    priv typed: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv blank: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+pub fn ElementWriter.new() -> ElementWriter { ElementWriter {} }
+
+/// What a property of the element reads as when its document lacks it.
+priv fn blank_element(ty: ElementType) -> Element { Element { ty: ty, simulate_pressure: false } }
+
+priv fn push_opt_number(mut out: std.bytes.Bytes, v: Option<f64>) {
+    match v {
+        .Some(x) => push_js_number(mut out, x)
+        .None => out.push_str("null")
+    }
+}
+
+priv fn push_opt_str(mut out: std.bytes.Bytes, v: Option<str>) {
+    if v is .Some(s) { std.json.push_str(mut out, s) } else { out.push_str("null") }
+}
+
+priv fn push_bool(mut out: std.bytes.Bytes, v: bool) { out.push_str(if v { "true" } else { "false" }) }
+
+priv fn push_opt_bool(mut out: std.bytes.Bytes, v: Option<bool>) {
+    match v {
+        .Some(b) => push_bool(mut out, b)
+        .None => out.push_str("null")
+    }
+}
+
+/// `[x, y]` over four lines, opening at `level`.
+priv fn push_point(mut out: std.bytes.Bytes, p: geo.Point, level: u64) {
+    out.push_byte('[')
+    push_newline(mut out, level + 1)
+    push_js_number(mut out, p.x)
+    out.push_byte(',')
+    push_newline(mut out, level + 1)
+    push_js_number(mut out, p.y)
+    push_newline(mut out, level)
+    out.push_byte(']')
+}
+
+/// Separator, newline, `"key": `. `first` is cleared by the first call.
+priv fn push_key(mut out: std.bytes.Bytes, mut first: bool, key: str, level: u64) {
+    if !first { out.push_byte(',') }
+    first = false
+    push_newline(mut out, level)
+    out.push_byte('"')
+    out.push_str(key)
+    out.push_str("\": ")
+}
+
+priv fn push_binding(mut out: std.bytes.Bytes, binding: Option<Binding>, level: u64) {
+    if binding is .Some(b) {
+        out.push_byte('{')
+        let first = true
+        if b.order is .ModeElementPoint { push_binding_mode(mut out, mut first, b, level + 1) }
+        push_key(mut out, mut first, "elementId", level + 1)
+        std.json.push_str(mut out, b.element_id)
+        if b.order is .ElementModePoint { push_binding_mode(mut out, mut first, b, level + 1) }
+        push_key(mut out, mut first, "fixedPoint", level + 1)
+        push_point(mut out, b.fixed_point, level + 1)
+        if b.order is .ElementPointMode { push_binding_mode(mut out, mut first, b, level + 1) }
+        push_newline(mut out, level)
+        out.push_byte('}')
+        return
+    }
+    out.push_str("null")
+}
+
+priv fn push_binding_mode(mut out: std.bytes.Bytes, mut first: bool, b: Binding, level: u64) {
+    push_key(mut out, mut first, "mode", level)
+    std.json.push_str(mut out, b.mode.name())
+}
+
+priv fn push_bound_elements(mut out: std.bytes.Bytes, items: Vec<BoundElement>, level: u64) {
+    if items.is_empty() {
+        out.push_str("[]")
+        return
+    }
+    out.push_byte('[')
+    for i in 0..items.len() {
+        if i > 0 { out.push_byte(',') }
+        push_newline(mut out, level + 1)
+        out.push_byte('{')
+        let first = true
+        if items[i].type_first {
+            push_key(mut out, mut first, "type", level + 2)
+            std.json.push_str(mut out, items[i].ty.name())
+        }
+        push_key(mut out, mut first, "id", level + 2)
+        std.json.push_str(mut out, items[i].id)
+        if !items[i].type_first {
+            push_key(mut out, mut first, "type", level + 2)
+            std.json.push_str(mut out, items[i].ty.name())
+        }
+        push_newline(mut out, level + 1)
+        out.push_byte('}')
+    }
+    push_newline(mut out, level)
+    out.push_byte(']')
+}
+
+priv fn push_fixed_segments(mut out: std.bytes.Bytes, items: Vec<FixedSegment>, level: u64) {
+    if items.is_empty() {
+        out.push_str("[]")
+        return
+    }
+    out.push_byte('[')
+    for i in 0..items.len() {
+        if i > 0 { out.push_byte(',') }
+        push_newline(mut out, level + 1)
+        out.push_byte('{')
+        let first = true
+        push_key(mut out, mut first, "index", level + 2)
+        out.push_u64(items[i].index)
+        push_key(mut out, mut first, "start", level + 2)
+        push_point(mut out, items[i].start, level + 2)
+        push_key(mut out, mut first, "end", level + 2)
+        push_point(mut out, items[i].end, level + 2)
+        push_newline(mut out, level + 1)
+        out.push_byte('}')
+    }
+    push_newline(mut out, level)
+    out.push_byte(']')
+}
+
+priv fn push_crop(mut out: std.bytes.Bytes, c: ImageCrop, level: u64) {
+    out.push_byte('{')
+    let first = true
+    push_key(mut out, mut first, "x", level + 1)
+    push_js_number(mut out, c.x)
+    push_key(mut out, mut first, "y", level + 1)
+    push_js_number(mut out, c.y)
+    push_key(mut out, mut first, "width", level + 1)
+    push_js_number(mut out, c.width)
+    push_key(mut out, mut first, "height", level + 1)
+    push_js_number(mut out, c.height)
+    push_key(mut out, mut first, "naturalWidth", level + 1)
+    push_js_number(mut out, c.natural_width)
+    push_key(mut out, mut first, "naturalHeight", level + 1)
+    push_js_number(mut out, c.natural_height)
+    push_newline(mut out, level)
+    out.push_byte('}')
+}
+
+priv fn push_roundness(mut out: std.bytes.Bytes, r: Roundness, level: u64) {
+    out.push_byte('{')
+    let first = true
+    push_key(mut out, mut first, "type", level + 1)
+    out.push_u64(r.ty.to_u64())
+    if r.value is .Some(value) {
+        push_key(mut out, mut first, "value", level + 1)
+        push_js_number(mut out, value)
+    }
+    push_newline(mut out, level)
+    out.push_byte('}')
+}
+
+priv fn push_arc(mut out: std.bytes.Bytes, arc: EllipseArc, level: u64) {
+    out.push_byte('{')
+    let first = true
+    push_key(mut out, mut first, "start", level + 1)
+    push_js_number(mut out, arc.start)
+    push_key(mut out, mut first, "sweep", level + 1)
+    push_js_number(mut out, arc.sweep)
+    push_newline(mut out, level)
+    out.push_byte('}')
+}
+
+priv fn push_stroke_options(mut out: std.bytes.Bytes, e: Element, level: u64) {
+    out.push_byte('{')
+    let first = true
+    push_key(mut out, mut first, "variability", level + 1)
+    std.json.push_str(mut out, e.stroke_variability.name())
+    push_key(mut out, mut first, "streamline", level + 1)
+    push_js_number(mut out, e.streamline)
+    push_newline(mut out, level)
+    out.push_byte('}')
+}
+
+/// Appends the typed value of property `key`. Its containers open at `level`.
+priv fn push_field(mut out: std.bytes.Bytes, e: Element, key: u8, level: u64) {
+    match key {
+        KEY_TYPE => std.json.push_str(mut out, e.ty.name())
+        KEY_ID => std.json.push_str(mut out, e.id)
+        KEY_X => push_js_number(mut out, e.x)
+        KEY_Y => push_js_number(mut out, e.y)
+        KEY_WIDTH => push_js_number(mut out, e.width)
+        KEY_HEIGHT => push_js_number(mut out, e.height)
+        KEY_ANGLE => push_js_number(mut out, e.angle)
+        KEY_STROKE_COLOR => std.json.push_str(mut out, e.stroke_color)
+        KEY_BACKGROUND_COLOR => std.json.push_str(mut out, e.background_color)
+        KEY_FILL_STYLE => std.json.push_str(mut out, e.fill_style.name())
+        KEY_STROKE_WIDTH => push_js_number(mut out, e.stroke_width)
+        KEY_STROKE_STYLE => std.json.push_str(mut out, e.stroke_style.name())
+        KEY_ROUGHNESS => push_js_number(mut out, e.roughness)
+        KEY_OPACITY => push_js_number(mut out, e.opacity)
+        KEY_GROUP_IDS => {
+            if e.group_ids.is_empty() {
+                out.push_str("[]")
+                return
+            }
+            out.push_byte('[')
+            for i in 0..e.group_ids.len() {
+                if i > 0 { out.push_byte(',') }
+                push_newline(mut out, level + 1)
+                std.json.push_str(mut out, e.group_ids[i])
+            }
+            push_newline(mut out, level)
+            out.push_byte(']')
+        }
+        KEY_FRAME_ID => push_opt_str(mut out, e.frame_id)
+        KEY_INDEX => push_opt_str(mut out, e.index)
+        KEY_ROUNDNESS => match e.roundness {
+            .Some(r) => push_roundness(mut out, r, level)
+            .None => out.push_str("null")
+        }
+        KEY_SEED => out.push_u64(e.seed.to_u64())
+        KEY_VERSION => out.push_u64(e.version)
+        KEY_VERSION_NONCE => out.push_u64(e.version_nonce.to_u64())
+        KEY_IS_DELETED => push_bool(mut out, e.is_deleted)
+        KEY_BOUND_ELEMENTS => {
+            if e.bound_elements is .Some(items) {
+                push_bound_elements(mut out, items, level)
+            } else {
+                out.push_str("null")
+            }
+        }
+        KEY_UPDATED => push_js_number(mut out, e.updated)
+        KEY_CREATED => push_opt_number(mut out, e.created)
+        KEY_LINK => push_opt_str(mut out, e.link)
+        KEY_LOCKED => push_bool(mut out, e.locked)
+        KEY_CUSTOM_DATA => {
+            if e.custom_data is .Some(data) { push_js_value(mut out, data, level) } else { out.push_str("null") }
+        }
+        KEY_BASE_HEIGHT => push_js_number(mut out, e.base_height)
+        KEY_ARC => match e.arc {
+            .Some(arc) => push_arc(mut out, arc, level)
+            .None => out.push_str("null")
+        }
+        KEY_STATUS => std.json.push_str(mut out, e.status.name())
+        KEY_FILE_ID => push_opt_str(mut out, e.file_id)
+        KEY_SCALE => push_point(mut out, e.scale, level)
+        KEY_CROP => match e.crop {
+            .Some(crop) => push_crop(mut out, crop, level)
+            .None => out.push_str("null")
+        }
+        KEY_NAME => push_opt_str(mut out, e.name)
+        KEY_TEXT => std.json.push_str(mut out, e.text)
+        KEY_FONT_SIZE => push_js_number(mut out, e.font_size)
+        KEY_BASE_FONT_SIZE => push_opt_number(mut out, e.base_font_size)
+        KEY_FONT_FAMILY => match e.font_family {
+            .BuiltIn(n) => out.push_u64(n.to_u64())
+            .Custom(name) => std.json.push_str(mut out, name)
+        }
+        KEY_TEXT_ALIGN => std.json.push_str(mut out, e.text_align.name())
+        KEY_VERTICAL_ALIGN => std.json.push_str(mut out, e.vertical_align.name())
+        KEY_CONTAINER_ID => push_opt_str(mut out, e.container_id)
+        KEY_ORIGINAL_TEXT => std.json.push_str(mut out, e.original_text)
+        KEY_AUTO_RESIZE => push_bool(mut out, e.auto_resize)
+        KEY_LINE_HEIGHT => push_js_number(mut out, e.line_height)
+        KEY_LABEL_POSITION => push_opt_number(mut out, e.label_position)
+        KEY_POINTS => {
+            if e.points.is_empty() {
+                out.push_str("[]")
+                return
+            }
+            out.push_byte('[')
+            for i in 0..e.points.len() {
+                if i > 0 { out.push_byte(',') }
+                push_newline(mut out, level + 1)
+                push_point(mut out, e.points[i], level + 1)
+            }
+            push_newline(mut out, level)
+            out.push_byte(']')
+        }
+        KEY_START_BINDING => push_binding(mut out, e.start_binding, level)
+        KEY_END_BINDING => push_binding(mut out, e.end_binding, level)
+        KEY_START_ARROWHEAD => match e.start_arrowhead {
+            .Some(head) => std.json.push_str(mut out, head.name())
+            .None => out.push_str("null")
+        }
+        KEY_END_ARROWHEAD => match e.end_arrowhead {
+            .Some(head) => std.json.push_str(mut out, head.name())
+            .None => out.push_str("null")
+        }
+        KEY_POLYGON => push_bool(mut out, e.polygon)
+        KEY_ELBOWED => push_bool(mut out, e.elbowed)
+        KEY_FIXED_SEGMENTS => {
+            if e.fixed_segments is .Some(segments) {
+                push_fixed_segments(mut out, segments, level)
+            } else {
+                out.push_str("null")
+            }
+        }
+        KEY_START_IS_SPECIAL => push_opt_bool(mut out, e.start_is_special)
+        KEY_END_IS_SPECIAL => push_opt_bool(mut out, e.end_is_special)
+        KEY_PRESSURES => {
+            if e.pressures.is_empty() {
+                out.push_str("[]")
+                return
+            }
+            out.push_byte('[')
+            for i in 0..e.pressures.len() {
+                if i > 0 { out.push_byte(',') }
+                push_newline(mut out, level + 1)
+                push_js_number(mut out, e.pressures[i])
+            }
+            push_newline(mut out, level)
+            out.push_byte(']')
+        }
+        KEY_SIMULATE_PRESSURE => push_bool(mut out, e.simulate_pressure)
+        KEY_STROKE_OPTIONS => push_stroke_options(mut out, e, level)
+        _ => {}
+    }
+}
+
+/// The typed value of property `key` as compact comparison text.
+pub fn Element.field_json(e: Element, key: u8) -> str {
+    let out = std.bytes.Bytes.new()
+    push_field(mut out, e, key, 0)
+    out.into_str() ?? ""
+}
+
+/// The document's own JSON for `key`, when the typed field could not hold it.
+pub fn Element.raw_field(e: Element, key: u8) -> Option<view std.json.Value> {
+    for i in 0..e.raw_fields.len() {
+        if e.raw_fields[i].key == key { return .Some(e.raw_fields[i].value) }
+    }
+    .None
+}
+
+/// Whether the document (or constructor) gave the element this property.
+pub fn Element.has_key(e: Element, key: u8) -> bool {
+    if e.keys.is_empty() {
+        return key_belongs(key, e.ty) && match key {
+            KEY_CUSTOM_DATA => e.custom_data.is_some()
+            KEY_FIXED_SEGMENTS | KEY_START_IS_SPECIAL | KEY_END_IS_SPECIAL => e.elbowed
+            _ => true
+        }
+    }
+    for k in e.keys {
+        if k == key { return true }
+    }
+    false
+}
+
+/// Optional properties, whose absence and "no value" are the same thing.
+priv fn is_unset(e: Element, key: u8) -> bool {
+    match key {
+        KEY_CUSTOM_DATA => e.custom_data.is_none()
+        KEY_FIXED_SEGMENTS => e.fixed_segments.is_none()
+        KEY_START_IS_SPECIAL => e.start_is_special.is_none()
+        KEY_END_IS_SPECIAL => e.end_is_special.is_none()
+        KEY_FILE_ID => e.file_id.is_none()
+        KEY_LABEL_POSITION => e.label_position.is_none()
+        KEY_BASE_FONT_SIZE => e.base_font_size.is_none()
+        KEY_ARC => e.arc.is_none()
+        KEY_CREATED => e.created.is_none()
+        _ => false
+    }
+}
+
+priv fn push_known(mut w: ElementWriter, mut out: std.bytes.Bytes, mut first: bool, e: Element, key: u8, level: u64) {
+    if key == KEY_CUSTOM_DATA && e.custom_data.is_none() { return }
+    push_key(mut out, mut first, KEY_NAMES[key.to_u64()], level)
+    for i in 0..e.raw_fields.len() {
+        if e.raw_fields[i].key != key { continue }
+        w.typed.clear()
+        push_field(mut w.typed, e, key, 0)
+        let before: [u8] = e.raw_fields[i].typed
+        if !std.bytes.eq(w.typed.view_of(), before) { continue }
+        push_js_value(mut out, e.raw_fields[i].value, level)
+        return
+    }
+    push_field(mut out, e, key, level)
+}
+
+/// Appends the element; its braces open at `level`.
+pub fn ElementWriter.push(mut w: ElementWriter, mut out: std.bytes.Bytes, e: Element, level: u64) {
+    out.push_byte('{')
+    let first = true
+    let keys = std.mem.take(mut w.keys)
+    keys.clear()
+    if e.keys.is_empty() {
+        canonical_keys(e.ty, e.elbowed, mut keys)
+        for _ in e.extra { keys.push(KEY_EXTRA) }
+    } else {
+        for k in e.keys { keys.push(k) }
+    }
+    let seen: u64 = 0
+    let extras: u64 = 0
+    for key in keys {
+        if key == KEY_EXTRA {
+            if extras < e.extra.len() {
+                push_extra(mut out, mut first, e.extra[extras], level + 1)
+                extras += 1
+            }
+            continue
+        }
+        if !key_belongs(key, e.ty) { continue }
+        seen = seen | 1 << key.to_u64()
+        push_known(mut w, mut out, mut first, e, key, level + 1)
+    }
+    for i in extras..e.extra.len() { push_extra(mut out, mut first, e.extra[i], level + 1) }
+    let blank: Option<Element> = .None
+    for i in 0..KEY_COUNT {
+        let key = i.to_u8()
+        if seen >> i & 1 == 1 || !key_belongs(key, e.ty) || is_unset(e, key) { continue }
+        if blank.is_none() { blank = .Some(blank_element(e.ty)) }
+        w.typed.clear()
+        push_field(mut w.typed, e, key, 0)
+        w.blank.clear()
+        if blank is .Some(b) { push_field(mut w.blank, b, key, 0) }
+        if !std.bytes.eq(w.typed.view_of(), w.blank.view_of()) {
+            push_known(mut w, mut out, mut first, e, key, level + 1)
+        }
+    }
+    w.keys = move keys
+    if !first { push_newline(mut out, level) }
+    out.push_byte('}')
+}
+
+priv fn push_extra(mut out: std.bytes.Bytes, mut first: bool, extra: Extra, level: u64) {
+    if !first { out.push_byte(',') }
+    first = false
+    push_newline(mut out, level)
+    std.json.push_str(mut out, extra.key)
+    out.push_str(": ")
+    push_js_value(mut out, extra.value, level)
+}
+
+test "an element is written the way JSON.stringify prints it" {
+    let out = std.bytes.Bytes.new()
+    let w = ElementWriter.new()
+    let e = Element { id: "a", ty: .Ellipse, x: 1.5, arc: .Some(EllipseArc { start: 0.0, sweep: 1.0 }) }
+    w.push(mut out, e, 0)
+    let text = out.into_str()?
+    assert text.starts_with("{\n  \"id\": \"a\",\n  \"type\": \"ellipse\",\n  \"x\": 1.5,\n")
+    assert text.ends_with("\n  \"locked\": false,\n  \"arc\": {\n    \"start\": 0,\n    \"sweep\": 1\n  }\n}")
+}
