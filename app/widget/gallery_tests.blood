@@ -1,0 +1,329 @@
+/// Every widget on a few pages, to look at and to time. `WIDGET_GALLERY=<folder> blood test app/widget -k gallery`
+/// writes them as PAM images, light and dark at scales 1, 1.5 and 2.
+namespace widget
+
+struct Gallery {
+    tool: u64 = 2
+    width: u64 = 1
+    style: u64 = 0
+    format: u64 = 0
+    tab: u64 = 0
+    side: u64 = 1
+    opacity: f64 = 70.0
+    is_ticked: bool = true
+    is_unticked: bool = false
+    is_on: bool = true
+    is_off: bool = false
+    is_menu_open: bool = false
+    is_sub_open: bool = false
+    is_dialog_open: bool = false
+    is_popover_open: bool = false
+    context: Option<geo.Point> = .None
+    name: str = "Untitled drawing"
+    link: str = ""
+    code: str = "flowchart TD\n  A[Christmas] -->|Get money| B(Go shopping)\n  B --> C{Let me think}"
+    mix: Mix = Mix { hue: 0.58, saturation: 0.7, value: 0.8, alpha: 0.6 }
+    is_open: bool = true
+    log: Vec<str> = []
+}
+
+priv const TOOLS: [(str, Icon, str); 11] = [
+    ("Hand", Icon.Hand, ""), ("Selection", Icon.Selection, "1"), ("Rectangle", Icon.Rectangle, "2"), ("Diamond", Icon.Diamond, "3"), ("Ellipse", Icon.Ellipse, "4")
+    ("Arrow", Icon.Arrow, "5"), ("Line", Icon.Line, "6"), ("Draw", Icon.Freedraw, "7"), ("Text", Icon.Text, "8"), ("Insert image", Icon.Image, "9"), ("Eraser", Icon.Eraser, "0")
+]
+
+fn toolbar(mut g: Gallery, mut ui: Ui) {
+    ui.island(Box { key: "toolbar", role: .Toolbar, name: "Shapes" }) { ui =>
+        ui.row(gap: 4.0) { ui =>
+            let _ = ui.button("Keep selected tool active after drawing", skin: .Tool, icon: .Some(Icon.Unlocked), is_on: .Some(false))
+            ui.separator(length: .Px(24.0), is_upright: true, margin: 4.0)
+            for i in 0..TOOLS.len() {
+                let (name, icon, key) = TOOLS[i]
+                if ui.button(name, skin: .Tool, icon: .Some(icon), keybinding: key.clone(), is_on: .Some(g.tool == i), fills: i == 1 || i == 2 || i == 3 || i == 4, disabled: i == 9) { g.tool = i }
+                ui.tooltip("${name} — ${key}", delay: 300.0)
+            }
+        }
+    }
+}
+
+priv fn section(mut ui: Ui, title: str, body: (mut Ui) -> ()) {
+    ui.column(w: .Fill, gap: 4.0) { ui =>
+        ui.text(title, size: 12.0, ink: ui.theme.text_primary)
+        body(mut ui)
+    }
+}
+
+priv fn hex(rgb: u32) -> raster.Color { raster.Color.rgba((rgb >> 16).to_u8(), (rgb >> 8 & 255).to_u8(), (rgb & 255).to_u8(), 255) }
+
+fn properties(mut g: Gallery, mut ui: Ui) {
+    ui.island(Box { key: "properties", w: .Px(195.0), pad: Pad.all(12.0), gap: 8.0 }) { ui =>
+        section(mut ui, "Stroke") { ui =>
+            ui.row(w: .Fill, h: .Px(34.0), justify: .Between) { ui =>
+                let colors: [u32] = [0x1e1e1e, 0xe03131, 0x2f9e44, 0x1971c2, 0xf08c00]
+                let _ = ui.strip("Top picks", [1, 2, 3, 4, 5], gap: 5.0) { ui, i => { let _ = ui.swatch("#${i}", hex(colors[i]), is_on: i == 0, roves: true) } }
+                ui.separator(length: .Px(16.0), is_upright: true)
+                if ui.swatch("Stroke", hex(0x1e1e1e), size: .Trigger, opens: .Some(g.is_popover_open)) { g.is_popover_open = !g.is_popover_open }
+            }
+        }
+        let anchor = ui.id("Stroke")
+        let _ = anchor
+        section(mut ui, "Background") { ui =>
+            ui.row(w: .Fill, h: .Px(34.0), justify: .Between) { ui =>
+                let _ = ui.swatch("transparent", CLEAR, is_on: true)
+                let _ = ui.swatch("pink", hex(0xffc9c9))
+                let _ = ui.swatch("green", hex(0xb2f2bb))
+                let _ = ui.swatch("white", hex(0xffffff))
+                let _ = ui.swatch("mixed", hex(0xffec99), is_mixed: true)
+                ui.separator(length: .Px(16.0), is_upright: true)
+                let _ = ui.swatch("Background", CLEAR, size: .Trigger, opens: .Some(false))
+            }
+        }
+        section(mut ui, "Stroke width") { ui =>
+            let widths = [Choice { name: "Thin", icon: .Some(Icon.StrokeWidthBase) }, Choice { name: "Medium", icon: .Some(Icon.StrokeWidthBold) }, Choice { name: "Bold", icon: .Some(Icon.StrokeWidthExtraBold) }]
+            if ui.choices("Stroke width", widths, .Some(g.width), .Squares) is .Some(i) { g.width = i }
+        }
+        section(mut ui, "Opacity") { ui => { let _ = ui.slider("Opacity", mut g.opacity) } }
+        section(mut ui, "Layers") { ui =>
+            ui.row(gap: 8.0, pad: Pad.xy(0.0, 4.0)) { ui =>
+                let _ = ui.button("Send to back", icon: .Some(Icon.SendToBack))
+                let _ = ui.button("Send backward", icon: .Some(Icon.SendBackward))
+                let _ = ui.button("Bring forward", icon: .Some(Icon.BringForward), disabled: true)
+            }
+        }
+    }
+}
+
+fn numbers(mut ui: Ui) {
+    ui.island(Box { key: "stats", w: .Px(204.0), pad: Pad.all(12.0), gap: 5.0 }) { ui =>
+        ui.row(w: .Fill, justify: .Between) { ui =>
+            ui.text("Properties", size: 18.0, weight: .Bold)
+            ui.icon(Icon.Close)
+        }
+        let _ = ui.number_input("X", .Some(412.25), label: "X")
+        let _ = ui.number_input("W", .None, label: "W")
+        let _ = ui.number_input("Angle", .Some(45.0), icon: .Some(Icon.Angle), unit: "°")
+        let _ = ui.number_input("Zoom", .Some(100.0), label: "Z", unit: "%", disabled: true)
+    }
+}
+
+fn buttons(mut ui: Ui) {
+    ui.column(key: "buttons", gap: 8.0) { ui =>
+        for tone in [Tone.Primary, .Danger, .Success, .Muted, .Warning] {
+            ui.row(gap: 8.0) { ui =>
+                let _ = ui.button("Export", skin: .Filled(tone), icon: .Some(Icon.Download), label: "Export")
+                let _ = ui.button("Retry", skin: .Outlined(tone))
+                let _ = ui.button("Copy", skin: .Outlined(tone), icon: .Some(Icon.Copy))
+            }
+        }
+        ui.row(gap: 8.0) { ui =>
+            let _ = ui.button("Insert", skin: .Filled(.Primary), is_large: true)
+            let _ = ui.button("Busy", skin: .Filled(.Primary), is_busy: true)
+            let _ = ui.button("Done", skin: .Filled(.Primary), is_done: true)
+            let _ = ui.button("Off", skin: .Filled(.Primary), disabled: true)
+        }
+        ui.row(gap: 8.0) { ui =>
+            let _ = ui.button("Cancel", skin: .Action(.None))
+            let _ = ui.button("Confirm", skin: .Action(.Some(.Danger)))
+            let _ = ui.button("Save", skin: .Action(.Some(.Primary)))
+        }
+        ui.row(gap: 12.0) { ui =>
+            let _ = ui.button("Documentation", skin: .Soft, icon: .Some(Icon.ExternalLink), label: "Documentation")
+            let _ = ui.button("Learn more", skin: .Link)
+        }
+    }
+}
+
+fn choosing(mut g: Gallery, mut ui: Ui) {
+    ui.column(key: "choosing", gap: 12.0, w: .Px(300.0)) { ui =>
+        let _ = ui.checkbox("Only selected", mut g.is_ticked)
+        let _ = ui.checkbox("Embed the scene", mut g.is_unticked)
+        ui.row(gap: 12.0) { ui =>
+            let _ = ui.switch("Dark mode", mut g.is_on)
+            let _ = ui.switch("Background", mut g.is_off)
+            let _ = ui.switch("Off", mut g.is_off, disabled: true)
+        }
+        if ui.choices("Arrowhead", [Choice { name: "Wrap" }, Choice { name: "Overlap" }, Choice { name: "Pan" }], .Some(g.style)) is .Some(i) { g.style = i }
+        if ui.choices("Format", [Choice { name: "PNG", icon: .Some(Icon.Png) }, Choice { name: "SVG", icon: .Some(Icon.Svg) }], .Some(g.format), .Cards) is .Some(i) { g.format = i }
+        if ui.choices("Source", [Choice { name: "Mermaid" }, Choice { name: "Markdown" }], .Some(g.tab), .Tabs) is .Some(i) { g.tab = i }
+        ui.row(gap: 12.0) { ui =>
+            ui.spinner()
+            let _ = ui.progress_ring("Loading", 0.35, icon: .Some(Icon.Download))
+            let _ = ui.progress_ring("Loaded", 1.0)
+            ui.kbd("Ctrl+Shift+E")
+            ui.kbd("Ctrl++", .Small)
+            ui.kbd("Alt", .Hint)
+        }
+        ui.progress_bar("Uploading", 0.6)
+        ui.text("A line that is far too long to fit in the room that it has been given here", ellipsis: true, w: .Fill)
+        ui.text("Text that wraps: Excalidraw is a virtual collaborative whiteboard tool that lets you easily sketch diagrams.", size: 12.0, line: 18.0, wrap: true, w: .Fill, ink: ui.theme.gray_60)
+    }
+}
+
+fn writing(mut g: Gallery, mut ui: Ui) {
+    ui.column(key: "writing", gap: 12.0, w: .Px(280.0)) { ui =>
+        let _ = ui.text_field("Name", mut g.name, label: "Name")
+        let _ = ui.text_field("Link", mut g.link, placeholder: "Paste a link", icon: .Some(Icon.Link))
+        let _ = ui.text_area("Mermaid syntax", mut g.code, h: .Px(100.0), family: CODE, size: 13.0)
+        ui.island(Box { w: .Fill, pad: Pad.all(12.0) }) { ui => { let _ = ui.color_mixer(mut g.mix, true) } }
+        ui.island(Box { w: .Fill, pad: Pad.all(0.0) }) { ui =>
+            let query = ""
+            let _ = ui.quick_search("Quick search", mut query)
+            let _ = ui.virtual_list(Box { key: "fonts", w: .Fill, h: .Px(120.0), pad: Pad.all(4.0) }, 200, 32.0) { ui, i =>
+                let _ = ui.list_row("Font ${i}", h: .Px(32.0), is_on: i == 1, radius: 6.0, gap: 8.0) { ui =>
+                    ui.icon(Icon.FontFamilyNormal)
+                    ui.text("Font ${i}")
+                }
+            }
+        }
+    }
+}
+
+fn aside(mut g: Gallery, mut ui: Ui) {
+    ui.sidebar("Library", w: 294.0) { ui =>
+        ui.sidebar_header() { ui =>
+            if ui.choices("Panels", [Choice { name: "Search", icon: .Some(Icon.Search) }, Choice { name: "Library", icon: .Some(Icon.Library) }], .Some(g.side), .SidebarTabs) is .Some(i) { g.side = i }
+            let _ = ui.button("Close", skin: .Plain, icon: .Some(Icon.Close))
+        }
+        ui.tab_panel("Library") { ui =>
+            ui.column(w: .Fill, pad: Pad.all(12.0), gap: 8.0) { ui =>
+                g.is_open = ui.collapsible("Shape properties", g.is_open) { ui => ui.text("Inside", size: 12.0) }
+                let _ = ui.button("Browse libraries", skin: .Filled(.Primary), w: .Fill)
+            }
+        }
+    }
+}
+
+fn menus(mut g: Gallery, mut ui: Ui) {
+    ui.row(key: "corner", gap: 8.0) { ui =>
+        if ui.button("Main menu", skin: .Corner, icon: .Some(Icon.HamburgerMenu), opens: .Some(g.is_menu_open)) { g.is_menu_open = !g.is_menu_open }
+        let anchor = ui.last()
+        g.is_menu_open = ui.menu(g.is_menu_open, anchor, name: "Main menu") { ui =>
+            if ui.menu_item("Open", icon: .Some(Icon.Load), shortcut: "Ctrl+O") { g.log.push("open") }
+            let _ = ui.menu_item("Export image...", icon: .Some(Icon.ExportImage), shortcut: "Ctrl+Shift+E")
+            let _ = ui.menu_item("Command palette", icon: .Some(Icon.Bolt), shortcut: "Ctrl+/", is_promoted: true)
+            let _ = ui.menu_item("Reset the canvas", icon: .Some(Icon.Trash), disabled: true)
+            ui.menu_separator()
+            ui.submenu("Preferences", icon: .Some(Icon.Settings)) { ui =>
+                if ui.menu_item("Snap to objects", is_on: .Some(g.is_on), stays: true) { g.is_on = !g.is_on }
+                let _ = ui.menu_item("Grid", is_on: .Some(false), shortcut: "Ctrl+'")
+                if ui.menu_item("Zen mode", is_on: .Some(false), shortcut: "Alt+Z") { g.log.push("zen") }
+            }
+            let _ = ui.menu_item("GitHub", icon: .Some(Icon.Github), is_selected: true)
+        }
+        ui.row(style: .Some(Style { base: Look { fill: ui.theme.surface_low, ring: ui.theme.surface_lowest, ring_width: 1.0 }, radii: raster.Radii.all(8.0) })) { ui =>
+            if ui.button("Undo", skin: .Plain, icon: .Some(Icon.Undo), radii: .Some(raster.Radii { tl: 8.0, bl: 8.0 })) { g.log.push("undo") }
+            if ui.button("Redo", skin: .Plain, icon: .Some(Icon.Redo), radii: .Some(raster.Radii { tr: 8.0, br: 8.0 }), disabled: true) { g.log.push("redo") }
+        }
+        if ui.button("Zoom", skin: .Corner, label: "100%") { g.is_dialog_open = true }
+    }
+    let spot = g.context
+    let stays = ui.context_menu(spot, "Canvas menu") { ui =>
+        if ui.menu_item("Cut", icon: .Some(Icon.Cut), shortcut: "Ctrl+X") { g.log.push("cut") }
+        let _ = ui.menu_item("Copy", icon: .Some(Icon.Copy), shortcut: "Ctrl+C")
+        ui.menu_separator()
+        let _ = ui.menu_item("Lock", icon: .Some(Icon.Locked), is_on: .Some(true))
+        let _ = ui.menu_item("Delete", icon: .Some(Icon.Trash), shortcut: "Delete", is_danger: true)
+    }
+    if !stays { g.context = .None }
+}
+
+fn gallery(mut g: Gallery, mut ui: Ui) {
+    let page = ui.screen()
+    ui.column(w: .Px(page.w), h: .Px(page.h), pad: Pad.all(16.0), gap: 16.0) { ui =>
+        ui.row(w: .Fill, gap: 16.0, align: .Start) { ui =>
+            menus(mut g, mut ui)
+            toolbar(mut g, mut ui)
+        }
+        ui.row(gap: 24.0, align: .Start) { ui =>
+            properties(mut g, mut ui)
+            ui.column(gap: 16.0) { ui =>
+                numbers(mut ui)
+                buttons(mut ui)
+            }
+            choosing(mut g, mut ui)
+            writing(mut g, mut ui)
+        }
+    }
+    aside(mut g, mut ui)
+    g.is_dialog_open = ui.dialog(g.is_dialog_open, "Clear canvas", size: .Small) { ui =>
+        ui.text("This will clear the whole canvas. Are you sure?", size: 16.0)
+        ui.block(h: .Px(16.0))
+        ui.dialog_buttons() { ui =>
+            if ui.button("Cancel", skin: .Action(.None)) { ui.close_dialog() }
+            if ui.button("Confirm", skin: .Action(.Some(.Danger))) {
+                g.log.push("cleared")
+                ui.close_dialog()
+            }
+        }
+    }
+}
+
+/// Paints the whole interface, or the parts of it that `areas` touches, over `pixels`.
+fn shoot(mut ui: Ui, mut fonts: typeface.Fonts, mut pixels: raster.Pixels, areas: [geo.Bounds]) needs { std.tasks.Tasks } {
+    let s = ui.screen().scale
+    let rects: Vec<raster.IntRect> = []
+    let lists = raster.ListStore.new()
+    let list = raster.List.new()
+    let whole = geo.Bounds { x1: 1e9, y1: 1e9, x2: -1e9, y2: -1e9 }
+    for a in areas {
+        let x = (a.x1 * s).floor()
+        let y = (a.y1 * s).floor()
+        rects.push(raster.IntRect { x: x.to_i32(), y: y.to_i32(), w: ((a.x2 * s).ceil() - x).to_i32(), h: ((a.y2 * s).ceil() - y).to_i32() })
+        whole = geo.Bounds { x1: std.num.min(whole.x1, a.x1), y1: std.num.min(whole.y1, a.y1), x2: std.num.max(whole.x2, a.x2), y2: std.num.max(whole.y2, a.y2) }
+    }
+    ui.paint(mut list, whole, lists)
+    let images = raster.ImageStore.new()
+    let renderer = raster.Renderer.new()
+    renderer.render(list, geo.Affine { a: s, b: 0.0, c: 0.0, d: s, e: 0.0, f: 0.0 }, mut pixels, rects, .Some(if ui.theme.is_dark { hex(0x121212) } else { hex(0xffffff) }), images, lists, Outlines { fonts })
+}
+
+struct Outlines { fonts: view typeface.Fonts }
+
+impl raster.GlyphSource for Outlines {
+    fn outline(source: Outlines, font: u32, glyph: u32) -> geo.Path { raster.GlyphSource.outline(source.fonts, font, glyph) }
+    fn units_per_em(source: Outlines, font: u32) -> f64 { raster.GlyphSource.units_per_em(source.fonts, font) }
+}
+
+fn everything(ui: Ui) -> [geo.Bounds; 1] { [geo.Bounds { x1: 0.0, y1: 0.0, x2: ui.screen().w, y2: ui.screen().h }] }
+
+priv const PAGE: Screen = Screen { w: 1520.0, h: 900.0 }
+
+priv fn page(scale: f64, is_dark: bool, state: str, path: str) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let fonts = typeface.Fonts.open("assets/fonts/bundled.ttc")?
+    defer fonts.close()
+    let ui = Ui.new()
+    ui.theme = Theme.of(is_dark)
+    let g = Gallery {}
+    let screen = Screen { scale, ..PAGE }
+    ui.frame(screen, 0.0, mut fonts) { ui => gallery(mut g, mut ui) }
+    let press = if state == "menu" { "Main menu" } else if state == "dialog" { "Zoom" } else { "" }
+    if !press.is_empty() {
+        if ui.find(.Button, press) is .Some(a) {
+            let _ = ui.event(.Pointer(Pointer { phase: .Down, x: a.bounds.x1 + 5.0, y: a.bounds.y1 + 5.0 }), 1.0)
+            let _ = ui.event(.Pointer(Pointer { phase: .Up, x: a.bounds.x1 + 5.0, y: a.bounds.y1 + 5.0 }), 2.0)
+        }
+        if state == "menu" { g.context = .Some(geo.pt(600.0, 300.0)) }
+        ui.frame(screen, 3.0, mut fonts) { ui => gallery(mut g, mut ui) }
+    }
+    ui.frame(screen, 2000.0, mut fonts) { ui => gallery(mut g, mut ui) }
+    let w = (screen.w * scale).to_u32()
+    let h = (screen.h * scale).to_u32()
+    let pixels = raster.Pixels.new(w, h)
+    shoot(mut ui, mut fonts, mut pixels, everything(ui))
+    let file = std.bytes.Bytes.new()
+    file.push_str("P7\nWIDTH ${w}\nHEIGHT ${h}\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n")
+    file.push_bytes(pixels.data)
+    std.sys.Fs.write(path, file.into_vec())?
+}
+
+test "gallery pictures" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    let folder = std.os.env("WIDGET_GALLERY") ?? { return }
+    for (scale, label) in [(1.0f64, "1"), (1.5, "1.5"), (2.0, "2")] {
+        for is_dark in [false, true] {
+            for state in ["plain", "menu", "dialog"] {
+                if scale != 1.0 && state != "plain" { continue }
+                page(scale, is_dark, state, "${folder}/${if is_dark { "dark" } else { "light" }}-${label}-${state}.pam")?
+            }
+        }
+    }
+} }

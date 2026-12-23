@@ -6,6 +6,7 @@ namespace widget
 pub enum Side { Below, Above, Right, Left }
 
 /// How a floating box behaves.
+@derive(Copy)
 pub struct Float {
     /// The control it hangs on. With 0 it is at `x, y`.
     pub anchor: u64 = 0
@@ -36,22 +37,21 @@ pub struct Float {
     pub modal: bool = false
 }
 
-/// Opens a floating box around `body` while `open`, and sets `open` to false when the person closes it.
-pub fn Ui.float(mut ui: Ui, mut open: bool, f: Float, b: Box, body: (mut Ui) -> ()) {
-    if !open { return }
-    if !ui.begin_float(mut open, f, b) { return }
+/// Puts a floating box around `body` while `open`. Returns whether it is still open: false once the person closes it.
+pub fn Ui.float(mut ui: Ui, open: bool, f: Float, b: Box, body: (mut Ui) -> ()) -> bool {
+    if !open || !ui.begin_float(f, b) { return false }
     body(mut ui)
     ui.finish()
+    true
 }
 
 /// Returns false, and describes nothing, when it was just dismissed. Otherwise `finish` ends it.
-fn Ui.begin_float(mut ui: Ui, mut open: bool, f: Float, b: Box) -> bool {
+fn Ui.begin_float(mut ui: Ui, f: Float, b: Box) -> bool {
     let at = ui.begin(b, .Column, SOLID).to_u64()
     let id = ui.nodes[at].id
     if ui.hear(id, { a => a is .Dismiss }) is .Some(_) {
         ui.finish()
         ui.nodes.truncate(at)
-        open = false
         return false
     }
     let order = ui.floats.len().to_u32()
@@ -330,6 +330,7 @@ fn Ui.dismiss_top(mut ui: Ui) -> bool {
 /// For this long after a tooltip was up, the next one shows without waiting.
 priv const TIP_WARMTH: f64 = 300.0
 
+@derive(Copy)
 pub struct TipStyle {
     /// Milliseconds before it shows.
     pub delay: f64 = 0.0
@@ -356,9 +357,8 @@ pub fn Ui.tooltip(mut ui: Ui, words: str, t: TipStyle = TipStyle {}) {
         role: .Tooltip
         name: words.clone()
     }
-    let open = true
     let f = Float { anchor: id, side: t.side, align: t.align, gap: 5.0, margin: 5.0, z: 9, dismiss: false, focus: false }
-    ui.float(mut open, f, b) { ui => ui.text(words, size: 13.0, weight: .Medium, line: 19.5, wrap: true, align: .Center, is_hidden: true) }
+    let _ = ui.float(true, f, b) { ui => ui.text(words, size: 13.0, weight: .Medium, line: 19.5, wrap: true, align: .Center, is_hidden: true) }
     ui.last = id
 }
 
