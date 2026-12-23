@@ -39,7 +39,11 @@ priv fn cross_corners(corners: [geo.Curve], s: geo.LineSegment, gap: f64, spin: 
         let side = geo.line_segment(offset_point(corners[k], 1.0, gap), offset_point(corners[(k + 1) % n], 0.0, gap))
         if geo.line_segment_intersection_points(side, s) is .Some(hit) { take_nearer(mut near, spin.apply(hit)) }
     }
-    for c in corners { if passes_corner(c, s, gap) { cross_corner(c, s, gap, spin, mut near) } }
+    for c in corners {
+        // The curve through the corner's samples can bulge past them, by less than this.
+        let room = 1.0 + gap * 1.25 + (geo.point_distance(c.a, c.b) + geo.point_distance(c.c, c.d)) * 0.1
+        if passes_corner(c, s, room) { cross_corner(c, s, gap, spin, mut near) }
+    }
 }
 
 /// `curveOffsetPoints` at one parameter.
@@ -49,14 +53,12 @@ priv fn offset_point(c: geo.Curve, t: f64, offset: f64) -> geo.Point {
     geo.point_from_vector(geo.vector_scale(normal, offset), geo.bezier_equation(c, t))
 }
 
-/// Whether the segment comes near the box of the corner moved out by `gap`. The box has room to spare, as the curve
-/// through the corner's samples can bulge past them.
-priv fn passes_corner(c: geo.Curve, s: geo.LineSegment, gap: f64) -> bool {
+/// Whether the segment comes within `pad` of the box around the corner's control points.
+priv fn passes_corner(c: geo.Curve, s: geo.LineSegment, pad: f64) -> bool {
     let x1 = geo.js.min(geo.js.min(c.a.x, c.b.x), geo.js.min(c.c.x, c.d.x))
     let y1 = geo.js.min(geo.js.min(c.a.y, c.b.y), geo.js.min(c.c.y, c.d.y))
     let x2 = geo.js.max(geo.js.max(c.a.x, c.b.x), geo.js.max(c.c.x, c.d.x))
     let y2 = geo.js.max(geo.js.max(c.a.y, c.b.y), geo.js.max(c.c.y, c.d.y))
-    let pad = 1.0 + gap * 1.25 + (x2 - x1 + y2 - y1) * 0.1
     let half_width = (x2 - x1) / 2.0 + pad
     let half_height = (y2 - y1) / 2.0 + pad
     let from = geo.pt(s.a.x - (x1 + x2) / 2.0, s.a.y - (y1 + y2) / 2.0)
@@ -72,19 +74,34 @@ priv fn cross_corner(c: geo.Curve, s: geo.LineSegment, gap: f64, spin: Rotation,
     let steps: u64 = 50
     let tension: f64 = 0.5
     let box = segment_bounds(s, 1e-6)
+    let along = s.b.sub(s.a)
+    let length = along.x.abs() + along.y.abs()
     let p1 = offset_point(c, 0.0, gap)
     let p0 = p1
     let p2 = offset_point(c, 1.0 / steps.to_f64(), gap)
+    let off1 = distance_across(p1, s, along)
     for i in 0..steps {
         let p3 = if i + 2 > steps { p2 } else { offset_point(c, (i + 2).to_f64() / steps.to_f64(), gap) }
-        let c1 = geo.pt(p1.x + (p2.x - p0.x) * tension / 3.0, p1.y + (p2.y - p0.y) * tension / 3.0)
-        let c2 = geo.pt(p2.x - (p3.x - p1.x) * tension / 3.0, p2.y - (p3.y - p1.y) * tension / 3.0)
-        let piece = geo.curve(p1, c1, c2, p2)
-        if do_bounds_intersect(get_cubic_bezier_curve_bound(piece), box) {
-            if geo.curve_intersect_line_segment(piece, s) is .Some(hit) { take_nearer(mut near, spin.apply(hit)) }
+        let off2 = distance_across(p2, s, along)
+        // A curve strays from between its ends by no more than its handles are long, a sixth of what they are taken
+        // from, and is crossed to within 1e-2.
+        let stray = ((p2.x - p0.x).abs() + (p2.y - p0.y).abs() + (p3.x - p1.x).abs() + (p3.y - p1.y).abs()) / 6.0 + 0.02
+        let reach = stray * length
+        if !(off1 > reach && off2 > reach || off1 < -reach && off2 < -reach) {
+            let c1 = geo.pt(p1.x + (p2.x - p0.x) * tension / 3.0, p1.y + (p2.y - p0.y) * tension / 3.0)
+            let c2 = geo.pt(p2.x - (p3.x - p1.x) * tension / 3.0, p2.y - (p3.y - p1.y) * tension / 3.0)
+            let piece = geo.curve(p1, c1, c2, p2)
+            if do_bounds_intersect(get_cubic_bezier_curve_bound(piece), box) {
+                if geo.curve_intersect_line_segment(piece, s) is .Some(hit) { take_nearer(mut near, spin.apply(hit)) }
+            }
         }
         p0 = p1
         p1 = p2
         p2 = p3
+        off1 = off2
     }
 }
+
+/// How far the point is from the segment's line, to one side of it, times the segment's length.
+@inline
+priv fn distance_across(p: geo.Point, s: geo.LineSegment, along: geo.Point) -> f64 { along.x * (p.y - s.a.y) - along.y * (p.x - s.a.x) }
