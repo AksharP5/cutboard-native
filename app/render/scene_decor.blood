@@ -1,0 +1,173 @@
+/// What the static scene shows besides the elements themselves: link icons, the labels of embeds that aren't shown,
+/// and frame names.
+namespace render
+
+/// `DEFAULT_LINK_SIZE` of `components/hyperlink/helpers.ts`.
+pub const DEFAULT_LINK_SIZE: f64 = 12.0
+
+/// `getLinkHandleFromCoords`: the box of the link icon beside an element with these bounds, before turning it.
+pub fn get_link_handle_from_coords(b: geo.Bounds, angle: f64, zoom: f64) -> geo.Bounds {
+    let scale = if zoom > 1.0 { zoom } else { 1.0 }
+    let size = DEFAULT_LINK_SIZE / scale
+    let centering = (DEFAULT_LINK_SIZE - 8.0) / (2.0 * scale)
+    let margin = 4.0 / scale
+    let x = b.x2 + margin - centering
+    let y = b.y1 - margin - size + centering
+    let p = geo.point_rotate_rads(geo.pt(x + size / 2.0, y + size / 2.0), geo.pt((b.x1 + b.x2) / 2.0, (b.y1 + b.y2) / 2.0), angle)
+    geo.Bounds { x1: p.x - size / 2.0, y1: p.y - size / 2.0, x2: p.x + size / 2.0, y2: p.y + size / 2.0 }
+}
+
+priv const EXTERNAL_LINK_ICON: str = "M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6M15 3L21 3L21 9M10 14L21 3"
+priv const ELEMENT_LINK_ICON: str = "M12 9v-3.586a1 1 0 0 1 1.707 -.707l6.586 6.586a1 1 0 0 1 0 1.414l-6.586 6.586a1 1 0 0 1 -1.707 -.707v-3.586h-6v-6h6zM3 9v6"
+
+/// `renderLinkIcon`.
+fn StaticScene.push_link(
+    mut s: StaticScene, e: model.Element, scene: model.Scene, state: model.AppState, input: SceneInput, clip: Option<geo.Bounds>
+) {
+    let link = e.link ?? return ()
+    if link.is_empty() || state.selected_element_ids.contains(e.id) { return }
+    let opacity = resolve_opacity(e, scene, input)
+    if !(opacity > 0.0) { return }
+    let slot = s.drawings.find(e.id, .Link)
+    let k = s.grid.k()
+    let box = get_link_handle_from_coords(shape.get_element_absolute_coords(e, scene).bounds(), e.angle, s.grid.zoom)
+    let is_element = shape.is_element_link(link, input.location)
+    let size = box.width() * k
+    let h = shape.KeyHash {}
+    h.flag(is_element)
+    h.num(size)
+    h.text(state.view_background_color)
+    if s.drawings.renew(slot, h.state) {
+        // Upstream doesn't darken what is behind the icon in dark mode.
+        let paper = if state.view_background_color.is_empty() { "#ffffff" } else { state.view_background_color.clone() }
+        let color = if model.parse_color(paper).is_valid() { css_color(paper) } else { raster.Color.WHITE }
+        let half = size / 2.0
+        let path = icon_path(if is_element { ELEMENT_LINK_ICON } else { EXTERNAL_LINK_ICON })
+        s.drawings.lists.rebuild(s.drawings.slots[slot].list, { mut out =>
+            out.fill_rect(geo.Bounds { x1: -half, y1: -half, x2: half, y2: half }, color)
+            out.push_transform(geo.Affine { a: size / 24.0, d: size / 24.0, e: -half, f: -half })
+            out.stroke(path, raster.StrokeStyle.round(if is_element { 2.0 } else { 1.75 }), raster.Color.hex(0x1971c2))
+            out.pop()
+        })
+    }
+    let center = box.center()
+    let turn = if e.angle == 0.0 { geo.Affine.IDENTITY } else { geo.Affine.rotation(e.angle) }
+    s.drawings.put(slot, geo.Affine { e: center.x * k, f: center.y * k, ..turn })
+    s.push_item(slot, opacity, clip)
+}
+
+/// `createPlaceholderEmbeddableLabel`: the text shown in place of an embed that isn't loaded.
+pub fn create_placeholder_embeddable_label(e: model.Element, mut fonts: typeface.Fonts) -> model.Element {
+    let link = e.link ?? ""
+    let text: str = if e.ty is .Iframe { "IFrame element" } else if link.is_empty() { "Empty Web-Embed" } else { link }
+    let length = model.utf16_units(text).len().to_f64()
+    let font_size = geo.js.max(geo.js.min(e.width / 2.0, e.width / length), e.width / 30.0)
+    let font = typeface.Font { family: HELVETICA, size: font_size }
+    let line_height = typeface.get_line_height(HELVETICA)
+    let wrapped = typeface.normalize_text(typeface.wrap_text(mut fonts, text, font, e.width - 20.0))
+    let size = typeface.measure_text(mut fonts, wrapped, font, line_height)
+    model.Element {
+        id: e.id.clone()
+        ty: .Text
+        x: e.x + e.width / 2.0 - size.width / 2.0
+        y: e.y + e.height / 2.0 - size.height / 2.0
+        width: size.width
+        height: size.height
+        angle: e.angle
+        stroke_color: if e.stroke_color == "transparent" { "black" } else { e.stroke_color.clone() }
+        frame_id: e.frame_id.clone()
+        original_text: wrapped.clone()
+        text: move wrapped
+        font_size
+        font_family: .BuiltIn(HELVETICA)
+        text_align: .Center
+        vertical_align: .Middle
+        line_height
+    }
+}
+
+priv const HELVETICA: u32 = 2
+
+fn StaticScene.push_embed_label(
+    mut s: StaticScene, e: model.Element, scene: model.Scene, state: model.AppState, input: SceneInput, mut fonts: typeface.Fonts,
+    images: ImageCache, clip: Option<geo.Bounds>
+) {
+    let opacity = opacity_within(e, 100.0, scene, input) * selection_dimming(e, state)
+    if !(opacity > 0.0) { return }
+    let slot = s.drawings.find(e.id, .Label)
+    let h = shape.KeyHash {}
+    h.num(s.grid.zoom)
+    h.num(s.grid.dpr)
+    h.flag(s.grid.is_loose)
+    h.word(e.version)
+    h.word(e.version_nonce.to_u64())
+    if s.drawings.slots[slot].place_key != h.state || s.drawings.slots[slot].look_epoch != s.look_epoch {
+        let label = create_placeholder_embeddable_label(e, mut fonts)
+        s.redraw(slot, e, label, input, mut fonts, images)
+        s.drawings.slots[slot].place_key = h.state
+        s.drawings.put(slot, place_element(label, scene, s.grid, false))
+    }
+    s.push_item(slot, opacity, clip)
+}
+
+priv const ASSISTANT: u32 = 10
+
+/// `renderFrameNames` of `components/App.tsx`: the names above the frames on screen, but for the one being edited.
+fn StaticScene.push_titles(mut s: StaticScene, scene: model.Scene, state: model.AppState, input: SceneInput, mut fonts: typeface.Fonts) {
+    if !state.frame_rendering.enabled || !state.frame_rendering.name { return }
+    let viewport = shape.Viewport.of(state)
+    for i in scene.frames() {
+        let e = scene.elements[i]
+        if e.is_deleted || is_element(state.editing_frame, e) || !shape.is_element_in_viewport(e, scene, viewport) { continue }
+        let opacity = resolve_opacity(e, scene, input)
+        if !(opacity > 0.0) { continue }
+        let slot = s.drawings.find(e.id, .Title)
+        let k = s.grid.k()
+        // A focused search result is shown in full.
+        let most = if is_focused_match(state, e.id) { std.f64.INFINITY } else { e.width * s.grid.zoom }
+        let title = shape.get_frame_like_title(e)
+        let color = css_color(if s.look.style.is_dark { model.FRAME_NAME_COLOR_DARK_THEME } else { model.FRAME_NAME_COLOR_LIGHT_THEME })
+        let h = shape.KeyHash {}
+        h.text(title)
+        h.num(most)
+        h.num(s.grid.dpr)
+        h.flag(s.look.style.is_dark)
+        if s.drawings.renew(slot, h.state) {
+            let font = typeface.Font { family: ASSISTANT, size: model.FRAME_NAME_FONT_SIZE }
+            let shown = fit_title(mut fonts, title, font, most)
+            let list = raster.List.new()
+            list.push_transform(geo.Affine.scaling(s.grid.dpr, s.grid.dpr))
+            push_line(mut list, mut fonts, shown, font, geo.Point.ZERO, .Left, typeface.is_rtl(shown), color)
+            list.pop()
+            s.drawings.lists.rebuild(s.drawings.slots[slot].list, { mut out => out.append(list, geo.Affine.IDENTITY) })
+        }
+        s.drawings.put(slot, geo.Affine.translation(geo.js.round(e.x * k), geo.js.round(e.y * k - frame_title_rise() * s.grid.dpr)))
+        s.push_item(slot, opacity, .None)
+    }
+}
+
+/// How far above its frame the baseline of a frame's name is, in CSS pixels.
+pub fn frame_title_rise() -> f64 {
+    let line = model.FRAME_NAME_FONT_SIZE * model.FRAME_NAME_LINE_HEIGHT
+    model.FRAME_NAME_OFFSET_Y + line - typeface.get_vertical_offset(ASSISTANT, model.FRAME_NAME_FONT_SIZE, line)
+}
+
+priv fn is_focused_match(state: model.AppState, id: str) -> bool {
+    let .Some(found) = state.search_matches else { return false }
+    found.matches.any({ m => m.focus && m.id == id }) && found.focused_id == .Some(id.clone())
+}
+
+/// `text-overflow: ellipsis`.
+priv fn fit_title(mut fonts: typeface.Fonts, title: str, font: typeface.Font, most: f64) -> str {
+    if typeface.get_line_width(mut fonts, title, font) <= most { return title.clone() }
+    let room = most - typeface.get_line_width(mut fonts, "\u{2026}", font)
+    let end: u64 = 0
+    let next = std.text.next_grapheme(title, 0)
+    while next <= title.len() && next > end {
+        if typeface.get_line_width(mut fonts, title[0..next], font) > room { break }
+        end = next
+        if end == title.len() { break }
+        next = std.text.next_grapheme(title, end)
+    }
+    "${title[0..end]}\u{2026}"
+}

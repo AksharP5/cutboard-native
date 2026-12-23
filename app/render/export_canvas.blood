@@ -1,0 +1,221 @@
+/// Port of the picture half of `excalidraw/scene/export.ts` and of `scene/tiledPng.ts`: PNG and JPEG files of a drawing.
+/// Large ones are drawn and compressed band by band, so a picture takes little more memory than its file.
+namespace render
+
+/// The size limits of `tiledPng.ts`.
+pub const LARGE_PNG_PIXELS: f64 = 1_000_000_000.0
+priv const MAX_PNG_PIXELS: f64 = 2_147_483_648.0
+priv const MAX_PNG_EDGE: f64 = 1_048_576.0
+
+/// `isPngSizeSupported`. `allows_large` is for a drawing with things far apart that the user wants anyway.
+pub fn is_png_size_supported(width: f64, height: f64, scale: f64, allows_large: bool = false) -> bool {
+    let upscale = geo.js.max(1.0, scale)
+    let scene_pixels = geo.js.round(width / upscale) * geo.js.round(height / upscale)
+    geo.js.max(width, height) <= MAX_PNG_EDGE && (allows_large || scene_pixels <= LARGE_PNG_PIXELS) && width * height <= MAX_PNG_PIXELS
+}
+
+@derive(Copy, Eq, Show)
+pub enum BadExport { TooBig, Unencodable }
+
+@derive(Copy)
+priv struct ExportItem { list: u32, world: geo.Affine, clip: Option<geo.Bounds>, gap: Option<geo.Bounds>, bounds: geo.Bounds }
+
+/// A drawing ready to be painted, in the pixels of the export.
+pub struct ExportPicture {
+    pub width: u32
+    pub height: u32
+    pub background: Option<raster.Color>
+    priv scale: f64
+    priv lists: raster.ListStore = raster.ListStore.new()
+    priv items: Vec<ExportItem> = []
+    /// The exported frame, which nothing gets out of.
+    priv edge: Option<geo.Bounds> = .None
+    priv band: raster.List = raster.List.new()
+    priv renderer: raster.Renderer = raster.Renderer.new()
+}
+
+/// `prepareCanvasExport`
+pub fn ExportPicture.new(plan: ExportPlan, options: ExportOptions, mut fonts: typeface.Fonts, images: ImageCache) -> ExportPicture {
+    let (width, height) = plan.pixels()
+    let k = plan.scale
+    let to_pixels = geo.Affine { a: k, d: k, e: (plan.padding - plan.x) * k, f: (plan.padding - plan.y) * k }
+    let p = ExportPicture {
+        width: width.to_u32()
+        height: height.to_u32()
+        scale: k
+        background: canvas_background(plan.painted, plan.is_dark)
+        edge: if options.frame is .Some(frame) { .Some(map_bounds(to_pixels, frame.bounds_unrotated())) } else { .None }
+    }
+    let look = Look {
+        style: shape.ShapeStyle { is_exporting: true, is_dark: plan.is_dark, background: plan.background.clone() }
+        clock: shape.LocalTime { now: options.clock.now, offsets: options.clock.offsets.clone() }
+    }
+    let state = model.AppState {}
+    state.frame_rendering.clip = plan.frames.clip
+    let checked = shape.CheckedGroups.new()
+    let scene = plan.scene
+    for is_embed in [false, true] {
+        for e in scene.elements {
+            if e.is_iframe_like() != is_embed || e.ty is .Text && has_container(e, scene) { continue }
+            let clip: Option<geo.Bounds> = .None
+            if plan.frames.clip && (e.frame_id ?? "") != "" && shape.is_frame_clippable(e, scene) {
+                if shape.get_target_frame(e, scene, state) is .Some(frame) {
+                    if shape.should_apply_frame_clip(e, frame, scene, state, mut checked) { clip = .Some(map_bounds(to_pixels, frame.bounds_unrotated())) }
+                }
+            }
+            if e.is_frame_like() {
+                if plan.frames.outline { p.add_outline(e, scene, to_pixels, plan.is_dark) }
+                continue
+            }
+            p.add(e, resolve_opacity(e, scene, SceneInput {}), scene, to_pixels, clip, look, mut fonts, images)
+            if is_embed && e.width != 0.0 && e.height != 0.0 {
+                let label = create_placeholder_embeddable_label(e, mut fonts)
+                p.add(label, opacity_within(e, 100.0, scene, SceneInput {}), scene, to_pixels, clip, look, mut fonts, images)
+            }
+            if shape.get_bound_text_element(e, scene) is .Some(label) {
+                p.add(label, resolve_opacity(label, scene, SceneInput {}), scene, to_pixels, clip, look, mut fonts, images)
+            }
+        }
+    }
+    p
+}
+
+priv fn ExportPicture.add(
+    mut p: ExportPicture, e: model.Element, opacity: f64, scene: model.Scene, to_pixels: geo.Affine, clip: Option<geo.Bounds>, look: Look,
+    mut fonts: typeface.Fonts, images: ImageCache
+) {
+    if !(opacity > 0.0) { return }
+    let list = raster.List.new()
+    push_element(mut list, mut fonts, images, e, look, opacity)
+    let gap: Option<geo.Bounds> = if label_gap(e, scene) is .Some(gap) { .Some(map_bounds(to_pixels, gap)) } else { .None }
+    p.add_list(move list, to_pixels.then_inner(place_element_exactly(e, scene)), clip, gap)
+}
+
+priv fn ExportPicture.add_outline(mut p: ExportPicture, e: model.Element, scene: model.Scene, to_pixels: geo.Affine, is_dark: bool) {
+    let list = raster.List.new()
+    let color = frame_color(e, is_dark).fade(resolve_opacity(e, scene, SceneInput {}))
+    let style = raster.StrokeStyle { width: model.FRAME_STROKE_WIDTH }
+    list.stroke_rrect(geo.Bounds { x2: e.width, y2: e.height }, raster.Radii.all(model.FRAME_RADIUS), style, color)
+    p.add_list(move list, to_pixels.then_inner(geo.Affine.translation(e.x, e.y)), .None, .None)
+}
+
+priv fn ExportPicture.add_list(mut p: ExportPicture, move list: raster.List, world: geo.Affine, clip: Option<geo.Bounds>, gap: Option<geo.Bounds>) {
+    let extent = list.bounds() ?? return ()
+    p.items.push(ExportItem { list: p.lists.insert(move list), world, clip, gap, bounds: map_bounds(world, extent) })
+}
+
+/// Paints the rows from `top` on into `target`, which is as wide as the export.
+pub fn ExportPicture.paint(mut p: ExportPicture, mut target: raster.Pixels, top: u32, fonts: typeface.Fonts, images: ImageCache) needs { std.tasks.Tasks } {
+    let y1 = top.to_f64()
+    let y2 = y1 + target.height.to_f64()
+    let radii = raster.Radii.all(model.FRAME_RADIUS * p.scale)
+    p.band.clear()
+    if p.edge is .Some(edge) { p.band.push_clip_rect(edge) }
+    let clip: Option<geo.Bounds> = .None
+    for item in p.items {
+        if item.bounds.y2 < y1 - 1.0 || item.bounds.y1 > y2 + 1.0 { continue }
+        if item.clip != clip {
+            if clip.is_some() { p.band.pop() }
+            clip = item.clip
+            if clip is .Some(c) { p.band.push_clip_rrect(c, radii, true) }
+        }
+        if item.gap is .Some(gap) { push_gap_clip(mut p.band, item.bounds, gap) }
+        p.band.append_ref(p.lists, item.list, item.world)
+        if item.gap.is_some() { p.band.pop() }
+    }
+    if clip.is_some() { p.band.pop() }
+    if p.edge.is_some() { p.band.pop() }
+    let glyphs = GlyphShapes { fonts }
+    let rect = target.rect()
+    p.renderer.render(p.band, geo.Affine.translation(0.0, -y1), mut target, [rect], .Some(p.background ?? raster.Color.TRANSPARENT), images.store, p.lists, glyphs)
+}
+
+/// `exportScene({ type: "canvas" })`: the whole picture at once.
+pub fn ExportPicture.pixels(mut p: ExportPicture, fonts: typeface.Fonts, images: ImageCache) -> raster.Pixels needs { std.tasks.Tasks } {
+    let all = raster.Pixels.new(p.width, p.height)
+    p.paint(mut all, 0, fonts, images)
+    all
+}
+
+/// Pixels drawn in one step of a `PngExport`.
+priv const STEP_PIXELS: u64 = 1 << 21
+
+/// A PNG in the making. Call `step` until it returns true, once per frame if the window should go on meanwhile.
+pub struct PngExport {
+    priv picture: ExportPicture
+    priv band: raster.Pixels
+    priv next_row: u32 = 0
+    priv packer: PngPacker
+}
+
+pub fn PngExport.new(
+    plan: ExportPlan, options: ExportOptions, mut fonts: typeface.Fonts, images: ImageCache, allows_large: bool = false
+) -> PngExport fails { BadExport } {
+    let (width, height) = plan.pixels()
+    if !is_png_size_supported(width, height, plan.scale, allows_large) { fail BadExport.TooBig }
+    let picture = ExportPicture.new(plan, options, mut fonts, images)
+    let rows = std.num.clamp(STEP_PIXELS / picture.width.to_u64(), 1, picture.height.to_u64()).to_u32()
+    let is_opaque = if picture.background is .Some(color) { color.a == 255 } else { false }
+    PngExport {
+        band: raster.Pixels.new(picture.width, rows)
+        packer: PngPacker.new(picture.width, picture.height, is_opaque)
+        picture: move picture
+    }
+}
+
+/// Draws and packs the next rows. True when that was all.
+pub fn PngExport.step(mut x: PngExport, fonts: typeface.Fonts, images: ImageCache) -> bool needs { std.tasks.Tasks } {
+    let left = x.picture.height - x.next_row
+    if left == 0 { return true }
+    if left < x.band.height { x.band.resize(x.picture.width, left) }
+    x.picture.paint(mut x.band, x.next_row, fonts, images)
+    x.next_row += x.band.height
+    x.packer.add_rows(x.band, x.next_row == x.picture.height)
+    x.next_row == x.picture.height
+}
+
+/// How much is done, from 0 to 1.
+pub fn PngExport.progress(x: PngExport) -> f64 { x.next_row.to_f64() / x.picture.height.to_f64() }
+
+/// The file, once `step` returned true.
+pub fn PngExport.finish(move x: PngExport) -> Vec<u8> {
+    let PngExport { packer, .. } = move x
+    packer.finish()
+}
+
+/// `exportScene({ type: "png" })`: the drawing as a PNG file, with the document in it if `options` asks for that.
+pub fn export_png(
+    elements: Vec<model.Element>, state: model.AppState, files: model.Files, options: ExportOptions, mut env: model.Env,
+    mut fonts: typeface.Fonts, images: ImageCache, allows_large: bool = false
+) -> Vec<u8> needs { std.tasks.Tasks } fails { BadExport } {
+    let plan = plan_export(elements, state, options, mut env, mut fonts)
+    let export = PngExport.new(plan, options, mut fonts, images, allows_large)?
+    while !export.step(fonts, images) {}
+    let png = export.finish()
+    if options.embeds_scene { add_png_scene(mut png, scene_document(elements, state, files, options, mut env, mut fonts)) }
+    png
+}
+
+/// The document `export_png` puts into the file: all elements given, deleted ones too.
+pub fn scene_document(
+    elements: Vec<model.Element>, state: model.AppState, files: model.Files, options: ExportOptions, mut env: model.Env, mut fonts: typeface.Fonts
+) -> str {
+    let restored = shape.restore_elements(elements.clone(), model.Scene.new([]), model.RestoreOptions {}, mut env, mut fonts)
+    model.serialize_as_json(restored, state.clean_for_export(), files, options.source)
+}
+
+/// `exportScene({ type: "jpeg" })`. Without transparency, a drawing without background gets the document's.
+pub fn export_jpeg(
+    elements: Vec<model.Element>, state: model.AppState, options: ExportOptions, mut env: model.Env, mut fonts: typeface.Fonts,
+    images: ImageCache, quality: f64 = 0.92
+) -> Vec<u8> needs { std.tasks.Tasks } fails { BadExport } {
+    let plan = plan_export(elements, state, options, mut env, mut fonts)
+    if options.background is .None { plan.painted = plan.background.clone() }
+    let (width, height) = plan.pixels()
+    if geo.js.max(width, height) > 65535.0 || width * height > MAX_PNG_PIXELS / 8.0 { fail BadExport.TooBig }
+    let picture = ExportPicture.new(plan, options, mut fonts, images)
+    if picture.background is .Some(color) { if color.a < 255 { picture.background = .Some(raster.Color.BLACK) } }
+    let all = picture.pixels(fonts, images)
+    let source = image.Image { w: all.width, h: all.height, pixels: all.to_straight() }
+    image.jpeg_encode(source, geo.js.round(quality * 100.0).to_u32()) catch { _ => fail BadExport.Unencodable }
+}
