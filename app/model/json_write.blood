@@ -1,0 +1,107 @@
+/// Saves documents and libraries. Port of `excalidraw/data/json.ts`: for the same scene the text is byte-identical
+/// to `serializeAsJSON(.., "local")` and `serializeLibraryAsJSON`.
+namespace model
+
+/// `getExportSource` outside a browser page.
+pub const EXPORT_SOURCE: str = "https://excalidraw.com"
+
+priv fn push_elements(mut w: ElementWriter, mut out: std.bytes.Bytes, elements: Vec<Element>, level: u64) {
+    if elements.is_empty() {
+        out.push_str("[]")
+        return
+    }
+    out.push_byte('[')
+    for i in 0..elements.len() {
+        if i > 0 { out.push_byte(',') }
+        push_newline(mut out, level + 1)
+        w.push(mut out, elements[i], level + 1)
+    }
+    push_newline(mut out, level)
+    out.push_byte(']')
+}
+
+/// The files that non-deleted elements use, in the order JavaScript lists them.
+priv fn exported_file_ids(elements: Vec<Element>, files: Files) -> Vec<str> {
+    let ids: Set<str> = Set.new()
+    if files.len() == 0 { return [] }
+    for i in 0..elements.len() {
+        if elements[i].is_deleted { continue }
+        if elements[i].file_id is .Some(id) {
+            if id != "" && files.has(id) { ids.insert(id.clone()) }
+        }
+    }
+    let names = ids.items()
+    [names[at].clone() for at in js_key_positions(names.view_of())]
+}
+
+/// The text of a `.excalidraw` file. `app_state` is the already filtered export state
+/// (`AppState.export_json`), `source` the program or site that writes the file.
+pub fn serialize_as_json(elements: Vec<Element>, app_state: std.json.Value, files: Files, source: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(256 + elements.len() * 1024)
+    let w = ElementWriter.new()
+    let first = true
+    out.push_byte('{')
+    push_key(mut out, mut first, "type", 1)
+    out.push_str("\"excalidraw\"")
+    push_key(mut out, mut first, "version", 1)
+    out.push_byte('2')
+    push_key(mut out, mut first, "source", 1)
+    std.json.push_str(mut out, source)
+    push_key(mut out, mut first, "elements", 1)
+    push_elements(mut w, mut out, elements, 1)
+    push_key(mut out, mut first, "appState", 1)
+    push_js_value(mut out, app_state, 1)
+    push_key(mut out, mut first, "files", 1)
+    let ids = exported_file_ids(elements, files)
+    out.push_byte('{')
+    let first_file = true
+    for id in ids {
+        if files.get(id) is .Some(file) {
+            if !first_file { out.push_byte(',') }
+            first_file = false
+            push_newline(mut out, 2)
+            std.json.push_str(mut out, id)
+            out.push_str(": ")
+            push_file(mut out, file, 2)
+        }
+    }
+    if !first_file { push_newline(mut out, 1) }
+    out.push_str("}\n}")
+    out.into_str() ?? ""
+}
+
+/// The text of a `.excalidrawlib` file.
+pub fn serialize_library_as_json(items: Vec<LibraryItem>, source: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let w = ElementWriter.new()
+    let first = true
+    out.push_byte('{')
+    push_key(mut out, mut first, "type", 1)
+    out.push_str("\"excalidrawlib\"")
+    push_key(mut out, mut first, "version", 1)
+    out.push_byte('2')
+    push_key(mut out, mut first, "source", 1)
+    std.json.push_str(mut out, source)
+    push_key(mut out, mut first, "libraryItems", 1)
+    if items.is_empty() {
+        out.push_str("[]")
+    } else {
+        out.push_byte('[')
+        for i in 0..items.len() {
+            if i > 0 { out.push_byte(',') }
+            push_newline(mut out, 2)
+            push_library_item(mut w, mut out, items[i], 2)
+        }
+        push_newline(mut out, 1)
+        out.push_byte(']')
+    }
+    out.push_str("\n}")
+    out.into_str() ?? ""
+}
+
+test "a document survives a round trip" {
+    let text = "{\n  \"type\": \"excalidraw\",\n  \"version\": 2,\n  \"source\": \"x\",\n  \"elements\": [\n    {\n      \"type\": \"rectangle\",\n      \"id\": \"a\"\n    }\n  ],\n  \"appState\": {\n    \"gridSize\": 20\n  },\n  \"files\": {}\n}"
+    let document = read_document(text)?
+    assert document.elements.len() == 1 && document.source == "x"
+    assert serialize_as_json(document.elements, document.app_state, document.files, "x") == text
+}
