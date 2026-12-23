@@ -350,7 +350,7 @@ const START = Date.UTC(2026, 0, 1);
 export async function record({ name, setup, watch, script }: Case) {
   localStorage.clear();
   reseed(7);
-  setDateTimeForTests("202601010000");
+  setDateTimeForTests("2026-01-01-0000");
   await render(<Excalidraw handleKeyboardGlobally />);
   const container = document.querySelector<HTMLElement>(".excalidraw-container") ?? document.querySelector<HTMLElement>(".excalidraw")!;
   container.getBoundingClientRect = () => ({ x: 0, y: 0, left: 0, top: 0, right: WIDTH, bottom: HEIGHT, width: WIDTH, height: HEIGHT, toJSON() {} }) as DOMRect;
