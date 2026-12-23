@@ -14,6 +14,8 @@ pub struct FileActions {
     priv jobs: Vec<FileJob> = []
     /// `sceneGeneration`: counts the documents that were opened.
     priv generation: u32 = 0
+    /// The scale a picture was last exported with, by its path, for saving it again.
+    priv scales: Map<str, f64> = Map.new()
     /// The question whether to replace the drawing is open, or the dialog after it.
     priv opening: Option<u32> = .None
 }
@@ -90,10 +92,10 @@ pub fn Editor.has_unsaved_changes(e: Editor) -> bool {
 
 /// The name of the file at the path.
 pub fn file_name(path: str) -> str {
-    let start = if path.rfind("/") is .Some(at) { at + 1 } else { 0 }
-    let name: view str = path[start..path.len()]
+    let start = if (try path.rfind("/")) is .Ok(at) { at + 1 } else { 0 }
     // Both slashes separate on Windows.
-    if std.os.target() is .Windows && name.rfind("\\") is .Some(at) { name[at + 1..name.len()].clone() } else { name.clone() }
+    if std.os.target() is .Windows && (try path.rfind("\\")) is .Ok(at) { start = std.num.max<u64>(start, at + 1) }
+    path[start..path.len()].clone()
 }
 
 /// The path with the extension, which a dialog of the system leaves out when the person does.
@@ -108,12 +110,17 @@ pub fn with_extension(path: str, extension: str) -> str {
     "$path.$extension"
 }
 
+priv fn bytes_of(text: str) -> Vec<u8> {
+    let bytes: [u8] = text
+    bytes.to_vec()
+}
+
 /// The document as it is written to a file: with the deleted elements, and the files that are not.
 pub fn Editor.serialize(e: Editor) -> str { model.serialize_as_json(e.scene.elements, e.state.clean_for_export(), e.files, model.EXPORT_SOURCE) }
 
-priv fn Editor.file_job(mut e: Editor, what: FileJobKind) -> FileJob {
+fn Editor.file_job(mut e: Editor, move what: FileJobKind) -> FileJob {
     FileJob {
-        id: e.next_id(), what
+        id: e.next_id(), what: move what
         active_file: e.file_actions.active_file.clone(), generation: e.file_actions.generation, version: scene_version(e)
     }
 }
@@ -162,7 +169,7 @@ priv fn save_to_active_file(mut e: Editor) -> ActionResult {
         .None
     }
     let .Some(kind) = picture else {
-        job.bytes = std.bytes.of_str(e.serialize()).to_vec()
+        job.bytes = bytes_of(e.serialize())
         job.extension = "excalidraw"
         if active is .Some(path) { write_job(mut e, move job, path, true) } else { ask_save_path(mut e, move job, "${e.name()}.excalidraw") }
         return .Done(.Never)
@@ -176,6 +183,7 @@ priv fn save_to_active_file(mut e: Editor) -> ActionResult {
     request.options.embeds_scene = true
     request.state.export_embed_scene = true
     request.allows_large = kind is .Png
+    if e.file_actions.scales.lookup(active ?? "") is .Some(scale) { request.options.scale = scale }
     job.export = .Some(move request)
     write_job(mut e, move job, active ?? "", true)
     .Done(.Never)
@@ -185,7 +193,7 @@ priv fn save_to_active_file(mut e: Editor) -> ActionResult {
 priv fn save_file_to_disk(mut e: Editor) -> ActionResult {
     if is_saving(e) { return .Nothing }
     let job = e.file_job(.SaveAs)
-    job.bytes = std.bytes.of_str(e.serialize()).to_vec()
+    job.bytes = bytes_of(e.serialize())
     job.extension = "excalidraw"
     let name = "${e.name()}.excalidraw"
     ask_save_path(mut e, move job, name)
@@ -328,7 +336,9 @@ priv fn finish_exported_image(mut e: Editor, move job: FileJob, outcome: FileOut
     match outcome {
         .Done => {
             let .Some(export) = job.export else { return }
-            if !export.options.embeds_scene || job.generation != e.file_actions.generation || job.active_file != e.file_actions.active_file { return }
+            if !export.options.embeds_scene { return }
+            e.file_actions.scales.insert(job.path.clone() ?? "", export.options.scale)
+            if job.generation != e.file_actions.generation || job.active_file != e.file_actions.active_file { return }
             if !job.elements.any({ id => e.find(.Some(id.clone())).is_some() }) { return }
             e.file_actions.active_file = job.path.clone()
         }

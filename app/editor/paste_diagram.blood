@@ -1,0 +1,53 @@
+/// Pasted Mermaid definitions. Port of the Mermaid part of `insertClipboardContent` in `components/App.clipboard.ts`.
+namespace editor
+
+/// How much smaller text above or below the line is.
+priv const SMALLER: f64 = 1.2
+
+/// The widths of text in the fonts that the elements will have.
+priv layer DiagramWidths(fonts: view std.sync.Mutex<typeface.Fonts>): mermaid.Widths {
+    fn width(text: str, size: f64, style: u8, face: mermaid.Face) -> f64 {
+        let family = if style & mermaid.STYLE_MONO != 0 {
+            model.FONT_CASCADIA
+        } else if face is .Excalifont {
+            model.FONT_EXCALIFONT
+        } else {
+            model.FONT_HELVETICA
+        }
+        let actual = if style & (mermaid.STYLE_SUB | mermaid.STYLE_SUP) != 0 { size / SMALLER } else { size }
+        fonts.with(|mut f: typeface.Fonts| -> f64 {
+            let font = f.font(.BuiltIn(family), actual)
+            typeface.get_line_width(mut f, text, font)
+        })
+    }
+}
+
+/// The elements of a Mermaid definition, and the picture that stands for a diagram of a kind that has none. `.None`
+/// when it is not one, or has a mistake.
+pub fn Editor.convert_mermaid(mut e: Editor, definition: str) -> Option<(Vec<model.Element>, model.Files)> {
+    let file_id = e.scene.env.random_id()
+    let .Some(diagram) = read_diagram(definition, file_id, e.now, mut e.fonts) else { return .None }
+    let files = model.Files.new()
+    if diagram.image is .Some(image) {
+        files.insert(model.BinaryFileData.new(move file_id, data.MIME_SVG.clone(), bytes_of(image.svg), e.now))
+    }
+    let made = try shape.convert_to_excalidraw_elements(diagram.elements, mut e.scene.env, mut e.fonts)
+    let .Ok(elements) = move made else { return .None }
+    .Some((move elements, move files))
+}
+
+priv fn read_diagram(definition: str, file_id: str, now: f64, mut fonts: typeface.Fonts) -> Option<mermaid.Converted> {
+    let shared = std.sync.Mutex.new(move fonts)
+    let converted: Option<mermaid.Converted> = .None
+    provide { DiagramWidths(shared) } { converted = (try mermaid.mermaid_to_excalidraw(definition, file_id, now)).ok() }
+    fonts = shared.into_inner()
+    converted
+}
+
+/// `false` when the text is no diagram, so that it is pasted as text.
+priv fn paste_mermaid(mut e: Editor, text: str) -> bool {
+    if !mermaid.is_maybe_mermaid_definition(text) { return false }
+    let .Some((elements, files)) = e.convert_mermaid(text) else { return false }
+    e.insert_elements(move elements, move files, InsertOptions { at: if e.ui.form_factor is .Desktop { .Cursor } else { .Center } })
+    true
+}
