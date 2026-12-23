@@ -1,0 +1,125 @@
+/// Port of `getArrowheadShapes` in `element/src/shape.ts`.
+namespace shape
+
+/// One arrowhead being drawn: the arrow, its line as drawn, and which end.
+priv struct HeadSite { points_of_line: Vec<geo.Seg>, end: model.ArrowEnd }
+
+priv fn HeadSite.points(site: HeadSite, e: model.Element, head: model.Arrowhead, offset: f64) -> Option<ArrowheadPoints> {
+    get_arrowhead_points(e, site.points_of_line, site.end, head, offset)
+}
+
+/// Appends the shapes of one arrowhead. The arrow's line is the first of `out`.
+priv fn push_arrowhead_shapes(
+    e: model.Element,
+    end: model.ArrowEnd,
+    head: model.Arrowhead,
+    options: sketch.Options,
+    style: ShapeStyle,
+    mut out: Vec<sketch.Drawable>,
+) {
+    if out.len() == 0 || out[0].sets.len() == 0 { return }
+    let site = HeadSite { points_of_line: out[0].sets[0].path.segs.clone(), end }
+    let ink = themed_color(e.stroke_color, style.is_dark)
+    let paper = themed_color(style.background, style.is_dark)
+    match head {
+        .Circle => push_circle(options, ink, site.points(e, head, 0.0), ink, 1.0, mut out)
+        .CircleOutline => push_circle(options, ink, site.points(e, head, 0.0), paper, 1.0, mut out)
+        .Triangle | .TriangleOutline => {
+            let .Some(p) = site.points(e, head, 0.0) else { return }
+            push_polygon_head(options, [p.tip, p.left, p.right], if head is .Triangle { ink } else { paper }, mut out)
+        }
+        .Diamond | .DiamondOutline => {
+            let .Some(p) = site.points(e, head, 0.0) else { return }
+            push_polygon_head(options, [p.tip, p.left, p.opposite, p.right], if head is .Diamond { ink } else { paper }, mut out)
+        }
+        .CardinalityOne => push_bar(cap_options(e, options), site.points(e, head, 0.0), mut out)
+        .CardinalityMany | .Bar | .Arrow => push_lines_to_tip(cap_options(e, options), site.points(e, head, 0.0), mut out)
+        .CardinalityOneOrMany => {
+            let line = cap_options(e, options)
+            push_lines_to_tip(line, site.points(e, .CardinalityMany, 0.0), mut out)
+            push_bar(line, site.points(e, .CardinalityOne, CARDINALITY_ONE_OR_MANY_BAR_OFFSET), mut out)
+        }
+        .CardinalityExactlyOne => {
+            let line = cap_options(e, options)
+            push_bar(line, site.points(e, .CardinalityOne, CARDINALITY_INNER_BAR_OFFSET), mut out)
+            push_bar(line, site.points(e, .CardinalityOne, 0.0), mut out)
+        }
+        .CardinalityZeroOrOne => {
+            let circle = site.points(e, .CircleOutline, CARDINALITY_ZERO_CIRCLE_OFFSET)
+            push_circle(options, ink, circle, paper, CARDINALITY_ZERO_CIRCLE_SCALE, mut out)
+            push_bar(cap_options(e, options), site.points(e, .CardinalityOne, CARDINALITY_INNER_BAR_OFFSET), mut out)
+        }
+        .CardinalityZeroOrMany => {
+            push_lines_to_tip(cap_options(e, options), site.points(e, .CardinalityMany, 0.0), mut out)
+            let circle = site.points(e, .CircleOutline, CARDINALITY_ZERO_CIRCLE_OFFSET)
+            push_circle(options, ink, circle, paper, CARDINALITY_ZERO_CIRCLE_SCALE, mut out)
+        }
+    }
+}
+
+/// `getArrowheadLineOptions`: caps are solid but for dotted arrows, whose dots move closer.
+priv fn cap_options(e: model.Element, options: sketch.Options) -> sketch.Options {
+    let dash: Vec<f64> = []
+    if e.stroke_style is .Dotted {
+        dash = get_dash_array(.Dotted, e.stroke_width - 1.0)
+        dash[1] -= 1.0
+    }
+    sketch.Options { stroke_line_dash: move dash, roughness: geo.js.min(1.0, options.roughness), ..options.clone() }
+}
+
+/// `generateArrowheadCardinalityOne`.
+priv fn push_bar(options: sketch.Options, points: Option<ArrowheadPoints>, mut out: Vec<sketch.Drawable>) {
+    let .Some(p) = points else { return }
+    out.push(sketch.line(p.left.x, p.left.y, p.right.x, p.right.y, options.clone()))
+}
+
+/// `generateArrowheadLinesToTip`.
+priv fn push_lines_to_tip(options: sketch.Options, points: Option<ArrowheadPoints>, mut out: Vec<sketch.Drawable>) {
+    let .Some(p) = points else { return }
+    out.push(sketch.line(p.left.x, p.left.y, p.tip.x, p.tip.y, options.clone()))
+    out.push(sketch.line(p.right.x, p.right.y, p.tip.x, p.tip.y, options.clone()))
+}
+
+/// `generateArrowheadOutlineCircle`.
+priv fn push_circle(
+    options: sketch.Options,
+    ink: str,
+    points: Option<ArrowheadPoints>,
+    fill: str,
+    diameter_scale: f64,
+    mut out: Vec<sketch.Drawable>,
+) {
+    let .Some(p) = points else { return }
+    let own = sketch.Options {
+        stroke: ink.clone()
+        roughness: geo.js.min(0.5, options.roughness)
+        disable_multi_stroke: true
+        stroke_line_dash: []
+        ..options.clone()
+    }
+    out.push(fill_along_outline(sketch.circle(p.tip.x, p.tip.y, p.diameter * diameter_scale, move own), fill))
+}
+
+/// The polygon of a triangle or diamond: one solid stroke whose corners stay in place.
+priv fn push_polygon_head(options: sketch.Options, corners: [geo.Point], fill: str, mut out: Vec<sketch.Drawable>) {
+    let own = sketch.Options {
+        roughness: geo.js.min(1.0, options.roughness)
+        disable_multi_stroke: true
+        preserve_vertices: true
+        stroke_line_dash: []
+        ..options.clone()
+    }
+    out.push(fill_along_outline(sketch.polygon(corners, move own), fill))
+}
+
+/// `fillArrowheadOutline`: fills an outline along its own stroke instead of roughening the fill separately, which
+/// shows at this size.
+priv fn fill_along_outline(move outline: sketch.Drawable, fill: str) -> sketch.Drawable {
+    let segs: Vec<geo.Seg> = []
+    for set in outline.sets {
+        for seg in set.path.segs { segs.push(if seg is .Move(p) && segs.len() > 0 { .Line(p) } else { seg }) }
+    }
+    let sets: Vec<sketch.OpSet> = [sketch.OpSet { ty: .FillPath, path: geo.Path { segs: move segs } }]
+    sets.append_move(std.mem.take(mut outline.sets))
+    sketch.Drawable { shape: outline.shape, options: sketch.Options { fill: fill.clone(), ..outline.options.clone() }, sets: move sets }
+}

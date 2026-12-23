@@ -39,11 +39,12 @@ fn at_index(c: std.json.Cursor, i: u64) -> std.json.Cursor { c.index(i) ?? c }
 
 fn copy_scene(source: std.json.Cursor) -> model.Scene { scene_of(source) }
 
-/// The outcome of a change as the fixture writes it: order, frames and version bumps.
+/// The outcome of a change as the fixture writes it: order, frames, version bumps and fractional indices.
 fn same_change(mut r: Report, label: str, before: model.Scene, after: model.Scene, want: std.json.Cursor) {
     let order: Vec<u64> = []
     let frames: Vec<f64> = []
     let bumps: Vec<f64> = []
+    let indices: Vec<str> = []
     for e in after.elements {
         order.push(before.position(e.id) ?? 999)
         if e.frame_id is .Some(id) {
@@ -52,10 +53,12 @@ fn same_change(mut r: Report, label: str, before: model.Scene, after: model.Scen
             frames.push(std.f64.NAN)
         }
         bumps.push(e.version.to_f64() - 1.0)
+        indices.push(e.index.clone() ?? "")
     }
     same_list(mut r, "$label order", order, at_index(want, 0))
     r.same_numbers("$label frames", frames, numbers_of(at_index(want, 1)))
     r.same_numbers("$label versions", bumps, numbers_of(at_index(want, 2)))
+    r.same("$label indices", "$indices", "${strings_of(at_index(want, 3))}")
 }
 
 fn test_boxes(label: str, scene: model.Scene, live: [u64], boxes: std.json.Cursor, mut cache: BoundsCache, mut r: Report) {
@@ -66,7 +69,7 @@ fn test_boxes(label: str, scene: model.Scene, live: [u64], boxes: std.json.Curso
         let around = geo.Bounds { x1: b[0], y1: b[1], x2: b[2], y2: b[3] }
         let marquee = model.Element { ty: .Selection, x: b[2], y: b[1], width: b[0] - b[2], height: b[3] - b[1] }
         let want = at_index(row, 1)
-        for (m, mode) in [(0u64, BoxSelectionMode.Contain), (2u64, BoxSelectionMode.Overlap)] {
+        for (m, mode) in [(0u64, model.BoxSelectionMode.Contain), (2u64, model.BoxSelectionMode.Overlap)] {
             same_list(mut r, "$label box $k $mode", get_elements_within_selection(scene, live, marquee, mode, mut cache), at_index(want, m))
             let options = OverlapOptions { mode, include_stroke: false }
             same_list(mut r, "$label bbox $k $mode", elements_overlapping_bbox(scene, live, around, options, mut cache), at_index(want, m + 1))
@@ -83,11 +86,11 @@ fn test_frame(label: str, source: std.json.Cursor, scene: model.Scene, live: [u6
     let editing: Option<str> = if is_null(at_key(source, "editing")) { .None } else { .Some(text_of(at_key(source, "editing"))) }
     let selected = set_of_ids(scene, positions_of(at_key(source, "chosen")))
     let highlight: Option<str> = if at_key(row, "highlight").as_bool() ?? false { .Some(frame.id.clone()) } else { .None }
-    let drag = FrameDrag {
-        selected_element_ids: selected
+    let state = model.AppState {
+        selected_element_ids: move selected
         selected_elements_are_being_dragged: at_key(row, "dragged").as_bool() ?? false
-        frame_to_highlight: highlight
-        editing_group_id: editing
+        frame_to_highlight: move highlight
+        editing_group_id: editing.clone()
     }
 
     let lists = at_key(row, "lists")
@@ -122,37 +125,41 @@ fn test_frame(label: str, source: std.json.Cursor, scene: model.Scene, live: [u6
         f.flag(is_element_containing_frame(e, frame, scene))
         f.flag(element_overlaps_with_frame(e, frame, scene))
         f.flag(is_frame_clippable(e, scene))
-        f.flag(is_element_in_frame(e, scene, drag))
-        let target: i64 = if get_target_frame(e, scene, drag) is .Some(t) { (scene.position(t.id) ?? 0).to_i64() } else { -1 }
+        f.flag(is_element_in_frame(e, scene, state))
+        let target: i64 = if get_target_frame(e, scene, state) is .Some(t) { (scene.position(t.id) ?? 0).to_i64() } else { -1 }
         f.num(target.to_f64())
-        f.flag(should_apply_frame_clip(e, frame, scene, drag, mut checked))
+        f.flag(should_apply_frame_clip(e, frame, scene, state, mut checked))
         f.flag(e.ty is .Arrow && is_arrow_end_in_frame(e, frame, scene))
         let want: Vec<f64> = if (rows.next_elem() ?? .None) is .Some(x) { numbers_of(x) } else { [] }
         r.same_numbers("$label element $i", f.nums, want)
     }
 
     let changes = at_key(row, "changes")
-    let env = model.Env.for_tests(1)
     let elements = at_key(source, "elements")
     let added = copy_scene(elements)
-    let moved = add_elements_to_frame(mut added, mut env, picks, frame.id)
+    add_elements_to_frame(mut added, picks, frame.id)
     same_change(mut r, "$label add", scene, added, at_index(changes, 0))
-    for i in moved { assert is_child_of(added.elements[i], frame.id) }
     let removed = copy_scene(elements)
-    remove_elements_from_frame(mut removed, mut env, picks)
+    remove_elements_from_frame(mut removed, picks)
     same_change(mut r, "$label remove", scene, removed, at_index(changes, 1))
     let unended = copy_scene(elements)
-    remove_arrows_without_end_in_frame(mut unended, mut env, picks)
+    remove_arrows_without_end_in_frame(mut unended, picks)
     same_change(mut r, "$label arrows without end", scene, unended, at_index(changes, 2))
     let emptied = copy_scene(elements)
-    remove_all_elements_from_frame(mut emptied, mut env, frame.id)
+    remove_all_elements_from_frame(mut emptied, frame.id)
     same_change(mut r, "$label remove all", scene, emptied, at_index(changes, 3))
     let replaced = copy_scene(elements)
-    let _ = replace_all_elements_in_frame(mut replaced, mut env, picks, frame.id)
+    replace_all_elements_in_frame(mut replaced, picks, frame.id)
     same_change(mut r, "$label replace", scene, replaced, at_index(changes, 4))
     let updated = copy_scene(elements)
-    update_frame_membership_of_selected_elements(mut updated, mut env, drag)
+    update_frame_membership_of_selected_elements(mut updated, state)
     same_change(mut r, "$label update", scene, updated, at_index(changes, 5))
+    let copies: Map<str, str> = Map.new()
+    let n = scene.elements.len()
+    for i in 0..n { copies.insert(scene.elements[i].id.clone(), scene.elements[n - 1 - i].id.clone()) }
+    let duplicated = copy_scene(elements)
+    bind_elements_to_frames_after_duplication(mut duplicated, picks, copies)
+    same_change(mut r, "$label duplicate", scene, duplicated, at_index(changes, 6))
 }
 
 fn test_bindings(label: str, source: std.json.Cursor, scene: model.Scene, mut r: Report) {
@@ -202,7 +209,7 @@ fn test_bindings(label: str, source: std.json.Cursor, scene: model.Scene, mut r:
         let project = at_index(s, 7)
         if is_null(project) { continue }
         let arrow = scene.elements[number_of(at_index(project, 0)).to_u64()]
-        let end: ArrowEnd = if text_of(at_index(project, 1)) == "start" { .Start } else { .End }
+        let end: model.ArrowEnd = if text_of(at_index(project, 1)) == "start" { .Start } else { .End }
         for (k, snapping) in [(2u64, true), (3u64, false)] {
             let out = Got {}
             if project_fixed_point_onto_diagonal(arrow, p, e, end, scene, zoom, snapping) is .Some(q) { out.point(q) }
@@ -225,15 +232,7 @@ test "scenes match upstream" {
             let cache = BoundsCache.new()
             test_boxes(label, scene, live, s.field("boxes")?, mut cache, mut r)
 
-            let selected = set_of_ids(scene, positions_of(s.field("chosen")?))
-            let want = s.field("selected")?
-            for k in 0..4 {
-                let options = SelectedOptions { include_bound_text_element: k % 2 == 1, include_elements_in_frames: k >= 2 }
-                same_list(mut r, "$label selected $k", get_selected_elements(scene, selected, options), want.index(k)?)
-            }
             let picks = positions_of(s.field("picks")?)
-            same_list(mut r, "$label outside frames", exclude_elements_in_frames_from_selection(scene, picks), s.field("outsideFrames")?)
-
             let v = view_of_numbers(numbers_of(s.field("view")?))
             let in_view: Vec<u64> = []
             push_elements_in_viewport(scene, v, mut cache, mut in_view)
@@ -273,9 +272,6 @@ test "scenes match upstream" {
             }
             r.same("$label together", frame_and_children_selected_together(scene, picks), s.field("together")?.as_bool()?)
             same_list(mut r, "$label ungrouped", omit_groups_containing_frame_likes(scene, live, picks), s.field("ungrouped")?)
-            let shuffled = positions_of(s.field("shuffled")?)
-            same_list(mut r, "$label ordered", normalize_element_order(scene, shuffled), s.field("ordered")?)
-            same_list(mut r, "$label labelled", normalize_bound_elements_order(scene, shuffled), s.field("labelled")?)
             test_bindings(label, s, scene, mut r)
             n += 1
         }

@@ -1,0 +1,68 @@
+/// Opening documents: what `excalidraw/data/restore.ts` measures and computes from shapes.
+namespace shape
+
+/// `restoreElements`: elements of any age in today's schema, with texts measured by `fonts` where `options` asks for it.
+pub fn restore_elements(
+    move elements: Vec<model.Element>,
+    existing: model.Scene,
+    options: model.RestoreOptions,
+    mut env: model.Env,
+    mut fonts: typeface.Fonts,
+) -> Vec<model.Element> {
+    let shared = std.sync.Mutex.new(move fonts)
+    let restored: Vec<model.Element> = []
+    provide { MeasuredGeometry(shared) } { restored = model.restore_elements(move elements, existing, options, mut env) }
+    fonts = shared.into_inner()
+    restored
+}
+
+/// `restoreLibraryItems`.
+pub fn restore_library_items(move items: Vec<model.LibraryItem>, mut env: model.Env, mut fonts: typeface.Fonts) -> Vec<model.LibraryItem> {
+    let shared = std.sync.Mutex.new(move fonts)
+    let restored: Vec<model.LibraryItem> = []
+    provide { MeasuredGeometry(shared) } { restored = model.restore_library_items(move items, mut env) }
+    fonts = shared.into_inner()
+    restored
+}
+
+/// `model.RestoreGeometry` for real. Layers can't borrow fonts to change them, hence the lock.
+pub layer MeasuredGeometry(fonts: view std.sync.Mutex<typeface.Fonts>): model.RestoreGeometry {
+    fn migrate_binding(arrow: model.Element, end: model.ArrowEnd, scene: model.Scene) -> Option<model.Binding> {
+        migrate_focus_binding(arrow, end, scene)
+    }
+    fn refresh_text_dimensions(text: model.Element, scene: model.Scene) -> Option<model.ElementUpdate> {
+        let container = scene.get_container_element(text)
+        let sizes = fonts.with(|mut f: typeface.Fonts| -> Option<TextDimensions> {
+            refresh_text_dimensions(text, container, scene, text.text, .None, mut f)
+        }) ?? return .None
+        .Some(sizes.into_update())
+    }
+    fn sticky_note_layout(note: model.Element, scene: model.Scene) -> model.StickyNoteLayout {
+        let label = scene.get_bound_text_element(note)
+        fonts.with(|mut f: typeface.Fonts| -> model.StickyNoteLayout {
+            get_sticky_note_layout(note, label, StickyNoteLayoutOptions {}, mut f).into_updates()
+        })
+    }
+    fn route_elbow_arrow(arrow: model.Element, scene: model.Scene) -> Option<model.ElementUpdate> {
+        if arrow.points.is_empty() { return .None }
+        let ends: Vec<geo.Point> = [geo.Point.ZERO, arrow.points[arrow.points.len() - 1]]
+        update_elbow_arrow_points(arrow, scene, model.ElementUpdate { points: .Some(move ends) })
+    }
+}
+
+/// `repairBinding` for an arrow bound by focus and gap: it now aims where it did, or at its own tip inside a shape.
+priv fn migrate_focus_binding(arrow: model.Element, end: model.ArrowEnd, scene: model.Scene) -> Option<model.Binding> {
+    let binding = binding_at(arrow, end) ?? return .None
+    let bindable = scene.get_any(binding.element_id) ?? return .None
+    let tip = arrow_tip(arrow, end).point
+    let mode: model.BindMode = if is_point_in_element(tip, bindable, scene) { .Inside } else { .Orbit }
+    // Upstream throws, and leaves such an arrow unbound.
+    if mode is .Orbit && arrow.points.len() < 2 { return .None }
+    let focus = if mode is .Inside { tip } else { project_fixed_point_onto_diagonal(arrow, tip, bindable, end, scene, 1.0) ?? tip }
+    .Some(model.Binding {
+        element_id: binding.element_id.clone()
+        fixed_point: calculate_fixed_point_for_non_elbow_arrow_binding(arrow, bindable, end, scene, .Some(focus))
+        mode
+        order: .ModeElementPoint
+    })
+}

@@ -1,0 +1,39 @@
+/// Versions of whole scenes and which elements are there to see. Port of `element/src/sceneElements.ts` and
+/// `showSelectedShapeActions.ts`.
+namespace shape
+
+/// `getSceneVersion`
+pub fn get_scene_version(elements: [model.Element]) -> u64 {
+    let version: u64 = 0
+    for e in elements { version += e.version }
+    version
+}
+
+/// `hashElementsVersion`: depends on the elements' nonces and their order.
+@overflow(wrap)
+pub fn hash_elements_version(elements: [model.Element]) -> u32 {
+    let hash: u32 = 5381
+    for e in elements { hash = (hash << 5) + hash + e.version_nonce }
+    hash
+}
+
+/// `hashString`: over UTF-16 units. For versioning only.
+@overflow(wrap)
+pub fn hash_string(s: str) -> u32 {
+    let hash: u32 = 5381
+    for unit in model.utf16_units(s) { hash = (hash << 5) + hash + unit.to_u32() }
+    hash
+}
+
+/// `getVisibleElements`: neither deleted nor too small to see, as positions.
+pub fn get_visible_elements(scene: model.Scene) -> Vec<u64> {
+    [i for i in 0..scene.elements.len() if !scene.elements[i].is_deleted && !model.is_invisibly_small_element(scene.elements[i])]
+}
+
+/// `showSelectedShapeActions`: whether the panel with element properties is shown.
+pub fn show_selected_shape_actions(scene: model.Scene, state: model.AppState) -> bool {
+    if state.view_mode_enabled || state.open_dialog is .Some(.ElementLinkSelector { .. }) { return false }
+    state.editing_text_element.is_some()
+        || !(state.active_tool.ty is .Selection | .Lasso | .Eraser | .Hand | .Laser)
+        || model.is_some_element_selected(scene, state.selected_element_ids)
+}

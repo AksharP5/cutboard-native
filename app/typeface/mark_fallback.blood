@@ -8,13 +8,39 @@ pub struct Extents { left: i32, top: i32, width: i32, height: i32 }
 
 /// Bounds from the glyph's header in `glyf`; an empty glyph and a font without the table have none.
 priv fn glyph_extents(d: [u8], f: Face, glyph: u32) -> Extents {
+    if f.cff.exists() { return drawn_extents(glyph_outline(d, f, glyph)) }
     let at = glyph_at(d, f, glyph)
     if at == 0 { return Extents { left: 0, top: 0, width: 0, height: 0 } }
-    let left = int16(d, at + 2)
     let bottom = int16(d, at + 4)
-    let right = int16(d, at + 6)
     let top = int16(d, at + 8)
-    Extents { left, top, width: right - left, height: bottom - top }
+    Extents { left: f.left_bearing(d, glyph), top, width: int16(d, at + 6) - int16(d, at + 2), height: bottom - top }
+}
+
+/// The box around every point of an outline, on the curves or not.
+priv fn drawn_extents(path: geo.Path) -> Extents {
+    let left = std.f64.INFINITY
+    let right = -std.f64.INFINITY
+    let bottom = std.f64.INFINITY
+    let top = -std.f64.INFINITY
+    for seg in path.segs {
+        let points: Vec<geo.Point> = match seg {
+            .Move(p) => [p]
+            .Line(p) => [p]
+            .Quad { c, p } => [c, p]
+            .Cubic { c1, c2, p } => [c1, c2, p]
+            .Close => []
+        }
+        for p in points {
+            left = std.num.min(left, p.x)
+            right = std.num.max(right, p.x)
+            bottom = std.num.min(bottom, p.y)
+            top = std.num.max(top, p.y)
+        }
+    }
+    if left > right { return Extents { left: 0, top: 0, width: 0, height: 0 } }
+    let x = std.f64.floor(left).to_i32()
+    let y = std.f64.ceil(top).to_i32()
+    Extents { left: x, top: y, width: std.f64.ceil(right).to_i32() - x, height: std.f64.floor(bottom).to_i32() - y }
 }
 
 /// Where a glyph's outline is in the file, 0 when it has none.

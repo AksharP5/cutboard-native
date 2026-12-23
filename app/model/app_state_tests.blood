@@ -1,0 +1,36 @@
+/// Compares restoring the app state with upstream: `oracle/model_app_state.ts`.
+namespace model
+
+test "saved app states are restored as upstream restores them" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        let cases = field(fixture("app_state"), "states")
+        let ok = true
+        assert cases.len() == 120
+        for i in 0..cases.len() {
+            let c = item(cases, i)
+            let local: Option<AppState> = .None
+            if opt_text_at(c, 1) is .Some(text) {
+                let before = restore_app_state(std.json.Value.parse(text)?)
+                let pen = item(c, 2).as_bool() ?? false
+                before.pen_detected = pen
+                before.cursor_button = if pen { .Down } else { .Up }
+                local = .Some(move before)
+            }
+            let restored = restore_app_state(std.json.Value.parse(text_at(c, 0))?, move local)
+            let got = compact(js_text(restored.clear_for_local_storage()))
+            if !same_text("state $i", got, compact(text_at(c, 3))) { ok = false }
+        }
+        assert ok
+    }
+}
+
+fn js_text(v: std.json.Value) -> str {
+    let out = std.bytes.Bytes.new()
+    push_js_value(mut out, v, 0)
+    out.into_str() ?? ""
+}
+
+test "a document only sets what a document may" {
+    let state = std.json.Value.parse("{\"zoom\":{\"value\":2},\"gridStep\":7,\"theme\":\"dark\",\"viewBackgroundColor\":\"#eee\"}")?
+    assert clean_app_state_for_export(state).encode() == "{\"gridStep\":7,\"viewBackgroundColor\":\"#eee\"}"
+}

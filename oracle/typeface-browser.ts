@@ -64,7 +64,7 @@ const faces = ${JSON.stringify(faces)};
     writeFileSync(join(directory, "fonts.conf"), `<?xml version="1.0"?><!DOCTYPE fontconfig SYSTEM "fonts.dtd">
 <fontconfig><dir>${join(directory, "fonts")}</dir><cachedir>${join(directory, "cache")}</cachedir>
 <match target="pattern"><edit name="hinting"><bool>false</bool></edit><edit name="hintstyle"><const>hintnone</const></edit></match></fontconfig>`);
-    const process = Bun.spawn([executable, "--headless=new", "--no-sandbox", "--disable-gpu", "--allow-file-access-from-files",
+    const process = Bun.spawn([executable, "--headless=new", "--enable-blink-features=ExtendedTextMetrics", "--no-sandbox", "--disable-gpu", "--allow-file-access-from-files",
       "--force-device-scale-factor=2", `--user-data-dir=${join(directory, "profile")}`, "--virtual-time-budget=60000", "--dump-dom",
       `file://${join(directory, "page.html")}`], { stdout: "pipe", stderr: "ignore", env: { ...Bun.env, FONTCONFIG_FILE: join(directory, "fonts.conf") } });
     const dom = await new Response(process.stdout).text();

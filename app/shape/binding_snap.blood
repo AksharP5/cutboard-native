@@ -1,0 +1,255 @@
+/// Where an arrow's end meets the outline of what it is bound to. Port of the snapping half of
+/// `element/src/binding.ts`.
+namespace shape
+
+/// `BASE_ARROW_MIN_LENGTH`.
+pub const BASE_ARROW_MIN_LENGTH: f64 = 10.0
+/// Below this size an element has no meaningful interior to anchor a proportional fixed point into.
+const MIN_BINDABLE_SIZE: f64 = 1.0
+
+/// The end of an arrow being snapped, with the point next to it, in the scene.
+@derive(Copy)
+priv struct ArrowTip { point: geo.Point, adjacent: geo.Point, elbowed: bool, bare: bool }
+
+priv fn arrow_tip(arrow: model.Element, end: model.ArrowEnd) -> ArrowTip {
+    let spin = rotation(if arrow.angle == 0.0 { geo.Point.ZERO } else { linear_element_center(arrow) }, arrow.angle)
+    let at = geo.pt(arrow.x, arrow.y)
+    let n = arrow.points.len()
+    let point = arrow_point(arrow, if end is .Start { 0 } else { n.to_i64() - 1 })
+    let adjacent = arrow_point(arrow, if end is .Start { 1 } else { n.to_i64() - 2 })
+    ArrowTip { point: spin.apply(at.add(point)), adjacent: spin.apply(at.add(adjacent)), elbowed: arrow.elbowed, bare: n < 2 }
+}
+
+priv fn arrow_point(arrow: model.Element, i: i64) -> geo.Point {
+    if i >= 0 && i < arrow.points.len().to_i64() { arrow.points[i.to_u64()] } else { geo.Point.ZERO }
+}
+
+/// The point closest to `p`; the first of equals, as sorting by distance gives.
+priv fn nearest_to(points: [geo.Point], p: geo.Point) -> Option<geo.Point> {
+    let best: Option<geo.Point> = .None
+    let least = std.f64.INFINITY
+    for q in points {
+        let d = geo.point_distance_sq(q, p)
+        if best.is_none() || d < least {
+            best = .Some(q)
+            least = d
+        }
+    }
+    best
+}
+
+/// The segment from `from` through `to`, `length` long.
+priv fn ray_of(from: geo.Point, to: geo.Point, length: f64) -> geo.LineSegment {
+    geo.line_segment(from, from.add(geo.vector_normalize(to.sub(from)).scale(length)))
+}
+
+/// `getHeadingForElbowArrowSnap`: which way an elbow arrow leaves the element it is bound to. `aabb` is the
+/// element's box, `orig` the point whose distance decides whether the arrow still belongs to a side.
+pub fn get_heading_for_elbow_arrow_snap(
+    p: geo.Point,
+    other: geo.Point,
+    bindable: Option<view model.Element>,
+    aabb: geo.Bounds,
+    orig: geo.Point,
+    scene: model.Scene,
+    zoom: f64,
+) -> Heading {
+    let .Some(e) = bindable else { return vector_to_heading(other.sub(p)) }
+    let distance = distance_to_element(e, scene, orig)
+    if distance > max_binding_distance_simple(zoom) || distance == 0.0 || distance.is_nan() {
+        return vector_to_heading(p.sub(geo.get_center_for_bounds(aabb)))
+    }
+    heading_for_point_from_element(e, aabb, p)
+}
+
+/// The crossing of the wedge's outline furthest along `heading`, of the line that way through the point.
+priv fn outermost_crossing(p: geo.Point, e: model.Element, scene: model.Scene, heading: Heading, gap: f64) -> Option<geo.Point> {
+    let reach = geo.js.max(e.width, e.height) * 2.0 + gap * 2.0
+    let v = heading.vector()
+    let best: Option<geo.Point> = .None
+    for q in intersect_element_with_line_segment(e, scene, geo.line_segment(p.sub(v.scale(reach)), p.add(v.scale(reach))), gap) {
+        if best is .Some(b) {
+            if (q.x - b.x) * v.x + (q.y - b.y) * v.y <= 0.0 { continue }
+        }
+        best = .Some(q)
+    }
+    best
+}
+
+/// `snapElbowArrowPointToEllipseArcOutline`: straight across from the point, on the side of the wedge the arrow
+/// comes from; the other way where that line misses the wedge.
+priv fn snap_elbow_point_to_ellipse_arc(p: geo.Point, e: model.Element, aabb: geo.Bounds, scene: model.Scene) -> Option<geo.Point> {
+    let gap = get_binding_gap(e.stroke_width)
+    let center = geo.get_center_for_bounds(aabb)
+    let heading = heading_for_point_from_element(e, aabb, p)
+    if outermost_crossing(p, e, scene, heading, gap) is .Some(hit) { return .Some(hit) }
+    let other: Heading = if heading.is_horizontal() {
+        if p.y < center.y { .Up } else { .Down }
+    } else {
+        if p.x < center.x { .Left } else { .Right }
+    }
+    outermost_crossing(p, e, scene, other, gap)
+}
+
+priv fn snap_elbow_tip(
+    tip: ArrowTip,
+    edge: geo.Point,
+    e: model.Element,
+    scene: model.Scene,
+    zoom: f64,
+    custom_intersector: Option<geo.LineSegment>,
+    is_midpoint_snapping_enabled: bool,
+) -> Option<geo.Point> {
+    let aabb = aabb_for_element(e, scene)
+    if e.is_ellipse_arc() && custom_intersector.is_none() { return snap_elbow_point_to_ellipse_arc(tip.point, e, aabb, scene) }
+    let center = geo.get_center_for_bounds(aabb)
+    let snap: Option<SnapMidPoint> = if is_midpoint_snapping_enabled { get_elbow_arrow_snap_mid_point(edge, e, scene, zoom) } else { .None }
+    let resolved = tip.point
+    let heading = heading_for_point_from_element(e, aabb, tip.point)
+    if snap is .Some(s) {
+        resolved = s.point
+        // The pointer can report another side than the midpoint's, which would bind next to a diamond's vertex.
+        if s.on_axis { heading = vector_to_heading(s.point.sub(center)) }
+    }
+    let horizontal = heading.is_horizontal()
+    let reach = geo.js.max(e.width, e.height) * 2.0
+    let across = geo.pt(if horizontal { center.x } else { resolved.x }, if horizontal { resolved.y } else { center.y })
+    let ray = custom_intersector ?? ray_of(across, resolved, reach)
+    // The ray can cross the outline twice, as in a thin rotated diamond.
+    if nearest_to(intersect_element_with_line_segment(e, scene, ray, get_binding_gap(e.stroke_width)), resolved) is .Some(hit) {
+        return .Some(hit)
+    }
+    let along = geo.pt(if horizontal { resolved.x } else { center.x }, if horizontal { center.y } else { resolved.y })
+    nearest_to(intersect_element_with_line_segment(e, scene, ray_of(along, resolved, reach), BASE_BINDING_GAP), resolved)
+}
+
+priv fn snap_simple_tip(
+    tip: ArrowTip,
+    e: model.Element,
+    scene: model.Scene,
+    custom_intersector: Option<geo.LineSegment>,
+) -> Option<geo.Point> {
+    let edge = tip.point
+    let adjacent = if custom_intersector is .Some(l) { l.b } else { tip.adjacent }
+    let length = geo.point_distance(edge, adjacent)
+    if length < 1.0 { return .Some(edge) }
+    let gap = get_binding_gap(e.stroke_width)
+    let half = geo.vector_normalize(edge.sub(adjacent)).scale(length + geo.js.max(e.width, e.height) + gap * 2.0)
+    let line = custom_intersector ?? geo.line_segment(adjacent.add(half), adjacent.add(half.scale(-1.0)))
+    nearest_to(intersect_element_with_line_segment(e, scene, line, gap), adjacent)
+}
+
+priv fn snap_tip(
+    tip: ArrowTip,
+    e: model.Element,
+    scene: model.Scene,
+    zoom: f64,
+    custom_intersector: Option<geo.LineSegment>,
+    is_midpoint_snapping_enabled: bool,
+) -> geo.Point {
+    // A new arrow, so nothing to snap yet.
+    if tip.bare { return tip.point }
+    let edge = if tip.elbowed && e.is_rectanguloid() { avoid_rectangular_corner(e, scene, tip.point) } else { tip.point }
+    let hit = if tip.elbowed {
+        snap_elbow_tip(tip, edge, e, scene, zoom, custom_intersector, is_midpoint_snapping_enabled)
+    } else {
+        snap_simple_tip(tip, e, scene, custom_intersector)
+    }
+    let .Some(p) = hit else { return edge }
+    if geo.point_distance_sq(edge, p) < geo.PRECISION { edge } else { p }
+}
+
+/// `bindPointToSnapToElementOutline`: where the arrow's end stops at the element, a binding gap off its outline.
+pub fn bind_point_to_snap_to_element_outline(
+    arrow: model.Element,
+    bindable: model.Element,
+    end: model.ArrowEnd,
+    scene: model.Scene,
+    zoom: f64,
+    custom_intersector: Option<geo.LineSegment> = .None,
+    is_midpoint_snapping_enabled: bool = true,
+) -> geo.Point {
+    snap_tip(arrow_tip(arrow, end), bindable, scene, zoom, custom_intersector, is_midpoint_snapping_enabled)
+}
+
+/// `avoidRectangularCorner`: a point diagonally off a corner moves in front of one of the corner's sides.
+pub fn avoid_rectangular_corner(e: model.Element, scene: model.Scene, p: geo.Point) -> geo.Point {
+    let center = element_center_point(e, scene)
+    let q = geo.point_rotate_rads(p, center, -e.angle)
+    let gap = get_binding_gap(e.stroke_width)
+    let x2 = e.x + e.width
+    let y2 = e.y + e.height
+    let corner = if q.x < e.x && q.y < e.y {
+        if q.y - e.y > -gap { geo.pt(e.x - gap, e.y) } else { geo.pt(e.x, e.y - gap) }
+    } else if q.x < e.x && q.y > y2 {
+        if q.x - e.x > -gap { geo.pt(e.x, e.y + e.height + gap) } else { geo.pt(e.x - gap, y2) }
+    } else if q.x > x2 && q.y > y2 {
+        if q.x - e.x < e.width + gap { geo.pt(x2, e.y + e.height + gap) } else { geo.pt(e.x + e.width + gap, y2) }
+    } else if q.x > x2 && q.y < e.y {
+        if q.x - e.x < e.width + gap { geo.pt(x2, e.y - gap) } else { geo.pt(e.x + e.width + gap, e.y) }
+    } else {
+        return p
+    }
+    geo.point_rotate_rads(corner, center, e.angle)
+}
+
+/// `snapBoundPointToGrid`: puts a bound end on a grid line along the element's side, keeping the gap to it.
+pub fn snap_bound_point_to_grid(
+    outline_point: geo.Point,
+    e: model.Element,
+    scene: model.Scene,
+    grid_size: Option<f64>,
+    adjacent: geo.Point,
+) -> geo.Point {
+    if (grid_size ?? 0.0) == 0.0 { return outline_point }
+    let aabb = aabb_for_element(e, scene)
+    // On round shapes and slanted sides the way the arrow comes tells the axis better than where it ends.
+    let heading = if e.ty is .Ellipse | .Diamond {
+        vector_to_heading(adjacent.sub(outline_point))
+    } else {
+        heading_for_point_from_element(e, aabb, outline_point)
+    }
+    let gap = get_binding_gap(e.stroke_width)
+    let extent = geo.js.max(e.width, e.height) + gap * 2.0
+    let center = geo.get_center_for_bounds(aabb)
+    let snapped = geo.get_grid_point(outline_point.x, outline_point.y, grid_size)
+    let (line, otherwise) = if heading.is_horizontal() {
+        (geo.line_segment(geo.pt(center.x - extent, snapped.y), geo.pt(center.x + extent, snapped.y)), geo.pt(outline_point.x, snapped.y))
+    } else {
+        (geo.line_segment(geo.pt(snapped.x, center.y - extent), geo.pt(snapped.x, center.y + extent)), geo.pt(snapped.x, outline_point.y))
+    }
+    nearest_to(intersect_element_with_line_segment(e, scene, line, gap), outline_point) ?? otherwise
+}
+
+/// The ratio of the element's size at `p`, a scene point, once the element's rotation about `center` is undone.
+priv fn fixed_point_at(p: geo.Point, e: model.Element, center: geo.Point) -> geo.Point {
+    if e.width < MIN_BINDABLE_SIZE || e.height < MIN_BINDABLE_SIZE { return model.normalize_fixed_point(.None) }
+    let q = geo.point_rotate_rads(p, center, -e.angle)
+    // Dividing by no less than the gap keeps the ratio bounded for elements smaller than it.
+    let floor = get_binding_gap(e.stroke_width)
+    let ratio = geo.pt((q.x - e.x) / geo.js.max(e.width, floor), (q.y - e.y) / geo.js.max(e.height, floor))
+    model.normalize_fixed_point(.Some(ratio))
+}
+
+pub fn calculate_fixed_point_for_elbow_arrow_binding(
+    arrow: model.Element,
+    hovered: model.Element,
+    end: model.ArrowEnd,
+    scene: model.Scene,
+    zoom: f64,
+    is_midpoint_snapping_enabled: bool = true,
+) -> geo.Point {
+    let p = snap_tip(arrow_tip(arrow, end), hovered, scene, zoom, .None, is_midpoint_snapping_enabled)
+    fixed_point_at(p, hovered, geo.get_center_for_bounds(hovered.bounds_unrotated()))
+}
+
+pub fn calculate_fixed_point_for_non_elbow_arrow_binding(
+    arrow: model.Element,
+    hovered: model.Element,
+    end: model.ArrowEnd,
+    scene: model.Scene,
+    focus_point: Option<geo.Point> = .None,
+) -> geo.Point {
+    let p = if focus_point is .Some(focus) { focus } else { arrow_tip(arrow, end).point }
+    fixed_point_at(p, hovered, element_center_point(hovered, scene))
+}
