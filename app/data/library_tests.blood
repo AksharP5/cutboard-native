@@ -1,0 +1,187 @@
+/// Merging drawings and libraries, library links and what an export contains, against `oracle/data-library.ts`.
+namespace data
+
+fn items_from(v: std.json.Value) -> Vec<model.LibraryItem> fails { model.InvalidFile } {
+    model.read_library("{\"type\":\"excalidrawlib\",\"version\":2,\"libraryItems\":${v.encode()}}", .Published)?.items
+}
+
+fn marks_of(items: [model.LibraryItem]) -> str {
+    let out = ""
+    for item in items {
+        out.push(" ${item.id}/${item.name ?? "-"}")
+        for e in item.elements { out.push(",${e.id}:${e.version_nonce}") }
+    }
+    out
+}
+
+fn wanted_marks(v: std.json.Value) -> str fails { NotFound } {
+    let out = ""
+    for i in 0..v.len() {
+        let item = nth(v, i)?
+        out.push(" ${str_of(nth(item, 0)?)}/${nth(item, 1)?.as_str() ?? "-"}")
+        let elements = nth(item, 2)?
+        for k in 0..elements.len() { out.push(",${str_of(nth(nth(elements, k)?, 0)?)}:${nth(nth(elements, k)?, 1)?.encode()}") }
+    }
+    out
+}
+
+fn ids_of(items: [model.LibraryItem]) -> Vec<str> { [item.id.clone() for item in items] }
+
+test "two versions of a drawing merge the same way for everyone" {
+    provide { std.sys.SystemFs } {
+        let list = at(read_fixture("library")?, "merges")?
+        let r = Report {}
+        for i in 0..list.len() {
+            let c = nth(list, i)?
+            let state = model.AppState { resizing_element: opt_str(at(c, "resizing")?), new_element: opt_str(at(c, "drawing")?) }
+            let env = model.Env.for_tests(1)
+            env.reseed(1)
+            let out = reconcile_elements(elements_from(at(c, "local")?)?, elements_from(at(c, "remote")?)?, state, mut env)
+            let got: Vec<Vec<str>> = [[e.id.clone(), "${e.x}", "${e.version}", "${e.version_nonce}", e.index.clone() ?? "none"] for e in out]
+            let want = at(c, "out")?
+            r.same("merge $i count", "${got.len()}", "${want.len()}")
+            for k in 0..std.num.min<u64>(got.len(), want.len()) {
+                let e = nth(want, k)?
+                let element: Vec<str> = [str_of(nth(e, 0)?), "${num_of(nth(e, 1)?)}", nth(e, 2)?.encode(), nth(e, 3)?.encode(), opt_str(nth(e, 4)?) ?? "none"]
+                r.same("merge $i element $k", "${got[k]}", "$element")
+            }
+        }
+        r.verify()
+        assert list.len() == 300
+    }
+}
+
+test "library changes are repeated on what is saved" {
+    provide { std.sys.SystemFs } {
+        let list = at(read_fixture("library")?, "libraries")?
+        let r = Report {}
+        for i in 0..list.len() {
+            let c = nth(list, i)?
+            let next = items_from(at(c, "next")?)?
+            r.same("hash $i", "${get_library_items_hash(next.view_of())}", at(c, "hash")?.encode())
+            r.same("merge $i", marks_of(merge_library_items(next.clone(), items_from(at(c, "other")?)?).view_of()), wanted_marks(at(c, "merged")?)?)
+
+            let library = LibraryState { items: items_from(at(c, "previous")?)? }
+            library.take_update()
+            library.items = next.clone()
+            library.saved_hash = num_of(at(c, "known")?).to_u32()
+            let update = library.take_update()
+            let kinds = at(c, "update")?
+            r.same("deleted $i", "${update.deleted}", "${strs_of(nth(kinds, 0)?)}")
+            r.same("added $i", "${ids_of(update.added.view_of())}", "${strs_of(nth(kinds, 1)?)}")
+            r.same("updated $i", "${ids_of(update.updated.view_of())}", "${strs_of(nth(kinds, 2)?)}")
+
+            let written = library.apply_to_saved(items_from(at(c, "saved")?)?, move update)
+            let want = at(c, "written")?
+            r.same("written $i", if written is .Some(items) { marks_of(items.view_of()) } else { "nothing" }, if want.is_null() { "nothing" } else { wanted_marks(want)? })
+        }
+        r.verify()
+        assert list.len() == 120
+    }
+}
+
+test "a library loads behind what was added before" {
+    let mine = model.LibraryItem { id: "mine", elements: [model.Element { id: "a", version_nonce: 1 }] }
+    let saved = model.LibraryItem { id: "saved", elements: [model.Element { id: "b", version_nonce: 2 }] }
+    let library = LibraryState { items: [mine.clone()] }
+    library.load([saved.clone(), mine.clone()])
+    assert "${ids_of(library.items.view_of())}" == "${ids_of([saved.clone(), mine.clone()])}"
+    assert !library.has_unsaved_changes()
+    library.items = [mine.clone()]
+    assert library.has_unsaved_changes()
+}
+
+test "a library file opens with ids, dates and a status" {
+    provide { std.sys.SystemFs } {
+        let fonts = open_test_fonts()?
+        defer fonts.close()
+        let env = model.Env.for_tests(1)
+        let file = "{\"type\":\"excalidrawlib\",\"version\":1,\"library\":[[{\"type\":\"rectangle\",\"id\":\"a\",\"x\":0,\"y\":0,\"width\":10,\"height\":10}],[]]}"
+        let items = parse_library_json(file, .Published, mut env, mut fonts)?
+        assert items.len() == 1 && items[0].id != "" && items[0].status is .Published && items[0].elements[0].id == "a"
+        let is_refused = try {
+            parse_library_json("{\"type\":\"excalidraw\"}", .Published, mut env, mut fonts)?
+            false
+        } catch { model.InvalidFile { .. } => true }
+        assert is_refused
+    }
+}
+
+test "library items are laid out on a grid" {
+    provide { std.sys.SystemFs } {
+        let list = at(read_fixture("library")?, "grids")?
+        let r = Report {}
+        for i in 0..list.len() {
+            let c = nth(list, i)?
+            let source = at(c, "items")?
+            let items: Vec<model.LibraryItem> = []
+            for k in 0..source.len() { items.push(model.LibraryItem { elements: elements_from(nth(source, k)?)? }) }
+            let got = distribute_library_items_on_square_grid(items.view_of())
+            let want = at(c, "out")?
+            r.same("grid $i count", "${got.len()}", "${want.len()}")
+            for k in 0..std.num.min<u64>(got.len(), want.len()) {
+                let e = nth(want, k)?
+                r.same("grid $i element $k", got[k].id, str_of(nth(e, 0)?))
+                r.close("grid $i ${got[k].id} x", got[k].x, num_of(nth(e, 1)?), 1e-7)
+                r.close("grid $i ${got[k].id} y", got[k].y, num_of(nth(e, 2)?), 1e-7)
+            }
+        }
+        r.verify()
+        assert list.len() == 30
+    }
+}
+
+test "libraries install only from allowed addresses" {
+    provide { std.sys.SystemFs } {
+        let cases = read_fixture("library")?
+        let list = at(cases, "allowed")?
+        let r = Report {}
+        for i in 0..list.len() {
+            let c = nth(list, i)?
+            let url = str_of(at(c, "url")?)
+            let definitions = at(c, "list")?
+            let own = strs_of(definitions)
+            let ok = if definitions.is_null() { is_allowed_library_url(url) } else { is_allowed_library_url(url, own.view_of()) }
+            r.same("'$url' from ${definitions.encode()}", "$ok", "${flag_of(at(c, "ok")?)}")
+        }
+        let links = at(cases, "links")?
+        for i in 0..links.len() {
+            let c = nth(links, i)?
+            let want = at(c, "out")?
+            let got = parse_library_link(str_of(at(c, "link")?))
+            r.same(
+                str_of(at(c, "link")?),
+                if got is .Some(link) { "${link.library_url} ${link.id_token ?? "null"}" } else { "nothing" },
+                if want.is_null() { "nothing" } else { "${str_of(at(want, "libraryUrl")?)} ${opt_str(at(want, "idToken")?) ?? "null"}" },
+            )
+        }
+        r.verify()
+        assert !is_allowed_library_url("https://rawxgithubusercontent.com/excalidraw/excalidraw-libraries/x")
+        assert get_library_url(LibraryLink { library_url: "https%3A%2F%2Fexcalidraw.com%2Fa" })? == "https://excalidraw.com/a"
+        for bad in ["%E0%A4%A", "https%3A%2F%2Fevil.com", "javascript%3Aalert(1)"] {
+            let is_refused = try {
+                get_library_url(LibraryLink { library_url: bad.clone() })?
+                false
+            } catch { InvalidLibraryUrl { .. } => true }
+            assert is_refused
+        }
+    }
+}
+
+test "exports contain what is selected" {
+    provide { std.sys.SystemFs } {
+        let list = at(read_fixture("library")?, "exports")?
+        let r = Report {}
+        for i in 0..list.len() {
+            let c = nth(list, i)?
+            let scene = model.Scene.new(elements_from(at(c, "elements")?)?)
+            let selected: Set<str> = Set.new()
+            for id in strs_of(at(c, "selected")?) { selected.insert(id.clone()) }
+            let got = prepare_elements_for_export(scene, selected, flag_of(at(c, "only")?))
+            r.same("export $i", "${[scene.elements[k].id.clone() for k in got.elements]}", "${strs_of(at(c, "out")?)}")
+            r.same("frame $i", if got.frame is .Some(k) { scene.elements[k].id.clone() } else { "none" }, opt_str(at(c, "frame")?) ?? "none")
+        }
+        r.verify()
+        assert list.len() == 250
+    }
+}

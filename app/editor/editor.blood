@@ -247,34 +247,34 @@ pub fn Editor.close(move e: Editor) -> typeface.Fonts {
 /// Takes one event through, and everything that follows from it. `now` is in milliseconds since 1970 and never goes
 /// back.
 pub fn Editor.handle(mut e: Editor, move event: Event, now: f64) -> Vec<Request> {
-    e.start(now)
+    start_event(mut e, now)
     dispatch(mut e, move event)
-    e.settle()
+    settle(mut e)
     std.mem.take(mut e.requests)
 }
 
 /// Runs an action for a button, a menu, a shortcut of `chrome`, the CLI or an agent.
 pub fn Editor.run(mut e: Editor, move action: Action, source: ActionSource, now: f64) -> (Outcome, Vec<Request>) {
-    e.start(now)
+    start_event(mut e, now)
     let outcome = perform(mut e, move action, source)
-    e.settle()
+    settle(mut e)
     (outcome, std.mem.take(mut e.requests))
 }
 
 /// Timers that are due and one step of every animation. Call it at `next_deadline`, and on every frame while
 /// `is_animating`.
 pub fn Editor.tick(mut e: Editor, now: f64) -> Vec<Request> {
-    e.start(now)
+    start_event(mut e, now)
     while true {
         let .Some(i) = e.timers.find_index { t => t.due <= now } else { break }
         let kind = e.timers[i].kind
         e.clear_timer(kind)
         fire(mut e, kind)
-        e.settle()
+        settle(mut e)
     }
     animate_viewport(mut e)
     animate_trails(mut e)
-    e.settle()
+    settle(mut e)
     std.mem.take(mut e.requests)
 }
 
@@ -309,13 +309,13 @@ pub fn Editor.next_id(mut e: Editor) -> u32 {
     id
 }
 
-priv fn Editor.start(mut e: Editor, now: f64) {
+priv fn start_event(mut e: Editor, now: f64) {
     e.now = now
     e.scene.env.now = now
 }
 
 /// Commits, then runs what was put off, until there is nothing left.
-priv fn Editor.settle(mut e: Editor) {
+priv fn settle(mut e: Editor) {
     commit(mut e)
     while (try e.deferred.remove(0)).ok() is .Some(task) {
         match move task {
