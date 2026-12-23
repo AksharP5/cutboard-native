@@ -1,0 +1,103 @@
+/// Port of `element/src/typeChecks.ts`, less the checks `element.blood` already has. Checks against one type
+/// (`isTextElement` and the like) are `e.ty is .Text`.
+namespace model
+
+pub fn Element.is_initialized_image(e: Element) -> bool {
+    if e.file_id is .Some(id) { e.ty is .Image && id != "" } else { false }
+}
+
+/// `isEllipseArcElement`: an ellipse of which only a wedge is drawn.
+pub fn Element.is_ellipse_arc(e: Element) -> bool { e.ty is .Ellipse && is_partial_ellipse_arc(e.arc) }
+/// Sharp or curved, not elbow.
+pub fn Element.is_simple_arrow(e: Element) -> bool { e.ty is .Arrow && !e.elbowed }
+pub fn Element.is_sharp_arrow(e: Element) -> bool { e.is_simple_arrow() && e.roundness.is_none() }
+pub fn Element.is_curved_arrow(e: Element) -> bool { e.is_simple_arrow() && e.roundness.is_some() }
+
+pub fn is_linear_element_type(ty: ElementType) -> bool { ty is .Arrow | .Line }
+pub fn is_binding_element_type(ty: ElementType) -> bool { ty is .Arrow }
+
+/// `isBindingElement(element, includeLocked)`.
+pub fn Element.is_binding(e: Element, include_locked: bool = true) -> bool {
+    e.ty is .Arrow && (include_locked || !e.locked)
+}
+
+/// `isBindableElement(element, false)`.
+pub fn Element.is_unlocked_bindable(e: Element) -> bool { !e.locked && e.is_bindable() }
+
+/// `isRectanguloidElement`.
+pub fn Element.is_rectanguloid(e: Element) -> bool { !(e.ty is .Ellipse) && e.is_bindable() }
+
+/// `isRectangularElement`.
+pub fn Element.is_rectangular(e: Element) -> bool {
+    e.ty is .Rectangle | .StickyNote | .Image | .Text | .Iframe | .Embeddable | .Frame | .MagicFrame | .Freedraw
+}
+
+/// `isTextBindableContainer(element, includeLocked)`.
+pub fn Element.is_text_bindable_container(e: Element, include_locked: bool = true) -> bool {
+    (include_locked || !e.locked) && e.ty is .Rectangle | .StickyNote | .Diamond | .Ellipse | .Arrow
+}
+
+/// `isFlowchartNodeElement`.
+pub fn Element.is_flowchart_node(e: Element) -> bool { e.ty is .Rectangle | .StickyNote | .Ellipse | .Diamond }
+
+/// `hasBoundTextElement`.
+pub fn Element.has_bound_text(e: Element) -> bool {
+    e.is_text_bindable_container() && get_bound_text_element_id(e).is_some()
+}
+
+/// `isBoundToContainer`.
+pub fn Element.is_bound_to_container(e: Element) -> bool { e.ty is .Text && e.container_id.is_some() }
+
+/// `isArrowBoundToElement`.
+pub fn Element.is_bound_arrow(e: Element) -> bool { e.start_binding.is_some() || e.end_binding.is_some() }
+
+pub fn is_using_adaptive_radius(ty: ElementType) -> bool { ty is .Rectangle | .Embeddable | .Iframe | .Image }
+pub fn is_using_proportional_radius(ty: ElementType) -> bool { ty is .Line | .Arrow | .Diamond | .StickyNote }
+
+/// `canApplyRoundnessTypeToElement`.
+pub fn can_apply_roundness_type(roundness: u8, ty: ElementType) -> bool {
+    match roundness {
+        ROUNDNESS_ADAPTIVE_RADIUS | ROUNDNESS_LEGACY => is_using_adaptive_radius(ty)
+        ROUNDNESS_PROPORTIONAL_RADIUS => is_using_proportional_radius(ty)
+        _ => false
+    }
+}
+
+/// `getDefaultRoundnessTypeForElement`.
+pub fn get_default_roundness(ty: ElementType) -> Option<Roundness> {
+    if is_using_proportional_radius(ty) { return .Some(Roundness { ty: ROUNDNESS_PROPORTIONAL_RADIUS }) }
+    if is_using_adaptive_radius(ty) { return .Some(Roundness { ty: ROUNDNESS_ADAPTIVE_RADIUS }) }
+    .None
+}
+
+@derive(Copy, Eq, Show) pub enum LinearElementSubType { Line, SharpArrow, CurvedArrow, ElbowArrow }
+
+/// `getLinearElementSubType`.
+pub fn Element.linear_sub_type(e: Element) -> LinearElementSubType {
+    if !(e.ty is .Arrow) { return .Line }
+    if e.elbowed { return .ElbowArrow }
+    if e.roundness.is_none() { .SharpArrow } else { .CurvedArrow }
+}
+
+/// `isValidPolygon`: enough points, and closed.
+pub fn is_valid_polygon(points: [geo.Point]) -> bool {
+    points.len() > 3 && geo.points_equal(points[0], points[points.len() - 1])
+}
+
+/// `canBecomePolygon`.
+pub fn can_become_polygon(points: [geo.Point]) -> bool {
+    points.len() > 3 || points.len() == 3 && !geo.points_equal(points[0], points[2])
+}
+
+/// `isEligibleFrameChildType`.
+pub fn is_eligible_frame_child_type(ty: ElementType) -> bool { !(ty is .Selection | .Iframe | .MagicFrame) }
+
+/// `getBoundTextElementId` of `boundText.ts`.
+pub fn get_bound_text_element_id(container: Element) -> Option<view str> {
+    if container.bound_elements is .Some(items) {
+        for i in 0..items.len() {
+            if items[i].ty is .Text { return .Some(items[i].id) }
+        }
+    }
+    .None
+}

@@ -1,0 +1,212 @@
+/// Colour strings to RGBA. Port of the parsing and conversion parts of tinycolor2 1.x, which every upstream
+/// colour helper goes through, including its permissive syntax.
+namespace model
+
+@derive(Copy, Eq, Show) pub enum ColorFormat { Invalid, Name, Hex, Hex8, Rgb, PercentRgb, Hsl, Hsv }
+
+/// `r`, `g`, `b` in 0..255 (not necessarily whole), `a` in 0..1. Invalid input is opaque black with
+/// `format` `.Invalid`.
+@derive(Copy, Eq, Show)
+pub struct Color {
+    pub r: f64 = 0.0
+    pub g: f64 = 0.0
+    pub b: f64 = 0.0
+    pub a: f64 = 1.0
+    pub format: ColorFormat = .Invalid
+}
+
+pub fn Color.is_valid(c: Color) -> bool { !(c.format is .Invalid) }
+
+/// `toRgb`: whole channels, alpha unrounded.
+pub fn Color.rounded(c: Color) -> Color {
+    Color { r: geo.js.round(c.r), g: geo.js.round(c.g), b: geo.js.round(c.b), ..c }
+}
+
+/// `getLuminance`, the WCAG relative luminance.
+pub fn Color.luminance(c: Color) -> f64 {
+    let rgb = c.rounded()
+    0.2126 * linear_channel(rgb.r) + 0.7152 * linear_channel(rgb.g) + 0.0722 * linear_channel(rgb.b)
+}
+
+priv fn linear_channel(value: f64) -> f64 {
+    let s = value / 255.0
+    if s <= 0.03928 { s / 12.92 } else { std.f64.pow((s + 0.055) / 1.055, 2.4) }
+}
+
+/// A CSS number or percentage as written: `dotted` when it has a decimal point.
+@derive(Copy)
+priv struct Unit { value: f64, percent: bool, dotted: bool }
+
+priv fn whole_unit(value: f64) -> Unit { Unit { value, percent: false, dotted: false } }
+
+/// `tinycolor(text)`.
+pub fn parse_color(text: str) -> Color {
+    let color = js_trim(text).lower()
+    let bytes: [u8] = color
+    if named_color(color) is .Some(rgb) {
+        return hex_color(rgb >> 16, rgb >> 8 & 255, rgb & 255, 1.0, .Name)
+    }
+    if color == "transparent" { return Color { a: 0.0, format: .Name } }
+    if read_function(bytes, "rgb", 3) is .Some(u) { return rgb_color(u, 1.0) }
+    if read_function(bytes, "rgba", 4) is .Some(u) { return rgb_color(u, u.3.value) }
+    if read_function(bytes, "hsl", 3) is .Some(u) { return hsl_color(u, 1.0) }
+    if read_function(bytes, "hsla", 4) is .Some(u) { return hsl_color(u, u.3.value) }
+    if read_function(bytes, "hsv", 3) is .Some(u) { return hsv_color(u, 1.0) }
+    if read_function(bytes, "hsva", 4) is .Some(u) { return hsv_color(u, u.3.value) }
+    parse_hex(bytes)
+}
+
+priv fn parse_hex(bytes: [u8]) -> Color {
+    let digits = if bytes.len() > 0 && bytes[0] == '#' { bytes[1..bytes.len()] } else { bytes }
+    let n = digits.len()
+    if n != 3 && n != 4 && n != 6 && n != 8 { return Color {} }
+    let value: u32 = 0
+    for d in digits {
+        if !std.text.is_ascii_hexdigit(d) { return Color {} }
+        let nibble = (if d <= '9' { d - '0' } else { d - 'a' + 10 }).to_u32()
+        value = value << 4 | nibble
+        if n < 6 { value = value << 4 | nibble }
+    }
+    if n == 3 || n == 6 { return hex_color(value >> 16, value >> 8 & 255, value & 255, 1.0, .Hex) }
+    hex_color(value >> 24, value >> 16 & 255, value >> 8 & 255, (value & 255).to_f64() / 255.0, .Hex8)
+}
+
+priv fn hex_color(r: u32, g: u32, b: u32, a: f64, format: ColorFormat) -> Color {
+    let units = (whole_unit(r.to_f64()), whole_unit(g.to_f64()), whole_unit(b.to_f64()), whole_unit(1.0))
+    Color { format, ..rgb_color(units, a) }
+}
+
+priv fn rgb_color(u: (Unit, Unit, Unit, Unit), alpha: f64) -> Color {
+    let format: ColorFormat = if u.0.percent { .PercentRgb } else { .Rgb }
+    finish(bound01(u.0, 255.0) * 255.0, bound01(u.1, 255.0) * 255.0, bound01(u.2, 255.0) * 255.0, alpha, format)
+}
+
+priv fn finish(r: f64, g: f64, b: f64, alpha: f64, format: ColorFormat) -> Color {
+    let a = if alpha.is_nan() || alpha < 0.0 || alpha > 1.0 { 1.0 } else { alpha }
+    Color { r: channel(r), g: channel(g), b: channel(b), a, format }
+}
+
+/// Clamps to 0..255 and rounds what lies below 1, so it cannot later read as a ratio.
+priv fn channel(x: f64) -> f64 {
+    let v = geo.clamp(x, 0.0, 255.0)
+    if v < 1.0 { geo.js.round(v) } else { v }
+}
+
+priv fn hsl_color(u: (Unit, Unit, Unit, Unit), alpha: f64) -> Color {
+    let h = bound01(u.0, 360.0)
+    let s = bound01(to_percentage(u.1), 100.0)
+    let l = bound01(to_percentage(u.2), 100.0)
+    if s == 0.0 { return finish(l * 255.0, l * 255.0, l * 255.0, alpha, .Hsl) }
+    let q = if l < 0.5 { l * (1.0 + s) } else { l + s - l * s }
+    let p = 2.0 * l - q
+    let r = hue_to_rgb(p, q, h + 1.0 / 3.0)
+    let g = hue_to_rgb(p, q, h)
+    let b = hue_to_rgb(p, q, h - 1.0 / 3.0)
+    finish(r * 255.0, g * 255.0, b * 255.0, alpha, .Hsl)
+}
+
+priv fn hue_to_rgb(p: f64, q: f64, hue: f64) -> f64 {
+    let t = if hue < 0.0 { hue + 1.0 } else { hue }
+    if t > 1.0 { t -= 1.0 }
+    if t < 1.0 / 6.0 { return p + (q - p) * 6.0 * t }
+    if t < 1.0 / 2.0 { return q }
+    if t < 2.0 / 3.0 { return p + (q - p) * (2.0 / 3.0 - t) * 6.0 }
+    p
+}
+
+priv fn hsv_color(u: (Unit, Unit, Unit, Unit), alpha: f64) -> Color {
+    let h = bound01(u.0, 360.0) * 6.0
+    let s = bound01(to_percentage(u.1), 100.0)
+    let v = bound01(to_percentage(u.2), 100.0)
+    let i = std.f64.floor(h)
+    let f = h - i
+    let p = v * (1.0 - s)
+    let q = v * (1.0 - f * s)
+    let t = v * (1.0 - (1.0 - f) * s)
+    let (r, g, b): (f64, f64, f64) = match i.to_u64() % 6 {
+        0 => (v, t, p)
+        1 => (q, v, p)
+        2 => (p, v, t)
+        3 => (p, q, v)
+        4 => (t, p, v)
+        _ => (v, p, q)
+    }
+    finish(r * 255.0, g * 255.0, b * 255.0, alpha, .Hsv)
+}
+
+priv fn to_percentage(u: Unit) -> Unit {
+    if u.percent || u.value > 1.0 { return u }
+    Unit { value: u.value * 100.0, percent: true, dotted: false }
+}
+
+/// From `0..max` to `0..1`; `1.0` means 100%.
+priv fn bound01(unit: Unit, max: f64) -> f64 {
+    let ratio = unit.dotted && unit.value == 1.0
+    let n = geo.clamp(if ratio { 100.0 } else { unit.value }, 0.0, max)
+    if unit.percent || ratio { n = std.f64.trunc(n * max) / 100.0 }
+    if (n - max).abs() < 0.000001 { return 1.0 }
+    n % max / max
+}
+
+/// Matches `name` followed by `count` numbers anywhere in the text, with tinycolor's loose separators.
+priv fn read_function(text: [u8], name: str, count: u64) -> Option<(Unit, Unit, Unit, Unit)> {
+    let word: [u8] = name
+    let from: u64 = 0
+    while from + word.len() <= text.len() {
+        if std.bytes.eq(text[from..from + word.len()], word) {
+            let found = read_units(text, from + word.len(), count)
+            if found.is_some() { return found }
+        }
+        from += 1
+    }
+    .None
+}
+
+priv fn read_units(text: [u8], start: u64, count: u64) -> Option<(Unit, Unit, Unit, Unit)> {
+    let at = start
+    let units: [Unit; 4] = [whole_unit(1.0); 4]
+    for i in 0..count {
+        let first = at
+        while at < text.len() && is_separator(text, at, i == 0) { at += space_len(text, at) }
+        if at == first { return .None }
+        if read_unit(text, mut at) is .Some(unit) { units[i] = unit } else { return .None }
+    }
+    .Some((units[0], units[1], units[2], units[3]))
+}
+
+priv fn space_len(text: [u8], at: u64) -> u64 {
+    if text[at] < 128 { return 1 }
+    if text[at] == 0xC2 { 2 } else { 3 }
+}
+
+/// White space and `|` separate everywhere, `(` only before the first number and `,` only between numbers.
+priv fn is_separator(text: [u8], at: u64, opening: bool) -> bool {
+    let c = text[at]
+    if c == '|' || c == (if opening { '(' } else { ',' }) { return true }
+    if c < 128 { return is_js_space(c.to_u32()) }
+    let width = space_len(text, at)
+    if at + width > text.len() { return false }
+    let decoded = std.bytes.decode_utf8_at(text, at) ?? { return false }
+    is_js_space(decoded.c)
+}
+
+/// `[-+]?\d*\.\d+%?` or else `[-+]?\d+%?`.
+priv fn read_unit(text: [u8], mut at: u64) -> Option<Unit> {
+    let start = at
+    let i = at
+    if i < text.len() && (text[i] == '-' || text[i] == '+') { i += 1 }
+    let digits = i
+    while i < text.len() && std.text.is_ascii_digit(text[i]) { i += 1 }
+    let whole = i > digits
+    let dotted = false
+    if i + 1 < text.len() && text[i] == '.' && std.text.is_ascii_digit(text[i + 1]) {
+        dotted = true
+        i += 1
+        while i < text.len() && std.text.is_ascii_digit(text[i]) { i += 1 }
+    }
+    if !whole && !dotted { return .None }
+    let value = js_parse_float(std.bytes.to_str(text[start..i]) ?? "")
+    let percent = i < text.len() && text[i] == '%'
+    at = if percent { i + 1 } else { i }
+    .Some(Unit { value, percent, dotted })
+}

@@ -1,0 +1,52 @@
+/// The wedge of an ellipse. Port of `element/src/ellipseArc.ts`; the point of an arc is `geo`'s to compute.
+namespace model
+
+/// A sweep this close to a full turn would draw as a slit.
+priv const ARC_TOLERANCE: f64 = 1e-6
+/// 12 o'clock.
+pub const DEFAULT_ELLIPSE_ARC_START: f64 = std.f64.PI * 3.0 / 2.0
+
+/// `getEllipseArc`: what an ellipse without an arc draws is all of it.
+pub fn Element.ellipse_arc(e: Element) -> EllipseArc {
+    e.arc ?? EllipseArc { start: DEFAULT_ELLIPSE_ARC_START, sweep: std.f64.TAU }
+}
+
+/// `getEllipseArcPoint`: the scene position at an angle of the arc, rotation applied.
+pub fn Element.ellipse_arc_point(e: Element, angle: f64) -> geo.Point {
+    let rx = e.width / 2.0
+    let ry = e.height / 2.0
+    let center = geo.pt(e.x + rx, e.y + ry)
+    let (sin, cos) = std.f64.sin_cos(angle)
+    geo.point_rotate_rads(geo.pt(center.x + rx * cos, center.y + ry * sin), center, e.angle)
+}
+
+pub fn is_partial_ellipse_arc(arc: Option<EllipseArc>) -> bool {
+    match arc {
+        .Some(a) => a.sweep < std.f64.TAU - ARC_TOLERANCE
+        .None => false
+    }
+}
+
+/// `normalizeEllipseArc`: start within a turn, sweep within a full one, or `.None` when the arc says nothing.
+pub fn normalize_ellipse_arc(arc: Option<EllipseArc>) -> Option<EllipseArc> {
+    let .Some(a) = arc else { return .None }
+    if !std.f64.is_finite(a.start) || !(a.sweep > 0.0) { return .None }
+    let start = (a.start % std.f64.TAU + std.f64.TAU) % std.f64.TAU
+    if a.sweep < std.f64.TAU - ARC_TOLERANCE { return .Some(EllipseArc { start, sweep: a.sweep }) }
+    if (start - DEFAULT_ELLIPSE_ARC_START).abs() < ARC_TOLERANCE { return .None }
+    .Some(EllipseArc { start, sweep: std.f64.TAU })
+}
+
+/// `flipEllipseArc`.
+pub fn flip_ellipse_arc(arc: EllipseArc, flip_x: bool, flip_y: bool) -> Option<EllipseArc> {
+    let start = arc.start
+    if flip_x { start = std.f64.PI - start - arc.sweep }
+    if flip_y { start = -start - arc.sweep }
+    normalize_ellipse_arc(.Some(EllipseArc { start, sweep: arc.sweep }))
+}
+
+/// `ellipseArcIncludesAngle`.
+pub fn ellipse_arc_includes_angle(arc: EllipseArc, angle: f64, tolerance: f64 = 1e-9) -> bool {
+    let from_start = ((angle - arc.start) % std.f64.TAU + std.f64.TAU) % std.f64.TAU
+    from_start <= arc.sweep + tolerance || from_start >= std.f64.TAU - tolerance
+}
