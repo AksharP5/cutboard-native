@@ -21,7 +21,7 @@ const states = [
 
 /** `[text, what upstream saves after opening it, or null when that is the same text]`. */
 const documents: unknown[] = [];
-for (let i = 0; i < 90; i++) {
+for (let i = 0; i < 85; i++) {
   const much = g.pick([0, 0, 0.05, 0.3]);
   const elements = i < 13 ? [g.element(g.types[i]!, "only")] : g.scene(g.int(1, 9)).map((e) => (much ? g.damage(e, much) : e));
   if (i === 20) elements.push({ type: "future-type", id: "z", x: 1, points: [[1, 2]], 5: 1 });

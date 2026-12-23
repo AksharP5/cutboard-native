@@ -1,0 +1,59 @@
+/// The middle of the side an arrow is bound to. Port of `getBindingSideMidPoint` of `element/src/binding.ts`.
+namespace shape
+
+/// Off the outline by this much, so that elbow arrows see a point beside the element rather than on it.
+const SIDE_OFFSET: f64 = 0.01
+
+/// The eight directions from the right, clockwise.
+const SIDE_DIRECTIONS: [geo.Point; 8] = [
+    geo.Point { x: 1.0, y: 0.0 }, geo.Point { x: 1.0, y: 1.0 }, geo.Point { x: 0.0, y: 1.0 }, geo.Point { x: -1.0, y: 1.0 },
+    geo.Point { x: -1.0, y: 0.0 }, geo.Point { x: -1.0, y: -1.0 }, geo.Point { x: 0.0, y: -1.0 }, geo.Point { x: 1.0, y: -1.0 },
+]
+
+/// `getShapeSideAdaptive`: which of the eight directions the fixed point is in. A rectangle's sides take 75 degrees
+/// each and its corners 15; it is the other way around for diamonds and ellipses.
+priv fn side_of(fixed: geo.Point, has_flat_sides: bool) -> u64 {
+    let angle = std.f64.atan2(fixed.y - 0.5, fixed.x - 0.5)
+    if angle < 0.0 { angle += 2.0 * std.f64.PI }
+    let degrees = angle * 180.0 / std.f64.PI
+    for k in 0..8 {
+        let half = if (k % 2 == 0) == has_flat_sides { 37.5 } else { 7.5 }
+        let center = 45.0 * k.to_f64()
+        if degrees >= center - half && degrees <= center + half { return k }
+    }
+    0
+}
+
+/// `getBindingSideMidPoint`: the middle of the side, corner or vertex of the bound element the binding is on, just
+/// off its outline.
+pub fn get_binding_side_mid_point(binding: model.Binding, scene: model.Scene) -> Option<geo.Point> {
+    let .Some(e) = bindable_element(binding.element_id, scene) else { return .None }
+    let round = e.ty is .Diamond | .Ellipse
+    if !round && !e.is_rectangular() { return .None }
+    let side = side_of(normalize_fixed_point(binding.fixed_point), !round)
+    let straight = side % 2 == 0
+    let p = if e.ty is .Ellipse {
+        ellipse_side(e, side)
+    } else if e.ty is .Diamond {
+        let outline = deconstruct_diamond_element(e)
+        if straight { outline.curves[side / 2].b } else { geo.point_center(outline.lines[side / 2].a, outline.lines[side / 2].b) }
+    } else {
+        let outline = deconstruct_rectanguloid_element(e)
+        let line = outline.lines[(side / 2 + 1) % 4]
+        let corner = outline.curves[(side / 2 + 2) % 4]
+        if straight { geo.point_center(line.a, line.b) } else { geo.point_center(corner.a, corner.d) }
+    }
+    let by = SIDE_DIRECTIONS[side].scale(if straight { SIDE_OFFSET } else { SIDE_OFFSET * 0.707 })
+    .Some(geo.point_rotate_rads(p.add(by), element_center_point(e, scene), e.angle))
+}
+
+priv fn ellipse_side(e: model.Element, side: u64) -> geo.Point {
+    let rx = e.width / 2.0
+    let ry = e.height / 2.0
+    let d = SIDE_DIRECTIONS[side]
+    if side % 2 == 1 {
+        let (sin, cos) = std.f64.sin_cos(std.f64.PI / 4.0)
+        d = geo.pt(d.x * cos, d.y * sin)
+    }
+    geo.pt(e.x + rx + rx * d.x, e.y + ry + ry * d.y)
+}

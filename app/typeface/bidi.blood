@@ -1,4 +1,386 @@
+/// The Unicode bidirectional algorithm, UAX #9, for one paragraph.
 namespace typeface
+
+/// Bytes `from..to` of a line that run in one direction.
 @derive(Copy)
 priv struct BidiRun { from: u64, to: u64, is_rtl: bool }
-priv fn bidi_runs(text: str, is_rtl: bool) -> Vec<BidiRun> { [BidiRun { from: 0, to: text.len(), is_rtl }] }
+
+priv const MAX_DEPTH: u32 = 125
+priv const NOWHERE: u32 = 0xFFFFFFFF
+
+/// The line's runs from left to right.
+priv fn bidi_runs(text: str, is_rtl: bool) -> Vec<BidiRun> {
+    let chars: Vec<u32> = []
+    let starts: Vec<u64> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let c = char_from(text, at)
+        chars.push(c)
+        starts.push(at)
+        at += char_len(c)
+    }
+    starts.push(at)
+    let base: u32 = if is_rtl { 1 } else { 0 }
+    let levels = bidi_levels(chars, base)
+    let runs: Vec<(u64, u64, u32)> = []
+    for i in 0..levels.len() {
+        if i > 0 && levels[i] == levels[i - 1] { runs[runs.len() - 1].1 = i + 1 } else { runs.push((i, i + 1, levels[i])) }
+    }
+    reverse_runs(mut runs)
+    [BidiRun { from: starts[r.0], to: starts[r.1], is_rtl: r.2 % 2 == 1 } for r in runs]
+}
+
+/// L2: reverses every stretch at or above each level, highest first.
+priv fn reverse_runs(mut runs: Vec<(u64, u64, u32)>) {
+    let level: u32 = 0
+    for r in runs { level = std.num.max(level, r.2) }
+    while level > 0 {
+        let i: u64 = 0
+        while i < runs.len() {
+            let end = i
+            while end < runs.len() && runs[end].2 >= level { end += 1 }
+            let low = i
+            let high = end
+            while low + 1 < high {
+                high -= 1
+                let kept = runs[low]
+                runs[low] = runs[high]
+                runs[high] = kept
+                low += 1
+            }
+            i = end + 1
+        }
+        level -= 1
+    }
+}
+
+/// P2 and P3: the direction the first strong character outside isolates asks for, `.None` without one.
+priv fn first_strong(kinds: Vec<u32>, matches: Vec<u32>, from: u64, to: u64) -> Option<u32> {
+    let i = from
+    while i < to {
+        match kinds[i] {
+            BIDI_L => return .Some(0)
+            BIDI_R | BIDI_AL => return .Some(1)
+            BIDI_LRI | BIDI_RLI | BIDI_FSI => {
+                if matches[i] == NOWHERE { return .None }
+                i = matches[i].to_u64()
+            }
+            _ => ()
+        }
+        i += 1
+    }
+    .None
+}
+
+/// BD9: for each isolate initiator the index of its end and the other way round.
+priv fn match_isolates(kinds: Vec<u32>) -> Vec<u32> {
+    let matches = Vec.filled(kinds.len(), NOWHERE)
+    let open: Vec<u32> = []
+    for i in 0..kinds.len() {
+        if is_isolate(kinds[i]) {
+            open.push(i.to_u32())
+        } else if kinds[i] == BIDI_PDI {
+            if open.is_empty() { continue }
+            let start = open[open.len() - 1]
+            open.truncate(open.len() - 1)
+            matches[start.to_u64()] = i.to_u32()
+            matches[i] = start
+        }
+    }
+    matches
+}
+
+@inline priv fn is_isolate(kind: u32) -> bool { kind == BIDI_LRI || kind == BIDI_RLI || kind == BIDI_FSI }
+
+@derive(Copy)
+priv struct Embedding { level: u32, override_: u32, is_isolate: bool }
+
+/// The embedding level of every character once a line has been cut after the last one.
+priv fn bidi_levels(chars: Vec<u32>, base: u32) -> Vec<u32> {
+    let kinds = [props(c).bidi() for c in chars]
+    let matches = match_isolates(kinds)
+    let levels = Vec.filled(chars.len(), base)
+    let resolved = kinds.clone()
+    explicit_levels(kinds, matches, base, mut levels, mut resolved)
+    let embedded = levels.clone()
+    each_sequence(embedded, kinds, matches, base) { order, before, after =>
+        resolve_weak(mut resolved, order, before)
+        resolve_brackets(chars, kinds, mut resolved, order, levels[order[0].to_u64()] % 2, before)
+        resolve_neutral(mut resolved, order, levels[order[0].to_u64()] % 2, before, after)
+        for at in order {
+            let i = at.to_u64()
+            // I1 and I2.
+            if levels[i] % 2 == 0 {
+                if resolved[i] == BIDI_R { levels[i] += 1 } else if resolved[i] == BIDI_AN || resolved[i] == BIDI_EN { levels[i] += 2 }
+            } else if resolved[i] != BIDI_R {
+                levels[i] += 1
+            }
+        }
+    }
+    // Characters the rules leave out go along with what is before them.
+    for i in 0..chars.len() {
+        if is_removed(kinds[i]) { levels[i] = if i > 0 { levels[i - 1] } else { base } }
+    }
+    // L1: separators, and space before them or at the end, are at the paragraph's level.
+    let is_trailing = true
+    let i = chars.len()
+    while i > 0 {
+        i -= 1
+        let kind = kinds[i]
+        if kind == BIDI_S || kind == BIDI_B {
+            is_trailing = true
+            levels[i] = base
+        } else if kind == BIDI_WS || is_isolate(kind) || kind == BIDI_PDI || is_removed(kind) {
+            if is_trailing { levels[i] = base }
+        } else {
+            is_trailing = false
+        }
+    }
+    levels
+}
+
+@inline priv fn is_removed(kind: u32) -> bool {
+    kind == BIDI_BN || kind == BIDI_LRE || kind == BIDI_RLE || kind == BIDI_LRO || kind == BIDI_RLO || kind == BIDI_PDF
+}
+
+/// X1 to X8.
+priv fn explicit_levels(kinds: Vec<u32>, matches: Vec<u32>, base: u32, mut levels: Vec<u32>, mut resolved: Vec<u32>) {
+    let stack: Vec<Embedding> = [Embedding { level: base, override_: BIDI_ON, is_isolate: false }]
+    let isolates_over: u32 = 0
+    let embeddings_over: u32 = 0
+    let isolates: u32 = 0
+    for i in 0..kinds.len() {
+        let kind = kinds[i]
+        let top = stack[stack.len() - 1]
+        if kind == BIDI_LRE || kind == BIDI_RLE || kind == BIDI_LRO || kind == BIDI_RLO {
+            let is_right = kind == BIDI_RLE || kind == BIDI_RLO
+            let level = if is_right { (top.level + 1) | 1 } else { (top.level + 2) & ~1u32 }
+            levels[i] = top.level
+            if level <= MAX_DEPTH && isolates_over == 0 && embeddings_over == 0 {
+                let override_ = if kind == BIDI_LRO { BIDI_L } else if kind == BIDI_RLO { BIDI_R } else { BIDI_ON }
+                stack.push(Embedding { level, override_, is_isolate: false })
+            } else if isolates_over == 0 {
+                embeddings_over += 1
+            }
+        } else if is_isolate(kind) {
+            levels[i] = top.level
+            if top.override_ != BIDI_ON { resolved[i] = top.override_ }
+            let is_right = kind == BIDI_RLI
+            if kind == BIDI_FSI {
+                let end = if matches[i] == NOWHERE { kinds.len() } else { matches[i].to_u64() }
+                is_right = first_strong(kinds, matches, i + 1, end) == .Some(1)
+            }
+            let level = if is_right { (top.level + 1) | 1 } else { (top.level + 2) & ~1u32 }
+            if level <= MAX_DEPTH && isolates_over == 0 && embeddings_over == 0 {
+                isolates += 1
+                stack.push(Embedding { level, override_: BIDI_ON, is_isolate: true })
+            } else {
+                isolates_over += 1
+            }
+        } else if kind == BIDI_PDI {
+            if isolates_over > 0 {
+                isolates_over -= 1
+            } else if isolates > 0 {
+                embeddings_over = 0
+                while !stack[stack.len() - 1].is_isolate { stack.truncate(stack.len() - 1) }
+                stack.truncate(stack.len() - 1)
+                isolates -= 1
+            }
+            let now = stack[stack.len() - 1]
+            levels[i] = now.level
+            if now.override_ != BIDI_ON { resolved[i] = now.override_ }
+        } else if kind == BIDI_PDF {
+            levels[i] = top.level
+            if isolates_over == 0 {
+                if embeddings_over > 0 {
+                    embeddings_over -= 1
+                } else if !top.is_isolate && stack.len() > 1 {
+                    stack.truncate(stack.len() - 1)
+                }
+            }
+        } else if kind == BIDI_B {
+            stack.truncate(1)
+            isolates_over = 0
+            embeddings_over = 0
+            isolates = 0
+            levels[i] = base
+        } else {
+            levels[i] = top.level
+            if kind != BIDI_BN && top.override_ != BIDI_ON { resolved[i] = top.override_ }
+        }
+    }
+}
+
+/// X9 and X10: calls `f` with the character indices of each isolating run sequence and the kinds at its two ends.
+priv fn each_sequence(
+    embedded: Vec<u32>, kinds: Vec<u32>, matches: Vec<u32>, base: u32, f: (Vec<u32>, u32, u32) -> (),
+) {
+    let kept: Vec<u32> = []
+    let position = Vec.filled(embedded.len(), NOWHERE)
+    for i in 0..embedded.len() {
+        if is_removed(kinds[i]) { continue }
+        position[i] = kept.len().to_u32()
+        kept.push(i.to_u32())
+    }
+    let done = Vec.filled(kept.len(), false)
+    let order: Vec<u32> = []
+    for start in 0..kept.len() {
+        if done[start] { continue }
+        let level = embedded[kept[start].to_u64()]
+        order.clear()
+        let at = start
+        let is_unclosed = false
+        loop {
+            while at < kept.len() && embedded[kept[at].to_u64()] == level && !done[at] {
+                done[at] = true
+                order.push(kept[at])
+                at += 1
+            }
+            let last = order[order.len() - 1].to_u64()
+            is_unclosed = false
+            if matches[last] == NOWHERE {
+                is_unclosed = is_isolate(kinds[last])
+                break
+            }
+            let partner = matches[last]
+            if partner.to_u64() < last { break }
+            at = position[partner.to_u64()].to_u64()
+            if done[at] { break }
+        }
+        let first = position[order[0].to_u64()].to_u64()
+        let before = if first == 0 { base } else { embedded[kept[first - 1].to_u64()] }
+        let last = position[order[order.len() - 1].to_u64()].to_u64()
+        let after = if is_unclosed || last + 1 >= kept.len() { base } else { embedded[kept[last + 1].to_u64()] }
+        f(order, std.num.max(before, level) % 2, std.num.max(after, level) % 2)
+    }
+}
+
+/// W1 to W7. `before` is 1 when what comes before the sequence runs right to left.
+priv fn resolve_weak(mut kinds: Vec<u32>, order: Vec<u32>, before: u32) {
+    let edge = if before == 1 { BIDI_R } else { BIDI_L }
+    let previous = edge
+    let strong = edge
+    for at in order {
+        let i = at.to_u64()
+        // W1.
+        if kinds[i] == BIDI_NSM { kinds[i] = if is_isolate(previous) || previous == BIDI_PDI { BIDI_ON } else { previous } }
+        previous = kinds[i]
+        // W2 and W3.
+        if kinds[i] == BIDI_L || kinds[i] == BIDI_R || kinds[i] == BIDI_AL { strong = kinds[i] }
+        if kinds[i] == BIDI_EN && strong == BIDI_AL { kinds[i] = BIDI_AN }
+    }
+    for at in order { if kinds[at.to_u64()] == BIDI_AL { kinds[at.to_u64()] = BIDI_R } }
+    let n = order.len()
+    for k in 1..n {
+        if k + 1 >= n { break }
+        let i = order[k].to_u64()
+        if kinds[i] != BIDI_ES && kinds[i] != BIDI_CS { continue }
+        let left = kinds[order[k - 1].to_u64()]
+        let right = kinds[order[k + 1].to_u64()]
+        if left == right && (left == BIDI_EN || left == BIDI_AN && kinds[i] == BIDI_CS) { kinds[i] = left }
+    }
+    let k: u64 = 0
+    while k < n {
+        if kinds[order[k].to_u64()] != BIDI_ET {
+            k += 1
+            continue
+        }
+        let end = k
+        while end < n && kinds[order[end].to_u64()] == BIDI_ET { end += 1 }
+        let touches = k > 0 && kinds[order[k - 1].to_u64()] == BIDI_EN || end < n && kinds[order[end].to_u64()] == BIDI_EN
+        if touches { for j in k..end { kinds[order[j].to_u64()] = BIDI_EN } }
+        k = end
+    }
+    strong = edge
+    for at in order {
+        let i = at.to_u64()
+        let kind = kinds[i]
+        if kind == BIDI_ES || kind == BIDI_CS || kind == BIDI_ET { kinds[i] = BIDI_ON }
+        if kind == BIDI_L || kind == BIDI_R { strong = kind }
+        if kind == BIDI_EN && strong == BIDI_L { kinds[i] = BIDI_L }
+    }
+}
+
+/// The direction a resolved kind counts as for neutrals: 0, 1, or 2 for none.
+@inline priv fn side_of(kind: u32) -> u32 {
+    if kind == BIDI_L { 0 } else if kind == BIDI_R || kind == BIDI_EN || kind == BIDI_AN { 1 } else { 2 }
+}
+
+@inline priv fn same_bracket(cp: u32) -> u32 { if cp == 0x2329 { 0x3008 } else if cp == 0x232A { 0x3009 } else { cp } }
+
+/// N0: bracket pairs take a direction from what they enclose.
+priv fn resolve_brackets(chars: Vec<u32>, original: Vec<u32>, mut kinds: Vec<u32>, order: Vec<u32>, level: u32, before: u32) {
+    let open: Vec<(u32, u64)> = []
+    let pairs: Vec<(u64, u64)> = []
+    for k in 0..order.len() {
+        let i = order[k].to_u64()
+        if kinds[i] != BIDI_ON { continue }
+        let .Some(b) = position_u32(BRACKETS, chars[i]) else { continue }
+        if BRACKET_OPENS[b] {
+            if open.len() == 63 { break }
+            open.push((same_bracket(BRACKET_PARTNER[b]), k))
+            continue
+        }
+        let j = open.len()
+        while j > 0 && open[j - 1].0 != same_bracket(chars[i]) { j -= 1 }
+        if j > 0 {
+            pairs.push((open[j - 1].1, k))
+            open.truncate(j - 1)
+        }
+    }
+    pairs.sort_by { a, b => a.0.cmp(b.0) }
+    for pair in pairs {
+        let found: u32 = 2
+        for k in pair.0 + 1..pair.1 {
+            let side = side_of(kinds[order[k].to_u64()])
+            if side == level {
+                found = side
+                break
+            }
+            if side != 2 { found = side }
+        }
+        if found == 2 { continue }
+        if found != level {
+            let context = before
+            let k = pair.0
+            while k > 0 {
+                k -= 1
+                let side = side_of(kinds[order[k].to_u64()])
+                if side != 2 {
+                    context = side
+                    break
+                }
+            }
+            if context != found { found = level }
+        }
+        let kind = if found == 1 { BIDI_R } else { BIDI_L }
+        for end in [pair.0, pair.1] {
+            kinds[order[end].to_u64()] = kind
+            let k = end + 1
+            while k < order.len() && original[order[k].to_u64()] == BIDI_NSM {
+                kinds[order[k].to_u64()] = kind
+                k += 1
+            }
+        }
+    }
+}
+
+/// N1 and N2.
+priv fn resolve_neutral(mut kinds: Vec<u32>, order: Vec<u32>, level: u32, before: u32, after: u32) {
+    let k: u64 = 0
+    let left = before
+    while k < order.len() {
+        let side = side_of(kinds[order[k].to_u64()])
+        if side != 2 {
+            left = side
+            k += 1
+            continue
+        }
+        let end = k
+        while end < order.len() && side_of(kinds[order[end].to_u64()]) == 2 { end += 1 }
+        let right = if end < order.len() { side_of(kinds[order[end].to_u64()]) } else { after }
+        let kind = if (if left == right { left } else { level }) == 1 { BIDI_R } else { BIDI_L }
+        for j in k..end { kinds[order[j].to_u64()] = kind }
+        k = end
+    }
+}

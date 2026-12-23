@@ -1,0 +1,33 @@
+/// What restoring a document needs measured or computed from shapes. `shape` provides it; a document without old
+/// arrow bindings, and restored without `refresh_dimensions`, asks for nothing but routes of broken elbow arrows.
+namespace model
+
+pub service RestoreGeometry {
+    /// The binding of `arrow`'s end from before bindings had a fixed point (the rest of `repairBinding` in
+    /// `data/restore.ts`): inside or orbit by `isPointInElement` of the tip, the focus point from
+    /// `projectFixedPointOntoDiagonal`, the ratio from `calculateFixedPointForNonElbowArrowBinding`. The arrow's
+    /// bindings are there with placeholder modes; `scene` holds the elements they name.
+    fn migrate_binding(arrow: Element, end: ArrowEnd, scene: Scene) -> Option<Binding>;
+    /// `refreshTextDimensions` of a text that is not a sticky note's label.
+    fn refresh_text_dimensions(text: Element, scene: Scene) -> Option<ElementUpdate>;
+    /// `getStickyNoteLayout`: what changes about the note, and about its label when it has one.
+    fn sticky_note_layout(note: Element, scene: Scene) -> StickyNoteLayout;
+    /// `updateElbowArrowPoints(arrow, .., { points: [[0, 0], last] })`.
+    fn route_elbow_arrow(arrow: Element, scene: Scene) -> Option<ElementUpdate>;
+}
+
+pub struct StickyNoteLayout { pub note: ElementUpdate, pub label: Option<ElementUpdate> = .None }
+
+pub const FIXED_POINT_BOUND: f64 = 10.0
+
+/// `normalizeFixedPoint`: finite, bounded, and never exactly in the middle, where arrow headings would flicker.
+pub fn normalize_fixed_point(p: Option<geo.Point>) -> geo.Point {
+    let .Some(ratio) = p else { return geo.pt(0.5001, 0.5001) }
+    if !ratio.is_finite() { return geo.pt(0.5001, 0.5001) }
+    geo.pt(off_center(ratio.x), off_center(ratio.y))
+}
+
+priv fn off_center(ratio: f64) -> f64 {
+    let bounded = geo.clamp(ratio, -FIXED_POINT_BOUND, FIXED_POINT_BOUND)
+    if (bounded - 0.5).abs() < 0.0001 { 0.5001 } else { bounded }
+}
