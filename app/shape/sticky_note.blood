@@ -198,6 +198,15 @@ pub fn get_sticky_note_layout(
     }
 }
 
+/// How a note is being resized.
+@derive(Copy)
+pub struct StickyNoteResize {
+    pub handle: TransformHandle
+    pub proportional: bool = false
+    pub from_center: bool = false
+    pub flip: bool = false
+}
+
 /// `getStickyNoteResizeIntent`: what a resize means for the note, from how it was when the gesture began. `container` has
 /// the requested geometry already.
 ///
@@ -209,11 +218,9 @@ pub fn get_sticky_note_resize_intent(
     container: model.Element,
     original: model.Element,
     original_label: Option<view model.Element>,
-    handle: TransformHandle,
-    proportional: bool,
-    from_center: bool,
-    flip: bool = false,
+    resize: StickyNoteResize,
 ) -> StickyNoteLayoutOptions {
+    let StickyNoteResize { handle, proportional, from_center, flip } = resize
     let is_note = original.ty is .StickyNote
     let base_height = if is_note { original.base_height } else { container.base_height }
     let original_width = if is_note { original.width } else { container.width }
@@ -267,6 +274,34 @@ pub fn lay_out_sticky_note(
         y: .Some(placed.y)
         angle: .Some(placed.angle)
     })
+}
+
+/// `updateStickyNoteLayout`: lays the note out and takes the arrows bound to it along, except those in
+/// `simultaneously_updated`, which change in the same gesture.
+pub fn update_sticky_note_layout(
+    mut scene: model.Scene,
+    container: u64,
+    text: Option<u64>,
+    options: StickyNoteLayoutOptions,
+    simultaneously_updated: Set<str>,
+    mut fonts: typeface.Fonts,
+) {
+    lay_out_sticky_note(mut scene, container, text, options, mut fonts)
+    if scene.elements[container].is_deleted { return }
+    let arrows: Vec<u64> = []
+    update_bound_elements(mut scene, container, simultaneously_updated, mut arrows)
+    wrap_arrow_labels(mut scene, arrows, mut fonts)
+}
+
+/// Wraps and places the labels of these arrows again: the ones `update_bound_elements` and its like collect in
+/// `labels`.
+pub fn wrap_arrow_labels(mut scene: model.Scene, arrows: [u64], mut fonts: typeface.Fonts) {
+    for arrow in arrows { handle_bind_text_resize(mut scene, arrow, BindTextResize {}, mut fonts) }
+}
+
+/// The label a note has or had: what is done to a note is done to a deleted label too.
+priv fn label_even_if_deleted(scene: model.Scene, note: u64) -> Option<u64> {
+    scene.position(model.get_bound_text_element_id(scene.elements[note]) ?? return .None)
 }
 
 /// What a note or label was like before its properties were changed.
@@ -345,9 +380,7 @@ priv fn StickyNotesBefore.changed_layout(before: StickyNotesBefore, note: model.
 pub fn sync_sticky_note_ink(mut scene: model.Scene, before: StickyNotesBefore) {
     for i in 0..scene.elements.len() {
         if !(scene.elements[i].ty is .StickyNote) || scene.elements[i].is_deleted { continue }
-        // A deleted label counts here: undoing its deletion must bring back the same ink.
-        let .Some(id) = model.get_bound_text_element_id(scene.elements[i]) else { continue }
-        let .Some(t) = scene.position(id) else { continue }
+        let .Some(t) = label_even_if_deleted(scene, i) else { continue }
         if scene.elements[t].stroke_color == scene.elements[i].stroke_color { continue }
         let note_wins = model.is_transparent(scene.elements[t].stroke_color)
             || before.changed_ink(scene.elements[i]) && !before.changed_ink(scene.elements[t])
@@ -377,7 +410,7 @@ pub fn relayout_sticky_notes(
     }
     let laid_out: Vec<u64> = []
     for note in notes {
-        let text = bound_text_position_in_scene(scene, note)
+        let text = label_even_if_deleted(scene, note)
         if before is .Some(was) {
             let label: Option<view model.Element> = if text is .Some(t) { scene.elements.get_view(t) } else { .None }
             if !was.changed_layout(scene.elements[note], label) { continue }

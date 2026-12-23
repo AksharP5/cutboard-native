@@ -3,6 +3,10 @@ import { cut, elementMaker, type AnyElement } from "./shape-scene";
 import { withBrowserText } from "./text-metrics";
 import { CONTAINERS, FAMILIES, brief, changed, differences, labelled, round, staleText, words } from "./text-scene";
 
+const { bind, fixedPoint } = await import("./arrows-scene");
+// That module runs upstream as in production; new elements here count up as in its tests.
+process.env.MODE = "test";
+delete process.env.PROD;
 const T = await import("@excalidraw/element/textElement");
 const N = await import("@excalidraw/element/newElement");
 const S = await import("@excalidraw/element/stickyNote");
@@ -190,6 +194,26 @@ const suites = await withBrowserText(() => {
     };
   });
 
+  const bound = many(120, (i) => {
+    const m = make();
+    const { container, label } = labelled(r, m, "stickynote");
+    const arrows = many(r.int(1, 3), () => {
+      const pair = labelled(r, m, "arrow");
+      if (r.next() < 0.4) pair.container.boundElements = null;
+      const mode = r.pick(["orbit", "orbit", "inside"]);
+      bind(pair.container, r.pick(["startBinding", "endBinding"] as const), container, fixedPoint(r, mode), mode);
+      return pair;
+    });
+    const along = i % 3 === 0 ? arrows[0]!.container.id : null;
+    return {
+      along,
+      ...changed([container, label, ...arrows.flatMap((p) => (p.container.boundElements ? [p.container, p.label] : [p.container]))], (scene, by) => {
+        if (along === null) T.redrawTextBoundingBox(by.get(label.id), by.get(container.id), scene);
+        else S.updateStickyNoteLayout(by.get(container.id), scene, { baseHeight: 150, anchor: "bottom", bindings: { simultaneouslyUpdated: [by.get(along)] } });
+      }),
+    };
+  });
+
   const hashes = many(20, (i) => {
     const nonces = many(i, () => r.int(0, 2 ** 31 - 1));
     const text = words(r, i) + "\u{1F600}";
@@ -197,7 +221,7 @@ const suites = await withBrowserText(() => {
   });
   return {
     text_layout: { places, redraws, resizes, angles, news, refreshes, hashes },
-    sticky_notes: { layouts, intents, relayouts, colors, minSizes, papers, offsets, footers },
+    sticky_notes: { layouts, intents, relayouts, colors, minSizes, papers, offsets, footers, bound },
   };
 });
 for (const [name, suite] of Object.entries(suites)) writeFixture("shape", name, suite);

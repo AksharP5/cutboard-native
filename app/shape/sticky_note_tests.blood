@@ -64,8 +64,9 @@ test "a resize of a note means what it does upstream" {
             let flags = at(c, "flags")?
             let handle = handle_named(at(c, "handle")?.as_str()) ?? .N
             let options = get_sticky_note_resize_intent(
-                element_from(at(c, "container")?)?, element_from(at(c, "original")?)?, labels.get_view(0), handle,
-                flag_of(nth(flags, 0)?), flag_of(nth(flags, 1)?), flag_of(nth(flags, 2)?)
+                element_from(at(c, "container")?)?, element_from(at(c, "original")?)?, labels.get_view(0), StickyNoteResize {
+                    handle, proportional: flag_of(nth(flags, 0)?), from_center: flag_of(nth(flags, 1)?), flip: flag_of(nth(flags, 2)?)
+                }
             )
             r.same_list("intent $i", [options.base_height ?? std.f64.NAN, options.base_font_size ?? std.f64.NAN], at(c, "out")?, 0.0)
             r.same("intent $i anchor", anchor_name(options.anchor), str_of(at(c, "anchor")?))
@@ -75,7 +76,7 @@ test "a resize of a note means what it does upstream" {
     }
 }
 
-fn apply_edit(mut scene: model.Scene, edit: std.json.Value) fails { NotFound, std.json.Bad } {
+fn apply_edit(mut scene: model.Scene, edit: std.json.Value) fails { NotFound } {
     let i = scene.position(str_of(at(edit, "id")?)) ?? fail NotFound {}
     let update = at(edit, "update")?
     if update.get_view("strokeColor") is .Some(v) { scene.elements[i].stroke_color = str_of(v) }
@@ -118,6 +119,32 @@ test "changed notes share one ink and are laid out again only when needed" {
         }
         r.verify()
         assert list.len() == 110
+    }
+}
+
+test "a note that is laid out takes its arrows and their labels along" {
+    provide { std.sys.SystemFs } {
+        let cases = read_fixture("sticky_notes")?
+        let fonts = open_test_fonts()?
+        defer fonts.close()
+        let list = at(cases, "bound")?
+        let r = Report {}
+        for i in 0..list.len() {
+            let c = nth(list, i)?
+            let before = elements_from(at(c, "before")?)?
+            let scene = model.Scene.new(before.clone())
+            if at(c, "along")?.is_null() {
+                let _ = redraw_text_bounding_box(mut scene, 1, .Some(0), mut fonts)
+            } else {
+                let along: Set<str> = Set.new()
+                along.insert(str_of(at(c, "along")?))
+                let options = StickyNoteLayoutOptions { base_height: .Some(150.0), anchor: .Bottom }
+                update_sticky_note_layout(mut scene, 0, bound_text_position_in_scene(scene, 0), options, along, mut fonts)
+            }
+            r.same_scene("bound $i", scene, before, at(c, "after")?, WIDTH_SLACK)
+        }
+        r.verify()
+        assert list.len() == 120
     }
 }
 
