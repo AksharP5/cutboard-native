@@ -48,14 +48,17 @@ priv fn ring(mut p: geo.Path, x0: f64, y0: f64, x1: f64, y1: f64, reversed: bool
     p.close()
 }
 
-/// The two passes a sketched line is drawn with.
+/// The two passes rough.js draws a line with, the second half as far off.
 priv fn sketch_line(mut p: geo.Path, mut d: Dice, x0: f64, y0: f64, x1: f64, y1: f64, rough: f64) {
-    for _ in 0..2 {
-        p.move_to(x0 + roll(mut d, -rough, rough), y0 + roll(mut d, -rough, rough))
+    for off in [rough, rough / 2.0] {
+        let t = roll(mut d, 0.2, 0.4)
+        let bx = roll(mut d, -rough, rough) * (y1 - y0) / 200.0
+        let by = roll(mut d, -rough, rough) * (x0 - x1) / 200.0
+        p.move_to(x0 + roll(mut d, -off, off), y0 + roll(mut d, -off, off))
         p.cubic_to(
-            x0 + (x1 - x0) * 0.4 + roll(mut d, -rough, rough), y0 + (y1 - y0) * 0.4 + roll(mut d, -rough, rough),
-            x0 + (x1 - x0) * 0.7 + roll(mut d, -rough, rough), y0 + (y1 - y0) * 0.7 + roll(mut d, -rough, rough),
-            x1 + roll(mut d, -rough, rough), y1 + roll(mut d, -rough, rough),
+            bx + x0 + (x1 - x0) * t + roll(mut d, -off, off), by + y0 + (y1 - y0) * t + roll(mut d, -off, off),
+            bx + x0 + 2.0 * (x1 - x0) * t + roll(mut d, -off, off), by + y0 + 2.0 * (y1 - y0) * t + roll(mut d, -off, off),
+            x1 + roll(mut d, -off, off), y1 + roll(mut d, -off, off),
         )
     }
 }
@@ -67,14 +70,14 @@ priv fn sketch_box(mut d: Dice, w: f64, h: f64, color: Color) -> List {
     while at < w + h {
         let x0 = least(at, w)
         let y1 = least(at, h)
-        sketch_line(mut fill, mut d, x0, at - x0, at - y1, y1, 1.0)
+        sketch_line(mut fill, mut d, x0, at - x0, at - y1, y1, 2.0)
         at += 11.0
     }
     let edge = geo.Path.new()
-    sketch_line(mut edge, mut d, 0.0, 0.0, w, 0.0, 1.5)
-    sketch_line(mut edge, mut d, w, 0.0, w, h, 1.5)
-    sketch_line(mut edge, mut d, w, h, 0.0, h, 1.5)
-    sketch_line(mut edge, mut d, 0.0, h, 0.0, 0.0, 1.5)
+    sketch_line(mut edge, mut d, 0.0, 0.0, w, 0.0, 2.0)
+    sketch_line(mut edge, mut d, w, 0.0, w, h, 2.0)
+    sketch_line(mut edge, mut d, w, h, 0.0, h, 2.0)
+    sketch_line(mut edge, mut d, 0.0, h, 0.0, 0.0, 2.0)
     let l = List.new()
     l.stroke(fill, StrokeStyle.round(1.0), color)
     l.stroke(edge, StrokeStyle.round(2.0), Color.rgb(30, 30, 30))

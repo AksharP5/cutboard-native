@@ -5,9 +5,10 @@ namespace raster
 priv const FX: i32 = 12
 priv const ONE: i32 = 4096
 /// How far a flattened curve may stray from the real one, in device pixels.
-priv const TOLERANCE: f64 = 0.05
+priv const TOLERANCE: f64 = 0.1
 /// Rows a worker draws at a time. A shape's edges are grouped by the bands they cross.
-priv const BAND: i32 = 16
+priv const BAND_SHIFT: i32 = 3
+priv const BAND: i32 = 8
 
 @derive(Copy)
 priv struct Edge { x0: i32, y0: i32, x1: i32, y1: i32 }
@@ -127,7 +128,23 @@ priv fn bend(p0: geo.Point, c1: geo.Point, c2: geo.Point, p: geo.Point) -> f64 {
     let ay = p0.y - 2.0 * c1.y + c2.y
     let bx = c1.x - 2.0 * c2.x + p.x
     let by = c1.y - 2.0 * c2.y + p.y
-    std.f64.sqrt(most(ax * ax + ay * ay, bx * bx + by * by))
+    let whole = most(ax * ax + ay * ay, bx * bx + by * by)
+    if whole <= 1.0 { return std.f64.sqrt(whole) }
+    // A curve that never turns far from its chord, as sketched lines are, mostly speeds up and slows down along it.
+    // That takes no steps: only the part across the direction of travel, which leaves the chord by `turn` at most.
+    let dx = p.x - p0.x
+    let dy = p.y - p0.y
+    let u0 = (c1.x - p0.x) * dx + (c1.y - p0.y) * dy
+    let u1 = (c2.x - c1.x) * dx + (c2.y - c1.y) * dy
+    let u2 = (p.x - c2.x) * dx + (p.y - c2.y) * dy
+    if !(u0 > 0.0 && u1 > 0.0 && u2 > 0.0) { return std.f64.sqrt(whole) }
+    let turn = most(
+        std.f64.abs((c1.x - p0.x) * dy - (c1.y - p0.y) * dx) / u0,
+        most(std.f64.abs((c2.x - c1.x) * dy - (c2.y - c1.y) * dx) / u1, std.f64.abs((p.x - c2.x) * dy - (p.y - c2.y) * dx) / u2),
+    )
+    let across = most(std.f64.abs(ax * dy - ay * dx), std.f64.abs(bx * dy - by * dx))
+    let along = most(std.f64.abs(ax * dx + ay * dy), std.f64.abs(bx * dx + by * dy))
+    least(std.f64.sqrt(whole), (across + along * turn) / std.f64.sqrt(dx * dx + dy * dy))
 }
 
 /// Curves needing more steps than this are halved first, so parts outside the viewport cost one line.
