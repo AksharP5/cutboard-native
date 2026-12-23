@@ -220,7 +220,8 @@ export class Recorder {
       }
       if (phase === "move") {
         fireEvent.pointerMove(canvas, event);
-        if (device !== "touch") fireEvent.mouseMove(canvas, { ...event, button: 0 });
+        // What `mousemove` does. The event itself would become a second `pointermove`, as jsdom has pepjs.
+        if (device !== "touch") Object.assign(h.app.viewport.lastPosition, { x, y });
         else fireEvent.touchMove(canvas, { touches: this.touches(touch), changedTouches: [touch] });
       }
       if (phase === "up") {

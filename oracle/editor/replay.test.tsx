@@ -1,7 +1,6 @@
 /** Records the suites named in `REPLAY_SUITES` into `REPLAY_OUT`. Started by `run.ts`. */
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
-import { charWidth, setCustomTextMetricsProvider } from "@excalidraw/element";
-import type { FontString } from "@excalidraw/element/types";
+import { setCustomTextMetricsProvider } from "@excalidraw/element";
 
 import { record } from "./recorder";
 
@@ -20,7 +19,6 @@ for (const suite of process.env.REPLAY_SUITES!.split(",")) {
         const width = known[key];
         if (width !== undefined) return width;
         missing.add(key);
-        charWidth.clearCache(font as FontString);
         return text.length * parseFloat(font) * 0.5;
       },
     });
