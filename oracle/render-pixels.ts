@@ -16,7 +16,7 @@ import { isElementInViewport, updateImageCache } from "@excalidraw/element";
 
 import { createNativeCanvas, renderEnvironment } from "../engine/upstream";
 import { rng, writeFixture } from "./fixture";
-import { inBrowser } from "./typeface-browser";
+import { inBrowser, upstreamFaces } from "./typeface-browser";
 import { randomScene, sceneMaker } from "./render-scene";
 
 const isFixture = process.argv[2] === "fixture";
@@ -93,6 +93,10 @@ async function drawUpstream(doc: any, view: View) {
   return canvas;
 }
 
+const systemFonts = [resolve(import.meta.dir, "../upstream/excalidraw/scripts/woff2/assets/LiberationSans-Regular-2048.ttf")];
+/** Upstream leaves Helvetica to the system. Here as in the app that is Liberation Sans. */
+const faces = [...upstreamFaces, ...upstreamFaces.filter((face) => face.family === "Liberation Sans").map((face) => ({ ...face, family: "Helvetica" }))];
+
 /** The pictures of all cases by upstream's renderer in headless Chromium. */
 async function drawInBrowser(): Promise<Uint8Array[]> {
   const built = await Bun.build({
@@ -108,7 +112,7 @@ async function drawInBrowser(): Promise<Uint8Array[]> {
         script.src = "file://${directory}/page.js"; script.onload = resolve; script.onerror = reject;
         document.head.append(script);
       });
-      return await globalThis.drawCases(input);`);
+      return await globalThis.drawCases(input);`, faces, systemFonts);
     return pictures.map((picture) => Buffer.from(picture, "base64"));
   } finally {
     rmSync(directory, { recursive: true, force: true });
@@ -116,12 +120,8 @@ async function drawInBrowser(): Promise<Uint8Array[]> {
 }
 
 if (isFixture) {
-  const fixture = [];
-  for (const { name, doc, view } of cases) {
-    const picture = (await drawUpstream(doc, view)).toBuffer("image/png").toString("base64");
-    fixture.push({ name, doc, view, picture });
-  }
-  writeFixture("render", "pictures", fixture);
+  const pictures = await drawInBrowser();
+  writeFixture("render", "pictures", cases.map((c, i) => ({ ...c, picture: Buffer.from(pictures[i]!).toString("base64") })));
   process.exit(0);
 }
 

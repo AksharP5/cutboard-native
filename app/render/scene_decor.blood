@@ -17,32 +17,6 @@ pub fn get_link_handle_from_coords(b: geo.Bounds, angle: f64, zoom: f64) -> geo.
     geo.Bounds { x1: p.x - size / 2.0, y1: p.y - size / 2.0, x2: p.x + size / 2.0, y2: p.y + size / 2.0 }
 }
 
-/// `isElementLink`: whether a link leads to an element of a drawing. Upstream asks for its own host; here that is
-/// excalidraw.com or this app.
-pub fn is_element_link(url: str) -> bool {
-    let start = url.find("://") ?? return false
-    let scheme = url[0..start]
-    let rest = url[start + 3..url.len()]
-    let text: [u8] = rest
-    let host_end = rest.len()
-    for i in 0..text.len() {
-        if text[i] == '/' || text[i] == '?' || text[i] == '#' {
-            host_end = i
-            break
-        }
-    }
-    if rest[0..host_end] != "excalidraw.com" && !scheme.starts_with("cutboard") { return false }
-    let query_start = rest.find("?") ?? return false
-    let query_end = rest.find("#") ?? rest.len()
-    if query_end < query_start { return false }
-    let query = rest[query_start + 1..query_end].clone()
-    for pair in query.split("&") {
-        let name = pair[0..pair.find("=") ?? pair.len()]
-        if name == model.ELEMENT_LINK_KEY { return true }
-    }
-    false
-}
-
 priv const EXTERNAL_LINK_ICON: str = "M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6M15 3L21 3L21 9M10 14L21 3"
 priv const ELEMENT_LINK_ICON: str = "M12 9v-3.586a1 1 0 0 1 1.707 -.707l6.586 6.586a1 1 0 0 1 0 1.414l-6.586 6.586a1 1 0 0 1 -1.707 -.707v-3.586h-6v-6h6zM3 9v6"
 
@@ -57,7 +31,7 @@ fn StaticScene.push_link(
     let slot = s.drawings.find(e.id, .Link)
     let k = s.grid.k()
     let box = get_link_handle_from_coords(shape.get_element_absolute_coords(e, scene).bounds(), e.angle, s.grid.zoom)
-    let is_element = is_element_link(link)
+    let is_element = shape.is_element_link(link, input.location)
     let size = box.width() * k
     let h = shape.KeyHash {}
     h.flag(is_element)

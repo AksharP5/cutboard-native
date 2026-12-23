@@ -1,4 +1,4 @@
-/// The scenes of `oracle/render-pixels.ts`, drawn here and by upstream's renderer on Skia.
+/// The scenes of `oracle/render-pixels.ts`, drawn here and by upstream's renderer in Chromium.
 namespace render
 
 struct PictureCase { name: str, scene: model.Scene, images: ImageCache, state: model.AppState, dpr: f64, picture: Vec<u8> }
@@ -79,13 +79,14 @@ test "scenes look as upstream draws them" {
         let count: u64 = 0
         for c in load_pictures()? {
             let canvas = Canvas.new()
-            let input = SceneInput { dpr: c.dpr, clock: shape.LocalTime { now: 1.8e12 } }
+            let input = SceneInput { dpr: c.dpr, location: "", clock: shape.LocalTime { now: 1.8e12 } }
             let _ = canvas.paint(c.scene, c.state, input, mut fonts, c.images)
             let theirs = image.decode(c.picture, image.Caps.default())?
             let ours = canvas.picture.to_straight()
             assert ours.len() == theirs.pixels.len()
             let (mean, far) = difference(ours, theirs.pixels)
-            if mean > 3.0 || far > 8.0 { wrong.push("${c.name}: mean $mean, far $far") }
+            let (most_mean, most_far) = if c.name.starts_with("text") || c.name.starts_with("sticky") || c.name.starts_with("grid") { (0.5f64, 3.0f64) } else { (4.5f64, 10.0f64) }
+            if mean > most_mean || far > most_far { wrong.push("${c.name}: mean $mean, far $far") }
             count += 1
         }
         for line in wrong { std.sys.Stdio.write_out("$line\n")? }

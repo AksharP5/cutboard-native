@@ -1,17 +1,19 @@
 /// Repairing the picture must leave the pixels a full repaint would.
 namespace render
 
-/// How many pixels differ, and the most any channel does.
+/// How many pixels differ by more than rounding, and the most any channel does.
 priv fn unlike(a: raster.Pixels, b: raster.Pixels) -> (u64, i32) {
     let count: u64 = 0
     let most: i32 = 0
     for i in 0..a.data.len() / 4 {
         if std.bytes.load_u32_le(a.data, i * 4) == std.bytes.load_u32_le(b.data, i * 4) { continue }
-        count += 1
+        let off: i32 = 0
         for k in 0..4 {
             let d = a.data[i * 4 + k].to_i32() - b.data[i * 4 + k].to_i32()
-            most = std.num.max(most, if d < 0 { -d } else { d })
+            off = std.num.max(off, if d < 0 { -d } else { d })
         }
+        if off > 1 { count += 1 }
+        most = std.num.max(most, off)
     }
     (count, most)
 }
