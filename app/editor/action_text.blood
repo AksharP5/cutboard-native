@@ -1,7 +1,267 @@
-/// What actions do to texts and their containers. Port of `actionBoundText.tsx`, `actionTextAutoResize.ts`,
-/// `actionToggleWrap.ts` and `App.wrap.ts`.
+/// What actions do to texts and their containers. Port of `actionBoundText.tsx` and `actionTextAutoResize.ts`;
+/// `text_wrap.blood` has the toggle that goes back and forth between them.
 namespace editor
 
-priv struct WrapMemory { x: u64 = 0 }
+pub fn action_text(mut e: Editor, move action: Action) -> ActionResult {
+    match action {
+        .Do(.UnbindText) => {
+            unbind_selected_texts(mut e)
+            .Done(.Immediately)
+        }
+        .Do(.BindText) => bind_selected_text(mut e)
+        .Do(.WrapTextInContainer) => {
+            let texts = [i for i in e.selection() if is_free_text(e.scene.elements[i])]
+            e.state.selected_element_ids = wrap_texts_in_containers(mut e, texts)
+            .Done(.Immediately)
+        }
+        .Do(.ToggleWrap) => toggle_wrap(mut e)
+        .Do(.AutoResize) => toggle_auto_resize(mut e, .None)
+        .AutoResize { element } => toggle_auto_resize(mut e, element)
+        _ => .Unavailable
+    }
+}
 
-pub fn action_text(mut e: Editor, move action: Action) -> ActionResult { .Unavailable }
+/// `unbindTextFromContainer`: frees the label as it shows, wrapped the same at a fixed width, and gives the container
+/// back the height it had without it.
+priv fn unbind_text_from_container(mut e: Editor, container: u64, text: u64) {
+    let height = e.text_editor.heights.lookup(e.scene.elements[container].id)
+    e.text_editor.heights.remove(e.scene.elements[container].id)
+    let at = shape.compute_bound_text_position(e.scene.elements[container], e.scene.elements[text])
+    let _ = e.scene.mutate(text, model.ElementUpdate {
+        container_id: .Some(.None)
+        auto_resize: .Some(false)
+        base_font_size: .Some(.None)
+        x: .Some(at.x)
+        y: .Some(at.y)
+        label_position: .Some(.None)
+    })
+    if e.scene.elements[container].bound_elements is .Some(bound) {
+        let rest = [b.clone() for b in bound if b.id != e.scene.elements[text].id]
+        let _ = e.scene.mutate(container, model.ElementUpdate { bound_elements: .Some(.Some(move rest)) })
+    }
+    if e.scene.elements[container].ty is .StickyNote {
+        let label = shape.bound_text_position_in_scene(e.scene, container)
+        shape.update_sticky_note_layout(mut e.scene, container, label, shape.StickyNoteLayoutOptions {}, Set.new(), mut e.fonts)
+    } else if height is .Some(h) {
+        if h != 0.0 { let _ = e.scene.mutate(container, model.ElementUpdate { height: .Some(h) }) }
+    }
+}
+
+priv fn unbind_selected_texts(mut e: Editor) {
+    let freed = e.selection()
+    for i in e.selection() {
+        let .Some(text) = e.label_position(i) else { continue }
+        freed.push(text)
+        unbind_text_from_container(mut e, i, text)
+    }
+    show_selected(mut e, freed)
+}
+
+/// `getSelectionStateForElements`, as the state of an action.
+priv fn show_selected(mut e: Editor, elements: [u64]) {
+    let Selection { ids, groups, editing_group } = selection_of(e.scene, elements, e.state.editing_group_id, false)
+    e.state.selected_element_ids = move ids
+    e.state.selected_group_ids = move groups
+    e.state.editing_group_id = move editing_group
+    e.refresh_linear_element_editor()
+}
+
+priv fn bind_selected_text(mut e: Editor) -> ActionResult {
+    let selected = e.selection()
+    if !can_bind_selected_text(e, selected) { return .Nothing }
+    let text_is_first = e.scene.elements[selected[0]].ty is .Text && e.scene.elements[selected[1]].is_text_bindable_container()
+    if text_is_first { bind_text_to_container(mut e, selected[0], selected[1]) } else { bind_text_to_container(mut e, selected[1], selected[0]) }
+    .Done(.Immediately)
+}
+
+/// `getStickyNoteInk`: a note and its label share one colour. The one the text was given wins, unless it is
+/// transparent.
+priv fn sticky_note_ink(text: model.Element, container: model.Element) -> Option<str> {
+    if !(container.ty is .StickyNote) { return .None }
+    .Some(if model.is_transparent(text.stroke_color) { container.stroke_color.clone() } else { text.stroke_color.clone() })
+}
+
+/// `bindTextToContainer`: makes the text the label of a container without one, and selects the container.
+priv fn bind_text_to_container(mut e: Editor, text: u64, container: u64) {
+    let c = e.scene.elements[container]
+    let t = e.scene.elements[text]
+    let text_id = t.id.clone()
+    let container_id = c.id.clone()
+    let ink = sticky_note_ink(t, c)
+    let is_arrow = c.ty is .Arrow
+    let update = model.ElementUpdate {
+        container_id: .Some(.Some(container_id.clone()))
+        vertical_align: .Some(.Middle)
+        text_align: .Some(.Center)
+        auto_resize: .Some(true)
+        angle: .Some(if is_arrow { 0.0 } else { c.angle })
+        label_position: .Some(if is_arrow { .Some(shape.DEFAULT_BOUND_TEXT_LABEL_POSITION) } else { .None })
+    }
+    if ink is .Some(color) {
+        update.base_font_size = .Some(.Some(model.normalize_sticky_note_font_size(t.base_font_size ?? t.font_size)))
+        update.stroke_color = .Some(color.clone())
+    }
+    let bound = c.bound_elements.clone() ?? []
+    bound.push(model.BoundElement { ty: .Text, id: text_id.clone(), type_first: true })
+    let _ = e.scene.mutate(text, move update)
+    let _ = e.scene.mutate(container, model.ElementUpdate { bound_elements: .Some(.Some(move bound)), stroke_color: move ink })
+    let height = e.scene.elements[container].height
+    let _ = shape.redraw_text_bounding_box(mut e.scene, text, .Some(container), mut e.fonts)
+    e.text_editor.heights.insert(container_id.clone(), height)
+    push_text_above_container(mut e.scene, container_id, text_id)
+    if e.scene.position(container_id) is .Some(c) { show_selected(mut e, [c]) }
+}
+
+/// `pushTextAboveContainer`.
+priv fn push_text_above_container(mut scene: model.Scene, container: str, text: str) { move_beside(mut scene, text, container, 1) }
+
+/// `pushContainerBelowText`.
+priv fn push_container_below_text(mut scene: model.Scene, container: str, text: str) { move_beside(mut scene, container, text, 0) }
+
+/// Moves an element to just below (0) or above (1) another. Both get new indices if need be.
+priv fn move_beside(mut scene: model.Scene, moved: str, other: str, above: u64) {
+    let .Some(from) = scene.position(moved) else { return }
+    let .Some(to) = scene.position(other) else { return }
+    let order: Vec<u64> = Vec.with_capacity(scene.elements.len())
+    for i in 0..scene.elements.len() {
+        if i == from { continue }
+        if i == to && above == 0 { order.push(from) }
+        order.push(i)
+        if i == to && above == 1 { order.push(from) }
+    }
+    let ids: Set<str> = Set.new()
+    ids.insert(moved.clone())
+    ids.insert(other.clone())
+    model.permute(mut scene.elements, order)
+    model.sync_moved_indices(mut scene.elements, ids, mut scene.env)
+    scene.replace_all_elements(std.mem.take(mut scene.elements))
+}
+
+/// `wrapTextsInContainers`: puts each of the free texts into a rectangle of its own, and returns the ids of those.
+priv fn wrap_texts_in_containers(mut e: Editor, texts: [u64]) -> Set<str> {
+    let ids: Set<str> = Set.new()
+    let text_ids = [e.scene.elements[i].id.clone() for i in texts]
+    for id in text_ids {
+        let .Some(i) = e.scene.position(id) else { continue }
+        ids.insert(wrap_text_in_container(mut e, i))
+    }
+    ids
+}
+
+priv fn wrap_text_in_container(mut e: Editor, text: u64) -> str {
+    let t = e.scene.elements[text]
+    let text_id = t.id.clone()
+    let bound = t.bound_elements.clone() ?? []
+    let arrows = [b.id.clone() for b in bound if b.ty is .Arrow]
+    bound.push(model.BoundElement { ty: .Text, id: text_id.clone() })
+    let made = model.Element {
+        ty: .Rectangle
+        bound_elements: .Some(move bound)
+        angle: t.angle
+        stroke_color: t.stroke_color.clone()
+        roundness: .Some(model.Roundness { ty: model.ROUNDNESS_ADAPTIVE_RADIUS })
+        x: t.x - model.BOUND_TEXT_PADDING
+        y: t.y - model.BOUND_TEXT_PADDING
+        width: shape.compute_container_dimension_for_bound_text(t.width, .Rectangle)
+        height: shape.compute_container_dimension_for_bound_text(t.height, .Rectangle)
+        group_ids: t.group_ids.clone()
+        frame_id: t.frame_id.clone()
+    }
+    let container = model.new_element(move made, mut e.scene.env)
+    let id = container.id.clone()
+    for arrow in arrows {
+        let .Some(a) = e.scene.position(arrow) else { continue }
+        let x = e.scene.elements[a]
+        if x.start_binding.is_none() && x.end_binding.is_none() { continue }
+        let start = moved_binding(x.start_binding, text_id, id)
+        let end = moved_binding(x.end_binding, text_id, id)
+        let _ = e.scene.mutate(a, model.ElementUpdate { start_binding: .Some(move start), end_binding: .Some(move end) })
+    }
+    let _ = e.scene.mutate(text, model.ElementUpdate {
+        container_id: .Some(.Some(id.clone()))
+        vertical_align: .Some(.Middle)
+        bound_elements: .Some(.None)
+        text_align: .Some(.Center)
+        auto_resize: .Some(true)
+    })
+    e.scene.push(move container)
+    redraw_label(mut e, text, e.scene.elements.len() - 1)
+    push_container_below_text(mut e.scene, id, text_id)
+    id
+}
+
+/// The binding with what was bound to `from` bound to `to`.
+priv fn moved_binding(binding: Option<model.Binding>, from: str, to: str) -> Option<model.Binding> {
+    let b = binding.clone() ?? return .None
+    if b.element_id == from { b.element_id = to.clone() }
+    .Some(move b)
+}
+
+/// How much wider than its text a text gets that is to keep its width (`KEPT_TEXT_WIDTH_SLACK`), so that it does not
+/// wrap right away in an editor that measures a little differently.
+priv const KEPT_TEXT_WIDTH_SLACK: f64 = 1.0
+
+/// `actionTextAutoResize`: the given text, or else the free texts of the selection, grow with what is typed again if
+/// any of them wraps, and otherwise keep the width they have.
+priv fn toggle_auto_resize(mut e: Editor, element: Option<str>) -> ActionResult {
+    let targets: Vec<u64> = []
+    if e.find(element) is .Some(i) { if is_free_text(e.scene.elements[i]) { targets.push(i) } }
+    if targets.is_empty() { targets = [i for i in e.selection() if is_free_text(e.scene.elements[i])] }
+    if targets.is_empty() { return .Nothing }
+    let auto_resize = targets.any { i => !e.scene.elements[i].auto_resize }
+    targets.retain { i => e.scene.elements[i].auto_resize != auto_resize }
+
+    // Each text moves its arrows while the others are as they were.
+    let toggled: Vec<Option<model.Element>> = []
+    for i in targets {
+        let next = with_auto_resize(mut e, i, auto_resize)
+        toggled.push(.Some(move next))
+    }
+    for k in 0..targets.len() {
+        let i = targets[k]
+        let next = std.mem.take(mut toggled[k]) ?? continue
+        let before = std.mem.replace(mut e.scene.elements[i], move next)
+        follow_bound_arrows(mut e, i)
+        toggled[k] = .Some(std.mem.replace(mut e.scene.elements[i], move before))
+    }
+    for k in 0..targets.len() {
+        let next = std.mem.take(mut toggled[k]) ?? continue
+        let _ = std.mem.replace(mut e.scene.elements[targets[k]], move next)
+    }
+    e.scene.trigger_update()
+    .Done(.Immediately)
+}
+
+/// `toggleTextAutoResize`: the point that the alignment holds on to stays where it is on the canvas.
+priv fn with_auto_resize(mut e: Editor, i: u64, auto_resize: bool) -> model.Element {
+    let kept: Option<f64> = .None
+    if !auto_resize {
+        let bounds = shape.get_element_bounds(e.scene.elements[i], e.scene)
+        let widest = max_text_width(e, text_viewport_offsets(e, .Some(bounds)))
+        kept = .Some(geo.js.min(e.scene.elements[i].width + KEPT_TEXT_WIDTH_SLACK, widest))
+    }
+    let next = e.scene.elements[i].clone()
+    let font = e.fonts.font(next.font_family, next.font_size)
+    let text = if kept is .Some(width) { typeface.wrap_text(mut e.fonts, next.original_text, font, width) } else { next.original_text.clone() }
+    let metrics = typeface.measure_text(mut e.fonts, text, font, next.line_height)
+    let width = kept ?? metrics.width
+    let before = anchor_from_center(next, next.width, next.height)
+    let after = anchor_from_center(next, width, metrics.height)
+    let update = model.ElementUpdate {
+        auto_resize: .Some(auto_resize)
+        width: .Some(width)
+        height: .Some(metrics.height)
+        x: .Some(next.x + (next.width - width) / 2.0 + before.x - after.x)
+        y: .Some(next.y + (next.height - metrics.height) / 2.0 + before.y - after.y)
+        text: .Some(move text)
+    }
+    let _ = model.new_element_with(mut next, move update, mut e.scene.env)
+    next
+}
+
+/// Where the alignment of a text holds on to a box of this size, from its middle, turned as the text is.
+priv fn anchor_from_center(text: model.Element, width: f64, height: f64) -> geo.Point {
+    let x: f64 = match text.text_align { .Left => 0.0, .Center => 0.5, .Right => 1.0 }
+    let y: f64 = match text.vertical_align { .Top => 0.0, .Middle => 0.5, .Bottom => 1.0 }
+    geo.point_rotate_rads(geo.pt(width * (x - 0.5), height * (y - 0.5)), geo.Point.ZERO, text.angle)
+}
