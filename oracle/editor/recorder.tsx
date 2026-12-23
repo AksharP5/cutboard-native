@@ -26,6 +26,8 @@ type PointerOptions = {
   id?: number;
   mods?: Mods;
   pressure?: number;
+  /** What is held, where the buttons that went down and up before do not tell. */
+  buttons?: number;
   /** 2 for the second press of a double click; the browser then says so after the release */
   clicks?: number;
   wait?: number;
@@ -218,7 +220,7 @@ export class Recorder {
     const { button = 0, device = "mouse", id = 1, mods, pressure, clicks = 1 } = options;
     const bits = this.buttons.get(id) ?? 0;
     const bit = BUTTON_BITS[button]!;
-    const buttons = phase === "down" ? bits | bit : phase === "move" ? bits : phase === "up" ? bits & ~bit : 0;
+    const buttons = options.buttons ?? (phase === "down" ? bits | bit : phase === "move" ? bits : phase === "up" ? bits & ~bit : 0);
     this.buttons.set(id, buttons);
     const event = {
       clientX: x, clientY: y, pointerType: device, pointerId: id, buttons, pressure: pressure ?? (buttons ? 0.5 : 0),
@@ -291,9 +293,9 @@ export class Recorder {
     await this.up(...points.at(-1)!, rest);
   }
 
-  wheel(x: number, y: number, dx: number, dy: number, options: { mods?: Mods; wait?: number } = {}) {
+  wheel(x: number, y: number, dx: number, dy: number, options: { mods?: Mods; buttons?: number; wait?: number } = {}) {
     return this.step({ do: "wheel", x, y, dx, dy, ...options }, () => {
-      fireEvent.wheel(this.canvas, { clientX: x, clientY: y, deltaX: dx, deltaY: dy, ...held(options.mods) });
+      fireEvent.wheel(this.canvas, { clientX: x, clientY: y, deltaX: dx, deltaY: dy, buttons: options.buttons ?? 0, ...held(options.mods) });
     });
   }
 

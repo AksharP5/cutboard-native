@@ -1,0 +1,70 @@
+/// Where the elements are, in one small list, so that finding those near the pointer does not read them all. The exact
+/// tests of `hit_testing.blood`, `eraser.blood`, `lasso.blood` and the box selection only look at what this finds.
+namespace editor
+
+pub struct HitIndex {
+    boxes: Vec<geo.Bounds> = []
+    /// The version and nonce of the element when its box was made.
+    stamps: Vec<u64> = []
+    /// Elements that are in a group.
+    grouped: Vec<u64> = []
+    nonce: u64 = 0
+    structure: u64 = 0
+}
+
+priv fn stamp_of(x: model.Element) -> u64 { (x.version << 32) ^ x.version_nonce.to_u64() }
+
+/// Brings the boxes up to date. Nothing to do while the scene is as it was.
+priv fn sync_hit_index(mut e: Editor) {
+    let n = e.scene.elements.len()
+    if e.near.nonce == e.scene.nonce && e.near.boxes.len() == n { return }
+    if e.near.structure != e.scene.structure || e.near.boxes.len() != n {
+        e.near.boxes = Vec.filled(n, geo.Bounds.EMPTY)
+        e.near.stamps = Vec.filled(n, 0u64)
+        e.near.structure = e.scene.structure
+    }
+    e.near.nonce = e.scene.nonce
+    e.near.grouped.clear()
+    for i in 0..n {
+        let x = e.scene.elements[i]
+        if x.group_ids.len() > 0 && !x.is_deleted { e.near.grouped.push(i) }
+        let stamp = stamp_of(x)
+        if e.near.stamps[i] == stamp && stamp != 0 { continue }
+        e.near.stamps[i] = stamp
+        e.near.boxes[i] = if x.is_deleted { geo.Bounds.EMPTY } else { e.bounds.reach(e.scene, i) }
+        // The label of an arrow goes where the arrow does.
+        if x.ty is .Arrow {
+            if e.label_position(i) is .Some(label) { e.near.boxes[label] = e.bounds.reach(e.scene, label) }
+        }
+    }
+}
+
+/// The elements whose box comes as close as `reach` to `area`, in z-order.
+priv fn Editor.elements_near(mut e: Editor, area: geo.Bounds, reach: f64) -> Vec<u64> {
+    sync_hit_index(mut e)
+    let x1 = area.x1 - reach
+    let y1 = area.y1 - reach
+    let x2 = area.x2 + reach
+    let y2 = area.y2 + reach
+    let out: Vec<u64> = []
+    for i in 0..e.near.boxes.len() {
+        let b = e.near.boxes[i]
+        if b.x1 <= x2 && b.x2 >= x1 && b.y1 <= y2 && b.y2 >= y1 { out.push(i) }
+    }
+    out
+}
+
+/// `elements_near`, and all that is grouped when one of them is, since a group is selected whole.
+priv fn Editor.elements_near_with_groups(mut e: Editor, area: geo.Bounds) -> Vec<u64> {
+    let found = e.elements_near(area, 0.0)
+    if !found.any { i => e.scene.elements[i].group_ids.len() > 0 } { return found }
+    for i in e.near.grouped { found.push(i) }
+    sorted_once(move found)
+}
+
+priv fn sorted_once(move list: Vec<u64>) -> Vec<u64> {
+    list.sort_unstable()
+    let out: Vec<u64> = Vec.with_capacity(list.len())
+    for i in list { if out.is_empty() || out[out.len() - 1] != i { out.push(i) } }
+    out
+}
