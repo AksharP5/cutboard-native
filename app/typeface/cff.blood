@@ -1,0 +1,466 @@
+/// Outlines from `CFF ` and `CFF2` tables, as OpenType fonts with cubic curves have (most CJK system fonts). A
+/// variable font is drawn at its default weight.
+namespace typeface
+
+/// Offsets into the file of what a glyph's program needs.
+@derive(Copy)
+pub struct Cff {
+    pub is_two: bool = false
+    pub global_subrs: u64 = 0
+    pub glyphs: u64 = 0
+    /// The font dictionaries of a font split by script, and which one each glyph uses.
+    pub fonts: u64 = 0
+    pub select: u64 = 0
+    pub private: u64 = 0
+    pub private_len: u64 = 0
+    pub variations: u64 = 0
+}
+
+/// Where item `i` of an index starts and ends.
+priv fn index_item(d: [u8], cff: Cff, index: u64, i: u64) -> Option<(u64, u64)> {
+    if index == 0 { return .None }
+    let head: u64 = if cff.is_two { 4 } else { 2 }
+    let count = if cff.is_two { off32(d, index) } else { off16(d, index) }
+    if i >= count { return .None }
+    let size = be8(d, index + head).to_u64()
+    let base = index + head + 1 + size * (count + 1) - 1
+    let from = base + sized(d, index + head + 1 + size * i, size)
+    let to = base + sized(d, index + head + 1 + size * (i + 1), size)
+    if from > to || to > d.len() { .None } else { .Some((from, to)) }
+}
+
+priv fn index_count(d: [u8], cff: Cff, index: u64) -> u64 {
+    if index == 0 { 0 } else if cff.is_two { off32(d, index) } else { off16(d, index) }
+}
+
+priv fn index_end(d: [u8], cff: Cff, index: u64) -> u64 {
+    let count = index_count(d, cff, index)
+    let head: u64 = if cff.is_two { 4 } else { 2 }
+    if count == 0 { return index + head }
+    let size = be8(d, index + head).to_u64()
+    index + head + 1 + size * (count + 1) - 1 + sized(d, index + head + 1 + size * count, size)
+}
+
+priv fn sized(d: [u8], at: u64, size: u64) -> u64 {
+    match size { 1 => be8(d, at).to_u64(), 2 => off16(d, at), 3 => be24(d, at).to_u64(), _ => off32(d, at) }
+}
+
+/// Reads the tables' dictionary once; glyphs then go straight to their programs.
+priv fn read_cff(d: [u8], table: u64) -> Cff {
+    let cff = Cff { is_two: be8(d, table) == 2 }
+    let start = table + be8(d, table + 2).to_u64()
+    let from = start
+    let to = start
+    if cff.is_two {
+        to = start + off16(d, table + 3)
+        cff.global_subrs = to
+    } else {
+        let tops = index_end(d, cff, start)
+        if index_item(d, cff, tops, 0) is .Some(top) {
+            from = top.0
+            to = top.1
+        }
+        cff.global_subrs = index_end(d, cff, index_end(d, cff, tops))
+    }
+    each_operator(d, from, to) { op, args =>
+        let last = if args.is_empty() { 0 } else { std.num.max(args[args.len() - 1], 0.0).to_u64() }
+        match op {
+            17 => cff.glyphs = table + last
+            18 => if args.len() >= 2 {
+                cff.private_len = std.num.max(args[0], 0.0).to_u64()
+                cff.private = table + last
+            }
+            24 => cff.variations = table + last
+            0x0C24 => cff.fonts = table + last
+            0x0C25 => cff.select = table + last
+            _ => ()
+        }
+    }
+    cff
+}
+
+/// Calls `f` with each operator of a dictionary and its numbers. Two-byte operators are 0x0C00 and up.
+priv fn each_operator(d: [u8], from: u64, to: u64, f: (u32, Vec<f64>) -> ()) {
+    let args: Vec<f64> = []
+    let at = from
+    while at < to {
+        let b = be8(d, at)
+        at += 1
+        if b == 28 {
+            args.push(int16(d, at).to_f64())
+            at += 2
+        } else if b == 29 {
+            args.push(be32(d, at).to_i32().to_f64())
+            at += 4
+        } else if b == 30 {
+            // Decimal numbers only occur for things that aren't used here.
+            while at < to && be8(d, at) & 15 != 15 && be8(d, at) >> 4 != 15 { at += 1 }
+            at += 1
+            args.push(0.0)
+        } else if b >= 32 && b <= 246 {
+            args.push(b.to_f64() - 139.0)
+        } else if b >= 247 && b <= 250 {
+            args.push((b.to_f64() - 247.0) * 256.0 + be8(d, at).to_f64() + 108.0)
+            at += 1
+        } else if b >= 251 && b <= 254 {
+            args.push(-(b.to_f64() - 251.0) * 256.0 - be8(d, at).to_f64() - 108.0)
+            at += 1
+        } else {
+            let op = b
+            if b == 12 {
+                op = 0x0C00 | be8(d, at)
+                at += 1
+            }
+            f(op, args)
+            args.clear()
+        }
+    }
+}
+
+/// The local subroutines of a private dictionary, 0 when it has none.
+priv fn local_subrs(d: [u8], private: u64, len: u64) -> u64 {
+    let subrs: u64 = 0
+    each_operator(d, private, private + len) { op, args =>
+        if op == 19 && !args.is_empty() { subrs = private + std.num.max(args[0], 0.0).to_u64() }
+    }
+    subrs
+}
+
+priv fn font_of(d: [u8], cff: Cff, glyph: u32) -> u64 {
+    if cff.select == 0 { return 0 }
+    let format = be8(d, cff.select)
+    if format == 0 { return be8(d, cff.select + 1 + glyph.to_u64()).to_u64() }
+    let is_wide = format == 4
+    let count = if is_wide { off32(d, cff.select + 1) } else { off16(d, cff.select + 1) }
+    let ranges = cff.select + (if is_wide { 5 } else { 3 })
+    let size: u64 = if is_wide { 6 } else { 3 }
+    let low: u64 = 0
+    let high = count
+    while high - low > 1 {
+        let middle = (low + high) / 2
+        let first = if is_wide { be32(d, ranges + size * middle) } else { be16(d, ranges + size * middle) }
+        if first <= glyph { low = middle } else { high = middle }
+    }
+    if is_wide { off16(d, ranges + size * low + 4) } else { be8(d, ranges + size * low + 2).to_u64() }
+}
+
+/// A glyph program while it runs.
+priv struct Pen {
+    stack: Vec<f64> = []
+    x: f64 = 0.0
+    y: f64 = 0.0
+    hints: u64 = 0
+    has_width: bool = false
+    is_open: bool = false
+    is_done: bool = false
+    /// Masters a variable font's numbers are given for.
+    regions: u64 = 0
+    steps: u64 = 0
+    transient: Vec<f64> = []
+}
+
+priv fn cff_outline(d: [u8], f: Face, glyph: u32, mut path: geo.Path) {
+    let cff = f.cff_index
+    let .Some(program) = index_item(d, cff, cff.glyphs, glyph.to_u64()) else { return }
+    let private = cff.private
+    let private_len = cff.private_len
+    if cff.fonts != 0 {
+        private = 0
+        private_len = 0
+        if index_item(d, cff, cff.fonts, font_of(d, cff, glyph)) is .Some(font) {
+            each_operator(d, font.0, font.1) { op, args =>
+                if op == 18 && args.len() >= 2 {
+                    private_len = std.num.max(args[0], 0.0).to_u64()
+                    private = f.cff.at + std.num.max(args[1], 0.0).to_u64()
+                }
+            }
+        }
+    }
+    let locals = if private == 0 { 0 } else { local_subrs(d, private, private_len) }
+    let pen = Pen { has_width: cff.is_two, regions: if cff.is_two { region_count(d, cff, 0) } else { 0 } }
+    run_program(d, cff, locals, program.0, program.1, 0, mut pen, mut path)
+    if pen.is_open { path.close() }
+}
+
+priv fn region_count(d: [u8], cff: Cff, set: u64) -> u64 {
+    if cff.variations == 0 { return 0 }
+    let store = cff.variations + 2
+    if set >= off16(d, store + 6) { return 0 }
+    off16(d, store + off32(d, store + 8 + 4 * set) + 4)
+}
+
+priv fn Pen.move_by(mut pen: Pen, mut path: geo.Path, dx: f64, dy: f64) {
+    if pen.is_open { path.close() }
+    pen.is_open = true
+    pen.x += dx
+    pen.y += dy
+    path.move_to(pen.x, pen.y)
+}
+
+priv fn Pen.line_by(mut pen: Pen, mut path: geo.Path, dx: f64, dy: f64) {
+    pen.x += dx
+    pen.y += dy
+    path.line_to(pen.x, pen.y)
+}
+
+priv fn Pen.curve_by(mut pen: Pen, mut path: geo.Path, dx1: f64, dy1: f64, dx2: f64, dy2: f64, dx: f64, dy: f64) {
+    let x1 = pen.x + dx1
+    let y1 = pen.y + dy1
+    let x2 = x1 + dx2
+    let y2 = y1 + dy2
+    pen.x = x2 + dx
+    pen.y = y2 + dy
+    path.cubic_to(x1, y1, x2, y2, pen.x, pen.y)
+}
+
+/// Drops the advance width, which the first operator that clears the stack may carry in front.
+priv fn Pen.take_width(mut pen: Pen, expected: u64) {
+    if pen.has_width { return }
+    pen.has_width = true
+    if pen.stack.len() > expected { drop_at(mut pen.stack, 0) }
+}
+
+priv fn run_program(
+    d: [u8], cff: Cff, locals: u64, from: u64, to: u64, depth: u32, mut pen: Pen, mut path: geo.Path,
+) {
+    if depth > 10 { return }
+    let at = from
+    while at < to && !pen.is_done {
+        pen.steps += 1
+        if pen.steps > 200000 || pen.stack.len() > 1024 {
+            pen.is_done = true
+            return
+        }
+        let b = be8(d, at)
+        at += 1
+        if b >= 32 || b == 28 {
+            if b == 28 {
+                pen.stack.push(int16(d, at).to_f64())
+                at += 2
+            } else if b <= 246 {
+                pen.stack.push(b.to_f64() - 139.0)
+            } else if b <= 250 {
+                pen.stack.push((b.to_f64() - 247.0) * 256.0 + be8(d, at).to_f64() + 108.0)
+                at += 1
+            } else if b <= 254 {
+                pen.stack.push(-(b.to_f64() - 251.0) * 256.0 - be8(d, at).to_f64() - 108.0)
+                at += 1
+            } else {
+                pen.stack.push(be32(d, at).to_i32().to_f64() / 65536.0)
+                at += 4
+            }
+            continue
+        }
+        let n = pen.stack.len()
+        match b {
+            1 | 3 | 18 | 23 => {
+                pen.take_width(n / 2 * 2)
+                pen.hints += pen.stack.len() / 2
+                pen.stack.clear()
+            }
+            19 | 20 => {
+                pen.take_width(n / 2 * 2)
+                pen.hints += pen.stack.len() / 2
+                at += (pen.hints + 7) / 8
+                pen.stack.clear()
+            }
+            21 => {
+                pen.take_width(2)
+                if pen.stack.len() >= 2 {
+                    let dx = pen.stack[0]
+                    let dy = pen.stack[1]
+                    pen.move_by(mut path, dx, dy)
+                }
+                pen.stack.clear()
+            }
+            4 | 22 => {
+                pen.take_width(1)
+                if !pen.stack.is_empty() {
+                    let step = pen.stack[0]
+                    if b == 22 { pen.move_by(mut path, step, 0.0) } else { pen.move_by(mut path, 0.0, step) }
+                }
+                pen.stack.clear()
+            }
+            5 | 6 | 7 | 8 | 24 | 25 | 26 | 27 | 30 | 31 => {
+                draw(b, mut pen, mut path)
+                pen.stack.clear()
+            }
+            10 | 29 => {
+                let index = if b == 10 { locals } else { cff.global_subrs }
+                let count = index_count(d, cff, index)
+                let bias: f64 = if count < 1240 { 107.0 } else if count < 33900 { 1131.0 } else { 32768.0 }
+                let number = (pen.stack.pop() ?? -1.0e9) + bias
+                if number < 0.0 { continue }
+                if index_item(d, cff, index, number.to_u64()) is .Some(subr) {
+                    run_program(d, cff, locals, subr.0, subr.1, depth + 1, mut pen, mut path)
+                }
+            }
+            11 => return
+            14 => {
+                pen.take_width(if n >= 4 { 4 } else { 0 })
+                pen.is_done = true
+            }
+            12 => {
+                escape(be8(d, at), mut pen, mut path)
+                at += 1
+            }
+            15 => pen.regions = region_count(d, cff, std.num.max(pen.stack.pop() ?? 0.0, 0.0).to_u64())
+            16 => {
+                // Numbers for the default master stay, what other masters add to them goes.
+                let kept = std.num.max(pen.stack.pop() ?? 0.0, 0.0).to_u64()
+                let extra = kept * pen.regions
+                if pen.stack.len() >= extra { pen.stack.truncate(pen.stack.len() - extra) }
+            }
+            _ => pen.stack.clear()
+        }
+    }
+}
+
+/// The operators that draw several segments from everything on the stack.
+priv fn draw(op: u32, mut pen: Pen, mut path: geo.Path) {
+    let s: Vec<f64> = []
+    std.mem.swap(mut s, mut pen.stack)
+    let n = s.len()
+    let i: u64 = 0
+    match op {
+        5 => while i + 1 < n {
+            pen.line_by(mut path, s[i], s[i + 1])
+            i += 2
+        }
+        6 | 7 => while i < n {
+            if (op == 6) == (i % 2 == 0) { pen.line_by(mut path, s[i], 0.0) } else { pen.line_by(mut path, 0.0, s[i]) }
+            i += 1
+        }
+        8 | 24 => {
+            while i + 5 < n {
+                pen.curve_by(mut path, s[i], s[i + 1], s[i + 2], s[i + 3], s[i + 4], s[i + 5])
+                i += 6
+            }
+            if op == 24 && i + 1 < n { pen.line_by(mut path, s[i], s[i + 1]) }
+        }
+        25 => {
+            while i + 7 < n {
+                pen.line_by(mut path, s[i], s[i + 1])
+                i += 2
+            }
+            if i + 5 < n { pen.curve_by(mut path, s[i], s[i + 1], s[i + 2], s[i + 3], s[i + 4], s[i + 5]) }
+        }
+        26 | 27 => {
+            let side: f64 = 0.0
+            if n % 4 == 1 {
+                side = s[0]
+                i = 1
+            }
+            while i + 3 < n {
+                if op == 26 {
+                    pen.curve_by(mut path, side, s[i], s[i + 1], s[i + 2], 0.0, s[i + 3])
+                } else {
+                    pen.curve_by(mut path, s[i], side, s[i + 1], s[i + 2], s[i + 3], 0.0)
+                }
+                side = 0.0
+                i += 4
+            }
+        }
+        _ => {
+            let is_horizontal = op == 31
+            while i + 3 < n {
+                let last = if n - i == 5 { s[i + 4] } else { 0.0 }
+                if is_horizontal {
+                    pen.curve_by(mut path, s[i], 0.0, s[i + 1], s[i + 2], last, s[i + 3])
+                } else {
+                    pen.curve_by(mut path, 0.0, s[i], s[i + 1], s[i + 2], s[i + 3], last)
+                }
+                is_horizontal = !is_horizontal
+                i += 4
+            }
+        }
+    }
+}
+
+/// Flex curves and arithmetic.
+priv fn escape(op: u32, mut pen: Pen, mut path: geo.Path) {
+    let n = pen.stack.len()
+    if op >= 34 && op <= 37 {
+        let s: Vec<f64> = []
+        std.mem.swap(mut s, mut pen.stack)
+        if op == 34 && n >= 7 {
+            pen.curve_by(mut path, s[0], 0.0, s[1], s[2], s[3], 0.0)
+            pen.curve_by(mut path, s[4], 0.0, s[5], -s[2], s[6], 0.0)
+        } else if op == 35 && n >= 12 {
+            pen.curve_by(mut path, s[0], s[1], s[2], s[3], s[4], s[5])
+            pen.curve_by(mut path, s[6], s[7], s[8], s[9], s[10], s[11])
+        } else if op == 36 && n >= 9 {
+            pen.curve_by(mut path, s[0], s[1], s[2], s[3], s[4], 0.0)
+            pen.curve_by(mut path, s[5], 0.0, s[6], s[7], s[8], -(s[1] + s[3] + s[7]))
+        } else if op == 37 && n >= 11 {
+            let dx = s[0] + s[2] + s[4] + s[6] + s[8]
+            let dy = s[1] + s[3] + s[5] + s[7] + s[9]
+            pen.curve_by(mut path, s[0], s[1], s[2], s[3], s[4], s[5])
+            if dx.abs() > dy.abs() {
+                pen.curve_by(mut path, s[6], s[7], s[8], s[9], s[10], -dy)
+            } else {
+                pen.curve_by(mut path, s[6], s[7], s[8], s[9], -dx, s[10])
+            }
+        }
+        return
+    }
+    if op == 9 || op == 14 || op == 18 || op == 21 || op == 26 || op == 27 || op == 29 || op == 5 {
+        let a = pen.stack.pop() ?? 0.0
+        match op {
+            9 => pen.stack.push(a.abs())
+            14 => pen.stack.push(-a)
+            18 => ()
+            21 => pen.stack.push(if a.is_finite() && a >= 0.0 && a < 32.0 && a.to_u64() < pen.transient.len() { pen.transient[a.to_u64()] } else { 0.0 })
+            26 => pen.stack.push(std.f64.sqrt(std.num.max(a, 0.0)))
+            27 => {
+                pen.stack.push(a)
+                pen.stack.push(a)
+            }
+            29 => {
+                let back = std.num.max(a, 0.0).to_u64() + 1
+                let value = if back <= pen.stack.len() { pen.stack[pen.stack.len() - back] } else { 0.0 }
+                pen.stack.push(value)
+            }
+            _ => pen.stack.push(if a == 0.0 { 1.0 } else { 0.0 })
+        }
+        return
+    }
+    if op == 23 {
+        pen.stack.push(0.5)
+        return
+    }
+    let b = pen.stack.pop() ?? 0.0
+    let a = pen.stack.pop() ?? 0.0
+    match op {
+        3 => pen.stack.push(if a != 0.0 && b != 0.0 { 1.0 } else { 0.0 })
+        4 => pen.stack.push(if a != 0.0 || b != 0.0 { 1.0 } else { 0.0 })
+        10 => pen.stack.push(a + b)
+        11 => pen.stack.push(a - b)
+        12 => pen.stack.push(if b == 0.0 { 0.0 } else { a / b })
+        15 => pen.stack.push(if a == b { 1.0 } else { 0.0 })
+        20 => {
+            let slot = std.num.min(std.num.max(b, 0.0), 31.0).to_u64()
+            while pen.transient.len() <= slot { pen.transient.push(0.0) }
+            pen.transient[slot] = a
+        }
+        22 => {
+            let second = pen.stack.pop() ?? 0.0
+            let first = pen.stack.pop() ?? 0.0
+            pen.stack.push(if a <= b { first } else { second })
+        }
+        24 => pen.stack.push(a * b)
+        28 => {
+            pen.stack.push(b)
+            pen.stack.push(a)
+        }
+        30 => {
+            let count = std.num.max(a, 0.0).to_u64()
+            let length = pen.stack.len()
+            if count < 2 || count > length { return }
+            let shift = std.f64.floor(b - std.f64.floor(b / a) * a).to_u64()
+            let copy = [pen.stack[length - count + i] for i in 0..count]
+            for i in 0..count { pen.stack[length - count + (i + shift) % count] = copy[i] }
+        }
+        _ => ()
+    }
+}
