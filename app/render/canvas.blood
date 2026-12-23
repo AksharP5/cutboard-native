@@ -7,9 +7,13 @@ pub struct Canvas {
     pub scene: StaticScene = StaticScene.new()
     /// The document as last painted.
     pub picture: raster.Pixels = raster.Pixels {}
+    pub overlay: Overlay = Overlay.new()
+    /// `picture` with the overlay over it: what to show.
+    pub frame: raster.Pixels = raster.Pixels {}
     priv renderer: raster.Renderer = raster.Renderer.new()
     priv damage: Damage = Damage {}
     priv rects: Vec<raster.IntRect> = []
+    priv changed: Damage = Damage {}
     priv last_scroll: geo.Point = geo.Point.ZERO
     priv nothing: raster.List = raster.List.new()
     priv had_grid: Option<(f64, f64)> = .None
@@ -52,13 +56,63 @@ priv fn Canvas.preview(mut c: Canvas, state: model.AppState, input: SceneInput) 
 /// Call when another document is opened.
 pub fn Canvas.reset(mut c: Canvas) {
     c.scene.reset()
+    c.overlay.reset()
     c.is_preview = false
 }
 
-/// What `paint` did: the pixels moved by `dx`, `dy`, and then `rects`, which don't overlap, were drawn again.
+/// What `paint` did to `frame`: the pixels moved by `dx`, `dy`, and then `rects`, which don't overlap, were drawn again.
 pub struct Painted { pub dx: i32, pub dy: i32, pub rects: Vec<raster.IntRect> }
 
+/// Brings `frame` up to date with the document and the state.
 pub fn Canvas.paint(
+    mut c: Canvas, scene: model.Scene, state: model.AppState, input: SceneInput, over: OverlayInput, mut fonts: typeface.Fonts,
+    images: ImageCache
+) -> Painted needs { std.tasks.Tasks } {
+    let below = c.paint_scene(scene, state, input, mut fonts, images)
+    let grid = PixelGrid { zoom: state.zoom, dpr: input.dpr }
+    let scroll = grid.scroll(state.scroll_x, state.scroll_y)
+    let width = c.picture.width
+    let height = c.picture.height
+    c.changed.reset(width, height)
+    if c.frame.width != width || c.frame.height != height {
+        c.frame.resize(width, height)
+        c.changed.add_all()
+    }
+    if below.dx != 0 || below.dy != 0 { let _ = c.frame.scroll(below.dx, below.dy) }
+    for r in below.rects { c.changed.add(r) }
+    c.overlay.update(scene, state, over, grid, scroll, c.scene.content_bounds(scene, state), mut fonts)
+    c.overlay.scene_ink.compare(mut c.changed, scroll, 0.0, 0.0, false)
+    c.overlay.screen_ink.compare(mut c.changed, geo.Point.ZERO, below.dx.to_f64(), below.dy.to_f64(), true)
+    c.changed.finish()
+    if c.changed.rects.len() > 0 {
+        copy_rects(mut c.frame, c.picture, c.changed.rects)
+        let glyphs = GlyphShapes { fonts }
+        let at = geo.Affine.translation(scroll.x, scroll.y)
+        c.renderer.render(c.overlay.scene_ink.list, at, mut c.frame, c.changed.rects, .None, images.store, c.scene.lists(), glyphs)
+        c.renderer.render(c.overlay.screen_ink.list, geo.Affine.IDENTITY, mut c.frame, c.changed.rects, .None, images.store, c.scene.lists(), glyphs)
+    }
+    Painted { dx: below.dx, dy: below.dy, rects: c.changed.rects.clone() }
+}
+
+/// Copies the same parts of a picture of the same size.
+priv fn copy_rects(mut to: raster.Pixels, from: raster.Pixels, rects: [raster.IntRect]) needs { std.tasks.Tasks } {
+    for r in rects {
+        if r.w.to_u32() != to.width || r.h < 256 {
+            to.blit(from, r, r.x, r.y)
+            continue
+        }
+        let stride = to.width.to_u64() * 4
+        let start = r.y.to_u64() * stride
+        let source: [u8] = from.data[start..start + r.h.to_u64() * stride]
+        let part: [u8] = to.data.slice_mut(start, start + r.h.to_u64() * stride)
+        std.tasks.par_for_chunks_mut(mut part, stride * 64, { i: u64, mut rows: [u8] =>
+            let _ = rows.copy_from(source[i * stride * 64..i * stride * 64 + rows.len()])
+        })
+    }
+}
+
+/// Repairs `picture`, the document alone.
+pub fn Canvas.paint_scene(
     mut c: Canvas, scene: model.Scene, state: model.AppState, input: SceneInput, mut fonts: typeface.Fonts, images: ImageCache
 ) -> Painted needs { std.tasks.Tasks } {
     let width = device_size(state.width, input.dpr)

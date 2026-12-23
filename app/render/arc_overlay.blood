@@ -1,0 +1,109 @@
+/// Port of `excalidraw/renderer/renderEllipseArc.ts`.
+namespace render
+
+/// `renderEllipseArcRemainder`: the rest of a selected wedge's ellipse, dashed.
+fn draw_arc_remainder(mut ink: Ink, e: model.Element, pen: Pen) {
+    let arc = e.ellipse_arc()
+    let rx = e.width / 2.0
+    let ry = e.height / 2.0
+    // A whole number of dashes, so there is no seam (Ramanujan's approximation of the perimeter).
+    let h = if rx + ry > 0.0 { std.f64.pow((rx - ry) / (rx + ry), 2.0) } else { 0.0 }
+    let perimeter = std.f64.PI * (rx + ry) * (1.0 + 3.0 * h / (10.0 + std.f64.sqrt(4.0 - 3.0 * h)))
+    let period = perimeter / geo.js.max(1.0, geo.js.round(perimeter * pen.zoom / 14.0))
+    ink.push(geo.Affine.translation(e.x + rx, e.y + ry).then_inner(geo.Affine.rotation(e.angle)))
+    // The dashes are the whole ellipse's and don't crawl as the arc changes: the wedge only hides some.
+    let rest = geo.Path.new()
+    rest.move_to(0.0, 0.0)
+    push_ellipse(mut rest, geo.Point.ZERO, rx * 2.0, ry * 2.0, arc.start + arc.sweep, std.f64.PI * 2.0 - arc.sweep)
+    rest.close()
+    ink.push_clip(rest)
+    let ellipse = geo.Path.new()
+    push_ellipse(mut ellipse, geo.Point.ZERO, rx, ry)
+    let style = raster.StrokeStyle { width: 1.0 / pen.zoom, dash: [period * 8.0 / 14.0, period * 6.0 / 14.0] }
+    ink.stroke(ellipse, style, pen.color("rgba(0, 0, 0, 0.35)"))
+    ink.pop_clip()
+    ink.pop()
+}
+
+priv const SWEEP_LABEL_MARGIN: f64 = 4.0
+priv const SWEEP_LABEL_RATIO: f64 = 0.6
+priv const SWEEP_LABEL_PLACE_WEIGHT: f64 = 0.03
+
+/// `getEllipseArcSweepLabelPosition`: in the wedge if the label fits, else next to the dragged side.
+pub fn get_ellipse_arc_sweep_label_position(e: model.Element, scene: model.Scene, size: geo.Size, zoom: f64) -> geo.Point {
+    let center = geo.pt(e.x + e.width / 2.0, e.y + e.height / 2.0)
+    let arc = shape.ellipse_wedge(e) ?? return center
+    let margin = SWEEP_LABEL_MARGIN / zoom
+    let end = e.ellipse_arc_point(arc.start + arc.sweep)
+    let middle = e.ellipse_arc_point(arc.start + arc.sweep / 2.0)
+    let inside = center.add(middle.sub(center).scale(SWEEP_LABEL_RATIO))
+    let half = geo.pt(size.width / 2.0 + margin, size.height / 2.0 + margin)
+    let fits = shape.is_point_in_element(geo.pt(inside.x - half.x, inside.y - half.y), e, scene)
+        && shape.is_point_in_element(geo.pt(inside.x + half.x, inside.y - half.y), e, scene)
+        && shape.is_point_in_element(geo.pt(inside.x + half.x, inside.y + half.y), e, scene)
+        && shape.is_point_in_element(geo.pt(inside.x - half.x, inside.y + half.y), e, scene)
+    if fits { return inside }
+
+    let distance = geo.point_distance(center, end)
+    let length = if distance == 0.0 { 1.0 } else { distance }
+    let across = geo.pt(-(end.y - center.y) / length, (end.x - center.x) / length)
+    let shift = across.scale(margin + across.x.abs() * size.width / 2.0 + across.y.abs() * size.height / 2.0)
+    let side = Side { center, end, shift, size, bounds: shape.get_element_bounds(e, scene), length }
+    // The cost has one lowest point.
+    let from: f64 = 0.0
+    let to: f64 = 1.0
+    for _ in 0..40 {
+        let third = (to - from) / 3.0
+        if side.cost(from + third) < side.cost(to - third) { to -= third } else { from += third }
+    }
+    center.add(end.sub(center).scale((from + to) / 2.0)).add(shift)
+}
+
+@derive(Copy)
+priv struct Side { center: geo.Point, end: geo.Point, shift: geo.Point, size: geo.Size, bounds: geo.Bounds, length: f64 }
+
+/// How bad the label is at this part of the side: mostly how far it reaches out of the ellipse's box.
+priv fn Side.cost(s: Side, ratio: f64) -> f64 {
+    let at = s.center.add(s.end.sub(s.center).scale(ratio)).add(s.shift)
+    let x = geo.js.max(0.0, geo.js.max(s.bounds.x1 + s.size.width / 2.0 - at.x, at.x - (s.bounds.x2 - s.size.width / 2.0)))
+    let y = geo.js.max(0.0, geo.js.max(s.bounds.y1 + s.size.height / 2.0 - at.y, at.y - (s.bounds.y2 - s.size.height / 2.0)))
+    let off = s.length * (ratio - SWEEP_LABEL_RATIO)
+    SWEEP_LABEL_PLACE_WEIGHT * off * off + x * x + y * y
+}
+
+/// `renderEllipseArcSweepLabel`: how much of its ellipse the wedge is, while its side is dragged.
+fn draw_sweep_label(mut ink: Ink, e: model.Element, scene: model.Scene, unit: ArcUnit, pen: Pen, mut fonts: typeface.Fonts) {
+    let turns = e.ellipse_arc().sweep / (std.f64.PI * 2.0)
+    let text = match unit {
+        .Percent => "${geo.js.round(turns * 100.0).to_i64()}%"
+        .Degrees => "${geo.js.round(turns * 360.0).to_i64()}\u{b0}"
+    }
+    let font = typeface.Font { family: model.FONT_HELVETICA, size: 12.0 / pen.zoom }
+    let size = geo.Size { width: typeface.get_line_width(mut fonts, text, font) + 10.0 / pen.zoom, height: 18.0 / pen.zoom }
+    let at = get_ellipse_arc_sweep_label_position(e, scene, size, pen.zoom)
+    let box = geo.Bounds { x1: at.x - size.width / 2.0, y1: at.y - size.height / 2.0, x2: at.x + size.width / 2.0, y2: at.y + size.height / 2.0 }
+    let color = css_color(pen.selection)
+    let edge = round_box(box, 4.0 / pen.zoom)
+    ink.fill(edge, color)
+    ink.stroke(edge, raster.StrokeStyle { width: 1.0 / pen.zoom }, color)
+    let ink_color = css_color(model.get_most_readable_color(pen.selection, ["#fff", "#1e1e1e"]))
+    // Half of Liberation Sans' em box above and below: `textBaseline = "middle"`.
+    let baseline = (0.905 - 0.212) / 2.0 * font.size
+    ink.line(mut fonts, text, font, geo.pt(at.x, at.y + baseline), .Center, ink_color)
+}
+
+/// `renderer/roundRect.ts`
+fn round_box(b: geo.Bounds, radius: f64) -> geo.Path {
+    let p = geo.Path.new()
+    p.move_to(b.x1 + radius, b.y1)
+    p.line_to(b.x2 - radius, b.y1)
+    p.quad_to(b.x2, b.y1, b.x2, b.y1 + radius)
+    p.line_to(b.x2, b.y2 - radius)
+    p.quad_to(b.x2, b.y2, b.x2 - radius, b.y2)
+    p.line_to(b.x1 + radius, b.y2)
+    p.quad_to(b.x1, b.y2, b.x1, b.y2 - radius)
+    p.line_to(b.x1, b.y1 + radius)
+    p.quad_to(b.x1, b.y1, b.x1 + radius, b.y1)
+    p.close()
+    p
+}

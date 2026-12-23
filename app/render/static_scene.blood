@@ -109,6 +109,20 @@ pub fn StaticScene.update(
     s.drawings.trim(s.frame, in_use)
 }
 
+/// The bounds of all elements on the canvas as of the last update, but for the ones being drawn or typed.
+pub fn StaticScene.content_bounds(s: StaticScene, scene: model.Scene, state: model.AppState) -> Option<geo.Bounds> {
+    let none = scene.elements.len()
+    let drawn = if state.new_element is .Some(id) { scene.position(id) ?? none } else { none }
+    let typed = if state.editing_text_element is .Some(id) { scene.position(id) ?? none } else { none }
+    let all = NOWHERE
+    for i in 0..s.boxes.len() {
+        if i == drawn || i == typed { continue }
+        let b = s.boxes[i]
+        all = geo.Bounds { x1: std.num.min(all.x1, b.x1), y1: std.num.min(all.y1, b.y1), x2: std.num.max(all.x2, b.x2), y2: std.num.max(all.y2, b.y2) }
+    }
+    if all.x1 <= all.x2 { .Some(all) } else { .None }
+}
+
 /// The canvas size in device pixels for a size in CSS pixels.
 pub fn device_size(css: f64, dpr: f64) -> u32 { std.num.max(1.0f64, std.f64.floor(css * dpr)).to_u32() }
 

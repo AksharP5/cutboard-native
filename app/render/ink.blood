@@ -1,0 +1,260 @@
+/// Drawing on top of the scene, with a record of what is where so that only what changes is drawn again.
+namespace render
+
+/// One thing drawn: the pixels it may touch, relative to the origin of its `Ink`, and a hash of all that went into it.
+@derive(Copy)
+priv struct Mark { box: geo.Bounds, key: u64 }
+
+/// A display list written the way a canvas is. Colors, widths and shapes are in the units of the pushed transforms.
+pub struct Ink {
+    pub list: raster.List = raster.List.new()
+    priv marks: Vec<Mark> = []
+    priv before: Vec<Mark> = []
+    priv at: geo.Affine = geo.Affine.IDENTITY
+    priv saved: Vec<geo.Affine> = []
+    /// A hash of the clips and layers that are open.
+    priv scope: u64 = 0
+    priv scopes: Vec<u64> = []
+    /// What is on screen. Anything outside is left out.
+    priv shown: geo.Bounds = geo.Bounds.EMPTY
+}
+
+/// Starts over. `scale` is how many device pixels a unit has.
+pub fn Ink.begin(mut k: Ink, scale: f64, shown: geo.Bounds) {
+    std.mem.swap(mut k.marks, mut k.before)
+    k.marks.clear()
+    k.list.clear()
+    k.saved.clear()
+    k.scopes.clear()
+    k.scope = 0
+    k.at = geo.Affine.scaling(scale, scale)
+    k.shown = shown
+    k.list.push_transform(k.at)
+}
+
+/// Closes what `begin` opened. Before this the list can't be drawn.
+pub fn Ink.end(mut k: Ink) { k.list.pop() }
+
+pub fn Ink.push(mut k: Ink, m: geo.Affine) {
+    k.saved.push(k.at)
+    k.at = k.at.then_inner(m)
+    k.list.push_transform(m)
+}
+
+pub fn Ink.pop(mut k: Ink) {
+    k.at = k.saved.try_pop() ?? k.at
+    k.list.pop()
+}
+
+priv fn Ink.key(k: Ink, what: u64, color: raster.Color) -> shape.KeyHash {
+    let h = shape.KeyHash {}
+    h.word(what)
+    h.word(k.scope)
+    h.word(color.premultiplied().to_u64() | color.a.to_u64() << 32)
+    h.num(k.at.a)
+    h.num(k.at.b)
+    h.num(k.at.c)
+    h.num(k.at.d)
+    h.num(k.at.e)
+    h.num(k.at.f)
+    h
+}
+
+/// Notes `b`, grown by `reach`, as drawn on. False when none of it is on screen.
+priv fn Ink.mark(mut k: Ink, b: geo.Bounds, reach: f64, h: shape.KeyHash) -> bool {
+    let world = map_bounds(k.at, geo.Bounds { x1: b.x1 - reach, y1: b.y1 - reach, x2: b.x2 + reach, y2: b.y2 + reach })
+    if !(world.x1 < k.shown.x2 && world.x2 > k.shown.x1 && world.y1 < k.shown.y2 && world.y2 > k.shown.y1) { return false }
+    k.marks.push(Mark { box: world, key: h.state })
+    true
+}
+
+priv fn hash_bounds(mut h: shape.KeyHash, b: geo.Bounds) {
+    h.num(b.x1)
+    h.num(b.y1)
+    h.num(b.x2)
+    h.num(b.y2)
+}
+
+priv fn hash_style(mut h: shape.KeyHash, s: raster.StrokeStyle) {
+    h.num(s.width)
+    h.num(s.dash_offset)
+    for d in s.dash { h.num(d) }
+}
+
+/// The box around all control points of `p`, whose segments are added to `h`.
+priv fn trace(mut h: shape.KeyHash, p: geo.Path) -> geo.Bounds {
+    let b = geo.Bounds.EMPTY
+    for s in p.segs {
+        match s {
+            .Move(a) => b = see(mut h, b, a)
+            .Line(a) => b = see(mut h, b, a)
+            .Quad { c, p } => b = see(mut h, see(mut h, b, c), p)
+            .Cubic { c1, c2, p } => b = see(mut h, see(mut h, see(mut h, b, c1), c2), p)
+            .Close => h.word(7)
+        }
+    }
+    b
+}
+
+priv fn see(mut h: shape.KeyHash, b: geo.Bounds, p: geo.Point) -> geo.Bounds {
+    h.num(p.x)
+    h.num(p.y)
+    b.include(p)
+}
+
+pub fn Ink.fill(mut k: Ink, path: geo.Path, color: raster.Color) {
+    let h = k.key(1, color)
+    let b = trace(mut h, path)
+    if k.mark(b, 0.0, h) { k.list.fill(path, .NonZero, color) }
+}
+
+pub fn Ink.stroke(mut k: Ink, path: geo.Path, style: raster.StrokeStyle, color: raster.Color) {
+    let h = k.key(2, color)
+    let b = trace(mut h, path)
+    hash_style(mut h, style)
+    // Miters and square caps reach further than half the width.
+    if k.mark(b, style.width * 2.0, h) { k.list.stroke(path, style, color) }
+}
+
+pub fn Ink.fill_rect(mut k: Ink, b: geo.Bounds, color: raster.Color) {
+    let b = upright(b)
+    let h = k.key(3, color)
+    hash_bounds(mut h, b)
+    if k.mark(b, 0.0, h) { k.list.fill_rect(b, color) }
+}
+
+/// A box with its corners in order: a canvas draws boxes of negative size too.
+priv fn upright(b: geo.Bounds) -> geo.Bounds {
+    geo.Bounds { x1: std.num.min(b.x1, b.x2), y1: std.num.min(b.y1, b.y2), x2: std.num.max(b.x1, b.x2), y2: std.num.max(b.y1, b.y2) }
+}
+
+/// Outlines are noted side by side: changing one leaves what is inside alone.
+pub fn Ink.stroke_rect(mut k: Ink, b: geo.Bounds, radius: f64, style: raster.StrokeStyle, color: raster.Color) {
+    let b = if style.dash.is_empty() { upright(b) } else { b }
+    let h = k.key(4, color)
+    hash_bounds(mut h, b)
+    h.num(radius)
+    hash_style(mut h, style)
+    let reach = style.width / 2.0 + radius
+    let top = k.mark(geo.Bounds { y2: b.y1, ..b }, reach, h)
+    let bottom = k.mark(geo.Bounds { y1: b.y2, ..b }, reach, h)
+    let left = k.mark(geo.Bounds { x2: b.x1, ..b }, reach, h)
+    let right = k.mark(geo.Bounds { x1: b.x2, ..b }, reach, h)
+    if !(top || bottom || left || right) { return }
+    if radius > 0.0 { k.list.stroke_rrect(b, raster.Radii.all(radius), style, color) } else { k.list.stroke_rect(b, style, color) }
+}
+
+pub fn Ink.fill_rrect(mut k: Ink, b: geo.Bounds, radius: f64, color: raster.Color) {
+    let h = k.key(5, color)
+    hash_bounds(mut h, b)
+    h.num(radius)
+    if k.mark(b, 0.0, h) { k.list.fill_rrect(b, raster.Radii.all(radius), color) }
+}
+
+/// `fillCircle` of `renderer/helpers.ts`.
+pub fn Ink.circle(mut k: Ink, center: geo.Point, radius: f64, fill: Option<raster.Color>, stroke: Option<raster.Color>, width: f64) {
+    let h = k.key(6, fill ?? raster.Color.TRANSPARENT)
+    h.num(center.x)
+    h.num(center.y)
+    h.num(radius)
+    h.num(width)
+    h.word((stroke ?? raster.Color.TRANSPARENT).premultiplied().to_u64())
+    let b = geo.Bounds { x1: center.x, y1: center.y, x2: center.x, y2: center.y }
+    if !k.mark(b, radius + width, h) { return }
+    if fill is .Some(color) { k.list.fill_circle(center, radius, color) }
+    if stroke is .Some(color) { k.list.stroke_circle(center, radius, raster.StrokeStyle { width }, color) }
+}
+
+/// One line of text; see `push_line`.
+pub fn Ink.line(
+    mut k: Ink, mut fonts: typeface.Fonts, text: str, font: typeface.Font, at: geo.Point, align: model.TextAlign, color: raster.Color
+) {
+    let h = k.key(8, color)
+    h.text(text)
+    h.num(font.size)
+    h.word(font.family.to_u64())
+    h.num(at.x)
+    h.num(at.y)
+    let wide = typeface.get_line_width(mut fonts, text, font) + font.size
+    if !k.mark(geo.Bounds { x1: at.x - wide, y1: at.y - font.size, x2: at.x + wide, y2: at.y + font.size }, 0.0, h) { return }
+    push_line(mut k.list, mut fonts, text, font, at, align, typeface.is_rtl(text), color)
+}
+
+priv fn Ink.open_scope(mut k: Ink, hash: u64) {
+    k.scopes.push(k.scope)
+    k.scope = hash
+}
+
+priv fn Ink.close_scope(mut k: Ink) {
+    k.scope = k.scopes.try_pop() ?? 0
+    k.list.pop()
+}
+
+/// Clips until `pop_clip`. What is drawn inside is noted as if it were whole.
+pub fn Ink.push_clip(mut k: Ink, path: geo.Path) {
+    let h = k.key(9, raster.Color.TRANSPARENT)
+    let _ = trace(mut h, path)
+    k.open_scope(h.state)
+    k.list.push_clip_path(path, .NonZero, true)
+}
+
+pub fn Ink.push_clip_rrect(mut k: Ink, b: geo.Bounds, radius: f64) {
+    let h = k.key(10, raster.Color.TRANSPARENT)
+    hash_bounds(mut h, b)
+    h.num(radius)
+    k.open_scope(h.state)
+    k.list.push_clip_rrect(b, raster.Radii.all(radius), true)
+}
+
+pub fn Ink.pop_clip(mut k: Ink) { k.close_scope() }
+
+pub fn Ink.push_layer(mut k: Ink, opacity: f64, blend: raster.Blend) {
+    let h = k.key(if blend is .DestinationOut { 12 } else { 11 }, raster.Color.TRANSPARENT)
+    h.num(opacity)
+    k.open_scope(h.state)
+    k.list.push_layer(opacity, blend)
+}
+
+pub fn Ink.pop_layer(mut k: Ink) { k.close_scope() }
+
+/// Adds to `damage` where this drawing and the last one differ. `scroll` is where the origin is now; what was drawn
+/// before has moved along with it by `dx` and `dy` pixels already, or, for ink that is fixed to the screen, must be
+/// drawn again where it went (`is_fixed`).
+pub fn Ink.compare(k: Ink, mut damage: Damage, scroll: geo.Point, dx: f64, dy: f64, is_fixed: bool) {
+    if is_fixed && (dx != 0.0 || dy != 0.0) {
+        for m in k.before {
+            damage.add_world(m.box, scroll)
+            damage.add_world(m.box, geo.pt(scroll.x + dx, scroll.y + dy))
+        }
+        for m in k.marks { damage.add_world(m.box, scroll) }
+        return
+    }
+    let n = std.num.min(k.before.len(), k.marks.len())
+    let same: u64 = 0
+    while same < n && k.before[same].key == k.marks[same].key { same += 1 }
+    let tail: u64 = 0
+    while tail < n - same && k.before[k.before.len() - 1 - tail].key == k.marks[k.marks.len() - 1 - tail].key { tail += 1 }
+    for m in k.before[same..k.before.len() - tail] { damage.add_world(m.box, scroll) }
+    for m in k.marks[same..k.marks.len() - tail] { damage.add_world(m.box, scroll) }
+}
+
+/// Appends an ellipse, or the part of it from `start` over `sweep` radians, as `CanvasRenderingContext2D.ellipse`
+/// does: joined to what is open by a line.
+pub fn push_ellipse(mut p: geo.Path, center: geo.Point, rx: f64, ry: f64, start: f64 = 0.0, sweep: f64 = 6.283185307179586) {
+    let pieces = std.num.max(1.0f64, std.f64.ceil(sweep.abs() / (std.f64.PI / 4.0)))
+    let step = sweep / pieces
+    let k = 4.0 / 3.0 * std.f64.tan(step / 4.0)
+    let from = geo.pt(std.f64.cos(start), std.f64.sin(start))
+    let first = geo.pt(center.x + from.x * rx, center.y + from.y * ry)
+    if p.segs.is_empty() { p.move_to(first.x, first.y) } else { p.line_to(first.x, first.y) }
+    for i in 1..=pieces.to_u64() {
+        let a = start + step * i.to_f64()
+        let to = geo.pt(std.f64.cos(a), std.f64.sin(a))
+        p.cubic_to(
+            center.x + (from.x - k * from.y) * rx, center.y + (from.y + k * from.x) * ry,
+            center.x + (to.x + k * to.y) * rx, center.y + (to.y - k * to.x) * ry,
+            center.x + to.x * rx, center.y + to.y * ry
+        )
+        from = to
+    }
+}
