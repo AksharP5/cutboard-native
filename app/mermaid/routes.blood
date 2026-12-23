@@ -1,0 +1,313 @@
+/// Edges as Pele drew them, as routes for Excalidraw's arrows. Port of the route functions of the converter's `pele/svg.ts` and
+/// `pele/elements.ts`.
+namespace mermaid
+
+const PATH_EPSILON: f64 = 0.5
+
+/// `getPathRoute`: the points a path goes through, with the corners that Pele rounded.
+fn Svg.path_route(s: Svg, path: u64) -> Vec<geo.Point> {
+    let offset = s.offset(path)
+    let current = geo.Point { x: 0.0, y: 0.0 }
+    let out: Vec<geo.Point> = []
+    for g in parse_path(s.attr(path, "d")) {
+        let start = current
+        current = g.last()
+        if g.command == 'Q' {
+            for p in g.points { out.push(p) }
+        } else {
+            if g.command == 'C' {
+                let a = g.points[0]
+                let b = g.points[1]
+                out.push(geo.Point { x: (start.x + 3.0 * a.x + 3.0 * b.x + current.x) / 8.0, y: (start.y + 3.0 * a.y + 3.0 * b.y + current.y) / 8.0 })
+            }
+            out.push(current)
+        }
+    }
+    for i in 0..out.len() { out[i] = geo.Point { x: out[i].x + offset.x, y: out[i].y + offset.y } }
+    out
+}
+
+priv fn gap(a: geo.Point, b: geo.Point) -> f64 { (a.x - b.x).hypot(a.y - b.y) }
+
+/// `simplifyRoute`: no repeated points, and none in the middle of a straight run.
+priv fn simplify_route(points: [geo.Point]) -> Vec<geo.Point> {
+    let distinct: Vec<geo.Point> = []
+    for i in 0..points.len() { if i == 0 || gap(points[i], points[i - 1]) > PATH_EPSILON { distinct.push(points[i]) } }
+    let out: Vec<geo.Point> = []
+    for i in 0..distinct.len() {
+        let p = distinct[i]
+        if i > 0 && i + 1 < distinct.len() {
+            let a = distinct[i - 1]
+            let b = distinct[i + 1]
+            let cross = (p.x - a.x) * (b.y - a.y) - (p.y - a.y) * (b.x - a.x)
+            let length = gap(b, a)
+            if length != 0.0 && !(cross.abs() / length > PATH_EPSILON) { continue }
+        }
+        out.push(p)
+    }
+    out
+}
+
+priv fn reversed(route: [geo.Point]) -> Vec<geo.Point> {
+    let out: Vec<geo.Point> = Vec.with_capacity(route.len())
+    let i = route.len()
+    while i > 0 {
+        i -= 1
+        out.push(route[i])
+    }
+    out
+}
+
+/// How far a point is from the route's end along the axis of its last segment.
+priv fn along_stub(end: geo.Point, p: geo.Point, dx: f64, dy: f64, upright: bool) -> f64 {
+    if upright { (end.y - p.y) * geo.js.sign(dy) } else { (end.x - p.x) * geo.js.sign(dx) }
+}
+
+priv fn lengthen_route_end(move route: Vec<geo.Point>, min_length: f64) -> Vec<geo.Point> {
+    let n = route.len()
+    let end = route[n - 1]
+    let corner = route[n - 2]
+    let dx = end.x - corner.x
+    let dy = end.y - corner.y
+    let stub = dx.hypot(dy)
+    let upright = dx.abs() < 0.5
+    if stub >= min_length || stub == 0.0 || !upright && dy.abs() >= 0.5 { return route }
+    // The bends before the stub, back to the first long segment: one along the stub's axis stays where it is; another, if it starts far
+    // enough back, has its end next to the stub moved.
+    let far = NONE
+    let index = n - 2
+    while index > 0 {
+        let from = route[index - 1]
+        let to = route[index]
+        if gap(to, from) >= min_length {
+            if (if upright { (to.x - from.x).abs() } else { (to.y - from.y).abs() }) < 0.5 {
+                far = index
+                break
+            }
+            if along_stub(end, from, dx, dy, upright) >= min_length + 4.0 {
+                far = index - 1
+                break
+            }
+        }
+        index -= 1
+    }
+    if far == NONE { return route }
+    let far_along = along_stub(end, route[far], dx, dy, upright)
+    let target = geo.js.min(min_length, far_along - 4.0)
+    if target <= stub { return route }
+    let scale = (far_along - target) / (far_along - stub)
+    for i in far + 1..n - 1 {
+        let moved = target + (along_stub(end, route[i], dx, dy, upright) - stub) * scale
+        if upright { route[i].y = end.y - geo.js.sign(dy) * moved } else { route[i].x = end.x - geo.js.sign(dx) * moved }
+    }
+    route
+}
+
+/// `lengthenRouteEnds`: ends straight for at least `min_length` where that is possible, room for Excalidraw's arrowheads.
+priv fn lengthen_route_ends(move route: Vec<geo.Point>, min_length: f64 = 30.0) -> Vec<geo.Point> {
+    if route.len() < 3 { return route }
+    reversed(lengthen_route_end(reversed(lengthen_route_end(move route, min_length)), min_length))
+}
+
+/// `isOrthogonalRoute`: whether every segment is horizontal or vertical.
+priv fn is_orthogonal_route(route: [geo.Point]) -> bool {
+    for i in 1..route.len() { if !((route[i].x - route[i - 1].x).abs() < 0.5 || (route[i].y - route[i - 1].y).abs() < 0.5) { return false } }
+    true
+}
+
+/// An edge that follows the diagram's curve.
+struct CurveSample { path: str, route: Vec<geo.Point>, is_loop: bool }
+
+/// `isDrawnStepped`, when the drawing tells: stepped routes are the only ones with quadratic corners.
+priv fn drawn_stepped(edges: [CurveSample]) -> Option<bool> {
+    for e in edges { if e.path.contains("Q") || e.path.contains("q") { return .Some(true) } }
+    for e in edges { if !e.is_loop && !is_orthogonal_route(e.route) { return .Some(false) } }
+    if edges.is_empty() { .Some(false) } else { .None }
+}
+
+/// `evenOutRoute`: long segments are split near corners with short ones, so that the spline Excalidraw draws doesn't overshoot.
+priv fn even_out_route(route: [geo.Point]) -> Vec<geo.Point> {
+    let points = std.slice.to_vec(route)
+    for _ in 0..route.len() * 8 {
+        let found = NONE
+        for i in 1..points.len().saturating_sub(1) {
+            let before = gap(points[i], points[i - 1])
+            let after = gap(points[i + 1], points[i])
+            if geo.js.min(after, before) > 1.0 && geo.js.max(after, before) > 3.0 * geo.js.min(after, before) {
+                found = i
+                break
+            }
+        }
+        if found == NONE { break }
+        let before = gap(points[found], points[found - 1])
+        let after = gap(points[found + 1], points[found])
+        let long_after = after > before
+        let corner = points[found]
+        let far = points[if long_after { found + 1 } else { found - 1 }]
+        let t = 2.0 * (if long_after { before } else { after }) / (if long_after { after } else { before })
+        let p = geo.Point { x: corner.x + (far.x - corner.x) * t, y: corner.y + (far.y - corner.y) * t }
+        let place: u64 = if long_after { found + 1 } else { found }
+        points.push(p)
+        let k = points.len() - 1
+        while k > place {
+            points[k] = points[k - 1]
+            k -= 1
+        }
+        points[place] = p
+    }
+    points
+}
+
+/// `getRoutePosition`: how far along a route, 0 to 1, its point closest to `p` is.
+priv fn route_position(route: [geo.Point], p: geo.Point) -> f64 {
+    let length = 0.0
+    let best = std.f64.INFINITY
+    let best_length = 0.0
+    for i in 1..route.len() {
+        let start = route[i - 1]
+        let dx = route[i].x - start.x
+        let dy = route[i].y - start.y
+        let segment = dx.hypot(dy)
+        let t = if segment != 0.0 { geo.js.min(1.0, geo.js.max(0.0, ((p.x - start.x) * dx + (p.y - start.y) * dy) / (segment * segment))) } else { 0.0 }
+        let distance = (start.x + t * dx - p.x).hypot(start.y + t * dy - p.y)
+        if distance < best {
+            best = distance
+            best_length = length + t * segment
+        }
+        length += segment
+    }
+    if length != 0.0 { best_length / length } else { 0.5 }
+}
+
+struct MarkerShape { points: Vec<geo.Point>, radius: f64 }
+
+struct RouteMarkers { start: Vec<MarkerShape> = [], end: Vec<MarkerShape> = [] }
+
+/// `getRouteMarkers`: the arrowheads Pele drew, by the end of the route they are at.
+fn Svg.route_markers(s: Svg, route: [geo.Point], markers: [u64]) -> RouteMarkers {
+    let out = RouteMarkers {}
+    if route.is_empty() { return out }
+    let first = route[0]
+    let last = route[route.len() - 1]
+    for marker in markers {
+        let offset = s.offset(marker)
+        let round = s.tag(marker) == "circle"
+        let points: Vec<geo.Point> = if round { [geo.Point { x: s.number(marker, "cx"), y: s.number(marker, "cy") }] } else { s.extents(marker) }
+        for i in 0..points.len() { points[i] = geo.Point { x: points[i].x + offset.x, y: points[i].y + offset.y } }
+        if union_bounds(points) is .Some(bounds) {
+            let c = bounds.center()
+            let shape = MarkerShape { points, radius: if round { s.number(marker, "r") } else { 0.0 } }
+            if gap(c, first) < gap(c, last) { out.start.push(shape) } else { out.end.push(shape) }
+        }
+    }
+    out
+}
+
+priv fn extend_endpoint(end: geo.Point, previous: geo.Point, markers: [MarkerShape]) -> geo.Point {
+    let length = gap(end, previous)
+    if length == 0.0 || markers.is_empty() { return end }
+    let dx = (end.x - previous.x) / length
+    let dy = (end.y - previous.y) / length
+    let reach = 0.0
+    for m in markers { for p in m.points { reach = geo.js.max(reach, (p.x - end.x) * dx + (p.y - end.y) * dy + m.radius) } }
+    geo.Point { x: end.x + dx * reach, y: end.y + dy * reach }
+}
+
+/// Whether `to` goes back from `from` along the segment that led there, as where Pele ends a path inside its marker.
+priv fn is_step_back(previous: geo.Point, from: geo.Point, to: geo.Point) -> bool {
+    let ax = from.x - previous.x
+    let ay = from.y - previous.y
+    let bx = to.x - from.x
+    let by = to.y - from.y
+    (ax * by - ay * bx).abs() < 0.01 * ax.hypot(ay) && ax * bx + ay * by < 0.0
+}
+
+priv fn drop_end_step_backs(path: [geo.Point]) -> Vec<geo.Point> {
+    let out = std.slice.to_vec(path)
+    while out.len() > 2 && is_step_back(out[out.len() - 3], out[out.len() - 2], out[out.len() - 1]) {
+        out[out.len() - 2] = out[out.len() - 1]
+        out.truncate(out.len() - 1)
+    }
+    while out.len() > 2 && is_step_back(out[2], out[1], out[0]) {
+        for i in 1..out.len() - 1 { out[i] = out[i + 1] }
+        out.truncate(out.len() - 1)
+    }
+    out
+}
+
+/// `extendRouteToMarkers`: Pele's paths stop short of their arrowheads; Excalidraw's arrows end at the tip.
+fn Svg.extend_to_markers(s: Svg, path: [geo.Point], markers: [u64]) -> Vec<geo.Point> {
+    if path.len() < 2 || markers.is_empty() { return std.slice.to_vec(path) }
+    let route = drop_end_step_backs(path)
+    let n = route.len()
+    let found = s.route_markers(route, markers)
+    let first = extend_endpoint(route[0], route[1], found.start)
+    let last = extend_endpoint(route[n - 1], route[n - 2], found.end)
+    route[0] = first
+    route[n - 1] = last
+    route
+}
+
+/// An edge's line, its route to the tips of its arrowheads, and which ends have one.
+struct ReadEdge { line: u64, route: Vec<geo.Point>, start_marker: bool, end_marker: bool }
+
+/// `readEdge`.
+fn Svg.read_edge(s: Svg, group: u64) -> Option<ReadEdge> {
+    for child in s.children(group) {
+        if s.tag(child) != "path" || s.has_class(child, "pele-marker") { continue }
+        let markers = s.all(group, ".pele-marker")
+        let path = s.path_route(child)
+        let found = s.route_markers(path, markers)
+        return .Some(ReadEdge { line: child, route: simplify_route(s.extend_to_markers(path, markers)), start_marker: !found.start.is_empty(), end_marker: !found.end.is_empty() })
+    }
+    .None
+}
+
+priv fn area_distance(p: geo.Point, a: Area) -> f64 {
+    let dx = geo.js.max(geo.js.max(a.x - p.x, 0.0), p.x - (a.x + a.width))
+    let dy = geo.js.max(geo.js.max(a.y - p.y, 0.0), p.y - (a.y + a.height))
+    dx.hypot(dy)
+}
+
+/// `orientRoute`: from `start`, or when only `end` is known, to `end`.
+priv fn orient_route(move route: Vec<geo.Point>, start: Option<Area>, end: Option<Area>) -> Vec<geo.Point> {
+    let anchor = if start is .Some(_) { start } else { end }
+    let .Some(area) = anchor else { return route }
+    if route.len() < 2 { return route }
+    let from = area_distance(route[0], area)
+    let to = area_distance(route[route.len() - 1], area)
+    if (if start is .Some(_) { from > to } else { from < to }) { reversed(route) } else { route }
+}
+
+/// `getLabelPosition`: where along the route Pele drew an edge's label.
+fn Svg.label_position(s: Svg, route: [geo.Point], label: u64) -> Option<f64> {
+    if s.bounds(label) is .Some(b) { .Some(route_position(route, b.center())) } else { .None }
+}
+
+/// A straight line on the canvas.
+pub struct DrawnLine {
+    pub start: geo.Point
+    pub end: geo.Point
+    pub color: str = ""
+    pub width: Option<f64> = .None
+    pub style: Option<model.StrokeStyle> = .None
+    pub id: str = ""
+    pub group: str = ""
+}
+
+/// `pathToLines`: the straight segments of a path.
+fn Svg.path_lines(s: Svg, path: u64) -> Vec<DrawnLine> {
+    let offset = s.offset(path)
+    let out: Vec<DrawnLine> = []
+    let current = geo.Point { x: 0.0, y: 0.0 }
+    let started = false
+    for g in parse_path(s.attr(path, "d")) {
+        let end = g.last()
+        if g.command != 'M' && started {
+            out.push(DrawnLine { start: geo.Point { x: current.x + offset.x, y: current.y + offset.y }, end: geo.Point { x: end.x + offset.x, y: end.y + offset.y } })
+        }
+        current = end
+        started = true
+    }
+    out
+}

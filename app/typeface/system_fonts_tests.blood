@@ -1,0 +1,60 @@
+namespace typeface
+
+priv layer SystemFonts.OnePerScript: SystemFonts {
+    fn files() -> Vec<str> {
+        let out: Vec<str> = []
+        for name in std.text.split("Arabic Bengali Devanagari Gujarati Gurmukhi Hebrew Kannada Khmer Lao Malayalam Mongolian Myanmar NKo Oriya Sinhala Syriac Tamil Telugu Thaana Thai", " ") {
+            out.push("app/typeface/fixtures/fonts/NotoSans${name}-Regular.ttf")
+        }
+        out
+    }
+}
+
+/// Only fonts that are not among the well-known ones, and one that isn't there.
+priv layer SystemFonts.Odd: SystemFonts {
+    fn files() -> Vec<str> {
+        ["app/typeface/fixtures/fonts/Gone-Regular.ttf", "app/typeface/fixtures/fonts/NotoNastaliqUrdu-Regular.ttf"]
+    }
+}
+
+test "text in scripts the bundled fonts lack is as wide as in Chromium" {
+    provide { std.sys.SystemFs, SystemFonts.OnePerScript } {
+        let doc = std.json.Doc.parse(fixture("system_widths")?)?
+        let fonts = test_fonts()?
+        defer fonts.close()
+        let report = Report {}
+        let root = doc.root()
+        for i in 0..root.len() {
+            let c = item(root, i)?
+            let text = text_of(field(c, "text")?)
+            let font = Font { family: num(c, "family").to_u32(), size: num(c, "size") }
+            let width = get_line_width(mut fonts, text, font)
+            if fonts.load_missing() { width = get_line_width(mut fonts, text, font) }
+            if (width - num(c, "width")).abs() > 0.002 {
+                note(mut report, "family ${font.family} ${font.size}px '${text}': ${width}, not ${num(c, "width")}")
+            }
+        }
+        assert "${report.wrong} of ${root.len()}${report.sample}" == "0 of ${root.len()}"
+        assert !fonts.needs_system()
+    }
+}
+
+test "any font that has the characters is used when no well-known one does" {
+    provide { std.sys.SystemFs, SystemFonts.Odd } {
+        let fonts = test_fonts()?
+        defer fonts.close()
+        let font = Font { family: 5, size: 20.0 }
+        let _ = get_line_width(mut fonts, "hello", font)
+        assert !fonts.needs_system()
+        let without = get_line_width(mut fonts, "زندہ", font)
+        assert fonts.needs_system()
+        assert fonts.load_missing()
+        assert get_line_width(mut fonts, "زندہ", font) != without
+        assert !fonts.needs_system()
+        // Nothing has Thai, and that is only found out once.
+        let _ = get_line_width(mut fonts, "ไทย", font)
+        assert !fonts.load_missing()
+        let _ = get_line_width(mut fonts, "ไทย ไทย", font)
+        assert !fonts.needs_system()
+    }
+}
