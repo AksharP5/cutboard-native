@@ -150,16 +150,20 @@ pub enum Deferred {
     Handle(Event)
 }
 
+@derive(Copy, Eq) priv struct OutsideKey { scene: u64, scroll_x: f64, scroll_y: f64, zoom: f64, width: f64, height: f64 }
+
 /// What the last commit saw, to notice changes (`prevState` of `componentDidUpdate`).
 priv struct Seen {
     tool: model.ToolType = .Selection
     theme: model.Theme = .Light
     background: str = ""
-    viewport: (f64, f64, f64) = (0.0, 0.0, 1.0)
+    scroll_x: f64 = 0.0
+    scroll_y: f64 = 0.0
+    zoom: f64 = 1.0
     view_mode: bool = false
     linking: bool = false
     /// What `scrolledOutside` was computed for.
-    outside_of: (u64, f64, f64, f64, f64, f64) = (0xffff_ffff_ffff_ffff, 0.0, 0.0, 1.0, 0.0, 0.0)
+    outside_of: Option<OutsideKey> = .None
     is_outside: bool = false
 }
 
@@ -172,7 +176,7 @@ pub fn Editor.new(move scene: model.Scene, move state: model.AppState, move font
         files: model.Files.new()
         image_sizes: Map.new()
         library: []
-        store: history.Store {}
+        store: history.Store.new()
         history: history.History {}
         fonts: move fonts
         ui: Ui {}
@@ -239,7 +243,7 @@ pub fn Editor.tick(mut e: Editor, now: f64) -> Vec<Request> {
     while true {
         let .Some(i) = e.timers.find_index { t => t.due <= now } else { break }
         let kind = e.timers[i].kind
-        e.timers.remove(i)
+        e.clear_timer(kind)
         fire(mut e, kind)
         e.settle()
     }
@@ -288,8 +292,7 @@ priv fn Editor.start(mut e: Editor, now: f64) {
 /// Commits, then runs what was put off, until there is nothing left.
 priv fn Editor.settle(mut e: Editor) {
     commit(mut e)
-    while e.deferred.len() > 0 {
-        let task = e.deferred.remove(0)
+    while (try e.deferred.remove(0)).ok() is .Some(task) {
         match move task {
             .Perform(action) => { let _ = perform(mut e, move action, .Api) }
             .SubmitText { session } => submit_text_session(mut e, session)
@@ -363,9 +366,10 @@ priv fn follow_ups(mut e: Editor) -> Vec<FollowUp> {
     let was = e.seen.tool
     e.seen.tool = tool
     if was is .Text && !(tool is .Text) { out.push(.CancelTextTool) }
-    let viewport = (e.state.scroll_x, e.state.scroll_y, e.state.zoom)
-    if viewport != e.seen.viewport {
-        e.seen.viewport = viewport
+    if e.state.scroll_x != e.seen.scroll_x || e.state.scroll_y != e.seen.scroll_y || e.state.zoom != e.seen.zoom {
+        e.seen.scroll_x = e.state.scroll_x
+        e.seen.scroll_y = e.state.scroll_y
+        e.seen.zoom = e.state.zoom
         if tool is .Text { out.push(.RefreshTextTool) }
     }
     if tool is .Eraser && e.state.selected_element_ids.len() > 0 { out.push(.SelectionTool) }
@@ -421,9 +425,12 @@ priv fn apply_follow_up(mut e: Editor, move f: FollowUp) {
 /// Nothing of the drawing is in view, though there is one. Costs the scene only after something changed, and then up
 /// to the first visible element.
 priv fn is_scrolled_outside(mut e: Editor) -> bool {
-    let key = (e.scene.nonce, e.state.scroll_x, e.state.scroll_y, e.state.zoom, e.state.width, e.state.height)
-    if e.seen.outside_of == key { return e.seen.is_outside }
-    e.seen.outside_of = key
+    let key = OutsideKey {
+        scene: e.scene.nonce, scroll_x: e.state.scroll_x, scroll_y: e.state.scroll_y, zoom: e.state.zoom
+        width: e.state.width, height: e.state.height
+    }
+    if e.seen.outside_of == .Some(key) { return e.seen.is_outside }
+    e.seen.outside_of = .Some(key)
     let view = shape.Viewport.of(e.state).visible_scene_bounds()
     let has_any = false
     let is_outside = true

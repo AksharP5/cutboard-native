@@ -13,7 +13,7 @@ priv const DRAG_HOLD_DURATION: f64 = 100.0
 priv fn drag_selection(mut e: Editor, mut p: Press, event: Pointer, pointer: geo.Point) -> bool {
     let is_on_selection = p.hit.common_bounding_box || p.hit.all.any({ id => e.is_selected(id) })
     let selects_points = if e.state.selected_linear_element is .Some(line) {
-        line.is_editing && event.mods.shift && p.hit.element == .Some(line.element_id)
+        line.is_editing && event.mods.shift && is_id(p.hit.element, line.element_id)
     } else {
         false
     }
@@ -55,7 +55,7 @@ priv fn drag_selection(mut e: Editor, mut p: Press, event: Pointer, pointer: geo
     let snap_offset = snapped.offset
     e.state.snap_lines = move snapped.lines
     if e.state.editing_frame.is_none() {
-        let grid = if event.mods.command() { .None } else { e.grid_size() }
+        let grid: Option<f64> = if event.mods.command() { .None } else { e.grid_size() }
         if std.mem.take(mut p.dragging) is .Some(dragging) {
             shape.drag_selected_elements(mut e.scene, mut dragging, by, snap_offset, grid, mut e.fonts)
             p.dragging = .Some(move dragging)
@@ -79,7 +79,7 @@ priv fn begin_drag(mut e: Editor, mut p: Press, selected: [u64]) {
 
 /// The frame the selection would drop into at the point.
 priv fn frame_for_selection(mut e: Editor, selected: [u64], at: geo.Point) -> Option<u64> {
-    let current: Option<str> = if shape.get_common_frame_id(e.scene, selected) is .Some(id) { .Some(id.clone()) } else { .None }
+    let current: Option<str> = if shape.get_common_frame_id(e.scene, selected) is .Some(id) { .Some(id.to_owned()) } else { .None }
     let ids = std.mem.take(mut e.state.selected_element_ids)
     let hits_box_of = ids.clone()
     e.state.selected_element_ids = move ids
@@ -126,12 +126,14 @@ priv fn drop_selection(mut e: Editor, event: Pointer) {
         if !e.is_selected(frame_id) {
             let joins = [i for i in selected if shape.is_element_in_frame(e.scene.elements[i], e.scene, e.state)]
             if e.state.editing_group_id.is_some() {
-                leave_edited_group(mut e, [i for i in joins if e.scene.elements[i].frame_id != .Some(frame_id)])
+                let moved = [i for i in joins if !is_id(e.scene.elements[i].frame_id, frame_id)]
+                leave_edited_group(mut e, moved)
             }
             shape.add_elements_to_frame(mut e.scene, joins, frame_id)
         }
     } else if e.state.editing_group_id.is_some() {
-        leave_edited_group(mut e, [i for i in selected if e.scene.elements[i].frame_id.is_some() && !shape.is_element_in_frame(e.scene.elements[i], e.scene, e.state)])
+        let left = [i for i in selected if e.scene.elements[i].frame_id.is_some() && !shape.is_element_in_frame(e.scene.elements[i], e.scene, e.state)]
+        leave_edited_group(mut e, left)
     }
     shape.update_frame_membership_of_selected_elements(mut e.scene, e.state)
     let dropped = [i for id in selected_ids if e.scene.position(id) is .Some(i)]

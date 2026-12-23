@@ -17,7 +17,7 @@ pub fn select_groups_for_selected_elements(scene: model.Scene, move ids: Set<str
     let groups: Set<str> = Set.new()
     for i in selected {
         if group_to_select(scene.elements[i].group_ids.view_of(), editing_group) is .Some(id) {
-            if !groups.contains(id) { groups.insert(id.clone()) }
+            if !groups.contains(id) { groups.insert(id.to_owned()) }
         }
     }
     if groups.is_empty() { return Selection { ids: move ids, editing_group: move editing_group } }
@@ -64,7 +64,7 @@ pub struct SelectOptions {
 /// `select`: these elements alone.
 pub fn Editor.select(mut e: Editor, elements: [u64], options: SelectOptions = SelectOptions {}) {
     let given = e.selectable(elements, options.include_locked)
-    let is_cropped = given.len() == 1 && e.state.cropping_element_id == .Some(e.scene.elements[given[0]].id)
+    let is_cropped = given.len() == 1 && is_id(e.state.cropping_element_id, e.scene.elements[given[0]].id)
     e.end_what_selecting_ends(given)
     if !is_cropped { e.finish_image_cropping() }
     if options.capture is .Some(c) { e.store.schedule(c) }
@@ -158,7 +158,7 @@ pub fn Editor.remove_from_selection(mut e: Editor, elements: [u64], capture: Opt
         let x = e.scene.elements[i]
         ids.remove(x.id)
         if shape.get_selected_group_for_element(x, e.state.editing_group_id, e.state.selected_group_ids) is .Some(group) {
-            if !dropped_groups.contains(group) { dropped_groups.insert(group.clone()) }
+            if !dropped_groups.contains(group) { dropped_groups.insert(group.to_owned()) }
         }
     }
     drop_groups(e.scene, dropped_groups, mut ids)
@@ -204,7 +204,7 @@ priv fn Editor.selectable(e: Editor, elements: [u64], include_locked: bool) -> V
 priv fn Editor.end_what_selecting_ends(mut e: Editor, given: [u64]) {
     let .Some(editing) = e.state.editing_text_element else { return }
     let container: Option<str> = if e.scene.get(editing) is .Some(text) { text.container_id.clone() } else { .None }
-    if given.any({ i => e.scene.elements[i].id == editing || container == .Some(e.scene.elements[i].id) }) { return }
+    if given.any({ i => e.scene.elements[i].id == editing || is_id(container, e.scene.elements[i].id) }) { return }
     e.defer(.SubmitText { session: e.text_editor.session })
 }
 
@@ -224,7 +224,7 @@ pub fn Editor.apply_selection(mut e: Editor, move next: Selection) {
     if only_id(e.state.selected_element_ids) is .Some(id) {
         if e.scene.get(id) is .Some(x) {
             if (x.link ?? "") != "" || x.ty is .Embeddable {
-                popup = if e.state.show_hyperlink_popup is .Editor && had_only == .Some(id) { .Editor } else { .Info }
+                popup = if e.state.show_hyperlink_popup is .Editor && is_id(had_only, id) { .Editor } else { .Info }
             }
         }
     }
@@ -273,7 +273,7 @@ priv fn frames_selected_via_groups(scene: model.Scene, elements: [u64], editing_
         let x = scene.elements[i]
         if x.is_frame_like() || x.frame_id.is_some() { continue }
         if group_to_select(x.group_ids.view_of(), editing_group) is .Some(id) {
-            if !groups.contains(id) { groups.insert(id.clone()) }
+            if !groups.contains(id) { groups.insert(id.to_owned()) }
         }
     }
     let frames: Set<str> = Set.new()

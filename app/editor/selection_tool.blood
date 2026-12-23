@@ -35,7 +35,7 @@ priv fn selection_pointer_down(mut e: Editor, mut p: Press, event: Pointer) -> b
     let unlocked = [i for i in hits if !e.scene.elements[i].locked]
     let top = e.pick_hit(p.origin, hits)
     if top is .Some(i) {
-        if e.state.active_locked_id != .Some(e.scene.elements[i].id) { e.state.active_locked_id = .None }
+        if !is_id(e.state.active_locked_id, e.scene.elements[i].id) { e.state.active_locked_id = .None }
     } else {
         e.state.active_locked_id = .None
     }
@@ -162,7 +162,7 @@ pub fn Editor.get_transform_handle_at(mut e: Editor, selected: [u64], p: geo.Poi
     }
     let x = e.scene.elements[selected[0]]
     if e.state.selected_linear_element is .Some(editor) { if editor.is_editing || editor.hover_point_index.is_some() { return .None } }
-    if x.is_elbow_arrow() || e.state.editing_text_element == .Some(x.id) { return .None }
+    if x.is_elbow_arrow() || is_id(e.state.editing_text_element, x.id) { return .None }
     if x.is_linear() && (e.ui.is_mobile_device || x.points.len() == 2) { return .None }
     let .Some(grabbed) = shape.get_element_with_transform_handle_type(e.scene, selected, e.state, p, e.state.zoom, device) else { return .None }
     .Some(HandleHit { element: .Some(grabbed.element), handle: grabbed.handle })
@@ -193,7 +193,7 @@ priv fn selection_pointer_up(mut e: Editor, p: Press, event: Pointer, was_resizi
 
     if hit is .Some(i) && is_click && !p.hit.was_added_to_selection && (!is_editing_line || !p.box_selected) && !is_lasso {
         let id = e.scene.elements[i].id.clone()
-        if !event.mods.shift || is_editing_line || e.state.cropping_element_id == .Some(id) {
+        if !event.mods.shift || is_editing_line || is_id(e.state.cropping_element_id, id) {
             e.select([i])
         } else if e.is_selected(id) {
             let is_in_group = shape.is_selected_via_group(e.scene.elements[i], e.state.editing_group_id, e.state.selected_group_ids)
@@ -255,7 +255,7 @@ priv fn Editor.cyclable_selected_unit(mut e: Editor) -> Option<str> {
         if unit is .Some(first) {
             if first != next { return .None }
         } else {
-            unit = .Some(next.clone())
+            unit = .Some(next.to_owned())
         }
     }
     unit

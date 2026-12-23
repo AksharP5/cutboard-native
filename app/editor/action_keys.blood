@@ -26,10 +26,10 @@ pub fn key_test(mut e: Editor, name: ActionName, k: Key) -> bool {
         .DistributeHorizontally => !command && alt && k.code == "KeyH"
         .DistributeVertically => !command && alt && k.code == "KeyV"
         .DuplicateSelection => command && k.key == "d"
-        .ToggleElementLock => k.key.to_lower() == "l" && command && shift && e.selection().len() > 0
+        .ToggleElementLock => std.text.lower(k.key) == "l" && command && shift && e.selection().len() > 0
         // Without a file to save to, saving asks for one.
         .SaveToActiveFile => k.key == "s" && command && !shift
-        .SaveFileToDisk => k.key.to_lower() == "s" && shift && command
+        .SaveFileToDisk => std.text.lower(k.key) == "s" && shift && command
         .LoadScene => command && k.key == "o"
         .Finalize => {
             let is_editing = if e.state.selected_linear_element is .Some(l) { l.is_editing } else { false }
@@ -72,7 +72,7 @@ pub fn is_free_text(e: model.Element) -> bool { e.ty is .Text && !e.is_bound_to_
 
 /// `isCommandPaletteToggleShortcut`.
 pub fn is_command_palette_shortcut(k: Key) -> bool {
-    !k.mods.alt && k.mods.command() && ((k.mods.shift && k.key.to_lower() == "p") || k.key == "/")
+    !k.mods.alt && k.mods.command() && ((k.mods.shift && std.text.lower(k.key) == "p") || k.key == "/")
 }
 
 /// Escape leaves the tool, the group or the selection, when there is one to leave.
@@ -86,9 +86,9 @@ priv fn tests_deselect(e: Editor, k: Key) -> bool {
 
 /// `matchKey`: by the letter, or by the place of the key on layouts without Latin letters.
 pub fn match_key(k: Key, key: str) -> bool {
-    if k.key.to_lower() == key { return true }
+    if std.text.lower(k.key) == key { return true }
     let code = match key { "z" => "KeyZ", "y" => "KeyY", "w" => "KeyW", _ => { return false } }
-    let is_latin = k.key.len() == 1 && std.text.is_alphabetic(k.key)
+    let is_latin = k.key.len() == 1 && std.text.is_ascii_alpha(k.key.as_bytes()[0])
     !is_latin && k.code == code
 }
 
@@ -119,7 +119,7 @@ pub const TOOL_KEYS: [ToolKeys; 16] = [
 
 /// `findShapeByKey`. The key of the selection tool switches to whichever selection tool is preferred.
 pub fn find_shape_by_key(e: Editor, key: str, shift: bool) -> Option<model.ToolType> {
-    let lower = key.to_lower()
+    let lower = std.text.lower(key)
     for t in TOOL_KEYS {
         if shift != t.shift { continue }
         let is_letter = lower.len() == 1 && t.letters.contains(lower)

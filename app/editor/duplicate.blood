@@ -49,7 +49,7 @@ priv fn duplicate_dragged_selection(mut e: Editor, mut p: Press, event: Pointer)
         editing_group_id: e.state.editing_group_id.clone()
         selected_group_ids: e.state.selected_group_ids.clone()
     }
-    let duplicates = shape.duplicate_elements(mut e.scene, move mode, true)
+    let duplicates = shape.duplicate_elements(mut e.scene, mode, true)
     for i in selected {
         if p.drag.starts.lookup(e.scene.elements[i].id) is .Some(from) {
             let _ = e.scene.mutate(i, model.ElementUpdate { x: .Some(from.x), y: .Some(from.y) })
@@ -104,7 +104,7 @@ priv fn commit_dragged_duplicates(mut e: Editor, mut p: Press, edits_text: bool)
     let advances = std.mem.take(mut p.hit.advanced_list_markers)
     let item: Option<MarkerAdvance> = .None
     if advances.len() == 1 && advances[0].content_start < advances[0].next.len() { item = .Some(advances[0].clone()) }
-    let edited = if item is .Some(a) { .Some(a.id.clone()) } else { p.hit.edited_text.clone() }
+    let edited: Option<str> = if item is .Some(a) { .Some(a.id.clone()) } else { p.hit.edited_text.clone() }
     if advances.len() > 0 {
         apply_list_marker_advances(mut e, advances, false)
         e.defer(.AdvanceListMarkers(move advances))
@@ -143,10 +143,11 @@ pub fn advance_duplicated_list_markers(mut e: Editor, ids: [str]) -> Vec<MarkerA
         let .Some(i) = e.find(.Some(id.clone())) else { continue }
         let x = e.scene.elements[i]
         if x.is_bound_to_container() { if duplicated.contains(x.container_id ?? "") { continue } }
-        let label = if x.ty is .Text { .Some(i) } else { e.label_position(i) }
+        let label: Option<u64> = if x.ty is .Text { .Some(i) } else { e.label_position(i) }
         let .Some(t) = label else { return [] }
         texts.push(.Some(e.scene.elements[t].original_text.clone()))
-        items.push((t, if t == i { .None } else { .Some(i) }))
+        let container: Option<u64> = if t == i { .None } else { .Some(i) }
+        items.push((t, container))
     }
     let out: Vec<MarkerAdvance> = []
     for a in typeface.advance_list_markers(move texts) {

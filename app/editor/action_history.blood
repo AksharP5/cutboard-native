@@ -8,12 +8,23 @@ priv fn action_history(mut e: Editor, move action: Action) -> ActionResult {
         || e.flowchart.is_creating || e.draw_shape.is_drawing
     if is_busy { return .Done(.Eventually) }
     let undoes = action.name() is .Undo
-    let did = if undoes {
-        e.history.undo(mut e.store, mut e.scene, mut e.state, { (mut scene: model.Scene, redraw: history.Redraw, changed: [u64]) -> () => redraw_after_delta(mut scene, redraw, changed, mut e.fonts) })
-    } else {
-        e.history.redo(mut e.store, mut e.scene, mut e.state, { (mut scene: model.Scene, redraw: history.Redraw, changed: [u64]) -> () => redraw_after_delta(mut scene, redraw, changed, mut e.fonts) })
-    }
+    let did = step_history(mut e.history, mut e.store, mut e.scene, mut e.state, mut e.fonts, undoes)
     .Done(if did { .Never } else { .Eventually })
+}
+
+priv fn step_history(
+    mut entries: history.History,
+    mut store: history.Store,
+    mut scene: model.Scene,
+    mut state: model.AppState,
+    mut fonts: typeface.Fonts,
+    undoes: bool,
+) -> bool {
+    if undoes {
+        entries.undo(mut store, mut scene, mut state, { (mut s: model.Scene, redraw: history.Redraw, changed: [u64]) -> () => redraw_after_delta(mut s, redraw, changed, mut fonts) })
+    } else {
+        entries.redo(mut store, mut scene, mut state, { (mut s: model.Scene, redraw: history.Redraw, changed: [u64]) -> () => redraw_after_delta(mut s, redraw, changed, mut fonts) })
+    }
 }
 
 /// Labels and arrows are laid out anew around what an undo step changed.
