@@ -72,12 +72,15 @@ fn Ui.layout(mut ui: Ui, mut fonts: typeface.Fonts) {
     std.mem.swap(mut ui.places, mut ui.old_places)
     ui.places.clear()
     for _ in 0..ui.nodes.len() { ui.places.push(Place {}) }
+    // Taken out while the sweeps change the rest.
     let shapes = std.mem.replace(mut ui.shapes, Shapes {})
-    ui.want_widths(mut shapes, mut fonts)
+    let words = std.mem.replace(mut ui.words, "")
+    ui.want_widths(words, mut shapes, mut fonts)
     ui.places[0].w = ui.screen.w
     for i in 0..ui.nodes.len() { ui.give_widths(i) }
-    ui.want_heights(mut shapes, mut fonts)
+    ui.want_heights(words, mut shapes, mut fonts)
     ui.shapes = move shapes
+    ui.words = move words
     ui.places[0].h = ui.screen.h
     ui.order_floats()
     ui.give_places(0)
@@ -90,7 +93,7 @@ fn Ui.layout(mut ui: Ui, mut fonts: typeface.Fonts) {
     ui.find_reach()
 }
 
-fn Ui.want_widths(mut ui: Ui, mut shapes: Shapes, mut fonts: typeface.Fonts) {
+fn Ui.want_widths(mut ui: Ui, said: str, mut shapes: Shapes, mut fonts: typeface.Fonts) {
     for back in 0..ui.nodes.len() {
         let i = ui.nodes.len() - 1 - back
         let node = ui.nodes[i]
@@ -101,7 +104,7 @@ fn Ui.want_widths(mut ui: Ui, mut shapes: Shapes, mut fonts: typeface.Fonts) {
         }
         let w: f64 = 0.0
         if node.what is .Text { words, kind, .. } {
-            w = shapes.widest(mut fonts, ui.said(words), ui.set_font(kind))
+            w = shapes.widest(mut fonts, said[words.from.to_u64()..words.to.to_u64()], ui.set_font(kind))
         } else {
             let count: f64 = 0.0
             let c = i + 1
@@ -196,18 +199,22 @@ fn Ui.give_widths(mut ui: Ui, i: u64) {
     }
 }
 
-fn Ui.want_heights(mut ui: Ui, mut shapes: Shapes, mut fonts: typeface.Fonts) {
+fn Ui.want_heights(mut ui: Ui, said: str, mut shapes: Shapes, mut fonts: typeface.Fonts) {
     for back in 0..ui.nodes.len() {
         let i = ui.nodes.len() - 1 - back
         let node = ui.nodes[i]
         let flow = node.flow
         let h: f64 = 0.0
         if node.what is .Text { words, kind, overflow, .. } {
-            let block = shapes.block(mut fonts, ui.said(words), ui.set_font(kind), overflow, ui.places[i].w)
+            let set = ui.set_font(kind)
+            let block = shapes.plain(mut fonts, said[words.from.to_u64()..words.to.to_u64()], set)
+            if !(overflow is .Clip) && shapes.is_wider(block, ui.places[i].w) {
+                block = shapes.fit(mut fonts, said[words.from.to_u64()..words.to.to_u64()].clone(), block, overflow, ui.places[i].w)
+            }
             ui.places[i].text = block
             h = shapes.height(block)
         } else if node.what is .Field { .. } {
-            h = ui.field_height(mut fonts, i)
+            h = ui.field_height(said, mut fonts, i)
         } else {
             h = ui.want_height(i)
         }

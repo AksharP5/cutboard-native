@@ -137,9 +137,12 @@ fn Shapes.widest(mut s: Shapes, mut fonts: typeface.Fonts, text: str, set: Setti
 /// Tolerance for a text in a box that was sized for it.
 priv const SLACK: f64 = 0.01
 
-fn Shapes.block(mut s: Shapes, mut fonts: typeface.Fonts, text: str, set: Setting, overflow: Overflow, width: f64) -> u32 {
-    let plain = s.plain(mut fonts, text, set)
-    if overflow is .Clip || s.blocks[plain.to_u64()].width <= width + SLACK { return plain }
+@inline
+fn Shapes.is_wider(s: Shapes, block: u32, width: f64) -> bool { s.blocks[block.to_u64()].width > width + SLACK }
+
+/// The text of block `plain` broken or shortened to a width.
+fn Shapes.fit(mut s: Shapes, mut fonts: typeface.Fonts, text: str, plain: u32, overflow: Overflow, width: f64) -> u32 {
+    let set = s.blocks[plain.to_u64()].setting
     let key = block_key(text, set, if overflow is .Wrap { 1 } else { 2 }, width)
     if s.find(key) is .Some(at) { return at }
     let lines: Vec<SetLine> = []
@@ -171,9 +174,7 @@ fn Shapes.block(mut s: Shapes, mut fonts: typeface.Fonts, text: str, set: Settin
 priv fn wrap_lines(mut fonts: typeface.Fonts, text: str, set: Setting, width: f64) -> Vec<SetLine> {
     let lines: Vec<SetLine> = []
     let font = typeface.Font { family: set.family, size: set.size }
-    // A copy, or the lines seem to borrow `text`.
-    let words = text.clone()
-    for line in typeface.get_wrapped_text_lines(mut fonts, words, font, std.num.max(width, 1.0)) {
+    for line in typeface.get_wrapped_text_lines(mut fonts, text, font, std.num.max(width, 1.0)) {
         lines.push(set_line(mut fonts, text, line.start, line.end, set))
     }
     if lines.is_empty() { lines.push(set_line(mut fonts, text, 0, 0, set)) }
