@@ -200,7 +200,7 @@ priv const PRECISE: f64 = 10.0
 priv const WHEEL_STREAM_NS: u64 = 500_000_000
 
 /// Whether these deltas come from a continuous device. A stream keeps its first clear answer until it pauses.
-priv fn WheelSense.classify(mut s: WheelSense, x: f64, y: f64, time_ns: u64) -> bool {
+priv fn classify_wheel(mut s: WheelSense, x: f64, y: f64, time_ns: u64) -> bool {
     // Notched wheels report whole notches, or 120ths of one when high-resolution.
     let steps: f64 = if std.os.target() is .Linux { 8.0 } else { 1.0 }
     let notched = is_whole(x * steps) && is_whole(y * steps)
@@ -219,7 +219,7 @@ priv fn wheel_event(mut app: App) -> Wheel needs { Sdl } {
     let y = raw_f64(app.raw, 28)
     let time_ns = app.raw[1]
     // Windows reports touchpads in fractions of a notch, and browsers scroll them that way.
-    let precise = !(std.os.target() is .Windows) && app.wheel.classify(x, y, time_ns)
+    let precise = !(std.os.target() is .Windows) && classify_wheel(mut app.wheel, x, y, time_ns)
     let unit = if precise && !app.x11 { PRECISE } else { NOTCH }
     mouse_at(mut app, raw_f64(app.raw, 36) * k, raw_f64(app.raw, 40) * k)
     Wheel {
@@ -284,7 +284,7 @@ priv fn finger_event(mut app: App, kind: u32) -> Option<Event> needs { Sdl } {
         p.time_ns = app.raw[1]
         if !(phase is .Move) { break }
         app.samples.push(Sample { x: p.x, y: p.y, pressure: p.pressure, time_ns: p.time_ns })
-        if !take_if(mut app.raw) { next => raw_u32(next, 0) == FINGER_MOTION && next[3] == id } { break }
+        if !take_if(mut app.raw, { next => raw_u32(next, 0) == FINGER_MOTION && next[3] == id }) { break }
     }
     if at.is_some() {
         p.dx = p.x - from_x
@@ -292,7 +292,7 @@ priv fn finger_event(mut app: App, kind: u32) -> Option<Event> needs { Sdl } {
     }
     if phase is .Down { p.clicks = count_tap(mut app, p) }
     match at {
-        .Some(i) => if phase is .Up | .Cancel { let _ = app.fingers.remove(i) } else { app.fingers[i] = p }
+        .Some(i) => if phase is .Up | .Cancel { let _ = try app.fingers.remove(i) } else { app.fingers[i] = p }
         .None => if phase is .Down | .Move { app.fingers.push(p) }
     }
     .Some(.Pointer(p))
@@ -337,10 +337,11 @@ priv fn pen_event(mut app: App, kind: u32) -> Option<Event> needs { Sdl } {
             app.samples[last] = Sample { x: p.x, y: p.y, pressure: p.pressure, time_ns: p.time_ns }
         }
         let moving = p.phase is .Move
-        if !take_if(mut app.raw) { next =>
+        let more = take_if(mut app.raw) { next =>
             let k = raw_u32(next, 0)
             (k == PEN_AXIS || moving && k == PEN_MOTION) && raw_u32(next, 20).to_u64() == id
-        } { break }
+        }
+        if !more { break }
     }
     p.dx = if known { p.x - from_x } else { 0.0 }
     p.dy = if known { p.y - from_y } else { 0.0 }

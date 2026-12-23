@@ -1,24 +1,6 @@
 /// The Windows clipboard. SDL exports only plain text, PNG and BMP there, and reads any `text/*` as plain text, so this talks to user32 itself.
 namespace platform
 
-@target(os: "windows")
-priv extern service WinClipboard {
-    fn open(owner: u64) -> i32 = "OpenClipboard";
-    fn close() -> i32 = "CloseClipboard";
-    fn empty() -> i32 = "EmptyClipboard";
-    fn set(format: u32, memory: u64) -> u64 = "SetClipboardData";
-    fn get(format: u32) -> u64 = "GetClipboardData";
-    fn has(format: u32) -> i32 = "IsClipboardFormatAvailable";
-    fn register(@ptr name: [u16]) -> u32 = "RegisterClipboardFormatW";
-    fn next(format: u32) -> u32 = "EnumClipboardFormats";
-    fn name(format: u32, @ptr mut out: [u16], capacity: i32) -> i32 = "GetClipboardFormatNameW";
-    fn alloc(flags: u32, size: u64) -> u64 = "GlobalAlloc";
-    fn free(memory: u64) -> u64 = "GlobalFree";
-    fn lock(memory: u64) -> u64 = "GlobalLock";
-    fn unlock(memory: u64) -> i32 = "GlobalUnlock";
-    fn size(memory: u64) -> u64 = "GlobalSize";
-}
-
 priv const CF_DIB: u32 = 8
 priv const CF_UNICODETEXT: u32 = 13
 priv const CF_HDROP: u32 = 15
@@ -28,15 +10,15 @@ priv const MOVEABLE: u32 = 2
 priv const OPEN_TRIES: u64 = 20
 priv const OPEN_PAUSE_MS: u32 = 5
 
-priv fn open_windows_clipboard(owner: u64) -> bool needs { Sdl, WinClipboard } {
+priv fn open_windows_clipboard(owner: u64) -> bool needs { Sdl } {
     for _ in 0..OPEN_TRIES {
-        if WinClipboard.open(owner) != 0 { return true }
+        if Sdl.win_open(owner) != 0 { return true }
         Sdl.delay(OPEN_PAUSE_MS)
     }
     false
 }
 
-priv fn windows_format(mime: str) -> u32 needs { WinClipboard } {
+priv fn windows_format(mime: str) -> u32 needs { Sdl } {
     match mime {
         "text/plain" => CF_UNICODETEXT
         "image/bmp" => CF_DIB
@@ -47,68 +29,64 @@ priv fn windows_format(mime: str) -> u32 needs { WinClipboard } {
     }
 }
 
-priv fn register_format(name: str) -> u32 needs { WinClipboard } {
+priv fn register_format(name: str) -> u32 needs { Sdl } {
     let wide = std.utf16.utf8_to_utf16(name)
     wide.push(0)
-    WinClipboard.register(wide)
+    Sdl.win_register(wide)
 }
 
 priv fn write_windows_clipboard(window: Window, move items: Vec<ClipItem>) needs { Sdl } fails { Error } {
     for item in mut items { render_item(mut item) }
-    provide { WinClipboard } {
-        let owner = Sdl.get_pointer_property(Sdl.get_window_properties(window.handle), c"SDL.window.win32.hwnd", 0)
-        if !open_windows_clipboard(owner) { fail Error { action: "copy", reason: "another app is using the clipboard" } }
-        defer { let _ = WinClipboard.close() }
-        let _ = WinClipboard.empty()
-        for item in items {
-            let .Bytes(bytes) = item.data else { continue }
-            let mime = plain_mime(item.mime)
-            let body: Vec<u8> = match mime {
-                "text/plain" => wide_text(std.text.from_utf8_lossy(bytes))
-                "text/html" => cf_html(std.text.from_utf8_lossy(bytes))
-                "image/bmp" => std.slice.to_vec(bytes[std.num.min(BMP_HEAD, bytes.len())..])
-                _ => bytes.clone()
-            }
-            put_windows_format(windows_format(mime), body)?
+    let owner = Sdl.get_pointer_property(Sdl.get_window_properties(window.handle), c"SDL.window.win32.hwnd", 0)
+    if !open_windows_clipboard(owner) { fail Error { action: "copy", reason: "another app is using the clipboard" } }
+    defer { let _ = Sdl.win_close() }
+    let _ = Sdl.win_empty()
+    for item in items {
+        let .Bytes(bytes) = item.data else { continue }
+        let mime = plain_mime(item.mime)
+        let body: Vec<u8> = match mime {
+            "text/plain" => wide_text(std.text.from_utf8_lossy(bytes))
+            "text/html" => cf_html(std.text.from_utf8_lossy(bytes))
+            "image/bmp" => std.slice.to_vec(bytes[std.num.min(BMP_HEAD, bytes.len())..])
+            _ => bytes.clone()
         }
+        put_windows_format(windows_format(mime), body)?
     }
 }
 
-priv fn put_windows_format(format: u32, body: [u8]) needs { Sdl, WinClipboard } fails { Error } {
-    let memory = WinClipboard.alloc(MOVEABLE, std.num.max(body.len(), 1))
+priv fn put_windows_format(format: u32, body: [u8]) needs { Sdl } fails { Error } {
+    let memory = Sdl.win_alloc(MOVEABLE, std.num.max(body.len(), 1))
     if memory == 0 { fail Error { action: "copy", reason: "out of memory" } }
-    let at = WinClipboard.lock(memory)
+    let at = Sdl.win_lock(memory)
     let _ = Sdl.write_mem(at, body, std.ffi.CSize.from_u64(body.len()))
-    let _ = WinClipboard.unlock(memory)
+    let _ = Sdl.win_unlock(memory)
     // The system owns the memory only once it accepts it.
-    if WinClipboard.set(format, memory) == 0 {
-        let _ = WinClipboard.free(memory)
+    if Sdl.win_set(format, memory) == 0 {
+        let _ = Sdl.win_free(memory)
         fail Error { action: "copy", reason: "Windows refused the clipboard format" }
     }
 }
 
 priv fn windows_clipboard_types() -> Vec<str> needs { Sdl } {
-    provide { WinClipboard } {
-        let types: Vec<str> = []
-        if !open_windows_clipboard(0) { return types }
-        defer { let _ = WinClipboard.close() }
-        let format = WinClipboard.next(0)
-        while format != 0 {
-            let mime = windows_mime(format)
-            if mime.contains("/") && !types.contains(mime) { types.push(mime) }
-            format = WinClipboard.next(format)
-        }
-        types
+    let types: Vec<str> = []
+    if !open_windows_clipboard(0) { return types }
+    defer { let _ = Sdl.win_close() }
+    let format = Sdl.win_next(0)
+    while format != 0 {
+        let mime = windows_mime(format)
+        if mime.contains("/") && !types.contains(mime) { types.push(mime) }
+        format = Sdl.win_next(format)
     }
+    types
 }
 
 /// Empty for the formats that have no MIME type.
-priv fn windows_mime(format: u32) -> str needs { WinClipboard } {
+priv fn windows_mime(format: u32) -> str needs { Sdl } {
     if format == CF_UNICODETEXT { return "text/plain" }
     if format == CF_DIB { return "image/bmp" }
     if format == CF_HDROP { return "text/uri-list" }
     let wide: [u16; 256] = [0; 256]
-    let length = WinClipboard.name(format, mut wide, 256)
+    let length = Sdl.win_name(format, mut wide, 256)
     if length <= 0 { return "" }
     match std.utf16.utf16_to_utf8_lossy(wide[0..length.to_u64()]) {
         "HTML Format" => "text/html"
@@ -118,24 +96,22 @@ priv fn windows_mime(format: u32) -> str needs { WinClipboard } {
 }
 
 priv fn read_windows_clipboard(mime: str) -> Option<Vec<u8>> needs { Sdl } {
-    provide { WinClipboard } {
-        let format = windows_format(mime)
-        if WinClipboard.has(format) == 0 || !open_windows_clipboard(0) { return .None }
-        defer { let _ = WinClipboard.close() }
-        let memory = WinClipboard.get(format)
-        if memory == 0 { return .None }
-        let at = WinClipboard.lock(memory)
-        if at == 0 { return .None }
-        let bytes = read_bytes(at, WinClipboard.size(memory))
-        let _ = WinClipboard.unlock(memory)
-        .Some(match mime {
-            "text/plain" => str_bytes(narrow_text(bytes))
-            "text/html" => str_bytes(html_fragment(bytes))
-            "image/bmp" => bmp_file(bytes)
-            "text/uri-list" => str_bytes(uri_list(bytes))
-            _ => bytes
-        })
-    }
+    let format = windows_format(mime)
+    if Sdl.win_has(format) == 0 || !open_windows_clipboard(0) { return .None }
+    defer { let _ = Sdl.win_close() }
+    let memory = Sdl.win_get(format)
+    if memory == 0 { return .None }
+    let at = Sdl.win_lock(memory)
+    if at == 0 { return .None }
+    let bytes = read_bytes(at, Sdl.win_size(memory))
+    let _ = Sdl.win_unlock(memory)
+    .Some(match mime {
+        "text/plain" => str_bytes(narrow_text(bytes))
+        "text/html" => str_bytes(html_fragment(bytes))
+        "image/bmp" => bmp_file(bytes)
+        "text/uri-list" => str_bytes(uri_list(bytes))
+        _ => bytes
+    })
 }
 
 /// UTF-16 with CR LF line ends and a NUL.
@@ -169,12 +145,13 @@ priv fn cf_html(html: str) -> Vec<u8> {
     let head: u64 = 105
     let start = head + before.len()
     let end = start + html.len()
-    let ten = { n: u64 =>
-        let digits = ""
-        std.text.push_u64_pad_start(mut digits, n, 10, '0')
-        digits
-    }
-    str_bytes("Version:0.9\r\nStartHTML:${ten(head)}\r\nEndHTML:${ten(end + after.len())}\r\nStartFragment:${ten(start)}\r\nEndFragment:${ten(end)}\r\n${before}${html}${after}\0")
+    str_bytes("Version:0.9\r\nStartHTML:${ten_digits(head)}\r\nEndHTML:${ten_digits(end + after.len())}\r\nStartFragment:${ten_digits(start)}\r\nEndFragment:${ten_digits(end)}\r\n${before}${html}${after}\0")
+}
+
+priv fn ten_digits(n: u64) -> str {
+    let digits = ""
+    std.text.push_u64_pad_start(mut digits, n, 10, std.text.Char('0'))
+    digits
 }
 
 priv fn html_fragment(bytes: [u8]) -> str {
@@ -214,7 +191,7 @@ priv fn bmp_file(dib: [u8]) -> Vec<u8> {
     out.push_u32_le(0)
     out.push_u32_le((BMP_HEAD + header + masks + colors * 4).to_u32())
     let file = out.into_vec()
-    file.append(dib)
+    file.append_move(std.slice.to_vec(dib))
     file
 }
 

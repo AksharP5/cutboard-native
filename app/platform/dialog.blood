@@ -13,11 +13,6 @@ pub struct FileDialog {
     pub many: bool = false
 }
 
-priv extern service DialogHook {
-    @c_symbol("platform_dialog_done")
-    fn done() -> std.ffi.CFn<fn(u64, u64, i32) -> ()>
-}
-
 /// Asks for files to open. The answer comes later as `Event.Dialog` with this id.
 pub fn App.open_files(mut app: App, window: Window, dialog: FileDialog) -> u32 needs { Sdl } { show_dialog(mut app, 0, window, dialog) }
 
@@ -47,7 +42,7 @@ priv fn show_dialog(mut app: App, kind: i32, window: Window, dialog: FileDialog)
     head.push_u32_le(app.user_event + DIALOG_DONE)
     head.push_u32_le(id)
     let _ = Sdl.write_mem(filters, head, std.ffi.CSize.from_u64(DIALOG_HEAD))
-    provide { DialogHook } { Sdl.show_file_dialog(kind, DialogHook.done(), filters, props) }
+    Sdl.show_file_dialog(kind, Sdl.dialog_done_hook(), filters, props)
     Sdl.destroy_properties(props)
     id
 }

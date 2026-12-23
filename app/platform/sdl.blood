@@ -1,4 +1,4 @@
-/// The SDL 3.4 entry points this package calls. Pointers to SDL's own objects are opaque `u64` words that only this package mints.
+/// The SDL 3.4 entry points this package calls, with its own C callbacks and the few user32 calls SDL does not cover. Pointers to SDL's own objects are opaque `u64` words that only this package mints.
 namespace platform
 
 pub shareable extern service Sdl {
@@ -6,10 +6,13 @@ pub shareable extern service Sdl {
     fn quit() = "SDL_Quit";
     fn get_error() -> std.ffi.CStr = "SDL_GetError";
     fn set_hint(name: std.ffi.CStr, value: std.ffi.CStr) -> bool = "SDL_SetHint";
+    fn get_hint(name: std.ffi.CStr) -> Option<std.ffi.CStr> = "SDL_GetHint";
     fn set_app_metadata(name: std.ffi.CStr, version: std.ffi.CStr, id: std.ffi.CStr) -> bool = "SDL_SetAppMetadata";
     fn get_current_video_driver() -> Option<std.ffi.CStr> = "SDL_GetCurrentVideoDriver";
     fn get_ticks_ns() -> u64 = "SDL_GetTicksNS";
     fn delay(ms: u32) = "SDL_Delay";
+    /// Calls `function(userdata)` at once when already on the main thread.
+    fn run_on_main_thread(function: u64, userdata: u64, wait: bool) -> bool = "SDL_RunOnMainThread";
 
     fn malloc(size: std.ffi.CSize) -> u64 = "SDL_malloc";
     fn free(ptr: u64) = "SDL_free";
@@ -121,4 +124,40 @@ pub shareable extern service Sdl {
     fn open_url(url: std.ffi.CStr) -> bool = "SDL_OpenURL";
     fn get_user_folder(folder: i32) -> Option<std.ffi.CStr> = "SDL_GetUserFolder";
     fn get_base_path() -> Option<std.ffi.CStr> = "SDL_GetBasePath";
+
+    @c_symbol("platform_dialog_done")
+    fn dialog_done_hook() -> std.ffi.CFn<fn(u64, u64, i32) -> ()>;
+    @c_symbol("platform_clip_provide")
+    fn clip_provide_hook() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>;
+    @c_symbol("platform_clip_cleanup")
+    fn clip_cleanup_hook() -> std.ffi.CFn<fn(u64) -> ()>;
+
+    @target(os: "windows")
+    fn win_open(owner: u64) -> i32 = "OpenClipboard";
+    @target(os: "windows")
+    fn win_close() -> i32 = "CloseClipboard";
+    @target(os: "windows")
+    fn win_empty() -> i32 = "EmptyClipboard";
+    @target(os: "windows")
+    fn win_set(format: u32, memory: u64) -> u64 = "SetClipboardData";
+    @target(os: "windows")
+    fn win_get(format: u32) -> u64 = "GetClipboardData";
+    @target(os: "windows")
+    fn win_has(format: u32) -> i32 = "IsClipboardFormatAvailable";
+    @target(os: "windows")
+    fn win_register(@ptr name: [u16]) -> u32 = "RegisterClipboardFormatW";
+    @target(os: "windows")
+    fn win_next(format: u32) -> u32 = "EnumClipboardFormats";
+    @target(os: "windows")
+    fn win_name(format: u32, @ptr mut out: [u16], capacity: i32) -> i32 = "GetClipboardFormatNameW";
+    @target(os: "windows")
+    fn win_alloc(flags: u32, size: u64) -> u64 = "GlobalAlloc";
+    @target(os: "windows")
+    fn win_free(memory: u64) -> u64 = "GlobalFree";
+    @target(os: "windows")
+    fn win_lock(memory: u64) -> u64 = "GlobalLock";
+    @target(os: "windows")
+    fn win_unlock(memory: u64) -> i32 = "GlobalUnlock";
+    @target(os: "windows")
+    fn win_size(memory: u64) -> u64 = "GlobalSize";
 }

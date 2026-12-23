@@ -16,27 +16,14 @@ priv struct ClipBoard { items: Vec<ClipItem>, lent: u64 = 0 }
 /// A lazy format being rendered.
 priv struct ClipRequest { mime: str, seed: Vec<u8>, answer: Vec<u8> = [] }
 
-priv extern service ClipHook {
-    @c_symbol("platform_clip_provide")
-    fn provide_symbol() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>;
-    @c_symbol("platform_clip_cleanup")
-    fn cleanup_symbol() -> std.ffi.CFn<fn(u64) -> ()>;
-}
-
-priv extern service ClipCall {
-    @indirect fn render(function: u64, request: u64);
-}
-
 /// Every name Linux apps look for text under. macOS and Windows need the first two at most.
 priv const TEXT_NAMES: [str; 5] = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "TEXT", "STRING"]
 
 /// `text/plain` for any of its names, otherwise the MIME type without parameters.
 priv fn plain_mime(mime: str) -> str {
     for name in TEXT_NAMES { if mime == name { return "text/plain" } }
-    match try mime.find(";") {
-        .Ok(at) => mime[0..at].trim()
-        .Err(_) => mime.clone()
-    }
+    let end = mime.find(";") ?? mime.len()
+    mime[0..end].trim()
 }
 
 /// Replaces the clipboard with plain text.
@@ -66,51 +53,46 @@ pub fn App.write_clipboard(mut app: App, window: Window, move items: Vec<ClipIte
         for name in TEXT_NAMES[..known] { names.push(name.clone()) }
     }
     let board = std.hot.box_new(ClipBoard { items: move items })
-    let offered = provide { std.mem.Arena, ClipHook } {
+    let offered = provide { std.mem.Arena } {
         let pointers = [c_str(name).as_ptr() for name in names]
-        Sdl.set_clipboard_data(ClipHook.provide_symbol(), ClipHook.cleanup_symbol(), board, pointers, std.ffi.CSize.from_u64(pointers.len()))
+        Sdl.set_clipboard_data(Sdl.clip_provide_hook(), Sdl.clip_cleanup_hook(), board, pointers, std.ffi.CSize.from_u64(pointers.len()))
     }
     if !offered { fail sdl_error("copy") }
 }
 
 /// SDL calls this on the main thread while it pumps events. The answer must outlive the call, so the board keeps it until the next one.
 @c_fn("platform_clip_provide")
-priv fn clip_provide(board: u64, mime: u64, size: u64) -> u64 {
-    provide { Sdl } {
-        let zero: std.bytes.Bytes = std.bytes.Bytes.zeroed(8)
-        let _ = Sdl.write_mem(size, zero, std.ffi.CSize.from_u64(8))
-        let .Some(clip) = std.hot.try_box_take<ClipBoard>(board) else { return 0 }
-        if clip.lent != 0 { Sdl.free(clip.lent) }
-        clip.lent = 0
-        let wanted = plain_mime(read_c_str(mime))
-        if clip.items.find_index({ i => plain_mime(i.mime) == wanted }) is .Some(at) {
-            render_item(mut clip.items[at])
-            if clip.items[at].data is .Bytes(bytes) {
-                // A NUL ends it for the readers that expect C text.
-                clip.lent = Sdl.malloc(std.ffi.CSize.from_u64(bytes.len() + 1))
-                let _ = Sdl.write_mem(clip.lent, bytes, std.ffi.CSize.from_u64(bytes.len()))
-                let _ = Sdl.write_mem(clip.lent + bytes.len(), [0u8], std.ffi.CSize.from_u64(1))
-                let length = std.bytes.Bytes.new()
-                length.push_u64_le(bytes.len())
-                let _ = Sdl.write_mem(size, length, std.ffi.CSize.from_u64(8))
-            }
+priv fn clip_provide(board: u64, mime: u64, size: u64) -> u64 needs { Sdl } {
+    let _ = Sdl.write_mem(size, [0u8; 8], std.ffi.CSize.from_u64(8))
+    let .Some(clip) = std.hot.try_box_take<ClipBoard>(board) else { return 0 }
+    if clip.lent != 0 { Sdl.free(clip.lent) }
+    clip.lent = 0
+    let wanted = plain_mime(read_c_str(mime))
+    if clip.items.find_index({ i => plain_mime(i.mime) == wanted }) is .Some(at) {
+        render_item(mut clip.items[at])
+        if clip.items[at].data is .Bytes(bytes) {
+            // A NUL ends it for the readers that expect C text.
+            clip.lent = Sdl.malloc(std.ffi.CSize.from_u64(bytes.len() + 1))
+            let _ = Sdl.write_mem(clip.lent, bytes, std.ffi.CSize.from_u64(bytes.len()))
+            let _ = Sdl.write_mem(clip.lent + bytes.len(), [0u8], std.ffi.CSize.from_u64(1))
+            let length = std.bytes.Bytes.new()
+            length.push_u64_le(bytes.len())
+            let _ = Sdl.write_mem(size, length, std.ffi.CSize.from_u64(8))
         }
-        let answer = clip.lent
-        std.hot.box_put(board, move clip)
-        answer
     }
+    let answer = clip.lent
+    std.hot.box_put(board, move clip)
+    answer
 }
 
 @c_fn("platform_clip_cleanup")
-priv fn clip_cleanup(board: u64) {
-    provide { Sdl } {
-        let .Some(clip) = std.hot.try_box_into_inner<ClipBoard>(board) else { return }
-        if clip.lent != 0 { Sdl.free(clip.lent) }
-    }
+priv fn clip_cleanup(board: u64) needs { Sdl } {
+    let .Some(clip) = std.hot.try_box_into_inner<ClipBoard>(board) else { return }
+    if clip.lent != 0 { Sdl.free(clip.lent) }
 }
 
 /// Runs a lazy item's renderer and keeps the result.
-priv fn render_item(mut item: ClipItem) {
+priv fn render_item(mut item: ClipItem) needs { Sdl } {
     let function: u64 = 0
     let taken: Vec<u8> = []
     match item.data {
@@ -121,14 +103,14 @@ priv fn render_item(mut item: ClipItem) {
         }
     }
     let request = std.hot.box_new(ClipRequest { mime: item.mime.clone(), seed: move taken })
-    provide { ClipCall } { ClipCall.render(function, request) }
+    let _ = Sdl.run_on_main_thread(function, request, true)
     let done = std.hot.box_into_inner<ClipRequest>(request)
     item.data = .Bytes(move done.answer)
 }
 
 /// Fills in the lazy format an `@c_fn` was asked for: `render` gets the MIME type and the seed.
 pub fn answer_clip(request: u64, render: (str, [u8]) -> Vec<u8>) {
-    std.hot.with_box_mut<ClipRequest>(request) { mut r => r.answer = render(r.mime, r.seed) }
+    std.hot.with_box_mut(request) { mut r: ClipRequest => r.answer = render(r.mime, r.seed) }
 }
 
 /// Formats on the clipboard, as MIME types. Text in any encoding is `text/plain`.
@@ -186,7 +168,7 @@ pub fn paths_from_uri_list(list: str) -> Vec<str> {
         let host: view str = rest[0..from]
         if !host.is_empty() && host != "localhost" { continue }
         let path = ""
-        if try std.url.decode_component(rest[from..], mut path) is .Err(_) { continue }
+        std.url.decode_component(rest[from..], mut path) catch { _ => continue }
         // `/C:/x` names a Windows drive.
         let drive = path.len() > 2 && path.byte(0) == '/' && path.byte(2) == ':'
         paths.push(if drive { path[1..].clone() } else { path })
@@ -194,4 +176,7 @@ pub fn paths_from_uri_list(list: str) -> Vec<str> {
     paths
 }
 
-priv fn str_bytes(text: str) -> Vec<u8> { std.slice.to_vec(std.str.as_bytes(text)) }
+priv fn str_bytes(text: str) -> Vec<u8> {
+    let bytes: [u8] = text
+    std.slice.to_vec(bytes)
+}
