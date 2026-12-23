@@ -32,6 +32,9 @@ priv fn bezier(t: f64, x1: f64, y1: f64, x2: f64, y2: f64) -> f64 {
 /// CSS `ease-out`
 priv fn ease_out(t: f64) -> f64 { bezier(t, 0.0, 0.0, 0.58, 1.0) }
 
+/// CSS `ease-in-out`
+priv fn ease_in_out(t: f64) -> f64 { bezier(t, 0.42, 0.0, 0.58, 1.0) }
+
 priv fn mix_byte(a: u8, b: u8, t: f64) -> f64 { a.to_f64() + (b.to_f64() - a.to_f64()) * t }
 
 /// Blends premultiplied, as CSS transitions do, so that nothing darkens on the way from transparent.
@@ -99,6 +102,12 @@ fn Ui.ease_at(ui: Ui, e: Ease) -> Look {
             look.opacity *= ease_out(clamp(age / POP_FADE, 0.0, 1.0)).to_f32()
             if !ui.is_calm { look.scale *= (0.88 + 0.12 * bezier(age / POP_GROW, 0.34, 1.5, 0.64, 1.0)).to_f32() }
         }
+        .Pulse => if !ui.is_calm {
+            let u = age / PULSE % 2.0
+            let u = ease_in_out(if u > 1.0 { 2.0 - u } else { u })
+            look.ring_width += u.to_f32()
+            look.scale *= (1.0 + 0.12 * u).to_f32()
+        }
         .Bounce => if !ui.is_calm { look.scale *= bezier(age / BOUNCE, 0.3, 1.0, 0.6, 1.0).to_f32() }
     }
     look
@@ -108,6 +117,7 @@ fn Ui.ease_at(ui: Ui, e: Ease) -> Look {
 priv const POP_FADE: f64 = 130.0
 priv const POP_GROW: f64 = 380.0
 priv const BOUNCE: f64 = 500.0
+priv const PULSE: f64 = 450.0
 
 fn Ease.ends(e: Ease) -> f64 {
     let enter = match e.enter {
@@ -115,6 +125,7 @@ fn Ease.ends(e: Ease) -> f64 {
         .Fade(ms) => ms.to_f64()
         .Pop => POP_GROW
         .Bounce => BOUNCE
+        .Pulse => std.f64.INFINITY
     }
     std.num.max(if e.ms > 0.0 { e.start + e.ms } else { std.f64.NEG_INFINITY }, if enter > 0.0 { e.born + enter } else { std.f64.NEG_INFINITY })
 }

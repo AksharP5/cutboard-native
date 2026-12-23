@@ -24,6 +24,8 @@ pub struct Float {
     pub anchor_width: bool = false
     /// Without room to its right, lies over the anchor instead, as upstream's submenus.
     pub laps: bool = false
+    /// Points at the anchor with a small triangle.
+    pub arrow: bool = false
     /// Boxes with a higher `z` are in front whatever the order they are described in.
     pub z: u32 = 0
     /// Closes on Escape and on a press outside. The canvas still gets that press.
@@ -65,6 +67,7 @@ fn Ui.begin_float(mut ui: Ui, mut open: bool, f: Float, b: Box) -> bool {
         is_flippable: f.flip
         has_anchor_width: f.anchor_width
         can_lap: f.laps
+        has_arrow: f.arrow
         z: f.z
         order
     })
@@ -160,6 +163,39 @@ priv fn along(a: Afloat, from: f64, to: f64, size: f64) -> f64 {
     }
 }
 
+/// The triangle from a popover to its anchor.
+fn Ui.paint_arrow(ui: Ui, mut list: raster.List, i: u64, r: geo.Bounds) {
+    let a = ui.nodes[i].afloat ?? return
+    if !a.has_arrow { return }
+    let to = if ui.index(a.anchor) is .Some(k) { ui.places[k].rect() } else { return }
+    let x = clamp((to.x1 + to.x2) / 2.0, r.x1 + 10.0, r.x2 - 10.0)
+    let y = clamp((to.y1 + to.y2) / 2.0, r.y1 + 10.0, r.y2 - 10.0)
+    // From the tip, across to the edge of the box, and along it.
+    let (tip, out, along) = if to.x2 <= r.x1 {
+        (geo.pt(r.x1 - ARROW, y), geo.pt(-1.0, 0.0), geo.pt(0.0, 1.0))
+    } else if to.x1 >= r.x2 {
+        (geo.pt(r.x2 + ARROW, y), geo.pt(1.0, 0.0), geo.pt(0.0, 1.0))
+    } else if to.y2 <= r.y1 {
+        (geo.pt(x, r.y1 - ARROW), geo.pt(0.0, -1.0), geo.pt(1.0, 0.0))
+    } else {
+        (geo.pt(x, r.y2 + ARROW), geo.pt(0.0, 1.0), geo.pt(1.0, 0.0))
+    }
+    let p = geo.Path.new()
+    p.move_to(tip.x, tip.y)
+    p.line_to(tip.x - (out.x - along.x) * ARROW, tip.y - (out.y - along.y) * ARROW)
+    p.line_to(tip.x - (out.x + along.x) * ARROW, tip.y - (out.y + along.y) * ARROW)
+    p.close()
+    for by in [2.0f64, 3.0, 4.0] {
+        list.push_transform(geo.Affine.translation(out.x * by, out.y * by))
+        list.fill(p, .NonZero, raster.Color.rgba(0, 0, 0, 4))
+        list.pop()
+    }
+    list.fill(p, .NonZero, ui.theme.popup_bg)
+}
+
+/// How far the triangle sticks out; at its foot it is twice as wide.
+priv const ARROW: f64 = 10.0
+
 // What is open
 
 /// Compares what is open with what was: moves the focus into what opened and back out of what closed.
@@ -210,7 +246,10 @@ fn Ui.focus_inside(mut ui: Ui, id: u64) {
         ui.set_focus(0, false)
         return
     }
+    // Upstream's dialogs pass over their close button.
+    let is_modal = ui.is_modal_box(root)
     let first: Option<u64> = .None
+    let is_second = false
     for i in root..ui.nodes[root].end.to_u64() {
         let node = ui.nodes[i]
         if node.has(AUTOFOCUS) && !node.has(DISABLED) {
@@ -218,7 +257,10 @@ fn Ui.focus_inside(mut ui: Ui, id: u64) {
             ui.select_field(node.id)
             return
         }
-        if first is .None && ui.is_tab_stop(i) { first = .Some(i) }
+        if (first is .None || is_modal && !is_second) && ui.is_tab_stop(i) {
+            is_second = first is .Some(_)
+            first = .Some(i)
+        }
     }
     if first is .Some(i) { ui.set_focus(ui.nodes[i].id, ui.is_focus_visible) } else { ui.set_focus(0, false) }
 }

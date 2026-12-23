@@ -25,6 +25,7 @@ pub fn Ui.event(mut ui: Ui, event: Event, now: f64) -> Route {
         .Blur => {
             for h in ui.holds { if h.id != 0 && h.is_drag { ui.signals.push(Signal { id: h.id, act: .Drag(drag_of(h, .Cancel, Mods {})) }) } }
             ui.holds.clear()
+            let _ = ui.lift_cancel()
             ui.is_space_down = false
             ui.set_hover([])
             .Canvas
@@ -127,6 +128,7 @@ fn Ui.refresh_hover(mut ui: Ui) {
 
 /// The cursor for where the pointer is, or `None` over the canvas.
 pub fn Ui.cursor(ui: Ui) -> Option<Cursor> {
+    if ui.is_lifting() { return .Some(.Grabbing) }
     for h in ui.holds {
         if h.id == 0 && h.bar == 0 { return .None }
         if ui.index(h.id) is .Some(i) { return .Some(ui.cursor_of(i)) }
@@ -184,6 +186,7 @@ fn Ui.on_down(mut ui: Ui, p: Pointer) -> Route {
     ui.signals.push(Signal { id: node.id, act: .Press(p) })
     if node.has(DRAGGABLE) { ui.signals.push(Signal { id: node.id, act: .Drag(Drag { phase: .Down, x: p.x, y: p.y, from_x: p.x, from_y: p.y, mods: p.mods }) }) }
     // A field that selects all of itself keeps that on the press that focused it.
+    if !is_field { ui.lift_down(control, p) }
     if is_field { ui.field_down(control, p, is_first) }
     ui.restate(node.id)
     .Ui
@@ -207,6 +210,7 @@ fn Ui.on_move(mut ui: Ui, p: Pointer) -> Route {
     let before = ui.holds[k].at
     ui.holds[k].at = at
     ui.pointer = .Some(at)
+    if ui.lift_move(p) { return .Ui }
     let h = ui.holds[k]
     if h.id == 0 && h.bar == 0 { return .Canvas }
     if h.bar > 1 {
@@ -259,7 +263,9 @@ fn Ui.on_up(mut ui: Ui, p: Pointer) -> Route {
     let _ = ui.holds.swap_remove(k) ?? h
     ui.let_go(h.pointer)
     let hit = ui.hit(at)
-    if h.id != 0 {
+    if ui.lift_up(p.id) {
+        ui.restate(h.id)
+    } else if h.id != 0 {
         if h.is_drag { ui.say_drag(h.id, drag_of(Hold { at, ..h }, .Up, p.mods)) }
         if hit is .Some(i) && ui.index(h.id) is .Some(owner) {
             if ui.is_within(i, owner) && ui.control_at(i) == .Some(owner) {
@@ -282,6 +288,7 @@ fn Ui.on_cancel(mut ui: Ui, p: Pointer) -> Route {
     let h = ui.holds[k]
     let _ = ui.holds.swap_remove(k) ?? h
     ui.let_go(h.pointer)
+    let _ = ui.lift_cancel()
     if h.id != 0 {
         if h.is_drag { ui.say_drag(h.id, drag_of(h, .Cancel, p.mods)) }
         ui.restate(h.id)

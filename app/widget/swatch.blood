@@ -1,0 +1,188 @@
+/// Colors: the squares to pick from, and the surfaces to mix one on.
+namespace widget
+
+@derive(Copy, Eq)
+pub enum SwatchSize { Small, Large, Trigger }
+
+pub struct SwatchStyle {
+    pub size: SwatchSize = .Small
+    /// The current color.
+    pub is_on: bool = false
+    /// The key that picks it, written in its corner.
+    pub hotkey: str = ""
+    pub opens: Option<bool> = .None
+    /// The slash upstream draws when there is no one color.
+    pub is_mixed: bool = false
+    pub roves: bool = false
+    pub key: str = ""
+}
+
+/// A square of a color. Returns whether it was clicked.
+pub fn Ui.swatch(mut ui: Ui, name: str, color: raster.Color, s: SwatchStyle = SwatchStyle {}) -> bool {
+    let t = ui.theme
+    let (side, radius): (f64, f64) = match s.size {
+        .Small => (22.0, 4.0)
+        .Large => (30.0, 6.0)
+        .Trigger => (26.0, 5.0)
+    }
+    let outline = if t.is_dark { t.gray_80 } else { t.gray_20 }
+    let is_pale = color.a == 0 || is_light(color, if s.size is .Large { 255.0 } else { 240.0 })
+    let base = Look { ring: if is_pale { outline } else { CLEAR }, ring_width: if is_pale { 1.0 } else { 0.0 } }
+    let is_large = s.size is .Large
+    let hover = if is_large && !s.is_on { Look { ring: t.primary, ring_width: -1.0 } } else { base }
+    let press = if is_large { base } else { Look { ring: t.primary, ring_width: 1.0 } }
+    let style = Style { base, hover: .Some(hover), press: .Some(press), radii: raster.Radii.all(radius) }
+    let b = Box { key: s.key.clone(), name: name.clone(), role: if s.opens is .Some(_) { .Button } else { .Radio }, w: .Px(side), h: .Px(side), justify: .Center }
+    let c = Control { checked: if s.opens is .Some(_) { .None } else { .Some(s.is_on) }, opens: s.opens, roves: s.roves }
+    ui.control(b, c) { ui =>
+        // Below the ring, which hover draws inside the edge.
+        if color.a == 0 { ui.checkers(radius.to_f32()) } else { ui.block(w: .Fill, h: .Fill, pin: .Some(Pin { l: 0.0, t: 0.0, r: 0.0, b: 0.0 }), style: .Some(Style.fill(color, radius))) }
+        ui.block(pin: .Some(Pin { l: 0.0, t: 0.0, r: 0.0, b: 0.0 }), style: .Some(style))
+        if s.is_mixed { ui.icon(Icon.Slash, size: 20.0, ink: t.gray_60) }
+        if s.is_on {
+            let ring = Look { ring: t.primary_darkest, ring_width: 1.0 }
+            let mark = Style { base: ring, press: .Some(Look {}), focus: .Some(Look {}), radii: raster.Radii.all(radius) }
+            ui.block(pin: .Some(Pin { l: -1.0, t: -1.0, r: -1.0, b: -1.0 }), style: .Some(mark))
+        }
+        let halo = Style { focus: .Some(Look { ring: t.focus_highlight, ring_width: -3.0 }), radii: raster.Radii.all(radius + 1.0) }
+        ui.block(pin: .Some(Pin { l: -4.0, t: -4.0, r: -4.0, b: -4.0 }), style: .Some(halo))
+        if !s.hotkey.is_empty() {
+            let ink = if color.a == 0 || is_light(color, 160.0) { raster.Color.BLACK } else { raster.Color.WHITE }
+            ui.text(s.hotkey, size: 10.0, family: CODE, ink: ink, pin: .Some(Pin { r: 4.0, b: 2.0 }), is_hidden: true)
+        }
+    }
+}
+
+/// Upstream's `!isColorDark(color, threshold)`.
+priv fn is_light(c: raster.Color, threshold: f64) -> bool { (c.r.to_f64() * 299.0 + c.g.to_f64() * 587.0 + c.b.to_f64() * 114.0) / 1000.0 >= threshold }
+
+fn Ui.checkers(mut ui: Ui, radius: f32) {
+    let id = ui.make_id("")
+    let _ = ui.push(Node { id, parent: 0, what: .Checkers(radius), flow: Flow { w: .Fill, h: .Fill, pin: .Some(Pin { l: 0.0, t: 0.0, r: 0.0, b: 0.0 }) } })
+}
+
+/// What happened on a color surface.
+@derive(Copy)
+pub struct MixReply {
+    pub changed: bool = false
+    /// The pointer or key let go: the time for one step of undo.
+    pub is_done: bool = false
+}
+
+/// The names of the parts of `color_mixer`, for assistive technology.
+pub struct MixerNames { pub shade: str = "Saturation and brightness", pub hue: str = "Hue", pub opacity: str = "Opacity" }
+
+/// A color as a person mixes it. Hue and saturation survive a trip through black or gray here, which they would not
+/// in the color itself.
+@derive(Copy, Eq, Show)
+pub struct Mix { pub hue: f64 = 0.0, pub saturation: f64 = 0.0, pub value: f64 = 0.0, pub alpha: f64 = 1.0 }
+
+pub fn Mix.color(m: Mix) -> raster.Color { raster.Color { a: (m.alpha * 255.0 + 0.5).to_u8(), ..hsv(m.hue, m.saturation, m.value) } }
+
+/// Takes in a color, keeping hue and saturation where the color has none.
+pub fn Mix.of(before: Mix, color: raster.Color) -> Mix {
+    if before.color() == color { return before }
+    let (hue, saturation, value) = to_hsv(color)
+    Mix {
+        hue: if saturation == 0.0 { before.hue } else { hue }
+        saturation: if value == 0.0 { before.saturation } else { saturation }
+        value
+        alpha: color.a.to_f64() / 255.0
+    }
+}
+
+/// The saturation square with the hue strip below it, and the opacity strip when `has_alpha`.
+pub fn Ui.color_mixer(mut ui: Ui, mut mix: Mix, has_alpha: bool, names: MixerNames = MixerNames {}) -> MixReply {
+    let reply = MixReply {}
+    let before = mix
+    ui.column(w: .Fill, gap: 12.0) { ui =>
+        let at = ui.begin_control(Box { name: names.shade.clone(), role: .Slider, w: .Fill, h: .Px(130.0), cursor: .Crosshair }, Control { drags: true, value: "${percent(mix.saturation)}, ${percent(mix.value)}" })
+        let id = ui.nodes[at.to_u64()].id
+        if ui.drag_part(id, 0.0) is .Some((x, y, is_done)) {
+            mix = Mix { saturation: x, value: 1.0 - y, ..mix }
+            reply.is_done = is_done
+        }
+        if ui.arrow(id) is .Some((x, y)) {
+            mix = Mix { saturation: clamp(mix.saturation + x, 0.0, 1.0), value: clamp(mix.value - y, 0.0, 1.0), ..mix }
+            reply.is_done = true
+        }
+        ui.surface(.Shades(mix.hue))
+        ui.knob(mix.saturation, 1.0 - mix.value, 0.0, Mix { alpha: 1.0, ..mix }.color())
+        let _ = ui.end_control(at)
+        if ui.strip_of(names.hue, .Hues, mut mix.hue, hsv(mix.hue, 1.0, 1.0)) is .Some(is_done) { reply.is_done = reply.is_done || is_done }
+        let solid = Mix { alpha: 1.0, ..mix }.color()
+        if has_alpha { if ui.strip_of(names.opacity, .Fade(solid), mut mix.alpha, solid) is .Some(is_done) { reply.is_done = reply.is_done || is_done } }
+    }
+    reply.changed = mix != before
+    reply
+}
+
+priv fn percent(part: f64) -> str { "${(part * 100.0 + 0.5).to_u64()}%" }
+
+fn Ui.surface(mut ui: Ui, what: What) {
+    let id = ui.make_id("")
+    let _ = ui.push(Node { id, parent: 0, what, flow: Flow { w: .Fill, h: .Fill, pin: .Some(Pin { l: 0.0, t: 0.0, r: 0.0, b: 0.0 }) } })
+}
+
+/// The width of what is dragged on a color surface.
+priv const KNOB: f64 = 14.0
+
+/// The ring that marks a place on a surface, `x` and `y` from 0 to 1, keeping `inset` from its ends.
+fn Ui.knob(mut ui: Ui, x: f64, y: f64, inset: f64, color: raster.Color) {
+    let base = Look { fill: color, border: raster.Color.WHITE, ring: raster.Color.rgba(0, 0, 0, 77), ring_width: 1.0 }
+    let look = Style { base, focus: .Some(Look { ring: ui.theme.focus_highlight, ring_width: 3.0, ..base }), border_width: 2.0, radii: raster.Radii.all(KNOB / 2.0) }
+    // Offsets from the middle of the box, which `Look.dx` cannot give as it counts in pixels.
+    ui.column(pin: .Some(Pin { l: inset - KNOB / 2.0, r: inset - KNOB / 2.0, t: -KNOB / 2.0, b: -KNOB / 2.0 })) { ui =>
+        ui.block(h: .Part(y), shrink: true)
+        ui.row(w: .Fill, h: .Px(KNOB)) { ui =>
+            ui.block(w: .Part(x), h: .Px(1.0), shrink: true)
+            ui.block(w: .Px(KNOB), h: .Px(KNOB), style: .Some(look))
+            ui.block(w: .Part(1.0 - x), h: .Px(1.0), shrink: true)
+        }
+        ui.block(h: .Part(1.0 - y), shrink: true)
+    }
+}
+
+/// A strip to drag along; `part` goes from 0 to 1. Returns whether a change is complete, or nothing without one.
+fn Ui.strip_of(mut ui: Ui, name: str, what: What, mut part: f64, color: raster.Color) -> Option<bool> {
+    let at = ui.begin_control(Box { name: name.clone(), role: .Slider, w: .Fill, h: .Px(12.0) }, Control { drags: true, value: percent(part) })
+    let id = ui.nodes[at.to_u64()].id
+    let reply: Option<bool> = .None
+    if ui.drag_part(id, 6.0) is .Some((x, _, is_done)) {
+        part = x
+        reply = .Some(is_done)
+    }
+    if ui.arrow(id) is .Some((x, y)) {
+        part = clamp(part + x - y, 0.0, 1.0)
+        reply = .Some(true)
+    }
+    ui.surface(what)
+    ui.knob(part, 0.5, 6.0, color)
+    let _ = ui.end_control(at)
+    reply
+}
+
+/// Where a drag is on its control, from 0 to 1 both ways, and whether it is over.
+fn Ui.drag_part(mut ui: Ui, id: u64, inset: f64) -> Option<(f64, f64, bool)> {
+    let drags = ui.drags(id)
+    let d = drags.try_pop()?
+    let r = ui.rect(id)?
+    let x = clamp((d.x - r.x1 - inset) / std.num.max(r.x2 - r.x1 - 2.0 * inset, 1.0), 0.0, 1.0)
+    let y = clamp((d.y - r.y1) / std.num.max(r.y2 - r.y1, 1.0), 0.0, 1.0)
+    .Some((if ui.is_rtl { 1.0 - x } else { x }, y, d.phase is .Up || d.phase is .Cancel))
+}
+
+/// A step of one hundredth with the arrow keys, of a tenth with Shift.
+fn Ui.arrow(mut ui: Ui, id: u64) -> Option<(f64, f64)> {
+    let ahead: f64 = if ui.is_rtl { -1.0 } else { 1.0 }
+    let keys: [(str, f64, f64)] = [("ArrowRight", ahead, 0.0), ("ArrowLeft", -ahead, 0.0), ("ArrowDown", 0.0, 1.0), ("ArrowUp", 0.0, -1.0)]
+    for (key, x, y) in keys {
+        for is_large in [false, true] {
+            let wanted = key_hash(key, Mods { shift: is_large })
+            if ui.hear(id, { a => if a is .Key(k) { k == wanted } else { false } }) is .None { continue }
+            let by = if is_large { 0.1 } else { 0.01 }
+            return .Some((x * by, y * by))
+        }
+    }
+    .None
+}
