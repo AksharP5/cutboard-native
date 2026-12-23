@@ -6,6 +6,9 @@ namespace sketch
 priv const HALF_PI_HEAD: f64 = 1.5707963267341256
 priv const HALF_PI_MIDDLE: f64 = 6.077100506303966e-11
 priv const HALF_PI_TAIL: f64 = 2.0222662487959506e-21
+/// The same as one double and what it leaves out.
+priv const HALF_PI: f64 = 1.5707963267948966
+priv const HALF_PI_REST: f64 = 6.123233995736766e-17
 
 /// `(sin(x), cos(x))`, by the angle sum with the nearest of the tabulated `k / 128`.
 @overflow(wrap)
@@ -35,6 +38,34 @@ priv fn sin_cos(x: f64) -> (f64, f64) {
         2 => (-sin, -cos)
         _ => (-cos, sin)
     }
+}
+
+/// `Math.atan2`, as close as `sin_cos`. The laser draws one more or one fewer cap point depending on this last bit.
+priv fn atan2(y: f64, x: f64) -> f64 {
+    let rough = std.f64.atan2(y, x)
+    let steep = y.abs() > x.abs()
+    let num = if steep { x.abs() } else { y.abs() }
+    let den = if steep { y.abs() } else { x.abs() }
+    if !(num > 1e-100 && den < 1e100) { return rough }
+
+    // The acute angle is `k / 128 + d`, where `tan(d)` is what turning back by `k / 128` leaves.
+    let k = std.f64.round_ties_even(std.f64.atan2(num, den) * 128.0)
+    let row = SIN_COS[k.to_u64()]
+    let p = num * row[2]
+    let q = den * row[0]
+    let exact_part = std.f64.fma(num, row[2], -p) - std.f64.fma(den, row[0], -q)
+    let tan = (p - q + (exact_part + (num * row[3] - den * row[1]))) / (den * row[2] + num * row[0])
+    let t2 = tan * tan
+    let d = tan - tan * t2 * (1.0 / 3.0 - t2 * (1.0 / 5.0))
+
+    let toward = if steep == (x < 0.0) { 1.0 } else { -1.0 }
+    let quarter = if steep { 1.0 } else if x < 0.0 { 2.0 } else { 0.0 }
+    let sign = if quarter == 0.0 { 1.0 } else { toward }
+    let base = quarter * HALF_PI
+    let step = sign * k / 128.0
+    let head = base + step
+    let angle = head + (step - (head - base) + (sign * d + quarter * HALF_PI_REST))
+    if y < 0.0 { -angle } else { angle }
 }
 
 /// `sin(k / 128)` and `cos(k / 128)`, each as a double and what it leaves out.
