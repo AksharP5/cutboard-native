@@ -1,0 +1,199 @@
+/// Draws a quadrant chart. Port of Pele's `diagrams/quadrant/render.ts`.
+namespace mermaid
+
+const TILE_GAP: f64 = 4.0
+/// Charts with more points than this don't search for free places for their names.
+const CAREFUL_POINTS: u64 = 300
+
+priv fn length_setting(conf: Conf, key: str, fallback: f64, max: f64) -> f64 { if conf.get(key) is .Number(x) && x >= 0.0 { geo.js.min(x, max) } else { fallback } }
+
+/// Mermaid's font size keys; without them the sizes follow the diagram's.
+priv fn text_size_setting(conf: Conf, key: str, fallback: f64) -> f64 {
+    if conf.get(key) is .Number(x) && std.f64.is_finite(x) { geo.js.min(72.0, geo.js.max(4.0, x)) } else { fallback }
+}
+
+/// A size that differs from the one a label inherits, as an attribute.
+priv fn size_attribute(own: f64, inherited: f64) -> str { if own == inherited { "" } else { " font-size=\"${number_text(own)}\"" } }
+
+priv fn hex_color(color: str) -> str { if color.starts_with("#") { color[..].clone() } else { "#$color" } }
+
+@derive(Copy)
+struct Bounds { x0: f64, y0: f64, x1: f64, y1: f64 }
+
+/// Whether a box is clear of all others. Empty ones, of quadrants without a name, are in nobody's way.
+fn Bounds.is_clear(b: Bounds, taken: [Bounds]) -> bool {
+    for t in taken {
+        if t.x0 >= t.x1 || t.y0 >= t.y1 { continue }
+        if b.x0 < t.x1 && b.x1 > t.x0 && b.y0 < t.y1 && b.y1 > t.y0 { return false }
+    }
+    true
+}
+
+struct QuadrantDot { cx: f64, cy: f64, reach: f64, text: Label }
+
+/// The plot between the axes, the size of each quadrant in it, and what names of points keep clear of: the gaps between quadrants, the
+/// quadrants' names, the points, and the names placed before them.
+struct QuadrantPlot { left: f64, top: f64, w: f64, h: f64, tile_w: f64, tile_h: f64, taken: Vec<Bounds> }
+
+/// Names go below their points, or above, right or left of them, or below their quadrant's name, whichever is the first place that is in the chart
+/// and free. A second round lets them cross the gaps between quadrants.
+fn QuadrantPlot.place(mut p: QuadrantPlot, dot: QuadrantDot, pad: f64, careful: bool) -> str {
+    let (cx, cy) = (dot.cx, dot.cy)
+    let right = p.left + p.w
+    let bottom = p.top + p.h
+    let half_w = dot.text.width / 2.0
+    let half_h = dot.text.size * 0.6 + (dot.text.height - dot.text.line_height) / 2.0
+    let away = dot.reach + pad
+    let inset = geo.js.min(away, geo.js.max(0.0, (p.tile_w - dot.text.width) / 2.0))
+    let upper = cy < p.top + p.h / 2.0
+    let quadrant: u64 = if cx < p.left + p.w / 2.0 { if upper { 1 } else { 2 } } else if upper { 0 } else { 3 }
+    let below = geo.js.max(cy + away, p.taken[2 + quadrant].y1 + pad) + half_h
+    let spots: [(f64, f64); 5] = [(cx, cy + away + half_h), (cx, cy - away - half_h), (cx + away + half_w, cy), (cx - away - half_w, cy), (cx, below)]
+    let tx = cx
+    let ty = spots[0].1
+    let found = false
+    for k in 0..10 {
+        let spot = k % 5
+        let (x, y) = spots[spot]
+        // A name moved below its quadrant's keeps clear of the plot's edge.
+        let margin = if spot == 4 { inset } else { 0.0 }
+        if (spot < 2 || spot == 4) && dot.text.width < p.w { x = geo.js.min(geo.js.max(x, p.left + half_w + margin), right - half_w - margin) }
+        let box = Bounds { x0: x - half_w, y0: y - half_h, x1: x + half_w, y1: y + half_h }
+        if box.x0 < p.left || box.x1 > right || box.y0 < p.top || box.y1 > bottom { continue }
+        let free = !careful || box.is_clear(p.taken[if k < 5 { 0 } else { 2 }..])
+        if !found || free {
+            tx = x
+            ty = y
+            found = true
+        }
+        if free { break }
+    }
+    if careful { p.taken.push(Bounds { x0: tx - half_w, y0: ty - half_h, x1: tx + half_w, y1: ty + half_h }) }
+    label_svg(dot.text, tx, ty, " class=\"pele-label\"")
+}
+
+struct DrawnPoints { circles: Vec<str> = [], dots: Vec<QuadrantDot> = [] }
+
+fn QuadrantPlot.points(p: QuadrantPlot, db: QuadrantDb, conf: Conf, face: Face, size: f64) -> DrawnPoints needs { Widths } {
+    let radius = length_setting(conf, "pointRadius", 5.0, 200.0)
+    let out = DrawnPoints {}
+    for point in db.points {
+        if !(point.x >= 0.0 && point.x <= 1.0 && point.y >= 0.0 && point.y <= 1.0) { continue }
+        let shared = db.classes.lookup(point.class_name) ?? PointStyle {}
+        let r = geo.js.min(point.style.radius ?? shared.radius ?? radius, 2000.0)
+        let color = color_or(point.style.color, shared.color)
+        let stroke = color_or(point.style.stroke_color, shared.stroke_color)
+        let width = color_or(point.style.stroke_width, shared.stroke_width)
+        let styles: Vec<str> = []
+        if !color.is_empty() { styles.push("fill:${hex_color(color)}") }
+        if !width.is_empty() {
+            if !stroke.is_empty() { styles.push("stroke:${hex_color(stroke)}") }
+            styles.push("stroke-width:$width")
+        }
+        let cx = p.left + point.x * p.w
+        let cy = p.top + (1.0 - point.y) * p.h
+        let outline = if width.is_empty() { 0.0 } else { geo.js.min(model.js_parse_float(width), 400.0) / 2.0 }
+        out.dots.push(QuadrantDot { cx, cy, reach: r + outline, text: layout_label(point.text.text, point.text.markdown, face, size, geo.js.max(p.w, 40.0)) })
+        let drawn = if !width.is_empty() && stroke.is_empty() { " stroke=\"${series_color(0)}\"" } else { "" }
+        out.circles.push("<circle class=\"pele-point${class_names(point.class_name)}\" data-id=\"${esc_text(point.text.text)}\" cx=\"${num(cx)}\" cy=\"${num(cy)}\" r=\"${num(r)}\"$drawn${resolve_style(styles).shape}/>")
+    }
+    out
+}
+
+fn render_quadrant(db: QuadrantDb, config: Conf, look: Look) -> Drawing needs { Widths } {
+    let conf = config.get("quadrantChart")
+    let size = look.size
+    let title_size = text_size_setting(conf, "titleFontSize", size)
+    let quadrant_size = text_size_setting(conf, "quadrantLabelFontSize", size)
+    let x_size = text_size_setting(conf, "xAxisLabelFontSize", geo.js.round(size * 0.875))
+    let y_size = text_size_setting(conf, "yAxisLabelFontSize", geo.js.round(size * 0.875))
+    let point_size = text_size_setting(conf, "pointLabelFontSize", geo.js.round(size * 0.75))
+    let width = geo.js.round(geo.js.max(100.0, length_setting(conf, "chartWidth", 500.0, 4000.0)))
+    let height = geo.js.round(geo.js.max(100.0, length_setting(conf, "chartHeight", 500.0, 4000.0)) * width / width)
+    let outer = length_setting(conf, "quadrantPadding", PAD, 200.0)
+    let x_pad = length_setting(conf, "xAxisLabelPadding", 5.0, 200.0)
+    let y_pad = length_setting(conf, "yAxisLabelPadding", 5.0, 200.0)
+    let has_points = !db.points.is_empty()
+
+    let title = title_label(db.title, look.face, title_size, geo.js.max(width - 2.0 * outer, 40.0))
+    let title_pad = length_setting(conf, "titlePadding", 10.0, 200.0)
+    let title_space = if title.height > 0.0 { title.height + title_pad } else { 0.0 }
+
+    // Mermaid moves the x axis' names below the chart as soon as there are points.
+    let x_below = has_points || conf.get("xAxisPosition").text() == .Some("bottom")
+    let y_right = conf.get("yAxisPosition").text() == .Some("right")
+    let side = width - 2.0 * outer
+    let x_left = quadrant_label(db.x_left, look.face, x_size, if db.x_right is .None { side } else { side / 2.0 - 16.0 })
+    let x_right = quadrant_label(db.x_right, look.face, x_size, side / 2.0 - 16.0)
+    let x_height = geo.js.max(x_left.height, x_right.height)
+    let has_x = has_quadrant_text(db.x_left) || has_quadrant_text(db.x_right)
+    let has_y = has_quadrant_text(db.y_bottom) || has_quadrant_text(db.y_top)
+    let x_space = if has_x { x_height + x_pad } else { 0.0 }
+    let tall = height - 2.0 * outer - title_space - x_space
+    let y_bottom = quadrant_label(db.y_bottom, look.face, y_size, if db.y_top is .None { tall } else { tall / 2.0 - 16.0 })
+    let y_top = quadrant_label(db.y_top, look.face, y_size, tall / 2.0 - 16.0)
+    let y_height = geo.js.max(y_bottom.height, y_top.height)
+    let y_space = if has_y { y_height + y_pad } else { 0.0 }
+
+    let left = outer + (if y_right { 0.0 } else { y_space })
+    let top = outer + title_space + (if x_below { 0.0 } else { x_space })
+    let w = geo.js.max(0.0, side - y_space)
+    let h = geo.js.max(0.0, tall)
+    let tile_w = geo.js.max(0.0, (w - TILE_GAP) / 2.0)
+    let tile_h = geo.js.max(0.0, (h - TILE_GAP) / 2.0)
+    let plot = QuadrantPlot { left, top, w, h, tile_w, tile_h, taken: [
+        Bounds { x0: left + tile_w, y0: top, x1: left + w - tile_w, y1: top + h }, Bounds { x0: left, y0: top + tile_h, x1: left + w, y1: top + h - tile_h }
+    ] }
+
+    let text_top = length_setting(conf, "quadrantTextTopPadding", 5.0, 200.0)
+    let quadrants = ""
+    for k in 0..4 {
+        let x = if k == 0 || k == 3 { left + w - tile_w } else { left }
+        let y = if k < 2 { top } else { top + h - tile_h }
+        let text = quadrant_label(db.quadrants[k], look.face, quadrant_size, tile_w - 16.0)
+        let cx = x + tile_w / 2.0
+        let cy = if has_points { y + text_top + text.height / 2.0 } else { y + tile_h / 2.0 }
+        plot.taken.push(Bounds { x0: cx - text.width / 2.0, y0: cy - text.height / 2.0, x1: cx + text.width / 2.0, y1: cy + text.height / 2.0 })
+        let name = label_svg(text, cx, cy, " class=\"pele-label\"${size_attribute(quadrant_size, size)} fill=\"var(--_fg)\" stroke=\"none\"")
+        quadrants.push("<g class=\"pele-quadrant\" data-id=\"${k + 1}\"><rect x=\"${num(x)}\" y=\"${num(y)}\" width=\"${num(tile_w)}\" height=\"${num(tile_h)}\"$ROUNDED/>$name</g>")
+    }
+
+    let axes = ""
+    if has_x {
+        let y = if x_below { top + h + x_pad + x_height / 2.0 } else { top - x_pad - x_height / 2.0 }
+        axes.push(label_svg(x_left, if x_right.height > 0.0 { left + w / 4.0 } else { left + x_left.width / 2.0 }, y, ""))
+        axes.push(label_svg(x_right, left + w * 3.0 / 4.0, y, ""))
+    }
+    if has_y {
+        let x = if y_right { left + w + y_pad + y_height / 2.0 } else { left - y_pad - y_height / 2.0 }
+        let places = [(y_bottom, if y_top.height > 0.0 { top + h * 3.0 / 4.0 } else { top + h - y_bottom.width / 2.0 }), (y_top, top + h / 4.0)]
+        for (text, y) in places {
+            if text.height > 0.0 { axes.push("<g transform=\"translate(${num(x)},${num(y)}) rotate(-90)\"${size_attribute(y_size, x_size)}>${label_svg(text, 0.0, 0.0, "")}</g>") }
+        }
+    }
+
+    let points = plot.points(db, conf, look.face, point_size)
+    let text_pad = length_setting(conf, "pointTextPadding", 5.0, 200.0)
+    let careful = points.dots.len() <= CAREFUL_POINTS
+    if careful { for d in points.dots { plot.taken.push(Bounds { x0: d.cx - d.reach, y0: d.cy - d.reach, x1: d.cx + d.reach, y1: d.cy + d.reach }) } }
+    let labels = ""
+    for dot in points.dots { labels.push(plot.place(dot, text_pad, careful)) }
+
+    let content = label_svg(title, width / 2.0, title_pad / 2.0 + title.height / 2.0, " class=\"pele-title\"${size_attribute(title_size, size)} font-weight=\"var(--_tw)\"")
+    content.push("<g class=\"pele-quadrants\" fill=\"var(--_s)\" stroke=\"var(--_b)\">$quadrants</g>")
+    content.push(group_svg("class=\"pele-axis-labels\" font-size=\"${number_text(x_size)}\" fill=\"var(--_m)\"", axes))
+    if !points.dots.is_empty() {
+        // Mermaid puts each new point under the ones before it.
+        content.push("<g class=\"pele-points\" fill=\"${series_color(0)}\">")
+        for k in 0..points.circles.len() { content.push(points.circles[points.circles.len() - 1 - k]) }
+        content.push("</g><g class=\"pele-point-labels\" font-size=\"${number_text(point_size)}\">$labels</g>")
+    }
+    svg_document("quadrantChart", width, height, look, db.acc, content)
+}
+
+priv fn has_quadrant_text(text: Option<QuadrantText>) -> bool { text is .Some(t) && !t.text.is_empty() }
+
+priv fn quadrant_label(text: Option<QuadrantText>, face: Face, size: f64, max: f64) -> Label needs { Widths } {
+    let t = text ?? QuadrantText { text: "" }
+    layout_label(t.text, t.markdown, face, size, geo.js.max(max, 40.0))
+}
