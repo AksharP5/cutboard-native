@@ -24,7 +24,7 @@ fn check_all() needs { std.sys.Env, Sdl, TestHook } fails { Error, Missing } {
     check_wheel_and_pinch(mut app, window.id)?
     check_pen(mut app, window.id)?
     check_drop(mut app, window.id)?
-    check_window_events(mut app, window)?
+    check_window_events(mut app, window)
     check_timers_and_wakes(mut app)?
     check_dialog_reply(mut app)?
     check_cursors(mut app)?
@@ -279,7 +279,7 @@ fn check_drop(mut app: App, window: u32) needs { Sdl } fails { Missing } {
     Sdl.free(ptr)
 }
 
-fn check_window_events(mut app: App, window: Window) needs { Sdl } fails { Missing } {
+fn check_window_events(mut app: App, window: Window) needs { Sdl } {
     let size = window.metrics()
     assert size.width == 200.0 && size.height == 100.0 && size.scale == 1.0
     // A resize arrives as several SDL events; the app hears of it once.
@@ -317,16 +317,14 @@ fn check_dialog_reply(mut app: App) needs { Sdl } fails { Missing } {
     head.push_u32_le(app.user_event + DIALOG_DONE)
     head.push_u32_le(9)
     let _ = Sdl.write_mem(filters, head, std.ffi.CSize.from_u64(DIALOG_HEAD))
-    provide { std.mem.Arena } {
-        let names = [c"/a b", c"/ä"]
-        let list = Sdl.malloc(std.ffi.CSize.from_u64(24))
-        let words = std.bytes.Bytes.new()
-        for n in names { words.push_u64_le(n.as_ptr()) }
-        words.push_u64_le(0)
-        let _ = Sdl.write_mem(list, words, std.ffi.CSize.from_u64(24))
-        dialog_done(filters, list, 0)
-        Sdl.free(list)
-    }
+    let names = [c"/a b", c"/ä"]
+    let list = Sdl.malloc(std.ffi.CSize.from_u64(24))
+    let words = std.bytes.Bytes.new()
+    for n in names { words.push_u64_le(n.as_ptr()) }
+    words.push_u64_le(0)
+    let _ = Sdl.write_mem(list, words, std.ffi.CSize.from_u64(24))
+    dialog_done(filters, list, 0)
+    Sdl.free(list)
     let e = app.expect()?
     let .Dialog(r) = e else { fail Missing { what: "answer, but ${e}" } }
     assert r.id == 9 && r.paths == ["/a b", "/ä"] && r.filter == .Some(0) && r.error.is_none()
