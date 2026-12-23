@@ -69,25 +69,31 @@ pub struct SelectedElements {
 pub fn SelectedElements.new() -> SelectedElements { SelectedElements {} }
 pub fn SelectedElements.clear(mut c: SelectedElements) { c.structure = .None }
 
-/// The selected elements as positions. Costs the size of the selection when nothing changed.
-pub fn SelectedElements.get(
+/// Brings the list for `options` up to date. Costs the size of the selection when nothing changed.
+pub fn SelectedElements.update(
     mut c: SelectedElements,
     scene: Scene,
     ids: Set<str>,
     options: SelectionOptions = SelectionOptions {},
-) -> [u64] {
+) {
     let print = fingerprint(ids)
     if c.structure != .Some(scene.structure) || c.ids != print {
         c.structure = .Some(scene.structure)
         c.ids = print
         c.ready = [false; 4]
     }
-    let slot = (if options.include_bound_text_element { 1u64 } else { 0 }) + if options.include_elements_in_frames { 2 } else { 0 }
-    if !c.ready[slot] {
-        c.lists[slot] = get_selected_elements(scene, ids, options)
-        c.ready[slot] = true
-    }
-    c.lists[slot].view_of()
+    if c.ready[options.slot()] { return }
+    c.lists[options.slot()] = get_selected_elements(scene, ids, options)
+    c.ready[options.slot()] = true
+}
+
+/// The selected elements as positions, as of the last `update` with the same options.
+pub fn SelectedElements.list(c: SelectedElements, options: SelectionOptions = SelectionOptions {}) -> [u64] {
+    c.lists[options.slot()].view_of()
+}
+
+priv fn SelectionOptions.slot(o: SelectionOptions) -> u64 {
+    (if o.include_bound_text_element { 1u64 } else { 0 }) + if o.include_elements_in_frames { 2 } else { 0 }
 }
 
 /// Equal for equal sets, whatever their order.

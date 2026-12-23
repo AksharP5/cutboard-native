@@ -107,7 +107,7 @@ pub fn read_file(id: str, mut p: std.json.Pull) -> Option<BinaryFileData> fails 
         match key {
             FILE_MIME_TYPE => { file.mime_type = p.read_str()? }
             FILE_ID => { file.id = p.read_str()? }
-            FILE_DATA_URL => { file.set_url(p.read_str()?) }
+            FILE_DATA_URL => { file.url = .Some(p.read_str()?) }
             FILE_CREATED => { file.created = p.read_f64()? }
             FILE_LAST_RETRIEVED => { file.last_retrieved = .Some(p.read_f64()?) }
             FILE_VERSION => { file.version = .Some(p.read_f64()?) }
@@ -115,15 +115,17 @@ pub fn read_file(id: str, mut p: std.json.Pull) -> Option<BinaryFileData> fails 
         }
         if key == FILE_EXTRA || !file.keys.contains(key) { file.keys.push(key) }
     }
+    file.decode_url()
     .Some(move file)
 }
 
-priv fn BinaryFileData.set_url(mut file: BinaryFileData, move url: str) {
+/// Decodes the document's data URL, and keeps it only when it cannot be rebuilt from the bytes and the type.
+priv fn BinaryFileData.decode_url(mut file: BinaryFileData) {
+    let .Some(url) = std.mem.take(mut file.url) else { return }
     if parse_data_url(url) is .Some(data) {
-        if data_url(data.mime_type, data.bytes.view_of()) != url { file.url = .Some(url.clone()) }
         if file.mime_type == "" { file.mime_type = data.mime_type.clone() }
         file.bytes = data.bytes
-        return
+        if data_url(file.mime_type, file.bytes.view_of()) == url { return }
     }
     file.url = .Some(move url)
 }
