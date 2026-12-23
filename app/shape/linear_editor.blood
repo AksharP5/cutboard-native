@@ -1,0 +1,223 @@
+/// The points, midpoints and segments of the line or arrow being edited: what the pointer is on, and changes that
+/// aren't point drags. Port of `element/src/linearElementEditor.ts`.
+namespace shape
+
+pub const POINT_HANDLE_SIZE: f64 = 10.0
+
+/// A pointer event as far as editing lines goes: where the pointer is in the scene, and the keys held.
+@derive(Copy, Eq, Show)
+pub struct PointerInput {
+    pub point: geo.Point
+    pub shift: bool = false
+    pub alt: bool = false
+    pub ctrl_or_cmd: bool = false
+}
+
+/// `getEffectiveGridSize`.
+pub fn get_effective_grid_size(app: model.AppState) -> Option<f64> { if app.grid_mode_enabled { .Some(app.grid_size) } else { .None } }
+
+/// The grid the pointer snaps to: none while Ctrl is held.
+priv fn pointer_grid(app: model.AppState, input: PointerInput) -> Option<f64> { if input.ctrl_or_cmd { .None } else { get_effective_grid_size(app) } }
+
+priv fn is_editing_points(app: model.AppState) -> bool {
+    if app.selected_linear_element is .Some(editor) { return editor.is_editing }
+    false
+}
+
+/// `LinearElementEditor.isPointHandle`: whether the point can be dragged. Of an elbow arrow, only the ends can.
+pub fn is_point_handle(e: model.Element, index: u64) -> bool { !e.is_elbow_arrow() || index == 0 || index + 1 == e.points.len() }
+
+/// `LinearElementEditor.getPointIndexUnderCursor`: the last point under the pointer, as later points are drawn over
+/// earlier ones.
+pub fn get_point_index_under_cursor(e: model.Element, p: geo.Point, zoom: f64) -> Option<u64> {
+    let spin = rotation(turning_point(e), e.angle)
+    let at = geo.pt(e.x, e.y)
+    let k = e.points.len()
+    while k > 0 {
+        k -= 1
+        // One pixel more for the outline's stroke.
+        if geo.point_distance(p, spin.apply(at.add(e.points[k]))) * zoom < POINT_HANDLE_SIZE + 1.0 { return .Some(k) }
+    }
+    .None
+}
+
+/// `LinearElementEditor.isSegmentTooShort`: whether the segment after point `index` has no room for a midpoint.
+pub fn is_segment_too_short(e: model.Element, index: u64, zoom: f64) -> bool {
+    let curved = !e.is_elbow_arrow() && e.points.len() > 2 && e.roundness.is_some()
+    let outline = if curved { linear_collision_outline(e, turning_point(e), e.angle) } else { Outline {} }
+    segment_too_short(e, outline, index, zoom)
+}
+
+priv fn segment_too_short(e: model.Element, outline: Outline, index: u64, zoom: f64) -> bool {
+    let length = geo.point_distance(e.points[index], e.points[index + 1])
+    if e.is_elbow_arrow() { return length * zoom < POINT_HANDLE_SIZE / 2.0 }
+    if e.points.len() > 2 && index < outline.curves.len() { length = geo.curve_length(outline.curves[index]) }
+    length * zoom < POINT_HANDLE_SIZE * 4.0
+}
+
+/// `LinearElementEditor.getEditorMidPoints`: the middle of every segment long enough to be dragged there. Empty for
+/// lines of more than two points that aren't edited and have no label.
+pub fn get_editor_mid_points(e: model.Element, scene: model.Scene, is_editing: bool, zoom: f64) -> Vec<Option<geo.Point>> {
+    let n = e.points.len()
+    let elbowed = e.is_elbow_arrow()
+    if n < 2 || !elbowed && !is_editing && n > 2 && get_bound_text_element(e, scene).is_none() { return [] }
+    let outline = if elbowed { Outline {} } else { linear_collision_outline(e, turning_point(e), e.angle) }
+    let middles: Vec<Option<geo.Point>> = Vec.with_capacity(n - 1)
+    for k in 0..n - 1 {
+        if segment_too_short(e, outline, k, zoom) {
+            middles.push(.None)
+        } else if elbowed {
+            middles.push(.Some(geo.point_center(e.points[k], e.points[k + 1]).add(geo.pt(e.x, e.y))))
+        } else if outline.lines.len() > 0 {
+            middles.push(.Some(geo.point_center(outline.lines[k].a, outline.lines[k].b)))
+        } else {
+            middles.push(.Some(geo.curve_point_at_length(outline.curves[k], 0.5)))
+        }
+    }
+    middles
+}
+
+/// `LinearElementEditor.getSegmentMidpointHitCoords`: the midpoint under the pointer; the one it was on before
+/// first.
+pub fn get_segment_midpoint_hit_coords(editor: model.LinearElementEditor, p: geo.Point, scene: model.Scene, is_editing: bool, zoom: f64) -> Option<geo.Point> {
+    let i = editor_element(editor, scene) ?? { return .None }
+    let e = scene.elements[i]
+    if !e.elbowed {
+        if get_point_index_under_cursor(e, p, zoom).is_some() || e.points.len() >= 3 && !is_editing { return .None }
+    }
+    let threshold = (POINT_HANDLE_SIZE + 1.0) / zoom
+    if editor.segment_mid_point_hovered_coords is .Some(hovered) {
+        if geo.point_distance(hovered, p) <= threshold { return .Some(hovered) }
+    }
+    for middle in get_editor_mid_points(e, scene, is_editing, zoom) {
+        if middle is .Some(m) { if geo.point_distance(m, p) <= threshold { return .Some(m) } }
+    }
+    .None
+}
+
+/// `LinearElementEditor.getSegmentMidPointIndex`: the index of the point after the midpoint `middle`.
+pub fn get_segment_mid_point_index(e: model.Element, middle: geo.Point, scene: model.Scene, is_editing: bool, zoom: f64) -> Option<u64> {
+    let index: u64 = 0
+    for candidate in get_editor_mid_points(e, scene, is_editing, zoom) {
+        index += 1
+        if candidate is .Some(m) { if geo.points_equal(middle, m) { return .Some(index) } }
+    }
+    .None
+}
+
+/// `LinearElementEditor.handleBoxSelection`: selects the points in the selection box, and with Shift keeps those
+/// already selected. Returns whether a line is being edited.
+pub fn handle_box_selection(scene: model.Scene, mut app: model.AppState, shift: bool) -> bool {
+    let .Some(box) = app.selection_element else { return false }
+    let area = box.bounds_unrotated()
+    let .Some(editor) = app.selected_linear_element else { return false }
+    let i = editor_element(editor, scene) ?? { return false }
+    if !editor.is_editing { return false }
+    let e = scene.elements[i]
+    let points = get_points_global_coordinates(e)
+    let next: Vec<u64> = []
+    for k in 0..points.len() {
+        let p = points[k]
+        let inside = p.x >= area.x1 && p.x <= area.x2 && p.y >= area.y1 && p.y <= area.y2
+        let was_selected = if editor.selected_points_indices is .Some(selected) { selected.contains(k) } else { false }
+        if (inside || shift && was_selected) && is_point_handle(e, k) { next.push(k) }
+    }
+    let changed = std.mem.take(mut app.selected_linear_element) ?? { return false }
+    changed.selected_points_indices = if next.is_empty() { .None } else { .Some(move next) }
+    app.selected_linear_element = .Some(move changed)
+    true
+}
+
+/// `LinearElementEditor.shouldAddMidpoint`: whether the pointer went far enough from a midpoint it was pressed on
+/// to make a point of it.
+pub fn should_add_midpoint(scene: model.Scene, app: model.AppState, p: geo.Point) -> bool {
+    let .Some(editor) = app.selected_linear_element else { return false }
+    let i = editor_element(editor, scene) ?? { return false }
+    if scene.elements[i].is_elbow_arrow() { return false }
+    let middle = editor.initial_state.segment_midpoint
+    if middle.added || middle.value.is_none() || middle.index.is_none() { return false }
+    let origin = editor.initial_state.origin ?? { return false }
+    editor.is_editing || geo.point_distance(origin, p) >= model.DRAGGING_THRESHOLD / app.zoom
+}
+
+/// `LinearElementEditor.addMidpoint`: makes a point of the midpoint the pointer was pressed on, at the pointer, and
+/// selects it for dragging.
+pub fn add_midpoint(mut scene: model.Scene, mut app: model.AppState, p: geo.Point, snap_to_grid: bool) -> bool {
+    let .Some(editor) = app.selected_linear_element else { return false }
+    let i = editor_element(editor, scene) ?? { return false }
+    let index = editor.initial_state.segment_midpoint.index ?? { return false }
+    let e = scene.elements[i]
+    let grid: Option<f64> = if snap_to_grid && !e.is_elbow_arrow() { get_effective_grid_size(app) } else { .None }
+    let added = create_point_at(e, p, grid)
+    let next: Vec<geo.Point> = Vec.with_capacity(e.points.len() + 1)
+    for k in 0..e.points.len() {
+        if k == index { next.push(added) }
+        next.push(e.points[k])
+    }
+    if index >= e.points.len() { next.push(added) }
+    mutate_element(mut scene, i, model.ElementUpdate { points: .Some(move next) })
+    let changed = std.mem.take(mut app.selected_linear_element) ?? { return false }
+    changed.initial_state.segment_midpoint.added = true
+    changed.initial_state.last_clicked_point = .Some(index)
+    changed.selected_points_indices = .Some([index])
+    app.selected_linear_element = .Some(move changed)
+    true
+}
+
+/// `LinearElementEditor.moveFixedSegment`: fixes the elbow arrow's segment that ends at point `index` in place at
+/// the pointer, across its direction.
+pub fn move_fixed_segment(mut scene: model.Scene, mut editor: model.LinearElementEditor, index: u64, p: geo.Point) -> bool {
+    let i = editor_element(editor, scene) ?? { return false }
+    let e = scene.elements[i]
+    if !e.is_elbow_arrow() || index == 0 || index >= e.points.len() { return false }
+    let from = e.points[index - 1]
+    let to = e.points[index]
+    let at = p.sub(geo.pt(e.x, e.y))
+    let segment = if vector_to_heading(to.sub(from)).is_horizontal() {
+        model.FixedSegment { index, start: geo.pt(from.x, at.y), end: geo.pt(to.x, at.y) }
+    } else {
+        model.FixedSegment { index, start: geo.pt(at.x, from.y), end: geo.pt(at.x, to.y) }
+    }
+    let segments: Vec<model.FixedSegment> = []
+    let place: u64 = 0
+    if e.fixed_segments is .Some(list) {
+        for s in list { if s.index < index { segments.push(s) } }
+        place = segments.len()
+        segments.push(segment)
+        for s in list { if s.index > index { segments.push(s) } }
+    } else {
+        segments.push(segment)
+    }
+    mutate_element(mut scene, i, model.ElementUpdate { fixed_segments: .Some(.Some(move segments)) })
+
+    // Routing can drop, join or renumber segments.
+    let .Some(list) = scene.elements[i].fixed_segments else { return true }
+    if place >= list.len() { return true }
+    let middle = geo.pt(scene.elements[i].x + (list[place].start.x + list[place].end.x) / 2.0, scene.elements[i].y + (list[place].start.y + list[place].end.y) / 2.0)
+    editor.segment_mid_point_hovered_coords = .Some(middle)
+    editor.initial_state.segment_midpoint = model.SegmentMidpoint { value: .Some(middle), index: .Some(list[place].index), added: false }
+    true
+}
+
+/// `LinearElementEditor.deleteFixedSegment`: lets the segment be routed again.
+pub fn delete_fixed_segment(mut scene: model.Scene, i: u64, index: u64) -> bool {
+    let .Some(list) = scene.elements[i].fixed_segments else { return false }
+    let kept = [s for s in list if s.index != index]
+    mutate_element(mut scene, i, model.ElementUpdate { fixed_segments: .Some(.Some(move kept)) })
+}
+
+/// `LinearElementEditor.handleBoundTextDragging`: moves the arrow's label along it, as close to the pointer as it
+/// gets.
+pub fn handle_bound_text_dragging(mut scene: model.Scene, mut editor: model.LinearElementEditor, pointer: geo.Point) -> bool {
+    let i = editor_element(editor, scene) ?? { return false }
+    let e = scene.elements[i]
+    if !(e.ty is .Arrow) { return false }
+    let .Some(label) = get_bound_text_element(e, scene) else { return false }
+    let label_at = scene.position(label.id) ?? { return false }
+    let parameter = get_path_parameter_at_point(e, pointer.sub(editor.pointer_offset)) ?? { return false }
+    let p = get_point_at_path_parameter(e, parameter) ?? { return false }
+    let u = model.ElementUpdate { label_position: .Some(.Some(parameter)), x: .Some(p.x - label.width / 2.0), y: .Some(p.y - label.height / 2.0) }
+    scene.mutate(label_at, move u)
+    editor.is_dragging = true
+    true
+}

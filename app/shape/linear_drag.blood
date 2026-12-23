@@ -1,0 +1,381 @@
+/// Dragging the points of a line or arrow, with its bindings following along. Port of `handlePointerMove`,
+/// `handlePointDragging` and `pointDraggingUpdates` of `element/src/linearElementEditor.ts`.
+namespace shape
+
+/// What a drag does to the line or arrow.
+priv struct DragPlan {
+    moves: Vec<PointMove>
+    bindings: BindingChange = BindingChange {}
+    start_inside: Option<bool> = .None
+    end_inside: Option<bool> = .None
+    suggested: Option<model.SuggestedBinding> = .None
+    /// The element the dragged end is over.
+    hit: Option<u64> = .None
+}
+
+/// What stays the same through one pointer event.
+@derive(Copy)
+priv struct DragInput {
+    delta: geo.Point
+    /// Where the pointer is, and where that puts the point it holds.
+    pointer: geo.Point
+    held: geo.Point
+    angle_locked: bool
+    alt: bool
+    complex_bindings: bool
+}
+
+/// The arrow with other points; it turns around their middle.
+priv fn placed_with(e: model.Element, points: [geo.Point]) -> PlacedArrow from { e, points } {
+    let placed = placed_arrow(e)
+    placed.points = points
+    if e.angle != 0.0 {
+        let center = curve_ops_center(open_outline(e, points), e)
+        placed.spin = rotation(center, e.angle)
+        placed.unspin = rotation(center, -e.angle)
+    }
+    placed
+}
+
+priv fn set_move(mut moves: Vec<PointMove>, m: PointMove) {
+    for k in 0..moves.len() {
+        if moves[k].index == m.index {
+            moves[k] = m
+            return
+        }
+    }
+    moves.push(m)
+}
+
+/// The points at `indices` moved by `delta`. An index past the end, as routing changes how many points an elbow
+/// arrow has, moves the last one.
+priv fn naive_moves(e: model.Element, indices: [u64], delta: geo.Point) -> Vec<PointMove> {
+    let n = e.points.len()
+    [PointMove { index: k, point: e.points[if k < n { k } else { n - 1 }].add(delta), is_dragging: true } for k in indices]
+}
+
+priv fn suggest(e: model.Element, inside: bool, mid_point: Option<geo.Point>) -> Option<model.SuggestedBinding> {
+    .Some(model.SuggestedBinding { element_id: e.id.clone(), mid_point, inside })
+}
+
+/// `pointDraggingUpdates`.
+priv fn plan_drag(scene: model.Scene, app: model.AppState, i: u64, indices: [u64], input: DragInput) -> DragPlan {
+    let e = scene.elements[i]
+    let n = e.points.len()
+    let moves = naive_moves(e, indices, input.delta)
+    if !(e.ty is .Arrow) { return DragPlan { moves: move moves } }
+    let start_dragged = has_index(indices, 0)
+    let end_dragged = has_index(indices, n - 1)
+    let options = StrategyOptions {
+        new_arrow: app.new_element.is_some()
+        angle_locked: input.angle_locked
+        alt_key: input.alt
+        grid_size: get_effective_grid_size(app)
+        complex_bindings: input.complex_bindings
+    }
+    let strategies = get_binding_strategy_for_dragging_binding_element_endpoints(e, moves, input.pointer, scene, app, options)
+    if e.elbowed { return plan_elbow_drag(scene, app, move moves, strategies, start_dragged, end_dragged, input) }
+    if !start_dragged && !end_dragged {
+        let points = e.points.clone()
+        for m in moves { if m.index < n { points[m.index] = m.point } }
+        for end in BOTH_ENDS {
+            let .Some(binding) = binding_at(e, end) else { continue }
+            let .Some(bindable) = scene.get(binding.element_id) else { continue }
+            if bound_end_point(placed_with(e, points), end, binding, bindable, scene, false) is .Some(point) {
+                set_move(mut moves, PointMove { index: if end is .Start { 0 } else { n - 1 }, point, is_dragging: true })
+            }
+        }
+        return DragPlan { moves: move moves }
+    }
+    if start_dragged && end_dragged { return DragPlan { moves: move moves } }
+    plan_end_drag(scene, app, i, move moves, strategies, start_dragged, input)
+}
+
+/// Elbow arrows are bound on drop, so routing is told whether the dragged end binds inside, and whether the start
+/// of a new arrow went back to orbiting the shape it was started in.
+priv fn plan_elbow_drag(
+    scene: model.Scene,
+    app: model.AppState,
+    move moves: Vec<PointMove>,
+    strategies: BindingStrategies,
+    start_dragged: bool,
+    end_dragged: bool,
+    input: DragInput,
+) -> DragPlan {
+    let plan = DragPlan { moves: move moves }
+    if !start_dragged && !end_dragged { return plan }
+    let dragged = if start_dragged { strategies.start } else { strategies.end }
+    let inside = dragged.mode() is .Some(.Inside)
+    if start_dragged {
+        plan.start_inside = .Some(inside)
+    } else {
+        if strategies.start.mode() is .Some(.Orbit) { plan.start_inside = .Some(false) }
+        plan.end_inside = .Some(inside)
+    }
+    plan.hit = dragged.element()
+    if plan.hit is .Some(at) {
+        let e = scene.elements[at]
+        let middle: Option<geo.Point> = .None
+        if app.is_midpoint_snapping_enabled && !inside { middle = get_snap_outline_mid_point(input.held, e, scene, app.zoom, true) }
+        plan.suggested = suggest(e, inside, middle)
+    }
+    plan
+}
+
+/// The binding a strategy gives an end; none if it leaves the end alone.
+priv fn planned_binding(e: model.Element, strategy: BindingStrategy, end: model.ArrowEnd, scene: model.Scene) -> Option<Option<model.Binding>> {
+    match strategy {
+        .Keep => .None
+        .Break => .Some(.None)
+        .Bind { mode, element, focus } => {
+            let bindable = scene.elements[element]
+            let fixed_point = calculate_fixed_point_for_non_elbow_arrow_binding(e, bindable, end, scene, .Some(focus))
+            .Some(.Some(model.Binding { element_id: bindable.id.clone(), mode, fixed_point }))
+        }
+    }
+}
+
+/// The binding the end has once the plan is carried out.
+priv fn next_binding(planned: Option<Option<model.Binding>>, own: Option<model.Binding>) -> Option<view model.Binding> from { planned, own } {
+    if planned is .Some(change) {
+        if change is .Some(b) { return .Some(b) }
+        return .None
+    }
+    if own is .Some(b) { return .Some(b) }
+    .None
+}
+
+/// Dragging one end of an arrow that isn't an elbow arrow: both ends then go where their bindings put them.
+priv fn plan_end_drag(
+    scene: model.Scene,
+    app: model.AppState,
+    i: u64,
+    move moves: Vec<PointMove>,
+    strategies: BindingStrategies,
+    start_dragged: bool,
+    input: DragInput,
+) -> DragPlan {
+    let e = scene.elements[i]
+    let n = e.points.len()
+    let bindings = BindingChange {
+        start: planned_binding(e, strategies.start, .Start, scene)
+        end: planned_binding(e, strategies.end, .End, scene)
+    }
+    let dragged = if start_dragged { strategies.start } else { strategies.end }
+    let suggested: Option<model.SuggestedBinding> = match dragged {
+        .Keep => app.suggested_binding.clone()
+        .Break => .None
+        .Bind { mode, element, .. } => {
+            if mode is .Orbit || !input.complex_bindings {
+                suggest(scene.elements[element], false, get_snap_outline_mid_point(input.held, scene.elements[element], scene, app.zoom, false))
+            } else {
+                .None
+            }
+        }
+    }
+
+    let start = next_binding(bindings.start, e.start_binding)
+    let end = next_binding(bindings.end, e.end_binding)
+    // Dragged over the element the other end is bound to.
+    let over_other = if start_dragged { same_target(e.end_binding, start) } else { same_target(e.start_binding, end) }
+    let collapses = over_other && input.complex_bindings
+    let free = app.bind_mode is .Inside
+
+    let points = e.points.clone()
+    let dragged_index = if start_dragged { 0 } else { n - 1 }
+    points[dragged_index] = points[dragged_index].add(input.delta)
+    let placed = placed_with(e, points)
+    let spin = placed.spin
+    let unspin = placed.unspin
+    placed.start = start
+    placed.end = end
+    let end_target = strategy_target(strategies.end, end, scene)
+    let end_joins_start = collapses && !start_dragged && !free
+    let end_point = points[n - 1]
+    if end_joins_start {
+        end_point = points[0]
+    } else if end is .Some(b) && end_target is .Some(at) {
+        end_point = bound_end_point(placed, .End, b, scene.elements[at], scene, !start_dragged) ?? end_point
+    }
+
+    // The start looks at where the end went. It still turns around the middle from before that, as upstream's
+    // cached shape has it.
+    points[n - 1] = end_point
+    let moved = placed_arrow(e)
+    moved.points = points
+    moved.spin = spin
+    moved.unspin = unspin
+    moved.start = start
+    moved.end = end
+    let start_target = strategy_target(strategies.start, start, scene)
+    let start_point = points[0]
+    if collapses && start_dragged && !free {
+        start_point = end_point
+    } else if !(collapses && !start_dragged) && start is .Some(b) && start_target is .Some(at) {
+        start_point = bound_end_point(moved, .Start, b, scene.elements[at], scene, start_dragged) ?? start_point
+    }
+
+    let moves_start = start_target.is_some() && geo.point_distance(start_point, points[0]) != 0.0
+    if moves_start || moved_to(moves, 0).is_some() { set_move(mut moves, PointMove { index: 0, point: start_point, is_dragging: true }) }
+    let moves_end = end_target.is_some() && !end_joins_start
+    if moves_end || moved_to(moves, n - 1).is_some() { set_move(mut moves, PointMove { index: n - 1, point: end_point, is_dragging: true }) }
+    DragPlan { moves: move moves, bindings: move bindings, suggested: move suggested, hit: dragged.element() }
+}
+
+priv fn same_target(a: Option<model.Binding>, b: Option<view model.Binding>) -> bool {
+    if a is .Some(x) && b is .Some(y) { return x.element_id == y.element_id }
+    false
+}
+
+/// The element a bound end is on: what the strategy says, or what it was bound to.
+priv fn strategy_target(strategy: BindingStrategy, binding: Option<view model.Binding>, scene: model.Scene) -> Option<u64> {
+    let .Some(b) = binding else { return .None }
+    if strategy.element() is .Some(at) { return .Some(at) }
+    live_at(scene, b.element_id)
+}
+
+/// `_getShiftLockedDelta`: from the reference point to the pointer, along the closest round angle or the line's own.
+priv fn shift_locked_delta(e: model.Element, reference: geo.Point, pointer: geo.Point, grid_size: Option<f64>, custom_angle: Option<f64> = .None) -> geo.Point {
+    let from = get_point_global_coordinates(e, reference)
+    if e.is_elbow_arrow() { return pointer.sub(from) }
+    let to = geo.get_grid_point(pointer.x, pointer.y, grid_size)
+    let size = get_locked_linear_cursor_align_size(from, to.x, to.y, custom_angle)
+    geo.point_rotate_rads(geo.pt(size.width, size.height), geo.Point.ZERO, -e.angle)
+}
+
+/// How far the point at `index` goes for the pointer; with `locked`, at a round angle from the point `pivot`.
+priv fn drag_delta(e: model.Element, index: u64, pivot: geo.Point, locked: bool, angle: f64, app: model.AppState, editor: model.LinearElementEditor, input: PointerInput) -> geo.Point {
+    let point = e.points[index]
+    let grid = pointer_grid(app, input)
+    if locked { return shift_locked_delta(e, pivot, input.point, grid, .Some(angle)).add(pivot).sub(point) }
+    create_point_at(e, input.point.sub(editor.pointer_offset), grid).sub(point)
+}
+
+/// `determineCustomLinearAngle`.
+priv fn linear_angle(pivot: geo.Point, p: geo.Point) -> f64 { std.f64.atan2(p.y - pivot.y, p.x - pivot.x) }
+
+priv fn drag_options(app: model.AppState, plan: DragPlan, angle_locked: bool) -> ElbowOptions {
+    ElbowOptions {
+        is_binding_enabled: app.is_binding_enabled
+        is_midpoint_snapping_enabled: app.is_midpoint_snapping_enabled && !angle_locked && !app.grid_mode_enabled
+        start_inside: plan.start_inside
+        end_inside: plan.end_inside
+    }
+}
+
+/// The start of an arrow aims here while its other end is dragged off its shape.
+priv fn alt_focus_point(scene: model.Scene, app: model.AppState, i: u64, at: u64, angle_locked: bool) -> Option<geo.Point> {
+    let e = scene.elements[i]
+    let midpoints = app.is_midpoint_snapping_enabled && !angle_locked && !app.grid_mode_enabled
+    project_fixed_point_onto_diagonal(e, geo.pt(e.x, e.y), scene.elements[at], .Start, scene, app.zoom, midpoints)
+}
+
+/// The element at the arrow's end, unless it is the one suggested to bind to.
+priv fn unsuggested_target(scene: model.Scene, i: u64, end: model.ArrowEnd, suggested: Option<model.SuggestedBinding>) -> Option<u64> {
+    if !(scene.elements[i].ty is .Arrow) { return .None }
+    let .Some(b) = binding_at(scene.elements[i], end) else { return .None }
+    if suggested is .Some(s) { if s.element_id == b.element_id { return .None } }
+    live_at(scene, b.element_id)
+}
+
+/// `LinearElementEditor.handlePointerMove`: while an arrow or line is placed click by click, takes its last point
+/// to the pointer. Updates `app.selected_linear_element` and `app.suggested_binding`; returns whether either had
+/// to change. Positions of elements change if the arrow is moved above what it is over.
+pub fn handle_pointer_move(mut scene: model.Scene, mut app: model.AppState, input: PointerInput, complex_bindings: bool = false) -> bool {
+    let .Some(editor) = app.selected_linear_element else { return false }
+    let i = editor_element(editor, scene) ?? { return false }
+    let e = scene.elements[i]
+    let n = e.points.len()
+    if n < 2 { return false }
+    let pivot = e.points[n - 2]
+    let angle = editor.custom_line_angle ?? linear_angle(pivot, e.points[n - 1])
+    let delta = drag_delta(e, n - 1, pivot, input.shift, angle, app, editor, input)
+    let plan = plan_drag(scene, app, i, [n - 1], DragInput {
+        delta, pointer: input.point, held: input.point.sub(editor.pointer_offset), angle_locked: input.shift, alt: input.alt, complex_bindings
+    })
+    let options = drag_options(app, plan, input.shift)
+    move_points(mut scene, i, plan.moves, std.mem.take(mut plan.bindings), options)
+
+    let binds = scene.elements[i].ty is .Arrow
+    if binds && plan.hit is .Some(at) { i = move_arrow_above_bindable(mut scene, i, at) }
+    let suggests = binds && !scene.elements[i].locked && app.is_binding_enabled
+    let had_focus = editor.initial_state.alt_focus_point.is_some()
+    if editor.custom_line_angle == .Some(angle) && had_focus && !(suggests && plan.suggested.is_some()) { return false }
+
+    let focus = editor.initial_state.alt_focus_point
+    if !had_focus && unsuggested_target(scene, i, .Start, plan.suggested) is .Some(at) { focus = alt_focus_point(scene, app, i, at, input.shift) }
+    let changed = std.mem.take(mut app.selected_linear_element) ?? { return false }
+    changed.custom_line_angle = .Some(angle)
+    changed.initial_state.alt_focus_point = focus
+    app.selected_linear_element = .Some(move changed)
+    app.suggested_binding = if suggests { std.mem.take(mut plan.suggested) } else { .None }
+    true
+}
+
+/// `LinearElementEditor.handlePointDragging`: takes the selected points along with the pointer, which holds the one
+/// last clicked. Updates `app.selected_linear_element` and `app.suggested_binding`, and adds the arrow to `labels`
+/// if its label has to be wrapped again. Positions of elements change if the arrow is moved above what it is over.
+pub fn handle_point_dragging(mut scene: model.Scene, mut app: model.AppState, input: PointerInput, mut labels: Vec<u64>, complex_bindings: bool = false) -> bool {
+    let .Some(editor) = app.selected_linear_element else { return false }
+    let i = editor_element(editor, scene) ?? { return false }
+    let e = scene.elements[i]
+    let n = e.points.len()
+    if n < 2 { return false }
+    let elbowed = editor.elbowed
+    let selected: Vec<u64> = editor.selected_points_indices.clone() ?? []
+    let clicked = editor.initial_state.last_clicked_point
+    if elbowed {
+        // Routing has changed the number of points since.
+        for k in mut selected {
+            if k > 0 && k != n - 1 {
+                k = n - 1
+                clicked = .Some(n - 1)
+                break
+            }
+        }
+    }
+    let held = clicked ?? n
+    if held >= n || !selected.contains(held) { held = n - 1 }
+    let held_point = e.points[held]
+    let pivot = e.points[if held == 0 { 1 } else { held - 1 }]
+    let angle = editor.custom_line_angle ?? linear_angle(pivot, held_point)
+    let start_selected = selected.contains(0)
+    let end_selected = selected.contains(n - 1)
+    let locked = input.shift && selected.len() == 1
+    let delta = drag_delta(e, held, pivot, locked, angle, app, editor, input)
+    let plan = plan_drag(scene, app, i, selected, DragInput {
+        delta, pointer: input.point, held: input.point.sub(editor.pointer_offset), angle_locked: locked, alt: input.alt, complex_bindings
+    })
+    let options = drag_options(app, plan, locked)
+    move_points(mut scene, i, plan.moves, std.mem.take(mut plan.bindings), options)
+
+    let binds = scene.elements[i].ty is .Arrow
+    if binds && start_selected != end_selected && plan.hit is .Some(at) { i = move_arrow_above_bindable(mut scene, i, at) }
+    note_label(scene, i, mut labels)
+
+    let focus = editor.initial_state.alt_focus_point
+    if focus.is_none() {
+        let target: Option<u64> = .None
+        if end_selected { target = unsuggested_target(scene, i, .Start, plan.suggested) }
+        if target.is_none() && start_selected { target = unsuggested_target(scene, i, .End, plan.suggested) }
+        if target is .Some(at) { focus = alt_focus_point(scene, app, i, at, locked) }
+    }
+    // An elbow arrow gains and loses points as it is routed.
+    if elbowed {
+        let last = scene.elements[i].points.len() - 1
+        held = if end_selected { last } else { 0 }
+        selected = [held]
+    }
+    let changed = std.mem.take(mut app.selected_linear_element) ?? { return false }
+    changed.selected_points_indices = .Some(move selected)
+    changed.initial_state.last_clicked_point = .Some(held)
+    changed.initial_state.alt_focus_point = focus
+    changed.segment_mid_point_hovered_coords = if start_selected || end_selected { .None } else { .Some(get_point_global_coordinates(scene.elements[i], held_point)) }
+    changed.hover_point_index = .Some(held)
+    changed.is_dragging = true
+    changed.custom_line_angle = .Some(angle)
+    app.selected_linear_element = .Some(move changed)
+    let suggests = binds && !scene.elements[i].locked && app.is_binding_enabled && (start_selected || end_selected)
+    app.suggested_binding = if suggests { std.mem.take(mut plan.suggested) } else { .None }
+    true
+}
