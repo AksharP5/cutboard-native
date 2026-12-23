@@ -89,8 +89,11 @@ const widths: Case[] = [
   } },
   { name: "one taller than the view is not brought in vertically", setup: { state: { width: 800, height: 1200 } }, script: async r => {
     await toolClick(r, 300, 100);
+    await write(r, "line\n".repeat(20));
     await r.setState({ height: 400 });
-    await write(r, `${"line\n".repeat(20)}${LONG}`);
+    // The caret stays in view: a browser would follow it, which jsdom does not.
+    await r.select(0, 0);
+    await r.type(LONG);
     await finish(r);
   } },
   ...(["right", "center"] as const).map((currentItemTextAlign): Case => ({ name: `the anchor of a ${currentItemTextAlign} text where it stops growing`, setup: { state: { currentItemTextAlign, width: 1100 } }, script: async r => {
@@ -210,7 +213,7 @@ const starts: Case[] = [
     await r.doubleClick(...at(r, textOf(r)));
     await r.type("again");
     await r.click(900, 700, { button: 2 });
-    await r.press("Escape");
+    await r.setState({ contextMenu: null });
     await r.doubleClick(...at(r, textOf(r)));
     await r.type("last");
     await r.drag([[500, 400], [400, 100], [150, 150]]);

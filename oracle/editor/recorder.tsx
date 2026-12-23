@@ -30,8 +30,6 @@ type PointerOptions = {
   /** 2 for the second press of a double click; the browser then says so after the release */
   clicks?: number;
   wait?: number;
-  /** what the pointer is over, if not the canvas: the text being edited */
-  on?: "text";
 };
 type Rect = readonly [left: number, top: number, right: number, bottom: number];
 type Step = { do: string; wait?: number; [key: string]: unknown };
@@ -72,6 +70,8 @@ export class Recorder {
   private last: Snapshot = { elements: {}, order: [], state: {}, undo: 0, redo: 0 };
   private buttons = new Map<number, number>();
   private clicks = 1;
+  /** whether the last press went to the text area */
+  private isOnTyping = false;
 
   get h() { return h; }
   get canvas() { return GlobalTestState.interactiveCanvas; }
@@ -99,12 +99,11 @@ export class Recorder {
   }
 
   /** Whether the mouse is over the text area, which shows a cursor of its own. */
-  private isOverTyping() {
+  private isOverTyping({ x: px, y: py } = h.app.viewport.lastPosition) {
     const area = this.typing;
     const [, x, y, degrees, zoom, dx] = /^translate\((\S+)px, (\S+)px\) rotate\((\S+)deg\) scale\((\S+)\) translate\((\S+)px/.exec(area?.style.transform ?? "")?.map(Number) ?? [];
     if (!area || x === undefined) return false;
     const angle = (degrees! * Math.PI) / 180;
-    const { x: px, y: py } = h.app.viewport.lastPosition;
     const [u, v] = [px - x, py - y!];
     const left = (u * Math.cos(angle) + v * Math.sin(angle)) / zoom! - dx!;
     const top = (v * Math.cos(angle) - u * Math.sin(angle)) / zoom!;
@@ -232,7 +231,8 @@ export class Recorder {
     };
     const touch = { identifier: id, clientX: x, clientY: y, target: this.canvas };
     const { typing } = this;
-    const canvas = (options.on && typing) || this.canvas;
+    if (phase === "down") this.isOnTyping = this.isOverTyping({ x, y });
+    const canvas = (this.isOnTyping && typing) || this.canvas;
     const isClick = phase === "up" && device !== "touch" && button === 0;
     await this.step({ do: phase, x, y, ...options }, () => {
       if (phase === "down") {
@@ -261,7 +261,7 @@ export class Recorder {
       }
     }, () => {
       // A press beside the text area takes the keyboard from it, which jsdom leaves out.
-      if (phase === "down" && !options.on && typing?.isConnected) h.app.focusContainer();
+      if (phase === "down" && !this.isOnTyping && typing?.isConnected) h.app.focusContainer();
       if (isClick) fireEvent.click(canvas, { ...event, detail: this.clicks });
     }, () => {
       if (isClick && this.clicks === 2) fireEvent.doubleClick(canvas, { ...event, detail: 2 });
