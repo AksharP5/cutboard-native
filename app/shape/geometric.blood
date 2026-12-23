@@ -1,0 +1,117 @@
+/// Port of `element/src/geometricShapes.ts`: pure shapes of elements, already rotated.
+namespace shape
+
+/// An ellipse with its rotation.
+@derive(Copy, Eq, Show)
+pub struct TiltedEllipse { pub center: geo.Point, pub angle: f64, pub half_width: f64, pub half_height: f64 }
+
+/// `getPolygonShape`: the four corners of a rectangle-like element or a diamond, clockwise.
+pub fn get_polygon_shape(e: model.Element) -> [geo.Point; 4] {
+    let cx = e.x + e.width / 2.0
+    let cy = e.y + e.height / 2.0
+    let spin = rotation(geo.pt(cx, cy), e.angle)
+    if e.ty is .Diamond {
+        return [
+            spin.apply(geo.pt(cx, e.y)),
+            spin.apply(geo.pt(e.x + e.width, cy)),
+            spin.apply(geo.pt(cx, e.y + e.height)),
+            spin.apply(geo.pt(e.x, cy)),
+        ]
+    }
+    [
+        spin.apply(geo.pt(e.x, e.y)),
+        spin.apply(geo.pt(e.x + e.width, e.y)),
+        spin.apply(geo.pt(e.x + e.width, e.y + e.height)),
+        spin.apply(geo.pt(e.x, e.y + e.height)),
+    ]
+}
+
+pub fn get_ellipse_shape(e: model.Element) -> TiltedEllipse {
+    TiltedEllipse {
+        center: geo.pt(e.x + e.width / 2.0, e.y + e.height / 2.0)
+        angle: e.angle
+        half_width: e.width / 2.0
+        half_height: e.height / 2.0
+    }
+}
+
+/// Appends where a segment crosses the element's rotated box, grown by `gap`.
+pub fn segment_intersect_rectangle_element(e: model.Element, segment: geo.LineSegment, gap: f64, mut out: Vec<geo.Point>) {
+    let b = geo.Bounds { x1: e.x - gap, y1: e.y - gap, x2: e.x + e.width + gap, y2: e.y + e.height + gap }
+    let spin = rotation(b.center(), e.angle)
+    let corners: [geo.Point; 4] = [
+        spin.apply(geo.pt(b.x1, b.y1)),
+        spin.apply(geo.pt(b.x2, b.y1)),
+        spin.apply(geo.pt(b.x2, b.y2)),
+        spin.apply(geo.pt(b.x1, b.y2)),
+    ]
+    for i in 0..4 {
+        if geo.segments_intersect_at(segment, geo.line_segment(corners[i], corners[(i + 1) % 4])) is .Some(p) { out.push(p) }
+    }
+}
+
+/// The point in the ellipse's own frame: centred and turned back.
+pub fn TiltedEllipse.local(e: TiltedEllipse, p: geo.Point) -> geo.Point {
+    geo.point_rotate_rads(p.add(e.center.scale(-1.0)), geo.Point.ZERO, -e.angle)
+}
+
+priv fn distance_to_ellipse(p: geo.Point, e: TiltedEllipse) -> f64 {
+    let a = e.half_width
+    let b = e.half_height
+    let local = e.local(p)
+    let px = local.x.abs()
+    let py = local.y.abs()
+    let tx = 0.707
+    let ty = 0.707
+    for _ in 0..3 {
+        let ex = (a * a - b * b) * std.f64.pow(tx, 3.0) / a
+        let ey = (b * b - a * a) * std.f64.pow(ty, 3.0) / b
+        let r = std.f64.hypot(b * ty - ey, a * tx - ex)
+        let q = std.f64.hypot(py - ey, px - ex)
+        let nx = geo.js.min(1.0, geo.js.max(0.0, ((px - ex) * r / q + ex) / a))
+        let ny = geo.js.min(1.0, geo.js.max(0.0, ((py - ey) * r / q + ey) / b))
+        let t = std.f64.hypot(ny, nx)
+        tx = nx / t
+        ty = ny / t
+    }
+    geo.point_distance(local, geo.pt(a * tx * geo.js.sign(local.x), b * ty * geo.js.sign(local.y)))
+}
+
+pub fn point_on_ellipse(p: geo.Point, e: TiltedEllipse, threshold: f64 = geo.PRECISION) -> bool {
+    distance_to_ellipse(p, e) <= threshold
+}
+
+pub fn point_in_ellipse(p: geo.Point, e: TiltedEllipse) -> bool {
+    let local = e.local(p)
+    let x = local.x / e.half_width
+    let y = local.y / e.half_height
+    x * x + y * y <= 1.0
+}
+
+/// `ellipseAxes`: the major and the minor axis.
+pub fn ellipse_axes(e: TiltedEllipse) -> (f64, f64) {
+    if e.half_width > e.half_height { return (e.half_width * 2.0, e.half_height * 2.0) }
+    (e.half_height * 2.0, e.half_width * 2.0)
+}
+
+pub fn ellipse_focus_to_center(e: TiltedEllipse) -> f64 {
+    let (major, minor) = ellipse_axes(e)
+    (major * major - minor * minor).sqrt()
+}
+
+/// `ellipseExtremes`, whose last two points are the same upstream.
+pub fn ellipse_extremes(e: TiltedEllipse) -> [geo.Point; 4] {
+    let (major, minor) = ellipse_axes(e)
+    let (sin, cos) = std.f64.sin_cos(e.angle)
+    let major_sq = major * major
+    let minor_sq = minor * minor
+    let sq_sum = major_sq + minor_sq
+    let sq_diff = (major_sq - minor_sq) * std.f64.cos(2.0 * e.angle)
+    let y_max = ((sq_sum - sq_diff) / 2.0).sqrt()
+    let x_at_y_max = y_max * sq_sum * sin * cos / (major_sq * sin * sin + minor_sq * cos * cos)
+    let x_max = ((sq_sum + sq_diff) / 2.0).sqrt()
+    let y_at_x_max = x_max * sq_sum * sin * cos / (major_sq * cos * cos + minor_sq * sin * sin)
+    let vertical = geo.pt(x_at_y_max, y_max)
+    let side = geo.pt(x_max, y_at_x_max).add(e.center)
+    [vertical.add(e.center), vertical.scale(-1.0).add(e.center), side, side]
+}

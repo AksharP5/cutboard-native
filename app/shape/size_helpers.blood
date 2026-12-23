@@ -1,0 +1,95 @@
+/// Port of `element/src/sizeHelpers.ts`.
+namespace shape
+
+pub const INVISIBLY_SMALL_ELEMENT_SIZE: f64 = 0.1
+/// 15 degrees.
+pub const SHIFT_LOCKING_ANGLE: f64 = std.f64.PI / 12.0
+
+@derive(Copy, Eq, Show)
+pub enum VerticalResizeAnchor { Top, Bottom, Center }
+
+/// Where an element goes so that the chosen edge or centre stays put when its height changes.
+pub fn get_position_after_height_change(e: model.Element, next_height: f64, anchor: VerticalResizeAnchor = .Top) -> geo.Point {
+    let delta = (e.height - next_height) / 2.0
+    let (sin, cos) = std.f64.sin_cos(e.angle)
+    match anchor {
+        .Center => geo.pt(e.x, e.y + delta)
+        .Bottom => geo.pt(e.x - delta * sin, e.y + delta * (1.0 + cos))
+        .Top => geo.pt(e.x + delta * sin, e.y + delta * (1.0 - cos))
+    }
+}
+
+pub fn is_invisibly_small_element(e: model.Element) -> bool {
+    if e.is_linear() || e.ty is .Freedraw {
+        let n = e.points.len()
+        return n < 2 || n == 2 && e.ty is .Arrow && geo.points_equal(e.points[0], e.points[1], INVISIBLY_SMALL_ELEMENT_SIZE)
+    }
+    e.width == 0.0 && e.height == 0.0
+}
+
+/// Makes a perfect shape or a horizontal, vertical or 15 degree line. A tool without an element type of its own
+/// draws like a rectangle.
+pub fn get_perfect_element_size(ty: model.ElementType, width: f64, height: f64) -> geo.Size {
+    let abs_width = width.abs()
+    if ty is .Selection { return geo.Size { width, height } }
+    if !(ty is .Line | .Arrow | .Freedraw) { return geo.Size { width, height: abs_width * geo.js.sign(height) } }
+    let locked = geo.js.round(std.f64.atan(height.abs() / abs_width) / SHIFT_LOCKING_ANGLE) * SHIFT_LOCKING_ANGLE
+    if locked == 0.0 { return geo.Size { width, height: 0.0 } }
+    if locked == std.f64.PI / 2.0 { return geo.Size { width: 0.0, height } }
+    let next = abs_width * std.f64.tan(locked) * geo.js.sign(height)
+    geo.Size { width, height: if next == 0.0 || next.is_nan() { height } else { next } }
+}
+
+/// The width and height from the origin to the cursor, moved onto the closest locked angle. `custom_angle` is an
+/// extra angle to lock to, such as the line's own.
+pub fn get_locked_linear_cursor_align_size(origin: geo.Point, x: f64, y: f64, custom_angle: Option<f64> = .None) -> geo.Size {
+    let width = x - origin.x
+    let height = y - origin.y
+    let angle = std.f64.atan2(height, width)
+    let locked = geo.js.round(angle / SHIFT_LOCKING_ANGLE) * SHIFT_LOCKING_ANGLE
+
+    let custom = custom_angle ?? 0.0
+    if custom != 0.0 && !custom.is_nan() {
+        let lower = std.f64.floor(custom / SHIFT_LOCKING_ANGLE) * SHIFT_LOCKING_ANGLE
+        if geo.radians_between_angles(angle, lower, lower + SHIFT_LOCKING_ANGLE) {
+            if geo.radians_difference(angle, custom) < SHIFT_LOCKING_ANGLE / 6.0 {
+                locked = custom
+            } else if geo.normalize_radians(angle) > geo.normalize_radians(custom) {
+                locked = lower + SHIFT_LOCKING_ANGLE
+            } else {
+                locked = lower
+            }
+        }
+    }
+
+    if locked == 0.0 { return geo.Size { width, height: 0.0 } }
+    if locked == std.f64.PI / 2.0 { return geo.Size { width: 0.0, height } }
+
+    // The locked line and its perpendicular through the cursor, as `ax + by + c = 0`, meet at the result.
+    let a1 = std.f64.tan(locked)
+    let b1 = -1.0
+    let c1 = origin.y - a1 * origin.x
+    let a2 = -1.0 / a1
+    let b2 = -1.0
+    let c2 = y - a2 * x
+    let cross_x = (b1 * c2 - b2 * c1) / (a1 * b2 - a2 * b1)
+    let cross_y = (c1 * a2 - c2 * a1) / (a1 * b2 - a2 * b1)
+    geo.Size { width: cross_x - origin.x, height: cross_y - origin.y }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Box { pub x: f64, pub y: f64, pub width: f64, pub height: f64 }
+
+/// The same box with a positive width and height.
+pub fn get_normalized_dimensions(b: Box) -> Box {
+    let out = b
+    if b.width < 0.0 {
+        out.width = b.width.abs()
+        out.x = b.x - out.width
+    }
+    if b.height < 0.0 {
+        out.height = b.height.abs()
+        out.y = b.y - out.height
+    }
+    out
+}

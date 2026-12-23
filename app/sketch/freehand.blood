@@ -1,0 +1,306 @@
+/// Port of `perfect-freehand` 1.2.0.
+namespace sketch
+
+/// A NaN pressure is a point that came without one.
+@derive(Copy, Eq, Show)
+pub struct InkPoint { pub x: f64, pub y: f64, pub pressure: f64 = std.f64.NAN }
+
+/// How far a stroke narrows towards one end.
+@derive(Copy, Eq, Show)
+pub enum Taper {
+    None
+    /// The whole stroke, or `size` when that is longer.
+    Full
+    Length(f64)
+}
+
+/// The library's easing defaults and the one Excalidraw passes.
+@derive(Copy, Eq, Show)
+pub enum Easing {
+    Linear
+    /// `sin(t * PI / 2)`
+    OutSine
+    /// `t * (2 - t)`
+    OutQuad
+    /// `(t - 1)^3 + 1`
+    OutCubic
+}
+
+pub fn Easing.ease(e: Easing, t: f64) -> f64 {
+    match e {
+        .Linear => t
+        .OutSine => sin_cos(t * std.f64.PI / 2.0).0
+        .OutQuad => t * (2.0 - t)
+        .OutCubic => {
+            let u = t - 1.0
+            u * u * u + 1.0
+        }
+    }
+}
+
+@derive(Eq, Show)
+pub struct StrokeOptions {
+    pub size: f64 = 16.0
+    pub thinning: f64 = 0.5
+    pub smoothing: f64 = 0.5
+    pub streamline: f64 = 0.5
+    pub simulate_pressure: bool = true
+    pub easing: Easing = .Linear
+    pub start_cap: bool = true
+    pub start_taper: Taper = .None
+    pub start_easing: Easing = .OutQuad
+    pub end_cap: bool = true
+    pub end_taper: Taper = .None
+    pub end_easing: Easing = .OutCubic
+    /// The stroke is finished, so it reaches its last input point.
+    pub last: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub struct StrokePoint {
+    pub point: geo.Point
+    pub pressure: f64
+    pub vector: geo.Point
+    pub distance: f64
+    pub running_length: f64
+}
+
+const RATE_OF_PRESSURE_CHANGE: f64 = 0.275
+/// A hair over PI, so caps never leave a seam.
+const FIXED_PI: f64 = std.f64.PI + 0.0001
+
+/// `getStroke`: the outline polygon of a stroke.
+pub fn get_stroke(points: [InkPoint], o: StrokeOptions) -> Vec<geo.Point> {
+    get_stroke_outline_points(get_stroke_points(points, o), o)
+}
+
+/// `getStrokePoints`: the streamlined centre line with its pressure and direction.
+pub fn get_stroke_points(points: [InkPoint], o: StrokeOptions) -> Vec<StrokePoint> {
+    match points.len() {
+        0 => []
+        1 => {
+            let p = points[0]
+            let pair: [InkPoint; 2] = [p, InkPoint { x: p.x + 1.0, y: p.y + 1.0, pressure: p.pressure }]
+            stroke_points(pair, o)
+        }
+        2 => {
+            let a = points[0]
+            let b = geo.pt(points[1].x, points[1].y)
+            let spread: [InkPoint; 5] = [a, a, a, a, a]
+            for i in 1..5 {
+                let p = mix(geo.pt(a.x, a.y), b, i.to_f64() / 4.0)
+                spread[i] = InkPoint { x: p.x, y: p.y }
+            }
+            stroke_points(spread, o)
+        }
+        _ => stroke_points(points, o)
+    }
+}
+
+priv fn stroke_points(points: [InkPoint], o: StrokeOptions) -> Vec<StrokePoint> {
+    let t = 0.15 + (1.0 - o.streamline) * 0.85
+    let first = points[0]
+    let prev = StrokePoint {
+        point: geo.pt(first.x, first.y)
+        pressure: if first.pressure >= 0.0 { first.pressure } else { 0.25 }
+        vector: geo.pt(1.0, 1.0)
+        distance: 0.0
+        running_length: 0.0
+    }
+    let out: Vec<StrokePoint> = Vec.with_capacity(points.len())
+    out.push(prev)
+    let max = points.len() - 1
+    let running = 0.0
+    let started = false
+    for i in 1..points.len() {
+        let input = geo.pt(points[i].x, points[i].y)
+        let point = if o.last && i == max { input } else { mix(prev.point, input, t) }
+        if point == prev.point { continue }
+        let distance = std.f64.hypot(point.y - prev.point.y, point.x - prev.point.x)
+        running = running + distance
+        if i < max && !started {
+            if running < o.size { continue }
+            started = true
+        }
+        prev = StrokePoint {
+            point
+            pressure: if points[i].pressure >= 0.0 { points[i].pressure } else { 0.5 }
+            vector: unit(geo.pt(prev.point.x - point.x, prev.point.y - point.y))
+            distance
+            running_length: running
+        }
+        out.push(prev)
+    }
+    out[0].vector = if out.len() > 1 { out[1].vector } else { geo.Point.ZERO }
+    out
+}
+
+priv fn unit(p: geo.Point) -> geo.Point {
+    let len = std.f64.hypot(p.x, p.y)
+    geo.pt(p.x / len, p.y / len)
+}
+
+priv fn perpendicular(p: geo.Point) -> geo.Point { geo.pt(p.y, -p.x) }
+
+priv fn dot(a: geo.Point, b: geo.Point) -> f64 { a.x * b.x + a.y * b.y }
+
+priv fn rotate_around(p: geo.Point, c: geo.Point, radians: f64) -> geo.Point {
+    let (sin, cos) = sin_cos(radians)
+    let x = p.x - c.x
+    let y = p.y - c.y
+    geo.pt(x * cos - y * sin + c.x, x * sin + y * cos + c.y)
+}
+
+/// `getStrokeRadius`.
+priv fn stroke_radius(o: StrokeOptions, pressure: f64) -> f64 {
+    o.size * o.easing.ease(0.5 - o.thinning * (0.5 - pressure))
+}
+
+/// The pressure a pen moving this fast would have, following on from `previous`.
+priv fn simulated_pressure(previous: f64, distance: f64, size: f64) -> f64 {
+    let speed = geo.js.min(1.0, distance / size)
+    let slack = geo.js.min(1.0, 1.0 - speed)
+    geo.js.min(1.0, previous + (slack - previous) * (speed * RATE_OF_PRESSURE_CHANGE))
+}
+
+priv fn taper_length(t: Taper, size: f64, total: f64) -> f64 {
+    match t {
+        .None => 0.0
+        .Full => geo.js.max(size, total)
+        .Length(n) => n
+    }
+}
+
+/// `getStrokeOutlinePoints`.
+pub fn get_stroke_outline_points(points: [StrokePoint], o: StrokeOptions) -> Vec<geo.Point> {
+    let len = points.len()
+    if len == 0 || o.size <= 0.0 { return [] }
+    let last = points[len - 1]
+    let total = last.running_length
+    let taper_start = taper_length(o.start_taper, o.size, total)
+    let taper_end = taper_length(o.end_taper, o.size, total)
+    let min_distance = (o.size * o.smoothing) * (o.size * o.smoothing)
+
+    let left: Vec<geo.Point> = Vec.with_capacity(len * 2 + 64)
+    let right: Vec<geo.Point> = Vec.with_capacity(len + 16)
+    let previous = points[0].pressure
+    for i in 0..(if len < 10 { len } else { 10 }) {
+        let pressure = points[i].pressure
+        if o.simulate_pressure { pressure = simulated_pressure(previous, points[i].distance, o.size) }
+        previous = (previous + pressure) / 2.0
+    }
+
+    let radius = stroke_radius(o, last.pressure)
+    let first_radius: Option<f64> = .None
+    let prev_vector = points[0].vector
+    let prev_left = points[0].point
+    let prev_right = prev_left
+    let was_sharp = false
+
+    for i in 0..len {
+        let StrokePoint { point, vector, distance, running_length, pressure } = points[i]
+        let is_last = i == len - 1
+        if !is_last && total - running_length < 3.0 { continue }
+        if o.thinning != 0.0 {
+            if o.simulate_pressure { pressure = simulated_pressure(previous, distance, o.size) }
+            radius = stroke_radius(o, pressure)
+        } else {
+            radius = o.size / 2.0
+        }
+        if first_radius.is_none() { first_radius = .Some(radius) }
+
+        let from_start = if running_length < taper_start { o.start_easing.ease(running_length / taper_start) } else { 1.0 }
+        let from_end = if total - running_length < taper_end { o.end_easing.ease((total - running_length) / taper_end) } else { 1.0 }
+        radius = geo.js.max(0.01, radius * geo.js.min(from_start, from_end))
+
+        let next_vector = if is_last { vector } else { points[i + 1].vector }
+        let next_dot = if is_last { 1.0 } else { dot(vector, next_vector) }
+        let sharp = dot(vector, prev_vector) < 0.0 && !was_sharp
+        let next_sharp = next_dot < 0.0
+        if sharp || next_sharp {
+            let across = perpendicular(prev_vector).scale(radius)
+            let around: f64 = 0.0
+            while around <= 1.0 {
+                prev_left = rotate_around(point.sub(across), point, FIXED_PI * around)
+                left.push(prev_left)
+                prev_right = rotate_around(point.add(across), point, FIXED_PI * -around)
+                right.push(prev_right)
+                around = around + 1.0 / 13.0
+            }
+            if next_sharp { was_sharp = true }
+            continue
+        }
+        was_sharp = false
+
+        if is_last {
+            let across = perpendicular(vector).scale(radius)
+            left.push(point.sub(across))
+            right.push(point.add(across))
+            continue
+        }
+        let across = perpendicular(mix(next_vector, vector, next_dot)).scale(radius)
+        let l = point.sub(across)
+        if i <= 1 || distance_sq(prev_left, l) > min_distance {
+            left.push(l)
+            prev_left = l
+        }
+        let r = point.add(across)
+        if i <= 1 || distance_sq(prev_right, r) > min_distance {
+            right.push(r)
+            prev_right = r
+        }
+        previous = pressure
+        prev_vector = vector
+    }
+
+    let start = points[0].point
+    let end = if len > 1 { last.point } else { start.add(geo.pt(1.0, 1.0)) }
+    let tapered = taper_start != 0.0 || taper_end != 0.0
+    if len == 1 && (!tapered || o.last) {
+        let edge = first_radius ?? radius
+        if edge == 0.0 { edge = radius }
+        let from = start.add(unit(perpendicular(start.sub(end))).scale(-edge))
+        return [rotate_around(from, start, FIXED_PI * 2.0 * t) for t in cap_steps(1.0 / 13.0, true)]
+    }
+    if len > 1 {
+        let across = perpendicular(geo.pt(-last.vector.x, -last.vector.y))
+        if taper_end != 0.0 {
+            left.push(end)
+        } else if o.end_cap {
+            let from = end.add(across.scale(radius))
+            for t in cap_steps(1.0 / 29.0, false) { left.push(rotate_around(from, end, FIXED_PI * 3.0 * t)) }
+        } else {
+            left.push(end.add(across.scale(radius)))
+            left.push(end.add(across.scale(radius * 0.99)))
+            left.push(end.sub(across.scale(radius * 0.99)))
+            left.push(end.sub(across.scale(radius)))
+        }
+    }
+    let first_left = left[0]
+    let first_right = right[0]
+    right.reverse()
+    left.append_copy(right)
+    if len > 1 && taper_start == 0.0 {
+        if o.start_cap {
+            for t in cap_steps(1.0 / 13.0, true) { left.push(rotate_around(first_right, start, FIXED_PI * t)) }
+        } else {
+            let across = first_left.sub(first_right)
+            left.push(start.sub(across.scale(0.5)))
+            left.push(start.sub(across.scale(0.51)))
+            left.push(start.add(across.scale(0.51)))
+            left.push(start.add(across.scale(0.5)))
+        }
+    }
+    left
+}
+
+/// `for (t = step; t <= 1; t += step)`, whose rounding decides how many points a cap has.
+priv fn cap_steps(step: f64, inclusive: bool) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(32)
+    let t = step
+    while t < 1.0 || inclusive && t == 1.0 {
+        out.push(t)
+        t = t + step
+    }
+    out
+}

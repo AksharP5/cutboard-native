@@ -1,0 +1,149 @@
+/// Port of `sloppy/src/core.ts` and `math/src/random.ts`.
+namespace sketch
+
+@derive(Copy, Eq, Show)
+pub enum FillStyle { Hachure, CrossHatch, Solid, Zigzag, ZigzagLine, Dots, Dashed }
+
+/// Unknown names fall back to hachure, as `getFiller` does.
+pub fn FillStyle.from_name(name: str) -> FillStyle {
+    if name == "solid" { .Solid }
+    else if name == "cross-hatch" { .CrossHatch }
+    else if name == "zigzag" { .Zigzag }
+    else if name == "zigzag-line" { .ZigzagLine }
+    else if name == "dots" { .Dots }
+    else if name == "dashed" { .Dashed }
+    else { .Hachure }
+}
+
+/// `ResolvedOptions`, with the generator's defaults. Negative `fill_weight`, `hachure_gap`, `dash_offset`,
+/// `dash_gap` and `zigzag_offset` mean "derive it from the stroke width".
+@derive(Eq)
+pub struct Options {
+    pub max_randomness_offset: f64 = 2.0
+    pub roughness: f64 = 1.0
+    pub bowing: f64 = 1.0
+    /// `"none"` draws no outline.
+    pub stroke: str = "#000"
+    pub stroke_width: f64 = 1.0
+    pub curve_tightness: f64 = 0.0
+    pub curve_fitting: f64 = 0.95
+    pub curve_step_count: f64 = 9.0
+    /// Empty draws no fill.
+    pub fill: str = ""
+    pub fill_style: FillStyle = .Hachure
+    pub fill_weight: f64 = -1.0
+    pub hachure_angle: f64 = -41.0
+    pub hachure_gap: f64 = -1.0
+    /// Between 0 and 1, redraws a path along its simplified points. 0 is unset.
+    pub simplification: f64 = 0.0
+    pub dash_offset: f64 = -1.0
+    pub dash_gap: f64 = -1.0
+    pub zigzag_offset: f64 = -1.0
+    /// 0 draws from `entropy` instead, where upstream calls `Math.random()`.
+    pub seed: i64 = 0
+    /// Seeds the stand-in for `Math.random()`, which only a zero `seed` and the dots fill use.
+    pub entropy: u32 = 0
+    /// Empty is a solid line.
+    pub stroke_line_dash: Vec<f64> = []
+    pub stroke_line_dash_offset: f64 = 0.0
+    pub fill_line_dash: Vec<f64> = []
+    pub fill_line_dash_offset: f64 = 0.0
+    pub disable_multi_stroke: bool = false
+    pub disable_multi_stroke_fill: bool = false
+    pub preserve_vertices: bool = false
+    pub fill_shape_roughness_gain: f64 = 0.8
+}
+
+/// The line width a `FillSketch` set is stroked with.
+pub fn Options.sketch_weight(o: Options) -> f64 {
+    if o.fill_weight < 0.0 { o.stroke_width / 2.0 } else { o.fill_weight }
+}
+
+@derive(Copy, Eq, Show)
+pub enum OpSetType {
+    /// Stroke with `stroke`.
+    Path
+    /// Fill with `fill`.
+    FillPath
+    /// Stroke with `fill` at `Options.sketch_weight`.
+    FillSketch
+}
+
+/// One rough path. Its ops are `Move`, `Line` and `Cubic` segments only.
+@derive(Eq)
+pub struct OpSet { pub ty: OpSetType, pub path: geo.Path }
+
+@derive(Copy, Eq, Show)
+pub enum Shape { Line, Rectangle, Ellipse, Circle, LinearPath, EllipseArc, Curve, Polygon, Path }
+
+@derive(Eq)
+pub struct Drawable { pub shape: Shape, pub options: Options, pub sets: Vec<OpSet> }
+
+/// The rule `RoughCanvas` fills a `FillPath` with. `RoughSVG` leaves `Path` shapes nonzero.
+pub fn Drawable.fills_even_odd(d: Drawable) -> bool { d.shape is .Curve | .Polygon | .Path }
+
+/// The numbers the renderer reads, with the random stream they are drawn from. Upstream shares one `Random`
+/// between option copies; here a copy's changes are undone on the same pen, so the stream stays shared.
+priv struct Pen {
+    max_offset: f64
+    roughness: f64
+    bowing: f64
+    stroke_width: f64
+    curve_tightness: f64
+    curve_fitting: f64
+    curve_step_count: f64
+    hachure_angle: f64
+    hachure_gap: f64
+    single_stroke: bool
+    single_fill_stroke: bool
+    preserve_vertices: bool
+    seed: i64
+    stream: i64
+    entropy: u32
+}
+
+priv fn pen_of(o: Options) -> Pen {
+    Pen {
+        max_offset: o.max_randomness_offset
+        roughness: o.roughness
+        bowing: o.bowing
+        stroke_width: o.stroke_width
+        curve_tightness: o.curve_tightness
+        curve_fitting: o.curve_fitting
+        curve_step_count: o.curve_step_count
+        hachure_angle: o.hachure_angle
+        hachure_gap: o.hachure_gap
+        single_stroke: o.disable_multi_stroke
+        single_fill_stroke: o.disable_multi_stroke_fill
+        preserve_vertices: o.preserve_vertices
+        seed: o.seed
+        stream: o.seed
+        entropy: o.entropy
+    }
+}
+
+/// `Random.next()`.
+@inline @overflow(wrap)
+priv fn random(mut pen: Pen) -> f64 {
+    if pen.stream == 0 { return unseeded(mut pen) }
+    let next: u32 = pen.stream.to_u32() * 48271
+    pen.stream = next.to_i64()
+    (next & 0x7fff_ffff).to_f64() / 2147483648.0
+}
+
+/// Mulberry32 in place of `Math.random()`.
+@cold @overflow(wrap)
+priv fn unseeded(mut pen: Pen) -> f64 {
+    pen.entropy = pen.entropy + 0x6d2b79f5
+    let t: u32 = pen.entropy
+    t = (t ^ (t >> 15)) * (t | 1)
+    t = t ^ (t + (t ^ (t >> 7)) * (t | 61))
+    (t ^ (t >> 14)).to_f64() / 4294967296.0
+}
+
+/// `_offsetOpt`: a random distance up to `x` either way.
+@inline
+priv fn offset(mut pen: Pen, x: f64, gain: f64) -> f64 {
+    let r = random(mut pen)
+    pen.roughness * gain * (r * (x - -x) + -x)
+}
