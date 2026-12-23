@@ -1,0 +1,481 @@
+/// Completes elements described in part, with their labels, arrow bindings and frames. Port of
+/// `convertToExcalidrawElements` of `element/src/transform.ts`.
+namespace shape
+
+/// Why elements can't be made from a description: it refers to something that isn't there or that can't be bound to.
+pub struct SkeletonError { pub message: str }
+
+priv const DEFAULT_DIMENSION: f64 = 100.0
+priv const FRAME_PADDING: f64 = 10.0
+
+/// Elements being made. Upstream looks ids up among the elements described themselves, not the labels and the ends
+/// of arrows made on the way, until all of them exist; `scene` knows the ids of only those too.
+priv struct Draft {
+    scene: model.Scene
+    /// Where the current version of each element is in `scene`, in the order of the result.
+    order: Map<str, u64> = Map.new()
+    /// The ids of the described elements by the ids they were given.
+    renamed: Map<str, str> = Map.new()
+    /// The arrow of each arrow label, by the label's id.
+    labelled: Map<str, str> = Map.new()
+    /// Where the arrow labels are on their arrows as described.
+    label_points: Map<str, geo.Point> = Map.new()
+    /// Arrows no longer bound to an element, by its id: they still connect it, so they are framed with it.
+    unbound: Map<str, Vec<str>> = Map.new()
+}
+
+/// JavaScript's `value || fallback`.
+priv fn or_default(value: Option<f64>, fallback: f64) -> f64 {
+    let x = value ?? 0.0
+    if x == 0.0 || x != x { fallback } else { x }
+}
+
+/// `{ ...e, ...s }` for the properties every element has and those of its type.
+priv fn spread(mut e: model.Element, s: model.Skeleton) {
+    if s.id is .Some(id) { e.id = id.clone() }
+    e.x = s.x ?? e.x
+    e.y = s.y ?? e.y
+    e.width = s.width ?? e.width
+    e.height = s.height ?? e.height
+    e.angle = s.angle ?? e.angle
+    if s.stroke_color is .Some(color) { e.stroke_color = color.clone() }
+    if s.background_color is .Some(color) { e.background_color = color.clone() }
+    e.fill_style = s.fill_style ?? e.fill_style
+    e.stroke_width = s.stroke_width ?? e.stroke_width
+    e.stroke_style = s.stroke_style ?? e.stroke_style
+    e.roughness = s.roughness ?? e.roughness
+    e.opacity = s.opacity ?? e.opacity
+    if s.group_ids is .Some(ids) { e.group_ids = ids.clone() }
+    if s.frame_id is .Some(id) { e.frame_id = .Some(id.clone()) }
+    e.roundness = s.roundness ?? e.roundness
+    if s.link is .Some(link) { e.link = link.clone() }
+    e.locked = s.locked ?? e.locked
+    if s.index is .Some(index) { e.index = .Some(index.clone()) }
+    if s.bound_elements is .Some(items) { e.bound_elements = .Some(items.clone()) }
+    if s.created is .Some(created) { e.created = .Some(created) }
+    if s.custom_data is .Some(data) { e.custom_data = .Some(data.clone()) }
+
+    if s.arc is .Some(arc) { e.arc = .Some(arc) }
+    if s.file_id is .Some(id) { e.file_id = .Some(id.clone()) }
+    e.status = s.status ?? e.status
+    e.scale = s.scale ?? e.scale
+    if s.crop is .Some(crop) { e.crop = .Some(crop) }
+    if s.name is .Some(name) { e.name = .Some(name.clone()) }
+
+    if s.text is .Some(text) { e.text = text.clone() }
+    if s.original_text is .Some(text) { e.original_text = text.clone() }
+    e.font_size = s.font_size ?? e.font_size
+    if s.font_family is .Some(family) { e.font_family = family.clone() }
+    e.line_height = s.line_height ?? e.line_height
+    e.text_align = s.text_align ?? e.text_align
+    e.vertical_align = s.vertical_align ?? e.vertical_align
+    if s.label_position is .Some(position) { e.label_position = .Some(position) }
+    e.auto_resize = s.auto_resize ?? e.auto_resize
+    if s.base_font_size is .Some(size) { e.base_font_size = .Some(size) }
+    if s.container_id is .Some(id) { e.container_id = .Some(id.clone()) }
+
+    if s.points is .Some(points) { e.points = points.clone() }
+    if s.pressures is .Some(pressures) { e.pressures = pressures.clone() }
+    e.simulate_pressure = s.simulate_pressure ?? e.simulate_pressure
+    e.stroke_variability = s.stroke_variability ?? e.stroke_variability
+    e.streamline = s.streamline ?? e.streamline
+    e.start_arrowhead = s.start_arrowhead ?? e.start_arrowhead
+    e.end_arrowhead = s.end_arrowhead ?? e.end_arrowhead
+    e.polygon = s.polygon ?? e.polygon
+    e.elbowed = s.elbowed ?? e.elbowed
+    if s.fixed_segments is .Some(segments) { e.fixed_segments = .Some(segments.clone()) }
+}
+
+/// The text of the skeleton's label; empty without one.
+priv fn label_text(s: model.Skeleton) -> view str from { s } {
+    let .Some(label) = s.label else { return "" }
+    let .Some(text) = label.text else { return "" }
+    text
+}
+
+/// One element of its own, before labels and bindings.
+priv fn element_of(
+    s: model.Skeleton, regenerate_ids: bool, mut env: model.Env, mut fonts: typeface.Fonts
+) -> model.Element fails { SkeletonError } {
+    let ty = s.ty ?? fail SkeletonError { message: "an element without a type" }
+    let opts = model.Element { ty }
+    match ty {
+        .Line | .Arrow => {
+            opts.width = or_default(s.width, 100.0)
+            opts.height = or_default(s.height, 0.0)
+            opts.points = [geo.Point.ZERO, geo.pt(opts.width, opts.height)]
+            if ty is .Arrow { opts.end_arrowhead = .Some(.Arrow) }
+        }
+        .Image => {
+            opts.width = DEFAULT_DIMENSION
+            opts.height = DEFAULT_DIMENSION
+        }
+        .Text => { opts.line_height = 0.0 }
+        _ => {}
+    }
+    spread(mut opts, s)
+    match ty {
+        .Rectangle | .Ellipse | .Diamond => {
+            // One that has only a label is as large as the label needs.
+            let fits_label = label_text(s) != ""
+            opts.width = if fits_label && s.width.is_none() { 0.0 } else { or_default(s.width, DEFAULT_DIMENSION) }
+            opts.height = if fits_label && s.height.is_none() { 0.0 } else { or_default(s.height, DEFAULT_DIMENSION) }
+        }
+        .StickyNote => {
+            opts.width = or_default(s.width, model.DEFAULT_STICKY_NOTE_SIZE)
+            opts.height = or_default(s.height, model.DEFAULT_STICKY_NOTE_SIZE)
+        }
+        .Image => {
+            if s.width != .Some(0.0) { opts.width = or_default(s.width, DEFAULT_DIMENSION) }
+        }
+        _ => {}
+    }
+    if regenerate_ids {
+        opts.id = env.random_id()
+        opts.created = .Some(env.now)
+    }
+    match ty {
+        .Rectangle | .Ellipse | .Diamond => model.new_element(move opts, mut env, s.seed)
+        .StickyNote => {
+            let base_height = s.base_height ?? opts.height
+            let e = model.new_sticky_note_element(move opts, mut env, .Some(base_height), s.seed)
+            model.normalize_sticky_note_geometry(mut e, mut env)
+            e
+        }
+        .Line => model.new_linear_element(move opts, mut env, s.seed)
+        .Arrow => {
+            let e = model.new_arrow_element(move opts, mut env, s.seed)
+            let size = geo.get_size_from_points(e.points)
+            e.width = size.width
+            e.height = size.height
+            e
+        }
+        .Text => new_text_element(move opts, mut env, mut fonts, s.seed)
+        .Image => model.new_image_element(move opts, mut env, s.seed)
+        .Frame => model.new_frame_element(move opts, mut env, s.seed)
+        .MagicFrame => model.new_magic_frame_element(move opts, mut env, s.seed)
+        .Freedraw => model.new_free_draw_element(move opts, mut env, s.seed)
+        .Iframe => model.new_iframe_element(move opts, mut env, s.seed)
+        .Embeddable => model.new_embeddable_element(move opts, mut env, s.seed)
+        _ => fail SkeletonError { message: "can't make elements of type ${ty.name()}" }
+    }
+}
+
+/// `convertToExcalidrawElements`. Labels are measured and grow what holds them, arrows are bound and placed, and
+/// frames are drawn around their children. With `regenerate_ids` every element gets a new id, and references between
+/// the skeletons follow.
+pub fn convert_to_excalidraw_elements(
+    skeletons: [model.Skeleton], mut env: model.Env, mut fonts: typeface.Fonts, regenerate_ids: bool = true
+) -> Vec<model.Element> fails { SkeletonError } {
+    let elements: Vec<model.Element> = []
+    let order: Map<str, u64> = Map.new()
+    let renamed: Map<str, str> = Map.new()
+    let described: Vec<(u64, str)> = []
+    for k in 0..skeletons.len() {
+        let e = element_of(skeletons[k], regenerate_ids, mut env, mut fonts)?
+        // The first of several with the same id counts.
+        if order.contains_key(e.id) { continue }
+        let _ = order.insert(e.id.clone(), elements.len())
+        described.push((k, e.id.clone()))
+        if skeletons[k].id is .Some(id) { if id != "" { let _ = renamed.insert(id.clone(), e.id.clone()) } }
+        elements.push(move e)
+    }
+    model.sync_invalid_indices(mut elements, mut env)
+    let d = Draft { scene: model.Scene.new(move elements), order: move order, renamed: move renamed }
+    d.scene.env = std.mem.replace(mut env, model.Env.for_tests(1))
+    let outcome = try complete(mut d, skeletons, described, mut fonts)
+    env = std.mem.replace(mut d.scene.env, model.Env.for_tests(1))
+    outcome?
+    let made = std.mem.take(mut d.scene.elements)
+    model.sync_invalid_indices(mut made, mut env)
+    made
+}
+
+priv fn complete(
+    mut d: Draft, skeletons: [model.Skeleton], described: [(u64, str)], mut fonts: typeface.Fonts
+) fails { SkeletonError } {
+    for (k, id) in described {
+        let s = skeletons[k]
+        let i = d.order.lookup(id) ?? continue
+        if !(d.scene.elements[i].ty is .Rectangle | .Ellipse | .Diamond | .StickyNote | .Arrow) { continue }
+        let is_labelled = label_text(s) != ""
+        if is_labelled && s.label is .Some(label) { add_label(mut d, i, label, mut fonts) }
+        if d.scene.elements[i].ty is .Arrow { bind_ends(mut d, i, s, is_labelled, mut fonts)? }
+    }
+    settle(mut d)
+    for i in 0..d.scene.elements.len() { if d.scene.elements[i].ty is .Arrow { place_arrow(mut d, i, mut fonts) } }
+    // The labels of arrows that aren't bound.
+    for (label, arrow) in d.labelled.entries() {
+        if d.scene.position(label) is .Some(text) { let _ = redraw_text_bounding_box(mut d.scene, text, d.scene.position(arrow), mut fonts) }
+    }
+    for (k, id) in described {
+        let i = d.scene.position(id) ?? continue
+        if d.scene.elements[i].is_frame_like() { draw_frame(mut d, i, skeletons[k])? }
+    }
+}
+
+/// Puts the current versions of all elements in the order of the result, where they can be looked up by id.
+priv fn settle(mut d: Draft) {
+    let made = std.mem.take(mut d.scene.elements)
+    let elements: Vec<model.Element> = Vec.with_capacity(d.order.len())
+    for i in d.order.values_view() { elements.push(std.mem.replace(mut made[i], model.Element {})) }
+    d.scene.replace_all_elements(move elements)
+}
+
+/// `bindTextToContainer`
+priv fn add_label(mut d: Draft, container: u64, label: model.Skeleton, mut fonts: typeface.Fonts) {
+    let holder = d.scene.elements[container]
+    let is_arrow = holder.ty is .Arrow
+    let color = label.stroke_color ?? ""
+    // A note and its label share one colour. A label without one takes the note's.
+    let ink = if holder.ty is .StickyNote {
+        model.normalize_sticky_note_stroke_color(if color != "" && !model.is_transparent(color) { color } else { holder.stroke_color })
+    } else if color != "" {
+        color
+    } else {
+        holder.stroke_color.clone()
+    }
+    let opts = model.Element { ty: .Text, line_height: 0.0, text_align: .Center, vertical_align: .Middle }
+    spread(mut opts, label)
+    opts.container_id = .Some(holder.id.clone())
+    opts.stroke_color = ink.clone()
+    opts.label_position = .None
+    if is_arrow {
+        opts.angle = 0.0
+        opts.label_position = .Some(DEFAULT_BOUND_TEXT_LABEL_POSITION)
+        if label.label_position is .Some(position) {
+            if position.is_finite() { opts.label_position = .Some(geo.js.max(0.0, geo.js.min(position, 1.0))) }
+        }
+    }
+    let text = new_text_element(move opts, mut d.scene.env, mut fonts, label.seed)
+    let id = text.id.clone()
+    let at = d.scene.elements.len()
+    let position = text.label_position
+    d.scene.elements.push(move text)
+    let _ = d.order.insert(id.clone(), at)
+
+    let bound = d.scene.elements[container].bound_elements.clone() ?? []
+    bound.push(model.BoundElement { id: id.clone(), ty: .Text })
+    d.scene.elements[container].bound_elements = .Some(move bound)
+    if !is_arrow {
+        if d.scene.elements[container].ty is .StickyNote { d.scene.elements[container].stroke_color = move ink }
+        let _ = redraw_text_bounding_box(mut d.scene, at, .Some(container), mut fonts)
+        return
+    }
+    if get_point_at_path_parameter(d.scene.elements[container], position ?? 0.5) is .Some(p) { let _ = d.label_points.insert(id.clone(), p) }
+    let _ = d.labelled.insert(move id, d.scene.elements[container].id.clone())
+}
+
+/// `getArrowEndShapePosition`: where to put a shape so that the end's segment, made longer, runs to its center and the
+/// end is on its outline.
+priv fn arrow_end_shape_position(arrow: model.Element, end: model.ArrowEnd, ty: Option<model.ElementType>, width: f64, height: f64) -> geo.Point {
+    let points = arrow.points
+    let n = points.len()
+    let tip = if n == 0 { geo.Point.ZERO } else if end is .Start { points[0] } else { points[n - 1] }
+    let along = if n < 2 { geo.Point.ZERO } else { tip.sub(if end is .Start { points[1] } else { points[n - 2] }) }
+    let length = geo.point_distance(geo.Point.ZERO, along)
+    let d = if length != 0.0 { geo.pt(along.x / length, along.y / length) } else { geo.pt(if end is .Start { -1.0 } else { 1.0 }, along.y) }
+    let a = width / 2.0
+    let b = height / 2.0
+    let distance = if ty is .Some(.Ellipse) || ty is .Some(.Diamond) {
+        let denominator = if ty is .Some(.Ellipse) { std.f64.hypot(b * d.x, a * d.y) } else { b * d.x.abs() + a * d.y.abs() }
+        if denominator != 0.0 { a * b / denominator } else { 0.0 }
+    } else {
+        geo.js.min(
+            if d.x != 0.0 { a / d.x.abs() } else { std.f64.INFINITY },
+            if d.y != 0.0 { b / d.y.abs() } else { std.f64.INFINITY }
+        )
+    }
+    geo.pt(arrow.x + tip.x + d.x * distance - a, arrow.y + tip.y + d.y * distance - b)
+}
+
+/// `bindLinearElementToElement`
+priv fn bind_ends(mut d: Draft, arrow: u64, s: model.Skeleton, is_labelled: bool, mut fonts: typeface.Fonts) fails { SkeletonError } {
+    let made: Vec<u64> = []
+    for end in BOTH_ENDS {
+        let .Some(spec) = (if end is .Start { s.start } else { s.end }) else { continue }
+        let id: Option<str> = .None
+        if spec.id is .Some(given) {
+            if d.renamed.get_view(given) is .Some(new_id) {
+                id = .Some(new_id.clone())
+            } else if is_labelled && given != "" {
+                // As upstream does, by chance: only then can the ends name labels, by the ids given to them.
+                id = .Some(given.clone())
+            }
+        }
+        if make_bound_element(mut d, arrow, end, spec, move id, mut fonts)? is .Some(at) { made.push(at) }
+    }
+    for at in made { let _ = d.order.insert(d.scene.elements[at].id.clone(), at) }
+}
+
+/// The element an arrow's end is bound to: a new version of the one with this id, or a new one.
+priv fn make_bound_element(
+    mut d: Draft, arrow: u64, end: model.ArrowEnd, spec: model.Skeleton, move id: Option<str>, mut fonts: typeface.Fonts
+) -> Option<u64> fails { SkeletonError } {
+    let existing = if id is .Some(name) { d.order.lookup(name) } else { .None }
+    let ty = if existing is .Some(i) { d.scene.elements[i].ty } else { spec.ty ?? return .None }
+    let width = spec.width ?? DEFAULT_DIMENSION
+    let height = spec.height ?? DEFAULT_DIMENSION
+    let place = arrow_end_shape_position(d.scene.elements[arrow], end, .Some(ty), width, height)
+    let opts = model.Element { width, height, line_height: 0.0 }
+    let seed = spec.seed
+    if existing is .Some(i) {
+        opts = d.scene.elements[i].clone()
+        seed = seed ?? .Some(opts.seed)
+    } else {
+        opts.x = or_default(spec.x, place.x)
+        opts.y = or_default(spec.y, place.y)
+    }
+    let own_text = if ty is .Text && existing.is_some() { opts.text.clone() } else if spec.ty is .Some(.Text) { spec.text.clone() ?? "" } else { "" }
+    spread(mut opts, spec)
+    opts.ty = ty
+    opts.id = move id ?? ""
+
+    let e = match ty {
+        .Text => {
+            opts.text = move own_text
+            let text = new_text_element(move opts, mut d.scene.env, mut fonts, seed)
+            // Now that its size is known.
+            let at = arrow_end_shape_position(d.scene.elements[arrow], end, .Some(.Text), text.width, text.height)
+            text.x = or_default(spec.x, if end is .End && existing.is_some() { text.x } else { at.x })
+            text.y = or_default(spec.y, at.y)
+            text
+        }
+        .Rectangle | .Ellipse | .Diamond => model.new_element(move opts, mut d.scene.env, seed)
+        _ => fail SkeletonError { message: "an arrow can only be bound to a rectangle, ellipse, diamond or text here, not to an element of type ${ty.name()}" }
+    }
+    let at = d.scene.elements.len()
+    d.scene.elements.push(move e)
+    bind_binding_element(mut d.scene, arrow, at, .Orbit, end, 1.0)
+    .Some(at)
+}
+
+priv fn bound_position(scene: model.Scene, arrow: u64, end: model.ArrowEnd) -> Option<u64> {
+    let .Some(b) = binding_at(scene.elements[arrow], end) else { return .None }
+    let i = scene.position(b.element_id) ?? return .None
+    if scene.elements[i].is_bindable() { .Some(i) } else { .None }
+}
+
+priv fn binding_mode(scene: model.Scene, arrow: u64, end: model.ArrowEnd) -> model.BindMode {
+    if binding_at(scene.elements[arrow], end) is .Some(b) { b.mode } else { .Orbit }
+}
+
+/// Puts a bound arrow where any later update of its bindings would, and its label with it. An end described too far
+/// from its element is made to reach it if it nearly does, and is left unbound otherwise.
+priv fn place_arrow(mut d: Draft, i: u64, mut fonts: typeface.Fonts) {
+    // Both ends are judged as described: moving one can reroute an elbow arrow at the other.
+    let reached: [Option<geo.Point>; 2] = [.None, .None]
+    let moves: Vec<PointMove> = []
+    for k in 0..2 {
+        let end = BOTH_ENDS[k]
+        if !is_end_bound_beyond_binding_area(d.scene.elements[i], end, d.scene, 1.0) { continue }
+        if get_bound_end_extension(d.scene.elements[i], end, d.scene) is .Some(p) {
+            reached[k] = .Some(p)
+            let index = if end is .Start { 0 } else { d.scene.elements[i].points.len() - 1 }
+            moves.push(PointMove { index, point: point_from_absolute_coords(d.scene.elements[i], p) })
+            continue
+        }
+        if unbind_binding_element(mut d.scene, i, end) is .Some(id) {
+            let arrows = d.unbound.get_view(id).cloned() ?? []
+            arrows.push(d.scene.elements[i].id.clone())
+            let _ = d.unbound.insert(move id, move arrows)
+        }
+    }
+    if !moves.is_empty() {
+        // What an elbow arrow is bound to may have been given its size since.
+        if d.scene.elements[i].is_elbow_arrow() {
+            for k in 0..2 {
+                let at = bound_position(d.scene, i, BOTH_ENDS[k]) ?? continue
+                if reached[k] is .Some(p) {
+                    let ratio = calculate_fixed_point_for_non_elbow_arrow_binding(
+                        d.scene.elements[i], d.scene.elements[at], BOTH_ENDS[k], d.scene, .Some(p)
+                    )
+                    bind_binding_element_to_fixed_point(mut d.scene, i, at, BOTH_ENDS[k], ratio)
+                } else {
+                    let mode = binding_mode(d.scene, i, BOTH_ENDS[k])
+                    bind_binding_element(mut d.scene, i, at, mode, BOTH_ENDS[k], 1.0)
+                }
+            }
+        }
+        let _ = move_points(mut d.scene, i, moves)
+    }
+    for end in BOTH_ENDS {
+        let at = bound_position(d.scene, i, end) ?? continue
+        let mode = binding_mode(d.scene, i, end)
+        bind_binding_element(mut d.scene, i, at, mode, end, 1.0)
+    }
+    let is_bound = false
+    for end in BOTH_ENDS {
+        if binding_at(d.scene.elements[i], end) is .Some(b) { if d.scene.get(b.element_id).is_some() { is_bound = true } }
+    }
+    if !is_bound { return }
+
+    let labels: Vec<u64> = []
+    update_bound_arrow(mut d.scene, i, mut labels, false)
+    wrap_arrow_labels(mut d.scene, labels, mut fonts)
+
+    let label = d.scene.position(model.get_bound_text_element_id(d.scene.elements[i]) ?? return) ?? return
+    let id = d.scene.elements[label].id.clone()
+    let _ = d.labelled.remove_opt(id)
+    // The arrow is shorter now. Its label stays where it was.
+    if d.label_points.lookup(id) is .Some(p) {
+        if get_path_parameter_at_point(d.scene.elements[i], p) is .Some(position) {
+            let clear = clamp_label_position_off_ends(d.scene.elements[i], d.scene.elements[label], position)
+            let _ = d.scene.mutate(label, model.ElementUpdate { label_position: .Some(.Some(clear)) })
+        }
+    }
+    let at = get_bound_text_element_position(d.scene.elements[i], d.scene.elements[label])
+    let _ = d.scene.mutate(label, model.ElementUpdate { x: .Some(at.x), y: .Some(at.y) })
+}
+
+/// `clampLabelPositionOffEnds`: a label at the very end of its arrow moves away until it clears the end.
+priv fn clamp_label_position_off_ends(arrow: model.Element, label: model.Element, position: f64) -> f64 {
+    if position > geo.PRECISION && position < 1.0 - geo.PRECISION { return position }
+    let length = get_path_length(arrow)
+    let points = arrow.points
+    let n = points.len()
+    if n < 2 { return position }
+    let min = label_margin(label, points[0], points[1], arrow.start_arrowhead) / length
+    let max = 1.0 - label_margin(label, points[n - 1], points[n - 2], arrow.end_arrowhead) / length
+    if min < max { geo.js.min(geo.js.max(position, min), max) } else { 0.5 }
+}
+
+/// How far a label's center has to be from an end: half the label along the arrow there, past the arrowhead.
+priv fn label_margin(label: model.Element, from: geo.Point, to: geo.Point, head: Option<model.Arrowhead>) -> f64 {
+    let d = geo.vector_normalize(to.sub(from))
+    (d.x.abs() * label.width + d.y.abs() * label.height) / 2.0 + if head is .Some(h) { get_arrowhead_size(h) } else { 0.0 }
+}
+
+/// Puts the frame's children, with what is bound to them, in the frame, and the frame around them unless it was given
+/// a place and size.
+priv fn draw_frame(mut d: Draft, frame: u64, s: model.Skeleton) fails { SkeletonError } {
+    let frame_id = d.scene.elements[frame].id.clone()
+    let inside: Vec<model.Element> = []
+    for name in s.children {
+        let child = child_position(d, name)?
+        d.scene.elements[child].frame_id = .Some(frame_id.clone())
+        let with_it: Vec<str> = []
+        if d.scene.elements[child].bound_elements is .Some(items) { for b in items { with_it.push(b.id.clone()) } }
+        if d.unbound.get_view(d.scene.elements[child].id) is .Some(arrows) { for id in arrows { with_it.push(id.clone()) } }
+        for id in with_it {
+            let i = d.scene.position(id) ?? fail SkeletonError { message: "'$name' is bound to '$id', which doesn't exist" }
+            d.scene.elements[i].frame_id = .Some(frame_id.clone())
+            inside.push(d.scene.elements[i].clone())
+        }
+        inside.push(d.scene.elements[child].clone())
+    }
+    // Bounds that depend on another element, as a label's do on its arrow, only do so if that is in the frame too.
+    let content = model.Scene.new(move inside)
+    let b = pad(get_common_bounds(content, [i for i in 0..content.elements.len()]), FRAME_PADDING)
+    let e = d.scene.elements[frame]
+    let box = (or_default(.Some(e.x), b.x1), or_default(.Some(e.y), b.y1), or_default(.Some(e.width), b.width()), or_default(.Some(e.height), b.height()))
+    d.scene.elements[frame].x = box.0
+    d.scene.elements[frame].y = box.1
+    d.scene.elements[frame].width = box.2
+    d.scene.elements[frame].height = box.3
+}
+
+priv fn child_position(d: Draft, name: str) -> u64 fails { SkeletonError } {
+    if d.renamed.get_view(name) is .Some(id) { if d.scene.position(id) is .Some(i) { return i } }
+    fail SkeletonError { message: "a frame's child '$name' doesn't exist" }
+}
