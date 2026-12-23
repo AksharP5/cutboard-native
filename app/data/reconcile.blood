@@ -1,0 +1,45 @@
+/// Merges the elements of another client into ours. Port of `excalidraw/data/reconcile.ts`.
+namespace data
+
+/// Whether our copy of an element wins: when we are drawing or resizing it, or it is newer. Two edits of the same
+/// version go to the lower nonce, so that every client picks the same one.
+pub fn should_discard_remote_element(state: model.AppState, local: model.Element, remote: model.Element) -> bool {
+    if state.resizing_element is .Some(id) && id == local.id { return true }
+    if state.new_element is .Some(id) && id == local.id { return true }
+    local.version > remote.version || local.version == remote.version && local.version_nonce <= remote.version_nonce
+}
+
+/// `reconcileElements`: every element of both sides once, in the order of their indices, which are repaired.
+pub fn reconcile_elements(
+    move local: Vec<model.Element>, move remote: Vec<model.Element>, state: model.AppState, mut env: model.Env
+) -> Vec<model.Element> {
+    let ours: Vec<Option<model.Element>> = Vec.with_capacity(local.len())
+    let position: Map<str, u64> = Map.new()
+    let first: Map<str, u64> = Map.new()
+    for e in move local {
+        if !first.contains(e.id) { first.insert(e.id.clone(), ours.len()) }
+        position.insert(e.id.clone(), ours.len())
+        ours.push(.Some(move e))
+    }
+    let out: Vec<model.Element> = Vec.with_capacity(ours.len() + remote.len())
+    let added: Set<str> = Set.new()
+    for theirs in move remote {
+        if added.contains(theirs.id) { continue }
+        added.insert(theirs.id.clone())
+        let at = position.lookup(theirs.id) ?? ours.len()
+        let keeps_ours = if at < ours.len() && ours[at] is .Some(e) { should_discard_remote_element(state, e, theirs) } else { false }
+        if !keeps_ours {
+            out.push(move theirs)
+        } else if std.mem.take(mut ours[at]) is .Some(e) {
+            out.push(move e)
+        }
+    }
+    for i in 0..ours.len() {
+        let is_next = if ours[i] is .Some(e) { !added.contains(e.id) && first.lookup(e.id) == .Some(i) } else { false }
+        if !is_next { continue }
+        if std.mem.take(mut ours[i]) is .Some(e) { out.push(move e) }
+    }
+    model.order_by_fractional_index(mut out)
+    model.sync_invalid_indices(mut out, mut env)
+    out
+}
