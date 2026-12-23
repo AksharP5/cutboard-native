@@ -148,13 +148,13 @@ priv fn pull(mut app: App, patience: Patience) -> Option<Event> needs { Sdl } {
     if app.held.is_some() { return std.mem.take(mut app.held) }
     loop {
         if due_timer(mut app) is .Some(id) { return .Some(.Timer { id }) }
-        let wait_ms: i32 = match patience {
-            .None => 0
-            .Forever => next_wake_ms(app)
-        }
-        if !Sdl.wait_event(mut app.raw, wait_ms) {
-            if patience is .None { return .None }
-            continue
+        if patience is .None {
+            // SDL's own poll can report an empty queue while events wait behind its marker.
+            Sdl.pump_events()
+            if Sdl.peep_events(mut app.raw, 1, TAKE, 0, LAST_EVENT) != 1 { return .None }
+        } else {
+            let wait_ms = next_wake_ms(app)
+            if !Sdl.wait_event(mut app.raw, wait_ms) { continue }
         }
         if translate(mut app) is .Some(e) { return .Some(e) }
     }

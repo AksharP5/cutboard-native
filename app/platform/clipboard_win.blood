@@ -1,4 +1,5 @@
 /// The Windows clipboard. SDL exports only plain text, PNG and BMP there, and reads any `text/*` as plain text, so this talks to user32 itself.
+/// Each caller of a `win_` function starts with a target test because the compiler prunes foreign calls one function at a time.
 namespace platform
 
 priv const CF_DIB: u32 = 8
@@ -11,6 +12,7 @@ priv const OPEN_TRIES: u64 = 20
 priv const OPEN_PAUSE_MS: u32 = 5
 
 priv fn open_windows_clipboard(owner: u64) -> bool needs { Sdl } {
+    if !(std.os.target() is .Windows) { return false }
     for _ in 0..OPEN_TRIES {
         if Sdl.win_open(owner) != 0 { return true }
         Sdl.delay(OPEN_PAUSE_MS)
@@ -30,12 +32,14 @@ priv fn windows_format(mime: str) -> u32 needs { Sdl } {
 }
 
 priv fn register_format(name: str) -> u32 needs { Sdl } {
+    if !(std.os.target() is .Windows) { return 0 }
     let wide = std.utf16.utf8_to_utf16(name)
     wide.push(0)
     Sdl.win_register(wide)
 }
 
 priv fn write_windows_clipboard(window: Window, move items: Vec<ClipItem>) needs { Sdl } fails { Error } {
+    if !(std.os.target() is .Windows) { return }
     for item in mut items { render_item(mut item) }
     let owner = Sdl.get_pointer_property(Sdl.get_window_properties(window.handle), c"SDL.window.win32.hwnd", 0)
     if !open_windows_clipboard(owner) { fail Error { action: "copy", reason: "another app is using the clipboard" } }
@@ -55,6 +59,7 @@ priv fn write_windows_clipboard(window: Window, move items: Vec<ClipItem>) needs
 }
 
 priv fn put_windows_format(format: u32, body: [u8]) needs { Sdl } fails { Error } {
+    if !(std.os.target() is .Windows) { return }
     let memory = Sdl.win_alloc(MOVEABLE, std.num.max(body.len(), 1))
     if memory == 0 { fail Error { action: "copy", reason: "out of memory" } }
     let at = Sdl.win_lock(memory)
@@ -68,6 +73,7 @@ priv fn put_windows_format(format: u32, body: [u8]) needs { Sdl } fails { Error 
 }
 
 priv fn windows_clipboard_types() -> Vec<str> needs { Sdl } {
+    if !(std.os.target() is .Windows) { return [] }
     let types: Vec<str> = []
     if !open_windows_clipboard(0) { return types }
     defer { let _ = Sdl.win_close() }
@@ -82,6 +88,7 @@ priv fn windows_clipboard_types() -> Vec<str> needs { Sdl } {
 
 /// Empty for the formats that have no MIME type.
 priv fn windows_mime(format: u32) -> str needs { Sdl } {
+    if !(std.os.target() is .Windows) { return "" }
     if format == CF_UNICODETEXT { return "text/plain" }
     if format == CF_DIB { return "image/bmp" }
     if format == CF_HDROP { return "text/uri-list" }
@@ -96,6 +103,7 @@ priv fn windows_mime(format: u32) -> str needs { Sdl } {
 }
 
 priv fn read_windows_clipboard(mime: str) -> Option<Vec<u8>> needs { Sdl } {
+    if !(std.os.target() is .Windows) { return .None }
     let format = windows_format(mime)
     if Sdl.win_has(format) == 0 || !open_windows_clipboard(0) { return .None }
     defer { let _ = Sdl.win_close() }
