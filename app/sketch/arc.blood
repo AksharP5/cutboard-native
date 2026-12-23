@@ -1,0 +1,107 @@
+/// Port of the ellipse arc in `sloppy/src/renderer.ts`: a wedge of an ellipse closed through its centre.
+namespace sketch
+
+/// Each part of an arc draws from a random stream of its own, so a longer sweep extends the shape instead of
+/// rolling it again.
+@derive(Copy)
+priv enum ArcStream { Stroke, OverlayStroke, Edges, Fill }
+
+@derive(Copy)
+priv struct ArcSpan { start: f64, sweep: f64 }
+
+/// `normalizeArc`: turns a backwards sweep around and cuts one past a full turn.
+priv fn arc_span(start: f64, sweep: f64) -> ArcSpan {
+    if sweep < 0.0 { ArcSpan { start: start + sweep, sweep: geo.js.min(-sweep, TAU) } }
+    else { ArcSpan { start, sweep: geo.js.min(sweep, TAU) } }
+}
+
+/// `withStream`.
+@overflow(wrap)
+priv fn switch_stream(mut pen: Pen, seed: i64, stream: ArcStream) {
+    if seed == 0 {
+        pen.seed = 0
+        pen.stream = 0
+        return
+    }
+    let n: u32 = match stream { .Stroke => 1, .OverlayStroke => 2, .Edges => 3, .Fill => 4 }
+    let mixed: u32 = (seed.to_u32() ^ (n * 0x9e3779b1)) * 0x85ebca6b
+    pen.seed = (((mixed ^ (mixed >> 15)) >> 1) | 1).to_i64()
+    pen.stream = pen.seed
+}
+
+/// `ellipseArc`: appends the outline to `out`, and the points along the arc to `rim`.
+priv fn rough_ellipse_arc(
+    mut pen: Pen, c: geo.Point, width: f64, height: f64, span: ArcSpan,
+    mut rim: Vec<geo.Point>, mut out: Vec<geo.Seg>,
+) -> EllipseParams {
+    let seed = pen.seed
+    switch_stream(mut pen, seed, .Stroke)
+    let e = ellipse_params(mut pen, width, height)
+    arc_stroke(mut pen, c, e, span, 1.0, mut rim, mut out)
+    if !pen.single_stroke && pen.roughness != 0.0 {
+        switch_stream(mut pen, seed, .OverlayStroke)
+        let unused: Vec<geo.Point> = []
+        arc_stroke(mut pen, c, e, span, 1.5, mut unused, mut out)
+    }
+    switch_stream(mut pen, seed, .Edges)
+    let single = pen.single_stroke || pen.roughness == 0.0
+    let end = span.start + span.sweep
+    double_line(mut pen, c, on_ellipse(c, e, 1.0, span.start), single, mut out)
+    double_line(mut pen, on_ellipse(c, e, 1.0, end), c, single, mut out)
+    pen.seed = seed
+    e
+}
+
+/// `_ellipseArc`. The points are a step apart from the start and go on past the end, where the curve through
+/// them is cut.
+priv fn arc_stroke(
+    mut pen: Pen, c: geo.Point, e: EllipseParams, span: ArcSpan, reach: f64,
+    mut rim: Vec<geo.Point>, mut out: Vec<geo.Seg>,
+) {
+    let step = if pen.roughness == 0.0 { e.increment / 4.0 } else { e.increment }
+    let turns = span.sweep / step
+    if !std.f64.is_finite(turns) { return }
+    let whole = std.f64.floor(turns)
+    let rest = turns - whole
+    if rest < 1e-9 && whole > 0.0 {
+        whole = whole - 1.0
+        rest = 1.0
+    }
+    let steps = whole.to_u64()
+
+    let knots: Vec<geo.Point> = Vec.with_capacity(steps + 4)
+    knots.push(arc_knot(mut pen, reach, 1.0, c, e, span.start + -1.0 * step))
+    if pen.preserve_vertices {
+        knots.push(on_ellipse(c, e, 1.0, span.start))
+    } else {
+        knots.push(arc_knot(mut pen, reach, 1.0, c, e, span.start))
+    }
+    for i in 1..steps + 1 {
+        // The arc ends on the ellipse, so points settle onto it over the last step.
+        let settled = geo.js.min(1.0, turns - i.to_f64())
+        knots.push(arc_knot(mut pen, reach, settled, c, e, span.start + i.to_f64() * step))
+    }
+    knots.push(on_ellipse(c, e, 1.0, span.start + (whole + 1.0) * step))
+    knots.push(on_ellipse(c, e, 1.0, span.start + (whole + 2.0) * step))
+    spline(mut pen, knots, mut out)
+
+    let end = on_ellipse(c, e, 1.0, span.start + span.sweep)
+    if out[out.len() - 1] is .Cubic { c1, c2, p } {
+        let a = mix(knots[steps + 1], c1, rest)
+        let b = mix(c1, c2, rest)
+        let d = mix(c2, p, rest)
+        let ab = mix(a, b, rest)
+        let cut = mix(ab, mix(b, d, rest), rest)
+        out.truncate(out.len() - 1)
+        out.push(.Cubic { c1: a, c2: geo.pt(ab.x + end.x - cut.x, ab.y + end.y - cut.y), p: end })
+    }
+    for i in 1..steps + 2 { rim.push(knots[i]) }
+    rim.push(end)
+}
+
+priv fn arc_knot(mut pen: Pen, reach: f64, settled: f64, c: geo.Point, e: EllipseParams, angle: f64) -> geo.Point {
+    let dx = offset(mut pen, reach, 1.0) * settled
+    let dy = offset(mut pen, reach, 1.0) * settled
+    let (sin, cos) = std.f64.sin_cos(angle)
+    geo.pt(dx + c.x + e.rx * cos, dy + c.y + e.ry * sin)
+}

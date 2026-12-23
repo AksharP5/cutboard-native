@@ -1,0 +1,166 @@
+/// The point sampling the generator needs from `math/src/{pointsOnCurve,curveToBezier}.ts`, and
+/// `sloppy/src/pointsOnPath.ts`.
+namespace sketch
+
+/// Several point lists in one buffer; list `i` ends before `ends[i]`.
+priv struct Rings { points: Vec<geo.Point> = [], ends: Vec<u64> = [] }
+
+priv fn one_ring(move points: Vec<geo.Point>) -> Rings {
+    let len = points.len()
+    Rings { points: move points, ends: [len] }
+}
+
+/// Ends the current list, unless nothing was added since the last one.
+priv fn end_ring(mut rings: Rings) {
+    let len = rings.points.len()
+    let start = if rings.ends.len() == 0 { 0 } else { rings.ends[rings.ends.len() - 1] }
+    if len > start { rings.ends.push(len) }
+}
+
+priv fn distance_sq(a: geo.Point, b: geo.Point) -> f64 {
+    let dx = a.x - b.x
+    let dy = a.y - b.y
+    dx * dx + dy * dy
+}
+
+priv fn mix(a: geo.Point, b: geo.Point, t: f64) -> geo.Point {
+    geo.pt(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)
+}
+
+priv fn distance_to_segment_sq(p: geo.Point, v: geo.Point, w: geo.Point) -> f64 {
+    let l2 = distance_sq(v, w)
+    if l2 == 0.0 { return distance_sq(p, v) }
+    let t = ((p.x - v.x) * (w.x - v.x) + (p.y - v.y) * (w.y - v.y)) / l2
+    distance_sq(p, mix(v, w, geo.js.max(0.0, geo.js.min(1.0, t))))
+}
+
+@derive(Copy)
+priv struct Span { start: u64, end: u64 }
+
+/// `simplify`: Ramer-Douglas-Peucker over `points`, appended to `out`.
+priv fn simplify_into(points: [geo.Point], epsilon: f64, mut out: Vec<geo.Point>) {
+    if points.len() == 0 { return }
+    out.push(points[0])
+    let pending: Vec<Span> = [Span { start: 0, end: points.len() }]
+    while pending.try_pop() is .Some(span) {
+        let s = points[span.start]
+        let e = points[span.end - 1]
+        let max_sq = 0.0
+        let split: u64 = 0
+        for i in span.start + 1..span.end - 1 {
+            let d = distance_to_segment_sq(points[i], s, e)
+            if d > max_sq {
+                max_sq = d
+                split = i
+            }
+        }
+        if split > 0 && max_sq.sqrt() > epsilon {
+            pending.push(Span { start: split, end: span.end })
+            pending.push(Span { start: span.start, end: split + 1 })
+        } else {
+            out.push(e)
+        }
+    }
+}
+
+priv fn flatness(p1: geo.Point, p2: geo.Point, p3: geo.Point, p4: geo.Point) -> f64 {
+    let ux = 3.0 * p2.x - 2.0 * p1.x - p4.x
+    let uy = 3.0 * p2.y - 2.0 * p1.y - p4.y
+    let vx = 3.0 * p3.x - 2.0 * p4.x - p1.x
+    let vy = 3.0 * p3.y - 2.0 * p4.y - p1.y
+    ux = ux * ux
+    uy = uy * uy
+    vx = vx * vx
+    vy = vy * vy
+    if ux < vx { ux = vx }
+    if uy < vy { uy = vy }
+    ux + uy
+}
+
+/// `getPointsOnBezierCurveWithSplitting`. A curve that is not a number counts as flat, where upstream would
+/// recurse until the stack ran out.
+priv fn flatten(p1: geo.Point, p2: geo.Point, p3: geo.Point, p4: geo.Point, tolerance: f64, mut out: Vec<geo.Point>) {
+    if !(flatness(p1, p2, p3, p4) >= tolerance) {
+        if out.len() == 0 || distance_sq(out[out.len() - 1], p1).sqrt() > 1.0 { out.push(p1) }
+        out.push(p4)
+        return
+    }
+    let q1 = mix(p1, p2, 0.5)
+    let q2 = mix(p2, p3, 0.5)
+    let q3 = mix(p3, p4, 0.5)
+    let r1 = mix(q1, q2, 0.5)
+    let r2 = mix(q2, q3, 0.5)
+    let middle = mix(r1, r2, 0.5)
+    flatten(p1, q1, r1, middle, tolerance, mut out)
+    flatten(middle, r2, q3, p4, tolerance, mut out)
+}
+
+/// `pointsOnBezierCurves(curveToBezier(points), tolerance)`.
+priv fn points_on_curve(points: [geo.Point], tolerance: f64, mut out: Vec<geo.Point>) {
+    let len = points.len()
+    if len == 3 {
+        flatten(points[0], points[1], points[2], points[2], tolerance, mut out)
+        return
+    }
+    for i in 1..len {
+        let p0 = points[if i > 1 { i - 2 } else { 0 }]
+        let p1 = points[i - 1]
+        let p2 = points[i]
+        let p3 = points[if i + 1 < len { i + 1 } else { i }]
+        let c1 = geo.pt(p1.x + (p2.x - p0.x) / 6.0, p1.y + (p2.y - p0.y) / 6.0)
+        let c2 = geo.pt(p2.x + (p1.x - p3.x) / 6.0, p2.y + (p1.y - p3.y) / 6.0)
+        flatten(p1, c1, c2, p2, tolerance, mut out)
+    }
+}
+
+/// `pointsOnPath(d, 1, distance)` over a normalized path.
+priv fn points_on_path(path: [geo.Seg], distance: f64) -> Rings {
+    let rings = Rings {}
+    let start = geo.Point.ZERO
+    // Consecutive curves are sampled as one list and only then added to the ring.
+    let curve: Vec<geo.Point> = []
+    for seg in path {
+        if seg is .Cubic { c1, c2, p } {
+            let from = if curve.len() > 0 {
+                curve[curve.len() - 1]
+            } else if ring_is_empty(rings) {
+                start
+            } else {
+                rings.points[rings.points.len() - 1]
+            }
+            flatten(from, c1, c2, p, 1.0, mut curve)
+            continue
+        }
+        rings.points.append_copy(curve)
+        curve.clear()
+        match seg {
+            .Move(p) => {
+                end_ring(mut rings)
+                start = p
+                rings.points.push(p)
+            }
+            .Line(p) => rings.points.push(p)
+            .Close => rings.points.push(start)
+            _ => {}
+        }
+    }
+    rings.points.append_copy(curve)
+    end_ring(mut rings)
+    if distance == 0.0 || std.f64.is_nan(distance) { return rings }
+
+    let out = Rings {}
+    let ring_start: u64 = 0
+    let ring: Vec<geo.Point> = []
+    for end in rings.ends {
+        ring.clear()
+        simplify_into(rings.points.view_of()[ring_start..end], distance, mut ring)
+        out.points.append_copy(ring)
+        end_ring(mut out)
+        ring_start = end
+    }
+    out
+}
+
+priv fn ring_is_empty(rings: Rings) -> bool {
+    rings.points.len() == (if rings.ends.len() == 0 { 0 } else { rings.ends[rings.ends.len() - 1] })
+}

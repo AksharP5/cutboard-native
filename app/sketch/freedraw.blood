@@ -1,0 +1,179 @@
+/// The freedraw stroke helpers of `element/src/shape.ts`.
+namespace sketch
+
+/// `VARIABLE_WIDTH_FREEDRAW.SIZE_FACTOR`.
+pub const VARIABLE_FREEDRAW_SIZE: f64 = 4.25
+/// `CONSTANT_WIDTH_FREEDRAW.SIZE_FACTOR`.
+pub const CONSTANT_FREEDRAW_SIZE: f64 = 1.4
+/// `CONSTANT_WIDTH_FREEDRAW.COLLISION_SIMPLIFY_TOLERANCE`.
+pub const FREEDRAW_COLLISION_TOLERANCE: f64 = 0.2
+
+/// The parts of a freedraw element its outline depends on besides its points.
+@derive(Copy, Eq, Show)
+pub struct Freedraw {
+    pub stroke_width: f64
+    /// `strokeOptions.variability === "constant"`.
+    pub constant: bool = false
+    pub streamline: f64 = 0.5
+    pub simulate_pressure: bool = true
+}
+
+priv fn freedraw_options(f: Freedraw) -> StrokeOptions {
+    StrokeOptions {
+        size: f.stroke_width * VARIABLE_FREEDRAW_SIZE
+        thinning: 0.6
+        smoothing: 0.5
+        streamline: f.streamline
+        simulate_pressure: f.simulate_pressure
+        easing: .OutSine
+        last: true
+    }
+}
+
+/// `getFreedrawOutlinePoints`. `pressures` is read only when pressure isn't simulated.
+pub fn freedraw_outline_points(points: [geo.Point], pressures: [f64], f: Freedraw) -> Vec<geo.Point> {
+    if f.constant {
+        let laser = LaserPointer.new(LaserOptions {
+            size: f.stroke_width * CONSTANT_FREEDRAW_SIZE
+            streamline: f.streamline
+            simplify: 0.0
+            size_mapping: .Pressure
+        })
+        for p in points { laser.add_point(LaserPoint { x: p.x, y: p.y, r: 1.0 }) }
+        return laser.get_stroke_outline(.None, 0.0)
+    }
+    if f.simulate_pressure { return get_stroke(ink_points(points, []), freedraw_options(f)) }
+    if points.len() == 0 {
+        let dot: [InkPoint; 1] = [InkPoint { x: 0.0, y: 0.0, pressure: 0.5 }]
+        return get_stroke(dot, freedraw_options(f))
+    }
+    get_stroke(ink_points(points, pressures), freedraw_options(f))
+}
+
+priv fn ink_points(points: [geo.Point], pressures: [f64]) -> Vec<InkPoint> {
+    let out: Vec<InkPoint> = Vec.with_capacity(points.len())
+    for i in 0..points.len() {
+        let pressure = if i < pressures.len() { pressures[i] } else { std.f64.NAN }
+        out.push(InkPoint { x: points[i].x, y: points[i].y, pressure })
+    }
+    out
+}
+
+/// `getFreedrawStrokeCenterPoints`: the smoothed line the stroke is drawn around.
+pub fn freedraw_center_points(points: [geo.Point], f: Freedraw) -> Vec<geo.Point> {
+    let stroke = get_stroke_points(ink_points(points, []), StrokeOptions {
+        size: f.stroke_width * VARIABLE_FREEDRAW_SIZE
+        streamline: f.streamline
+        last: true
+    })
+    [p.point for p in stroke]
+}
+
+/// `getFreedrawMaxStrokeRadius`: how far the ink can reach from the centre line.
+pub fn freedraw_max_stroke_radius(f: Freedraw) -> f64 {
+    if f.constant { f.stroke_width * CONSTANT_FREEDRAW_SIZE } else { f.stroke_width * VARIABLE_FREEDRAW_SIZE + 3.0 }
+}
+
+/// `getFreedrawFillCurvePoints`: the points a closed freedraw's fill is drawn along.
+pub fn freedraw_fill_curve_points(points: [geo.Point]) -> Vec<geo.Point> {
+    let out: Vec<geo.Point> = []
+    simplify_into(points, 0.75, mut out)
+    out
+}
+
+/// `getFreedrawFillPolygon` without its cache: the closed outline of that fill, without roughness.
+pub fn freedraw_fill_polygon(points: [geo.Point]) -> Vec<geo.Point> {
+    let pen = pen_of(Options { roughness: 0.0, disable_multi_stroke: true })
+    let out: Vec<geo.Point> = []
+    let from = geo.Point.ZERO
+    for seg in rough_curve(mut pen, freedraw_fill_curve_points(points)) {
+        if seg is .Move(p) { from = p }
+        if seg is .Cubic { c1, c2, p } {
+            flatten(from, c1, c2, p, 0.5, mut out)
+            from = p
+        }
+    }
+    if out.len() > 0 && !same_place(out[0], out[out.len() - 1]) { out.push(out[0]) }
+    out
+}
+
+/// `pointsEqual`, within upstream's `PRECISION`.
+priv fn same_place(a: geo.Point, b: geo.Point) -> bool {
+    (a.x - b.x).abs() < 10e-5 && (a.y - b.y).abs() < 10e-5
+}
+
+priv fn halfway(a: geo.Point, b: geo.Point) -> geo.Point { geo.pt((a.x + b.x) / 2.0, (a.y + b.y) / 2.0) }
+
+/// `getSvgPathFromStroke` in `shape.ts`, the exact string of a freedraw stroke.
+pub fn freedraw_svg_path(outline: [geo.Point]) -> str {
+    let len = outline.len()
+    let out = ""
+    if len == 0 { return out }
+    out.push("M ")
+    push_cut_pair(mut out, outline[0])
+    out.push(" Q")
+    for i in 0..len {
+        out.push(" ")
+        push_cut_pair(mut out, outline[i])
+        out.push(" ")
+        push_cut_pair(mut out, halfway(outline[i], outline[(i + 1) % len]))
+    }
+    out.push(" L ")
+    push_cut_pair(mut out, outline[0])
+    out.push(" Z")
+    out
+}
+
+/// The path that string describes. Upstream draws the string, so the points are cut to two decimals here too.
+pub fn freedraw_path(outline: [geo.Point]) -> geo.Path {
+    let len = outline.len()
+    if len == 0 { return geo.Path.new() }
+    let out = geo.Path { segs: Vec.with_capacity(len + 3) }
+    let start = geo.pt(cut(outline[0].x), cut(outline[0].y))
+    out.segs.push(.Move(start))
+    let c = start
+    for i in 0..len {
+        let next = outline[if i + 1 < len { i + 1 } else { 0 }]
+        let p = halfway(outline[i], next)
+        out.segs.push(.Quad { c, p: geo.pt(cut(p.x), cut(p.y)) })
+        c = geo.pt(cut(next.x), cut(next.y))
+    }
+    out.segs.push(.Line(start))
+    out.segs.push(.Close)
+    out
+}
+
+priv fn push_cut_pair(mut out: str, p: geo.Point) {
+    push_cut(mut out, p.x)
+    out.push(",")
+    push_cut(mut out, p.y)
+}
+
+/// One number under `TO_FIXED_PRECISION`, which cuts the text two places after the point along with any
+/// exponent behind it, so `1.5e-7` becomes `1.5`.
+priv fn push_cut(mut out: str, x: f64) {
+    let text = ""
+    push_number(mut text, x)
+    let point = text.find(".") catch { NotFound { .. } => return out.push(text) }
+    let end = if point + 3 < text.len() { point + 3 } else { text.len() }
+    let kept = point + 1
+    while kept < end && is_digit(text.byte(kept)) { kept += 1 }
+    out.push(text[..kept])
+    let rest = kept
+    while rest < text.len() && (is_digit(text.byte(rest)) || text.byte(rest) == 'e' || text.byte(rest) == '-') { rest += 1 }
+    out.push(text[rest..])
+}
+
+/// The value `push_cut` leaves. The shortest text of `x` has the digits of `k / 100` or more exactly when `x` is
+/// at least the double nearest `k / 100`, so no text is needed for ordinary sizes.
+priv fn cut(x: f64) -> f64 {
+    let abs = x.abs()
+    if abs < 1e-6 && abs > 0.0 || !(abs < 1e12) {
+        let text = ""
+        push_cut(mut text, x)
+        return std.num.parse_f64(text) ?? x
+    }
+    let k = std.f64.floor(abs * 100.0)
+    if (k + 1.0) / 100.0 <= abs { k = k + 1.0 } else if k / 100.0 > abs { k = k - 1.0 }
+    if x < 0.0 { -(k / 100.0) } else { k / 100.0 }
+}

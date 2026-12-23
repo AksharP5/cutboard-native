@@ -1,0 +1,244 @@
+/// Port of `sloppy/src/renderer.ts`: lines, curves and whole ellipses.
+namespace sketch
+
+const TAU: f64 = std.f64.PI * 2.0
+
+/// `_line`: one stroke of a hand-drawn line, bowed and with its ends off by up to a tenth of its length.
+priv fn rough_line(mut pen: Pen, x1: f64, y1: f64, x2: f64, y2: f64, overlay: bool, mut out: Vec<geo.Seg>) {
+    let dx = x1 - x2
+    let dy = y1 - y2
+    let length_sq = dx * dx + dy * dy
+    let length = length_sq.sqrt()
+    let gain = if length < 200.0 { 1.0 } else if length > 500.0 { 0.4 } else { -0.0016668 * length + 1.233334 }
+
+    let reach = if pen.max_offset * pen.max_offset * 100.0 > length_sq { length / 10.0 } else { pen.max_offset }
+    let jitter = if overlay { reach / 2.0 } else { reach }
+    let diverge = 0.2 + random(mut pen) * 0.2
+    let bow_x = offset(mut pen, pen.bowing * pen.max_offset * (y2 - y1) / 200.0, gain)
+    let bow_y = offset(mut pen, pen.bowing * pen.max_offset * (x1 - x2) / 200.0, gain)
+
+    let start = geo.pt(x1, y1)
+    if !pen.preserve_vertices {
+        start.x = x1 + offset(mut pen, jitter, gain)
+        start.y = y1 + offset(mut pen, jitter, gain)
+    }
+    out.push(.Move(start))
+
+    let c1x = bow_x + x1 + (x2 - x1) * diverge + offset(mut pen, jitter, gain)
+    let c1y = bow_y + y1 + (y2 - y1) * diverge + offset(mut pen, jitter, gain)
+    let c2x = bow_x + x1 + 2.0 * (x2 - x1) * diverge + offset(mut pen, jitter, gain)
+    let c2y = bow_y + y1 + 2.0 * (y2 - y1) * diverge + offset(mut pen, jitter, gain)
+    let end = geo.pt(x2, y2)
+    if !pen.preserve_vertices {
+        end.x = x2 + offset(mut pen, jitter, gain)
+        end.y = y2 + offset(mut pen, jitter, gain)
+    }
+    out.push(.Cubic { c1: geo.pt(c1x, c1y), c2: geo.pt(c2x, c2y), p: end })
+}
+
+/// `_doubleLine`.
+priv fn double_line(mut pen: Pen, a: geo.Point, b: geo.Point, single: bool, mut out: Vec<geo.Seg>) {
+    rough_line(mut pen, a.x, a.y, b.x, b.y, false, mut out)
+    if !single { rough_line(mut pen, a.x, a.y, b.x, b.y, true, mut out) }
+}
+
+/// `linearPath`.
+priv fn rough_linear_path(mut pen: Pen, points: [geo.Point], close: bool) -> Vec<geo.Seg> {
+    let len = points.len()
+    let out: Vec<geo.Seg> = Vec.with_capacity(len * 4)
+    if len < 2 { return out }
+    let single = pen.single_stroke
+    for i in 1..len { double_line(mut pen, points[i - 1], points[i], single, mut out) }
+    if close && len > 2 { double_line(mut pen, points[len - 1], points[0], single, mut out) }
+    out
+}
+
+/// `curve`.
+priv fn rough_curve(mut pen: Pen, points: [geo.Point]) -> Vec<geo.Seg> {
+    let out: Vec<geo.Seg> = Vec.with_capacity((points.len() + 1) * 2)
+    if points.len() == 0 { return out }
+    let knots: Vec<geo.Point> = Vec.with_capacity(points.len() + 2)
+    curve_with_offset(mut pen, points, 1.0 * (1.0 + pen.roughness * 0.2), mut knots, mut out)
+    if !pen.single_stroke {
+        let stream = pen.stream
+        pen.stream = if pen.seed == 0 { 0 } else { pen.seed + 1 }
+        curve_with_offset(mut pen, points, 1.5 * (1.0 + pen.roughness * 0.22), mut knots, mut out)
+        pen.stream = stream
+    }
+    out
+}
+
+/// `_curveWithOffset`.
+priv fn curve_with_offset(mut pen: Pen, points: [geo.Point], reach: f64, mut knots: Vec<geo.Point>, mut out: Vec<geo.Seg>) {
+    knots.clear()
+    knots.push(jittered(mut pen, points[0], reach))
+    for p in points { knots.push(jittered(mut pen, p, reach)) }
+    if points.len() > 1 { knots.push(jittered(mut pen, points[points.len() - 1], reach)) }
+    spline(mut pen, knots, mut out)
+}
+
+priv fn jittered(mut pen: Pen, p: geo.Point, reach: f64) -> geo.Point {
+    let x = p.x + offset(mut pen, reach, 1.0)
+    geo.pt(x, p.y + offset(mut pen, reach, 1.0))
+}
+
+/// `_curve`: a Catmull-Rom spline through all but the first and last point.
+priv fn spline(mut pen: Pen, points: [geo.Point], mut out: Vec<geo.Seg>) {
+    let len = points.len()
+    if len == 2 {
+        let single = pen.single_stroke
+        double_line(mut pen, points[0], points[1], single, mut out)
+    }
+    if len < 3 { return }
+    out.push(.Move(points[1]))
+    if len == 3 {
+        out.push(.Cubic { c1: points[1], c2: points[2], p: points[2] })
+        return
+    }
+    let s = 1.0 - pen.curve_tightness
+    for i in 1..len - 2 {
+        let p0 = points[i - 1]
+        let p1 = points[i]
+        let p2 = points[i + 1]
+        let p3 = points[i + 2]
+        out.push(.Cubic {
+            c1: geo.pt(p1.x + (s * p2.x - s * p0.x) / 6.0, p1.y + (s * p2.y - s * p0.y) / 6.0)
+            c2: geo.pt(p2.x + (s * p1.x - s * p3.x) / 6.0, p2.y + (s * p1.y - s * p3.y) / 6.0)
+            p: p2
+        })
+    }
+}
+
+@derive(Copy)
+priv struct EllipseParams { rx: f64, ry: f64, increment: f64 }
+
+/// `generateEllipseParams`.
+priv fn ellipse_params(mut pen: Pen, width: f64, height: f64) -> EllipseParams {
+    let hw = width / 2.0
+    let hh = height / 2.0
+    let psq = (std.f64.PI * 2.0 * ((hw * hw + hh * hh) / 2.0).sqrt()).sqrt()
+    let step_count = std.f64.ceil(geo.js.max(pen.curve_step_count, pen.curve_step_count / std.f64.sqrt(200.0) * psq))
+    let rx = hw.abs()
+    let ry = hh.abs()
+    let slack = 1.0 - pen.curve_fitting
+    rx = rx + offset(mut pen, rx * slack, 1.0)
+    ry = ry + offset(mut pen, ry * slack, 1.0)
+    EllipseParams { rx, ry, increment: TAU / step_count }
+}
+
+/// `ellipseWithParams`: appends the outline and, into `core`, the points a pattern fill is clipped to.
+priv fn ellipse_with_params(mut pen: Pen, c: geo.Point, e: EllipseParams, mut core: Vec<geo.Point>, mut out: Vec<geo.Seg>) {
+    let knots: Vec<geo.Point> = Vec.with_capacity(std.f64.clamp(TAU / e.increment, 0.0, 1024.0).to_u64() + 8)
+    let low = random(mut pen)
+    let wide = pen.roughness * (low * (1.0 - 0.4) + 0.4)
+    let overlap = e.increment * (pen.roughness * (random(mut pen) * (wide - 0.1) + 0.1))
+    ellipse_points(mut pen, c, e, 1.0, overlap, mut knots)
+    let tail: u64 = if pen.roughness == 0.0 { 2 } else { 3 }
+    for i in 1..knots.len() - tail { core.push(knots[i]) }
+    spline(mut pen, knots, mut out)
+    if pen.single_stroke || pen.roughness == 0.0 { return }
+    knots.clear()
+    ellipse_points(mut pen, c, e, 1.5, 0.0, mut knots)
+    spline(mut pen, knots, mut out)
+}
+
+/// `_computeEllipsePoints`. The points between the first and the last few are upstream's `corePoints`.
+priv fn ellipse_points(mut pen: Pen, c: geo.Point, e: EllipseParams, reach: f64, overlap: f64, mut out: Vec<geo.Point>) {
+    if pen.roughness == 0.0 {
+        let step = e.increment / 4.0
+        out.push(on_ellipse(c, e, 1.0, -step))
+        let angle = 0.0
+        while angle <= TAU {
+            out.push(on_ellipse(c, e, 1.0, angle))
+            if step == 0.0 { break }
+            angle = angle + step
+        }
+        out.push(on_ellipse(c, e, 1.0, 0.0))
+        out.push(on_ellipse(c, e, 1.0, step))
+        return
+    }
+    let start = offset(mut pen, 0.5, 1.0) - std.f64.PI / 2.0
+    out.push(near_ellipse(mut pen, reach, c, e, 0.9, start - e.increment))
+    let end = TAU + start - 0.01
+    let angle = start
+    while angle < end {
+        out.push(near_ellipse(mut pen, reach, c, e, 1.0, angle))
+        if e.increment == 0.0 { break }
+        angle = angle + e.increment
+    }
+    out.push(near_ellipse(mut pen, reach, c, e, 1.0, start + TAU + overlap * 0.5))
+    out.push(near_ellipse(mut pen, reach, c, e, 0.98, start + overlap))
+    out.push(near_ellipse(mut pen, reach, c, e, 0.9, start + overlap * 0.5))
+}
+
+priv fn on_ellipse(c: geo.Point, e: EllipseParams, scale: f64, angle: f64) -> geo.Point {
+    let (sin, cos) = std.f64.sin_cos(angle)
+    geo.pt(c.x + scale * e.rx * cos, c.y + scale * e.ry * sin)
+}
+
+priv fn near_ellipse(mut pen: Pen, reach: f64, c: geo.Point, e: EllipseParams, scale: f64, angle: f64) -> geo.Point {
+    let dx = offset(mut pen, reach, 1.0)
+    let dy = offset(mut pen, reach, 1.0)
+    let (sin, cos) = std.f64.sin_cos(angle)
+    geo.pt(dx + c.x + scale * e.rx * cos, dy + c.y + scale * e.ry * sin)
+}
+
+/// `solidFillPolygon`.
+priv fn solid_fill(mut pen: Pen, rings: Rings) -> Vec<geo.Seg> {
+    let out: Vec<geo.Seg> = Vec.with_capacity(rings.points.len())
+    let reach = pen.max_offset
+    let start: u64 = 0
+    for end in rings.ends {
+        if end - start > 2 {
+            out.push(.Move(jittered(mut pen, rings.points[start], reach)))
+            for i in start + 1..end { out.push(.Line(jittered(mut pen, rings.points[i], reach))) }
+        }
+        start = end
+    }
+    out
+}
+
+/// `svgPath`: `path` holds only moves, lines, cubics and closes.
+priv fn rough_path(mut pen: Pen, path: [geo.Seg]) -> Vec<geo.Seg> {
+    let out: Vec<geo.Seg> = Vec.with_capacity(path.len() * 4)
+    let first = geo.Point.ZERO
+    let current = geo.Point.ZERO
+    let single = pen.single_stroke
+    for seg in path {
+        match seg {
+            .Move(p) => {
+                first = p
+                current = p
+            }
+            .Line(p) => {
+                double_line(mut pen, current, p, single, mut out)
+                current = p
+            }
+            .Cubic { c1, c2, p } => {
+                bezier_to(mut pen, current, c1, c2, p, mut out)
+                current = p
+            }
+            .Quad { p, .. } => current = p
+            .Close => {
+                double_line(mut pen, current, first, single, mut out)
+                current = first
+            }
+        }
+    }
+    out
+}
+
+/// `_bezierTo`.
+priv fn bezier_to(mut pen: Pen, from: geo.Point, c1: geo.Point, c2: geo.Point, p: geo.Point, mut out: Vec<geo.Seg>) {
+    let base = if pen.max_offset == 0.0 { 1.0 } else { pen.max_offset }
+    let rounds: u64 = if pen.single_stroke { 1 } else { 2 }
+    for i in 0..rounds {
+        let reach = if i == 0 { base } else { base + 0.3 }
+        let start = if i == 0 || pen.preserve_vertices { from } else { jittered(mut pen, from, base) }
+        out.push(.Move(start))
+        let end = if pen.preserve_vertices { p } else { jittered(mut pen, p, reach) }
+        let a = jittered(mut pen, c1, reach)
+        let b = jittered(mut pen, c2, reach)
+        out.push(.Cubic { c1: a, c2: b, p: end })
+    }
+}
