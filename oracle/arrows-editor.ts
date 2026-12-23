@@ -71,9 +71,17 @@ for (let n = 0; n < 250; n++) {
   const elements = [...list, line];
   let label: AnyElement = null;
   if (type === "arrow" && mode === "gesture" && r.next() < 0.3) {
-    label = make("text", { containerId: line.id, angle: 0, width: 50, height: 25, ...(r.next() < 0.5 ? { labelPosition: cut(r.next(), 3) } : {}) });
+    label = make("text", { containerId: line.id, angle: r.next() < 0.3 ? cut(r.range(0.1, 6), 3) : 0, width: 50, height: 25, ...(r.next() < 0.5 ? { labelPosition: cut(r.next(), 3) } : {}) });
     line.boundElements = [{ id: label.id, type: "text" }];
     elements.push(label);
+  }
+  // Undo can leave an arrow bound to something that is gone.
+  if (type === "arrow" && r.next() < 0.12) {
+    const gone = elements.findIndex((e) => e.id === (line.startBinding ?? line.endBinding)?.elementId);
+    if (gone >= 0) {
+      elements.splice(gone, 1);
+      count("bound to nothing");
+    }
   }
   if (r.next() < 0.5) elements.reverse();
   const { scene } = sceneOf(elements);
