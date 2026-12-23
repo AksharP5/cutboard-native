@@ -1,0 +1,87 @@
+/// Sketched shapes against `oracle/draw-shape.ts`.
+namespace shape
+
+fn stroke_of_fixture(v: std.json.Value) -> Vec<geo.Point> {
+    let numbers = nums_of(v)
+    [geo.pt(numbers[2 * j], numbers[2 * j + 1]) for j in 0..numbers.len() / 2]
+}
+
+test "strokes are recognized as the shapes upstream sees in them" {
+    provide { std.sys.SystemFs } {
+        let cases = read_fixture("draw_shape")?
+        let list = at(cases, "recognized")?
+        let r = Report {}
+        for i in 0..list.len() {
+            let c = nth(list, i)?
+            let previous: Option<model.ElementType> = if at(c, "previous")?.is_null() { .None } else { .Some(.Arrow) }
+            let got = recognize_shape(stroke_of_fixture(at(c, "points")?), previous, num_of(at(c, "zoom")?))
+            r.same("stroke $i", got.ty.name(), str_of(at(c, "type")?))
+        }
+        r.verify()
+        assert list.len() == 1000
+    }
+}
+
+test "sketches become elements with the current styles" {
+    provide { std.sys.SystemFs } {
+        let cases = read_fixture("draw_shape")?
+        let list = at(cases, "converted")?
+        let r = Report {}
+        let shapes: u64 = 0
+        for i in 0..list.len() {
+            let c = nth(list, i)?
+            let scene = model.Scene.new(elements_from(at(c, "elements")?)?)
+            let state = model.restore_app_state(at(c, "state")?)
+            let env = model.Env.for_tests(1)
+            let got = convert_to_shape(stroke_of_fixture(at(c, "points")?), state, scene, .None, mut env)
+            let want = at(c, "shape")?
+            r.same("sketch $i is a shape", got.is_some(), !want.is_null())
+            if got is .Some(e) {
+                shapes += 1
+                r.same_element("sketch $i", e, model.Element { ty: e.ty }, .Some(want), 0.0)
+            }
+        }
+        r.verify()
+        assert list.len() == 300
+        assert shapes > 100
+    }
+}
+
+test "the preview follows a growing sketch" {
+    provide { std.sys.SystemFs } {
+        let cases = read_fixture("draw_shape")?
+        let list = at(cases, "previews")?
+        let r = Report {}
+        let shown: u64 = 0
+        for i in 0..list.len() {
+            let c = nth(list, i)?
+            let scene = model.Scene.new([])
+            let state = model.restore_app_state(at(c, "state")?)
+            let env = model.Env.for_tests(1)
+            let points = stroke_of_fixture(at(c, "points")?)
+            let preview: Option<model.Element> = .None
+            let steps = at(c, "steps")?
+            for k in 0..steps.len() {
+                let step = nth(steps, k)?
+                let want = at(step, "change")?
+                let got = preview_draw_shape(points[..num_of(at(step, "count")?).to_u64()], state, scene, preview, mut env)
+                match move got {
+                    .Unchanged => r.same("sketch $i step $k", "same", if want.as_str() is .Some(s) { s } else { "a change" })
+                    .Cleared => {
+                        r.same("sketch $i step $k cleared", want.is_null(), true)
+                        preview = .None
+                    }
+                    .Shown(e) => {
+                        shown += 1
+                        r.same("sketch $i step $k shown", want.is_object(), true)
+                        r.same_element("sketch $i step $k", e, model.Element { ty: e.ty }, .Some(want), 0.0)
+                        preview = .Some(move e)
+                    }
+                }
+            }
+        }
+        r.verify()
+        assert list.len() == 60
+        assert shown > 100
+    }
+}
