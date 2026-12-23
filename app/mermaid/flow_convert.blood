@@ -1,0 +1,406 @@
+/// Flowcharts and swimlanes as element skeletons. Port of the converter's `converter/types/flowchart.ts`.
+namespace mermaid
+
+const GROUP_LABEL_PADDING: f64 = 32.0
+const LABEL_WIDTH_RATIO: f64 = 0.62
+const LANE_TITLE_ANGLE: f64 = 3.0 * std.f64.PI / 2.0
+
+priv fn longest_line(text: str) -> f64 {
+    let most: u64 = 0
+    for line in split(text, "\n") { most = std.num.max<u64>(most, units(line)) }
+    most.to_f64()
+}
+
+priv fn estimate_label_width(text: str, size: f64) -> f64 { geo.js.max(20.0, std.f64.ceil(longest_line(text) * size * LABEL_WIDTH_RATIO)) }
+
+@derive(Copy)
+struct GroupWidth { x: f64, width: f64, left: f64, right: f64 }
+
+/// Groups wide enough for their titles.
+priv fn group_widths(c: FlowChart, titles: [str]) -> Vec<GroupWidth> {
+    let out: Vec<GroupWidth> = []
+    for i in 0..c.groups.len() {
+        let a = c.groups[i].area
+        let least = if c.groups[i].header is .Some(_) { 0.0 } else { estimate_label_width(titles[i], FONT_SIZE) + GROUP_LABEL_PADDING * 2.0 }
+        let width = geo.js.max(a.width, least)
+        let x = a.x - (width - a.width) / 2.0
+        out.push(GroupWidth { x, width, left: a.x - x, right: x + width - (a.x + a.width) })
+    }
+    out
+}
+
+/// How far each node and group moves sideways to make room for groups that grew for a title of several lines.
+priv fn horizontal_offsets(c: FlowChart, titles: [str], widths: [GroupWidth]) -> Map<str, f64> {
+    let parents: Map<str, str> = Map.new()
+    let group_at: Map<str, u64> = Map.new()
+    for i in 0..c.groups.len() {
+        group_at.insert(c.groups[i].id.clone(), i)
+        for id in c.groups[i].members { parents.insert(id.clone(), c.groups[i].id.clone()) }
+    }
+    let ids: Vec<str> = []
+    for v in c.vertices { ids.push(v.id.clone()) }
+    for g in c.groups { ids.push(g.id.clone()) }
+    let roots: Vec<str> = []
+    let offsets: Map<str, f64> = Map.new()
+    for id in ids {
+        let root = id.clone()
+        let visited: Set<str> = Set.new()
+        while parents.lookup(root) is .Some(up) {
+            if visited.contains(root) { break }
+            visited.insert(root.clone())
+            root = up.clone()
+        }
+        roots.push(root)
+        offsets.insert(id.clone(), 0.0)
+    }
+    for i in 0..c.groups.len() {
+        let g = c.groups[i]
+        if parents.contains(g.id) || !titles[i].contains("\n") || widths[i].left == 0.0 && widths[i].right == 0.0 { continue }
+        let source = g.area.x + g.area.width / 2.0
+        for k in 0..ids.len() {
+            if roots[k] == g.id { continue }
+            let center = source
+            if group_at.lookup(roots[k]) is .Some(j) {
+                center = c.groups[j].area.x + c.groups[j].area.width / 2.0
+            } else if c.vertex_at.lookup(roots[k]) is .Some(j) {
+                center = c.vertices[j].area.x + c.vertices[j].area.width / 2.0
+            }
+            offsets.insert(ids[k].clone(), (offsets.lookup(ids[k]) ?? 0.0) + (if center < source { -widths[i].left } else { widths[i].right }))
+        }
+    }
+    offsets
+}
+
+/// The room a title of several lines takes; one line fits in what Pele leaves.
+priv fn header_height(title: str) -> f64 {
+    let lines = split(title, "\n").len()
+    if lines < 2 { 0.0 } else { std.f64.ceil(lines.to_f64() * FONT_SIZE * EXCALIDRAW_LINE + TEXT_PADDING) }
+}
+
+@derive(Copy)
+struct Expansion { y: f64, amount: f64 }
+
+/// Where everything below moves down to make room for titles.
+priv fn vertical_expansions(c: FlowChart, titles: [str]) -> Vec<Expansion> {
+    let out: Vec<Expansion> = []
+    for i in 0..c.groups.len() {
+        let g = c.groups[i]
+        let need = if g.header is .Some(_) { 0.0 } else { header_height(titles[i]) }
+        if need == 0.0 { continue }
+        let top = std.f64.INFINITY
+        for id in g.members {
+            if c.vertex_at.lookup(id) is .Some(k) {
+                top = geo.js.min(top, c.vertices[k].area.y)
+                continue
+            }
+            for other in c.groups {
+                if other.id == id && other.id != g.id {
+                    top = geo.js.min(top, other.area.y)
+                    break
+                }
+            }
+        }
+        if top == std.f64.INFINITY { continue }
+        let amount = std.f64.ceil(need - (top - g.area.y))
+        if amount <= 0.0 { continue }
+        let same = NONE
+        for k in 0..out.len() { if same == NONE && (out[k].y - top).abs() < 0.5 { same = k } }
+        if same == NONE { out.push(Expansion { y: top, amount }) } else { out[same] = Expansion { y: geo.js.min(out[same].y, top), amount: geo.js.max(out[same].amount, amount) } }
+    }
+    out.sort_by { a, b => compare(a.y, b.y) }
+    out
+}
+
+priv fn vertical_offset(expansions: [Expansion], y: f64) -> f64 {
+    let out = 0.0
+    for e in expansions { if e.y <= y { out += e.amount } }
+    out
+}
+
+@derive(Copy)
+struct GroupHeight { y: f64, height: f64 }
+
+/// Groups as tall as what they hold needs once it has moved.
+priv fn group_height(c: FlowChart, titles: [str], expansions: [Expansion], k: u64, mut done: Vec<Option<GroupHeight>>, depth: u64) -> GroupHeight fails { Fault } {
+    if done[k] is .Some(known) { return known }
+    if depth > c.groups.len() { fail plain_fault("Maximum call stack size exceeded") }
+    let g = c.groups[k]
+    let y = g.area.y + vertical_offset(expansions, g.area.y)
+    let bottom = y + geo.js.max(g.area.height, if g.header is .Some(_) { 0.0 } else { header_height(titles[k]) })
+    for id in g.members {
+        if c.vertex_at.lookup(id) is .Some(v) {
+            let a = c.vertices[v].area
+            let low = a.y + vertical_offset(expansions, a.y) + a.height
+            if low > bottom { bottom = low + TEXT_PADDING }
+            continue
+        }
+        if id == g.id { continue }
+        for j in 0..c.groups.len() {
+            if c.groups[j].id != id { continue }
+            let inner = group_height(c, titles, expansions, j, mut done, depth + 1)?
+            if inner.y + inner.height > bottom { bottom = inner.y + inner.height + TEXT_PADDING }
+            break
+        }
+    }
+    let out = GroupHeight { y, height: bottom - y }
+    done[k] = .Some(out)
+    out
+}
+
+/// A cylinder's label shrinks to fit.
+priv fn vertex_label_size(v: FlowVertex, text: str) -> f64 {
+    if v.shape != "cylinder" || text.is_empty() { return FONT_SIZE }
+    let room = geo.js.max(20.0, v.area.width - 12.0)
+    if estimate_label_width(text, FONT_SIZE) <= room { return FONT_SIZE }
+    geo.js.max(12.0, std.f64.floor(room / (longest_line(text) * LABEL_WIDTH_RATIO)))
+}
+
+/// `createLaneHeaderElements`: a lane's title in its header, and the line between the header and what is in the lane.
+priv fn lane_header(header: LaneHeader, id: str, lane: Area, text: str, style: BoxStyle, color: str) -> Vec<model.Skeleton> {
+    let out: Vec<model.Skeleton> = []
+    let h = if header.upright { Area { x: lane.x, y: lane.y, width: header.width, height: lane.height } } else { Area { x: lane.x, y: lane.y, width: lane.width, height: header.height } }
+    let stroke = color_or(style.stroke, TEXT_COLOR)
+    if !text.is_empty() {
+        let width = if header.upright { h.height } else { h.width }
+        let height = if header.upright { h.width } else { h.height }
+        let e = skeleton(.Rectangle, Area { x: h.x + (h.width - width) / 2.0, y: h.y + (h.height - height) / 2.0, width, height })
+        e.id = .Some(id[..].clone())
+        e.stroke_color = .Some("transparent")
+        e.background_color = .Some("transparent")
+        let label = label_skeleton(text, FONT_SIZE, color_or(color, stroke))
+        if header.upright {
+            e.angle = .Some(LANE_TITLE_ANGLE)
+            label.angle = .Some(LANE_TITLE_ANGLE)
+        }
+        e.label = .Some(Box.new(label))
+        out.push(e)
+    }
+    out.push(line_skeleton(DrawnLine {
+        start: if header.upright { geo.Point { x: h.x + h.width, y: h.y } } else { geo.Point { x: h.x, y: h.y + h.height } }, end: geo.Point { x: h.x + h.width, y: h.y + h.height }
+        color: stroke, width: .Some(stroke_pixels(style) ?? 2.0), style: if style.dash.is_empty() { .None } else { .Some(.Dashed) }
+    }))
+    out
+}
+
+priv fn vertex_skeletons(v: FlowVertex, at: geo.Point, mut out: Vec<model.Skeleton>) {
+    let text = plain_text(v.text, v.label_type)
+    let label = label_skeleton(text, vertex_label_size(v, text), v.color)
+    let e = skeleton(match v.shape {
+        "circle" | "doublecircle" => .Ellipse
+        "diamond" => .Diamond
+        _ => .Rectangle
+    }, Area { x: at.x, y: at.y, width: v.area.width, height: v.area.height })
+    let double = v.shape == "doublecircle"
+    let groups: Vec<str> = if double { ["doublecircle_${v.id}}"] } else { [] }
+    label.group_ids = .Some(groups.clone())
+    e.id = .Some(v.id.clone())
+    e.group_ids = .Some(groups.clone())
+    e.stroke_width = .Some(2.0)
+    e.link = .Some(some_text(v.link))
+    e.background_color = .Some(NODE_FILL)
+    e.fill_style = .Some(.Solid)
+    paint(mut e, v.style)
+    if v.shape is "stadium" | "round" { e.roundness = .Some(.Some(model.Roundness { ty: 3 })) }
+    if !double {
+        e.label = .Some(Box.new(label))
+        out.push(e)
+        return
+    }
+    out.push(e)
+    let inner = skeleton(.Ellipse, Area { x: at.x + 5.0, y: at.y + 5.0, width: v.area.width - 10.0, height: v.area.height - 10.0 })
+    inner.group_ids = .Some(groups)
+    inner.stroke_width = .Some(2.0)
+    inner.roundness = .Some(.Some(model.Roundness { ty: 3 }))
+    inner.label = .Some(Box.new(label))
+    out.push(inner)
+}
+
+/// `computeExcalidrawArrowType`. An arrow with a point is what Excalidraw draws anyway.
+priv fn set_arrowheads(mut e: model.Skeleton, arrow: str) {
+    match arrow {
+        "arrow_circle" => e.end_arrowhead = .Some(.Some(.Circle))
+        "arrow_cross" => e.end_arrowhead = .Some(.Some(.Bar))
+        "arrow_open" => {
+            e.end_arrowhead = .Some(.None)
+            e.start_arrowhead = .Some(.None)
+        }
+        "double_arrow_circle" => {
+            e.end_arrowhead = .Some(.Some(.Circle))
+            e.start_arrowhead = .Some(.Some(.Circle))
+        }
+        "double_arrow_cross" => {
+            e.end_arrowhead = .Some(.Some(.Bar))
+            e.start_arrowhead = .Some(.Some(.Bar))
+        }
+        "double_arrow_point" => {
+            e.end_arrowhead = .Some(.Some(.Arrow))
+            e.start_arrowhead = .Some(.Some(.Arrow))
+        }
+        _ => {}
+    }
+}
+
+priv fn convert_flowchart(c: FlowChart) -> Vec<model.Skeleton> needs { Widths } fails { Fault } {
+    let titles: Vec<str> = []
+    for g in c.groups { titles.push(plain_text(g.text, g.label_type)) }
+    let expansions = vertical_expansions(c, titles)
+    let widths = group_widths(c, titles)
+    let offsets = horizontal_offsets(c, titles, widths)
+    let heights: Vec<Option<GroupHeight>> = []
+    for _ in c.groups { heights.push(.None) }
+    for k in 0..c.groups.len() { let _ = group_height(c, titles, expansions, k, mut heights, 0)? }
+
+    let group_elements: Vec<model.Skeleton> = []
+    let title_elements: Vec<model.Skeleton> = []
+    let boxes: Map<str, Area> = Map.new()
+    let grown: Set<str> = Set.new()
+    let k = c.groups.len()
+    while k > 0 {
+        k -= 1
+        let g = c.groups[k]
+        let tall = heights[k] ?? GroupHeight { y: g.area.y, height: g.area.height }
+        if titles[k].contains("\n") && widths[k].width != g.area.width || tall.height != g.area.height { grown.insert(g.id.clone()) }
+        let area = Area { x: widths[k].x + (offsets.lookup(g.id) ?? 0.0), y: tall.y, width: widths[k].width, height: tall.height }
+        boxes.insert(g.id.clone(), area)
+        let e = skeleton(.Rectangle, area)
+        e.id = .Some(g.id.clone())
+        e.group_ids = .Some([])
+        paint(mut e, g.style)
+        group_elements.push(e)
+        if g.header is .Some(header) {
+            for part in lane_header(header, "${g.id}__title", area, titles[k], g.style, g.color) { title_elements.push(part.clone()) }
+        } else if !titles[k].is_empty() {
+            title_elements.push(title_band("${g.id}__title", area, area.x + area.width / 2.0, titles[k], FONT_SIZE, g.style, g.color))
+        }
+    }
+
+    let vertex_elements: Vec<model.Skeleton> = []
+    for v in c.vertices {
+        let at = geo.Point { x: v.area.x + (offsets.lookup(v.id) ?? 0.0), y: v.area.y + vertical_offset(expansions, v.area.y) }
+        boxes.insert(v.id.clone(), Area { x: at.x, y: at.y, width: v.area.width, height: v.area.height })
+        vertex_skeletons(v, at, mut vertex_elements)
+    }
+
+    let groups: Set<str> = Set.new()
+    for g in c.groups { groups.insert(g.id.clone()) }
+    let out = move group_elements
+    for a in c.arrows { if arrow_skeleton(a, boxes, groups, grown, offsets, expansions) is .Some(e) { out.push(e.clone()) } }
+    out.append_move(move title_elements)
+    out.append_move(move vertex_elements)
+    out
+}
+
+priv fn arrow_skeleton(a: FlowArrow, boxes: Map<str, Area>, groups: Set<str>, grown: Set<str>, offsets: Map<str, f64>, expansions: [Expansion]) -> Option<model.Skeleton> {
+    let from = offsets.lookup(a.start) ?? 0.0
+    let to = offsets.lookup(a.end) ?? 0.0
+    let orthogonal = a.orthogonal
+    let route = if orthogonal { offset_orthogonal(a.route, from, to) } else { a.route.clone() }
+    if !orthogonal {
+        for i in 0..route.len() {
+            let progress = if route.len() > 1 { i.to_f64() / (route.len() - 1).to_f64() } else { 0.0 }
+            route[i].x = route[i].x + from + (to - from) * progress
+        }
+    }
+    for i in 0..route.len() { route[i].y += vertical_offset(expansions, route[i].y) }
+    let found = (boxes.lookup(a.start), boxes.lookup(a.end))
+    let .Some(start) = found.0 else { return .None }
+    let .Some(end) = found.1 else { return .None }
+    if grown.contains(a.start) { route = attach_to_box(route, start, false, end.center(), mut orthogonal) }
+    if grown.contains(a.end) { route = attach_to_box(route, end, true, start.center(), mut orthogonal) }
+    // Excalidraw refuses elbow arrows that aren't.
+    orthogonal = orthogonal && is_orthogonal_route(route)
+
+    let points: Vec<geo.Point> = []
+    for p in route { points.push(geo.Point { x: p.x - route[0].x, y: p.y - route[0].y }) }
+    let inside = groups.contains(a.start)
+    let e = model.Skeleton {
+        ty: .Some(.Arrow), id: .Some("${a.start}_${a.end}"), group_ids: .Some([]), x: .Some(if inside { route[0].x } else { a.first.x + from })
+        y: .Some(if inside { route[0].y } else { a.first.y + vertical_offset(expansions, a.first.y) }), stroke_width: .Some(if a.stroke == "thick" { 4.0 } else { 2.0 })
+        roundness: .Some(.Some(model.Roundness { ty: 2 }))
+    }
+    if a.stroke == "dotted" { e.stroke_style = .Some(.Dashed) }
+    if !a.text.is_empty() {
+        let label = label_skeleton(plain_text(a.text, a.label_type), FONT_SIZE)
+        label.group_ids = .Some([])
+        label.label_position = a.label_position
+        e.label = .Some(Box.new(label))
+    }
+    if orthogonal { make_elbow(mut e, points) }
+    e.points = .Some(points)
+    set_arrowheads(mut e, a.arrow)
+    e.start = .Some(Box.new(model.Skeleton { id: .Some(a.start.clone()) }))
+    e.end = .Some(Box.new(model.Skeleton { id: .Some(a.end.clone()) }))
+    .Some(e)
+}
+
+priv fn boundary_point(a: Area, target: geo.Point) -> geo.Point {
+    let c = a.center()
+    let dx = target.x - c.x
+    let dy = target.y - c.y
+    let scale = geo.js.min(if dx != 0.0 { a.width / 2.0 / dx.abs() } else { std.f64.INFINITY }, if dy != 0.0 { a.height / 2.0 / dy.abs() } else { std.f64.INFINITY })
+    if !std.f64.is_finite(scale) { return c }
+    geo.Point { x: c.x + dx * scale, y: c.y + dy * scale }
+}
+
+/// The route with one end at the side of a group that grew. It stops being `orthogonal` when that end can't be reached at right angles.
+priv fn attach_to_box(route: [geo.Point], a: Area, at_end: bool, fallback: geo.Point, mut orthogonal: bool) -> Vec<geo.Point> {
+    let points = if at_end { reversed(route) } else { std.slice.to_vec(route) }
+    if orthogonal {
+        let vertical = (points[0].x - points[1].x).abs() < 0.5
+        let across = if vertical { points[0].x } else { points[0].y }
+        let next = if vertical { points[1].y } else { points[1].x }
+        let (low, high): (f64, f64) = if vertical { (a.x, a.x + a.width) } else { (a.y, a.y + a.height) }
+        let (near, far): (f64, f64) = if vertical { (a.y, a.y + a.height) } else { (a.x, a.x + a.width) }
+        if !(across < low || across > high) && (next <= near || next >= far) {
+            let along = if next <= near { near } else { far }
+            points[0] = if vertical { geo.Point { x: points[0].x, y: along } } else { geo.Point { x: along, y: points[0].y } }
+            return if at_end { reversed(points) } else { points }
+        }
+        orthogonal = false
+    }
+    let first = NONE
+    for i in 0..points.len() {
+        let p = points[i]
+        if !(p.x >= a.x && p.x <= a.x + a.width && p.y >= a.y && p.y <= a.y + a.height) {
+            first = i
+            break
+        }
+    }
+    let out: Vec<geo.Point> = []
+    if first == NONE {
+        out.push(boundary_point(a, fallback))
+        for p in points[1..] { out.push(p) }
+    } else {
+        out.push(boundary_point(a, points[first]))
+        for p in points[first..] { out.push(p) }
+    }
+    if at_end { reversed(out) } else { out }
+}
+
+priv fn longest_segment(points: [geo.Point], horizontal: bool) -> u64 {
+    let longest = NONE
+    for i in 0..points.len().saturating_sub(1) {
+        if horizontal && !((points[i].y - points[i + 1].y).abs() < 0.5) { continue }
+        if longest == NONE || gap(points[i + 1], points[i]) > gap(points[longest + 1], points[longest]) { longest = i }
+    }
+    longest
+}
+
+/// `offsetOrthogonalRoute`: the points up to the longest horizontal segment move with the start and the rest with the end; a route without
+/// one gets a jog halfway along its longest segment.
+priv fn offset_orthogonal(route: [geo.Point], from: f64, to: f64) -> Vec<geo.Point> {
+    let points = std.slice.to_vec(route)
+    let last = if from == to { points.len() } else { longest_segment(points, true) }
+    if last == NONE {
+        let k = longest_segment(points, false)
+        let middle = (points[k].y + points[k + 1].y) / 2.0
+        let jogged: Vec<geo.Point> = std.slice.to_vec(points[..k + 1])
+        jogged.push(geo.Point { x: points[k].x, y: middle })
+        jogged.push(geo.Point { x: points[k + 1].x, y: middle })
+        for p in points[k + 1..] { jogged.push(p) }
+        points = move jogged
+        last = k + 1
+    }
+    for i in 0..points.len() { points[i].x += if i <= last { from } else { to } }
+    points
+}

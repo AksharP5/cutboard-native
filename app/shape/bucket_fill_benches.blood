@@ -1,0 +1,39 @@
+/// How long a bucket fill takes in a crowded scene.
+namespace shape
+
+/// 5,000 overlapping shapes and lines, 50 to a row, with a gap somewhere around most of them.
+priv fn overlapping_scene() -> model.Scene {
+    let elements: Vec<model.Element> = []
+    for i in 0u64..5000 {
+        let x = (i % 50).to_f64() * 60.0
+        let y = (i / 50).to_f64() * 60.0
+        let e = model.Element { id: "e$i", x, y, width: 95.0, height: 80.0, roughness: 1.0, seed: i.to_u32() + 1 }
+        match i % 4 {
+            0 => { e.ty = .Rectangle }
+            1 => { e.ty = .Ellipse }
+            2 => { e.ty = .Diamond }
+            _ => {
+                e.ty = .Line
+                e.points = [geo.Point.ZERO, geo.pt(95.0, 30.0), geo.pt(20.0, 80.0)]
+            }
+        }
+        elements.push(move e)
+    }
+    model.Scene.new(move elements)
+}
+
+priv fn fill_everywhere(mut b: std.perf.Bencher, reach: f64) -> u64 {
+    let scene = overlapping_scene()
+    let count: u64 = 0
+    let turn: f64 = 0.0
+    while b.step() {
+        turn += 1.0
+        let p = geo.pt(1500.0 + turn * 37.3 % reach, 3000.0 + turn * 53.9 % reach)
+        let outcome = try compute_bucket_fill_polygon(scene, p, DEFAULT_BUCKET_FILL_OPTIONS)
+        if outcome.is_ok() { count += 1 }
+    }
+    count
+}
+
+/// Filling one small region between shapes.
+pub fn bench_shape_bucket_fill_5k(mut b: std.perf.Bencher) -> u64 { fill_everywhere(mut b, 60.0) }

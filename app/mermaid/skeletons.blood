@@ -1,0 +1,146 @@
+/// Building element skeletons. Port of the converter's `converter/helpers.ts`, `transformToExcalidrawSkeleton.ts` and `utils.ts`.
+namespace mermaid
+
+const NODE_FILL: str = "#ffffff"
+const TEXT_COLOR: str = "#1e1e1e"
+const MUTED_COLOR: str = "#495057"
+const TITLE_CLEARANCE: f64 = 4.0
+const TITLE_PADDING: f64 = 8.0
+
+priv fn skeleton(ty: model.ElementType, area: Area) -> model.Skeleton {
+    model.Skeleton { ty: .Some(ty), x: .Some(area.x), y: .Some(area.y), width: .Some(area.width), height: .Some(area.height) }
+}
+
+priv fn color_or(color: str, fallback: str) -> str { if color.is_empty() { fallback[..].clone() } else { color[..].clone() } }
+priv fn some_text(text: str) -> Option<str> { if text.is_empty() { .None } else { .Some(text[..].clone()) } }
+
+/// `computeExcalidrawVertexStyle`, over what an element has.
+priv fn paint(mut e: model.Skeleton, style: BoxStyle) {
+    if !style.fill.is_empty() {
+        e.background_color = .Some(style.fill.clone())
+        e.fill_style = .Some(.Solid)
+    }
+    if !style.stroke.is_empty() { e.stroke_color = .Some(style.stroke.clone()) }
+    if stroke_pixels(style) is .Some(w) { e.stroke_width = .Some(w) }
+    if !style.dash.is_empty() { e.stroke_style = .Some(.Dashed) }
+}
+
+/// A style's stroke width, none when it sets none; NaN when it isn't in pixels.
+priv fn stroke_pixels(style: BoxStyle) -> Option<f64> {
+    if style.stroke_width.is_empty() { .None } else { .Some(to_number(split(style.stroke_width, "px")[0])) }
+}
+
+/// The text in a shape, in its own color or in the shape's.
+priv fn label_skeleton(text: str, size: f64, color: str = "") -> model.Skeleton {
+    model.Skeleton { text: .Some(text[..].clone()), font_size: .Some(size), stroke_color: some_text(color) }
+}
+
+/// `measureLabelLineWidthAtFontSize`, of the widest line.
+priv fn widest_line(text: str, size: f64) -> f64 needs { Widths } {
+    let out = std.f64.NEG_INFINITY
+    for line in split(text, "\n") { out = geo.js.max(out, Widths.width(line, size, 0, .Excalifont)) }
+    out
+}
+
+/// `createTitleBandElement`: a box's title on its top, on an opaque band above the arrows that would otherwise cross it. `width` of
+/// `area` and `center_x` place it; the band is only as wide as the title, so that arrows entering elsewhere stay whole.
+priv fn title_band(id: str, area: Area, center_x: f64, text: str, size: f64, style: BoxStyle, color: str = "") -> model.Skeleton needs { Widths } {
+    let stroke = stroke_pixels(style) ?? 2.0
+    let width = geo.js.min(area.width - stroke * 2.0, widest_line(text, size) + (TEXT_PADDING / 2.0 + TITLE_PADDING) * 2.0 + 2.0)
+    let band = skeleton(.Rectangle, Area {
+        x: geo.js.max(area.x + stroke, geo.js.min(center_x - width / 2.0, area.x + area.width - stroke - width)), y: area.y + stroke + TITLE_CLEARANCE
+        width: geo.js.max(1.0, width), height: split(text, "\n").len().to_f64() * size * EXCALIDRAW_LINE + TEXT_PADDING
+    })
+    band.id = .Some(id[..].clone())
+    band.stroke_color = .Some("transparent")
+    band.background_color = .Some(color_or(style.fill, NODE_FILL))
+    band.fill_style = .Some(.Solid)
+    band.roughness = .Some(0.0)
+    band.label = .Some(Box.new(label_skeleton(text, size, color_or(color, color_or(style.stroke, TEXT_COLOR)))))
+    band
+}
+
+/// `getElbowArrowProps`: Excalidraw routes elbow arrows itself, so the middle segments of the route are fixed where they are.
+priv fn make_elbow(mut arrow: model.Skeleton, points: [geo.Point]) {
+    arrow.elbowed = .Some(true)
+    arrow.roundness = .Some(.None)
+    let fixed: Vec<model.FixedSegment> = []
+    for i in 2..points.len().saturating_sub(1) { fixed.push(model.FixedSegment { start: points[i - 1], end: points[i], index: i }) }
+    arrow.fixed_segments = .Some(fixed)
+}
+
+/// `transformToExcalidrawLineSkeleton`.
+priv fn line_skeleton(line: DrawnLine) -> model.Skeleton {
+    let w = line.end.x - line.start.x
+    let h = line.end.y - line.start.y
+    let e = skeleton(.Line, Area { x: line.start.x, y: line.start.y, width: w, height: h })
+    e.points = .Some([geo.Point { x: 0.0, y: 0.0 }, geo.Point { x: w, y: h }])
+    e.stroke_style = .Some(line.style ?? .Solid)
+    e.stroke_color = .Some(color_or(line.color, "#000"))
+    e.stroke_width = .Some(if line.width is .Some(x) && x != 0.0 { x } else { 1.0 })
+    if !line.group.is_empty() { e.group_ids = .Some([line.group.clone()]) }
+    e.id = some_text(line.id)
+    e
+}
+
+/// `transformToExcalidrawTextSkeleton`.
+priv fn text_skeleton(t: DrawnText) -> model.Skeleton {
+    let e = model.Skeleton {
+        ty: .Some(.Text), x: .Some(t.x), y: .Some(t.y), width: t.width, height: .Some(t.height), text: .Some(t.text.clone()), font_size: .Some(t.font_size), id: some_text(t.id)
+        vertical_align: .Some(.Top), stroke_color: some_text(t.color), text_align: .Some(t.align)
+    }
+    if !t.group.is_empty() { e.group_ids = .Some([t.group.clone()]) }
+    e
+}
+
+/// `transformToExcalidrawContainerSkeleton`: a shape with a label. `group` is the group both are in.
+priv fn container_skeleton(ty: model.ElementType, id: str, area: Area, text: str, size: Option<f64> = .None, color: str = "", group: str = "", vertical: model.VerticalAlign = .Middle, align: Option<model.TextAlign> = .None) -> model.Skeleton {
+    let label = model.Skeleton { text: .Some(text[..].clone()), font_size: size, vertical_align: .Some(vertical), text_align: align, stroke_color: .Some(color_or(color, "#000")) }
+    let e = skeleton(ty, area)
+    e.id = .Some(id[..].clone())
+    e.fill_style = .Some(.Solid)
+    if !group.is_empty() {
+        label.group_ids = .Some([group.clone()])
+        e.group_ids = .Some([group.clone()])
+    }
+    e.label = .Some(Box.new(label))
+    e
+}
+
+/// `transformToExcalidrawArrowSkeleton`, over `routeToArrow`: an arrow along a route of at least two points.
+priv fn route_arrow(route: [geo.Point], start: Option<model.Arrowhead>, end: Option<model.Arrowhead>, text: str = "", label_position: Option<f64> = .None, align: Option<model.TextAlign> = .None) -> model.Skeleton {
+    let first = route[0]
+    let last = route[route.len() - 1]
+    let points: Vec<geo.Point> = []
+    for p in route { points.push(geo.Point { x: p.x - first.x, y: p.y - first.y }) }
+    let e = skeleton(.Arrow, Area { x: first.x, y: first.y, width: last.x - first.x, height: last.y - first.y })
+    e.points = .Some(points)
+    e.stroke_style = .Some(.Solid)
+    e.start_arrowhead = .Some(start)
+    e.end_arrowhead = .Some(end)
+    e.roundness = .Some(.Some(model.Roundness { ty: 2 }))
+    e.label = .Some(Box.new(model.Skeleton { text: .Some(text[..].clone()), font_size: .Some(16.0), label_position, text_align: align }))
+    e
+}
+
+/// What an arrow's end binds to.
+priv fn bound_to(ty: model.ElementType, id: str) -> Option<Box<model.Skeleton>> { .Some(Box.new(model.Skeleton { ty: .Some(ty), id: .Some(id[..].clone()) })) }
+
+/// Stand-ins for the random ids the converter gives elements and groups; what completes the skeletons gives them ids of its own.
+struct NewIds { count: u64 = 0 }
+
+fn NewIds.next(mut ids: NewIds) -> str {
+    ids.count += 1
+    "nanoid~${ids.count}"
+}
+
+/// `normalizeLinearElementPoints`: lines and arrows without repeated points.
+priv fn dedupe_points(mut elements: Vec<model.Skeleton>) {
+    for i in 0..elements.len() {
+        let points = elements[i].points ?? []
+        if points.len() < 2 { continue }
+        let kept: Vec<geo.Point> = []
+        for p in points { if kept.is_empty() || !(gap(p, kept[kept.len() - 1]) <= 0.5) { kept.push(p) } }
+        elements[i].points = .Some(kept)
+    }
+}

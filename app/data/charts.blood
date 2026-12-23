@@ -1,0 +1,189 @@
+/// Draws tables of numbers as bar and line charts. Port of `excalidraw/charts/index.ts`, `charts.bar.ts` and
+/// `charts.line.ts`.
+namespace data
+
+@derive(Copy)
+priv struct CartesianLayout { slot_width: f64, chart_height: f64, label_max_width: f64 }
+
+/// `getCartesianChartLayout`: slots are wider the more series share them.
+priv fn cartesian_layout(slot_width: f64, chart_height: f64, series: u64) -> CartesianLayout {
+    let slot = slot_width + geo.js.min(66.0, series.to_f64() * 22.0 - 22.0)
+    CartesianLayout { slot_width: slot, chart_height, label_max_width: slot + CARTESIAN_GAP * 3.0 + 10.0 }
+}
+
+/// A bar or line chart being drawn at the bottom left of `at`.
+priv struct Canvas {
+    at: geo.Point
+    layout: CartesianLayout
+    /// What the top of the chart stands for.
+    max: f64
+    background: str
+    colors: Vec<str>
+}
+
+priv fn Canvas.width(c: Canvas, s: Spreadsheet) -> f64 {
+    (c.layout.slot_width + CARTESIAN_GAP) * s.series[0].values.len().to_f64() + CARTESIAN_GAP
+}
+
+/// `renderSpreadsheet`: the elements of a chart whose axes meet at (`x`, `y`), in new ids and with a random seed each.
+/// `color_seed` picks its colours; without one they are random. `.None` for a radar chart of less than three values.
+/// Shows numbers as in English, whatever the system's language.
+pub fn render_spreadsheet(
+    ty: ChartType, s: Spreadsheet, x: f64, y: f64, color_seed: Option<f64>, mut env: model.Env, mut fonts: typeface.Fonts
+) -> Option<Vec<model.Element>> {
+    if ty is .Radar && !is_spreadsheet_valid_for_chart_type(s, .Radar) { return .None }
+    let offset = color_offset(color_seed, mut env)
+    let pen = Pen { env: std.mem.replace(mut env, model.Env.for_tests(1)) }
+    let background = chart_colors()[offset].clone()
+    let colors = series_colors(s.series.len(), offset)
+    match ty {
+        .Bar => draw_bar_chart(mut pen, s, geo.pt(x, y), move background, move colors, mut fonts)
+        .Line => draw_line_chart(mut pen, s, geo.pt(x, y), move background, move colors, mut fonts)
+        .Radar => draw_radar_chart(mut pen, s, geo.pt(x, y), background, colors, mut fonts)
+    }
+    let Pen { env: used, elements } = move pen
+    env = move used
+    .Some(move elements)
+}
+
+priv fn draw_bar_chart(
+    mut pen: Pen, s: Spreadsheet, at: geo.Point, move background: str, move colors: Vec<str>, mut fonts: typeface.Fonts
+) {
+    let count = s.series.len()
+    let max = 1.0
+    for series in s.series { for value in series.values { max = geo.js.max(max, value) } }
+    let c = Canvas { at, layout: cartesian_layout(44.0, 304.0, count), max, background: move background, colors: move colors }
+    let slot = c.layout.slot_width
+    let is_grouped = count > 1
+    let gap = if is_grouped { geo.js.max(1.0, std.f64.floor(CARTESIAN_GAP / (count + 1).to_f64())) } else { 0.0 }
+    let gaps = gap * (count - 1).to_f64()
+    let bar = if is_grouped { geo.js.max(2.0, (slot - gaps) / count.to_f64()) } else { slot }
+    let inset = (slot - (count.to_f64() * bar + gaps)) / 2.0
+
+    let label_bottom = draw_axes(mut pen, s, c, mut fonts)
+    for i in 0..s.series[0].values.len() {
+        for k in 0..count {
+            let value = if i < s.series[k].values.len() { geo.js.max(0.0, s.series[k].values[i]) } else { 0.0 }
+            let e = common(.Rectangle, if is_grouped { c.colors[k] } else { c.background })
+            if is_grouped {
+                e.fill_style = .Solid
+                e.stroke_color = c.colors[k].clone()
+            }
+            e.height = value / max * c.layout.chart_height
+            e.width = bar
+            e.x = at.x + i.to_f64() * (slot + CARTESIAN_GAP) + CARTESIAN_GAP + inset + k.to_f64() * (bar + gap)
+            e.y = at.y - e.height - CARTESIAN_GAP
+            add_shape(mut pen, move e)
+        }
+    }
+    draw_legend(mut pen, s.series, c.colors, at.x + c.width(s) / 2.0, label_bottom, at.y + CARTESIAN_GAP * 5.0, mut fonts)
+}
+
+priv fn draw_line_chart(
+    mut pen: Pen, s: Spreadsheet, at: geo.Point, move background: str, move colors: Vec<str>, mut fonts: typeface.Fonts
+) {
+    let max = 1.0
+    for series in s.series { for value in series.values { max = geo.js.max(max, value) } }
+    let c = Canvas { at, layout: cartesian_layout(48.0, 320.0, s.series.len()), max, background: move background, colors: move colors }
+    let step = c.layout.slot_width + CARTESIAN_GAP
+    let half = c.layout.slot_width / 2.0
+
+    let label_bottom = draw_axes(mut pen, s, c, mut fonts)
+    for k in 0..s.series.len() {
+        let e = common(.Line, "transparent")
+        let values: [f64] = s.series[k].values
+        e.points = [geo.pt(i.to_f64() * step, -(values[i] / max) * c.layout.chart_height) for i in 0..values.len()]
+        let size = geo.get_size_from_points(e.points)
+        e.width = size.width
+        e.height = size.height
+        e.x = at.x + CARTESIAN_GAP + half
+        e.y = at.y - CARTESIAN_GAP
+        e.stroke_color = c.colors[k].clone()
+        e.stroke_width = 2.0
+        add_shape(mut pen, move e)
+    }
+    for i in 0..s.series[0].values.len() {
+        let value = 0.0
+        for series in s.series { if i < series.values.len() { value = geo.js.max(value, series.values[i]) } }
+        let height = value / max * c.layout.chart_height + CARTESIAN_GAP / 2.0 + CARTESIAN_GAP
+        let e = common(.Line, c.background)
+        e.x = at.x + (i.to_f64() * step + CARTESIAN_GAP / 2.0) + half + CARTESIAN_GAP / 2.0
+        e.y = at.y - height
+        e.height = height
+        e.stroke_style = .Dotted
+        e.opacity = GRID_OPACITY
+        e.points = [geo.Point.ZERO, geo.pt(0.0, height)]
+        add_shape(mut pen, move e)
+    }
+    for k in 0..s.series.len() {
+        for i in 0..s.series[k].values.len() {
+            let e = common(.Ellipse, c.colors[k])
+            e.fill_style = .Solid
+            e.stroke_color = c.colors[k].clone()
+            e.stroke_width = 2.0
+            e.x = at.x + (i.to_f64() * step + CARTESIAN_GAP / 2.0) + half
+            e.y = at.y + (-(s.series[k].values[i] / max) * c.layout.chart_height + CARTESIAN_GAP / 2.0) - CARTESIAN_GAP * 2.0
+            e.width = CARTESIAN_GAP
+            e.height = CARTESIAN_GAP
+            add_shape(mut pen, move e)
+        }
+    }
+    draw_legend(mut pen, s.series, c.colors, at.x + c.width(s) / 2.0, label_bottom, at.y + CARTESIAN_GAP * 5.0, mut fonts)
+}
+
+/// `chartBaseElements`: the title, the axes and their labels. Returns how far down these reach.
+priv fn draw_axes(mut pen: Pen, s: Spreadsheet, c: Canvas, mut fonts: typeface.Fonts) -> f64 {
+    let at = c.at
+    let width = c.width(s)
+    let top = at.y - c.layout.chart_height
+    if s.title is .Some(title) {
+        if title != "" {
+            let e = common(.Text, c.background)
+            e.text = title.clone()
+            e.x = at.x + width / 2.0
+            e.y = top - CARTESIAN_GAP * 2.0 - model.DEFAULT_FONT_SIZE
+            e.text_align = .Center
+            e.font_size = model.FONT_SIZE_XL
+            e.font_family = LILITA_ONE
+            add_text(mut pen, move e, mut fonts)
+        }
+    }
+    let bottom = at.y + CARTESIAN_GAP / 2.0
+    if s.labels is .Some(labels) { bottom = draw_x_labels(mut pen, labels, at, bottom, c.background, c.layout, mut fonts) }
+
+    let zero = common(.Text, c.background)
+    zero.x = at.x - CARTESIAN_GAP
+    zero.y = at.y - CARTESIAN_GAP
+    zero.text = "0"
+    zero.text_align = .Right
+    add_text(mut pen, move zero, mut fonts)
+    let highest = common(.Text, c.background)
+    highest.x = at.x - CARTESIAN_GAP
+    highest.y = top - pen.elements[pen.elements.len() - 1].height / 2.0
+    highest.text = locale_number(c.max)
+    highest.text_align = .Right
+    add_text(mut pen, move highest, mut fonts)
+
+    let across = common(.Line, c.background)
+    across.x = at.x
+    across.y = at.y
+    across.width = width
+    across.points = [geo.Point.ZERO, geo.pt(width, 0.0)]
+    add_shape(mut pen, move across)
+    let height = c.layout.chart_height + CARTESIAN_GAP * 2.0
+    let up = common(.Line, c.background)
+    up.x = at.x
+    up.y = at.y
+    up.height = height
+    up.points = [geo.Point.ZERO, geo.pt(0.0, -height)]
+    add_shape(mut pen, move up)
+    let limit = common(.Line, c.background)
+    limit.x = at.x
+    limit.y = top - CARTESIAN_GAP
+    limit.width = width
+    limit.stroke_style = .Dotted
+    limit.opacity = GRID_OPACITY
+    limit.points = [geo.Point.ZERO, geo.pt(width, 0.0)]
+    add_shape(mut pen, move limit)
+    bottom
+}

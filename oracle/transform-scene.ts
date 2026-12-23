@@ -1,10 +1,13 @@
-import { arrayToMap } from "@excalidraw/common";
+import { arrayToMap, reseed } from "@excalidraw/common";
+import { getElementBounds } from "@excalidraw/element/bounds";
 import { syncInvalidIndices } from "@excalidraw/element/fractionalIndex";
 import { LinearElementEditor } from "@excalidraw/element/linearElementEditor";
+import { Scene } from "@excalidraw/element/Scene";
 
 import type { rng } from "./fixture";
 import { written, bind, BINDABLES } from "./arrows-scene";
 import { cut, elementMaker, TYPES, type AnyElement, type Type } from "./shape-scene";
+import { brief, differences, FAMILIES, words } from "./text-scene";
 
 type Rng = ReturnType<typeof rng>;
 type Options = { area?: number; count?: [number, number]; frames?: [number, number]; deleted?: number; upright?: number; types?: readonly Type[]; elbows?: boolean };
@@ -75,3 +78,53 @@ export const complete = (e: AnyElement): AnyElement => {
   if (e.type === "text") Object.assign(out, { fontSize: e.fontSize, fontFamily: e.fontFamily, ...(e.autoResize ? {} : { fixedWidth: true }) });
   return JSON.parse(JSON.stringify(out));
 };
+
+/** `groupScene` with texts and labels of all kinds, none of it deleted. */
+export function textScene(r: Rng, options: Options = {}) {
+  const all = groupScene(r, { deleted: 0, ...options });
+  for (const e of all) {
+    if (e.elbowed && e.points.length > 3 && r.next() < 0.5) {
+      const index = r.int(2, e.points.length - 2);
+      e.fixedSegments = [{ index, start: e.points[index - 1], end: e.points[index] }];
+    }
+    if (e.type === "stickynote") {
+      Object.assign(e, { baseHeight: r.pick([e.height, cut(e.height * r.range(0.4, 1))]), created: 1 });
+    }
+    if (e.type !== "text") continue;
+    const fontFamily = r.pick(FAMILIES);
+    const text = words(r, r.pick([1, 1, 2, 3, 6]), fontFamily === 5);
+    Object.assign(e, {
+      text, originalText: text, fontFamily, fontSize: r.pick([16, 20, 20, 28, 13.7]), textAlign: r.pick(["left", "center", "right"]),
+      verticalAlign: r.pick(["top", "middle", "bottom"]), autoResize: r.next() < 0.6, ...(e.containerId ? {} : { width: cut(r.range(30, 200)), height: cut(r.range(20, 90)) }),
+    });
+  }
+  return all;
+}
+
+/**
+ * Runs `change` on a scene of these elements, whose bounds are cached as drawing them does, and writes down what it
+ * changed. How often an element changed is left out.
+ */
+export function transformed(elements: AnyElement[], change: (scene: Scene, byId: Map<string, AnyElement>) => readonly AnyElement[] | void) {
+  // As the test reads them.
+  elements = elements.map((e) => ({ ...structuredClone(e), ...brief(e), index: null }));
+  syncInvalidIndices(elements);
+  for (const e of elements) Object.assign(e, { version: 1, versionNonce: 0 });
+  const before = structuredClone(elements);
+  reseed(1);
+  const scene = new Scene(elements, { skipValidation: true });
+  const map = scene.getNonDeletedElementsMap();
+  for (const e of scene.getNonDeletedElements()) getElementBounds(e, map);
+  const after = change(scene, new Map(elements.map((e) => [e.id, e]))) ?? scene.getElementsIncludingDeleted();
+  return { before: before.map(brief), after: differences(before, after).map(({ version: _, ...e }) => e) };
+}
+
+/** Some of the elements, or all the elements of a group. */
+export function choose(r: Rng, all: AnyElement[], share = 0.4) {
+  const live = all.filter((e) => !e.isDeleted && !e.containerId);
+  let chosen = r.next() < 0.3 && live.length ? [r.pick(live)] : live.filter(() => r.next() < share);
+  const groups = r.next() < 0.5 ? [...new Set(chosen.flatMap((e) => e.groupIds.slice(-1)))] as string[] : [];
+  chosen = live.filter((e) => chosen.includes(e) || e.groupIds.some((g: string) => groups.includes(g)));
+  return { ids: chosen.map((e) => e.id as string), groups };
+}
+export const selecting = (ids: string[]) => Object.fromEntries(ids.map((id) => [id, true as const]));

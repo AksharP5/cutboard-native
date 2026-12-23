@@ -1,0 +1,86 @@
+/// The undo and redo stacks. Port of `history/src/history.ts`.
+namespace history
+
+/// Entries undo or redo what they name when applied, so an undone entry moves to the other stack inverted.
+pub struct History {
+    pub undo_stack: Vec<StoreDelta> = []
+    pub redo_stack: Vec<StoreDelta> = []
+}
+
+@derive(Copy, Eq) priv enum Direction { Undo, Redo }
+
+pub fn History.clear(mut h: History) {
+    h.undo_stack.clear()
+    h.redo_stack.clear()
+}
+
+/// Puts a captured change on the undo stack. Only a change of elements makes what was undone unreachable, so
+/// that a click which selects something does not.
+pub fn History.record(mut h: History, move delta: StoreDelta) {
+    if delta.is_empty() { return }
+    if !delta.elements.is_empty() { h.redo_stack.clear() }
+    h.undo_stack.push((move delta).inverse())
+}
+
+/// Undoes the last entry, and further ones until something visible changes. `layout` redraws labels and arrows, see
+/// `Redraw`. Returns whether there was an entry; the caller then commits the store as after any change.
+pub fn History.undo(
+    mut h: History,
+    mut store: Store,
+    mut scene: model.Scene,
+    mut state: model.AppState,
+    layout: (mut model.Scene, Redraw, [u64]) -> (),
+) -> bool {
+    perform(mut h, mut store, mut scene, mut state, .Undo, layout)
+}
+
+/// Redoes the last undone entry, and further ones until something visible changes.
+pub fn History.redo(
+    mut h: History,
+    mut store: Store,
+    mut scene: model.Scene,
+    mut state: model.AppState,
+    layout: (mut model.Scene, Redraw, [u64]) -> (),
+) -> bool {
+    perform(mut h, mut store, mut scene, mut state, .Redo, layout)
+}
+
+priv fn perform(
+    mut h: History,
+    mut store: Store,
+    mut scene: model.Scene,
+    mut state: model.AppState,
+    direction: Direction,
+    layout: (mut model.Scene, Redraw, [u64]) -> (),
+) -> bool {
+    flush(mut store, mut h)
+    let performed = false
+    while true {
+        let .Some(entry) = (if direction is .Undo { last_of(mut h.undo_stack) } else { last_of(mut h.redo_stack) }) else { break }
+        performed = true
+        let StoreDelta { elements, app_state } = move entry
+        let seen = elements.apply(mut scene, store.snapshot, .Continue, layout)
+        let seen_state = app_state.apply(mut state, mut scene)
+        // The scene may have changed since the entry was made: the other direction has to bring back what is there now.
+        let latest = elements.apply_latest_changes(store.snapshot, scene)
+        if !latest.is_empty() || !app_state.is_empty() { elements = move latest }
+        follow(mut store, scene, state)
+        let inverse = StoreDelta { elements: move elements, app_state: move app_state }.inverse()
+        if direction is .Undo { h.redo_stack.push(move inverse) } else { h.undo_stack.push(move inverse) }
+        if seen || seen_state { break }
+    }
+    if performed { store.schedule(.Never) }
+    performed
+}
+
+priv fn last_of(mut stack: Vec<StoreDelta>) -> Option<StoreDelta> { .Some(stack.pop() ?? { return .None }) }
+
+/// Takes over what an entry changed, together with changes that were not captured yet.
+priv fn follow(mut store: Store, scene: model.Scene, state: model.AppState) {
+    let changes = store.snapshot.find_changes(scene)
+    let next = observe(state)
+    let fields = differing_fields(store.snapshot.app_state, next)
+    if changes.is_empty() && fields == 0 { return }
+    report(mut store, true, ids_of(changes, store.snapshot, scene), fields)
+    advance(mut store, changes, scene, move next)
+}

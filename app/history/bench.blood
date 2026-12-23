@@ -1,0 +1,116 @@
+/// `blood bench -k history` on a drawing of 10,000 elements.
+namespace history
+
+priv struct Editor {
+    scene: model.Scene
+    state: model.AppState = model.AppState {}
+    store: Store = Store {}
+    history: History = History {}
+}
+
+priv const SIZE: u64 = 10000
+
+/// Rectangles, each with a label, and arrows between them, all captured.
+priv fn drawing() -> Editor {
+    let elements: Vec<model.Element> = []
+    for i in 0..SIZE {
+        let (x, y) = ((i % 100).to_f64() * 120.0, (i / 100).to_f64() * 90.0)
+        let e = model.Element { id: "element-id-number-$i", x, y, width: 100.0, height: 60.0, version: 1, version_nonce: (i + 1).to_u32() }
+        match i % 3 {
+            0 => { e.bound_elements = .Some([model.BoundElement { id: "element-id-number-${i + 1}", ty: .Text }]) }
+            1 => {
+                e.ty = .Text
+                e.container_id = .Some("element-id-number-${i - 1}")
+                e.text = "a label"
+                e.original_text = "a label"
+            }
+            _ => {
+                e.ty = .Arrow
+                e.points = [geo.pt(0.0, 0.0), geo.pt(50.0, 20.0), geo.pt(100.0, 60.0)]
+            }
+        }
+        elements.push(move e)
+    }
+    let scene = model.Scene.new([])
+    scene.replace_all_elements(move elements)
+    let ed = Editor { scene: move scene }
+    ed.commit(.Never)
+    ed
+}
+
+priv fn Editor.commit(mut ed: Editor, action: CaptureUpdateAction) {
+    ed.store.schedule(action)
+    ed.store.commit(mut ed.history, ed.scene, ed.state)
+}
+
+priv fn Editor.shift(mut ed: Editor, i: u64) {
+    ed.scene.elements[i].x += 1.0
+    ed.scene.touch(i)
+}
+
+priv fn Editor.shift_all(mut ed: Editor) {
+    for i in 0..ed.scene.elements.len() { ed.shift(i) }
+}
+
+/// Undoes and redoes in turns; both cost the same.
+priv fn Editor.toggle(mut ed: Editor) -> u64 {
+    let seen = if ed.history.undo_stack.is_empty() {
+        ed.history.redo(mut ed.store, mut ed.scene, mut ed.state, { mut _s, _, _ => {} })
+    } else {
+        ed.history.undo(mut ed.store, mut ed.scene, mut ed.state, { mut _s, _, _ => {} })
+    }
+    ed.commit(.Eventually)
+    if seen { 1 } else { 0 }
+}
+
+pub fn bench_history_commit_unchanged(mut b: std.perf.Bencher) -> u64 {
+    let ed = drawing()
+    while b.step() { ed.commit(.Immediately) }
+    ed.history.undo_stack.len()
+}
+
+pub fn bench_history_commit_one(mut b: std.perf.Bencher) -> u64 {
+    let ed = drawing()
+    while b.step() {
+        ed.shift(5000)
+        ed.commit(.Immediately)
+    }
+    ed.history.undo_stack.len()
+}
+
+pub fn bench_history_toggle_one(mut b: std.perf.Bencher) -> u64 {
+    let ed = drawing()
+    ed.shift(5000)
+    ed.commit(.Immediately)
+    let n: u64 = 0
+    while b.step() { n += ed.toggle() }
+    n
+}
+
+pub fn bench_history_toggle_created(mut b: std.perf.Bencher) -> u64 {
+    let ed = drawing()
+    ed.scene.insert_element(model.Element { id: "new", version: 1, version_nonce: 7 })
+    ed.commit(.Immediately)
+    let n: u64 = 0
+    while b.step() { n += ed.toggle() }
+    n
+}
+
+pub fn bench_history_commit_all(mut b: std.perf.Bencher) -> u64 {
+    let ed = drawing()
+    while b.step() {
+        ed.shift_all()
+        ed.commit(.Immediately)
+        ed.history.clear()
+    }
+    ed.store.snapshot.len()
+}
+
+pub fn bench_history_toggle_all(mut b: std.perf.Bencher) -> u64 {
+    let ed = drawing()
+    ed.shift_all()
+    ed.commit(.Immediately)
+    let n: u64 = 0
+    while b.step() { n += ed.toggle() }
+    n
+}

@@ -6,10 +6,12 @@ const OUTPUT_LIMIT: u64 = 4_000_000
 const FONT_SIZE: f64 = 20.0
 
 /// What a definition says, by diagram type.
-enum Model { Flowchart(FlowDb) }
+enum Model { Flowchart(FlowDb), Class(ClassDb), Er(ErDb) }
 
 /// A definition that has been read, and what it said.
 struct Parsed {
+    /// The definition as it was read.
+    text: str
     source: Source
     model: Model
 }
@@ -21,6 +23,8 @@ priv fn read_model(s: Source, max_edges: u64) -> Model fails { Fault } {
     let title = s.title.clone() ?? ""
     match s.kind {
         .Flowchart | .Swimlane => .Flowchart(parse_flowchart(s.text, s.config, title, max_edges)?)
+        .Class => .Class(parse_class(s.text, title)?)
+        .Er => .Er(parse_er(s.text, title)?)
         _ => fail plain_fault("not yet")
     }
 }
@@ -29,7 +33,7 @@ fn parse_diagram(text: str, limit: u64, max_edges: u64, extra: Conf) -> Parsed f
     let source = read_source(text, limit, extra)?
     let model = try read_model(source, max_edges)
     match move model {
-        .Ok(m) => Parsed { source, model: m }
+        .Ok(m) => Parsed { text: text[..].clone(), source, model: m }
         .Err(e) => fail source.placed(e)
     }
 }
@@ -53,11 +57,13 @@ fn parse_with_fallback(text: str, extra: Conf) -> Parsed fails { Fault } {
 }
 
 /// Draws a definition that has been read. Text is measured with `face`, the font it will be shown in.
-fn render_diagram(p: Parsed, face: Face, now: f64) -> Drawing needs { Widths } fails { Fault } {
+fn render_diagram(p: Parsed, face: Face, now: f64, size: f64 = FONT_SIZE) -> Drawing needs { Widths } fails { Fault } {
     let s = p.source
-    let look = Look { kind: s.kind, face, size: FONT_SIZE, palette: read_palette(s.kind, s.config), now }
+    let look = Look { kind: s.kind, face, size, palette: read_palette(s.kind, s.config), now }
     let out = match p.model {
         .Flowchart(db) => render_flowchart(db, s.config, look, s.kind is .Swimlane)
+        .Class(db) => render_class(db, s.config, look)
+        .Er(db) => render_er(db, s.config, look)
     }
     if units(out.svg) > OUTPUT_LIMIT { fail plain_fault("Diagram output is longer than the limit of $OUTPUT_LIMIT characters.", .Limit) }
     out
@@ -66,9 +72,60 @@ fn render_diagram(p: Parsed, face: Face, now: f64) -> Drawing needs { Widths } f
 /// Whether diagrams of a type become shapes and arrows, and not an image.
 fn is_converted(kind: DiagramType) -> bool { kind is .Flowchart | .Swimlane | .Sequence | .Class | .Er | .State | .Gantt | .QuadrantChart | .Timeline }
 
+/// Edges that Pele draws with a bend, between nodes whose ids nothing else is likely to have.
+const STEP_PROBE: str = "peleStepProbeA --> peleStepProbeB\npeleStepProbeA --> peleStepProbeC"
+const NO_LIMIT: u64 = 0xffff_ffff_ffff_ffff
+
+/// `isSteppedDefinition`: whether a definition's configuration steps its edges, asked by drawing it with more edges, as straight ones look the
+/// same with any curve.
+priv fn is_stepped_definition(text: str, extra: Conf) -> bool needs { Widths } {
+    let read = try parse_diagram("$text\n$STEP_PROBE\n", NO_LIMIT, NO_LIMIT, extra)
+    let .Ok(p) = read else { return false }
+    let drawn = try render_diagram(p, .Sans, 0.0, 16.0)
+    let .Ok(d) = drawn else { return false }
+    for m in rx("class=\"pele-edge[^\"]*\"[^>]*data-id=\"([^\"]*)\"[^>]*><path d=\"([^\"]*)\"").find_all(d.svg) {
+        if p.model is .Flowchart(_) && !m.text(d.svg, 1).contains("peleStepProbe") { continue }
+        if std.text.lower(m.text(d.svg, 2)).contains("q") { return true }
+    }
+    false
+}
+
+/// What a definition becomes: elements, and for the types that aren't converted, the SVG and the size of the image they are of.
+pub struct Converted { pub elements: Vec<model.Skeleton>, pub image: Option<Drawing> = .None }
+
 /// The SVG that a definition is converted from, or shown as.
 pub fn render_svg(definition: str, now: f64 = 0.0) -> Drawing needs { Widths } fails { Fault } {
-    let stepped = detect_type(definition) == .Some(.Flowchart)
-    let p = parse_with_fallback(definition, converter_config(stepped))?
+    let p = parse_with_fallback(definition, definition_config(definition))?
     render_diagram(p, if is_converted(p.source.kind) { Face.Excalifont } else { Face.Sans }, now)?
+}
+
+/// The converter's configuration, with elbow arrows for flowcharts.
+priv fn definition_config(definition: str) -> Conf { converter_config(detect_type(definition) == .Some(.Flowchart)) }
+
+priv fn convert_diagram(p: Parsed, svg: Svg, extra: Conf) -> Vec<model.Skeleton> needs { Widths } fails { Fault } {
+    match p.model {
+        .Flowchart(db) => convert_flowchart(read_flowchart(db, svg, p.source.kind is .Swimlane, p, extra))?
+        .Class(db) => convert_class(db, svg)
+        .Er(db) => convert_er(db, svg)
+    }
+}
+
+/// `parseMermaidToExcalidraw` with Excalidraw's configuration. `file_id` names the image that a type that isn't converted becomes; `now` is
+/// the time in milliseconds that a Gantt chart marks as today.
+pub fn mermaid_to_excalidraw(definition: str, file_id: str, now: f64) -> Converted needs { Widths } fails { Fault } {
+    let extra = definition_config(definition)
+    let p = parse_with_fallback(definition, extra)?
+    if is_converted(p.source.kind) {
+        let drawn = try render_diagram(p, .Excalifont, now)
+        if drawn is .Ok(d) {
+            let elements = convert_diagram(p, parse_svg(d.svg), extra)?
+            dedupe_points(mut elements)
+            return Converted { elements }
+        }
+    }
+    let d = render_diagram(p, .Sans, now)?
+    let image = skeleton(.Image, Area { x: 0.0, y: 0.0, width: d.width, height: d.height })
+    image.status = .Some(.Saved)
+    image.file_id = .Some(file_id[..].clone())
+    Converted { elements: [image], image: .Some(d) }
 }
