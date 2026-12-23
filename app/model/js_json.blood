@@ -1,0 +1,188 @@
+/// JSON as `JSON.stringify(value, null, 2)` prints it: numbers, strings, key order of integer-like keys and
+/// indentation all match JavaScript byte for byte.
+namespace model
+
+/// Appends `x` as JavaScript's `String(x)` prints a finite number; NaN and the infinities print `null`, as
+/// `JSON.stringify` does.
+pub fn push_js_number(mut out: std.bytes.Bytes, x: f64) {
+    if !std.f64.is_finite(x) {
+        out.push_str("null")
+        return
+    }
+    if std.f64.abs(x) < 9007199254740992.0 {
+        let whole = x.to_i64()
+        if whole.to_f64() == x {
+            out.push_i64(whole)
+            return
+        }
+    }
+    let text: [u8; 40] = [0u8; 40]
+    let len: u64 = 0
+    std.json.put_f64(mut text, mut len, x)
+    let e = std.bytes.find_byte(text, 0, len, 'e')
+    if e == len {
+        let end = if len > 2 && text[len - 1] == '0' && text[len - 2] == '.' { len - 2 } else { len }
+        out.push_bytes(text[0..end])
+        return
+    }
+    push_js_exponent(mut out, text[0..e], text[e + 1..len])
+}
+
+/// Re-lays `d.ddde±N` out the way JavaScript does: plain digits while the exponent is in `-7..21`.
+@cold
+priv fn push_js_exponent(mut out: std.bytes.Bytes, mantissa: [u8], exponent: [u8]) {
+    let power: u64 = 0
+    for c in exponent {
+        if c >= '0' && c <= '9' { power = power * 10 + (c - '0').to_u64() }
+    }
+    let negative = exponent[0] == '-'
+    let digits = std.bytes.Bytes.new()
+    for c in mantissa {
+        if c == '-' { out.push_byte(c) } else if c != '.' { digits.push_byte(c) }
+    }
+    let n = digits.len()
+    if n == 2 && digits.view_of()[1] == '0' { n = 1 }
+    let ds = digits.view_of()[0..n]
+    if !negative && power < 21 {
+        out.push_bytes(ds[0..std.num.min<u64>(n, power + 1)])
+        if n > power + 1 {
+            out.push_byte('.')
+            out.push_bytes(ds[power + 1..n])
+        } else {
+            for _ in n..power + 1 { out.push_byte('0') }
+        }
+        return
+    }
+    if negative && power < 7 {
+        out.push_str("0.")
+        for _ in 1..power { out.push_byte('0') }
+        out.push_bytes(ds)
+        return
+    }
+    out.push_byte(ds[0])
+    if n > 1 {
+        out.push_byte('.')
+        out.push_bytes(ds[1..n])
+    }
+    out.push_byte('e')
+    out.push_byte(if negative { '-' } else { '+' })
+    out.push_u64(power)
+}
+
+/// `String(x)` for finite numbers.
+pub fn js_number_str(x: f64) -> str {
+    if std.f64.is_nan(x) { return "NaN" }
+    if !std.f64.is_finite(x) { return if x > 0.0 { "Infinity" } else { "-Infinity" } }
+    let out = std.bytes.Bytes.new()
+    push_js_number(mut out, x)
+    out.to_str() ?? ""
+}
+
+priv const SPACES: str = "                                                                "
+
+/// Newline plus two spaces per level.
+@inline
+pub fn push_newline(mut out: std.bytes.Bytes, level: u64) {
+    out.push_byte('\n')
+    let left = level * 2
+    while left > SPACES.len() {
+        out.push_str(SPACES)
+        left -= SPACES.len()
+    }
+    let spaces: [u8] = SPACES
+    out.push_bytes(spaces[0..left])
+}
+
+/// The numeric value of a key JavaScript treats as an array index (`"0"`, `"17"`), which sorts before the rest.
+priv fn array_index(key: str) -> Option<u64> {
+    let bytes: [u8] = key
+    if bytes.len() == 0 || bytes.len() > 10 || (bytes.len() > 1 && bytes[0] == '0') { return .None }
+    let value: u64 = 0
+    for c in bytes {
+        if c < '0' || c > '9' { return .None }
+        value = value * 10 + (c - '0').to_u64()
+    }
+    if value < 4294967295 { .Some(value) } else { .None }
+}
+
+/// Positions of `keys` in the order `Object.keys` gives after `JSON.parse`: array indices ascending, then
+/// first appearance; a repeated key keeps its first place and its last value.
+pub fn js_key_positions(keys: [str]) -> Vec<u64> {
+    let indexed: Vec<(u64, u64)> = []
+    let rest: Vec<u64> = []
+    let first: Map<str, (bool, u64)> = Map.new()
+    for i in 0..keys.len() {
+        if first.lookup(keys[i]) is .Some(at) {
+            if at.0 { indexed[at.1] = (indexed[at.1].0, i) } else { rest[at.1] = i }
+            continue
+        }
+        if array_index(keys[i]) is .Some(value) {
+            first.insert(keys[i].clone(), (true, indexed.len()))
+            indexed.push((value, i))
+        } else {
+            first.insert(keys[i].clone(), (false, rest.len()))
+            rest.push(i)
+        }
+    }
+    if indexed.is_empty() { return rest }
+    indexed.sort_by { a, b => a.0.cmp(b.0) }
+    let out: Vec<u64> = [at.1 for at in indexed]
+    out.append_move(move rest)
+    out
+}
+
+/// Appends any JSON value as `JSON.stringify(JSON.parse(text), null, 2)` would print it at `level`.
+pub fn push_js_value(mut out: std.bytes.Bytes, v: std.json.Value, level: u64) {
+    match v {
+        .Null => out.push_str("null")
+        .Bool { value } => out.push_str(if value { "true" } else { "false" })
+        .Number { value } => push_js_number(mut out, js_parse_number(value.text))
+        .Str { value } => std.json.push_str(mut out, value)
+        .List { items } => {
+            if items.len() == 0 {
+                out.push_str("[]")
+                return
+            }
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(',') }
+                push_newline(mut out, level + 1)
+                push_js_value(mut out, items.get(i), level + 1)
+            }
+            push_newline(mut out, level)
+            out.push_byte(']')
+        }
+        .Object { keys, values } => {
+            if keys.len() == 0 {
+                out.push_str("{}")
+                return
+            }
+            out.push_byte('{')
+            let first = true
+            for i in js_key_positions(keys.view_of()) {
+                if !first { out.push_byte(',') }
+                first = false
+                push_newline(mut out, level + 1)
+                std.json.push_str(mut out, keys.get(i))
+                out.push_str(": ")
+                push_js_value(mut out, values.get(i), level + 1)
+            }
+            push_newline(mut out, level)
+            out.push_byte('}')
+        }
+    }
+}
+
+/// `JSON.parse` of a number token: overflow gives an infinity instead of failing.
+pub fn js_parse_number(text: str) -> f64 {
+    std.num.parse_f64(text) ?? (if text.starts_with("-") { std.f64.NEG_INFINITY } else { std.f64.INFINITY })
+}
+
+test "numbers print as JavaScript prints them" {
+    assert js_number_str(1e20) == "100000000000000000000" && js_number_str(1e21) == "1e+21"
+    assert js_number_str(0.000001) == "0.000001" && js_number_str(1e-7) == "1e-7"
+    assert js_number_str(1.234e-7) == "1.234e-7" && js_number_str(-1.5e-6) == "-0.0000015"
+    assert js_number_str(-0.0) == "0" && js_number_str(5e-324) == "5e-324"
+    assert js_number_str(1.2345678901234568e20) == "123456789012345680000"
+    assert js_number_str(100.5) == "100.5" && js_number_str(-1e300) == "-1e+300"
+}

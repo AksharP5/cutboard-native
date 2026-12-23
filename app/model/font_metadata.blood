@@ -1,0 +1,223 @@
+/// Font families and their metrics. Port of `common/src/font-metadata.ts` and the font family parts of
+/// `constants.ts` and `utils.ts`.
+namespace model
+
+pub const FONT_VIRGIL: u32 = 1
+pub const FONT_HELVETICA: u32 = 2
+pub const FONT_CASCADIA: u32 = 3
+pub const FONT_EXCALIFONT: u32 = 5
+pub const FONT_NUNITO: u32 = 6
+pub const FONT_LILITA_ONE: u32 = 7
+pub const FONT_COMIC_SHANNS: u32 = 8
+pub const FONT_LIBERATION_SANS: u32 = 9
+pub const FONT_ASSISTANT: u32 = 10
+pub const FONT_FALLBACK_XIAOLAI: u32 = 100
+pub const FONT_FALLBACK_SANS_SERIF: u32 = 998
+pub const FONT_FALLBACK_MONOSPACE: u32 = 999
+pub const FONT_FALLBACK_SEGOE_UI_EMOJI: u32 = 1000
+pub const DEFAULT_FONT_FAMILY: u32 = 5
+
+pub const CJK_HAND_DRAWN_FALLBACK_FONT: str = "Xiaolai"
+pub const WINDOWS_EMOJI_FALLBACK_FONT: str = "Segoe UI Emoji"
+
+@derive(Copy, Eq, Show)
+pub struct FontMetadata {
+    pub units_per_em: f64
+    pub ascender: f64
+    pub descender: f64
+    pub line_height: f64
+    /// Still drawn, no longer offered by default.
+    pub deprecated: bool = false
+    /// Never shown in the font picker.
+    pub private: bool = false
+    /// Only drawn when installed on the machine.
+    pub local: bool = false
+    pub fallback: bool = false
+}
+
+/// `FONT_FAMILY` by name, as the legacy `font` property used it.
+pub fn font_family_by_name(name: str) -> Option<u32> {
+    match name {
+        "Virgil" => .Some(FONT_VIRGIL)
+        "Helvetica" => .Some(FONT_HELVETICA)
+        "Cascadia" => .Some(FONT_CASCADIA)
+        "Excalifont" => .Some(FONT_EXCALIFONT)
+        "Nunito" => .Some(FONT_NUNITO)
+        "Lilita One" => .Some(FONT_LILITA_ONE)
+        "Comic Shanns" => .Some(FONT_COMIC_SHANNS)
+        "Liberation Sans" => .Some(FONT_LIBERATION_SANS)
+        "Assistant" => .Some(FONT_ASSISTANT)
+        _ => .None
+    }
+}
+
+/// The name of a built-in or fallback family, `.None` for an id this version does not know.
+pub fn builtin_font_name(id: u32) -> Option<str> {
+    match id {
+        FONT_VIRGIL => .Some("Virgil")
+        FONT_HELVETICA => .Some("Helvetica")
+        FONT_CASCADIA => .Some("Cascadia")
+        FONT_EXCALIFONT => .Some("Excalifont")
+        FONT_NUNITO => .Some("Nunito")
+        FONT_LILITA_ONE => .Some("Lilita One")
+        FONT_COMIC_SHANNS => .Some("Comic Shanns")
+        FONT_LIBERATION_SANS => .Some("Liberation Sans")
+        FONT_ASSISTANT => .Some("Assistant")
+        FONT_FALLBACK_XIAOLAI => .Some(CJK_HAND_DRAWN_FALLBACK_FONT)
+        FONT_FALLBACK_SEGOE_UI_EMOJI => .Some(WINDOWS_EMOJI_FALLBACK_FONT)
+        _ => .None
+    }
+}
+
+/// `FONT_METADATA[id]`.
+pub fn builtin_font_metadata(id: u32) -> Option<FontMetadata> {
+    match id {
+        FONT_EXCALIFONT => .Some(FontMetadata { units_per_em: 1000.0, ascender: 886.0, descender: -374.0, line_height: 1.25 })
+        FONT_NUNITO => .Some(FontMetadata { units_per_em: 1000.0, ascender: 1011.0, descender: -353.0, line_height: 1.25 })
+        FONT_LILITA_ONE => .Some(FontMetadata { units_per_em: 1000.0, ascender: 923.0, descender: -220.0, line_height: 1.15 })
+        FONT_COMIC_SHANNS => .Some(FontMetadata { units_per_em: 1000.0, ascender: 750.0, descender: -250.0, line_height: 1.25 })
+        FONT_VIRGIL => .Some(FontMetadata {
+            units_per_em: 1000.0, ascender: 886.0, descender: -374.0, line_height: 1.25, deprecated: true,
+        })
+        FONT_HELVETICA => .Some(FontMetadata {
+            units_per_em: 2048.0, ascender: 1577.0, descender: -471.0, line_height: 1.15, deprecated: true, local: true,
+        })
+        FONT_CASCADIA => .Some(FontMetadata {
+            units_per_em: 2048.0, ascender: 1900.0, descender: -480.0, line_height: 1.2, deprecated: true,
+        })
+        FONT_LIBERATION_SANS => .Some(FontMetadata {
+            units_per_em: 2048.0, ascender: 1854.0, descender: -434.0, line_height: 1.15, private: true,
+        })
+        FONT_ASSISTANT => .Some(FontMetadata {
+            units_per_em: 2048.0, ascender: 1021.0, descender: -287.0, line_height: 1.25, private: true,
+        })
+        FONT_FALLBACK_XIAOLAI => .Some(FontMetadata {
+            units_per_em: 1000.0, ascender: 880.0, descender: -144.0, line_height: 1.25, fallback: true,
+        })
+        FONT_FALLBACK_SEGOE_UI_EMOJI => .Some(FontMetadata {
+            units_per_em: 1000.0, ascender: 886.0, descender: -374.0, line_height: 1.25, local: true, fallback: true,
+        })
+        _ => .None
+    }
+}
+
+/// `getFontMetadata` for a family whose own metrics are not loaded: unknown and custom families use Excalifont's.
+pub fn get_font_metadata(family: FontFamily) -> FontMetadata {
+    let id = match family {
+        .BuiltIn(id) => id
+        .Custom(_) => DEFAULT_FONT_FAMILY
+    }
+    builtin_font_metadata(id) ?? FontMetadata { units_per_em: 1000.0, ascender: 886.0, descender: -374.0, line_height: 1.25 }
+}
+
+/// `customFontMetadata`: metrics of provider fonts, filled in as they load. The app owns one.
+pub struct FontRegistry { priv custom: Map<str, FontMetadata> = Map.new() }
+
+pub fn FontRegistry.new() -> FontRegistry { FontRegistry {} }
+
+pub fn FontRegistry.set(mut r: FontRegistry, move family: str, metadata: FontMetadata) {
+    r.custom.insert(move family, metadata)
+}
+
+pub fn FontRegistry.get(r: FontRegistry, family: FontFamily) -> FontMetadata {
+    if family is .Custom(name) {
+        if r.custom.lookup(name) is .Some(metadata) { return metadata }
+    }
+    get_font_metadata(family)
+}
+
+/// `isFontMetadataAvailable`: built-ins always count, even unknown ids.
+pub fn FontRegistry.is_available(r: FontRegistry, family: FontFamily) -> bool {
+    match family {
+        .BuiltIn(_) => true
+        .Custom(name) => r.custom.contains(name)
+    }
+}
+
+/// `reconcileLineHeight`: the corrected line height for a custom family whose metrics have arrived, if it differs.
+pub fn FontRegistry.reconcile_line_height(r: FontRegistry, family: FontFamily, line_height: f64) -> Option<f64> {
+    if family is .BuiltIn(_) { return .None }
+    if !r.is_available(family) { return .None }
+    let current = r.get(family).line_height
+    if current == line_height { .None } else { .Some(current) }
+}
+
+pub fn get_line_height(family: FontFamily) -> f64 { get_font_metadata(family).line_height }
+
+/// `getVerticalOffset`: from the top of a line to its alphabetic baseline.
+pub fn FontMetadata.vertical_offset(m: FontMetadata, font_size: f64, line_height_px: f64) -> f64 {
+    let em = font_size / m.units_per_em
+    let gap = (line_height_px - em * m.ascender + em * m.descender) / 2.0
+    em * m.ascender + gap
+}
+
+/// The two parts of `"provider:Family"`.
+pub struct ProviderFont { pub provider_id: str, pub family_name: str }
+
+/// `parseProviderFontFamily`: splits at the first colon; both parts must be present.
+pub fn parse_provider_font_family(family: str) -> Option<ProviderFont> {
+    let at = family.find(":") ?? { return .None }
+    if at == 0 || at + 1 == family.len() { return .None }
+    .Some(ProviderFont { provider_id: family[0..at].clone(), family_name: family[at + 1..family.len()].clone() })
+}
+
+pub fn is_provider_qualified_font_family(family: str) -> bool { parse_provider_font_family(family).is_some() }
+
+/// `getCustomFontCSSFamily`: the name a custom family goes by in CSS, SVG and font tables, such as
+/// `xf-press-start-2p-b5b3c1d0`.
+pub fn get_custom_font_css_family(family: str) -> str {
+    let name = if parse_provider_font_family(family) is .Some(font) { font.family_name.clone() } else { family.clone() }
+    let slug = ""
+    let lower = name.lower()
+    let bytes: [u8] = lower
+    let dash = false
+    for c in bytes {
+        if c >= 'a' && c <= 'z' || c >= '0' && c <= '9' {
+            if slug.len() < 40 { slug.push_byte(c) }
+            dash = false
+        } else if !dash {
+            if slug.len() < 40 { slug.push("-") }
+            dash = true
+        }
+    }
+    let trimmed = slug.trim_matches("-")
+    let hash: u32 = 0x811c9dc5
+    for unit in utf16_units(family) { hash = (hash ^ unit.to_u32()).wrapping_mul(0x01000193) }
+    let out = if trimmed == "" { "xf-" } else { "xf-$trimmed-" }
+    out.push_hex_u64(hash.to_u64(), 8)
+    out
+}
+
+/// `getGenericFontFamilyFallback`: whether the family falls back to a monospace font.
+pub fn is_monospace_family(family: FontFamily) -> bool {
+    match family {
+        .BuiltIn(id) => id == FONT_CASCADIA || id == FONT_COMIC_SHANNS
+        .Custom(_) => false
+    }
+}
+
+/// `getFontFamilyFallbacks`: the names tried after the family itself.
+pub fn get_font_family_fallbacks(family: FontFamily) -> Vec<str> {
+    let generic = if is_monospace_family(family) { "monospace" } else { "sans-serif" }
+    if family is .BuiltIn(id) {
+        if id == FONT_EXCALIFONT { return [CJK_HAND_DRAWN_FALLBACK_FONT, move generic, WINDOWS_EMOJI_FALLBACK_FONT] }
+    }
+    [move generic, WINDOWS_EMOJI_FALLBACK_FONT]
+}
+
+/// `getFontFamilyString`: a CSS font-family list, as SVG export writes it.
+pub fn get_font_family_string(family: FontFamily) -> str {
+    let first = match family {
+        .Custom(name) => get_custom_font_css_family(name)
+        .BuiltIn(id) => if id < FONT_FALLBACK_XIAOLAI { builtin_font_name(id) ?? "" } else { "" }
+    }
+    if first == "" { return WINDOWS_EMOJI_FALLBACK_FONT }
+    let names: Vec<str> = [move first]
+    names.append_move(get_font_family_fallbacks(family))
+    std.text.join(names, ", ")
+}
+
+/// `getFontString`: `"20px Excalifont, Xiaolai, sans-serif, Segoe UI Emoji"`.
+pub fn get_font_string(font_size: f64, family: FontFamily) -> str {
+    "${js_number_str(font_size)}px ${get_font_family_string(family)}"
+}
