@@ -109,6 +109,7 @@ priv fn arrange_jamo(d: [u8], mut f: Face, mut b: Buffer) {
         }
         i += 1
     }
+    place_tone_marks(d, mut f, mut b)
     for i in 0..b.glyphs.len() {
         let cp = b.glyphs[i].cp
         if is_leading_jamo(cp) {
@@ -117,5 +118,38 @@ priv fn arrange_jamo(d: [u8], mut f: Face, mut b: Buffer) {
             b.glyphs[i].mask = b.glyphs[i].mask | (if is_vowel_jamo(cp) { JAMO_V } else { JAMO_T })
             if i > 0 { b.merge_clusters(i - 1, i + 1) }
         }
+    }
+}
+
+/// Puts Middle Korean tone marks before their syllable, or on a dotted circle when there is none.
+priv fn place_tone_marks(d: [u8], mut f: Face, mut b: Buffer) {
+    let start: u64 = 0
+    let has_syllable = false
+    let i: u64 = 0
+    while i < b.glyphs.len() {
+        let cp = b.glyphs[i].cp
+        if cp == 0x302E || cp == 0x302F {
+            let id = f.cached_glyph(d, cp)
+            let has_width = id == 0 || f.advance(d, id) != 0
+            if has_syllable {
+                if has_width {
+                    b.merge_clusters(start, i + 1)
+                    b.shift(i, start)
+                }
+            } else if f.cached_glyph(d, 0x25CC) != 0 {
+                let circle = make_glyph(0x25CC, b.glyphs[i].cluster)
+                put_at(mut b.glyphs, if has_width { i + 1 } else { i }, circle)
+                i += 1
+            }
+            has_syllable = false
+            i += 1
+            continue
+        }
+        let joins = has_syllable && (is_vowel_jamo(cp) || is_trailing_jamo(cp))
+        if !joins {
+            start = i
+            has_syllable = is_leading_jamo(cp) || cp >= HANGUL_S && cp < HANGUL_S + 11172
+        }
+        i += 1
     }
 }

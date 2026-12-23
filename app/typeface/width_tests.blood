@@ -1,0 +1,112 @@
+namespace typeface
+
+priv fn fixture(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("app/typeface/fixtures/${name}.json")?
+}
+
+priv fn test_fonts() -> Fonts needs { std.sys.Fs } fails { std.sys.IoError } { Fonts.open("assets/fonts/bundled.ttc")? }
+
+priv fn number_of(n: std.json.DocNode) -> f64 { n.as_f64() ?? std.f64.NAN }
+
+priv fn item(n: std.json.DocNode, i: u64) -> std.json.DocNode from { n } fails { NotFound } {
+    if n.at(i) is .Some(x) { x } else { fail NotFound {} }
+}
+
+priv fn field(n: std.json.DocNode, key: str) -> std.json.DocNode from { n } fails { NotFound } {
+    if n.get(key) is .Some(x) { x } else { fail NotFound {} }
+}
+
+priv fn num(n: std.json.DocNode, key: str) -> f64 { if n.get(key) is .Some(x) { number_of(x) } else { std.f64.NAN } }
+
+priv fn text_of(n: std.json.DocNode) -> str { n.as_str() ?? "" }
+
+priv fn char_text(cp: u32) -> str {
+    let out = std.bytes.Bytes.new()
+    push_char(mut out, cp)
+    out.to_str() ?? ""
+}
+
+/// Collects what went wrong, so that a failing test shows a sample of it.
+priv struct Report { wrong: u64 = 0, sample: str = "" }
+
+priv fn note(mut report: Report, line: str) {
+    report.wrong += 1
+    if report.wrong <= 100000 { report.sample = "${report.sample}\n${line}" }
+}
+
+test "every character is as wide as in Chromium" {
+    provide { std.sys.SystemFs } {
+        let doc = std.json.Doc.parse(fixture("char_widths")?)?
+        let fonts = test_fonts()?
+        defer fonts.close()
+        let seen: u64 = 0
+        let report = Report {}
+        let root = doc.root()
+        for i in 0..root.len() {
+            let group = item(root, i)?
+            let font = Font { family: num(group, "family").to_u32(), size: 100.0 }
+            let codes = group.get("codes")
+            let widths = field(group, "widths")?
+            let at: u64 = 0
+            for j in 0..widths.len() {
+                let entry = item(widths, j)?
+                let count: u64 = if entry.len() == 2 { number_of(item(entry, 0)?).to_u64() } else { 1 }
+                let expected = (if entry.len() == 2 { number_of(item(entry, 1)?) } else { number_of(entry) }) / 1000.0
+                for _ in 0..count {
+                    let cp: u32 = if codes is .Some(list) { number_of(item(list, at)?).to_u32() } else { num(group, "from").to_u32() + at.to_u32() }
+                    at += 1
+                    seen += 1
+                    let text = char_text(cp)
+                    let width = get_line_width(mut fonts, text, font)
+                    if (width - expected).abs() > 0.01 {
+                        note(mut report, "family ${font.family} U+${std.text.fmt_hex_u64_upper(cp.to_u64(), 4)}: ${width}, not ${expected}")
+                    }
+                }
+            }
+        }
+        std.sys.Fs.write("/home/akshar/.t3/worktrees/cutboard-native/bceee8a8-15757a9995f7c08a/.work/typeface/${root.len()}.txt", std.bytes.of_str(report.sample))?
+        assert "${report.wrong} of ${seen}${report.sample}" == "0 of ${seen}"
+    }
+}
+
+test "every line is as wide as in Chromium" {
+    provide { std.sys.SystemFs } {
+        let doc = std.json.Doc.parse(fixture("line_widths")?)?
+        let fonts = test_fonts()?
+        defer fonts.close()
+        let report = Report {}
+        let root = doc.root()
+        for i in 0..root.len() {
+            let c = item(root, i)?
+            let text = text_of(field(c, "text")?)
+            let font = Font { family: num(c, "family").to_u32(), size: num(c, "size") }
+            let width = get_line_width(mut fonts, text, font)
+            if (width - num(c, "width")).abs() > 0.01 {
+                note(mut report, "family ${font.family} ${font.size}px '${text}': ${width}, not ${num(c, "width")}")
+            }
+        }
+        std.sys.Fs.write("/home/akshar/.t3/worktrees/cutboard-native/bceee8a8-15757a9995f7c08a/.work/typeface/${root.len()}.txt", std.bytes.of_str(report.sample))?
+        assert "${report.wrong} of ${root.len()}${report.sample}" == "0 of ${root.len()}"
+    }
+}
+
+test "tmp" {
+    provide { std.sys.SystemFs } {
+        let doc = std.json.Doc.parse(fixture("t")?)?
+        let fonts = test_fonts()?
+        defer fonts.close()
+        let out = ""
+        let root = doc.root()
+        for i in 0..root.len() {
+            let c = item(root, i)?
+            let text = text_of(field(c, "text")?)
+            let font = Font { family: num(c, "family").to_u32(), size: num(c, "size") }
+            let width = shape_line(mut fonts, text, font, false)
+            let mark = if (width - num(c, "width")).abs() > 0.01 { "**" } else { "  " }
+            out = "${out}${mark} ${font.family} ${font.size}px '${text}': ${width}, chromium ${num(c, "width")}: "
+            for p in fonts.line { out = "${out} ${p.face}:${p.glyph}@${p.cluster}+${p.advance}" }
+            out = "${out}\n"
+        }
+        std.sys.Fs.write("/home/akshar/.t3/worktrees/cutboard-native/bceee8a8-15757a9995f7c08a/.work/typeface/t.txt", std.bytes.of_str(out))?
+    }
+}

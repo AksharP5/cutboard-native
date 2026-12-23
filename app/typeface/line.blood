@@ -98,6 +98,9 @@ priv fn split_items(mut items: Vec<Item>, chars: Vec<Glyph>) {
     let from: u64 = 0
     let script = SCRIPT_ZYYY
     let is_emoji = false
+    // Where the word being read starts, as long as it has only shared characters.
+    let word: u64 = 0
+    let word_brackets: u64 = 0
     let brackets: Vec<(u32, u32)> = []
     let at: u64 = 0
     while at < chars.len() {
@@ -119,6 +122,13 @@ priv fn split_items(mut items: Vec<Item>, chars: Vec<Glyph>) {
             }
         }
         let is_shared = own <= SCRIPT_ZZZZ
+        if !is_shared && script > SCRIPT_ZZZZ && own != script && word > from && word < at {
+            // Punctuation in front of a word goes with the word, not with the one before the space.
+            items.push(Item { from, to: word, script, level: 0, is_emoji })
+            from = word
+            script = own
+            for i in word_brackets..brackets.len() { brackets[i].1 = own }
+        }
         if at > from && (here_emoji != is_emoji || !is_shared && script > SCRIPT_ZZZZ && own != script) {
             items.push(Item { from, to: at, script, level: 0, is_emoji })
             from = at
@@ -131,6 +141,12 @@ priv fn split_items(mut items: Vec<Item>, chars: Vec<Glyph>) {
             script = own
         }
         at = if here_emoji { emoji_end } else { at + 1 }
+        if !is_shared || here_emoji {
+            word = 0
+        } else if chars[at - 1].cp == 0x20 {
+            word = at
+            word_brackets = brackets.len()
+        }
     }
     items.push(Item { from, to: chars.len(), script, level: 0, is_emoji })
 }
@@ -217,7 +233,7 @@ priv fn visual_order(mut order: Vec<u64>, items: Vec<Item>) {
 pub fn Fonts.candidate(fonts: Fonts, is_emoji: bool, stack: u64, place: u64) -> Option<u32> {
     let at = place
     if is_emoji {
-        if at == 0 { return .Some(fonts.emoji ?? NOTO_EMOJI.first) }
+        if at == 0 { return fonts.emoji }
         at -= 1
     }
     let own = fonts.stacks[stack].faces.len()
@@ -240,24 +256,31 @@ priv fn shape_item(
 ) {
     let count = fonts.candidates(item.is_emoji, stack)
     let place = start
-    let face = LIBERATION_FULL.first
     while place < count {
-        if fonts.candidate(item.is_emoji, stack, place) is .Some(candidate) {
-            fonts.open_face(candidate)
-            let f = fonts.faces[candidate.to_u64()]
-            let d = fonts.files[f.file.to_u64()].view_of()
-            if has_any(d, mut fonts.faces[candidate.to_u64()], fonts.chars, from, to) {
-                face = candidate
-                break
-            }
-        }
+        if fonts.candidate(item.is_emoji, stack, place) is .Some(face) && fonts.may_have(face, from, to) { break }
         place += 1
     }
     let is_last = place >= count
+    let face = LIBERATION_SANS.first
     if is_last {
-        fonts.open_face(face)
+        // Nothing has these characters: the font tried first shows its box for them.
         fonts.is_missing = true
+        let word = from
+        let word_end = to
+        if script_of(fonts.chars[from].cp) != SCRIPT_HANI {
+            while word > item.from && fonts.chars[word - 1].cp != 0x20 { word -= 1 }
+            while word_end < item.to && fonts.chars[word_end].cp != 0x20 { word_end += 1 }
+        }
+        for i in 0..count {
+            if fonts.candidate(item.is_emoji, stack, i) is .Some(tried) && tried != XIAOLAI.first && is_meant_for(tried, fonts.chars, word, word_end) {
+                face = tried
+                break
+            }
+        }
+    } else if fonts.candidate(item.is_emoji, stack, place) is .Some(found) {
+        face = found
     }
+    fonts.open_face(face)
     let is_rtl = item.level & 1 == 1
     let plan = fonts.plan(face, item.script, is_rtl)
     fonts.buffer.reset(item.script, is_rtl)
@@ -324,14 +347,52 @@ priv fn char_at(chars: Vec<Glyph>, from: u64, to: u64, cluster: u32) -> u64 {
     low
 }
 
-priv fn has_any(d: [u8], mut f: Face, chars: Vec<Glyph>, from: u64, to: u64) -> bool {
+/// Whether a face's `unicode-range` has any of the characters. Those that are never drawn don't ask for a font.
+priv fn is_meant_for(face: u32, chars: Vec<Glyph>, from: u64, to: u64) -> bool {
+    if face >= BUNDLED_FACES { return true }
+    let first = RANGE_STARTS[face.to_u64()]
+    let end = RANGE_STARTS[face.to_u64() + 1]
+    if first == end { return true }
+    let is_visible = false
+    for i in from..to {
+        if chars[i].has(IS_IGNORABLE) { continue }
+        is_visible = true
+        if in_ranges(chars[i].cp, first, end) { return true }
+    }
+    !is_visible
+}
+
+priv fn in_ranges(cp: u32, first: u64, end: u64) -> bool {
+    let low = first
+    let high = end
+    while low < high {
+        let middle = (low + high) / 2
+        if RANGE_LAST[middle] < cp { low = middle + 1 } else { high = middle }
+    }
+    low < end && RANGE_FIRST[low] <= cp
+}
+
+/// Whether shaping `from..to` in a face can draw any of it.
+pub fn Fonts.may_have(mut fonts: Fonts, face: u32, from: u64, to: u64) -> bool {
+    if !is_meant_for(face, fonts.chars, from, to) { return false }
+    fonts.open_face(face)
+    let f = face.to_u64()
+    let file = fonts.faces[f].file.to_u64()
+    has_any(fonts.files[file].view_of(), mut fonts.faces[f], fonts.chars, from, to, face == XIAOLAI.first)
+}
+
+priv fn has_any(d: [u8], mut f: Face, chars: Vec<Glyph>, from: u64, to: u64, is_exact: bool) -> bool {
     let is_visible = false
     for i in from..to {
         if chars[i].has(IS_IGNORABLE) { continue }
         is_visible = true
         if f.cached_glyph(d, chars[i].cp) != 0 { return true }
         // A font may lack a letter but have its parts, or a space it can make from its own.
-        if chars[i].cp >= 0xC0 && (space_kind(chars[i].cp) != 0 || has_parts(d, mut f, chars[i].cp)) { return true }
+        let cp = chars[i].cp
+        // Xiaolai's `unicode-range` is just what it has.
+        if cp < 0xA0 || is_exact { continue }
+        if space_kind(cp) != 0 && f.cached_glyph(d, 0x20) != 0 || has_parts(d, mut f, cp) { return true }
+        if cp == 0x2011 && f.glyph(d, 0x2010) != 0 { return true }
     }
     !is_visible
 }
@@ -363,14 +424,22 @@ priv fn joining_neighbour(chars: Vec<Glyph>, at: u64, forward: bool) -> u32 {
 /// Adds shaped glyphs to the line. Distances round as Skia and HarfBuzz round them, to 1/65536 pixel.
 priv fn place_run(mut fonts: Fonts, face: u32, size: f64, from: u64, to: u64, mut pen: i64) {
     let f = fonts.faces[face.to_u64()]
-    let scale = size * 65536.0 / f.upem
-    if f.strike is .Some(strike) { scale = size * 65536.0 / strike.ppem }
-    let up = scale / 65536.0
+    // FreeType takes sizes in 1/64 pixel, so advances come from the size cut to that, and the rest does not.
+    let em = if f.strike is .Some(strike) { strike.ppem } else { f.upem }
+    let advance_scale = std.f64.floor(size * 64.0) * 1024.0 / em
+    let up = size / f.upem
     for i in from..to {
         let g = fonts.buffer.glyphs[i]
         let base = if f.strike is .Some(strike) && g.advance != 0 { strike.advance } else { g.advance.to_f64() }
-        let advance = std.f64.floor(base * scale).to_i64()
-        if g.kern != 0 { advance += std.f64.round(g.kern.to_f64() * scale).to_i64() }
+        let advance = std.f64.floor(base * advance_scale).to_i64()
+        if g.space > SPACE_PLAIN {
+            if g.space == SPACE_FIGURE || g.space == SPACE_PUNCTUATION {
+                advance = std.f64.floor(g.width().to_f64() * advance_scale).to_i64()
+            }
+            advance = space_advance(g, (size * 65536.0).to_i64(), advance)
+        } else if g.kern != 0 {
+            advance += std.f64.round(g.kern.to_f64() * up * 65536.0).to_i64()
+        }
         if !is_invisible(g) {
             fonts.line.push(Placed {
                 glyph: g.id, face, cluster: g.cluster, is_rtl: fonts.buffer.is_rtl
@@ -379,4 +448,14 @@ priv fn place_run(mut fonts: Fonts, face: u32, size: f64, from: u64, to: u64, mu
         }
         pen += advance
     }
+}
+
+/// A stand-in space's advance in 1/65536 pixel, which unlike font units divides an em evenly.
+priv fn space_advance(g: Glyph, em: i64, space: i64) -> i64 {
+    if g.has(IS_LIGATED) { return space }
+    if g.space > SPACE_EM {
+        let parts = (g.space - SPACE_EM).to_i64()
+        return (em + parts / 2) / parts
+    }
+    if g.space == SPACE_4_18 { em * 4 / 18 } else if g.space == SPACE_NARROW { space / 2 } else { space }
 }
