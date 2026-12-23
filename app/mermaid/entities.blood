@@ -1,0 +1,113 @@
+/// Entity codes in labels. Port of Pele's `text/entities.ts`.
+namespace mermaid
+
+const NAMED_ENTITIES: str = "amp:38,lt:60,gt:62,quot:34,apos:39,nbsp:160,shy:173,iexcl:161,cent:162,pound:163,curren:164,yen:165,sect:167,copy:169,laquo:171,not:172,reg:174,deg:176,plusmn:177,sup2:178,sup3:179,micro:181,para:182,middot:183,sup1:185,raquo:187,frac14:188,frac12:189,frac34:190,iquest:191,times:215,divide:247,ndash:8211,mdash:8212,lsquo:8216,rsquo:8217,sbquo:8218,ldquo:8220,rdquo:8221,bdquo:8222,dagger:8224,Dagger:8225,bull:8226,hellip:8230,permil:8240,prime:8242,Prime:8243,lsaquo:8249,rsaquo:8250,euro:8364,trade:8482,larr:8592,uarr:8593,rarr:8594,darr:8595,harr:8596,lArr:8656,uArr:8657,rArr:8658,dArr:8659,hArr:8660,forall:8704,part:8706,exist:8707,empty:8709,nabla:8711,isin:8712,notin:8713,ni:8715,prod:8719,sum:8721,minus:8722,radic:8730,infin:8734,and:8743,or:8744,cap:8745,cup:8746,int:8747,there4:8756,sim:8764,cong:8773,asymp:8776,ne:8800,equiv:8801,le:8804,ge:8805,sub:8834,sup:8835,sube:8838,supe:8839,oplus:8853,otimes:8855,perp:8869,sdot:8901,loz:9674,spades:9824,clubs:9827,hearts:9829,diams:9830,check:10003,cross:10007,AMP:38,LT:60,GT:62,QUOT:34,lsqb:91,rsqb:93,lcub:123,rcub:125,verbar:124,VerticalLine:124,midast:42,DiacriticalGrave:96,Hat:94,UnderBar:95,equals:61,colon:58,semi:59,num:35,percnt:37,lpar:40,rpar:41,lbrack:91,rbrack:93,lbrace:123,rbrace:125,vert:124,sol:47,bsol:92,quest:63,excl:33,ast:42,plus:43,comma:44,period:46,dollar:36,commat:64,grave:96,hat:94,lowbar:95,tilde:126,Alpha:913,Beta:914,Gamma:915,Delta:916,Epsilon:917,Zeta:918,Eta:919,Theta:920,Iota:921,Kappa:922,Lambda:923,Mu:924,Nu:925,Xi:926,Omicron:927,Pi:928,Rho:929,Sigma:931,Tau:932,Upsilon:933,Phi:934,Chi:935,Psi:936,Omega:937,alpha:945,beta:946,gamma:947,delta:948,epsilon:949,zeta:950,eta:951,theta:952,iota:953,kappa:954,lambda:955,mu:956,nu:957,xi:958,omicron:959,pi:960,rho:961,sigmaf:962,sigma:963,tau:964,upsilon:965,phi:966,chi:967,psi:968,omega:969"
+
+priv fn named_entity(name: str) -> u32 {
+    let word: [u8] = name
+    let table: [u8] = NAMED_ENTITIES
+    let i: u64 = 0
+    while i < table.len() {
+        let k: u64 = 0
+        while k < word.len() && at(table, i + k) == word[k] { k += 1 }
+        if k == word.len() && at(table, i + k) == ':' {
+            let code: u32 = 0
+            i += k + 1
+            while is_digit(at(table, i)) {
+                code = code * 10 + (table[i] - '0').to_u32()
+                i += 1
+            }
+            return code
+        }
+        while i < table.len() && table[i] != ',' { i += 1 }
+        i += 1
+    }
+    0
+}
+
+/// Mermaid's placeholders run from `ﬂ°` to `¶ß`, with a second `°` marking a numeric code; back to entities, so that each
+/// code is decoded once.
+priv fn restore_placeholders(text: str) -> str {
+    let out = ""
+    let last: u64 = 0
+    let from = index_of(text, "ﬂ°")
+    while from >= 0 {
+        let open = from.to_u64()
+        let stop = index_of(text, "¶", open + 5)
+        if stop < 0 { break }
+        let s = stop.to_u64()
+        if starts_at(text, "ß", s + 2) {
+            let numeric = starts_at(text, "°", open + 5)
+            out.push(text[last..open])
+            out.push(if numeric { "&#" } else { "&" })
+            // `°` directly before `¶` would make the slice run backwards, which is empty.
+            let inner = open + (if numeric { 7 } else { 5 })
+            if inner < s { out.push(text[inner..s]) }
+            out.push(";")
+            last = s + 4
+        }
+        from = index_of(text, "ﬂ°", s + 2)
+    }
+    if last == 0 { return text.clone() }
+    out.push(text[last..])
+    out
+}
+
+/// Placeholders as they were written: `#name;`.
+pub fn written_codes(text: str) -> str {
+    if !text.contains("¶ß") { return text.clone() }
+    let out = ""
+    let last: u64 = 0
+    for m in rx("ﬂ°°?(\\w+)¶ß").find_all(text) {
+        out.push(text[last..m.start()])
+        out.push("#")
+        out.push(m.text(text, 1))
+        out.push(";")
+        last = m.end()
+    }
+    out.push(text[last..])
+    out
+}
+
+/// Turns Mermaid's `#35;` and `#quot;` codes, as hidden by `encode_entities`, and HTML entities into characters.
+pub fn decode_entities(text: str) -> str {
+    let s = if text.contains("¶ß") { restore_placeholders(text) } else { text.clone() }
+    if !s.contains("&") { return s }
+    let b: [u8] = s
+    let out = ""
+    let last: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] != '&' {
+            i += 1
+            continue
+        }
+        let k = i + 1
+        let code: u32 = 0
+        if at(b, k) == '#' {
+            k += 1
+            let hex = at(b, k) | 32 == 'x'
+            if hex { k += 1 }
+            let first = k
+            while (if hex { is_hex(at(b, k)) } else { is_digit(at(b, k)) }) {
+                let d = (if b[k] <= '9' { b[k] - '0' } else { (b[k] | 32) - 'a' + 10 }).to_u32()
+                if code < 0x200000 { code = code * (if hex { 16 } else { 10 }) + d }
+                k += 1
+            }
+            if k == first || code >= 0xd800 && code <= 0xdfff || code > 0x10ffff { code = 0 }
+        } else {
+            while is_word(at(b, k)) { k += 1 }
+            if at(b, k) == ';' { code = named_entity(s[i + 1..k]) }
+        }
+        if at(b, k) == ';' && code > 0 {
+            out.push(s[last..i])
+            std.text.push_scalar(mut out, code)
+            last = k + 1
+            i = k + 1
+        } else {
+            i += 1
+        }
+    }
+    out.push(s[last..])
+    out
+}

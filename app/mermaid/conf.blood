@@ -1,0 +1,161 @@
+/// Configuration values: what YAML front matter, `%%{init}%%` directives and `@{...}` metadata hold.
+namespace mermaid
+
+pub enum Conf {
+    Null
+    Bool(bool)
+    Number(f64)
+    Text(str)
+    List(Vec<Conf>)
+    Map(Vec<ConfEntry>)
+}
+
+pub struct ConfEntry { pub key: str, pub value: Conf }
+
+pub fn Conf.empty() -> Conf { Conf.Map([]) }
+
+pub fn Conf.is_map(c: Conf) -> bool { c is .Map(_) }
+
+/// The value under `key`, `Null` when there is none.
+pub fn Conf.get(c: Conf, key: str) -> Conf {
+    if c is .Map(entries) {
+        for i in 0..entries.len() { if entries[i].key == key { return entries[i].value.clone() } }
+    }
+    .Null
+}
+
+pub fn Conf.has(c: Conf, key: str) -> bool {
+    if c is .Map(entries) { for e in entries { if e.key == key { return true } } }
+    false
+}
+
+pub fn Conf.set(mut c: Conf, key: str, move value: Conf) {
+    if mut_entry(mut c, key) is .Some(i) {
+        replace_entry(mut c, i, move value)
+        return
+    }
+    push_entry(mut c, ConfEntry { key: key.clone(), value })
+}
+
+priv fn mut_entry(mut c: Conf, key: str) -> Option<u64> {
+    if c is .Map(entries) { for i in 0..entries.len() { if entries[i].key == key { return .Some(i) } } }
+    .None
+}
+
+priv fn replace_entry(mut c: Conf, i: u64, move value: Conf) {
+    let entries = take_entries(mut c)
+    entries[i].value = move value
+    c = Conf.Map(move entries)
+}
+
+priv fn push_entry(mut c: Conf, move e: ConfEntry) {
+    let entries = take_entries(mut c)
+    entries.push(move e)
+    c = Conf.Map(move entries)
+}
+
+/// The entries of a map, which is left without them.
+priv fn take_entries(mut c: Conf) -> Vec<ConfEntry> {
+    let whole = std.mem.replace(mut c, move Conf.Null)
+    match move whole {
+        .Map(entries) => entries
+        _ => []
+    }
+}
+
+pub fn Conf.text(c: Conf) -> Option<str> { if c is .Text(s) { .Some(s.clone()) } else { .None } }
+pub fn Conf.number(c: Conf) -> Option<f64> { if c is .Number(x) { .Some(x) } else { .None } }
+pub fn Conf.is_true(c: Conf) -> bool { c is .Bool(b) && b }
+pub fn Conf.is_false(c: Conf) -> bool { c is .Bool(b) && !b }
+
+/// Whether JavaScript counts the value as true.
+pub fn Conf.truthy(c: Conf) -> bool {
+    match c {
+        .Null => false
+        .Bool(b) => b
+        .Number(x) => x != 0.0 && !x.is_nan()
+        .Text(s) => !s.is_empty()
+        .List(_) | .Map(_) => true
+    }
+}
+
+/// `String(value)`.
+pub fn Conf.show(c: Conf) -> str {
+    match c {
+        .Null => "null"
+        .Bool(b) => if b { "true" } else { "false" }
+        .Number(x) => number_text(x)
+        .Text(s) => s.clone()
+        .List(items) => {
+            let parts: Vec<str> = []
+            for x in items { parts.push(if x is .Null { "" } else { x.show() }) }
+            join(parts, ",")
+        }
+        .Map(_) => "[object Object]"
+    }
+}
+
+/// `Number(value)`.
+pub fn Conf.to_number(c: Conf) -> f64 {
+    match c {
+        .Null => 0.0
+        .Bool(b) => if b { 1.0 } else { 0.0 }
+        .Number(x) => x
+        .Text(s) => mermaid.to_number(s)
+        .List(_) => mermaid.to_number(c.show())
+        .Map(_) => std.f64.NAN
+    }
+}
+
+/// Mermaid's option readers: a positive number, at most 2000.
+pub fn number_option(section: Conf, key: str, fallback: f64) -> f64 {
+    if section.get(key) is .Number(x) { if x > 0.0 { return std.f64.minimum(x, 2000.0) } }
+    fallback
+}
+
+/// Copies `source` into `target` key by key, going into maps both have.
+pub fn merge(mut target: Conf, source: Conf) {
+    let .Map(entries) = source else { return }
+    for e in entries {
+        if e.key == "__proto__" || e.key == "constructor" || e.key == "prototype" { continue }
+        if !e.value.is_map() {
+            target.set(e.key, e.value.clone())
+            continue
+        }
+        let inner = if target.get(e.key).is_map() { target.get(e.key) } else { Conf.empty() }
+        merge(mut inner, e.value)
+        target.set(e.key, move inner)
+    }
+}
+
+/// `{ ...under, ...over }`.
+pub fn overlay(under: Conf, over: Conf) -> Conf {
+    let out = under.clone()
+    if over is .Map(entries) { for e in entries { out.set(e.key, e.value.clone()) } }
+    out
+}
+
+/// `JSON.parse`, none when the text isn't JSON.
+pub fn parse_json(text: str) -> Option<Conf> {
+    let parsed = try std.json.Value.parse(text)
+    if parsed is .Ok(v) { .Some(from_json(v)) } else { .None }
+}
+
+priv fn from_json(v: std.json.Value) -> Conf {
+    match v {
+        .Null => .Null
+        .Bool { value } => .Bool(value)
+        .Number { value } => .Number(model.js_parse_number(value.text))
+        .Str { value } => .Text(value.clone())
+        .List { items } => {
+            let out: Vec<Conf> = []
+            for i in 0..items.len() { out.push(from_json(items.get(i))) }
+            .List(move out)
+        }
+        .Object { keys, values } => {
+            let out = Conf.empty()
+            for i in 0..keys.len() { out.set(keys.get(i), from_json(values.get(i))) }
+            out
+        }
+    }
+}

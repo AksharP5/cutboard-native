@@ -1,0 +1,215 @@
+/// Port of the arrowhead sizes and points in `element/src/bounds.ts`.
+namespace shape
+
+/// Layout of the parts of composite cardinality markers, in multiples of the part's size; negative offsets move a
+/// part toward the tip.
+pub const CARDINALITY_ONE_OR_MANY_BAR_OFFSET: f64 = -0.25
+pub const CARDINALITY_INNER_BAR_OFFSET: f64 = -0.5
+pub const CARDINALITY_ZERO_CIRCLE_OFFSET: f64 = 1.5
+pub const CARDINALITY_ZERO_CIRCLE_SCALE: f64 = 0.8
+
+/// The size of a full arrowhead, in pixels.
+pub fn get_arrowhead_size(arrowhead: model.Arrowhead) -> f64 {
+    match arrowhead {
+        .Arrow => 25.0
+        .Diamond | .DiamondOutline => 12.0
+        .CardinalityOne | .CardinalityExactlyOne | .CardinalityZeroOrOne => 20.0
+        _ => 15.0
+    }
+}
+
+/// The angle between an arrowhead's sides and its line, in degrees. Scaled down `Arrow` heads open up, so that
+/// they don't collapse into the line.
+pub fn get_arrowhead_angle(arrowhead: model.Arrowhead, size: f64) -> f64 {
+    match arrowhead {
+        .Bar => 90.0
+        .Arrow => 20.0 + 10.0 * geo.clamp((25.0 - size) / 15.0, 0.0, 1.0)
+        _ => 25.0
+    }
+}
+
+priv fn full_angle(arrowhead: model.Arrowhead) -> f64 { get_arrowhead_angle(arrowhead, get_arrowhead_size(arrowhead)) }
+
+/// An arrow's last segment at one end, and how much the arrow turns into it from the segment before.
+@derive(Copy)
+priv struct Corner { length: f64, prev_length: f64, turn: f64 }
+
+priv fn get_arrowhead_corner(e: model.Element, end: model.ArrowEnd) -> Option<Corner> {
+    let n = e.points.len()
+    if n < 3 { return .None }
+    let tip = e.points[if end is .End { n - 1 } else { 0u64 }]
+    let corner = e.points[if end is .End { n - 2 } else { 1u64 }]
+    let prev = e.points[if end is .End { n - 3 } else { 2u64 }]
+    let length = geo.point_distance(tip, corner)
+    let prev_length = geo.point_distance(corner, prev)
+    if length == 0.0 || prev_length == 0.0 { return .None }
+    if e.is_elbow_arrow() {
+        // The arrow effectively turns halfway into the rounding of its corner.
+        let rounding = geo.js.min(geo.js.min(ELBOW_ARROW_CORNER_RADIUS, length / 2.0), prev_length / 2.0) / 2.0
+        length -= rounding
+        prev_length -= rounding
+    }
+    let dot = (tip.x - corner.x) * (corner.x - prev.x) + (tip.y - corner.y) * (corner.y - prev.y)
+    .Some(Corner { length, prev_length, turn: std.f64.acos(geo.clamp(dot / (length * prev_length), -1.0, 1.0)) })
+}
+
+/// The size up to which an arrowhead longer than the last segment keeps its sides `clearance` away from the
+/// segment before it.
+priv fn get_sides_clear_size(c: Corner, side_angle: f64, clearance: f64) -> f64 {
+    let angle = geo.degrees_to_radians(side_angle)
+    // The segment stays between the sides.
+    if c.turn <= angle { return std.f64.INFINITY }
+    // The end of a side starts `length * sin(turn)` away and comes `sin(turn - angle)` closer with every unit.
+    (c.length * std.f64.sin(c.turn) - clearance) / std.f64.sin(c.turn - angle)
+}
+
+/// The scale at which a bar of a cardinality marker reaches back at most to the corner, its ends staying closer to
+/// the arrow than to the segment before.
+priv fn bar_scale(c: Corner, offset: f64) -> f64 {
+    let angle = geo.degrees_to_radians(full_angle(.CardinalityOne))
+    c.length / (20.0 * (offset + std.f64.cos(angle) + std.f64.sin(angle) * std.f64.tan(c.turn / 2.0)))
+}
+
+/// The scale, at most 1, at which every part of a cardinality marker fits on the last segment.
+priv fn get_cardinality_marker_scale(marker: model.Arrowhead, c: Corner, stroke_width: f64) -> f64 {
+    let crows_foot = c.length / get_arrowhead_size(.CardinalityMany)
+    let circle = (c.length - (stroke_width - 2.0) * CARDINALITY_ZERO_CIRCLE_SCALE / 2.0 - stroke_width)
+        / (get_arrowhead_size(.CircleOutline) * (CARDINALITY_ZERO_CIRCLE_OFFSET + CARDINALITY_ZERO_CIRCLE_SCALE / 2.0))
+    let fit = match marker {
+        .CardinalityOne => bar_scale(c, 0.0)
+        .CardinalityMany => crows_foot
+        .CardinalityOneOrMany => geo.js.min(crows_foot, bar_scale(c, CARDINALITY_ONE_OR_MANY_BAR_OFFSET))
+        .CardinalityExactlyOne => geo.js.min(bar_scale(c, CARDINALITY_INNER_BAR_OFFSET), bar_scale(c, 0.0))
+        .CardinalityZeroOrOne => geo.js.min(circle, bar_scale(c, CARDINALITY_INNER_BAR_OFFSET))
+        _ => geo.js.min(crows_foot, circle)
+    }
+    geo.js.min(1.0, fit)
+}
+
+/// The size an arrowhead may grow to when the last segment is too short for it, by using up the segment or going
+/// past its start. Zero if it shouldn't grow.
+priv fn get_arrowhead_size_beyond_last_segment(e: model.Element, end: model.ArrowEnd, arrowhead: model.Arrowhead) -> f64 {
+    let .Some(c) = get_arrowhead_corner(e, end) else { return 0.0 }
+    let max_size = (c.length + c.prev_length) / 2.0
+    // A curve bends away from a longer arrowhead.
+    let is_curved = e.roundness.is_some() && !e.is_elbow_arrow()
+    let marker = if end is .Start { e.start_arrowhead } else { e.end_arrowhead }
+    if marker is .Some(m) {
+        if is_cardinality(m) {
+            // The marker scales as a whole, and has to stay on the last segment to be read along it.
+            return if is_curved { 0.0 } else { get_arrowhead_size(arrowhead) * get_cardinality_marker_scale(m, c, e.stroke_width) }
+        }
+    }
+    // The segment before can run into a circle.
+    if arrowhead is .Circle | .CircleOutline { return max_size }
+    if is_curved { return 0.0 }
+    match arrowhead {
+        // Its ends stay closer to the tip than to the segment before.
+        .Bar => geo.js.min(max_size, c.length / std.f64.tan(c.turn / 2.0))
+        // Past the corner, the segment before would cut through.
+        .Diamond | .DiamondOutline => c.length / 2.0
+        .Triangle | .TriangleOutline => geo.js.min(max_size, get_sides_clear_size(c, full_angle(arrowhead), 0.0))
+        .Arrow => {
+            // Only as much as legibility needs: a full one past a sharp turn looks like an outlined triangle.
+            let legible = get_arrowhead_size(arrowhead) / 2.0
+            let clear = geo.js.min(
+                get_sides_clear_size(c, get_arrowhead_angle(arrowhead, legible), e.stroke_width),
+                get_sides_clear_size(c, get_arrowhead_angle(arrowhead, 0.0), e.stroke_width)
+            )
+            geo.js.min(geo.js.min(legible, max_size), clear)
+        }
+        _ => 0.0
+    }
+}
+
+priv fn is_cardinality(a: model.Arrowhead) -> bool {
+    a is .CardinalityOne
+        | .CardinalityMany
+        | .CardinalityOneOrMany
+        | .CardinalityExactlyOne
+        | .CardinalityZeroOrOne
+        | .CardinalityZeroOrMany
+}
+
+/// Where an arrowhead goes, relative to the element. Which points mean something depends on its kind.
+@derive(Eq, Show)
+pub struct ArrowheadPoints {
+    /// The point of the arrowhead, or the centre of a circle. For the crow's foot of `CardinalityMany` and
+    /// `CardinalityOneOrMany`, where its toes meet.
+    pub tip: geo.Point
+    /// The ends of the sides.
+    pub left: geo.Point = geo.Point.ZERO
+    pub right: geo.Point = geo.Point.ZERO
+    /// The corner of a diamond across from its tip.
+    pub opposite: geo.Point = geo.Point.ZERO
+    /// Of a circle.
+    pub diameter: f64 = 0.0
+}
+
+/// `getArrowheadPoints`: `path` is the line as drawn, whose first stroke gives the arrowhead its direction, in
+/// curves only. The offset moves the arrowhead back from the tip, in multiples of its size.
+pub fn get_arrowhead_points(
+    e: model.Element,
+    path: [geo.Seg],
+    end: model.ArrowEnd,
+    arrowhead: model.Arrowhead,
+    offset_multiplier: f64 = 0.0,
+) -> Option<ArrowheadPoints> {
+    if path.len() < 2 { return .None }
+    let index = if end is .Start { 1 } else { path.len() - 1 }
+    let .Cubic { c1, c2, p: to } = path[index] else { return .None }
+    let from = match path[index - 1] {
+        .Move(p) => p
+        .Cubic { p, .. } => p
+        _ => geo.Point.ZERO
+    }
+    // A little back from the tip; upstream chose 0.3 by eye.
+    let t = 0.3
+    let u = 1.0 - t
+    let near = geo.pt(
+        u * u * u * to.x + 3.0 * t * (u * u) * c2.x + 3.0 * (t * t) * (1.0 - t) * c1.x + from.x * (t * t * t),
+        u * u * u * to.y + 3.0 * t * (u * u) * c2.y + 3.0 * (t * t) * (1.0 - t) * c1.y + from.y * (t * t * t)
+    )
+    let end_point = if end is .Start { from } else { to }
+    let distance = std.f64.hypot(end_point.x - near.x, end_point.y - near.y)
+    let nx = (end_point.x - near.x) / distance
+    let ny = (end_point.y - near.y) / distance
+
+    // Smaller on a short last segment.
+    let n = e.points.len()
+    let last = e.points[if end is .End { n - 1 } else { 0u64 }]
+    let previous = if n < 2 { geo.Point.ZERO } else if end is .End { e.points[n - 2] } else { e.points[1] }
+    let length = std.f64.hypot(last.x - previous.x, last.y - previous.y)
+    let size = get_arrowhead_size(arrowhead)
+    let min_size = geo.js.min(size, length * (if arrowhead is .Diamond | .DiamondOutline { 0.25 } else { 0.5 }))
+    if min_size < size {
+        min_size = geo.js.min(size, geo.js.max(min_size, get_arrowhead_size_beyond_last_segment(e, end, arrowhead)))
+    }
+
+    let tip = geo.pt(end_point.x - nx * min_size * offset_multiplier, end_point.y - ny * min_size * offset_multiplier)
+    let back = geo.pt(tip.x - nx * min_size, tip.y - ny * min_size)
+    if arrowhead is .Circle | .CircleOutline {
+        return .Some(ArrowheadPoints { tip, diameter: std.f64.hypot(back.y - tip.y, back.x - tip.x) + e.stroke_width - 2.0 })
+    }
+    let angle = geo.degrees_to_radians(get_arrowhead_angle(arrowhead, min_size))
+    if arrowhead is .CardinalityMany | .CardinalityOneOrMany {
+        return .Some(ArrowheadPoints {
+            tip: back
+            left: geo.point_rotate_rads(tip, back, -angle)
+            right: geo.point_rotate_rads(tip, back, angle)
+        })
+    }
+    let out = ArrowheadPoints {
+        tip
+        left: geo.point_rotate_rads(back, tip, -angle)
+        right: geo.point_rotate_rads(back, tip, angle)
+    }
+    if arrowhead is .Diamond | .DiamondOutline {
+        out.opposite = if end is .Start {
+            geo.point_rotate_rads(geo.pt(tip.x + min_size * 2.0, tip.y), tip, std.f64.atan2(previous.y - tip.y, previous.x - tip.x))
+        } else {
+            geo.point_rotate_rads(geo.pt(tip.x - min_size * 2.0, tip.y), tip, std.f64.atan2(tip.y - previous.y, tip.x - previous.x))
+        }
+    }
+    .Some(out)
+}
