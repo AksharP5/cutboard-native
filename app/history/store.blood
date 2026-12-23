@@ -102,7 +102,7 @@ pub fn Store.clear(mut s: Store) {
 pub fn Store.schedule_update(
     mut s: Store,
     action: CaptureUpdateAction,
-    scene: model.Scene,
+    mut scene: model.Scene,
     state: model.AppState,
     elements: Option<[model.Element]>,
     app_state: Option<ObservedAppState>,
@@ -110,12 +110,11 @@ pub fn Store.schedule_update(
     let changed: Vec<model.Element> = []
     if elements is .Some(next) {
         if model.are_indices_valid(next) {
-            changed = replaced_elements(scene, next)
+            changed = replaced_elements(s.snapshot, scene, next)
         } else {
-            let env = scene.env.clone()
             let synced = next.to_vec()
-            model.sync_invalid_indices(mut synced, mut env)
-            changed = replaced_elements(scene, synced)
+            model.sync_invalid_indices(mut synced, mut scene.env)
+            changed = replaced_elements(s.snapshot, scene, synced)
         }
     }
     let patch = AppPatch {}
@@ -134,27 +133,34 @@ pub fn Store.schedule_edit(
     fields: u16,
 ) {
     let patch = if fields == 0 { AppPatch {} } else { AppPatch.of(observe(state), fields) }
-    s.micro_actions.push(MicroAction { action, elements: [scene.elements[i].clone() for i in positions], app_state: move patch })
+    let changed = [scene.elements[i].clone() for i in positions if !is_unloaded(scene.elements[i])]
+    s.micro_actions.push(MicroAction { action, elements: move changed, app_state: move patch })
 }
 
 /// The elements of `next` that replace those of the scene, and the scene's elements that `next` lacks, as deleted.
-priv fn replaced_elements(scene: model.Scene, next: [model.Element]) -> Vec<model.Element> {
-    let out: Vec<model.Element> = []
-    let kept: Vec<bool> = [false for _ in 0..scene.elements.len()]
-    let changed: Vec<u64> = []
+/// In the scene's order, then new ones.
+priv fn replaced_elements(snapshot: Snapshot, scene: model.Scene, next: [model.Element]) -> Vec<model.Element> {
+    let successors: Vec<u64> = [NOWHERE for _ in 0..scene.elements.len()]
+    let added: Vec<u64> = []
     for i in 0..next.len() {
-        let at = scene.position(next[i].id)
-        if at is .Some(n) {
-            kept[n] = true
-            if scene.elements[n].version >= next[i].version { continue }
+        if scene.position(next[i].id) is .Some(n) { successors[n] = i } else { added.push(i) }
+    }
+    let out: Vec<model.Element> = []
+    for i in 0..successors.len() {
+        let e = scene.elements[i]
+        if successors[i] != NOWHERE {
+            let to = next[successors[i]]
+            if to.version > e.version && !is_unloaded(to) { out.push(to.clone()) }
+        } else if !e.is_deleted {
+            out.push(as_deleted(e))
+        } else {
+            let is_captured = if snapshot.get(e.id) is .Some(was) { was.version == e.version } else { false }
+            if !is_captured { out.push(e.clone()) }
         }
-        if next[i].ty is .Image && !next[i].is_initialized_image() { continue }
-        changed.push(i)
     }
-    for i in 0..kept.len() {
-        if !kept[i] { out.push(as_deleted(scene.elements[i])) }
+    for i in added {
+        if !is_unloaded(next[i]) { out.push(next[i].clone()) }
     }
-    for i in changed { out.push(next[i].clone()) }
     out
 }
 
