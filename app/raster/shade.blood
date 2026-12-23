@@ -1,0 +1,110 @@
+/// Rows of color for paints that change from pixel to pixel.
+namespace raster
+
+priv fn gradient_row(mut out: [u8], f: Frame, g: GradientDraw, y: i32, lo: i32, hi: i32) {
+    let top = (RAMP - 1).to_f64()
+    let t = (g.t + (y.to_f64() + 0.5) * g.dy) * top
+    for x in lo..hi {
+        let at = clamp(t + (x.to_f64() + 0.5) * g.dx * top, 0.0, top)
+        std.bytes.store_u32_le_slice(mut out, x.to_u64() * 4, f.ramps[g.ramp.to_u64() + (at + 0.5).to_u64()])
+    }
+}
+
+/// Coverage of a shadow, before its hole is cut.
+priv fn shadow_row(mut out: [u8], r: Reads, d: ShadowDraw, y: i32, lo: i32, hi: i32) {
+    let p = r.shadows.patches[d.patch]
+    if d.straight {
+        let v = y - d.y
+        set_bytes(mut out, lo.to_u64(), hi.to_u64(), 0)
+        if v < 0 || v >= d.h { return }
+        let row = (fold_in(v, d.h, p.h, p.top) * p.w).to_u64()
+        let from = std.num.max(lo, d.x)
+        let to = std.num.min(hi, d.x + d.w)
+        // Left columns, the repeated one, right columns.
+        let a = std.num.min(to, d.x + std.num.min(p.left, d.w))
+        let b = std.num.max(a, std.num.min(to, d.x + d.w - std.num.max(p.w - p.left - 1, 0)))
+        for x in from..a { out[x.to_u64()] = p.alpha[row + (x - d.x).to_u64()] }
+        if b > std.num.max(a, from) { set_bytes(mut out, std.num.max(a, from).to_u64(), b.to_u64(), p.alpha[row + p.left.to_u64()]) }
+        for x in std.num.max(b, from)..to { out[x.to_u64()] = p.alpha[row + (x - d.x - (d.w - p.w)).to_u64()] }
+        return
+    }
+    for x in lo..hi {
+        let q = d.inv.apply(geo.pt(x.to_f64() + 0.5, y.to_f64() + 0.5))
+        let u = q.x + p.reach.to_f64() - 0.5
+        let v = q.y + p.reach.to_f64() - 0.5
+        if !(u > -1.0 && v > -1.0 && u < d.w.to_f64() && v < d.h.to_f64()) {
+            out[x.to_u64()] = 0
+            continue
+        }
+        let c = std.f64.floor(u)
+        let l = std.f64.floor(v)
+        let fx = u - c
+        let fy = v - l
+        let (i, j) = (c.to_i32(), l.to_i32())
+        let top = patch_at(p, d, i, j) * (1.0 - fx) + patch_at(p, d, i + 1, j) * fx
+        let bottom = patch_at(p, d, i, j + 1) * (1.0 - fx) + patch_at(p, d, i + 1, j + 1) * fx
+        out[x.to_u64()] = (top * (1.0 - fy) + bottom * fy + 0.5).to_u8()
+    }
+}
+
+priv fn patch_at(p: Patch, d: ShadowDraw, x: i32, y: i32) -> f64 {
+    if x < 0 || y < 0 || x >= d.w || y >= d.h { return 0.0 }
+    p.alpha[(fold_in(y, d.h, p.h, p.top) * p.w + fold_in(x, d.w, p.w, p.left)).to_u64()].to_f64()
+}
+
+/// Samples the image at every covered pixel of the row. Positions are 32.32 fixed point.
+@overflow(wrap)
+priv fn image_row(mut out: [u8], src: Pixels, d: ImageDraw, cover: [u8], y: i32, lo: i32, hi: i32) {
+    let start = d.inv.apply(geo.pt(lo.to_f64() + 0.5, y.to_f64() + 0.5))
+    let offset = if d.smooth { 0.5 } else { 0.0 }
+    let u = to_32(start.x - offset)
+    let v = to_32(start.y - offset)
+    let du = to_32(d.inv.a)
+    let dv = to_32(d.inv.b)
+    let stride = src.width.to_i64()
+    let data: [u8] = src.data
+    if !d.smooth {
+        for x in lo.to_u64()..hi.to_u64() {
+            if cover[x] != 0 {
+                let at = (within_i64(v >> 32, d.y0, d.y1) * stride + within_i64(u >> 32, d.x0, d.x1)) * 4
+                std.bytes.store_u32_le_slice(mut out, x * 4, std.bytes.load_u32_le(data, at.to_u64()))
+            }
+            u += du
+            v += dv
+        }
+        return
+    }
+    for x in lo.to_u64()..hi.to_u64() {
+        if cover[x] != 0 {
+            let iu = u >> 32
+            let iv = v >> 32
+            let x0 = within_i64(iu, d.x0, d.x1)
+            let x1 = within_i64(iu + 1, d.x0, d.x1)
+            let r0 = within_i64(iv, d.y0, d.y1) * stride
+            let r1 = within_i64(iv + 1, d.y0, d.y1) * stride
+            // Rounded to 1/256, so an unscaled image on whole pixels is copied exactly.
+            let fu = ((u.to_u32() >> 23) + 1) >> 1
+            let fv = ((v.to_u32() >> 23) + 1) >> 1
+            let top = lerp1(std.bytes.load_u32_le(data, ((r0 + x0) * 4).to_u64()), std.bytes.load_u32_le(data, ((r0 + x1) * 4).to_u64()), fu)
+            let bottom = lerp1(std.bytes.load_u32_le(data, ((r1 + x0) * 4).to_u64()), std.bytes.load_u32_le(data, ((r1 + x1) * 4).to_u64()), fu)
+            std.bytes.store_u32_le_slice(mut out, x * 4, lerp1(top, bottom, fv))
+        }
+        u += du
+        v += dv
+    }
+}
+
+priv fn to_32(x: f64) -> i64 { std.f64.floor(clamp(x, -1.0e9, 1.0e9) * 4294967296.0 + 0.5).to_i64() }
+
+@inline(always)
+priv fn within_i64(x: i64, lo: i64, hi: i64) -> i64 { if x < lo { lo } else if x > hi { hi } else { x } }
+
+/// `a` to `b` by `f / 256` in every channel.
+@inline(always)
+@overflow(wrap)
+priv fn lerp1(a: u32, b: u32, f: u32) -> u32 {
+    let g = 256 - f
+    let rb = (((a & RB) * g + (b & RB) * f + HALF) >> 8) & RB
+    let ga = ((a >> 8) & RB) * g + ((b >> 8) & RB) * f + HALF
+    rb | (ga & 0xff00ff00)
+}

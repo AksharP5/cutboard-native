@@ -1,0 +1,67 @@
+/// Port of `element/src/ellipseArc.ts`.
+namespace shape
+
+const FULL_TURN: f64 = std.f64.PI * 2.0
+/// A sweep this close to a full turn would draw as a slit in the ellipse.
+const ARC_TOLERANCE: f64 = 1e-6
+
+/// Where an arc starts unless set otherwise: 12 o'clock.
+pub const DEFAULT_ELLIPSE_ARC_START: f64 = std.f64.PI * 3.0 / 2.0
+
+/// The arc an ellipse draws; all of it from the default start when none is set.
+pub fn get_ellipse_arc(e: model.Element) -> model.EllipseArc {
+    e.arc ?? model.EllipseArc { start: DEFAULT_ELLIPSE_ARC_START, sweep: FULL_TURN }
+}
+
+/// The scene point of an ellipse at one of its arc's angles.
+pub fn get_ellipse_arc_point(e: model.Element, angle: f64) -> geo.Point {
+    let rx = e.width / 2.0
+    let ry = e.height / 2.0
+    let center = geo.pt(e.x + rx, e.y + ry)
+    let (sin, cos) = std.f64.sin_cos(angle)
+    geo.point_rotate_rads(geo.pt(center.x + rx * cos, center.y + ry * sin), center, e.angle)
+}
+
+/// Whether the arc leaves some of its ellipse out, making it a wedge.
+pub fn is_partial_ellipse_arc(arc: model.EllipseArc) -> bool { arc.sweep < FULL_TURN - ARC_TOLERANCE }
+
+/// `isEllipseArcElement`: the wedge an element draws, or none for whole ellipses and other types.
+pub fn ellipse_wedge(e: model.Element) -> Option<model.EllipseArc> {
+    if !(e.ty is .Ellipse) { return .None }
+    match e.arc {
+        .Some(arc) => if is_partial_ellipse_arc(arc) { .Some(arc) } else { .None }
+        .None => .None
+    }
+}
+
+/// `isEllipseArcElement`.
+pub fn is_ellipse_arc_element(e: model.Element) -> bool { ellipse_wedge(e).is_some() }
+
+priv fn within_turn(angle: f64) -> f64 { (angle % FULL_TURN + FULL_TURN) % FULL_TURN }
+
+/// The arc with its start within a turn and its sweep within a full one, or none when it says nothing.
+pub fn normalize_ellipse_arc(arc: model.EllipseArc) -> Option<model.EllipseArc> {
+    if !std.f64.is_finite(arc.start) || !(arc.sweep > 0.0) { return .None }
+    let start = within_turn(arc.start)
+    if arc.sweep < FULL_TURN - ARC_TOLERANCE { return .Some(model.EllipseArc { start, sweep: arc.sweep }) }
+    if (start - DEFAULT_ELLIPSE_ARC_START).abs() < ARC_TOLERANCE { return .None }
+    .Some(model.EllipseArc { start, sweep: FULL_TURN })
+}
+
+/// The axes something is mirrored along.
+@derive(Copy, Eq, Show)
+pub struct Flip { pub x: bool = false, pub y: bool = false }
+
+/// The arc of a mirrored ellipse.
+pub fn flip_ellipse_arc(arc: model.EllipseArc, flip: Flip) -> Option<model.EllipseArc> {
+    let start = arc.start
+    if flip.x { start = std.f64.PI - start - arc.sweep }
+    if flip.y { start = -start - arc.sweep }
+    normalize_ellipse_arc(model.EllipseArc { start, sweep: arc.sweep })
+}
+
+/// Whether the arc takes in a parametric angle.
+pub fn ellipse_arc_includes_angle(arc: model.EllipseArc, angle: f64, tolerance: f64 = 1e-9) -> bool {
+    let from_start = within_turn(angle - arc.start)
+    from_start <= arc.sweep + tolerance || from_start >= FULL_TURN - tolerance
+}

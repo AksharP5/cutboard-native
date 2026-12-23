@@ -1,0 +1,118 @@
+/// Library items. Port of `LibraryItem` (`excalidraw/types.ts`).
+namespace model
+
+@derive(Copy, Eq, Show) pub enum LibraryStatus { Published, Unpublished }
+
+pub fn LibraryStatus.name(v: LibraryStatus) -> str {
+    match v {
+        .Published => "published"
+        .Unpublished => "unpublished"
+    }
+}
+
+pub fn LibraryStatus.parse(name: str) -> Option<LibraryStatus> {
+    match name {
+        "published" => .Some(.Published)
+        "unpublished" => .Some(.Unpublished)
+        _ => .None
+    }
+}
+
+pub struct LibraryItem {
+    /// Empty when the file has none, until `restore_library_items` assigns one.
+    pub id: str = ""
+    pub status: LibraryStatus = .Unpublished
+    pub elements: Vec<Element> = []
+    /// Epoch milliseconds; 0 when the file has none.
+    pub created: f64 = 0.0
+    pub name: Option<str> = .None
+    pub error: Option<str> = .None
+    pub extra: Vec<Extra> = []
+    /// The file's property order (`ITEM_*`); empty means the order new items are created in.
+    pub keys: Vec<u8> = []
+}
+
+pub const ITEM_STATUS: u8 = 0
+pub const ITEM_ELEMENTS: u8 = 1
+pub const ITEM_ID: u8 = 2
+pub const ITEM_CREATED: u8 = 3
+pub const ITEM_NAME: u8 = 4
+pub const ITEM_ERROR: u8 = 5
+pub const ITEM_EXTRA: u8 = 6
+pub const ITEM_KEYS: [str; 6] = ["status", "elements", "id", "created", "name", "error"]
+
+priv fn read_elements(mut r: ElementReader, src: [u8], mut p: std.json.Pull) -> Vec<Element> fails { std.json.Bad } {
+    let elements: Vec<Element> = []
+    p.enter_array()?
+    while p.next_elem_kind()? is .Some(kind) {
+        if kind is .Object { elements.push(r.read(src, mut p)?) } else { p.skip_value()? }
+    }
+    elements
+}
+
+/// Reads a version 1 item (an array of elements) or a version 2 item.
+priv fn read_library_item(
+    mut r: ElementReader, src: [u8], mut p: std.json.Pull, default_status: LibraryStatus,
+) -> LibraryItem fails { std.json.Bad } {
+    let item = LibraryItem { status: default_status }
+    if p.peek_kind()? is .Array {
+        item.elements = read_elements(mut r, src, mut p)?
+        return item
+    }
+    p.enter_object()?
+    while p.next_field_key()? is .Some(raw) {
+        let name = key_text(raw)
+        let kind = p.peek_kind()?
+        let key: u8 = match name {
+            "status" if kind is .Str => ITEM_STATUS
+            "elements" if kind is .Array => ITEM_ELEMENTS
+            "id" if kind is .Str => ITEM_ID
+            "created" if kind is .Number => ITEM_CREATED
+            "name" if kind is .Str => ITEM_NAME
+            "error" if kind is .Str => ITEM_ERROR
+            _ => ITEM_EXTRA
+        }
+        match key {
+            ITEM_STATUS => { item.status = LibraryStatus.parse(p.read_str()?) ?? default_status }
+            ITEM_ELEMENTS => { item.elements = read_elements(mut r, src, mut p)? }
+            ITEM_ID => { item.id = p.read_str()? }
+            ITEM_CREATED => { item.created = p.read_f64()? }
+            ITEM_NAME => { item.name = .Some(p.read_str()?) }
+            ITEM_ERROR => { item.error = .Some(p.read_str()?) }
+            _ => item.extra.push(Extra { key: move name, value: p.decode<std.json.Value>()? })
+        }
+        if key == ITEM_EXTRA || !item.keys.contains(key) { item.keys.push(key) }
+    }
+    item
+}
+
+priv fn push_library_item(mut w: ElementWriter, mut out: std.bytes.Bytes, item: LibraryItem, level: u64) {
+    let keys = item.keys.clone()
+    for key in [ITEM_STATUS, ITEM_ELEMENTS, ITEM_ID, ITEM_CREATED] {
+        if !keys.contains(key) { keys.push(key) }
+    }
+    if item.name.is_some() && !keys.contains(ITEM_NAME) { keys.push(ITEM_NAME) }
+    if item.error.is_some() && !keys.contains(ITEM_ERROR) { keys.push(ITEM_ERROR) }
+    let extras: u64 = 0
+    let first = true
+    out.push_byte('{')
+    for key in keys {
+        if key == ITEM_EXTRA {
+            push_extra(mut out, mut first, item.extra[extras], level + 1)
+            extras += 1
+            continue
+        }
+        if key == ITEM_NAME && item.name.is_none() || key == ITEM_ERROR && item.error.is_none() { continue }
+        push_key(mut out, mut first, ITEM_KEYS[key.to_u64()], level + 1)
+        match key {
+            ITEM_STATUS => std.json.push_str(mut out, item.status.name())
+            ITEM_ELEMENTS => push_elements(mut w, mut out, item.elements, level + 1)
+            ITEM_ID => std.json.push_str(mut out, item.id)
+            ITEM_CREATED => push_js_number(mut out, item.created)
+            ITEM_NAME => push_opt_str(mut out, item.name)
+            _ => push_opt_str(mut out, item.error)
+        }
+    }
+    push_newline(mut out, level)
+    out.push_byte('}')
+}

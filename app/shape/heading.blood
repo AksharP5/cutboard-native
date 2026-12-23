@@ -1,0 +1,89 @@
+/// Port of `element/src/heading.ts`.
+namespace shape
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Heading { Right, Down, Left, Up }
+
+/// The unit vector upstream represents a heading by.
+pub fn Heading.vector(h: Heading) -> geo.Point {
+    match h {
+        .Right => geo.pt(1.0, 0.0)
+        .Down => geo.pt(0.0, 1.0)
+        .Left => geo.pt(-1.0, 0.0)
+        .Up => geo.pt(0.0, -1.0)
+    }
+}
+
+/// `headingIsHorizontal`; its negation is `headingIsVertical`.
+pub fn Heading.is_horizontal(h: Heading) -> bool { h is .Right | .Left }
+
+/// `flipHeading`.
+pub fn Heading.flip(h: Heading) -> Heading {
+    match h {
+        .Right => .Left
+        .Down => .Up
+        .Left => .Right
+        .Up => .Down
+    }
+}
+
+pub fn vector_to_heading(v: geo.Point) -> Heading {
+    let abs_x = v.x.abs()
+    let abs_y = v.y.abs()
+    if v.x > abs_y { return .Right }
+    if v.x <= -abs_y { return .Left }
+    if v.y > abs_x { return .Down }
+    .Up
+}
+
+pub fn heading_for_point(p: geo.Point, o: geo.Point) -> Heading { vector_to_heading(p.sub(o)) }
+
+pub fn heading_for_point_is_horizontal(p: geo.Point, o: geo.Point) -> bool {
+    heading_for_point(p, o).is_horizontal()
+}
+
+/// `vectorCross(p - a, a - b)`.
+priv fn turn_at(p: geo.Point, a: geo.Point, b: geo.Point) -> f64 { geo.vector_cross(p.sub(a), a.sub(b)) }
+
+priv fn heading_for_point_from_diamond(e: model.Element, aabb: geo.Bounds, p: geo.Point) -> Heading {
+    let mid = geo.get_center_for_bounds(aabb)
+    // Rounded elements tolerance.
+    let shrink = 0.95
+    let top = geo.point_rotate_rads(geo.pt(e.x + e.width / 2.0, e.y), mid, e.angle).sub(mid).scale(shrink).add(mid)
+    let right = geo.point_rotate_rads(geo.pt(e.x + e.width, e.y + e.height / 2.0), mid, e.angle).sub(mid).scale(shrink).add(mid)
+    let bottom = geo.point_rotate_rads(geo.pt(e.x + e.width / 2.0, e.y + e.height), mid, e.angle).sub(mid).scale(shrink).add(mid)
+    let left = geo.point_rotate_rads(geo.pt(e.x, e.y + e.height / 2.0), mid, e.angle).sub(mid).scale(shrink).add(mid)
+
+    // Corners
+    if turn_at(p, top, right) <= 0.0 && turn_at(p, top, left) > 0.0 { return heading_for_point(top, mid) }
+    if turn_at(p, right, bottom) <= 0.0 && turn_at(p, right, top) > 0.0 { return heading_for_point(right, mid) }
+    if turn_at(p, bottom, left) <= 0.0 && turn_at(p, bottom, right) > 0.0 { return heading_for_point(bottom, mid) }
+    if turn_at(p, left, top) <= 0.0 && turn_at(p, left, bottom) > 0.0 { return heading_for_point(left, mid) }
+
+    // Sides
+    let from_mid = p.sub(mid)
+    let to_top = geo.vector_cross(from_mid, top.sub(mid))
+    let to_right = geo.vector_cross(from_mid, right.sub(mid))
+    let to_bottom = geo.vector_cross(from_mid, bottom.sub(mid))
+    let to_left = geo.vector_cross(from_mid, left.sub(mid))
+    let wide = e.width > e.height
+    if to_top <= 0.0 && to_right > 0.0 { return heading_for_point(if wide { top } else { right }, mid) }
+    if to_right <= 0.0 && to_bottom > 0.0 { return heading_for_point(if wide { bottom } else { right }, mid) }
+    if to_bottom <= 0.0 && to_left > 0.0 { return heading_for_point(if wide { bottom } else { left }, mid) }
+    heading_for_point(if wide { top } else { left }, mid)
+}
+
+/// The side of the element a point faces: four search cones around the centre of its box, or a diamond's corners
+/// and sides.
+pub fn heading_for_point_from_element(e: model.Element, aabb: geo.Bounds, p: geo.Point) -> Heading {
+    if e.ty is .Diamond { return heading_for_point_from_diamond(e, aabb, p) }
+    let mid = geo.get_center_for_bounds(aabb)
+    let top_left = geo.point_scale_from_origin(geo.pt(aabb.x1, aabb.y1), mid, 2.0)
+    let top_right = geo.point_scale_from_origin(geo.pt(aabb.x2, aabb.y1), mid, 2.0)
+    let bottom_left = geo.point_scale_from_origin(geo.pt(aabb.x1, aabb.y2), mid, 2.0)
+    let bottom_right = geo.point_scale_from_origin(geo.pt(aabb.x2, aabb.y2), mid, 2.0)
+    if geo.triangle_includes_point(top_left, top_right, mid, p) { return .Up }
+    if geo.triangle_includes_point(top_right, bottom_right, mid, p) { return .Right }
+    if geo.triangle_includes_point(bottom_right, bottom_left, mid, p) { return .Down }
+    .Left
+}

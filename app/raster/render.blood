@@ -1,0 +1,137 @@
+/// The renderer: display lists in, pixels out.
+namespace raster
+
+/// Keeps glyph masks, shadows and every working buffer between frames. One per window or export job.
+pub struct Renderer {
+    priv frame: Frame = Frame {}
+    priv tools: Tools = Tools {}
+    priv units: Vec<Unit> = []
+    priv scratch: Vec<Scratch> = []
+    priv pieces: Vec<IntRect> = []
+}
+
+pub fn Renderer.new() -> Renderer { Renderer {} }
+
+/// Draws `list` under `view` into the `damage` rectangles of `target` and touches nothing outside them. With
+/// `clear`, those pixels start as that color; without it the list is drawn over what is there. Redrawing any part of
+/// a picture gives the pixels a full redraw would. Work is spread over the caller's `Tasks`.
+pub fn Renderer.render<G: GlyphSource>(
+    mut r: Renderer, list: List, view: geo.Affine, mut target: Pixels, damage: [IntRect], clear: Option<Color>,
+    images: ImageStore, lists: ListStore, glyphs: G,
+) needs { std.tasks.Tasks } {
+    glyph_cache_trim(mut r.tools.glyphs)
+    shadow_cache_trim(mut r.tools.shadows)
+    disjoint(mut r.pieces, damage, target.rect())
+    for i in 0..r.pieces.len() { draw_piece(mut r, list, view, mut target, r.pieces[i], clear, images, lists, glyphs) }
+}
+
+/// Splits `rects` into parts that don't overlap, so nothing is blended twice.
+priv fn disjoint(mut out: Vec<IntRect>, rects: [IntRect], limit: IntRect) {
+    out.clear()
+    for given in rects {
+        let first = out.len()
+        let r = given.intersect(limit)
+        if r.is_empty() { continue }
+        out.push(r)
+        for k in 0..first {
+            let taken = out[k]
+            let i = first
+            while i < out.len() {
+                let p = out[i]
+                let hit = p.intersect(taken)
+                if hit.is_empty() {
+                    i += 1
+                    continue
+                }
+                out[i] = out[out.len() - 1]
+                out.truncate(out.len() - 1)
+                let parts = [
+                    IntRect { x: p.x, y: p.y, w: p.w, h: hit.y - p.y },
+                    IntRect { x: p.x, y: hit.y + hit.h, w: p.w, h: p.y + p.h - hit.y - hit.h },
+                    IntRect { x: p.x, y: hit.y, w: hit.x - p.x, h: hit.h },
+                    IntRect { x: hit.x + hit.w, y: hit.y, w: p.x + p.w - hit.x - hit.w, h: hit.h },
+                ]
+                for q in parts { if !q.is_empty() { out.push(q) } }
+            }
+        }
+    }
+}
+
+/// Below this much outlining or this many pixels, handing work to other threads costs more than it saves.
+priv const SMALL_WEIGHT: u64 = 3000
+priv const SMALL_AREA: u64 = 65536
+
+priv fn draw_piece<G: GlyphSource>(
+    mut r: Renderer, list: List, view: geo.Affine, mut target: Pixels, at: IntRect, clear: Option<Color>,
+    images: ImageStore, lists: ListStore, glyphs: G,
+) needs { std.tasks.Tasks } {
+    frame_reset(mut r.frame, at.w, at.h)
+    let all = Box { x0: 0, y0: 0, x1: at.w, y1: at.h }
+    let to = geo.Affine.translation(-at.x.to_f64(), -at.y.to_f64()).then_inner(view)
+    expand(mut r.frame, mut r.tools, list, NONE, to, Space { clip: all, open: all }, 1.0, images, lists, glyphs, 0)
+    let width = std.tasks.Tasks.width()
+    let used = share_jobs(mut r, if width > 1 && r.frame.weight > SMALL_WEIGHT { width * 4 } else { 1 })
+    let frame: view Frame = r.frame
+    let cache: view GlyphCache = r.tools.glyphs
+    let units: [Unit] = r.units.slice_mut(0, used)
+    std.tasks.par_for_chunks_mut(mut units, 1, { _i: u64, mut part: [Unit] => build_unit(mut part[0], frame, list, lists, cache) })
+
+    let reads = Reads { frame, units: r.units, glyphs: cache, shadows: r.tools.shadows, images }
+    let stride = target.width.to_u64() * 4
+    let rows = Rows { stride, x0: at.x.to_u64() }
+    let color: Option<u32> = if clear is .Some(c) { .Some(c.premultiplied()) } else { .None }
+    let from = at.y.to_u64() * stride
+    let picture: [u8] = target.data.slice_mut(from, from + at.h.to_u64() * stride)
+    let chunk = stride * BAND.to_u64()
+    if width <= 1 || (at.w.to_u64() * at.h.to_u64() < SMALL_AREA && r.frame.weight <= SMALL_WEIGHT) {
+        if r.scratch.is_empty() { r.scratch.push(Scratch {}) }
+        let s = std.mem.take(mut r.scratch[0])
+        let top: i32 = 0
+        while top < at.h {
+            let bottom = std.num.min(top + BAND, at.h)
+            draw_band(mut s, reads, mut picture[top.to_u64() * stride..bottom.to_u64() * stride], rows, Span { top, bottom }, color)
+            top = bottom
+        }
+        r.scratch[0] = move s
+        return
+    }
+    while r.scratch.len() < width { r.scratch.push(Scratch {}) }
+    let pool: std.sync.Channel<Scratch> = std.sync.Channel.new(r.scratch.len())
+    while r.scratch.try_pop() is .Some(s) { let _ = pool.try_send(move s) }
+    std.tasks.par_for_chunks_mut(mut picture, chunk, { i: u64, mut part: [u8] => pooled_band(pool, reads, i, mut part, rows, color) })
+    while pool.try_recv() is .Ok(s) { r.scratch.push(s) }
+    std.sync.Channel.release(move pool)
+}
+
+impl Default for Scratch { fn default() -> Scratch { Scratch {} } }
+
+priv fn pooled_band(pool: std.sync.Channel<Scratch>, r: Reads, i: u64, mut dst: [u8], rows: Rows, clear: Option<u32>) {
+    let s = if pool.try_recv() is .Ok(s) { s } else { Scratch {} }
+    let top = i.to_i32() * BAND
+    draw_band(mut s, r, mut dst, rows, Span { top, bottom: std.num.min(top + BAND, r.frame.h) }, clear)
+    let _ = pool.try_send(move s)
+}
+
+/// Splits the jobs into at most `parts` units of about equal weight and tells each draw where its edges will be.
+priv fn share_jobs(mut r: Renderer, parts: u64) -> u64 {
+    let share = r.frame.weight / parts + 1
+    let unit: u64 = 0
+    let from: u64 = 0
+    let sum: u64 = 0
+    let n = r.frame.jobs.len()
+    for j in 0..n {
+        let job = r.frame.jobs[j]
+        r.frame.draws[job.draw].unit = unit.to_u32()
+        r.frame.draws[job.draw].slot = (j - from).to_u32()
+        sum += job.weight.to_u64()
+        if sum >= share || j + 1 == n {
+            if r.units.len() <= unit { r.units.push(Unit {}) }
+            r.units[unit].from = from
+            r.units[unit].to = j + 1
+            from = j + 1
+            sum = 0
+            unit += 1
+        }
+    }
+    unit
+}
