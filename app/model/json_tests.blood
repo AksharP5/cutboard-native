@@ -24,7 +24,7 @@ test "documents are saved byte for byte as upstream saves them" {
     provide { std.sys.SystemFs, std.sys.SystemStdio } {
         let cases = field(fixture("json"), "documents")
         let ok = true
-        assert cases.len() == 90
+        assert cases.len() == 85
         for i in 0..cases.len() {
             let c = item(cases, i)
             let text = text_at(c, 0)
@@ -53,11 +53,15 @@ test "libraries are saved byte for byte as upstream saves them" {
 test "files that are neither documents nor libraries are refused" {
     provide { std.sys.SystemFs, std.sys.SystemStdio } {
         let cases = field(fixture("json"), "invalid")
+        let accepted: Vec<str> = []
         for i in 0..cases.len() {
             let text = text_at(cases, i)
-            let opened = true
-            try { let _ = read_file_contents(text, .Published)? } catch { InvalidFile {} => { opened = false } }
-            if opened { assert same("accepted", text, "") }
+            try {
+                let _ = read_file_contents(text, .Published)?
+                accepted.push(move text)
+            } catch { InvalidFile {} => {} }
         }
+        assert cases.len() == 10
+        assert std.text.join(accepted, ", ") == ""
     }
 }

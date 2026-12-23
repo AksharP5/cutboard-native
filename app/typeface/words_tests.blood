@@ -1,0 +1,42 @@
+namespace typeface
+
+test "words break where Unicode's test file breaks them" {
+    provide { std.sys.SystemFs } {
+        let file = std.sys.Fs.read_text("app/typeface/fixtures/word_breaks.txt")?
+        let report = Report {}
+        let seen: u64 = 0
+        for line in file.split("\n") {
+            if line.is_empty() || line.starts_with("#") { continue }
+            let text = std.bytes.Bytes.new()
+            let expected: Vec<u64> = []
+            for part in line.split(" ") {
+                if part == "÷" { expected.push(text.len()) } else if part != "×" { push_char(mut text, (std.num.parse_u64_radix(part, 16) ?? 0).to_u32()) }
+            }
+            let s = text.to_str() ?? ""
+            let got: Vec<u64> = [0]
+            while got[got.len() - 1] < s.len() { got.push(word_break(s, got[got.len() - 1], false)) }
+            seen += 1
+            if "${got}" != "${expected}" { note(mut report, "${line}: ${got}") }
+        }
+        assert "${report.wrong} of ${seen}${report.sample}" == "0 of ${seen}"
+    }
+}
+
+test "words around line breaks" {
+    let text = "one two\n\nthree  \n four"
+    let right: Vec<u64> = []
+    let at: u64 = 0
+    while at < text.len() {
+        at = next_word(text, at, false)
+        right.push(at)
+    }
+    assert "${right}" == "[3, 7, 8, 9, 14, 16, 22]"
+    let left: Vec<u64> = []
+    while at > 0 {
+        at = previous_word(text, at)
+        left.push(at)
+    }
+    assert "${left}" == "[18, 17, 16, 9, 8, 7, 4, 0]"
+    assert next_word("one  two", 0, true) == 5 && next_word("one  ", 0, true) == 5
+    assert word_at("one two", 7) == (4, 7) && word_at("", 0) == (0, 0) && word_at("a\n\nb", 2) == (2, 2)
+}

@@ -1,0 +1,315 @@
+/// Opens documents of any age or origin: every element in today's schema, unique ids, valid order, and arrows, labels
+/// and frames that agree with each other. Port of `restoreElements`, `bumpElementVersions` and `restoreLibraryItems`
+/// of `excalidraw/data/restore.ts`.
+namespace model
+
+@derive(Copy)
+pub struct RestoreOptions {
+    /// Measure texts again and refit sticky notes. For documents whose text sizes cannot be trusted.
+    pub refresh_dimensions: bool = false
+    /// Mend links between elements; without it only elements themselves are restored.
+    pub repair_bindings: bool = false
+    /// Mark empty texts and elements too small to see as deleted.
+    pub delete_invisible_elements: bool = false
+}
+
+/// `restoreElements`. `existing` is the scene the elements go into: legacy arrows may be bound to elements there, and
+/// deletions outnumber the versions there.
+pub fn restore_elements(
+    move elements: Vec<Element>, existing: Scene, options: RestoreOptions, mut env: Env,
+) -> Vec<Element> needs { RestoreGeometry } {
+    let targets = legacy_binding_targets(elements)
+    let restored: Vec<Element> = Vec.with_capacity(elements.len())
+    let ids: Set<str> = Set.new()
+    for given_element in move elements {
+        let e = move given_element
+        let vanishes = options.delete_invisible_elements && is_invisibly_small_element(e)
+        let local_version: Option<u64> = if vanishes && e.id != "" { version_of(existing, e.id) } else { .None }
+        if !restore_element(mut e, targets, existing, options.delete_invisible_elements, mut env) { continue }
+        if vanishes {
+            bump_version(mut e, mut env, local_version)
+            drop_raw(mut e, KEY_IS_DELETED)
+            e.is_deleted = true
+        }
+        if ids.contains(e.id) { e.id = env.random_id() }
+        ids.insert(e.id.clone())
+        restored.push(move e)
+    }
+    sync_invalid_indices(mut restored, mut env)
+    if !options.repair_bindings { return restored }
+    let scene = Scene.new(move restored)
+    repair_links(mut scene, options.refresh_dimensions)
+    restore_sticky_notes(mut scene, options.refresh_dimensions)
+    repair_bound_text_element_order(mut scene, mut env)
+    repair_elbow_arrows(mut scene)
+    std.mem.take(mut scene.elements)
+}
+
+priv fn version_of(scene: Scene, id: str) -> Option<u64> {
+    if scene.get_any(id) is .Some(e) { .Some(e.version) } else { .None }
+}
+
+/// Below this many pixels an arrow between two points cannot be seen.
+pub const INVISIBLY_SMALL_ELEMENT_SIZE: f64 = 0.1
+
+/// `isInvisiblySmallElement`.
+pub fn is_invisibly_small_element(e: Element) -> bool {
+    if e.is_linear() || e.ty is .Freedraw {
+        let n = if e.raw_field(KEY_POINTS) is .Some(raw) { if raw.is_array() { raw.len() } else { return raw.is_str() } } else { e.points.len() }
+        if n < 2 { return true }
+        return n == 2 && e.ty is .Arrow && e.points.len() == 2 &&
+            geo.points_equal(e.points[0], e.points[1], INVISIBLY_SMALL_ELEMENT_SIZE)
+    }
+    if e.raw_field(KEY_WIDTH).is_some() || e.raw_field(KEY_HEIGHT).is_some() { return false }
+    e.width == 0.0 && e.height == 0.0 && e.has_key(KEY_WIDTH) && e.has_key(KEY_HEIGHT)
+}
+
+/// Frames, containers, labels and arrow targets that are gone, or that only one side knows of.
+priv fn repair_links(mut scene: Scene, refresh_dimensions: bool) needs { RestoreGeometry } {
+    for i in 0..scene.elements.len() {
+        repair_frame_membership(mut scene, i)
+        if scene.elements[i].ty is .Text && is_named(scene.elements[i], KEY_CONTAINER_ID) {
+            repair_bound_element(mut scene, i)
+        } else {
+            repair_container_element(mut scene, i)
+        }
+        if refresh_dimensions && scene.elements[i].ty is .Text && !is_sticky_note_bound_text(scene.elements[i], scene) {
+            if RestoreGeometry.refresh_text_dimensions(scene.elements[i], scene) is .Some(update) {
+                let _ = apply_update(mut scene.elements[i], update)
+            }
+        }
+        if !scene.elements[i].is_linear() { continue }
+        for end in [ArrowEnd.Start, ArrowEnd.End] {
+            let target = binding_target(scene.elements[i], end)
+            if scene.elements[i].ty is .Arrow && scene.position(target).is_some() { continue }
+            put_binding(mut scene.elements[i], end, .None)
+        }
+    }
+}
+
+/// Whether the nullable id at `key` is set, if only to something that is no id.
+priv fn is_named(e: Element, key: u8) -> bool { given(e, 1 << key.to_u64(), key) is .Truthy }
+
+/// `repairFrameMembership`.
+priv fn repair_frame_membership(mut scene: Scene, i: u64) {
+    if !is_named(scene.elements[i], KEY_FRAME_ID) { return }
+    if scene.elements[i].frame_id is .Some(id) {
+        if scene.position(id).is_some() { return }
+    }
+    drop_raw(mut scene.elements[i], KEY_FRAME_ID)
+    scene.elements[i].frame_id = .None
+}
+
+/// `repairBoundElement`: the text at `i` turns with its container, which knows of it.
+priv fn repair_bound_element(mut scene: Scene, i: u64) {
+    let at: Option<u64> = if scene.elements[i].container_id is .Some(id) { scene.position(id) } else { .None }
+    drop_raw(mut scene.elements[i], KEY_ANGLE)
+    let .Some(container) = at else {
+        scene.elements[i].angle = 0.0
+        drop_raw(mut scene.elements[i], KEY_CONTAINER_ID)
+        scene.elements[i].container_id = .None
+        return
+    }
+    scene.elements[i].angle = if scene.elements[container].ty is .Arrow { 0.0 } else { scene.elements[container].angle }
+    if scene.elements[i].is_deleted { return }
+    let id = scene.elements[i].id.clone()
+    if bound_ids(scene.elements[container]).contains(id) { return }
+    let entry = BoundElement { id: move id, ty: .Text, type_first: true }
+    push_bound_element(mut scene.elements[container], move entry)
+}
+
+/// The ids in `boundElements`, one per entry; empty for an entry without one.
+priv fn bound_ids(e: Element) -> Vec<str> {
+    if e.raw_field(KEY_BOUND_ELEMENTS) is .Some(raw) {
+        let ids: Vec<str> = []
+        if raw.is_array() {
+            for i in 0..raw.len() {
+                let id: Option<str> = if raw.at_view(i) is .Some(entry) { text_value(entry.get_view("id")) } else { .None }
+                ids.push(id ?? "")
+            }
+        }
+        return ids
+    }
+    if e.bound_elements is .Some(items) { return [item.id.clone() for item in items] }
+    []
+}
+
+priv fn push_bound_element(mut e: Element, move entry: BoundElement) {
+    if e.raw_field(KEY_BOUND_ELEMENTS) is .Some(raw) {
+        if !raw.is_array() { return }
+        let list = std.buf.new<std.json.Value>()
+        for i in 0..raw.len() {
+            if raw.at_view(i) is .Some(v) { list.push(v.to_owned()) }
+        }
+        let o = std.json.object()
+        o.push("type", .Str { value: entry.ty.name() })
+        o.push("id", .Str { value: entry.id.clone() })
+        list.push(o.finish())
+        set_raw(mut e, KEY_BOUND_ELEMENTS, .List { items: move list })
+        return
+    }
+    let items = std.mem.take(mut e.bound_elements) ?? []
+    items.push(move entry)
+    e.bound_elements = .Some(move items)
+}
+
+/// `repairContainerElement`: keeps each live bound element once, and claims labels that name no container.
+priv fn repair_container_element(mut scene: Scene, i: u64) {
+    let ids = bound_ids(scene.elements[i])
+    if ids.is_empty() { return }
+    let seen: Set<str> = Set.new()
+    let kept: Vec<u64> = []
+    for k in 0..ids.len() {
+        let .Some(bound) = scene.position(ids[k]) else { continue }
+        if seen.contains(ids[k]) { continue }
+        seen.insert(ids[k].clone())
+        if scene.elements[bound].is_deleted { continue }
+        kept.push(k)
+        if scene.elements[bound].ty is .Text && !is_named(scene.elements[bound], KEY_CONTAINER_ID) {
+            let id = scene.elements[i].id.clone()
+            scene.elements[bound].container_id = .Some(move id)
+        }
+    }
+    if kept.len() < ids.len() { keep_bound_elements(mut scene.elements[i], kept) }
+}
+
+priv fn keep_bound_elements(mut e: Element, kept: Vec<u64>) {
+    if e.raw_field(KEY_BOUND_ELEMENTS) is .Some(raw) {
+        let list = std.buf.new<std.json.Value>()
+        for k in kept {
+            if raw.at_view(k) is .Some(v) { list.push(v.to_owned()) }
+        }
+        set_raw(mut e, KEY_BOUND_ELEMENTS, .List { items: move list })
+        return
+    }
+    let items = std.mem.take(mut e.bound_elements) ?? []
+    e.bound_elements = .Some([items[k].clone() for k in kept])
+}
+
+/// `restoreStickyNotes`: one ink for a note and its label, a base font size on labels only, and a layout that fits.
+priv fn restore_sticky_notes(mut scene: Scene, refresh_dimensions: bool) needs { RestoreGeometry } {
+    for i in 0..scene.elements.len() {
+        if !(scene.elements[i].ty is .Text) || scene.elements[i].is_deleted { continue }
+        let at: Option<u64> = if scene.elements[i].container_id is .Some(id) { scene.position(id) } else { .None }
+        let note = at ?? scene.elements.len()
+        if note == scene.elements.len() || !(scene.elements[note].ty is .StickyNote) {
+            scene.elements[i].base_font_size = .None
+            continue
+        }
+        let label_is_clear = is_transparent(scene.elements[i].stroke_color)
+        let ink = normalize_sticky_note_stroke_color(if label_is_clear { scene.elements[note].stroke_color } else { scene.elements[i].stroke_color })
+        let size = scene.elements[i].base_font_size ?? scene.elements[i].font_size
+        scene.elements[i].base_font_size = .Some(normalize_sticky_note_font_size(size))
+        scene.elements[i].stroke_color = ink.clone()
+        scene.elements[note].stroke_color = move ink
+    }
+    if !refresh_dimensions { return }
+    for i in 0..scene.elements.len() {
+        if !(scene.elements[i].ty is .StickyNote) || scene.elements[i].is_deleted { continue }
+        let layout = RestoreGeometry.sticky_note_layout(scene.elements[i], scene)
+        let label: Option<u64> = if get_bound_text_element_id(scene.elements[i]) is .Some(id) { scene.position(id) } else { .None }
+        let _ = apply_update(mut scene.elements[i], layout.note)
+        if layout.label is .Some(update) {
+            if label is .Some(at) { let _ = apply_update(mut scene.elements[at], update) }
+        }
+    }
+}
+
+/// `repairBoundTextElementOrder`: puts labels right after their containers, which keep their own indices.
+priv fn repair_bound_text_element_order(mut scene: Scene, mut env: Env) {
+    let as_is: Vec<u64> = [i for i in 0..scene.elements.len()]
+    let order = normalize_bound_elements_order(scene.elements, as_is)
+    let moved: Set<str> = Set.new()
+    let reordered = false
+    for i in 0..order.len() {
+        let at = order[i]
+        if at == i { continue }
+        reordered = true
+        if scene.elements[at].ty is .Text && scene.elements[at].container_id.is_some() { moved.insert(scene.elements[at].id.clone()) }
+    }
+    if !reordered { return }
+    permute(mut scene.elements, order)
+    if !moved.is_empty() { sync_moved_indices(mut scene.elements, moved, mut env) }
+    scene.reindex()
+}
+
+/// Routes unbound elbow arrows with slanted segments again, and resets ones that fled from the shape both their ends
+/// are bound to.
+priv fn repair_elbow_arrows(mut scene: Scene) needs { RestoreGeometry } {
+    for i in 0..scene.elements.len() {
+        if !scene.elements[i].is_elbow_arrow() { continue }
+        if !scene.elements[i].is_bound_arrow() {
+            if validate_elbow_points(scene.elements[i].points) { continue }
+            if RestoreGeometry.route_elbow_arrow(scene.elements[i], scene) is .Some(update) {
+                let _ = apply_update(mut scene.elements[i], update)
+                for key in [KEY_FIXED_SEGMENTS, KEY_START_IS_SPECIAL, KEY_END_IS_SPECIAL] { add_key(mut scene.elements[i], key) }
+            }
+            continue
+        }
+        let start = binding_target(scene.elements[i], .Start)
+        if start != binding_target(scene.elements[i], .End) { continue }
+        let .Some(target) = scene.position(start) else { continue }
+        let flees = false
+        for p in scene.elements[i].points {
+            if p.x.abs() > 1e6 || p.y.abs() > 1e6 { flees = true }
+        }
+        if !flees { continue }
+        let box = scene.elements[target].bounds_unrotated()
+        let width = scene.elements[target].width
+        let height = scene.elements[target].height
+        scene.elements[i].x = box.x1 + width / 2.0
+        scene.elements[i].y = box.y1 - 5.0
+        scene.elements[i].width = width
+        scene.elements[i].height = height
+        scene.elements[i].points = [
+            geo.pt(0.0, 0.0), geo.pt(0.0, -10.0), geo.pt(width / 2.0 + 5.0, -10.0), geo.pt(width / 2.0 + 5.0, height / 2.0 + 5.0),
+        ]
+    }
+}
+
+/// `validateElbowPoints`: whether every segment runs along an axis, give or take a pixel.
+pub fn validate_elbow_points(points: [geo.Point], tolerance: f64 = 1.0) -> bool {
+    for i in 1..points.len() {
+        let slants = (points[i].x - points[i - 1].x).abs() >= tolerance && (points[i].y - points[i - 1].y).abs() >= tolerance
+        if slants { return false }
+    }
+    true
+}
+
+/// `bumpElementVersions`: raises elements above other edits of theirs in `local`, so that they win over them.
+pub fn bump_element_versions(mut elements: Vec<Element>, local: Scene, mut env: Env) {
+    for i in 0..elements.len() {
+        let newer: Option<u64> = if local.get_any(elements[i].id) is .Some(e) {
+            let differs = e.version == elements[i].version && e.version_nonce != elements[i].version_nonce
+            if e.version > elements[i].version || differs { Option.Some(e.version) } else { .None }
+        } else {
+            .None
+        }
+        if newer is .Some(version) { bump_version(mut elements[i], mut env, .Some(version)) }
+    }
+}
+
+/// `restoreLibraryItems`: restored items with an id and a date; ones with nothing in them are dropped. Items of either
+/// version come from `read_library`, which already gave them a status.
+pub fn restore_library_items(move items: Vec<LibraryItem>, mut env: Env) -> Vec<LibraryItem> needs { RestoreGeometry } {
+    let restored: Vec<LibraryItem> = []
+    let nothing = Scene {}
+    for given_item in move items {
+        let item = move given_item
+        let is_new_schema = !item.keys.is_empty()
+        if item.id == "" { item.id = env.random_id() }
+        if item.created == 0.0 { item.created = env.now }
+        if is_new_schema {
+            for key in [ITEM_ID, ITEM_STATUS, ITEM_CREATED] {
+                if !item.keys.contains(key) { item.keys.push(key) }
+            }
+        }
+        let elements = std.mem.take(mut item.elements)
+        elements = restore_elements(move elements, nothing, RestoreOptions {}, mut env)
+        elements.retain { e => !e.is_deleted }
+        if elements.is_empty() { continue }
+        item.elements = move elements
+        restored.push(move item)
+    }
+    restored
+}
