@@ -1,0 +1,181 @@
+/**
+ * What jsdom has not got: files on a disk, pictures, the clipboard of the system and the network. `replay.test.tsx`
+ * puts these in the place of the browser's; the current step of the script says what they answer.
+ */
+import { deflateSync } from "node:zlib";
+
+/** `data` is base64. With a `path` the browser knows where the file is and can save to it. */
+export type TestFile = { name: string; type: string; data: string; path?: string };
+
+/** What the person and the system answer while a step runs. */
+export type Answers = {
+  files?: TestFile[];
+  /** where to save; without it the dialog is cancelled */
+  path?: string;
+  /** whether to replace the drawing */
+  confirm?: boolean;
+  /** pictures on the web, by address */
+  web?: Record<string, TestFile>;
+  clipboardFails?: boolean;
+  /** why a file can't be written */
+  saveFails?: string;
+};
+
+export const world: { answers: Answers; out: unknown[] } = { answers: {}, out: [] };
+
+const crcTable = Array.from({ length: 256 }, (_, n) => {
+  let c = n;
+  for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+  return c >>> 0;
+});
+
+const chunk = (type: string, data: Uint8Array) => {
+  const out = Buffer.alloc(12 + data.length);
+  out.writeUInt32BE(data.length, 0);
+  out.write(type, 4, "latin1");
+  out.set(data, 8);
+  let crc = 0xffffffff;
+  for (const byte of out.subarray(4, 8 + data.length)) crc = crcTable[(crc ^ byte) & 255]! ^ (crc >>> 8);
+  out.writeUInt32BE((crc ^ 0xffffffff) >>> 0, 8 + data.length);
+  return out;
+};
+
+/** A grey picture. `shade` tells files of the same size apart. */
+export const png = (width: number, height: number, shade = 128): Buffer => {
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(width, 0);
+  header.writeUInt32BE(height, 4);
+  header.set([8, 0, 0, 0, 0], 8);
+  const rows = Buffer.alloc((width + 1) * height, shade);
+  for (let y = 0; y < height; y++) rows[y * (width + 1)] = 0;
+  return Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk("IHDR", header), chunk("IDAT", deflateSync(rows)), chunk("IEND", new Uint8Array()),
+  ]);
+};
+
+const nameOf = (path: string) => path.split("/").at(-1)!;
+const handleOf = (path: string) => ({ kind: "file", name: nameOf(path), path, getFile: async () => new File([], nameOf(path)) });
+
+export const fileOf = ({ name, type, data, path }: TestFile): File => {
+  const file = new File([Buffer.from(data, "base64")], name, { type });
+  return path ? Object.assign(file, { handle: handleOf(path) }) : file;
+};
+
+const RANDOM = new Set(["seed", "versionNonce", "updated", "created", "lastRetrieved"]);
+
+/** Without what is random, or a clock. */
+export const withoutRandom = (value: unknown): unknown => {
+  if (Array.isArray(value)) return value.map(withoutRandom);
+  if (!value || typeof value !== "object") return value;
+  return Object.fromEntries(Object.entries(value).filter(([key]) => !RANDOM.has(key)).map(([key, item]) => [key, withoutRandom(item)]));
+};
+
+/** JSON as a value, so that it is compared without its order and spaces. */
+export const readable = (content: string): unknown => {
+  try {
+    const value: unknown = JSON.parse(content);
+    return value && typeof value === "object" ? withoutRandom(value) : content;
+  } catch {
+    return content;
+  }
+};
+
+const aborted = () => Object.assign(new Error("cancelled"), { name: "AbortError" });
+
+/** `browser-fs-access` */
+export const fileSystem = {
+  supported: true,
+  fileOpen: async ({ multiple }: { multiple?: boolean }) => {
+    world.out.push({ asked: "open" });
+    const { files = [] } = world.answers;
+    if (!files.length) throw aborted();
+    return multiple ? files.map(fileOf) : fileOf(files[0]!);
+  },
+  fileSave: async (content: Blob | Promise<Blob>, options: { fileName: string }, handle: { path: string; name: string } | null) => {
+    if (!handle) world.out.push({ asked: options.fileName });
+    const path = handle?.path ?? world.answers.path;
+    if (!path) {
+      await content;
+      throw aborted();
+    }
+    const blob = await content;
+    if (world.answers.saveFails) throw new Error(world.answers.saveFails);
+    const isText = !blob.type.startsWith("image/");
+    world.out.push({ written: path, content: isText ? readable(await blob.text()) : blob.type });
+    return handle ?? handleOf(path);
+  },
+};
+
+const sizeOf = (url: string): { width: number; height: number } | null => {
+  const [head, body] = url.split(/,(.*)/s) as [string, string];
+  const bytes = head.endsWith(";base64") ? Buffer.from(body, "base64") : Buffer.from(decodeURIComponent(body));
+  if (head.includes("svg")) {
+    const svg = bytes.toString("utf8");
+    const side = (name: string) => Number(new RegExp(`<svg[^>]*\\s${name}="([\\d.]+)`).exec(svg)?.[1]);
+    return side("width") && side("height") ? { width: side("width"), height: side("height") } : null;
+  }
+  return bytes.length > 45 && bytes.toString("latin1", 1, 4) === "PNG" ? { width: bytes.readUInt32BE(16), height: bytes.readUInt32BE(20) } : null;
+};
+
+/** jsdom never loads the source of an `Image`. */
+const urls = new Map<string, Blob>();
+export class LoadingImage extends window.Image {
+  private url = "";
+  // `src` and the natural size are getters of the prototype, which a field would not cover.
+  override set src(url: string) {
+    this.url = url;
+    void (async () => {
+      const blob = urls.get(url);
+      const size = sizeOf(blob ? `data:${blob.type};base64,${Buffer.from(await blob.arrayBuffer()).toString("base64")}` : url);
+      if (size) {
+        Object.defineProperty(this, "naturalWidth", { value: size.width });
+        Object.defineProperty(this, "naturalHeight", { value: size.height });
+        this.onload?.(new Event("load"));
+      } else {
+        this.onerror?.(new Event("error"));
+      }
+    })();
+  }
+  override get src() { return this.url; }
+}
+export const objectUrls = {
+  createObjectURL: (blob: Blob) => {
+    const url = `blob:${urls.size}`;
+    urls.set(url, blob);
+    return url;
+  },
+  revokeObjectURL: () => {},
+};
+
+/** `image-blob-reduce`: the size it would give, without the picture. */
+export const reducer = {
+  default: () => ({
+    toBlob: async (file: File, { max }: { max: number }) => {
+      const { width, height } = sizeOf(`data:${file.type};base64,${Buffer.from(await file.arrayBuffer()).toString("base64")}`)!;
+      const scale = max / Math.max(width, height);
+      return new Blob([png(Math.round(width * scale), Math.round(height * scale))], { type: file.type });
+    },
+  }),
+};
+
+/** `navigator.clipboard` */
+export const clipboard = {
+  readText: async () => "",
+  writeText: async (text: string) => {
+    if (world.answers.clipboardFails) throw new Error("not allowed");
+    world.out.push({ copied: readable(text) });
+  },
+  write: async ([item]: { data: Record<string, Blob | Promise<Blob>> }[]) => {
+    for (const [type, content] of Object.entries(item!.data)) {
+      await content;
+      if (world.answers.clipboardFails) throw new Error("not allowed");
+      world.out.push({ copied: type });
+    }
+  },
+};
+
+export const fetchPicture = async (url: string) => {
+  const file = world.answers.web?.[url];
+  if (!file) throw new TypeError("Failed to fetch");
+  return { ok: true, status: 200, blob: async () => fileOf(file), headers: new Headers({ "Content-Type": file.type }) };
+};
