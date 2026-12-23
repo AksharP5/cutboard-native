@@ -33,7 +33,7 @@ def emoji(source):
     subsetter = subset.Subsetter(options)
     subsetter.populate(text="😀👍🏽🇺🇸❤️")
     subsetter.subset(font)
-    subset.save_font(font, out / "bitmaps.ttf", options)
+    subset.save_font(font, out / "NotoColorEmoji.ttf", options)
 
 
 def polygon(points):
