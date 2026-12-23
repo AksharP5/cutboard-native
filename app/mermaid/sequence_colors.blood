@@ -1,0 +1,55 @@
+/// The colors that can start a sequence diagram's box title. Port of Pele's `diagrams/sequence/colors.ts`.
+namespace mermaid
+
+/// Words that are colors in CSS besides those `is_css_color` knows, with those that no longer mean one.
+const MORE_COLOR_WORDS: str = " darkgrey darkslategrey dimgrey grey lightgrey lightslategrey slategrey transparent currentcolor inherit initial unset revert activeborder activecaption appworkspace background buttonhighlight buttonshadow captiontext inactiveborder inactivecaption inactivecaptiontext infobackground infotext menu menutext scrollbar threeddarkshadow threedface threedhighlight threedlightshadow threedshadow window windowframe windowtext "
+
+@derive(Copy, Eq)
+enum ColorTerm { Bad, Number, Percent, Angle, None }
+
+priv fn color_term(term: str) -> ColorTerm {
+    if std.text.lower(term) == "none" { return .None }
+    let .Some(m) = rx(RE_CSS_NUMBER, "i").find(term) else { return .Bad }
+    match m.text(term, 1) {
+        "" => .Number
+        "%" => .Percent
+        _ => .Angle
+    }
+}
+
+priv fn is_color_function(color: str) -> bool {
+    let .Some(m) = rx("^(rgb|hsl)a?\\(([^)]*)\\)$$").find(color) else { return false }
+    if units(color) > 120 { return false }
+    let hsl = m.text(color, 1) == "hsl"
+    let inner = trim(m.text(color, 2))
+    let legacy = inner.contains(",")
+    let parts: Vec<ColorTerm> = []
+    let alpha: Option<ColorTerm> = .None
+    if legacy {
+        for part in split(inner, ",") { parts.push(color_term(trim(part))) }
+        if parts.len() == 4 {
+            alpha = .Some(parts[3])
+            parts.truncate(3)
+        }
+    } else {
+        let slash = split(inner, "/")
+        if slash.len() > 2 { return false }
+        for part in rx("\\s+").split(trim(slash[0])) { parts.push(color_term(part)) }
+        if slash.len() == 2 { alpha = .Some(color_term(trim(slash[1]))) }
+    }
+    if parts.len() != 3 { return false }
+    if alpha is .Some(a) { if !(a is .Number | .Percent) && (legacy || a != .None) { return false } }
+    if legacy {
+        if hsl { return parts[0] is .Number | .Angle && parts[1] == .Percent && parts[2] == .Percent }
+        return parts[0] is .Number | .Percent && parts[1] == parts[0] && parts[2] == parts[0]
+    }
+    for i in 0..parts.len() { if !(parts[i] is .Number | .None) && parts[i] != (if hsl && i == 0 { ColorTerm.Angle } else { .Percent }) { return false } }
+    true
+}
+
+/// Whether the first word of a box's title is its color.
+priv fn is_box_color(color: str) -> bool {
+    if color.contains("(") { return is_color_function(color) }
+    let name = std.text.lower(color)
+    is_word_in(DARK_NAMES, name) || is_word_in(LIGHT_NAMES, name) || is_word_in(SYSTEM_COLORS, name) || is_word_in(MORE_COLOR_WORDS, name)
+}

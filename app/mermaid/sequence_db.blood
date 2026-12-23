@@ -1,0 +1,232 @@
+/// What a sequence diagram's statements say. Port of Pele's `diagrams/sequence/db.ts` and `types.ts`. Links and the like that a participant's
+/// menu would hold are read past, as nothing here opens such a menu.
+namespace mermaid
+
+/// A text, and whether it asks to be wrapped or not to be.
+pub struct SeqText { pub text: str, pub wrap: Option<bool> = .None }
+
+@derive(Copy, Eq)
+pub enum SeqHead { None, Arrow, Cross, Open, HalfSolid, HalfStick }
+
+/// How a message's line is drawn. Its heads are at the receiver, at the sender only (the reverse arrows), or at both.
+@derive(Copy, Eq)
+pub struct SeqLine { pub dotted: bool, pub head: SeqHead, pub at_start: bool = false, pub at_end: bool = true, pub bottom: bool = false }
+
+@derive(Copy, Eq)
+pub enum SeqPlacement { Left, Right, Over }
+
+/// Which ends of a message are drawn as a circle on the lifeline.
+@derive(Copy, Eq, Default)
+pub struct SeqCircles { pub from: bool = false, pub to: bool = false }
+
+/// `spec.start || current`: 0 stands for a number that isn't given.
+@derive(Copy)
+pub struct SeqNumbering { pub start: f64 = 0.0, pub step: f64 = 0.0, pub visible: bool }
+
+pub enum SeqKind {
+    Line(SeqLine)
+    Note(SeqPlacement)
+    ActiveStart
+    ActiveEnd
+    /// One end of a message is a circle on the lifeline.
+    Central
+    /// The start of a block: `loop`, `alt`, `opt`, `par`, `critical`, `break` or `rect`.
+    Open(str)
+    Divide
+    Shut
+    Autonumber(SeqNumbering)
+}
+
+pub struct SeqMessage {
+    pub kind: SeqKind
+    pub from: Option<str> = .None
+    pub to: Option<str> = .None
+    pub text: str = ""
+    pub wrap: bool = false
+    pub circles: SeqCircles = SeqCircles {}
+}
+
+pub struct SeqBox { pub name: Option<str>, pub wrap: bool, pub fill: str, pub actors: Vec<str> = [] }
+
+pub struct SeqActor {
+    /// The place of its box, `NONE` outside all.
+    pub in_box: u64
+    pub description: str
+    pub wrap: bool
+    pub kind: str
+    /// The class its `properties` give it.
+    pub class: Option<str> = .None
+}
+
+@derive(Default)
+pub struct SeqDb {
+    /// Participants in the order they were first mentioned.
+    pub ids: Vec<str> = []
+    pub actors: Map<str, SeqActor> = Map.new()
+    /// The number of messages before a participant is created, and before it is destroyed.
+    pub created: Map<str, u64> = Map.new()
+    pub destroyed: Map<str, u64> = Map.new()
+    pub boxes: Vec<SeqBox> = []
+    pub messages: Vec<SeqMessage> = []
+    pub title: str = ""
+    pub acc: Accessible = Accessible {}
+    auto_wrap: bool = false
+    current_box: u64 = NONE
+    last_created: str = ""
+    last_destroyed: str = ""
+    active: Map<str, u64> = Map.new()
+}
+
+/// A participant as a statement gives it. `kind` is absent when a message merely mentions it.
+struct SeqMention { id: str, description: Option<SeqText> = .None, kind: Option<str> = .None, config: Option<str> = .None }
+
+/// A statement that has been read. The grammar applies them only once it has read them all.
+enum SeqStep {
+    Mention(SeqMention)
+    Create(SeqMention)
+    Destroy(str)
+    Message(str, str, SeqText, SeqLine, SeqCircles)
+    Note(str, str, SeqText, SeqPlacement)
+    Properties(str, str)
+    OpenBox(SeqBox)
+    ShutBox
+    /// Anything about one participant or none: an activation, a block's start, divider or end, or `autonumber`.
+    Signal(SeqKind, str, SeqText)
+}
+
+priv fn no_text() -> SeqText { SeqText { text: "" } }
+
+fn read_seq_text(raw: str) -> SeqText {
+    let text = trim(raw)
+    let m = rx("^:?(no)?wrap:").find(text)
+    if m is .Some(f) { return SeqText { text: trim(text[f.end()..]), wrap: .Some(f.text(text, 1).is_empty()) } }
+    SeqText { text }
+}
+
+/// Splits a box line into a leading color and the rest. A line that holds a line terminator outside the gap before the parenthesis of a color
+/// function has neither.
+priv fn split_box(line: str) -> (str, str) {
+    let terminator = rx("[\\r\\u2028\\u2029]")
+    if rx("^(?:rgba?|hsla?)\\s*\\(").find(line) is .Some(f) {
+        let close = last_index_of(line, ")")
+        if close >= f.end().to_i64() {
+            if terminator.test(line[f.end()..]) { return ("", "") }
+            return (line[..close.to_u64() + 1].clone(), line[close.to_u64() + 1..].clone())
+        }
+    }
+    if terminator.test(line) { return ("", "") }
+    let k: u64 = 0
+    while is_word(at(line, k)) { k += 1 }
+    (line[..k].clone(), line[k..].clone())
+}
+
+fn SeqDb.read_box(db: SeqDb, line: str) -> SeqBox {
+    let (head, rest) = split_box(line)
+    let color = if head.is_empty() { "transparent" } else { trim(head) }
+    let title = trim(rest)
+    if !is_box_color(color) {
+        color = "transparent"
+        title = trim(line)
+    }
+    let t = read_seq_text(title)
+    SeqBox { name: if t.text.is_empty() { .None } else { .Some(t.text.clone()) }, wrap: t.wrap ?? db.auto_wrap, fill: color }
+}
+
+fn SeqDb.add_actor(mut db: SeqDb, m: SeqMention) fails { Fault } {
+    let description = m.description.clone()
+    let kind = m.kind.clone()
+    if m.config is .Some(config) {
+        let parsed = try parse_yaml(if config.contains("\n") { "$config\n" } else { "{\n$config\n}" })
+        match move parsed {
+            .Err(e) => fail plain_fault("Config of participant \"${m.id}\" is not valid YAML. ${e.message}")
+            .Ok(doc) => {
+                if !(doc.get("type") is .Null) { kind = .Some(doc.get("type").show()) }
+                let plain = if description is .Some(d) { d.text == m.id } else { true }
+                if doc.get("alias").truthy() && plain { description = .Some(SeqText { text: doc.get("alias").show(), wrap: if description is .Some(d) { d.wrap } else { .None } }) }
+            }
+        }
+    }
+    let in_box = db.current_box
+    if db.actors.lookup(m.id) is .Some(old) {
+        if db.current_box != NONE && old.in_box != NONE && db.current_box != old.in_box {
+            fail plain_fault("A same participant should only be defined in one Box: ${m.id} can't be in '${db.boxes[old.in_box].name ?? "undefined"}' and in '${db.boxes[db.current_box].name ?? "undefined"}' at the same time.", .Semantic)
+        }
+        if old.in_box != NONE { in_box = old.in_box }
+        let moved = old.clone()
+        moved.in_box = in_box
+        db.actors.insert(m.id.clone(), moved)
+        if description is .None { return }
+    } else {
+        db.ids.push(m.id.clone())
+    }
+    // A participant that is only mentioned in a message has no kind and takes its name as its label.
+    let d = if kind is .Some(_) { description.clone() ?? SeqText { text: m.id.clone() } } else { SeqText { text: m.id.clone() } }
+    db.actors.insert(m.id.clone(), SeqActor { in_box, description: d.text.clone(), wrap: d.wrap ?? db.auto_wrap, kind: kind ?? "participant" })
+    if db.current_box != NONE { db.boxes[db.current_box].actors.push(m.id.clone()) }
+}
+
+/// Each message must be the one that creates or destroys the participant last declared so.
+fn SeqDb.check_message(mut db: SeqDb, from: str, to: str) fails { Fault } {
+    if !db.last_created.is_empty() {
+        if to != db.last_created {
+            fail plain_fault("The created participant ${db.last_created} does not have an associated creating message after its declaration. Please check the sequence diagram.", .Semantic)
+        }
+        db.last_created = ""
+    } else if !db.last_destroyed.is_empty() {
+        if to != db.last_destroyed && from != db.last_destroyed {
+            fail plain_fault("The destroyed participant ${db.last_destroyed} does not have an associated destroying message after its declaration. Please check the sequence diagram.", .Semantic)
+        }
+        db.last_destroyed = ""
+    }
+}
+
+/// An activation counts from its start on, and only one that has started can end.
+fn SeqDb.count_activation(mut db: SeqDb, kind: SeqKind, from: str) fails { Fault } {
+    let count: u64 = db.active.lookup(from) ?? 0
+    if kind is .ActiveStart { db.active.insert(from.clone(), count + 1) }
+    if kind is .ActiveEnd {
+        if count == 0 { fail plain_fault("Trying to inactivate an inactive participant ($from)", .Semantic) }
+        db.active.insert(from.clone(), count - 1)
+    }
+}
+
+fn SeqDb.apply(mut db: SeqDb, step: SeqStep) fails { Fault } {
+    match step {
+        .Mention(m) => db.add_actor(m)?
+        .Create(m) => {
+            if db.actors.contains(m.id) {
+                fail plain_fault("It is not possible to have actors with the same id, even if one is destroyed before the next is created. Use 'AS' aliases to simulate the behavior", .Semantic)
+            }
+            db.last_created = m.id.clone()
+            db.add_actor(m)?
+            db.created.insert(m.id.clone(), db.messages.len())
+        }
+        .Destroy(id) => {
+            db.last_destroyed = id.clone()
+            db.destroyed.insert(id.clone(), db.messages.len())
+        }
+        .Message(from, to, text, line, circles) => {
+            db.check_message(from, to)?
+            db.messages.push(SeqMessage { kind: .Line(line), from: .Some(from.clone()), to: .Some(to.clone()), text: text.text.clone(), wrap: text.wrap ?? db.auto_wrap, circles })
+        }
+        .Note(a, b, text, placement) => db.messages.push(SeqMessage { kind: .Note(placement), from: .Some(a.clone()), to: .Some(b.clone()), text: text.text.clone(), wrap: text.wrap ?? db.auto_wrap })
+        .Properties(id, text) => {
+            let .Some(parsed) = parse_json(text) else { return }
+            if db.actors.lookup(id) is .Some(old) {
+                if !parsed.has("class") || !parsed.is_map() { return }
+                let actor = old.clone()
+                actor.class = parsed.get("class").text()
+                db.actors.insert(id.clone(), actor)
+            }
+        }
+        .OpenBox(b) => {
+            db.current_box = db.boxes.len()
+            db.boxes.push(b.clone())
+        }
+        .ShutBox => db.current_box = NONE
+        .Signal(kind, from, text) => {
+            db.count_activation(kind, from)?
+            db.messages.push(SeqMessage { kind: kind.clone(), from: if from.is_empty() { .None } else { .Some(from.clone()) }, text: text.text.clone(), wrap: text.wrap ?? db.auto_wrap })
+        }
+    }
+}

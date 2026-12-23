@@ -6,7 +6,7 @@ const OUTPUT_LIMIT: u64 = 4_000_000
 const FONT_SIZE: f64 = 20.0
 
 /// What a definition says, by diagram type.
-enum Model { Flowchart(FlowDb), Class(ClassDb), Er(ErDb), State(StateDb) }
+enum Model { Flowchart(FlowDb), Class(ClassDb), Er(ErDb), State(StateDb), Sequence(SeqDb) }
 
 /// A definition that has been read, and what it said.
 struct Parsed {
@@ -26,6 +26,7 @@ priv fn read_model(s: Source, max_edges: u64) -> Model fails { Fault } {
         .Class => .Class(parse_class(s.text, title)?)
         .Er => .Er(parse_er(s.text, title)?)
         .State => .State(parse_state(s.text, title)?)
+        .Sequence => .Sequence(parse_sequence(s.text, s.config, title)?)
         _ => fail plain_fault("not yet")
     }
 }
@@ -66,6 +67,7 @@ fn render_diagram(p: Parsed, face: Face, now: f64, size: f64 = FONT_SIZE) -> Dra
         .Class(db) => render_class(db, s.config, look)
         .Er(db) => render_er(db, s.config, look)
         .State(db) => render_state(db, s.config, look)
+        .Sequence(db) => render_sequence(db, s.config, look)
     }
     if units(out.svg) > OUTPUT_LIMIT { fail plain_fault("Diagram output is longer than the limit of $OUTPUT_LIMIT characters.", .Limit) }
     out
@@ -110,6 +112,7 @@ priv fn convert_diagram(p: Parsed, svg: Svg, extra: Conf) -> Vec<model.Skeleton>
         .Class(db) => convert_class(db, svg)
         .Er(db) => convert_er(db, svg)
         .State(_) => convert_state(svg, p, extra)
+        .Sequence(db) => []
     }
 }
 
