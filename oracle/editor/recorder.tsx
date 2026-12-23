@@ -42,9 +42,10 @@ export type Case = { name: string; setup?: Setup | (() => Setup); script: (r: Re
 
 /** Not compared: random, or a clock. */
 const IGNORED = new Set(["seed", "versionNonce", "updated", "created"]);
+const ID_MAPS = ["selectedElementIds", "previousSelectedElementIds", "selectedGroupIds"] as const;
 const BUTTON_BITS = [1, 4, 2, 8, 16, 32];
 
-const held = (mods: Mods = "") => ({
+export const held = (mods: Mods = "") => ({
   shiftKey: mods.includes("shift"),
   ctrlKey: mods.includes("ctrl"),
   altKey: mods.includes("alt"),
@@ -88,7 +89,8 @@ export class Recorder {
   /** The name the script knows an element or group by. */
   named = (id: string | null | undefined) => (id == null ? null : this.names.get(id) ?? id);
 
-  private rename(value: unknown): Json {
+  /** `value` with the names of the script instead of ids. */
+  rename(value: unknown): Json {
     if (typeof value === "string") return this.named(value);
     if (value === undefined || value === null) return null;
     if (Array.isArray(value)) return value.map(item => this.rename(item));
@@ -162,12 +164,17 @@ export class Recorder {
     }) as Record_;
   }
 
-  private snapshot(): Snapshot {
-    const scene = h.elements;
-    for (const element of scene) {
+  /** Names what the scene shows for the first time. */
+  nameAll() {
+    for (const element of h.elements) {
       this.name(element.id, "e");
       for (const group of element.groupIds) this.name(group, "g");
     }
+  }
+
+  private snapshot(): Snapshot {
+    const scene = h.elements;
+    this.nameAll();
     const elements: Snapshot["elements"] = {};
     for (const element of scene) {
       const kept = Object.entries(element).filter(([key, value]) => !IGNORED.has(key) && value !== undefined);
@@ -209,17 +216,27 @@ export class Recorder {
     this.after.push(entry);
   }
 
-  /** Each event of a step is seen by React before the next one comes, as in the browser. */
-  private async step(step: Step, ...events: (() => void)[]) {
+  /** `play` runs as one update of React, unless it fires events: React sees each of those before the next, as in the browser. */
+  private async step(step: Step, play: () => void, isEvents = false) {
     const { wait } = step;
     if (wait) await act(async () => { await vi.advanceTimersByTimeAsync(wait); });
-    for (const event of events) act(event);
+    if (isEvents) play();
+    else act(play);
     await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    this.write(step);
+  }
+
+  write(step: Step) {
     this.steps.push(JSON.parse(JSON.stringify(step)));
     this.note();
   }
 
-  private async pointer(phase: "down" | "move" | "up" | "cancel", x: number, y: number, options: PointerOptions = {}) {
+  private pointer(phase: "down" | "move" | "up" | "cancel", x: number, y: number, options: PointerOptions = {}) {
+    return this.step({ do: phase, x, y, ...options }, this.pointerEvents(phase, x, y, options), true);
+  }
+
+  /** What a browser fires for it. */
+  pointerEvents(phase: "down" | "move" | "up" | "cancel", x: number, y: number, options: PointerOptions = {}): () => void {
     const { button = 0, device = "mouse", id = 1, mods, pressure, clicks = 1 } = options;
     const bits = this.buttons.get(id) ?? 0;
     const bit = BUTTON_BITS[button]!;
@@ -233,8 +250,7 @@ export class Recorder {
     const { typing } = this;
     if (phase === "down") this.isOnTyping = this.isOverTyping({ x, y });
     const canvas = (this.isOnTyping && typing) || this.canvas;
-    const isClick = phase === "up" && device !== "touch" && button === 0;
-    await this.step({ do: phase, x, y, ...options }, () => {
+    return () => {
       if (phase === "down") {
         this.clicks = clicks;
         fireEvent.pointerDown(canvas, event);
@@ -253,19 +269,18 @@ export class Recorder {
         if (device === "touch") {
           this.fingers.delete(id);
           fireEvent.touchEnd(canvas, { touches: [...this.fingers.values()], changedTouches: [touch] });
+        } else if (button === 0) {
+          fireEvent.click(canvas, { ...event, detail: this.clicks });
+          if (this.clicks === 2) fireEvent.doubleClick(canvas, { ...event, detail: 2 });
         }
       }
       if (phase === "cancel") {
         this.fingers.delete(id);
         fireEvent.pointerCancel(canvas, event);
       }
-    }, () => {
       // A press beside the text area takes the keyboard from it, which jsdom leaves out.
-      if (phase === "down" && !this.isOnTyping && typing?.isConnected) h.app.focusContainer();
-      if (isClick) fireEvent.click(canvas, { ...event, detail: this.clicks });
-    }, () => {
-      if (isClick && this.clicks === 2) fireEvent.doubleClick(canvas, { ...event, detail: 2 });
-    });
+      if (phase === "down" && !this.isOnTyping && typing?.isConnected) act(() => { h.app.focusContainer(); });
+    };
   }
 
   private fingers = new Map<number, { identifier: number; clientX: number; clientY: number }>();
@@ -404,7 +419,12 @@ export class Recorder {
   wait(ms: number) { return this.step({ do: "wait", wait: ms }, () => {}); }
 
   /** State as the replayer sets it: the names of `AppState`, with the ids of the script. */
-  patch(patch: Partial<AppState>) { return this.rename(patch); }
+  patch(patch: Partial<AppState>) {
+    const byId = Object.fromEntries(ID_MAPS.filter(key => patch[key]).map(key => [
+      key, Object.fromEntries(Object.entries(patch[key]!).map(([id, isOn]) => [this.named(id), isOn])),
+    ]));
+    return this.rename({ ...patch, ...byId });
+  }
 
   /** Names what the case starts with. */
   begin() {
@@ -414,7 +434,7 @@ export class Recorder {
   }
 }
 
-const codeOf = (key: string) => {
+export const codeOf = (key: string) => {
   if (/^[a-zA-Z]$/.test(key)) return `Key${key.toUpperCase()}`;
   if (/^[0-9]$/.test(key)) return `Digit${key}`;
   return ({ " ": "Space", "-": "Minus", "=": "Equal", "+": "Equal", ",": "Comma", ".": "Period", "/": "Slash", "?": "Slash",

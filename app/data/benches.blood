@@ -1,0 +1,24 @@
+/// Pasting a large sheet and merging a large drawing.
+namespace data
+
+/// 5,000 rows of a spreadsheet, about 640 KB of HTML.
+pub fn bench_data_paste_sheet(mut b: std.perf.Bencher) -> u64 {
+    let html = "<html><head><style>td { mso-x: 1 }</style></head><body><table>"
+    for row in 0..5000 { html.push("<tr height=20><td class=xl65 width=64>Name $row</td><td align=right>1,2$row</td><td>a &amp; b&nbsp;</td><td></td></tr>\r\n") }
+    html.push("</table></body></html>")
+    let count: u64 = 0
+    while b.step() { count += parse_html(html).len() }
+    count
+}
+
+/// 5,000 elements on both sides, half of the time spent on copying them for the next round.
+pub fn bench_data_reconcile_5k(mut b: std.perf.Bencher) -> u64 {
+    let indices = model.generate_n_keys_between(.None, .None, 5000) ?? []
+    let elements: Vec<model.Element> = []
+    for i in 0..indices.len() { elements.push(model.Element { id: "element$i", version: 1, version_nonce: i.to_u32(), index: .Some(indices[i].clone()) }) }
+    let state = model.AppState {}
+    let env = model.Env.for_tests(1)
+    let count: u64 = 0
+    while b.step() { count += reconcile_elements(elements.clone(), elements.clone(), state, mut env).len() }
+    count
+}

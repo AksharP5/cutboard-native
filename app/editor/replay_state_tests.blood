@@ -149,6 +149,18 @@ fn ids_on(n: Names, c: std.json.Cursor) -> Set<str> {
 
 fn tool_named(name: str) -> model.ToolType { std.json.decode<model.ToolType>(quoted(name)) ?? .Selection }
 
+/// JSON with our ids in place of the names of the script.
+fn own_ids(n: Names, json: str) -> str {
+    let parts = [n.id(part) for part in json.split("\"")]
+    std.text.join(parts, "\"")
+}
+
+fn tool_state(v: std.json.Cursor) -> model.ActiveTool {
+    let name = tool_named(json_text(v, "type"))
+    let before: Option<model.ToolType> = if json_part(v, "lastActiveTool") is .Some(b) { if (b.kind() ?? .Null) is .Null { .None } else { .Some(tool_named(json_text(b, "type"))) } } else { .None }
+    model.ActiveTool { ty: name, locked: json_flag(v, "locked"), from_selection: json_flag(v, "fromSelection"), last_active_tool: before }
+}
+
 /// Sets state by upstream's names. Returns the first one it does not know.
 fn patch_state(mut e: Editor, n: Names, patch: std.json.Cursor) -> Option<str> {
     let fields = patch
@@ -167,6 +179,11 @@ fn patch_state(mut e: Editor, n: Names, patch: std.json.Cursor) -> Option<str> {
             "editingFrame" => { e.state.editing_frame = move id }
             "activeLockedId" => { e.state.active_locked_id = move id }
             "selectedLinearElement" => { e.state.selected_linear_element = .None }
+            "width" => { e.state.width = number }
+            "height" => { e.state.height = number }
+            "offsetLeft" => { e.state.offset_left = number }
+            "offsetTop" => { e.state.offset_top = number }
+            "activeTool" => { e.state.active_tool = tool_state(v) }
             "scrollX" => { e.state.scroll_x = number }
             "scrollY" => { e.state.scroll_y = number }
             "zoom" => { e.state.zoom = (v.field("value") ?? v).as_f64() ?? 1.0 }

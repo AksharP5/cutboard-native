@@ -1,0 +1,148 @@
+/// `blood bench app/editor`: what an input event costs on a drawing of 10,000 elements.
+namespace editor
+
+/// Rectangles on a grid, a third of them labelled, with arrows between them.
+priv fn crowded() -> Editor {
+    let elements: Vec<model.Element> = []
+    for i in 0u64..10000 {
+        let (x, y) = ((i % 100).to_f64() * 120.0, (i / 100).to_f64() * 90.0)
+        let e = model.Element { id: "element-id-number-$i", x, y, width: 90.0, height: 60.0, version: 1, version_nonce: (i + 1).to_u32() }
+        match i % 3 {
+            0 => if i % 2 == 0 { e.bound_elements = .Some([model.BoundElement { id: "element-id-number-${i + 1}", ty: .Text }]) }
+            1 => {
+                e.ty = .Text
+                if i % 2 == 1 { e.container_id = .Some("element-id-number-${i - 1}") }
+                e.text = "a label"
+                e.original_text = "a label"
+                e.x = x - 100.0
+                e.width = 60.0
+                e.height = 25.0
+            }
+            _ => {
+                e.ty = .Arrow
+                e.points = [geo.pt(0.0, 0.0), geo.pt(50.0, 20.0), geo.pt(90.0, 60.0)]
+            }
+        }
+        elements.push(move e)
+    }
+    let scene = model.Scene.new([])
+    scene.replace_all_elements(move elements)
+    scene.env = model.Env.for_tests(7)
+    let state = model.AppState { width: 1600.0, height: 1000.0, zoom: 0.25 }
+    Editor.new(move scene, move state, typeface.Fonts.none())
+}
+
+priv fn done(move e: Editor) -> u64 {
+    let seen = e.scene.nonce
+    let fonts = (move e).close()
+    (move fonts).close()
+    seen
+}
+
+priv fn mouse(phase: Phase, x: f64, y: f64) -> Event {
+    .Pointer(Pointer { phase, x, y, buttons: if phase is .Up { 0 } else { 1 }, clicks: 1 })
+}
+
+/// Presses on the outline of a labelled element, and then measures moves with the button held.
+priv fn bench_moves(mut b: std.perf.Bencher, mut e: Editor) {
+    let now: f64 = 10000.0
+    let _ = e.handle(mouse(.Move, 1.0, 75.0), now)
+    let _ = e.handle(mouse(.Down, 1.0, 75.0), now)
+    let step: f64 = 0.0
+    while b.step() {
+        step += 1.37
+        now += 8.0
+        let _ = e.handle(mouse(.Move, 40.0 + step % 900.0, 50.0 + step % 700.0), now)
+    }
+}
+
+pub fn bench_editor_hover(mut b: std.perf.Bencher) -> u64 {
+    let e = crowded()
+    let step: f64 = 0.0
+    while b.step() {
+        step += 1.37
+        let _ = e.handle(.Pointer(Pointer { phase: .Move, x: 40.0 + step % 900.0, y: 50.0 + step % 700.0 }), 10000.0 + step)
+    }
+    done(move e)
+}
+
+pub fn bench_editor_drag_one(mut b: std.perf.Bencher) -> u64 {
+    let e = crowded()
+    bench_moves(mut b, mut e)
+    done(move e)
+}
+
+pub fn bench_editor_drag_one_snapping(mut b: std.perf.Bencher) -> u64 {
+    let e = crowded()
+    e.state.objects_snap_mode_enabled = true
+    bench_moves(mut b, mut e)
+    done(move e)
+}
+
+pub fn bench_editor_drag_1k(mut b: std.perf.Bencher) -> u64 {
+    let e = crowded()
+    for i in 0u64..1000 { e.state.selected_element_ids.insert(e.scene.elements[i].id.clone()) }
+    bench_moves(mut b, mut e)
+    done(move e)
+}
+
+pub fn bench_editor_resize_one(mut b: std.perf.Bencher) -> u64 {
+    let e = crowded()
+    e.state.zoom = 1.0
+    e.state.selected_element_ids.insert(e.scene.elements[3].id.clone())
+    let _ = e.handle(mouse(.Move, 454.0, 64.0), 10000.0)
+    let _ = e.handle(mouse(.Down, 454.0, 64.0), 10000.0)
+    let step: f64 = 0.0
+    while b.step() {
+        step += 1.37
+        let _ = e.handle(mouse(.Move, 470.0 + step % 900.0, 70.0 + step % 700.0), 10010.0 + step)
+    }
+    done(move e)
+}
+
+pub fn bench_editor_box_select(mut b: std.perf.Bencher) -> u64 {
+    let e = crowded()
+    let _ = e.handle(mouse(.Move, 1.0, 900.0), 10000.0)
+    let _ = e.handle(mouse(.Down, 1.0, 900.0), 10000.0)
+    let step: f64 = 0.0
+    while b.step() {
+        step += 1.37
+        let _ = e.handle(mouse(.Move, 40.0 + step % 900.0, 850.0 - step % 700.0), 10010.0 + step)
+    }
+    done(move e)
+}
+
+priv fn bench_tool(mut b: std.perf.Bencher, tool: model.ToolType) -> u64 {
+    let e = crowded()
+    e.set_active_tool(tool)
+    bench_moves(mut b, mut e)
+    done(move e)
+}
+
+pub fn bench_editor_draw_rectangle(mut b: std.perf.Bencher) -> u64 { bench_tool(mut b, .Rectangle) }
+pub fn bench_editor_erase(mut b: std.perf.Bencher) -> u64 { bench_tool(mut b, .Eraser) }
+pub fn bench_editor_lasso(mut b: std.perf.Bencher) -> u64 { bench_tool(mut b, .Lasso) }
+pub fn bench_editor_hand(mut b: std.perf.Bencher) -> u64 { bench_tool(mut b, .Hand) }
+
+pub fn bench_editor_wheel_zoom(mut b: std.perf.Bencher) -> u64 {
+    let e = crowded()
+    let n: u64 = 0
+    while b.step() {
+        n += 1
+        let _ = e.handle(.Wheel(Wheel { x: 700.0, y: 500.0, dx: 0.0, dy: if n % 40 < 20 { 20.0 } else { -20.0 }, mods: Mods { ctrl: true } }), 10000.0 + n.to_f64() * 8.0)
+    }
+    done(move e)
+}
+
+/// A click on an element: the press, the release and what goes into the history.
+pub fn bench_editor_click(mut b: std.perf.Bencher) -> u64 {
+    let e = crowded()
+    let now: f64 = 10000.0
+    while b.step() {
+        now += 1000.0
+        let y = if now % 2000.0 == 0.0 { 75.0 } else { 30.0 }
+        let _ = e.handle(mouse(.Down, 1.0, y), now)
+        let _ = e.handle(mouse(.Up, 1.0, y), now + 50.0)
+    }
+    done(move e)
+}

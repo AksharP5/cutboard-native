@@ -1,0 +1,61 @@
+/// What HTML's tags are to the parser.
+namespace data
+
+priv fn is_blank(text: str) -> bool {
+    let bytes: [u8] = text
+    for c in bytes { if !is_html_space(c) && c != '\r' { return false } }
+    true
+}
+
+priv fn without_leading_blanks(text: str) -> str {
+    let bytes: [u8] = text
+    let from: u64 = 0
+    while from < bytes.len() && (is_html_space(bytes[from]) || bytes[from] == '\r') { from += 1 }
+    text[from..].clone()
+}
+
+priv fn is_table_part(name: str) -> bool {
+    match name {
+        "caption" | "col" | "colgroup" | "tbody" | "td" | "tfoot" | "th" | "thead" | "tr" => true
+        _ => false
+    }
+}
+
+priv fn is_section(name: str) -> bool { name == "tbody" || name == "thead" || name == "tfoot" }
+
+/// The tags that make up a table. They stay where they are; anything else outside a cell moves to before the table.
+priv fn is_structure(name: str) -> bool { name == "table" || is_table_part(name) }
+
+priv fn is_heading(name: str) -> bool { name.len() == 2 && name >= "h1" && name <= "h6" }
+
+priv fn is_formatting(name: str) -> bool {
+    match name {
+        "a" | "b" | "big" | "code" | "em" | "font" | "i" | "nobr" | "s" | "small" | "strike" | "strong" | "tt" | "u" => true
+        _ => false
+    }
+}
+
+priv fn is_implied_end(name: str) -> bool {
+    match name {
+        "dd" | "dt" | "li" | "optgroup" | "option" | "p" | "rb" | "rp" | "rt" | "rtc" => true
+        _ => false
+    }
+}
+
+/// The blocks that end a paragraph and that their own end tag closes, with all that is in them.
+priv fn is_block(name: str) -> bool {
+    match name {
+        "address" | "article" | "aside" | "blockquote" | "center" | "details" | "dialog" | "dir" | "div" | "dl" | "fieldset" | "figcaption" |
+        "figure" | "footer" | "header" | "hgroup" | "main" | "menu" | "nav" | "ol" | "search" | "section" | "summary" | "ul" | "pre" | "listing" => true
+        _ => false
+    }
+}
+
+/// Whether the content of the tag is only text. `.Some(true)` if it has character references.
+priv fn raw_kind(name: str) -> Option<bool> {
+    match name {
+        "textarea" | "title" => .Some(true)
+        "iframe" | "noembed" | "noframes" | "script" | "style" | "xmp" => .Some(false)
+        _ => .None
+    }
+}
