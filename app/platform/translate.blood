@@ -71,11 +71,7 @@ priv fn translate(mut app: App) -> Option<Event> needs { Sdl } {
         0x710 | 0x711 | 0x712 => .Some(.Pinch(pinch_event(mut app, kind)))
         0x900 => .Some(.ClipboardChanged)
         0x1000 | 0x1001 | 0x1002 | 0x1003 | 0x1004 => drop_event(mut app, kind)
-        0x1301 => {
-            let id = raw_u32(app.raw, 20).to_u64()
-            app.pens.retain { p => p.id != id }
-            .Some(.PointerLeave { window })
-        }
+        0x1301 => .Some(.PointerLeave { window })
         0x1302 | 0x1303 | 0x1304 | 0x1305 | 0x1306 | 0x1307 => pen_event(mut app, kind)
         0x2000 | 0x2001 => .Some(.LayersLost { window })
         _ => if kind == app.user_event + WAKE {
@@ -272,13 +268,14 @@ priv fn finger_event(mut app: App, kind: u32) -> Option<Event> needs { Sdl } {
     p.phase = phase
     p.mods = app.mods
     p.buttons = if phase is .Down | .Move { 1 } else { 0 }
+    // SDL says 1.0 for every finger. Pointer events define 0.5 as "no pressure sensor", and freehand strokes look for it.
+    p.pressure = if p.buttons == 0 { 0.0 } else { 0.5 }
     let from_x = p.x
     let from_y = p.y
     app.samples.clear()
     loop {
         p.x = raw_f64(app.raw, 32) * w.to_f64() * k
         p.y = raw_f64(app.raw, 36) * h.to_f64() * k
-        p.pressure = raw_f64(app.raw, 48)
         p.time_ns = app.raw[1]
         if !(phase is .Move) { break }
         app.samples.push(Sample { x: p.x, y: p.y, pressure: p.pressure, time_ns: p.time_ns })
@@ -310,7 +307,11 @@ priv fn count_tap(mut app: App, p: Pointer) -> u32 {
 
 priv const PEN_DOWN: u32 = 1
 priv const PEN_BARREL: u32 = 2
-priv const PEN_ERASER: u32 = 0x4000_0000
+/// The eraser end touches. On Windows some pens report it as SDL's second button instead.
+priv const PEN_ERASER: u32 = if std.os.target() is .Windows { 0x4000_0004 } else { 0x4000_0000 }
+
+/// SDL reports tilt and pressure only when they change, even across a lift or a pen that left and came back, so the last state is kept.
+priv const REMEMBERED_PENS: u64 = 8
 
 priv fn pen_event(mut app: App, kind: u32) -> Option<Event> needs { Sdl } {
     let window = raw_u32(app.raw, 16)
@@ -347,8 +348,14 @@ priv fn pen_event(mut app: App, kind: u32) -> Option<Event> needs { Sdl } {
         p.button = if p.eraser { .Eraser } else if p.barrel { .Right } else { .Left }
         p.clicks = count_tap(mut app, p)
     }
+    match at {
+        .Some(i) => app.pens[i] = p
+        .None => {
+            if app.pens.len() == REMEMBERED_PENS { let _ = try app.pens.remove(0) }
+            app.pens.push(p)
+        }
+    }
     if p.phase is .Up { p.pressure = 0.0 }
-    if at is .Some(i) { app.pens[i] = p } else { app.pens.push(p) }
     .Some(.Pointer(p))
 }
 
