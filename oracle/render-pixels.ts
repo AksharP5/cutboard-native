@@ -4,8 +4,7 @@
  *   bun oracle/render-pixels.ts <out dir> <case count> [name filter]     BROWSER=1 to draw upstream's in Chromium, not with Skia
  *   bun oracle/render-pixels.ts fixture     writes `app/render/fixtures/pictures.json`
  */
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { loadImage } from "@napi-rs/canvas";
 import { arrayToMap } from "@excalidraw/common";
@@ -16,7 +15,7 @@ import { isElementInViewport, updateImageCache } from "@excalidraw/element";
 
 import { createNativeCanvas, renderEnvironment } from "../engine/upstream";
 import { rng, writeFixture } from "./fixture";
-import { inBrowser, upstreamFaces } from "./typeface-browser";
+import { runPage } from "./render-browser";
 import { overlayCases } from "./render-overlay";
 import { randomScene, sceneMaker } from "./render-scene";
 
@@ -95,31 +94,8 @@ async function drawUpstream(doc: any, view: View) {
   return canvas;
 }
 
-const systemFonts = [resolve(import.meta.dir, "../upstream/excalidraw/scripts/woff2/assets/LiberationSans-Regular-2048.ttf")];
-/** Upstream leaves Helvetica to the system. Here as in the app that is Liberation Sans. */
-const faces = [...upstreamFaces, ...upstreamFaces.filter((face) => face.family === "Liberation Sans").map((face) => ({ ...face, family: "Helvetica" }))];
-
 /** The pictures of all cases by upstream's renderer in headless Chromium. */
-async function drawInBrowser(): Promise<Uint8Array[]> {
-  const built = await Bun.build({
-    entrypoints: [resolve(import.meta.dir, "render-browser-page.ts")], target: "browser", format: "iife", tsconfig: resolve(import.meta.dir, "tsconfig.json"),
-    define: { "import.meta.env": "{}", "process.env.NODE_ENV": '"production"' },
-  });
-  const directory = mkdtempSync(`${tmpdir()}/render-page-`);
-  try {
-    writeFileSync(`${directory}/page.js`, await built.outputs[0]!.text());
-    const pictures = await inBrowser<unknown, string[]>(cases, `
-      await new Promise((resolve, reject) => {
-        const script = document.createElement("script");
-        script.src = "file://${directory}/page.js"; script.onload = resolve; script.onerror = reject;
-        document.head.append(script);
-      });
-      return await globalThis.drawCases(input);`, faces, systemFonts);
-    return pictures.map((picture) => Buffer.from(picture, "base64"));
-  } finally {
-    rmSync(directory, { recursive: true, force: true });
-  }
-}
+const drawInBrowser = async () => (await runPage<unknown, string[]>("render-browser-page.ts", cases)).map((picture) => Buffer.from(picture, "base64"));
 
 if (isFixture) {
   const pictures = await drawInBrowser();

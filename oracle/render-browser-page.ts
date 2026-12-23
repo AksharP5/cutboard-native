@@ -79,7 +79,7 @@ const draw = ({ doc, view }: any, imageCache: any) => {
   return canvas;
 };
 
-Reflect.set(globalThis, "drawCases", async (cases: any[]) => {
+Reflect.set(globalThis, "run", async (cases: any[]) => {
   await startLinkImgDecoding(getRenderEnvironment());
   const out: string[] = [];
   for (const c of cases) {

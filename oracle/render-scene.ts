@@ -39,6 +39,8 @@ export type SceneOptions = {
   text?: boolean;
   opacity?: boolean;
   sticky?: boolean;
+  /** The largest pictures. */
+  pictures?: [number, number];
 };
 
 export function sceneMaker(r: Rng, options: SceneOptions = {}) {
@@ -93,7 +95,8 @@ export function sceneMaker(r: Rng, options: SceneOptions = {}) {
   };
   const image = (props: Record<string, unknown> = {}) => {
     const kind = r.next();
-    const [w, h] = [r.int(20, 160), r.int(20, 120)];
+    const [most, tallest] = options.pictures ?? [160, 120];
+    const [w, h] = [r.int(Math.min(20, most / 2), most), r.int(Math.min(20, tallest / 2), tallest)];
     const id = `file${Object.keys(files).length}`;
     if (kind > 0.25) files[id] = { mimeType: "image/png", id, dataURL: picture(r, w, h), created: 1 };
     const crop = r.next() < 0.4 ? { x: cut(w * 0.2), y: cut(h * 0.1), width: cut(w * 0.6), height: cut(h * 0.7), naturalWidth: w, naturalHeight: h } : null;

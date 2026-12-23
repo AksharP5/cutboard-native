@@ -1,0 +1,118 @@
+/// The exports of `oracle/render-export.ts`, made by upstream in Chromium.
+namespace render
+
+struct ExportCase { index: u64, is_svg: bool, doc: model.Document, options: ExportOptions, svg: SvgOptions, exported: Vec<u8> }
+
+priv fn config_number(v: std.json.Value, key: str) -> Option<f64> { if v.get_view(key) is .Some(x) { x.as_f64() } else { .None } }
+priv fn config_word(v: std.json.Value, key: str) -> str { if v.get_view(key) is .Some(x) { x.as_str() ?? "" } else { "" } }
+priv fn config_flag(v: std.json.Value, key: str, missing: bool) -> bool { if v.get_view(key) is .Some(x) { x.as_bool() ?? missing } else { missing } }
+
+fn load_exports() -> Vec<ExportCase>
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, model.InvalidFile }
+{
+    let source: str = std.sys.Fs.read_text("app/render/fixtures/exports.json")?
+    let cases = std.json.Cursor.new(source)
+    let out: Vec<ExportCase> = []
+    while cases.next_elem()? is .Some(c) {
+        let is_svg = c.field("type")?.as_str()? == "svg"
+        let doc = model.read_document(std.bytes.to_str(c.field("doc")?.raw()?) ?? "")?
+        let v = std.json.Value.parse(std.bytes.to_str(c.field("config")?.raw()?) ?? "")?
+        let given = config_word(v, "canvasBackgroundColor")
+        let frame_id = config_word(v, "frame")
+        let options = ExportOptions {
+            is_dark: config_word(v, "theme") == "dark"
+            background: if given != "" { .Color(given.clone()) } else if config_flag(v, "canvasBackgroundColor", true) { .Scene } else { .None }
+            padding: config_number(v, "padding") ?? model.DEFAULT_EXPORT_PADDING
+            scale: config_number(v, "scale") ?? 1.0
+            size: if config_number(v, "maxWidthOrHeight") is .Some(most) { .Within(most) } else if config_number(v, "widthOrHeight") is .Some(size) { .Exactly(size) } else {
+                .Region(ExportRegion {
+                    width: config_number(v, "width"), height: config_number(v, "height"), x: config_number(v, "x"), y: config_number(v, "y")
+                    is_from_content: config_word(v, "origin") == "content"
+                    fits: match config_word(v, "fit") { "contain" => .Some(true), "none" => .Some(false), _ => .None }
+                    is_top_left: config_word(v, "position") == "topLeft"
+                })
+            }
+            embeds_scene: config_flag(v, "embedScene", false)
+            source: "https://excalidraw.com"
+        }
+        if v.get_view("frames") is .Some(f) { options.frames = ExportFrames { name: config_flag(f, "name", true), outline: config_flag(f, "outline", true), clip: config_flag(f, "clip", true) } }
+        if doc.elements.find_index({ e => e.id == frame_id }) is .Some(i) { options.frame = .Some(doc.elements[i].clone()) }
+        let exported = std.enc.base64_decode_vec(c.field("exported")?.as_str()?, .Standard) ?? []
+        if is_svg {
+            let limits = std.compress.deflate.Options { max_out: 1 << 28, ..std.compress.deflate.Options.default() }
+            exported = std.compress.deflate.inflate_zlib(exported, limits) catch { _ => [] }
+        }
+        out.push(ExportCase {
+            index: out.len(), is_svg, doc, options
+            svg: SvgOptions { renders_embeddables: config_flag(v, "renderEmbeddables", false), inlines_fonts: false, reuses_images: config_flag(v, "reuseImages", true) }
+            exported
+        })
+    }
+    out
+}
+
+/// Two compressors differ in their output, but not in what comes out of it.
+priv fn with_readable_scene(svg: str) -> str fails { BadSceneImage } {
+    let start = "<!-- payload-start -->"
+    let from = (svg.find(start) ?? return svg.clone()) + start.len()
+    let to = svg.find("<!-- payload-end -->") ?? return svg.clone()
+    "${svg[0..from]}${read_svg_scene(svg)?}${svg[to..svg.len()]}"
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn is_numeric(c: u8) -> bool { is_digit(c) || c == '.' || c == 'e' || c == '-' || c == '+' }
+
+/// The number around position `at`, and where it ends.
+priv fn number_around(d: [u8], at: u64) -> Option<(f64, u64)> {
+    let from = at
+    while from > 0 && is_numeric(d[from - 1]) { from -= 1 }
+    let to = at
+    while to < d.len() && is_numeric(d[to]) { to += 1 }
+    let x = std.num.parse_f64(std.bytes.to_str(d[from..to]) ?? "") catch { _ => return .None }
+    .Some((x, to))
+}
+
+/// Where two texts differ in more than the last digits of a number: the sines of V8, which made the fixtures, aren't
+/// always those of JavaScriptCore, which the geometry is tested against.
+priv fn first_difference(a: [u8], b: [u8]) -> Option<u64> {
+    let i: u64 = 0
+    let k: u64 = 0
+    while i < a.len() && k < b.len() {
+        if a[i] == b[k] {
+            i += 1
+            k += 1
+            continue
+        }
+        let (x, x_end) = number_around(a, i) ?? return .Some(i)
+        let (y, y_end) = number_around(b, k) ?? return .Some(i)
+        if !((x - y).abs() <= 1e-9 * geo.js.max(1.0, x.abs())) { return .Some(i) }
+        i = x_end
+        k = y_end
+    }
+    if i == a.len() && k == b.len() { .None } else { .Some(i) }
+}
+
+test "SVG exports are what upstream writes" {
+    provide { std.sys.Host } {
+        let fonts = typeface.Fonts.open("assets/fonts/bundled.ttc")?
+        defer fonts.close()
+        let env = model.Env.for_tests(1)
+        let wrong: Vec<str> = []
+        let count: u64 = 0
+        for c in load_exports()? {
+            if !c.is_svg { continue }
+            count += 1
+            let ours = export_svg(c.doc.elements, model.restore_app_state(c.doc.app_state), c.doc.files, c.options, c.svg, mut env, mut fonts, [])
+            let theirs = std.bytes.to_str(c.exported) ?? ""
+            let a = std.bytes.of_str(with_readable_scene(ours)?)
+            let b = std.bytes.of_str(with_readable_scene(theirs)?)
+            let .Some(at) = first_difference(a, b) else { continue }
+            let from = if at > 160 { at - 160 } else { 0 }
+            wrong.push("${c.index} at $at\n  ours   ${std.text.from_utf8_lossy(a[from..std.num.min(at + 120, a.len())])}\n  theirs ${std.text.from_utf8_lossy(b[std.num.min(from, b.len())..std.num.min(at + 120, b.len())])}")
+        }
+        if !wrong.is_empty() { std.sys.Stdio.write_out("${wrong.len()} of $count\n")? }
+        for line in wrong[0..std.num.min<u64>(wrong.len(), 12)] { std.sys.Stdio.write_out("$line\n")? }
+        assert wrong.is_empty()
+        assert count >= 200
+    }
+}
