@@ -163,14 +163,11 @@ priv fn Candidates.include(c: Candidates, e: model.Element) -> bool {
 
 /// Puts the scene in `order` and gives the moved elements indices that fit.
 priv fn apply_order(mut scene: model.Scene, order: [u64], moved: Set<str>) {
-    let changed = false
     for at in 0..order.len() {
-        if order[at] != at {
-            changed = true
-            break
-        }
+        if order[at] == at { continue }
+        model.permute(mut scene.elements, order)
+        break
     }
-    if changed { model.permute(mut scene.elements, order) }
     model.sync_moved_indices(mut scene.elements, moved, mut scene.env)
 }
 
@@ -211,6 +208,7 @@ priv fn shift_elements_by_one(mut scene: model.Scene, state: model.AppState, dir
         if scene.elements[i].is_frame_like() { frames.insert(scene.elements[i].id.clone()) }
     }
 
+    let editing = state.editing_group_id ?? ""
     for run in runs {
         let boundary = if direction is .Left { run.0 } else { run.1 }
         let with_frame = false
@@ -220,7 +218,7 @@ priv fn shift_elements_by_one(mut scene: model.Scene, state: model.AppState, dir
             }
         }
         let containing: str = if with_frame { "" } else { scene.elements[order[boundary]].frame_id.clone() ?? "" }
-        let target = get_target_index(scene, order, state.editing_group_id.clone() ?? "", boundary, direction, containing)
+        let target = get_target_index(scene, order, editing, boundary, direction, containing)
         let .Some(to) = target else { continue }
         if to == boundary { continue }
         if !move_run(mut order, run.0, run.1, to, direction) { return }

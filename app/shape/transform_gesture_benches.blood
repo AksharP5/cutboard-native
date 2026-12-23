@@ -1,0 +1,92 @@
+/// How long a pointer move takes while 1,000 of 10,000 elements are dragged.
+namespace shape
+
+/// `crowded_scene` with 1,000 more arrows, each from one of its elements to the one ten rows below, and labels on
+/// `labels` of the elements that `selected_rows` selects.
+priv fn linked_scene(labels: u64) -> model.Scene {
+    let scene = crowded_scene()
+    for k in 0u64..1000 {
+        let from = 4000 + k
+        let to = from + if k < 500 { 1000 } else { 3000 }
+        let id = "a$k"
+        scene.push(model.Element {
+            id: id.clone()
+            ty: .Arrow
+            x: scene.elements[from].x + 40.0
+            y: scene.elements[from].y + 55.0
+            width: 10.0
+            height: 800.0
+            points: [geo.Point.ZERO, geo.pt(10.0, 800.0)]
+            start_binding: .Some(bench_binding(from, 1.05))
+            end_binding: .Some(bench_binding(to, -0.05))
+        })
+        for i in [from, to] {
+            let list = scene.elements[i].bound_elements.clone() ?? []
+            list.push(model.BoundElement { id: id.clone(), ty: .Arrow })
+            scene.elements[i].bound_elements = .Some(move list)
+        }
+    }
+    for k in 0..labels {
+        let id = "t$k"
+        let container = 4000 + k
+        scene.push(model.Element {
+            id: id.clone(), ty: .Text, container_id: .Some("e$container"), text: "a label", original_text: "a label", width: 60.0, height: 25.0
+            x: scene.elements[container].x + 10.0, y: scene.elements[container].y + 12.0
+        })
+        let list = scene.elements[container].bound_elements.clone() ?? []
+        list.push(model.BoundElement { id: move id, ty: .Text })
+        scene.elements[container].bound_elements = .Some(move list)
+    }
+    scene
+}
+
+priv fn bench_binding(i: u64, y: f64) -> model.Binding { model.Binding { element_id: "e$i", fixed_point: geo.pt(0.5, y), mode: .Orbit } }
+
+priv fn selected_rows() -> Vec<u64> { [i for i in 4000u64..5000] }
+
+priv fn bench_drag(mut b: std.perf.Bencher, mut scene: model.Scene) -> u64 {
+    let selected = selected_rows()
+    let state = overview()
+    let cache = snap_cache_of(scene, selected, state)
+    let .Some(subject) = SnapSubject.of(scene, selected) else { return 0 }
+    let drag = ElementsDrag.begin(scene, selected)
+    let step: f64 = 0.0
+    while b.step() {
+        step = step + 1.37
+        let offset = geo.pt(step % 700.0, step % 430.0)
+        let snapped = snap_dragged_elements(cache, subject, mut offset, state, false)
+        let labels: Vec<u64> = []
+        move_dragged(mut scene, mut drag, offset, snapped.offset, .None, mut labels)
+    }
+    scene.nonce
+}
+
+/// Snapping and moving 1,000 plain elements.
+pub fn bench_shape_drag_1k_of_10k(mut b: std.perf.Bencher) -> u64 {
+    let scene = crowded_scene()
+    bench_drag(mut b, mut scene)
+}
+
+/// The same with an arrow from each to another element, half of which stay, and 300 labels.
+pub fn bench_shape_drag_1k_with_1k_arrows(mut b: std.perf.Bencher) -> u64 {
+    let scene = linked_scene(300)
+    bench_drag(mut b, mut scene)
+}
+
+/// What dragging prepares once: which elements move and where they are.
+pub fn bench_shape_drag_start_1k_of_10k(mut b: std.perf.Bencher) -> u64 {
+    let scene = crowded_scene()
+    let selected = selected_rows()
+    let count: u64 = 0
+    while b.step() { count += ElementsDrag.begin(scene, selected).moving.len() }
+    count
+}
+
+/// What resizing prepares once.
+pub fn bench_shape_originals_1k_of_10k(mut b: std.perf.Bencher) -> u64 {
+    let scene = crowded_scene()
+    let selected = selected_rows()
+    let count: u64 = 0
+    while b.step() { if Originals.of(scene, selected).get("e4000").is_some() { count += 1 } }
+    count
+}
