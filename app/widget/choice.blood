@@ -15,6 +15,8 @@ pub enum ChoiceLook {
     Segments
     /// The large ones with icon and word of the export dialog, sharing the width.
     Cards
+    /// The scales of the export dialog: words on a gray track, sharing the width.
+    Track
     /// Tabs with a line under the current one.
     Tabs
     /// The icon tabs at the top of the sidebar.
@@ -31,6 +33,7 @@ pub fn Ui.choices(mut ui: Ui, name: str, choices: [Choice], chosen: Option<u64>,
         .Squares => Box { w: .Fill, gap: 8.0, pad: Pad.xy(0.0, 4.0), wrap: true }
         .Segments => Box { gap: 2.0, pad: Pad.all(3.0), style: .Some(framed(t.island_bg, t.surface_high)) }
         .Cards => Box { w: .Fill, gap: 8.0 }
+        .Track => Box { w: .Fill, gap: 2.0, pad: Pad.all(3.0), style: .Some(Style.fill(if t.is_dark { t.surface_lowest } else { t.surface_low }, 10.0)) }
         .Tabs => Box {}
         .SidebarTabs => Box { pad: Pad.all(2.0), style: .Some(framed(t.default_bg, t.sidebar_border)) }
     }
@@ -55,6 +58,7 @@ priv fn framed(fill: raster.Color, border: raster.Color) -> Style {
 fn Ui.choice(mut ui: Ui, c: Choice, is_on: bool, look: ChoiceLook) -> bool {
     let t = ui.theme
     let round = raster.Radii.all(8.0)
+    let muted = if t.is_dark { t.gray_40 } else { t.gray_70 }
     let (b, style, text) = match look {
         .Segments => {
             let base = if is_on { Look { ink: t.surface_lowest, fill: t.primary } } else { Look { ink: t.primary, fill: t.island_bg } }
@@ -70,6 +74,11 @@ fn Ui.choice(mut ui: Ui, c: Choice, is_on: bool, look: ChoiceLook) -> bool {
             let focus = Look { ring: t.primary, ring_width: 2.0, ..base }
             let b = Box { h: .Px(44.0), grow: 1.0, pad: Pad.xy(6.0, 0.0), gap: 6.0, justify: .Center }
             (b, Style { base, hover: .Some(hover), focus: .Some(focus), radii: raster.Radii.all(10.0) }, Type { size: 15.0, weight: .Bold, line: 15.0 })
+        }
+        .Track => {
+            let base = if is_on { Look { ink: t.on_surface, fill: if t.is_dark { t.surface_primary_container } else { t.island_bg } } } else { Look { ink: muted } }
+            let b = Box { h: .Px(38.0), grow: 1.0, w: .Px(0.0), min_w: 32.0, pad: Pad.xy(6.0, 0.0), gap: 6.0, justify: .Center }
+            (b, Style { base, hover: .Some(if is_on { base } else { Look { ink: t.brand_hover } }), focus: .Some(t.focus_ring(base)), radii: round, shadow: if is_on { .Raised } else { .None } }, Type { size: 15.0, weight: .SemiBold, line: 15.0 })
         }
         .SidebarTabs => {
             let base = if is_on { Look { ink: t.icon_white, fill: t.primary } } else { Look { ink: t.on_surface } }
@@ -88,10 +97,10 @@ fn Ui.choice(mut ui: Ui, c: Choice, is_on: bool, look: ChoiceLook) -> bool {
     let role: Role = if look is .Tabs || look is .SidebarTabs { .Tab } else { .Radio }
     let at = ui.begin_control(Box { name: c.name.clone(), role, style: .Some(style), ..b }, Control { checked: .Some(is_on), roves: true, disabled: c.disabled })
     if c.icon is .Some(icon) {
-        let ink = if !(look is .Cards) { CLEAR } else if is_on { t.primary } else { t.gray_60 }
-        ui.icon(icon, size: if look is .Cards { 18.0 } else { 16.0 }, ink: ink)
+        let ink = if !(look is .Cards) { CLEAR } else if is_on { t.primary } else { muted }
+        ui.icon(icon, size: if look is .Cards { 18.0 } else if look is .Track { 15.0 } else { 16.0 }, ink: ink)
     }
-    if c.icon is .None || look is .Cards || look is .Tabs { ui.text(c.name, size: text.size, weight: text.weight, line: text.line, spacing: text.spacing, is_hidden: true) }
+    if c.icon is .None || !(look is .SidebarTabs) { ui.text(c.name, size: text.size, weight: text.weight, line: text.line, spacing: text.spacing, is_hidden: true) }
     if look is .Tabs && is_on { ui.block(h: .Px(2.0), pin: .Some(Pin { l: 0.0, r: 0.0, b: 0.0 }), style: .Some(Style.fill(t.primary, 0.0))) }
     ui.end_control(at)
 }
@@ -185,11 +194,11 @@ pub fn Ui.slider(mut ui: Ui, name: str, mut value: f64, s: SliderStyle = SliderS
     let done = clamp((value - s.min) / span, 0.0, 1.0)
     let rest = t.quiet()
     let bar = if s.mixed { rest } else { t.slider_track }
-    let b = Box { key: name.clone(), name: name.clone(), role: .Slider, w: .Fill, h: .Px(39.0), style: if s.disabled { .Some(Style { base: Look { opacity: 0.5 } }) } else { .None } }
+    let b = Box { key: name.clone(), name: name.clone(), role: .Slider, w: .Fill, h: .Px(43.0), style: if s.disabled { .Some(Style { base: Look { opacity: 0.5 } }) } else { .None } }
     let at = ui.begin_control(b, Control { drags: true, disabled: s.disabled, value: number(value) })
     // The middle of the thumb, as the fraction `done` of the way it travels.
-    ui.row(w: .Fill, h: .Px(4.0), pin: .Some(Pin { l: 0.0, r: 0.0, t: 10.0 }), style: .Some(Style.fill(rest, 2.0)), clip: true) { ui => ui.block(w: .Part(done), h: .Fill, style: .Some(Style.fill(bar, 2.0))) }
-    ui.row(pin: .Some(Pin { l: 0.0, r: 0.0, t: 4.0 })) { ui =>
+    ui.row(w: .Fill, h: .Px(4.0), pin: .Some(Pin { l: 0.0, r: 0.0, t: 12.0 }), style: .Some(Style.fill(rest, 2.0)), clip: true) { ui => ui.block(w: .Part(done), h: .Fill, style: .Some(Style.fill(bar, 2.0))) }
+    ui.row(pin: .Some(Pin { l: 0.0, r: 0.0, t: 6.0 })) { ui =>
         ui.block(w: .Part(done), h: .Px(1.0), shrink: true)
         let base = Look { fill: t.slider_thumb }
         ui.block(w: .Px(SLIDER_THUMB), h: .Px(SLIDER_THUMB), style: .Some(Style { base, focus: .Some(Look { ring: t.focus_highlight, ring_width: 2.0, ..base }), radii: raster.Radii.all(8.0) }))

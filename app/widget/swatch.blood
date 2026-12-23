@@ -17,7 +17,7 @@ pub struct SwatchStyle {
     pub key: str = ""
 }
 
-/// A square of a color. Returns whether it was clicked.
+/// A square of a color of the drawing, shown as the theme shows it there. Returns whether it was clicked.
 pub fn Ui.swatch(mut ui: Ui, name: str, color: raster.Color, s: SwatchStyle = SwatchStyle {}) -> bool {
     let t = ui.theme
     let (side, radius): (f64, f64) = match s.size {
@@ -26,6 +26,7 @@ pub fn Ui.swatch(mut ui: Ui, name: str, color: raster.Color, s: SwatchStyle = Sw
         .Trigger => (26.0, 5.0)
     }
     let outline = if t.is_dark { t.gray_80 } else { t.gray_20 }
+    let shown = if t.is_dark { darkened(color) } else { color }
     let is_pale = color.a == 0 || is_light(color, if s.size is .Large { 255.0 } else { 240.0 })
     let base = Look { ring: if is_pale { outline } else { CLEAR }, ring_width: if is_pale { 1.0 } else { 0.0 } }
     let is_large = s.size is .Large
@@ -36,7 +37,7 @@ pub fn Ui.swatch(mut ui: Ui, name: str, color: raster.Color, s: SwatchStyle = Sw
     let c = Control { checked: if s.opens is .Some(_) { .None } else { .Some(s.is_on) }, opens: s.opens, roves: s.roves }
     ui.control(b, c) { ui =>
         // Below the ring, which hover draws inside the edge.
-        if color.a == 0 { ui.checkers(radius.to_f32()) } else { ui.block(w: .Fill, h: .Fill, pin: .Some(Pin { l: 0.0, t: 0.0, r: 0.0, b: 0.0 }), style: .Some(Style.fill(color, radius))) }
+        if color.a == 0 { ui.checkers(radius.to_f32()) } else { ui.block(w: .Fill, h: .Fill, pin: .Some(Pin { l: 0.0, t: 0.0, r: 0.0, b: 0.0 }), style: .Some(Style.fill(shown, radius))) }
         ui.block(pin: .Some(Pin { l: 0.0, t: 0.0, r: 0.0, b: 0.0 }), style: .Some(style))
         if s.is_mixed { ui.icon(Icon.Slash, size: 20.0, ink: t.gray_60) }
         if s.is_on {
@@ -47,10 +48,15 @@ pub fn Ui.swatch(mut ui: Ui, name: str, color: raster.Color, s: SwatchStyle = Sw
         let halo = Style { focus: .Some(Look { ring: t.focus_highlight, ring_width: -3.0 }), radii: raster.Radii.all(radius + 1.0) }
         ui.block(pin: .Some(Pin { l: -4.0, t: -4.0, r: -4.0, b: -4.0 }), style: .Some(halo))
         if !s.hotkey.is_empty() {
-            let ink = if color.a == 0 || is_light(color, 160.0) { raster.Color.BLACK } else { raster.Color.WHITE }
+            let ink = if color.a == 0 || is_light(shown, 160.0) { raster.Color.BLACK } else { raster.Color.WHITE }
             ui.text(s.hotkey, size: 10.0, family: CODE, ink: ink, pin: .Some(Pin { r: 4.0, b: 2.0 }), is_hidden: true)
         }
     }
+}
+
+priv fn darkened(c: raster.Color) -> raster.Color {
+    let d = model.Color { r: c.r.to_f64(), g: c.g.to_f64(), b: c.b.to_f64() }.dark_mode()
+    raster.Color { r: d.r.to_u8(), g: d.g.to_u8(), b: d.b.to_u8(), a: c.a }
 }
 
 /// Upstream's `!isColorDark(color, threshold)`.

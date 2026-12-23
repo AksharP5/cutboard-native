@@ -85,6 +85,7 @@ priv fn each_layer(s: Shadow, take: (ShadowLayer) -> ()) {
         .Message => for layer in CHAT_MSG_SHADOW { take(layer) }
         .Sidebar => for layer in SIDEBAR_SHADOW { take(layer) }
         .Knob => take(ShadowLayer { dy: 1.0, blur: 3.0, spread: 0.0, color: raster.Color.rgba(0, 0, 0, 64) })
+        .Raised => take(ShadowLayer { dy: 1.0, blur: 3.0, spread: 0.0, color: raster.Color.rgba(0, 0, 0, 36) })
         .Lifted => take(ShadowLayer { dy: 6.0, blur: 16.0, spread: 0.0, color: raster.Color.rgba(0, 0, 0, 64) })
     }
 }
@@ -294,15 +295,19 @@ priv fn paint_fade(mut list: raster.List, r: geo.Bounds, color: raster.Color) {
 }
 
 /// The squares behind a transparent color, as in upstream's `.is-transparent` background image.
+/// Upstream's 16 pixel tile, `left center`.
 priv fn paint_checkers(mut list: raster.List, r: geo.Bounds, radius: f64) {
     let side: f64 = 8.0
     list.push_clip_rrect(r, raster.Radii.all(radius), true)
-    list.fill_rect(r, raster.Color.WHITE)
     let squares = geo.Path.new()
-    let y = r.y1
-    let row: u64 = 0
+    let y = (r.y1 + r.y2) / 2.0 - side
+    let is_even = true
+    while y > r.y1 {
+        y -= side
+        is_even = !is_even
+    }
     while y < r.y2 {
-        let x = r.x1 + (if row % 2 == 0 { 0.0 } else { side })
+        let x = r.x1 + (if is_even { 0.0 } else { side })
         while x < r.x2 {
             squares.move_to(x, y)
             squares.line_to(x + side, y)
@@ -312,7 +317,7 @@ priv fn paint_checkers(mut list: raster.List, r: geo.Bounds, radius: f64) {
             x += side * 2.0
         }
         y += side
-        row += 1
+        is_even = !is_even
     }
     list.fill(squares, .NonZero, raster.Color.rgba(0, 0, 0, 20))
     list.pop()
