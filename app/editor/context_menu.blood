@@ -1,0 +1,84 @@
+/// Opening the context menu of the canvas or of what is under the pointer. Port of `components/App.contextMenu.tsx`;
+/// `chrome` draws what `context_menu_items` lists.
+namespace editor
+
+/// `open`.
+priv fn open_context_menu(mut e: Editor, at: geo.Point, button: Button, device: model.PointerType) {
+    bucket_fill_cancel(mut e)
+    let is_drawing_press = device is .Touch || (device is .Pen && !(button is .Right))
+    if is_drawing_press && e.state.active_tool.ty != e.preferred_selection_tool() { return }
+    let p = e.state.to_scene(at.x, at.y)
+    let hit = e.get_element_at_position(p, HitOptions { prefer_selected: true, include_locked: true })
+    let selected = e.selection()
+    let is_on_element = hit.is_some() || e.is_hitting_common_bounding_box(p, selected)
+    if hit is .Some(i) {
+        // Locked ones too, so that the menu can offer to unlock them.
+        if !e.is_selected(e.scene.elements[i].id) { e.select([i], SelectOptions { include_locked: true }) }
+    }
+    e.state.show_hyperlink_popup = .Hidden
+    e.state.context_menu = .Some(model.ContextMenu {
+        kind: if is_on_element { .Element } else { .Canvas }
+        top: at.y - e.state.offset_top
+        left: at.x - e.state.offset_left
+    })
+}
+
+pub enum MenuEntry {
+    Separator
+    Do(ActionName)
+    /// The submenu `labels.arrange`.
+    Arrange(Vec<ActionName>)
+}
+
+/// `getItems` and `getVisibleItems`: the menu for the state as it is, without what is not on offer.
+pub fn Editor.context_menu_items(mut e: Editor, kind: model.ContextMenuKind) -> Vec<MenuEntry> {
+    let sections: Vec<Vec<ActionName>> = if kind is .Canvas { canvas_sections(e.state.view_mode_enabled) } else { element_sections(e.state.view_mode_enabled) }
+    let out: Vec<MenuEntry> = []
+    for section in sections {
+        let shown: Vec<ActionName> = []
+        for name in section { if e.is_enabled(name) { shown.push(name) } }
+        if shown.is_empty() { continue }
+        if out.len() > 0 { out.push(.Separator) }
+        if section[0] is .SendBackward {
+            if !(e.ui.form_factor is .Desktop) { shown.retain { name => !(name is .SendBackward | .BringForward | .SendToBack | .BringToFront) } }
+            out.push(.Arrange(move shown))
+            continue
+        }
+        for name in shown { out.push(.Do(name)) }
+    }
+    out
+}
+
+priv fn canvas_sections(is_view_mode: bool) -> Vec<Vec<ActionName>> {
+    if is_view_mode { return [[.CopyAsPng, .CopyAsSvg, .GridMode, .ZenMode, .ViewMode, .Minimap, .Stats]] }
+    [
+        [.Paste]
+        [.CopyAsPng, .CopyAsSvg, .CopyText]
+        [.SelectAll, .UnlockAllElements]
+        [.GridMode, .ObjectsSnapMode, .ArrowBinding, .MidpointSnapping, .ZenMode, .ViewMode, .Minimap, .Stats]
+    ]
+}
+
+priv fn element_sections(is_view_mode: bool) -> Vec<Vec<ActionName>> {
+    if is_view_mode { return [[.Copy, .CopyAsPng, .CopyAsSvg, .CopyText]] }
+    [
+        [.Cut, .Copy, .Paste]
+        [.SelectAllElementsInFrame, .RemoveAllElementsFromFrame, .WrapSelectionInFrame]
+        [.CropEditor, .ConvertToPieSlice]
+        [.CopyAsPng, .CopyAsSvg, .CopyText]
+        [.CopyStyles, .PasteStyles]
+        [.Group, .AutoResize, .UnbindText, .BindText, .WrapTextInContainer, .Ungroup]
+        [.AddToLibrary]
+        [
+            .SendBackward, .BringForward, .SendToBack, .BringToFront
+            .AlignLeft, .AlignHorizontallyCentered, .AlignRight
+            .AlignTop, .AlignVerticallyCentered, .AlignBottom
+            .DistributeHorizontally, .DistributeVertically
+            .FlipHorizontal, .FlipVertical
+        ]
+        [.ToggleLinearEditor]
+        [.Hyperlink, .CopyElementLink]
+        [.DuplicateSelection, .ToggleElementLock]
+        [.DeleteSelectedElements]
+    ]
+}

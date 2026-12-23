@@ -1,0 +1,172 @@
+/// The eraser: what its trail touches is marked, and deleted on release. Port of `eraser/index.ts` and of
+/// `handleEraser` and `eraseElements` in `components/App.tsx`.
+namespace editor
+
+pub struct Eraser {
+    pub trail: sketch.AnimatedTrail = sketch.AnimatedTrail.new(ERASER_TRAIL)
+    /// `groupsToErase`: the groups that are marked whole.
+    priv groups: Set<str> = Set.new()
+}
+
+priv const ERASER_TRAIL: sketch.LaserOptions = sketch.LaserOptions {
+    streamline: 0.2, size: 5.0, keep_head: true, size_mapping: .Decay { time: 200.0, length: 10.0 }
+}
+
+/// How close to the outline of a stroke counts, in the scene and in screen pixels.
+priv const FREEDRAW_REACH: f64 = 2.25
+priv const FREEDRAW_SCREEN_REACH: f64 = 5.0
+
+/// `endPath`. What is marked stays in `Editor.pending_erasure`.
+pub fn Eraser.end_path(mut t: Eraser) {
+    t.trail.clear()
+    t.groups.clear()
+}
+
+priv fn eraser_start(mut e: Editor, at: geo.Point) {
+    e.trails.eraser.end_path()
+    e.pending_erasure.clear()
+    e.trails.eraser.trail.start_path(at.x, at.y, e.now)
+}
+
+/// `handleEraser`: marks what the last stretch of the trail touches, or with Alt takes the mark away.
+priv fn erase_to(mut e: Editor, at: geo.Point, restores: bool) {
+    e.trails.eraser.trail.add_point(at.x, at.y, e.now)
+    let .Some((to, from)) = last_two_points(e.trails.eraser.trail) else { return }
+    let segment = geo.line_segment(to, from)
+    let visible = e.take_visible()
+    for i in visible {
+        if e.scene.elements[i].locked { continue }
+        if e.pending_erasure.contains(e.scene.elements[i].id) != restores { continue }
+        if !eraser_touches(mut e, segment, i) { continue }
+        mark_for_erasure(mut e, i, !restores)
+    }
+    e.trails.visible = move visible
+}
+
+priv fn last_two_points(trail: sketch.AnimatedTrail) -> Option<(geo.Point, geo.Point)> {
+    let .Some(current) = view trail.current else { return .None }
+    let n = current.original_points.len()
+    if n < 2 { return .None }
+    let a = current.original_points[n - 1]
+    let b = current.original_points[n - 2]
+    .Some((geo.pt(a.x, a.y), geo.pt(b.x, b.y)))
+}
+
+/// Marks or unmarks an element with its outermost group, its label and its container.
+priv fn mark_for_erasure(mut e: Editor, i: u64, marked: bool) {
+    let ids: Vec<str> = []
+    let x = e.scene.elements[i]
+    if x.group_ids.len() > 0 {
+        let group = x.group_ids[x.group_ids.len() - 1].clone()
+        if e.trails.eraser.groups.contains(group) != marked {
+            for k in shape.get_elements_in_group(e.scene, group) { ids.push(e.scene.elements[k].id.clone()) }
+            if marked { e.trails.eraser.groups.insert(move group) } else { e.trails.eraser.groups.remove(group) }
+        }
+    }
+    if model.get_bound_text_element_id(x) is .Some(label) { ids.push(label.clone()) }
+    if x.is_bound_to_container() && x.container_id is .Some(container) { ids.push(container.clone()) }
+    ids.push(x.id.clone())
+    for id in ids {
+        if marked { e.pending_erasure.insert(id.clone()) } else { e.pending_erasure.remove(id) }
+    }
+}
+
+/// `eraserTest`: whether the stretch from `segment.b` to `segment.a` touches the element.
+priv fn eraser_touches(mut e: Editor, segment: geo.LineSegment, i: u64) -> bool {
+    let is_freedraw = e.scene.elements[i].ty is .Freedraw
+    // Grown by the stroke on both sides. Most of what is in view is nowhere near.
+    let threshold = if is_freedraw { 15.0 } else { e.scene.elements[i].stroke_width / 2.0 }
+    let reach = geo.Bounds {
+        x1: geo.js.min(segment.a.x, segment.b.x) - threshold
+        y1: geo.js.min(segment.a.y, segment.b.y) - threshold
+        x2: geo.js.max(segment.a.x, segment.b.x) + threshold
+        y2: geo.js.max(segment.a.y, segment.b.y) + threshold
+    }
+    let b = e.bounds.bounds(e.scene, i)
+    let around = geo.Bounds { x1: b.x1 - threshold, y1: b.y1 - threshold, x2: b.x2 + threshold, y2: b.y2 + threshold }
+    if !shape.do_bounds_intersect(reach, around) { return false }
+
+    let x = e.scene.elements[i]
+    if shape.should_test_inside(x) && shape.is_point_in_element(segment.b, x, e.scene) { return true }
+    if is_freedraw { return eraser_touches_stroke(e, segment, x) }
+    if x.ty is .Arrow || (x.ty is .Line && !x.polygon) {
+        let tolerance = geo.js.max(x.stroke_width, x.stroke_width * 2.0 / e.state.zoom)
+        for side in shape.get_element_line_segments(x, e.scene) {
+            if geo.line_segments_distance(side, segment) <= tolerance { return true }
+        }
+        return false
+    }
+    if shape.intersect_element_with_line_segment(x, e.scene, segment, 0.0, true).len() > 0 { return true }
+    let .Some(label) = shape.get_bound_text_element(x, e.scene) else { return false }
+    shape.intersect_element_with_line_segment(label_in_place(x, label), e.scene, segment, 0.0, true).len() > 0
+}
+
+/// The label where it belongs in its container, whatever its own position says.
+priv fn label_in_place(container: model.Element, label: model.Element) -> model.Element {
+    let at = shape.compute_bound_text_position(container, label)
+    let placed = label.clone()
+    placed.x = at.x
+    placed.y = at.y
+    placed
+}
+
+priv fn eraser_touches_stroke(e: Editor, segment: geo.LineSegment, x: model.Element) -> bool {
+    let outline = sketch.freedraw_outline_points(x.points, x.pressures, shape.freedraw_options(x))
+    if outline.len() < 2 { return false }
+    for p in mut outline { p = geo.pt(p.x + x.x, p.y + x.y) }
+    // `getFreedrawOutlineAsSegments`: turned around the middle of the stroke as it is without its angle.
+    let b = shape.get_element_bounds(x, e.scene, non_rotated: true)
+    let center = geo.pt((b.x1 + b.x2) / 2.0, (b.y1 + b.y2) / 2.0)
+    let tolerance = geo.js.max(FREEDRAW_REACH, FREEDRAW_SCREEN_REACH / e.state.zoom)
+    let from = geo.point_rotate_rads(outline[0], center, x.angle)
+    for k in 1..outline.len() {
+        let to = geo.point_rotate_rads(outline[k], center, x.angle)
+        if geo.line_segments_distance(geo.line_segment(from, to), segment) <= tolerance { return true }
+        from = to
+    }
+    geo.polygon_includes_point_non_zero(segment.a, outline)
+}
+
+/// `eraseElements`: deletes what is marked, with the children of marked frames and the labels of marked containers.
+priv fn erase_elements(mut e: Editor) {
+    let marked = std.mem.take(mut e.pending_erasure)
+    if marked.is_empty() { return }
+    for id in marked.items_view() {
+        if e.scene.position(id) is .Some(i) { unbind_erased(mut e, i) }
+    }
+    let did_change = false
+    for i in 0..e.scene.elements.len() {
+        let x = e.scene.elements[i]
+        let is_marked = marked.contains(x.id)
+            || (if x.frame_id is .Some(frame) { marked.contains(frame) } else { false })
+            || (if x.container_id is .Some(container) { x.is_bound_to_container() && marked.contains(container) } else { false })
+        if !is_marked { continue }
+        did_change = true
+        let _ = e.scene.mutate(i, model.ElementUpdate { is_deleted: .Some(true) })
+    }
+    if did_change { e.store.schedule_capture() }
+}
+
+/// A binding is kept on both elements, so the one that stays has to forget it.
+priv fn unbind_erased(mut e: Editor, i: u64) {
+    let id = e.scene.elements[i].id.clone()
+    if e.scene.elements[i].ty is .Arrow {
+        for binding in [e.scene.elements[i].start_binding.clone(), e.scene.elements[i].end_binding.clone()] {
+            let .Some(b) = view binding else { continue }
+            let .Some(k) = e.scene.position(b.element_id) else { continue }
+            let kept = e.scene.elements[k].bound_elements.clone() ?? []
+            kept.retain { x => x.id != id }
+            let _ = e.scene.mutate(k, model.ElementUpdate { bound_elements: .Some(.Some(move kept)) })
+        }
+        return
+    }
+    if !e.scene.elements[i].is_bindable() { return }
+    for b in e.scene.elements[i].bound_elements.clone() ?? [] {
+        if !(b.ty is .Arrow) { continue }
+        let .Some(k) = e.scene.position(b.id) else { continue }
+        let starts = if e.scene.elements[k].start_binding is .Some(s) { s.element_id == id } else { false }
+        let ends = if e.scene.elements[k].end_binding is .Some(s) { s.element_id == id } else { false }
+        if starts { let _ = e.scene.mutate(k, model.ElementUpdate { start_binding: .Some(.None) }) }
+        if ends { let _ = e.scene.mutate(k, model.ElementUpdate { end_binding: .Some(.None) }) }
+    }
+}

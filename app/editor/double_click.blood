@@ -1,0 +1,94 @@
+/// Double clicks and double taps. Port of `handleCanvasDoubleClick` in `components/App.tsx`.
+namespace editor
+
+/// `shouldHandleBrowserCanvasDoubleClick`: two presses far apart are two clicks, however quick.
+priv fn is_double_click(e: Editor, event: Pointer) -> bool {
+    let clicks = e.pointers.clicks
+    if event.device is .Touch || clicks.is_empty() { return true }
+    if clicks.len() < 2 { return false }
+    geo.point_distance(clicks[0], clicks[1]) <= model.DOUBLE_TAP_POSITION_THRESHOLD
+}
+
+/// `handleCanvasClick`: remembers the last two clicks of the left button.
+priv fn remember_click(mut e: Editor, event: Pointer) {
+    if !(event.button is .Left) {
+        e.pointers.clicks.clear()
+        return
+    }
+    if e.pointers.clicks.len() > 1 { e.pointers.clicks.remove(0) }
+    e.pointers.clicks.push(geo.pt(event.x, event.y))
+}
+
+priv fn double_click(mut e: Editor, event: Pointer) {
+    if e.state.editing_text_element.is_some() || !is_double_click(e, event) || e.state.multi_element.is_some() { return }
+    let tool = e.state.active_tool.ty
+    // An alt-click cycles the selection. In the crop editor it mirrors which sides open.
+    if event.mods.alt && !(tool is .Autoshape) && e.state.cropping_element_id.is_none() { return }
+    if tool != e.preferred_selection_tool() && !(tool is .Autoshape) { return }
+
+    let at = e.state.to_scene(event.x, event.y)
+    let selected = e.selection()
+    if selected.len() == 1 {
+        let i = selected[0]
+        if e.scene.elements[i].is_linear() { if linear_double_click(mut e, event, at) { return } }
+        if e.scene.elements[i].ty is .Image {
+            if !maybe_uncrop_sides(mut e, i, at, event.mods.alt) { start_image_cropping(mut e, i) }
+            return
+        }
+    }
+    e.reset_cursor()
+    let hit = e.get_element_at_position(at)
+    if hit is .Some(i) && enter_group(mut e, i) { return }
+    if e.state.view_mode_enabled { return }
+    if hit is .Some(i) {
+        if e.scene.elements[i].is_iframe_like() {
+            if is_embeddable_interactive(e, i) {
+                e.state.active_embeddable = .Some(model.ActiveEmbeddable { element_id: e.scene.elements[i].id.clone(), state: .Active })
+            }
+            return
+        }
+    }
+    if e.state.selected_linear_element is .Some(line) { if line.is_editing { return } }
+
+    let container: Option<u64> = .None
+    if !event.mods.command() {
+        // A single selected element is what the double click is about, wherever it lands.
+        if selected.len() == 1 {
+            let x = e.scene.elements[selected[0]]
+            if x.is_text_bindable_container() && !x.locked { container = .Some(selected[0]) }
+        } else {
+            container = get_text_bindable_container_at(mut e, at)
+        }
+    }
+    let start = StartText { at, insert_at_parent_center: !event.mods.alt }
+    if container is .Some(c) {
+        let x = e.scene.elements[c]
+        let threshold = e.get_element_hit_threshold(c)
+        let is_centered = tool is .Autoshape || e.scene.get_bound_text_element(x).is_some() || !model.is_transparent(x.background_color)
+            || shape.hit_element_itself(at, x, e.scene, threshold)
+        if is_centered { start.at = shape.get_container_center(x) }
+        start.container = .Some(x.id.clone())
+    }
+    start_text_editing(mut e, move start)
+}
+
+/// Goes into the selected group that the element is in, and selects the element.
+priv fn enter_group(mut e: Editor, i: u64) -> bool {
+    let group: Option<str> = .None
+    if shape.get_selected_group_id_for_element(e.scene.elements[i], e.state.selected_group_ids) is .Some(id) { group = .Some(id.clone()) }
+    if group.is_none() { return false }
+    e.store.schedule_capture()
+    let ids: Set<str> = Set.new()
+    ids.insert(e.scene.elements[i].id.clone())
+    let Selection { ids: selected, groups, editing_group } = select_groups_for_selected_elements(e.scene, move ids, move group)
+    e.state.selected_element_ids = move selected
+    e.state.selected_group_ids = move groups
+    e.state.editing_group_id = move editing_group
+    true
+}
+
+/// `startImageCropping`.
+pub fn start_image_cropping(mut e: Editor, i: u64) {
+    e.store.schedule_capture()
+    e.state.cropping_element_id = .Some(e.scene.elements[i].id.clone())
+}

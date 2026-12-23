@@ -1,0 +1,43 @@
+/// The strokes that follow the pointer and leave no element: laser, eraser and lasso. Port of `laserTrails.ts` and of
+/// what `App.tsx` does with `animatedTrail.ts`. They are drawn by `render`, from `laser_path`, `eraser_path` and
+/// `lasso.trail`.
+namespace editor
+
+pub struct Trails {
+    pub laser: sketch.AnimatedTrail = sketch.AnimatedTrail.new(LASER_TRAIL)
+    pub eraser: Eraser = Eraser {}
+    pub lasso: Lasso = Lasso {}
+    /// The outlines at the last tick, in the window.
+    pub laser_path: geo.Path = geo.Path {}
+    pub eraser_path: geo.Path = geo.Path {}
+    /// `visibleElements`: scratch space for the eraser and the lasso, which look at them on every move.
+    priv visible: Vec<u64> = []
+}
+
+priv const LASER_TRAIL: sketch.LaserOptions = sketch.LaserOptions {
+    simplify: 0.0, streamline: 0.4, size_mapping: .Decay { time: 1000.0, length: 50.0 }
+}
+
+/// A frame is needed soon: a trail grows, fades, or its dashes march.
+pub fn Trails.is_animating(t: Trails) -> bool {
+    t.lasso.has_current() || t.laser.current.is_some() || t.laser.past.len() > 0 || t.eraser.trail.current.is_some()
+        || !t.laser_path.segs.is_empty() || !t.eraser_path.segs.is_empty()
+}
+
+/// Traces the trails anew and drops those that have faded.
+priv fn animate_trails(mut e: Editor) {
+    let s = e.state
+    let view = sketch.TrailView { zoom: s.zoom, scroll_x: s.scroll_x, scroll_y: s.scroll_y, offset_left: s.offset_left, offset_top: s.offset_top }
+    e.trails.laser_path.segs.clear()
+    e.trails.eraser_path.segs.clear()
+    let _ = e.trails.laser.frame(view, e.now, mut e.trails.laser_path)
+    let _ = e.trails.eraser.trail.frame(view, e.now, mut e.trails.eraser_path)
+}
+
+/// The elements in view, in z-order. Give the list back to `e.trails.visible` when done, so that its memory is kept.
+priv fn Editor.take_visible(mut e: Editor) -> Vec<u64> {
+    let out = std.mem.take(mut e.trails.visible)
+    out.clear()
+    shape.push_elements_in_viewport(e.scene, shape.Viewport.of(e.state), mut e.bounds, mut out)
+    out
+}

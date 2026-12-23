@@ -1,0 +1,203 @@
+/// Moves of the pointer: what is hovered, and where a press goes. Port of `handleCanvasPointerMove` and
+/// `onPointerMoveFromPointerDownHandler` in `components/App.tsx`.
+namespace editor
+
+priv fn pointer_move(mut e: Editor, event: Pointer) {
+    hover(mut e, event)
+    if e.pan.is_active() { pan_move(mut e, event) }
+    if e.ellipse_arc.is_dragging { ellipse_arc_pointer(mut e, event) }
+    if std.mem.take(mut e.press) is .Some(mut p) {
+        if p.is_live { move_press(mut e, mut p, event) }
+        e.press = .Some(move p)
+    }
+}
+
+/// Whether something is drawn or dragged, so that the pointer keeps the cursor it has.
+priv fn is_busy(e: Editor) -> bool {
+    e.state.new_element.is_some() || e.state.selection_element.is_some() || e.state.selected_elements_are_being_dragged || e.state.multi_element.is_some()
+}
+
+/// `handleCanvasPointerMove`.
+priv fn hover(mut e: Editor, event: Pointer) {
+    if event.id != 0 { e.pointers.moved = .Some(event.clone()) }
+    e.sync_modifiers(event.mods)
+    let at = e.state.to_scene(event.x, event.y)
+    e.pointers.coords = .Some(at)
+    touch_pointer_move(mut e, event)
+    if e.is_navigating() { return }
+    if !is_busy(e) {
+        if !e.ellipse_arc.is_dragging { apply_tool_cursor(mut e, e.state.active_tool.ty) }
+        e.highlight_frame(if can_draw_into_frame(e.state.active_tool.ty) { e.get_top_layer_frame_at(at) } else { .None })
+    }
+    text_tool_update_hover(mut e, at, event)
+    if e.state.new_element.is_none() { snap_hover(mut e, at, event) }
+    if linear_hover(mut e, at, event) { return }
+
+    let tool = e.state.active_tool.ty
+    if event.buttons != 0 || !(tool is .Laser | .Selection | .Lasso | .Text | .Eraser) { return }
+    let selected = e.selection()
+    if hover_handles(mut e, selected, at, event.device) || tool is .Eraser { return }
+
+    let top = e.get_element_at_position(at, HitOptions { prefer_selected: true, include_locked: true })
+    let hit: Option<u64> = if top is .Some(i) { if e.scene.elements[i].locked { .None } else { top } } else { .None }
+    if !embeddable_hover(mut e, hit, at) { e.links.hit = get_element_link_at_position(e, at, top) }
+    if !apply_link_hover(mut e) {
+        if tool is .Laser { return }
+        hover_element(mut e, selected, hit, at, event)
+        if e.state.selected_linear_element.is_some() { hover_selected_linear_element(mut e, at) }
+    }
+    if !e.is_linking() { return }
+    let .Some(i) = hit else {
+        e.state.hovered_element_ids.clear()
+        return
+    }
+    let ids: Set<str> = Set.new()
+    ids.insert(e.scene.elements[i].id.clone())
+    e.state.hovered_element_ids = select_groups_for_selected_elements(e.scene, move ids, e.state.editing_group_id.clone()).ids
+}
+
+/// `isEligibleFrameChildType`, for tools.
+priv fn can_draw_into_frame(tool: model.ToolType) -> bool {
+    tool is .Rectangle | .StickyNote | .Diamond | .Ellipse | .Arrow | .Line | .Freedraw | .Text | .Image | .Frame | .Embeddable
+}
+
+/// Shows where a shape would start if the button went down here.
+priv fn snap_hover(mut e: Editor, at: geo.Point, event: Pointer) {
+    if shape.is_active_tool_non_linear_snappable(e.state.active_tool.ty) {
+        let snapped = shape.get_snap_lines_at_pointer(e.scene, shape.Viewport.of(e.state), at, e.state, event.mods.command(), mut e.bounds)
+        e.state.origin_snap_offset = .Some(snapped.offset)
+        e.state.snap_lines = move snapped.lines
+        return
+    }
+    if !e.state.selected_elements_are_being_dragged && e.state.selection_element.is_none() { e.state.snap_lines.clear() }
+}
+
+/// `true` when the pointer is on a handle, and has its cursor.
+priv fn hover_handles(mut e: Editor, selected: [u64], at: geo.Point, device: model.PointerType) -> bool {
+    if is_hitting_text_auto_resize_handle(e, selected, at) {
+        e.set_cursor(.Pointer)
+        return true
+    }
+    if ellipse_arc_cursor_at(e, selected, at, device) is .Some(cursor) {
+        e.set_cursor(cursor)
+        return true
+    }
+    if get_edited_text_resize_handle_at(e, at) is .Some(handle) {
+        if shape.get_cursor_for_resizing_element(.None, handle) is .Some(cursor) { e.set_cursor(Cursor.of(cursor)) }
+        return true
+    }
+    // The points of a line come before the handles of its box.
+    if e.state.selected_linear_element is .Some(line) {
+        if selected.len() == 1 && !line.is_editing { hover_selected_linear_element(mut e, at) }
+    }
+    let .Some(grabbed) = e.get_transform_handle_at(selected, at, device) else { return false }
+    let cursor = if grabbed.element is .Some(i) {
+        shape.get_cursor_for_resizing_element(.Some(e.scene.elements[i]), grabbed.handle)
+    } else {
+        shape.get_cursor_for_resizing_element(.None, grabbed.handle)
+    }
+    if cursor is .Some(c) { e.set_cursor(Cursor.of(c)) }
+    true
+}
+
+/// The cursor over an element or the empty canvas.
+priv fn hover_element(mut e: Editor, selected: [u64], hit: Option<u64>, at: geo.Point, event: Pointer) {
+    if hit is .Some(i) {
+        let x = e.scene.elements[i]
+        let has_link = (x.link ?? "") != "" || x.ty is .Embeddable
+        if has_link && e.is_selected(x.id) && e.state.context_menu.is_none() && e.state.show_hyperlink_popup is .Hidden {
+            e.state.show_hyperlink_popup = .Info
+            return
+        }
+    }
+    if e.state.active_tool.ty is .Text {
+        e.set_cursor(text_tool_cursor(e))
+        return
+    }
+    let is_on_box = e.is_hitting_common_bounding_box(at, selected)
+    if !event.mods.command() && is_on_box {
+        e.set_cursor(.Move)
+        return
+    }
+    if e.state.view_mode_enabled {
+        e.set_cursor(.Grab)
+        return
+    }
+    let hit_id: Option<str> = if hit is .Some(i) { .Some(e.scene.elements[i].id.clone()) } else { .None }
+    if e.is_linking() || event.mods.command() || hit_id == e.state.editing_text_element {
+        e.set_cursor(.Auto)
+        return
+    }
+    let .Some(i) = hit else { return }
+    let x = e.scene.elements[i]
+    // An elbow arrow that is bound goes where it is bound to.
+    if x.is_elbow_arrow() && (x.start_binding.is_some() || x.end_binding.is_some()) { return }
+    if !(e.state.active_tool.ty is .Lasso) || selected.len() > 0 { e.set_cursor(.Move) }
+}
+
+/// `onPointerMoveFromPointerDownHandler`.
+priv fn move_press(mut e: Editor, mut p: Press, event: Pointer) {
+    if e.is_linking() { return }
+    let at = e.state.to_scene(event.x, event.y)
+    e.state.active_locked_id = .None
+    if drag_fixed_segment(mut e, mut p, at, event) { return }
+    if p.drag.offset.is_none() {
+        let selected = e.selection()
+        p.drag.offset = .Some(shape.get_drag_offset_xy(e.scene, selected, p.origin))
+    }
+    if text_tool_pointer_move(mut e, mut p, event) { return }
+    let tool = e.state.active_tool.ty
+    if tool is .Eraser {
+        erase_to(mut e, at, event.mods.alt)
+        return
+    }
+    if tool is .Laser { e.trails.laser.add_point(at.x, at.y, e.now) }
+    if draw_shape_pointer_move(mut e, at) { return }
+    if p.resize.is_resizing {
+        p.last_coords = at
+        if maybe_handle_resize(mut e, mut p, event.mods) { return }
+    }
+    if e.state.selected_linear_element.is_some() { if drag_linear_editor(mut e, mut p, at, event) { return } }
+    if drag_selection(mut e, mut p, event, at) { return }
+
+    if e.state.selection_element.is_some() {
+        p.last_coords = at
+        if event.mods.alt {
+            swap_box_for_lasso(mut e, p, at, event.mods.shift)
+            return
+        }
+        drag_new(mut e, mut p, event.mods)
+    } else if e.state.active_tool.ty is .Lasso {
+        if event.mods.alt || !e.state.active_tool.from_selection {
+            lasso_to(mut e, at, event.mods.shift)
+        } else {
+            e.set_active_tool(.Selection)
+            create_generic(mut e, p, .Selection)
+            p.last_coords = at
+            drag_new(mut e, mut p, event.mods)
+            e.trails.lasso.end_path()
+        }
+    } else {
+        let .Some(i) = e.find(e.state.new_element) else { return }
+        match e.scene.elements[i].ty {
+            .Freedraw => freedraw_pointer_move(mut e, i, event)
+            .Line | .Arrow => {
+                p.drag.has_occurred = true
+                drag_new_linear_element(mut e, mut p, i, at, event)
+            }
+            _ => {
+                p.last_coords = at
+                drag_new(mut e, mut p, event.mods)
+            }
+        }
+    }
+    box_select(mut e, mut p, event)
+}
+
+/// Alt turns the selection box into a lasso from the same corner.
+priv fn swap_box_for_lasso(mut e: Editor, p: Press, at: geo.Point, keeps_selection: bool) {
+    e.set_active_tool(.Lasso, ToolChoice { from_selection: true, keep_selection: keeps_selection })
+    if !e.trails.lasso.has_current() { lasso_start(mut e, p.origin, keeps_selection) }
+    lasso_to(mut e, at, keeps_selection)
+    e.state.selection_element = .None
+}

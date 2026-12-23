@@ -1,0 +1,31 @@
+/// Undo and redo. Port of `actionHistory.tsx`.
+namespace editor
+
+priv fn action_history(mut e: Editor, move action: Action) -> ActionResult {
+    // What is being drawn or dragged is not in the history yet.
+    let is_busy = e.state.multi_element.is_some() || e.state.resizing_element.is_some() || e.state.editing_text_element.is_some()
+        || e.state.new_element.is_some() || e.state.selected_elements_are_being_dragged || e.state.selection_element.is_some()
+        || e.flowchart.is_creating || e.draw_shape.is_drawing
+    if is_busy { return .Done(.Eventually) }
+    let undoes = action.name() is .Undo
+    let did = if undoes {
+        e.history.undo(mut e.store, mut e.scene, mut e.state, { (mut scene, redraw, changed) => redraw_after_delta(mut scene, redraw, changed, mut e.fonts) })
+    } else {
+        e.history.redo(mut e.store, mut e.scene, mut e.state, { (mut scene, redraw, changed) => redraw_after_delta(mut scene, redraw, changed, mut e.fonts) })
+    }
+    .Done(if did { .Never } else { .Eventually })
+}
+
+/// Labels and arrows are laid out anew around what an undo step changed.
+priv fn redraw_after_delta(mut scene: model.Scene, redraw: history.Redraw, changed: [u64], mut fonts: typeface.Fonts) {
+    match redraw {
+        .TextBox { text, container } => { let _ = shape.redraw_text_bounding_box(mut scene, text, .Some(container), mut fonts) }
+        .BoundArrows { element } => {
+            let ids: Set<str> = Set.new()
+            for i in changed { ids.insert(scene.elements[i].id.clone()) }
+            let labels: Vec<u64> = []
+            shape.update_bound_elements(mut scene, element, ids, mut labels)
+            shape.wrap_arrow_labels(mut scene, labels, mut fonts)
+        }
+    }
+}

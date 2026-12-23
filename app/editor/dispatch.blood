@@ -1,0 +1,149 @@
+/// Where each event goes, in the order the listeners of `components/App.tsx` see it, and what ends a gesture from
+/// outside.
+namespace editor
+
+priv fn dispatch(mut e: Editor, move event: Event) {
+    match move event {
+        .Pointer(pointer) => on_pointer(mut e, pointer)
+        .PointerLeave => {
+            text_tool_cancel(mut e)
+            e.state.suggested_binding = .None
+        }
+        .DoubleClick(pointer) => double_click(mut e, pointer)
+        .ContextMenu(pointer) => open_context_menu(mut e, geo.pt(pointer.x, pointer.y), pointer.button, pointer.device)
+        .Wheel(wheel) => on_wheel(mut e, wheel)
+        .Pinch(pinch) => on_pinch(mut e, pinch)
+        .Key(key) => on_key(mut e, key)
+        .Text { text } => { if e.state.editing_text_element.is_some() { text_editor_input(mut e, text) } }
+        .Compose(composition) => { if e.state.editing_text_element.is_some() { text_editor_compose(mut e, composition) } }
+        .DragOver { x, y } => { e.pointers.position = geo.pt(x, y) }
+        .DragLeave => {}
+        .Drop(drop) => { if !e.state.view_mode_enabled { on_drop(mut e, move drop) } }
+        .DragTool { tool, pointer } => tool_drag_start(mut e, tool, pointer)
+        .Focus { gained } => on_focus(mut e, gained)
+        .Resize { left, top, width, height } => on_resize(mut e, left, top, width, height)
+        .Reply(reply) => on_reply(mut e, move reply)
+    }
+}
+
+priv fn on_pointer(mut e: Editor, given: Pointer) {
+    if tool_drag_pointer(mut e, given) { return }
+    let event = given.clone()
+    // A second button of the mouse going down or up while another is held is a move, as the browser has it.
+    let held = event.buttons.count_ones()
+    if event.device is .Mouse && ((event.phase is .Down && held > 1) || (event.phase is .Up && held > 0)) { event.phase = .Move }
+    if e.state.editing_text_element.is_some() { if text_editor_pointer(mut e, event) { return } }
+    match event.phase {
+        .Down => {
+            e.pointers.position = geo.pt(event.x, event.y)
+            if !(event.device is .Mouse) { e.ui.is_touch_screen = true }
+            pointer_down(mut e, event)
+            e.duplicate.handed_over_text = .None
+            touch_start(mut e, event)
+        }
+        .Move => {
+            e.pointers.position = geo.pt(event.x, event.y)
+            pointer_move(mut e, event)
+        }
+        .Up => {
+            pointer_up(mut e, event)
+            touch_end(mut e, event)
+            if event.device is .Touch { return }
+            remember_click(mut e, event)
+            if event.button is .Left && event.clicks > 0 && event.clicks % 2 == 0 {
+                commit(mut e)
+                double_click(mut e, event)
+            }
+        }
+        .Cancel => {
+            touch_pointer_gone(mut e, event)
+            recover_lost_release(mut e, .Some(event))
+            touch_end(mut e, event)
+        }
+    }
+}
+
+priv fn on_key(mut e: Editor, given: Key) {
+    if given.down && given.key == "Escape" && e.tool_drag.preview.is_some() {
+        tool_drag_cancel(mut e)
+        return
+    }
+    let key = given.clone()
+    if e.state.editing_text_element.is_some() && key.target is .Canvas {
+        if key.down && text_editor_key(mut e, key) { return }
+        key.target = .Field
+    }
+    if key.down { key_down(mut e, key) } else { key_up(mut e, key) }
+    // A modifier changes what a drag does, so it is done over without the pointer moving.
+    if std.mem.take(mut e.press) is .Some(mut p) {
+        if p.is_live && !maybe_handle_resize(mut e, mut p, key.mods) { drag_new(mut e, mut p, key.mods) }
+        e.press = .Some(move p)
+    }
+}
+
+/// `onBlur`. Keys and buttons let go in another window are not heard of here.
+priv fn on_focus(mut e: Editor, gained: bool) {
+    if e.state.editing_text_element.is_some() { text_editor_focus(mut e, gained) }
+    if gained {
+        recover_lost_release(mut e, .None)
+        return
+    }
+    e.pan.is_space_held = false
+    e.modifiers = HeldModifiers {}
+    e.state.is_binding_enabled = e.state.binding_preference is .Enabled
+    tool_drag_cancel(mut e)
+}
+
+/// `updateDOMRect`.
+priv fn on_resize(mut e: Editor, left: f64, top: f64, width: f64, height: f64) {
+    if e.state.width == width && e.state.height == height && e.state.offset_left == left && e.state.offset_top == top { return }
+    e.state.offset_left = left
+    e.state.offset_top = top
+    e.state.width = width
+    e.state.height = height
+    e.constrain_viewport()
+}
+
+/// `terminateActiveInteraction`: ends whatever is going on before view mode takes over.
+priv fn terminate_active_interaction(mut e: Editor) {
+    recover_lost_release(mut e, .None)
+    e.pan.is_space_held = false
+    e.modifiers = HeldModifiers {}
+    touch_reset(mut e)
+    e.clipboard.is_plain_paste = false
+    flowchart_clear(mut e)
+    tool_drag_cancel(mut e)
+    e.ui.eye_dropper = .None
+    e.ui.shape_switch = false
+    if e.state.editing_frame.is_some() { finish_frame_name(mut e) }
+    if e.state.editing_text_element.is_some() { e.defer(.SubmitText { session: e.text_editor.session }) }
+
+    e.state.context_menu = .None
+    e.state.open_popup = .None
+    e.state.cursor_button = .Up
+    e.state.bind_mode = .Orbit
+    e.state.active_embeddable = .None
+    e.state.active_locked_id = .None
+    e.state.selected_elements_are_being_dragged = false
+    e.state.selection_element = .None
+    e.state.resizing_element = .None
+    e.state.is_resizing = false
+    e.state.is_rotating = false
+    e.state.is_cropping = false
+    e.state.cropping_element_id = .None
+    e.state.suggested_binding = .None
+    e.state.frame_to_highlight = .None
+    e.state.elements_to_highlight = .None
+    e.state.text_tool_hover = .None
+    e.state.snap_lines.clear()
+    e.clear_selection()
+}
+
+/// `resetEditingFrame`: a name of nothing but spaces is no name.
+pub fn finish_frame_name(mut e: Editor) {
+    if e.find(e.state.editing_frame) is .Some(i) {
+        let name = (e.scene.elements[i].name ?? "").trim().clone()
+        let _ = e.scene.mutate(i, model.ElementUpdate { name: .Some(if name == "" { .None } else { .Some(move name) }) })
+    }
+    e.state.editing_frame = .None
+}

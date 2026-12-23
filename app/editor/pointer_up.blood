@@ -1,0 +1,269 @@
+/// The end of a press. Port of `handleCanvasPointerUp` and `onPointerUpFromPointerDownHandler` in
+/// `components/App.tsx`.
+namespace editor
+
+priv fn pointer_up(mut e: Editor, event: Pointer) {
+    touch_pointer_gone(mut e, event)
+    e.pointers.up_is_double_click = e.pointers.up.is_some() && e.now - e.pointers.up_at <= model.TAP_TWICE_TIMEOUT
+    e.pointers.up = .Some(event.clone())
+    e.pointers.up_at = e.now
+    if !event.mods.ctrl { e.state.is_binding_enabled = e.state.binding_preference is .Enabled }
+    let at = e.state.to_scene(event.x, event.y)
+    e.pointers.coords = .Some(at)
+    if !maybe_click_embeddable(mut e) && !maybe_click_link(mut e, event, at) && e.state.view_mode_enabled {
+        e.state.active_embeddable = .None
+        e.state.selected_element_ids.clear()
+    }
+
+    if e.ellipse_arc.is_dragging { ellipse_arc_pointer(mut e, event) }
+    if e.pan.is_active() { pan_end(mut e, .Some(event)) }
+    if std.mem.take(mut e.press) is .Some(mut p) {
+        if p.is_live { release_press(mut e, mut p, event, true) } else { e.press = .Some(move p) }
+    }
+    leave_eraser_button(mut e)
+}
+
+/// What the state says when the release starts, which its end goes by.
+@derive(Copy)
+priv struct AtRelease {
+    tool: model.ActiveTool
+    new_element: Option<u64>
+    was_multi_element: bool
+    is_transforming: bool
+}
+
+/// `is_release` is off when the release was lost and this makes up for it: then nothing is done that only a click or
+/// a drop should do.
+priv fn release_press(mut e: Editor, mut p: Press, event: Pointer, is_release: bool) {
+    touch_pointer_gone(mut e, event)
+    p.drag.is_blocked = false
+    text_tool_pointer_up(mut e, mut p, event)
+    if p.hit.has_been_duplicated { commit_dragged_duplicates(mut e, mut p, is_release) }
+    if is_release && e.state.active_tool.ty is .BucketFill { bucket_fill_pointer_up(mut e) } else { bucket_fill_cancel(mut e) }
+
+    finish_press(mut e, mut p, event, is_release)
+
+    e.state.is_resizing = false
+    e.state.is_rotating = false
+    e.state.is_cropping = false
+    e.state.resizing_element = .None
+    e.state.selection_element = .None
+    e.state.frame_to_highlight = .None
+    e.state.elements_to_highlight = .None
+    e.state.cursor_button = .Up
+    e.state.snap_lines.clear()
+    e.state.origin_snap_offset = .None
+    e.state.selected_elements_are_being_dragged = false
+    e.state.bind_mode = .Orbit
+}
+
+priv fn finish_press(mut e: Editor, mut p: Press, event: Pointer, is_release: bool) {
+    let before = AtRelease {
+        tool: e.state.active_tool
+        new_element: e.find(e.state.new_element)
+        was_multi_element: e.state.multi_element.is_some()
+        is_transforming: e.state.is_resizing || e.state.is_rotating || e.state.is_cropping
+    }
+    let was_resizing = e.state.is_resizing
+    let was_cropping = e.state.is_cropping
+    let resized = e.state.resizing_element.clone()
+    let cropped = e.state.cropping_element_id.clone()
+    let old_selected = e.selection()
+    let old_ids = [e.scene.elements[i].id.clone() for i in old_selected]
+    let was_line_selected = e.state.selected_linear_element.is_some()
+    let was_dragging_point = if e.state.selected_linear_element is .Some(line) { line.is_dragging } else { false }
+    let selection_changed = !same_ids(e.state.previous_selected_element_ids, e.state.selected_element_ids)
+
+    e.trails.lasso.end_path()
+    e.snap.destroy()
+    let at = e.state.to_scene(event.x, event.y)
+    offer_unlock(mut e, p, at)
+    if p.drag.has_occurred { renormalize_bound_elbow_arrows(mut e, p.hit.element) }
+    linear_editor_pointer_up(mut e, mut p, event)
+
+    if before.new_element is .Some(i) {
+        let ty = e.scene.elements[i].ty
+        if ty is .Freedraw {
+            freedraw_pointer_up(mut e, i, event)
+            let _ = perform(mut e, .Finalize(FinalizeInput {}), .Api)
+            return
+        }
+        if (ty is .Line | .Arrow) && !(before.tool.ty is .Autoshape) {
+            finish_new_linear_element(mut e, mut p, i, before.was_multi_element, event)
+            return
+        }
+        if ty is .Text { finish_new_text(mut e, i) }
+        if ty is .StickyNote {
+            finish_sticky_note(mut e, p, i, event.mods, before.tool.locked)
+            return
+        }
+        if !(before.tool.ty is .Selection) && model.is_invisibly_small_element(e.scene.elements[i]) {
+            let id = e.scene.elements[i].id.clone()
+            remove_unseen(mut e, id)
+            e.state.new_element = .None
+            return
+        }
+        finish_new_box(mut e, i)
+    }
+    if p.drag.has_occurred {
+        if was_dragging_point { leave_frame_with_line(mut e) } else { drop_selection(mut e, event) }
+    }
+    if resized.is_some() { e.store.schedule_capture() }
+    if e.find(resized) is .Some(i) {
+        if model.is_invisibly_small_element(e.scene.elements[i]) {
+            let id = e.scene.elements[i].id.clone()
+            remove_unseen(mut e, id)
+        }
+    }
+    if p.resize.is_resizing { update_frames_after_resize(mut e) }
+
+    let hit = e.find(p.hit.element)
+    if hit is .Some(i) {
+        let is_shown = if e.state.selected_linear_element is .Some(line) { p.hit.element == .Some(line.element_id) } else { false }
+        if !is_shown && e.scene.elements[i].is_linear() && old_ids.len() == 1 {
+            e.state.selected_linear_element = .Some(model.LinearElementEditor.new(e.scene.elements[i]))
+        }
+    }
+    // A click outside of the image, or on something else, ends its cropping.
+    let is_off_image = if p.hit.element.is_some() { p.hit.element != cropped } else { !was_cropping && p.resize.handle.is_none() }
+    if cropped.is_none() || is_off_image { e.finish_image_cropping() }
+
+    if e.state.is_eraser_active() {
+        finish_erasing(mut e)
+        return
+    }
+    e.pending_erasure.clear()
+    if selection_pointer_up(mut e, p, event, was_resizing) { return }
+    if is_text_click(mut e, p, event, before.tool.ty, old_ids, at) { return }
+
+    if !before.tool.locked && e.find(e.state.new_element) is .Some(i) {
+        e.state.selected_element_ids.insert(e.scene.elements[i].id.clone())
+        if e.scene.elements[i].ty is .Embeddable && (e.scene.elements[i].link ?? "") == "" { e.state.show_hyperlink_popup = .Editor }
+    }
+    if !is_editing_text_content(e) && (!(before.tool.ty is .Selection) || old_ids.len() > 0 || selection_changed) { e.store.schedule_capture() }
+    if (p.drag.has_occurred && !was_line_selected) || before.is_transforming { rebind_arrows(mut e, old_ids) }
+
+    if before.tool.ty is .Laser {
+        e.trails.laser.end_path()
+        return
+    }
+    if before.tool.ty is .Autoshape {
+        let _ = perform(mut e, .Finalize(FinalizeInput {}), .Api)
+        return
+    }
+    e.state.new_element = .None
+    e.state.suggested_binding = .None
+    // Only a real release is a use of the tool that uses it up.
+    let stays = e.is_tool_locked() || before.tool.ty is .Freedraw | .BucketFill || (before.tool.ty is .Lasso && !before.tool.from_selection)
+    if is_release && !stays {
+        e.state.active_tool = model.update_active_tool(e.state.active_tool, e.preferred_selection_tool())
+        e.reset_cursor()
+    }
+    e.refresh_hover_later(if event.device is .Mouse { .Some(geo.pt(event.x, event.y)) } else { .None })
+}
+
+priv fn same_ids(a: Set<str>, b: Set<str>) -> bool {
+    if a.len() != b.len() { return false }
+    for id in a.items_view() { if !b.contains(id) { return false } }
+    true
+}
+
+/// A click on something locked, with nothing under it that is selected, offers to unlock it.
+priv fn offer_unlock(mut e: Editor, p: Press, at: geo.Point) {
+    let is_click = e.state.active_tool.ty is .Selection && !p.box_selected && !p.resize.is_resizing && !p.hit.all.any({ id => e.is_selected(id) })
+    if !is_click {
+        e.state.active_locked_id = .None
+        return
+    }
+    let hit = e.get_element_at_position(at, HitOptions { include_locked: true })
+    if !is_editing_text_content(e) { e.store.schedule_capture() }
+    let locked: Option<str> = .None
+    if hit is .Some(i) {
+        let x = e.scene.elements[i]
+        if x.locked { locked = .Some(if x.group_ids.is_empty() { x.id.clone() } else { x.group_ids[x.group_ids.len() - 1].clone() }) }
+    }
+    e.state.active_locked_id = move locked
+}
+
+/// Elbow arrows are only roughly right while what they are bound to moves.
+priv fn renormalize_bound_elbow_arrows(mut e: Editor, hit: Option<str>) {
+    let .Some(i) = e.find(hit) else { return }
+    if !e.scene.elements[i].is_bindable() { return }
+    for b in e.scene.elements[i].bound_elements.clone() ?? [] {
+        if !(b.ty is .Arrow) { continue }
+        if e.find(.Some(b.id.clone())) is .Some(k) { let _ = shape.renormalize_elbow_arrow(mut e.scene, k) }
+    }
+}
+
+/// A new frame takes in what it surrounds, and every shape gets a positive size.
+priv fn finish_new_box(mut e: Editor, i: u64) {
+    let id = e.scene.elements[i].id.clone()
+    if e.scene.elements[i].is_frame_like() {
+        let all = [k for k in 0..e.scene.elements.len()]
+        let inside = shape.get_elements_in_new_frame(e.scene, all, e.scene.elements[i], mut e.bounds)
+        shape.add_elements_to_frame(mut e.scene, inside, id)
+    }
+    let .Some(now) = e.scene.position(id) else { return }
+    let x = e.scene.elements[now]
+    let b = shape.get_normalized_dimensions(shape.Box { x: x.x, y: x.y, width: x.width, height: x.height })
+    let _ = e.scene.mutate(now, model.ElementUpdate { x: .Some(b.x), y: .Some(b.y), width: .Some(b.width), height: .Some(b.height) })
+    e.scene.trigger_update()
+}
+
+/// A line whose points were dragged out of its frame leaves it, and its groups.
+priv fn leave_frame_with_line(mut e: Editor) {
+    let line: Option<str> = if e.state.selected_linear_element is .Some(editor) { .Some(editor.element_id.clone()) } else { .None }
+    let .Some(i) = e.find(line) else { return }
+    let x = e.scene.elements[i]
+    let .Some(frame) = shape.get_containing_frame(x, e.scene) else { return }
+    if shape.element_overlaps_with_frame(x, frame, e.scene) { return }
+    let _ = e.scene.mutate(i, model.ElementUpdate { group_ids: .Some([]) })
+    shape.remove_elements_from_frame(mut e.scene, [i])
+    e.scene.trigger_update()
+}
+
+priv fn update_frames_after_resize(mut e: Editor) {
+    shape.update_frame_membership_of_selected_elements(mut e.scene, e.state)
+    let frames = [e.scene.elements[i].id.clone() for i in e.selection() if e.scene.elements[i].is_frame_like()]
+    for id in frames {
+        let .Some(f) = e.scene.position(id) else { continue }
+        let all = [k for k in 0..e.scene.elements.len()]
+        let inside = shape.get_elements_in_resizing_frame(e.scene, all, e.scene.elements[f], e.state.editing_group_id, mut e.bounds)
+        shape.replace_all_elements_in_frame(mut e.scene, inside, id)
+    }
+    e.scene.trigger_update()
+}
+
+/// A press that did not move erases what is under it.
+priv fn finish_erasing(mut e: Editor) {
+    e.trails.eraser.end_path()
+    let from = if e.pointers.down is .Some(d) { .Some(geo.pt(d.x, d.y)) } else { .None }
+    let to = if e.pointers.up is .Some(u) { .Some(geo.pt(u.x, u.y)) } else if e.pointers.moved is .Some(m) { .Some(geo.pt(m.x, m.y)) } else { .None }
+    if to is .Some(end) && from == to {
+        for i in e.get_elements_at_position(e.state.to_scene(end.x, end.y)) { e.pending_erasure.insert(e.scene.elements[i].id.clone()) }
+    }
+    erase_elements(mut e)
+}
+
+/// A click on a text or a label that is already selected puts the caret there.
+priv fn is_text_click(mut e: Editor, p: Press, event: Pointer, tool: model.ToolType, old_ids: [str], at: geo.Point) -> bool {
+    let container = get_selected_text_editing_container_at(mut e, p.hit.element, at)
+    if tool != e.preferred_selection_tool() || e.state.editing_text_element.is_some() || p.drag.has_occurred || p.hit.was_added_to_selection { return false }
+    if event.mods.shift || event.mods.command() || event.mods.alt || event.device is .Touch { return false }
+    let .Some(i) = e.find(p.hit.element) else { return false }
+    let is_lone_text = e.scene.elements[i].ty is .Text && old_ids.len() == 1 && old_ids[0] == e.scene.elements[i].id
+    if !is_lone_text && container.is_none() { return false }
+    let start = StartText { at, container: move container, caret_at: if e.pointers.up_is_double_click { .None } else { .Some(at) } }
+    start_text_editing(mut e, move start)
+    true
+}
+
+/// `bindOrUnbindBindingElements` for the arrows among these.
+priv fn rebind_arrows(mut e: Editor, ids: [str]) {
+    for id in ids {
+        let .Some(i) = e.find(.Some(id.clone())) else { continue }
+        if !(e.scene.elements[i].ty is .Arrow) { continue }
+        let nowhere = geo.pt(std.f64.INFINITY, std.f64.INFINITY)
+        let _ = shape.bind_or_unbind_binding_element(mut e.scene, i, [], nowhere, e.state)
+    }
+}

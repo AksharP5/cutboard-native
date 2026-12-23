@@ -40,6 +40,7 @@ pub linear struct Editor {
     pub duplicate: Duplicate
     pub links: Links
     pub clipboard: Clipboard
+    pub tool_drag: ToolDrag
 
     // caches
     pub bounds: shape.BoundsCache
@@ -107,6 +108,8 @@ pub struct Pointers {
     pub position: geo.Point = geo.Point.ZERO
     /// `lastCompletedCanvasClicks`: the last two, in the window.
     pub clicks: Vec<geo.Point> = []
+    /// The eraser is on only for as long as its button is held.
+    pub erases_with_button: bool = false
 }
 
 /// `HeldModifiers`: kept for hints, and to tell what a still pointer would do.
@@ -162,6 +165,7 @@ priv struct Seen {
 
 /// `scene` should have been restored. Its `env` is the only source of random numbers.
 pub fn Editor.new(move scene: model.Scene, move state: model.AppState, move fonts: typeface.Fonts) -> Editor {
+    let seen = Seen { view_mode: state.view_mode_enabled }
     Editor {
         scene: move scene
         state: move state
@@ -192,6 +196,7 @@ pub fn Editor.new(move scene: model.Scene, move state: model.AppState, move font
         duplicate: Duplicate {}
         links: Links {}
         clipboard: Clipboard {}
+        tool_drag: ToolDrag {}
         bounds: shape.BoundsCache.new()
         selected: model.SelectedElements.new()
         live: LiveElements {}
@@ -200,7 +205,7 @@ pub fn Editor.new(move scene: model.Scene, move state: model.AppState, move font
         next_request: 1
         timers: []
         deferred: []
-        seen: Seen {}
+        seen: move seen
     }
 }
 
@@ -370,7 +375,7 @@ priv fn follow_ups(mut e: Editor) -> Vec<FollowUp> {
         if tool is .Eraser | .BucketFill { apply_tool_cursor(mut e, tool) }
     }
     if was is .Selection && !(tool is .Selection) && !(e.state.show_hyperlink_popup is .Hidden) { out.push(.HideLinkPopup) }
-    if was is .Eraser && !(tool is .Eraser) { e.trails.eraser.end_path(e.now) }
+    if was is .Eraser && !(tool is .Eraser) { e.trails.eraser.end_path() }
     let linking = e.is_linking()
     if linking != e.seen.linking {
         e.seen.linking = linking

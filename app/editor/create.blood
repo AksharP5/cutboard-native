@@ -1,0 +1,183 @@
+/// Drawing shapes and frames by dragging. Port of `createGenericElementOnPointerDown`,
+/// `createFrameElementOnPointerDown`, `insertNewElements`, `maybeDragNewGenericElement` and the matching parts of the
+/// release in `components/App.tsx`.
+namespace editor
+
+/// `getCurrentItemRoundness`.
+pub fn Editor.current_item_roundness(e: Editor, ty: model.ElementType) -> Option<model.Roundness> {
+    if e.state.current_item_roundness is .Sharp { return .None }
+    .Some(model.Roundness { ty: if model.is_using_adaptive_radius(ty) { model.ROUNDNESS_ADAPTIVE_RADIUS } else { model.ROUNDNESS_PROPORTIONAL_RADIUS } })
+}
+
+/// `baseElementAttributes`: an element in the current style, not yet in the scene.
+pub fn Editor.styled_element(e: Editor, ty: model.ElementType, at: geo.Point) -> model.Element {
+    let s = e.state
+    let is_note = ty is .StickyNote
+    model.Element {
+        ty
+        x: at.x
+        y: at.y
+        stroke_color: (if is_note { s.current_item_stickynote_stroke_color } else { s.current_item_stroke_color }).clone()
+        background_color: (if is_note { s.current_item_stickynote_background_color } else { s.current_item_background_color }).clone()
+        fill_style: s.current_item_fill_style
+        stroke_width: model.get_stroke_width_by_key(ty, s.current_item_stroke_width_key)
+        stroke_style: s.current_item_stroke_style
+        roughness: s.current_item_roughness
+        opacity: s.current_item_opacity
+        roundness: e.current_item_roundness(ty)
+    }
+}
+
+/// `insertNewElement`: on top, or among the children of its frame, which is highlighted.
+pub fn Editor.insert_new_element(mut e: Editor, move x: model.Element) {
+    let frame = x.frame_id.clone()
+    let index: Option<u64> = .None
+    if frame is .Some(id) {
+        let all = [i for i in 0..e.scene.elements.len()]
+        index = shape.get_frame_children_insertion_index(e.scene, all, id)
+    }
+    if index is .Some(at) { e.scene.insert_elements_at_index([move x], .Some(at)) } else { e.scene.insert_element(move x) }
+    e.highlight_frame(e.find(frame))
+}
+
+/// `createGenericElementOnPointerDown`. The selection tool gets its box, which is no element of the scene.
+priv fn create_generic(mut e: Editor, p: Press, ty: model.ElementType) {
+    let at = e.grid_point(p.origin, p.down.mods)
+    let x = e.styled_element(ty, at)
+    if e.get_top_layer_frame_at(at) is .Some(f) { x.frame_id = .Some(e.scene.elements[f].id.clone()) }
+    let made = match ty {
+        .Embeddable => model.new_embeddable_element(move x, mut e.scene.env)
+        .StickyNote => model.new_sticky_note_element(move x, mut e.scene.env)
+        _ => model.new_element(move x, mut e.scene.env)
+    }
+    if ty is .Selection {
+        e.state.selection_element = .Some(move made)
+        return
+    }
+    let id = made.id.clone()
+    e.insert_new_element(move made)
+    e.state.multi_element = .None
+    e.state.new_element = .Some(move id)
+}
+
+/// `createFrameElementOnPointerDown`.
+priv fn create_frame(mut e: Editor, p: Press, ty: model.ElementType) {
+    let at = e.grid_point(p.origin, p.down.mods)
+    let x = model.Element {
+        ty
+        x: at.x
+        y: at.y
+        opacity: e.state.current_item_opacity
+        stroke_color: model.FRAME_STROKE_COLOR.clone()
+        stroke_width: model.FRAME_STROKE_WIDTH
+        stroke_style: .Solid
+        fill_style: .Solid
+        roughness: model.FRAME_ROUGHNESS
+        background_color: model.FRAME_BACKGROUND_COLOR.clone()
+    }
+    let made = if ty is .MagicFrame { model.new_magic_frame_element(move x, mut e.scene.env) } else { model.new_frame_element(move x, mut e.scene.env) }
+    let id = made.id.clone()
+    e.insert_new_element(move made)
+    e.state.multi_element = .None
+    e.state.new_element = .Some(move id)
+}
+
+/// `maybeDragNewGenericElement`: the selection box or the new element reaches to `press.last_coords`. Also runs when a
+/// key goes down or up during the press.
+priv fn drag_new(mut e: Editor, mut p: Press, mods: Mods) {
+    let at = p.last_coords
+    if e.state.selection_element.is_some() && p.box_selected && !e.state.is_eraser_active() {
+        drag_selection_box(mut e, p.origin, at, mods)
+        return
+    }
+    let .Some(i) = e.find(e.state.new_element) else { return }
+    if maybe_drag_new_arrow_text(mut e, i, at) { return }
+
+    cache_snap_points(mut e, [i], mods, false)
+    let start = p.origin_in_grid
+    let snapped_start = start.add(e.state.origin_snap_offset ?? geo.Point.ZERO)
+    let pointer = e.grid_point(at, mods)
+    let by = geo.pt(pointer.x - start.x, pointer.y - start.y)
+    let snapped = shape.snap_new_element(e.snap, e.scene, i, snapped_start, by, e.state, mods.command())
+    pointer = pointer.add(snapped.offset)
+    e.state.snap_lines = move snapped.lines
+
+    if !(e.scene.elements[i].ty is .Arrow) {
+        let is_proportional = e.scene.elements[i].ty is .Image | .StickyNote
+        let ratio: Option<f64> = if e.image_size(i) is .Some(size) { .Some(size.width / size.height) } else { .None }
+        let drag = shape.NewElementDrag {
+            origin: start
+            pointer
+            options: shape.ResizeOptions {
+                should_maintain_aspect_ratio: if is_proportional { !keeps_proportions(mods) } else { keeps_proportions(mods) }
+                should_resize_from_center: resizes_from_center(mods)
+            }
+            width_aspect_ratio: ratio
+            origin_offset: e.state.origin_snap_offset ?? geo.Point.ZERO
+            zoom: e.state.zoom
+        }
+        if shape.drag_new_element(e.scene.elements[i], e.scene.elements[i].ty, drag, mut e.fonts) is .Some(update) {
+            let _ = e.scene.mutate(i, move update)
+        }
+    }
+    if e.scene.elements[i].is_frame_like() {
+        e.live.update(e.scene)
+        let inside = shape.get_elements_in_resizing_frame(e.scene, e.live.positions, e.scene.elements[i], e.state.editing_group_id, mut e.bounds)
+        e.state.elements_to_highlight = .Some([e.scene.elements[k].id.clone() for k in inside])
+    }
+}
+
+priv fn drag_selection_box(mut e: Editor, origin: geo.Point, pointer: geo.Point, mods: Mods) {
+    let drag = shape.NewElementDrag {
+        origin
+        pointer
+        options: shape.ResizeOptions { should_maintain_aspect_ratio: keeps_proportions(mods), should_resize_from_center: false }
+        zoom: e.state.zoom
+    }
+    if mut e.state.selection_element is .Some(mut box) {
+        if shape.drag_new_element(box, .Selection, drag, mut e.fonts) is .Some(update) {
+            let _ = model.mutate_element(mut box, move update, mut e.scene.env)
+        }
+    }
+}
+
+/// The release of a new sticky note: a click makes the usual square around the pointer, a drag keeps its size unless
+/// that is too small to write in. Then its text is edited.
+priv fn finish_sticky_note(mut e: Editor, p: Press, i: u64, mods: Mods, was_locked: bool) {
+    let x = e.scene.elements[i]
+    let zoom = e.state.zoom
+    let b = geo.Bounds {}
+    if x.width * zoom < model.DRAGGING_THRESHOLD && x.height * zoom < model.DRAGGING_THRESHOLD {
+        let half = model.DEFAULT_STICKY_NOTE_SIZE / 2.0
+        // The grid comes after centering: half the size need not be on it.
+        let at = e.grid_point(geo.pt(p.origin.x - half, p.origin.y - half), mods)
+        b = geo.Bounds { x1: at.x, y1: at.y, x2: model.DEFAULT_STICKY_NOTE_SIZE, y2: model.DEFAULT_STICKY_NOTE_SIZE }
+    } else {
+        // One line at the current font size has to fit, or the note would grow with the first key.
+        let least = shape.get_sticky_note_min_size(e.state.current_item_font_size, e.state.current_item_font_family)
+        let width = geo.js.max(x.width, least.width)
+        let height = geo.js.max(x.height, least.height)
+        if !keeps_proportions(mods) {
+            width = geo.js.max(width, height)
+            height = width
+        }
+        // The corner the drag started from stays put.
+        let start = p.origin_in_grid
+        b = geo.Bounds { x1: if x.x < start.x { start.x - width } else { x.x }, y1: if x.y < start.y { start.y - height } else { x.y }, x2: width, y2: height }
+    }
+    let update = model.ElementUpdate { x: .Some(b.x1), y: .Some(b.y1), width: .Some(b.x2), height: .Some(b.y2), base_height: .Some(b.y2) }
+    let _ = e.scene.mutate(i, move update)
+    e.store.schedule_capture()
+    e.scene.trigger_update()
+    e.state.new_element = .None
+    if was_locked {
+        e.state.selected_element_ids.clear()
+        apply_tool_cursor(mut e, e.state.active_tool.ty)
+        return
+    }
+    e.reset_cursor()
+    e.state.active_tool = model.update_active_tool(e.state.active_tool, e.preferred_selection_tool())
+    let note = e.scene.elements[i]
+    let start = StartText { at: geo.pt(note.x + note.width / 2.0, note.y + note.height / 2.0), container: .Some(note.id.clone()) }
+    start_text_editing(mut e, move start)
+}
