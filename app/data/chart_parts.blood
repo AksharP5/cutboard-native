@@ -124,14 +124,16 @@ priv fn locale_number(x: f64) -> str {
     let dot = std.bytes.find_byte(bytes, 0, end, '.')
     whole.push_bytes(bytes[..dot])
     if dot < end { fraction.push_bytes(bytes[dot + 1..end]) }
-    let digits: Vec<u8> = []
-    for b in whole.view_of() { digits.push(b - '0') }
     let point = whole.len().to_i64() + exponent
-    for b in fraction.view_of() { digits.push(b - '0') }
+    // Ahead of the digits: zeros up to the ones place, and one for a carry into a new digit.
+    let digits: Vec<u8> = [0]
     while point < 1 {
-        let _ = try digits.insert(0, 0)
+        digits.push(0)
         point += 1
     }
+    for b in whole.view_of() { digits.push(b - '0') }
+    for b in fraction.view_of() { digits.push(b - '0') }
+    point += 1
     let count = point.to_u64()
     while digits.len() < count + 4 { digits.push(0) }
 
@@ -143,17 +145,14 @@ priv fn locale_number(x: f64) -> str {
         carries = digits[i] == 9
         digits[i] = if carries { 0 } else { digits[i] + 1 }
     }
-    if carries {
-        let _ = try digits.insert(0, 1)
-        count += 1
-    }
     while digits.len() > count && digits[digits.len() - 1] == 0 { digits.truncate(digits.len() - 1) }
 
     let out = std.bytes.Bytes.new()
     if x < 0.0 { out.push_byte('-') }
-    for k in 0..digits.len() {
+    let first: u64 = if digits[0] == 0 { 1 } else { 0 }
+    for k in first..digits.len() {
         if k == count { out.push_byte('.') }
-        if k > 0 && k < count && (count - k) % 3 == 0 { out.push_byte(',') }
+        if k > first && k < count && (count - k) % 3 == 0 { out.push_byte(',') }
         out.push_byte('0' + digits[k])
     }
     out.to_str() ?? ""
