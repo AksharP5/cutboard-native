@@ -206,3 +206,25 @@ test "flipping matches upstream" {
         assert fixture.len() == 240
     }
 }
+
+test "a pointer move allocates nothing per element" {
+    provide { std.sys.SystemFs } {
+        let fonts = open_test_fonts()?
+        defer fonts.close()
+        let scene = crowded_scene()
+        let selected = selected_rows()
+        let state = overview()
+        let cache = snap_cache_of(scene, selected, state)
+        let .Some(subject) = SnapSubject.of(scene, selected) else { fail NotFound {} }
+        let drag = ElementsDrag.begin(scene, selected)
+        let originals = Originals.of(scene, selected)
+        let before = std.perf.heap_allocs()
+        let offset = geo.pt(31.0, 17.0)
+        let snapped = snap_dragged_elements(cache, subject, mut offset, state, false)
+        drag_selected_elements(mut scene, mut drag, offset, snapped.offset, .None, mut fonts)
+        let resize = TransformDrag { handle: .Se, pointer: geo.pt(9000.0, 5000.0) }
+        transform_elements(mut scene, originals, selected, resize, mut fonts)
+        assert std.perf.heap_allocs() - before < 300
+        assert scene.elements[4000].x != scene.elements[3900].x
+    }
+}
