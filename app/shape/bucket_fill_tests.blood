@@ -1,0 +1,123 @@
+/// Bucket fills against `oracle/bucket-fill.ts`.
+namespace shape
+
+fn options_of(v: std.json.Value) -> BucketFillOptions {
+    let given = DEFAULT_BUCKET_FILL_OPTIONS
+    if given_number(v, "snapEpsilon") is .Some(x) { given.snap_epsilon = x }
+    if given_number(v, "gapTolerance") is .Some(x) { given.gap_tolerance = x }
+    if given_number(v, "minArea") is .Some(x) { given.min_area = x }
+    if given_number(v, "maxBoundarySegments") is .Some(x) { given.max_boundary_segments = x.to_u64() }
+    if given_number(v, "maxGeneratedPoints") is .Some(x) { given.max_generated_points = x.to_u64() }
+    given
+}
+
+fn failure_name(failure: BucketFillFailure) -> str {
+    match failure {
+        .NoOwner => "no_owner"
+        .OpenRegion => "open_region"
+        .TooComplex => "too_complex"
+        .TooSmall => "too_small"
+        .InvalidPolygon => "invalid_polygon"
+    }
+}
+
+fn fill_line(points: [geo.Point], colors: std.json.Value, k: u64) -> model.Element {
+    let at = points[0]
+    let size = geo.get_size_from_points(points)
+    let stroke = colors.at_view(0)
+    let background = colors.at_view(1)
+    model.Element {
+        id: "fill$k", ty: .Line, x: at.x, y: at.y, width: size.width, height: size.height
+        points: [p.sub(at) for p in points], polygon: true, stroke_width: 1.0, roughness: 1.0, seed: 77, fill_style: .Solid
+        stroke_color: if stroke is .Some(c) { str_of(c) } else { "" }
+        background_color: if background is .Some(c) { str_of(c) } else { "" }
+    }
+}
+
+fn outline_from(numbers: [f64]) -> Vec<geo.Point> { [geo.pt(numbers[2 * j], numbers[2 * j + 1]) for j in 0..numbers.len() / 2] }
+
+fn farthest_from(points: [geo.Point], outline: [geo.Point]) -> f64 {
+    let far = 0.0
+    for p in points {
+        let near = std.f64.INFINITY
+        for k in 0..outline.len() {
+            let side = geo.line_segment(outline[k], outline[(k + 1) % outline.len()])
+            near = geo.js.min(near, geo.distance_to_line_segment(p, side))
+        }
+        far = geo.js.max(far, near)
+    }
+    far
+}
+
+/// Whether two outlines are the same region simplified differently. On an ellipse or a rounded corner two mirrored points are equally far
+/// from the chord between its ends, and the last bit of a sine or cosine decides which of them the simplification
+/// keeps. That bit isn't the same in both runtimes, so a few outlines keep the other point.
+fn same_region(a: [geo.Point], b: [geo.Point]) -> bool {
+    let area = geo.polygon_area(b)
+    farthest_from(a, b) < 1.0 && farthest_from(b, a) < 1.0 && (geo.polygon_area(a) - area).abs() <= 0.01 * area
+}
+
+/// Whether the fill is upstream's to the last number. One that isn't is still held to the same region.
+fn Report.same_fill(mut r: Report, label: str, scene: model.Scene, fill: BucketFill, want: std.json.Value) -> bool fails { NotFound } {
+    let owner = opt_num(at(want, "owner")?)
+    r.same("$label owner", fill.owner, if owner is .Some(x) { .Some(x.to_u64()) } else { .None })
+    r.same("$label boundaries", "${fill.boundaries}", "${[x.to_u64() for x in nums_of(at(want, "boundaries")?)]}")
+    r.same("$label index", fill.index.to_f64(), num_of(at(want, "index")?))
+    let wanted = outline_from(nums_of(at(want, "points")?))
+    let exact = wanted.len() == fill.points.len()
+    if exact {
+        for k in 0..wanted.len() {
+            if !same_number(fill.points[k].x, wanted[k].x) || !same_number(fill.points[k].y, wanted[k].y) { exact = false }
+        }
+    }
+    if !exact {
+        r.same("$label has a symmetric curve", scene.elements.any({ e => e.ty is .Ellipse || e.roundness.is_some() }), true)
+        r.same("$label region", same_region(fill.points, wanted), true)
+    }
+    let same = at(want, "same")?
+    let k: u64 = 0
+    for e in scene.elements {
+        if e.is_deleted || !(e.ty is .Line) { continue }
+        r.same("$label restyles ${e.id}", is_restylable_fill(e, scene, fill.points), flag_of(nth(same, k)?))
+        k += 1
+    }
+    exact
+}
+
+test "clicks fill the regions that upstream fills" {
+    provide { std.sys.SystemFs } {
+        let scenes = read_fixture("bucket_fill")?
+        let r = Report {}
+        let filled: u64 = 0
+        let exact: u64 = 0
+        for i in 0..scenes.len() {
+            let c = nth(scenes, i)?
+            let scene = model.Scene.new(elements_from(at(c, "elements")?)?)
+            let options = options_of(at(c, "options")?)
+            let fills = at(c, "fills")?
+            for k in 0..fills.len() {
+                let want = nth(fills, k)?
+                let click = nums_of(at(want, "point")?)
+                let reason = if want.get_view("reason") is .Some(name) { str_of(name) } else { "" }
+                let outcome = try compute_bucket_fill_polygon(scene, geo.pt(click[0], click[1]), options)
+                match outcome {
+                    .Err(failure) => r.same("scene $i click $k", failure_name(failure), reason)
+                    .Ok(fill) => {
+                        r.same("scene $i click $k", "", reason)
+                        if reason != "" { continue }
+                        filled += 1
+                        if r.same_fill("scene $i click $k", scene, fill, want)? { exact += 1 }
+                        let .Some(colors) = want.get_view("fill") else { continue }
+                        // Upstream's own numbers: later clicks test points right on this fill's outline.
+                        let points = outline_from(nums_of(at(want, "points")?))
+                        scene.elements.insert(fill.index, fill_line(points, colors, k))?
+                        scene.reindex()
+                    }
+                }
+            }
+        }
+        r.verify()
+        assert filled == 405
+        assert exact >= 340
+    }
+}

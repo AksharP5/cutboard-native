@@ -3,6 +3,8 @@ namespace typeface
 
 priv fn position(d: [u8], f: Face, mut b: Buffer, use_: Lookup) {
     if use_.at == 0 { return }
+    b.last_base = NO_MATCH
+    b.searched_to = 0
     let at: u64 = 0
     while at < b.glyphs.len() {
         let next = if may_start(d, f, b, use_, at) { position_at(d, f, mut b, use_, at, 0) } else { NO_MATCH }
@@ -193,27 +195,39 @@ priv fn attach_mark(d: [u8], mut b: Buffer, at: u64, parent: u64, marks: u64, ma
     at + 1
 }
 
-/// The glyph before `at` that isn't a mark. Of a glyph split into several, only the first carries marks.
-priv fn base_before(d: [u8], f: Face, b: Buffer, use_: Lookup, at: u64, cover: u64) -> u64 {
+/// The glyph before `at` that isn't a mark. Of a glyph split into several only the first carries marks, unless
+/// `cover`, 0 for any glyph, has another. Marks in a row share the answer, as they do in HarfBuzz.
+priv fn base_before(d: [u8], f: Face, mut b: Buffer, use_: Lookup, at: u64, cover: u64) -> u64 {
+    if b.searched_to > at {
+        b.searched_to = 0
+        b.last_base = NO_MATCH
+    }
     let base = at
     let seen = Lookup { props: CLASS_MARK, ..use_ }
     while true {
         base = step(d, f, b, seen, base, false, false, true, .Any)
-        if base == NO_MATCH { return NO_MATCH }
-        let g = b.glyphs[base]
-        let is_first = !g.has(IS_MULTIPLIED) || g.component() == 0 || base == 0 || b.glyphs[base - 1].is_mark()
-            || !b.glyphs[base - 1].has(IS_MULTIPLIED) || b.glyphs[base - 1].lig_id != g.lig_id
-            || g.component() != b.glyphs[base - 1].component() + 1
-        if is_first || covers(d, cover, g.id) { return base }
+        if base == NO_MATCH || base < b.searched_to { break }
+        if cover == 0 || carries_marks(b, base) || covers(d, cover, b.glyphs[base].id) {
+            b.last_base = base
+            break
+        }
     }
-    NO_MATCH
+    b.searched_to = at
+    b.last_base
+}
+
+priv fn carries_marks(b: Buffer, at: u64) -> bool {
+    let g = b.glyphs[at]
+    if !g.has(IS_MULTIPLIED) || g.component() == 0 || at == 0 { return true }
+    let before = b.glyphs[at - 1]
+    before.is_mark() || !before.has(IS_MULTIPLIED) || before.lig_id != g.lig_id || g.component() != before.component() + 1
 }
 
 priv fn mark_to_base(d: [u8], f: Face, mut b: Buffer, use_: Lookup, sub: u64, at: u64) -> u64 {
     let mark = coverage(d, sub + off16(d, sub + 2), b.glyphs[at].id)
     if mark == NOT_COVERED { return NO_MATCH }
     let cover = sub + off16(d, sub + 4)
-    let base = base_before(d, f, b, use_, at, cover)
+    let base = base_before(d, f, mut b, use_, at, cover)
     if base == NO_MATCH { return NO_MATCH }
     let index = coverage(d, cover, b.glyphs[base].id)
     if index == NOT_COVERED { return NO_MATCH }
@@ -226,7 +240,7 @@ priv fn mark_to_ligature(d: [u8], f: Face, mut b: Buffer, use_: Lookup, sub: u64
     let mark = coverage(d, sub + off16(d, sub + 2), b.glyphs[at].id)
     if mark == NOT_COVERED { return NO_MATCH }
     let cover = sub + off16(d, sub + 4)
-    let base = step(d, f, b, Lookup { props: CLASS_MARK, ..use_ }, at, false, false, true, .Any)
+    let base = base_before(d, f, mut b, use_, at, 0)
     if base == NO_MATCH { return NO_MATCH }
     let index = coverage(d, cover, b.glyphs[base].id)
     if index == NOT_COVERED { return NO_MATCH }
