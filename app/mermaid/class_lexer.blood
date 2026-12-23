@@ -1,0 +1,259 @@
+/// Class diagram tokens. Port of Pele's `diagrams/class/lexer.ts` and `tokens.ts`.
+namespace mermaid
+
+@derive(Copy, Eq, Show)
+enum ClassToken {
+    End, Invalid, ClassDiagram, Newline, Eof, Sqs, Str, Sqe, Dot, Generictype, Label, AccTitle, AccTitleValue, AccDescr, AccDescrValue
+    AccDescrMultilineValue, StructStart, StructStop, Namespace, StyleSeparator, AnnotationStart, AnnotationEnd, Class, Member, NoteFor, Note
+    Classdef, Alpha, Comma, DirectionTb, DirectionBt, DirectionRl, DirectionLr, Aggregation, Extension, Composition, Dependency, Lollipop, Line
+    DottedLine, Callback, Link, LinkTarget, Click, CallbackName, CallbackArgs, Href, Style, Cssclass, Colon, Brkt, Pct, Minus, UnicodeText
+    BquoteStr, EdgeState, EofInStruct, OpenInStruct, Plus, Equals, Punctuation
+}
+
+@derive(Copy, Eq)
+enum ClassState {
+    Initial, Str, BackQuoted, Generic, CallbackName, CallbackArgs, AccTitle, AccDescr, AccDescrMultiline, Class, ClassBody, Namespace, NamespaceBody
+}
+
+/// The token each state gives at the end of input, before the parser sees the end itself.
+fn ClassState.at_end(s: ClassState) -> ClassToken {
+    match s {
+        .Str => .Str
+        .Generic => .Generictype
+        .CallbackName => .CallbackName
+        .CallbackArgs => .CallbackArgs
+        .AccTitle => .AccTitleValue
+        .AccDescr => .AccDescrValue
+        .AccDescrMultiline => .AccDescrMultilineValue
+        .ClassBody | .NamespaceBody => .EofInStruct
+        _ => .Eof
+    }
+}
+
+struct ClassLexer {
+    s: Scan<ClassToken, ClassState>
+    /// No `direction` statement starts before here.
+    direction_failed: u64 = 0
+}
+
+/// A run of white space is a NEWLINE up to its last line feed; the rest is skipped.
+fn ClassLexer.space(mut l: ClassLexer, leaves: bool) -> bool {
+    let end = l.s.past_space()
+    let feed = last_index_of(l.s.src[l.s.p..end], "\n")
+    if feed < 0 {
+        l.s.p = end
+        return true
+    }
+    if leaves { l.s.pop() }
+    l.s.take(.Newline, feed.to_u64() + 1)
+}
+
+/// The keywords that every state recognizes, even inside generics and backtick names.
+fn ClassLexer.keyword(mut l: ClassLexer) -> bool {
+    if l.s.keyword([("cssClass", .Cssclass), ("callback", .Callback), ("click", .Click), ("link", .Link), ("note for", .NoteFor), ("note", .Note), ("href", .Href)]) {
+        return true
+    }
+    if l.s.sees("<<") { return l.s.take(.AnnotationStart, 2) }
+    l.s.sees(">>") && l.s.take(.AnnotationEnd, 2)
+}
+
+fn ClassLexer.common(mut l: ClassLexer) -> bool {
+    if l.keyword() { return true }
+    let c = l.s.byte()
+    let d = l.s.byte(1)
+    match c {
+        '"' => return l.s.enter(.Str, 1)
+        '~' => return l.s.enter(.Generic, 1)
+        '`' => return l.s.enter(.BackQuoted, 1)
+        '_' => if l.s.keyword([("_self", .LinkTarget), ("_blank", .LinkTarget), ("_parent", .LinkTarget), ("_top", .LinkTarget)]) { return true }
+        '<' => return if d == '|' { l.s.take(.Extension, 2) } else { l.s.take(.Dependency, 1) }
+        '|' => return d == '>' && l.s.take(.Extension, 2)
+        '>' => return l.s.take(.Dependency, 1)
+        '*' => return l.s.take(.Composition, 1)
+        'o' => if !is_word(d) { return l.s.take(.Aggregation, 1) }
+        '(' => return d == ')' && l.s.take(.Lollipop, 2)
+        '-' => return if d == '-' { l.s.take(.Line, 2) } else { l.s.take(.Minus, 1) }
+        '.' => return if d == '.' { l.s.take(.DottedLine, 2) } else { l.s.take(.Dot, 1) }
+        ':' => {
+            let q = l.s.p + 1
+            while q < l.s.src.len() && !has_byte(":\n;", at(l.s.src, q)) { q += 1 }
+            if q > l.s.p + 1 { return l.s.emit(.Label, q) }
+            return l.s.sees(":::") && l.s.take(.StyleSeparator, 3)
+        }
+        '+' => return l.s.take(.Plus, 1)
+        '%' => return l.s.take(.Pct, 1)
+        '=' => return l.s.take(.Equals, 1)
+        '[' => return l.s.take(.Sqs, 1)
+        ']' => return l.s.take(.Sqe, 1)
+        '!' | '#' | '$' | '&' | '\'' | ',' | '?' | '\\' | '/' => return l.s.take(.Punctuation, 1)
+        _ => {}
+    }
+    if is_word(c) {
+        let q = l.s.p + 1
+        while is_word(at(l.s.src, q)) { q += 1 }
+        return l.s.emit(.Alpha, q)
+    }
+    is_unicode_letter(cell(l.s.src, l.s.p).c) && l.s.take(.UnicodeText, char_len(l.s.src, l.s.p))
+}
+
+/// A `direction` statement, which takes its whole line from any place before the word on.
+fn ClassLexer.direction(mut l: ClassLexer) -> bool {
+    if l.s.p < l.direction_failed { return false }
+    let next = index_of(l.s.src, "direction", l.s.p)
+    if next < 0 {
+        l.direction_failed = l.s.src.len() + 1
+        return false
+    }
+    let line_end = l.s.line_end()
+    if next.to_u64() < line_end {
+        for (name, kind) in [("TB", ClassToken.DirectionTb), ("BT", .DirectionBt), ("RL", .DirectionRl), ("LR", .DirectionLr)] {
+            let e = rx(".*direction\\s+$name[^\\n]*").end_at(l.s.src, l.s.p)
+            if e >= 0 { return l.s.emit(kind, e.to_u64()) }
+        }
+    }
+    // No direction statement starts anywhere in the rest of this line either.
+    l.direction_failed = line_end
+    false
+}
+
+fn ClassLexer.initial(mut l: ClassLexer) -> bool {
+    if l.direction() { return true }
+    if is_space(l.s.src, l.s.p) { return l.space(false) }
+    if l.s.sees("%%") {
+        l.s.p = l.s.until("\n")
+        while l.s.byte() == '\n' || l.s.byte() == '\r' { l.s.p += 1 }
+        return true
+    }
+    let title = l.s.sees("accTitle")
+    if title || l.s.sees("accDescr") {
+        let q = l.s.past_space(8)
+        let d = at(l.s.src, q)
+        if d == ':' {
+            l.s.emit(if title { .AccTitle } else { .AccDescr }, skip_space(l.s.src, q + 1))
+            l.s.push(if title { .AccTitle } else { .AccDescr })
+            return true
+        }
+        if d == '{' && !title {
+            l.s.push(.AccDescrMultiline)
+            l.s.p = skip_space(l.s.src, q + 1)
+            return true
+        }
+    }
+    if l.s.keyword([("classDiagram-v2", .ClassDiagram), ("classDiagram", .ClassDiagram)]) { return true }
+    if l.s.sees("call") && is_space(l.s.src, l.s.p + 4) {
+        l.s.push(.CallbackName)
+        l.s.p = l.s.past_space(4)
+        return true
+    }
+    if l.s.keyword([("classDef", .Classdef), ("style", .Style)]) { return true }
+    if l.s.word("class") {
+        l.s.push(.Class)
+        return l.s.take(.Class, 5)
+    }
+    if l.s.word("namespace") { return l.namespace_word() }
+    if l.s.sees("[*]") { return l.s.take(.EdgeState, 3) }
+    if l.s.byte() == ',' { return l.s.take(.Comma, 1) }
+    if l.s.byte() == '#' { return l.s.take(.Brkt, 1) }
+    l.common() || l.s.byte() == ':' && l.s.take(.Colon, 1)
+}
+
+fn ClassLexer.namespace_word(mut l: ClassLexer) -> bool {
+    l.s.push(.Namespace)
+    l.s.take(.Namespace, 9)
+}
+
+fn ClassLexer.open(mut l: ClassLexer, body: ClassState) -> bool {
+    l.s.push(body)
+    l.s.take(.StructStart, 1)
+}
+
+fn ClassLexer.close(mut l: ClassLexer) -> bool {
+    l.s.pop()
+    l.s.take(.StructStop, 1)
+}
+
+/// One step of any state; false where no rule matches.
+fn ClassLexer.step(mut l: ClassLexer) -> bool {
+    let c = l.s.byte()
+    match l.s.state {
+        .Initial => return l.initial()
+        .Class => {
+            if is_space(l.s.src, l.s.p) { return l.space(true) }
+            if c == '}' {
+                l.s.pop()
+                return l.close()
+            }
+            if c == '{' { l.open(.ClassBody) } else { l.common() }
+        }
+        .ClassBody => {
+            if c == '"' { return l.s.enter(.Str, 1) }
+            if c == '}' { return l.close() }
+            if l.s.sees("[*]") { return l.s.take(.EdgeState, 3) }
+            if c == '{' { return l.s.take(.OpenInStruct, 1) }
+            if c == '\n' {
+                l.s.p += 1
+                return true
+            }
+            let q = l.s.p + 1
+            while q < l.s.src.len() && !has_byte("{}\n", at(l.s.src, q)) { q += 1 }
+            l.s.emit(.Member, q)
+        }
+        .Namespace => {
+            if is_space(l.s.src, l.s.p) { return l.space(true) }
+            if c == '{' { return l.open(.NamespaceBody) }
+            // The brace is read again in the state the namespace was opened from.
+            if c == '}' { return l.s.leave(0) }
+            if l.s.word("namespace") { l.namespace_word() } else { l.common() }
+        }
+        .NamespaceBody => {
+            if is_space(l.s.src, l.s.p) { return l.space(false) }
+            if c == '}' { return l.close() }
+            if l.s.word("namespace") { return l.namespace_word() }
+            if l.s.sees("[*]") { return l.s.take(.EdgeState, 3) }
+            if l.s.word("class") {
+                l.s.push(.Class)
+                return l.s.take(.Class, 5)
+            }
+            l.common()
+        }
+        .Str => if c == '"' { l.s.leave(1) } else { l.s.emit(.Str, l.s.until("\"")) }
+        .Generic => {
+            if c == '"' { return l.s.enter(.Str, 1) }
+            if l.keyword() { return true }
+            if c == '~' { l.s.leave(1) } else { l.s.emit(.Generictype, l.s.until("~")) }
+        }
+        .BackQuoted => {
+            if c == '"' { return l.s.enter(.Str, 1) }
+            if l.keyword() { return true }
+            if c == '~' { return l.s.enter(.Generic, 1) }
+            if c == '`' { l.s.leave(1) } else { l.s.emit(.BquoteStr, l.s.until("`")) }
+        }
+        .CallbackName => {
+            if c != '(' { return l.s.emit(.CallbackName, l.s.until("(")) }
+            let q = l.s.past_space(1)
+            l.s.pop()
+            if at(l.s.src, q) != ')' { return l.s.enter(.CallbackArgs, 1) }
+            l.s.p = q + 1
+            true
+        }
+        .CallbackArgs => if c == ')' { l.s.leave(1) } else { l.s.emit(.CallbackArgs, l.s.until(")")) }
+        .AccTitle | .AccDescr => {
+            l.s.emit(l.s.state.at_end(), l.s.until("\n"))
+            l.s.leave(0)
+        }
+        .AccDescrMultiline => if c == '}' { l.s.leave(1) } else { l.s.emit(.AccDescrMultilineValue, l.s.until("}")) }
+    }
+}
+
+fn tokenize_class(src: str) -> Tokens<ClassToken> {
+    let l = ClassLexer { s: Scan.of(src, ClassState.Initial) }
+    while !l.s.done() {
+        if !l.step() {
+            l.s.mark(.Invalid, l.s.p)
+            return l.s.out
+        }
+    }
+    l.s.mark(l.s.state.at_end(), src.len())
+    l.s.mark(.End, src.len())
+    l.s.out
+}
