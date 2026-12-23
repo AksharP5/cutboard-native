@@ -40,8 +40,11 @@ const pools = {
   symbols: ["∑", "∞", "≠", "√2", "±", "½", "1⁄2", "€10", "£5", "¥", "•", "–", "—", "“q”", "…", "\u00a0", "\u2009", "\u2003", "\u200b", "a\u00adb", "↔", "°C", "\u2011", "x\u200dy", "f\u200ci"],
 };
 type Pool = keyof typeof pools;
+// Which box a browser draws for a character that no font has depends on its neighbours in the word, so words with
+// characters only some families have stay apart.
+const joiners = (kinds: Pool[]) => kinds.some(kind => kind === "cjk" || kind === "emoji" || kind === "symbols") ? [" ", "  "] : [" ", " ", " ", "", "  "];
 const text = (kinds: Pool[], length: number) =>
-  Array.from({ length }, () => random.pick(pools[random.pick(kinds)]!)).join(random.pick([" ", " ", " ", "", "  "]));
+  Array.from({ length }, () => random.pick(pools[random.pick(kinds)]!)).join(random.pick(joiners(kinds)));
 const lines = families.flatMap(family => {
   const mixes: [Pool[], number][] = [
     [["latin"], 60], [["latin", "accents"], 40], [["code"], family === 3 || family === 8 ? 60 : 15], [["latin", "code", "symbols"], 25],

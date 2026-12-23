@@ -18,16 +18,8 @@ priv struct CharWidths {
 
 /// `getLineWidth`: the advance width of one line, exactly as given.
 pub fn get_line_width(mut fonts: Fonts, line: str, font: Font) -> f64 {
-    let bytes: [u8] = line
-    if bytes.len() == 0 { return 0.0 }
-    let seed = font.size.to_bits() ^ (font.family.to_u64() << 1) ^ (fonts.epoch << 40)
-    let key = std.num.max(std.hash.wyhash(bytes, seed), 1)
-    let slot = key & (WIDTHS - 1)
-    let known = fonts.widths[slot]
-    if known.key == key { return known.width }
-    let width = shape_line(mut fonts, line, font, false)
-    fonts.widths[slot] = Width { key, width }
-    width
+    if may_be_rtl(line) { return shape_line(mut fonts, line, font, false) }
+    measure_words(mut fonts, line, font).to_f64() / 65536.0
 }
 
 /// `normalizeText`: line breaks as `\n`, tabs as eight spaces.
