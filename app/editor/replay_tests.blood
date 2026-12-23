@@ -78,7 +78,8 @@ fn advance(mut e: Editor, mut p: Player, by: f64) {
 /// What a step needs that nobody has written yet. A case ends there, and goes on once it is available.
 fn missing_part(mut e: Editor, step: std.json.Cursor) -> Option<str> {
     match json_text(step, "do") {
-        "tool" => {
+        "tool" | "set" => {
+            if json_part(step, "tool").is_none() { return .None }
             let name = json_text(step, "tool")
             if !is_tool_supported(tool_named(name)) { return .Some("tool $name") }
         }
@@ -143,6 +144,7 @@ fn play(mut e: Editor, mut p: Player, mut names: Names, step: std.json.Cursor) -
         }
         "set" => {
             start_event(mut e, p.now)
+            if json_part(step, "tool").is_some() { e.set_active_tool(tool_named(json_text(step, "tool"))) }
             if json_part(step, "elements") is .Some(list) {
                 e.scene.replace_all_elements(read_elements(own_ids(names, raw_text(list))))
                 name_all(e, mut names)
@@ -289,6 +291,7 @@ fn replay_case(case: std.json.Cursor, move fonts: typeface.Fonts, mut steps: u64
     let state = model.AppState { width: 1400.0, height: 900.0, current_item_roundness: .Sharp }
     let e = Editor.new(move scene, move state, move fonts)
     e.ui.shows_frame_names = false
+    e.ui.form_factor = match json_text(case, "formFactor") { "phone" => .Phone, "tablet" => .Tablet, _ => .Desktop }
     let names = Names {}
     name_all(e, mut names)
     let p = Player { now: REPLAY_START }

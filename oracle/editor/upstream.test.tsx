@@ -9,6 +9,8 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { TOOL_TYPE } from "@excalidraw/common";
 import { setCustomTextMetricsProvider } from "@excalidraw/element";
 
+import { CaptureUpdateAction } from "@excalidraw/history";
+
 import { act, fireEvent, GlobalTestState } from "../test-utils";
 import { codeOf, Recorder } from "./recorder";
 
@@ -38,11 +40,14 @@ let current: { [key: string]: unknown } | null = null;
 let stateThen: { [key: string]: string } = {};
 let sceneThen = "";
 let undoThen = 0;
-let before = 0;
+let toolThen = "";
+let before = [0, 0];
 /** The test is somewhere a script cannot follow. */
 let isLost = false;
 let nested = 0;
 
+/** By the clock and by the time that events carry, which some tests set. */
+const clocks = () => [performance.now(), new Event("time").timeStamp];
 const sceneNow = () => JSON.stringify(h.elements);
 const patchNow = () => {
   const patch: { [key: string]: unknown } = {};
@@ -71,18 +76,22 @@ const catchUp = () => {
     stateThen = {};
     const state = patchNow();
     const elements = JSON.parse(sceneNow());
+    h.app.store.scheduleAction(CaptureUpdateAction.NEVER);
+    h.app.store.commit(h.app.scene.getElementsMapIncludingDeleted(), h.state);
     h.history.clear();
     const start = recorder.begin();
     current = { name, formFactor: h.app.editorInterface.formFactor, elements, state: recorder.patch(state as Partial<AppState>), before: start };
   } else if (!isLost && recorder) {
     const scene = sceneNow();
+    const tool = h.state.activeTool.type;
+    const isNewTool = tool !== toolThen;
     const state = patchNow();
     const isChanged = scene !== sceneThen;
     if (isChanged || Object.keys(state).length) {
       if (h.history.undoStack.length !== undoThen) { isLost = true; return; }
       recorder.nameAll();
       recorder.write({
-        do: "set", ...(isChanged && { elements: recorder.rename(JSON.parse(scene)) }), state: recorder.patch(state as Partial<AppState>),
+        do: "set", ...(isNewTool && { tool }), ...(isChanged && { elements: recorder.rename(JSON.parse(scene)) }), state: recorder.patch(state as Partial<AppState>),
       });
     }
   }
@@ -91,15 +100,16 @@ const catchUp = () => {
 const settled = () => {
   sceneThen = sceneNow();
   patchNow();
+  toolThen = h.state.activeTool.type;
   undoThen = h.history.undoStack.length;
-  before = performance.now();
+  before = clocks();
 };
 
 /** Plays a step with the event the test meant, or lets the event through where there is no step for it. */
 const played = (step: { [key: string]: unknown; do: string } | null, play: () => void) => {
   if (nested) return play();
   catchUp();
-  const waited = Math.round(performance.now() - before);
+  const waited = Math.round(Math.max(...clocks().map((now, i) => now - before[i]!)));
   nested++;
   try {
     act(play);
