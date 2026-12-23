@@ -177,6 +177,15 @@ fn check_wheel_and_pinch(mut app: App, window: u32) needs { Sdl } fails { Missin
         let e = app.expect()?
         let .Wheel(pad) = e else { fail Missing { what: "wheel, but ${e}" } }
         assert pad.precise && std.f64.abs(pad.dx - 3.3) < 1.0e-5 && std.f64.abs(pad.dy - 2.1) < 1.0e-5
+        // Fingers on a touchpad announce a flick, whose first delta may look like one notch.
+        let finger = fake(0x700, 0)
+        finger.words[1] = 19_900_000_000
+        finger.words[2] = 99
+        send(finger)
+        send(wheel(window, 0.0, -1.0, 20_000_000_000))
+        let e = app.expect()?
+        let .Wheel(flick) = e else { fail Missing { what: "wheel, but ${e}" } }
+        assert flick.precise && flick.dy == 10.0
     }
     for (kind, scale) in [(0x710u32, 0.0f64), (0x711, 1.25), (0x712, 0.0)] {
         let f = Fake {}
