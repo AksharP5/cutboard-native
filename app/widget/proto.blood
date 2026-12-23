@@ -1,0 +1,45 @@
+namespace widget
+pub struct PNode { id: u64 = 0, end: u64 = 0, w: f64 = 0.0, from: u32 = 0, to: u32 = 0 }
+pub struct L { w: f64 = 0.0, gap: f64 = 0.0 }
+pub struct PUi { nodes: Vec<PNode> = [], text: std.bytes.Bytes = std.bytes.Bytes.new(), open: Vec<u64> = [], clicked: u64 = 0 }
+pub fn PUi.row(mut ui: PUi, l: L = L {}, body: (mut PUi) -> ()) {
+    ui.open.push(ui.nodes.len())
+    ui.nodes.push(PNode { w: l.w + l.gap })
+    body(mut ui)
+    let at = ui.open.pop() ?? 0
+    ui.nodes[at].end = ui.nodes.len()
+}
+pub fn PUi.button(mut ui: PUi, name: str) -> bool {
+    let from = ui.text.len().to_u32()
+    ui.text.push_str(name)
+    let id = std.hash.wyhash(name, 0)
+    ui.nodes.push(PNode { id, from, to: ui.text.len().to_u32() })
+    ui.clicked == id
+}
+struct App { n: u64 = 0, names: Vec<str> = [], open: bool = false }
+fn draw(mut app: App, mut ui: PUi) {
+    ui.row(gap: 4.0) { ui =>
+        if ui.button("undo") { app.n += 1 }
+        ui.row() { ui =>
+            for i in 0..app.names.len() {
+                if ui.button(app.names[i]) { app.names[i] = "clicked"; app.open = true }
+            }
+        }
+    }
+}
+test "nested mut capture" {
+    let app = App { names: ["a", "b"] }
+    let ui = PUi {}
+    ui.clicked = std.hash.wyhash("b", 0)
+    draw(mut app, mut ui)
+    assert app.names[1] == "clicked" && app.open
+    assert ui.nodes.len() == 5 && ui.nodes[0].end == 5
+}
+pub fn bench_push(mut b: std.perf.Bencher) -> u64 {
+    let ui = PUi {}
+    let acc: u64 = 0
+    while b.step() { ui.nodes.clear()
+      ui.text.clear()
+      for _ in 0..300 { if ui.button("some button") { acc += 1 } } }
+    acc + ui.nodes.len()
+}
