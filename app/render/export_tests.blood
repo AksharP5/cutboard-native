@@ -172,3 +172,31 @@ test "PNG exports look like upstream's, and carry the same document" {
         assert count == 16
     }
 }
+
+test "large PNGs, drawn in bands, have no seams" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let fonts = typeface.Fonts.open("assets/fonts/bundled.ttc")?
+        defer fonts.close()
+        let env = model.Env.for_tests(1)
+        let cases = load_exports()?
+        for c in mut cases {
+            if c.index != 203 && c.index != 212 { continue }
+            c.options.scale = 7.0
+            let state = model.restore_app_state(c.doc.app_state)
+            let images = read_files(c.doc.files)
+            let plan = plan_export(c.doc.elements, state, c.options, mut env, mut fonts)
+            let picture = ExportPicture.new(plan, c.options, mut fonts, images)
+            let whole = picture.pixels(fonts, images).to_straight()
+            let export = PngExport.new(plan, c.options, mut fonts, images)?
+            let steps: u64 = 1
+            while !export.step(fonts, images) { steps += 1 }
+            assert steps > 2
+            let banded = image.decode(export.finish(), image.Caps.default())?
+            assert banded.pixels.len() == whole.len()
+            let most: u32 = 0
+            for i in 0..whole.len() { most = std.num.max<u32>(most, if whole[i] > banded.pixels[i] { (whole[i] - banded.pixels[i]).to_u32() } else { (banded.pixels[i] - whole[i]).to_u32() }) }
+            if most > 2 { std.sys.Stdio.write_out("${c.index}: off by $most\n")? }
+            assert most <= 2
+        }
+    }
+}
