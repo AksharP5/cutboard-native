@@ -1,0 +1,141 @@
+/// The handle inside a bound element that shows what an arrow aims at, and dragging it. Port of
+/// `element/src/arrows/focus.ts`.
+namespace shape
+
+/// `isFocusPointVisible`: only two-point arrows that aren't elbow arrows have one, on the element, and away from
+/// the arrow's own ends. `ignore_overlap` leaves out the end nearest to it.
+pub fn is_focus_point_visible(
+    focus: geo.Point,
+    arrow: model.Element,
+    bindable: model.Element,
+    scene: model.Scene,
+    app: model.AppState,
+    end: model.ArrowEnd,
+    ignore_overlap: bool = false,
+) -> bool {
+    if arrow.elbowed || !app.is_binding_enabled || arrow.points.len() != 2 { return false }
+    let reach = FOCUS_POINT_SIZE * 1.5 / app.zoom
+    if !ignore_overlap {
+        let own: model.ArrowEnd = if binds_to(arrow, .Start, bindable.id) { .Start } else { .End }
+        if geo.point_distance(focus, arrow_tip(arrow, own).point) < reach { return false }
+    }
+    geo.point_distance(focus, arrow_tip(arrow, end).point) >= reach
+        && hit_element_itself(focus, bindable, scene, get_binding_gap(bindable.stroke_width), .None, true)
+}
+
+/// A focus point under the pointer.
+@derive(Copy, Eq, Show)
+pub struct FocusPointHit { pub end: model.ArrowEnd, pub focus: geo.Point }
+
+/// `handleFocusPointHover` and `handleFocusPointPointerDown`: the arrow's focus point at the scene point `p`, that
+/// of the start first. On pointer down, keep `p - focus` as `pointer_offset`, and the other end's binding as
+/// `arrow_other_endpoint_initial_binding`.
+pub fn get_focus_point_at(arrow: model.Element, p: geo.Point, scene: model.Scene, app: model.AppState) -> Option<FocusPointHit> {
+    for end in BOTH_ENDS {
+        let .Some(binding) = binding_at(arrow, end) else { continue }
+        let .Some(bindable) = bindable_element(binding.element_id, scene) else { continue }
+        let focus = focus_of(binding, bindable, scene)
+        if !is_focus_point_visible(focus, arrow, bindable, scene, app, end) { continue }
+        if geo.point_distance(p, focus) <= FOCUS_POINT_SIZE * 1.5 / app.zoom { return .Some(FocusPointHit { end, focus }) }
+    }
+    .None
+}
+
+priv fn copy_binding(b: model.Binding, mode: model.BindMode) -> model.Binding {
+    model.Binding { element_id: b.element_id.clone(), fixed_point: b.fixed_point, mode, order: b.order }
+}
+
+/// `focusPointUpdate`: puts the arrow's ends where its bindings say, both inside if they are on one element.
+priv fn place_focused_ends(mut scene: model.Scene, app: model.AppState, i: u64, hit: Option<u64>, end: model.ArrowEnd, inside: bool) {
+    let arrow = scene.elements[i]
+    let current: Option<model.Binding> = .None
+    let adjacent: Option<model.Binding> = .None
+    if binding_at(arrow, end) is .Some(b) { current = .Some(copy_binding(b, b.mode)) }
+    if binding_at(arrow, other_end(end)) is .Some(b) {
+        adjacent = .Some(copy_binding(b, b.mode))
+        if app.selected_linear_element is .Some(editor) && b.mode is .Inside {
+            if editor.initial_state.arrow_other_endpoint_initial_binding is .Some(was) { if was.mode is .Orbit { adjacent = .Some(was.clone()) } }
+        }
+    }
+    let last = arrow.points.len() - 1
+    let index = if end is .Start { 0 } else { last }
+    let moves: Vec<PointMove> = []
+
+    if current is .Some(b) && hit is .Some(at) {
+        let same = if adjacent is .Some(a) { a.element_id == b.element_id } else { false }
+        let next = copy_binding(b, if inside || same { .Inside } else { .Orbit })
+        if update_bound_point(arrow, end, .Some(next.clone()), scene.elements[at], scene, true) is .Some(point) { moves.push(PointMove { index, point }) }
+        current = .Some(move next)
+    }
+    if adjacent is .Some(a) {
+        if a.mode is .Orbit && app.is_binding_enabled && bindable_element(a.element_id, scene) is .Some(e) {
+            let same = if hit is .Some(at) { scene.elements[at].id == a.element_id } else { false }
+            let next = copy_binding(a, if same { .Inside } else { .Orbit })
+            if update_bound_point(arrow, other_end(end), .Some(next.clone()), e, scene) is .Some(point) { moves.push(PointMove { index: last - index, point }) }
+            adjacent = .Some(move next)
+        }
+    }
+    if moves.is_empty() { return }
+    let bindings = if end is .Start {
+        BindingChange { start: .Some(move current), end: .Some(move adjacent) }
+    } else {
+        BindingChange { start: .Some(move adjacent), end: .Some(move current) }
+    }
+    let _ = move_points(mut scene, i, moves, move bindings)
+}
+
+/// `handleFocusPointDrag`: takes the focus point held by `app.selected_linear_element` to the pointer, binding the
+/// end to what it is over. `switch_to_inside_binding` (Alt) binds it where it is instead of at the outline.
+/// Positions of elements change if the arrow is moved above what it is over.
+pub fn handle_focus_point_drag(mut scene: model.Scene, app: model.AppState, pointer: geo.Point, switch_to_inside_binding: bool) {
+    let .Some(editor) = app.selected_linear_element else { return }
+    let i = editor_element(editor, scene) ?? { return }
+    let end = editor.dragged_focus_point_binding ?? { return }
+    if !(scene.elements[i].ty is .Arrow) || scene.elements[i].elbowed || editor.hovered_focus_point_binding.is_none() { return }
+    let p = pointer.sub(editor.pointer_offset)
+    let hit = get_hovered_element_for_binding(p, scene, app.zoom)
+    let target: Option<u64> = if app.is_binding_enabled { hit } else { .None }
+
+    if target is .Some(at) {
+        let rebinds = binding_at(scene.elements[i], end).is_some() && !binds_to(scene.elements[i], end, scene.elements[at].id)
+        if rebinds { let _ = unbind_binding_element(mut scene, i, end) }
+        let mode: Option<model.BindMode> = if binding_at(scene.elements[i], end) is .Some(b) { .Some(b.mode) } else { .None }
+        let next: Option<model.BindMode> = .None
+        if switch_to_inside_binding && mode is .Some(.Orbit) { next = .Some(.Inside) }
+        if !switch_to_inside_binding && mode is .Some(.Inside) { next = .Some(.Orbit) }
+        if mode.is_none() || next.is_some() { bind_binding_element(mut scene, i, at, next ?? .Orbit, end, app.zoom, .Some(p)) }
+        let fixed_point = calculate_fixed_point_for_non_elbow_arrow_binding(scene.elements[i], scene.elements[at], end, scene, .Some(p))
+        let binding = model.Binding { element_id: scene.elements[at].id.clone(), mode: next ?? mode ?? .Orbit, fixed_point }
+        let _ = scene.mutate(i, with_binding(end, .Some(move binding)))
+    } else {
+        let point = create_point_at(scene.elements[i], p, get_effective_grid_size(app))
+        move_points(mut scene, i, [PointMove { index: if end is .Start { 0 } else { last_index(scene.elements[i]) }, point }])
+        let _ = unbind_binding_element(mut scene, i, end)
+    }
+    place_focused_ends(mut scene, app, i, hit, end, switch_to_inside_binding)
+    if target is .Some(at) { let _ = move_arrow_above_bindable(mut scene, i, at) }
+}
+
+/// `handleFocusPointPointerUp`: records the arrow on what the dragged focus point is in, and forgets it on what it
+/// was in before.
+pub fn handle_focus_point_pointer_up(mut scene: model.Scene, mut editor: model.LinearElementEditor) {
+    let end = editor.dragged_focus_point_binding ?? { return }
+    let i = editor_element(editor, scene) ?? { return }
+    editor.initial_state.arrow_other_endpoint_initial_binding = .None
+    let .Some(binding) = binding_at(scene.elements[i], end) else { return }
+    let bound_id = binding.element_id.clone()
+    let arrow_id = scene.elements[i].id.clone()
+    for k in 0..scene.elements.len() {
+        let e = scene.elements[k]
+        if e.is_deleted || e.id == bound_id || !e.is_bindable() || binds_to(scene.elements[i], other_end(end), e.id) { continue }
+        let lists = if e.bound_elements is .Some(items) { items.any({ b => b.id == arrow_id }) } else { false }
+        if lists {
+            forget_bound_element(mut scene, k, arrow_id)
+            break
+        }
+    }
+    let at = live_at(scene, bound_id) ?? { return }
+    let list: Vec<model.BoundElement> = if scene.elements[at].bound_elements is .Some(items) { [b.clone() for b in items if b.id != arrow_id] } else { [] }
+    list.push(model.BoundElement { id: move arrow_id, ty: .Arrow })
+    let _ = scene.mutate(at, model.ElementUpdate { bound_elements: .Some(.Some(move list)) })
+}
