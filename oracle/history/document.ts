@@ -1,5 +1,5 @@
 import * as el from "@excalidraw/element";
-import { CaptureUpdateAction, History, Store } from "@excalidraw/history";
+import { CaptureUpdateAction, History, Store, StoreDelta } from "@excalidraw/history";
 
 import type { AnyElement } from "../shape-scene";
 
@@ -155,6 +155,31 @@ export class TestDocument {
   }
 
   private perform(direction: "undo" | "redo") {
+    this.watchLayout();
+    const result = this.history[direction](this.scene.getElementsMapIncludingDeleted(), this.state);
+    if (result) {
+      this.replace(E.orderByFractionalIndex([...result[0].values()]));
+      this.state = result[1];
+      this.store.scheduleAction(CaptureUpdateAction.NEVER);
+    }
+    this.store.commit(this.scene.getElementsMapIncludingDeleted(), this.state);
+    this.record({ h: direction, l: this.layoutCalls() });
+  }
+
+  /** Squashes the undo stack into one delta and applies that with its versions. The document is of no use after it. */
+  applySquashed() {
+    this.watchLayout();
+    const delta = StoreDelta.squash(...[...this.history.undoStack].reverse());
+    const { added, removed, updated } = delta.elements;
+    // Without a snapshot, an element that the scene lost would come back with only the properties in the delta.
+    if (Object.keys({ ...added, ...removed, ...updated }).some((id) => !this.get(id))) return;
+    const [elements, state] = StoreDelta.applyTo(delta, this.scene.getElementsMapIncludingDeleted(), this.state);
+    const texts = { scene: sceneText([...elements.values()]), state: stateText(state), undo: entryText(delta) };
+    this.texts.push(texts);
+    this.steps.push([{ q: 1, l: this.layoutCalls() }, Object.values(texts).map(digest)]);
+  }
+
+  private watchLayout() {
     this.calls = [];
     const target = globalThis as any;
     target.historyLayout = {
@@ -164,14 +189,10 @@ export class TestDocument {
         if (element.boundElements?.length) this.layout(`arrows ${element.id}`, scene, () => run(element, scene, ...rest));
       },
     };
-    const result = this.history[direction](this.scene.getElementsMapIncludingDeleted(), this.state);
-    if (result) {
-      this.replace(E.orderByFractionalIndex([...result[0].values()]));
-      this.state = result[1];
-      this.store.scheduleAction(CaptureUpdateAction.NEVER);
-    }
-    this.store.commit(this.scene.getElementsMapIncludingDeleted(), this.state);
-    this.record({ h: direction, l: this.calls.map(({ call, writes }) => [call, writes]) });
+  }
+
+  private layoutCalls() {
+    return this.calls.map(({ call, writes }) => [call, writes]);
   }
 
   private layout(call: string, scene: any, run: () => void) {

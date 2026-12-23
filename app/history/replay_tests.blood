@@ -219,10 +219,32 @@ fn edit_from_outside(mut r: Replay, step: std.json.Cursor, action: CaptureUpdate
     r.scene.reindex()
 }
 
+/// Undoes, redoes, or squashes the undo stack and applies that.
+fn apply_entries(mut r: Replay, step: std.json.Cursor, mut squashed: StoreDelta) -> Vec<str> {
+    let surprises: Vec<str> = []
+    let calls = part(step, "l") ?? step
+    let answered: u64 = 0
+    if part(step, "q").is_some() {
+        for i in 0..r.history.undo_stack.len() {
+            let entry = std.mem.replace(mut r.history.undo_stack[r.history.undo_stack.len() - 1 - i], StoreDelta {})
+            squashed.squash(move entry)
+        }
+        let _ = squashed.apply(mut r.scene, mut r.state, { mut s, redraw, _ => answer(calls, mut answered, mut surprises, mut s, redraw) })
+    } else if (text_of(part(step, "h") ?? step) ?? "") == "undo" {
+        r.history.undo(mut r.store, mut r.scene, mut r.state, { mut s, redraw, _ => answer(calls, mut answered, mut surprises, mut s, redraw) })
+    } else {
+        r.history.redo(mut r.store, mut r.scene, mut r.state, { mut s, redraw, _ => answer(calls, mut answered, mut surprises, mut s, redraw) })
+    }
+    let expected = texts_of(calls).len()
+    if answered != expected { surprises.push("$answered calls instead of $expected") }
+    surprises
+}
+
 /// Returns what went wrong, or nothing.
 fn run_step(mut r: Replay, c: std.json.Cursor, after: bool) -> str {
     let step = item(c, 0)
     let surprises: Vec<str> = []
+    let squashed: Vec<StoreDelta> = [StoreDelta {}]
     if part(step, "a") is .Some(action) {
         let _ = write_scene(mut r.scene, step)
         if part(step, "s") is .Some(s) { write_state(mut r, s) }
@@ -230,22 +252,14 @@ fn run_step(mut r: Replay, c: std.json.Cursor, after: bool) -> str {
     } else if part(step, "u") is .Some(action) {
         edit_from_outside(mut r, step, action_of(action), after && part(step, "o").is_none())
     } else {
-        let calls = part(step, "l") ?? c
-        let answered: u64 = 0
-        if (text_of(part(step, "h") ?? c) ?? "") == "undo" {
-            r.history.undo(mut r.store, mut r.scene, mut r.state, { mut s, redraw, _ => answer(calls, mut answered, mut surprises, mut s, redraw) })
-        } else {
-            r.history.redo(mut r.store, mut r.scene, mut r.state, { mut s, redraw, _ => answer(calls, mut answered, mut surprises, mut s, redraw) })
-        }
-        let expected = texts_of(calls).len()
-        if answered != expected { surprises.push("$answered calls instead of $expected") }
+        surprises = apply_entries(mut r, step, mut squashed[0])
     }
     r.store.commit(mut r.history, r.scene, r.state)
     if !surprises.is_empty() { return "layout: ${std.text.join(surprises, ", ")}" }
     let texts = [
         scene_text(r.scene),
         state_text(AppPatch { has: APP_ALL, values: observe(r.state) }),
-        stack_text(r.history.undo_stack, r.store.snapshot),
+        stack_text(if part(step, "q").is_some() { squashed } else { r.history.undo_stack }, r.store.snapshot),
         stack_text(r.history.redo_stack, r.store.snapshot),
         increments_text(r.store.increments),
     ]
@@ -258,7 +272,7 @@ fn run_step(mut r: Replay, c: std.json.Cursor, after: bool) -> str {
         count += 1
         if digest(texts[i]) != (want.as_u64() ?? 0) { return "${names[i]}:\n${texts[i]}" }
     }
-    if count < 4 { "$count digests" } else { "" }
+    if count < 3 { "$count digests" } else { "" }
 }
 
 /// Replays a file of sessions, each with both ways to schedule an edit from outside. Returns the number of steps.

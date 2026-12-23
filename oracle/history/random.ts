@@ -191,5 +191,6 @@ export function randomSession(seed: number) {
     } else if (p < 0.85) doc.undo();
     else doc.redo();
   }
+  doc.applySquashed();
   return doc;
 }

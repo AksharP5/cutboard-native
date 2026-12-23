@@ -125,6 +125,16 @@ priv fn reorder(mut scene: model.Scene, c: Changes) -> bool {
     !moved.is_empty()
 }
 
+/// Whether an index was written although both sides of the delta have the same one, as after squashing. Upstream then
+/// leaves the order alone and gives out new indices where they do not fit it.
+priv fn moves_index(scene: model.Scene, c: Changes) -> bool {
+    let moves = false
+    c.before.for_each { id, was =>
+        if was is .Some(e) { if scene.get_any(id) is .Some(now) { if now.index != e.index { moves = true } } }
+    }
+    moves
+}
+
 /// The elements whose looks layout can change besides the changed ones: containers, labels and arrows, and theirs.
 priv fn collect_neighbours(scene: model.Scene, c: Changes) -> Neighbours {
     let out = Neighbours {}
@@ -261,6 +271,7 @@ pub fn ElementsDelta.apply(
     resolve_conflicts(mut d, mut scene, mut c)
     scene.trigger_restructure()
     let visible = reorders && reorder(mut scene, c)
+    if !reorders && moves_index(scene, c) { model.sync_invalid_indices(mut scene.elements, mut scene.env) }
     let neighbours = if visible { Neighbours {} } else { collect_neighbours(scene, c) }
     redraw(mut scene, c, layout)
     if visible { return true }
