@@ -1,0 +1,114 @@
+/// Pasted tables and their charts against `oracle/data-charts.ts`.
+namespace data
+
+fn spreadsheet_from(v: std.json.Value) -> Spreadsheet fails { NotFound } {
+    let labels = at(v, "labels")?
+    let series = at(v, "series")?
+    let out = Spreadsheet { title: opt_str(at(v, "title")?) }
+    if !labels.is_null() { out.labels = .Some(strs_of(labels)) }
+    for i in 0..series.len() {
+        let one = nth(series, i)?
+        out.series.push(SpreadsheetSeries { title: opt_str(at(one, "title")?), values: nums_of(at(one, "values")?) })
+    }
+    out
+}
+
+fn shown(title: Option<str>) -> str { if title is .Some(text) { "'$text'" } else { "none" } }
+
+fn Report.same_spreadsheet(mut r: Report, label: str, got: Spreadsheet, want: Spreadsheet) {
+    r.same("$label title", shown(got.title), shown(want.title))
+    r.same("$label labels", "${got.labels}", "${want.labels}")
+    r.same("$label series", "${got.series.len()}", "${want.series.len()}")
+    for i in 0..std.num.min<u64>(got.series.len(), want.series.len()) {
+        r.same("$label series $i", shown(got.series[i].title), shown(want.series[i].title))
+        r.same("$label values $i", "${got.series[i].values}", "${want.series[i].values}")
+    }
+}
+
+test "cells are read as numbers" {
+    provide { std.sys.SystemFs } {
+        let cases = read_fixture("charts")?
+        let list = at(cases, "numbers")?
+        let r = Report {}
+        for i in 0..list.len() {
+            let c = nth(list, i)?
+            let text = str_of(nth(c, 0)?)
+            let want = nth(c, 1)?
+            if try_parse_number(text) is .Some(x) {
+                if want.is_null() { r.differs("'$text'", "$x", "nothing") } else { r.close("'$text'", x, num_of(want), 0.0) }
+            } else {
+                r.same("'$text'", "nothing", if want.is_null() { "nothing" } else { str_of(want) })
+            }
+        }
+        let numbers = at(cases, "locale")?
+        for i in 0..numbers.len() {
+            let c = nth(numbers, i)?
+            let text = str_of(nth(c, 0)?)
+            r.same("$text for people", locale_number(num_of(nth(c, 0)?)), str_of(nth(c, 1)?))
+        }
+        r.verify()
+        assert list.len() > 30 && numbers.len() > 200
+    }
+}
+
+test "pasted tables are recognized" {
+    provide { std.sys.SystemFs } {
+        let cases = read_fixture("charts")?
+        let list = at(cases, "parsed")?
+        let r = Report {}
+        let tables: u64 = 0
+        for i in 0..list.len() {
+            let c = nth(list, i)?
+            let want = at(c, "out")?
+            let outcome = try try_parse_spreadsheet(str_of(at(c, "text")?))
+            match outcome {
+                .Ok(got) => {
+                    if !flag_of(at(want, "ok")?) {
+                        r.differs("text $i", "a table", str_of(at(want, "reason")?))
+                        continue
+                    }
+                    tables += 1
+                    r.same_spreadsheet("text $i", got, spreadsheet_from(at(want, "data")?)?)
+                }
+                .Err(no) => r.same("text $i", no.reason, if want.get_view("reason") is .Some(reason) { str_of(reason) } else { "a table" })
+            }
+        }
+        r.verify()
+        assert list.len() == 439
+        assert tables == 308
+    }
+}
+
+test "tables are drawn as charts" {
+    provide { std.sys.SystemFs } {
+        let cases = read_fixture("charts")?
+        let fonts = open_test_fonts()?
+        defer fonts.close()
+        let list = at(cases, "charts")?
+        let skipped = [model.KEY_ID, model.KEY_SEED]
+        let r = Report {}
+        let drawn: u64 = 0
+        for i in 0..list.len() {
+            let c = nth(list, i)?
+            let ty: ChartType = match str_of(at(c, "type")?) {
+                "bar" => .Bar
+                "line" => .Line
+                _ => .Radar
+            }
+            let place = nums_of(at(c, "at")?)
+            let env = model.Env.for_tests(1)
+            let table = spreadsheet_from(at(c, "data")?)?
+            let got = render_spreadsheet(ty, table, place[0], place[1], .Some(num_of(at(c, "seed")?)), mut env, mut fonts)
+            let want = at(c, "elements")?
+            let elements = move got ?? []
+            r.same("chart $i", "${elements.len()}", "${want.len()}")
+            for k in 0..std.num.min<u64>(elements.len(), want.len()) {
+                drawn += 1
+                r.same_element("chart $i part $k", elements[k], nth(want, k)?, skipped, WIDTH_SLACK)
+            }
+        }
+        r.verify()
+        assert list.len() == 150
+        assert drawn > 2000
+    }
+}

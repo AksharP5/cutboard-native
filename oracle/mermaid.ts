@@ -99,6 +99,15 @@ Object.assign(globalThis, {
   },
 });
 
+// The converter's random ids, counted from 1 in each run.
+let ids = 0;
+Bun.plugin({
+  name: "counted-ids",
+  setup(build) {
+    build.module("nanoid", () => ({ exports: { nanoid: () => `nanoid~${++ids}` }, loader: "object" }));
+  },
+});
+
 const dist = "../node_modules/@excalidraw/mermaid-to-excalidraw/dist";
 const { parseMermaidToExcalidraw } = await import(`${dist}/index.js`);
 const { renderPeleSvg } = await import(`${dist}/pele/parsePele.js`);
@@ -130,6 +139,7 @@ export async function run(text: string) {
     } catch (error) {
       return { error: String((error as Error).message), maybe: isMaybeMermaidDefinition(text) };
     }
+    ids = 0;
     const result = await parseMermaidToExcalidraw(text, MERMAID_TO_EXCALIDRAW_CONFIG);
     const image = result.elements[0]?.type === "image" ? result.elements[0] : undefined;
     if (image) {

@@ -1,0 +1,214 @@
+/// Class diagrams as element skeletons. Port of the converter's `pele/class.ts` and `converter/types/class.ts`.
+namespace mermaid
+
+/// The boxes, lines and texts of a class diagram, read back from its drawing.
+@derive(Default)
+struct ClassChart {
+    boxes: Vec<model.Skeleton> = []
+    notes: Vec<model.Skeleton> = []
+    lines: Vec<DrawnLine> = []
+    arrows: Vec<model.Skeleton> = []
+    connectors: Vec<model.Skeleton> = []
+    texts: Vec<DrawnText> = []
+    class_at: Map<str, Area> = Map.new()
+}
+
+fn ClassEnd.arrowhead(end: ClassEnd) -> Option<model.Arrowhead> {
+    match end {
+        .Aggregation => .Some(.DiamondOutline)
+        .Extension => .Some(.TriangleOutline)
+        .Composition => .Some(.Diamond)
+        .Dependency => .Some(.Arrow)
+        .Lollipop => .Some(.CircleOutline)
+        .Plain => .None
+    }
+}
+
+/// `parseFloat` of a style's stroke width, none when it isn't a number.
+fn Svg.stroke_width(s: Svg, element: u64) -> Option<f64> {
+    let x = model.js_parse_float(s.style(element, "stroke-width"))
+    if std.f64.is_finite(x) { .Some(x) } else { .None }
+}
+
+/// A class: its box, labeled with its name, its compartments' dividers, and its members and methods, grouped. Annotations are smaller than
+/// the name, so a class with annotations has them and its name as texts of their own.
+fn Svg.read_class(s: Svg, group: u64, mut ids: NewIds, mut out: ClassChart) {
+    let box = s.first(group, "rect")
+    let found = s.bounds(box)
+    let .Some(area) = found else { return }
+    let id = s.attr(group, "data-id")
+    let group_id = ids.next()
+    let stroke = s.style_color(box, "stroke")
+    let title = s.first(group, ".pele-label")
+    let annotations = s.all(group, ".pele-annotation")
+    let texts: Vec<u64> = []
+    if !annotations.is_empty() {
+        texts.append_move(annotations.clone())
+        if title != NONE { texts.push(title) }
+    }
+    for element in texts { out.texts.push(s.class_text(element, group_id, mut ids)) }
+    let e = if annotations.is_empty() {
+        container_skeleton(.Rectangle, id, area, join(s.text_lines(title), "\n"), .Some(s.font_size(title, FONT_SIZE)), s.style_color(title, "fill"), group_id, .Top)
+    } else {
+        container_skeleton(.Rectangle, id, area, "", .None, "", group_id)
+    }
+    e.background_color = .Some(color_or(s.style_color(box, "fill"), NODE_FILL))
+    e.stroke_color = some_text(stroke)
+    e.stroke_width = s.stroke_width(box)
+    if !s.style(box, "stroke-dasharray").is_empty() { e.stroke_style = .Some(.Dashed) }
+    for divider in s.all(group, ".pele-divider") {
+        for line in s.path_lines(divider) {
+            out.lines.push(DrawnLine { start: line.start, end: line.end, id: ids.next(), color: stroke.clone(), width: e.stroke_width, style: e.stroke_style, group: group_id.clone() })
+        }
+    }
+    for member in s.all(group, ".pele-member") { out.texts.push(s.class_text(member, group_id, mut ids)) }
+    out.boxes.push(e)
+    out.class_at.insert(id, area)
+}
+
+/// A text of a class, in its group.
+fn Svg.class_text(s: Svg, element: u64, group: str, mut ids: NewIds) -> DrawnText {
+    let t = s.text_block(element, FONT_SIZE)
+    t.id = ids.next()
+    t.group = group.clone()
+    t
+}
+
+/// Relations, and the labels of those from a class to itself: small loops, which their labels would cover, so these are put where Pele
+/// drew them.
+fn Svg.read_relations(s: Svg, db: ClassDb, mut out: ClassChart) -> Vec<DrawnText> {
+    let labels = s.by_id("g.pele-edge-label[data-id]")
+    let loops: Vec<DrawnText> = []
+    // Relation ids end with the relation's place, counted from 1.
+    let edges = s.by_id("g.pele-edge.pele-relation[data-id]")
+    let groups: Map<str, u64> = Map.new()
+    for i in 0..edges.ids.len() { if rx("_(\\d+)$$").find(edges.ids[i]) is .Some(m) { groups.insert(m.text(edges.ids[i], 1), edges.nodes[i]) } }
+    for i in 0..db.relations.len() {
+        let r = db.relations[i]
+        let group = groups.lookup("${i + 1}") ?? NONE
+        if group == NONE { continue }
+        let read = s.read_edge(group)
+        let .Some(edge) = read else { continue }
+        // Either end can be an interface instead of a class.
+        let start = out.class_at.lookup(r.id1)
+        let end = out.class_at.lookup(r.id2)
+        if edge.route.len() < 2 || start is .None && end is .None { continue }
+        let own = r.id1 == r.id2
+        let route = if own { edge.route.clone() } else { orient_route(edge.route.clone(), start, end) }
+        let title = decode_mermaid_text(r.title)
+        let label = labels.get(s.attr(group, "data-id"))
+        let drawn = if own { s.first(label, "text") } else { NONE }
+        if drawn != NONE { loops.push(s.text_block(drawn, FONT_SIZE)) }
+        let labeled = !title.is_empty() && drawn == NONE
+        let e = route_arrow(route, r.type1.arrowhead(), r.type2.arrowhead(), if labeled { title } else { "" }, if labeled { s.label_position(route, label) } else { .None })
+        if r.dotted { e.stroke_style = .Some(.Dotted) }
+        if start is .Some(_) { e.start = bound_to(.Rectangle, r.id1) }
+        if end is .Some(_) { e.end = bound_to(.Rectangle, r.id2) }
+        // Relations run at right angles, with corners too tight for Excalidraw to round without overshooting.
+        if route.len() > 2 && !own { e.roundness = .Some(.None) }
+        out.arrows.push(e)
+    }
+    loops
+}
+
+/// Notes, and the dotted connectors from them to the class they are for.
+fn Svg.read_notes(s: Svg, db: ClassDb, mut out: ClassChart) {
+    let edges = s.by_id("g.pele-note-edge[data-id]")
+    let groups = s.by_id("g.pele-node.pele-note[data-id]")
+    for i in 0..groups.ids.len() {
+        let id = groups.ids[i]
+        let found = s.bounds(groups.nodes[i])
+        let .Some(area) = found else { continue }
+        let note = NONE
+        for k in 0..db.notes.len() { if db.notes[k].id == id { note = k } }
+        let label = s.first(groups.nodes[i], ".pele-label")
+        let text = if note != NONE { s.wrapped_text(decode_mermaid_text(db.notes[note].text), label) } else { join(s.text_lines(label), "\n") }
+        let e = container_skeleton(.Rectangle, id, area, text, .Some(s.font_size(label, FONT_SIZE)))
+        e.background_color = .Some(NODE_FILL)
+        e.stroke_style = .Some(.Dashed)
+        out.notes.push(e)
+        if note == NONE || db.notes[note].class.is_empty() { continue }
+        let path = s.first(edges.get("edgeNote$note"), "path")
+        let route = if path == NONE { [] } else { simplify_route(s.path_route(path)) }
+        if route.len() < 2 { continue }
+        let arrow = route_arrow(route, .None, .None)
+        arrow.stroke_style = .Some(.Dotted)
+        arrow.start = bound_to(.Rectangle, id)
+        arrow.end = bound_to(.Rectangle, db.notes[note].class)
+        out.connectors.push(arrow)
+    }
+}
+
+/// A namespace: the box Pele drew around its classes, and its title.
+struct DrawnNamespace { id: str, area: Area, text: str, size: f64, title_x: f64 }
+
+fn Svg.read_namespaces(s: Svg) -> Vec<DrawnNamespace> {
+    let out: Vec<DrawnNamespace> = []
+    // Some titles are drawn apart from their boxes, above the relations.
+    let titles = s.by_id("g.pele-cluster-title[data-id]")
+    for group in s.all(0, "g.pele-cluster.pele-namespace[data-id]") {
+        let found = s.bounds(group)
+        let .Some(area) = found else { continue }
+        let id = s.attr(group, "data-id")
+        let label = s.first(group, ".pele-cluster-label")
+        if label == NONE { label = s.first(titles.get(id), ".pele-cluster-label") }
+        let n = DrawnNamespace { text: id.clone(), id, area, size: FONT_SIZE, title_x: area.x + area.width / 2.0 }
+        if label != NONE {
+            let title = s.text_block(label, FONT_SIZE)
+            n.size = title.font_size
+            if title.align is .Center { n.title_x = title.x }
+            if !title.text.is_empty() { n.text = title.text }
+        }
+        out.push(n)
+    }
+    out
+}
+
+/// An id that isn't taken: `id`, or `id_2` and so on.
+priv fn unique_id(mut taken: Set<str>, id: str) -> str {
+    let out = id[..].clone()
+    let k: u64 = 2
+    while taken.contains(out) {
+        out = "${id}_$k"
+        k += 1
+    }
+    taken.insert(out.clone())
+    out
+}
+
+priv fn convert_class(db: ClassDb, s: Svg) -> Vec<model.Skeleton> needs { Widths } {
+    let chart = ClassChart {}
+    let ids = NewIds {}
+    // An interface is just a label, above its relation's circle.
+    for label in s.all(0, "g.pele-node.pele-interface .pele-label") { chart.texts.push(s.text_block(label, FONT_SIZE)) }
+    for group in s.all(0, "g.pele-node.pele-class[data-id]") { s.read_class(group, mut ids, mut chart) }
+    let loops = s.read_relations(db, mut chart)
+    s.read_notes(db, mut chart)
+    for t in s.all(0, ".pele-cardinality") { chart.texts.push(s.text_block(t, FONT_SIZE)) }
+    chart.texts.append_move(loops)
+
+    let taken: Set<str> = Set.new()
+    for e in chart.boxes { if e.id is .Some(id) { taken.insert(id.clone()) } }
+    for e in chart.notes { if e.id is .Some(id) { taken.insert(id.clone()) } }
+
+    // Namespaces lie around their classes, behind the relations, the outer ones first. They are not grouped with their classes, as a
+    // group's elements lie together.
+    let namespaces = s.read_namespaces()
+    namespaces.sort_by { a, b => compare(b.area.width * b.area.height, a.area.width * a.area.height) }
+    let out: Vec<model.Skeleton> = []
+    let titles: Vec<model.Skeleton> = []
+    for n in namespaces {
+        let e = skeleton(.Rectangle, n.area)
+        e.id = .Some(unique_id(mut taken, "${n.id}__namespace"))
+        out.push(e)
+        titles.push(title_band(unique_id(mut taken, "${n.id}__namespace_title"), n.area, n.title_x, n.text, n.size, BoxStyle {}))
+    }
+    out.append_move(chart.arrows)
+    out.append_move(chart.connectors)
+    out.append_move(titles)
+    out.append_move(chart.boxes)
+    out.append_move(chart.notes)
+    for line in chart.lines { out.push(line_skeleton(line)) }
+    for t in chart.texts { out.push(text_skeleton(t)) }
+    out
+}
