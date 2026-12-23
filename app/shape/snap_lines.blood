@@ -1,0 +1,73 @@
+/// The lines of `excalidraw/snapping.ts` that show what a selection snapped to.
+namespace shape
+
+priv struct PointLine { at: f64, points: Vec<geo.Point> }
+
+/// The place of a number among the keys of a JavaScript object: whole numbers in order, then the others as they came.
+priv fn key_order(a: f64, b: f64) -> Ordering {
+    let whole_a = is_array_index(a)
+    let whole_b = is_array_index(b)
+    if whole_a && whole_b { number_order(a, b) } else if whole_a { .Less } else if whole_b { .Greater } else { .Equal }
+}
+
+priv fn is_array_index(x: f64) -> bool { x >= 0.0 && x < 4294967295.0 && std.f64.floor(x) == x }
+
+/// `createPointSnapLines` for one axis: a line through all points that line up there.
+priv fn push_point_snap_lines(snaps: [PointSnap], axis: SnapAxis, mut out: Vec<model.SnapLine>) {
+    let lines: Vec<PointLine> = []
+    for snap in snaps {
+        let at = round_snap(along(snap.from, axis)) + 0.0
+        let k: u64 = 0
+        while k < lines.len() && lines[k].at != at { k += 1 }
+        if k == lines.len() { lines.push(PointLine { at, points: [] }) }
+        for p in [snap.from, snap.to] {
+            lines[k].points.push(if axis is .X { geo.pt(at, round_snap(p.y)) } else { geo.pt(round_snap(p.x), at) })
+        }
+    }
+    lines.sort_by { a, b => key_order(a.at, b.at) }
+    let direction: model.Direction = if axis is .X { .Vertical } else { .Horizontal }
+    for line in lines {
+        let points = line.points.clone()
+        points.sort_by { a, b => if axis is .X { number_order(a.y, b.y) } else { number_order(a.x, b.x) } }
+        points.dedup()
+        out.push(model.SnapLine { kind: .Points, direction, points })
+    }
+}
+
+/// `createGapSnapLines` for a selection with these bounds.
+priv fn push_gap_snap_lines(on_x: [GapSnap], on_y: [GapSnap], b: geo.Bounds, mut out: Vec<model.SnapLine>) {
+    let seen: Set<(u64, u64, u64, u64)> = Set.new()
+    for snap in on_x {
+        let .Some(shared) = geo.range_intersection(geo.range_inclusive(b.y1, b.y2), snap.gap.overlap) else { continue }
+        let y = (shared.start + shared.end) / 2.0
+        let gap = snap.gap
+        for (from, to) in spans(snap.kind, gap.start.x1, gap.start.x2, gap.end.x1, gap.end.x2, b.x1, b.x2) {
+            push_gap_line(geo.pt(from, y), geo.pt(to, y), .Horizontal, mut seen, mut out)
+        }
+    }
+    for snap in on_y {
+        let .Some(shared) = geo.range_intersection(geo.range_inclusive(b.x1, b.x2), snap.gap.overlap) else { continue }
+        let x = (shared.start + shared.end) / 2.0
+        let gap = snap.gap
+        for (from, to) in spans(snap.kind, gap.start.y1, gap.start.y2, gap.end.y1, gap.end.y2, b.y1, b.y2) {
+            push_gap_line(geo.pt(x, from), geo.pt(x, to), .Vertical, mut seen, mut out)
+        }
+    }
+}
+
+/// The two equal distances: on both sides of the selection, or the gap and the one the selection makes.
+priv fn spans(kind: GapSnapKind, start1: f64, start2: f64, end1: f64, end2: f64, low: f64, high: f64) -> [(f64, f64); 2] {
+    match kind {
+        .Center => [(start2, low), (high, end1)]
+        .After => [(start2, end1), (end2, low)]
+        .Before => [(high, start1), (start2, end1)]
+    }
+}
+
+priv fn push_gap_line(a: geo.Point, b: geo.Point, direction: model.Direction, mut seen: Set<(u64, u64, u64, u64)>, mut out: Vec<model.SnapLine>) {
+    let from = round_snap_point(a)
+    let to = round_snap_point(b)
+    let key = ((from.x + 0.0).to_bits(), (from.y + 0.0).to_bits(), (to.x + 0.0).to_bits(), (to.y + 0.0).to_bits())
+    if !seen.insert(key) { return }
+    out.push(model.SnapLine { kind: .Gap, direction, points: [from, to] })
+}

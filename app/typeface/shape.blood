@@ -60,14 +60,14 @@ priv fn place_glyphs(d: [u8], mut f: Face, mut b: Buffer, plan: Plan) {
     let marks_early = plan.shaper == .Myanmar
     let marks_late = plan.shaper is .Default | .Arabic | .Hebrew | .Thai
     if marks_early { zero_marks(mut b, false) }
-    if f.gpos.exists() {
+    if plan.uses_gpos {
         let present = buffer_digest(b)
         for i in 0..plan.gpos.len() {
             if plan.gpos[i].digest.meets(present) { position(d, f, mut b, plan.gpos[i]) }
         }
     }
     if plan.uses_kern_table { apply_kern_table(d, f, mut b) }
-    if marks_late { zero_marks(mut b, !f.gpos.exists() && !b.is_rtl) }
+    if marks_late { zero_marks(mut b, !plan.uses_gpos && !b.is_rtl) }
     for g in mut b.glyphs {
         if g.has(IS_IGNORABLE) && !g.has(IS_SUBSTITUTED) {
             g.advance = 0
@@ -77,7 +77,7 @@ priv fn place_glyphs(d: [u8], mut f: Face, mut b: Buffer, plan: Plan) {
         }
     }
     finish_attachments(mut b)
-    if !f.gpos.exists() && marks_late && plan.shaper != .Thai { place_marks(d, f, mut b) }
+    if !plan.uses_gpos && marks_late && plan.shaper != .Thai { place_marks(d, f, mut b) }
     for i in 0..b.glyphs.len() {
         if b.glyphs[i].space > SPACE_PLAIN { size_space(d, mut f, mut b.glyphs[i]) }
     }

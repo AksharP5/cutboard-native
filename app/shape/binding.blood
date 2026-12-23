@@ -1,0 +1,248 @@
+/// Binding arrows to elements and letting go of them. Port of the mutations of `element/src/binding.ts`.
+namespace shape
+
+/// How far at least to extend an arrow's end segment looking for what it's bound to.
+const MIN_BOUND_END_EXTENSION: f64 = 100.0
+
+priv fn other_end(end: model.ArrowEnd) -> model.ArrowEnd { if end is .Start { .End } else { .Start } }
+
+pub fn binding_at(arrow: model.Element, end: model.ArrowEnd) -> Option<view model.Binding> {
+    if end is .Start {
+        if arrow.start_binding is .Some(b) { return .Some(b) }
+    } else if arrow.end_binding is .Some(b) {
+        return .Some(b)
+    }
+    .None
+}
+
+priv fn binds_to(arrow: model.Element, end: model.ArrowEnd, id: str) -> bool {
+    if binding_at(arrow, end) is .Some(b) { b.element_id == id } else { false }
+}
+
+priv fn with_binding(end: model.ArrowEnd, move binding: Option<model.Binding>) -> model.ElementUpdate {
+    if end is .Start { return model.ElementUpdate { start_binding: .Some(move binding) } }
+    model.ElementUpdate { end_binding: .Some(move binding) }
+}
+
+/// Position of a live element.
+priv fn live_at(scene: model.Scene, id: str) -> Option<u64> {
+    let i = scene.position(id) ?? { return .None }
+    if scene.elements[i].is_deleted { .None } else { .Some(i) }
+}
+
+/// Takes `id` out of the element's `boundElements`, which counts as a change even if it isn't in there.
+priv fn forget_bound_element(mut scene: model.Scene, i: u64, id: str) {
+    let .Some(list) = scene.elements[i].bound_elements else { return }
+    let kept = [b.clone() for b in list if b.id != id]
+    let _ = scene.mutate(i, model.ElementUpdate { bound_elements: .Some(.Some(move kept)) })
+}
+
+/// `applyBinding`: writes the binding onto the arrow and the arrow onto what it is bound to. What the end was bound
+/// to before stops listing the arrow, unless the other end is bound to it.
+priv fn apply_binding(mut scene: model.Scene, arrow: u64, bindable: u64, move binding: model.Binding, end: model.ArrowEnd) {
+    let previous: Option<u64> = .None
+    if binding_at(scene.elements[arrow], end) is .Some(was) {
+        let id = was.element_id
+        if id != "" && id != scene.elements[bindable].id && !binds_to(scene.elements[arrow], other_end(end), id) { previous = live_at(scene, id) }
+    }
+    scene.mutate(arrow, with_binding(end, .Some(move binding)))
+    let arrow_id = scene.elements[arrow].id.clone()
+    if previous is .Some(i) {
+        if scene.elements[i].is_bindable() { forget_bound_element(mut scene, i, arrow_id) }
+    }
+    let list: Vec<model.BoundElement> = []
+    if scene.elements[bindable].bound_elements is .Some(items) {
+        if items.any({ b => b.id == arrow_id }) { return }
+        list = items.clone()
+    }
+    list.push(model.BoundElement { id: move arrow_id, ty: .Arrow })
+    let _ = scene.mutate(bindable, model.ElementUpdate { bound_elements: .Some(.Some(move list)) })
+}
+
+/// The binding `bindBindingElement` gives the arrow's end where it is, or aiming at `focus`.
+priv fn binding_to(
+    arrow: model.Element,
+    hovered: model.Element,
+    mode: model.BindMode,
+    end: model.ArrowEnd,
+    scene: model.Scene,
+    zoom: f64,
+    focus: Option<geo.Point>,
+    is_midpoint_snapping_enabled: bool,
+) -> model.Binding {
+    // An elbow arrow's end that is bound inside stays where it is in the element, like other arrows' do.
+    if arrow.is_elbow_arrow() && !(mode is .Inside) {
+        let fixed_point = calculate_fixed_point_for_elbow_arrow_binding(arrow, hovered, end, scene, zoom, is_midpoint_snapping_enabled)
+        return model.Binding { element_id: hovered.id.clone(), mode: .Orbit, fixed_point }
+    }
+    model.Binding { element_id: hovered.id.clone(), mode, fixed_point: calculate_fixed_point_for_non_elbow_arrow_binding(arrow, hovered, end, scene, focus) }
+}
+
+/// `bindBindingElement`: binds the arrow's end to the element at position `hovered`. An elbow arrow's end snaps to
+/// the element's outline.
+pub fn bind_binding_element(
+    mut scene: model.Scene,
+    arrow: u64,
+    hovered: u64,
+    mode: model.BindMode,
+    end: model.ArrowEnd,
+    zoom: f64,
+    focus: Option<geo.Point> = .None,
+    is_midpoint_snapping_enabled: bool = true,
+) {
+    let binding = binding_to(scene.elements[arrow], scene.elements[hovered], mode, end, scene, zoom, focus, is_midpoint_snapping_enabled)
+    apply_binding(mut scene, arrow, hovered, move binding, end)
+}
+
+/// `bindBindingElementToFixedPoint`: binds the end to a given ratio of the element's size, wherever the end is.
+pub fn bind_binding_element_to_fixed_point(mut scene: model.Scene, arrow: u64, bindable: u64, end: model.ArrowEnd, fixed_point: geo.Point) {
+    let binding = model.Binding { element_id: scene.elements[bindable].id.clone(), fixed_point: normalize_fixed_point(fixed_point), mode: .Orbit }
+    apply_binding(mut scene, arrow, bindable, move binding, end)
+}
+
+/// `unbindBindingElement`. Returns the id of what the end was bound to.
+pub fn unbind_binding_element(mut scene: model.Scene, arrow: u64, end: model.ArrowEnd) -> Option<str> {
+    let .Some(binding) = binding_at(scene.elements[arrow], end) else { return .None }
+    let id = binding.element_id.clone()
+    if !binds_to(scene.elements[arrow], other_end(end), id) {
+        let arrow_id = scene.elements[arrow].id.clone()
+        if live_at(scene, id) is .Some(i) { forget_bound_element(mut scene, i, arrow_id) }
+    }
+    scene.mutate(arrow, with_binding(end, .None))
+    .Some(id)
+}
+
+/// The arrow's end and the point next to it, in the scene.
+priv fn end_and_adjacent(arrow: model.Element, end: model.ArrowEnd) -> (geo.Point, geo.Point) {
+    let tip = arrow_tip(arrow, end)
+    (tip.point, tip.adjacent)
+}
+
+/// What the arrow's end is bound to, if it is there and bindable.
+pub fn bound_bindable(arrow: model.Element, end: model.ArrowEnd, scene: model.Scene) -> Option<view model.Element> {
+    if binding_at(arrow, end) is .Some(b) { return bindable_element(b.element_id, scene) }
+    .None
+}
+
+/// `isEndBoundBeyondBindingArea`: whether the end is bound to an element it is too far from to be bound to by
+/// dragging it.
+pub fn is_end_bound_beyond_binding_area(arrow: model.Element, end: model.ArrowEnd, scene: model.Scene, zoom: f64) -> bool {
+    let .Some(e) = bound_bindable(arrow, end, scene) else { return false }
+    !is_point_in_binding_area(arrow_tip(arrow, end).point, e, scene, zoom)
+}
+
+/// `getBoundEndExtension`: where the arrow's bound end reaches the element when its last segment is made longer, up
+/// to twice as long and at least by 100; `.None` if it doesn't.
+pub fn get_bound_end_extension(arrow: model.Element, end: model.ArrowEnd, scene: model.Scene) -> Option<geo.Point> {
+    let .Some(e) = bound_bindable(arrow, end, scene) else { return .None }
+    if arrow.points.len() < 2 { return .None }
+    let (p, adjacent) = end_and_adjacent(arrow, end)
+    let length = geo.point_distance(adjacent, p)
+    if length < geo.PRECISION { return .None }
+    let by = geo.vector_normalize(p.sub(adjacent)).scale(geo.js.max(length, MIN_BOUND_END_EXTENSION))
+    nearest_to(intersect_element_with_line_segment(e, scene, geo.line_segment(p, p.add(by)), get_binding_gap(e.stroke_width)), p)
+}
+
+/// `getGlobalFixedPoints`: where the arrow's ends aim at in the scene, or where they are if they aren't bound.
+pub fn get_global_fixed_points(arrow: model.Element, scene: model.Scene) -> (geo.Point, geo.Point) {
+    (global_fixed_point(arrow, .Start, scene), global_fixed_point(arrow, .End, scene))
+}
+
+priv fn global_fixed_point(arrow: model.Element, end: model.ArrowEnd, scene: model.Scene) -> geo.Point {
+    if binding_at(arrow, end) is .Some(b) {
+        if scene.get(b.element_id) is .Some(e) { return get_global_fixed_point_for_bindable_element(b.fixed_point, e, scene) }
+    }
+    let p = arrow_point(arrow, if end is .Start { 0 } else { arrow.points.len().to_i64() - 1 })
+    geo.pt(arrow.x + p.x, arrow.y + p.y)
+}
+
+/// `getArrowLocalFixedPoints`: the same relative to the arrow.
+pub fn get_arrow_local_fixed_points(arrow: model.Element, scene: model.Scene) -> (geo.Point, geo.Point) {
+    let (start, end) = get_global_fixed_points(arrow, scene)
+    (point_from_absolute_coords(arrow, start), point_from_absolute_coords(arrow, end))
+}
+
+/// Undoes the bindings between the element at `i` and everything bound to it or that it is bound to
+/// (`BoundElement.unbindAffected` and `BindableElement.unbindAffected`).
+priv fn unbind_affected(mut scene: model.Scene, i: u64) {
+    let id = scene.elements[i].id.clone()
+    let bound_to: Vec<str> = []
+    if scene.elements[i].frame_id is .Some(frame) { bound_to.push(frame.clone()) }
+    if scene.elements[i].is_bound_to_container() {
+        if scene.elements[i].container_id is .Some(container) { bound_to.push(container.clone()) }
+    }
+    if scene.elements[i].ty is .Arrow {
+        if scene.elements[i].start_binding is .Some(b) { bound_to.push(b.element_id.clone()) }
+        if scene.elements[i].end_binding is .Some(b) { bound_to.push(b.element_id.clone()) }
+    }
+    for target in bound_to {
+        let .Some(at) = live_at(scene, target) else { continue }
+        if !scene.elements[at].is_bindable() { continue }
+        let lists = if scene.elements[at].bound_elements is .Some(items) { items.any({ b => b.id == id }) } else { false }
+        if lists { forget_bound_element(mut scene, at, id) }
+    }
+
+    if !scene.elements[i].is_bindable() { return }
+    let bound: Vec<str> = if scene.elements[i].bound_elements is .Some(items) { [b.id.clone() for b in items] } else { [] }
+    for other in bound {
+        let .Some(at) = live_at(scene, other) else { continue }
+        if scene.elements[at].frame_id is .Some(frame) {
+            if frame == id { scene.mutate(at, model.ElementUpdate { frame_id: .Some(.None) }) }
+        }
+        if scene.elements[at].is_bound_to_container() && scene.elements[at].container_id == .Some(id.clone()) {
+            scene.mutate(at, model.ElementUpdate { container_id: .Some(.None) })
+        }
+        if !(scene.elements[at].ty is .Arrow) { continue }
+        for end in [model.ArrowEnd.Start, .End] {
+            if binds_to(scene.elements[at], end, id) { scene.mutate(at, with_binding(end, .None)) }
+        }
+    }
+}
+
+/// `fixBindingsAfterDeletion`: undoes the bindings of the deleted elements at these positions with those that stay.
+/// An arrow then keeps its route: nothing it was bound to moved.
+pub fn fix_bindings_after_deletion(mut scene: model.Scene, deleted: [u64]) {
+    for i in deleted { unbind_affected(mut scene, i) }
+}
+
+/// `fixDuplicatedBindingsAfterDuplication`: makes copies refer to the copies of what their originals refer to, and
+/// to nothing that wasn't copied. `duplicates` holds the copies alone; `new_ids` maps originals to copies.
+pub fn fix_duplicated_bindings_after_duplication(mut duplicates: model.Scene, new_ids: Map<str, str>) {
+    for i in 0..duplicates.elements.len() {
+        if duplicates.elements[i].bound_elements is .Some(items) {
+            let list: Vec<model.BoundElement> = []
+            for b in items {
+                if new_ids.get_view(b.id) is .Some(id) { list.push(model.BoundElement { id: id.to_owned(), ty: b.ty, type_first: b.type_first }) }
+            }
+            duplicates.elements[i].bound_elements = .Some(move list)
+        }
+        if duplicates.elements[i].container_id is .Some(id) {
+            if id != "" { duplicates.elements[i].container_id = new_ids.lookup(id) }
+        }
+        duplicates.elements[i].start_binding = rebound_binding(duplicates.elements[i].start_binding, new_ids)
+        duplicates.elements[i].end_binding = rebound_binding(duplicates.elements[i].end_binding, new_ids)
+        if duplicates.elements[i].is_elbow_arrow() {
+            let .Some(route) = update_elbow_arrow_route(duplicates.elements[i], duplicates) else { continue }
+            assign_route(mut duplicates.elements[i], move route)
+        }
+    }
+}
+
+priv fn rebound_binding(binding: Option<model.Binding>, new_ids: Map<str, str>) -> Option<model.Binding> {
+    let .Some(b) = binding else { return .None }
+    let .Some(id) = new_ids.get_view(b.element_id) else { return .None }
+    .Some(model.Binding { element_id: id.to_owned(), fixed_point: b.fixed_point, mode: b.mode, order: b.order })
+}
+
+/// Writes a route without making it a new version of the element.
+priv fn assign_route(mut e: model.Element, move route: model.ElementUpdate) {
+    e.x = route.x ?? e.x
+    e.y = route.y ?? e.y
+    e.width = route.width ?? e.width
+    e.height = route.height ?? e.height
+    e.angle = route.angle ?? e.angle
+    if std.mem.take(mut route.points) is .Some(points) { e.points = points.clone() }
+    if std.mem.take(mut route.fixed_segments) is .Some(segments) { e.fixed_segments = segments.clone() }
+    e.start_is_special = route.start_is_special ?? e.start_is_special
+    e.end_is_special = route.end_is_special ?? e.end_is_special
+}
