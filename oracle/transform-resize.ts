@@ -1,10 +1,12 @@
+import { arrayToMap } from "@excalidraw/common";
 import { deepCopyElement } from "@excalidraw/element/duplicate";
-import { getCommonBounds } from "@excalidraw/element/bounds";
-import { transformElements } from "@excalidraw/element/resizeElements";
+import { getCommonBounds, getElementBounds } from "@excalidraw/element/bounds";
+import { getResizeArrowDirection, getResizeOffsetXY, transformElements } from "@excalidraw/element/resizeElements";
 
 import { rng, writeFixture } from "./fixture";
 import { cut, elementMaker, TYPES, type AnyElement } from "./shape-scene";
 import { withBrowserText } from "./text-metrics";
+import { round } from "./text-scene";
 import { choose, HANDLES, isFrame, selecting, textScene, transformed } from "./transform-scene";
 
 process.env.MODE = "test";
@@ -12,6 +14,8 @@ process.env.MODE = "test";
 /** Drags the handle of the selection through a few places, some of them past the opposite side or on it. */
 function resize(r: ReturnType<typeof rng>, all: AnyElement[], ids: string[], handle: string) {
   const chosen = all.filter((e) => ids.includes(e.id));
+  // Drawing them has cached bounds that take labels into account.
+  for (const e of all) getElementBounds(e, arrayToMap(all) as any);
   const [x1, y1, x2, y2] = getCommonBounds(chosen);
   const reach = (from: number, to: number) => {
     const t = r.next() < 0.03 ? 0 : r.pick([r.range(0.6, 1.8), r.range(0.02, 1), r.range(-1.4, 0)]);
@@ -23,8 +27,11 @@ function resize(r: ReturnType<typeof rng>, all: AnyElement[], ids: string[], han
       ? [cut(r.range(x1 - 100, x2 + 100)), cut(r.range(y1 - 100, y2 + 100))]
       : [handle.includes("w") ? reach(x2, x1) : reach(x1, x2), handle.includes("n") ? reach(y2, y1) : reach(y1, y2)]);
   const center = [cut((x1 + x2) / 2), cut((y1 + y2) / 2)];
+  const p = [cut(r.range(-200, 200)), cut(r.range(-200, 200))] as const;
+  const grab = getResizeOffsetXY(handle as any, chosen, arrayToMap(all) as any, ...p).map(round);
+  const toEnd = chosen.length === 1 && chosen[0].points && chosen[0].type !== "freedraw" ? getResizeArrowDirection(handle as any, chosen[0]) === "end" : null;
   return {
-    ids, handle, flags, moves, center,
+    ids, handle, flags, moves, center, at: p, grab, toEnd,
     ...transformed(all, (scene) => {
       const originals = new Map([...scene.getNonDeletedElementsMap().values()].map((e) => [e.id, deepCopyElement(e)])) as any;
       for (const [x, y] of moves) {

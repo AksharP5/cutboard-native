@@ -6,15 +6,22 @@ import { rng, writeFixture } from "./fixture";
 import { cut, elementMaker } from "./shape-scene";
 import { withBrowserText } from "./text-metrics";
 import { brief, changed, FAMILIES, round } from "./text-scene";
-import { choose, selecting, textScene, transformed } from "./transform-scene";
+import { choose, isFrame, selecting, textScene, transformed } from "./transform-scene";
 
 process.env.MODE = "test";
 
 const fixture = await withBrowserText(() => {
   const r = rng(60606);
-  const drags = Array.from({ length: 220 }, () => {
-    const all = textScene(r, { count: [2, 9], area: 220 });
-    const { ids } = choose(r, all, 0.35);
+  const drags = Array.from({ length: 280 }, (_, n) => {
+    // Then frames with arrows in them that are bound outside.
+    const framed = n >= 220;
+    const all = textScene(r, { count: [2, 9], area: 220, ...(framed ? { frames: [1, 1], types: ["arrow", "arrow", "rectangle", "ellipse"] } : {}) });
+    let { ids } = choose(r, all, 0.35);
+    if (framed) {
+      const frame = all.find(isFrame)!;
+      for (const e of all) if (e.type === "arrow" && r.next() < 0.7) e.frameId = frame.id;
+      ids = [frame.id];
+    }
     const wide = r.next() < 0.7;
     const moves = Array.from({ length: r.int(1, 3) }, () => {
       const reach = r.pick([6, 60, 200]);
