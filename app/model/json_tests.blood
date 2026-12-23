@@ -1,0 +1,63 @@
+/// Compares reading and saving documents and libraries with upstream: `oracle/model_json.ts`.
+namespace model
+
+/// The first place two texts differ, with some context.
+fn same_text(label: str, got: str, want: str) -> bool needs { std.sys.Stdio } {
+    if got == want { return true }
+    let a: [u8] = got
+    let b: [u8] = want
+    let at: u64 = 0
+    while at < a.len() && at < b.len() && a[at] == b[at] { at += 1 }
+    let from = if at > 90 { at - 90 } else { 0 }
+    same("$label at $at", ascii_part(a, from, at + 60), ascii_part(b, from, at + 60))
+}
+
+fn ascii_part(text: [u8], from: u64, to: u64) -> str {
+    let out = ""
+    for i in std.num.min<u64>(from, text.len())..std.num.min<u64>(to, text.len()) {
+        out.push_byte(if text[i] < 128 { text[i] & 127 } else { '?' })
+    }
+    out
+}
+
+test "documents are saved byte for byte as upstream saves them" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        let cases = field(fixture("json"), "documents")
+        let ok = true
+        assert cases.len() == 90
+        for i in 0..cases.len() {
+            let c = item(cases, i)
+            let text = text_at(c, 0)
+            let document = read_document(text)?
+            let saved = serialize_as_json(document.elements, document.app_state, document.files, EXPORT_SOURCE)
+            let want = opt_text_at(c, 1) ?? text.replace("https://example.org", EXPORT_SOURCE)
+            if !same_text("document $i", saved, want) { ok = false }
+        }
+        assert ok
+    }
+}
+
+test "libraries are saved byte for byte as upstream saves them" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        let cases = field(fixture("json"), "libraries")
+        let ok = true
+        assert cases.len() == 30
+        for i in 0..cases.len() {
+            let library = read_library(text_at(item(cases, i), 0), .Unpublished)?
+            if !same_text("library $i", serialize_library_as_json(library.items, EXPORT_SOURCE), text_at(item(cases, i), 1)) { ok = false }
+        }
+        assert ok
+    }
+}
+
+test "files that are neither documents nor libraries are refused" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        let cases = field(fixture("json"), "invalid")
+        for i in 0..cases.len() {
+            let text = text_at(cases, i)
+            let opened = true
+            try { let _ = read_file_contents(text, .Published)? } catch { InvalidFile {} => { opened = false } }
+            if opened { assert same("accepted", text, "") }
+        }
+    }
+}
