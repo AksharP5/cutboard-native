@@ -1,0 +1,96 @@
+/// What an ER diagram's statements say. Port of Pele's `diagrams/er/db.ts` and `types.ts`.
+namespace mermaid
+
+@derive(Copy, Eq)
+pub enum ErCardinality { ZeroOrOne, ZeroOrMore, OneOrMore, OnlyOne, MdParent }
+
+pub struct ErAttribute { pub type_name: str, pub name: str, pub keys: Vec<str> = [], pub comment: str = "" }
+
+pub struct ErEntity {
+    pub id: str
+    pub label: str
+    pub alias: str
+    pub attributes: Vec<ErAttribute> = []
+    pub css: str = "default"
+    pub styles: Vec<str> = []
+}
+
+/// `a` and `b` are ids of entities, or of subgraphs when the name was one at the time.
+pub struct ErRelationship { pub a: str, pub role: str, pub b: str, pub card_a: ErCardinality, pub card_b: ErCardinality, pub identifying: bool }
+
+pub struct ErClassDef { pub id: str, pub styles: Vec<str> = [] }
+
+pub struct ErSubgraph { pub id: str, pub nodes: Vec<str>, pub title: str, pub classes: Vec<str> = [], pub styles: Vec<str> = [], pub dir: str = "" }
+
+@derive(Default)
+pub struct ErDb {
+    pub direction: str = "TB"
+    pub entities: Vec<ErEntity> = []
+    pub relationships: Vec<ErRelationship> = []
+    pub classes: Vec<ErClassDef> = []
+    pub subgraphs: Vec<ErSubgraph> = []
+    pub title: str = ""
+    pub acc: Accessible = Accessible {}
+    priv entity_at: Map<str, u64> = Map.new()
+    priv subgraph_at: Map<str, u64> = Map.new()
+    priv claimed: Set<str> = Set.new()
+}
+
+fn ErDb.add_entity(mut db: ErDb, name: str, alias: str = "") -> u64 {
+    if db.entity_at.lookup(name) is .Some(k) {
+        if db.entities[k].alias.is_empty() { db.entities[k].alias = alias.clone() }
+        return k
+    }
+    let k = db.entities.len()
+    db.entity_at.insert(name.clone(), k)
+    db.entities.push(ErEntity { id: "entity-$name-$k", label: name.clone(), alias: alias.clone() })
+    k
+}
+
+/// The id a relationship knows a name by.
+fn ErDb.end_id(mut db: ErDb, name: str) -> str { if db.subgraph_at.contains(name) { name.clone() } else { db.entities[db.add_entity(name)].id.clone() } }
+
+fn ErDb.add_styles(mut db: ErDb, ids: [str], styles: [str]) {
+    for id in ids {
+        if db.entity_at.lookup(id) is .Some(k) { for s in styles { db.entities[k].styles.push(s.clone()) } }
+        if db.subgraph_at.lookup(id) is .Some(k) { for s in styles { db.subgraphs[k].styles.push(s.clone()) } }
+    }
+}
+
+fn ErDb.add_class(mut db: ErDb, ids: [str], styles: [str]) {
+    for id in ids {
+        let at = NONE
+        for i in 0..db.classes.len() { if db.classes[i].id == id { at = i } }
+        if at == NONE {
+            at = db.classes.len()
+            db.classes.push(ErClassDef { id: id.clone() })
+        }
+        for s in styles { db.classes[at].styles.push(s.clone()) }
+    }
+}
+
+fn ErDb.set_class(mut db: ErDb, ids: [str], names: [str]) {
+    for id in ids {
+        if db.entity_at.lookup(id) is .Some(k) { for name in names { db.entities[k].css.push(" $name") } }
+        if db.subgraph_at.lookup(id) is .Some(k) { for name in names { db.subgraphs[k].classes.push(name.clone()) } }
+    }
+}
+
+/// Adds a subgraph and answers its id. A node belongs to the first subgraph that lists it.
+fn ErDb.add_subgraph(mut db: ErDb, id_text: str, list: [DocItem], title: str) -> str {
+    let id = trim(id_text)
+    let seen: Set<str> = Set.new()
+    let sub = ErSubgraph { id: id.clone(), nodes: [], title: trim(title) }
+    for item in list {
+        if item is .Dir(dir) { sub.dir = dir.clone() }
+        let .Text(name) = item else { continue }
+        let key = trim(name)
+        if key.is_empty() || seen.contains(key) { continue }
+        seen.insert(key)
+        if !db.claimed.contains(name) { sub.nodes.push(name.clone()) }
+    }
+    for node in sub.nodes { db.claimed.insert(node.clone()) }
+    db.subgraph_at.insert(id.clone(), db.subgraphs.len())
+    db.subgraphs.push(sub)
+    id
+}

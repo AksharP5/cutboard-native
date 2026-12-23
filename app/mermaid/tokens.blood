@@ -1,0 +1,173 @@
+/// What the hand-written lexers and parsers share: a scanner with a stack of states, and a cursor over the tokens it made. The lexers and
+/// parsers in Pele's `diagrams/*` each hold their own copy of these.
+namespace mermaid
+
+/// Tokens a hand-written parser walks: their kinds, texts and places.
+struct Tokens<K> { kinds: Vec<K>, texts: Vec<str>, starts: Vec<u64> }
+
+/// A lexer's place in a text, and the tokens so far. `S` is the state that decides which rules apply.
+struct Scan<K, S> { src: str, out: Tokens<K>, stack: Vec<S>, state: S, p: u64 }
+
+fn Scan.of<K: std.Copy, S: std.Copy>(src: str, state: S) -> Scan<K, S> {
+    Scan { src: src[..].clone(), out: Tokens { kinds: [], texts: [], starts: [] }, stack: [], state, p: 0 }
+}
+
+/// The byte `k` past the current place, 0 past the end.
+fn Scan.byte<K, S>(l: Scan<K, S>, k: u64 = 0) -> u8 { at(l.src, l.p + k) }
+
+fn Scan.done<K, S>(l: Scan<K, S>) -> bool { l.p >= l.src.len() }
+
+/// A token from the current place to `end`.
+fn Scan.emit<K: std.Copy, S>(mut l: Scan<K, S>, kind: K, end: u64) -> bool {
+    l.out.kinds.push(kind.clone())
+    l.out.texts.push(l.src[l.p..end].clone())
+    l.out.starts.push(l.p)
+    l.p = end
+    true
+}
+
+/// A token up to `end` that reads as `text`.
+fn Scan.emit_as<K: std.Copy, S>(mut l: Scan<K, S>, kind: K, text: str, end: u64) -> bool {
+    l.out.kinds.push(kind.clone())
+    l.out.texts.push(text[..].clone())
+    l.out.starts.push(l.p)
+    l.p = end
+    true
+}
+
+/// A token of the next `len` bytes.
+fn Scan.take<K: std.Copy, S>(mut l: Scan<K, S>, kind: K, len: u64) -> bool { l.emit(kind, l.p + len) }
+
+/// A token without text at `place`.
+fn Scan.mark<K: std.Copy, S>(mut l: Scan<K, S>, kind: K, place: u64) {
+    l.out.kinds.push(kind.clone())
+    l.out.texts.push("")
+    l.out.starts.push(place)
+}
+
+fn Scan.push<K, S: std.Copy>(mut l: Scan<K, S>, state: S) {
+    l.stack.push(l.state.clone())
+    l.state = state.clone()
+}
+
+/// Enters a state and passes over `skip` bytes.
+fn Scan.enter<K, S: std.Copy>(mut l: Scan<K, S>, state: S, skip: u64) -> bool {
+    l.push(state)
+    l.p += skip
+    true
+}
+
+fn Scan.pop<K, S: std.Copy>(mut l: Scan<K, S>) {
+    let n = l.stack.len()
+    if n == 0 { return }
+    l.state = l.stack[n - 1].clone()
+    l.stack.truncate(n - 1)
+}
+
+/// Leaves a state and passes over `skip` bytes.
+fn Scan.leave<K, S: std.Copy>(mut l: Scan<K, S>, skip: u64) -> bool {
+    l.pop()
+    l.p += skip
+    true
+}
+
+/// Whether `word` is at the current place.
+fn Scan.sees<K, S>(l: Scan<K, S>, word: str) -> bool { starts_at(l.src, word, l.p) }
+
+/// Whether `word` is at the current place, not followed by a word character.
+fn Scan.word<K, S>(l: Scan<K, S>, word: str) -> bool { starts_at(l.src, word, l.p) && !is_word(at(l.src, l.p + word.len())) }
+
+/// A token of the first of `words` that is at the current place.
+fn Scan.keyword<K: std.Copy, S>(mut l: Scan<K, S>, words: [(str, K)]) -> bool {
+    for (word, kind) in words { if l.word(word) { return l.take(kind, word.len()) } }
+    false
+}
+
+/// Whether `word`, in lower case, is at the current place in either case.
+fn Scan.sees_word<K, S>(l: Scan<K, S>, word: str) -> bool { word_at(l.src, word, l.p) }
+
+/// The end of white space that follows `word`, or 0 when it isn't there in either case with space after it.
+fn Scan.spaced<K, S>(l: Scan<K, S>, word: str) -> u64 {
+    if !l.sees_word(word) { return 0 }
+    let e = l.past_space(word.len())
+    if e > l.p + word.len() { e } else { 0 }
+}
+
+/// The next `stop` from the current place, or the end of the text.
+fn Scan.until<K, S>(l: Scan<K, S>, stop: str) -> u64 { index_or_end(l.src, stop, l.p) }
+
+/// The first place at or after the current one that isn't white space.
+fn Scan.past_space<K, S>(l: Scan<K, S>, skip: u64 = 0) -> u64 { skip_space(l.src, l.p + skip) }
+
+/// The end of a line, for `.` and `$` in a pattern.
+fn Scan.line_end<K, S>(l: Scan<K, S>) -> u64 {
+    let q = l.p
+    while q < l.src.len() && !is_line_end(l.src, q) { q += char_len(l.src, q) }
+    q
+}
+
+/// A `direction` statement, which takes its whole line from any place before the word on. No such statement starts before `failed`.
+fn Scan.direction<K: std.Copy, S>(mut l: Scan<K, S>, mut failed: u64, words: [(str, K)], flags: str = "") -> bool {
+    if l.p < failed { return false }
+    let end = l.line_end()
+    let line = l.src[l.p..end]
+    if if flags.is_empty() { line.contains("direction") } else { std.text.lower(line).contains("direction") } {
+        for (name, kind) in words {
+            let e = rx(".*direction\\s+$name[^\\n]*", flags).end_at(l.src, l.p)
+            if e >= 0 { return l.emit(kind, e.to_u64()) }
+        }
+    }
+    failed = end + 1
+    false
+}
+
+/// The name Mermaid's grammar gives a token, as its messages show it, from how its variant shows: `ClassToken.ClassDiagram` is `CLASS_DIAGRAM`, and
+/// the ones it writes in lower case stay so. Words that would read as another token's name end in `Kw`.
+priv fn grammar_name(shown: str) -> str {
+    let variant = shown[(last_index_of(shown, ".") + 1).to_u64()..]
+    if variant == "End" { return "$$end" }
+    if variant == "EndKw" { return "END" }
+    if variant == "Connector" { return "-->" }
+    if variant.ends_with("Kw") { return "${std.text.lower(variant[..1])}${variant[1..variant.len() - 2]}" }
+    let lower = variant.starts_with("Acc") || variant.starts_with("Direction") || variant == "LeftOf" || variant == "RightOf"
+    let out: Vec<u8> = []
+    let b: [u8] = variant
+    for i in 0..b.len() {
+        let big = b[i] >= 'A' && b[i] <= 'Z'
+        if big && i > 0 { out.push('_') }
+        out.push(if lower { b[i] | 32 } else if big || is_digit(b[i]) { b[i] } else { b[i] - 32 })
+    }
+    std.bytes.to_str(out) ?? ""
+}
+
+/// A parser's place among tokens.
+struct Cursor<K> { t: Tokens<K>, i: u64 = 0, invalid: K }
+
+fn Cursor.kind<K: std.Copy>(c: Cursor<K>, ahead: u64 = 0) -> K { c.t.kinds[c.i + ahead] }
+
+fn Cursor.wrong<K: std.Copy + std.Eq + std.Show>(c: Cursor<K>, expected: str) -> Fault {
+    let kind = c.t.kinds[c.i]
+    if kind == c.invalid { return lexical_fault(c.t.starts[c.i]) }
+    let name = grammar_name("$kind")
+    // A character no rule names is shown as itself.
+    syntax_fault(c.t.starts[c.i], "Expecting $expected, got '${if name == "CHAR" { c.t.texts[c.i].clone() } else { name }}'")
+}
+
+fn Cursor.take<K: std.Copy>(mut c: Cursor<K>) -> str {
+    c.i += 1
+    c.t.texts[c.i - 1].clone()
+}
+
+fn Cursor.eat<K: std.Copy + std.Eq>(mut c: Cursor<K>, kind: K) -> bool {
+    if c.t.kinds[c.i] != kind { return false }
+    c.i += 1
+    true
+}
+
+fn Cursor.expect<K: std.Copy + std.Eq + std.Show>(mut c: Cursor<K>, kind: K, also: str = "") -> str fails { Fault } {
+    if c.t.kinds[c.i] != kind { fail c.wrong("'${grammar_name("$kind")}'$also") }
+    c.take()
+}
+
+/// The next token's text when it is of `kind`.
+fn Cursor.optional<K: std.Copy + std.Eq>(mut c: Cursor<K>, kind: K) -> Option<str> { if c.t.kinds[c.i] == kind { .Some(c.take()) } else { .None } }

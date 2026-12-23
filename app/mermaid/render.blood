@@ -6,7 +6,7 @@ const OUTPUT_LIMIT: u64 = 4_000_000
 const FONT_SIZE: f64 = 20.0
 
 /// What a definition says, by diagram type.
-enum Model { Flowchart(FlowDb) }
+enum Model { Flowchart(FlowDb), Class(ClassDb), Er(ErDb), State(StateDb) }
 
 /// A definition that has been read, and what it said.
 struct Parsed {
@@ -23,6 +23,9 @@ priv fn read_model(s: Source, max_edges: u64) -> Model fails { Fault } {
     let title = s.title.clone() ?? ""
     match s.kind {
         .Flowchart | .Swimlane => .Flowchart(parse_flowchart(s.text, s.config, title, max_edges)?)
+        .Class => .Class(parse_class(s.text, title)?)
+        .Er => .Er(parse_er(s.text, title)?)
+        .State => .State(parse_state(s.text, title)?)
         _ => fail plain_fault("not yet")
     }
 }
@@ -60,6 +63,9 @@ fn render_diagram(p: Parsed, face: Face, now: f64, size: f64 = FONT_SIZE) -> Dra
     let look = Look { kind: s.kind, face, size, palette: read_palette(s.kind, s.config), now }
     let out = match p.model {
         .Flowchart(db) => render_flowchart(db, s.config, look, s.kind is .Swimlane)
+        .Class(db) => render_class(db, s.config, look)
+        .Er(db) => render_er(db, s.config, look)
+        .State(db) => render_state(db, s.config, look)
     }
     if units(out.svg) > OUTPUT_LIMIT { fail plain_fault("Diagram output is longer than the limit of $OUTPUT_LIMIT characters.", .Limit) }
     out
@@ -101,6 +107,9 @@ priv fn definition_config(definition: str) -> Conf { converter_config(detect_typ
 priv fn convert_diagram(p: Parsed, svg: Svg, extra: Conf) -> Vec<model.Skeleton> needs { Widths } fails { Fault } {
     match p.model {
         .Flowchart(db) => convert_flowchart(read_flowchart(db, svg, p.source.kind is .Swimlane, p, extra))?
+        .Class(db) => convert_class(db, svg)
+        .Er(db) => convert_er(db, svg)
+        .State(_) => convert_state(svg, p, extra)
     }
 }
 

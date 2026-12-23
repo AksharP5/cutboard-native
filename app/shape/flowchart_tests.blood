@@ -1,0 +1,180 @@
+/// Growing and walking flowcharts, and text at the tips of arrows, against `oracle/arrows-flowchart.ts`.
+namespace shape
+
+fn direction_of(name: str) -> LinkDirection {
+    match name {
+        "up" => .Up
+        "right" => .Right
+        "down" => .Down
+        _ => .Left
+    }
+}
+
+fn fill_of(k: f64) -> model.FillStyle { if k == 0.0 { .Hachure } else if k == 1.0 { .CrossHatch } else { .Solid } }
+
+fn head_name(head: Option<model.Arrowhead>) -> str {
+    let .Some(h) = head else { return "" }
+    if h is .Arrow { "arrow" } else if h is .Triangle { "triangle" } else { "another" }
+}
+
+/// An elbow arrow stops where a corner's curves cross a ray, which is solved for to within 1e-2. Where two of those
+/// curves meet, the last bit of a cube decides which of them is hit, and their answers lie up to 1e-6 apart.
+const CROSSING_TOLERANCE: f64 = 1e-5
+
+/// `looks` of `oracle/arrows-flowchart.ts`.
+fn check_looks(label: str, e: model.Element, scene: model.Scene, want: std.json.Cursor) needs { std.test.Asserts } {
+    let texts: Vec<str> = []
+    for k in 0..6 { texts.push(text_of(want.index(k) ?? want)) }
+    if e.ty != type_of(texts[0]) { std.test.fail_msg("$label type") }
+    if e.stroke_color != texts[1] || e.background_color != texts[2] { std.test.fail_msg("$label colors") }
+    let stroke: model.StrokeStyle = if texts[3] == "dashed" { .Dashed } else if texts[3] == "dotted" { .Dotted } else { .Solid }
+    if e.stroke_style != stroke { std.test.fail_msg("$label stroke style") }
+    if head_name(e.end_arrowhead) != texts[4] || head_name(e.start_arrowhead) != texts[5] { std.test.fail_msg("$label arrowheads") }
+    let round = e.roundness ?? model.Roundness { ty: 0 }
+    let fill = match e.fill_style {
+        .Hachure => 0.0
+        .CrossHatch => 1.0
+        .Solid => 2.0
+        _ => 3.0
+    }
+    check_numbers(label, [
+        fill, e.stroke_width, e.roughness, e.opacity, if e.roundness.is_some() { round.ty.to_f64() } else { -1.0 }, round.value ?? -1.0,
+        if e.ty is .StickyNote { e.base_height } else { -1.0 }, if e.elbowed { 1.0 } else { 0.0 },
+        if e.frame_id is .Some(id) { position_number(scene, id) } else { -1.0 }
+    ], numbers_of(want.index(6) ?? want))
+}
+
+test "flowcharts grow and are walked as upstream does" {
+    provide { std.sys.SystemFs } {
+        let source: str = std.sys.Fs.read_text("app/shape/fixtures/flowchart.json")?
+        let charts = std.json.Cursor.new(source).field("charts")?
+        let n: u64 = 0
+        let created: u64 = 0
+        while charts.next_elem()? is .Some(c) {
+            let scene = arrow_scene_of(c.field("elements")?)
+            let styles = c.field("styles")?
+            let at: u64 = 0
+            while styles.next_elem()? is .Some(style) {
+                scene.elements[at].stroke_color = text_of(style.index(0)?)
+                scene.elements[at].fill_style = fill_of(number_of(style.index(1)?))
+                scene.elements[at].opacity = number_of(style.index(2)?)
+                scene.elements[at].base_height = number_of(style.index(3)?)
+                at += 1
+            }
+            let app = model.AppState {}
+            app.zoom = number_field(c, "zoom") ?? 1.0
+            let head = c.field("head")?
+            app.current_item_end_arrowhead = if is_null(head) { .None } else { .Some(arrowhead_of(text_of(head))) }
+            let creator = FlowChartCreator {}
+            let steps = c.field("steps")?
+            let step: u64 = 0
+            while steps.next_elem()? is .Some(row) {
+                let name = row.index(0)?.as_str()?
+                let label = "$n.$step $name"
+                step += 1
+                let args = row.index(1)?
+                let result = row.index(2)?
+                match name {
+                    "create" => {
+                        let start = number_of(args.index(0)?).to_u64()
+                        creator.create_nodes(mut scene, start, app, direction_of(text_of(args.index(1)?)))
+                        created += 1
+                        let both = scene.elements.clone()
+                        for e in creator.pending_nodes { both.push(e.clone()) }
+                        let shown = model.Scene.new(move both)
+                        let k = scene.elements.len()
+                        while result.next_elem()? is .Some(want) {
+                            if k >= shown.elements.len() { std.test.fail_msg("$label: too few nodes") }
+                            check_looks("$label looks $k", shown.elements[k], shown, want.index(0)?)
+                            check_state("$label $k", shown, k, want.index(1)?, CROSSING_TOLERANCE)
+                            k += 1
+                        }
+                        assert k == shown.elements.len()
+                        check_state("$label start", shown, start, row.index(3)?, CROSSING_TOLERANCE)
+                    }
+                    "commit" => {
+                        let first = scene.elements.len()
+                        let all = std.mem.take(mut scene.elements)
+                        for e in creator.finish() { all.push(e.clone()) }
+                        scene.replace_all_elements(move all)
+                        assert !creator.is_creating_chart && creator.pending_nodes.is_empty()
+                        let list = row.index(3)?
+                        let k = first
+                        while list.next_elem()? is .Some(want) {
+                            check_state("$label $k", scene, k, want, CROSSING_TOLERANCE)
+                            k += 1
+                        }
+                        assert k == scene.elements.len()
+                    }
+                    "look" => {
+                        let got: Vec<f64> = []
+                        let directions: [LinkDirection; 4] = [.Up, .Right, .Down, .Left]
+                        for k in 0..scene.elements.len() {
+                            got.push(if is_node_in_flowchart(scene, scene.elements[k]) { 1.0 } else { 0.0 })
+                            for d in directions {
+                                let next: Option<u64> = if scene.elements[k].is_deleted { .None } else { explore_flowchart(scene, k, d) }
+                                got.push(if next is .Some(i) { i.to_f64() } else { -1.0 })
+                            }
+                        }
+                        check_numbers(label, got, numbers_of(result))
+                    }
+                    _ => std.test.fail_msg("unknown step $name")
+                }
+            }
+            n += 1
+        }
+        assert n >= 90 && created > 450
+    }
+}
+
+test "text is placed at the tips of arrows as upstream does" {
+    provide { std.sys.SystemFs } {
+        let source: str = std.sys.Fs.read_text("app/shape/fixtures/arrow-endpoint-text.json")?
+        let cases = std.json.Cursor.new(source).field("tips")?
+        let n: u64 = 0
+        while cases.next_elem()? is .Some(c) {
+            let scene = arrow_scene_of(c.field("elements")?)
+            let text = number_of(c.field("text")?).to_u64()
+            let align = strings_of(c.field("align")?)
+            scene.elements[text].text_align = if align[0] == "left" { .Left } else if align[0] == "center" { .Center } else { .Right }
+            scene.elements[text].vertical_align = if align[1] == "top" { .Top } else if align[1] == "middle" { .Middle } else { .Bottom }
+            let probes = c.field("probes")?
+            let k: u64 = 0
+            while probes.next_elem()? is .Some(probe) {
+                let hit = get_unbound_arrow_endpoint_at_point(point_of(probe.index(0)?), scene, number_of(probe.index(1)?))
+                let got: Vec<f64> = if hit is .Some(h) { [h.arrow.to_f64(), end_number(.Some(h.end))] } else { [-1.0, -1.0] }
+                check_numbers("$n probe $k", got, numbers_of(probe.index(2)?))
+                k += 1
+            }
+            let width = number_of(c.field("width")?)
+            let at = number_of(c.field("first")?).to_u64()
+            let labels = c.field("labels")?
+            while labels.next_elem()? is .Some(ends) {
+                for end in BOTH_ENDS {
+                    let got: Vec<f64> = []
+                    if get_text_binding_for_arrow_endpoint(scene.elements[at], end, width) is .Some(b) {
+                        let across = match b.text_align {
+                            .Left => 0.0
+                            .Center => 1.0
+                            .Right => 2.0
+                        }
+                        let down = match b.vertical_align {
+                            .Top => 0.0
+                            .Middle => 1.0
+                            .Bottom => 2.0
+                        }
+                        got = [b.fixed_point.x, b.fixed_point.y, across, down, b.anchor.x, b.anchor.y]
+                    }
+                    check_numbers("$n label $at", got, numbers_of(ends.index(if end is .Start { 0 } else { 1 })?))
+                }
+                at += 1
+            }
+            assert at == scene.elements.len()
+            assert is_endpoint_bound_text(scene.elements[text], scene) == c.field("bound")?.as_bool()?
+            let (ratio, x) = get_endpoint_bound_text_drag_anchor(scene.elements[text])
+            check_numbers("$n anchor", [ratio, x], numbers_of(c.field("anchor")?))
+            n += 1
+        }
+        assert n == 160
+    }
+}

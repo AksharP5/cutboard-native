@@ -1,0 +1,164 @@
+/// Which function carries out each action, and when an action is on offer (`predicate`). An action whose function is
+/// not written yet is named in `is_available`, answers `.Unavailable` and is never offered.
+namespace editor
+
+/// Remove a name from the list when its function works.
+pub fn is_available(name: ActionName) -> bool {
+    match name {
+        .Copy | .Cut | .Paste | .CopyAsPng | .CopyAsSvg | .CopyText => false
+        .SendBackward | .BringForward | .SendToBack | .BringToFront => false
+        .AlignTop | .AlignBottom | .AlignLeft | .AlignRight | .AlignVerticallyCentered | .AlignHorizontallyCentered => false
+        .DistributeHorizontally | .DistributeVertically | .FlipHorizontal | .FlipVertical => false
+        .Group | .Ungroup | .SelectAll | .ToggleElementLock | .UnlockAllElements => false
+        .SelectAllElementsInFrame | .RemoveAllElementsFromFrame | .WrapSelectionInFrame | .UpdateFrameRendering => false
+        .DeleteSelectedElements | .DuplicateSelection | .CopyStyles | .PasteStyles => false
+        .ChangeStrokeColor | .ChangeBackgroundColor | .ChangeBucketFillBackgroundColor | .ChangeFillStyle => false
+        .ChangeStrokeWidth | .ChangeSloppiness | .ChangeFreedrawMode | .ChangeStrokeStyle | .ChangeOpacity => false
+        .ChangeArrowhead | .ChangeArrowType | .ChangeArrowProperties | .ChangeRoundness => false
+        .ChangeFontSize | .IncreaseFontSize | .DecreaseFontSize | .ChangeFontFamily | .ChangeTextAlign | .ChangeVerticalAlign => false
+        .UnbindText | .BindText | .WrapTextInContainer | .AutoResize | .ToggleWrap => false
+        .Finalize | .ToggleLinearEditor | .TogglePolygon | .ConvertToPieSlice | .ToggleShapeSwitch | .CropEditor => false
+        .ChangeViewBackgroundColor | .ClearCanvas | .ToggleTheme => false
+        .GridMode | .ZenMode | .ObjectsSnapMode | .ArrowBinding | .MidpointSnapping | .ShowHints | .Stats | .Minimap | .ViewMode => false
+        .ToggleFullScreen | .ToggleShortcuts | .CommandPalette | .SearchMenu => false
+        .ChangeProjectName | .ChangeExportBackground | .ChangeExportEmbedScene | .ChangeExportFileType | .ChangeExportScale => false
+        .ExportWithDarkMode | .SaveToActiveFile | .SaveFileToDisk | .LoadScene => false
+        .AddToLibrary | .Hyperlink | .CopyElementLink | .LinkToElement => false
+        _ => true
+    }
+}
+
+priv fn perform_action(mut e: Editor, move action: Action) -> ActionResult {
+    match action.name() {
+        .Copy | .Cut | .Paste | .CopyAsPng | .CopyAsSvg | .CopyText => action_clipboard(mut e, move action)
+        .SendBackward | .BringForward | .SendToBack | .BringToFront | .AlignTop | .AlignBottom | .AlignLeft | .AlignRight
+            | .AlignVerticallyCentered | .AlignHorizontallyCentered | .DistributeHorizontally | .DistributeVertically
+            | .FlipHorizontal | .FlipVertical => action_arrange(mut e, move action)
+        .Group | .Ungroup | .SelectAll | .ToggleElementLock | .UnlockAllElements | .SelectAllElementsInFrame
+            | .RemoveAllElementsFromFrame | .WrapSelectionInFrame | .UpdateFrameRendering => action_group(mut e, move action)
+        .DeleteSelectedElements | .DuplicateSelection | .CopyStyles | .PasteStyles => action_edit(mut e, move action)
+        .ChangeStrokeColor | .ChangeBackgroundColor | .ChangeBucketFillBackgroundColor | .ChangeFillStyle | .ChangeStrokeWidth
+            | .ChangeSloppiness | .ChangeFreedrawMode | .ChangeStrokeStyle | .ChangeOpacity | .ChangeArrowhead | .ChangeArrowType
+            | .ChangeArrowProperties | .ChangeRoundness | .ChangeFontSize | .IncreaseFontSize | .DecreaseFontSize
+            | .ChangeFontFamily | .ChangeTextAlign | .ChangeVerticalAlign => action_properties(mut e, move action)
+        .UnbindText | .BindText | .WrapTextInContainer | .AutoResize | .ToggleWrap => action_text(mut e, move action)
+        .Finalize | .ToggleLinearEditor | .TogglePolygon | .ConvertToPieSlice | .ToggleShapeSwitch | .CropEditor => {
+            action_shape(mut e, move action)
+        }
+        .ChangeViewBackgroundColor | .ClearCanvas | .ToggleTheme => action_canvas(mut e, move action)
+        .ZoomIn | .ZoomOut | .ResetZoom | .ZoomToFit | .ZoomToFitSelection | .ZoomToFitSelectionInViewport => action_zoom(mut e, move action)
+        .GridMode | .ZenMode | .ObjectsSnapMode | .ArrowBinding | .MidpointSnapping | .ShowHints | .Stats | .Minimap | .ViewMode
+            | .ToggleFullScreen | .ToggleShortcuts | .CommandPalette | .SearchMenu => action_toggles(mut e, move action)
+        .ChangeProjectName | .ChangeExportBackground | .ChangeExportEmbedScene | .ChangeExportFileType | .ChangeExportScale
+            | .ExportWithDarkMode | .SaveToActiveFile | .SaveFileToDisk | .LoadScene => action_export(mut e, move action)
+        .AddToLibrary => action_library(mut e, move action)
+        .Hyperlink | .CopyElementLink | .LinkToElement => action_links(mut e, move action)
+        .Undo | .Redo => action_history(mut e, move action)
+        .Deselect => action_deselect(mut e)
+    }
+}
+
+priv const MINIMAP_MIN_EDITOR_HEIGHT: f64 = 500.0
+
+/// `predicate`.
+priv fn predicate(mut e: Editor, name: ActionName) -> bool {
+    let selected = e.selection()
+    match name {
+        .AlignTop | .AlignBottom | .AlignLeft | .AlignRight | .AlignVerticallyCentered | .AlignHorizontallyCentered => {
+            unit_count(e, selected) > 1 && !has_frame(e, selected)
+        }
+        .DistributeHorizontally | .DistributeVertically => unit_count(e, selected) > 2 && !has_frame(e, selected)
+        .UnbindText => selected.any { i => e.scene.get_bound_text_element(e.scene.elements[i]).is_some() }
+        .BindText => can_bind_selected_text(e, selected)
+        .WrapTextInContainer => selected.any { i => is_free_text(e.scene.elements[i]) } && !can_bind_selected_text(e, selected)
+        .ChangeViewBackgroundColor | .LoadScene => !e.state.view_mode_enabled
+        .ClearCanvas => !e.state.view_mode_enabled && !e.is_linking()
+        .CopyAsSvg | .CopyAsPng => e.scene.elements.len() > 0
+        .CopyText => {
+            e.selection(model.SelectionOptions { include_bound_text_element: true }).any { i => e.scene.elements[i].ty is .Text }
+        }
+        .CropEditor => e.state.cropping_element_id.is_none() && selected.len() == 1 && e.scene.elements[selected[0]].ty is .Image
+        .CopyElementLink => can_create_link(e, selected)
+        .LinkToElement => !e.is_linking() && selected.len() == 1
+        .ToggleElementLock => {
+            selected.len() > 0 && !selected.any { i => e.scene.elements[i].locked && e.scene.elements[i].frame_id.is_some() }
+        }
+        .UnlockAllElements => selected.is_empty() && e.scene.elements.any { x => x.locked }
+        .SaveToActiveFile => e.clipboard.active_file.is_some() && !e.state.view_mode_enabled
+        .SelectAllElementsInFrame | .RemoveAllElementsFromFrame => selected.len() == 1 && has_frame(e, selected)
+        .WrapSelectionInFrame => selected.len() > 0 && !has_frame(e, selected)
+        .Group => {
+            selected.len() >= 2 && !all_in_same_group(e, selected) && !shape.frame_and_children_selected_together(e.scene, selected)
+        }
+        .Ungroup => e.state.selected_group_ids.len() > 0
+        .ToggleLinearEditor => {
+            let is_editing = if e.state.selected_linear_element is .Some(l) { l.is_editing } else { false }
+            !is_editing && selected.len() == 1 && e.scene.elements[selected[0]].is_linear() && !e.scene.elements[selected[0]].is_elbow_arrow()
+        }
+        .TogglePolygon => {
+            selected.len() > 0 && selected.all { i => e.scene.elements[i].ty is .Line && e.scene.elements[i].points.len() >= 4 }
+        }
+        .Hyperlink => selected.len() == 1
+        .ConvertToPieSlice => {
+            selected.len() == 1 && e.scene.elements[selected[0]].ty is .Ellipse && !e.scene.elements[selected[0]].is_ellipse_arc()
+                && !e.scene.elements[selected[0]].locked
+        }
+        .DecreaseFontSize | .IncreaseFontSize => {
+            e.selection(model.SelectionOptions { include_bound_text_element: true }).any { i => e.scene.elements[i].ty is .Text }
+        }
+        .AutoResize => selected.len() == 1 && e.scene.elements[selected[0]].ty is .Text && !e.scene.elements[selected[0]].auto_resize
+        .Minimap => !(e.ui.form_factor is .Phone) && e.state.height >= MINIMAP_MIN_EDITOR_HEIGHT
+        .ZenMode => !(e.ui.form_factor is .Phone)
+        .ToggleShapeSwitch => can_switch_shape(e, selected)
+        .ToggleWrap => selected.len() > 0
+        .Undo => e.history.undo_stack.len() > 0
+        .Redo => e.history.redo_stack.len() > 0
+        _ => true
+    }
+}
+
+priv fn has_frame(e: Editor, elements: [u64]) -> bool { elements.any { i => e.scene.elements[i].is_frame_like() } }
+
+/// How many things a click would select separately.
+priv fn unit_count(e: Editor, elements: [u64]) -> u64 {
+    shape.get_selected_elements_by_group(e.scene, elements, e.state.editing_group_id, e.state.selected_group_ids).len()
+}
+
+/// `canCreateLinkFromElements`.
+priv fn can_create_link(e: Editor, elements: [u64]) -> bool {
+    elements.len() == 1 || (elements.len() > 1 && shape.elements_are_in_same_group(e.scene, elements))
+}
+
+/// `allElementsInSameGroup`.
+priv fn all_in_same_group(e: Editor, elements: [u64]) -> bool {
+    if elements.len() < 2 { return false }
+    for id in e.scene.elements[elements[0]].group_ids {
+        if is_id(e.state.editing_group_id, id) { break }
+        if elements.all({ i => shape.is_element_in_group(e.scene.elements[i], id) }) { return true }
+    }
+    false
+}
+
+/// `canBindSelectedText`: a text and a container without one.
+priv fn can_bind_selected_text(e: Editor, elements: [u64]) -> bool {
+    if elements.len() != 2 { return false }
+    if !elements.any({ i => e.scene.elements[i].ty is .Text }) { return false }
+    for i in elements {
+        let x = e.scene.elements[i]
+        if x.is_text_bindable_container() { return e.scene.get_bound_text_element(x).is_none() }
+    }
+    false
+}
+
+/// `getConversionTypeFromElements` finds something to convert.
+priv fn can_switch_shape(e: Editor, elements: [u64]) -> bool {
+    elements.any { i =>
+        let x = e.scene.elements[i]
+        match x.ty {
+            .Rectangle | .Diamond | .Ellipse => true
+            .Line => true
+            .Arrow => x.start_binding.is_none() && x.end_binding.is_none() && e.scene.get_bound_text_element(x).is_none()
+            _ => false
+        }
+    }
+}

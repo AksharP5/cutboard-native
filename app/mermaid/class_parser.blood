@@ -1,0 +1,274 @@
+/// Reads a class diagram's statements. Port of Pele's `diagrams/class/parser.ts`.
+namespace mermaid
+
+struct ClassParser { c: Cursor<ClassToken>, db: ClassDb }
+
+/// A namespace being read, and what it holds so far.
+struct ClassFrame { id: str, classes: Vec<str> = [], notes: Vec<str> = [] }
+
+fn ClassToken.is_alphanumeric(t: ClassToken) -> bool { t is .UnicodeText | .Alpha | .Minus }
+fn ClassToken.is_style_part(t: ClassToken) -> bool { t is .Alpha | .Colon | .Brkt | .Style | .Pct | .Label }
+
+fn ClassToken.end(t: ClassToken) -> ClassEnd {
+    match t {
+        .Aggregation => .Aggregation
+        .Extension => .Extension
+        .Composition => .Composition
+        .Dependency => .Dependency
+        .Lollipop => .Lollipop
+        _ => .Plain
+    }
+}
+
+fn ClassParser.kind(p: ClassParser) -> ClassToken { p.c.kind() }
+
+fn ClassParser.alpha_num(mut p: ClassParser) -> str fails { Fault } {
+    if !p.kind().is_alphanumeric() { fail p.c.wrong("'UNICODE_TEXT', 'NUM', 'ALPHA', 'MINUS'") }
+    p.c.take()
+}
+
+fn ClassParser.name(mut p: ClassParser, generic: bool = true) -> str fails { Fault } {
+    let out = ""
+    while true {
+        if p.kind() is .BquoteStr {
+            out.push(p.c.take())
+            break
+        }
+        if !p.kind().is_alphanumeric() { fail p.c.wrong("'UNICODE_TEXT', 'NUM', 'ALPHA', 'MINUS', 'BQUOTE_STR'") }
+        out.push(p.c.take())
+        if p.c.eat(.Dot) {
+            out.push(".")
+        } else if !p.kind().is_alphanumeric() && !(p.kind() is .BquoteStr) {
+            break
+        }
+    }
+    if generic && p.kind() is .Generictype { out.push("~${p.c.take()}~") }
+    out
+}
+
+fn ClassParser.label(mut p: ClassParser) -> str fails { Fault } {
+    p.c.i += 1
+    let label = p.c.expect(.Str)?
+    p.c.expect(.Sqe)?
+    label
+}
+
+fn ClassParser.members(mut p: ClassParser, id: str) fails { Fault } {
+    if !(p.kind() is .Member) { fail p.c.wrong("'STRUCT_STOP', 'MEMBER'") }
+    let list: Vec<str> = []
+    while p.kind() is .Member { list.push(p.c.take()) }
+    p.c.expect(.StructStop)?
+    for member in list { p.db.add_member(id, member) }
+}
+
+/// The braces after a class, when they are there.
+fn ClassParser.body(mut p: ClassParser, id: str) fails { Fault } { if p.c.eat(.StructStart) && !p.c.eat(.StructStop) { p.members(id)? } }
+
+fn ClassParser.class_statement(mut p: ClassParser) -> str fails { Fault } {
+    p.c.i += 1
+    let id = p.name()?
+    p.db.add_class(id)
+    if p.kind() is .Sqs {
+        let label = p.label()?
+        p.db.set_class_label(id, label)
+    }
+    if p.c.eat(.StyleSeparator) {
+        let css = p.alpha_num()?
+        p.db.set_css_class(id, css)
+        if p.c.eat(.StructStart) { p.members(id)? }
+    } else if p.c.eat(.AnnotationStart) {
+        let annotation = p.alpha_num()?
+        p.c.expect(.AnnotationEnd)?
+        p.db.add_annotation(id, annotation)
+        p.body(id)?
+    } else {
+        p.body(id)?
+    }
+    id
+}
+
+fn ClassParser.note_statement(mut p: ClassParser) -> str fails { Fault } {
+    let class = ""
+    if !p.c.eat(.Note) {
+        p.c.i += 1
+        class = p.name()?
+    }
+    let text = p.c.expect(.Str)?
+    p.db.add_note(text, class)
+}
+
+/// Namespaces nest, so they are read with a stack of open ones.
+fn ClassParser.namespace_statement(mut p: ClassParser) fails { Fault } {
+    let open: Vec<ClassFrame> = []
+    while p.c.eat(.Namespace) {
+        let name = p.name(false)?
+        let label = if p.kind() is .Sqs { p.label()? } else { "" }
+        open.push(ClassFrame { id: p.db.add_namespace(name, label) })
+        p.c.expect(.StructStart)?
+        p.c.eat(.Newline)
+        p.namespace_items(mut open)?
+    }
+}
+
+/// Items up to a namespace that opens among them, or the end of the outermost one.
+fn ClassParser.namespace_items(mut p: ClassParser, mut open: Vec<ClassFrame>) fails { Fault } {
+    while !(p.kind() is .Namespace) {
+        let last = open.len() - 1
+        if p.kind() is .Class {
+            open[last].classes.push(p.class_statement()?)
+        } else if p.kind() is .Note | .NoteFor {
+            open[last].notes.push(p.note_statement()?)
+        } else {
+            fail p.c.wrong("'NAMESPACE', 'CLASS', 'NOTE_FOR', 'NOTE'")
+        }
+        while true {
+            if p.c.eat(.Newline) && p.kind() is .Namespace | .Class | .Note | .NoteFor { break }
+            p.c.expect(.StructStop)?
+            let k = open.len() - 1
+            p.db.close_namespace(open[k].id, open[k].classes, open[k].notes)
+            open.truncate(k)
+            if k == 0 { return }
+        }
+    }
+}
+
+fn ClassParser.relation_end(mut p: ClassParser) -> ClassEnd {
+    let end = p.kind().end()
+    if !(end is .Plain) { p.c.i += 1 }
+    end
+}
+
+/// The text at the end of a relation; `none` is what Mermaid calls having none.
+priv fn end_title(text: Option<str>) -> str {
+    let out = trim(text ?? "")
+    if out == "none" { "" } else { out }
+}
+
+priv fn cleanup_label(label: str) -> str { trim(if label.starts_with(":") { label[1..] } else { label[..] }) }
+
+fn ClassParser.class_or_relation(mut p: ClassParser) fails { Fault } {
+    let id1 = p.name()?
+    if p.kind() is .Label {
+        let member = cleanup_label(p.c.take())
+        p.db.add_member(id1, member)
+        return
+    }
+    let title1 = p.c.optional(.Str)
+    if title1 is .None && p.kind().end() is .Plain && !(p.kind() is .Line | .DottedLine) { return }
+    let type1 = p.relation_end()
+    if !(p.kind() is .Line | .DottedLine) { fail p.c.wrong("'AGGREGATION', 'EXTENSION', 'COMPOSITION', 'DEPENDENCY', 'LOLLIPOP', 'LINE', 'DOTTED_LINE'") }
+    let dotted = p.kind() is .DottedLine
+    p.c.i += 1
+    let type2 = p.relation_end()
+    let title2 = p.c.optional(.Str)
+    let id2 = p.name()?
+    let title = if p.kind() is .Label { cleanup_label(p.c.take()) } else { "" }
+    p.db.add_relation(ClassRelation { id1, id2, title1: end_title(title1), title2: end_title(title2), title, type1, type2, dotted })
+}
+
+fn ClassParser.styles(mut p: ClassParser) -> Vec<str> fails { Fault } {
+    let out: Vec<str> = []
+    while true {
+        if !p.kind().is_style_part() { fail p.c.wrong("'ALPHA', 'NUM', 'COLON', 'UNIT', 'SPACE', 'BRKT', 'STYLE', 'PCT', 'LABEL'") }
+        let s = p.c.take()
+        while p.kind().is_style_part() { s.push(p.c.take()) }
+        out.push(s)
+        if !p.c.eat(.Comma) { break }
+    }
+    out
+}
+
+fn ClassParser.tooltip(mut p: ClassParser, id: str) { if p.c.optional(.Str) is .Some(text) { p.db.set_tooltip(id, text) } }
+
+fn ClassParser.link_statement(mut p: ClassParser, id: str) fails { Fault } {
+    let href = p.c.expect(.Str)?
+    let tip = p.c.optional(.Str)
+    p.db.set_link(id, href, p.c.optional(.LinkTarget) ?? "_blank")
+    if tip is .Some(text) { p.db.set_tooltip(id, text) }
+}
+
+fn ClassParser.statement(mut p: ClassParser) fails { Fault } {
+    let t = p.kind()
+    if t is .UnicodeText | .Alpha | .Minus | .BquoteStr { return p.class_or_relation()? }
+    if t is .Namespace { return p.namespace_statement()? }
+    if t is .Class {
+        p.class_statement()?
+        return
+    }
+    if t is .Note | .NoteFor {
+        p.note_statement()?
+        return
+    }
+    if t is .AccDescrMultilineValue {
+        set_accessible_descr(mut p.db.acc, trim(p.c.take()))
+        return
+    }
+    if !(t is .Member | .AnnotationStart | .Callback | .Link | .Click | .Style | .Cssclass | .Classdef | .DirectionTb | .DirectionBt | .DirectionRl | .DirectionLr | .AccTitle | .AccDescr) {
+        fail p.c.wrong("'acc_title', 'acc_descr', 'acc_descr_multiline_value', 'NAMESPACE', 'ANNOTATION_START', 'CLASS', 'MEMBER', 'NOTE_FOR', 'NOTE', 'CLASSDEF', 'direction_tb', 'CALLBACK', 'LINK', 'CLICK', 'STYLE', 'CSSCLASS', 'ALPHA', 'MINUS', 'BQUOTE_STR'")
+    }
+    p.c.i += 1
+    match t {
+        .AnnotationStart => {
+            let annotation = p.alpha_num()?
+            p.c.expect(.AnnotationEnd)?
+            let id = p.name()?
+            p.db.add_annotation(id, annotation)
+        }
+        .Callback => {
+            // Callbacks are never run; the class is only marked clickable, as in Mermaid's strict mode.
+            let id = p.name()?
+            p.c.expect(.Str)?
+            p.db.set_css_class(id, "clickable")
+            p.tooltip(id)
+        }
+        .Link => {
+            let id = p.name()?
+            p.link_statement(id)?
+        }
+        .Click => {
+            let id = p.name()?
+            if p.c.eat(.Href) { return p.link_statement(id)? }
+            p.c.expect(.CallbackName)?
+            p.c.eat(.CallbackArgs)
+            p.db.set_css_class(id, "clickable")
+            p.tooltip(id)
+        }
+        .Style => {
+            let id = p.c.expect(.Alpha)?
+            let styles = p.styles()?
+            p.db.set_css_style(id, styles)
+        }
+        .Cssclass => {
+            let ids = p.c.expect(.Str)?
+            let name = p.c.expect(.Alpha)?
+            p.db.set_css_class(ids, name)
+        }
+        .Classdef => {
+            let ids: Vec<str> = [p.c.expect(.Alpha)?]
+            while p.c.eat(.Comma) { ids.push(p.c.expect(.Alpha)?) }
+            let styles = p.styles()?
+            p.db.define_class(ids, styles)
+        }
+        .DirectionTb => p.db.direction = "TB"
+        .DirectionBt => p.db.direction = "BT"
+        .DirectionRl => p.db.direction = "RL"
+        .DirectionLr => p.db.direction = "LR"
+        .AccTitle => p.db.acc.title = trim(p.c.expect(.AccTitleValue)?)
+        .AccDescr => set_accessible_descr(mut p.db.acc, trim(p.c.expect(.AccDescrValue)?))
+        _ => {}
+    }
+}
+
+fn parse_class(source: str, title: str) -> ClassDb fails { Fault } {
+    let p = ClassParser { c: Cursor { t: tokenize_class(source), invalid: .Invalid }, db: ClassDb { title: title.clone() } }
+    // Mermaid's grammar also accepts statements with no `classDiagram` line before them.
+    let header = p.c.eat(.ClassDiagram)
+    if header { p.c.expect(.Newline)? }
+    while true {
+        p.statement()?
+        if !p.c.eat(.Newline) || p.kind() is .Eof | .End { break }
+    }
+    if header { p.c.expect(.Eof)? }
+    p.c.expect(.End)?
+    p.db
+}

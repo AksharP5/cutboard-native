@@ -1,0 +1,194 @@
+/// Duplicating what is dragged with Alt, and counting on the list markers of duplicated texts. Port of
+/// `components/App.duplicate.ts` and `advanceDuplicatedListMarkers` (`element/src/listMarker.ts`).
+namespace editor
+
+pub struct Duplicate {
+    /// `handedOverTextId`: the text whose editing an alt-press on it ended, while that press goes on to the canvas.
+    pub handed_over_text: Option<str> = .None
+}
+
+/// `ListMarkerAdvance`: a duplicated text, and what it says before and after its marker counts on.
+pub struct MarkerAdvance {
+    pub id: str
+    pub previous: str
+    pub next: str
+    /// Where the item's own words start in `next`.
+    pub content_start: u64
+    /// The size of the container before the label grew it.
+    pub container_size: Option<geo.Size> = .None
+}
+
+/// `hitEditedElement`: a press that editing a text handed over moves that text or its container, and nothing that
+/// lies beneath the editor. `false` for other presses.
+priv fn hit_edited_element(mut e: Editor, mut p: Press) -> bool {
+    let .Some(t) = e.find(p.hit.edited_text) else { return false }
+    let text = e.scene.elements[t]
+    if !(text.ty is .Text) { return false }
+    let id = text.container_id.clone() ?? text.id.clone()
+    let .Some(i) = e.find(.Some(id.clone())) else { return false }
+    p.hit.all = [id.clone()]
+    p.hit.element = .Some(move id)
+    if e.state.selected_linear_element.is_some() {
+        let x = e.scene.elements[i]
+        e.state.selected_linear_element = if x.is_linear() { .Some(model.LinearElementEditor.new(x)) } else { .None }
+    }
+    true
+}
+
+/// `duplicateDraggedSelection`: the originals go back to where the drag began, and it goes on with the duplicates.
+priv fn duplicate_dragged_selection(mut e: Editor, mut p: Press, event: Pointer) {
+    p.hit.has_been_duplicated = true
+    let selected = e.selection(model.SelectionOptions { include_bound_text_element: true, include_elements_in_frames: true })
+    if e.find(p.hit.element) is .Some(hit) {
+        if p.hit.was_added_to_selection && !selected.contains(hit) { selected.push(hit) }
+    }
+    let ids: Set<str> = Set.new()
+    for i in selected { ids.insert(e.scene.elements[i].id.clone()) }
+    let mode = shape.DuplicateMode.InPlace {
+        ids: ids.clone()
+        editing_group_id: e.state.editing_group_id.clone()
+        selected_group_ids: e.state.selected_group_ids.clone()
+    }
+    let duplicates = shape.duplicate_elements(mut e.scene, mode, true)
+    for i in selected {
+        if p.drag.starts.lookup(e.scene.elements[i].id) is .Some(from) {
+            let _ = e.scene.mutate(i, model.ElementUpdate { x: .Some(from.x), y: .Some(from.y) })
+        }
+    }
+    let new_ids = duplicates.new_ids.clone()
+    for k in 0..duplicates.copies.elements.len() {
+        if duplicates.copies.elements[k].frame_id.is_none() {
+            // Kept in the frame of the original until the drop decides.
+            let frame = e.scene.elements[duplicates.originals[k]].frame_id.clone()
+            duplicates.copies.elements[k].frame_id = move frame
+        }
+    }
+    let copies = [x.id.clone() for x in duplicates.copies.elements]
+    duplicates.insert_into(mut e.scene)
+
+    p.hit.element = if p.hit.element is .Some(id) { new_ids.lookup(id) } else { .None }
+    p.hit.edited_text = if p.hit.edited_text is .Some(id) { new_ids.lookup(id) } else { .None }
+    let all: Vec<str> = []
+    for id in p.hit.all { if new_ids.lookup(id) is .Some(copy) { all.push(move copy) } }
+    p.hit.all = move all
+    p.drag.origin = e.state.to_scene(event.x, event.y)
+
+    let copied = [i for id in copies if e.scene.position(id) is .Some(i)]
+    let next = selection_of(e.scene, copied, e.state.editing_group_id, false)
+    e.state.selected_element_ids = move next.ids
+    e.state.selected_group_ids = move next.groups
+    e.state.editing_group_id = move next.editing_group
+    e.refresh_linear_element_editor()
+
+    p.hit.advanced_list_markers = advance_duplicated_list_markers(mut e, copies)
+    p.dragging = .None
+    p.snap = .None
+    let originals = [i for id in ids.items_view() if e.scene.position(id) is .Some(i)]
+    originals.sort()
+    for i in originals {
+        let x = e.scene.elements[i]
+        if x.is_bindable() && has_bound_arrow(x) { follow_bound_arrows(mut e, i) }
+    }
+    cache_snap_gaps(mut e, originals, event.mods, true)
+    cache_snap_points(mut e, originals, event.mods, true)
+}
+
+priv fn has_bound_arrow(x: model.Element) -> bool {
+    if x.bound_elements is .Some(bound) { bound.any({ b => b.ty is .Arrow }) } else { false }
+}
+
+/// `commitDraggedDuplicates`: the drop is one undo step without the new list markers, and those are the next one.
+/// Then a duplicate is edited: the words of a lone list item, or the copy of the text whose editing the drag ended.
+/// `edits_text` is off when the release was lost.
+priv fn commit_dragged_duplicates(mut e: Editor, mut p: Press, edits_text: bool) {
+    let advances = std.mem.take(mut p.hit.advanced_list_markers)
+    let item: Option<MarkerAdvance> = .None
+    if advances.len() == 1 && advances[0].content_start < advances[0].next.len() { item = .Some(advances[0].clone()) }
+    let edited: Option<str> = if item is .Some(a) { .Some(a.id.clone()) } else { p.hit.edited_text.clone() }
+    if advances.len() > 0 {
+        apply_list_marker_advances(mut e, advances, false)
+        e.defer(.AdvanceListMarkers(move advances))
+    }
+    if edits_text && edited is .Some(id) { e.defer(.EditDuplicate { id: id.clone(), item: move item }) }
+}
+
+
+/// `editDuplicatedText`.
+priv fn edit_duplicated_text(mut e: Editor, id: str, move item: Option<MarkerAdvance>) {
+    let .Some(i) = e.find(.Some(id.clone())) else { return }
+    let text = e.scene.elements[i]
+    if !(text.ty is .Text) || e.touch.pointers.len() > 0 { return }
+    let from: u64 = 0
+    if item is .Some(a) {
+        if text.original_text != a.next { return }
+        from = a.content_start
+    }
+    let start = StartText {
+        at: geo.pt(text.x, text.y)
+        text: .Existing(id.clone())
+        insert_at_parent_center: false
+        selection: .Some((from, text.original_text.len()))
+    }
+    start_text_editing(mut e, move start)
+}
+
+/// `advanceDuplicatedListMarkers`: a duplicate of `1. foo` says `2. foo`. Only when nothing but list items was
+/// duplicated, and several of them only when they are bare markers.
+pub fn advance_duplicated_list_markers(mut e: Editor, ids: [str]) -> Vec<MarkerAdvance> {
+    let duplicated: Set<str> = Set.new()
+    for id in ids { duplicated.insert(id.clone()) }
+    let texts: Vec<Option<str>> = []
+    let items: Vec<(u64, Option<u64>)> = []
+    for id in ids {
+        let .Some(i) = e.find(.Some(id.clone())) else { continue }
+        let x = e.scene.elements[i]
+        if x.is_bound_to_container() { if duplicated.contains(x.container_id ?? "") { continue } }
+        let label: Option<u64> = if x.ty is .Text { .Some(i) } else { e.label_position(i) }
+        let .Some(t) = label else { return [] }
+        texts.push(.Some(e.scene.elements[t].original_text.clone()))
+        let container: Option<u64> = if t == i { .None } else { .Some(i) }
+        items.push((t, container))
+    }
+    let out: Vec<MarkerAdvance> = []
+    for a in typeface.advance_list_markers(texts) {
+        let (t, container) = items[a.item]
+        out.push(MarkerAdvance {
+            id: e.scene.elements[t].id.clone()
+            previous: e.scene.elements[t].original_text.clone()
+            next: a.text.clone()
+            content_start: a.content_start
+            container_size: if container is .Some(c) { .Some(geo.Size { width: e.scene.elements[c].width, height: e.scene.elements[c].height }) } else { .None }
+        })
+        set_original_text(mut e, t, container, a.text)
+    }
+    out
+}
+
+/// `applyListMarkerAdvances`: sets the texts forth, or back to what the originals say.
+pub fn apply_list_marker_advances(mut e: Editor, advances: [MarkerAdvance], forth: bool) {
+    for a in advances {
+        let .Some(t) = e.find(.Some(a.id.clone())) else { continue }
+        if !(e.scene.elements[t].ty is .Text) { continue }
+        let container = e.find(e.scene.elements[t].container_id)
+        if !forth && container is .Some(c) && a.container_size is .Some(size) {
+            let _ = e.scene.mutate(c, model.ElementUpdate { width: .Some(size.width), height: .Some(size.height) })
+        }
+        set_original_text(mut e, t, container, if forth { a.next } else { a.previous })
+    }
+}
+
+/// `setText`: wraps the text anew, growing its container if it has to.
+priv fn set_original_text(mut e: Editor, t: u64, container: Option<u64>, text: str) {
+    if container.is_some() {
+        let _ = e.scene.mutate(t, model.ElementUpdate { original_text: .Some(text.clone()) })
+        let _ = shape.redraw_text_bounding_box(mut e.scene, t, container, mut e.fonts)
+        return
+    }
+    let update = if shape.refresh_text_dimensions(e.scene.elements[t], .None, e.scene, text, .None, mut e.fonts) is .Some(d) {
+        d.into_update()
+    } else {
+        model.ElementUpdate {}
+    }
+    update.original_text = .Some(text.clone())
+    let _ = e.scene.mutate(t, move update)
+}

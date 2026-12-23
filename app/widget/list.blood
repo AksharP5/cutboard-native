@@ -1,0 +1,58 @@
+/// Lists: rows to choose from, and only the ones in view when there are many.
+namespace widget
+
+pub struct RowStyle {
+    /// The current one.
+    pub is_on: bool = false
+    pub h: Size = .Px(40.0)
+    pub pad: Pad = Pad { l: 8.0, r: 8.0 }
+    pub gap: f64 = 0.0
+    pub radius: f64 = 8.0
+    pub disabled: bool = false
+    /// Tab reaches it, for lists without a search field that steers them.
+    pub focus: bool = false
+    pub key: str = ""
+}
+
+/// One line of a list. Returns whether it was clicked.
+pub fn Ui.list_row(mut ui: Ui, name: str, r: RowStyle, body: (mut Ui) -> ()) -> bool {
+    let t = ui.theme
+    let base = Look { fill: if r.is_on { t.surface_high } else { CLEAR }, opacity: if r.disabled { 0.3 } else { 1.0 } }
+    let hover = Look { fill: if r.is_on { t.surface_high } else { t.button_hover_bg }, ..base }
+    let press = Look { ring: t.primary, ring_width: -1.0, ..hover }
+    let focus = Look { ring: t.brand_hover, ring_width: -1.0, ..base }
+    let look = Style { base, hover: .Some(hover), press: .Some(press), focus: .Some(focus), radii: raster.Radii.all(r.radius) }
+    let b = Box { key: r.key.clone(), name: name.clone(), role: .ListItem, w: .Fill, h: r.h, pad: r.pad, gap: r.gap, style: .Some(look) }
+    ui.control(b, Control { disabled: r.disabled, focus: r.focus, roves: r.focus, checked: .Some(r.is_on) }, body)
+}
+
+/// How many rows are laid out beyond the ones in view, so that a wheel's first step shows no gap.
+priv const SPARE_ROWS: u64 = 3
+
+/// A scrolling list of `count` rows, each `row_h` high. `body` is asked for the rows in view and a few more. Returns
+/// its id, for `scroll_to_row`.
+pub fn Ui.virtual_list(mut ui: Ui, move b: Box, count: u64, row_h: f64, body: (mut Ui, u64) -> ()) -> u64 {
+    let id = ui.id(b.key)
+    let (offset, view) = ui.scroll_offset(id)
+    let top = b.pad.t
+    let first = clamp(((offset - top) / row_h).floor(), 0.0, count.to_f64()).to_u64()
+    let end = clamp(((offset - top + view) / row_h).ceil(), 0.0, count.to_f64()).to_u64()
+    first -= std.num.min(first, SPARE_ROWS)
+    end = std.num.min(end + SPARE_ROWS, count)
+    ui.scroll(Box { role: .List, ..b }, false) { ui =>
+        if first > 0 { ui.block(key: "before", h: .Px(first.to_f64() * row_h)) }
+        for i in first..end {
+            // Each row keeps its id as others come into view.
+            ui.stack(key: "row ${i}", w: .Fill, h: .Px(row_h), align: .Stretch) { ui => body(mut ui, i) }
+        }
+        if end < count { ui.block(key: "after", h: .Px((count - end).to_f64() * row_h)) }
+    }
+    id
+}
+
+/// Scrolls a `virtual_list` just far enough to show a row, whether or not it is laid out.
+pub fn Ui.scroll_to_row(mut ui: Ui, list: u64, row: u64, row_h: f64) {
+    let (offset, view) = ui.scroll_offset(list)
+    let from = row.to_f64() * row_h
+    if from < offset { ui.scroll_to(list, from) } else if from + row_h > offset + view { ui.scroll_to(list, from + row_h - view) }
+}

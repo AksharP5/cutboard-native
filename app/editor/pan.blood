@@ -1,0 +1,58 @@
+/// Dragging the canvas: with the wheel or the right button, with Space held, with the hand tool, or with any button
+/// in view mode. A right press only pans once it travelled; released before that it opens the context menu. Port of
+/// `components/App.pan.ts`.
+namespace editor
+
+pub struct Pan {
+    pub is_space_held: bool = false
+    priv session: Option<PanSession> = .None
+}
+
+@derive(Copy)
+priv struct PanSession { start: geo.Point, last: geo.Point, is_secondary: bool, is_engaged: bool }
+
+priv const SECONDARY_BUTTON_PAN_THRESHOLD: f64 = 5.0
+
+pub fn Pan.is_active(p: Pan) -> bool { p.session.is_some() }
+
+/// `isNavigating`: the pointer moves the viewport rather than acting on the drawing.
+pub fn Editor.is_navigating(e: Editor) -> bool { e.pan.is_space_held || e.pan.is_active() || e.state.is_hand_tool_active() }
+
+/// `start`: whether the press pans.
+priv fn pan_start(mut e: Editor, event: Pointer) -> bool {
+    if e.touch.pointers.len() > 1 { return false }
+    let is_secondary = event.button is .Right
+    let pans = event.button is .Middle || is_secondary || (event.button is .Left && e.pan.is_space_held)
+        || e.state.is_hand_tool_active() || (e.state.view_mode_enabled && !e.is_active_tool_pointer_capturing())
+    if !pans { return false }
+    let at = geo.pt(event.x, event.y)
+    e.pan.session = .Some(PanSession { start: at, last: at, is_secondary, is_engaged: !is_secondary })
+    e.request(.FocusCanvas)
+    if !is_secondary { e.set_cursor(.Grabbing) }
+    true
+}
+
+priv fn pan_move(mut e: Editor, event: Pointer) {
+    let .Some(s) = e.pan.session else { return }
+    let at = geo.pt(event.x, event.y)
+    if !s.is_engaged {
+        if std.f64.hypot(at.x - s.start.x, at.y - s.start.y) <= SECONDARY_BUTTON_PAN_THRESHOLD { return }
+        e.pan.session = .Some(PanSession { last: at, is_engaged: true, ..s })
+        e.set_cursor(.Grabbing)
+        return
+    }
+    e.pan.session = .Some(PanSession { last: at, ..s })
+    let v = e.view()
+    let _ = e.translate(.Some(View { scroll_x: v.scroll_x + (at.x - s.last.x) / v.zoom, scroll_y: v.scroll_y + (at.y - s.last.y) / v.zoom, zoom: v.zoom }))
+}
+
+/// Ends the pan, if there is one. `up` is the release, missing when it was lost.
+priv fn pan_end(mut e: Editor, up: Option<view Pointer>) {
+    let .Some(s) = std.mem.take(mut e.pan.session) else { return }
+    if up is .Some(event) { e.pointers.position = geo.pt(event.x, event.y) }
+    if !e.pan.is_space_held { e.reset_cursor() }
+    e.state.cursor_button = .Up
+    e.release_overscroll()
+    if s.is_engaged { return }
+    if up is .Some(event) { open_context_menu(mut e, geo.pt(event.x, event.y), event.button, event.device) }
+}

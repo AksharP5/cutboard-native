@@ -40,6 +40,82 @@ Everything below `platform` is pure: no FFI, no clock, no randomness, no files. 
 - Unknown JSON properties survive a load and save. Unknown element types are reported, not dropped.
 - No emojis. Comments only where the code can't say it. `///` on public items.
 
+## Editor
+
+`app/editor` is the whole editor without a window. `Editor` is one struct: the scene, app state, files, library, store and history, fonts, caches, and what each tool remembers between events. Nothing in it reads a clock, a file or the clipboard.
+
+- **In.** `Editor.handle(event, now)` takes one `Event` (`event.blood`), spelled like `platform.Event`. `Editor.run(action, source, now)` runs an action for a button, a menu, the CLI or an agent. `Editor.tick(now)` fires timers and steps animations; call it at `next_deadline()`, and on every frame while `is_animating()`.
+- **Out.** All three return `Vec<Request>` (`request.blood`): the cursor, the clipboard, file choosers, links, exports. Answers come back as `Event.Reply`. Everything else is read from `Editor` after the call.
+- **Commit.** After each event `settle` commits the store, as `componentDidUpdate` does, then runs what was put off with `Editor.defer` (`setTimeout(…, 0)`, `queueMicrotask`) and commits again. Code that changes the scene says how the change is stored with `e.store.schedule(…)`. An action says it by returning `.Done(capture)`.
+- **Press.** `Press` is upstream's `pointerDownState`. A handler gets `mut e` and `mut p` separately, because the press is taken out of the editor while it runs. It holds ids, not positions: positions are good within one handler, until something reorders the scene.
+- **Actions.** `ActionName` has every upstream action; `Action` adds the typed values. `perform` is the only way to run one. `is_enabled` is `predicate`, `is_checked` is `checked`, `key_test` is `keyTest`.
+
+`dispatch.blood` sends events on. `pointer_down.blood`, `pointer_move.blood` and `pointer_up.blood` decide which tool gets them, in upstream's order, and `keyboard.blood` does the same for keys.
+
+### Open files
+
+Each of these has its real signatures, and its callers are in place, but not its behaviour. Whoever takes a file can change everything in it, and add fields to its struct, without touching the core. Two lists keep unfinished things out of reach: `is_tool_supported` in `tools.blood` and `is_available` in `perform.blood`. Remove a tool or an action from its list when it works. An action that is still listed answers `.Unavailable`.
+
+A handler that returns `bool` returns `true` when it used the event up, and then the caller does nothing more with it. The doc comment of each function names the upstream function and says when it is called.
+
+| File | What it has to do |
+|---|---|
+| `text_tool` | the text tool's hover, its press, dragging out a width, `finish_new_text` |
+| `text_editing` | `start_text_editing`, the caret, typing, input methods, submitting; the box handles of an edited text; `get_text_bindable_container_at`; `action_text` |
+| `arrow_text` | texts at the ends of arrows, dragging a label along its arrow |
+| `linear_tool` | drawing arrows and lines, the point editor, elbow segments, focus points, `action_shape` (finalize, line editor, polygon, pie slice, crop). `linear_editor_pointer_up` already hides the handles when more than the line is selected |
+| `flowchart` | Cmd or Ctrl and arrows grow a chart, Alt and arrows walk it |
+| `freedraw` | the pen, from `event.samples` |
+| `draw_shape` | the tool that turns a sketch into a shape |
+| `ellipse_arc` | pulling the sides of a pie slice |
+| `bucket_fill` | filling, cycling the colour, the temporary eye dropper |
+| `shape_switch` | `convert_element_types` |
+| `links` | link icons, following links, embedded pages, `action_links` |
+| `clipboard` | copy, paste, drop, images, the library, open, save, export; the answers in `on_reply` |
+| `action_arrange` | order, alignment, distribution, flipping |
+| `action_group` | groups, select all, locks, frame actions |
+| `action_edit` | delete, duplicate, copy and paste styles |
+| `action_properties` | styles of the selection and of new elements |
+| `action_toggles` | modes, panels, theme, background, clearing the canvas |
+
+### Replaying upstream
+
+The proof is the real `App`, driven in upstream's own vitest setup, against `Editor` given the same input. A script is one case in `app/editor/fixtures/<suite>.json`:
+
+```json
+{
+  "name": "drag a rectangle",
+  "elements": [],
+  "state": { "gridModeEnabled": true },
+  "steps": [
+    { "do": "tool", "tool": "rectangle" },
+    { "do": "down", "x": 10, "y": 10 },
+    { "do": "move", "x": 60, "y": 40, "mods": "shift", "wait": 16 },
+    { "do": "up", "x": 60, "y": 40 },
+    { "do": "key", "key": "z", "code": "KeyZ", "mods": "ctrl" },
+    { "do": "action", "name": "zoomIn" }
+  ],
+  "after": [
+    { "elements": { "id0": { "x": 10 } }, "order": ["id0"], "state": { "zoom": 1 }, "undo": 1, "redo": 0 }
+  ]
+}
+```
+
+`elements` and `state` start the case. `wait` is how many milliseconds pass before the step, 0 if left out, and timers that fall due run first. `after` has one entry for each step, and each holds only what is different from the entry before it: changed properties by element id, `null` for one that was removed, the order of the elements, the watched state, and the lengths of the two stacks.
+
+| `do` | Fields |
+|---|---|
+| `down`, `move`, `up`, `cancel` | `x`, `y`, `button` (0 to 5), `device` (`mouse`, `pen`, `touch`), `id`, `mods`, `pressure` |
+| `doubleClick`, `contextMenu` | `x`, `y`, `mods` |
+| `wheel` | `x`, `y`, `dx`, `dy`, `mods` |
+| `key` | `key`, `code`, `mods`, `up` for the release |
+| `tool` | `tool`, `locked` |
+| `action` | `name` |
+| `state` | `patch` |
+| `wait` | nothing, only time passes |
+
+`mods` is any of `shift`, `ctrl` and `alt`, separated by spaces.
+
 ## Oracle
 
 `bun --tsconfig-override=oracle/tsconfig.json oracle/<suite>.ts` writes `app/<package>/fixtures/<suite>.json` through `oracle/fixture.ts`. Use its seeded `rng`; cover ordinary cases, edge cases, and a few hundred random ones. Keep each fixture under about 1 MB. Compare floats with a relative tolerance of 1e-9 unless upstream's result is exact, and say why when a looser one is needed.
