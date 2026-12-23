@@ -21,6 +21,8 @@ blood build platform.demo.main -o build/demo
 SDL_VIDEODRIVER=offscreen build/demo --for 1000 --shot build/demo.pam
 ```
 
+On macOS use `SDL_VIDEODRIVER=dummy`: the offscreen driver needs EGL, which macOS does not have.
+
 ## Releases
 
 | System | Script | Runs on | Result in `dist/` |
@@ -76,7 +78,7 @@ The folder runs in place. `install.cmd` installs it for the current user without
 
 ### macOS
 
-Needs macOS 15 or newer on Apple silicon, Blood and the Xcode Command Line Tools (`xcode-select --install`).
+Needs macOS 15 or newer on Apple silicon, Blood and the Xcode Command Line Tools (`xcode-select --install`). If the build stops because the Xcode licence is not accepted, either accept it or put `DEVELOPER_DIR=/Library/Developer/CommandLineTools` in front of the command.
 
 ```sh
 scripts/build/macos.sh
@@ -99,4 +101,4 @@ Every release can be run without touching the desktop, which is enough to see th
 SDL_VIDEODRIVER=offscreen ./cutboard --for 1000 --shot shot.pam   # the platform demo
 ```
 
-Use `SDL_VIDEODRIVER=dummy` where there is no OpenGL at all, such as a bare container. To see it in a real window without disturbing your own session, run it in a nested compositor: `WLR_BACKENDS=headless sway` and `grim` give a Wayland screen to draw on and take pictures of.
+Use `SDL_VIDEODRIVER=dummy` on macOS and where there is no OpenGL at all, such as a bare container. To see it in a real window without disturbing your own session, run it in a nested compositor: `WLR_BACKENDS=headless sway` and `grim` give a Wayland screen to draw on and take pictures of.

@@ -1,0 +1,60 @@
+/// Which kind a file is. Port of the naming half of `excalidraw/data/blob.ts`.
+namespace data
+
+pub const MIME_TEXT: str = "text/plain"
+pub const MIME_HTML: str = "text/html"
+pub const MIME_JSON: str = "application/json"
+pub const MIME_EXCALIDRAW: str = "application/vnd.excalidraw+json"
+pub const MIME_EXCALIDRAW_CLIPBOARD: str = "application/vnd.excalidraw.clipboard+json"
+pub const MIME_EXCALIDRAW_LIBRARY: str = "application/vnd.excalidrawlib+json"
+/// The ids of library items, as dragged onto the canvas.
+pub const MIME_EXCALIDRAW_LIBRARY_IDS: str = "application/vnd.excalidrawlib.ids+json"
+pub const MIME_PNG: str = "image/png"
+pub const MIME_JPG: str = "image/jpeg"
+pub const MIME_SVG: str = "image/svg+xml"
+
+/// Whether a picture of this type can be put on the canvas.
+pub fn is_supported_image_file_type(mime: str) -> bool {
+    match mime {
+        "image/svg+xml" | "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/bmp" | "image/x-icon" | "image/avif" | "image/jfif" => true
+        _ => false
+    }
+}
+
+/// The type that a file's name says it has, empty if it says nothing.
+pub fn get_mime_type(name: str) -> str {
+    if name.ends_with(".excalidraw") || name.ends_with(".json") { return MIME_JSON }
+    if name.ends_with(".png") { return MIME_PNG }
+    if name.ends_with(".jpg") || name.ends_with(".jpeg") { return MIME_JPG }
+    if name.ends_with(".svg") { return MIME_SVG }
+    if name.ends_with(".excalidrawlib") { return MIME_EXCALIDRAW_LIBRARY }
+    ""
+}
+
+/// `normalizeFile`: the type to treat a file as, given the one it came with. A drawing goes by its name, a picture by
+/// its first bytes, because pictures often have the wrong extension.
+pub fn normalize_file_type(name: str, mime: str, bytes: [u8]) -> str {
+    if name.ends_with(".excalidrawlib") { return MIME_EXCALIDRAW_LIBRARY }
+    if name.ends_with(".excalidraw") { return MIME_EXCALIDRAW }
+    if mime != "" && !mime.starts_with("image/") { return mime.clone() }
+    if bytes.starts_with([137u8, 80, 78, 71, 13, 10, 26, 10]) { return MIME_PNG }
+    if bytes.starts_with([255u8, 216, 255]) { return MIME_JPG }
+    if bytes.starts_with([71u8, 73, 70, 56, 57, 97]) { return "image/gif" }
+    if bytes.starts_with([82u8, 73, 70, 70]) && bytes.len() >= 15 && bytes[8..15].starts_with([87u8, 69, 66, 80, 86, 80, 56]) { return "image/webp" }
+    mime.clone()
+}
+
+/// What a drawing is saved as.
+@derive(Copy, Eq, Show) pub enum SceneFileType { Excalidraw, Json, Png, Svg }
+
+/// The type of the file a drawing was opened from, by its name.
+pub fn get_file_handle_type(name: str) -> Option<SceneFileType> {
+    if name.ends_with(".excalidraw") { return .Some(.Excalidraw) }
+    if name.ends_with(".json") { return .Some(.Json) }
+    if name.ends_with(".png") { return .Some(.Png) }
+    if name.ends_with(".svg") { return .Some(.Svg) }
+    .None
+}
+
+/// Whether saving to the file means exporting a picture with the drawing inside.
+pub fn SceneFileType.is_image(ty: SceneFileType) -> bool { ty is .Png | .Svg }

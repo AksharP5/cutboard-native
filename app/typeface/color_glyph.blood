@@ -1,0 +1,173 @@
+/// Glyphs with colors of their own, as pictures: bitmaps stored in the font (`CBDT`, `sbix`) and layered outlines
+/// (`COLR`).
+namespace typeface
+
+/// A glyph as a picture. The box is in ems from the glyph's origin on the baseline, y down: multiply it by the font
+/// size and add the glyph's position.
+pub struct ColorGlyph { pub image: raster.Pixels, pub left: f64, pub top: f64, pub width: f64, pub height: f64 }
+
+/// The size a font without outlines was drawn at, and how far its glyphs move the pen there, in pixels.
+@derive(Copy)
+priv struct Strike { ppem: f64, advance: f64 }
+
+priv const LARGEST_COLOR_PPEM: f64 = 1024.0
+
+/// The picture of a glyph of a `GlyphRun` that `is_color`, for a size of `pixels_per_em` on the screen. A bitmap
+/// comes at the size the font has it. `text_color` shows in the few glyphs that ask for it. `.None` when this glyph
+/// has no colors and is drawn like any other. Drawing one takes a millisecond or so: keep the picture.
+pub fn Fonts.color_glyph(
+    mut fonts: Fonts, face: u32, glyph: u32, pixels_per_em: f64, text_color: raster.Color,
+) -> Option<ColorGlyph> needs { std.tasks.Tasks } {
+    fonts.open_face(face)
+    let f = fonts.faces[face.to_u64()]
+    let d = fonts.files[f.file.to_u64()].view_of()
+    let ppem = std.num.min(std.num.max(pixels_per_em, 1.0), LARGEST_COLOR_PPEM)
+    if f.colr.exists() && draw_layers(d, f, glyph, ppem, text_color) is .Some(drawn) { return .Some(drawn) }
+    if f.cbdt.exists() && read_cbdt(d, f, glyph, ppem) is .Some(picture) { return .Some(picture) }
+    if f.sbix.exists() { read_sbix(d, f, glyph, ppem) } else { .None }
+}
+
+/// A picture whose left edge and top are `left` pixels right of the origin and `top` above it.
+priv fn placed_picture(data: [u8], left: i32, top: i32, ppem: f64) -> Option<ColorGlyph> {
+    let .Ok(decoded) = try image.decode(data, image.Caps { max_pixels: 4_194_304 }) else { return .None }
+    let image.Image { w, h, pixels } = move decoded
+    .Some(ColorGlyph {
+        image: raster.Pixels.from_straight(w, h, move pixels)
+        left: left.to_f64() / ppem
+        top: -top.to_f64() / ppem
+        width: w.to_f64() / ppem
+        height: h.to_f64() / ppem
+    })
+}
+
+/// Of a font's strikes, the smallest that is large enough, or else the largest.
+@inline
+priv fn is_better_strike(ppem: u32, best: u32, wanted: f64) -> bool {
+    if best == 0 { return ppem > 0 }
+    if ppem.to_f64() >= wanted { best.to_f64() < wanted || ppem < best } else { ppem > best }
+}
+
+/// A bitmap in `CBDT`: its bytes, and its place unless they start with it.
+@derive(Copy)
+priv struct Bitmap { at: u64, len: u64, format: u32, metrics: u64 }
+
+priv const SIZE_RECORD: u64 = 48
+
+/// The `CBLC` size record with the glyph that suits `wanted` best, with its pixels per em.
+priv fn cbdt_strike(d: [u8], f: Face, glyph: u32, wanted: f64) -> Option<(u64, u32)> {
+    let best: u64 = 0
+    let best_ppem: u32 = 0
+    for i in 0..std.num.min(be32(d, f.cblc.at + 4), 256).to_u64() {
+        let size = f.cblc.at + 8 + SIZE_RECORD * i
+        let ppem = be8(d, size + 45)
+        if glyph < be16(d, size + 40) || glyph > be16(d, size + 42) || !is_better_strike(ppem, best_ppem, wanted) { continue }
+        best = size
+        best_ppem = ppem
+    }
+    if best_ppem > 0 { .Some((best, best_ppem)) } else { .None }
+}
+
+priv fn find_bitmap(d: [u8], f: Face, size: u64, glyph: u32) -> Option<Bitmap> {
+    let tables = f.cblc.at + off32(d, size)
+    for i in 0..std.num.min(be32(d, size + 8), 65536).to_u64() {
+        let entry = tables + 8 * i
+        let first = be16(d, entry)
+        if glyph < first || glyph > be16(d, entry + 2) { continue }
+        let at = tables + off32(d, entry + 4)
+        let format = be16(d, at + 2)
+        let data = f.cbdt.at + off32(d, at + 4)
+        let place = (glyph - first).to_u64()
+        let whole = off32(d, at + 8)
+        match be16(d, at) {
+            1 => {
+                let from = off32(d, at + 8 + 4 * place)
+                return .Some(Bitmap { at: data + from, len: off32(d, at + 12 + 4 * place).saturating_sub(from), format, metrics: 0 })
+            }
+            2 => return .Some(Bitmap { at: data + whole * place, len: whole, format, metrics: at + 12 })
+            3 => {
+                let from = off16(d, at + 8 + 2 * place)
+                return .Some(Bitmap { at: data + from, len: off16(d, at + 10 + 2 * place).saturating_sub(from), format, metrics: 0 })
+            }
+            4 => {
+                for j in 0..std.num.min(whole, 65536) {
+                    let pair = at + 12 + 4 * j
+                    if be16(d, pair) != glyph { continue }
+                    let from = off16(d, pair + 2)
+                    return .Some(Bitmap { at: data + from, len: off16(d, pair + 6).saturating_sub(from), format, metrics: 0 })
+                }
+            }
+            5 => {
+                for j in 0..std.num.min(off32(d, at + 20), 65536) {
+                    if be16(d, at + 24 + 2 * j) != glyph { continue }
+                    return .Some(Bitmap { at: data + whole * j, len: whole, format, metrics: at + 12 })
+                }
+            }
+            _ => ()
+        }
+    }
+    .None
+}
+
+priv fn read_cbdt(d: [u8], f: Face, glyph: u32, wanted: f64) -> Option<ColorGlyph> {
+    let .Some((size, ppem)) = cbdt_strike(d, f, glyph, wanted) else { return .None }
+    let .Some(bitmap) = find_bitmap(d, f, size, glyph) else { return .None }
+    let header: u64 = match bitmap.format {
+        17 => 5
+        18 => 8
+        19 => 0
+        _ => return .None
+    }
+    if bitmap.len < header + 4 { return .None }
+    let metrics = if bitmap.format == 19 { bitmap.metrics } else { bitmap.at }
+    if metrics == 0 { return .None }
+    let start = bitmap.at + header + 4
+    let end = start + off32(d, start - 4)
+    if end > d.len() { return .None }
+    placed_picture(d[start..end], int8(d, metrics + 2), int8(d, metrics + 3), ppem.to_f64())
+}
+
+/// Bitmap-only fonts have the same advance for every picture, so one tells them all.
+priv fn read_strike(d: [u8], f: Face) -> Option<Strike> {
+    if !f.cblc.exists() { return .None }
+    let first = be16(d, f.cblc.at + 8 + 40)
+    let .Some((size, ppem)) = cbdt_strike(d, f, first, LARGEST_COLOR_PPEM) else { return .None }
+    let .Some(bitmap) = find_bitmap(d, f, size, first) else { return .None }
+    let metrics = if bitmap.format == 19 { bitmap.metrics } else { bitmap.at }
+    .Some(Strike { ppem: ppem.to_f64(), advance: be8(d, metrics + 4).to_f64() })
+}
+
+priv fn read_sbix(d: [u8], f: Face, glyph: u32, wanted: f64) -> Option<ColorGlyph> {
+    let best: u64 = 0
+    let best_ppem: u32 = 0
+    for i in 0..std.num.min(be32(d, f.sbix.at + 4), 256).to_u64() {
+        let strike = f.sbix.at + off32(d, f.sbix.at + 8 + 4 * i)
+        let ppem = be16(d, strike)
+        let offsets = strike + 4 + 4 * glyph.to_u64()
+        if be32(d, offsets + 4) <= be32(d, offsets) || !is_better_strike(ppem, best_ppem, wanted) { continue }
+        best = strike
+        best_ppem = ppem
+    }
+    if best_ppem == 0 { return .None }
+    let shown = glyph
+    for _ in 0..8 {
+        if shown >= f.glyph_count { return .None }
+        let offsets = best + 4 + 4 * shown.to_u64()
+        let at = best + off32(d, offsets)
+        let end = best + off32(d, offsets + 4)
+        if end < at + 8 || end > d.len() { return .None }
+        if be32(d, at + 4) == tag(b"dupe") {
+            shown = be16(d, at + 8)
+            continue
+        }
+        let .Some(picture) = placed_picture(d[at + 8..end], int16(d, at), int16(d, at + 2), best_ppem.to_f64()) else { return .None }
+        // The place is of the lower left corner, counted from that of the glyph's outline when it has one.
+        let outline = glyph_at(d, f, glyph)
+        if outline != 0 {
+            picture.left += int16(d, outline + 2).to_f64() / f.upem
+            picture.top -= int16(d, outline + 4).to_f64() / f.upem
+        }
+        picture.top -= picture.height
+        return .Some(picture)
+    }
+    .None
+}

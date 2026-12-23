@@ -1,0 +1,151 @@
+/// Pages, copied drawings and file types against `oracle/data-clipboard.ts`, whose pages Chromium parsed.
+namespace data
+
+fn parts_of(content: ClipboardContent) -> str {
+    match content {
+        .Elements { .. } => "elements"
+        .Skeletons { .. } => "described elements"
+        .Text(text) => "text '$text'"
+        .Mixed(parts) => {
+            let out = "mixed"
+            for part in parts {
+                match part {
+                    .Text(text) => out.push(" text '$text'")
+                    .ImageUrl(url) => out.push(" imageUrl '$url'")
+                }
+            }
+            out
+        }
+    }
+}
+
+fn wanted_parts(want: std.json.Value) -> str fails { NotFound } {
+    let .Some(parts) = want.get_view("mixed") else { return "text '${str_of(at(want, "text")?)}'" }
+    let out = "mixed"
+    for i in 0..parts.len() {
+        let part = nth(parts, i)?
+        out.push(" ${str_of(nth(part, 0)?)} '${str_of(nth(part, 1)?)}'")
+    }
+    out
+}
+
+test "pages are read like a browser reads them" {
+    provide { std.sys.SystemFs } {
+        let cases = read_fixture("clipboard")?
+        let pages = at(cases, "html")?
+        let r = Report {}
+        for i in 0..pages.len() {
+            let page = nth(pages, i)?
+            let html = str_of(nth(page, 0)?)
+            r.same("page $i $html", parts_of(parse_clipboard([.Text { mime: MIME_HTML, value: html }])?), wanted_parts(nth(page, 1)?)?)
+        }
+        r.verify()
+        assert pages.len() > 600
+    }
+}
+
+test "pasted things are recognized" {
+    provide { std.sys.SystemFs } {
+        let cases = read_fixture("clipboard")?
+        let pastes = at(cases, "pastes")?
+        let r = Report {}
+        let drawings: u64 = 0
+        for i in 0..pastes.len() {
+            let c = nth(pastes, i)?
+            let offered = at(c, "items")?
+            let items: Vec<PasteItem> = []
+            for k in 0..offered.len() {
+                let item = nth(offered, k)?
+                let mime = str_of(nth(item, 1)?)
+                let value = str_of(nth(item, 2)?)
+                items.push(
+                    if str_of(nth(item, 0)?) == "text" { .Text { mime: mime, value: value } } else {
+                        .File { mime: mime, name: "f", bytes: std.bytes.of_str(value) }
+                    },
+                )
+            }
+            let want = at(c, "out")?
+            let got = parse_clipboard(items.view_of(), flag_of(at(c, "plain")?))?
+            let .Some(elements) = want.get_view("elements") else {
+                r.same("paste $i", parts_of(got), wanted_parts(want)?)
+                continue
+            }
+            drawings += 1
+            match got {
+                .Elements { elements: read, files, text } => {
+                    r.same("paste $i kind", "elements", if want.get_view("programmaticAPI").is_some() { "described elements" } else { "elements" })
+                    let have = json_of(read)
+                    if have != elements { r.differs("paste $i", have.encode(), elements.encode()) }
+                    r.same("paste $i text", text ?? "none", if want.get_view("text") is .Some(plain) { str_of(plain) } else { "none" })
+                    r.same("paste $i files", "${files.len()}", if want.get_view("files") is .Some(known) { "${known.len()}" } else { "0" })
+                }
+                .Skeletons { skeletons, text, .. } => {
+                    r.same("paste $i kind", "described elements", if want.get_view("programmaticAPI").is_some() { "described elements" } else { "elements" })
+                    r.same("paste $i count", "${skeletons.len()}", "${elements.len()}")
+                    r.same("paste $i text", text ?? "none", if want.get_view("text") is .Some(plain) { str_of(plain) } else { "none" })
+                }
+                _ => r.differs("paste $i", parts_of(got), "elements")
+            }
+        }
+        r.verify()
+        assert pastes.len() > 250 && drawings > 60
+    }
+}
+
+test "copied elements are written like upstream writes them" {
+    provide { std.sys.SystemFs } {
+        let cases = read_fixture("clipboard")?
+        let copies = at(cases, "copies")?
+        let r = Report {}
+        for i in 0..copies.len() {
+            let c = nth(copies, i)?
+            let scene = model.Scene.new(elements_from(at(c, "elements")?)?)
+            let selected: Vec<u64> = [x.to_u64() for x in nums_of(at(c, "selected")?)]
+            let known = at(c, "files")?
+            let files = files_from(known)?
+            let env = model.Env.for_tests(1)
+            env.reseed(1)
+            let formats = get_clipboard_formats(scene, selected.view_of(), if known.is_null() { .None } else { .Some(files) }, mut env)
+            r.same("copy $i", formats[1].text, str_of(at(c, "json")?))
+            assert formats[0].mime == MIME_EXCALIDRAW_CLIPBOARD && formats[1].mime == MIME_TEXT && formats[0].text == formats[1].text
+        }
+        r.verify()
+        assert copies.len() > 60
+    }
+}
+
+test "files are told apart by name and content" {
+    provide { std.sys.SystemFs } {
+        let cases = read_fixture("clipboard")?
+        let names = at(cases, "names")?
+        let r = Report {}
+        for i in 0..names.len() {
+            let c = nth(names, i)?
+            let name = str_of(nth(c, 0)?)
+            r.same("type of $name", get_mime_type(name), str_of(nth(c, 1)?))
+            let ty = get_file_handle_type(name)
+            r.same("saved as $name", std.text.ascii_lower_str(if ty is .Some(known) { "$known"[14..].clone() } else { "" }), str_of(nth(c, 2)?))
+        }
+        let kinds = at(cases, "kinds")?
+        for i in 0..kinds.len() {
+            let c = nth(kinds, i)?
+            let bytes: Vec<u8> = [x.to_u8() for x in nums_of(nth(c, 2)?)]
+            let (name, mime) = (str_of(nth(c, 0)?), str_of(nth(c, 1)?))
+            r.same("content of $name ($mime) $bytes", normalize_file_type(name, mime, bytes.view_of()), str_of(nth(c, 3)?))
+        }
+        r.verify()
+        assert kinds.len() > 100
+    }
+}
+
+test "the system clipboard is read once per type" {
+    let items = filter_paste_items([
+        .Text { mime: "application/x-thing", value: "x" },
+        .Text { mime: MIME_TEXT, value: "first" },
+        .File { mime: MIME_PNG, name: "", bytes: [1] },
+        .Text { mime: MIME_TEXT, value: "second" },
+    ])
+    assert items.len() == 2 && get_paste_mime_types(items.view_of()).len() == 2
+    let .Text(text) = parse_clipboard(items.view_of())? else { assert false }
+    assert text == "second"
+}
