@@ -1,0 +1,140 @@
+/// Draws tables of numbers as radar charts. Port of `excalidraw/charts/charts.radar.ts`.
+namespace data
+
+priv const RADAR_PADDING: f64 = 24.0
+priv const RADAR_LABEL_MAX_WIDTH: f64 = 140.0
+/// How far from vertical an axis is when its label stands beside it rather than on it.
+priv const RADAR_LABEL_ALIGNMENT_THRESHOLD: f64 = 0.35
+priv const RADAR_LABEL_CLEARANCE: f64 = 6.0
+/// Values of a single series that differ by more than this are drawn by their logarithm.
+priv const RADAR_LOG_SCALE_THRESHOLD: f64 = 100.0
+
+/// `getRadarValueScale`: how far out a value is, from 0 to 1.
+@derive(Copy)
+priv struct RadarScale { max: f64, is_logarithmic: bool }
+
+priv fn RadarScale.of(series: [SpreadsheetSeries]) -> RadarScale {
+    let max = 1.0
+    let min = std.f64.INFINITY
+    for s in series {
+        for value in s.values {
+            max = geo.js.max(max, value)
+            if value > 0.0 { min = geo.js.min(min, value) }
+        }
+    }
+    if min == std.f64.INFINITY { min = 1.0 }
+    RadarScale { max, is_logarithmic: series.len() == 1 && max / min >= RADAR_LOG_SCALE_THRESHOLD }
+}
+
+priv fn RadarScale.at(s: RadarScale, value: f64) -> f64 {
+    let v = geo.js.max(0.0, value)
+    if s.is_logarithmic { std.f64.log10(v + 1.0) / std.f64.log10(s.max + 1.0) } else { v / s.max }
+}
+
+/// `createRadarAxisLabels`: labels around the chart, clear of it. Returns the top and bottom of all of them.
+priv fn draw_axis_labels(
+    mut pen: Pen, labels: [str], angles: [f64], center: geo.Point, radius: f64, background: str, mut fonts: typeface.Fonts
+) -> (f64, f64) {
+    let (font, line_height) = text_font(.BuiltIn(model.DEFAULT_FONT_FAMILY), model.FONT_SIZE_SM, mut fonts)
+    let base = geo.js.min(RADAR_LABEL_MAX_WIDTH, radius * if labels.len() > 8 { 0.56 } else { 0.72 })
+    let widest = geo.js.max(typeface.get_approx_min_line_width(mut fonts, font), base)
+    let top = std.f64.INFINITY
+    let bottom = std.f64.NEG_INFINITY
+    for i in 0..labels.len() {
+        let label = labels[i]
+        let max_width = widest
+        for (from, to) in word_ranges(label) {
+            max_width = geo.js.max(max_width, typeface.measure_text(mut fonts, label[from..to], font, line_height).width)
+        }
+        let e = common(.Text, background)
+        e.text = wrapped_words(label, font, max_width, mut fonts)
+        e.original_text = label.clone()
+        e.font_size = model.FONT_SIZE_SM
+        let size = typeface.measure_text(mut fonts, e.text, font, line_height)
+        let cos = std.f64.cos(angles[i])
+        let sin = std.f64.sin(angles[i])
+        e.text_align = if cos > RADAR_LABEL_ALIGNMENT_THRESHOLD {
+            .Left
+        } else if cos < -RADAR_LABEL_ALIGNMENT_THRESHOLD {
+            .Right
+        } else {
+            .Center
+        }
+        let across = if e.text_align is .Center { size.width / 2.0 } else { 0.0 }
+        let extent = cos.abs() * across + sin.abs() * (size.height / 2.0)
+        let reach = radius + (LEGEND_OFFSET + extent + RADAR_LABEL_CLEARANCE)
+        let nudge = if sin > RADAR_LABEL_ALIGNMENT_THRESHOLD {
+            BAR_GAP / 3.0
+        } else if sin < -RADAR_LABEL_ALIGNMENT_THRESHOLD {
+            -BAR_GAP / 3.0
+        } else {
+            0.0
+        }
+        e.x = center.x + cos * reach
+        e.y = center.y + sin * reach + nudge
+        add_text(mut pen, move e, mut fonts)
+        let drawn = pen.elements[pen.elements.len() - 1]
+        top = geo.js.min(top, drawn.y)
+        bottom = geo.js.max(bottom, drawn.y + drawn.height)
+    }
+    (top, bottom)
+}
+
+priv fn draw_radar_chart(mut pen: Pen, s: Spreadsheet, at: geo.Point, background: str, colors: [str], mut fonts: typeface.Fonts) {
+    let numbered: Vec<str> = []
+    if s.labels.is_none() { for i in 0..s.series[0].values.len() { numbered.push("Value ${i + 1}") } }
+    let labels: [str] = if s.labels is .Some(given) { given.view_of() } else { numbered.view_of() }
+    let count = labels.len()
+    let size = BAR_HEIGHT + RADAR_PADDING * 2.0
+    let center = geo.pt(at.x + size / 2.0, at.y - size / 2.0)
+    let radius = BAR_HEIGHT / 2.0
+    let angles: Vec<f64> = [-std.f64.PI / 2.0 + std.f64.PI * 2.0 * i.to_f64() / count.to_f64() for i in 0..count]
+    let (top, bottom) = draw_axis_labels(mut pen, labels, angles, center, radius, background, mut fonts)
+    if s.title is .Some(title) {
+        if title != "" {
+            let (font, line_height) = text_font(LILITA_ONE, model.FONT_SIZE_XL, mut fonts)
+            let e = common(.Text, background)
+            e.text = wrapped_words(title, font, size + LEGEND_OFFSET * 2.0, mut fonts)
+            e.original_text = title.clone()
+            e.x = at.x + size / 2.0
+            e.y = top - LEGEND_OFFSET - typeface.measure_text(mut fonts, e.text, font, line_height).height / 2.0
+            e.font_family = LILITA_ONE
+            e.font_size = model.FONT_SIZE_XL
+            e.text_align = .Center
+            add_text(mut pen, move e, mut fonts)
+            // It goes below the labels it was placed by.
+            for i in 1..pen.elements.len() { pen.elements.swap(0, i) }
+        }
+    }
+    for angle in angles {
+        let tip = geo.pt(std.f64.cos(angle) * radius, std.f64.sin(angle) * radius)
+        let e = common(.Line, "transparent")
+        e.x = center.x
+        e.y = center.y
+        e.width = tip.x.abs()
+        e.height = tip.y.abs()
+        e.roughness = 0.0
+        e.opacity = GRID_OPACITY
+        e.points = [geo.Point.ZERO, tip]
+        add_shape(mut pen, move e)
+    }
+    let scale = RadarScale.of(s.series)
+    for k in 0..s.series.len() {
+        let e = common(.Line, "transparent")
+        for i in 0..count {
+            let value = if i < s.series[k].values.len() { s.series[k].values[i] } else { 0.0 }
+            let reach = scale.at(value) * radius
+            e.points.push(geo.pt(std.f64.cos(angles[i]) * reach, std.f64.sin(angles[i]) * reach))
+        }
+        e.points.push(e.points[0])
+        e.x = center.x
+        e.y = center.y
+        e.width = radius * 2.0
+        e.height = radius * 2.0
+        e.stroke_color = colors[k].clone()
+        e.stroke_width = 2.0
+        e.polygon = true
+        add_shape(mut pen, move e)
+    }
+    draw_legend(mut pen, s.series, colors, center.x, bottom, at.y + BAR_GAP * 5.0, mut fonts)
+}

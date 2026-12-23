@@ -1,0 +1,149 @@
+/// The slanted labels below a chart: wrapped, or cut short, to be readable without running into each other. Port of
+/// `chartXLabels` of `excalidraw/charts/charts.helpers.ts`.
+namespace data
+
+priv const LABEL_ROTATION: f64 = 5.87
+priv const LABEL_MIN_WIDTH: f64 = 28.0
+priv const LABEL_SLOT_PADDING: f64 = 4.0
+priv const LABEL_AXIS_CLEARANCE: f64 = 2.0
+priv const LABEL_ROTATED_WIDTH_BUFFER: f64 = 10.0
+/// How much further than a cut label a whole one may stick out.
+priv const LABEL_OVERFLOW_PREFERENCE_BUFFER: f64 = 8.0
+
+priv struct AxisLabel {
+    text: str
+    is_wrapped: bool
+    height: f64
+    rotated: geo.Size
+    is_cut: bool
+    /// Without line breaks and ellipses.
+    visible: u64
+    lines: u64
+}
+
+priv struct TextRuler { font: typeface.Font, line_height: f64 }
+
+priv fn TextRuler.width(r: TextRuler, text: str, mut fonts: typeface.Fonts) -> f64 {
+    typeface.measure_text(mut fonts, text, r.font, r.line_height).width
+}
+
+/// `ellipsifyTextToWidth`
+priv fn cut_to_width(text: str, max_width: f64, ruler: TextRuler, mut fonts: typeface.Fonts) -> str {
+    let ends: Vec<u64> = []
+    let at: u64 = 0
+    while at < text.len() {
+        at += text.decode_char(at).len
+        ends.push(at)
+    }
+    if ends.len() == 0 { return "" }
+    let k = ends.len() - 1
+    while k > 0 {
+        let candidate = "${text[..ends[k]]}..."
+        if ruler.width(candidate, mut fonts) <= max_width { return candidate }
+        k -= 1
+    }
+    "${text[..ends[0]]}..."
+}
+
+/// `wrapOrEllipsifyTextToWidth`: the text that fits, and whether it is wrapped.
+priv fn fit_text(text: str, max_width: f64, ruler: TextRuler, mut fonts: typeface.Fonts) -> (str, bool) {
+    if ruler.width(text, mut fonts) <= max_width { return (text.clone(), false) }
+    let words = word_ranges(text)
+    if words.len() > 1 {
+        let has_long_word = false
+        for (from, to) in words {
+            if ruler.width(text[from..to], mut fonts) > max_width {
+                has_long_word = true
+                break
+            }
+        }
+        if !has_long_word && max_width >= typeface.get_approx_min_line_width(mut fonts, ruler.font) {
+            return (typeface.wrap_text(mut fonts, text, ruler.font, max_width), true)
+        }
+    }
+    (cut_to_width(text, max_width, ruler, mut fonts), false)
+}
+
+priv fn axis_label(text: str, width: f64, ruler: TextRuler, mut fonts: typeface.Fonts) -> AxisLabel {
+    let (shown, is_wrapped) = fit_text(text, width, ruler, mut fonts)
+    let size = typeface.measure_text(mut fonts, shown, ruler.font, ruler.line_height)
+    let whole = std.text.replace(shown, "...", "")
+    let breaks = std.text.count(shown, "\n")
+    AxisLabel {
+        is_wrapped, height: size.height, rotated: rotated_size(size.width, size.height, LABEL_ROTATION)
+        is_cut: shown.contains("..."), visible: model.utf16_units(whole).len() - std.text.count(whole, "\n"), lines: breaks + 1
+        text: move shown
+    }
+}
+
+/// `shouldPrefer`: whole rather than cut, then the most text, in the fewest lines, the least tall.
+priv fn AxisLabel.is_better_than(a: AxisLabel, b: AxisLabel) -> bool {
+    if a.is_cut != b.is_cut { return !a.is_cut }
+    if a.visible != b.visible { return a.visible > b.visible }
+    if a.lines != b.lines { return a.lines < b.lines }
+    a.rotated.height < b.rotated.height
+}
+
+/// `getCartesianAxisLabelSpec`: of the texts for ever smaller widths, the best that fits, or the one that sticks out
+/// least.
+priv fn best_axis_label(text: str, max_width: f64, max_rotated_width: f64, ruler: TextRuler, mut fonts: typeface.Fonts) -> AxisLabel {
+    let min = geo.js.max(LABEL_MIN_WIDTH, std.f64.ceil(typeface.get_approx_min_line_width(mut fonts, ruler.font)))
+    let width = geo.js.max(min, std.f64.floor(max_width))
+    let fits: Option<AxisLabel> = .None
+    let any: Option<(f64, AxisLabel)> = .None
+    let whole: Option<(f64, AxisLabel)> = .None
+    loop {
+        let label = axis_label(text, width, ruler, mut fonts)
+        let overflow = label.rotated.width - max_rotated_width
+        if overflow <= 0.0 {
+            if is_improvement(fits, label) { fits = .Some(move label) }
+        } else {
+            if !label.is_cut && sticks_out_less(whole, overflow, label) { whole = .Some((overflow, label.clone())) }
+            if sticks_out_less(any, overflow, label) { any = .Some((overflow, move label)) }
+        }
+        if width == min { break }
+        width = geo.js.max(width - 4.0, min)
+    }
+    if move fits is .Some(label) { return label }
+    let limit = if any is .Some(least) { least.0 } else { 0.0 } + LABEL_OVERFLOW_PREFERENCE_BUFFER
+    if move whole is .Some((overflow, label)) { if overflow <= limit { return label } }
+    if move any is .Some((_, label)) { return label }
+    axis_label(text, min, ruler, mut fonts)
+}
+
+priv fn is_improvement(best: Option<AxisLabel>, label: AxisLabel) -> bool {
+    if best is .Some(b) { label.is_better_than(b) } else { true }
+}
+
+priv fn sticks_out_less(best: Option<(f64, AxisLabel)>, overflow: f64, label: AxisLabel) -> bool {
+    let .Some(b) = best else { return true }
+    overflow < b.0 || overflow == b.0 && label.is_better_than(b.1)
+}
+
+/// `chartXLabels`. Returns how far down the labels reach, at least to `bottom`.
+priv fn draw_x_labels(
+    mut pen: Pen, labels: [str], at: geo.Point, bottom: f64, background: str, layout: CartesianLayout, mut fonts: typeface.Fonts
+) -> f64 {
+    let (font, line_height) = text_font(.BuiltIn(model.DEFAULT_FONT_FAMILY), model.FONT_SIZE_SM, mut fonts)
+    let ruler = TextRuler { font, line_height }
+    let max_rotated_width = geo.js.max(1.0, layout.slot_width + CARTESIAN_GAP - LABEL_SLOT_PADDING * 2.0 + LABEL_ROTATED_WIDTH_BUFFER)
+    let lowest = bottom
+    for i in 0..labels.len() {
+        let fitted = best_axis_label(labels[i], layout.label_max_width, max_rotated_width, ruler, mut fonts)
+        let e = common(.Text, background)
+        e.x = at.x + i.to_f64() * (layout.slot_width + CARTESIAN_GAP) + CARTESIAN_GAP + layout.slot_width / 2.0
+        e.y = at.y + LABEL_AXIS_CLEARANCE + (fitted.rotated.height - fitted.height) / 2.0
+        e.angle = LABEL_ROTATION
+        e.font_size = model.FONT_SIZE_SM
+        e.text_align = .Center
+        e.vertical_align = .Top
+        e.auto_resize = !fitted.is_wrapped
+        e.original_text = if fitted.is_wrapped { labels[i].clone() } else { fitted.text.clone() }
+        e.text = move fitted.text
+        add_text(mut pen, move e, mut fonts)
+        let drawn = pen.elements[pen.elements.len() - 1]
+        let turned = rotated_size(drawn.width, drawn.height, drawn.angle)
+        lowest = geo.js.max(lowest, drawn.y + drawn.height / 2.0 + turned.height / 2.0)
+    }
+    lowest
+}
