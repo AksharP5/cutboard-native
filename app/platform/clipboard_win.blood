@@ -1,0 +1,229 @@
+/// The Windows clipboard. SDL exports only plain text, PNG and BMP there, and reads any `text/*` as plain text, so this talks to user32 itself.
+/// Each caller of a `win_` function starts with a target test because the compiler prunes foreign calls one function at a time.
+namespace platform
+
+priv const CF_DIB: u32 = 8
+priv const CF_UNICODETEXT: u32 = 13
+priv const CF_HDROP: u32 = 15
+priv const MOVEABLE: u32 = 2
+
+/// Another app may hold the clipboard for a moment.
+priv const OPEN_TRIES: u64 = 20
+priv const OPEN_PAUSE_MS: u32 = 5
+
+priv fn open_windows_clipboard(owner: u64) -> bool needs { Sdl } {
+    if !(std.os.target() is .Windows) { return false }
+    for _ in 0..OPEN_TRIES {
+        if Sdl.win_open(owner) != 0 { return true }
+        Sdl.delay(OPEN_PAUSE_MS)
+    }
+    false
+}
+
+priv fn windows_format(mime: str) -> u32 needs { Sdl } {
+    match mime {
+        "text/plain" => CF_UNICODETEXT
+        "image/bmp" => CF_DIB
+        "text/uri-list" => CF_HDROP
+        "text/html" => register_format("HTML Format")
+        "image/png" => register_format("PNG")
+        _ => register_format(mime)
+    }
+}
+
+priv fn register_format(name: str) -> u32 needs { Sdl } {
+    if !(std.os.target() is .Windows) { return 0 }
+    let wide = std.utf16.utf8_to_utf16(name)
+    wide.push(0)
+    Sdl.win_register(wide)
+}
+
+priv fn write_windows_clipboard(window: Window, move items: Vec<ClipItem>) needs { Sdl } fails { Error } {
+    if !(std.os.target() is .Windows) { return }
+    for item in mut items { render_item(mut item) }
+    let owner = Sdl.get_pointer_property(Sdl.get_window_properties(window.handle), c"SDL.window.win32.hwnd", 0)
+    if !open_windows_clipboard(owner) { fail Error { action: "copy", reason: "another app is using the clipboard" } }
+    defer { let _ = Sdl.win_close() }
+    let _ = Sdl.win_empty()
+    for item in items {
+        let .Bytes(bytes) = item.data else { continue }
+        let mime = plain_mime(item.mime)
+        let body: Vec<u8> = match mime {
+            "text/plain" => wide_text(std.text.from_utf8_lossy(bytes))
+            "text/html" => cf_html(std.text.from_utf8_lossy(bytes))
+            "image/bmp" => std.slice.to_vec(bytes[std.num.min(BMP_HEAD, bytes.len())..])
+            _ => bytes.clone()
+        }
+        put_windows_format(windows_format(mime), body)?
+    }
+}
+
+priv fn put_windows_format(format: u32, body: [u8]) needs { Sdl } fails { Error } {
+    if !(std.os.target() is .Windows) { return }
+    let memory = Sdl.win_alloc(MOVEABLE, std.num.max(body.len(), 1))
+    if memory == 0 { fail Error { action: "copy", reason: "out of memory" } }
+    let at = Sdl.win_lock(memory)
+    let _ = Sdl.write_mem(at, body, std.ffi.CSize.from_u64(body.len()))
+    let _ = Sdl.win_unlock(memory)
+    // The system owns the memory only once it accepts it.
+    if Sdl.win_set(format, memory) == 0 {
+        let _ = Sdl.win_free(memory)
+        fail Error { action: "copy", reason: "Windows refused the clipboard format" }
+    }
+}
+
+priv fn windows_clipboard_types() -> Vec<str> needs { Sdl } {
+    if !(std.os.target() is .Windows) { return [] }
+    let types: Vec<str> = []
+    if !open_windows_clipboard(0) { return types }
+    defer { let _ = Sdl.win_close() }
+    let format = Sdl.win_next(0)
+    while format != 0 {
+        let mime = windows_mime(format)
+        if mime.contains("/") && !types.contains(mime) { types.push(mime) }
+        format = Sdl.win_next(format)
+    }
+    types
+}
+
+/// Empty for the formats that have no MIME type.
+priv fn windows_mime(format: u32) -> str needs { Sdl } {
+    if !(std.os.target() is .Windows) { return "" }
+    if format == CF_UNICODETEXT { return "text/plain" }
+    if format == CF_DIB { return "image/bmp" }
+    if format == CF_HDROP { return "text/uri-list" }
+    let wide: [u16; 256] = [0; 256]
+    let length = Sdl.win_name(format, mut wide, 256)
+    if length <= 0 { return "" }
+    match std.utf16.utf16_to_utf8_lossy(wide[0..length.to_u64()]) {
+        "HTML Format" => "text/html"
+        "PNG" => "image/png"
+        name => name
+    }
+}
+
+priv fn read_windows_clipboard(mime: str) -> Option<Vec<u8>> needs { Sdl } {
+    if !(std.os.target() is .Windows) { return .None }
+    let format = windows_format(mime)
+    if Sdl.win_has(format) == 0 || !open_windows_clipboard(0) { return .None }
+    defer { let _ = Sdl.win_close() }
+    let memory = Sdl.win_get(format)
+    if memory == 0 { return .None }
+    let at = Sdl.win_lock(memory)
+    if at == 0 { return .None }
+    let bytes = read_bytes(at, Sdl.win_size(memory))
+    let _ = Sdl.win_unlock(memory)
+    .Some(match mime {
+        "text/plain" => str_bytes(narrow_text(bytes))
+        "text/html" => str_bytes(html_fragment(bytes))
+        "image/bmp" => bmp_file(bytes)
+        "text/uri-list" => str_bytes(uri_list(bytes))
+        _ => bytes
+    })
+}
+
+/// UTF-16 with CR LF line ends and a NUL.
+priv fn wide_text(text: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let previous: u16 = 0
+    for unit in std.utf16.utf8_to_utf16(text) {
+        if unit == 10 && previous != 13 { out.push_u16_le(13) }
+        out.push_u16_le(unit)
+        previous = unit
+    }
+    out.push_u16_le(0)
+    out.into_vec()
+}
+
+priv fn narrow_text(bytes: [u8]) -> str {
+    let units: Vec<u16> = []
+    for i in 0..bytes.len() / 2 {
+        let unit = bytes[i * 2].to_u16() | bytes[i * 2 + 1].to_u16() << 8
+        if unit == 0 { break }
+        units.push(unit)
+    }
+    std.utf16.utf16_to_utf8_lossy(units).replace("\r\n", "\n")
+}
+
+/// The CF_HTML envelope: byte offsets of the document and of the copied fragment, as ten digits each.
+priv fn cf_html(html: str) -> Vec<u8> {
+    let before = "<html><body>\r\n<!--StartFragment-->"
+    let after = "<!--EndFragment-->\r\n</body></html>"
+    // "Version:0.9" and four offset lines, with their line ends.
+    let head: u64 = 105
+    let start = head + before.len()
+    let end = start + html.len()
+    str_bytes("Version:0.9\r\nStartHTML:${ten_digits(head)}\r\nEndHTML:${ten_digits(end + after.len())}\r\nStartFragment:${ten_digits(start)}\r\nEndFragment:${ten_digits(end)}\r\n${before}${html}${after}\0")
+}
+
+priv fn ten_digits(n: u64) -> str {
+    let digits = ""
+    std.text.push_u64_pad_start(mut digits, n, 10, std.text.Char('0'))
+    digits
+}
+
+priv fn html_fragment(bytes: [u8]) -> str {
+    let text = std.text.from_utf8_lossy(bytes)
+    let from = html_offset(text, "StartFragment:")
+    let to = html_offset(text, "EndFragment:")
+    if from is .Some(a) && to is .Some(b) && a <= b && b <= bytes.len() { return std.text.from_utf8_lossy(bytes[a..b]) }
+    text
+}
+
+priv fn html_offset(text: str, name: str) -> Option<u64> {
+    let .Ok(at) = try text.find(name) else { return .None }
+    let digits: [u8] = text[at + name.len()..]
+    let value: u64 = 0
+    let seen: u64 = 0
+    while seen < digits.len() && seen < 10 && digits[seen] >= '0' && digits[seen] <= '9' {
+        value = value * 10 + (digits[seen] - '0').to_u64()
+        seen += 1
+    }
+    if seen == 0 { .None } else { .Some(value) }
+}
+
+/// Size of BITMAPFILEHEADER, which `.bmp` files have and CF_DIB lacks.
+priv const BMP_HEAD: u64 = 14
+
+priv fn bmp_file(dib: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    if dib.len() < 40 { return [] }
+    let bits = dib[14].to_u64()
+    let bitfields = dib[16] == 3
+    let used = u32_at(dib, 32).to_u64()
+    let colors = if used == 0 && bits <= 8 { 1u64 << bits } else { used }
+    let header = u32_at(dib, 0).to_u64()
+    let masks: u64 = if bitfields && header == 40 { 12 } else { 0 }
+    out.push_str("BM")
+    out.push_u32_le((BMP_HEAD + dib.len()).to_u32())
+    out.push_u32_le(0)
+    out.push_u32_le((BMP_HEAD + header + masks + colors * 4).to_u32())
+    let file = out.into_vec()
+    file.append_move(std.slice.to_vec(dib))
+    file
+}
+
+/// CF_HDROP: DROPFILES, whose first word is the offset of a list of NUL-ended UTF-16 paths and whose fifth says they are wide.
+priv fn uri_list(drop: [u8]) -> str {
+    let out = ""
+    if drop.len() < 20 || u32_at(drop, 16) == 0 { return out }
+    let at = u32_at(drop, 0).to_u64()
+    let path: Vec<u16> = []
+    while at + 1 < drop.len() {
+        let unit = drop[at].to_u16() | drop[at + 1].to_u16() << 8
+        at += 2
+        if unit != 0 {
+            path.push(unit)
+            continue
+        }
+        if path.is_empty() { break }
+        out.push(file_url(std.utf16.utf16_to_utf8_lossy(path)))
+        out.push("\r\n")
+        path.clear()
+    }
+    out
+}
+
+priv fn u32_at(bytes: [u8], at: u64) -> u32 {
+    bytes[at].to_u32() | bytes[at + 1].to_u32() << 8 | bytes[at + 2].to_u32() << 16 | bytes[at + 3].to_u32() << 24
+}

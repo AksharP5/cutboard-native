@@ -1,0 +1,157 @@
+/// Port of `elementsOverlappingBBox` in `element/src/bounds.ts`.
+namespace shape
+
+/// `BoxSelectionMode`: whether a box takes in what it touches, or only what it holds whole.
+@derive(Copy, Eq, Show)
+pub enum BoxSelectionMode { Contain, Overlap }
+
+@derive(Copy, Eq, Show)
+pub struct OverlapOptions {
+    pub mode: BoxSelectionMode = .Contain
+    /// Leaves out the children of frames that are taken in themselves.
+    pub exclude_elements_in_frames: bool = false
+    /// Whether elements extend by their stroke, as they render.
+    pub include_stroke: bool = true
+    /// Whether an ellipse's wedge counts by what it draws rather than by its whole ellipse.
+    pub by_visible_part: bool = false
+}
+
+/// `shouldIgnoreElementFromSelection`.
+pub fn should_ignore_element_from_selection(e: model.Element) -> bool { e.locked || e.is_bound_to_container() }
+
+/// Those of `elements` in a box, in order. Locked elements and labels are never among them, and groups come whole
+/// or, when contained, not at all.
+pub fn elements_overlapping_bbox(
+    scene: model.Scene,
+    elements: [u64],
+    b: geo.Bounds,
+    options: OverlapOptions,
+    mut cache: BoundsCache,
+) -> Vec<u64> {
+    // Ascending indexes into `elements`.
+    let hits: Vec<u64> = []
+    let frames: Set<str> = Set.new()
+    for k in 0..elements.len() {
+        let i = elements[k]
+        let e = scene.elements[i]
+        if should_ignore_element_from_selection(e) { continue }
+        match overlap_of(e, scene, cached_or_visible_bounds(scene, i, options.by_visible_part, mut cache), b, options) {
+            .None => continue
+            .Some(marks_frame) => {
+                hits.push(k)
+                if options.exclude_elements_in_frames && marks_frame && e.is_frame_like() { frames.insert(e.id.clone()) }
+            }
+        }
+    }
+    if frames.len() > 0 {
+        hits.retain({ k => {
+            if scene.elements[elements[k]].frame_id is .Some(id) { !frames.contains(id) } else { true }
+        } })
+    }
+    match_whole_groups(scene, elements, hits, options.mode)
+}
+
+priv fn cached_or_visible_bounds(scene: model.Scene, i: u64, by_visible_part: bool, mut cache: BoundsCache) -> geo.Bounds {
+    if by_visible_part && scene.elements[i].is_ellipse_arc() { return get_element_visible_bounds(scene.elements[i], scene) }
+    cache.bounds(scene, i)
+}
+
+priv fn clip(a: geo.Bounds, b: geo.Bounds) -> geo.Bounds {
+    geo.Bounds { x1: geo.js.max(a.x1, b.x1), y1: geo.js.max(a.y1, b.y1), x2: geo.js.min(a.x2, b.x2), y2: geo.js.min(a.y2, b.y2) }
+}
+
+/// None unless the box takes in the element, and then whether that hides a frame's children from the selection.
+priv fn overlap_of(e: model.Element, scene: model.Scene, own: geo.Bounds, b: geo.Bounds, options: OverlapOptions) -> Option<bool> {
+    let stroke_width = if options.include_stroke { e.stroke_width } else { 0.0 }
+    let around = pad(own, stroke_width / 2.0)
+    let label: Option<geo.Bounds> = .None
+    if e.ty is .Arrow {
+        if get_bound_text_element(e, scene) is .Some(text) {
+            let at = get_bound_text_element_position(e, text)
+            label = .Some(geo.Bounds { x1: at.x, y1: at.y, x2: at.x + text.width, y2: at.y + text.height })
+        }
+    }
+    // Most of a scene is nowhere near the box.
+    let apart = around.x2 < b.x1 || around.x1 > b.x2 || around.y2 < b.y1 || around.y1 > b.y2
+    if label.is_none() && apart { return .None }
+
+    // Only what a frame leaves visible counts. Arrows, the only elements with a label here, aren't clipped.
+    if get_containing_frame(e, scene) is .Some(frame) {
+        if is_frame_clippable(e, scene) && element_overlaps_with_frame(e, frame, scene) {
+            around = clip(around, get_element_bounds(frame, scene))
+        }
+    }
+    if bounds_contain_bounds(b, if label is .Some(l) { grow(around, l) } else { around }) { return .Some(true) }
+    if options.mode is .Contain { return .None }
+    if label is .Some(l) {
+        if do_bounds_intersect(b, l) { return .Some(false) }
+    }
+    if !do_bounds_intersect(b, around) { return .None }
+    if has_marker_inside(e, scene, b) || crosses_edges(e, scene, b, stroke_width / 2.0) { .Some(true) } else { .None }
+}
+
+/// Whether a point of the path, or the middle of a side, is inside the box.
+priv fn has_marker_inside(e: model.Element, scene: model.Scene, b: geo.Bounds) -> bool {
+    // An ellipse's wedge may not draw those points of its ellipse.
+    if e.is_ellipse_arc() { return false }
+    let spin = rotation(element_center_point(e, scene), e.angle)
+    if e.is_linear() || e.ty is .Freedraw {
+        return e.points.any({ p => point_inside_bounds(spin.apply(geo.pt(e.x + p.x, e.y + p.y)), b) })
+    }
+    let n = get_element_bounds(e, scene, true)
+    let cx = (n.x1 + n.x2) / 2.0
+    let cy = (n.y1 + n.y2) / 2.0
+    // Upstream turns them twice.
+    let markers = [geo.pt(cx, n.y1), geo.pt(n.x2, cy), geo.pt(cx, n.y2), geo.pt(n.x1, cy)]
+    markers[..].any({ p => point_inside_bounds(spin.apply(spin.apply(p)), b) })
+}
+
+priv fn crosses_edges(e: model.Element, scene: model.Scene, b: geo.Bounds, offset: f64) -> bool {
+    let a = geo.pt(b.x1, b.y1)
+    let c = geo.pt(b.x2, b.y2)
+    let edges = [
+        geo.line_segment(a, geo.pt(b.x2, b.y1)),
+        geo.line_segment(geo.pt(b.x2, b.y1), c),
+        geo.line_segment(c, geo.pt(b.x1, b.y2)),
+        geo.line_segment(geo.pt(b.x1, b.y2), a),
+    ]
+    edges[..].any({ edge => intersect_element_with_line_segment(e, scene, edge, offset, true).len() > 0 })
+}
+
+priv fn top_group(e: model.Element) -> Option<view str> {
+    if e.group_ids.len() == 0 { .None } else { .Some(e.group_ids[e.group_ids.len() - 1]) }
+}
+
+/// Completes the outermost groups of the hits when overlapping, and drops the incomplete ones when containing.
+priv fn match_whole_groups(scene: model.Scene, elements: [u64], hits: [u64], mode: BoxSelectionMode) -> Vec<u64> {
+    let touched: Set<str> = Set.new()
+    for k in hits {
+        if top_group(scene.elements[elements[k]]) is .Some(id) {
+            if !touched.contains(id) { touched.insert(id.to_owned()) }
+        }
+    }
+    if touched.len() == 0 { return [elements[k] for k in hits] }
+
+    let whole: Vec<u64> = []
+    let broken: Set<str> = Set.new()
+    let next: u64 = 0
+    for k in 0..elements.len() {
+        if next < hits.len() && hits[next] == k {
+            next += 1
+            whole.push(elements[k])
+            continue
+        }
+        let e = scene.elements[elements[k]]
+        if should_ignore_element_from_selection(e) { continue }
+        if top_group(e) is .Some(id) {
+            if !touched.contains(id) { continue }
+            if mode is .Overlap { whole.push(elements[k]) } else if !broken.contains(id) { broken.insert(id.to_owned()) }
+        }
+    }
+    if broken.len() > 0 {
+        whole.retain({ i => {
+            if top_group(scene.elements[i]) is .Some(id) { !broken.contains(id) } else { true }
+        } })
+    }
+    whole
+}

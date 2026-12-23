@@ -1,0 +1,84 @@
+/// Port of `element/src/distance.ts`.
+namespace shape
+
+/// `distanceToElement`: how far a scene point is from the element's outline. Zero inside the ink of a stroke.
+pub fn distance_to_element(e: model.Element, scene: model.Scene, p: geo.Point) -> f64 {
+    match e.ty {
+        .Line | .Arrow => outline_distance(deconstruct_linear_or_free_draw_element(e), p)
+        .Freedraw => distance_to_free_draw_element(e, p)
+        .Diamond => outline_distance(deconstruct_diamond_element(e), turned_back(e, scene, p))
+        .Ellipse => {
+            if e.is_ellipse_arc() {
+                return outline_distance(deconstruct_ellipse_arc_element(e), turned_back(e, scene, p))
+            }
+            let center = element_center_point(e, scene)
+            geo.ellipse_distance_from_point(geo.point_rotate_rads(p, center, -e.angle), geo.ellipse(center, e.width / 2.0, e.height / 2.0))
+        }
+        _ => {
+            let at = get_text_element_position(e, scene)
+            outline_distance(deconstruct_rectanguloid_at(e, at, 0.0), turned_back(e, scene, p))
+        }
+    }
+}
+
+/// The point turned against the element's rotation, which spares turning its outline.
+priv fn turned_back(e: model.Element, scene: model.Scene, p: geo.Point) -> geo.Point {
+    geo.point_rotate_rads(p, element_center_point(e, scene), -e.angle)
+}
+
+priv fn outline_distance(o: Outline, p: geo.Point) -> f64 {
+    let best = std.f64.INFINITY
+    for l in o.lines { best = geo.js.min(best, geo.distance_to_line_segment(p, l)) }
+    for c in o.curves { best = geo.js.min(best, geo.curve_point_distance(c, p)) }
+    best
+}
+
+priv fn distance_to_free_draw_element(e: model.Element, p: geo.Point) -> f64 {
+    let o = deconstruct_linear_or_free_draw_element(e)
+    if o.lines.len() == 0 { return std.f64.INFINITY }
+    if lines_wind_around(o.lines, p) { return 0.0 }
+    outline_distance(o, p)
+}
+
+/// `polygonIncludesPointNonZero` over a closed chain of segments.
+priv fn lines_wind_around(lines: [geo.LineSegment], p: geo.Point) -> bool {
+    let winding: i64 = 0
+    for l in lines {
+        let a = l.a
+        let b = l.b
+        let side = (b.x - a.x) * (p.y - a.y) - (p.x - a.x) * (b.y - a.y)
+        if a.y <= p.y {
+            if b.y > p.y && side > 0.0 { winding += 1 }
+        } else if b.y <= p.y && side < 0.0 {
+            winding -= 1
+        }
+    }
+    winding != 0
+}
+
+/// The point on the outline of an ellipse's wedge that is closest to `p`.
+pub fn get_closest_point_on_ellipse_arc_outline(e: model.Element, scene: model.Scene, p: geo.Point) -> geo.Point {
+    let center = element_center_point(e, scene)
+    let target = geo.point_rotate_rads(p, center, -e.angle)
+    let outline = deconstruct_ellipse_arc_element(e)
+    let best = geo.Point.ZERO
+    let best_distance = std.f64.INFINITY
+    for edge in outline.lines {
+        let t = geo.line_segment_closest_parameter(target, edge)
+        let q = geo.pt(edge.a.x + (edge.b.x - edge.a.x) * t, edge.a.y + (edge.b.y - edge.a.y) * t)
+        let d = geo.point_distance(q, target)
+        if d < best_distance {
+            best = q
+            best_distance = d
+        }
+    }
+    for c in outline.curves {
+        let q = geo.curve_closest_point(c, target)
+        let d = geo.point_distance(q, target)
+        if d < best_distance {
+            best = q
+            best_distance = d
+        }
+    }
+    geo.point_rotate_rads(best, center, e.angle)
+}

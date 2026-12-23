@@ -1,0 +1,114 @@
+namespace typeface
+
+priv fn strings(n: std.json.DocNode) -> Vec<str> fails { NotFound } {
+    let out: Vec<str> = []
+    for i in 0..n.len() { out.push(text_of(item(n, i)?)) }
+    out
+}
+
+test "wrapping breaks where upstream does in Chromium" {
+    provide { std.sys.SystemFs } {
+        let doc = std.json.Doc.parse(fixture("wraps")?)?
+        let fonts = test_fonts()?
+        defer fonts.close()
+        let report = Report {}
+        let root = doc.root()
+        for i in 0..root.len() {
+            let c = item(root, i)?
+            let text = text_of(field(c, "text")?)
+            let font = Font { family: num(c, "family").to_u32(), size: num(c, "size") }
+            let named = text_of(field(c, "max")?)
+            let max = if named == "Infinity" { std.f64.INFINITY } else if named == "-1" { -1.0 } else { num(c, "max") }
+            let lines = get_wrapped_text_lines(mut fonts, text, font, max)
+            let expected = strings(field(c, "lines")?)?
+            let found = [line.text.clone() for line in lines]
+            if found != expected {
+                note(mut report, "${i} family ${font.family} ${font.size}px in ${max}: ${found} not ${expected}")
+                continue
+            }
+            if wrap_text(mut fonts, text, font, max) != std.text.join(expected, "\n") { note(mut report, "${i} wrap_text") }
+            let ranges = field(c, "ranges")?
+            for j in 0..ranges.len() {
+                let offset = if j % 2 == 0 { lines[j / 2].start } else { lines[j / 2].end }
+                if offset != number_of(item(ranges, j)?).to_u64() { note(mut report, "${i} range ${j}: ${offset}") }
+            }
+        }
+        assert "${report.wrong} of ${root.len()}${report.sample}" == "0 of ${root.len()}"
+    }
+}
+
+test "tokens match upstream's" {
+    provide { std.sys.SystemFs } {
+        let doc = std.json.Doc.parse(fixture("tokens")?)?
+        let report = Report {}
+        let root = doc.root()
+        for i in 0..root.len() {
+            let c = item(root, i)?
+            let found = parse_tokens(text_of(field(c, "text")?))
+            let expected = strings(field(c, "tokens")?)?
+            if found != expected { note(mut report, "${found} not ${expected}") }
+        }
+        assert "${report.wrong} of ${root.len()}${report.sample}" == "0 of ${root.len()}"
+    }
+}
+
+test "texts are as large as upstream measures them" {
+    provide { std.sys.SystemFs } {
+        let doc = std.json.Doc.parse(fixture("measured")?)?
+        let fonts = test_fonts()?
+        defer fonts.close()
+        let root = doc.root()
+        for i in 0..root.len() {
+            let c = item(root, i)?
+            let font = Font { family: num(c, "family").to_u32(), size: num(c, "size") }
+            let size = measure_text(mut fonts, text_of(field(c, "text")?), font, num(c, "lineHeight"))
+            assert (size.width - num(c, "width")).abs() < 0.01 && size.height == num(c, "height")
+            assert (get_min_text_element_width(mut fonts, font) - num(c, "minElement")).abs() < 0.01
+            clear_char_widths(mut fonts, font)
+            assert (get_approx_min_line_width(mut fonts, font) - num(c, "approx")).abs() < 0.01
+            let _ = char_width(mut fonts, "W", font)
+            let _ = char_width(mut fonts, "i", font)
+            assert (get_max_char_width(fonts, font) - num(c, "maxChar")).abs() < 0.01
+        }
+    }
+}
+
+priv fn style_of(marker: ListMarker) -> str {
+    let kind = match marker.kind { .Decimal => "decimal", .Alpha => "alpha", .Roman => "roman" }
+    let affixes = match marker.affix { 0 => "", '.' => ".", ')' => ")", '(' => "()", _ => "[]" }
+    "${kind}${if marker.is_upper_case { "-upper" } else { "" }}${affixes}"
+}
+
+test "list markers match upstream's" {
+    provide { std.sys.SystemFs } {
+        let doc = std.json.Doc.parse(fixture("list_markers")?)?
+        let root = doc.root()
+        for i in 0..root.len() {
+            let c = item(root, i)?
+            let text = text_of(field(c, "text")?)
+            let expected = field(c, "marker")?
+            let found = get_list_item_marker(text)
+            assert "${text}: ${found is .Some(_)}" == "${text}: ${!expected.is_null()}"
+            let .Some(marker) = found else { continue }
+            assert marker.index == number_of(item(expected, 0)?).to_u64() && marker.length == number_of(item(expected, 1)?).to_u64()
+            assert style_of(marker) == text_of(item(expected, 4)?)
+            assert marker.ordinal == number_of(item(expected, 5)?).to_u32()
+            assert marker.content_index == number_of(item(expected, 6)?).to_u64()
+            let next = field(c, "next")?
+            let step: [u32; 3] = [1, 2, 10]
+            for j in 0..3u64 {
+                assert (renumber_list_marker(text, marker, marker.ordinal + step[j]) ?? "none") == (item(next, j)?.as_str() ?? "none")
+            }
+        }
+    }
+}
+
+test "duplicated list items count on from the highest" {
+    let advance = advance_list_markers([.Some("3."), .Some("1."), .Some("a)")])
+    let texts = [x.text.clone() for x in advance]
+    assert texts == ["4.", "5.", "b)"]
+    assert advance_list_markers([.Some("1. foo"), .Some("2. bar")]).is_empty()
+    assert advance_list_markers([.Some("1. foo"), .None]).is_empty()
+    let one = advance_list_markers([.Some("9. foo")])
+    assert one[0].text == "10. foo" && one[0].content_start == 4
+}

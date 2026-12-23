@@ -1,0 +1,167 @@
+/// What of the app state is saved, following `APP_STATE_STORAGE_CONF` in `excalidraw/appState.ts`: a few keys go into
+/// documents, most into local storage, and those of the gesture in progress nowhere. Keys come in the order of
+/// `getDefaultAppState`.
+namespace model
+
+priv fn put<T: std.Json>(mut o: std.json.ObjectBuilder, key: str, x: T) {
+    o.push(key, std.json.Value.parse(std.json.encode(x)) ?? .Null)
+}
+
+priv fn put_name(mut o: std.json.ObjectBuilder, key: str, name: Option<str>) { put(mut o, key, name) }
+
+/// An id set as `{id: true}`.
+priv fn id_set(ids: Set<str>) -> std.json.Value {
+    let o = std.json.object()
+    for id in ids.items_view() { o.push(id, .Bool { value: true }) }
+    o.finish()
+}
+
+priv fn font_family_value(f: FontFamily) -> std.json.Value {
+    match f {
+        .BuiltIn(n) => std.json.Value.from_u64(n.to_u64())
+        .Custom(name) => .Str { value: name.clone() }
+    }
+}
+
+/// `cleanAppStateForExport`: what an `.excalidraw` file keeps.
+pub fn AppState.clean_for_export(s: AppState) -> std.json.Value {
+    let o = std.json.object()
+    put(mut o, "gridSize", s.grid_size)
+    put(mut o, "gridStep", s.grid_step)
+    put(mut o, "gridModeEnabled", s.grid_mode_enabled)
+    put(mut o, "viewBackgroundColor", s.view_background_color)
+    o.push("lockedMultiSelections", id_set(s.locked_multi_selections))
+    o.finish()
+}
+
+/// `clearAppStateForLocalStorage`: what the app keeps between runs. `restore_app_state` reads it back.
+pub fn AppState.clear_for_local_storage(s: AppState) -> std.json.Value {
+    let o = std.json.object()
+    put(mut o, "showWelcomeScreen", s.show_welcome_screen)
+    put(mut o, "theme", s.theme)
+    put(mut o, "currentItemBackgroundColor", s.current_item_background_color)
+    put_name(mut o, "currentItemEndArrowhead", arrowhead_name(s.current_item_end_arrowhead))
+    put(mut o, "currentItemFillStyle", s.current_item_fill_style.name())
+    o.push("currentItemFontFamily", font_family_value(s.current_item_font_family))
+    put(mut o, "currentItemFontSize", s.current_item_font_size)
+    put(mut o, "currentItemOpacity", s.current_item_opacity)
+    put(mut o, "currentItemRoughness", s.current_item_roughness)
+    put(mut o, "currentItemStrokeVariability", s.current_item_stroke_variability.name())
+    put_name(mut o, "currentItemStartArrowhead", arrowhead_name(s.current_item_start_arrowhead))
+    put(mut o, "currentItemStrokeColor", s.current_item_stroke_color)
+    put(mut o, "currentItemStickynoteStrokeColor", s.current_item_stickynote_stroke_color)
+    put(mut o, "currentItemStickynoteBackgroundColor", s.current_item_stickynote_background_color)
+    put(mut o, "currentItemRoundness", s.current_item_roundness)
+    put(mut o, "currentItemArrowType", s.current_item_arrow_type.name())
+    put(mut o, "currentItemStrokeStyle", s.current_item_stroke_style.name())
+    put(mut o, "currentItemStrokeWidthKey", s.current_item_stroke_width_key.name())
+    put(mut o, "currentItemTextAlign", s.current_item_text_align.name())
+    put(mut o, "cursorButton", s.cursor_button)
+    put(mut o, "editingGroupId", s.editing_group_id)
+    o.push("activeTool", active_tool_value(s.active_tool))
+    let preferred = std.json.object()
+    put(mut preferred, "type", if s.preferred_selection_tool.lasso { ToolType.Lasso } else { ToolType.Selection })
+    put(mut preferred, "initialized", s.preferred_selection_tool.initialized)
+    o.push("preferredSelectionTool", preferred.finish())
+    put(mut o, "penMode", s.pen_mode)
+    put(mut o, "penDetected", s.pen_detected)
+    put(mut o, "exportBackground", s.export_background)
+    put(mut o, "exportScale", s.export_scale)
+    put(mut o, "exportEmbedScene", s.export_embed_scene)
+    put(mut o, "exportFileType", s.export_file_type)
+    put(mut o, "exportWithDarkMode", s.export_with_dark_mode)
+    put(mut o, "gridSize", s.grid_size)
+    put(mut o, "gridStep", s.grid_step)
+    put(mut o, "gridModeEnabled", s.grid_mode_enabled)
+    put(mut o, "isBindingEnabled", s.is_binding_enabled)
+    put(mut o, "bindingPreference", s.binding_preference)
+    put(mut o, "isMidpointSnappingEnabled", s.is_midpoint_snapping_enabled)
+    put(mut o, "showHints", s.show_hints)
+    put(mut o, "splitOnPaste", s.split_on_paste)
+    put(mut o, "inputDevice", s.input_device)
+    put(mut o, "defaultSidebarDockedPreference", s.default_sidebar_docked_preference)
+    put(mut o, "lastPointerDownWith", s.last_pointer_down_with)
+    put(mut o, "minimapEnabled", s.minimap_enabled)
+    put(mut o, "name", s.name)
+    put(mut o, "openMenu", s.open_menu)
+    o.push("openSidebar", open_sidebar_value(s.open_sidebar))
+    o.push("previousSelectedElementIds", id_set(s.previous_selected_element_ids))
+    put(mut o, "scrolledOutside", s.scrolled_outside)
+    put(mut o, "scrollX", s.scroll_x)
+    put(mut o, "scrollY", s.scroll_y)
+    o.push("selectedElementIds", id_set(s.selected_element_ids))
+    o.push("selectedGroupIds", id_set(s.selected_group_ids))
+    put(mut o, "shouldCacheIgnoreZoom", s.should_cache_ignore_zoom)
+    put(mut o, "stats", s.stats)
+    put(mut o, "viewBackgroundColor", s.view_background_color)
+    put(mut o, "zenModeEnabled", s.zen_mode_enabled)
+    let zoom = std.json.object()
+    put(mut zoom, "value", s.zoom)
+    o.push("zoom", zoom.finish())
+    if s.selected_linear_element is .Some(editor) {
+        o.push("selectedLinearElement", linear_editor_value(editor))
+    } else {
+        o.push("selectedLinearElement", .Null)
+    }
+    put(mut o, "objectsSnapModeEnabled", s.objects_snap_mode_enabled)
+    o.push("lockedMultiSelections", id_set(s.locked_multi_selections))
+    put(mut o, "bindMode", s.bind_mode.name())
+    put(mut o, "boxSelectionMode", s.box_selection_mode)
+    let picks = std.json.object()
+    put(mut picks, "elementStroke", s.color_top_picks.element_stroke)
+    put(mut picks, "elementBackground", s.color_top_picks.element_background)
+    put(mut picks, "bucketFill", s.color_top_picks.bucket_fill)
+    put(mut picks, "stickyNoteStroke", s.color_top_picks.sticky_note_stroke)
+    put(mut picks, "stickyNoteBackground", s.color_top_picks.sticky_note_background)
+    o.push("colorTopPicks", picks.finish())
+    if s.font_top_picks is .Some(fonts) {
+        let list = std.buf.new<std.json.Value>()
+        for f in fonts { list.push(font_family_value(f)) }
+        o.push("fontTopPicks", .List { items: list })
+    } else {
+        o.push("fontTopPicks", .Null)
+    }
+    o.finish()
+}
+
+priv fn arrowhead_name(head: Option<Arrowhead>) -> Option<str> {
+    match head {
+        .Some(h) => .Some(h.name())
+        .None => .None
+    }
+}
+
+priv fn active_tool_value(tool: ActiveTool) -> std.json.Value {
+    let o = std.json.object()
+    put(mut o, "type", tool.ty)
+    o.push("customType", .Null)
+    put(mut o, "locked", tool.locked)
+    put(mut o, "fromSelection", tool.from_selection)
+    if tool.last_active_tool is .Some(ty) {
+        let last = std.json.object()
+        put(mut last, "type", ty)
+        last.push("customType", .Null)
+        o.push("lastActiveTool", last.finish())
+    } else {
+        o.push("lastActiveTool", .Null)
+    }
+    o.finish()
+}
+
+priv fn open_sidebar_value(sidebar: Option<OpenSidebar>) -> std.json.Value {
+    let .Some(open) = sidebar else { return .Null }
+    let o = std.json.object()
+    put(mut o, "name", DEFAULT_SIDEBAR_NAME)
+    if open.tab is .Some(tab) { put(mut o, "tab", tab) }
+    o.finish()
+}
+
+/// The parts of the editor that outlive a gesture; `restore_app_state` starts the rest over.
+priv fn linear_editor_value(editor: LinearElementEditor) -> std.json.Value {
+    let o = std.json.object()
+    put(mut o, "elementId", editor.element_id)
+    put(mut o, "selectedPointsIndices", editor.selected_points_indices)
+    put(mut o, "elbowed", editor.elbowed)
+    put(mut o, "isEditing", editor.is_editing)
+    o.finish()
+}

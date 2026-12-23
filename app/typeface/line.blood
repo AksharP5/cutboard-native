@@ -1,0 +1,484 @@
+/// From a line of text to glyphs in place: splits it by script, direction and emoji, and shapes each piece in the
+/// first font that has it. Follows Blink's `HarfBuzzShaper` and `RunSegmenter`.
+namespace typeface
+
+/// Characters shaped together.
+@derive(Copy)
+priv struct Item {
+    from: u64
+    to: u64
+    script: u32
+    is_emoji: bool
+}
+
+/// Shapes `text` into `fonts.line` and returns its width. The text is one line; a line break in it is a space.
+priv fn shape_line(mut fonts: Fonts, text: str, font: Font, is_rtl: bool) -> f64 {
+    fonts.line.clear()
+    let stack = fonts.stack(font.family)
+    let kerns_spaces = fonts.stacks[stack].faces[0] == LIBERATION_SANS.first
+    let pen: i64 = 0
+    if !is_rtl && !may_be_rtl(text) {
+        let start: u64 = 0
+        while start < text.len() {
+            let end = word_end(text, start, kerns_spaces)
+            shape_word(mut fonts, text, start, end, false, stack, font.size, mut pen)
+            start = end
+        }
+        return pen.to_f64() / 65536.0
+    }
+    let runs = bidi_runs(text, is_rtl)
+    for run in runs {
+        let words: Vec<(u64, u64)> = []
+        let start = run.from
+        while start < run.to {
+            let end = std.num.min(word_end(text, start, kerns_spaces), run.to)
+            words.push((start, end))
+            start = end
+        }
+        if run.is_rtl { words.reverse() }
+        for word in words { shape_word(mut fonts, text, word.0, word.1, run.is_rtl, stack, font.size, mut pen) }
+    }
+    pen.to_f64() / 65536.0
+}
+
+/// A browser shapes text a word at a time, so nothing kerns or joins with a space, unless the family's main font has
+/// kerning for spaces. Ideographs are words of their own with the punctuation after them. Answers where the word
+/// starting at byte `start` ends.
+priv fn word_end(text: str, start: u64, kerns_spaces: bool) -> u64 {
+    if kerns_spaces { return text.len() }
+    let bytes: [u8] = text
+    if is_ascii_space(bytes[start]) { return start + 1 }
+    let first = char_from(text, start)
+    let is_ideograph = first >= 0x2E80 && script_of(first) == SCRIPT_HANI
+    let at = start + char_len(first)
+    while at < bytes.len() {
+        let b = bytes[at]
+        if b < 0x80 && !is_ideograph {
+            if is_ascii_space(b) { return at }
+            at += 1
+            continue
+        }
+        if is_ascii_space(b) { return at }
+        let c = char_from(text, at)
+        if c >= 0x2E80 || is_ideograph {
+            let script = script_of(c)
+            if script == SCRIPT_HANI || is_ideograph && script > SCRIPT_ZZZZ { return at }
+        }
+        at += char_len(c)
+    }
+    at
+}
+
+@inline priv fn is_ascii_space(b: u8) -> bool { b == ' ' || b >= 9 && b <= 13 }
+
+/// The width of text that runs left to right, in 1/65536 pixel, from the widths of its words.
+priv fn measure_words(mut fonts: Fonts, text: str, font: Font) -> i64 {
+    let bytes: [u8] = text
+    let seed = font.size.to_bits() ^ (font.family.to_u64() << 1) ^ (fonts.epoch << 40)
+    let stack = fonts.stack(font.family)
+    let kerns_spaces = fonts.stacks[stack].faces[0] == LIBERATION_SANS.first
+    let total: i64 = 0
+    let start: u64 = 0
+    while start < bytes.len() {
+        let end = word_end(text, start, kerns_spaces)
+        let key = std.num.max(std.hash.wyhash(bytes[start..end], seed), 1)
+        let slot = key & (WIDTHS - 1)
+        let known = fonts.widths[slot]
+        if known.key == key {
+            total += known.width
+        } else {
+            let width: i64 = 0
+            fonts.line.clear()
+            shape_word(mut fonts, text, start, end, false, stack, font.size, mut width)
+            fonts.widths[slot] = Width { key, width }
+            total += width
+        }
+        start = end
+    }
+    total
+}
+
+/// Shapes bytes `start..end`, one word in one direction, and adds its width to `pen`.
+priv fn shape_word(
+    mut fonts: Fonts, text: str, start: u64, end: u64, is_rtl: bool, stack: u64, size: f64, mut pen: i64,
+) {
+    read_chars(mut fonts.chars, text, start, end)
+    split_items(mut fonts.items, fonts.chars)
+    let count = fonts.items.len()
+    for i in 0..count {
+        let item = fonts.items[if is_rtl { count - 1 - i } else { i }]
+        shape_item(mut fonts, item, item.from, item.to, stack, 0, size, is_rtl, mut pen)
+    }
+}
+
+/// Decodes bytes `start..end`.
+priv fn read_chars(mut out: Vec<Glyph>, text: str, start: u64, end: u64) {
+    out.clear()
+    let at = start
+    let has_complex = false
+    while at < end {
+        let c = char_from(text, at)
+        out.push(make_glyph(if c >= 9 && c <= 13 { 0x20 } else { c }, at.to_u32()))
+        at += char_len(c)
+        if c >= 0x300 { has_complex = true }
+    }
+    if has_complex { form_clusters(mut out) }
+}
+
+/// Whether the text has anything that makes a line run right to left.
+priv fn may_be_rtl(text: str) -> bool {
+    let bytes: [u8] = text
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b < 0xD6 { continue }
+        if b < 0xE0 { return true }
+        if (b == 0xE0 || b == 0xE2 || b == 0xEF || b == 0xF0) && is_rtl_trigger(char_from(text, i)) { return true }
+    }
+    false
+}
+
+@inline
+priv fn is_rtl_trigger(cp: u32) -> bool {
+    cp < 0x900 || cp >= 0x200F && cp <= 0x202E || cp >= 0x2066 && cp <= 0x2069 || cp >= 0xFB1D && cp <= 0xFDFF
+        || cp >= 0xFE70 && cp <= 0xFEFF || cp >= 0x10800 && cp <= 0x10FFF || cp >= 0x1E800 && cp <= 0x1EFFF
+}
+
+/// Gives the characters of one grapheme one cluster, so a font either draws all of it or none.
+priv fn form_clusters(mut chars: Vec<Glyph>) {
+    for i in 1..chars.len() {
+        if continues_cluster(chars, i) { chars[i].cluster = chars[i - 1].cluster }
+    }
+}
+
+priv fn continues_cluster(chars: Vec<Glyph>, i: u64) -> bool {
+    let cp = chars[i].cp
+    if cp < 0x300 { return false }
+    let previous = chars[i - 1].cp
+    if chars[i].has(IS_UNICODE_MARK | IS_ZWJ) || cp >= 0x1F3FB && cp <= 0x1F3FF || cp >= 0xE0020 && cp <= 0xE007F
+        || cp == 0xFF9E || cp == 0xFF9F { return true }
+    if is_regional(cp) && is_regional(previous) {
+        let count: u64 = 0
+        while count < i && is_regional(chars[i - 1 - count].cp) { count += 1 }
+        return count % 2 == 1
+    }
+    previous == 0x200D && props(cp).is_pictographic()
+}
+
+@inline priv fn is_regional(cp: u32) -> bool { cp >= 0x1F1E6 && cp <= 0x1F1FF }
+
+@inline
+priv fn script_of(cp: u32) -> u32 {
+    if cp < 0x250 {
+        return if cp >= 'a' && cp <= 'z' || cp >= 'A' && cp <= 'Z' || cp >= 0xC0 && cp != 0xD7 && cp != 0xF7 || cp == 0xAA
+            || cp == 0xBA { SCRIPT_LATN } else { SCRIPT_ZYYY }
+    }
+    let script = props(cp).script()
+    // Chinese and Japanese mix these freely, and fonts give them the same features.
+    if script == SCRIPT_HIRA || script == SCRIPT_KANA || script == SCRIPT_BOPO { SCRIPT_HANI } else { script }
+}
+
+/// Splits into stretches of one script. Shared characters go with what is before them, or after them at the start,
+/// and a closing bracket with its opening one.
+priv fn split_items(mut items: Vec<Item>, chars: Vec<Glyph>) {
+    items.clear()
+    let from: u64 = 0
+    let script = SCRIPT_ZYYY
+    let is_emoji = false
+    let brackets: Vec<(u32, u32)> = []
+    let at: u64 = 0
+    while at < chars.len() {
+        let emoji_end = if chars[at].cp < 0x203C && !is_keycap_base(chars[at].cp) { at } else { emoji_run_end(chars, at) }
+        let here_emoji = emoji_end > at
+        let own = if here_emoji { SCRIPT_ZYYY } else { script_of(chars[at].cp) }
+        if own == SCRIPT_ZYYY && !here_emoji && chars[at].cp != 0x20 {
+            if position_u32(BRACKETS, chars[at].cp) is .Some(i) {
+                if BRACKET_OPENS[i] {
+                    if brackets.len() < 32 { brackets.push((BRACKET_PARTNER[i], script)) }
+                } else {
+                    let j = brackets.len()
+                    while j > 0 && brackets[j - 1].0 != chars[at].cp { j -= 1 }
+                    if j > 0 {
+                        own = brackets[j - 1].1
+                        brackets.truncate(j - 1)
+                    }
+                }
+            }
+        }
+        let is_shared = own <= SCRIPT_ZZZZ
+        if at > from && (here_emoji != is_emoji || !is_shared && script > SCRIPT_ZZZZ && own != script) {
+            items.push(Item { from, to: at, script, is_emoji })
+            from = at
+        }
+        is_emoji = here_emoji
+        if !is_shared {
+            if script <= SCRIPT_ZZZZ {
+                for b in mut brackets { b.1 = own }
+            }
+            script = own
+        }
+        at = if here_emoji { emoji_end } else { at + 1 }
+    }
+    items.push(Item { from, to: chars.len(), script, is_emoji })
+}
+
+@inline priv fn is_keycap_base(cp: u32) -> bool { cp >= '0' && cp <= '9' || cp == '#' || cp == '*' }
+
+/// Where the emoji sequence starting at `at` ends, or `at` when what starts there is shown as text.
+priv fn emoji_run_end(chars: Vec<Glyph>, at: u64) -> u64 {
+    let cp = chars[at].cp
+    let next = if at + 1 < chars.len() { chars[at + 1].cp } else { 0 }
+    if is_keycap_base(cp) {
+        if next == 0x20E3 { return at + 2 }
+        return if next == 0xFE0F && at + 2 < chars.len() && chars[at + 2].cp == 0x20E3 { at + 3 } else { at }
+    }
+    if is_regional(cp) { return if is_regional(next) { at + 2 } else { at } }
+    let end = emoji_element_end(chars, at)
+    if end == at { return at }
+    let joined = false
+    while end + 1 < chars.len() && chars[end].cp == 0x200D {
+        let after = emoji_element_end(chars, end + 1)
+        if after == end + 1 { break }
+        end = after
+        joined = true
+    }
+    let p = props(cp)
+    if joined || next == 0xFE0F || p.is_emoji_presentation() && next != 0xFE0E || end > at + 1 && next != 0xFE0E { end } else { at }
+}
+
+priv fn emoji_element_end(chars: Vec<Glyph>, at: u64) -> u64 {
+    let p = props(chars[at].cp)
+    if !p.is_emoji() && !p.is_pictographic() { return at }
+    let end = at + 1
+    if end < chars.len() && chars[end].cp == 0xFE0F {
+        end += 1
+        return if end < chars.len() && chars[end].cp == 0x20E3 { end + 1 } else { end }
+    }
+    if end < chars.len() && props(chars[end].cp).is_emoji_modifier() { return end + 1 }
+    while end < chars.len() && chars[end].cp >= 0xE0020 && chars[end].cp <= 0xE007F { end += 1 }
+    end
+}
+
+/// The face to try at a place in the search: emoji fonts first for emoji, then the family's own fonts, then those
+/// for anything else.
+pub fn Fonts.candidate(fonts: Fonts, is_emoji: bool, stack: u64, place: u64) -> Option<u32> {
+    let at = place
+    if is_emoji {
+        if at == 0 { return fonts.emoji }
+        at -= 1
+    }
+    let own = fonts.stacks[stack].faces.len()
+    if at < own { return .Some(fonts.stacks[stack].faces[at]) }
+    at -= own
+    if at < fonts.system.len() { return .Some(fonts.system[at]) }
+    if at == fonts.system.len() { return fonts.emoji }
+    if at == fonts.system.len() + 1 { return .Some(NOTO_EMOJI.first) }
+    .None
+}
+
+pub fn Fonts.candidates(fonts: Fonts, is_emoji: bool, stack: u64) -> u64 {
+    (if is_emoji { 1 } else { 0 }) + fonts.stacks[stack].faces.len() + fonts.system.len() + 2
+}
+
+/// Shapes characters `from..to` in the first font from `start` on that has any of them, and hands what it lacks to
+/// the ones after.
+priv fn shape_item(
+    mut fonts: Fonts, item: Item, from: u64, to: u64, stack: u64, start: u64, size: f64, is_rtl: bool, mut pen: i64,
+) {
+    let count = fonts.candidates(item.is_emoji, stack)
+    let place = start
+    while place < count {
+        if fonts.candidate(item.is_emoji, stack, place) is .Some(face) && fonts.may_have(face, from, to) { break }
+        place += 1
+    }
+    let is_last = place >= count
+    let face = LIBERATION_SANS.first
+    if is_last {
+        // Nothing has these characters: the font tried first shows its box for them.
+        fonts.is_missing = true
+        for i in 0..count {
+            if fonts.candidate(item.is_emoji, stack, i) is .Some(tried) && tried != XIAOLAI.first && is_meant_for(tried, fonts.chars, 0, fonts.chars.len()) {
+                face = tried
+                break
+            }
+        }
+    } else if fonts.candidate(item.is_emoji, stack, place) is .Some(found) {
+        face = found
+    }
+    fonts.open_face(face)
+    let plan = fonts.plan(face, item.script, is_rtl)
+    fonts.buffer.reset(item.script, is_rtl)
+    for i in from..to { fonts.buffer.glyphs.push(fonts.chars[i]) }
+    if fonts.plans[plan].shaper == .Arabic {
+        fonts.buffer.before = joining_neighbour(fonts.chars, from, false)
+        fonts.buffer.after = joining_neighbour(fonts.chars, to, true)
+    }
+    let f = face.to_u64()
+    let file = fonts.faces[f].file.to_u64()
+    shape_run(fonts.files[file].view_of(), mut fonts.faces[f], fonts.plans[plan], mut fonts.buffer, mut fonts.spare)
+    if is_last || !fonts.buffer.glyphs.any({ g => g.id == 0 && !is_invisible(g) }) {
+        place_run(mut fonts, face, size, 0, fonts.buffer.glyphs.len(), mut pen)
+        return
+    }
+    let glyphs: Vec<Glyph> = []
+    std.mem.swap(mut fonts.buffer.glyphs, mut glyphs)
+    // Whole clusters go to the next font, neighbours together.
+    let i: u64 = 0
+    while i < glyphs.len() {
+        let missing = is_cluster_missing(glyphs, i)
+        let end = i
+        while end < glyphs.len() && is_cluster_missing(glyphs, end) == missing { end = cluster_end(glyphs, end) }
+        if missing {
+            let first = glyphs[if is_rtl { end - 1 } else { i }].cluster
+            let low = char_at(fonts.chars, from, to, first)
+            let high = to
+            if is_rtl && i > 0 { high = char_at(fonts.chars, from, to, glyphs[i - 1].cluster) }
+            if !is_rtl && end < glyphs.len() { high = char_at(fonts.chars, from, to, glyphs[end].cluster) }
+            shape_item(mut fonts, item, low, high, stack, place + 1, size, is_rtl, mut pen)
+        } else {
+            fonts.buffer.glyphs.clear()
+            for j in i..end { fonts.buffer.glyphs.push(glyphs[j]) }
+            let n = fonts.buffer.glyphs.len()
+            place_run(mut fonts, face, size, 0, n, mut pen)
+        }
+        i = end
+    }
+}
+
+@inline priv fn is_invisible(g: Glyph) -> bool { g.has(IS_IGNORABLE) && !g.has(IS_SUBSTITUTED) }
+
+priv fn cluster_end(glyphs: Vec<Glyph>, at: u64) -> u64 {
+    let end = at + 1
+    while end < glyphs.len() && glyphs[end].cluster == glyphs[at].cluster { end += 1 }
+    end
+}
+
+priv fn is_cluster_missing(glyphs: Vec<Glyph>, at: u64) -> bool {
+    for i in at..cluster_end(glyphs, at) {
+        if glyphs[i].id == 0 && !is_invisible(glyphs[i]) { return true }
+    }
+    false
+}
+
+/// The first character of `from..to` at or after a byte offset.
+priv fn char_at(chars: Vec<Glyph>, from: u64, to: u64, cluster: u32) -> u64 {
+    let low = from
+    let high = to
+    while low < high {
+        let middle = (low + high) / 2
+        if chars[middle].cluster < cluster { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+/// Whether a face's `unicode-range` has any of the characters. Those that are never drawn don't ask for a font.
+priv fn is_meant_for(face: u32, chars: Vec<Glyph>, from: u64, to: u64) -> bool {
+    if face >= BUNDLED_FACES { return true }
+    let first = RANGE_STARTS[face.to_u64()]
+    let end = RANGE_STARTS[face.to_u64() + 1]
+    if first == end { return true }
+    let is_visible = false
+    for i in from..to {
+        if chars[i].has(IS_IGNORABLE) { continue }
+        is_visible = true
+        if in_ranges(chars[i].cp, first, end) { return true }
+    }
+    !is_visible
+}
+
+priv fn in_ranges(cp: u32, first: u64, end: u64) -> bool {
+    let low = first
+    let high = end
+    while low < high {
+        let middle = (low + high) / 2
+        if RANGE_LAST[middle] < cp { low = middle + 1 } else { high = middle }
+    }
+    low < end && RANGE_FIRST[low] <= cp
+}
+
+/// Whether shaping `from..to` in a face can draw any of it.
+pub fn Fonts.may_have(mut fonts: Fonts, face: u32, from: u64, to: u64) -> bool {
+    if !is_meant_for(face, fonts.chars, from, to) { return false }
+    fonts.open_face(face)
+    let f = face.to_u64()
+    let file = fonts.faces[f].file.to_u64()
+    has_any(fonts.files[file].view_of(), mut fonts.faces[f], fonts.chars, from, to, face == XIAOLAI.first)
+}
+
+priv fn has_any(d: [u8], mut f: Face, chars: Vec<Glyph>, from: u64, to: u64, is_exact: bool) -> bool {
+    let is_visible = false
+    for i in from..to {
+        if chars[i].has(IS_IGNORABLE) { continue }
+        is_visible = true
+        if f.cached_glyph(d, chars[i].cp) != 0 { return true }
+        // A font may lack a letter but have its parts, or a space it can make from its own.
+        let cp = chars[i].cp
+        // Xiaolai's `unicode-range` is just what it has.
+        if cp < 0xA0 || is_exact { continue }
+        if space_kind(cp) != 0 && f.cached_glyph(d, 0x20) != 0 || has_parts(d, mut f, cp) { return true }
+        if cp == 0x2011 && f.glyph(d, 0x2010) != 0 { return true }
+    }
+    !is_visible
+}
+
+priv fn has_parts(d: [u8], mut f: Face, cp: u32) -> bool {
+    let .Some((first, _)) = decompose_pair(cp) else { return false }
+    f.cached_glyph(d, first) != 0 || has_parts(d, mut f, first)
+}
+
+pub fn Fonts.open_face(mut fonts: Fonts, face: u32) {
+    let f = face.to_u64()
+    if fonts.faces[f].is_open { return }
+    let file = fonts.faces[f].file.to_u64()
+    fonts.faces[f].open(fonts.files[file].view_of())
+}
+
+/// The closest character outside a run that takes part in joining, 0 for none. HarfBuzz looks five back.
+priv fn joining_neighbour(chars: Vec<Glyph>, at: u64, forward: bool) -> u32 {
+    let i = at
+    for _ in 0..5 {
+        if forward && i >= chars.len() || !forward && i == 0 { return 0 }
+        let cp = chars[if forward { i } else { i - 1 }].cp
+        if joining_column(cp) is .Some(_) { return cp }
+        if forward { i += 1 } else { i -= 1 }
+    }
+    0
+}
+
+/// Adds shaped glyphs to the line. Distances round as Skia and HarfBuzz round them, to 1/65536 pixel.
+priv fn place_run(mut fonts: Fonts, face: u32, size: f64, from: u64, to: u64, mut pen: i64) {
+    let f = fonts.faces[face.to_u64()]
+    // FreeType's arithmetic: the size in whole 1/64 pixels, then a scale in 1/65536.
+    let em = if f.strike is .Some(strike) { strike.ppem } else { f.upem }
+    let advance_scale = std.f64.round(std.f64.floor(size * 64.0) * 65536.0 / em) / 64.0
+    let up = size / f.upem
+    for i in from..to {
+        let g = fonts.buffer.glyphs[i]
+        let base = if f.strike is .Some(strike) && g.advance != 0 { strike.advance } else { g.advance.to_f64() }
+        let advance = std.f64.round(base * advance_scale).to_i64()
+        if g.space > SPACE_PLAIN {
+            if g.space == SPACE_FIGURE || g.space == SPACE_PUNCTUATION {
+                advance = std.f64.round(g.width().to_f64() * advance_scale).to_i64()
+            }
+            advance = space_advance(g, (size * 65536.0).to_i64(), advance)
+        } else if g.kern != 0 {
+            advance += std.f64.round(g.kern.to_f64() * up * 65536.0).to_i64()
+        }
+        if !is_invisible(g) {
+            fonts.line.push(Placed {
+                glyph: g.id, face, cluster: g.cluster, is_rtl: fonts.buffer.is_rtl
+                x: pen.to_f64() / 65536.0 + g.x.to_f64() * up, y: -(g.y.to_f64() * up), advance: advance.to_f64() / 65536.0
+            })
+        }
+        pen += advance
+    }
+}
+
+/// A stand-in space's advance in 1/65536 pixel, which unlike font units divides an em evenly.
+priv fn space_advance(g: Glyph, em: i64, space: i64) -> i64 {
+    if g.has(IS_LIGATED) { return space }
+    if g.space > SPACE_EM {
+        let parts = (g.space - SPACE_EM).to_i64()
+        return (em + parts / 2) / parts
+    }
+    if g.space == SPACE_4_18 { em * 4 / 18 } else if g.space == SPACE_NARROW { space / 2 } else { space }
+}

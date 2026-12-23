@@ -1,0 +1,143 @@
+/// Layers of pixels on the GPU, composited with vertical sync. Moving or zooming a layer costs no upload.
+namespace platform
+
+@derive(Copy)
+priv struct LayerSlot { texture: u64, width: u32, height: u32, smooth: bool }
+
+/// A layer of one window.
+@derive(Copy, Eq, Show)
+pub struct Layer { priv index: u64 }
+
+/// Physical pixels, fractional so a pan or zoom is exact.
+@derive(Copy, Eq, Show)
+pub struct Area { pub x: f64, pub y: f64, pub w: f64, pub h: f64 }
+
+/// `source` of the layer, stretched over `target` of the window.
+@derive(Copy, Eq, Show)
+pub struct Draw { pub layer: Layer, pub source: Area, pub target: Area }
+
+/// `[R, G, B, A]` bytes in memory.
+priv const RGBA32: u32 = 0x1676_2004
+/// Written by whole-rectangle uploads only, so SDL keeps no second copy of the pixels in main memory.
+priv const STATIC_ACCESS: i32 = 0
+priv const PREMULTIPLIED: u32 = 0x10
+
+/// A transparent layer of `width` by `height` physical pixels. `smooth` filters it when scaled; otherwise pixels stay square.
+pub fn Window.add_layer(mut w: Window, width: u32, height: u32, smooth: bool) -> Layer needs { Sdl } fails { Error } {
+    let slot = LayerSlot { texture: 0, width, height, smooth }
+    slot.texture = make_texture(w.renderer, slot)?
+    w.layers.push(slot)
+    Layer { index: w.layers.len() - 1 }
+}
+
+priv fn make_texture(renderer: u64, slot: LayerSlot) -> u64 needs { Sdl } fails { Error } {
+    let texture = Sdl.create_texture(renderer, RGBA32, STATIC_ACCESS, slot.width.to_i32(), slot.height.to_i32())
+    if texture == 0 { fail sdl_error("allocate a layer") }
+    let _ = Sdl.set_texture_blend_mode(texture, PREMULTIPLIED)
+    let _ = Sdl.set_texture_scale_mode(texture, if slot.smooth { 1 } else { 0 })
+    texture
+}
+
+/// Replaces the layer's storage when the size differs. Its contents are then undefined until uploaded.
+pub fn Window.resize_layer(mut w: Window, layer: Layer, width: u32, height: u32) needs { Sdl } fails { Error } {
+    let old = w.layers[layer.index]
+    if old.width == width && old.height == height { return }
+    let slot = LayerSlot { width, height, ..old }
+    slot.texture = make_texture(w.renderer, slot)?
+    Sdl.destroy_texture(old.texture)
+    w.layers[layer.index] = slot
+}
+
+pub fn Window.layer_size(w: Window, layer: Layer) -> (u32, u32) {
+    let slot = w.layers[layer.index]
+    (slot.width, slot.height)
+}
+
+/// Recreates every layer after `Event.LayersLost`. Upload all of them again.
+pub fn Window.restore_layers(mut w: Window) needs { Sdl } fails { Error } {
+    for slot in mut w.layers {
+        let lost = slot.texture
+        slot.texture = make_texture(w.renderer, slot)?
+        Sdl.destroy_texture(lost)
+    }
+}
+
+/// Copies damaged rectangles of a premultiplied RGBA8 image, as large as the layer and tightly packed, to the GPU.
+pub fn Window.upload(w: Window, layer: Layer, pixels: [u8], damage: [Rect]) needs { Sdl } fails { Error } {
+    let slot = w.layers[layer.index]
+    let pitch = slot.width.to_u64() * 4
+    assert pixels.len() == pitch * slot.height.to_u64()
+    for r in damage {
+        let x1 = std.num.clamp(r.x, 0, slot.width.to_i32())
+        let y1 = std.num.clamp(r.y, 0, slot.height.to_i32())
+        let x2 = std.num.clamp(r.x + r.w, 0, slot.width.to_i32())
+        let y2 = std.num.clamp(r.y + r.h, 0, slot.height.to_i32())
+        if x2 <= x1 || y2 <= y1 { continue }
+        let area: [i32; 4] = [x1, y1, x2 - x1, y2 - y1]
+        let from = y1.to_u64() * pitch + x1.to_u64() * 4
+        if !Sdl.update_texture(slot.texture, area, pixels[from..], pitch.to_i32()) { fail sdl_error("upload pixels") }
+    }
+}
+
+/// Clears to an opaque colour, draws the layers in order and shows the frame at the next vertical sync.
+pub fn Window.present(mut w: Window, background: [u8; 3], draws: [Draw]) needs { Sdl } fails { Error } {
+    if !w.shown {
+        w.shown = true
+        let _ = Sdl.show_window(w.handle)
+        if w.maximize { let _ = Sdl.maximize_window(w.handle) }
+    }
+    compose(w, background, draws)?
+    if !Sdl.render_present(w.renderer) { fail sdl_error("show the frame") }
+}
+
+priv fn compose(w: Window, background: [u8; 3], draws: [Draw]) needs { Sdl } fails { Error } {
+    let _ = Sdl.set_render_draw_color(w.renderer, background[0], background[1], background[2], 255)
+    if !Sdl.render_clear(w.renderer) { fail sdl_error("clear the window") }
+    for d in draws {
+        let source = corners(d.source)
+        let target = corners(d.target)
+        if !Sdl.render_texture(w.renderer, w.layers[d.layer.index].texture, source, target) { fail sdl_error("draw a layer") }
+    }
+}
+
+priv fn corners(a: Area) -> [f32; 4] { [a.x.to_f32(), a.y.to_f32(), a.w.to_f32(), a.h.to_f32()] }
+
+/// What `present` would show, as RGBA8 read back from the GPU: slow, for tests and screenshots.
+pub fn Window.capture(w: Window, background: [u8; 3], draws: [Draw]) -> Vec<u8> needs { Sdl } fails { Error } {
+    compose(w, background, draws)?
+    let width: i32 = 0
+    let height: i32 = 0
+    let _ = Sdl.get_window_size_in_pixels(w.handle, mut width, mut height)
+    let area: [i32; 4] = [0, 0, width, height]
+    let native = Sdl.render_read_pixels(w.renderer, area)
+    if native == 0 { fail sdl_error("read the window back") }
+    let surface = Sdl.convert_surface(native, RGBA32)
+    Sdl.destroy_surface(native)
+    if surface == 0 { fail sdl_error("read the window back") }
+    // SDL_Surface: flags, format, w, h (i32 each), pitch (i32), padding, pixels (pointer).
+    let head: [u64; 4] = [0; 4]
+    let _ = Sdl.read_words(mut head, surface, std.ffi.CSize.from_u64(32))
+    let pitch = raw_i32(head, 16).to_u64()
+    let row = width.to_u64() * 4
+    let out = Vec.with_capacity<u8>(row * height.to_u64())
+    for y in 0..height.to_u64() { out.append_move(read_bytes(head[3] + y * pitch, row)) }
+    Sdl.destroy_surface(surface)
+    out
+}
+
+/// The backend SDL chose: `opengl`, `direct3d11`, `metal`, `vulkan`, `software` and so on.
+pub fn Window.renderer_name(w: Window) -> str needs { Sdl } {
+    match Sdl.get_renderer_name(w.renderer) {
+        .Some(name) => name.to_str() ?? ""
+        .None => ""
+    }
+}
+
+priv fn surface_from(rgba: [u8], width: u32, height: u32) -> u64 needs { Sdl } {
+    assert rgba.len() == width.to_u64() * height.to_u64() * 4
+    let borrowed = Sdl.create_surface_from(width.to_i32(), height.to_i32(), RGBA32, rgba, width.to_i32() * 4)
+    if borrowed == 0 { return 0 }
+    let owned = Sdl.duplicate_surface(borrowed)
+    Sdl.destroy_surface(borrowed)
+    owned
+}
