@@ -1,4 +1,4 @@
-/// Runs the real SDL with its offscreen display, and feeds it the events a device would send.
+/// Runs the real SDL with a display that has no screen, and feeds it the events a device would send.
 /// One test, because a process has one display connection.
 namespace platform
 
@@ -12,10 +12,12 @@ test "events, layers, cursors, clipboard and timers work against SDL" {
 }
 
 fn check_all() needs { std.sys.Env, Sdl, TestHook } fails { Error, Missing } {
-    assert Sdl.set_hint(c"SDL_VIDEO_DRIVER", c"offscreen")
+    // The offscreen display needs EGL, which macOS does not have.
+    let driver = if std.os.target() is .MacOs { c"dummy" } else { c"offscreen" }
+    assert Sdl.set_hint(c"SDL_VIDEO_DRIVER", driver)
     assert Sdl.set_hint(c"SDL_RENDER_DRIVER", c"software")
     let app = App.open(AppInfo { name: "Test", version: "1", id: "test.platform" })?
-    assert driver_name() == "offscreen"
+    assert driver_name() == (driver.to_str() ?? "")
     let window = app.open_window(WindowOptions { title: "Test", width: 200.0, height: 100.0, min_width: 1.0, min_height: 1.0 })?
     check_layers(mut window)?
     drain(mut app)
@@ -170,10 +172,10 @@ fn check_wheel_and_pinch(mut app: App, window: u32) needs { Sdl } fails { Missin
     let .Wheel(notch) = e else { fail Missing { what: "wheel, but ${e}" } }
     assert notch.dy == -100.0 && notch.dx == 0.0 && notch.x == 40.0 && notch.y == 30.0
     assert !notch.precise
-    if std.os.target() is .Linux {
+    if !(std.os.target() is .Windows) {
         send(wheel(window, 0.33, -0.21, 9_000_000_000))
         let e = app.expect()?
-    let .Wheel(pad) = e else { fail Missing { what: "wheel, but ${e}" } }
+        let .Wheel(pad) = e else { fail Missing { what: "wheel, but ${e}" } }
         assert pad.precise && std.f64.abs(pad.dx - 3.3) < 1.0e-5 && std.f64.abs(pad.dy - 2.1) < 1.0e-5
     }
     for (kind, scale) in [(0x710u32, 0.0f64), (0x711, 1.25), (0x712, 0.0)] {
