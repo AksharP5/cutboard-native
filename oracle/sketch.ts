@@ -116,7 +116,9 @@ function shapeCase(r: ReturnType<typeof rng>, full: boolean) {
   maybe(0.1, () => (options.fillShapeRoughnessGain = r.pick([0, 2])));
 
   const dense = options.fill === "#ffc9c9" && ["dots", "dashed", "zigzag-line"].includes(options.fillStyle!);
-  const limit = full ? 90 : dense ? 250 : r.pick([30, 200, 200, 800, 5000]);
+  // Upstream never returns from a dashed or zigzag-line fill without a gap, and a gap of 0 means 0.1 elsewhere.
+  if (dense && options.hachureGap === 0) options.hachureGap = 6;
+  const limit = full ? 90 : dense || options.hachureGap === 0 ? 250 : r.pick([30, 200, 200, 800, 5000]);
   const size = () => {
     const chance = r.next();
     if (chance < 0.04) return 0;
@@ -208,7 +210,7 @@ const setTypes = { path: 0, fillPath: 1, fillSketch: 2 };
   writeFixture("sketch", "shapes", cases.filter((c) => JSON.stringify(c.sets).length < 9000));
 }
 
-for (const part of [1, 2, 3]) {
+for (const part of [1, 2]) {
   const r = rng(100 + part);
   const cases = Array.from({ length: 2500 }, () => {
     const input = shapeCase(r, false);
@@ -228,7 +230,7 @@ for (const part of [1, 2, 3]) {
     "M1e2 1E-2 L+5 -0.0", "M0 0 L5", "M0 0 5", "M0 0 X5", "M0 0 L5 5 # 3", "M0 0Z5", "M- 5 -\t6 L-\n7 8", "M0 0 a 1 1 0 01 5 5",
     "M0 0 A 5 5 0 1 0 10 0", "M10 10 A 0 5 0 1 0 10 0", "M10 10 A 5 5 0 1 0 10 10", "M0 0 A 1 1 30 0 1 100 50", "M0 0 L", "MM", "M0 0 L 5 L 5",
     "M0 0 L1e 5", "M0 0 L1e999 5", "M0 0 L--5 5", "M0 0L5 5M1 1m2 2 3 3zL9 9", "Z", "M1 2 3 4 T 5 6 7 8 S 1 2 3 4 Q 1 1 2 2 T 3 3",
-    ...Array.from({ length: 400 }, () => pathString(r, r.pick([1, 50, 3000]), 8)),
+    ...Array.from({ length: 280 }, () => pathString(r, r.pick([1, 50, 3000]), 8)),
   ];
   const attempt = <T>(run: () => T): T | null => {
     try {

@@ -1,0 +1,185 @@
+namespace sketch
+
+priv fn read_options(n: std.json.DocNode, entropy: f64) -> Options {
+    Options {
+        max_randomness_offset: num(n, "maxRandomnessOffset", 2.0)
+        roughness: num(n, "roughness", 1.0)
+        bowing: num(n, "bowing", 1.0)
+        stroke: text(n, "stroke", "#000")
+        stroke_width: num(n, "strokeWidth", 1.0)
+        curve_tightness: num(n, "curveTightness", 0.0)
+        curve_fitting: num(n, "curveFitting", 0.95)
+        curve_step_count: num(n, "curveStepCount", 9.0)
+        fill: text(n, "fill", "")
+        fill_style: FillStyle.from_name(text(n, "fillStyle", "hachure"))
+        fill_weight: num(n, "fillWeight", -1.0)
+        hachure_angle: num(n, "hachureAngle", -41.0)
+        hachure_gap: num(n, "hachureGap", -1.0)
+        simplification: num(n, "simplification", 0.0)
+        dash_offset: num(n, "dashOffset", -1.0)
+        dash_gap: num(n, "dashGap", -1.0)
+        zigzag_offset: num(n, "zigzagOffset", -1.0)
+        seed: num(n, "seed", 0.0).to_i64()
+        entropy: entropy.to_u32()
+        disable_multi_stroke: flag(n, "disableMultiStroke", false)
+        disable_multi_stroke_fill: flag(n, "disableMultiStrokeFill", false)
+        preserve_vertices: flag(n, "preserveVertices", false)
+        fill_shape_roughness_gain: num(n, "fillShapeRoughnessGain", 0.8)
+    }
+}
+
+priv fn draw_case(c: std.json.DocNode) -> Drawable fails { BadPath, NotFound } {
+    let o = read_options(field(c, "options")?, num(c, "entropy", 0.0))
+    let a = field(c, "args")?
+    let kind = text(c, "kind", "")
+    if kind == "line" { return line(at(a, 0), at(a, 1), at(a, 2), at(a, 3), move o) }
+    if kind == "rectangle" { return rectangle(at(a, 0), at(a, 1), at(a, 2), at(a, 3), move o) }
+    if kind == "ellipse" { return ellipse(at(a, 0), at(a, 1), at(a, 2), at(a, 3), move o) }
+    if kind == "circle" { return circle(at(a, 0), at(a, 1), at(a, 2), move o) }
+    if kind == "ellipseArc" { return ellipse_arc(at(a, 0), at(a, 1), at(a, 2), at(a, 3), at(a, 4), at(a, 5), move o) }
+    if kind == "path" { return path(str_at(a, 0)?, move o)? }
+    let points = pairs(item(a, 0)?)
+    if kind == "linearPath" { return linear_path(points, move o) }
+    if kind == "polygon" { return polygon(points, move o) }
+    assert kind == "curve"
+    curve(points, move o)
+}
+
+priv fn set_tag(ty: OpSetType) -> f64 { match ty { .Path => 0.0, .FillPath => 1.0, .FillSketch => 2.0 } }
+
+test "shapes match upstream op by op" {
+    provide { std.sys.SystemFs } {
+        let source = fixture("shapes")?
+        let doc = std.json.Doc.parse(source)?
+        let root = doc.root()
+        let score = Score {}
+        for i in 0..root.len() {
+            let c = item(root, i)?
+            let drawable = draw_case(c)?
+            let sets = field(c, "sets")?
+            assert drawable.sets.len() == sets.len()
+            for s in 0..sets.len() {
+                let want = item(sets, s)?
+                let ok = at(want, 0) == set_tag(drawable.sets[s].ty) && score_values(mut score, flatten_segs(drawable.sets[s].path.segs), numbers(item(want, 1)?))
+                if !ok { let _ = dbg("shape $i set $s ${text(c, "kind", "")}") }
+            }
+        }
+        let _ = dbg("shapes: ${score.close}/${score.cases} within 1e-9, ${score.exact} bit for bit, worst ${score.worst}")
+        assert score.cases > 500 && score.close == score.cases
+    }
+}
+
+priv fn check_digests(name: str) needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.json.Bad, std.Malformed, BadPath, NotFound } {
+    let source = fixture(name)?
+    let doc = std.json.Doc.parse(source)?
+    let root = doc.root()
+    let score = Score {}
+    for i in 0..root.len() {
+        let c = item(root, i)?
+        let drawable = draw_case(c)?
+        let sets = field(c, "sets")?
+        assert drawable.sets.len() == sets.len()
+        for s in 0..sets.len() {
+            let want = item(sets, s)?
+            let ok = at(want, 0) == set_tag(drawable.sets[s].ty) && score_digest(mut score, flatten_segs(drawable.sets[s].path.segs), want, 1)
+            if !ok { let _ = dbg("$name $i set $s ${text(c, "kind", "")}") }
+        }
+    }
+    let _ = dbg("$name: ${score.close}/${score.cases} on the grid, ${score.exact} bit for bit")
+    assert score.cases > 3000 && score.close == score.cases
+}
+
+test "shape digests match upstream, part 1" { provide { std.sys.SystemFs } { check_digests("shape_digests_1")? } }
+test "shape digests match upstream, part 2" { provide { std.sys.SystemFs } { check_digests("shape_digests_2")? } }
+
+test "path strings parse, normalize and print as upstream's" {
+    provide { std.sys.SystemFs } {
+        let source = fixture("path_data")?
+        let doc = std.json.Doc.parse(source)?
+        let root = doc.root()
+        let score = Score {}
+        for i in 0..root.len() {
+            let c = item(root, i)?
+            let d = text(c, "d", "")
+            if c.get("parsed").is_none() {
+                assert (try { parse_path(d)?; true } catch { BadPath { .. } => false }) == false
+                continue
+            }
+            let commands = parse_path(d)?
+            assert serialize_path(commands) == text(c, "parsed", "")
+            let absolute = absolutize(commands)
+            assert serialize_path(absolute) == text(c, "absolute", "")
+            let normal = normalize(absolute)
+            if !score_values(mut score, flatten_segs(normal.segs), number_list(c, "normal")) { let _ = dbg("normalize $i $d") }
+
+            let svg = field(c, "svg")?
+            let decimals = num(c, "decimals", 0.0).to_u8()
+            if svg.is_null() {
+                assert (try { path(d, Options { seed: 5, roughness: 0.7 })?; true } catch { BadPath { .. } => false }) == false
+                continue
+            }
+            let drawable = path(d, Options { seed: 5, roughness: 0.7 })?
+            assert drawable.sets.len() == svg.len()
+            let direct = path_of(normal, Options { seed: 5, roughness: 0.7 })
+            assert d == "  " || d == "Z" || direct.sets == drawable.sets
+            // Arcs go through sine and cosine, whose last bit differs between engines.
+            let has_arc = d.contains("A") || d.contains("a")
+            for s in 0..svg.len() {
+                assert has_arc || drawable.sets[s].to_svg(.None) == str_at(item(svg, s)?, 0)?
+                assert has_arc || drawable.sets[s].to_svg(.Some(decimals)) == str_at(item(svg, s)?, 1)?
+            }
+        }
+        let _ = dbg("normalize: ${score.close}/${score.cases}, ${score.exact} bit for bit, worst ${score.worst}")
+        assert score.cases > 250 && score.close == score.cases
+    }
+}
+
+test "numbers print as JavaScript prints them" {
+    provide { std.sys.SystemFs } {
+        let source = fixture("numbers")?
+        let doc = std.json.Doc.parse(source)?
+        let root = doc.root()
+        for i in 0..root.len() {
+            let c = item(root, i)?
+            let x = at(c, 0)
+            let plain = ""
+            push_number(mut plain, x)
+            assert plain == str_at(c, 1)?
+            let two = ""
+            push_fixed(mut two, x, 2)
+            assert two == str_at(c, 2)?
+            assert cents(x) == std.num.parse_f64(two)?
+            let three = ""
+            push_number(mut three, fixed(x, 3))
+            assert three == str_at(c, 3)?
+            let trimmed = ""
+            push_cut(mut trimmed, x)
+            assert trimmed == str_at(c, 4)?
+            assert cut(x) == (std.num.parse_f64(trimmed) ?? cut(x))
+        }
+        assert root.len() > 2500
+    }
+}
+
+test "toPaths" {
+    provide { std.sys.SystemFs } {
+        let source = fixture("path_infos")?
+        let doc = std.json.Doc.parse(source)?
+        let root = doc.root()
+        for i in 0..root.len() {
+            let c = item(root, i)?
+            let infos = draw_case(c)?.to_paths()
+            let want = field(c, "infos")?
+            assert infos.len() == want.len()
+            let kind = text(c, "kind", "")
+            let trig = kind == "ellipse" || kind == "circle" || kind == "ellipseArc" || kind == "path"
+            for s in 0..want.len() {
+                let w = item(want, s)?
+                let sketched = infos[s].stroke != "#000"
+                assert trig || sketched || infos[s].d == str_at(w, 0)?
+                assert infos[s].stroke == str_at(w, 1)? && infos[s].stroke_width == at(w, 2) && infos[s].fill == str_at(w, 3)?
+            }
+        }
+        assert root.len() > 40
+    }
+}
