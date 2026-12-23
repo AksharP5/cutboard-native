@@ -66,3 +66,25 @@ pub fn bench_model_drag_10k(mut b: std.perf.Bencher) -> u64 {
     }
     total
 }
+
+priv layer Unmeasured: RestoreGeometry {
+    fn migrate_binding(arrow: Element, end: ArrowEnd, scene: Scene) -> Option<Binding> { .None }
+    fn refresh_text_dimensions(text: Element, scene: Scene) -> Option<ElementUpdate> { .None }
+    fn sticky_note_layout(note: Element, scene: Scene) -> StickyNoteLayout { StickyNoteLayout { note: ElementUpdate {} } }
+    fn route_elbow_arrow(arrow: Element, scene: Scene) -> Option<ElementUpdate> { .None }
+}
+
+/// Reading a document and restoring it, as opening a file does.
+pub fn bench_model_read_and_restore_10k(mut b: std.perf.Bencher) -> u64 {
+    let text = large_document()
+    let total: u64 = 0
+    let env = Env.for_tests(1)
+    let options = RestoreOptions { repair_bindings: true, delete_invisible_elements: true }
+    provide { Unmeasured } {
+        while b.step() {
+            let document = read_document(text) ?? { return 0 }
+            total += restore_elements(move document.elements, Scene {}, options, mut env).len()
+        }
+    }
+    total
+}

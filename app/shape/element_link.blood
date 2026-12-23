@@ -1,0 +1,83 @@
+/// Port of `element/src/elementLink.ts`: links to elements and groups of a drawing. `location` is the address the app
+/// gives the drawing, `window.location` upstream.
+namespace shape
+
+@derive(Copy, Eq, Show) pub enum LinkTarget { Element, Group }
+
+@derive(Eq, Show) pub struct ElementLinkTarget { pub id: str, pub kind: LinkTarget }
+
+/// `defaultGetElementLinkFromSelection`
+pub fn default_get_element_link_from_selection(id: str, location: str) -> str {
+    let .Some(url) = parse_link(location) else { return model.normalize_link(location) }
+    // `searchParams.set`: replaces the first of that name, drops the others, and writes the rest anew.
+    let query = ""
+    let is_set = false
+    for pair in (url.query ?? "").split("&") {
+        if pair == "" { continue }
+        let split = pair.find("=") ?? pair.len()
+        let name = decode_form(pair[0..split])
+        let value = if split < pair.len() { decode_form(pair[split + 1..pair.len()]) } else { "" }
+        if name == model.ELEMENT_LINK_KEY {
+            if is_set { continue }
+            is_set = true
+            value = id.clone()
+        }
+        push_param(mut query, name, value)
+    }
+    if !is_set { push_param(mut query, model.ELEMENT_LINK_KEY, id) }
+    let end = url.text.find("#") ?? url.text.len()
+    let start = url.text[0..end].find("?") ?? end
+    model.normalize_link("${url.text[0..start]}?$query${url.text[end..url.text.len()]}")
+}
+
+/// Appends a parameter as `URLSearchParams` writes it.
+priv fn push_param(mut query: str, name: str, value: str) {
+    if query != "" { query.push("&") }
+    push_form(mut query, name)
+    query.push("=")
+    push_form(mut query, value)
+}
+
+priv fn push_form(mut out: str, text: str) {
+    let hex: [u8] = "0123456789ABCDEF"
+    let bytes: [u8] = text
+    for c in bytes {
+        if c == ' ' {
+            out.push("+")
+        } else if std.text.is_ascii_alnum(c) || c == '*' || c == '-' || c == '.' || c == '_' {
+            out.push_scalar(c.to_u32())
+        } else {
+            out.push("%")
+            out.push_scalar(hex[(c >> 4).to_u64()].to_u32())
+            out.push_scalar(hex[(c & 15).to_u64()].to_u32())
+        }
+    }
+}
+
+/// `getLinkIdAndTypeFromSelection`: what a link to the selection points at.
+pub fn get_link_id_and_type_from_selection(scene: model.Scene, selected: [u64], state: model.AppState) -> Option<ElementLinkTarget> {
+    if !can_create_link_from_elements(scene, selected) { return .None }
+    let first = scene.elements[selected[0]]
+    if selected.len() == 1 { return .Some(ElementLinkTarget { id: first.id.clone(), kind: .Element }) }
+    let groups = state.selected_group_ids.items_view()
+    let id = if groups.len() > 0 && groups[0] != "" { groups[0].clone() } else { first.group_ids[0].clone() }
+    .Some(ElementLinkTarget { id, kind: .Group })
+}
+
+/// `canCreateLinkFromElements`: only to one element or one group.
+pub fn can_create_link_from_elements(scene: model.Scene, selected: [u64]) -> bool {
+    selected.len() == 1 || selected.len() > 1 && elements_are_in_same_group(scene, selected)
+}
+
+/// `isElementLink`: whether the link is to an element of this app.
+pub fn is_element_link(url: str, location: str) -> bool {
+    let link = parse_link(url) ?? return false
+    let here = parse_link(location) ?? return false
+    search_param(link, model.ELEMENT_LINK_KEY).is_some() && link.host == here.host && link.port == here.port
+}
+
+/// `parseElementLinkFromURL`: the element or group that a link is to.
+pub fn parse_element_link_from_url(url: str) -> Option<str> {
+    let link = parse_link(url) ?? return .None
+    search_param(link, model.ELEMENT_LINK_KEY)
+}
