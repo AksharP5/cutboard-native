@@ -1,0 +1,71 @@
+/// Reading inline styles. Port of the converter's `cssUtils.ts`; `CSS.supports` is a check of the color's syntax here.
+namespace mermaid
+
+/// A value without `!important`.
+priv fn clean_css_value(value: str) -> str { trim(rx("\\s*!important\\s*$$", "i").replace_first(value, "")) }
+
+priv fn declaration_starts(s: str, index: u64) -> bool {
+    let b: [u8] = s
+    let k = skip_space(s, index)
+    let start = k
+    while is_letter(at(b, k)) || at(b, k) == '-' { k += 1 }
+    k > start && at(b, skip_space(s, k)) == ':'
+}
+
+/// `parseCSSDeclarations`: at semicolons, commas or white space before another declaration.
+priv fn css_declarations(s: str) -> Vec<Declaration> {
+    let out: Vec<Declaration> = []
+    let b: [u8] = s
+    let n = b.len()
+    let k: u64 = 0
+    while k < n {
+        while k < n && (is_space(s, k) || b[k] == ';' || b[k] == ',') { k += std.num.max<u64>(space_len(s, k), 1) }
+        let start = k
+        while k < n && b[k] != ':' && b[k] != ';' && b[k] != ',' { k += 1 }
+        if k >= n || b[k] != ':' { break }
+        let prop = std.text.lower(trim(s[start..k]))
+        k += 1
+        let from = k
+        let depth: u64 = 0
+        let quote: u8 = 0
+        while k < n {
+            let c = b[k]
+            if quote != 0 {
+                if c == quote && b[k - 1] != '\\' { quote = 0 }
+            } else if c == '"' || c == '\'' {
+                quote = c
+            } else if c == '(' {
+                depth += 1
+            } else if c == ')' {
+                depth = depth.saturating_sub(1)
+            } else if depth == 0 && (c == ';' || c == ',' || is_space(s, k) && declaration_starts(s, k)) {
+                break
+            }
+            k += 1
+        }
+        let value = clean_css_value(s[from..k])
+        if !prop.is_empty() && !value.is_empty() { out.push(Declaration { prop, value }) }
+        if k < n && (b[k] == ';' || b[k] == ',') { k += 1 }
+    }
+    out
+}
+
+const SYSTEM_COLORS: str = " accentcolor accentcolortext activetext buttonborder buttonface buttontext canvas canvastext field fieldtext graytext highlight highlighttext linktext mark marktext selecteditem selecteditemtext visitedtext "
+
+/// Whether a browser takes the value as a color.
+priv fn is_css_color(raw: str) -> bool {
+    let value = std.text.lower(trim(raw))
+    if plain_color(value) || is_word_in(SYSTEM_COLORS, value) || color_shade(value) is .Some(_) { return true }
+    let m = rx("^(hwb|lab|lch|oklab|oklch|color|color-mix|light-dark)\\((.*)\\)$$").find(value)
+    let .Some(f) = m else { return false }
+    let args = trim(f.text(value, 2))
+    match f.text(value, 1) {
+        "color-mix" => args.starts_with("in ") && args.contains(",")
+        "light-dark" => args.contains(",")
+        "color" => rx("^[a-z][a-z0-9-]*(\\s+[-+.\\d][-+.\\de]*%?|\\s+none){3}(\\s*/\\s*([-+.\\d][-+.\\de]*%?|none))?$$").test(args)
+        _ => rx("^([-+.\\d][-+.\\de]*(%|deg|grad|rad|turn)?|none)(\\s+([-+.\\d][-+.\\de]*(%|deg|grad|rad|turn)?|none)){2}(\\s*/\\s*([-+.\\d][-+.\\de]*%?|none))?$$").test(args)
+    }
+}
+
+/// Pele's own colors are CSS variables, which Excalidraw can't use.
+priv fn is_usable_color(value: str) -> bool { !rx("\\bvar\\(", "i").test(value) && is_css_color(value) }

@@ -1,0 +1,265 @@
+/// Turns saved state of any age into an `AppState`. Port of `restoreAppState` in `excalidraw/data/restore.ts` and the
+/// filters around `APP_STATE_STORAGE_CONF` in `excalidraw/appState.ts`. State of a gesture in progress is never read.
+namespace model
+
+priv const EXPORT_KEYS: [str; 5] = ["gridSize", "gridStep", "gridModeEnabled", "viewBackgroundColor", "lockedMultiSelections"]
+
+priv fn is_exported(key: str) -> bool {
+    for name in EXPORT_KEYS {
+        if name == key { return true }
+    }
+    false
+}
+
+/// `cleanAppStateForExport` of a file's state: the properties a document may set, in the file's order.
+pub fn clean_app_state_for_export(state: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    if state is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if is_exported(keys.get(i)) { o.push(keys.get(i), values.get(i).clone()) }
+        }
+    }
+    o.finish()
+}
+
+/// Replaces `slot` when the state has the property and it fits.
+priv fn supply<T: std.Json>(state: std.json.Value, key: str, mut slot: T) {
+    if state.get_view(key) is .Some(value) { slot = std.json.decode<T>(value.encode()) ?? { return } }
+}
+
+/// `supply` for the enums documents name.
+priv fn supply_name<T>(state: std.json.Value, key: str, mut slot: T, parse: |str| -> Option<T>) {
+    if text_value(state.get_view(key)) is .Some(name) {
+        if parse(name) is .Some(value) { slot = move value }
+    }
+}
+
+priv fn supply_arrowhead(state: std.json.Value, key: str, mut slot: Option<Arrowhead>) {
+    let .Some(value) = state.get_view(key) else { return }
+    if value.is_null() {
+        slot = .None
+    } else if Arrowhead.parse(value.as_str() ?? "") is .Some(head) {
+        slot = .Some(head)
+    }
+}
+
+/// The ids that are `true` in an `{id: boolean}` object.
+priv fn supply_ids(state: std.json.Value, key: str, mut slot: Set<str>) {
+    let .Some(value) = state.get_view(key) else { return }
+    if value is .Object { keys, values } {
+        let ids: Set<str> = Set.new()
+        for i in js_key_positions(keys.view_of()) {
+            if !is_falsy(values.get(i)) { ids.insert(keys.get(i).clone()) }
+        }
+        slot = move ids
+    }
+}
+
+/// `restoreAppState`: `state` over `local`, the state before, over the defaults. Pass a document's state through
+/// `clean_app_state_for_export` first. The legacy `isSidebarDocked` has no effect, as upstream overwrites it. The viewport's size and offset are the caller's to set.
+pub fn restore_app_state(state: std.json.Value, move local: Option<AppState> = .None) -> AppState {
+    let has_local = local.is_some()
+    let s = local ?? AppState {}
+    supply_settings(state, mut s)
+    supply_item_style(state, mut s)
+    supply_ids(state, "selectedElementIds", mut s.selected_element_ids)
+    supply_ids(state, "previousSelectedElementIds", mut s.previous_selected_element_ids)
+    supply_ids(state, "selectedGroupIds", mut s.selected_group_ids)
+    supply_ids(state, "lockedMultiSelections", mut s.locked_multi_selections)
+    supply(state, "editingGroupId", mut s.editing_group_id)
+    if state.get_view("selectedLinearElement") is .Some(value) { s.selected_linear_element = restore_linear_editor(value) }
+
+    if !has_local {
+        s.cursor_button = .Up
+        s.pen_detected = false
+        if s.pen_mode { supply(state, "penDetected", mut s.pen_detected) }
+    }
+    s.active_tool = restore_active_tool(state.get_view("activeTool"), s.active_tool)
+    if state.get_view("openSidebar") is .Some(value) { s.open_sidebar = restore_open_sidebar(value) }
+    if state.get_view("preferredSelectionTool") is .Some(value) {
+        s.preferred_selection_tool = PreferredSelectionTool {
+            lasso: (text_value(value.get_view("type")) ?? "") == "lasso",
+            initialized: if value.get_view("initialized") is .Some(v) { !is_falsy(v) } else { false },
+        }
+    }
+    let zoom = state.get_view("zoom")
+    let old_zoom = finite_number(zoom)
+    let new_zoom: Option<f64> = if zoom is .Some(value) { finite_number(value.get_view("value")) } else { .None }
+    s.zoom = get_normalized_zoom(old_zoom ?? new_zoom ?? 1.0)
+    s.grid_size = get_normalized_grid_size(finite_number(state.get_view("gridSize")) ?? DEFAULT_GRID_SIZE)
+    s.grid_step = get_normalized_grid_step(finite_number(state.get_view("gridStep")) ?? DEFAULT_GRID_STEP)
+    restore_top_picks(state, mut s)
+    s.editing_frame = .None
+    s
+}
+
+priv fn supply_settings(state: std.json.Value, mut s: AppState) {
+    supply(state, "showWelcomeScreen", mut s.show_welcome_screen)
+    supply(state, "theme", mut s.theme)
+    supply(state, "penMode", mut s.pen_mode)
+    supply(state, "exportBackground", mut s.export_background)
+    supply(state, "exportScale", mut s.export_scale)
+    supply(state, "exportEmbedScene", mut s.export_embed_scene)
+    supply(state, "exportFileType", mut s.export_file_type)
+    supply(state, "exportWithDarkMode", mut s.export_with_dark_mode)
+    supply(state, "gridModeEnabled", mut s.grid_mode_enabled)
+    supply(state, "isBindingEnabled", mut s.is_binding_enabled)
+    supply(state, "bindingPreference", mut s.binding_preference)
+    supply(state, "isMidpointSnappingEnabled", mut s.is_midpoint_snapping_enabled)
+    supply(state, "showHints", mut s.show_hints)
+    supply(state, "splitOnPaste", mut s.split_on_paste)
+    supply(state, "inputDevice", mut s.input_device)
+    supply(state, "defaultSidebarDockedPreference", mut s.default_sidebar_docked_preference)
+    supply(state, "lastPointerDownWith", mut s.last_pointer_down_with)
+    supply(state, "minimapEnabled", mut s.minimap_enabled)
+    supply(state, "name", mut s.name)
+    supply(state, "openMenu", mut s.open_menu)
+    supply(state, "scrolledOutside", mut s.scrolled_outside)
+    supply(state, "scrollX", mut s.scroll_x)
+    supply(state, "scrollY", mut s.scroll_y)
+    supply(state, "shouldCacheIgnoreZoom", mut s.should_cache_ignore_zoom)
+    supply(state, "stats", mut s.stats)
+    supply(state, "viewBackgroundColor", mut s.view_background_color)
+    supply(state, "viewModeEnabled", mut s.view_mode_enabled)
+    supply(state, "zenModeEnabled", mut s.zen_mode_enabled)
+    supply(state, "objectsSnapModeEnabled", mut s.objects_snap_mode_enabled)
+    supply(state, "boxSelectionMode", mut s.box_selection_mode)
+    supply_name(state, "bindMode", mut s.bind_mode) { name => BindMode.parse(name) }
+}
+
+priv fn supply_item_style(state: std.json.Value, mut s: AppState) {
+    supply(state, "currentItemBackgroundColor", mut s.current_item_background_color)
+    supply(state, "currentItemStrokeColor", mut s.current_item_stroke_color)
+    supply(state, "currentItemFontSize", mut s.current_item_font_size)
+    supply(state, "currentItemOpacity", mut s.current_item_opacity)
+    supply(state, "currentItemRoughness", mut s.current_item_roughness)
+    supply(state, "currentItemRoundness", mut s.current_item_roundness)
+    supply_arrowhead(state, "currentItemStartArrowhead", mut s.current_item_start_arrowhead)
+    supply_arrowhead(state, "currentItemEndArrowhead", mut s.current_item_end_arrowhead)
+    supply_name(state, "currentItemFillStyle", mut s.current_item_fill_style) { name => FillStyle.parse(name) }
+    supply_name(state, "currentItemStrokeStyle", mut s.current_item_stroke_style) { name => StrokeStyle.parse(name) }
+    supply_name(state, "currentItemStrokeVariability", mut s.current_item_stroke_variability) { name => StrokeVariability.parse(name) }
+    supply_name(state, "currentItemArrowType", mut s.current_item_arrow_type) { name => ArrowType.parse(name) }
+    supply_name(state, "currentItemTextAlign", mut s.current_item_text_align) { name => TextAlign.parse(name) }
+    supply_name(state, "currentItemStrokeWidthKey", mut s.current_item_stroke_width_key) { name => StrokeWidthKey.parse(name) }
+    if state.get_view("currentItemStrokeWidth") is .Some(width) {
+        s.current_item_stroke_width_key = stroke_width_key(finite_number(.Some(width)) ?? 0.0) ?? .Medium
+    }
+    if state.get_view("currentItemFontFamily") is .Some(family) { s.current_item_font_family = restore_current_font_family(family) }
+    supply(state, "currentItemStickynoteStrokeColor", mut s.current_item_stickynote_stroke_color)
+    supply(state, "currentItemStickynoteBackgroundColor", mut s.current_item_stickynote_background_color)
+    s.current_item_stickynote_stroke_color = normalize_sticky_note_stroke_color(s.current_item_stickynote_stroke_color)
+    s.current_item_stickynote_background_color = normalize_sticky_note_background_color(s.current_item_stickynote_background_color)
+}
+
+/// `getStrokeWidthKey`: before keys, the state held a width.
+pub fn stroke_width_key(width: f64) -> Option<StrokeWidthKey> {
+    for key in [StrokeWidthKey.Thin, StrokeWidthKey.Medium, StrokeWidthKey.Bold] {
+        if key.width() == width { return .Some(key) }
+    }
+    .None
+}
+
+/// `restoreCurrentItemFontFamily`: a family that cannot be interpreted must not get into new texts.
+priv fn restore_current_font_family(family: std.json.Value) -> FontFamily {
+    if family.as_str() is .Some(name) {
+        return if is_provider_qualified_font_family(name) { .Custom(move name) } else { .BuiltIn(DEFAULT_FONT_FAMILY) }
+    }
+    .BuiltIn(font_id(family) ?? DEFAULT_FONT_FAMILY)
+}
+
+priv fn font_id(family: std.json.Value) -> Option<u32> {
+    match family.as_u64() {
+        .Some(id) => if id <= 4294967295 { .Some(id.to_u32()) } else { .None }
+        .None => .None
+    }
+}
+
+/// Tools that only make sense for a moment, or for a plugin, give way to selection.
+priv fn restore_active_tool(saved: Option<view std.json.Value>, local: ActiveTool) -> ActiveTool {
+    let ty: Option<ToolType> = .Some(local.ty)
+    let locked = local.locked
+    let from_selection = local.from_selection
+    if saved is .Some(tool) {
+        ty = .None
+        supply(tool, "type", mut ty)
+        locked = if tool.get_view("locked") is .Some(v) { !is_falsy(v) } else { false }
+        from_selection = if tool.get_view("fromSelection") is .Some(v) { !is_falsy(v) } else { false }
+    }
+    let kept: Option<ToolType> = match ty {
+        .Some(t) => if t is .Eraser | .Laser | .Autoshape | .MagicFrame { .None } else { ty }
+        .None => .None
+    }
+    ActiveTool { ty: kept ?? .Selection, locked, from_selection: from_selection && kept.is_some() }
+}
+
+/// Before sidebars had tabs, `openSidebar` was a name.
+priv fn restore_open_sidebar(saved: std.json.Value) -> Option<OpenSidebar> {
+    if saved.is_str() { return .Some(OpenSidebar {}) }
+    if (text_value(saved.get_view("name")) ?? "") != DEFAULT_SIDEBAR_NAME { return .None }
+    let open = OpenSidebar {}
+    supply(saved, "tab", mut open.tab)
+    .Some(open)
+}
+
+priv fn restore_linear_editor(saved: std.json.Value) -> Option<LinearElementEditor> {
+    let .Some(element_id) = text_value(saved.get_view("elementId")) else { return .None }
+    let editor = LinearElementEditor { element_id: move element_id }
+    supply(saved, "selectedPointsIndices", mut editor.selected_points_indices)
+    supply(saved, "elbowed", mut editor.elbowed)
+    supply(saved, "isEditing", mut editor.is_editing)
+    .Some(move editor)
+}
+
+priv fn restore_top_picks(state: std.json.Value, mut s: AppState) {
+    if state.get_view("colorTopPicks") is .Some(picks) {
+        s.color_top_picks = ColorTopPicks {
+            element_stroke: color_list(picks.get_view("elementStroke")),
+            element_background: color_list(picks.get_view("elementBackground")),
+            bucket_fill: color_list(picks.get_view("bucketFill")),
+            sticky_note_stroke: color_list(picks.get_view("stickyNoteStroke")),
+            sticky_note_background: color_list(picks.get_view("stickyNoteBackground")),
+        }
+    }
+    if state.get_view("fontTopPicks") is .Some(picks) { s.font_top_picks = font_list(picks) }
+}
+
+/// `restoreColorTopPicksList`: each colour once, whatever its notation, and no more than the picker has slots.
+priv fn color_list(saved: Option<view std.json.Value>) -> Option<Vec<str>> {
+    let .Some(list) = saved else { return .None }
+    if !list.is_array() { return .None }
+    let colors: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for i in 0..list.len() {
+        let .Some(color) = text_value(list.at_view(i)) else { continue }
+        let normalized = color_to_hex(color) ?? color.lower()
+        if seen.contains(normalized) { continue }
+        seen.insert(move normalized)
+        colors.push(move color)
+        if colors.len() >= COLOR_TOP_PICKS_SLOTS { break }
+    }
+    if colors.is_empty() { .None } else { .Some(move colors) }
+}
+
+/// `restoreFontTopPicks`: only families the font picker lists.
+priv fn font_list(saved: std.json.Value) -> Option<Vec<FontFamily>> {
+    if !saved.is_array() { return .None }
+    let families: Vec<FontFamily> = []
+    for i in 0..saved.len() {
+        let .Some(entry) = saved.at_view(i) else { continue }
+        let .Some(family) = pickable_family(entry) else { continue }
+        if families.contains(family) { continue }
+        families.push(move family)
+        if families.len() >= FONT_TOP_PICKS_SLOTS { break }
+    }
+    if families.is_empty() { .None } else { .Some(move families) }
+}
+
+priv fn pickable_family(saved: std.json.Value) -> Option<FontFamily> {
+    if saved.as_str() is .Some(name) {
+        return if is_provider_qualified_font_family(name) { .Some(.Custom(move name)) } else { .None }
+    }
+    let .Some(id) = font_id(saved) else { return .None }
+    let .Some(metadata) = builtin_font_metadata(id) else { return .None }
+    if metadata.private || metadata.fallback { .None } else { .Some(.BuiltIn(id)) }
+}

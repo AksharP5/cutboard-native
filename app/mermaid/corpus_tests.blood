@@ -20,7 +20,7 @@ const CORPUS_KINDS: [str; 33] = [
     "agentflow", "architecture", "block", "c4", "class", "cynefin", "er", "eventmodeling", "flowchart", "gantt", "gitGraph", "info", "ishikawa", "journey", "kanban", "mindmap", "packet", "pie", "quadrantChart", "radar", "railroad", "requirement", "sankey", "sequence", "state", "swimlane", "timeline", "treeView", "treemap", "usecase", "venn", "wardley", "xychart"
 ]
 
-priv struct Case { text: str, maybe: bool, error: str, svg: str, elements: str }
+struct Case { text: str, maybe: bool, error: str, svg: str, elements: str }
 
 priv fn read_cases(kind: str) -> Vec<Case> needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, std.NotFound, std.Malformed } {
     let corpus = parse_json(std.sys.Fs.read_text("app/mermaid/fixtures/corpus/$kind.json")?)
@@ -61,6 +61,45 @@ test "definitions that can't be read say why" {
                         std.test.assert_eq("$kind[$i]", "read", want)
                     }
                 }
+            }
+        }
+    }
+}
+
+/// When the oracle says it is.
+const NOW: f64 = 1705321800000.0
+
+const DRAWN_KINDS: [str; 2] = ["flowchart", "swimlane"]
+
+test "definitions are drawn as Pele draws them" {
+    provide { std.sys.SystemFs, Widths.Estimate } {
+        for kind in DRAWN_KINDS {
+            let cases = read_cases(kind)?
+            for i in 0..cases.len() {
+                let drawn = try render_svg(cases[i].text, NOW)
+                match move drawn {
+                    .Err(e) => std.test.assert_eq("$kind[$i]", e.message, cases[i].error)
+                    .Ok(d) => {
+                        std.test.assert_eq("$kind[$i]", "", cases[i].error)
+                        std.test.assert_eq("$kind[$i]", fnv_hex(d.svg), cases[i].svg)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The types that become elements; the rest become an image.
+const CONVERTED_KINDS: [str; 2] = ["flowchart", "swimlane"]
+
+test "definitions become the elements the converter makes" {
+    provide { std.sys.SystemFs, Widths.Estimate } {
+        for kind in CONVERTED_KINDS {
+            let cases = read_cases(kind)?
+            for i in 0..cases.len() {
+                if cases[i].elements.is_empty() { continue }
+                let converted = mermaid_to_excalidraw(cases[i].text, "image", NOW)?
+                std.test.assert_eq("$kind[$i]", fnv_hex(skeletons_json(converted.elements)), cases[i].elements)
             }
         }
     }

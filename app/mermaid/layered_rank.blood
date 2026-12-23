@@ -1,0 +1,154 @@
+/// Which way each edge runs and which rank each node stands in. Port of `orient` and `rank` in Pele's `layout/layered.ts`.
+namespace mermaid
+
+/// Where the entries of each key begin once `counts` holds how many there are of the key before each.
+fn running_total(mut counts: Vec<u64>) { for i in 1..counts.len() { counts[i] += counts[i - 1] } }
+
+/// Reverses the edges that close a cycle, found by depth-first search in declaration order.
+fn orient(nodes: [LNode], mut edges: Vec<LEdge>) {
+    let n = nodes.len()
+    let start: Vec<u64> = std.Vec.filled(n + 1, 0)
+    for i in 0..edges.len() {
+        let reversed = nodes[edges[i].head].kind == Kind.StartPort || nodes[edges[i].tail].kind == Kind.EndPort
+        edges[i].reversed = reversed
+        if !reversed { start[edges[i].tail + 1] += 1 }
+    }
+    running_total(mut start)
+    let out: Vec<u64> = std.Vec.filled(start[n], 0)
+    let cursor = start.clone()
+    for i in 0..edges.len() {
+        if edges[i].reversed { continue }
+        let tail = edges[i].tail
+        out[cursor[tail]] = i
+        cursor[tail] += 1
+    }
+    for i in 0..n { cursor[i] = start[i] }
+    let state: Vec<u8> = std.Vec.filled(n, 0)
+    let stack: Vec<u64> = []
+    for root in 0..n {
+        if state[root] != 0 { continue }
+        stack.push(root)
+        state[root] = 1
+        while stack.len() > 0 {
+            let v = stack[stack.len() - 1]
+            if cursor[v] < start[v + 1] {
+                let e = out[cursor[v]]
+                cursor[v] += 1
+                let w = edges[e].head
+                if state[w] == 1 {
+                    edges[e].reversed = true
+                } else if state[w] == 0 {
+                    state[w] = 1
+                    stack.push(w)
+                }
+            } else {
+                state[v] = 2
+                stack.truncate(stack.len() - 1)
+            }
+        }
+    }
+}
+
+/// Gives every node a rank, `step` ranks apart for each unit of an edge's length.
+fn rank_nodes(mut nodes: Vec<LNode>, edges: [LEdge], step: u64) {
+    let n = nodes.len()
+    let m = edges.len()
+    let from: Vec<u64> = []
+    let to: Vec<u64> = []
+    let len: Vec<i64> = []
+    let out_start: Vec<u64> = std.Vec.filled(n + 1, 0)
+    let in_start: Vec<u64> = std.Vec.filled(n + 1, 0)
+    for e in edges {
+        let a = if e.reversed { e.head } else { e.tail }
+        let b = if e.reversed { e.tail } else { e.head }
+        from.push(a)
+        to.push(b)
+        len.push(((if e.minlen > 1 { e.minlen } else { 1 }) * step).to_i64())
+        out_start[a + 1] += 1
+        in_start[b + 1] += 1
+    }
+    running_total(mut out_start)
+    running_total(mut in_start)
+    let out_edges: Vec<u64> = std.Vec.filled(m, 0)
+    let in_edges: Vec<u64> = std.Vec.filled(m, 0)
+    let out_fill = out_start.clone()
+    let in_fill = in_start.clone()
+    for i in 0..m {
+        out_edges[out_fill[from[i]]] = i
+        out_fill[from[i]] += 1
+        in_edges[in_fill[to[i]]] = i
+        in_fill[to[i]] += 1
+    }
+
+    let gap = step.to_i64()
+    let r: Vec<i64> = std.Vec.filled(n, 0)
+    // Start ports go above every node later, so they don't push their targets down a rank.
+    for i in 0..n { if nodes[i].kind == Kind.StartPort { r[i] = -gap } }
+    let waiting: Vec<u64> = std.Vec.filled(n, 0)
+    let topo: Vec<u64> = []
+    for i in 0..n {
+        waiting[i] = in_start[i + 1] - in_start[i]
+        if waiting[i] == 0 { topo.push(i) }
+    }
+    let q: u64 = 0
+    while q < topo.len() {
+        let v = topo[q]
+        q += 1
+        for k in out_start[v]..out_start[v + 1] {
+            let e = out_edges[k]
+            let w = to[e]
+            if r[v] + len[e] > r[w] { r[w] = r[v] + len[e] }
+            waiting[w] -= 1
+            if waiting[w] == 0 { topo.push(w) }
+        }
+    }
+
+    // Longest-path ranking leaves loosely attached nodes far from their neighbours.
+    // Move each node toward the side that has more edges.
+    for _ in 0..8 {
+        let changed = false
+        for back in 0..topo.len() {
+            let v = topo[topo.len() - 1 - back]
+            let ins = in_start[v + 1] - in_start[v]
+            let outs = out_start[v + 1] - out_start[v]
+            if ins == outs { continue }
+            let next = std.i64.MAX
+            if outs > ins {
+                for k in out_start[v]..out_start[v + 1] {
+                    let e = out_edges[k]
+                    if r[to[e]] - len[e] < next { next = r[to[e]] - len[e] }
+                }
+            } else {
+                next = std.i64.MIN
+                for k in in_start[v]..in_start[v + 1] {
+                    let e = in_edges[k]
+                    if r[from[e]] + len[e] > next { next = r[from[e]] + len[e] }
+                }
+            }
+            if next != r[v] {
+                r[v] = next
+                changed = true
+            }
+        }
+        if !changed { break }
+    }
+
+    let least: i64 = 0
+    let most: i64 = 0
+    let found = false
+    let start_ports = false
+    for i in 0..n {
+        let kind = nodes[i].kind
+        if kind == Kind.StartPort { start_ports = true }
+        if kind == Kind.StartPort || kind == Kind.EndPort { continue }
+        if !found || r[i] < least { least = r[i] }
+        if !found || r[i] > most { most = r[i] }
+        found = true
+    }
+    for i in 0..n {
+        if nodes[i].kind == Kind.StartPort { r[i] = least - gap }
+        if nodes[i].kind == Kind.EndPort { r[i] = most + gap }
+    }
+    if start_ports { least -= gap }
+    for i in 0..n { nodes[i].rank = (r[i] - least).to_u64() }
+}

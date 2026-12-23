@@ -1,0 +1,103 @@
+/// Snapping against `oracle/transform-snapping.ts`.
+namespace shape
+
+/// The lines as the fixture writes them.
+fn snap_line_out(l: model.SnapLine) -> str {
+    let kind = match l.kind {
+        .Points => "points"
+        .Gap => "gap"
+        .Pointer => "pointer"
+    }
+    let direction = if l.kind is .Points { "" } else if l.direction is .Horizontal { "horizontal" } else { "vertical" }
+    "$kind $direction"
+}
+
+fn same_snap(mut r: Report, label: str, got: Snapped, want: std.json.Cursor) {
+    r.same_numbers("$label offset", [got.offset.x, got.offset.y], [number_of(at_index(want, 0)), number_of(at_index(want, 1))])
+    let lines = at_index(want, 2)
+    for l in got.lines {
+        let .Some(w) = (lines.next_elem() ?? .None) else {
+            r.same("$label extra line", snap_line_out(l), "")
+            return
+        }
+        r.same("$label line", snap_line_out(l), "${text_of(at_index(w, 0))} ${text_of(at_index(w, 1))}")
+        let g = Got {}
+        g.points(l.points)
+        r.same_numbers("$label line points", g.nums, numbers_of(at_index(w, 2)))
+    }
+    r.same("$label missing line", (lines.next_elem() ?? .None).is_some(), false)
+}
+
+test "snapping matches upstream" {
+    provide { std.sys.SystemFs } {
+        let text: str = std.sys.Fs.read_text("app/shape/fixtures/transform-snapping.json")?
+        let cases = std.json.Cursor.new(text)
+        let r = Report {}
+        let n: u64 = 0
+        while cases.next_elem()? is .Some(s) {
+            let label = "scene $n"
+            let scene = transform_scene_of(s.field("elements")?)
+            let selected = positions_of(s.field("selected")?)
+            let v = numbers_of(s.field("view")?)
+            let ctrl = s.field("ctrl")?.as_bool()?
+            let state = model.AppState {
+                zoom: v[2]
+                scroll_x: v[0]
+                scroll_y: v[1]
+                width: 420.0
+                height: 400.0
+                selected_elements_are_being_dragged: s.field("dragged")?.as_bool()?
+                objects_snap_mode_enabled: s.field("on")?.as_bool()?
+                grid_mode_enabled: s.field("grid")?.as_bool()?
+            }
+            state.active_tool.ty = if s.field("lasso")?.as_bool()? { .Lasso } else { .Selection }
+            let bounds = BoundsCache.new()
+            let cache = SnapCache.new()
+            cache.set_reference_snap_points(scene, selected, Viewport.of(state), mut bounds)
+            cache.set_visible_gaps(scene, selected, Viewport.of(state), mut bounds)
+
+            let drags = s.field("drags")?
+            while drags.next_elem()? is .Some(d) {
+                let offset = point_of(d.index(0)?)
+                let where_ = "$label drag $offset"
+                let got = if SnapSubject.of(scene, selected) is .Some(subject) {
+                    snap_dragged_elements(cache, subject, mut offset, state, ctrl)
+                } else {
+                    Snapped {}
+                }
+                r.same_numbers("$where_ rounded", [offset.x, offset.y], numbers_of(d.index(1)?))
+                same_snap(mut r, where_, got, d.index(2)?)
+            }
+
+            let resizes = s.field("resizes")?
+            while resizes.next_elem()? is .Some(d) {
+                let handle = handle_of(d.index(0)?)
+                let offset = point_of(d.index(1)?)
+                let moved = point_of(d.index(2)?)
+                let latest = transform_scene_of(s.field("elements")?)
+                for i in selected {
+                    let at = geo.pt(latest.elements[i].x + moved.x, latest.elements[i].y + moved.y)
+                    latest.mutate(i, model.ElementUpdate { x: .Some(at.x), y: .Some(at.y) })
+                }
+                let got = snap_resizing_elements(cache, latest, selected, get_common_bounds(scene, selected), offset, handle, state, ctrl)
+                same_snap(mut r, "$label resize $handle $offset", got, d.index(3)?)
+            }
+
+            let news = s.field("news")?
+            while news.next_elem()? is .Some(d) {
+                let i = number_of(d.index(0)?).to_u64()
+                let got = snap_new_element(cache, scene, i, point_of(d.index(1)?), point_of(d.index(2)?), state, ctrl)
+                same_snap(mut r, "$label new $i", got, d.index(3)?)
+            }
+
+            let pointers = s.field("pointers")?
+            while pointers.next_elem()? is .Some(d) {
+                let p = point_of(d.index(0)?)
+                same_snap(mut r, "$label pointer $p", get_snap_lines_at_pointer(scene, Viewport.of(state), p, state, ctrl, mut bounds), d.index(1)?)
+            }
+            n += 1
+        }
+        assert n == 150
+        r.check()
+    }
+}

@@ -1,0 +1,146 @@
+/// A line of text laid out for drawing and editing: where each glyph goes, and where the caret can stand.
+namespace typeface
+
+/// Consecutive glyphs of one face, positioned from the line's start with the baseline at y = 0. Draw them with
+/// `raster.List.glyph_run(run.face, size, run.glyphs, color)`, or when `is_color` each with `Fonts.color_glyph`.
+pub struct GlyphRun { pub face: u32, pub is_color: bool, pub glyphs: Vec<raster.GlyphPos> }
+
+/// One user-perceived character of a line and the space it takes. Bytes `start..end` of the text.
+@derive(Copy)
+pub struct Grapheme { pub start: u64, pub end: u64, pub left: f64, pub right: f64, pub is_rtl: bool }
+
+pub struct LineLayout {
+    pub width: f64
+    pub runs: Vec<GlyphRun>
+    /// In the order of the text.
+    pub graphemes: Vec<Grapheme>
+}
+
+/// Where a stretch of text of one cluster starts and what it covers.
+@derive(Copy)
+priv struct Extent { cluster: u32, is_rtl: bool, left: f64, right: f64 }
+
+/// Lays out one line. `is_rtl` is the direction of the paragraph: `is_rtl(text)` when drawing an element.
+pub fn layout_line(mut fonts: Fonts, line: str, font: Font, is_rtl: bool) -> LineLayout {
+    let width = shape_line(mut fonts, line, font, is_rtl)
+    let runs: Vec<GlyphRun> = []
+    let extents: Vec<Extent> = []
+    for p in fonts.line {
+        if extents.is_empty() || extents[extents.len() - 1].cluster != p.cluster || extents[extents.len() - 1].is_rtl != p.is_rtl {
+            extents.push(Extent { cluster: p.cluster, is_rtl: p.is_rtl, left: p.pen, right: p.pen + p.advance })
+        } else {
+            let last = extents.len() - 1
+            extents[last].left = std.num.min(extents[last].left, p.pen)
+            extents[last].right = std.num.max(extents[last].right, p.pen + p.advance)
+        }
+        if p.is_hidden { continue }
+        if runs.is_empty() || runs[runs.len() - 1].face != p.face {
+            runs.push(GlyphRun { face: p.face, is_color: fonts.faces[p.face.to_u64()].has_color(), glyphs: [] })
+        }
+        runs[runs.len() - 1].glyphs.push(raster.GlyphPos { glyph: p.glyph, x: p.x, y: p.y })
+    }
+    extents.sort_by { a, b => a.cluster.cmp(b.cluster) }
+    LineLayout { width, runs: move runs, graphemes: graphemes_of(line, extents) }
+}
+
+/// Shares out the space of each cluster among the characters in it, as browsers place carets inside ligatures.
+priv fn graphemes_of(line: str, extents: Vec<Extent>) -> Vec<Grapheme> {
+    let out: Vec<Grapheme> = []
+    let at: u64 = 0
+    while at < line.len() {
+        let end = std.text.next_grapheme(line, at)
+        out.push(Grapheme { start: at, end, left: 0.0, right: 0.0, is_rtl: false })
+        at = end
+    }
+    let next: u64 = 0
+    for i in 0..extents.len() {
+        let e = extents[i]
+        let limit = if i + 1 < extents.len() { extents[i + 1].cluster.to_u64() } else { line.len() }
+        let first = next
+        while next < out.len() && (out[next].start < limit || i + 1 == extents.len()) { next += 1 }
+        if next == first {
+            // More of a character that several clusters make up.
+            if first == 0 { continue }
+            out[first - 1].left = std.num.min(out[first - 1].left, e.left)
+            out[first - 1].right = std.num.max(out[first - 1].right, e.right)
+            continue
+        }
+        let step = (e.right - e.left) / (next - first).to_f64()
+        for j in first..next {
+            let place = (if e.is_rtl { next - 1 - j } else { j - first }).to_f64()
+            out[j].left = e.left + step * place
+            out[j].right = e.left + step * (place + 1.0)
+            out[j].is_rtl = e.is_rtl
+        }
+    }
+    out
+}
+
+/// Index of the character that ends after byte `offset`, or how many there are.
+priv fn grapheme_at(line: LineLayout, offset: u64) -> u64 {
+    let low: u64 = 0
+    let high = line.graphemes.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if line.graphemes[middle].end <= offset { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+@inline priv fn leading_edge(g: Grapheme) -> f64 { if g.is_rtl { g.right } else { g.left } }
+@inline priv fn trailing_edge(g: Grapheme) -> f64 { if g.is_rtl { g.left } else { g.right } }
+
+/// Where the caret before byte `offset` stands: at the leading edge of the character there, or after the last one.
+/// Offsets inside a character count as its start.
+pub fn LineLayout.caret_x(line: LineLayout, offset: u64) -> f64 {
+    let at = grapheme_at(line, offset)
+    if at < line.graphemes.len() { return leading_edge(line.graphemes[at]) }
+    if at == 0 { 0.0 } else { trailing_edge(line.graphemes[at - 1]) }
+}
+
+/// Where directions meet one offset has two places, after the character before it and before the one after it. This is
+/// the one closer to `x`, for a caret that was just put there with the pointer.
+pub fn LineLayout.caret_near(line: LineLayout, offset: u64, x: f64) -> f64 {
+    let first = line.caret_x(offset)
+    let at = grapheme_at(line, offset)
+    if at == 0 { return first }
+    let second = trailing_edge(line.graphemes[at - 1])
+    if (second - x).abs() < (first - x).abs() { second } else { first }
+}
+
+/// The byte offset of the caret position closest to `x`.
+pub fn LineLayout.offset_at(line: LineLayout, x: f64) -> u64 {
+    let best: u64 = 0
+    let closest = std.f64.INFINITY
+    for g in line.graphemes {
+        if g.right <= g.left { continue }
+        let middle = (g.left + g.right) / 2.0
+        let offset = if (x < middle) == g.is_rtl { g.end } else { g.start }
+        let distance = if x < g.left { g.left - x } else if x >= g.right { x - g.right } else { 0.0 }
+        if distance < closest {
+            closest = distance
+            best = offset
+        }
+    }
+    best
+}
+
+/// The horizontal stretches, left to right, that cover bytes `from..to`. More than one where directions mix.
+pub fn LineLayout.selection(line: LineLayout, from: u64, to: u64) -> Vec<(f64, f64)> {
+    let parts: Vec<(f64, f64)> = []
+    for g in line.graphemes {
+        if g.start >= to { break }
+        if g.end > from && g.right > g.left { parts.push((g.left, g.right)) }
+    }
+    parts.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+    let out: Vec<(f64, f64)> = []
+    for part in parts {
+        let n = out.len()
+        if n > 0 && part.0 - out[n - 1].1 < 0.001 {
+            out[n - 1].1 = std.num.max(out[n - 1].1, part.1)
+        } else {
+            out.push(part)
+        }
+    }
+    out
+}

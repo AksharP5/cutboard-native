@@ -1,0 +1,203 @@
+/// Glyph outlines from `glyf` tables: contours of quadratic curves, and glyphs made of other glyphs.
+namespace typeface
+
+priv const MAX_PARTS: u32 = 16
+
+/// The outline in font units with y up; empty for a blank.
+priv fn glyph_outline(d: [u8], f: Face, glyph: u32) -> geo.Path {
+    let path = geo.Path.new()
+    if f.cff.exists() {
+        cff_outline(d, f, glyph, mut path)
+        return path
+    }
+    let points: Vec<OutlinePoint> = []
+    push_points(d, f, glyph, 0, mut points)
+    let shift = bearing_shift(d, f, glyph, 0)
+    if shift != 0 { for p in mut points { p.x += shift.to_f64() } }
+    trace(points, mut path)
+    path
+}
+
+/// A glyph's leftmost point goes where its metrics say it is, or the metrics of the part it takes them from.
+priv fn bearing_shift(d: [u8], f: Face, glyph: u32, depth: u32) -> i32 {
+    let at = glyph_at(d, f, glyph)
+    if at == 0 || depth > MAX_PARTS { return 0 }
+    if int16(d, at) < 0 {
+        let read = at + 10
+        for _ in 0..256 {
+            let flags = be16(d, read)
+            if flags & 0x200 != 0 { return bearing_shift(d, f, be16(d, read + 2), depth + 1) }
+            if flags & 0x20 == 0 { break }
+            read += part_size(flags)
+        }
+    }
+    f.left_bearing(d, glyph) - int16(d, at + 2)
+}
+
+priv fn part_size(flags: u32) -> u64 {
+    let arguments: u64 = if flags & 1 != 0 { 4 } else { 2 }
+    4 + arguments + (if flags & 8 != 0 { 2 } else if flags & 0x40 != 0 { 4 } else if flags & 0x80 != 0 { 8 } else { 0 })
+}
+
+@derive(Copy)
+priv struct OutlinePoint { x: f64, y: f64, is_on: bool, ends: bool }
+
+/// The glyph's contour points. A part's points are transformed and appended to the whole's.
+priv fn push_points(d: [u8], f: Face, glyph: u32, depth: u32, mut out: Vec<OutlinePoint>) {
+    let at = glyph_at(d, f, glyph)
+    if at == 0 || depth > MAX_PARTS || out.len() > 65536 { return }
+    let contours = int16(d, at)
+    if contours < 0 {
+        push_parts_of(d, f, at + 10, depth, mut out)
+        return
+    }
+    let ends = at + 10
+    let contour_count = contours.to_u64()
+    if contour_count == 0 { return }
+    let count = off16(d, ends + 2 * (contour_count - 1)) + 1
+    let instructions = ends + 2 * contour_count
+    let read = instructions + 2 + off16(d, instructions)
+    if read + count / 256 > d.len() { return }
+    let flags: Vec<u32> = Vec.with_capacity(count)
+    while flags.len() < count {
+        let flag = be8(d, read)
+        read += 1
+        flags.push(flag)
+        if flag & 8 != 0 {
+            for _ in 0..be8(d, read) { if flags.len() < count { flags.push(flag) } }
+            read += 1
+        }
+    }
+    let first = out.len()
+    let x: i32 = 0
+    for flag in flags {
+        if flag & 2 != 0 {
+            let step = be8(d, read).to_i32()
+            x += if flag & 16 != 0 { step } else { -step }
+            read += 1
+        } else if flag & 16 == 0 {
+            x += int16(d, read)
+            read += 2
+        }
+        out.push(OutlinePoint { x: x.to_f64(), y: 0.0, is_on: flag & 1 != 0, ends: false })
+    }
+    let y: i32 = 0
+    for i in 0..count {
+        let flag = flags[i]
+        if flag & 4 != 0 {
+            let step = be8(d, read).to_i32()
+            y += if flag & 32 != 0 { step } else { -step }
+            read += 1
+        } else if flag & 32 == 0 {
+            y += int16(d, read)
+            read += 2
+        }
+        out[first + i].y = y.to_f64()
+    }
+    for i in 0..contour_count {
+        let last = off16(d, ends + 2 * i)
+        if last < count { out[first + last].ends = true }
+    }
+}
+
+priv fn push_parts_of(d: [u8], f: Face, start: u64, depth: u32, mut out: Vec<OutlinePoint>) {
+    let read = start
+    let whole = out.len()
+    for _ in 0..256 {
+        let flags = be16(d, read)
+        let glyph = be16(d, read + 2)
+        read += 4
+        let has_words = flags & 1 != 0
+        let first = read
+        read += if has_words { 4 } else { 2 }
+        let m = geo.Affine {}
+        if flags & 8 != 0 {
+            m.a = f2dot14(d, read)
+            m.d = m.a
+            read += 2
+        } else if flags & 0x40 != 0 {
+            m.a = f2dot14(d, read)
+            m.d = f2dot14(d, read + 2)
+            read += 4
+        } else if flags & 0x80 != 0 {
+            m.a = f2dot14(d, read)
+            m.b = f2dot14(d, read + 2)
+            m.c = f2dot14(d, read + 4)
+            m.d = f2dot14(d, read + 6)
+            read += 8
+        }
+        let part = out.len()
+        push_points(d, f, glyph, depth + 1, mut out)
+        if flags & 2 != 0 {
+            m.e = (if has_words { int16(d, first) } else { int8(d, first) }).to_f64()
+            m.f = (if has_words { int16(d, first + 2) } else { int8(d, first + 1) }).to_f64()
+            if flags & 0x800 != 0 {
+                m.e *= std.f64.hypot(m.a, m.b)
+                m.f *= std.f64.hypot(m.c, m.d)
+            }
+        } else {
+            // The arguments name a point of the whole and one of the part that must meet.
+            let on = whole + (if has_words { off16(d, first) } else { be8(d, first).to_u64() })
+            let own = part + (if has_words { off16(d, first + 2) } else { be8(d, first + 1).to_u64() })
+            if on < part && own < out.len() {
+                let moved = m.apply(geo.pt(out[own].x, out[own].y))
+                m.e = out[on].x - moved.x
+                m.f = out[on].y - moved.y
+            }
+        }
+        for i in part..out.len() {
+            let p = m.apply(geo.pt(out[i].x, out[i].y))
+            out[i].x = p.x
+            out[i].y = p.y
+        }
+        if flags & 0x20 == 0 { return }
+    }
+}
+
+@inline priv fn f2dot14(d: [u8], at: u64) -> f64 { int16(d, at).to_f64() / 16384.0 }
+
+/// Between two control points a contour passes through their middle.
+priv fn trace(points: Vec<OutlinePoint>, mut path: geo.Path) {
+    let first: u64 = 0
+    for last in 0..points.len() {
+        if !points[last].ends { continue }
+        trace_contour(points, first, last, mut path)
+        first = last + 1
+    }
+}
+
+priv fn trace_contour(points: Vec<OutlinePoint>, first: u64, last: u64, mut path: geo.Path) {
+    if last <= first { return }
+    let start = points[first]
+    let from = first + 1
+    let to = last + 1
+    if !start.is_on {
+        from = first
+        if points[last].is_on {
+            start = points[last]
+            to = last
+        } else {
+            start = middle(start, points[last])
+        }
+    }
+    path.move_to(start.x, start.y)
+    let control: Option<OutlinePoint> = .None
+    for i in from..to {
+        let p = points[i]
+        if control is .Some(c) {
+            let end = if p.is_on { p } else { middle(c, p) }
+            path.quad_to(c.x, c.y, end.x, end.y)
+            control = if p.is_on { .None } else { .Some(p) }
+        } else if p.is_on {
+            path.line_to(p.x, p.y)
+        } else {
+            control = .Some(p)
+        }
+    }
+    if control is .Some(c) { path.quad_to(c.x, c.y, start.x, start.y) }
+    path.close()
+}
+
+priv fn middle(a: OutlinePoint, b: OutlinePoint) -> OutlinePoint {
+    OutlinePoint { x: (a.x + b.x) / 2.0, y: (a.y + b.y) / 2.0, is_on: true, ends: false }
+}

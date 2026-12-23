@@ -1,0 +1,313 @@
+/// Port of `element/src/zindex.ts`: moving the selection through the z-order. Each function reorders the scene, repairs
+/// the indices of what moved, and leaves the rest alone. `order` is the arrangement being built, as positions in
+/// `scene.elements`.
+namespace shape
+
+@derive(Copy, Eq, Show) priv enum ZDirection { Left, Right }
+
+/// Marks the elements the selection stands for: with their labels, and with a frame everything in it, deleted or not.
+priv fn elements_to_move(scene: model.Scene, state: model.AppState) -> Vec<bool> {
+    let options = model.SelectionOptions { include_bound_text_element: true }
+    let marks: Vec<bool> = [false for _ in 0..scene.elements.len()]
+    let frames: Set<str> = Set.new()
+    for i in model.get_selected_elements(scene, state.selected_element_ids, options) {
+        marks[i] = true
+        if scene.elements[i].is_frame_like() { frames.insert(scene.elements[i].id.clone()) }
+    }
+    if frames.is_empty() { return marks }
+    for i in 0..scene.elements.len() {
+        if scene.elements[i].frame_id is .Some(id) {
+            if frames.contains(id) { marks[i] = true }
+        }
+    }
+    marks
+}
+
+/// `getIndicesToMove`: where in `order` the marked elements are, with the deleted ones between two of them.
+priv fn get_indices_to_move(scene: model.Scene, order: [u64], marks: [bool]) -> Vec<u64> {
+    let selected: Vec<u64> = []
+    let pending: Vec<u64> = []
+    let include_deleted: Option<u64> = .None
+    for at in 0..order.len() {
+        if marks[order[at]] {
+            selected.append_copy(pending)
+            pending.clear()
+            selected.push(at)
+            include_deleted = .Some(at + 1)
+        } else if scene.elements[order[at]].is_deleted && include_deleted == .Some(at) {
+            include_deleted = .Some(at + 1)
+            pending.push(at)
+        } else {
+            pending.clear()
+        }
+    }
+    selected
+}
+
+/// The runs of consecutive indices, as (first, last).
+priv fn to_contiguous_groups(indices: [u64]) -> Vec<(u64, u64)> {
+    let runs: Vec<(u64, u64)> = []
+    for i in indices {
+        let n = runs.len()
+        if n > 0 && runs[n - 1].1 + 1 == i { runs[n - 1] = (runs[n - 1].0, i) } else { runs.push((i, i)) }
+    }
+    runs
+}
+
+priv fn index_in(order: [u64], element: u64) -> u64 {
+    for at in 0..order.len() {
+        if order[at] == element { return at }
+    }
+    order.len()
+}
+
+/// `getTargetIndexAccountingForBinding`: a container and its label count as one.
+priv fn target_index_accounting_for_binding(
+    scene: model.Scene,
+    order: [u64],
+    candidate: u64,
+    direction: ZDirection,
+) -> u64 {
+    let next = scene.elements[order[candidate]]
+    let bound: Option<u64> = if (next.container_id ?? "") != "" {
+        scene.position(next.container_id ?? "")
+    } else if model.get_bound_text_element_id(next) is .Some(id) {
+        scene.position(id)
+    } else {
+        .None
+    }
+    let .Some(i) = bound else { return candidate }
+    let other = index_in(order, i)
+    if direction is .Left { std.num.min<u64>(other, candidate) } else { std.num.max<u64>(other, candidate) }
+}
+
+/// The first or last index in `order` of the elements that match.
+priv fn edge_index(order: [u64], direction: ZDirection, matches: u64 -> bool) -> Option<u64> {
+    if direction is .Left {
+        for at in 0..order.len() {
+            if matches(order[at]) { return .Some(at) }
+        }
+        return .None
+    }
+    for back in 1..=order.len() {
+        if matches(order[order.len() - back]) { return .Some(order.len() - back) }
+    }
+    .None
+}
+
+priv fn is_of_target_frame(e: model.Element, frame_id: str) -> bool { e.id == frame_id || is_child_of(e, frame_id) }
+
+/// `getTargetIndex`: the closest index the element at `boundary` can go to.
+priv fn get_target_index(
+    scene: model.Scene,
+    order: [u64],
+    editing_group_id: str,
+    boundary: u64,
+    direction: ZDirection,
+    containing_frame: str,
+) -> Option<u64> {
+    let accepts = Candidates { frame: containing_frame.clone(), group: editing_group_id.clone() }
+    let found: Option<u64> = .None
+    if direction is .Left {
+        let from = if boundary == 0 { 0 } else { boundary - 1 }
+        for back in 0..=from {
+            if accepts.include(scene.elements[order[from - back]]) {
+                found = .Some(from - back)
+                break
+            }
+        }
+    } else {
+        for at in boundary + 1..order.len() {
+            if accepts.include(scene.elements[order[at]]) {
+                found = .Some(at)
+                break
+            }
+        }
+    }
+    let .Some(candidate) = found else { return .None }
+    let next = scene.elements[order[candidate]]
+
+    if editing_group_id != "" {
+        let source = scene.elements[order[boundary]]
+        if std.text.join(source.group_ids, "") == std.text.join(next.group_ids, "") {
+            return .Some(target_index_accounting_for_binding(scene, order, candidate, direction))
+        }
+        // Outside the group being edited.
+        if !is_element_in_group(next, editing_group_id) { return .None }
+    }
+
+    if containing_frame == "" && ((next.frame_id ?? "") != "" || next.is_frame_like()) {
+        let frame_id = if (next.frame_id ?? "") != "" { next.frame_id.clone() ?? "" } else { next.id.clone() }
+        return edge_index(order, direction, { i => is_of_target_frame(scene.elements[i], frame_id) })
+    }
+
+    let depth = next.group_ids.len()
+    if depth == 0 { return .Some(target_index_accounting_for_binding(scene, order, candidate, direction)) }
+    let sibling: Option<u64> = if editing_group_id == "" { .Some(depth - 1) } else {
+        let at = editing_position(next.group_ids, .Some(editing_group_id.clone())) ?? 0
+        if at == 0 { .None } else { .Some(at - 1) }
+    }
+    let .Some(level) = sibling else { return .Some(candidate) }
+    let group_id = next.group_ids[level].clone()
+    edge_index(order, direction, { i => is_element_in_group(scene.elements[i], group_id) })
+}
+
+/// Which elements a move may land on: in the frame when moving its children, else in the group being edited.
+priv struct Candidates { frame: str, group: str }
+
+priv fn Candidates.include(c: Candidates, e: model.Element) -> bool {
+    if e.is_deleted { return false }
+    if c.frame != "" { return is_child_of(e, c.frame) }
+    c.group == "" || is_element_in_group(e, c.group)
+}
+
+/// Puts the scene in `order` and gives the moved elements indices that fit.
+priv fn apply_order(mut scene: model.Scene, order: [u64], moved: Set<str>) {
+    for at in 0..order.len() {
+        if order[at] == at { continue }
+        model.permute(mut scene.elements, order)
+        break
+    }
+    model.sync_moved_indices(mut scene.elements, moved, mut scene.env)
+}
+
+priv fn ids_at(scene: model.Scene, order: [u64], indices: [u64]) -> Set<str> {
+    let ids: Set<str> = Set.new()
+    for at in indices { ids.insert(scene.elements[order[at]].id.clone()) }
+    ids
+}
+
+/// Reorders the run `first..=last` of `order` with the elements up to `target`. False when they overlap.
+priv fn move_run(mut order: Vec<u64>, first: u64, last: u64, target: u64, direction: ZDirection) -> bool {
+    if direction is .Left {
+        if target > first { return false }
+        rotate_left(mut order, target, first, last + 1)
+        return true
+    }
+    if target < last { return false }
+    rotate_left(mut order, first, last + 1, target + 1)
+    true
+}
+
+/// Swaps the neighbouring stretches `from..middle` and `middle..end`.
+priv fn rotate_left(mut order: Vec<u64>, from: u64, middle: u64, end: u64) {
+    let front = order.view_of()[from..middle].to_vec()
+    for at in middle..end { order[at - front.len()] = order[at] }
+    for k in 0..front.len() { order[end - front.len() + k] = front[k] }
+}
+
+/// `shiftElementsByOne`.
+priv fn shift_elements_by_one(mut scene: model.Scene, state: model.AppState, direction: ZDirection) {
+    let order: Vec<u64> = [i for i in 0..scene.elements.len()]
+    let indices = get_indices_to_move(scene, order, elements_to_move(scene, state))
+    let moved = ids_at(scene, order, indices)
+    let runs = to_contiguous_groups(indices)
+    if direction is .Right { runs.reverse() }
+    let frames: Set<str> = Set.new()
+    for i in indices {
+        if scene.elements[i].is_frame_like() { frames.insert(scene.elements[i].id.clone()) }
+    }
+
+    let editing = state.editing_group_id ?? ""
+    for run in runs {
+        let boundary = if direction is .Left { run.0 } else { run.1 }
+        let with_frame = false
+        for at in run.0..=run.1 {
+            if scene.elements[order[at]].frame_id is .Some(id) {
+                if frames.contains(id) { with_frame = true }
+            }
+        }
+        let containing: str = if with_frame { "" } else { scene.elements[order[boundary]].frame_id.clone() ?? "" }
+        let target = get_target_index(scene, order, editing, boundary, direction, containing)
+        let .Some(to) = target else { continue }
+        if to == boundary { continue }
+        if !move_run(mut order, run.0, run.1, to, direction) { return }
+    }
+    apply_order(mut scene, order, moved)
+    scene.replace_all_elements(std.mem.take(mut scene.elements))
+}
+
+/// `shiftElementsToEnd` for the marked elements: to the end of the frame, of the group being edited, or of everything.
+priv fn shift_elements_to_end(
+    mut scene: model.Scene,
+    marks: [bool],
+    editing_group_id: str,
+    direction: ZDirection,
+    containing_frame: str,
+) {
+    let order: Vec<u64> = [i for i in 0..scene.elements.len()]
+    let indices = get_indices_to_move(scene, order, marks)
+    if indices.is_empty() { return }
+    let n = order.len()
+    let edge: Option<u64> = if containing_frame != "" {
+        let at = edge_index(order, direction, { i => is_of_target_frame(scene.elements[i], containing_frame) })
+        if at.is_none() && direction is .Left { .Some(0) } else { at }
+    } else if editing_group_id != "" {
+        edge_index(order, direction, { i => is_element_in_group(scene.elements[i], editing_group_id) })
+    } else {
+        .Some(if direction is .Left { 0 } else { n - 1 })
+    }
+    let .Some(end) = edge else { return }
+    let first = if direction is .Left { end } else { indices[0] }
+    let last = if direction is .Left { indices[indices.len() - 1] } else { end }
+    if first > last || indices[0] < first || indices[indices.len() - 1] > last { return }
+
+    let targets: Set<u64> = Set.new()
+    for at in indices { targets.insert(at) }
+    let displaced = [at for at in first..last + 1 if !targets.contains(at)]
+    let next: Vec<u64> = Vec.with_capacity(n)
+    for at in 0..first { next.push(at) }
+    if direction is .Left { next.append_copy(indices) }
+    next.append_copy(displaced)
+    if direction is .Right { next.append_copy(indices) }
+    for at in last + 1..n { next.push(at) }
+    apply_order(mut scene, next, ids_at(scene, order, indices))
+}
+
+/// `shiftElementsAccountingForFrames`: children selected without their frame move within it, frame by frame, and then
+/// everything else.
+priv fn shift_elements_accounting_for_frames(mut scene: model.Scene, state: model.AppState, direction: ZDirection) {
+    let marks = elements_to_move(scene, state)
+    let frames: Set<str> = Set.new()
+    for i in 0..marks.len() {
+        if marks[i] && scene.elements[i].is_frame_like() { frames.insert(scene.elements[i].id.clone()) }
+    }
+    let regular: Vec<str> = []
+    let children: Map<str, Vec<str>> = Map.new()
+    for i in 0..marks.len() {
+        if !marks[i] { continue }
+        let e = scene.elements[i]
+        let frame_id = e.frame_id.clone() ?? ""
+        if frame_id == "" || e.is_frame_like() || frames.contains(frame_id) {
+            regular.push(e.id.clone())
+        } else {
+            children.push_entry(move frame_id, e.id.clone())
+        }
+    }
+
+    let group = state.editing_group_id.clone() ?? ""
+    for (frame_id, ids) in children.entries() {
+        shift_elements_to_end(mut scene, marks_of(scene, ids), group, direction, frame_id)
+    }
+    shift_elements_to_end(mut scene, marks_of(scene, regular), group, direction, "")
+    scene.replace_all_elements(std.mem.take(mut scene.elements))
+}
+
+priv fn marks_of(scene: model.Scene, ids: [str]) -> Vec<bool> {
+    let set: Set<str> = Set.new()
+    for id in ids { set.insert(id.clone()) }
+    [set.contains(e.id) for e in scene.elements]
+}
+
+/// Sends the selection one step back.
+pub fn move_one_left(mut scene: model.Scene, state: model.AppState) { shift_elements_by_one(mut scene, state, .Left) }
+/// Brings the selection one step forward.
+pub fn move_one_right(mut scene: model.Scene, state: model.AppState) { shift_elements_by_one(mut scene, state, .Right) }
+/// Sends the selection to the back.
+pub fn move_all_left(mut scene: model.Scene, state: model.AppState) {
+    shift_elements_accounting_for_frames(mut scene, state, .Left)
+}
+/// Brings the selection to the front.
+pub fn move_all_right(mut scene: model.Scene, state: model.AppState) {
+    shift_elements_accounting_for_frames(mut scene, state, .Right)
+}

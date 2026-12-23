@@ -1,0 +1,132 @@
+/// The parts of `element/src/image.ts` that need no browser. Decoding images and keeping them decoded is the
+/// renderer's.
+namespace shape
+
+/// `getInitializedImageElements`: the images among `elements` that have a file.
+pub fn get_initialized_image_elements(scene: model.Scene, elements: [u64]) -> Vec<u64> {
+    [i for i in elements if scene.elements[i].is_initialized_image()]
+}
+
+struct SvgAttribute { name: str, value: str, start: u64, end: u64 }
+
+/// The opening tag of the outermost `<svg>`.
+struct SvgTag { start: u64, name_end: u64, attributes: Vec<SvgAttribute> = [], end: u64 }
+
+fn SvgTag.value(t: SvgTag, name: str) -> Option<str> {
+    for a in t.attributes { if a.name == name { return .Some(a.value.clone()) } }
+    .None
+}
+
+priv fn is_xml_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+
+/// Reads the tag from its `<`. None if it is malformed.
+priv fn read_svg_tag(text: str, start: u64) -> Option<SvgTag> {
+    let bytes: [u8] = text
+    let out = SvgTag { start, name_end: start + 4, end: 0 }
+    let at = out.name_end
+    loop {
+        let spaced = at
+        while at < bytes.len() && is_xml_space(bytes[at]) { at += 1 }
+        if at >= bytes.len() { return .None }
+        if bytes[at] == '>' || bytes[at] == '/' && at + 1 < bytes.len() && bytes[at + 1] == '>' {
+            out.end = at
+            return .Some(move out)
+        }
+        if spaced == at { return .None }
+        let name = at
+        while at < bytes.len() && !is_xml_space(bytes[at]) && bytes[at] != '=' && bytes[at] != '>' && bytes[at] != '/' { at += 1 }
+        let name_end = at
+        while at < bytes.len() && is_xml_space(bytes[at]) { at += 1 }
+        if name == name_end || at >= bytes.len() || bytes[at] != '=' { return .None }
+        at += 1
+        while at < bytes.len() && is_xml_space(bytes[at]) { at += 1 }
+        if at >= bytes.len() || bytes[at] != '"' && bytes[at] != '\'' { return .None }
+        let quote = bytes[at]
+        let value = at + 1
+        at = value
+        while at < bytes.len() && bytes[at] != quote { at += 1 }
+        if at >= bytes.len() { return .None }
+        at += 1
+        out.attributes.push(SvgAttribute { name: text[name..name_end].clone(), value: text[value..at - 1].clone(), start: name, end: at })
+    }
+}
+
+/// Where the first `<svg` element starts, past declarations, comments and other elements.
+priv fn find_svg(text: str) -> Option<u64> {
+    let at: u64 = 0
+    loop {
+        let open = text.find_from("<", at) ?? return .None
+        if text.matches_at(open, "<!--") {
+            at = (text.find_from("-->", open + 4) ?? return .None) + 3
+        } else if text.matches_at(open, "<![CDATA[") {
+            at = (text.find_from("]]>", open) ?? return .None) + 3
+        } else if text.matches_at(open, "<!") {
+            // A document type may hold declarations of its own.
+            let close = text.find_from(">", open) ?? return .None
+            let inner = text.find_from("[", open) ?? text.len()
+            if inner < close { close = text.find_from(">", text.find_from("]", inner) ?? return .None) ?? return .None }
+            at = close + 1
+        } else if text.matches_at(open, "<?") {
+            at = (text.find_from("?>", open) ?? return .None) + 2
+        } else if text.matches_at(open, "<svg") {
+            let bytes: [u8] = text
+            let after = open + 4
+            if after < bytes.len() && (is_xml_space(bytes[after]) || bytes[after] == '>' || bytes[after] == '/') { return .Some(open) }
+            at = after
+        } else {
+            at = open + 1
+        }
+    }
+}
+
+/// Percentages and `auto` would have the image change its size with the zoom.
+priv fn fixed_length(value: Option<str>) -> Option<str> {
+    let .Some(length) = value else { return .None }
+    if length == "" || length.contains("%") || length == "auto" { .None } else { .Some(length.clone()) }
+}
+
+/// `normalizeSVG`: gives an SVG a namespace, a fixed size and a view box, which it needs for being drawn at any size.
+/// None if the text has no readable `<svg>`. Upstream parses the rest as well; here a decoder finds what is wrong
+/// with it.
+pub fn normalize_svg(text: str) -> Option<str> {
+    let tag = read_svg_tag(text, find_svg(text) ?? return .None) ?? return .None
+    let set: Vec<(str, str)> = []
+    if tag.value("xmlns").is_none() { set.push(("xmlns", "http://www.w3.org/2000/svg")) }
+    let width = fixed_length(tag.value("width"))
+    let height = fixed_length(tag.value("height"))
+    let view_box = tag.value("viewBox") ?? ""
+    if width.is_none() || height.is_none() {
+        let sizes = Pattern.of("\\d+ +\\d+ +(\\d+(?:\\.\\d+)?) +(\\d+(?:\\.\\d+)?)")
+        if sizes.find(view_box) is .Some(m) {
+            width = m.group(view_box, 1)
+            height = m.group(view_box, 2)
+        }
+        set.push(("width", (width ?? "50").clone()))
+        set.push(("height", (height ?? "50").clone()))
+    }
+    if view_box == "" { set.push(("viewBox", "0 0 ${width ?? "50"} ${height ?? "50"}")) }
+
+    let out = text[0..tag.name_end].clone()
+    let from = tag.name_end
+    for a in tag.attributes {
+        let at = set.find_index({ s => s.0 == a.name }) ?? { continue }
+        out.push(text[from..a.start])
+        push_svg_attribute(mut out, set[at].0, set[at].1)
+        from = a.end
+        let _ = set.remove(at) ?? continue
+    }
+    out.push(text[from..tag.end])
+    for (name, value) in set {
+        out.push(" ")
+        push_svg_attribute(mut out, name, value)
+    }
+    out.push(text[tag.end..text.len()])
+    .Some(move out)
+}
+
+priv fn push_svg_attribute(mut out: str, name: str, value: str) {
+    out.push(name)
+    out.push("=\"")
+    out.push(value.replace("\"", "&quot;"))
+    out.push("\"")
+}

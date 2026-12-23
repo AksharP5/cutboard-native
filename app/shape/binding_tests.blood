@@ -1,0 +1,249 @@
+/// Bindings against `oracle/arrows-binding.ts`: every arrow is dragged, bound, let go and moved with what it is
+/// bound to, and compared with the rest of the scene after each step.
+namespace shape
+
+fn flag_field(c: std.json.Cursor, name: str) -> bool { bool_field(c, name) ?? false }
+
+fn optional_point_field(c: std.json.Cursor, name: str) -> Option<geo.Point> {
+    let .Some(p) = optional_field(c, name) else { return .None }
+    if is_null(p) { .None } else { .Some(point_of(p)) }
+}
+
+fn bind_mode_of(name: str) -> model.BindMode {
+    match name {
+        "inside" => .Inside
+        "skip" => .Skip
+        _ => .Orbit
+    }
+}
+
+fn end_of(c: std.json.Cursor) -> model.ArrowEnd { if text_of(c) == "start" { .Start } else { .End } }
+
+/// `appStates` of `oracle/arrows-scene.ts`.
+fn app_state_of(c: std.json.Cursor, element_id: str) -> model.AppState {
+    let app = model.AppState {}
+    app.bind_mode = bind_mode_of(text_of(c.field("bindMode") ?? c))
+    app.grid_mode_enabled = flag_field(c, "gridModeEnabled")
+    app.grid_size = number_field(c, "gridSize") ?? 20.0
+    app.is_binding_enabled = flag_field(c, "isBindingEnabled")
+    app.is_midpoint_snapping_enabled = flag_field(c, "isMidpointSnappingEnabled")
+    app.zoom = number_field(c.field("zoom") ?? c, "value") ?? 1.0
+    let .Some(selected) = optional_field(c, "selectedLinearElement") else { return app }
+    if is_null(selected) { return app }
+    let start = selected.field("initialState") ?? selected
+    let editor = model.LinearElementEditor { element_id: element_id.clone() }
+    editor.initial_state.origin = optional_point_field(start, "origin")
+    editor.initial_state.arrow_start_is_inside = flag_field(start, "arrowStartIsInside")
+    editor.initial_state.alt_focus_point = optional_point_field(start, "altFocusPoint")
+    editor.initial_state.arrow_other_endpoint_initial_binding = nullable_binding(start, "arrowOtherEndpointInitialBinding") ?? .None
+    if optional_field(start, "elbowDragEnclosingIds") is .Some(ids) {
+        if !is_null(ids) { editor.initial_state.elbow_drag_enclosing_ids = .Some(strings_of(ids)) }
+    }
+    app.selected_linear_element = .Some(move editor)
+    app
+}
+
+fn at_id(scene: model.Scene, id: str) -> u64 { scene.position(id) ?? 1000000 }
+
+/// The number in ids like `e12`.
+fn id_number(id: str) -> f64 { std.num.parse_f64(id[1..]) ?? -1.0 }
+
+/// `worldOf` of `oracle/arrows-scene.ts`.
+fn world_of(scene: model.Scene) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for e in scene.elements {
+        out.push(id_number(e.id))
+        out.push(e.version.to_f64())
+        if e.bound_elements is .Some(items) {
+            out.push(items.len().to_f64())
+            for b in items { out.push(id_number(b.id)) }
+        } else {
+            out.push(-1.0)
+        }
+    }
+    out
+}
+
+fn strategy_numbers(s: BindingStrategy, scene: model.Scene) -> Vec<f64> {
+    match s {
+        .Keep => [0.0]
+        .Break => [1.0]
+        .Bind { mode, element, focus } => {
+            let m = match mode {
+                .Inside => 0.0
+                .Orbit => 1.0
+                .Skip => 2.0
+            }
+            [2.0, m, id_number(scene.elements[element].id), focus.x, focus.y]
+        }
+    }
+}
+
+fn check_optional_point(label: str, got: Option<geo.Point>, want: std.json.Cursor) needs { std.test.Asserts } {
+    let numbers: Vec<f64> = if got is .Some(p) { [p.x, p.y] } else { [] }
+    let expected: Vec<f64> = if is_null(want) { [] } else { numbers_of(want) }
+    check_numbers(label, numbers, expected)
+}
+
+test "arrows bind and follow what they are bound to as upstream does" {
+    provide { std.sys.SystemFs } {
+        let source: str = std.sys.Fs.read_text("app/shape/fixtures/binding.json")?
+        let cases = std.json.Cursor.new(source).field("cases")?
+        let n: u64 = 0
+        let checked: u64 = 0
+        while cases.next_elem()? is .Some(c) {
+            let scene = arrow_scene_of(c.field("elements")?)
+            let id = c.field("arrow")?.as_str()?
+            let steps = c.field("steps")?
+            let step: u64 = 0
+            while steps.next_elem()? is .Some(row) {
+                let name = row.index(0)?.as_str()?
+                let label = "$n.$step $name"
+                step += 1
+                checked += 1
+                let args = row.index(1)?
+                let i = at_id(scene, id)
+                let result = row.index(2)?
+                let labels: Vec<u64> = []
+                let nothing: Set<str> = Set.new()
+                match name {
+                    "drag" => {
+                        let moves: Vec<PointMove> = []
+                        let list = args.index(0)?
+                        while list.next_elem()? is .Some(m) {
+                            let v = numbers_of(m)
+                            moves.push(PointMove { index: v[0].to_u64(), point: geo.pt(v[1], v[2]) })
+                        }
+                        let pointer = point_of(args.index(1)?)
+                        let app = app_state_of(args.index(2)?, id)
+                        let o = args.index(3)?
+                        let options = StrategyOptions {
+                            new_arrow: flag_field(o, "newArrow")
+                            alt_key: flag_field(o, "altKey")
+                            angle_locked: flag_field(o, "angleLocked")
+                            initial_binding: flag_field(o, "initialBinding")
+                            finalize: flag_field(o, "finalize")
+                            grid_size: number_field(o, "gridSize")
+                            complex_bindings: flag_field(o, "complex")
+                        }
+                        let plan = get_binding_strategy_for_dragging_binding_element_endpoints(scene.elements[i], moves, pointer, scene, app, options)
+                        check_numbers("$label start", strategy_numbers(plan.start, scene), numbers_of(result.index(0)?))
+                        check_numbers("$label end", strategy_numbers(plan.end, scene), numbers_of(result.index(1)?))
+                        let done = bind_or_unbind_binding_element(mut scene, i, moves, pointer, app, options)
+                        check_numbers("$label settled start", strategy_numbers(done.start, scene), numbers_of(result.index(2)?))
+                        check_numbers("$label settled end", strategy_numbers(done.end, scene), numbers_of(result.index(3)?))
+                    }
+                    "shape" => {
+                        let at = at_id(scene, args.index(0)?.as_str()?)
+                        let _ = mutate_element(mut scene, at, update_of(args.index(1)?))
+                        let along: Set<str> = Set.new()
+                        if args.index(2)?.as_bool()? { along.insert(id.clone()) }
+                        update_bound_elements(mut scene, at, along, mut labels)
+                    }
+                    "unbind" => {
+                        let was = unbind_binding_element(mut scene, i, end_of(args.index(0)?))
+                        assert (was ?? "") == text_of(result)
+                    }
+                    "bind" => {
+                        let focus: Option<geo.Point> = if (try args.index(5)) is .Ok(p) { .Some(point_of(p)) } else { .None }
+                        bind_binding_element(
+                            mut scene, i, at_id(scene, args.index(1)?.as_str()?), bind_mode_of(text_of(args.index(2)?)),
+                            end_of(args.index(0)?), number_of(args.index(3)?), focus, args.index(4)?.as_bool()?
+                        )
+                    }
+                    "fixed" => {
+                        let at = at_id(scene, args.index(1)?.as_str()?)
+                        bind_binding_element_to_fixed_point(mut scene, i, at, end_of(args.index(0)?), point_of(args.index(2)?))
+                    }
+                    "update" => {
+                        let _ = mutate_element(mut scene, i, update_of(args.index(0)?))
+                        update_bindings(mut scene, i, app_state_of(args.index(1)?, id), nothing, mut labels)
+                    }
+                    "reanchor" => {
+                        let at = at_id(scene, args.index(0)?.as_str()?)
+                        let change = args.index(1)?
+                        let u = update_of(change)
+                        if optional_field(change, "arc") is .Some(arc) {
+                            u.arc = .Some(if is_null(arc) { .None } else {
+                                .Some(model.EllipseArc { start: (number_field(arc, "start") ?? std.f64.NAN), sweep: (number_field(arc, "sweep") ?? std.f64.NAN) })
+                            })
+                        }
+                        let _ = mutate_element(mut scene, at, move u)
+                        reanchor_bindings_to_outline(mut scene, at, number_of(args.index(2)?), args.index(3)?.as_bool()?)
+                    }
+                    "flip" => {
+                        let at = at_id(scene, args.index(0)?.as_str()?)
+                        let originals = [scene.elements[i].clone()]
+                        flip_bindings_to_element(mut scene, at, Flip { x: args.index(1)?.as_bool()?, y: args.index(2)?.as_bool()? }, originals)
+                    }
+                    "frame" => {
+                        let frame = args.index(0)?.as_str()?
+                        let _ = scene.mutate(i, model.ElementUpdate { frame_id: .Some(.Some(frame.clone())) })
+                        let originals: Vec<model.Element> = if args.index(3)?.as_bool()? { [scene.elements[i].clone()] } else { [] }
+                        let ids = strings_of(args.index(1)?)
+                        ids.push(frame.clone())
+                        let offset = geo.pt((number_field(args.index(2)?, "x") ?? std.f64.NAN), (number_field(args.index(2)?, "y") ?? std.f64.NAN))
+                        let moved: Vec<u64> = [i]
+                        let moved_ids: Set<str> = Set.new()
+                        moved_ids.insert(id.clone())
+                        for other in ids {
+                            moved.push(at_id(scene, other))
+                            moved_ids.insert(other.clone())
+                        }
+                        let arrows = get_frame_arrow_ids_to_reattach(scene, moved, moved_ids)
+                        assert arrows.len().to_f64() == number_of(result)
+                        for at in moved {
+                            if at == i { continue }
+                            let x = geo.js.round((scene.elements[at].x + offset.x) * 100.0) / 100.0
+                            let y = geo.js.round((scene.elements[at].y + offset.y) * 100.0) / 100.0
+                            let _ = scene.mutate(at, model.ElementUpdate { x: .Some(x), y: .Some(y) })
+                        }
+                        move_frame_arrows(mut scene, arrows, offset, originals, mut labels)
+                        let _ = scene.mutate(i, model.ElementUpdate { frame_id: .Some(.None) })
+                    }
+                    "above" => {
+                        let _ = move_arrow_above_bindable(mut scene, i, at_id(scene, args.index(0)?.as_str()?))
+                    }
+                    "query" => {
+                        let arrow = scene.elements[i]
+                        let zoom = number_of(args.index(0)?)
+                        for end in BOTH_ENDS {
+                            let k: u64 = if end is .Start { 0 } else { 1 }
+                            let row = result.index(k)?
+                            let middle: Option<geo.Point> = if binding_at(arrow, end) is .Some(b) { get_binding_side_mid_point(b, scene) } else { .None }
+                            check_optional_point("$label side $k", middle, row.index(0)?)
+                            assert is_end_bound_beyond_binding_area(arrow, end, scene, zoom) == row.index(1)?.as_bool()?
+                            check_optional_point("$label extension $k", get_bound_end_extension(arrow, end, scene), row.index(2)?)
+                        }
+                        let (start, end) = get_global_fixed_points(arrow, scene)
+                        check_optional_point("$label fixed start", .Some(start), result.index(2)?.index(0)?)
+                        check_optional_point("$label fixed end", .Some(end), result.index(2)?.index(1)?)
+                        let (from, to) = get_arrow_local_fixed_points(arrow, scene)
+                        check_optional_point("$label local start", .Some(from), result.index(3)?.index(0)?)
+                        check_optional_point("$label local end", .Some(to), result.index(3)?.index(1)?)
+                    }
+                    "delete" => {
+                        let gone = [at_id(scene, x) for x in strings_of(args.index(0)?)]
+                        for at in gone { let _ = scene.mutate(at, model.ElementUpdate { is_deleted: .Some(true) }) }
+                        fix_bindings_after_deletion(mut scene, gone)
+                    }
+                    "duplicate" => {
+                        let copies = arrow_scene_of(args.index(0)?)
+                        let pairs = strings_of(args.index(1)?)
+                        let ids: Map<str, str> = Map.new()
+                        for k in 0..pairs.len() / 2 { ids.insert(pairs[k * 2].clone(), pairs[k * 2 + 1].clone()) }
+                        fix_duplicated_bindings_after_duplication(mut copies, ids)
+                        for k in 0..copies.elements.len() { check_state("$label copy $k", copies, k, result.index(k)?) }
+                        continue
+                    }
+                    _ => std.test.fail_msg("unknown step $name")
+                }
+                assert labels.len() == 0
+                check_state(label, scene, at_id(scene, id), row.index(3)?)
+                check_numbers("$label world", world_of(scene), numbers_of(row.index(4)?))
+            }
+            n += 1
+        }
+        assert n >= 300 && checked > 1800
+    }
+}

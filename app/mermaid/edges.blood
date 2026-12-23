@@ -1,0 +1,326 @@
+/// The lines edges are drawn as, and the markers at their ends. Port of Pele's `svg/edges.ts`.
+namespace mermaid
+
+const ARROW: f64 = 8.0
+/// The most a corner is rounded by in a stepped route.
+const CORNER: f64 = 12.0
+/// How far an edge runs straight before a marker at its end, where it has the room.
+const LEAD: f64 = 6.0
+/// How much wider than its line the casing under an edge is.
+const CASE: f64 = 4.0
+
+/// A drawn line: its path, and where and which way it leaves (`s`) and arrives (`e`).
+struct EdgePath { d: str, sx: f64, sy: f64, sdx: f64, sdy: f64, ex: f64, ey: f64, edx: f64, edy: f64 }
+
+/// How much of a line's end a marker takes. Marker types are Mermaid's: arrow_point, arrow_circle, arrow_cross; anything else draws
+/// nothing.
+fn marker_trim(type: str) -> f64 {
+    match type {
+        "arrow_point" => ARROW - 1.0
+        "arrow_circle" => ARROW
+        "arrow_cross" => 4.0
+        _ => 0.0
+    }
+}
+
+/// How far from each side of each node the edges that meet it start to turn: as far as the largest marker there needs, for every edge
+/// on the side, so that none turns sooner than its neighbour and crosses it.
+struct SideReach { reach: Map<u64, f64> }
+
+fn SideReach.add(mut s: SideReach, node: u64, side: i64, type: str) {
+    let trim = marker_trim(type)
+    if side < 0 || trim <= 0.0 { return }
+    let key = node * 4 + side.to_u64()
+    if trim + LEAD > (s.reach.lookup(key) ?? 0.0) { s.reach.insert(key, trim + LEAD) }
+}
+
+fn SideReach.of(s: SideReach, node: u64, side: i64) -> f64 { if side < 0 { 0.0 } else { s.reach.lookup(node * 4 + side.to_u64()) ?? 0.0 } }
+
+priv fn is_same_point(ax: f64, ay: f64, bx: f64, by: f64) -> bool { (ax - bx).abs() < 0.01 && (ay - by).abs() < 0.01 }
+
+/// A route on its way to being a path: its points, and the axis each is reached along.
+struct Way { xs: Vec<f64> = [], ys: Vec<f64> = [], axes: Vec<f64> = [], linear: bool }
+
+fn Way.push(mut w: Way, x: f64, y: f64, axis: f64) {
+    w.xs.push(x)
+    w.ys.push(y)
+    w.axes.push(axis)
+}
+
+fn Way.insert(mut w: Way, i: u64, x: f64, y: f64, axis: f64) {
+    w.push(x, y, axis)
+    let k = w.last()
+    while k > i {
+        w.xs[k] = w.xs[k - 1]
+        w.ys[k] = w.ys[k - 1]
+        w.axes[k] = w.axes[k - 1]
+        k -= 1
+    }
+    w.xs[i] = x
+    w.ys[i] = y
+    w.axes[i] = axis
+}
+
+fn Way.last(w: Way) -> u64 { w.xs.len() - 1 }
+fn Way.aligned(w: Way, i: u64) -> bool { (w.xs[i] - w.xs[i - 1]).abs() < 0.01 || (w.ys[i] - w.ys[i - 1]).abs() < 0.01 }
+fn Way.straight(w: Way, i: u64) -> bool { w.linear || w.aligned(i) }
+fn Way.leg(w: Way, i: u64) -> f64 { (w.xs[i] - w.xs[i - 1]).abs() + (w.ys[i] - w.ys[i - 1]).abs() }
+
+/// Whether the route turns a corner at point i, from running one way to running the other.
+fn Way.turns(w: Way, i: u64) -> bool {
+    !w.linear && i > 0 && i < w.last() && w.aligned(i) && w.aligned(i + 1) && w.leg(i) >= 0.01 && w.leg(i + 1) >= 0.01 &&
+        ((w.xs[i] - w.xs[i - 1]).abs() < 0.01) != ((w.xs[i + 1] - w.xs[i]).abs() < 0.01)
+}
+
+/// The way the route heads into point i: along the flow where an S leads there.
+fn Way.unit(w: Way, i: u64) -> (f64, f64) {
+    let dx = w.xs[i] - w.xs[i - 1]
+    let dy = w.ys[i] - w.ys[i - 1]
+    if !w.straight(i) { return if w.axes[i] == 0.0 { (0.0, if dy < 0.0 { -1.0 } else { 1.0 }) } else { (if dx < 0.0 { -1.0 } else { 1.0 }, 0.0) } }
+    let len = dx.hypot(dy)
+    if len == 0.0 { (dx, dy) } else { (dx / len, dy / len) }
+}
+
+/// How far the leg into point i goes along a direction.
+fn Way.along(w: Way, i: u64, u: (f64, f64)) -> f64 { (w.xs[i] - w.xs[i - 1]).abs() * u.0.abs() + (w.ys[i] - w.ys[i - 1]).abs() * u.1.abs() }
+
+/// Reads a route of x, y, axis triples. A stepped route turns at right angles where a smooth one would curve.
+priv fn read_way(route: [f64], curve: str) -> Way {
+    let w = Way { linear: curve == "linear" }
+    let stepped = curve is "step" | "stepBefore" | "stepAfter"
+    for i in 0..route.len() / 3 {
+        let x = route[3 * i]
+        let y = route[3 * i + 1]
+        let axis = route[3 * i + 2]
+        if stepped && i > 0 {
+            let px = w.xs[w.last()]
+            let py = w.ys[w.last()]
+            if (x - px).abs() >= 0.01 && (y - py).abs() >= 0.01 {
+                let my = match curve { "stepBefore" => py, "stepAfter" => y, _ => (py + y) / 2.0 }
+                let mx = match curve { "stepBefore" => px, "stepAfter" => x, _ => (px + x) / 2.0 }
+                let turns: [f64; 4] = if axis == 0.0 { [px, my, x, my] } else { [mx, py, mx, y] }
+                for k in 0..2 {
+                    let tx = turns[2 * k]
+                    let ty = turns[2 * k + 1]
+                    if !is_same_point(tx, ty, px, py) && !is_same_point(tx, ty, x, y) { w.push(tx, ty, axis) }
+                }
+            }
+        }
+        w.push(x, y, axis)
+    }
+    w
+}
+
+/// Of the way from the end of a run to where it turns, the part that makes up for a larger marker beside this one is kept where it can be,
+/// and the rest is at most a quarter of what is left, so that ends on one side of a node turn equally far from it.
+priv fn lead_in(reach: f64, trim: f64, run: f64) -> f64 {
+    let room = geo.js.min(geo.js.max(0.0, reach - LEAD - trim), run / 4.0)
+    room + geo.js.min(reach - trim - room, (run - room) / 4.0)
+}
+
+/// A path being written, and where it has got to.
+struct Pen { d: str, x: f64, y: f64 }
+
+fn Pen.command(mut p: Pen, c: str, points: [(f64, f64)]) {
+    p.d.push(c)
+    for i in 0..points.len() {
+        if i > 0 { p.d.push(" ") }
+        push_num(mut p.d, points[i].0)
+        p.d.push(",")
+        push_num(mut p.d, points[i].1)
+    }
+    p.x = points[points.len() - 1].0
+    p.y = points[points.len() - 1].1
+}
+
+fn Pen.line_to(mut p: Pen, x: f64, y: f64) { if !is_same_point(x, y, p.x, p.y) { p.command("L", [(x, y)]) } }
+
+/// Builds the path for a route of x, y, axis triples, trimming both ends to leave room for markers. Between two points that are not in
+/// line, a route is one S that leaves and arrives along the flow, or a step in a stepped route. Where the route itself turns a corner,
+/// a stepped route rounds it a little, and any other but a linear one turns as widely as it can: the turn takes the whole of a leg that
+/// ends at a node and half of a leg it shares with the next turn. `start_reach` and `end_reach` say how far from its nodes the edge
+/// starts to turn, where the other edges on the same side of a node need it to.
+fn route_path(route: [f64], curve: str, start_trim: f64, end_trim: f64, start_reach: f64, end_reach: f64) -> EdgePath {
+    let stepped = curve is "step" | "stepBefore" | "stepAfter"
+    let w = read_way(route, curve)
+    let last = w.last()
+    let s = w.unit(1)
+    let e = w.unit(last)
+    let (sx, sy) = (w.xs[0], w.ys[0])
+    let (ex, ey) = (w.xs[last], w.ys[last])
+    w.xs[0] += s.0 * start_trim
+    w.ys[0] += s.1 * start_trim
+    w.xs[last] -= e.0 * end_trim
+    w.ys[last] -= e.1 * end_trim
+    // An edge that curves into a marker runs straight for a little way first, where it has the room, so that the marker does not sit on
+    // the bend.
+    let arrives = if end_reach > end_trim && (!w.straight(last) || w.turns(last - 1)) { lead_in(end_reach, end_trim, w.along(last, e)) } else { 0.0 }
+    let leaves = if start_reach > start_trim && (!w.straight(1) || w.turns(1)) { lead_in(start_reach, start_trim, w.along(1, s)) } else { 0.0 }
+    if arrives >= 1.0 { w.insert(last, w.xs[last] - e.0 * arrives, w.ys[last] - e.1 * arrives, w.axes[last]) }
+    if leaves >= 1.0 { w.insert(1, w.xs[0] + s.0 * leaves, w.ys[0] + s.1 * leaves, w.axes[1]) }
+    last = w.last()
+
+    let p = Pen { d: "", x: 0.0, y: 0.0 }
+    p.command("M", [(w.xs[0], w.ys[0])])
+    for i in 1..last + 1 {
+        let x = w.xs[i]
+        let y = w.ys[i]
+        if !w.straight(i) {
+            let down = w.axes[i] == 0.0
+            let along = if down { y - p.y } else { x - p.x }
+            let k = geo.js.sign(along) * (along.abs() * ease(if down { x - p.x } else { y - p.y }, along))
+            let ux = if down { 0.0 } else { k }
+            let uy = if down { k } else { 0.0 }
+            p.command("C", [(p.x + ux, p.y + uy), (x - ux, y - uy), (x, y)])
+            continue
+        }
+        if !w.turns(i) {
+            // A point part of the way along one straight run adds nothing to the path.
+            if i < last && w.aligned(i) && w.aligned(i + 1) && (x - w.xs[i - 1]) * (w.xs[i + 1] - x) + (y - w.ys[i - 1]) * (w.ys[i + 1] - y) > 0.0 { continue }
+            p.line_to(x, y)
+            continue
+        }
+        // How much of the leg before the turn and of the leg after it the turn takes: all of one that ends at a node, short of the
+        // straight run into a marker, and half of one it shares.
+        let before = if w.turns(i - 1) { w.leg(i) / 2.0 } else { w.leg(i) }
+        let after = if w.turns(i + 1) { w.leg(i + 1) / 2.0 } else { w.leg(i + 1) }
+        if stepped {
+            before = geo.js.min(geo.js.min(CORNER, before), after)
+            after = before
+        }
+        let u = w.unit(i)
+        let v = w.unit(i + 1)
+        p.line_to(x - u.0 * before, y - u.1 * before)
+        let to = (x + v.0 * after, y + v.1 * after)
+        if stepped {
+            p.command("Q", [(x, y), to])
+        } else {
+            let c1 = (x - u.0 * before * (1.0 - HANDLE), y - u.1 * before * (1.0 - HANDLE))
+            let c2 = (x + v.0 * after * (1.0 - HANDLE), y + v.1 * after * (1.0 - HANDLE))
+            p.command("C", [c1, c2, to])
+        }
+    }
+    EdgePath { d: p.d, sx, sy, sdx: -s.0, sdy: -s.1, ex, ey, edx: e.0, edy: e.1 }
+}
+
+/// How far an edge keeps straight for a marker of its own.
+fn own_reach(trim: f64) -> f64 { if trim > 0.0 { trim + LEAD } else { 0.0 } }
+
+/// Draws a marker whose tip is at (x, y), pointing along (dx, dy).
+fn marker(type: str, x: f64, y: f64, dx: f64, dy: f64, color: str, stroke: str = "none") -> str {
+    let nx = -dy
+    let ny = dx
+    match type {
+        "arrow_point" => {
+            let bx = x - dx * ARROW
+            let by = y - dy * ARROW
+            let half = ARROW * 0.42
+            "<path class=\"pele-marker\" d=\"M${num(x)},${num(y)}L${num(bx + nx * half)},${num(by + ny * half)}L${num(bx - nx * half)},${num(by - ny * half)}Z\" fill=\"$color\" stroke=\"$stroke\"/>"
+        }
+        "arrow_circle" => "<circle class=\"pele-marker\" cx=\"${num(x - dx * 4.0)}\" cy=\"${num(y - dy * 4.0)}\" r=\"3.5\" fill=\"$color\" stroke=\"$stroke\"/>"
+        "arrow_cross" => {
+            let cx = x - dx * 4.0
+            let cy = y - dy * 4.0
+            let ux = (dx + nx) * 3.5
+            let uy = (dy + ny) * 3.5
+            let vx = (dx - nx) * 3.5
+            let vy = (dy - ny) * 3.5
+            "<path class=\"pele-marker\" d=\"M${num(cx - ux)},${num(cy - uy)}L${num(cx + ux)},${num(cy + uy)}M${num(cx - vx)},${num(cy - vy)}L${num(cx + vx)},${num(cy + vy)}\"/>"
+        }
+        _ => ""
+    }
+}
+
+/// The markers at both ends of an edge.
+fn end_markers(path: EdgePath, start: str, end: str, color: str, stroke: str = "none") -> str {
+    "${marker(start, path.sx, path.sy, path.sdx, path.sdy, color, stroke)}${marker(end, path.ex, path.ey, path.edx, path.edy, color, stroke)}"
+}
+
+/// The value of a declaration in a style attribute.
+priv fn style_value(line: str, prop: str) -> Option<str> {
+    let at = index_of(line, prop)
+    while at >= 0 {
+        let k = at.to_u64()
+        let b: [u8] = line
+        let end = k + prop.len()
+        if k > 0 && (b[k - 1] == '"' || b[k - 1] == ';') && end < b.len() && b[end] == ':' {
+            let stop = end + 1
+            while stop < b.len() && b[stop] != ';' && b[stop] != '"' { stop += 1 }
+            if stop > end + 1 && stop < b.len() && b[stop] == ';' { return .Some(trim(line[end + 1..stop])) }
+        }
+        at = index_of(line, prop, k + 1)
+    }
+    .None
+}
+
+/// A wider page-colored stroke under an edge, as faint as it; markers drop their class so marker styles skip it.
+fn casing(d: str, markers: str, line: str = "", thick: bool = false) -> str {
+    let stroke = style_value(line, "stroke") ?? ""
+    if stroke == "none" || stroke == "transparent" { return "" }
+    let width: Option<str> = if thick { .Some("2.5") } else { style_value(line, "stroke-width") }
+    let attrs = ""
+    let style = ""
+    if width is .Some(w) {
+        if rx("^[\\d.]+(?:px)?$$").test(w) {
+            let px = model.js_parse_float(w)
+            if px != 1.0 { attrs = " stroke-width=\"${num(px + CASE)}\"" }
+        } else {
+            style.push("stroke-width:calc($w + 4px);")
+        }
+    }
+    for prop in ["opacity", "stroke-opacity"] { if style_value(line, prop) is .Some(value) { style.push("$prop:$value;") } }
+    let body = "<path d=\"$d\"/>${markers[..].clone().replace(" class=\"pele-marker\"", "")}"
+    if attrs.is_empty() && style.is_empty() { return body }
+    if style.is_empty() { "<g$attrs>$body</g>" } else { "<g$attrs style=\"$style\">$body</g>" }
+}
+
+fn edge_casing(path: EdgePath, start: str, end: str, line: str = "", thick: bool = false) -> str {
+    casing(path.d, end_markers(path, start, end, "var(--_bg)", "var(--_bg)"), line, thick)
+}
+
+fn casings_svg(casings: str) -> str {
+    if casings.is_empty() { return "" }
+    "<g class=\"pele-casings\" fill=\"none\" stroke=\"var(--_bg)\" stroke-width=\"5\" stroke-linecap=\"round\" stroke-linejoin=\"round\" pointer-events=\"none\">$casings</g>"
+}
+
+/// An edge label on a patch of the background, so the line does not run through the text.
+fn edge_label_svg(id: str, label: Label, x: f64, y: f64, attrs: str) -> str {
+    let w = label.width + 8.0
+    let h = label.height
+    "<g class=\"pele-edge-label\" data-id=\"${esc_text(id)}\"><rect x=\"${num(x - w / 2.0)}\" y=\"${num(y - h / 2.0)}\" width=\"${num(w)}\" height=\"${num(h)}\" rx=\"3\" fill=\"var(--_bg)\"/>${label_svg(label, x, y, attrs)}</g>"
+}
+
+/// A self-loop beside a node of drawn size w by h: out of the side that lies across the flow and back in. `k` counts the loops already
+/// on the node, so each one reaches a little further. Also places the edge's label beyond the loop.
+fn loop_path(c: CNode, w: f64, h: f64, k: u64, sideways: bool, base: f64, trim: f64, mut e: CEdge) -> EdgePath {
+    let half = (if sideways { w } else { h }) / 2.0
+    let step = k.to_f64()
+    let spread = geo.js.min(half - 4.0, 8.0 + step * 6.0)
+    let reach = base + step * 8.0
+    let len = reach.hypot(spread)
+    if len == 0.0 { len = 1.0 }
+    // Local frame: the first value points away from the node, the second runs along its side.
+    let points: [(f64, f64); 4] = [(0.0, -spread), (reach, -spread * 2.0), (reach, spread * 2.0), (reach / len * trim, spread + spread / len * trim)]
+    let at: Vec<str> = []
+    for (out, along) in points {
+        at.push(if sideways { "${num(c.x + along)},${num(c.y + h / 2.0 + out)}" } else { "${num(c.x + w / 2.0 + out)},${num(c.y + along)}" })
+    }
+    if sideways {
+        e.label_x = c.x
+        e.label_y = c.y + h / 2.0 + reach + 4.0 + e.label_h / 2.0
+    } else {
+        e.label_x = c.x + w / 2.0 + reach + 4.0 + e.label_w / 2.0
+        e.label_y = c.y
+    }
+    EdgePath {
+        d: "M${at[0]}C${at[1]} ${at[2]} ${at[3]}"
+        sx: if sideways { c.x - spread } else { c.x + w / 2.0 }
+        sy: if sideways { c.y + h / 2.0 } else { c.y - spread }
+        sdx: if sideways { 0.0 } else { -1.0 }
+        sdy: if sideways { -1.0 } else { 0.0 }
+        ex: if sideways { c.x + spread } else { c.x + w / 2.0 }
+        ey: if sideways { c.y + h / 2.0 } else { c.y + spread }
+        edx: if sideways { -spread / len } else { -reach / len }
+        edy: if sideways { -reach / len } else { -spread / len }
+    }
+}

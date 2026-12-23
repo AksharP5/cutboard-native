@@ -1,0 +1,805 @@
+/// Layout of graphs whose nodes may be nested in groups. Port of Pele's `layout/compound.ts`.
+namespace mermaid
+
+@derive(Copy, Eq)
+enum Dir { TB, BT, LR, RL }
+
+/// The direction a diagram names, or top to bottom for anything else.
+fn direction(dir: str) -> Dir {
+    match dir {
+        "BT" => Dir.BT
+        "LR" => Dir.LR
+        "RL" => Dir.RL
+        _ => Dir.TB
+    }
+}
+
+/// Whether the flow runs across the drawing.
+fn Dir.is_sideways(d: Dir) -> bool { d == Dir.LR || d == Dir.RL }
+
+@derive(Copy)
+struct CNode {
+    w: f64
+    h: f64
+    parent: u64 = NONE
+    is_group: bool = false
+    dir: Option<Dir> = .None
+    pad_x: f64 = 0.0
+    pad_top: f64 = 0.0
+    pad_bottom: f64 = 0.0
+    min_w: f64 = 0.0
+    /// Declaration order; a group takes the smallest value among its members.
+    seq: f64 = 0.0
+    /// How much of a side its edges may spread along, measured across the flow; 0 keeps them at its middle.
+    span: f64 = 0.0
+    x: f64 = 0.0
+    y: f64 = 0.0
+}
+
+struct CEdge {
+    src: u64
+    dst: u64
+    minlen: u64 = 1
+    label_w: f64 = 0.0
+    label_h: f64 = 0.0
+    /// x, y, axis triples; axis is 0 where the edge runs vertically into the point, 1 horizontally.
+    route: Vec<f64> = []
+    label_x: f64 = 0.0
+    label_y: f64 = 0.0
+}
+
+@derive(Copy)
+struct CompoundResult { width: f64 = 0.0, height: f64 = 0.0 }
+
+@derive(Copy, Eq)
+enum BoxSide { Top, Right, Bottom, Left }
+
+/// Where an edge passes through the border of a group.
+struct Port {
+    e: u64
+    inner: u64
+    out: bool
+    side: BoxSide = BoxSide.Top
+    /// Cross-flow position outside the group from a previous layout; NaN if unknown.
+    hint: f64 = std.f64.NAN
+    px: f64 = 0.0
+    py: f64 = 0.0
+    route: Vec<f64> = []
+}
+
+/// An edge between two items of one level.
+struct LevelEdge { e: u64, a: u64, b: u64, route: Vec<f64> = [] }
+
+/// What one group holds, laid out on its own.
+struct Level {
+    id: u64
+    dir: Dir
+    items: Vec<u64>
+    edges: Vec<LevelEdge> = []
+    ports: Vec<Port> = []
+    port_of: Map<u64, u64>
+    x: f64 = 0.0
+    y: f64 = 0.0
+}
+
+priv fn new_level(id: u64, dir: Dir, items: Vec<u64>) -> Level { Level { id, dir, items: items.clone(), port_of: Map.new() } }
+
+fn Level.vertical(l: Level) -> bool { !l.dir.is_sideways() }
+fn Level.port(l: Level, e: u64, out: bool) -> u64 { l.port_of.lookup(port_key(e, out)) ?? NONE }
+
+priv fn port_key(e: u64, out: bool) -> u64 { e * 2 + (if out { 0 } else { 1 }) }
+
+const MAX_PORTS: u64 = 40000
+/// Limit repeated layouts to small graphs.
+const MAX_ORDERED_PORTS: u64 = 400
+const MAX_ORDERED_EDGES: u64 = 500
+/// Crossing tolerance before trying independent group ordering.
+const FLAT_SLACK: f64 = 1.5
+const FLAT_SPARE: f64 = 4.0
+
+/// Match Mermaid: groups crossed by edges inherit their parent's direction.
+fn inherit_crossed_directions(mut nodes: Vec<CNode>, ends: [(u64, u64)]) {
+    for (src, dst) in ends {
+        if src == NONE || dst == NONE || src == dst { continue }
+        let a = ancestors(nodes, src)
+        let b = ancestors(nodes, dst)
+        for group in a { if !b.any({ g => g == group }) { nodes[group].dir = .None } }
+        for group in b { if !a.any({ g => g == group }) { nodes[group].dir = .None } }
+    }
+}
+
+priv fn ancestors(nodes: [CNode], i: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let p = nodes[i].parent
+    while p != NONE && !out.any({ g => g == p }) {
+        out.push(p)
+        p = nodes[p].parent
+    }
+    out
+}
+
+fn shift_layout(mut nodes: Vec<CNode>, mut edges: Vec<CEdge>, ox: f64, oy: f64) {
+    for i in 0..nodes.len() {
+        nodes[i].x += ox
+        nodes[i].y += oy
+    }
+    for i in 0..edges.len() {
+        for k in 0..edges[i].route.len() / 3 {
+            edges[i].route[3 * k] += ox
+            edges[i].route[3 * k + 1] += oy
+        }
+        edges[i].label_x += ox
+        edges[i].label_y += oy
+    }
+}
+
+priv fn start_side(dir: Dir) -> BoxSide {
+    match dir {
+        .TB => BoxSide.Top
+        .BT => BoxSide.Bottom
+        .LR => BoxSide.Left
+        .RL => BoxSide.Right
+    }
+}
+
+priv fn end_of(dir: Dir) -> BoxSide {
+    match dir {
+        .TB => BoxSide.Bottom
+        .BT => BoxSide.Top
+        .LR => BoxSide.Right
+        .RL => BoxSide.Left
+    }
+}
+
+/// The nodes laid out flat, to coordinate node and port order across groups.
+struct Flat {
+    crossings: u64
+    /// Each edge's points in the flat layout.
+    points: Vec<Vec<f64>>
+    /// Last rank occupied by each group.
+    last: Vec<f64>
+}
+
+/// A level laid out before with the same sizes and offsets.
+struct Past { given: Vec<u64>, nodes: Vec<LNode>, edges: Vec<LEdge>, size: LayeredResult }
+
+struct Compound {
+    levels: Vec<Level>
+    /// The level of each group.
+    level_of: Vec<u64>
+    depth: Vec<u64>
+    opt: LayeredOptions
+    ordered: bool = false
+    keyed: bool = false
+    flat: Option<Flat> = .None
+    /// Where each node stands across the flow in the flat layout.
+    key: Vec<f64> = []
+    past: Vec<Vec<Past>> = []
+    total: CompoundResult = CompoundResult {}
+}
+
+/// Adds the levels of the groups found from level `from` on.
+priv fn descend(mut c: Compound, nodes: [CNode], children: [Vec<u64>], from: u64) {
+    let q = from
+    while q < c.levels.len() {
+        let id = c.levels[q].id
+        let dir = c.levels[q].dir
+        let items = c.levels[q].items.clone()
+        for item in items {
+            c.depth[item] = if id == NONE { 0 } else { c.depth[id] + 1 }
+            if nodes[item].is_group {
+                c.level_of[item] = c.levels.len()
+                c.levels.push(new_level(item, nodes[item].dir ?? dir, children[item]))
+            }
+        }
+        q += 1
+    }
+}
+
+/// Sorts the nodes into the levels of the groups that hold them.
+priv fn build_levels(mut nodes: Vec<CNode>, root_dir: Dir, opt: LayeredOptions) -> Compound {
+    let n = nodes.len()
+    let children: Vec<Vec<u64>> = std.Vec.filled(n, [])
+    let roots: Vec<u64> = []
+    for i in 0..n {
+        let p = nodes[i].parent
+        if p < n && p != i && nodes[p].is_group {
+            children[p].push(i)
+        } else {
+            nodes[i].parent = NONE
+            roots.push(i)
+        }
+    }
+    let c = Compound { levels: [], level_of: std.Vec.filled(n, NONE), depth: std.Vec.filled(n, NONE), opt: opt.clone() }
+    c.levels.push(new_level(NONE, root_dir, roots))
+    descend(mut c, nodes, children, 0)
+    // Groups that contain each other are unreachable from the root; lift them out.
+    for i in 0..n {
+        if c.depth[i] != NONE { continue }
+        let former = nodes[i].parent
+        let kept: Vec<u64> = []
+        for child in children[former] { if child != i { kept.push(child) } }
+        children[former] = kept
+        nodes[i].parent = NONE
+        c.levels[0].items.push(i)
+        c.depth[i] = 0
+        if nodes[i].is_group {
+            let from = c.levels.len()
+            c.level_of[i] = from
+            c.levels.push(new_level(i, nodes[i].dir ?? root_dir, children[i]))
+            descend(mut c, nodes, children, from)
+        }
+    }
+    let q = c.levels.len()
+    while q > 1 {
+        q -= 1
+        let seq = std.f64.INFINITY
+        for item in c.levels[q].items { if nodes[item].seq < seq { seq = nodes[item].seq } }
+        if seq != std.f64.INFINITY { nodes[c.levels[q].id].seq = seq }
+    }
+    for q in 0..c.levels.len() {
+        let items = c.levels[q].items.clone()
+        items.sort_by { a, b => if nodes[a].seq != nodes[b].seq { compare(nodes[a].seq, nodes[b].seq) } else { a.cmp(b) } }
+        c.levels[q].items = items
+    }
+    c
+}
+
+/// Every group border an edge crosses costs a port. Past the budget, an edge is drawn between the groups that hold its ends, at the
+/// level they share. Returns the number of ports.
+priv fn count_ports(c: Compound, nodes: [CNode], mut edges: Vec<CEdge>) -> u64 {
+    let ports: u64 = 0
+    for i in 0..edges.len() {
+        let a = edges[i].src
+        let b = edges[i].dst
+        let crossed: u64 = 0
+        while c.depth[a] > c.depth[b] {
+            a = nodes[a].parent
+            crossed += 1
+        }
+        while c.depth[b] > c.depth[a] {
+            b = nodes[b].parent
+            crossed += 1
+        }
+        while a != b && nodes[a].parent != nodes[b].parent {
+            a = nodes[a].parent
+            b = nodes[b].parent
+            crossed += 2
+        }
+        if a == b { continue }
+        if ports + crossed > MAX_PORTS {
+            edges[i].src = a
+            edges[i].dst = b
+        } else {
+            ports += crossed
+        }
+    }
+    ports
+}
+
+priv fn add_ports(mut c: Compound, nodes: [CNode], e: u64, path: [u64], out: bool) {
+    for inner in path {
+        let q = c.level_at(nodes[inner].parent)
+        c.levels[q].port_of.insert(port_key(e, out), c.levels[q].ports.len())
+        c.levels[q].ports.push(Port { e, inner, out })
+    }
+}
+
+/// The level that a group holds, or the outermost one.
+fn Compound.level_at(c: Compound, group: u64) -> u64 { if group == NONE { 0 } else { c.level_of[group] } }
+
+/// The edges that no layout routes: loops on one node, and edges between a node and a group around it.
+struct Unrouted { loops: Vec<u64> = [], stray: Vec<u64> = [] }
+
+/// Gives each edge to the level its ends share, with a port through every border on the way there.
+priv fn place_edges(mut c: Compound, nodes: [CNode], mut edges: Vec<CEdge>) -> Unrouted {
+    let out = Unrouted {}
+    for i in 0..edges.len() {
+        edges[i].route = []
+        let a = edges[i].src
+        let b = edges[i].dst
+        if a == b {
+            out.loops.push(i)
+            continue
+        }
+        let a_path: Vec<u64> = []
+        let b_path: Vec<u64> = []
+        while c.depth[a] > c.depth[b] {
+            a_path.push(a)
+            a = nodes[a].parent
+        }
+        while c.depth[b] > c.depth[a] {
+            b_path.push(b)
+            b = nodes[b].parent
+        }
+        if a == b {
+            out.stray.push(i)
+            continue
+        }
+        while nodes[a].parent != nodes[b].parent {
+            a_path.push(a)
+            b_path.push(b)
+            a = nodes[a].parent
+            b = nodes[b].parent
+        }
+        let q = c.level_at(nodes[a].parent)
+        c.levels[q].edges.push(LevelEdge { e: i, a, b })
+        add_ports(mut c, nodes, i, a_path, true)
+        add_ports(mut c, nodes, i, b_path, false)
+    }
+    out
+}
+
+/// Whether an edge's end is somewhere inside an item, and not the item itself.
+priv fn ends_below(item: u64, e: CEdge, out: bool) -> bool { (if out { e.src } else { e.dst }) != item }
+
+/// Whether an edge passes through the border of an item of its level.
+priv fn is_held(nodes: [CNode], item: u64, e: CEdge, out: bool) -> bool { nodes[item].is_group && ends_below(item, e, out) }
+
+/// Where an edge that passes through an item's border meets it, from its middle.
+fn Compound.offset(c: Compound, nodes: [CNode], item: u64, e: u64, edge: CEdge, out: bool, vertical: bool) -> f64 {
+    if !is_held(nodes, item, edge, out) { return 0.0 }
+    let inside = c.level_of[item]
+    let p = c.levels[inside].port(e, out)
+    if vertical { c.levels[inside].ports[p].px - nodes[item].w / 2.0 } else { c.levels[inside].ports[p].py - nodes[item].h / 2.0 }
+}
+
+/// The flat graph that a level is laid out as. `dummies` is the node of each port that sits at the start or end of the flow.
+struct Built { nodes: Vec<LNode>, edges: Vec<LEdge>, dummies: Vec<u64> }
+
+/// Order outgoing ports at the group's last rank; break ties using the next rank.
+fn Compound.far_hint(c: Compound, level: Level, port: Port, edges: [CEdge]) -> f64 {
+    let .Some(flat) = c.flat else { return std.f64.NAN }
+    let points = flat.points[port.e]
+    if points.len() == 0 || level.id == NONE || !port.out || port.side != end_of(level.dir) { return std.f64.NAN }
+    let inside = c.key[edges[port.e].src]
+    let outside: f64 = 0.0
+    for k in 0..points.len() / 2 {
+        if points[2 * k] == flat.last[level.id] { inside = points[2 * k + 1] }
+        if points[2 * k] == flat.last[level.id] + 1.0 { outside = points[2 * k + 1] }
+    }
+    inside + outside * 1e-6
+}
+
+priv fn build_level(c: Compound, q: u64, nodes: [CNode], edges: [CEdge], sized: bool) -> Built {
+    let level = c.levels[q].clone()
+    let vertical = level.vertical()
+    let local: Map<u64, u64> = Map.new()
+    let out = Built { nodes: [], edges: [], dummies: [] }
+    for item in level.items {
+        local.insert(item, out.nodes.len())
+        let node = nodes[item]
+        let w = if !sized { 0.0 } else if vertical { node.w } else { node.h }
+        let h = if !sized { 0.0 } else if vertical { node.h } else { node.w }
+        let span = if node.is_group { geo.js.min(node.span, w - 2.0 * node.pad_x) } else { node.span }
+        out.nodes.push(LNode { w, h, span, key: if c.keyed { c.key[item] } else { std.f64.NAN } })
+    }
+    for le in level.edges {
+        let e = edges[le.e].clone()
+        let edge = LEdge { tail: local.lookup(le.a) ?? 0, head: local.lookup(le.b) ?? 0, minlen: e.minlen }
+        if sized {
+            edge.label_w = if vertical { e.label_w } else { e.label_h }
+            edge.label_h = if vertical { e.label_h } else { e.label_w }
+            edge.tail_dx = c.offset(nodes, le.a, le.e, e, true, vertical)
+            edge.head_dx = c.offset(nodes, le.b, le.e, e, false, vertical)
+            edge.tail_fixed = is_held(nodes, le.a, e, true)
+            edge.head_fixed = is_held(nodes, le.b, e, false)
+        }
+        out.edges.push(edge)
+    }
+    for port in level.ports {
+        let inner = local.lookup(port.inner) ?? 0
+        if port.side != start_side(level.dir) && port.side != end_of(level.dir) {
+            out.dummies.push(NONE)
+            out.nodes[inner].pin = if port.side == BoxSide.Top || port.side == BoxSide.Left { -1.0 } else { 1.0 }
+            continue
+        }
+        let e = edges[port.e].clone()
+        let d = out.nodes.len()
+        let key = if c.keyed { c.key[if port.out { e.dst } else { e.src }] } else { std.f64.NAN }
+        let hint = if port.hint.is_nan() && c.keyed { c.far_hint(level, port, edges) } else { port.hint }
+        out.nodes.push(LNode { w: 0.0, h: 0.0, kind: if port.side == start_side(level.dir) { Kind.StartPort } else { Kind.EndPort }, key, hint })
+        out.dummies.push(d)
+        let dx = if sized { c.offset(nodes, port.inner, port.e, e, port.out, vertical) } else { 0.0 }
+        let held = is_held(nodes, port.inner, e, port.out)
+        out.edges.push(if port.out {
+            LEdge { tail: inner, head: d, tail_dx: dx, tail_fixed: held }
+        } else {
+            LEdge { tail: d, head: inner, head_dx: dx, head_fixed: held }
+        })
+    }
+    out
+}
+
+/// Lays a level out, or takes an earlier layout of it with the same sizes and offsets.
+priv fn lay_level(mut c: Compound, q: u64, mut built: Built) -> LayeredResult {
+    let given: Vec<u64> = []
+    if c.ordered {
+        for n in built.nodes {
+            for x in [n.w, n.h, n.pin, n.hint, n.key, n.span] { given.push(x.to_bits()) }
+            given.push(match n.kind { .StartPort => 1, .EndPort => 2, _ => 0 })
+        }
+        given.push(NONE)
+        for e in built.edges {
+            for x in [e.label_w, e.label_h, e.tail_dx, e.head_dx] { given.push(x.to_bits()) }
+            for x in [e.tail, e.head, e.minlen, if e.tail_fixed { 1 } else { 0 }, if e.head_fixed { 1 } else { 0 }] { given.push(x) }
+        }
+        for past in c.past[q] {
+            if past.given.view_of() == given.view_of() {
+                built.nodes = past.nodes.clone()
+                built.edges = past.edges.clone()
+                return past.size.clone()
+            }
+        }
+    }
+    let size = layered(mut built.nodes, mut built.edges, c.opt)
+    if c.ordered { c.past[q].push(Past { given, nodes: built.nodes.clone(), edges: built.edges.clone(), size: size.clone() }) }
+    size
+}
+
+/// Rank parents first to determine which group sides edges cross.
+priv fn choose_sides(mut c: Compound, nodes: [CNode], edges: [CEdge]) {
+    for q in 0..c.levels.len() {
+        for i in 0..c.levels[q].ports.len() {
+            let port = c.levels[q].ports[i].clone()
+            if is_held(nodes, port.inner, edges[port.e], port.out) { c.set_side(port.inner, port.e, port.out, port.side) }
+        }
+        let needed = false
+        for le in c.levels[q].edges { if is_held(nodes, le.a, edges[le.e], true) || is_held(nodes, le.b, edges[le.e], false) { needed = true } }
+        if !needed { continue }
+        let built = build_level(c, q, nodes, edges, false)
+        orient(built.nodes, mut built.edges)
+        let dir = c.levels[q].dir
+        for i in 0..c.levels[q].edges.len() {
+            let le = c.levels[q].edges[i].clone()
+            let above = !built.edges[i].reversed
+            if is_held(nodes, le.a, edges[le.e], true) { c.set_side(le.a, le.e, true, if above { end_of(dir) } else { start_side(dir) }) }
+            if is_held(nodes, le.b, edges[le.e], false) { c.set_side(le.b, le.e, false, if above { start_side(dir) } else { end_of(dir) }) }
+        }
+    }
+}
+
+fn Compound.set_side(mut c: Compound, group: u64, e: u64, out: bool, side: BoxSide) {
+    let q = c.level_of[group]
+    let p = c.levels[q].port(e, out)
+    c.levels[q].ports[p].side = side
+}
+
+/// How a level's flat layout, which runs down, is turned and moved into its box.
+@derive(Copy)
+struct Turn { vertical: bool, flip: bool, height: f64, ox: f64, oy: f64 }
+
+fn Turn.point(t: Turn, x: f64, y: f64) -> (f64, f64) {
+    let along = if t.flip { t.height - y } else { y }
+    if t.vertical { (t.ox + x, t.oy + along) } else { (t.ox + along, t.oy + x) }
+}
+
+fn Turn.route(t: Turn, points: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for i in 0..points.len() / 2 {
+        let (x, y) = t.point(points[2 * i], points[2 * i + 1])
+        push_all(mut out, [x, y, if t.vertical { 0.0 } else { 1.0 }])
+    }
+    out
+}
+
+/// The point on the border of a box `w` by `h` that is level with another.
+priv fn on_border(side: BoxSide, x: f64, y: f64, w: f64, h: f64) -> (f64, f64) {
+    match side {
+        .Top => (x, 0.0)
+        .Bottom => (x, h)
+        .Left => (0.0, y)
+        .Right => (w, y)
+    }
+}
+
+/// Where a port on a side along the flow leads: straight across from the item inside.
+priv fn side_port(c: Compound, nodes: [CNode], edges: [CEdge], port: Port, w: f64, h: f64) -> Port {
+    let item = nodes[port.inner]
+    let x = item.x
+    let y = item.y
+    if is_held(nodes, port.inner, edges[port.e], port.out) {
+        let q = c.level_of[port.inner]
+        let p = c.levels[q].port(port.e, port.out)
+        x += c.levels[q].ports[p].px - item.w / 2.0
+        y += c.levels[q].ports[p].py - item.h / 2.0
+    } else {
+        match port.side {
+            .Top => { y -= item.h / 2.0 }
+            .Bottom => { y += item.h / 2.0 }
+            .Left => { x -= item.w / 2.0 }
+            .Right => { x += item.w / 2.0 }
+        }
+    }
+    let (bx, by) = on_border(port.side, x, y, w, h)
+    let axis: f64 = if port.side == BoxSide.Top || port.side == BoxSide.Bottom { 0.0 } else { 1.0 }
+    let route: Vec<f64> = if port.out { [x, y, axis, bx, by, axis] } else { [bx, by, axis, x, y, axis] }
+    Port { e: port.e, inner: port.inner, out: port.out, side: port.side, hint: port.hint, px: bx, py: by, route }
+}
+
+/// Lays one level out and sizes its group to hold it.
+priv fn place_level(mut c: Compound, q: u64, mut nodes: Vec<CNode>, mut edges: Vec<CEdge>) {
+    let id = c.levels[q].id
+    let dir = c.levels[q].dir
+    let vertical = c.levels[q].vertical()
+    let built = build_level(c, q, nodes, edges, true)
+    let size = lay_level(mut c, q, mut built)
+    let content_w = if vertical { size.width } else { size.height }
+    let content_h = if vertical { size.height } else { size.width }
+    let group = if id == NONE { CNode { w: 0.0, h: 0.0 } } else { nodes[id] }
+    let box_w = geo.js.max(content_w + 2.0 * group.pad_x, group.min_w)
+    let box_h = content_h + group.pad_top + group.pad_bottom
+    let turn = Turn { vertical, flip: dir == Dir.BT || dir == Dir.RL, height: size.height, ox: (box_w - content_w) / 2.0, oy: group.pad_top }
+    for i in 0..c.levels[q].items.len() {
+        let (x, y) = turn.point(built.nodes[i].x, built.nodes[i].y)
+        nodes[c.levels[q].items[i]].x = x
+        nodes[c.levels[q].items[i]].y = y
+    }
+    let k: u64 = 0
+    while k < c.levels[q].edges.len() {
+        let e = c.levels[q].edges[k].e
+        c.levels[q].edges[k].route = turn.route(built.edges[k].points)
+        if edges[e].label_w > 0.0 {
+            let (x, y) = turn.point(built.edges[k].label_x, built.edges[k].label_y)
+            edges[e].label_x = x
+            edges[e].label_y = y
+        }
+        k += 1
+    }
+    for i in 0..c.levels[q].ports.len() {
+        let port = c.levels[q].ports[i].clone()
+        if built.dummies[i] == NONE {
+            c.levels[q].ports[i] = side_port(c, nodes, edges, port, box_w, box_h)
+            continue
+        }
+        let route = turn.route(built.edges[k].points)
+        k += 1
+        let at = if port.out { route.len() - 3 } else { 0 }
+        let (bx, by) = on_border(port.side, route[at], route[at + 1], box_w, box_h)
+        let border: Vec<f64> = [bx, by, if vertical { 0.0 } else { 1.0 }]
+        if port.out {
+            push_all(mut route, border)
+        } else {
+            push_all(mut border, route)
+            route = border
+        }
+        c.levels[q].ports[i].px = bx
+        c.levels[q].ports[i].py = by
+        c.levels[q].ports[i].route = route
+    }
+    if id == NONE {
+        c.total = CompoundResult { width: box_w, height: box_h }
+    } else {
+        nodes[id].w = box_w
+        nodes[id].h = box_h
+    }
+}
+
+/// Adds a part of a route, leaving out a point that is already its last.
+priv fn append_route(mut route: Vec<f64>, part: [f64], ox: f64, oy: f64) {
+    for i in 0..part.len() / 3 {
+        let x = part[3 * i] + ox
+        let y = part[3 * i + 1] + oy
+        let len = route.len()
+        if len >= 3 && (route[len - 3] - x).abs() < 0.01 && (route[len - 2] - y).abs() < 0.01 { continue }
+        push_all(mut route, [x, y, part[3 * i + 2]])
+    }
+}
+
+/// The levels between an item and the one its edge is laid out in, from the inside out.
+priv fn levels_between(c: Compound, nodes: [CNode], item: u64, id: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at = nodes[item].parent
+    while at != id {
+        out.push(c.level_of[at])
+        at = nodes[at].parent
+    }
+    out
+}
+
+/// Lays out every level and joins the parts of each route.
+priv fn place(mut c: Compound, mut nodes: Vec<CNode>, mut edges: Vec<CEdge>) {
+    choose_sides(mut c, nodes, edges)
+    // Lay out children first so their sizes are known.
+    let back = c.levels.len()
+    while back > 0 {
+        back -= 1
+        place_level(mut c, back, mut nodes, mut edges)
+    }
+    for q in 0..c.levels.len() {
+        for i in 0..c.levels[q].items.len() {
+            let item = c.levels[q].items[i]
+            nodes[item].x += c.levels[q].x
+            nodes[item].y += c.levels[q].y
+            if nodes[item].is_group {
+                c.levels[c.level_of[item]].x = nodes[item].x - nodes[item].w / 2.0
+                c.levels[c.level_of[item]].y = nodes[item].y - nodes[item].h / 2.0
+            }
+        }
+    }
+    for level in c.levels {
+        for le in level.edges {
+            let route: Vec<f64> = []
+            for q in levels_between(c, nodes, edges[le.e].src, level.id) {
+                let p = c.levels[q].port(le.e, true)
+                append_route(mut route, c.levels[q].ports[p].route, c.levels[q].x, c.levels[q].y)
+            }
+            append_route(mut route, le.route, level.x, level.y)
+            let inward = levels_between(c, nodes, edges[le.e].dst, level.id)
+            inward.reverse()
+            for q in inward {
+                let p = c.levels[q].port(le.e, false)
+                append_route(mut route, c.levels[q].ports[p].route, c.levels[q].x, c.levels[q].y)
+            }
+            edges[le.e].route = route
+            if edges[le.e].label_w > 0.0 {
+                edges[le.e].label_x += level.x
+                edges[le.e].label_y += level.y
+            }
+        }
+    }
+}
+
+/// Lays every node out in one graph, with each group kept in one run within ranks.
+priv fn flat_layout(nodes: [CNode], edges: [CEdge], vertical: bool, base: LayeredOptions, mut key: Vec<f64>) -> Flat {
+    let n = nodes.len()
+    let group: Vec<u64> = std.Vec.filled(n, NONE)
+    let leaf: Vec<u64> = std.Vec.filled(n, NONE)
+    let opt = base.clone()
+    opt.grouped = true
+    opt.order_only = true
+    let groups: u64 = 0
+    for i in 0..n {
+        if !nodes[i].is_group { continue }
+        group[i] = groups
+        groups += 1
+    }
+    let flat_nodes: Vec<LNode> = []
+    for i in 0..n {
+        let above = if nodes[i].parent == NONE { NONE } else { group[nodes[i].parent] }
+        if nodes[i].is_group {
+            opt.group_parent.push(above)
+        } else {
+            leaf[i] = flat_nodes.len()
+            flat_nodes.push(LNode { w: if vertical { nodes[i].w } else { nodes[i].h }, h: if vertical { nodes[i].h } else { nodes[i].w } })
+            opt.group_of.push(above)
+        }
+    }
+    let flat_edges: Vec<LEdge> = []
+    let owner: Vec<u64> = []
+    for i in 0..edges.len() {
+        let e = edges[i].clone()
+        if e.src == e.dst || leaf[e.src] == NONE || leaf[e.dst] == NONE { continue }
+        owner.push(i)
+        flat_edges.push(LEdge { tail: leaf[e.src], head: leaf[e.dst], minlen: e.minlen, label_w: if vertical { e.label_w } else { e.label_h }, label_h: if vertical { e.label_h } else { e.label_w } })
+    }
+    let laid = layered(mut flat_nodes, mut flat_edges, opt)
+    let flat = Flat { crossings: if laid.crossings < laid.declared { laid.crossings } else { laid.declared }, points: std.Vec.filled(edges.len(), []), last: std.Vec.filled(n, -1.0) }
+    for i in 0..owner.len() { flat.points[owner[i]] = flat_edges[i].points.clone() }
+    let sum: Vec<f64> = std.Vec.filled(n, 0.0)
+    let count: Vec<f64> = std.Vec.filled(n, 0.0)
+    for i in 0..n {
+        if leaf[i] == NONE { continue }
+        key[i] = flat_nodes[leaf[i]].x
+        let p = nodes[i].parent
+        while p != NONE {
+            sum[p] += key[i]
+            count[p] += 1.0
+            flat.last[p] = geo.js.max(flat.last[p], flat_nodes[leaf[i]].rank.to_f64())
+            p = nodes[p].parent
+        }
+    }
+    for i in 0..n { if count[i] > 0.0 { key[i] = sum[i] / count[i] } }
+    flat
+}
+
+/// Notes where edges lead outside each group, and says whether that calls for another order of its ports.
+priv fn hint_ports(mut c: Compound, nodes: [CNode], edges: [CEdge]) -> bool {
+    let again = false
+    for q in 1..c.levels.len() {
+        let group = nodes[c.levels[q].id]
+        let vertical = c.levels[q].vertical()
+        let a: u64 = if vertical { 0 } else { 1 }
+        let seen: Vec<(f64, f64)> = []
+        for i in 0..c.levels[q].ports.len() {
+            let port = c.levels[q].ports[i].clone()
+            if port.side != end_of(c.levels[q].dir) { continue }
+            // Skip the straight run out of the port to find where the edge turns.
+            let route = edges[port.e].route.clone()
+            let bx = c.levels[q].x + port.px
+            let by = c.levels[q].y + port.py
+            let at = NONE
+            for k in 0..route.len() / 3 {
+                if at != NONE && !port.out { break }
+                if (route[3 * k] - bx).abs() < 0.01 && (route[3 * k + 1] - by).abs() < 0.01 { at = 3 * k }
+            }
+            if at == NONE { continue }
+            let next = if port.out { at + 3 } else if at >= 3 { at - 3 } else { NONE }
+            while next < route.len() && (route[next + a] - route[at + a]).abs() < IN_LINE { next = if port.out { next + 3 } else if next >= 3 { next - 3 } else { NONE } }
+            if next >= route.len() { continue }
+            let hint = route[next + a] - (if vertical { group.x - group.w / 2.0 } else { group.y - group.h / 2.0 })
+            c.levels[q].ports[i].hint = hint
+            seen.push((if vertical { port.px } else { port.py }, hint))
+        }
+        seen.sort_by { x, y => compare(x.0, y.0) }
+        for i in 1..seen.len() { if seen[i - 1].1 > seen[i].1 { again = true } }
+    }
+    again
+}
+
+/// Lays out a graph whose nodes may be nested in groups. Each group is laid out on its own, in its own direction, and then placed in its
+/// parent as a single box. An edge that crosses a group's border passes through a port on the side facing its other end.
+fn compound_layout(mut nodes: Vec<CNode>, mut edges: Vec<CEdge>, root_dir: Dir, opt: LayeredOptions) -> CompoundResult {
+    let c = build_levels(mut nodes, root_dir, opt)
+    let ports = count_ports(c, nodes, mut edges)
+    let unrouted = place_edges(mut c, nodes, mut edges)
+    c.ordered = ports > 1 && ports <= MAX_ORDERED_PORTS && edges.len() <= MAX_ORDERED_EDGES
+    c.past = std.Vec.filled(c.levels.len(), [])
+    c.key = std.Vec.filled(nodes.len(), std.f64.NAN)
+
+    // Use a flat layout to coordinate node and port order across groups.
+    let flat = c.levels.len() > 1 && c.ordered
+    for level in c.levels { if level.dir != root_dir { flat = false } }
+    let flat_crossings: u64 = 0
+    if flat {
+        let laid = flat_layout(nodes, edges, !root_dir.is_sideways(), opt, mut c.key)
+        flat_crossings = laid.crossings
+        c.flat = .Some(laid)
+    }
+
+    // The flat layout ignores group boxes, so independent ordering may yield fewer crossings.
+    let style = style_of(opt)
+    c.keyed = flat
+    place(mut c, mut nodes, mut edges)
+    let crossings = NONE
+    if flat {
+        crossings = route_crossings(nodes, edges, style)
+        if crossings.to_f64() > flat_crossings.to_f64() * FLAT_SLACK + FLAT_SPARE {
+            let first = Snapshot { nodes: nodes.clone(), edges: edges.clone(), levels: c.levels.clone(), total: c.total }
+            c.keyed = false
+            place(mut c, mut nodes, mut edges)
+            let own = route_crossings(nodes, edges, style)
+            if own >= crossings {
+                c.keyed = true
+                restore(first, mut c, mut nodes, mut edges)
+            } else {
+                crossings = own
+            }
+        }
+    }
+
+    // Refine port order using routes outside each group. Skip this if independent ordering won; it rarely helps enough to justify
+    // another layout.
+    if c.keyed == flat && c.ordered && hint_ports(mut c, nodes, edges) {
+        let before = if crossings != NONE { crossings } else { route_crossings(nodes, edges, style) }
+        if before > 0 {
+            let first = Snapshot { nodes: nodes.clone(), edges: edges.clone(), levels: c.levels.clone(), total: c.total }
+            place(mut c, mut nodes, mut edges)
+            if route_crossings(nodes, edges, style) >= before { restore(first, mut c, mut nodes, mut edges) }
+        }
+    }
+
+    for i in unrouted.stray {
+        let a = nodes[edges[i].src]
+        let b = nodes[edges[i].dst]
+        edges[i].route = [a.x, a.y, 0.0, b.x, b.y, 0.0]
+        edges[i].label_x = (a.x + b.x) / 2.0
+        edges[i].label_y = (a.y + b.y) / 2.0
+    }
+    for i in unrouted.loops {
+        let node = nodes[edges[i].src]
+        edges[i].label_x = node.x + node.w / 2.0 + 28.0 + edges[i].label_w / 2.0
+        edges[i].label_y = node.y
+    }
+    c.total
+}
+
+/// A layout to go back to.
+struct Snapshot { nodes: Vec<CNode>, edges: Vec<CEdge>, levels: Vec<Level>, total: CompoundResult }
+
+priv fn restore(s: Snapshot, mut c: Compound, mut nodes: Vec<CNode>, mut edges: Vec<CEdge>) {
+    nodes = s.nodes.clone()
+    edges = s.edges.clone()
+    c.levels = s.levels.clone()
+    c.total = s.total
+}

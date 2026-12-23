@@ -1,0 +1,263 @@
+/// Port of the half of `excalidraw/snapping.ts` that looks at everything but the selection, once when a drag starts.
+/// Upstream then compares the selection with every point and gap on each pointer move. Here both are also sorted by
+/// position, so that a move only looks at those within reach.
+namespace shape
+
+/// Six decimals, as every snapping coordinate has.
+@inline priv fn round_snap(x: f64) -> f64 { geo.js.round(x * 1_000_000.0) / 1_000_000.0 }
+
+priv fn number_order(a: f64, b: f64) -> Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+
+priv fn round_snap_point(p: geo.Point) -> geo.Point { geo.pt(round_snap(p.x), round_snap(p.y)) }
+
+@derive(Copy) priv struct AxisEntry { value: f64, at: u32 }
+
+/// Positions along one axis in ascending order, each with its place in the list it came from.
+struct SortedAxis { entries: Vec<AxisEntry> = [] }
+
+priv fn SortedAxis.push(mut a: SortedAxis, value: f64, at: u64) {
+    if !value.is_nan() { a.entries.push(AxisEntry { value, at: at.to_u32() }) }
+}
+
+priv fn SortedAxis.sort(mut a: SortedAxis) { a.entries.sort_unstable_by { x, y => number_order(x.value, y.value) } }
+
+/// How many entries are below `value`.
+priv fn SortedAxis.lower_bound(a: SortedAxis, value: f64) -> u64 {
+    let low: u64 = 0
+    let high = a.entries.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if a.entries[middle].value < value { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+/// The distance from `value` to the closest entry.
+fn SortedAxis.nearest(a: SortedAxis, value: f64) -> f64 {
+    let at = a.lower_bound(value)
+    let above = if at < a.entries.len() { a.entries[at].value - value } else { std.f64.INFINITY }
+    let below = if at > 0 { value - a.entries[at - 1].value } else { std.f64.INFINITY }
+    if above < below { above } else { below }
+}
+
+/// Appends the places of the entries at most `reach` away from `value`.
+fn SortedAxis.push_within(a: SortedAxis, value: f64, reach: f64, mut out: Vec<u32>) {
+    let start = a.lower_bound(value)
+    let at = start
+    while at > 0 && (a.entries[at - 1].value - value).abs() <= reach {
+        at -= 1
+        out.push(a.entries[at].at)
+    }
+    at = start
+    while at < a.entries.len() && (a.entries[at].value - value).abs() <= reach {
+        out.push(a.entries[at].at)
+        at += 1
+    }
+}
+
+/// The corners and centres of what the selection can line up with.
+pub struct ReferencePoints {
+    points: Vec<geo.Point> = []
+    by_x: SortedAxis = SortedAxis {}
+    by_y: SortedAxis = SortedAxis {}
+}
+
+priv fn ReferencePoints.of(move points: Vec<geo.Point>) -> ReferencePoints {
+    let out = ReferencePoints {}
+    for i in 0..points.len() {
+        out.by_x.push(points[i].x, i)
+        out.by_y.push(points[i].y, i)
+    }
+    out.by_x.sort()
+    out.by_y.sort()
+    out.points = move points
+    out
+}
+
+/// The room between two elements that overlap along the other axis: `Gap`. Its `startSide` is the far side of `start`
+/// and its `endSide` the near side of `end`.
+@derive(Copy, Eq, Show)
+pub struct Gap {
+    pub start: geo.Bounds
+    pub end: geo.Bounds
+    pub overlap: geo.Range
+    pub length: f64
+}
+
+/// The gaps along one axis, and where a selection would be centred in them or continue them.
+struct GapAxis {
+    gaps: Vec<Gap> = []
+    by_middle: SortedAxis = SortedAxis {}
+    before_start: SortedAxis = SortedAxis {}
+    after_end: SortedAxis = SortedAxis {}
+}
+
+priv fn GapAxis.push(mut a: GapAxis, gap: Gap, side: f64, first: f64, last: f64) {
+    let at = a.gaps.len()
+    a.by_middle.push(side + gap.length / 2.0, at)
+    a.before_start.push(first - gap.length, at)
+    a.after_end.push(last + gap.length, at)
+    a.gaps.push(gap)
+}
+
+priv fn GapAxis.sort(mut a: GapAxis) {
+    a.by_middle.sort()
+    a.before_start.sort()
+    a.after_end.sort()
+}
+
+/// `getVisibleGaps`.
+pub struct VisibleGaps { horizontal: GapAxis = GapAxis {}, vertical: GapAxis = GapAxis {} }
+
+/// Upstream compares no more pairs of elements than this per axis.
+priv const VISIBLE_GAPS_LIMIT_PER_AXIS: u64 = 99999
+
+/// `SnapCache`: what the selection can snap to, kept for the length of a gesture. Call `destroy` when it ends.
+pub struct SnapCache {
+    points: Option<ReferencePoints> = .None
+    gaps: Option<VisibleGaps> = .None
+}
+
+pub fn SnapCache.new() -> SnapCache { SnapCache {} }
+
+pub fn SnapCache.destroy(mut c: SnapCache) {
+    c.points = .None
+    c.gaps = .None
+}
+
+pub fn SnapCache.has_reference_points(c: SnapCache) -> bool { c.points.is_some() }
+pub fn SnapCache.has_visible_gaps(c: SnapCache) -> bool { c.gaps.is_some() }
+
+/// The visible elements outside the selection, by outermost group and without lone labels.
+priv fn reference_groups(scene: model.Scene, selected: [u64], v: Viewport, mut bounds: BoundsCache) -> Vec<Vec<u64>> {
+    let live = [i for i in 0..scene.elements.len() if !scene.elements[i].is_deleted]
+    let groups = get_maximum_groups(scene, get_visible_and_non_selected_elements(scene, live, selected, v, mut bounds))
+    groups.retain { group => !(group.len() == 1 && scene.elements[group[0]].is_bound_to_container()) }
+    groups
+}
+
+priv fn cached_common_bounds(scene: model.Scene, elements: [u64], mut bounds: BoundsCache) -> geo.Bounds {
+    let b = geo.Bounds.EMPTY
+    for i in elements { b = grow(b, bounds.bounds(scene, i)) }
+    b
+}
+
+/// `getReferenceSnapPoints`, into the cache.
+pub fn SnapCache.set_reference_snap_points(
+    mut c: SnapCache,
+    scene: model.Scene,
+    selected: [u64],
+    v: Viewport,
+    mut bounds: BoundsCache,
+) {
+    let points: Vec<geo.Point> = []
+    for group in reference_groups(scene, selected, v, mut bounds) {
+        let corners = if group.len() == 1 {
+            element_corners(scene.elements[group[0]], scene, geo.Point.ZERO, false)
+        } else {
+            box_corners(cached_common_bounds(scene, group, mut bounds))
+        }
+        for p in corners { points.push(p) }
+    }
+    c.points = .Some(ReferencePoints.of(move points))
+}
+
+/// `getVisibleGaps`, into the cache.
+pub fn SnapCache.set_visible_gaps(
+    mut c: SnapCache,
+    scene: model.Scene,
+    selected: [u64],
+    v: Viewport,
+    mut bounds: BoundsCache,
+) {
+    let boxes: Vec<geo.Bounds> = []
+    for group in reference_groups(scene, selected, v, mut bounds) {
+        let b = cached_common_bounds(scene, group, mut bounds)
+        boxes.push(geo.Bounds { x1: round_snap(b.x1), y1: round_snap(b.y1), x2: round_snap(b.x2), y2: round_snap(b.y2) })
+    }
+    let gaps = VisibleGaps {}
+    boxes.sort_by { a, b => number_order(a.x1, b.x1) }
+    push_horizontal_gaps(boxes, mut gaps.horizontal)
+    // Of those at the same height the leftmost stays first.
+    boxes.sort_by { a, b => number_order(a.y1, b.y1) }
+    push_vertical_gaps(boxes, mut gaps.vertical)
+    c.gaps = .Some(move gaps)
+}
+
+priv fn push_horizontal_gaps(boxes: [geo.Bounds], mut out: GapAxis) {
+    let count: u64 = 0
+    for i in 0..boxes.len() {
+        let start = boxes[i]
+        for end in boxes[i + 1..boxes.len()] {
+            count += 1
+            if count > VISIBLE_GAPS_LIMIT_PER_AXIS { break }
+            if start.x2 >= end.x1 { continue }
+            let shared = geo.range_intersection(geo.range_inclusive(start.y1, start.y2), geo.range_inclusive(end.y1, end.y2))
+            let .Some(overlap) = shared else { continue }
+            out.push(Gap { start, end, overlap, length: end.x1 - start.x2 }, start.x2, start.x1, end.x2)
+        }
+        if count > VISIBLE_GAPS_LIMIT_PER_AXIS { break }
+    }
+    out.sort()
+}
+
+priv fn push_vertical_gaps(boxes: [geo.Bounds], mut out: GapAxis) {
+    let count: u64 = 0
+    for i in 0..boxes.len() {
+        let start = boxes[i]
+        for end in boxes[i + 1..boxes.len()] {
+            count += 1
+            if count > VISIBLE_GAPS_LIMIT_PER_AXIS { break }
+            if start.y2 >= end.y1 { continue }
+            let shared = geo.range_intersection(geo.range_inclusive(start.x1, start.x2), geo.range_inclusive(end.x1, end.x2))
+            let .Some(overlap) = shared else { continue }
+            out.push(Gap { start, end, overlap, length: end.y1 - start.y2 }, start.y2, start.y1, end.y2)
+        }
+        if count > VISIBLE_GAPS_LIMIT_PER_AXIS { break }
+    }
+    out.sort()
+}
+
+/// `getElementsCorners` of one element: the corners and centre of its box, or the middles of the sides of a diamond or
+/// ellipse and its centre. The centre comes last; `omitCenter` is the first four.
+priv fn element_corners(e: model.Element, scene: model.Scene, offset: geo.Point, bounding_box: bool) -> [geo.Point; 5] {
+    corners_of(get_element_absolute_coords(e, scene), e.angle, offset, !bounding_box && e.ty is .Diamond | .Ellipse)
+}
+
+priv fn corners_of(at: Coords, angle: f64, offset: geo.Point, middles: bool) -> [geo.Point; 5] {
+    let x1 = at.x1 + offset.x
+    let y1 = at.y1 + offset.y
+    let x2 = at.x2 + offset.x
+    let y2 = at.y2 + offset.y
+    let center = geo.pt(at.cx + offset.x, at.cy + offset.y)
+    let spin = rotation(center, angle)
+    if middles {
+        let x = x1 + (x2 - x1) / 2.0
+        let y = y1 + (y2 - y1) / 2.0
+        return [
+            round_snap_point(spin.apply(geo.pt(x1, y)))
+            round_snap_point(spin.apply(geo.pt(x, y1)))
+            round_snap_point(spin.apply(geo.pt(x2, y)))
+            round_snap_point(spin.apply(geo.pt(x, y2)))
+            round_snap_point(center)
+        ]
+    }
+    [
+        round_snap_point(spin.apply(geo.pt(x1, y1)))
+        round_snap_point(spin.apply(geo.pt(x2, y1)))
+        round_snap_point(spin.apply(geo.pt(x1, y2)))
+        round_snap_point(spin.apply(geo.pt(x2, y2)))
+        round_snap_point(center)
+    ]
+}
+
+/// `getElementsCorners` of several elements, from the box around them.
+priv fn box_corners(b: geo.Bounds) -> [geo.Point; 5] {
+    [
+        round_snap_point(geo.pt(b.x1, b.y1))
+        round_snap_point(geo.pt(b.x2, b.y1))
+        round_snap_point(geo.pt(b.x1, b.y2))
+        round_snap_point(geo.pt(b.x2, b.y2))
+        round_snap_point(geo.pt(b.x1 + (b.x2 - b.x1) / 2.0, b.y1 + (b.y2 - b.y1) / 2.0))
+    ]
+}

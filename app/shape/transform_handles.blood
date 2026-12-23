@@ -1,0 +1,160 @@
+/// Port of `element/src/transformHandles.ts`. The app runs on desktops only, so `canResizeFromSides` is always true
+/// and `getOmitSidesForEditorInterface` is always `DEFAULT_OMIT_SIDES`.
+namespace shape
+
+/// Where a selection can be grabbed, in the order upstream looks through its handles.
+@derive(Copy, Eq, Hash, Show)
+pub enum TransformHandle { Nw, Ne, Sw, Se, Rotation, N, S, W, E }
+
+pub const TRANSFORM_HANDLES: [TransformHandle; 9] = [.Nw, .Ne, .Sw, .Se, .Rotation, .N, .S, .W, .E]
+
+/// `handle.includes("n")` and its three siblings, false for `Rotation` whose name contains an "n" that upstream never
+/// asks about.
+pub fn TransformHandle.has_north(h: TransformHandle) -> bool { h is .N | .Nw | .Ne }
+pub fn TransformHandle.has_south(h: TransformHandle) -> bool { h is .S | .Sw | .Se }
+pub fn TransformHandle.has_west(h: TransformHandle) -> bool { h is .W | .Nw | .Sw }
+pub fn TransformHandle.has_east(h: TransformHandle) -> bool { h is .E | .Ne | .Se }
+pub fn TransformHandle.is_corner(h: TransformHandle) -> bool { h is .Nw | .Ne | .Sw | .Se }
+
+priv fn TransformHandle.slot(h: TransformHandle) -> u64 {
+    match h {
+        .Nw => 0
+        .Ne => 1
+        .Sw => 2
+        .Se => 3
+        .Rotation => 4
+        .N => 5
+        .S => 6
+        .W => 7
+        .E => 8
+    }
+}
+
+/// The boxes of the handles that are shown.
+@derive(Copy, Eq, Show)
+pub struct TransformHandles { priv boxes: [Option<Box>; 9] = [.None; 9] }
+
+pub fn TransformHandles.get(h: TransformHandles, handle: TransformHandle) -> Option<Box> { h.boxes[handle.slot()] }
+
+@derive(Copy, Eq, Show)
+pub struct OmitSides {
+    pub n: bool = false
+    pub s: bool = false
+    pub w: bool = false
+    pub e: bool = false
+    pub nw: bool = false
+    pub ne: bool = false
+    pub sw: bool = false
+    pub se: bool = false
+    pub rotation: bool = false
+}
+
+pub const DEFAULT_OMIT_SIDES: OmitSides = OmitSides { n: true, s: true, w: true, e: true }
+pub const OMIT_SIDES_FOR_MULTIPLE_ELEMENTS: OmitSides = DEFAULT_OMIT_SIDES
+pub const OMIT_SIDES_FOR_FRAME: OmitSides = OmitSides { rotation: true, ..DEFAULT_OMIT_SIDES }
+priv const OMIT_SIDES_FOR_LINE_SLASH: OmitSides = OmitSides { nw: true, se: true, ..DEFAULT_OMIT_SIDES }
+priv const OMIT_SIDES_FOR_LINE_BACKSLASH: OmitSides = DEFAULT_OMIT_SIDES
+
+priv const MOUSE_HANDLE_SIZE: f64 = 8.0
+priv const ROTATION_RESIZE_HANDLE_GAP: f64 = 16.0
+
+priv fn handle_size(pointer: model.PointerType) -> f64 {
+    match pointer {
+        .Mouse => MOUSE_HANDLE_SIZE
+        .Pen => 16.0
+        .Touch => 28.0
+    }
+}
+
+pub fn get_transform_handles_from_coords(
+    c: Coords,
+    angle: f64,
+    zoom: f64,
+    pointer: model.PointerType,
+    omit: OmitSides = OmitSides {},
+    margin: f64 = 4.0,
+    spacing: f64 = model.DEFAULT_TRANSFORM_HANDLE_SPACING,
+) -> TransformHandles {
+    let screen_size = handle_size(pointer)
+    let size = screen_size / zoom
+    let width = c.x2 - c.x1
+    let height = c.y2 - c.y1
+    let dashed_line_margin = margin / zoom
+    let centering = (screen_size - spacing * 2.0) / (2.0 * zoom)
+    let left = c.x1 - dashed_line_margin - size + centering
+    let right = c.x2 + dashed_line_margin - centering
+    let top = c.y1 - dashed_line_margin - size + centering
+    let bottom = c.y2 + dashed_line_margin - centering
+    let middle_x = c.x1 + width / 2.0 - size / 2.0
+    let middle_y = c.y1 + height / 2.0 - size / 2.0
+    let spin = rotation(geo.pt(c.cx, c.cy), angle)
+    let place = Placement { size, spin }
+
+    let out = TransformHandles {}
+    if !omit.nw { out.boxes[0] = .Some(place.at(left, top)) }
+    if !omit.ne { out.boxes[1] = .Some(place.at(right, top)) }
+    if !omit.sw { out.boxes[2] = .Some(place.at(left, bottom)) }
+    if !omit.se { out.boxes[3] = .Some(place.at(right, bottom)) }
+    if !omit.rotation { out.boxes[4] = .Some(place.at(middle_x, top - ROTATION_RESIZE_HANDLE_GAP / zoom)) }
+
+    // Side handles need room. They are drawn at the size for a mouse, whatever the pointer.
+    let minimum = 5.0 * MOUSE_HANDLE_SIZE / zoom
+    if width.abs() > minimum {
+        if !omit.n { out.boxes[5] = .Some(place.at(middle_x, top)) }
+        if !omit.s { out.boxes[6] = .Some(place.at(middle_x, bottom)) }
+    }
+    if height.abs() > minimum {
+        if !omit.w { out.boxes[7] = .Some(place.at(left, middle_y)) }
+        if !omit.e { out.boxes[8] = .Some(place.at(right, middle_y)) }
+    }
+    out
+}
+
+@derive(Copy)
+priv struct Placement { size: f64, spin: Rotation }
+
+/// `generateTransformHandle`: the box keeps upright and its centre turns with the element.
+priv fn Placement.at(p: Placement, x: f64, y: f64) -> Box {
+    let half = p.size / 2.0
+    let center = p.spin.apply(geo.pt(x + half, y + half))
+    Box { x: center.x - half, y: center.y - half, width: p.size, height: p.size }
+}
+
+/// The handles of one selected element. A locked element and an elbow arrow have none.
+pub fn get_transform_handles(
+    e: model.Element,
+    scene: model.Scene,
+    zoom: f64,
+    pointer: model.PointerType = .Mouse,
+    omit: OmitSides = DEFAULT_OMIT_SIDES,
+) -> TransformHandles {
+    if e.locked || e.is_elbow_arrow() { return TransformHandles {} }
+    let sides = omit
+    if e.ty is .Freedraw || e.is_linear() {
+        if e.points.len() == 2 {
+            let p = e.points[1]
+            if p.x == 0.0 || p.y == 0.0 || p.x > 0.0 && p.y > 0.0 || p.x < 0.0 && p.y < 0.0 {
+                sides = OMIT_SIDES_FOR_LINE_BACKSLASH
+            } else if p.x > 0.0 && p.y < 0.0 || p.x < 0.0 && p.y > 0.0 {
+                sides = OMIT_SIDES_FOR_LINE_SLASH
+            }
+        }
+    } else if e.is_frame_like() {
+        sides.rotation = true
+    }
+    let spacing = model.DEFAULT_TRANSFORM_HANDLE_SPACING
+    let margin = if e.is_linear() { spacing + 8.0 } else if e.ty is .Image { 0.0 } else { spacing }
+    let coords = get_element_absolute_coords(e, scene, true)
+    get_transform_handles_from_coords(coords, e.angle, zoom, pointer, sides, margin, if e.ty is .Image { 0.0 } else { spacing })
+}
+
+/// Whether the selection gets a box with handles.
+pub fn has_bounding_box(scene: model.Scene, selected: [u64], editor: Option<model.LinearElementEditor>) -> bool {
+    if editor is .Some(line) {
+        if line.is_editing || line.is_dragging { return false }
+    }
+    if selected.len() != 1 { return true }
+    let e = scene.elements[selected[0]]
+    if e.is_elbow_arrow() { return false }
+    !e.is_linear() || e.points.len() > 2
+}

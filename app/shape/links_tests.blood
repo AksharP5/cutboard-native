@@ -1,0 +1,90 @@
+/// Embeds, links to elements and SVG sizes against `oracle/transform-links.ts`.
+namespace shape
+
+fn same_embed(mut r: Report, label: str, got: Option<EmbedLink>, want: std.json.Cursor) {
+    if is_null(want) { return r.same(label, got.is_some(), false) }
+    let .Some(e) = got else { return r.same(label, "nothing", "a link") }
+    let kind = match e.kind {
+        .Video => "video"
+        .Generic => "generic"
+        .Document(_) => "document"
+    }
+    r.same("$label kind", kind, text_of(at_index(want, 0)))
+    if is_null(at_index(want, 2)) {
+        r.same("$label link", e.link, text_of(at_index(want, 1)))
+        r.same("$label page", e.srcdoc(.Light), .None)
+    } else {
+        let pages = strings_of(at_index(want, 2))
+        r.same("$label light", e.srcdoc(.Light), .Some(pages[0].clone()))
+        r.same("$label dark", e.srcdoc(.Dark), .Some(pages[1].clone()))
+    }
+    r.same_numbers("$label size", [e.intrinsic_size.width, e.intrinsic_size.height], [number_of(at_index(want, 3)), number_of(at_index(want, 4))])
+    r.same("$label origin", e.allow_same_origin, at_index(want, 5).as_bool() ?? false)
+    r.same("$label error", e.is_invalid, at_index(want, 6).as_bool() ?? false)
+}
+
+test "embeds and element links match upstream" {
+    provide { std.sys.SystemFs } {
+        let text: str = std.sys.Fs.read_text("app/shape/fixtures/transform-links.json")?
+        let all = std.json.Cursor.new(text)
+        let r = Report {}
+        let n: u64 = 0
+        let kept = EmbedLinks.new()
+        let embeds = all.field("embeds")?
+        while embeds.next_elem()? is .Some(row) {
+            let link = text_of(row.index(0)?)
+            r.same("src of $link", maybe_parse_embed_src(link), text_of(row.index(1)?))
+            r.same("allowed $link", embeddable_url_validator(link), row.index(2)?.as_bool()?)
+            same_embed(mut r, "embed $link", get_embed_link(link), row.index(3)?)
+            let again: Option<EmbedLink> = if kept.get(link) is .Some(e) { .Some(e.to_owned()) } else { .None }
+            same_embed(mut r, "kept $link", again, row.index(3)?)
+            n += 1
+        }
+        assert n > 700
+
+        let links = all.field("elementLinks")?
+        while links.next_elem()? is .Some(row) {
+            let location = text_of(row.index(1)?)
+            let about = text_of(row.index(2)?)
+            if text_of(row.index(0)?) == "make" {
+                r.same("link to $about from $location", default_get_element_link_from_selection(about, location), text_of(row.index(3)?))
+            } else {
+                r.same("$about at $location", is_element_link(about, location), row.index(3)?.as_bool()?)
+                r.same("target of $about", parse_element_link_from_url(about), nullable_text(row.index(4)?))
+            }
+        }
+
+        let targets = all.field("targets")?
+        while targets.next_elem()? is .Some(row) {
+            let elements: Vec<model.Element> = []
+            let list = row.index(0)?
+            while list.next_elem()? is .Some(e) { elements.push(model.Element { id: text_of(e.index(0)?), group_ids: strings_of(e.index(1)?) }) }
+            let state = model.AppState {}
+            for id in strings_of(row.index(2)?) { state.selected_group_ids.insert(id.clone()) }
+            let got = get_link_id_and_type_from_selection(model.Scene.new(move elements), positions_of(row.index(1)?), state)
+            let want = row.index(3)?
+            if is_null(want) {
+                r.same("no target", got, .None)
+            } else {
+                let kind: LinkTarget = if text_of(want.field("type")?) == "group" { .Group } else { .Element }
+                r.same("target", got, .Some(ElementLinkTarget { id: text_of(want.field("id")?), kind }))
+            }
+        }
+
+        let svgs = all.field("svgs")?
+        while svgs.next_elem()? is .Some(row) {
+            let source = text_of(row.index(0)?)
+            let normal = normalize_svg(source) ?? "nothing"
+            // Read back, for the order of the attributes says nothing.
+            let tag = read_svg_tag(normal, find_svg(normal) ?? 0) ?? SvgTag { start: 0, name_end: 0, end: 0 }
+            let want = row.index(1)?
+            for (i, name) in [(0u64, "xmlns"), (1u64, "width"), (2u64, "height"), (3u64, "viewBox")] {
+                r.same("$name of $source", tag.value(name), nullable_text(want.index(i)?))
+            }
+            assert normal.contains("><g id=\"a\"></g></svg>")
+        }
+        r.same("text is no svg", normalize_svg("hello"), .None)
+        r.same("html is no svg", normalize_svg("<html><body/></html>"), .None)
+        r.check()
+    }
+}

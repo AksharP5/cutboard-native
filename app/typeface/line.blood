@@ -49,8 +49,9 @@ priv fn word_end(text: str, start: u64, kerns_spaces: bool) -> u64 {
     let bytes: [u8] = text
     if is_ascii_space(bytes[start]) { return start + 1 }
     let first = char_from(text, start)
-    let is_ideograph = first >= 0x2E80 && script_of(first) == SCRIPT_HANI
     let at = start + char_len(first)
+    if is_zero_width(first) { return at }
+    let is_ideograph = first >= 0x2E80 && script_of(first) == SCRIPT_HANI
     while at < bytes.len() {
         let b = bytes[at]
         if b < 0x80 && !is_ideograph {
@@ -60,6 +61,7 @@ priv fn word_end(text: str, start: u64, kerns_spaces: bool) -> u64 {
         }
         if is_ascii_space(b) { return at }
         let c = char_from(text, at)
+        if is_zero_width(c) { return at }
         if c >= 0x2E80 || is_ideograph {
             let script = script_of(c)
             if script == SCRIPT_HANI || is_ideograph && script > SCRIPT_ZZZZ { return at }
@@ -67,6 +69,13 @@ priv fn word_end(text: str, start: u64, kerns_spaces: bool) -> u64 {
         at += char_len(c)
     }
     at
+}
+
+/// Characters a browser takes for a space of no width, which parts words as any space does.
+@inline
+priv fn is_zero_width(cp: u32) -> bool {
+    cp == 0xAD || cp >= 0x200B && (cp == 0x200B || cp == 0x200E || cp == 0x200F || cp >= 0x202A && cp <= 0x202E || cp == 0xFEFF
+        || cp == 0xFFFC)
 }
 
 @inline priv fn is_ascii_space(b: u8) -> bool { b == ' ' || b >= 9 && b <= 13 }
@@ -118,7 +127,7 @@ priv fn read_chars(mut out: Vec<Glyph>, text: str, start: u64, end: u64) {
     let has_complex = false
     while at < end {
         let c = char_from(text, at)
-        out.push(make_glyph(if c >= 9 && c <= 13 { 0x20 } else { c }, at.to_u32()))
+        out.push(make_glyph(if c >= 9 && c <= 13 { 0x20 } else if is_zero_width(c) { 0x200B } else { c }, at.to_u32()))
         at += char_len(c)
         if c >= 0x300 { has_complex = true }
     }
@@ -139,7 +148,7 @@ priv fn may_be_rtl(text: str) -> bool {
 
 @inline
 priv fn is_rtl_trigger(cp: u32) -> bool {
-    cp < 0x900 || cp >= 0x200F && cp <= 0x202E || cp >= 0x2066 && cp <= 0x2069 || cp >= 0xFB1D && cp <= 0xFDFF
+    cp < 0x900 || cp == 0x200F || cp == 0x202B || cp == 0x202E || cp == 0x2067 || cp >= 0xFB1D && cp <= 0xFDFF
         || cp >= 0xFE70 && cp <= 0xFEFF || cp >= 0x10800 && cp <= 0x10FFF || cp >= 0x1E800 && cp <= 0x1EFFF
 }
 
@@ -258,8 +267,8 @@ priv fn emoji_element_end(chars: Vec<Glyph>, at: u64) -> u64 {
     end
 }
 
-/// The face to try at a place in the search: emoji fonts first for emoji, then the family's own fonts, then those
-/// for anything else.
+/// The face to try at a place in the search: the emoji font first for emoji, then the family's own fonts and the
+/// other bundled ones, then the system's.
 pub fn Fonts.candidate(fonts: Fonts, is_emoji: bool, stack: u64, place: u64) -> Option<u32> {
     let at = place
     if is_emoji {
@@ -268,15 +277,29 @@ pub fn Fonts.candidate(fonts: Fonts, is_emoji: bool, stack: u64, place: u64) -> 
     }
     let own = fonts.stacks[stack].faces.len()
     if at < own { return .Some(fonts.stacks[stack].faces[at]) }
-    at -= own
-    if at < fonts.system.len() { return .Some(fonts.system[at]) }
-    if at == fonts.system.len() { return fonts.emoji }
-    if at == fonts.system.len() + 1 { return .Some(NOTO_EMOJI.first) }
-    .None
+    if at == own { return .Some(NOTO_EMOJI.first) }
+    at -= own + 1
+    if at < fonts.system.len() { .Some(fonts.system[at]) } else { fonts.emoji }
 }
 
 pub fn Fonts.candidates(fonts: Fonts, is_emoji: bool, stack: u64) -> u64 {
     (if is_emoji { 1 } else { 0 }) + fonts.stacks[stack].faces.len() + fonts.system.len() + 2
+}
+
+/// Remembers the characters of `from..to` that no open font has.
+pub fn Fonts.note_missing(mut fonts: Fonts, from: u64, to: u64, stack: u64) {
+    for i in from..to {
+        let cp = fonts.chars[i].cp
+        if cp < 0x20 || fonts.chars[i].has(IS_IGNORABLE) { continue }
+        if fonts.missing.chars.any({ x => x == cp }) || fonts.missing.nowhere.any({ x => x == cp }) { continue }
+        let count = fonts.candidates(false, stack)
+        let place: u64 = 0
+        while place < count {
+            if fonts.candidate(false, stack, place) is .Some(face) && fonts.may_have(face, i, i + 1) { break }
+            place += 1
+        }
+        if place == count && fonts.missing.chars.len() < 1024 { fonts.missing.chars.push(cp) }
+    }
 }
 
 /// Shapes characters `from..to` in the first font from `start` on that has any of them, and hands what it lacks to
@@ -284,6 +307,7 @@ pub fn Fonts.candidates(fonts: Fonts, is_emoji: bool, stack: u64) -> u64 {
 priv fn shape_item(
     mut fonts: Fonts, item: Item, from: u64, to: u64, stack: u64, start: u64, size: f64, is_rtl: bool, mut pen: i64,
 ) {
+    if item.is_emoji { fonts.missing.wants_emoji = true }
     let count = fonts.candidates(item.is_emoji, stack)
     let place = start
     while place < count {
@@ -294,7 +318,7 @@ priv fn shape_item(
     let face = LIBERATION_SANS.first
     if is_last {
         // Nothing has these characters: the font tried first shows its box for them.
-        fonts.is_missing = true
+        fonts.note_missing(from, to, stack)
         for i in 0..count {
             if fonts.candidate(item.is_emoji, stack, i) is .Some(tried) && tried != XIAOLAI.first && is_meant_for(tried, fonts.chars, 0, fonts.chars.len()) {
                 face = tried
@@ -405,10 +429,12 @@ pub fn Fonts.may_have(mut fonts: Fonts, face: u32, from: u64, to: u64) -> bool {
 }
 
 priv fn has_any(d: [u8], mut f: Face, chars: Vec<Glyph>, from: u64, to: u64, is_exact: bool) -> bool {
-    let is_visible = false
     for i in from..to {
-        if chars[i].has(IS_IGNORABLE) { continue }
-        is_visible = true
+        if chars[i].has(IS_IGNORABLE) {
+            // One that belongs to no other character stays in the first font tried, since nothing of it is drawn.
+            if stands_alone(chars, i) { return true }
+            continue
+        }
         if f.cached_glyph(d, chars[i].cp) != 0 { return true }
         // A font may lack a letter but have its parts, or a space it can make from its own.
         let cp = chars[i].cp
@@ -417,7 +443,19 @@ priv fn has_any(d: [u8], mut f: Face, chars: Vec<Glyph>, from: u64, to: u64, is_
         if space_kind(cp) != 0 && f.cached_glyph(d, 0x20) != 0 || has_parts(d, mut f, cp) { return true }
         if cp == 0x2011 && f.glyph(d, 0x2010) != 0 { return true }
     }
-    !is_visible
+    false
+}
+
+/// Whether nothing in the character's cluster is drawn.
+priv fn stands_alone(chars: Vec<Glyph>, at: u64) -> bool {
+    let cluster = chars[at].cluster
+    let i = at
+    while i > 0 && chars[i - 1].cluster == cluster { i -= 1 }
+    while i < chars.len() && chars[i].cluster == cluster {
+        if !chars[i].has(IS_IGNORABLE) { return false }
+        i += 1
+    }
+    true
 }
 
 priv fn has_parts(d: [u8], mut f: Face, cp: u32) -> bool {
@@ -463,12 +501,11 @@ priv fn place_run(mut fonts: Fonts, face: u32, size: f64, from: u64, to: u64, mu
         } else if g.kern != 0 {
             advance += std.f64.round(g.kern.to_f64() * up * 65536.0).to_i64()
         }
-        if !is_invisible(g) {
-            fonts.line.push(Placed {
-                glyph: g.id, face, cluster: g.cluster, is_rtl: fonts.buffer.is_rtl
-                x: pen.to_f64() / 65536.0 + g.x.to_f64() * up, y: -(g.y.to_f64() * up), advance: advance.to_f64() / 65536.0
-            })
-        }
+        let start = pen.to_f64() / 65536.0
+        fonts.line.push(Placed {
+            glyph: g.id, face, cluster: g.cluster, is_rtl: fonts.buffer.is_rtl, is_hidden: is_invisible(g)
+            x: start + g.x.to_f64() * up, y: -(g.y.to_f64() * up), pen: start, advance: advance.to_f64() / 65536.0
+        })
         pen += advance
     }
 }

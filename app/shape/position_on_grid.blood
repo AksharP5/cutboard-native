@@ -1,0 +1,45 @@
+/// Port of `element/src/positionElementsOnGrid.ts`.
+namespace shape
+
+@derive(Copy)
+priv struct GridUnit { bounds: geo.Bounds, row: u64, width: f64, height: f64 }
+
+/// `positionElementsOnGrid`: where elements go to lie in rows, about as many as there are columns, around a center.
+/// Each of `units` holds the positions of elements that stay together. The points are for the elements of the units
+/// in order.
+pub fn position_elements_on_grid(scene: model.Scene, units: [Vec<u64>], center: geo.Point, padding: f64 = 50.0) -> Vec<geo.Point> {
+    let columns = std.num.max<u64>(1, std.f64.ceil(units.len().to_f64().sqrt()).to_u64())
+    let placed: Vec<GridUnit> = []
+    let widths: Vec<f64> = []
+    let heights: Vec<f64> = []
+    for k in 0..units.len() {
+        let bounds = get_common_bounds(scene, units[k])
+        let unit = GridUnit { bounds, row: k / columns, width: bounds.x2 - bounds.x1, height: bounds.y2 - bounds.y1 }
+        if k % columns == 0 {
+            widths.push(0.0)
+            heights.push(0.0)
+        } else {
+            widths[unit.row] += padding
+        }
+        widths[unit.row] += unit.width
+        if unit.height > heights[unit.row] { heights[unit.row] = unit.height }
+        placed.push(move unit)
+    }
+    let total: f64 = 0.0
+    for h in heights { total += h }
+    if heights.len() > 0 { total += (heights.len() - 1).to_f64() * padding }
+
+    let out: Vec<geo.Point> = []
+    let x = 0.0
+    let y = center.y - total / 2.0
+    for k in 0..units.len() {
+        let unit = placed[k]
+        if k % columns == 0 {
+            if k > 0 { y += heights[unit.row - 1] + padding }
+            x = center.x - widths[unit.row] / 2.0
+        }
+        for i in units[k] { out.push(geo.pt(scene.elements[i].x + (x - unit.bounds.x1), scene.elements[i].y + (y - unit.bounds.y1))) }
+        x += unit.width + padding
+    }
+    out
+}

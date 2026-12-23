@@ -1,0 +1,288 @@
+/// Draws flowcharts and swimlanes. Port of Pele's `diagrams/flowchart/render.ts` and `diagrams/swimlane/index.ts`.
+namespace mermaid
+
+const EDGE_SEP: f64 = 16.0
+const GROUP_PAD: f64 = 20.0
+const LOOP: f64 = 26.0
+const SHAPE_ATTRS: str = " fill=\"var(--_s)\" stroke=\"var(--_b)\""
+const LINE_ATTRS: str = " stroke=\"var(--_b)\""
+const DEFAULT_LANE: str = "__swimlane_default__"
+/// The room around a whole drawing.
+const PAD: f64 = 8.0
+
+struct NodeView { node: GraphNode, style: ResolvedStyle, label: Label, shape: str, w: f64, h: f64, dy: f64 }
+
+priv fn asset_size(value: f64, fallback: f64) -> f64 { if value > 0.0 && value <= 4000.0 { value } else { fallback } }
+
+/// Nodes outside every lane share one unnamed lane, as in Mermaid. Lanes all run the same way, so a `direction` inside a subgraph has no
+/// effect.
+priv fn prepare_lanes(mut graph: FlowGraph) {
+    let loose = false
+    for i in 0..graph.nodes.len() {
+        if graph.nodes[i].is_group {
+            graph.nodes[i].dir = ""
+        } else if graph.nodes[i].parent.is_empty() {
+            graph.nodes[i].parent = DEFAULT_LANE
+            loose = true
+        }
+    }
+    if loose { graph.nodes.push(GraphNode { id: DEFAULT_LANE, is_group: true }) }
+}
+
+/// A lane: an outline the length of the diagram, with its title in a band at the start.
+priv fn draw_lane(c: CNode, view: NodeView, classes: str, id: str, sideways: bool) -> str {
+    let left = c.x - c.w / 2.0
+    let top = c.y - c.h / 2.0
+    let cx = if sideways { left + c.pad_top / 2.0 } else { c.x }
+    let cy = if sideways { c.y } else { top + c.pad_top / 2.0 }
+    let text = label_svg(view.label, cx, cy, " class=\"pele-cluster-label\"${ink_fill(view.style, "var(--_m)")}${view.style.text}")
+    if sideways && !text.is_empty() { text = "<g transform=\"rotate(-90 ${num(cx)} ${num(cy)})\">$text</g>" }
+    let outline = "<rect x=\"${num(left)}\" y=\"${num(top)}\" width=\"${num(c.w)}\" height=\"${num(c.h)}\" fill=\"none\" stroke=\"var(--_b)\"/>"
+    let band = "<rect x=\"${num(left)}\" y=\"${num(top)}\" width=\"${num(if sideways { c.pad_top } else { c.w })}\" height=\"${num(if sideways { c.h } else { c.pad_top })}\" fill=\"var(--_a)\" stroke=\"var(--_b)\"${view.style.shape}/>"
+    "<g class=\"pele-cluster pele-lane$classes\" data-id=\"$id\">$outline$band$text</g>"
+}
+
+/// Measures a node or group: how it looks, and the box it is laid out as.
+priv fn view_node(node: GraphNode, look: Look, wrap: f64) -> (NodeView, CNode) needs { Widths } {
+    let style = resolve_style(node.styles)
+    let base = (if style.bold { STYLE_BOLD } else { 0 }) | (if style.italic { STYLE_ITALIC } else { 0 })
+    let markdown = node.label_type == LabelType.Markdown
+    let size = style.font_size ?? look.size
+    if node.is_group {
+        let label = layout_label(node.label, markdown, look.face, size, 4000.0, base)
+        let c = CNode {
+            w: 0.0, h: 0.0, is_group: true, pad_x: GROUP_PAD, pad_bottom: GROUP_PAD, min_w: label.width + 2.0 * GROUP_PAD - 12.0, span: std.f64.INFINITY
+            dir: if node.dir.is_empty() { .None } else { .Some(direction(node.dir)) }
+            pad_top: if label.height > 0.0 { label.height + 16.0 } else { GROUP_PAD }
+        }
+        return (NodeView { node: node.clone(), style, label, shape: "group", w: 0.0, h: 0.0, dy: 0.0 }, c)
+    }
+    let shape = canonical_shape(node.shape)
+    let pictured = !node.img.is_empty() || !node.icon.is_empty()
+    let text = if pictured || shape_has_label(shape) { node.label.clone() } else { "" }
+    let label = layout_label(text, markdown, look.face, size, wrap, base)
+    let s = ShapeSize { w: 0.0, h: 0.0 }
+    if pictured {
+        let fallback = if node.img.is_empty() { 48.0 } else { 80.0 }
+        let tall = asset_size(node.asset_height, fallback)
+        s.w = geo.js.max(asset_size(node.asset_width, fallback), label.width + 8.0)
+        s.h = tall + (if label.height > 0.0 { label.height + 6.0 } else { 0.0 })
+        s.dy = if label.height == 0.0 { 0.0 } else if node.pos == "t" { -tall / 2.0 } else { tall / 2.0 }
+    } else {
+        s = shape_size(shape, label.width, label.height)
+    }
+    (NodeView { node: node.clone(), style, label, shape, w: s.w, h: s.h, dy: s.dy }, CNode { w: s.w, h: s.h })
+}
+
+/// Whether the flow around a node runs across the drawing.
+priv fn flows_sideways(nodes: [CNode], i: u64, root: Dir) -> bool {
+    let p = nodes[i].parent
+    for _ in 0..10000 {
+        if p == NONE { break }
+        if nodes[p].dir is .Some(d) { return d.is_sideways() }
+        p = nodes[p].parent
+    }
+    root.is_sideways()
+}
+
+/// The picture of a node: an image, an icon in its frame, or a shape.
+priv fn draw_node_body(view: NodeView) -> str {
+    let node = view.node
+    let labelled = view.label.height > 0.0
+    if !node.img.is_empty() {
+        let wide = asset_size(node.asset_width, 80.0)
+        let tall = asset_size(node.asset_height, 80.0)
+        let top = if !labelled { -tall / 2.0 } else if node.pos == "t" { view.h / 2.0 - tall } else { -view.h / 2.0 }
+        let .Some(src) = image_url(safe_url(node.img)) else { return "" }
+        let fit = if node.constraint == "on" { "xMidYMid meet" } else { "none" }
+        return "<image href=\"${esc(src)}\" x=\"${num(-wide / 2.0)}\" y=\"${num(top)}\" width=\"${num(wide)}\" height=\"${num(tall)}\" preserveAspectRatio=\"$fit\"/>"
+    }
+    if !node.icon.is_empty() {
+        let side = asset_size(node.asset_height, 48.0)
+        let top = if !labelled { -side / 2.0 } else if node.pos == "t" { view.h / 2.0 - side } else { -view.h / 2.0 }
+        let corner = if node.shape == "iconRounded" { "8" } else { "0" }
+        let frame = match node.shape {
+            "icon" => ""
+            "iconCircle" => "<circle cy=\"${num(top + side / 2.0)}\" r=\"${num(side / 2.0)}\"$SHAPE_ATTRS${view.style.shape}/>"
+            _ => "<rect x=\"${num(-side / 2.0)}\" y=\"${num(top)}\" width=\"${num(side)}\" height=\"${num(side)}\" rx=\"$corner\"$SHAPE_ATTRS${view.style.shape}/>"
+        }
+        let glyph = side * 0.6
+        return "$frame<svg class=\"pele-icon\" data-icon=\"${esc_text(node.icon)}\" x=\"${num(-glyph / 2.0)}\" y=\"${num(top + (side - glyph) / 2.0)}\" width=\"${num(glyph)}\" height=\"${num(glyph)}\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"></svg>"
+    }
+    draw_shape(view.shape, view.w, view.h, "$SHAPE_ATTRS${view.style.shape}", "$LINE_ATTRS${view.style.line}")
+}
+
+priv fn draw_node(view: NodeView, c: CNode, classes: str, id: str) -> str {
+    let node = view.node
+    let pictured = !node.img.is_empty() || !node.icon.is_empty()
+    let color = if !pictured && shape_filled(view.shape) { ink_fill(view.style) } else { "" }
+    let text = label_svg(view.label, 0.0, view.dy, " class=\"pele-label\"$color${view.style.text}")
+    if "$classes ".contains(" internal-link ") && !node.label.is_empty() {
+        // The label is a note name, but it still ends up in an href, so it gets the same check as a URL.
+        let name = decode_entities(node.label)
+        let target = esc(name)
+        let href = if internal_link(name) { " href=\"$target\" rel=\"noopener\"" } else { "" }
+        text = "<a class=\"internal-link\"$href data-href=\"$target\">$text</a>"
+    }
+    let tip = if node.tooltip.is_empty() { "" } else { "<title>${esc_text(node.tooltip)}</title>" }
+    let body = "$tip${draw_node_body(view)}$text"
+    if !node.link.is_empty() { body = linked(body, node.link, if node.link_target.is_empty() { "" } else { " target=\"${esc(node.link_target)}\"" }) }
+    "<g class=\"pele-node pele-shape-${view.shape}$classes\" data-id=\"$id\" transform=\"translate(${num(c.x)},${num(c.y)})\">$body</g>"
+}
+
+fn render_flowchart(db: FlowDb, config: Conf, look: Look, swimlane: bool) -> Drawing needs { Widths } {
+    let flow = if swimlane { config.get("swimlane") } else { Conf.Null }
+    if !flow.is_map() { flow = config.get("flowchart") }
+    let curve = flow.get("curve").text() ?? ""
+    let graph = build_flow_graph(db, curve)
+    if swimlane { prepare_lanes(mut graph) }
+    let edge_size = geo.js.round(look.size * 0.875)
+    let wrap = number_option(flow, "wrappingWidth", 200.0)
+
+    let index: Map<str, u64> = Map.new()
+    let views: Vec<NodeView> = []
+    let nodes: Vec<CNode> = []
+    for i in 0..graph.nodes.len() {
+        index.insert(graph.nodes[i].id.clone(), i)
+        let (view, c) = view_node(graph.nodes[i], look, wrap)
+        c.seq = i.to_f64()
+        views.push(view)
+        nodes.push(c)
+    }
+    for i in 0..views.len() { if !graph.nodes[i].parent.is_empty() { nodes[i].parent = index.lookup(graph.nodes[i].parent) ?? NONE } }
+    let ends: Vec<(u64, u64)> = []
+    for e in graph.edges { ends.push((index.lookup(e.start) ?? NONE, index.lookup(e.end) ?? NONE)) }
+    inherit_crossed_directions(mut nodes, ends)
+
+    let root = direction(db.direction)
+    // The edges on one side of a node spread along it; a picture or an icon keeps them at its middle.
+    for i in 0..views.len() {
+        let node = graph.nodes[i]
+        if !node.is_group && node.img.is_empty() && node.icon.is_empty() { nodes[i].span = shape_span(views[i].shape, views[i].w, views[i].h, flows_sideways(nodes, i, root)) }
+    }
+
+    let edges: Vec<CEdge> = []
+    let labels: Vec<Label> = []
+    let drawn: Vec<GraphEdge> = []
+    for i in 0..graph.edges.len() {
+        let (src, dst) = ends[i]
+        if src == NONE || dst == NONE { continue }
+        let e = graph.edges[i].clone()
+        let label = layout_label(e.label, e.label_type == LabelType.Markdown, look.face, edge_size, wrap)
+        if src == dst {
+            // A self-loop sits beside the node, across the flow, and the node's box grows to hold it.
+            if flows_sideways(nodes, src, root) {
+                nodes[src].h += 2.0 * (LOOP + (if label.height > 0.0 { label.height + 8.0 } else { 0.0 }))
+            } else {
+                nodes[src].w += 2.0 * (LOOP + (if label.width > 0.0 { label.width + 12.0 } else { 0.0 }))
+            }
+        }
+        edges.push(CEdge { src, dst, minlen: e.minlen, label_w: if label.width > 0.0 { label.width + 12.0 } else { 0.0 }, label_h: if label.height > 0.0 { label.height + 4.0 } else { 0.0 } })
+        labels.push(label)
+        drawn.push(e)
+    }
+
+    let opt = LayeredOptions {
+        node_sep: number_option(flow, "nodeSpacing", 40.0), edge_sep: EDGE_SEP, rank_sep: number_option(flow, "rankSpacing", 48.0), port_sep: 20.0
+        tracks: curve.starts_with("step"), straight: curve == "linear", head_room: marker_trim("arrow_point")
+    }
+    let layout = if swimlane { lane_layout(mut nodes, mut edges, root, opt) } else { compound_layout(mut nodes, mut edges, root, opt) }
+
+    let title = title_label(db.title, look.face, look.size, 4000.0)
+    let title_height = if title.height > 0.0 { title.height + 12.0 } else { 0.0 }
+    let inner = geo.js.max(layout.width, title.width)
+    shift_layout(mut nodes, mut edges, PAD + (inner - layout.width) / 2.0, PAD + title_height)
+    let width = (inner + 2.0 * PAD).ceil()
+    let height = (layout.height + title_height + 2.0 * PAD).ceil()
+
+    let crossings = Crossings { at: Map.new() }
+    for e in edges { crossings.mark(e.route) }
+    let clusters = ""
+    let struck_titles = ""
+    let nodes_out = ""
+    let fills: Vec<Fill> = []
+    for i in 0..views.len() {
+        let view = views[i]
+        let c = nodes[i]
+        let classes = class_names(rx("^default\\s?").replace_all(view.node.classes, ""))
+        let id = esc_text(view.node.id)
+        let left = c.x - c.w / 2.0
+        let top = c.y - c.h / 2.0
+        if !c.is_group {
+            nodes_out.push(draw_node(view, c, classes, id))
+            continue
+        }
+        let painted = paints(view.style.shape)
+        if swimlane && c.parent == NONE {
+            if painted { fills.push(Fill { box: if root.is_sideways() { (left, top, left + c.pad_top, top + c.h) } else { (left, top, left + c.w, top + c.pad_top) }, shape: view.style.shape.clone() }) }
+            clusters.push(draw_lane(c, view, classes, id, root.is_sideways()))
+            continue
+        }
+        if painted { fills.push(Fill { box: (left, top, c.x + c.w / 2.0, c.y + c.h / 2.0), shape: view.style.shape.clone() }) }
+        let title_x = cluster_title_x(c, view.label.width, crossings, GROUP_PAD)
+        let title_y = top + 8.0 + view.label.height / 2.0
+        let struck = title_crossed(c, view.label.width, title_x, crossings)
+        // A title drawn over the edges sits on a halo in the theme's colors.
+        let attrs = " class=\"pele-cluster-label\"${if struck { " fill=\"var(--_m)\"" } else { ink_fill(view.style, "var(--_m)") }}${view.style.text}"
+        if struck { struck_titles.push(struck_title(view.label, title_x, title_y, attrs, id, nodes, i)) }
+        clusters.push("<g class=\"pele-cluster$classes\" data-id=\"$id\"><rect x=\"${num(left)}\" y=\"${num(top)}\" width=\"${num(c.w)}\" height=\"${num(c.h)}\" fill=\"var(--_a)\"")
+        clusters.push("${if sets_fill(view.style.shape) { "" } else { " fill-opacity=\"0.5\"" }} stroke=\"var(--_b)\"${rounded(view.style.shape)}/>")
+        if !struck { clusters.push(label_svg(view.label, title_x, title_y, attrs)) }
+        clusters.push("</g>")
+    }
+
+    let reach = SideReach { reach: Map.new() }
+    for i in 0..edges.len() {
+        let e = edges[i].clone()
+        if e.src == e.dst || drawn[i].stroke == "invisible" || e.route.len() < 6 { continue }
+        reach.add(e.src, end_side(e.route, 0, nodes[e.src]), drawn[i].start_marker)
+        reach.add(e.dst, end_side(e.route, e.route.len() - 3, nodes[e.dst]), drawn[i].end_marker)
+    }
+    let casings = ""
+    let edges_out = ""
+    let labels_out = ""
+    let loops: Vec<u64> = std.Vec.filled(nodes.len(), 0)
+    for i in 0..edges.len() {
+        let src = edges[i].src
+        let dst = edges[i].dst
+        let e = drawn[i]
+        let style = resolve_style(e.styles)
+        if e.stroke != "invisible" {
+            let path = if src == dst {
+                let k = loops[src]
+                loops[src] += 1
+                loop_path(nodes[src], views[src].w, views[src].h, k, flows_sideways(nodes, src, root), LOOP, marker_trim(e.end_marker), mut edges[i])
+            } else {
+                let route = edges[i].route.clone()
+                let last = route.len() - 3
+                let leaves = reach.of(src, end_side(route, 0, nodes[src]))
+                let arrives = reach.of(dst, end_side(route, last, nodes[dst]))
+                inset_route(mut route, 0, views[src].shape, views[src].w, views[src].h, nodes[src])
+                inset_route(mut route, last, views[dst].shape, views[dst].w, views[dst].h, nodes[dst])
+                route_path(route, e.curve, marker_trim(e.start_marker), marker_trim(e.end_marker), leaves, arrives)
+            }
+            let over = over_fills(path.d, [path.sx, path.sy, path.ex, path.ey], fills, style.line)
+            let color = over.clone() ?? ""
+            let thick = e.stroke == "thick"
+            if over == .Some("") { casings.push(edge_casing(path, e.start_marker, e.end_marker, style.line, thick)) }
+            let own = if color.is_empty() { "" } else { " stroke=\"$color\"" }
+            if color.is_empty() { color = if style.stroke.is_empty() { "var(--_l)" } else { esc(style.stroke) } }
+            let attrs = match e.stroke {
+                "thick" => " stroke-width=\"2.5\""
+                "dotted" => " stroke-dasharray=\"3 4\""
+                _ => ""
+            }
+            edges_out.push("<g class=\"pele-edge\" data-id=\"${esc_text(e.id)}\"$own${style.line}><path d=\"${path.d}\"$attrs/>${end_markers(path, e.start_marker, e.end_marker, color)}</g>")
+        }
+        if labels[i].width > 0.0 { labels_out.push(edge_label_svg(e.id, labels[i], edges[i].label_x, edges[i].label_y, style.text)) }
+    }
+
+    let content = label_svg(title, width / 2.0, PAD + title.height / 2.0, " class=\"pele-title\" font-weight=\"var(--_tw)\"")
+    if !clusters.is_empty() { content.push("<g class=\"pele-clusters\">$clusters</g>") }
+    content.push(casings_svg(casings))
+    if !edges_out.is_empty() { content.push("<g class=\"pele-edges\" fill=\"none\" stroke=\"var(--_l)\" stroke-linecap=\"round\">$edges_out</g>") }
+    if !struck_titles.is_empty() { content.push("<g class=\"pele-cluster-titles\">$struck_titles</g>") }
+    if !labels_out.is_empty() { content.push("<g class=\"pele-edge-labels\" font-size=\"${number_text(edge_size)}\">$labels_out</g>") }
+    content.push("<g class=\"pele-nodes\">$nodes_out</g>")
+    svg_document(if swimlane { "swimlane" } else { "flowchart" }, width, height, look, db.acc, content)
+}

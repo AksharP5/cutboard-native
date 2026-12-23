@@ -1,0 +1,207 @@
+/// Resizing and flipping several elements as one. Port of `resizeMultipleElements` of
+/// `element/src/resizeElements.ts`.
+namespace shape
+
+/// What stays put when `b` is resized by the handle: its other side, or its center.
+priv fn anchor_of(b: geo.Bounds, handle: TransformHandle, from_center: bool) -> geo.Point {
+    let center = b.center()
+    if from_center { return center }
+    geo.pt(
+        if handle.has_east() { b.x1 } else if handle.has_west() { b.x2 } else { b.x1 + b.width() / 2.0 },
+        if handle.has_south() { b.y1 } else if handle.has_north() { b.y2 } else { b.y1 + b.height() / 2.0 }
+    )
+}
+
+/// JavaScript's `x || 0`, for a side without length.
+priv fn or_zero(x: f64) -> f64 { if x.is_nan() { 0.0 } else { x } }
+
+/// `getNextMultipleWidthAndHeightFromPointer`: the size that brings the handle of the selection to the pointer, and
+/// the axes along which that is past the opposite side.
+pub fn get_next_multiple_width_and_height_from_pointer(
+    originals: Originals,
+    handle: TransformHandle,
+    pointer: geo.Point,
+    options: ResizeOptions,
+) -> (geo.Size, Flip) {
+    let b = originals.bounds
+    let anchor = anchor_of(b, handle, options.should_resize_from_center)
+    let twice = if options.should_resize_from_center { 2.0 } else { 1.0 }
+    let dx = pointer.x - anchor.x
+    let dy = pointer.y - anchor.y
+    let width = if handle.has_east() || handle.has_west() { dx.abs() * twice } else { b.width() }
+    let height = if handle.has_north() || handle.has_south() { dy.abs() * twice } else { b.height() }
+    if options.should_maintain_aspect_ratio {
+        let scale = geo.js.max(or_zero(dx.abs() / b.width()), or_zero(dy.abs() / b.height())) * twice
+        width = b.width() * scale * geo.js.sign(dx)
+        height = b.height() * scale * geo.js.sign(dy)
+    }
+    let flip = Flip {
+        x: handle.has_east() && dx < 0.0 || handle.has_west() && dx > 0.0
+        y: handle.has_south() && dy < 0.0 || handle.has_north() && dy > 0.0
+    }
+    (geo.Size { width, height }, flip)
+}
+
+/// How several elements are resized.
+@derive(Copy)
+pub struct MultipleResize {
+    /// The size to have; the one they have when they are only flipped.
+    pub size: Option<geo.Size> = .None
+    pub flip: Flip = Flip {}
+    pub options: ResizeOptions = ResizeOptions {}
+}
+
+/// What one element of several becomes.
+priv struct Resized { element: u64, update: model.ElementUpdate, label_size: Option<f64> }
+
+/// `resizeMultipleElements`: resizes the elements at `selected` as one, by the handle, from how they were in
+/// `originals`. Nothing changes where a text would get too small. Labels need not be among the elements.
+pub fn resize_multiple_elements(
+    mut scene: model.Scene,
+    originals: Originals,
+    selected: [u64],
+    handle: TransformHandle,
+    resize: MultipleResize,
+    mut fonts: typeface.Fonts,
+) {
+    let from_center = resize.options.should_resize_from_center
+    let b = originals.bounds
+    // A wedge's label is no part of what is flipped.
+    if resize.size.is_none() {
+        let ids = [scene.elements[i].id.clone() for i in selected]
+        b = original_bounds(originals.scene, ids, true)
+    }
+    let size = resize.size ?? geo.Size { width: b.width(), height: b.height() }
+    if size.width == 0.0 || size.height == 0.0 || size.width.is_nan() || size.height.is_nan() { return }
+    if resize.options.should_maintain_aspect_ratio && (size.width / size.height - b.width() / b.height()).abs() > 0.001 {
+        size.width = size.height * (b.width() / b.height())
+        if size.width == 0.0 || size.width.is_nan() { return }
+    }
+
+    let grown_x = size.width.abs() / b.width()
+    let grown_y = size.height.abs() / b.height()
+    let scale_x = if handle.has_east() || handle.has_west() { grown_x } else { 1.0 }
+    let scale_y = if handle.has_north() || handle.has_south() { grown_y } else { 1.0 }
+    let scale = if handle.is_corner() {
+        geo.js.max(or_zero(grown_x), or_zero(grown_y))
+    } else if handle.has_east() || handle.has_west() {
+        scale_x
+    } else {
+        scale_y
+    }
+    let keeps_ratio = resize.options.should_maintain_aspect_ratio || selected.any({ i => forces_ratio(scene.elements[i], originals) })
+    if keeps_ratio {
+        scale_x = scale
+        scale_y = scale
+    }
+    let by = Scaling { anchor: anchor_of(b, handle, from_center), scale: geo.pt(scale_x, scale_y), flip: resize.flip }
+    let resized: Vec<Resized> = Vec.with_capacity(selected.len())
+    for i in selected {
+        let original = originals.get(scene.elements[i].id) ?? continue
+        // Labels follow their containers.
+        if original.ty is .Text && original.is_bound_to_container() { continue }
+        let update = resized_update(original, by)
+        if original.ty is .Text {
+            update.font_size = .Some(scaled_font_size(original.font_size, original.width, original.width * scale_x) ?? return)
+        }
+        let label_size: Option<f64> = .None
+        if !(original.ty is .StickyNote) && originals.label_of(original) is .Some(label) {
+            label_size = .Some(if keeps_ratio { label.font_size * scale } else { label.font_size })
+            if keeps_ratio && label.font_size * scale < model.MIN_FONT_SIZE { return }
+        }
+        resized.push(Resized { element: i, update: move update, label_size })
+    }
+
+    let ids: Set<str> = Set.new()
+    for r in resized { ids.insert(scene.elements[r.element].id.clone()) }
+    let labels: Vec<u64> = []
+    for arrows in [false, true] {
+        for r in mut resized {
+            let i = r.element
+            if (scene.elements[i].ty is .Arrow) != arrows { continue }
+            mutate_element(mut scene, i, std.mem.replace(mut r.update, model.ElementUpdate {}))
+            if scene.elements[i].ty is .StickyNote {
+                let how = StickyNoteResize { handle, proportional: keeps_ratio, from_center, flip: resize.flip.x || resize.flip.y }
+                resize_note(mut scene, originals, i, how, mut fonts)
+            } else if scene.elements[i].is_ellipse_arc() {
+                flip_bindings_to_element(mut scene, i, resize.flip, originals.scene.elements)
+            }
+            update_bound_elements(mut scene, i, ids, mut labels)
+            if arrows { unbind_from_others(mut scene, i, ids) }
+            let font_size = r.label_size ?? continue
+            if scene.elements[i].ty is .StickyNote { continue }
+            let text = bound_text_position_in_scene(scene, i) ?? continue
+            let update = model.ElementUpdate { font_size: .Some(font_size) }
+            if !scene.elements[i].is_linear() { update.angle = .Some(get_bound_text_angle(scene.elements[i])) }
+            scene.mutate(text, move update)
+            let bind = BindTextResize {
+                handle: .Some(handle)
+                should_maintain_aspect_ratio: true
+                should_resize_from_center: from_center
+                flip_by_y: resize.flip.y
+            }
+            handle_bind_text_resize(mut scene, i, bind, mut fonts)
+        }
+    }
+    wrap_arrow_labels(mut scene, labels, mut fonts)
+    scene.trigger_update()
+}
+
+/// Turned elements, texts and groups can only be scaled evenly.
+priv fn forces_ratio(e: model.Element, originals: Originals) -> bool {
+    originals.get(e.id).is_some() && (e.angle != 0.0 || e.ty is .Text || is_in_group(e))
+}
+
+priv fn resize_note(mut scene: model.Scene, originals: Originals, i: u64, how: StickyNoteResize, mut fonts: typeface.Fonts) {
+    let original = originals.get(scene.elements[i].id) ?? return
+    let intent = get_sticky_note_resize_intent(scene.elements[i], original, originals.label_of(original), how)
+    lay_out_sticky_note(mut scene, i, bound_text_position_in_scene(scene, i), intent, mut fonts)
+}
+
+@derive(Copy)
+priv struct Scaling { anchor: geo.Point, scale: geo.Point, flip: Flip }
+
+/// The element scaled and mirrored about the anchor.
+priv fn resized_update(original: model.Element, by: Scaling) -> model.ElementUpdate {
+    let flip = by.flip
+    let sign_x = if flip.x { -1.0 } else { 1.0 }
+    let sign_y = if flip.y { -1.0 } else { 1.0 }
+    let width = original.width * by.scale.x
+    let height = original.height * by.scale.y
+    let points = rescale_points_in_element(original, width * sign_x, height * sign_y, false)
+    // Points are mirrored themselves; other elements are placed by a corner, which is another one then.
+    let shift_x = if flip.x && points.is_none() { width } else { 0.0 }
+    let shift_y = if flip.y && points.is_none() { height } else { 0.0 }
+    let update = model.ElementUpdate {
+        x: .Some(by.anchor.x + sign_x * ((original.x - by.anchor.x) * by.scale.x + shift_x))
+        y: .Some(by.anchor.y + sign_y * ((original.y - by.anchor.y) * by.scale.y + shift_y))
+        width: .Some(width)
+        height: .Some(height)
+        angle: .Some(geo.normalize_radians(original.angle * sign_x * sign_y))
+    }
+    if original.arc is .Some(arc) { update.arc = .Some(model.flip_ellipse_arc(arc, flip.x, flip.y)) }
+    if original.is_elbow_arrow() {
+        for end in BOTH_ENDS {
+            if binding_at(original, end) is .Some(b) { set_end(mut update, end, mirrored_binding(b, flip)) }
+        }
+        if original.fixed_segments is .Some(segments) && points is .Some(list) {
+            let moved: Vec<model.FixedSegment> = []
+            for s in segments {
+                let next = s
+                next.start = list[s.index - 1]
+                next.end = list[s.index]
+                moved.push(next)
+            }
+            update.fixed_segments = .Some(.Some(move moved))
+        }
+    }
+    if original.ty is .Image { update.scale = .Some(geo.pt(original.scale.x * sign_x, original.scale.y * sign_y)) }
+    update.points = move points
+    update
+}
+
+priv fn mirrored_binding(b: model.Binding, flip: Flip) -> model.Binding {
+    let p = b.fixed_point
+    let fixed_point = geo.pt(if flip.x { 1.0 - p.x } else { p.x }, if flip.y { 1.0 - p.y } else { p.y })
+    model.Binding { element_id: b.element_id.clone(), fixed_point, mode: b.mode, order: b.order }
+}
