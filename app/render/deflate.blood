@@ -1,0 +1,277 @@
+/// A deflate compressor for rows of pictures. Unlike the one in `std`, its output can be put one after another, so bands
+/// of a picture are compressed side by side and as they are drawn. It looks for one earlier match per position, which
+/// for drawings, mostly runs of the same bytes, is all it takes.
+namespace render
+
+priv const HASH_BITS: u32 = 15
+priv const WINDOW: u64 = 32768
+priv const BLOCK_TOKENS: u64 = 1 << 16
+priv const MATCH: u32 = 1 << 31
+priv const NO_POSITION: u32 = 0xFFFF_FFFF
+
+priv struct BitSink { out: Vec<u8>, bits: u64 = 0, count: u32 = 0 }
+
+@inline
+priv fn BitSink.put(mut s: BitSink, value: u32, width: u32) {
+    s.bits |= value.to_u64() << s.count
+    s.count += width
+    while s.count >= 8 {
+        s.out.push((s.bits & 0xFF).to_u8())
+        s.bits >>= 8
+        s.count -= 8
+    }
+}
+
+/// Deflate codes of one alphabet: how long each symbol's is, and its bits in the order they are written.
+priv struct Codes { lengths: Vec<u8>, bits: Vec<u32> }
+
+/// The code, extra bits and how many of them for a match length or distance: both alphabets have `steps` codes per
+/// power of two (as a power of two themselves), but for the first few.
+@inline
+priv fn split_code(x: u32, steps: u32) -> (u32, u32, u32) {
+    if x < 2 << steps { return (x, 0, 0) }
+    let top = 31 - x.leading_zeros()
+    let extra = top - steps
+    (((top - steps) << steps) + (x >> extra), x & (1 << extra) - 1, extra)
+}
+
+@inline
+priv fn length_code(length: u32) -> (u32, u32, u32) { if length == 258 { (28, 0, 0) } else { split_code(length - 3, 2) } }
+
+/// Compresses `d` into blocks that aren't the last and end on a whole byte.
+fn deflate_band(d: [u8], move out: Vec<u8>) -> Vec<u8> {
+    let sink = BitSink { out: move out }
+    let table: Vec<u32> = Vec.filled(1 << HASH_BITS.to_u64(), NO_POSITION)
+    let tokens: Vec<u32> = Vec.with_capacity(BLOCK_TOKENS)
+    let n = d.len()
+    let at: u64 = 0
+    while at < n {
+        let length: u64 = 0
+        let from: u64 = 0
+        if at + 8 <= n {
+            let word = read_le64(d, at)
+            let hash = ((word & 0xFFFF_FFFF).to_u32().wrapping_mul(0x9E37_79B1) >> 32 - HASH_BITS).to_u64()
+            // Runs come first: the byte before is as near as can be.
+            if at > 0 && read_le64(d, at - 1) == word {
+                from = at - 1
+                length = match_length(d, from, at, n)
+            } else if table[hash] != NO_POSITION {
+                let seen = table[hash].to_u64()
+                if at - seen <= WINDOW && read_le64(d, seen) & 0xFFFF_FFFF == word & 0xFFFF_FFFF {
+                    from = seen
+                    length = match_length(d, from, at, n)
+                }
+            }
+            table[hash] = at.to_u32()
+        }
+        if length >= 4 {
+            tokens.push(MATCH | (length - 3).to_u32() << 16 | (at - from - 1).to_u32())
+            at += length
+        } else {
+            tokens.push(d[at].to_u32())
+            at += 1
+        }
+        if tokens.len() == BLOCK_TOKENS {
+            put_block(mut sink, tokens)
+            tokens.clear()
+        }
+    }
+    if !tokens.is_empty() { put_block(mut sink, tokens) }
+    // An empty stored block brings the stream to a whole byte.
+    sink.put(0, 3)
+    if sink.count > 0 { sink.put(0, 8 - sink.count) }
+    sink.out.push_bytes([0, 0, 0xFF, 0xFF])
+    sink.out
+}
+
+@inline
+priv fn read_le64(d: [u8], at: u64) -> u64 { std.bytes.load_u64_le(d, at) }
+
+@inline
+priv fn match_length(d: [u8], from: u64, at: u64, n: u64) -> u64 {
+    let most = std.num.min<u64>(258, n - at)
+    let k: u64 = 0
+    while k + 8 <= most && at + k + 8 <= n {
+        let diff = read_le64(d, from + k) ^ read_le64(d, at + k)
+        if diff != 0 { return k + diff.trailing_zeros() / 8 }
+        k += 8
+    }
+    while k < most && d[from + k] == d[at + k] { k += 1 }
+    k
+}
+
+priv const LENGTH_ORDER: [u64; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+/// One block with codes of its own.
+priv fn put_block(mut sink: BitSink, tokens: [u32]) {
+    let literal_counts: Vec<u32> = Vec.filled(286, 0)
+    let distance_counts: Vec<u32> = Vec.filled(30, 0)
+    literal_counts[256] = 1
+    for t in tokens {
+        if t & MATCH == 0 { literal_counts[t.to_u64()] += 1 } else {
+            literal_counts[257 + length_code((t >> 16 & 0xFF) + 3).0.to_u64()] += 1
+            distance_counts[split_code(t & 0xFFFF, 1).0.to_u64()] += 1
+        }
+    }
+    let literals = codes_for(literal_counts, 15)
+    let distances = codes_for(distance_counts, 15)
+    let literal_len = std.num.max<u64>(used(literals.lengths), 257)
+    let distance_len = std.num.max<u64>(used(distances.lengths), 1)
+
+    // The lengths themselves are run-length encoded: symbol, extra bits, how many.
+    let all: Vec<u8> = literals.lengths[0..literal_len].to_vec()
+    all.push_bytes(distances.lengths[0..distance_len])
+    let runs: Vec<(u32, u32, u32)> = []
+    let i: u64 = 0
+    while i < all.len() {
+        let end = i + 1
+        while end < all.len() && all[end] == all[i] { end += 1 }
+        let left = (end - i).to_u32()
+        if all[i] == 0 {
+            while left >= 3 {
+                let take = std.num.min<u32>(left, 138)
+                runs.push(if take <= 10 { (17, take - 3, 3) } else { (18, take - 11, 7) })
+                left -= take
+            }
+        } else {
+            runs.push((all[i].to_u32(), 0, 0))
+            left -= 1
+            while left >= 3 {
+                let take = std.num.min<u32>(left, 6)
+                runs.push((16, take - 3, 2))
+                left -= take
+            }
+        }
+        for _ in 0..left { runs.push((all[i].to_u32(), 0, 0)) }
+        i = end
+    }
+    let run_counts: Vec<u32> = Vec.filled(19, 0)
+    for r in runs { run_counts[r.0.to_u64()] += 1 }
+    let run_codes = codes_for(run_counts, 7)
+    let shown: u64 = 19
+    while shown > 4 && run_codes.lengths[LENGTH_ORDER[shown - 1]] == 0 { shown -= 1 }
+
+    sink.put(0, 1)
+    sink.put(2, 2)
+    sink.put((literal_len - 257).to_u32(), 5)
+    sink.put((distance_len - 1).to_u32(), 5)
+    sink.put((shown - 4).to_u32(), 4)
+    for k in 0..shown { sink.put(run_codes.lengths[LENGTH_ORDER[k]].to_u32(), 3) }
+    for r in runs {
+        sink.put(run_codes.bits[r.0.to_u64()], run_codes.lengths[r.0.to_u64()].to_u32())
+        sink.put(r.1, r.2)
+    }
+    for t in tokens {
+        if t & MATCH == 0 {
+            sink.put(literals.bits[t.to_u64()], literals.lengths[t.to_u64()].to_u32())
+            continue
+        }
+        let (code, extra, width) = length_code((t >> 16 & 0xFF) + 3)
+        let symbol = 257 + code.to_u64()
+        sink.put(literals.bits[symbol], literals.lengths[symbol].to_u32())
+        sink.put(extra, width)
+        let (far, far_extra, far_width) = split_code(t & 0xFFFF, 1)
+        sink.put(distances.bits[far.to_u64()], distances.lengths[far.to_u64()].to_u32())
+        sink.put(far_extra, far_width)
+    }
+    sink.put(literals.bits[256], literals.lengths[256].to_u32())
+}
+
+priv fn used(lengths: [u8]) -> u64 {
+    let n = lengths.len()
+    while n > 0 && lengths[n - 1] == 0 { n -= 1 }
+    n
+}
+
+/// Huffman codes for symbols that occur this often, none longer than `most` bits.
+priv fn codes_for(counts: [u32], most: u64) -> Codes {
+    let symbols = [i for i in 0..counts.len() if counts[i] > 0]
+    let lengths: Vec<u8> = Vec.filled(counts.len(), 0)
+    // Decoders want at least one code, some want two.
+    if symbols.len() < 2 {
+        let only = if symbols.is_empty() { 0u64 } else { symbols[0] }
+        lengths[only] = 1
+        lengths[if only == 0 { 1u64 } else { 0u64 }] = 1
+    } else {
+        symbols.sort_by_key({ i => (counts[i], i) })
+        let depths = tree_depths([counts[i].to_u64() for i in symbols], most)
+        for k in 0..symbols.len() { lengths[symbols[k]] = depths[k].to_u8() }
+    }
+    let next: Vec<u32> = Vec.filled(most + 2, 0)
+    for l in lengths { if l > 0 { next[l.to_u64() + 1] += 1 } }
+    let first: u32 = 0
+    for l in 1..most + 1 {
+        first = first + next[l] << 1
+        next[l] = first
+    }
+    let bits: Vec<u32> = Vec.filled(counts.len(), 0)
+    for i in 0..counts.len() {
+        let l = lengths[i].to_u64()
+        if l == 0 { continue }
+        bits[i] = next[l].reverse_bits() >> 32 - l.to_u32()
+        next[l] += 1
+    }
+    Codes { lengths, bits }
+}
+
+/// The depth of every leaf of the Huffman tree over `weights`, which are in rising order. Too deep leaves are lifted to
+/// `most`, and others pushed down to make up for it.
+priv fn tree_depths(weights: Vec<u64>, most: u64) -> Vec<u64> {
+    let n = weights.len()
+    let sums: Vec<u64> = Vec.with_capacity(n)
+    let parent: Vec<u64> = Vec.filled(n * 2, 0)
+    let leaf: u64 = 0
+    let node: u64 = 0
+    for made in 0..n - 1 {
+        let sum: u64 = 0
+        for _ in 0..2 {
+            if leaf < n && (node >= sums.len() || weights[leaf] <= sums[node]) {
+                parent[leaf] = n + made
+                sum += weights[leaf]
+                leaf += 1
+            } else {
+                parent[n + node] = n + made
+                sum += sums[node]
+                node += 1
+            }
+        }
+        sums.push(sum)
+    }
+    let depth: Vec<u64> = Vec.filled(n * 2, 0)
+    let per_depth: Vec<u64> = Vec.filled(most + 1, 0)
+    let i = n * 2 - 2
+    while i > 0 {
+        i -= 1
+        depth[i] = depth[parent[i]] + 1
+        if i < n { per_depth[std.num.min<u64>(depth[i], most)] += 1 }
+    }
+    let total: u64 = 0
+    for l in 1..most + 1 { total += per_depth[l] << most - l }
+    while total > 1 << most {
+        per_depth[most] -= 1
+        let l = most - 1
+        while per_depth[l] == 0 { l -= 1 }
+        per_depth[l] -= 1
+        per_depth[l + 1] += 2
+        total -= 1
+    }
+    // The rarest get the longest.
+    let out: Vec<u64> = []
+    let l = most
+    while l > 0 {
+        for _ in 0..per_depth[l] { out.push(l) }
+        l -= 1
+    }
+    out
+}
+
+/// The checksum of two texts one after the other, from theirs and the length of the second.
+fn adler32_combine(a: u32, b: u32, b_len: u64) -> u32 {
+    let base: u64 = 65521
+    let rest = b_len % base
+    let a1 = (a & 0xFFFF).to_u64()
+    let b1 = (b & 0xFFFF).to_u64()
+    let sum1 = (a1 + b1 + base - 1) % base
+    let sum2 = ((a >> 16).to_u64() + (b >> 16).to_u64() + rest * a1 + base - rest) % base
+    (sum2 << 16 | sum1).to_u32()
+}

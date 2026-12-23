@@ -1,0 +1,182 @@
+/// Sticky notes, embedded pages and images in an SVG export: the rest of `excalidraw/renderer/staticSvgScene.ts`.
+namespace render
+
+priv fn note_path_data(path: geo.Path) -> str {
+    let out = ""
+    for s in path.segs {
+        let (key, points): (str, Vec<geo.Point>) = match s {
+            .Move(p) => ("M", [p])
+            .Line(p) => ("L", [p])
+            .Quad { c, p } => ("Q", [c, p])
+            _ => continue
+        }
+        out.push(key)
+        for p in points { out.push(" ${model.js_number_str(p.x)} ${model.js_number_str(p.y)}") }
+        out.push(" ")
+    }
+    out.push("Z")
+    out
+}
+
+priv fn note_path(data: str, fill: str) -> Tag {
+    let path = Tag.open("path")
+    path.attr("d", data)
+    path.attr("fill", fill)
+    path
+}
+
+fn SvgWriter.push_sticky_note(w: SvgWriter, mut out: str, e: model.Element, spot: Spot, opacity: f64, plan: ExportPlan) {
+    let is_dark = w.style.is_dark
+    let shadow = note_path(note_path_data(shape.get_sticky_note_path(e, true)), "#000")
+    shadow.num("fill-opacity", model.STICKY_NOTE_SHADOW_OPACITY)
+    shadow.attr("stroke", "none")
+    let data = note_path_data(shape.get_sticky_note_path(e))
+    let paper = note_path(data, shape.themed_color(e.background_color, is_dark))
+    paper.attr("stroke", "none")
+    let id = "sticky-note-clipPath-${e.id}"
+    let edge = note_path(data, "none")
+    edge.attr("stroke", "#000")
+    edge.num("stroke-opacity", model.STICKY_NOTE_EDGE_SHADOW_OPACITY)
+    edge.num("stroke-width", model.STICKY_NOTE_EDGE_SHADOW_WIDTH * 2.0)
+    edge.attr("clip-path", "url(#$id)")
+    let content = "${shadow.empty("path")}${paper.empty("path")}${edge.empty("path")}"
+    if shape.get_sticky_note_footer(e, w.clock) is .Some(footer) {
+        let date = Tag.open("text")
+        date.num("x", footer.at.x)
+        date.num("y", footer.at.y)
+        date.attr("font-family", model.STICKY_NOTE_FOOTER_FONT_FAMILY)
+        date.attr("font-size", "${model.js_number_str(model.STICKY_NOTE_FOOTER_FONT_SIZE)}px")
+        date.attr("text-anchor", "end")
+        date.attr("direction", "ltr")
+        date.attr("fill", shape.themed_color(e.stroke_color, is_dark))
+        date.num("fill-opacity", model.STICKY_NOTE_FOOTER_OPACITY)
+        let text = ""
+        push_escaped(mut text, footer.text, false)
+        content.push(date.wrap("text", text))
+    }
+
+    let clip = Tag.open("clipPath")
+    clip.attr("id", id)
+    clip.attr("clipPathUnits", "userSpaceOnUse")
+    let inside = note_path(data, "#000")
+    inside.attr("stroke", "none")
+    out.push(clip.wrap("clipPath", inside.empty("path")))
+    let group = Tag.open("g")
+    group.attr("transform", spot.transform())
+    if opacity != 1.0 { group.num("opacity", opacity) }
+    w.push_clipped(mut out, group.wrap("g", content), "", e, plan)
+}
+
+fn SvgWriter.push_embeddable(
+    mut w: SvgWriter, mut out: str, e: model.Element, spot: Spot, plan: ExportPlan, files: model.Files, mut fonts: typeface.Fonts
+) {
+    let drawn = shape.generate_element_shape(e, w.style)
+    for d in drawn.drawables { out.push(rough_node(d, spot, e.opacity / 100.0)) }
+    let label = create_placeholder_embeddable_label(e, mut fonts)
+    label.id = ""
+    label.frame_id = .None
+    w.push_element(mut out, label, geo.pt(label.x + spot.at.x - e.x, label.y + spot.at.y - e.y), plan, files, mut fonts)
+
+    let radius = css_px(shape.get_corner_radius(geo.js.min(e.width, e.height), e))
+    let link = e.link ?? ""
+    let embed = shape.get_embed_link(model.to_valid_url(link))
+    let is_document = if embed is .Some(found) { found.kind is .Document(_) } else { false }
+    let group = Tag.open("g")
+    group.attr("stroke-linecap", "round")
+    group.attr("transform", spot.transform())
+    if !w.options.renders_embeddables || is_document {
+        let anchor = Tag.open("a")
+        anchor.attr("href", model.normalize_link(link))
+        anchor.attr("target", "_blank")
+        anchor.attr("rel", "noopener noreferrer")
+        anchor.attr("style", "border-radius: $radius;")
+        out.push(group.wrap("g", anchor.empty("a")))
+        return
+    }
+    let page = Tag.open("iframe")
+    page.attr("src", if embed is .Some(found) { found.link.clone() } else { "" })
+    page.attr("style", "width: 100%; height: 100%; border: none; border-radius: $radius; top: 0px; left: 0px;")
+    page.attr("allowfullscreen", "")
+    let holder = Tag.open("foreignObject")
+    holder.attr("style", "width: ${css_px(e.width)}; height: ${css_px(e.height)}; border: none;")
+    let body = "<div xmlns=\"http://www.w3.org/1999/xhtml\" style=\"width: 100%; height: 100%;\">${page.empty("iframe")}</div>"
+    out.push(group.wrap("g", holder.wrap("foreignObject", body)))
+}
+
+fn SvgWriter.push_image(
+    mut w: SvgWriter, mut out: str, e: model.Element, spot: Spot, opacity: f64, plan: ExportPlan, files: model.Files, has_link: bool
+) {
+    let file = files.get(e.file_id ?? "") ?? return ()
+    let width = geo.js.round(e.width)
+    let height = geo.js.round(e.height)
+    let whole = if e.crop.is_some() { shape.get_uncropped_width_and_height(e) } else { geo.Size { width: e.width, height: e.height } }
+    let crop = if e.crop is .Some(c) { geo.pt(c.x / (c.natural_width / whole.width), c.y / (c.natural_height / whole.height)) } else { geo.Point.ZERO }
+    let id = if !w.options.reuses_images { "image-${e.id}" } else if e.crop.is_some() {
+        "image-crop-${file.id}-${model.hash_string("${model.js_number_str(whole.width)}x${model.js_number_str(whole.height)}")}"
+    } else { "image-${file.id}" }
+    if !w.symbol_ids.contains(id) {
+        w.symbol_ids.insert(id.clone())
+        let picture = Tag.open("image")
+        picture.attr("href", model.data_url(file.mime_type, file.bytes))
+        picture.attr("preserveAspectRatio", "none")
+        if e.crop.is_some() || !w.options.reuses_images {
+            picture.num("width", whole.width)
+            picture.num("height", whole.height)
+        } else {
+            picture.attr("width", "100%")
+            picture.attr("height", "100%")
+        }
+        let symbol = Tag.open("symbol")
+        symbol.attr("id", id)
+        let node = symbol.wrap("symbol", picture.empty("image"))
+        if has_link { out.push(node) } else { w.symbols.push(node) }
+    }
+
+    let center = geo.pt(spot.center.x + crop.x, spot.center.y + crop.y)
+    let cx = model.js_number_str(center.x)
+    let cy = model.js_number_str(center.y)
+    let shown = Tag.open("use")
+    shown.attr("href", "#$id")
+    shown.num("width", width + crop.x)
+    shown.num("height", height + crop.y)
+    shown.num("opacity", opacity)
+    if e.scale.x != 1.0 || e.scale.y != 1.0 {
+        let scale = "scale(${model.js_number_str(e.scale.x)} ${model.js_number_str(e.scale.y)})"
+        shown.attr("transform", "translate($cx $cy) $scale translate(${model.js_number_str(-center.x)} ${model.js_number_str(-center.y)})")
+    }
+    let group = Tag.open("g")
+    if w.style.is_dark && file.mime_type == "image/svg+xml" { group.attr("filter", "invert(93%) hue-rotate(180deg)") }
+    if e.crop.is_some() {
+        let mask_id = "mask-image-crop-${e.id}"
+        let rect = Tag.open("rect")
+        rect.num("x", crop.x)
+        rect.num("y", crop.y)
+        rect.num("width", width)
+        rect.num("height", height)
+        let mask = Tag.open("mask")
+        mask.attr("id", mask_id)
+        mask.attr("fill", "#fff")
+        out.push(mask.wrap("mask", rect.empty("rect")))
+        group.attr("mask", "url(#$mask_id)")
+    }
+    let x = model.js_number_str(spot.at.x - crop.x)
+    let y = model.js_number_str(spot.at.y - crop.y)
+    group.attr("transform", "translate($x $y) rotate(${model.js_number_str(spot.degrees)} $cx $cy)")
+    if e.roundness.is_some() {
+        let radius = shape.get_corner_radius(geo.js.min(e.width, e.height), e)
+        let clip_id = "image-clipPath-${e.id}"
+        let rect = Tag.open("rect")
+        rect.num("x", crop.x)
+        rect.num("y", crop.y)
+        rect.num("width", e.width)
+        rect.num("height", e.height)
+        rect.num("rx", radius)
+        rect.num("ry", radius)
+        let clip = Tag.open("clipPath")
+        clip.attr("id", clip_id)
+        clip.attr("clipPathUnits", "userSpaceOnUse")
+        out.push(clip.wrap("clipPath", rect.empty("rect")))
+        group.attr("clip-path", "url(#$clip_id)")
+    }
+    w.push_clipped(mut out, group.wrap("g", shown.empty("use")), "", e, plan)
+}
