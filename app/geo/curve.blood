@@ -1,0 +1,226 @@
+/// Port of `math/src/curve.ts`.
+namespace geo
+
+/// A cubic Bézier: start, two controls, end.
+@derive(Copy, Eq, Show)
+pub struct Curve { pub a: Point, pub b: Point, pub c: Point, pub d: Point }
+
+@inline
+pub fn curve(a: Point, b: Point, c: Point, d: Point) -> Curve { Curve { a, b, c, d } }
+
+pub fn bezier_equation(c: Curve, t: f64) -> Point {
+    let r = 1.0 - t
+    let k0 = r * r * r
+    let k1 = 3.0 * (r * r) * t
+    let k2 = 3.0 * r * (t * t)
+    let k3 = t * t * t
+    pt(k0 * c.a.x + k1 * c.b.x + k2 * c.c.x + k3 * c.d.x, k0 * c.a.y + k1 * c.b.y + k2 * c.c.y + k3 * c.d.y)
+}
+
+pub fn curve_tangent(c: Curve, t: f64) -> Point {
+    let r = 1.0 - t
+    pt(tangent_axis(c.a.x, c.b.x, c.c.x, c.d.x, t, r), tangent_axis(c.a.y, c.b.y, c.c.y, c.d.y, t, r))
+}
+
+@inline
+priv fn tangent_axis(a: f64, b: f64, c: f64, d: f64, t: f64, r: f64) -> f64 {
+    -3.0 * r * r * a + 3.0 * r * r * b - 6.0 * t * r * b - 3.0 * t * t * c + 6.0 * t * r * c + 3.0 * t * t * d
+}
+
+/// Newton's method on the curve and segment parameters at once.
+priv fn solve_with_analytical_jacobian(c: Curve, l: LineSegment, t0: f64, s0: f64, tolerance: f64, iter_limit: u64) -> Option<Point> {
+    let t = t0
+    let s = s0
+    let dx = l.b.x - l.a.x
+    let dy = l.b.y - l.a.y
+    for _ in 0..iter_limit {
+        let at = bezier_equation(c, t)
+        let fx = at.x - (l.a.x + s * dx)
+        let fy = at.y - (l.a.y + s * dy)
+        let error = fx.abs() + fy.abs()
+        if error < tolerance { return .Some(pt(t, s)) }
+        let tangent = curve_tangent(c, t)
+        let det = tangent.x * -dy + dx * tangent.y
+        if det.abs() < 1e-12 || error.is_nan() { return .None }
+        let inv = 1.0 / det
+        t += inv * (-dy * -fx + dx * -fy)
+        s += inv * (-tangent.y * -fx + tangent.x * -fy)
+    }
+    .None
+}
+
+/// Where a curve crosses a segment. Upstream returns an array, but never more than one point.
+pub fn curve_intersect_line_segment(c: Curve, l: LineSegment, tolerance: f64 = 1e-2, iter_limit: u64 = 4) -> Option<Point> {
+    let guesses: [f64; 3] = [0.5, 0.2, 0.8]
+    for guess in guesses {
+        if solve_with_analytical_jacobian(c, l, guess, 0.0, tolerance, iter_limit) is .Some(at)
+            && !(at.x < 0.0 || at.x > 1.0 || at.y < 0.0 || at.y > 1.0) {
+            return .Some(bezier_equation(c, at.x))
+        }
+    }
+    .None
+}
+
+/// The parameter whose point is closest to `p`: 31 samples, then bisection to `tolerance`.
+pub fn curve_closest_parameter(c: Curve, p: Point, tolerance: f64 = 1e-3) -> f64 {
+    let closest: f64 = 0.0
+    let min = std.f64.INFINITY
+    for step in 0..=30u64 {
+        let d = point_distance(p, bezier_equation(c, step.to_f64() / 30.0))
+        if d < min {
+            min = d
+            closest = step.to_f64()
+        }
+    }
+    let m = geo.js.max((closest - 1.0) / 30.0, 0.0)
+    let n = geo.js.min((closest + 1.0) / 30.0, 1.0)
+    let k = closest / 30.0
+    while n - m > tolerance {
+        k = (n + m) / 2.0
+        if point_distance(p, bezier_equation(c, k - tolerance)) < point_distance(p, bezier_equation(c, k + tolerance)) {
+            n = k
+        } else {
+            m = k
+        }
+    }
+    k
+}
+
+pub fn curve_closest_point(c: Curve, p: Point, tolerance: f64 = 1e-3) -> Point {
+    bezier_equation(c, curve_closest_parameter(c, p, tolerance))
+}
+
+pub fn curve_point_distance(c: Curve, p: Point, tolerance: f64 = 1e-3) -> f64 {
+    point_distance(p, curve_closest_point(c, p, tolerance))
+}
+
+@derive(Copy, Eq, Show)
+pub struct QuadSegment { pub control: Point, pub end: Point }
+
+/// Quadratic pieces of a Catmull-Rom spline, starting at `points[0]`; empty below two points.
+pub fn curve_catmull_rom_quadratic_approx_points(points: [Point], tension: f64 = 0.5) -> Vec<QuadSegment> {
+    let out: Vec<QuadSegment> = []
+    if points.len() < 2 { return out }
+    for i in 0..points.len() - 1 {
+        let p0 = points[if i == 0 { 0u64 } else { i - 1 }]
+        let p1 = points[i]
+        let p2 = points[i + 1]
+        let control = pt(p1.x + (p2.x - p0.x) * tension / 2.0, p1.y + (p2.y - p0.y) * tension / 2.0)
+        out.push(QuadSegment { control, end: p2 })
+    }
+    out
+}
+
+/// Cubic pieces of a Catmull-Rom spline; empty below two points.
+pub fn curve_catmull_rom_cubic_approx_points(points: [Point], tension: f64 = 0.5) -> Vec<Curve> {
+    let out: Vec<Curve> = []
+    if points.len() < 2 { return out }
+    let last = points.len() - 1
+    for i in 0..last {
+        let p0 = points[if i == 0 { 0u64 } else { i - 1 }]
+        let p1 = points[i]
+        let p2 = points[i + 1]
+        let p3 = points[if i + 2 > last { last } else { i + 2 }]
+        let c1 = pt(p1.x + (p2.x - p0.x) * tension / 3.0, p1.y + (p2.y - p0.y) * tension / 3.0)
+        let c2 = pt(p2.x - (p3.x - p1.x) * tension / 3.0, p2.y - (p3.y - p1.y) * tension / 3.0)
+        out.push(curve(p1, c1, c2, p2))
+    }
+    out
+}
+
+pub fn curve_offset_points(c: Curve, offset: f64, steps: u64 = 50) -> Vec<Point> {
+    let out: Vec<Point> = Vec.with_capacity(steps + 1)
+    for i in 0..=steps {
+        let t = i.to_f64() / steps.to_f64()
+        let normal = vector_normal(vector_normalize(curve_tangent(c, t)))
+        out.push(point_from_vector(vector_scale(normal, offset), bezier_equation(c, t)))
+    }
+    out
+}
+
+pub fn offset_points_for_quadratic_bezier(p0: Point, p1: Point, p2: Point, offset: f64, steps: u64 = 50) -> Vec<Point> {
+    let out: Vec<Point> = Vec.with_capacity(steps + 1)
+    for i in 0..=steps {
+        let t = i.to_f64() / steps.to_f64()
+        let r = 1.0 - t
+        let at = pt(
+            r * r * p0.x + 2.0 * r * t * p1.x + t * t * p2.x,
+            r * r * p0.y + 2.0 * r * t * p1.y + t * t * p2.y,
+        )
+        let tangent = pt(
+            2.0 * r * (p1.x - p0.x) + 2.0 * t * (p2.x - p1.x),
+            2.0 * r * (p1.y - p0.y) + 2.0 * t * (p2.y - p1.y),
+        )
+        out.push(point_from_vector(vector_scale(vector_normal(vector_normalize(tangent)), offset), at))
+    }
+    out
+}
+
+/// Legendre-Gauss abscissae and weights for n = 24; each applies to both `-t` and `t`.
+priv const LEGENDRE_GAUSS_T: [f64; 12] = [
+    0.0640568928626056260850430826247450385909
+    0.1911188674736163091586398207570696318404
+    0.3150426796961633743867932913198102407864
+    0.4337935076260451384870842319133497124524
+    0.5454214713888395356583756172183723700107
+    0.6480936519369755692524957869107476266696
+    0.7401241915785543642438281030999784255232
+    0.8200019859739029219539498726697452080761
+    0.8864155270044010342131543419821967550873
+    0.9382745520027327585236490017087214496548
+    0.9747285559713094981983919930081690617411
+    0.9951872199970213601799974097007368118745
+]
+priv const LEGENDRE_GAUSS_C: [f64; 12] = [
+    0.1279381953467521569740561652246953718517
+    0.1258374563468282961213753825111836887264
+    0.121670472927803391204463153476262425607
+    0.1155056680537256013533444839067835598622
+    0.1074442701159656347825773424466062227946
+    0.0976186521041138882698806644642471544279
+    0.086190161531953275917185202983742667185
+    0.0733464814110803057340336152531165181193
+    0.0592985849154367807463677585001085845412
+    0.0442774388174198061686027482113382288593
+    0.0285313886289336631813078159518782864491
+    0.0123412297999871995468056670700372915759
+]
+
+pub fn curve_length(c: Curve) -> f64 { curve_length_quadrature(c, 1.0) }
+
+/// The length from `t = 0` to `t`.
+pub fn curve_length_at_parameter(c: Curve, t: f64) -> f64 {
+    if t <= 0.0 { return 0.0 }
+    if t >= 1.0 { return curve_length(c) }
+    curve_length_quadrature(c, t)
+}
+
+priv fn curve_length_quadrature(c: Curve, t: f64) -> f64 {
+    let half = t / 2.0
+    let sum: f64 = 0.0
+    for i in 0..12u64 {
+        let at = half * LEGENDRE_GAUSS_T[i]
+        sum += LEGENDRE_GAUSS_C[i] * vector_magnitude(curve_tangent(c, half - at))
+        sum += LEGENDRE_GAUSS_C[i] * vector_magnitude(curve_tangent(c, half + at))
+    }
+    half * sum
+}
+
+/// The point at `percent` of the curve's length, found by bisection.
+pub fn curve_point_at_length(c: Curve, percent: f64, total_length: Option<f64> = .None) -> Point {
+    if percent <= 0.0 { return bezier_equation(c, 0.0) }
+    if percent >= 1.0 { return bezier_equation(c, 1.0) }
+    let total = if total_length is .Some(known) { known } else { curve_length(c) }
+    let target = total * percent
+    let tolerance = total * 0.0001
+    let t_min: f64 = 0.0
+    let t_max: f64 = 1.0
+    let t = percent
+    for _ in 0..20u64 {
+        let current = curve_length_at_parameter(c, t)
+        if (current - target).abs() < tolerance { break }
+        if current < target { t_min = t } else { t_max = t }
+        t = (t_min + t_max) / 2.0
+    }
+    bezier_equation(c, t)
+}

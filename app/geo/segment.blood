@@ -1,0 +1,101 @@
+/// Port of `math/src/{line,segment,rectangle,triangle}.ts`. A `LineSegment` doubles as upstream's `Line`; a `Rectangle`
+/// is `Bounds`.
+namespace geo
+
+@derive(Copy, Eq, Show)
+pub struct LineSegment { pub a: Point, pub b: Point }
+
+@inline
+pub fn line_segment(a: Point, b: Point) -> LineSegment { LineSegment { a, b } }
+
+/// Where two infinite lines cross, unless they are parallel.
+pub fn lines_intersect_at(a: LineSegment, b: LineSegment) -> Option<Point> {
+    let a1 = a.b.y - a.a.y
+    let b1 = a.a.x - a.b.x
+    let a2 = b.b.y - b.a.y
+    let b2 = b.a.x - b.b.x
+    let d = a1 * b2 - a2 * b1
+    if d == 0.0 { return .None }
+    let c1 = a1 * a.a.x + b1 * a.a.y
+    let c2 = a2 * b.a.x + b2 * b.a.y
+    .Some(pt((c1 * b2 - c2 * b1) / d, (a1 * c2 - a2 * c1) / d))
+}
+
+/// Rotates around `origin`, or the segment's midpoint without one.
+pub fn line_segment_rotate(l: LineSegment, angle: f64, origin: Option<Point> = .None) -> LineSegment {
+    let center = origin ?? point_center(l.a, l.b)
+    line_segment(point_rotate_rads(l.a, center, angle), point_rotate_rads(l.b, center, angle))
+}
+
+/// Half-open crossing of two segments: the far ends and `b`'s first point do not count.
+pub fn segments_intersect_at(a: LineSegment, b: LineSegment) -> Option<Point> {
+    let r = vector_subtract(a.b, a.a)
+    let s = vector_subtract(b.b, b.a)
+    let denominator = vector_cross(r, s)
+    if denominator == 0.0 { return .None }
+    let i = vector_subtract(b.a, a.a)
+    let u = vector_cross(i, r) / denominator
+    let t = vector_cross(i, s) / denominator
+    if u == 0.0 { return .None }
+    if t >= 0.0 && t < 1.0 && u >= 0.0 && u < 1.0 { return .Some(vector_add(a.a, vector_scale(r, t))) }
+    .None
+}
+
+pub fn point_on_line_segment(p: Point, line: LineSegment, threshold: f64 = PRECISION) -> bool {
+    let distance = distance_to_line_segment(p, line)
+    distance == 0.0 || distance < threshold
+}
+
+pub fn distance_to_line_segment(p: Point, line: LineSegment) -> f64 {
+    point_distance(p, line_segment_point_at(line, line_segment_closest_parameter(p, line)))
+}
+
+/// The point at parameter `t`, not clamped.
+pub fn line_segment_point_at(line: LineSegment, t: f64) -> Point {
+    pt(line.a.x + t * (line.b.x - line.a.x), line.a.y + t * (line.b.y - line.a.y))
+}
+
+pub fn line_segment_closest_parameter(p: Point, line: LineSegment) -> f64 {
+    let c = line.b.x - line.a.x
+    let d = line.b.y - line.a.y
+    let len_sq = c * c + d * d
+    let param = if len_sq != 0.0 { ((p.x - line.a.x) * c + (p.y - line.a.y) * d) / len_sq } else { 0.0 }
+    geo.js.max(0.0, geo.js.min(1.0, param))
+}
+
+pub fn line_segment_intersection_points(l: LineSegment, s: LineSegment, threshold: f64 = PRECISION) -> Option<Point> {
+    let .Some(p) = lines_intersect_at(l, s) else { return .None }
+    if point_on_line_segment(p, s, threshold) && point_on_line_segment(p, l, threshold) { .Some(p) } else { .None }
+}
+
+pub fn line_segments_distance(a: LineSegment, b: LineSegment) -> f64 {
+    if line_segment_intersection_points(a, b).is_some() { return 0.0 }
+    geo.js.min(
+        geo.js.min(distance_to_line_segment(a.a, b), distance_to_line_segment(a.b, b)),
+        geo.js.min(distance_to_line_segment(b.a, a), distance_to_line_segment(b.b, a)),
+    )
+}
+
+/// Appends the crossings with the top, right, bottom and left sides, in that order.
+pub fn rectangle_intersect_line_segment(r: Bounds, l: LineSegment, mut out: Vec<Point>) {
+    let corners = [pt(r.x1, r.y1), pt(r.x2, r.y1), pt(r.x2, r.y2), pt(r.x1, r.y2), pt(r.x1, r.y1)]
+    for i in 0..4u64 {
+        if line_segment_intersection_points(l, line_segment(corners[i], corners[i + 1])) is .Some(p) { out.push(p) }
+    }
+}
+
+pub fn rectangle_intersect_rectangle(a: Bounds, b: Bounds) -> bool {
+    a.x1 < b.x2 && a.x2 > b.x1 && a.y1 < b.y2 && a.y2 > b.y1
+}
+
+/// True inside the triangle and, despite upstream's comment, on its sides.
+pub fn triangle_includes_point(a: Point, b: Point, c: Point, p: Point) -> bool {
+    let d1 = triangle_sign(p, a, b)
+    let d2 = triangle_sign(p, b, c)
+    let d3 = triangle_sign(p, c, a)
+    let has_neg = d1 < 0.0 || d2 < 0.0 || d3 < 0.0
+    let has_pos = d1 > 0.0 || d2 > 0.0 || d3 > 0.0
+    !(has_neg && has_pos)
+}
+
+priv fn triangle_sign(a: Point, b: Point, c: Point) -> f64 { (a.x - c.x) * (b.y - c.y) - (b.x - c.x) * (a.y - c.y) }

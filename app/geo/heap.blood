@@ -1,0 +1,74 @@
+/// Port of `common/src/binary-heap.ts`, a min-heap whose scores live with the caller. Every call takes the scoring
+/// closure (`heap.push(node, { n => f[n] })`) because Blood closures cannot be stored.
+namespace geo
+
+pub struct BinaryHeap<T> { priv content: Vec<T> }
+
+pub fn BinaryHeap.new<T: std.Copy + std.Eq>() -> BinaryHeap<T> { BinaryHeap<T> { content: [] } }
+pub fn BinaryHeap.size<T: std.Copy + std.Eq>(h: BinaryHeap<T>) -> u64 { h.content.len() }
+pub fn BinaryHeap.clear<T: std.Copy + std.Eq>(mut h: BinaryHeap<T>) { h.content.clear() }
+
+pub fn BinaryHeap.push<T: std.Copy + std.Eq>(mut h: BinaryHeap<T>, node: T, score: T -> f64) {
+    h.content.push(node.clone())
+    sink_down(mut h.content, h.content.len() - 1, score)
+}
+
+pub fn BinaryHeap.pop<T: std.Copy + std.Eq>(mut h: BinaryHeap<T>, score: T -> f64) -> Option<T> {
+    let .Some(end) = h.content.try_pop() else { return .None }
+    if h.content.is_empty() { return .Some(end) }
+    let result = h.content[0].clone()
+    h.content[0] = end
+    bubble_up(mut h.content, 0, score)
+    .Some(result)
+}
+
+/// Does nothing when `node` is absent.
+pub fn BinaryHeap.remove<T: std.Copy + std.Eq>(mut h: BinaryHeap<T>, node: T, score: T -> f64) {
+    let .Some(i) = (try h.content.index_of(node)).ok() else { return }
+    let .Some(end) = h.content.try_pop() else { return }
+    if i == h.content.len() { return }
+    h.content[i] = end
+    if score(end) < score(node) { sink_down(mut h.content, i, score) } else { bubble_up(mut h.content, i, score) }
+}
+
+/// Call after lowering a node's score.
+pub fn BinaryHeap.rescore_element<T: std.Copy + std.Eq>(mut h: BinaryHeap<T>, node: T, score: T -> f64) {
+    if (try h.content.index_of(node)).ok() is .Some(i) { sink_down(mut h.content, i, score) }
+}
+
+priv fn sink_down<T: std.Copy>(mut content: Vec<T>, from: u64, score: T -> f64) {
+    let at = from
+    let node = content[at].clone()
+    let node_score = score(node)
+    while at > 0 {
+        let up = (at + 1) / 2 - 1
+        let parent = content[up].clone()
+        if !(node_score < score(parent)) { break }
+        content[at] = parent
+        at = up
+    }
+    content[at] = node
+}
+
+priv fn bubble_up<T: std.Copy>(mut content: Vec<T>, from: u64, score: T -> f64) {
+    let at = from
+    let node = content[at].clone()
+    let node_score = score(node)
+    loop {
+        let child = at * 2 + 1
+        let smallest = at
+        let smallest_score = node_score
+        for c in child..child + 2 {
+            if c >= content.len() { break }
+            let s = score(content[c])
+            if s < smallest_score {
+                smallest = c
+                smallest_score = s
+            }
+        }
+        if smallest == at { break }
+        content[at] = content[smallest].clone()
+        at = smallest
+    }
+    content[at] = node
+}

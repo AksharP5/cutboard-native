@@ -5,7 +5,7 @@ namespace geo.js
 pub fn round(x: f64) -> f64 {
     if !std.f64.is_finite(x) { return x }
     let floor = std.f64.floor(x)
-    if x - floor >= 0.5 { floor + 1.0 } else { floor }
+    std.f64.copysign(if x - floor >= 0.5 { floor + 1.0 } else { floor }, x)
 }
 
 /// `Math.max`: NaN wins.
@@ -24,7 +24,72 @@ pub fn round_to(x: f64, digits: u64) -> f64 {
     round((x + std.f64.EPSILON) * scale) / scale
 }
 
+/// `Number.prototype.toFixed`, exact for every finite double.
+pub fn to_fixed(x: f64, digits: u64) -> str {
+    let out: str = ""
+    push_fixed(mut out, x, digits)
+    out
+}
+
+/// Appends `x.toFixed(digits)`; at most 15 digits, and `x` below 1e21 as in the specification's decimal branch.
+pub fn push_fixed(mut out: str, x: f64, digits: u64) {
+    if x.is_nan() {
+        out.push("NaN")
+        return
+    }
+    if x < 0.0 { out.push("-") }
+    let a = x.abs()
+    if a == std.f64.INFINITY {
+        out.push("Infinity")
+        return
+    }
+    let unit: u64 = 1
+    for _ in 0..digits { unit *= 10 }
+    if a >= 9_007_199_254_740_992.0 {
+        push_integer(mut out, a)
+        push_fraction(mut out, 0, digits)
+        return
+    }
+    let whole = a.floor()
+    let scale = unit.to_f64()
+    let part = a - whole
+    let scaled = part * scale
+    let err = std.f64.fma(part, scale, -scaled)
+    let floor = scaled.floor()
+    let n = floor.to_u64() + (if (scaled - floor - 0.5) + err >= 0.0 { 1u64 } else { 0u64 })
+    std.text.push_u64(mut out, whole.to_u64() + n / unit)
+    push_fraction(mut out, n % unit, digits)
+}
+
+priv fn push_fraction(mut out: str, n: u64, digits: u64) {
+    if digits == 0 { return }
+    out.push(".")
+    let place: u64 = 1
+    for _ in 1..digits { place *= 10 }
+    while place > 0 {
+        std.text.push_u64(mut out, n / place % 10)
+        place /= 10
+    }
+}
+
+/// Doubles from 2^53 to 1e21 are integers with up to 18 trailing zero bits, too wide for `u64` alone.
+priv fn push_integer(mut out: str, a: f64) {
+    let bits = a.to_bits()
+    let shift = (bits >> 52) - 1075
+    let mantissa = (bits & 0xf_ffff_ffff_ffff) | 0x10_0000_0000_0000
+    let low = (mantissa % 1_000_000_000) << shift
+    let high = ((mantissa / 1_000_000_000) << shift) + low / 1_000_000_000
+    if high > 0 { std.text.push_u64(mut out, high) }
+    let rest = low % 1_000_000_000
+    let place: u64 = 100_000_000
+    while place > 0 {
+        std.text.push_u64(mut out, rest / place % 10)
+        place /= 10
+    }
+}
+
 test "Math.round sends halves up" {
     assert round(2.5) == 3.0 && round(-2.5) == -2.0 && round(-2.51) == -3.0
     assert round(0.49999999999999994) == 0.0
+    assert (1.0 / round(-0.2)) == std.f64.NEG_INFINITY
 }
