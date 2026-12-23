@@ -1,0 +1,224 @@
+/// Moving elements by dragging them, and sizing new ones as they are dragged out. Port of
+/// `element/src/dragElements.ts`.
+namespace shape
+
+/// One element that is moved, or a label that moves with it, where it was when the drag began.
+priv struct Moving { id: str, element: Option<u64>, from: geo.Point, is_label: bool = false }
+
+/// Elements being dragged. Made once, when the drag begins, so that a pointer move costs nothing for the elements that
+/// stay. Begin another when other elements take the place of the dragged ones, as copies do.
+pub struct ElementsDrag {
+    priv moving: Vec<Moving> = []
+    priv ids: Set<str> = Set.new()
+    priv is_single: bool = false
+    /// The top left corner of all of it.
+    priv from: geo.Point = geo.Point.ZERO
+    /// Arrows that are in a frame, as they were.
+    priv frame_arrows: Vec<model.Element> = []
+    /// The scene's structure for which the positions hold.
+    priv structure: u64 = 0
+}
+
+/// Begins to drag the elements at `selected`, with the children of frames among them. An elbow arrow bound to
+/// something that stays doesn't move.
+pub fn ElementsDrag.begin(scene: model.Scene, selected: [u64]) -> ElementsDrag {
+    let drag = ElementsDrag { structure: scene.structure }
+    if selected.len() == 1 {
+        let e = scene.elements[selected[0]]
+        if e.is_elbow_arrow() && (e.start_binding.is_some() || e.end_binding.is_some()) { return drag }
+    }
+    let selected_ids = ids_of(scene, selected)
+    let frames: Set<str> = Set.new()
+    let positions: Set<u64> = Set.new()
+    for i in selected {
+        let e = scene.elements[i]
+        let is_tied = e.is_elbow_arrow() && e.start_binding.is_some() && e.end_binding.is_some()
+        if is_tied && is_bound_to_element_not_in(e, selected_ids) { continue }
+        positions.insert(i)
+        if e.is_frame_like() { frames.insert(e.id.clone()) }
+    }
+    if frames.len() > 0 {
+        for i in 0..scene.elements.len() {
+            let e = scene.elements[i]
+            if e.is_deleted { continue }
+            if e.frame_id is .Some(frame) { if frames.contains(frame) { positions.insert(i) } }
+        }
+    }
+
+    for i in positions.items_view() { drag.ids.insert(scene.elements[i].id.clone()) }
+    let alone = model.Scene.new([])
+    let b = geo.Bounds.EMPTY
+    for i in positions.items_view() {
+        let e = scene.elements[i]
+        // Upstream measures the dragged elements alone: a label or container that isn't dragged has no part in it.
+        let has_other = if e.is_bound_to_container() {
+            drag.ids.contains(e.container_id ?? "")
+        } else if model.get_bound_text_element_id(e) is .Some(id) {
+            drag.ids.contains(id)
+        } else {
+            false
+        }
+        b = grow(b, get_element_bounds(e, if has_other { scene } else { alone }))
+        if e.ty is .Arrow && e.frame_id.is_some() { drag.frame_arrows.push(e.clone()) }
+        if bound_text_position_in_scene(scene, i) is .Some(t) && !(e.ty is .Arrow) {
+            let text = scene.elements[t]
+            drag.moving.push(Moving { id: text.id.clone(), element: .Some(t), from: geo.pt(text.x, text.y), is_label: true })
+        }
+        drag.moving.push(Moving { id: e.id.clone(), element: .Some(i), from: geo.pt(e.x, e.y) })
+    }
+    drag.is_single = positions.len() == 1
+    drag.from = geo.pt(b.x1, b.y1)
+    drag
+}
+
+/// Finds the elements again after some were inserted, removed or reordered.
+priv fn ElementsDrag.locate(mut drag: ElementsDrag, scene: model.Scene) {
+    if drag.structure == scene.structure { return }
+    drag.structure = scene.structure
+    for m in mut drag.moving {
+        m.element = live_at(scene, m.id)
+    }
+}
+
+/// `calculateOffset`: how far to move what was at `from`, on each axis to the snapped place or else to the grid.
+priv fn dragged_offset(from: geo.Point, by: geo.Point, snap: geo.Point, grid_size: Option<f64>) -> geo.Point {
+    let to = from.add(by)
+    let on_grid = geo.get_grid_point(to.x, to.y, grid_size)
+    let x = if snap.x == 0.0 { on_grid.x } else { to.x + snap.x }
+    let y = if snap.y == 0.0 { on_grid.y } else { to.y + snap.y }
+    geo.pt(x - from.x, y - from.y)
+}
+
+/// `dragSelectedElements`: moves the elements `by` from where they were when the drag began, and further by
+/// `snap_offset` or else onto the grid. Arrows bound to them follow; arrows that are dragged let go of what stays.
+pub fn drag_selected_elements(
+    mut scene: model.Scene,
+    mut drag: ElementsDrag,
+    by: geo.Point,
+    snap_offset: geo.Point,
+    grid_size: Option<f64>,
+    mut fonts: typeface.Fonts,
+) {
+    drag.locate(scene)
+    let offset = dragged_offset(drag.from, by, snap_offset, grid_size)
+    let frame_arrows: Set<str> = Set.new()
+    let reattached: Vec<str> = []
+    if drag.frame_arrows.len() > 0 {
+        let positions = [m.element ?? 0 for m in drag.moving if m.element.is_some() && !m.is_label]
+        reattached = get_frame_arrow_ids_to_reattach(scene, positions, drag.ids)
+        for id in reattached { frame_arrows.insert(id.clone()) }
+    }
+    let labels: Vec<u64> = []
+    let is_far = geo.js.max(offset.x.abs(), offset.y.abs()) > model.DRAGGING_THRESHOLD
+    for m in drag.moving {
+        let i = m.element ?? continue
+        // These follow once their frame and what they are bound to are in place.
+        if frame_arrows.len() > 0 && frame_arrows.contains(m.id) { continue }
+        if !(scene.elements[i].ty is .Arrow) {
+            place(mut scene, i, m.from.add(offset))
+            if !m.is_label { update_bound_elements(mut scene, i, drag.ids, mut labels) }
+            continue
+        }
+        // An arrow on its own stays for a bit, not to be unbound by a click.
+        let is_bound = scene.elements[i].start_binding.is_some() || scene.elements[i].end_binding.is_some()
+        if drag.is_single && !is_far && is_bound { continue }
+        place(mut scene, i, m.from.add(offset))
+        if is_bound { unbind_from_others(mut scene, i, drag.ids) }
+    }
+    if reattached.len() > 0 { move_frame_arrows(mut scene, reattached, offset, drag.frame_arrows, mut labels) }
+    wrap_arrow_labels(mut scene, labels, mut fonts)
+}
+
+priv fn place(mut scene: model.Scene, i: u64, to: geo.Point) {
+    let _ = scene.mutate(i, model.ElementUpdate { x: .Some(to.x), y: .Some(to.y) })
+}
+
+/// `getDragOffsetXY`: how far the point is from the top left corner of the elements.
+pub fn get_drag_offset_xy(scene: model.Scene, selected: [u64], p: geo.Point) -> geo.Point {
+    let b = get_common_bounds(scene, selected)
+    geo.pt(p.x - b.x1, p.y - b.y1)
+}
+
+/// How a new text is dragged out: it grows away from a point of it that stays put.
+@derive(Copy)
+pub struct NewTextDrag {
+    pub anchor_x: f64
+    /// Where the anchor is along the text: 0 for its left edge, 1 for its right and 0.5 for its center.
+    pub anchor_ratio: f64
+    pub pointer_x: f64
+    /// Where the top goes. A text bound to an arrow's end stays where that puts it.
+    pub y: Option<f64> = .None
+    pub zoom: f64 = 1.0
+}
+
+/// `dragNewTextElement`: the update that sizes a new text. Dragged far enough, it wraps at its width.
+pub fn drag_new_text_element(text: model.Element, drag: NewTextDrag, mut fonts: typeface.Fonts) -> model.ElementUpdate {
+    let offset = drag.pointer_x - drag.anchor_x
+    // Less than nothing once the pointer is on the wrong side of the anchor.
+    let reach = if drag.anchor_ratio == 0.0 { offset } else if drag.anchor_ratio == 1.0 { -offset } else { offset.abs() }
+    let font = fonts.font(text.font_family, text.font_size)
+    let least = typeface.get_min_text_element_width(mut fonts, font)
+    let width = geo.js.max(if drag.anchor_ratio == 0.5 { reach * 2.0 } else { reach }, least)
+    model.ElementUpdate {
+        x: .Some(drag.anchor_x - width * drag.anchor_ratio)
+        y: drag.y
+        width: .Some(width)
+        auto_resize: if reach > model.TEXT_AUTOWRAP_THRESHOLD / drag.zoom { .Some(false) } else { .None }
+    }
+}
+
+/// How a new element is dragged out from `origin` to `pointer`.
+@derive(Copy)
+pub struct NewElementDrag {
+    pub origin: geo.Point
+    pub pointer: geo.Point
+    pub options: ResizeOptions = ResizeOptions {}
+    /// What to divide the width by for the height when keeping proportions, as an image has it.
+    pub width_aspect_ratio: Option<f64> = .None
+    /// How far the origin was snapped.
+    pub origin_offset: geo.Point = geo.Point.ZERO
+    pub zoom: f64 = 1.0
+}
+
+/// `dragNewElement`: the update that sizes a new element, or the selection box, by the tool `ty`. None while it has no
+/// area.
+pub fn drag_new_element(e: model.Element, ty: model.ElementType, drag: NewElementDrag, mut fonts: typeface.Fonts) -> Option<model.ElementUpdate> {
+    let NewElementDrag { origin, pointer, options, origin_offset: snapped, .. } = drag
+    let from_center = options.should_resize_from_center
+    if e.ty is .Text {
+        let text = NewTextDrag {
+            anchor_x: origin.x + snapped.x
+            anchor_ratio: if from_center { 0.5 } else if pointer.x < origin.x { 1.0 } else { 0.0 }
+            pointer_x: pointer.x
+            y: .Some(origin.y + snapped.y)
+            zoom: drag.zoom
+        }
+        return .Some(drag_new_text_element(e, text, mut fonts))
+    }
+    let width = (pointer.x - origin.x).abs()
+    let height = (pointer.y - origin.y).abs()
+    if options.should_maintain_aspect_ratio && !(e.ty is .Selection) {
+        if drag.width_aspect_ratio is .Some(ratio) && ratio != 0.0 {
+            height = width / ratio
+        } else {
+            // One side of the box follows the pointer.
+            let size = if height > width {
+                get_perfect_element_size(ty, height, if pointer.x < origin.x { -width } else { width })
+            } else {
+                get_perfect_element_size(ty, width, if pointer.y < origin.y { -height } else { height })
+            }
+            width = size.width
+            height = size.height.abs()
+        }
+    }
+    let x = if pointer.x < origin.x { origin.x - width } else { origin.x }
+    let y = if pointer.y < origin.y { origin.y - height } else { origin.y }
+    if from_center {
+        width += width
+        height += height
+        x = origin.x - width / 2.0
+        y = origin.y - height / 2.0
+    }
+    if width == 0.0 || height == 0.0 { return .None }
+    .Some(model.ElementUpdate { x: .Some(x + snapped.x), y: .Some(y + snapped.y), width: .Some(width), height: .Some(height) })
+}

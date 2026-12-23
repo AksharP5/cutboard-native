@@ -1,0 +1,97 @@
+/// Skeletons as the JSON the oracle writes: keys sorted, nothing for what isn't given.
+namespace mermaid
+
+struct JsonKeys { out: str = "{", first: bool = true }
+
+fn JsonKeys.key(mut j: JsonKeys, name: str) {
+    if !j.first { j.out.push(",") }
+    j.first = false
+    j.out.push("\"$name\":")
+}
+fn JsonKeys.number(mut j: JsonKeys, name: str, value: Option<f64>) {
+    if value is .Some(x) {
+        j.key(name)
+        j.out.push(json_number(x))
+    }
+}
+fn JsonKeys.word(mut j: JsonKeys, name: str, value: Option<str>) {
+    if value is .Some(x) {
+        j.key(name)
+        j.out.push(json_text(x))
+    }
+}
+fn JsonKeys.raw(mut j: JsonKeys, name: str, value: str) {
+    j.key(name)
+    j.out.push(value)
+}
+
+priv fn json_number(x: f64) -> str { if x.is_nan() || !std.f64.is_finite(x) { "null" } else if x == 0.0 { "0" } else { model.js_number_str(x) } }
+
+priv fn json_text(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    std.json.push_str(mut out, s)
+    out.to_str() ?? ""
+}
+
+priv fn json_point(p: geo.Point) -> str { "[${json_number(p.x)},${json_number(p.y)}]" }
+
+priv fn json_list(parts: [str]) -> str { "[${join(parts, ",")}]" }
+
+priv fn json_box(value: Option<Box<model.Skeleton>>) -> Option<str> { if value is .Some(b) { .Some(skeleton_json(b.view())) } else { .None } }
+
+/// An element, a label or an arrow's end.
+pub fn skeleton_json(e: model.Skeleton) -> str {
+    let j = JsonKeys {}
+    j.number("angle", e.angle)
+    j.word("backgroundColor", e.background_color)
+    if e.elbowed is .Some(on) { j.raw("elbowed", "$on") }
+    if json_box(e.end) is .Some(s) { j.raw("end", s) }
+    if e.end_arrowhead is .Some(head) { j.raw("endArrowhead", if head is .Some(a) { json_text(a.name()) } else { "null" }) }
+    j.word("fileId", e.file_id)
+    if e.fill_style is .Some(f) { j.word("fillStyle", .Some(f.name())) }
+    if e.fixed_segments is .Some(list) {
+        let parts: Vec<str> = []
+        for s in list { parts.push("{\"end\":${json_point(s.end)},\"index\":${s.index},\"start\":${json_point(s.start)}}") }
+        j.raw("fixedSegments", json_list(parts))
+    }
+    j.number("fontSize", e.font_size)
+    if e.group_ids is .Some(ids) {
+        let parts: Vec<str> = []
+        for id in ids { parts.push(json_text(id)) }
+        j.raw("groupIds", json_list(parts))
+    }
+    j.number("height", e.height)
+    j.word("id", e.id)
+    if json_box(e.label) is .Some(s) { j.raw("label", s) }
+    j.number("labelPosition", e.label_position)
+    if e.link is .Some(link) { j.raw("link", if link is .Some(l) { json_text(l) } else { "null" }) }
+    j.number("opacity", e.opacity)
+    if e.points is .Some(points) {
+        let parts: Vec<str> = []
+        for p in points { parts.push(json_point(p)) }
+        j.raw("points", json_list(parts))
+    }
+    j.number("roughness", e.roughness)
+    if e.roundness is .Some(r) { j.raw("roundness", if r is .Some(round) { "{\"type\":${round.ty}}" } else { "null" }) }
+    if json_box(e.start) is .Some(s) { j.raw("start", s) }
+    if e.start_arrowhead is .Some(head) { j.raw("startArrowhead", if head is .Some(a) { json_text(a.name()) } else { "null" }) }
+    if e.status is .Some(s) { j.word("status", .Some(s.name())) }
+    j.word("strokeColor", e.stroke_color)
+    if e.stroke_style is .Some(s) { j.word("strokeStyle", .Some(s.name())) }
+    j.number("strokeWidth", e.stroke_width)
+    j.word("text", e.text)
+    if e.text_align is .Some(a) { j.word("textAlign", .Some(a.name())) }
+    if e.ty is .Some(t) { j.word("type", .Some(t.name())) }
+    if e.vertical_align is .Some(a) { j.word("verticalAlign", .Some(a.name())) }
+    j.number("width", e.width)
+    j.number("x", e.x)
+    j.number("y", e.y)
+    j.out.push("}")
+    j.out
+}
+
+pub fn skeletons_json(elements: [model.Skeleton]) -> str {
+    let parts: Vec<str> = []
+    for e in elements { parts.push(skeleton_json(e)) }
+    json_list(parts)
+}

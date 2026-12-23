@@ -147,3 +147,18 @@ pub fn get_flip_adjusted_crop_position(e: model.Element, natural: bool = false) 
     let size = get_uncropped_width_and_height(e)
     .Some(geo.pt(x / (crop.natural_width / size.width), y / (crop.natural_height / size.height)))
 }
+
+/// Moves what shows of a cropped image by dragging it `by`, as far as the image reaches (the crop editor's part of
+/// `handleSelectionDragOnPointerMove` in `App.selectionTool.ts`). None if the image isn't cropped.
+pub fn move_crop(e: model.Element, by: geo.Point, natural: geo.Size) -> Option<model.ImageCrop> {
+    let .Some(crop) = e.crop else { return .None }
+    let size = get_uncropped_width_and_height(e)
+    let moved = geo.pt(by.x * (natural.width / size.width), by.y * (natural.height / size.height))
+    let (sin, cos) = std.f64.sin_cos(e.angle)
+    let along = moved.x * cos + moved.y * sin
+    let down = moved.y * cos - moved.x * sin
+    let next = crop
+    next.x = geo.clamp(crop.x - along * geo.js.sign(e.scale.x), 0.0, natural.width - crop.width)
+    next.y = geo.clamp(crop.y - down * geo.js.sign(e.scale.y), 0.0, natural.height - crop.height)
+    .Some(next)
+}
