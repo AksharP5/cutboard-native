@@ -1,0 +1,182 @@
+/// Text fields, against what Chromium's own do, and by hand where it can't be asked.
+namespace widget
+
+struct Page { text: str, is_area: bool = false, is_submitted: bool = false }
+
+fn paper(mut p: Page, mut ui: Ui) {
+    ui.row(pad: Pad.all(10.0), align: .Start) { ui =>
+        let reply = ui.field("paper", mut p.text, area: p.is_area, size: 14.0, line: 18.0, w: .Px(if p.is_area { 220.0 } else { 260.0 }), key: "paper")
+        if reply.submitted { p.is_submitted = true }
+    }
+}
+
+fn Page.send(mut p: Page, mut ui: Ui, mut fonts: typeface.Fonts, event: Event) {
+    let now = ui.now() + 10.0
+    let _ = ui.event(event, now)
+    if ui.is_stale() { ui.frame(PAGE, now, mut fonts) { ui => paper(mut p, mut ui) } }
+}
+
+/// Presses a key as `ctrl+shift+Home` spells it. One character without Ctrl types itself.
+fn Page.press(mut p: Page, mut ui: Ui, mut fonts: typeface.Fonts, combination: str) {
+    let mods = Mods {}
+    let from: u64 = 0
+    loop {
+        let rest = combination[from..]
+        if rest.starts_with("ctrl+") { mods.ctrl = true } else if rest.starts_with("alt+") { mods.alt = true } else if rest.starts_with("meta+") { mods.meta = true } else if rest.starts_with("shift+") { mods.shift = true } else { break }
+        from += if rest.starts_with("alt+") { 4 } else if rest.starts_with("shift+") { 6 } else { 5 }
+    }
+    let key = combination[from..].clone()
+    let types = is_single(key) && !mods.ctrl && !mods.meta
+    p.send(mut ui, mut fonts, .Key(Key { key: key.clone(), mods }))
+    if types { p.send(mut ui, mut fonts, .Text(key)) }
+}
+
+/// The text with `[` and `]` around the selection and `|` at the caret.
+fn shown(ui: Ui) -> str {
+    for f in ui.fields {
+        if f.id != ui.focus { continue }
+        let (from, to) = f.range()
+        if from == to { return "${f.text[0..from]}|${f.text[from..]}" }
+        return if f.head == from { "${f.text[0..from]}[|${f.text[from..to]}]${f.text[to..]}" } else { "${f.text[0..from]}[${f.text[from..to]}|]${f.text[to..]}" }
+    }
+    "no field"
+}
+
+fn open_page(mut ui: Ui, mut p: Page, mut fonts: typeface.Fonts) {
+    ui.frame(PAGE, 0.0, mut fonts) { ui => paper(mut p, mut ui) }
+    if ui.find(.TextField, "paper") is .Some(a) { ui.set_focus(a.id, false) }
+    ui.frame(PAGE, 1.0, mut fonts) { ui => paper(mut p, mut ui) }
+}
+
+test "keys edit as in Chromium" { provide { std.sys.SystemFs } {
+    let fonts = typeface.Fonts.open("assets/fonts/bundled.ttc")?
+    defer fonts.close()
+    let source = std.sys.Fs.read_text("app/widget/fixtures/editing.json")?
+    let cases = std.json.Cursor.new(source)
+    let index: u64 = 0
+    let wrong = ""
+    while cases.next_elem()? is .Some(row) {
+        let ui = Ui.new()
+        ui.font = LIBERATION
+        let p = Page { text: row.field("text")?.as_str()?, is_area: row.field("area")?.as_bool()? }
+        open_page(mut ui, mut p, mut fonts)
+        ui.fields[0].anchor = row.field("at")?.as_f64()?.to_u64()
+        ui.fields[0].head = ui.fields[0].anchor
+        let steps = row.field("steps")?
+        let n: u64 = 0
+        while steps.next_elem()? is .Some(step) {
+            let keys = step.index(0)?.as_str()?
+            let before = shown(ui)
+            if keys.ends_with("Up") || keys.ends_with("Down") {
+                ui.fields[0].column = .None
+                ui.fields[0].ends_line = false
+            }
+            p.press(mut ui, mut fonts, keys)
+            let text = step.index(1)?.as_str()?
+            let anchor = step.index(2)?.as_f64()?.to_u64()
+            let head = step.index(3)?.as_f64()?.to_u64()
+            let f = ui.fields[0]
+            if f.text != text || f.anchor != anchor || f.head != head {
+                wrong.push("\n$index.$n $keys: $before -> ${shown(ui)}, not $text $anchor $head")
+                break
+            }
+            n += 1
+        }
+        index += 1
+    }
+    if !wrong.is_empty() { std.test.fail_msg(wrong) }
+    assert index == 120
+} }
+
+test "macOS has its own keys" { provide { std.sys.SystemFs } {
+    let fonts = typeface.Fonts.open("assets/fonts/bundled.ttc")?
+    defer fonts.close()
+    let ui = Ui.new()
+    ui.keys = .Mac
+    let p = Page { text: "one two three" }
+    open_page(mut ui, mut p, mut fonts)
+    let steps = [
+        ("alt+ArrowLeft", "one two |three"), ("alt+shift+ArrowLeft", "one [|two ]three"), ("meta+ArrowRight", "one two three|"), ("alt+Backspace", "one two |")
+        ("meta+z", "one two three|"), ("meta+shift+z", "one two |"), ("meta+ArrowLeft", "|one two "), ("ctrl+e", "one two |"), ("ctrl+b", "one two| "), ("ctrl+k", "one two|")
+        ("meta+Backspace", "|"), ("Home", "|")
+    ]
+    for (keys, want) in steps {
+        p.press(mut ui, mut fonts, keys)
+        std.test.assert_eq(keys, shown(ui), want)
+    }
+} }
+
+test "undo, clipboard and input methods" { provide { std.sys.SystemFs } {
+    let fonts = typeface.Fonts.open("assets/fonts/bundled.ttc")?
+    defer fonts.close()
+    let ui = Ui.new()
+    let p = Page { text: "" }
+    open_page(mut ui, mut p, mut fonts)
+    for keys in ["a", "b", "ctrl+a", "ctrl+x"] { p.press(mut ui, mut fonts, keys) }
+    assert ui.take_requests() == [.Copy("ab")]
+    assert p.text == ""
+    p.press(mut ui, mut fonts, "ctrl+v")
+    assert ui.take_requests() == [.Paste]
+    // A line has no breaks, and a tab becomes a space.
+    p.send(mut ui, mut fonts, .Paste("two\r\nlines\there"))
+    assert p.text == "twolines here"
+    p.press(mut ui, mut fonts, "ctrl+z")
+    assert p.text == ""
+    p.press(mut ui, mut fonts, "ctrl+z")
+    // Typing is undone in one step.
+    assert shown(ui) == "[ab|]"
+    p.press(mut ui, mut fonts, "ctrl+z")
+    assert p.text == ""
+    p.press(mut ui, mut fonts, "ctrl+shift+z")
+    assert p.text == "ab"
+
+    // What is being composed shows, but is not in the value until it is committed, and takes the keys.
+    p.press(mut ui, mut fonts, "End")
+    p.send(mut ui, mut fonts, .Compose { text: "に", cursor: 1, selected: 0 })
+    p.send(mut ui, mut fonts, .Compose { text: "日本", cursor: 2, selected: 0 })
+    assert p.text == "ab"
+    p.send(mut ui, mut fonts, .Key(Key { key: "ArrowLeft" }))
+    let wide = ui.caret() ?? fail NotFound {}
+    p.send(mut ui, mut fonts, .Text("日本"))
+    assert shown(ui) == "ab日本|"
+    assert ui.caret() == .Some(wide)
+    p.press(mut ui, mut fonts, "ctrl+z")
+    assert p.text == "ab"
+
+    // Set from outside, the caret stays inside.
+    p.text = "é"
+    ui.invalidate()
+    ui.frame(PAGE, 5000.0, mut fonts) { ui => paper(mut p, mut ui) }
+    p.press(mut ui, mut fonts, "x")
+    assert p.text == "éx"
+    p.press(mut ui, mut fonts, "Enter")
+    assert p.is_submitted
+} }
+
+test "the pointer selects characters, words and lines" { provide { std.sys.SystemFs } {
+    let fonts = typeface.Fonts.open("assets/fonts/bundled.ttc")?
+    defer fonts.close()
+    let ui = Ui.new()
+    let p = Page { text: "one two three\nfour", is_area: true }
+    open_page(mut ui, mut p, mut fonts)
+    let x_of = beside(ui, 5)
+    p.send(mut ui, mut fonts, .Pointer(Pointer { phase: .Down, x: x_of, y: 15.0, clicks: 2 }))
+    assert shown(ui) == "one [two|] three\nfour"
+    // Dragged on, it goes by words.
+    p.send(mut ui, mut fonts, .Pointer(Pointer { phase: .Move, x: beside(ui, 9), y: 15.0 }))
+    assert shown(ui) == "one [two three|]\nfour"
+    p.send(mut ui, mut fonts, .Pointer(Pointer { phase: .Move, x: beside(ui, 1), y: 15.0 }))
+    assert shown(ui) == "[|one two] three\nfour"
+    p.send(mut ui, mut fonts, .Pointer(Pointer { phase: .Up, x: beside(ui, 1), y: 15.0 }))
+    p.send(mut ui, mut fonts, .Pointer(Pointer { phase: .Down, x: x_of, y: 15.0, clicks: 3 }))
+    assert shown(ui) == "[one two three|]\nfour"
+    p.send(mut ui, mut fonts, .Pointer(Pointer { phase: .Up, x: x_of, y: 15.0, clicks: 3 }))
+    p.send(mut ui, mut fonts, .Pointer(Pointer { phase: .Down, x: beside(ui, 4), y: 15.0 }))
+    p.send(mut ui, mut fonts, .Pointer(Pointer { phase: .Up, x: beside(ui, 4), y: 15.0 }))
+    assert shown(ui) == "one |two three\nfour"
+    p.send(mut ui, mut fonts, .Pointer(Pointer { phase: .Down, x: 200.0, y: 40.0, mods: Mods { shift: true } }))
+    assert shown(ui) == "one [two three\nfour|]"
+} }
+
+/// Just right of an offset in the first line.
+priv fn beside(ui: Ui, offset: u64) -> f64 { ui.fields[0].lines[0].layout.caret_x(offset) + 11.0 }

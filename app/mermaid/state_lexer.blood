@@ -1,0 +1,384 @@
+/// State diagram tokens. Port of Pele's `diagrams/state/lexer.ts` and `tokens.ts`.
+namespace mermaid
+
+@derive(Copy, Eq, Show)
+enum StateToken {
+    End, Error, Nl, Sd, Descr, Connector, HideEmpty, ScaleKw, Width, CompositState, StructStart, StructStop, StateDescr, As, Id, Fork, Join, Choice, Concurrent
+    NoteKw, NoteText, AccTitle, AccTitleValue, AccDescr, AccDescrValue, AccDescrMultilineValue, Click, String, Href, ClassDefKw, ClassdefId, DefaultClassdefId
+    ClassdefStyleopts, Default, StyleKw, StyleIds, StyledefStyleopts, ClassKw, ClassentityIds, Styleclass, DirectionTb, DirectionBt, DirectionRl, DirectionLr
+    EdgeState, StyleSeparator, LeftOf, RightOf, Invalid
+}
+
+@derive(Copy, Eq)
+enum StateMode {
+    Initial, Struct, State, StateString, StateId, Scale, AccTitle, AccDescr, AccDescrMultiline, Classdef, ClassdefId, Class, ClassStyle, Style, StyledefStyles, Note
+    NoteId, NoteText, FloatingNote, FloatingNoteId
+}
+
+struct StateLexer {
+    s: Scan<StateToken, StateMode>
+    direction_failed: u64 = 0
+    /// The grammar's own error, when lexing stopped on it rather than on unrecognized text.
+    error: str = ""
+}
+
+/// Leaves a state for another, and passes over `skip` bytes.
+fn StateLexer.swap(mut l: StateLexer, mode: StateMode, skip: u64 = 0) -> bool {
+    l.s.pop()
+    l.s.enter(mode, skip)
+}
+
+/// A token up to `end`, after which the state ends.
+fn StateLexer.last(mut l: StateLexer, kind: StateToken, end: u64) -> bool {
+    l.s.emit(kind, end)
+    l.s.leave(0)
+}
+
+fn StateLexer.comment(mut l: StateLexer) -> bool {
+    if l.s.byte() != '#' && !(l.s.sees("%%") && l.s.byte(2) != '{') { return false }
+    l.s.p = l.s.until("\n")
+    true
+}
+
+fn StateLexer.direction(mut l: StateLexer) -> bool {
+    l.s.direction(mut l.direction_failed, [("TB", .DirectionTb), ("BT", .DirectionBt), ("RL", .DirectionRl), ("LR", .DirectionLr)], "i")
+}
+
+/// An id, which ends at an inline `%%`; false for a text that starts with one, which is dropped.
+fn StateLexer.id(mut l: StateLexer, end: u64) -> bool {
+    let at = index_of(l.s.src[l.s.p..end], "%%")
+    if at == 0 {
+        l.s.p = end
+        return false
+    }
+    l.s.emit(.Id, if at < 0 { end } else { l.s.p + at.to_u64() })
+}
+
+fn StateLexer.past_word(l: StateLexer, from: u64) -> u64 {
+    let q = from
+    while is_word(at(l.s.src, q)) { q += 1 }
+    q
+}
+
+/// The first byte from the current place that is white space or one of `stops`.
+fn StateLexer.run_until(l: StateLexer, from: u64, stops: str) -> u64 {
+    let q = from
+    while q < l.s.src.len() && !has_byte(stops, at(l.s.src, q)) && !is_space(l.s.src, q) { q += char_len(l.s.src, q) }
+    q
+}
+
+/// The rules only the outermost document has, before those it shares.
+fn StateLexer.root_first(mut l: StateLexer) -> bool {
+    for (word, kind) in [("click", StateToken.Click), ("href", .Href)] { if l.s.sees_word(word) && !is_word(l.s.byte(word.len())) { return l.s.take(kind, word.len()) } }
+    if l.s.byte() == '"' {
+        let close = index_of(l.s.src, "\"", l.s.p + 1)
+        if close >= 0 { return l.s.emit(.String, close.to_u64() + 1) }
+    }
+    if l.s.sees_word("default") && !is_word(l.s.byte(7)) { return l.s.take(.Default, 7) }
+    if l.direction() { return true }
+    if l.s.byte() == '\n' {
+        let e = l.s.p + 1
+        while at(l.s.src, e) == '\n' { e += 1 }
+        return l.s.emit(.Nl, e)
+    }
+    if !is_space(l.s.src, l.s.p) { return false }
+    l.s.p = l.s.past_space()
+    true
+}
+
+/// A word that opens a state of its own.
+fn StateLexer.opens(mut l: StateLexer, word: str, kind: StateToken, mode: StateMode) -> bool {
+    let e = l.s.spaced(word)
+    if e == 0 { return false }
+    l.s.emit(kind, e)
+    l.s.enter(mode, 0)
+}
+
+fn StateLexer.statement_word(mut l: StateLexer, root: bool) -> bool {
+    if root && l.opens("scale", .ScaleKw, .Scale) || l.opens("style", .StyleKw, .Style) { return true }
+    let e = l.s.spaced("state")
+    if e > 0 {
+        l.s.p = e
+        return l.s.enter(.State, 0)
+    }
+    if root {
+        for word in ["statediagram-v2", "statediagram"] {
+            let e = l.s.spaced(word)
+            if e > 0 { return l.s.emit(.Sd, e) }
+            if l.s.sees_word(word) { break }
+        }
+    }
+    if l.opens("classdef", .ClassDefKw, .Classdef) { return true }
+    !l.s.sees_word("classdef") && l.opens("class", .ClassKw, .Class)
+}
+
+fn StateLexer.accessibility(mut l: StateLexer) -> bool {
+    let title = l.s.sees_word("acctitle")
+    if !title && !l.s.sees_word("accdescr") { return false }
+    let q = l.s.past_space(8)
+    let c = at(l.s.src, q)
+    if c == ':' {
+        l.s.emit(if title { .AccTitle } else { .AccDescr }, skip_space(l.s.src, q + 1))
+        return l.s.enter(if title { .AccTitle } else { .AccDescr }, 0)
+    }
+    if c != '{' || title { return false }
+    l.s.p = skip_space(l.s.src, q + 1)
+    l.s.enter(.AccDescrMultiline, 0)
+}
+
+/// What follows a colon: a description, up to a line's end, a semicolon or `::`.
+fn StateLexer.description(mut l: StateLexer) -> bool {
+    let b: [u8] = l.s.src
+    let n = b.len()
+    let j = l.s.p + 1
+    while j < n && b[j] != '\n' && b[j] != ';' {
+        if b[j] == ':' {
+            if j + 1 >= n || b[j + 1] == ':' || b[j + 1] == '\n' || b[j + 1] == ';' { break }
+            j += 1
+        }
+        j += 1
+    }
+    while j < n && b[j] & 0xc0 == 0x80 { j += 1 }
+    if j > l.s.p + 1 { return l.s.emit_as(.Descr, trim(l.s.src[l.s.p..j]), j) }
+    l.s.sees(":::") && l.s.take(.StyleSeparator, 3)
+}
+
+fn StateLexer.document(mut l: StateLexer, root: bool) -> bool {
+    if if root { l.root_first() } else { l.s.blanks() } { return true }
+    if l.comment() || l.statement_word(root) || root && l.accessibility() { return true }
+    let c = l.s.byte()
+    if root {
+        if c == '{' {
+            l.s.take(.StructStart, 1)
+            return l.s.enter(.Struct, 0)
+        }
+    } else {
+        if l.direction() { return true }
+        if c == '}' { return l.last(.StructStop, l.s.p + 1) }
+        if c == '\n' {
+            l.s.p += 1
+            return true
+        }
+    }
+    if l.opens("note", .NoteKw, .Note) { return true }
+    if root && l.s.sees_word("hide empty description") && !is_word(l.s.byte(22)) { return l.s.take(.HideEmpty, 22) }
+    if l.s.sees("[*]") { return l.s.take(.EdgeState, 3) }
+    let e = l.run_until(l.s.p, ":-{")
+    if e > l.s.p {
+        let _ = l.id(e)
+        return true
+    }
+    if c == ':' && l.description() { return true }
+    if l.s.sees("-->") { return l.s.take(.Connector, 3) }
+    if !root && l.s.sees("--") { return l.s.take(.Concurrent, 2) }
+    root && l.s.take(.Invalid, char_len(l.s.src, l.s.p))
+}
+
+/// `<<fork>>` and the like, which take the text before them on the line as the state's id. The first kind that is on the line counts, where it
+/// is last.
+fn StateLexer.stereotype(mut l: StateLexer) -> bool {
+    let line = l.s.src[l.s.p..l.s.line_end()]
+    if !line.contains("<<") && !line.contains("[[") { return false }
+    for (pattern, kind) in [("<<fork>>", StateToken.Fork), ("<<join>>", .Join), ("<<choice>>", .Choice), ("\\[\\[fork\\]\\]", .Fork), ("\\[\\[join\\]\\]", .Join), ("\\[\\[choice\\]\\]", .Choice)] {
+        let found = rx(pattern, "i").find_all(line)
+        if found.is_empty() { continue }
+        let m = found[found.len() - 1]
+        l.s.emit_as(kind, trim(line[..m.start()]), l.s.p + m.end())
+        return l.s.leave(0)
+    }
+    false
+}
+
+fn StateLexer.state(mut l: StateLexer) -> bool {
+    if l.s.blanks() || l.comment() || l.stereotype() { return true }
+    let c = l.s.byte()
+    if c == '"' { return l.s.enter(.StateString, 1) }
+    let q = if c == '\n' { l.s.past_space() } else { l.s.p }
+    if word_at(l.s.src, "as", q) {
+        let e = skip_space(l.s.src, q + 2)
+        if e > q + 2 {
+            l.s.emit(.As, e)
+            return l.s.enter(.StateId, 0)
+        }
+    }
+    if c == '\n' { return l.s.leave(1) }
+    if c == '{' {
+        l.s.take(.StructStart, 1)
+        return l.swap(.Struct)
+    }
+    if is_word(c) {
+        let first = l.past_word(l.s.p)
+        let second = skip_space(l.s.src, first)
+        if second > first && is_word(at(l.s.src, second)) {
+            let end = second
+            while end < l.s.src.len() && !is_line_end(l.s.src, end) { end += char_len(l.s.src, end) }
+            let brace = index_of(l.s.src[..end], "{", second + 1)
+            if brace >= 0 {
+                l.error = "Error: State name must be a single word. Found: \"${trim(l.s.src[l.s.p..brace.to_u64() + 1])}\""
+                return false
+            }
+        }
+    }
+    l.s.emit(.CompositState, l.run_until(l.s.p + char_len(l.s.src, l.s.p), "{"))
+}
+
+fn StateLexer.scale(mut l: StateLexer) -> bool {
+    let e = l.s.p
+    while is_digit(at(l.s.src, e)) { e += 1 }
+    if e > l.s.p { return l.s.emit(.Width, e) }
+    let q = l.s.past_space()
+    if q == l.s.p || !word_at(l.s.src, "width", q) || is_word(at(l.s.src, q + 5)) { return false }
+    l.s.p = q + 5
+    l.s.leave(0)
+}
+
+/// `classDef` names one class, and `style` states apart by commas; what follows is the style.
+fn StateLexer.names(mut l: StateLexer, commas: bool, kind: StateToken, then: StateMode) -> bool {
+    let e = l.s.p
+    while is_word(at(l.s.src, e)) || commas && at(l.s.src, e) == ',' { e += 1 }
+    let end = skip_space(l.s.src, e)
+    if e == l.s.p || end == e { return false }
+    l.s.emit(kind, end)
+    l.swap(then)
+}
+
+fn StateLexer.class_names(mut l: StateLexer) -> bool {
+    let e = l.past_word(l.s.p)
+    if e == l.s.p { return false }
+    while at(l.s.src, e) == ',' {
+        let k = skip_space(l.s.src, e + 1)
+        let end = l.past_word(k)
+        if end == k { break }
+        e = end
+    }
+    l.s.emit(.ClassentityIds, e)
+    l.swap(.ClassStyle)
+}
+
+fn StateLexer.note(mut l: StateLexer) -> bool {
+    for (word, kind) in [("left of", StateToken.LeftOf), ("right of", .RightOf)] {
+        if l.s.sees_word(word) && !is_word(l.s.byte(word.len())) {
+            l.s.take(kind, word.len())
+            return l.swap(.NoteId)
+        }
+    }
+    l.s.byte() == '"' && l.swap(.FloatingNote, 1)
+}
+
+fn StateLexer.note_id(mut l: StateLexer) -> bool {
+    let q = l.s.past_space()
+    let e = l.run_until(q, ":-")
+    if e == q { return false }
+    if l.id(e) { l.swap(.NoteText) } else { true }
+}
+
+fn StateLexer.note_text(mut l: StateLexer) -> bool {
+    let b: [u8] = l.s.src
+    let q = l.s.past_space()
+    if at(b, q) == ':' {
+        let j = q + 1
+        while j < b.len() && !has_byte(":\n;", b[j]) { j += 1 }
+        if j > q + 1 {
+            // Mermaid drops two characters here, expecting " :"; with no space before the colon the first character of the note goes too.
+            let from = l.s.p + char_len(b, l.s.p)
+            from += char_len(b, from)
+            l.s.emit_as(.NoteText, trim(l.s.src[from..j]), j)
+            return l.s.leave(0)
+        }
+    }
+    let k = index_of(l.s.src, "\n", l.s.p)
+    while k >= 0 {
+        let e = skip_space(b, k.to_u64())
+        if word_at(l.s.src, "end note", e) && !is_word(at(b, e + 8)) {
+            l.s.emit_as(.NoteText, trim(l.s.src[l.s.p..e]), e + 8)
+            return l.s.leave(0)
+        }
+        k = index_of(l.s.src, "\n", e)
+    }
+    false
+}
+
+fn StateLexer.floating_note(mut l: StateLexer) -> bool {
+    let q = l.s.past_space()
+    if word_at(l.s.src, "as", q) {
+        l.s.emit(.As, skip_space(l.s.src, q + 2))
+        return l.swap(.FloatingNoteId)
+    }
+    if l.s.byte() == '"' {
+        l.s.p += 1
+        return true
+    }
+    l.s.emit(.NoteText, l.s.until("\""))
+}
+
+/// One step of any state; false where no rule matches.
+fn StateLexer.step(mut l: StateLexer) -> bool {
+    let line = l.s.until("\n")
+    match l.s.state {
+        .Initial => l.document(true)
+        .Struct => l.document(false)
+        .State => l.state()
+        .StateString => if l.s.byte() == '"' { l.s.leave(1) } else { l.s.emit(.StateDescr, l.s.until("\"")) }
+        .StateId => if l.id(l.id_end()) { l.s.leave(0) } else { true }
+        .Scale => l.scale()
+        .AccTitle => l.last(.AccTitleValue, line)
+        .AccDescr => l.last(.AccDescrValue, line)
+        .AccDescrMultiline => if l.s.byte() == '}' { l.s.leave(1) } else { l.s.emit(.AccDescrMultilineValue, l.s.until("}")) }
+        .Classdef => {
+            if l.s.spaced("default") > 0 {
+                l.s.emit(.DefaultClassdefId, l.s.spaced("default"))
+                l.swap(.ClassdefId)
+            } else {
+                l.names(false, .ClassdefId, .ClassdefId)
+            }
+        }
+        .ClassdefId => l.last(.ClassdefStyleopts, line)
+        .Class => l.class_names()
+        .ClassStyle => l.last(.Styleclass, line)
+        .Style => l.names(true, .StyleIds, .StyledefStyles)
+        .StyledefStyles => l.last(.StyledefStyleopts, line)
+        .Note => l.note()
+        .NoteId => l.note_id()
+        .NoteText => l.note_text()
+        .FloatingNote => l.floating_note()
+        .FloatingNoteId => if l.id(line) { l.s.leave(0) } else { true }
+    }
+}
+
+/// The end of the id after `as`.
+fn StateLexer.id_end(l: StateLexer) -> u64 {
+    let q = l.s.p
+    while q < l.s.src.len() && !has_byte("\n{", at(l.s.src, q)) { q += 1 }
+    q
+}
+
+/// Jison tries the current state's rules once more on what is left at the end, which is nothing.
+fn StateLexer.finish(mut l: StateLexer) {
+    let kind: Option<StateToken> = match l.s.state {
+        .Initial => .Some(.Nl)
+        .AccTitle => .Some(.AccTitleValue)
+        .AccDescr => .Some(.AccDescrValue)
+        .AccDescrMultiline => .Some(.AccDescrMultilineValue)
+        .ClassdefId => .Some(.ClassdefStyleopts)
+        .ClassStyle => .Some(.Styleclass)
+        .StyledefStyles => .Some(.StyledefStyleopts)
+        .StateString => .Some(.StateDescr)
+        .FloatingNote => .Some(.NoteText)
+        .StateId | .FloatingNoteId => .Some(.Id)
+        _ => .None
+    }
+    if kind is .Some(k) { l.s.mark(k, l.s.p) }
+    l.s.mark(.End, l.s.p)
+}
+
+priv fn tokenize_state(src: str) -> StateLexer {
+    let l = StateLexer { s: Scan.of(src, StateMode.Initial) }
+    while !l.s.done() {
+        if !l.step() {
+            l.s.mark(.Error, l.s.p)
+            return l
+        }
+    }
+    l.finish()
+    l
+}

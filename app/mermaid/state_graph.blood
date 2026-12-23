@@ -1,0 +1,140 @@
+/// The nodes and edges a state diagram is drawn with. Port of Pele's `diagrams/state/graph.ts`, which is Mermaid's dataFetcher.
+namespace mermaid
+
+@derive(Default)
+struct StateVertex {
+    id: str = ""
+    /// rect, rectWithTitle, stateStart, stateEnd, choice, fork, join, divider, roundedWithTitle, note or noteGroup.
+    shape: str = ""
+    label: str = ""
+    description: Vec<str> = []
+    css: str = ""
+    class_styles: Vec<str> = []
+    styles: Vec<str> = []
+    is_group: bool = false
+    parent: str = ""
+    /// The direction inside a composite.
+    dir: str = ""
+    note_for: str = ""
+}
+
+/// `note` is the line between a state and its note.
+struct StateEdge { id: str, start: str, end: str, label: str = "", note: bool = false }
+
+@derive(Default)
+struct StateGraph { nodes: Vec<StateVertex> = [], edges: Vec<StateEdge> = [], at: Map<str, u64> = Map.new() }
+
+/// What the statements about a state have said so far.
+struct StateDraft { shape: str, description: Vec<str>, parted: bool = false, css: str, styles: Vec<str>, group: bool = false, dir: str = "" }
+
+struct StateWalk { db: StateDb, out: StateGraph = StateGraph {}, drafts: Map<str, StateDraft> = Map.new(), count: u64 = 0 }
+
+fn StateWalk.insert(mut w: StateWalk, move node: StateVertex) {
+    // The two literal ids are what DOMPurify leaves of `<<fork>>` and `<<choice>>` in Mermaid; kept for parity.
+    if node.id is "" | "</join></fork>" | "</choice>" { return }
+    for name in split(node.css, " ") { if w.db.classes.lookup(name) is .Some(styles) { for s in styles { node.class_styles.push(s.clone()) } } }
+    if w.out.at.lookup(node.id) is .Some(k) {
+        if node.parent.is_empty() { node.parent = w.out.nodes[k].parent.clone() }
+        if node.note_for.is_empty() { node.note_for = w.out.nodes[k].note_for.clone() }
+        w.out.nodes[k] = node
+        return
+    }
+    w.out.at.insert(node.id.clone(), w.out.nodes.len())
+    w.out.nodes.push(node)
+}
+
+fn StateWalk.draft(w: StateWalk, item: StateItem, alt: bool) -> StateDraft {
+    let marks = w.db.states.lookup(item.id) ?? StateMarks {}
+    let draft = w.drafts.lookup(item.id) ?? StateDraft {
+        shape: if item.kind != "default" { item.kind.clone() } else if item.start is .Some(first) { if first { "stateStart" } else { "stateEnd" } } else { "rect" }
+        description: [item.id.clone()], css: "${join(marks.classes, " ")} statediagram-state", styles: marks.styles.clone()
+    }
+    if !item.description.is_empty() {
+        if draft.parted {
+            draft.shape = "rectWithTitle"
+            for text in item.description { draft.description.push(text.clone()) }
+        } else if !draft.description[0].is_empty() {
+            draft.shape = "rectWithTitle"
+            if draft.description[0] == item.id { draft.description = [] }
+            for text in item.description { draft.description.push(text.clone()) }
+            draft.parted = true
+        } else {
+            draft.shape = "rect"
+            draft.description = item.description.clone()
+            draft.parted = item.parted
+        }
+    }
+    if draft.description.len() == 1 && draft.shape == "rectWithTitle" { draft.shape = if draft.group { "roundedWithTitle" } else { "rect" } }
+    if !draft.group && item.doc != NONE {
+        draft.group = true
+        draft.dir = w.db.direction(item.doc)
+        draft.shape = if item.kind == "divider" { "divider" } else { "roundedWithTitle" }
+        draft.css.push(" statediagram-cluster ${if alt { "statediagram-cluster-alt" } else { "" }}")
+    }
+    draft
+}
+
+fn StateWalk.visit(mut w: StateWalk, parent: str, item: StateItem, alt: bool) {
+    let id = item.id
+    if id == "root" { return }
+    let draft = w.draft(item, alt)
+    w.drafts.insert(id.clone(), draft.clone())
+    let node = StateVertex {
+        id: id.clone(), shape: draft.shape.clone(), label: if draft.shape == "divider" { "" } else { draft.description[0].clone() }, description: std.slice.to_vec(draft.description[1..])
+        css: draft.css.clone(), styles: draft.styles.clone(), is_group: draft.group, dir: draft.dir.clone(), parent: if parent == "root" { "" } else { parent.clone() }
+    }
+    let .Some(note) = item.note else {
+        w.insert(node)
+        return
+    }
+    // Mermaid puts each note in a group of its own, named after the state. Pele keeps that group in the model and lays the note out beside its
+    // state instead.
+    let group = "$id----parent"
+    let note_id = "$id----note-${w.count}"
+    w.count += 1
+    w.insert(StateVertex { id: group.clone(), shape: "noteGroup", label: note.text.clone(), css: draft.css.clone(), is_group: true })
+    w.insert(StateVertex { id: note_id.clone(), shape: "note", label: note.text.clone(), css: "statediagram-note", parent: group, note_for: id.clone() })
+    w.insert(node)
+    let from = if note.left { note_id.clone() } else { id.clone() }
+    let to = if note.left { id.clone() } else { note_id }
+    w.out.edges.push(StateEdge { id: "$from-$to", start: from, end: to, note: true })
+}
+
+fn StateWalk.walk(mut w: StateWalk, parent: str, doc: u64, alt: bool) {
+    let pending: Vec<(str, u64, u64, bool)> = [(parent.clone(), doc, 0, alt)]
+    while !pending.is_empty() {
+        let top = pending.len() - 1
+        let (parent, doc, at, alt) = pending[top].clone()
+        if at >= w.db.docs[doc].len() {
+            pending.truncate(top)
+            continue
+        }
+        pending[top].2 += 1
+        match w.db.docs[doc][at].clone() {
+            .State(k) => {
+                let item = w.db.items[k].clone()
+                w.visit(parent, item, alt)
+                if item.doc != NONE { pending.push((item.id.clone(), item.doc, 0, !alt)) }
+            }
+            .Relation(a, b, label) => {
+                let from = w.db.items[a].clone()
+                let to = w.db.items[b].clone()
+                w.visit(parent, from, alt)
+                w.visit(parent, to, alt)
+                w.out.edges.push(StateEdge { id: "edge${w.count}", start: from.id, end: to.id, label })
+                w.count += 1
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Walks the documents and resolves them into what is drawn.
+priv fn build_state_graph(db: StateDb) -> StateGraph fails { Fault } {
+    let w = StateWalk { db: db.clone() }
+    w.walk("", 0, true)
+    for node in w.out.nodes {
+        if node.is_group && !node.description.is_empty() { fail plain_fault("Group nodes can only have label. Remove the additional description for node [${node.id}]", .Semantic) }
+    }
+    w.out
+}

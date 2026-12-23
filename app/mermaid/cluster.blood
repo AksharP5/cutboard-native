@@ -21,18 +21,14 @@ priv fn crossed_at(crossings: Crossings, c: CNode) -> Vec<f64> {
     out
 }
 
-/// Picks where a cluster title sits along the top edge so that edges entering there do not cross it.
-fn cluster_title_x(c: CNode, width: f64, crossings: Crossings, pad: f64) -> f64 {
-    if width == 0.0 { return c.x }
-    let left = c.x - c.w / 2.0
+/// The first of the places for the middle of a title that edges stay clear of, or the one they leave most room at.
+priv fn clear_title_x(candidates: [f64; 3], width: f64, crossed: [f64]) -> f64 {
     let half = width / 2.0
-    let candidates: [f64; 3] = [left + pad - 6.0 + half, c.x, left + c.w - pad + 6.0 - half]
-    let xs = crossed_at(crossings, c)
     let best = candidates[0]
     let best_gap: f64 = -1.0
     for x in candidates {
         let gap = std.f64.INFINITY
-        for cx in xs { gap = geo.js.min(gap, (cx - x).abs() - half) }
+        for cx in crossed { gap = geo.js.min(gap, (cx - x).abs() - half) }
         if gap >= 6.0 { return x }
         if gap > best_gap + 0.5 {
             best_gap = gap
@@ -40,6 +36,13 @@ fn cluster_title_x(c: CNode, width: f64, crossings: Crossings, pad: f64) -> f64 
         }
     }
     best
+}
+
+/// Picks where a cluster title sits along the top edge so that edges entering there do not cross it.
+fn cluster_title_x(c: CNode, width: f64, crossings: Crossings, pad: f64) -> f64 {
+    if width == 0.0 { return c.x }
+    let left = c.x - c.w / 2.0
+    clear_title_x([left + pad - 6.0 + width / 2.0, c.x, left + c.w - pad + 6.0 - width / 2.0], width, crossed_at(crossings, c))
 }
 
 /// Whether an edge that enters at the top runs through a title placed at `x`.

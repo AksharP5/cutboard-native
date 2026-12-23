@@ -1,0 +1,52 @@
+/// Links that install a library. Port of the URL half of `excalidraw/data/library.ts`.
+namespace data
+
+/// Hosts, each with the start of a path, that libraries can be installed from; subdomains count too.
+pub const ALLOWED_LIBRARY_URLS: [str; 2] = ["excalidraw.com", "raw.githubusercontent.com/excalidraw/excalidraw-libraries"]
+
+pub struct InvalidLibraryUrl { pub message: str }
+
+pub struct LibraryLink {
+    /// As it was in the link; `get_library_url` makes it fit to fetch.
+    pub library_url: str
+    /// Who asked for the library. Installing without a question is only for the editor that has this id.
+    pub id_token: Option<str> = .None
+}
+
+/// `parseLibraryTokensFromUrl`: what `#addLibrary=` (or `?addLibrary=`, as it used to be) in a link asks for.
+pub fn parse_library_link(link: str) -> Option<LibraryLink> {
+    let url = std.url.parse(link) ?? return .None
+    let hash = url.fragment ?? ""
+    let library_url = std.url.query_param(hash, "addLibrary") ?? ""
+    if library_url == "" { library_url = std.url.query_param(url.query ?? "", "addLibrary") ?? "" }
+    if library_url == "" { return .None }
+    let id_token: Option<str> = try std.url.query_param(hash, "token")
+    .Some(LibraryLink { library_url: move library_url, id_token: move id_token })
+}
+
+/// `validateLibraryUrl`: whether the host and the path are allowed. Dots only match dots here, where upstream's
+/// pattern also lets `rawxgithubusercontent.com` through.
+pub fn is_allowed_library_url(library_url: str, allowed: [str] = ALLOWED_LIBRARY_URLS) -> bool {
+    let url = std.url.parse(library_url) ?? return false
+    for definition in allowed {
+        let bare = if definition.starts_with("https://") { definition[8..] } else if definition.starts_with("http://") { definition[7..] } else { definition[..] }
+        let known = std.url.parse("https://$bare") ?? continue
+        let is_host = url.host == known.host || url.host.ends_with(".${known.host}")
+        let end = known.path.len()
+        while end > 0 && known.path.byte(end - 1) == '/' { end -= 1 }
+        let is_path = url.path.starts_with(known.path[..end]) && (url.path.len() == end || url.path.byte(end) == '/')
+        if is_host && is_path { return true }
+    }
+    false
+}
+
+/// The address to fetch a library from.
+pub fn get_library_url(link: LibraryLink, allowed: [str] = ALLOWED_LIBRARY_URLS) -> str fails { InvalidLibraryUrl } {
+    let decoded = ""
+    try { std.url.decode_component(link.library_url, mut decoded)? } catch {
+        std.Malformed { .. } => fail InvalidLibraryUrl { message: "URI malformed" }
+    }
+    let url = model.to_valid_url(decoded)
+    if !is_allowed_library_url(url, allowed) { fail InvalidLibraryUrl { message: "Invalid or disallowed library URL: \"$url\"" } }
+    url
+}

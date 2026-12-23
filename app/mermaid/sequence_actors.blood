@@ -1,0 +1,68 @@
+/// The shapes a sequence diagram's participants are drawn as. Port of Pele's `diagrams/sequence/actors.ts`.
+namespace mermaid
+
+const GLYPH: f64 = 34.0
+const GLYPH_GAP: f64 = 4.0
+const CARD_STACK: f64 = 5.0
+const QUEUE_CAP: f64 = 6.0
+const ACTOR_SHAPE: str = " fill=\"var(--_s)\" stroke=\"var(--_b)\""
+const ACTOR_LINE: str = " fill=\"none\" stroke=\"var(--_b)\""
+
+priv fn actor_kind(kind: str) -> str { if kind is "actor" | "boundary" | "control" | "entity" | "database" | "collections" | "queue" { kind[..].clone() } else { "participant" } }
+
+/// A figure stands above its label. The other kinds hold the label inside.
+priv fn is_figure(kind: str) -> bool { kind is "actor" | "boundary" | "control" | "entity" | "database" }
+
+priv fn actor_size(kind: str, label: Label, min_w: f64, min_h: f64) -> (f64, f64) {
+    if is_figure(kind) { return (geo.js.max(40.0, label.width + 8.0), GLYPH + if label.height > 0.0 { GLYPH_GAP + label.height } else { 0.0 }) }
+    let w = geo.js.max(min_w, label.width + 32.0)
+    let h = geo.js.max(min_h, label.height + 20.0)
+    match kind {
+        "collections" => (w + CARD_STACK, h + CARD_STACK)
+        "queue" => (w + 2.0 * QUEUE_CAP, h)
+        _ => (w, h)
+    }
+}
+
+priv fn figure_svg(kind: str, cx: f64, top: f64) -> str {
+    let x = num(cx)
+    match kind {
+        "actor" => "<circle cx=\"$x\" cy=\"${num(top + 7.0)}\" r=\"6\"$ACTOR_SHAPE/><path d=\"M$x,${num(top + 13.0)}V${num(top + 24.0)}M${num(cx - 10.0)},${num(top + 17.0)}H${num(cx + 10.0)}M${num(cx - 8.0)},${num(top + 34.0)}L$x,${num(top + 24.0)}L${num(cx + 8.0)},${num(top + 34.0)}\"$ACTOR_LINE/>"
+        "boundary" => "<path d=\"M${num(cx - 19.0)},${num(top + 6.0)}V${num(top + 28.0)}M${num(cx - 19.0)},${num(top + 17.0)}H${num(cx - 8.0)}\"$ACTOR_LINE/><circle cx=\"${num(cx + 3.0)}\" cy=\"${num(top + 17.0)}\" r=\"11\"$ACTOR_SHAPE/>"
+        "control" => "<circle cx=\"$x\" cy=\"${num(top + 21.0)}\" r=\"11\"$ACTOR_SHAPE/><path d=\"M${num(cx + 5.0)},${num(top + 5.0)}L${num(cx - 1.0)},${num(top + 10.0)}L${num(cx + 5.0)},${num(top + 15.0)}\"$ACTOR_LINE/>"
+        "entity" => "<circle cx=\"$x\" cy=\"${num(top + 15.0)}\" r=\"11\"$ACTOR_SHAPE/><path d=\"M${num(cx - 11.0)},${num(top + 30.0)}H${num(cx + 11.0)}\"$ACTOR_LINE/>"
+        _ => {
+            let l = num(cx - 14.0)
+            let r = num(cx + 14.0)
+            let high = num(top + 7.0)
+            let low = num(top + 27.0)
+            "<path d=\"M$l,${high}V${low}A14,5 0 0 0 $r,${low}V${high}A14,5 0 0 0 $l,${high}Z\"$ACTOR_SHAPE/><path d=\"M$l,${high}A14,5 0 0 0 $r,$high\"$ACTOR_LINE/>"
+        }
+    }
+}
+
+priv fn actor_box_svg(left: f64, top: f64, w: f64, h: f64) -> str { "<rect x=\"${num(left)}\" y=\"${num(top)}\" width=\"${num(w)}\" height=\"${num(h)}\"$ACTOR_SHAPE$ROUNDED/>" }
+
+/// A participant whose bounding box has its top center at (cx, top). `ink` is the fill attribute of a figure's label, which sits on whatever is
+/// behind the figure.
+priv fn actor_svg(kind: str, cx: f64, top: f64, w: f64, h: f64, label: Label, ink: str) -> str {
+    let text = " class=\"pele-label\""
+    if is_figure(kind) { return "${figure_svg(kind, cx, top)}${label_svg(label, cx, top + GLYPH + GLYPH_GAP + label.height / 2.0, "$text$ink")}" }
+    let left = cx - w / 2.0
+    match kind {
+        "collections" => {
+            let bw = w - CARD_STACK
+            let bh = h - CARD_STACK
+            "${actor_box_svg(left + CARD_STACK, top, bw, bh)}${actor_box_svg(left, top + CARD_STACK, bw, bh)}${label_svg(label, left + bw / 2.0, top + CARD_STACK + bh / 2.0, text)}"
+        }
+        "queue" => {
+            let l = num(left + QUEUE_CAP)
+            let r = num(left + w - QUEUE_CAP)
+            let t = num(top)
+            let b = num(top + h)
+            let arc = "A6,${num(h / 2.0)} 0 0"
+            "<path d=\"M$l,${t}H$r$arc 1 $r,${b}H$l$arc 1 $l,${t}Z\"$ACTOR_SHAPE/><path d=\"M$r,$t$arc 0 $r,$b\"$ACTOR_LINE/>${label_svg(label, cx - QUEUE_CAP / 2.0, top + h / 2.0, text)}"
+        }
+        _ => "${actor_box_svg(left, top, w, h)}${label_svg(label, cx, top + h / 2.0, text)}"
+    }
+}
