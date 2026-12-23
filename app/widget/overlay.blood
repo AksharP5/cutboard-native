@@ -22,6 +22,8 @@ pub struct Float {
     /// Goes to the other side of the anchor when there is more room.
     pub flip: bool = true
     pub anchor_width: bool = false
+    /// Without room to its right, lies over the anchor instead, as upstream's submenus.
+    pub laps: bool = false
     /// Boxes with a higher `z` are in front whatever the order they are described in.
     pub z: u32 = 0
     /// Closes on Escape and on a press outside. The canvas still gets that press.
@@ -62,6 +64,7 @@ fn Ui.begin_float(mut ui: Ui, mut open: bool, f: Float, b: Box) -> bool {
         margin: f.margin
         is_flippable: f.flip
         has_anchor_width: f.anchor_width
+        can_lap: f.laps
         z: f.z
         order
     })
@@ -139,6 +142,10 @@ fn Ui.put_afloat(mut ui: Ui, i: u64) {
     h = std.num.min(h, most)
     let x = if is_across { if is_after { anchor.x2 + a.gap } else { anchor.x1 - a.gap - w } } else { along(a, anchor.x1, anchor.x2, w) }
     let y = if is_across { along(a, anchor.y1, anchor.y2, h) } else if is_after { anchor.y2 + a.gap } else { anchor.y1 - a.gap - h }
+    if a.can_lap && screen.w - anchor.x2 - 8.0 < w + 20.0 {
+        x = screen.w - a.margin - 4.0 - w
+        y += 8.0
+    }
     ui.places[i].h = h
     ui.places[i].x = std.num.max(a.margin, std.num.min(x, screen.w - a.margin - w))
     ui.places[i].y = std.num.max(a.margin, std.num.min(y, screen.h - a.margin - h))
@@ -179,6 +186,17 @@ fn Ui.settle_floats(mut ui: Ui) {
         ui.stack.push(Standing { back_to: ui.focus, was_visible: ui.is_focus_visible, ..o })
         if o.takes_focus { ui.focus_inside(o.id) }
     }
+    if ui.to_enter != 0 {
+        if ui.submenu_box(ui.to_enter) is .Some(i) {
+            ui.is_focus_visible = true
+            ui.focus_inside(ui.nodes[i].id)
+        }
+        ui.to_enter = 0
+    }
+    if !ui.submenus.is_empty() {
+        for k in 0..ui.submenus.len() { if ui.index(ui.submenus[k]) is .None { ui.submenus[k] = 0 } }
+        ui.submenus.retain { id => id != 0 }
+    }
     if ui.focus != 0 && ui.index(ui.focus) is .None {
         ui.focus = 0
         if ui.trap() is .Some(i) { ui.focus_inside(ui.nodes[i].id) }
@@ -188,6 +206,10 @@ fn Ui.settle_floats(mut ui: Ui) {
 /// Focuses the control marked for it, or the first one, or nothing.
 fn Ui.focus_inside(mut ui: Ui, id: u64) {
     let root = ui.index(id) ?? return
+    if ui.nodes[root].role is .Menu && !ui.is_focus_visible {
+        ui.set_focus(0, false)
+        return
+    }
     let first: Option<u64> = .None
     for i in root..ui.nodes[root].end.to_u64() {
         let node = ui.nodes[i]

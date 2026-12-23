@@ -58,7 +58,7 @@ struct Standing {
 }
 
 @derive(Copy)
-struct Timer { id: u64, due: f64, left: f64, is_paused: bool = false, is_wanted: bool = true }
+struct Timer { id: u64, due: f64, is_wanted: bool = true }
 
 @derive(Copy)
 struct Tip { id: u64, delay: f64 }
@@ -145,22 +145,15 @@ priv fn has_id(ids: Vec<u64>, id: u64) -> bool {
 }
 
 /// True from `ms` milliseconds after the first of an unbroken run of descriptions that asked.
-pub fn Ui.timer(mut ui: Ui, id: u64, ms: f64) -> bool { ui.pausable_timer(id, ms, false) }
-
-/// A `timer` that stands still while `is_paused`.
-pub fn Ui.pausable_timer(mut ui: Ui, id: u64, ms: f64, is_paused: bool) -> bool {
+pub fn Ui.timer(mut ui: Ui, id: u64, ms: f64) -> bool {
     let now = ui.now
     for t in mut ui.timers {
         if t.id != id { continue }
         t.is_wanted = true
-        if is_paused != t.is_paused {
-            if is_paused { t.left = t.due - now } else { t.due = now + t.left }
-            t.is_paused = is_paused
-        }
-        return !is_paused && now >= t.due
+        return now >= t.due
     }
-    ui.timers.push(Timer { id, due: now + ms, left: ms, is_paused })
-    !is_paused && ms <= 0.0
+    ui.timers.push(Timer { id, due: now + ms })
+    ms <= 0.0
 }
 
 /// The requests to the window since the last call.
@@ -172,7 +165,7 @@ pub fn Ui.advance(mut ui: Ui, now: f64) -> bool {
     let before = ui.now
     ui.now = now
     for t in ui.timers {
-        if !t.is_paused && t.due > before && t.due <= now { ui.is_dirty = true }
+        if t.due > before && t.due <= now { ui.is_dirty = true }
     }
     if ui.tip_next != 0 && now >= ui.tip_due {
         ui.tip_shown = ui.tip_next
@@ -189,7 +182,7 @@ pub fn Ui.advance(mut ui: Ui, now: f64) -> bool {
 pub fn Ui.next_wake(ui: Ui) -> Option<f64> {
     if ui.is_stale() || ui.is_moving() { return .Some(ui.now) }
     let next = std.f64.INFINITY
-    for t in ui.timers { if !t.is_paused && t.due > ui.now { next = std.num.min(next, t.due) } }
+    for t in ui.timers { if t.due > ui.now { next = std.num.min(next, t.due) } }
     if ui.tip_next != 0 { next = std.num.min(next, ui.tip_due) }
     if ui.next_blink() is .Some(t) { next = std.num.min(next, t) }
     if next == std.f64.INFINITY { .None } else { .Some(next) }

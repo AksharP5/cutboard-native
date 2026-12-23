@@ -1,0 +1,319 @@
+/// Buttons in all of upstream's looks, and the panels they sit on.
+namespace widget
+
+/// What a button with a color is for.
+@derive(Copy, Eq)
+pub enum Tone { Primary, Danger, Success, Muted, Warning }
+
+@derive(Copy, Eq)
+pub enum Skin {
+    /// A square of the toolbar: `ToolIcon`.
+    Tool
+    /// A square of the properties panel: `buttonList`.
+    Panel
+    /// A lone square over the canvas: `dropdown-menu-button`.
+    Corner
+    /// A square that is part of something, clear until the pointer is on it: undo, zoom, a sidebar's header.
+    Plain
+    /// `FilledButton` with its two variants.
+    Filled(Tone)
+    Outlined(Tone)
+    /// `Dialog__action-button`, in color when it is what the dialog is for.
+    Action(Option<Tone>)
+    /// The buttons at the top of the help dialog.
+    Soft
+    /// Text that looks like a link.
+    Link
+}
+
+pub struct ButtonStyle {
+    pub skin: Skin = .Panel
+    pub icon: Option<Icon> = .None
+    /// The text shown. Without an icon it is the button's name when not given.
+    pub label: str = ""
+    /// For buttons that stay down.
+    pub is_on: Option<bool> = .None
+    /// The letter in the corner of a tool.
+    pub keybinding: str = ""
+    /// The large size of `FilledButton`.
+    pub is_large: bool = false
+    /// Shows a spinner, and takes no clicks.
+    pub is_busy: bool = false
+    /// Shows a check mark on green.
+    pub is_done: bool = false
+    /// Fills the icon while on, for the tools that upstream calls fillable.
+    pub fills: bool = false
+    pub disabled: bool = false
+    /// Hangs a menu or popover on it, and whether that is open.
+    pub opens: Option<bool> = .None
+    pub role: Role = .Button
+    /// One of a group that the arrow keys move through.
+    pub roves: bool = false
+    pub autofocus: bool = false
+    pub drags: bool = false
+    pub w: Size = .Hug
+    /// Rounds only some corners, for buttons that meet.
+    pub radii: Option<raster.Radii> = .None
+    pub key: str = ""
+}
+
+/// How a skin is painted and measured.
+struct Dress {
+    style: Style
+    side: f64 = 0.0
+    h: f64 = 0.0
+    pad: Pad = Pad {}
+    gap: f64 = 8.0
+    icon: f64 = 16.0
+    text: Type = Type {}
+}
+
+/// Hover color of the darker buttons in dark mode, written out in upstream's styles too.
+priv const HOVER_DARK: raster.Color = raster.Color { r: 54, g: 53, b: 65, a: 255 }
+
+/// The ring upstream gives every focused `button`.
+fn Theme.focus_ring(t: Theme, look: Look) -> Look { Look { ring: t.brand_hover, ring_width: 1.0, ..look } }
+
+/// What squares of the properties panel rest on.
+fn Theme.quiet(t: Theme) -> raster.Color { if t.is_dark { t.surface_high } else { t.surface_mid } }
+fn Theme.quiet_hover(t: Theme) -> raster.Color { if t.is_dark { HOVER_DARK } else { t.surface_high } }
+
+fn Ui.dress(ui: Ui, b: ButtonStyle) -> Dress {
+    let t = ui.theme
+    let m = ui.metrics
+    let is_on = b.is_on == .Some(true)
+    let round = raster.Radii.all(8.0)
+    match b.skin {
+        .Tool => {
+            let ink = if b.disabled { t.disabled } else if is_on { t.on_primary_container } else { t.icon_fill }
+            let base = Look { ink, fill: if is_on { t.surface_primary_container } else { CLEAR } }
+            let hover = if is_on { base } else { Look { fill: t.button_hover_bg, ..base } }
+            let press = Look { border: t.button_active_border, ink: t.on_primary_container, ..hover }
+            let focus = Look { ring: t.focus_highlight, ring_width: 2.0, ..base }
+            Dress { style: Style { base, hover: .Some(hover), press: .Some(press), focus: .Some(focus), radii: round, border_width: 1.0 }, side: m.large_button, icon: m.large_icon }
+        }
+        .Panel => {
+            let c = if is_on { t.surface_primary_container } else { t.quiet() }
+            let base = Look { fill: c, border: if is_on { c } else { CLEAR }, ink: if is_on { t.on_primary_container } else { t.on_surface }, opacity: if b.disabled { 0.5 } else { 1.0 } }
+            let hover = if is_on { base } else { Look { fill: t.quiet_hover(), ink: t.text_primary, ..base } }
+            let press = Look { border: t.button_active_border, fill: if is_on { c } else { t.button_active_bg }, ..hover }
+            Dress { style: Style { base, hover: .Some(hover), press: .Some(press), focus: .Some(t.focus_ring(base)), radii: round, border_width: 1.0 }, side: m.button, icon: m.icon }
+        }
+        .Corner => {
+            let base = Look { fill: t.surface_low, ink: t.on_surface, ring: t.surface_lowest, ring_width: 1.0 }
+            let hover = Look { fill: t.quiet_hover(), ..base }
+            let press = Look { ring: t.brand_active, ..hover }
+            Dress { style: Style { base, hover: .Some(hover), press: .Some(press), focus: .Some(t.focus_ring(base)), radii: round }, side: m.large_button, icon: m.large_icon, pad: Pad.xy(10.0, 0.0), text: Type { size: 14.0 } }
+        }
+        .Plain => {
+            let base = Look { ink: if b.disabled { t.disabled } else if is_on { t.primary } else { t.icon_fill } }
+            let open = b.opens == .Some(true)
+            let hover = Look { fill: t.button_hover_bg, ..base }
+            let press = Look { ring: t.button_active_border, ring_width: -1.0, ..hover }
+            let focus = Look { ring: t.brand_hover, ring_width: -1.0, ..base }
+            Dress { style: Style { base: if open { hover } else { base }, hover: .Some(hover), press: .Some(press), focus: .Some(focus), radii: round }, side: m.large_button, icon: m.large_icon, pad: Pad.xy(10.0, 0.0), text: Type { size: 14.0 } }
+        }
+        .Filled(tone) | .Outlined(tone) => ui.dress_filled(b, tone, b.skin is .Outlined(_))
+        .Action(tone) => {
+            let fill = if tone is .Some(c) { if c is .Danger { t.danger } else { t.primary } } else { CLEAR }
+            let ink = if tone is .None { t.on_surface } else if t.is_dark { t.gray_100 } else { raster.Color.WHITE }
+            let base = Look { fill, ink, border: if tone is .None { t.default_border } else { fill }, opacity: if b.disabled { 0.5 } else { 1.0 } }
+            let hover = if tone is .None { base } else { Look { fill: if tone == .Some(.Danger) { t.danger_hover } else { t.primary_darker }, border: CLEAR, ..base } }
+            let text = Type { size: 14.0, weight: .SemiBold, spacing: 0.4 }
+            Dress { style: Style { base, hover: .Some(hover), press: .Some(hover), focus: .Some(t.focus_ring(base)), radii: round, border_width: 1.0 }, h: 48.0, pad: Pad.xy(24.0, 8.0), icon: 20.0, text }
+        }
+        .Soft => {
+            let base = Look { fill: t.quiet(), border: t.quiet(), ink: t.text_primary }
+            let hover = Look { fill: t.quiet_hover(), border: t.quiet_hover(), ..base }
+            let press = Look { border: t.primary, ..hover }
+            Dress { style: Style { base, hover: .Some(hover), press: .Some(press), focus: .Some(t.focus_ring(base)), radii: round, border_width: 1.0 }, pad: Pad.xy(16.0, 10.0), text: Type { size: 12.0, weight: .SemiBold, spacing: 0.4 } }
+        }
+        .Link => {
+            let base = Look { ink: t.link }
+            let focus = t.focus_ring(base)
+            Dress { style: Style { base, hover: .Some(Look { ink: t.link_hover }), press: .Some(Look { ink: t.link_active }), focus: .Some(focus), radii: raster.Radii.all(2.0) }, text: Type { size: 14.0 } }
+        }
+    }
+}
+
+/// The three colors of a `FilledButton`: at rest, under the pointer and pressed.
+fn Theme.tones(t: Theme, tone: Tone, is_outlined: bool) -> (raster.Color, raster.Color, raster.Color) {
+    if is_outlined {
+        return match tone {
+            .Primary => (t.primary, t.brand_hover, t.brand_active)
+            .Danger => (t.danger, t.danger_hover, t.danger_active)
+            .Success => (t.success_contrast, t.success_contrast_hover, t.success_contrast_active)
+            .Muted => (t.muted, t.muted_darker, t.muted_darkest)
+            .Warning => (t.warning_dark, t.warning_darker, t.warning_darkest)
+        }
+    }
+    match tone {
+        .Primary => (t.primary, t.brand_hover, t.brand_active)
+        .Danger => (t.danger_dark, t.danger_darker, t.danger_darkest)
+        .Success => (t.success, t.success_darker, t.success_darkest)
+        .Muted => (t.gray_50, t.gray_60, t.gray_80)
+        .Warning => (t.warning_dark, t.warning_darker, t.warning_darkest)
+    }
+}
+
+fn Theme.filled_look(t: Theme, tone: Tone, is_outlined: bool, c: raster.Color, is_reached: bool) -> Look {
+    if is_outlined {
+        let ink = if !(tone is .Muted) { c } else if is_reached { t.muted_background_darker } else { t.muted_background }
+        return Look { fill: if tone is .Warning { t.input_bg } else if tone is .Muted { t.island_bg } else { CLEAR }, border: c, ink }
+    }
+    let ink = match tone {
+        .Primary => t.surface_lowest
+        .Danger => t.danger_text
+        .Success => t.success_text
+        .Muted => t.island_bg
+        .Warning => raster.Color.BLACK
+    }
+    Look { fill: c, ink }
+}
+
+fn Ui.dress_filled(ui: Ui, b: ButtonStyle, tone: Tone, is_outlined: bool) -> Dress {
+    let t = ui.theme
+    let (rest, over, down) = t.tones(tone, is_outlined)
+    let base = t.filled_look(tone, is_outlined, rest, false)
+    let hover = t.filled_look(tone, is_outlined, over, true)
+    let press = t.filled_look(tone, is_outlined, down, true)
+    if b.disabled { base = if is_outlined { Look { border: t.surface_high, ink: t.surface_high, ..base } } else { Look { fill: t.surface_low, ink: t.gray_40 } } }
+    if b.is_done { base = Look { fill: t.success, ink: t.success_text } }
+    if b.is_done || b.is_busy { hover = base }
+    if b.is_done || b.is_busy { press = base }
+    let is_square = b.icon is .Some(_) && b.label.is_empty()
+    let style = Style { base, hover: .Some(hover), press: .Some(press), focus: .Some(t.focus_ring(base)), radii: raster.Radii.all(8.0), border_width: 1.0, ease: 150.0 }
+    let h = if b.is_large { 48.0 } else { 40.0 }
+    Dress {
+        style
+        h
+        side: if is_square && b.is_large { 48.0 } else { 0.0 }
+        pad: Pad.xy(if is_square { 12.0 } else if b.is_large { 24.0 } else { 16.0 }, 8.0)
+        gap: if b.is_large { 12.0 } else { 8.0 }
+        icon: 20.0
+        text: Type { size: if b.is_large { 14.0 } else { 12.0 }, weight: .SemiBold, spacing: 0.4 }
+    }
+}
+
+/// A button. Its `name` tells it apart, is shown when it has neither icon nor label, and is what assistive technology
+/// reads out. Returns whether it was clicked.
+pub fn Ui.button(mut ui: Ui, name: str, b: ButtonStyle = ButtonStyle {}) -> bool {
+    let dress = ui.dress(b)
+    if b.radii is .Some(r) { dress.style.radii = r }
+    let label = if b.icon is .None && b.label.is_empty() { name } else { b.label }
+    let is_text = !label.is_empty()
+    let is_square = !is_text && dress.side > 0.0
+    let outer = Box {
+        key: b.key.clone()
+        name: name.clone()
+        role: if b.skin is .Link && b.role is .Button { .Link } else { b.role }
+        w: if is_square && b.w is .Hug { .Px(dress.side) } else { b.w }
+        h: if is_square && dress.h == 0.0 { .Px(dress.side) } else if dress.side > 0.0 && dress.h == 0.0 { .Px(dress.side) } else { .Hug }
+        min_h: dress.h
+        pad: if is_square { Pad {} } else { dress.pad }
+        gap: dress.gap
+        justify: .Center
+        style: .Some(dress.style)
+        cursor: if b.disabled && (b.skin is .Filled(_) || b.skin is .Outlined(_)) { .NotAllowed } else { .Default }
+    }
+    let c = Control { disabled: b.disabled || b.is_busy, checked: b.is_on, opens: b.opens, roves: b.roves, autofocus: b.autofocus, drags: b.drags }
+    let at = ui.begin_control(outer, c)
+    let is_covered = b.is_busy || b.is_done
+    if b.icon is .Some(icon) { if !is_covered { ui.icon(icon, size: dress.icon, is_filled: b.fills && b.is_on == .Some(true)) } }
+    if is_text {
+        // The words keep their room under the spinner.
+        let t = dress.text
+        let ink = if is_covered { dress.style.base.fill } else { CLEAR }
+        ui.text(label, size: t.size, weight: t.weight, spacing: t.spacing, line: t.line, ink: ink, ellipsis: true, is_hidden: label == name)
+    }
+    if b.is_busy { ui.spinner(19.2, dress.style.base.ink, .Some(Pin {})) }
+    if b.is_done {
+        ui.row(pin: .Some(Pin {}), style: .Some(Style { enter: .Bounce })) { ui => ui.icon(Icon.TablerCheck, size: 20.0) }
+    }
+    if !b.keybinding.is_empty() {
+        let ink = if b.disabled { ui.theme.disabled } else if b.is_on == .Some(true) { ui.theme.on_primary_container } else { ui.theme.keybinding }
+        ui.text(b.keybinding, size: 10.0, ink: ink, pin: .Some(Pin { r: 2.0, b: 1.0 }), is_hidden: true)
+    }
+    ui.end_control(at)
+}
+
+/// Swaps the style of a box that has none of its own.
+priv fn styled(move b: Box, style: Style, pad: Pad) -> Box {
+    if b.style is .Some(_) { return b }
+    let pad = if b.pad == (Pad {}) { pad } else { b.pad }
+    Box { style: .Some(style), pad, is_solid: true, ..b }
+}
+
+fn Theme.island(t: Theme) -> Style { Style { base: Look { fill: t.island_bg }, radii: raster.Radii.all(8.0), shadow: .Island } }
+
+/// The white panels everything sits on. Children go below each other.
+pub fn Ui.island(mut ui: Ui, move b: Box = Box {}, body: (mut Ui) -> ()) {
+    let look = ui.theme.island()
+    ui.column(styled(move b, look, Pad.all(4.0)), body)
+}
+
+pub struct Divider {
+    pub length: Size = .Fill
+    /// Between the things of a row, as opposed to those of a column.
+    pub is_upright: bool = false
+    /// Kept free on both sides.
+    pub margin: f64 = 0.0
+}
+
+/// A line between groups.
+pub fn Ui.separator(mut ui: Ui, d: Divider = Divider {}) {
+    let look = Style.fill(ui.theme.default_border, 0.0)
+    if d.is_upright {
+        ui.row(h: d.length, pad: Pad.xy(d.margin, 0.0), role: .Separator) { ui => ui.block(w: .Px(1.0), h: .Fill, style: .Some(look)) }
+        return
+    }
+    ui.row(w: d.length, pad: Pad.xy(0.0, d.margin), role: .Separator) { ui => ui.block(w: .Fill, h: .Px(1.0), style: .Some(look)) }
+}
+
+/// How a key is drawn.
+@derive(Copy, Eq)
+pub enum Keycap {
+    /// A thin frame, in the hint under the toolbar.
+    Hint
+    /// A filled cap, in the help dialog.
+    Help
+    /// A small cap, in the command palette.
+    Small
+}
+
+/// The keys of a shortcut as upstream writes it, `Ctrl+Shift+E`, each in its own cap.
+pub fn Ui.kbd(mut ui: Ui, shortcut: str, cap: Keycap = .Help) {
+    let t = ui.theme
+    ui.row(gap: 4.0, role: .Group, name: shortcut.clone()) { ui =>
+        for key in keys_of(shortcut) {
+            match cap {
+                .Hint => {
+                    let look = Style { base: Look { border: t.gray_40, ink: t.gray_40 }, radii: raster.Radii.all(4.0), border_width: 1.0 }
+                    ui.row(pad: Pad.xy(3.0, 1.0), style: .Some(look)) { ui => ui.text(key, size: 10.0, family: CODE, is_hidden: true) }
+                }
+                .Help => ui.row(pad: Pad.all(8.0), style: .Some(Style.fill(t.primary_light, 6.0))) { ui => ui.text(key, size: 10.0, line: 10.0, is_hidden: true) }
+                .Small => ui.row(pad: Pad.xy(4.0, 0.0), h: .Px(16.0), style: .Some(Style.fill(t.primary_light, 4.0))) { ui => ui.text(key, size: 10.0, is_hidden: true) }
+            }
+        }
+    }
+}
+
+/// The bundled family for `monospace`.
+priv const CODE: u32 = 3
+
+/// `Ctrl++` is Ctrl and plus.
+priv fn keys_of(shortcut: str) -> Vec<str> {
+    let keys: Vec<str> = []
+    let key = ""
+    for i in 0..shortcut.len() {
+        let c = shortcut[i..std.text.next_grapheme(shortcut, i)]
+        if c == "+" && !key.is_empty() {
+            keys.push(key)
+            key = ""
+        } else {
+            key.push(c)
+        }
+    }
+    if !key.is_empty() { keys.push(key) }
+    keys
+}

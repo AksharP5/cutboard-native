@@ -74,6 +74,8 @@ pub struct Ui {
 
     // What the pointer and the keyboard are doing.
     priv signals: Vec<Signal> = []
+    /// What a description did to other controls, for them to hear in the next one.
+    priv later: Vec<Signal> = []
     priv was_heard: bool = false
     priv is_dirty: bool = true
     priv must_layout: bool = true
@@ -96,6 +98,13 @@ pub struct Ui {
     priv tip_due: f64 = 0.0
     priv tip_shown: u64 = 0
     priv warm_until: f64 = std.f64.NEG_INFINITY
+    /// The items whose submenu is open, and the way there.
+    priv submenus: Vec<u64> = []
+    priv grace: Option<Grace> = .None
+    /// Whether the menu described now has the smaller rows of a context menu.
+    priv is_compact: bool = false
+    /// An item whose submenu gets the focus when it opens.
+    priv to_enter: u64 = 0
     priv typed: str = ""
     priv typed_until: f64 = std.f64.NEG_INFINITY
 }
@@ -125,13 +134,14 @@ pub fn Ui.frame(mut ui: Ui, screen: Screen, now: f64, mut fonts: typeface.Fonts,
         ui.damage.clear()
         ui.damage.push(geo.Bounds { x1: 0.0, y1: 0.0, x2: screen.w, y2: screen.h })
     }
-    // Twice settles what a click changed, and once more what only the new layout tells, as which rows are in view.
-    for _ in 0..4 {
+    // Again after what was heard, and once more for what only the new layout tells, as which rows are in view.
+    for pass in 0..6 {
         ui.is_dirty = false
         ui.describe_once(describe)
         let was_heard = ui.was_heard
         ui.signals.clear()
-        if was_heard { continue }
+        std.mem.swap(mut ui.signals, mut ui.later)
+        if (was_heard || !ui.signals.is_empty()) && pass < 5 { continue }
         ui.settle(mut fonts)
         if !ui.is_dirty { break }
     }
@@ -158,6 +168,7 @@ fn Ui.describe_once(mut ui: Ui, describe: (mut Ui) -> ()) {
     ui.watched.clear()
     ui.ids.clear()
     ui.open.clear()
+    ui.is_compact = false
     ui.was_heard = false
     for timer in mut ui.timers { timer.is_wanted = false }
     for field in mut ui.fields { field.is_wanted = false }

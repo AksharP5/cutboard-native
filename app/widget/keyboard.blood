@@ -27,6 +27,7 @@ fn Ui.on_key(mut ui: Ui, k: Key) -> Route {
     if is_typing && ui.field_key(k) { return .Ui }
     if ui.run_binding(press_hash(k)) { return .Ui }
     if k.key == "Escape" && ui.dismiss_top() { return .Ui }
+    if ui.menu_key(k) { return .Ui }
     let is_modal = ui.has_modal()
     if k.key == "Tab" && k.mods.is_plain() {
         if ui.focus == 0 && ui.trap() is .None { return .Canvas }
@@ -55,8 +56,10 @@ fn Ui.on_key(mut ui: Ui, k: Key) -> Route {
             }
         }
     }
-    if is_modal { .Ui } else { .Canvas }
+    if is_modal || k.mods.is_plain() && ui.is_in_menu() { .Ui } else { .Canvas }
 }
+
+fn Ui.is_in_menu(ui: Ui) -> bool { if ui.trap() is .Some(i) { ui.nodes[i].role is .Menu } else { false } }
 
 /// Hands a key to the innermost box around the focus that asked for it.
 fn Ui.run_binding(mut ui: Ui, hash: u64) -> bool {
@@ -101,6 +104,7 @@ pub fn Ui.set_focus(mut ui: Ui, id: u64, is_visible: bool) {
         ui.reveal(id)
         ui.aim_tip()
     }
+    ui.settle_submenus()
 }
 
 /// Moves the focus to the next control, or the one before, as Tab does.
@@ -194,7 +198,7 @@ fn Ui.rove(mut ui: Ui, i: u64, k: Key) -> bool {
         return false
     }
     let id = ui.nodes[items[to]].id
-    ui.set_focus(id, true)
+    if is_menu { ui.point_at_item(items[to]) } else { ui.set_focus(id, true) }
     if ui.nodes[group].role is .RadioGroup || ui.nodes[group].role is .TabList { ui.signals.push(Signal { id, act: .Click { count: 1, mods: k.mods } }) }
     true
 }

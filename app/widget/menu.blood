@@ -1,0 +1,290 @@
+/// Menus: dropdowns, context menus and what opens beside their items.
+///
+/// The pointer and the keyboard share one place in a menu, as in upstream's: resting on an item moves the focus
+/// there, so the arrow keys go on from it.
+namespace widget
+
+pub struct MenuStyle {
+    pub name: str = ""
+    pub side: Side = .Below
+    pub align: Align = .Start
+    pub gap: f64 = 8.0
+    pub shift: f64 = 0.0
+    pub min_w: f64 = 0.0
+    pub max_w: f64 = 320.0
+}
+
+pub struct MenuItem {
+    pub icon: Option<Icon> = .None
+    pub shortcut: str = ""
+    /// Items that can be ticked. The tick is where the icon would be, or at the end in a context menu, where every
+    /// item should then have one or the other.
+    pub is_on: Option<bool> = .None
+    /// The current one of several, or the one to notice.
+    pub is_selected: bool = false
+    /// In the color of danger.
+    pub is_danger: bool = false
+    /// In the primary color and bold.
+    pub is_promoted: bool = false
+    pub disabled: bool = false
+    /// Leaves the menu open when clicked.
+    pub stays: bool = false
+    pub key: str = ""
+}
+
+/// A menu that hangs on the control `anchor`. Clicking an item closes it.
+pub fn Ui.menu(mut ui: Ui, mut open: bool, anchor: u64, m: MenuStyle, body: (mut Ui) -> ()) {
+    let f = Float { anchor, side: m.side, align: m.align, gap: m.gap, shift: m.shift, margin: 0.0, z: 5 }
+    ui.menu_box(mut open, f, m.name, m.min_w, m.max_w, "menu", false, body)
+}
+
+/// A menu at the pointer, open while `at` is there.
+pub fn Ui.context_menu(mut ui: Ui, mut at: Option<geo.Point>, name: str, body: (mut Ui) -> ()) {
+    let p = at ?? return
+    let open = true
+    let x = if ui.is_rtl { ui.screen.w - p.x } else { p.x }
+    let f = Float { x, y: p.y, side: .Right, gap: 2.0, margin: 8.0, z: 6 }
+    ui.menu_box(mut open, f, name, 0.0, ui.screen.w - 16.0, "context ${p.x}:${p.y}", true, body)
+    if !open { at = .None }
+}
+
+fn Ui.menu_box(mut ui: Ui, mut open: bool, f: Float, name: str, min_w: f64, max_w: f64, key: str, is_compact: bool, body: (mut Ui) -> ()) {
+    let look = ui.theme.island()
+    if ui.theme.is_dark { look.base = Look { ring: raster.Color.rgba(0, 0, 0, 38), ring_width: 1.0, ..look.base } }
+    let most = if is_compact { ui.screen.h - 16.0 } else { ui.screen.h - ui.metrics.margin * 2.0 - 36.0 }
+    let b = Box { key: key.clone(), min_w, max_w, max_h: most, style: .Some(look), role: .Menu, name: name.clone() }
+    let before = ui.is_compact
+    ui.is_compact = is_compact
+    ui.float(mut open, f, b) { ui => ui.scroll(Box { key: "items", w: .Fill, pad: Pad.all(8.0), gap: 1.0, shrink: true }, false, body) }
+    ui.is_compact = before
+}
+
+/// The menu around whatever is described now that no other menu is around.
+fn Ui.root_menu(ui: Ui) -> Option<u64> {
+    for o in ui.open {
+        let node = ui.nodes[o.at.to_u64()]
+        if node.role is .Menu { return .Some(node.id) }
+    }
+    .None
+}
+
+/// Closes the menu around what is described now.
+pub fn Ui.close_menu(mut ui: Ui) { if ui.root_menu() is .Some(id) { ui.later.push(Signal { id, act: .Dismiss }) } }
+
+fn Ui.item_style(ui: Ui, m: MenuItem) -> Style {
+    let t = ui.theme
+    let base = Look {
+        fill: if m.is_selected { t.primary_light } else { CLEAR }
+        ink: if m.is_danger { if t.is_dark { t.danger } else { t.danger_darkest } } else if m.is_promoted { t.primary } else { t.on_surface }
+        opacity: if m.disabled { 0.5 } else { 1.0 }
+    }
+    let over = if !m.is_danger { t.button_hover_bg } else if t.is_dark { t.danger_dark } else { t.danger_background }
+    let hover = Look { fill: over, ..base }
+    let press = Look { ring: if m.is_danger { base.ink } else { t.brand_active }, ring_width: 1.0, ..hover }
+    Style { base, hover: .Some(hover), press: .Some(press), focus: .Some(hover), radii: raster.Radii.all(6.0) }
+}
+
+fn Ui.begin_item(mut ui: Ui, name: str, m: MenuItem, opens: Option<bool>) -> u32 {
+    let is_compact = ui.is_compact
+    let look = ui.item_style(m)
+    if opens == .Some(true) { if look.hover is .Some(over) { look.base = over } }
+    let b = Box {
+        key: m.key.clone()
+        name: name.clone()
+        role: if m.is_on is .Some(_) { .MenuItemCheckbox } else { .MenuItem }
+        w: .Fill
+        h: .Px(if is_compact { 28.0 } else { ui.metrics.button })
+        pad: Pad.xy(8.0, 0.0)
+        gap: 10.0
+        style: .Some(look)
+    }
+    let at = ui.begin_control(b, Control { disabled: m.disabled, checked: m.is_on, roves: true, opens })
+    let ink = if m.is_selected { ui.theme.primary_darker } else { CLEAR }
+    let front: Option<Icon> = if m.is_on == .Some(true) && !is_compact { .Some(Icon.TablerCheck) } else { m.icon }
+    if front is .Some(icon) {
+        ui.icon(icon, size: 16.0, ink: ink)
+    } else if is_compact || m.is_on is .Some(_) {
+        ui.block(w: .Px(16.0), h: .Px(16.0))
+    }
+    ui.text(name, size: if is_compact { 13.0 } else { 14.0 }, weight: if m.is_promoted { .Bold } else { .Regular }, ellipsis: true, grow: 1.0, is_hidden: true)
+    if !m.shortcut.is_empty() {
+        let ink = if m.is_danger { ui.theme.on_surface } else { CLEAR }
+        let look = Style { base: Look { opacity: 0.5, ink } }
+        ui.row(style: .Some(look), pad: Pad { l: if is_compact { 24.0 } else { 0.0 } }) { ui =>
+            ui.text(m.shortcut, size: if is_compact { 12.0 } else { 14.0 }, weight: if m.is_promoted { .Bold } else { .Regular })
+        }
+    }
+    if is_compact && m.is_on is .Some(on) {
+        ui.row(w: .Px(18.0), pad: Pad { l: 2.0 }) { ui => if on { ui.icon(Icon.TablerCheck) } }
+    }
+    at
+}
+
+/// A line of a menu. Returns whether it was chosen.
+pub fn Ui.menu_item(mut ui: Ui, name: str, m: MenuItem = MenuItem {}) -> bool {
+    let at = ui.begin_item(name, m, .None)
+    let is_chosen = ui.end_control(at)
+    if is_chosen && !m.stays { ui.close_menu() }
+    is_chosen
+}
+
+pub fn Ui.menu_separator(mut ui: Ui) { ui.separator(margin: 6.0) }
+
+/// A line for something other than an item, such as a label with a switch of choices behind it.
+pub fn Ui.menu_row(mut ui: Ui, icon: Option<Icon>, label: str, body: (mut Ui) -> ()) {
+    ui.row(w: .Fill, h: .Px(ui.metrics.button), pad: Pad.xy(8.0, 0.0), gap: 10.0) { ui =>
+        if icon is .Some(i) { ui.icon(i) }
+        ui.text(label, ellipsis: true, grow: 1.0)
+        body(mut ui)
+    }
+}
+
+/// The title of a group of items.
+pub fn Ui.menu_title(mut ui: Ui, title: str) {
+    ui.row(pad: Pad.xy(0.0, 10.0)) { ui => ui.text(title, weight: .Medium, role: .Heading) }
+}
+
+/// Milliseconds the pointer rests on an item before what is behind it opens.
+priv const SUBMENU_DELAY: f64 = 100.0
+
+/// An item that opens another menu beside it.
+pub fn Ui.submenu(mut ui: Ui, name: str, m: MenuItem, body: (mut Ui) -> ()) {
+    let own = ui.id(if m.key.is_empty() { name } else { m.key })
+    let is_open = has_id(ui.submenus, own)
+    let at = ui.begin_item(name, m, .Some(is_open))
+    let is_compact = ui.is_compact
+    ui.row(style: .Some(Style { base: Look { opacity: 0.5 } }), pad: Pad { r: if is_compact { -4.0 } else { 0.0 } }) { ui => ui.icon(Icon.ChevronRight) }
+    let is_clicked = ui.end_control(at)
+    let id = ui.last
+    if !is_open && !m.disabled {
+        let is_due = ui.is_hovered(id) && ui.timer(id, SUBMENU_DELAY)
+        if is_clicked || is_due {
+            ui.submenus.push(id)
+            is_open = true
+        }
+    }
+    if !is_open { return }
+    let f = Float { anchor: id, side: .Right, gap: 4.0, shift: -4.0, margin: 8.0, flip: false, laps: true, dismiss: false, focus: false }
+    let stays = true
+    ui.menu_box(mut stays, f, name, 0.0, 320.0, "beside ${name}", is_compact, body)
+    ui.last = id
+}
+
+// Moving through menus
+
+/// The way out of an item that the pointer may take to the menu beside it without losing that.
+@derive(Copy)
+struct Grace { x: f64, y: f64, until: f64, area: geo.Bounds }
+
+/// How long a detour across other items is forgiven.
+priv const GRACE: f64 = 300.0
+
+fn Ui.submenu_box(ui: Ui, trigger: u64) -> Option<u64> {
+    for o in ui.opened { if o.anchor == trigger { return ui.index(o.id) } }
+    .None
+}
+
+/// Whether the pointer is on its way to an open submenu.
+fn Ui.is_in_grace(ui: Ui, p: geo.Point) -> bool {
+    let g = ui.grace ?? return false
+    if ui.now > g.until { return false }
+    let is_right = g.area.x1 >= g.x
+    let near = if is_right { g.area.x1 } else { g.area.x2 }
+    let far = if is_right { g.area.x2 } else { g.area.x1 }
+    let start = geo.pt(g.x + (if is_right { -5.0 } else { 5.0 }), g.y)
+    in_polygon([start, geo.pt(near, g.area.y1), geo.pt(far, g.area.y1), geo.pt(far, g.area.y2), geo.pt(near, g.area.y2)], p)
+}
+
+priv fn in_polygon(ring: [geo.Point], p: geo.Point) -> bool {
+    let is_in = false
+    for i in 0..ring.len() {
+        let a = ring[i]
+        let b = ring[(i + 1) % ring.len()]
+        if (a.y > p.y) != (b.y > p.y) && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x { is_in = !is_in }
+    }
+    is_in
+}
+
+/// Has the focus follow the pointer from item to item.
+fn Ui.follow_pointer(mut ui: Ui, p: geo.Point, before: Vec<u64>) {
+    let root = ui.trap() ?? return
+    if !(ui.nodes[root].role is .Menu) { return }
+    for s in ui.submenus {
+        if has_id(before, s) && !has_id(ui.hover, s) {
+            if ui.submenu_box(s) is .Some(i) { ui.grace = .Some(Grace { x: p.x, y: p.y, until: ui.now + GRACE, area: ui.places[i].rect() }) }
+        }
+    }
+    if ui.is_in_grace(p) { return }
+    let hit = ui.hit(p) ?? {
+        ui.set_focus(0, false)
+        return
+    }
+    for id in ui.hover {
+        let i = ui.index(id) ?? continue
+        let node = ui.nodes[i]
+        if node.has(ROVING) && !node.has(DISABLED) {
+            if ui.focus != id { ui.set_focus(id, false) }
+            return
+        }
+        // A field or a switch in a menu keeps what it has.
+        if !node.has(ROVING) { return }
+    }
+    for s in ui.submenus { if ui.submenu_box(s) is .Some(i) { if ui.is_within(hit, i) { return } } }
+    if ui.focused_field() is .None { ui.set_focus(0, false) }
+}
+
+/// Closes what is open beside items that no longer have the focus.
+fn Ui.settle_submenus(mut ui: Ui) {
+    let k = ui.submenus.len()
+    while k > 0 {
+        k -= 1
+        let s = ui.submenus[k]
+        if ui.focus == s { continue }
+        if ui.submenu_box(s) is .Some(box) && ui.index(ui.focus) is .Some(i) { if ui.is_within(i, box) { continue } }
+        let _ = ui.submenus.swap_remove(k) ?? s
+        ui.is_dirty = true
+    }
+}
+
+/// The keys of the menu that is open.
+fn Ui.menu_key(mut ui: Ui, k: Key) -> bool {
+    let root = ui.trap() ?? return false
+    if !(ui.nodes[root].role is .Menu) || !k.mods.is_plain() { return false }
+    let ahead = if ui.is_rtl { "ArrowLeft" } else { "ArrowRight" }
+    let behind = if ui.is_rtl { "ArrowRight" } else { "ArrowLeft" }
+    let i = ui.index(ui.focus) ?? {
+        let items = ui.group_items(root)
+        if items.is_empty() { return true }
+        let to = if k.key == "ArrowDown" || k.key == "Home" { 0 } else if k.key == "ArrowUp" || k.key == "End" { items.len() - 1 } else if is_single(k.key) && k.key != " " {
+            ui.typeahead(items, items.len() - 1, k.key) ?? return true
+        } else {
+            return true
+        }
+        ui.point_at_item(items[to])
+        return true
+    }
+    let node = ui.nodes[i]
+    if node.role is .MenuItem && node.has(HAS_POPUP) && !node.has(DISABLED) && (k.key == ahead || k.key == "Enter" || k.key == " ") {
+        if !has_id(ui.submenus, node.id) { ui.submenus.push(node.id) }
+        ui.to_enter = node.id
+        ui.is_dirty = true
+        return true
+    }
+    if k.key == behind {
+        let menu = ui.group_of(i) ?? return false
+        if ui.nodes[menu].afloat is .Some(a) {
+            if a.anchor != 0 && has_id(ui.submenus, a.anchor) {
+                if ui.index(a.anchor) is .Some(trigger) { ui.point_at_item(trigger) }
+                return true
+            }
+        }
+    }
+    k.key == "Tab"
+}
+
+/// Moves the keyboard to an item. The pointer counts again once it moves.
+fn Ui.point_at_item(mut ui: Ui, i: u64) {
+    ui.pointer = .None
+    ui.set_hover([])
+    ui.set_focus(ui.nodes[i].id, true)
+}
