@@ -140,23 +140,20 @@ priv fn lookup_digest(d: [u8], at: u64, is_gpos: bool) -> Digest {
     digest
 }
 
-/// The language system for a script, falling back to the table's default script and then to Latin.
-priv fn language_system(d: [u8], table: u64, tags: [u32]) -> u64 {
+/// The language system a script uses when no language is asked for, 0 when it has none.
+priv fn language_system(d: [u8], table: u64, script_tag: u32) -> u64 {
     let list = table + off16(d, table + 4)
-    for wanted in tags {
-        for i in 0..off16(d, list) {
-            let record = list + 2 + 6 * i
-            if be32(d, record) != wanted { continue }
-            let script = list + off16(d, record + 4)
-            let default = off16(d, script)
-            if default != 0 { return script + default }
-            if be16(d, script + 2) > 0 { return 0 }
-        }
+    for i in 0..off16(d, list) {
+        let record = list + 2 + 6 * i
+        if be32(d, record) != script_tag { continue }
+        let script = list + off16(d, record + 4)
+        let default = off16(d, script)
+        return if default != 0 { script + default } else { 0 }
     }
     0
 }
 
-/// Which of `tags` the table has a script for; 0 when none.
+/// Whether the table has a script of this name.
 priv fn has_script(d: [u8], table: Table, wanted: u32) -> bool {
     if !table.exists() { return false }
     let list = table.at + off16(d, table.at + 4)

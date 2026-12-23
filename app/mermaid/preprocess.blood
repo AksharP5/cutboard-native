@@ -2,7 +2,7 @@
 /// codes. Port of Pele's `preprocess.ts`.
 namespace mermaid
 
-priv struct Preprocessed {
+struct Preprocessed {
     text: str
     title: Option<str>
     config: Conf
@@ -13,7 +13,7 @@ priv struct Preprocessed {
     steps: Vec<Vec<Edit>>
 }
 
-priv struct FrontMatter { indent: str, body: str, len: u64 }
+struct FrontMatter { indent: str, body: str, len: u64 }
 
 const RE_COMMENT: str = "^\\s*%%(?!\\{)[^\\n]+\\n?"
 const RE_DIRECTIVE: str = "%{2}\\{\\s*(?:(\\w+)\\s*:|(\\w+))\\s*(?:(\\w+)|((?:(?!\\}%{2}).|\\r?\\n)*))?\\s*(?:\\}%{2})?"
@@ -33,7 +33,7 @@ priv fn remove_all(text: str, pattern: Rx, mut steps: Vec<Vec<Edit>>) -> str {
 }
 
 pub fn cleanup_comments(text: str, mut steps: Vec<Vec<Edit>>) -> str {
-    let out = if text.contains("%%") { remove_all(text, rx(RE_COMMENT, "gm"), mut steps) } else { text.clone() }
+    let out = if text.contains("%%") { remove_all(text, rx(RE_COMMENT, "gm"), mut steps) } else { text[..].clone() }
     let skip = skip_space(out, 0)
     steps.push([Edit { from: 0, to: skip, len: 0 }])
     out[skip..].clone()
@@ -93,7 +93,7 @@ priv fn match_front_matter(text: str) -> Option<FrontMatter> {
 }
 
 priv fn read_directives(text: str, mut config: Conf, mut steps: Vec<Vec<Edit>>) -> str {
-    if !text.contains("%%{") { return text.clone() }
+    if !text.contains("%%{") { return text[..].clone() }
     let pattern = rx(RE_DIRECTIVE, "i")
     let normalized = trim(text).replace("'", "\"")
     for m in pattern.find_all(normalized) {
@@ -111,7 +111,7 @@ priv fn read_directives(text: str, mut config: Conf, mut steps: Vec<Vec<Edit>>) 
 /// Quotes attribute values with `'`, so that they don't end strings.
 priv fn requote_tags(text: str) -> str {
     let last_close = if text.contains("<") { last_index_of(text, ">") } else { -1 }
-    if last_close <= 0 { return text.clone() }
+    if last_close <= 0 { return text[..].clone() }
     let end = last_close.to_u64() + 1
     let b: [u8] = text
     let out = ""
@@ -212,7 +212,7 @@ priv fn drop_color_semicolons(text: str, keyword: str, mut steps: Vec<Vec<Edit>>
 
 /// Hides `#name;` entity codes behind placeholder characters, so that `#` and `;` survive parsing.
 priv fn encode_entities(source: str, mut steps: Vec<Vec<Edit>>) -> str {
-    if !source.contains("#") { return source.clone() }
+    if !source.contains("#") { return source[..].clone() }
     let text = drop_color_semicolons(drop_color_semicolons(source, "style", mut steps), "classDef", mut steps)
     let b: [u8] = text
     let edits: Vec<Edit> = []

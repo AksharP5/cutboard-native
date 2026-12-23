@@ -1,0 +1,304 @@
+/// Which addresses a diagram may link to, and how they are written. Port of Pele's `util/url.ts`, with the part of the URL
+/// standard that `new URL(...).toString()` does there.
+namespace mermaid
+
+const BLANK_URL: str = "about:blank"
+const RE_CTRL: str = "[\\u0000-\\u001F\\u007F-\\u009F\\u2000-\\u200D\\uFEFF\\uFFFE\\uFFFF]"
+
+priv fn hex_value(c: u8) -> u8 { if c <= '9' { c - '0' } else { (c | 32) - 'a' + 10 } }
+
+/// Percent escapes as bytes; whether every escape was complete.
+priv fn percent_decode(text: str, mut whole: bool) -> Vec<u8> {
+    let b: [u8] = text
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '%' && is_hex(at(b, i + 1)) && is_hex(at(b, i + 2)) {
+            out.push(hex_value(b[i + 1]) * 16 + hex_value(b[i + 2]))
+            i += 3
+            continue
+        }
+        if b[i] == '%' { whole = false }
+        out.push(b[i])
+        i += 1
+    }
+    out
+}
+
+/// `decodeURIComponent`, the text itself when that throws.
+priv fn decode_uri(uri: str) -> str {
+    if !uri.contains("%") { return uri[..].clone() }
+    let whole = true
+    let bytes = percent_decode(uri, mut whole)
+    let text = try std.text.from_utf8(bytes)
+    if text is .Ok(s) && whole { s.clone() } else { uri[..].clone() }
+}
+
+/// Removes control characters, entity codes and escapes that could hide a scheme, and with `percent`, percent escapes too.
+/// None for an address wrapped too many times to be a real one.
+priv fn unwrap_url(url: str, percent: bool) -> Option<str> {
+    let out = if percent { decode_uri(trim(url)) } else { trim(url) }
+    let ctrl = rx(RE_CTRL)
+    let entity = rx("&#(\\w+);?")
+    let spaces = rx("&(newline|tab);", "i")
+    let escape = rx("(\\\\|%5[cC])((%(6[eE]|72|74))|[nrt])")
+    for _ in 0..32 {
+        out = ctrl.replace_all(out, "")
+        let plain = ""
+        let last: u64 = 0
+        for m in entity.find_all(out) {
+            plain.push(out[last..m.start()])
+            let n = to_number(m.text(out, 1))
+            let code = if std.f64.is_finite(n) { (n % 65536.0).to_u32() } else { 0 }
+            if code < 0xd800 || code > 0xdfff { std.text.push_scalar(mut plain, code) }
+            last = m.end()
+        }
+        plain.push(out[last..])
+        out = trim(escape.replace_all(ctrl.replace_all(spaces.replace_all(plain, ""), ""), ""))
+        if percent { out = decode_uri(out) }
+        if !(ctrl.test(out) || entity.test(out) || spaces.test(out) || escape.test(out)) { return .Some(out) }
+    }
+    .None
+}
+
+/// Punycode for one label of a host name.
+priv fn punycode(label: str) -> str {
+    let points: Vec<u32> = []
+    let b: [u8] = label
+    let out = "xn--"
+    let i: u64 = 0
+    let basic: u32 = 0
+    while i < b.len() {
+        let c = cell(b, i)
+        points.push(c.c)
+        if c.c < 128 {
+            std.text.push_scalar(mut out, c.c)
+            basic += 1
+        }
+        i += c.len
+    }
+    if basic > 0 { out.push("-") }
+    let n: u32 = 128
+    let delta: u32 = 0
+    let bias: u32 = 72
+    let handled = basic
+    while handled.to_u64() < points.len() {
+        let m: u32 = 0x10ffff
+        for p in points { if p >= n && p < m { m = p } }
+        delta += (m - n) * (handled + 1)
+        n = m
+        for p in points {
+            if p < n { delta += 1 }
+            if p != n { continue }
+            let q = delta
+            let k: u32 = 36
+            while true {
+                let t: u32 = if k <= bias { 1 } else if k >= bias + 26 { 26 } else { k - bias }
+                if q < t { break }
+                push_puny_digit(mut out, t + (q - t) % (36 - t))
+                q = (q - t) / (36 - t)
+                k += 36
+            }
+            push_puny_digit(mut out, q)
+            delta = if handled == basic { delta / 700 } else { delta / 2 }
+            delta += delta / (handled + 1)
+            let shift: u32 = 0
+            while delta > 455 {
+                delta /= 35
+                shift += 36
+            }
+            bias = shift + 36 * delta / (delta + 38)
+            delta = 0
+            handled += 1
+        }
+        delta += 1
+        n += 1
+    }
+    out
+}
+
+priv fn push_puny_digit(mut out: str, d: u32) { std.text.push_scalar(mut out, if d < 26 { d + 'a' } else { d - 26 + '0' }) }
+
+/// A number in an IPv4 address, none when it isn't one.
+priv fn ipv4_number(part: str) -> Option<u64> {
+    let b: [u8] = part
+    if b.is_empty() { return .None }
+    let base: u64 = 10
+    let from: u64 = 0
+    if b.len() >= 2 && b[0] == '0' {
+        base = if b[1] | 32 == 'x' { 16 } else { 8 }
+        from = if base == 16 { 2 } else { 1 }
+    }
+    let n: u64 = 0
+    for i in from..b.len() {
+        if !is_hex(b[i]) || hex_value(b[i]).to_u64() >= base { return .None }
+        n = std.num.min<u64>(n * base + hex_value(b[i]).to_u64(), 0xffff_ffff_ffff)
+    }
+    .Some(n)
+}
+
+/// The host as it is written in an address, empty when it isn't one.
+priv fn parse_host(raw: str) -> str {
+    let whole = true
+    let bytes = percent_decode(raw, mut whole)
+    let text = try std.text.from_utf8(bytes)
+    let .Ok(decoded) = text else { return "" }
+    let folded = ""
+    let i: u64 = 0
+    while i < decoded.len() {
+        let c = cell(decoded, i)
+        i += c.len
+        if c.c == 0xad || c.c == 0x200b { continue }
+        let mapped = if c.c >= 0xff01 && c.c <= 0xff5e { c.c - 0xfee0 } else if c.c == 0x3002 { '.' } else { c.c }
+        std.text.push_scalar(mut folded, mapped)
+    }
+    let labels = split(std.text.lower(folded), ".")
+    for i in 0..labels.len() {
+        let ascii = true
+        let b: [u8] = labels[i]
+        for c in b {
+            if c >= 128 { ascii = false }
+            if c <= 32 || c == 127 || has_byte("#/:<>?@[\\]^|%", c) { return "" }
+        }
+        if !ascii { labels[i] = punycode(labels[i]) }
+    }
+    let host = join(labels, ".")
+    if host.is_empty() { return "" }
+    if labels.len() > 1 && labels[labels.len() - 1].is_empty() { labels.truncate(labels.len() - 1) }
+    let last = labels[labels.len() - 1].clone()
+    let digits = !last.is_empty()
+    let l: [u8] = last
+    for c in l { if !is_digit(c) { digits = false } }
+    if !digits && ipv4_number(last) is .None { return host }
+    if labels.len() > 4 { return "" }
+    let address: u64 = 0
+    for i in 0..labels.len() {
+        let n = ipv4_number(labels[i])
+        let .Some(v) = n else { return "" }
+        if i + 1 < labels.len() {
+            if v > 255 { return "" }
+            address |= v << (24 - 8 * i.to_u32())
+        } else {
+            if v >= 1 << (8 * (5 - labels.len()).to_u32()) { return "" }
+            address |= v
+        }
+    }
+    "${address >> 24}.${address >> 16 & 255}.${address >> 8 & 255}.${address & 255}"
+}
+
+priv fn push_percent(mut out: str, text: str, set: str) {
+    let b: [u8] = text
+    for c in b {
+        if c <= 32 || c >= 127 || has_byte(set, c) {
+            out.push("%")
+            for d in [c >> 4, c & 15] { std.text.push_scalar(mut out, (if d < 10 { d + '0' } else { d + 'A' - 10 }).to_u32()) }
+        } else {
+            std.text.push_scalar(mut out, c.to_u32())
+        }
+    }
+}
+
+/// `new URL(text).toString()` for an http or https address, empty when that throws.
+priv fn normalize_url(text: str, scheme: str) -> str {
+    let s = rx("[\\t\\n\\r]").replace_all(rx("^[\\x00-\\x20]+|[\\x00-\\x20]+$$").replace_all(text, ""), "")
+    let b: [u8] = s
+    let i = index_of(s, ":").to_u64() + 1
+    while at(b, i) == '/' || at(b, i) == '\\' { i += 1 }
+    let end = i
+    while end < b.len() && b[end] != '/' && b[end] != '\\' && b[end] != '?' && b[end] != '#' { end += 1 }
+    let out = "$scheme://"
+    let user = last_index_of(s[i..end], "@")
+    if user >= 0 {
+        push_percent(mut out, s[i..i + user.to_u64()], "\"#<>?`{}/;=@[\\]^|")
+        if user > 0 { out.push("@") }
+        i += user.to_u64() + 1
+    }
+    let host = parse_host(s[i..end])
+    if host.is_empty() { return "" }
+    out.push(host)
+    let hash = index_or_end(s, "#", end)
+    let query = std.num.min<u64>(index_or_end(s, "?", end), hash)
+    let segments: Vec<str> = []
+    let parts = split(if query == end { "" } else { s[end + 1..query].clone().replace("\\", "/") }, "/")
+    for k in 0..parts.len() {
+        let folded = std.text.ascii_lower_str(parts[k]).replace("%2e", ".")
+        let last = k + 1 == parts.len()
+        if folded == ".." {
+            let _ = try segments.pop()
+            if last { segments.push("") }
+        } else if folded == "." {
+            if last { segments.push("") }
+        } else {
+            segments.push(parts[k].clone())
+        }
+    }
+    for p in segments {
+        out.push("/")
+        push_percent(mut out, p, "\"#<>?`{}^")
+    }
+    if query < hash {
+        out.push("?")
+        push_percent(mut out, s[query + 1..hash], "\"#<>'")
+    }
+    if hash < s.len() {
+        out.push("#")
+        push_percent(mut out, s[hash + 1..], "\"<>`")
+    }
+    out
+}
+
+/// Refuses the schemes that Mermaid's check of click targets refuses.
+pub fn sanitize_url(url: str) -> str {
+    if url.is_empty() { return BLANK_URL }
+    let unwrapped = unwrap_url(url, true)
+    let as_written = unwrap_url(url, false)
+    let .Some(decoded) = unwrapped else { return BLANK_URL }
+    let .Some(kept) = as_written else { return BLANK_URL }
+    if decoded.is_empty() || kept.is_empty() { return BLANK_URL }
+    if at(decoded, 0) == '.' || at(decoded, 0) == '/' { return kept.clone() }
+    let start = trim_start(decoded)
+    let m = rx("^.+(:|&colon;)", "im").find(start)
+    let .Some(f) = m else { return kept.clone() }
+    let protocol = trim(std.text.lower(f.text(start, 0)))
+    if rx("^([^\\w]*)(javascript|data|vbscript)", "im").test(protocol) { return BLANK_URL }
+    let normalized = trim_start(kept).replace("\\", "/")
+    if protocol == "http:" || protocol == "https:" {
+        let whole = normalize_url(normalized, protocol[..protocol.len() - 1])
+        return if whole.is_empty() { BLANK_URL } else { whole }
+    }
+    normalized
+}
+
+/// An address as written in a diagram: entity codes are read first, so that they can't hide a scheme.
+pub fn safe_url(url: str) -> str { sanitize_url(decode_entities(url)) }
+
+priv fn is_allowed(url: str, image: bool) -> bool {
+    if (at(url, 0) == '/' || at(url, 0) == '\\') && (at(url, 1) == '/' || at(url, 1) == '\\') { return false }
+    let m = rx("^([a-z][a-z0-9+.-]*):", "i").find(url)
+    let .Some(f) = m else { return true }
+    let scheme = std.text.ascii_lower_str(f.text(url, 1))
+    scheme == "http" || scheme == "https" || !image && (scheme == "mailto" || scheme == "tel")
+}
+
+priv fn allow_url(url: str, image: bool) -> Option<str> {
+    let decoded = unwrap_url(url, true)
+    if decoded is .Some(d) { if is_allowed(url, image) && is_allowed(d, image) { return .Some(url[..].clone()) } }
+    .None
+}
+
+/// An address that `sanitize_url` has passed, if it is relative or its scheme is one a link may use.
+pub fn link_url(url: str) -> Option<str> { allow_url(url, false) }
+pub fn image_url(url: str) -> Option<str> { allow_url(url, true) }
+
+/// Whether a name can be a link by itself.
+priv fn internal_link(name: str) -> bool {
+    let url = sanitize_url(name)
+    if url == BLANK_URL || link_url(url) is .None { return false }
+    let seen = rx("^[\\x00-\\x20]+").replace_all(rx("[\\x00-\\x08\\x0b\\x0c\\x0e-\\x1f\\x7f\\ufffe\\uffff\\t\\n\\r]").replace_all(name, ""), "")
+    link_url(seen) is .Some(_)
+}
+
+/// `body` in a link to `url`, or as it is when the address may not be linked to.
+priv fn linked(body: str, url: str, attrs: str = "") -> str {
+    if link_url(url) is .Some(href) { "<a href=\"${esc(href)}\"$attrs rel=\"noopener\">$body</a>" } else { body[..].clone() }
+}

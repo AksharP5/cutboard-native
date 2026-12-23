@@ -1,0 +1,64 @@
+/// Copies of elements and laying them out on a grid against `oracle/transform-duplicate.ts`.
+namespace shape
+
+fn strs_of(v: std.json.Value) -> Vec<str> { [if v.at_view(i) is .Some(x) { str_of(x) } else { "" } for i in 0..v.len()] }
+fn spots_of(v: std.json.Value) -> Vec<u64> { [x.to_u64() for x in nums_of(v)] }
+fn opt_str(v: std.json.Value) -> Option<str> { if v.is_null() { .None } else { .Some(str_of(v)) } }
+
+test "duplicates match upstream" {
+    provide { std.sys.SystemFs } {
+        let fixture = read_fixture("transform-duplicate")?
+        let cases = at(fixture, "cases")?
+        let r = Report {}
+        for n in 0..cases.len() {
+            let c = nth(cases, n)?
+            let before = elements_from(at(c, "before")?)?
+            let scene = model.Scene.new(before.clone())
+            let ids: Set<str> = Set.new()
+            for id in strs_of(at(c, "ids")?) { ids.insert(id.clone()) }
+            let groups: Set<str> = Set.new()
+            for id in strs_of(at(c, "groups")?) { groups.insert(id.clone()) }
+            let mode: DuplicateMode = if flag_of(at(c, "everything")?) {
+                .Everything { preserve_frame_children_order: flag_of(at(c, "preserveFrameChildrenOrder")?) }
+            } else {
+                .InPlace { ids, editing_group_id: opt_str(at(c, "editingGroupId")?), selected_group_ids: groups }
+            }
+            let out = duplicate_elements(mut scene, mode, flag_of(at(c, "randomizeSeed")?))
+            r.same_scene("left alone $n", scene, before, std.json.Value.Null, 0.0)
+            let want = at(c, "copies")?
+            r.same("copies $n", out.copies.elements.len(), want.len())
+            for k in 0..std.num.min<u64>(want.len(), out.copies.elements.len()) {
+                let expected = element_from(nth(want, k)?)?
+                expected.version_nonce = 0
+                r.same_element("copy $n $k", out.copies.elements[k], expected, .Some(nth(want, k)?), 0.0)
+            }
+            r.same("originals $n", "${out.originals}", "${spots_of(at(c, "originals")?)}")
+            let order: Vec<u64> = [match slot {
+                .Original(i) => i
+                .Copy(k) => k + 1000
+            } for slot in out.order]
+            r.same("order $n", "$order", "${spots_of(at(c, "order")?)}")
+            out.insert_into(mut scene)
+            let indices: Vec<str> = [e.index.clone() ?? "" for e in scene.elements]
+            r.same("indices $n", "$indices", "${strs_of(at(c, "indices")?)}")
+        }
+        r.verify()
+        assert cases.len() == 150
+
+        let grids = at(fixture, "grids")?
+        for n in 0..grids.len() {
+            let c = nth(grids, n)?
+            let scene = model.Scene.new(elements_from(at(c, "before")?)?)
+            let units: Vec<Vec<u64>> = []
+            for k in 0..at(c, "units")?.len() { units.push(spots_of(nth(at(c, "units")?, k)?)) }
+            let center = nums_of(at(c, "center")?)
+            let got = Got {}
+            got.points(position_elements_on_grid(scene, units, geo.pt(center[0], center[1]), num_of(at(c, "padding")?)))
+            let want: Vec<f64> = []
+            for k in 0..at(c, "out")?.len() { want.append_copy(nums_of(nth(at(c, "out")?, k)?)) }
+            r.same_numbers("grid $n", got.nums, want)
+        }
+        r.verify()
+        assert grids.len() == 60
+    }
+}

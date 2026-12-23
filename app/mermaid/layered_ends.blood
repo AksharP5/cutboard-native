@@ -1,0 +1,365 @@
+/// Where edges meet the sides of nodes, and the bends and labels brought into line with them. Port of `spread`, `alignPorts`,
+/// `alignLabels` and `settle` in Pele's `layout/layered.ts`.
+namespace mermaid
+
+/// The room between two edges that meet one side of a node, and the least that keeps their arrowheads apart.
+const PORT_PITCH: f64 = 16.0
+const MIN_PITCH: f64 = 8.0
+/// An end that cannot be brought into line leans towards where its edge goes, but keeps this far from the ends of the part of its
+/// side that edges spread along. On a narrow node that leaves it in the middle.
+const LEAN_CLEAR: f64 = 40.0
+
+/// The side of a node that edges arrive at, or the one that they leave from.
+@derive(Copy, Eq)
+enum Side { Above, Below }
+
+/// The segments that meet one side of a node.
+fn Graph.at_side(g: Graph, v: u64, side: Side) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if side == Side.Above {
+        for k in g.pred_start[v]..g.pred_start[v + 1] { out.push(g.pred[k]) }
+    } else {
+        for k in g.succ_start[v]..g.succ_start[v + 1] { out.push(g.succ[k]) }
+    }
+    out
+}
+
+/// The node at the end of a segment that is on the given side of it.
+fn Graph.node_at(g: Graph, e: u64, side: Side) -> u64 { if side == Side.Above { g.from[e] } else { g.to[e] } }
+
+/// Where a segment ends on the given side.
+fn Graph.point_at(g: Graph, xs: [f64], e: u64, side: Side) -> f64 {
+    if side == Side.Above { xs[g.from[e]] + g.from_dx[e] } else { xs[g.to[e]] + g.to_dx[e] }
+}
+
+/// What the end of a segment is to the node whose `side` it meets.
+fn Graph.end_kind(g: Graph, e: u64, side: Side) -> End { if side == Side.Above { g.to_end[e] } else { g.from_end[e] } }
+
+/// How far the ends on a side are to be apart: as shares when there is a full pitch for each, fewer when there is less room.
+priv fn end_shares(kinds: [End], tight: u8, mut room: Vec<f64>) -> f64 {
+    let total: f64 = 0.0
+    room.clear()
+    room.push(0.0)
+    for k in 1..kinds.len() {
+        let same = kinds[k] == kinds[k - 1]
+        let share: f64 = match tight {
+            0 => 1.0
+            1 => if same && kinds[k] == End.Leaves { 0.5 } else { 1.0 }
+            _ => if same { 0.0 } else { 1.0 }
+        }
+        room.push(share)
+        total += share
+    }
+    total
+}
+
+struct SideEnds { ids: Vec<u64> = [], room: Vec<f64> = [], total: f64 = 0.0 }
+
+/// The ends of edges that may move along one side of a node, ordered by their opposite nodes to avoid crossings, and the least gap
+/// before each. When there is too little room for a full pitch between each pair, the edges that leave side by side move closer
+/// together, since they have no arrowheads to keep apart. With less room still, neighbours that run the same way share a place.
+priv fn side_ends(g: Graph, v: u64, side: Side, span: f64) -> SideEnds {
+    let out = SideEnds {}
+    for e in g.at_side(v, side) { if g.end_kind(e, side) != End.Held { out.ids.push(e) } }
+    if out.ids.len() < 2 { return out }
+    sort_by_far_end(g, mut out.ids, side)
+    let kinds: Vec<End> = []
+    for e in out.ids { kinds.push(g.end_kind(e, side)) }
+    let total = end_shares(kinds, 0, mut out.room)
+    if span / total < MIN_PITCH { total = end_shares(kinds, 1, mut out.room) }
+    if span / total < MIN_PITCH { total = end_shares(kinds, 2, mut out.room) }
+    if total == 0.0 { return out }
+    let pitch = geo.js.min(PORT_PITCH, span / total)
+    for k in 1..out.room.len() { out.room[k] *= pitch }
+    out.total = total * pitch
+    out
+}
+
+/// Sorts the segments at one side of a node by the place of the node at their other end.
+priv fn sort_by_far_end(g: Graph, mut ids: Vec<u64>, side: Side) {
+    ids.sort_by { a, b =>
+        let x = g.pos[g.node_at(a, side)]
+        let y = g.pos[g.node_at(b, side)]
+        if x != y { x.cmp(y) } else { a.cmp(b) }
+    }
+}
+
+/// Gives the edges that meet one side of a node places of their own along it, around its middle.
+fn spread(mut g: Graph, nodes: [LNode]) {
+    for v in 0..g.real {
+        let span = geo.js.min(nodes[v].span, g.width[v])
+        if span <= 0.0 || nodes[v].kind != Kind.Node { continue }
+        for side in [Side.Above, Side.Below] {
+            let ends = side_ends(g, v, side, span)
+            if ends.total == 0.0 { continue }
+            let at = -ends.total / 2.0
+            for k in 0..ends.ids.len() {
+                at += ends.room[k]
+                if side == Side.Above { g.to_dx[ends.ids[k]] = at } else { g.from_dx[ends.ids[k]] = at }
+            }
+        }
+    }
+}
+
+/// The segment of an edge that reaches the next point held in place, on the way up from segment `e` or down: past the bends in
+/// ranks that hold nothing else.
+fn follow(g: Graph, e: u64, side: Side) -> u64 {
+    let at = e
+    for _ in 0..100000 {
+        let u = g.node_at(at, side)
+        if g.kind[u] != Kind.Dummy || !g.empty[g.rank[u]] { break }
+        at = if side == Side.Above { g.up(u) } else { g.down(u) }
+    }
+    at
+}
+
+/// Aligns border ports with the ends on their nodes so edges run straight across the gap. Leaves a rank alone unless every port can
+/// move without passing or meeting its neighbors.
+fn align_ports(g: Graph, mut xs: Vec<f64>) {
+    for start in [true, false] {
+        let layer = g.layer(if start { 0 } else { g.max_rank })
+        let kind = if start { Kind.StartPort } else { Kind.EndPort }
+        let to: Vec<f64> = []
+        for v in layer {
+            let side = if start { Side.Below } else { Side.Above }
+            let met = g.at_side(v, side)
+            if g.kind[v] != kind || met.len() != 1 { break }
+            let at = g.point_at(xs, follow(g, met[0], side), side)
+            if to.len() > 0 && at < to[to.len() - 1] + TWIN { break }
+            to.push(at)
+        }
+        if to.len() == 0 || to.len() != layer.len() { continue }
+        for i in 0..layer.len() { xs[layer[i]] = to[i] }
+    }
+}
+
+/// How many ends that may move along it each node has on the side its edges arrive at, and on the other.
+struct FreeEnds { above: Vec<u64>, below: Vec<u64> }
+
+fn FreeEnds.at(f: FreeEnds, v: u64, side: Side) -> u64 { if side == Side.Above { f.above[v] } else { f.below[v] } }
+
+/// An end that has a side to itself keeps to the middle; ends that share one cannot all be there, so those may move.
+fn free_ends(g: Graph) -> FreeEnds {
+    let free = FreeEnds { above: std.Vec.filled(g.n, 0), below: std.Vec.filled(g.n, 0) }
+    for e in 0..g.from.len() {
+        if g.to_end[e] != End.Held { free.above[g.to[e]] += 1 }
+        if g.from_end[e] != End.Held { free.below[g.from[e]] += 1 }
+    }
+    free
+}
+
+/// How far along the flow the handles of a plain S reach, as a share of the way it travels along it. Half gives an even S. One that
+/// runs more than eight times as far across as along turns sooner and crosses in a straighter line, down to a quarter at sixteen
+/// times.
+fn ease(across: f64, along: f64) -> f64 {
+    let wide = across.abs()
+    geo.js.max(0.25, geo.js.min(0.5, 4.0 * along.abs() / (if wide == 0.0 || wide.is_nan() { 1.0 } else { wide })))
+}
+
+/// Whether `align_labels` places a point: a label, or a bend beside something else.
+priv fn is_placed(g: Graph, v: u64) -> bool { g.kind[v] == Kind.Label || g.kind[v] == Kind.Dummy && !g.empty[g.rank[v]] }
+
+/// Where segment `e` ends on the given side, and how many ends share that side of the node there: none for a point that is not
+/// on a node.
+priv fn aim(g: Graph, nodes: [LNode], xs: [f64], free: FreeEnds, e: u64, side: Side) -> (f64, u64) {
+    let u = g.node_at(e, side)
+    let shared = if u < g.real && nodes[u].kind == Kind.Node { free.at(u, if side == Side.Above { Side.Below } else { Side.Above }) } else { 0 }
+    (g.point_at(xs, e, side), shared)
+}
+
+/// How far apart a label or bend and what is beside it in its rank must be: a full gap from a node or between two labels, half of
+/// one between a label and a line that passes it.
+priv fn clearance(g: Graph, v: u64, other: u64, opt: LayeredOptions) -> f64 {
+    let sep = opt.edge_sep
+    let gap = if g.kind[other] == Kind.Node { opt.node_sep / 2.0 + sep / 2.0 } else if g.kind[other] == g.kind[v] { sep } else { sep / 2.0 }
+    g.width[other] / 2.0 + g.width[v] / 2.0 + gap
+}
+
+/// The room the neighbours in its rank leave a label or bend.
+priv fn label_room(g: Graph, xs: [f64], v: u64, opt: LayeredOptions) -> (f64, f64) {
+    let r = g.rank[v]
+    let s = g.layer_start[r]
+    let i = s + g.pos[v]
+    let least = std.f64.NEG_INFINITY
+    let most = std.f64.INFINITY
+    if i > s { least = xs[g.order[i - 1]] + clearance(g, v, g.order[i - 1], opt) }
+    if i + 1 < g.layer_start[r + 1] { most = xs[g.order[i + 1]] - clearance(g, v, g.order[i + 1], opt) }
+    (least, most)
+}
+
+/// The place between `lo` and `hi` that is in line with one of two ends, or else nearest the first choice.
+priv fn choose_line(x: f64, up: (f64, u64), down: (f64, u64), lo: f64, hi: f64) -> f64 {
+    let up_first = if up.1 != down.1 { up.1 < down.1 } else { (up.0 - x).abs() <= (down.0 - x).abs() }
+    let first = if up_first { up.0 } else { down.0 }
+    let second = if up_first { down.0 } else { up.0 }
+    if first >= lo && first <= hi { return first }
+    if second >= lo && second <= hi { return second }
+    geo.js.max(lo, geo.js.min(hi, first))
+}
+
+/// Brings the labels and bends of each edge into line with an end of the edge, so that it runs straight from that end and turns once,
+/// at the other: with the end that has fewer edges beside it on its node, or else with the other, and as near to that as what is
+/// beside them in their ranks leaves room. Bends in ranks that hold nothing else are left to `straighten`. An edge with no one line
+/// that all of its labels and bends have room on has each brought into line with the nearest point above or below that is held in
+/// place.
+fn align_labels(g: Graph, nodes: [LNode], mut xs: Vec<f64>, free: FreeEnds, opt: LayeredOptions) {
+    let done: Vec<bool> = std.Vec.filled(g.n, false)
+    for r in 1..g.max_rank {
+        for i in g.layer_start[r]..g.layer_start[r + 1] {
+            if !is_placed(g, g.order[i]) || done[g.order[i]] { continue }
+            // The edge's labels and bends from its first node to its last, and the room they share.
+            let top = g.order[i]
+            while is_dummy(g.kind[g.from[g.up(top)]]) { top = g.from[g.up(top)] }
+            let bottom = top
+            let lo = std.f64.NEG_INFINITY
+            let hi = std.f64.INFINITY
+            let chain: Vec<u64> = []
+            let d = top
+            while is_dummy(g.kind[d]) {
+                bottom = d
+                if is_placed(g, d) {
+                    done[d] = true
+                    chain.push(d)
+                    let room = label_room(g, xs, d, opt)
+                    if room.0 > lo { lo = room.0 }
+                    if room.1 < hi { hi = room.1 }
+                }
+                d = g.to[g.down(d)]
+            }
+            if lo <= hi {
+                let up = aim(g, nodes, xs, free, g.up(top), Side.Above)
+                let down = aim(g, nodes, xs, free, g.down(bottom), Side.Below)
+                let x = choose_line(xs[chain[0]], up, down, lo, hi)
+                for v in chain { xs[v] = x }
+                continue
+            }
+            for v in chain {
+                let room = label_room(g, xs, v, opt)
+                if room.0 > room.1 { continue }
+                let up = aim(g, nodes, xs, free, follow(g, g.up(v), Side.Above), Side.Above)
+                let down = aim(g, nodes, xs, free, follow(g, g.down(v), Side.Below), Side.Below)
+                xs[v] = choose_line(xs[v], up, down, room.0, room.1)
+            }
+        }
+    }
+}
+
+/// Where the end of segment `e` on node `v` should be, from the middle of its side. The edge is followed from the segment, past the
+/// bends in ranks that hold nothing else, to where it next comes to a point that is held in place or to another node's side.
+priv fn wanted_end(g: Graph, nodes: [LNode], xs: [f64], free: FreeEnds, segment: u64, side: Side, v: u64, span: f64, again: bool) -> f64 {
+    if free.at(v, side) < 2 { return 0.0 }
+    let e = follow(g, segment, side)
+    let u = g.node_at(e, side)
+    let point = g.point_at(xs, e, side)
+    let half = span / 2.0
+    // Once the other end has its place, this one comes into line with it if it can.
+    if again && (point - xs[v]).abs() <= half + IN_LINE { return geo.js.max(-half, geo.js.min(half, point - xs[v])) }
+    // The part of the other side that its end may move along, if it may move.
+    let middle = point
+    let width: f64 = 0.0
+    let far = if side == Side.Above { Side.Below } else { Side.Above }
+    if u < g.real && nodes[u].kind == Kind.Node && g.end_kind(e, far) != End.Held && free.at(u, far) >= 2 {
+        width = geo.js.max(0.0, geo.js.min(nodes[u].span, g.width[u]))
+        if width > 0.0 { middle = xs[u] }
+    }
+    let lo = geo.js.max(xs[v] - half, middle - width / 2.0)
+    let hi = geo.js.min(xs[v] + half, middle + width / 2.0)
+    // Two sides with no part in line: the end leans towards the other, if its side is long enough.
+    if lo > hi + IN_LINE {
+        let lean = geo.js.max(0.0, half - LEAN_CLEAR)
+        return geo.js.max(-lean, geo.js.min(lean, point - xs[v]))
+    }
+    // Both ends settle on one place in the part the two sides share: nearer the middle of the narrower.
+    let place = (xs[v] * width + middle * span) / (width + span)
+    geo.js.max(lo, geo.js.min(hi, place)) - xs[v]
+}
+
+/// One side of a node with ends that may move, and every end on it. Their order and spacing stay fixed.
+struct SideRun { v: u64, side: Side, span: f64, ends: SideEnds, all: Vec<u64> }
+
+/// Ends that spacing has pushed together, and the sum of the places they want.
+@derive(Copy)
+struct Pool { sum: f64, count: u64 }
+
+/// Fits the free ends `ids[k..k + size]` between `lo` and `hi`, and says whether any moved. Isotonic fitting preserves order and
+/// spacing by pooling neighbours that are too close.
+priv fn fit_run(mut g: Graph, nodes: [LNode], xs: [f64], free: FreeEnds, run: SideRun, k: u64, size: u64, lo: f64, hi: f64, again: bool) -> bool {
+    let pools: Vec<Pool> = []
+    let before: f64 = 0.0
+    for j in 0..size {
+        if j > 0 { before += run.ends.room[k + j] }
+        pools.push(Pool { sum: wanted_end(g, nodes, xs, free, run.ends.ids[k + j], run.side, run.v, run.span, again) - before, count: 1 })
+        // Keep ends together when spacing forced them to share a place.
+        let together = j > 0 && run.ends.room[k + j] == 0.0
+        while pools.len() > 1 {
+            let top = pools[pools.len() - 1]
+            let under = pools[pools.len() - 2]
+            if !together && !(under.sum / under.count.to_f64() > top.sum / top.count.to_f64()) { break }
+            together = false
+            pools.truncate(pools.len() - 1)
+            pools[pools.len() - 1] = Pool { sum: under.sum + top.sum, count: under.count + top.count }
+        }
+    }
+    let total = before
+    let moved = false
+    let j: u64 = 0
+    before = 0.0
+    for pool in pools {
+        // Center the run if it cannot fit between held ends.
+        let level = if hi - total < lo { (lo + hi - total) / 2.0 } else { geo.js.max(lo, geo.js.min(hi - total, pool.sum / pool.count.to_f64())) }
+        for _ in 0..pool.count {
+            if j > 0 { before += run.ends.room[k + j] }
+            let e = run.ends.ids[k + j]
+            let was = if run.side == Side.Above { g.to_dx[e] } else { g.from_dx[e] }
+            if (was - level - before).abs() > 0.01 { moved = true }
+            if run.side == Side.Above { g.to_dx[e] = level + before } else { g.from_dx[e] = level + before }
+            j += 1
+        }
+    }
+    moved
+}
+
+/// Once the nodes have their places, moves an end along its side when that lets its edge run straight: when the point the edge runs
+/// to, or some part of the side it runs to, is in line with the end's own side. Any other end leans towards the point its edge runs
+/// to, where its side is long enough, and an end with a side to itself stays in the middle. On a group, the ends keep clear of the
+/// points where other edges pass through its border.
+fn settle(mut g: Graph, nodes: [LNode], xs: [f64], free: FreeEnds) {
+    let runs: Vec<SideRun> = []
+    for v in 0..g.real {
+        let span = geo.js.min(nodes[v].span, g.width[v])
+        if span <= 0.0 || nodes[v].kind != Kind.Node { continue }
+        for side in [Side.Above, Side.Below] {
+            let ends = side_ends(g, v, side, span)
+            if ends.ids.len() == 0 { continue }
+            if ends.ids.len() == 1 { ends.room = [0.0] }
+            let all = g.at_side(v, side)
+            sort_by_far_end(g, mut all, side)
+            runs.push(SideRun { v, side, span, ends, all })
+        }
+    }
+    // The ends of an edge follow each other, so the nodes are gone over until none moves: a few times at most, in practice.
+    for pass in 0..6 {
+        let moved = false
+        for run in runs {
+            let k: u64 = 0
+            let size: u64 = 0
+            let lo = -run.span / 2.0
+            for i in 0..run.all.len() + 1 {
+                let held = i < run.all.len() && g.end_kind(run.all[i], run.side) == End.Held
+                if i < run.all.len() && !held {
+                    size += 1
+                    continue
+                }
+                let place = if !held { 0.0 } else if run.side == Side.Above { g.to_dx[run.all[i]] } else { g.from_dx[run.all[i]] }
+                let hi = if held { place - PORT_PITCH } else { run.span / 2.0 }
+                if size > 0 {
+                    if fit_run(mut g, nodes, xs, free, run, k, size, lo, hi, pass > 0) { moved = true }
+                    k += size
+                    size = 0
+                }
+                if held { lo = place + PORT_PITCH }
+            }
+        }
+        if !moved { break }
+    }
+}
