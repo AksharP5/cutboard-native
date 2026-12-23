@@ -1,0 +1,373 @@
+/// The order of the nodes in each rank, with as few crossings as the sweeps find. Port of `reduceCrossings` in Pele's
+/// `layout/layered.ts`.
+namespace mermaid
+
+const MAX_SWEEPS: u64 = 24
+/// Only graphs small enough to be read node by node are swept twice and have neighbours swapped.
+const SMALL_GRAPH: u64 = 600
+
+/// What counting crossings needs, worked out once.
+struct Crosser {
+    /// With offsets, edges that reach one node at different offsets take separate places along it.
+    offsets: bool
+    place: Vec<u64> = []
+    place_in: Vec<u64> = []
+    places: Vec<u64> = []
+    leaving: Vec<u64> = []
+    mixed: Vec<bool> = []
+    tree: Vec<u64> = []
+    targets: Vec<u64> = []
+}
+
+/// Sorts the segments of one node by where they attach, and says whether they attach at more than one place.
+priv fn by_offset(mut list: Vec<u64>, from: u64, to: u64, dx: [f64]) -> bool {
+    let uneven = false
+    for k in from + 1..to { if dx[list[k]] != dx[list[from]] { uneven = true } }
+    if uneven { std.slice.sort_by(mut list[from..to]) { a, b => compare(dx[a], dx[b]) } }
+    uneven
+}
+
+priv fn crosser(g: Graph, widest: u64) -> Crosser {
+    let segments = g.from.len()
+    let c = Crosser { offsets: g.offsets }
+    c.leaving = g.succ.clone()
+    c.targets = std.Vec.filled(segments, 0)
+    let size: u64 = 1
+    while size < (if g.offsets { widest + segments } else { widest }) { size *= 2 }
+    c.tree = std.Vec.filled(2 * size, 0)
+    if !g.offsets { return c }
+    c.place = std.Vec.filled(segments, 0)
+    c.place_in = std.Vec.filled(segments, 0)
+    c.places = std.Vec.filled(g.n, 1)
+    c.mixed = std.Vec.filled(g.n, false)
+    let arriving = g.pred.clone()
+    for v in 0..g.n {
+        if by_offset(mut arriving, g.pred_start[v], g.pred_start[v + 1], g.to_dx) {
+            for k in g.pred_start[v] + 1..g.pred_start[v + 1] {
+                if g.to_dx[arriving[k]] != g.to_dx[arriving[k - 1]] { c.places[v] += 1 }
+                c.place_in[arriving[k]] = c.places[v] - 1
+            }
+        }
+        if by_offset(mut c.leaving, g.succ_start[v], g.succ_start[v + 1], g.from_dx) { c.mixed[v] = true }
+    }
+    c
+}
+
+/// How often edges cross with the nodes in the order they are in.
+fn Crosser.count(mut c: Crosser, g: Graph) -> u64 {
+    let total: u64 = 0
+    for r in 0..g.max_rank {
+        let south = g.layer_start[r + 2] - g.layer_start[r + 1]
+        if c.offsets {
+            south = 0
+            for i in g.layer_start[r + 1]..g.layer_start[r + 2] {
+                let v = g.order[i]
+                for k in g.pred_start[v]..g.pred_start[v + 1] { c.place[g.pred[k]] = south + c.place_in[g.pred[k]] }
+                south += c.places[v]
+            }
+        }
+        if south < 2 { continue }
+        let t: u64 = 0
+        for i in g.layer_start[r]..g.layer_start[r + 1] {
+            let v = g.order[i]
+            let from = g.succ_start[v]
+            let t0 = t
+            for k in from..g.succ_start[v + 1] {
+                c.targets[t] = if c.offsets { c.place[c.leaving[k]] } else { g.pos[g.to[g.succ[k]]] }
+                t += 1
+            }
+            if t - t0 < 2 { continue }
+            if c.offsets && c.mixed[v] {
+                // Sort equal-offset edges by destination to avoid counting shared endpoints as crossings.
+                let a = t0
+                while a < t {
+                    let b = a + 1
+                    while b < t && g.from_dx[c.leaving[from + b - t0]] == g.from_dx[c.leaving[from + a - t0]] { b += 1 }
+                    std.slice.sort(mut c.targets[a..b])
+                    a = b
+                }
+            } else {
+                std.slice.sort(mut c.targets[t0..t])
+            }
+        }
+        if t < 2 { continue }
+        let leaves: u64 = 1
+        while leaves < south { leaves *= 2 }
+        for i in 0..2 * leaves { c.tree[i] = 0 }
+        for k in 0..t {
+            let i = c.targets[k] + leaves
+            c.tree[i] += 1
+            while i > 1 {
+                if i % 2 == 0 { total += c.tree[i + 1] }
+                i /= 2
+                c.tree[i] += 1
+            }
+        }
+    }
+    total
+}
+
+/// What stands beside others in a rank: a node, or a group that holds it and not them.
+@derive(Copy)
+struct Sibling { value: f64, first: u64 }
+
+/// The means that groups are ordered by in one rank.
+struct Groups { depth: Vec<u64>, sum: Vec<f64>, count: Vec<u64>, first: Vec<u64> }
+
+priv fn group_means(g: Graph) -> Groups {
+    let count = g.group_parent.len()
+    let depth: Vec<u64> = []
+    for i in 0..count { depth.push(group_depth(g.group_parent, i)) }
+    Groups { depth, sum: std.Vec.filled(count, 0.0), count: std.Vec.filled(count, 0), first: std.Vec.filled(count, 0) }
+}
+
+fn Groups.of(m: Groups, group: u64) -> Sibling { Sibling { value: m.sum[group] / m.count[group].to_f64(), first: m.first[group] } }
+
+/// Compares two nodes, or the groups that hold each of them in their nearest common group.
+priv fn compare_grouped(g: Graph, m: Groups, key: [f64], s: u64, a: u64, b: u64) -> std.Ordering {
+    let x = Sibling { value: key[a], first: s + g.pos[a] }
+    let y = Sibling { value: key[b], first: s + g.pos[b] }
+    let ga = g.group[a]
+    let gb = g.group[b]
+    let da: u64 = if ga == NONE { 0 } else { m.depth[ga] }
+    let db: u64 = if gb == NONE { 0 } else { m.depth[gb] }
+    while da > db {
+        x = m.of(ga)
+        ga = g.group_parent[ga]
+        da -= 1
+    }
+    while db > da {
+        y = m.of(gb)
+        gb = g.group_parent[gb]
+        db -= 1
+    }
+    while ga != gb {
+        x = m.of(ga)
+        ga = g.group_parent[ga]
+        y = m.of(gb)
+        gb = g.group_parent[gb]
+    }
+    if x.value != y.value { compare(x.value, y.value) } else { x.first.cmp(y.first) }
+}
+
+/// Orders a rank by `key`, keeping each group in one run and ordering it by its mean.
+priv fn arrange_groups(mut g: Graph, mut m: Groups, r: u64, key: [f64]) {
+    let s = g.layer_start[r]
+    let row = g.layer(r)
+    for v in row {
+        let group = g.group[v]
+        while group != NONE {
+            m.sum[group] = 0.0
+            m.count[group] = 0
+            group = g.group_parent[group]
+        }
+    }
+    for i in 0..row.len() {
+        let group = g.group[row[i]]
+        while group != NONE {
+            if m.count[group] == 0 { m.first[group] = s + i }
+            m.sum[group] += key[row[i]]
+            m.count[group] += 1
+            group = g.group_parent[group]
+        }
+    }
+    row.sort_by { a, b => compare_grouped(g, m, key, s, a, b) }
+    g.set_layer(r, row)
+    for i in 0..row.len() { g.pos[row[i]] = i }
+}
+
+/// Orders each rank in turn by the mean place of each node's neighbours in the rank before it.
+priv fn sweep(mut g: Graph, nodes: [LNode], mut means: Groups, down: bool, bias_right: bool) {
+    let bary: Vec<f64> = std.Vec.filled(g.n, 0.0)
+    for step in 1..g.max_rank + 1 {
+        let r = if down { step } else { g.max_rank - step }
+        if g.fixed[r] { continue }
+        let s = g.layer_start[r]
+        let e = g.layer_start[r + 1]
+        let moving: Vec<u64> = []
+        let still: Vec<bool> = std.Vec.filled(e - s, false)
+        for i in s..e {
+            let v = g.order[i]
+            let pin = if v < g.real { nodes[v].pin } else { 0.0 }
+            if pin != 0.0 {
+                bary[v] = pin * 1e9
+                moving.push(v)
+                continue
+            }
+            let from = if down { g.pred_start[v] } else { g.succ_start[v] }
+            let to = if down { g.pred_start[v + 1] } else { g.succ_start[v + 1] }
+            if from == to {
+                // Preserve relative position when there are no neighbours in the adjacent rank.
+                let across = if down { g.layer_start[r] - g.layer_start[r - 1] } else { g.layer_start[r + 2] - g.layer_start[r + 1] }
+                bary[v] = ((i - s) * across).to_f64() / (e - s).to_f64()
+                still[i - s] = true
+                continue
+            }
+            let sum: f64 = 0.0
+            for k in from..to {
+                let edge = if down { g.pred[k] } else { g.succ[k] }
+                let u = if down { g.from[edge] } else { g.to[edge] }
+                sum += g.pos[u].to_f64()
+                if g.offsets && g.width[u] > 0.0 { sum += (if down { g.from_dx[edge] } else { g.to_dx[edge] }) / g.width[u] }
+            }
+            bary[v] = sum / (to - from).to_f64()
+            moving.push(v)
+        }
+        if g.grouped {
+            arrange_groups(mut g, mut means, r, bary)
+            continue
+        }
+        if moving.len() < 2 { continue }
+        moving.sort_by { a, b =>
+            if bary[a] != bary[b] { compare(bary[a], bary[b]) } else if bias_right { g.pos[b].cmp(g.pos[a]) } else { g.pos[a].cmp(g.pos[b]) }
+        }
+        let k: u64 = 0
+        for i in s..e {
+            if !still[i - s] {
+                g.order[i] = moving[k]
+                k += 1
+            }
+        }
+        for i in s..e { g.pos[g.order[i]] = i - s }
+    }
+}
+
+/// How many pairs of nodes in one rank are not in the order they were given.
+priv fn out_of_order(g: Graph) -> u64 {
+    let total: u64 = 0
+    for r in 0..g.max_rank + 1 {
+        for i in g.layer_start[r]..g.layer_start[r + 1] {
+            if g.order[i] >= g.real { continue }
+            for j in i + 1..g.layer_start[r + 1] { if g.order[j] < g.order[i] { total += 1 } }
+        }
+    }
+    total
+}
+
+/// Where a segment ends across its rank, in nodes.
+priv fn end_place(g: Graph, e: u64, side: Side) -> f64 {
+    let u = g.node_at(e, side)
+    let place = g.pos[u].to_f64()
+    if g.offsets && g.width[u] > 0.0 { place + (if side == Side.Above { g.from_dx[e] } else { g.to_dx[e] }) / g.width[u] } else { place }
+}
+
+/// Crossings between the edges of a and b, with a left of b.
+priv fn crossings_between(g: Graph, a: u64, b: u64) -> u64 {
+    let c: u64 = 0
+    for k in g.pred_start[a]..g.pred_start[a + 1] {
+        let x = end_place(g, g.pred[k], Side.Above)
+        for j in g.pred_start[b]..g.pred_start[b + 1] { if x > end_place(g, g.pred[j], Side.Above) { c += 1 } }
+    }
+    for k in g.succ_start[a]..g.succ_start[a + 1] {
+        let x = end_place(g, g.succ[k], Side.Below)
+        for j in g.succ_start[b]..g.succ_start[b + 1] { if x > end_place(g, g.succ[j], Side.Below) { c += 1 } }
+    }
+    c
+}
+
+/// Adjacent swaps can remove crossings missed by barycenter sweeps.
+priv fn transpose(mut g: Graph, nodes: [LNode]) {
+    for _ in 0..8 {
+        let improved = false
+        for r in 0..g.max_rank + 1 {
+            if g.fixed[r] { continue }
+            let s = g.layer_start[r]
+            for i in s..g.layer_start[r + 1] {
+                if i + 1 >= g.layer_start[r + 1] { break }
+                let a = g.order[i]
+                let b = g.order[i + 1]
+                let pin_a = if a < g.real { nodes[a].pin } else { 0.0 }
+                let pin_b = if b < g.real { nodes[b].pin } else { 0.0 }
+                if pin_a != pin_b || g.grouped && g.group[a] != g.group[b] { continue }
+                if crossings_between(g, b, a) >= crossings_between(g, a, b) { continue }
+                g.order[i] = b
+                g.order[i + 1] = a
+                g.pos[b] = i - s
+                g.pos[a] = i + 1 - s
+                improved = true
+            }
+        }
+        if !improved { break }
+    }
+}
+
+/// Orders the nodes in each rank. Returns the crossings left, and the crossings before grouping or reordering.
+fn reduce_crossings(mut g: Graph, nodes: [LNode]) -> (u64, u64) {
+    let widest: u64 = 0
+    for r in 0..g.max_rank + 1 { if g.layer_start[r + 1] - g.layer_start[r] > widest { widest = g.layer_start[r + 1] - g.layer_start[r] } }
+    if widest < 2 { return (0, 0) }
+    let c = crosser(g, widest)
+    let declared = c.count(g)
+    let means = group_means(g)
+    let best = declared
+    if g.grouped {
+        let at: Vec<f64> = std.Vec.filled(g.n, 0.0)
+        for v in 0..g.n { at[v] = g.pos[v].to_f64() }
+        for r in 0..g.max_rank + 1 { arrange_groups(mut g, mut means, r, at) }
+        best = c.count(g)
+    }
+    if best == 0 { return (0, declared) }
+    // Require improvements over both the grouped and ungrouped starting orders.
+    let start = if best < declared { best } else { declared }
+
+    // The sweeps are run twice from the same start, going down first and going up first. They often end with as few crossings either
+    // way but a different order, and then the one that keeps more of the nodes in the order they were given is the less surprising.
+    let initial = g.order.clone()
+    let small = g.n <= SMALL_GRAPH
+    let chosen = g.order.clone()
+    let chosen_out: u64 = 0
+    let attempts: u64 = if small { 2 } else { 1 }
+    for attempt in 0..attempts {
+        if attempt > 0 {
+            g.order = initial.clone()
+            g.settle_positions()
+        }
+        let found = start
+        let found_order = initial.clone()
+        let stale: u64 = 0
+        for i in 0..MAX_SWEEPS {
+            if stale >= 4 { break }
+            sweep(mut g, nodes, mut means, (i + attempt) % 2 == 0, i % 4 >= 2)
+            let crossings = c.count(g)
+            if crossings < found {
+                found = crossings
+                found_order = g.order.clone()
+                stale = 0
+                if crossings == 0 { break }
+            }
+            stale += 1
+        }
+        g.order = found_order.clone()
+        if small && found > 0 {
+            g.settle_positions()
+            transpose(mut g, nodes)
+            let crossings = c.count(g)
+            if crossings < found {
+                found = crossings
+                found_order = g.order.clone()
+            }
+        }
+        let out = if small { out_of_order(g) } else { 0 }
+        if attempt == 0 || found < best || found == best && out < chosen_out {
+            best = found
+            chosen = found_order
+            chosen_out = out
+        }
+    }
+    g.order = chosen.clone()
+    g.settle_positions()
+    // The retained grouped order may exceed the ungrouped threshold; recount it.
+    if g.grouped { best = c.count(g) }
+
+    // A drawing and its mirror image cross as often too. Of those two, likewise.
+    if !small || chosen_out == 0 || g.fixed[0] || g.fixed[g.max_rank] { return (best, declared) }
+    for node in nodes { if node.pin != 0.0 { return (best, declared) } }
+    for r in 0..g.max_rank + 1 {
+        let row = g.layer(r)
+        row.reverse()
+        g.set_layer(r, row)
+    }
+    g.settle_positions()
+    if c.count(g) > best || out_of_order(g) >= chosen_out { g.order = chosen }
+    (best, declared)
+}
