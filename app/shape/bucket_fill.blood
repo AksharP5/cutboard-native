@@ -43,10 +43,11 @@ priv const COVER_MARGIN: f64 = 2.0
 priv const CURVE_MAX_DEVIATION: f64 = 0.5
 
 /// `rendersOpaqueFill`: whether the element hides what is below it.
-pub fn renders_opaque_fill(e: model.Element) -> bool {
-    if !has_background(e.ty) || !(e.fill_style is .Solid) || e.opacity < 100.0 { return false }
-    if (e.ty is .Line | .Freedraw) && !is_path_a_loop(e.points) { return false }
-    model.is_opaque_color(e.background_color)
+pub fn renders_opaque_fill(e: model.Element) -> bool { is_filled_solid(e) && model.is_opaque_color(e.background_color) }
+
+priv fn is_filled_solid(e: model.Element) -> bool {
+    has_background(e.ty) && e.fill_style is .Solid && !(e.opacity < 100.0)
+        && (!(e.ty is .Line | .Freedraw) || is_path_a_loop(e.points))
 }
 
 priv fn renders_any_mark(e: model.Element) -> bool {
@@ -79,8 +80,8 @@ priv fn find_owner(scene: model.Scene, p: geo.Point) -> Option<u64> {
     for k in 0..scene.elements.len() {
         let i = scene.elements.len() - 1 - k
         let e = scene.elements[i]
-        if e.is_deleted || !is_closed(e) || !renders_any_mark(e) || is_bucket_fill_compatible(e) { continue }
-        if is_point_in_element(p, e, scene) { return .Some(i) }
+        if e.is_deleted || !is_closed(e) || !is_point_in_element(p, e, scene) { continue }
+        if renders_any_mark(e) && !is_bucket_fill_compatible(e) { return .Some(i) }
     }
     .None
 }
@@ -101,15 +102,24 @@ priv fn Outlook.of(scene: model.Scene) -> Outlook {
         elements: Vec.with_capacity(n), bounds: Vec.with_capacity(n)
         is_boundary: Vec.with_capacity(n), is_opaque: Vec.with_capacity(n)
     }
+    let alphas: Map<str, f64> = Map.new()
     for i in 0..n {
         let e = scene.elements[i]
         let lives = !e.is_deleted
         if lives { o.elements.push(i) }
         o.bounds.push(if lives { get_element_bounds(e, scene) } else { geo.Bounds {} })
-        o.is_boundary.push(lives && has_fill_boundary(e.ty) && e.opacity > 0.0 && !model.is_transparent(e.stroke_color))
-        o.is_opaque.push(lives && renders_opaque_fill(e))
+        o.is_boundary.push(lives && has_fill_boundary(e.ty) && e.opacity > 0.0 && alpha_of(mut alphas, e.stroke_color) != 0.0)
+        o.is_opaque.push(lives && is_filled_solid(e) && alpha_of(mut alphas, e.background_color) == 1.0)
     }
     o
+}
+
+/// A scene uses few colours, and reading one takes longer than everything else a fill asks of an element.
+priv fn alpha_of(mut alphas: Map<str, f64>, color: str) -> f64 {
+    if alphas.get_view(color) is .Some(alpha) { return alpha.to_owned() }
+    let alpha = model.parse_color(color).a
+    let _ = alphas.insert(color.clone(), alpha)
+    alpha
 }
 
 /// `computeBucketFillPolygon`: the region around `p`. Of the failures, `NoOwner` is a click on open canvas and calls
