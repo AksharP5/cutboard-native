@@ -1,0 +1,120 @@
+/**
+ * Draws random scenes with upstream's own renderer and with `app/render`, and compares the pictures.
+ *
+ *   bun oracle/render-pixels.ts <out dir> <case count> [name filter]
+ */
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { arrayToMap, applyDarkModeFilter } from "@excalidraw/common";
+import { getDefaultAppState } from "@excalidraw/excalidraw/appState";
+import { renderStaticScene } from "@excalidraw/excalidraw/renderer/staticScene";
+import { rough } from "@excalidraw/sloppy";
+import { isElementInViewport, updateImageCache } from "@excalidraw/element";
+
+import { createNativeCanvas, renderEnvironment } from "../engine/upstream";
+import { rng } from "./fixture";
+import { randomScene, sceneMaker } from "./render-scene";
+
+const out = resolve(process.argv[2]!);
+const count = Number(process.argv[3] ?? 20);
+const filter = process.argv[4] ?? "";
+mkdirSync(out, { recursive: true });
+const environment = renderEnvironment();
+
+type View = {
+  dpr: number; theme: "light" | "dark"; zoom: number; scrollX: number; scrollY: number; width: number; height: number; grid: boolean;
+  background: string;
+};
+const cases: { name: string; doc: any; view: View }[] = [];
+const base: View = { dpr: 1, theme: "light", zoom: 1, scrollX: 320, scrollY: 240, width: 640, height: 480, grid: false, background: "#ffffff" };
+const push = (name: string, scene: { elements: any[]; files: any }, view: Partial<View> = {}) => {
+  if (name.includes(filter)) cases.push({ name, doc: { type: "excalidraw", version: 2, source: "x", appState: {}, ...scene }, view: { ...base, ...view } });
+};
+
+{
+  const only = (seed: number, n: number, build: (m: ReturnType<typeof sceneMaker>) => void) => {
+    const m = sceneMaker(rng(seed), { opacity: false, links: false });
+    for (let i = 0; i < n; i++) build(m);
+    return { elements: m.elements, files: m.files };
+  };
+  push("text", only(1, 14, (m) => m.add(m.text({ angle: 0 }))));
+  push("text turned", only(2, 10, (m) => m.add(m.text())));
+  push("text zoomed", only(3, 14, (m) => m.add(m.text({ angle: 0 }))), { zoom: 2.3 });
+  push("labels", only(4, 7, (m) => m.labelled("rectangle", { angle: 0 })));
+  push("arrows with labels", only(5, 5, (m) => m.labelled("arrow")));
+  push("sticky notes", only(6, 6, (m) => m.labelled("stickynote", { angle: 0, backgroundColor: "#ffdf6b", created: 1700000000000 })));
+  push("sticky notes dark", only(6, 6, (m) => m.labelled("stickynote", { angle: 0, backgroundColor: "#ffdf6b" })), { theme: "dark" });
+  push("images", only(7, 10, (m) => m.image()));
+  push("images dark", only(8, 10, (m) => m.image({ angle: 0 })), { theme: "dark" });
+  push("frames", only(9, 4, (m) => m.frame()));
+  push("frames zoomed", only(9, 4, (m) => m.frame()), { zoom: 0.55, theme: "dark" });
+  push("ink", only(10, 14, (m) => m.shape("freedraw")));
+  push("shapes", only(11, 14, (m) => m.shape("rectangle")));
+  push("ellipses", only(12, 14, (m) => m.shape("ellipse")));
+  push("lines", only(13, 14, (m) => m.shape("line")));
+  push("arrows", only(14, 14, (m) => m.shape("arrow")));
+  push("embeds", only(15, 6, (m) => m.shape("embeddable", { width: 200, height: 120, link: "https://example.com/some/embed" })));
+  push("grid", { elements: [], files: {} }, { grid: true, scrollX: 7, scrollY: 13.4 });
+  push("grid zoomed", { elements: [], files: {} }, { grid: true, scrollX: 7, scrollY: 13.4, zoom: 1.37, dpr: 2 });
+  push("grid far", { elements: [], files: {} }, { grid: true, scrollX: 7, scrollY: 13.4, zoom: 0.4, theme: "dark" });
+}
+for (let i = 0; i < count; i++) {
+  const r = rng(9000 + i);
+  push(`scene ${i}`, randomScene(r, r.int(6, 24)), {
+    dpr: r.pick([1, 1, 2]), theme: r.pick(["light", "dark"]), zoom: r.pick([1, 1, 0.5, 0.83, 1.5, 2.4]), scrollX: r.range(150, 350), scrollY: r.range(100, 300),
+    background: r.pick(["#ffffff", "#ffffff", "#fdf8f6"]),
+  });
+}
+writeFileSync(`${out}/cases.json`, JSON.stringify(cases));
+
+const tool = resolve(import.meta.dir, "../../../render/bl");
+const run = Bun.spawnSync([tool, "run", "--release", "app/render_dev", "--", `${out}/cases.json`, out], { stdout: "inherit", stderr: "inherit" });
+if (run.exitCode) process.exit(run.exitCode);
+
+const summary: [string, number, number, number][] = [];
+for (const [index, { name, doc, view }] of cases.entries()) {
+  const imageCache = new Map();
+  await updateImageCache({ fileIds: Object.keys(doc.files) as any, files: doc.files, imageCache, createImage: environment.createImage } as any);
+  const canvas = createNativeCanvas(Math.floor(view.width * view.dpr), Math.floor(view.height * view.dpr));
+  const target = canvas as unknown as HTMLCanvasElement;
+  const appState: any = {
+    ...getDefaultAppState(), theme: view.theme, zoom: { value: view.zoom }, scrollX: view.scrollX, scrollY: view.scrollY, width: view.width,
+    height: view.height, offsetLeft: 0, offsetTop: 0, viewBackgroundColor: view.background, gridModeEnabled: view.grid,
+  };
+  const map: any = arrayToMap(doc.elements);
+  renderStaticScene({
+    canvas: target, rc: rough.canvas(target), elementsMap: map, allElementsMap: map,
+    visibleElements: doc.elements.filter((e: any) => isElementInViewport(e, view.width, view.height, appState, map)),
+    scale: view.dpr, appState,
+    renderConfig: {
+      canvasBackgroundColor: view.background, scale: view.dpr, renderEnvironment: environment, imageCache, renderGrid: view.grid,
+      isExporting: false, embedsValidationStatus: new Map(), elementsPendingErasure: new Set(), pendingFlowchartNodes: null, theme: view.theme,
+    },
+  } as any);
+  const { width, height } = canvas;
+  const context = canvas.getContext("2d");
+  const theirs = context.getImageData(0, 0, width, height);
+  const ours = readFileSync(`${out}/${index}.rgba`);
+  if (ours.length !== theirs.data.length) throw new Error(`${name}: ${ours.length} bytes for ${width} x ${height}`);
+  const sheet = createNativeCanvas(width * 3, height);
+  const paper = sheet.getContext("2d");
+  const diff = context.createImageData(width, height);
+  const mine = context.createImageData(width, height);
+  mine.data.set(ours);
+  let sum = 0, over = 0, worst = 0;
+  for (let i = 0; i < ours.length; i += 4) {
+    let d = 0;
+    for (let k = 0; k < 3; k++) d = Math.max(d, Math.abs(ours[i + k]! - theirs.data[i + k]!));
+    sum += d;
+    if (d > 48) over++;
+    worst = Math.max(worst, d);
+    diff.data.set([255 - d, 255 - d, 255 - d, 255], i);
+  }
+  paper.putImageData(theirs, 0, 0);
+  paper.putImageData(mine, width, 0);
+  paper.putImageData(diff, width * 2, 0);
+  writeFileSync(`${out}/${index}.png`, sheet.toBuffer("image/png"));
+  summary.push([`${index} ${name}`, sum / (ours.length / 4), over, worst]);
+}
+summary.sort((a, b) => b[2] - a[2]);
+for (const [name, mean, over, worst] of summary) console.log(`${name.padEnd(28)} mean ${mean.toFixed(3)}  over48 ${over}  worst ${worst}`);
