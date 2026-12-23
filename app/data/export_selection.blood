@@ -1,0 +1,27 @@
+/// Which elements an export contains. Port of `prepareElementsForExport` of `excalidraw/data/index.ts`, which
+/// `resave.ts` also uses: a drawing opened from a picture (`SceneFileType.is_image`) is saved as that picture again,
+/// whole and with the scene embedded.
+namespace data
+
+pub struct ExportSelection {
+    /// Positions in the scene, in the order they are drawn.
+    pub elements: Vec<u64>
+    /// The only thing selected, if that is a frame: the export shows what is in it, cut off at its edge.
+    pub frame: Option<u64> = .None
+}
+
+/// With `is_selection_only` what is selected, or everything if nothing is.
+pub fn prepare_elements_for_export(scene: model.Scene, selected: Set<str>, is_selection_only: bool) -> ExportSelection {
+    let all: Vec<u64> = [i for i in 0..scene.elements.len() if !scene.elements[i].is_deleted]
+    if !is_selection_only || !model.is_some_element_selected(scene, selected) { return ExportSelection { elements: move all } }
+    let chosen = model.get_selected_elements(scene, selected, model.SelectionOptions { include_bound_text_element: true })
+    if chosen.len() == 1 && scene.elements[chosen[0]].is_frame_like() {
+        let frame = chosen[0]
+        return ExportSelection { elements: shape.get_elements_overlapping_frame(scene, all.view_of(), scene.elements[frame]), frame: .Some(frame) }
+    }
+    if chosen.len() > 1 {
+        let options = model.SelectionOptions { include_bound_text_element: true, include_elements_in_frames: true }
+        chosen = model.get_selected_elements(scene, selected, options)
+    }
+    ExportSelection { elements: move chosen }
+}

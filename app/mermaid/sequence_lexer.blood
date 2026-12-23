@@ -1,0 +1,300 @@
+/// Sequence diagram tokens. Port of Pele's `diagrams/sequence/lexer.ts` and `tokens.ts`.
+namespace mermaid
+
+@derive(Copy, Eq, Show)
+enum SeqToken {
+    End, Error, Invalid, Newline, Sd, Create, Box, RestOfLineKw, Close, Autonumber, Num, Off, Activate, Deactivate, Title, LegacyTitle
+    AccTitle, AccTitleValue, AccDescr, AccDescrValue, AccDescrMultilineValue
+    Loop, Rect, Opt, Alt, Par, ParOver, Critical, Break, Option, And, Else
+    Participant, As, ParticipantActor, Destroy, Note, Over, Links, Link, Properties, Details, Comma, LeftOf, RightOf, Plus, Minus, Central
+    Actor, ConfigStart, ConfigContent, ConfigEnd, Txt
+    SolidOpenArrow, DottedOpenArrow, SolidArrow, BidirectionalSolidArrow, DottedArrow, BidirectionalDottedArrow, SolidCross, DottedCross, SolidPoint, DottedPoint
+    SolidArrowTop, SolidArrowBottom, StickArrowTop, StickArrowBottom
+    SolidArrowTopDotted, SolidArrowBottomDotted, StickArrowTopDotted, StickArrowBottomDotted
+    SolidArrowTopReverse, SolidArrowBottomReverse, StickArrowTopReverse, StickArrowBottomReverse
+    SolidArrowTopReverseDotted, SolidArrowBottomReverseDotted, StickArrowTopReverseDotted, StickArrowBottomReverseDotted
+}
+
+/// The names the grammar doesn't write as it does most.
+priv fn sequence_token_name(variant: str) -> Option<str> {
+    match variant {
+        "Close" => .Some("end")
+        "ParOver" => .Some("par_over")
+        "ParticipantActor" => .Some("participant_actor")
+        "LegacyTitle" => .Some("legacy_title")
+        "Comma" => .Some(",")
+        "Plus" => .Some("+")
+        "Minus" => .Some("-")
+        "Central" => .Some("()")
+        "Create" | "Box" | "Autonumber" | "Off" | "Activate" | "Deactivate" | "Title" | "Loop" | "Rect" | "Opt" | "Alt" | "Par" | "Critical" | "Break" | "Option" | "And" | "Else" | "Participant" | "Destroy" | "Note" | "Over" | "Links" | "Link" | "Properties" | "Details" => .Some(std.text.lower(variant))
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq)
+enum SeqMode { Initial, Id, Alias, Line, Config, AccTitle, AccDescr, AccDescrMultiline }
+
+struct SeqLexer { s: Scan<SeqToken, SeqMode> }
+
+/// The words that start a statement, and what follows them. `Initial` stays where it is.
+const SEQ_WORDS: [(str, SeqToken, SeqMode); 26] = [
+    ("actor", .ParticipantActor, .Id), ("alt", .Alt, .Line), ("and", .And, .Line), ("activate", .Activate, .Id), ("autonumber", .Autonumber, .Initial)
+    ("box", .Box, .Line), ("break", .Break, .Line), ("create", .Create, .Initial), ("critical", .Critical, .Line), ("destroy", .Destroy, .Id)
+    ("deactivate", .Deactivate, .Id), ("else", .Else, .Line), ("end", .Close, .Initial), ("loop", .Loop, .Line), ("left of", .LeftOf, .Initial)
+    ("note", .Note, .Initial), ("opt", .Opt, .Line), ("option", .Option, .Line), ("over", .Over, .Initial), ("off", .Off, .Initial)
+    ("participant", .Participant, .Id), ("par", .Par, .Line), ("par_over", .ParOver, .Line), ("rect", .Rect, .Line), ("right of", .RightOf, .Initial), ("sequencediagram", .Sd, .Initial)
+]
+
+/// The actor menu words, which count only when spaces and the start of a name follow.
+const SEQ_MENU_WORDS: [(str, SeqToken); 4] = [("details", .Details), ("links", .Links), ("link", .Link), ("properties", .Properties)]
+
+fn SeqLexer.comment(mut l: SeqLexer) -> bool {
+    if l.s.byte() != '#' { return false }
+    l.s.p = l.s.until("\n")
+    true
+}
+
+/// The end of the characters from `from` on that aren't in `stops`.
+fn SeqLexer.run(l: SeqLexer, from: u64, stops: str) -> u64 {
+    let q = from
+    while q < l.s.src.len() && !has_byte(stops, at(l.s.src, q)) { q += 1 }
+    q
+}
+
+/// The end of a text that goes on to the end of its line, a semicolon or a comment.
+fn SeqLexer.line_run(l: SeqLexer, from: u64) -> u64 { l.run(from, "#\n;") }
+
+fn SeqLexer.menu(mut l: SeqLexer) -> bool {
+    for (word, kind) in SEQ_MENU_WORDS {
+        if !l.s.sees_word(word) { continue }
+        let q = l.s.p + word.len()
+        while is_blank(at(l.s.src, q)) { q += 1 }
+        if q == l.s.p + word.len() || q >= l.s.src.len() || has_byte("/\\+()<>:\n,;-", at(l.s.src, q)) || is_space(l.s.src, q) { continue }
+        return l.s.take(kind, word.len())
+    }
+    false
+}
+
+/// Whether an arrow that can follow a name without space starts at `q`.
+fn SeqLexer.arrow_ahead(l: SeqLexer, q: u64) -> bool {
+    let c = at(l.s.src, q)
+    let d = at(l.s.src, q + 1)
+    let e = at(l.s.src, q + 2)
+    match c {
+        '-' => has_byte("xX)\\/-", d) || d == '|' && (e == '\\' || e == '/')
+        '/' | '\\' => (d == '|' || d == c) && e == '-'
+        '(' => d == ')'
+        _ => false
+    }
+}
+
+fn SeqLexer.actor(mut l: SeqLexer) -> bool {
+    let n = l.s.src.len()
+    let q = l.run(l.s.p + char_len(l.s.src, l.s.p), "/\\+()<->:\n,;")
+    while q < n && !l.arrow_ahead(q) {
+        let r = q
+        while at(l.s.src, r) == '-' { r += 1 }
+        let e = l.run(r, "+<->:\n,;")
+        if e == r { break }
+        q = e
+    }
+    l.s.emit_as(.Actor, trim(l.s.src[l.s.p..q]), q)
+}
+
+/// A number followed by a space or the end of the line, with at most two digits after its point.
+fn SeqLexer.number(mut l: SeqLexer) -> bool {
+    let q = l.s.p
+    while is_digit(at(l.s.src, q)) { q += 1 }
+    if at(l.s.src, q) == '.' && is_digit(at(l.s.src, q + 1)) {
+        let r = if is_digit(at(l.s.src, q + 2)) { q + 3 } else { q + 2 }
+        if has_byte(" \n", at(l.s.src, r)) { return l.s.emit(.Num, r) }
+    }
+    q > l.s.p && has_byte(" \n", at(l.s.src, q)) && l.s.emit(.Num, q)
+}
+
+/// The arrows that start with a dash. The longer ones of two that start alike come first.
+const SEQ_ARROWS: [(str, SeqToken); 24] = [
+    ("->>", .SolidArrow), ("->", .SolidOpenArrow), ("-x", .SolidCross), ("-X", .SolidCross), ("-)", .SolidPoint)
+    ("-|\\", .SolidArrowTop), ("-|/", .SolidArrowBottom), ("-\\\\", .StickArrowTop), ("-//", .StickArrowBottom)
+    ("-->>", .DottedArrow), ("-->", .DottedOpenArrow), ("--x", .DottedCross), ("--X", .DottedCross), ("--)", .DottedPoint)
+    ("--|\\", .SolidArrowTopDotted), ("--|/", .SolidArrowBottomDotted), ("--\\\\", .StickArrowTopDotted), ("--//", .StickArrowBottomDotted), ("-", .Minus)
+    ("<<->>", .BidirectionalSolidArrow), ("<<-->>", .BidirectionalDottedArrow), (",", .Comma), ("+", .Plus), ("()", .Central)
+]
+
+const SEQ_REVERSE_ARROWS: [(str, SeqToken); 8] = [
+    ("/|--", .SolidArrowTopReverseDotted), ("/|-", .SolidArrowTopReverse), ("//--", .StickArrowTopReverseDotted), ("//-", .StickArrowTopReverse)
+    ("\\|--", .SolidArrowBottomReverseDotted), ("\\|-", .SolidArrowBottomReverse), ("\\\\--", .StickArrowBottomReverseDotted), ("\\\\-", .StickArrowBottomReverse)
+]
+
+fn SeqLexer.title(mut l: SeqLexer) -> bool {
+    if !l.s.sees_word("title") { return false }
+    let legacy = l.s.byte(5) == ':'
+    let q = l.s.p + if legacy { 6 } else { 5 }
+    let e = q
+    while at(l.s.src, e) != '\n' && is_space(l.s.src, e) { e += space_len(l.s.src, e) }
+    if e == l.s.src.len() || at(l.s.src, e) == '\n' {
+        l.s.p = e
+        return true
+    }
+    let from = q + space_len(l.s.src, q)
+    if from == q || at(l.s.src, q) == '\r' || has_byte("#;", at(l.s.src, from)) { return false }
+    let end = l.line_run(from)
+    l.s.emit_as(if legacy { .LegacyTitle } else { .Title }, l.s.src[from..end], end)
+}
+
+fn SeqLexer.accessibility(mut l: SeqLexer) -> bool {
+    let descr = l.s.sees_word("accdescr")
+    if !descr && !l.s.sees_word("acctitle") { return false }
+    let q = l.s.past_space(8)
+    let after = skip_space(l.s.src, q + 1)
+    if at(l.s.src, q) == ':' {
+        l.s.emit(if descr { .AccDescr } else { .AccTitle }, after)
+        return l.s.enter(if descr { .AccDescr } else { .AccTitle }, 0)
+    }
+    if !descr || at(l.s.src, q) != '{' { return false }
+    l.s.p = after
+    l.s.enter(.AccDescrMultiline, 0)
+}
+
+fn SeqLexer.statement_word(mut l: SeqLexer) -> bool {
+    for (word, kind, mode) in SEQ_WORDS {
+        if !l.s.sees_word(word) || is_word(l.s.byte(word.len())) { continue }
+        l.s.take(kind, word.len())
+        if mode != .Initial { l.s.push(mode) }
+        return true
+    }
+    l.menu() || l.title() || l.accessibility()
+}
+
+fn SeqLexer.initial(mut l: SeqLexer) -> bool {
+    let c = l.s.byte()
+    if c == '\n' {
+        let q = l.s.p + 1
+        while at(l.s.src, q) == '\n' { q += 1 }
+        return l.s.emit(.Newline, q)
+    }
+    if is_space(l.s.src, l.s.p) {
+        l.s.p = l.s.past_space()
+        return true
+    }
+    if c == '#' || c == '%' && l.s.byte(1) != '{' {
+        l.s.p = l.s.until("\n")
+        return true
+    }
+    if (is_digit(c) || c == '.') && l.number() || is_letter(c) && l.statement_word() { return true }
+    if c == ';' { return l.s.take(.Newline, 1) }
+    if c == ':' { return l.s.emit(.Txt, l.line_run(l.s.p + 1)) }
+    if !has_byte("/\\+()<->,", c) { return l.actor() }
+    for (text, kind) in if c == '/' || c == '\\' { SEQ_REVERSE_ARROWS[..] } else { SEQ_ARROWS[..] } { if l.s.sees(text) { return l.s.take(kind, text.len()) } }
+    l.s.take(.Invalid, 1)
+}
+
+/// Whether `as` with space after it is at `q`.
+fn SeqLexer.alias_at(l: SeqLexer, q: u64) -> bool { word_at(l.s.src, "as", q) && is_space(l.s.src, q + 2) }
+
+/// A participant name, up to an alias, a config object, or the end of the statement.
+fn SeqLexer.id(mut l: SeqLexer) -> bool {
+    if l.s.blanks() || l.comment() { return true }
+    let src = l.s.src[..].clone()
+    let p = l.s.p
+    if l.s.sees("@{") {
+        l.s.take(.ConfigStart, 2)
+        return l.s.enter(.Config, 0)
+    }
+    let a = p
+    while a < src.len() && !has_byte("<>:\n,;@", at(src, a)) && !is_space(src, a) { a += char_len(src, a) }
+    if a > p {
+        let w = skip_space(src, a)
+        if starts_at(src, "@{", w) { return l.s.emit(.Actor, a) }
+        if w > a && l.alias_at(w) {
+            l.s.emit(.Actor, a)
+            return l.s.enter(.Alias, 0)
+        }
+    }
+    let b = l.run(a, "<>:\n,;@")
+    if b > p {
+        // Before any other delimiter the name must be followed by a comment, so it ends at the last one.
+        let cut = b
+        if b < src.len() && !has_byte("\n;", at(src, b)) {
+            cut -= 1
+            while cut > p && at(src, cut) != '#' { cut -= 1 }
+        }
+        if cut > p {
+            l.s.emit_as(.Actor, trim(src[p..cut]), cut)
+            return l.s.leave(0)
+        }
+    }
+    let end = l.s.until("\n")
+    if at(src, b) == '<' {
+        l.s.emit(.Invalid, end)
+        return l.s.leave(0)
+    }
+    if at(src, p) == '\n' { return false }
+    l.s.emit_as(.Invalid, trim(src[p..end]), end)
+    l.s.leave(0)
+}
+
+fn SeqLexer.alias(mut l: SeqLexer) -> bool {
+    if l.s.blanks() || l.comment() { return true }
+    l.s.pop()
+    l.s.pop()
+    if !l.s.sees_word("as") || is_word(l.s.byte(2)) { return l.s.take(.Newline, 0) }
+    l.s.take(.As, 2)
+    l.s.enter(.Line, 0)
+}
+
+fn SeqLexer.config(mut l: SeqLexer) -> bool {
+    if l.s.byte() != '}' { return l.s.emit(.ConfigContent, l.s.until("}")) }
+    let w = l.s.past_space(1)
+    let alias = w > l.s.p + 1 && l.alias_at(w)
+    l.s.take(.ConfigEnd, 1)
+    l.s.pop()
+    if alias { l.s.push(.Alias) } else { l.s.pop() }
+    true
+}
+
+/// A token up to `end`, after which the state ends.
+fn SeqLexer.last(mut l: SeqLexer, kind: SeqToken, end: u64) -> bool {
+    l.s.emit(kind, end)
+    l.s.leave(0)
+}
+
+/// One step of any state; false where no rule matches.
+fn SeqLexer.step(mut l: SeqLexer) -> bool {
+    match l.s.state {
+        .Initial => l.initial()
+        .Id => l.id()
+        .Alias => l.alias()
+        .Line => l.s.blanks() || l.comment() || l.last(.RestOfLineKw, l.line_run(l.s.p))
+        .Config => l.config()
+        .AccTitle => l.last(.AccTitleValue, l.s.until("\n"))
+        .AccDescr => l.last(.AccDescrValue, l.s.until("\n"))
+        .AccDescrMultiline => if l.s.byte() == '}' { l.s.leave(1) } else { l.s.emit(.AccDescrMultilineValue, l.s.until("}")) }
+    }
+}
+
+/// Jison tries the current state's rules once more on what is left at the end, which is nothing.
+fn SeqLexer.finish(mut l: SeqLexer) {
+    let kind: Option<SeqToken> = match l.s.state {
+        .Initial | .Alias => .Some(.Newline)
+        .Line => .Some(.RestOfLineKw)
+        .AccTitle => .Some(.AccTitleValue)
+        .AccDescr => .Some(.AccDescrValue)
+        .AccDescrMultiline => .Some(.AccDescrMultilineValue)
+        _ => .None
+    }
+    if kind is .Some(k) { l.s.mark(k, l.s.p) }
+    l.s.mark(.End, l.s.p)
+}
+
+priv fn tokenize_sequence(src: str) -> Tokens<SeqToken> {
+    let l = SeqLexer { s: Scan.of(src, SeqMode.Initial) }
+    while !l.s.done() {
+        if !l.step() {
+            l.s.mark(.Error, l.s.p)
+            return l.s.out
+        }
+    }
+    l.finish()
+    l.s.out
+}

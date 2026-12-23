@@ -1,0 +1,223 @@
+/// Reads a sequence diagram's statements. Port of Pele's `diagrams/sequence/parser.ts`.
+namespace mermaid
+
+const SEQ_SIGNALS: str = "'SOLID_OPEN_ARROW', 'DOTTED_OPEN_ARROW', 'SOLID_ARROW', 'DOTTED_ARROW', 'SOLID_CROSS', 'DOTTED_CROSS', 'SOLID_POINT', 'DOTTED_POINT'"
+
+/// `blocks` holds the token each open block or box started with.
+struct SeqParser { c: Cursor<SeqToken>, db: SeqDb, steps: Vec<SeqStep> = [], blocks: Vec<SeqToken> = [] }
+
+priv fn signal_line(t: SeqToken) -> Option<SeqLine> {
+    let one = SeqLine { dotted: false, head: .Arrow }
+    let line = match t {
+        .SolidOpenArrow | .DottedOpenArrow => SeqLine { head: .None, ..one }
+        .SolidArrow | .DottedArrow => one
+        .BidirectionalSolidArrow | .BidirectionalDottedArrow => SeqLine { at_start: true, ..one }
+        .SolidCross | .DottedCross => SeqLine { head: .Cross, ..one }
+        .SolidPoint | .DottedPoint => SeqLine { head: .Open, ..one }
+        .SolidArrowTop | .SolidArrowTopDotted => SeqLine { head: .HalfSolid, ..one }
+        .SolidArrowBottom | .SolidArrowBottomDotted => SeqLine { head: .HalfSolid, bottom: true, ..one }
+        .StickArrowTop | .StickArrowTopDotted => SeqLine { head: .HalfStick, ..one }
+        .StickArrowBottom | .StickArrowBottomDotted => SeqLine { head: .HalfStick, bottom: true, ..one }
+        .SolidArrowTopReverse | .SolidArrowTopReverseDotted => SeqLine { head: .HalfSolid, at_start: true, at_end: false, ..one }
+        .SolidArrowBottomReverse | .SolidArrowBottomReverseDotted => SeqLine { head: .HalfSolid, at_start: true, at_end: false, bottom: true, ..one }
+        .StickArrowTopReverse | .StickArrowTopReverseDotted => SeqLine { head: .HalfStick, at_start: true, at_end: false, ..one }
+        .StickArrowBottomReverse | .StickArrowBottomReverseDotted => SeqLine { head: .HalfStick, at_start: true, at_end: false, bottom: true, ..one }
+        _ => return .None
+    }
+    .Some(SeqLine { dotted: "$t".contains("Dotted"), ..line })
+}
+
+fn SeqParser.id(mut p: SeqParser) -> str fails { Fault } {
+    if !(p.c.kind() is .Actor | .Link) { fail p.c.wrong("'ACTOR'") }
+    p.c.take()
+}
+
+fn SeqParser.mention(mut p: SeqParser) -> str fails { Fault } {
+    let id = p.id()?
+    p.steps.push(.Mention(SeqMention { id: id.clone() }))
+    id
+}
+
+/// The text after a colon.
+fn SeqParser.text(mut p: SeqParser) -> SeqText fails { Fault } {
+    let text = trim(p.c.expect(.Txt)?)
+    read_seq_text(text[1..])
+}
+
+fn SeqParser.signal(mut p: SeqParser, move kind: SeqKind, from: str = "", text: SeqText = SeqText { text: "" }) { p.steps.push(.Signal(kind, from.clone(), text.clone())) }
+
+fn SeqParser.participant(mut p: SeqParser, create: bool = false) fails { Fault } {
+    let word = p.c.kind()
+    p.c.i += 1
+    let named = p.c.kind() is .Actor
+    let m = SeqMention { id: p.id()? }
+    if word is .Destroy {
+        p.c.expect(.Newline)?
+        p.steps.push(if create { .Create(m) } else { .Destroy(m.id.clone()) })
+        return
+    }
+    if named && p.c.eat(.ConfigStart) {
+        m.config = .Some(trim(p.c.expect(.ConfigContent)?))
+        p.c.expect(.ConfigEnd)?
+    }
+    m.kind = .Some(if word is .Participant { "participant" } else { "actor" })
+    if p.c.eat(.As) {
+        let alias = p.c.expect(.RestOfLineKw)?
+        p.c.expect(.Newline)?
+        m.description = .Some(read_seq_text(alias))
+    } else if !p.c.eat(.Newline) {
+        fail p.c.wrong("'AS', 'NEWLINE'")
+    }
+    p.steps.push(if create { .Create(m) } else { .Mention(m) })
+}
+
+fn SeqParser.message(mut p: SeqParser) fails { Fault } {
+    let from = p.id()?
+    let circled = p.c.eat(.Central)
+    let .Some(line) = signal_line(p.c.kind()) else { fail p.c.wrong(SEQ_SIGNALS) }
+    p.c.i += 1
+    let mark = p.c.kind()
+    if mark is .Central || !circled && mark is .Plus | .Minus { p.c.i += 1 }
+    let to = p.id()?
+    let text = p.text()?
+    let circles = SeqCircles { from: circled, to: mark is .Central }
+    p.steps.push(.Mention(SeqMention { id: from.clone() }))
+    p.steps.push(.Mention(SeqMention { id: to.clone() }))
+    p.steps.push(.Message(from.clone(), to.clone(), text, line, circles))
+    if circles.to { p.signal(.Central, to) }
+    if circles.from { p.signal(.Central, from) }
+    if !circled && mark is .Plus { p.signal(.ActiveStart, to) }
+    if !circled && mark is .Minus { p.signal(.ActiveEnd, from) }
+}
+
+fn SeqParser.menu(mut p: SeqParser) fails { Fault } {
+    let word = p.c.kind()
+    p.c.i += 1
+    let id = p.mention()?
+    let text = p.text()?
+    if word is .Properties { p.steps.push(.Properties(id, text.text.clone())) }
+}
+
+fn SeqParser.note(mut p: SeqParser) fails { Fault } {
+    p.c.i += 1
+    let t = p.c.kind()
+    if !(t is .Over | .LeftOf | .RightOf) { fail p.c.wrong("'over', 'left_of', 'right_of'") }
+    p.c.i += 1
+    let first = p.mention()?
+    let second = if t is .Over && p.c.eat(.Comma) { p.mention()? } else { first.clone() }
+    p.steps.push(.Note(first, second, p.text()?, if t is .Over { .Over } else if t is .LeftOf { .Left } else { .Right }))
+}
+
+fn SeqParser.autonumber(mut p: SeqParser) fails { Fault } {
+    p.c.i += 1
+    let n = SeqNumbering { visible: true }
+    if p.c.kind() is .Num {
+        n.start = to_number(p.c.take())
+        n.step = if p.c.kind() is .Num { to_number(p.c.take()) } else { 1.0 }
+    } else if p.c.eat(.Off) {
+        n.visible = false
+    }
+    if !p.c.eat(.Newline) { fail p.c.wrong("'NEWLINE', 'NUM', 'off'") }
+    p.signal(.Autonumber(n))
+}
+
+fn SeqParser.open(mut p: SeqParser, t: SeqToken) fails { Fault } {
+    p.c.i += 1
+    let line = p.c.expect(.RestOfLineKw)?
+    p.blocks.push(t)
+    if t is .Box {
+        p.steps.push(.OpenBox(p.db.read_box(line)))
+    } else {
+        p.signal(.Open(if t is .ParOver { "par" } else { grammar_name("$t") }), "", read_seq_text(line))
+    }
+}
+
+fn SeqParser.shut(mut p: SeqParser) {
+    p.c.i += 1
+    let k = p.blocks.len() - 1
+    if p.blocks[k] is .Box { p.steps.push(.ShutBox) } else { p.signal(.Shut) }
+    p.blocks.truncate(k)
+}
+
+fn SeqParser.divide(mut p: SeqParser, t: SeqToken, in_block: SeqToken) fails { Fault } {
+    if !(t == .Else && in_block == .Alt || t == .And && in_block is .Par | .ParOver || t == .Option && in_block == .Critical) { fail p.c.wrong("'end'") }
+    p.c.i += 1
+    p.signal(.Divide, "", read_seq_text(p.c.expect(.RestOfLineKw)?))
+}
+
+fn SeqParser.in_box(mut p: SeqParser) fails { Fault } {
+    match p.c.kind() {
+        .Participant | .ParticipantActor | .Destroy => p.participant()?
+        .Newline => p.c.i += 1
+        .Close => p.shut()
+        _ => fail p.c.wrong("'end', 'NEWLINE', 'participant', 'participant_actor', 'destroy'")
+    }
+}
+
+/// Reads one statement; false at the end of the text.
+fn SeqParser.statement(mut p: SeqParser) -> bool fails { Fault } {
+    let t = p.c.kind()
+    let block = if p.blocks.is_empty() { SeqToken.End } else { p.blocks[p.blocks.len() - 1] }
+    if block is .Box {
+        p.in_box()?
+        return true
+    }
+    match t {
+        .Newline | .Invalid => p.c.i += 1
+        .Participant | .ParticipantActor | .Destroy => p.participant()?
+        .Create => {
+            p.c.i += 1
+            if !(p.c.kind() is .Participant | .ParticipantActor | .Destroy) { fail p.c.wrong("'participant', 'participant_actor', 'destroy'") }
+            p.participant(true)?
+        }
+        .Actor | .Link | .Links | .Properties | .Details | .Note => {
+            if t is .Note {
+                p.note()?
+            } else if t is .Actor || t is .Link && !(p.c.kind(1) is .Actor | .Link) {
+                p.message()?
+            } else {
+                p.menu()?
+            }
+            p.c.expect(.Newline)?
+        }
+        .Autonumber => p.autonumber()?
+        .Activate | .Deactivate => {
+            p.c.i += 1
+            let id = p.id()?
+            p.c.expect(.Newline)?
+            p.signal(if t is .Activate { .ActiveStart } else { .ActiveEnd }, id)
+        }
+        .Title | .LegacyTitle => p.db.title = p.c.take()
+        .AccTitle => {
+            p.c.i += 1
+            p.db.acc.title = trim(p.c.expect(.AccTitleValue)?)
+        }
+        .AccDescr => {
+            p.c.i += 1
+            set_accessible_descr(mut p.db.acc, trim(p.c.expect(.AccDescrValue)?))
+        }
+        .AccDescrMultilineValue => set_accessible_descr(mut p.db.acc, trim(p.c.take()))
+        .Loop | .Rect | .Opt | .Break | .Alt | .Par | .ParOver | .Critical | .Box => p.open(t)?
+        .Else | .And | .Option => p.divide(t, block)?
+        .Close => {
+            if block is .End { fail p.c.wrong("'NEWLINE', 'EOF'") }
+            p.shut()
+        }
+        .End => {
+            if !(block is .End) { fail p.c.wrong("'end'") }
+            return false
+        }
+        _ => fail p.c.wrong("'NEWLINE', 'ACTOR', 'participant', 'note', 'end'")
+    }
+    true
+}
+
+fn parse_sequence(source: str, config: Conf, title: str) -> SeqDb fails { Fault } {
+    let auto_wrap = if config.get("wrap") is .Bool(on) { on } else { config.get("sequence").get("wrap").is_true() }
+    let p = SeqParser { c: Cursor { t: tokenize_sequence(source), invalid: .Error }, db: SeqDb { title: title.clone(), auto_wrap } }
+    while p.c.eat(.Newline) {}
+    p.c.expect(.Sd)?
+    while p.statement()? {}
+    for step in p.steps { p.db.apply(step)? }
+    p.db
+}
