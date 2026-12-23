@@ -1,0 +1,47 @@
+/// Zooming by command. Port of the zoom actions of `actions/actionCanvas.tsx`.
+namespace editor
+
+pub fn action_zoom(mut e: Editor, move action: Action) -> ActionResult {
+    match move action {
+        .ZoomIn { anchor } => zoom_at(mut e, anchor, e.state.zoom + model.ZOOM_STEP)
+        .ZoomOut { anchor } => zoom_at(mut e, anchor, e.state.zoom - model.ZOOM_STEP)
+        .ResetZoom { anchor } => reset_zoom(mut e, anchor)
+        .Do(name) => match name {
+            .ZoomIn => zoom_at(mut e, .None, e.state.zoom + model.ZOOM_STEP)
+            .ZoomOut => zoom_at(mut e, .None, e.state.zoom - model.ZOOM_STEP)
+            .ResetZoom => reset_zoom(mut e, .None)
+            .ZoomToFit => fit_content(mut e, .ScaleDown, false)
+            .ZoomToFitSelection => fit_content(mut e, .Contain, true)
+            .ZoomToFitSelectionInViewport => fit_content(mut e, .ScaleDown, true)
+            _ => .Unavailable
+        }
+        _ => .Unavailable
+    }
+}
+
+priv fn zoom_at(mut e: Editor, anchor: Option<geo.Point>, zoom: f64) -> ActionResult {
+    let middle = geo.pt(e.state.width / 2.0 + e.state.offset_left, e.state.height / 2.0 + e.state.offset_top)
+    e.set_view(e.view_for_zoom(anchor ?? middle, model.get_normalized_zoom(zoom)))
+    .Done(.Eventually)
+}
+
+/// To 100%, or to the least zoom the constraints allow.
+priv fn reset_zoom(mut e: Editor, anchor: Option<geo.Point>) -> ActionResult {
+    let zoom = 1.0
+    if e.state.scroll_constraints is .Some(c) { if c.lock_zoom { zoom = c.zoom } }
+    zoom_at(mut e, anchor, zoom)
+}
+
+/// Shows the selection, the box of the constraints, or everything.
+priv fn fit_content(mut e: Editor, fit: Fit, prefers_selection: bool) -> ActionResult {
+    let selected: Vec<u64> = if prefers_selection { e.selection() } else { [] }
+    let b = if selected.len() > 0 {
+        shape.get_common_bounds(e.scene, selected)
+    } else if e.state.scroll_constraints is .Some(c) {
+        geo.Bounds { x1: c.x, y1: c.y, x2: c.x + c.width, y2: c.y + c.height }
+    } else {
+        shape.get_common_bounds(e.scene, [i for i in 0..e.scene.elements.len() if !e.scene.elements[i].is_deleted])
+    }
+    e.set_view(e.constrained(e.zoom_to_fit_bounds(b, fit, e.ui_offsets())))
+    .Done(.Eventually)
+}
