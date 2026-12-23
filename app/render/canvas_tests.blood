@@ -1,0 +1,109 @@
+/// Repairing the picture must leave the pixels a full repaint would.
+namespace render
+
+/// How many pixels differ by more than rounding, and the most any channel does.
+priv fn unlike(a: raster.Pixels, b: raster.Pixels) -> (u64, i32) {
+    let count: u64 = 0
+    let most: i32 = 0
+    for i in 0..a.data.len() / 4 {
+        if std.bytes.load_u32_le(a.data, i * 4) == std.bytes.load_u32_le(b.data, i * 4) { continue }
+        let off: i32 = 0
+        for k in 0..4 {
+            let d = a.data[i * 4 + k].to_i32() - b.data[i * 4 + k].to_i32()
+            off = std.num.max(off, if d < 0 { -d } else { d })
+        }
+        if off > 1 { count += 1 }
+        most = std.num.max(most, off)
+    }
+    (count, most)
+}
+
+priv fn far(x: f64) -> f64 { std.f64.floor((x * 2.0 - 1.0) * 60.0) / 2.0 }
+
+/// One random change of the kind that happens between two frames.
+priv fn change(mut random: model.SeededRandom, mut scene: model.Scene, mut state: model.AppState, mut input: SceneInput) -> str {
+    let n = scene.elements.len()
+    let at = std.f64.floor(random.next() * n.to_f64()).to_u64()
+    match std.f64.floor(random.next() * 13.0).to_u64() {
+        0 | 1 | 2 => {
+            state.scroll_x += far(random.next())
+            state.scroll_y += far(random.next())
+            "pan"
+        }
+        3 | 4 if n > 0 => {
+            scene.elements[at].x += far(random.next())
+            scene.elements[at].y += far(random.next())
+            scene.touch(at)
+            "drag"
+        }
+        5 if n > 0 => {
+            scene.elements[at].opacity = std.f64.floor(random.next() * 100.0)
+            scene.touch(at)
+            "fade"
+        }
+        6 if n > 1 => {
+            let e = scene.elements.remove(at) ?? return "nothing"
+            scene.elements.push(move e)
+            scene.reindex()
+            "raise"
+        }
+        7 if n > 0 => {
+            let id = scene.elements[at].id.clone()
+            if input.pending_erasure.contains(id) { let _ = input.pending_erasure.remove(id) } else { input.pending_erasure.insert(id) }
+            "erase"
+        }
+        8 if n > 0 => {
+            scene.elements[at].is_deleted = !scene.elements[at].is_deleted
+            scene.touch(at)
+            scene.trigger_restructure()
+            "delete"
+        }
+        9 | 10 if n > 0 => {
+            let id = scene.elements[at].id.clone()
+            if state.selected_element_ids.contains(id) { let _ = state.selected_element_ids.remove(id) } else { state.selected_element_ids.insert(id) }
+            "select"
+        }
+        11 => {
+            let box = model.Element { x: far(random.next()), y: far(random.next()), width: far(random.next()) * 4.0, height: far(random.next()) * 4.0 }
+            state.selection_element = if random.next() < 0.3 { .None } else { .Some(move box) }
+            "selection box"
+        }
+        12 => {
+            state.snap_lines.clear()
+            if random.next() < 0.7 {
+                let from = geo.pt(far(random.next()), far(random.next()))
+                state.snap_lines.push(model.SnapLine { kind: .Gap, direction: .Horizontal, points: [from, geo.pt(from.x + 60.0, from.y)] })
+            }
+            "snap"
+        }
+        _ => "nothing"
+    }
+}
+
+test "a repaired picture is the picture drawn from scratch" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let fonts = typeface.Fonts.open("assets/fonts/bundled.ttc")?
+        defer fonts.close()
+        let wrong: Vec<str> = []
+        let random = model.SeededRandom.new(11)
+        let cases = load_pictures(mut fonts)?
+        while cases.try_pop() is .Some(c) {
+            let PictureCase { name, scene, images, state, over, dpr, .. } = move c
+            state.frame_rendering.name = true
+            let input = SceneInput { dpr: dpr, clock: shape.LocalTime { now: 1.7e12 } }
+            let canvas = Canvas.new()
+            let _ = canvas.paint(scene, state, input, over, mut fonts, mut images)
+            for step in 0..16 {
+                let what = change(mut random, mut scene, mut state, mut input)
+                let _ = canvas.paint(scene, state, input, over, mut fonts, mut images)
+                let fresh = Canvas.new()
+                let _ = fresh.paint(scene, state, input, over, mut fonts, mut images)
+                let (count, most) = unlike(canvas.frame, fresh.frame)
+                // Curves are cut to fixed point relative to the repaired part, which now and then tips a pixel.
+                if most > 64 || count > 24 { wrong.push("$name, step $step, $what: $count pixels, off by $most") }
+            }
+        }
+        for line in wrong { std.sys.Stdio.write_out("$line\n")? }
+        assert wrong.is_empty()
+    }
+}

@@ -1,0 +1,182 @@
+/// PNG files, chunk by chunk. Port of the PNG half of `excalidraw/data/image.ts`; the pictures themselves are
+/// compressed here, where upstream leaves small ones to the browser.
+namespace render
+
+priv const PNG_SIGNATURE: [u8; 8] = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
+
+priv fn push_be32(mut out: Vec<u8>, x: u32) {
+    out.push((x >> 24).to_u8())
+    out.push((x >> 16 & 0xFF).to_u8())
+    out.push((x >> 8 & 0xFF).to_u8())
+    out.push((x & 0xFF).to_u8())
+}
+
+priv fn read_be32(d: [u8], at: u64) -> u32 {
+    d[at].to_u32() << 24 | d[at + 1].to_u32() << 16 | d[at + 2].to_u32() << 8 | d[at + 3].to_u32()
+}
+
+/// `encodePngChunk`
+fn push_png_chunk(mut out: Vec<u8>, name: str, data: [u8]) {
+    push_be32(mut out, data.len().to_u32())
+    let from = out.len()
+    out.push_bytes(std.bytes.of_str(name))
+    out.push_bytes(data)
+    let sum = std.hash.crc32(out[from..out.len()])
+    push_be32(mut out, sum)
+}
+
+/// `pngHeader`
+fn push_png_header(mut out: Vec<u8>, width: u32, height: u32, channels: u64) {
+    out.push_bytes(PNG_SIGNATURE)
+    let header: Vec<u8> = []
+    push_be32(mut header, width)
+    push_be32(mut header, height)
+    header.push_bytes([8u8, if channels == 3 { 2u8 } else { 6u8 }, 0u8, 0u8, 0u8])
+    push_png_chunk(mut out, "IHDR", header)
+}
+
+/// The content of a file's first `tEXt` chunk, `.None` if it has none. Fails on damaged files, as
+/// `png-chunks-extract` does.
+priv fn png_text_chunk(d: [u8]) -> Option<Vec<u8>> fails { BadSceneImage } {
+    if d.len() < 8 { fail BadSceneImage.Broken }
+    for i in 0..8 { if d[i] != PNG_SIGNATURE[i] { fail BadSceneImage.Broken } }
+    let at: u64 = 8
+    let found: Option<Vec<u8>> = .None
+    let is_first = true
+    loop {
+        if at + 12 > d.len() { fail BadSceneImage.Broken }
+        let size = read_be32(d, at).to_u64()
+        if size > d.len() - at - 12 { fail BadSceneImage.Broken }
+        let name = d[at + 4..at + 8]
+        if std.hash.crc32(d[at + 4..at + 8 + size]) != read_be32(d, at + 8 + size) { fail BadSceneImage.Broken }
+        if is_first && name != b"IHDR" { fail BadSceneImage.Broken }
+        is_first = false
+        if name == b"tEXt" && found.is_none() { found = .Some(d[at + 8..at + 8 + size].to_vec()) }
+        if name == b"IEND" { return found }
+        at += 12 + size
+    }
+}
+
+priv const IEND: [u8; 12] = [0, 0, 0, 0, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82]
+
+/// `encodePngMetadata`: puts a document into a PNG, in front of its end.
+pub fn add_png_scene(mut png: Vec<u8>, document: str) {
+    let end = png.len() - IEND.len()
+    png.truncate(end)
+    let text: Vec<u8> = []
+    text.push_bytes(std.bytes.of_str(EXCALIDRAW_MIME_TYPE))
+    text.push(0)
+    text.push_bytes(encode_scene(document))
+    push_png_chunk(mut png, "tEXt", text)
+    png.push_bytes(IEND)
+}
+
+/// `decodePngMetadata`: the document in a PNG.
+pub fn read_png_scene(png: [u8]) -> str fails { BadSceneImage } {
+    let text = png_text_chunk(png)? ?? fail BadSceneImage.NoScene
+    let split = text.find_index({ c => c == 0 }) ?? text.len()
+    if text[0..split] != std.bytes.of_str(EXCALIDRAW_MIME_TYPE) { fail BadSceneImage.NoScene }
+    if split == text.len() || std.bytes.find_byte_opt(text[split + 1..text.len()], 0).is_some() { fail BadSceneImage.Broken }
+    decode_scene(text[split + 1..text.len()], true)?
+}
+
+priv const FILTER_SUB: u8 = 1
+priv const FILTER_UP: u8 = 2
+
+/// Rows are compressed side by side in parts of about this many bytes.
+priv const PART_BYTES: u64 = 1 << 19
+
+/// The rows of one part, filtered, and what came of them.
+priv struct PngPart { from: u64, to: u64, rows: Vec<u8> = [], packed: Vec<u8> = [], sum: u32 = 1 }
+
+/// Writes a PNG from bands of rows, without holding on to them.
+struct PngPacker {
+    out: Vec<u8> = []
+    channels: u64
+    parts: Vec<PngPart> = []
+    sum: u32 = 1
+}
+
+/// `is_opaque`: leaves out the alpha, which must be 255 everywhere.
+fn PngPacker.new(width: u32, height: u32, is_opaque: bool) -> PngPacker {
+    let p = PngPacker { channels: if is_opaque { 3 } else { 4 } }
+    push_png_header(mut p.out, width, height, p.channels)
+    push_png_chunk(mut p.out, "IDAT", [0x78u8, 0x01u8])
+    p
+}
+
+fn PngPacker.add_rows(mut p: PngPacker, band: raster.Pixels, is_last: bool) needs { std.tasks.Tasks } {
+    let line = band.width.to_u64() * p.channels + 1
+    let height = band.height.to_u64()
+    let step = std.num.max<u64>(PART_BYTES / line, 1)
+    let count = (height + step - 1) / step
+    while p.parts.len() < count { p.parts.push(PngPart { from: 0, to: 0 }) }
+    for i in 0..count {
+        p.parts[i].from = i * step
+        p.parts[i].to = std.num.min<u64>(i * step + step, height)
+    }
+    let channels = p.channels
+    let parts: [PngPart] = p.parts.slice_mut(0, count)
+    std.tasks.par_for_chunks_mut(mut parts, 1, { _i: u64, mut part: [PngPart] => pack_part(mut part[0], band, channels) })
+    for i in 0..count {
+        push_png_chunk(mut p.out, "IDAT", p.parts[i].packed)
+        p.sum = adler32_combine(p.sum, p.parts[i].sum, (p.parts[i].to - p.parts[i].from) * line)
+    }
+    if is_last {
+        // An empty last block, and the checksum.
+        let end: Vec<u8> = [0x03, 0x00]
+        push_be32(mut end, p.sum)
+        push_png_chunk(mut p.out, "IDAT", end)
+        p.out.push_bytes(IEND)
+    }
+}
+
+fn PngPacker.finish(move p: PngPacker) -> Vec<u8> { std.mem.take(mut p.out) }
+
+priv fn pack_part(mut part: PngPart, band: raster.Pixels, channels: u64) {
+    let width = band.width.to_u64()
+    let line = width * channels + 1
+    let now: Vec<u8> = Vec.filled(line - 1, 0)
+    let last: Vec<u8> = Vec.filled(line - 1, 0)
+    part.rows.clear()
+    part.rows.resize_u8((part.to - part.from) * line, 0)
+    for y in part.from..part.to {
+        straight_row(mut now, band.data[y * width * 4..(y + 1) * width * 4], channels)
+        let to = (y - part.from) * line
+        let row: [u8] = part.rows.slice_mut(to, to + line)
+        // Parts don't know what is above them.
+        if y == part.from {
+            row[0] = FILTER_SUB
+            for i in 0..line - 1 { row[i + 1] = now[i].wrapping_sub(if i < channels { 0 } else { now[i - channels] }) }
+        } else {
+            row[0] = FILTER_UP
+            for i in 0..line - 1 { row[i + 1] = now[i].wrapping_sub(last[i]) }
+        }
+        std.mem.swap(mut now, mut last)
+    }
+    part.sum = std.compress.deflate.adler32(part.rows)
+    let out = std.mem.take(mut part.packed)
+    out.clear()
+    part.packed = deflate_band(part.rows, move out)
+}
+
+/// A row without premultiplied alpha, or without alpha.
+priv fn straight_row(mut out: [u8], row: [u8], channels: u64) {
+    let pixels = row.len() / 4
+    if channels == 3 {
+        for x in 0..pixels {
+            out[x * 3] = row[x * 4]
+            out[x * 3 + 1] = row[x * 4 + 1]
+            out[x * 3 + 2] = row[x * 4 + 2]
+        }
+        return
+    }
+    for x in 0..pixels {
+        let a = row[x * 4 + 3].to_u32()
+        for c in 0..3 {
+            let v = row[x * 4 + c].to_u32()
+            out[x * 4 + c] = if a == 255 { v.to_u8() } else if a == 0 { 0 } else { std.num.min<u32>((v * 255 + a / 2) / a, 255).to_u8() }
+        }
+        out[x * 4 + 3] = a.to_u8()
+    }
+}
