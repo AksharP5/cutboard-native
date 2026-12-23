@@ -1,6 +1,6 @@
 
-import { drawLine, lineHands, placePoints } from "../lines";
-import { moves, randomCases, randomScene } from "../random";
+import { drawLine, keyedCases, lineHands, placePoints } from "../lines";
+import { moves, randomScene } from "../random";
 import type { Case } from "../recorder";
 
 const { undo, redo, escape, click } = moves;
@@ -57,11 +57,11 @@ const scripted: Case[] = both.flatMap(tool => [
 
 export const cases: Case[] = [
   ...scripted,
-  ...randomCases("draw", 16, 7, rng => ({ state: { currentItemArrowType: rng.pick(["round", "sharp"] as const), currentItemRoundness: rng.pick(["round", "sharp"] as const) } }), draw),
-  ...randomCases("draw on a grid", 8, 7, () => ({ state: { gridModeEnabled: true } }), draw),
-  ...randomCases("draw by touch", 10, 6, () => ({}), [placePoints(both, "touch"), undo, redo, escape]),
-  ...randomCases("draw among shapes", 16, 7, rng => ({ elements: randomScene(rng, { count: 4 }) }), draw),
-  ...randomCases("draw among frames", 10, 7, rng => ({ elements: randomScene(rng, { count: 4, frames: true, groups: true }) }), draw),
-  ...randomCases("edit", 24, 14, () => ({}), [drawLine(both), placePoints(both), ...lineHands]),
-  ...randomCases("edit among shapes", 24, 14, rng => ({ elements: randomScene(rng, { count: 3 }) }), [drawLine(both), placePoints(both), ...lineHands]),
+  ...keyedCases("draw", 16, 7, rng => ({ state: { currentItemArrowType: rng.pick(["round", "sharp"] as const), currentItemRoundness: rng.pick(["round", "sharp"] as const) } }), draw),
+  ...keyedCases("draw on a grid", 8, 7, () => ({ state: { gridModeEnabled: true } }), draw),
+  ...keyedCases("draw by touch", 10, 6, () => ({}), [placePoints(both, "touch"), undo, redo, escape]),
+  ...keyedCases("draw among shapes", 16, 7, rng => ({ elements: randomScene(rng, { count: 4 }) }), draw),
+  ...keyedCases("draw among frames", 10, 7, rng => ({ elements: randomScene(rng, { count: 4, frames: true, groups: true }) }), draw),
+  ...keyedCases("edit", 24, 14, () => ({}), [drawLine(both), placePoints(both), ...lineHands]),
+  ...keyedCases("edit among shapes", 24, 14, rng => ({ elements: randomScene(rng, { count: 3 }) }), [drawLine(both), placePoints(both), ...lineHands]),
 ];

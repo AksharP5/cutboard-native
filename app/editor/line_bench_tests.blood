@@ -1,0 +1,74 @@
+/// What a sample of the pen and a move of a line cost among 10,000 elements. Runs with `EDITOR_BENCH=1` set.
+namespace editor
+
+/// 10,000 shapes in rows, and an editor to draw on top of them.
+fn crowded_editor(move fonts: typeface.Fonts, pen_points: u64) -> Editor {
+    let elements: Vec<model.Element> = []
+    for i in 0u64..10_000 {
+        let e = model.Element { id: "e$i", x: (i % 100).to_f64() * 60.0, y: (i / 100).to_f64() * 60.0, width: 45.0, height: 40.0, seed: i.to_u32() + 1 }
+        e.ty = match i % 3 { 0 => .Rectangle, 1 => .Ellipse, _ => .Diamond }
+        elements.push(move e)
+    }
+    let e = Editor.new(model.Scene.new(move elements), model.AppState { width: 1400.0, height: 900.0 }, move fonts)
+    e.reset_cursor()
+    if pen_points > 0 {
+        e.set_active_tool(.Freedraw)
+        let _ = e.handle(mouse_at(.Down, on_spiral(0)), 1.0)
+        for i in 1..pen_points { let _ = e.handle(mouse_at(.Move, on_spiral(i)), i.to_f64()) }
+    }
+    e
+}
+
+fn mouse_at(phase: Phase, p: geo.Point) -> Event {
+    .Pointer(Pointer { phase, id: 1, x: p.x, y: p.y, button: .Left, buttons: if phase is .Up { 0 } else { 1 }, pressure: 0.5, mods: Mods {} })
+}
+
+/// Where a spiral inside of the window is after so many steps.
+fn on_spiral(i: u64) -> geo.Point {
+    let turn = i.to_f64() * 0.05
+    let reach = 60.0 + (i % 5000).to_f64() * 0.06
+    geo.pt(700.0 + turn.cos() * reach, 450.0 + turn.sin() * reach)
+}
+
+/// The median and the worst of 400 moves, in microseconds.
+fn time_moves(name: str, mut e: Editor, from: u64) needs { std.sys.Clock } {
+    let took: Vec<u64> = []
+    for i in from..from + 400 {
+        let event = mouse_at(.Move, on_spiral(i))
+        let start = std.sys.Clock.now()
+        let _ = e.handle(move event, i.to_f64())
+        took.push(std.sys.Clock.now() - start)
+    }
+    took.sort()
+    let _ = dbg("$name: median ${took[200].to_f64() / 1000.0} us, worst ${took[399].to_f64() / 1000.0} us")
+}
+
+test "line timing" { provide { std.sys.Host } {
+    let _ = std.os.env("EDITOR_BENCH") ?? { return }
+    let fonts = typeface.Fonts.open("assets/fonts/bundled.ttc")?
+    for points in [100u64, 5000] {
+        let e = crowded_editor(move fonts, points)
+        time_moves("one more sample of a stroke of $points", mut e, points)
+        let x = e.scene.elements[10_000]
+        let took: Vec<u64> = []
+        for _ in 0..50 {
+            let start = std.sys.Clock.now()
+            let outline = sketch.freedraw_outline_points(x.points, x.pressures, sketch.Freedraw { stroke_width: x.stroke_width, constant: true })
+            let path = sketch.freedraw_path(outline)
+            took.push(std.sys.Clock.now() - start)
+            assert path.segs.len() > 0
+        }
+        took.sort()
+        let _ = dbg("its whole outline: median ${took[25].to_f64() / 1000.0} us")
+        fonts = (move e).close()
+    }
+    for kind in [model.ArrowType.Round, .Elbow] {
+        let e = crowded_editor(move fonts, 0)
+        e.state.current_item_arrow_type = kind
+        e.set_active_tool(.Arrow)
+        let _ = e.handle(mouse_at(.Down, geo.pt(700.0, 450.0)), 1.0)
+        time_moves("the end of a new $kind arrow", mut e, 2)
+        fonts = (move e).close()
+    }
+    (move fonts).close()
+} }

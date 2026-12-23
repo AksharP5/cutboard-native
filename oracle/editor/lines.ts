@@ -3,30 +3,57 @@ import { LinearElementEditor, isElbowArrow, isLinearElement } from "@excalidraw/
 import type { ExcalidrawLinearElement } from "@excalidraw/element/types";
 
 import { API } from "../helpers/api";
-import { inView, moves, onScreen, randomDrag, somewhere } from "./random";
+import { inView, moves, onScreen, randomCases, randomDrag, somewhere } from "./random";
 import { HEIGHT, WIDTH } from "./recorder";
 
 import type { Move, Rng } from "./random";
+import type { Setup } from "./recorder";
 import type { Recorder } from "./recorder";
 
 type Spot = [number, number];
 
+const MOD_KEYS = [["shift", "Shift"], ["ctrl", "Control"], ["alt", "Alt"]] as const;
+const held = new WeakMap<Recorder, string>();
+
+/** A recorder that presses and lets go of the modifier keys as a hand does, before events that have them. */
+const withKeys = (r: Recorder): Recorder => {
+  const hold = async (next = "") => {
+    let mods = held.get(r) ?? "";
+    for (const [name, key] of MOD_KEYS) {
+      if (mods.includes(name) === next.includes(name)) continue;
+      const up = mods.includes(name);
+      mods = MOD_KEYS.map(([other]) => other).filter(other => (other === name ? !up : mods.includes(other))).join(" ");
+      await r.key(key, { mods, up });
+    }
+    held.set(r, mods);
+  };
+  const point = (phase: "down" | "move" | "up"): Recorder["move"] => async (x, y, options) => {
+    await hold(options?.mods);
+    await r[phase](x, y, options);
+  };
+  const keyed: Pick<Recorder, "down" | "move" | "up" | "key"> = {
+    down: point("down"),
+    move: point("move"),
+    up: point("up"),
+    async key(key, options = {}) {
+      if (MOD_KEYS.some(([, name]) => name === key)) held.set(r, options.mods ?? "");
+      else await hold(options.mods);
+      await r.key(key, options);
+    },
+  };
+  return new Proxy(r, { get: (_, name) => (name in keyed ? keyed[name as keyof typeof keyed] : Reflect.get(r, name)) });
+};
+
+/** Random cases of hands that hold modifier keys down. */
+export const keyedCases = (name: string, seeds: number, length: number, setup: (rng: Rng) => Setup, hands: Move[]) =>
+  randomCases(name, seeds, length, setup, hands.map(hand => async (r: Recorder, rng: Rng) => {
+    // Shift under a still pointer makes upstream forget that the last point of an unfinished line was placed.
+    if (hand !== moves.redo || !r.h.state.multiElement) await hand(withKeys(r), rng);
+  }));
+
 export const KEY_MODS = ["", "", "", "", "", "shift", "ctrl", "alt"] as const;
 
 export const free = (rng: Rng): Spot => [rng.int(120, WIDTH - 80), rng.int(90, HEIGHT - 80)];
-
-const MOD_KEYS = [["shift", "Shift"], ["ctrl", "Control"], ["alt", "Alt"]] as const;
-
-/** Presses and lets go of modifier keys until these are held. */
-const hold = async (r: Recorder, was: string, next: string) => {
-  let mods = was;
-  for (const [name, key] of MOD_KEYS) {
-    if (mods.includes(name) === next.includes(name)) continue;
-    const up = mods.includes(name);
-    mods = MOD_KEYS.map(([other]) => other).filter(other => (other === name ? !up : mods.includes(other))).join(" ");
-    await r.key(key, { mods, up });
-  }
-};
 
 const near = (rng: Rng, [x, y]: Spot, reach: number): Spot => [
   Math.min(WIDTH - 50, Math.max(50, x + rng.int(-reach, reach))),
@@ -47,24 +74,20 @@ export const placePoints = (tools: readonly ("arrow" | "line")[], device: "mouse
   let at = spot(r, rng);
   const first = at;
   const count = rng.int(1, 5);
-  let mods = "";
   for (let i = 0; i < count; i++) {
-    const held = rng.pick(KEY_MODS);
-    await hold(r, mods, held);
-    mods = held;
+    const mods = rng.pick(KEY_MODS);
     if (device === "mouse") await r.move(...at, { mods, wait: 16 });
     await r.down(...at, { mods, device, wait: 600 });
     if (rng.chance(0.15)) at = near(rng, at, 60);
     if (rng.chance(0.2)) await r.move(...at, { mods, device, wait: 16 });
     await r.up(...at, { mods, device });
-    if (r.h.state.multiElement === null) return hold(r, mods, "");
+    if (r.h.state.multiElement === null) return;
     const next = rng.chance(0.6) ? near(rng, at, 200) : spot(r, rng);
     if (device === "mouse" && rng.chance(0.8)) await r.move(...near(rng, next, 40), { mods, wait: 16 });
     at = next;
   }
-  await hold(r, mods, "");
   const end = rng.pick(["enter", "escape", "again", "close", "tool", "tool", "key", "undo"] as const);
-  if (end === "enter") await r.press("Enter");
+  if (end === "enter" && r.h.state.multiElement) await r.press("Enter");
   if (end === "escape") await r.press("Escape");
   if (end === "again") {
     if (device === "mouse") await r.move(...at, { wait: 16 });
@@ -152,7 +175,8 @@ export const editLine: Move = async (r, rng) => {
   const line = selectedLine(r);
   if (!line) return pickLine(r, rng);
   if (r.h.state.selectedLinearElement!.isEditing) {
-    await rng.pick([() => r.press("Escape"), () => r.press("Enter"), () => r.click(...free(rng), { wait: 700 })])();
+    // Enter would start the label of an arrow.
+    await rng.pick([() => r.press("Escape"), () => r.press(line.type === "line" ? "Enter" : "Escape"), () => r.click(...free(rng), { wait: 700 })])();
     return;
   }
   if (rng.chance(0.4)) return r.action("toggleLinearEditor");

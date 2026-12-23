@@ -66,6 +66,8 @@ export class Recorder {
   /** Ids are renamed in the order the scene shows them, so that both sides agree whatever else drew an id. */
   private names = new Map<string, string>();
   private last: Snapshot = { elements: {}, order: [], state: {}, undo: 0, redo: 0 };
+  /** How rough lines look, and so where they are hit, hangs on a random seed: the replayer gives its elements these. */
+  private seeded = new Set<string>();
   private buttons = new Map<number, number>();
   private clicks = 1;
 
@@ -181,6 +183,11 @@ export class Recorder {
     for (const id of Object.keys(this.last.elements)) if (!now.elements[id]) elements[id] = null;
     if (Object.keys(elements).length) entry.elements = elements;
     if (now.order.join() !== this.last.order.join()) entry.order = now.order;
+    const seeds = h.elements.filter(element => !this.seeded.has(element.id)).map(element => {
+      this.seeded.add(element.id);
+      return [this.named(element.id)!, element.seed];
+    });
+    if (seeds.length) entry.seeds = Object.fromEntries(seeds);
     const state = diff(this.last.state, now.state);
     if (Object.keys(state).length) entry.state = state;
     if (now.undo !== this.last.undo) entry.undo = now.undo;
