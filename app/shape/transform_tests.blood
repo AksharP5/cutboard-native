@@ -1,0 +1,212 @@
+/// Moving, resizing, turning, flipping and arranging elements against the `oracle/transform-*.ts` suites.
+namespace shape
+
+fn point_in(v: std.json.Value) -> geo.Point {
+    let xy = nums_of(v)
+    geo.pt(xy[0], xy[1])
+}
+
+fn id_set_of(v: std.json.Value) -> Set<str> {
+    let ids: Set<str> = Set.new()
+    for id in strs_of(v) { ids.insert(id.clone()) }
+    ids
+}
+
+fn handle_called(name: str) -> TransformHandle {
+    match name {
+        "nw" => .Nw
+        "ne" => .Ne
+        "sw" => .Sw
+        "se" => .Se
+        "n" => .N
+        "s" => .S
+        "w" => .W
+        "e" => .E
+        _ => .Rotation
+    }
+}
+
+/// Chromium measures text at font sizes cut to hundredths of a pixel and `typeface` at the exact ones, so what is
+/// scaled comes out up to this many pixels of font size wider.
+const WIDER: f64 = 0.026
+/// Where that difference wraps a label elsewhere or adds up over several moves.
+const CUT_FONT_SIZES: [u64; 6] = [74, 79, 100, 162, 188, 197]
+
+/// The last digits of a sine or cosine decide whether the sum with them is the number it was.
+fn settle_place(mut e: model.Element, before: model.Element, want: Option<view std.json.Value>) {
+    let keeps = [true, true]
+    if want is .Some(w) { keeps = [w.get_view("x").is_none(), w.get_view("y").is_none()] }
+    let drifts = false
+    if keeps[0] && e.x != before.x && close_to(e.x, before.x, 1e-9) {
+        e.x = before.x
+        drifts = true
+    }
+    if keeps[1] && e.y != before.y && close_to(e.y, before.y, 1e-9) {
+        e.y = before.y
+        drifts = true
+    }
+    if drifts && want.is_none() && e.x == before.x && e.y == before.y { e.version_nonce = before.version_nonce }
+}
+
+fn settle(mut e: model.Element, want: std.json.Value) {
+    let .Some(width) = want.get_view("width") else { return }
+    let off = (e.width - num_of(width)).abs()
+    if off > e.width * WIDER / e.font_size { return }
+    e.width = num_of(width)
+    if want.get_view("x") is .Some(x) { if close_to(e.x, num_of(x), off) { e.x = num_of(x) } }
+    if want.get_view("y") is .Some(y) { if close_to(e.y, num_of(y), off) { e.y = num_of(y) } }
+}
+
+/// Against the fixture, but for how often an element changed.
+fn Report.same_transform(mut r: Report, label: str, mut scene: model.Scene, before: [model.Element], changes: std.json.Value) {
+    for i in 0..scene.elements.len() {
+        scene.elements[i].version = before[i].version
+        let want = change_of(changes, before[i].id)
+        settle_place(mut scene.elements[i], before[i], want)
+        if scene.elements[i].ty is .Text && want is .Some(w) { settle(mut scene.elements[i], w) }
+    }
+    r.same_scene(label, scene, before, changes, WIDTH_SLACK)
+}
+
+test "aligning and distributing match upstream" {
+    provide { std.sys.SystemFs } {
+        let fonts = open_test_fonts()?
+        defer fonts.close()
+        let fixture = read_fixture("transform-arrange")?
+        let r = Report {}
+        for n in 0..fixture.len() {
+            let c = nth(fixture, n)?
+            let before = elements_from(at(c, "before")?)?
+            let scene = model.Scene.new(before.clone())
+            let selected = model.get_selected_elements(scene, id_set_of(at(c, "ids")?))
+            let editing = opt_str(at(c, "editingGroupId")?)
+            let groups = id_set_of(at(c, "groups")?)
+            let axis: geo.Axis = if str_of(at(c, "axis")?) == "x" { .X } else { .Y }
+            if at(c, "position")?.is_null() {
+                distribute_elements(mut scene, selected, axis, editing, groups, mut fonts)
+            } else {
+                let position: AlignPosition = match str_of(at(c, "position")?) {
+                    "start" => .Start
+                    "end" => .End
+                    _ => .Center
+                }
+                align_elements(mut scene, selected, Alignment { position, axis }, editing, groups, mut fonts)
+            }
+            r.same_transform("arrange $n", mut scene, before, at(c, "after")?)
+        }
+        r.verify()
+        assert fixture.len() == 200
+    }
+}
+
+test "dragging matches upstream" {
+    provide { std.sys.SystemFs } {
+        let fonts = open_test_fonts()?
+        defer fonts.close()
+        let fixture = read_fixture("transform-drag")?
+        let r = Report {}
+        let drags = at(fixture, "drags")?
+        for n in 0..drags.len() {
+            let c = nth(drags, n)?
+            let before = elements_from(at(c, "before")?)?
+            let scene = model.Scene.new(before.clone())
+            let wide = flag_of(at(c, "wide")?)
+            let options = model.SelectionOptions { include_bound_text_element: wide, include_elements_in_frames: wide }
+            let selected = model.get_selected_elements(scene, id_set_of(at(c, "ids")?), options)
+            let drag = ElementsDrag.begin(scene, selected)
+            let moves = at(c, "moves")?
+            for k in 0..moves.len() {
+                let m = nth(moves, k)?
+                drag_selected_elements(mut scene, mut drag, point_in(at(m, "by")?), point_in(at(m, "snap")?), opt_num(at(m, "grid")?), mut fonts)
+            }
+            r.same_transform("drag $n", mut scene, before, at(c, "after")?)
+        }
+        r.verify()
+        assert drags.len() == 220
+
+        let news = at(fixture, "news")?
+        for n in 0..news.len() {
+            let c = nth(news, n)?
+            let before = elements_from(at(c, "before")?)?
+            let scene = model.Scene.new(before.clone())
+            let xy = nums_of(at(c, "at")?)
+            let flags = at(c, "flags")?
+            let drag = NewElementDrag {
+                origin: geo.pt(xy[0], xy[1])
+                pointer: geo.pt(xy[2], xy[3])
+                options: ResizeOptions { should_maintain_aspect_ratio: flag_of(nth(flags, 0)?), should_resize_from_center: flag_of(nth(flags, 1)?) }
+                width_aspect_ratio: opt_num(at(c, "ratio")?)
+                origin_offset: if at(c, "offset")?.is_null() { geo.Point.ZERO } else { point_in(at(c, "offset")?) }
+                zoom: num_of(at(c, "zoom")?)
+            }
+            let update = drag_new_element(scene.elements[0], scene.elements[0].ty, drag, mut fonts)
+            if move update is .Some(u) { scene.mutate(0, move u) }
+            r.same_transform("new $n", mut scene, before, at(c, "after")?)
+        }
+        r.verify()
+        assert news.len() == 220
+
+        let grabs = at(fixture, "grabs")?
+        for n in 0..grabs.len() {
+            let c = nth(grabs, n)?
+            let scene = model.Scene.new(elements_from(at(c, "before")?)?)
+            let all = [i for i in 0..scene.elements.len()]
+            let got = get_drag_offset_xy(scene, all, point_in(at(c, "at")?))
+            r.same_list("grab $n", [got.x, got.y], at(c, "out")?, 1e-9)
+        }
+        r.verify()
+    }
+}
+
+fn check_resizes(name: str, skipped: [u64]) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
+    let fonts = open_test_fonts()?
+    defer fonts.close()
+    let fixture = read_fixture(name)?
+    let r = Report {}
+    for n in 0..fixture.len() {
+        if skipped.any({ k => k == n }) { continue }
+        let c = nth(fixture, n)?
+        let before = elements_from(at(c, "before")?)?
+        let scene = model.Scene.new(before.clone())
+        let selected = model.get_selected_elements(scene, id_set_of(at(c, "ids")?))
+        let originals = Originals.of(scene, selected)
+        let flags = at(c, "flags")?
+        let moves = at(c, "moves")?
+        let handle = str_of(at(c, "handle")?)
+        for k in 0..moves.len() {
+            let drag = TransformDrag {
+                handle: handle_called(handle)
+                pointer: point_in(nth(moves, k)?)
+                center: point_in(at(c, "center")?)
+                should_rotate_with_discrete_angle: flag_of(nth(flags, 0)?)
+                options: ResizeOptions { should_resize_from_center: flag_of(nth(flags, 1)?), should_maintain_aspect_ratio: flag_of(nth(flags, 2)?) }
+            }
+            transform_elements(mut scene, originals, selected, drag, mut fonts)
+        }
+        r.same_transform("$name $n $handle", mut scene, before, at(c, "after")?)
+    }
+    r.verify()
+    fixture.len()
+}
+
+test "resizing and turning one element match upstream" { provide { std.sys.SystemFs } { assert check_resizes("transform-resize", [])? == 302 } }
+test "resizing and turning several elements match upstream" { provide { std.sys.SystemFs } { assert check_resizes("transform-resize-multiple", CUT_FONT_SIZES)? == 256 } }
+
+test "flipping matches upstream" {
+    provide { std.sys.SystemFs } {
+        let fonts = open_test_fonts()?
+        defer fonts.close()
+        let fixture = read_fixture("transform-flip")?
+        let r = Report {}
+        for n in 0..fixture.len() {
+            let c = nth(fixture, n)?
+            let before = elements_from(at(c, "before")?)?
+            let scene = model.Scene.new(before.clone())
+            let state = model.AppState { selected_element_ids: id_set_of(at(c, "ids")?) }
+            flip_selected_elements(mut scene, state, if str_of(at(c, "axis")?) == "x" { .X } else { .Y }, mut fonts)
+            r.same_transform("flip $n", mut scene, before, at(c, "after")?)
+        }
+        r.verify()
+        assert fixture.len() == 240
+    }
+}

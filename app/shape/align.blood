@@ -19,7 +19,6 @@ pub fn align_elements(
 ) {
     let groups = get_selected_elements_by_group(scene, selected, editing_group_id, selected_group_ids)
     let all = extent_along(get_common_bounds(scene, selected), alignment.axis)
-    let labels: Vec<u64> = []
     for group in groups {
         let own = extent_along(get_common_bounds(scene, group), alignment.axis)
         let by = match alignment.position {
@@ -27,9 +26,8 @@ pub fn align_elements(
             .Center => all.mid() - own.mid()
             .End => all.end - own.end
         }
-        move_group(mut scene, group, alignment.axis, by, mut labels)
+        move_group(mut scene, group, alignment.axis, by, mut fonts)
     }
-    wrap_arrow_labels(mut scene, labels, mut fonts)
 }
 
 /// Where something begins and ends along one axis.
@@ -44,8 +42,9 @@ priv fn extent_along(b: geo.Bounds, axis: geo.Axis) -> Extent {
 }
 
 /// Moves the group's live elements and the arrows bound to them from outside of it.
-priv fn move_group(mut scene: model.Scene, group: [u64], axis: geo.Axis, by: f64, mut labels: Vec<u64>) {
+priv fn move_group(mut scene: model.Scene, group: [u64], axis: geo.Axis, by: f64, mut fonts: typeface.Fonts) {
     let ids = ids_of(scene, group)
+    let labels: Vec<u64> = []
     for i in group {
         if scene.elements[i].is_deleted { continue }
         let x = scene.elements[i].x + if axis is .X { by } else { 0.0 }
@@ -53,6 +52,7 @@ priv fn move_group(mut scene: model.Scene, group: [u64], axis: geo.Axis, by: f64
         scene.mutate(i, model.ElementUpdate { x: .Some(x), y: .Some(y) })
         update_bound_elements(mut scene, i, ids, mut labels)
     }
+    wrap_arrow_labels(mut scene, labels, mut fonts)
 }
 
 priv fn ids_of(scene: model.Scene, elements: [u64]) -> Set<str> {
