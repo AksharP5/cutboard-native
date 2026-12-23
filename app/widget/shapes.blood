@@ -111,7 +111,36 @@ priv fn set_line(mut fonts: typeface.Fonts, text: str, from: u64, to: u64, set: 
         }
         layout.width += gone
     }
+    if words.contains("\t") {
+        let font = typeface.Font { family: set.family, size: set.size }
+        let stop = typeface.layout_line(mut fonts, " ", font, false).width * 8.0
+        set_tabs(mut layout, words, stop, typeface.layout_line(mut fonts, "0", font, false).width / 2.0)
+    }
     SetLine { from, to, layout: move layout }
+}
+
+/// Moves what follows a tab to the next multiple of `stop` that is at least `least` away. Only where the text runs from left to right.
+priv fn set_tabs(mut layout: typeface.LineLayout, words: str, stop: f64, least: f64) {
+    if stop <= 0.0 || layout.graphemes.any({ g => g.is_rtl }) { return }
+    let shifts: Vec<(f64, f64)> = []
+    let shift: f64 = 0.0
+    for g in mut layout.graphemes {
+        let end = g.right
+        g.left += shift
+        if words[g.start..g.end] == "\t" {
+            shift = (((g.left + least) / stop + 0.001).floor() + 1.0) * stop - end
+            shifts.push((end, shift))
+        }
+        g.right = end + shift
+    }
+    for run in mut layout.runs {
+        for g in mut run.glyphs {
+            let by: f64 = 0.0
+            for (from, shift) in shifts { if g.x >= from - 0.001 { by = shift } }
+            g.x += by
+        }
+    }
+    layout.width += shift
 }
 
 /// The text on the lines it has itself.
@@ -172,6 +201,7 @@ fn Shapes.fit(mut s: Shapes, mut fonts: typeface.Fonts, text: str, plain: u32, o
 
 /// The lines a text takes in a width.
 priv fn wrap_lines(mut fonts: typeface.Fonts, text: str, set: Setting, width: f64) -> Vec<SetLine> {
+    if text.contains("\t") { return wrap_tabbed(mut fonts, text, set, width) }
     let lines: Vec<SetLine> = []
     let font = typeface.Font { family: set.family, size: set.size }
     for line in typeface.get_wrapped_text_lines(mut fonts, text, font, std.num.max(width, 1.0)) {
@@ -179,6 +209,36 @@ priv fn wrap_lines(mut fonts: typeface.Fonts, text: str, set: Setting, width: f6
     }
     if lines.is_empty() { lines.push(set_line(mut fonts, text, 0, 0, set)) }
     lines
+}
+
+/// The same for a text with tabs, whose width depends on where they are: breaks after spaces, or anywhere in a word
+/// that is too long.
+priv fn wrap_tabbed(mut fonts: typeface.Fonts, text: str, set: Setting, width: f64) -> Vec<SetLine> {
+    let lines: Vec<SetLine> = []
+    let from: u64 = 0
+    let bytes: [u8] = text
+    loop {
+        let end = from
+        while end < bytes.len() && bytes[end] != '\n' { end += 1 }
+        let line = set_line(mut fonts, text, from, end, set)
+        let next = end + 1
+        let after_space: Option<(u64, u64)> = .None
+        let words_end: u64 = 0
+        for g in line.layout.graphemes {
+            let is_blank = bytes[from + g.start] == ' ' || bytes[from + g.start] == '\t'
+            if !is_blank && words_end < g.start && g.start > 0 { after_space = .Some((words_end, g.start)) }
+            if !is_blank && g.right > width + SLACK && g.start > 0 {
+                let (to, start) = after_space ?? (g.start, g.start)
+                end = from + to
+                next = from + start
+                break
+            }
+            if !is_blank { words_end = g.end }
+        }
+        if next <= text.len() && next == end + 1 && (end == text.len() || bytes[end] == '\n') || end == text.len() { lines.push(move line) } else { lines.push(set_line(mut fonts, text, from, end, set)) }
+        if end >= text.len() { return lines }
+        from = next
+    }
 }
 
 @inline
