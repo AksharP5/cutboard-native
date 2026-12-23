@@ -1,0 +1,192 @@
+/// Every function about single elements against `oracle/shape.ts`.
+namespace shape
+
+fn heading_out(h: Heading, mut g: Got) { g.point(h.vector()) }
+
+fn arc_out(arc: Option<model.EllipseArc>, mut g: Got) {
+    if arc is .Some(a) {
+        g.num(a.start)
+        g.num(a.sweep)
+    }
+}
+
+fn size_out(s: geo.Size, mut g: Got) { g.point(geo.pt(s.width, s.height)) }
+
+fn evaluate(name: str, e: model.Element, mut a: Args, mut g: Got) -> bool {
+    match name {
+        "comparisons" => {
+            g.flag(has_background(e.ty))
+            g.flag(has_fill_style(e.ty))
+            g.flag(has_stroke_color(e.ty))
+            g.flag(has_stroke_width(e.ty))
+            g.flag(has_stroke_style(e.ty))
+            g.flag(has_roughness(e.ty))
+            g.flag(has_freedraw_mode(e.ty))
+            g.flag(can_change_roundness(e.ty))
+            g.flag(can_have_arrowheads(e.ty))
+        }
+        "isInvisiblySmallElement" => g.flag(is_invisibly_small_element(e))
+        "getPositionAfterHeightChange" => {
+            let next = a.num()
+            g.point(get_position_after_height_change(e, next))
+            g.point(get_position_after_height_change(e, next, .Bottom))
+            g.point(get_position_after_height_change(e, next, .Center))
+        }
+        "getPerfectElementSize" => {
+            let w = a.num()
+            size_out(get_perfect_element_size(e.ty, w, a.num()), mut g)
+        }
+        "getLockedLinearCursorAlignSize" => {
+            let origin = a.point()
+            let by = a.point()
+            size_out(get_locked_linear_cursor_align_size(origin, origin.x + by.x, origin.y + by.y, .Some(a.num())), mut g)
+        }
+        "getNormalizedDimensions" => {
+            let at = a.point()
+            let by = a.point()
+            let b = get_normalized_dimensions(Box { x: at.x, y: at.y, width: by.x, height: by.y })
+            g.point(geo.pt(b.x, b.y))
+            g.point(geo.pt(b.width, b.height))
+        }
+        "isPathALoop" => {
+            g.flag(is_path_a_loop(e.points))
+            g.flag(is_path_a_loop(e.points, a.num()))
+        }
+        "getCornerRadius" => g.num(get_corner_radius(a.num(), e))
+        "deconstructRectanguloidElement" => g.outline(deconstruct_rectanguloid_element(e, a.num()))
+        "deconstructDiamondElement" => g.outline(deconstruct_diamond_element(e, a.num()))
+        "deconstructEllipseArcElement" => g.outline(deconstruct_ellipse_arc_element(e, a.num()))
+        "getDiamondPoints" => {
+            let d = get_diamond_points(e)
+            g.points([d.top, d.right, d.bottom, d.left])
+        }
+        "getPolygonShape" => g.points(get_polygon_shape(e)[..])
+        "segmentIntersectRectangleElement" => {
+            let from = a.point()
+            let segment = geo.line_segment(from, a.point())
+            let out: Vec<geo.Point> = []
+            segment_intersect_rectangle_element(e, segment, a.num(), mut out)
+            g.points(out)
+        }
+        "headingForPointFromElement" => {
+            let aabb = a.bounds()
+            heading_out(heading_for_point_from_element(e, aabb, a.point()), mut g)
+        }
+        "vectorToHeading" => heading_out(vector_to_heading(a.point()), mut g)
+        "getEllipseArcPoint" => g.point(get_ellipse_arc_point(e, a.num()))
+        "normalizeEllipseArc" => {
+            let arc = get_ellipse_arc(e)
+            arc_out(normalize_ellipse_arc(model.EllipseArc { start: arc.start * 3.0 - 9.0, sweep: arc.sweep }), mut g)
+        }
+        "flipEllipseArc" => {
+            let k = a.num()
+            arc_out(flip_ellipse_arc(get_ellipse_arc(e), Flip { x: k != 1.0, y: k != 0.0 }), mut g)
+        }
+        "ellipseArcIncludesAngle" => g.flag(ellipse_arc_includes_angle(get_ellipse_arc(e), a.num()))
+        "isPartialEllipseArc" => g.flag(is_ellipse_arc_element(e))
+        "getEllipseShape" => {
+            let s = get_ellipse_shape(e)
+            g.point(s.center)
+            g.num(s.angle)
+            g.point(geo.pt(s.half_width, s.half_height))
+        }
+        "pointInEllipse" => {
+            let p = a.point()
+            g.flag(point_in_ellipse(p, get_ellipse_shape(e)))
+            g.flag(point_on_ellipse(p, get_ellipse_shape(e), 12.0))
+        }
+        "ellipseAxes" => {
+            let s = get_ellipse_shape(e)
+            let (major, minor) = ellipse_axes(s)
+            g.point(geo.pt(major, minor))
+            g.num(ellipse_focus_to_center(s))
+            g.points(ellipse_extremes(s)[..])
+        }
+        _ => return false
+    }
+    true
+}
+
+test "functions of one element match upstream" {
+    provide { std.sys.SystemFs } {
+        let source: str = std.sys.Fs.read_text("app/shape/fixtures/elements.json")?
+        let doc = std.json.Cursor.new(source)
+        let scene = scene_of(doc.field("elements")?)
+        let cases = doc.field("cases")?
+        let checked: u64 = 0
+        while cases.next_elem()? is .Some(row) {
+            let name = row.index(0)?.as_str()?
+            let at = number_of(row.index(1)?).to_u64()
+            let a = Args { nums: numbers_of(row.index(2)?) }
+            let g = Got {}
+            let label = "$name[$at ${scene.elements[at].ty}]"
+            if !evaluate(name, scene.elements[at], mut a, mut g) { std.test.assert_eq(label, "ported", "unknown") }
+            check_numbers(label, g.nums, numbers_of(row.index(3)?))
+            checked += 1
+        }
+        assert checked > 2000
+    }
+}
+
+fn string_list(c: std.json.Cursor) -> str { "${strings_of(c)}" }
+fn sorted_ids(ids: Set<str>) -> str {
+    let list = ids.items()
+    list.sort()
+    "$list"
+}
+fn optional_text(c: std.json.Cursor) -> str { if is_null(c) { "none" } else { text_of(c) } }
+fn position_lists(c: std.json.Cursor) -> str {
+    let out: Vec<Vec<u64>> = []
+    let list = c
+    while (list.next_elem() ?? .None) is .Some(x) { out.push(positions_of(x)) }
+    "$out"
+}
+
+test "groups match upstream" {
+    provide { std.sys.SystemFs } {
+        let source: str = std.sys.Fs.read_text("app/shape/fixtures/groups.json")?
+        let scenes = std.json.Cursor.new(source)
+        let n: u64 = 0
+        while scenes.next_elem()? is .Some(s) {
+            let scene = scene_of(s.field("elements")?)
+            let live: Vec<u64> = [i for i in 0..scene.elements.len() if !scene.elements[i].is_deleted]
+            let editing: Option<str> = if is_null(s.field("editing")?) { .None } else { .Some(text_of(s.field("editing")?)) }
+            let chosen = positions_of(s.field("chosen")?)
+            let group = text_of(s.field("group")?)
+            let selected: Set<str> = Set.new()
+            for id in strings_of(s.field("groups")?) { selected.insert(id.clone()) }
+
+            let next_editing = editing.clone()
+            let next_groups = selected.clone()
+            let next_elements: Set<str> = Set.new()
+            select_group(group, scene, live, mut next_editing, mut next_groups, mut next_elements)
+            let want = s.field("selectGroup")?
+            let picked: Vec<u64> = [i for i in live if next_elements.contains(scene.elements[i].id)]
+            std.test.assert_eq("selectGroup elements $n", "$picked", "${positions_of(want.index(0)?)}")
+            std.test.assert_eq("selectGroup groups $n", sorted_ids(next_groups), string_list(want.index(1)?))
+            std.test.assert_eq("selectGroup editing $n", next_editing ?? "none", optional_text(want.index(2)?))
+
+            std.test.assert_eq("fromGiven $n", sorted_ids(select_groups_from_given_elements(scene, chosen, editing)), string_list(s.field("fromGiven")?))
+            std.test.assert_eq("inGroup $n", "${get_elements_in_group(scene, group)}", "${positions_of(s.field("inGroup")?)}")
+            std.test.assert_eq("maximum $n", "${get_maximum_groups(scene, chosen)}", position_lists(s.field("maximum")?))
+            std.test.assert_eq("sameGroup $n", elements_are_in_same_group(scene, chosen), s.field("sameGroup")?.as_bool()?)
+            std.test.assert_eq("liveGroups $n", "${get_non_deleted_group_ids(scene).items()}", string_list(s.field("liveGroups")?))
+            std.test.assert_eq("byGroup $n", "${get_selected_elements_by_group(scene, chosen, editing, selected)}", position_lists(s.field("byGroup")?))
+            let rows = s.field("perElement")?
+            for i in live {
+                let .Some(row) = rows.next_elem()? else { break }
+                let e = scene.elements[i]
+                let label = "element $n.$i"
+                let via = if get_selected_group_for_element(e, editing, selected) is .Some(id) { id.to_owned() } else { "none" }
+                std.test.assert_eq(label, via, optional_text(row.index(0)?))
+                let inner = if get_selected_group_id_for_element(e, selected) is .Some(id) { id.to_owned() } else { "none" }
+                std.test.assert_eq(label, inner, optional_text(row.index(1)?))
+                std.test.assert_eq(label, "${add_to_group(e.group_ids, "new", editing)}", string_list(row.index(2)?))
+                std.test.assert_eq(label, "${remove_from_selected_groups(e.group_ids, selected)}", string_list(row.index(3)?))
+                std.test.assert_eq(label, "${get_new_group_ids_for_duplication(e.group_ids, editing, { id => "$id'" })}", string_list(row.index(4)?))
+            }
+            n += 1
+        }
+        assert n == 40
+    }
+}

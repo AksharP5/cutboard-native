@@ -1,0 +1,281 @@
+/// Port of `sloppy/src/generator.ts`. Each function takes the options it draws with and keeps them in the
+/// `Drawable`, as upstream does.
+namespace sketch
+
+priv fn has_stroke(o: Options) -> bool { o.stroke != "none" }
+
+priv fn stroke_set(move segs: Vec<geo.Seg>) -> OpSet { OpSet { ty: .Path, path: geo.Path { segs: move segs } } }
+priv fn fill_set(move segs: Vec<geo.Seg>) -> OpSet { OpSet { ty: .FillPath, path: geo.Path { segs: move segs } } }
+
+priv fn sketch_set(mut pen: Pen, o: Options, mut rings: Rings) -> OpSet {
+    let dashes = Dashes { offset: o.dash_offset, gap: o.dash_gap, zigzag_offset: o.zigzag_offset }
+    let segs = pattern_fill(mut pen, o.fill_style, o.fill_weight, dashes, mut rings)
+    OpSet { ty: .FillSketch, path: geo.Path { segs: move segs } }
+}
+
+/// `RoughGenerator.line`.
+pub fn line(x1: f64, y1: f64, x2: f64, y2: f64, move o: Options) -> Drawable {
+    let pen = pen_of(o)
+    let segs: Vec<geo.Seg> = Vec.with_capacity(4)
+    double_line(mut pen, geo.pt(x1, y1), geo.pt(x2, y2), pen.single_stroke, mut segs)
+    Drawable { shape: .Line, options: move o, sets: [stroke_set(move segs)] }
+}
+
+/// `RoughGenerator.rectangle`.
+pub fn rectangle(x: f64, y: f64, width: f64, height: f64, move o: Options) -> Drawable {
+    let corners: [geo.Point; 4] = [geo.pt(x, y), geo.pt(x + width, y), geo.pt(x + width, y + height), geo.pt(x, y + height)]
+    closed_shape(.Rectangle, corners, move o)
+}
+
+/// `RoughGenerator.polygon`.
+pub fn polygon(points: [geo.Point], move o: Options) -> Drawable { closed_shape(.Polygon, points, move o) }
+
+priv fn closed_shape(shape: Shape, points: [geo.Point], move o: Options) -> Drawable {
+    let pen = pen_of(o)
+    let outline = rough_linear_path(mut pen, points, true)
+    let sets: Vec<OpSet> = Vec.with_capacity(2)
+    if o.fill != "" && points.len() > 0 {
+        let rings = one_ring(points.to_vec())
+        if o.fill_style is .Solid { sets.push(fill_set(solid_fill(mut pen, rings))) }
+        else { sets.push(sketch_set(mut pen, o, mut rings)) }
+    }
+    if has_stroke(o) { sets.push(stroke_set(move outline)) }
+    Drawable { shape, options: move o, sets: move sets }
+}
+
+/// `RoughGenerator.linearPath`.
+pub fn linear_path(points: [geo.Point], move o: Options) -> Drawable {
+    let pen = pen_of(o)
+    let segs = rough_linear_path(mut pen, points, false)
+    Drawable { shape: .LinearPath, options: move o, sets: [stroke_set(move segs)] }
+}
+
+/// `RoughGenerator.ellipse`, centred at `x`, `y`.
+pub fn ellipse(x: f64, y: f64, width: f64, height: f64, move o: Options) -> Drawable {
+    let pen = pen_of(o)
+    let center = geo.pt(x, y)
+    let params = ellipse_params(mut pen, width, height)
+    let outline: Vec<geo.Seg> = Vec.with_capacity(32)
+    let core: Vec<geo.Point> = Vec.with_capacity(32)
+    ellipse_with_params(mut pen, center, params, mut core, mut outline)
+    let sets: Vec<OpSet> = Vec.with_capacity(2)
+    if o.fill != "" {
+        if o.fill_style is .Solid {
+            let segs: Vec<geo.Seg> = Vec.with_capacity(outline.len())
+            ellipse_with_params(mut pen, center, params, mut core, mut segs)
+            sets.push(fill_set(move segs))
+        } else {
+            let rings = one_ring(move core)
+            sets.push(sketch_set(mut pen, o, mut rings))
+        }
+    }
+    if has_stroke(o) { sets.push(stroke_set(move outline)) }
+    Drawable { shape: .Ellipse, options: move o, sets: move sets }
+}
+
+/// `RoughGenerator.circle`.
+pub fn circle(x: f64, y: f64, diameter: f64, move o: Options) -> Drawable {
+    let drawable = ellipse(x, y, diameter, diameter, move o)
+    drawable.shape = .Circle
+    drawable
+}
+
+/// `RoughGenerator.ellipseArc`: the wedge of an ellipse centred at `x`, `y` from the parametric angle `start`
+/// over `sweep` radians, clockwise on screen from 3 o'clock.
+pub fn ellipse_arc(x: f64, y: f64, width: f64, height: f64, start: f64, sweep: f64, move o: Options) -> Drawable {
+    let pen = pen_of(o)
+    let center = geo.pt(x, y)
+    let span = arc_span(start, sweep)
+    let outline: Vec<geo.Seg> = Vec.with_capacity(32)
+    let rim: Vec<geo.Point> = Vec.with_capacity(16)
+    let params = rough_ellipse_arc(mut pen, center, width, height, span, mut rim, mut outline)
+    let sets: Vec<OpSet> = Vec.with_capacity(2)
+    if o.fill != "" {
+        let seed = pen.seed
+        switch_stream(mut pen, seed, .Fill)
+        if o.fill_style is .Solid {
+            let segs: Vec<geo.Seg> = Vec.with_capacity(rim.len() + 2)
+            arc_stroke(mut pen, center, params, span, 1.0, mut rim, mut segs)
+            segs.push(.Line(center))
+            sets.push(fill_set(move segs))
+        } else {
+            rim.push(center)
+            let rings = one_ring(move rim)
+            sets.push(sketch_set(mut pen, o, mut rings))
+        }
+    }
+    if has_stroke(o) { sets.push(stroke_set(move outline)) }
+    Drawable { shape: .EllipseArc, options: move o, sets: move sets }
+}
+
+/// `RoughGenerator.curve`.
+pub fn curve(points: [geo.Point], move o: Options) -> Drawable {
+    let pen = pen_of(o)
+    let outline = rough_curve(mut pen, points)
+    let sets: Vec<OpSet> = Vec.with_capacity(2)
+    if o.fill != "" && o.fill != "none" && points.len() >= 3 {
+        if o.fill_style is .Solid {
+            roughen_fill(mut pen, o)
+            sets.push(fill_set(one_contour(rough_curve(mut pen, points))))
+        } else {
+            let sampled = geo.points_on_bezier_curves(geo.curve_to_bezier(points), 10.0, .Some((1.0 + o.roughness) / 2.0))
+            let rings = one_ring(move sampled)
+            sets.push(sketch_set(mut pen, o, mut rings))
+        }
+    }
+    if has_stroke(o) { sets.push(stroke_set(move outline)) }
+    Drawable { shape: .Curve, options: move o, sets: move sets }
+}
+
+/// The option changes behind a solid fill: one pass, rougher than the outline.
+priv fn roughen_fill(mut pen: Pen, o: Options) {
+    pen.single_stroke = true
+    if pen.roughness != 0.0 { pen.roughness = pen.roughness + o.fill_shape_roughness_gain }
+}
+
+/// `_mergedShape`: drops every move but the first.
+priv fn one_contour(move segs: Vec<geo.Seg>) -> Vec<geo.Seg> {
+    let kept: u64 = 0
+    for i in 0..segs.len() {
+        if i > 0 && segs[i] is .Move(_) { continue }
+        segs[kept] = segs[i]
+        kept += 1
+    }
+    segs.truncate(kept)
+    segs
+}
+
+/// `RoughGenerator.path` for an SVG path string.
+pub fn path(d: str, move o: Options) -> Drawable fails { BadPath } {
+    if d == "" { return Drawable { shape: .Path, options: move o, sets: [] } }
+    let normalized = normalize(absolutize(parse_path(join_minus(d))?))
+    normal_path(normalized, move o)
+}
+
+/// `RoughGenerator.path` for a path already in memory: the same drawing as going through its string, without
+/// formatting and parsing it.
+pub fn path_of(p: geo.Path, move o: Options) -> Drawable {
+    if p.segs.len() == 0 { return Drawable { shape: .Path, options: move o, sets: [] } }
+    let normalized: Vec<geo.Seg> = Vec.with_capacity(p.segs.len())
+    let sub = geo.Point.ZERO
+    let at = geo.Point.ZERO
+    for seg in p.segs {
+        match seg {
+            .Move(to) => {
+                sub = to
+                at = to
+                normalized.push(seg)
+            }
+            .Line(to) | .Cubic { p: to, .. } => {
+                at = to
+                normalized.push(seg)
+            }
+            .Quad { c, p: to } => {
+                normalized.push(raise_quad(at, c, to))
+                at = to
+            }
+            .Close => {
+                at = sub
+                normalized.push(seg)
+            }
+        }
+    }
+    normal_path(geo.Path { segs: move normalized }, move o)
+}
+
+/// Upstream's clean-up of the string: a minus sign swallows one space after it.
+priv fn join_minus(d: str) -> str {
+    let bytes = std.bytes.of_str(d)
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let after_minus = false
+    for b in bytes {
+        let space = b == ' ' || b >= '\t' && b <= '\r'
+        if after_minus && space {
+            after_minus = false
+            continue
+        }
+        after_minus = b == '-'
+        out.push_byte(if b == '\n' { ' ' } else { b })
+    }
+    out.to_str() ?? ""
+}
+
+priv fn normal_path(p: geo.Path, move o: Options) -> Drawable {
+    let pen = pen_of(o)
+    let filled = o.fill != "" && o.fill != "transparent" && o.fill != "none"
+    let simplified = o.simplification != 0.0 && o.simplification < 1.0
+    let distance = if simplified { 4.0 - 4.0 * o.simplification } else { (1.0 + o.roughness) / 2.0 }
+    let rings = if filled || simplified { points_on_path(p.segs, distance) } else { Rings {} }
+    let outline = rough_path(mut pen, p.segs)
+    let sets: Vec<OpSet> = Vec.with_capacity(2)
+    if filled {
+        if !(o.fill_style is .Solid) {
+            sets.push(sketch_set(mut pen, o, mut rings))
+        } else if rings.ends.len() == 1 {
+            let own = (pen.single_stroke, pen.roughness)
+            roughen_fill(mut pen, o)
+            sets.push(fill_set(one_contour(rough_path(mut pen, p.segs))))
+            pen.single_stroke = own.0
+            pen.roughness = own.1
+        } else {
+            sets.push(fill_set(solid_fill(mut pen, rings)))
+        }
+    }
+    if has_stroke(o) {
+        if simplified {
+            let start: u64 = 0
+            for end in rings.ends {
+                sets.push(stroke_set(rough_linear_path(mut pen, rings.points.view_of()[start..end], false)))
+                start = end
+            }
+        } else {
+            sets.push(stroke_set(move outline))
+        }
+    }
+    Drawable { shape: .Path, options: move o, sets: move sets }
+}
+
+/// `opsToPath`: the exact SVG path data upstream writes, optionally with each number rounded to `decimals`.
+pub fn OpSet.to_svg(set: OpSet, decimals: Option<u8>) -> str {
+    let out = ""
+    for seg in set.path.segs {
+        if out.len() > 0 { out.push(" ") }
+        match seg {
+            .Move(p) => push_op(mut out, "M", p, decimals)
+            .Line(p) => push_op(mut out, "L", p, decimals)
+            .Cubic { c1, c2, p } => {
+                push_op(mut out, "C", c1, decimals)
+                push_op(mut out, ", ", c2, decimals)
+                push_op(mut out, ", ", p, decimals)
+            }
+            .Quad { .. } | .Close => {}
+        }
+    }
+    out
+}
+
+priv fn push_op(mut out: str, lead: str, p: geo.Point, decimals: Option<u8>) {
+    out.push(lead)
+    push_number(mut out, if decimals is .Some(n) { fixed(p.x, n) } else { p.x })
+    out.push(" ")
+    push_number(mut out, if decimals is .Some(n) { fixed(p.y, n) } else { p.y })
+}
+
+@derive(Eq, Show)
+pub struct PathInfo { pub d: str, pub stroke: str, pub stroke_width: f64, pub fill: str }
+
+/// `toPaths`.
+pub fn Drawable.to_paths(drawable: Drawable) -> Vec<PathInfo> {
+    let o = drawable.options
+    let ink = if o.fill == "" { "none" } else { o.fill.clone() }
+    [path_info(set, o, ink) for set in drawable.sets]
+}
+
+priv fn path_info(set: OpSet, o: Options, ink: str) -> PathInfo {
+    let d = set.to_svg(.None)
+    match set.ty {
+        .Path => PathInfo { d, stroke: o.stroke.clone(), stroke_width: o.stroke_width, fill: "none" }
+        .FillPath => PathInfo { d, stroke: "none", stroke_width: 0.0, fill: ink.clone() }
+        .FillSketch => PathInfo { d, stroke: ink.clone(), stroke_width: o.sketch_weight(), fill: "none" }
+    }
+}
