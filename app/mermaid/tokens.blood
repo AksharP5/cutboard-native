@@ -99,6 +99,13 @@ fn Scan.until<K, S>(l: Scan<K, S>, stop: str) -> u64 { index_or_end(l.src, stop,
 /// The first place at or after the current one that isn't white space.
 fn Scan.past_space<K, S>(l: Scan<K, S>, skip: u64 = 0) -> u64 { skip_space(l.src, l.p + skip) }
 
+/// Passes over white space up to the end of the line; false without any.
+fn Scan.blanks<K, S>(mut l: Scan<K, S>) -> bool {
+    let from = l.p
+    while l.byte() != '\n' && is_space(l.src, l.p) { l.p += space_len(l.src, l.p) }
+    l.p > from
+}
+
 /// The end of a line, for `.` and `$` in a pattern.
 fn Scan.line_end<K, S>(l: Scan<K, S>) -> u64 {
     let q = l.p
@@ -125,6 +132,7 @@ fn Scan.direction<K: std.Copy, S>(mut l: Scan<K, S>, mut failed: u64, words: [(s
 /// the ones it writes in lower case stay so. Words that would read as another token's name end in `Kw`.
 priv fn grammar_name(shown: str) -> str {
     let variant = shown[(last_index_of(shown, ".") + 1).to_u64()..]
+    if shown.starts_with("SeqToken.") { if sequence_token_name(variant) is .Some(name) { return name } }
     if variant == "End" { return "$$end" }
     if variant == "EndKw" { return "END" }
     if variant == "Connector" { return "-->" }

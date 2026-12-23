@@ -1,0 +1,263 @@
+/// Sequence diagrams as element skeletons. Port of the converter's `pele/sequence.ts` and `converter/types/sequence.ts`.
+namespace mermaid
+
+// The colors the Mermaid engine gives the same parts of a sequence diagram.
+const LIFELINE_COLOR: str = "#999"
+const FRAME_COLOR: str = "#adb5bd"
+const TAB_FILL: str = "#e9ecef"
+const BOX_COLOR: str = "#1f1f1f"
+const ARROW_LABEL_SIZE: f64 = 16.0
+const NUMBER_SIZE: f64 = 14.0
+const NUMBER_BOX: f64 = 28.0
+/// Excalidraw's padding around a container's label, and some leeway, so that a number doesn't wrap.
+const NUMBER_PADDING: f64 = 14.0
+const BOX_TITLE_SIZE: f64 = 16.0
+
+/// A stick figure: its head, limbs and name, grouped.
+fn Svg.stick_figure(s: Svg, group: u64, id: str, group_id: str) -> Vec<model.Skeleton> {
+    let out: Vec<model.Skeleton> = []
+    for child in s.children(group) {
+        let part = "$id-${out.len()}"
+        match s.tag(child) {
+            "circle" => if s.bounds(child) is .Some(area) { out.push(container_skeleton(.Ellipse, part, area, "", .None, "", group_id)) }
+            "path" => {
+                let lines = s.path_lines(child)
+                for i in 0..lines.len() {
+                    let line = lines[i].clone()
+                    line.id = "$part-$i"
+                    line.group = group_id.clone()
+                    out.push(line_skeleton(line))
+                }
+            }
+            "text" => {
+                let text = s.text_block(child, FONT_SIZE)
+                text.id = part
+                text.group = group_id.clone()
+                out.push(text_skeleton(text))
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Participants (boxes) and actors (stick figures), at the top and, unless destroyed, at the bottom of their lifeline. Element ids start with the
+/// participant's name.
+fn Svg.read_actors(s: Svg, db: SeqDb, mut ids: NewIds) -> Vec<model.Skeleton> {
+    let out: Vec<model.Skeleton> = []
+    for group in s.all(0, "g.pele-node.pele-actor[data-id]") {
+        let name = s.attr(group, "data-id")
+        let id = "$name-${if s.has_class(group, "pele-actor-footer") { "bottom" } else { "top" }}"
+        if s.has_class(group, "pele-actor-actor") {
+            out.append_move(s.stick_figure(group, id, ids.next()))
+            continue
+        }
+        let found = s.bounds(group)
+        let .Some(area) = found else { continue }
+        let label = s.first(group, ".pele-label")
+        let shape = s.first(group, "rect, path, polygon, circle")
+        let description = if db.actors.lookup(name) is .Some(actor) { actor.description.clone() } else { name.clone() }
+        let e = container_skeleton(.Rectangle, id, area, s.wrapped_text(decode_mermaid_text(description), label), .Some(if label == NONE { FONT_SIZE } else { s.font_size(label, FONT_SIZE) }))
+        e.background_color = some_text(s.style_color(shape, "fill"))
+        e.stroke_color = some_text(s.style_color(shape, "stroke"))
+        out.push(e)
+    }
+    out
+}
+
+struct SeqArrows { arrows: Vec<model.Skeleton> = [], numbers: Vec<model.Skeleton> = [], texts: Vec<model.Skeleton> = [] }
+
+/// A message's number in a box centered on Pele's, and big enough for Excalidraw to fit the number in without growing it.
+priv fn number_box(text: str, center: geo.Point) -> model.Skeleton needs { Widths } {
+    let width = geo.js.max(NUMBER_BOX, Widths.width(text, NUMBER_SIZE, 0, .Excalifont) + NUMBER_PADDING)
+    let e = container_skeleton(.Rectangle, "", Area { x: center.x - width / 2.0, y: center.y - NUMBER_BOX / 2.0, width, height: NUMBER_BOX }, text, .Some(NUMBER_SIZE))
+    e.background_color = .Some(TAB_FILL)
+    e
+}
+
+fn Svg.read_messages(s: Svg, db: SeqDb) -> SeqArrows needs { Widths } {
+    let labels = s.by_id("g.pele-edge-label[data-id]")
+    let groups = s.by_id("g.pele-edge.pele-message[data-id]")
+    let out = SeqArrows {}
+    for k in 0..groups.nodes.len() {
+        let group = groups.nodes[k]
+        let m = db.messages[to_number(groups.ids[k][1..]).to_u64()]
+        let read = s.read_edge(group)
+        let .Some(edge) = read else { continue }
+        if edge.route.len() < 2 { continue }
+        // A message to self is a small loop, which its label would cover: the label is put next to it, where Pele drew it, instead.
+        let label = if m.from == m.to { s.first(labels.get(groups.ids[k]), "text") } else { NONE }
+        if label != NONE {
+            let text = s.text_block(label, FONT_SIZE)
+            let height = text.height * ARROW_LABEL_SIZE / text.font_size
+            text.y += (text.height - height) / 2.0
+            text.height = height
+            text.font_size = ARROW_LABEL_SIZE
+            out.texts.push(text_skeleton(text))
+        }
+        // Excalidraw draws an arrow's label on the arrow, Pele above it: the arrow is moved up into the space Pele kept for the label.
+        let text = if label == NONE { decode_mermaid_text(m.text) } else { "" }
+        let rise = if text.is_empty() { 0.0 } else { split(text, "\n").len().to_f64() * ARROW_LABEL_SIZE * EXCALIDRAW_LINE / 2.0 }
+        for i in 0..edge.route.len() { edge.route[i].y -= rise }
+        // Not bound to the participants: they're far up the lifelines, and Excalidraw moves a bound arrow's ends onto what it's bound to.
+        let e = route_arrow(edge.route, if edge.start_marker { .Some(.Arrow) } else { .None }, if edge.end_marker { .Some(.Arrow) } else { .None }, text)
+        if s.has(edge.line, "stroke-dasharray") { e.stroke_style = .Some(.Dotted) }
+        out.arrows.push(e)
+        let number = s.first(group, ".pele-sequence-number")
+        if s.bounds(s.first(number, "rect, circle")) is .Some(badge) {
+            let c = badge.center()
+            out.numbers.push(number_box(s.text(number), geo.Point { x: c.x, y: c.y - rise }))
+        }
+    }
+    out
+}
+
+/// Notes are opaque, hiding the lifelines and activations they're drawn over.
+fn Svg.sequence_notes(s: Svg, db: SeqDb) -> Vec<model.Skeleton> {
+    let out: Vec<model.Skeleton> = []
+    let groups = s.by_id("g.pele-note[data-id]")
+    for k in 0..groups.nodes.len() {
+        let rect = s.first(groups.nodes[k], "rect")
+        let found = s.bounds(rect)
+        let .Some(area) = found else { continue }
+        let label = s.first(groups.nodes[k], ".pele-label")
+        let text = db.messages[to_number(groups.ids[k][1..]).to_u64()].text.clone()
+        let e = container_skeleton(.Rectangle, "", area, s.wrapped_text(decode_mermaid_text(text), label), .Some(if label == NONE { FONT_SIZE } else { s.font_size(label, FONT_SIZE) }))
+        e.background_color = .Some(color_or(s.style_color(rect, "fill"), NODE_FILL))
+        e.stroke_style = .Some(.Dashed)
+        out.push(e)
+    }
+    out
+}
+
+/// Boxes without a text: shaded blocks and activations.
+fn Svg.read_rects(s: Svg, selector: str, shaded: bool) -> Vec<model.Skeleton> {
+    let out: Vec<model.Skeleton> = []
+    for rect in s.all(0, selector) {
+        let found = s.bounds(rect)
+        let .Some(area) = found else { continue }
+        let e = container_skeleton(.Rectangle, "", area, "", .Some(ARROW_LABEL_SIZE))
+        e.background_color = if shaded { some_text(s.style_color(rect, "fill")) } else { .Some(TAB_FILL) }
+        if shaded { e.stroke_color = .Some("transparent") }
+        out.push(e)
+    }
+    out
+}
+
+priv fn area_lines(a: Area) -> Vec<DrawnLine> {
+    let corners = [geo.Point { x: a.x, y: a.y }, geo.Point { x: a.x + a.width, y: a.y }, geo.Point { x: a.x + a.width, y: a.y + a.height }, geo.Point { x: a.x, y: a.y + a.height }]
+    let out: Vec<DrawnLine> = []
+    for i in 0..corners.len() { out.push(DrawnLine { start: corners[i], end: corners[(i + 1) % corners.len()] }) }
+    out
+}
+
+/// Blocks (`loop`, `alt`, `opt`, `par`, `critical`, `break`): dotted outlines and section separators, then the sections' labels, then each block's
+/// kind in a tab.
+fn Svg.read_frames(s: Svg) -> Vec<model.Skeleton> {
+    let lines: Vec<DrawnLine> = []
+    let texts: Vec<model.Skeleton> = []
+    let tabs: Vec<model.Skeleton> = []
+    for frame in s.all(0, "g.pele-frame") {
+        let children = s.children(frame)
+        for child in children {
+            if s.tag(child) != "rect" || s.attr(child, "fill") != "none" { continue }
+            if s.bounds(child) is .Some(area) { lines.append_move(area_lines(area)) }
+            break
+        }
+        for child in children { if s.tag(child) == "path" && s.has(child, "stroke-dasharray") { lines.append_move(s.path_lines(child)) } }
+        for i in 1..children.len() {
+            if !s.has_class(children[i], "pele-frame-kind") { continue }
+            let found = s.bounds(children[i - 1])
+            let .Some(area) = found else { continue }
+            let e = container_skeleton(.Rectangle, "", area, s.text(children[i]), .Some(s.font_size(children[i], FONT_SIZE)))
+            e.width = .None
+            e.stroke_color = .Some(FRAME_COLOR)
+            e.background_color = .Some(TAB_FILL)
+            tabs.push(e)
+        }
+        for label in s.all(frame, ".pele-frame-label") { texts.push(text_skeleton(s.text_block(label, FONT_SIZE))) }
+    }
+    let out: Vec<model.Skeleton> = []
+    for i in 0..lines.len() {
+        lines[i].style = .Some(.Dotted)
+        lines[i].color = FRAME_COLOR
+        lines[i].width = .Some(2.0)
+        out.push(line_skeleton(lines[i]))
+    }
+    out.append_move(texts)
+    out.append_move(tabs)
+    out
+}
+
+priv fn is_transparent_fill(fill: str) -> bool { std.text.lower(trim(fill)) is "" | "transparent" | "none" | "rgba(0,0,0,0)" | "rgba(0, 0, 0, 0)" }
+
+/// Around a box's participants, for one that Pele didn't draw in one piece.
+priv fn area_of_actors(elements: [model.Skeleton], names: [str], title_w: f64, title_h: f64) -> Option<Area> {
+    let x1 = std.f64.INFINITY
+    let y1 = std.f64.INFINITY
+    let x2 = 0.0
+    let y2 = 0.0
+    for e in elements {
+        let id = e.id ?? ""
+        let hyphen = index_of(id, "-")
+        if id.is_empty() || !contains_text(names, if hyphen < 0 { "" } else { id[..hyphen.to_u64()] }) { continue }
+        let .Some(width) = e.width else { continue }
+        let x = e.x ?? 0.0
+        let y = e.y ?? 0.0
+        x1 = geo.js.min(x1, x)
+        y1 = geo.js.min(y1, y)
+        x2 = geo.js.max(x2, x + width)
+        y2 = geo.js.max(y2, y + (e.height ?? 0.0))
+    }
+    if !std.f64.is_finite(x1) { return .None }
+    let content = x2 - x1 + 20.0
+    let width = geo.js.max(content, title_w + 20.0)
+    .Some(Area { x: x1 - 10.0 - (width - content) / 2.0, y: y1 - 10.0 - title_h, width, height: y2 - y1 + 20.0 + title_h })
+}
+
+/// A box around participants, below all else, and its title above all else.
+priv fn add_box(b: SeqBox, drawn: Option<Area>, mut ids: NewIds, move elements: Vec<model.Skeleton>) -> Vec<model.Skeleton> {
+    let name = decode_mermaid_text(b.name ?? "")
+    let longest: u64 = 0
+    for line in split(name, "\n") { longest = std.num.max<u64>(longest, units(line)) }
+    let title_w = if name.is_empty() { 0.0 } else { geo.js.max(20.0, geo.js.round(longest.to_f64() * BOX_TITLE_SIZE * 0.6)) }
+    let title_h = if name.is_empty() { 0.0 } else { geo.js.max(24.0, split(name, "\n").len().to_f64() * BOX_TITLE_SIZE * EXCALIDRAW_LINE) }
+    let found = if drawn is .Some(_) { drawn } else { area_of_actors(elements, b.actors, title_w, title_h) }
+    let .Some(area) = found else { return elements }
+    let rect = container_skeleton(.Rectangle, ids.next(), area, "")
+    if !is_transparent_fill(b.fill) { rect.background_color = .Some(b.fill.clone()) }
+    rect.stroke_color = .Some(BOX_COLOR)
+    rect.stroke_width = .Some(1.0)
+    let out: Vec<model.Skeleton> = [rect]
+    out.append_move(elements)
+    if !name.is_empty() {
+        out.push(model.Skeleton {
+            ty: .Some(.Text), id: .Some(ids.next()), x: .Some(area.x + 4.0), y: .Some(area.y + 10.0), width: .Some(title_w), height: .Some(title_h)
+            text: .Some(name), font_size: .Some(BOX_TITLE_SIZE), vertical_align: .Some(.Top), stroke_color: .Some(BOX_COLOR)
+        })
+    }
+    out
+}
+
+priv fn convert_sequence(db: SeqDb, s: Svg) -> Vec<model.Skeleton> needs { Widths } {
+    let ids = NewIds {}
+    let out = s.read_rects("rect.pele-rect", true)
+    out.append_move(s.read_actors(db, mut ids))
+    for path in s.all(0, "path.pele-destroy") { for line in s.path_lines(path) { out.push(line_skeleton(line)) } }
+    let m = s.read_messages(db)
+    out.append_move(move m.texts)
+    for path in s.all(0, "path.pele-lifeline") {
+        let route = s.path_route(path)
+        if route.len() < 2 { continue }
+        out.push(line_skeleton(DrawnLine { start: route[0], end: route[route.len() - 1], color: LIFELINE_COLOR, width: .Some(1.0) }))
+    }
+    out.append_move(move m.arrows)
+    out.append_move(s.read_rects("rect.pele-activation", false))
+    // On top of the lifelines and activations, which a note over them, or a message's number, can sit on.
+    out.append_move(s.sequence_notes(db))
+    out.append_move(move m.numbers)
+    out.append_move(s.read_frames())
+    let drawn = s.all(0, "g.pele-box")
+    for i in 0..db.boxes.len() { out = add_box(db.boxes[i], if i < drawn.len() { s.bounds(s.first(drawn[i], "rect")) } else { .None }, mut ids, move out) }
+    out
+}

@@ -1,0 +1,376 @@
+/**
+ * Plays scripts into the real `App` and writes down what it does after each step. Runs inside a copy of upstream with
+ * its dependencies installed, in its vitest setup; see `run.ts`. The format is described in `docs/architecture.md`.
+ */
+import React from "react";
+import { vi } from "vitest";
+import { reseed, setDateTimeForTests } from "@excalidraw/common";
+import { CaptureUpdateAction } from "@excalidraw/history";
+import type { ExcalidrawElement } from "@excalidraw/element/types";
+
+import { Excalidraw } from "../../index";
+import { act, fireEvent, GlobalTestState, render, unmountComponent } from "../test-utils";
+
+import type { ActionName } from "../../actions/types";
+import type { AppState, ToolType } from "../../types";
+
+const { h } = window;
+
+export const WIDTH = 1400;
+export const HEIGHT = 900;
+
+type Mods = string;
+type PointerOptions = {
+  button?: 0 | 1 | 2 | 3 | 4 | 5;
+  device?: "mouse" | "pen" | "touch";
+  id?: number;
+  mods?: Mods;
+  pressure?: number;
+  /** 2 for the second press of a double click; the browser then says so after the release */
+  clicks?: number;
+  wait?: number;
+};
+type Step = { do: string; wait?: number; [key: string]: unknown };
+type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
+type Record_ = { [key: string]: Json };
+type Snapshot = { elements: { [id: string]: Record_ }; order: string[]; state: Record_; undo: number; redo: number };
+
+export type Setup = { elements?: readonly ExcalidrawElement[]; state?: Partial<AppState> };
+export type Case = { name: string; setup?: Setup | (() => Setup); script: (r: Recorder) => Promise<void> };
+
+/** Not compared: random, or a clock. */
+const IGNORED = new Set(["seed", "versionNonce", "updated", "created"]);
+const BUTTON_BITS = [1, 4, 2, 8, 16, 32];
+
+const held = (mods: Mods = "") => ({
+  shiftKey: mods.includes("shift"),
+  ctrlKey: mods.includes("ctrl"),
+  altKey: mods.includes("alt"),
+});
+
+const cursorName = (css: string) => {
+  if (!css.startsWith("url(")) return css || "auto";
+  const svg = decodeURIComponent(css);
+  const turned = /rotate\((-?\d+) 12 12\)/.exec(svg);
+  if (turned) return `rotate ${turned[1]}`;
+  if (svg.includes("m7.868 11.113")) return "laser";
+  const paint = /<path d="[^"]*" fill="([^"]*)"/.exec(svg);
+  return paint ? `bucket ${paint[1]}` : "eraser";
+};
+
+const keysOn = (map: { [id: string]: unknown } | undefined | null) => Object.keys(map ?? {}).filter(id => map![id]).sort();
+
+export class Recorder {
+  readonly steps: Step[] = [];
+  readonly after: object[] = [];
+  /** Ids are renamed in the order the scene shows them, so that both sides agree whatever else drew an id. */
+  private names = new Map<string, string>();
+  private last: Snapshot = { elements: {}, order: [], state: {}, undo: 0, redo: 0 };
+  private buttons = new Map<number, number>();
+  private clicks = 1;
+
+  get h() { return h; }
+  get canvas() { return GlobalTestState.interactiveCanvas; }
+  /** The live elements of the scene, in order. */
+  get elements() { return h.elements.filter(element => !element.isDeleted); }
+
+  private name(id: string, prefix: string) {
+    if (!this.names.has(id)) this.names.set(id, `${prefix}${this.names.size}`);
+    return this.names.get(id)!;
+  }
+
+  /** The name the script knows an element or group by. */
+  named = (id: string | null | undefined) => (id == null ? null : this.names.get(id) ?? id);
+
+  private rename(value: unknown): Json {
+    if (typeof value === "string") return this.named(value);
+    if (value === undefined || value === null) return null;
+    if (Array.isArray(value)) return value.map(item => this.rename(item));
+    if (typeof value === "object") {
+      return Object.fromEntries(Object.entries(value).filter(([, v]) => v !== undefined).map(([k, v]) => [k, this.rename(v)]));
+    }
+    return value as Json;
+  }
+
+  private state(): Record_ {
+    const s = h.state;
+    const app = h.app as any;
+    const box = s.selectionElement;
+    const line = s.selectedLinearElement;
+    return this.rename({
+      tool: s.activeTool.type,
+      toolLocked: s.activeTool.locked,
+      toolBefore: s.activeTool.lastActiveTool?.type ?? null,
+      fromSelection: s.activeTool.fromSelection,
+      scrollX: s.scrollX,
+      scrollY: s.scrollY,
+      zoom: s.zoom.value,
+      width: s.width,
+      height: s.height,
+      selected: keysOn(s.selectedElementIds).map(this.named).sort(),
+      previouslySelected: keysOn(s.previousSelectedElementIds).map(this.named).sort(),
+      groups: keysOn(s.selectedGroupIds).map(this.named).sort(),
+      editingGroup: s.editingGroupId,
+      line: line ? { id: line.elementId, isEditing: line.isEditing } : null,
+      box: box ? [box.x, box.y, box.width, box.height] : null,
+      newElement: s.newElement?.id,
+      resizingElement: s.resizingElement?.id,
+      multiElement: s.multiElement?.id,
+      editingText: s.editingTextElement?.id,
+      editingFrame: s.editingFrame,
+      isDragging: s.selectedElementsAreBeingDragged,
+      isResizing: s.isResizing,
+      isRotating: s.isRotating,
+      isCropping: s.isCropping,
+      cropping: s.croppingElementId,
+      frameToHighlight: s.frameToHighlight?.id,
+      elementsToHighlight: s.elementsToHighlight?.map(element => this.named(element.id)).sort(),
+      hovered: keysOn(s.hoveredElementIds).map(this.named).sort(),
+      activeLocked: s.activeLockedId,
+      snapLines: s.snapLines.length,
+      openPopup: s.openPopup,
+      openMenu: s.openMenu,
+      openDialog: s.openDialog?.name,
+      contextMenu: s.contextMenu ? [s.contextMenu.left, s.contextMenu.top] : null,
+      toast: s.toast?.message,
+      viewMode: s.viewModeEnabled,
+      bindingEnabled: s.isBindingEnabled,
+      cursorButton: s.cursorButton,
+      scrolledOutside: s.scrolledOutside,
+      erasing: [...app.elementsPendingErasure].map(this.named).sort(),
+      cursor: cursorName(this.canvas.style.cursor),
+    }) as Record_;
+  }
+
+  private snapshot(): Snapshot {
+    const scene = h.elements;
+    for (const element of scene) {
+      this.name(element.id, "e");
+      for (const group of element.groupIds) this.name(group, "g");
+    }
+    const elements: Snapshot["elements"] = {};
+    for (const element of scene) {
+      const kept = Object.entries(element).filter(([key, value]) => !IGNORED.has(key) && value !== undefined);
+      elements[this.named(element.id)!] = this.rename(Object.fromEntries(kept)) as Record_;
+    }
+    return {
+      elements,
+      order: scene.map(element => this.named(element.id)!),
+      state: this.state(),
+      undo: h.history.undoStack.length,
+      redo: h.history.redoStack.length,
+    };
+  }
+
+  /** Writes down what is different from the last time. */
+  note() {
+    const now = this.snapshot();
+    const diff = (was: Record_ = {}, is: Record_) => {
+      const out: Record_ = {};
+      for (const key of new Set([...Object.keys(was), ...Object.keys(is)])) {
+        if (JSON.stringify(was[key] ?? null) !== JSON.stringify(is[key] ?? null)) out[key] = is[key] ?? null;
+      }
+      return out;
+    };
+    const entry: { [key: string]: unknown } = {};
+    const elements: { [id: string]: Record_ | null } = {};
+    for (const [id, element] of Object.entries(now.elements)) {
+      const changed = diff(this.last.elements[id], element);
+      if (Object.keys(changed).length) elements[id] = changed;
+    }
+    for (const id of Object.keys(this.last.elements)) if (!now.elements[id]) elements[id] = null;
+    if (Object.keys(elements).length) entry.elements = elements;
+    if (now.order.join() !== this.last.order.join()) entry.order = now.order;
+    const state = diff(this.last.state, now.state);
+    if (Object.keys(state).length) entry.state = state;
+    if (now.undo !== this.last.undo) entry.undo = now.undo;
+    if (now.redo !== this.last.redo) entry.redo = now.redo;
+    this.last = now;
+    this.after.push(entry);
+  }
+
+  private async step(step: Step, play: () => void) {
+    const { wait } = step;
+    if (wait) await act(async () => { await vi.advanceTimersByTimeAsync(wait); });
+    act(play);
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    this.steps.push(JSON.parse(JSON.stringify(step)));
+    this.note();
+  }
+
+  private async pointer(phase: "down" | "move" | "up" | "cancel", x: number, y: number, options: PointerOptions = {}) {
+    const { button = 0, device = "mouse", id = 1, mods, pressure, clicks = 1 } = options;
+    const bits = this.buttons.get(id) ?? 0;
+    const bit = BUTTON_BITS[button]!;
+    const buttons = phase === "down" ? bits | bit : phase === "move" ? bits : phase === "up" ? bits & ~bit : 0;
+    this.buttons.set(id, buttons);
+    const event = {
+      clientX: x, clientY: y, pointerType: device, pointerId: id, buttons, pressure: pressure ?? (buttons ? 0.5 : 0),
+      button: phase === "move" ? -1 : button, ...held(mods),
+    };
+    const touch = { identifier: id, clientX: x, clientY: y, target: this.canvas };
+    await this.step({ do: phase, x, y, ...options }, () => {
+      const { canvas } = this;
+      if (phase === "down") {
+        this.clicks = clicks;
+        fireEvent.pointerDown(canvas, event);
+        if (device === "touch") fireEvent.touchStart(canvas, { touches: this.touches(touch), changedTouches: [touch], targetTouches: this.touches(touch) });
+        // Linux and macOS ask for the menu with the press.
+        if (button === 2 && device === "mouse") fireEvent.contextMenu(canvas, event);
+      }
+      if (phase === "move") {
+        fireEvent.pointerMove(canvas, event);
+        // What `mousemove` does. The event itself would become a second `pointermove`, as jsdom has pepjs.
+        if (device !== "touch") Object.assign(h.app.viewport.lastPosition, { x, y });
+        else fireEvent.touchMove(canvas, { touches: this.touches(touch), changedTouches: [touch] });
+      }
+      if (phase === "up") {
+        fireEvent.pointerUp(canvas, event);
+        if (device === "touch") {
+          this.fingers.delete(id);
+          fireEvent.touchEnd(canvas, { touches: [...this.fingers.values()], changedTouches: [touch] });
+        } else if (button === 0) {
+          fireEvent.click(canvas, { ...event, detail: this.clicks });
+          if (this.clicks === 2) fireEvent.doubleClick(canvas, { ...event, detail: 2 });
+        }
+      }
+      if (phase === "cancel") {
+        this.fingers.delete(id);
+        fireEvent.pointerCancel(canvas, event);
+      }
+    });
+  }
+
+  private fingers = new Map<number, { identifier: number; clientX: number; clientY: number }>();
+  private touches(touch: { identifier: number; clientX: number; clientY: number }) {
+    this.fingers.set(touch.identifier, touch);
+    return [...this.fingers.values()];
+  }
+
+  down(x: number, y: number, options?: PointerOptions) { return this.pointer("down", x, y, options); }
+  move(x: number, y: number, options?: PointerOptions) { return this.pointer("move", x, y, options); }
+  up(x: number, y: number, options?: PointerOptions) { return this.pointer("up", x, y, options); }
+  cancel(x: number, y: number, options?: PointerOptions) { return this.pointer("cancel", x, y, options); }
+
+  async click(x: number, y: number, options: PointerOptions = {}) {
+    const { wait, ...rest } = options;
+    await this.move(x, y, { ...rest, wait: wait ?? 1000 });
+    await this.down(x, y, rest);
+    await this.up(x, y, rest);
+  }
+
+  async doubleClick(x: number, y: number, options: PointerOptions = {}) {
+    await this.click(x, y, options);
+    await this.down(x, y, { ...options, wait: 60, clicks: 2 });
+    await this.up(x, y, { ...options, wait: 60, clicks: 2 });
+  }
+
+  /** Presses at the first point, goes through the others and releases at the last. */
+  async drag(points: readonly (readonly [number, number])[], options: PointerOptions = {}) {
+    const { wait, ...rest } = options;
+    const [first, ...others] = points;
+    await this.move(...first!, { ...rest, wait: wait ?? 1000 });
+    await this.down(...first!, rest);
+    for (const point of others) await this.move(...point, { ...rest, wait: 16 });
+    await this.up(...points.at(-1)!, rest);
+  }
+
+  wheel(x: number, y: number, dx: number, dy: number, options: { mods?: Mods; wait?: number } = {}) {
+    return this.step({ do: "wheel", x, y, dx, dy, ...options }, () => {
+      fireEvent.wheel(this.canvas, { clientX: x, clientY: y, deltaX: dx, deltaY: dy, ...held(options.mods) });
+    });
+  }
+
+  key(key: string, options: { mods?: Mods; code?: string; up?: boolean; wait?: number } = {}) {
+    const code = options.code ?? codeOf(key);
+    return this.step({ do: "key", key, ...options, code }, () => {
+      const event = { key, code, ...held(options.mods) };
+      if (options.up) fireEvent.keyUp(document, event);
+      else fireEvent.keyDown(document, event);
+    });
+  }
+
+  /** Presses and releases. */
+  async press(key: string, options: { mods?: Mods; code?: string; wait?: number } = {}) {
+    await this.key(key, options);
+    const { wait: _, ...rest } = options;
+    await this.key(key, { ...rest, up: true });
+  }
+
+  tool(tool: ToolType, options: { locked?: boolean } = {}) {
+    return this.step({ do: "tool", tool, ...options }, () => { h.app.setActiveTool({ type: tool, ...options } as any); });
+  }
+
+  action(name: ActionName) {
+    return this.step({ do: "action", name }, () => { h.app.actionManager.executeAction(h.app.actionManager.actions[name]!, "api"); });
+  }
+
+  setState(patch: Partial<AppState>) {
+    return this.step({ do: "state", patch: this.patch(patch) }, () => { h.setState(patch as any); });
+  }
+
+  wait(ms: number) { return this.step({ do: "wait", wait: ms }, () => {}); }
+
+  /** State as the replayer sets it: the names of `AppState`, with the ids of the script. */
+  patch(patch: Partial<AppState>) { return this.rename(patch); }
+
+  /** Names what the case starts with. */
+  begin() {
+    this.last = { elements: {}, order: [], state: {}, undo: 0, redo: 0 };
+    this.note();
+    return this.after.pop();
+  }
+}
+
+const codeOf = (key: string) => {
+  if (/^[a-zA-Z]$/.test(key)) return `Key${key.toUpperCase()}`;
+  if (/^[0-9]$/.test(key)) return `Digit${key}`;
+  return ({ " ": "Space", "-": "Minus", "=": "Equal", "+": "Equal", ",": "Comma", ".": "Period", "/": "Slash", "?": "Slash",
+    "[": "BracketLeft", "]": "BracketRight", "{": "BracketLeft", "}": "BracketRight", ";": "Semicolon", "'": "Quote",
+    "\\": "Backslash", Shift: "ShiftLeft", Control: "ControlLeft", Alt: "AltLeft", Meta: "MetaLeft" } as Record<string, string>)[key] ?? key;
+};
+
+const START = Date.UTC(2026, 0, 1);
+
+/** Runs one case in a fresh editor. */
+export async function record({ name, setup, script }: Case) {
+  localStorage.clear();
+  reseed(7);
+  setDateTimeForTests("202601010000");
+  await render(<Excalidraw handleKeyboardGlobally />);
+  const container = document.querySelector<HTMLElement>(".excalidraw-container") ?? document.querySelector<HTMLElement>(".excalidraw")!;
+  container.getBoundingClientRect = () => ({ x: 0, y: 0, left: 0, top: 0, right: WIDTH, bottom: HEIGHT, width: WIDTH, height: HEIGHT, toJSON() {} }) as DOMRect;
+  vi.useFakeTimers({ now: START, toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date", "performance", "requestAnimationFrame", "cancelAnimationFrame"] });
+  const errors: string[] = [];
+  try {
+    act(() => {
+      h.app.refreshEditorInterface();
+      (h.app as any).updateDOMRect();
+    });
+    const { elements = [], state = {} } = typeof setup === "function" ? setup() : setup ?? {};
+    await act(async () => {
+      h.app.updateScene({ elements, appState: state as any, captureUpdate: CaptureUpdateAction.NEVER });
+      await vi.advanceTimersByTimeAsync(1000);
+    });
+    h.history.clear();
+    const recorder = new Recorder();
+    const initial = JSON.parse(JSON.stringify(h.elements));
+    const before = recorder.begin();
+    await script(recorder);
+    return {
+      name,
+      formFactor: h.app.editorInterface.formFactor,
+      elements: initial,
+      state: recorder.patch(state),
+      before,
+      steps: recorder.steps,
+      after: recorder.after,
+    };
+  } catch (error) {
+    errors.push(String((error as Error).stack));
+    throw new Error(`${name}: ${errors.join("\n")}`);
+  } finally {
+    vi.useRealTimers();
+    unmountComponent();
+  }
+}
