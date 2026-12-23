@@ -1,0 +1,432 @@
+/// The faces between strokes, for bucket fill: `buildFaces` of `element/src/bucketFill.ts`. Segments are split where
+/// they cross, loose ends are bridged to what is close to them, and every ring of the resulting graph is walked.
+namespace shape
+
+/// A piece of an outline and the scene position of the element it is of.
+@derive(Copy)
+struct SourceSegment { segment: geo.LineSegment, element: u32 }
+
+/// A ring of nodes. The outside of every connected component is a ring too, wound the other way.
+struct Face { nodes: Vec<u32>, ring: Vec<geo.Point>, component: u32 }
+
+struct Arrangement { faces: Vec<Face>, edges: Map<u64, Vec<u32>> }
+
+@derive(Copy)
+priv struct Split { node: u32, t: f64 }
+
+priv struct WorkingSegment {
+    a: u32
+    b: u32
+    line: geo.LineSegment
+    box: geo.Bounds
+    element: u32
+    splits: Vec<Split>
+}
+
+priv fn cell_of(x: f64, size: f64) -> i64 { std.f64.floor(x / size).to_i64() }
+
+/// Cells 2^32 apart share a key, which only adds candidates whose distance is checked anyway.
+priv fn cell_key(x: i64, y: i64) -> u64 { (x & 0xffff_ffff).to_u64() << 32 | (y & 0xffff_ffff).to_u64() }
+
+priv fn listed(lists: Map<u64, Vec<u32>>, key: u64) -> Option<[u32]> from { lists } {
+    let i = lists.index_of_opt(key) ?? return .None
+    .Some(lists.values_view()[i])
+}
+
+priv fn edge_key(u: u32, v: u32) -> u64 {
+    let (low, high) = if u < v { (u, v) } else { (v, u) }
+    low.to_u64() << 32 | high.to_u64()
+}
+
+priv fn in_order(a: f64, b: f64) -> Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+
+/// The parameter of a point projected onto the line through `l`.
+fn project_param(l: geo.LineSegment, q: geo.Point) -> f64 {
+    let dx = l.b.x - l.a.x
+    let dy = l.b.y - l.a.y
+    let len2 = dx * dx + dy * dy
+    if len2 == 0.0 { 0.0 } else { ((q.x - l.a.x) * dx + (q.y - l.a.y) * dy) / len2 }
+}
+
+/// Points, those within `eps` of an earlier one merged into it.
+priv struct NodeStore { nodes: Vec<geo.Point>, cells: Map<u64, Vec<u32>>, cell_size: f64, eps: f64 }
+
+priv fn NodeStore.get_or_create(mut s: NodeStore, p: geo.Point) -> u32 {
+    let cx = cell_of(p.x, s.cell_size)
+    let cy = cell_of(p.y, s.cell_size)
+    for x in cx - 1..=cx + 1 {
+        for y in cy - 1..=cy + 1 {
+            let .Some(cell) = listed(s.cells, cell_key(x, y)) else { continue }
+            for node in cell {
+                if geo.point_distance(s.nodes[node.to_u64()], p) <= s.eps { return node }
+            }
+        }
+    }
+    let node = s.nodes.len().to_u32()
+    s.nodes.push(p)
+    s.cells.push_entry(cell_key(cx, cy), node)
+    node
+}
+
+/// Puts `item` in the cells a segment passes within `inflate` of, column by column so that a long diagonal doesn't
+/// fill its whole bounding box.
+priv fn insert_along(mut grid: Map<u64, Vec<u32>>, l: geo.LineSegment, inflate: f64, size: f64, item: u32) {
+    let min_x = geo.js.min(l.a.x, l.b.x)
+    let max_x = geo.js.max(l.a.x, l.b.x)
+    let dx = l.b.x - l.a.x
+    let dy = l.b.y - l.a.y
+    for cx in cell_of(min_x - inflate, size)..=cell_of(max_x + inflate, size) {
+        let y0 = l.a.y
+        let y1 = l.b.y
+        if dx != 0.0 {
+            y0 = l.a.y + (geo.js.max(min_x, cx.to_f64() * size - inflate) - l.a.x) / dx * dy
+            y1 = l.a.y + (geo.js.min(max_x, (cx + 1).to_f64() * size + inflate) - l.a.x) / dx * dy
+        }
+        for cy in cell_of(geo.js.min(y0, y1) - inflate, size)..=cell_of(geo.js.max(y0, y1) + inflate, size) {
+            grid.push_entry(cell_key(cx, cy), item)
+        }
+    }
+}
+
+/// The graph of the arrangement: nodes, their neighbours in the order they were linked, and whose outline each edge is.
+priv struct Graph {
+    store: NodeStore
+    /// The element that first made each node.
+    source: Vec<u32>
+    adjacency: Vec<Vec<u32>>
+    /// The nodes with edges, by when they got their first.
+    linked: Vec<u32>
+    is_linked: Vec<bool>
+    edges: Map<u64, Vec<u32>>
+}
+
+priv fn Graph.node(mut g: Graph, p: geo.Point, element: u32) -> u32 {
+    let node = g.store.get_or_create(p)
+    if node.to_u64() == g.source.len() {
+        g.source.push(element)
+        g.adjacency.push([])
+        g.is_linked.push(false)
+    }
+    node
+}
+
+priv fn Graph.link(mut g: Graph, u: u32, v: u32) {
+    if !g.is_linked[u.to_u64()] {
+        g.is_linked[u.to_u64()] = true
+        g.linked.push(u)
+    }
+    g.adjacency[u.to_u64()].push(v)
+}
+
+priv fn Graph.add_edge(mut g: Graph, u: u32, v: u32, element: u32) {
+    if u == v || geo.point_distance(g.store.nodes[u.to_u64()], g.store.nodes[v.to_u64()]) < g.store.eps { return }
+    let key = edge_key(u, v)
+    if g.edges.index_of_opt(key) is .Some(i) {
+        let known = g.edges.values_view()[i].contains(element)
+        if !known { g.edges.push_at(i, element) }
+        return
+    }
+    g.edges.insert(key, [element])
+    g.link(u, v)
+    g.link(v, u)
+}
+
+priv fn Graph.unlink(mut g: Graph, u: u32, v: u32) -> Vec<u32> {
+    drop_neighbour(mut g.adjacency[u.to_u64()], v)
+    drop_neighbour(mut g.adjacency[v.to_u64()], u)
+    g.edges.remove(edge_key(u, v)) ?? []
+}
+
+priv fn drop_neighbour(mut list: Vec<u32>, node: u32) {
+    for i in 0..list.len() {
+        if list[i] != node { continue }
+        for k in i + 1..list.len() { list[k - 1] = list[k] }
+        list.truncate(list.len() - 1)
+        return
+    }
+}
+
+/// The faces between these segments; none without a usable edge. `.None` when there is too much to work through.
+fn build_faces(sources: [SourceSegment], options: BucketFillOptions) -> Option<Arrangement> {
+    let eps = options.snap_epsilon
+    let g = Graph {
+        store: NodeStore { nodes: [], cells: Map.new(), cell_size: geo.js.max(eps, 1.0), eps }
+        source: [], adjacency: [], linked: [], is_linked: [], edges: Map.new()
+    }
+    let segments: Vec<WorkingSegment> = Vec.with_capacity(sources.len())
+    for s in sources {
+        // Segments shorter than `eps` collapse into one node, which keeps finely divided curves connected.
+        let a = g.node(s.segment.a, s.element)
+        let b = g.node(s.segment.b, s.element)
+        if a == b { continue }
+        let line = geo.line_segment(g.store.nodes[a.to_u64()], g.store.nodes[b.to_u64()])
+        segments.push(WorkingSegment {
+            a, b, line, element: s.element
+            box: geo.Bounds {
+                x1: geo.js.min(line.a.x, line.b.x), y1: geo.js.min(line.a.y, line.b.y)
+                x2: geo.js.max(line.a.x, line.b.x), y2: geo.js.max(line.a.y, line.b.y)
+            }
+            splits: [Split { node: a, t: 0.0 }, Split { node: b, t: 1.0 }]
+        })
+    }
+    split_at_crossings(mut g, mut segments, eps)
+    // Crossings can grow with the square of the segments.
+    if g.store.nodes.len() > options.max_boundary_segments * 4 { return .None }
+
+    let span = segments_span(segments)
+    split_at_nodes(g, mut segments, eps, span)
+    for i in 0..segments.len() { add_pieces(mut g, mut segments[i]) }
+    if g.edges.is_empty() { return .Some(Arrangement { faces: [], edges: Map.new() }) }
+
+    bridge_loose_ends(mut g, geo.js.max(eps, options.gap_tolerance), span)
+    let faces = walk_faces(g)
+    .Some(Arrangement { faces: move faces, edges: move g.edges })
+}
+
+priv fn segments_span(segments: [WorkingSegment]) -> f64 {
+    let all = geo.Bounds { x1: std.f64.INFINITY, y1: std.f64.INFINITY, x2: -std.f64.INFINITY, y2: -std.f64.INFINITY }
+    for s in segments { all = all.union(s.box) }
+    geo.js.max(geo.js.max(all.x2 - all.x1, all.y2 - all.y1), 0.0)
+}
+
+/// Splits segments where two cross, looking along x so that every pair whose boxes meet is tried once.
+priv fn split_at_crossings(mut g: Graph, mut segments: Vec<WorkingSegment>, eps: f64) {
+    let by_x: Vec<u64> = [i for i in 0..segments.len()]
+    by_x.sort_by { a, b => in_order(segments[a].box.x1, segments[b].box.x1) }
+    for oi in 0..by_x.len() {
+        let i = by_x[oi]
+        let line = segments[i].line
+        let reach = pad(segments[i].box, eps)
+        for oj in oi + 1..by_x.len() {
+            let j = by_x[oj]
+            if segments[j].box.x1 > reach.x2 { break }
+            if !do_bounds_intersect(reach, segments[j].box) { continue }
+            let .Some(p) = geo.line_segment_intersection_points(line, segments[j].line, eps) else { continue }
+            let node = g.node(p, segments[i].element)
+            let at = g.store.nodes[node.to_u64()]
+            segments[i].splits.push(Split { node, t: project_param(line, at) })
+            segments[j].splits.push(Split { node, t: project_param(segments[j].line, at) })
+        }
+    }
+}
+
+/// Splits segments at the nodes they pass within `eps` of. Overlapping segments need nothing more: one always has an
+/// end of the other on it.
+priv fn split_at_nodes(g: Graph, mut segments: Vec<WorkingSegment>, eps: f64, span: f64) {
+    let size = geo.js.max(eps * 2.0, span / 128.0)
+    let grid: Map<u64, Vec<u32>> = Map.new()
+    for i in 0..segments.len() { insert_along(mut grid, segments[i].line, eps, size, i.to_u32()) }
+    for n in 0..g.store.nodes.len() {
+        let q = g.store.nodes[n]
+        let node = n.to_u32()
+        let .Some(cell) = listed(grid, cell_key(cell_of(q.x, size), cell_of(q.y, size))) else { continue }
+        for index in cell {
+            let i = index.to_u64()
+            if node == segments[i].a || node == segments[i].b { continue }
+            let t = project_param(segments[i].line, q)
+            if t <= 0.0 || t >= 1.0 { continue }
+            if geo.distance_to_line_segment(q, segments[i].line) <= eps { segments[i].splits.push(Split { node, t }) }
+        }
+    }
+}
+
+/// Adds the edges between the splits of a segment, each node where it was first met.
+priv fn add_pieces(mut g: Graph, mut s: WorkingSegment) {
+    let ordered: Vec<Split> = Vec.with_capacity(s.splits.len())
+    for split in s.splits {
+        if !ordered.any({ known => known.node == split.node }) { ordered.push(split) }
+    }
+    ordered.sort_by { a, b => in_order(a.t, b.t) }
+    for k in 1..ordered.len() { g.add_edge(ordered[k - 1].node, ordered[k].node, s.element) }
+}
+
+@derive(Copy)
+priv struct LiveEdge { u: u32, v: u32 }
+
+/// The edges there have been, by cell. Those that were split since are told apart by the graph.
+priv struct EdgeGrid { cells: Map<u64, Vec<u32>>, edges: Vec<LiveEdge>, size: f64 }
+
+priv fn EdgeGrid.insert(mut grid: EdgeGrid, g: Graph, u: u32, v: u32) {
+    let line = geo.line_segment(g.store.nodes[u.to_u64()], g.store.nodes[v.to_u64()])
+    insert_along(mut grid.cells, line, 0.0, grid.size, grid.edges.len().to_u32())
+    grid.edges.push(LiveEdge { u, v })
+}
+
+/// Connects each stroke end that nothing else is attached to with the nearest node or edge within `radius`. This only
+/// adds edges, so a generous radius closes gaps without moving any stroke.
+priv fn bridge_loose_ends(mut g: Graph, radius: f64, span: f64) {
+    let loose_ends = [node for node in g.linked if g.adjacency[node.to_u64()].len() == 1]
+    if loose_ends.is_empty() { return }
+    let grid = EdgeGrid { cells: Map.new(), edges: [], size: geo.js.max(geo.js.max(radius, span / 128.0), 1.0) }
+    for key in g.edges.keys() { grid.insert(g, (key >> 32).to_u32(), (key & 0xffff_ffff).to_u32()) }
+
+    for loose in loose_ends {
+        if g.adjacency[loose.to_u64()].len() != 1 { continue }
+        let element = g.source[loose.to_u64()]
+        let node = nearest_node(g, loose, radius)
+        let edge = nearest_edge(g, grid, loose, radius)
+        let node_distance = if node is .Some(n) { n.1 } else { std.f64.INFINITY }
+        if edge is .Some(e) {
+            if e.distance < node_distance {
+                bridge_to_edge(mut g, mut grid, loose, e, element)
+                continue
+            }
+        }
+        if node is .Some(n) {
+            g.add_edge(loose, n.0, element)
+            grid.insert(g, loose, n.0)
+        }
+    }
+}
+
+priv fn bridge_to_edge(mut g: Graph, mut grid: EdgeGrid, loose: u32, near: NearEdge, element: u32) {
+    let LiveEdge { u, v } = near.edge
+    let owner = if g.edges.get_view(edge_key(u, v)) is .Some(owners) { owners[0] } else { element }
+    let line = geo.line_segment(g.store.nodes[u.to_u64()], g.store.nodes[v.to_u64()])
+    let foot = g.node(point_at_param(line, near.t), owner)
+    if foot != u && foot != v {
+        for o in g.unlink(u, v) {
+            g.add_edge(u, foot, o)
+            g.add_edge(foot, v, o)
+        }
+        grid.insert(g, u, foot)
+        grid.insert(g, foot, v)
+    }
+    g.add_edge(loose, foot, element)
+    grid.insert(g, loose, foot)
+}
+
+fn point_at_param(l: geo.LineSegment, t: f64) -> geo.Point {
+    geo.pt(l.a.x + (l.b.x - l.a.x) * t, l.a.y + (l.b.y - l.a.y) * t)
+}
+
+/// The nearest node that isn't a neighbour, no closer than the snapping distance.
+priv fn nearest_node(g: Graph, loose: u32, radius: f64) -> Option<(u32, f64)> {
+    let p = g.store.nodes[loose.to_u64()]
+    let size = g.store.cell_size
+    let best: Option<(u32, f64)> = .None
+    let best_distance = std.f64.INFINITY
+    for cx in cell_of(p.x - radius, size)..=cell_of(p.x + radius, size) {
+        for cy in cell_of(p.y - radius, size)..=cell_of(p.y + radius, size) {
+            let .Some(cell) = listed(g.store.cells, cell_key(cx, cy)) else { continue }
+            for n in cell {
+                if n == loose || g.adjacency[loose.to_u64()].contains(n) { continue }
+                let distance = geo.point_distance(p, g.store.nodes[n.to_u64()])
+                if distance < g.store.eps || distance > radius || distance >= best_distance { continue }
+                best_distance = distance
+                best = .Some((n, distance))
+            }
+        }
+    }
+    best
+}
+
+@derive(Copy)
+priv struct NearEdge { edge: LiveEdge, distance: f64, t: f64 }
+
+/// The nearest edge the loose end projects onto between its ends.
+priv fn nearest_edge(g: Graph, grid: EdgeGrid, loose: u32, radius: f64) -> Option<NearEdge> {
+    let p = g.store.nodes[loose.to_u64()]
+    let best: Option<NearEdge> = .None
+    let best_distance = std.f64.INFINITY
+    let x = cell_of(p.x, grid.size)
+    let y = cell_of(p.y, grid.size)
+    for cx in x - 1..=x + 1 {
+        for cy in y - 1..=y + 1 {
+            let .Some(cell) = listed(grid.cells, cell_key(cx, cy)) else { continue }
+            for index in cell {
+                let edge = grid.edges[index.to_u64()]
+                if edge.u == loose || edge.v == loose || !g.edges.contains(edge_key(edge.u, edge.v)) { continue }
+                let line = geo.line_segment(g.store.nodes[edge.u.to_u64()], g.store.nodes[edge.v.to_u64()])
+                let t = project_param(line, p)
+                if t <= 0.0 || t >= 1.0 { continue }
+                let distance = geo.distance_to_line_segment(p, line)
+                if distance > radius || distance >= best_distance { continue }
+                best_distance = distance
+                best = .Some(NearEdge { edge, distance, t })
+            }
+        }
+    }
+    best
+}
+
+priv const NO_COMPONENT: u32 = 0xffff_ffff
+
+/// The connected component of every node. A bridged island belongs to what it is bridged to, and so is no hole in it.
+priv fn components(g: Graph) -> Vec<u32> {
+    let of: Vec<u32> = [NO_COMPONENT for _ in 0..g.adjacency.len()]
+    let count: u32 = 0
+    for start in g.linked {
+        if of[start.to_u64()] != NO_COMPONENT { continue }
+        let queue: Vec<u32> = [start]
+        of[start.to_u64()] = count
+        while queue.try_pop() is .Some(node) {
+            for next in g.adjacency[node.to_u64()] {
+                if of[next.to_u64()] != NO_COMPONENT { continue }
+                of[next.to_u64()] = count
+                queue.push(next)
+            }
+        }
+        count += 1
+    }
+    of
+}
+
+/// Walks every half-edge once, always taking the next edge clockwise from the one it came by.
+priv fn walk_faces(g: Graph) -> Vec<Face> {
+    let nodes: [geo.Point] = g.store.nodes
+    // Neighbours by angle, and where each node's begin among all half-edges.
+    let around: Vec<Vec<u32>> = Vec.with_capacity(g.adjacency.len())
+    let begins: Vec<u64> = Vec.with_capacity(g.adjacency.len())
+    let total: u64 = 0
+    for n in 0..g.adjacency.len() {
+        let at = nodes[n]
+        let turned: Vec<(f64, u32)> = [
+            (std.f64.atan2(nodes[to.to_u64()].y - at.y, nodes[to.to_u64()].x - at.x), to) for to in g.adjacency[n]
+        ]
+        turned.sort_by { a, b => in_order(a.0, b.0) }
+        around.push([t.1 for t in turned])
+        begins.push(total)
+        total += turned.len()
+    }
+
+    let component_of = components(g)
+    let visited: Vec<bool> = [false for _ in 0..total]
+    let faces: Vec<Face> = []
+    for start in g.linked {
+        for first in g.adjacency[start.to_u64()] {
+            let place = place_of(around[start.to_u64()], first)
+            if visited[begins[start.to_u64()] + place] { continue }
+            let ring: Vec<u32> = []
+            let from = start
+            while true {
+                visited[begins[from.to_u64()] + place] = true
+                ring.push(from)
+                let to = around[from.to_u64()][place]
+                let outs: [u32] = around[to.to_u64()]
+                let back = place_of(outs, from)
+                place = if back == 0 { outs.len() - 1 } else { back - 1 }
+                from = to
+                if from == start && outs[place] == first { break }
+            }
+            if ring.len() < 3 { continue }
+            let points: Vec<geo.Point> = [nodes[n.to_u64()] for n in ring]
+            faces.push(Face { nodes: move ring, ring: move points, component: component_of[start.to_u64()] })
+        }
+    }
+    faces
+}
+
+priv fn place_of(list: [u32], node: u32) -> u64 {
+    for i in 0..list.len() { if list[i] == node { return i } }
+    0
+}
+
+/// Adds the elements whose outlines a face is made of.
+fn add_contributors(a: Arrangement, face: Face, mut out: Set<u32>) {
+    for k in 0..face.nodes.len() {
+        let next = face.nodes[if k + 1 == face.nodes.len() { 0 } else { k + 1 }]
+        let .Some(owners) = listed(a.edges, edge_key(face.nodes[k], next)) else { continue }
+        for o in owners { let _ = out.insert(o) }
+    }
+}

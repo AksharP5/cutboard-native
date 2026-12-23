@@ -1,0 +1,166 @@
+/// Labels as the plain text Excalidraw shows. Port of the converter's `text.ts`, `entityCodesToText` and `getText`, of
+/// `@excalidraw/markdown-to-text`, and of the HTML parser's character references.
+namespace mermaid
+
+const RE_BREAK_TAG: str = "<br\\s*/?>"
+const RE_INLINE_TAG: str = "</?(?:a|abbr|b|big|cite|code|del|em|font|i|ins|kbd|mark|q|s|samp|small|span|strike|strong|sub|sup|tt|u|var)(?:\\s[^<>]*)?/?>"
+
+/// `\n` as a line break: an odd number of slashes before `n` is one, and pairs of slashes stand for a slash each.
+priv fn replace_escaped_newlines(text: str) -> str {
+    if !text.contains("\\") { return text[..].clone() }
+    let b: [u8] = text
+    let out = ""
+    let last: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] != '\\' {
+            i += 1
+            continue
+        }
+        let k = i
+        while at(b, k) == '\\' { k += 1 }
+        if at(b, k) == 'n' {
+            out.push(text[last..i + (k - i) / 2])
+            out.push(if (k - i) % 2 == 1 { "\n" } else { "n" })
+            k += 1
+            last = k
+        }
+        i = k
+    }
+    out.push(text[last..])
+    out
+}
+
+/// `decodeMermaidText`: line breaks, then no inline tags, then characters for entity codes, so that `&lt;br&gt;` stays text.
+priv fn decode_mermaid_text(text: str) -> str {
+    let broken = replace_escaped_newlines(rx(RE_BREAK_TAG, "gi").replace_all(text, "\n"))
+    entity_codes_to_text(if broken.contains("<") { rx(RE_INLINE_TAG).replace_all(broken, "") } else { broken })
+}
+
+/// `entityCodesToText`: `#9829;` and `#hearts;` are entities too.
+priv fn entity_codes_to_text(input: str) -> str {
+    let s = input[..].clone()
+    if s.contains("ﬂ°") { s = s.replace("ﬂ°°", "#").replace("ﬂ°", "&") }
+    if s.contains("¶ß") { s = s.replace("¶ß", ";") }
+    if s.contains("#") { s = rx("#([a-z]+);").replace_all(rx("#(\\d+);").replace_all(s, "&#$1;"), "&$1;") }
+    html_text(s)
+}
+
+/// The characters of a named reference, none when HTML has no such name.
+priv fn named_characters(name: str, bare: bool) -> Option<str> {
+    for line in NAMED_CHARACTERS {
+        let found = index_of(line, " $name")
+        while found >= 0 {
+            let k = found.to_u64() + 1 + name.len()
+            let short = at(line, k) == '?'
+            if short { k += 1 }
+            if at(line, k) == ':' && (short || !bare) {
+                let out = ""
+                while at(line, k) != ' ' {
+                    k += 1
+                    let code: u32 = 0
+                    while is_hex(at(line, k)) {
+                        code = code * 16 + (if line[k..k + 1] <= "9" { at(line, k) - '0' } else { at(line, k) - 'a' + 10 }).to_u32()
+                        k += 1
+                    }
+                    std.text.push_scalar(mut out, code)
+                }
+                return .Some(out)
+            }
+            found = index_of(line, " $name", k)
+        }
+    }
+    .None
+}
+
+/// What numeric references to the C1 controls mean: Windows-1252.
+const WINDOWS_1252: [u32; 32] = [
+    0x20ac, 0x81, 0x201a, 0x192, 0x201e, 0x2026, 0x2020, 0x2021, 0x2c6, 0x2030, 0x160, 0x2039, 0x152, 0x8d, 0x17d, 0x8f,
+    0x90, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014, 0x2dc, 0x2122, 0x161, 0x203a, 0x153, 0x9d, 0x17e, 0x178
+]
+
+/// Text as an HTML parser reads it inside a `textarea`.
+priv fn html_text(raw: str) -> str {
+    let text = if raw.contains("\r") { raw[..].clone().replace("\r\n", "\n").replace("\r", "\n") } else { raw[..].clone() }
+    if text.contains("\0") { text = text.replace("\0", "\u{fffd}") }
+    let b: [u8] = text
+    let out = ""
+    let last: u64 = 0
+    let i = index_of(text, "&")
+    while i >= 0 {
+        let amp = i.to_u64()
+        let k = amp + 1
+        let with = ""
+        if at(b, k) == '#' {
+            k += 1
+            let hex = at(b, k) | 32 == 'x'
+            if hex { k += 1 }
+            let first = k
+            let code: u32 = 0
+            while (if hex { is_hex(at(b, k)) } else { is_digit(at(b, k)) }) {
+                let d = (if b[k] <= '9' { b[k] - '0' } else { (b[k] | 32) - 'a' + 10 }).to_u32()
+                if code < 0x200000 { code = code * (if hex { 16 } else { 10 }) + d }
+                k += 1
+            }
+            if k > first {
+                if at(b, k) == ';' { k += 1 }
+                if code >= 0x80 && code <= 0x9f { code = WINDOWS_1252[(code - 0x80).to_u64()] }
+                std.text.push_scalar(mut with, if code == 0 || code > 0x10ffff || code >= 0xd800 && code <= 0xdfff { 0xfffd } else { code })
+            }
+        } else {
+            while is_letter(at(b, k)) || is_digit(at(b, k)) { k += 1 }
+            let whole: Option<str> = if at(b, k) == ';' && k > amp + 1 { named_characters(text[amp + 1..k], false) } else { .None }
+            if whole is .Some(c) {
+                with = c.clone()
+                k += 1
+            } else {
+                // The longest name that works without a semicolon; none of them is longer than six letters.
+                k = std.num.min<u64>(k, amp + 7)
+                while k > amp + 2 && with.is_empty() {
+                    if named_characters(text[amp + 1..k], true) is .Some(c) { with = c.clone() } else { k -= 1 }
+                }
+            }
+        }
+        if !with.is_empty() {
+            out.push(text[last..amp])
+            out.push(with)
+            last = k
+        }
+        i = index_of(text, "&", std.num.max<u64>(last, amp + 1))
+    }
+    out.push(text[last..])
+    out
+}
+
+/// `removeMarkdown` for text without line breaks.
+priv fn remove_markdown(text: str) -> str {
+    let s = rx("^(-\\s*?|\\*\\s*?|_\\s*?){3,}\\s*$$", "gm").replace_all(text, "")
+    s = rx("^([\\s\\t]*)([\\*\\-\\+]|\\d+\\.)\\s+", "gm").replace_all(s, "$$1")
+    s = s.replace("~~", "")
+    s = rx("<[^>]*>", "g").replace_all(s, "")
+    s = rx("^[=\\-]{2,}\\s*$$", "g").replace_all(s, "")
+    s = rx("\\[\\^.+?\\](\\: .*?$$)?", "g").replace_all(s, "")
+    s = rx("\\s{0,2}\\[.*?\\]: .*?$$", "g").replace_all(s, "")
+    s = rx("\\!\\[(.*?)\\][\\[\\(].*?[\\]\\)]", "g").replace_all(s, "$$1")
+    s = rx("\\[(.*?)\\][\\[\\(].*?[\\]\\)]", "g").replace_all(s, "$$1")
+    s = rx("^\\s{0,3}>\\s?", "g").replace_all(s, "")
+    s = rx("(^|\\n)\\s{0,3}>\\s?", "g").replace_all(s, "\n\n")
+    s = rx("^\\s{1,2}\\[(.*?)\\]: (\\S+)( \".*?\")?\\s*$$", "g").replace_all(s, "")
+    s = rx("^(\\n)?\\s{0,}#{1,6}\\s+| {0,}(\\n)?\\s{0,}#{0,} {0,}(\\n)?\\s{0,}$$", "gm").replace_all(s, "$$1$$2$$3")
+    let emphasis = rx("([\\*_]{1,3})(\\S.*?\\S{0,1})\\1", "g")
+    s = emphasis.replace_all(emphasis.replace_all(s, "$$2"), "$$2")
+    s = rx("(`{3,})(.*?)\\1", "gm").replace_all(s, "$$2")
+    s = rx("`(.+?)`", "g").replace_all(s, "$$1")
+    rx("\\n{2,}", "g").replace_all(s, "\n\n")
+}
+
+/// `getText`: no Markdown syntax in a Markdown label, and no icon names.
+priv fn plain_text(text: str, kind: LabelType) -> str {
+    let s = text[..].clone()
+    if kind is .Markdown {
+        let mark = "\u{e000}"
+        while s.contains(mark) { mark.push("\u{e000}") }
+        s = remove_markdown(s.replace("\n", mark)).replace(mark, "\n")
+    }
+    if s.contains(":") { rx("\\s?(fa|fab):[a-zA-Z0-9-]+", "g").replace_all(s, "") } else { s }
+}

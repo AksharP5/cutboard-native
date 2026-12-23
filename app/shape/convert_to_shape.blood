@@ -1,0 +1,310 @@
+/// Turns a sketched stroke into the shape it resembles. Port of `element/convertToShape.ts`.
+///
+/// Rectangles and diamonds are told apart by their direction on screen: a square turned by 45 degrees is a diamond.
+namespace shape
+
+/// Points a stroke is resampled to before it is measured.
+priv const RESAMPLE_N: u64 = 64
+/// On-screen size below which a stroke is a scribble.
+priv const RECOGNITION_MIN_SCREEN_SIZE: f64 = 25.0
+/// How far apart the ends of a closed stroke may be, by its length.
+priv const CLOSED_GAP_MAX_RATIO: f64 = 0.15
+priv const LINEAR_MAX_ELONGATION: f64 = 0.25
+/// The part of a stroke near its tip where an arrowhead may stray from the shaft.
+priv const ARROWHEAD_ZONE_RATIO: f64 = 0.5
+priv const LINEAR_MAX_SHAFT_DEVIATION: f64 = 0.15
+/// An arrowhead adds weight to one end.
+priv const ARROW_MIN_SKEW: f64 = 0.3
+priv const CLOSED_SHAPE_MAX_DISTANCE: f64 = 1.5
+/// Over how many points on either side a turn is measured.
+priv const TURN_WINDOW: u64 = 3
+/// Arrows shorter than this become lines.
+priv const MIN_ARROW_LENGTH: f64 = 60.0
+
+/// What a stroke was recognized as.
+pub struct RecognizedShape {
+    /// A rectangle, diamond, ellipse, arrow or line, or else freedraw.
+    pub ty: model.ElementType
+    pub bounding_box: geo.Bounds
+}
+
+/// `resample`: `n` points evenly spaced along the stroke.
+priv fn resample(points: [geo.Point], n: u64) -> Vec<geo.Point> {
+    let total = 0.0
+    for i in 1..points.len() { total += geo.point_distance(points[i - 1], points[i]) }
+    let interval = total / (n - 1).to_f64()
+    let accumulated = 0.0
+    let prev = points[0]
+    let out: Vec<geo.Point> = Vec.with_capacity(n)
+    out.push(prev)
+    for i in 1..points.len() {
+        let at = points[i]
+        let length = geo.point_distance(prev, at)
+        if accumulated + length >= interval {
+            let remaining = interval - accumulated
+            while remaining <= length + 1e-10 {
+                let t = remaining / length
+                prev = geo.pt(prev.x + t * (at.x - prev.x), prev.y + t * (at.y - prev.y))
+                out.push(prev)
+                if out.len() == n { return out }
+                accumulated = 0.0
+                remaining += interval
+            }
+            accumulated = length - (remaining - interval)
+        } else {
+            accumulated += length
+        }
+        prev = at
+    }
+    while out.len() < n { out.push(points[points.len() - 1]) }
+    out
+}
+
+/// What distinguishes strokes wherever, however large and, for the first two and the last, however turned.
+priv struct StrokeFeatures {
+    /// The distance between the ends by the stroke's length.
+    gap_ratio: f64
+    elongation: f64
+    major_skew: f64
+    /// The convex hull's share of the bounding box.
+    hull_fill_ratio: f64
+    /// The share of all turning that happens in the four sharpest corners.
+    corner_turn_share: f64
+    kurtosis_product: f64
+    shaft_deviation_ratio: f64
+}
+
+/// How far the stroke strays from the line to its farthest point, by that line's length and away from the tip.
+priv fn shaft_deviation_ratio(points: [geo.Point]) -> f64 {
+    let start = points[0]
+    let tip = start
+    let reach = 0.0
+    for p in points {
+        let distance = geo.point_distance(start, p)
+        if distance > reach {
+            reach = distance
+            tip = p
+        }
+    }
+    if reach == 0.0 { return 0.0 }
+    let chord = geo.line_segment(start, tip)
+    let deviation = 0.0
+    for p in points {
+        if geo.point_distance(tip, p) <= ARROWHEAD_ZONE_RATIO * reach { continue }
+        deviation = geo.js.max(deviation, geo.distance_to_line_segment(p, chord))
+    }
+    deviation / reach
+}
+
+/// `windowedTurns`. The stroke isn't followed past its ends, where a sloppy closure would look like a corner.
+priv fn windowed_turns(points: [geo.Point]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(points.len())
+    for i in TURN_WINDOW..points.len() - TURN_WINDOW {
+        let a = points[i].sub(points[i - TURN_WINDOW])
+        let b = points[i + TURN_WINDOW].sub(points[i])
+        out.push(std.f64.atan2(a.x * b.y - a.y * b.x, a.x * b.x + a.y * b.y).abs())
+    }
+    out
+}
+
+priv fn corner_turn_share(points: [geo.Point]) -> f64 {
+    let turns = windowed_turns(points)
+    let total = 0.0
+    for turn in turns { total += turn }
+    if total == 0.0 { return 0.0 }
+    let taken = Vec.filled(turns.len(), false)
+    let sharpest = 0.0
+    for _ in 0..4 {
+        let peak: Option<u64> = .None
+        let peak_turn = 0.0
+        for i in 0..turns.len() {
+            if !taken[i] && turns[i] > peak_turn {
+                peak_turn = turns[i]
+                peak = .Some(i)
+            }
+        }
+        let at = peak ?? break
+        // One corner is spread over the window.
+        let from = if at > TURN_WINDOW { at - TURN_WINDOW } else { 0 }
+        for i in from..std.num.min<u64>(at + TURN_WINDOW + 1, turns.len()) {
+            if taken[i] { continue }
+            sharpest += turns[i]
+            taken[i] = true
+        }
+    }
+    sharpest / total
+}
+
+priv fn extract_features(stroke: [geo.Point]) -> StrokeFeatures {
+    // A slow pointer crowds its points, which would weigh on every measure below.
+    let points = resample(stroke, RESAMPLE_N)
+    let length = 0.0
+    for i in 1..points.len() { length += geo.point_distance(points[i - 1], points[i]) }
+    let axes = geo.orient_principal_axes(points, geo.principal_axes(points))
+    let along = [p.x for p in geo.principal_coords(points, axes)]
+    let box = geo.Bounds.of_points(points)
+    let area = box.width() * box.height()
+    let xs = [p.x for p in points]
+    let ys = [p.y for p in points]
+    StrokeFeatures {
+        gap_ratio: if length > 0.0 { geo.point_distance(points[0], points[points.len() - 1]) / length } else { 0.0 }
+        elongation: geo.elongation(axes)
+        major_skew: geo.skewness(along)
+        hull_fill_ratio: if area > 0.0 { geo.polygon_area(geo.convex_hull(points)) / area } else { 0.0 }
+        corner_turn_share: corner_turn_share(points)
+        kurtosis_product: geo.kurtosis(xs) * geo.kurtosis(ys)
+        shaft_deviation_ratio: shaft_deviation_ratio(points)
+    }
+}
+
+/// How unlike a typical shape a stroke is, each measure by how much it varies in practice.
+priv fn distance_from_prototype(f: StrokeFeatures, hull_fill_ratio: f64, corner_turn_share: f64, kurtosis_product: f64) -> f64 {
+    let fill = (f.hull_fill_ratio - hull_fill_ratio) / 0.2
+    let turn = (f.corner_turn_share - corner_turn_share) / 0.2
+    let kurtosis = (f.kurtosis_product - kurtosis_product) / 0.7
+    std.f64.sqrt(fill * fill + turn * turn + kurtosis * kurtosis)
+}
+
+priv fn classify_closed_stroke(f: StrokeFeatures) -> model.ElementType {
+    let best: model.ElementType = .Freedraw
+    let nearest = CLOSED_SHAPE_MAX_DISTANCE
+    let prototypes: [(model.ElementType, f64)] = [
+        (.Rectangle, distance_from_prototype(f, 1.0, 0.95, 1.83))
+        (.Diamond, distance_from_prototype(f, 0.5, 0.95, 3.24))
+        (.Ellipse, distance_from_prototype(f, std.f64.PI / 4.0, 0.55, 2.25))
+    ]
+    for (ty, distance) in prototypes {
+        if distance < nearest {
+            nearest = distance
+            best = ty
+        }
+    }
+    best
+}
+
+priv fn classify(f: StrokeFeatures) -> model.ElementType {
+    if !(f.gap_ratio > CLOSED_GAP_MAX_RATIO) { return classify_closed_stroke(f) }
+    if f.elongation > LINEAR_MAX_ELONGATION || f.shaft_deviation_ratio > LINEAR_MAX_SHAFT_DEVIATION { return .Freedraw }
+    if f.major_skew.abs() >= ARROW_MIN_SKEW { .Arrow } else { .Line }
+}
+
+/// `getArrowEndpoint`: the point of the stroke nearest to the corner or side of its box that is farthest from the
+/// start. The stroke itself ends somewhere in the arrowhead.
+priv fn get_arrow_endpoint(points: [geo.Point], box: geo.Bounds) -> geo.Point {
+    let cx = (box.x1 + box.x2) / 2.0
+    let cy = (box.y1 + box.y2) / 2.0
+    let perimeter = [
+        geo.pt(box.x1, box.y1), geo.pt(cx, box.y1), geo.pt(box.x2, box.y1), geo.pt(box.x2, cy)
+        geo.pt(box.x2, box.y2), geo.pt(cx, box.y2), geo.pt(box.x1, box.y2), geo.pt(box.x1, cy)
+    ]
+    let ideal = perimeter[0]
+    let farthest = -1.0
+    for p in perimeter {
+        let distance = geo.point_distance(points[0], p)
+        if distance > farthest {
+            farthest = distance
+            ideal = p
+        }
+    }
+    let end = points[points.len() - 1]
+    let nearest = std.f64.INFINITY
+    for p in points {
+        let distance = geo.point_distance(ideal, p)
+        if distance < nearest {
+            nearest = distance
+            end = p
+        }
+    }
+    end
+}
+
+/// `recognizeShape`. While the stroke is previewed as an arrow it stays one or becomes nothing.
+pub fn recognize_shape(points: [geo.Point], previous: Option<model.ElementType>, zoom: f64 = 1.0) -> RecognizedShape {
+    let box = geo.Bounds.of_points(points)
+    let size = geo.js.max(box.width(), box.height())
+    if points.len() < 3 || size * zoom < RECOGNITION_MIN_SCREEN_SIZE { return RecognizedShape { ty: .Freedraw, bounding_box: box } }
+    let ty = classify(extract_features(points))
+    if previous == .Some(.Arrow) && ty != .Arrow { ty = .Freedraw }
+    RecognizedShape { ty, bounding_box: box }
+}
+
+/// `convertToShape`: a new element with the current styles for the shape a stroke resembles, in the first frame that
+/// holds all of it.
+pub fn convert_to_shape(
+    points: [geo.Point], state: model.AppState, scene: model.Scene, previous: Option<model.ElementType>, mut env: model.Env
+) -> Option<model.Element> {
+    let RecognizedShape { ty, bounding_box: box } = recognize_shape(points, previous, state.zoom)
+    if ty is .Freedraw { return .None }
+
+    let frame_id: Option<str> = .None
+    for i in scene.get_non_deleted_frames_likes() {
+        let c = get_element_absolute_coords(scene.elements[i], scene)
+        if c.x1 <= box.x1 && c.y1 <= box.y1 && c.x2 >= box.x2 && c.y2 >= box.y2 {
+            frame_id = .Some(scene.elements[i].id.clone())
+            break
+        }
+    }
+    let kind = if model.is_using_adaptive_radius(ty) { model.ROUNDNESS_ADAPTIVE_RADIUS } else { model.ROUNDNESS_PROPORTIONAL_RADIUS }
+    let given = model.Element {
+        ty
+        frame_id: move frame_id
+        roundness: if state.current_item_roundness is .Round { .Some(model.Roundness { ty: kind }) } else { .None }
+        roughness: state.current_item_roughness
+        background_color: state.current_item_background_color.clone()
+        stroke_color: state.current_item_stroke_color.clone()
+        fill_style: state.current_item_fill_style
+        opacity: state.current_item_opacity
+        stroke_style: state.current_item_stroke_style
+        stroke_width: model.get_stroke_width_by_key(ty, state.current_item_stroke_width_key)
+    }
+    if !(ty is .Arrow | .Line) {
+        given.x = box.x1
+        given.y = box.y1
+        given.width = box.width()
+        given.height = box.height()
+        return .Some(model.new_element(move given, mut env))
+    }
+    let start = points[0]
+    let end = if ty is .Arrow { get_arrow_endpoint(points, box) } else { points[points.len() - 1] }
+    given.x = start.x
+    given.y = start.y
+    given.points = [geo.Point.ZERO, end.sub(start)]
+    if ty is .Line || geo.point_distance(start, end) < MIN_ARROW_LENGTH { return .Some(model.new_linear_element(move given, mut env)) }
+    given.start_arrowhead = state.current_item_start_arrowhead
+    given.end_arrowhead = state.current_item_end_arrowhead
+    .Some(model.new_arrow_element(move given, mut env))
+}
+
+/// What a pointer move does to the preview of a sketched shape.
+pub enum DrawShapePreview {
+    Unchanged
+    Cleared
+    Shown(model.Element)
+}
+
+/// The preview half of `convertToShapeHandlePointerMoveFromPointerDown`: `points` is the pointer's trail so far. Lines
+/// have no preview, as nearly every stroke looks like one at first; releasing the pointer still makes one.
+pub fn preview_draw_shape(
+    points: [geo.Point], state: model.AppState, scene: model.Scene, previous: Option<model.Element>, mut env: model.Env
+) -> DrawShapePreview {
+    if points.len() < 3 { return .Unchanged }
+    let before: Option<model.ElementType> = if previous is .Some(p) { .Some(p.ty) } else { .None }
+    let shape = convert_to_shape(points, state, scene, before, mut env)
+    let next = move shape ?? return if previous.is_none() { .Unchanged } else { .Cleared }
+    if next.ty is .Line { return if previous.is_none() { .Unchanged } else { .Cleared } }
+    if previous is .Some(p) {
+        if p.ty == next.ty {
+            next.id = p.id.clone()
+            next.created = p.created
+        }
+        if is_draw_shape_preview_equal(p, next) { return .Unchanged }
+    }
+    next.seed = 1
+    next.opacity = model.ELEMENT_PENDING_DRAW_SHAPE_OPACITY
+    .Shown(move next)
+}
+
+priv fn is_draw_shape_preview_equal(a: model.Element, b: model.Element) -> bool {
+    if a.ty != b.ty || a.x != b.x || a.y != b.y || a.width != b.width || a.height != b.height || a.angle != b.angle { return false }
+    !a.is_linear() || a.points == b.points
+}

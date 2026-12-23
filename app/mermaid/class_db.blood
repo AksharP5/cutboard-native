@@ -1,0 +1,304 @@
+/// What a class diagram's statements say. Port of Pele's `diagrams/class/db.ts`, `members.ts` and `types.ts` and of
+/// `diagrams/common/generics.ts`.
+namespace mermaid
+
+@derive(Copy, Eq)
+pub enum ClassEnd { Plain, Aggregation, Extension, Composition, Dependency, Lollipop }
+
+/// A member as it is shown. `classifier` is `*` for an abstract one, `$` for a static one, or empty.
+pub struct ClassMember { pub text: str, pub classifier: str }
+
+pub struct ClassNode {
+    pub id: str
+    /// What stands between the tildes of a generic class's name.
+    pub type_name: str
+    pub label: str
+    pub css: str = "default"
+    pub methods: Vec<ClassMember> = []
+    pub members: Vec<ClassMember> = []
+    pub annotations: Vec<str> = []
+    pub styles: Vec<str> = []
+    /// The namespace the class is in, empty for none.
+    pub parent: str = ""
+    pub link: str = ""
+    pub link_target: str = ""
+    pub tooltip: str = ""
+    priv tags: Vec<str> = ["default"]
+}
+
+pub struct ClassRelation {
+    pub id1: str
+    pub id2: str
+    /// The text at each end.
+    pub title1: str
+    pub title2: str
+    pub title: str = ""
+    pub type1: ClassEnd
+    pub type2: ClassEnd
+    pub dotted: bool
+}
+
+pub struct ClassNote { pub id: str, pub class: str, pub text: str, pub parent: str = "" }
+
+/// The round end of a lollipop relation, which is no class.
+pub struct ClassInterface { pub id: str, pub label: str, pub class: str }
+
+/// `explicit` is false for the ancestors created on the way to a dotted name such as `A.B.C`.
+pub struct ClassNamespace { pub id: str, pub label: str, pub parent: str, pub explicit: bool }
+
+pub struct ClassStyle { pub id: str, pub styles: Vec<str> = [] }
+
+@derive(Default)
+pub struct ClassDb {
+    pub direction: str = "TB"
+    pub classes: Vec<ClassNode> = []
+    pub relations: Vec<ClassRelation> = []
+    pub notes: Vec<ClassNote> = []
+    pub namespaces: Vec<ClassNamespace> = []
+    pub interfaces: Vec<ClassInterface> = []
+    pub styles: Vec<ClassStyle> = []
+    pub title: str = ""
+    pub acc: Accessible = Accessible {}
+    priv class_at: Map<str, u64> = Map.new()
+    priv namespace_at: Map<str, u64> = Map.new()
+    priv open: Vec<str> = []
+}
+
+/// Pairs tildes from the outside in: the first with the last, the second with the one before it.
+priv fn pair_tildes(text: str) -> str {
+    let places: Vec<u64> = []
+    let b: [u8] = text
+    for i in 0..b.len() { if b[i] == '~' { places.push(i) } }
+    if places.len() <= 1 { return text[..].clone() }
+    let lo: u64 = if places.len() % 2 != 0 && b[0] == '~' { 1 } else { 0 }
+    let hi = places.len() - 1
+    let out = std.slice.to_vec(b)
+    while lo < hi {
+        out[places[lo]] = '<'
+        out[places[hi]] = '>'
+        lo += 1
+        hi -= 1
+    }
+    std.bytes.to_str(out) ?? ""
+}
+
+/// Turns `List~int~` into `List<int>`, with the quirks of Mermaid's `parseGenericTypes` around commas.
+priv fn parse_generic_types(input: str) -> str {
+    if !input.contains("~") { return input[..].clone() }
+    let sets = split(input, ",")
+    // Two sets with a tilde each are one set. When a third follows, Mermaid drops the first.
+    let parts: Vec<str> = [sets[0].clone()]
+    for i in 1..sets.len() {
+        let last = parts.len() - 1
+        if count_byte(sets[i - 1], '~') == 1 && count_byte(sets[i], '~') == 1 {
+            parts[last] = "${sets[i - 1]},${sets[i]}"
+        } else {
+            parts.push(",")
+            parts.push(sets[i].clone())
+        }
+    }
+    let out = ""
+    for p in parts { out.push(pair_tildes(p)) }
+    out
+}
+
+/// Splits `+run(a, b)$ int` as Mermaid does, on the first line with an opening parenthesis after its first character and a closing one
+/// later.
+priv fn parse_method(input: str) -> Option<ClassMember> {
+    let start: u64 = 0
+    while start < input.len() {
+        let end = start
+        while end < input.len() && !is_line_end(input, end) { end += char_len(input, end) }
+        let line = input[start..end]
+        start = end + char_len(input, end)
+        let close = last_index_of(line, ")")
+        if close <= 0 { continue }
+        let open = last_index_of(line[..close.to_u64()], "(")
+        if open <= 0 { continue }
+        let sign = has_byte("#+~-", at(line, 0)) && open > 1
+        let id = line[if sign { 1 } else { 0 }..open.to_u64()].clone()
+        let after = close.to_u64() + 1
+        let classifier = ""
+        if has_byte("$$*", at(line, after)) && after < line.len() {
+            classifier = line[after..after + 1].clone()
+            after += 1
+        } else if is_space(line, after) {
+            after += space_len(line, after)
+        }
+        let returns = trim(line[after..])
+        if classifier.is_empty() && (returns.ends_with("$$") || returns.ends_with("*")) {
+            classifier = returns[returns.len() - 1..].clone()
+            returns = returns[..returns.len() - 1].clone()
+        }
+        let text = "${if sign { line[..1] } else { "" }}${parse_generic_types(member_name(id))}(${parse_generic_types(trim(line[open.to_u64() + 1..close.to_u64()]))})"
+        if !returns.is_empty() { text.push(" : ${parse_generic_types(returns)}") }
+        return .Some(ClassMember { text: trim(text), classifier })
+    }
+    .None
+}
+
+/// A name without the white space around it, but for one leading space.
+priv fn member_name(id: str) -> str { if id.starts_with(" ") { " ${trim(id)}" } else { trim(id) } }
+
+/// A member that isn't a method. Mermaid throws a TypeError for a method without an opening parenthesis; Pele shows it as it is written.
+priv fn parse_attribute(input: str) -> ClassMember {
+    let sign: u64 = if has_byte("#+~-", at(input, 0)) { 1 } else { 0 }
+    let mark = if input.ends_with("$$") || input.ends_with("*") { input.len() - 1 } else { input.len() }
+    ClassMember { text: trim("${input[..sign]}${parse_generic_types(member_name(input[sign..mark]))}"), classifier: input[mark..].clone() }
+}
+
+/// A class's name without its generic type, and the type.
+priv fn split_class_name(id: str) -> (str, str) {
+    let k = index_of(id, "~")
+    if k <= 0 { return (id[..].clone(), "") }
+    let from = k.to_u64()
+    (id[..from].clone(), id[from + 1..index_or_end(id, "~", from + 1)].clone())
+}
+
+fn ClassDb.class_index(db: ClassDb, id: str) -> Option<u64> { db.class_at.lookup(split_class_name(id).0) }
+
+/// Mermaid looks up ids that start with a digit under a prefix, so they never match a class.
+fn ClassDb.looked_up(db: ClassDb, id: str) -> Option<u64> { db.class_index(if is_digit(at(id, 0)) { "classId-$id" } else { id }) }
+
+/// The class for a name that may carry a generic type, created if needed.
+fn ClassDb.add_class(mut db: ClassDb, id: str) -> u64 {
+    let (name, type_name) = split_class_name(id)
+    if db.class_at.lookup(name) is .Some(k) { return k }
+    let k = db.classes.len()
+    db.class_at.insert(name.clone(), k)
+    db.classes.push(ClassNode { id: name.clone(), type_name, label: name })
+    k
+}
+
+fn ClassDb.set_class_label(mut db: ClassDb, id: str, label: str) {
+    let k = db.add_class(id)
+    db.classes[k].label = label.clone()
+}
+
+fn ClassDb.add_relation(mut db: ClassDb, move r: ClassRelation) {
+    if r.type1 is .Lollipop && r.type2 is .Plain {
+        db.add_class(r.id2)
+        r.id1 = db.add_interface(r.id1, r.id2)
+    } else if r.type2 is .Lollipop && r.type1 is .Plain {
+        db.add_class(r.id1)
+        r.id2 = db.add_interface(r.id2, r.id1)
+    } else {
+        db.add_class(r.id1)
+        db.add_class(r.id2)
+    }
+    r.id1 = split_class_name(r.id1).0
+    r.id2 = split_class_name(r.id2).0
+    db.relations.push(move r)
+}
+
+fn ClassDb.add_interface(mut db: ClassDb, label: str, class: str) -> str {
+    let id = "interface${db.interfaces.len()}"
+    db.interfaces.push(ClassInterface { id: id.clone(), label: label.clone(), class: class.clone() })
+    id
+}
+
+fn ClassDb.add_annotation(mut db: ClassDb, id: str, annotation: str) {
+    let k = db.add_class(id)
+    db.classes[k].annotations.push(annotation.clone())
+}
+
+fn ClassDb.add_member(mut db: ClassDb, id: str, member: str) {
+    let k = db.add_class(id)
+    let text = trim(member)
+    if text.starts_with("<<") && text.ends_with(">>") {
+        db.classes[k].annotations.push(text[2..text.len() - 2].clone())
+    } else if index_of(text, ")") > 0 && parse_method(text) is .Some(m) {
+        db.classes[k].methods.push(m.clone())
+    } else if !text.is_empty() {
+        db.classes[k].members.push(parse_attribute(text))
+    }
+}
+
+fn ClassDb.add_note(mut db: ClassDb, text: str, class: str = "") -> str {
+    let id = "note${db.notes.len()}"
+    db.notes.push(ClassNote { id: id.clone(), class: class.clone(), text: text.clone() })
+    id
+}
+
+fn ClassDb.set_css_class(mut db: ClassDb, ids: str, name: str) {
+    for id in split(ids, ",") {
+        let .Some(k) = db.looked_up(id) else { continue }
+        db.classes[k].css.push(" $name")
+        for word in split(name, " ") { db.classes[k].tags.push(word.clone()) }
+    }
+}
+
+fn ClassDb.define_class(mut db: ClassDb, ids: [str], styles: [str]) {
+    let parts: Vec<str> = []
+    for s in styles { for part in split(s, ",") { parts.push(part.clone()) } }
+    for id in ids {
+        let at = NONE
+        for i in 0..db.styles.len() { if db.styles[i].id == id { at = i } }
+        if at == NONE {
+            at = db.styles.len()
+            db.styles.push(ClassStyle { id: id.clone() })
+        }
+        for s in styles { db.styles[at].styles.push(s.clone()) }
+        for i in 0..db.classes.len() {
+            if !contains_text(db.classes[i].tags, id) { continue }
+            for part in parts { db.classes[i].styles.push(part.clone()) }
+        }
+    }
+}
+
+fn ClassDb.set_tooltip(mut db: ClassDb, ids: str, tooltip: str) {
+    for id in split(ids, ",") { if db.class_index(id) is .Some(k) { db.classes[k].tooltip = tooltip.clone() } }
+}
+
+fn ClassDb.set_link(mut db: ClassDb, ids: str, link: str, target: str) {
+    // Entity codes are resolved first, so that what is checked is what a browser would follow.
+    let url = trim(decode_entities(link))
+    for id in split(ids, ",") {
+        let .Some(k) = db.looked_up(id) else { continue }
+        db.classes[k].link = if url.is_empty() { "" } else { sanitize_url(url) }
+        db.classes[k].link_target = target.clone()
+    }
+    db.set_css_class(ids, "clickable")
+}
+
+/// Opens a namespace and answers its full name.
+fn ClassDb.add_namespace(mut db: ClassDb, id: str, label: str) -> str {
+    let prefix = if db.open.is_empty() { "" } else { db.open[db.open.len() - 1].clone() }
+    let full = if prefix.is_empty() { id.clone() } else { "$prefix.$id" }
+    db.open.push(full.clone())
+    if db.namespace_at.lookup(full) is .Some(k) {
+        db.namespaces[k].explicit = true
+        if !label.is_empty() { db.namespaces[k].label = label.clone() }
+        return full
+    }
+    // The enclosing namespace and its ancestors exist already, so only the parts of `id` are walked.
+    let from = if prefix.is_empty() { 0 } else { prefix.len() + 1 }
+    let parent = move prefix
+    while true {
+        let dot = index_or_end(full, ".", from)
+        let leaf = dot == full.len()
+        let current = full[..dot].clone()
+        if !db.namespace_at.contains(current) {
+            db.namespace_at.insert(current.clone(), db.namespaces.len())
+            db.namespaces.push(ClassNamespace { id: current.clone(), label: if leaf && !label.is_empty() { label.clone() } else { full[from..dot].clone() }, parent, explicit: leaf })
+        }
+        if leaf { break }
+        parent = move current
+        from = dot + 1
+    }
+    full
+}
+
+/// Closes a namespace that holds these classes and notes.
+fn ClassDb.close_namespace(mut db: ClassDb, id: str, classes: [str], notes: [str]) {
+    for name in classes { if db.class_index(name) is .Some(k) { db.classes[k].parent = id.clone() } }
+    for name in notes { for i in 0..db.notes.len() { if db.notes[i].id == name { db.notes[i].parent = id.clone() } } }
+    db.open.truncate(db.open.len() - 1)
+}
+
+fn ClassDb.set_css_style(mut db: ClassDb, id: str, styles: [str]) {
+    let .Some(k) = db.class_at.lookup(id) else { return }
+    for s in styles { for part in split(s, ",") { db.classes[k].styles.push(part.clone()) } }
+}
+
+fn ClassDb.namespace(db: ClassDb, id: str) -> Option<u64> { db.namespace_at.lookup(id) }

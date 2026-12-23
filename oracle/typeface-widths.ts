@@ -55,5 +55,10 @@ const lines = families.flatMap(family => {
     family, size: random.pick([16, 20, 28, 36, 12, 100, 13.37, 200 / 7]), text: text(kinds, random.int(1, 9)),
   })));
 });
+// Sizes as resizing leaves them. A browser tells sizes apart by hundredths and mixes up neighbors, so these stay apart.
+for (let i = 0; i < 200; i++) {
+  const size = i < 180 ? 8 + i * 0.7 + random.range(0, 0.6) : random.range(10, 50) * (i - 170);
+  lines.push({ family: random.pick(families), size, text: text(["latin", "accents"], random.int(2, 9)) });
+}
 const widths = await browserWidths(lines.map(line => ({ font: bundledFont(line.family, line.size), text: line.text })));
 writeFixture("typeface", "line_widths", lines.map((line, i) => ({ ...line, width: Number(widths[i]!.toFixed(6)) })));

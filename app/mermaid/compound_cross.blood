@@ -1,0 +1,218 @@
+/// How often the edges of a drawing cross each other. Port of `routeCrossings` in Pele's `layout/compound.ts`.
+namespace mermaid
+
+/// How the edges are drawn between the points of their routes.
+@derive(Copy, Eq)
+enum RouteStyle { Curved, Stepped, Linear }
+
+fn style_of(opt: LayeredOptions) -> RouteStyle {
+    if opt.tracks { RouteStyle.Stepped } else if opt.straight { RouteStyle.Linear } else { RouteStyle.Curved }
+}
+
+/// Ignore crossings within this distance of a shared node.
+const FAN: f64 = 24.0
+const CURVE_PIECES: u64 = 3
+const CORNER_PIECES: u64 = 2
+/// How far the handles of a wide turn reach along its two legs. A little more than a circle's, which makes the turn fuller.
+const HANDLE: f64 = 0.62
+
+/// One straight stretch of an edge, from left to right. `ends` is 1 for the edge's first stretch, 2 for its last, 3 for both.
+@derive(Copy)
+struct Stroke { ax: f64, ay: f64, bx: f64, by: f64, low: f64, high: f64, owner: u64, ends: u8 }
+
+struct Strokes { list: Vec<Stroke> = [], top: f64 = std.f64.INFINITY, bottom: f64 = std.f64.NEG_INFINITY, from: (f64, f64), to: (f64, f64) }
+
+/// Adds a stretch, or makes the one before it longer where it runs straight on.
+fn Strokes.add(mut s: Strokes, owner: u64, ends: u8, from: (f64, f64), to: (f64, f64)) {
+    let (x0, y0) = from
+    let (x1, y1) = to
+    let on = x0 == s.to.0 && y0 == s.to.1 && (y1 == y0 && s.from.1 == y0 || x1 == x0 && s.from.0 == x0)
+    if on && s.list.len() > 0 {
+        let last = s.list[s.list.len() - 1]
+        if last.owner == owner && last.ends == ends && (x0 - s.from.0) * (x1 - x0) + (y0 - s.from.1) * (y1 - y0) > 0.0 {
+            s.list.truncate(s.list.len() - 1)
+            x0 = s.from.0
+            y0 = s.from.1
+        }
+    }
+    s.from = (x0, y0)
+    s.to = (x1, y1)
+    let level = x0 <= x1
+    let low = geo.js.min(y0, y1)
+    let high = geo.js.max(y0, y1)
+    if low < s.top { s.top = low }
+    if high > s.bottom { s.bottom = high }
+    s.list.push(Stroke { ax: geo.js.min(x0, x1), ay: if level { y0 } else { y1 }, bx: geo.js.max(x0, x1), by: if level { y1 } else { y0 }, low, high, owner, ends })
+}
+
+/// Whether a route runs straight along an axis into its point at `k`.
+priv fn is_aligned(r: [f64], k: u64) -> bool { (r[k] - r[k - 3]).abs() < 0.01 || (r[k + 1] - r[k - 2]).abs() < 0.01 }
+priv fn leg_length(r: [f64], k: u64) -> f64 { (r[k] - r[k - 3]).abs() + (r[k + 1] - r[k - 2]).abs() }
+
+/// Whether a curved route turns a corner at its point at `k`.
+priv fn is_corner(r: [f64], k: u64) -> bool {
+    k > 0 && k + 3 < r.len() && is_aligned(r, k) && is_aligned(r, k + 3) && leg_length(r, k) >= 0.01 && leg_length(r, k + 3) >= 0.01 &&
+        ((r[k] - r[k - 3]).abs() < 0.01) != ((r[k + 3] - r[k]).abs() < 0.01)
+}
+
+/// Cuts one edge into straight stretches near enough to how it is drawn.
+priv fn stroke_route(mut s: Strokes, owner: u64, r: [f64], style: RouteStyle) {
+    let curved = style == RouteStyle.Curved
+    let at = (r[0], r[1])
+    let k: u64 = 3
+    while k < r.len() {
+        let first: u8 = if k == 3 { 1 } else { 0 }
+        let ends: u8 = first | (if k + 3 == r.len() { 2 } else { 0 })
+        let from = at
+        let to = (r[k], r[k + 1])
+        let down = r[k + 2] == 0.0
+        at = to
+        if is_aligned(r, k) || style == RouteStyle.Linear {
+            if !curved || !is_corner(r, k) {
+                s.add(owner, ends, from, to)
+                k += 3
+                continue
+            }
+            // Adjacent corners share a leg, so each gets half.
+            let one = leg_length(r, k)
+            let two = leg_length(r, k + 3)
+            let before = if is_corner(r, k - 3) { one / 2.0 } else { one }
+            let after = if is_corner(r, k + 3) { two / 2.0 } else { two }
+            let ux = (to.0 - r[k - 3]) / one
+            let uy = (to.1 - r[k - 2]) / one
+            let vx = (r[k + 3] - to.0) / two
+            let vy = (r[k + 4] - to.1) / two
+            let start = (to.0 - ux * before, to.1 - uy * before)
+            s.add(owner, ends, from, start)
+            let c1 = (to.0 - ux * before * (1.0 - HANDLE), to.1 - uy * before * (1.0 - HANDLE))
+            let c2 = (to.0 + vx * after * (1.0 - HANDLE), to.1 + vy * after * (1.0 - HANDLE))
+            at = (to.0 + vx * after, to.1 + vy * after)
+            let turn: u8 = ends | (if k + 6 == r.len() { 2 } else { 0 })
+            let previous = start
+            for i in 1..CORNER_PIECES + 1 {
+                let t = i.to_f64() / CORNER_PIECES.to_f64()
+                let u = 1.0 - t
+                let next = (
+                    u * u * u * start.0 + 3.0 * u * u * t * c1.0 + 3.0 * u * t * t * c2.0 + t * t * t * at.0,
+                    u * u * u * start.1 + 3.0 * u * u * t * c1.1 + 3.0 * u * t * t * c2.1 + t * t * t * at.1,
+                )
+                s.add(owner, turn, previous, next)
+                previous = next
+            }
+        } else if style == RouteStyle.Stepped {
+            let mid = if down { (from.0, (from.1 + to.1) / 2.0) } else { ((from.0 + to.0) / 2.0, from.1) }
+            let then = if down { (to.0, mid.1) } else { (mid.0, to.1) }
+            s.add(owner, ends, from, mid)
+            s.add(owner, ends, mid, then)
+            s.add(owner, ends, then, to)
+        } else {
+            let c = if down { ease(to.0 - from.0, to.1 - from.1) } else { ease(to.1 - from.1, to.0 - from.0) }
+            let previous = from
+            for i in 1..CURVE_PIECES + 1 {
+                let t = i.to_f64() / CURVE_PIECES.to_f64()
+                let u = 1.0 - t
+                let across = t * t * (3.0 - 2.0 * t)
+                let along = 3.0 * c * t * u * u + 3.0 * (1.0 - c) * t * t * u + t * t * t
+                let next = (from.0 + (to.0 - from.0) * (if down { across } else { along }), from.1 + (to.1 - from.1) * (if down { along } else { across }))
+                s.add(owner, ends, previous, next)
+                previous = next
+            }
+        }
+        k += 3
+    }
+}
+
+/// The straight run that an edge makes from one of its ends.
+@derive(Copy)
+struct EndRun { x0: f64 = 0.0, y0: f64 = 0.0, x1: f64 = 0.0, y1: f64 = 0.0 }
+
+fn EndRun.holds(r: EndRun, x: f64, y: f64) -> bool {
+    let dx = r.x1 - r.x0
+    let dy = r.y1 - r.y0
+    let length = dx * dx + dy * dy
+    let t = if length > 0.0 { geo.js.max(0.0, geo.js.min(1.0, ((x - r.x0) * dx + (y - r.y0) * dy) / length)) } else { 0.0 }
+    (x - r.x0 - t * dx).hypot(y - r.y0 - t * dy) < IN_LINE
+}
+
+priv fn points_in_line(r: [f64], a: u64, b: u64, c: u64) -> bool {
+    (r[a] - r[b]).abs() < IN_LINE && (r[a] - r[c]).abs() < IN_LINE || (r[a + 1] - r[b + 1]).abs() < IN_LINE && (r[a + 1] - r[c + 1]).abs() < IN_LINE
+}
+
+priv fn end_runs(r: [f64]) -> (EndRun, EndRun) {
+    if r.len() < 6 { return (EndRun {}, EndRun {}) }
+    let k: u64 = 3
+    while k + 3 < r.len() && points_in_line(r, 0, k, k + 3) { k += 3 }
+    let last = r.len() - 3
+    let j = last - 3
+    while j >= 3 && points_in_line(r, last, j, j - 3) { j -= 3 }
+    (EndRun { x0: r[0], y0: r[1], x1: r[k], y1: r[k + 1] }, EndRun { x0: r[j], y0: r[j + 1], x1: r[last], y1: r[last + 1] })
+}
+
+/// Two edges that are seen to meet at a node they share, rather than to cross.
+priv fn is_fan(node: CNode, p: Stroke, q: Stroke, p_end: u8, q_end: u8, p_run: (EndRun, EndRun), q_run: (EndRun, EndRun), x: f64, y: f64) -> bool {
+    if p.ends & p_end != 0 && q.ends & q_end != 0 { return true }
+    if (x - node.x).abs() < node.w / 2.0 + FAN && (y - node.y).abs() < node.h / 2.0 + FAN { return true }
+    let a = if p_end == 1 { p_run.0 } else { p_run.1 }
+    let b = if q_end == 1 { q_run.0 } else { q_run.1 }
+    a.holds(x, y) && b.holds(x, y)
+}
+
+/// Counts the crossings between edges, but not where edges fan in to or out of a node they share.
+fn route_crossings(nodes: [CNode], edges: [CEdge], style: RouteStyle) -> u64 {
+    let s = Strokes { from: (std.f64.NAN, std.f64.NAN), to: (std.f64.NAN, std.f64.NAN) }
+    for i in 0..edges.len() { if edges[i].src != edges[i].dst && edges[i].route.len() > 0 { stroke_route(mut s, i, edges[i].route, style) } }
+    let count = s.list.len()
+    // Count each pair only in the first band shared by both stretches.
+    let bands: u64 = if s.bottom > s.top { geo.js.round(count.to_f64().sqrt()).to_u64() } else { 1 }
+    let scale = if s.bottom > s.top { bands.to_f64() / (s.bottom - s.top) } else { 0.0 }
+    let first: Vec<u64> = []
+    let in_band: Vec<Vec<u64>> = std.Vec.filled(bands, [])
+    for p in 0..count {
+        let from = ((s.list[p].low - s.top) * scale).floor().to_u64()
+        let to = ((s.list[p].high - s.top) * scale).floor().to_u64()
+        if from >= bands { from = bands - 1 }
+        if to >= bands { to = bands - 1 }
+        first.push(from)
+        for b in from..to + 1 { in_band[b].push(p) }
+    }
+    let runs: Vec<(EndRun, EndRun)> = []
+    for e in edges { runs.push(end_runs(e.route)) }
+    let total: u64 = 0
+    for band in 0..bands {
+        let here = in_band[band].clone()
+        here.sort_by { a, b => if s.list[a].ax != s.list[b].ax { compare(s.list[a].ax, s.list[b].ax) } else { a.cmp(b) } }
+        for i in 0..here.len() {
+            let p = s.list[here[i]]
+            let dx = p.bx - p.ax
+            let dy = p.by - p.ay
+            let own = first[here[i]] == band
+            for t in i + 1..here.len() {
+                let q = s.list[here[t]]
+                if q.ax > p.bx { break }
+                if q.high < p.low || q.low > p.high || p.owner == q.owner || !own && first[here[t]] != band { continue }
+                let d1 = dx * (q.ay - p.ay) - dy * (q.ax - p.ax)
+                let d2 = dx * (q.by - p.ay) - dy * (q.bx - p.ax)
+                // Treat points on the line as one side to count crossings at the end of a stretch once.
+                if (d1 > 0.0) == (d2 > 0.0) { continue }
+                let ex = q.bx - q.ax
+                let ey = q.by - q.ay
+                let d3 = ex * (p.ay - q.ay) - ey * (p.ax - q.ax)
+                let d4 = ex * (p.by - q.ay) - ey * (p.bx - q.ax)
+                if (d3 > 0.0) == (d4 > 0.0) { continue }
+                let at = d3 / (d3 - d4)
+                let x = p.ax + at * dx
+                let y = p.ay + at * dy
+                let a = (edges[p.owner].src, edges[p.owner].dst)
+                let b = (edges[q.owner].src, edges[q.owner].dst)
+                let run_a = runs[p.owner]
+                let run_b = runs[q.owner]
+                if a.0 == b.0 && is_fan(nodes[a.0], p, q, 1, 1, run_a, run_b, x, y) { continue }
+                if a.0 == b.1 && is_fan(nodes[a.0], p, q, 1, 2, run_a, run_b, x, y) { continue }
+                if a.1 == b.0 && is_fan(nodes[a.1], p, q, 2, 1, run_a, run_b, x, y) { continue }
+                if a.1 == b.1 && is_fan(nodes[a.1], p, q, 2, 2, run_a, run_b, x, y) { continue }
+                total += 1
+            }
+        }
+    }
+    total
+}

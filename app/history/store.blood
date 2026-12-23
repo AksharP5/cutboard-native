@@ -1,0 +1,267 @@
+/// Decides which changes of the document can be undone. Port of `history/src/store.ts`. The editor says what to do
+/// with its changes (`Store.schedule`) and calls `Store.commit` once after each batch of them.
+namespace history
+
+/// `CaptureUpdateAction`: what becomes of the changes found at the next commit.
+@derive(Copy, Eq, Show)
+pub enum CaptureUpdateAction {
+    /// They become an entry of the undo stack.
+    Immediately
+    /// They are never undone by themselves, as when someone else made them or while loading a document.
+    Never
+    /// They join whatever is captured next, as while drawing or dragging.
+    Eventually
+}
+
+/// A change of elements and observed state (`StoreDelta`).
+pub struct StoreDelta {
+    pub elements: ElementsDelta = ElementsDelta {}
+    pub app_state: AppStateDelta = AppStateDelta {}
+}
+
+pub fn StoreDelta.is_empty(d: StoreDelta) -> bool { d.elements.is_empty() && d.app_state.is_empty() }
+
+pub fn StoreDelta.inverse(move d: StoreDelta) -> StoreDelta {
+    let StoreDelta { elements, app_state } = move d
+    StoreDelta { elements: (move elements).inverse(), app_state: (move app_state).inverse() }
+}
+
+/// Merges a later delta into this one.
+pub fn StoreDelta.squash(mut d: StoreDelta, move later: StoreDelta) {
+    let StoreDelta { elements, app_state } = move later
+    d.elements.squash(move elements)
+    d.app_state.squash(move app_state)
+}
+
+/// `StoreDelta.applyTo`: writes the delta with its versions, without a snapshot to fall back on. Undo and redo use
+/// `History` instead.
+pub fn StoreDelta.apply(
+    mut d: StoreDelta,
+    mut scene: model.Scene,
+    mut state: model.AppState,
+    layout: (mut model.Scene, Redraw, [u64]) -> (),
+) -> bool {
+    let seen = d.elements.apply(mut scene, Snapshot {}, .Restore, layout)
+    let seen_state = d.app_state.apply(mut state, mut scene)
+    seen || seen_state
+}
+
+/// What one step changed, for whoever watches the document (`StoreIncrement`).
+pub struct Increment {
+    /// Whether the change was captured.
+    pub durable: bool
+    pub elements: Vec<str>
+    /// `APP_*` bits of the observed fields.
+    pub app_state: u16
+}
+
+/// An update scheduled with its content, which later changes do not touch.
+priv struct MicroAction {
+    action: CaptureUpdateAction
+    elements: Vec<model.Element>
+    app_state: AppPatch
+}
+
+pub struct Store {
+    pub snapshot: Snapshot = Snapshot {}
+    /// Whether to fill `increments`. The owner of the store empties the list.
+    pub observed: bool = false
+    pub increments: Vec<Increment> = []
+    priv captures: bool = false
+    priv updates: bool = false
+    priv micro_actions: Vec<MicroAction> = []
+    /// What the last increment that was not captured reported, so that it is reported once.
+    priv reported_elements: Option<u32> = .None
+    priv reported_state: Option<ObservedAppState> = .None
+}
+
+/// `scheduleAction`: what the next commit does. `.Immediately` wins over `.Never`, which wins over the default,
+/// `.Eventually`.
+pub fn Store.schedule(mut s: Store, action: CaptureUpdateAction) {
+    match action {
+        .Immediately => { s.captures = true }
+        .Never => { s.updates = true }
+        .Eventually => {}
+    }
+}
+
+/// `scheduleCapture`.
+pub fn Store.schedule_capture(mut s: Store) { s.captures = true }
+
+/// Forgets the document, as when another is opened.
+pub fn Store.clear(mut s: Store) {
+    s.snapshot = Snapshot {}
+    s.captures = false
+    s.updates = false
+    s.reported_elements = .None
+    s.reported_state = .None
+}
+
+/// `scheduleMicroAction` with elements and state that are about to replace the current ones. Only what differs from
+/// the scene counts, so uncommitted changes of the user stay out of it.
+pub fn Store.schedule_update(
+    mut s: Store,
+    action: CaptureUpdateAction,
+    mut scene: model.Scene,
+    state: model.AppState,
+    elements: Option<[model.Element]>,
+    app_state: Option<ObservedAppState>,
+) {
+    let changed: Vec<model.Element> = []
+    if elements is .Some(next) {
+        if model.are_indices_valid(next) {
+            changed = replaced_elements(s.snapshot, scene, next)
+        } else {
+            let synced = next.to_vec()
+            model.sync_invalid_indices(mut synced, mut scene.env)
+            changed = replaced_elements(s.snapshot, scene, synced)
+        }
+    }
+    let patch = AppPatch {}
+    if app_state is .Some(next) { patch = AppPatch.of(next, differing_fields(observe(state), next)) }
+    s.micro_actions.push(MicroAction { action, elements: move changed, app_state: move patch })
+}
+
+/// Schedules changes that were already made in the scene, at `positions`, and in the state, in `fields`. An edit
+/// from outside that is neither the user's nor part of what the user is doing calls this right after it.
+pub fn Store.schedule_edit(
+    mut s: Store,
+    action: CaptureUpdateAction,
+    scene: model.Scene,
+    positions: [u64],
+    state: model.AppState,
+    fields: u16,
+) {
+    let patch = if fields == 0 { AppPatch {} } else { AppPatch.of(observe(state), fields) }
+    let changed = [scene.elements[i].clone() for i in positions if !is_unloaded(scene.elements[i])]
+    s.micro_actions.push(MicroAction { action, elements: move changed, app_state: move patch })
+}
+
+/// The elements of `next` that replace those of the scene, and the scene's elements that `next` lacks, as deleted.
+/// In the scene's order, then new ones.
+priv fn replaced_elements(snapshot: Snapshot, scene: model.Scene, next: [model.Element]) -> Vec<model.Element> {
+    let successors: Vec<u64> = [NOWHERE for _ in 0..scene.elements.len()]
+    let added: Vec<u64> = []
+    for i in 0..next.len() {
+        if scene.position(next[i].id) is .Some(n) { successors[n] = i } else { added.push(i) }
+    }
+    let out: Vec<model.Element> = []
+    for i in 0..successors.len() {
+        let e = scene.elements[i]
+        if successors[i] != NOWHERE {
+            let to = next[successors[i]]
+            if to.version > e.version && !is_unloaded(to) { out.push(to.clone()) }
+        } else if !e.is_deleted {
+            out.push(as_deleted(e))
+        } else {
+            let is_captured = if snapshot.get(e.id) is .Some(was) { was.version == e.version } else { false }
+            if !is_captured { out.push(e.clone()) }
+        }
+    }
+    for i in added {
+        if !is_unloaded(next[i]) { out.push(next[i].clone()) }
+    }
+    out
+}
+
+/// Performs the scheduled updates, then the scheduled action on everything else that changed since the last capture.
+/// Cheap when nothing did.
+pub fn Store.commit(mut s: Store, mut history: History, scene: model.Scene, state: model.AppState) {
+    flush(mut s, mut history)
+    let action: CaptureUpdateAction = if s.captures { .Immediately } else if s.updates { .Never } else { .Eventually }
+    s.captures = false
+    s.updates = false
+    if action is .Eventually && !s.observed { return }
+    let changes = s.snapshot.find_changes(scene)
+    let next = observe(state)
+    let fields = differing_fields(s.snapshot.app_state, next)
+    if action is .Eventually {
+        report_uncaptured(mut s, changes, fields, scene, move next)
+        return
+    }
+    if changes.is_empty() && fields == 0 {
+        follow_order(mut s.snapshot)
+        return
+    }
+    if action is .Immediately {
+        let delta = StoreDelta { elements: s.snapshot.delta_of(changes, scene) }
+        if fields != 0 { delta.app_state = AppStateDelta.calculate(s.snapshot.app_state, next) }
+        if !delta.is_empty() {
+            report(mut s, true, ids_of(changes, s.snapshot, scene), fields)
+            history.record(move delta)
+        }
+    } else {
+        report(mut s, false, ids_of(changes, s.snapshot, scene), fields)
+    }
+    advance(mut s, changes, scene, move next)
+}
+
+/// Makes the scene and state the ones to compare with.
+priv fn advance(mut s: Store, changes: [Changed], scene: model.Scene, move next: ObservedAppState) {
+    s.snapshot.capture(changes, scene)
+    s.snapshot.app_state = move next
+    s.reported_elements = .None
+    s.reported_state = .None
+}
+
+priv fn ids_of(changes: [Changed], snapshot: Snapshot, scene: model.Scene) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in changes {
+        if c.position != NOWHERE { out.push(scene.elements[c.position].id.clone()) } else { out.push(snapshot.elements[c.slot].id.clone()) }
+    }
+    out
+}
+
+priv fn report(mut s: Store, durable: bool, move elements: Vec<str>, app_state: u16) {
+    if s.observed && (elements.len() > 0 || app_state != 0) { s.increments.push(Increment { durable, elements: move elements, app_state }) }
+}
+
+/// The increment of `.Eventually`: what changed since the last capture, unless that was reported already.
+priv fn report_uncaptured(mut s: Store, move changes: Vec<Changed>, fields: u16, scene: model.Scene, move next: ObservedAppState) {
+    let shown = fields
+    if changes.len() > 0 {
+        let hash = hash_changes(changes, scene)
+        if s.reported_elements == .Some(hash) { changes.clear() } else { s.reported_elements = .Some(hash) }
+    }
+    if fields != 0 {
+        let known = if s.reported_state is .Some(last) { differing_fields(last, next) == 0 } else { false }
+        if known { shown = 0 } else { s.reported_state = .Some(move next) }
+    }
+    report(mut s, false, ids_of(changes, s.snapshot, scene), shown)
+}
+
+@overflow(wrap)
+priv fn hash_changes(changes: [Changed], scene: model.Scene) -> u32 {
+    let hash: u32 = 5381
+    for c in changes {
+        let nonce = if c.position == NOWHERE { (c.slot & 0xffff_ffff).to_u32() } else { scene.elements[c.position].version_nonce }
+        hash = hash * 33 + nonce
+    }
+    hash
+}
+
+/// `flushMicroActions`.
+priv fn flush(mut s: Store, mut history: History) {
+    if s.micro_actions.is_empty() { return }
+    for m in move std.mem.replace(mut s.micro_actions, []) {
+        let MicroAction { action, elements, app_state } = move m
+        if action is .Eventually {
+            report(mut s, false, [e.id.clone() for e in elements], app_state.has)
+            continue
+        }
+        let captures = action is .Immediately
+        let ids: Vec<str> = if s.observed { [e.id.clone() for e in elements] } else { [] }
+        let fields = app_state.has
+        let delta = StoreDelta { elements: overwrite(mut s.snapshot, move elements, captures) }
+        if fields != 0 {
+            let before = s.snapshot.app_state.clone()
+            (move app_state).write_to(mut s.snapshot.app_state)
+            if captures { delta.app_state = AppStateDelta.calculate(before, s.snapshot.app_state) }
+        }
+        s.reported_elements = .None
+        s.reported_state = .None
+        if captures && delta.is_empty() { continue }
+        report(mut s, captures, move ids, fields)
+        if captures { history.record(move delta) }
+    }
+}

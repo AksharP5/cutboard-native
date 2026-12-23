@@ -1,0 +1,54 @@
+/// The elements a drag, resize, turn or flip starts from: what `pointerDownState.originalElements` is for upstream.
+namespace shape
+
+/// Copies of some elements, of their labels and containers, and of the arrows bound to wedges among them. Take them
+/// once, when the gesture begins, and never while it goes on.
+pub struct Originals {
+    priv scene: model.Scene
+    /// The bounds of the elements themselves, each arrow's label where the arrow has it.
+    priv bounds: geo.Bounds
+}
+
+pub fn Originals.of(scene: model.Scene, elements: [u64]) -> Originals {
+    let copies = model.Scene.new([])
+    for i in elements {
+        keep(mut copies, scene, scene.elements[i].id)
+        if model.get_bound_text_element_id(scene.elements[i]) is .Some(id) { keep(mut copies, scene, id) }
+        if scene.elements[i].container_id is .Some(id) { keep(mut copies, scene, id) }
+        if !scene.elements[i].is_ellipse_arc() { continue }
+        if scene.elements[i].bound_elements is .Some(items) {
+            for b in items { keep(mut copies, scene, b.id) }
+        }
+    }
+    let ids = [scene.elements[i].id.clone() for i in elements]
+    let bounds = original_bounds(copies, ids, false)
+    Originals { scene: move copies, bounds }
+}
+
+priv fn keep(mut copies: model.Scene, scene: model.Scene, id: str) {
+    if copies.position(id).is_some() { return }
+    if scene.get(id) is .Some(e) { copies.push(e.to_owned()) }
+}
+
+/// The element as it was, if it was kept.
+pub fn Originals.get(o: Originals, id: str) -> Option<view model.Element> { o.scene.get_any(id) }
+
+/// The label of an element as it was.
+fn Originals.label_of(o: Originals, e: model.Element) -> Option<view model.Element> { o.scene.get_bound_text_element(e) }
+
+/// The common bounds of the elements with these ids and of arrow labels, which count where their arrows have them.
+/// `inside_only` leaves out the labels of wedges, which are outside of their ellipse.
+priv fn original_bounds(scene: model.Scene, ids: [str], inside_only: bool) -> geo.Bounds {
+    let b = geo.Bounds.EMPTY
+    let any = false
+    for id in ids {
+        let .Some(e) = scene.get_any(id) else { continue }
+        if inside_only && is_ellipse_arc_label(e, scene) { continue }
+        any = true
+        b = grow(b, get_element_bounds(e, scene))
+        if !e.is_linear() { continue }
+        let .Some(label) = scene.get_bound_text_element(e) else { continue }
+        if label.is_bound_to_container() { b = grow(b, get_element_bounds(label, scene)) }
+    }
+    if any { b } else { geo.Bounds {} }
+}

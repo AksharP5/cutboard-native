@@ -1,0 +1,194 @@
+/// Port of `element/src/duplicate.ts`: copies of elements, with their groups, labels, bindings and frames among
+/// themselves. What a host page may change about them afterwards (`onDuplicate`) is left out: the app has none.
+namespace shape
+
+/// Whether to copy all elements or those of a selection, and where the copies go.
+pub enum DuplicateMode {
+    /// Everything, in the order it is in. Children of a frame go before it unless `preserve_frame_children_order`.
+    Everything { preserve_frame_children_order: bool }
+    /// The elements with these ids, each copy right after its original.
+    InPlace { ids: Set<str>, editing_group_id: Option<str>, selected_group_ids: Set<str> }
+}
+
+/// An element of the scene with its copies: one that was there, by position, or a copy.
+@derive(Copy, Eq, Show) pub enum DuplicateSlot { Original(u64), Copy(u64) }
+
+/// Copies that aren't in the scene yet, for the caller to move and change first.
+pub struct Duplicates {
+    /// The copies alone, `duplicatedElements` upstream.
+    pub copies: model.Scene
+    /// The position in the scene of what each copy is of.
+    pub originals: Vec<u64>
+    pub new_ids: Map<str, str>
+    /// `elementsWithDuplicates`
+    pub order: Vec<DuplicateSlot>
+}
+
+priv struct Duplicator {
+    new_ids: Map<str, str> = Map.new()
+    new_group_ids: Map<str, str> = Map.new()
+    copies: Vec<model.Element> = []
+    originals: Vec<u64> = []
+    order: Vec<DuplicateSlot> = []
+    is_copied: Vec<bool>
+    randomize_seed: bool
+    editing_group_id: Option<str> = .None
+}
+
+/// `duplicateElement`. `new_group_ids` maps old groups to new ones; share it among elements copied together.
+pub fn duplicate_element(
+    e: model.Element,
+    editing_group_id: Option<str>,
+    mut new_group_ids: Map<str, str>,
+    randomize_seed: bool,
+    mut env: model.Env,
+) -> model.Element {
+    let copy = e.clone()
+    copy.id = env.random_id()
+    copy.updated = env.now
+    copy.created = .Some(env.now)
+    if randomize_seed {
+        copy.seed = env.random_integer()
+        model.bump_version(mut copy, mut env)
+    }
+    let end = if editing_group_id is .Some(id) { e.group_ids.find_index({ g => g == id }) ?? e.group_ids.len() } else { e.group_ids.len() }
+    for i in 0..end {
+        let old = e.group_ids[i]
+        if !new_group_ids.contains(old) { new_group_ids.insert(old.clone(), env.random_id()) }
+        copy.group_ids[i] = new_group_ids.lookup(old) ?? ""
+    }
+    copy
+}
+
+priv fn Duplicator.origin(d: Duplicator, slot: DuplicateSlot) -> u64 {
+    match slot {
+        .Original(i) => i
+        .Copy(k) => d.originals[k]
+    }
+}
+
+/// `copyElements` and `insertBeforeOrAfterIndex`: copies those that weren't yet, to after the last slot that `is_near`.
+priv fn Duplicator.copy_after(mut d: Duplicator, scene: model.Scene, elements: [u64], mut env: model.Env, is_near: |DuplicateSlot| -> bool) {
+    let at = d.order.len()
+    while at > 0 && !is_near(d.order[at - 1]) { at -= 1 }
+    let added: Vec<DuplicateSlot> = []
+    for i in elements {
+        if d.is_copied[i] { continue }
+        d.is_copied[i] = true
+        let copy = duplicate_element(scene.elements[i], d.editing_group_id, mut d.new_group_ids, d.randomize_seed, mut env)
+        d.new_ids.insert(scene.elements[i].id.clone(), copy.id.clone())
+        added.push(.Copy(d.copies.len()))
+        d.copies.push(move copy)
+        d.originals.push(i)
+    }
+    let after = d.order[at..d.order.len()].to_vec()
+    d.order.truncate(at)
+    d.order.append_move(move added)
+    d.order.append_move(move after)
+}
+
+/// `duplicateElements`. New ids and seeds come from the scene's `env`; nothing else in it changes. Put the copies in
+/// with `Duplicates.insert_into`.
+pub fn duplicate_elements(mut scene: model.Scene, mode: DuplicateMode, randomize_seed: bool = false) -> Duplicates {
+    let env = std.mem.replace(mut scene.env, model.Env.for_tests(1))
+    let elements = scene.elements.view_of()
+    let count = elements.len()
+    let order = model.normalize_element_order(elements)
+    let wanted: Vec<bool> = [true for _ in 0..count]
+    let selected_groups: Set<str> = Set.new()
+    let keep_frame_order = false
+    let d = Duplicator { is_copied: [false for _ in 0..count], randomize_seed, order: [DuplicateSlot.Original(i) for i in order] }
+    match mode {
+        .Everything { preserve_frame_children_order } => keep_frame_order = preserve_frame_children_order
+        .InPlace { ids, editing_group_id, selected_group_ids } => {
+            selected_groups = selected_group_ids.clone()
+            d.editing_group_id = editing_group_id.clone()
+            for i in 0..count { wanted[i] = ids.contains(elements[i].id) || elements[i].group_ids.any({ g => selected_group_ids.contains(g) }) }
+        }
+    }
+    let copied_frames: Set<str> = Set.new()
+    for i in 0..count { if wanted[i] && elements[i].is_frame_like() { copied_frames.insert(elements[i].id.clone()) } }
+
+    for i in order {
+        if d.is_copied[i] || !wanted[i] { continue }
+        let e = elements[i]
+        if get_selected_group_for_element(e, d.editing_group_id, selected_groups) is .Some(group) {
+            let members: Vec<u64> = []
+            for k in order {
+                if !is_element_in_group(elements[k], group) { continue }
+                if elements[k].is_frame_like() && !keep_frame_order { push_children(mut members, elements, order, elements[k].id) }
+                members.push(k)
+            }
+            let in_group = [is_element_in_group(x, group) for x in elements]
+            let grouped_copies = [is_element_in_group(x, group) for x in d.copies]
+            d.copy_after(scene, members, mut env, { slot => match slot {
+                .Original(k) => in_group[k]
+                .Copy(k) => grouped_copies[k]
+            } })
+            continue
+        }
+        if !keep_frame_order {
+            // Copied with its frame.
+            if e.frame_id is .Some(id) { if copied_frames.contains(id) { continue } }
+        }
+        if e.is_frame_like() && !keep_frame_order {
+            let members: Vec<u64> = []
+            push_children(mut members, elements, order, e.id)
+            let near = [false for _ in 0..count]
+            for k in members { near[k] = true }
+            members.push(i)
+            let sources = d.originals.clone()
+            d.copy_after(scene, members, mut env, { slot => match slot {
+                .Original(k) => k == i || near[k]
+                .Copy(k) => near[sources[k]]
+            } })
+            continue
+        }
+        if !e.is_frame_like() && e.has_bound_text() {
+            let members: Vec<u64> = [i]
+            if model.get_bound_text_element_id(e) is .Some(id) { if scene.position(id) is .Some(label) { members.push(label) } }
+            let near = [if x.container_id is .Some(id) { id == e.id } else { false } for x in elements]
+            let sources = d.originals.clone()
+            d.copy_after(scene, members, mut env, { slot => match slot {
+                .Original(k) => k == i || near[k]
+                .Copy(k) => near[sources[k]]
+            } })
+            continue
+        }
+        let container: Option<u64> = if e.is_bound_to_container() { scene.position(e.container_id ?? "") } else { .None }
+        let members: Vec<u64> = if container is .Some(c) { [c, i] } else { [i] }
+        d.copy_after(scene, members, mut env, { slot => slot == .Original(i) || container is .Some(c) && slot == .Original(c) })
+    }
+
+    let out = Duplicates { copies: model.Scene.new(std.mem.take(mut d.copies)), originals: move d.originals, new_ids: move d.new_ids, order: move d.order }
+    out.copies.env = move env
+    fix_duplicated_bindings_after_duplication(mut out.copies, out.new_ids)
+    for k in 0..out.originals.len() {
+        let frame = scene.elements[out.originals[k]].frame_id.clone() ?? ""
+        if frame != "" { out.copies.mutate(k, model.ElementUpdate { frame_id: .Some(out.new_ids.lookup(frame)) }) }
+    }
+    std.mem.swap(mut scene.env, mut out.copies.env)
+    out
+}
+
+/// `getFrameChildren`
+priv fn push_children(mut out: Vec<u64>, elements: [model.Element], order: [u64], frame_id: str) {
+    for k in order { if is_child_of(elements[k], frame_id) { out.push(k) } }
+}
+
+/// Puts the copies where `order` has them.
+pub fn Duplicates.insert_into(move d: Duplicates, mut scene: model.Scene) {
+    let Duplicates { copies, order, .. } = move d
+    let count = scene.elements.len()
+    let elements = std.mem.take(mut scene.elements)
+    let added: Set<str> = Set.new()
+    for e in copies.elements { added.insert(e.id.clone()) }
+    elements.append_move(std.mem.take(mut copies.elements))
+    let arrangement: Vec<u64> = [match slot {
+        .Original(i) => i
+        .Copy(k) => count + k
+    } for slot in order]
+    model.permute(mut elements, arrangement)
+    model.sync_moved_indices(mut elements, added, mut scene.env)
+    scene.replace_all_elements(move elements)
+}

@@ -1,0 +1,224 @@
+/// Bindings stay in step on both of their ends after a delta is applied. Port of `BoundElement` and
+/// `BindableElement` in `element/src/binding.ts` and `resolveConflicts` in `history/src/delta.ts`.
+namespace history
+
+/// What applying a delta has changed so far.
+priv struct Changes {
+    /// Every changed element as it was, in the order they were changed. `.None` where it was not in the scene.
+    before: Map<str, Option<model.Element>> = Map.new()
+    /// Those changed by `resolve_conflicts`.
+    affected: Set<str> = Set.new()
+    /// Whether the delta leads to older versions; decides which way versions move.
+    backward: Option<bool> = .None
+}
+
+@derive(Copy, Eq) priv enum Slot { Frame, Container, Start, End }
+
+/// What an element refers to, kept while the scene changes.
+priv struct Links {
+    id: str
+    ty: model.ElementType
+    is_deleted: bool
+    bindables: Vec<(Slot, str)> = []
+    /// Ids in `bound_elements` of an element that can have them.
+    bound: Vec<str> = []
+}
+
+priv fn links_of(e: model.Element) -> Links {
+    let out = Links { id: e.id.clone(), ty: e.ty, is_deleted: e.is_deleted }
+    if e.frame_id is .Some(id) { if id != "" { out.bindables.push((.Frame, id.clone())) } }
+    if e.is_bound_to_container() { if e.container_id is .Some(id) { out.bindables.push((.Container, id.clone())) } }
+    if e.ty is .Arrow {
+        if e.start_binding is .Some(b) { out.bindables.push((.Start, b.element_id.clone())) }
+        if e.end_binding is .Some(b) { out.bindables.push((.End, b.element_id.clone())) }
+    }
+    if e.is_bindable() {
+        if e.bound_elements is .Some(items) { out.bound = [b.id.clone() for b in items] }
+    }
+    out
+}
+
+priv fn links_now(scene: model.Scene, id: str) -> Option<Links> {
+    if scene.get_any(id) is .Some(e) { .Some(links_of(e)) } else { .None }
+}
+
+/// The links an element had before the delta.
+priv fn links_before(scene: model.Scene, c: Changes, id: str) -> Option<Links> {
+    if c.before.get_view(id) is .Some(was) {
+        return if was is .Some(e) { .Some(links_of(e)) } else { .None }
+    }
+    links_now(scene, id)
+}
+
+/// The `updater` of `resolveConflicts`: one version away from the element before the delta, however often it changes.
+priv fn repair(mut scene: model.Scene, mut c: Changes, id: str, move update: model.ElementUpdate) {
+    let i = scene.position(id) ?? { return }
+    let version = scene.elements[i].version
+    let next = if c.backward == .Some(true) { std.num.max<u64>(version, 1) - 1 } else { version + 1 }
+    if c.before.contains(id) {
+        let was: Option<u64> = if c.before.get_view(id) is .Some(.Some(e)) { .Some(e.version) } else { .None }
+        update.version = .Some(if was == .Some(version) { next } else { version })
+        model.mutate_element(mut scene.elements[i], move update, mut scene.env)
+    } else {
+        c.before.insert(id.clone(), .Some(scene.elements[i].clone()))
+        update.version = .Some(next)
+        model.new_element_with(mut scene.elements[i], move update, mut scene.env, true)
+    }
+    let _ = c.affected.insert_str_view(id)
+}
+
+priv fn cleared(slot: Slot) -> model.ElementUpdate {
+    match slot {
+        .Frame => model.ElementUpdate { frame_id: .Some(.None) }
+        .Container => model.ElementUpdate { container_id: .Some(.None) }
+        .Start => model.ElementUpdate { start_binding: .Some(.None) }
+        .End => model.ElementUpdate { end_binding: .Some(.None) }
+    }
+}
+
+/// `newBoundElements`: without `removed`, and with `added` at the end. No list stays no list.
+priv fn rebound(e: model.Element, removed: str, added: Option<model.BoundElement>) -> model.ElementUpdate {
+    let next: Option<Vec<model.BoundElement>> = .None
+    if e.bound_elements is .Some(items) {
+        let kept = [b.clone() for b in items if b.id != removed]
+        if added is .Some(b) { kept.push(b.clone()) }
+        next = .Some(move kept)
+    }
+    model.ElementUpdate { bound_elements: .Some(move next) }
+}
+
+/// `BoundElement.unbindAffected`: takes `bound` out of the lists of what it is bound to.
+priv fn unbind_from_bindables(mut scene: model.Scene, mut c: Changes, bound: Links) {
+    for (_, target) in bound.bindables {
+        let i = scene.position(target) ?? { continue }
+        if scene.elements[i].is_deleted || !scene.elements[i].is_bindable() { continue }
+        let listed = false
+        if scene.elements[i].bound_elements is .Some(items) { listed = lists_id(items, bound.id) }
+        if !listed { continue }
+        let update = rebound(scene.elements[i], bound.id, .None)
+        repair(mut scene, mut c, target, move update)
+    }
+}
+
+/// `BindableElement.unbindAffected`: clears the references of what is bound to `bindable`.
+priv fn unbind_bound(mut scene: model.Scene, mut c: Changes, bindable: Links, only_text: bool) {
+    for id in bindable.bound {
+        let .Some(bound) = links_now(scene, id) else { continue }
+        if bound.is_deleted || only_text && !(bound.ty is .Text) { continue }
+        for (slot, target) in bound.bindables {
+            if target == bindable.id { repair(mut scene, mut c, id, cleared(slot)) }
+        }
+    }
+}
+
+/// `BoundElement.rebindAffected`: puts `bound` in the lists of what it is bound to, or lets go of what is deleted.
+priv fn rebind_to_bindables(mut scene: model.Scene, mut c: Changes, bound: Links) {
+    if bound.is_deleted { return }
+    for (slot, target) in bound.bindables {
+        let .Some(i) = scene.position(target) else {
+            repair(mut scene, mut c, bound.id, cleared(slot))
+            continue
+        }
+        if scene.elements[i].is_deleted {
+            repair(mut scene, mut c, bound.id, cleared(slot))
+            continue
+        }
+        if slot is .Frame { continue }
+        let has_label = false
+        if scene.elements[i].bound_elements is .Some(items) {
+            if lists_id(items, bound.id) { continue }
+            for b in items { if b.ty is .Text { has_label = true } }
+        }
+        if bound.ty is .Text && has_label {
+            repair(mut scene, mut c, bound.id, cleared(slot))
+            continue
+        }
+        let update = rebound(scene.elements[i], "", .Some(model.BoundElement { id: bound.id.clone(), ty: if bound.ty is .Text { .Text } else { .Arrow } }))
+        repair(mut scene, mut c, target, move update)
+    }
+}
+
+/// The last label in the list, which is the one that counts.
+priv fn last_label(e: model.Element) -> Option<str> {
+    let out: Option<str> = .None
+    if e.bound_elements is .Some(items) {
+        for b in items { if b.ty is .Text { out = .Some(b.id.clone()) } }
+    }
+    out
+}
+
+/// `BindableElement.rebindAffected`: makes labels point back at `bindable`, and drops what is deleted or is an
+/// older label.
+priv fn rebind_bound(mut scene: model.Scene, mut c: Changes, bindable: Links) {
+    if bindable.is_deleted { return }
+    let at = scene.position(bindable.id) ?? { return }
+    for id in bindable.bound {
+        let i = scene.position(id)
+        let gone = if i is .Some(n) { scene.elements[n].is_deleted } else { true }
+        if gone {
+            let update = rebound(scene.elements[at], id, .None)
+            repair(mut scene, mut c, bindable.id, move update)
+            continue
+        }
+        let n = i ?? { continue }
+        if !(scene.elements[n].ty is .Text) { continue }
+        let container = scene.elements[n].container_id.clone()
+        if last_label(scene.elements[at]) == .Some(id.clone()) {
+            if container != .Some(bindable.id.clone()) {
+                repair(mut scene, mut c, id, model.ElementUpdate { container_id: .Some(.Some(bindable.id.clone())) })
+            }
+            continue
+        }
+        if container.is_some() { repair(mut scene, mut c, id, cleared(.Container)) }
+        let update = rebound(scene.elements[at], id, .None)
+        repair(mut scene, mut c, bindable.id, move update)
+    }
+}
+
+/// `ElementsDelta.unbindAffected`.
+priv fn unbind(mut scene: model.Scene, mut c: Changes, id: str) {
+    let was = links_before(scene, c, id)
+    if was is .Some(links) { unbind_from_bindables(mut scene, mut c, links) }
+    if links_now(scene, id) is .Some(links) { unbind_from_bindables(mut scene, mut c, links) }
+    if was is .Some(links) { unbind_bound(mut scene, mut c, links, false) }
+    if links_now(scene, id) is .Some(links) { unbind_bound(mut scene, mut c, links, false) }
+}
+
+/// `ElementsDelta.rebindAffected`. Arrows cannot be bound to a shape again from its side, so they are left alone.
+priv fn rebind(mut scene: model.Scene, mut c: Changes, id: str) {
+    let was = links_before(scene, c, id)
+    if was is .Some(links) { unbind_from_bindables(mut scene, mut c, links) }
+    if links_now(scene, id) is .Some(links) { rebind_to_bindables(mut scene, mut c, links) }
+    if was is .Some(links) { unbind_bound(mut scene, mut c, links, true) }
+    if links_now(scene, id) is .Some(links) { rebind_bound(mut scene, mut c, links) }
+}
+
+/// `resolveConflicts`: repairs the bindings of everything the delta touched and adds the repairs to the delta.
+priv fn resolve_conflicts(mut d: ElementsDelta, mut scene: model.Scene, mut c: Changes) {
+    for id in d.removed.keys_view() { unbind(mut scene, mut c, id) }
+    for id in d.added.keys_view() { rebind(mut scene, mut c, id) }
+    d.updated.for_each { id, change =>
+        let touches_bindings = ((change.deleted.has | change.inserted.has) & BINDING_KEYS) != 0
+        let is_live = scene.get(id).is_some()
+        if touches_bindings && is_live { rebind(mut scene, mut c, id) }
+    }
+    let repairs = ElementsDelta {}
+    for id in c.affected.items_view() {
+        let .Some(now) = scene.get_any(id) else { continue }
+        if c.before.get_view(id) is .Some(.Some(was)) {
+            if change_between(was, now, written_keys(d, id)) is .Some((kind, change)) { repairs.put(kind, id.clone(), move change) }
+        } else {
+            let (kind, change) = creation(now, model.Element {})
+            repairs.put(kind, id.clone(), move change)
+        }
+    }
+    d.squash(move repairs)
+}
+
+/// The properties the delta sets on an element.
+priv fn written_keys(d: ElementsDelta, id: str) -> u64 {
+    if d.added.get_view(id) is .Some(change) { return change.inserted.has }
+    if d.removed.get_view(id) is .Some(change) { return change.inserted.has }
+    if d.updated.get_view(id) is .Some(change) { return change.inserted.has }
+    0
+}

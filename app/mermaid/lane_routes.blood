@@ -1,0 +1,220 @@
+/// Handoffs between lanes: links given a route with one or two corners, or one around along a lane's margin. Port of the last part of
+/// `place` in Pele's `layout/lanes.ts`.
+namespace mermaid
+
+/// Parallel lines closer than this are drawn as one.
+const NEAR_LINE: f64 = 4.0
+
+struct Handoffs { g: LaneGraph, p: Placing, labels: Vec<(f64, f64)>, routed: Vec<bool> }
+
+@derive(Copy)
+struct Room { c0: f64, a0: f64, c1: f64, a1: f64 }
+
+/// A box `w` by `h` around a point.
+priv fn room_around(c: f64, a: f64, w: f64, h: f64) -> Room { Room { c0: c - w / 2.0, a0: a - h / 2.0, c1: c + w / 2.0, a1: a + h / 2.0 } }
+
+/// The box that a stretch between two points takes, and `margin` around it.
+priv fn room_between(from: (f64, f64), to: (f64, f64), margin: f64) -> Room {
+    Room { c0: geo.js.min(from.0, to.0) - margin, a0: geo.js.min(from.1, to.1) - margin, c1: geo.js.max(from.0, to.0) + margin, a1: geo.js.max(from.1, to.1) + margin }
+}
+
+fn Room.overlaps(r: Room, o: Room) -> bool { r.c1 > o.c0 && r.c0 < o.c1 && r.a1 > o.a0 && r.a0 < o.a1 }
+
+/// Whether a box is clear of every item but two, and of the labels of other edges.
+fn Handoffs.is_clear(h: Handoffs, edges: [CEdge], r: Room, src: u64, dst: u64, own: u64) -> bool {
+    for i in 0..h.g.real.len() {
+        if i != src && i != dst && r.overlaps(room_around(h.p.at[i], h.p.amid(i), h.p.size[i] + 8.0, h.p.depth[i] + 8.0)) { return false }
+    }
+    for i in 0..edges.len() {
+        let e = edges[i].clone()
+        // A step's own loop keeps its label inside the step's box, and has no place here.
+        if i == own || e.label_w <= 0.0 || e.src == e.dst { continue }
+        if r.overlaps(room_around(h.labels[i].0, h.labels[i].1, if h.g.sideways { e.label_h } else { e.label_w }, if h.g.sideways { e.label_w } else { e.label_h })) { return false }
+    }
+    true
+}
+
+/// How many other links have a stretch inside a box of the drawing. A stretch's whole box counts, including its curve.
+priv fn stretches_in(edges: [CEdge], x0: f64, y0: f64, x1: f64, y1: f64, own: u64) -> u64 {
+    let count: u64 = 0
+    for i in 0..edges.len() {
+        if i == own { continue }
+        let r = edges[i].route.clone()
+        for j in 1..r.len() / 3 {
+            let k = 3 * j
+            if geo.js.max(r[k - 3], r[k]) > x0 && geo.js.min(r[k - 3], r[k]) < x1 && geo.js.max(r[k - 2], r[k + 1]) > y0 && geo.js.min(r[k - 2], r[k + 1]) < y1 {
+                count += 1
+                break
+            }
+        }
+    }
+    count
+}
+
+/// How many other links end at a point.
+priv fn ends_at(edges: [CEdge], x: f64, y: f64, own: u64) -> u64 {
+    let count: u64 = 0
+    for i in 0..edges.len() {
+        let r = edges[i].route.clone()
+        if i == own || r.len() == 0 { continue }
+        let last = r.len() - 3
+        if (r[0] - x).abs() < 1.0 && (r[1] - y).abs() < 1.0 || (r[last] - x).abs() < 1.0 && (r[last + 1] - y).abs() < 1.0 { count += 1 }
+    }
+    count
+}
+
+/// Two links drawn along one line read as a single path. Those that leave the same step or arrive at the same step may share a trunk;
+/// any other pair must not.
+priv fn retraces(edges: [CEdge], from: (f64, f64), to: (f64, f64), own: u64) -> bool {
+    let upright = (to.0 - from.0).abs() < 0.5
+    let lo = if upright { geo.js.min(from.1, to.1) } else { geo.js.min(from.0, to.0) }
+    let hi = if upright { geo.js.max(from.1, to.1) } else { geo.js.max(from.0, to.0) }
+    let line = if upright { from.0 } else { from.1 }
+    let u: u64 = if upright { 0 } else { 1 }
+    let v = 1 - u
+    for i in 0..edges.len() {
+        if i == own || edges[i].src == edges[own].src || edges[i].dst == edges[own].dst { continue }
+        let r = edges[i].route.clone()
+        for j in 1..r.len() / 3 {
+            let k = 3 * j
+            if (r[k - 3 + u] - line).abs() >= NEAR_LINE || (r[k + u] - line).abs() >= NEAR_LINE { continue }
+            if geo.js.min(hi, geo.js.max(r[k - 3 + v], r[k + v])) - geo.js.max(lo, geo.js.min(r[k - 3 + v], r[k + v])) > 1.0 { return true }
+        }
+    }
+    false
+}
+
+/// Gives a link the route through `points`, unless a node, another label or another link blocks it.
+fn Handoffs.attempt(mut h: Handoffs, mut edges: Vec<CEdge>, k: u64, points: [(f64, f64)], margin: f64) -> bool {
+    let own = h.g.edge_of[k]
+    let a = h.g.links[k].tail
+    let b = h.g.links[k].head
+    for i in 1..points.len() {
+        if !h.is_clear(edges, room_between(points[i - 1], points[i], margin), a, b, own) { return false }
+        let from = h.p.point(h.g, points[i - 1].0, points[i - 1].1)
+        let to = h.p.point(h.g, points[i].0, points[i].1)
+        if retraces(edges, from, to, own) { return false }
+    }
+    let label_at: (f64, f64) = (0.0, 0.0)
+    let labelled = edges[own].label_w > 0.0
+    if labelled {
+        let w = h.g.links[k].label_w
+        let deep = h.g.links[k].label_h
+        let longest: f64 = -1.0
+        for i in 1..points.len() {
+            let c = (points[i - 1].0 + points[i].0) / 2.0
+            let at = (points[i - 1].1 + points[i].1) / 2.0
+            let across = (points[i].0 - points[i - 1].0).abs()
+            let along = (points[i].1 - points[i - 1].1).abs()
+            if across + along <= longest || (if across > 0.0 { across < w + 8.0 } else { along < deep + 8.0 }) { continue }
+            if c - w / 2.0 < 0.0 || c + w / 2.0 > h.p.breadth() || at - deep / 2.0 < 0.0 || at + deep / 2.0 > h.p.length { continue }
+            // Include the ends here: the label must clear both shapes it connects.
+            if !h.is_clear(edges, room_around(c, at, w, deep), NONE, NONE, own) { continue }
+            // A label moved onto a handoff must not cover a return path that keeps its ranked route.
+            let (x, y) = h.p.point(h.g, c, at)
+            let half_w = edges[own].label_w / 2.0
+            let half_h = edges[own].label_h / 2.0
+            if stretches_in(edges, x - half_w, y - half_h, x + half_w, y + half_h, own) > 0 { continue }
+            label_at = (c, at)
+            longest = across + along
+        }
+        if longest < 0.0 { return false }
+    }
+    // A point short of each corner and one past it keep the turn close to the corner, so that the line stays under its label and the
+    // handoff takes little room.
+    let way: Vec<(f64, f64)> = [points[0]]
+    for i in 1..points.len() {
+        let dx = points[i].0 - points[i - 1].0
+        let dy = points[i].1 - points[i - 1].1
+        let run = dx.abs() + dy.abs()
+        let first = if i > 1 { TURN } else { 0.0 }
+        let last = if i + 1 < points.len() { TURN } else { 0.0 }
+        if run > first + last + 1.0 {
+            if first > 0.0 { way.push((points[i - 1].0 + dx / run * first, points[i - 1].1 + dy / run * first)) }
+            if last > 0.0 { way.push((points[i].0 - dx / run * last, points[i].1 - dy / run * last)) }
+        }
+        way.push(points[i])
+    }
+    let route: Vec<f64> = []
+    for i in 0..way.len() {
+        let crosswise = if i == 0 { way[0].0 != way[1].0 } else { way[i].0 != way[i - 1].0 }
+        let (x, y) = h.p.point(h.g, way[i].0, way[i].1)
+        push_all(mut route, [x, y, if crosswise != h.g.sideways { 1.0 } else { 0.0 }])
+    }
+    edges[own].route = route
+    if labelled {
+        let (x, y) = h.p.point(h.g, label_at.0, label_at.1)
+        edges[own].label_x = x
+        edges[own].label_y = y
+        h.labels[own] = label_at
+    }
+    h.routed[k] = true
+    true
+}
+
+/// A way around along the margin of a lane.
+struct Detour { points: Vec<(f64, f64)>, cost: f64, lane: u64 }
+
+/// Out to the margin of a lane, along it, and back in level with the end, cheapest first: the margin that crosses the fewest other links and
+/// shares the fewest ends with them, then the shortest way.
+fn Handoffs.detours(h: Handoffs, edges: [CEdge], k: u64) -> Vec<Detour> {
+    let a = h.g.links[k].tail
+    let b = h.g.links[k].head
+    let own = h.g.edge_of[k]
+    let ac = h.p.at[a]
+    let bc = h.p.at[b]
+    let aa = h.p.amid(a)
+    let ba = h.p.amid(b)
+    let far = if h.p.lane[a] < h.p.lane[b] { h.p.lane[b] } else { h.p.lane[a] }
+    let near = if h.p.lane[a] < h.p.lane[b] { h.p.lane[a] } else { h.p.lane[b] }
+    let out: Vec<Detour> = []
+    for lane in [far, near] {
+        // A lane that keeps no margin yet has less room there, and the handoff stays inside it.
+        let inset = geo.js.max(h.p.pad[lane] - LEG, geo.js.min(h.p.pad[lane] / 2.0, MARGIN - LEG))
+        for ch in [h.p.lane_start[lane] + inset, h.p.lane_start[lane + 1] - inset] {
+            if (ch - ac).abs() < h.p.size[a] / 2.0 + 4.0 || (ch - bc).abs() < h.p.size[b] / 2.0 + 4.0 { continue }
+            let points: Vec<(f64, f64)> = [(ac + geo.js.sign(ch - ac) * h.p.size[a] / 2.0, aa), (ch, aa), (ch, ba), (bc + geo.js.sign(ch - bc) * h.p.size[b] / 2.0, ba)]
+            let (sx, sy) = h.p.point(h.g, points[0].0, points[0].1)
+            let (ex, ey) = h.p.point(h.g, points[3].0, points[3].1)
+            let cost = (ends_at(edges, sx, sy, own) + ends_at(edges, ex, ey, own)).to_f64() * 1e6
+            for i in 1..4 {
+                let (x0, y0) = h.p.point(h.g, points[i - 1].0, points[i - 1].1)
+                let (x1, y1) = h.p.point(h.g, points[i].0, points[i].1)
+                let met = stretches_in(edges, geo.js.min(x0, x1), geo.js.min(y0, y1), geo.js.max(x0, x1), geo.js.max(y0, y1), own)
+                cost += met.to_f64() * 1e6 + (x1 - x0).abs() + (y1 - y0).abs()
+            }
+            out.push(Detour { points, cost, lane })
+        }
+    }
+    out.sort_by { x, y => compare(x.cost, y.cost) }
+    out
+}
+
+/// A handoff can leave towards the other lane, then arrive along the flow (or vice versa). In particular, a decision's return branch must
+/// not leave through its incoming side and retrace the path past the preceding step. Tries the two single-corner routes, keeping the
+/// ranked route when a node or another label blocks them. With both corners blocked, as for a return past the steps between, the
+/// handoff goes around, if `around`. Says which links got a route, and marks in `used` the lanes whose margins they take.
+fn route_handoffs(g: LaneGraph, p: Placing, mut edges: Vec<CEdge>, around: bool, mut used: Vec<bool>) -> Vec<bool> {
+    let h = Handoffs { g: g.clone(), p: p.clone(), labels: [], routed: std.Vec.filled(g.links.len(), false) }
+    for e in edges { h.labels.push(if g.sideways { (e.label_y, p.flip(g, e.label_x)) } else { (e.label_x, p.flip(g, e.label_y)) }) }
+    for k in 0..g.links.len() {
+        let a = g.links[k].tail
+        let b = g.links[k].head
+        let ac = p.at[a]
+        let bc = p.at[b]
+        if p.lane[a] == p.lane[b] || (bc - ac).abs() < 1.0 { continue }
+        let aa = p.amid(a)
+        let ba = p.amid(b)
+        let dc = geo.js.sign(bc - ac)
+        let da = geo.js.sign(ba - aa)
+        if h.attempt(mut edges, k, [(ac + dc * p.size[a] / 2.0, aa), (bc, aa), (bc, ba - da * p.depth[b] / 2.0)], 2.0) { continue }
+        if h.attempt(mut edges, k, [(ac, aa + da * p.depth[a] / 2.0), (ac, ba), (bc - dc * p.size[b] / 2.0, ba)], 2.0) { continue }
+        if !around { continue }
+        for way in h.detours(edges, k) {
+            if !h.attempt(mut edges, k, way.points, 1.0) { continue }
+            used[way.lane] = true
+            break
+        }
+    }
+    h.routed
+}

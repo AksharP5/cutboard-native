@@ -1,0 +1,133 @@
+/// The measures behind resizing one element: port of the parts of `element/src/resizeElements.ts` that change nothing.
+namespace shape
+
+/// Modifier keys while resizing: Shift keeps the proportions and Alt resizes about the center.
+@derive(Copy, Eq, Show)
+pub struct ResizeOptions { pub should_maintain_aspect_ratio: bool = false, pub should_resize_from_center: bool = false }
+
+/// `getNextSingleWidthAndHeightFromPointer`: the size that brings the handle to the pointer. `original` is the element
+/// when the resize started. Below zero the element is dragged past its opposite side, which flips it.
+pub fn get_next_single_width_and_height_from_pointer(
+    latest: model.Element,
+    original: model.Element,
+    handle: TransformHandle,
+    pointer: geo.Point,
+    options: ResizeOptions = ResizeOptions {},
+) -> geo.Size {
+    let start = get_resized_element_absolute_coords(original, original.width, original.height, true)
+    let p = rotation(start.center(), -original.angle).apply(pointer)
+    let now = get_resized_element_absolute_coords(latest, latest.width, latest.height, true)
+    let now_width = now.x2 - now.x1
+    let now_height = now.y2 - now.y1
+    let scale_x = (start.x2 - start.x1) / now_width
+    let scale_y = (start.y2 - start.y1) / now_height
+    if handle.has_east() { scale_x = (p.x - start.x1) / now_width }
+    if handle.has_south() { scale_y = (p.y - start.y1) / now_height }
+    if handle.has_west() { scale_x = (start.x2 - p.x) / now_width }
+    if handle.has_north() { scale_y = (start.y2 - p.y) / now_height }
+
+    // From what the element measures, not its bounds, for lines to follow the pointer.
+    let width = latest.width * scale_x
+    let height = latest.height * scale_y
+    if options.should_resize_from_center {
+        width = 2.0 * width - original.width
+        height = 2.0 * height - original.height
+    }
+    if options.should_maintain_aspect_ratio {
+        let width_ratio = width.abs() / original.width
+        let height_ratio = height.abs() / original.height
+        if handle.is_corner() {
+            let ratio = geo.js.max(width_ratio, height_ratio)
+            width = original.width * ratio * geo.js.sign(width)
+            height = original.height * ratio * geo.js.sign(height)
+        } else {
+            height *= width_ratio
+            width *= height_ratio
+        }
+    }
+    geo.Size { width, height }
+}
+
+/// What stays put, as a fraction of the size: `getResizeAnchor`, or the center.
+priv fn resize_anchor(handle: TransformHandle, options: ResizeOptions) -> geo.Point {
+    if options.should_resize_from_center { return geo.pt(0.5, 0.5) }
+    if options.should_maintain_aspect_ratio {
+        match handle {
+            .N => return geo.pt(0.5, 1.0)
+            .E => return geo.pt(0.0, 0.5)
+            .S => return geo.pt(0.5, 0.0)
+            .W => return geo.pt(1.0, 0.5)
+            _ => {}
+        }
+    }
+    match handle {
+        .E | .Se | .S => geo.pt(0.0, 0.0)
+        .N | .Nw | .W => geo.pt(1.0, 1.0)
+        .Ne => geo.pt(0.0, 1.0)
+        _ => geo.pt(1.0, 0.0)
+    }
+}
+
+/// `getResizedOrigin`: the corner at which the resized element keeps its anchor where it was on screen.
+priv fn get_resized_origin(
+    origin: geo.Point,
+    from: geo.Size,
+    to: geo.Size,
+    angle: f64,
+    handle: TransformHandle,
+    options: ResizeOptions,
+) -> geo.Point {
+    let anchor = resize_anchor(handle, options)
+    let shrunk_x = (from.width - to.width) / 2.0
+    let shrunk_y = (from.height - to.height) / 2.0
+    if options.should_resize_from_center { return geo.pt(origin.x + shrunk_x, origin.y + shrunk_y) }
+    let (sin, cos) = std.f64.sin_cos(angle)
+    // Seen from the center, the anchor is on this side.
+    let x = anchor.x * 2.0 - 1.0
+    let y = anchor.y * 2.0 - 1.0
+    geo.pt(
+        origin.x + shrunk_x * (1.0 + x * cos) - shrunk_y * y * sin,
+        origin.y + shrunk_y * (1.0 + y * cos) + shrunk_x * x * sin
+    )
+}
+
+/// `rescalePointsInElement`: the points of a line, arrow or stroke of this size. None for other elements.
+pub fn rescale_points_in_element(e: model.Element, width: f64, height: f64, normalize: bool) -> Option<Vec<geo.Point>> {
+    if !e.is_linear() && !(e.ty is .Freedraw) { return .None }
+    let points = e.points.clone()
+    geo.rescale_points(.Y, height, mut points, normalize)
+    geo.rescale_points(.X, width, mut points, normalize)
+    .Some(move points)
+}
+
+/// `getResizeOffsetXY`: how far the pointer is from the corner or side it grabbed, to keep that distance while
+/// resizing.
+pub fn get_resize_offset_xy(handle: Option<TransformHandle>, scene: model.Scene, selected: [u64], pointer: geo.Point) -> geo.Point {
+    let .Some(h) = handle else { return geo.Point.ZERO }
+    if h is .Rotation { return geo.Point.ZERO }
+    let alone = selected.len() == 1
+    let b = if alone { get_element_absolute_coords(scene.elements[selected[0]], scene).bounds() } else { get_common_bounds(scene, selected) }
+    let angle = if alone { scene.elements[selected[0]].angle } else { 0.0 }
+    let center = b.center()
+    let p = rotation(center, -angle).apply(pointer)
+    let from = geo.pt(
+        if h.has_west() { b.x1 } else if h.has_east() { b.x2 } else { center.x },
+        if h.has_north() { b.y1 } else if h.has_south() { b.y2 } else { center.y }
+    )
+    rotation(geo.Point.ZERO, angle).apply(p.sub(from))
+}
+
+@derive(Copy, Eq, Show) pub enum ResizeArrowDirection { Origin, End }
+
+/// `getResizeArrowDirection`: which end of a two-point line the handle is at.
+pub fn get_resize_arrow_direction(handle: Option<TransformHandle>, e: model.Element) -> ResizeArrowDirection {
+    let p = e.points[1]
+    let at_end = match handle {
+        .Some(.Nw) => p.x < 0.0 || p.y < 0.0
+        .Some(.Ne) => p.x >= 0.0
+        .Some(.Sw) => p.x <= 0.0
+        .Some(.Se) => p.x > 0.0 || p.y > 0.0
+        _ => false
+    }
+    if at_end { .End } else { .Origin }
+}

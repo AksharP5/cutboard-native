@@ -25,6 +25,13 @@ globalThis.Date = class extends realDate {
   }
 } as DateConstructor;
 
+// linkedom escapes the attributes of XML documents when they are read, which browsers don't.
+let proto = new DOMParser().parseFromString("<svg/>", "image/svg+xml").documentElement;
+while (!Object.hasOwn(proto, "getAttribute")) proto = Object.getPrototypeOf(proto);
+proto.getAttribute = function (this: Element, name: string) {
+  return this.getAttributeNode(name)?.value ?? null;
+};
+
 const unpack = (packed: string) => Array.from({ length: 95 }, (_, i) => parseInt(packed.substr(i * 2, 2), 36));
 const regular = unpack(REGULAR);
 const bold = unpack(BOLD);
@@ -80,6 +87,7 @@ Object.assign(globalThis, {
   CSS: { supports: (_: string, value: string) => !/\bvar\(/i.test(value) && (/^currentcolor$/i.test(value) || Bun.color(value, "css") !== null) },
   document: {
     createElement(tag: string) {
+      if (tag === "canvas") return { getContext: () => new Context() };
       if (tag !== "textarea") throw new Error(`no ${tag} here`);
       return {
         value: "",
@@ -88,6 +96,15 @@ Object.assign(globalThis, {
         },
       };
     },
+  },
+});
+
+// The converter's random ids, counted from 1 in each run.
+let ids = 0;
+Bun.plugin({
+  name: "counted-ids",
+  setup(build) {
+    build.module("nanoid", () => ({ exports: { nanoid: () => `nanoid~${++ids}` }, loader: "object" }));
   },
 });
 
@@ -122,6 +139,7 @@ export async function run(text: string) {
     } catch (error) {
       return { error: String((error as Error).message), maybe: isMaybeMermaidDefinition(text) };
     }
+    ids = 0;
     const result = await parseMermaidToExcalidraw(text, MERMAID_TO_EXCALIDRAW_CONFIG);
     const image = result.elements[0]?.type === "image" ? result.elements[0] : undefined;
     if (image) {
