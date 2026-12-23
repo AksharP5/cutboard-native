@@ -1,0 +1,212 @@
+/// Which fill an edge lies on, so that it stays legible there. Port of `fillUnder` and what it needs in Pele's `svg/edges.ts`.
+namespace mermaid
+
+/// A shape with a fill: its left, top, right and bottom, and its style.
+struct Fill { box: (f64, f64, f64, f64), shape: str }
+
+/// What is behind an edge.
+enum Under { Nothing, Border, Fill(u64) }
+
+/// Reads the number at `i` of path data, and moves past it.
+priv fn path_number(d: str, mut i: u64) -> f64 {
+    let b: [u8] = d
+    let start = i
+    if b[i] == '-' { i += 1 }
+    let m: f64 = 0.0
+    let scale: f64 = 1.0
+    let point = false
+    while i < b.len() && (is_digit(b[i]) || b[i] == '.' && !point) {
+        if b[i] == '.' {
+            point = true
+        } else {
+            m = m * 10.0 + (b[i] - '0').to_f64()
+            if point { scale *= 10.0 }
+        }
+        i += 1
+    }
+    if i < b.len() && (b[i] | 32) == 'e' || m > 9007199254740991.0 || scale > 1e22 {
+        while i < b.len() && (is_digit(b[i]) || b[i] == '.' || (b[i] | 32) == 'e' || (b[i] == '-' || b[i] == '+') && (b[i - 1] | 32) == 'e') { i += 1 }
+        return to_number(d[start..i])
+    }
+    if b[start] == '-' { -(m / scale) } else { m / scale }
+}
+
+/// Samples an unrotated arc from (x1, y1), after SVG's conversion from end points to a center.
+priv fn sample_arc(mut out: Vec<f64>, x1: f64, y1: f64, a: [f64]) {
+    let rx = a[0]
+    let ry = a[1]
+    let large = a[3]
+    let sweep = a[4]
+    let x2 = a[5]
+    let y2 = a[6]
+    let hx = (x1 - x2) / 2.0
+    let hy = (y1 - y2) / 2.0
+    if rx == 0.0 || ry == 0.0 || hx == 0.0 && hy == 0.0 {
+        push_all(mut out, [x2, y2])
+        return
+    }
+    let scale = geo.js.max(1.0, (hx * hx / (rx * rx) + hy * hy / (ry * ry)).sqrt())
+    rx *= scale
+    ry *= scale
+    let k = (if large == sweep { -1.0 } else { 1.0 }) *
+        geo.js.max(0.0, (rx * rx * ry * ry - rx * rx * hy * hy - ry * ry * hx * hx) / (rx * rx * hy * hy + ry * ry * hx * hx)).sqrt()
+    let cx = k * rx * hy / ry + (x1 + x2) / 2.0
+    let cy = -k * ry * hx / rx + (y1 + y2) / 2.0
+    let from = std.f64.atan2((y1 - cy) / ry, (x1 - cx) / rx)
+    let turn = std.f64.atan2((y2 - cy) / ry, (x2 - cx) / rx) - from
+    if sweep != 0.0 && turn < 0.0 {
+        turn += 2.0 * std.f64.PI
+    } else if sweep == 0.0 && turn > 0.0 {
+        turn -= 2.0 * std.f64.PI
+    }
+    for i in 1..9 {
+        let angle = from + turn * i.to_f64() / 8.0
+        push_all(mut out, [cx + rx * angle.cos(), cy + ry * angle.sin()])
+    }
+}
+
+/// Points along a path; NaN separates subpaths.
+priv fn path_points(d: str) -> Vec<f64> {
+    let b: [u8] = d
+    let out: Vec<f64> = []
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    let i: u64 = 0
+    while i < b.len() {
+        let command = b[i]
+        i += 1
+        if !(command >= 'A' && command <= 'Z') { continue }
+        let n: Vec<f64> = []
+        while i < b.len() && !(b[i] >= 'A' && b[i] <= 'Z') { if b[i] == '-' || b[i] == '.' || is_digit(b[i]) { n.push(path_number(d, mut i)) } else { i += 1 } }
+        if command == 'H' || command == 'V' {
+            for v in n {
+                if command == 'H' { x = v } else { y = v }
+                push_all(mut out, [x, y])
+            }
+        } else if command == 'C' || command == 'Q' {
+            let cubic = command == 'C'
+            let step: u64 = if cubic { 6 } else { 4 }
+            for piece in 0..n.len() / step {
+                let k = piece * step
+                let x3 = n[k + step - 2]
+                let y3 = n[k + step - 1]
+                for s in 1..9 {
+                    let t = s.to_f64() * 0.125
+                    let ax = x + (n[k] - x) * t
+                    let ay = y + (n[k + 1] - y) * t
+                    let bx = n[k] + (n[k + 2] - n[k]) * t
+                    let by = n[k + 1] + (n[k + 3] - n[k + 1]) * t
+                    if cubic {
+                        let cx = n[k + 2] + (x3 - n[k + 2]) * t
+                        let cy = n[k + 3] + (y3 - n[k + 3]) * t
+                        ax += (bx - ax) * t
+                        ay += (by - ay) * t
+                        bx += (cx - bx) * t
+                        by += (cy - by) * t
+                    }
+                    push_all(mut out, [ax + (bx - ax) * t, ay + (by - ay) * t])
+                }
+                x = x3
+                y = y3
+            }
+        } else if command == 'A' {
+            for piece in 0..n.len() / 7 {
+                sample_arc(mut out, x, y, n[7 * piece..7 * piece + 7])
+                x = n[7 * piece + 5]
+                y = n[7 * piece + 6]
+            }
+        } else {
+            for piece in 0..n.len() / 2 {
+                if command == 'M' && piece == 0 && out.len() > 0 { push_all(mut out, [std.f64.NAN, std.f64.NAN]) }
+                x = n[2 * piece]
+                y = n[2 * piece + 1]
+                push_all(mut out, [x, y])
+            }
+        }
+    }
+    out
+}
+
+/// Whether a segment overlaps a box, by Liang-Barsky clipping.
+priv fn clips(x: f64, y: f64, dx: f64, dy: f64, l: f64, t: f64, r: f64, b: f64) -> bool {
+    let lo: f64 = 0.0
+    let hi: f64 = 1.0
+    let sides: [(f64, f64); 4] = [(-dx, x - l), (dx, r - x), (-dy, y - t), (dy, b - y)]
+    for (p, q) in sides {
+        if p == 0.0 {
+            if q < 0.0 { hi = -1.0 }
+        } else if p < 0.0 {
+            lo = geo.js.max(lo, q / p)
+        } else {
+            hi = geo.js.min(hi, q / p)
+        }
+    }
+    lo < hi
+}
+
+priv fn enters(points: [f64], l: f64, t: f64, r: f64, b: f64) -> bool {
+    for i in 1..points.len() / 2 {
+        let x = points[2 * i - 2]
+        let y = points[2 * i - 1]
+        let x2 = points[2 * i]
+        let y2 = points[2 * i + 1]
+        if x < l && x2 < l || x > r && x2 > r || y < t && y2 < t || y > b && y2 > b { continue }
+        if clips(x, y, x2 - x, y2 - y, l, t, r, b) { return true }
+    }
+    false
+}
+
+/// The innermost fill holding the whole edge and its marker tips, or `Border` when it crosses one.
+fn fill_under(d: str, tips: [f64], fills: [Fill]) -> Under {
+    if fills.len() == 0 { return .Nothing }
+    let points = path_points(d)
+    let min_x = std.f64.INFINITY
+    let min_y = std.f64.INFINITY
+    let max_x = std.f64.NEG_INFINITY
+    let max_y = std.f64.NEG_INFINITY
+    for i in 0..(points.len() + tips.len()) / 2 {
+        let own = 2 * i < points.len()
+        let x = if own { points[2 * i] } else { tips[2 * i - points.len()] }
+        let y = if own { points[2 * i + 1] } else { tips[2 * i + 1 - points.len()] }
+        if x < min_x { min_x = x }
+        if x > max_x { max_x = x }
+        if y < min_y { min_y = y }
+        if y > max_y { max_y = y }
+    }
+    let holder = NONE
+    let least = std.f64.INFINITY
+    for i in 0..fills.len() {
+        let (l, t, r, b) = fills[i].box
+        if max_x < l + 0.5 || min_x > r - 0.5 || max_y < t + 0.5 || min_y > b - 0.5 { continue }
+        let touched = enters(points, l + 0.5, t + 0.5, r - 0.5, b - 0.5)
+        for k in 0..tips.len() / 2 {
+            if tips[2 * k] > l + 0.5 && tips[2 * k] < r - 0.5 && tips[2 * k + 1] > t + 0.5 && tips[2 * k + 1] < b - 0.5 { touched = true }
+        }
+        if !touched { continue }
+        if min_x < l || max_x > r || min_y < t || max_y > b { return .Border }
+        let area = (r - l) * (b - t)
+        if area < least {
+            least = area
+            holder = i
+        }
+    }
+    if holder == NONE { .Nothing } else { .Fill(holder) }
+}
+
+/// The fill's ink for an edge on it, or empty for a casing when unknown or when the line style sets a stroke.
+fn edge_ink(fill: Fill, line: str = "") -> str { if line.contains("\"stroke:") || line.contains(";stroke:") { "" } else { ink(fill.shape) } }
+
+/// Markers with the page color inside them, with the fill's color there instead.
+fn hollow_on(markers: str, fill: Fill) -> str {
+    let color = trim(fill_of(fill.shape) ?? "")
+    if color.is_empty() { markers[..].clone() } else { markers[..].clone().replace(" fill=\"var(--_bg)\"", " fill=\"$color\"") }
+}
+
+/// The ink of the innermost fill that holds the whole edge, empty for a casing where it crosses a border, or none off fills.
+fn over_fills(d: str, tips: [f64], fills: [Fill], line: str = "") -> Option<str> {
+    match fill_under(d, tips, fills) {
+        .Nothing => .None
+        .Border => .Some("")
+        .Fill(i) => .Some(edge_ink(fills[i], line))
+    }
+}

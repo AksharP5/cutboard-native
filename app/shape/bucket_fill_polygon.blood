@@ -1,0 +1,122 @@
+/// From a face between strokes to one closed polygon: the simplification and islands of `element/src/bucketFill.ts`.
+namespace shape
+
+/// The face to fill and the outlines of the islands in it, as positions among the arrangement's faces.
+struct FaceSelection { face: u64, holes: Vec<u64> }
+
+/// `selectFaceFromArrangement`: the smallest face around the point. The walk gives every bounded face a negative area
+/// and the outside of every component a positive one; an outside within the face is an island in it, unless it is
+/// within another island.
+fn select_face(faces: [Face], p: geo.Point, min_area: f64) -> Option<FaceSelection> {
+    let areas = [-geo.polygon_signed_area(face.ring, 0.0) for face in faces]
+    let best: Option<u64> = .None
+    let best_area = std.f64.INFINITY
+    for i in 0..faces.len() {
+        let size = areas[i].abs()
+        if areas[i] > 0.0 || size < min_area || size >= best_area { continue }
+        if !geo.polygon_includes_point_non_zero(p, faces[i].ring) { continue }
+        best_area = size
+        best = .Some(i)
+    }
+    let face = best ?? return .None
+
+    let islands: Vec<u64> = []
+    for i in 0..faces.len() {
+        if faces[i].component == faces[face].component || !(areas[i] > 0.0) || areas[i] < min_area { continue }
+        if geo.polygon_includes_point_non_zero(p, faces[i].ring) { continue }
+        if geo.polygon_includes_point_non_zero(faces[i].ring[0], faces[face].ring) { islands.push(i) }
+    }
+    let holes: Vec<u64> = []
+    for i in islands {
+        let nested = islands.any { j => j != i && geo.polygon_includes_point_non_zero(faces[i].ring[0], faces[j].ring) }
+        if !nested { holes.push(i) }
+    }
+    .Some(FaceSelection { face, holes: move holes })
+}
+
+priv fn dedupe_consecutive(points: [geo.Point], eps: f64) -> Vec<geo.Point> {
+    let out: Vec<geo.Point> = []
+    for p in points {
+        if out.is_empty() || geo.point_distance(out[out.len() - 1], p) >= eps { out.push(p) }
+    }
+    while out.len() > 1 && geo.point_distance(out[0], out[out.len() - 1]) < eps { out.truncate(out.len() - 1) }
+    out
+}
+
+priv fn perpendicular_distance(p: geo.Point, a: geo.Point, b: geo.Point) -> f64 {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let length = std.f64.hypot(dx, dy)
+    if length == 0.0 { geo.point_distance(p, a) } else { ((p.x - a.x) * dy - (p.y - a.y) * dx).abs() / length }
+}
+
+priv fn remove_collinear(move points: Vec<geo.Point>, tolerance: f64) -> Vec<geo.Point> {
+    let n = points.len()
+    if n <= 3 { return points }
+    let out: Vec<geo.Point> = []
+    for i in 0..n {
+        let before = if out.is_empty() { points[n - 1] } else { out[out.len() - 1] }
+        let after = points[if i + 1 == n { 0 } else { i + 1 }]
+        if perpendicular_distance(points[i], before, after) >= tolerance { out.push(points[i]) }
+    }
+    if out.len() >= 3 { out } else { points }
+}
+
+/// The ring in at most `budget` points, or nothing if it collapses.
+priv fn simplify_ring(ring: [geo.Point], eps: f64, budget: u64) -> Option<Vec<geo.Point>> {
+    let points = dedupe_consecutive(ring, eps)
+    if points.len() < 3 { return .None }
+    let tolerance: f64 = 0.75
+    let simple = geo.simplify(points, tolerance)
+    while simple.len() > budget && tolerance < 1e6 {
+        tolerance *= 2.0
+        simple = geo.simplify(points, tolerance)
+    }
+    if simple.len() > budget { return .None }
+    let out = remove_collinear(move simple, 0.05)
+    if out.len() >= 3 { .Some(move out) } else { .None }
+}
+
+/// Walks to the hole and back along the same line, the shortest there is, so that the hole stays empty and the polygon
+/// is still one. The hole winds the other way, which keeps it empty under either fill rule.
+priv fn splice_hole(ring: [geo.Point], move hole: Vec<geo.Point>) -> Vec<geo.Point> {
+    if geo.js.sign(geo.polygon_signed_area(hole, 0.0)) == geo.js.sign(geo.polygon_signed_area(ring, 0.0)) { hole.reverse() }
+    let at: u64 = 0
+    let from: u64 = 0
+    let shortest = std.f64.INFINITY
+    for i in 0..ring.len() {
+        for j in 0..hole.len() {
+            let distance = geo.point_distance(ring[i], hole[j])
+            if distance >= shortest { continue }
+            shortest = distance
+            at = i
+            from = j
+        }
+    }
+    let out: Vec<geo.Point> = Vec.with_capacity(ring.len() + hole.len() + 2)
+    for i in 0..=at { out.push(ring[i]) }
+    for k in 0..=hole.len() { out.push(hole[(from + k) % hole.len()]) }
+    for i in at..ring.len() { out.push(ring[i]) }
+    out
+}
+
+struct FillPolygon { points: Vec<geo.Point>, spliced: Vec<u64> }
+
+/// `finalizePolygon`: the ring with its holes, ending on its first point. The largest holes go first; ones that no
+/// longer fit in the number of points allowed are painted over.
+fn finalize_polygon(faces: [Face], selection: FaceSelection, options: BucketFillOptions) -> Option<FillPolygon> {
+    let ring = simplify_ring(faces[selection.face].ring, options.snap_epsilon, options.max_generated_points) ?? return .None
+    let by_area: Vec<(f64, u64)> = [(geo.polygon_area(faces[hole].ring, 0.0), hole) for hole in selection.holes]
+    by_area.sort_by { a, b => in_order(b.0, a.0) }
+    let spliced: Vec<u64> = []
+    for (_, hole) in by_area {
+        if ring.len() + 5 > options.max_generated_points { break }
+        let budget = options.max_generated_points - ring.len() - 2
+        let simple = simplify_ring(faces[hole].ring, options.snap_epsilon, budget) ?? continue
+        ring = splice_hole(ring, move simple)
+        spliced.push(hole)
+    }
+    let first = ring[0]
+    ring.push(first)
+    .Some(FillPolygon { points: move ring, spliced: move spliced })
+}

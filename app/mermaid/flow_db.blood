@@ -1,0 +1,405 @@
+/// What a flowchart's statements say. Port of Pele's `diagrams/flowchart/db.ts` and `shapes.ts`.
+namespace mermaid
+
+@derive(Copy, Eq)
+pub enum LabelType { Text, Str, Markdown }
+
+pub struct FlowText { pub text: str, pub kind: LabelType }
+
+pub struct FlowNode {
+    pub id: str
+    pub text: str = ""
+    pub label_type: LabelType = .Text
+    /// The shape: a name from the bracket syntax or from `@{ shape: ... }`, empty when none is given.
+    pub shape: str = ""
+    pub styles: Vec<str> = []
+    pub classes: Vec<str> = []
+    pub link: str = ""
+    pub link_target: str = ""
+    pub icon: str = ""
+    pub form: str = ""
+    pub pos: str = ""
+    pub img: str = ""
+    pub constraint: str = ""
+    pub asset_width: f64 = 0.0
+    pub asset_height: f64 = 0.0
+}
+
+pub struct FlowEdge {
+    pub id: str
+    pub start: str
+    pub end: str
+    pub text: str = ""
+    pub label_type: LabelType = .Text
+    /// `arrow_point`, `double_arrow_cross` and so on.
+    pub arrow: str
+    pub stroke: str
+    pub length: u64
+    pub style: Vec<str> = []
+    pub classes: Vec<str> = []
+    pub curve: str = ""
+}
+
+pub struct FlowClassDef { pub id: str, pub styles: Vec<str> = [], pub text_styles: Vec<str> = [] }
+
+pub struct FlowSubgraph {
+    pub id: str
+    pub nodes: Vec<str>
+    pub title: str
+    pub classes: Vec<str> = []
+    pub dir: str = ""
+    pub label_type: LabelType
+    pub metadata: Conf = Conf.Null
+}
+
+enum DocItem { Text(str), Nodes(Vec<str>), Dir(str) }
+
+struct FlowLinkInfo { arrow: str, stroke: str, length: u64 = 0, text: Option<FlowText> = .None, id: str = "" }
+
+@derive(Default)
+pub struct FlowDb {
+    pub direction: str = ""
+    pub nodes: Vec<FlowNode> = []
+    pub edges: Vec<FlowEdge> = []
+    pub subgraphs: Vec<FlowSubgraph> = []
+    pub classes: Vec<FlowClassDef> = []
+    pub tooltips: Map<str, str> = Map.new()
+    pub default_edge_style: Vec<str> = []
+    pub default_curve: str = ""
+    pub title: str = ""
+    pub acc: Accessible = Accessible {}
+    priv node_at: Map<str, u64> = Map.new()
+    priv edge_at: Map<str, u64> = Map.new()
+    priv subgraph_at: Map<str, u64> = Map.new()
+    priv members: Set<str> = Set.new()
+    priv pairs: Map<str, u64> = Map.new()
+    priv sub_count: u64 = 0
+    priv inherit_dir: bool = false
+    priv max_edges: u64 = 500
+}
+
+/// Mermaid's documented shape names, the short name first and then its aliases, a line each.
+const FLOW_SHAPES: str = " rect proc process rectangle squareRect \n rounded event roundedRect \n stadium terminal pill \n fr-rect subprocess subproc framed-rectangle subroutine \n cyl db database cylinder \n datastore data-store \n folder directory \n bucket \n console \n browser \n person \n circle circ \n bang \n cloud \n diam decision diamond question \n hex hexagon prepare \n lean-r lean-right in-out lean_right \n lean-l lean-left out-in lean_left \n trap-b priority trapezoid-bottom trapezoid \n trap-t manual trapezoid-top inv-trapezoid inv_trapezoid \n dbl-circ double-circle doublecircle \n text \n notch-rect card notched-rectangle \n lin-rect lined-rectangle lined-process lin-proc shaded-process \n sm-circ start small-circle stateStart \n fr-circ stop framed-circle stateEnd \n fork join forkJoin \n hourglass collate \n brace comment brace-l \n brace-r \n braces \n bolt com-link lightning-bolt \n doc document \n delay half-rounded-rectangle \n h-cyl das horizontal-cylinder \n lin-cyl disk lined-cylinder \n curv-trap curved-trapezoid display \n div-rect div-proc divided-rectangle divided-process \n tri extract triangle \n win-pane internal-storage window-pane \n f-circ junction filled-circle \n notch-pent loop-limit notched-pentagon \n flip-tri manual-file flipped-triangle \n sl-rect manual-input sloped-rectangle \n docs documents st-doc stacked-document \n st-rect procs processes stacked-rectangle \n bow-rect stored-data bow-tie-rectangle \n cross-circ summary crossed-circle \n tag-doc tagged-document \n tag-rect tagged-rectangle tag-proc tagged-process \n flag paper-tape \n odd rect_left_inv_arrow \n lin-doc lined-document \n state \n choice \n note \n composite \n rectWithTitle \n labelRect \n block_arrow \n collapsedGroup \n iconSquare \n iconCircle \n icon \n iconRounded \n imageSquare \n anchor \n kanbanItem \n mindmapCircle \n defaultMindmapNode \n classBox \n erBox \n requirementBox \n usecaseActor \n usecaseActorHollow \n usecaseActorAwesome \n usecaseActorIcon \n usecaseBusiness \n usecaseEllipse \n usecaseJsonTable "
+
+/// The documented name of a shape, empty for a name Mermaid doesn't know.
+priv fn known_shape(name: str) -> str {
+    if name.is_empty() || rx("\\s").test(name) { return "" }
+    let i = index_of(FLOW_SHAPES, " $name ")
+    if i < 0 { return "" }
+    let start = (last_index_of(FLOW_SHAPES, "\n", i.to_u64()) + 2).to_u64()
+    FLOW_SHAPES[start..index_or_end(FLOW_SHAPES, " ", start)].clone()
+}
+
+priv fn canonical_shape(name: str) -> str {
+    match name {
+        "square" => return "rect"
+        "round" => return "rounded"
+        "ellipse" => return "ellipse"
+        "hexagon" => return "hex"
+        "diamond" => return "diam"
+        _ => {}
+    }
+    let known = known_shape(name)
+    if known.is_empty() { "rect" } else { known }
+}
+
+priv fn unquote(text: str) -> str {
+    if text.len() > 1 && text.starts_with("\"") && text.ends_with("\"") { text[1..text.len() - 1].clone() } else { text[..].clone() }
+}
+
+priv fn count_byte(text: str, c: u8) -> u64 {
+    let n: u64 = 0
+    let b: [u8] = text
+    for x in b { if x == c { n += 1 } }
+    n
+}
+
+priv fn end_link(raw: str) -> FlowLinkInfo {
+    let s = trim(raw)
+    let n = s.len()
+    let last = if n > 0 { at(s, n - 1) } else { 0 }
+    let line: view str = s[..n.saturating_sub(1)]
+    let arrow = "arrow_open"
+    let from: u64 = 0
+    let heads: [(u8, u8, str)] = [('x', 'x', "arrow_cross"), ('>', '<', "arrow_point"), ('o', 'o', "arrow_circle")]
+    for (end, start, name) in heads {
+        if last != end { continue }
+        arrow = name.clone()
+        if at(s, 0) == start {
+            arrow = "double_$name"
+            from = std.num.min<u64>(1, line.len())
+        }
+    }
+    let body: view str = line[from..]
+    let stroke = if body.starts_with("=") { "thick" } else if body.starts_with("~") { "invisible" } else { "normal" }
+    let length = body.len().saturating_sub(1)
+    let dots = count_byte(body, '.')
+    if dots > 0 {
+        stroke = "dotted"
+        length = dots
+    }
+    FlowLinkInfo { arrow, stroke, length }
+}
+
+priv fn start_link(raw: str) -> FlowLinkInfo {
+    let s = trim(raw)
+    let arrow = match at(s, 0) {
+        '<' => "arrow_point"
+        'x' => "arrow_cross"
+        'o' => "arrow_circle"
+        _ => "arrow_open"
+    }
+    FlowLinkInfo { arrow, stroke: if s.contains(".") { "dotted" } else if s.contains("=") { "thick" } else { "normal" } }
+}
+
+/// What an edge's arrow says; `start` is its first half when text splits it.
+priv fn destruct_link(end: str, start: str = "") -> FlowLinkInfo {
+    let info = end_link(end)
+    if start.is_empty() { return info }
+    let first = start_link(start)
+    if first.stroke != info.stroke { return FlowLinkInfo { arrow: "INVALID", stroke: "INVALID" } }
+    if first.arrow == "arrow_open" {
+        first.arrow = info.arrow.clone()
+    } else {
+        if first.arrow != info.arrow { return FlowLinkInfo { arrow: "INVALID", stroke: "INVALID" } }
+        first.arrow = "double_${info.arrow}"
+    }
+    first.length = info.length
+    first
+}
+
+/// Adds the node, or adds to it what the arguments say.
+fn FlowDb.add_vertex(mut db: FlowDb, id: str, text: Option<FlowText> = .None, shape: str = "", styles: Vec<str> = [], metadata: Option<str> = .None) fails { Fault } {
+    if is_blank_text(id) { return }
+    let doc = Conf.Null
+    if metadata is .Some(m) {
+        let parsed = try parse_yaml(if m.contains("\n") { "$m\n" } else { "{\n$m\n}" })
+        match move parsed {
+            .Ok(v) => if v.is_map() { doc = v.clone() }
+            .Err(e) => fail plain_fault("Metadata of \"$id\" is not valid YAML. ${e.message}")
+        }
+    }
+    if doc.is_map() {
+        if db.subgraph_at.lookup(id) is .Some(k) {
+            db.subgraphs[k].metadata = if db.subgraphs[k].metadata.is_map() { overlay(db.subgraphs[k].metadata, doc) } else { doc.clone() }
+            return
+        }
+    }
+    if db.edge_at.lookup(id) is .Some(k) {
+        if doc.has("curve") { db.edges[k].curve = if doc.get("curve").truthy() { doc.get("curve").show() } else { "" } }
+        return
+    }
+    let k: u64 = 0
+    if db.node_at.lookup(id) is .Some(found) {
+        k = found
+    } else {
+        k = db.nodes.len()
+        db.nodes.push(FlowNode { id: id.clone(), text: id.clone() })
+        db.node_at.insert(id.clone(), k)
+    }
+    if text is .Some(t) {
+        db.nodes[k].label_type = t.kind
+        db.nodes[k].text = unquote(trim(t.text))
+    }
+    if !shape.is_empty() { db.nodes[k].shape = shape.clone() }
+    for s in styles { db.nodes[k].styles.push(s.clone()) }
+    if !doc.is_map() { return }
+
+    if doc.get("shape").truthy() {
+        let name = doc.get("shape").show()
+        if name != std.text.lower(name) || name.contains("_") { fail plain_fault("No such shape: $name. Shape names should be lowercase.", .Semantic) }
+        if known_shape(name).is_empty() { fail plain_fault("No such shape: $name.", .Semantic) }
+        db.nodes[k].shape = move name
+    }
+    let label = doc.get("label")
+    let has_label = label is .Text(t) && !is_blank_text(t)
+    if label.truthy() {
+        db.nodes[k].text = label.show()
+        db.nodes[k].label_type = match doc.get("labelType").text() ?? "" {
+            "string" => .Str
+            "text" => .Text
+            _ => .Markdown
+        }
+    }
+    if doc.get("icon").truthy() {
+        db.nodes[k].icon = doc.get("icon").show()
+        if !has_label && db.nodes[k].text == id { db.nodes[k].text = "" }
+    }
+    if doc.get("form").truthy() { db.nodes[k].form = doc.get("form").show() }
+    if doc.get("pos").truthy() { db.nodes[k].pos = doc.get("pos").show() }
+    if doc.get("img").truthy() {
+        db.nodes[k].img = doc.get("img").show()
+        if !has_label && db.nodes[k].text == id { db.nodes[k].text = "" }
+    }
+    if doc.get("constraint").truthy() { db.nodes[k].constraint = doc.get("constraint").show() }
+    if doc.get("w").truthy() { db.nodes[k].asset_width = doc.get("w").to_number() }
+    if doc.get("h").truthy() { db.nodes[k].asset_height = doc.get("h").to_number() }
+}
+
+fn FlowDb.add_single_link(mut db: FlowDb, start: str, end: str, info: FlowLinkInfo, id: str) fails { Fault } {
+    let pair = "$start\0$end"
+    let count = db.pairs.lookup(pair) ?? 0
+    let edge_id = if !id.is_empty() && !db.edge_at.contains(id) { id.clone() } else { "L_${start}_${end}_${if count == 0 { 0 } else { count + 1 }}" }
+    if db.edges.len() >= db.max_edges { fail plain_fault("Edge limit exceeded. The limit is ${db.max_edges}.", .Limit) }
+    let e = FlowEdge { id: edge_id.clone(), start: start.clone(), end: end.clone(), arrow: info.arrow.clone(), stroke: info.stroke.clone(),
+                       length: std.num.min<u64>(info.length, 10), curve: db.default_curve.clone() }
+    if info.text is .Some(t) {
+        e.text = unquote(trim(t.text))
+        e.label_type = t.kind
+    }
+    db.edges.push(move e)
+    db.pairs.insert(pair, count + 1)
+    if !db.edge_at.contains(edge_id) { db.edge_at.insert(edge_id, db.edges.len() - 1) }
+}
+
+fn FlowDb.add_link(mut db: FlowDb, starts: [str], ends: [str], info: FlowLinkInfo) fails { Fault } {
+    let id = info.id.clone()
+    let k = index_of(id, "@")
+    if k >= 0 { id = "${id[..k.to_u64()]}${id[k.to_u64() + 1..]}" }
+    for start in starts {
+        for end in ends { db.add_single_link(start, end, info, if start == starts[starts.len() - 1] && end == ends[0] { id } else { "" })? }
+    }
+}
+
+/// The edge a `linkStyle` position names.
+fn FlowDb.edge_index(db: FlowDb, pos: str) -> u64 fails { Fault } {
+    let k = to_number(pos)
+    if k < db.edges.len().to_f64() { return k.to_u64() }
+    fail plain_fault("The index $pos for linkStyle is out of bounds. Valid indices for linkStyle are between 0 and ${db.edges.len().to_i64() - 1}. (Help: Ensure that the index is within the range of existing edges.)", .Semantic)
+}
+
+fn FlowDb.update_link_curve(mut db: FlowDb, positions: [str], curve: str) fails { Fault } {
+    for pos in positions {
+        if pos == "default" {
+            db.default_curve = curve.clone()
+        } else {
+            let k = db.edge_index(pos)?
+            db.edges[k].curve = curve.clone()
+        }
+    }
+}
+
+fn FlowDb.update_link(mut db: FlowDb, positions: [str], style: Vec<str>) fails { Fault } {
+    let filled = false
+    for s in style { if s.starts_with("fill") { filled = true } }
+    for pos in positions {
+        if pos == "default" {
+            db.default_edge_style = style.clone()
+            continue
+        }
+        let k = db.edge_index(pos)?
+        db.edges[k].style = style.clone()
+        if !filled { db.edges[k].style.push("fill:none") }
+    }
+}
+
+/// The declarations of a `classDef`: split at commas that no backslash escapes, and at semicolons.
+priv fn class_styles(styles: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in split(join(styles, ",").replace("\\,", "§§§").replace(",", ";").replace("§§§", ","), ";") { out.push(s.clone()) }
+    out
+}
+
+/// Which of the class definitions is `id`, added when there is none.
+priv fn class_index(mut classes: Vec<FlowClassDef>, id: str) -> u64 {
+    for i in 0..classes.len() { if classes[i].id == id { return i } }
+    classes.push(FlowClassDef { id: id.clone() })
+    classes.len() - 1
+}
+
+fn FlowDb.add_class(mut db: FlowDb, ids: str, styles: [str]) {
+    let style = class_styles(styles)
+    for id in split(ids, ",") {
+        let k = class_index(mut db.classes, id)
+        for s in style {
+            if s.contains("color") { db.classes[k].text_styles.push(rx("fill").replace_first(s, "bgFill")) }
+            db.classes[k].styles.push(s.clone())
+        }
+    }
+}
+
+fn FlowDb.set_direction(mut db: FlowDb, dir: str) {
+    let d = trim(dir)
+    if d.contains("<") { d = "RL" }
+    if d.contains("^") { d = "BT" }
+    if d.contains(">") { d = "LR" }
+    if d.contains("v") || d == "TD" { d = "TB" }
+    db.direction = move d
+}
+
+fn FlowDb.set_class(mut db: FlowDb, ids: str, name: str) {
+    for id in split(ids, ",") {
+        if db.node_at.lookup(id) is .Some(k) { db.nodes[k].classes.push(name.clone()) }
+        if db.edge_at.lookup(id) is .Some(k) { db.edges[k].classes.push(name.clone()) }
+        if db.subgraph_at.lookup(id) is .Some(k) { db.subgraphs[k].classes.push(name.clone()) }
+    }
+}
+
+fn FlowDb.set_tooltip(mut db: FlowDb, ids: str, tooltip: str) { for id in split(ids, ",") { db.tooltips.insert(id.clone(), tooltip.clone()) } }
+
+fn FlowDb.set_link(mut db: FlowDb, ids: str, link: str, target: str = "") {
+    let url = trim(link)
+    for id in split(ids, ",") {
+        if db.node_at.lookup(id) is .Some(k) {
+            db.nodes[k].link = if url.is_empty() { "" } else { safe_url(url) }
+            db.nodes[k].link_target = target.clone()
+        }
+    }
+    db.set_class(ids, "clickable")
+}
+
+priv fn set_accessible_descr(mut acc: Accessible, text: str) { acc.descr = rx("\\n\\s+").replace_all(text, "\n") }
+
+/// Adds a subgraph and answers its id. `title` is none when it is the id as well.
+fn FlowDb.add_subgraph(mut db: FlowDb, id_text: Option<FlowText>, list: [DocItem], title_text: Option<FlowText>) -> str {
+    let id = ""
+    let title = ""
+    let label_type = LabelType.Markdown
+    let named = false
+    if id_text is .Some(t) {
+        id = trim(t.text)
+        title = t.text.clone()
+        label_type = t.kind
+        named = true
+        if title_text is .None { named = !rx("\\s").test(title) }
+    }
+    if title_text is .Some(t) {
+        title = t.text.clone()
+        label_type = t.kind
+    }
+    let seen: Set<str> = Set.new()
+    let nodes: Vec<str> = []
+    let dir = ""
+    for entry in list {
+        match entry {
+            .Text(s) => if !is_blank_text(s) && !seen.contains(s) {
+                seen.insert(s.clone())
+                nodes.push(s.clone())
+            }
+            .Nodes(items) => for s in items {
+                if !is_blank_text(s) && !seen.contains(s) {
+                    seen.insert(s.clone())
+                    nodes.push(s.clone())
+                }
+            }
+            .Dir(d) => dir = d.clone()
+        }
+    }
+    if dir.is_empty() && db.inherit_dir { dir = db.direction.clone() }
+    if !named { id = "subGraph${db.sub_count}" }
+    db.sub_count += 1
+    // A node belongs to the first subgraph that lists it, and a subgraph never contains itself.
+    let own: Vec<str> = []
+    for n in nodes { if !db.members.contains(n) && n != id { own.push(n.clone()) } }
+    for n in own { db.members.insert(n.clone()) }
+    if db.subgraph_at.lookup(id) is .Some(k) {
+        for n in own { db.subgraphs[k].nodes.push(n.clone()) }
+    } else {
+        db.subgraph_at.insert(id.clone(), db.subgraphs.len())
+        db.subgraphs.push(FlowSubgraph { id: id.clone(), nodes: move own, title: trim(title), dir, label_type })
+    }
+    id
+}
+
+/// The subgraph with an id, by its place in `subgraphs`.
+fn FlowDb.subgraph(db: FlowDb, id: str) -> Option<u64> { db.subgraph_at.lookup(id) }
