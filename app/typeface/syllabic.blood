@@ -1,0 +1,244 @@
+/// What the Indic, Khmer, Myanmar and universal shapers share: cutting a run into syllables, dotted circles for
+/// signs without a letter, and asking a font what a feature would do. Ports of `hb-ot-shaper-syllabic.cc` and
+/// `-vowel-constraints.cc`.
+namespace typeface
+
+/// One of the generated syllable grammars.
+@derive(Copy)
+priv struct Grammar { columns: [u8], accepts: [u8], states: [u8], width: u64 }
+
+priv const DOTTED_CIRCLE: u32 = 0x25CC
+
+/// The value of the range `cp` is in.
+priv fn range_value(starts: [u32], values: [u16], cp: u32) -> u32 {
+    let low: u64 = 0
+    let high = starts.len()
+    while high - low > 1 {
+        let middle = (low + high) / 2
+        if starts[middle] <= cp { low = middle } else { high = middle }
+    }
+    values[low].to_u32()
+}
+
+/// Gives every glyph its syllable: a serial number in the high bits and the kind of syllable in the low four.
+/// Glyphs of category `ignored` don't count and go with what is before them.
+priv fn find_syllables(mut b: Buffer, grammar: Grammar, ignored: u32, ignores_joiner: bool) {
+    let serial: u32 = 1
+    let count = b.glyphs.len()
+    for g in mut b.glyphs { g.syllable = 0 }
+    let start: u64 = 0
+    while start < count && !counts_in_syllable(b, start, ignored, ignores_joiner) { start += 1 }
+    while start < count {
+        let state: u64 = 1
+        let end = start + 1
+        let kind: u32 = 15
+        let at = start
+        while at < count {
+            if counts_in_syllable(b, at, ignored, ignores_joiner) {
+                let column = grammar.columns[b.glyphs[at].category.to_u64()].to_u64()
+                state = grammar.states[state * grammar.width + column].to_u64()
+                if state == 0 { break }
+                if grammar.accepts[state] != 15 {
+                    end = at + 1
+                    kind = grammar.accepts[state].to_u32()
+                }
+            }
+            at += 1
+        }
+        while end < count && !counts_in_syllable(b, end, ignored, ignores_joiner) { end += 1 }
+        for i in start..end { b.glyphs[i].syllable = (serial << 4) | kind }
+        serial = if serial == 15 { 1 } else { serial + 1 }
+        start = end
+    }
+}
+
+@inline
+priv fn counts_in_syllable(b: Buffer, at: u64, ignored: u32, ignores_joiner: bool) -> bool {
+    let category = b.glyphs[at].category
+    if category == ignored { return false }
+    if !ignores_joiner || category != USE_ZWNJ { return true }
+    // A non-joiner before a mark doesn't cut it off from its letter.
+    for i in at + 1..b.glyphs.len() {
+        if b.glyphs[i].category != ignored { return !b.glyphs[i].has(IS_UNICODE_MARK) }
+    }
+    true
+}
+
+priv fn syllable_end(b: Buffer, start: u64) -> u64 {
+    let end = start + 1
+    while end < b.glyphs.len() && b.glyphs[end].syllable == b.glyphs[start].syllable { end += 1 }
+    end
+}
+
+/// Puts a dotted circle in every syllable of kind `broken`, after a glyph of category `repha`.
+priv fn insert_dotted_circles(
+    d: [u8], mut f: Face, mut b: Buffer, broken: u32, category: u32, repha: Option<u32>, position: u32,
+) {
+    let id = f.cached_glyph(d, DOTTED_CIRCLE)
+    if id == 0 { return }
+    let last: u32 = 0
+    let at: u64 = 0
+    while at < b.glyphs.len() {
+        let g = b.glyphs[at]
+        if g.syllable == last || g.syllable & 15 != broken {
+            at += 1
+            continue
+        }
+        last = g.syllable
+        while at < b.glyphs.len() && b.glyphs[at].syllable == last && repha == .Some(b.glyphs[at].category) { at += 1 }
+        let circle = Glyph {
+            id, cp: DOTTED_CIRCLE, cluster: g.cluster, mask: g.mask, syllable: g.syllable, category, position
+        }
+        put_at(mut b.glyphs, at, circle)
+        at += 1
+    }
+}
+
+/// Puts a dotted circle between a letter and a vowel sign that together would look like another letter.
+priv fn separate_vowels(mut b: Buffer) {
+    let i: u64 = 0
+    while i + 1 < b.glyphs.len() {
+        let next = b.glyphs[i + 1]
+        if b.glyphs[i].cp == 0x0930 && next.cp == 0x094D && i + 2 < b.glyphs.len() && b.glyphs[i + 2].cp == 0x0907 {
+            put_at(mut b.glyphs, i + 2, Glyph { cp: DOTTED_CIRCLE, ..b.glyphs[i + 2] })
+            i += 4
+        } else if is_vowel_pair(b.glyphs[i].cp, next.cp) {
+            put_at(mut b.glyphs, i + 1, Glyph { cp: DOTTED_CIRCLE, ..next })
+            i += 3
+        } else {
+            i += 1
+        }
+    }
+}
+
+priv fn is_vowel_pair(first: u32, second: u32) -> bool {
+    let wanted = (first.to_u64() << 32) | second.to_u64()
+    let low: u64 = 0
+    let high = VOWEL_PAIRS.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if VOWEL_PAIRS[middle] == wanted { return true }
+        if VOWEL_PAIRS[middle] < wanted { low = middle + 1 } else { high = middle }
+    }
+    false
+}
+
+/// Whether the lookups of `stage` would do something with exactly these glyphs.
+priv fn would_substitute(d: [u8], plan: Plan, stage: u32, glyphs: [u32], no_context: bool) -> bool {
+    for use_ in plan.gsub {
+        if use_.stage == stage && use_.at != 0 && would_lookup(d, use_.at, glyphs, no_context) { return true }
+    }
+    false
+}
+
+priv fn would_lookup(d: [u8], at: u64, glyphs: [u32], no_context: bool) -> bool {
+    let ty = be16(d, at)
+    for i in 0..off16(d, at + 4) {
+        let sub = at + off16(d, at + 6 + 2 * i)
+        let kind = ty
+        if ty == 7 {
+            kind = be16(d, sub + 2)
+            sub += off32(d, sub + 4)
+        }
+        let fits = match kind {
+            1 | 2 | 3 => glyphs.len() == 1 && covers(d, sub + off16(d, sub + 2), glyphs[0])
+            8 => glyphs.len() == 1 && covers(d, sub + off16(d, sub + 2), glyphs[0])
+            4 => would_ligate(d, sub, glyphs)
+            5 => would_match_context(d, sub, glyphs)
+            6 => would_match_chain(d, sub, glyphs, no_context)
+            _ => false
+        }
+        if fits { return true }
+    }
+    false
+}
+
+priv fn would_ligate(d: [u8], sub: u64, glyphs: [u32]) -> bool {
+    let index = coverage(d, sub + off16(d, sub + 2), glyphs[0])
+    if index >= be16(d, sub + 4) { return false }
+    let set = sub + off16(d, sub + 6 + 2 * index.to_u64())
+    for i in 0..off16(d, set) {
+        let ligature = set + off16(d, set + 2 + 2 * i)
+        if would_match(d, glyphs, off16(d, ligature + 2), ligature + 4, .Glyphs, 0) { return true }
+    }
+    false
+}
+
+/// Whether `glyphs`, whose first is already matched, are the `count` glyphs of a rule.
+priv fn would_match(d: [u8], glyphs: [u32], count: u64, values: u64, kind: SequenceKind, base: u64) -> bool {
+    if count != glyphs.len() { return false }
+    for i in 1..count {
+        let value = be16(d, values + 2 * (i - 1))
+        let fits = match kind {
+            .Glyphs => value == glyphs[i]
+            .Classes => class_of(d, base, glyphs[i]) == value
+            .Coverages => covers(d, base + value.to_u64(), glyphs[i])
+        }
+        if !fits { return false }
+    }
+    true
+}
+
+priv fn would_match_context(d: [u8], sub: u64, glyphs: [u32]) -> bool {
+    let format = be16(d, sub)
+    if format == 3 {
+        return covers(d, sub + off16(d, sub + 6), glyphs[0])
+            && would_match(d, glyphs, off16(d, sub + 2), sub + 8, .Coverages, sub)
+    }
+    let index = coverage(d, sub + off16(d, sub + 2), glyphs[0])
+    let classes = sub + off16(d, sub + 4)
+    let list = if format == 1 { sub + 4 } else { sub + 6 }
+    if format == 2 { index = class_of(d, classes, glyphs[0]) }
+    let set = rule_set(d, sub, list, index)
+    if set == 0 { return false }
+    for i in 0..off16(d, set) {
+        let rule = set + off16(d, set + 2 + 2 * i)
+        if would_match(d, glyphs, off16(d, rule), rule + 4, if format == 1 { .Glyphs } else { .Classes }, classes) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn would_match_chain(d: [u8], sub: u64, glyphs: [u32], no_context: bool) -> bool {
+    let format = be16(d, sub)
+    if format == 3 {
+        let before = off16(d, sub + 2)
+        let input = sub + 4 + 2 * before
+        let count = off16(d, input)
+        if no_context && (before != 0 || be16(d, input + 2 + 2 * count) != 0) { return false }
+        return covers(d, sub + off16(d, input + 2), glyphs[0]) && would_match(d, glyphs, count, input + 4, .Coverages, sub)
+    }
+    let index = coverage(d, sub + off16(d, sub + 2), glyphs[0])
+    let classes = sub + off16(d, sub + 6)
+    let list = if format == 1 { sub + 4 } else { sub + 10 }
+    if format == 2 { index = class_of(d, classes, glyphs[0]) }
+    let set = rule_set(d, sub, list, index)
+    if set == 0 { return false }
+    for i in 0..off16(d, set) {
+        let rule = set + off16(d, set + 2 + 2 * i)
+        let before = off16(d, rule)
+        let input = rule + 2 + 2 * before
+        let count = off16(d, input)
+        if count == 0 || no_context && (before != 0 || be16(d, input + 2 * count) != 0) { continue }
+        if would_match(d, glyphs, count, input + 2, if format == 1 { .Glyphs } else { .Classes }, classes) { return true }
+    }
+    false
+}
+
+/// Where the rules for `index` are, 0 when there are none.
+priv fn rule_set(d: [u8], sub: u64, list: u64, index: u32) -> u64 {
+    if index >= be16(d, list) { return 0 }
+    let at = off16(d, list + 2 + 2 * index.to_u64())
+    if at == 0 { 0 } else { sub + at }
+}
+
+pub fn Buffer.reverse_range(mut b: Buffer, from: u64, to: u64) {
+    let low = from
+    let high = to
+    while low + 1 < high {
+        high -= 1
+        b.glyphs.swap(low, high)
+        low += 1
+    }
+}

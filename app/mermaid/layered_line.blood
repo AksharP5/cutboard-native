@@ -1,0 +1,190 @@
+/// Edges brought into line where they nearly are, and bends that an edge doesn't need left out. Port of `snap`, `straighten` and
+/// `pastLabels` in Pele's `layout/layered.ts`.
+namespace mermaid
+
+/// A node, with whatever it is already in line with, moves this far at most to bring one more of its edges into line.
+const SNAP: f64 = 12.0
+/// Bends with no node in line with them move this far at most to bring an edge into line.
+const BEND_SNAP: f64 = 24.0
+
+/// The nodes in line with each other move as one block.
+struct Blocks { of: Vec<u64>, members: Vec<Vec<u64>> }
+
+fn Blocks.join(mut b: Blocks, x: u64, y: u64) {
+    let keep = b.of[x]
+    let drop = b.of[y]
+    if keep == drop { return }
+    if b.members[keep].len() < b.members[drop].len() {
+        keep = b.of[y]
+        drop = b.of[x]
+    }
+    let moved = b.members[drop].clone()
+    for v in moved {
+        b.of[v] = keep
+        b.members[keep].push(v)
+    }
+    b.members[drop] = []
+}
+
+/// Whether every node of a block can move by `shift` and keep its room from those beside it.
+priv fn block_fits(g: Graph, opt: LayeredOptions, xs: [f64], blocks: Blocks, id: u64, shift: f64) -> bool {
+    for v in blocks.members[id] {
+        let s = g.layer_start[g.rank[v]]
+        let i = s + g.pos[v]
+        if i > s {
+            let u = g.order[i - 1]
+            if blocks.of[u] != id && xs[v] + shift - xs[u] < half_room(g, opt, v) + half_room(g, opt, u) - 0.01 { return false }
+        }
+        if i + 1 < g.layer_start[g.rank[v] + 1] {
+            let u = g.order[i + 1]
+            if blocks.of[u] != id && xs[u] - xs[v] - shift < half_room(g, opt, v) + half_room(g, opt, u) - 0.01 { return false }
+        }
+    }
+    true
+}
+
+/// An edge from one point that is held in place to the next.
+@derive(Copy)
+struct Run { a: u64, b: u64, from_dx: f64, to_dx: f64 }
+
+fn Run.off(r: Run, xs: [f64]) -> f64 { xs[r.b] + r.to_dx - xs[r.a] - r.from_dx }
+
+/// Brings edges that are nearly straight into line, by moving a node or bend a little across the flow along with everything it is in
+/// line with already, where the nodes beside them leave room. What is in line stays in line, so each move leaves one more edge
+/// straight.
+fn snap(g: Graph, mut xs: Vec<f64>, opt: LayeredOptions) {
+    let runs: Vec<Run> = []
+    for e in 0..g.from.len() {
+        let a = g.from[e]
+        if g.kind[a] == Kind.Dummy && g.empty[g.rank[a]] { continue }
+        let f = follow(g, e, Side.Below)
+        runs.push(Run { a, b: g.to[f], from_dx: g.from_dx[e], to_dx: g.to_dx[f] })
+    }
+    let blocks = Blocks { of: [], members: [] }
+    for i in 0..g.n {
+        blocks.of.push(i)
+        blocks.members.push([i])
+    }
+    let near: Vec<(f64, u64)> = []
+    for k in 0..runs.len() {
+        let d = runs[k].off(xs).abs()
+        if d < 0.01 { blocks.join(runs[k].a, runs[k].b) } else if d <= BEND_SNAP { near.push((d, k)) }
+    }
+    near.sort_by { a, b => compare(a.0, b.0) }
+    for (_, k) in near {
+        let run = runs[k]
+        let d = run.off(xs)
+        if d.abs() < 0.01 {
+            blocks.join(run.a, run.b)
+            continue
+        }
+        let upper = blocks.of[run.a]
+        let lower = blocks.of[run.b]
+        if d.abs() > BEND_SNAP || upper == lower { continue }
+        // The smaller of the two blocks moves, if it can; else the other.
+        let upper_first = blocks.members[upper].len() <= blocks.members[lower].len()
+        for id in [if upper_first { upper } else { lower }, if upper_first { lower } else { upper }] {
+            let shift = if id == upper { d } else { -d }
+            if d.abs() > SNAP && blocks.members[id].any({ v => g.kind[v] != Kind.Dummy }) { continue }
+            if !block_fits(g, opt, xs, blocks, id, shift) { continue }
+            for v in blocks.members[id] { xs[v] += shift }
+            blocks.join(run.a, run.b)
+            break
+        }
+    }
+}
+
+/// Moves the bends in ranks that hold only bends onto the straight line between the nearest points of their edges that are held in
+/// place, and marks the ones that can be left out of the route. `sep` is the room kept between the bends of twin edges, or 0 to
+/// leave those out as well.
+fn straighten(g: Graph, mut xs: Vec<f64>, bends: [Bends], sep: f64, mut on_line: Vec<bool>) {
+    let want: Vec<f64> = std.Vec.filled(g.n, 0.0)
+    // The points that each bend's edge runs between, across the ranks that hold only bends.
+    let from: Vec<f64> = std.Vec.filled(g.n, 0.0)
+    let to: Vec<f64> = std.Vec.filled(g.n, 0.0)
+    for b in bends {
+        let d = b.first
+        while d < b.end {
+            if !g.empty[g.rank[d]] {
+                d += 1
+                continue
+            }
+            let last = d
+            while last + 1 < b.end && g.empty[g.rank[last + 1]] { last += 1 }
+            let x0 = g.point_at(xs, g.up(d), Side.Above)
+            let x1 = g.point_at(xs, g.down(last), Side.Below)
+            let steps = (last - d + 2).to_f64()
+            for k in d..last + 1 {
+                want[k] = x0 + (x1 - x0) * (k - d + 1).to_f64() / steps
+                from[k] = x0
+                to[k] = x1
+            }
+            d = last + 1
+        }
+    }
+    // Nothing in such a rank is in a bend's way, so each one goes onto its line and out of the route. Only twins stay: bends of edges
+    // that run between the same two points, which would otherwise be drawn as one. They take places a little apart, around the line.
+    for r in 1..g.max_rank {
+        if !g.empty[r] { continue }
+        let row = g.layer(r)
+        row.sort_by { a, b => if from[a] != from[b] { compare(from[a], from[b]) } else if to[a] != to[b] { compare(to[a], to[b]) } else { a.cmp(b) } }
+        let i: u64 = 0
+        while i < row.len() {
+            let twins: Vec<u64> = []
+            let j = i
+            while j < row.len() && (from[row[j]] - from[row[i]]).abs() < TWIN && (to[row[j]] - to[row[i]]).abs() < TWIN {
+                twins.push(row[j])
+                j += 1
+            }
+            // The twins keep the order the rank gave them, so that two edges do not swap sides on the way.
+            twins.sort_by { a, b => g.pos[a].cmp(g.pos[b]) }
+            for k in 0..twins.len() {
+                xs[twins[k]] = want[twins[k]] + (k.to_f64() - (twins.len() - 1).to_f64() / 2.0) * sep
+                if twins.len() == 1 || sep == 0.0 { on_line[twins[k]] = true }
+            }
+            i = j
+        }
+    }
+}
+
+/// In a rank that holds labels and bends but no nodes, a bend is there to take its edge straight through between the labels. Where the
+/// edge would pass clear of every label anyway, the bend is left out, and the edge turns in the whole height between the ranks on
+/// either side.
+fn past_labels(g: Graph, mut xs: Vec<f64>, bends: [Bends], clear: f64, mut on_line: Vec<bool>) {
+    let labelled: Vec<bool> = std.Vec.filled(g.max_rank + 1, false)
+    for r in 1..g.max_rank {
+        let labels = false
+        let others = false
+        for i in g.layer_start[r]..g.layer_start[r + 1] {
+            let kind = g.kind[g.order[i]]
+            if kind == Kind.Label { labels = true } else if kind != Kind.Dummy { others = true }
+        }
+        labelled[r] = labels && !others
+    }
+    for b in bends {
+        for d in b.first..b.end {
+            let r = g.rank[d]
+            if g.kind[d] != Kind.Dummy || !labelled[r] { continue }
+            // The points on either side that the edge is held at, past any bends already left out.
+            let first = d
+            let last = d
+            while first > b.first && on_line[first - 1] { first -= 1 }
+            while last + 1 < b.end && on_line[last + 1] { last += 1 }
+            let from = g.point_at(xs, g.up(first), Side.Above)
+            let to = g.point_at(xs, g.down(last), Side.Below)
+            let lo = geo.js.min(from, to) - clear
+            let hi = geo.js.max(from, to) + clear
+            let free = true
+            for i in g.layer_start[r]..g.layer_start[r + 1] {
+                let label = g.order[i]
+                let half = g.width[label] / 2.0
+                if g.kind[label] == Kind.Label && xs[label] + half > lo && xs[label] - half < hi { free = false }
+            }
+            if !free { continue }
+            on_line[d] = true
+            // The bends left out between the two points lie on the line between them.
+            let steps = (last - first + 2).to_f64()
+            for k in first..last + 1 { xs[k] = from + (to - from) * (k - first + 1).to_f64() / steps }
+        }
+    }
+}

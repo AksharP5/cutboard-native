@@ -1,0 +1,65 @@
+/// Titles of groups, kept clear of the edges that enter there. Port of Pele's `svg/cluster.ts`.
+namespace mermaid
+
+/// The x of every route point, by its rounded y: the edges that cross a cluster's top border.
+struct Crossings { at: Map<i64, Vec<f64>> }
+
+fn Crossings.mark(mut c: Crossings, route: [f64]) {
+    for k in 0..route.len() / 3 {
+        let key = geo.js.round(route[3 * k + 1]).to_i64()
+        let list = c.at.lookup(key) ?? []
+        list.push(route[3 * k])
+        c.at.insert(key, list)
+    }
+}
+
+/// Where edges cross the top border of a cluster, between its corners.
+priv fn crossed_at(crossings: Crossings, c: CNode) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let left = c.x - c.w / 2.0
+    for x in crossings.at.lookup(geo.js.round(c.y - c.h / 2.0).to_i64()) ?? [] { if x > left && x < left + c.w { out.push(x) } }
+    out
+}
+
+/// Picks where a cluster title sits along the top edge so that edges entering there do not cross it.
+fn cluster_title_x(c: CNode, width: f64, crossings: Crossings, pad: f64) -> f64 {
+    if width == 0.0 { return c.x }
+    let left = c.x - c.w / 2.0
+    let half = width / 2.0
+    let candidates: [f64; 3] = [left + pad - 6.0 + half, c.x, left + c.w - pad + 6.0 - half]
+    let xs = crossed_at(crossings, c)
+    let best = candidates[0]
+    let best_gap: f64 = -1.0
+    for x in candidates {
+        let gap = std.f64.INFINITY
+        for cx in xs { gap = geo.js.min(gap, (cx - x).abs() - half) }
+        if gap >= 6.0 { return x }
+        if gap > best_gap + 0.5 {
+            best_gap = gap
+            best = x
+        }
+    }
+    best
+}
+
+/// Whether an edge that enters at the top runs through a title placed at `x`.
+fn title_crossed(c: CNode, width: f64, x: f64, crossings: Crossings) -> bool {
+    if width <= 0.0 { return false }
+    for cx in crossed_at(crossings, c) { if (cx - x).abs() < width / 2.0 + 4.0 { return true } }
+    false
+}
+
+/// A title that an edge runs through, to be drawn over the edges: the text, on an outline in the color of the cluster behind it, so that
+/// only the line is seen to stop short of the letters. `nodes` and `index` find how many clusters deep the title is, each of which
+/// tints the background.
+fn struck_title(label: Label, x: f64, y: f64, attrs: str, id: str, nodes: [CNode], index: u64) -> str {
+    let depth: u64 = 1
+    let p = nodes[index].parent
+    while p != NONE && depth < 8 {
+        depth += 1
+        p = nodes[p].parent
+    }
+    // Each cluster is half its fill over what is behind it.
+    let fill = "color-mix(in srgb,var(--_a) ${num(100.0 * (1.0 - std.f64.pow(0.5, depth.to_f64())))}%,var(--_bg))"
+    "<g class=\"pele-cluster-title\" data-id=\"$id\">${label_svg(label, x, y, " fill=\"none\" stroke=\"$fill\" stroke-width=\"5\" stroke-linejoin=\"round\"")}${label_svg(label, x, y, attrs)}</g>"
+}

@@ -1,0 +1,178 @@
+/// Khmer and Myanmar. Ports of `hb-ot-shaper-khmer.cc` and `hb-ot-shaper-myanmar.cc`.
+namespace typeface
+
+priv const KHMER_LAST_STAGE: u32 = 3
+priv const MYANMAR_LAST_STAGE: u32 = 7
+
+priv const KHMER_PREF: u32 = 16
+priv const KHMER_BLWF: u32 = 32
+priv const KHMER_ABVF: u32 = 64
+priv const KHMER_PSTF: u32 = 128
+priv const KHMER_CFAR: u32 = 256
+
+priv const CAT_VBLW: u32 = 21
+priv const CAT_VPRE: u32 = 22
+priv const CAT_AS: u32 = 32
+priv const CAT_MR: u32 = 36
+priv const CAT_VS: u32 = 40
+
+/// Kinds of syllables in both grammars; the third holds no letters of the script.
+priv const SYLLABLE_BROKEN: u32 = 1
+priv const SYLLABLE_OTHER: u32 = 2
+
+priv fn push_khmer_features(mut features: Vec<Feature>) {
+    push_syllable_feature(mut features, b"locl", MASK_ALL, 2, false, false)
+    push_syllable_feature(mut features, b"ccmp", MASK_ALL, 2, false, false)
+    let mask = KHMER_PREF
+    for name in [b"pref", b"blwf", b"abvf", b"pstf", b"cfar"] {
+        push_syllable_feature(mut features, name, mask, 2, true, true)
+        mask = mask << 1
+    }
+    for name in [b"pres", b"abvs", b"blws", b"psts"] {
+        features.push(Feature { tag: tag(name), stage: KHMER_LAST_STAGE, manual_zwj: true, manual_zwnj: true })
+    }
+}
+
+/// Vowel signs around a letter are its left part and themselves without it.
+priv fn khmer_decompose(cp: u32) -> Option<(u32, u32)> {
+    if cp is 0x17BE | 0x17BF | 0x17C0 | 0x17C4 | 0x17C5 { .Some((0x17C1, cp)) } else { decompose_pair(cp) }
+}
+
+priv fn shape_khmer(d: [u8], mut f: Face, mut b: Buffer, plan: Plan) {
+    for g in mut b.glyphs { g.category = range_value(INDIC_STARTS, INDIC_VALUES, g.cp) & 255 }
+    run_stages(d, f, mut b, plan, 0, 1)
+    let grammar = Grammar { columns: KHMER_COLUMNS, accepts: KHMER_ACCEPTS, states: KHMER_STATES, width: KHMER_WIDTH }
+    find_syllables(mut b, grammar, std.u32.MAX, false)
+    insert_dotted_circles(d, mut f, mut b, SYLLABLE_BROKEN, CAT_CIRCLE, .None, 0)
+    let start: u64 = 0
+    while start < b.glyphs.len() {
+        let end = syllable_end(b, start)
+        if b.glyphs[start].syllable & 15 != SYLLABLE_OTHER { order_khmer(mut b, start, end) }
+        start = end
+    }
+    run_stages(d, f, mut b, plan, 2, KHMER_LAST_STAGE)
+}
+
+priv fn order_khmer(mut b: Buffer, start: u64, end: u64) {
+    for i in start + 1..end { b.glyphs[i].mask = b.glyphs[i].mask | KHMER_BLWF | KHMER_ABVF | KHMER_PSTF }
+    let subscripts: u64 = 0
+    for i in start + 1..end {
+        let category = b.glyphs[i].category
+        if category == CAT_H && subscripts <= 2 && i + 1 < end {
+            subscripts += 1
+            if b.glyphs[i + 1].category != CAT_RA { continue }
+            // A subscript ro is drawn before the letter.
+            for j in i..i + 2 { b.glyphs[j].mask = b.glyphs[j].mask | KHMER_PREF }
+            b.merge_clusters(start, i + 2)
+            b.shift(i, start)
+            b.shift(i + 1, start + 1)
+            for j in i + 2..end { b.glyphs[j].mask = b.glyphs[j].mask | KHMER_CFAR }
+            subscripts = 2
+        } else if category == CAT_VPRE {
+            b.merge_clusters(start, i + 1)
+            b.shift(i, start)
+        }
+    }
+}
+
+priv fn push_myanmar_features(mut features: Vec<Feature>) {
+    push_syllable_feature(mut features, b"locl", MASK_ALL, 2, false, false)
+    push_syllable_feature(mut features, b"ccmp", MASK_ALL, 2, false, false)
+    let stage: u32 = 3
+    for name in [b"rphf", b"pref", b"blwf", b"pstf"] {
+        push_syllable_feature(mut features, name, MASK_ALL, stage, true, false)
+        stage += 1
+    }
+    for name in [b"pres", b"abvs", b"blws", b"psts"] {
+        features.push(Feature { tag: tag(name), stage: MYANMAR_LAST_STAGE, manual_zwj: true })
+    }
+}
+
+priv fn shape_myanmar(d: [u8], mut f: Face, mut b: Buffer, plan: Plan) {
+    for g in mut b.glyphs {
+        g.category = range_value(INDIC_STARTS, INDIC_VALUES, g.cp) & 255
+        g.position = 0
+    }
+    run_stages(d, f, mut b, plan, 0, 1)
+    let grammar = Grammar {
+        columns: MYANMAR_COLUMNS, accepts: MYANMAR_ACCEPTS, states: MYANMAR_STATES, width: MYANMAR_WIDTH
+    }
+    find_syllables(mut b, grammar, std.u32.MAX, false)
+    run_stages(d, f, mut b, plan, 2, 2)
+    insert_dotted_circles(d, mut f, mut b, SYLLABLE_BROKEN, CAT_CIRCLE, .None, 0)
+    let start: u64 = 0
+    while start < b.glyphs.len() {
+        let end = syllable_end(b, start)
+        if b.glyphs[start].syllable & 15 != SYLLABLE_OTHER { order_myanmar(mut b, start, end) }
+        start = end
+    }
+    run_stages(d, f, mut b, plan, 3, MYANMAR_LAST_STAGE)
+}
+
+priv fn order_myanmar(mut b: Buffer, start: u64, end: u64) {
+    let has_reph = start + 3 <= end && b.glyphs[start].category == CAT_RA && b.glyphs[start + 1].category == CAT_AS
+        && b.glyphs[start + 2].category == CAT_H
+    let limit = if has_reph { start + 3 } else { start }
+    let base = start
+    for i in limit..end {
+        if b.glyphs[i].is_consonant() && b.glyphs[i].category != CAT_CM {
+            base = i
+            break
+        }
+    }
+    for i in start..limit { b.glyphs[i].position = POS_AFTER_MAIN }
+    for i in limit..base { b.glyphs[i].position = POS_PRE_C }
+    let first = std.num.max(limit, base)
+    if first < end { b.glyphs[first].position = POS_BASE_C }
+    let place = POS_AFTER_MAIN
+    for i in first + 1..end {
+        let category = b.glyphs[i].category
+        let position = place
+        if category == CAT_MR {
+            position = POS_PRE_C
+        } else if category == CAT_VPRE {
+            position = POS_PRE_M
+        } else if category == CAT_VS {
+            position = b.glyphs[i - 1].position
+        } else if place == POS_AFTER_MAIN && category == CAT_VBLW {
+            place = POS_BELOW_C
+            position = place
+        } else if place == POS_BELOW_C && category == CAT_A {
+            position = POS_BEFORE_SUB
+        } else if place == POS_BELOW_C && category != CAT_VBLW {
+            place = POS_AFTER_SUB
+            position = place
+        }
+        b.glyphs[i].position = position
+    }
+    for i in start + 1..end {
+        let j = i
+        while j > start && b.glyphs[j - 1].position > b.glyphs[i].position { j -= 1 }
+        if j < i {
+            b.merge_clusters(j, i + 1)
+            b.shift(i, j)
+        }
+    }
+    turn_left_signs(mut b, start, end)
+}
+
+/// Several left vowel signs are stored first to last but drawn from the letter outwards.
+priv fn turn_left_signs(mut b: Buffer, start: u64, end: u64) {
+    let first = end
+    let last = end
+    for i in start..end {
+        if b.glyphs[i].position == POS_PRE_M {
+            if first == end { first = i }
+            last = i
+        }
+    }
+    if first >= last { return }
+    b.reverse_range(first, last + 1)
+    let from = first
+    for j in first..last + 1 {
+        if b.glyphs[j].category == CAT_VPRE {
+            b.reverse_range(from, j + 1)
+            from = j + 1
+        }
+    }
+}

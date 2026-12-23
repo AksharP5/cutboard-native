@@ -1,0 +1,194 @@
+/// Where each node stands across the flow. Port of `position` in Pele's `layout/layered.ts`.
+namespace mermaid
+
+/// Half the room a node, bend or port takes across the flow, with its share of the gap beside it. A port on a group's border is a point
+/// that an edge passes through, and needs no more than a bend.
+fn half_room(g: Graph, opt: LayeredOptions, v: u64) -> f64 { g.width[v] / 2.0 + (if g.kind[v] == Kind.Node { opt.node_sep } else { opt.edge_sep }) / 2.0 }
+
+/// Puts the neighbours of each node in left-to-right order, so the medians can be read off directly.
+priv fn sort_neighbours(mut g: Graph) {
+    for v in 0..g.n {
+        for side in [Side.Below, Side.Above] {
+            let ids = g.at_side(v, side)
+            if ids.len() < 2 { continue }
+            let far = if side == Side.Below { Side.Below } else { Side.Above }
+            ids.sort_by { a, b =>
+                let x = g.pos[g.node_at(a, far)]
+                let y = g.pos[g.node_at(b, far)]
+                if x != y { x.cmp(y) } else { a.cmp(b) }
+            }
+            for k in 0..ids.len() { if side == Side.Below { g.succ[g.succ_start[v] + k] = ids[k] } else { g.pred[g.pred_start[v] + k] = ids[k] } }
+        }
+    }
+}
+
+/// Marks the segments that would cross one between two bends; those keep to their line.
+priv fn mark_conflicts(g: Graph) -> Vec<bool> {
+    let conflict: Vec<bool> = std.Vec.filled(g.from.len(), false)
+    for r in 1..g.max_rank + 1 {
+        let s = g.layer_start[r]
+        let end = g.layer_start[r + 1]
+        let k0: u64 = 0
+        let scan = s
+        for i in s..end {
+            let v = g.order[i]
+            let inner = NONE
+            if is_dummy(g.kind[v]) && is_dummy(g.kind[g.from[g.up(v)]]) { inner = g.from[g.up(v)] }
+            if inner == NONE && i != end - 1 { continue }
+            let k1 = if inner != NONE { g.pos[inner] } else { s - g.layer_start[r - 1] }
+            for j in scan..i + 1 {
+                let w = g.order[j]
+                for k in g.pred_start[w]..g.pred_start[w + 1] {
+                    let e = g.pred[k]
+                    let up = g.pos[g.from[e]]
+                    if (up < k0 || k1 < up) && !(is_dummy(g.kind[w]) && is_dummy(g.kind[g.from[e]])) { conflict[e] = true }
+                }
+            }
+            scan = i + 1
+            k0 = k1
+        }
+    }
+    conflict
+}
+
+/// Nodes that are to stand in line, as chains: the root of each, the next in its chain, and how far each is from its root, so that
+/// aligned edges meet at their attachment points.
+struct Chains { root: Vec<u64>, next: Vec<u64>, shift: Vec<f64> }
+
+/// Aligns each node with a median neighbour in the rank above, or below, from the left or from the right.
+priv fn align_chains(g: Graph, conflict: [bool], up: bool, right: bool) -> Chains {
+    let c = Chains { root: [], next: [], shift: std.Vec.filled(g.n, 0.0) }
+    for i in 0..g.n {
+        c.root.push(i)
+        c.next.push(i)
+    }
+    for step in 0..g.max_rank + 1 {
+        let r = if up { step } else { g.max_rank - step }
+        let s = g.layer_start[r]
+        let count = g.layer_start[r + 1] - s
+        let previous: i64 = -1
+        for i in 0..count {
+            let v = g.order[if right { s + count - 1 - i } else { s + i }]
+            let from = if up { g.pred_start[v] } else { g.succ_start[v] }
+            let d = (if up { g.pred_start[v + 1] } else { g.succ_start[v + 1] }) - from
+            if d == 0 { continue }
+            let beside = if up { r - 1 } else { r + 1 }
+            let last = g.layer_start[beside + 1] - g.layer_start[beside] - 1
+            let lo = from + (d - 1) / 2
+            let hi = from + d / 2
+            for pass in 0..2 {
+                if pass == 1 && lo == hi { break }
+                let at = if (pass == 0) != right { lo } else { hi }
+                let e = if up { g.pred[at] } else { g.succ[at] }
+                let w = if up { g.from[e] } else { g.to[e] }
+                let place = (if right { last - g.pos[w] } else { g.pos[w] }).to_i64()
+                if c.next[v] == v && previous < place && !conflict[e] {
+                    c.next[w] = v
+                    c.root[v] = c.root[w]
+                    c.next[v] = c.root[v]
+                    c.shift[v] = c.shift[w] + (if up { g.from_dx[e] - g.to_dx[e] } else { g.to_dx[e] - g.from_dx[e] })
+                    previous = place
+                }
+            }
+        }
+    }
+    c
+}
+
+/// Places every chain as near its neighbours as the gaps let it.
+priv fn place_chains(g: Graph, c: Chains, gap: [f64], right: bool) -> Vec<f64> {
+    let from: Vec<u64> = []
+    let to: Vec<u64> = []
+    let apart: Vec<f64> = []
+    let start: Vec<u64> = std.Vec.filled(g.n + 1, 0)
+    let waiting: Vec<u64> = std.Vec.filled(g.n, 0)
+    for r in 0..g.max_rank + 1 {
+        for i in g.layer_start[r] + 1..g.layer_start[r + 1] {
+            let a = if right { g.order[i] } else { g.order[i - 1] }
+            let b = if right { g.order[i - 1] } else { g.order[i] }
+            let sep = gap[a] + gap[b]
+            from.push(c.root[a])
+            to.push(c.root[b])
+            apart.push(if right { sep - c.shift[a] + c.shift[b] } else { sep + c.shift[a] - c.shift[b] })
+            waiting[c.root[b]] += 1
+            start[c.root[a] + 1] += 1
+        }
+    }
+    running_total(mut start)
+    let fill = start.clone()
+    let out: Vec<u64> = std.Vec.filled(from.len(), 0)
+    for e in 0..from.len() {
+        out[fill[from[e]]] = e
+        fill[from[e]] += 1
+    }
+    let x: Vec<f64> = std.Vec.filled(g.n, 0.0)
+    let topo: Vec<u64> = []
+    for i in 0..g.n { if c.root[i] == i && waiting[i] == 0 { topo.push(i) } }
+    let q: u64 = 0
+    while q < topo.len() {
+        let v = topo[q]
+        q += 1
+        for k in start[v]..start[v + 1] {
+            let e = out[k]
+            let w = to[e]
+            if x[v] + apart[e] > x[w] { x[w] = x[v] + apart[e] }
+            waiting[w] -= 1
+            if waiting[w] == 0 { topo.push(w) }
+        }
+    }
+    for back in 0..topo.len() {
+        let v = topo[topo.len() - 1 - back]
+        let least = std.f64.INFINITY
+        for k in start[v]..start[v + 1] {
+            let e = out[k]
+            let place = x[to[e]] - apart[e]
+            if place < least { least = place }
+        }
+        if least != std.f64.INFINITY && least > x[v] { x[v] = least }
+    }
+    let xs: Vec<f64> = []
+    for i in 0..g.n { xs.push((if right { -x[c.root[i]] } else { x[c.root[i]] }) + c.shift[i]) }
+    xs
+}
+
+/// Brandes-Köpf horizontal coordinate assignment: four aligned layouts, balanced.
+fn position(mut g: Graph, opt: LayeredOptions) -> Vec<f64> {
+    let gap: Vec<f64> = []
+    for i in 0..g.n { gap.push(half_room(g, opt, i)) }
+    sort_neighbours(mut g)
+    let conflict = mark_conflicts(g)
+    let results: Vec<Vec<f64>> = []
+    let mins: Vec<f64> = []
+    let maxs: Vec<f64> = []
+    let narrowest: u64 = 0
+    let least = std.f64.INFINITY
+    for variant in 0..4 {
+        let right = variant % 2 == 1
+        let xs = place_chains(g, align_chains(g, conflict, variant < 2, right), gap, right)
+        let lo = std.f64.INFINITY
+        let hi = std.f64.NEG_INFINITY
+        for i in 0..g.n {
+            let half = g.width[i] / 2.0
+            if xs[i] - half < lo { lo = xs[i] - half }
+            if xs[i] + half > hi { hi = xs[i] + half }
+        }
+        mins.push(lo)
+        maxs.push(hi)
+        if hi - lo < least {
+            least = hi - lo
+            narrowest = variant
+        }
+        results.push(xs)
+    }
+    for k in 0..4 {
+        let delta = if k % 2 == 0 { mins[narrowest] - mins[k] } else { maxs[narrowest] - maxs[k] }
+        if delta != 0.0 { for i in 0..g.n { results[k][i] += delta } }
+    }
+    let out: Vec<f64> = []
+    for i in 0..g.n {
+        let four: [f64; 4] = [results[0][i], results[1][i], results[2][i], results[3][i]]
+        four.sort_by { a, b => compare(a, b) }
+        out.push((four[1] + four[2]) / 2.0)
+    }
+    out
+}
