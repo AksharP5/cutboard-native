@@ -6,7 +6,7 @@ namespace model
 priv const MAX_LINEAR_SIZE: f64 = 75_000.0
 
 /// `restoreElement`, in place. False when the element cannot be kept: the old selection element, an unknown type or a
-/// `font` that is no text. `targets` hold what legacy arrow bindings name.
+/// `font`, link or list of bound ids that is something else entirely. `targets` hold what legacy arrow bindings name.
 priv fn restore_element(
     mut e: Element, targets: Scene, existing: Scene, delete_invisible: bool, mut env: Env,
 ) -> bool needs { RestoreGeometry } {
@@ -17,8 +17,9 @@ priv fn restore_element(
         was_draw = true
     }
     let present = present_keys(e)
+    if is_beyond_repair(e, present) { return false }
     match e.ty {
-        .Text => return restore_text(mut e, present, delete_invisible, mut env)
+        .Text => restore_text(mut e, present, delete_invisible, mut env)
         .Freedraw => {
             restore_freedraw_points(mut e)
             restore_base(mut e, present, mut env)
@@ -60,6 +61,18 @@ priv fn restore_element(
         _ => restore_base(mut e, present, mut env)
     }
     true
+}
+
+/// Values upstream's migrations throw on, which drops the element.
+priv fn is_beyond_repair(e: Element, present: u64) -> bool {
+    if given(e, present, KEY_LINK) is .Truthy && e.link.is_none() { return true }
+    if extra_value(e, "boundElementIds") is .Some(ids) {
+        if !is_falsy(ids) && !ids.is_array() { return true }
+    }
+    if e.ty is .Text {
+        if extra_value(e, "font") is .Some(font) { return !font.is_str() }
+    }
+    false
 }
 
 /// Freehand lines were called "draw" and had the properties of a line.
@@ -151,13 +164,13 @@ priv fn restore_bound_elements(mut e: Element, present: u64) {
     if lacks(mut e, present, KEY_BOUND_ELEMENTS, .Nullish) { e.bound_elements = .Some([]) }
 }
 
-priv fn restore_text(mut e: Element, present: u64, delete_invisible: bool, mut env: Env) -> bool {
+priv fn restore_text(mut e: Element, present: u64, delete_invisible: bool, mut env: Env) {
     let _ = take_extra(mut e, "rawText")
     let sized = given(e, present, KEY_FONT_SIZE) is .Truthy | .Falsy && e.raw_field(KEY_FONT_SIZE).is_none()
     let font_size = if sized { e.font_size } else { DEFAULT_FONT_SIZE }
     let default_family = false
     if extra_value(e, "font") is .Some(font) {
-        let .Some(value) = font.as_str() else { return false }
+        let value = font.as_str() ?? ""
         let parts = value.split(" ")
         let size = js_parse_float(parts[0])
         font_size = if std.f64.is_finite(size) { size } else { DEFAULT_FONT_SIZE }
@@ -203,7 +216,6 @@ priv fn restore_text(mut e: Element, present: u64, delete_invisible: bool, mut e
         e.is_deleted = true
         bump_version(mut e, mut env)
     }
-    true
 }
 
 /// Texts from before `lineHeight` keep the height they were drawn with.
