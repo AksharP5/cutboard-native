@@ -1,0 +1,69 @@
+namespace typeface
+
+@derive(Copy)
+priv struct Sums { contours: f64 = 0.0, edges: f64 = 0.0, area: f64 = 0.0, x: f64 = 0.0, y: f64 = 0.0, squares: f64 = 0.0 }
+
+/// Order-dependent sums over an outline's edges, the same wherever on a contour one starts.
+priv fn sums_of(path: geo.Path) -> Sums {
+    let s = Sums {}
+    let start = geo.pt(0.0, 0.0)
+    let at = start
+    for seg in path.segs {
+        match seg {
+            .Move(p) => {
+                s.contours += 1.0
+                start = p
+                at = p
+            }
+            .Line(p) => add_edge(mut s, mut at, [p])
+            .Quad { c, p } => add_edge(mut s, mut at, [c, p])
+            .Cubic { c1, c2, p } => add_edge(mut s, mut at, [c1, c2, p])
+            .Close => add_edge(mut s, mut at, [start])
+        }
+    }
+    s
+}
+
+priv fn add_edge(mut s: Sums, mut at: geo.Point, points: [geo.Point]) {
+    if points.len() == 1 && points[0].x == at.x && points[0].y == at.y { return }
+    s.edges += 1.0
+    for p in points {
+        s.area += at.x * p.y - p.x * at.y
+        s.x += p.x
+        s.y += p.y
+        s.squares += p.x * p.x + 3.0 * p.y * p.y
+        at = p
+    }
+}
+
+test "outlines have the curves FreeType reads" {
+    provide { std.sys.SystemFs } {
+        let doc = std.json.Doc.parse(fixture("outlines")?)?
+        let report = Report {}
+        let seen: u64 = 0
+        let root = doc.root()
+        for i in 0..root.len() {
+            let group = item(root, i)?
+            let name = text_of(field(group, "font")?)
+            let d = std.sys.Fs.read(if name.is_empty() { "assets/fonts/bundled.ttc" } else { "app/typeface/fixtures/${name}" })?
+            let f = Face { file: 0, index: num(group, "face").to_u32() }
+            f.open(d)
+            let glyphs = field(group, "glyphs")?
+            for j in 0..glyphs.len() {
+                let row = item(glyphs, j)?
+                let v: Vec<f64> = []
+                for k in 0..row.len() { v.push(number_of(item(row, k)?)) }
+                let s = sums_of(glyph_outline(d, f, v[0].to_u32()))
+                seen += 1
+                let got = [s.contours, s.edges, s.area, s.x, s.y, s.squares]
+                for k in 0..6 {
+                    if (got[k] - v[k + 1]).abs() > 0.01 + v[k + 1].abs() * 1.0e-9 {
+                        note(mut report, "${name} face ${f.index} glyph ${v[0]} sum ${k}: ${got[k]}, not ${v[k + 1]}")
+                        break
+                    }
+                }
+            }
+        }
+        assert "${report.wrong} of ${seen}${report.sample}" == "0 of ${seen}"
+    }
+}

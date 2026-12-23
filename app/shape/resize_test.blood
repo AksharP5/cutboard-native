@@ -1,0 +1,110 @@
+/// Port of `element/src/resizeTest.ts`: what a pointer position would grab, and the cursor to show there.
+namespace shape
+
+priv fn box_includes(b: Box, p: geo.Point) -> bool { p.x >= b.x && p.x <= b.x + b.width && p.y >= b.y && p.y <= b.y + b.height }
+
+priv fn handle_at(handles: TransformHandles, p: geo.Point, but_rotation: bool) -> Option<TransformHandle> {
+    for h in TRANSFORM_HANDLES {
+        if but_rotation && h is .Rotation { continue }
+        if handles.get(h) is .Some(b) {
+            if box_includes(b, p) { return .Some(h) }
+        }
+    }
+    .None
+}
+
+/// The border of the box, grown by `spacing`, that `p` is on.
+priv fn border_at(c: Coords, angle: f64, spacing: f64, threshold: f64, p: geo.Point) -> Option<TransformHandle> {
+    let spin = rotation(c.center(), angle)
+    let top_left = spin.apply(geo.pt(c.x1 - spacing, c.y1 - spacing))
+    let top_right = spin.apply(geo.pt(c.x2 + spacing, c.y1 - spacing))
+    let bottom_left = spin.apply(geo.pt(c.x1 - spacing, c.y2 + spacing))
+    let bottom_right = spin.apply(geo.pt(c.x2 + spacing, c.y2 + spacing))
+    if geo.point_on_line_segment(p, geo.line_segment(top_left, top_right), threshold) { return .Some(.N) }
+    if geo.point_on_line_segment(p, geo.line_segment(top_right, bottom_right), threshold) { return .Some(.E) }
+    if geo.point_on_line_segment(p, geo.line_segment(bottom_right, bottom_left), threshold) { return .Some(.S) }
+    if geo.point_on_line_segment(p, geo.line_segment(bottom_left, top_left), threshold) { return .Some(.W) }
+    .None
+}
+
+/// The handle or side of a selected element at `p`.
+pub fn resize_test(
+    e: model.Element,
+    scene: model.Scene,
+    state: model.AppState,
+    p: geo.Point,
+    zoom: f64,
+    pointer: model.PointerType,
+) -> Option<TransformHandle> {
+    if !state.selected_element_ids.contains(e.id) { return .None }
+    let handles = get_transform_handles(e, scene, zoom, pointer)
+    if handles.get(.Rotation) is .Some(b) {
+        let cropping = (state.cropping_element_id ?? "") != ""
+        if !cropping && box_includes(b, p) { return .Some(.Rotation) }
+    }
+    let hit = handle_at(handles, p, true)
+    if hit.is_some() { return hit }
+
+    // A line with only two points has no sides to resize from.
+    if e.is_linear() && e.points.len() <= 2 { return .None }
+    let threshold = model.SIDE_RESIZING_THRESHOLD / zoom
+    border_at(get_element_absolute_coords(e, scene), e.angle, if e.ty is .Image { 0.0 } else { threshold }, threshold, p)
+}
+
+@derive(Copy, Eq, Show)
+pub struct GrabbedHandle { pub element: u64, pub handle: TransformHandle }
+
+/// The first of `elements` with a handle at `p`.
+pub fn get_element_with_transform_handle_type(
+    scene: model.Scene,
+    elements: [u64],
+    state: model.AppState,
+    p: geo.Point,
+    zoom: f64,
+    pointer: model.PointerType,
+) -> Option<GrabbedHandle> {
+    for i in elements {
+        if resize_test(scene.elements[i], scene, state, p, zoom, pointer) is .Some(handle) {
+            return .Some(GrabbedHandle { element: i, handle })
+        }
+    }
+    .None
+}
+
+/// The handle or side at `p` of the box around several elements.
+pub fn get_transform_handle_type_from_coords(
+    b: geo.Bounds,
+    p: geo.Point,
+    zoom: f64,
+    pointer: model.PointerType,
+) -> Option<TransformHandle> {
+    let c = Coords { x1: b.x1, y1: b.y1, x2: b.x2, y2: b.y2, cx: (b.x1 + b.x2) / 2.0, cy: (b.y1 + b.y2) / 2.0 }
+    let hit = handle_at(get_transform_handles_from_coords(c, 0.0, zoom, pointer, DEFAULT_OMIT_SIDES), p, false)
+    if hit.is_some() { return hit }
+    let spacing = model.SIDE_RESIZING_THRESHOLD / zoom
+    border_at(c, 0.0, spacing, spacing, p)
+}
+
+/// The CSS cursors `ns-resize`, `nesw-resize`, `ew-resize`, `nwse-resize` and `grab`.
+@derive(Copy, Eq, Show)
+pub enum ResizeCursor { Ns, Nesw, Ew, Nwse, Grab }
+
+priv const TURNING_CURSORS: [ResizeCursor; 4] = [.Ns, .Nesw, .Ew, .Nwse]
+
+/// The two-way cursor for a handle, turned with the element and mirrored with a flipped one.
+pub fn get_cursor_for_resizing_element(e: Option<view model.Element>, handle: TransformHandle) -> Option<ResizeCursor> {
+    if handle is .Rotation { return .Some(.Grab) }
+    let mirrored = if e is .Some(x) { geo.js.sign(x.height) * geo.js.sign(x.width) == -1.0 } else { false }
+    let at: i64 = match handle {
+        .N | .S => 0
+        .W | .E => 2
+        .Nw | .Se => if mirrored { 1 } else { 3 }
+        _ => if mirrored { 3 } else { 1 }
+    }
+    if e is .Some(x) {
+        at = (at + geo.js.round(x.angle / (std.f64.PI / 4.0)).to_i64()) % 4
+        // An angle below zero runs off upstream's list.
+        if at < 0 { return .None }
+    }
+    .Some(TURNING_CURSORS[at.to_u64()])
+}

@@ -1,0 +1,353 @@
+/// Text in containers: how large it may be, where it goes and how the container grows with it. Port of
+/// `element/src/textElement.ts` and `containerCache.ts`. Sticky notes have their own rules in `sticky_note.blood`.
+namespace shape
+
+/// The space between a wedge's ellipse and its label.
+priv const ELLIPSE_ARC_LABEL_GAP: f64 = 8.0
+/// How far from straight up or down a wedge's center line is for its label to be all to the side of it (11.25°).
+priv const ELLIPSE_ARC_LABEL_SIDE_ANGLE: f64 = std.f64.PI / 16.0
+
+pub const DEFAULT_BOUND_TEXT_LABEL_POSITION: f64 = 0.5
+
+/// `originalContainerCache`: how high containers were before their text made them grow, for an editor to shrink them
+/// back to. Its keeper calls `update` with the height `redraw_text_bounding_box` returns, and `forget` for every
+/// container whose size changed in another way, as `handle_bind_text_resize` does upstream.
+pub struct ContainerHeights { priv by_id: Map<str, f64> = Map.new() }
+
+/// `updateOriginalContainerCache`
+pub fn ContainerHeights.update(mut c: ContainerHeights, id: str, height: f64) { c.by_id.insert(id.clone(), height) }
+/// `resetOriginalContainerCache`
+pub fn ContainerHeights.forget(mut c: ContainerHeights, id: str) { let _ = c.by_id.remove(id) }
+/// `getOriginalContainerHeightFromCache`
+pub fn ContainerHeights.get(c: ContainerHeights, id: str) -> Option<f64> { c.by_id.lookup(id) }
+
+/// As much of `e` as placing it needs, at another size.
+priv fn sized(e: model.Element, width: f64, height: f64) -> model.Element {
+    model.Element {
+        ty: e.ty
+        x: e.x
+        y: e.y
+        width
+        height
+        angle: e.angle
+        arc: e.arc
+        font_size: e.font_size
+        text_align: e.text_align
+        vertical_align: e.vertical_align
+        label_position: e.label_position
+    }
+}
+
+/// `redrawTextBoundingBox`: wraps and measures the text again, grows its container if it has to and puts the text in
+/// its place. Returns the height the container grew to.
+pub fn redraw_text_bounding_box(mut scene: model.Scene, text: u64, container: Option<u64>, mut fonts: typeface.Fonts) -> Option<f64> {
+    if container is .Some(c) {
+        if scene.elements[c].ty is .StickyNote {
+            update_sticky_note_layout(mut scene, c, .Some(text), StickyNoteLayoutOptions {}, Set.new(), mut fonts)
+            return .None
+        }
+    }
+    let label = scene.elements.get_view(text) ?? return .None
+    let font = fonts.font(label.font_family, label.font_size)
+    let update = model.ElementUpdate { angle: .Some(label.angle) }
+    let max_width = label.width
+    if container is .Some(c) {
+        update.angle = .Some(get_bound_text_angle(scene.elements[c]))
+        max_width = get_bound_text_max_width(scene.elements[c], label.font_size)
+    }
+    let content = if container.is_some() || !label.auto_resize {
+        typeface.wrap_text(mut fonts, label.original_text, font, max_width)
+    } else {
+        label.text.clone()
+    }
+    let metrics = typeface.measure_text(mut fonts, content, font, label.line_height)
+    let width = if label.auto_resize { metrics.width } else { label.width }
+    update.text = .Some(move content)
+    update.width = .Some(width)
+    update.height = .Some(metrics.height)
+
+    let grown: Option<f64> = .None
+    if container is .Some(c) {
+        let max_height = get_bound_text_max_height(scene.elements[c], label.height)
+        if container_grows_with_bound_text(scene.elements[c]) && metrics.height > max_height {
+            let next = compute_container_dimension_for_bound_text(metrics.height, scene.elements[c].ty)
+            scene.mutate(c, model.ElementUpdate { height: .Some(next) })
+            grown = .Some(next)
+        }
+        if !scene.elements[c].is_ellipse_arc() && metrics.width > max_width {
+            let next = compute_container_dimension_for_bound_text(metrics.width, scene.elements[c].ty)
+            scene.mutate(c, model.ElementUpdate { width: .Some(next) })
+        }
+        let at = compute_bound_text_position(scene.elements[c], sized(scene.elements[text], width, metrics.height))
+        update.x = .Some(at.x)
+        update.y = .Some(at.y)
+    }
+    scene.mutate(text, move update)
+    grown
+}
+
+/// How a container is being resized, for its label to follow (`handleBindTextResize`).
+@derive(Copy)
+pub struct BindTextResize {
+    /// `.None` when no handle is dragged.
+    pub handle: Option<TransformHandle> = .None
+    pub should_maintain_aspect_ratio: bool = false
+    pub should_resize_from_center: bool = false
+    /// Whether the drag has crossed the opposite edge.
+    pub flip_by_y: bool = false
+}
+
+/// `handleBindTextResize`: brings a label in line with its container's new size. An editor that keeps
+/// `ContainerHeights` forgets the container's.
+pub fn handle_bind_text_resize(mut scene: model.Scene, container: u64, resize: BindTextResize, mut fonts: typeface.Fonts) {
+    if scene.elements[container].ty is .StickyNote {
+        let label = bound_text_position_in_scene(scene, container)
+        lay_out_sticky_note(mut scene, container, label, StickyNoteLayoutOptions {}, mut fonts)
+        return
+    }
+    let text = bound_text_position_in_scene(scene, container) ?? return
+    let label = scene.elements.get_view(text) ?? return
+    if label.text == "" { return }
+
+    let height = label.height
+    let update = model.ElementUpdate {}
+    let max_width = get_bound_text_max_width(scene.elements[container], label.font_size)
+    let max_height = get_bound_text_max_height(scene.elements[container], label.height)
+    if resize.should_maintain_aspect_ratio || !(resize.handle is .Some(.N) | .Some(.S)) {
+        let font = fonts.font(label.font_family, label.font_size)
+        let content = typeface.wrap_text(mut fonts, label.original_text, font, max_width)
+        let metrics = typeface.measure_text(mut fonts, content, font, label.line_height)
+        height = metrics.height
+        update.text = .Some(move content)
+        update.width = .Some(metrics.width)
+        update.height = .Some(metrics.height)
+    }
+    if container_grows_with_bound_text(scene.elements[container]) && height > max_height {
+        let next = compute_container_dimension_for_bound_text(height, scene.elements[container].ty)
+        // Crossing the opposite edge swaps the anchor for text-driven growth.
+        let from_top = (resize.handle is .Some(.N) | .Some(.Ne) | .Some(.Nw)) != resize.flip_by_y
+        let anchor: VerticalResizeAnchor = if resize.should_resize_from_center { .Center } else if from_top { .Bottom } else { .Top }
+        let at = get_position_after_height_change(scene.elements[container], next, anchor)
+        scene.mutate(container, model.ElementUpdate { height: .Some(next), x: .Some(at.x), y: .Some(at.y) })
+    }
+    scene.mutate(text, move update)
+    if scene.elements[container].ty is .Arrow { return }
+    let at = compute_bound_text_position(scene.elements[container], scene.elements[text])
+    let _ = scene.mutate(text, model.ElementUpdate { x: .Some(at.x), y: .Some(at.y) })
+}
+
+/// The scene position of an element's label, unless it is deleted.
+pub fn bound_text_position_in_scene(scene: model.Scene, container: u64) -> Option<u64> {
+    let id = model.get_bound_text_element_id(scene.elements[container]) ?? return .None
+    let i = scene.position(id) ?? return .None
+    if scene.elements[i].is_deleted { .None } else { .Some(i) }
+}
+
+/// `computeBoundTextPosition`: the top left corner of a label of this size and alignment.
+pub fn compute_bound_text_position(container: model.Element, label: model.Element) -> geo.Point {
+    if container.ty is .Arrow { return get_bound_text_element_position(container, label) }
+    if container.is_ellipse_arc() { return compute_ellipse_arc_label_position(container, label) }
+    let at = get_container_coords(container)
+    let max_height = get_bound_text_max_height(container, label.height)
+    let max_width = get_bound_text_max_width(container, label.font_size)
+    let y = match label.vertical_align {
+        .Top => at.y
+        .Bottom => at.y + (max_height - label.height)
+        .Middle => if container.ty is .StickyNote {
+            // Centered in the whole padded note while it stays clear of the footer.
+            let padded = container.height - model.STICKY_NOTE_PADDING * 2.0
+            at.y + geo.js.min((padded - label.height) / 2.0, max_height - label.height)
+        } else {
+            at.y + (max_height / 2.0 - label.height / 2.0)
+        }
+    }
+    let x = match label.text_align {
+        .Left => at.x
+        .Right => at.x + (max_width - label.width)
+        .Center => at.x + (max_width / 2.0 - label.width / 2.0)
+    }
+    if container.angle == 0.0 { return geo.pt(x, y) }
+    // A sticky note's footer makes its body asymmetric, but the body still turns about the note's center.
+    let center = if container.ty is .StickyNote {
+        geo.pt(container.x + container.width / 2.0, container.y + container.height / 2.0)
+    } else {
+        geo.pt(at.x + max_width / 2.0, at.y + max_height / 2.0)
+    }
+    let turned = geo.point_rotate_rads(geo.pt(x + label.width / 2.0, y + label.height / 2.0), center, container.angle)
+    geo.pt(turned.x - label.width / 2.0, turned.y - label.height / 2.0)
+}
+
+/// `computeEllipseArcLabelPosition`: a wedge's label sits outside its ellipse, on the line from the ellipse's center
+/// through the middle of the arc and as far out as it takes to clear the ellipse. It is to the side of the wedge,
+/// and slides to being centered on the line as the line nears the vertical.
+priv fn compute_ellipse_arc_label_position(container: model.Element, label: model.Element) -> geo.Point {
+    let arc = container.ellipse_arc()
+    let rx = container.width / 2.0
+    let ry = container.height / 2.0
+    let (sin, cos) = std.f64.sin_cos(arc.start + arc.sweep / 2.0)
+    let middle = if rx != 0.0 || ry != 0.0 { geo.pt(rx * cos, ry * sin) } else { geo.pt(cos, sin) }
+    let line = geo.point_rotate_rads(middle, geo.Point.ZERO, container.angle)
+    let length = std.f64.hypot(line.x, line.y)
+    let direction = geo.pt(line.x / length, line.y / length)
+    let from_vertical = std.f64.atan2(direction.x.abs(), direction.y.abs())
+    let offset_x = geo.js.sign(direction.x) * label.width / 2.0 * geo.js.min(1.0, from_vertical / ELLIPSE_ARC_LABEL_SIDE_ANGLE)
+
+    // The label holds the ellipse's center at the line's start, and leaves the ellipse once along the line, both of
+    // them being convex.
+    let back = rotation(geo.Point.ZERO, -container.angle)
+    let padded = geo.pt(rx + ELLIPSE_ARC_LABEL_GAP, ry + ELLIPSE_ARC_LABEL_GAP)
+    let overlapping = 0.0
+    let clear = rx + ry + ELLIPSE_ARC_LABEL_GAP + label.width + label.height
+    for _ in 0..32 {
+        let distance = (overlapping + clear) / 2.0
+        let center = geo.pt(direction.x * distance + offset_x, direction.y * distance)
+        if label_overlaps_ellipse(center, label, back, padded) { overlapping = distance } else { clear = distance }
+    }
+    geo.pt(
+        container.x + rx + direction.x * clear + offset_x - label.width / 2.0,
+        container.y + ry + direction.y * clear - label.height / 2.0
+    )
+}
+
+/// Told where the padded ellipse is a circle of radius 1 around the origin.
+priv fn label_overlaps_ellipse(center: geo.Point, label: model.Element, back: Rotation, padded: geo.Point) -> bool {
+    let corners: [geo.Point; 5] = [geo.Point.ZERO; 5]
+    let sides: [geo.Point; 5] = [geo.pt(-1.0, -1.0), geo.pt(1.0, -1.0), geo.pt(1.0, 1.0), geo.pt(-1.0, 1.0), geo.pt(-1.0, -1.0)]
+    for i in 0..5 {
+        let corner = back.apply(geo.pt(center.x + sides[i].x * label.width / 2.0, center.y + sides[i].y * label.height / 2.0))
+        corners[i] = geo.pt(corner.x / padded.x, corner.y / padded.y)
+    }
+    if geo.polygon_includes_point(geo.Point.ZERO, corners) { return true }
+    for i in 0..4 {
+        if geo.distance_to_line_segment(geo.Point.ZERO, geo.line_segment(corners[i], corners[i + 1])) < 1.0 { return true }
+    }
+    false
+}
+
+/// `getContainerCenter`: the point a label centers on, and for arrows the one the text tool snaps a new label to.
+pub fn get_container_center(container: model.Element) -> geo.Point {
+    if container.ty is .Arrow { return get_bound_text_element_center(container) }
+    geo.pt(container.x + container.width / 2.0, container.y + container.height / 2.0)
+}
+
+/// `getContainerCoords`: the top left corner of the box a label may fill.
+pub fn get_container_coords(container: model.Element) -> geo.Point {
+    let padding = if container.ty is .StickyNote { model.STICKY_NOTE_PADDING } else { model.BOUND_TEXT_PADDING }
+    match container.ty {
+        // The largest rectangle inside an ellipse: https://github.com/excalidraw/excalidraw/pull/6172
+        .Ellipse => {
+            let inset = 1.0 - std.f64.sqrt(2.0) / 2.0
+            geo.pt(container.x + (padding + container.width / 2.0 * inset), container.y + (padding + container.height / 2.0 * inset))
+        }
+        .Diamond => geo.pt(container.x + (padding + container.width / 4.0), container.y + (padding + container.height / 4.0))
+        _ => geo.pt(container.x + padding, container.y + padding)
+    }
+}
+
+/// `isEllipseArcLabel`: whether the element is the label of an ellipse's wedge, which is outside of the ellipse and
+/// so not part of what a selection of the wedge is flipped or resized as.
+pub fn is_ellipse_arc_label(e: model.Element, scene: model.Scene) -> bool {
+    if !e.is_bound_to_container() { return false }
+    if scene.get_container_element(e) is .Some(container) { container.is_ellipse_arc() } else { false }
+}
+
+/// `containerGrowsWithBoundText`: not when the label is outside of the container, as an arrow's and a wedge's are.
+pub fn container_grows_with_bound_text(container: model.Element) -> bool { !(container.ty is .Arrow) && !container.is_ellipse_arc() }
+
+/// `getBoundTextAngle`: the container's, unless the label is outside of it and stays upright.
+pub fn get_bound_text_angle(container: model.Element) -> f64 {
+    if container_grows_with_bound_text(container) { container.angle } else { 0.0 }
+}
+
+/// `updateBoundTextAngle`: turns a container's label with it. Returns whether the label changed.
+pub fn update_bound_text_angle(mut scene: model.Scene, container: u64, text: u64) -> bool {
+    let update = model.ElementUpdate { angle: .Some(get_bound_text_angle(scene.elements[container])) }
+    if scene.elements[container].is_ellipse_arc() {
+        let at = compute_ellipse_arc_label_position(scene.elements[container], scene.elements[text])
+        update.x = .Some(at.x)
+        update.y = .Some(at.y)
+    }
+    scene.mutate(text, move update)
+}
+
+/// `getTextElementAngle`
+pub fn get_text_element_angle(text: model.Element, container: Option<view model.Element>) -> f64 {
+    if container is .Some(c) { get_bound_text_angle(c) } else { text.angle }
+}
+
+/// `shouldAllowVerticalAlign`: whether any of the elements is a label inside its container.
+pub fn should_allow_vertical_align(scene: model.Scene, elements: [u64]) -> bool {
+    for i in elements {
+        if scene.elements[i].is_bound_to_container() && !is_arrow_label(scene.elements[i], scene) { return true }
+    }
+    false
+}
+
+/// `suppportsHorizontalAlign`: whether any of the elements is a text other than an arrow's label.
+pub fn supports_horizontal_align(scene: model.Scene, elements: [u64]) -> bool {
+    for i in elements {
+        if scene.elements[i].ty is .Text && !is_arrow_label(scene.elements[i], scene) { return true }
+    }
+    false
+}
+
+/// `isValidTextContainer`
+pub fn is_valid_text_container(ty: model.ElementType) -> bool { ty is .Rectangle | .StickyNote | .Ellipse | .Diamond | .Arrow }
+
+/// `computeContainerDimensionForBoundText`: the width or height a container needs for a label of this one.
+pub fn compute_container_dimension_for_bound_text(dimension: f64, ty: model.ElementType) -> f64 {
+    let inner = std.f64.ceil(dimension)
+    let padding = model.BOUND_TEXT_PADDING * 2.0
+    match ty {
+        .Ellipse => geo.js.round((inner + padding) / std.f64.sqrt(2.0) * 2.0)
+        .Arrow => inner + padding * 8.0
+        .Diamond => 2.0 * (inner + padding)
+        _ => inner + padding
+    }
+}
+
+/// `getBoundTextMaxWidth`: how wide a label may be before it wraps. `font_size` is the label's; it matters for the
+/// labels that are outside of their container.
+pub fn get_bound_text_max_width(container: model.Element, font_size: f64 = model.DEFAULT_FONT_SIZE) -> f64 {
+    let width = container.width
+    let padding = model.BOUND_TEXT_PADDING * 2.0
+    let min_width = font_size * model.ARROW_LABEL_FONT_SIZE_TO_MIN_WIDTH_RATIO
+    match container.ty {
+        .Arrow => geo.js.max(model.ARROW_LABEL_WIDTH_FRACTION * width, min_width)
+        .Ellipse => {
+            let inscribed = geo.js.round(width / 2.0 * std.f64.sqrt(2.0)) - padding
+            if container.is_ellipse_arc() { geo.js.max(inscribed, min_width) } else { inscribed }
+        }
+        .Diamond => geo.js.round(width / 2.0) - padding
+        .StickyNote => width - model.STICKY_NOTE_PADDING * 2.0
+        _ => width - padding
+    }
+}
+
+/// `getBoundTextMaxHeight`: how high a label may be before its container grows. `text_height` is the label's height,
+/// which is the answer for labels that are outside of their container.
+pub fn get_bound_text_max_height(container: model.Element, text_height: f64) -> f64 {
+    let height = container.height
+    let padding = model.BOUND_TEXT_PADDING * 2.0
+    if container.is_ellipse_arc() { return text_height }
+    match container.ty {
+        .StickyNote => geo.js.max(0.0, height - model.STICKY_NOTE_BODY_INSET_Y)
+        .Arrow => if height - padding * 8.0 <= 0.0 { text_height } else { height }
+        .Ellipse => geo.js.round(height / 2.0 * std.f64.sqrt(2.0)) - padding
+        .Diamond => geo.js.round(height / 2.0) - padding
+        _ => height - padding
+    }
+}
+
+/// `getTextFromElements`: the text of the text elements among these, joined.
+pub fn get_text_from_elements(scene: model.Scene, elements: [u64], separator: str = "\n\n") -> str {
+    let out = ""
+    let first = true
+    for i in elements {
+        if !(scene.elements[i].ty is .Text) { continue }
+        if !first { out.push(separator) }
+        out.push(scene.elements[i].text)
+        first = false
+    }
+    out
+}

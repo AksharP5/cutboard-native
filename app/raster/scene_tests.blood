@@ -1,0 +1,167 @@
+/// Lists like those the app draws, for tests and timing.
+namespace raster
+
+priv struct Dice { state: u64 }
+@overflow(wrap)
+priv fn roll(mut d: Dice, lo: f64, hi: f64) -> f64 {
+    d.state = d.state * 6364136223846793005 + 1442695040888963407
+    lo + (hi - lo) * ((d.state >> 33).to_f64() / 2147483648.0)
+}
+
+/// Sixteen boxy and round letters on a 1000 unit em, repeated for every glyph id.
+priv struct TestFont {}
+impl GlyphSource for TestFont {
+    fn outline(source: Self, font: u32, glyph: u32) -> geo.Path {
+        let p = geo.Path.new()
+        if glyph % 16 == 0 { return p }
+        let w = 380.0 + (glyph % 5).to_f64() * 40.0
+        let h = if glyph % 3 == 0 { 700.0 } else { 480.0 }
+        ring(mut p, 40.0, 0.0, w, h, false)
+        ring(mut p, 120.0, 80.0, w - 80.0, h - 80.0, true)
+        if glyph % 2 == 1 {
+            p.move_to(40.0, h * 0.45)
+            p.line_to(w, h * 0.45)
+            p.line_to(w, h * 0.55)
+            p.line_to(40.0, h * 0.55)
+            p.close()
+        }
+        p
+    }
+    fn units_per_em(source: Self, font: u32) -> f64 { 1000.0 }
+}
+
+priv fn ring(mut p: geo.Path, x0: f64, y0: f64, x1: f64, y1: f64, reversed: bool) {
+    let cx = (x0 + x1) / 2.0
+    let cy = (y0 + y1) / 2.0
+    p.move_to(cx, y0)
+    if reversed {
+        p.quad_to(x0, y0, x0, cy)
+        p.quad_to(x0, y1, cx, y1)
+        p.quad_to(x1, y1, x1, cy)
+        p.quad_to(x1, y0, cx, y0)
+    } else {
+        p.quad_to(x1, y0, x1, cy)
+        p.quad_to(x1, y1, cx, y1)
+        p.quad_to(x0, y1, x0, cy)
+        p.quad_to(x0, y0, cx, y0)
+    }
+    p.close()
+}
+
+/// The two passes rough.js draws a line with, the second half as far off.
+priv fn sketch_line(mut p: geo.Path, mut d: Dice, x0: f64, y0: f64, x1: f64, y1: f64, rough: f64) {
+    for off in [rough, rough / 2.0] {
+        let t = roll(mut d, 0.2, 0.4)
+        let bx = roll(mut d, -rough, rough) * (y1 - y0) / 200.0
+        let by = roll(mut d, -rough, rough) * (x0 - x1) / 200.0
+        p.move_to(x0 + roll(mut d, -off, off), y0 + roll(mut d, -off, off))
+        p.cubic_to(
+            bx + x0 + (x1 - x0) * t + roll(mut d, -off, off), by + y0 + (y1 - y0) * t + roll(mut d, -off, off),
+            bx + x0 + 2.0 * (x1 - x0) * t + roll(mut d, -off, off), by + y0 + 2.0 * (y1 - y0) * t + roll(mut d, -off, off),
+            x1 + roll(mut d, -off, off), y1 + roll(mut d, -off, off),
+        )
+    }
+}
+
+/// An outline two pixels wide over hachures one pixel wide and eight apart.
+priv fn sketch_box(mut d: Dice, w: f64, h: f64, color: Color) -> List {
+    let fill = geo.Path.new()
+    let at = 8.0
+    while at < w + h {
+        let x0 = least(at, w)
+        let y1 = least(at, h)
+        sketch_line(mut fill, mut d, x0, at - x0, at - y1, y1, 2.0)
+        at += 11.0
+    }
+    let edge = geo.Path.new()
+    sketch_line(mut edge, mut d, 0.0, 0.0, w, 0.0, 2.0)
+    sketch_line(mut edge, mut d, w, 0.0, w, h, 2.0)
+    sketch_line(mut edge, mut d, w, h, 0.0, h, 2.0)
+    sketch_line(mut edge, mut d, 0.0, h, 0.0, 0.0, 2.0)
+    let l = List.new()
+    l.stroke(fill, StrokeStyle.round(1.0), color)
+    l.stroke(edge, StrokeStyle.round(2.0), Color.rgb(30, 30, 30))
+    l
+}
+
+/// A thousand boxes, each a cached list of its own.
+priv fn sketch_scene(mut lists: ListStore) -> List {
+    let d = Dice { state: 7 }
+    let l = List.new()
+    for i in 0..1000u32 {
+        let w = roll(mut d, 40.0, 180.0)
+        let h = roll(mut d, 30.0, 140.0)
+        let color = Color.rgb((i * 37).to_u8() | 64, (i * 91).to_u8() | 64, (i * 53).to_u8() | 64)
+        let id = lists.insert(sketch_box(mut d, w, h, color))
+        let to = geo.Affine.translation(roll(mut d, 0.0, 2560.0 - w), roll(mut d, 0.0, 1440.0 - h))
+        l.append_ref(lists, id, to)
+    }
+    l
+}
+
+priv fn small_shapes() -> List {
+    let d = Dice { state: 11 }
+    let l = List.new()
+    for i in 0..10000u32 {
+        let x = roll(mut d, 0.0, 2540.0)
+        let y = roll(mut d, 0.0, 1420.0)
+        let s = roll(mut d, 4.0, 20.0)
+        let color = Color.rgba((i * 37).to_u8(), (i * 91).to_u8(), (i * 53).to_u8(), if i % 3 == 0 { 128 } else { 255 })
+        let b = geo.Bounds { x1: x, y1: y, x2: x + s, y2: y + s * 0.7 }
+        match i % 5 {
+            0 => l.fill_circle(geo.pt(x, y), s / 2.0, color)
+            1 => l.fill_rect(b, color)
+            2 => l.fill_rrect(b, Radii.all(3.0), color)
+            3 => l.stroke_rrect(b, Radii.all(3.0), StrokeStyle { width: 1.5 }, color)
+            _ => l.stroke_circle(geo.pt(x, y), s / 2.0, StrokeStyle { width: 1.0 }, color)
+        }
+    }
+    l
+}
+
+priv fn text_line(mut l: List, x: f64, y: f64, size: f64, n: u32, from: u32, color: Color) {
+    l.glyph_run(0, size, Vec.from_fn(n.to_u64(), { i => GlyphPos { glyph: (from + i.to_u32() * 7) % 96, x: x + i.to_f64() * size * 0.53, y } }), color)
+}
+
+/// Two toolbars and a properties panel: shadows, buttons, icons and labels over an empty canvas.
+priv fn chrome() -> List {
+    let l = List.new()
+    let line = Color.rgb(27, 27, 31)
+    let boxes = [geo.Bounds { x1: 900.0, y1: 16.0, x2: 1660.0, y2: 64.0 }, geo.Bounds { x1: 16.0, y1: 90.0, x2: 220.0, y2: 760.0 }, geo.Bounds { x1: 2200.0, y1: 16.0, x2: 2540.0, y2: 64.0 }]
+    for b in boxes {
+        l.shadow(b, Radii.all(8.0), 7.0, geo.pt(0.0, 7.0), 0.0, Color.rgba(0, 0, 0, 13))
+        l.shadow(b, Radii.all(8.0), 1.56, geo.pt(0.0, 0.0), 0.0, Color.rgba(0, 0, 0, 44))
+        l.fill_rrect(b, Radii.all(8.0), Color.WHITE)
+    }
+    for i in 0..16u32 {
+        let x = 908.0 + i.to_f64() * 46.0
+        let b = geo.Bounds { x1: x, y1: 22.0, x2: x + 36.0, y2: 58.0 }
+        if i == 3 { l.fill_rrect(b, Radii.all(8.0), Color.rgb(224, 223, 255)) }
+        let icon = geo.Path.new()
+        icon.move_to(x + 9.0, 48.0)
+        icon.cubic_to(x + 12.0, 28.0, x + 24.0, 28.0, x + 27.0, 48.0)
+        icon.line_to(x + 18.0, 32.0)
+        icon.close()
+        l.stroke(icon, StrokeStyle.round(1.25), line)
+        text_line(mut l, x + 28.0, 56.0, 10.0, 1, i, Color.rgb(120, 120, 130))
+    }
+    for i in 0..12u32 {
+        let y = 116.0 + i.to_f64() * 52.0
+        text_line(mut l, 28.0, y, 12.0, 14, i, line)
+        for k in 0..5u32 {
+            let x = 28.0 + k.to_f64() * 36.0
+            let b = geo.Bounds { x1: x, y1: y + 8.0, x2: x + 30.0, y2: y + 38.0 }
+            l.fill_rrect(b, Radii.all(6.0), Color.rgb(240, 240, 245))
+            l.stroke_rrect(b, Radii.all(6.0), StrokeStyle { width: 1.0 }, Color.rgb(214, 214, 220))
+        }
+    }
+    text_line(mut l, 2216.0, 46.0, 14.0, 30, 3, line)
+    l
+}
+
+/// 20,000 glyphs of 16 pixels.
+priv fn text_page() -> List {
+    let l = List.new()
+    for i in 0..80u32 { text_line(mut l, 20.0, 30.0 + i.to_f64() * 17.6, 16.0, 250, i, Color.rgb(27, 27, 31)) }
+    l
+}

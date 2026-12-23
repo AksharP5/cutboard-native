@@ -179,8 +179,13 @@ pub fn List.fill_circle(mut l: List, center: geo.Point, radius: f64, color: Colo
     l.fill_rrect(square(center, radius), Radii.all(radius), color)
 }
 
+/// Dashes start at three o'clock and run clockwise, as `arc()` does.
 pub fn List.stroke_circle(mut l: List, center: geo.Point, radius: f64, style: StrokeStyle, color: Color) {
     if !(radius > 0.0) { return }
+    if style.dash.len() > 0 {
+        l.stroke(circle_path(center, radius), style, color)
+        return
+    }
     l.stroke_rrect(square(center, radius), Radii.all(radius), style, color)
 }
 
@@ -382,7 +387,9 @@ pub fn ListStore.insert(mut s: ListStore, move list: List) -> u32 {
     (s.slots.len() - 1).to_u32()
 }
 
-/// Rebuilds list `id` in place: `build` gets it empty, with the memory it already had.
+/// Rebuilds list `id` in place: `build` gets it empty, with the memory it already had. Lists that refer to it show
+/// the new content, but their own `bounds` and layers keep the size it had when it was appended: if it grew, or was
+/// empty then, build those again too.
 pub fn ListStore.rebuild(mut s: ListStore, id: u32, build: (mut List) -> ()) {
     s.slots[id].clear()
     build(mut s.slots[id])
@@ -444,10 +451,22 @@ priv fn extend(mut l: List, b: geo.Bounds) {
 }
 
 /// Copies the path and returns it with the bounds of its control points. `None` when it has no points.
+/// Canvas path calls with a coordinate that isn't finite do nothing.
+priv fn is_drawable(seg: geo.Seg) -> bool {
+    match seg {
+        .Move(p) => std.f64.is_finite(p.x + p.y)
+        .Line(p) => std.f64.is_finite(p.x + p.y)
+        .Quad { c, p } => std.f64.is_finite(c.x + c.y + p.x + p.y)
+        .Cubic { c1, c2, p } => std.f64.is_finite(c1.x + c1.y + c2.x + c2.y + p.x + p.y)
+        .Close => true
+    }
+}
+
 priv fn add_path(mut l: List, path: geo.Path) -> Option<(u32, geo.Bounds)> {
     let verbs = l.verbs.len().to_u32()
     let points = l.points.len().to_u32()
     for seg in path.segs {
+        if !is_drawable(seg) { continue }
         match seg {
             .Move(p) => {
                 l.verbs.push(VERB_MOVE)

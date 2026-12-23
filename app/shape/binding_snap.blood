@@ -223,11 +223,12 @@ pub fn snap_bound_point_to_grid(
 
 /// The ratio of the element's size at `p`, a scene point, once the element's rotation about `center` is undone.
 priv fn fixed_point_at(p: geo.Point, e: model.Element, center: geo.Point) -> geo.Point {
-    if e.width < MIN_BINDABLE_SIZE || e.height < MIN_BINDABLE_SIZE { return normalize_fixed_point(geo.pt(0.5, 0.5)) }
+    if e.width < MIN_BINDABLE_SIZE || e.height < MIN_BINDABLE_SIZE { return model.normalize_fixed_point(.None) }
     let q = geo.point_rotate_rads(p, center, -e.angle)
     // Dividing by no less than the gap keeps the ratio bounded for elements smaller than it.
     let floor = get_binding_gap(e.stroke_width)
-    normalize_fixed_point(geo.pt((q.x - e.x) / geo.js.max(e.width, floor), (q.y - e.y) / geo.js.max(e.height, floor)))
+    let ratio = geo.pt((q.x - e.x) / geo.js.max(e.width, floor), (q.y - e.y) / geo.js.max(e.height, floor))
+    model.normalize_fixed_point(.Some(ratio))
 }
 
 pub fn calculate_fixed_point_for_elbow_arrow_binding(
@@ -236,11 +237,9 @@ pub fn calculate_fixed_point_for_elbow_arrow_binding(
     end: model.ArrowEnd,
     scene: model.Scene,
     zoom: f64,
-    should_snap_to_outline: bool = true,
     is_midpoint_snapping_enabled: bool = true,
 ) -> geo.Point {
-    let tip = arrow_tip(arrow, end)
-    let p = if should_snap_to_outline { snap_tip(tip, hovered, scene, zoom, .None, is_midpoint_snapping_enabled) } else { tip.point }
+    let p = snap_tip(arrow_tip(arrow, end), hovered, scene, zoom, .None, is_midpoint_snapping_enabled)
     fixed_point_at(p, hovered, geo.get_center_for_bounds(hovered.bounds_unrotated()))
 }
 

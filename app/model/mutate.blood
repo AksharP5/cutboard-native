@@ -177,9 +177,7 @@ pub fn mutate_element(mut e: Element, move u: ElementUpdate, mut env: Env) -> bo
     let version = u.version ?? e.version + 1
     let nonce = u.version_nonce
     if !apply_update(mut e, move u) { return false }
-    e.version = version
-    e.version_nonce = nonce ?? env.random_integer()
-    e.updated = env.now
+    stamp(mut e, version, nonce, mut env)
     true
 }
 
@@ -189,15 +187,20 @@ pub fn new_element_with(mut e: Element, move u: ElementUpdate, mut env: Env, for
     let version = u.version ?? e.version + 1
     let nonce = u.version_nonce
     if !apply_update(mut e, move u) && !force { return false }
-    e.version = version
-    e.version_nonce = nonce ?? env.random_integer()
-    e.updated = env.now
+    stamp(mut e, version, nonce, mut env)
     true
 }
 
 /// `bumpVersion`: marks the element as changed, counting from `version` when given.
 pub fn bump_version(mut e: Element, mut env: Env, version: Option<u64> = .None) {
-    e.version = (version ?? e.version) + 1
-    e.version_nonce = env.random_integer()
+    stamp(mut e, (version ?? e.version) + 1, .None, mut env)
+}
+
+priv fn stamp(mut e: Element, version: u64, nonce: Option<u32>, mut env: Env) {
+    if e.raw_fields.len() > 0 {
+        for key in [KEY_VERSION, KEY_VERSION_NONCE, KEY_UPDATED] { drop_raw(mut e, key) }
+    }
+    e.version = version
+    e.version_nonce = nonce ?? env.random_integer()
     e.updated = env.now
 }
