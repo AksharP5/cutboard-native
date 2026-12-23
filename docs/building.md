@@ -1,0 +1,102 @@
+# Building Cutboard
+
+Cutboard is written in Blood and draws its own pixels. SDL 3.4 supplies windows, input, the clipboard and dialogs. A release needs nothing but the operating system: SDL is linked into the Linux program and sits beside the program on Windows and macOS.
+
+Everything a release is made of is pinned in [`packaging/release.env`](../packaging/release.env): the version, the application id, and each SDL download with its SHA-256. The scripts refuse a file with another hash.
+
+## For development
+
+Install [Blood](https://github.com/anomalyco/blood) 0.0.19 and SDL 3.4 with its headers (`sdl3` on Arch, `brew install sdl3` on macOS), then:
+
+```sh
+export PATH="$HOME/.blood/bin:$PATH"
+blood test app/platform
+blood build cutboard.main -o build/cutboard
+```
+
+`platform.demo.main` is a small drawing pad that uses every window, input and clipboard feature and prints each event it gets. Build it the same way. `--for MS` makes it quit by itself and `--shot FILE` first saves what the window shows as a PAM image. With an SDL driver that has no screen it runs anywhere:
+
+```sh
+blood build platform.demo.main -o build/demo
+SDL_VIDEODRIVER=offscreen build/demo --for 1000 --shot build/demo.pam
+```
+
+## Releases
+
+| System | Script | Runs on | Result in `dist/` |
+| --- | --- | --- | --- |
+| Linux x86-64, arm64 | `scripts/build/linux.sh [x86_64\|aarch64]` | Linux | `cutboard-VERSION-linux-ARCH.tar.gz` |
+| Windows x86-64 | `scripts/build/windows.sh`, then `link.ps1` | Linux or macOS, then Windows | `cutboard-VERSION-windows-x86_64.zip` |
+| macOS arm64 | `scripts/build/macos.sh` | An Apple silicon Mac | `cutboard-VERSION-macos-arm64.dmg` |
+
+The scripts build `cutboard.main`, or the platform demo while `app/cutboard` does not exist. `ENTRY=platform.demo.main` chooses it at any time. Downloads are kept in `build/cache`, and `build` can be deleted whenever you like.
+
+Blood builds for the instruction sets of the last ten years: x86-64-v3 (AVX2, Intel Haswell and AMD Excavator onwards), Armv8.2 with dot products (Raspberry Pi 5, Graviton 2) and the Apple M1. On an older processor the program stops at the first instruction it does not have. `BLOOD_CPU` lowers the level.
+
+Fonts and other files read at run time are listed in `ASSETS` in `release.env`. They go to `assets/` beside the program, and on macOS to `Contents/Resources/assets`. `platform.resource_dir()` finds the folder that holds `assets/` on each system. A file that is missing from the checkout is reported and left out.
+
+### Linux
+
+Needs Blood, clang, and podman or docker.
+
+```sh
+scripts/build/linux.sh x86_64
+scripts/build/linux.sh aarch64
+```
+
+Blood and clang compile on your machine. SDL is built and everything is linked in a Debian 12 container, so the program runs with glibc 2.36 or newer; the script fails if that ever stops being true. SDL loads Wayland, X11, EGL and D-Bus libraries when it starts and uses those it finds.
+
+The archive runs in place with `./cutboard`. `./install.sh` adds the menu entry, the icon, the `.excalidraw` and `.excalidrawlib` file types and a `cutboard` command under `~/.local`, or under the folder you name. `~/.local/lib/cutboard/uninstall.sh` takes them away again and leaves drawings alone.
+
+### Windows
+
+Blood on Windows is still experimental, so only linking happens there and the work has two halves. On Linux or macOS, with Blood, clang, `llvm-rc`, `zip` and `unzip`:
+
+```sh
+scripts/build/windows.sh
+```
+
+This leaves `build/windows-x64/kit.zip`. Copy it to a Windows 10 or 11 machine that has Visual Studio 2022, or its Build Tools, with **Desktop development with C++**. Without them, in PowerShell:
+
+```powershell
+curl.exe -LO https://aka.ms/vs/17/release/vs_BuildTools.exe
+Start-Process -Wait .\vs_BuildTools.exe '--quiet --wait --norestart --add Microsoft.VisualStudio.Component.VC.Tools.x86.x64 --add Microsoft.VisualStudio.Component.Windows11SDK.22621'
+```
+
+Then:
+
+```powershell
+Expand-Archive kit.zip kit
+powershell -ExecutionPolicy Bypass -File kit\link.ps1
+```
+
+The release is `kit\cutboard-VERSION-windows-x86_64.zip`. It holds the same program twice: `cutboard.exe` never opens a console, and `cutboard.com` is the one a terminal finds when you type `cutboard`, so it can print there. The C runtime is linked in, so no redistributable is needed.
+
+The folder runs in place. `install.cmd` installs it for the current user without administrator rights: Start menu, file types, `cutboard` in new terminals, and an entry in Settings > Apps that removes it. The program is not signed, so SmartScreen warns the first time: **More info**, **Run anyway**.
+
+### macOS
+
+Needs macOS 15 or newer on Apple silicon, Blood and the Xcode Command Line Tools (`xcode-select --install`).
+
+```sh
+scripts/build/macos.sh
+```
+
+The disk image holds `Cutboard.app` with SDL inside and a link to Applications. Opening it once from Applications registers the file types. The app is signed ad hoc and not notarised: a copy you built yourself opens, but one downloaded in a browser is stopped until you allow it in System Settings > Privacy & Security, or run `xattr -dr com.apple.quarantine /Applications/Cutboard.app`.
+
+For a `cutboard` command, put this in a file of that name on your `PATH` and make it executable:
+
+```sh
+#!/bin/sh
+exec /Applications/Cutboard.app/Contents/MacOS/cutboard "$@"
+```
+
+## Checking a release
+
+Every release can be run without touching the desktop, which is enough to see that it starts, finds its files and draws:
+
+```sh
+SDL_VIDEODRIVER=offscreen ./cutboard --for 1000 --shot shot.pam   # the platform demo
+```
+
+Use `SDL_VIDEODRIVER=dummy` where there is no OpenGL at all, such as a bare container. To see it in a real window without disturbing your own session, run it in a nested compositor: `WLR_BACKENDS=headless sway` and `grim` give a Wayland screen to draw on and take pictures of.
