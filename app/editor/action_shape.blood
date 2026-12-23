@@ -1,0 +1,230 @@
+/// Finishing what is drawn or edited, and the editors of lines, images and shapes. Port of `actionFinalize.tsx`,
+/// `actionLinearEditor.tsx`, `actionCropEditor.tsx` and `actionToggleShapeSwitch.tsx`.
+namespace editor
+
+/// `Finalize`, `ToggleLinearEditor`, `TogglePolygon`, `ConvertToPieSlice`, `ToggleShapeSwitch` and `CropEditor`.
+pub fn action_shape(mut e: Editor, move action: Action) -> ActionResult {
+    match move action {
+        .Finalize(input) => finalize(mut e, move input)
+        .Do(name) => match name {
+            .Finalize => finalize(mut e, FinalizeInput {})
+            .ToggleLinearEditor => toggle_linear_editor(mut e)
+            .TogglePolygon => toggle_polygon(mut e)
+            .ConvertToPieSlice => convert_to_pie_slice(mut e)
+            .ToggleShapeSwitch => {
+                e.ui.shape_switch = true
+                .Done(.Never)
+            }
+            .CropEditor => open_crop_editor(mut e)
+            _ => .Unavailable
+        }
+        _ => .Unavailable
+    }
+}
+
+priv fn finalize(mut e: Editor, move input: FinalizeInput) -> ActionResult {
+    if input.only_if_editing {
+        let is_editing = if e.state.selected_linear_element is .Some(line) { line.is_editing } else { false }
+        if !is_editing { return .Nothing }
+    }
+    if input.pointer is .Some(event) && e.selected_line() is .Some(i) {
+        finish_at_release(mut e, i, event, input.scene_coords, input.hit_bound_text)
+        return .Done(.Immediately)
+    }
+
+    e.request(.FocusCanvas)
+    let tool = e.state.active_tool
+    let is_sketch_tool = tool.ty is .Autoshape
+    let had_sketch = e.draw_shape.is_drawing
+    if had_sketch || is_sketch_tool { draw_shape_finalize(mut e) }
+
+    let i: Option<u64> = .None
+    if e.state.multi_element.is_some() {
+        i = e.find(e.state.multi_element)
+    } else if !is_sketch_tool && !had_sketch && is_stroke_or_arrow(e, e.find(e.state.new_element)) {
+        i = e.find(e.state.new_element)
+    } else if e.state.selected_element_ids.len() == 1 {
+        i = e.find(only_id(e.state.selected_element_ids))
+    }
+    let commits = true
+    if i is .Some(at) { commits = finish_element(mut e, at) }
+
+    let options = model.ToolOptions {}
+    let next_tool = e.preferred_selection_tool()
+    if is_toggle_tool(tool.ty) {
+        next_tool = tool.last_active_tool ?? next_tool
+        options.last_active_tool = .Some(.None)
+    }
+    let is_locked = e.is_tool_locked()
+    if !(is_sketch_tool || ((is_locked || tool.ty is .Freedraw) && i.is_some())) {
+        e.state.active_tool = model.update_active_tool(tool, next_tool, options)
+        apply_tool_cursor(mut e, e.state.active_tool.ty)
+    }
+
+    if is_sketch_tool {
+        e.state.selected_linear_element = .None
+        e.state.selected_element_ids.clear()
+    } else {
+        if i is .Some(at) {
+            let x = e.scene.elements[at]
+            // To select the line once it is drawn.
+            if x.is_linear() { e.state.selected_linear_element = .Some(model.LinearElementEditor.new(x)) }
+            if !is_locked && !(tool.ty is .Freedraw) { e.state.selected_element_ids.insert(x.id.clone()) }
+        }
+        if std.mem.take(mut e.state.selected_linear_element) is .Some(line) {
+            if e.state.new_element.is_some() { line.is_editing = false }
+            line.initial_state.last_clicked_point = .None
+            line.initial_state.origin = .None
+            e.state.selected_linear_element = .Some(move line)
+        }
+    }
+    e.state.cursor_button = .Up
+    e.state.active_embeddable = .None
+    e.state.new_element = .None
+    e.state.selection_element = .None
+    e.state.multi_element = .None
+    e.state.editing_text_element = .None
+    e.state.suggested_binding = .None
+    e.state.frame_to_highlight = .None
+    .Done(if commits { .Immediately } else { .Never })
+}
+
+/// The pointer let go of the selected line: its ends are bound where they were dropped.
+priv fn finish_at_release(mut e: Editor, i: u64, event: Pointer, at: geo.Point, hit_bound_text: bool) {
+    let .Some(line) = std.mem.take(mut e.state.selected_linear_element) else { return }
+    e.state.selected_linear_element = .Some(line.clone())
+    let was_editing = line.is_editing
+    let is_on_segment = line.segment_mid_point_hovered_coords.is_some()
+    let is_new = e.state.new_element.is_some()
+    let dragged = line.selected_points_indices.clone()
+    shape.handle_linear_pointer_up(mut e.scene, mut line, event.mods.shift, e.state.zoom)
+
+    let x = e.scene.elements[i]
+    if x.ty is .Arrow && !is_on_segment && !hit_bound_text {
+        let indices: Vec<u64> = if is_new { [x.points.len() - 1] } else { dragged ?? [x.points.len() - 1] }
+        let grid: Option<f64> = if event.mods.command() { .None } else { e.grid_size() }
+        let moves: Vec<shape.PointMove> = []
+        for index in indices {
+            if index >= x.points.len() { continue }
+            let point = if event.mods.shift { x.points[index] } else { shape.create_point_at(x, at.sub(line.pointer_offset), grid) }
+            moves.push(shape.PointMove { index, point })
+        }
+        let options = shape.StrategyOptions { new_arrow: is_new, alt_key: event.mods.alt, angle_locked: event.mods.shift, grid_size: e.grid_size() }
+        let _ = shape.bind_or_unbind_binding_element(mut e.scene, i, moves, at, e.state, options)
+    } else if x.ty is .Line && was_editing && !is_new && !model.is_valid_polygon(x.points) {
+        let _ = e.scene.mutate(i, model.ElementUpdate { polygon: .Some(false) })
+    }
+    // With its ends where they ended up.
+    shape.remove_arrows_without_end_in_frame(mut e.scene, [i])
+
+    if e.scene.elements[i].points.len() < 2 || model.is_invisibly_small_element(e.scene.elements[i]) {
+        let _ = e.scene.mutate(i, model.ElementUpdate { is_deleted: .Some(true) })
+    }
+    let is_sketch_tool = e.state.active_tool.ty is .Autoshape
+    if is_sketch_tool { e.state.selected_element_ids.clear() }
+    line.selected_points_indices = .None
+    line.is_editing = false
+    line.initial_state.last_clicked_point = .None
+    line.pointer_offset = geo.Point.ZERO
+    e.state.selected_linear_element = if e.state.active_tool.locked || is_sketch_tool { .None } else { .Some(move line) }
+    e.state.cursor_button = .Up
+    e.state.selection_element = .None
+    e.state.suggested_binding = .None
+    e.state.new_element = .None
+    e.state.multi_element = .None
+}
+
+priv fn is_stroke_or_arrow(e: Editor, i: Option<u64>) -> bool {
+    if i is .Some(at) { e.scene.elements[at].ty is .Freedraw | .Arrow } else { false }
+}
+
+/// Leaves out the point that still followed the pointer, drops what is too small to see and closes loops. `false` when
+/// it only took back what was not placed, which is nothing to undo.
+priv fn finish_element(mut e: Editor, i: u64) -> bool {
+    let commits = true
+    let is_discarded = false
+    let id = e.scene.elements[i].id.clone()
+    // A finger does not hover, so there is no such point.
+    if e.state.multi_element.is_some() && !(e.scene.elements[i].ty is .Freedraw) && !(e.state.last_pointer_down_with is .Touch) {
+        if e.state.selected_linear_element is .Some(line) {
+            let points = e.scene.elements[i].points
+            let is_uncommitted = if line.last_committed_point is .Some(p) { points[points.len() - 1] != p } else { true }
+            if is_uncommitted {
+                commits = false
+                is_discarded = e.scene.elements[i].is_elbow_arrow()
+                if is_discarded {
+                    // Its other points are only the route to the end, which was not placed.
+                    let _ = shape.unbind_binding_element(mut e.scene, i, .Start)
+                } else {
+                    take_back_point(mut e, i)
+                }
+            }
+        }
+    }
+    let .Some(now) = e.scene.position(id) else { return commits }
+    if is_discarded || model.is_invisibly_small_element(e.scene.elements[now]) {
+        let _ = e.scene.mutate(now, model.ElementUpdate { is_deleted: .Some(true) })
+    }
+
+    let x = e.scene.elements[now]
+    let is_line = x.ty is .Line
+    if (is_line || x.ty is .Freedraw) && shape.is_path_a_loop(x.points, e.state.zoom) {
+        // The loop has to stay one at any scale.
+        let points = x.points.clone()
+        points[points.len() - 1] = points[0]
+        let _ = e.scene.mutate(now, model.ElementUpdate { points: .Some(move points), polygon: if is_line { .Some(true) } else { .None } })
+    }
+    if is_line && !model.is_valid_polygon(e.scene.elements[now].points) {
+        let _ = e.scene.mutate(now, model.ElementUpdate { polygon: .Some(false) })
+    }
+    commits
+}
+
+priv fn take_back_point(mut e: Editor, i: u64) {
+    let points = e.scene.elements[i].points
+    let _ = shape.mutate_element(mut e.scene, i, model.ElementUpdate { points: .Some(points[..points.len() - 1].to_vec()) })
+    let x = e.scene.elements[i]
+    let n = x.points.len()
+    if !(x.ty is .Arrow) || x.end_binding.is_none() || n < 2 { return }
+    let moves = [shape.PointMove { index: n - 1, point: x.points[n - 1] }]
+    let options = shape.StrategyOptions { new_arrow: e.state.new_element.is_some() }
+    let _ = shape.bind_or_unbind_binding_element(mut e.scene, i, moves, shape.get_point_at_index_global_coordinates(x, -1), e.state, options)
+}
+
+/// `actionToggleLinearEditor`.
+priv fn toggle_linear_editor(mut e: Editor) -> ActionResult {
+    if e.selected_line().is_none() { return .Nothing }
+    let .Some(line) = std.mem.take(mut e.state.selected_linear_element) else { return .Nothing }
+    line.is_editing = !line.is_editing
+    e.state.selected_linear_element = .Some(move line)
+    .Done(.Immediately)
+}
+
+/// `actionTogglePolygon`: closes the selected lines, or opens them if all are closed. An open line has no background.
+priv fn toggle_polygon(mut e: Editor) -> ActionResult {
+    let selected = e.selection()
+    if selected.any({ i => !(e.scene.elements[i].ty is .Line) }) { return .Nothing }
+    let closes = selected.any { i => !e.scene.elements[i].polygon }
+    for i in selected {
+        let x = e.scene.elements[i]
+        let update = model.ElementUpdate { background_color: .Some(if closes { x.background_color.clone() } else { model.COLOR_TRANSPARENT.clone() }) }
+        if shape.toggle_line_polygon_state(x, closes) is .Some(points) {
+            update.polygon = .Some(closes)
+            update.points = .Some(points.clone())
+        }
+        let _ = model.new_element_with(mut e.scene.elements[i], move update, mut e.scene.env)
+    }
+    e.scene.trigger_update()
+    .Done(.Immediately)
+}
+
+/// `actionToggleCropEditor`.
+priv fn open_crop_editor(mut e: Editor) -> ActionResult {
+    let selected = e.selection(model.SelectionOptions { include_bound_text_element: true })
+    if selected.is_empty() { return .Nothing }
+    let x = e.scene.elements[selected[0]]
+    if !(x.ty is .Image) { return .Nothing }
+    e.state.is_cropping = false
+    e.state.cropping_element_id = .Some(x.id.clone())
+    .Done(.Immediately)
+}
