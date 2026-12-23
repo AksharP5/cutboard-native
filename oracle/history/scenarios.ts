@@ -783,3 +783,36 @@ scenarios["collisions: indices taken by others"] = (doc) => {
   doc.redo();
   expect(doc, 1, 0);
 };
+
+scenarios["visibility: equal points count as a change, an equal color does not"] = (doc) => {
+  const points = [[0, 0], [50, 50]];
+  doc.update("NEVER", [rect("a"), arrow("w", { points })]);
+  edit(doc, { a: { x: 10 } });
+  edit(doc, { w: { points: [[0, 0], [90, 90]] } });
+  doc.update("NEVER", changed(doc, { w: { points, width: 100, height: 0 } }));
+  doc.undo();
+  expect(doc, 1, 1, { "a.x": 10 });
+  edit(doc, { a: { strokeColor: "red" } });
+  doc.update("NEVER", changed(doc, { a: { strokeColor: "#1e1e1e" } }));
+  doc.undo();
+  expect(doc, 0, 2, { "a.x": 0 });
+};
+
+scenarios["visibility: an empty label that its arrow lists all along"] = (doc) => {
+  doc.update("NEVER", [rect("a"), arrow("w", listed("t")), text("t", "", { containerId: "w" })]);
+  edit(doc, { a: { x: 10 } });
+  edit(doc, { t: { isDeleted: true } });
+  doc.undo();
+  expect(doc, 1, 1, { "a.x": 10, "t.isDeleted": false });
+};
+
+/** Lists an empty label and undoes that, which only an arrow shows. */
+const listLabel = (owner: AnyElement, undo: number) => (doc: TestDocument) => {
+  doc.update("NEVER", [rect("a"), owner, text("t", "", { boundElements: [{ id: "x", type: "arrow" }] })]);
+  edit(doc, { a: { x: 10 } });
+  edit(doc, { w: listed("t") });
+  doc.undo();
+  expect(doc, undo, 2 - undo);
+};
+scenarios["visibility: listing an empty label on an arrow"] = listLabel(arrow("w"), 1);
+scenarios["visibility: listing an empty label on a rectangle"] = listLabel(rect("w"), 0);
