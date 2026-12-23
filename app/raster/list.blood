@@ -449,10 +449,22 @@ priv fn extend(mut l: List, b: geo.Bounds) {
 }
 
 /// Copies the path and returns it with the bounds of its control points. `None` when it has no points.
+/// Canvas path calls with a coordinate that isn't finite do nothing.
+priv fn is_drawable(seg: geo.Seg) -> bool {
+    match seg {
+        .Move(p) => std.f64.is_finite(p.x + p.y)
+        .Line(p) => std.f64.is_finite(p.x + p.y)
+        .Quad { c, p } => std.f64.is_finite(c.x + c.y + p.x + p.y)
+        .Cubic { c1, c2, p } => std.f64.is_finite(c1.x + c1.y + c2.x + c2.y + p.x + p.y)
+        .Close => true
+    }
+}
+
 priv fn add_path(mut l: List, path: geo.Path) -> Option<(u32, geo.Bounds)> {
     let verbs = l.verbs.len().to_u32()
     let points = l.points.len().to_u32()
     for seg in path.segs {
+        if !is_drawable(seg) { continue }
         match seg {
             .Move(p) => {
                 l.verbs.push(VERB_MOVE)
