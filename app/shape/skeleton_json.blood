@@ -1,0 +1,99 @@
+/// Reads elements described in part from JSON, as agents and scripts write them: `ExcalidrawElementSkeleton` of
+/// `element/src/transform.ts`. A property of the wrong type counts as not given.
+namespace shape
+
+/// Reads a list of skeletons for `convert_to_excalidraw_elements`.
+pub fn read_skeletons(text: str) -> Vec<model.Skeleton> fails { std.json.Bad, SkeletonError } {
+    let list = std.json.Value.parse(text)?
+    if !list.is_array() { fail SkeletonError { message: "expected a list of elements" } }
+    let out: Vec<model.Skeleton> = Vec.with_capacity(list.len())
+    for i in 0..list.len() {
+        let v = list.at_view(i) ?? continue
+        if v.get_view("type").is_none() { fail SkeletonError { message: "element $i has no type" } }
+        out.push(read_skeleton(v)?)
+    }
+    out
+}
+
+/// Whether the property was given and is of the right type.
+priv fn has(e: model.Element, key: u8) -> bool { e.keys.contains(key) && !e.raw_fields.any({ raw => raw.key == key }) }
+
+/// One element, label or arrow end. A label has no type, and the end of an arrow needs none if it has an id: these
+/// are read as text, whose properties are the ones they can have.
+priv fn read_skeleton(v: std.json.Value) -> model.Skeleton fails { std.json.Bad, SkeletonError } {
+    if !v.is_object() { fail SkeletonError { message: "expected an element, not ${v.encode()}" } }
+    let is_typed = v.get_view("type").is_some()
+    let source = v.encode()
+    let e = model.read_element(if is_typed || v.len() == 0 { source.clone() } else { "{\"type\":\"text\",${source[1..]}" })?
+    if is_typed && !has(e, model.KEY_TYPE) { fail SkeletonError { message: "unknown element type in $source" } }
+
+    let s = model.Skeleton {
+        ty: if is_typed { .Some(e.ty) } else { .None }
+        x: if has(e, model.KEY_X) { .Some(e.x) } else { .None }
+        y: if has(e, model.KEY_Y) { .Some(e.y) } else { .None }
+        width: if has(e, model.KEY_WIDTH) { .Some(e.width) } else { .None }
+        height: if has(e, model.KEY_HEIGHT) { .Some(e.height) } else { .None }
+        angle: if has(e, model.KEY_ANGLE) { .Some(e.angle) } else { .None }
+        fill_style: if has(e, model.KEY_FILL_STYLE) { .Some(e.fill_style) } else { .None }
+        stroke_width: if has(e, model.KEY_STROKE_WIDTH) { .Some(e.stroke_width) } else { .None }
+        stroke_style: if has(e, model.KEY_STROKE_STYLE) { .Some(e.stroke_style) } else { .None }
+        roughness: if has(e, model.KEY_ROUGHNESS) { .Some(e.roughness) } else { .None }
+        opacity: if has(e, model.KEY_OPACITY) { .Some(e.opacity) } else { .None }
+        roundness: if has(e, model.KEY_ROUNDNESS) { .Some(e.roundness) } else { .None }
+        locked: if has(e, model.KEY_LOCKED) { .Some(e.locked) } else { .None }
+        seed: if has(e, model.KEY_SEED) { .Some(e.seed) } else { .None }
+        created: e.created
+        base_height: if has(e, model.KEY_BASE_HEIGHT) { .Some(e.base_height) } else { .None }
+        arc: e.arc
+        status: if has(e, model.KEY_STATUS) { .Some(e.status) } else { .None }
+        scale: if has(e, model.KEY_SCALE) { .Some(e.scale) } else { .None }
+        crop: e.crop
+        font_size: if has(e, model.KEY_FONT_SIZE) { .Some(e.font_size) } else { .None }
+        line_height: if has(e, model.KEY_LINE_HEIGHT) { .Some(e.line_height) } else { .None }
+        text_align: if has(e, model.KEY_TEXT_ALIGN) { .Some(e.text_align) } else { .None }
+        vertical_align: if has(e, model.KEY_VERTICAL_ALIGN) { .Some(e.vertical_align) } else { .None }
+        label_position: e.label_position
+        auto_resize: if has(e, model.KEY_AUTO_RESIZE) { .Some(e.auto_resize) } else { .None }
+        base_font_size: e.base_font_size
+        simulate_pressure: if has(e, model.KEY_SIMULATE_PRESSURE) { .Some(e.simulate_pressure) } else { .None }
+        stroke_variability: if has(e, model.KEY_STROKE_OPTIONS) { .Some(e.stroke_variability) } else { .None }
+        streamline: if has(e, model.KEY_STROKE_OPTIONS) { .Some(e.streamline) } else { .None }
+        start_arrowhead: if has(e, model.KEY_START_ARROWHEAD) { .Some(e.start_arrowhead) } else { .None }
+        end_arrowhead: if has(e, model.KEY_END_ARROWHEAD) { .Some(e.end_arrowhead) } else { .None }
+        polygon: if has(e, model.KEY_POLYGON) { .Some(e.polygon) } else { .None }
+        elbowed: if has(e, model.KEY_ELBOWED) { .Some(e.elbowed) } else { .None }
+    }
+    if has(e, model.KEY_ID) { s.id = .Some(e.id.clone()) }
+    if has(e, model.KEY_STROKE_COLOR) { s.stroke_color = .Some(e.stroke_color.clone()) }
+    if has(e, model.KEY_BACKGROUND_COLOR) { s.background_color = .Some(e.background_color.clone()) }
+    if has(e, model.KEY_GROUP_IDS) { s.group_ids = .Some(e.group_ids.clone()) }
+    if has(e, model.KEY_LINK) { s.link = .Some(e.link.clone()) }
+    if has(e, model.KEY_TEXT) { s.text = .Some(e.text.clone()) }
+    if has(e, model.KEY_ORIGINAL_TEXT) { s.original_text = .Some(e.original_text.clone()) }
+    if has(e, model.KEY_FONT_FAMILY) { s.font_family = .Some(e.font_family.clone()) }
+    if has(e, model.KEY_POINTS) { s.points = .Some(e.points.clone()) }
+    if has(e, model.KEY_PRESSURES) { s.pressures = .Some(e.pressures.clone()) }
+    s.frame_id = e.frame_id.clone()
+    s.index = e.index.clone()
+    s.bound_elements = e.bound_elements.clone()
+    s.custom_data = e.custom_data.clone()
+    s.file_id = e.file_id.clone()
+    s.name = e.name.clone()
+    s.container_id = e.container_id.clone()
+    s.fixed_segments = e.fixed_segments.clone()
+
+    if part_of(v, "label") is .Some(part) { s.label = .Some(std.Box.new(read_skeleton(part)?)) }
+    if part_of(v, "start") is .Some(part) { s.start = .Some(std.Box.new(read_skeleton(part)?)) }
+    if part_of(v, "end") is .Some(part) { s.end = .Some(std.Box.new(read_skeleton(part)?)) }
+    if v.get_view("children") is .Some(children) {
+        for i in 0..children.len() {
+            if children.at_view(i) is .Some(child) { if child.as_str() is .Some(id) { s.children.push(id) } }
+        }
+    }
+    s
+}
+
+priv fn part_of(v: std.json.Value, name: str) -> Option<view std.json.Value> from { v } {
+    let .Some(part) = v.get_view(name) else { return .None }
+    if part.is_null() { .None } else { .Some(part) }
+}
