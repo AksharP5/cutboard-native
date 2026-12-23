@@ -1,0 +1,256 @@
+/// Turning shapes into edges: viewport-relative line segments in 20.12 fixed point.
+namespace raster
+
+/// Fraction bits of an edge coordinate. Coverage of a whole pixel is `ONE`.
+priv const FX: i32 = 12
+priv const ONE: i32 = 4096
+/// How far a flattened curve may stray from the real one, in device pixels.
+priv const TOLERANCE: f64 = 0.05
+/// Rows a worker draws at a time. A shape's edges are grouped by the bands they cross.
+priv const BAND: i32 = 16
+
+@derive(Copy)
+priv struct Edge { x0: i32, y0: i32, x1: i32, y1: i32 }
+
+/// Collects one shape's edges, clipped to the viewport. What lies left of it still counts for winding, so it is
+/// moved onto the left side; what lies right, above or below can't matter and is dropped.
+priv struct Sink {
+    edges: Vec<Edge> = []
+    w: f64 = 0.0
+    h: f64 = 0.0
+    min_x: i32 = 0
+    max_x: i32 = 0
+    min_y: i32 = 0
+    max_y: i32 = 0
+}
+
+priv fn sink_reset(mut s: Sink, w: i32, h: i32) {
+    s.edges.clear()
+    s.w = w.to_f64()
+    s.h = h.to_f64()
+    s.min_x = std.i32.MAX
+    s.max_x = std.i32.MIN
+    s.min_y = std.i32.MAX
+    s.max_y = std.i32.MIN
+}
+
+@inline(always)
+priv fn fixed(v: f64) -> i32 { (v * 4096.0 + 0.5).to_i32() }
+
+@inline
+priv fn add_line(mut s: Sink, a: geo.Point, b: geo.Point) {
+    if a.x >= 0.0 && b.x >= 0.0 && a.y >= 0.0 && b.y >= 0.0 && a.x <= s.w && b.x <= s.w && a.y <= s.h && b.y <= s.h {
+        push_edge(mut s, Edge { x0: fixed(a.x), y0: fixed(a.y), x1: fixed(b.x), y1: fixed(b.y) })
+    } else {
+        clip_line(mut s, a, b)
+    }
+}
+
+@inline
+priv fn push_edge(mut s: Sink, e: Edge) {
+    if e.y0 == e.y1 { return }
+    let (x_lo, x_hi) = if e.x0 < e.x1 { (e.x0, e.x1) } else { (e.x1, e.x0) }
+    let (y_lo, y_hi) = if e.y0 < e.y1 { (e.y0, e.y1) } else { (e.y1, e.y0) }
+    if x_lo < s.min_x { s.min_x = x_lo }
+    if x_hi > s.max_x { s.max_x = x_hi }
+    if y_lo < s.min_y { s.min_y = y_lo }
+    if y_hi > s.max_y { s.max_y = y_hi }
+    s.edges.push(e)
+}
+
+@inline(never)
+priv fn clip_line(mut s: Sink, a: geo.Point, b: geo.Point) {
+    if !std.f64.is_finite(a.x + b.x + a.y + b.y) { return }
+    if (a.y <= 0.0 && b.y <= 0.0) || (a.y >= s.h && b.y >= s.h) || a.y == b.y { return }
+    // The part right of the viewport still says how far the shape reaches.
+    if a.x > s.w || b.x > s.w { s.max_x = fixed(s.w) }
+    let p = a
+    let q = b
+    let k = (b.x - a.x) / (b.y - a.y)
+    if p.y < 0.0 { p = geo.pt(a.x - a.y * k, 0.0) } else if p.y > s.h { p = geo.pt(a.x + (s.h - a.y) * k, s.h) }
+    if q.y < 0.0 { q = geo.pt(a.x - a.y * k, 0.0) } else if q.y > s.h { q = geo.pt(a.x + (s.h - a.y) * k, s.h) }
+    if (p.x < 0.0) != (q.x < 0.0) {
+        let cut = geo.pt(0.0, clamp(p.y - p.x / k, least(p.y, q.y), most(p.y, q.y)))
+        clip_right(mut s, p, cut)
+        clip_right(mut s, cut, q)
+    } else {
+        clip_right(mut s, p, q)
+    }
+}
+
+priv fn clip_right(mut s: Sink, a: geo.Point, b: geo.Point) {
+    if a.x > s.w && b.x > s.w {
+        // Rows it crosses are filled to the right side, so they belong to the shape's height.
+        let y0 = fixed(least(a.y, b.y))
+        let y1 = fixed(most(a.y, b.y))
+        if y0 < s.min_y { s.min_y = y0 }
+        if y1 > s.max_y { s.max_y = y1 }
+        return
+    }
+    let p = geo.pt(most(a.x, 0.0), a.y)
+    let q = geo.pt(most(b.x, 0.0), b.y)
+    if (p.x > s.w) != (q.x > s.w) {
+        let k = (q.y - p.y) / (q.x - p.x)
+        let cut = geo.pt(s.w, clamp(p.y + (s.w - p.x) * k, least(p.y, q.y), most(p.y, q.y)))
+        if p.x > s.w { clip_right(mut s, p, cut) } else { clip_right(mut s, cut, q) }
+        let (from, to) = if p.x > s.w { (cut, q) } else { (p, cut) }
+        push_edge(mut s, Edge { x0: fixed(from.x), y0: fixed(from.y), x1: fixed(to.x), y1: fixed(to.y) })
+        return
+    }
+    push_edge(mut s, Edge { x0: fixed(p.x), y0: fixed(p.y), x1: fixed(q.x), y1: fixed(q.y) })
+}
+
+/// Whether no part of the hull can show, so a straight line has the same effect on the picture.
+@inline
+priv fn off_screen(s: Sink, reach: f64, a: geo.Point, b: geo.Point, c: geo.Point, d: geo.Point) -> bool {
+    (a.x < -reach && b.x < -reach && c.x < -reach && d.x < -reach)
+        || (a.y < -reach && b.y < -reach && c.y < -reach && d.y < -reach)
+        || (a.x > s.w + reach && b.x > s.w + reach && c.x > s.w + reach && d.x > s.w + reach)
+        || (a.y > s.h + reach && b.y > s.h + reach && c.y > s.h + reach && d.y > s.h + reach)
+}
+
+@inline
+priv fn midpoint(a: geo.Point, b: geo.Point) -> geo.Point { geo.pt((a.x + b.x) * 0.5, (a.y + b.y) * 0.5) }
+
+/// Wang's bound: the largest second difference of the control points gives the number of equal steps that keeps
+/// a cubic within the tolerance.
+@inline
+priv fn bend(p0: geo.Point, c1: geo.Point, c2: geo.Point, p: geo.Point) -> f64 {
+    let ax = p0.x - 2.0 * c1.x + c2.x
+    let ay = p0.y - 2.0 * c1.y + c2.y
+    let bx = c1.x - 2.0 * c2.x + p.x
+    let by = c1.y - 2.0 * c2.y + p.y
+    std.f64.sqrt(most(ax * ax + ay * ay, bx * bx + by * by))
+}
+
+/// Curves needing more steps than this are halved first, so parts outside the viewport cost one line.
+priv const MAX_STEPS: f64 = 32.0
+priv const MAX_DEPTH: u32 = 24
+
+@derive(Copy)
+priv struct Cubic { p0: geo.Point, c1: geo.Point, c2: geo.Point, p: geo.Point }
+
+@inline
+priv fn split_cubic(q: Cubic) -> (Cubic, Cubic) {
+    let a = midpoint(q.p0, q.c1)
+    let b = midpoint(q.c1, q.c2)
+    let c = midpoint(q.c2, q.p)
+    let ab = midpoint(a, b)
+    let bc = midpoint(b, c)
+    let m = midpoint(ab, bc)
+    (Cubic { p0: q.p0, c1: a, c2: ab, p: m }, Cubic { p0: m, c1: bc, c2: c, p: q.p })
+}
+
+/// A quadratic as the cubic with the same shape.
+@inline
+priv fn raised(p0: geo.Point, c: geo.Point, p: geo.Point) -> Cubic {
+    Cubic {
+        p0
+        c1: geo.pt(p0.x + (c.x - p0.x) * (2.0 / 3.0), p0.y + (c.y - p0.y) * (2.0 / 3.0))
+        c2: geo.pt(p.x + (c.x - p.x) * (2.0 / 3.0), p.y + (c.y - p.y) * (2.0 / 3.0))
+        p
+    }
+}
+
+priv fn add_cubic(mut s: Sink, q: Cubic, depth: u32) {
+    if off_screen(s, 0.0, q.p0, q.c1, q.c2, q.p) {
+        add_line(mut s, q.p0, q.p)
+        return
+    }
+    let steps = std.f64.sqrt(bend(q.p0, q.c1, q.c2, q.p) * (0.75 / TOLERANCE))
+    if !(steps <= MAX_STEPS) && depth < MAX_DEPTH {
+        let (l, r) = split_cubic(q)
+        add_cubic(mut s, l, depth + 1)
+        add_cubic(mut s, r, depth + 1)
+        return
+    }
+    let n = std.f64.ceil(least(steps, 1024.0)).to_i32()
+    let last = q.p0
+    if n > 1 {
+        let dt = 1.0 / n.to_f64()
+        let cx = 3.0 * (q.c1.x - q.p0.x)
+        let cy = 3.0 * (q.c1.y - q.p0.y)
+        let bx = 3.0 * (q.c2.x - q.c1.x) - cx
+        let by = 3.0 * (q.c2.y - q.c1.y) - cy
+        let ax = q.p.x - q.p0.x - cx - bx
+        let ay = q.p.y - q.p0.y - cy - by
+        for i in 1..n {
+            let t = i.to_f64() * dt
+            let next = geo.pt(((ax * t + bx) * t + cx) * t + q.p0.x, ((ay * t + by) * t + cy) * t + q.p0.y)
+            add_line(mut s, last, next)
+            last = next
+        }
+    }
+    add_line(mut s, last, q.p)
+}
+
+/// Fills: every subpath closed, as `fill()` closes them.
+priv fn fill_path(mut s: Sink, verbs: [u8], points: [geo.Point], m: geo.Affine) {
+    let at: u64 = 0
+    let start = geo.Point.ZERO
+    let last = geo.Point.ZERO
+    let empty = true
+    for v in verbs {
+        if v == VERB_CLOSE {
+            add_line(mut s, last, start)
+            last = start
+            continue
+        }
+        if v == VERB_MOVE || empty {
+            if !empty { add_line(mut s, last, start) }
+            start = m.apply(points[at])
+            last = start
+            empty = false
+            if v == VERB_MOVE {
+                at += 1
+                continue
+            }
+        }
+        if v == VERB_LINE {
+            let p = m.apply(points[at])
+            add_line(mut s, last, p)
+            last = p
+            at += 1
+        } else if v == VERB_QUAD {
+            let p = m.apply(points[at + 1])
+            add_cubic(mut s, raised(last, m.apply(points[at]), p), 0)
+            last = p
+            at += 2
+        } else {
+            let p = m.apply(points[at + 2])
+            add_cubic(mut s, Cubic { p0: last, c1: m.apply(points[at]), c2: m.apply(points[at + 1]), p }, 0)
+            last = p
+            at += 3
+        }
+    }
+    if !empty { add_line(mut s, last, start) }
+}
+
+/// The control distance that makes a cubic the best quarter circle.
+priv const KAPPA: f64 = 0.5522847498307936
+
+priv fn is_square(r: Radii) -> bool { r.tl == 0.0 && r.tr == 0.0 && r.br == 0.0 && r.bl == 0.0 }
+
+/// The outline `rect()` and `roundRect()` give: clockwise from the top left corner's end.
+priv fn rrect_path(mut verbs: Vec<u8>, mut points: Vec<geo.Point>, b: geo.Bounds, r: Radii) {
+    verbs.clear()
+    points.clear()
+    verbs.push(VERB_MOVE)
+    points.push(geo.pt(b.x1 + r.tl, b.y1))
+    side(mut verbs, mut points, geo.pt(b.x2, b.y1), geo.pt(-r.tr, 0.0), geo.pt(0.0, r.tr))
+    side(mut verbs, mut points, geo.pt(b.x2, b.y2), geo.pt(0.0, -r.br), geo.pt(-r.br, 0.0))
+    side(mut verbs, mut points, geo.pt(b.x1, b.y2), geo.pt(r.bl, 0.0), geo.pt(0.0, -r.bl))
+    if r.tl > 0.0 { side(mut verbs, mut points, geo.pt(b.x1, b.y1), geo.pt(0.0, r.tl), geo.pt(r.tl, 0.0)) }
+    verbs.push(VERB_CLOSE)
+}
+
+/// A straight side up to `corner + from`, then the quarter ellipse to `corner + to`.
+priv fn side(mut verbs: Vec<u8>, mut points: Vec<geo.Point>, corner: geo.Point, from: geo.Point, to: geo.Point) {
+    verbs.push(VERB_LINE)
+    points.push(corner.add(from))
+    if from.x == 0.0 && from.y == 0.0 { return }
+    verbs.push(VERB_CUBIC)
+    points.push(corner.add(from.scale(1.0 - KAPPA)))
+    points.push(corner.add(to.scale(1.0 - KAPPA)))
+    points.push(corner.add(to))
+}
