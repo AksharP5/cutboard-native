@@ -1,0 +1,907 @@
+/// The texts and pictures of an HTML document in reading order, with the tags nested the way browsers repair them
+/// (html.spec.whatwg.org, "Tree construction"): two pieces of text are one unless an element or a comment is between them.
+namespace data
+
+priv struct HtmlPiece { text: str, is_image: bool = false }
+
+@derive(Copy, Eq) priv enum HtmlNamespace { Html, Svg, Math }
+
+priv struct OpenTag {
+    name: str
+    id: u64
+    kind: HtmlNamespace = .Html
+    /// Whether what is in it is HTML again, as in SVG's `<foreignObject>`.
+    is_point: bool = false
+}
+
+/// A tag like `<b>` that goes on in the next paragraph if it isn't closed.
+priv struct Formatting {
+    /// 0 is a border that formatting doesn't pass, such as a table cell.
+    id: u64 = 0
+    name: str = ""
+    attributes: Vec<(str, str)> = []
+}
+
+/// Where content goes that a table can't have: before the table.
+@derive(Copy) priv struct BeforeTable { at: u64, joins: bool }
+
+@derive(Copy, Eq) priv enum HtmlStage { Head, AfterHead, Body, AfterBody, Frames }
+@derive(Copy, Eq) priv enum HtmlMode { Body, Cell, Caption, Columns, Row, Section, Table }
+@derive(Copy, Eq) priv enum HtmlScope { Any, Button, List, Table }
+
+priv struct HtmlTree {
+    reader: HtmlReader
+    /// Inside `<body>`, outermost first.
+    open: Vec<OpenTag> = []
+    formatting: Vec<Formatting> = []
+    /// One for each open table.
+    tables: Vec<BeforeTable> = []
+    pieces: Vec<HtmlPiece> = []
+    /// Whether text continues the last piece.
+    joins: bool = false
+    /// The open form.
+    form: Option<u64> = .None
+    /// How many `<template>` are open; what is in them isn't part of the document.
+    templates: u64 = 0
+    stage: HtmlStage = .Head
+    /// Without a doctype a table can be in a paragraph.
+    is_quirky: bool = true
+    has_begun: bool = false
+    last_id: u64 = 0
+}
+
+/// The texts and pictures in the body of `html`.
+priv fn read_html(html: str) -> Vec<HtmlPiece> {
+    let tree = HtmlTree { reader: read_from(html) }
+    loop {
+        let is_foreign = if tree.top() is .Some(tag) { tag.kind != .Html } else { false }
+        match next_token(mut tree.reader, is_foreign) {
+            .Text(text) => tree.text(text)
+            .Start(tag) => {
+                tree.has_begun = true
+                tree.start(tag)
+            }
+            .End(name) => {
+                tree.has_begun = true
+                tree.end(name)
+            }
+            .Comment => {
+                if tree.stage is .Body && tree.templates == 0 { tree.split_at(tree.is_before_table() && !tree.is_in_table_part()) }
+            }
+            .Doctype(name) => {
+                if !tree.has_begun && name == "html" { tree.is_quirky = false }
+            }
+            .Finish => return tree.pieces
+        }
+    }
+}
+
+priv fn is_blank(text: str) -> bool {
+    let bytes: [u8] = text
+    for c in bytes { if !is_html_space(c) && c != '\r' { return false } }
+    true
+}
+
+priv fn is_table_part(name: str) -> bool {
+    match name {
+        "caption" | "col" | "colgroup" | "tbody" | "td" | "tfoot" | "th" | "thead" | "tr" => true
+        _ => false
+    }
+}
+
+priv fn is_section(name: str) -> bool { name == "tbody" || name == "thead" || name == "tfoot" }
+
+/// `<html>` and the tags that stand for the state of a table rather than for content.
+priv fn is_structure(name: str) -> bool { name == "table" || is_table_part(name) }
+
+priv fn is_heading(name: str) -> bool { name.len() == 2 && name >= "h1" && name <= "h6" }
+
+priv fn is_formatting(name: str) -> bool {
+    match name {
+        "a" | "b" | "big" | "code" | "em" | "font" | "i" | "nobr" | "s" | "small" | "strike" | "strong" | "tt" | "u" => true
+        _ => false
+    }
+}
+
+priv fn is_implied_end(name: str) -> bool {
+    match name {
+        "dd" | "dt" | "li" | "optgroup" | "option" | "p" | "rb" | "rp" | "rt" | "rtc" => true
+        _ => false
+    }
+}
+
+/// The blocks that end a paragraph and that their own end tag closes, with all that is in them.
+priv fn is_block(name: str) -> bool {
+    match name {
+        "address" | "article" | "aside" | "blockquote" | "center" | "details" | "dialog" | "dir" | "div" | "dl" | "fieldset" | "figcaption" |
+        "figure" | "footer" | "header" | "hgroup" | "main" | "menu" | "nav" | "ol" | "search" | "section" | "summary" | "ul" | "pre" | "listing" => true
+        _ => false
+    }
+}
+
+/// The special elements: an end tag of another kind doesn't reach past them.
+priv fn OpenTag.is_special(t: OpenTag) -> bool {
+    if !(t.kind is .Html) { return t.is_point }
+    if is_block(t.name) || is_structure(t.name) || is_heading(t.name) { return true }
+    match t.name {
+        "applet" | "button" | "dd" | "dt" | "form" | "li" | "marquee" | "noscript" | "object" | "p" | "plaintext" | "select" => true
+        _ => false
+    }
+}
+
+priv fn OpenTag.is(t: OpenTag, name: str) -> bool { t.kind is .Html && t.name == name }
+
+/// Whether the content of the tag is only text. `.Some(true)` if it has character references.
+priv fn raw_kind(name: str) -> Option<bool> {
+    match name {
+        "textarea" | "title" => .Some(true)
+        "iframe" | "noembed" | "noframes" | "script" | "style" | "xmp" => .Some(false)
+        _ => .None
+    }
+}
+
+/// The innermost open tag.
+priv fn HtmlTree.top(t: HtmlTree) -> Option<view OpenTag> { if t.open.is_empty() { .None } else { .Some(t.open[t.open.len() - 1]) } }
+
+priv fn HtmlTree.mode(t: HtmlTree) -> HtmlMode {
+    if t.tables.is_empty() { return .Body }
+    let i = t.open.len()
+    while i > 0 {
+        i -= 1
+        let tag = t.open[i]
+        if !(tag.kind is .Html) { continue }
+        match tag.name {
+            "td" | "th" => return .Cell
+            "caption" => return .Caption
+            "colgroup" => return .Columns
+            "tr" => return .Row
+            "tbody" | "thead" | "tfoot" => return .Section
+            "table" => return .Table
+            _ => {}
+        }
+    }
+    .Body
+}
+
+priv fn HtmlTree.is_before_table(t: HtmlTree) -> bool {
+    match t.mode() {
+        .Table | .Section | .Row => true
+        _ => false
+    }
+}
+
+priv fn HtmlTree.is_in_table_part(t: HtmlTree) -> bool {
+    if t.top() is .Some(tag) { tag.kind is .Html && is_structure(tag.name) } else { false }
+}
+
+priv fn HtmlTree.split_at(mut t: HtmlTree, before_table: bool) {
+    if before_table { t.tables[t.tables.len() - 1].joins = false } else { t.joins = false }
+}
+
+/// Something is between the text so far and what comes next.
+priv fn HtmlTree.split(mut t: HtmlTree) { t.split_at(t.is_before_table()) }
+
+priv fn HtmlTree.add(mut t: HtmlTree, move piece: HtmlPiece) {
+    let is_text = !piece.is_image
+    if !t.is_before_table() {
+        if is_text && t.joins { t.pieces[t.pieces.len() - 1].text.push(piece.text) } else { t.pieces.push(move piece) }
+        t.joins = is_text
+        return
+    }
+    let last = t.tables.len() - 1
+    let place = t.tables[last]
+    if is_text && place.joins {
+        t.pieces[place.at - 1].text.push(piece.text)
+    } else {
+        let _ = try t.pieces.insert(place.at, move piece)
+        place.at += 1
+    }
+    place.joins = is_text
+    t.tables[last] = place
+}
+
+priv fn HtmlTree.push(mut t: HtmlTree, name: str, kind: HtmlNamespace = .Html, is_point: bool = false) -> u64 {
+    if kind is .Html && is_structure(name) { t.joins = false } else { t.split() }
+    t.last_id += 1
+    t.open.push(OpenTag { name: name.clone(), id: t.last_id, kind: kind, is_point: is_point })
+    t.last_id
+}
+
+priv fn HtmlTree.pop(mut t: HtmlTree) {
+    let .Ok(tag) = try t.open.pop() else { return }
+    if tag.kind is .Html && is_structure(tag.name) {
+        if tag.name == "table" { let _ = try t.tables.pop() }
+        t.joins = false
+    } else {
+        t.split()
+    }
+}
+
+priv fn HtmlTree.pop_through(mut t: HtmlTree, name: str) {
+    while t.top() is .Some(tag) {
+        let is_last = tag.is(name)
+        t.pop()
+        if is_last { return }
+    }
+}
+
+priv fn HtmlTree.is_top(t: HtmlTree, name: str) -> bool { if t.top() is .Some(tag) { tag.is(name) } else { false } }
+
+priv fn HtmlTree.is_in_scope(t: HtmlTree, scope: HtmlScope, wanted: (OpenTag) -> bool) -> bool {
+    let i = t.open.len()
+    while i > 0 {
+        i -= 1
+        if wanted(t.open[i]) { return true }
+        if t.open[i].ends_scope(scope) { return false }
+    }
+    false
+}
+
+priv fn HtmlTree.has_in_scope(t: HtmlTree, name: str, scope: HtmlScope = .Any) -> bool { t.is_in_scope(scope, { tag => tag.is(name) }) }
+
+priv fn OpenTag.ends_scope(t: OpenTag, scope: HtmlScope) -> bool {
+    if scope is .Table { return t.is("table") }
+    if !(t.kind is .Html) { return t.is_point }
+    match t.name {
+        "applet" | "caption" | "table" | "td" | "th" | "marquee" | "object" | "select" => true
+        "button" => scope is .Button
+        "ol" | "ul" => scope is .List
+        _ => false
+    }
+}
+
+priv fn HtmlTree.close_implied(mut t: HtmlTree, except: str = "") {
+    while t.top() is .Some(tag) {
+        if !(tag.kind is .Html) || tag.name == except || !is_implied_end(tag.name) { return }
+        t.pop()
+    }
+}
+
+priv fn HtmlTree.close_paragraph(mut t: HtmlTree) {
+    if !t.has_in_scope("p", .Button) { return }
+    t.close_implied("p")
+    t.pop_through("p")
+}
+
+/// Ends the open tag `name` and what is in it, if it is there.
+priv fn HtmlTree.close(mut t: HtmlTree, name: str, scope: HtmlScope = .Any) -> bool {
+    if !t.has_in_scope(name, scope) { return false }
+    t.close_implied(if is_implied_end(name) { name } else { "" })
+    t.pop_through(name)
+    true
+}
+
+priv fn HtmlTree.position(t: HtmlTree, id: u64) -> Option<u64> { t.open.find_index({ tag => tag.id == id }) }
+
+/// The latest formatting tag `name` since the last border.
+priv fn HtmlTree.find_formatting(t: HtmlTree, name: str) -> Option<u64> {
+    let i = t.formatting.len()
+    while i > 0 && t.formatting[i - 1].id != 0 {
+        i -= 1
+        if t.formatting[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn HtmlTree.add_border(mut t: HtmlTree) { t.formatting.push(Formatting {}) }
+
+priv fn HtmlTree.clear_to_border(mut t: HtmlTree) {
+    while (try t.formatting.pop()) is .Ok(last) { if last.id == 0 { return } }
+}
+
+/// Opens the formatting again that a closed block has ended.
+priv fn HtmlTree.reopen_formatting(mut t: HtmlTree) {
+    let i = t.formatting.len()
+    while i > 0 && t.formatting[i - 1].id != 0 && t.position(t.formatting[i - 1].id).is_none() { i -= 1 }
+    for k in i..t.formatting.len() {
+        let name = t.formatting[k].name.clone()
+        t.formatting[k].id = t.push(name)
+    }
+}
+
+priv fn HtmlTree.open_formatting(mut t: HtmlTree, move tag: HtmlTag) {
+    let id = t.push(tag.name)
+    // At most three that are the same.
+    let same: Vec<u64> = []
+    let i = t.formatting.len()
+    while i > 0 && t.formatting[i - 1].id != 0 {
+        i -= 1
+        if t.formatting[i].name == tag.name && t.formatting[i].attributes == tag.attributes { same.push(i) }
+    }
+    if same.len() >= 3 { let _ = try t.formatting.remove(same[same.len() - 1]) }
+    t.formatting.push(Formatting { id: id, name: tag.name, attributes: tag.attributes })
+}
+
+/// The "adoption agency algorithm": ends formatting that a block inside it goes on without.
+priv fn HtmlTree.end_formatting(mut t: HtmlTree, name: str) {
+    if t.top() is .Some(top) {
+        let id = top.id
+        if top.is(name) && !t.formatting.any({ f => f.id == id }) {
+            t.pop()
+            return
+        }
+    }
+    for _ in 0..8 {
+        let .Some(listed) = t.find_formatting(name) else {
+            t.end_other(name)
+            return
+        }
+        let .Some(at) = t.position(t.formatting[listed].id) else {
+            let _ = try t.formatting.remove(listed)
+            return
+        }
+        for i in at..t.open.len() { if t.open[i].ends_scope(.Any) { return } }
+        let block = at + 1
+        while block < t.open.len() && !t.open[block].is_special() { block += 1 }
+        if block == t.open.len() {
+            while t.open.len() > at { t.pop() }
+            let _ = try t.formatting.remove(listed)
+            return
+        }
+        let bookmark = listed
+        let is_nearest = true
+        let i = block
+        let seen: u64 = 0
+        while i > at + 1 {
+            i -= 1
+            seen += 1
+            let id = t.open[i].id
+            let found = t.formatting.find_index({ f => f.id == id })
+            if seen > 3 && found is .Some(k) {
+                let _ = try t.formatting.remove(k)
+                if k < bookmark { bookmark -= 1 }
+                if k < listed { listed -= 1 }
+                found = .None
+            }
+            let .Some(k) = found else {
+                let _ = try t.open.remove(i)
+                block -= 1
+                continue
+            }
+            t.last_id += 1
+            t.open[i].id = t.last_id
+            t.formatting[k].id = t.last_id
+            if is_nearest { bookmark = k + 1 }
+            is_nearest = false
+        }
+        t.last_id += 1
+        let again = Formatting { id: t.last_id, name: name.clone(), attributes: t.formatting[listed].attributes.clone() }
+        let _ = try t.formatting.insert(bookmark, move again)
+        let _ = try t.formatting.remove(if listed < bookmark { listed } else { listed + 1 })
+        let _ = try t.open.insert(block + 1, OpenTag { name: name.clone(), id: t.last_id })
+        let _ = try t.open.remove(at)
+        t.split()
+    }
+}
+
+priv fn HtmlTree.end_other(mut t: HtmlTree, name: str) {
+    let i = t.open.len()
+    while i > 0 {
+        i -= 1
+        if t.open[i].is(name) {
+            t.close_implied(name)
+            while t.open.len() > i { t.pop() }
+            return
+        }
+        if t.open[i].is_special() { return }
+    }
+}
+
+priv fn HtmlTree.text(mut t: HtmlTree, move text: str) {
+    if t.templates > 0 || t.stage is .Frames { return }
+    if t.stage is .Head | .AfterHead {
+        if is_blank(text) { return }
+        t.stage = .Body
+    }
+    if !is_blank(text) { t.stage = .Body }
+    if t.top() is .Some(tag) {
+        if !(tag.kind is .Html) && !tag.is_point {
+            t.add(HtmlPiece { text: text.replace("\0", "\u{FFFD}") })
+            return
+        }
+    }
+    let shown = if text.contains("\0") { text.replace("\0", "") } else { move text }
+    if shown == "" { return }
+    if t.is_in_table_part() && !(t.mode() is .Cell | .Caption) {
+        if is_blank(shown) { return }
+        if t.mode() is .Columns { t.pop() }
+    }
+    t.reopen_formatting()
+    t.add(HtmlPiece { text: move shown })
+}
+
+/// A tag whose content is only text.
+priv fn HtmlTree.start_raw(mut t: HtmlTree, name: str, decodes: bool, in_place: bool = false) {
+    let text = read_raw_text(mut t.reader, name, decodes)
+    if in_place {
+        t.pieces.push(HtmlPiece { text: move text })
+        t.joins = false
+        return
+    }
+    t.split()
+    t.add(HtmlPiece { text: move text })
+    t.split()
+}
+
+priv fn HtmlTree.start(mut t: HtmlTree, move tag: HtmlTag) {
+    if t.templates > 0 {
+        if tag.name == "template" { t.templates += 1 }
+        if raw_kind(tag.name) is .Some(decodes) { let _ = read_raw_text(mut t.reader, tag.name, decodes) }
+        return
+    }
+    if t.stage is .Frames || (t.stage is .Head | .AfterHead) && t.start_in_head(tag) { return }
+    t.stage = .Body
+    if t.top() is .Some(top) {
+        if !(top.kind is .Html) {
+            let is_glyph = tag.name == "mglyph" || tag.name == "malignmark"
+            let is_html = if top.name == "annotation-xml" { top.is_point || tag.name == "svg" } else { top.is_point && !(top.kind is .Math && is_glyph) }
+            if !is_html && t.start_foreign(tag) { return }
+        }
+    }
+    t.start_in_table(move tag)
+}
+
+/// What can be before the body. `false` if the body starts with the tag.
+priv fn HtmlTree.start_in_head(mut t: HtmlTree, tag: HtmlTag) -> bool {
+    match tag.name {
+        "html" | "head" | "base" | "basefont" | "bgsound" | "link" | "meta" => true
+        "title" | "style" | "script" | "noframes" => {
+            let _ = read_raw_text(mut t.reader, tag.name, false)
+            true
+        }
+        "template" => {
+            t.templates += 1
+            true
+        }
+        "noscript" => t.stage is .Head
+        "frameset" => {
+            t.stage = .Frames
+            true
+        }
+        "body" => {
+            t.stage = .Body
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn HtmlTree.start_foreign(mut t: HtmlTree, tag: HtmlTag) -> bool {
+    let is_html = match tag.name {
+        "b" | "big" | "blockquote" | "body" | "br" | "center" | "code" | "dd" | "div" | "dl" | "dt" | "em" | "embed" | "h1" | "h2" | "h3" | "h4" | "h5" |
+        "h6" | "head" | "hr" | "i" | "img" | "li" | "listing" | "menu" | "meta" | "nobr" | "ol" | "p" | "pre" | "ruby" | "s" | "small" | "span" |
+        "strong" | "strike" | "sub" | "sup" | "table" | "tt" | "u" | "ul" | "var" => true
+        "font" => attribute_of(tag, "color").is_some() || attribute_of(tag, "face").is_some() || attribute_of(tag, "size").is_some()
+        _ => false
+    }
+    if is_html {
+        t.leave_foreign()
+        return false
+    }
+    let .Some(top) = t.top() else { return false }
+    let kind = top.kind
+    let is_point = if kind is .Svg {
+        tag.name == "foreignobject" || tag.name == "desc" || tag.name == "title"
+    } else {
+        match tag.name {
+            "mi" | "mo" | "mn" | "ms" | "mtext" => true
+            "annotation-xml" => {
+                if attribute_of(tag, "encoding") is .Some(encoding) {
+                    encoding.eq_ignore_ascii_case("text/html") || encoding.eq_ignore_ascii_case("application/xhtml+xml")
+                } else {
+                    false
+                }
+            }
+            _ => false
+        }
+    }
+    t.push(tag.name, kind, is_point)
+    if tag.closes { t.pop() }
+    true
+}
+
+priv fn HtmlTree.leave_foreign(mut t: HtmlTree) {
+    while t.top() is .Some(tag) {
+        if tag.kind is .Html || tag.is_point { return }
+        t.pop()
+    }
+}
+
+/// Ends what is in the innermost table, or in its open section or row.
+priv fn HtmlTree.clear_to_table_part(mut t: HtmlTree) {
+    while t.top() is .Some(tag) {
+        if tag.kind is .Html && is_structure(tag.name) { return }
+        t.pop()
+    }
+}
+
+priv fn HtmlTree.close_cell(mut t: HtmlTree) {
+    t.close_implied()
+    while t.top() is .Some(tag) {
+        let is_cell = tag.is("td") || tag.is("th")
+        t.pop()
+        if is_cell { break }
+    }
+    t.clear_to_border()
+}
+
+priv fn HtmlTree.close_caption(mut t: HtmlTree) {
+    t.close_implied()
+    t.pop_through("caption")
+    t.clear_to_border()
+}
+
+priv fn HtmlTree.start_in_table(mut t: HtmlTree, move tag: HtmlTag) {
+    let name = tag.name.clone()
+    let is_part = is_table_part(name)
+    let is_cell = name == "td" || name == "th"
+    loop {
+        let mode = t.mode()
+        match mode {
+            .Body => break
+            .Cell | .Caption => {
+                if !is_part { break }
+                if mode is .Cell { t.close_cell() } else { t.close_caption() }
+                continue
+            }
+            .Columns => {
+                if name == "col" || name == "html" { return }
+                if name == "template" {
+                    t.templates += 1
+                    return
+                }
+                t.pop()
+                continue
+            }
+            .Table if is_part => {
+                t.clear_to_table_part()
+                match name {
+                    "caption" => {
+                        t.add_border()
+                        t.push(name)
+                        return
+                    }
+                    "colgroup" | "tbody" | "thead" | "tfoot" => {
+                        t.push(name)
+                        return
+                    }
+                    "col" => t.push("colgroup")
+                    _ => t.push("tbody")
+                }
+                continue
+            }
+            .Section if is_part => {
+                t.clear_to_table_part()
+                if name == "tr" {
+                    t.push(name)
+                    return
+                }
+                if is_cell { t.push("tr") } else { t.pop() }
+                continue
+            }
+            .Row if is_part => {
+                t.clear_to_table_part()
+                if is_cell {
+                    t.push(name)
+                    t.add_border()
+                    return
+                }
+                t.pop()
+                continue
+            }
+            _ => {}
+        }
+        match name {
+            "table" => {
+                t.pop_through("table")
+                continue
+            }
+            "style" | "script" => {
+                t.start_raw(name, false, true)
+                return
+            }
+            "template" => {
+                t.templates += 1
+                return
+            }
+            "input" if (if attribute_of(tag, "type") is .Some(ty) { ty.eq_ignore_ascii_case("hidden") } else { false }) => return
+            "form" => {
+                if t.form.is_none() {
+                    t.last_id += 1
+                    t.form = .Some(t.last_id)
+                }
+                return
+            }
+            _ => break
+        }
+    }
+    t.start_in_body(move tag)
+}
+
+priv fn HtmlTree.start_in_body(mut t: HtmlTree, move tag: HtmlTag) {
+    let name = tag.name.clone()
+    if is_block(name) || name == "p" || name == "plaintext" {
+        t.close_paragraph()
+        t.push(name)
+        if name == "plaintext" {
+            t.text(std.text.from_utf8_lossy(t.reader.text.view_of()[t.reader.at..]))
+            t.reader.at = t.reader.text.len()
+        }
+        return
+    }
+    if is_heading(name) {
+        t.close_paragraph()
+        if t.top() is .Some(top) && top.kind is .Html && is_heading(top.name) { t.pop() }
+        t.push(name)
+        return
+    }
+    if name == "a" && t.find_formatting("a") is .Some(at) {
+        let id = t.formatting[at].id
+        t.end_formatting("a")
+        if t.formatting.find_index({ f => f.id == id }) is .Some(k) { let _ = try t.formatting.remove(k) }
+        if t.position(id) is .Some(k) { let _ = try t.open.remove(k) }
+    }
+    if is_formatting(name) {
+        t.reopen_formatting()
+        if name == "nobr" && t.has_in_scope("nobr") {
+            t.end_formatting("nobr")
+            t.reopen_formatting()
+        }
+        t.open_formatting(move tag)
+        return
+    }
+    if raw_kind(name) is .Some(decodes) {
+        if name == "xmp" {
+            t.close_paragraph()
+            t.reopen_formatting()
+        }
+        t.start_raw(name, decodes)
+        return
+    }
+    match name {
+        "html" | "body" | "head" | "frame" | "frameset" | "caption" | "col" | "colgroup" | "tbody" | "td" | "tfoot" | "th" | "thead" | "tr" => return
+        "template" => {
+            t.split()
+            t.templates += 1
+            return
+        }
+        "base" | "basefont" | "bgsound" | "link" | "meta" | "param" | "source" | "track" => {
+            t.split()
+            return
+        }
+        "form" => {
+            if t.form.is_some() { return }
+            t.close_paragraph()
+            t.form = .Some(t.push(name))
+            return
+        }
+        "li" | "dd" | "dt" => {
+            t.close_list_item(name == "li")
+            t.close_paragraph()
+        }
+        "hr" => {
+            t.close_paragraph()
+            if t.has_in_scope("select") { t.close_implied() }
+            t.split()
+            return
+        }
+        "rb" | "rtc" if t.has_in_scope("ruby") => t.close_implied()
+        "rp" | "rt" if t.has_in_scope("ruby") => t.close_implied("rtc")
+        "rb" | "rtc" | "rp" | "rt" => {}
+        "table" => {
+            if !t.is_quirky { t.close_paragraph() }
+            let place = BeforeTable { at: t.pieces.len(), joins: t.joins }
+            t.push(name)
+            t.tables.push(place)
+            return
+        }
+        "button" => {
+            t.close("button")
+            t.reopen_formatting()
+        }
+        "select" => {
+            if t.has_in_scope("select") {
+                t.pop_through("select")
+                return
+            }
+            t.reopen_formatting()
+        }
+        "option" | "optgroup" => {
+            if t.has_in_scope("select") {
+                t.close_implied(if name == "option" { "optgroup" } else { "" })
+            } else if t.is_top("option") {
+                t.pop()
+            }
+            t.reopen_formatting()
+        }
+        "input" => {
+            if t.has_in_scope("select") { t.pop_through("select") }
+            t.reopen_formatting()
+            t.split()
+            return
+        }
+        "area" | "br" | "embed" | "keygen" | "wbr" => {
+            t.reopen_formatting()
+            t.split()
+            return
+        }
+        "img" | "image" => {
+            t.reopen_formatting()
+            t.split()
+            if attribute_of(tag, "src") is .Some(url) && url.starts_with("http") { t.add(HtmlPiece { text: url.to_owned(), is_image: true }) }
+            return
+        }
+        "svg" | "math" => {
+            t.reopen_formatting()
+            t.push(name, if name == "svg" { .Svg } else { .Math })
+            if tag.closes { t.pop() }
+            return
+        }
+        "applet" | "marquee" | "object" => {
+            t.reopen_formatting()
+            t.push(name)
+            t.add_border()
+            return
+        }
+        _ => t.reopen_formatting()
+    }
+    let _ = t.push(name)
+}
+
+/// Ends the item that a new one in the same list follows.
+priv fn HtmlTree.close_list_item(mut t: HtmlTree, is_li: bool) {
+    let i = t.open.len()
+    while i > 0 {
+        i -= 1
+        let name = t.open[i].name.clone()
+        if t.open[i].kind is .Html && (if is_li { name == "li" } else { name == "dd" || name == "dt" }) {
+            t.close_implied(name)
+            t.pop_through(name)
+            return
+        }
+        if t.open[i].is_special() && name != "address" && name != "div" && name != "p" { return }
+    }
+}
+
+priv fn HtmlTree.end(mut t: HtmlTree, name: str) {
+    if t.templates > 0 {
+        if name == "template" { t.templates -= 1 }
+        return
+    }
+    if t.stage is .Frames || name == "template" { return }
+    if t.stage is .Head | .AfterHead {
+        if name == "head" { t.stage = .AfterHead }
+        if name != "body" && name != "html" && name != "br" { return }
+    }
+    if t.stage is .AfterBody && (name == "html" || name == "body") { return }
+    t.stage = .Body
+    if t.top() is .Some(top) && !(top.kind is .Html) {
+        if name == "br" || name == "p" {
+            t.leave_foreign()
+        } else if t.end_foreign(name) {
+            return
+        }
+    }
+    t.end_in_table(name)
+}
+
+priv fn HtmlTree.end_foreign(mut t: HtmlTree, name: str) -> bool {
+    let i = t.open.len()
+    while i > 0 && !(t.open[i - 1].kind is .Html) {
+        i -= 1
+        if t.open[i].name == name {
+            while t.open.len() > i { t.pop() }
+            return true
+        }
+    }
+    false
+}
+
+priv fn HtmlTree.end_in_table(mut t: HtmlTree, name: str) {
+    let is_part = is_table_part(name)
+    loop {
+        let mode = t.mode()
+        if mode is .Body { break }
+        if name == "table" {
+            match mode {
+                .Cell => t.close_cell()
+                .Caption => t.close_caption()
+                .Table => {
+                    t.pop_through("table")
+                    return
+                }
+                _ => {
+                    t.clear_to_table_part()
+                    t.pop()
+                }
+            }
+            continue
+        }
+        if name == "body" || name == "html" { return }
+        if mode is .Columns {
+            if name != "col" { t.pop() }
+            if name == "col" || name == "colgroup" { return }
+            continue
+        }
+        if !is_part { break }
+        match mode {
+            .Cell => {
+                if !t.has_in_scope(name, .Table) { return }
+                if name == "td" || name == "th" {
+                    t.close_implied()
+                    t.pop_through(name)
+                    t.clear_to_border()
+                    return
+                }
+                t.close_cell()
+            }
+            .Caption => {
+                if name == "caption" { t.close_caption() }
+                return
+            }
+            .Row => {
+                if name != "tr" && !(is_section(name) && t.has_in_scope(name, .Table)) { return }
+                t.clear_to_table_part()
+                t.pop()
+                if name == "tr" { return }
+            }
+            .Section => {
+                if !is_section(name) || !t.has_in_scope(name, .Table) { return }
+                t.clear_to_table_part()
+                t.pop()
+                return
+            }
+            _ => return
+        }
+    }
+    t.end_in_body(name)
+}
+
+priv fn HtmlTree.end_in_body(mut t: HtmlTree, name: str) {
+    if is_formatting(name) {
+        t.end_formatting(name)
+        return
+    }
+    if is_block(name) || name == "button" || name == "select" {
+        t.close(name)
+        return
+    }
+    if is_heading(name) {
+        if !t.is_in_scope(.Any, { tag => tag.kind is .Html && is_heading(tag.name) }) { return }
+        t.close_implied()
+        while t.top() is .Some(tag) {
+            let is_last = tag.kind is .Html && is_heading(tag.name)
+            t.pop()
+            if is_last { return }
+        }
+        return
+    }
+    match name {
+        "body" | "html" => {
+            if !t.open.any({ tag => tag.ends_scope(.Any) }) { t.stage = .AfterBody }
+        }
+        "form" => {
+            let .Some(id) = std.mem.take(mut t.form) else { return }
+            if !t.is_in_scope(.Any, { tag => tag.id == id }) { return }
+            t.close_implied()
+            if t.top() is .Some(top) && top.id == id {
+                t.pop()
+            } else if t.position(id) is .Some(at) {
+                let _ = try t.open.remove(at)
+            }
+        }
+        "p" => {
+            if t.has_in_scope("p", .Button) { t.close_paragraph() } else { t.split() }
+        }
+        "li" => { let _ = t.close(name, .List) }
+        "dd" | "dt" => { let _ = t.close(name) }
+        "applet" | "marquee" | "object" => {
+            if t.close(name) { t.clear_to_border() }
+        }
+        "br" => {
+            t.reopen_formatting()
+            t.split()
+        }
+        _ => t.end_other(name)
+    }
+}

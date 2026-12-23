@@ -1,0 +1,271 @@
+/// Splits HTML into tags and text the way browsers do (html.spec.whatwg.org, "Tokenization"), except for the escapes
+/// inside `<script>`.
+namespace data
+
+priv enum HtmlToken {
+    Text(str)
+    Start(HtmlTag)
+    End(str)
+    Comment
+    Doctype(str)
+    Finish
+}
+
+priv struct HtmlTag {
+    name: str
+    /// The first of each name.
+    attributes: Vec<(str, str)> = []
+    /// Whether it ends in `/>`.
+    closes: bool = false
+}
+
+priv fn attribute_of(t: HtmlTag, name: str) -> Option<view str> {
+    for a in t.attributes { if a.0 == name { return .Some(a.1) } }
+    .None
+}
+
+priv struct HtmlReader { text: Vec<u8>, at: u64 = 0 }
+
+priv fn read_from(html: str) -> HtmlReader {
+    let source: [u8] = html
+    let text: Vec<u8> = Vec.with_capacity(source.len())
+    for i in 0..source.len() {
+        if source[i] == '\r' {
+            if i + 1 == source.len() || source[i + 1] != '\n' { text.push('\n') }
+        } else {
+            text.push(source[i])
+        }
+    }
+    HtmlReader { text: move text }
+}
+
+priv fn HtmlReader.peek(r: HtmlReader, ahead: u64 = 0) -> u8 { if r.at + ahead < r.text.len() { r.text[r.at + ahead] } else { 0 } }
+
+priv fn is_html_space(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' || c == 12 }
+priv fn ends_tag_name(c: u8) -> bool { is_html_space(c) || c == '/' || c == '>' }
+
+/// Whether `text` goes on with `word`, in lower case, whatever its own case is.
+priv fn HtmlReader.follows(r: HtmlReader, word: str, ahead: u64 = 0) -> bool {
+    let bytes: [u8] = word
+    if r.at + ahead + bytes.len() > r.text.len() { return false }
+    for i in 0..bytes.len() { if std.text.ascii_lower(r.text[r.at + ahead + i]) != bytes[i] { return false } }
+    true
+}
+
+/// Moves past the next `mark`, or to the end.
+priv fn HtmlReader.skip_past(mut r: HtmlReader, mark: str) {
+    while r.at < r.text.len() && !r.follows(mark) { r.at += 1 }
+    r.at = std.num.min<u64>(r.at + mark.len(), r.text.len())
+}
+
+/// The next token. `is_foreign` allows CDATA, which only SVG and MathML have.
+priv fn next_token(mut r: HtmlReader, is_foreign: bool) -> HtmlToken {
+    let text = std.bytes.Bytes.new()
+    while r.at < r.text.len() {
+        let c = r.text[r.at]
+        if c == '&' {
+            r.push_reference(mut text, false)
+            continue
+        }
+        if c == '<' {
+            let next = r.peek(1)
+            let is_markup = std.text.is_ascii_alpha(next) || next == '!' || next == '?' || next == '/' && r.at + 2 < r.text.len()
+            if is_markup {
+                if r.follows("</>") {
+                    r.at += 3
+                    continue
+                }
+                if is_foreign && r.follows("<![cdata[") {
+                    let from = r.at + 9
+                    r.skip_past("]]>")
+                    let end = if r.at >= from + 3 && r.text[r.at - 1] == '>' { r.at - 3 } else { r.at }
+                    text.push_bytes(r.text.view_of()[from..end])
+                    continue
+                }
+                if !text.is_empty() { return .Text(std.text.from_utf8_lossy(text.view_of())) }
+                if r.read_markup() is .Some(token) { return token }
+                continue
+            }
+        }
+        text.push_byte(c)
+        r.at += 1
+    }
+    if text.is_empty() { .Finish } else { .Text(std.text.from_utf8_lossy(text.view_of())) }
+}
+
+/// What starts with `<` at the reader. Nothing if the input ends inside a tag.
+priv fn HtmlReader.read_markup(mut r: HtmlReader) -> Option<HtmlToken> {
+    if r.follows("<!--") {
+        r.at += 4
+        r.skip_comment()
+        return .Some(.Comment)
+    }
+    if r.follows("<!doctype") {
+        r.at += 9
+        while is_html_space(r.peek()) { r.at += 1 }
+        let name = r.read_name({ c => is_html_space(c) || c == '>' })
+        r.skip_past(">")
+        return .Some(.Doctype(name))
+    }
+    let is_end = r.peek(1) == '/'
+    if !std.text.is_ascii_alpha(r.peek(if is_end { 2 } else { 1 })) {
+        r.skip_past(">")
+        return .Some(.Comment)
+    }
+    r.at += if is_end { 2 } else { 1 }
+    let tag = HtmlTag { name: r.read_name(ends_tag_name) }
+    loop {
+        while is_html_space(r.peek()) || r.peek() == '/' && r.peek(1) != '>' { r.at += 1 }
+        if r.at >= r.text.len() { return .None }
+        if r.peek() == '/' {
+            tag.closes = true
+            r.at += 1
+        }
+        if r.peek() == '>' {
+            r.at += 1
+            return .Some(if is_end { .End(tag.name) } else { .Start(tag) })
+        }
+        let from = r.at
+        // A name can start with `=`.
+        r.at += 1
+        while r.at < r.text.len() && !ends_tag_name(r.peek()) && r.peek() != '=' { r.at += 1 }
+        let name = std.text.ascii_lower_str(std.text.from_utf8_lossy(r.text.view_of()[from..r.at]))
+        while is_html_space(r.peek()) { r.at += 1 }
+        let value = if r.peek() == '=' {
+            r.at += 1
+            r.read_value()
+        } else {
+            ""
+        }
+        if attribute_of(tag, name).is_none() { tag.attributes.push((move name, move value)) }
+    }
+}
+
+priv fn HtmlReader.read_name(mut r: HtmlReader, ends: (u8) -> bool) -> str {
+    let from = r.at
+    while r.at < r.text.len() && !ends(r.text[r.at]) { r.at += 1 }
+    std.text.ascii_lower_str(std.text.from_utf8_lossy(r.text.view_of()[from..r.at]))
+}
+
+priv fn HtmlReader.read_value(mut r: HtmlReader) -> str {
+    while is_html_space(r.peek()) { r.at += 1 }
+    let quote = r.peek()
+    let is_quoted = quote == '"' || quote == '\''
+    if is_quoted { r.at += 1 }
+    let out = std.bytes.Bytes.new()
+    while r.at < r.text.len() {
+        let c = r.text[r.at]
+        if is_quoted && c == quote {
+            r.at += 1
+            break
+        }
+        if !is_quoted && (is_html_space(c) || c == '>') { break }
+        if c == '&' {
+            r.push_reference(mut out, true)
+        } else {
+            out.push_byte(c)
+            r.at += 1
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Past a comment whose `<!--` was read.
+priv fn HtmlReader.skip_comment(mut r: HtmlReader) {
+    if r.follows(">") {
+        r.at += 1
+        return
+    }
+    if r.follows("->") {
+        r.at += 2
+        return
+    }
+    while r.at < r.text.len() {
+        if r.follows("-->") {
+            r.at += 3
+            return
+        }
+        if r.follows("--!>") {
+            r.at += 4
+            return
+        }
+        r.at += 1
+    }
+}
+
+/// The content of an element that has no tags in it, up to and past its end tag. `decodes` its character references.
+priv fn read_raw_text(mut r: HtmlReader, name: str, decodes: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    while r.at < r.text.len() {
+        if r.follows("</") && r.follows(name, 2) && r.at + 2 + name.len() < r.text.len() && ends_tag_name(r.peek(2 + name.len())) {
+            let _ = r.read_markup()
+            break
+        }
+        if decodes && r.text[r.at] == '&' {
+            r.push_reference(mut out, false)
+            continue
+        }
+        out.push_byte(r.text[r.at])
+        r.at += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// What windows-1252 has where Unicode has control characters: `&#150;` is a dash.
+priv const WINDOWS_1252: [u32; 32] = [
+    0x20AC, 0x81, 0x201A, 0x192, 0x201E, 0x2026, 0x2020, 0x2021, 0x2C6, 0x2030, 0x160, 0x2039, 0x152, 0x8D, 0x17D, 0x8F,
+    0x90, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x2DC, 0x2122, 0x161, 0x203A, 0x153, 0x9D, 0x17E, 0x178,
+]
+
+/// Reads the character reference at `&`, or only the `&` if there is none.
+priv fn HtmlReader.push_reference(mut r: HtmlReader, mut out: std.bytes.Bytes, in_attribute: bool) {
+    if r.peek(1) == '#' {
+        r.push_numeric_reference(mut out)
+        return
+    }
+    let from = r.at + 1
+    let end = from
+    while end < r.text.len() && std.text.is_ascii_alnum(r.text[end]) { end += 1 }
+    if end < r.text.len() && r.text[end] == ';' {
+        if find_entity(r.text.view_of()[from..end]) is .Some(characters) {
+            out.push_str(characters)
+            r.at = end + 1
+            return
+        }
+    }
+    let bare = bare_entity_len(r.text.view_of()[from..end])
+    let after = if from + bare < r.text.len() { r.text[from + bare] } else { 0 }
+    if bare == 0 || in_attribute && (after == '=' || std.text.is_ascii_alnum(after)) {
+        out.push_byte('&')
+        r.at += 1
+        return
+    }
+    out.push_str(find_entity(r.text.view_of()[from..from + bare]) ?? "")
+    r.at = from + bare
+}
+
+priv fn HtmlReader.push_numeric_reference(mut r: HtmlReader, mut out: std.bytes.Bytes) {
+    let is_hex = r.peek(2) == 'x' || r.peek(2) == 'X'
+    let base: u32 = if is_hex { 16 } else { 10 }
+    let from = r.at + (if is_hex { 3 } else { 2 })
+    let end = from
+    let code: u32 = 0
+    while end < r.text.len() {
+        let c = std.text.ascii_lower(r.text[end])
+        let digit: u32 = if c >= '0' && c <= '9' { (c - '0').to_u32() } else if c >= 'a' && c <= 'f' { (c - 'a').to_u32() + 10 } else { 99 }
+        if digit >= base { break }
+        if code <= 0x10FFFF { code = code * base + digit }
+        end += 1
+    }
+    if end == from {
+        out.push_byte('&')
+        r.at += 1
+        return
+    }
+    if code >= 0x80 && code < 0xA0 { code = WINDOWS_1252[(code - 0x80).to_u64()] }
+    if code == 0 || code > 0x10FFFF || code >= 0xD800 && code < 0xE000 { code = 0xFFFD }
+    let character = ""
+    character.push_scalar(code)
+    out.push_str(character)
+    r.at = if end < r.text.len() && r.text[end] == ';' { end + 1 } else { end }
+}
