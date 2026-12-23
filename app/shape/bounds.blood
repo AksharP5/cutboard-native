@@ -240,33 +240,3 @@ pub fn get_selection_box_shape(e: model.Element, scene: model.Scene, padding: f6
     let spin = rotation(c.center(), e.angle)
     [spin.apply(geo.pt(b.x1, b.y1)), spin.apply(geo.pt(b.x2, b.y1)), spin.apply(geo.pt(b.x2, b.y2)), spin.apply(geo.pt(b.x1, b.y2))]
 }
-
-struct CachedBounds { id: str = "", version: u64 = 0, nonce: u32 = 0, label_version: u64 = 0, bounds: geo.Bounds = geo.Bounds {} }
-
-/// Remembers the bounds of the lines, arrows and strokes at each scene position until their version changes; the
-/// other types cost less to compute than to look up. Keep one next to the scene for work that visits every element.
-pub struct BoundsCache { priv entries: Vec<CachedBounds> = [] }
-
-pub fn BoundsCache.new() -> BoundsCache { BoundsCache {} }
-
-/// `get_element_bounds` of the element at a scene position.
-pub fn BoundsCache.bounds(mut c: BoundsCache, scene: model.Scene, i: u64) -> geo.Bounds {
-    let e = scene.elements[i]
-    if !e.is_linear() && !(e.ty is .Freedraw) { return get_element_bounds(e, scene) }
-    while c.entries.len() <= i { c.entries.push(CachedBounds {}) }
-    let label_version = if get_bound_text_element(e, scene) is .Some(label) { label.version } else { 0u64 }
-    let hit = c.entries[i].version == e.version
-        && c.entries[i].nonce == e.version_nonce
-        && c.entries[i].label_version == label_version
-        && c.entries[i].id == e.id
-    if !hit {
-        c.entries[i] = CachedBounds {
-            id: e.id.clone()
-            version: e.version
-            nonce: e.version_nonce
-            label_version
-            bounds: get_element_bounds(e, scene)
-        }
-    }
-    c.entries[i].bounds
-}
