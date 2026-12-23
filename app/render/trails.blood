@@ -1,0 +1,120 @@
+/// How the trails of the laser, eraser, shape and lasso tools look. Port of the drawing in `animatedTrail.ts`,
+/// `laserTrails.ts`, `eraser/index.ts`, `drawShapeTrail.ts` and `lasso/LassoPath.ts` of `@excalidraw/excalidraw`; the
+/// trails themselves are `sketch.AnimatedTrail`.
+namespace render
+
+/// A trail for `OverlayInput.trails`, in CSS pixels of the canvas.
+pub struct TrailShape {
+    pub path: geo.Path
+    pub fill: raster.Color
+    /// The lasso's moving dashes.
+    pub line: Option<raster.Color> = .None
+    pub dash_offset: f64 = 0.0
+}
+
+pub fn laser_options() -> sketch.LaserOptions {
+    sketch.LaserOptions { simplify: 0.0, streamline: 0.4, size_mapping: .Decay { time: 1000.0, length: 50.0 } }
+}
+
+pub fn eraser_options() -> sketch.LaserOptions {
+    sketch.LaserOptions { streamline: 0.2, size: 5.0, keep_head: true, size_mapping: .Decay { time: 200.0, length: 10.0 } }
+}
+
+/// The options hold for the zoom and stroke width the trail was started with: make them anew when these change.
+pub fn draw_shape_options(state: model.AppState) -> sketch.LaserOptions {
+    let width = model.get_stroke_width_by_key(.Line, state.current_item_stroke_width_key)
+    sketch.LaserOptions { simplify: 0.0, streamline: 0.4, size: 1.0, size_mapping: .Fixed(geo.clamp(width * 0.65 * state.zoom, 1.25, 4.0)) }
+}
+
+pub fn lasso_options() -> sketch.LaserOptions { sketch.LaserOptions { streamline: 0.4 } }
+
+/// The color of the eraser's and the shape tool's trails.
+pub fn grey_trail_color(theme: model.Theme) -> raster.Color {
+    if theme is .Light { raster.Color.rgba(0, 0, 0, 51) } else { raster.Color.rgba(255, 255, 255, 51) }
+}
+
+pub fn laser_color() -> raster.Color { css_color(model.DEFAULT_LASER_COLOR) }
+
+priv fn trail_view(state: model.AppState) -> sketch.TrailView {
+    sketch.TrailView { zoom: state.zoom, scroll_x: state.scroll_x, scroll_y: state.scroll_y }
+}
+
+/// What to draw of a trail now, `now` being on the clock its points were added by. `.None` once it has faded away,
+/// until then draw it again every frame.
+pub fn trail_shape(mut trail: sketch.AnimatedTrail, state: model.AppState, now: f64, color: raster.Color) -> Option<TrailShape> {
+    let path = geo.Path.new()
+    if !trail.frame(trail_view(state), now, mut path) { return .None }
+    .Some(TrailShape { path, fill: color })
+}
+
+priv const LASSO_CORNER_TRIM: f64 = 4.0
+priv const LASSO_DASH_LENGTH: f64 = 7.0
+priv const LASSO_DASH_DURATION: f64 = 300.0
+
+/// `LassoPath.onFrame`. The dashes move: draw it again every frame while there is one.
+pub fn lasso_shape(trail: sketch.AnimatedTrail, state: model.AppState, now: f64, selection_color: str) -> Option<TrailShape> {
+    let pointer = trail.current ?? return .None
+    let view = trail_view(state)
+    let stroke = [view.to_viewport(geo.pt(p.x, p.y)) for p in pointer.get_stroke_centerline()]
+    if stroke.len() < 2 { return .None }
+    // The streamlined line trails behind the pointer.
+    let last = pointer.original_points[pointer.original_points.len() - 1]
+    stroke.push(view.to_viewport(geo.pt(last.x, last.y)))
+    let offset = round_lasso_corners(mut stroke)
+    let phase = now / LASSO_DASH_DURATION - std.f64.floor(now / LASSO_DASH_DURATION)
+    let n = stroke.len()
+    // The closing edge comes first, so that a cut off dash is at the pointer.
+    let start = geo.point_center(stroke[n - 2], stroke[n - 1])
+    let path = geo.Path.new()
+    path.move_to(geo.js.round(start.x * 100.0) / 100.0, geo.js.round(start.y * 100.0) / 100.0)
+    let rest = geo.Path.new()
+    sketch.push_stroke_path(mut rest, stroke, true)
+    for s in rest.segs { path.segs.push(if s is .Move(p) { .Line(p) } else { s }) }
+    let color = css_color(selection_color)
+    .Some(TrailShape { path, fill: color.fade(0.05), line: .Some(color), dash_offset: -offset - phase * LASSO_DASH_LENGTH * 2.0 })
+}
+
+/// `roundLassoCorners`: rounds the corners at the press and at the pointer, and returns how far along the path the
+/// dashes start.
+priv fn round_lasso_corners(mut stroke: Vec<geo.Point>) -> f64 {
+    let n = stroke.len()
+    let start = stroke[0]
+    let end = stroke[n - 1]
+    let gap = geo.point_distance(start, end)
+    let span = geo.js.min(2.0 * LASSO_CORNER_TRIM, gap)
+    let first = n
+    let last = n
+    for i in 0..n {
+        if first == n && geo.point_distance(start, stroke[i]) >= span { first = i }
+        if geo.point_distance(end, stroke[i]) >= span { last = i }
+    }
+    if span == 0.0 || first == n || last == n || first > last || n < 4 {
+        stroke.push(end)
+        return gap
+    }
+    let near_last = stroke[last]
+    let near_first = stroke[first]
+    let out: Vec<geo.Point> = [toward(start, end, span / 2.0), start, toward(start, near_first, span)]
+    for p in stroke[first..last + 1] { out.push(p) }
+    out.push(toward(end, near_last, span))
+    out.push(end)
+    out.push(toward(end, start, span))
+    let entry = out[0]
+    let exit = geo.point_center(start, out[2])
+    let middle = geo.point_center(start, geo.point_center(entry, exit))
+    stroke = move out
+    gap - span + 2.0 * geo.point_distance(entry, middle) - span / 2.0
+}
+
+priv fn toward(from: geo.Point, to: geo.Point, distance: f64) -> geo.Point {
+    from.add(to.sub(from).scale(distance / geo.point_distance(from, to)))
+}
+
+fn TrailShape.draw(t: TrailShape, mut ink: Ink) {
+    if t.path.segs.is_empty() { return }
+    ink.fill(t.path, t.fill)
+    if t.line is .Some(color) {
+        let style = raster.StrokeStyle { width: 1.0, join: .Round, dash: [LASSO_DASH_LENGTH], dash_offset: t.dash_offset }
+        ink.stroke(t.path, style, color)
+    }
+}

@@ -16,10 +16,10 @@ Each folder under `app/` is one Blood package. A package may only depend on pack
 | `raster` | display lists and the CPU rasterizer that turns them into pixels | Canvas2D |
 | `typeface` | bundled fonts, shaping, measuring, glyph outlines, wrapping | `element/src/{textMeasurements,textWrapping,listMarker}.ts`, browser text layout |
 | `mermaid` | Mermaid definitions: parsing, layout, SVG text and element skeletons | `excalidraw/mermaid.ts`, `@excalidraw/mermaid-to-excalidraw`, `pele` |
-| `shape` | element geometry: bounds, collision, distance, shape generation, text layout, bindings, elbow routing, linear editing, resize, drag, frames, z-order, crop, flowchart, bucket fill | rest of `packages/element` |
+| `shape` | element geometry: bounds, collision, distance, shape generation, text layout, bindings, elbow routing, linear editing, resize, drag, frames, z-order, crop, flowchart, bucket fill, sticky notes, shape recognition, elements from skeletons | rest of `packages/element` |
 | `history` | store, deltas, undo and redo | `packages/history` |
-| `render` | static scene, interactive scene, snap lines, SVG and PNG export | `excalidraw/renderer`, `excalidraw/scene`, `element/src/renderElement.ts` |
-| `data` | files, library, clipboard formats, charts, inserting Mermaid diagrams, PNG/SVG scene embedding | `excalidraw/data`, `charts`, `clipboard.ts` |
+| `render` | static scene, interactive scene, snap lines, SVG and PNG export with the scene embedded | `excalidraw/renderer`, `excalidraw/scene`, `element/src/renderElement.ts` |
+| `data` | clipboard formats and pasted HTML, tables and their charts, merging drawings and libraries, file types, what an export contains | `excalidraw/data/{reconcile,library,blob}.ts`, `charts`, `clipboard.ts` |
 | `editor` | headless editor: pointer, keyboard, wheel, tools, text editing, actions, commands | `components/App*.ts*`, `actions`, `snapping.ts`, `lasso`, `eraser`, `wysiwyg` |
 | `widget` | immediate UI toolkit over `raster` display lists | component primitives |
 | `chrome` | toolbar, panels, menus, dialogs, sidebar, search, stats, help, command palette, i18n | `excalidraw/components` |
@@ -115,6 +115,29 @@ The proof is the real `App`, driven in upstream's own vitest setup, against `Edi
 | `wait` | nothing, only time passes |
 
 `mods` is any of `shift`, `ctrl` and `alt`, separated by spaces.
+
+## Widget
+
+`app/widget` is the toolkit that `chrome` draws the interface with. The application keeps all state in its own structs. A function describes the whole interface from that state, and runs again whenever something may have changed. A control returns what happened to it from the call that describes it:
+
+```
+if ui.button("Undo", icon: .Some(Icon.Undo), disabled: !can_undo) { run(.Undo) }
+let _ = ui.checkbox("Background", mut state.export_background)
+let anchor = ui.last()
+state.is_menu_open = ui.menu(state.is_menu_open, anchor, name: "Main menu") { ui => ... }
+```
+
+`Ui` itself keeps only what no application wants to know: focus, hover, scroll offsets, the caret and undo of text fields, timers and running animations.
+
+- **Loop.** Give each input event to `event(event, now)`, and time to `advance(now)` at `next_wake()`. If `is_stale()`, call `frame(screen, now, fonts, describe)`. Then, for each rectangle of `take_damage()`, `paint` it into a display list and render that, scaled by `Screen.scale`. `take_requests()` holds what the window must do with the clipboard, `cursor()` and `caret()` what it must show. With no event and no wake there is no work.
+- **Whose event.** `event` returns `.Ui` or `.Canvas`. A press belongs to one of them until its release, wherever the pointer goes. A press beside an open menu closes it and still reaches the canvas; a dialog lets nothing through. Keys go to the canvas unless a control or an open overlay uses them.
+- **Layout.** `row`, `column` and `stack` take a `Box`: `w` and `h` as `Hug`, `Px`, `Fill` or `Part`, `gap`, `pad`, `grow`, `wrap`, limits and alignment as in flexbox, and `pin` for a place of its own. `float` hangs a box on another one, flipped or shifted to stay on the screen; menus, popovers, dialogs and tooltips are floats. `hole` leaves room for the drawing and says where. `ui.is_rtl` mirrors everything.
+- **Identity.** A control is known from one frame to the next by its key, which is its name unless `key` is given, within the boxes around it. Wrap rows that share names in `scope(key)`.
+- **Repainting.** The new description is compared with the last. If it is the same, nothing is laid out. Otherwise only the rectangles of what looks different are damaged. Hover, press and focus are looks of one description, so a pointer passing over buttons describes nothing, unless the interface asked `is_hovered`.
+- **Time and motion.** Animations and delays follow the `now` that is passed in and end by themselves. `is_calm` is the reduced motion setting: things jump to where they end.
+- **Accessibility.** `access()` lists every control with role, name, value, state and bounds, parents first. Tests find controls with `find(role, name)` and work them through `event`.
+
+`theme.blood` and `icon_data.blood` are generated from upstream's SCSS and `icons.tsx` by `scripts/widget-theme.ts` and `scripts/widget-icons.ts`. Colors on controls come from `ui.theme`, never from literals. To see every widget, `WIDGET_GALLERY=<folder> blood test app/widget -k gallery` writes pictures; `WIDGET_BENCH=<file> blood test app/widget --release -k timing` writes timings.
 
 ## Oracle
 

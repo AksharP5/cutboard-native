@@ -1,0 +1,472 @@
+/// Port of `excalidraw/renderer/interactiveScene.ts`: selection, handles, highlights and everything else that is
+/// drawn over the scene while it is edited. Other people's cursors and selections aren't: this app has no
+/// collaboration.
+namespace render
+
+@derive(Copy, Eq, Show) pub enum ArcUnit { Percent, Degrees }
+
+/// What the overlay shows that isn't in the app state.
+pub struct OverlayInput {
+    /// `--color-selection`. Empty for the theme's own.
+    pub selection_color: str = ""
+    /// `app.lastPointerMoveCoords`, in the scene.
+    pub pointer: Option<geo.Point> = .None
+    /// Whether Shift was held then (`shouldRotateWithDiscreteAngle`).
+    pub is_angle_locked: bool = false
+    /// On a phone or tablet: no handle to make a text fit its content again.
+    pub is_small_device: bool = false
+    /// The feature flag `COMPLEX_BINDINGS`.
+    pub complex_bindings: bool = false
+    /// Milliseconds since the pointer came to rest over a shape, while it decides how the arrow binds.
+    pub bind_countdown: Option<f64> = .None
+    /// The ellipse whose end side is being dragged, and what its sweep is shown in.
+    pub swept_ellipse: Option<str> = .None
+    pub arc_unit: ArcUnit = .Percent
+    pub shows_scrollbars: bool = true
+    /// Parts of the canvas covered by notches and rounded corners (`safe-area-inset`).
+    pub safe_area: model.Offsets = model.Offsets {}
+    pub is_rtl: bool = false
+    /// What the laser, eraser, lasso and shape tools leave behind the pointer.
+    pub trails: Vec<TrailShape> = []
+}
+
+/// Kept from frame to frame, so that only what changed is drawn again.
+pub struct Overlay {
+    /// Moves with the scene.
+    pub scene_ink: Ink = Ink {}
+    /// Stays where it is on the screen.
+    pub screen_ink: Ink = Ink {}
+    pub scroll_bars: ScrollBars = ScrollBars {}
+    priv selected: model.SelectedElements = model.SelectedElements.new()
+    priv bounds: shape.BoundsCache = shape.BoundsCache.new()
+}
+
+pub fn Overlay.new() -> Overlay { Overlay {} }
+
+/// Call when another document is opened.
+pub fn Overlay.reset(mut o: Overlay) { o = Overlay.new() }
+
+/// What all parts of the overlay are drawn with.
+struct Pen {
+    zoom: f64
+    is_dark: bool
+    selection: str
+}
+
+fn Pen.color(p: Pen, light: str) -> raster.Color { themed(light, p.is_dark) }
+
+priv const LOCKED_COLOR: str = "#ced4da"
+priv const HIGHLIGHT_COLOR: str = "rgb(0,118,255)"
+
+/// Draws the overlay for the state. `content` are the bounds of the whole document, for the scrollbars.
+pub fn Overlay.update(
+    mut o: Overlay, scene: model.Scene, state: model.AppState, input: OverlayInput, grid: PixelGrid, scroll: geo.Point,
+    content: Option<geo.Bounds>, mut fonts: typeface.Fonts
+) {
+    let is_dark = state.theme is .Dark
+    let pen = Pen {
+        zoom: state.zoom
+        is_dark
+        selection: if !input.selection_color.is_empty() { input.selection_color.clone() } else if is_dark { "#b4b0ff" } else { "#6965db" }
+    }
+    let width = device_size(state.width, grid.dpr).to_f64()
+    let height = device_size(state.height, grid.dpr).to_f64()
+    let ink = std.mem.replace(mut o.scene_ink, Ink {})
+    ink.begin(grid.k(), geo.Bounds { x1: -scroll.x, y1: -scroll.y, x2: width - scroll.x, y2: height - scroll.y })
+    o.selected.update(scene, state.selected_element_ids)
+    o.draw(mut ink, scene, state, input, pen, mut fonts)
+    ink.end()
+    o.scene_ink = move ink
+
+    o.screen_ink.begin(grid.dpr, geo.Bounds { x2: width, y2: height })
+    o.scroll_bars = if input.shows_scrollbars && content.is_some() {
+        get_scroll_bars(content ?? geo.Bounds {}, width / grid.dpr, height / grid.dpr, geo.pt(scroll.x / grid.k(), scroll.y / grid.k()), state.zoom, input)
+    } else {
+        ScrollBars {}
+    }
+    draw_scroll_bars(mut o.screen_ink, o.scroll_bars, pen)
+    for trail in input.trails { trail.draw(mut o.screen_ink) }
+    o.screen_ink.end()
+}
+
+priv fn Overlay.draw(
+    mut o: Overlay, mut ink: Ink, scene: model.Scene, state: model.AppState, input: OverlayInput, pen: Pen, mut fonts: typeface.Fonts
+) {
+    let selected = o.selected.list()
+    let line = state.selected_linear_element
+    if line is .Some(editor) && editor.is_editing {
+        if live(scene, editor.element_id) is .Some(e) { draw_linear_handles(mut ink, e, scene, editor, pen) }
+    }
+    if state.selection_element is .Some(box) && !state.is_cropping { draw_selection_box(mut ink, box, pen) }
+    if model.get_active_text_element(scene, selected, state) is .Some(i) {
+        let text = scene.elements[i]
+        if text.ty is .Text && !text.auto_resize && !input.is_small_device { draw_auto_resize_handle(mut ink, text, pen) }
+    }
+    if state.editing_text_element is .Some(id) {
+        if live(scene, id) is .Some(text) && !text.auto_resize { draw_text_box(mut ink, text, geo.pt(text.x, text.y), pen) }
+    }
+    if state.is_binding_enabled && state.suggested_binding is .Some(suggested) {
+        if live(scene, suggested.element_id) is .Some(e) {
+            if input.complex_bindings {
+                draw_complex_binding_highlight(mut ink, e, scene, state, input, pen)
+            } else {
+                let how = HighlightOptions { mid_point: suggested.mid_point, is_inside: suggested.inside, is_angle_locked: input.is_angle_locked }
+                draw_binding_highlight(mut ink, e, how, scene, state, input.pointer, pen)
+            }
+        }
+    }
+    if state.text_tool_hover is .Some(hover) { draw_text_tool_hover(mut ink, hover, scene, state, input, pen) }
+    if state.frame_to_highlight is .Some(id) { if live(scene, id) is .Some(frame) { draw_frame_highlight(mut ink, frame, scene, pen) } }
+    if state.elements_to_highlight is .Some(ids) {
+        let elements: Vec<u64> = []
+        for id in ids { if scene.position(id) is .Some(i) { elements.push(i) } }
+        draw_boxes(mut ink, scene, state, elements, pen.color(HIGHLIGHT_COLOR), false, pen)
+    }
+    if state.active_locked_id is .Some(id) {
+        let elements: Vec<u64> = if live(scene, id).is_some() { [scene.position(id) ?? 0] } else { shape.get_elements_in_group(scene, id) }
+        draw_boxes(mut ink, scene, state, elements, pen.color(LOCKED_COLOR), true, pen)
+    }
+    if line is .Some(editor) {
+        if selected.len() == 1 && editor.is_editing && scene.elements[selected[0]].id == editor.element_id {
+            draw_linear_handles(mut ink, scene.elements[selected[0]], scene, editor, pen)
+        }
+        if live(scene, editor.element_id) is .Some(e) { draw_line_state(mut ink, e, editor, scene, state, pen) }
+    }
+    let is_editing_line = if line is .Some(editor) { editor.is_editing } else { false }
+    if state.multi_element.is_none() && state.new_element.is_none() && !is_editing_line {
+        o.draw_selection(mut ink, scene, state, input, pen, mut fonts)
+    }
+    draw_search_matches(mut ink, scene, state, pen)
+    draw_snap_lines(mut ink, state, pen)
+}
+
+fn live(scene: model.Scene, id: str) -> Option<view model.Element> from { scene } {
+    let e = scene.get(id) ?? return .None
+    if e.is_deleted { .None } else { .Some(e) }
+}
+
+/// `renderSelectionElement`: the box being dragged to select what is in it.
+priv fn draw_selection_box(mut ink: Ink, e: model.Element, pen: Pen) {
+    // Half a pixel off, for crisp lines.
+    let offset = 0.5 / pen.zoom
+    let b = geo.Bounds { x1: e.x + offset, y1: e.y + offset, x2: e.x + offset + e.width, y2: e.y + offset + e.height }
+    ink.fill_rect(b, pen.color("rgba(0, 0, 200, 0.04)"))
+    ink.stroke_rect(b, 0.0, raster.StrokeStyle { width: 1.0 / pen.zoom }, css_color(pen.selection))
+}
+
+/// `getTextBoxPadding`.
+pub fn get_text_box_padding(zoom: f64) -> f64 { model.DEFAULT_TRANSFORM_HANDLE_SPACING * 2.0 / zoom }
+
+/// `renderTextBox`: around a text of fixed width while it is edited.
+priv fn draw_text_box(mut ink: Ink, text: model.Element, at: geo.Point, pen: Pen) {
+    let padding = get_text_box_padding(pen.zoom)
+    let half = geo.pt(text.width / 2.0 + padding, text.height / 2.0 + padding)
+    ink.push(geo.Affine.translation(at.x + text.width / 2.0, at.y + text.height / 2.0).then_inner(geo.Affine.rotation(text.angle)))
+    let style = raster.StrokeStyle { width: 1.0 / pen.zoom, dash: [6.0 / pen.zoom, 4.0 / pen.zoom] }
+    ink.stroke_rect(geo.Bounds { x1: -half.x, y1: -half.y, x2: half.x, y2: half.y }, 0.0, style, css_color(pen.selection, 0.5))
+    ink.pop()
+}
+
+/// `getTextAutoResizeHandle`: the bar beside a text that no longer fits its content by itself.
+@derive(Copy, Eq, Show)
+pub struct TextAutoResizeHandle { pub center: geo.Point, pub start: geo.Point, pub end: geo.Point, pub hitbox: geo.Size }
+
+priv const AUTO_RESIZE_HANDLE_LENGTH: f64 = 16.0
+
+pub fn get_text_auto_resize_handle(text: model.Element, zoom: f64) -> Option<TextAutoResizeHandle> {
+    let padding = get_text_box_padding(zoom)
+    if AUTO_RESIZE_HANDLE_LENGTH > (text.height + padding * 2.0) * zoom * 0.8 { return .None }
+    let half = AUTO_RESIZE_HANDLE_LENGTH / zoom / 2.0
+    let middle = geo.pt(text.x + text.width / 2.0, text.y + text.height / 2.0)
+    let center = geo.point_rotate_rads(geo.pt(middle.x + text.width / 2.0 + padding + 12.0 / zoom, middle.y), middle, text.angle)
+    .Some(TextAutoResizeHandle {
+        center
+        start: geo.point_rotate_rads(geo.pt(center.x, center.y - half), center, text.angle)
+        end: geo.point_rotate_rads(geo.pt(center.x, center.y + half), center, text.angle)
+        hitbox: geo.Size { width: 10.0 / zoom, height: (AUTO_RESIZE_HANDLE_LENGTH + 2.0) / zoom }
+    })
+}
+
+/// `isPointHittingTextAutoResizeHandle`, on a desktop.
+pub fn is_point_hitting_text_auto_resize_handle(p: geo.Point, text: model.Element, zoom: f64) -> bool {
+    let handle = get_text_auto_resize_handle(text, zoom) ?? return false
+    let q = geo.point_rotate_rads(p, handle.center, -text.angle)
+    (q.x - handle.center.x).abs() <= handle.hitbox.width / 2.0 && (q.y - handle.center.y).abs() <= handle.hitbox.height / 2.0
+}
+
+priv fn draw_auto_resize_handle(mut ink: Ink, text: model.Element, pen: Pen) {
+    let handle = get_text_auto_resize_handle(text, pen.zoom) ?? return ()
+    let p = geo.Path.new()
+    p.move_to(handle.start.x, handle.start.y)
+    p.line_to(handle.end.x, handle.end.y)
+    ink.stroke(p, raster.StrokeStyle { width: 1.5 / pen.zoom, cap: .Round }, css_color(pen.selection, 0.5))
+}
+
+/// `renderTextToolHover`: what a click with the text tool would act on.
+priv fn draw_text_tool_hover(
+    mut ink: Ink, hover: model.TextToolHover, scene: model.Scene, state: model.AppState, input: OverlayInput, pen: Pen
+) {
+    match hover {
+        .Text { element_id } => {
+            let text = live(scene, element_id) ?? return ()
+            if !(text.ty is .Text) { return }
+            let at = geo.pt(text.x, text.y)
+            if shape.get_container_element(text, scene) is .Some(container) {
+                if container.ty is .Arrow { at = shape.get_bound_text_element_position(container, text) }
+            }
+            draw_text_box(mut ink, text, at, pen)
+        }
+        .Container { element_id } => {
+            let e = live(scene, element_id) ?? return ()
+            if e.is_bindable() { draw_binding_highlight(mut ink, e, HighlightOptions {}, scene, state, input.pointer, pen) }
+        }
+        .Arrow { element_id, anchor } => {
+            let e = live(scene, element_id) ?? return ()
+            if !(e.ty is .Arrow) { return }
+            let at = match anchor {
+                .Label => shape.get_bound_text_element_center(e)
+                .Start => shape.get_point_at_index_global_coordinates(e, 0)
+                .End => shape.get_point_at_index_global_coordinates(e, -1)
+            }
+            highlight_point(mut ink, at, pen)
+        }
+    }
+}
+
+/// `renderFrameHighlight`
+priv fn draw_frame_highlight(mut ink: Ink, frame: model.Element, scene: model.Scene, pen: Pen) {
+    let b = shape.get_element_absolute_coords(frame, scene).bounds()
+    let style = raster.StrokeStyle { width: model.FRAME_STROKE_WIDTH / pen.zoom }
+    ink.push(geo.Affine.rotation_about(frame.angle, b.center()))
+    ink.stroke_rect(b, model.FRAME_RADIUS / pen.zoom, style, pen.color(HIGHLIGHT_COLOR))
+    ink.pop()
+}
+
+/// `renderElementsBoxHighlight`: a box around each group and each element in none.
+priv fn draw_boxes(
+    mut ink: Ink, scene: model.Scene, state: model.AppState, elements: [u64], color: raster.Color, is_dashed: bool, pen: Pen
+) {
+    let grouped = [i for i in elements if scene.elements[i].group_ids.len() > 0]
+    let groups = shape.select_groups_from_given_elements(scene, grouped, state.editing_group_id)
+    for group in groups.items_view() {
+        let members = shape.get_elements_in_group_among(scene, elements, group)
+        draw_border(mut ink, Border { box: shape.get_common_bounds(scene, members), color, is_dashed }, pen)
+    }
+    for i in elements {
+        if scene.elements[i].group_ids.len() > 0 { continue }
+        draw_border(mut ink, Border { box: shape.get_common_bounds(scene, [i]), color, is_dashed }, pen)
+    }
+}
+
+/// `ElementSelectionBorder`
+struct Border {
+    box: geo.Bounds
+    angle: f64 = 0.0
+    color: raster.Color
+    is_dashed: bool = false
+    is_active_embed: bool = false
+    padding: f64 = 4.0
+}
+
+/// `renderSelectionBorder`
+priv fn draw_border(mut ink: Ink, b: Border, pen: Pen) {
+    let room = b.padding / pen.zoom
+    let style = raster.StrokeStyle {
+        width: (if b.is_active_embed { 4.0f64 } else { 1.0 }) / pen.zoom
+        dash: if b.is_dashed { [8.0 / pen.zoom, 4.0 / pen.zoom] } else { [] }
+    }
+    let box = geo.Bounds { x1: b.box.x1 - room, y1: b.box.y1 - room, x2: b.box.x2 + room, y2: b.box.y2 + room }
+    if b.angle == 0.0 {
+        ink.stroke_rect(box, 0.0, style, b.color)
+        return
+    }
+    ink.push(geo.Affine.rotation_about(b.angle, b.box.center()))
+    ink.stroke_rect(box, 0.0, style, b.color)
+    ink.pop()
+}
+
+/// Borders and handles of what is selected.
+priv fn Overlay.draw_selection(
+    mut o: Overlay, mut ink: Ink, scene: model.Scene, state: model.AppState, input: OverlayInput, pen: Pen, mut fonts: typeface.Fonts
+) {
+    let selected = o.selected.list()
+    let has_box = shape.has_bounding_box(scene, selected, state.selected_linear_element)
+    let only = selected.len() == 1
+    if only && state.selected_linear_element is .Some(editor) {
+        let e = scene.elements[selected[0]]
+        if e.is_linear() && !e.locked && editor.element_id == e.id { draw_linear_handles(mut ink, e, scene, editor, pen) }
+    }
+    if has_box {
+        for i in selected {
+            let e = scene.elements[i]
+            if only && e.is_elbow_arrow() && e.is_bound_arrow() { continue }
+            if shape.is_selected_via_group(e, state.editing_group_id, state.selected_group_ids) { continue }
+            draw_border(mut ink, Border {
+                box: shape.get_element_absolute_coords(e, scene, true).bounds()
+                angle: e.angle
+                color: if e.locked { pen.color(LOCKED_COLOR) } else { css_color(pen.selection) }
+                is_dashed: e.locked
+                is_active_embed: is_active_embed(state, e.id)
+                padding: if e.ty is .Image || state.cropping_element_id is .Some(id) && id == e.id { 0.0 } else { 4.0 }
+            }, pen)
+        }
+        o.draw_group_borders(mut ink, scene, state, pen)
+        if only && scene.elements[selected[0]].is_ellipse_arc() { draw_arc_remainder(mut ink, scene.elements[selected[0]], pen) }
+        if input.swept_ellipse is .Some(id) {
+            if live(scene, id) is .Some(e) && e.ty is .Ellipse { draw_sweep_label(mut ink, e, scene, input.arc_unit, pen, mut fonts) }
+        }
+    }
+    let is_editing_text = state.editing_text_element.is_some()
+    if only {
+        if !state.view_mode_enabled && has_box && !is_editing_text && state.cropping_element_id.is_none() {
+            draw_transform_handles(mut ink, shape.get_transform_handles(scene.elements[selected[0]], scene, pen.zoom), pen)
+        }
+        if state.cropping_element_id is .Some(id) && !state.is_cropping {
+            if live(scene, id) is .Some(e) && e.ty is .Image { draw_crop_handles(mut ink, e, scene, pen) }
+        }
+        return
+    }
+    if selected.is_empty() || state.is_rotating || selected.any({ i => scene.elements[i].locked }) { return }
+    let b = geo.Bounds.EMPTY
+    let has_frame = false
+    for i in selected {
+        b = b.union(o.bounds.bounds(scene, i))
+        has_frame = has_frame || scene.elements[i].is_frame_like()
+    }
+    let room = model.DEFAULT_TRANSFORM_HANDLE_SPACING * 2.0 / pen.zoom
+    let style = raster.StrokeStyle { width: 1.0 / pen.zoom, dash: [2.0 / pen.zoom] }
+    ink.stroke_rect(geo.Bounds { x1: b.x1 - room, y1: b.y1 - room, x2: b.x2 + room, y2: b.y2 + room }, 0.0, style, css_color(pen.selection))
+    let center = b.center()
+    let coords = shape.Coords { x1: b.x1, y1: b.y1, x2: b.x2, y2: b.y2, cx: center.x, cy: center.y }
+    let omit = if has_frame { shape.OMIT_SIDES_FOR_FRAME } else { shape.DEFAULT_OMIT_SIDES }
+    draw_transform_handles(mut ink, shape.get_transform_handles_from_coords(coords, 0.0, pen.zoom, .Mouse, omit), pen)
+}
+
+priv fn is_active_embed(state: model.AppState, id: str) -> bool {
+    let embed = state.active_embeddable ?? return false
+    embed.element_id == id && embed.state is .Active
+}
+
+priv struct GroupBox { box: geo.Bounds = geo.Bounds.EMPTY, has_locked: bool = false }
+
+/// `addSelectionForGroupId` for the selected groups and the one being edited, in a single pass over the scene.
+priv fn Overlay.draw_group_borders(mut o: Overlay, mut ink: Ink, scene: model.Scene, state: model.AppState, pen: Pen) {
+    let slots: Map<str, u64> = Map.new()
+    let boxes: Vec<GroupBox> = []
+    for id in state.selected_group_ids.items_view() {
+        slots.insert(id.clone(), boxes.len())
+        boxes.push(GroupBox {})
+    }
+    let editing: Option<u64> = .None
+    if state.editing_group_id is .Some(id) {
+        if slots.lookup(id) is .Some(slot) { editing = .Some(slot) } else {
+            editing = .Some(boxes.len())
+            slots.insert(id.clone(), boxes.len())
+            boxes.push(GroupBox {})
+        }
+    }
+    if boxes.is_empty() { return }
+    for i in 0..scene.elements.len() {
+        let e = scene.elements[i]
+        if e.is_deleted || e.group_ids.is_empty() { continue }
+        for id in e.group_ids {
+            let slot = slots.lookup(id) ?? continue
+            boxes[slot].box = boxes[slot].box.union(o.bounds.bounds(scene, i))
+            if e.locked { boxes[slot].has_locked = true }
+        }
+    }
+    let selected = state.selected_group_ids.len()
+    for n in 0..selected { draw_group_border(mut ink, boxes[n], pen) }
+    if editing is .Some(slot) { draw_group_border(mut ink, boxes[slot], pen) }
+}
+
+priv fn draw_group_border(mut ink: Ink, g: GroupBox, pen: Pen) {
+    if !(g.box.x1 <= g.box.x2) { return }
+    draw_border(mut ink, Border { box: g.box, color: pen.color(if g.has_locked { LOCKED_COLOR } else { "#000" }), is_dashed: true }, pen)
+}
+
+/// The search results that are shown on the canvas.
+priv fn draw_search_matches(mut ink: Ink, scene: model.Scene, state: model.AppState, pen: Pen) {
+    let found = state.search_matches ?? return ()
+    for m in found.matches {
+        let e = live(scene, m.id) ?? continue
+        let c = shape.get_element_absolute_coords(e, scene, true)
+        let color = match (pen.is_dark, m.focus) {
+            (false, true) => css_color("rgba(255, 124, 0, 0.4)")
+            (false, false) => css_color("rgba(255, 226, 0, 0.4)")
+            (true, true) => css_color("rgba(250, 123, 53, 0.4)")
+            (true, false) => css_color("rgba(221, 181, 136, 0.4)")
+        }
+        let k = if e.is_frame_like() { pen.zoom } else { 1.0 }
+        ink.push(geo.Affine.rotation_about(e.angle, c.center()))
+        for line in m.matched_lines {
+            if !line.show_on_canvas && !m.focus { continue }
+            let x = c.x1 + line.offset_x / k
+            let y = c.y1 + line.offset_y / k
+            ink.fill_rect(geo.Bounds { x1: x, y1: y, x2: x + line.width / k, y2: y + line.height / k }, color)
+        }
+        ink.pop()
+    }
+}
+
+/// `renderSnaps`
+priv fn draw_snap_lines(mut ink: Ink, state: model.AppState, pen: Pen) {
+    if state.snap_lines.is_empty() { return }
+    let zen = state.zen_mode_enabled
+    let color = css_color(if !pen.is_dark { "#ff6b6b" } else if zen { "#da5b5b" } else { "#ff9090" })
+    let style = raster.StrokeStyle { width: (if zen { 1.5f64 } else { 1.0 }) / pen.zoom }
+    let cross = (if zen { 3.0f64 } else { 2.0 }) / pen.zoom
+    for line in state.snap_lines {
+        if line.points.is_empty() { continue }
+        let from = line.points[0]
+        let to = line.points[line.points.len() - 1]
+        match line.kind {
+            .Points => {
+                if !zen { draw_line(mut ink, from, to, style, color) }
+                for p in line.points { draw_cross(mut ink, p, cross, style, color) }
+            }
+            .Pointer => {
+                draw_cross(mut ink, from, cross, style, color)
+                if !zen { draw_line(mut ink, from, line.points[1], style, color) }
+            }
+            .Gap => draw_gap(mut ink, from, line.points[1], line.direction, zen, pen.zoom, style, color)
+        }
+    }
+}
+
+fn draw_line(mut ink: Ink, a: geo.Point, b: geo.Point, style: raster.StrokeStyle, color: raster.Color) {
+    let p = geo.Path.new()
+    p.move_to(a.x, a.y)
+    p.line_to(b.x, b.y)
+    ink.stroke(p, style, color)
+}
+
+priv fn draw_cross(mut ink: Ink, at: geo.Point, size: f64, style: raster.StrokeStyle, color: raster.Color) {
+    let p = geo.Path.new()
+    p.move_to(at.x - size, at.y - size)
+    p.line_to(at.x + size, at.y + size)
+    p.move_to(at.x + size, at.y - size)
+    p.line_to(at.x - size, at.y + size)
+    ink.stroke(p, style, color)
+}
+
+/// `drawGapLine`: the line across a gap, its two ends and the double mark in its middle.
+priv fn draw_gap(
+    mut ink: Ink, from: geo.Point, to: geo.Point, direction: model.Direction, zen: bool, zoom: f64, style: raster.StrokeStyle, color: raster.Color
+) {
+    let full = 8.0 / zoom
+    let is_flat = direction is .Horizontal
+    // Along the gap and across it.
+    let along = if is_flat { geo.pt(1.0, 0.0) } else { geo.pt(0.0, 1.0) }
+    let across = if is_flat { geo.pt(0.0, 1.0) } else { geo.pt(1.0, 0.0) }
+    let middle = if is_flat { geo.pt((from.x + to.x) / 2.0, from.y) } else { geo.pt(from.x, (from.y + to.y) / 2.0) }
+    if !zen { draw_line(mut ink, from.sub(across.scale(full)), from.add(across.scale(full)), style, color) }
+    for side in [-1.0f64, 1.0] {
+        let at = middle.add(along.scale(side * full / 4.0))
+        draw_line(mut ink, at.sub(across.scale(full / 2.0)), at.add(across.scale(full / 2.0)), style, color)
+    }
+    if !zen {
+        draw_line(mut ink, to.sub(across.scale(full)), to.add(across.scale(full)), style, color)
+        draw_line(mut ink, from, to, style, color)
+    }
+}

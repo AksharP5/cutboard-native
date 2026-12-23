@@ -1,0 +1,103 @@
+/// `ImageCache` of `excalidraw/scene`: the decoded pictures of a document's files, by file id.
+namespace render
+
+/// A decoded file. Crops and sizes are in natural pixels; the stored picture may have more or fewer than those.
+@derive(Copy)
+pub struct Picture {
+    /// What is drawn in light and in dark mode.
+    pub light: PictureId
+    pub dark: PictureId
+    pub width: f64
+    pub height: f64
+    /// Differs for every picture ever put in, unlike a `PictureId`, which is used again.
+    pub serial: u64
+}
+
+@derive(Copy, Eq)
+pub enum PictureId {
+    /// In `ImageCache.store`.
+    Pixels(u32)
+    /// In `ImageCache.drawings`.
+    Drawing(u32)
+}
+
+/// Decoded pictures and the store they are drawn from. A file that isn't here yet is drawn as a placeholder.
+pub struct ImageCache {
+    pub store: raster.ImageStore = raster.ImageStore.new()
+    pub drawings: raster.ListStore = raster.ListStore.new()
+    priv by_file: Map<str, Picture> = Map.new()
+    priv next_serial: u64 = 1
+    priv color_glyphs: Map<u64, Option<StoredGlyph>> = Map.new()
+}
+
+/// An emoji in `ImageCache.store`, and its place in ems, y down, from where it is written.
+@derive(Copy)
+struct StoredGlyph { image: u32, left: f64, top: f64, width: f64, height: f64 }
+
+pub fn ImageCache.new() -> ImageCache { ImageCache {} }
+pub fn ImageCache.get(c: ImageCache, file_id: str) -> Option<Picture> { c.by_file.lookup(file_id) }
+pub fn ImageCache.has(c: ImageCache, file_id: str) -> bool { c.by_file.contains(file_id) }
+
+/// Changes whenever a picture is put in.
+pub fn ImageCache.epoch(c: ImageCache) -> u64 { c.next_serial }
+
+/// Puts in what `decode_image` made of a file, in place of what was there.
+pub fn ImageCache.insert(mut c: ImageCache, file_id: str, move picture: DecodedImage) {
+    c.remove(file_id)
+    let width = picture.width
+    let height = picture.height
+    let (light, dark): (PictureId, PictureId) = match picture.look {
+        .Photo(pixels) => {
+            let id = c.store.insert(pixels)
+            (.Pixels(id), .Pixels(id))
+        }
+        .Baked { light, dark } => (.Pixels(c.store.insert(light)), .Pixels(c.store.insert(dark)))
+        .Drawing { light, dark } => (.Drawing(c.drawings.insert(light)), .Drawing(c.drawings.insert(dark)))
+    }
+    c.by_file.insert(file_id.clone(), Picture { light, dark, width, height, serial: c.next_serial })
+    c.next_serial += 1
+}
+
+pub fn ImageCache.remove(mut c: ImageCache, file_id: str) {
+    let .Some(old) = c.by_file.lookup(file_id) else { return }
+    match old.light {
+        .Pixels(id) => {
+            c.store.remove(id)
+            if old.dark is .Pixels(dark) { if dark != id { c.store.remove(dark) } }
+        }
+        .Drawing(id) => {
+            c.drawings.remove(id)
+            if old.dark is .Drawing(dark) { c.drawings.remove(dark) }
+        }
+    }
+    let _ = c.by_file.remove(file_id)
+}
+
+/// Pictures of emojis have this many pixels per em, or twice as many for large text.
+priv const EMOJI_SIZE: f64 = 128.0
+
+/// The picture of a glyph with colors of its own. `.None` when it has to be drawn from its outline.
+fn ImageCache.color_glyph(mut c: ImageCache, mut fonts: typeface.Fonts, face: u32, glyph: u32, size: f64, color: raster.Color) -> Option<StoredGlyph>
+    needs { std.tasks.Tasks }
+{
+    let is_large = size > EMOJI_SIZE / 2.0
+    let ink = raster.Color.rgb(color.r, color.g, color.b)
+    let any_ink = face.to_u64() << 42 | glyph.to_u64() << 26 | (if is_large { 1u64 << 25 } else { 0u64 })
+    let key = any_ink | ink.r.to_u64() << 16 | ink.g.to_u64() << 8 | ink.b.to_u64()
+    if c.color_glyphs.lookup(key) is .Some(known) { return known }
+    let made: Option<StoredGlyph> = .None
+    if fonts.color_glyph(face, glyph, if is_large { EMOJI_SIZE * 2.0 } else { EMOJI_SIZE }, ink) is .Some(drawn) {
+        // Few emojis have parts in the color of the text. Of the others one picture is enough.
+        let first_key = any_ink | 1 << 24
+        if (c.color_glyphs.lookup(first_key) ?? .None) is .Some(first) {
+            if c.store.get(first.image).data == drawn.image.data { made = .Some(first) }
+        }
+        if made.is_none() {
+            let stored = StoredGlyph { left: drawn.left, top: drawn.top, width: drawn.width, height: drawn.height, image: c.store.insert(drawn.image) }
+            c.color_glyphs.insert(first_key, .Some(stored))
+            made = .Some(stored)
+        }
+    }
+    c.color_glyphs.insert(key, made)
+    made
+}

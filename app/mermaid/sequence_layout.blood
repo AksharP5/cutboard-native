@@ -1,0 +1,370 @@
+/// Where a sequence diagram's participants, messages and blocks stand across the page. Port of the first half of Pele's
+/// `diagrams/sequence/render.ts`.
+namespace mermaid
+
+const MSG_PAD: f64 = 12.0
+const SELF_W: f64 = 28.0
+const ACT_W: f64 = 10.0
+const NOTE_GAP: f64 = 10.0
+const NOTE_OVER: f64 = 16.0
+const FRAME_PAD: f64 = 20.0
+const FRAME_NEST: f64 = 10.0
+/// The width a block grows to before its texts wrap.
+const FRAME_TEXT: f64 = 240.0
+const BADGE_H: f64 = 16.0
+const CENTRAL_R: f64 = 4.0
+
+/// The number a message line carries, and whether it is shown.
+struct SeqBadge { number: f64 = std.f64.NAN, shown: bool = false }
+
+/// Counts message lines the way Mermaid's renderer does while it draws.
+fn number_messages(messages: [SeqMessage], always: bool) -> Vec<SeqBadge> {
+    let out: Vec<SeqBadge> = []
+    let current: f64 = 1.0
+    let step: f64 = 1.0
+    let visible = false
+    for m in messages {
+        let badge = SeqBadge {}
+        match m.kind {
+            .Autonumber(spec) => {
+                if spec.start != 0.0 { current = spec.start }
+                if spec.step != 0.0 { step = spec.step }
+                visible = spec.visible
+            }
+            .Line(_) => {
+                badge = SeqBadge { number: current, shown: visible || always }
+                current = geo.js.round((current + step) * 100.0) / 100.0
+            }
+            _ => {}
+        }
+        out.push(badge)
+    }
+    out
+}
+
+/// A participant. `create_at` and `destroy_at` are places of messages, `NONE` for most.
+struct SeqColumn {
+    id: str
+    kind: str
+    class: str
+    in_box: u64
+    label: Label
+    w: f64
+    h: f64
+    create_at: u64
+    destroy_at: u64
+    x: f64 = 0.0
+    top: f64 = 0.0
+    life_start: f64 = 0.0
+    life_end: f64 = -1.0
+    activations: Vec<f64> = []
+}
+
+/// A note, or a message between columns `a` and `b`.
+struct SeqView { note: bool, a: u64, b: u64, label: Label, x: f64 = 0.0, w: f64 = 0.0 }
+
+struct SeqFrame {
+    kind: str
+    fill: str = ""
+    x0: f64 = std.f64.INFINITY
+    x1: f64 = std.f64.NEG_INFINITY
+    top: f64 = 0.0
+    title: Label = Label {}
+    tab_w: f64 = 0.0
+    /// The messages that open its parts.
+    dividers: Vec<u64> = []
+    divider_y: Vec<f64> = []
+    divider_labels: Vec<Label> = []
+}
+
+/// Columns side by side in the same box.
+struct SeqRun { in_box: u64, first: u64, last: u64, title: Label, grow: f64 = 0.0 }
+
+struct SeqDrawing {
+    look: Look
+    small: f64
+    tiny: f64
+    actor_margin: f64
+    min_w: f64
+    min_h: f64
+    wrap_w: f64
+    msg_gap: f64
+    note_pad: f64
+    box_pad: f64
+    badges: Vec<SeqBadge> = []
+    cols: Vec<SeqColumn> = []
+    col_of: Map<str, u64> = Map.new()
+    views: Vec<Option<SeqView>> = []
+    gaps: Vec<f64> = []
+    needs: Map<u64, f64> = Map.new()
+    runs: Vec<SeqRun> = []
+    frames: Vec<SeqFrame> = []
+    /// The frame a message opens or closes.
+    frame_at: Vec<u64> = []
+    min_x: f64 = std.f64.INFINITY
+    max_x: f64 = std.f64.NEG_INFINITY
+}
+
+/// `option`: a number from 0 to 2000.
+priv fn seq_option(conf: Conf, key: str, fallback: f64) -> f64 {
+    if conf.get(key) is .Number(x) { if x >= 0.0 && x <= 2000.0 { return x } }
+    fallback
+}
+
+fn SeqDrawing.of(conf: Conf, look: Look) -> SeqDrawing {
+    SeqDrawing {
+        look: look.clone(), small: geo.js.round(look.size * 0.875), tiny: geo.js.round(look.size * 0.75)
+        actor_margin: seq_option(conf, "actorMargin", 40.0), min_w: seq_option(conf, "width", 64.0), min_h: seq_option(conf, "height", geo.js.round(look.size * 1.5) + 20.0)
+        wrap_w: seq_option(conf, "width", 160.0)
+        // Mermaid's default of 35 corresponds to Pele's default gap. Other values move it by the difference.
+        msg_gap: geo.js.max(4.0, 14.0 + seq_option(conf, "messageMargin", 35.0) - 35.0), note_pad: seq_option(conf, "noteMargin", 10.0)
+        box_pad: seq_option(conf, "boxMargin", 10.0)
+    }
+}
+
+fn SeqDrawing.label(d: SeqDrawing, raw: str, size: f64, wrap: bool, width: f64) -> Label needs { Widths } { layout_label(raw, false, d.look.face, size, if wrap { width } else { std.f64.INFINITY }) }
+
+fn SeqDrawing.badge_width(d: SeqDrawing, i: u64) -> f64 needs { Widths } {
+    if d.badges[i].shown { geo.js.max(BADGE_H, text_width(number_text(d.badges[i].number), d.tiny, 0, d.look.face) + 8.0) } else { 0.0 }
+}
+
+fn SeqDrawing.extend(mut d: SeqDrawing, x0: f64, x1: f64) {
+    if x0 < d.min_x { d.min_x = x0 }
+    if x1 > d.max_x { d.max_x = x1 }
+}
+
+/// Lifelines `lo` and `hi` must be this far apart.
+fn SeqDrawing.need(mut d: SeqDrawing, lo: i64, hi: u64, width: f64) {
+    if lo < 0 || hi >= d.cols.len() { return }
+    let key = lo.to_u64() * d.cols.len() + hi
+    if (d.needs.lookup(key) ?? 0.0) < width { d.needs.insert(key, width) }
+}
+
+/// The message line at or after `i` that a participant created or destroyed there goes with.
+priv fn line_from(messages: [SeqMessage], i: u64) -> u64 {
+    for k in i..messages.len() { if messages[k].kind is .Line(_) { return k } }
+    NONE
+}
+
+fn SeqDrawing.add_columns(mut d: SeqDrawing, db: SeqDb, hide_unused: bool) needs { Widths } {
+    for id in db.ids {
+        let same: Option<str> = .Some(id.clone())
+        if hide_unused {
+            let used = false
+            for m in db.messages { if m.from == same || m.to == same { used = true } }
+            if !used { continue }
+        }
+        let .Some(actor) = db.actors.lookup(id) else { continue }
+        let kind = actor_kind(actor.kind)
+        let label = d.label(actor.description, d.look.size, actor.wrap, d.wrap_w)
+        let create_at = if db.created.lookup(id) is .Some(k) { line_from(db.messages, k) } else { NONE }
+        if create_at != NONE && db.messages[create_at].to != same { create_at = NONE }
+        let destroy_at = if db.destroyed.lookup(id) is .Some(k) { line_from(db.messages, k) } else { NONE }
+        if destroy_at != NONE && db.messages[destroy_at].to != same && db.messages[destroy_at].from != same { destroy_at = NONE }
+        let (w, h) = actor_size(kind, label, d.min_w, d.min_h)
+        d.col_of.insert(id.clone(), d.cols.len())
+        d.cols.push(SeqColumn { id: id.clone(), kind, class: actor.class.clone() ?? "", in_box: actor.in_box, label, w, h, create_at, destroy_at })
+    }
+}
+
+fn SeqDrawing.column(d: SeqDrawing, id: Option<str>) -> Option<u64> { if id is .Some(name) { d.col_of.lookup(name) } else { .None } }
+
+/// Every message and note says how far apart the lifelines it touches must be.
+fn SeqDrawing.view_of(mut d: SeqDrawing, m: SeqMessage, i: u64) -> Option<SeqView> needs { Widths } {
+    let .Some(a) = d.column(m.from) else { return .None }
+    let .Some(b) = d.column(m.to) else { return .None }
+    let left = a.to_i64()
+    let lo = if a < b { a } else { b }
+    let hi = if a < b { b } else { a }
+    match m.kind {
+        .Note(placement) => {
+            let label = d.label(m.text, d.small, m.wrap, d.wrap_w)
+            let w = label.width + 2.0 * d.note_pad
+            match placement {
+                .Left => d.need(left - 1, a, w + 2.0 * NOTE_GAP + ACT_W)
+                .Right => d.need(left, a + 1, w + 2.0 * NOTE_GAP + ACT_W)
+                .Over => if a == b {
+                    d.need(left - 1, a, w / 2.0 + NOTE_GAP)
+                    d.need(left, a + 1, w / 2.0 + NOTE_GAP)
+                } else {
+                    d.need(lo.to_i64(), hi, w - 2.0 * NOTE_OVER)
+                }
+            }
+            .Some(SeqView { note: true, a, b, label, w })
+        }
+        .Line(_) => {
+            let label = d.label(m.text, d.small, m.wrap, d.wrap_w)
+            let badge = d.badge_width(i)
+            if a == b {
+                d.need(left, a + 1, SELF_W + 8.0 + label.width + 16.0 + ACT_W + badge)
+            } else {
+                let created = if d.cols[b].create_at == i { d.cols[b].w / 2.0 } else { 0.0 }
+                let central = if m.circles.from || m.circles.to { 4.0 * CENTRAL_R } else { 0.0 }
+                d.need(lo.to_i64(), hi, label.width + 2.0 * MSG_PAD + ACT_W + badge + created + central)
+            }
+            .Some(SeqView { note: false, a, b, label })
+        }
+        _ => .None
+    }
+}
+
+fn SeqDrawing.place(mut d: SeqDrawing) { for i in 1..d.cols.len() { d.cols[i].x = d.cols[i - 1].x + d.gaps[i - 1] } }
+
+/// The widths between lifelines, from the participants beside them and from what must fit between them.
+fn SeqDrawing.space_columns(mut d: SeqDrawing) {
+    let n = d.cols.len()
+    for i in 1..n {
+        let left = d.cols[i - 1].in_box
+        let right = d.cols[i].in_box
+        let boxed: f64 = 0.0
+        if left != right { boxed = (if left != NONE { d.box_pad } else { 0.0 }) + (if right != NONE { d.box_pad } else { 0.0 }) }
+        d.gaps.push(geo.js.max(d.cols[i - 1].w / 2.0 + d.cols[i].w / 2.0 + d.actor_margin + boxed, d.needs.lookup((i - 1) * n + i) ?? 0.0))
+    }
+    // A message across several lifelines widens each gap it crosses by an equal share of what is missing.
+    let spans: Vec<(u64, u64, f64)> = []
+    for key in d.needs.keys() { if key % n - key / n > 1 { spans.push((key / n, key % n, d.needs.lookup(key) ?? 0.0)) } }
+    spans.sort_by { p, q => if p.1 - p.0 != q.1 - q.0 { (p.1 - p.0).cmp(q.1 - q.0) } else { p.0.cmp(q.0) } }
+    for (lo, hi, width) in spans {
+        let total: f64 = 0.0
+        for i in lo..hi { total += d.gaps[i] }
+        if total >= width { continue }
+        let share = (width - total) / (hi - lo).to_f64()
+        for i in lo..hi { d.gaps[i] += share }
+    }
+    d.place()
+    for k in 0..d.runs.len() {
+        let first = d.runs[k].first
+        let last = d.runs[k].last
+        let inner = d.cols[last].x + d.cols[last].w / 2.0 - (d.cols[first].x - d.cols[first].w / 2.0)
+        let grow = geo.js.max(0.0, (d.runs[k].title.width - inner) / 2.0)
+        d.runs[k].grow = grow
+        if grow == 0.0 { continue }
+        if first > 0 { d.gaps[first - 1] += grow }
+        if last + 1 < n { d.gaps[last] += grow }
+    }
+    d.place()
+}
+
+fn SeqDrawing.run_edges(d: SeqDrawing, k: u64) -> (f64, f64) {
+    let run = d.runs[k]
+    let first = d.cols[run.first]
+    let last = d.cols[run.last]
+    (first.x - first.w / 2.0 - d.box_pad - run.grow, last.x + last.w / 2.0 + d.box_pad + run.grow)
+}
+
+fn SeqDrawing.add_runs(mut d: SeqDrawing, db: SeqDb) needs { Widths } {
+    for i in 0..d.cols.len() {
+        let k = d.cols[i].in_box
+        if k == NONE { continue }
+        let n = d.runs.len()
+        if n > 0 && d.runs[n - 1].in_box == k && d.runs[n - 1].last + 1 == i {
+            d.runs[n - 1].last = i
+        } else {
+            d.runs.push(SeqRun { in_box: k, first: i, last: i, title: d.label(db.boxes[k].name ?? "", d.small, db.boxes[k].wrap, d.wrap_w) })
+        }
+    }
+}
+
+/// A block ends: it takes the width of what it holds, and grows to the right to give its texts up to `FRAME_TEXT` before they wrap.
+fn SeqDrawing.close_frame(mut d: SeqDrawing, k: u64, messages: [SeqMessage]) needs { Widths } {
+    let frame = d.frames[k].clone()
+    if frame.x0 > frame.x1 {
+        let n = d.cols.len()
+        frame.x0 = if n == 0 { 0.0 } else { d.cols[0].x - FRAME_PAD }
+        frame.x1 = if n == 0 { 120.0 } else { d.cols[n - 1].x + FRAME_PAD }
+    }
+    if frame.kind != "rect" {
+        frame.tab_w = text_width(frame.kind, d.tiny, STYLE_BOLD, d.look.face) + 14.0
+        for i in 0..frame.dividers.len() {
+            let raw = messages[frame.dividers[i]].text.clone()
+            let room = frame.x1 - frame.x0 - 16.0 - if i == 0 { frame.tab_w + 8.0 } else { 0.0 }
+            let label = if raw.is_empty() { Label {} } else { d.label("[$raw]", d.small, true, geo.js.max(room, FRAME_TEXT)) }
+            if label.width > room { frame.x1 += label.width - room }
+            if i == 0 { frame.title = label } else { frame.divider_labels.push(label) }
+        }
+    }
+    d.extend(frame.x0, frame.x1)
+    d.frames[k] = move frame
+}
+
+/// Places a note or message, whose text may now have more room than it wrapped in; gives its extent.
+fn SeqDrawing.place_view(mut d: SeqDrawing, mut view: SeqView, m: SeqMessage, i: u64) -> (f64, f64) needs { Widths } {
+    let ax = d.cols[view.a].x
+    let bx = d.cols[view.b].x
+    if view.note {
+        match m.kind {
+            .Note(.Left) => view.x = ax - NOTE_GAP - view.w
+            .Note(.Right) => view.x = ax + NOTE_GAP
+            _ => if view.a == view.b {
+                view.x = ax - view.w / 2.0
+            } else {
+                let lo = geo.js.min(ax, bx) - NOTE_OVER
+                let hi = geo.js.max(ax, bx) + NOTE_OVER
+                if m.wrap { view.label = d.label(m.text, d.small, true, geo.js.max(d.wrap_w, hi - lo - 2.0 * d.note_pad)) }
+                view.w = geo.js.max(hi - lo, view.label.width + 2.0 * d.note_pad)
+                view.x = (lo + hi - view.w) / 2.0
+            }
+        }
+        return (view.x, view.x + view.w)
+    }
+    if view.a == view.b { return (ax, ax + ACT_W + SELF_W + 8.0 + view.label.width + d.badge_width(i)) }
+    let x0 = geo.js.min(ax, bx)
+    let x1 = geo.js.max(ax, bx)
+    let room = geo.js.max(d.wrap_w, x1 - x0 - 2.0 * MSG_PAD - ACT_W)
+    if m.wrap && room != d.wrap_w { view.label = d.label(m.text, d.small, true, room) }
+    if d.cols[view.b].create_at == i { if bx > ax { x1 += d.cols[view.b].w / 2.0 } else { x0 -= d.cols[view.b].w / 2.0 } }
+    (x0, x1)
+}
+
+/// The horizontal extents of everything, blocks from what they hold.
+fn SeqDrawing.spread(mut d: SeqDrawing, messages: [SeqMessage]) needs { Widths } {
+    for i in 0..d.cols.len() { d.extend(d.cols[i].x - d.cols[i].w / 2.0, d.cols[i].x + d.cols[i].w / 2.0) }
+    for k in 0..d.runs.len() {
+        let (x0, x1) = d.run_edges(k)
+        d.extend(x0, x1)
+    }
+    let open: Vec<u64> = []
+    for i in 0..messages.len() {
+        d.frame_at.push(NONE)
+        let inside: Option<(f64, f64)> = .None
+        match messages[i].kind {
+            .Open(kind) => {
+                d.frame_at[i] = d.frames.len()
+                open.push(d.frames.len())
+                d.frames.push(SeqFrame { kind: kind.clone(), fill: if kind == "rect" { messages[i].text.clone() } else { "" }, dividers: [i] })
+            }
+            .Divide => d.frames[open[open.len() - 1]].dividers.push(i)
+            .Shut => {
+                let k = open[open.len() - 1]
+                open.truncate(open.len() - 1)
+                d.frame_at[i] = k
+                d.close_frame(k, messages)
+                inside = .Some((d.frames[k].x0 - FRAME_NEST, d.frames[k].x1 + FRAME_NEST))
+            }
+            _ => if d.views[i] is .Some(found) {
+                let view = found.clone()
+                let (x0, x1) = d.place_view(mut view, messages[i], i)
+                d.views[i] = .Some(view)
+                d.extend(x0, x1)
+                inside = .Some((x0 - FRAME_PAD, x1 + FRAME_PAD))
+            }
+        }
+        if inside is .Some(x) && !open.is_empty() {
+            let k = open[open.len() - 1]
+            d.frames[k].x0 = geo.js.min(d.frames[k].x0, x.0)
+            d.frames[k].x1 = geo.js.max(d.frames[k].x1, x.1)
+        }
+    }
+}
+
+fn SeqDrawing.lay_out(mut d: SeqDrawing, db: SeqDb, conf: Conf) needs { Widths } {
+    d.badges = number_messages(db.messages, conf.get("showSequenceNumbers").is_true())
+    d.add_columns(db, conf.get("hideUnusedParticipants").is_true())
+    for i in 0..db.messages.len() {
+        let view = d.view_of(db.messages[i], i)
+        d.views.push(move view)
+    }
+    d.add_runs(db)
+    d.space_columns()
+    d.spread(db.messages)
+}
