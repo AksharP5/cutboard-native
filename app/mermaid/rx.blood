@@ -3,17 +3,17 @@
 namespace mermaid
 
 @derive(Copy, Eq)
-priv enum RxOp { Char, Set, Any, Split, Jump, Save, Start, End, Word, NotWord, Mark, Moved, Ahead, NotAhead, Span, Match }
+enum RxOp { Char, Set, Any, Split, Jump, Save, Start, End, Word, NotWord, Mark, Moved, Ahead, NotAhead, Span, Match }
 
 /// `Char` holds a code point in `a`; `Set` an index into `sets`; `Split` tries `a` before `b`; `Span` repeats set `a`
 /// between `min` and `max` times, longest first.
 @derive(Copy)
-priv struct RxInst { op: RxOp, a: u32 = 0, b: u32 = 0, min: u32 = 0, max: u32 = 0 }
+struct RxInst { op: RxOp, a: u32 = 0, b: u32 = 0, min: u32 = 0, max: u32 = 0 }
 
 @derive(Copy)
-priv struct RxRange { lo: u32, hi: u32 }
+struct RxRange { lo: u32, hi: u32 }
 
-priv struct RxSet { ranges: Vec<RxRange>, negated: bool }
+struct RxSet { ranges: Vec<RxRange>, negated: bool }
 
 /// A compiled pattern. The flags are JavaScript's `i`, `m` and `s`.
 pub struct Rx {
@@ -40,7 +40,7 @@ pub fn Found.text(m: Found, s: str, group: u64) -> str {
 pub fn Found.group_start(m: Found, group: u64) -> u64 { m.at[group * 2].to_u64() }
 pub fn Found.group_end(m: Found, group: u64) -> u64 { m.at[group * 2 + 1].to_u64() }
 
-priv fn Found.expand(m: Found, s: str, with: str, mut out: str) {
+fn Found.expand(m: Found, s: str, with: str, mut out: str) {
     let w: [u8] = with
     let last: u64 = 0
     for i in 0..w.len() {
@@ -54,7 +54,7 @@ priv fn Found.expand(m: Found, s: str, with: str, mut out: str) {
 
 const RX_MANY: u32 = 0xffff_ffff
 
-priv struct RxParser { chars: Vec<u32>, at: u64 = 0, groups: u64 = 1, marks: u64 = 0, sets: Vec<RxSet> = [] }
+struct RxParser { chars: Vec<u32>, at: u64 = 0, groups: u64 = 1, marks: u64 = 0, sets: Vec<RxSet> = [] }
 
 priv fn space_ranges() -> Vec<RxRange> {
     [RxRange { lo: 9, hi: 13 }, RxRange { lo: 32, hi: 32 }, RxRange { lo: 0xa0, hi: 0xa0 }, RxRange { lo: 0x1680, hi: 0x1680 },
@@ -90,20 +90,20 @@ priv fn escape_ranges(c: u32) -> Option<Vec<RxRange>> {
     }
 }
 
-priv fn RxParser.peek(p: RxParser) -> u32 { if p.at < p.chars.len() { p.chars[p.at] } else { 0 } }
-priv fn RxParser.done(p: RxParser) -> bool { p.at >= p.chars.len() }
-priv fn RxParser.next(mut p: RxParser) -> u32 {
+fn RxParser.peek(p: RxParser) -> u32 { if p.at < p.chars.len() { p.chars[p.at] } else { 0 } }
+fn RxParser.done(p: RxParser) -> bool { p.at >= p.chars.len() }
+fn RxParser.next(mut p: RxParser) -> u32 {
     p.at += 1
     p.chars[p.at - 1]
 }
-priv fn RxParser.eat(mut p: RxParser, c: u32) -> bool {
+fn RxParser.eat(mut p: RxParser, c: u32) -> bool {
     if p.done() || p.chars[p.at] != c { return false }
     p.at += 1
     true
 }
 
 /// The character after a backslash that stands for one character.
-priv fn RxParser.escaped(mut p: RxParser) -> u32 {
+fn RxParser.escaped(mut p: RxParser) -> u32 {
     let c = p.next()
     match c {
         'n' => 10
@@ -118,7 +118,7 @@ priv fn RxParser.escaped(mut p: RxParser) -> u32 {
     }
 }
 
-priv fn RxParser.hex(mut p: RxParser, digits: u64) -> u32 {
+fn RxParser.hex(mut p: RxParser, digits: u64) -> u32 {
     let n: u32 = 0
     for _ in 0..digits {
         let c = p.next()
@@ -127,7 +127,7 @@ priv fn RxParser.hex(mut p: RxParser, digits: u64) -> u32 {
     n
 }
 
-priv fn RxParser.set(mut p: RxParser) -> RxSet {
+fn RxParser.set(mut p: RxParser) -> RxSet {
     let negated = p.eat('^')
     let ranges: Vec<RxRange> = []
     while p.peek() != ']' {
@@ -168,7 +168,7 @@ priv fn emit(mut out: Vec<RxInst>, code: [RxInst], from: u64) {
 }
 
 /// Fragments are compiled to start at 0 and moved into place by `emit`.
-priv fn RxParser.alternation(mut p: RxParser) -> Vec<RxInst> {
+fn RxParser.alternation(mut p: RxParser) -> Vec<RxInst> {
     let first = p.sequence()
     if !p.eat('|') { return first }
     let rest = p.alternation()
@@ -179,7 +179,7 @@ priv fn RxParser.alternation(mut p: RxParser) -> Vec<RxInst> {
     out
 }
 
-priv fn RxParser.sequence(mut p: RxParser) -> Vec<RxInst> {
+fn RxParser.sequence(mut p: RxParser) -> Vec<RxInst> {
     let out: Vec<RxInst> = []
     while !p.done() && p.peek() != '|' && p.peek() != ')' {
         let atom = p.atom()
@@ -188,7 +188,7 @@ priv fn RxParser.sequence(mut p: RxParser) -> Vec<RxInst> {
     out
 }
 
-priv fn RxParser.atom(mut p: RxParser) -> Vec<RxInst> {
+fn RxParser.atom(mut p: RxParser) -> Vec<RxInst> {
     let c = p.next()
     match c {
         '^' => [RxInst { op: .Start }]
@@ -214,7 +214,7 @@ priv fn RxParser.atom(mut p: RxParser) -> Vec<RxInst> {
     }
 }
 
-priv fn RxParser.group(mut p: RxParser) -> Vec<RxInst> {
+fn RxParser.group(mut p: RxParser) -> Vec<RxInst> {
     let out: Vec<RxInst> = []
     if p.eat('?') {
         let kind = p.next()
@@ -236,13 +236,13 @@ priv fn RxParser.group(mut p: RxParser) -> Vec<RxInst> {
     out
 }
 
-priv fn RxParser.number(mut p: RxParser) -> u32 {
+fn RxParser.number(mut p: RxParser) -> u32 {
     let n: u32 = 0
     while p.peek() >= '0' && p.peek() <= '9' { n = n * 10 + p.next() - '0' }
     n
 }
 
-priv fn RxParser.repeated(mut p: RxParser, move atom: Vec<RxInst>) -> Vec<RxInst> {
+fn RxParser.repeated(mut p: RxParser, move atom: Vec<RxInst>) -> Vec<RxInst> {
     let min: u32 = 0
     let max: u32 = RX_MANY
     let c = p.peek()
@@ -315,7 +315,7 @@ pub fn rx(pattern: str, flags: str = "") -> Rx {
 }
 
 @derive(Copy)
-priv struct RxCell { c: u32, len: u64 }
+struct RxCell { c: u32, len: u64 }
 
 /// The character at `at`; the caller has checked there is one.
 @inline
@@ -327,7 +327,7 @@ priv fn cell(b: [u8], at: u64) -> RxCell {
     RxCell { c: (c & 7) << 18 | (b[at + 1].to_u32() & 63) << 12 | (b[at + 2].to_u32() & 63) << 6 | b[at + 3].to_u32() & 63, len: 4 }
 }
 
-priv fn RxSet.has(s: RxSet, c: u32) -> bool {
+fn RxSet.has(s: RxSet, c: u32) -> bool {
     for r in s.ranges { if c >= r.lo && c <= r.hi { return !s.negated } }
     s.negated
 }
@@ -336,7 +336,7 @@ priv fn fold_case(c: u32) -> u32 { if c >= 'A' && c <= 'Z' { c + 32 } else { c }
 
 /// Whether the class (or `.`, given as `RX_MANY`) takes `c`.
 @inline
-priv fn Rx.takes(r: Rx, set: u32, c: u32) -> bool {
+fn Rx.takes(r: Rx, set: u32, c: u32) -> bool {
     if set == RX_MANY { return r.dot_all || !(c == 10 || c == 13 || c == 0x2028 || c == 0x2029) }
     if r.sets[set.to_u64()].has(c) { return true }
     if !r.fold { return false }
@@ -356,14 +356,14 @@ priv fn line_end_before(b: [u8], at: u64) -> bool {
 priv fn word_byte(b: [u8], at: u64) -> bool { at < b.len() && is_word(b[at]) }
 
 @derive(Copy, Eq)
-priv enum RxBack { Branch, Undo, Shrink }
+enum RxBack { Branch, Undo, Shrink }
 
 /// `Branch` resumes at `pc` and `pos`; `Undo` gives slot `pc` its value back; `Shrink` resumes a `Span` one shorter.
 @derive(Copy)
-priv struct RxFrame { kind: RxBack, pc: u64, pos: i64, floor: u64 = 0 }
+struct RxFrame { kind: RxBack, pc: u64, pos: i64, floor: u64 = 0 }
 
 /// Runs from `pc` at `pos`, filling `slots`; the end of the match, or -1.
-priv fn Rx.run(r: Rx, b: [u8], from: u64, begin: u64, mut slots: Vec<i64>) -> i64 {
+fn Rx.run(r: Rx, b: [u8], from: u64, begin: u64, mut slots: Vec<i64>) -> i64 {
     let stack: Vec<RxFrame> = []
     let pc = from
     let pos = begin
@@ -479,7 +479,7 @@ priv fn Rx.run(r: Rx, b: [u8], from: u64, begin: u64, mut slots: Vec<i64>) -> i6
     -1
 }
 
-priv fn Rx.slots_for(r: Rx) -> Vec<i64> {
+fn Rx.slots_for(r: Rx) -> Vec<i64> {
     let out: Vec<i64> = Vec.with_capacity(r.slots)
     for _ in 0..r.slots { out.push(-1) }
     out
