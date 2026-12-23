@@ -1,0 +1,44 @@
+/// The editor end to end, from input events. What upstream does with the same events is in `replay_tests.blood`.
+namespace editor
+
+fn open_test_editor() -> Editor needs { std.sys.Fs } fails { std.sys.IoError } {
+    let scene = model.Scene.new([])
+    scene.env = model.Env.for_tests(7)
+    Editor.new(move scene, model.AppState { width: 1000.0, height: 800.0 }, typeface.Fonts.open("assets/fonts/bundled.ttc")?)
+}
+
+fn press_at(x: f64, y: f64, phase: Phase) -> Event {
+    .Pointer(Pointer { phase, x, y, buttons: if phase is .Up { 0 } else { 1 }, clicks: 1 })
+}
+
+fn drag_with_mouse(mut e: Editor, from: geo.Point, to: geo.Point, now: f64) {
+    let _ = e.handle(press_at(from.x, from.y, .Down), now)
+    let _ = e.handle(press_at(to.x, to.y, .Move), now + 10.0)
+    let _ = e.handle(press_at(to.x, to.y, .Up), now + 20.0)
+}
+
+test "a rectangle is drawn, moved, and undone step by step" {
+    provide { std.sys.SystemFs } {
+        let e = open_test_editor()?
+        e.state.active_tool = model.update_active_tool(e.state.active_tool, .Rectangle)
+        drag_with_mouse(mut e, geo.pt(100.0, 100.0), geo.pt(200.0, 150.0), 1000.0)
+        assert e.scene.elements.len() == 1
+        assert e.scene.elements[0].width == 100.0
+        assert e.scene.elements[0].height == 50.0
+        assert e.state.active_tool.ty is .Selection
+        assert e.is_selected(e.scene.elements[0].id)
+
+        drag_with_mouse(mut e, geo.pt(150.0, 100.0), geo.pt(180.0, 140.0), 5000.0)
+        assert e.scene.elements[0].x == 130.0
+        assert e.scene.elements[0].y == 140.0
+
+        let _ = e.run(.Do(.Undo), .Api, 6000.0)
+        assert e.scene.elements[0].x == 100.0
+        let _ = e.run(.Do(.Undo), .Api, 6000.0)
+        assert e.scene.elements[0].is_deleted
+        let _ = e.run(.Do(.Redo), .Api, 6000.0)
+        let _ = e.run(.Do(.Redo), .Api, 6000.0)
+        assert e.scene.elements[0].x == 130.0
+        (move e).close().close()
+    }
+}

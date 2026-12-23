@@ -1,0 +1,174 @@
+/// Fingers: two of them zoom and pan, a second tap is a double click, and one that rests opens the context menu.
+/// Port of `gesture.ts` and the touch handlers of `components/App.tsx`.
+namespace editor
+
+/// `gesture` and the module variables around the double tap.
+pub struct TouchGesture {
+    /// Every pointer that is down, whatever its device, in the order they came.
+    pub pointers: Vec<DownPointer> = []
+    /// Fingers on the screen.
+    priv touches: Vec<u64> = []
+    priv last_center: Option<geo.Point> = .None
+    priv initial_scale: Option<f64> = .None
+    priv initial_distance: Option<f64> = .None
+    /// The zoom a touchpad pinch has reached.
+    priv pinch: Option<f64> = .None
+    /// `didTapTwice`: there was a first tap, and a second one soon is a double tap.
+    priv has_tapped: bool = false
+    priv first_tap: Option<geo.Point> = .None
+    priv long_press: Option<LongPress> = .None
+}
+
+@derive(Copy) pub struct DownPointer { pub id: u64, pub at: geo.Point }
+
+@derive(Copy)
+priv struct LongPress { at: geo.Point, is_valid: bool }
+
+/// `updateGestureOnPointerDown`.
+priv fn touch_pointer_down(mut e: Editor, event: Pointer) {
+    let at = geo.pt(event.x, event.y)
+    if event.device is .Touch {
+        if !e.touch.touches.contains(event.id) { e.touch.touches.push(event.id) }
+    }
+    if e.touch.pointers.find_index({ p => p.id == event.id }) is .Some(i) {
+        e.touch.pointers[i].at = at
+    } else {
+        e.touch.pointers.push(DownPointer { id: event.id, at })
+    }
+    if e.touch.pointers.len() != 2 { return }
+    e.touch.last_center = .Some(center_of(e.touch.pointers))
+    e.touch.initial_scale = .Some(e.state.zoom)
+    e.touch.initial_distance = .Some(geo.point_distance(e.touch.pointers[0].at, e.touch.pointers[1].at))
+}
+
+/// `getCenter`.
+priv fn center_of(pointers: [DownPointer]) -> geo.Point {
+    let x = 0.0
+    let y = 0.0
+    for p in pointers {
+        x += p.at.x
+        y += p.at.y
+    }
+    geo.pt(x / pointers.len().to_f64(), y / pointers.len().to_f64())
+}
+
+/// `updateMultiTouchGesture`.
+priv fn touch_pointer_move(mut e: Editor, event: Pointer) {
+    if event.device is .Touch && e.touch.long_press is .Some(l) { e.touch.long_press = .Some(LongPress { is_valid: false, ..l }) }
+    if e.touch.pointers.find_index({ p => p.id == event.id }) is .Some(i) { e.touch.pointers[i].at = geo.pt(event.x, event.y) }
+    let last = e.touch.last_center ?? geo.Point.ZERO
+    let scale = e.touch.initial_scale ?? 0.0
+    let distance = e.touch.initial_distance ?? 0.0
+    if e.touch.pointers.len() != 2 || e.touch.last_center.is_none() || scale == 0.0 || distance == 0.0 {
+        e.touch.last_center = .None
+        e.touch.initial_scale = .None
+        e.touch.initial_distance = .None
+        return
+    }
+    let center = center_of(e.touch.pointers)
+    e.touch.last_center = .Some(center)
+    let is_drawing = e.state.active_tool.ty is .Freedraw && e.state.pen_mode
+    let factor = if is_drawing { 1.0 } else { geo.point_distance(e.touch.pointers[0].at, e.touch.pointers[1].at) / distance }
+    let next = if factor == 0.0 { e.state.zoom } else { model.get_normalized_zoom(scale * factor) }
+    let v = e.view_for_zoom(center, next)
+    // Upstream doubles the distance because "it makes this work correctly on touchscreen devices".
+    let to = View {
+        scroll_x: v.scroll_x + 2.0 * (center.x - last.x) / v.zoom
+        scroll_y: v.scroll_y + 2.0 * (center.y - last.y) / v.zoom
+        zoom: v.zoom
+    }
+    if e.translate(.Some(to), true) { e.state.should_cache_ignore_zoom = true }
+    if !e.viewport.is_locked_transition_pending() { e.set_timer(.SettleZoom, SETTLE_ZOOM_DELAY) }
+}
+
+/// `removePointer`.
+priv fn touch_pointer_gone(mut e: Editor, event: Pointer) {
+    reset_long_press(mut e)
+    if event.phase is .Cancel {
+        bucket_fill_cancel(mut e)
+        text_tool_cancel(mut e)
+    }
+    let had_two = e.touch.pointers.len() >= 2
+    e.touch.pointers.retain { p => p.id != event.id }
+    if had_two && e.touch.pointers.len() < 2 { e.release_overscroll() }
+}
+
+/// `onTouchStart`, which follows the press.
+priv fn touch_start(mut e: Editor, event: Pointer) {
+    if !(event.device is .Touch) { return }
+    let at = geo.pt(event.x, event.y)
+    let fingers = e.touch.touches.len()
+    if !e.touch.has_tapped {
+        e.touch.has_tapped = true
+        if fingers == 1 { e.touch.first_tap = .Some(at) }
+        e.set_timer(.ForgetTap, model.TAP_TWICE_TIMEOUT)
+        return
+    }
+    if fingers == 1 && e.touch.first_tap is .Some(first) {
+        // Not a second tap when it is elsewhere, as at the start of a drag.
+        if geo.point_distance(at, first) <= model.DOUBLE_TAP_POSITION_THRESHOLD {
+            e.trails.lasso.end_path()
+            e.clear_selection()
+            double_click(mut e, Pointer { device: .Touch, id: event.id, x: event.x, y: event.y })
+        }
+        e.touch.has_tapped = false
+        e.clear_timer(.ForgetTap)
+    }
+    if fingers == 2 {
+        e.state.selected_element_ids.clear()
+        e.state.active_embeddable = .None
+    }
+}
+
+/// `onTouchEnd`, which follows the release.
+priv fn touch_end(mut e: Editor, event: Pointer) {
+    if !(event.device is .Touch) { return }
+    e.touch.touches.retain { id => id != event.id }
+    reset_long_press(mut e)
+    if e.touch.touches.is_empty() { e.touch.pointers.clear() } else { restore_previous_selection(mut e) }
+}
+
+/// What was selected before a press comes back when the press turns out to be the first finger of a gesture.
+priv fn restore_previous_selection(mut e: Editor) {
+    e.state.selected_element_ids = std.mem.take(mut e.state.previous_selected_element_ids)
+}
+
+/// `resetTapTwice`.
+priv fn forget_tap(mut e: Editor) {
+    e.touch.has_tapped = false
+    e.touch.first_tap = .None
+}
+
+/// `contextMenu.handlePointerDown`. A second finger while the first one waits means it is no long press.
+priv fn long_press_start(mut e: Editor, event: Pointer) {
+    if !(event.device is .Touch) { return }
+    let at = geo.pt(event.x, event.y)
+    if e.touch.long_press is .Some(l) {
+        e.touch.long_press = .Some(LongPress { is_valid: false, ..l })
+        return
+    }
+    e.touch.long_press = .Some(LongPress { at, is_valid: true })
+    e.set_timer(.LongPress, model.TOUCH_CTX_MENU_TIMEOUT)
+}
+
+priv fn long_press(mut e: Editor) {
+    let .Some(l) = std.mem.take(mut e.touch.long_press) else { return }
+    if l.is_valid { open_context_menu(mut e, l.at, .Left, .Touch) }
+}
+
+priv fn reset_long_press(mut e: Editor) {
+    e.touch.long_press = .None
+    e.clear_timer(.LongPress)
+}
+
+/// What `terminateActiveInteraction` does to it all.
+priv fn touch_reset(mut e: Editor) {
+    e.touch.pointers.clear()
+    e.touch.last_center = .None
+    e.touch.initial_distance = .None
+    e.touch.initial_scale = .None
+    e.touch.pinch = .None
+    e.clear_timer(.ForgetTap)
+    forget_tap(mut e)
+    reset_long_press(mut e)
+}

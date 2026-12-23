@@ -1,0 +1,245 @@
+/// What the `Ui` remembers between events: who is held, focused, open, waiting, scrolled and moving.
+namespace widget
+
+/// A drag of a control, from the press on.
+@derive(Copy, Eq, Show)
+pub struct Drag { pub phase: Phase, pub x: f64, pub y: f64, pub from_x: f64, pub from_y: f64, pub mods: Mods }
+
+/// What happened to a control. Kept until the next description asks for it.
+@derive(Copy)
+enum Act {
+    Press(Pointer)
+    Click { count: u32, mods: Mods }
+    Context { x: f64, y: f64 }
+    Drag(Drag)
+    Key(u64)
+    Dismiss
+    /// The focus arrived or left.
+    Focus
+    Blur
+    Change
+    Submit
+    Moved { from: u64, to: u64 }
+    Placed { slot: u64, value: u64 }
+}
+
+@derive(Copy)
+struct Signal { id: u64, act: Act }
+
+/// A pointer that is down. `id` 0 means the canvas has it.
+@derive(Copy)
+struct Hold {
+    pointer: u64
+    id: u64
+    from: geo.Point
+    at: geo.Point
+    /// The scrolling box whose thumb is held, and which way it goes.
+    bar: u64 = 0
+    is_bar_across: bool = false
+    grip: f64 = 0.0
+    /// A finger that may still turn out to scroll.
+    is_touch: bool = false
+    is_field: bool = false
+    is_drag: bool = false
+}
+
+@derive(Copy)
+struct Binding { node: u32, key: u64 }
+
+/// A floating box that is open, and where the focus was before it.
+@derive(Copy)
+struct Standing {
+    id: u64
+    anchor: u64
+    back_to: u64
+    was_visible: bool
+    is_modal: bool
+    is_dismissable: bool
+    takes_focus: bool
+}
+
+@derive(Copy)
+struct Timer { id: u64, due: f64, is_wanted: bool = true, is_heard: bool = false }
+
+@derive(Copy)
+struct Tip { id: u64, delay: f64 }
+
+// Asking what happened
+
+/// Whether the act happened to `id`. Hearing of it means the description changed the application, so it runs again.
+fn Ui.hear(mut ui: Ui, id: u64, pick: (Act) -> bool) -> Option<Act> {
+    for s in ui.signals {
+        if s.id == id && pick(s.act) {
+            ui.was_heard = true
+            return .Some(s.act)
+        }
+    }
+    .None
+}
+
+/// Whether the control was clicked, or pressed with Enter or Space.
+pub fn Ui.is_clicked(mut ui: Ui, id: u64) -> bool { ui.hear(id, { a => a is .Click { .. } }) is .Some(_) }
+
+/// The modifiers of a click, for controls that do something else with Shift or Alt.
+pub fn Ui.click(mut ui: Ui, id: u64) -> Option<Mods> {
+    let heard = ui.hear(id, { a => a is .Click { .. } })?
+    if heard is .Click { mods, .. } { .Some(mods) } else { .None }
+}
+
+pub fn Ui.is_double_clicked(mut ui: Ui, id: u64) -> bool {
+    ui.hear(id, { a => if a is .Click { count, .. } { count == 2 } else { false } }) is .Some(_)
+}
+
+/// Whether the pointer went down on the control.
+pub fn Ui.is_pressed(mut ui: Ui, id: u64) -> bool { ui.hear(id, { a => a is .Press(_) }) is .Some(_) }
+
+/// Where the control was pressed with the secondary button.
+pub fn Ui.context(mut ui: Ui, id: u64) -> Option<geo.Point> {
+    let heard = ui.hear(id, { a => a is .Context { .. } })?
+    if heard is .Context { x, y } { .Some(geo.pt(x, y)) } else { .None }
+}
+
+/// The latest of a drag that began on the control.
+pub fn Ui.drag(mut ui: Ui, id: u64) -> Option<Drag> {
+    let heard = ui.hear(id, { a => a is .Drag(_) })?
+    if heard is .Drag(d) { .Some(d) } else { .None }
+}
+
+/// Everything a drag of the control reported since the last description.
+pub fn Ui.drags(mut ui: Ui, id: u64) -> Vec<Drag> {
+    let out: Vec<Drag> = []
+    for s in ui.signals { if s.id == id { if s.act is .Drag(d) { out.push(d) } } }
+    if !out.is_empty() { ui.was_heard = true }
+    out
+}
+
+/// Whether the pointer is over the control. Asking has the interface described again whenever that changes; looks
+/// that only differ under the pointer belong in `Style.hover`, which costs a repaint.
+pub fn Ui.is_hovered(mut ui: Ui, id: u64) -> bool {
+    ui.watched.push(id)
+    has_id(ui.hover, id)
+}
+
+/// Whether the control has the focus. Asking has the interface described again whenever that changes.
+pub fn Ui.is_focused(mut ui: Ui, id: u64) -> bool {
+    ui.watched.push(id)
+    ui.focus == id && id != 0
+}
+
+/// Whether anything in the interface has the keyboard focus, such as a field being typed in.
+pub fn Ui.has_focus(ui: Ui) -> bool { ui.focus != 0 }
+
+/// Whether a text field has the focus: the window should then accept text and show an on-screen keyboard.
+pub fn Ui.is_typing(ui: Ui) -> bool { ui.focused_field() is .Some(_) }
+
+/// Takes a key for the box described around this call while the focus is in it: `Escape`, `Enter`, `a`. Returns
+/// whether it was pressed.
+pub fn Ui.shortcut(mut ui: Ui, key: str, mods: Mods = Mods {}) -> bool {
+    let at = ui.open[ui.open.len() - 1].at
+    let hash = key_hash(key, mods)
+    ui.bindings.push(Binding { node: at, key: hash })
+    let id = ui.nodes[at.to_u64()].id
+    ui.hear(id, { a => if a is .Key(k) { k == hash } else { false } }) is .Some(_)
+}
+
+priv fn key_hash(key: str, mods: Mods) -> u64 {
+    let bits = (if mods.shift { 1 } else { 0 }) | (if mods.ctrl { 2 } else { 0 }) | (if mods.alt { 4 } else { 0 }) | (if mods.meta { 8 } else { 0 })
+    std.hash.wyhash(key, bits)
+}
+
+@inline
+priv fn has_id(ids: Vec<u64>, id: u64) -> bool {
+    for x in ids { if x == id { return true } }
+    false
+}
+
+/// True from `ms` milliseconds after the first of an unbroken run of descriptions that asked.
+pub fn Ui.timer(mut ui: Ui, id: u64, ms: f64) -> bool {
+    let now = ui.now
+    for t in mut ui.timers {
+        if t.id != id { continue }
+        t.is_wanted = true
+        if now < t.due { return false }
+        // What it brings about is described at once, as after any other event.
+        if !t.is_heard { ui.was_heard = true }
+        t.is_heard = true
+        return true
+    }
+    ui.timers.push(Timer { id, due: now + ms })
+    ms <= 0.0
+}
+
+/// The requests to the window since the last call.
+pub fn Ui.take_requests(mut ui: Ui) -> Vec<Request> { std.mem.replace(mut ui.requests, []) }
+
+/// Moves timers, animations and momentum on to `now`. Returns whether something must be repainted or described.
+pub fn Ui.advance(mut ui: Ui, now: f64) -> bool {
+    if now <= ui.now { return ui.is_stale() || !ui.damage.is_empty() }
+    let before = ui.now
+    ui.now = now
+    for t in ui.timers {
+        if t.due > before && t.due <= now { ui.is_dirty = true }
+    }
+    if ui.tip_next != 0 && now >= ui.tip_due {
+        ui.tip_shown = ui.tip_next
+        ui.tip_next = 0
+        ui.is_dirty = true
+    }
+    ui.move_scrolls(before)
+    ui.move_eases(before)
+    ui.move_lift(before)
+    ui.blink(before)
+    ui.is_stale() || !ui.damage.is_empty()
+}
+
+/// When `advance` has something to do next: `now` while anything moves, the end of the nearest wait otherwise.
+pub fn Ui.next_wake(ui: Ui) -> Option<f64> {
+    if ui.is_stale() || ui.is_moving() { return .Some(ui.now) }
+    let next = std.f64.INFINITY
+    for t in ui.timers { if t.due > ui.now { next = std.num.min(next, t.due) } }
+    if ui.tip_next != 0 { next = std.num.min(next, ui.tip_due) }
+    if ui.lift_wake() is .Some(t) { next = std.num.min(next, t) }
+    if ui.next_blink() is .Some(t) { next = std.num.min(next, t) }
+    if next == std.f64.INFINITY { .None } else { .Some(next) }
+}
+
+/// The rectangles to repaint since the last call.
+pub fn Ui.take_damage(mut ui: Ui) -> Vec<geo.Bounds> { std.mem.replace(mut ui.damage, []) }
+
+/// Adds to the damage. A few rectangles are kept; beyond that the two that waste least together are joined.
+fn Ui.touch(mut ui: Ui, area: geo.Bounds) {
+    if is_void(area) { return }
+    let area = area
+    let i: u64 = 0
+    while i < ui.damage.len() {
+        let d = ui.damage[i]
+        if touches(d, area) {
+            let both = join(d, area)
+            if surface(both) <= (surface(d) + surface(area)) * 1.25 {
+                area = both
+                let _ = ui.damage.swap_remove(i) ?? area
+                i = 0
+                continue
+            }
+        }
+        i += 1
+    }
+    ui.damage.push(area)
+    if ui.damage.len() <= 12 { return }
+    let best: (u64, u64) = (0, 1)
+    let least = std.f64.INFINITY
+    for a in 0..ui.damage.len() {
+        for b in a + 1..ui.damage.len() {
+            let waste = surface(join(ui.damage[a], ui.damage[b])) - surface(ui.damage[a]) - surface(ui.damage[b])
+            if waste < least {
+                least = waste
+                best = (a, b)
+            }
+        }
+    }
+    ui.damage[best.0] = join(ui.damage[best.0], ui.damage[best.1])
+    let _ = ui.damage.swap_remove(best.1) ?? area
+}
+
+@inline
+priv fn surface(b: geo.Bounds) -> f64 { (b.x2 - b.x1) * (b.y2 - b.y1) }

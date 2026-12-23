@@ -1,0 +1,403 @@
+/// Editing in a text field: the keys of each system, the pointer, input methods, the clipboard and undo.
+namespace widget
+
+/// How many edits a field remembers.
+priv const MOST_EDITS: u64 = 200
+
+fn Field.remember(mut f: Field, kind: EditKind) {
+    if kind is .None || kind != f.kind {
+        f.undo.push(Edit { text: f.text.clone(), anchor: f.anchor, head: f.head })
+        if f.undo.len() > MOST_EDITS { let _ = try f.undo.remove(0) }
+    }
+    f.kind = kind
+    f.redo.clear()
+}
+
+/// Puts `text` in place of the selection. Runs of typing undo as one.
+fn Field.insert(mut f: Field, text: str, kind: EditKind) {
+    if f.is_readonly { return }
+    f.ends_line = false
+    let (from, to) = f.range()
+    f.remember(if from == to { kind } else { .None })
+    if from != to { f.kind = kind }
+    f.text = "${f.text[0..from]}${text}${f.text[to..]}"
+    f.head = from + text.len()
+    f.anchor = f.head
+    f.has_changed = true
+}
+
+/// Deletes the selection, or up to `to` when nothing is selected.
+fn Field.erase(mut f: Field, to: u64) {
+    if f.is_readonly { return }
+    f.ends_line = false
+    let (from, end) = f.range()
+    let is_run = from == end
+    if is_run {
+        from = std.num.min(f.head, to)
+        end = std.num.max(f.head, to)
+        if from == end { return }
+    }
+    f.remember(if is_run { .Erase } else { .None })
+    f.text = "${f.text[0..from]}${f.text[end..]}"
+    f.head = from
+    f.anchor = from
+    f.has_changed = true
+}
+
+fn Field.go(mut f: Field, to: u64, is_extending: bool) {
+    f.head = to
+    if !is_extending { f.anchor = to }
+    f.kind = .None
+    f.ends_line = false
+}
+
+/// To the end of the line. Where the text wraps that is also the start of the next, and the caret stays on this one.
+fn Field.go_to_end(mut f: Field, is_extending: bool) {
+    let k = f.line_of(f.head)
+    let wraps = k + 1 < f.lines.len() && f.text.byte(f.lines[k + 1].from - 1) != '\n'
+    f.go(if wraps { f.lines[k + 1].from } else { f.line_end() }, is_extending)
+    f.ends_line = wraps
+}
+
+fn Field.step_back(mut f: Field, is_redo: bool) {
+    let edit = (if is_redo { f.redo.try_pop() } else { f.undo.try_pop() }) ?? return
+    let now = Edit { text: f.text.clone(), anchor: f.anchor, head: f.head }
+    if is_redo { f.undo.push(move now) } else { f.redo.push(move now) }
+    f.text = edit.text
+    f.anchor = edit.anchor
+    f.head = edit.head
+    f.kind = .None
+    f.has_changed = true
+}
+
+/// Where an end of the selection is on screen. Of two places it is the one in text of the field's own direction.
+fn Field.edge_of(f: Field, offset: u64) -> f64 {
+    let line = f.lines[f.line_of(offset)]
+    let is_rtl = typeface.is_rtl(f.text)
+    for g in line.layout.graphemes {
+        if g.is_rtl != is_rtl { continue }
+        if line.from + g.start == offset { return if is_rtl { g.right } else { g.left } }
+        if line.from + g.end == offset { return if is_rtl { g.left } else { g.right } }
+    }
+    line.layout.caret_x(std.num.min(offset, line.to) - line.from)
+}
+
+/// The offset a line up or down, staying in the same column.
+fn Field.across(mut f: Field, is_down: bool) -> u64 {
+    let (k, x) = f.place_of(f.head)
+    let x = f.column ?? x.floor()
+    f.column = .Some(x)
+    if is_down && k + 1 >= f.lines.len() { return f.text.len() }
+    if !is_down && k == 0 { return 0 }
+    let line = f.lines[if is_down { k + 1 } else { k - 1 }]
+    std.num.min(line.from + line.layout.offset_at(x), f.text.len())
+}
+
+fn Field.line_start(f: Field) -> u64 {
+    let k = f.line_of(f.head)
+    if k < f.lines.len() { f.lines[k].from } else { 0 }
+}
+
+fn Field.line_end(f: Field) -> u64 {
+    let k = f.line_of(f.head)
+    if k < f.lines.len() { std.num.min(f.lines[k].to, f.text.len()) } else { f.text.len() }
+}
+
+fn Field.selected(f: Field) -> str {
+    let (from, to) = f.range()
+    f.text[from..to].clone()
+}
+
+/// The Latin letter of a key, also on keyboards for other scripts.
+priv fn letter(k: Key) -> str {
+    if is_single(k.key) && k.key.len() == 1 { return std.text.lower(k.key) }
+    if k.code.len() == 4 && k.code.starts_with("Key") { return std.text.lower(k.code[3..]) }
+    ""
+}
+
+/// Notes a change of the focused field: its caret shows, and it is laid out again.
+fn Ui.edited(mut ui: Ui, k: u64) {
+    ui.fields[k].still = ui.now
+    ui.fields[k].must_reveal = true
+    if ui.fields[k].has_changed {
+        ui.is_dirty = true
+        ui.must_layout = true
+    }
+    if ui.index(ui.fields[k].id) is .Some(i) { if i < ui.places.len() { ui.touch(ui.places[i].reach) } }
+    if !ui.is_dirty { ui.settle_fields() }
+}
+
+/// Handles a key in the focused field. Keys that mean nothing to it are for the boxes around it.
+fn Ui.field_key(mut ui: Ui, k: Key) -> bool {
+    let at = ui.focused_field() ?? return false
+    if ui.fields[at].preedit is .Some(_) { return true }
+    if k.key == "Enter" && !ui.fields[at].is_area { ui.signals.push(Signal { id: ui.focus, act: .Submit }) }
+    let requests: Vec<Request> = []
+    let is_taken = ui.fields[at].take_key(k, ui.keys is .Mac, mut requests)
+    ui.requests.append_move(move requests)
+    if is_taken { ui.edited(at) }
+    is_taken
+}
+
+fn Field.take_key(mut f: Field, k: Key, is_mac: bool, mut requests: Vec<Request>) -> bool {
+    let m = k.mods
+    let command = if is_mac { m.meta } else { m.ctrl }
+    let by_word = if is_mac { m.alt } else { m.ctrl }
+    let to_edge = is_mac && m.meta
+    if !(k.key == "ArrowUp" || k.key == "ArrowDown") { f.column = .None }
+    let (from, to) = f.range()
+    let is_taken = true
+    match k.key {
+        "ArrowLeft" | "ArrowRight" => {
+            let is_right = k.key == "ArrowRight"
+            f.near = .None
+            // By the direction of the text, as browsers do, not by where the next character happens to be on screen.
+            let is_ahead = is_right != typeface.is_rtl(f.text)
+            let next = if to_edge {
+                if is_ahead { f.line_end() } else { f.line_start() }
+            } else if by_word {
+                if is_ahead { typeface.next_word(f.text, f.head, !is_mac && STARTS_WORDS) } else { typeface.previous_word(f.text, f.head) }
+            } else if from != to && !m.shift {
+                if f.line_of(from) == f.line_of(to) { if (f.edge_of(from) > f.edge_of(to)) == is_right { from } else { to } } else if is_ahead { to } else { from }
+            } else if is_ahead {
+                typeface.next_grapheme(f.text, f.head)
+            } else {
+                typeface.previous_grapheme(f.text, f.head)
+            }
+            if to_edge && is_ahead { f.go_to_end(m.shift) } else { f.go(next, m.shift) }
+        }
+        "ArrowUp" | "ArrowDown" => {
+            if !f.is_area { return false }
+            let is_down = k.key == "ArrowDown"
+            let next = if to_edge { if is_down { f.text.len() } else { 0 } } else { f.across(is_down) }
+            f.near = .None
+            f.go(next, m.shift)
+        }
+        "Home" => if !is_mac { f.go(if m.ctrl { 0 } else { f.line_start() }, m.shift) }
+        "End" => if !is_mac { if m.ctrl { f.go(f.text.len(), m.shift) } else { f.go_to_end(m.shift) } }
+        "Backspace" => {
+            let start = if to_edge { f.line_start() } else if by_word { typeface.previous_word(f.text, f.head) } else { previous_char(f.text, f.head) }
+            f.erase(start)
+        }
+        "Delete" => {
+            if !is_mac && m.shift && from != to {
+                let words = f.selected()
+                f.erase(from)
+                requests.push(.Copy(words))
+            } else {
+                f.erase(if by_word { typeface.next_word(f.text, f.head, false) } else { typeface.next_grapheme(f.text, f.head) })
+            }
+        }
+        "Enter" => {
+            if !f.is_area || command { return false }
+            f.insert("\n", .None)
+        }
+        "Insert" => {
+            if is_mac || !m.shift && !m.ctrl { return false }
+            if m.shift { requests.push(.Paste) } else if from != to { requests.push(.Copy(f.selected())) }
+        }
+        "Escape" | "Tab" => return false
+        _ => {
+            is_taken = command || is_single(k.key)
+            let key = letter(k)
+            if command && !m.alt {
+                match key {
+                    "a" => {
+                        f.anchor = 0
+                        f.head = f.text.len()
+                        f.kind = .None
+                    }
+                    "c" => if from != to { requests.push(.Copy(f.selected())) }
+                    "x" => if from != to {
+                        requests.push(.Copy(f.selected()))
+                        f.erase(from)
+                    }
+                    "v" => requests.push(.Paste)
+                    "z" => f.step_back(m.shift)
+                    "y" => if !is_mac { f.step_back(true) }
+                    _ => return false
+                }
+            } else if is_mac && m.ctrl && !m.alt {
+                // The Emacs keys every Cocoa text field knows.
+                match key {
+                    "a" => f.go(f.line_start(), m.shift)
+                    "e" => f.go_to_end(m.shift)
+                    "b" => f.go(typeface.previous_grapheme(f.text, f.head), m.shift)
+                    "f" => f.go(typeface.next_grapheme(f.text, f.head), m.shift)
+                    "h" => f.erase(previous_char(f.text, f.head))
+                    "d" => f.erase(typeface.next_grapheme(f.text, f.head))
+                    "k" => f.erase(f.line_end())
+                    _ => return false
+                }
+            } else if m.alt && !is_mac {
+                return false
+            }
+        }
+    }
+    is_taken
+}
+
+/// Ctrl+Right stops at the start of the next word on Windows, at the end of this one elsewhere.
+priv const STARTS_WORDS: bool = std.os.target() is .Windows
+
+/// Backspace takes a character apart where that is how it was typed: an accent goes before its letter. An emoji or a
+/// line break goes whole.
+priv fn previous_char(text: str, offset: u64) -> u64 {
+    let start = typeface.previous_grapheme(text, offset)
+    let bytes: [u8] = text
+    let at = offset
+    while at > start {
+        at -= 1
+        if bytes[at] & 0xc0 != 0x80 { break }
+    }
+    // Combining marks of two or three bytes; what emoji are joined with is not taken apart.
+    if at > start && offset - at <= 3 && !is_joiner(text[at..offset]) && offset - start <= 12 && bytes[start] < 0xf0 { at } else { start }
+}
+
+priv fn is_joiner(c: str) -> bool { c == "\u{200d}" || c == "\u{fe0f}" || c == "\u{20e3}" || c == "\n" }
+
+/// A single line has no line breaks, and nothing has control characters.
+priv fn clean(text: str, is_area: bool) -> str {
+    let lines = text.replace("\r\n", "\n").replace("\r", "\n")
+    let out = ""
+    for c in lines.chars() {
+        if c == '\n' && !is_area || c < 0x20 && c != '\n' && c != '\t' || c == 0x7f { continue }
+        std.text.push_scalar(mut out, if c == '\t' && !is_area { ' ' } else { c })
+    }
+    out
+}
+
+fn Ui.on_text(mut ui: Ui, text: str) -> Route {
+    let k = ui.focused_field() ?? return if ui.has_modal() { .Ui } else { .Canvas }
+    let words = clean(text, ui.fields[k].is_area)
+    ui.fields[k].preedit = .None
+    if !words.is_empty() { ui.fields[k].insert(words, .Type) }
+    ui.must_layout = true
+    ui.is_dirty = true
+    ui.edited(k)
+    .Ui
+}
+
+fn Ui.on_compose(mut ui: Ui, text: str, cursor: u64, selected: u64) -> Route {
+    let k = ui.focused_field() ?? return .Canvas
+    if ui.fields[k].is_readonly { return .Ui }
+    ui.fields[k].preedit = if text.is_empty() { .None } else { .Some(Preedit { text: text.clone(), cursor, selected }) }
+    ui.must_layout = true
+    ui.is_dirty = true
+    ui.edited(k)
+    .Ui
+}
+
+fn Ui.on_paste(mut ui: Ui, text: str) -> Route {
+    let k = ui.focused_field() ?? return if ui.has_modal() { .Ui } else { .Canvas }
+    let words = clean(text, ui.fields[k].is_area)
+    if !words.is_empty() {
+        ui.fields[k].insert(words, .None)
+        ui.edited(k)
+    }
+    .Ui
+}
+
+// The pointer
+
+/// Offset under a point, and the point's distance from the start of its line.
+fn Ui.field_point(ui: Ui, i: u64, k: u64, p: geo.Point) -> (u64, f64) {
+    let (area, start) = ui.field_area(i, k)
+    let f = ui.fields[k]
+    let y = p.y - start.y
+    let n = clamp((y / f.setting.line).floor(), 0.0, (std.num.max(f.lines.len(), 1) - 1).to_f64()).to_u64()
+    let x = p.x - start.x - ui.line_lead(f, n, area.x2 - area.x1)
+    (f.offset_at(x, y), x)
+}
+
+fn Ui.field_down(mut ui: Ui, i: u64, p: Pointer, is_first: bool) {
+    let k = ui.field_of(ui.nodes[i].id) ?? return
+    if ui.fields[k].preedit is .Some(_) || is_first && ui.fields[k].selects_all { return }
+    let (at, x) = ui.field_point(i, k, geo.pt(p.x, p.y))
+    ui.fields[k].press(at, x, p)
+    ui.edited(k)
+}
+
+fn Field.press(mut f: Field, at: u64, x: f64, p: Pointer) {
+    f.near = .Some(x)
+    f.ends_line = false
+    f.column = .None
+    f.kind = .None
+    f.grain = if p.clicks % 3 == 2 { .Word } else if p.clicks > 0 && p.clicks % 3 == 0 { .Line } else { .Char }
+    if p.mods.shift && f.grain is .Char {
+        f.head = at
+        f.pivot_from = f.anchor
+        f.pivot_to = f.anchor
+        return
+    }
+    let (from, to) = f.span_at(at)
+    f.pivot_from = from
+    f.pivot_to = to
+    f.anchor = from
+    f.head = to
+}
+
+/// The stretch at an offset that the pointer selects by.
+fn Field.span_at(f: Field, at: u64) -> (u64, u64) {
+    match f.grain {
+        .Char => (at, at)
+        .Word => typeface.word_at(f.text, at)
+        .Line => {
+            let from = at
+            let to = at
+            let bytes: [u8] = f.text
+            while from > 0 && bytes[from - 1] != '\n' { from -= 1 }
+            while to < bytes.len() && bytes[to] != '\n' { to += 1 }
+            (from, to)
+        }
+    }
+}
+
+fn Ui.field_drag(mut ui: Ui, h: Hold) {
+    let k = ui.field_of(h.id) ?? return
+    let i = ui.index(h.id) ?? return
+    let (at, x) = ui.field_point(i, k, h.at)
+    if ui.fields[k].drag_to(at, x) { ui.edited(k) }
+}
+
+/// Returns whether that changed the selection.
+fn Field.drag_to(mut f: Field, at: u64, x: f64) -> bool {
+    let (from, to) = f.span_at(at)
+    let before = (f.anchor, f.head)
+    f.near = .Some(x)
+    if from < f.pivot_from {
+        f.anchor = f.pivot_to
+        f.head = from
+    } else {
+        f.anchor = f.pivot_from
+        f.head = std.num.max(to, f.pivot_to)
+    }
+    (f.anchor, f.head) != before
+}
+
+// Focus
+
+fn Ui.field_entered(mut ui: Ui, id: u64) {
+    let k = ui.field_of(id) ?? return
+    ui.fields[k].still = ui.now
+    ui.fields[k].must_reveal = true
+    if ui.fields[k].selects_all { ui.select_field(id) }
+    if ui.index(id) is .Some(i) { if i < ui.places.len() { ui.touch(ui.places[i].reach) } }
+}
+
+fn Ui.field_left(mut ui: Ui, id: u64) {
+    let k = ui.field_of(id) ?? return
+    ui.fields[k].preedit = .None
+    ui.fields[k].kind = .None
+    ui.must_layout = true
+    ui.is_dirty = true
+    if ui.index(id) is .Some(i) { if i < ui.places.len() { ui.touch(ui.places[i].reach) } }
+}
+
+/// Selects all of a field, as Tab does on the way in.
+pub fn Ui.select_field(mut ui: Ui, id: u64) {
+    let k = ui.field_of(id) ?? return
+    ui.fields[k].anchor = 0
+    ui.fields[k].head = ui.fields[k].text.len()
+    ui.fields[k].must_reveal = true
+}

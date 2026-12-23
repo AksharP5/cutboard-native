@@ -1,0 +1,55 @@
+/// What the editor asks of the outside, because it has no window, clipboard, files or network of its own. Answers
+/// come back as `Event.Reply` with the number of the request.
+namespace editor
+
+pub enum Request {
+    /// Only sent when it changes.
+    SetCursor(Cursor)
+    ReadClipboard { id: u32 }
+    WriteClipboard { id: u32, content: ClipboardContent }
+    /// Shows a file chooser. The reply has the files read.
+    OpenFiles { id: u32, purpose: OpenPurpose }
+    /// `path` is where it was saved before; without one the outside asks for a place.
+    SaveFile { id: u32, name: str, path: Option<str>, extension: str, bytes: Vec<u8> }
+    /// Renders and saves or copies an image of the scene; `chrome` and `render` do the work.
+    Export(Export)
+    OpenUrl { url: str, new_window: bool }
+    /// Picks a colour from the screen.
+    PickColor { id: u32 }
+    /// Moves the keyboard to the canvas, as `focusContainer`.
+    FocusCanvas
+    /// Something `chrome` shows by itself, without state of the editor.
+    Show(Panel)
+    ToggleFullScreen
+}
+
+/// What is on the clipboard, or was dropped, by kind.
+@derive(Eq, Show)
+pub struct ClipboardContent {
+    pub text: str = ""
+    pub html: str = ""
+    /// Our own format, `application/vnd.excalidraw.clipboard+json`.
+    pub elements: str = ""
+    pub svg: str = ""
+    pub files: Vec<File> = []
+}
+
+@derive(Copy, Eq, Show) pub enum OpenPurpose { Scene, Image, Library }
+
+@derive(Copy, Eq, Show) pub enum ExportTo { Clipboard, File }
+
+@derive(Copy, Eq, Show) pub struct Export { pub kind: model.ExportFileType, pub to: ExportTo, pub selected_only: bool = false }
+
+/// `ElementLink` and `Hyperlink` are the popups of a link; the rest live in state.
+@derive(Copy, Eq, Show) pub enum Panel { ShapeSwitch, ClearCanvasConfirm, FocusSearch }
+
+pub enum Reply {
+    Clipboard { id: u32, content: ClipboardContent }
+    ClipboardWritten { id: u32, ok: bool }
+    /// Empty when the person cancelled.
+    Files { id: u32, purpose: OpenPurpose, files: Vec<File> }
+    Saved { id: u32, path: Option<str>, error: Option<str> }
+    /// `.None` when the person cancelled.
+    Color { id: u32, color: Option<str> }
+    Failed { id: u32, error: str }
+}

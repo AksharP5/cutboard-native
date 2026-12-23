@@ -1,0 +1,230 @@
+/// Text and numbers to fill in: upstream's `TextField`, the inputs of its older dialogs, and the numbers of the stats
+/// panel.
+namespace widget
+
+pub struct EntryStyle {
+    pub label: str = ""
+    pub icon: Option<Icon> = .None
+    pub placeholder: str = ""
+    /// Selected as a whole and copied, not changed.
+    pub readonly: bool = false
+    pub autofocus: bool = false
+    /// Lighter and without a border, as the search field in the sidebar.
+    pub is_soft: bool = false
+    pub w: Size = .Fill
+}
+
+/// A line of text in a frame, with a label above: `TextField`.
+pub fn Ui.text_field(mut ui: Ui, name: str, mut value: str, e: EntryStyle = EntryStyle {}) -> FieldReply {
+    let t = ui.theme
+    let reply = FieldReply {}
+    ui.column(w: e.w, gap: 4.0) { ui =>
+        if !e.label.is_empty() { ui.text(e.label, size: 14.0, weight: .SemiBold, line: 21.0, ink: t.on_surface, is_hidden: true) }
+        let base = Look { fill: if e.readonly { t.surface_high } else { t.surface_low }, border: if e.readonly || t.is_dark { t.border_outline_variant } else { t.gray_20 }, ink: t.on_surface }
+        let style = Style { base, radii: raster.Radii.all(8.0), border_width: 1.0 }
+        if !e.readonly {
+            style.hover = .Some(Look { border: t.brand_hover, ..base })
+            style.press = .Some(Look { border: t.brand_active, ..base })
+            style.focus = .Some(Look { border: t.brand_active, ..base })
+        }
+        if e.is_soft { style = Style { base: Look { fill: if t.is_dark { raster.Color.rgba(0x31, 0x30, 0x3b, 255) } else { raster.Color.rgba(0xf5, 0xf5, 0xf9, 255) }, ink: t.on_surface }, radii: raster.Radii.all(6.0) } }
+        ui.stack(w: .Fill, h: .Px(48.0)) { ui =>
+            reply = ui.field(
+                name, mut value, w: .Fill, h: .Px(48.0), size: 16.0, line: 24.0, style: .Some(style)
+                pad: Pad { l: if e.icon is .Some(_) { 40.0 } else { 12.0 }, r: 12.0 }
+                placeholder: e.placeholder.clone(), placeholder_ink: t.border_outline_variant, readonly: e.readonly, autofocus: e.autofocus
+            )
+            if e.icon is .Some(icon) { ui.icon(icon, size: 20.0, ink: t.gray_40, pin: .Some(Pin { l: 12.0 })) }
+        }
+    }
+    if e.readonly && reply.entered { ui.requests.push(.Copy(value.clone())) }
+    reply
+}
+
+pub struct AreaStyle {
+    pub placeholder: str = ""
+    pub h: Size = .Fill
+    pub min_h: f64 = 0.0
+    pub autofocus: bool = false
+    /// A `typeface.Font.family`, for code.
+    pub family: u32 = 0
+    pub size: f64 = 14.0
+}
+
+/// Several lines of text in a frame, as upstream styles every `textarea`.
+pub fn Ui.text_area(mut ui: Ui, name: str, mut value: str, a: AreaStyle = AreaStyle {}) -> FieldReply {
+    let t = ui.theme
+    let base = Look { fill: t.input_bg, border: t.input_border, ink: t.text_primary }
+    let focus = Look { ring: t.focus_highlight, ring_width: 2.0, ..base }
+    let style = Style { base, hover: .Some(Look { border: t.brand_hover, ..base }), press: .Some(focus), focus: .Some(focus), radii: raster.Radii.all(4.0), border_width: 1.5 }
+    ui.field(
+        name, mut value, area: true, w: .Fill, h: a.h, min_h: a.min_h, size: a.size, line: a.size * 1.2, family: a.family, style: .Some(style), pad: Pad.all(12.0)
+        placeholder: a.placeholder.clone(), autofocus: a.autofocus
+    )
+}
+
+/// The search line on top of a list: `QuickSearch`.
+pub fn Ui.quick_search(mut ui: Ui, name: str, mut value: str) -> FieldReply {
+    let t = ui.theme
+    let reply = FieldReply {}
+    ui.stack(w: .Fill, h: .Px(42.0)) { ui =>
+        reply = ui.field(
+            name, mut value, w: .Fill, h: .Px(41.0), size: 14.0, pad: Pad { l: 40.0, r: 12.0 }, ink: t.text_primary
+            placeholder: name.clone(), placeholder_ink: t.gray_40, autofocus: true
+        )
+        ui.icon(Icon.Search, size: 20.0, ink: t.gray_40, pin: .Some(Pin { l: 12.0 }))
+        if !t.is_dark { ui.block(w: .Fill, h: .Px(1.0), pin: .Some(Pin { l: 0.0, r: 0.0, b: 0.0 }), style: .Some(Style.fill(t.gray_20, 0.0))) }
+    }
+    reply
+}
+
+// Numbers
+
+/// A number being typed or dragged.
+struct Number { id: u64, shown: str, text: str, is_edited: bool = false, last_x: f64 = 0.0, step: f64 = 0.0, total: f64 = 0.0, is_dragged: bool = false, is_wanted: bool = true }
+
+pub struct NumberStyle {
+    /// A letter or an icon to drag.
+    pub label: str = ""
+    pub icon: Option<Icon> = .None
+    pub tooltip: str = ""
+    /// Written after the number, as `%`.
+    pub unit: str = ""
+    /// What an emptied field stands for.
+    pub empty: f64 = 0.0
+    /// Pixels to drag for a change of 1.
+    pub sensitivity: f64 = 1.0
+    pub disabled: bool = false
+}
+
+/// What was done to a number.
+@derive(Copy)
+pub struct NumberReply {
+    /// A drag began on the label: the time to remember what the change is from.
+    pub started: bool = false
+    /// How far it has been dragged in all, in units, and since the last time.
+    pub dragged: Option<(f64, f64)> = .None
+    /// Shift is held: change in larger steps.
+    pub is_stepped: bool = false
+    /// The drag is over.
+    pub ended: bool = false
+    /// The label was clicked, not dragged.
+    pub clicked: bool = false
+    /// A number was typed and confirmed, rounded to hundredths.
+    pub typed: Option<f64> = .None
+}
+
+/// Upstream's `StatsDragInput`: a number to type, with a label to drag sideways. `value` is `None` for several things
+/// that differ. What a drag does to the value is up to the caller, which knows the limits.
+pub fn Ui.number_input(mut ui: Ui, name: str, value: Option<f64>, n: NumberStyle = NumberStyle {}) -> NumberReply {
+    let t = ui.theme
+    let shown = if value is .Some(v) { number(tidy(v)) } else { "Mixed" }
+    let own = ui.id(name)
+    let k = ui.numbers.find_index({ x => x.id == own }) ?? {
+        ui.numbers.push(Number { id: own, shown: shown.clone(), text: shown.clone() })
+        ui.numbers.len() - 1
+    }
+    ui.numbers[k].is_wanted = true
+    if ui.numbers[k].shown != shown {
+        ui.numbers[k].text = shown.clone()
+        ui.numbers[k].is_edited = false
+    }
+    let text = ui.numbers[k].text.clone()
+    let reply = NumberReply {}
+    let heard = FieldReply {}
+    let is_focused = ui.is_focused_inside(own)
+    let look = Style { base: Look { ring: if is_focused { t.primary_darkest } else { CLEAR }, ring_width: 1.0, opacity: if n.disabled { 0.5 } else { 1.0 } }, radii: raster.Radii.all(if is_focused { 6.0 } else { 8.0 }) }
+    ui.row(Box { key: name.clone(), w: .Fill, style: .Some(look) }) { ui =>
+        let grip = Box { key: "label", name: if n.tooltip.is_empty() { name.clone() } else { n.tooltip.clone() }, w: .Px(36.0), h: .Px(32.0), pad: Pad { l: 4.0, r: 8.0 }, justify: .Center, cursor: .EwResize, role: .Group }
+        let _ = ui.control(grip, Control { drags: true, focus: false, disabled: n.disabled }) { ui =>
+            if n.icon is .Some(icon) { ui.icon(icon, size: 12.0, ink: t.popup_text) } else { ui.text(n.label, size: 12.0, ink: t.popup_text) }
+        }
+        reply = ui.number_drag(ui.last, k, n.sensitivity)
+        if !n.tooltip.is_empty() { ui.tooltip(n.tooltip, delay: 300.0) }
+        ui.stack(w: .Fill, h: .Px(32.0)) { ui =>
+            heard = ui.field(name, mut text, key: "value", w: .Fill, h: .Px(32.0), size: 14.0, spacing: 0.4, pad: Pad { l: 4.0, r: 8.0 }, ink: t.text_primary, select_all: true, disabled: n.disabled)
+            if !n.unit.is_empty() && value is .Some(_) {
+                ui.row(h: .Fill, w: .Fill, clip: true, pad: Pad { l: 4.0 }, align: .Center) { ui =>
+                    ui.text(text, size: 14.0, spacing: 0.4, ink: raster.Color { a: 1, ..CLEAR }, is_hidden: true)
+                    ui.text(n.unit, size: 14.0, spacing: 0.4, ink: t.gray_50, is_hidden: true)
+                }
+            }
+        }
+    }
+    let kept = shown.clone()
+    if heard.changed { ui.numbers[k].is_edited = true }
+    if (heard.submitted || heard.left) && ui.numbers[k].is_edited {
+        ui.numbers[k].is_edited = false
+        // Left empty it goes back to what it was; confirmed empty it stands for `empty`.
+        let parsed: Option<f64> = if !text.trim().is_empty() { parse_number(text) } else if heard.submitted { .Some(n.empty) } else { .None }
+        if parsed is .Some(v) {
+            let rounded = (v * 100.0 + (if v < 0.0 { -0.5 } else { 0.5 })).trunc() / 100.0
+            if value is .None || (rounded - (value ?? 0.0)).abs() >= 0.01 { reply.typed = .Some(rounded) }
+        }
+        // Whatever the caller makes of it is shown next.
+        text = shown.clone()
+    }
+    ui.numbers[k].text = text
+    ui.numbers[k].shown = kept
+    if heard.submitted { ui.set_focus(0, false) }
+    ui.last = own
+    reply
+}
+
+/// Whether the focus is on something described in the box `id` last time. Asking has the interface described again
+/// when that changes.
+pub fn Ui.is_focused_inside(mut ui: Ui, id: u64) -> bool {
+    let is_old = !ui.is_settled
+    let i = (if is_old { ui.old_ids.get(id) } else { ui.ids.get(id) }) ?? return false
+    let end = if is_old { ui.old_nodes[i.to_u64()].end } else { ui.nodes[i.to_u64()].end }
+    let is_in = false
+    for c in i.to_u64()..end.to_u64() {
+        let node = if is_old { ui.old_nodes[c] } else { ui.nodes[c] }
+        if !node.has(FOCUSABLE) { continue }
+        ui.watched.push(node.id)
+        if node.id == ui.focus { is_in = true }
+    }
+    is_in
+}
+
+/// Turns the drag of a label into whole steps of `sensitivity` pixels.
+fn Ui.number_drag(mut ui: Ui, id: u64, k: u64, sensitivity: f64) -> NumberReply {
+    let reply = NumberReply {}
+    for d in ui.drags(id) {
+        match d.phase {
+            .Down => {
+                ui.numbers[k].last_x = d.x
+                ui.numbers[k].step = 0.0
+                ui.numbers[k].total = 0.0
+                ui.numbers[k].is_dragged = false
+                reply.started = true
+            }
+            .Move => {
+                let by = d.x - ui.numbers[k].last_x
+                ui.numbers[k].last_x = d.x
+                ui.numbers[k].step += if ui.is_rtl { -by } else { by }
+                let step = ui.numbers[k].step
+                if step.abs() < sensitivity { continue }
+                let whole = (step / sensitivity).trunc()
+                ui.numbers[k].total += whole
+                ui.numbers[k].step = 0.0
+                ui.numbers[k].is_dragged = true
+                let before = if reply.dragged is .Some((_, x)) { x } else { 0.0 }
+                reply.dragged = .Some((ui.numbers[k].total, before + whole))
+                reply.is_stepped = d.mods.shift
+            }
+            _ => {
+                reply.ended = true
+                reply.clicked = !ui.numbers[k].is_dragged && d.phase is .Up
+            }
+        }
+    }
+    reply
+}
+
+/// Reads a number as JavaScript's `Number` does, except that infinity is none.
+priv fn parse_number(text: str) -> Option<f64> {
+    let words = text.trim()
+    let n = std.num.parse_f64(words) ?? return .None
+    if n.is_finite() { .Some(n) } else { .None }
+}

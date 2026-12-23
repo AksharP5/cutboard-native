@@ -1,0 +1,234 @@
+/// Actions with their values. Port of `actions/types.ts` and `actions/manager.tsx`. The toolbar, menus, the command
+/// palette, the keyboard, the CLI and agents all go through `Editor.run`, so they all do the same thing.
+namespace editor
+
+/// `Do` is for the actions that take nothing.
+pub enum Action {
+    Do(ActionName)
+    /// Without a point, a zoom keeps the middle of the canvas.
+    ZoomIn { anchor: Option<geo.Point> }
+    ZoomOut { anchor: Option<geo.Point> }
+    ResetZoom { anchor: Option<geo.Point> }
+    ChangeStrokeColor(ColorChange)
+    ChangeBackgroundColor(ColorChange)
+    ChangeBucketFillBackgroundColor { color: str }
+    ChangeViewBackgroundColor(ColorChange)
+    ChangeFillStyle(model.FillStyle)
+    ChangeStrokeWidth(model.StrokeWidthKey)
+    ChangeStrokeStyle(model.StrokeStyle)
+    /// `roughness`.
+    ChangeSloppiness(f64)
+    ChangeFreedrawMode(model.StrokeVariability)
+    ChangeOpacity(f64)
+    ChangeRoundness(model.StrokeRoundness)
+    ChangeArrowhead { end: LineEnd, arrowhead: Option<model.Arrowhead> }
+    ChangeArrowType(model.ArrowType)
+    ChangeFontSize(f64)
+    ChangeFontFamily(FontFamilyChange)
+    ChangeTextAlign(model.TextAlign)
+    ChangeVerticalAlign(model.VerticalAlign)
+    ChangeProjectName { name: str }
+    ChangeExportFileType(model.ExportFileType)
+    ChangeExportScale(f64)
+    ChangeExportBackground(bool)
+    ChangeExportEmbedScene(bool)
+    ExportWithDarkMode(bool)
+    /// `.None` switches to the other theme.
+    ToggleTheme(Option<model.Theme>)
+    DeleteSelectedElements { with_frame_children: bool }
+    /// On a text by id, or on the selected ones.
+    AutoResize { element: Option<str> }
+    Finalize(FinalizeInput)
+}
+
+@derive(Copy, Eq, Show) pub enum LineEnd { Start, End }
+
+/// A colour picker sends a colour, a change of which picker is open, or both.
+pub struct ColorChange { pub color: Option<str> = .None, pub open_popup: Option<Option<model.Popup>> = .None }
+
+/// `ChangeFontFamilyData`: hovering a font in the picker previews it, and leaving the picker takes that back.
+pub struct FontFamilyChange {
+    pub family: Option<model.FontFamily> = .None
+    pub hovered: Option<model.FontFamily> = .None
+    pub reset_all: bool = false
+    pub reset_containers: bool = false
+}
+
+/// How a line or a tool is finished: by a key when empty, else by the release of the pointer.
+pub struct FinalizeInput {
+    pub pointer: Option<Pointer> = .None
+    pub scene_coords: geo.Point = geo.Point.ZERO
+    pub hit_bound_text: bool = false
+    /// Does nothing unless a line is being edited by then.
+    pub only_if_editing: bool = false
+}
+
+pub fn Action.name(a: Action) -> ActionName {
+    match a {
+        .Do(name) => name
+        .ZoomIn { .. } => .ZoomIn
+        .ZoomOut { .. } => .ZoomOut
+        .ResetZoom { .. } => .ResetZoom
+        .ChangeStrokeColor(_) => .ChangeStrokeColor
+        .ChangeBackgroundColor(_) => .ChangeBackgroundColor
+        .ChangeBucketFillBackgroundColor { .. } => .ChangeBucketFillBackgroundColor
+        .ChangeViewBackgroundColor(_) => .ChangeViewBackgroundColor
+        .ChangeFillStyle(_) => .ChangeFillStyle
+        .ChangeStrokeWidth(_) => .ChangeStrokeWidth
+        .ChangeStrokeStyle(_) => .ChangeStrokeStyle
+        .ChangeSloppiness(_) => .ChangeSloppiness
+        .ChangeFreedrawMode(_) => .ChangeFreedrawMode
+        .ChangeOpacity(_) => .ChangeOpacity
+        .ChangeRoundness(_) => .ChangeRoundness
+        .ChangeArrowhead { .. } => .ChangeArrowhead
+        .ChangeArrowType(_) => .ChangeArrowType
+        .ChangeFontSize(_) => .ChangeFontSize
+        .ChangeFontFamily(_) => .ChangeFontFamily
+        .ChangeTextAlign(_) => .ChangeTextAlign
+        .ChangeVerticalAlign(_) => .ChangeVerticalAlign
+        .ChangeProjectName { .. } => .ChangeProjectName
+        .ChangeExportFileType(_) => .ChangeExportFileType
+        .ChangeExportScale(_) => .ChangeExportScale
+        .ChangeExportBackground(_) => .ChangeExportBackground
+        .ChangeExportEmbedScene(_) => .ChangeExportEmbedScene
+        .ExportWithDarkMode(_) => .ExportWithDarkMode
+        .ToggleTheme(_) => .ToggleTheme
+        .DeleteSelectedElements { .. } => .DeleteSelectedElements
+        .AutoResize { .. } => .AutoResize
+        .Finalize(_) => .Finalize
+    }
+}
+
+/// Where an action came from (`ActionSource`).
+@derive(Copy, Eq, Show) pub enum ActionSource { Ui, Keyboard, ContextMenu, CommandPalette, Api }
+
+/// What an action function did (`ActionResult`). The scene and state are already changed; this says how the store
+/// should take it.
+pub enum ActionResult {
+    /// `false`: the action refused.
+    Nothing
+    Done(history.CaptureUpdateAction)
+    /// Nobody has written it yet.
+    Unavailable
+}
+
+/// What became of `Editor.run`.
+@derive(Copy, Eq, Show) pub enum Outcome { Done, Refused, Unavailable }
+
+/// `executeAction`.
+pub fn perform(mut e: Editor, move action: Action, source: ActionSource) -> Outcome {
+    let name = action.name()
+    if !is_available(name) { return .Unavailable }
+    if name.is_navigation() && e.viewport.is_locked_transition_pending() { return .Refused }
+    match perform_action(mut e, move action) {
+        .Nothing => .Refused
+        .Unavailable => .Unavailable
+        .Done(capture) => {
+            e.store.schedule(capture)
+            e.state.context_menu = .None
+            .Done
+        }
+    }
+}
+
+/// `handleKeyDown`: runs the one action the key is a shortcut of. Whether the key is used up.
+pub fn perform_by_key(mut e: Editor, key: Key) -> bool {
+    let found: Option<ActionName> = .None
+    for name in ACTION_NAMES {
+        if !key_test(mut e, name, key) { continue }
+        if found.is_some() { return false }
+        found = .Some(name)
+    }
+    let .Some(name) = found else { return false }
+    if e.state.view_mode_enabled && !name.works_in_view_mode() { return false }
+    let _ = perform(mut e, .Do(name), .Keyboard)
+    true
+}
+
+/// `isActionEnabled`: whether to offer the action for the current selection and state.
+pub fn Editor.is_enabled(mut e: Editor, name: ActionName) -> bool { is_available(name) && predicate(mut e, name) }
+
+/// Whether a switch is on; `.None` for actions that are not switches.
+pub fn Editor.is_checked(e: Editor, name: ActionName) -> Option<bool> {
+    match name {
+        .UpdateFrameRendering => .Some(e.state.frame_rendering.enabled)
+        .ArrowBinding => .Some(e.state.binding_preference is .Enabled)
+        .GridMode | .SearchMenu | .ToggleShapeSwitch => .Some(e.state.grid_mode_enabled)
+        .MidpointSnapping => .Some(e.state.is_midpoint_snapping_enabled)
+        .Minimap => .Some(e.state.minimap_enabled)
+        .ObjectsSnapMode => .Some(e.state.objects_snap_mode_enabled)
+        .ShowHints => .Some(e.state.show_hints)
+        .Stats => .Some(e.state.stats.open)
+        .ViewMode => .Some(e.state.view_mode_enabled)
+        .ZenMode => .Some(e.state.zen_mode_enabled)
+        _ => .None
+    }
+}
+
+/// The label for the current selection and state, as a key of the translations.
+pub fn Editor.action_label(mut e: Editor, name: ActionName) -> str {
+    match name {
+        .ToggleTheme => if e.state.theme is .Dark { "buttons.lightMode" } else { "buttons.darkMode" }
+        .ToggleElementLock => if should_lock(mut e) { "labels.elementLock.lock" } else { "labels.elementLock.unlock" }
+        .WrapSelectionInFrame => if frame_to_unwrap(mut e).is_some() { "labels.removeFrame" } else { "labels.wrapSelectionInFrame" }
+        .ToggleLinearEditor => {
+            let selected = e.selection()
+            if selected.len() > 0 && e.scene.elements[selected[0]].ty is .Arrow { "labels.lineEditor.editArrow" } else { "labels.lineEditor.edit" }
+        }
+        .TogglePolygon => {
+            let selected = e.selection()
+            let all_polygons = selected.all { i => e.scene.elements[i].ty is .Line && e.scene.elements[i].polygon }
+            if all_polygons { "labels.polygon.breakPolygon" } else { "labels.polygon.convertToPolygon" }
+        }
+        .Hyperlink => hyperlink_label(mut e)
+        _ => name.label()
+    }
+}
+
+/// `shouldLock`: a selection locks unless some of it is locked already.
+pub fn should_lock(mut e: Editor) -> bool {
+    let selected = e.selection()
+    selected.all { i => !e.scene.elements[i].locked }
+}
+
+/// `getContextMenuLabel`.
+priv fn hyperlink_label(mut e: Editor) -> str {
+    let selected = e.selection()
+    if selected.is_empty() { return "labels.link.create" }
+    let first = e.scene.elements[selected[0]]
+    if first.ty is .Embeddable { return "labels.link.editEmbed" }
+    if first.link.is_some() { "labels.link.edit" } else { "labels.link.create" }
+}
+
+/// `getFrameToUnwrap`: the frame which is all the selection holds (along with any of its children), or, with no frame
+/// selected, the frame whose children are all selected.
+pub fn frame_to_unwrap(mut e: Editor) -> Option<u64> {
+    let elements = e.selection()
+    elements.retain { i => !e.scene.elements[i].is_bound_to_container() }
+    let frames: u64 = 0
+    let frame: Option<u64> = .None
+    for i in elements {
+        if !e.scene.elements[i].is_frame_like() { continue }
+        frames += 1
+        frame = .Some(i)
+    }
+    if frames > 1 || elements.is_empty() { return .None }
+    if frame.is_none() {
+        if e.scene.elements[elements[0]].frame_id is .Some(id) { frame = e.scene.position(id) }
+    }
+    let .Some(f) = frame else { return .None }
+    if e.scene.elements[f].is_deleted || !e.scene.elements[f].is_frame_like() { return .None }
+    let children: u64 = 0
+    for i in elements {
+        if e.scene.elements[i].frame_id is .Some(id) {
+            if id == e.scene.elements[f].id { children += 1 }
+        }
+    }
+    if children + frames != elements.len() { return .None }
+    if frames > 0 { return .Some(f) }
+    let all: u64 = 0
+    for i in model.get_frame_children(e.scene, e.scene.elements[f].id) {
+        if !e.scene.elements[i].is_bound_to_container() { all += 1 }
+    }
+    if all == children { .Some(f) } else { .None }
+}

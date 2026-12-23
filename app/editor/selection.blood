@@ -1,0 +1,306 @@
+/// Changing what is selected, and everything that follows from it. Port of `components/App.selection.ts`. Elements
+/// are positions in `scene.elements`, and deleted ones are skipped.
+namespace editor
+
+/// A selection with its groups worked out.
+pub struct Selection {
+    pub ids: Set<str> = Set.new()
+    pub groups: Set<str> = Set.new()
+    pub editing_group: Option<str> = .None
+}
+
+/// `selectGroupsForSelectedElements`: selecting an element selects its outermost group, but inside of
+/// `editing_group` only the group just under that one.
+pub fn select_groups_for_selected_elements(scene: model.Scene, move ids: Set<str>, move editing_group: Option<str>) -> Selection {
+    let selected = model.get_selected_elements(scene, ids)
+    if selected.is_empty() { return Selection { ids: move ids } }
+    let groups: Set<str> = Set.new()
+    for i in selected {
+        if group_to_select(scene.elements[i].group_ids.view_of(), editing_group) is .Some(id) {
+            if !groups.contains(id) { groups.insert(id.to_owned()) }
+        }
+    }
+    if groups.is_empty() { return Selection { ids: move ids, editing_group: move editing_group } }
+    let members: Map<str, u64> = Map.new()
+    for x in scene.elements {
+        if x.is_deleted { continue }
+        for id in x.group_ids {
+            if !groups.contains(id) { continue }
+            if !ids.contains(x.id) { ids.insert(x.id.clone()) }
+            let count = (members.lookup(id) ?? 0) + 1
+            members.insert(id.clone(), count)
+            break
+        }
+    }
+    // One element alone is no group.
+    let lone = [id.clone() for id in groups.items_view() if members.lookup(id) == .Some(1)]
+    for id in lone { groups.remove(id) }
+    Selection { ids: move ids, groups: move groups, editing_group: move editing_group }
+}
+
+/// The outermost group, or the one just inside of the group being edited.
+priv fn group_to_select(group_ids: [str], editing_group: Option<str>) -> Option<view str> {
+    let end = group_ids.len()
+    if editing_group is .Some(editing) {
+        for i in 0..group_ids.len() {
+            if group_ids[i] == editing {
+                end = i
+                break
+            }
+        }
+    }
+    if end == 0 { .None } else { .Some(group_ids[end - 1]) }
+}
+
+@derive(Copy)
+pub struct SelectOptions {
+    /// Select the elements themselves rather than their groups, as a click with Cmd or Ctrl does.
+    pub deep: bool = false
+    pub include_locked: bool = false
+    /// How the change is recorded for undo; along with the next undoable change when left out.
+    pub capture: Option<history.CaptureUpdateAction> = .None
+}
+
+/// `select`: these elements alone.
+pub fn Editor.select(mut e: Editor, elements: [u64], options: SelectOptions = SelectOptions {}) {
+    let given = e.selectable(elements, options.include_locked)
+    let is_cropped = given.len() == 1 && is_id(e.state.cropping_element_id, e.scene.elements[given[0]].id)
+    e.end_what_selecting_ends(given)
+    if !is_cropped { e.finish_image_cropping() }
+    if options.capture is .Some(c) { e.store.schedule(c) }
+    e.apply_selection(selection_of(e.scene, given, e.state.editing_group_id, options.deep))
+}
+
+/// `getSelectionStateForElements`: a frame wins over its children, and a label is left to its container.
+priv fn selection_of(scene: model.Scene, given: [u64], editing_group: Option<str>, deep: bool) -> Selection {
+    let elements = [i for i in given if !scene.elements[i].is_bound_to_container()]
+    let editing: Option<str> = editing_group.clone()
+    if deep {
+        editing = if elements.is_empty() { .None } else { innermost_group(scene, elements[0]) }
+        for i in elements {
+            if innermost_group(scene, i) != editing { editing = .None }
+        }
+    }
+    let frames = if deep { Set.new() } else { frames_selected_via_groups(scene, elements, editing) }
+    for i in elements {
+        if scene.elements[i].is_frame_like() { frames.insert(scene.elements[i].id.clone()) }
+    }
+    let ids: Set<str> = Set.new()
+    for i in elements {
+        let x = scene.elements[i]
+        let has_selected_frame = if x.frame_id is .Some(id) { frames.contains(id) } else { false }
+        if !has_selected_frame { ids.insert(x.id.clone()) }
+    }
+    if deep { return Selection { ids: move ids, editing_group: move editing } }
+    select_groups_for_selected_elements(scene, move ids, move editing)
+}
+
+priv fn innermost_group(scene: model.Scene, i: u64) -> Option<str> {
+    if scene.elements[i].group_ids.is_empty() { .None } else { .Some(scene.elements[i].group_ids[0].clone()) }
+}
+
+/// `add`: these elements too. In the element link selector they replace the selection.
+pub fn Editor.add_to_selection(mut e: Editor, elements: [u64], options: SelectOptions = SelectOptions {}) {
+    let given = e.selectable(elements, options.include_locked)
+    e.end_what_selecting_ends(given)
+    e.finish_image_cropping()
+    if options.capture is .Some(c) { e.store.schedule(c) }
+    e.apply_selection(selection_adding(e.scene, given, e.state, e.is_linking()))
+}
+
+/// `getSelectionStateAddingElements`.
+priv fn selection_adding(scene: model.Scene, given: [u64], state: model.AppState, is_linking: bool) -> Selection {
+    let elements = [i for i in given if !scene.elements[i].is_bound_to_container()]
+    let ids = state.selected_element_ids.clone()
+    let added_frames: Set<str> = Set.new()
+    for i in elements {
+        ids.insert(scene.elements[i].id.clone())
+        if scene.elements[i].is_frame_like() { added_frames.insert(scene.elements[i].id.clone()) }
+    }
+    let grouped_frames = frames_selected_via_groups(scene, elements, state.editing_group_id)
+    for i in elements {
+        let x = scene.elements[i]
+        if x.is_frame_like() { continue }
+        if x.frame_id is .Some(id) {
+            if ids.contains(id) || grouped_frames.contains(id) { ids.remove(x.id) }
+        }
+    }
+    if added_frames.len() > 0 || grouped_frames.len() > 0 {
+        let dropped_groups: Set<str> = Set.new()
+        for x in scene.elements {
+            if x.is_deleted || !state.selected_element_ids.contains(x.id) { continue }
+            let .Some(id) = x.frame_id else { continue }
+            if added_frames.contains(id) { ids.remove(x.id) }
+            if grouped_frames.contains(id) {
+                ids.remove(x.id)
+                for group in x.group_ids {
+                    if !dropped_groups.contains(group) { dropped_groups.insert(group.clone()) }
+                }
+            }
+        }
+        drop_groups(scene, dropped_groups, mut ids)
+    }
+    if is_linking && !elements.any({ i => scene.elements[i].group_ids.any({ g => state.selected_group_ids.contains(g) }) }) {
+        ids.clear()
+        for i in elements { ids.insert(scene.elements[i].id.clone()) }
+    }
+    select_groups_for_selected_elements(scene, move ids, state.editing_group_id.clone())
+}
+
+/// `remove`: without these elements, and without the groups they were selected with.
+pub fn Editor.remove_from_selection(mut e: Editor, elements: [u64], capture: Option<history.CaptureUpdateAction> = .None) {
+    let given = e.selectable(elements, true)
+    e.finish_image_cropping()
+    if capture is .Some(c) { e.store.schedule(c) }
+    let ids = e.state.selected_element_ids.clone()
+    let dropped_groups: Set<str> = Set.new()
+    for i in given {
+        let x = e.scene.elements[i]
+        ids.remove(x.id)
+        if shape.get_selected_group_for_element(x, e.state.editing_group_id, e.state.selected_group_ids) is .Some(group) {
+            if !dropped_groups.contains(group) { dropped_groups.insert(group.to_owned()) }
+        }
+    }
+    drop_groups(e.scene, dropped_groups, mut ids)
+    e.apply_selection(select_groups_for_selected_elements(e.scene, move ids, e.state.editing_group_id.clone()))
+}
+
+priv fn drop_groups(scene: model.Scene, groups: Set<str>, mut ids: Set<str>) {
+    if groups.is_empty() { return }
+    for x in scene.elements {
+        if !x.is_deleted && x.group_ids.any({ g => groups.contains(g) }) { ids.remove(x.id) }
+    }
+}
+
+/// `clear`. Leaves text editing alone, which starts by clearing the selection.
+pub fn Editor.clear_selection(mut e: Editor, capture: Option<history.CaptureUpdateAction> = .None) {
+    e.finish_image_cropping()
+    if capture is .Some(c) { e.store.schedule(c) }
+    e.state.selected_element_ids.clear()
+    e.state.selected_group_ids.clear()
+    e.state.editing_group_id = .None
+    e.state.active_embeddable = .None
+    e.state.show_hyperlink_popup = .Hidden
+}
+
+/// `finishImageCropping`.
+pub fn Editor.finish_image_cropping(mut e: Editor) {
+    if e.state.cropping_element_id.is_none() { return }
+    e.store.schedule_capture()
+    e.state.cropping_element_id = .None
+}
+
+/// `resolve`: each live element once.
+priv fn Editor.selectable(e: Editor, elements: [u64], include_locked: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in elements {
+        let x = e.scene.elements[i]
+        if !x.is_deleted && (include_locked || !x.locked) && !out.contains(i) { out.push(i) }
+    }
+    out
+}
+
+/// Selecting anything but the text being edited ends the editing, after the current event.
+priv fn Editor.end_what_selecting_ends(mut e: Editor, given: [u64]) {
+    let .Some(editing) = e.state.editing_text_element else { return }
+    let container: Option<str> = if e.scene.get(editing) is .Some(text) { text.container_id.clone() } else { .None }
+    if given.any({ i => e.scene.elements[i].id == editing || is_id(container, e.scene.elements[i].id) }) { return }
+    e.defer(.SubmitText { session: e.text_editor.session })
+}
+
+/// The new selection, with the editor of a lone line or arrow, the link popup and the active embed.
+pub fn Editor.apply_selection(mut e: Editor, move next: Selection) {
+    let had_only = only_id(e.state.selected_element_ids)
+    let Selection { ids, groups, editing_group } = move next
+    e.state.selected_element_ids = move ids
+    e.state.selected_group_ids = move groups
+    e.state.editing_group_id = move editing_group
+    e.refresh_linear_element_editor()
+
+    if e.state.active_embeddable is .Some(active) {
+        if !e.state.selected_element_ids.contains(active.element_id) { e.state.active_embeddable = .None }
+    }
+    let popup: model.HyperlinkPopup = .Hidden
+    if only_id(e.state.selected_element_ids) is .Some(id) {
+        if e.scene.get(id) is .Some(x) {
+            if (x.link ?? "") != "" || x.ty is .Embeddable {
+                popup = if e.state.show_hyperlink_popup is .Editor && is_id(had_only, id) { .Editor } else { .Info }
+            }
+        }
+    }
+    e.state.show_hyperlink_popup = popup
+}
+
+priv fn only_id(ids: Set<str>) -> Option<str> {
+    if ids.len() != 1 { return .None }
+    for id in ids.items_view() { return .Some(id.clone()) }
+    .None
+}
+
+/// `getLinearElementEditor`: there is one while a line or an arrow is selected alone, or with only its label.
+pub fn Editor.refresh_linear_element_editor(mut e: Editor) {
+    let targets = e.selection()
+    let line: Option<u64> = .None
+    for i in targets {
+        if !e.scene.elements[i].is_linear() { continue }
+        if line.is_some() {
+            e.state.selected_linear_element = .None
+            return
+        }
+        line = .Some(i)
+    }
+    let .Some(l) = line else {
+        e.state.selected_linear_element = .None
+        return
+    }
+    let x = e.scene.elements[l]
+    if !targets.all({ i => i == l || is_bound_to(x, e.scene.elements[i].id) }) {
+        e.state.selected_linear_element = .None
+        return
+    }
+    if e.state.selected_linear_element is .Some(now) { if now.element_id == x.id { return } }
+    e.state.selected_linear_element = .Some(model.LinearElementEditor.new(x))
+}
+
+priv fn is_bound_to(x: model.Element, id: str) -> bool {
+    if x.bound_elements is .Some(bound) { bound.any({ b => b.id == id }) } else { false }
+}
+
+/// `getFramesSelectedViaGroups`: frames in the groups that selecting the elements would select.
+priv fn frames_selected_via_groups(scene: model.Scene, elements: [u64], editing_group: Option<str>) -> Set<str> {
+    let groups: Set<str> = Set.new()
+    for i in elements {
+        let x = scene.elements[i]
+        if x.is_frame_like() || x.frame_id.is_some() { continue }
+        if group_to_select(x.group_ids.view_of(), editing_group) is .Some(id) {
+            if !groups.contains(id) { groups.insert(id.to_owned()) }
+        }
+    }
+    let frames: Set<str> = Set.new()
+    if groups.is_empty() { return frames }
+    for i in scene.frames() {
+        let x = scene.elements[i]
+        if !x.is_deleted && x.group_ids.any({ g => groups.contains(g) }) { frames.insert(x.id.clone()) }
+    }
+    frames
+}
+
+/// `isHittingCommonBoundingBoxOfSelectedElements`.
+pub fn Editor.is_hitting_common_bounding_box(mut e: Editor, p: geo.Point, selected: [u64]) -> bool {
+    if selected.len() < 2 { return false }
+    let b = e.common_bounds(selected)
+    let zoom = e.state.zoom
+    let reach = model.DEFAULT_TRANSFORM_HANDLE_SPACING * 2.0 / zoom + geo.js.max(model.DEFAULT_COLLISION_THRESHOLD / zoom, 1.0)
+    p.x > b.x1 - reach && p.x < b.x2 + reach && p.y > b.y1 - reach && p.y < b.y2 + reach
+}
+
+/// `getCommonBounds`, from the cache.
+pub fn Editor.common_bounds(mut e: Editor, elements: [u64]) -> geo.Bounds {
+    if elements.is_empty() { return geo.Bounds {} }
+    let all = geo.Bounds.EMPTY
+    for i in elements {
+        let b = e.bounds.bounds(e.scene, i)
+        all = geo.Bounds { x1: geo.js.min(all.x1, b.x1), y1: geo.js.min(all.y1, b.y1), x2: geo.js.max(all.x2, b.x2), y2: geo.js.max(all.y2, b.y2) }
+    }
+    all
+}

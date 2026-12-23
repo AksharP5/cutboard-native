@@ -1,0 +1,139 @@
+/**
+ * Generates `app/widget/theme.blood` from upstream's stylesheets: every color token of css/theme.scss for the light
+ * and dark theme, the shadows, and the Open Color shades of css/variables.module.scss.
+ * Run with `bun scripts/widget-theme.ts`.
+ */
+import { join } from "node:path";
+
+const root = join(import.meta.dir, "..");
+const css = join(root, "upstream/excalidraw/packages/excalidraw/css");
+const withoutComments = (text: string) => text.replace(/^\s*\/\/.*$/gm, "").replace(/\/\*[\s\S]*?\*\//g, "");
+const themeSource = withoutComments(await Bun.file(join(css, "theme.scss")).text());
+const variables = withoutComments(await Bun.file(join(css, "variables.module.scss")).text());
+
+type Rgba = [number, number, number, number];
+
+const open = new Map<string, string>();
+for (const [, name, value] of variables.matchAll(/^\$color-([a-z]+-\d): (#[0-9a-f]{6});/gm)) open.set(name!, value!);
+
+/** Declarations of the block opened by `head`, without those of the blocks nested in it. */
+const block = (head: string): Map<string, string> => {
+  const start = themeSource.indexOf("{", themeSource.indexOf(head)) + 1;
+  let depth = 1;
+  let own = "";
+  for (let i = start; depth > 0; i++) {
+    const c = themeSource[i]!;
+    if (c === "#" && themeSource[i + 1] === "{") {
+      const end = themeSource.indexOf("}", i);
+      const name = themeSource.slice(i + 2, end).replace("$color-", "");
+      if (!open.has(name)) throw new Error(`no ${name}`);
+      if (depth === 1) own += open.get(name);
+      i = end;
+      continue;
+    }
+    if (c === "{") depth++;
+    if (depth === 1) own += c;
+    if (c === "}") {
+      depth--;
+      if (depth === 1) own += ";";
+    }
+  }
+  const found = new Map<string, string>();
+  for (const [, name, value] of own.matchAll(/--([\w-]+):\s*((?:url\('[^']*'\)|[^;])*);/g)) found.set(name!, value!.replace(/\s+/g, " ").trim());
+  return found;
+};
+
+const light = block(".excalidraw {");
+const dark = new Map([...light, ...block("&.theme--dark {\n    --theme-filter")]);
+
+const resolve = (theme: Map<string, string>, value: string): string => {
+  const variable = value.match(/^var\(--([\w-]+)\)$/);
+  if (!variable) return value;
+  const next = theme.get(variable[1]!);
+  if (next === undefined) throw new Error(`no --${variable[1]}`);
+  return resolve(theme, next);
+};
+
+const parse = (value: string): Rgba | null => {
+  const hex = value.match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i)?.[1];
+  if (hex) {
+    const full = hex.length === 3 ? [...hex].map((c) => c + c).join("") : hex;
+    return [0, 2, 4].map((i) => parseInt(full.slice(i, i + 2), 16)).concat(255) as Rgba;
+  }
+  if (value === "black") return [0, 0, 0, 255];
+  const parts = value.match(/^(rgba?|hsl)\(([^)]*)\)$/);
+  if (!parts) return null;
+  const n = parts[2]!.split(/[\s,/]+/).map((part) => parseFloat(part) / (part.endsWith("%") && parts[1] !== "hsl" ? 100 : 1));
+  const alpha = Math.round((n[3] ?? 1) * 255);
+  if (parts[1] !== "hsl") return [n[0]!, n[1]!, n[2]!, alpha];
+  const [h, s, l] = [n[0]!, n[1]! / 100, n[2]! / 100];
+  const channel = (k0: number) => {
+    const k = (k0 + h / 30) % 12;
+    return Math.round((l - s * Math.min(l, 1 - l) * Math.max(-1, Math.min(k - 3, 9 - k, 1))) * 255);
+  };
+  return [channel(0), channel(8), channel(4), alpha];
+};
+
+const literal = (c: Rgba) => `raster.Color { r: ${c[0]}, g: ${c[1]}, b: ${c[2]}, a: ${c[3]} }`;
+const field = (name: string) => (name.startsWith("color-") ? name.slice(6) : name.replace(/-color(?=$|-)/, "")).replaceAll("-", "_");
+
+const names = [...light.keys()].filter((name) => parse(resolve(light, light.get(name)!)));
+const fields = names.map(field);
+const twice = fields.filter((name, i) => fields.indexOf(name) !== i);
+if (twice.length) throw new Error(`two tokens are called ${twice}`);
+const missing = [...dark.keys()].filter((name) => !light.has(name));
+if (missing.length) throw new Error(`only in the dark theme: ${missing}`);
+
+const theme = (name: string, values: Map<string, string>) => [
+  `priv const ${name}: Theme = Theme {`,
+  `    is_dark: ${name === "DARK"}`,
+  ...names.map((token, i) => `    ${fields[i]}: ${literal(parse(resolve(values, values.get(token)!))!)}`),
+  "}",
+];
+
+const layers = (value: string) =>
+  value.split(/,(?![^(]*\))/).map((layer) => {
+    const [, lengths, color] = layer.trim().match(/^((?:-?[\d.]+(?:px)? ?)+)(.*)$/)!;
+    const n = lengths!.trim().split(" ").map(parseFloat);
+    const decimal = (x: number) => (Number.isInteger(x) ? `${x}.0` : `${x}`);
+    return `ShadowLayer { dy: ${decimal(n[1]!)}, blur: ${decimal(n[2]!)}, spread: ${decimal(n[3] ?? 0)}, color: ${literal(parse(color!)!)} }`;
+  });
+const shadows = [...light.keys()].filter((name) => name.includes("shadow"));
+for (const name of shadows) if (light.get(name) !== dark.get(name)) throw new Error(`${name} differs between themes`);
+const constant = (name: string) => name.toUpperCase().replaceAll("-", "_");
+
+await Bun.write(
+  join(root, "app/widget/theme.blood"),
+  [
+    "/// Upstream's design tokens. Generated by scripts/widget-theme.ts from its css/theme.scss and",
+    "/// css/variables.module.scss.",
+    "namespace widget",
+    "",
+    "/// Every color token, named as upstream's CSS variable without `color`. Take one with `Theme.of`.",
+    "@derive(Copy, Eq)",
+    "pub struct Theme {",
+    "    pub is_dark: bool",
+    ...names.map((name, i) => `    /// \`--${name}\`\n    pub ${fields[i]}: raster.Color`),
+    "}",
+    "",
+    "/// One layer of a CSS `box-shadow`.",
+    "@derive(Copy)",
+    "pub struct ShadowLayer { pub dy: f64, pub blur: f64, pub spread: f64, pub color: raster.Color }",
+    "",
+    ...shadows.map((name) => {
+      const parts = layers(light.get(name)!);
+      return `/// \`--${name}\`\npub const ${constant(name)}: [ShadowLayer; ${parts.length}] = [\n${parts.map((part) => `    ${part},`).join("\n")}\n]`;
+    }),
+    "",
+    ...[...open].map(([name, value]) => `pub const OPEN_${constant(name)}: raster.Color = ${literal(parse(value)!)}`),
+    "",
+    ...theme("LIGHT", light),
+    "",
+    ...theme("DARK", dark),
+    "",
+    "/// The light or the dark theme.",
+    "pub fn Theme.of(is_dark: bool) -> Theme { if is_dark { DARK } else { LIGHT } }",
+    "",
+  ].join("\n"),
+);
+console.log(`${names.length} colors, ${shadows.length} shadows, ${open.size} open colors; left out: ${[...light.keys()].filter((name) => !names.includes(name) && !shadows.includes(name))}`);
