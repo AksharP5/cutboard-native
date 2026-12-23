@@ -1,0 +1,255 @@
+/// A Gantt chart's statements, and the scheduling of its tasks. Port of Pele's `diagrams/gantt/db.ts` and `types.ts`.
+namespace mermaid
+
+/// A task. Its times are NaN until `schedule` has found them, and stay so when what it refers to never resolves.
+pub struct GanttTask {
+    pub id: str
+    pub label: str
+    pub section: str
+    pub start: f64 = std.f64.NAN
+    pub end: f64 = std.f64.NAN
+    /// Where the bar ends when excluded days pushed the task's end out; NaN when the end was given as a date.
+    pub render_end: f64 = std.f64.NAN
+    pub active: bool = false
+    pub done: bool = false
+    pub crit: bool = false
+    pub milestone: bool = false
+    pub vert: bool = false
+    pub clickable: bool = false
+    manual_end: bool = false
+    processed: bool = false
+    previous: str = ""
+    raw_start: str = ""
+    raw_end: str = ""
+}
+
+@derive(Default)
+pub struct GanttDb {
+    pub title: str = ""
+    pub acc: Accessible = Accessible {}
+    pub date_format: str = ""
+    pub axis_format: str = ""
+    pub tick_interval: str = ""
+    pub today_marker: str = ""
+    pub includes: Vec<str> = []
+    pub excludes: Vec<str> = []
+    pub inclusive_end_dates: bool = false
+    pub top_axis: bool = false
+    pub display_mode: str = ""
+    /// The day week-based ticks start on, when the chart names one.
+    pub weekday: str = ""
+    pub weekend: str = "saturday"
+    pub links: Map<str, str> = Map.new()
+    pub tasks: Vec<GanttTask> = []
+    section: str = ""
+    count: u64 = 0
+    by_id: Map<str, u64> = Map.new()
+}
+
+/// Adds the words of a list, in lower case, to those there are.
+priv fn merge_words(mut list: Vec<str>, text: str) {
+    for word in rx("[\\s,]+").split(std.text.lower(text)) { if !word.is_empty() && !contains_text(list, word) { list.push(word.clone()) } }
+}
+
+fn GanttDb.add_task(mut db: GanttDb, label: str, raw: str) fails { Fault } {
+    let text = raw[if raw.starts_with(":") { 1 } else { 0 }..].clone()
+    let data = split(text, ",")
+    let task = GanttTask { id: "", label: label.clone(), section: db.section.clone() }
+    let from: u64 = 0
+    while from < data.len() {
+        match trim_view(data[from]) {
+            "active" => task.active = true
+            "done" => task.done = true
+            "crit" => task.crit = true
+            "milestone" => task.milestone = true
+            "vert" => task.vert = true
+            _ => break
+        }
+        from += 1
+    }
+    let fields = data.len() - from
+    if fields == 0 { fail plain_fault("Task \"${trim(label)}\" needs a duration or an end date.", .Semantic) }
+    if fields > 3 { fail plain_fault("Task \"${trim(label)}\" has too many fields. A task takes an id, a start, and an end or duration.", .Semantic) }
+    if fields == 3 {
+        task.id = trim(data[from])
+    } else {
+        db.count += 1
+        task.id = "task${db.count}"
+    }
+    let last = data.len() - 1
+    // An empty start is still one that is given, which no date fits.
+    if fields > 1 { task.raw_start = if is_blank_text(data[last - 1]) { " " } else { trim(data[last - 1]) } }
+    task.raw_end = trim(data[last])
+    if !db.tasks.is_empty() { task.previous = db.tasks[db.tasks.len() - 1].id.clone() }
+    db.by_id.insert(task.id.clone(), db.tasks.len())
+    db.tasks.push(task)
+}
+
+fn GanttDb.set_click(mut db: GanttDb, ids: str, url: str) {
+    for id in split(ids, ",") {
+        if db.by_id.lookup(id) is .Some(k) {
+            db.tasks[k].clickable = true
+            if !url.is_empty() { db.links.insert(id.clone(), url.clone()) }
+        }
+    }
+}
+
+// Scheduling walks tasks day by day and parses dates with a format the diagram supplies. This bounds the total, in rough character operations, so
+// a hostile diagram fails instead of hanging.
+const WORK_LIMIT: f64 = 4e8
+const DAY_STEP: f64 = 400.0
+const DATED_STEP: f64 = 200.0
+const FORMAT_STEP: f64 = 400.0
+
+/// Times tasks as of `now`. A day is excluded by its weekday, by its date as YYYY-MM-DD, or by its date in the chart's own format.
+struct GanttSchedule {
+    db: GanttDb
+    now: f64
+    format: DateFormat
+    iso: DateFormat
+    excluded_days: Vec<bool> = []
+    /// Whether days must be told by their date.
+    dated: bool = false
+    work: f64 = 0.0
+}
+
+fn GanttSchedule.of(db: GanttDb, now: f64) -> GanttSchedule {
+    let s = GanttSchedule { db: db.clone(), now, format: compile_date_format(trim(db.date_format)), iso: compile_date_format("YYYY-MM-DD") }
+    let weekend: f64 = if db.weekend == "friday" { 5.0 } else { 6.0 }
+    let names: Vec<str> = ["weekends"]
+    for i in 0..WEEKDAYS.len() {
+        let iso = if i == 0 { 7.0 } else { i.to_f64() }
+        let name = std.text.lower(WEEKDAYS[i])
+        s.excluded_days.push(contains_text(db.excludes, "weekends") && (iso == weekend || iso == weekend + 1.0) || contains_text(db.excludes, name))
+        names.push(name)
+    }
+    // A date written with only these tokens and separators can never read as a weekday name, so when nothing else is excluded or included there is
+    // no need to format each day.
+    s.dated = !db.includes.is_empty() || !rx("^[YMDHhmsSZXx\\-/.:, T]*$$").test(s.format.template)
+    for word in db.excludes { if !contains_text(names, word) { s.dated = true } }
+    s
+}
+
+fn GanttSchedule.spend(mut s: GanttSchedule, amount: f64) fails { Fault } {
+    s.work += amount
+    if s.work > WORK_LIMIT { fail plain_fault("The gantt chart takes too much work to schedule.", .Limit) }
+}
+
+fn GanttSchedule.is_excluded(mut s: GanttSchedule, day: f64) -> bool fails { Fault } {
+    let by_weekday = s.excluded_days[date_fields(day).weekday.to_u64()]
+    if !s.dated { return by_weekday }
+    let date = iso_date(day)
+    let own = date.clone()
+    s.spend(DATED_STEP)?
+    if s.format.template != "YYYY-MM-DD" {
+        s.spend(FORMAT_STEP + units(s.format.template).to_f64() * 8.0)?
+        own = format_date(day, s.format.template) ?? date.clone()
+    }
+    if contains_text(s.db.includes, date) || contains_text(s.db.includes, own) { return false }
+    by_weekday || contains_text(s.db.excludes, date) || contains_text(s.db.excludes, own)
+}
+
+fn GanttSchedule.parse(mut s: GanttSchedule, text: str) -> f64 fails { Fault } {
+    s.spend((units(s.format.template) + 1).to_f64() * (units(text) + 1).to_f64())?
+    parse_strict(text, s.format, s.now)
+}
+
+/// The tasks named in a list that there are.
+fn GanttSchedule.named(s: GanttSchedule, list: str) -> Vec<GanttTask> {
+    let out: Vec<GanttTask> = []
+    for id in split(list, " ") { if s.db.by_id.lookup(id) is .Some(k) && !id.is_empty() { out.push(s.db.tasks[k].clone()) } }
+    out
+}
+
+fn GanttSchedule.start_of(mut s: GanttSchedule, raw: str) -> f64 fails { Fault } {
+    let text = trim(raw)
+    if s.format.template is "x" | "X" && rx("^\\d+$$").test(text) {
+        let t = time_clip(to_number(text))
+        if t.is_nan() { fail plain_fault("Invalid date:$text", .Semantic) }
+        return t
+    }
+    if rx("^after\\s+([\\d\\w- ]+)").find(text) is .Some(m) {
+        let latest = std.f64.NAN
+        let tasks = s.named(m.text(text, 1))
+        for i in 0..tasks.len() { if i == 0 || tasks[i].end > latest { latest = tasks[i].end } }
+        return if tasks.is_empty() { start_of_day(s.now) } else { latest }
+    }
+    let parsed = s.parse(text)?
+    if !parsed.is_nan() { return parsed }
+    // What does not fit the format gets a second chance with the JavaScript date parser, as in Mermaid.
+    let t = parse_js_date(text)
+    let year = date_fields(t).year
+    if t.is_nan() || year < -10_000.0 || year > 10_000.0 { fail plain_fault("Invalid date:$text", .Semantic) }
+    t
+}
+
+fn GanttSchedule.end_of(mut s: GanttSchedule, start: f64, raw: str) -> f64 fails { Fault } {
+    if rx("^until\\s+([\\d\\w- ]+)").find(raw) is .Some(m) {
+        let earliest = std.f64.NAN
+        let tasks = s.named(m.text(raw, 1))
+        for i in 0..tasks.len() { if i == 0 || tasks[i].start < earliest { earliest = tasks[i].start } }
+        return if tasks.is_empty() { start_of_day(s.now) } else { earliest }
+    }
+    let parsed = s.parse(raw)?
+    if !parsed.is_nan() { return if s.db.inclusive_end_dates { add_days(parsed, 1.0) } else { parsed } }
+    let .Some(m) = rx("^(\\d+(?:\\.\\d+)?)([Mdhmswy]|ms)$$").find(raw) else { return start }
+    let end = add_duration(start, to_number(m.text(raw, 1)), m.text(raw, 2))
+    if end.is_nan() { start } else { end }
+}
+
+fn GanttSchedule.time_task(mut s: GanttSchedule, i: u64) fails { Fault } {
+    let task = s.db.tasks[i].clone()
+    if task.raw_start.is_empty() {
+        // Mermaid fails with a TypeError when the first task has no start. It starts today here.
+        task.start = if s.db.by_id.lookup(task.previous) is .Some(k) && i > 0 { s.db.tasks[k].end } else { start_of_day(s.now) }
+    } else {
+        let start = s.start_of(task.raw_start)?
+        if !start.is_nan() { task.start = start }
+    }
+    if !task.start.is_nan() {
+        s.db.tasks[i].start = task.start
+        task.end = s.end_of(task.start, task.raw_end)?
+        if !task.end.is_nan() {
+            task.processed = true
+            s.spend(11.0 * (units(task.raw_end) + 1).to_f64())?
+            task.manual_end = !parse_strict(task.raw_end, s.iso, s.now).is_nan()
+            s.skip_excluded(mut task)?
+        }
+    }
+    s.db.tasks[i] = move task
+}
+
+/// Pushes the end of a task out by one day for every excluded day it covers.
+fn GanttSchedule.skip_excluded(mut s: GanttSchedule, mut task: GanttTask) fails { Fault } {
+    if s.db.excludes.is_empty() || task.manual_end { return }
+    let cursor = add_days(task.start, 1.0)
+    let end = task.end
+    let most = add_days(end, 10_000.0)
+    let excluded = false
+    let shown = std.f64.NAN
+    while cursor <= end {
+        s.spend(DAY_STEP)?
+        if !excluded { shown = end }
+        excluded = s.is_excluded(cursor)?
+        if excluded {
+            end = add_days(end, 1.0)
+            if end > most { fail plain_fault("Failed to find a valid date that was not excluded by `excludes` after 10,000 iterations.", .Semantic) }
+        }
+        cursor = add_days(cursor, 1.0)
+    }
+    task.end = end
+    task.render_end = shown
+}
+
+/// Finds every task's start and end. A task may refer to tasks defined after it, so, like Mermaid, this makes up to eleven passes, each of which
+/// times every task again.
+fn GanttSchedule.run(mut s: GanttSchedule) fails { Fault } {
+    for _ in 0..11 {
+        let all = true
+        for i in 0..s.db.tasks.len() {
+            s.time_task(i)?
+            all = all && s.db.tasks[i].processed
+        }
+        if all { return }
+    }
+}

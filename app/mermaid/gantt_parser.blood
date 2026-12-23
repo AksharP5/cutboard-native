@@ -1,0 +1,259 @@
+/// Reads a Gantt chart's text. Port of Pele's `diagrams/gantt/lexer.ts`, `tokens.ts` and `parser.ts`.
+namespace mermaid
+
+/// A token, by the name Mermaid's grammar gives it.
+struct GanttToken { name: str, text: str, start: u64 }
+
+@derive(Copy, Eq)
+enum GanttMode { Initial, AccTitle, AccDescr, AccDescrMultiline, Href, CallbackName, CallbackArgs, Click }
+
+struct GanttLexer { src: str, p: u64 = 0, mode: GanttMode = .Initial, out: Vec<GanttToken> = [] }
+
+const GANTT_LINE: str = "'EOF', 'SPACE', 'NL', 'weekday_monday', 'weekday_tuesday', 'weekday_wednesday', 'weekday_thursday', 'weekday_friday', 'weekday_saturday', 'weekday_sunday', 'weekend_friday', 'weekend_saturday', 'dateFormat', 'inclusiveEndDates', 'topAxis', 'axisFormat', 'tickInterval', 'excludes', 'includes', 'todayMarker', 'title', 'acc_title', 'acc_descr', 'acc_descr_multiline_value', 'section', 'taskTxt', 'click'"
+
+/// Statements that start with a keyword.
+const GANTT_WORDS: [(str, str); 12] = [
+    ("axisFormat", "\\s[^#\\n;]+"), ("accDescription", "\\s[^#\\n;]+"), ("gantt", "\\b"), ("dateFormat", "\\s[^#\\n;]+"), ("inclusiveEndDates", "\\b")
+    ("includes", "\\s[^#\\n;]+"), ("topAxis", "\\b"), ("tickInterval", "\\s[^#\\n;]+"), ("todayMarker", "\\s[^\\n;]+"), ("title", "[^\\S\\r\\n][^\\n]+")
+    ("excludes", "\\s[^#\\n;]+"), ("section", "\\s[^\\n]+")
+]
+
+fn GanttLexer.emit(mut l: GanttLexer, name: str, end: u64) {
+    l.out.push(GanttToken { name: name.clone(), text: l.src[l.p..end].clone(), start: l.p })
+    l.p = end
+}
+
+/// Whether the pattern is at the current place, and if so where it ends, or 0.
+fn GanttLexer.past(l: GanttLexer, pattern: str) -> u64 {
+    let e = rx(pattern, "i").end_at(l.src, l.p)
+    if e < 0 { 0 } else { e.to_u64() }
+}
+
+fn GanttLexer.enter(mut l: GanttLexer, pattern: str, mode: GanttMode, name: str = "") -> bool {
+    let e = l.past(pattern)
+    if e == 0 { return false }
+    if name.is_empty() { l.p = e } else { l.emit(name, e) }
+    l.mode = mode
+    true
+}
+
+fn GanttLexer.keyword(mut l: GanttLexer) -> bool {
+    match ascii_lower(at(l.src, l.p)) {
+        'a' => if l.enter("accTitle\\s*:\\s*", .AccTitle, "acc_title") || l.enter("accDescr\\s*:\\s*", .AccDescr, "acc_descr") || l.enter("accDescr\\s*\\{\\s*", .AccDescrMultiline) { return true }
+        'h' => if l.enter("href\\s+\"", .Href) { return true }
+        'c' => if l.enter("call\\s+", .CallbackName) || l.enter("click\\s+", .Click) { return true }
+        't' => if l.enter("title[^\\S\\r\\n]*(?=[\\r\\n]|$$)", .Initial) { return true }
+        'w' => {
+            if rx("weekday\\s+(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\\b|weekend\\s+(friday|saturday)\\b", "i").match_at(l.src, l.p) is .Some(m) {
+                let day = m.text(l.src, 1)
+                l.emit(if day.is_empty() { "weekend_${std.text.lower(m.text(l.src, 2))}" } else { "weekday_${std.text.lower(day)}" }, m.end())
+                return true
+            }
+        }
+        _ => {}
+    }
+    for (word, rest) in GANTT_WORDS {
+        if !word_at(l.src, std.text.lower(word), l.p) { continue }
+        let e = l.past("$word$rest")
+        if e == 0 { continue }
+        l.emit(word, e)
+        return true
+    }
+    false
+}
+
+/// One token of a chart's lines; false for a directive, which the grammar has no rules for.
+fn GanttLexer.initial(mut l: GanttLexer) -> bool {
+    let b: [u8] = l.src
+    let c = b[l.p]
+    if c == '%' {
+        if starts_at(l.src, "%%{", l.p) { return false }
+        let single = at(b, l.p + 1) != '%'
+        l.p = index_or_end(l.src, "\n", l.p)
+        if single { while at(b, l.p) == '\n' { l.p += 1 } }
+    } else if c == '\n' {
+        let e = l.p
+        while at(b, e) == '\n' { e += 1 }
+        l.emit("NL", e)
+    } else if is_space(b, l.p) {
+        l.p = skip_space(b, l.p)
+    } else if l.keyword() {
+        return true
+    } else if is_digit(c) && l.past("\\d\\d\\d\\d-\\d\\d-\\d\\d\\b") > 0 {
+        l.emit("date", l.p + 10)
+    } else {
+        let e = l.p + 1
+        while e < b.len() && !has_byte(if c == ':' { "#\n;" } else { ":\n" }, b[e]) { e += 1 }
+        l.emit(if c != ':' { "taskTxt" } else if e > l.p + 1 { "taskData" } else { ":" }, e)
+    }
+    true
+}
+
+/// A text up to a closing character, which ends the state.
+fn GanttLexer.enclosed(mut l: GanttLexer, name: str, close: str) {
+    if starts_at(l.src, close, l.p) {
+        l.p += 1
+        l.mode = .Initial
+        return
+    }
+    l.emit(name, index_or_end(l.src, close, l.p))
+}
+
+fn GanttLexer.step(mut l: GanttLexer) -> bool {
+    match l.mode {
+        .Initial => return l.initial()
+        .AccTitle | .AccDescr => {
+            l.emit(if l.mode is .AccTitle { "acc_title_value" } else { "acc_descr_value" }, index_or_end(l.src, "\n", l.p))
+            l.mode = .Initial
+        }
+        .AccDescrMultiline => l.enclosed("acc_descr_multiline_value", "}")
+        .Href => l.enclosed("href", "\"")
+        .CallbackArgs => l.enclosed("callbackargs", ")")
+        .CallbackName => {
+            let empty = l.past("\\(\\s*\\)")
+            if empty > 0 {
+                l.p = empty
+                l.mode = .Initial
+            } else if at(l.src, l.p) == '(' {
+                l.p += 1
+                l.mode = .CallbackArgs
+            } else {
+                l.emit("callbackname", index_or_end(l.src, "(", l.p))
+            }
+        }
+        .Click => {
+            let space = space_len(l.src, l.p)
+            if space > 0 {
+                l.p += space
+                l.mode = .Initial
+            } else {
+                let e = l.p
+                while e < l.src.len() && !is_space(l.src, e) { e += char_len(l.src, e) }
+                l.emit("click", e)
+            }
+        }
+    }
+    true
+}
+
+priv fn tokenize_gantt(src: str) -> Vec<GanttToken> {
+    let l = GanttLexer { src: src[..].clone() }
+    while l.p < src.len() {
+        if !l.step() {
+            // The grammar enters a lexer state it never defines, so nothing can follow.
+            l.emit("open_directive", l.p + 3)
+            l.emit("INVALID", l.p)
+            return l.out
+        }
+    }
+    let name = match l.mode {
+        .Initial => "EOF"
+        .AccTitle => "acc_title_value"
+        .AccDescr => "acc_descr_value"
+        .AccDescrMultiline => "acc_descr_multiline_value"
+        .Href => "href"
+        .CallbackName => "callbackname"
+        .CallbackArgs => "callbackargs"
+        .Click => "click"
+    }
+    l.emit(name, l.p)
+    l.emit("1", l.p)
+    l.out
+}
+
+struct GanttParser { tokens: Vec<GanttToken>, i: u64 = 0, db: GanttDb }
+
+fn GanttParser.sees(p: GanttParser, name: str) -> bool { p.tokens[p.i].name == name }
+
+fn GanttParser.wrong(p: GanttParser, expected: str) -> Fault { syntax_fault(p.tokens[p.i].start, "Expecting $expected, got '${p.tokens[p.i].name}'") }
+
+fn GanttParser.take(mut p: GanttParser, name: str) -> str fails { Fault } {
+    if !p.sees(name) { fail p.wrong("'$name'") }
+    p.i += 1
+    p.tokens[p.i - 1].text.clone()
+}
+
+fn GanttParser.optional(mut p: GanttParser, name: str) -> bool {
+    if !p.sees(name) { return false }
+    p.i += 1
+    true
+}
+
+/// Mermaid's parser runs a statement's action only after seeing that the next token can follow it: one that can start a line.
+fn GanttParser.end(p: GanttParser, also: str = "") fails { Fault } { if !GANTT_LINE.contains("'${p.tokens[p.i].name}'") { fail p.wrong("$GANTT_LINE$also") } }
+
+fn GanttParser.click(mut p: GanttParser, ids: str) fails { Fault } {
+    let url: Option<str> = .None
+    if p.optional("callbackname") {
+        let args = p.optional("callbackargs")
+        if p.sees("href") {
+            url = .Some(p.take("href")?)
+            p.end()?
+        } else {
+            p.end(if args { ", 'href'" } else { ", 'callbackargs', 'href'" })?
+        }
+    } else if p.sees("href") {
+        url = .Some(p.take("href")?)
+        let named = p.optional("callbackname")
+        let args = named && p.optional("callbackargs")
+        p.end(if args { "" } else if named { ", 'callbackargs'" } else { ", 'callbackname'" })?
+    } else {
+        fail p.wrong("'callbackname', 'href'")
+    }
+    p.db.set_click(ids, if url is .Some(u) { safe_url(u) } else { "" })
+}
+
+/// What follows a keyword and the space after it.
+priv fn after_word(text: str, word: str) -> str { text[word.len() + space_len(text, word.len())..].clone() }
+
+fn GanttParser.statement(mut p: GanttParser) fails { Fault } {
+    p.end()?
+    let t = p.tokens[p.i].clone()
+    p.i += 1
+    let rest = if t.name is "dateFormat" | "axisFormat" | "tickInterval" | "excludes" | "includes" | "todayMarker" | "title" | "section" { after_word(t.text, t.name) } else { "" }
+    match t.name {
+        "EOF" | "NL" => if t.name == "EOF" { p.end()? }
+        "acc_title" => {
+            let value = p.take("acc_title_value")?
+            p.end()?
+            p.db.acc.title = trim(value)
+        }
+        "acc_descr" => {
+            let value = p.take("acc_descr_value")?
+            p.end()?
+            set_accessible_descr(mut p.db.acc, trim(value))
+        }
+        "taskTxt" => {
+            let data = p.take("taskData")?
+            p.end()?
+            p.db.add_task(t.text, data)?
+        }
+        "click" => p.click(t.text)?
+        _ => {
+            p.end()?
+            match t.name {
+                "dateFormat" => p.db.date_format = rest
+                "axisFormat" => p.db.axis_format = rest
+                "tickInterval" => p.db.tick_interval = rest
+                "todayMarker" => p.db.today_marker = rest
+                "title" => p.db.title = rest
+                "section" => p.db.section = rest
+                "excludes" => merge_words(mut p.db.excludes, rest)
+                "includes" => merge_words(mut p.db.includes, rest)
+                "inclusiveEndDates" => p.db.inclusive_end_dates = true
+                "topAxis" => p.db.top_axis = true
+                "acc_descr_multiline_value" => set_accessible_descr(mut p.db.acc, trim(t.text))
+                "weekend_friday" => p.db.weekend = "friday"
+                "weekend_saturday" => p.db.weekend = "saturday"
+                _ => p.db.weekday = t.name[8..].clone()
+            }
+        }
+    }
+}
+
+fn parse_gantt(source: str, config: Conf, title: str) -> GanttDb fails { Fault } {
+    let p = GanttParser { tokens: tokenize_gantt(source), db: GanttDb { title: title.clone(), display_mode: config.get("gantt").get("displayMode").text() ?? "" } }
+    p.take("gantt")?
+    while !(p.sees("EOF") && p.tokens[p.i + 1].name == "1") { p.statement()? }
+    p.db
+}
