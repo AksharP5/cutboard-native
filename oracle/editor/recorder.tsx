@@ -189,10 +189,12 @@ export class Recorder {
     this.after.push(entry);
   }
 
-  private async step(step: Step, play: () => void) {
+  /** `then` is an event of its own, which sees what the first one did to the state. */
+  private async step(step: Step, play: () => void, then?: () => void) {
     const { wait } = step;
     if (wait) await act(async () => { await vi.advanceTimersByTimeAsync(wait); });
     act(play);
+    if (then) act(then);
     await act(async () => { await vi.advanceTimersByTimeAsync(0); });
     this.steps.push(JSON.parse(JSON.stringify(step)));
     this.note();
@@ -231,14 +233,15 @@ export class Recorder {
           fireEvent.touchEnd(canvas, { touches: [...this.fingers.values()], changedTouches: [touch] });
         } else if (button === 0) {
           fireEvent.click(canvas, { ...event, detail: this.clicks });
-          if (this.clicks === 2) fireEvent.doubleClick(canvas, { ...event, detail: 2 });
         }
       }
       if (phase === "cancel") {
         this.fingers.delete(id);
         fireEvent.pointerCancel(canvas, event);
       }
-    });
+    }, phase === "up" && device !== "touch" && button === 0 && this.clicks === 2
+      ? () => { fireEvent.doubleClick(this.canvas, { ...event, detail: 2 }); }
+      : undefined);
   }
 
   private fingers = new Map<number, { identifier: number; clientX: number; clientY: number }>();

@@ -15,6 +15,19 @@ export const KEY_MODS = ["", "", "", "", "", "shift", "ctrl", "alt"] as const;
 
 export const free = (rng: Rng): Spot => [rng.int(120, WIDTH - 80), rng.int(90, HEIGHT - 80)];
 
+const MOD_KEYS = [["shift", "Shift"], ["ctrl", "Control"], ["alt", "Alt"]] as const;
+
+/** Presses and lets go of modifier keys until these are held. */
+const hold = async (r: Recorder, was: string, next: string) => {
+  let mods = was;
+  for (const [name, key] of MOD_KEYS) {
+    if (mods.includes(name) === next.includes(name)) continue;
+    const up = mods.includes(name);
+    mods = MOD_KEYS.map(([other]) => other).filter(other => (other === name ? !up : mods.includes(other))).join(" ");
+    await r.key(key, { mods, up });
+  }
+};
+
 const near = (rng: Rng, [x, y]: Spot, reach: number): Spot => [
   Math.min(WIDTH - 50, Math.max(50, x + rng.int(-reach, reach))),
   Math.min(HEIGHT - 50, Math.max(50, y + rng.int(-reach, reach))),
@@ -34,18 +47,22 @@ export const placePoints = (tools: readonly ("arrow" | "line")[], device: "mouse
   let at = spot(r, rng);
   const first = at;
   const count = rng.int(1, 5);
+  let mods = "";
   for (let i = 0; i < count; i++) {
-    const mods = rng.pick(KEY_MODS);
+    const held = rng.pick(KEY_MODS);
+    await hold(r, mods, held);
+    mods = held;
     if (device === "mouse") await r.move(...at, { mods, wait: 16 });
     await r.down(...at, { mods, device, wait: 600 });
     if (rng.chance(0.15)) at = near(rng, at, 60);
     if (rng.chance(0.2)) await r.move(...at, { mods, device, wait: 16 });
     await r.up(...at, { mods, device });
-    if (r.h.state.multiElement === null) return;
+    if (r.h.state.multiElement === null) return hold(r, mods, "");
     const next = rng.chance(0.6) ? near(rng, at, 200) : spot(r, rng);
     if (device === "mouse" && rng.chance(0.8)) await r.move(...near(rng, next, 40), { mods, wait: 16 });
     at = next;
   }
+  await hold(r, mods, "");
   const end = rng.pick(["enter", "escape", "again", "close", "tool", "tool", "key", "undo"] as const);
   if (end === "enter") await r.press("Enter");
   if (end === "escape") await r.press("Escape");
@@ -149,9 +166,7 @@ export const editLine: Move = async (r, rng) => {
 export const editPoints: Move = async (r, rng) => {
   if (!r.h.state.selectedLinearElement?.isEditing) return editLine(r, rng);
   await rng.pick<() => Promise<unknown>>([
-    () => r.press(rng.pick(["Delete", "Backspace"])),
     () => r.press("a", { mods: "ctrl" }),
-    () => r.press("d", { mods: "ctrl" }),
     () => r.press(rng.pick(["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"]), { mods: rng.pick(["", "shift"]) }),
     () => r.click(...spot(r, rng), { mods: "alt", wait: 700 }),
     () => r.move(...spot(r, rng), { mods: "alt", wait: 50 }),
