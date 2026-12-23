@@ -1,0 +1,75 @@
+/// Ids, random integers and the clock. Port of `common/src/random.ts` and `getUpdatedTimestamp`. Nothing below
+/// `platform` may read the clock or entropy, so callers own an `Env`, seed it once and move `now` forward.
+namespace model
+
+priv const NANOID_ALPHABET: str = "useandom-26T198340PX75pxJACKVERYMINDBUSHWOLF_GQZbfghjklqvwyzrict"
+
+pub struct Env {
+    /// `Date.now()`: epoch milliseconds. The editor sets it before handling each event.
+    pub now: f64
+    priv random: geo.Random
+    priv entropy: std.rand.Rng
+    /// Counts ids in tests, where they read `id0`, `id1`, ...
+    priv test_id: Option<u64> = .None
+}
+
+pub fn Env.new(entropy: u64, now: f64) -> Env {
+    let rng = std.rand.seeded(entropy)
+    let seed = (rng.next() >> 32).to_u32()
+    Env { now, random: geo.Random.new(seed), entropy: move rng }
+}
+
+/// Upstream's test environment after `reseed(seed)`: numbered ids and a clock stuck at 1.
+pub fn Env.for_tests(seed: u32) -> Env {
+    Env { now: 1.0, random: geo.Random.new(seed), entropy: std.rand.seeded(0), test_id: .Some(0) }
+}
+
+/// Restarts the integer sequence, and the id count in tests.
+pub fn Env.reseed(mut env: Env, seed: u32) {
+    env.random = geo.Random.new(seed)
+    if env.test_id.is_some() { env.test_id = .Some(0) }
+}
+
+/// `randomInteger`: 0 to 2^31 - 1.
+pub fn Env.random_integer(mut env: Env) -> u32 { std.f64.floor(env.random.next() * 2_147_483_648.0).to_u32() }
+
+/// `randomId`: a 21-character nanoid.
+pub fn Env.random_id(mut env: Env) -> str {
+    if env.test_id is .Some(n) {
+        env.test_id = .Some(n + 1)
+        return "id$n"
+    }
+    let alphabet: [u8] = NANOID_ALPHABET
+    let id = ""
+    for _ in 0..3 {
+        let bits = env.entropy.next()
+        for _ in 0..7 {
+            id.push_byte(alphabet[bits & 63] & 127)
+            bits = bits >> 6
+        }
+    }
+    id
+}
+
+/// `seededRandom`: mulberry32 over [0, 1).
+@derive(Copy) pub struct SeededRandom { priv value: u32 }
+
+pub fn SeededRandom.new(seed: u32) -> SeededRandom { SeededRandom { value: seed } }
+
+@overflow(wrap)
+pub fn SeededRandom.next(mut r: SeededRandom) -> f64 {
+    r.value = r.value + 0x6d2b79f5
+    let next = r.value
+    next = (next ^ next >> 15) * (next | 1)
+    next = next ^ next + (next ^ next >> 7) * (next | 61)
+    (next ^ next >> 14).to_f64() / 4294967296.0
+}
+
+test "ids are 21 url-safe characters and differ" {
+    let env = Env.new(7, 0.0)
+    let a = env.random_id()
+    let b = env.random_id()
+    assert a.len() == 21 && b.len() == 21 && a != b
+    env = Env.for_tests(1)
+    assert env.random_id() == "id0"
+}

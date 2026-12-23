@@ -1,0 +1,81 @@
+/// Port of `element/src/sortElements.ts`. Both functions take and return positions in `scene.elements`.
+namespace shape
+
+/// Brings the members of each group together, at the place of its first one.
+priv fn defragment_groups(scene: model.Scene, elements: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(elements.len())
+    push_level(scene, elements, 0, mut out)
+    out
+}
+
+@derive(Copy)
+priv enum Slot { Loose(u64), Bucket(u64) }
+
+priv fn push_level(scene: model.Scene, elements: [u64], level: u64, mut out: Vec<u64>) {
+    let slots: Vec<Slot> = []
+    let buckets: Vec<Vec<u64>> = []
+    let bucket_of: Map<str, u64> = Map.new()
+    for i in elements {
+        let ids = scene.elements[i].group_ids.view_of()
+        // The outermost group is the last id.
+        if ids.len() <= level {
+            slots.push(.Loose(i))
+            continue
+        }
+        let id = ids[ids.len() - level - 1]
+        if bucket_of.lookup(id) is .Some(b) {
+            buckets[b].push(i)
+            continue
+        }
+        slots.push(.Bucket(buckets.len()))
+        bucket_of.insert(id.clone(), buckets.len())
+        buckets.push([i])
+    }
+    for slot in slots {
+        match slot {
+            .Loose(i) => out.push(i)
+            .Bucket(b) => push_level(scene, buckets[b], level + 1, mut out)
+        }
+    }
+}
+
+/// Moves labels to just after the element they are bound to.
+pub fn normalize_bound_elements_order(scene: model.Scene, elements: [u64]) -> Vec<u64> {
+    let known: Set<u64> = Set.new()
+    for i in elements { known.insert(i) }
+    let sorted: Set<u64> = Set.new()
+    for i in elements {
+        if sorted.contains(i) { continue }
+        let e = scene.elements[i]
+        if e.bound_elements is .Some(bound) {
+            if bound.len() > 0 {
+                sorted.insert(i)
+                for b in bound {
+                    if !(b.ty is .Text) { continue }
+                    if scene.position(b.id) is .Some(child) {
+                        if known.contains(child) { sorted.insert(child) }
+                    }
+                }
+                continue
+            }
+        }
+        // Its container brings it along.
+        if is_listed_by_container(scene, known, e) { continue }
+        sorted.insert(i)
+    }
+    // Keeping the order beats losing an element to a broken document.
+    if sorted.len() != elements.len() { return elements.to_vec() }
+    [i for i in sorted.items()]
+}
+
+priv fn is_listed_by_container(scene: model.Scene, known: Set<u64>, e: model.Element) -> bool {
+    if !(e.ty is .Text) || (e.container_id ?? "") == "" { return false }
+    let .Some(at) = scene.position(e.container_id ?? "") else { return false }
+    if !known.contains(at) { return false }
+    if scene.elements[at].bound_elements is .Some(bound) { return bound.any({ b => b.id == e.id }) }
+    false
+}
+
+pub fn normalize_element_order(scene: model.Scene, elements: [u64]) -> Vec<u64> {
+    normalize_bound_elements_order(scene, defragment_groups(scene, elements))
+}

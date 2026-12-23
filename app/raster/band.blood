@@ -1,0 +1,244 @@
+/// Stage two of a frame: bands of `BAND` rows, each drawn by one worker from the frame's draws in order.
+namespace raster
+
+/// A worker's buffers, reused between bands and frames.
+priv struct Scratch {
+    cover: Cover = Cover {}
+    /// One row of coverage and one of colors.
+    row: Vec<u8> = []
+    hole: Vec<u8> = []
+    colors: Vec<u8> = []
+    masks: Vec<Vec<u8>> = []
+    layers: Vec<Vec<u8>> = []
+    clips: Vec<OpenClip> = []
+    layer_depth: u64 = 0
+}
+
+/// `built`: its mask for this band is in `masks` at the same index.
+@derive(Copy)
+priv struct OpenClip { draw: u32, built: bool }
+
+/// Where a band is: viewport rows `top..bottom`.
+@derive(Copy)
+priv struct Span { top: i32, bottom: i32 }
+
+priv struct Sources { frame: Frame, units: Vec<Unit> }
+
+priv fn scratch_reserve(mut s: Scratch, w: i32) {
+    cover_reserve(mut s.cover, w)
+    let n = s.cover.stride
+    if s.row.len() < n {
+        s.row = Vec.filled<u8>(n, 0)
+        s.hole = Vec.filled<u8>(n, 0)
+        s.colors = Vec.filled<u8>(n * 4, 0)
+        s.masks.clear()
+        s.layers.clear()
+    }
+    s.clips.clear()
+    s.layer_depth = 0
+}
+
+/// Everything a worker reads.
+@derive(Copy)
+priv struct Reads { frame: view Frame, units: view Vec<Unit>, glyphs: view GlyphCache, shadows: view ShadowCache, images: view ImageStore }
+
+priv fn draw_band(mut s: Scratch, r: Reads, mut dst: [u8], rows: Rows, at: Span, clear: Option<u32>) {
+    scratch_reserve(mut s, r.frame.w)
+    if clear is .Some(color) {
+        for y in 0..(at.bottom - at.top).to_u64() {
+            let from = y * rows.stride + rows.x0 * 4
+            set_run(mut dst, from, r.frame.w.to_u64(), color)
+        }
+    }
+    draw_range(mut s, r, mut dst, rows, at, 0, r.frame.draws.len(), 0)
+}
+
+/// Overwrites a run of pixels.
+priv fn set_run(mut dst: [u8], at: u64, count: u64, px: u32) {
+    let i = at
+    let end = at + count * 4
+    let v = std.simd.u32x8.splat(px)
+    while i + 32 <= end {
+        std.simd.u32x8.store(v, mut dst, i)
+        i += 32
+    }
+    while i < end {
+        std.bytes.store_u32_le_slice(mut dst, i, px)
+        i += 4
+    }
+}
+
+/// Draws `from..to` into `dst`, whose first row is `at.top`. Clips opened below `base` belong to an outer layer.
+priv fn draw_range(mut s: Scratch, r: Reads, mut dst: [u8], rows: Rows, at: Span, from: u64, to: u64, base: u64) {
+    let i = from
+    while i < to {
+        let d = r.frame.draws[i]
+        i += 1
+        if d.area.y0 >= at.bottom || d.area.y1 <= at.top {
+            if d.end != NONE { i = d.end.to_u64() + 1 }
+            continue
+        }
+        match d.paint {
+            .Clip => s.clips.push(OpenClip { draw: (i - 1).to_u32(), built: false })
+            .Pop => { let _ = s.clips.try_pop() }
+            .Layer => {
+                draw_layer(mut s, r, mut dst, rows, at, d, i, base)
+                i = d.end.to_u64() + 1
+            }
+            .Solid if !d.masked => {
+                let u = r.units[d.unit]
+                let m = u.meshes[d.slot]
+                if load_cover(mut s.cover, u, m, d.area, at) {
+                    resolve_solid(
+                        mut dst, rows, mut s.cover, std.num.max(d.area.y0, at.top) - at.top, std.num.min(d.area.y1, at.bottom) - at.top,
+                        m.x0, m.x1, d.area.x0, d.area.x1, d.rule, d.color,
+                    )
+                }
+            }
+            .Glyphs => draw_glyphs(mut s, r, mut dst, rows, at, d, base)
+            _ => draw_covered(mut s, r, mut dst, rows, at, d, base)
+        }
+    }
+}
+
+/// Adds the edges of a draw that cross this band. False when none do.
+priv fn load_cover(mut c: Cover, u: Unit, m: Mesh, area: Box, at: Span) -> bool {
+    let b = at.top / BAND - m.band
+    if b < 0 || b >= m.bands { return false }
+    let bin = (m.at + b.to_u32()).to_u64()
+    let lo = u.bins[bin].to_u64()
+    let hi = u.bins[bin + 1].to_u64()
+    if lo == hi { return false }
+    cover_edges(mut c, u.edges.view_of()[lo..hi], at.top << FX, std.num.max(area.y0, at.top) << FX, std.num.min(area.y1, at.bottom) << FX)
+    true
+}
+
+/// Shapes under a clip and shapes that aren't one color: coverage as bytes first, then the paint through it.
+priv fn draw_covered(mut s: Scratch, r: Reads, mut dst: [u8], rows: Rows, at: Span, d: Draw, base: u64) {
+    let u = r.units[d.unit]
+    let m = u.meshes[d.slot]
+    let mask = if d.masked { build_masks(mut s, r, at, base) } else { NONE }
+    let any = load_cover(mut s.cover, u, m, d.area, at)
+    if !any && !(d.paint is .Shadow) { return }
+    let (lo, hi) = (d.area.x0, d.area.x1)
+    let n = s.cover.stride
+    let row: [u8] = s.row.slice_mut(0, n)
+    for y in std.num.max(d.area.y0, at.top)..std.num.min(d.area.y1, at.bottom) {
+        let line = y - at.top
+        let out = line.to_u64() * rows.stride + (rows.x0 + lo.to_u64()) * 4
+        let count = (hi - lo).to_u64()
+        let from = lo.to_u64()
+        if d.paint is .Shadow {
+            shadow_row(mut row, r, r.frame.shadows[d.at], y, lo, hi)
+            if any {
+                let hole: [u8] = s.hole.slice_mut(0, n)
+                resolve_bytes(mut hole, mut s.cover, line, m.x0, m.x1, lo, hi, .NonZero)
+                for x in from..hi.to_u64() { if hole[x] != 0 { row[x] = div255(row[x].to_u32() * (255 - hole[x].to_u32())).to_u8() } }
+            }
+        } else {
+            resolve_bytes(mut row, mut s.cover, line, m.x0, m.x1, lo, hi, d.rule)
+        }
+        if mask != NONE { scale_bytes(mut row, s.masks[mask], line.to_u64() * n, lo, hi) }
+        match d.paint {
+            .Gradient => {
+                gradient_row(mut s.colors.slice_mut(0, n * 4), r.frame, r.frame.gradients[d.at], y, lo, hi)
+                if d.alpha != 255 { fade_bytes(mut row, d.alpha, lo, hi) }
+                blend_covered(mut dst, out, count, s.colors, from * 4, row, from, .SrcOver)
+            }
+            .Image => {
+                let k = r.frame.images[d.at]
+                image_row(mut s.colors.slice_mut(0, n * 4), r.images.slots[k.image].levels[k.level], k, row, y, lo, hi)
+                if d.alpha != 255 { fade_bytes(mut row, d.alpha, lo, hi) }
+                blend_covered(mut dst, out, count, s.colors, from * 4, row, from, .SrcOver)
+            }
+            _ => fill_covered(mut dst, out, count, d.color, row, from)
+        }
+    }
+}
+
+priv fn fade_bytes(mut row: [u8], k: u32, lo: i32, hi: i32) {
+    for x in lo.to_u64()..hi.to_u64() { row[x] = div255(row[x].to_u32() * k).to_u8() }
+}
+
+/// Makes sure the innermost open clip above `base` has its mask for this band, combined with those around it, and
+/// returns its index. `NONE` when nothing is open there.
+priv fn build_masks(mut s: Scratch, r: Reads, at: Span, base: u64) -> u32 {
+    let open = s.clips.len()
+    if open == base { return NONE }
+    let n = s.cover.stride
+    while s.masks.len() < open { s.masks.push(Vec.filled<u8>(n * BAND.to_u64(), 0)) }
+    for i in base..open {
+        if s.clips[i].built { continue }
+        s.clips[i].built = true
+        let d = r.frame.draws[s.clips[i].draw]
+        let u = r.units[d.unit]
+        let m = u.meshes[d.slot]
+        let any = load_cover(mut s.cover, u, m, d.area, at)
+        let mask = std.mem.take(mut s.masks[i])
+        for y in std.num.max(d.area.y0, at.top)..std.num.min(d.area.y1, at.bottom) {
+            let line = (y - at.top).to_u64()
+            let out: [u8] = mask.slice_mut(line * n, line * n + n)
+            if any { resolve_bytes(mut out, mut s.cover, y - at.top, m.x0, m.x1, d.area.x0, d.area.x1, d.rule) } else { set_bytes(mut out, d.area.x0.to_u64(), d.area.x1.to_u64(), 0) }
+            if !d.aa { for x in d.area.x0.to_u64()..d.area.x1.to_u64() { out[x] = if out[x] >= 128 { 255 } else { 0 } } }
+            if i > base { scale_bytes(mut out, s.masks[i - 1], line * n, d.area.x0, d.area.x1) }
+        }
+        s.masks[i] = move mask
+    }
+    (open - 1).to_u32()
+}
+
+/// Draws a layer's content into a buffer of its own and blends that.
+priv fn draw_layer(mut s: Scratch, r: Reads, mut dst: [u8], rows: Rows, at: Span, d: Draw, from: u64, base: u64) {
+    let n = s.cover.stride
+    let depth = s.layer_depth
+    while s.layers.len() <= depth { s.layers.push(Vec.filled<u8>(n * 4 * BAND.to_u64(), 0)) }
+    let mask = if d.masked { build_masks(mut s, r, at, base) } else { NONE }
+    let layer = std.mem.take(mut s.layers[depth])
+    s.layer_depth = depth + 1
+    let (lo, hi) = (d.area.x0, d.area.x1)
+    let first = std.num.max(d.area.y0, at.top) - at.top
+    let last = std.num.min(d.area.y1, at.bottom) - at.top
+    let count = (hi - lo).to_u64()
+    let own = Rows { stride: n * 4, x0: 0 }
+    for y in first..last { set_run(mut layer.slice_mut(0, n * 4 * BAND.to_u64()), y.to_u64() * n * 4 + lo.to_u64() * 4, count, 0) }
+    let open = s.clips.len()
+    draw_range(mut s, r, mut layer.slice_mut(0, n * 4 * BAND.to_u64()), own, at, from, d.end.to_u64(), open)
+    s.clips.truncate(open)
+    let row: [u8] = s.row.slice_mut(0, n)
+    for y in first.to_u64()..last.to_u64() {
+        set_bytes(mut row, lo.to_u64(), hi.to_u64(), d.alpha.to_u8())
+        if mask != NONE { scale_bytes(mut row, s.masks[mask], y * n, lo, hi) }
+        blend_covered(mut dst, y * rows.stride + (rows.x0 + lo.to_u64()) * 4, count, layer, (y * n + lo.to_u64()) * 4, row, lo.to_u64(), d.blend)
+    }
+    s.layers[depth] = move layer
+    s.layer_depth = depth
+}
+
+priv fn draw_glyphs(mut s: Scratch, r: Reads, mut dst: [u8], rows: Rows, at: Span, d: Draw, base: u64) {
+    let mask = if d.masked { build_masks(mut s, r, at, base) } else { NONE }
+    let n = s.cover.stride
+    let top = std.num.max(d.area.y0, at.top)
+    let bottom = std.num.min(d.area.y1, at.bottom)
+    for i in d.at.to_u64()..(d.at + d.n).to_u64() {
+        let g = r.frame.glyphs[i]
+        let k = r.glyphs.masks[g.mask]
+        let y0 = std.num.max(g.y, top)
+        let y1 = std.num.min(g.y + k.h, bottom)
+        let x0 = std.num.max(g.x, d.area.x0)
+        let x1 = std.num.min(g.x + k.w, d.area.x1)
+        if y0 >= y1 || x0 >= x1 { continue }
+        let count = (x1 - x0).to_u64()
+        for y in y0..y1 {
+            let out = (y - at.top).to_u64() * rows.stride + (rows.x0 + x0.to_u64()) * 4
+            let from = k.at.to_u64() + ((y - g.y) * k.w + x0 - g.x).to_u64()
+            if mask == NONE {
+                fill_covered(mut dst, out, count, d.color, r.glyphs.bytes, from)
+            } else {
+                let row: [u8] = s.row.slice_mut(0, n)
+                for j in 0..count { row[x0.to_u64() + j] = r.glyphs.bytes[from + j] }
+                scale_bytes(mut row, s.masks[mask], (y - at.top).to_u64() * n, x0, x1)
+                fill_covered(mut dst, out, count, d.color, row, x0.to_u64())
+            }
+        }
+    }
+}

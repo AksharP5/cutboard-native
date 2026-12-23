@@ -1,0 +1,176 @@
+/// Port of the midpoints and diagonals arrows snap to, from `element/src/utils.ts`.
+namespace shape
+
+/// Where the element's sides are in the middle: right, bottom, left, top. An ellipse's wedge has none.
+pub fn get_all_midpoints(e: model.Element, scene: model.Scene) -> Option<[geo.Point; 4]> {
+    if e.is_ellipse_arc() { return .None }
+    let spin = rotation(element_center_point(e, scene), e.angle)
+    if e.ty is .Diamond {
+        let c = get_diamond_base_corners(e)
+        return .Some([
+            spin.apply(geo.bezier_equation(c[0], 0.5)),
+            spin.apply(geo.bezier_equation(c[1], 0.5)),
+            spin.apply(geo.bezier_equation(c[2], 0.5)),
+            spin.apply(geo.bezier_equation(c[3], 0.5)),
+        ])
+    }
+    .Some([
+        spin.apply(geo.pt(e.x + e.width, e.y + e.height / 2.0)),
+        spin.apply(geo.pt(e.x + e.width / 2.0, e.y + e.height)),
+        spin.apply(geo.pt(e.x + 0.0, e.y + e.height / 2.0)),
+        spin.apply(geo.pt(e.x + e.width / 2.0, e.y + 0.0)),
+    ])
+}
+
+/// A midpoint an elbow arrow snaps to. `on_axis` tells the middles of sides and a diamond's vertices, whose
+/// direction from the centre is unambiguous, from the middles of a diamond's edges.
+@derive(Copy, Eq, Show)
+pub struct SnapMidPoint { pub point: geo.Point, pub on_axis: bool }
+
+pub fn get_elbow_arrow_snap_mid_point(p: geo.Point, e: model.Element, scene: model.Scene, zoom: f64) -> Option<SnapMidPoint> {
+    let .Some(mid) = get_all_midpoints(e, scene) else { return .None }
+    let max_distance = max_binding_distance_simple(zoom) + e.stroke_width / 2.0
+    let horizontal = geo.clamp(0.05 * e.width, 5.0, max_distance)
+    let vertical = geo.clamp(0.05 * e.height, 5.0, max_distance)
+    let center = element_center_point(e, scene)
+    let local = geo.point_rotate_rads(p, center, -e.angle)
+    let gap = get_binding_gap(e.stroke_width)
+    if geo.point_distance(center, local) < gap { return .None }
+
+    let level = local.y > center.y - vertical && local.y < center.y + vertical
+    let plumb = local.x > center.x - horizontal && local.x < center.x + horizontal
+    if local.x <= e.x + e.width / 2.0 && level { return .Some(SnapMidPoint { point: mid[2], on_axis: true }) }
+    if local.y <= e.y + e.height / 2.0 && plumb { return .Some(SnapMidPoint { point: mid[3], on_axis: true }) }
+    if local.x >= e.x + e.width / 2.0 && level { return .Some(SnapMidPoint { point: mid[0], on_axis: true }) }
+    if local.y >= e.y + e.height / 2.0 && plumb { return .Some(SnapMidPoint { point: mid[1], on_axis: true }) }
+    if !(e.ty is .Diamond) { return .None }
+
+    let threshold = geo.js.max(horizontal, vertical)
+    for dir in [geo.pt(-1.0, -1.0), geo.pt(1.0, -1.0), geo.pt(-1.0, 1.0), geo.pt(1.0, 1.0)] {
+        let x = e.x + (if dir.x < 0.0 { e.width / 4.0 } else { 3.0 * e.width / 4.0 })
+        let y = e.y + (if dir.y < 0.0 { e.height / 4.0 } else { 3.0 * e.height / 4.0 })
+        // The zone sits a binding gap outside the edge.
+        if geo.point_distance(geo.pt(x + dir.x * gap, y + dir.y * gap), local) < threshold {
+            return .Some(SnapMidPoint { point: geo.point_rotate_rads(geo.pt(x, y), center, e.angle), on_axis: false })
+        }
+    }
+    .None
+}
+
+/// The midpoint an arrow's end at `p` snaps to.
+pub fn get_snap_outline_mid_point(p: geo.Point, e: model.Element, scene: model.Scene, zoom: f64, elbowed: bool) -> Option<geo.Point> {
+    if elbowed {
+        if get_elbow_arrow_snap_mid_point(p, e, scene, zoom) is .Some(snap) { return .Some(snap.point) }
+        return .None
+    }
+    let .Some(midpoints) = get_all_midpoints(e, scene) else { return .None }
+    let max_distance = max_binding_distance_simple(zoom) + e.stroke_width / 2.0
+    for m in midpoints {
+        if geo.point_distance(m, p) <= max_distance && !hit_element_itself(p, e, scene, 0.0, .None, true) { return .Some(m) }
+    }
+    .None
+}
+
+/// The lines through an element that arrows point along: a box's diagonals, or the axes of a round shape.
+priv fn get_diagonals_for_bindable_element(e: model.Element, scene: model.Scene) -> [geo.LineSegment; 2] {
+    let spin = rotation(element_center_point(e, scene), e.angle)
+    let x2 = e.x + e.width
+    let y2 = e.y + e.height
+    // Short of a rectangle's corners, where focus points misbehave.
+    let inset = if e.ty is .Rectangle { 15.0 } else { 0.0 }
+    if e.is_rectangular() {
+        return [
+            shrunk(spin.apply(geo.pt(e.x, e.y)), spin.apply(geo.pt(x2, y2)), inset),
+            shrunk(spin.apply(geo.pt(x2, e.y)), spin.apply(geo.pt(e.x, y2)), inset),
+        ]
+    }
+    let cx = e.x + e.width / 2.0
+    let cy = e.y + e.height / 2.0
+    [
+        shrunk(spin.apply(geo.pt(cx, e.y)), spin.apply(geo.pt(cx, y2)), inset),
+        shrunk(spin.apply(geo.pt(e.x, cy)), spin.apply(geo.pt(x2, cy)), inset),
+    ]
+}
+
+priv fn shrunk(a: geo.Point, b: geo.Point, by: f64) -> geo.LineSegment {
+    let v = geo.vector_normalize(b.sub(a)).scale(by)
+    geo.line_segment(a.add(v), b.add(v.scale(-1.0)))
+}
+
+@derive(Copy, Eq, Show)
+pub enum ArrowEnd { Start, End }
+
+/// Where an arrow's end at `p` aims inside the element: a midpoint to snap to, or where the arrow, carried on,
+/// crosses the element's diagonals. None when it points past them, or is too short to point anywhere.
+pub fn project_fixed_point_onto_diagonal(
+    arrow: model.Element,
+    p: geo.Point,
+    e: model.Element,
+    end: ArrowEnd,
+    scene: model.Scene,
+    zoom: f64,
+    is_midpoint_snapping_enabled: bool = true,
+) -> Option<geo.Point> {
+    if is_midpoint_snapping_enabled {
+        if get_snap_outline_mid_point(p, e, scene, zoom, arrow.elbowed) is .Some(m) { return .Some(m) }
+    }
+    if arrow.width < 3.0 && arrow.height < 3.0 { return .None }
+
+    let from = opposite_focus(arrow, end, scene)
+    if e.is_ellipse_arc() { return middle_of_wedge_crossing(e, scene, from, p) }
+
+    let diagonals = get_diagonals_for_bindable_element(e, scene)
+    let one = geo.point_distance(diagonals[0].a, diagonals[0].b)
+    let two = geo.point_distance(diagonals[1].a, diagonals[1].b)
+    let to = p.sub(from).scale(2.0 * geo.point_distance(from, p) + geo.js.max(one, two)).add(from)
+    let ray = geo.line_segment(to, from)
+    let projection = match geo.line_segment_intersection_points(diagonals[0], ray) {
+        .Some(p1) => match geo.line_segment_intersection_points(diagonals[1], ray) {
+            .Some(p2) => if geo.point_distance(from, p1) < geo.point_distance(from, p2) { p1 } else { p2 }
+            .None => p1
+        }
+        .None => match geo.line_segment_intersection_points(diagonals[1], ray) {
+            .Some(p2) => p2
+            .None => return .None
+        }
+    }
+    if is_point_in_element(projection, e, scene) { .Some(projection) } else { .None }
+}
+
+/// The point the arrow's end is aimed from: its neighbour, or with only two points what the other end is bound
+/// to, which moving this end leaves alone.
+priv fn opposite_focus(arrow: model.Element, end: ArrowEnd, scene: model.Scene) -> geo.Point {
+    let n = arrow.points.len()
+    let at = if end is .Start { 1 } else { n.to_i64() - 2 }
+    if n == 2 {
+        let focus = if end is .Start { bound_focus(arrow.end_binding, scene) } else { bound_focus(arrow.start_binding, scene) }
+        if focus is .Some(p) { return p }
+    }
+    get_point_at_index_global_coordinates(arrow, at)
+}
+
+priv fn bound_focus(binding: Option<model.Binding>, scene: model.Scene) -> Option<geo.Point> {
+    if binding is .Some(b) {
+        if scene.get(b.element_id) is .Some(e) { return .Some(get_global_fixed_point_for_bindable_element(b.fixed_point, e, scene)) }
+    }
+    .None
+}
+
+/// A wedge has no line through its middle to aim at, so the arrow aims at the middle of its way through it.
+priv fn middle_of_wedge_crossing(e: model.Element, scene: model.Scene, from: geo.Point, p: geo.Point) -> Option<geo.Point> {
+    let reach = geo.point_distance(from, p) + geo.js.max(e.width, e.height) * 2.0
+    let to = geo.vector_normalize(p.sub(from)).scale(reach).add(from)
+    let through = intersect_element_with_line_segment(e, scene, geo.line_segment(from, to))
+    through.sort_by({ a, b => {
+        let da = geo.point_distance_sq(a, from)
+        let db = geo.point_distance_sq(b, from)
+        if da < db { .Less } else if da > db { .Greater } else { .Equal }
+    } })
+    for i in 1..through.len() {
+        let a = through[i - 1]
+        let b = through[i]
+        let middle = geo.pt((a.x + b.x) / 2.0, (a.y + b.y) / 2.0)
+        if geo.point_distance(a, b) > 1.0 && is_point_in_element(middle, e, scene) { return .Some(middle) }
+    }
+    .None
+}

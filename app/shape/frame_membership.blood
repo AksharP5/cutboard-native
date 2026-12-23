@@ -1,0 +1,312 @@
+/// Port of the parts of `element/src/frame.ts` that decide and change which frame elements belong to.
+namespace shape
+
+/// What the app state says about a drag, as `isElementInFrame` and `shouldApplyFrameClip` read it.
+@derive(Copy)
+pub struct FrameDrag {
+    pub selected_element_ids: view Set<str>
+    pub selected_elements_are_being_dragged: bool
+    /// The id of the frame the drag is over.
+    pub frame_to_highlight: view Option<str>
+    pub editing_group_id: view Option<str>
+}
+
+priv fn is_selected(drag: FrameDrag, id: str) -> bool { drag.selected_element_ids.contains(id) }
+
+priv fn any_element(scene: model.Scene, id: str, include_deleted: bool) -> Option<view model.Element> {
+    if include_deleted { scene.get_any(id) } else { scene.get(id) }
+}
+
+/// The element's container if it is a label.
+priv fn or_container(e: view model.Element, scene: view model.Scene, include_deleted: bool) -> view model.Element {
+    if e.ty is .Text && (e.container_id ?? "") != "" {
+        if any_element(scene, e.container_id ?? "", include_deleted) is .Some(container) { return container }
+    }
+    e
+}
+
+/// `getTargetFrame`: the frame the element is in, or would be in if it were dropped now.
+pub fn get_target_frame(e: model.Element, scene: model.Scene, drag: FrameDrag) -> Option<view model.Element> {
+    target_frame(e, scene, drag, false)
+}
+
+priv fn target_frame(e: view model.Element, scene: view model.Scene, drag: FrameDrag, include_deleted: bool) -> Option<view model.Element> {
+    let target = or_container(e, scene, include_deleted)
+    let moves_along = if target.frame_id is .Some(id) { id != "" && is_selected(drag, id) } else { false }
+    if is_selected(drag, target.id) && !moves_along && drag.selected_elements_are_being_dragged {
+        if drag.frame_to_highlight is .Some(id) { return scene.get_any(id) }
+        return .None
+    }
+    if target.frame_id is .Some(id) { return if id == "" { .None } else { any_element(scene, id, include_deleted) } }
+    .None
+}
+
+/// Remembers, while a frame's contents are gone through, which groups are in it.
+pub struct CheckedGroups { priv groups: Map<str, bool> = Map.new() }
+
+pub fn CheckedGroups.new() -> CheckedGroups { CheckedGroups {} }
+
+priv fn mark_groups(mut checked: CheckedGroups, e: model.Element, is_in_frame: bool) {
+    for id in e.group_ids {
+        checked.groups.insert(id.clone(), is_in_frame)
+    }
+}
+
+/// `isElementInFrame`: whether the element is in its target frame, or in `frame` if given. Elements that aren't
+/// being dragged stay where they are.
+pub fn is_element_in_frame(e: model.Element, scene: model.Scene, drag: FrameDrag) -> bool {
+    let .Some(frame) = get_target_frame(e, scene, drag) else { return false }
+    let checked = CheckedGroups.new()
+    is_in_given_frame(e, frame, scene, drag, mut checked, false)
+}
+
+priv fn is_in_given_frame(
+    e: view model.Element,
+    frame: model.Element,
+    scene: view model.Scene,
+    drag: FrameDrag,
+    mut checked: CheckedGroups,
+    include_deleted: bool,
+) -> bool {
+    let target = or_container(e, scene, include_deleted)
+    if !is_selected(drag, target.id) || !drag.selected_elements_are_being_dragged || is_selected(drag, frame.id) { return true }
+    if target.group_ids.len() == 0 { return element_overlaps_with_frame(target, frame, scene) }
+    for id in target.group_ids {
+        if checked.groups.lookup(id) is .Some(known) { return known }
+    }
+
+    let is_editing_group = drag.editing_group_id is .Some(id) && id != ""
+    // Overlapping the frame with a part of the group being edited moves that part alone.
+    if is_editing_group && drag.frame_to_highlight.is_some() { return true }
+    let members: Vec<u64> = []
+    for i in 0..scene.elements.len() {
+        let m = scene.elements[i]
+        if m.is_deleted && !include_deleted { continue }
+        if !target.group_ids.any({ id => is_element_in_group(m, id) }) { continue }
+        if is_editing_group && !m.is_deleted && is_selected(drag, m.id) { continue }
+        members.push(i)
+    }
+    if members.any({ i => scene.elements[i].is_frame_like() }) {
+        mark_groups(mut checked, target, false)
+        return false
+    }
+    if members.any({ i => element_overlaps_with_frame(scene.elements[i], frame, scene) }) {
+        mark_groups(mut checked, target, true)
+        return true
+    }
+    false
+}
+
+/// `shouldApplyFrameClip` with frame clipping on: whether to draw the element clipped to the frame. `checked` lasts
+/// for one frame in one repaint.
+pub fn should_apply_frame_clip(
+    e: model.Element,
+    frame: model.Element,
+    scene: model.Scene,
+    drag: FrameDrag,
+    mut checked: CheckedGroups,
+) -> bool {
+    if !is_frame_clippable(e, scene) { return false }
+    if is_child_of(e, frame.id) {
+        let clips = is_in_given_frame(e, frame, scene, drag, mut checked, false)
+        mark_groups(mut checked, e, clips)
+        return clips
+    }
+    if is_element_intersecting_frame(e, frame, scene) || is_element_containing_frame(e, frame, scene) {
+        mark_groups(mut checked, e, true)
+        return true
+    }
+    // Outside the frame, but part of a group being dragged into it.
+    if drag.selected_elements_are_being_dragged
+        && e.group_ids.len() > 0
+        && !holds(get_frame_inner_bounds(frame, scene), get_element_bounds(e, scene)) {
+        let clips = is_in_given_frame(e, frame, scene, drag, mut checked, false)
+        mark_groups(mut checked, e, clips)
+        return clips
+    }
+    false
+}
+
+/// `mutateElement(element, { frameId })`.
+priv fn set_frame(mut scene: model.Scene, mut env: model.Env, i: u64, frame_id: Option<str>) {
+    if scene.elements[i].frame_id == frame_id { return }
+    scene.elements[i].frame_id = frame_id.clone()
+    scene.elements[i].version += 1
+    scene.elements[i].version_nonce = env.random_integer()
+    scene.elements[i].updated = env.now
+    scene.nonce += 1
+}
+
+/// Puts copies into the copies of the frames their originals are in.
+pub fn bind_elements_to_frames_after_duplication(
+    mut scene: model.Scene,
+    mut env: model.Env,
+    originals: [u64],
+    duplicate_ids: Map<str, str>,
+) {
+    for i in originals {
+        let e = scene.elements[i]
+        let frame_id = e.frame_id.clone() ?? ""
+        if frame_id == "" { continue }
+        let .Some(copy_id) = duplicate_ids.get_view(e.id) else { continue }
+        let .Some(at) = scene.position(copy_id) else { continue }
+        set_frame(mut scene, mut env, at, duplicate_ids.lookup(frame_id))
+    }
+}
+
+/// Where a new child of the frame goes: just below the frame, or just above its highest live child if that is
+/// higher.
+pub fn get_frame_children_insertion_index(scene: model.Scene, elements: [u64], frame_id: str) -> Option<u64> {
+    let k = elements.len()
+    while k > 0 {
+        k -= 1
+        let e = scene.elements[elements[k]]
+        if e.id == frame_id { return .Some(k) }
+        if is_child_of(e, frame_id) && !e.is_deleted { return .Some(k + 1) }
+    }
+    .None
+}
+
+/// The element's label, deleted or not.
+priv fn label_position_in(e: model.Element, scene: model.Scene) -> Option<u64> {
+    if model.get_bound_text_element_id(e) is .Some(id) { return scene.position(id) }
+    .None
+}
+
+/// Puts elements and their labels in a frame, and moves them to just below it. Returns where the moved elements are
+/// now, whose fractional indices have to be synced; nothing when the order is as it was.
+pub fn add_elements_to_frame(mut scene: model.Scene, mut env: model.Env, elements: [u64], frame_id: str) -> Vec<u64> {
+    let had_all = if get_common_frame_id(scene, elements) is .Some(id) { id == frame_id } else { false }
+    let other_frames: Set<str> = Set.new()
+    for i in elements {
+        let e = scene.elements[i]
+        if e.is_frame_like() && e.id != frame_id { other_frames.insert(e.id.clone()) }
+    }
+    let everything: Vec<u64> = [i for i in 0..scene.elements.len()]
+    let added: Set<u64> = Set.new()
+    for i in omit_groups_containing_frame_likes(scene, everything, elements) {
+        if is_frame_or_child_of(scene.elements[i], other_frames) { continue }
+        added.insert(i)
+        if label_position_in(scene.elements[i], scene) is .Some(label) { added.insert(label) }
+    }
+    let target: Option<str> = .Some(frame_id.clone())
+    for i in added.items() { set_frame(mut scene, mut env, i, target) }
+    if added.len() == 0 || had_all { return [] }
+
+    everything.retain({ i => !added.contains(i) })
+    let .Some(at) = get_frame_children_insertion_index(scene, everything, frame_id) else { return [] }
+    let order: Vec<u64> = Vec.with_capacity(scene.elements.len())
+    for k in 0..at { order.push(everything[k]) }
+    for i in added.items() { order.push(i) }
+    for k in at..everything.len() { order.push(everything[k]) }
+    reorder(mut scene, order)
+    [at + k for k in 0..added.len()]
+}
+
+/// Puts the element at `order[k]` at `k`.
+priv fn reorder(mut scene: model.Scene, order: [u64]) {
+    let sorted: Vec<model.Element> = Vec.with_capacity(order.len())
+    for i in order { sorted.push(std.mem.replace(mut scene.elements[i], model.Element {})) }
+    scene.elements = move sorted
+    scene.reindex()
+}
+
+/// Takes elements and their labels out of their frames.
+pub fn remove_elements_from_frame(mut scene: model.Scene, mut env: model.Env, elements: [u64]) {
+    let removed: Set<u64> = Set.new()
+    for i in elements {
+        let e = scene.elements[i]
+        if (e.frame_id ?? "") == "" { continue }
+        removed.insert(i)
+        if label_position_in(e, scene) is .Some(label) { removed.insert(label) }
+    }
+    for i in removed.items() { set_frame(mut scene, mut env, i, .None) }
+}
+
+/// Whether an end of the arrow is bound to an element in the frame or, unbound, inside it.
+pub fn is_arrow_end_in_frame(arrow: model.Element, frame: model.Element, scene: model.Scene) -> bool {
+    is_end_in_frame(arrow.start_binding, arrow, 0, frame, scene) || is_end_in_frame(arrow.end_binding, arrow, -1, frame, scene)
+}
+
+priv fn is_end_in_frame(binding: Option<model.Binding>, arrow: model.Element, index: i64, frame: model.Element, scene: model.Scene) -> bool {
+    if binding is .Some(b) {
+        if scene.get(b.element_id) is .Some(e) { return is_child_of(e, frame.id) }
+        return false
+    }
+    contains(get_element_absolute_coords(frame, scene).bounds(), get_point_at_index_global_coordinates(arrow, index))
+}
+
+/// Takes the arrows among `elements`, and those bound to them, out of a frame none of their ends is in. Arrows in
+/// groups are left to their group.
+pub fn remove_arrows_without_end_in_frame(mut scene: model.Scene, mut env: model.Env, elements: [u64]) {
+    let arrows: Set<u64> = Set.new()
+    for i in elements {
+        let e = scene.elements[i]
+        if e.ty is .Arrow { arrows.insert(i) }
+        if e.bound_elements is .Some(bound) {
+            for b in bound {
+                if !(b.ty is .Arrow) { continue }
+                if live_position(scene, b.id) is .Some(at) {
+                    if scene.elements[at].ty is .Arrow { arrows.insert(at) }
+                }
+            }
+        }
+    }
+    let out: Vec<u64> = []
+    for i in arrows.items() {
+        let arrow = scene.elements[i]
+        if arrow.is_deleted || arrow.group_ids.len() > 0 { continue }
+        if get_containing_frame(arrow, scene) is .Some(frame) {
+            if frame.is_frame_like() && !is_arrow_end_in_frame(arrow, frame, scene) { out.push(i) }
+        }
+    }
+    remove_elements_from_frame(mut scene, mut env, out)
+}
+
+pub fn remove_all_elements_from_frame(mut scene: model.Scene, mut env: model.Env, frame_id: str) {
+    let children: Vec<u64> = []
+    for i in 0..scene.elements.len() {
+        if is_child_of(scene.elements[i], frame_id) { children.push(i) }
+    }
+    remove_elements_from_frame(mut scene, mut env, children)
+}
+
+/// Makes `elements` the contents of a frame. Returns the moved elements as `add_elements_to_frame` does.
+pub fn replace_all_elements_in_frame(mut scene: model.Scene, mut env: model.Env, elements: [u64], frame_id: str) -> Vec<u64> {
+    remove_all_elements_from_frame(mut scene, mut env, frame_id)
+    let ids: Vec<str> = [scene.elements[i].id.clone() for i in elements]
+    let moved = add_elements_to_frame(mut scene, mut env, elements, frame_id)
+    let now: Vec<u64> = []
+    for id in ids {
+        if scene.position(id) is .Some(i) { now.push(i) }
+    }
+    remove_arrows_without_end_in_frame(mut scene, mut env, now)
+    moved
+}
+
+/// `updateFrameMembershipOfSelectedElements`: takes selected elements that left their frame out of it.
+pub fn update_frame_membership_of_selected_elements(mut scene: model.Scene, mut env: model.Env, drag: FrameDrag) {
+    let checked: Set<u64> = Set.new()
+    let selected = get_selected_elements(scene, drag.selected_element_ids)
+    for i in selected { checked.insert(i) }
+    if drag.editing_group_id is .Some(editing) && editing != "" {
+        for i in selected {
+            for id in scene.elements[i].group_ids {
+                for j in get_elements_in_group(scene, id, true) { checked.insert(j) }
+            }
+        }
+    }
+    let left: Vec<u64> = []
+    for i in checked.items() {
+        let e = scene.elements[i]
+        if (e.frame_id ?? "") == "" || e.is_frame_like() { continue }
+        let stays = if target_frame(e, scene, drag, true) is .Some(frame) {
+            let groups = CheckedGroups.new()
+            is_in_given_frame(e, frame, scene, drag, mut groups, true)
+        } else {
+            false
+        }
+        if !stays { left.push(i) }
+    }
+    if left.len() > 0 { remove_elements_from_frame(mut scene, mut env, left) }
+}

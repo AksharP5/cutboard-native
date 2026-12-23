@@ -1,0 +1,149 @@
+/// Opens `.excalidraw` documents and `.excalidrawlib` libraries. Port of the parsing half of
+/// `excalidraw/data/blob.ts` and `validate.ts`; `restore.blood` then migrates and repairs what was read.
+namespace model
+
+/// Valid JSON (or not even that) which is neither a document nor a library.
+@derive(Copy, Show) pub struct InvalidFile {}
+
+/// A parsed `.excalidraw` file, before restore.
+pub struct Document {
+    pub elements: Vec<Element> = []
+    /// The file's `appState` as it stands; `restore_app_state` interprets it.
+    pub app_state: std.json.Value = std.json.Value.Null
+    pub files: Files = Files {}
+    pub source: str = ""
+}
+
+/// A parsed `.excalidrawlib` file, before restore.
+pub struct Library { pub items: Vec<LibraryItem> = [] }
+
+pub enum Loaded { Scene(Document), Library(Library) }
+
+@derive(Copy) priv enum Shape { Missing, List, Other }
+
+/// `loadSceneOrLibraryFromBlob`: decides by the file's `type`. Items without a status get `default_status`.
+pub fn read_file_contents(text: [u8], default_status: LibraryStatus) -> Loaded fails { InvalidFile } {
+    let bom = text.len() >= 3 && text[0] == 0xEF && text[1] == 0xBB && text[2] == 0xBF
+    try { read_top_level(if bom { text[3..text.len()] } else { text }, default_status)? } catch {
+        std.json.Bad { .. } | InvalidFile { .. } => fail InvalidFile {}
+    }
+}
+
+/// Reads a `.excalidraw` document (`loadFromBlob`).
+pub fn read_document(text: str) -> Document fails { InvalidFile } {
+    match read_file_contents(text, .Unpublished)? {
+        .Scene(document) => document
+        .Library(_) => fail InvalidFile {}
+    }
+}
+
+/// Reads a library of either version (`parseLibraryJSON`, before restore).
+pub fn read_library(text: str, default_status: LibraryStatus) -> Library fails { InvalidFile } {
+    match read_file_contents(text, default_status)? {
+        .Library(library) => library
+        .Scene(_) => fail InvalidFile {}
+    }
+}
+
+/// JavaScript's falsiness of the value at `p`, which is consumed when it is falsy.
+priv fn skip_falsy(mut p: std.json.Pull) -> bool fails { std.json.Bad } {
+    let probe = p
+    let value: std.json.Value = if p.peek_kind()? is .Array | .Object { return false } else { probe.decode<std.json.Value>()? }
+    p.skip_value()?
+    is_falsy(value)
+}
+
+/// Whether JavaScript treats the value as false.
+pub fn is_falsy(v: std.json.Value) -> bool {
+    match v {
+        .Null => true
+        .Bool { value } => !value
+        .Number { value } => js_parse_number(value.text) == 0.0
+        .Str { value } => value == ""
+        _ => false
+    }
+}
+
+priv fn read_top_level(text: [u8], default_status: LibraryStatus) -> Loaded fails { std.json.Bad, InvalidFile } {
+    let p = std.json.Pull.new(text)
+    let reader = ElementReader.new()
+    let document = Document {}
+    let ty = ""
+    let version: f64 = 0.0
+    let elements: Shape = .Missing
+    let items: Option<Vec<LibraryItem>> = .None
+    let old_items: Vec<LibraryItem> = []
+    if !(p.peek_kind()? is .Object) { fail InvalidFile {} }
+    p.enter_object()?
+    while p.next_field_key()? is .Some(raw) {
+        let name = key_text(raw)
+        let kind = p.peek_kind()?
+        match name {
+            "type" => {
+                ty = ""
+                if kind is .Str { ty = p.read_str()? } else { p.skip_value()? }
+            }
+            "version" => {
+                version = 0.0
+                if kind is .Number { version = p.read_f64()? } else { p.skip_value()? }
+            }
+            "source" if kind is .Str => { document.source = p.read_str()? }
+            "elements" => {
+                document.elements.clear()
+                if kind is .Array {
+                    elements = .List
+                    document.elements = read_elements(mut reader, text, mut p)?
+                } else if kind is .Object {
+                    elements = .Other
+                    p.skip_value()?
+                } else {
+                    elements = if skip_falsy(mut p)? { .Missing } else { .Other }
+                }
+            }
+            "appState" => { document.app_state = p.decode<std.json.Value>()? }
+            "files" if kind is .Object => {
+                p.enter_object()?
+                while p.next_field_key()? is .Some(id) {
+                    let key = key_text(id)
+                    if read_file(key, mut p)? is .Some(file) { document.files.by_id.insert(move key, file) }
+                }
+            }
+            "libraryItems" => {
+                items = .None
+                if kind is .Array {
+                    items = .Some(read_items(mut reader, text, mut p, default_status)?)
+                } else {
+                    p.skip_value()?
+                }
+            }
+            "library" if kind is .Array => { old_items = read_items(mut reader, text, mut p, default_status)? }
+            _ => p.skip_value()?
+        }
+    }
+    if !p.at_end() { fail InvalidFile {} }
+    if ty == "excalidraw" {
+        if elements is .Other { fail InvalidFile {} }
+        let object = document.app_state.is_object() || document.app_state.is_array()
+        if elements is .List && !object && !is_falsy(document.app_state) { fail InvalidFile {} }
+        return .Scene(move document)
+    }
+    if ty == "excalidrawlib" && (version == 1.0 || version == 2.0) {
+        return .Library(Library { items: items ?? old_items })
+    }
+    fail InvalidFile {}
+}
+
+priv fn read_items(
+    mut reader: ElementReader, text: [u8], mut p: std.json.Pull, default_status: LibraryStatus,
+) -> Vec<LibraryItem> fails { std.json.Bad } {
+    let items: Vec<LibraryItem> = []
+    p.enter_array()?
+    while p.next_elem_kind()? is .Some(kind) {
+        if kind is .Array | .Object {
+            items.push(read_library_item(mut reader, text, mut p, default_status)?)
+        } else {
+            p.skip_value()?
+        }
+    }
+    items
+}

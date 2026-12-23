@@ -1,0 +1,163 @@
+/// The SDL 3.4 entry points this package calls, with its own C callbacks and the few user32 calls SDL does not cover. Pointers to SDL's own objects are opaque `u64` words that only this package mints.
+namespace platform
+
+pub shareable extern service Sdl {
+    fn init(flags: u32) -> bool = "SDL_Init";
+    fn quit() = "SDL_Quit";
+    fn get_error() -> std.ffi.CStr = "SDL_GetError";
+    fn set_hint(name: std.ffi.CStr, value: std.ffi.CStr) -> bool = "SDL_SetHint";
+    fn get_hint(name: std.ffi.CStr) -> Option<std.ffi.CStr> = "SDL_GetHint";
+    fn set_app_metadata(name: std.ffi.CStr, version: std.ffi.CStr, id: std.ffi.CStr) -> bool = "SDL_SetAppMetadata";
+    fn get_current_video_driver() -> Option<std.ffi.CStr> = "SDL_GetCurrentVideoDriver";
+    fn get_ticks_ns() -> u64 = "SDL_GetTicksNS";
+    fn delay(ms: u32) = "SDL_Delay";
+    /// Calls `function(userdata)` at once when already on the main thread.
+    fn run_on_main_thread(function: u64, userdata: u64, wait: bool) -> bool = "SDL_RunOnMainThread";
+
+    fn malloc(size: std.ffi.CSize) -> u64 = "SDL_malloc";
+    fn free(ptr: u64) = "SDL_free";
+    fn strlen(ptr: u64) -> std.ffi.CSize = "SDL_strlen";
+    fn read_mem(@ptr mut dst: [u8], src: u64, len: std.ffi.CSize) -> u64 = "SDL_memcpy";
+    fn read_words(@ptr mut dst: [u64], src: u64, len: std.ffi.CSize) -> u64 = "SDL_memcpy";
+    fn write_mem(dst: u64, @ptr src: [u8], len: std.ffi.CSize) -> u64 = "SDL_memcpy";
+    fn copy_mem(dst: u64, src: u64, len: std.ffi.CSize) -> u64 = "SDL_memcpy";
+
+    fn create_properties() -> u32 = "SDL_CreateProperties";
+    fn destroy_properties(props: u32) = "SDL_DestroyProperties";
+    fn set_pointer_property(props: u32, name: std.ffi.CStr, value: u64) -> bool = "SDL_SetPointerProperty";
+    fn set_string_property(props: u32, name: std.ffi.CStr, value: std.ffi.CStr) -> bool = "SDL_SetStringProperty";
+    fn set_number_property(props: u32, name: std.ffi.CStr, value: i64) -> bool = "SDL_SetNumberProperty";
+    fn set_boolean_property(props: u32, name: std.ffi.CStr, value: bool) -> bool = "SDL_SetBooleanProperty";
+    fn get_pointer_property(props: u32, name: std.ffi.CStr, fallback: u64) -> u64 = "SDL_GetPointerProperty";
+
+    fn create_window(props: u32) -> u64 = "SDL_CreateWindowWithProperties";
+    fn destroy_window(window: u64) = "SDL_DestroyWindow";
+    fn show_window(window: u64) -> bool = "SDL_ShowWindow";
+    fn raise_window(window: u64) -> bool = "SDL_RaiseWindow";
+    fn maximize_window(window: u64) -> bool = "SDL_MaximizeWindow";
+    fn minimize_window(window: u64) -> bool = "SDL_MinimizeWindow";
+    fn restore_window(window: u64) -> bool = "SDL_RestoreWindow";
+    fn sync_window(window: u64) -> bool = "SDL_SyncWindow";
+    fn set_window_title(window: u64, title: std.ffi.CStr) -> bool = "SDL_SetWindowTitle";
+    fn set_window_icon(window: u64, surface: u64) -> bool = "SDL_SetWindowIcon";
+    fn set_window_size(window: u64, w: i32, h: i32) -> bool = "SDL_SetWindowSize";
+    fn set_window_minimum_size(window: u64, w: i32, h: i32) -> bool = "SDL_SetWindowMinimumSize";
+    fn set_window_fullscreen(window: u64, on: bool) -> bool = "SDL_SetWindowFullscreen";
+    fn get_window_size(window: u64, mut w: i32, mut h: i32) -> bool = "SDL_GetWindowSize";
+    fn get_window_size_in_pixels(window: u64, mut w: i32, mut h: i32) -> bool = "SDL_GetWindowSizeInPixels";
+    fn get_window_flags(window: u64) -> u64 = "SDL_GetWindowFlags";
+    fn get_window_id(window: u64) -> u32 = "SDL_GetWindowID";
+    fn get_window_from_id(id: u32) -> u64 = "SDL_GetWindowFromID";
+    fn get_window_properties(window: u64) -> u32 = "SDL_GetWindowProperties";
+    fn get_window_pixel_density(window: u64) -> f32 = "SDL_GetWindowPixelDensity";
+    fn get_window_display_scale(window: u64) -> f32 = "SDL_GetWindowDisplayScale";
+    fn get_display_content_scale(display: u32) -> f32 = "SDL_GetDisplayContentScale";
+    fn get_primary_display() -> u32 = "SDL_GetPrimaryDisplay";
+    fn get_system_theme() -> i32 = "SDL_GetSystemTheme";
+
+    fn create_renderer(props: u32) -> u64 = "SDL_CreateRendererWithProperties";
+    fn destroy_renderer(renderer: u64) = "SDL_DestroyRenderer";
+    fn get_renderer_name(renderer: u64) -> Option<std.ffi.CStr> = "SDL_GetRendererName";
+    fn create_texture(renderer: u64, format: u32, access: i32, w: i32, h: i32) -> u64 = "SDL_CreateTexture";
+    fn destroy_texture(texture: u64) = "SDL_DestroyTexture";
+    fn update_texture(texture: u64, @ptr rect: [i32], @ptr pixels: [u8], pitch: i32) -> bool = "SDL_UpdateTexture";
+    fn set_texture_blend_mode(texture: u64, mode: u32) -> bool = "SDL_SetTextureBlendMode";
+    fn set_texture_scale_mode(texture: u64, mode: i32) -> bool = "SDL_SetTextureScaleMode";
+    fn set_render_draw_color(renderer: u64, r: u8, g: u8, b: u8, a: u8) -> bool = "SDL_SetRenderDrawColor";
+    fn render_clear(renderer: u64) -> bool = "SDL_RenderClear";
+    fn render_texture(renderer: u64, texture: u64, @ptr src: [f32], @ptr dst: [f32]) -> bool = "SDL_RenderTexture";
+    fn render_present(renderer: u64) -> bool = "SDL_RenderPresent";
+    fn set_render_vsync(renderer: u64, interval: i32) -> bool = "SDL_SetRenderVSync";
+    fn render_read_pixels(renderer: u64, @ptr rect: [i32]) -> u64 = "SDL_RenderReadPixels";
+
+    fn register_events(count: i32) -> u32 = "SDL_RegisterEvents";
+    fn push_event(@ptr event: [u64]) -> bool = "SDL_PushEvent";
+    fn wait_event(@ptr mut event: [u64], timeout_ms: i32) -> bool = "SDL_WaitEventTimeout";
+    fn peep_events(@ptr mut event: [u64], count: i32, action: i32, first: u32, last: u32) -> i32 = "SDL_PeepEvents";
+    fn pump_events() = "SDL_PumpEvents";
+    fn add_event_watch(filter: std.ffi.CFn<fn(u64, u64) -> bool>, userdata: u64) -> bool = "SDL_AddEventWatch";
+    fn remove_event_watch(filter: std.ffi.CFn<fn(u64, u64) -> bool>, userdata: u64) = "SDL_RemoveEventWatch";
+
+    fn get_mod_state() -> u16 = "SDL_GetModState";
+    fn get_key_from_scancode(scancode: i32, mods: u16, key_event: bool) -> u32 = "SDL_GetKeyFromScancode";
+    fn start_text_input(window: u64) -> bool = "SDL_StartTextInput";
+    fn stop_text_input(window: u64) -> bool = "SDL_StopTextInput";
+    fn clear_composition(window: u64) -> bool = "SDL_ClearComposition";
+    fn set_text_input_area(window: u64, @ptr rect: [i32], cursor: i32) -> bool = "SDL_SetTextInputArea";
+    fn capture_mouse(on: bool) -> bool = "SDL_CaptureMouse";
+    fn set_window_mouse_grab(window: u64, on: bool) -> bool = "SDL_SetWindowMouseGrab";
+    fn set_window_relative_mouse_mode(window: u64, on: bool) -> bool = "SDL_SetWindowRelativeMouseMode";
+    fn get_touch_device_type(device: u64) -> i32 = "SDL_GetTouchDeviceType";
+
+    fn create_system_cursor(id: i32) -> u64 = "SDL_CreateSystemCursor";
+    fn get_default_cursor() -> u64 = "SDL_GetDefaultCursor";
+    fn create_color_cursor(surface: u64, hot_x: i32, hot_y: i32) -> u64 = "SDL_CreateColorCursor";
+    fn destroy_cursor(cursor: u64) = "SDL_DestroyCursor";
+    fn set_cursor(cursor: u64) -> bool = "SDL_SetCursor";
+    fn show_cursor() -> bool = "SDL_ShowCursor";
+    fn hide_cursor() -> bool = "SDL_HideCursor";
+    fn create_surface(w: i32, h: i32, format: u32) -> u64 = "SDL_CreateSurface";
+    fn create_surface_from(w: i32, h: i32, format: u32, @ptr pixels: [u8], pitch: i32) -> u64 = "SDL_CreateSurfaceFrom";
+    fn duplicate_surface(surface: u64) -> u64 = "SDL_DuplicateSurface";
+    fn convert_surface(surface: u64, format: u32) -> u64 = "SDL_ConvertSurface";
+    fn add_surface_alternate(surface: u64, image: u64) -> bool = "SDL_AddSurfaceAlternateImage";
+    fn destroy_surface(surface: u64) = "SDL_DestroySurface";
+
+    fn set_clipboard_text(text: std.ffi.CStr) -> bool = "SDL_SetClipboardText";
+    fn get_clipboard_text() -> u64 = "SDL_GetClipboardText";
+    fn set_clipboard_data(
+        provide: std.ffi.CFn<fn(u64, u64, u64) -> u64>,
+        cleanup: std.ffi.CFn<fn(u64) -> ()>,
+        userdata: u64,
+        @ptr mimes: [u64],
+        count: std.ffi.CSize,
+    ) -> bool = "SDL_SetClipboardData";
+    fn clear_clipboard_data() -> bool = "SDL_ClearClipboardData";
+    fn get_clipboard_data(mime: std.ffi.CStr, mut size: std.ffi.CSize) -> u64 = "SDL_GetClipboardData";
+    fn has_clipboard_data(mime: std.ffi.CStr) -> bool = "SDL_HasClipboardData";
+    fn get_clipboard_mime_types(mut count: std.ffi.CSize) -> u64 = "SDL_GetClipboardMimeTypes";
+    fn set_primary_selection_text(text: std.ffi.CStr) -> bool = "SDL_SetPrimarySelectionText";
+    fn get_primary_selection_text() -> u64 = "SDL_GetPrimarySelectionText";
+
+    fn show_file_dialog(kind: i32, done: std.ffi.CFn<fn(u64, u64, i32) -> ()>, userdata: u64, props: u32) = "SDL_ShowFileDialogWithProperties";
+    fn show_message_box(@ptr data: [u64], mut button: i32) -> bool = "SDL_ShowMessageBox";
+    fn open_url(url: std.ffi.CStr) -> bool = "SDL_OpenURL";
+    fn get_user_folder(folder: i32) -> Option<std.ffi.CStr> = "SDL_GetUserFolder";
+    fn get_base_path() -> Option<std.ffi.CStr> = "SDL_GetBasePath";
+
+    @c_symbol("platform_dialog_done")
+    fn dialog_done_hook() -> std.ffi.CFn<fn(u64, u64, i32) -> ()>;
+    @c_symbol("platform_clip_provide")
+    fn clip_provide_hook() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>;
+    @c_symbol("platform_clip_cleanup")
+    fn clip_cleanup_hook() -> std.ffi.CFn<fn(u64) -> ()>;
+
+    @target(os: "windows")
+    fn win_open(owner: u64) -> i32 = "OpenClipboard";
+    @target(os: "windows")
+    fn win_close() -> i32 = "CloseClipboard";
+    @target(os: "windows")
+    fn win_empty() -> i32 = "EmptyClipboard";
+    @target(os: "windows")
+    fn win_set(format: u32, memory: u64) -> u64 = "SetClipboardData";
+    @target(os: "windows")
+    fn win_get(format: u32) -> u64 = "GetClipboardData";
+    @target(os: "windows")
+    fn win_has(format: u32) -> i32 = "IsClipboardFormatAvailable";
+    @target(os: "windows")
+    fn win_register(@ptr name: [u16]) -> u32 = "RegisterClipboardFormatW";
+    @target(os: "windows")
+    fn win_next(format: u32) -> u32 = "EnumClipboardFormats";
+    @target(os: "windows")
+    fn win_name(format: u32, @ptr mut out: [u16], capacity: i32) -> i32 = "GetClipboardFormatNameW";
+    @target(os: "windows")
+    fn win_alloc(flags: u32, size: u64) -> u64 = "GlobalAlloc";
+    @target(os: "windows")
+    fn win_free(memory: u64) -> u64 = "GlobalFree";
+    @target(os: "windows")
+    fn win_lock(memory: u64) -> u64 = "GlobalLock";
+    @target(os: "windows")
+    fn win_unlock(memory: u64) -> i32 = "GlobalUnlock";
+    @target(os: "windows")
+    fn win_size(memory: u64) -> u64 = "GlobalSize";
+}

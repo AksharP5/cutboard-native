@@ -1,0 +1,347 @@
+/// Compares constructors, mutation, order keys and scene operations with upstream: `oracle/model_scene.ts`.
+namespace model
+
+/// Any JSON without its whitespace.
+fn compact(text: str) -> str {
+    let v = std.json.Value.parse(text) ?? .Null
+    v.encode()
+}
+
+fn element_text(e: Element) -> str {
+    let out = std.bytes.Bytes.new()
+    let w = ElementWriter.new()
+    w.push(mut out, e, 0)
+    compact(out.into_str() ?? "")
+}
+
+fn opt_u32(v: std.json.Value) -> Option<u32> {
+    match v.as_u64() {
+        .Some(n) => .Some(n.to_u32())
+        .None => .None
+    }
+}
+
+fn construct(name: str, move opts: Element, size: std.json.Value, base_height: Option<f64>, seed: Option<u32>, mut env: Env) -> Element {
+    match name {
+        "newElement" => new_element(move opts, mut env, seed)
+        "newStickyNoteElement" => new_sticky_note_element(move opts, mut env, base_height, seed)
+        "newEmbeddableElement" => new_embeddable_element(move opts, mut env, seed)
+        "newIframeElement" => new_iframe_element(move opts, mut env, seed)
+        "newFrameElement" => new_frame_element(move opts, mut env, seed)
+        "newMagicFrameElement" => new_magic_frame_element(move opts, mut env, seed)
+        "newTextElement" => {
+            let measured = geo.Size { width: num_at(size, 0), height: num_at(size, 1) }
+            new_text_element(move opts, measured, mut env, seed)
+        }
+        "newFreeDrawElement" => new_free_draw_element(move opts, mut env, seed)
+        "newLinearElement" => new_linear_element(move opts, mut env, seed)
+        "newArrowElement" => new_arrow_element(move opts, mut env, seed)
+        _ => new_image_element(move opts, mut env, seed)
+    }
+}
+
+test "constructors build the elements upstream builds" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        let cases = field(fixture("scene"), "constructed")
+        let ok = true
+        assert cases.len() > 300
+        for i in 0..cases.len() {
+            let c = item(cases, i)
+            let env = Env.for_tests((i + 1).to_u32())
+            let opts = read_element(text_at(c, 1))?
+            let e = construct(text_at(c, 0), move opts, item(c, 4), item(c, 3).as_f64(), opt_u32(item(c, 2)), mut env)
+            if !same("${text_at(c, 0)} ${text_at(c, 1)}", element_text(e), text_at(c, 5)) { ok = false }
+        }
+        assert ok
+    }
+}
+
+/// The update a JSON object of properties stands for.
+fn read_update(text: str, ty: ElementType) -> ElementUpdate fails { std.json.Bad } {
+    let u = ElementUpdate {}
+    if text == "{}" { return u }
+    let e = read_element("{\"type\":\"${ty.name()}\",${text[1..text.len()]}")?
+    for key in e.keys {
+        match key {
+            KEY_X => u.x = .Some(e.x)
+            KEY_Y => u.y = .Some(e.y)
+            KEY_WIDTH => u.width = .Some(e.width)
+            KEY_ANGLE => u.angle = .Some(e.angle)
+            KEY_STROKE_COLOR => u.stroke_color = .Some(e.stroke_color.clone())
+            KEY_GROUP_IDS => u.group_ids = .Some(e.group_ids.clone())
+            KEY_FRAME_ID => u.frame_id = .Some(e.frame_id.clone())
+            KEY_ROUNDNESS => u.roundness = .Some(e.roundness)
+            KEY_BOUND_ELEMENTS => u.bound_elements = .Some(e.bound_elements.clone())
+            KEY_LINK => u.link = .Some(e.link.clone())
+            KEY_LOCKED => u.locked = .Some(e.locked)
+            KEY_VERSION => u.version = .Some(e.version)
+            KEY_VERSION_NONCE => u.version_nonce = .Some(e.version_nonce)
+            KEY_IS_DELETED => u.is_deleted = .Some(e.is_deleted)
+            KEY_SEED => u.seed = .Some(e.seed)
+            KEY_INDEX => u.index = .Some(e.index.clone())
+            KEY_CUSTOM_DATA => u.custom_data = .Some(e.custom_data.clone())
+            KEY_POINTS => u.points = .Some(e.points.clone())
+            KEY_SCALE => u.scale = .Some(e.scale)
+            KEY_CROP => u.crop = .Some(e.crop)
+            KEY_TEXT => u.text = .Some(e.text.clone())
+            KEY_LABEL_POSITION => u.label_position = .Some(e.label_position)
+            KEY_FONT_FAMILY => u.font_family = .Some(e.font_family.clone())
+            KEY_PRESSURES => u.pressures = .Some(e.pressures.clone())
+            KEY_STROKE_OPTIONS => {
+                u.stroke_variability = .Some(e.stroke_variability)
+                u.streamline = .Some(e.streamline)
+            }
+            KEY_START_BINDING => u.start_binding = .Some(e.start_binding.clone())
+            KEY_END_ARROWHEAD => u.end_arrowhead = .Some(e.end_arrowhead)
+            KEY_ARC => u.arc = .Some(e.arc)
+            _ => {}
+        }
+    }
+    u
+}
+
+test "mutateElement and newElementWith change and count versions as upstream does" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        let all = fixture("scene")
+        let made = field(all, "constructed")
+        let cases = field(all, "mutated")
+        let ok = true
+        assert cases.len() > 200
+        for i in 0..cases.len() {
+            let c = item(cases, i)
+            let source = text_at(item(made, item(c, 0).as_u64() ?? 0), 5)
+            let one = read_element(source)?
+            let two = one.clone()
+            let env = Env.for_tests(9)
+            let changed = mutate_element(mut one, read_update(text_at(c, 1), one.ty)?, mut env)
+            if !same("mutate ${text_at(c, 1)}", element_text(one), text_at(c, 2)) { ok = false }
+            if changed == (text_at(c, 2) == source) { ok = false }
+            env.reseed(9)
+            let _ = new_element_with(mut two, read_update(text_at(c, 1), one.ty)?, mut env, flag_at(c, 3))
+            if !same("with ${text_at(c, 1)}", element_text(two), text_at(c, 4)) { ok = false }
+        }
+        assert ok
+    }
+}
+
+test "order keys match upstream's" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        let all = fixture("scene")
+        let cases = field(all, "keyPairs")
+        let ok = true
+        assert cases.len() > 800
+        for i in 0..cases.len() {
+            let c = item(cases, i)
+            let label = "${item(c, 0).encode()} .. ${item(c, 1).encode()}"
+            let got = generate_n_keys_between(opt_text_at(c, 0), opt_text_at(c, 1), item(c, 2).as_u64() ?? 0) ?? {
+                if !item(c, 3).is_null() { ok = same(label, "fails", item(c, 3).encode()) }
+                continue
+            }
+            if !same(label, std.json.encode(got), item(c, 3).encode()) { ok = false }
+        }
+        assert ok
+    }
+}
+
+fn indexed_elements(v: std.json.Value) -> Vec<Element> {
+    let out: Vec<Element> = []
+    for i in 0..v.len() { out.push(Element { id: text_at(item(v, i), 0), index: opt_text_at(item(v, i), 1) }) }
+    out
+}
+
+fn synced_text(elements: Vec<Element>) -> str {
+    let rows: Vec<str> = []
+    for e in elements { rows.push("[\"${e.index ?? ""}\",${e.version},${e.version_nonce}]") }
+    "[${std.text.join(rows, ",")}]"
+}
+
+test "repairing indices replaces the ones upstream replaces" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        let all = fixture("scene")
+        let cases = field(all, "syncs")
+        let ok = true
+        assert cases.len() == 400
+        for i in 0..cases.len() {
+            let c = item(cases, i)
+            let elements = indexed_elements(item(c, 0))
+            let env = Env.for_tests(3)
+            try { try_sync_invalid_indices(mut elements, mut env)? } catch { InvalidIndex {} => { ok = false } }
+            if !same("invalid ${item(c, 0).encode()}", synced_text(elements), item(c, 2).encode()) { ok = false }
+            assert are_indices_valid(elements.view_of())
+            let moved: Set<str> = Set.new()
+            for m in 0..item(c, 1).len() { moved.insert(text_at(item(c, 1), m)) }
+            let others = indexed_elements(item(c, 0))
+            env.reseed(3)
+            sync_moved_indices(mut others, moved, mut env)
+            if !same("moved ${item(c, 1).encode()} ${item(c, 0).encode()}", synced_text(others), item(c, 3).encode()) { ok = false }
+        }
+        let sorted = field(all, "sorted")
+        for i in 0..sorted.len() {
+            let elements = indexed_elements(item(item(sorted, i), 0))
+            order_by_fractional_index(mut elements)
+            let ids: Vec<str> = [e.id.clone() for e in elements]
+            if !same("sorted", std.json.encode(ids), item(item(sorted, i), 1).encode()) { ok = false }
+        }
+        assert ok
+    }
+}
+
+fn ids_at(scene: Scene, positions: [u64]) -> str {
+    let ids: Vec<str> = [scene.elements[i].id.clone() for i in positions]
+    std.json.encode(ids)
+}
+
+fn id_of(e: Option<view Element>) -> str { if e is .Some(x) { x.id.clone() } else { "" } }
+
+fn elements_of(text: str) -> Vec<Element> {
+    let v = std.json.Value.parse(text) ?? .Null
+    let out: Vec<Element> = []
+    for i in 0..v.len() { out.push(read_element(item(v, i).encode()) ?? Element {}) }
+    out
+}
+
+test "scene lookups, selection, insertion and order match upstream" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        let cases = field(fixture("scene"), "scenes")
+        let ok = true
+        assert cases.len() == 60
+        for i in 0..cases.len() {
+            let c = item(cases, i)
+            let input = field(c, "input").as_str() ?? ""
+            let elements = elements_of(input)
+            let scene = Scene.new(elements.clone())
+            scene.replace_all_elements(elements.clone())
+            let indices: Vec<str> = [e.index.clone() ?? "" for e in scene.elements]
+            ok = same("indices", std.json.encode(indices), field(c, "indices").encode()) && ok
+            let selected: Set<str> = Set.new()
+            for s in 0..field(c, "selected").len() { selected.insert(text_at(field(c, "selected"), s)) }
+            let cache = SelectedElements.new()
+            for bits in 0..8u64 {
+                let options = SelectionOptions { include_bound_text_element: bits & 1 == 1, include_elements_in_frames: bits & 2 == 2 }
+                let got = ids_at(scene, cache.get(scene, selected, options))
+                ok = same("selected $bits", got, item(field(c, "selections"), bits & 3).encode()) && ok
+            }
+            for k in 0..scene.elements.len() {
+                let want = item(field(c, "lookups"), k)
+                let e = scene.elements[k]
+                ok = same("container", id_of(scene.get_container_element(e)), text_at(want, 0)) && ok
+                ok = same("bound text", id_of(scene.get_bound_text_element(e)), text_at(want, 1)) && ok
+                assert should_ignore_element_from_selection(e) == flag_at(field(c, "ignored"), k)
+            }
+            ok = same("frames", ids_at(scene, scene.get_non_deleted_frames_likes()), field(c, "frames").encode()) && ok
+            ok = same("group", ids_at(scene, scene.get_elements_from_id("g1")), field(c, "group").encode()) && ok
+            let live: Vec<u64> = [k for k in 0..scene.elements.len() if !scene.elements[k].is_deleted]
+            ok = same("excluded", ids_at(scene, exclude_elements_in_frames_from_selection(scene, live)), field(c, "excluded").encode()) && ok
+            let raw = Scene.new(move elements)
+            let all: Vec<u64> = [k for k in 0..raw.elements.len()]
+            ok = same("order", ids_at(raw, normalize_element_order(raw.elements)), field(c, "order").encode()) && ok
+            ok = same("bound order", ids_at(raw, normalize_bound_elements_order(raw.elements, all)), field(c, "bound").encode()) && ok
+            assert hash_elements_version(raw.elements).to_u64() == (field(c, "hash").as_u64() ?? 0)
+            assert get_scene_version(raw.elements) == (field(c, "version").as_u64() ?? 0)
+            scene.insert_elements_at_index([Element { id: "new1" }, Element { id: "new2" }], field(c, "at").as_u64())
+            let rows: Vec<str> = ["[\"${e.id}\",\"${e.index ?? ""}\"]" for e in scene.elements]
+            ok = same("inserted", "[${std.text.join(rows, ",")}]", field(c, "inserted").encode()) && ok
+            assert id_of(scene.get("new2")) == "new2" && are_indices_valid(scene.elements)
+        }
+        let strings = field(fixture("scene"), "strings")
+        for i in 0..strings.len() {
+            assert hash_string(text_at(item(strings, i), 0)).to_u64() == (item(item(strings, i), 1).as_u64() ?? 0)
+        }
+        assert ok
+    }
+}
+
+fn pretty(v: std.json.Value) -> str {
+    let out = std.bytes.Bytes.new()
+    push_js_value(mut out, v, 0)
+    out.into_str() ?? ""
+}
+
+fn set_of(move ids: Vec<str>) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for id in ids { out.insert(id.clone()) }
+    out
+}
+
+test "saved app state has upstream's keys, order and defaults" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        let want = field(fixture("scene"), "appState")
+        let s = AppState {}
+        let ok = same("default export", pretty(s.clean_for_export()), field(want, "defaultExport").as_str() ?? "")
+        ok = same("default local", pretty(s.clear_for_local_storage()), field(want, "defaultLocal").as_str() ?? "") && ok
+        s.theme = .Dark
+        s.current_item_end_arrowhead = .None
+        s.current_item_start_arrowhead = .Some(.CircleOutline)
+        s.current_item_font_family = .Custom("google:Roboto")
+        s.current_item_opacity = 42.5
+        s.active_tool = ActiveTool { ty: .Eraser, locked: true, from_selection: true, last_active_tool: .Some(.Lasso) }
+        s.preferred_selection_tool = PreferredSelectionTool { lasso: true, initialized: true }
+        s.name = .Some("Drawing \"1\"")
+        s.open_menu = .Some(.Canvas)
+        s.open_sidebar = .Some(OpenSidebar { tab: .Some(.Search) })
+        s.selected_element_ids = set_of(["b", "a", "7"])
+        s.previous_selected_element_ids = set_of(["b"])
+        s.selected_group_ids = set_of(["g"])
+        s.editing_group_id = .Some("g")
+        s.scroll_x = -12.25
+        s.scroll_y = 1e-7
+        s.zoom = 1.1
+        s.stats = Stats { open: true, panels: 1 }
+        s.grid_size = 25.0
+        s.grid_mode_enabled = true
+        s.view_background_color = "#f8f9fa"
+        s.locked_multi_selections = set_of(["z", "3", "1"])
+        s.bind_mode = .Inside
+        s.box_selection_mode = .Overlap
+        s.input_device = .Trackpad
+        s.current_item_roundness = .Sharp
+        s.current_item_arrow_type = .Elbow
+        s.current_item_stroke_width_key = .Bold
+        s.color_top_picks.element_stroke = .Some(["#000", "#fff"])
+        s.color_top_picks.bucket_fill = .Some([])
+        s.font_top_picks = .Some([.BuiltIn(5), .Custom("google:Roboto")])
+        s.export_scale = 2.0
+        s.export_file_type = .Svg
+        s.last_pointer_down_with = .Touch
+        s.cursor_button = .Down
+        s.binding_preference = .Disabled
+        ok = same("edited export", pretty(s.clean_for_export()), field(want, "editedExport").as_str() ?? "") && ok
+        ok = same("edited local", pretty(s.clear_for_local_storage()), field(want, "editedLocal").as_str() ?? "") && ok
+        assert ok
+    }
+}
+
+test "tools and export scales follow upstream" {
+    provide { std.sys.SystemFs } {
+        let all = field(fixture("scene"), "appState")
+        let tools = field(all, "tools")
+        for i in 0..tools.len() {
+            let c = item(tools, i)
+            let ty = std.json.decode<ToolType>(item(c, 0).encode())?
+            let k = item(c, 1).as_u64() ?? 0
+            let current = ActiveTool { ty: .Text, locked: k % 2 == 0, from_selection: true, last_active_tool: if k > 1 { .Some(.Line) } else { .None } }
+            let options = ToolOptions { locked: if k == 1 { .Some(true) } else { .None }, from_selection: k == 2, last_active_tool: if k == 3 { .Some(.None) } else { .None } }
+            let next = update_active_tool(current, ty, options)
+            assert next.ty == std.json.decode<ToolType>(item(c, 2).encode())?
+            assert next.locked == flag_at(c, 3) && next.from_selection == flag_at(c, 4)
+            assert next.last_active_tool == (if item(c, 5).is_null() { .None } else { .Some(std.json.decode<ToolType>(item(c, 5).encode())?) })
+            assert is_selection_like_tool(ty) == flag_at(c, 6)
+        }
+        let scales = field(all, "scales")
+        for i in 0..scales.len() {
+            let c = item(scales, i)
+            let want: Vec<f64> = [num_at(item(c, 2), k) for k in 0..item(c, 2).len()]
+            assert get_export_scales(item(c, 0).as_f64(), item(c, 1).as_f64()) == want
+        }
+        let ratios = field(all, "ratios")
+        for i in 0..ratios.len() {
+            let c = item(ratios, i)
+            assert get_device_export_scale(item(c, 0).as_f64() ?? std.f64.INFINITY) == item(c, 1).as_f64()
+        }
+    }
+}
+
+test "viewport and scene coordinates are inverses" {
+    let s = AppState { zoom: 2.0, scroll_x: 10.0, scroll_y: -5.0, offset_left: 4.0, offset_top: 6.0 }
+    assert s.to_scene(24.0, 26.0) == geo.pt(0.0, 15.0) && s.to_viewport(0.0, 15.0) == geo.pt(24.0, 26.0)
+}

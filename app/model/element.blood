@@ -1,6 +1,6 @@
 /// The element record. Blood copies enum payloads out of a `match`, so an element is one flat struct with a type
 /// tag, which also keeps ports line-for-line close to upstream. A field that belongs to other types keeps its
-/// default and is never serialized; `model.json` owns which keys each type writes.
+/// default and is never serialized; `keys.blood` owns which keys each type writes.
 namespace model
 
 @derive(Copy, Eq, Hash, Show)
@@ -56,7 +56,18 @@ pub enum Arrowhead {
 pub enum FontFamily { BuiltIn(u32), Custom(str) }
 
 @derive(Copy, Eq, Show) pub enum BoundType { Arrow, Text }
-@derive(Eq, Show) pub struct BoundElement { pub id: str, pub ty: BoundType }
+
+@derive(Show)
+pub struct BoundElement {
+    pub id: str
+    pub ty: BoundType
+    /// Whether the document writes `type` before `id`. Not part of equality.
+    pub type_first: bool = false
+}
+
+impl Eq for BoundElement {
+    fn eq(a: Self, b: Self) -> bool { a.ty == b.ty && a.id == b.id }
+}
 
 /// The drawn wedge of an ellipse, in the ellipse's parametric angles.
 @derive(Copy, Eq, Show) pub struct EllipseArc { pub start: f64, pub sweep: f64 }
@@ -71,8 +82,24 @@ pub struct ImageCrop {
     pub natural_height: f64
 }
 
-@derive(Eq, Show)
-pub struct Binding { pub element_id: str, pub fixed_point: geo.Point, pub mode: BindMode }
+/// Property order of a binding in the document; upstream writes all three.
+@derive(Copy, Eq, Show)
+pub enum BindingOrder { ElementModePoint, ElementPointMode, ModeElementPoint }
+
+@derive(Show)
+pub struct Binding {
+    pub element_id: str
+    pub fixed_point: geo.Point
+    pub mode: BindMode
+    /// Not part of equality.
+    pub order: BindingOrder = .ElementModePoint
+}
+
+impl Eq for Binding {
+    fn eq(a: Self, b: Self) -> bool {
+        a.mode == b.mode && a.fixed_point == b.fixed_point && a.element_id == b.element_id
+    }
+}
 
 @derive(Copy, Eq, Show)
 pub struct FixedSegment { pub start: geo.Point, pub end: geo.Point, pub index: u64 }
@@ -80,6 +107,11 @@ pub struct FixedSegment { pub start: geo.Point, pub end: geo.Point, pub index: u
 /// A property this version does not know, kept so that saving never drops it.
 @derive(Eq)
 pub struct Extra { pub key: str, pub value: std.json.Value }
+
+/// A known property whose JSON the typed field cannot reproduce (an unknown enum value, a nested unknown property,
+/// a number out of range). `value` is written back for as long as the typed field still encodes to `typed`.
+@derive(Eq)
+pub struct RawField { pub key: u8, pub value: std.json.Value, pub typed: str }
 
 pub struct Element {
     pub id: str = ""
@@ -160,10 +192,14 @@ pub struct Element {
     // freedraw
     pub pressures: Vec<f64> = []
     pub simulate_pressure: bool = true
-    pub stroke_variability: StrokeVariability = .Constant
+    pub stroke_variability: StrokeVariability = .Variable
     pub streamline: f64 = 0.5
 
     pub extra: Vec<Extra> = []
+
+    /// The document's property order (`KEY_*`); empty means the order a new element is created in.
+    pub keys: Vec<u8> = []
+    pub raw_fields: Vec<RawField> = []
 }
 
 pub fn Element.bounds_unrotated(e: Element) -> geo.Bounds {

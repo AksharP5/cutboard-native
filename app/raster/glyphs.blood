@@ -1,0 +1,134 @@
+/// Glyph masks for small upright text and outlines for everything else, kept between frames.
+namespace raster
+
+/// Text up to this many device pixels per em is drawn from cached masks.
+priv const MASK_SIZE: f64 = 64.0
+/// Horizontal positions a mask is made for within a pixel.
+priv const SUBPIXELS: f64 = 4.0
+/// The cache starts over once masks take this much.
+priv const MASK_BYTES: u64 = 24 * 1024 * 1024
+
+@derive(Copy)
+priv struct Outline { path: PathRec, bounds: geo.Bounds, blank: bool }
+
+/// `left` and `top` place the mask relative to the glyph's origin pixel. Rows are `w` bytes.
+@derive(Copy)
+priv struct Mask { at: u32, w: i32, h: i32, left: i32, top: i32 }
+
+/// The masks of one font at one size: a page per 64 glyphs that occur, with `SUBPIXELS` entries per glyph.
+priv struct Strike { font: u32, size: f64, pages: Vec<u32> = [] }
+
+priv const PAGE_GLYPHS: u32 = 64
+
+priv struct GlyphCache {
+    strikes: Vec<Strike> = []
+    slots: Vec<u32> = []
+    masks: Vec<Mask> = []
+    bytes: Vec<u8> = []
+    outlines: Vec<Outline> = []
+    outline_ids: Map<u64, u32> = Map.new()
+    units: Vec<(u32, f64)> = []
+    verbs: Vec<u8> = []
+    points: Vec<geo.Point> = []
+    sink: Sink = Sink {}
+    cover: Cover = Cover {}
+}
+
+priv fn glyph_cache_trim(mut g: GlyphCache) {
+    if g.bytes.len() < MASK_BYTES { return }
+    g.strikes.clear()
+    g.slots.clear()
+    g.masks.clear()
+    g.bytes.clear()
+}
+
+priv fn em_size<G: GlyphSource>(mut g: GlyphCache, source: G, font: u32) -> f64 {
+    for (id, em) in g.units { if id == font { return em } }
+    let em = source.units_per_em(font)
+    g.units.push((font, em))
+    em
+}
+
+priv fn outline_id<G: GlyphSource>(mut g: GlyphCache, source: G, font: u32, glyph: u32) -> u32 {
+    let key = (font.to_u64() << 32) | glyph.to_u64()
+    if g.outline_ids.get_cloned(key) is .Some(id) { return id }
+    let holder = List.new()
+    let path = source.outline(font, glyph)
+    let id = g.outlines.len().to_u32()
+    match add_path(mut holder, path) {
+        .None => g.outlines.push(Outline { path: PathRec { verbs: 0, verbs_end: 0, points: 0, points_end: 0 }, bounds: geo.Bounds {}, blank: true })
+        .Some((_, bounds)) => {
+            let verbs = g.verbs.len().to_u32()
+            let points = g.points.len().to_u32()
+            g.verbs.append_copy(holder.verbs)
+            g.points.append_copy(holder.points)
+            g.outlines.push(Outline {
+                path: PathRec { verbs, verbs_end: g.verbs.len().to_u32(), points, points_end: g.points.len().to_u32() }
+                bounds
+                blank: false
+            })
+        }
+    }
+    g.outline_ids.insert(key, id)
+    id
+}
+
+priv fn strike_id(mut g: GlyphCache, font: u32, size: f64) -> u32 {
+    for i in 0..g.strikes.len() {
+        if g.strikes[i].font == font && g.strikes[i].size == size { return i.to_u32() }
+    }
+    g.strikes.push(Strike { font, size })
+    (g.strikes.len() - 1).to_u32()
+}
+
+/// The mask of `glyph` in a strike, `step` quarter pixels right of the origin. `NONE` for blanks.
+priv fn mask_id<G: GlyphSource>(mut g: GlyphCache, source: G, strike: u32, glyph: u32, step: u32) -> u32 {
+    let page = (glyph / PAGE_GLYPHS).to_u64()
+    while g.strikes[strike].pages.len() <= page { g.strikes[strike].pages.push(NONE) }
+    if g.strikes[strike].pages[page] == NONE {
+        g.strikes[strike].pages[page] = g.slots.len().to_u32()
+        for _ in 0..PAGE_GLYPHS * SUBPIXELS.to_u32() { g.slots.push(UNSEEN) }
+    }
+    let slot = g.strikes[strike].pages[page] + glyph % PAGE_GLYPHS * SUBPIXELS.to_u32() + step
+    let known = g.slots[slot]
+    if known != UNSEEN { return known }
+    let id = make_mask(mut g, source, strike, glyph, step)
+    g.slots[slot] = id
+    id
+}
+
+priv const UNSEEN: u32 = 0xffff_fffe
+
+priv fn make_mask<G: GlyphSource>(mut g: GlyphCache, source: G, strike: u32, glyph: u32, step: u32) -> u32 {
+    let font = g.strikes[strike].font
+    let o = g.outlines[outline_id(mut g, source, font, glyph)]
+    if o.blank { return NONE }
+    let k = g.strikes[strike].size / em_size(mut g, source, font)
+    let shift = step.to_f64() / SUBPIXELS
+    let left = std.f64.floor(o.bounds.x1 * k + shift).to_i32()
+    let top = std.f64.floor(-o.bounds.y2 * k).to_i32()
+    let w = std.f64.ceil(o.bounds.x2 * k + shift).to_i32() - left
+    let h = std.f64.ceil(-o.bounds.y1 * k).to_i32() - top
+    if w <= 0 || h <= 0 || w > 1024 || h > 1024 { return NONE }
+    let m = geo.Affine { a: k, d: -k, e: shift - left.to_f64(), f: -top.to_f64() }
+    sink_reset(mut g.sink, w, h)
+    fill_path(mut g.sink, g.verbs.view_of()[o.path.verbs.to_u64()..o.path.verbs_end.to_u64()], g.points.view_of()[o.path.points.to_u64()..o.path.points_end.to_u64()], m)
+    cover_reserve(mut g.cover, w)
+    let at = g.bytes.len()
+    g.bytes.append_copy(Vec.filled<u8>(w.to_u64() * h.to_u64(), 0))
+    let row: Vec<u8> = Vec.filled<u8>(g.cover.stride, 0)
+    let top_row: i32 = 0
+    while top_row < h {
+        let rows = std.num.min(h - top_row, BAND)
+        let base = top_row << FX
+        cover_edges(mut g.cover, g.sink.edges, base, base, (top_row + rows) << FX)
+        for y in 0..rows {
+            resolve_bytes(mut row.slice_mut(0, g.cover.stride), mut g.cover, y, 0, w + 2, 0, w, .NonZero)
+            let to = at + ((top_row + y) * w).to_u64()
+            let _ = std.slice.copy_bytes(mut g.bytes.slice_mut(to, to + w.to_u64()), row.view_of()[0..w.to_u64()])
+        }
+        top_row += rows
+    }
+    g.masks.push(Mask { at: at.to_u32(), w, h, left, top })
+    (g.masks.len() - 1).to_u32()
+}

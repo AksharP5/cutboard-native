@@ -1,0 +1,167 @@
+/// Bounds, outlines, hit tests, distances and paths against `oracle/shape-geometry.ts`.
+namespace shape
+
+fn coords_out(c: Coords, mut g: Got) {
+    g.bounds(c.bounds())
+    g.point(c.center())
+}
+
+/// Every ninth of `count` indexes, after the count.
+fn sampled(count: u64, from: u64, mut g: Got) -> Vec<u64> {
+    g.num(count.to_f64())
+    [i for i in 0..count if i % 9 == from]
+}
+
+fn curve_out(c: geo.Curve, mut g: Got) { g.points([c.a, c.b, c.c, c.d]) }
+
+fn evaluate_geometry(name: str, i: u64, scene: model.Scene, mut a: Args, mut g: Got) -> bool {
+    let e = scene.elements[i]
+    match name {
+        "getElementAbsoluteCoords" => coords_out(get_element_absolute_coords(e, scene), mut g)
+        "getElementAbsoluteCoordsWithText" => coords_out(get_element_absolute_coords(e, scene, true), mut g)
+        "getElementBounds" => {
+            g.bounds(get_element_bounds(e, scene))
+            let cache = BoundsCache.new()
+            assert cache.bounds(scene, i) == get_element_bounds(e, scene) && cache.bounds(scene, i) == get_element_bounds(e, scene)
+        }
+        "getElementBoundsNonRotated" => g.bounds(get_element_bounds(e, scene, true))
+        "getElementVisibleBounds" => g.bounds(get_element_visible_bounds(e, scene))
+        "elementCenterPoint" => g.point(element_center_point(e, scene))
+        "getSelectionBoxShape" => g.points(get_selection_box_shape(e, scene, a.num())[..])
+        "aabbForElement" => {
+            let offset = Offsets { top: a.num(), right: a.num(), bottom: a.num(), left: a.num() }
+            g.bounds(aabb_for_element(e, scene, offset))
+        }
+        "getResizedElementAbsoluteCoords" => {
+            let size = a.point()
+            g.bounds(get_resized_element_absolute_coords(e, size.x, size.y, a.num() == 1.0))
+        }
+        "getElementLineSegments" => {
+            let segments = get_element_line_segments(e, scene)
+            for k in sampled(segments.len(), a.num().to_u64(), mut g) { g.line(segments[k]) }
+        }
+        "shouldTestInside" => g.flag(should_test_inside(e))
+        "deconstructLinearOrFreeDrawElement" => {
+            let o = deconstruct_linear_or_free_draw_element(e)
+            let from = a.num().to_u64()
+            for k in sampled(o.lines.len(), from, mut g) { g.line(o.lines[k]) }
+            for k in sampled(o.curves.len(), from, mut g) { curve_out(o.curves[k], mut g) }
+        }
+        "getElementPointsCoords" => g.bounds(get_element_points_coords(e, [geo.pt(3.0, 4.0), geo.pt(50.0, 90.0), geo.pt(-20.0, 11.0)]))
+        "getPointsGlobalCoordinates" => g.points(get_points_global_coordinates(e))
+        "getPointAtIndexGlobalCoordinates" => g.point(get_point_at_index_global_coordinates(e, a.num().to_i64()))
+        "getPathLength" => g.num(get_path_length(e))
+        "getPathParameterAtPoint" => {
+            if get_path_parameter_at_point(e, a.point()) is .Some(t) { g.num(t) }
+        }
+        "getPointAtPathParameter" => {
+            if get_point_at_path_parameter(e, a.num()) is .Some(p) { g.point(p) }
+        }
+        "getSegmentMidPoint" => g.point(get_segment_mid_point(e, a.num().to_u64()))
+        "getBoundTextElementCenter" => g.point(get_bound_text_element_center(e))
+        "getBoundTextElementPosition" => g.point(get_bound_text_element_position(e, scene.elements[a.num().to_u64()]))
+        "hitElementItself" => {
+            let p = a.point()
+            let threshold = a.num()
+            let cache = BoundsCache.new()
+            let could_be = hit_element_itself(p, e, scene, threshold, .None, true) || hit_element_bounding_box(p, e, scene, threshold)
+            assert cache.may_hit(scene, i, p, threshold) || !could_be
+            g.flag(hit_element_itself(p, e, scene, threshold))
+            g.flag(hit_element_itself(p, e, scene, threshold, .None, true))
+            g.flag(hit_element_bounding_box(p, e, scene, threshold))
+            g.flag(hit_element_bounding_box_only(p, e, scene, threshold))
+            g.flag(hit_element_bound_text(p, e, scene, threshold))
+            g.flag(is_point_in_element(p, e, scene))
+        }
+        "hitFrameName" => g.flag(hit_element_itself(a.point(), e, scene, 3.0, .Some(a.bounds())))
+        "distanceToElement" => g.num(distance_to_element(e, scene, a.point()))
+        "intersectElementWithLineSegment" | "intersectElementWithLineSegmentOnce" => {
+            let from = a.point()
+            let line = geo.line_segment(from, a.point())
+            g.points(intersect_element_with_line_segment(e, scene, line, a.num(), name == "intersectElementWithLineSegmentOnce"))
+        }
+        "getClosestPointOnEllipseArcOutline" => g.point(get_closest_point_on_ellipse_arc_outline(e, scene, a.point()))
+        "getCommonBounds" => {
+            let chosen: Vec<u64> = [x.to_u64() for x in a.nums]
+            g.bounds(get_common_bounds(scene, chosen))
+        }
+        "getDraggedElementsBounds" => {
+            let by = a.point()
+            let chosen: Vec<u64> = [a.nums[k].to_u64() for k in 2..a.nums.len()]
+            g.bounds(get_dragged_elements_bounds(scene, chosen, by))
+        }
+        _ => return false
+    }
+    true
+}
+
+fn near(list: [f64], k: u64) -> str { "${list[k..std.num.min<u64>(k + 3, list.len())].to_vec()} of ${list.len()}" }
+
+test "geometry of elements matches upstream" {
+    provide { std.sys.SystemFs } {
+        let source: str = std.sys.Fs.read_text("app/shape/fixtures/geometry.json")?
+        let doc = std.json.Cursor.new(source)
+        let scene = scene_of(doc.field("elements")?)
+        let cases = doc.field("cases")?
+        let checked: u64 = 0
+        // One case of every function that differs.
+        let failed: Map<str, str> = Map.new()
+        while cases.next_elem()? is .Some(row) {
+            let name = row.index(0)?.as_str()?
+            let at = number_of(row.index(1)?).to_u64()
+            let a = Args { nums: numbers_of(row.index(2)?) }
+            let g = Got {}
+            if !evaluate_geometry(name, at, scene, mut a, mut g) { std.test.assert_eq(name, "ported", "unknown") }
+            let want = numbers_of(row.index(3)?)
+            if first_difference(g.nums, want) is .Some(k) {
+                let e = scene.elements[at]
+                failed.insert(name.clone(), "$name[$at ${e.ty} ${e.id} args ${a.nums}] at $k: ${near(g.nums, k)} not ${near(want, k)}")
+            }
+            checked += 1
+        }
+        let report = ""
+        for message in failed.values() { report = "$report | $message" }
+        std.test.assert_msg(report == "", report)
+        assert checked > 5000
+    }
+}
+
+test "arrowheads match upstream" {
+    provide { std.sys.SystemFs } {
+        let source: str = std.sys.Fs.read_text("app/shape/fixtures/arrowheads.json")?
+        let doc = std.json.Cursor.new(source)
+        let sizes = doc.field("sizes")?
+        while sizes.next_elem()? is .Some(row) {
+            let name = row.index(0)?.as_str()?
+            let head = arrowhead_of(name)
+            let size = get_arrowhead_size(head)
+            let got = [size, get_arrowhead_angle(head, 3.0), get_arrowhead_angle(head, 14.0), get_arrowhead_angle(head, size)]
+            for k in 0..4 { std.test.assert_eq(name, got[k], number_of(row.index(k + 1)?)) }
+        }
+        let scene = scene_of(doc.field("elements")?)
+        let heads = doc.field("heads")?
+        let checked: u64 = 0
+        for e in scene.elements {
+            let .Some(rows) = heads.next_elem()? else { break }
+            let path = linear_element_outline(e)
+            while rows.next_elem()? is .Some(row) {
+                let head = arrowhead_of(text_of(row.index(1)?))
+                let end: ArrowEnd = if text_of(row.index(0)?) == "start" { .Start } else { .End }
+                let g = Got {}
+                if get_arrowhead_points(e, path, end, head, number_of(row.index(2)?)) is .Some(p) {
+                    g.point(p.tip)
+                    if head is .Circle | .CircleOutline {
+                        g.num(p.diameter)
+                    } else {
+                        g.point(p.left)
+                        if head is .Diamond | .DiamondOutline { g.point(p.opposite) }
+                        g.point(p.right)
+                    }
+                }
+                check_numbers("${e.id} $head $end", g.nums, numbers_of(row.index(3)?))
+                checked += 1
+            }
+        }
+        assert checked > 500
+    }
+}

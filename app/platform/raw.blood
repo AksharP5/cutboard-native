@@ -1,0 +1,48 @@
+/// `SDL_Event` as sixteen words, read by byte offset, and copies out of SDL's memory.
+namespace platform
+
+pub const RAW_WORDS: u64 = 16
+
+@inline
+priv fn raw_u32(e: [u64], at: u64) -> u32 { (e[at / 8] >> (at % 8 * 8)).to_u32() }
+@inline
+priv fn raw_i32(e: [u64], at: u64) -> i32 { raw_u32(e, at).to_i32() }
+@inline
+priv fn raw_u16(e: [u64], at: u64) -> u16 { (e[at / 8] >> (at % 8 * 8)).to_u16() }
+@inline
+priv fn raw_u8(e: [u64], at: u64) -> u8 { (e[at / 8] >> (at % 8 * 8)).to_u8() }
+@inline
+priv fn raw_f64(e: [u64], at: u64) -> f64 { std.f32.from_bits(raw_u32(e, at)).to_f64() }
+
+/// A NUL-terminated string SDL owns. Invalid UTF-8 becomes U+FFFD.
+priv fn read_c_str(ptr: u64) -> str needs { Sdl } {
+    if ptr == 0 { return "" }
+    std.text.from_utf8_lossy(read_bytes(ptr, Sdl.strlen(ptr).to_u64()))
+}
+
+priv fn read_bytes(ptr: u64, len: u64) -> Vec<u8> needs { Sdl } {
+    let out = Vec.filled<u8>(len, 0)
+    if ptr != 0 && len > 0 { let _ = Sdl.read_mem(mut out, ptr, std.ffi.CSize.from_u64(len)) }
+    out
+}
+
+/// A string SDL allocated for the caller.
+priv fn take_c_str(ptr: u64) -> str needs { Sdl } {
+    let text = read_c_str(ptr)
+    Sdl.free(ptr)
+    text
+}
+
+/// `s` for C, cut at the first NUL because C would stop there anyway.
+priv fn c_str(s: str) -> std.ffi.CStr needs { std.mem.Arena } {
+    let end = s.find("\0") ?? s.len()
+    std.ffi.CStr.from_str(s[0..end]) ?? c""
+}
+
+/// SDL refused something. `reason` is SDL's own message.
+@derive(Eq, Show)
+pub struct Error { pub action: str, pub reason: str }
+
+priv fn sdl_error(action: str) -> Error needs { Sdl } {
+    Error { action: action.clone(), reason: Sdl.get_error().to_str() ?? "unknown error" }
+}
