@@ -1,0 +1,73 @@
+/// Bounds kept between frames, for work that visits every element: repaints, selection boxes and pointer moves.
+namespace shape
+
+struct CachedBounds {
+    id: str = ""
+    version: u64 = 0
+    nonce: u32 = 0
+    label_version: u64 = 0
+    bounds: geo.Bounds = geo.Bounds {}
+    /// Around the element's own box as it is rotated, which hit tests start from.
+    box: geo.Bounds = geo.Bounds {}
+}
+
+/// Remembers the bounds of the lines, arrows and strokes at each scene position until their version changes; the
+/// other types cost less to compute than to look up. Keep one next to the scene.
+pub struct BoundsCache { priv entries: Vec<CachedBounds> = [] }
+
+pub fn BoundsCache.new() -> BoundsCache { BoundsCache {} }
+
+/// `get_element_bounds` of the element at a scene position.
+pub fn BoundsCache.bounds(mut c: BoundsCache, scene: model.Scene, i: u64) -> geo.Bounds {
+    let e = scene.elements[i]
+    if !is_path(e) { return get_element_bounds(e, scene) }
+    refresh(mut c, scene, i)
+    c.entries[i].bounds
+}
+
+/// Whether `hit_element_itself` and `hit_element_bounding_box` can be true, but for a frame's name. Asking this
+/// first keeps pointer moves cheap.
+pub fn BoundsCache.may_hit(mut c: BoundsCache, scene: model.Scene, i: u64, p: geo.Point, threshold: f64) -> bool {
+    let e = scene.elements[i]
+    let reach = if e.ty is .Freedraw { threshold + sketch.freedraw_max_stroke_radius(freedraw_options(e)) } else { threshold }
+    if !is_path(e) { return contains(pad(hit_box(e, scene), reach * 1.5), p) }
+    refresh(mut c, scene, i)
+    contains(pad(c.entries[i].box, reach * 1.5), p)
+}
+
+priv fn is_path(e: model.Element) -> bool { e.is_linear() || e.ty is .Freedraw }
+
+priv fn hit_box(e: model.Element, scene: model.Scene) -> geo.Bounds {
+    let b = get_element_bounds(e, scene, true)
+    if e.angle == 0.0 { return b }
+    let spin = rotation(b.center(), e.angle)
+    corner_bounds(
+        spin.apply(geo.pt(b.x1, b.y1)),
+        spin.apply(geo.pt(b.x2, b.y1)),
+        spin.apply(geo.pt(b.x2, b.y2)),
+        spin.apply(geo.pt(b.x1, b.y2))
+    )
+}
+
+priv fn refresh(mut c: BoundsCache, scene: model.Scene, i: u64) {
+    let e = scene.elements[i]
+    if c.entries.len() <= i {
+        c.entries.reserve(scene.elements.len() - c.entries.len())
+        for _ in c.entries.len()..scene.elements.len() { c.entries.push(CachedBounds {}) }
+    }
+    let label_version = if get_bound_text_element(e, scene) is .Some(label) { label.version } else { 0u64 }
+    if c.entries[i].version == e.version
+        && c.entries[i].nonce == e.version_nonce
+        && c.entries[i].label_version == label_version
+        && c.entries[i].id == e.id {
+        return
+    }
+    c.entries[i] = CachedBounds {
+        id: e.id.clone()
+        version: e.version
+        nonce: e.version_nonce
+        label_version
+        bounds: get_element_bounds(e, scene)
+        box: hit_box(e, scene)
+    }
+}

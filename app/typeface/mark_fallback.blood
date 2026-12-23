@@ -1,0 +1,146 @@
+/// Places marks by the outlines of the glyphs, for fonts that don't say where they go. Port of
+/// `hb-ot-shape-fallback.cc`.
+namespace typeface
+
+/// A glyph's box: its left edge and top, and how far it reaches right and (negative) down.
+@derive(Copy)
+pub struct Extents { left: i32, top: i32, width: i32, height: i32 }
+
+/// Bounds from the glyph's header in `glyf`; an empty glyph and a font without the table have none.
+priv fn glyph_extents(d: [u8], f: Face, glyph: u32) -> Extents {
+    let at = glyph_at(d, f, glyph)
+    if at == 0 { return Extents { left: 0, top: 0, width: 0, height: 0 } }
+    let left = int16(d, at + 2)
+    let bottom = int16(d, at + 4)
+    let right = int16(d, at + 6)
+    let top = int16(d, at + 8)
+    Extents { left, top, width: right - left, height: bottom - top }
+}
+
+/// Where a glyph's outline is in the file, 0 when it has none.
+priv fn glyph_at(d: [u8], f: Face, glyph: u32) -> u64 {
+    if glyph >= f.glyph_count || !f.glyf.exists() { return 0 }
+    let i = glyph.to_u64()
+    let start = if f.long_loca { off32(d, f.loca.at + 4 * i) } else { 2 * off16(d, f.loca.at + 2 * i) }
+    let end = if f.long_loca { off32(d, f.loca.at + 4 * i + 4) } else { 2 * off16(d, f.loca.at + 2 * i + 2) }
+    if end <= start { 0 } else { f.glyf.at + start }
+}
+
+/// Attachment classes of Unicode, 200 and up: where on its base a mark goes.
+priv fn placement_class(cp: u32, class: u32) -> u32 {
+    if class >= 200 { return class }
+    if cp & ~0xFFu32 == 0x0E00 {
+        if class == 0 {
+            match cp {
+                0x0E31 | 0x0E34 | 0x0E35 | 0x0E36 | 0x0E37 | 0x0E47 | 0x0E4C | 0x0E4D | 0x0E4E => return 232
+                0x0EB1 | 0x0EB4 | 0x0EB5 | 0x0EB6 | 0x0EB7 | 0x0EBB | 0x0ECC | 0x0ECD => return 230
+                0x0EBC => return 220
+                _ => ()
+            }
+        } else if cp == 0x0E3A {
+            return 222
+        }
+    }
+    match class {
+        22 | 15 | 16 | 17 | 23 | 18 | 19 | 20 | 21 | 24 => 220
+        14 => 200
+        12 | 25 => 230
+        13 | 10 => 214
+        11 => 230
+        28 | 29 | 31 | 32 | 27 | 35 => 230
+        30 | 33 => 220
+        36 => 230
+        3 => 220
+        107 => 232
+        118 | 129 | 132 => 220
+        122 | 131 => 230
+        _ => class
+    }
+}
+
+/// Places every mark of the run around the glyph it follows.
+priv fn place_marks(d: [u8], f: Face, mut b: Buffer) {
+    let start: u64 = 0
+    for i in 1..b.glyphs.len() + 1 {
+        if i < b.glyphs.len() && b.glyphs[i].has(IS_UNICODE_MARK) { continue }
+        for base in start..i {
+            if b.glyphs[base].has(IS_UNICODE_MARK) { continue }
+            let end = base + 1
+            while end < i && (b.glyphs[end].has(IS_UNICODE_MARK) || b.glyphs[end].has(IS_IGNORABLE)) { end += 1 }
+            if end > base + 1 { place_around(d, f, mut b, base, end) }
+            break
+        }
+        start = i
+    }
+}
+
+priv fn place_around(d: [u8], f: Face, mut b: Buffer, base: u64, end: u64) {
+    // Whatever happens, marks don't move the text along.
+    for i in base + 1..end {
+        if b.glyphs[i].has(IS_UNICODE_MARK) && props(b.glyphs[i].cp).gc() == GC_MN { b.glyphs[i].set_width(0) }
+    }
+    let box = glyph_extents(d, f, b.glyphs[base].id)
+    if box.width == 0 && box.height == 0 { return }
+    box = Extents { left: 0, top: box.top + b.glyphs[base].y, width: b.glyphs[base].width(), height: box.height }
+    let back_x: i32 = 0
+    if !b.is_rtl { back_x = -b.glyphs[base].width() }
+    let last_class: u32 = 255
+    let cluster_box = box
+    for i in base + 1..end {
+        let g = b.glyphs[i]
+        if g.has(IS_UNICODE_MARK) && g.ccc != 0 {
+            let class = placement_class(g.cp, g.ccc)
+            if class != last_class {
+                last_class = class
+                cluster_box = box
+            }
+            place_mark(d, f, mut b, i, class, mut cluster_box)
+            b.glyphs[i].x += back_x
+        } else if !b.is_rtl {
+            back_x -= g.width()
+        } else {
+            back_x += g.width()
+        }
+    }
+}
+
+priv fn place_mark(d: [u8], f: Face, mut b: Buffer, at: u64, class: u32, mut box: Extents) {
+    let mark = glyph_extents(d, f, b.glyphs[at].id)
+    let gap = (f.upem / 16.0).to_i32()
+    let x: i32 = 0
+    match class {
+        200 | 218 | 228 => x = box.left - mark.left
+        216 | 222 | 232 => x = box.left + box.width - mark.width - mark.left
+        233 | 234 => x = (if !b.is_rtl { box.left + box.width } else { box.left }) - mark.width / 2 - mark.left
+        _ => x = box.left + (box.width - mark.width) / 2 - mark.left
+    }
+    let y: i32 = 0
+    if class is 233 | 218 | 220 | 222 {
+        box.height -= gap
+    }
+    if class is 233 | 218 | 220 | 222 | 200 | 202 {
+        y = box.top + box.height - mark.top
+        // Never up into the base.
+        if class != 200 && class != 202 && y > 0 {
+            box.height -= y
+            y = 0
+        }
+        box.height += mark.height
+    } else if class is 234 | 228 | 230 | 232 | 214 | 216 {
+        if class is 234 | 228 | 230 | 232 {
+            box.top += gap
+            box.height -= gap
+        }
+        y = box.top - (mark.top + mark.height)
+        if class != 214 && class != 216 && y < 0 {
+            let correction = -y / 2
+            box.top += correction
+            box.height -= correction
+            y += correction
+        }
+        box.top -= mark.height
+        box.height += mark.height
+    }
+    b.glyphs[at].x = x
+    b.glyphs[at].y = y
+}
