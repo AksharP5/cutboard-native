@@ -1,0 +1,180 @@
+/// List markers that count on when an item is duplicated: `1. foo` gives `2. foo`. Port of
+/// `packages/element/src/listMarker.ts`.
+namespace typeface
+
+@derive(Copy, Eq)
+pub enum ListMarkerKind { Decimal, Alpha, Roman }
+
+/// The marker a text starts with. Positions are byte offsets.
+@derive(Copy)
+pub struct ListMarker {
+    /// Where the number or letters start, and how many bytes they are.
+    pub index: u64
+    pub length: u64
+    pub kind: ListMarkerKind
+    pub is_upper_case: bool
+    /// What follows or surrounds the value: 0 for a lone number, else `.`, `)`, `(` or `[`.
+    pub affix: u8
+    /// Counted from 1.
+    pub ordinal: u32
+    /// Where the item's own text starts.
+    pub content_index: u64
+}
+
+/// Markers of one style belong to one list.
+pub fn ListMarker.same_style(a: ListMarker, b: ListMarker) -> bool {
+    a.kind == b.kind && a.is_upper_case == b.is_upper_case && a.affix == b.affix
+}
+
+priv const ROMAN_TENS: [str; 10] = ["", "x", "xx", "xxx", "xl", "l", "lx", "lxx", "lxxx", "xc"]
+priv const ROMAN_ONES: [str; 10] = ["", "i", "ii", "iii", "iv", "v", "vi", "vii", "viii", "ix"]
+
+/// Lists count up to 42, so that `2024. foo` isn't an item of one; letters go on as roman numerals from `i`.
+priv fn max_ordinal(kind: ListMarkerKind) -> u32 { match kind { .Decimal => 42, .Alpha => 9, .Roman => 99 } }
+
+priv fn to_roman(value: u32) -> str { "${ROMAN_TENS[(value / 10).to_u64()]}${ROMAN_ONES[(value % 10).to_u64()]}" }
+
+priv fn skip_space(text: str, from: u64) -> u64 {
+    let at = from
+    while is_js_space(char_from(text, at)) { at += char_len(char_from(text, at)) }
+    at
+}
+
+@inline priv fn is_ascii_digit(c: u32) -> bool { c >= '0' && c <= '9' }
+@inline priv fn is_ascii_letter(c: u32) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' }
+
+priv fn digits_end(text: str, from: u64) -> u64 {
+    let at = from
+    while at < from + 9 && is_ascii_digit(char_from(text, at)) { at += 1 }
+    at
+}
+
+priv fn number_at(text: str, from: u64, to: u64) -> u32 {
+    let value: u32 = 0
+    for i in from..to { value = value * 10 + char_from(text, i) - '0' }
+    value
+}
+
+/// A text that is only a number, such as a step's badge.
+priv fn parse_lone_number(text: str) -> Option<ListMarker> {
+    let index = skip_space(text, 0)
+    let end = digits_end(text, index)
+    if end == index || skip_space(text, end) != text.len() { return .None }
+    .Some(ListMarker {
+        index, length: end - index, kind: .Decimal, is_upper_case: false, affix: 0, ordinal: number_at(text, index, end)
+        content_index: text.len()
+    })
+}
+
+priv fn parse_list_marker(text: str) -> Option<ListMarker> {
+    let index = skip_space(text, 0)
+    let affix: u8 = match char_from(text, index) { '(' => '(', '[' => '[', _ => 0 }
+    if affix != 0 { index += 1 }
+    let end = digits_end(text, index)
+    let is_number = end > index
+    if !is_number && affix != '[' {
+        while is_ascii_letter(char_from(text, end)) { end += 1 }
+    }
+    if end == index { return .None }
+    let closing = char_from(text, end)
+    if affix == 0 {
+        if closing != '.' && closing != ')' { return .None }
+        affix = closing.to_u8()
+    } else if closing != (if affix == '(' { ')' } else { ']' }) {
+        return .None
+    }
+    let after = end + 1
+    if after < text.len() && !is_js_space(char_from(text, after)) { return .None }
+    let content_index = skip_space(text, after)
+    let length = end - index
+    if is_number {
+        return .Some(ListMarker {
+            index, length, kind: .Decimal, is_upper_case: false, affix, ordinal: number_at(text, index, end), content_index
+        })
+    }
+    let value: str = text[index..end].clone()
+    let lower = std.text.ascii_lower_str(value)
+    let is_upper_case = value != lower
+    if is_upper_case && value != std.text.ascii_upper_str(value) { return .None }
+    let place = char_from(lower, 0) - 'a' + 1
+    if length == 1 && place <= 8 {
+        return .Some(ListMarker { index, length, kind: .Alpha, is_upper_case, affix, ordinal: place, content_index })
+    }
+    for ordinal in 1..100u32 {
+        if to_roman(ordinal) == lower {
+            return .Some(ListMarker { index, length, kind: .Roman, is_upper_case, affix, ordinal, content_index })
+        }
+    }
+    .None
+}
+
+/// `getListItemMarker`: the marker a text starts with, unless the text is a whole list by itself.
+pub fn get_list_item_marker(text: str) -> Option<ListMarker> {
+    let lone = parse_lone_number(text)
+    let .Some(marker) = (if lone is .Some(_) { lone } else { parse_list_marker(text) }) else { return .None }
+    if marker.ordinal > max_ordinal(marker.kind) { return .None }
+    // Lines after the one the marker is on.
+    let end: u64 = 0
+    for line in text.split("\n") {
+        let start = end
+        end += line.len() + 1
+        if start > marker.index && parse_list_marker(line) is .Some(other) && other.same_style(marker) { return .None }
+    }
+    .Some(marker)
+}
+
+/// `renumberListMarker`: the text with its marker counting `ordinal`, or `.None` past the end of what lists count to.
+pub fn renumber_list_marker(text: str, marker: ListMarker, ordinal: u32) -> Option<str> {
+    if ordinal > max_ordinal(marker.kind) { return .None }
+    let value: str = match marker.kind {
+        .Decimal => {
+            let digits = "${ordinal}"
+            // Zeros in front stay: `01.` is followed by `02.`.
+            if char_from(text, marker.index) == '0' { while digits.len() < marker.length { digits = "0${digits}" } }
+            digits
+        }
+        .Alpha => "abcdefghi"[(ordinal - 1).to_u64()..ordinal.to_u64()].clone()
+        .Roman => to_roman(ordinal)
+    }
+    if marker.is_upper_case { value = std.text.ascii_upper_str(value) }
+    .Some("${text[..marker.index]}${value}${text[marker.index + marker.length..]}")
+}
+
+/// A new text for one of the duplicated items: which one it was, and where its own words start.
+pub struct ListMarkerAdvance { pub item: u64, pub text: str, pub content_start: u64 }
+
+/// The deciding half of `advanceDuplicatedListMarkers`: given the original texts of everything duplicated, in order,
+/// the texts that change. The caller leaves out labels duplicated with their container (the container's label stands
+/// for both), passes `.None` for anything without text, and applies the results.
+pub fn advance_list_markers(texts: Vec<Option<str>>) -> Vec<ListMarkerAdvance> {
+    let markers: Vec<ListMarker> = []
+    let is_bare = true
+    for text in texts {
+        let .Some(words) = text else { return [] }
+        let .Some(marker) = get_list_item_marker(words) else { return [] }
+        if marker.content_index < words.len() { is_bare = false }
+        markers.push(marker)
+    }
+    if markers.len() > 1 && !is_bare { return [] }
+    let out: Vec<ListMarkerAdvance> = []
+    let done: Vec<bool> = Vec.filled(markers.len(), false)
+    for first in 0..markers.len() {
+        if done[first] { continue }
+        let same: Vec<u64> = [i for i in first..markers.len() if markers[i].same_style(markers[first])]
+        let highest: u32 = 0
+        for i in same {
+            done[i] = true
+            highest = std.num.max(highest, markers[i].ordinal)
+        }
+        same.sort_by { a, b => if markers[a].ordinal != markers[b].ordinal { markers[a].ordinal.cmp(markers[b].ordinal) } else { a.cmp(b) } }
+        let next = highest
+        for i in same {
+            next += 1
+            let .Some(words) = texts[i] else { continue }
+            let .Some(text) = renumber_list_marker(words, markers[i], next) else { continue }
+            let content_start = markers[i].content_index + text.len() - words.len()
+            out.push(ListMarkerAdvance { item: i, text, content_start })
+        }
+    }
+    out
+}

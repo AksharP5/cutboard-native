@@ -1,0 +1,162 @@
+/// The open fonts and everything remembered about them. One value of this lives as long as the program.
+namespace typeface
+
+/// Which font to measure or draw in: a family as numbered by upstream's `FONT_FAMILY` (or by `Fonts.family`), and
+/// the size in pixels.
+@derive(Copy, Eq)
+pub struct Font { pub family: u32, pub size: f64 }
+
+/// Families that `Fonts.family` numbers itself, for names upstream doesn't know, start here.
+priv const FIRST_NAMED_FAMILY: u32 = 1 << 16
+
+/// The faces a family is drawn with, in the order they are tried.
+priv struct Stack { family: u32, faces: Vec<u32> }
+
+priv struct Named { name: str, faces: Vec<u32> }
+
+/// Widths of words measured before, by a hash of the word and its font.
+priv const WIDTHS: u64 = 4096
+@derive(Copy)
+priv struct Width { key: u64 = 0, width: i64 = 0 }
+
+/// One shaped glyph of a line, left to right, in pixels from the line's start and baseline.
+@derive(Copy)
+priv struct Placed {
+    glyph: u32
+    face: u32
+    /// Byte offset of the first character it stands for.
+    cluster: u32
+    is_rtl: bool
+    /// Default-ignorable: takes part in the text but isn't drawn.
+    is_hidden: bool
+    /// Where the glyph is drawn, and where it starts and how far it moves what follows.
+    x: f64
+    y: f64
+    pen: f64
+    advance: f64
+}
+
+pub linear struct Fonts {
+    priv files: Vec<std.ReadMap>
+    priv faces: Vec<Face>
+    priv stacks: Vec<Stack>
+    priv named: Vec<Named>
+    /// Faces for characters the bundled fonts lack, best first, and the font for emoji.
+    priv system: Vec<u32>
+    priv emoji: Option<u32>
+    priv plans: Vec<Plan>
+    priv widths: Vec<Width>
+    priv char_widths: Vec<CharWidths>
+    /// Changes when a font is added, so that widths measured before are not used again.
+    priv epoch: u64
+    /// A character came by that no open font has.
+    priv is_missing: bool
+    priv chars: Vec<Glyph>
+    priv items: Vec<Item>
+    priv buffer: Buffer
+    priv spare: Vec<Glyph>
+    priv line: Vec<Placed>
+}
+
+/// Opens the bundled fonts, `bundled.ttc`. The file is mapped, and each face in it read when first used.
+pub fn Fonts.open(path: str) -> Fonts needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+    let files = Vec.new_linear<std.ReadMap>()
+    files.push_linear(move file)
+    Fonts {
+        files: move files
+        faces: [Face { file: 0, index: i } for i in 0..BUNDLED_FACES]
+        stacks: []
+        named: []
+        system: []
+        emoji: .None
+        plans: []
+        widths: Vec.filled(WIDTHS, Width {})
+        char_widths: []
+        epoch: 0
+        is_missing: false
+        chars: []
+        items: []
+        buffer: Buffer {}
+        spare: []
+        line: []
+    }
+}
+
+pub fn Fonts.close(move fonts: Fonts) {
+    let Fonts { files, .. } = move fonts
+    Vec.drain_with(move files) { move file => let _ = try std.ReadMap.close(move file) }
+}
+
+/// The number to use in a `Font` for an element's font family.
+pub fn Fonts.family(mut fonts: Fonts, family: model.FontFamily) -> u32 {
+    match family {
+        .BuiltIn(id) => id
+        .Custom(name) => {
+            if fonts.named.find_index({ x => x.name == name }) is .Some(i) { return FIRST_NAMED_FAMILY + i.to_u32() }
+            fonts.named.push(Named { name: name.clone(), faces: [] })
+            FIRST_NAMED_FAMILY + (fonts.named.len() - 1).to_u32()
+        }
+    }
+}
+
+pub fn Fonts.font(mut fonts: Fonts, family: model.FontFamily, size: f64) -> Font { Font { family: fonts.family(family), size } }
+
+/// Upstream's fallbacks: a handwritten CJK font behind Excalifont, monospace behind the code fonts, else sans-serif.
+priv fn push_stack(mut out: Vec<u32>, family: u32) {
+    match family {
+        1 => push_faces(mut out, VIRGIL)
+        3 => push_faces(mut out, CASCADIA)
+        5 => {
+            push_faces(mut out, EXCALIFONT)
+            push_faces(mut out, XIAOLAI)
+        }
+        6 => push_faces(mut out, NUNITO)
+        7 => push_faces(mut out, LILITA_ONE)
+        8 => {
+            push_faces(mut out, COMIC_SHANNS)
+            push_faces(mut out, CASCADIA)
+        }
+        10 => push_faces(mut out, ASSISTANT)
+        100 => push_faces(mut out, XIAOLAI)
+        _ => ()
+    }
+    push_faces(mut out, LIBERATION_SANS)
+    push_faces(mut out, LIBERATION_FULL)
+}
+
+priv fn push_faces(mut out: Vec<u32>, faces: Faces) {
+    for i in faces.first..faces.first + faces.count { out.push(i) }
+}
+
+/// Position of the family's stack in `Fonts.stacks`.
+pub fn Fonts.stack(mut fonts: Fonts, family: u32) -> u64 {
+    for i in 0..fonts.stacks.len() {
+        if fonts.stacks[i].family == family { return i }
+    }
+    let faces: Vec<u32> = []
+    if family >= FIRST_NAMED_FAMILY { for face in fonts.named[(family - FIRST_NAMED_FAMILY).to_u64()].faces { faces.push(face) } }
+    push_stack(mut faces, family)
+    fonts.stacks.push(Stack { family, faces: move faces })
+    fonts.stacks.len() - 1
+}
+
+/// Position of the face's plan for a script and direction in `Fonts.plans`.
+pub fn Fonts.plan(mut fonts: Fonts, face: u32, script: u32, is_rtl: bool) -> u64 {
+    for i in 0..fonts.plans.len() {
+        let plan = fonts.plans[i]
+        if plan.face == face && plan.script == script && plan.is_rtl == is_rtl { return i }
+    }
+    let f = fonts.faces[face.to_u64()]
+    let plan = build_plan(fonts.files[f.file.to_u64()].view_of(), f, face, script, is_rtl)
+    fonts.plans.push(move plan)
+    fonts.plans.len() - 1
+}
+
+impl raster.GlyphSource for Fonts {
+    fn outline(source: Fonts, font: u32, glyph: u32) -> geo.Path {
+        let f = source.faces[font.to_u64()]
+        glyph_outline(source.files[f.file.to_u64()].view_of(), f, glyph)
+    }
+    fn units_per_em(source: Fonts, font: u32) -> f64 { source.faces[font.to_u64()].upem }
+}

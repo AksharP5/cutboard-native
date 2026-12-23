@@ -1,0 +1,215 @@
+/// Text helpers with JavaScript's meaning of white space, over UTF-8 bytes. Port of Pele's `util/chars.ts` and
+/// `util/unicode.ts`.
+namespace mermaid
+
+/// The byte at `i`, 0 past the end as `charCodeAt` gives NaN there.
+@inline
+pub fn at(b: [u8], i: u64) -> u8 { if i < b.len() { b[i] } else { 0 } }
+
+/// Bytes the white space character at `i` takes, or 0 when it isn't one.
+@inline
+pub fn space_len(b: [u8], i: u64) -> u64 {
+    if i >= b.len() { return 0 }
+    let c = b[i]
+    if c < 128 { return if c == 32 || c >= 9 && c <= 13 { 1 } else { 0 } }
+    wide_space_len(b, i)
+}
+
+priv fn wide_space_len(b: [u8], i: u64) -> u64 {
+    let c = b[i]
+    if c == 0xc2 { return if b[i + 1] == 0xa0 { 2 } else { 0 } }
+    if c != 0xe1 && c != 0xe2 && c != 0xe3 && c != 0xef { return 0 }
+    if model.is_js_space(cell(b, i).c) { 3 } else { 0 }
+}
+
+@inline
+pub fn is_space(b: [u8], i: u64) -> bool { space_len(b, i) > 0 }
+
+/// The first place at or after `i` that isn't white space.
+pub fn skip_space(b: [u8], i: u64) -> u64 {
+    let p = i
+    while true {
+        let k = space_len(b, p)
+        if k == 0 { return p }
+        p += k
+    }
+    p
+}
+
+pub fn is_blank(c: u8) -> bool { c == 32 || c == 9 }
+pub fn is_digit(c: u8) -> bool { c >= 48 && c <= 57 }
+pub fn is_letter(c: u8) -> bool { c >= 65 && c <= 90 || c >= 97 && c <= 122 }
+pub fn is_hex(c: u8) -> bool { is_digit(c) || c >= 65 && c <= 70 || c >= 97 && c <= 102 }
+@inline
+pub fn is_word(c: u8) -> bool { is_digit(c) || is_letter(c) || c == 95 }
+
+pub fn ascii_lower(c: u8) -> u8 { if c >= 65 && c <= 90 { c + 32 } else { c } }
+
+/// Whether a line terminator, which `.` doesn't match, starts at `i`.
+pub fn is_line_end(b: [u8], i: u64) -> bool { i < b.len() && line_end_at(b, i) }
+
+/// Bytes in the character at `i`, 1 past the end.
+@inline
+pub fn char_len(b: [u8], i: u64) -> u64 {
+    if i >= b.len() || b[i] < 0x80 { 1 } else if b[i] < 0xe0 { 2 } else if b[i] < 0xf0 { 3 } else { 4 }
+}
+
+/// `text.startsWith(word, at)`.
+pub fn starts_at(s: str, word: str, i: u64) -> bool {
+    let b: [u8] = s
+    let w: [u8] = word
+    i + w.len() <= b.len() && b[i..i + w.len()] == w
+}
+
+/// `s.indexOf(word, from)`, or -1.
+pub fn index_of(s: str, word: str, from: u64 = 0) -> i64 {
+    if from > s.len() { return -1 }
+    let found = try s.find_from(word, from)
+    if found is .Ok(k) { k.to_i64() } else { -1 }
+}
+
+/// `index_of`, with the end of the text for a miss.
+pub fn index_or_end(s: str, word: str, from: u64) -> u64 {
+    let k = index_of(s, word, from)
+    if k < 0 { s.len() } else { k.to_u64() }
+}
+
+/// `s.lastIndexOf(word, from)`, or -1.
+pub fn last_index_of(s: str, word: str, from: u64 = 0xffff_ffff_ffff_ffff) -> i64 {
+    if word.len() > s.len() { return -1 }
+    let k = std.num.min<u64>(from, s.len() - word.len()).to_i64()
+    let text: [u8] = s
+    let w: [u8] = word
+    while k >= 0 {
+        if text[k.to_u64()..k.to_u64() + w.len()] == w { return k }
+        k -= 1
+    }
+    -1
+}
+
+pub fn trim(s: str) -> str { trim_view(s).clone() }
+
+/// `s.trim()` as a slice of `s`.
+pub fn trim_view(s: str) -> view str { s[skip_space(s, 0)..trimmed_end(s)] }
+pub fn trim_start(s: str) -> str { s[skip_space(s, 0)..].clone() }
+pub fn trim_end(s: str) -> str { s[..trimmed_len(s)].clone() }
+
+/// The end of the text without its trailing white space, never before the end of leading white space.
+priv fn trimmed_end(s: str) -> u64 { std.num.max<u64>(trimmed_len(s), skip_space(s, 0)) }
+
+/// `s.trimEnd().length`.
+pub fn trimmed_len(s: str) -> u64 {
+    let b: [u8] = s
+    let n = b.len()
+    while n > 0 {
+        let k = n - 1
+        while b[k] & 0xc0 == 0x80 { k -= 1 }
+        if space_len(b, k) == 0 { return n }
+        n = k
+    }
+    0
+}
+
+/// Whether `s.trim()` is empty.
+pub fn is_blank_text(s: str) -> bool { skip_space(s, 0) == s.len() }
+
+pub fn repeat(text: str, times: u64) -> str { std.text.repeat(text, times) }
+
+/// `text.length`: UTF-16 units.
+pub fn units(s: str) -> u64 {
+    let n: u64 = 0
+    let b: [u8] = s
+    for c in b { if c & 0xc0 != 0x80 { n += if c >= 0xf0 { 2 } else { 1 } } }
+    n
+}
+
+/// Splits like `text.split(sep)` for a separator that isn't empty.
+pub fn split(s: str, sep: str) -> Vec<str> { s.split(sep) }
+
+pub fn join(parts: [str], sep: str) -> str {
+    let out = ""
+    for i in 0..parts.len() {
+        if i > 0 { out.push(sep) }
+        out.push(parts[i])
+    }
+    out
+}
+
+pub fn contains_text(list: [str], text: str) -> bool {
+    for x in list { if x == text { return true } }
+    false
+}
+
+/// `Number(text)`.
+pub fn to_number(text: str) -> f64 {
+    let t = trim_view(text)
+    if t.is_empty() { return 0.0 }
+    let b: [u8] = t
+    if b.len() > 2 && b[0] == '0' && (b[1] | 32 == 'x' || b[1] | 32 == 'o' || b[1] | 32 == 'b') {
+        let base: f64 = if b[1] | 32 == 'x' { 16.0 } else if b[1] | 32 == 'o' { 8.0 } else { 2.0 }
+        let n = 0.0
+        for i in 2..b.len() {
+            if !is_hex(b[i]) { return std.f64.NAN }
+            let d = (if b[i] <= '9' { b[i] - '0' } else { (b[i] | 32) - 'a' + 10 }).to_f64()
+            if d >= base { return std.f64.NAN }
+            n = n * base + d
+        }
+        return n
+    }
+    let i: u64 = if b[0] == '-' || b[0] == '+' { 1 } else { 0 }
+    if t[i..] == "Infinity" { return if b[0] == '-' { std.f64.NEG_INFINITY } else { std.f64.INFINITY } }
+    let digits: u64 = 0
+    while is_digit(at(b, i)) {
+        i += 1
+        digits += 1
+    }
+    if at(b, i) == '.' {
+        i += 1
+        while is_digit(at(b, i)) {
+            i += 1
+            digits += 1
+        }
+    }
+    if digits == 0 { return std.f64.NAN }
+    if at(b, i) | 32 == 'e' {
+        i += 1
+        if at(b, i) == '-' || at(b, i) == '+' { i += 1 }
+        if !is_digit(at(b, i)) { return std.f64.NAN }
+        while is_digit(at(b, i)) { i += 1 }
+    }
+    if i != b.len() { return std.f64.NAN }
+    model.js_parse_float(t)
+}
+
+/// `String(x)`.
+pub fn number_text(x: f64) -> str { model.js_number_str(x) }
+
+priv const LETTERS: str = "4q 0 b 0 5 0 6 m 2 u 2 cp 5 b f 4 8 0 2 0 3m 4 2 1 3 3 9 0 2 2 2 0 2 j 2 2a 2 3u 9 4d a 11 3 0 8 12 21 q 6 2 1a 16 10 1 2 2q 2 0 g 1 8 1 b 2 3 0 h 0 2 t u 2g c 0 p w a 1 5 0 6 l 5 0 a 0 4 0 o o 20 0 2 a 2g 1h 4 0 j 0 8 9 g 6 2 6 6 7 3 1 3 l 2 6 2 0 4 3 4 0 h 0 e 1 2 2 f 1 k 5 5 1 3 l 2 6 2 1 2 1 2 1 w 3 2 0 k 2 h 8 2 2 2 l 2 6 2 1 2 4 4 0 j 0 g 1 10 7 3 1 3 l 2 6 2 1 2 4 4 0 v 1 2 2 g 0 i 0 2 5 4 2 2 3 4 1 2 0 2 1 4 1 4 2 4 b n 0 1h 7 2 2 2 m 2 9 2 4 4 0 r 1 7 1 10 7 2 2 2 m 2 9 2 4 4 0 x 0 2 1 g 1 j 7 2 2 2 14 3 0 h 0 i 1 p 5 6 h 4 n 2 8 2 0 3 6 1n 1b 2 1 d 6 1n 1 2 0 3 1 2 0 3 0 7 3 2 6 2 2 2 0 2 0 3 1 2 3 2 1 a 0 3 4 2 0 m 3 x 0 1s 7 2 z s 4 38 16 l 0 h 5 5 3 4 0 4 1 8 2 5 c d 0 i 11 2 0 6 0 3 16 2 98 2 3 3 6 2 0 2 3 3 14 2 3 3 w 2 3 3 6 2 0 2 3 3 e 2 1k 2 3 3 1u 12 f h 2c d h7 3 g 2 p 6 22 m c 2 3 f h f h f c 2 2 g 1f 10 0 5 0 1w 2f 9 14 2 0 6 1x b s 1g t 3 4 c 17 m 6 1l m a 1g 2b 0 2m 1a i 6 1k t e 1 b 17 r z 16 2 b z 30 3 2 3 4 1 a 5b 1t 7p 3 5 3 11 3 5 3 7 2 0 2 0 2 0 2 u 3 1g 2 6 2 0 4 2 2 6 4 3 3 5 5 c 6 2 2 6 39 0 e 0 h c 2u 0 5 0 3 9 2 0 4 4 7 0 2 0 2 0 2 3 2 a 3 3 6 4 5 0 1h 1 22k 1a 2 1a 2 3o 7 3 4 1 d 11 2 0 6 0 3 1j 8 0 h m a 6 2 6 2 6 2 6 2 6 2 6 2 6 2 6 29 0 d2 1 17 4 6 1 5 2d 7 2 2 2h 2 3 6 14 4 2l i q 1i f e9 52t 23 g5o 1g wc 1w 19 3 7g 4 f b 1 l 1a h o 9 1x 1e 8 3 2u 3 3 2 3 d a 26 9 2 2 2 3 2 m u 1f f 1d 1r 5 4 0 f r b m q s 8 1a t 0 1d 14 o 2 2 7 l m 4 0 6 1b 2 0 4 1 3 4 3 0 2 0 p 2 3 a 8 2 d 5 3 5 3 5 a 6 2 6 42 y u 8mb d m 5 1c 6it a5 3 2x 13 6 d 4 6 0 2 9 2 c 2 4 2 0 2 1 2 1 2 2z y a2 j 1r 3 1h 15 b 39 4 2 3q 11 p 7 p c 2g 4 5 3 5 3 5 3 2"
+
+/// Whether the character is one of the letters Mermaid's `UNICODE_TEXT` lists. The table is runs of
+/// "gap, length" in base 36, read in order.
+pub fn is_unicode_letter(code: u32) -> bool {
+    if code < 0xaa || code > 0xffdc { return false }
+    let b: [u8] = LETTERS
+    let edge: u32 = 0
+    let n: u32 = 0
+    let closing = false
+    for i in 0..b.len() + 1 {
+        let c = at(b, i)
+        if c != ' ' && c != 0 {
+            n = n * 36 + (if c <= '9' { c - '0' } else { c - 'a' + 10 }).to_u32()
+            continue
+        }
+        edge += n
+        n = 0
+        if closing && code <= edge { return true }
+        if !closing && code < edge { return false }
+        closing = !closing
+    }
+    false
+}
+
+pub fn has_byte(set: [u8], c: u8) -> bool {
+    for x in set { if x == c { return true } }
+    false
+}

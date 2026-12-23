@@ -1,0 +1,65 @@
+/// Reading a definition: limits, preprocessing, detection, and errors placed in the source. Port of Pele's `core.ts`.
+namespace mermaid
+
+const MAX_TEXT_SIZE: u64 = 50_000
+
+/// A definition ready for its diagram's parser.
+priv struct Source {
+    kind: DiagramType
+    /// The text the parser reads.
+    text: str
+    title: Option<str>
+    /// The definition's own configuration over the converter's.
+    config: Conf
+    line_offset: u64
+    priv written: str
+    priv steps: Vec<Vec<Edit>>
+}
+
+priv fn spacing(node: f64, rank: f64) -> Conf {
+    let c = Conf.empty()
+    c.set("nodeSpacing", .Number(node))
+    c.set("rankSpacing", .Number(rank))
+    c
+}
+
+/// The converter's configuration: more room than Pele leaves, as Excalidraw's strokes and arrowheads are heavier. Any
+/// section a definition has itself replaces the whole section here.
+priv fn converter_config(stepped: bool) -> Conf {
+    let flowchart = spacing(60.0, 72.0)
+    flowchart.set("curve", .Text(if stepped { "step" } else { "linear" }))
+    let sequence = Conf.empty()
+    sequence.set("actorMargin", .Number(60.0))
+    sequence.set("messageMargin", .Number(52.5))
+    let out = Conf.empty()
+    out.set("flowchart", move flowchart)
+    out.set("class", spacing(60.0, 84.0))
+    out.set("er", spacing(72.0, 96.0))
+    out.set("state", spacing(60.0, 66.0))
+    out.set("sequence", move sequence)
+    out
+}
+
+/// The diagram a definition holds, or none when it can't be told.
+pub fn detect_type(text: str) -> Option<DiagramType> {
+    let pre = try preprocess(text)
+    if pre is .Ok(p) { detect_diagram(p.text) } else { .None }
+}
+
+priv fn read_source(text: str, limit: u64, extra: Conf) -> Source fails { Fault } {
+    if units(text) > limit { fail plain_fault("Diagram source is longer than the limit of $limit characters.", .Limit) }
+    let pre = preprocess(text)?
+    let .Some(kind) = detect_diagram(pre.text) else { fail plain_fault("No diagram type detected for the given text.", .UnsupportedDiagram) }
+    let steps = pre.steps.clone()
+    let body = if kind is .Agentflow | .Eventmodeling { pre.with_comments.clone() } else { cleanup_comments(pre.with_comments, mut steps) }
+    let parsed = encode_entities(body, mut steps)
+    parsed.push("\n")
+    Source { kind, text: move parsed, title: pre.title.clone(), config: overlay(extra, pre.config), line_offset: pre.line_offset,
+             written: "${normalize_breaks(text)}\n", steps }
+}
+
+/// The error with its place in the definition written into the message, and entity codes as they were written.
+priv fn Source.placed(s: Source, e: Fault) -> Fault {
+    let message = if e.at < 0 { e.message.clone() } else { located(s.text, e.at.to_u64(), s.written, s.steps, e.message, e.lexical) }
+    Fault { message: written_codes(message), code: e.code }
+}

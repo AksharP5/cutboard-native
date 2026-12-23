@@ -1,0 +1,281 @@
+/// The grid an elbow arrow is routed on and the A* search over it. Port of the pathfinding in
+/// `element/src/elbowArrow.ts`.
+namespace shape
+
+/// A crossing of two grid lines. `parent` is a position in the grid.
+@derive(Copy)
+priv struct GridNode {
+    pos: geo.Point
+    f: f64 = 0.0
+    g: f64 = 0.0
+    closed: bool = false
+    visited: bool = false
+    parent: Option<u64> = .None
+}
+
+/// Not a uniform grid: its lines run along the bounding boxes and through the ends. Nodes are stored row by row.
+priv struct Grid { rows: u64, cols: u64, nodes: Vec<GridNode> }
+
+/// Adds a grid line where there is none yet, keeping them in order.
+priv fn add_line(mut lines: Vec<f64>, at: f64) {
+    if lines.contains(at) { return }
+    lines.push(at + 0.0)
+    let i = lines.len() - 1
+    while i > 0 && lines[i - 1] > at {
+        lines[i] = lines[i - 1]
+        i -= 1
+    }
+    lines[i] = at + 0.0
+}
+
+priv fn calculate_grid(
+    aabbs: [geo.Bounds],
+    start: geo.Point,
+    start_heading: Heading,
+    end: geo.Point,
+    end_heading: Heading,
+    common: geo.Bounds,
+) -> Grid {
+    let xs: Vec<f64> = Vec.with_capacity(8)
+    let ys: Vec<f64> = Vec.with_capacity(8)
+    if start_heading.is_horizontal() { add_line(mut ys, start.y) } else { add_line(mut xs, start.x) }
+    if end_heading.is_horizontal() { add_line(mut ys, end.y) } else { add_line(mut xs, end.x) }
+    for b in aabbs { add_box(mut xs, mut ys, b) }
+    add_box(mut xs, mut ys, common)
+    let nodes: Vec<GridNode> = Vec.with_capacity(xs.len() * ys.len())
+    for y in ys {
+        for x in xs { nodes.push(GridNode { pos: geo.pt(x, y) }) }
+    }
+    Grid { rows: ys.len(), cols: xs.len(), nodes: move nodes }
+}
+
+priv fn add_box(mut xs: Vec<f64>, mut ys: Vec<f64>, b: geo.Bounds) {
+    add_line(mut xs, b.x1)
+    add_line(mut xs, b.x2)
+    add_line(mut ys, b.y1)
+    add_line(mut ys, b.y2)
+}
+
+/// `pointToGridNode`: the node exactly at `p`, if there is one.
+priv fn node_at(grid: Grid, p: geo.Point) -> Option<u64> {
+    for i in 0..grid.nodes.len() {
+        if grid.nodes[i].pos == p { return .Some(i) }
+    }
+    .None
+}
+
+/// `getNeighbors`: the node next to `i` going `way`.
+priv fn neighbor_of(grid: Grid, i: u64, way: Heading) -> Option<u64> {
+    let col = i % grid.cols
+    match way {
+        .Up => if i >= grid.cols { .Some(i - grid.cols) } else { .None }
+        .Right => if col + 1 < grid.cols { .Some(i + 1) } else { .None }
+        .Down => if i + grid.cols < grid.nodes.len() { .Some(i + grid.cols) } else { .None }
+        .Left => if col > 0 { .Some(i - 1) } else { .None }
+    }
+}
+
+priv fn manhattan(a: geo.Point, b: geo.Point) -> f64 { (a.x - b.x).abs() + (a.y - b.y).abs() }
+
+priv const NEIGHBOR_WAYS: [Heading; 4] = [.Up, .Right, .Down, .Left]
+
+/// `astar`: the way from `start` to `end` with bends costing far more than distance, never doubling back, and
+/// never through `aabbs`. None when there is no way.
+priv fn astar(
+    start: u64,
+    end: u64,
+    mut grid: Grid,
+    start_heading: Heading,
+    end_heading: Heading,
+    aabbs: [geo.Bounds],
+) -> Option<Vec<geo.Point>> {
+    let end_pos = grid.nodes[end].pos
+    let bend = manhattan(grid.nodes[start].pos, end_pos)
+    let bend_squared = bend * bend
+    let bend_cubed = bend * bend_squared
+    let open: geo.BinaryHeap<u64> = geo.BinaryHeap.new()
+    open.push(start, { n => grid.nodes[n].f })
+    while open.pop({ n => grid.nodes[n].f }) is .Some(at) {
+        let current = grid.nodes[at]
+        if current.closed { continue }
+        if at == end { return .Some(path_to(start, at, grid)) }
+        grid.nodes[at].closed = true
+        let previous = if current.parent is .Some(p) { vector_to_heading(current.pos.sub(grid.nodes[p].pos)) } else { start_heading }
+        for way in NEIGHBOR_WAYS {
+            let .Some(next) = neighbor_of(grid, at, way) else { continue }
+            let neighbor = grid.nodes[next]
+            if neighbor.closed { continue }
+            let half = geo.point_scale_from_origin(neighbor.pos, current.pos, 0.5)
+            if aabbs.any({ b => point_inside_bounds(half, b) }) { continue }
+            let reverses = previous.flip() == way || next == start && way == start_heading || next == end && way == end_heading
+            if reverses { continue }
+            let g = current.g + manhattan(neighbor.pos, current.pos) + (if previous != way { bend_cubed } else { 0.0 })
+            if neighbor.visited && !(g < neighbor.g) { continue }
+            let bends = estimate_segment_count(neighbor.pos, end_pos, way, end_heading)
+            let h = manhattan(end_pos, neighbor.pos) + bends * bend_squared
+            grid.nodes[next] = GridNode { pos: neighbor.pos, f: g + h, g, visited: true, parent: .Some(at) }
+            if neighbor.visited {
+                open.rescore_element(next, { n => grid.nodes[n].f })
+            } else {
+                open.push(next, { n => grid.nodes[n].f })
+            }
+        }
+    }
+    .None
+}
+
+priv fn path_to(start: u64, end: u64, grid: Grid) -> Vec<geo.Point> {
+    let path: Vec<geo.Point> = []
+    let at = end
+    while grid.nodes[at].parent is .Some(p) {
+        path.push(grid.nodes[at].pos)
+        at = p
+    }
+    path.push(grid.nodes[start].pos)
+    path.reverse()
+    path
+}
+
+/// `estimateSegmentCount`: at least how many bends it takes from `start`, heading `way`, to enter `end` as an
+/// arrow end facing `end_way` does.
+priv fn estimate_segment_count(start: geo.Point, end: geo.Point, way: Heading, end_way: Heading) -> f64 {
+    let left = start.x < end.x
+    let right = start.x > end.x
+    let above = start.y < end.y
+    let below = start.y > end.y
+    let level = start.y == end.y
+    let plumb = start.x == end.x
+    match end_way {
+        .Right => match way {
+            .Right => if start.x >= end.x { 4.0 } else if level { 0.0 } else { 2.0 }
+            .Up => if below && left { 1.0 } else { 3.0 }
+            .Down => if above && left { 1.0 } else { 3.0 }
+            .Left => if level { 4.0 } else { 2.0 }
+        }
+        .Left => match way {
+            .Right => if level { 4.0 } else { 2.0 }
+            .Up => if below && right { 1.0 } else { 3.0 }
+            .Down => if above && right { 1.0 } else { 3.0 }
+            .Left => if start.x <= end.x { 4.0 } else if level { 0.0 } else { 2.0 }
+        }
+        .Up => match way {
+            .Right => if below && left { 1.0 } else { 3.0 }
+            .Up => if start.y >= end.y { 4.0 } else if plumb { 0.0 } else { 2.0 }
+            .Down => if plumb { 4.0 } else { 2.0 }
+            .Left => if below && right { 1.0 } else { 3.0 }
+        }
+        .Down => match way {
+            .Right => if above && left { 1.0 } else { 3.0 }
+            .Up => if plumb { 4.0 } else { 2.0 }
+            .Down => if start.y <= end.y { 4.0 } else if plumb { 0.0 } else { 2.0 }
+            .Left => if above && right { 1.0 } else { 3.0 }
+        }
+    }
+}
+
+/// `offsetFromHeading`: `head` on the side the heading points to, `side` on the others.
+priv fn offset_from_heading(heading: Heading, head: f64, side: f64) -> Offsets {
+    match heading {
+        .Up => Offsets { top: head, right: side, bottom: side, left: side }
+        .Right => Offsets { top: side, right: head, bottom: side, left: side }
+        .Down => Offsets { top: side, right: side, bottom: head, left: side }
+        .Left => Offsets { top: side, right: side, bottom: side, left: head }
+    }
+}
+
+/// `getDonglePosition`: the point where the arrow, leaving `p`, gets out of its box.
+priv fn get_dongle_position(b: geo.Bounds, heading: Heading, p: geo.Point) -> geo.Point {
+    match heading {
+        .Up => geo.pt(p.x, b.y1)
+        .Right => geo.pt(b.x2, p.y)
+        .Down => geo.pt(p.x, b.y2)
+        .Left => geo.pt(b.x1, p.y)
+    }
+}
+
+/// One of the two boxes of `generateDynamicAABBs`: `a` grown towards `b`, halfway when they are apart and by
+/// `room` when they are not.
+priv fn grown_towards(a: geo.Bounds, b: geo.Bounds, common: geo.Bounds, room: Offsets, el: geo.Bounds, other: geo.Bounds) -> geo.Bounds {
+    let apart_x = a.x1 > b.x2 || a.x2 < b.x1
+    let apart_y = a.y1 > b.y2 || a.y2 < b.y1
+    geo.Bounds {
+        x1: if a.x1 > b.x2 {
+            let half = (el.x1 + other.x2) / 2.0
+            if apart_y { geo.js.min(half, a.x1 - room.left) } else { half }
+        } else if a.x1 > b.x1 { a.x1 - room.left } else { common.x1 - room.left }
+        y1: if a.y1 > b.y2 {
+            let half = (el.y1 + other.y2) / 2.0
+            if apart_x { geo.js.min(half, a.y1 - room.top) } else { half }
+        } else if a.y1 > b.y1 { a.y1 - room.top } else { common.y1 - room.top }
+        x2: if a.x2 < b.x1 {
+            let half = (el.x2 + other.x1) / 2.0
+            if apart_y { geo.js.max(half, a.x2 + room.right) } else { half }
+        } else if a.x2 < b.x2 { a.x2 + room.right } else { common.x2 + room.right }
+        y2: if a.y2 < b.y1 {
+            let half = (el.y2 + other.y1) / 2.0
+            if apart_x { geo.js.max(half, a.y2 + room.bottom) } else { half }
+        } else if a.y2 < b.y2 { a.y2 + room.bottom } else { common.y2 + room.bottom }
+    }
+}
+
+/// `generateDynamicAABBs`: boxes around the arrow's ends that grow until they touch, no smaller than `a` and `b`.
+/// `start_el` and `end_el` are the bound elements' own boxes.
+priv fn generate_dynamic_aabbs(
+    a: geo.Bounds,
+    b: geo.Bounds,
+    common: geo.Bounds,
+    start_room: Offsets,
+    end_room: Offsets,
+    disable_side_hack: bool,
+    start_el: geo.Bounds,
+    end_el: geo.Bounds,
+) -> [geo.Bounds; 2] {
+    let first = grown_towards(a, b, common, start_room, start_el, end_el)
+    let second = grown_towards(b, a, common, end_room, end_el, start_el)
+    let c = first.union(second)
+    let overlap = first.x2 - first.x1 + second.x2 - second.x1 > c.x2 - c.x1 + 0.00000000001
+        && first.y2 - first.y1 + second.y2 - second.y1 > c.y2 - c.y1 + 0.00000000001
+    if disable_side_hack || !overlap { return [first, second] }
+
+    let end_center = second.center()
+    // Whether the diagonal of `a` from `p` to `q` turns clockwise seen from the other end.
+    let turns = diagonal_turns(end_center, a, b)
+    if b.x1 > a.x2 && a.y1 > b.y2 {
+        // Bottom left
+        if turns { return side_by_side(first, second, first.x2 + (second.x1 - first.x2) / 2.0, true) }
+        return stacked(first, second, second.y2 + (first.y1 - second.y2) / 2.0, false)
+    }
+    if a.x2 < b.x1 && a.y2 < b.y1 {
+        // Top left
+        if turns { return stacked(first, second, first.y2 + (second.y1 - first.y2) / 2.0, true) }
+        return side_by_side(first, second, first.x2 + (second.x1 - first.x2) / 2.0, true)
+    }
+    if a.x1 > b.x2 && a.y2 < b.y1 {
+        // Top right
+        if turns { return side_by_side(first, second, second.x2 + (first.x1 - second.x2) / 2.0, false) }
+        return stacked(first, second, first.y2 + (second.y1 - first.y2) / 2.0, true)
+    }
+    if a.x1 > b.x2 && a.y1 > b.y2 {
+        // Bottom right
+        if turns { return side_by_side(first, second, second.x2 + (first.x1 - second.x2) / 2.0, false) }
+        return stacked(first, second, second.y2 + (first.y1 - second.y2) / 2.0, false)
+    }
+    [first, second]
+}
+
+/// Which of its two corners facing `end_center` the box `a` is seen past, for boxes diagonal to each other.
+priv fn diagonal_turns(center: geo.Point, a: geo.Bounds, b: geo.Bounds) -> bool {
+    let rising = a.x2 < b.x1 && a.y1 > b.y2 || a.x1 > b.x2 && a.y2 < b.y1
+    let (p, q) = if rising { (geo.pt(a.x2, a.y1), geo.pt(a.x1, a.y2)) } else { (geo.pt(a.x1, a.y1), geo.pt(a.x2, a.y2)) }
+    geo.vector_cross(p.sub(center), q.sub(center)) > 0.0
+}
+
+/// Both boxes cut at the vertical line `x`.
+priv fn side_by_side(first: geo.Bounds, second: geo.Bounds, x: f64, first_is_left: bool) -> [geo.Bounds; 2] {
+    if first_is_left { [geo.Bounds { x2: x, ..first }, geo.Bounds { x1: x, ..second }] } else { [geo.Bounds { x1: x, ..first }, geo.Bounds { x2: x, ..second }] }
+}
+
+/// Both boxes cut at the horizontal line `y`.
+priv fn stacked(first: geo.Bounds, second: geo.Bounds, y: f64, first_is_above: bool) -> [geo.Bounds; 2] {
+    if first_is_above { [geo.Bounds { y2: y, ..first }, geo.Bounds { y1: y, ..second }] } else { [geo.Bounds { y1: y, ..first }, geo.Bounds { y2: y, ..second }] }
+}

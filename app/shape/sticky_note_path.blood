@@ -1,0 +1,122 @@
+/// How a sticky note is drawn: its paper, its shadow and the date in its corner. Port of the drawing half of
+/// `element/src/stickyNote.ts`.
+namespace shape
+
+/// `getStickyNoteRenderPoints`: the corners clockwise from the top left, relative to the note.
+pub fn get_sticky_note_render_points(e: model.Element, shadow: bool = false) -> [geo.Point; 4] {
+    let offset = if shadow { model.STICKY_NOTE_SHADOW_OFFSET } else { 0.0 }
+    let corners: [geo.Point; 4] = [
+        geo.pt(offset, offset), geo.pt(offset + e.width, offset), geo.pt(offset + e.width, offset + e.height), geo.pt(offset, offset + e.height)
+    ]
+    let roughness = geo.js.max(0.0, geo.js.min(2.0, geo.js.round(e.roughness)))
+    let most = if roughness == 2.0 { 8.0 } else if roughness == 1.0 { 1.5 } else { 0.0 }
+    let amount = geo.js.min(most, geo.js.min(e.width, e.height) * 0.012)
+    if amount == 0.0 || amount.is_nan() { return corners }
+    let random = model.SeededRandom.new(e.seed.wrapping_add(if shadow { 1 } else { 0 }))
+    for i in 0..4 {
+        let x = corners[i].x + (random.next() * 2.0 - 1.0) * amount
+        corners[i] = geo.pt(x, corners[i].y + (random.next() * 2.0 - 1.0) * amount)
+    }
+    corners
+}
+
+priv fn point_at_distance(from: geo.Point, to: geo.Point, distance: f64) -> geo.Point {
+    let d = to.sub(from)
+    let length = std.f64.hypot(d.x, d.y)
+    if length == 0.0 || length.is_nan() { return from }
+    let ratio = geo.js.min(distance / length, 1.0)
+    geo.pt(from.x + d.x * ratio, from.y + d.y * ratio)
+}
+
+/// `getStickyNotePathCommands`: the outline of the paper or of its shadow, relative to the note. The path is left open;
+/// it is filled.
+pub fn get_sticky_note_path(e: model.Element, shadow: bool = false) -> geo.Path {
+    let points = get_sticky_note_render_points(e, shadow)
+    let radius = get_sticky_note_corner_radius(e)
+    // The note's seed keeps the same corner for the paper and its shadow through redraws and resizes.
+    let lifted: Option<u64> = if e.roughness == 2.0 {
+        let random = model.SeededRandom.new(e.seed)
+        .Some(std.f64.floor(random.next() * 4.0).to_u64())
+    } else {
+        .None
+    }
+    let path = geo.Path { segs: Vec.with_capacity(13) }
+    if radius == 0.0 && lifted.is_none() {
+        path.segs.push(.Move(points[0]))
+        for i in 1..4 { path.segs.push(.Line(points[i])) }
+        return path
+    }
+    path.segs.push(.Move(geo.Point.ZERO))
+    for i in 1..=4 { push_corner(mut path, e, points, i % 4, radius, lifted, shadow) }
+    path.segs[0] = match path.segs[path.segs.len() - 1] {
+        .Quad { p, .. } => .Move(p)
+        _ => .Move(points[0])
+    }
+    path
+}
+
+priv fn push_corner(mut path: geo.Path, e: model.Element, points: [geo.Point; 4], i: u64, radius: f64, lifted: Option<u64>, shadow: bool) {
+    let point = points[i]
+    let prev = points[(i + 3) % 4]
+    let next = points[(i + 1) % 4]
+    let rounding = geo.js.min(radius, geo.js.min(
+        std.f64.hypot(point.x - prev.x, point.y - prev.y) / 2.0,
+        std.f64.hypot(point.x - next.x, point.y - next.y) / 2.0
+    ))
+    if lifted != .Some(i) {
+        path.segs.push(.Line(point_at_distance(point, prev, rounding)))
+        path.segs.push(.Quad { c: point, p: point_at_distance(point, next, rounding) })
+        return
+    }
+    let size = geo.js.min(e.width, e.height)
+    let reach = geo.js.min(size * 0.18, 40.0)
+    // The shadow follows the paper inward at half the bend, keeping its usual offset from the light at the top left.
+    let lift = geo.js.min(size * 0.02, 5.0) * (if shadow { 0.5 } else { 1.0 })
+    let tip = geo.pt(point.x + (if i == 1 || i == 2 { -lift } else { lift }), point.y + (if i >= 2 { -lift } else { lift }))
+    let start = point_at_distance(point, prev, reach)
+    let end = point_at_distance(point, next, reach)
+    path.segs.push(.Line(start))
+    path.segs.push(.Quad { c: point_at_distance(point, prev, reach / 2.0), p: point_at_distance(tip, start, rounding) })
+    path.segs.push(.Quad { c: tip, p: point_at_distance(tip, end, rounding) })
+    path.segs.push(.Quad { c: point_at_distance(point, next, reach / 2.0), p: end })
+}
+
+/// From this moment on, local time is so many seconds ahead of UTC.
+@derive(Copy)
+pub struct UtcOffset { pub from: f64, pub seconds: f64 }
+
+/// The viewer's clock: the time now, in epoch milliseconds, and the offsets of their time zone in order.
+pub struct LocalTime { pub now: f64, pub offsets: Vec<UtcOffset> = [] }
+
+priv fn LocalTime.date(t: LocalTime, at: f64) -> std.time.Date {
+    let seconds = if t.offsets.is_empty() { 0.0 } else { t.offsets[0].seconds }
+    for offset in t.offsets {
+        if offset.from <= at { seconds = offset.seconds }
+    }
+    std.time.civil_from_days(std.f64.floor((at + seconds * 1000.0) / 86_400_000.0).to_i64())
+}
+
+/// The last moment a JavaScript `Date` can hold.
+priv const LAST_DATE: f64 = 8.64e15
+
+/// `getStickyNoteDateLabel`: the day a note was created, with the year unless it is this one or `short` is asked for.
+/// `.None` for a note without a usable timestamp.
+pub fn get_sticky_note_date_label(created: Option<f64>, time: LocalTime, short: bool = false) -> Option<str> {
+    let at = created ?? return .None
+    if !(at.abs() <= LAST_DATE) { return .None }
+    let date = time.date(std.f64.trunc(at))
+    let label = "${date.day.to_u64()} ${std.time.month_short(date.month)}"
+    if short || date.year == time.date(time.now).year { .Some(label) } else { .Some("$label ${date.year}") }
+}
+
+/// The text of a note's footer and where it ends, relative to the note: right-aligned, on its baseline.
+pub struct StickyNoteFooter { pub text: str, pub at: geo.Point }
+
+/// `getStickyNoteFooter`. `.None` for a note too small for one.
+pub fn get_sticky_note_footer(e: model.Element, time: LocalTime) -> Option<StickyNoteFooter> {
+    if e.width < model.STICKY_NOTE_MIN_SIZE || e.height < model.STICKY_NOTE_MIN_SIZE { return .None }
+    let short = e.width - model.STICKY_NOTE_PADDING * 2.0 < model.STICKY_NOTE_FOOTER_MIN_BODY_WIDTH_FOR_YEAR
+    let text = get_sticky_note_date_label(e.created, time, short) ?? return .None
+    let at = geo.pt(e.width - model.STICKY_NOTE_PADDING, e.height - model.STICKY_NOTE_FOOTER_BASELINE_FROM_BOTTOM)
+    .Some(StickyNoteFooter { text: move text, at })
+}

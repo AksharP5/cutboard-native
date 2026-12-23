@@ -1,0 +1,138 @@
+/// Shapes one run: a stretch of text in one face, script and direction. Follows `hb_ot_shape_internal`.
+namespace typeface
+
+/// `b` holds the run's characters in logical order; afterwards it holds its glyphs in visual order.
+priv fn shape_run(d: [u8], mut f: Face, plan: Plan, mut b: Buffer, mut scratch: Vec<Glyph>) {
+    if b.is_rtl {
+        for g in mut b.glyphs {
+            let other = mirrored(g.cp)
+            if other != g.cp && f.cached_glyph(d, other) != 0 { g.cp = other }
+        }
+    }
+    match plan.shaper {
+        .Thai => split_sara_am(mut b)
+        .Hangul => arrange_jamo(d, mut f, mut b)
+        _ => ()
+    }
+    normalize_run(d, mut f, mut b, plan, mut scratch)
+    if plan.shaper == .Arabic { join_arabic(mut b, plan.script) }
+    if plan.has_fractions { mark_fractions(mut b) }
+    if f.has_glyph_classes(d) {
+        for g in mut b.glyphs { g.props = glyph_props(d, f, g.id) }
+    } else {
+        for g in mut b.glyphs { g.props = if g.has(IS_UNICODE_MARK) && g.ccc != 0 || is_spacing_free_mark(g) { CLASS_MARK } else { CLASS_BASE } }
+    }
+    match plan.shaper {
+        .Indic => shape_indic(d, mut f, mut b, plan)
+        .Khmer => shape_khmer(d, mut f, mut b, plan)
+        .Myanmar => shape_myanmar(d, mut f, mut b, plan)
+        _ => run_stages(d, f, mut b, plan, 0, std.u32.MAX)
+    }
+    place_glyphs(d, mut f, mut b, plan)
+}
+
+@inline
+priv fn is_spacing_free_mark(g: Glyph) -> bool {
+    g.has(IS_UNICODE_MARK) && !g.has(IS_IGNORABLE) && props(g.cp).gc() == GC_MN
+}
+
+/// The substitutions of stages `from..=to`.
+priv fn run_stages(d: [u8], f: Face, mut b: Buffer, plan: Plan, from: u32, to: u32) {
+    let present = buffer_digest(b)
+    for i in 0..plan.gsub.len() {
+        let use_ = plan.gsub[i]
+        if use_.stage < from || use_.stage > to || !use_.digest.meets(present) { continue }
+        let before = buffer_digest(b)
+        substitute(d, f, mut b, use_)
+        // Glyphs only change where a lookup had something to start at, so the filter is rebuilt here alone.
+        present = buffer_digest(b).join(before)
+    }
+}
+
+priv fn buffer_digest(b: Buffer) -> Digest {
+    let present = Digest {}
+    for g in b.glyphs { present = present.join(Digest.of(g.id)) }
+    present
+}
+
+priv fn place_glyphs(d: [u8], mut f: Face, mut b: Buffer, plan: Plan) {
+    for g in mut b.glyphs { g.advance = f.advance(d, g.id) }
+    let marks_early = plan.shaper == .Myanmar
+    let marks_late = plan.shaper is .Default | .Arabic | .Hebrew | .Thai
+    if marks_early { zero_marks(mut b, false) }
+    if plan.uses_gpos {
+        let present = buffer_digest(b)
+        for i in 0..plan.gpos.len() {
+            if plan.gpos[i].digest.meets(present) { position(d, f, mut b, plan.gpos[i]) }
+        }
+    }
+    if plan.uses_kern_table { apply_kern_table(d, f, mut b) }
+    if marks_late { zero_marks(mut b, !plan.uses_gpos && !b.is_rtl) }
+    for g in mut b.glyphs {
+        if g.has(IS_IGNORABLE) && !g.has(IS_SUBSTITUTED) {
+            g.advance = 0
+            g.kern = 0
+            g.x = 0
+            g.y = 0
+        }
+    }
+    finish_attachments(mut b)
+    if !plan.uses_gpos && marks_late && plan.shaper != .Thai { place_marks(d, f, mut b) }
+    for i in 0..b.glyphs.len() {
+        if b.glyphs[i].space > SPACE_PLAIN { size_space(d, mut f, mut b.glyphs[i]) }
+    }
+    if b.is_rtl { b.glyphs.reverse() }
+}
+
+priv fn zero_marks(mut b: Buffer, adjust: bool) {
+    for g in mut b.glyphs {
+        if !g.is_mark() { continue }
+        if adjust { g.x -= g.width() }
+        g.set_width(0)
+    }
+}
+
+/// The width of a space the font lacks, from the em or from the glyph it should be as wide as.
+priv fn size_space(d: [u8], mut f: Face, mut g: Glyph) {
+    if g.has(IS_LIGATED) { return }
+    if g.space > SPACE_EM {
+        g.set_width(std.f64.round(f.upem / (g.space - SPACE_EM).to_f64()).to_i32())
+    } else if g.space == SPACE_4_18 {
+        g.set_width((f.upem * 4.0 / 18.0).to_i32())
+    } else if g.space == SPACE_NARROW {
+        g.set_width(g.width() / 2)
+    } else {
+        let model: [u32; 11] = if g.space == SPACE_FIGURE {
+            ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 0]
+        } else {
+            ['.', ',', 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        }
+        for cp in model {
+            let id = if cp == 0 { 0 } else { f.cached_glyph(d, cp) }
+            if id != 0 {
+                g.set_width(f.advance(d, id))
+                return
+            }
+        }
+    }
+}
+
+/// Turns on the fraction features for digits around U+2044.
+priv fn mark_fractions(mut b: Buffer) {
+    for i in 0..b.glyphs.len() {
+        if b.glyphs[i].cp != 0x2044 { continue }
+        let start = i
+        while start > 0 && is_digit(b.glyphs[start - 1]) {
+            start -= 1
+            b.glyphs[start].mask = b.glyphs[start].mask | MASK_FRAC | (if b.is_rtl { MASK_DNOM } else { MASK_NUMR })
+        }
+        b.glyphs[i].mask = b.glyphs[i].mask | MASK_FRAC
+        let end = i + 1
+        while end < b.glyphs.len() && is_digit(b.glyphs[end]) {
+            b.glyphs[end].mask = b.glyphs[end].mask | MASK_FRAC | (if b.is_rtl { MASK_NUMR } else { MASK_DNOM })
+            end += 1
+        }
+    }
+}
+
+priv fn is_digit(g: Glyph) -> bool { g.cp >= '0' && g.cp <= '9' || g.cp > 0x7F && props(g.cp).gc() == GC_ND }

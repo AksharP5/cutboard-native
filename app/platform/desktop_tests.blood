@@ -1,0 +1,413 @@
+/// Runs the real SDL with its offscreen display, and feeds it the events a device would send.
+/// One test, because a process has one display connection.
+namespace platform
+
+test "events, layers, cursors, clipboard and timers work against SDL" {
+    provide { std.sys.Env.Test, Sdl, TestHook } {
+        check_all() catch {
+            Missing { what } => std.test.assert_eq("no $what", "", "desktop")
+            e => fail e
+        }
+    }
+}
+
+fn check_all() needs { std.sys.Env, Sdl, TestHook } fails { Error, Missing } {
+    assert Sdl.set_hint(c"SDL_VIDEO_DRIVER", c"offscreen")
+    assert Sdl.set_hint(c"SDL_RENDER_DRIVER", c"software")
+    let app = App.open(AppInfo { name: "Test", version: "1", id: "test.platform" })?
+    assert driver_name() == "offscreen"
+    let window = app.open_window(WindowOptions { title: "Test", width: 200.0, height: 100.0, min_width: 1.0, min_height: 1.0 })?
+    check_layers(mut window)?
+    drain(mut app)
+    check_mouse(mut app, window.id)?
+    check_keys(mut app, window.id)?
+    check_wheel_and_pinch(mut app, window.id)?
+    check_pen(mut app, window.id)?
+    check_drop(mut app, window.id)?
+    check_window_events(mut app, window)?
+    check_timers_and_wakes(mut app)?
+    check_dialog_reply(mut app)?
+    check_cursors(mut app)?
+    check_clipboard(mut app, window)?
+    window.close()
+    app.close()
+}
+
+/// The event that should have come out next.
+@derive(Show)
+struct Missing { what: str }
+
+/// The next waiting event, which must exist.
+fn App.expect(mut app: App) -> Event needs { Sdl } fails { Missing } {
+    match app.poll() {
+        .Some(e) => e
+        .None => fail Missing { what: "event at all" }
+    }
+}
+
+@derive(Copy)
+struct Fake { words: [u64; 16] = [0; 16] }
+
+fn Fake.u32(mut f: Fake, at: u64, value: u32) -> Fake {
+    let shift = at % 8 * 8
+    f.words[at / 8] = f.words[at / 8] & ~(0xffff_ffff << shift) | value.to_u64() << shift
+    f
+}
+fn Fake.i32(mut f: Fake, at: u64, value: i32) -> Fake { f.u32(at, value.to_u32()) }
+fn Fake.u8(mut f: Fake, at: u64, value: u8) -> Fake {
+    let shift = at % 8 * 8
+    f.words[at / 8] = f.words[at / 8] & ~(0xff << shift) | value.to_u64() << shift
+    f
+}
+fn Fake.f32(mut f: Fake, at: u64, value: f64) -> Fake { f.u32(at, std.f32.to_bits(value.to_f32())) }
+
+fn fake(kind: u32, window: u32) -> Fake {
+    let f = Fake {}
+    let _ = f.u32(0, kind)
+    let _ = f.u32(16, window)
+    f
+}
+
+fn send(f: Fake) needs { Sdl } { assert Sdl.push_event(f.words) }
+
+fn drain(mut app: App) needs { Sdl } { while app.poll().is_some() {} }
+
+fn motion(window: u32, x: f64, y: f64, dx: f64, buttons: u32) -> Fake {
+    let f = fake(0x400, window)
+    let _ = f.u32(24, buttons)
+    let _ = f.f32(28, x)
+    let _ = f.f32(32, y)
+    let _ = f.f32(36, dx)
+    f
+}
+
+fn check_mouse(mut app: App, window: u32) needs { Sdl } fails { Missing } {
+    send(motion(window, 10.0, 20.0, 1.0, 0))
+    send(motion(window, 11.5, 20.0, 1.5, 0))
+    send(motion(window, 14.0, 21.0, 2.5, 0))
+    // A button in between ends the run.
+    send(motion(window, 15.0, 21.0, 1.0, 0b10))
+    let e = app.expect()?
+    let .Pointer(p) = e else { fail Missing { what: "motion, but ${e}" } }
+    assert p.phase == .Move && p.device == .Mouse
+    assert p.x == 14.0 && p.y == 21.0 && p.dx == 5.0
+    assert [s.x for s in app.samples()] == [10.0, 11.5, 14.0]
+    let e = app.expect()?
+    let .Pointer(held) = e else { fail Missing { what: "second motion, but ${e}" } }
+    assert held.x == 15.0 && held.buttons == 4 && held.pressure == 0.5
+
+    let press = fake(0x401, window)
+    let _ = press.u8(24, 3)
+    let _ = press.u8(25, 1)
+    let _ = press.u8(26, 2)
+    let _ = press.f32(28, 5.0)
+    let _ = press.f32(32, 6.0)
+    send(press)
+    let e = app.expect()?
+    let .Pointer(down) = e else { fail Missing { what: "press, but ${e}" } }
+    assert down.phase == .Down && down.button == .Right && down.clicks == 2 && down.buttons == 6
+    assert down.x == 5.0 && down.y == 6.0
+    let release = press
+    let _ = release.u32(0, 0x402)
+    let _ = release.u8(25, 0)
+    send(release)
+    let e = app.expect()?
+    let .Pointer(up) = e else { fail Missing { what: "release, but ${e}" } }
+    assert up.phase == .Up && up.buttons == 4
+}
+
+fn check_keys(mut app: App, window: u32) needs { Sdl } fails { Missing } {
+    // Ctrl+Shift+Z: the character is the shifted one, as browsers report it.
+    let f = fake(0x300, window)
+    let _ = f.u32(24, 29)
+    let _ = f.u32(28, 'z')
+    let _ = f.u32(32, 0x0041)
+    let _ = f.u8(37, 1)
+    send(f)
+    let e = app.expect()?
+    let .Key(k) = e else { fail Missing { what: "key, but ${e}" } }
+    assert k.down && k.repeat && k.code == "KeyZ" && k.key == "Z"
+    assert k.mods.ctrl && k.mods.shift && !k.mods.alt
+    assert app.mods().ctrl
+
+    let text = str_bytes("né\0")
+    let ptr = Sdl.malloc(std.ffi.CSize.from_u64(text.len()))
+    let _ = Sdl.write_mem(ptr, text, std.ffi.CSize.from_u64(text.len()))
+    let edit = fake(0x302, window)
+    edit.words[3] = ptr
+    let _ = edit.i32(32, 2)
+    let _ = edit.i32(36, -1)
+    send(edit)
+    let e = app.expect()?
+    let .Compose(c) = e else { fail Missing { what: "composition, but ${e}" } }
+    assert c.text == "né" && c.cursor == 2 && c.selected == 0
+    send(f)
+    let e = app.expect()?
+    let .Key(inside) = e else { fail Missing { what: "key, but ${e}" } }
+    assert inside.composing
+    let commit = fake(0x303, window)
+    commit.words[3] = ptr
+    send(commit)
+    let e = app.expect()?
+    let .Text { text: typed, .. } = e else { fail Missing { what: "text, but ${e}" } }
+    assert typed == "né"
+    Sdl.free(ptr)
+}
+
+fn wheel(window: u32, x: f64, y: f64, time_ns: u64) -> Fake {
+    let f = fake(0x403, window)
+    f.words[1] = time_ns
+    let _ = f.f32(24, x)
+    let _ = f.f32(28, y)
+    let _ = f.f32(36, 40.0)
+    let _ = f.f32(40, 30.0)
+    f
+}
+
+fn check_wheel_and_pinch(mut app: App, window: u32) needs { Sdl } fails { Missing } {
+    send(wheel(window, 0.0, 1.0, 1_000_000_000))
+    let e = app.expect()?
+    let .Wheel(notch) = e else { fail Missing { what: "wheel, but ${e}" } }
+    assert notch.dy == -100.0 && notch.dx == 0.0 && notch.x == 40.0 && notch.y == 30.0
+    assert !notch.precise
+    if std.os.target() is .Linux {
+        send(wheel(window, 0.33, -0.21, 9_000_000_000))
+        let e = app.expect()?
+    let .Wheel(pad) = e else { fail Missing { what: "wheel, but ${e}" } }
+        assert pad.precise && std.f64.abs(pad.dx - 3.3) < 1.0e-5 && std.f64.abs(pad.dy - 2.1) < 1.0e-5
+    }
+    for (kind, scale) in [(0x710u32, 0.0f64), (0x711, 1.25), (0x712, 0.0)] {
+        let f = Fake {}
+        let _ = f.u32(0, kind)
+        let _ = f.f32(16, scale)
+        let _ = f.u32(20, window)
+        send(f)
+    }
+    let e = app.expect()?
+    let .Pinch(begin) = e else { fail Missing { what: "pinch, but ${e}" } }
+    let e = app.expect()?
+    let .Pinch(step) = e else { fail Missing { what: "pinch, but ${e}" } }
+    let e = app.expect()?
+    let .Pinch(end) = e else { fail Missing { what: "pinch, but ${e}" } }
+    assert begin.phase == .Down && begin.scale == 1.0
+    assert step.phase == .Move && step.scale == 1.25 && step.window == window
+    assert end.phase == .Up && end.scale == 1.0
+}
+
+fn pen(kind: u32, window: u32, state: u32, x: f64) -> Fake {
+    let f = fake(kind, window)
+    let _ = f.u32(20, 7)
+    let _ = f.u32(24, state)
+    let _ = f.f32(28, x)
+    let _ = f.f32(32, 8.0)
+    f
+}
+
+fn pen_axis(window: u32, axis: u32, value: f64, x: f64) -> Fake {
+    let f = pen(PEN_AXIS, window, 1, x)
+    let _ = f.u32(36, axis)
+    let _ = f.f32(40, value)
+    f
+}
+
+fn check_pen(mut app: App, window: u32) needs { Sdl } fails { Missing } {
+    let tip = pen(0x1302, window, 1, 10.0)
+    send(tip)
+    send(pen_axis(window, 0, 0.25, 10.0))
+    let e = app.expect()?
+    let .Pointer(down) = e else { fail Missing { what: "pen, but ${e}" } }
+    assert down.device == .Pen && down.phase == .Down && down.id == 7 && down.buttons == 1
+    assert down.pressure == 0.25 && down.clicks == 1
+
+    send(pen(PEN_MOTION, window, 1, 11.0))
+    send(pen_axis(window, 0, 0.5, 11.0))
+    send(pen_axis(window, 1, 30.0, 11.0))
+    send(pen(PEN_MOTION, window, 1, 12.0))
+    send(pen_axis(window, 0, 0.75, 12.0))
+    let e = app.expect()?
+    let .Pointer(move_to) = e else { fail Missing { what: "pen motion, but ${e}" } }
+    assert move_to.x == 12.0 && move_to.pressure == 0.75 && move_to.tilt_x == 30.0 && move_to.dx == 2.0
+    assert [s.x for s in app.samples()] == [11.0, 12.0]
+    assert [s.pressure for s in app.samples()] == [0.5, 0.75]
+
+    send(pen(0x1303, window, 0, 12.0))
+    let e = app.expect()?
+    let .Pointer(up) = e else { fail Missing { what: "pen lift, but ${e}" } }
+    assert up.phase == .Up && up.pressure == 0.0 && up.buttons == 0
+
+    send(pen(0x1302, window, 1 | PEN_ERASER, 12.0))
+    let e = app.expect()?
+    let .Pointer(rub) = e else { fail Missing { what: "eraser, but ${e}" } }
+    assert rub.eraser && rub.button == .Eraser && rub.buttons == 32 && rub.clicks == 2
+    send(pen(0x1301, window, 0, 0.0))
+    assert app.poll() is .Some(.PointerLeave { .. })
+}
+
+fn check_drop(mut app: App, window: u32) needs { Sdl } fails { Missing } {
+    let paths = str_bytes("/tmp/a.png\0/tmp/b.excalidraw\0")
+    let ptr = Sdl.malloc(std.ffi.CSize.from_u64(paths.len()))
+    let _ = Sdl.write_mem(ptr, paths, std.ffi.CSize.from_u64(paths.len()))
+    send(fake(0x1002, window))
+    let over = fake(0x1004, window)
+    let _ = over.f32(20, 33.0)
+    let _ = over.f32(24, 44.0)
+    send(over)
+    for at in [0u64, 11] {
+        let file = over
+        let _ = file.u32(0, 0x1000)
+        file.words[5] = ptr + at
+        send(file)
+    }
+    send(fake(0x1003, window))
+    let e = app.expect()?
+    let .DragOver { x, y, .. } = e else { fail Missing { what: "drag, but ${e}" } }
+    assert x == 33.0 && y == 44.0
+    let e = app.expect()?
+    let .Drop(d) = e else { fail Missing { what: "drop, but ${e}" } }
+    assert d.files == ["/tmp/a.png", "/tmp/b.excalidraw"] && d.x == 33.0 && d.y == 44.0
+    let open = fake(0x1000, 0)
+    open.words[5] = ptr
+    send(open)
+    let e = app.expect()?
+    let .OpenFile { path } = e else { fail Missing { what: "file, but ${e}" } }
+    assert path == "/tmp/a.png"
+    Sdl.free(ptr)
+}
+
+fn check_window_events(mut app: App, window: Window) needs { Sdl } fails { Missing } {
+    let size = window.metrics()
+    assert size.width == 200.0 && size.height == 100.0 && size.scale == 1.0
+    // A resize arrives as several SDL events; the app hears of it once.
+    for kind in [0x206u32, 0x207, 0x214] { send(fake(kind, window.id)) }
+    send(fake(0x210, window.id))
+    assert app.poll() is .Some(.Resize { .. })
+    assert app.poll() is .Some(.CloseRequest { .. })
+    assert app.poll().is_none()
+    send(fake(0x100, 0))
+    assert app.poll() is .Some(.Quit)
+}
+
+fn check_timers_and_wakes(mut app: App) needs { Sdl } fails { Missing } {
+    let start = now_ns()
+    app.set_timer(1, 30_000_000)
+    app.set_timer(2, 10_000_000)
+    app.set_timer(3, 5_000_000)
+    app.clear_timer(3)
+    let .Timer { id: first } = app.next() else { fail Missing { what: "timer" } }
+    let .Timer { id: second } = app.next() else { fail Missing { what: "timer" } }
+    assert first == 2 && second == 1
+    assert now_ns() - start >= 30_000_000
+    assert app.poll().is_none()
+    app.waker().wake(-5)
+    let .Wake { code } = app.next() else { fail Missing { what: "wake" } }
+    assert code == -5
+}
+
+/// What a system dialog does once the person answers, without opening one.
+fn check_dialog_reply(mut app: App) needs { Sdl } fails { Missing } {
+    let filters = pack_filters([Filter { name: "Drawings", extensions: ["excalidraw", "json"] }])
+    let table: [u64; 2] = [c_word(filters + DIALOG_HEAD), c_word(filters + DIALOG_HEAD + 8)]
+    assert read_c_str(table[0]) == "Drawings" && read_c_str(table[1]) == "excalidraw;json"
+    let head = std.bytes.Bytes.new()
+    head.push_u32_le(app.user_event + DIALOG_DONE)
+    head.push_u32_le(9)
+    let _ = Sdl.write_mem(filters, head, std.ffi.CSize.from_u64(DIALOG_HEAD))
+    provide { std.mem.Arena } {
+        let names = [c"/a b", c"/ä"]
+        let list = Sdl.malloc(std.ffi.CSize.from_u64(24))
+        let words = std.bytes.Bytes.new()
+        for n in names { words.push_u64_le(n.as_ptr()) }
+        words.push_u64_le(0)
+        let _ = Sdl.write_mem(list, words, std.ffi.CSize.from_u64(24))
+        dialog_done(filters, list, 0)
+        Sdl.free(list)
+    }
+    let e = app.expect()?
+    let .Dialog(r) = e else { fail Missing { what: "answer, but ${e}" } }
+    assert r.id == 9 && r.paths == ["/a b", "/ä"] && r.filter == .Some(0) && r.error.is_none()
+}
+
+fn color_at(shot: [u8], x: u64, y: u64) -> [u8; 3] {
+    let at = (y * 200 + x) * 4
+    [shot[at], shot[at + 1], shot[at + 2]]
+}
+
+fn check_layers(mut window: Window) needs { Sdl } fails { Error } {
+    let canvas = window.add_layer(4, 4, false)?
+    let red = Vec.filled<u8>(64, 0)
+    for i in 0..16u64 {
+        red[i * 4] = 255
+        red[i * 4 + 3] = 255
+    }
+    window.upload(canvas, red, [Rect { x: 0, y: 0, w: 4, h: 4 }])?
+    // Half-covered premultiplied green, only in the damaged corner.
+    let green = Vec.filled<u8>(64, 0)
+    for i in 0..16u64 {
+        green[i * 4 + 1] = 128
+        green[i * 4 + 3] = 128
+    }
+    window.upload(canvas, green, [Rect { x: 2, y: 2, w: 9, h: 9 }])?
+    let draws = [Draw { layer: canvas, source: Area { x: 0.0, y: 0.0, w: 4.0, h: 4.0 }, target: Area { x: 10.0, y: 10.0, w: 40.0, h: 40.0 } }]
+    window.present([0, 0, 255], draws)?
+    let shot = window.capture([0, 0, 255], draws)?
+    assert shot.len() == 200 * 100 * 4
+    assert color_at(shot, 5, 5) == [0, 0, 255]
+    assert color_at(shot, 12, 12) == [255, 0, 0]
+    assert color_at(shot, 28, 28) == [255, 0, 0]
+    let mixed = color_at(shot, 45, 45)
+    assert mixed[0] == 0 && mixed[1] == 128 && mixed[2] >= 126 && mixed[2] <= 128
+    window.resize_layer(canvas, 8, 2)?
+    assert window.layer_size(canvas) == (8, 2)
+    window.restore_layers()?
+    assert window.renderer_name() == "software"
+}
+
+fn check_cursors(mut app: App) needs { Sdl } fails { Error } {
+    for closed in [false, true] {
+        let hand = hand_image(closed, 1.0)
+        let middle = (HAND_SIZE.to_u64() / 2 * HAND_SIZE.to_u64() + HAND_SIZE.to_u64() / 2) * 4
+        assert hand[middle] == 255 && hand[middle + 3] == 255
+        assert hand[3] == 0
+    }
+    app.set_cursor(.Grab)
+    app.set_cursor(.Hidden)
+    app.set_cursor(.Text)
+    let ring = app.add_cursor(CursorImage { rgba: Vec.filled(40 * 40 * 4, 255), width: 20, height: 20, hot_x: 10, hot_y: 10, scale: 2.0 })?
+    app.set_cursor(.Custom(ring))
+    assert app.cursor == .Custom(ring)
+    app.remove_cursor(ring)
+    assert app.cursor == .Default
+    assert shrink([255, 0, 0, 255, 0, 0, 0, 0], 2, 1, 1, 1) == [255, 0, 0, 127]
+}
+
+extern service TestHook {
+    @c_symbol("platform_test_render")
+    fn render() -> std.ffi.CFn<fn(u64) -> ()>;
+}
+
+@c_fn("platform_test_render")
+fn test_render(request: u64) {
+    answer_clip(request, { mime, seed => str_bytes("${mime}:${seed.len()}") })
+}
+
+fn test_renderer() -> std.ffi.CFn<fn(u64) -> ()> needs { TestHook } { TestHook.render() }
+
+fn check_clipboard(mut app: App, window: Window) needs { Sdl, TestHook } fails { Error } {
+    write_clipboard_text("héllo")?
+    assert clipboard_text() == "héllo"
+    let json = "{\"type\":\"excalidraw/clipboard\"}"
+    app.write_clipboard(window, [
+        ClipItem { mime: "text/plain", data: .Bytes(str_bytes(json)) }
+        ClipItem { mime: "text/html", data: .Bytes(str_bytes("<b>x</b>")) }
+        ClipItem { mime: "image/png", data: .Bytes([1, 0, 2]) }
+        ClipItem { mime: "image/svg+xml", data: .Lazy { render: test_renderer(), seed: [7, 7] } }
+    ])?
+    assert clipboard_text() == json
+    assert clipboard_types().contains("text/plain")
+    assert read_clipboard("image/png") == .Some([1u8, 0, 2])
+    assert read_clipboard("text/html") == .Some(str_bytes("<b>x</b>"))
+    assert read_clipboard("image/svg+xml") == .Some(str_bytes("image/svg+xml:2"))
+    assert read_clipboard("image/gif").is_none()
+    write_primary_text("middle")
+    assert primary_text() == "middle"
+}

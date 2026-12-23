@@ -1,0 +1,444 @@
+/// The geometry of lines, arrows and freedraw strokes that bounds and collision are built on: ports of the
+/// collision and elbow shapes in `element/src/shape.ts` and of the path functions in `linearElementEditor.ts`.
+namespace shape
+
+pub const ELBOW_ARROW_CORNER_RADIUS: f64 = 16.0
+
+/// Upstream's `[x1, y1, x2, y2, cx, cy]`.
+@derive(Copy, Eq, Show)
+pub struct Coords { pub x1: f64, pub y1: f64, pub x2: f64, pub y2: f64, pub cx: f64, pub cy: f64 }
+
+pub fn Coords.bounds(c: Coords) -> geo.Bounds { geo.Bounds { x1: c.x1, y1: c.y1, x2: c.x2, y2: c.y2 } }
+pub fn Coords.center(c: Coords) -> geo.Point { geo.pt(c.cx, c.cy) }
+
+priv fn coords_of(b: geo.Bounds) -> Coords {
+    Coords { x1: b.x1, y1: b.y1, x2: b.x2, y2: b.y2, cx: (b.x1 + b.x2) / 2.0, cy: (b.y1 + b.y2) / 2.0 }
+}
+
+/// `adjustRoughness`: small shapes are drawn less roughly.
+pub fn adjust_roughness(e: model.Element) -> f64 {
+    let max_size = geo.js.max(e.width, e.height)
+    let min_size = geo.js.min(e.width, e.height)
+    if min_size >= 20.0 && max_size >= 50.0
+        || min_size >= 15.0 && e.roundness.is_some() && can_change_roundness(e.ty)
+        || e.is_linear() && max_size >= 50.0 {
+        return e.roughness
+    }
+    geo.js.min(e.roughness / (if max_size < 10.0 { 3.0 } else { 2.0 }), 2.5)
+}
+
+/// Whether a line is drawn with its ends joined, as it is when it has a fill.
+priv fn is_filled_loop(e: model.Element) -> bool {
+    e.ty is .Line && e.background_color != "transparent" && e.background_color != "" && is_path_a_loop(e.points)
+}
+
+priv const ORIGIN: [geo.Point; 1] = [geo.Point.ZERO]
+
+/// `generateRoughOptions` as far as it shapes an outline.
+priv fn outline_options(e: model.Element, continuous: bool) -> sketch.Options {
+    sketch.Options {
+        seed: e.seed.to_i64()
+        roughness: adjust_roughness(e)
+        disable_multi_stroke: !(e.stroke_style is .Solid)
+        preserve_vertices: continuous || e.roughness < 2.0
+    }
+}
+
+/// The outline of an open path through `points` drawn in the element's style.
+priv fn open_outline(e: model.Element, points: [geo.Point]) -> Vec<geo.Seg> {
+    if e.roundness.is_some() { return stroke_of(sketch.curve(points, outline_options(e, false))) }
+    stroke_of(sketch.linear_path(points, outline_options(e, false)))
+}
+
+/// The curve a line or arrow is drawn with, relative to the element: the first shape `ShapeCache` generates for it.
+pub fn linear_element_outline(e: model.Element) -> Vec<geo.Seg> {
+    let path = if e.points.len() == 0 { ORIGIN[..] } else { e.points.view_of() }
+    if e.is_elbow_arrow() {
+        // Upstream doesn't draw elbow arrows of this size at all.
+        if path.any({ p => !(p.x.abs() <= 1e6 && p.y.abs() <= 1e6) }) { return [] }
+        return stroke_of(sketch.path_of(generate_elbow_arrow_shape(path, ELBOW_ARROW_CORNER_RADIUS), outline_options(e, true)))
+    }
+    if e.roundness.is_none() && is_filled_loop(e) { return stroke_of(sketch.polygon(path, outline_options(e, false))) }
+    open_outline(e, path)
+}
+
+/// `getCurvePathOps`: the stroked path of a drawing made without a fill.
+priv fn stroke_of(move d: sketch.Drawable) -> Vec<geo.Seg> {
+    if d.sets.len() == 0 { return [] }
+    std.mem.take(mut d.sets[0].path.segs)
+}
+
+/// Whether the segment before point `i` of an elbow arrow is too short to see between two longer ones heading the
+/// same way.
+priv fn is_jog(points: [geo.Point], i: u64) -> bool {
+    if i < 2 || i + 2 > points.len() { return false }
+    let a = points[i - 2]
+    let b = points[i - 1]
+    let c = points[i]
+    let d = points[i + 1]
+    geo.point_distance(b, c) < 1.0
+        && geo.point_distance(a, b) >= 1.0
+        && geo.point_distance(c, d) >= 1.0
+        && (b.x - a.x) * (d.x - c.x) + (b.y - a.y) * (d.y - c.y) > 0.0
+}
+
+/// `generateElbowArrowShape`: the route with its corners rounded off.
+pub fn generate_elbow_arrow_shape(route: [geo.Point], radius: f64) -> geo.Path {
+    let points: Vec<geo.Point> = Vec.with_capacity(route.len())
+    for i in 0..route.len() {
+        if !is_jog(route, i) && !is_jog(route, i + 1) { points.push(route[i]) }
+    }
+    let path = geo.Path { segs: Vec.with_capacity(points.len() * 2) }
+    let n = points.len()
+    if n == 0 { return path }
+    path.segs.push(.Move(points[0]))
+    for i in 1..n {
+        if i + 1 == n { break }
+        let prev = points[i - 1]
+        let point = points[i]
+        let next = points[i + 1]
+        let corner = geo.js.min(radius, geo.js.min(geo.point_distance(point, next) / 2.0, geo.point_distance(point, prev) / 2.0))
+        path.segs.push(.Line(beside_corner(point, prev, corner, heading_for_point_is_horizontal(point, prev))))
+        path.segs.push(.Quad { c: point, p: beside_corner(point, next, corner, heading_for_point_is_horizontal(next, point)) })
+    }
+    path.segs.push(.Line(points[n - 1]))
+    path
+}
+
+/// Where the rounding of `corner` meets the segment towards `other`.
+priv fn beside_corner(corner: geo.Point, other: geo.Point, by: f64, horizontal: bool) -> geo.Point {
+    if horizontal { return geo.pt(if other.x < corner.x { corner.x - by } else { corner.x + by }, corner.y) }
+    geo.pt(corner.x, if other.y < corner.y { corner.y - by } else { corner.y + by })
+}
+
+/// The bounds of the curves alone: upstream skips straight ops, which rough paths don't have.
+priv fn curve_ops_bounds(ops: [geo.Seg], spin: Rotation, shift: geo.Point) -> geo.Bounds {
+    let b = geo.Bounds.EMPTY
+    let at = geo.Point.ZERO
+    for op in ops {
+        match op {
+            .Move(p) => at = p
+            .Cubic { c1, c2, p } => {
+                b = grow(b, get_cubic_bezier_curve_bound(geo.curve(
+                    spin.apply(shift.add(at)),
+                    spin.apply(shift.add(c1)),
+                    spin.apply(shift.add(c2)),
+                    spin.apply(shift.add(p))
+                )))
+                at = p
+            }
+            .Line(_) | .Quad { .. } | .Close => {}
+        }
+    }
+    b
+}
+
+@inline
+priv fn grow(a: geo.Bounds, b: geo.Bounds) -> geo.Bounds {
+    geo.Bounds {
+        x1: geo.js.min(a.x1, b.x1)
+        y1: geo.js.min(a.y1, b.y1)
+        x2: geo.js.max(a.x2, b.x2)
+        y2: geo.js.max(a.y2, b.y2)
+    }
+}
+
+/// `getMinMaxXYFromCurvePathOps` in the ops' own coordinates.
+pub fn get_min_max_xy_from_curve_path_ops(ops: [geo.Seg]) -> geo.Bounds {
+    curve_ops_bounds(ops, rotation(geo.Point.ZERO, 0.0), geo.Point.ZERO)
+}
+
+/// Where a line or arrow lies before its rotation, from its outline.
+priv fn linear_coords(e: model.Element, ops: [geo.Seg]) -> Coords {
+    coords_of(get_min_max_xy_from_curve_path_ops(ops).translate(e.x, e.y))
+}
+
+/// `getFreeDrawElementAbsoluteCoords`.
+priv fn freedraw_coords(e: model.Element) -> Coords {
+    coords_of(geo.Bounds.of_points(e.points).translate(e.x, e.y))
+}
+
+/// What the rotation of a line, arrow or stroke turns around.
+pub fn linear_element_center(e: model.Element) -> geo.Point {
+    if e.ty is .Freedraw { return freedraw_coords(e).center() }
+    linear_coords(e, linear_element_outline(e)).center()
+}
+
+/// The parts of a freedraw element that shape its ink.
+pub fn freedraw_options(e: model.Element) -> sketch.Freedraw {
+    sketch.Freedraw {
+        stroke_width: e.stroke_width
+        streamline: e.streamline
+        constant: e.stroke_variability is .Constant
+        simulate_pressure: e.simulate_pressure
+    }
+}
+
+/// `deconstructLinearOrFreeDrawElement`: the outline a line, arrow or stroke is hit by, in scene coordinates and
+/// already rotated.
+pub fn deconstruct_linear_or_free_draw_element(e: model.Element) -> Outline {
+    linear_collision_outline(e, linear_element_center(e), e.angle)
+}
+
+/// `generateLinearCollisionShape` around a known centre.
+priv fn linear_collision_outline(e: model.Element, center: geo.Point, angle: f64) -> Outline {
+    let spin = rotation(center, angle)
+    if e.ty is .Freedraw { return freedraw_collision_outline(e, spin) }
+    let points = if e.points.len() == 0 { ORIGIN[..] } else { e.points.view_of() }
+    let at = geo.pt(e.x, e.y)
+    let options = sketch.Options {
+        seed: e.seed.to_i64()
+        disable_multi_stroke: true
+        disable_multi_stroke_fill: true
+        roughness: 0.0
+        preserve_vertices: true
+    }
+    if e.is_elbow_arrow() {
+        // Upstream leaves the rotation out: elbow arrows are never rotated.
+        let ops = stroke_of(sketch.path_of(generate_elbow_arrow_shape(points, ELBOW_ARROW_CORNER_RADIUS), move options))
+        return curves_of(ops, ops.len(), rotation(center, 0.0), at)
+    }
+    if e.roundness.is_some() {
+        let ops = stroke_of(sketch.curve(points, move options))
+        return curves_of(ops, std.num.min<u64>(ops.len(), e.points.len()), spin, at)
+    }
+    let lines: Vec<geo.LineSegment> = Vec.with_capacity(points.len())
+    let from = spin.apply(at.add(points[0]))
+    for i in 1..points.len() {
+        let to = spin.apply(at.add(points[i]))
+        lines.push(geo.line_segment(from, to))
+        from = to
+    }
+    Outline { lines: move lines }
+}
+
+priv fn curves_of(ops: [geo.Seg], count: u64, spin: Rotation, at: geo.Point) -> Outline {
+    let curves: Vec<geo.Curve> = Vec.with_capacity(count)
+    let from = geo.Point.ZERO
+    for i in 0..count {
+        match ops[i] {
+            .Move(p) | .Line(p) | .Quad { p, .. } => from = p
+            .Cubic { c1, c2, p } => {
+                curves.push(spin.apply_curve(geo.curve(at.add(from), at.add(c1), at.add(c2), at.add(p))))
+                from = p
+            }
+            .Close => {}
+        }
+    }
+    Outline { curves: move curves }
+}
+
+priv fn freedraw_collision_outline(e: model.Element, spin: Rotation) -> Outline {
+    let ink = freedraw_options(e)
+    let points = sketch.freedraw_outline_points(e.points, e.pressures, ink)
+    if points.len() < 2 { return Outline {} }
+    if ink.constant { points = geo.simplify(points, sketch.FREEDRAW_COLLISION_TOLERANCE) }
+    let n = points.len()
+    if n < 2 { return Outline {} }
+    let at = geo.pt(e.x, e.y)
+    let lines: Vec<geo.LineSegment> = Vec.with_capacity(n)
+    let first = spin.apply(at.add(points[0]))
+    let from = first
+    for i in 1..n {
+        let to = spin.apply(at.add(points[i]))
+        lines.push(geo.line_segment(from, to))
+        from = to
+    }
+    // The boundary never has a gap at the seam.
+    if points[0] != points[n - 1] { lines.push(geo.line_segment(from, first)) }
+    Outline { lines: move lines }
+}
+
+/// `getLinearElementPathSegments`: a path's segments in order, one kind of them only. Elbow arrows are their
+/// unrounded, unrotated route.
+pub fn get_linear_element_path_segments(e: model.Element) -> Outline {
+    path_segments(e, if e.is_elbow_arrow() { geo.Point.ZERO } else { linear_element_center(e) }, e.angle)
+}
+
+priv fn path_segments(e: model.Element, center: geo.Point, angle: f64) -> Outline {
+    if !e.is_elbow_arrow() { return linear_collision_outline(e, center, angle) }
+    let at = geo.pt(e.x, e.y)
+    let lines: Vec<geo.LineSegment> = Vec.with_capacity(e.points.len())
+    for i in 1..e.points.len() { lines.push(geo.line_segment(at.add(e.points[i - 1]), at.add(e.points[i]))) }
+    Outline { lines: move lines }
+}
+
+pub fn Outline.piece_count(o: Outline) -> u64 { if o.curves.len() > 0 { o.curves.len() } else { o.lines.len() } }
+
+pub fn Outline.piece_length(o: Outline, i: u64) -> f64 {
+    if o.curves.len() > 0 { geo.curve_length(o.curves[i]) } else { geo.point_distance(o.lines[i].a, o.lines[i].b) }
+}
+
+/// `LinearElementEditor.getPathLength`.
+pub fn get_path_length(e: model.Element) -> f64 {
+    let path = get_linear_element_path_segments(e)
+    let total = 0.0
+    for i in 0..path.piece_count() { total += path.piece_length(i) }
+    total
+}
+
+/// `LinearElementEditor.getPathParameterAtPoint`: how far along the path, from 0 to 1, its closest point to `p` is.
+pub fn get_path_parameter_at_point(e: model.Element, p: geo.Point) -> Option<f64> {
+    let path = get_linear_element_path_segments(e)
+    let curved = path.curves.len() > 0
+    let total: f64 = 0.0
+    let best_distance = std.f64.INFINITY
+    let before: f64 = 0.0
+    let within: f64 = 0.0
+    for i in 0..path.piece_count() {
+        let length = path.piece_length(i)
+        let t = if curved { geo.curve_closest_parameter(path.curves[i], p) } else { geo.line_segment_closest_parameter(p, path.lines[i]) }
+        let on_path = if curved { geo.bezier_equation(path.curves[i], t) } else { geo.line_segment_point_at(path.lines[i], t) }
+        let distance = geo.point_distance(p, on_path)
+        if distance < best_distance {
+            best_distance = distance
+            before = total
+            within = if curved { geo.curve_length_at_parameter(path.curves[i], t) } else { t * length }
+        }
+        total += length
+    }
+    if total == 0.0 { return .None }
+    .Some(geo.clamp((before + within) / total, 0.0, 1.0))
+}
+
+/// `LinearElementEditor.getPointAtPathParameter`: the scene point that far along the path.
+pub fn get_point_at_path_parameter(e: model.Element, parameter: f64) -> Option<geo.Point> {
+    point_at_path_parameter(get_linear_element_path_segments(e), parameter)
+}
+
+priv fn point_at_path_parameter(path: Outline, parameter: f64) -> Option<geo.Point> {
+    let n = path.piece_count()
+    if !std.f64.is_finite(parameter) || n == 0 { return .None }
+    let total = 0.0
+    for i in 0..n { total += path.piece_length(i) }
+    let target = geo.clamp(parameter, 0.0, 1.0) * total
+    let before = 0.0
+    for i in 0..n {
+        let length = path.piece_length(i)
+        // The last piece catches a target that floating point pushed past the total length.
+        if target <= before + length || i + 1 == n {
+            let fraction = if length == 0.0 { 0.0 } else { geo.clamp((target - before) / length, 0.0, 1.0) }
+            if path.curves.len() > 0 { return .Some(geo.curve_point_at_length(path.curves[i], fraction, .Some(length))) }
+            return .Some(geo.line_segment_point_at(path.lines[i], fraction))
+        }
+        before += length
+    }
+    .None
+}
+
+/// `LinearElementEditor.getPointGlobalCoordinates`: a point of the element in the scene.
+pub fn get_point_global_coordinates(e: model.Element, p: geo.Point) -> geo.Point {
+    geo.point_rotate_rads(geo.pt(e.x + p.x, e.y + p.y), linear_element_center(e), e.angle)
+}
+
+/// `LinearElementEditor.getPointsGlobalCoordinates`.
+pub fn get_points_global_coordinates(e: model.Element) -> Vec<geo.Point> {
+    let spin = rotation(linear_element_center(e), e.angle)
+    let at = geo.pt(e.x, e.y)
+    [spin.apply(at.add(p)) for p in e.points]
+}
+
+/// `LinearElementEditor.getPointAtIndexGlobalCoordinates`. Negative indices count from the end; one that has no
+/// point gives the element's origin.
+pub fn get_point_at_index_global_coordinates(e: model.Element, index: i64) -> geo.Point {
+    let n = e.points.len().to_i64()
+    let i = if index < 0 { n + index } else { index }
+    let p = if i >= 0 && i < n { e.points[i.to_u64()] } else { geo.Point.ZERO }
+    get_point_global_coordinates(e, p)
+}
+
+/// `LinearElementEditor.getSegmentMidPoint` for the segment that ends at point `index`.
+pub fn get_segment_mid_point(e: model.Element, index: u64) -> geo.Point requires index >= 1 {
+    segment_mid_point(e, index, if e.is_elbow_arrow() { geo.Point.ZERO } else { linear_element_center(e) }, e.angle)
+}
+
+priv fn segment_mid_point(e: model.Element, index: u64, center: geo.Point, angle: f64) -> geo.Point {
+    if e.is_elbow_arrow() {
+        return geo.point_center(e.points[index - 1], e.points[index]).add(geo.pt(e.x, e.y))
+    }
+    let outline = linear_collision_outline(e, center, angle)
+    if outline.lines.len() > 0 { return geo.point_center(outline.lines[index - 1].a, outline.lines[index - 1].b) }
+    geo.curve_point_at_length(outline.curves[index - 1], 0.5)
+}
+
+/// `LinearElementEditor.getBoundTextElementCenter`: the middle point, or the middle of the middle segment.
+pub fn get_bound_text_element_center(e: model.Element) -> geo.Point {
+    bound_text_center(e, linear_element_center(e), e.angle)
+}
+
+priv fn bound_text_center(e: model.Element, center: geo.Point, angle: f64) -> geo.Point {
+    let n = e.points.len()
+    if n % 2 == 1 { return geo.point_rotate_rads(geo.pt(e.x + e.points[n / 2].x, e.y + e.points[n / 2].y), center, angle) }
+    segment_mid_point(e, n / 2, center, angle)
+}
+
+/// `LinearElementEditor.getBoundTextElementPosition`: the top left corner of a line's or arrow's label.
+pub fn get_bound_text_element_position(e: model.Element, label: model.Element) -> geo.Point {
+    if e.points.len() < 2 { return geo.pt(label.x, label.y) }
+    label_position(e, label, linear_element_center(e), e.angle)
+}
+
+priv fn label_position(e: model.Element, label: model.Element, center: geo.Point, angle: f64) -> geo.Point {
+    if e.points.len() < 2 { return geo.pt(label.x, label.y) }
+    let half = geo.pt(label.width / 2.0, label.height / 2.0)
+    if e.ty is .Arrow && label.label_position is .Some(parameter) {
+        if point_at_path_parameter(path_segments(e, center, angle), parameter) is .Some(p) { return p.sub(half) }
+    }
+    bound_text_center(e, center, angle).sub(half)
+}
+
+/// Where a text element is drawn: an arrow's label goes with the arrow, not by its own coordinates
+/// (`getTextElementWithAccuratePosition`).
+pub fn get_text_element_position(e: model.Element, scene: model.Scene) -> geo.Point {
+    if get_container_element(e, scene) is .Some(container) {
+        if container.ty is .Arrow { return get_bound_text_element_position(container, e) }
+    }
+    geo.pt(e.x, e.y)
+}
+
+/// `LinearElementEditor.getMinMaxXYWithBoundText`: `b` grown to take in the label at `label`, in the frame turned
+/// back by `angle`.
+priv fn bounds_with_label(b: geo.Bounds, label: geo.Bounds, angle: f64) -> geo.Bounds {
+    let center = geo.pt((b.x1 + b.x2) / 2.0, (b.y1 + b.y2) / 2.0)
+    let spin = rotation(center, angle)
+    let back = rotation(center, -angle)
+    let top_left = spin.apply(geo.pt(b.x1, b.y1))
+    let top_right = spin.apply(geo.pt(b.x2, b.y1))
+    let label_top_left = back.apply(geo.pt(label.x1, label.y1))
+    let label_top_right = back.apply(geo.pt(label.x2, label.y1))
+    let label_bottom_left = back.apply(geo.pt(label.x1, label.y2))
+    let label_bottom_right = back.apply(geo.pt(label.x2, label.y2))
+    if top_left.x < top_right.x && top_left.y >= top_right.y {
+        return geo.Bounds {
+            x1: geo.js.min(b.x1, label_bottom_left.x)
+            y1: geo.js.min(b.y1, label_top_left.y)
+            x2: geo.js.max(b.x2, geo.js.max(label_top_right.x, label_bottom_right.x))
+            y2: geo.js.max(b.y2, label_bottom_right.y)
+        }
+    }
+    if top_left.x >= top_right.x && top_left.y > top_right.y {
+        return geo.Bounds {
+            x1: geo.js.min(b.x1, label_bottom_right.x)
+            y1: geo.js.min(b.y1, label_bottom_left.y)
+            x2: geo.js.max(b.x2, geo.js.max(label_top_left.x, label_top_right.x))
+            y2: geo.js.max(b.y2, label_top_right.y)
+        }
+    }
+    if top_left.x >= top_right.x {
+        return geo.Bounds {
+            x1: geo.js.min(b.x1, label_top_right.x)
+            y1: geo.js.min(b.y1, label_bottom_right.y)
+            x2: geo.js.max(b.x2, label_bottom_left.x)
+            y2: geo.js.max(b.y2, label_top_left.y)
+        }
+    }
+    if top_left.y <= top_right.y {
+        return geo.Bounds {
+            x1: geo.js.min(b.x1, geo.js.min(label_top_right.x, label_top_left.x))
+            y1: geo.js.min(b.y1, label_top_right.y)
+            x2: geo.js.max(b.x2, label_bottom_right.x)
+            y2: geo.js.max(b.y2, label_bottom_left.y)
+        }
+    }
+    b
+}

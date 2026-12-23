@@ -1,0 +1,152 @@
+/// Reads what the `oracle/arrows-*.ts` suites write: scenes with bound and fixed arrows, updates, and the state of
+/// an element after each step.
+namespace shape
+
+fn optional_field(c: std.json.Cursor, name: str) -> Option<std.json.Cursor> { if (try c.field(name)) is .Ok(v) { .Some(v) } else { .None } }
+
+fn segment_of(c: std.json.Cursor) -> model.FixedSegment {
+    let n = numbers_of(c)
+    model.FixedSegment { index: n[0].to_u64(), start: geo.pt(n[1], n[2]), end: geo.pt(n[3], n[4]) }
+}
+
+fn segments_of(c: std.json.Cursor) -> Vec<model.FixedSegment> {
+    let out: Vec<model.FixedSegment> = []
+    let list = c
+    while (list.next_elem() ?? .None) is .Some(s) { out.push(segment_of(s)) }
+    out
+}
+
+fn points_of(c: std.json.Cursor) -> Vec<geo.Point> {
+    let out: Vec<geo.Point> = []
+    let list = c
+    while (list.next_elem() ?? .None) is .Some(p) { out.push(point_of(p)) }
+    out
+}
+
+fn bool_field(c: std.json.Cursor, name: str) -> Option<bool> {
+    let .Some(v) = optional_field(c, name) else { return .None }
+    .Some(v.as_bool() ?? false)
+}
+
+fn number_field(c: std.json.Cursor, name: str) -> Option<f64> {
+    let .Some(v) = optional_field(c, name) else { return .None }
+    if is_null(v) { .None } else { .Some(number_of(v)) }
+}
+
+fn arrow_element_of(c: std.json.Cursor) -> model.Element {
+    let e = element_of(c)
+    if optional_field(c, "fixedSegments") is .Some(list) { e.fixed_segments = .Some(segments_of(list)) }
+    e.start_is_special = bool_field(c, "startIsSpecial")
+    e.end_is_special = bool_field(c, "endIsSpecial")
+    e
+}
+
+fn arrow_scene_of(c: std.json.Cursor) -> model.Scene {
+    let elements: Vec<model.Element> = []
+    let list = c
+    while (list.next_elem() ?? .None) is .Some(e) { elements.push(arrow_element_of(e)) }
+    model.Scene.new(move elements)
+}
+
+fn nullable_binding(c: std.json.Cursor, name: str) -> Option<Option<model.Binding>> {
+    let .Some(v) = optional_field(c, name) else { return .None }
+    .Some(binding_of(v))
+}
+
+fn nullable_arrowhead(c: std.json.Cursor, name: str) -> Option<Option<model.Arrowhead>> {
+    let .Some(v) = optional_field(c, name) else { return .None }
+    .Some(if is_null(v) { .None } else { .Some(arrowhead_of(text_of(v))) })
+}
+
+fn update_of(c: std.json.Cursor) -> model.ElementUpdate {
+    let u = model.ElementUpdate {}
+    u.x = number_field(c, "x")
+    u.y = number_field(c, "y")
+    u.width = number_field(c, "width")
+    u.height = number_field(c, "height")
+    u.angle = number_field(c, "angle")
+    if optional_field(c, "points") is .Some(points) { u.points = .Some(points_of(points)) }
+    if optional_field(c, "fixedSegments") is .Some(list) { u.fixed_segments = .Some(.Some(segments_of(list))) }
+    u.start_binding = nullable_binding(c, "startBinding")
+    u.end_binding = nullable_binding(c, "endBinding")
+    u.start_arrowhead = nullable_arrowhead(c, "startArrowhead")
+    u.end_arrowhead = nullable_arrowhead(c, "endArrowhead")
+    u
+}
+
+fn elbow_options_of(c: std.json.Cursor) -> ElbowOptions {
+    ElbowOptions {
+        is_dragging: bool_field(c, "isDragging") ?? false
+        is_binding_enabled: bool_field(c, "isBindingEnabled") ?? true
+        is_midpoint_snapping_enabled: bool_field(c, "isMidpointSnappingEnabled") ?? true
+        start_inside: bool_field(c, "startInside")
+        end_inside: bool_field(c, "endInside")
+    }
+}
+
+fn nullable_flag(x: Option<bool>) -> f64 {
+    if x is .Some(v) { if v { 1.0 } else { 0.0 } } else { -1.0 }
+}
+
+fn position_number(scene: model.Scene, id: str) -> f64 {
+    if scene.position(id) is .Some(i) { i.to_f64() } else { -2.0 }
+}
+
+/// `stateOf` of `oracle/arrows-scene.ts`.
+fn state_of(scene: model.Scene, i: u64) -> Vec<f64> {
+    let e = scene.elements.get_view(i) ?? return []
+    let g = Got {}
+    for x in [e.version.to_f64(), e.x, e.y, e.width, e.height, e.angle] { g.num(x) }
+    g.flag(e.is_deleted)
+    g.num(e.points.len().to_f64())
+    g.points(e.points)
+    if e.fixed_segments is .Some(list) {
+        g.num(list.len().to_f64())
+        for s in list {
+            g.num(s.index.to_f64())
+            g.point(s.start)
+            g.point(s.end)
+        }
+    } else {
+        g.num(-1.0)
+    }
+    g.num(nullable_flag(e.start_is_special))
+    g.num(nullable_flag(e.end_is_special))
+    binding_out(scene, e.start_binding, mut g)
+    binding_out(scene, e.end_binding, mut g)
+    if e.bound_elements is .Some(list) {
+        g.num(list.len().to_f64())
+        for b in list {
+            g.num(position_number(scene, b.id))
+            g.flag(b.ty is .Text)
+        }
+    } else {
+        g.num(-1.0)
+    }
+    g.num(if e.container_id is .Some(id) { position_number(scene, id) } else { -1.0 })
+    g.nums
+}
+
+fn binding_out(scene: model.Scene, binding: Option<model.Binding>, mut g: Got) {
+    let .Some(b) = binding else {
+        g.num(-1.0)
+        return
+    }
+    g.num(position_number(scene, b.element_id))
+    g.num(match b.mode {
+        .Inside => 0.0
+        .Orbit => 1.0
+        .Skip => 2.0
+    })
+    g.point(b.fixed_point)
+}
+
+fn check_state(label: str, scene: model.Scene, i: u64, want: std.json.Cursor) needs { std.test.Asserts } {
+    let got = state_of(scene, i)
+    let expected = numbers_of(want)
+    let same = got.len() == expected.len()
+    if same {
+        for k in 0..got.len() { same = same && same_number(got[k], expected[k]) }
+    }
+    if !same { std.test.fail_msg("$label\n got $got\nwant $expected") }
+}

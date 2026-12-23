@@ -1,0 +1,142 @@
+/// Compares restoring scenes and libraries with upstream: `oracle/model_restore.ts`.
+namespace model
+
+/// Answers with what upstream computed: `migrations` for old bindings, `restored` for everything measured.
+priv layer Recorded(restored: std.json.Value, migrations: std.json.Value): RestoreGeometry {
+    fn migrate_binding(arrow: Element, end: ArrowEnd, scene: Scene) -> Option<Binding> {
+        assert scene.get_any(binding_target(arrow, end)).is_some()
+        let side = if end is .Start { "startBinding" } else { "endBinding" }
+        for i in 0..migrations.len() {
+            let m = item(migrations, i)
+            if text_at(m, 0) == arrow.id && text_at(m, 1) == side {
+                let answer = binding_value(item(m, 2)) ?? { return .None }
+                answer.order = .ModeElementPoint
+                return .Some(move answer)
+            }
+        }
+        .None
+    }
+    fn refresh_text_dimensions(text: Element, scene: Scene) -> Option<ElementUpdate> {
+        if text.is_deleted { return .None }
+        .Some(recorded_update(restored, text.id))
+    }
+    fn sticky_note_layout(note: Element, scene: Scene) -> StickyNoteLayout {
+        let layout = StickyNoteLayout { note: recorded_update(restored, note.id) }
+        layout.note.base_height = .Some((recorded_element(restored, note.id) ?? Element {}).base_height)
+        if get_bound_text_element_id(note) is .Some(id) {
+            let label = recorded_update(restored, id)
+            let after = recorded_element(restored, id) ?? Element {}
+            label.font_size = .Some(after.font_size)
+            label.base_font_size = .Some(after.base_font_size)
+            label.angle = .Some(after.angle)
+            layout.label = .Some(move label)
+        }
+        layout
+    }
+    fn route_elbow_arrow(arrow: Element, scene: Scene) -> Option<ElementUpdate> {
+        let after = recorded_element(restored, arrow.id) ?? { return .None }
+        .Some(ElementUpdate {
+            x: .Some(after.x),
+            y: .Some(after.y),
+            width: .Some(after.width),
+            height: .Some(after.height),
+            points: .Some(after.points.clone()),
+            fixed_segments: .Some(after.fixed_segments.clone()),
+            start_is_special: .Some(after.start_is_special),
+            end_is_special: .Some(after.end_is_special),
+        })
+    }
+}
+
+fn recorded_element(restored: std.json.Value, id: str) -> Option<Element> {
+    for i in 0..restored.len() {
+        let e = read_element(item(restored, i).encode()) ?? { return .None }
+        if e.id == id { return .Some(move e) }
+    }
+    .None
+}
+
+fn recorded_update(restored: std.json.Value, id: str) -> ElementUpdate {
+    let after = recorded_element(restored, id) ?? { return ElementUpdate {} }
+    ElementUpdate {
+        x: .Some(after.x),
+        y: .Some(after.y),
+        width: .Some(after.width),
+        height: .Some(after.height),
+        text: if after.ty is .Text { .Some(after.text.clone()) } else { .None },
+    }
+}
+
+fn elements_in(text: str) -> Vec<Element> fails { InvalidFile } {
+    read_document("{\"type\":\"excalidraw\",\"elements\":$text}")?.elements
+}
+
+fn elements_text(elements: Vec<Element>) -> str {
+    let out = std.bytes.Bytes.new()
+    let w = ElementWriter.new()
+    push_elements(mut w, mut out, elements, 0)
+    compact(out.into_str() ?? "")
+}
+
+fn has(v: std.json.Value, key: str) -> bool { field(v, key).as_bool() ?? false }
+
+test "documents of every age are restored as upstream restores them" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        let cases = field(fixture("restore"), "cases")
+        let ok = true
+        assert cases.len() == 191
+        for i in 0..cases.len() {
+            let c = item(cases, i)
+            let options = RestoreOptions {
+                refresh_dimensions: has(item(c, 2), "refreshDimensions"),
+                repair_bindings: has(item(c, 2), "repairBindings"),
+                delete_invisible_elements: has(item(c, 2), "deleteInvisibleElements"),
+            }
+            let env = Env.for_tests((item(c, 3).as_u64() ?? 0).to_u32())
+            let existing = Scene.new(elements_in(text_at(c, 1))?)
+            let want = compact(text_at(c, 4))
+            let elements = elements_in(text_at(c, 0))?
+            let after = std.json.Value.parse(want)?
+            provide { Recorded(after, item(c, 5)) } {
+                let got = restore_elements(move elements, existing, options, mut env)
+                if !same_text("scene $i ${item(c, 2).encode()}", elements_text(got), want) { ok = false }
+            }
+        }
+        assert ok
+    }
+}
+
+test "restored elements outrank other edits of theirs" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        let cases = field(fixture("restore"), "bumps")
+        let ok = true
+        assert cases.len() == 8
+        for i in 0..cases.len() {
+            let c = item(cases, i)
+            let env = Env.for_tests((item(c, 2).as_u64() ?? 0).to_u32())
+            let elements = elements_in(text_at(c, 0))?
+            bump_element_versions(mut elements, Scene.new(elements_in(text_at(c, 1))?), mut env)
+            if !same_text("bump $i", elements_text(elements), compact(text_at(c, 3))) { ok = false }
+        }
+        assert ok
+    }
+}
+
+test "libraries of both versions are restored as upstream restores them" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        let cases = field(fixture("restore"), "libraries")
+        let ok = true
+        assert cases.len() == 12
+        for i in 0..cases.len() {
+            let c = item(cases, i)
+            let env = Env.for_tests((item(c, 1).as_u64() ?? 0).to_u32())
+            let library = read_library(text_at(c, 0), .Unpublished)?
+            provide { Recorded(std.json.Value.Null, std.json.Value.Null) } {
+                let items = restore_library_items(move library.items, mut env)
+                let saved = std.json.Value.parse(serialize_library_as_json(items, "x"))?
+                if !same_text("library $i", field(saved, "libraryItems").encode(), compact(text_at(c, 2))) { ok = false }
+            }
+        }
+        assert ok
+    }
+}
