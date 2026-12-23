@@ -1,0 +1,147 @@
+/// What is under the pointer. Port of the hit testing in `components/App.tsx`: `getElementAtPosition`,
+/// `getElementsAtPosition`, `hitElement`, `isClippedByFrameAt`, `frameNameBoundsCache` and
+/// `getTopLayerFrameAtSceneCoords`. Elements are positions in `scene.elements`.
+namespace editor
+
+@derive(Copy)
+pub struct HitOptions {
+    pub include_bound_text: bool = false
+    pub include_locked: bool = false
+    /// A selected element wins over what lies above it.
+    pub prefer_selected: bool = false
+}
+
+/// `getElementAtPosition`.
+pub fn Editor.get_element_at_position(mut e: Editor, p: geo.Point, options: HitOptions = HitOptions {}) -> Option<u64> {
+    let hits = e.get_elements_at_position(p, options)
+    e.pick_hit(p, hits, options.prefer_selected)
+}
+
+/// The one of several hits that counts: the highest, unless only its box was hit.
+pub fn Editor.pick_hit(mut e: Editor, p: geo.Point, hits: [u64], prefer_selected: bool = false) -> Option<u64> {
+    if hits.is_empty() { return .None }
+    let top = hits[hits.len() - 1]
+    if hits.len() == 1 { return .Some(top) }
+    if prefer_selected {
+        for n in 0..hits.len() {
+            let i = hits[hits.len() - 1 - n]
+            if e.is_selected(e.scene.elements[i].id) { return .Some(i) }
+        }
+    }
+    let threshold = e.get_element_hit_threshold(top) / 2.0
+    let name = e.frame_name_bounds(top, p)
+    let is_exact = shape.hit_element_bound_text(p, e.scene.elements[top], e.scene, threshold)
+        || shape.hit_element_itself(p, e.scene.elements[top], e.scene, threshold, name)
+    .Some(if is_exact { top } else { hits[hits.len() - 2] })
+}
+
+/// `getElementsAtPosition`, lowest first. Embedded pages count as above everything else.
+pub fn Editor.get_elements_at_position(mut e: Editor, p: geo.Point, options: HitOptions = HitOptions {}) -> Vec<u64> {
+    let hits: Vec<u64> = []
+    let embeds: Vec<u64> = []
+    for i in 0..e.scene.elements.len() {
+        let x = e.scene.elements[i]
+        if x.is_deleted || (x.locked && !options.include_locked) { continue }
+        if !options.include_bound_text && x.is_bound_to_container() { continue }
+        if !e.hit_element(p, i) || e.is_clipped_by_frame_at(p, i) { continue }
+        if e.scene.elements[i].is_iframe_like() { embeds.push(i) } else { hits.push(i) }
+    }
+    hits.append_move(move embeds)
+    hits
+}
+
+/// `isClippedByFrameAt`.
+pub fn Editor.is_clipped_by_frame_at(e: Editor, p: geo.Point, i: u64) -> bool {
+    let x = e.scene.elements[i]
+    let .Some(frame) = shape.get_containing_frame(x, e.scene) else { return false }
+    e.state.frame_rendering.enabled && e.state.frame_rendering.clip && !x.is_iframe_like()
+        && shape.is_frame_clippable(x, e.scene) && !shape.is_cursor_in_frame(p, frame, e.scene)
+}
+
+/// `getElementHitThreshold`.
+pub fn Editor.get_element_hit_threshold(e: Editor, i: u64) -> f64 {
+    geo.js.max(e.scene.elements[i].stroke_width / 2.0 + 0.1, 0.85 * (model.DEFAULT_COLLISION_THRESHOLD / e.state.zoom))
+}
+
+/// `hitElement`. A selected element is hit anywhere in its box, unless `consider_bounding_box` is off.
+pub fn Editor.hit_element(mut e: Editor, p: geo.Point, i: u64, consider_bounding_box: bool = true) -> bool {
+    let threshold = e.get_element_hit_threshold(i)
+    let label = e.label_position(i)
+    let may_hit = e.bounds.may_hit(e.scene, i, p, threshold)
+    let may_hit_label = if label is .Some(l) { e.bounds.may_hit(e.scene, l, p, threshold) } else { false }
+    let is_frame = e.scene.elements[i].is_frame_like()
+    if !may_hit && !may_hit_label && !is_frame { return false }
+
+    if may_hit && consider_bounding_box && e.is_selected(e.scene.elements[i].id)
+        && shape.has_bounding_box(e.scene, [i], e.state.selected_linear_element) {
+        let x = e.scene.elements[i]
+        // The box of a wedge is that of its whole ellipse, which the other slices of the pie share.
+        let is_hit = if x.is_ellipse_arc() { shape.hit_element_itself(p, x, e.scene, threshold, .None, true) }
+            else { shape.hit_element_bounding_box(p, x, e.scene, threshold) }
+        if is_hit { return true }
+    }
+    if label is .Some(l) {
+        if may_hit_label && shape.hit_element_itself(p, e.scene.elements[l], e.scene, threshold) { return true }
+    }
+    let name = e.frame_name_bounds(i, p)
+    if !may_hit && name.is_none() { return false }
+    shape.hit_element_itself(p, e.scene.elements[i], e.scene, threshold, name)
+}
+
+/// The position of the live label of an element.
+pub fn Editor.label_position(e: Editor, i: u64) -> Option<u64> {
+    let .Some(id) = model.get_bound_text_element_id(e.scene.elements[i]) else { return .None }
+    let .Some(at) = e.scene.position(id) else { return .None }
+    if e.scene.elements[at].is_deleted { .None } else { .Some(at) }
+}
+
+/// `frameNameBoundsCache`: the box of the frame's name, above the frame, as far as the frame is wide. `.None` for
+/// other elements, names that are not shown, and names whose line is not level with the point.
+pub fn Editor.frame_name_bounds(mut e: Editor, i: u64, near: geo.Point) -> Option<geo.Bounds> {
+    let frame = e.scene.elements[i]
+    if !frame.is_frame_like() || !e.ui.shows_frame_names || !e.state.frame_rendering.enabled || !e.state.frame_rendering.name { return .None }
+    let zoom = e.state.zoom
+    let height = model.FRAME_NAME_FONT_SIZE * model.FRAME_NAME_LINE_HEIGHT
+    let y = frame.y - (height + model.FRAME_NAME_OFFSET_Y) / zoom
+    let reach = e.get_element_hit_threshold(i)
+    if near.y < y - reach || near.y > y + height / zoom + reach { return .None }
+    if near.x < frame.x - reach || near.x > frame.x + frame.width + reach { return .None }
+    let font = e.fonts.font(.BuiltIn(model.FONT_ASSISTANT), model.FRAME_NAME_FONT_SIZE)
+    let width = geo.js.min(typeface.get_line_width(mut e.fonts, shape.get_frame_like_title(e.scene.elements[i]), font), e.scene.elements[i].width * zoom)
+    if width == 0.0 { return .None }
+    let x = e.scene.elements[i].x
+    .Some(geo.Bounds { x1: x, y1: y, x2: x + width / zoom, y2: y + height / zoom })
+}
+
+/// `getTopLayerFrameAtSceneCoords`: the frame that something at the point goes into. `excluded` are not looked at
+/// as covers, such as what is being dragged; `current` is the frame that has it now.
+pub fn Editor.get_top_layer_frame_at(mut e: Editor, p: geo.Point, excluded: Option<view Set<str>> = .None, current: Option<str> = .None) -> Option<u64> {
+    let under = [i for i in e.scene.frames() if !e.scene.elements[i].is_deleted && !e.scene.elements[i].locked && shape.is_cursor_in_frame(p, e.scene.elements[i], e.scene)]
+    if under.is_empty() { return .None }
+    let top = under[under.len() - 1]
+    let hits = e.get_elements_at_position(p, HitOptions { include_locked: true })
+    if excluded is .Some(ids) { hits.retain { i => !ids.contains(e.scene.elements[i].id) } }
+    if hits.is_empty() { return .Some(top) }
+    let hit = hits[hits.len() - 1]
+    let x = e.scene.elements[hit]
+    if (x.is_frame_like() && !x.locked) || hit <= top { return .Some(top) }
+    // Something covers the frame at the point: only what it belongs to counts.
+    if current is .Some(id) {
+        if under.find_index({ i => e.scene.elements[i].id == id }) is .Some(at) { return .Some(under[at]) }
+    }
+    if x.frame_id is .Some(id) {
+        if under.find_index({ i => e.scene.elements[i].id == id }) is .Some(at) { return .Some(under[at]) }
+    }
+    .None
+}
+
+/// `updateFrameToHighlight`.
+pub fn Editor.highlight_frame(mut e: Editor, frame: Option<u64>) {
+    if frame is .Some(i) {
+        let id = e.scene.elements[i].id
+        if e.state.frame_to_highlight is .Some(shown) { if shown == id { return } }
+        e.state.frame_to_highlight = .Some(id.clone())
+        return
+    }
+    e.state.frame_to_highlight = .None
+}

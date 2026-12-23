@@ -1,0 +1,230 @@
+/// Selecting with a loop drawn around things. Port of `lasso/index.ts` and `lasso/utils.ts`.
+namespace editor
+
+pub struct Lasso {
+    pub trail: sketch.AnimatedTrail = sketch.AnimatedTrail.new(sketch.LaserOptions { streamline: 0.4 })
+    /// What was selected before stays selected.
+    priv keeps_selection: bool = false
+    /// `elementsSegments`: the outlines of the elements in view, for as long as the view stays where it is.
+    priv outlines: Map<str, Vec<geo.LineSegment>> = Map.new()
+    priv outlines_at: Option<(f64, f64, f64)> = .None
+}
+
+/// `hasCurrentTrail`.
+pub fn Lasso.has_current(l: Lasso) -> bool { l.trail.current.is_some() }
+
+/// `endPath`. A lasso is gone at once, without fading.
+pub fn Lasso.end_path(mut l: Lasso) {
+    l.trail.clear()
+    l.outlines.clear()
+    l.outlines_at = .None
+}
+
+/// `startPath`.
+priv fn lasso_start(mut e: Editor, at: geo.Point, keeps_selection: bool) {
+    e.trails.lasso.end_path()
+    e.trails.lasso.trail.start_path(at.x, at.y, e.now)
+    e.trails.lasso.keeps_selection = keeps_selection
+    if keeps_selection { return }
+    e.state.selected_element_ids.clear()
+    e.state.selected_group_ids.clear()
+    e.state.selected_linear_element = .None
+}
+
+/// `addPointToPath`: selects what the loop, closed from the pointer to its start, holds by now.
+priv fn lasso_to(mut e: Editor, at: geo.Point, keeps_selection: bool) {
+    e.trails.lasso.trail.add_point(at.x, at.y, e.now)
+    e.trails.lasso.keeps_selection = keeps_selection
+    let path: Vec<geo.Point> = []
+    if e.trails.lasso.trail.current is .Some(current) {
+        for p in current.original_points { path.push(geo.pt(p.x, p.y)) }
+    }
+    if path.is_empty() { return }
+    let visible = e.take_visible()
+    update_outlines(mut e, visible)
+    let ids = lasso_selected(e, visible, path)
+    e.trails.visible = move visible
+    select_lassoed(mut e, move ids)
+}
+
+priv fn update_outlines(mut e: Editor, visible: [u64]) {
+    let at = (e.state.scroll_x, e.state.scroll_y, e.state.zoom)
+    if e.trails.lasso.outlines_at == .Some(at) { return }
+    e.trails.lasso.outlines_at = .Some(at)
+    e.trails.lasso.outlines.clear()
+    for i in visible {
+        let x = e.scene.elements[i]
+        e.trails.lasso.outlines.insert(x.id.clone(), shape.get_element_line_segments(x, e.scene))
+    }
+}
+
+/// `getLassoSelectedElementIds`.
+priv fn lasso_selected(e: Editor, visible: [u64], drawn: [geo.Point]) -> Vec<str> {
+    let contains = e.state.box_selection_mode is .Contain
+    let path = geo.simplify(drawn, 5.0 / e.state.zoom)
+    let around = geo.Bounds.EMPTY
+    for p in drawn {
+        around = geo.Bounds { x1: geo.js.min(around.x1, p.x), y1: geo.js.min(around.y1, p.y), x2: geo.js.max(around.x2, p.x), y2: geo.js.max(around.y2, p.y) }
+    }
+    let holds = geo.Bounds { x1: around.x1 - geo.PRECISION, y1: around.y1 - geo.PRECISION, x2: around.x2 + geo.PRECISION, y2: around.y2 + geo.PRECISION }
+    let polygon = geo.polygon_from_points(path[..].to_vec())
+
+    let enclosed: Vec<str> = []
+    let crossed: Vec<str> = []
+    for i in visible {
+        let x = e.scene.elements[i]
+        // A label is covered by its container.
+        if x.locked || x.is_bound_to_container() { continue }
+        let bounds = shape.get_element_visible_bounds(x, e.scene)
+        let clip = frame_clip_bounds(e, x, bounds)
+        let shown = if clip is .Some(c) { clip_bounds(bounds, c) } else { bounds }
+        if !shape.do_bounds_intersect(around, shown) { continue }
+        if contains && !shape.bounds_contain_bounds(holds, shown) { continue }
+        let is_enclosed = encloses(e, polygon, x, shown, clip, contains)
+        if contains {
+            if is_enclosed && !path_crosses(e, path, x, clip) { enclosed.push(x.id.clone()) }
+        } else if is_enclosed {
+            enclosed.push(x.id.clone())
+        } else if path_crosses(e, path, x, clip) {
+            crossed.push(x.id.clone())
+        }
+    }
+    if contains { return exclude_incomplete_groups(e.scene, move enclosed) }
+    crossed.append_move(move enclosed)
+    crossed
+}
+
+/// `getFrameClipBounds`: `.None` when the frame hides nothing of the element.
+priv fn frame_clip_bounds(e: Editor, x: model.Element, bounds: geo.Bounds) -> Option<geo.Bounds> {
+    let .Some(frame) = shape.get_containing_frame(x, e.scene) else { return .None }
+    if !shape.is_frame_clippable(x, e.scene) { return .None }
+    let b = shape.get_element_bounds(frame, e.scene)
+    if shape.bounds_contain_bounds(b, bounds) { return .None }
+    if shape.element_overlaps_with_frame(x, frame, e.scene) { .Some(b) } else { .None }
+}
+
+priv fn clip_bounds(a: geo.Bounds, b: geo.Bounds) -> geo.Bounds {
+    geo.Bounds { x1: geo.js.max(a.x1, b.x1), y1: geo.js.max(a.y1, b.y1), x2: geo.js.min(a.x2, b.x2), y2: geo.js.min(a.y2, b.y2) }
+}
+
+/// `enclosureTest` of `getSelectionSegments`: the outline of the element and of its label, as far as they show, are
+/// inside: all of them when `contains`, else any.
+priv fn encloses(e: Editor, polygon: [geo.Point], x: model.Element, shown: geo.Bounds, clip: Option<geo.Bounds>, contains: bool) -> bool {
+    let seen: u64 = 0
+    let label = model.get_bound_text_element_id(x)
+    let names: Vec<str> = [x.id.clone()]
+    if label is .Some(l) { names.push(l.to_owned()) }
+    for name in names {
+        let .Some(outline) = e.trails.lasso.outlines.get_view(name) else { continue }
+        for whole in outline.view_of() {
+            let side = whole
+            if clip is .Some(c) {
+                let .Some(part) = clip_segment(whole, c) else { continue }
+                side = part
+            }
+            seen += 1
+            let a = lasso_includes(polygon, side.a, contains)
+            let b = lasso_includes(polygon, side.b, contains)
+            if contains && !(a && b) { return false }
+            if !contains && (a || b) { return true }
+        }
+    }
+    if seen > 0 { return contains }
+    // Without an outline, such as a dot of the pen, the corners of the box count.
+    let corners = [geo.pt(shown.x1, shown.y1), geo.pt(shown.x2, shown.y1), geo.pt(shown.x2, shown.y2), geo.pt(shown.x1, shown.y2)]
+    if contains { corners.all { p => lasso_includes(polygon, p, true) } } else { corners.any { p => lasso_includes(polygon, p, false) } }
+}
+
+priv fn lasso_includes(polygon: [geo.Point], p: geo.Point, with_edge: bool) -> bool {
+    if geo.polygon_includes_point_non_zero(p, polygon) { return true }
+    if !with_edge { return false }
+    for k in 1..polygon.len() {
+        if geo.point_on_line_segment(p, geo.line_segment(polygon[k - 1], polygon[k])) { return true }
+    }
+    false
+}
+
+/// `clipSegmentsToBounds` for one segment: the part of it within the box.
+priv fn clip_segment(s: geo.LineSegment, b: geo.Bounds) -> Option<geo.LineSegment> {
+    let dx = s.b.x - s.a.x
+    let dy = s.b.y - s.a.y
+    let from = 0.0
+    let to = 1.0
+    for (p, q) in [(-dx, s.a.x - b.x1), (dx, b.x2 - s.a.x), (-dy, s.a.y - b.y1), (dy, b.y2 - s.a.y)] {
+        if p == 0.0 {
+            if q < 0.0 { return .None }
+            continue
+        }
+        let t = q / p
+        if p < 0.0 {
+            if t > to { return .None }
+            from = geo.js.max(from, t)
+        } else {
+            if t < from { return .None }
+            to = geo.js.min(to, t)
+        }
+    }
+    .Some(geo.line_segment(geo.pt(s.a.x + from * dx, s.a.y + from * dy), geo.pt(s.a.x + to * dx, s.a.y + to * dy)))
+}
+
+/// `intersectionTest`: the loop crosses the element or its label where they show.
+priv fn path_crosses(e: Editor, path: [geo.Point], x: model.Element, clip: Option<geo.Bounds>) -> bool {
+    let label: Option<model.Element> = if shape.get_bound_text_element(x, e.scene) is .Some(text) { .Some(label_in_place(x, text)) } else { .None }
+    for k in 0..path.len() {
+        let side = geo.line_segment(path[k], path[(k + 1) % path.len()])
+        if side_crosses(e, side, x, clip) { return true }
+        if label is .Some(text) { if side_crosses(e, side, text, clip) { return true } }
+    }
+    false
+}
+
+priv fn side_crosses(e: Editor, side: geo.LineSegment, x: model.Element, clip: Option<geo.Bounds>) -> bool {
+    let hits = shape.intersect_element_with_line_segment(x, e.scene, side, 0.0, clip.is_none())
+    let .Some(c) = clip else { return hits.len() > 0 }
+    hits.any { p => shape.point_inside_bounds_inclusive(p, c) }
+}
+
+/// `excludeIncompleteGroups`: a group is selected whole or not at all.
+priv fn exclude_incomplete_groups(scene: model.Scene, move ids: Vec<str>) -> Vec<str> {
+    let incomplete: Set<str> = Set.new()
+    let selected: Set<str> = Set.new()
+    let has_groups = false
+    for id in ids {
+        selected.insert(id.clone())
+        if scene.get(id) is .Some(x) { if x.group_ids.len() > 0 { has_groups = true } }
+    }
+    if !has_groups { return move ids }
+    for x in scene.elements {
+        if x.is_deleted || x.group_ids.is_empty() || x.locked || x.is_bound_to_container() { continue }
+        if !selected.contains(x.id) { incomplete.insert(x.group_ids[x.group_ids.len() - 1].clone()) }
+    }
+    ids.retain { id =>
+        let keeps = true
+        if scene.get(id) is .Some(x) { if x.group_ids.len() > 0 { keeps = !incomplete.contains(x.group_ids[x.group_ids.len() - 1]) } }
+        keeps
+    }
+    ids
+}
+
+/// `selectElementsFromIds`.
+priv fn select_lassoed(mut e: Editor, move found: Vec<str>) {
+    let ids: Set<str> = Set.new()
+    for id in found { ids.insert(id.clone()) }
+    if e.trails.lasso.keeps_selection {
+        for id in e.state.selected_element_ids.items_view() { ids.insert(id.clone()) }
+    }
+    for i in e.scene.frames() {
+        let frame = e.scene.elements[i]
+        if frame.is_deleted || !ids.contains(frame.id) { continue }
+        for child in model.get_frame_children(e.scene, frame.id) { ids.remove(e.scene.elements[child].id) }
+    }
+    let next = select_groups_for_selected_elements(e.scene, move ids, e.state.editing_group_id.clone())
+    let line: Option<model.LinearElementEditor> = .None
+    if next.groups.is_empty() && only_id(next.ids) is .Some(id) {
+        if e.scene.get(id) is .Some(x) { if x.is_linear() { line = .Some(model.LinearElementEditor.new(x)) } }
+    }
+    let Selection { ids: selected, groups, .. } = move next
+    e.state.selected_element_ids = move selected
+    e.state.selected_group_ids = move groups
+    e.state.selected_linear_element = move line
+}

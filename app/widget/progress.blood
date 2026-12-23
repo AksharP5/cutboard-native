@@ -1,0 +1,45 @@
+/// What shows that something is going on, and how far it is.
+namespace widget
+
+/// A turning circle, as upstream's `Spinner`.
+pub fn Ui.spinner(mut ui: Ui, size: f64 = 16.0, ink: raster.Color = CLEAR, pin: Option<Pin> = .None) {
+    let id = ui.make_id("")
+    let _ = ui.push(Node { id, parent: 0, what: .Spinner, ink, flow: Flow { w: .Px(size), h: .Px(size), pin }, role: .Progress })
+}
+
+/// The bar of upstream's `Toast.ProgressBar`, from 0 to 1.
+pub fn Ui.progress_bar(mut ui: Ui, name: str, done: f64) {
+    let track = Style.fill(ui.theme.button_gray_2, 0.0)
+    let fill = Style.fill(ui.theme.primary, 0.0)
+    ui.row(w: .Fill, h: .Px(4.0), style: .Some(track), role: .Progress, name: name.clone()) { ui => ui.block(w: .Part(clamp(done, 0.0, 1.0)), h: .Fill, style: .Some(fill)) }
+}
+
+@derive(Copy)
+pub struct RingStyle {
+    pub icon: Option<Icon> = .None
+    /// Offers to stop under the pointer.
+    pub can_stop: bool = false
+}
+
+/// Upstream's `ProgressRing`: a circle that fills up around an icon, and becomes a check when it is full. Returns
+/// whether it was asked to stop.
+pub fn Ui.progress_ring(mut ui: Ui, name: str, done: f64, r: RingStyle = RingStyle {}) -> bool {
+    let t = ui.theme
+    let is_full = done >= 1.0
+    let ink = if !is_full { t.primary } else if t.is_dark { OPEN_GREEN_2 } else { t.success_contrast }
+    let id = ui.id(name)
+    let is_over = r.can_stop && !is_full && ui.is_hovered(id)
+    let look = Style { base: Look { ink } }
+    let b = Box { name: name.clone(), w: .Px(23.0), h: .Px(23.0), justify: .Center, style: .Some(look), role: if r.can_stop { .Button } else { .Progress } }
+    ui.control(b, Control { disabled: !r.can_stop || is_full, focus: r.can_stop, value: "${(clamp(done, 0.0, 1.0) * 100.0 + 0.5).to_u64()}%" }) { ui =>
+        let id = ui.make_id("")
+        let _ = ui.push(Node { id, parent: 0, what: .Ring(done.to_f32()), flow: Flow { w: .Px(23.0), h: .Px(23.0), pin: .Some(Pin {}) } })
+        if is_over {
+            ui.block(w: .Px(7.7), h: .Px(7.7), style: .Some(Style.fill(ink, 1.5)))
+        } else if is_full {
+            ui.row(style: .Some(Style { enter: .Bounce })) { ui => ui.icon(Icon.TablerCheck, size: 14.0) }
+        } else if r.icon is .Some(i) {
+            ui.row(style: .Some(Style { base: Look { opacity: 0.78 } })) { ui => ui.icon(i, size: 13.0) }
+        }
+    }
+}

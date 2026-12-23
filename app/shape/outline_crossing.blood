@@ -1,0 +1,107 @@
+/// Where the line of an arrow crosses the outline of what it is bound to, without building the outline.
+/// `intersect_element_with_line_segment` samples 51 points of every corner; an arrow passes near one of them at most.
+namespace shape
+
+/// The crossing closest to a point; the first of equals.
+@derive(Copy)
+priv struct Nearest { to: geo.Point, best: Option<geo.Point> = .None, least: f64 = std.f64.INFINITY }
+
+priv fn take_nearer(mut n: Nearest, p: geo.Point) {
+    let d = geo.point_distance_sq(p, n.to)
+    if n.best.is_none() || d < n.least {
+        n.best = .Some(p)
+        n.least = d
+    }
+}
+
+/// The one of `intersect_element_with_line_segment(e, scene, line, gap)` that is closest to `to`, for a gap above 0.
+priv fn nearest_crossing(e: model.Element, scene: model.Scene, line: geo.LineSegment, gap: f64, to: geo.Point) -> Option<geo.Point> {
+    if e.is_linear() || e.ty is .Freedraw | .Ellipse { return nearest_to(intersect_element_with_line_segment(e, scene, line, gap), to) }
+    let bounds = get_element_bounds(e, scene)
+    if !do_bounds_intersect(segment_bounds(line, gap), bounds) { return .None }
+    let center = geo.get_center_for_bounds(bounds)
+    let back = rotation(center, -e.angle)
+    let spin = rotation(center, e.angle)
+    let s = geo.line_segment(back.apply(line.a), back.apply(line.b))
+    let near = Nearest { to }
+    if e.ty is .Diamond {
+        cross_corners(get_diamond_base_corners(e), s, gap, spin, mut near)
+    } else {
+        cross_corners(deconstruct_rectanguloid_at(e, get_text_element_position(e, scene), 0.0).curves, s, gap, spin, mut near)
+    }
+    near.best
+}
+
+/// The sides between the corners moved out by `gap`, and then the corners.
+priv fn cross_corners(corners: [geo.Curve], s: geo.LineSegment, gap: f64, spin: Rotation, mut near: Nearest) {
+    let n = corners.len()
+    for k in 0..n {
+        let side = geo.line_segment(offset_point(corners[k], 1.0, gap), offset_point(corners[(k + 1) % n], 0.0, gap))
+        if geo.line_segment_intersection_points(side, s) is .Some(hit) { take_nearer(mut near, spin.apply(hit)) }
+    }
+    for c in corners {
+        // The curve through the corner's samples can bulge past them, by less than this.
+        let room = 1.0 + gap * 1.25 + (geo.point_distance(c.a, c.b) + geo.point_distance(c.c, c.d)) * 0.1
+        if passes_corner(c, s, room) { cross_corner(c, s, gap, spin, mut near) }
+    }
+}
+
+/// `curveOffsetPoints` at one parameter.
+@inline
+priv fn offset_point(c: geo.Curve, t: f64, offset: f64) -> geo.Point {
+    let normal = geo.vector_normal(geo.vector_normalize(geo.curve_tangent(c, t)))
+    geo.point_from_vector(geo.vector_scale(normal, offset), geo.bezier_equation(c, t))
+}
+
+/// Whether the segment comes within `pad` of the box around the corner's control points.
+priv fn passes_corner(c: geo.Curve, s: geo.LineSegment, pad: f64) -> bool {
+    let x1 = geo.js.min(geo.js.min(c.a.x, c.b.x), geo.js.min(c.c.x, c.d.x))
+    let y1 = geo.js.min(geo.js.min(c.a.y, c.b.y), geo.js.min(c.c.y, c.d.y))
+    let x2 = geo.js.max(geo.js.max(c.a.x, c.b.x), geo.js.max(c.c.x, c.d.x))
+    let y2 = geo.js.max(geo.js.max(c.a.y, c.b.y), geo.js.max(c.c.y, c.d.y))
+    let half_width = (x2 - x1) / 2.0 + pad
+    let half_height = (y2 - y1) / 2.0 + pad
+    let from = geo.pt(s.a.x - (x1 + x2) / 2.0, s.a.y - (y1 + y2) / 2.0)
+    let to = geo.pt(s.b.x - (x1 + x2) / 2.0, s.b.y - (y1 + y2) / 2.0)
+    if geo.js.min(from.x, to.x) > half_width || geo.js.max(from.x, to.x) < -half_width { return false }
+    if geo.js.min(from.y, to.y) > half_height || geo.js.max(from.y, to.y) < -half_height { return false }
+    let along = to.sub(from)
+    (along.x * from.y - along.y * from.x).abs() <= along.x.abs() * half_height + along.y.abs() * half_width
+}
+
+/// The curves of `curve_catmull_rom_cubic_approx_points(curve_offset_points(c, gap))`, one at a time.
+priv fn cross_corner(c: geo.Curve, s: geo.LineSegment, gap: f64, spin: Rotation, mut near: Nearest) {
+    let steps: u64 = 50
+    let tension: f64 = 0.5
+    let box = segment_bounds(s, 1e-6)
+    let along = s.b.sub(s.a)
+    let length = along.x.abs() + along.y.abs()
+    let p1 = offset_point(c, 0.0, gap)
+    let p0 = p1
+    let p2 = offset_point(c, 1.0 / steps.to_f64(), gap)
+    let off1 = distance_across(p1, s, along)
+    for i in 0..steps {
+        let p3 = if i + 2 > steps { p2 } else { offset_point(c, (i + 2).to_f64() / steps.to_f64(), gap) }
+        let off2 = distance_across(p2, s, along)
+        // A curve strays from between its ends by no more than its handles are long, a sixth of what they are taken
+        // from, and is crossed to within 1e-2.
+        let stray = ((p2.x - p0.x).abs() + (p2.y - p0.y).abs() + (p3.x - p1.x).abs() + (p3.y - p1.y).abs()) / 6.0 + 0.02
+        let reach = stray * length
+        if !(off1 > reach && off2 > reach || off1 < -reach && off2 < -reach) {
+            let c1 = geo.pt(p1.x + (p2.x - p0.x) * tension / 3.0, p1.y + (p2.y - p0.y) * tension / 3.0)
+            let c2 = geo.pt(p2.x - (p3.x - p1.x) * tension / 3.0, p2.y - (p3.y - p1.y) * tension / 3.0)
+            let piece = geo.curve(p1, c1, c2, p2)
+            if do_bounds_intersect(get_cubic_bezier_curve_bound(piece), box) {
+                if geo.curve_intersect_line_segment(piece, s) is .Some(hit) { take_nearer(mut near, spin.apply(hit)) }
+            }
+        }
+        p0 = p1
+        p1 = p2
+        p2 = p3
+        off1 = off2
+    }
+}
+
+/// How far the point is from the segment's line, to one side of it, times the segment's length.
+@inline
+priv fn distance_across(p: geo.Point, s: geo.LineSegment, along: geo.Point) -> f64 { along.x * (p.y - s.a.y) - along.y * (p.x - s.a.x) }

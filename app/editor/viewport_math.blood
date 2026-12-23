@@ -1,0 +1,150 @@
+/// Where a zoom, a pan or a box to look at puts the viewport. Port of `excalidraw/viewport.ts` and the pure half of
+/// `components/App.viewport.ts`.
+namespace editor
+
+/// The part of the viewport that moves.
+@derive(Copy, Eq, Show)
+pub struct View { pub scroll_x: f64 = 0.0, pub scroll_y: f64 = 0.0, pub zoom: f64 = 1.0 }
+
+pub fn Editor.view(e: Editor) -> View { View { scroll_x: e.state.scroll_x, scroll_y: e.state.scroll_y, zoom: e.state.zoom } }
+
+pub fn Editor.set_view(mut e: Editor, v: View) {
+    e.state.scroll_x = v.scroll_x
+    e.state.scroll_y = v.scroll_y
+    e.state.zoom = v.zoom
+}
+
+/// `DEFAULT_OVERSCROLL`, in screen pixels.
+pub const DEFAULT_OVERSCROLL: f64 = 150.0
+
+/// How a box fills the canvas. `ScaleDown` never zooms past 100%, `Contain` does, `Keep` only centers (`none`).
+@derive(Copy, Eq, Show) pub enum Fit { ScaleDown, Contain, Keep }
+
+/// Holds one axis inside the box, or centers a box smaller than the canvas, give or take `overscroll`.
+priv fn constrain_scroll_axis(scroll: f64, start: f64, size: f64, visible: f64, offset_start: f64, offset_end: f64, overscroll: f64) -> f64 {
+    let max = -start + offset_start
+    let min = visible - (start + size) - offset_end
+    if min > max {
+        let center = (min + max) / 2.0
+        return geo.clamp(scroll, center - overscroll, center + overscroll)
+    }
+    geo.clamp(scroll, min - overscroll, max + overscroll)
+}
+
+/// `constrainScrollState`: `v` held to the scroll constraints, if there are any.
+pub fn constrain_view(v: View, constraints: Option<model.ScrollConstraints>, width: f64, height: f64, overscroll: f64 = 0.0) -> View {
+    let .Some(c) = constraints else { return v }
+    let zoom = model.get_normalized_zoom(geo.clamp(v.zoom, if c.lock_zoom { c.zoom } else { model.MIN_ZOOM }, model.MAX_ZOOM))
+    if !c.lock_scroll { return View { zoom, ..v } }
+    let give = geo.js.max(overscroll, 0.0) / zoom
+    View {
+        scroll_x: constrain_scroll_axis(v.scroll_x, c.x, c.width, width / zoom, c.offsets.left / zoom, c.offsets.right / zoom, give)
+        scroll_y: constrain_scroll_axis(v.scroll_y, c.y, c.height, height / zoom, c.offsets.top / zoom, c.offsets.bottom / zoom, give)
+        zoom
+    }
+}
+
+pub fn Editor.constrained(e: Editor, v: View, overscroll: f64 = 0.0) -> View {
+    constrain_view(v, e.state.scroll_constraints, e.state.width, e.state.height, overscroll)
+}
+
+/// `getViewportForZoomWithScrollConstraints`: zooms with the point `at` of the window staying where it is. A viewport
+/// dragged past its constraints stays as far past them on screen.
+pub fn Editor.view_for_zoom(e: Editor, at: geo.Point, next_zoom: f64) -> View {
+    let now = e.view()
+    let resting = e.constrained(now)
+    let over_x = (now.scroll_x - resting.scroll_x) * now.zoom
+    let over_y = (now.scroll_y - resting.scroll_y) * now.zoom
+
+    let x = at.x - e.state.offset_left
+    let y = at.y - e.state.offset_top
+    let base_x = now.scroll_x + (x - x / now.zoom)
+    let base_y = now.scroll_y + (y - y / now.zoom)
+    let zoomed = e.constrained(View {
+        scroll_x: base_x + -(x - x / next_zoom)
+        scroll_y: base_y + -(y - y / next_zoom)
+        zoom: next_zoom
+    })
+    let .Some(c) = e.state.scroll_constraints else { return zoomed }
+    if !c.lock_scroll || (over_x == 0.0 && over_y == 0.0) { return zoomed }
+    let past = View { scroll_x: zoomed.scroll_x + over_x / zoomed.zoom, scroll_y: zoomed.scroll_y + over_y / zoomed.zoom, zoom: zoomed.zoom }
+    e.constrained(past, c.overscroll)
+}
+
+/// `centerScrollOn`.
+pub fn Editor.center_scroll_on(e: Editor, p: geo.Point, zoom: f64, offsets: model.Offsets = model.Offsets {}) -> View {
+    let x = (e.state.width - offsets.right) / 2.0 / zoom - p.x
+    let y = (e.state.height - offsets.bottom) / 2.0 / zoom - p.y
+    View { scroll_x: x + offsets.left / 2.0 / zoom, scroll_y: y + offsets.top / 2.0 / zoom, zoom }
+}
+
+/// `zoomToFitBounds`, without stepping the zoom.
+pub fn Editor.zoom_to_fit_bounds(e: Editor, b: geo.Bounds, fit: Fit, offsets: model.Offsets = model.Offsets {}) -> View {
+    let width = e.state.width - offsets.left - offsets.right
+    let height = e.state.height - offsets.top - offsets.bottom
+    let filling = geo.js.min(width / (b.x2 - b.x1), height / (b.y2 - b.y1))
+    let zoom = match fit {
+        .Keep => e.state.zoom
+        .Contain => filling
+        .ScaleDown => geo.js.min(filling, 1.0)
+    }
+    e.center_scroll_on(geo.pt((b.x1 + b.x2) / 2.0, (b.y1 + b.y2) / 2.0), model.get_normalized_zoom(zoom), offsets)
+}
+
+@derive(Copy, Eq, Show) pub enum TooLarge { AlignStart, Leave }
+
+/// `scrollBoundsIntoView`: the least movement that shows the box within `offsets`; `.None` when it is in view. A box
+/// that does not fit is shown from its start, or left alone.
+pub fn Editor.scroll_bounds_into_view(e: Editor, b: geo.Bounds, offsets: model.Offsets, too_large: TooLarge = .AlignStart) -> Option<View> {
+    let right = e.state.width - offsets.right
+    let bottom = e.state.height - offsets.bottom
+    if right <= offsets.left || bottom <= offsets.top { return .None }
+    let zoom = e.state.zoom
+    let dx = shift_into(b.x1, b.x2, e.state.scroll_x, zoom, offsets.left, right, too_large)
+    let dy = shift_into(b.y1, b.y2, e.state.scroll_y, zoom, offsets.top, bottom, too_large)
+    if dx == 0.0 && dy == 0.0 { return .None }
+    .Some(View { scroll_x: e.state.scroll_x + dx / zoom, scroll_y: e.state.scroll_y + dy / zoom, zoom })
+}
+
+/// How far on screen the span has to move to be within `start` and `end`.
+priv fn shift_into(from: f64, to: f64, scroll: f64, zoom: f64, start: f64, end: f64, too_large: TooLarge) -> f64 {
+    let a = (from + scroll) * zoom
+    let b = (to + scroll) * zoom
+    if b - a > end - start { return if too_large is .AlignStart { start - a } else { 0.0 } }
+    if b > end { return end - b }
+    if a < start { return start - a }
+    0.0
+}
+
+/// `getScrollToContentState`: centers the drawing, or the element closest to the middle when it is too large.
+pub fn Editor.scroll_to_content(mut e: Editor) -> View {
+    let live = [i for i in 0..e.scene.elements.len() if !e.scene.elements[i].is_deleted && !model.is_invisibly_small_element(e.scene.elements[i])]
+    if live.is_empty() { return View { zoom: e.state.zoom } }
+    let b = shape.get_common_bounds(e.scene, live)
+    if (b.x2 - b.x1) * e.state.zoom > e.state.width || (b.y2 - b.y1) * e.state.zoom > e.state.height {
+        let from = e.state.to_scene(e.state.offset_left + e.state.width / 2.0, e.state.offset_top + e.state.height / 2.0)
+        let nearest = std.f64.INFINITY
+        for i in live {
+            let own = shape.get_element_bounds(e.scene.elements[i], e.scene)
+            let distance = geo.point_distance(geo.pt((own.x1 + own.x2) / 2.0, (own.y1 + own.y2) / 2.0), from)
+            if distance < nearest {
+                nearest = distance
+                b = own
+            }
+        }
+    }
+    e.center_scroll_on(geo.pt((b.x1 + b.x2) / 2.0, (b.y1 + b.y2) / 2.0), e.state.zoom)
+}
+
+/// `interpolateViewport`: every point of the drawing travels a straight line on screen while the zoom changes at an
+/// even pace.
+priv fn interpolate(from: View, target: View, factor: f64) -> View {
+    if factor >= 1.0 { return target }
+    let zoom = from.zoom * std.f64.pow(target.zoom / from.zoom, factor)
+    let m = if target.zoom == from.zoom { factor } else { (zoom - from.zoom) / (target.zoom - from.zoom) }
+    View {
+        scroll_x: ((1.0 - m) * from.scroll_x * from.zoom + m * target.scroll_x * target.zoom) / zoom
+        scroll_y: ((1.0 - m) * from.scroll_y * from.zoom + m * target.scroll_y * target.zoom) / zoom
+        zoom
+    }
+}

@@ -19,6 +19,9 @@ priv struct ClipRequest { mime: str, seed: Vec<u8>, answer: Vec<u8> = [] }
 /// Every name Linux apps look for text under. macOS and Windows need the first two at most.
 priv const TEXT_NAMES: [str; 5] = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "TEXT", "STRING"]
 
+/// The formats a drawing app can paste, looked for by name on macOS.
+priv const MAC_TYPES: [str; 8] = ["text/plain", "text/html", "text/uri-list", "image/svg+xml", "image/png", "image/jpeg", "image/gif", "image/webp"]
+
 /// `text/plain` for any of its names, otherwise the MIME type without parameters.
 priv fn plain_mime(mime: str) -> str {
     for name in TEXT_NAMES { if mime == name { return "text/plain" } }
@@ -116,13 +119,19 @@ pub fn answer_clip(request: u64, render: (str, [u8]) -> Vec<u8>) {
 /// Formats on the clipboard, as MIME types. Text in any encoding is `text/plain`.
 pub fn clipboard_types() -> Vec<str> needs { Sdl } {
     if std.os.target() is .Windows { return windows_clipboard_types() }
+    let types: Vec<str> = []
+    if std.os.target() is .MacOs {
+        // SDL's list is as old as the window's last focus, but what it answers about one type is current.
+        provide { std.mem.Arena } { for mime in MAC_TYPES { if Sdl.has_clipboard_data(c_str(mime)) { types.push(mime.clone()) } } }
+    }
     let count = std.ffi.CSize.from_u64(0)
     let list = Sdl.get_clipboard_mime_types(mut count)
-    let types: Vec<str> = []
     if list == 0 { return types }
     for i in 0..count.to_u64() {
         let mime = plain_mime(read_c_str(c_word(list + i * 8)))
-        if !types.contains(mime) { types.push(mime) }
+        if types.contains(mime) { continue }
+        if std.os.target() is .MacOs && !(provide { std.mem.Arena } { Sdl.has_clipboard_data(c_str(mime)) }) { continue }
+        types.push(mime)
     }
     Sdl.free(list)
     types
@@ -143,6 +152,8 @@ pub fn read_clipboard(mime: str) -> Option<Vec<u8>> needs { Sdl } {
         if data == 0 { return .None }
         let bytes = read_bytes(data, size.to_u64())
         Sdl.free(data)
+        // SDL counts the NUL that ends a list of files copied in Finder.
+        if std.os.target() is .MacOs && plain_mime(mime) == "text/uri-list" && bytes.len() > 0 && bytes[bytes.len() - 1] == 0 { let _ = try bytes.pop() }
         .Some(bytes)
     }
 }
