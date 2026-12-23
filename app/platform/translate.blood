@@ -138,7 +138,8 @@ priv fn mouse_motion(mut app: App) -> Pointer needs { Sdl } {
     let source = app.raw[2]
     let buttons = raw_u32(app.raw, 24)
     app.samples.clear()
-    let p = Pointer { window, mods: app.mods, buttons: dom_buttons(buttons) }
+    app.buttons = dom_buttons(buttons)
+    let p = Pointer { window, mods: app.mods, buttons: app.buttons }
     p.pressure = if p.buttons != 0 { 0.5 } else { 0.0 }
     loop {
         p.x = raw_f64(app.raw, 28) * k
@@ -173,17 +174,14 @@ priv fn mouse_button(mut app: App) -> Pointer needs { Sdl } {
         5 => .Forward
         n => .Other(n)
     }
-    let ignored_x: f32 = 0.0
-    let ignored_y: f32 = 0.0
-    let held = dom_buttons(Sdl.get_mouse_state(mut ignored_x, mut ignored_y))
-    let buttons = if down { held | button.mask() } else { held & ~button.mask() }
+    app.buttons = if down { app.buttons | button.mask() } else { app.buttons & ~button.mask() }
     let p = Pointer {
         window
         phase: if down { .Down } else { .Up }
         x: raw_f64(app.raw, 28) * k
         y: raw_f64(app.raw, 32) * k
         button
-        buttons
+        buttons: app.buttons
         clicks: raw_u8(app.raw, 26).to_u32()
         pressure: if down { 0.5 } else { 0.0 }
         mods: app.mods
@@ -227,7 +225,7 @@ priv fn wheel_event(mut app: App) -> Wheel needs { Sdl } {
         x: app.mouse_x
         y: app.mouse_y
         dx: x * unit
-        dy: -y * unit
+        dy: 0.0 - y * unit
         precise: precise || std.os.target() is .Windows && !(is_whole(x) && is_whole(y))
         mods: app.mods
         time_ns
