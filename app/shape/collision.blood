@@ -1,0 +1,386 @@
+/// Port of `element/src/collision.ts`: hit tests and where segments cross an element's outline.
+namespace shape
+
+/// Whether the element is hit by its inside as well as by its outline.
+pub fn should_test_inside(e: model.Element) -> bool {
+    if e.ty is .Arrow { return false }
+    if e.ty is .Image { return true }
+    let draggable = has_background(e.ty) && !is_clear(e.background_color)
+        || has_bound_text_element(e)
+        || e.is_iframe_like()
+        || e.ty is .Text
+    if e.ty is .Line | .Freedraw { return draggable && is_path_a_loop(e.points) }
+    draggable
+}
+
+priv fn contains(b: geo.Bounds, p: geo.Point) -> bool { geo.is_point_within_bounds(geo.pt(b.x1, b.y1), p, geo.pt(b.x2, b.y2)) }
+
+/// `hitElementItself`: whether the point is on the element, within `threshold` of its outline. `frame_name` is
+/// where a frame's name is drawn, which counts as the frame. `test_inside` hits transparent elements inside too.
+pub fn hit_element_itself(
+    p: geo.Point,
+    e: model.Element,
+    scene: model.Scene,
+    threshold: f64,
+    frame_name: Option<geo.Bounds> = .None,
+    test_inside: bool = false,
+) -> bool {
+    if frame_name is .Some(name) {
+        if contains(pad(name, threshold), p) { return true }
+    }
+    // The ink of a stroke reaches past the points its bounds are made of.
+    let reach = if e.ty is .Freedraw { threshold + sketch.freedraw_max_stroke_radius(freedraw_options(e)) } else { threshold }
+    if !hit_element_bounding_box(p, e, scene, reach) { return false }
+    if (test_inside || should_test_inside(e)) && is_point_in_element(p, e, scene) { return true }
+    distance_to_element(e, scene, p) <= threshold
+}
+
+/// Whether the point is in the element's own, rotated bounding box.
+pub fn hit_element_bounding_box(p: geo.Point, e: model.Element, scene: model.Scene, tolerance: f64 = 0.0) -> bool {
+    let b = get_element_bounds(e, scene, true)
+    let local = if e.angle == 0.0 { p } else { geo.point_rotate_rads(p, geo.get_center_for_bounds(b), -e.angle) }
+    contains(pad(b, tolerance), local)
+}
+
+/// Whether the point is in the element's box while on neither the element nor its label.
+pub fn hit_element_bounding_box_only(
+    p: geo.Point,
+    e: model.Element,
+    scene: model.Scene,
+    threshold: f64,
+    frame_name: Option<geo.Bounds> = .None,
+) -> bool {
+    !hit_element_itself(p, e, scene, threshold, frame_name)
+        && !hit_element_bound_text(p, e, scene, threshold)
+        && hit_element_bounding_box(p, e, scene)
+}
+
+pub fn hit_element_bound_text(p: geo.Point, e: model.Element, scene: model.Scene, threshold: f64 = 0.0) -> bool {
+    if get_bound_text_element(e, scene) is .Some(label) { return hit_element_itself(p, label, scene, threshold) }
+    false
+}
+
+/// Whether the frame around the element clips it away at the point.
+priv fn is_point_clipped_by_enclosing_frame(e: model.Element, p: geo.Point, scene: model.Scene) -> bool {
+    let .Some(frame) = get_containing_frame(e, scene) else { return false }
+    frame.is_frame_like() && !point_inside_bounds(p, get_element_bounds(frame, scene))
+}
+
+/// The distance to the outline, negative outside; none when too far away to bind.
+priv fn bindable_element_border_distance(e: model.Element, p: geo.Point, scene: model.Scene, tolerance: f64) -> Option<f64> {
+    let t = geo.js.max(1.0, tolerance)
+    let near = geo.Bounds { x1: p.x - t, y1: p.y - t, x2: p.x + t, y2: p.y + t }
+    if !do_bounds_intersect(near, get_element_bounds(e, scene)) { return .None }
+    let inside = is_point_in_element(p, e, scene)
+    // Frames are bound from the outside only, which leaves their inside to their children.
+    if inside && e.is_frame_like() { return .None }
+    let distance = distance_to_element(e, scene, p)
+    if inside { return .Some(distance) }
+    if distance > tolerance { .None } else { .Some(-distance) }
+}
+
+/// Whether an arrow ending at the point could bind to the element, whatever a frame clips.
+pub fn is_point_in_binding_area(p: geo.Point, e: model.Element, scene: model.Scene, zoom: f64) -> bool {
+    let max_distance = max_binding_distance_simple(zoom)
+    if bindable_element_border_distance(e, p, scene, max_distance) is .Some(d) { return d > -max_distance }
+    false
+}
+
+/// Whether the element hides what is behind it from being bound to.
+pub fn is_opaque_for_binding(e: model.Element) -> bool {
+    e.ty is .Image || has_background(e.ty) && !is_clear(e.background_color)
+}
+
+@derive(Copy)
+priv struct BindingCandidate { at: u64, distance: f64 }
+
+/// Bindable elements in reach of the point, front to back, down to the first opaque one that contains it.
+priv fn get_binding_candidates(p: geo.Point, scene: model.Scene, zoom: f64) -> Vec<BindingCandidate> {
+    let max_distance = max_binding_distance_simple(zoom)
+    let candidates: Vec<BindingCandidate> = []
+    // A frame's children are just below it, so its background only hides what else is behind it.
+    let occluder: Option<u64> = .None
+    let i = scene.elements.len()
+    while i > 0 {
+        i -= 1
+        let e = scene.elements[i]
+        if e.is_deleted || is_occluded(e, occluder, scene) || !e.is_bindable() { continue }
+        if e.is_frame_like() && is_opaque_for_binding(e) && is_point_in_element(p, e, scene) { occluder = .Some(i) }
+        if is_point_clipped_by_enclosing_frame(e, p, scene) { continue }
+        let .Some(distance) = bindable_element_border_distance(e, p, scene, max_distance) else { continue }
+        if distance <= -max_distance { continue }
+        if !e.locked { candidates.push(BindingCandidate { at: i, distance }) }
+        if distance >= 0.0 && is_opaque_for_binding(e) { break }
+    }
+    candidates
+}
+
+priv fn is_occluded(e: model.Element, occluder: Option<u64>, scene: model.Scene) -> bool {
+    let .Some(frame) = occluder else { return false }
+    if e.frame_id is .Some(id) { return id != scene.elements[frame].id }
+    true
+}
+
+/// Whether the point is inside the element and not clipped away by its frame.
+pub fn is_point_inside_bindable(p: geo.Point, e: model.Element, scene: model.Scene) -> bool {
+    !is_point_clipped_by_enclosing_frame(e, p, scene) && is_point_in_element(p, e, scene)
+}
+
+/// Every unlocked bindable element but frames that contains the point, front to back.
+priv fn get_enclosing_bindable_elements(p: geo.Point, scene: model.Scene) -> Vec<u64> {
+    let enclosing: Vec<u64> = []
+    let occluder: Option<u64> = .None
+    let i = scene.elements.len()
+    while i > 0 {
+        i -= 1
+        let e = scene.elements[i]
+        if e.is_deleted || is_occluded(e, occluder, scene) || !e.is_bindable() { continue }
+        if e.is_frame_like() {
+            if is_opaque_for_binding(e) && is_point_in_element(p, e, scene) { occluder = .Some(i) }
+            continue
+        }
+        if !e.locked && is_point_inside_bindable(p, e, scene) { enclosing.push(i) }
+    }
+    enclosing
+}
+
+/// The shapes around the end of an elbow arrow when its drag starts, which it may stay bound inside of until the
+/// drag ends: the shape it starts in and those enclosing that. Positions in the scene, front to back.
+pub fn get_elbow_drag_enclosing(p: geo.Point, dragged: Option<model.Binding>, scene: model.Scene, zoom: f64) -> Vec<u64> {
+    let candidates = get_enclosing_bindable_elements(p, scene)
+    if candidates.len() == 0 { return [] }
+    let orbiting = if dragged is .Some(b) { b.mode is .Orbit } else { false }
+    let start = if dragged is .Some(b) { live_position(scene, b.element_id) } else { get_hovered_element_for_binding(p, scene, zoom) }
+    let .Some(at) = start else { return [] }
+    if !scene.elements[at].is_bindable() { return [] }
+    let out: Vec<u64> = []
+    for i in candidates {
+        let encloses = if i == at {
+            !orbiting
+        } else {
+            is_bindable_element_inside_other_bindable(scene.elements[at], scene.elements[i], scene)
+        }
+        if encloses { out.push(i) }
+    }
+    out
+}
+
+priv fn live_position(scene: model.Scene, id: str) -> Option<u64> {
+    let .Some(i) = scene.position(id) else { return .None }
+    if scene.elements[i].is_deleted { .None } else { .Some(i) }
+}
+
+/// Every element an arrow ending at the point could bind to, front to back.
+pub fn get_all_hovered_elements_at_point(p: geo.Point, scene: model.Scene, zoom: f64) -> Vec<u64> {
+    [c.at for c in get_binding_candidates(p, scene, zoom)]
+}
+
+priv fn area_of(b: geo.Bounds) -> f64 { geo.js.max(0.00001, b.width().abs() * b.height().abs()) }
+
+/// The position of the element an arrow ending at the point binds to.
+pub fn get_hovered_element_for_binding(p: geo.Point, scene: model.Scene, zoom: f64) -> Option<u64> {
+    let candidates = get_binding_candidates(p, scene, zoom)
+    if candidates.len() == 0 { return .None }
+    candidates.sort_by({ a, b => {
+        let da = a.distance.abs()
+        let db = b.distance.abs()
+        if da < db { .Less } else if da > db { .Greater } else { .Equal }
+    } })
+    let closest = candidates[0]
+    if closest.distance < 0.0 { return .Some(closest.at) }
+    let around = get_element_bounds(scene.elements[closest.at], scene)
+    // A much smaller element on top of the closest one wins, if the point is inside it.
+    for c in candidates {
+        if c.at == closest.at || c.distance < 0.0 { continue }
+        let b = get_element_bounds(scene.elements[c.at], scene)
+        let width = geo.js.max(0.0, geo.js.min(b.x2, around.x2) - geo.js.max(b.x1, around.x1))
+        let height = geo.js.max(0.0, geo.js.min(b.y2, around.y2) - geo.js.max(b.y1, around.y1))
+        let area = area_of(b)
+        if height * width / area > 0.25 && area / area_of(around) < 0.75 { return .Some(c.at) }
+    }
+    .Some(closest.at)
+}
+
+/// Where a segment crosses the element's outline grown by `offset`; with `only_first`, at most one hit of the
+/// first side or corner it crosses. Lines, arrows and strokes ignore the offset.
+pub fn intersect_element_with_line_segment(
+    e: model.Element,
+    scene: model.Scene,
+    line: geo.LineSegment,
+    offset: f64 = 0.0,
+    only_first: bool = false,
+) -> Vec<geo.Point> {
+    let out: Vec<geo.Point> = []
+    let reach = geo.Bounds {
+        x1: geo.js.min(line.a.x - offset, line.b.x - offset)
+        y1: geo.js.min(line.a.y - offset, line.b.y - offset)
+        x2: geo.js.max(line.a.x + offset, line.b.x + offset)
+        y2: geo.js.max(line.a.y + offset, line.b.y + offset)
+    }
+    let bounds = get_element_bounds(e, scene)
+    if !do_bounds_intersect(reach, bounds) { return out }
+    if e.is_linear() || e.ty is .Freedraw {
+        intersect_path(deconstruct_linear_or_free_draw_element(e), line, only_first, mut out)
+        return out
+    }
+    let center = geo.get_center_for_bounds(bounds)
+    let back = rotation(center, -e.angle)
+    let segment = geo.line_segment(back.apply(line.a), back.apply(line.b))
+    let spin = rotation(center, e.angle)
+    if e.ty is .Ellipse {
+        intersect_ellipse(e, center, segment, offset, only_first, mut out)
+    } else {
+        let outline = if e.ty is .Diamond {
+            deconstruct_diamond_element(e, offset)
+        } else {
+            deconstruct_rectanguloid_at(e, get_text_element_position(e, scene), offset)
+        }
+        line_intersections(outline.lines, segment, only_first, mut out)
+        if !only_first || out.len() == 0 { curve_intersections(outline.curves, segment, only_first, mut out) }
+    }
+    for i in 0..out.len() { out[i] = spin.apply(out[i]) }
+    out
+}
+
+/// The box around a segment. The padding lets a segment along an axis through the joint of two curves overlap
+/// both, as boxes that only touch do not intersect.
+priv fn segment_bounds(s: geo.LineSegment, padding: f64) -> geo.Bounds {
+    geo.Bounds {
+        x1: geo.js.min(s.a.x, s.b.x) - padding
+        y1: geo.js.min(s.a.y, s.b.y) - padding
+        x2: geo.js.max(s.a.x, s.b.x) + padding
+        y2: geo.js.max(s.a.y, s.b.y) + padding
+    }
+}
+
+priv fn curve_intersections(curves: [geo.Curve], s: geo.LineSegment, only_first: bool, mut out: Vec<geo.Point>) {
+    let near = segment_bounds(s, 1e-6)
+    for c in curves {
+        if !do_bounds_intersect(get_cubic_bezier_curve_bound(c), near) { continue }
+        if geo.curve_intersect_line_segment(c, s) is .Some(hit) {
+            out.push(hit)
+            if only_first { return }
+        }
+    }
+}
+
+priv fn line_intersections(lines: [geo.LineSegment], s: geo.LineSegment, only_first: bool, mut out: Vec<geo.Point>) {
+    for l in lines {
+        if geo.line_segment_intersection_points(l, s) is .Some(hit) {
+            out.push(hit)
+            if only_first { return }
+        }
+    }
+}
+
+priv fn intersect_path(o: Outline, s: geo.LineSegment, only_first: bool, mut out: Vec<geo.Point>) {
+    line_intersections(o.lines, s, only_first, mut out)
+    if only_first && out.len() > 0 { return }
+    let near = segment_bounds(s, 0.0)
+    for c in o.curves {
+        if !do_bounds_intersect(get_cubic_bezier_curve_bound(c), near) { continue }
+        if geo.curve_intersect_line_segment(c, s, iter_limit: 10) is .Some(hit) {
+            out.push(hit)
+            if only_first { return }
+        }
+    }
+}
+
+/// An ellipse, or a wedge of one: its edges, and the ellipse where the arc runs.
+priv fn intersect_ellipse(
+    e: model.Element,
+    center: geo.Point,
+    s: geo.LineSegment,
+    offset: f64,
+    only_first: bool,
+    mut out: Vec<geo.Point>,
+) {
+    let whole = geo.ellipse(center, e.width / 2.0 + offset, e.height / 2.0 + offset)
+    let .Some(arc) = ellipse_wedge(e) else {
+        geo.ellipse_segment_intercept_points(whole, s, mut out)
+        return
+    }
+    line_intersections(deconstruct_ellipse_arc_element(e, offset).lines, s, only_first, mut out)
+    if only_first && out.len() > 0 { return }
+    let kept = out.len()
+    geo.ellipse_segment_intercept_points(whole, s, mut out)
+    let i = kept
+    while i < out.len() {
+        let p = out[i]
+        i += 1
+        let angle = std.f64.atan2((p.y - center.y) / whole.half_height, (p.x - center.x) / whole.half_width)
+        if ellipse_arc_includes_angle(arc, angle) {
+            out[kept] = p
+            kept += 1
+        }
+    }
+    out.truncate(kept)
+}
+
+/// Whether the point is inside the element's outline. Paths that don't close have no inside.
+pub fn is_point_in_element(p: geo.Point, e: model.Element, scene: model.Scene) -> bool {
+    if (e.is_linear() || e.ty is .Freedraw) && !is_path_a_loop(e.points) { return false }
+
+    if ellipse_wedge(e) is .Some(arc) {
+        // Not by counting crossings: the ray for that starts where the wedge's edges meet.
+        let center = element_center_point(e, scene)
+        let local = geo.point_rotate_rads(p, center, -e.angle)
+        let x = (local.x - center.x) / (e.width / 2.0)
+        let y = (local.y - center.y) / (e.height / 2.0)
+        return x * x + y * y <= 1.0 && ellipse_arc_includes_angle(arc, std.f64.atan2(y, x), 0.0)
+    }
+
+    if e.ty is .Freedraw {
+        // By the smoothed fill, which can bulge past the points the bounds are made of.
+        let local = geo.point_rotate_rads(p, freedraw_coords(e).center(), -e.angle)
+        return geo.polygon_includes_point(geo.pt(local.x - e.x, local.y - e.y), sketch.freedraw_fill_polygon(e.points))
+    }
+
+    let b = get_element_bounds(e, scene)
+    if !contains(b, p) { return false }
+    let center = b.center()
+    let away = geo.vector_normalize(geo.vector_from_point_or(p, center, 0.1)).scale(geo.js.max(e.width, e.height) * 2.0)
+    let hits = intersect_element_with_line_segment(e, scene, geo.line_segment(p, away.add(center)))
+    let crossings: u64 = 0
+    for i in 0..hits.len() {
+        let first = true
+        for j in 0..i {
+            if geo.points_equal(hits[j], hits[i]) { first = false }
+        }
+        if first { crossings += 1 }
+    }
+    crossings % 2 == 1
+}
+
+/// Whether every corner of the inner element, pulled in by 5%, is inside the outer one.
+pub fn is_bindable_element_inside_other_bindable(inner: model.Element, outer: model.Element, scene: model.Scene) -> bool {
+    let offset = -1.0 * geo.js.max(inner.width, inner.height) / 20.0
+    let spin = rotation(element_center_point(inner, scene), inner.angle)
+    let x1 = inner.x
+    let y1 = inner.y
+    let x2 = inner.x + inner.width
+    let y2 = inner.y + inner.height
+    let corners: [geo.Point; 4] = if inner.ty is .Diamond {
+        let d = get_diamond_points(inner)
+        [
+            geo.pt(x1 + d.top.x, y1 + d.top.y - offset),
+            geo.pt(x1 + d.right.x + offset, y1 + d.right.y),
+            geo.pt(x1 + d.bottom.x, y1 + d.bottom.y + offset),
+            geo.pt(x1 + d.left.x - offset, y1 + d.left.y),
+        ]
+    } else if inner.ty is .Ellipse {
+        let rx = inner.width / 2.0
+        let ry = inner.height / 2.0
+        let cx = x1 + rx
+        let cy = y1 + ry
+        [geo.pt(cx, cy - ry - offset), geo.pt(cx + rx + offset, cy), geo.pt(cx, cy + ry + offset), geo.pt(cx - rx - offset, cy)]
+    } else {
+        [
+            geo.pt(x1 - offset, y1 - offset),
+            geo.pt(x2 + offset, y1 - offset),
+            geo.pt(x2 + offset, y2 + offset),
+            geo.pt(x1 - offset, y2 + offset),
+        ]
+    }
+    corners[..].all({ corner => is_point_in_element(spin.apply(corner), outer, scene) })
+}
