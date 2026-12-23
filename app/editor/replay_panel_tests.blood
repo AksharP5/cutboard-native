@@ -1,0 +1,92 @@
+/// Actions with their values as `oracle/editor/recorder.tsx` writes them down, and what a case watches besides
+/// `Recorder.state`: settings by upstream's names, menus and panels.
+namespace editor
+
+fn opt_text(c: std.json.Cursor, key: str) -> Option<str> { if json_part(c, key) is .Some(v) { text_in(v) } else { .None } }
+
+fn family_in(c: std.json.Cursor, key: str) -> Option<model.FontFamily> {
+    let v = json_part(c, key) ?? { return .None }
+    if (try v.as_u64()) is .Ok(id) { return .Some(.BuiltIn(id.to_u32())) }
+    if text_in(v) is .Some(name) { .Some(.Custom(name)) } else { .None }
+}
+
+/// A colour picker's value: the colour goes by the name of the state it sets.
+fn color_change(value: std.json.Cursor, key: str) -> ColorChange {
+    let open: Option<Option<model.Popup>> = .None
+    if json_part(value, "openPopup") is .Some(v) { open = .Some(popup_named(text_in(v) ?? "")) }
+    ColorChange { color: opt_text(value, key), open_popup: open }
+}
+
+fn popup_named(name: str) -> Option<model.Popup> {
+    for p in [model.Popup.CanvasBackground, .ElementBackground, .ElementStroke, .FontFamily, .CompactTextProperties, .CompactStrokeStyles, .CompactOtherProperties, .CompactArrowProperties] {
+        if camel("$p") == quoted(name) { return .Some(p) }
+    }
+    .None
+}
+
+/// The action of a step. `.None` when it is not one we know, or its value isn't.
+fn action_of(step: std.json.Cursor) -> Option<Action> {
+    let name = ActionName.parse(json_text(step, "name")) ?? { return .None }
+    let value = json_part(step, "value") ?? { return .Some(.Do(name)) }
+    let text = text_in(value) ?? ""
+    let number = value.as_f64() ?? 0.0
+    .Some(match name {
+        .ChangeStrokeColor => .ChangeStrokeColor(color_change(value, "currentItemStrokeColor"))
+        .ChangeBackgroundColor => .ChangeBackgroundColor(color_change(value, "currentItemBackgroundColor"))
+        .ChangeViewBackgroundColor => .ChangeViewBackgroundColor(color_change(value, "viewBackgroundColor"))
+        .ChangeBucketFillBackgroundColor => .ChangeBucketFillBackgroundColor { color: if text != "" { text } else { json_text(value, "currentItemBackgroundColor") } }
+        .ChangeFillStyle => .ChangeFillStyle(model.FillStyle.parse(text) ?? { return .None })
+        .ChangeStrokeWidth => .ChangeStrokeWidth(model.StrokeWidthKey.parse(text) ?? { return .None })
+        .ChangeStrokeStyle => .ChangeStrokeStyle(model.StrokeStyle.parse(text) ?? { return .None })
+        .ChangeSloppiness => .ChangeSloppiness(number)
+        .ChangeFreedrawMode => .ChangeFreedrawMode(model.StrokeVariability.parse(text) ?? { return .None })
+        .ChangeOpacity => .ChangeOpacity(number)
+        .ChangeRoundness => .ChangeRoundness(if text == "round" { .Round } else { .Sharp })
+        .ChangeArrowhead => .ChangeArrowhead {
+            end: if json_text(value, "position") == "start" { .Start } else { .End }
+            arrowhead: model.Arrowhead.parse(json_text(value, "type"))
+        }
+        .ChangeArrowType => .ChangeArrowType(model.ArrowType.parse(text) ?? { return .None })
+        .ChangeFontSize => .ChangeFontSize(number)
+        .ChangeFontFamily => .ChangeFontFamily(FontFamilyChange {
+            family: family_in(value, "currentItemFontFamily")
+            hovered: family_in(value, "currentHoveredFontFamily")
+            reset_all: json_flag(value, "resetAll")
+            reset_containers: json_flag(value, "resetContainers")
+        })
+        .ChangeTextAlign => .ChangeTextAlign(model.TextAlign.parse(text) ?? { return .None })
+        .ChangeVerticalAlign => .ChangeVerticalAlign(model.VerticalAlign.parse(text) ?? { return .None })
+        .ToggleTheme => .ToggleTheme(if text == "dark" { .Some(.Dark) } else if text == "light" { .Some(.Light) } else { .None })
+        .DeleteSelectedElements => .DeleteSelectedElements { with_frame_children: json_flag(value, "deleteFrameChildren") }
+        _ => { return .None }
+    })
+}
+
+/// Sets what `restore_app_state` can read, without what else that puts in order.
+fn patch_setting(mut e: Editor, key: str, value: std.json.Cursor) -> bool {
+    if !key.starts_with("currentItem") && key != "viewBackgroundColor" && key != "lockedMultiSelections" && key != "colorTopPicks" { return false }
+    let o = std.json.object()
+    o.push(key, std.json.Value.parse(raw_text(value)) ?? .Null)
+    let zoom = e.state.zoom
+    let grid_size = e.state.grid_size
+    let grid_step = e.state.grid_step
+    e.state = model.restore_app_state(o.finish(), .Some(e.state.clone()))
+    e.state.zoom = zoom
+    e.state.grid_size = grid_size
+    e.state.grid_step = grid_step
+    true
+}
+
+/// `key` of what a case watches, as JSON.
+fn panel_json(mut e: Editor, n: Names, key: str) -> Option<str> {
+    match key {
+        "hoveredFont" => {
+            .Some(if e.state.current_hovered_font_family is .Some(f) { if f is .BuiltIn(id) { "$id" } else { "\"custom\"" } } else { "null" })
+        }
+        "lockedMultiSelections" => .Some(set_json(n, e.state.locked_multi_selections))
+        _ => {
+            let saved = e.state.clear_for_local_storage()
+            if saved.get_view(key) is .Some(v) { .Some(v.encode()) } else { .None }
+        }
+    }
+}
