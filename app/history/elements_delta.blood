@@ -99,10 +99,11 @@ pub fn disappearance(prev: model.Element, default: model.Element) -> (ChangeKind
     (kind, Delta { deleted: Patch.whole(prev, default), inserted: deletion_patch(prev.version + 1, other_nonce(prev.version_nonce)) })
 }
 
-/// The change between two versions of an element, or `.None` when they have the same nonce.
-pub fn change_between(prev: model.Element, next: model.Element) -> Option<(ChangeKind, Delta)> {
+/// The change between two versions of an element, or `.None` when they have the same nonce. `replaced` names the
+/// properties whose lists and objects are not the same ones upstream; all of them when `prev` is a snapshot.
+pub fn change_between(prev: model.Element, next: model.Element, replaced: u64) -> Option<(ChangeKind, Delta)> {
     if prev.version_nonce == next.version_nonce { return .None }
-    let keys = diff_keys(prev, next) | nested_keys(prev, next) & ~key_bit(model.KEY_POINTS)
+    let keys = diff_keys(prev, next) | nested_keys(prev, next) & replaced & ~key_bit(model.KEY_POINTS)
     let removed: Vec<model.BoundElement> = []
     let added: Vec<model.BoundElement> = []
     if (keys & key_bit(model.KEY_BOUND_ELEMENTS)) != 0 {
@@ -138,7 +139,7 @@ pub fn ElementsDelta.calculate(prev: [model.Element], next: [model.Element]) -> 
     }
     for e in next {
         if prev_by_id.lookup(e.id) is .Some(i) {
-            if change_between(prev[i], e) is .Some((kind, change)) { out.put(kind, e.id.clone(), move change) }
+            if change_between(prev[i], e, EVERY_KEY) is .Some((kind, change)) { out.put(kind, e.id.clone(), move change) }
             continue
         }
         let (kind, change) = creation(e, default)

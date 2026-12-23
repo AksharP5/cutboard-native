@@ -50,12 +50,13 @@ pub fn Snapshot.find_changes(mut s: Snapshot, scene: model.Scene) -> Vec<Changed
         let slot = if expected < s.order.len() { s.order[expected] } else { NOWHERE }
         if slot == NOWHERE || ids[slot] != e.id {
             slot = s.slots.index_of_opt(e.id) ?? NOWHERE
-            if slot != NOWHERE && s.places[slot] != NOWHERE { expected = s.places[slot] }
+            if slot != NOWHERE && s.places[slot] != NOWHERE { expected = s.places[slot] + 1 }
+        } else {
+            expected += 1
         }
         s.trail.push(slot)
         if slot != NOWHERE {
             known += 1
-            expected += 1
             if s.versions[slot] >= e.version { continue }
         }
         if e.ty is .Image && !e.is_initialized_image() { continue }
@@ -115,9 +116,9 @@ pub fn Snapshot.delta_of(s: Snapshot, changes: [Changed], scene: model.Scene) ->
         }
         let prev = s.elements[c.slot]
         let found = if c.position == NOWHERE {
-            change_between(prev, as_deleted(prev))
+            change_between(prev, as_deleted(prev), EVERY_KEY)
         } else {
-            change_between(prev, scene.elements[c.position])
+            change_between(prev, scene.elements[c.position], EVERY_KEY)
         }
         if move found is .Some((kind, change)) { out.put(kind, prev.id.clone(), move change) }
     }
@@ -135,10 +136,40 @@ pub fn Snapshot.capture(mut s: Snapshot, changes: [Changed], scene: model.Scene)
         let slot = put_element(mut s, c.slot, scene.elements[c.position].clone())
         s.trail[c.position] = slot
     }
+    follow_order(mut s)
+}
+
+/// Remembers the order of the scene that `find_changes` saw.
+priv fn follow_order(mut s: Snapshot) {
     if s.trail == s.order { return }
     std.mem.swap(mut s.trail, mut s.order)
     for i in 0..s.places.len() { s.places[i] = NOWHERE }
     for i in 0..s.order.len() {
         if s.order[i] != NOWHERE { s.places[s.order[i]] = i }
     }
+}
+
+/// `getChangedElements` between the snapshot and `next`, and its capture (`applyChange`): each of `next` replaces the
+/// captured copy whatever its version.
+priv fn overwrite(mut s: Snapshot, move next: Vec<model.Element>, with_delta: bool) -> ElementsDelta {
+    let out = ElementsDelta {}
+    if with_delta {
+        let default = model.Element {}
+        let order = [Changed { slot: s.slots.index_of_opt(next[i].id) ?? NOWHERE, position: i } for i in 0..next.len()]
+        order.sort_by { a, b => a.slot.cmp(b.slot) }
+        for c in order {
+            let e = next[c.position]
+            if c.slot == NOWHERE {
+                let (kind, change) = creation(e, default)
+                out.put(kind, e.id.clone(), move change)
+            } else if change_between(s.elements[c.slot], e, EVERY_KEY) is .Some((kind, change)) {
+                out.put(kind, e.id.clone(), move change)
+            }
+        }
+    }
+    for e in move next {
+        let slot = s.slots.index_of_opt(e.id) ?? NOWHERE
+        let _ = put_element(mut s, slot, move e)
+    }
+    out
 }

@@ -1,0 +1,274 @@
+/// Applying a delta to the live scene. Port of `ElementsDelta.applyTo` in `history/src/delta.ts`. The scene changes
+/// in place and only changed elements are copied, so undoing a small edit costs little in a large drawing.
+namespace history
+
+/// Work for the caller after a delta was applied: what the text and arrow code recomputes. Positions in
+/// `Scene.elements`.
+@derive(Copy, Eq, Show)
+pub enum Redraw {
+    /// `redrawTextBoundingBox(text, container)`.
+    TextBox { text: u64, container: u64 }
+    /// `updateBoundElements(element, { changedElements })`: moves the arrows bound to `element`.
+    BoundArrows { element: u64 }
+}
+
+/// Which of an entry's versions to write. Undo is a new edit, so it moves on from the versions of the scene.
+@derive(Copy, Eq) pub enum Versions { Continue, Restore }
+
+/// Elements whose looks are compared, as they were: the changed ones are in `Changes.before`.
+priv struct Neighbours { before: Map<str, model.Element> = Map.new() }
+
+priv fn build_from(patch: Patch, id: str, mut env: model.Env) -> model.Element {
+    let e = model.Element { id: id.clone(), version: 1 }
+    patch.apply(mut e, EVERY_KEY)
+    if !patch.contains(model.KEY_VERSION) { e.version = 2 }
+    if !patch.contains(model.KEY_VERSION_NONCE) { e.version_nonce = env.random_integer() }
+    e.updated = env.now
+    if patch.get(model.KEY_BOUND_ELEMENTS) is .Some(bound) { write_prop(mut e, bound) }
+    e
+}
+
+/// `applyDelta` for one element.
+priv fn apply_change(
+    mut scene: model.Scene,
+    snapshot: Snapshot,
+    mut c: Changes,
+    id: str,
+    change: Delta,
+    versions: Versions,
+) -> bool {
+    let reorders = change.deleted.get(model.KEY_INDEX) != change.inserted.get(model.KEY_INDEX)
+    let at = scene.position(id)
+    if at is .Some(i) {
+        c.before.insert(id.clone(), .Some(scene.elements[i].clone()))
+    } else {
+        c.before.insert(id.clone(), .None)
+        if snapshot.get(id) is .Some(e) {
+            reorders = true
+            scene.push(e.to_owned())
+        } else {
+            scene.push(build_from(change.inserted, id, mut scene.env))
+        }
+    }
+    let i = at ?? scene.elements.len() - 1
+    let version = scene.elements[i].version
+    change.inserted.apply(mut scene.elements[i], ~(key_bit(model.KEY_VERSION) | key_bit(model.KEY_VERSION_NONCE)))
+    let removed = change.deleted.bound_elements()
+    let added = change.inserted.bound_elements()
+    if removed.len() + added.len() > 0 {
+        let current: Vec<model.BoundElement> = if scene.elements[i].bound_elements is .Some(items) { items.clone() } else { [] }
+        scene.elements[i].bound_elements = .Some(merge_bound_elements(current, added, removed))
+    }
+    scene.elements[i].version = version + 1
+    scene.elements[i].version_nonce = scene.env.random_integer()
+    scene.elements[i].updated = scene.env.now
+    if versions is .Restore {
+        let own = key_bit(model.KEY_VERSION) | key_bit(model.KEY_VERSION_NONCE)
+        change.inserted.apply(mut scene.elements[i], own)
+    }
+    if c.backward.is_none() {
+        if c.before.get_view(id) is .Some(.Some(was)) { c.backward = .Some(was.version > scene.elements[i].version) }
+    }
+    reorders
+}
+
+priv fn compare_index(a: model.Element, b: model.Element) -> std.Ordering {
+    let .Some(x) = a.index else { return .Equal }
+    let .Some(y) = b.index else { return .Equal }
+    if x == "" || y == "" { return .Equal }
+    let order = x.cmp(y)
+    if order is .Equal { a.id.cmp(b.id) } else { order }
+}
+
+/// Which of two elements with the same index keeps it: the one of higher rank, or else the first.
+priv fn index_rank(e: model.Element, c: Changes) -> u8 {
+    if e.is_deleted { 0 } else if c.before.contains(e.id) { 1 } else { 2 }
+}
+
+/// `reorderElements`. Returns whether a changed element moved.
+priv fn reorder(mut scene: model.Scene, c: Changes) -> bool {
+    let n = scene.elements.len()
+    let moved: Set<str> = Set.new()
+    let sorted = true
+    for i in 1..n {
+        if compare_index(scene.elements[i - 1], scene.elements[i]) is .Greater { sorted = false }
+    }
+    if !sorted {
+        let order: Vec<u64> = [i for i in 0..n]
+        order.sort_by { a, b => compare_index(scene.elements[a], scene.elements[b]) }
+        for i in 0..n {
+            if order[i] != i && c.before.contains(scene.elements[i].id) { moved.insert(scene.elements[i].id.clone()) }
+        }
+        model.permute(mut scene.elements, order.view_of())
+        scene.reindex()
+    }
+    let conflicting: Set<str> = Set.new()
+    let keeper: u64 = 0
+    for i in 0..n {
+        let indexed = if scene.elements[i].index is .Some(x) { x != "" } else { false }
+        if !indexed {
+            conflicting = moved.clone()
+            break
+        }
+        if i == keeper || scene.elements[i].index != scene.elements[keeper].index {
+            keeper = i
+            continue
+        }
+        let loser = i
+        if index_rank(scene.elements[i], c) > index_rank(scene.elements[keeper], c) {
+            loser = keeper
+            keeper = i
+        }
+        conflicting.insert(scene.elements[loser].id.clone())
+    }
+    model.sync_moved_indices(mut scene.elements, conflicting, mut scene.env)
+    !moved.is_empty()
+}
+
+/// The elements whose looks layout can change besides the changed ones: containers, labels and arrows, and theirs.
+priv fn collect_neighbours(scene: model.Scene, c: Changes) -> Neighbours {
+    let out = Neighbours {}
+    let ids: Set<str> = Set.new()
+    let queue = c.before.keys()
+    for id in queue { ids.insert_str_view(id) }
+    let next: u64 = 0
+    while next < queue.len() {
+        let id = queue[next].clone()
+        next += 1
+        if c.before.get_view(id) is .Some(was) {
+            if was is .Some(e) { push_links(e, mut ids, mut queue) }
+        } else if scene.get_any(id) is .Some(e) {
+            out.before.insert(id.clone(), e.to_owned())
+        }
+        if scene.get_any(id) is .Some(e) { push_links(e, mut ids, mut queue) }
+    }
+    out
+}
+
+priv fn push_links(e: model.Element, mut ids: Set<str>, mut queue: Vec<str>) {
+    if e.ty is .Text { if e.container_id is .Some(id) { if id != "" && ids.insert(id.clone()) { queue.push(id.clone()) } } }
+    if e.bound_elements is .Some(items) {
+        for b in items { if ids.insert(b.id.clone()) { queue.push(b.id.clone()) } }
+    }
+}
+
+priv fn Neighbours.get(n: Neighbours, c: Changes, id: str) -> Option<view model.Element> {
+    if c.before.get_view(id) is .Some(was) { return if was is .Some(e) { .Some(e) } else { .None } }
+    n.before.get_view(id)
+}
+
+priv fn is_blank(text: str) -> bool { model.js_trim(text) == "" }
+
+/// Whether the element paints anything. An empty label paints nothing, unless it cuts an arrow or arrows end at it.
+priv fn paints(e: model.Element, container_is_arrow: bool) -> bool {
+    if e.is_deleted { return false }
+    let has_bound = if e.bound_elements is .Some(items) { items.len() > 0 } else { false }
+    !(e.ty is .Text) || !is_blank(e.text) || has_bound || container_is_arrow
+}
+
+/// Whether a listed label is empty, so that listing it changes nothing.
+priv fn is_blank_label(owner: model.Element, b: model.BoundElement, label: Option<view model.Element>) -> bool {
+    if !(b.ty is .Text) || owner.ty is .Arrow { return false }
+    if label is .Some(e) { e.ty is .Text && is_blank(e.text) } else { false }
+}
+
+/// `checkForVisibleDifference`.
+priv fn looks_different(scene: model.Scene, c: Changes, n: Neighbours, id: str, written: u64) -> bool {
+    let was = n.get(c, id)
+    let is = scene.get_any(id)
+    let painted = false
+    if was is .Some(e) {
+        let container = n.get(c, e.container_id ?? "")
+        painted = paints(e, if container is .Some(x) { x.ty is .Arrow } else { false })
+    }
+    let paints_now = false
+    if is is .Some(e) {
+        let container = scene.get_any(e.container_id ?? "")
+        paints_now = paints(e, if container is .Some(x) { x.ty is .Arrow } else { false })
+    }
+    if !painted || !paints_now { return painted != paints_now }
+    let .Some(a) = was else { return true }
+    let .Some(b) = is else { return true }
+    let ignored = key_bit(model.KEY_INDEX) | key_bit(model.KEY_VERSION) | key_bit(model.KEY_VERSION_NONCE)
+        | key_bit(model.KEY_CREATED) | key_bit(model.KEY_BOUND_ELEMENTS)
+    if ((diff_keys(a, b) | nested_keys(a, b) & written) & ~ignored) != 0 { return true }
+    let before: Vec<(model.BoundType, str)> = []
+    if a.bound_elements is .Some(items) {
+        for x in items { if !is_blank_label(a, x, n.get(c, x.id)) { before.push((x.ty, x.id.clone())) } }
+    }
+    let after: Vec<(model.BoundType, str)> = []
+    if b.bound_elements is .Some(items) {
+        for x in items { if !is_blank_label(b, x, scene.get_any(x.id)) { after.push((x.ty, x.id.clone())) } }
+    }
+    before != after
+}
+
+/// `redrawElements`: labels first, then the arrows bound to what changed. `layout` must update elements the way
+/// `model.mutate_element` does, and must not add, remove or reorder any.
+priv fn redraw(mut scene: model.Scene, c: Changes, layout: (mut model.Scene, Redraw, [u64]) -> ()) {
+    let changed: Vec<u64> = []
+    for id in c.before.keys_view() {
+        if scene.position(id) is .Some(i) { changed.push(i) }
+    }
+    let boxes: Map<u64, u64> = Map.new()
+    for i in changed {
+        let e = scene.elements[i]
+        if e.is_bound_to_container() {
+            if e.container_id is .Some(id) {
+                let at = scene.position(id)
+                if at is .Some(container) {
+                    if !scene.elements[container].is_deleted { boxes.insert(container, i) }
+                }
+            }
+        }
+        if e.has_bound_text() {
+            if model.get_bound_text_element_id(e) is .Some(id) {
+                let at = scene.position(id)
+                if at is .Some(text) {
+                    if !scene.elements[text].is_deleted { boxes.insert(i, text) }
+                }
+            }
+        }
+    }
+    for (container, text) in move boxes.into_entries() {
+        if scene.elements[container].is_deleted || scene.elements[text].is_deleted { continue }
+        layout(mut scene, .TextBox { text, container }, changed.view_of())
+    }
+    for i in changed {
+        let e = scene.elements[i]
+        let has_bound = if e.bound_elements is .Some(items) { items.len() > 0 } else { false }
+        if e.is_deleted || !e.is_bindable() || !has_bound { continue }
+        layout(mut scene, .BoundArrows { element: i }, changed.view_of())
+    }
+}
+
+/// `ElementsDelta.applyTo`: writes the inserted side into the scene, repairs bindings (the repairs become part of
+/// the delta), restores the order of the elements and redraws through `layout`. Elements that the scene no longer
+/// has come from `snapshot`. Returns whether anything looks different.
+pub fn ElementsDelta.apply(
+    mut d: ElementsDelta,
+    mut scene: model.Scene,
+    snapshot: Snapshot,
+    versions: Versions,
+    layout: (mut model.Scene, Redraw, [u64]) -> (),
+) -> bool {
+    if d.is_empty() { return false }
+    let c = Changes {}
+    let reorders = false
+    d.added.for_each { id, change => if apply_change(mut scene, snapshot, mut c, id, change, versions) { reorders = true } }
+    d.removed.for_each { id, change => if apply_change(mut scene, snapshot, mut c, id, change, versions) { reorders = true } }
+    d.updated.for_each { id, change => if apply_change(mut scene, snapshot, mut c, id, change, versions) { reorders = true } }
+    resolve_conflicts(mut d, mut scene, mut c)
+    scene.trigger_restructure()
+    let visible = reorders && reorder(mut scene, c)
+    let neighbours = if visible { Neighbours {} } else { collect_neighbours(scene, c) }
+    redraw(mut scene, c, layout)
+    if visible { return true }
+    for id in c.before.keys_view() {
+        if looks_different(scene, c, neighbours, id, written_keys(d, id)) { return true }
+    }
+    for id in neighbours.before.keys_view() {
+        if looks_different(scene, c, neighbours, id, 0) { return true }
+    }
+    false
+}
