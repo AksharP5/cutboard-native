@@ -1,0 +1,65 @@
+/// Every state of the dialogs, the sidebar and the overlays that was captured from the real upstream: their controls
+/// and words have to be where they are there. `scripts/chrome-dialogs.ts` writes the fixture.
+namespace chrome
+
+/// How far off a side may be.
+priv const SLACK: f64 = 1.0
+
+/// How a state is compared with its capture.
+priv struct Match {
+    /// What upstream has that this app leaves out, or has in other words.
+    skip: Vec<str> = []
+    /// How far everything below `from` is up because of it.
+    up: f64 = 0.0
+    from: f64 = 0.0
+}
+
+/// Whether a box, from one place to another, is the one upstream has. The box of words may be wider in one of the two.
+priv fn is_same(from: f64, to: f64, start: f64, size: f64, is_words: bool) -> bool {
+    let near = (from - start).abs() <= SLACK
+    let far = (to - start - size).abs() <= SLACK
+    near && far || is_words && (near || far || (from + to - start * 2.0 - size).abs() <= SLACK * 2.0)
+}
+
+/// Says what is not where the capture has it.
+fn Rig.compare(r: Rig, state: str, m: Match = Match {}) needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let source = std.sys.Fs.read_text("app/chrome/fixtures/dialog_screens.json")?
+    let entries = std.json.Cursor.new(source).field(state)?
+    let seen = r.chrome.ui.access()
+    let off = ""
+    let compared: u64 = 0
+    while entries.next_elem()? is .Some(entry) {
+        let kind = entry.index(0)?.as_str()?
+        let name = entry.index(1)?.as_str()?
+        let x = entry.index(2)?.as_f64()?
+        let y = entry.index(3)?.as_f64()?
+        let w = entry.index(4)?.as_f64()?
+        let h = entry.index(5)?.as_f64()?
+        if kind == "box" || m.skip.any({ s => s == name }) { continue }
+        if y >= m.from { y -= m.up }
+        compared += 1
+        let is_found = false
+        let found = ""
+        for a in seen {
+            if a.name != name { continue }
+            let b = a.bounds
+            is_found = is_found || is_same(b.y1, b.y2, y, h, false) && is_same(b.x1, b.x2, x, w, kind == "text")
+            if !is_found { found.push(" (${b.x1} ${b.y1} ${b.x2 - b.x1} ${b.y2 - b.y1})") }
+        }
+        if !is_found { off.push("\n$state / $kind '$name':$found, upstream $x $y $w $h") }
+    }
+    if !off.is_empty() {
+        if std.os.env("CHROME_PICTURES") is .Some(folder) { std.sys.Fs.write("$folder/$state.off.txt", off)? }
+        std.test.fail_msg("$compared compared$off")
+    }
+    assert compared > 0
+}
+
+test "help" { provide { std.sys.SystemFs } {
+    let r = Rig.new()?
+    defer r.close()
+    r.chrome.ui.font = 9
+    r.key("?")
+    let skip: Vec<str> = ["Documentation", "Read our blog", "Found an issue? Submit", "YouTube", "or"]
+    r.compare("help", skip: skip, up: 62.0, from: 144.0)?
+} }

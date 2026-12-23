@@ -1,0 +1,69 @@
+/// Drives the interface as a person does, for the tests of the dialogs, the sidebar and the overlays.
+namespace chrome
+
+const LAPTOP: widget.Screen = widget.Screen { w: 1440.0, h: 900.0 }
+const PHONE: widget.Screen = widget.Screen { w: 390.0, h: 844.0 }
+
+/// The interface and its editor, with a clock of their own.
+linear struct Rig { chrome: Chrome, editor: editor.Editor, now: f64, asked: Vec<editor.Request> }
+
+fn Rig.new(screen: widget.Screen = LAPTOP, is_dark: bool = false) -> Rig needs { std.sys.Fs } fails { std.sys.IoError } {
+    let state = model.AppState {}
+    if is_dark { state.theme = .Dark }
+    let fonts = typeface.Fonts.open("assets/fonts/bundled.ttc")?
+    errdefer fonts.close()
+    let others = typeface.Fonts.open("assets/fonts/bundled.ttc")?
+    let e = editor.Editor.new(model.Scene.new([]), move state, move fonts)
+    let c = Chrome.new(move others)
+    let r = Rig { chrome: move c, editor: move e, now: 1000.0, asked: [] }
+    r.asked = r.chrome.resize(mut r.editor, screen, r.now)
+    r.settle()
+    r
+}
+
+fn Rig.close(move r: Rig) {
+    let Rig { chrome, editor, .. } = move r
+    (move editor).close().close()
+    (move chrome).close().close()
+}
+
+fn Rig.settle(mut r: Rig) { r.asked.append_move(r.chrome.frame(mut r.editor, r.now)) }
+
+fn Rig.send(mut r: Rig, move event: editor.Event) {
+    r.now += 10.0
+    r.asked.append_move(r.chrome.handle(mut r.editor, move event, r.now))
+    r.settle()
+}
+
+/// Lets time pass, waking when the interface asks for it.
+fn Rig.wait(mut r: Rig, ms: f64) {
+    let end = r.now + ms
+    while r.now < end {
+        r.now = std.num.min(std.num.max(r.chrome.next_wake() ?? end, r.now + 8.0), end)
+        r.settle()
+    }
+}
+
+fn Rig.key(mut r: Rig, key: str, code: str = "", mods: editor.Mods = editor.Mods {}) {
+    r.send(.Key(editor.Key { key: key.clone(), code: code.clone(), mods, down: true }))
+    if key.len() == 1 && !mods.ctrl && !mods.alt { r.send(.Text { text: key.clone() }) }
+    r.send(.Key(editor.Key { key: key.clone(), code: code.clone(), mods, down: false }))
+}
+
+fn Rig.type(mut r: Rig, text: str) { r.send(.Text { text: text.clone() }) }
+
+fn Rig.point(mut r: Rig, phase: editor.Phase, x: f64, y: f64) { r.send(.Pointer(editor.Pointer { phase, x, y, clicks: 1 })) }
+
+fn Rig.find(r: Rig, role: widget.Role, name: str) -> Option<geo.Bounds> { if r.chrome.ui.find(role, name) is .Some(a) { .Some(a.bounds) } else { .None } }
+
+/// Presses the control with this role and name, and fails when there is none.
+fn Rig.click(mut r: Rig, role: widget.Role, name: str) needs { std.test.Asserts } {
+    let b = r.find(role, name) ?? {
+        std.test.fail_msg("no ${role} called '${name}'")
+        return
+    }
+    let (x, y) = ((b.x1 + b.x2) / 2.0, (b.y1 + b.y2) / 2.0)
+    r.point(.Move, x, y)
+    r.point(.Down, x, y)
+    r.point(.Up, x, y)
+}
