@@ -14,21 +14,21 @@ pub struct Outline { pub lines: Vec<geo.LineSegment> = [], pub curves: Vec<geo.C
 
 /// `pointRotateRads` around one centre, with the trigonometry done once.
 @derive(Copy)
-priv struct Rotation { center: geo.Point, sin: f64, cos: f64, still: bool }
+pub struct Rotation { pub center: geo.Point, pub sin: f64, pub cos: f64, pub still: bool }
 
 @inline
-priv fn rotation(center: geo.Point, angle: f64) -> Rotation {
+pub fn rotation(center: geo.Point, angle: f64) -> Rotation {
     if angle == 0.0 || angle.is_nan() { return Rotation { center, sin: 0.0, cos: 1.0, still: true } }
     let (sin, cos) = std.f64.sin_cos(angle)
     Rotation { center, sin, cos, still: false }
 }
 
 @inline
-priv fn Rotation.apply(r: Rotation, p: geo.Point) -> geo.Point {
+pub fn Rotation.apply(r: Rotation, p: geo.Point) -> geo.Point {
     if r.still { p } else { geo.point_rotate_sin_cos(p, r.center, r.sin, r.cos) }
 }
 
-priv fn Rotation.apply_curve(r: Rotation, c: geo.Curve) -> geo.Curve {
+pub fn Rotation.apply_curve(r: Rotation, c: geo.Curve) -> geo.Curve {
     geo.curve(r.apply(c.a), r.apply(c.b), r.apply(c.c), r.apply(c.d))
 }
 
@@ -218,31 +218,4 @@ priv fn sideways(center: geo.Point, rx: f64, ry: f64, angle: f64, by: f64) -> ge
     let (sin, cos) = std.f64.sin_cos(angle)
     let sign = geo.js.sign(across.x * (-rx * sin) + across.y * (ry * cos))
     across.scale(sign * by)
-}
-
-/// The point on the outline of an ellipse's wedge that is closest to `p`.
-pub fn get_closest_point_on_ellipse_arc_outline(e: model.Element, scene: model.Scene, p: geo.Point) -> geo.Point {
-    let center = element_center_point(e, scene)
-    let target = geo.point_rotate_rads(p, center, -e.angle)
-    let outline = deconstruct_ellipse_arc_element(e)
-    let best = geo.Point.ZERO
-    let best_distance = std.f64.INFINITY
-    for edge in outline.lines {
-        let t = geo.line_segment_closest_parameter(target, edge)
-        let q = geo.pt(edge.a.x + (edge.b.x - edge.a.x) * t, edge.a.y + (edge.b.y - edge.a.y) * t)
-        let d = geo.point_distance(q, target)
-        if d < best_distance {
-            best = q
-            best_distance = d
-        }
-    }
-    for c in outline.curves {
-        let q = geo.curve_closest_point(c, target)
-        let d = geo.point_distance(q, target)
-        if d < best_distance {
-            best = q
-            best_distance = d
-        }
-    }
-    geo.point_rotate_rads(best, center, e.angle)
 }
