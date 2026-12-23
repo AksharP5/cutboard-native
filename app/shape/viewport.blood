@@ -1,0 +1,61 @@
+/// Port of `element/src/viewport.ts`, `getVisibleSceneBounds`, and the conversions between viewport and scene
+/// coordinates of `common/src/utils.ts`.
+namespace shape
+
+/// The part of the app state that places the scene on screen: `scrollX`, `scrollY`, `zoom.value`, the canvas size
+/// and where it starts in the window.
+@derive(Copy, Eq, Show)
+pub struct Viewport {
+    pub scroll_x: f64 = 0.0
+    pub scroll_y: f64 = 0.0
+    pub zoom: f64 = 1.0
+    pub width: f64 = 0.0
+    pub height: f64 = 0.0
+    pub offset_left: f64 = 0.0
+    pub offset_top: f64 = 0.0
+}
+
+/// `viewportCoordsToSceneCoords`.
+pub fn Viewport.to_scene(v: Viewport, client: geo.Point) -> geo.Point {
+    geo.pt((client.x - v.offset_left) / v.zoom - v.scroll_x, (client.y - v.offset_top) / v.zoom - v.scroll_y)
+}
+
+/// `sceneCoordsToViewportCoords`.
+pub fn Viewport.from_scene(v: Viewport, p: geo.Point) -> geo.Point {
+    geo.pt((p.x + v.scroll_x) * v.zoom + v.offset_left, (p.y + v.scroll_y) * v.zoom + v.offset_top)
+}
+
+/// `getVisibleSceneBounds`.
+pub fn Viewport.visible_scene_bounds(v: Viewport) -> geo.Bounds {
+    geo.Bounds { x1: -v.scroll_x, y1: -v.scroll_y, x2: -v.scroll_x + v.width / v.zoom, y2: -v.scroll_y + v.height / v.zoom }
+}
+
+/// The scene bounds of the canvas less a padding in screen pixels.
+priv fn padded_scene_bounds(v: Viewport, padding: Offsets) -> geo.Bounds {
+    let a = v.to_scene(geo.pt(v.offset_left + padding.left, v.offset_top + padding.top))
+    let b = v.to_scene(geo.pt(v.offset_left + v.width - padding.right, v.offset_top + v.height - padding.bottom))
+    geo.Bounds { x1: a.x, y1: a.y, x2: b.x, y2: b.y }
+}
+
+priv fn is_in_view(view_bounds: geo.Bounds, b: geo.Bounds) -> bool {
+    view_bounds.x1 <= b.x2 && view_bounds.y1 <= b.y2 && view_bounds.x2 >= b.x1 && view_bounds.y2 >= b.y1
+}
+
+pub fn is_element_in_viewport(e: model.Element, scene: model.Scene, v: Viewport) -> bool {
+    is_in_view(padded_scene_bounds(v, Offsets {}), get_element_bounds(e, scene))
+}
+
+/// The live elements in view, in order, into `out`: `Renderer`'s culling, which runs on every repaint.
+pub fn push_elements_in_viewport(scene: model.Scene, v: Viewport, mut cache: BoundsCache, mut out: Vec<u64>) {
+    let view_bounds = padded_scene_bounds(v, Offsets {})
+    for i in 0..scene.elements.len() {
+        if !scene.elements[i].is_deleted && is_in_view(view_bounds, cache.bounds(scene, i)) { out.push(i) }
+    }
+}
+
+/// Whether all of the elements, together, are in view.
+pub fn is_element_completely_in_viewport(scene: model.Scene, elements: [u64], v: Viewport, padding: Offsets = Offsets {}) -> bool {
+    let b = get_common_bounds(scene, elements)
+    let view_bounds = padded_scene_bounds(v, padding)
+    b.x1 >= view_bounds.x1 && b.y1 >= view_bounds.y1 && b.x2 <= view_bounds.x2 && b.y2 <= view_bounds.y2
+}

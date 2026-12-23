@@ -6,7 +6,7 @@ pub fn should_test_inside(e: model.Element) -> bool {
     if e.ty is .Arrow { return false }
     if e.ty is .Image { return true }
     let draggable = has_background(e.ty) && !is_clear(e.background_color)
-        || has_bound_text_element(e)
+        || e.has_bound_text()
         || e.is_iframe_like()
         || e.ty is .Text
     if e.ty is .Line | .Freedraw { return draggable && is_path_a_loop(e.points) }
@@ -279,7 +279,7 @@ priv fn intersect_path(o: Outline, s: geo.LineSegment, only_first: bool, mut out
     let near = segment_bounds(s, 0.0)
     for c in o.curves {
         if !do_bounds_intersect(get_cubic_bezier_curve_bound(c), near) { continue }
-        if geo.curve_intersect_line_segment(c, s, iter_limit: 10) is .Some(hit) {
+        if geo.curve_intersect_line_segment(c, s, 1e-2, 10) is .Some(hit) {
             out.push(hit)
             if only_first { return }
         }
@@ -309,7 +309,7 @@ priv fn intersect_ellipse(
         let p = out[i]
         i += 1
         let angle = std.f64.atan2((p.y - center.y) / whole.half_height, (p.x - center.x) / whole.half_width)
-        if ellipse_arc_includes_angle(arc, angle) {
+        if model.ellipse_arc_includes_angle(arc, angle) {
             out[kept] = p
             kept += 1
         }
@@ -327,7 +327,7 @@ pub fn is_point_in_element(p: geo.Point, e: model.Element, scene: model.Scene) -
         let local = geo.point_rotate_rads(p, center, -e.angle)
         let x = (local.x - center.x) / (e.width / 2.0)
         let y = (local.y - center.y) / (e.height / 2.0)
-        return x * x + y * y <= 1.0 && ellipse_arc_includes_angle(arc, std.f64.atan2(y, x), 0.0)
+        return x * x + y * y <= 1.0 && model.ellipse_arc_includes_angle(arc, std.f64.atan2(y, x), 0.0)
     }
 
     if e.ty is .Freedraw {

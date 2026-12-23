@@ -1,0 +1,350 @@
+/// Port of `element/src/frame.ts`: what is in a frame, and what may go in one. Frames are elements at positions in
+/// `scene.elements` or passed as elements. Changing membership is in `frame_membership.blood`.
+namespace shape
+
+pub fn get_containing_frame(e: model.Element, scene: model.Scene) -> Option<view model.Element> {
+    if e.frame_id is .Some(id) { return if id == "" { .None } else { scene.get(id) } }
+    .None
+}
+
+/// `isFrameClippable`: whether frames clip the element. Arrows and their labels connect across and out of frames.
+pub fn is_frame_clippable(e: model.Element, scene: model.Scene) -> bool { !(e.ty is .Arrow) && !is_arrow_label(e, scene) }
+
+pub fn is_element_intersecting_frame(e: model.Element, frame: model.Element, scene: model.Scene) -> bool {
+    if !(e.ty is .Text) && are_apart(get_element_bounds(e, scene), get_element_bounds(frame, scene)) { return false }
+    let edges = get_element_line_segments(frame, scene)
+    let segments = get_element_line_segments(e, scene)
+    edges.any({ edge => segments.any({ s => geo.segments_intersect_at(edge, s).is_some() }) })
+}
+
+/// Whether the boxes are too far apart, beyond rounding errors, for anything in them to touch.
+priv fn are_apart(a: geo.Bounds, b: geo.Bounds) -> bool {
+    let slack = 1e-6 * (1.0 + a.x2.abs() + a.y2.abs() + b.x2.abs() + b.y2.abs())
+    a.x2 + slack < b.x1 || a.x1 - slack > b.x2 || a.y2 + slack < b.y1 || a.y1 - slack > b.y2
+}
+
+/// The inside of a frame to a hair beyond its edges, where snapping leaves elements.
+priv fn get_frame_inner_bounds(frame: model.Element, scene: model.Scene) -> geo.Bounds {
+    pad(get_element_bounds(frame, scene), geo.PRECISION)
+}
+
+/// Those of `elements` that lie in the frame, belong to no other frame and aren't grouped with one.
+pub fn get_elements_completely_in_frame(
+    scene: model.Scene,
+    elements: [u64],
+    frame: model.Element,
+    mut cache: BoundsCache,
+) -> Vec<u64> {
+    let options = OverlapOptions { include_stroke: false }
+    let inside = elements_overlapping_bbox(scene, elements, get_frame_inner_bounds(frame, scene), options, mut cache)
+    let kept = omit_groups_containing_frame_likes(scene, inside, inside)
+    kept.retain({ i => {
+        let e = scene.elements[i]
+        !e.is_frame_like() && (e.frame_id ?? "") == "" || is_child_of(e, frame.id)
+    } })
+    kept
+}
+
+pub fn is_element_containing_frame(e: model.Element, frame: model.Element, scene: model.Scene) -> bool {
+    bounds_contain_bounds(get_element_bounds(e, scene), get_element_bounds(frame, scene))
+}
+
+pub fn get_elements_intersecting_frame(scene: model.Scene, elements: [u64], frame: model.Element) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in elements {
+        if is_element_intersecting_frame(scene.elements[i], frame, scene) { out.push(i) }
+    }
+    out
+}
+
+priv fn holds(outer: geo.Bounds, b: geo.Bounds) -> bool { outer.x1 <= b.x1 && outer.y1 <= b.y1 && outer.x2 >= b.x2 && outer.y2 >= b.y2 }
+
+/// Whether the elements lie, together, in the frame.
+pub fn elements_are_in_frame_bounds(scene: model.Scene, elements: [u64], frame: model.Element) -> bool {
+    holds(get_frame_inner_bounds(frame, scene), get_common_bounds(scene, elements))
+}
+
+priv fn is_in_or_across_frame(e: model.Element, frame: model.Element, scene: model.Scene) -> bool {
+    holds(get_frame_inner_bounds(frame, scene), get_element_bounds(e, scene)) || is_element_intersecting_frame(e, frame, scene)
+}
+
+pub fn element_overlaps_with_frame(e: model.Element, frame: model.Element, scene: model.Scene) -> bool {
+    is_in_or_across_frame(e, frame, scene) || is_element_containing_frame(e, frame, scene)
+}
+
+pub fn is_cursor_in_frame(cursor: geo.Point, frame: model.Element, scene: model.Scene) -> bool {
+    contains(get_element_absolute_coords(frame, scene).bounds(), cursor)
+}
+
+/// Whether any member of the groups is in or across the frame; true for groups without members.
+pub fn groups_are_at_least_intersecting_the_frame(
+    scene: model.Scene,
+    elements: [u64],
+    group_ids: [str],
+    frame: model.Element,
+) -> bool {
+    let is_empty = true
+    for id in group_ids {
+        for i in elements {
+            if !is_element_in_group(scene.elements[i], id) { continue }
+            is_empty = false
+            if is_in_or_across_frame(scene.elements[i], frame, scene) { return true }
+        }
+    }
+    is_empty
+}
+
+/// Whether no member of the groups is in or across the frame.
+pub fn groups_are_completely_out_of_frame(scene: model.Scene, elements: [u64], group_ids: [str], frame: model.Element) -> bool {
+    for id in group_ids {
+        for i in elements {
+            let e = scene.elements[i]
+            if is_element_in_group(e, id) && is_in_or_across_frame(e, frame, scene) { return false }
+        }
+    }
+    true
+}
+
+/// The children among `elements` of every frame that is there or has children there, by frame id.
+pub fn group_by_frame_likes(scene: model.Scene, elements: [u64]) -> Map<str, Vec<u64>> {
+    let slots: Map<str, u64> = Map.new()
+    let children: Vec<Vec<u64>> = []
+    for i in elements {
+        let e = scene.elements[i]
+        let id = if e.is_frame_like() { e.id.clone() } else { e.frame_id.clone() ?? "" }
+        if id != "" { let _ = slot_for(mut slots, mut children, move id) }
+    }
+    for i in elements {
+        if scene.elements[i].frame_id is .Some(id) {
+            if slots.lookup(id) is .Some(slot) { children[slot].push(i) }
+        }
+    }
+    let out: Map<str, Vec<u64>> = Map.new()
+    for id in slots.keys() {
+        let slot = out.len()
+        out.insert(id.clone(), std.mem.take(mut children[slot]))
+    }
+    out
+}
+
+pub fn get_frame_like_elements(scene: model.Scene, elements: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in elements {
+        if scene.elements[i].is_frame_like() { out.push(i) }
+    }
+    out
+}
+
+/// Frames, and whatever is in none of the frames among `elements`.
+pub fn get_root_elements(scene: model.Scene, elements: [u64]) -> Vec<u64> {
+    let frames: Set<str> = Set.new()
+    for i in elements {
+        if scene.elements[i].is_frame_like() { frames.insert(scene.elements[i].id.clone()) }
+    }
+    let out: Vec<u64> = []
+    for i in elements {
+        let e = scene.elements[i]
+        let is_child = if e.frame_id is .Some(id) { frames.contains(id) } else { false }
+        if e.is_frame_like() || !is_child { out.push(i) }
+    }
+    out
+}
+
+/// What belongs to a frame at the size it is being resized to.
+pub fn get_elements_in_resizing_frame(
+    scene: model.Scene,
+    elements: [u64],
+    frame: model.Element,
+    editing_group_id: Option<str>,
+    mut cache: BoundsCache,
+) -> Vec<u64> {
+    let previous = get_frame_children(scene, elements, frame.id)
+    let next: Set<u64> = Set.new()
+    for i in previous { next.insert(i) }
+
+    let inside: Set<u64> = Set.new()
+    for i in get_elements_completely_in_frame(scene, elements, frame, mut cache) { inside.insert(i) }
+    for i in previous {
+        if is_element_containing_frame(scene.elements[i], frame, scene) { inside.insert(i) }
+    }
+
+    // A group belongs to the frame while any of its elements is in or across it.
+    let groups_to_keep: Set<str> = Set.new()
+    for i in inside.items() { keep_groups(mut groups_to_keep, scene.elements[i]) }
+    for i in previous {
+        if inside.contains(i) { continue }
+        let e = scene.elements[i]
+        if is_element_intersecting_frame(e, frame, scene) {
+            keep_groups(mut groups_to_keep, e)
+        } else if e.group_ids.len() == 0 {
+            next.shift_remove(i)
+        }
+    }
+    for i in previous {
+        let e = scene.elements[i]
+        if inside.contains(i) || e.group_ids.len() == 0 { continue }
+        if !e.group_ids.any({ id => groups_to_keep.contains(id) }) { next.shift_remove(i) }
+    }
+
+    let grouped: Vec<u64> = []
+    for i in inside.items() {
+        let e = scene.elements[i]
+        if e.group_ids.len() == 0 { next.insert(i) } else if !e.is_deleted { grouped.push(i) }
+    }
+    let selected = select_groups_from_given_elements(scene, grouped, editing_group_id)
+    for id in selected.items_view() {
+        let members = get_elements_in_group_among(scene, elements, id)
+        if elements_are_in_frame_bounds(scene, members, frame) {
+            for i in members { next.insert(i) }
+        }
+    }
+
+    let out: Vec<u64> = []
+    for i in next.items() {
+        let e = scene.elements[i]
+        if !(e.ty is .Text && (e.container_id ?? "") != "") { out.push(i) }
+    }
+    out
+}
+
+priv fn keep_groups(mut kept: Set<str>, e: model.Element) {
+    for id in e.group_ids {
+        if !kept.contains(id) { kept.insert(id.clone()) }
+    }
+}
+
+/// What a frame drawn around `elements` takes in.
+pub fn get_elements_in_new_frame(scene: model.Scene, elements: [u64], frame: model.Element, mut cache: BoundsCache) -> Vec<u64> {
+    let inside = get_elements_completely_in_frame(scene, elements, frame, mut cache)
+    omit_partial_groups(scene, omit_groups_containing_frame_likes(scene, elements, inside), frame)
+}
+
+/// Leaves out the elements of groups that aren't in the frame as a whole.
+pub fn omit_partial_groups(scene: model.Scene, elements: [u64], frame: model.Element) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let omitted: Map<str, bool> = Map.new()
+    for i in elements {
+        let ids = scene.elements[i].group_ids.view_of()
+        let omit = false
+        if ids.len() > 0 {
+            omit = ids.any({ id => omitted.lookup(id) ?? false })
+            if !omit {
+                let members: Vec<u64> = []
+                for j in 0..scene.elements.len() {
+                    let e = scene.elements[j]
+                    if !e.is_deleted && ids.any({ id => is_element_in_group(e, id) }) { members.push(j) }
+                }
+                omit = !elements_are_in_frame_bounds(scene, members, frame)
+            }
+            for id in ids { omitted.insert(id.clone(), omit) }
+        }
+        if !omit { out.push(i) }
+    }
+    out
+}
+
+/// Those of `elements` that can be put in the frame: whole groups for any element that overlaps it, and neither
+/// frames nor the children of other frames among `elements`.
+pub fn filter_elements_eligible_as_frame_children(scene: model.Scene, elements: [u64], frame: model.Element) -> Vec<u64> {
+    let candidates = omit_groups_containing_frame_likes(scene, elements, elements)
+    let other_frames: Set<str> = Set.new()
+    for i in candidates {
+        let e = scene.elements[i]
+        if e.is_frame_like() && e.id != frame.id { other_frames.insert(e.id.clone()) }
+    }
+    let processed: Set<str> = Set.new()
+    let out: Vec<u64> = []
+    for i in candidates {
+        let e = scene.elements[i]
+        if is_frame_or_child_of(e, other_frames) { continue }
+        let .Some(group_id) = top_group(e) else {
+            if element_overlaps_with_frame(e, frame, scene) { out.push(i) }
+            continue
+        }
+        if processed.contains(group_id) { continue }
+        processed.insert(group_id.to_owned())
+        let members = get_elements_in_group_among(scene, candidates, group_id)
+        if members.any({ j => element_overlaps_with_frame(scene.elements[j], frame, scene) }) {
+            for j in members { out.push(j) }
+        }
+    }
+    out
+}
+
+priv fn is_frame_or_child_of(e: model.Element, frames: Set<str>) -> bool {
+    if e.is_frame_like() { return true }
+    if e.frame_id is .Some(id) { frames.contains(id) } else { false }
+}
+
+/// The frame all of the elements are children of.
+pub fn get_common_frame_id(scene: model.Scene, elements: [u64]) -> Option<view str> {
+    if elements.len() == 0 { return .None }
+    if scene.elements[elements[0]].frame_id is .Some(common) {
+        if common == "" { return .None }
+        for i in elements {
+            let e = scene.elements[i]
+            if e.is_frame_like() || !is_child_of(e, common) { return .None }
+        }
+        return .Some(common)
+    }
+    .None
+}
+
+/// `omitGroupsContainingFrameLikes`: `elements` less those whose outermost group has a frame among `all`.
+pub fn omit_groups_containing_frame_likes(scene: model.Scene, all: [u64], elements: [u64]) -> Vec<u64> {
+    let rejected: Set<str> = Set.new()
+    for i in all {
+        let e = scene.elements[i]
+        if !e.is_frame_like() { continue }
+        for id in e.group_ids {
+            if !rejected.contains(id) { rejected.insert(id.clone()) }
+        }
+    }
+    if rejected.len() == 0 { return elements.to_vec() }
+    let out: Vec<u64> = []
+    for i in elements {
+        let is_rejected = if top_group(scene.elements[i]) is .Some(id) { rejected.contains(id) } else { false }
+        if !is_rejected { out.push(i) }
+    }
+    out
+}
+
+/// `getFrameLikeTitle`: the frame's name or, without one, the default for its type.
+pub fn get_frame_like_title(frame: model.Element) -> str { frame.name.clone() ?? get_default_frame_name(frame) }
+
+pub fn get_default_frame_name(frame: model.Element) -> str { if frame.ty is .Frame { "Frame" } else { "AI Frame" } }
+
+/// Those of `elements` that show inside the frame.
+pub fn get_elements_overlapping_frame(scene: model.Scene, elements: [u64], frame: model.Element) -> Vec<u64> {
+    let around = get_element_bounds(frame, scene)
+    let out: Vec<u64> = []
+    for i in elements {
+        let e = scene.elements[i]
+        if is_arrow_label(e, scene) {
+            // It shows with its arrow.
+            if get_container_element(e, scene) is .Some(arrow) {
+                if shows_in_frame(arrow, scene, frame, around) { out.push(i) }
+            }
+            continue
+        }
+        if shows_in_frame(e, scene, frame, around) { out.push(i) }
+    }
+    out
+}
+
+priv fn shows_in_frame(e: model.Element, scene: model.Scene, frame: model.Element, around: geo.Bounds) -> bool {
+    let is_in_other_frame = (e.frame_id ?? "") != "" && !is_child_of(e, frame.id)
+    (!is_in_other_frame || !is_frame_clippable(e, scene)) && do_bounds_intersect(get_element_bounds(e, scene), around)
+}
+
+/// Whether the elements include both a frame and one of its children.
+pub fn frame_and_children_selected_together(scene: model.Scene, elements: [u64]) -> bool {
+    if elements.len() < 2 { return false }
+    elements.any({ i => {
+        if scene.elements[i].frame_id is .Some(id) {
+            elements.any({ j => scene.elements[j].id == id })
+        } else {
+            false
+        }
+    } })
+}

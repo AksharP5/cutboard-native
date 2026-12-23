@@ -1,19 +1,9 @@
 /// Port of `element/src/boundText.ts` and the type checks about containers and labels.
 namespace shape
 
-/// `getBoundTextElementId`.
-pub fn get_bound_text_element_id(container: model.Element) -> Option<view str> {
-    if container.bound_elements is .Some(bound) {
-        for b in bound {
-            if b.ty is .Text { return if b.id == "" { .None } else { .Some(b.id) } }
-        }
-    }
-    .None
-}
-
 /// The container's or arrow's label.
 pub fn get_bound_text_element(e: model.Element, scene: model.Scene) -> Option<view model.Element> {
-    if get_bound_text_element_id(e) is .Some(id) { return scene.get(id) }
+    if model.get_bound_text_element_id(e) is .Some(id) { return scene.get(id) }
     .None
 }
 
@@ -21,21 +11,6 @@ pub fn get_bound_text_element(e: model.Element, scene: model.Scene) -> Option<vi
 pub fn get_container_element(text: model.Element, scene: model.Scene) -> Option<view model.Element> {
     if text.container_id is .Some(id) { return if id == "" { .None } else { scene.get(id) } }
     .None
-}
-
-/// `isBoundToContainer`.
-pub fn is_bound_to_container(e: model.Element) -> bool { e.ty is .Text && e.container_id.is_some() }
-
-/// `isTextBindableContainer`.
-pub fn is_text_bindable_container(e: model.Element, include_locked: bool = true) -> bool {
-    (include_locked || !e.locked) && e.ty is .Rectangle | .StickyNote | .Diamond | .Ellipse | .Arrow
-}
-
-/// `hasBoundTextElement`.
-pub fn has_bound_text_element(e: model.Element) -> bool {
-    if !is_text_bindable_container(e) { return false }
-    if e.bound_elements is .Some(bound) { return bound.any({ b => b.ty is .Text }) }
-    false
 }
 
 /// Whether the text is the label of an arrow, whose path places it.
@@ -49,11 +24,5 @@ priv fn is_arrow_label(e: model.Element, scene: model.Scene) -> bool {
 priv fn is_clear(color: str) -> bool {
     if color == "transparent" { return true }
     if color.len() == 7 && std.bytes.of_str(color)[0] == '#' { return false }
-    clear_alpha(color)
-}
-
-@cold
-priv fn clear_alpha(color: str) -> bool {
-    let b = std.bytes.of_str(color)
-    (b.len() == 9 && b[0] == '#' && b[7] == '0' && b[8] == '0') || (b.len() == 5 && b[0] == '#' && b[4] == '0')
+    model.is_transparent(color)
 }
