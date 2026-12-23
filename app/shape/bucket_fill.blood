@@ -1,0 +1,375 @@
+/// Port of `element/src/bucketFill.ts`: the closed polygon that fills the region under a click. What bounds a region
+/// is every visible stroke, split where strokes cross; the smallest face around the click is the region. Islands in it
+/// are cut out through zero-width bridges, so the fill stays one polygon.
+namespace shape
+
+pub struct BucketFillOptions {
+    /// Points this close become one, and a stroke this close to an end is joined to it: how far the fill may be off.
+    pub snap_epsilon: f64 = 0.5
+    /// How far apart strokes may end and still enclose a region.
+    pub gap_tolerance: f64 = 6.0
+    /// The smallest area to fill.
+    pub min_area: f64 = 4.0
+    /// Give up on more strokes than this.
+    pub max_boundary_segments: u64 = 2560
+    pub max_generated_points: u64 = 1536
+    /// How far to look at first around a click that is inside no closed shape. Doubled up to three times.
+    pub fallback_search_radius: f64 = 512.0
+}
+
+pub const DEFAULT_BUCKET_FILL_OPTIONS: BucketFillOptions = BucketFillOptions {}
+
+@derive(Copy, Eq, Show)
+pub enum BucketFillFailure { NoOwner, OpenRegion, TooComplex, TooSmall, InvalidPolygon }
+
+/// A region found. Elements are scene positions.
+pub struct BucketFill {
+    /// The closed shape that was clicked; none for a region that several strokes enclose.
+    pub owner: Option<u64> = .None
+    /// The other elements whose outlines bound the region.
+    pub boundaries: Vec<u64> = []
+    /// The fill's outline in scene coordinates, ending on its first point.
+    pub points: Vec<geo.Point> = []
+    /// Where in the scene the fill goes: above opaque paint in the region, or else below everything in and around it.
+    pub index: u64 = 0
+}
+
+/// How far apart the bounds of two fills of the same region may be.
+priv const REGION_MATCH_TOLERANCE: f64 = 2.0
+/// How deep under other paint a stroke counts as hidden. Fills run along the middle of the strokes around them, which
+/// still show.
+priv const COVER_MARGIN: f64 = 2.0
+/// How far the outline of a round line may be from the line drawn.
+priv const CURVE_MAX_DEVIATION: f64 = 0.5
+
+/// `rendersOpaqueFill`: whether the element hides what is below it.
+pub fn renders_opaque_fill(e: model.Element) -> bool { is_filled_solid(e) && model.is_opaque_color(e.background_color) }
+
+priv fn is_filled_solid(e: model.Element) -> bool {
+    has_background(e.ty) && e.fill_style is .Solid && !(e.opacity < 100.0)
+        && (!(e.ty is .Line | .Freedraw) || is_path_a_loop(e.points))
+}
+
+priv fn renders_any_mark(e: model.Element) -> bool {
+    if e.opacity <= 0.0 { return false }
+    e.ty is .Image || !model.is_transparent(e.stroke_color) || has_background(e.ty) && !model.is_transparent(e.background_color)
+}
+
+/// `isBucketFillCompatible`: a closed line that is only paint, as the bucket tool makes them. Drawn by hand or not,
+/// clicking one recolours it, and it never bounds another fill.
+pub fn is_bucket_fill_compatible(e: model.Element) -> bool {
+    e.ty is .Line && e.polygon && model.is_valid_polygon(e.points) && e.opacity > 0.0
+        && !model.is_transparent(e.background_color) && model.is_transparent(e.stroke_color)
+}
+
+/// Text, images, embeds and arrows take no part in fills.
+priv fn has_fill_boundary(ty: model.ElementType) -> bool {
+    ty is .Rectangle | .Diamond | .Ellipse | .Frame | .MagicFrame | .Line | .Freedraw
+}
+
+priv fn is_closed(e: model.Element) -> bool {
+    match e.ty {
+        .Line => e.polygon && model.is_valid_polygon(e.points)
+        .Freedraw => is_path_a_loop(e.points)
+        _ => has_fill_boundary(e.ty)
+    }
+}
+
+/// The topmost closed shape around the point that shows at all.
+priv fn find_owner(scene: model.Scene, p: geo.Point) -> Option<u64> {
+    for k in 0..scene.elements.len() {
+        let i = scene.elements.len() - 1 - k
+        let e = scene.elements[i]
+        if e.is_deleted || !is_closed(e) || !is_point_in_element(p, e, scene) { continue }
+        if renders_any_mark(e) && !is_bucket_fill_compatible(e) { return .Some(i) }
+    }
+    .None
+}
+
+/// What a fill has to know about every element, worked out once.
+priv struct Outlook {
+    /// Live elements, bottom first.
+    elements: Vec<u64>
+    /// By scene position.
+    bounds: Vec<geo.Bounds>
+    is_boundary: Vec<bool>
+    is_opaque: Vec<bool>
+}
+
+priv fn Outlook.of(scene: model.Scene) -> Outlook {
+    let n = scene.elements.len()
+    let o = Outlook {
+        elements: Vec.with_capacity(n), bounds: Vec.with_capacity(n)
+        is_boundary: Vec.with_capacity(n), is_opaque: Vec.with_capacity(n)
+    }
+    let alphas: Map<str, f64> = Map.new()
+    for i in 0..n {
+        let e = scene.elements[i]
+        let lives = !e.is_deleted
+        if lives { o.elements.push(i) }
+        o.bounds.push(if lives { get_element_bounds(e, scene) } else { geo.Bounds {} })
+        o.is_boundary.push(lives && has_fill_boundary(e.ty) && e.opacity > 0.0 && alpha_of(mut alphas, e.stroke_color) != 0.0)
+        o.is_opaque.push(lives && is_filled_solid(e) && alpha_of(mut alphas, e.background_color) == 1.0)
+    }
+    o
+}
+
+/// A scene uses few colours, and reading one takes longer than everything else a fill asks of an element.
+priv fn alpha_of(mut alphas: Map<str, f64>, color: str) -> f64 {
+    if alphas.get_view(color) is .Some(alpha) { return alpha.to_owned() }
+    let alpha = model.parse_color(color).a
+    let _ = alphas.insert(color.clone(), alpha)
+    alpha
+}
+
+/// `computeBucketFillPolygon`: the region around `p`. Of the failures, `NoOwner` is a click on open canvas and calls
+/// for no message.
+pub fn compute_bucket_fill_polygon(
+    scene: model.Scene, p: geo.Point, options: BucketFillOptions = DEFAULT_BUCKET_FILL_OPTIONS
+) -> BucketFill fails { BucketFillFailure } {
+    let owner = find_owner(scene, p)
+    let outlook = Outlook.of(scene)
+    let found = if owner is .Some(i) {
+        let reach = options.gap_tolerance + 2.0 + geo.js.max(scene.elements[i].stroke_width, 1.0)
+        region_within(scene, outlook, pad(outlook.bounds[i], reach), owner, p, options)? ?? fail .OpenRegion
+    } else {
+        region_around(scene, outlook, p, options) ?? fail .NoOwner
+    }
+    let faces: [Face] = found.arrangement.faces
+
+    let polygon = finalize_polygon(faces, found.selection, options) ?? fail .InvalidPolygon
+    if geo.polygon_area(polygon.points, 0.0) < options.min_area { fail .TooSmall }
+
+    let contributors: Set<u32> = Set.new()
+    add_contributors(found.arrangement, faces[found.selection.face], mut contributors)
+    for hole in polygon.spliced { add_contributors(found.arrangement, faces[hole], mut contributors) }
+    let participants = contributors.clone()
+    if owner is .Some(i) { let _ = participants.insert(i.to_u32()) }
+    for hole in found.selection.holes { add_contributors(found.arrangement, faces[hole], mut participants) }
+
+    let index = fill_index(scene, outlook, p, polygon.points, participants)
+    BucketFill {
+        owner
+        boundaries: [i.to_u64() for i in contributors.items_view() if owner != .Some(i.to_u64())]
+        points: std.mem.take(mut polygon.points)
+        index
+    }
+}
+
+priv struct Region { arrangement: Arrangement, selection: FaceSelection }
+
+priv fn region_within(
+    scene: model.Scene, outlook: Outlook, box: geo.Bounds, owner: Option<u64>, p: geo.Point, options: BucketFillOptions
+) -> Option<Region> fails { BucketFillFailure } {
+    let sources = collect_segments(scene, outlook, box, owner, options) ?? fail .TooComplex
+    let arrangement = build_faces(sources, options) ?? fail .TooComplex
+    let selection = select_face(arrangement.faces, p, options.min_area) ?? return .None
+    .Some(Region { arrangement: move arrangement, selection: move selection })
+}
+
+/// The region strokes enclose around a point in no closed shape: looked for in a growing box, until its outline is
+/// clear of the box's edge, where strokes further out could still divide it.
+priv fn region_around(scene: model.Scene, outlook: Outlook, p: geo.Point, options: BucketFillOptions) -> Option<Region> {
+    let total: u64 = 0
+    for i in outlook.elements { if outlook.is_boundary[i] { total += 1 } }
+    if total == 0 { return .None }
+    let radius = options.fallback_search_radius
+    for attempt in 0..4 {
+        let box = geo.Bounds { x1: p.x - radius, y1: p.y - radius, x2: p.x + radius, y2: p.y + radius }
+        radius *= 2.0
+        let near: u64 = 0
+        for i in outlook.elements { if outlook.is_boundary[i] && do_bounds_intersect(box, outlook.bounds[i]) { near += 1 } }
+        if near == 0 { continue }
+        let is_final = attempt == 3 || near == total
+        let selected = region_within(scene, outlook, box, .None, p, options) ?? return .None
+        if move selected is .Some(found) {
+            if is_final { return .Some(move found) }
+            let clear = pad(box, -options.gap_tolerance)
+            let ring: [geo.Point] = found.arrangement.faces[found.selection.face].ring
+            if ring.all({ q => q.x > clear.x1 && q.y > clear.y1 && q.x < clear.x2 && q.y < clear.y2 }) { return .Some(move found) }
+        }
+        if is_final { return .None }
+    }
+    .None
+}
+
+/// The visible pieces of the outlines near `box`, the owner's first; none when there are too many.
+priv fn collect_segments(
+    scene: model.Scene, outlook: Outlook, box: geo.Bounds, owner: Option<u64>, options: BucketFillOptions
+) -> Option<Vec<SourceSegment>> {
+    let coverers = [i for i in outlook.elements if outlook.is_opaque[i] && do_bounds_intersect(box, outlook.bounds[i])]
+    let out: Vec<SourceSegment> = []
+    if owner is .Some(i) { push_visible(mut out, scene, outlook, i, coverers, options) }
+    for i in outlook.elements {
+        if out.len() > options.max_boundary_segments { return .None }
+        if owner == .Some(i) || !outlook.is_boundary[i] || !do_bounds_intersect(box, outlook.bounds[i]) { continue }
+        push_visible(mut out, scene, outlook, i, coverers, options)
+    }
+    if out.len() > options.max_boundary_segments { .None } else { .Some(move out) }
+}
+
+priv fn push_visible(
+    mut out: Vec<SourceSegment>, scene: model.Scene, outlook: Outlook, i: u64, coverers: [u64], options: BucketFillOptions
+) {
+    let e = scene.elements[i]
+    let segments = match e.ty {
+        .Line => chain_of(e, scene, line_points(e))
+        .Freedraw => chain_of(e, scene, sketch.freedraw_center_points(e.points, freedraw_options(e)))
+        _ => get_element_line_segments(e, scene)
+    }
+    // Drawn closed, though the ends don't meet.
+    if (e.ty is .Freedraw || e.ty is .Line && !e.polygon) && is_path_a_loop(e.points) && !segments.is_empty() {
+        let first = segments[0].a
+        let last = segments[segments.len() - 1].b
+        if geo.point_distance(first, last) >= options.snap_epsilon { segments.push(geo.line_segment(last, first)) }
+    }
+    // Half the stroke shows beside paint that ends at its middle.
+    let margin = geo.js.max(geo.js.max(options.snap_epsilon, e.stroke_width / 2.0), COVER_MARGIN)
+    let above = [c for c in coverers if c > i && do_bounds_intersect(pad(outlook.bounds[i], 1.0), cover_reach(scene, outlook, c))]
+    for segment in segments {
+        if out.len() > options.max_boundary_segments { return }
+        if geo.point_distance(segment.a, segment.b) == 0.0 { continue }
+        if above.is_empty() {
+            out.push(SourceSegment { segment, element: i.to_u32() })
+            continue
+        }
+        for (t0, t1) in visible_parts(scene, outlook, segment, above, margin) {
+            let a = point_at_param(segment, t0)
+            let b = point_at_param(segment, t1)
+            if !(geo.point_distance(a, b) >= options.snap_epsilon) { continue }
+            out.push(SourceSegment { segment: geo.line_segment(a, b), element: i.to_u32() })
+        }
+    }
+}
+
+/// The points a line is drawn through: on the curve for a round one.
+priv fn line_points(e: model.Element) -> Vec<geo.Point> {
+    if e.roundness.is_none() || e.points.len() <= 2 { return e.points.clone() }
+    geo.points_on_bezier_curves(geo.curve_to_bezier(e.points), 0.15, .Some(CURVE_MAX_DEVIATION))
+}
+
+priv fn chain_of(e: model.Element, scene: model.Scene, points: [geo.Point]) -> Vec<geo.LineSegment> {
+    let spin = rotation(element_center_point(e, scene), e.angle)
+    let out: Vec<geo.LineSegment> = Vec.with_capacity(points.len())
+    let before = geo.Point.ZERO
+    for i in 0..points.len() {
+        let at = spin.apply(geo.pt(e.x + points[i].x, e.y + points[i].y))
+        if i > 0 { out.push(geo.line_segment(before, at)) }
+        before = at
+    }
+    out
+}
+
+/// Where an element's paint can be. The smooth fill of a stroke bulges past its points, by up to a sixth of its size.
+priv fn cover_reach(scene: model.Scene, outlook: Outlook, i: u64) -> geo.Bounds {
+    let b = outlook.bounds[i]
+    if scene.elements[i].ty is .Freedraw { pad(b, 1.0 + (b.width() + b.height()) / 4.0) } else { pad(b, 1.0) }
+}
+
+/// `clipSegmentToVisible`: the parameters between which none of `coverers` hides the segment by more than `margin`.
+priv fn visible_parts(scene: model.Scene, outlook: Outlook, s: geo.LineSegment, coverers: [u64], margin: f64) -> Vec<(f64, f64)> {
+    let parts: Vec<(f64, f64)> = [(0.0, 1.0)]
+    let box = geo.Bounds.of_points([s.a, s.b])
+    for c in coverers {
+        if parts.is_empty() { break }
+        if !do_bounds_intersect(pad(box, 1.0), cover_reach(scene, outlook, c)) { continue }
+        let coverer = scene.elements[c]
+        let breaks: Vec<f64> = [0.0]
+        for hit in intersect_element_with_line_segment(coverer, scene, s) {
+            let t = project_param(s, hit)
+            if t > 0.0 && t < 1.0 { breaks.push(t) }
+        }
+        breaks.sort_by { a, b => in_order(a, b) }
+        breaks.push(1.0)
+        for k in 1..breaks.len() {
+            let t0 = breaks[k - 1]
+            let t1 = breaks[k]
+            if t1 - t0 < 1e-9 { continue }
+            let mid = point_at_param(s, (t0 + t1) / 2.0)
+            if is_point_in_element(mid, coverer, scene) && distance_to_element(coverer, scene, mid) > margin {
+                parts = subtract_interval(parts, t0, t1)
+            }
+        }
+    }
+    parts
+}
+
+priv fn subtract_interval(parts: [(f64, f64)], from: f64, to: f64) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    for (a, b) in parts {
+        if to <= a || from >= b {
+            out.push((a, b))
+            continue
+        }
+        if from > a { out.push((a, from)) }
+        if to < b { out.push((to, b)) }
+    }
+    out
+}
+
+/// Where the fill goes in the scene. Paint overlapping the region would show through the fill, so the fill goes above
+/// the topmost of it. Without any it goes below the lowest element that bounds the region or has a mark in it.
+priv fn fill_index(scene: model.Scene, outlook: Outlook, p: geo.Point, ring: [geo.Point], participants: Set<u32>) -> u64 {
+    let box = get_bounds_from_points(ring)
+    let lowest: Option<u64> = .None
+    let covering: Option<u64> = .None
+    for i in outlook.elements {
+        let b = outlook.bounds[i]
+        let meets = !(b.x2 < box.x1 || b.x1 > box.x2 || b.y2 < box.y1 || b.y1 > box.y2)
+        if meets && outlook.is_opaque[i] && paint_overlaps(scene.elements[i], scene, p, ring) { covering = .Some(i) }
+        if lowest.is_some() { continue }
+        if participants.contains(i.to_u32()) || meets && renders_any_mark(scene.elements[i]) && has_mark_in(scene.elements[i], scene, b, ring) {
+            lowest = .Some(i)
+        }
+    }
+    if covering is .Some(i) { return i + 1 }
+    lowest ?? outlook.elements[outlook.elements.len() - 1]
+}
+
+/// Whether the middle of the element, or one of up to a dozen points along it, is in the region.
+priv fn has_mark_in(e: model.Element, scene: model.Scene, b: geo.Bounds, ring: [geo.Point]) -> bool {
+    if geo.polygon_includes_point(b.center(), ring) { return true }
+    if !e.is_linear() && !(e.ty is .Freedraw) { return false }
+    let spin = rotation(element_center_point(e, scene), e.angle)
+    let step = std.num.max<u64>(1, e.points.len() / 8)
+    let i: u64 = 0
+    while i < e.points.len() {
+        if geo.polygon_includes_point(spin.apply(geo.pt(e.x + e.points[i].x, e.y + e.points[i].y)), ring) { return true }
+        i += step
+    }
+    false
+}
+
+/// Whether the element's paint is anywhere in the region, by samples of both outlines.
+priv fn paint_overlaps(e: model.Element, scene: model.Scene, p: geo.Point, ring: [geo.Point]) -> bool {
+    if is_point_in_element(p, e, scene) { return true }
+    let outline = get_element_line_segments(e, scene)
+    let step = std.num.max<u64>(1, outline.len() / 16)
+    let i: u64 = 0
+    while i < outline.len() {
+        if geo.polygon_includes_point(outline[i].a, ring) { return true }
+        i += step
+    }
+    step = std.num.max<u64>(1, ring.len() / 16)
+    i = 0
+    while i < ring.len() {
+        if is_point_in_element(ring[i], e, scene) { return true }
+        i += step
+    }
+    false
+}
+
+/// `isRestylableFill`: whether the clicked element already is the fill of this region, to be recoloured instead of
+/// filled again.
+pub fn is_restylable_fill(hit: model.Element, scene: model.Scene, points: [geo.Point]) -> bool {
+    if !is_bucket_fill_compatible(hit) { return false }
+    let spin = rotation(element_center_point(hit, scene), hit.angle)
+    let ring = [spin.apply(geo.pt(hit.x + p.x, hit.y + p.y)) for p in hit.points]
+    let own_area = geo.polygon_area(ring, 0.0)
+    let area = geo.polygon_area(points, 0.0)
+    if (own_area - area).abs() > 0.05 * geo.js.max(own_area, area) { return false }
+    let a = get_bounds_from_points(ring)
+    let b = get_bounds_from_points(points)
+    (a.x1 - b.x1).abs() <= REGION_MATCH_TOLERANCE && (a.y1 - b.y1).abs() <= REGION_MATCH_TOLERANCE
+        && (a.x2 - b.x2).abs() <= REGION_MATCH_TOLERANCE && (a.y2 - b.y2).abs() <= REGION_MATCH_TOLERANCE
+}

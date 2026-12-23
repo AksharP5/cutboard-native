@@ -3,10 +3,10 @@
 namespace mermaid
 
 @derive(Copy, Eq)
-enum RxOp { Char, Set, Any, Split, Jump, Save, Start, End, Word, NotWord, Mark, Moved, Ahead, NotAhead, Span, Match }
+enum RxOp { Char, Set, Any, Split, Jump, Save, Start, End, Word, NotWord, Mark, Moved, Ahead, NotAhead, Span, Back, Match }
 
 /// `Char` holds a code point in `a`; `Set` an index into `sets`; `Split` tries `a` before `b`; `Span` repeats set `a`
-/// between `min` and `max` times, longest first.
+/// between `min` and `max` times, longest first; `Back` takes what group `a` took.
 @derive(Copy)
 struct RxInst { op: RxOp, a: u32 = 0, b: u32 = 0, min: u32 = 0, max: u32 = 0 }
 
@@ -208,6 +208,7 @@ fn RxParser.atom(mut p: RxParser) -> Vec<RxInst> {
                 p.sets.push(RxSet { ranges: ranges.clone(), negated: false })
                 return [RxInst { op: .Set, a: p.sets.len().to_u32() - 1 }]
             }
+            if p.peek() >= '1' && p.peek() <= '9' { return [RxInst { op: .Back, a: p.next() - '0' }] }
             [RxInst { op: .Char, a: p.escaped() }]
         }
         _ => [RxInst { op: .Char, a: c }]
@@ -412,6 +413,15 @@ fn Rx.run(r: Rx, b: [u8], from: u64, begin: u64, mut slots: Vec<i64>) -> i64 {
                 ok = count >= i.min
                 pc += 1
                 if ok && pos > floor { stack.push(RxFrame { kind: .Shrink, pc, pos: pos.to_i64(), floor }) }
+            }
+            .Back => {
+                let k = i.a.to_u64() * 2
+                if slots[k] >= 0 && slots[k + 1] >= 0 {
+                    let word = b[slots[k].to_u64()..slots[k + 1].to_u64()]
+                    ok = pos + word.len() <= n && b[pos..pos + word.len()] == word
+                    if ok { pos += word.len() }
+                }
+                pc += 1
             }
             .Split => {
                 stack.push(RxFrame { kind: .Branch, pc: i.b.to_u64(), pos: pos.to_i64() })

@@ -1,0 +1,326 @@
+/// Editing sessions recorded from upstream's `Store` and `History` by `oracle/history.ts`, replayed step by step.
+/// After each step the scene, the observed state, both stacks and the increments must read the same.
+namespace history
+
+struct Replay {
+    scene: model.Scene = model.Scene.new([])
+    state: model.AppState = model.AppState {}
+    store: Store = Store {}
+    history: History = History {}
+}
+
+fn item(c: std.json.Cursor, i: u64) -> std.json.Cursor { c.index(i) ?? c }
+
+fn part(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> { c.get_field(key) ?? .None }
+
+fn text_of(c: std.json.Cursor) -> Option<str> { if (c.kind() ?? .Null) is .Str { .Some(c.as_str() ?? "") } else { .None } }
+
+fn texts_of(c: std.json.Cursor) -> Vec<str> {
+    let items = c
+    let out: Vec<str> = []
+    while (items.next_elem() ?? .None) is .Some(x) { out.push(text_of(x) ?? "") }
+    out
+}
+
+fn ids_in(c: std.json.Cursor) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for id in texts_of(c) { out.insert(id.clone()) }
+    out
+}
+
+/// Writes `[id, properties]` into the scene, or adds the element. Returns its position.
+fn write_element(mut scene: model.Scene, c: std.json.Cursor) -> u64 {
+    let id = text_of(item(c, 0)) ?? ""
+    let changes = item(c, 1)
+    let text = std.text.from_utf8_lossy(changes.raw() ?? [])
+    let at = scene.position(id)
+    let head = "\"id\":\"$id\""
+    if at is .Some(i) { head = "$head,\"type\":${scene.elements[i].field_json(model.KEY_TYPE)}" }
+    let source = model.read_element("{$head,${std.text.strip_prefix(text, "{") ?? ""}") ?? model.Element {}
+    let nonce = scene.env.random_integer()
+    let .Some(i) = at else {
+        source.version_nonce = nonce
+        scene.push(move source)
+        return scene.elements.len() - 1
+    }
+    let fields = changes
+    while (fields.next_field() ?? .None) is .Some(f) {
+        let key = model.find_key(std.bytes.of_str(f.key_str() ?? ""), 0) ?? model.KEY_EXTRA
+        write_prop(mut scene.elements[i], read_prop(source, key))
+    }
+    scene.elements[i].version_nonce = nonce
+    i
+}
+
+/// Makes the changes of a step in the scene. Returns the positions of the elements it wrote, unless it also moved some.
+fn write_scene(mut scene: model.Scene, step: std.json.Cursor) -> Vec<u64> {
+    let written: Vec<u64> = []
+    if part(step, "w") is .Some(writes) {
+        let list = writes
+        while (list.next_elem() ?? .None) is .Some(c) { written.push(write_element(mut scene, c)) }
+    }
+    if part(step, "o") is .Some(order) {
+        let next: Vec<model.Element> = []
+        for id in texts_of(order) { if scene.get_any(id) is .Some(e) { next.push(e.to_owned()) } }
+        scene.elements = move next
+        scene.reindex()
+        written.clear()
+    }
+    written
+}
+
+fn write_state(mut r: Replay, c: std.json.Cursor) {
+    r.state.name = text_of(item(c, 0))
+    r.state.view_background_color = text_of(item(c, 1)) ?? ""
+    r.state.editing_group_id = text_of(item(c, 2))
+    r.state.selected_element_ids = ids_in(item(c, 3))
+    r.state.selected_group_ids = ids_in(item(c, 4))
+    r.state.selected_linear_element = .None
+    if text_of(item(item(c, 5), 0)) is .Some(id) {
+        let is_editing = item(item(c, 5), 1).as_bool() ?? false
+        r.state.selected_linear_element = .Some(model.LinearElementEditor { element_id: id, is_editing })
+    }
+    r.state.cropping_element_id = text_of(item(c, 6))
+    r.state.active_locked_id = text_of(item(c, 7))
+    r.state.locked_multi_selections = ids_in(item(c, 8))
+}
+
+/// `key=value` for the properties in `keys`, by name.
+fn properties(e: model.Element, keys: u64) -> str {
+    let out: Vec<str> = []
+    for i in 0..model.KEY_COUNT {
+        let key = i.to_u8()
+        if (keys & key_bit(key)) == 0 || key == model.KEY_ID || key == model.KEY_VERSION_NONCE || key == model.KEY_UPDATED { continue }
+        if key == model.KEY_CUSTOM_DATA && e.custom_data.is_none() || key == model.KEY_CREATED && e.created.is_none() { continue }
+        out.push("${model.KEY_NAMES[i]}=${e.field_json(key)}")
+    }
+    out.sort()
+    std.text.join(out, ";")
+}
+
+fn scene_text(scene: model.Scene) -> str {
+    std.text.join(["${e.id} ${properties(e, own_keys(e))}" for e in scene.elements], "\n")
+}
+
+fn opt(v: Option<str>) -> str { if v is .Some(x) { x.clone() } else { "null" } }
+
+fn sorted(ids: Vec<str>) -> str {
+    let out = ids.clone()
+    out.sort()
+    std.text.join(out, ",")
+}
+
+fn state_text(p: AppPatch) -> str {
+    let v = p.values
+    let linear = if v.selected_linear_element is .Some(e) { "${e.element_id} ${e.is_editing}" } else { "null" }
+    let fields: Vec<(u16, str)> = [
+        (APP_NAME, "name=${opt(v.name)}"),
+        (APP_VIEW_BACKGROUND_COLOR, "viewBackgroundColor=${v.view_background_color}"),
+        (APP_EDITING_GROUP_ID, "editingGroupId=${opt(v.editing_group_id)}"),
+        (APP_SELECTED_ELEMENT_IDS, "selectedElementIds=${sorted(v.selected_element_ids)}"),
+        (APP_SELECTED_GROUP_IDS, "selectedGroupIds=${sorted(v.selected_group_ids)}"),
+        (APP_SELECTED_LINEAR_ELEMENT, "selectedLinearElement=$linear"),
+        (APP_CROPPING_ELEMENT_ID, "croppingElementId=${opt(v.cropping_element_id)}"),
+        (APP_ACTIVE_LOCKED_ID, "activeLockedId=${opt(v.active_locked_id)}"),
+        (APP_LOCKED_MULTI_SELECTIONS, "lockedMultiSelections=${sorted(v.locked_multi_selections)}"),
+    ]
+    std.text.join([text.clone() for (key, text) in fields if p.contains(key)], ";")
+}
+
+fn patch_text(p: Patch, ty: model.ElementType) -> str {
+    let e = model.Element { ty }
+    p.apply(mut e, EVERY_KEY)
+    if p.stored(model.KEY_BOUND_ELEMENTS) is .Some(bound) { write_prop(mut e, bound) }
+    properties(e, p.has)
+}
+
+fn changes_text(changes: Map<str, Delta>, snapshot: Snapshot) -> str {
+    let out: Vec<str> = []
+    changes.for_each { id, change =>
+        let ty: model.ElementType = if snapshot.get(id) is .Some(e) { e.ty } else { .Rectangle }
+        out.push("$id <${patch_text(change.deleted, ty)}> <${patch_text(change.inserted, ty)}>")
+    }
+    std.text.join(out, "\n")
+}
+
+fn stack_text(stack: Vec<StoreDelta>, snapshot: Snapshot) -> str {
+    let entries = [
+        "${changes_text(d.elements.added, snapshot)}\n|${changes_text(d.elements.removed, snapshot)}\n|${changes_text(d.elements.updated, snapshot)}\n|<${state_text(d.app_state.deleted)}> <${state_text(d.app_state.inserted)}>"
+        for d in stack
+    ]
+    std.text.join(entries, "\n--\n")
+}
+
+fn increments_text(increments: Vec<Increment>) -> str {
+    let names = [
+        "name", "viewBackgroundColor", "editingGroupId", "selectedElementIds", "selectedGroupIds", "selectedLinearElement",
+        "croppingElementId", "activeLockedId", "lockedMultiSelections",
+    ]
+    let lines = [
+        "${if i.durable { "durable" } else { "ephemeral" }} ${sorted(i.elements)} ${std.text.join([names[k].clone() for k in 0..names.len() if (i.app_state >> k.to_u16() & 1) != 0], ",")}"
+        for i in increments
+    ]
+    std.text.join(lines, "\n")
+}
+
+/// FNV-1a.
+@overflow(wrap)
+fn digest(text: str) -> u64 {
+    let hash: u32 = 0x811c9dc5
+    for byte in std.bytes.of_str(text) { hash = (hash ^ byte.to_u32()) * 0x01000193 }
+    hash.to_u64()
+}
+
+/// Answers the layout calls of an undo with what upstream's layout wrote.
+fn answer(calls: std.json.Cursor, mut answered: u64, mut surprises: Vec<str>, mut scene: model.Scene, r: Redraw) {
+    let got = match r {
+        .TextBox { text, container } => "text ${scene.elements[text].id} ${scene.elements[container].id}"
+        .BoundArrows { element } => "arrows ${scene.elements[element].id}"
+    }
+    let call = item(calls, answered)
+    answered += 1
+    let want = text_of(item(call, 0)) ?? ""
+    if got != want { surprises.push("$got instead of $want") }
+    let writes = item(call, 1)
+    while (writes.next_elem() ?? .None) is .Some(w) { let _ = write_element(mut scene, w) }
+}
+
+fn action_of(c: std.json.Cursor) -> CaptureUpdateAction {
+    match text_of(c) ?? "" {
+        "I" => .Immediately
+        "N" => .Never
+        _ => .Eventually
+    }
+}
+
+/// An edit from outside: scheduled before it is made, or after it when nothing left the scene.
+fn edit_from_outside(mut r: Replay, step: std.json.Cursor, action: CaptureUpdateAction, after: bool) {
+    let state = observe(r.state)
+    if after {
+        let written = write_scene(mut r.scene, step)
+        let fields: u16 = 0
+        if part(step, "s") is .Some(s) {
+            write_state(mut r, s)
+            fields = differing_fields(state, observe(r.state))
+        }
+        r.store.schedule_edit(action, r.scene, written.view_of(), r.state, fields)
+        return
+    }
+    let next = model.Scene.new(r.scene.elements.clone())
+    std.mem.swap(mut next.env, mut r.scene.env)
+    let _ = write_scene(mut next, step)
+    let before = r.state.clone()
+    if part(step, "s") is .Some(s) { write_state(mut r, s) }
+    let changes_scene = part(step, "w").is_some() || part(step, "o").is_some()
+    let elements: Option<[model.Element]> = if changes_scene { .Some(next.elements.view_of()) } else { .None }
+    std.mem.swap(mut next.env, mut r.scene.env)
+    r.store.schedule_update(action, mut r.scene, before, elements, .Some(observe(r.state)))
+    r.scene.elements = next.elements.clone()
+    r.scene.reindex()
+}
+
+/// Undoes, redoes, or squashes the undo stack and applies that.
+fn apply_entries(mut r: Replay, step: std.json.Cursor, mut squashed: StoreDelta) -> Vec<str> {
+    let surprises: Vec<str> = []
+    let calls = part(step, "l") ?? step
+    let answered: u64 = 0
+    if part(step, "q").is_some() {
+        for i in 0..r.history.undo_stack.len() {
+            let entry = std.mem.replace(mut r.history.undo_stack[r.history.undo_stack.len() - 1 - i], StoreDelta {})
+            squashed.squash(move entry)
+        }
+        let _ = squashed.apply(mut r.scene, mut r.state, { mut s, redraw, _ => answer(calls, mut answered, mut surprises, mut s, redraw) })
+    } else if (text_of(part(step, "h") ?? step) ?? "") == "undo" {
+        r.history.undo(mut r.store, mut r.scene, mut r.state, { mut s, redraw, _ => answer(calls, mut answered, mut surprises, mut s, redraw) })
+    } else {
+        r.history.redo(mut r.store, mut r.scene, mut r.state, { mut s, redraw, _ => answer(calls, mut answered, mut surprises, mut s, redraw) })
+    }
+    let expected = texts_of(calls).len()
+    if answered != expected { surprises.push("$answered calls instead of $expected") }
+    surprises
+}
+
+/// Returns what went wrong, or nothing.
+fn run_step(mut r: Replay, c: std.json.Cursor, after: bool) -> str {
+    let step = item(c, 0)
+    let surprises: Vec<str> = []
+    let squashed: Vec<StoreDelta> = [StoreDelta {}]
+    if part(step, "a") is .Some(action) {
+        let _ = write_scene(mut r.scene, step)
+        if part(step, "s") is .Some(s) { write_state(mut r, s) }
+        r.store.schedule(action_of(action))
+    } else if part(step, "u") is .Some(action) {
+        edit_from_outside(mut r, step, action_of(action), after && part(step, "o").is_none())
+    } else {
+        surprises = apply_entries(mut r, step, mut squashed[0])
+    }
+    r.store.commit(mut r.history, r.scene, r.state)
+    if !surprises.is_empty() { return "layout: ${std.text.join(surprises, ", ")}" }
+    let texts = [
+        scene_text(r.scene),
+        state_text(AppPatch { has: APP_ALL, values: observe(r.state) }),
+        stack_text(if part(step, "q").is_some() { squashed } else { r.history.undo_stack }, r.store.snapshot),
+        stack_text(r.history.redo_stack, r.store.snapshot),
+        increments_text(r.store.increments),
+    ]
+    r.store.increments.clear()
+    let names = ["scene", "state", "undo stack", "redo stack", "increments"]
+    let digests = item(c, 1)
+    let count: u64 = 0
+    while (digests.next_elem() ?? .None) is .Some(want) {
+        let i = count
+        count += 1
+        if digest(texts[i]) != (want.as_u64() ?? 0) { return "${names[i]}:\n${texts[i]}" }
+    }
+    if count < 3 { "$count digests" } else { "" }
+}
+
+/// Replays a file of sessions, each with both ways to schedule an edit from outside. Returns the number of steps.
+fn replay(text: str, mut problems: Vec<str>) -> u64 {
+    let sessions = std.json.Cursor.new(std.bytes.of_str(text))
+    let steps: u64 = 0
+    let number: u64 = 0
+    while (sessions.next_elem() ?? .None) is .Some(session) {
+        for after in [false, true] {
+            let r = Replay {}
+            r.store.observed = (item(session, 0).as_u64() ?? 0) == 1
+            let list = item(session, 1)
+            let n: u64 = 0
+            while (list.next_elem() ?? .None) is .Some(c) {
+                let problem = run_step(mut r, c, after)
+                if problem != "" {
+                    problems.push("line $number, step $n, after $after: $problem (${text_of(item(session, 2)) ?? ""})")
+                    break
+                }
+                n += 1
+                steps += 1
+            }
+        }
+        number += 1
+    }
+    steps
+}
+
+fn check_replay(text: str, least: u64) needs { std.test.Asserts } {
+    let problems: Vec<str> = []
+    let steps = replay(text, mut problems)
+    for i in 0..std.num.min<u64>(problems.len(), 4) { let _ = dbg(problems[i].clone()) }
+    std.test.assert_msg(problems.is_empty(), "${problems.len()} sessions differ")
+    std.test.assert_msg(steps >= least, "only $steps steps")
+}
+
+test "upstream's own scenarios" {
+    provide { std.sys.SystemFs } { check_replay(std.sys.Fs.read_text("app/history/fixtures/scenarios.json")?, 400) }
+}
+
+test "random sessions 0" {
+    provide { std.sys.SystemFs } { check_replay(std.sys.Fs.read_text("app/history/fixtures/sessions-0.json")?, 5000) }
+}
+
+test "random sessions 1" {
+    provide { std.sys.SystemFs } { check_replay(std.sys.Fs.read_text("app/history/fixtures/sessions-1.json")?, 5000) }
+}
+
+test "random sessions 2" {
+    provide { std.sys.SystemFs } { check_replay(std.sys.Fs.read_text("app/history/fixtures/sessions-2.json")?, 5000) }
+}

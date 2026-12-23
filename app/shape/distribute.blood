@@ -1,0 +1,50 @@
+/// Spacing elements evenly. Port of `element/src/distribute.ts`.
+namespace shape
+
+@derive(Copy)
+priv struct Spread { group: u64, extent: Extent }
+
+/// `distributeElements`: puts the same space between the selection's groups, and elements outside of one, along the
+/// axis. Where they are too long to leave any, their centers are spaced evenly between the outermost two instead.
+pub fn distribute_elements(
+    mut scene: model.Scene,
+    selected: [u64],
+    axis: geo.Axis,
+    editing_group_id: Option<str>,
+    selected_group_ids: Set<str>,
+    mut fonts: typeface.Fonts,
+) {
+    let groups = get_selected_elements_by_group(scene, selected, editing_group_id, selected_group_ids)
+    if groups.len() == 0 { return }
+    let all = extent_along(get_common_bounds(scene, selected), axis)
+    let spreads: Vec<Spread> = [Spread { group: k, extent: extent_along(get_common_bounds(scene, groups[k]), axis) } for k in 0..groups.len()]
+    spreads.sort_by { a, b => number_order(a.extent.mid(), b.extent.mid()) }
+
+    let used: f64 = 0.0
+    for s in spreads { used += s.extent.length() }
+    let count = (spreads.len() - 1).to_f64()
+    let step = (all.length() - used) / count
+    if step < 0.0 {
+        let first = spread_at(spreads, { e => e.start == all.start }) ?? return
+        let last = spread_at(spreads, { e => e.end == all.end }) ?? return
+        let pos = spreads[first].extent.mid()
+        let between = (spreads[last].extent.mid() - pos) / count
+        for k in 0..spreads.len() {
+            let inner = k != first && k != last
+            if inner { pos += between }
+            move_group(mut scene, groups[spreads[k].group], axis, if inner { pos - spreads[k].extent.mid() } else { 0.0 }, mut fonts)
+        }
+    } else {
+        let pos = all.start
+        for s in spreads {
+            move_group(mut scene, groups[s.group], axis, pos - s.extent.start, mut fonts)
+            pos += step
+            pos += s.extent.length()
+        }
+    }
+}
+
+priv fn spread_at(spreads: [Spread], matches: |Extent| -> bool) -> Option<u64> {
+    for k in 0..spreads.len() { if matches(spreads[k].extent) { return .Some(k) } }
+    .None
+}
