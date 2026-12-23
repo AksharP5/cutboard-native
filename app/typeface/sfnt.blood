@@ -17,13 +17,13 @@ namespace typeface
 
 /// Where a table starts and how long it is; an absent table has length 0.
 @derive(Copy)
-priv struct Table { at: u64 = 0, len: u64 = 0 }
-@inline priv fn Table.exists(t: Table) -> bool { t.len > 0 }
+pub struct Table { at: u64 = 0, len: u64 = 0 }
+@inline pub fn Table.exists(t: Table) -> bool { t.len > 0 }
 
 priv const LATIN_CACHED: u32 = 0x250
 priv const UNREAD_GLYPH: u16 = 0xFFFF
 
-priv struct Face {
+pub struct Face {
     /// Position in `Fonts.files` and in the file's collection.
     file: u32
     index: u32
@@ -67,7 +67,7 @@ priv fn face_count(d: [u8]) -> u32 {
 }
 
 /// Reads the table directory and the fixed-size headers. Nothing that grows with the font is touched.
-priv fn Face.open(mut f: Face, d: [u8]) {
+pub fn Face.open(mut f: Face, d: [u8]) {
     if f.is_open { return }
     f.is_open = true
     let start = if be32(d, 0) == tag(b"ttcf") { off32(d, 12 + 4 * f.index.to_u64()) } else { 0 }
@@ -129,7 +129,7 @@ priv fn Face.open(mut f: Face, d: [u8]) {
 }
 
 /// Prefers a full Unicode map (format 12) to a basic-plane one (format 4), and either to a symbol map.
-priv fn Face.pick_cmap(mut f: Face, d: [u8], cmap: u64) {
+pub fn Face.pick_cmap(mut f: Face, d: [u8], cmap: u64) {
     let best: u32 = 0
     for i in 0..off16(d, cmap + 2) {
         let record = cmap + 4 + 8 * i
@@ -161,7 +161,7 @@ priv fn Face.pick_cmap(mut f: Face, d: [u8], cmap: u64) {
 }
 
 /// The glyph of a character, 0 when the face has none.
-priv fn Face.glyph(f: Face, d: [u8], cp: u32) -> u32 {
+pub fn Face.glyph(f: Face, d: [u8], cp: u32) -> u32 {
     if f.cmap == 0 { return 0 }
     let glyph = f.lookup(d, cp)
     if glyph == 0 && f.is_symbol && cp <= 0xFF { f.lookup(d, 0xF000 + cp) } else { glyph }
@@ -169,7 +169,7 @@ priv fn Face.glyph(f: Face, d: [u8], cp: u32) -> u32 {
 
 /// `glyph` through the cache of the first Unicode blocks.
 @inline
-priv fn Face.cached_glyph(mut f: Face, d: [u8], cp: u32) -> u32 {
+pub fn Face.cached_glyph(mut f: Face, d: [u8], cp: u32) -> u32 {
     if cp >= LATIN_CACHED { return f.glyph(d, cp) }
     let known = f.latin[cp.to_u64()]
     if known != UNREAD_GLYPH { return known.to_u32() }
@@ -178,7 +178,7 @@ priv fn Face.cached_glyph(mut f: Face, d: [u8], cp: u32) -> u32 {
     glyph
 }
 
-priv fn Face.lookup(f: Face, d: [u8], cp: u32) -> u32 {
+pub fn Face.lookup(f: Face, d: [u8], cp: u32) -> u32 {
     let at = f.cmap
     if f.cmap_format == 12 {
         let low: u64 = 0
@@ -220,7 +220,7 @@ priv fn Face.lookup(f: Face, d: [u8], cp: u32) -> u32 {
 }
 
 /// The glyph for a character followed by a variation selector; `.None` when the font doesn't list the pair.
-priv fn Face.variant_glyph(f: Face, d: [u8], cp: u32, selector: u32) -> Option<u32> {
+pub fn Face.variant_glyph(f: Face, d: [u8], cp: u32, selector: u32) -> Option<u32> {
     if f.variations == 0 { return .None }
     let at = f.variations
     for i in 0..off32(d, at + 6) {
@@ -256,7 +256,7 @@ priv fn Face.variant_glyph(f: Face, d: [u8], cp: u32, selector: u32) -> Option<u
 
 /// Advance width in font units.
 @inline
-priv fn Face.advance(f: Face, d: [u8], glyph: u32) -> i32 {
+pub fn Face.advance(f: Face, d: [u8], glyph: u32) -> i32 {
     if f.advance_count == 0 || glyph >= f.glyph_count { return 0 }
     let at = if glyph < f.advance_count { glyph } else { f.advance_count - 1 }
     be16(d, f.hmtx.at + 4 * at.to_u64()).to_i32()

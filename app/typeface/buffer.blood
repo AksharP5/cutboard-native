@@ -21,7 +21,7 @@ priv const IS_HIDDEN: u32 = 128
 priv const IS_LIGATURE_BASE: u32 = 256
 
 @derive(Copy)
-priv struct Glyph {
+pub struct Glyph {
     id: u32
     cp: u32
     /// Byte offset of the first character this glyph stands for.
@@ -48,22 +48,22 @@ priv struct Glyph {
     is_cursive: bool = false
 }
 
-@inline priv fn Glyph.has(g: Glyph, flag: u32) -> bool { g.flags & flag != 0 }
-@inline priv fn Glyph.is_mark(g: Glyph) -> bool { g.props & CLASS_MARK != 0 }
-@inline priv fn Glyph.width(g: Glyph) -> i32 { g.advance + g.kern }
-@inline priv fn Glyph.set_width(mut g: Glyph, width: i32) { g.kern = width - g.advance }
+@inline pub fn Glyph.has(g: Glyph, flag: u32) -> bool { g.flags & flag != 0 }
+@inline pub fn Glyph.is_mark(g: Glyph) -> bool { g.props & CLASS_MARK != 0 }
+@inline pub fn Glyph.width(g: Glyph) -> i32 { g.advance + g.kern }
+@inline pub fn Glyph.set_width(mut g: Glyph, width: i32) { g.kern = width - g.advance }
 /// Which component of its ligature a mark sits on; 0 for the ligature itself.
-@inline priv fn Glyph.component(g: Glyph) -> u32 { if g.has(IS_LIGATURE_BASE) { 0 } else { g.lig_comp } }
-@inline priv fn Glyph.component_count(g: Glyph) -> u32 {
+@inline pub fn Glyph.component(g: Glyph) -> u32 { if g.has(IS_LIGATURE_BASE) { 0 } else { g.lig_comp } }
+@inline pub fn Glyph.component_count(g: Glyph) -> u32 {
     if g.props & CLASS_LIGATURE != 0 && g.has(IS_LIGATURE_BASE) { g.lig_comp } else { 1 }
 }
-priv fn Glyph.set_component(mut g: Glyph, lig_id: u32, component: u32) {
+pub fn Glyph.set_component(mut g: Glyph, lig_id: u32, component: u32) {
     g.lig_id = lig_id
     g.lig_comp = component
     g.flags = g.flags & ~IS_LIGATURE_BASE
 }
 
-priv struct Buffer {
+pub struct Buffer {
     glyphs: Vec<Glyph> = []
     is_rtl: bool = false
     script: u32 = 0
@@ -75,7 +75,7 @@ priv struct Buffer {
     after: u32 = 0
 }
 
-priv fn Buffer.reset(mut b: Buffer, script: u32, is_rtl: bool) {
+pub fn Buffer.reset(mut b: Buffer, script: u32, is_rtl: bool) {
     b.glyphs.clear()
     b.matched.clear()
     b.script = script
@@ -83,13 +83,13 @@ priv fn Buffer.reset(mut b: Buffer, script: u32, is_rtl: bool) {
     b.lig_serial = 0
 }
 
-priv fn Buffer.next_ligature(mut b: Buffer) -> u32 {
+pub fn Buffer.next_ligature(mut b: Buffer) -> u32 {
     b.lig_serial += 1
     b.lig_serial
 }
 
 /// Gives `from..to` the smallest cluster among them, widened over neighbours of the same cluster.
-priv fn Buffer.merge_clusters(mut b: Buffer, from: u64, to: u64) {
+pub fn Buffer.merge_clusters(mut b: Buffer, from: u64, to: u64) {
     if to - from < 2 { return }
     let cluster = b.glyphs[from].cluster
     for i in from + 1..to { cluster = std.num.min(cluster, b.glyphs[i].cluster) }
@@ -105,7 +105,7 @@ priv fn Buffer.merge_clusters(mut b: Buffer, from: u64, to: u64) {
 }
 
 /// Moves the glyph at `from` to `to`, sliding the ones between.
-priv fn Buffer.shift(mut b: Buffer, from: u64, to: u64) {
+pub fn Buffer.shift(mut b: Buffer, from: u64, to: u64) {
     let moving = b.glyphs[from]
     if from < to {
         for i in from..to { b.glyphs[i] = b.glyphs[i + 1] }
@@ -120,8 +120,5 @@ priv fn Buffer.shift(mut b: Buffer, from: u64, to: u64) {
 }
 
 /// `insert` and `remove` for positions known to be in range.
-priv fn put_at<T: std.Copy>(mut v: Vec<T>, at: u64, x: T) { v.insert_copy(at, x) ?? () }
-priv fn drop_at<T: std.Copy>(mut v: Vec<T>, at: u64) {
-    for i in at + 1..v.len() { v[i - 1] = v[i] }
-    v.truncate(v.len() - 1)
-}
+priv fn put_at<T: std.Copy>(mut v: Vec<T>, at: u64, move x: T) { v.insert_copy(at, move x) ?? () }
+priv fn drop_at<T: std.Copy>(mut v: Vec<T>, at: u64) { let _ = v.remove(at) ?? return }

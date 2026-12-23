@@ -57,18 +57,18 @@ priv fn class_of(d: [u8], at: u64, glyph: u32) -> u32 {
 
 /// A small filter that says "certainly not covered" without reading the font.
 @derive(Copy)
-priv struct Digest { a: u64 = 0, b: u64 = 0, c: u64 = 0 }
+pub struct Digest { a: u64 = 0, b: u64 = 0, c: u64 = 0 }
 
 @inline priv fn digest_bit(value: u32) -> u64 {
     let one: u64 = 1
     one << (value & 63).to_u64()
 }
-@inline priv fn Digest.of(glyph: u32) -> Digest {
+@inline pub fn Digest.of(glyph: u32) -> Digest {
     Digest { a: digest_bit(glyph), b: digest_bit(glyph >> 4), c: digest_bit(glyph >> 9) }
 }
-@inline priv fn Digest.join(x: Digest, y: Digest) -> Digest { Digest { a: x.a | y.a, b: x.b | y.b, c: x.c | y.c } }
-@inline priv fn Digest.meets(x: Digest, y: Digest) -> bool { x.a & y.a != 0 && x.b & y.b != 0 && x.c & y.c != 0 }
-priv fn Digest.add_range(mut x: Digest, first: u32, last: u32) {
+@inline pub fn Digest.join(x: Digest, y: Digest) -> Digest { Digest { a: x.a | y.a, b: x.b | y.b, c: x.c | y.c } }
+@inline pub fn Digest.meets(x: Digest, y: Digest) -> bool { x.a & y.a != 0 && x.b & y.b != 0 && x.c & y.c != 0 }
+pub fn Digest.add_range(mut x: Digest, first: u32, last: u32) {
     if last < first { return }
     if last - first >= 1024 {
         x = Digest { a: std.u64.MAX, b: std.u64.MAX, c: std.u64.MAX }
@@ -76,7 +76,7 @@ priv fn Digest.add_range(mut x: Digest, first: u32, last: u32) {
     }
     for glyph in first..last + 1 { x = x.join(Digest.of(glyph)) }
 }
-priv fn Digest.add_coverage(mut x: Digest, d: [u8], at: u64) {
+pub fn Digest.add_coverage(mut x: Digest, d: [u8], at: u64) {
     let is_list = be16(d, at) == 1
     for i in 0..off16(d, at + 2) {
         if is_list {
@@ -199,7 +199,7 @@ priv fn glyph_props(d: [u8], f: Face, glyph: u32) -> u32 {
     }
 }
 
-@inline priv fn Face.has_glyph_classes(f: Face, d: [u8]) -> bool { f.gdef.exists() && be16(d, f.gdef.at + 4) != 0 }
+@inline pub fn Face.has_glyph_classes(f: Face, d: [u8]) -> bool { f.gdef.exists() && be16(d, f.gdef.at + 4) != 0 }
 
 /// Whether a lookup with these flags sees the glyph at all.
 @inline
@@ -222,7 +222,7 @@ priv fn is_mark_seen(d: [u8], f: Face, g: Glyph, props: u32) -> bool {
 
 /// What a glyph must be to continue a match.
 @derive(Copy)
-priv enum Want {
+pub enum Want {
     Any
     Glyph(u32)
     Class { table: u64, class: u32 }
@@ -230,7 +230,7 @@ priv enum Want {
 }
 
 @inline
-priv fn Want.holds(want: Want, d: [u8], glyph: u32) -> bool {
+pub fn Want.holds(want: Want, d: [u8], glyph: u32) -> bool {
     match want {
         .Any => true
         .Glyph(id) => id == glyph

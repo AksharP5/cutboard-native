@@ -1,0 +1,146 @@
+/// How wide and tall text is. Port of `packages/element/src/textMeasurements.ts` with a canvas of its own.
+namespace typeface
+
+priv const BOUND_TEXT_PADDING: f64 = 5.0
+
+@derive(Copy)
+pub struct Size { pub width: f64, pub height: f64 }
+
+/// Widths of single characters already measured in one font, by first UTF-16 unit as upstream keys them.
+priv struct CharWidths {
+    font: Font
+    /// The first 256 units; NaN while unmeasured.
+    latin: Vec<f64>
+    rest: Map<u32, f64>
+    min: f64
+    max: f64
+}
+
+/// `getLineWidth`: the advance width of one line, exactly as given.
+pub fn get_line_width(mut fonts: Fonts, line: str, font: Font) -> f64 {
+    let bytes: [u8] = line
+    if bytes.len() == 0 { return 0.0 }
+    let seed = font.size.to_bits() ^ (font.family.to_u64() << 1) ^ (fonts.epoch << 40)
+    let key = std.num.max(std.hash.wyhash(bytes, seed), 1)
+    let slot = key & (WIDTHS - 1)
+    let known = fonts.widths[slot]
+    if known.key == key { return known.width }
+    let width = shape_line(mut fonts, line, font, false)
+    fonts.widths[slot] = Width { key, width }
+    width
+}
+
+/// `normalizeText`: line breaks as `\n`, tabs as eight spaces.
+pub fn normalize_text(text: str) -> str { text.replace("\r\n", "\n").replace("\r", "\n").replace("\t", "        ") }
+
+priv fn is_normal(text: str) -> bool {
+    let bytes: [u8] = text
+    !bytes.any({ b => b == '\t' || b == '\r' })
+}
+
+/// `measureText`: the widest line and the height of all of them. An empty line counts as a space.
+pub fn measure_text(mut fonts: Fonts, text: str, font: Font, line_height: f64) -> Size {
+    if !is_normal(text) { return measure_text(mut fonts, normalize_text(text), font, line_height) }
+    let width: f64 = 0.0
+    let lines: f64 = 0.0
+    for line in text.split("\n") {
+        lines += 1.0
+        width = geo.js.max(width, get_line_width(mut fonts, if line.is_empty() { " " } else { line }, font))
+    }
+    Size { width, height: get_line_height_in_px(font.size, line_height) * lines }
+}
+
+/// `getTextWidth`: the widest line; empty lines count nothing.
+pub fn get_text_width(mut fonts: Fonts, text: str, font: Font) -> f64 {
+    if !is_normal(text) { return get_text_width(mut fonts, normalize_text(text), font) }
+    let width: f64 = 0.0
+    for line in text.split("\n") { width = geo.js.max(width, get_line_width(mut fonts, line, font)) }
+    width
+}
+
+priv fn line_count(text: str) -> f64 {
+    let bytes: [u8] = text
+    let count: f64 = 1.0
+    for i in 0..bytes.len() {
+        if bytes[i] == '\n' && (i == 0 || bytes[i - 1] != '\r') || bytes[i] == '\r' { count += 1.0 }
+    }
+    count
+}
+
+/// `getTextHeight`
+pub fn get_text_height(text: str, font_size: f64, line_height: f64) -> f64 {
+    get_line_height_in_px(font_size, line_height) * line_count(text)
+}
+
+/// `detectLineHeight`: the unitless line height a text element of this height must have.
+pub fn detect_line_height(text: str, height: f64, font_size: f64) -> f64 { height / line_count(text) / font_size }
+
+/// `getApproxMinLineWidth`: the narrowest a container of text in this font may be.
+pub fn get_approx_min_line_width(mut fonts: Fonts, font: Font) -> f64 {
+    let widest = get_max_char_width(fonts, font)
+    if widest != 0.0 { return widest + BOUND_TEXT_PADDING * 2.0 }
+    let text = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    for i in 0..text.len() { widest = geo.js.max(widest, get_line_width(mut fonts, text[i..i + 1], font)) }
+    widest + BOUND_TEXT_PADDING * 2.0
+}
+
+/// `getMinTextElementWidth`
+pub fn get_min_text_element_width(mut fonts: Fonts, font: Font) -> f64 {
+    get_line_width(mut fonts, " ", font) + BOUND_TEXT_PADDING * 2.0
+}
+
+/// `getApproxMinLineHeight`: the shortest a container of text in this font may be.
+pub fn get_approx_min_line_height(font_size: f64, line_height: f64) -> f64 {
+    get_line_height_in_px(font_size, line_height) + BOUND_TEXT_PADDING * 2.0
+}
+
+/// `charWidth.calculate`: the width of one character. Characters outside the basic plane share the entry of their
+/// first UTF-16 unit, as they do upstream.
+pub fn char_width(mut fonts: Fonts, char: str, font: Font) -> f64 {
+    let unit = first_unit(char)
+    let at = fonts.char_widths.find_index({ x => x.font == font })
+    let i = at ?? fonts.char_widths.len()
+    if at is .Some(_) {
+        if unit < 256 {
+            let known = fonts.char_widths[i].latin[unit.to_u64()]
+            if !known.is_nan() { return known }
+        } else if (try { fonts.char_widths[i].rest.get(unit)? }) is .Ok(known) {
+            return known
+        }
+    } else {
+        fonts.char_widths.push(CharWidths {
+            font, latin: Vec.filled(256, std.f64.NAN), rest: Map.new(), min: std.f64.INFINITY, max: -std.f64.INFINITY
+        })
+    }
+    let width = get_line_width(mut fonts, char, font)
+    if unit < 256 { fonts.char_widths[i].latin[unit.to_u64()] = width } else { fonts.char_widths[i].rest.insert(unit, width) }
+    fonts.char_widths[i].min = geo.js.min(fonts.char_widths[i].min, width)
+    fonts.char_widths[i].max = geo.js.max(fonts.char_widths[i].max, width)
+    width
+}
+
+priv fn first_unit(char: str) -> u32 {
+    let c = char_from(char, 0)
+    if c < 0x10000 { c } else { 0xD800 + ((c - 0x10000) >> 10) }
+}
+
+/// `getMinCharWidth`: the narrowest character measured in this font so far, 0 when none was.
+pub fn get_min_char_width(fonts: Fonts, font: Font) -> f64 {
+    match fonts.char_widths.find_index({ x => x.font == font }) {
+        .Some(i) => fonts.char_widths[i].min
+        .None => 0.0
+    }
+}
+
+/// `getMaxCharWidth`: the widest character measured in this font so far, 0 when none was.
+pub fn get_max_char_width(fonts: Fonts, font: Font) -> f64 {
+    match fonts.char_widths.find_index({ x => x.font == font }) {
+        .Some(i) => fonts.char_widths[i].max
+        .None => 0.0
+    }
+}
+
+/// `charWidth.clearCache`
+pub fn clear_char_widths(mut fonts: Fonts, font: Font) {
+    if fonts.char_widths.find_index({ x => x.font == font }) is .Some(i) { let _ = fonts.char_widths.swap_remove(i) ?? return }
+}

@@ -183,9 +183,13 @@ priv fn mark_order(cp: u32, class: u32) -> u32 {
 /// Glyphs for the characters of a run in the form the font supports best.
 priv fn normalize_run(d: [u8], mut f: Face, mut b: Buffer, plan: Plan, mut scratch: Vec<Glyph>) {
     let has_marks = b.glyphs.any({ g => g.has(IS_UNICODE_MARK) })
-    if !has_marks && b.glyphs.all({ g => g.cp < 0x2000 && f.has_plain_glyph(g.cp) }) {
-        for g in mut b.glyphs { g.id = f.latin[g.cp.to_u64()].to_u32() }
-        return
+    if !has_marks && b.glyphs.all({ g => g.cp < LATIN_CACHED }) {
+        let has_all = true
+        for g in mut b.glyphs {
+            g.id = f.cached_glyph(d, g.cp)
+            has_all = has_all && g.id != 0
+        }
+        if has_all { return }
     }
     scratch.clear()
     let at: u64 = 0
@@ -209,11 +213,6 @@ priv fn normalize_run(d: [u8], mut f: Face, mut b: Buffer, plan: Plan, mut scrat
     if !has_marks && plan.shaper != .Hangul { return }
     sort_glyph_marks(mut b, plan)
     recompose(d, mut f, mut b, plan)
-}
-
-@inline
-priv fn Face.has_plain_glyph(mut f: Face, cp: u32) -> bool {
-    cp < LATIN_CACHED && f.latin[cp.to_u64()] != UNREAD_GLYPH && f.latin[cp.to_u64()] != 0
 }
 
 priv fn is_variation_selector(cp: u32) -> bool {
