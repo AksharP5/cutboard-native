@@ -1,0 +1,51 @@
+/// What the interface remembers, one field per part, and what every part needs to do its work.
+namespace chrome
+
+/// The state of the parts. Upstream keeps it in the components and in jotai atoms.
+pub struct Parts {
+    pub lang: Lang = Lang {}
+    pub device: Device = Device {}
+    /// `desktopUIMode`: the narrow styles panel on a wide screen too.
+    pub prefers_compact: bool = false
+    /// Where the regions of this frame are.
+    pub regions: Regions = Regions {}
+
+    pub toolbar: ToolbarState = ToolbarState {}
+    pub dialogs: DialogState = DialogState {}
+    pub palette: PaletteState = PaletteState {}
+    pub sidebar: SidebarState = SidebarState {}
+    pub toast: ToastState = ToastState {}
+    pub help: HelpState = HelpState {}
+
+    /// Milliseconds since 1970 of the event or frame being handled.
+    pub now: f64 = 0.0
+    /// What the parts asked of the window since the last call.
+    pub requests: Vec<editor.Request> = []
+    /// The clipboard read that a text field waits for.
+    priv pasting: Option<u32> = .None
+}
+
+pub fn Parts.t(p: Parts, key: str) -> str { t(p.lang, key) }
+
+/// Runs an action as a click on a button does.
+pub fn Parts.run(mut p: Parts, mut e: editor.Editor, move action: editor.Action, source: editor.ActionSource = .Ui) -> editor.Outcome {
+    let (outcome, asked) = e.run(move action, source, p.now)
+    p.requests.append_move(move asked)
+    outcome
+}
+
+/// `Parts.run` for the actions that take nothing.
+pub fn Parts.run_named(mut p: Parts, mut e: editor.Editor, name: editor.ActionName, source: editor.ActionSource = .Ui) -> editor.Outcome {
+    p.run(mut e, .Do(name), source)
+}
+
+pub fn Parts.request(mut p: Parts, move r: editor.Request) { p.requests.push(move r) }
+
+/// Commits what a part changed in the scene or the state itself, as the end of an event does.
+pub fn Parts.commit(mut p: Parts, mut e: editor.Editor) { p.requests.append_move(e.tick(p.now)) }
+
+/// Chooses a tool, as a click on its button does.
+pub fn Parts.choose_tool(mut p: Parts, mut e: editor.Editor, tool: model.ToolType) {
+    e.set_active_tool(tool)
+    p.commit(mut e)
+}
