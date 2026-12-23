@@ -1,0 +1,228 @@
+/// Choosing: one of several, on or off, and a number on a scale.
+namespace widget
+
+pub struct Choice {
+    pub name: str
+    pub icon: Option<Icon> = .None
+    pub disabled: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum ChoiceLook {
+    /// The icon squares of the properties panel, wrapping into as many lines as they need.
+    Squares
+    /// Upstream's `RadioGroup`: words in one frame.
+    Segments
+    /// The large ones with icon and word of the export dialog, sharing the width.
+    Cards
+    /// Tabs with a line under the current one.
+    Tabs
+    /// The icon tabs at the top of the sidebar.
+    SidebarTabs
+}
+
+/// Several choices of which one, `chosen`, is current. Tab reaches the group and the arrow keys choose within it.
+/// Returns the index of a choice that was just made.
+pub fn Ui.choices(mut ui: Ui, name: str, choices: [Choice], chosen: Option<u64>, look: ChoiceLook = .Segments) -> Option<u64> {
+    let t = ui.theme
+    let picked: Option<u64> = .None
+    let is_tabs = look is .Tabs || look is .SidebarTabs
+    let frame = match look {
+        .Squares => Box { w: .Fill, gap: 8.0, pad: Pad.xy(0.0, 4.0), wrap: true }
+        .Segments => Box { gap: 2.0, pad: Pad.all(3.0), style: .Some(framed(t.island_bg, t.surface_high)) }
+        .Cards => Box { w: .Fill, gap: 8.0 }
+        .Tabs => Box {}
+        .SidebarTabs => Box { pad: Pad.all(2.0), style: .Some(framed(t.default_bg, t.sidebar_border)) }
+    }
+    ui.row(Box { key: name.clone(), role: if is_tabs { .TabList } else { .RadioGroup }, name: name.clone(), ..frame }) { ui =>
+        for i in 0..choices.len() {
+            let is_on = chosen == .Some(i)
+            let is_picked = if look is .Squares {
+                ui.button(choices[i].name, icon: choices[i].icon, is_on: .Some(is_on), role: .Radio, roves: true, disabled: choices[i].disabled)
+            } else {
+                ui.choice(choices[i], is_on, look)
+            }
+            if is_picked { picked = .Some(i) }
+        }
+    }
+    picked
+}
+
+priv fn framed(fill: raster.Color, border: raster.Color) -> Style {
+    Style { base: Look { fill, border }, radii: raster.Radii.all(10.0), border_width: 1.0 }
+}
+
+fn Ui.choice(mut ui: Ui, c: Choice, is_on: bool, look: ChoiceLook) -> bool {
+    let t = ui.theme
+    let round = raster.Radii.all(8.0)
+    let (b, style, text) = match look {
+        .Segments => {
+            let base = if is_on { Look { ink: t.surface_lowest, fill: t.primary } } else { Look { ink: t.primary, fill: t.island_bg } }
+            let hover = if is_on { Look { fill: t.brand_hover, ..base } } else { Look { ink: t.brand_hover, ..base } }
+            let press = if is_on { Look { fill: t.brand_active, ..base } } else { Look { fill: t.surface_high, ..hover } }
+            let focus = t.focus_ring(base)
+            let b = Box { h: .Px(24.0), min_w: 32.0, pad: Pad.xy(6.0, 0.0), justify: .Center }
+            (b, Style { base, hover: .Some(hover), press: .Some(press), focus: .Some(focus), radii: round }, Type { size: 12.0, weight: .SemiBold, line: 12.0, spacing: 0.4 })
+        }
+        .Cards => {
+            let base = if is_on { Look { ink: t.on_surface, fill: t.surface_high, ring: t.primary, ring_width: -2.0 } } else { Look { ink: t.on_surface, ring: t.border_outline_variant, ring_width: -1.0 } }
+            let hover = if is_on { base } else { Look { fill: t.surface_mid, ..base } }
+            let focus = Look { ring: t.primary, ring_width: 2.0, ..base }
+            let b = Box { h: .Px(44.0), grow: 1.0, pad: Pad.xy(6.0, 0.0), gap: 6.0, justify: .Center }
+            (b, Style { base, hover: .Some(hover), focus: .Some(focus), radii: raster.Radii.all(10.0) }, Type { size: 15.0, weight: .Bold, line: 15.0 })
+        }
+        .SidebarTabs => {
+            let base = if is_on { Look { ink: t.icon_white, fill: t.primary } } else { Look { ink: t.on_surface } }
+            let hover = if is_on { Look { fill: t.primary_darker, ..base } } else { Look { ink: t.primary } }
+            let press = Look { fill: t.primary, ..hover }
+            let side = ui.metrics.large_button
+            let b = Box { w: .Px(side), h: .Px(side), justify: .Center }
+            (b, Style { base, hover: .Some(hover), press: .Some(press), focus: .Some(t.focus_ring(base)), radii: round }, Type {})
+        }
+        _ => {
+            let base = Look { ink: t.on_surface }
+            (Box { h: .Px(46.0), pad: Pad.xy(16.0, 0.0), gap: 6.0 }, Style { base, focus: .Some(Look { ring: t.brand_hover, ring_width: -1.0, ..base }) }, Type { size: 14.0, weight: .SemiBold, spacing: 0.4 })
+        }
+    }
+    if c.disabled { style.base.opacity = 0.5 }
+    let role: Role = if look is .Tabs || look is .SidebarTabs { .Tab } else { .Radio }
+    let at = ui.begin_control(Box { name: c.name.clone(), role, style: .Some(style), ..b }, Control { checked: .Some(is_on), roves: true, disabled: c.disabled })
+    if c.icon is .Some(icon) {
+        let ink = if !(look is .Cards) { CLEAR } else if is_on { t.primary } else { t.gray_60 }
+        ui.icon(icon, size: if look is .Cards { 18.0 } else { 16.0 }, ink: ink)
+    }
+    if c.icon is .None || look is .Cards || look is .Tabs { ui.text(c.name, size: text.size, weight: text.weight, line: text.line, spacing: text.spacing, is_hidden: true) }
+    if look is .Tabs && is_on { ui.block(h: .Px(2.0), pin: .Some(Pin { l: 0.0, r: 0.0, b: 0.0 }), style: .Some(Style.fill(t.primary, 0.0))) }
+    ui.end_control(at)
+}
+
+/// The part of the interface that a tab shows.
+pub fn Ui.tab_panel(mut ui: Ui, name: str, body: (mut Ui) -> ()) {
+    ui.column(Box { key: name.clone(), w: .Fill, grow: 1.0, shrink: true, role: .TabPanel, name: name.clone() }, body)
+}
+
+/// Whether a box should stand for a choice that is only partly made.
+pub struct CheckStyle { pub mixed: bool = false, pub disabled: bool = false }
+
+/// A box to tick, with its label. Returns whether it changed.
+pub fn Ui.checkbox(mut ui: Ui, label: str, mut on: bool, c: CheckStyle = CheckStyle {}) -> bool {
+    let blue = OPEN_BLUE_7
+    let faint = raster.Color { a: 51, ..OPEN_BLUE_1 }
+    let base = Look { fill: if on { OPEN_BLUE_1 } else { CLEAR }, ink: blue, ring: blue, ring_width: 2.0 }
+    let hover = if on { Look { fill: OPEN_BLUE_2, ..base } } else { Look { fill: faint, ring: OPEN_BLUE_4, ..base } }
+    let press = Look { ring: blue, ring_width: -1.0, ..hover }
+    let square = Style { base, hover: .Some(hover), press: .Some(press), focus: .Some(Look { ring_width: 3.0, ..base }), radii: raster.Radii.all(4.0) }
+    let tick = Style { base: Look { opacity: if on { 1.0 } else { 0.0 } }, hover: .Some(Look { opacity: if on { 1.0 } else { 0.3 } }) }
+    let b = Box { name: label.clone(), role: .Checkbox, pad: Pad.xy(4.8, 4.0), style: if c.disabled { .Some(Style { base: Look { opacity: 0.5 } }) } else { .None } }
+    let is_changed = ui.control(b, Control { checked: .Some(on), mixed: c.mixed, disabled: c.disabled }) { ui =>
+        ui.row(pad: Pad.xy(16.0, 0.0)) { ui =>
+            ui.row(w: .Px(22.0), h: .Px(22.0), justify: .Center, style: .Some(square)) { ui =>
+                if c.mixed { ui.block(w: .Px(10.0), h: .Px(2.0), style: .Some(Style.fill(blue, 1.0))) } else { ui.row(style: .Some(tick)) { ui => ui.icon(Icon.TablerCheck) } }
+            }
+        }
+        ui.text(label, size: 16.0, is_hidden: true)
+    }
+    if is_changed { on = !on }
+    is_changed
+}
+
+/// A sliding switch; its label is up to the row it is in. Returns whether it changed.
+pub fn Ui.switch(mut ui: Ui, name: str, mut on: bool, c: CheckStyle = CheckStyle {}) -> bool {
+    let t = ui.theme
+    let base = Look { fill: if on { t.primary } else { t.border_outline_variant }, opacity: if c.disabled { 0.5 } else { 1.0 } }
+    let track = Style { base, focus: .Some(Look { ring: t.primary, ring_width: 3.0, ..base }), radii: raster.Radii.all(14.0), ease: 150.0 }
+    let knob = Style { base: Look { fill: raster.Color.WHITE, dx: if on { 18.0 } else { 0.0 } }, radii: raster.Radii.all(11.0), shadow: .Knob, ease: 150.0 }
+    let b = Box { name: name.clone(), role: .Switch, w: .Px(46.0), h: .Px(28.0), pad: Pad.all(3.0), style: .Some(track) }
+    let is_changed = ui.control(b, Control { checked: .Some(on), disabled: c.disabled }) { ui => ui.block(w: .Px(22.0), h: .Px(22.0), style: .Some(knob)) }
+    if is_changed { on = !on }
+    is_changed
+}
+
+pub struct SliderStyle {
+    pub min: f64 = 0.0
+    pub max: f64 = 100.0
+    pub step: f64 = 10.0
+    /// What to write under the start instead of the least value.
+    pub min_label: str = ""
+    /// Several things with different values: the track stays empty.
+    pub mixed: bool = false
+    pub disabled: bool = false
+}
+
+/// What happened to a slider.
+@derive(Copy)
+pub struct SliderReply {
+    pub changed: bool
+    /// The pointer or key let go: the time for one step of undo.
+    pub is_done: bool
+}
+
+priv const SLIDER_THUMB: f64 = 16.0
+
+/// Upstream's `Range`: a track to drag along, with the value under the thumb. It fills the width it is given.
+pub fn Ui.slider(mut ui: Ui, name: str, mut value: f64, s: SliderStyle = SliderStyle {}) -> SliderReply {
+    let t = ui.theme
+    let span = if s.max > s.min { s.max - s.min } else { 1.0 }
+    let own = ui.id(name)
+    let to = value
+    let is_done = false
+    if ui.drag(own) is .Some(d) {
+        if ui.rect(own) is .Some(r) {
+            let along = (d.x - r.x1 - SLIDER_THUMB / 2.0) / std.num.max(r.x2 - r.x1 - SLIDER_THUMB, 1.0)
+            to = s.min + clamp(if ui.is_rtl { 1.0 - along } else { along }, 0.0, 1.0) * span
+        }
+        is_done = d.phase is .Up || d.phase is .Cancel
+    }
+    if ui.slider_key(own) is .Some(steps) {
+        to = if steps == std.f64.INFINITY { s.max } else if steps == std.f64.NEG_INFINITY { s.min } else { value + steps * s.step }
+        is_done = true
+    }
+    let is_moved = to != value
+    if is_moved { to = clamp(tidy(s.min + ((to - s.min) / s.step + 0.5).floor() * s.step), s.min, s.max) }
+    let is_changed = is_moved && to != value
+    if is_changed { value = to }
+    let done = clamp((value - s.min) / span, 0.0, 1.0)
+    let rest = t.quiet()
+    let bar = if s.mixed { rest } else { t.slider_track }
+    let b = Box { key: name.clone(), name: name.clone(), role: .Slider, w: .Fill, h: .Px(39.0), style: if s.disabled { .Some(Style { base: Look { opacity: 0.5 } }) } else { .None } }
+    let at = ui.begin_control(b, Control { drags: true, disabled: s.disabled, value: number(value) })
+    // The middle of the thumb, as the fraction `done` of the way it travels.
+    ui.row(w: .Fill, h: .Px(4.0), pin: .Some(Pin { l: 0.0, r: 0.0, t: 10.0 }), style: .Some(Style.fill(rest, 2.0)), clip: true) { ui => ui.block(w: .Part(done), h: .Fill, style: .Some(Style.fill(bar, 2.0))) }
+    ui.row(pin: .Some(Pin { l: 0.0, r: 0.0, t: 4.0 })) { ui =>
+        ui.block(w: .Part(done), h: .Px(1.0), shrink: true)
+        let base = Look { fill: t.slider_thumb }
+        ui.block(w: .Px(SLIDER_THUMB), h: .Px(SLIDER_THUMB), style: .Some(Style { base, focus: .Some(Look { ring: t.focus_highlight, ring_width: 2.0, ..base }), radii: raster.Radii.all(8.0) }))
+        ui.block(w: .Part(1.0 - done), h: .Px(1.0), shrink: true)
+    }
+    ui.text(if s.min_label.is_empty() { number(s.min) } else { s.min_label.clone() }, size: 12.0, ink: t.text_primary, pin: .Some(Pin { l: 4.0, b: 0.0 }), is_hidden: true)
+    if value != s.min {
+        ui.row(pin: .Some(Pin { l: 0.0, r: 0.0, b: 0.0 })) { ui =>
+            ui.block(w: .Part(done), h: .Px(1.0), shrink: true)
+            // As wide as the thumb, so that the number is centered under it.
+            ui.stack(w: .Px(SLIDER_THUMB), h: .Px(14.0)) { ui => ui.text(number(value), size: 12.0, ink: t.text_primary, pin: .Some(Pin { t: 0.0 }), is_hidden: true) }
+            ui.block(w: .Part(1.0 - done), h: .Px(1.0), shrink: true)
+        }
+    }
+    let _ = ui.end_control(at)
+    SliderReply { changed: is_changed, is_done }
+}
+
+/// Drops what adding steps up leaves in the last digits.
+priv fn tidy(n: f64) -> f64 { (n * 1e9 + 0.5).floor() / 1e9 }
+
+/// How many steps the keyboard asked a slider or number to go; infinite for its ends.
+fn Ui.slider_key(mut ui: Ui, id: u64) -> Option<f64> {
+    let (ahead, behind) = if ui.is_rtl { ("ArrowLeft", "ArrowRight") } else { ("ArrowRight", "ArrowLeft") }
+    let keys: [(str, f64)] = [
+        ("ArrowUp", 1.0), (ahead, 1.0), ("ArrowDown", -1.0), (behind, -1.0), ("PageUp", 10.0), ("PageDown", -10.0)
+        ("Home", std.f64.NEG_INFINITY), ("End", std.f64.INFINITY)
+    ]
+    for (key, steps) in keys {
+        let wanted = key_hash(key, Mods {})
+        if ui.hear(id, { a => if a is .Key(k) { k == wanted } else { false } }) is .Some(_) { return .Some(steps) }
+    }
+    .None
+}
+
+/// A number as `String(n)` writes it, for the sizes that occur in an interface.
+pub fn number(n: f64) -> str { if n == n.floor() && n.abs() < 1e15 { "${n.to_i64()}" } else { "${n}" } }

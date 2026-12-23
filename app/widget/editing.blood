@@ -15,6 +15,7 @@ fn Field.remember(mut f: Field, kind: EditKind) {
 
 /// Puts `text` in place of the selection. Runs of typing undo as one.
 fn Field.insert(mut f: Field, text: str, kind: EditKind) {
+    if f.is_readonly { return }
     let (from, to) = f.range()
     f.remember(if from == to { kind } else { .None })
     if from != to { f.kind = kind }
@@ -26,6 +27,7 @@ fn Field.insert(mut f: Field, text: str, kind: EditKind) {
 
 /// Deletes the selection, or up to `to` when nothing is selected.
 fn Field.erase(mut f: Field, to: u64) {
+    if f.is_readonly { return }
     let (from, end) = f.range()
     let is_run = from == end
     if is_run {
@@ -277,6 +279,7 @@ fn Ui.on_text(mut ui: Ui, text: str) -> Route {
 
 fn Ui.on_compose(mut ui: Ui, text: str, cursor: u64, selected: u64) -> Route {
     let k = ui.focused_field() ?? return .Canvas
+    if ui.fields[k].is_readonly { return .Ui }
     ui.fields[k].preedit = if text.is_empty() { .None } else { .Some(Preedit { text: text.clone(), cursor, selected }) }
     ui.must_layout = true
     ui.is_dirty = true
@@ -306,9 +309,9 @@ fn Ui.field_point(ui: Ui, i: u64, k: u64, p: geo.Point) -> (u64, f64) {
     (f.offset_at(x, y), x)
 }
 
-fn Ui.field_down(mut ui: Ui, i: u64, p: Pointer) {
+fn Ui.field_down(mut ui: Ui, i: u64, p: Pointer, is_first: bool) {
     let k = ui.field_of(ui.nodes[i].id) ?? return
-    if ui.fields[k].preedit is .Some(_) { return }
+    if ui.fields[k].preedit is .Some(_) || is_first && ui.fields[k].selects_all { return }
     let (at, x) = ui.field_point(i, k, geo.pt(p.x, p.y))
     ui.fields[k].press(at, x, p)
     ui.edited(k)

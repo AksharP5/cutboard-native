@@ -17,6 +17,7 @@ struct Field {
     id: u64
     is_area: bool = false
     selects_all: bool = false
+    is_readonly: bool = false
     text: str = ""
     /// The selection goes from `anchor` to `head`, where the caret is.
     anchor: u64 = 0
@@ -53,6 +54,7 @@ pub struct FieldStyle {
     pub size: f64 = 14.0
     pub weight: Weight = .Regular
     pub line: f64 = 0.0
+    pub spacing: f64 = 0.0
     pub family: u32 = 0
     pub ink: raster.Color = CLEAR
     pub style: Option<Style> = .None
@@ -71,6 +73,8 @@ pub struct FieldStyle {
     /// Selects everything whenever it gets the focus, not just from the keyboard.
     pub select_all: bool = false
     pub disabled: bool = false
+    /// Can be selected and copied, but not changed.
+    pub readonly: bool = false
     pub key: str = ""
     pub pin: Option<Pin> = .None
 }
@@ -78,14 +82,14 @@ pub struct FieldStyle {
 /// What happened to a field.
 @derive(Copy)
 pub struct FieldReply {
-    pub id: u64
+    pub id: u64 = 0
     /// The value was edited.
-    pub changed: bool
+    pub changed: bool = false
     /// Enter was pressed in a single line.
-    pub submitted: bool
+    pub submitted: bool = false
     /// The focus arrived, or left.
-    pub entered: bool
-    pub left: bool
+    pub entered: bool = false
+    pub left: bool = false
 }
 
 /// A text field called `name` that edits `value`. A `value` the application changes itself replaces the text.
@@ -97,7 +101,8 @@ pub fn Ui.field(mut ui: Ui, name: str, mut value: str, f: FieldStyle = FieldStyl
     }
     ui.fields[k].is_wanted = true
     ui.fields[k].is_area = f.area
-    ui.fields[k].selects_all = f.select_all
+    ui.fields[k].selects_all = f.select_all || f.readonly
+    ui.fields[k].is_readonly = f.readonly
     let is_changed = ui.fields[k].has_changed
     if is_changed {
         ui.fields[k].has_changed = false
@@ -107,7 +112,7 @@ pub fn Ui.field(mut ui: Ui, name: str, mut value: str, f: FieldStyle = FieldStyl
         ui.fields[k].replace(value)
         if ui.rect(id) is .Some(r) { ui.touch(r) }
     }
-    let kind = Type { size: f.size, weight: f.weight, line: f.line, family: f.family }
+    let kind = Type { size: f.size, weight: f.weight, line: f.line, spacing: f.spacing, family: f.family }
     let setting = ui.set_font(kind)
     if ui.fields[k].setting != setting {
         ui.fields[k].setting = setting
@@ -308,8 +313,8 @@ fn Ui.settle_fields(mut ui: Ui) {
 
 // Painting
 
-/// The background Chromium gives selected text.
-priv const SELECTED: raster.Color = raster.Color { r: 0, g: 129, b: 255, a: 100 }
+/// What Chromium puts behind selected text, which it turns white.
+priv const SELECTED: raster.Color = raster.Color { r: 51, g: 103, b: 209, a: 255 }
 priv const BLINK: f64 = 500.0
 
 fn Ui.paint_field(mut ui: Ui, mut list: raster.List, i: u64, ink: raster.Color) {
@@ -336,16 +341,20 @@ fn Ui.paint_field(mut ui: Ui, mut list: raster.List, i: u64, ink: raster.Color) 
             let y = start.y + n.to_f64() * set.line
             if y > area.y2 || y + set.line < area.y1 { continue }
             let x = start.x + ui.line_lead(f, n, area.x2 - area.x1)
+            paint_line(mut list, line.layout, set, x, ui.snap(y + up), ink)
             if is_focused && low < high && low <= line.to && high >= line.from {
                 let a = std.num.max(low, line.from) - line.from
                 let b = std.num.min(high, line.to) - line.from
                 for part in line.layout.selection(a, b) {
-                    list.fill_rect(ui.snapped(geo.Bounds { x1: x + part.0, y1: y, x2: x + part.1, y2: y + set.line }), SELECTED)
+                    let r = ui.snapped(geo.Bounds { x1: x + part.0, y1: y, x2: x + part.1, y2: y + set.line })
+                    list.fill_rect(r, SELECTED)
+                    list.push_clip_rect(r)
+                    paint_line(mut list, line.layout, set, x, ui.snap(y + up), raster.Color.WHITE)
+                    list.pop()
                 }
                 // The line break itself.
                 if high > line.to && f.is_area { list.fill_rect(ui.snapped(geo.Bounds { x1: x + line.layout.width, y1: y, x2: x + line.layout.width + set.size * 0.3, y2: y + set.line }), SELECTED) }
             }
-            paint_line(mut list, line.layout, set, x, ui.snap(y + up), ink)
             if from < to && from <= line.to && to >= line.from {
                 for part in line.layout.selection(std.num.max(from, line.from) - line.from, std.num.min(to, line.to) - line.from) {
                     list.fill_rect(ui.snapped(geo.Bounds { x1: x + part.0, y1: y + up + 2.0, x2: x + part.1, y2: y + up + 3.0 }), ink)
