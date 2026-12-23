@@ -1,0 +1,58 @@
+/// The live document: every element in z-order including deleted ones, plus an id index. Port of `Scene.ts`.
+namespace model
+
+pub struct Scene {
+    pub elements: Vec<Element> = []
+    priv by_id: Map<str, u64> = Map.new()
+    /// Bumped on every change (`sceneNonce`); renderers and caches key off it.
+    pub nonce: u64 = 0
+}
+
+pub fn Scene.new(move elements: Vec<Element>) -> Scene {
+    let scene = Scene { elements: move elements }
+    scene.reindex()
+    scene
+}
+
+/// Call after inserting, removing or reordering `elements` directly.
+pub fn Scene.reindex(mut s: Scene) {
+    s.by_id.clear()
+    for i in 0..s.elements.len() {
+        s.by_id.insert(s.elements[i].id.clone(), i)
+    }
+    s.nonce += 1
+}
+
+pub fn Scene.position(s: Scene, id: str) -> Option<u64> { s.by_id.lookup(id) }
+
+/// The element, deleted or not (`getElementsMapIncludingDeleted().get`).
+pub fn Scene.get_any(s: Scene, id: str) -> Option<view Element> {
+    match s.by_id.lookup(id) {
+        .Some(i) => s.elements.get_view(i)
+        .None => .None
+    }
+}
+
+/// The element unless it is deleted (`getNonDeletedElement`).
+pub fn Scene.get(s: Scene, id: str) -> Option<view Element> {
+    match s.by_id.lookup(id) {
+        .Some(i) => if s.elements[i].is_deleted { .None } else { s.elements.get_view(i) }
+        .None => .None
+    }
+}
+
+pub fn Scene.push(mut s: Scene, move e: Element) {
+    s.by_id.insert(e.id.clone(), s.elements.len())
+    s.elements.push(move e)
+    s.nonce += 1
+}
+
+test "scene finds live elements by id and hides deleted ones" {
+    let s = Scene.new([Element { id: "a" }, Element { id: "b", is_deleted: true }])
+    s.push(Element { id: "c", ty: .Text, text: "hi" })
+    assert s.get("a").is_some() && s.get("b").is_none() && s.get_any("b").is_some()
+    assert (if s.get("c") is .Some(e) { e.text.len() } else { 0 }) == 2
+    let at = s.position("a") ?? 99
+    s.elements[at].x = 12.0
+    assert s.elements[0].x == 12.0
+}

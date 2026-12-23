@@ -1,0 +1,88 @@
+namespace geo
+
+@derive(Copy, Eq, Show)
+pub struct Point { pub x: f64 = 0.0, pub y: f64 = 0.0 }
+
+pub const Point.ZERO: Point = Point { x: 0.0, y: 0.0 }
+
+@inline
+pub fn pt(x: f64, y: f64) -> Point { Point { x, y } }
+
+pub fn Point.add(a: Point, b: Point) -> Point { pt(a.x + b.x, a.y + b.y) }
+pub fn Point.sub(a: Point, b: Point) -> Point { pt(a.x - b.x, a.y - b.y) }
+pub fn Point.scale(a: Point, k: f64) -> Point { pt(a.x * k, a.y * k) }
+
+/// Upstream `Bounds`: `[minX, minY, maxX, maxY]`.
+@derive(Copy, Eq, Show)
+pub struct Bounds { pub x1: f64 = 0.0, pub y1: f64 = 0.0, pub x2: f64 = 0.0, pub y2: f64 = 0.0 }
+
+pub fn Bounds.width(b: Bounds) -> f64 { b.x2 - b.x1 }
+pub fn Bounds.height(b: Bounds) -> f64 { b.y2 - b.y1 }
+pub fn Bounds.center(b: Bounds) -> Point { pt((b.x1 + b.x2) / 2.0, (b.y1 + b.y2) / 2.0) }
+
+/// Column-vector affine transform, `CanvasRenderingContext2D.setTransform(a, b, c, d, e, f)`.
+@derive(Copy, Eq, Show)
+pub struct Affine {
+    pub a: f64 = 1.0
+    pub b: f64 = 0.0
+    pub c: f64 = 0.0
+    pub d: f64 = 1.0
+    pub e: f64 = 0.0
+    pub f: f64 = 0.0
+}
+
+pub const Affine.IDENTITY: Affine = Affine { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 }
+
+pub fn Affine.translation(x: f64, y: f64) -> Affine { Affine { e: x, f: y } }
+pub fn Affine.scaling(x: f64, y: f64) -> Affine { Affine { a: x, d: y } }
+pub fn Affine.rotation(radians: f64) -> Affine {
+    let c = std.f64.cos(radians)
+    let s = std.f64.sin(radians)
+    Affine { a: c, b: s, c: -s, d: c }
+}
+
+/// `outer.then_inner(inner)` applies `inner` first, as successive canvas calls do.
+pub fn Affine.then_inner(m: Affine, n: Affine) -> Affine {
+    Affine {
+        a: m.a * n.a + m.c * n.b
+        b: m.b * n.a + m.d * n.b
+        c: m.a * n.c + m.c * n.d
+        d: m.b * n.c + m.d * n.d
+        e: m.a * n.e + m.c * n.f + m.e
+        f: m.b * n.e + m.d * n.f + m.f
+    }
+}
+pub fn Affine.apply(m: Affine, p: Point) -> Point {
+    pt(m.a * p.x + m.c * p.y + m.e, m.b * p.x + m.d * p.y + m.f)
+}
+
+/// Rotation about a pivot, the transform of every rotated element.
+pub fn Affine.rotation_about(radians: f64, center: Point) -> Affine {
+    Affine.translation(center.x, center.y)
+        .then_inner(Affine.rotation(radians))
+        .then_inner(Affine.translation(-center.x, -center.y))
+}
+
+@derive(Copy, Eq, Show)
+pub enum Seg {
+    Move(Point)
+    Line(Point)
+    Quad { c: Point, p: Point }
+    Cubic { c1: Point, c2: Point, p: Point }
+    Close
+}
+
+/// A `Path2D`: absolute segments in f64 so SVG export keeps full precision.
+@derive(Eq)
+pub struct Path { pub segs: Vec<Seg> = [] }
+
+pub fn Path.new() -> Path { Path {} }
+pub fn Path.move_to(mut p: Path, x: f64, y: f64) { p.segs.push(.Move(pt(x, y))) }
+pub fn Path.line_to(mut p: Path, x: f64, y: f64) { p.segs.push(.Line(pt(x, y))) }
+pub fn Path.quad_to(mut p: Path, cx: f64, cy: f64, x: f64, y: f64) {
+    p.segs.push(.Quad { c: pt(cx, cy), p: pt(x, y) })
+}
+pub fn Path.cubic_to(mut p: Path, x1: f64, y1: f64, x2: f64, y2: f64, x: f64, y: f64) {
+    p.segs.push(.Cubic { c1: pt(x1, y1), c2: pt(x2, y2), p: pt(x, y) })
+}
+pub fn Path.close(mut p: Path) { p.segs.push(.Close) }

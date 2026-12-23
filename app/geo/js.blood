@@ -1,0 +1,30 @@
+/// JavaScript number semantics. Ports call these wherever upstream's result depends on them.
+namespace geo.js
+
+/// `Math.round`: halves go towards positive infinity, unlike `std.f64.round`.
+pub fn round(x: f64) -> f64 {
+    if !std.f64.is_finite(x) { return x }
+    let floor = std.f64.floor(x)
+    if x - floor >= 0.5 { floor + 1.0 } else { floor }
+}
+
+/// `Math.max`: NaN wins.
+pub fn max(a: f64, b: f64) -> f64 { std.f64.maximum(a, b) }
+/// `Math.min`: NaN wins.
+pub fn min(a: f64, b: f64) -> f64 { std.f64.minimum(a, b) }
+
+/// `Math.sign`, which keeps zero.
+pub fn sign(x: f64) -> f64 {
+    if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { x }
+}
+
+/// `x.toFixed(digits)` parsed back to a number, upstream's usual rounding helper.
+pub fn round_to(x: f64, digits: u64) -> f64 {
+    let scale = std.f64.pow(10.0, digits.to_f64())
+    round((x + std.f64.EPSILON) * scale) / scale
+}
+
+test "Math.round sends halves up" {
+    assert round(2.5) == 3.0 && round(-2.5) == -2.0 && round(-2.51) == -3.0
+    assert round(0.49999999999999994) == 0.0
+}
