@@ -228,8 +228,11 @@ priv fn wheel_event(mut app: App) -> Wheel needs { Sdl } {
     }
 }
 
-priv fn pinch_event(mut app: App, kind: u32) -> Pinch {
+priv fn pinch_event(mut app: App, kind: u32) -> Pinch needs { Sdl } {
     let reported = raw_f64(app.raw, 16)
+    // On macOS SDL does not say which window; the system sends a pinch to the one under the mouse.
+    let named = raw_u32(app.raw, 20)
+    let window = if named != 0 { named } else { Sdl.get_window_id(Sdl.get_mouse_focus()) }
     let phase: Phase = if kind == 0x710 { .Down } else if kind == 0x711 { .Move } else { .Up }
     if phase is .Down { app.pinch_total = 1.0 }
     let scale = if !(phase is .Move) || reported <= 0.0 {
@@ -242,12 +245,16 @@ priv fn pinch_event(mut app: App, kind: u32) -> Pinch {
     } else {
         reported
     }
-    Pinch { window: raw_u32(app.raw, 20), phase, x: app.mouse_x, y: app.mouse_y, scale }
+    Pinch { window, phase, x: app.mouse_x, y: app.mouse_y, scale }
 }
 
 priv fn finger_event(mut app: App, kind: u32) -> Option<Event> needs { Sdl } {
-    // A touchpad's fingers are absolute positions on the pad, not on the window.
-    if Sdl.get_touch_device_type(app.raw[2]) != 0 { return .None }
+    // A touchpad's fingers are absolute positions on the pad, not on the window. They do tell that the scrolling to come is
+    // continuous, even when its first delta happens to be a whole notch.
+    if Sdl.get_touch_device_type(app.raw[2]) != 0 {
+        app.wheel = WheelSense { precise: true, last_ns: app.raw[1] }
+        return .None
+    }
     let window = raw_u32(app.raw, 52)
     let handle = Sdl.get_window_from_id(window)
     if handle == 0 { return .None }
