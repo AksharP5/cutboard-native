@@ -1,0 +1,215 @@
+/// Sticky notes against `oracle/text-elements.ts`.
+namespace shape
+
+fn anchor_named(name: str) -> VerticalResizeAnchor {
+    match name {
+        "bottom" => .Bottom
+        "center" => .Center
+        _ => .Top
+    }
+}
+
+fn anchor_name(anchor: VerticalResizeAnchor) -> str {
+    match anchor {
+        .Bottom => "bottom"
+        .Center => "center"
+        .Top => "top"
+    }
+}
+
+fn given_number(v: std.json.Value, key: str) -> Option<f64> { if v.get_view(key) is .Some(x) { opt_num(x) } else { .None } }
+
+test "notes fit their text and grow when it is too much" {
+    provide { std.sys.SystemFs } {
+        let cases = read_fixture("sticky_notes")?
+        let fonts = open_test_fonts()?
+        defer fonts.close()
+        let list = at(cases, "layouts")?
+        let r = Report {}
+        for i in 0..list.len() {
+            let c = nth(list, i)?
+            let container = element_from(at(c, "container")?)?
+            let labels: Vec<model.Element> = []
+            if !at(c, "label")?.is_null() { labels.push(element_from(at(c, "label")?)?) }
+            let given = at(c, "opts")?
+            let layout = get_sticky_note_layout(container, labels.get_view(0), StickyNoteLayoutOptions {
+                original_text: if given.get_view("originalText") is .Some(text) { text.as_str() } else { .None }
+                base_height: given_number(given, "baseHeight")
+                base_font_size: given_number(given, "baseFontSize")
+                anchor: anchor_named(str_of(at(given, "anchor")?))
+            }, mut fonts)
+            let got = [layout.x, layout.y, layout.width, layout.height, layout.base_height].to_vec()
+            let text: Option<str> = .None
+            if layout.label is .Some(t) {
+                for x in [t.font_size, t.base_font_size, t.width, t.height, t.x, t.y, t.angle] { got.push(x) }
+                text = .Some(t.text.clone())
+            }
+            r.same_list("layout $i", got, at(c, "out")?, WIDTH_SLACK)
+            r.same("layout $i text", text ?? "none", at(c, "text")?.as_str() ?? "none")
+        }
+        r.verify()
+        assert list.len() == 260
+    }
+}
+
+test "a resize of a note means what it does upstream" {
+    provide { std.sys.SystemFs } {
+        let cases = read_fixture("sticky_notes")?
+        let list = at(cases, "intents")?
+        let r = Report {}
+        for i in 0..list.len() {
+            let c = nth(list, i)?
+            let labels: Vec<model.Element> = []
+            if !at(c, "label")?.is_null() { labels.push(element_from(at(c, "label")?)?) }
+            let flags = at(c, "flags")?
+            let handle = handle_named(at(c, "handle")?.as_str()) ?? .N
+            let options = get_sticky_note_resize_intent(
+                element_from(at(c, "container")?)?, element_from(at(c, "original")?)?, labels.get_view(0), handle,
+                flag_of(nth(flags, 0)?), flag_of(nth(flags, 1)?), flag_of(nth(flags, 2)?)
+            )
+            r.same_list("intent $i", [options.base_height ?? std.f64.NAN, options.base_font_size ?? std.f64.NAN], at(c, "out")?, 0.0)
+            r.same("intent $i anchor", anchor_name(options.anchor), str_of(at(c, "anchor")?))
+        }
+        r.verify()
+        assert list.len() == 160
+    }
+}
+
+fn apply_edit(mut scene: model.Scene, edit: std.json.Value) fails { NotFound, std.json.Bad } {
+    let i = scene.position(str_of(at(edit, "id")?)) ?? fail NotFound {}
+    let update = at(edit, "update")?
+    if update.get_view("strokeColor") is .Some(v) { scene.elements[i].stroke_color = str_of(v) }
+    if update.get_view("backgroundColor") is .Some(v) { scene.elements[i].background_color = str_of(v) }
+    if update.get_view("originalText") is .Some(v) { scene.elements[i].original_text = str_of(v) }
+    if update.get_view("textAlign").is_some() { scene.elements[i].text_align = .Right }
+    if update.get_view("fontFamily").is_some() { scene.elements[i].font_family = .BuiltIn(2) }
+    if given_number(update, "x") is .Some(x) { scene.elements[i].x = x }
+    if given_number(update, "angle") is .Some(x) { scene.elements[i].angle = x }
+    if given_number(update, "width") is .Some(x) { scene.elements[i].width = x }
+    if given_number(update, "baseHeight") is .Some(x) { scene.elements[i].base_height = x }
+    if given_number(update, "baseFontSize") is .Some(x) { scene.elements[i].base_font_size = .Some(x) }
+}
+
+test "changed notes share one ink and are laid out again only when needed" {
+    provide { std.sys.SystemFs } {
+        let cases = read_fixture("sticky_notes")?
+        let fonts = open_test_fonts()?
+        defer fonts.close()
+        let list = at(cases, "relayouts")?
+        let r = Report {}
+        for i in 0..list.len() {
+            let c = nth(list, i)?
+            let scene = model.Scene.new(elements_from(at(c, "before")?)?)
+            let affected: Vec<u64> = []
+            let ids = at(c, "affected")?
+            for j in 0..ids.len() { affected.push(scene.position(str_of(nth(ids, j)?)) ?? 0) }
+            let before = StickyNotesBefore.of(scene, affected)
+            let edits = at(c, "edits")?
+            for j in 0..edits.len() { apply_edit(mut scene, nth(edits, j)?)? }
+            let next = scene.elements.clone()
+
+            sync_sticky_note_ink(mut scene, before)
+            r.same_scene("ink $i", scene, next, at(c, "ink")?, 0.0)
+
+            scene = model.Scene.new(next.clone())
+            let was: Option<view StickyNotesBefore> = if flag_of(at(c, "withBefore")?) { .Some(before) } else { .None }
+            let _ = relayout_sticky_notes(mut scene, affected, was, mut fonts)
+            r.same_scene("relayout $i", scene, next, at(c, "laid")?, WIDTH_SLACK)
+        }
+        r.verify()
+        assert list.len() == 110
+    }
+}
+
+test "picked colors and sizes follow the rules for notes" {
+    provide { std.sys.SystemFs } {
+        let cases = read_fixture("sticky_notes")?
+        let list = at(cases, "colors")?
+        for i in 0..list.len() {
+            let c = nth(list, i)?
+            let scene = model.Scene.new(elements_from(at(c, "elements")?)?)
+            let e = num_of(at(c, "i")?).to_u64()
+            let property: ColorProperty = if str_of(at(c, "property")?) == "strokeColor" { .Stroke } else { .Background }
+            assert get_color_target_element(scene, e, property).to_f64() == num_of(at(c, "target")?)
+            let update = get_color_update(scene, e, property, str_of(at(c, "color")?))
+            let want = at(c, "update")?
+            assert update.stroke_color == (if want.get_view("strokeColor") is .Some(x) { x.as_str() } else { .None })
+            assert update.background_color == (if want.get_view("backgroundColor") is .Some(x) { x.as_str() } else { .None })
+            let size = get_base_font_size_update(scene.elements[1], 700.0, scene)
+            assert size.font_size == given_number(at(c, "size")?, "fontSize")
+            assert (size.base_font_size ?? .None) == given_number(at(c, "size")?, "baseFontSize")
+        }
+        let sizes = at(cases, "minSizes")?
+        for i in 0..sizes.len() {
+            let c = nums_of(nth(sizes, i)?)
+            let size = get_sticky_note_min_size(c[0], .BuiltIn(c[1].to_u32()))
+            assert size.width == c[2] && size.height == c[3]
+        }
+    }
+}
+
+fn path_numbers(path: geo.Path) -> Vec<Vec<f64>> {
+    let out: Vec<Vec<f64>> = []
+    for s in path.segs {
+        match s {
+            .Move(p) => out.push([0.0, p.x, p.y])
+            .Line(p) => out.push([1.0, p.x, p.y])
+            .Quad { c, p } => out.push([2.0, c.x, c.y, p.x, p.y])
+            _ => out.push([])
+        }
+    }
+    out
+}
+
+test "the paper and its shadow have upstream's outlines" {
+    provide { std.sys.SystemFs } {
+        let cases = read_fixture("sticky_notes")?
+        let list = at(cases, "papers")?
+        let r = Report {}
+        for i in 0..list.len() {
+            let c = nth(list, i)?
+            let note = element_from(at(c, "note")?)?
+            for shadow in [false, true] {
+                let want = at(c, if shadow { "shadow" } else { "paper" })?
+                let got = path_numbers(get_sticky_note_path(note, shadow))
+                r.same("paper $i length", got.len(), want.len())
+                for j in 0..got.len() { r.same_list("paper $i.$j", got[j], nth(want, j)?, 0.0) }
+            }
+        }
+        r.verify()
+        assert list.len() == 260
+    }
+}
+
+test "the footer shows the local day" {
+    provide { std.sys.SystemFs } {
+        let cases = read_fixture("sticky_notes")?
+        let offsets: Vec<UtcOffset> = []
+        let known = at(cases, "offsets")?
+        for i in 0..known.len() {
+            let o = nums_of(nth(known, i)?)
+            offsets.push(UtcOffset { from: o[0], seconds: o[1] })
+        }
+        let time = LocalTime { now: 0.0, offsets: move offsets }
+        let list = at(cases, "footers")?
+        let r = Report {}
+        for i in 0..list.len() {
+            let c = nth(list, i)?
+            time.now = num_of(at(c, "now")?)
+            let note = model.Element {
+                ty: .StickyNote, created: opt_num(at(c, "created")?), width: num_of(at(c, "width")?), height: num_of(at(c, "height")?)
+            }
+            let want = at(c, "out")?
+            let label = get_sticky_note_date_label(note.created, time)
+            r.same("label $i", label ?? "none", at(c, "long")?.as_str() ?? "none")
+            if get_sticky_note_footer(note, time) is .Some(footer) {
+                r.same("footer $i", footer.text, if want.at_view(0) is .Some(x) { str_of(x) } else { "none" })
+                r.same("footer $i at", "${footer.at}", "${geo.pt(num_of(nth(want, 1)?), num_of(nth(want, 2)?))}")
+            } else {
+                r.same("footer $i", want.is_null(), true)
+            }
+        }
+        r.verify()
+        assert list.len() == 400
+    }
+}
