@@ -1,0 +1,176 @@
+/// Upstream's icons, parsed from `ICON_DATA` when first drawn.
+namespace widget
+
+@derive(Copy, Eq)
+enum Tint { None, Ink, Background, Tool, Plain(raster.Color) }
+
+enum Part {
+    Shape { path: geo.Path, fill: Tint, rule: raster.Rule, stroke: Tint, style: raster.StrokeStyle, opacity: f64 }
+    Clip(geo.Path)
+    Unclip
+}
+
+struct Drawn { w: f64, h: f64, is_mirrored: bool, parts: Vec<Part> }
+
+struct IconCache { drawn: Vec<Option<Drawn>> = [] }
+
+/// Walks the text of an icon.
+struct Scan { bytes: [u8], at: u64 }
+
+fn Scan.skip(mut s: Scan) { while s.at < s.bytes.len() && s.bytes[s.at] == ' ' { s.at += 1 } }
+
+fn Scan.byte(mut s: Scan) -> u8 {
+    if s.at >= s.bytes.len() { return '|' }
+    s.at += 1
+    s.bytes[s.at - 1]
+}
+
+/// A number without an exponent, as the generator writes them.
+fn Scan.number(mut s: Scan) -> f64 {
+    s.skip()
+    let is_minus = s.at < s.bytes.len() && s.bytes[s.at] == '-'
+    if is_minus { s.at += 1 }
+    let n: f64 = 0.0
+    let part: f64 = 0.0
+    while s.at < s.bytes.len() {
+        let c = s.bytes[s.at]
+        if c == '.' {
+            part = 1.0
+        } else if c >= '0' && c <= '9' {
+            n = n * 10.0 + (c - '0').to_f64()
+            part *= 10.0
+        } else {
+            break
+        }
+        s.at += 1
+    }
+    let n = if part > 0.0 { n / part } else { n }
+    if is_minus { -n } else { n }
+}
+
+fn Scan.path(mut s: Scan) -> geo.Path {
+    let p = geo.Path.new()
+    s.skip()
+    while s.at < s.bytes.len() && s.bytes[s.at] != '|' {
+        match s.byte() {
+            'M' => {
+                let x = s.number()
+                p.move_to(x, s.number())
+            }
+            'L' => {
+                let x = s.number()
+                p.line_to(x, s.number())
+            }
+            'C' => {
+                let x1 = s.number()
+                let y1 = s.number()
+                let x2 = s.number()
+                let y2 = s.number()
+                let x = s.number()
+                p.cubic_to(x1, y1, x2, y2, x, s.number())
+            }
+            _ => p.close()
+        }
+        s.skip()
+    }
+    p
+}
+
+fn Scan.tint(mut s: Scan) -> Tint {
+    s.skip()
+    match s.byte() {
+        'c' => .Ink
+        'h' => .Background
+        'o' => .Tool
+        '#' => {
+            let rgb: u32 = 0
+            for _ in 0..6 {
+                let c = s.byte()
+                rgb = rgb * 16 + (if c >= 'a' { c - 'a' + 10 } else { c - '0' }).to_u32()
+            }
+            .Plain(raster.Color.hex(rgb))
+        }
+        _ => .None
+    }
+}
+
+priv fn parse_icon(text: str) -> Drawn {
+    let s = Scan { bytes: text, at: 0 }
+    let w = s.number()
+    let h = s.number()
+    s.skip()
+    let is_mirrored = s.byte() == 'm'
+    let parts: Vec<Part> = []
+    while s.byte() == '|' && s.at < s.bytes.len() {
+        match s.bytes[s.at] {
+            'k' => {
+                s.at += 1
+                parts.push(.Clip(s.path()))
+            }
+            'x' => {
+                s.at += 1
+                parts.push(.Unclip)
+            }
+            _ => {
+                let fill = s.tint()
+                s.skip()
+                let rule: raster.Rule = if s.byte() == 'e' { .EvenOdd } else { .NonZero }
+                let stroke = s.tint()
+                let style = raster.StrokeStyle { width: 0.0 }
+                if s.bytes[s.at] != ' ' {
+                    style.cap = match s.byte() {
+                        'r' => .Round
+                        's' => .Square
+                        _ => .Butt
+                    }
+                    style.join = match s.byte() {
+                        'r' => .Round
+                        'b' => .Bevel
+                        _ => .Miter
+                    }
+                }
+                style.width = s.number()
+                let opacity = s.number()
+                parts.push(.Shape { path: s.path(), fill, rule, stroke, style, opacity })
+            }
+        }
+    }
+    Drawn { w, h, is_mirrored, parts: move parts }
+}
+
+fn Tint.color(t: Tint, ink: raster.Color, theme: Theme, is_filled: bool) -> raster.Color {
+    match t {
+        .None => CLEAR
+        .Ink => ink
+        .Tool => if is_filled { ink } else { CLEAR }
+        .Background => if theme.is_dark { raster.Color.hex(0x1e1e1e) } else { raster.Color.WHITE }
+        .Plain(c) => c
+    }
+}
+
+/// Draws an icon into the largest box of its proportions in the middle of `area`.
+fn IconCache.draw(mut c: IconCache, mut list: raster.List, icon: Icon, area: geo.Bounds, ink: raster.Color, theme: Theme, is_filled: bool, is_rtl: bool) {
+    let at = icon.at
+    while c.drawn.len() <= at { c.drawn.push(.None) }
+    if c.drawn[at] is .None { c.drawn[at] = .Some(parse_icon(ICON_DATA[at])) }
+    if c.drawn[at] is .Some(d) {
+        let w = area.x2 - area.x1
+        let h = area.y2 - area.y1
+        let k = std.num.min(w / d.w, h / d.h)
+        let x = area.x1 + (w - d.w * k) / 2.0
+        let y = area.y1 + (h - d.h * k) / 2.0
+        let m = if is_rtl && d.is_mirrored { geo.Affine { a: -k, b: 0.0, c: 0.0, d: k, e: x + d.w * k, f: y } } else { geo.Affine { a: k, b: 0.0, c: 0.0, d: k, e: x, f: y } }
+        list.push_transform(m)
+        for part in d.parts {
+            match part {
+                .Shape { path, fill, rule, stroke, style, opacity } => {
+                    list.fill(path, rule, fill.color(ink, theme, is_filled).fade(opacity))
+                    if style.width > 0.0 { list.stroke(path, style, stroke.color(ink, theme, is_filled).fade(opacity)) }
+                }
+                .Clip(path) => list.push_clip_path(path, .NonZero, true)
+                .Unclip => list.pop()
+            }
+        }
+        list.pop()
+    }
+}

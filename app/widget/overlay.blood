@@ -1,0 +1,330 @@
+/// Boxes that float over the rest: menus, popovers, dialogs and tooltips. One is described where it belongs, usually
+/// after the control it hangs on, and laid out against the window.
+namespace widget
+
+@derive(Copy, Eq)
+pub enum Side { Below, Above, Right, Left }
+
+/// How a floating box behaves.
+pub struct Float {
+    /// The control it hangs on. With 0 it is at `x, y`.
+    pub anchor: u64 = 0
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub side: Side = .Below
+    /// Which edges line up with the anchor's.
+    pub align: Align = .Start
+    /// Between the anchor and the box, and moved along the anchor.
+    pub gap: f64 = 0.0
+    pub shift: f64 = 0.0
+    /// Kept free at the edges of the window.
+    pub margin: f64 = 10.0
+    /// Goes to the other side of the anchor when there is more room.
+    pub flip: bool = true
+    pub anchor_width: bool = false
+    /// Boxes with a higher `z` are in front whatever the order they are described in.
+    pub z: u32 = 0
+    /// Closes on Escape and on a press outside. The canvas still gets that press.
+    pub dismiss: bool = true
+    /// Moves the focus inside when it opens, keeps Tab in, and gives the focus back when it closes.
+    pub focus: bool = true
+    /// Covers the window: nothing behind it can be reached.
+    pub modal: bool = false
+}
+
+/// Opens a floating box around `body` while `open`, and sets `open` to false when the person closes it.
+pub fn Ui.float(mut ui: Ui, mut open: bool, f: Float, b: Box, body: (mut Ui) -> ()) {
+    if !open { return }
+    if !ui.begin_float(mut open, f, b) { return }
+    body(mut ui)
+    ui.finish()
+}
+
+/// Returns false, and describes nothing, when it was just dismissed. Otherwise `finish` ends it.
+fn Ui.begin_float(mut ui: Ui, mut open: bool, f: Float, b: Box) -> bool {
+    let at = ui.begin(b, .Column, SOLID).to_u64()
+    let id = ui.nodes[at].id
+    if ui.hear(id, { a => a is .Dismiss }) is .Some(_) {
+        ui.finish()
+        ui.nodes.truncate(at)
+        open = false
+        return false
+    }
+    let order = ui.floats.len().to_u32()
+    ui.nodes[at].afloat = .Some(Afloat {
+        anchor: f.anchor
+        x: f.x
+        y: f.y
+        side: f.side
+        align: f.align
+        gap: f.gap
+        shift: f.shift
+        margin: f.margin
+        is_flippable: f.flip
+        has_anchor_width: f.anchor_width
+        z: f.z
+        order
+    })
+    ui.nodes[at].flow.pin = .None
+    ui.nodes[at].owner = NOBODY
+    ui.floats.push(at.to_u32())
+    ui.opened.push(Standing {
+        id
+        anchor: f.anchor
+        back_to: 0
+        was_visible: false
+        is_modal: f.modal
+        is_dismissable: f.dismiss
+        takes_focus: f.focus
+    })
+    true
+}
+
+/// Sorts the floating boxes back to front. One inside another is never behind it.
+fn Ui.order_floats(mut ui: Ui) {
+    for k in 0..ui.floats.len() {
+        let i = ui.floats[k].to_u64()
+        let up = ui.nodes[i].parent.to_u64()
+        while up != 0 && ui.nodes[up].afloat is .None { up = ui.nodes[up].parent.to_u64() }
+        if up == 0 { continue }
+        let z = (ui.nodes[up].afloat ?? Afloat {}).z
+        if ui.nodes[i].afloat is .Some(a) { ui.nodes[i].afloat = .Some(Afloat { z: std.num.max(a.z, z), ..a }) }
+    }
+    // Insertion keeps the order of description among equals.
+    for k in 1..ui.floats.len() {
+        let j = k
+        while j > 0 && ui.float_z(j - 1) > ui.float_z(j) {
+            let other = ui.floats[j]
+            ui.floats[j] = ui.floats[j - 1]
+            ui.floats[j - 1] = other
+            j -= 1
+        }
+    }
+}
+
+fn Ui.float_z(ui: Ui, k: u64) -> u32 { (ui.nodes[ui.floats[k].to_u64()].afloat ?? Afloat {}).z }
+
+fn Ui.anchor_width(ui: Ui, anchor: u64) -> f64 { if ui.index(anchor) is .Some(i) { ui.places[i].w } else { 0.0 } }
+
+/// Places the floating box at node `i` next to its anchor, on the side with room, inside the window.
+fn Ui.put_afloat(mut ui: Ui, i: u64) {
+    let a = ui.nodes[i].afloat ?? return
+    let flow = ui.nodes[i].flow
+    let w = ui.places[i].w
+    let screen = ui.screen
+    let most = screen.h - 2.0 * a.margin
+    let h = match flow.h {
+        .Fill => most
+        .Part(p) => p * screen.h
+        _ => ui.places[i].want_h
+    }
+    let h = clamp(h, flow.min_h, flow.max_h)
+    let anchor = if a.anchor == 0 { geo.Bounds { x1: a.x, y1: a.y, x2: a.x, y2: a.y } } else {
+        if ui.index(a.anchor) is .Some(k) { ui.places[k].rect() } else { geo.Bounds {} }
+    }
+    if ui.is_rtl && a.anchor == 0 {
+        anchor.x1 = screen.w - a.x
+        anchor.x2 = anchor.x1
+    }
+    let is_across = a.side is .Right || a.side is .Left
+    // Room before and after the anchor along the side it hangs on.
+    let before = (if is_across { anchor.x1 } else { anchor.y1 }) - a.gap - a.margin
+    let after = (if is_across { screen.w - anchor.x2 } else { screen.h - anchor.y2 }) - a.gap - a.margin
+    let size = if is_across { w } else { h }
+    let is_after = a.side is .Below || a.side is .Right
+    if a.is_flippable {
+        if is_after && size > after && before > after { is_after = false } else if !is_after && size > before && after > before { is_after = true }
+    }
+    if !is_across && a.is_flippable { h = std.num.min(h, std.num.max(if is_after { after } else { before }, flow.min_h)) }
+    h = std.num.min(h, most)
+    let x = if is_across { if is_after { anchor.x2 + a.gap } else { anchor.x1 - a.gap - w } } else { along(a, anchor.x1, anchor.x2, w) }
+    let y = if is_across { along(a, anchor.y1, anchor.y2, h) } else if is_after { anchor.y2 + a.gap } else { anchor.y1 - a.gap - h }
+    ui.places[i].h = h
+    ui.places[i].x = std.num.max(a.margin, std.num.min(x, screen.w - a.margin - w))
+    ui.places[i].y = std.num.max(a.margin, std.num.min(y, screen.h - a.margin - h))
+}
+
+/// Where a side of a floating box starts next to the same side of its anchor.
+priv fn along(a: Afloat, from: f64, to: f64, size: f64) -> f64 {
+    match a.align {
+        .Center => (from + to - size) / 2.0 + a.shift
+        .End => to - size - a.shift
+        _ => from + a.shift
+    }
+}
+
+// What is open
+
+/// Compares what is open with what was: moves the focus into what opened and back out of what closed.
+fn Ui.settle_floats(mut ui: Ui) {
+    let k = ui.stack.len()
+    while k > 0 {
+        k -= 1
+        let s = ui.stack[k]
+        if ui.opened.find_index({ o => o.id == s.id }) is .Some(_) { continue }
+        let _ = try ui.stack.remove(k)
+        if s.takes_focus && ui.index(ui.focus) is .None {
+            // The control it hung on, when nothing had the focus: from there the keyboard goes on.
+            let to = if ui.index(s.back_to) is .Some(_) { s.back_to } else if ui.is_focus_visible && ui.index(s.anchor) is .Some(_) { s.anchor } else { 0 }
+            ui.focus = 0
+            ui.set_focus(to, s.was_visible || ui.is_focus_visible)
+        }
+    }
+    for i in 0..ui.opened.len() {
+        let o = ui.opened[i]
+        if ui.stack.find_index({ s => s.id == o.id }) is .Some(at) {
+            ui.stack[at] = Standing { back_to: ui.stack[at].back_to, was_visible: ui.stack[at].was_visible, ..o }
+            continue
+        }
+        ui.stack.push(Standing { back_to: ui.focus, was_visible: ui.is_focus_visible, ..o })
+        if o.takes_focus { ui.focus_inside(o.id) }
+    }
+    if ui.focus != 0 && ui.index(ui.focus) is .None {
+        ui.focus = 0
+        if ui.trap() is .Some(i) { ui.focus_inside(ui.nodes[i].id) }
+    }
+}
+
+/// Focuses the control marked for it, or the first one, or nothing.
+fn Ui.focus_inside(mut ui: Ui, id: u64) {
+    let root = ui.index(id) ?? return
+    let first: Option<u64> = .None
+    for i in root..ui.nodes[root].end.to_u64() {
+        let node = ui.nodes[i]
+        if node.has(AUTOFOCUS) && !node.has(DISABLED) {
+            ui.set_focus(node.id, ui.is_focus_visible)
+            ui.select_field(node.id)
+            return
+        }
+        if first is .None && ui.is_tab_stop(i) { first = .Some(i) }
+    }
+    if first is .Some(i) { ui.set_focus(ui.nodes[i].id, ui.is_focus_visible) } else { ui.set_focus(0, false) }
+}
+
+/// The box that keeps Tab inside: the frontmost one that takes the focus.
+fn Ui.trap(ui: Ui) -> Option<u64> {
+    for back in 0..ui.stack.len() {
+        let k = ui.stack.len() - 1 - back
+        if ui.stack[k].takes_focus { return ui.index(ui.stack[k].id) }
+    }
+    .None
+}
+
+fn Ui.is_in_trap(ui: Ui, i: u64) -> bool {
+    for s in ui.stack {
+        if !s.takes_focus { continue }
+        if ui.index(s.id) is .Some(root) { if ui.is_within(i, root) { return true } }
+    }
+    false
+}
+
+fn Ui.has_modal(ui: Ui) -> bool {
+    for s in ui.stack { if s.is_modal { return true } }
+    false
+}
+
+fn Ui.is_modal_box(ui: Ui, i: u64) -> bool {
+    for s in ui.stack { if s.is_modal && s.id == ui.nodes[i].id { return true } }
+    false
+}
+
+/// Whether anything floats that Escape or a press outside would close.
+pub fn Ui.is_open(ui: Ui) -> bool {
+    for s in ui.stack { if s.is_dismissable { return true } }
+    false
+}
+
+/// Closes everything in front that a press at node `hit` is outside of.
+fn Ui.dismiss_outside(mut ui: Ui, hit: Option<u64>) {
+    for back in 0..ui.stack.len() {
+        let k = ui.stack.len() - 1 - back
+        let s = ui.stack[k]
+        if hit is .Some(i) {
+            if ui.index(s.id) is .Some(root) { if ui.is_within(i, root) { return } }
+            // A press on what it hangs on is for that control to answer, usually by closing it.
+            if ui.index(s.anchor) is .Some(anchor) { if ui.is_within(i, anchor) { return } }
+        }
+        if s.is_dismissable { ui.signals.push(Signal { id: s.id, act: .Dismiss }) } else if s.is_modal { return }
+    }
+}
+
+fn Ui.dismiss_top(mut ui: Ui) -> bool {
+    for back in 0..ui.stack.len() {
+        let k = ui.stack.len() - 1 - back
+        let s = ui.stack[k]
+        if s.is_dismissable {
+            ui.signals.push(Signal { id: s.id, act: .Dismiss })
+            return true
+        }
+        if s.is_modal { return false }
+    }
+    false
+}
+
+// Tooltips
+
+/// For this long after a tooltip was up, the next one shows without waiting.
+priv const TIP_WARMTH: f64 = 300.0
+
+pub struct TipStyle {
+    /// Milliseconds before it shows.
+    pub delay: f64 = 0.0
+    /// Wide enough for a sentence.
+    pub long: bool = false
+    pub side: Side = .Below
+    pub align: Align = .Center
+}
+
+/// Explains the control described last while the pointer rests on it, or while it has the keyboard's focus.
+pub fn Ui.tooltip(mut ui: Ui, words: str, t: TipStyle = TipStyle {}) {
+    let id = ui.last
+    if words.is_empty() { return }
+    ui.tips.push(Tip { id, delay: t.delay })
+    if ui.tip_shown != id { return }
+    let em = 13.0 * 0.5
+    let look = Style { base: Look { fill: raster.Color.BLACK, ink: raster.Color.WHITE }, radii: raster.Radii.all(6.0) }
+    let b = Box {
+        key: "tooltip"
+        pad: Pad.all(8.0)
+        min_w: 10.0 * em + 16.0
+        max_w: (if t.long { 50.0 } else { 15.0 }) * em + 16.0
+        style: .Some(look)
+        role: .Tooltip
+        name: words.clone()
+    }
+    let open = true
+    let f = Float { anchor: id, side: t.side, align: t.align, gap: 5.0, margin: 5.0, z: 9, dismiss: false, focus: false }
+    ui.float(mut open, f, b) { ui => ui.text(words, size: 13.0, weight: .Medium, line: 19.5, wrap: true, align: .Center, is_hidden: true) }
+    ui.last = id
+}
+
+/// Starts or stops waiting for a tooltip after the hovered or focused control changed.
+fn Ui.aim_tip(mut ui: Ui) {
+    let next: Option<Tip> = .None
+    for t in ui.tips {
+        if has_id(ui.hover, t.id) || ui.is_focus_visible && ui.focus == t.id { next = .Some(t) }
+    }
+    let to = if next is .Some(t) { t.id } else { 0 }
+    if to == ui.tip_shown && to != 0 { return }
+    if ui.tip_shown != 0 {
+        ui.tip_shown = 0
+        ui.warm_until = ui.now + TIP_WARMTH
+        ui.is_dirty = true
+    }
+    if to == ui.tip_next { return }
+    ui.tip_next = to
+    let t = next ?? return
+    ui.tip_due = if ui.now < ui.warm_until { ui.now } else { ui.now + t.delay }
+    if ui.tip_due <= ui.now {
+        ui.tip_shown = to
+        ui.tip_next = 0
+        ui.is_dirty = true
+    }
+}
+
+fn Ui.hide_tip(mut ui: Ui) {
+    ui.tip_next = 0
+    if ui.tip_shown == 0 { return }
+    ui.tip_shown = 0
+    ui.is_dirty = true
+}

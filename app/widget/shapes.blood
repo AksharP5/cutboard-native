@@ -3,18 +3,18 @@ namespace widget
 
 /// A `Type` with nothing left open.
 @derive(Copy, Eq)
-priv struct Setting { family: u32, size: f64, weight: Weight, line: f64, spacing: f64 }
+struct Setting { family: u32, size: f64, weight: Weight, line: f64, spacing: f64 }
 
-priv struct SetLine {
+struct SetLine {
     /// The bytes of the text it shows.
     from: u64
     to: u64
-    layout: LineLayout
+    layout: typeface.LineLayout
 }
 
-priv struct Block { lines: Vec<SetLine>, setting: Setting, width: f64, key: u64, used: u32 }
+struct Block { lines: Vec<SetLine>, setting: Setting, width: f64, key: u64, used: u32 }
 
-priv struct Shapes { blocks: Vec<Block> = [], ids: Ids = Ids {}, frame: u32 = 1 }
+struct Shapes { blocks: Vec<Block> = [], ids: Ids = Ids {}, frame: u32 = 1 }
 
 priv const MOST_BLOCKS: u64 = 4096
 
@@ -47,19 +47,19 @@ priv fn baseline(s: Setting) -> f64 {
     (s.line - up - down) / 2.0 + up
 }
 
-priv fn Ui.set_font(ui: Ui, t: Type) -> Setting {
+fn Ui.set_font(ui: Ui, t: Type) -> Setting {
     let family = if t.family == 0 { ui.font } else { t.family }
     let line = if t.line > 0.0 { t.line } else { normal_line(family, t.size) }
     Setting { family, size: t.size, weight: t.weight, line, spacing: t.spacing }
 }
 
-priv fn Shapes.clear(mut s: Shapes) {
+fn Shapes.clear(mut s: Shapes) {
     s.blocks.clear()
     s.ids.clear()
 }
 
 /// Forgets what the last layout did not use, once there is much of it. Every index is void afterwards.
-priv fn Shapes.sweep(mut s: Shapes) {
+fn Shapes.sweep(mut s: Shapes) {
     s.frame += 1
     if s.blocks.len() < MOST_BLOCKS { return }
     let frame = s.frame
@@ -69,20 +69,20 @@ priv fn Shapes.sweep(mut s: Shapes) {
 }
 
 priv fn block_key(text: str, set: Setting, kind: u64, width: f64) -> u64 {
-    let bits = std.f64.to_bits(set.size) ^ (std.f64.to_bits(set.spacing) *% 31) ^ (std.f64.to_bits(set.line) *% 1021)
+    let bits = std.f64.to_bits(set.size) ^ std.f64.to_bits(set.spacing).wrapping_mul(31) ^ std.f64.to_bits(set.line).wrapping_mul(1021)
     let look = (set.family.to_u64() << 8) | (match set.weight { .Regular => 0, .Medium => 1, .SemiBold => 2, .Bold => 3 })
-    let rest = std.hash.mix64(bits ^ (look << 20) ^ kind) ^ std.hash.mix64(std.f64.to_bits(width) +% kind)
+    let rest = std.hash.mix64(bits ^ (look << 20) ^ kind) ^ std.hash.mix64(std.f64.to_bits(width).wrapping_add(kind))
     let key = std.hash.wyhash(text, rest)
     if key == 0 { 1 } else { key }
 }
 
-priv fn Shapes.find(mut s: Shapes, key: u64) -> Option<u32> {
+fn Shapes.find(mut s: Shapes, key: u64) -> Option<u32> {
     let at = s.ids.get(key)?
     s.blocks[at.to_u64()].used = s.frame
     .Some(at)
 }
 
-priv fn Shapes.add(mut s: Shapes, key: u64, setting: Setting, move lines: Vec<SetLine>) -> u32 {
+fn Shapes.add(mut s: Shapes, key: u64, setting: Setting, move lines: Vec<SetLine>) -> u32 {
     let width: f64 = 0.0
     for line in lines { width = std.num.max(width, line.layout.width) }
     let at = s.blocks.len().to_u32()
@@ -94,7 +94,7 @@ priv fn Shapes.add(mut s: Shapes, key: u64, setting: Setting, move lines: Vec<Se
 /// One line, with letter spacing.
 priv fn set_line(mut fonts: typeface.Fonts, text: str, from: u64, to: u64, set: Setting) -> SetLine {
     let words = text[from..to]
-    let layout = layout_line(mut fonts, words, typeface.Font { family: set.family, size: set.size }, typeface.is_rtl(words))
+    let layout = typeface.layout_line(mut fonts, words, typeface.Font { family: set.family, size: set.size }, typeface.is_rtl(words))
     if set.spacing != 0.0 {
         let gone: f64 = 0.0
         for g in mut layout.graphemes {
@@ -115,7 +115,7 @@ priv fn set_line(mut fonts: typeface.Fonts, text: str, from: u64, to: u64, set: 
 }
 
 /// The text on the lines it has itself.
-priv fn Shapes.plain(mut s: Shapes, mut fonts: typeface.Fonts, text: str, set: Setting) -> u32 {
+fn Shapes.plain(mut s: Shapes, mut fonts: typeface.Fonts, text: str, set: Setting) -> u32 {
     let key = block_key(text, set, 0, 0.0)
     if s.find(key) is .Some(at) { return at }
     let lines: Vec<SetLine> = []
@@ -129,7 +129,7 @@ priv fn Shapes.plain(mut s: Shapes, mut fonts: typeface.Fonts, text: str, set: S
     s.add(key, set, move lines)
 }
 
-priv fn Shapes.widest(mut s: Shapes, mut fonts: typeface.Fonts, text: str, set: Setting) -> f64 {
+fn Shapes.widest(mut s: Shapes, mut fonts: typeface.Fonts, text: str, set: Setting) -> f64 {
     let at = s.plain(mut fonts, text, set)
     s.blocks[at.to_u64()].width
 }
@@ -137,18 +137,14 @@ priv fn Shapes.widest(mut s: Shapes, mut fonts: typeface.Fonts, text: str, set: 
 /// Tolerance for a text in a box that was sized for it.
 priv const SLACK: f64 = 0.01
 
-priv fn Shapes.block(mut s: Shapes, mut fonts: typeface.Fonts, text: str, set: Setting, overflow: Overflow, width: f64) -> u32 {
+fn Shapes.block(mut s: Shapes, mut fonts: typeface.Fonts, text: str, set: Setting, overflow: Overflow, width: f64) -> u32 {
     let plain = s.plain(mut fonts, text, set)
     if overflow is .Clip || s.blocks[plain.to_u64()].width <= width + SLACK { return plain }
     let key = block_key(text, set, if overflow is .Wrap { 1 } else { 2 }, width)
     if s.find(key) is .Some(at) { return at }
     let lines: Vec<SetLine> = []
     if overflow is .Wrap {
-        let font = typeface.Font { family: set.family, size: set.size }
-        for line in typeface.get_wrapped_text_lines(mut fonts, text, font, std.num.max(width, 1.0)) {
-            lines.push(set_line(mut fonts, text, line.start, line.end, set))
-        }
-        return s.add(key, set, move lines)
+        return s.add(key, set, wrap_lines(mut fonts, text, set, width))
     }
     let mark = set_line(mut fonts, "\u{2026}", 0, 3, set).layout.width
     for i in 0..s.blocks[plain.to_u64()].lines.len() {
@@ -171,8 +167,21 @@ priv fn Shapes.block(mut s: Shapes, mut fonts: typeface.Fonts, text: str, set: S
     s.add(key, set, move lines)
 }
 
+/// The lines a text takes in a width.
+priv fn wrap_lines(mut fonts: typeface.Fonts, text: str, set: Setting, width: f64) -> Vec<SetLine> {
+    let lines: Vec<SetLine> = []
+    let font = typeface.Font { family: set.family, size: set.size }
+    // A copy, or the lines seem to borrow `text`.
+    let words = text.clone()
+    for line in typeface.get_wrapped_text_lines(mut fonts, words, font, std.num.max(width, 1.0)) {
+        lines.push(set_line(mut fonts, text, line.start, line.end, set))
+    }
+    if lines.is_empty() { lines.push(set_line(mut fonts, text, 0, 0, set)) }
+    lines
+}
+
 @inline
-priv fn Shapes.height(s: Shapes, block: u32) -> f64 {
+fn Shapes.height(s: Shapes, block: u32) -> f64 {
     let b = s.blocks[block.to_u64()]
     b.lines.len().to_f64() * b.setting.line
 }

@@ -9,7 +9,7 @@
 /// control has the focus, how far a list is scrolled, the text being edited.
 namespace widget
 
-priv struct Open { at: u32, children: u32, scope: u64 }
+struct Open { at: u32, children: u32, scope: u64 }
 
 /// Sizes that upstream changes with the kind of screen.
 @derive(Copy, Eq)
@@ -65,6 +65,7 @@ pub struct Ui {
     priv places: Vec<Place> = []
     /// The floating boxes, back to front.
     priv floats: Vec<u32> = []
+    priv opened: Vec<Standing> = []
     priv old_places: Vec<Place> = []
     priv scratch: Vec<Share> = []
     priv damage: Vec<geo.Bounds> = []
@@ -90,6 +91,10 @@ pub struct Ui {
     priv eases: Vec<Ease> = []
     priv fields: Vec<Field> = []
     priv requests: Vec<Request> = []
+    priv tips: Vec<Tip> = []
+    priv tip_next: u64 = 0
+    priv tip_due: f64 = 0.0
+    priv tip_shown: u64 = 0
     priv warm_until: f64 = std.f64.NEG_INFINITY
     priv typed: str = ""
     priv typed_until: f64 = std.f64.NEG_INFINITY
@@ -133,7 +138,7 @@ pub fn Ui.frame(mut ui: Ui, screen: Screen, now: f64, mut fonts: typeface.Fonts,
     ui.is_dirty = false
 }
 
-priv fn Ui.describe_once(mut ui: Ui, describe: (mut Ui) -> ()) {
+fn Ui.describe_once(mut ui: Ui, describe: (mut Ui) -> ()) {
     if ui.is_settled {
         std.mem.swap(mut ui.nodes, mut ui.old_nodes)
         std.mem.swap(mut ui.styles, mut ui.old_styles)
@@ -148,11 +153,14 @@ priv fn Ui.describe_once(mut ui: Ui, describe: (mut Ui) -> ()) {
     ui.drawings.clear()
     ui.bindings.clear()
     ui.floats.clear()
+    ui.opened.clear()
+    ui.tips.clear()
     ui.watched.clear()
     ui.ids.clear()
     ui.open.clear()
     ui.was_heard = false
     for timer in mut ui.timers { timer.is_wanted = false }
+    for field in mut ui.fields { field.is_wanted = false }
     let flow = Flow { w: .Px(ui.screen.w), h: .Px(ui.screen.h), align: .Stretch }
     ui.nodes.push(Node { id: 1, parent: NOBODY, flow })
     ui.ids.set(1, 0)
@@ -165,7 +173,7 @@ priv fn Ui.describe_once(mut ui: Ui, describe: (mut Ui) -> ()) {
 // Building
 
 /// The id a child of the open box gets for `key`, or for its place among its siblings when that is empty.
-priv fn Ui.make_id(mut ui: Ui, key: str) -> u64 {
+fn Ui.make_id(mut ui: Ui, key: str) -> u64 {
     let last = ui.open.len() - 1
     let id = if key.is_empty() {
         ui.open[last].children += 1
@@ -173,7 +181,7 @@ priv fn Ui.make_id(mut ui: Ui, key: str) -> u64 {
     } else {
         std.hash.wyhash(key, ui.open[last].scope)
     }
-    while ui.ids.get(id) is .Some(_) { id = std.hash.mix64(id +% 0x9e37_79b9) }
+    while ui.ids.get(id) is .Some(_) { id = std.hash.mix64(id.wrapping_add(0x9e37_79b9)) }
     id
 }
 
@@ -183,16 +191,16 @@ pub fn Ui.id(ui: Ui, key: str) -> u64 { std.hash.wyhash(key, ui.open[ui.open.len
 /// The id of what was described last: a control just returned from, or the container just closed.
 pub fn Ui.last(ui: Ui) -> u64 { ui.last }
 
-priv fn Ui.say(mut ui: Ui, words: str) -> Span {
+fn Ui.say(mut ui: Ui, words: str) -> Span {
     let from = ui.words.len().to_u32()
-    ui.words.push_str(words)
+    ui.words.push(words)
     Span { from, to: ui.words.len().to_u32() }
 }
 
 @inline
-priv fn Ui.said(ui: Ui, span: Span) -> view str { ui.words[span.from.to_u64()..span.to.to_u64()] }
+fn Ui.said(ui: Ui, span: Span) -> view str { ui.words[span.from.to_u64()..span.to.to_u64()] }
 
-priv fn Ui.push(mut ui: Ui, move node: Node) -> u32 {
+fn Ui.push(mut ui: Ui, move node: Node) -> u32 {
     let at = ui.nodes.len().to_u32()
     let parent = ui.open[ui.open.len() - 1].at
     let owner = if node.has(PRESSABLE | FOCUSABLE) { at } else { ui.nodes[parent.to_u64()].owner }
@@ -202,7 +210,7 @@ priv fn Ui.push(mut ui: Ui, move node: Node) -> u32 {
     at
 }
 
-priv fn Ui.push_style(mut ui: Ui, style: Style) -> u32 {
+fn Ui.push_style(mut ui: Ui, style: Style) -> u32 {
     ui.styles.push(style)
     ui.styles.len().to_u32() - 1
 }
@@ -230,7 +238,7 @@ priv fn flow_of(b: Box, axis: Axis) -> Flow {
 }
 
 /// Opens a box; everything up to `finish` goes inside it.
-priv fn Ui.begin(mut ui: Ui, b: Box, axis: Axis, flags: u32) -> u32 {
+fn Ui.begin(mut ui: Ui, b: Box, axis: Axis, flags: u32) -> u32 {
     let id = ui.make_id(b.key)
     let name = ui.say(b.name)
     let flags = flags | (if b.clip { CLIPS } else { 0 }) | (if b.is_solid { SOLID } else { 0 })
@@ -252,7 +260,7 @@ priv fn Ui.begin(mut ui: Ui, b: Box, axis: Axis, flags: u32) -> u32 {
     at
 }
 
-priv fn Ui.finish(mut ui: Ui) {
+fn Ui.finish(mut ui: Ui) {
     let at = (ui.open.pop() ?? Open { at: 0, children: 0, scope: 1 }).at.to_u64()
     ui.nodes[at].end = ui.nodes.len().to_u32()
     ui.last = ui.nodes[at].id
@@ -362,14 +370,16 @@ pub fn Ui.picture(mut ui: Ui, list: u32, w: f64, h: f64, x: f64, y: f64, scale: 
 }
 
 /// An image of the `raster.ImageStore` that the painted list is rendered with, stretched over `w` by `h`.
-pub fn Ui.image(mut ui: Ui, image: u32, w: f64, h: f64, name: str) {
+pub fn Ui.image(mut ui: Ui, images: raster.ImageStore, image: u32, w: f64, h: f64, name: str) {
     let id = ui.make_id("")
     let name = ui.say(name)
-    let _ = ui.push(Node { id, parent: 0, what: .Image(image), flow: Flow { w: .Px(w), h: .Px(h) }, role: .Image, name })
+    let (pixels_w, pixels_h) = images.size(image)
+    let what: What = .Image { id: image, w: pixels_w, h: pixels_h }
+    let _ = ui.push(Node { id, parent: 0, what, flow: Flow { w: .Px(w), h: .Px(h) }, role: .Image, name })
 }
 
 /// Commands a `draw` recorded, and the version of what they show.
-priv struct Drawing { version: u64, list: raster.List }
+struct Drawing { version: u64, list: raster.List }
 
 /// A box the caller paints, from its own top left. `version` is a hash of whatever the drawing depends on: the box is
 /// repainted when that changes.
@@ -389,8 +399,73 @@ pub fn Ui.hole(mut ui: Ui, key: str, b: Box = Box {}) -> Option<geo.Bounds> {
     ui.rect(id)
 }
 
+/// Lays out what was described and finds what changed, or keeps the layout when nothing did.
+fn Ui.settle(mut ui: Ui, mut fonts: typeface.Fonts) {
+    ui.is_settled = true
+    if ui.must_layout || !ui.is_same() {
+        ui.must_layout = false
+        ui.layout(mut fonts)
+        ui.compare()
+    }
+    ui.settle_eases()
+    ui.settle_floats()
+    ui.settle_fields()
+    ui.refresh_hover()
+}
+
+fn Ui.is_same(ui: Ui) -> bool {
+    if ui.nodes.len() != ui.old_nodes.len() || ui.drawings.len() != ui.old_drawings.len() || ui.words != ui.old_words { return false }
+    for i in 0..ui.drawings.len() { if ui.drawings[i].version != ui.old_drawings[i].version { return false } }
+    ui.nodes == ui.old_nodes && ui.styles == ui.old_styles
+}
+
+/// Adds the rectangles of whatever looks different from the last layout to the damage.
+fn Ui.compare(mut ui: Ui) {
+    for i in 0..ui.nodes.len() {
+        let node = ui.nodes[i]
+        if node.what is .Box && node.style == NOBODY && !node.has(SCROLLS_X | SCROLLS_Y) { continue }
+        let j: u64 = if i < ui.old_nodes.len() && ui.old_nodes[i].id == node.id { i } else {
+            let at = ui.old_ids.get(node.id) ?? {
+                ui.touch(ui.places[i].reach)
+                continue
+            }
+            at.to_u64()
+        }
+        if j >= ui.old_places.len() {
+            ui.touch(ui.places[i].reach)
+            continue
+        }
+        let now = ui.places[i]
+        let old = ui.old_places[j]
+        let is_moved = now.x != old.x || now.y != old.y || now.w != old.w || now.h != old.h || now.clip != old.clip || now.layer != old.layer
+        if !is_moved && ui.is_alike(node, ui.old_nodes[j]) { continue }
+        ui.touch(old.reach)
+        ui.touch(now.reach)
+    }
+    for j in 0..ui.old_nodes.len() {
+        if j < ui.nodes.len() && ui.nodes[j].id == ui.old_nodes[j].id { continue }
+        if ui.ids.get(ui.old_nodes[j].id) is .None && j < ui.old_places.len() { ui.touch(ui.old_places[j].reach) }
+    }
+}
+
+/// Whether a node paints the same as it did.
+fn Ui.is_alike(ui: Ui, now: Node, old: Node) -> bool {
+    if now.flags != old.flags || now.ink != old.ink || (now.style == NOBODY) != (old.style == NOBODY) { return false }
+    if now.style != NOBODY && ui.styles[now.style.to_u64()] != ui.old_styles[old.style.to_u64()] { return false }
+    match now.what {
+        .Text { words, kind, overflow, align } => match old.what {
+            .Text { words: old_words, kind: old_kind, overflow: old_overflow, align: old_align } =>
+                kind == old_kind && overflow == old_overflow && align == old_align
+                    && ui.said(words) == ui.old_words[old_words.from.to_u64()..old_words.to.to_u64()]
+            _ => false
+        }
+        .Drawing(k) => if old.what is .Drawing(old_k) { ui.drawings[k.to_u64()].version == ui.old_drawings[old_k.to_u64()].version } else { false }
+        _ => now.what == old.what
+    }
+}
+
 /// Where the box was laid out last, in window coordinates.
 pub fn Ui.rect(ui: Ui, id: u64) -> Option<geo.Bounds> {
-    let at = (if ui.is_settled { ui.ids.get(id) } else { ui.old_ids.get(id) }) ?? return .None
+    let at = (if ui.is_settled { ui.ids.get(id) } else { ui.old_ids.get(id) })?
     .Some(ui.places[at.to_u64()].rect())
 }

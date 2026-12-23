@@ -5,7 +5,7 @@ namespace widget
 
 /// Where a node went, in window coordinates.
 @derive(Copy)
-priv struct Place {
+struct Place {
     x: f64 = 0.0
     y: f64 = 0.0
     w: f64 = 0.0
@@ -13,9 +13,6 @@ priv struct Place {
     /// The width its content asks for.
     want_w: f64 = 0.0
     want_h: f64 = 0.0
-    /// The size of the content of a scrolling box.
-    inner_w: f64 = 0.0
-    inner_h: f64 = 0.0
     /// What it may be seen through.
     clip: geo.Bounds = geo.Bounds {}
     /// What it and everything in it may paint.
@@ -27,11 +24,11 @@ priv struct Place {
 }
 
 @inline
-priv fn Place.rect(p: Place) -> geo.Bounds { geo.Bounds { x1: p.x, y1: p.y, x2: p.x + p.w, y2: p.y + p.h } }
+fn Place.rect(p: Place) -> geo.Bounds { geo.Bounds { x1: p.x, y1: p.y, x2: p.x + p.w, y2: p.y + p.h } }
 
 /// One child while the space along the axis is shared out.
 @derive(Copy)
-priv struct Share { at: u64, size: f64, grow: f64, min: f64, max: f64, is_shrinkable: bool, is_done: bool = false }
+struct Share { at: u64, size: f64, grow: f64, min: f64, max: f64, is_shrinkable: bool, is_done: bool = false }
 
 @inline
 priv fn clamp(n: f64, low: f64, high: f64) -> f64 { std.num.max(low, std.num.min(n, high)) }
@@ -70,15 +67,17 @@ priv fn share_out(mut shares: Vec<Share>, free: f64) {
 @inline
 priv fn is_in_flow(n: Node) -> bool { n.afloat is .None && n.flow.pin is .None }
 
-priv fn Ui.layout(mut ui: Ui, mut fonts: typeface.Fonts) {
+fn Ui.layout(mut ui: Ui, mut fonts: typeface.Fonts) {
     ui.shapes.sweep()
     std.mem.swap(mut ui.places, mut ui.old_places)
     ui.places.clear()
     for _ in 0..ui.nodes.len() { ui.places.push(Place {}) }
-    ui.want_widths(mut fonts)
+    let shapes = std.mem.replace(mut ui.shapes, Shapes {})
+    ui.want_widths(mut shapes, mut fonts)
     ui.places[0].w = ui.screen.w
     for i in 0..ui.nodes.len() { ui.give_widths(i) }
-    ui.want_heights(mut fonts)
+    ui.want_heights(mut shapes, mut fonts)
+    ui.shapes = move shapes
     ui.places[0].h = ui.screen.h
     ui.order_floats()
     ui.give_places(0)
@@ -87,13 +86,13 @@ priv fn Ui.layout(mut ui: Ui, mut fonts: typeface.Fonts) {
         ui.put_afloat(i)
         ui.give_places(i)
     }
-    ui.keep_scrolls()
     if ui.is_rtl { for p in mut ui.places { p.x = ui.screen.w - p.x - p.w } }
     ui.find_reach()
 }
 
-priv fn Ui.want_widths(mut ui: Ui, mut fonts: typeface.Fonts) {
-    for i in (0..ui.nodes.len()).rev() {
+fn Ui.want_widths(mut ui: Ui, mut shapes: Shapes, mut fonts: typeface.Fonts) {
+    for back in 0..ui.nodes.len() {
+        let i = ui.nodes.len() - 1 - back
         let node = ui.nodes[i]
         let flow = node.flow
         if flow.w is .Px(w) {
@@ -102,7 +101,7 @@ priv fn Ui.want_widths(mut ui: Ui, mut fonts: typeface.Fonts) {
         }
         let w: f64 = 0.0
         if node.what is .Text { words, kind, .. } {
-            w = ui.shapes.widest(mut fonts, ui.words[words.from.to_u64()..words.to.to_u64()], ui.set_font(kind))
+            w = shapes.widest(mut fonts, ui.said(words), ui.set_font(kind))
         } else {
             let count: f64 = 0.0
             let c = i + 1
@@ -122,7 +121,7 @@ priv fn Ui.want_widths(mut ui: Ui, mut fonts: typeface.Fonts) {
 }
 
 /// Sets the widths of the children of node `i`, whose own width is known.
-priv fn Ui.give_widths(mut ui: Ui, i: u64) {
+fn Ui.give_widths(mut ui: Ui, i: u64) {
     let node = ui.nodes[i]
     if node.end.to_u64() == i + 1 { return }
     let flow = node.flow
@@ -197,17 +196,18 @@ priv fn Ui.give_widths(mut ui: Ui, i: u64) {
     }
 }
 
-priv fn Ui.want_heights(mut ui: Ui, mut fonts: typeface.Fonts) {
-    for i in (0..ui.nodes.len()).rev() {
+fn Ui.want_heights(mut ui: Ui, mut shapes: Shapes, mut fonts: typeface.Fonts) {
+    for back in 0..ui.nodes.len() {
+        let i = ui.nodes.len() - 1 - back
         let node = ui.nodes[i]
         let flow = node.flow
         let h: f64 = 0.0
         if node.what is .Text { words, kind, overflow, .. } {
-            let block = ui.shapes.block(mut fonts, ui.words[words.from.to_u64()..words.to.to_u64()], ui.set_font(kind), overflow, ui.places[i].w)
+            let block = shapes.block(mut fonts, ui.said(words), ui.set_font(kind), overflow, ui.places[i].w)
             ui.places[i].text = block
-            h = ui.shapes.height(block)
-        } else if node.what is .Field(field) {
-            h = ui.field_height(mut fonts, field.to_u64(), ui.places[i].w)
+            h = shapes.height(block)
+        } else if node.what is .Field { .. } {
+            h = ui.field_height(mut fonts, i)
         } else {
             h = ui.want_height(i)
         }
@@ -217,7 +217,7 @@ priv fn Ui.want_heights(mut ui: Ui, mut fonts: typeface.Fonts) {
 }
 
 /// The height the children of node `i` add up to.
-priv fn Ui.want_height(ui: Ui, i: u64) -> f64 {
+fn Ui.want_height(ui: Ui, i: u64) -> f64 {
     let node = ui.nodes[i]
     let flow = node.flow
     let inner = ui.places[i].w - flow.pad.l - flow.pad.r
@@ -251,7 +251,7 @@ priv fn Ui.want_height(ui: Ui, i: u64) -> f64 {
 }
 
 /// Places everything inside node `root`, whose own place is known, except what floats.
-priv fn Ui.give_places(mut ui: Ui, root: u64) {
+fn Ui.give_places(mut ui: Ui, root: u64) {
     let i = root
     while i < ui.nodes[root].end.to_u64() {
         let node = ui.nodes[i]
@@ -264,13 +264,12 @@ priv fn Ui.give_places(mut ui: Ui, root: u64) {
     }
 }
 
-priv fn Ui.place_children(mut ui: Ui, i: u64) {
+fn Ui.place_children(mut ui: Ui, i: u64) {
     let node = ui.nodes[i]
     let flow = node.flow
     let own = ui.places[i]
-    let offset = if node.has(SCROLLS_X | SCROLLS_Y) { ui.scroll_offset(node.id) } else { geo.pt(0.0, 0.0) }
-    let left = own.x + flow.pad.l - offset.x
-    let top = own.y + flow.pad.t - offset.y
+    let left = own.x + flow.pad.l
+    let top = own.y + flow.pad.t
     let inner_w = own.w - flow.pad.l - flow.pad.r
     let inner_h = own.h - flow.pad.t - flow.pad.b
     match flow.axis {
@@ -346,7 +345,7 @@ priv fn spread(justify: Justify, free: f64, count: u64, gap: f64) -> (f64, f64) 
     }
 }
 
-priv fn Ui.place_column(mut ui: Ui, i: u64, left: f64, top: f64, inner_w: f64, inner_h: f64) {
+fn Ui.place_column(mut ui: Ui, i: u64, left: f64, top: f64, inner_w: f64, inner_h: f64) {
     let node = ui.nodes[i]
     let flow = node.flow
     ui.scratch.clear()
@@ -369,10 +368,7 @@ priv fn Ui.place_column(mut ui: Ui, i: u64, left: f64, top: f64, inner_w: f64, i
         }
         c = child.end.to_u64()
     }
-    if node.has(SCROLLS_Y) {
-        ui.places[i].inner_w = inner_w
-        ui.places[i].inner_h = used
-    }
+    let top = if node.has(SCROLLS_Y) { top - ui.settle_scroll(node.id, used + flow.pad.t + flow.pad.b, ui.places[i].h, false) } else { top }
     if !node.has(SCROLLS_Y) || used < inner_h {
         share_out(mut ui.scratch, inner_h - used)
         used = 0.0
@@ -391,12 +387,11 @@ priv fn Ui.place_column(mut ui: Ui, i: u64, left: f64, top: f64, inner_w: f64, i
     }
 }
 
-priv fn Ui.place_row(mut ui: Ui, i: u64, left: f64, top: f64, inner_w: f64, inner_h: f64) {
+fn Ui.place_row(mut ui: Ui, i: u64, left: f64, top: f64, inner_w: f64, inner_h: f64) {
     let node = ui.nodes[i]
     let flow = node.flow
     let y = top
     let c = i + 1
-    let widest: f64 = 0.0
     while c < node.end.to_u64() {
         // One line of the row: all of it, unless it wraps.
         ui.scratch.clear()
@@ -415,9 +410,9 @@ priv fn Ui.place_row(mut ui: Ui, i: u64, left: f64, top: f64, inner_w: f64, inne
             c = child.end.to_u64()
         }
         if !flow.is_wrapped { line = inner_h }
-        widest = std.num.max(widest, used)
         let (start, gap) = spread(flow.justify, inner_w - used, ui.scratch.len(), flow.gap)
         let x = left + start
+        if node.has(SCROLLS_X) { x -= ui.settle_scroll(node.id, used + flow.pad.l + flow.pad.r, ui.places[i].w, true) }
         for s in ui.scratch {
             let child = ui.nodes[s.at].flow
             let across = if child.align_self is .Auto { flow.align } else { child.align_self }
@@ -430,20 +425,16 @@ priv fn Ui.place_row(mut ui: Ui, i: u64, left: f64, top: f64, inner_w: f64, inne
         }
         y += line + flow.line_gap
     }
-    if node.has(SCROLLS_X) {
-        ui.places[i].inner_w = widest
-        ui.places[i].inner_h = inner_h
-    }
 }
 
 @inline
-priv fn Ui.border_of(ui: Ui, i: u64) -> f64 {
+fn Ui.border_of(ui: Ui, i: u64) -> f64 {
     let s = ui.nodes[i].style
     if s == NOBODY { 0.0 } else { ui.styles[s.to_u64()].border_width }
 }
 
 /// Finds what each node may be seen through and how far it and its children paint.
-priv fn Ui.find_reach(mut ui: Ui) {
+fn Ui.find_reach(mut ui: Ui) {
     let everything = geo.Bounds { x1: 0.0, y1: 0.0, x2: ui.screen.w, y2: ui.screen.h }
     let layer: u32 = 0
     for i in 0..ui.nodes.len() {
@@ -465,7 +456,8 @@ priv fn Ui.find_reach(mut ui: Ui) {
         let reach = if node.style == NOBODY { 0.0 } else { style_reach(ui.styles[node.style.to_u64()]) }
         ui.places[i].reach = overlap(ui.places[i].clip, geo.Bounds { x1: r.x1 - reach, y1: r.y1 - reach, x2: r.x2 + reach, y2: r.y2 + reach })
     }
-    for i in (1..ui.nodes.len()).rev() {
+    for back in 1..ui.nodes.len() {
+        let i = ui.nodes.len() - back
         let node = ui.nodes[i]
         if node.style != NOBODY {
             let by = style_drift(ui.styles[node.style.to_u64()])
