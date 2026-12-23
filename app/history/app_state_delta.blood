@@ -1,0 +1,282 @@
+/// The part of the editor's state that undo restores, and its changes. Port of `getObservedAppState` in
+/// `history/src/storeSnapshot.ts` and `AppStateDelta` in `history/src/delta.ts`.
+namespace history
+
+@derive(Eq, Show) pub struct ObservedLinearElement { pub element_id: str, pub is_editing: bool = false }
+
+/// `ObservedAppState`. Lists of ids are sets in the order they were filled. Field defaults are an empty snapshot's.
+pub struct ObservedAppState {
+    pub name: Option<str> = .None
+    pub view_background_color: str = "#ffffff"
+    pub editing_group_id: Option<str> = .None
+    pub selected_element_ids: Vec<str> = []
+    pub selected_group_ids: Vec<str> = []
+    pub selected_linear_element: Option<ObservedLinearElement> = .None
+    pub cropping_element_id: Option<str> = .None
+    pub active_locked_id: Option<str> = .None
+    pub locked_multi_selections: Vec<str> = []
+}
+
+pub const APP_NAME: u16 = 1
+pub const APP_VIEW_BACKGROUND_COLOR: u16 = 2
+pub const APP_EDITING_GROUP_ID: u16 = 4
+pub const APP_SELECTED_ELEMENT_IDS: u16 = 8
+pub const APP_SELECTED_GROUP_IDS: u16 = 16
+pub const APP_SELECTED_LINEAR_ELEMENT: u16 = 32
+pub const APP_CROPPING_ELEMENT_ID: u16 = 64
+pub const APP_ACTIVE_LOCKED_ID: u16 = 128
+pub const APP_LOCKED_MULTI_SELECTIONS: u16 = 256
+pub const APP_ALL: u16 = 511
+
+/// Some of the observed state: the fields whose `APP_*` bits are in `has`.
+pub struct AppPatch { pub has: u16 = 0, pub values: ObservedAppState = ObservedAppState {} }
+
+pub fn AppPatch.contains(p: AppPatch, key: u16) -> bool { (p.has & key) != 0 }
+
+pub fn observe(state: model.AppState) -> ObservedAppState {
+    ObservedAppState {
+        name: state.name.clone(),
+        view_background_color: state.view_background_color.clone(),
+        editing_group_id: state.editing_group_id.clone(),
+        selected_element_ids: state.selected_element_ids.items(),
+        selected_group_ids: state.selected_group_ids.items(),
+        selected_linear_element: observed_linear(state.selected_linear_element),
+        cropping_element_id: state.cropping_element_id.clone(),
+        active_locked_id: state.active_locked_id.clone(),
+        locked_multi_selections: state.locked_multi_selections.items(),
+    }
+}
+
+priv fn observed_linear(editor: Option<model.LinearElementEditor>) -> Option<ObservedLinearElement> {
+    if editor is .Some(e) {
+        .Some(ObservedLinearElement { element_id: e.element_id.clone(), is_editing: e.is_editing })
+    } else {
+        .None
+    }
+}
+
+@inline priv fn app_flag(differs: bool, key: u16) -> u16 { if differs { key } else { 0 } }
+
+priv fn lists(ids: [str], id: str) -> bool {
+    for x in ids {
+        if x == id { return true }
+    }
+    false
+}
+
+/// The ids of `a` that `b` does not have, sorted.
+priv fn ids_without(a: [str], b: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    if a.len() * b.len() <= 256 {
+        for id in a {
+            if !lists(b, id) { out.push(id.clone()) }
+        }
+    } else {
+        let others: Set<str> = Set.with_capacity(b.len())
+        for id in b { others.insert_str_view(id) }
+        for id in a {
+            if !others.contains(id) { out.push(id.clone()) }
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn same_ids(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return ids_without(a, b).is_empty() }
+    }
+    true
+}
+
+/// The observed fields that differ.
+pub fn differing_fields(a: ObservedAppState, b: ObservedAppState) -> u16 {
+    app_flag(a.name != b.name, APP_NAME)
+        | app_flag(a.view_background_color != b.view_background_color, APP_VIEW_BACKGROUND_COLOR)
+        | app_flag(a.editing_group_id != b.editing_group_id, APP_EDITING_GROUP_ID)
+        | app_flag(!same_ids(a.selected_element_ids, b.selected_element_ids), APP_SELECTED_ELEMENT_IDS)
+        | app_flag(!same_ids(a.selected_group_ids, b.selected_group_ids), APP_SELECTED_GROUP_IDS)
+        | app_flag(a.selected_linear_element != b.selected_linear_element, APP_SELECTED_LINEAR_ELEMENT)
+        | app_flag(a.cropping_element_id != b.cropping_element_id, APP_CROPPING_ELEMENT_ID)
+        | app_flag(a.active_locked_id != b.active_locked_id, APP_ACTIVE_LOCKED_ID)
+        | app_flag(!same_ids(a.locked_multi_selections, b.locked_multi_selections), APP_LOCKED_MULTI_SELECTIONS)
+}
+
+/// The fields of `values` named by `has`, and defaults for the rest.
+pub fn AppPatch.of(values: ObservedAppState, has: u16) -> AppPatch {
+    let out = AppPatch {}
+    out.set(AppPatch { has, values: values.clone() })
+    out
+}
+
+/// `{ ...p, ...other }`.
+priv fn AppPatch.set(mut p: AppPatch, move other: AppPatch) {
+    let AppPatch { has, values } = move other
+    write_fields(mut p.values, has, move values)
+    p.has |= has
+}
+
+priv fn write_fields(mut to: ObservedAppState, has: u16, move from: ObservedAppState) {
+    if (has & APP_NAME) != 0 { to.name = move from.name }
+    if (has & APP_VIEW_BACKGROUND_COLOR) != 0 { to.view_background_color = move from.view_background_color }
+    if (has & APP_EDITING_GROUP_ID) != 0 { to.editing_group_id = move from.editing_group_id }
+    if (has & APP_SELECTED_ELEMENT_IDS) != 0 { to.selected_element_ids = move from.selected_element_ids }
+    if (has & APP_SELECTED_GROUP_IDS) != 0 { to.selected_group_ids = move from.selected_group_ids }
+    if (has & APP_SELECTED_LINEAR_ELEMENT) != 0 { to.selected_linear_element = move from.selected_linear_element }
+    if (has & APP_CROPPING_ELEMENT_ID) != 0 { to.cropping_element_id = move from.cropping_element_id }
+    if (has & APP_ACTIVE_LOCKED_ID) != 0 { to.active_locked_id = move from.active_locked_id }
+    if (has & APP_LOCKED_MULTI_SELECTIONS) != 0 { to.locked_multi_selections = move from.locked_multi_selections }
+}
+
+/// Overwrites the fields of `state` that the patch has.
+pub fn AppPatch.write_to(move p: AppPatch, mut state: ObservedAppState) {
+    let AppPatch { has, values } = move p
+    write_fields(mut state, has, move values)
+}
+
+/// Both sides of a change to the observed state. Of the id sets, a side holds only the ids the other lacks.
+pub struct AppStateDelta { pub deleted: AppPatch = AppPatch {}, pub inserted: AppPatch = AppPatch {} }
+
+pub fn AppStateDelta.is_empty(d: AppStateDelta) -> bool { d.deleted.has == 0 && d.inserted.has == 0 }
+
+pub fn AppStateDelta.calculate(prev: ObservedAppState, next: ObservedAppState) -> AppStateDelta {
+    let has = differing_fields(prev, next)
+    let out = AppStateDelta { deleted: AppPatch.of(prev, has), inserted: AppPatch.of(next, has) }
+    keep_differences(mut out.deleted.values.selected_element_ids, mut out.inserted.values.selected_element_ids)
+    keep_differences(mut out.deleted.values.selected_group_ids, mut out.inserted.values.selected_group_ids)
+    keep_differences(mut out.deleted.values.locked_multi_selections, mut out.inserted.values.locked_multi_selections)
+    out
+}
+
+/// `Delta.diffObjects` for sets.
+priv fn keep_differences(mut deleted: Vec<str>, mut inserted: Vec<str>) {
+    let gone = ids_without(deleted, inserted)
+    inserted = ids_without(inserted, deleted)
+    deleted = move gone
+}
+
+pub fn AppStateDelta.inverse(move d: AppStateDelta) -> AppStateDelta {
+    let AppStateDelta { deleted, inserted } = move d
+    AppStateDelta { deleted: move inserted, inserted: move deleted }
+}
+
+priv fn union_ids(move a: Vec<str>, b: [str]) -> Vec<str> {
+    for id in ids_without(b, a) { a.push(id.clone()) }
+    a
+}
+
+/// `squash`: merges a later delta into this one. Id sets are united, anything else is overwritten.
+pub fn AppStateDelta.squash(mut d: AppStateDelta, move later: AppStateDelta) {
+    let AppStateDelta { deleted, inserted } = move later
+    squash_side(mut d.deleted, move deleted)
+    squash_side(mut d.inserted, move inserted)
+}
+
+priv fn squash_side(mut side: AppPatch, move later: AppPatch) {
+    later.values.selected_element_ids = union_ids(side.values.selected_element_ids.clone(), later.values.selected_element_ids)
+    later.values.selected_group_ids = union_ids(side.values.selected_group_ids.clone(), later.values.selected_group_ids)
+    later.values.locked_multi_selections =
+        union_ids(side.values.locked_multi_selections.clone(), later.values.locked_multi_selections)
+    side.set(move later)
+}
+
+/// `Delta.mergeObjects` for sets: takes out `deleted`, then adds `inserted`.
+priv fn merge_ids(mut ids: Set<str>, inserted: [str], deleted: [str]) {
+    if deleted.len() > 4 {
+        let gone: Set<str> = Set.with_capacity(deleted.len())
+        for id in deleted { gone.insert_str_view(id) }
+        ids.retain { id => !gone.contains(id) }
+    } else {
+        for id in deleted { ids.shift_remove(id) }
+    }
+    for id in inserted { ids.insert_str_view(id) }
+}
+
+/// Which of the groups in `ids` have a member that is not deleted.
+priv fn live_groups(scene: model.Scene, ids: Set<str>, editing: Option<str>) -> Set<str> {
+    let live: Set<str> = Set.new()
+    for i in 0..scene.elements.len() {
+        if scene.elements[i].is_deleted { continue }
+        for id in scene.elements[i].group_ids {
+            if ids.contains(id) || is_id(editing, id) { live.insert_str_view(id) }
+        }
+    }
+    live
+}
+
+priv fn is_id(id: Option<str>, other: str) -> bool { if id is .Some(x) { x == other } else { false } }
+
+/// The editor for a selected line that a delta brings back. Upstream's constructor moves a line whose first point
+/// is not (0, 0) there, and throws for an element without points, which cancels the whole change (`.Err`).
+priv fn restore_linear_editor(
+    mut scene: model.Scene,
+    wanted: ObservedLinearElement,
+) -> Option<model.LinearElementEditor> fails { NotLinear } {
+    let .Some(at) = scene.position(wanted.element_id) else { return .None }
+    if scene.elements[at].points.is_empty() { fail NotLinear {} }
+    let origin = scene.elements[at].points[0]
+    if !geo.points_equal(origin, geo.pt(0.0, 0.0)) {
+        let points = [geo.pt(p.x - origin.x, p.y - origin.y) for p in scene.elements[at].points]
+        let (x, y) = (scene.elements[at].x + origin.x, scene.elements[at].y + origin.y)
+        let update = model.ElementUpdate { x: .Some(x), y: .Some(y), points: .Some(move points) }
+        let _ = model.mutate_element(mut scene.elements[at], move update, mut scene.env)
+    }
+    .Some(model.LinearElementEditor.new(scene.elements[at], wanted.is_editing))
+}
+
+priv struct NotLinear {}
+
+/// `applyTo`: writes the inserted side into the editor's state, leaving out what refers to deleted elements.
+/// Returns whether that changed anything visible.
+pub fn AppStateDelta.apply(d: AppStateDelta, mut state: model.AppState, mut scene: model.Scene) -> bool {
+    let next = d.inserted.values
+    let restored: Option<model.LinearElementEditor> = .None
+    if next.selected_linear_element is .Some(wanted) {
+        restored = restore_linear_editor(mut scene, wanted) catch { NotLinear {} => { return false } }
+    }
+    let before = observe(state)
+    merge_ids(mut state.selected_element_ids, next.selected_element_ids, d.deleted.values.selected_element_ids)
+    merge_ids(mut state.selected_group_ids, next.selected_group_ids, d.deleted.values.selected_group_ids)
+    merge_ids(mut state.locked_multi_selections, next.locked_multi_selections, d.deleted.values.locked_multi_selections)
+    if d.inserted.contains(APP_NAME) { state.name = next.name.clone() }
+    if d.inserted.contains(APP_VIEW_BACKGROUND_COLOR) { state.view_background_color = next.view_background_color.clone() }
+    if d.inserted.contains(APP_EDITING_GROUP_ID) { state.editing_group_id = next.editing_group_id.clone() }
+    if d.inserted.contains(APP_CROPPING_ELEMENT_ID) { state.cropping_element_id = next.cropping_element_id.clone() }
+    if d.inserted.contains(APP_ACTIVE_LOCKED_ID) { state.active_locked_id = next.active_locked_id.clone() }
+    if d.inserted.contains(APP_SELECTED_LINEAR_ELEMENT) { state.selected_linear_element = move restored }
+    filter_invisible_changes(before, mut state, scene)
+}
+
+/// `filterInvisibleChanges`.
+priv fn filter_invisible_changes(before: ObservedAppState, mut state: model.AppState, scene: model.Scene) -> bool {
+    let changed = differing_fields(before, observe(state))
+    let visible = (changed & (APP_NAME | APP_VIEW_BACKGROUND_COLOR | APP_LOCKED_MULTI_SELECTIONS | APP_ACTIVE_LOCKED_ID)) != 0
+    let live: Set<str> = Set.new()
+    if (changed & (APP_EDITING_GROUP_ID | APP_SELECTED_GROUP_IDS)) != 0 {
+        live = live_groups(scene, state.selected_group_ids, state.editing_group_id)
+    }
+    if (changed & APP_SELECTED_ELEMENT_IDS) != 0 {
+        if state.selected_element_ids.is_empty() { visible = true }
+        state.selected_element_ids.retain { id => scene.get(id).is_some() }
+        if !state.selected_element_ids.is_empty() { visible = true }
+    }
+    if (changed & APP_SELECTED_GROUP_IDS) != 0 {
+        if state.selected_group_ids.is_empty() { visible = true }
+        state.selected_group_ids.retain { id => live.contains(id) }
+        if !state.selected_group_ids.is_empty() { visible = true }
+    }
+    if (changed & APP_CROPPING_ELEMENT_ID) != 0 {
+        let shown = if state.cropping_element_id is .Some(id) { scene.get(id).is_some() } else { true }
+        if shown { visible = true } else { state.cropping_element_id = .None }
+    }
+    if (changed & APP_EDITING_GROUP_ID) != 0 {
+        let shown = if state.editing_group_id is .Some(id) { live.contains(id) } else { true }
+        if shown { visible = true } else { state.editing_group_id = .None }
+    }
+    if (changed & APP_SELECTED_LINEAR_ELEMENT) != 0 {
+        let shown = if state.selected_linear_element is .Some(e) { scene.get(e.element_id).is_some() } else { true }
+        if shown { visible = true } else { state.selected_linear_element = .None }
+    }
+    visible
+}

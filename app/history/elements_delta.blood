@@ -1,0 +1,228 @@
+/// The changes between two sets of elements. Port of `ElementsDelta` in `history/src/delta.ts`, less `applyTo`,
+/// which is in `apply.blood`. Production behaviour: upstream's test-only invariant checks are left out.
+namespace history
+
+/// Both sides of a change. Undo and redo write `inserted`; `deleted` is what they replace.
+pub struct Delta { pub deleted: Patch, pub inserted: Patch }
+
+/// Which record of an `ElementsDelta` a change belongs to.
+@derive(Copy, Eq, Show) pub enum ChangeKind { Added, Removed, Updated }
+
+/// Changes by element id. An id is in one record only.
+pub struct ElementsDelta {
+    pub added: Map<str, Delta> = Map.new()
+    pub removed: Map<str, Delta> = Map.new()
+    pub updated: Map<str, Delta> = Map.new()
+}
+
+pub fn ElementsDelta.is_empty(d: ElementsDelta) -> bool {
+    d.added.is_empty() && d.removed.is_empty() && d.updated.is_empty()
+}
+
+pub fn ElementsDelta.len(d: ElementsDelta) -> u64 { d.added.len() + d.removed.len() + d.updated.len() }
+
+/// Swaps the sides of every change, so that what undid now redoes.
+pub fn ElementsDelta.inverse(move d: ElementsDelta) -> ElementsDelta {
+    let ElementsDelta { added, removed, updated } = move d
+    invert_all(mut added)
+    invert_all(mut removed)
+    invert_all(mut updated)
+    ElementsDelta { added: move removed, removed: move added, updated: move updated }
+}
+
+priv fn invert_all(mut changes: Map<str, Delta>) {
+    changes.for_each_mut { _, mut d => std.mem.swap(mut d.deleted, mut d.inserted) }
+}
+
+pub fn ElementsDelta.put(mut d: ElementsDelta, kind: ChangeKind, move id: str, move change: Delta) {
+    match kind {
+        .Added => d.added.insert(move id, move change)
+        .Removed => d.removed.insert(move id, move change)
+        .Updated => d.updated.insert(move id, move change)
+    }
+}
+
+/// A nonce other than `nonce`, for a version of an element that no one ever sees. Upstream draws a random one.
+@overflow(wrap)
+pub fn other_nonce(nonce: u32) -> u32 { (nonce * 1664525 + 1013904223) & 0x7fffffff }
+
+priv fn deletion_patch(version: u64, nonce: u32) -> Patch {
+    Patch {
+        has: key_bit(model.KEY_VERSION) | key_bit(model.KEY_VERSION_NONCE) | key_bit(model.KEY_IS_DELETED),
+        props: [.Version(version), .VersionNonce(nonce), .IsDeleted(true)],
+    }
+}
+
+/// The items of `a` that `b` does not have.
+priv fn bound_without(a: Option<Vec<model.BoundElement>>, b: Option<Vec<model.BoundElement>>) -> Vec<model.BoundElement> {
+    let out: Vec<model.BoundElement> = []
+    let .Some(items) = a else { return out }
+    for item in items {
+        let kept = if b is .Some(others) { others.contains(item) } else { false }
+        if !kept { out.push(item.clone()) }
+    }
+    out
+}
+
+priv fn extra_difference(from: model.Element, to: model.Element) -> Vec<ExtraChange> {
+    let out: Vec<ExtraChange> = []
+    for x in from.extra {
+        let before = read_extra(to, x.key)
+        if before != .Some(x.value.clone()) { out.push(ExtraChange { key: x.key.clone(), value: .Some(x.value.clone()) }) }
+    }
+    for x in to.extra {
+        if extra_position(from, x.key).is_none() { out.push(ExtraChange { key: x.key.clone(), value: .None }) }
+    }
+    out
+}
+
+priv fn set_stored(mut p: Patch, move value: Prop) {
+    let key = value.key()
+    for i in 0..p.props.len() {
+        if p.props[i].key() == key {
+            p.props[i] = move value
+            return
+        }
+    }
+}
+
+/// The change from an element that did not exist.
+pub fn creation(next: model.Element, default: model.Element) -> (ChangeKind, Delta) {
+    let deleted = deletion_patch(if next.version > 0 { next.version - 1 } else { 0 }, other_nonce(next.version_nonce))
+    let kind: ChangeKind = if next.is_deleted { .Updated } else { .Added }
+    (kind, Delta { deleted, inserted: Patch.whole(next, default) })
+}
+
+/// The change to an element that is gone.
+pub fn disappearance(prev: model.Element, default: model.Element) -> (ChangeKind, Delta) {
+    let kind: ChangeKind = if prev.is_deleted { .Updated } else { .Removed }
+    (kind, Delta { deleted: Patch.whole(prev, default), inserted: deletion_patch(prev.version + 1, other_nonce(prev.version_nonce)) })
+}
+
+/// The change between two versions of an element, or `.None` when they have the same nonce.
+pub fn change_between(prev: model.Element, next: model.Element) -> Option<(ChangeKind, Delta)> {
+    if prev.version_nonce == next.version_nonce { return .None }
+    let keys = diff_keys(prev, next) | nested_keys(prev, next) & ~key_bit(model.KEY_POINTS)
+    let removed: Vec<model.BoundElement> = []
+    let added: Vec<model.BoundElement> = []
+    if (keys & key_bit(model.KEY_BOUND_ELEMENTS)) != 0 {
+        removed = bound_without(prev.bound_elements, next.bound_elements)
+        added = bound_without(next.bound_elements, prev.bound_elements)
+        if removed.is_empty() && added.is_empty() { keys &= ~key_bit(model.KEY_BOUND_ELEMENTS) }
+    }
+    let change = Delta { deleted: Patch.of(prev, keys), inserted: Patch.of(next, keys) }
+    if (keys & key_bit(model.KEY_BOUND_ELEMENTS)) != 0 {
+        set_stored(mut change.deleted, .BoundElements(.Some(move removed)))
+        set_stored(mut change.inserted, .BoundElements(.Some(move added)))
+    }
+    if (keys & key_bit(model.KEY_EXTRA)) != 0 {
+        set_stored(mut change.deleted, .Extra(extra_difference(prev, next)))
+        set_stored(mut change.inserted, .Extra(extra_difference(next, prev)))
+    }
+    let kind: ChangeKind = if prev.is_deleted == next.is_deleted { .Updated } else if next.is_deleted { .Removed } else { .Added }
+    .Some((kind, move change))
+}
+
+/// `ElementsDelta.calculate`: the changes from one list of elements to another.
+pub fn ElementsDelta.calculate(prev: [model.Element], next: [model.Element]) -> ElementsDelta {
+    let out = ElementsDelta {}
+    let default = model.Element {}
+    let next_by_id: Map<str, u64> = Map.with_capacity(next.len())
+    for i in 0..next.len() { next_by_id.insert(next[i].id.clone(), i) }
+    let prev_by_id: Map<str, u64> = Map.with_capacity(prev.len())
+    for i in 0..prev.len() {
+        prev_by_id.insert(prev[i].id.clone(), i)
+        if next_by_id.contains(prev[i].id) { continue }
+        let (kind, change) = disappearance(prev[i], default)
+        out.put(kind, prev[i].id.clone(), move change)
+    }
+    for e in next {
+        if prev_by_id.lookup(e.id) is .Some(i) {
+            if change_between(prev[i], e) is .Some((kind, change)) { out.put(kind, e.id.clone(), move change) }
+            continue
+        }
+        let (kind, change) = creation(e, default)
+        out.put(kind, e.id.clone(), move change)
+    }
+    out
+}
+
+/// `mergeBoundElements`, for one side.
+priv fn union_bound(a: Patch, b: Patch) -> Vec<model.BoundElement> {
+    merge_bound_elements(a.bound_elements(), b.bound_elements(), [])
+}
+
+/// `prev` followed by `next`.
+priv fn merge_changes(prev: Delta, next: Delta) -> Delta {
+    let deleted = union_bound(prev.deleted, next.deleted)
+    let inserted = union_bound(prev.inserted, next.inserted)
+    let has_bound = !deleted.is_empty() || !inserted.is_empty()
+    Delta {
+        deleted: Patch.merge(prev.deleted, next.deleted, if has_bound { .Some(move deleted) } else { .None }),
+        inserted: Patch.merge(prev.inserted, next.inserted, if has_bound { .Some(move inserted) } else { .None }),
+    }
+}
+
+/// Appends `change`, which happened after everything in the delta.
+priv fn squash_one(mut d: ElementsDelta, kind: ChangeKind, move id: str, move change: Delta) {
+    let merged: Option<Delta> = .None
+    let was: ChangeKind = kind
+    if d.added.get_view(id) is .Some(prev) {
+        merged = .Some(merge_changes(prev, change))
+        was = .Added
+    } else if d.removed.get_view(id) is .Some(prev) {
+        merged = .Some(merge_changes(prev, change))
+        was = .Removed
+    } else if d.updated.get_view(id) is .Some(prev) {
+        merged = .Some(merge_changes(prev, change))
+        was = .Updated
+    }
+    match move merged {
+        .None => d.put(kind, move id, move change)
+        .Some(next) => {
+            let now = if kind is .Updated { was } else { kind }
+            if now != was {
+                match was {
+                    .Added => { let _ = d.added.shift_remove(id) }
+                    .Removed => { let _ = d.removed.shift_remove(id) }
+                    .Updated => { let _ = d.updated.shift_remove(id) }
+                }
+            }
+            d.put(now, move id, move next)
+        }
+    }
+}
+
+/// `squash`: merges a later delta into this one.
+pub fn ElementsDelta.squash(mut d: ElementsDelta, move later: ElementsDelta) {
+    let ElementsDelta { added, removed, updated } = move later
+    for (id, change) in move added.into_entries() { squash_one(mut d, .Added, move id, move change) }
+    for (id, change) in move removed.into_entries() { squash_one(mut d, .Removed, move id, move change) }
+    for (id, change) in move updated.into_entries() { squash_one(mut d, .Updated, move id, move change) }
+}
+
+/// `applyLatestChanges`: the same properties with the values they have now, read from `prev` for the deleted side
+/// and from `next` for the inserted one. Changes that no longer change anything are dropped, and the rest are filed
+/// again, as an element may have been deleted or restored since.
+pub fn ElementsDelta.apply_latest_changes(d: ElementsDelta, prev: Snapshot, next: model.Scene) -> ElementsDelta {
+    let out = ElementsDelta {}
+    refresh_all(d.added, prev, next, mut out)
+    refresh_all(d.removed, prev, next, mut out)
+    refresh_all(d.updated, prev, next, mut out)
+    out
+}
+
+priv fn refresh_all(changes: Map<str, Delta>, prev: Snapshot, next: model.Scene, mut out: ElementsDelta) {
+    changes.for_each { id, change =>
+        let latest = Delta {
+            deleted: if prev.get(id) is .Some(e) { change.deleted.refreshed(e) } else { change.deleted.clone() },
+            inserted: if next.get_any(id) is .Some(e) { change.inserted.refreshed(e) } else { change.inserted.clone() },
+        }
+        if latest.deleted.differs_within(latest.inserted) {
+            let was_deleted = latest.deleted.is_deleted()
+            let is_deleted = latest.inserted.is_deleted()
+            let kind: ChangeKind = if was_deleted == is_deleted { .Updated } else if is_deleted { .Removed } else { .Added }
+            out.put(kind, id.clone(), move latest)
+        }
+    }
+}

@@ -1,0 +1,343 @@
+/// What differs between two elements, and one side of such a difference. Port of the element half of
+/// `history/src/deltaBase.ts`.
+///
+/// Upstream compares one level deep: a list or object inside a property counts as different unless it is the same
+/// object. Snapshots are copies, so in `calculate` such properties always differ, and undo then writes them back
+/// even when nobody changed them. The `nested` rules below keep that.
+namespace history
+
+/// Upstream's `bindingProperties`.
+priv const BINDING_KEYS: u64 = key_bit(model.KEY_BOUND_ELEMENTS) | key_bit(model.KEY_FRAME_ID)
+    | key_bit(model.KEY_CONTAINER_ID) | key_bit(model.KEY_START_BINDING) | key_bit(model.KEY_END_BINDING)
+
+/// Keys whose value holds lists or objects. `KEY_POINTS` is compared by value when a delta is calculated.
+priv const NESTED_KEYS: u64 = key_bit(model.KEY_POINTS) | key_bit(model.KEY_START_BINDING)
+    | key_bit(model.KEY_END_BINDING) | key_bit(model.KEY_FIXED_SEGMENTS) | key_bit(model.KEY_CUSTOM_DATA)
+
+@inline priv fn flag(differs: bool, key: u8) -> u64 { if differs { key_bit(key) } else { 0 } }
+
+/// The keys whose values differ, by value. Never contains `KEY_ID`, `KEY_UPDATED` or `KEY_ORDER`.
+pub fn diff_keys(a: model.Element, b: model.Element) -> u64 {
+    let keys: u64 = flag(a.ty != b.ty, model.KEY_TYPE)
+        | flag(a.x != b.x, model.KEY_X)
+        | flag(a.y != b.y, model.KEY_Y)
+        | flag(a.width != b.width, model.KEY_WIDTH)
+        | flag(a.height != b.height, model.KEY_HEIGHT)
+        | flag(a.angle != b.angle, model.KEY_ANGLE)
+        | flag(a.stroke_color != b.stroke_color, model.KEY_STROKE_COLOR)
+        | flag(a.background_color != b.background_color, model.KEY_BACKGROUND_COLOR)
+        | flag(a.fill_style != b.fill_style, model.KEY_FILL_STYLE)
+        | flag(a.stroke_width != b.stroke_width, model.KEY_STROKE_WIDTH)
+        | flag(a.stroke_style != b.stroke_style, model.KEY_STROKE_STYLE)
+        | flag(a.roughness != b.roughness, model.KEY_ROUGHNESS)
+        | flag(a.opacity != b.opacity, model.KEY_OPACITY)
+        | flag(a.group_ids != b.group_ids, model.KEY_GROUP_IDS)
+        | flag(a.frame_id != b.frame_id, model.KEY_FRAME_ID)
+        | flag(a.index != b.index, model.KEY_INDEX)
+        | flag(a.roundness != b.roundness, model.KEY_ROUNDNESS)
+        | flag(a.seed != b.seed, model.KEY_SEED)
+        | flag(a.version != b.version, model.KEY_VERSION)
+        | flag(a.version_nonce != b.version_nonce, model.KEY_VERSION_NONCE)
+        | flag(a.is_deleted != b.is_deleted, model.KEY_IS_DELETED)
+        | flag(a.bound_elements != b.bound_elements, model.KEY_BOUND_ELEMENTS)
+        | flag(a.created != b.created, model.KEY_CREATED)
+        | flag(a.link != b.link, model.KEY_LINK)
+        | flag(a.locked != b.locked, model.KEY_LOCKED)
+        | flag(a.custom_data != b.custom_data, model.KEY_CUSTOM_DATA)
+        | flag(a.extra != b.extra, model.KEY_EXTRA)
+        | flag(a.raw_fields != b.raw_fields, KEY_RAW_FIELDS)
+    if a.ty is .Rectangle | .Diamond && b.ty is .Rectangle | .Diamond { return keys }
+    keys | diff_own_keys(a, b)
+}
+
+/// The keys that only some element types have.
+priv fn diff_own_keys(a: model.Element, b: model.Element) -> u64 {
+    let strokes = a.stroke_variability != b.stroke_variability || a.streamline != b.streamline
+    flag(a.base_height != b.base_height, model.KEY_BASE_HEIGHT)
+        | flag(a.arc != b.arc, model.KEY_ARC)
+        | flag(a.status != b.status, model.KEY_STATUS)
+        | flag(a.file_id != b.file_id, model.KEY_FILE_ID)
+        | flag(a.scale != b.scale, model.KEY_SCALE)
+        | flag(a.crop != b.crop, model.KEY_CROP)
+        | flag(a.name != b.name, model.KEY_NAME)
+        | flag(a.text != b.text, model.KEY_TEXT)
+        | flag(a.font_size != b.font_size, model.KEY_FONT_SIZE)
+        | flag(a.base_font_size != b.base_font_size, model.KEY_BASE_FONT_SIZE)
+        | flag(a.font_family != b.font_family, model.KEY_FONT_FAMILY)
+        | flag(a.text_align != b.text_align, model.KEY_TEXT_ALIGN)
+        | flag(a.vertical_align != b.vertical_align, model.KEY_VERTICAL_ALIGN)
+        | flag(a.container_id != b.container_id, model.KEY_CONTAINER_ID)
+        | flag(a.original_text != b.original_text, model.KEY_ORIGINAL_TEXT)
+        | flag(a.auto_resize != b.auto_resize, model.KEY_AUTO_RESIZE)
+        | flag(a.line_height != b.line_height, model.KEY_LINE_HEIGHT)
+        | flag(a.label_position != b.label_position, model.KEY_LABEL_POSITION)
+        | flag(a.points != b.points, model.KEY_POINTS)
+        | flag(a.start_binding != b.start_binding, model.KEY_START_BINDING)
+        | flag(a.end_binding != b.end_binding, model.KEY_END_BINDING)
+        | flag(a.start_arrowhead != b.start_arrowhead, model.KEY_START_ARROWHEAD)
+        | flag(a.end_arrowhead != b.end_arrowhead, model.KEY_END_ARROWHEAD)
+        | flag(a.polygon != b.polygon, model.KEY_POLYGON)
+        | flag(a.elbowed != b.elbowed, model.KEY_ELBOWED)
+        | flag(a.fixed_segments != b.fixed_segments, model.KEY_FIXED_SEGMENTS)
+        | flag(a.start_is_special != b.start_is_special, model.KEY_START_IS_SPECIAL)
+        | flag(a.end_is_special != b.end_is_special, model.KEY_END_IS_SPECIAL)
+        | flag(a.pressures != b.pressures, model.KEY_PRESSURES)
+        | flag(a.simulate_pressure != b.simulate_pressure, model.KEY_SIMULATE_PRESSURE)
+        | flag(strokes, model.KEY_STROKE_OPTIONS)
+}
+
+/// Whether the value holds a list or object that is not an empty list.
+priv fn holds_nested(v: std.json.Value) -> bool {
+    match v {
+        .List { items } => {
+            for i in 0..items.len() {
+                if is_nested(items.get(i)) { return true }
+            }
+            false
+        }
+        .Object { values, .. } => {
+            for i in 0..values.len() {
+                if is_nested(values.get(i)) { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn is_nested(v: std.json.Value) -> bool {
+    match v {
+        .List { items } => items.len() > 0
+        .Object { .. } => true
+        _ => false
+    }
+}
+
+/// The keys that hold something nested on both sides, which upstream finds different whatever the values are.
+pub fn nested_keys(a: model.Element, b: model.Element) -> u64 {
+    let segments = if a.fixed_segments is .Some(x) { if b.fixed_segments is .Some(y) { x.len() > 0 && y.len() > 0 } else { false } } else { false }
+    let custom = if a.custom_data is .Some(x) { if b.custom_data is .Some(y) { holds_nested(x) && holds_nested(y) } else { false } } else { false }
+    flag(a.points.len() > 0 && b.points.len() > 0, model.KEY_POINTS)
+        | flag(a.start_binding.is_some() && b.start_binding.is_some(), model.KEY_START_BINDING)
+        | flag(a.end_binding.is_some() && b.end_binding.is_some(), model.KEY_END_BINDING)
+        | flag(segments, model.KEY_FIXED_SEGMENTS)
+        | flag(custom, model.KEY_CUSTOM_DATA)
+}
+
+/// Every key an element of its type has, for a delta that carries the whole element.
+priv fn own_keys(e: model.Element) -> u64 {
+    let keys: u64 = 0
+    for i in 0..model.KEY_COUNT {
+        let key = i.to_u8()
+        if key != model.KEY_ID && key != model.KEY_UPDATED && model.key_belongs(key, e.ty) { keys |= key_bit(key) }
+    }
+    if e.custom_data.is_none() { keys &= ~key_bit(model.KEY_CUSTOM_DATA) }
+    if e.created.is_none() { keys &= ~key_bit(model.KEY_CREATED) }
+    if e.ty is .Arrow && !e.elbowed {
+        keys &= ~(key_bit(model.KEY_FIXED_SEGMENTS) | key_bit(model.KEY_START_IS_SPECIAL) | key_bit(model.KEY_END_IS_SPECIAL))
+    }
+    if e.extra.len() > 0 { keys |= key_bit(model.KEY_EXTRA) }
+    if e.raw_fields.len() > 0 { keys |= key_bit(KEY_RAW_FIELDS) }
+    if e.keys.len() > 0 { keys |= key_bit(KEY_ORDER) }
+    keys
+}
+
+/// Some properties of an element, in key order: upstream's `ElementPartial`. A key in `has` without an entry in
+/// `props` has the value of a default `Element`, which keeps deltas that carry whole elements small.
+pub struct Patch {
+    pub has: u64 = 0
+    pub props: Vec<Prop> = []
+}
+
+pub fn Patch.contains(p: Patch, key: u8) -> bool { (p.has & key_bit(key)) != 0 }
+
+pub fn Patch.is_empty(p: Patch) -> bool { p.has == 0 }
+
+/// The stored value; `.None` when the key is absent or has its default.
+pub fn Patch.stored(p: Patch, key: u8) -> Option<view Prop> {
+    for i in 0..p.props.len() {
+        if p.props[i].key() == key { return p.props.get_view(i) }
+    }
+    .None
+}
+
+/// The value, or `.None` when the patch does not have the key.
+pub fn Patch.get(p: Patch, key: u8) -> Option<Prop> {
+    if !p.contains(key) { return .None }
+    if p.stored(key) is .Some(v) { .Some(v.to_owned()) } else { .Some(read_prop(model.Element {}, key)) }
+}
+
+/// The properties of `e` named by `keys`.
+pub fn Patch.of(e: model.Element, keys: u64) -> Patch {
+    let out = Patch { has: keys, props: Vec.with_capacity(keys.popcount()) }
+    let left = keys
+    while left != 0 {
+        out.props.push(read_prop(e, left.trailing_zeros().to_u8()))
+        left &= left - 1
+    }
+    out
+}
+
+/// The whole element.
+pub fn Patch.whole(e: model.Element, default: model.Element) -> Patch {
+    let keys = own_keys(e)
+    let out = Patch.of(e, keys & (diff_keys(e, default) | key_bit(KEY_ORDER)))
+    out.has = keys
+    out
+}
+
+/// Whether the element is deleted according to the patch.
+pub fn Patch.is_deleted(p: Patch) -> bool { if p.stored(model.KEY_IS_DELETED) is .Some(.IsDeleted(v)) { v } else { false } }
+
+/// The bound elements it adds or removes.
+pub fn Patch.bound_elements(p: Patch) -> Vec<model.BoundElement> {
+    if p.stored(model.KEY_BOUND_ELEMENTS) is .Some(.BoundElements(.Some(items))) { return items.clone() }
+    []
+}
+
+/// Sets the properties named by both the patch and `keys`. Bound elements are left to `merge_bound_elements`.
+pub fn Patch.apply(p: Patch, mut e: model.Element, keys: u64) {
+    let wanted = p.has & keys & ~key_bit(model.KEY_BOUND_ELEMENTS)
+    let set: u64 = 0
+    for prop in p.props {
+        let bit = key_bit(prop.key())
+        set |= bit
+        if (wanted & bit) != 0 { write_prop(mut e, prop) }
+    }
+    let defaults = wanted & ~set
+    if defaults == 0 { return }
+    let default = model.Element {}
+    while defaults != 0 {
+        write_prop(mut e, read_prop(default, defaults.trailing_zeros().to_u8()))
+        defaults &= defaults - 1
+    }
+}
+
+priv fn union_extra(a: [ExtraChange], b: [ExtraChange]) -> Vec<ExtraChange> {
+    let out = a.to_vec()
+    for change in b {
+        let at: Option<u64> = .None
+        for i in 0..out.len() {
+            if out[i].key == change.key { at = .Some(i) }
+        }
+        if at is .Some(i) { out[i] = change.clone() } else { out.push(change.clone()) }
+    }
+    out
+}
+
+/// `{ ...a, ...b }`, with `bound` in place of either list of bound elements when given.
+pub fn Patch.merge(a: Patch, b: Patch, move bound: Option<Vec<model.BoundElement>>) -> Patch {
+    let has = a.has | b.has
+    if bound.is_some() { has |= key_bit(model.KEY_BOUND_ELEMENTS) }
+    let out = Patch { has, props: Vec.with_capacity(a.props.len() + b.props.len()) }
+    let i: u64 = 0
+    let j: u64 = 0
+    while has != 0 {
+        let key = has.trailing_zeros().to_u8()
+        has &= has - 1
+        let from_a = i < a.props.len() && a.props[i].key() == key
+        let from_b = j < b.props.len() && b.props[j].key() == key
+        if key == model.KEY_BOUND_ELEMENTS && bound.is_some() {
+            out.props.push(.BoundElements(std.mem.take(mut bound)))
+        } else if key == model.KEY_EXTRA && from_a && from_b {
+            out.props.push(.Extra(union_extra(extra_of(a.props[i]), extra_of(b.props[j]))))
+        } else if from_b {
+            out.props.push(b.props[j].clone())
+        } else if from_a && !b.contains(key) {
+            out.props.push(a.props[i].clone())
+        }
+        if from_a { i += 1 }
+        if from_b { j += 1 }
+    }
+    out
+}
+
+priv fn extra_of(p: Prop) -> Vec<ExtraChange> {
+    if p is .Extra(items) { return items.clone() }
+    []
+}
+
+/// The patch with the element's current values. The lists of bound elements hold only what was added or removed,
+/// so they stay.
+pub fn Patch.refreshed(p: Patch, e: model.Element) -> Patch {
+    let out = Patch { has: p.has, props: Vec.with_capacity(p.props.len()) }
+    let left = p.has
+    while left != 0 {
+        let key = left.trailing_zeros().to_u8()
+        left &= left - 1
+        match key {
+            model.KEY_BOUND_ELEMENTS => if p.stored(key) is .Some(v) { out.props.push(v.to_owned()) }
+            model.KEY_EXTRA => if p.stored(key) is .Some(.Extra(items)) {
+                out.props.push(.Extra([ExtraChange { key: x.key.clone(), value: read_extra(e, x.key) } for x in items]))
+            }
+            _ => out.props.push(read_prop(e, key))
+        }
+    }
+    out
+}
+
+/// Whether two values of one key differ the way upstream's one-level comparison sees it.
+priv fn props_differ(a: Prop, b: Prop) -> bool {
+    match a {
+        .Points(x) => if b is .Points(y) { x.len() > 0 || y.len() > 0 } else { true }
+        .StartBinding(.Some(_)) | .EndBinding(.Some(_)) => true
+        .FixedSegments(.Some(x)) => if b is .FixedSegments(.Some(y)) { x.len() > 0 || y.len() > 0 } else { true }
+        .BoundElements(.Some(x)) => if b is .BoundElements(.Some(y)) { x.len() > 0 || y.len() > 0 } else { true }
+        .CustomData(.Some(x)) => holds_nested(x) || a != b
+        _ => a != b
+    }
+}
+
+/// `Delta.isInnerDifferent`: whether a key that both have differs.
+pub fn Patch.differs_within(a: Patch, b: Patch) -> bool {
+    let shared = a.has & b.has
+    let i: u64 = 0
+    let j: u64 = 0
+    while shared != 0 {
+        let key = shared.trailing_zeros().to_u8()
+        shared &= shared - 1
+        while i < a.props.len() && a.props[i].key() < key { i += 1 }
+        while j < b.props.len() && b.props[j].key() < key { j += 1 }
+        let in_a = i < a.props.len() && a.props[i].key() == key
+        let in_b = j < b.props.len() && b.props[j].key() == key
+        if !in_a && !in_b { continue }
+        if in_a && in_b {
+            if props_differ(a.props[i], b.props[j]) { return true }
+            continue
+        }
+        let default = read_prop(model.Element {}, key)
+        if in_a && props_differ(a.props[i], default) || in_b && props_differ(default, b.props[j]) { return true }
+    }
+    false
+}
+
+/// `Delta.mergeArrays` by id: `current` without `removed`, then `added`. An id that is still there keeps its place.
+pub fn merge_bound_elements(
+    current: [model.BoundElement],
+    added: [model.BoundElement],
+    removed: [model.BoundElement],
+) -> Vec<model.BoundElement> {
+    let out: Vec<model.BoundElement> = []
+    for b in current {
+        if !lists_id(removed, b.id) { put_bound(mut out, b) }
+    }
+    for b in added { put_bound(mut out, b) }
+    out
+}
+
+priv fn put_bound(mut out: Vec<model.BoundElement>, b: model.BoundElement) {
+    for i in 0..out.len() {
+        if out[i].id == b.id {
+            out[i] = b.clone()
+            return
+        }
+    }
+    out.push(b.clone())
+}
+
+priv fn lists_id(items: [model.BoundElement], id: str) -> bool {
+    for b in items {
+        if b.id == id { return true }
+    }
+    false
+}

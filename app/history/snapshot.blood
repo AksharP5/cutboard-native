@@ -1,0 +1,144 @@
+/// The scene and observed state as the store last captured them. Port of `history/src/storeSnapshot.ts`.
+///
+/// Upstream keeps every version of an element and compares references. Here the editor changes elements in place, so
+/// the snapshot owns one copy of each element and finds changes by comparing versions along the scene's order. A
+/// commit reads two words per element that did not change and copies only those that did.
+namespace history
+
+/// An element the scene has in a newer version than the snapshot.
+@derive(Copy, Eq)
+pub struct Changed {
+    /// Its place in the snapshot, or `NOWHERE` when it is new.
+    pub slot: u64
+    /// Its position in the scene, or `NOWHERE` when the scene lost it.
+    pub position: u64
+}
+
+pub const NOWHERE: u64 = std.u64.MAX
+
+pub struct Snapshot {
+    /// In the order they were first captured; nothing is ever taken out.
+    priv elements: Vec<model.Element> = []
+    /// Its keys are the elements' ids in the same order.
+    priv slots: Map<str, u64> = Map.new()
+    priv versions: Vec<u64> = []
+    /// The slot of every scene position at the last capture, and the inverse. `NOWHERE` where there is none.
+    priv order: Vec<u64> = []
+    priv places: Vec<u64> = []
+    /// The next `order`, filled by `find_changes`.
+    priv trail: Vec<u64> = []
+    pub app_state: ObservedAppState = ObservedAppState {}
+}
+
+pub fn Snapshot.len(s: Snapshot) -> u64 { s.elements.len() }
+
+pub fn Snapshot.get(s: Snapshot, id: str) -> Option<view model.Element> {
+    if s.slots.index_of_opt(id) is .Some(slot) { s.elements.get_view(slot) } else { .None }
+}
+
+/// `detectChangedElements`: what the scene changed since it was captured, in the snapshot's order with new elements
+/// last. Images without a file yet are left out.
+pub fn Snapshot.find_changes(mut s: Snapshot, scene: model.Scene) -> Vec<Changed> {
+    let out: Vec<Changed> = []
+    let ids = s.slots.keys_view()
+    let known: u64 = 0
+    // Where in the last order the next element should be. Ids are only hashed where that order was broken.
+    let expected: u64 = 0
+    s.trail.clear()
+    for i in 0..scene.elements.len() {
+        let e = scene.elements[i]
+        let slot = if expected < s.order.len() { s.order[expected] } else { NOWHERE }
+        if slot == NOWHERE || ids[slot] != e.id {
+            slot = s.slots.index_of_opt(e.id) ?? NOWHERE
+            if slot != NOWHERE && s.places[slot] != NOWHERE { expected = s.places[slot] }
+        }
+        s.trail.push(slot)
+        if slot != NOWHERE {
+            known += 1
+            expected += 1
+            if s.versions[slot] >= e.version { continue }
+        }
+        if e.ty is .Image && !e.is_initialized_image() { continue }
+        out.push(Changed { slot, position: i })
+    }
+    if known < s.elements.len() { push_missing(s, mut out) }
+    if out.len() > 1 { out.sort_by { a, b => a.slot.cmp(b.slot) } }
+    out
+}
+
+/// The captured elements that the scene no longer has at all, less those that were deleted before.
+priv fn push_missing(s: Snapshot, mut out: Vec<Changed>) {
+    let seen = [false for _ in 0..s.elements.len()]
+    for slot in s.trail {
+        if slot != NOWHERE { seen[slot] = true }
+    }
+    for slot in 0..seen.len() {
+        if !seen[slot] && !s.elements[slot].is_deleted { out.push(Changed { slot, position: NOWHERE }) }
+    }
+}
+
+/// Replaces the captured copy of an element, or adds one. Returns its slot.
+priv fn put_element(mut s: Snapshot, slot: u64, move e: model.Element) -> u64 {
+    if slot != NOWHERE {
+        s.versions[slot] = e.version
+        s.elements[slot] = move e
+        return slot
+    }
+    let end = s.elements.len()
+    s.slots.insert(e.id.clone(), end)
+    s.versions.push(e.version)
+    s.places.push(NOWHERE)
+    s.elements.push(move e)
+    end
+}
+
+/// The captured element as deleted (`newElementWith(prevElement, { isDeleted: true })`).
+priv fn as_deleted(e: model.Element) -> model.Element {
+    let gone = e.clone()
+    gone.is_deleted = true
+    gone.version += 1
+    gone.version_nonce = other_nonce(e.version_nonce)
+    gone
+}
+
+/// The changes as a delta, before they are captured.
+pub fn Snapshot.delta_of(s: Snapshot, changes: [Changed], scene: model.Scene) -> ElementsDelta {
+    let out = ElementsDelta {}
+    if changes.is_empty() { return out }
+    let default = model.Element {}
+    for c in changes {
+        if c.slot == NOWHERE {
+            let e = scene.elements[c.position]
+            let (kind, change) = creation(e, default)
+            out.put(kind, e.id.clone(), move change)
+            continue
+        }
+        let prev = s.elements[c.slot]
+        let found = if c.position == NOWHERE {
+            change_between(prev, as_deleted(prev))
+        } else {
+            change_between(prev, scene.elements[c.position])
+        }
+        if move found is .Some((kind, change)) { out.put(kind, prev.id.clone(), move change) }
+    }
+    out
+}
+
+/// Copies the changes from the scene. They must come from the `find_changes` right before.
+pub fn Snapshot.capture(mut s: Snapshot, changes: [Changed], scene: model.Scene) {
+    for c in changes {
+        if c.position == NOWHERE {
+            let gone = as_deleted(s.elements[c.slot])
+            let _ = put_element(mut s, c.slot, move gone)
+            continue
+        }
+        let slot = put_element(mut s, c.slot, scene.elements[c.position].clone())
+        s.trail[c.position] = slot
+    }
+    if s.trail == s.order { return }
+    std.mem.swap(mut s.trail, mut s.order)
+    for i in 0..s.places.len() { s.places[i] = NOWHERE }
+    for i in 0..s.order.len() {
+        if s.order[i] != NOWHERE { s.places[s.order[i]] = i }
+    }
+}
