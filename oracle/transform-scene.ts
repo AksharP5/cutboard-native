@@ -83,6 +83,10 @@ export const complete = (e: AnyElement): AnyElement => {
 export function textScene(r: Rng, options: Options = {}) {
   const all = groupScene(r, { deleted: 0, ...options });
   for (const e of all) {
+    if (e.elbowed && e.points.length > 3 && r.next() < 0.5) {
+      const index = r.int(2, e.points.length - 2);
+      e.fixedSegments = [{ index, start: e.points[index - 1], end: e.points[index] }];
+    }
     if (e.type === "stickynote") {
       Object.assign(e, { baseHeight: r.pick([e.height, cut(e.height * r.range(0.4, 1))]), created: 1 });
     }
