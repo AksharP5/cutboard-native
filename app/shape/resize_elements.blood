@@ -1,0 +1,227 @@
+/// Resizing one element. Port of `transformElements`, `resizeSingleElement` and `resizeSingleTextElement` of
+/// `element/src/resizeElements.ts`.
+namespace shape
+
+/// Where the pointer is and what keys are held while a transform handle is dragged.
+@derive(Copy)
+pub struct TransformDrag {
+    pub handle: TransformHandle
+    /// Less the offset at which the handle was grabbed, and on the grid if there is one.
+    pub pointer: geo.Point
+    /// What several elements turn about.
+    pub center: geo.Point = geo.Point.ZERO
+    pub should_rotate_with_discrete_angle: bool = false
+    pub options: ResizeOptions = ResizeOptions {}
+}
+
+/// `transformElements`: resizes or turns the selection as its handle is dragged, with bound arrows and labels.
+/// `originals` are the selection as it was when the drag began. Returns whether there was something to do.
+pub fn transform_elements(
+    mut scene: model.Scene,
+    originals: Originals,
+    selected: [u64],
+    drag: TransformDrag,
+    mut fonts: typeface.Fonts,
+) -> bool {
+    if selected.len() == 0 { return false }
+    let labels: Vec<u64> = []
+    if selected.len() == 1 {
+        let i = selected[0]
+        if !(drag.handle is .Rotation) {
+            if originals.get(scene.elements[i].id) is .Some(original) {
+                let size = get_next_single_width_and_height_from_pointer(scene.elements[i], original, drag.handle, drag.pointer, drag.options)
+                resize_single_element(mut scene, originals, i, size, drag.handle, drag.options, mut fonts)
+            }
+        } else if !scene.elements[i].is_elbow_arrow() {
+            rotate_single_element(mut scene, i, drag.pointer, drag.should_rotate_with_discrete_angle)
+            update_bound_elements(mut scene, i, Set.new(), mut labels)
+        }
+        if scene.elements[i].ty is .Text { update_bound_elements(mut scene, i, Set.new(), mut labels) }
+    } else if drag.handle is .Rotation {
+        rotate_multiple_elements(mut scene, originals, selected, drag.pointer, drag.center, drag.should_rotate_with_discrete_angle, mut labels)
+    } else {
+        let (size, flip) = get_next_multiple_width_and_height_from_pointer(originals, drag.handle, drag.pointer, drag.options)
+        resize_multiple_elements(mut scene, originals, selected, drag.handle, MultipleResize { size: .Some(size), flip, options: drag.options }, mut fonts)
+    }
+    wrap_arrow_labels(mut scene, labels, mut fonts)
+    true
+}
+
+/// `measureFontSizeFromWidth`: the font size at which a text of `width` gets to `next_width`, unless that is too
+/// small to have.
+priv fn scaled_font_size(font_size: f64, width: f64, next_width: f64) -> Option<f64> {
+    let size = font_size * (next_width / width)
+    if size < model.MIN_FONT_SIZE { .None } else { .Some(size) }
+}
+
+/// The font size at which a label fills `container` as it now fills its own.
+priv fn label_font_size_in(label: model.Element, now: model.Element, container: model.Element) -> Option<f64> {
+    scaled_font_size(label.font_size, get_bound_text_max_width(now, label.font_size), get_bound_text_max_width(container, label.font_size))
+}
+
+/// `resizeSingleTextElement`: the corners and the top and bottom scale the font, and the left and right side wrap the
+/// text to a width that it keeps from then on.
+pub fn resize_single_text_element(
+    mut scene: model.Scene,
+    original: model.Element,
+    i: u64,
+    size: geo.Size,
+    handle: TransformHandle,
+    from_center: bool,
+    mut fonts: typeface.Fonts,
+) {
+    let e = scene.elements[i]
+    let options = ResizeOptions { should_resize_from_center: from_center }
+    let origin = geo.pt(original.x, original.y)
+    let from = geo.Size { width: original.width, height: original.height }
+    let height = size.height
+    // Follows the axis it grows most.
+    if handle.is_corner() { height = geo.js.max(height, size.width / original.width * original.height) }
+    let width = e.width * (height / e.height)
+    let now = e.width
+    if e.is_bound_to_container() {
+        if scene.get_container_element(e) is .Some(container) { now = get_bound_text_max_width(container, e.font_size) }
+    }
+    let font_size = scaled_font_size(e.font_size, now, width) ?? return
+    if handle.has_north() || handle.has_south() {
+        let at = get_resized_origin(origin, from, geo.Size { width, height }, original.angle, handle, options)
+        let update = model.ElementUpdate { font_size: .Some(font_size), width: .Some(width), height: .Some(height), x: .Some(at.x), y: .Some(at.y) }
+        scene.mutate(i, move update)
+        return
+    }
+    let font = fonts.font(e.font_family, e.font_size)
+    let to = geo.js.max(typeface.get_min_text_element_width(mut fonts, font), size.width)
+    let text = typeface.wrap_text(mut fonts, e.original_text, font, to.abs())
+    let metrics = typeface.measure_text(mut fonts, text, font, e.line_height)
+    let at = get_resized_origin(origin, from, geo.Size { width: to, height: metrics.height }, e.angle, handle, options)
+    let update = model.ElementUpdate {
+        width: .Some(to.abs())
+        height: .Some(metrics.height.abs())
+        x: .Some(at.x)
+        y: .Some(at.y)
+        text: .Some(move text)
+        auto_resize: .Some(false)
+    }
+    let _ = scene.mutate(i, move update)
+}
+
+/// The smallest a container may be made for its label to fit. Lines, and containers that scale their label, have none.
+priv fn smallest_size(e: model.Element, label: Option<view model.Element>, keeps_ratio: bool, mut fonts: typeface.Fonts) -> Option<geo.Size> {
+    if e.ty is .StickyNote {
+        let .Some(text) = label else { return .Some(geo.Size { width: model.STICKY_NOTE_MIN_SIZE, height: model.STICKY_NOTE_MIN_SIZE }) }
+        return .Some(get_sticky_note_min_size(text.base_font_size ?? text.font_size, text.font_family))
+    }
+    let text = label ?? return .None
+    if keeps_ratio { return .None }
+    let font = fonts.font(text.font_family, text.font_size)
+    .Some(geo.Size {
+        width: typeface.get_approx_min_line_width(mut fonts, font)
+        height: typeface.get_approx_min_line_height(text.font_size, text.line_height)
+    })
+}
+
+/// The sign, or `otherwise` for a zero or NaN, which have none.
+priv fn sign_or(x: f64, otherwise: f64) -> f64 { if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { otherwise } }
+
+/// `resizeSingleElement`: gives the element at `i` this size, below zero where it is dragged past its opposite side,
+/// with its label, and moves the arrows bound to it.
+pub fn resize_single_element(
+    mut scene: model.Scene,
+    originals: Originals,
+    i: u64,
+    size: geo.Size,
+    handle: TransformHandle,
+    options: ResizeOptions,
+    mut fonts: typeface.Fonts,
+) {
+    let original = originals.get(scene.elements[i].id) ?? return
+    let keeps_ratio = options.should_maintain_aspect_ratio
+    if scene.elements[i].ty is .Text && original.ty is .Text {
+        return resize_single_text_element(mut scene, original, i, size, handle, options.should_resize_from_center, mut fonts)
+    }
+    let flip_x = if size.width < 0.0 { -1.0 } else { 1.0 }
+    let flip_y = if size.height < 0.0 { -1.0 } else { 1.0 }
+    let width = size.width.abs()
+    let height = size.height.abs()
+
+    let is_note = scene.elements[i].ty is .StickyNote
+    let text = bound_text_position_in_scene(scene, i)
+    let label: Option<view model.Element> = if text is .Some(t) { scene.elements.get_view(t) } else { .None }
+    if smallest_size(scene.elements[i], label, keeps_ratio, mut fonts) is .Some(least) {
+        width = geo.js.max(width, least.width)
+        height = geo.js.max(height, least.height)
+        if keeps_ratio {
+            let scale = geo.js.max(width / original.width, height / original.height)
+            width = original.width * scale
+            height = original.height * scale
+        }
+    }
+    let label_size: Option<f64> = .None
+    if label is .Some(l) && !is_note {
+        if originals.get(l.id) is .Some(before) { label_size = .Some(before.font_size) }
+        if keeps_ratio {
+            label_size = .Some(label_font_size_in(l, scene.elements[i], sized(scene.elements[i], width, height)) ?? return)
+        }
+    }
+    width *= flip_x
+    height *= flip_y
+
+    let points = rescale_points_in_element(original, width, height, true)
+    let from = geo.Size { width: original.width, height: original.height }
+    let origin = geo.pt(original.x, original.y)
+    if original.is_linear() {
+        let b = get_element_bounds(original, originals.scene)
+        origin = geo.pt(b.x1, b.y1)
+    }
+    let at = get_resized_origin(origin, from, geo.Size { width, height }, original.angle, handle, options)
+    if original.is_linear() {
+        let list = std.mem.take(mut points) ?? []
+        let first = list[0]
+        at = at.add(geo.pt(original.x - origin.x, original.y - origin.y)).add(first)
+        for p in mut list { p = p.sub(first) }
+        points = .Some(move list)
+    }
+    if width < 0.0 { at.x += width }
+    if height < 0.0 { at.y += height }
+
+    if scene.elements[i].ty is .Image && original.ty is .Image {
+        let scale = geo.pt(sign_or(width, original.scale.x) * original.scale.x, sign_or(height, original.scale.y) * original.scale.y)
+        let _ = scene.mutate(i, model.ElementUpdate { scale: .Some(scale) })
+    }
+    if scene.elements[i].ty is .Arrow && keeps_ratio && text is .Some(t) {
+        let next = width.abs() / scene.elements[i].width * scene.elements[t].font_size
+        if next < model.MIN_FONT_SIZE { return }
+        label_size = .Some(next)
+    }
+    if width == 0.0 || height == 0.0 || !at.x.is_finite() || !at.y.is_finite() { return }
+
+    let update = model.ElementUpdate { x: .Some(at.x), y: .Some(at.y), width: .Some(width.abs()), height: .Some(height.abs()), points: move points }
+    let flip = Flip { x: width < 0.0, y: height < 0.0 }
+    if original.arc is .Some(arc) { update.arc = .Some(model.flip_ellipse_arc(arc, flip.x, flip.y)) }
+    if scene.elements[i].ty is .Arrow {
+        if scene.elements[i].start_binding.is_some() { let _ = unbind_binding_element(mut scene, i, .Start) }
+        // Upstream leaves the arrow listed on the element its end was bound to.
+        if scene.elements[i].end_binding.is_some() { update.end_binding = .Some(.None) }
+    }
+    mutate_element(mut scene, i, move update)
+
+    if is_note {
+        let original_label = originals.label_of(original)
+        let resize = StickyNoteResize { handle, proportional: keeps_ratio, from_center: options.should_resize_from_center }
+        let intent = get_sticky_note_resize_intent(scene.elements[i], original, original_label, resize)
+        lay_out_sticky_note(mut scene, i, text, intent, mut fonts)
+    } else {
+        if text is .Some(t) && label_size is .Some(font_size) { let _ = scene.mutate(t, model.ElementUpdate { font_size: .Some(font_size) }) }
+        let bind = BindTextResize {
+            handle: .Some(handle)
+            should_maintain_aspect_ratio: keeps_ratio
+            should_resize_from_center: options.should_resize_from_center
+            flip_by_y: flip_y < 0.0
+        }
+        handle_bind_text_resize(mut scene, i, bind, mut fonts)
+    }
+    if scene.elements[i].is_ellipse_arc() { flip_bindings_to_element(mut scene, i, flip, originals.scene.elements) }
+    let labels: Vec<u64> = []
+    update_bound_elements(mut scene, i, Set.new(), mut labels)
+    wrap_arrow_labels(mut scene, labels, mut fonts)
+}
