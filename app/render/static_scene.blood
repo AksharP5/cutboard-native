@@ -1,0 +1,481 @@
+/// Port of `excalidraw/renderer/staticScene.ts`, `renderNewElementScene.ts` and of `scene/Renderer.ts`, which picks what
+/// is on screen: the document as one display list, and what changed since the last one.
+namespace render
+
+/// What is drawn that is in neither the document nor the app state.
+pub struct SceneInput {
+    /// Device pixels per CSS pixel.
+    pub dpr: f64 = 1.0
+    /// The viewer's clock.
+    pub clock: shape.LocalTime = shape.LocalTime { now: 0.0 }
+    /// Under the eraser, but not erased yet.
+    pub pending_erasure: Set<str> = Set.new()
+    /// Embeddables whose link may be shown; the others get a label instead.
+    pub valid_embeds: Set<str> = Set.new()
+    /// The address of the drawing: links to elements under it get their own icon.
+    pub location: str = "https://excalidraw.com/"
+    /// Nodes a flowchart shortcut would create.
+    pub pending_flowchart_nodes: Vec<model.Element> = []
+}
+
+/// A drawing as it is on screen. Everything in world pixels.
+@derive(Copy, Eq)
+priv struct Item {
+    slot: u32
+    generation: u32
+    opacity: f64
+    world: geo.Affine
+    clip: Option<geo.Bounds>
+    gap: Option<geo.Bounds>
+    bounds: geo.Bounds
+}
+
+pub struct StaticScene {
+    /// The scene under the elements' cached drawings: draw it with `lists()` and `view()`.
+    pub list: raster.List = raster.List.new()
+    pub grid: PixelGrid = PixelGrid {}
+    /// Where the scene's origin is on the canvas, in whole device pixels.
+    pub scroll: geo.Point = geo.Point.ZERO
+    pub background: Option<raster.Color> = .None
+    /// Nothing of the last picture can be used again.
+    pub is_new: bool = true
+    priv width: u32 = 0
+    priv height: u32 = 0
+    priv drawings: Drawings = Drawings {}
+    priv bounds: shape.BoundsCache = shape.BoundsCache.new()
+    /// The bounds of every element in scene order, for finding the visible ones without touching the elements.
+    priv boxes: Vec<geo.Bounds> = []
+    priv boxes_key: Option<(u64, u64, u64, u32)> = .None
+    priv is_lost: bool = false
+    priv visible: Vec<u64> = []
+    priv items: Vec<Item> = []
+    priv shown: Vec<Item> = []
+    priv frame: u64 = 1
+    priv look: Look = Look {}
+    priv look_key: u64 = 0
+    priv look_epoch: u64 = 1
+}
+
+pub fn StaticScene.new() -> StaticScene { StaticScene {} }
+
+/// Call when another document is opened: positions and versions of the old one mean nothing in it.
+pub fn StaticScene.reset(mut s: StaticScene) { s = StaticScene.new() }
+
+/// How many drawings are on screen.
+pub fn StaticScene.drawn(s: StaticScene) -> u64 { s.items.len() }
+/// The picture of the last update was lost: the next one is all new.
+pub fn StaticScene.forget_picture(mut s: StaticScene) { s.is_lost = true }
+
+/// The drawings `list` refers to.
+pub fn StaticScene.lists(s: StaticScene) -> view raster.ListStore { s.drawings.lists }
+/// From `list` to the canvas.
+pub fn StaticScene.view(s: StaticScene) -> geo.Affine { geo.Affine.translation(s.scroll.x, s.scroll.y) }
+
+/// Further out than anything is drawn around an element's bounds, in scene units.
+priv const CULL_MARGIN: f64 = 128.0
+
+/// Composes the scene for the canvas size and scroll in `state`, and adds to `damage` what looks different than
+/// after the last call. When only the scroll changed that is nothing: the picture moves by the change of `scroll`.
+pub fn StaticScene.update(
+    mut s: StaticScene, scene: model.Scene, state: model.AppState, input: SceneInput, mut fonts: typeface.Fonts, mut images: ImageCache,
+    mut damage: Damage
+) needs { std.tasks.Tasks } {
+    s.frame += 1
+    let grid = PixelGrid { zoom: state.zoom, dpr: input.dpr, is_loose: state.should_cache_ignore_zoom }
+    let width = device_size(state.width, input.dpr)
+    let height = device_size(state.height, input.dpr)
+    let is_dark = state.theme is .Dark
+    let background = canvas_background(state.view_background_color, is_dark)
+    s.is_new = s.width != width || s.height != height || s.grid.k() != grid.k() || s.background != background || s.items.is_empty() || s.is_lost
+    s.is_lost = false
+    s.width = width
+    s.height = height
+    s.grid = grid
+    s.background = background
+    s.scroll = grid.scroll(state.scroll_x, state.scroll_y)
+    s.refresh_look(state, input, images, is_dark)
+
+    std.mem.swap(mut s.items, mut s.shown)
+    s.items.clear()
+    s.collect(scene, state, input, mut fonts, mut images)
+    s.compose()
+    if s.is_new { damage.add_all() } else { s.compare(mut damage) }
+    for i in 0..s.items.len() {
+        let slot = s.items[i].slot
+        s.drawings.slots[slot].frame = s.frame
+        s.drawings.slots[slot].order = i.to_u32()
+    }
+    let in_use = s.items.len()
+    s.drawings.trim(s.frame, in_use)
+}
+
+/// The bounds of all elements on the canvas as of the last update, but for the ones being drawn or typed.
+pub fn StaticScene.content_bounds(s: StaticScene, scene: model.Scene, state: model.AppState) -> Option<geo.Bounds> {
+    let none = scene.elements.len()
+    let drawn = if state.new_element is .Some(id) { scene.position(id) ?? none } else { none }
+    let typed = if state.editing_text_element is .Some(id) { scene.position(id) ?? none } else { none }
+    let all = NOWHERE
+    for i in 0..s.boxes.len() {
+        if i == drawn || i == typed { continue }
+        let b = s.boxes[i]
+        all = geo.Bounds { x1: std.num.min(all.x1, b.x1), y1: std.num.min(all.y1, b.y1), x2: std.num.max(all.x2, b.x2), y2: std.num.max(all.y2, b.y2) }
+    }
+    if all.x1 <= all.x2 { .Some(all) } else { .None }
+}
+
+/// The canvas size in device pixels for a size in CSS pixels.
+pub fn device_size(css: f64, dpr: f64) -> u32 { std.num.max(1.0f64, std.f64.floor(css * dpr)).to_u32() }
+
+/// `bootstrapCanvas`: `.None` when nothing is painted under the scene.
+pub fn canvas_background(color: str, is_dark: bool) -> Option<raster.Color> {
+    if color == "transparent" { return .None }
+    // Canvases ignore colors they can't read, and white was set before.
+    if !model.parse_color(color).is_valid() { return .Some(raster.Color.WHITE) }
+    .Some(themed(color, is_dark))
+}
+
+/// Drawings are looked at again when anything they all depend on changed.
+priv fn StaticScene.refresh_look(mut s: StaticScene, state: model.AppState, input: SceneInput, images: ImageCache, is_dark: bool) {
+    let h = shape.KeyHash {}
+    h.flag(is_dark)
+    h.text(state.view_background_color)
+    h.word(images.epoch())
+    h.num(std.f64.floor(input.clock.now / 3_600_000.0))
+    for id in input.valid_embeds.items_view() { h.text(id) }
+    if h.state == s.look_key { return }
+    s.look_key = h.state
+    s.look_epoch += 1
+    s.look = Look {
+        style: shape.ShapeStyle { is_dark, background: state.view_background_color.clone() }
+        clock: shape.LocalTime { now: input.clock.now, offsets: input.clock.offsets.clone() }
+    }
+}
+
+fn is_element(id: Option<str>, e: model.Element) -> bool { if id is .Some(x) { x == e.id } else { false } }
+
+/// `getVisibleCanvasElements`, with room for what is drawn outside of an element's bounds.
+priv fn StaticScene.find_visible(mut s: StaticScene, scene: model.Scene, state: model.AppState) {
+    let n = scene.elements.len()
+    let key = (scene.nonce, scene.structure, n, if n > 0 { scene.elements[n - 1].version_nonce } else { 0u32 })
+    if s.boxes_key != .Some(key) {
+        s.boxes_key = .Some(key)
+        s.boxes.clear()
+        for i in 0..n { s.boxes.push(if scene.elements[i].is_deleted { NOWHERE } else { s.bounds.bounds(scene, i) }) }
+    }
+    let v = shape.Viewport.of(state).visible_scene_bounds()
+    s.visible.clear()
+    for i in 0..n {
+        let b = s.boxes[i]
+        if b.x2 >= v.x1 - CULL_MARGIN && b.x1 <= v.x2 + CULL_MARGIN && b.y2 >= v.y1 - CULL_MARGIN && b.y1 <= v.y2 + CULL_MARGIN {
+            s.visible.push(i)
+        }
+    }
+}
+
+priv const NOWHERE: geo.Bounds = geo.Bounds {
+    x1: std.f64.INFINITY, y1: std.f64.INFINITY, x2: -std.f64.INFINITY, y2: -std.f64.INFINITY
+}
+
+/// `getRenderableElements` and the three layers of `prepareStaticScene`.
+priv fn StaticScene.collect(
+    mut s: StaticScene, scene: model.Scene, state: model.AppState, input: SceneInput, mut fonts: typeface.Fonts, mut images: ImageCache
+) needs { std.tasks.Tasks } {
+    s.find_visible(scene, state)
+    // The element being drawn comes last, unless it is in a frame.
+    let new_at: Option<u64> = .None
+    s.visible.retain({ i =>
+        let e = scene.elements[i]
+        !(is_element(state.editing_text_element, e) || is_element(state.new_element, e) && (e.frame_id ?? "") == "")
+    })
+    if state.new_element is .Some(id) {
+        if scene.get(id) is .Some(e) {
+            if (e.frame_id ?? "") == "" && !model.is_invisibly_small_element(e) { new_at = scene.position(id) }
+        }
+    }
+    s.lift_into_highlighted_frame(scene, state)
+
+    let checked = shape.CheckedGroups.new()
+    let has_embeds = false
+    for n in 0..s.visible.len() {
+        let e = scene.elements[s.visible[n]]
+        if e.is_iframe_like() {
+            has_embeds = true
+            continue
+        }
+        // Labels are drawn with their containers.
+        if e.ty is .Text && shape.get_container_element(e, scene).is_some() { continue }
+        let clip = s.clip_of(e, scene, state, mut checked)
+        s.push_body(e, scene, state, input, mut fonts, mut images, clip)
+        if shape.get_bound_text_element(e, scene) is .Some(label) {
+            if !is_element(state.editing_text_element, label) { s.push_body(label, scene, state, input, mut fonts, mut images, clip) }
+        }
+        s.push_link(e, scene, state, input, .None)
+    }
+    if has_embeds {
+        for n in 0..s.visible.len() {
+            let e = scene.elements[s.visible[n]]
+            if !e.is_iframe_like() { continue }
+            let clip = s.clip_of(e, scene, state, mut checked)
+            s.push_body(e, scene, state, input, mut fonts, mut images, clip)
+            if e.ty is .Embeddable && !input.valid_embeds.contains(e.id) && e.width != 0.0 && e.height != 0.0 {
+                s.push_embed_label(e, scene, state, input, mut fonts, mut images, clip)
+            }
+            s.push_link(e, scene, state, input, clip)
+        }
+    }
+    for node in input.pending_flowchart_nodes { s.push_body(node, scene, state, input, mut fonts, mut images, .None) }
+    if new_at is .Some(i) {
+        let e = scene.elements[i]
+        let clip = s.clip_of(e, scene, state, mut checked)
+        s.push_body(e, scene, state, input, mut fonts, mut images, clip)
+    }
+    s.push_titles(scene, state, input, mut fonts, mut images)
+}
+
+/// `sortSelectedElementsIntoHighlightedFrame`: elements dragged over a frame are drawn where they would end up.
+priv fn StaticScene.lift_into_highlighted_frame(mut s: StaticScene, scene: model.Scene, state: model.AppState) {
+    if !state.selected_elements_are_being_dragged { return }
+    let .Some(frame_id) = state.frame_to_highlight else { return }
+    let selected = [i for i in 0..scene.elements.len() if !scene.elements[i].is_deleted && state.selected_element_ids.contains(scene.elements[i].id)]
+    if selected.is_empty() { return }
+    if shape.get_common_frame_id(scene, selected) is .Some(id) && id == frame_id { return }
+    let rest = [i for i in s.visible if !state.selected_element_ids.contains(scene.elements[i].id)]
+    let .Some(at) = shape.get_frame_children_insertion_index(scene, rest, frame_id) else { return }
+    s.visible.clear()
+    for i in rest[0..at] { s.visible.push(i) }
+    for i in selected { s.visible.push(i) }
+    for i in rest[at..rest.len()] { s.visible.push(i) }
+}
+
+/// `clipElementToFrame`: the box of the frame the element is cut off by.
+priv fn StaticScene.clip_of(
+    s: StaticScene, e: model.Element, scene: model.Scene, state: model.AppState, mut checked: shape.CheckedGroups
+) -> Option<geo.Bounds> {
+    if (e.frame_id ?? "") == "" && state.frame_to_highlight.is_none() { return .None }
+    if !state.frame_rendering.enabled || !state.frame_rendering.clip || !shape.is_frame_clippable(e, scene) { return .None }
+    let frame = shape.get_target_frame(e, scene, state) ?? return .None
+    if !shape.should_apply_frame_clip(e, frame, scene, state, mut checked) { return .None }
+    .Some(scale_bounds(frame.bounds_unrotated(), s.grid.k()))
+}
+
+/// `resolveElementRenderState`, without the overrides a host page can give.
+pub fn resolve_opacity(e: model.Element, scene: model.Scene, input: SceneInput) -> f64 { opacity_within(e, e.opacity, scene, input) }
+
+fn opacity_within(e: model.Element, own: f64, scene: model.Scene, input: SceneInput) -> f64 {
+    let frame = shape.get_containing_frame(e, scene)
+    let is_erased = input.pending_erasure.contains(e.id) || input.pending_flowchart_nodes.any({ node => node.id == e.id })
+    let opacity = geo.clamp(own, 0.0, 100.0)
+    if frame is .Some(f) {
+        opacity = geo.clamp(f.opacity, 0.0, 100.0) * opacity / 10000.0
+        is_erased = is_erased || input.pending_erasure.contains(f.id)
+    } else {
+        opacity /= 100.0
+    }
+    if is_erased { opacity * (model.ELEMENT_READY_TO_ERASE_OPACITY / 100.0) } else { opacity }
+}
+
+/// Elements that can't be chosen are dimmed while a link target is picked.
+fn selection_dimming(e: model.Element, state: model.AppState) -> f64 {
+    let is_choosing = if state.open_dialog is .Some(dialog) { dialog is .ElementLinkSelector { .. } } else { false }
+    if is_choosing && !state.selected_element_ids.contains(e.id) && !state.hovered_element_ids.contains(e.id) {
+        model.DEFAULT_REDUCED_GLOBAL_ALPHA
+    } else {
+        1.0
+    }
+}
+
+priv fn scale_bounds(b: geo.Bounds, k: f64) -> geo.Bounds { geo.Bounds { x1: b.x1 * k, y1: b.y1 * k, x2: b.x2 * k, y2: b.y2 * k } }
+
+/// `renderElement`.
+priv fn StaticScene.push_body(
+    mut s: StaticScene, e: model.Element, scene: model.Scene, state: model.AppState, input: SceneInput, mut fonts: typeface.Fonts,
+    mut images: ImageCache, clip: Option<geo.Bounds>
+) needs { std.tasks.Tasks } {
+    let opacity = resolve_opacity(e, scene, input) * selection_dimming(e, state)
+    if e.is_frame_like() {
+        s.push_frame_outline(e, state, opacity)
+        return
+    }
+    if !(opacity > 0.0) { return }
+    if e.ty is .Image && e.crop.is_some() && is_element(state.cropping_element_id, e) {
+        s.push_crop_editor(e, scene, opacity, mut fonts, mut images, clip)
+        return
+    }
+    let slot = s.drawings.find(e.id, .Body)
+    s.redraw(slot, e, e, input, mut fonts, mut images)
+
+    let h = shape.KeyHash {}
+    h.num(s.grid.zoom)
+    h.num(s.grid.dpr)
+    h.flag(s.grid.is_loose)
+    let gap: Option<geo.Bounds> = .None
+    if e.ty is .Text {
+        if shape.get_container_element(e, scene) is .Some(container) {
+            h.word(container.version)
+            h.word(container.version_nonce.to_u64())
+        }
+    } else if e.ty is .Arrow {
+        if shape.get_bound_text_element(e, scene) is .Some(label) {
+            h.word(label.version)
+            h.word(label.version_nonce.to_u64())
+        }
+    }
+    if s.drawings.slots[slot].place_key != h.state {
+        s.drawings.slots[slot].place_key = h.state
+        let is_pending = e.ty is .Image && !images.has(e.file_id ?? "")
+        s.drawings.put(slot, place_element(e, scene, s.grid, is_pending))
+        s.drawings.slots[slot].gap = if label_gap(e, scene) is .Some(gap) { .Some(scale_bounds(gap, s.grid.k())) } else { .None }
+    }
+    s.push_item(slot, opacity, clip)
+}
+
+/// The image being cropped: all of it, faded but for the crop.
+priv fn StaticScene.push_crop_editor(
+    mut s: StaticScene, e: model.Element, scene: model.Scene, opacity: f64, mut fonts: typeface.Fonts, mut images: ImageCache,
+    clip: Option<geo.Bounds>
+) needs { std.tasks.Tasks } {
+    let at = shape.get_uncropped_image_element(e, scene) ?? return ()
+    let crop = e.crop ?? return ()
+    let whole = model.Element {
+        id: e.id.clone(), ty: .Image, x: at.x, y: at.y, width: at.width, height: at.height, angle: e.angle, scale: e.scale
+        roundness: e.roundness, file_id: e.file_id.clone(), status: e.status
+    }
+    let kx = whole.width / crop.natural_width
+    let ky = whole.height / crop.natural_height
+    let box = geo.Bounds { x1: crop.x * kx, y1: crop.y * ky, x2: (crop.x + crop.width) * kx, y2: (crop.y + crop.height) * ky }
+    let slot = s.drawings.find(e.id, .Whole)
+    let h = shape.KeyHash {}
+    h.word(draw_key(whole, s.look, images))
+    h.num(box.x1)
+    h.num(box.y1)
+    h.num(box.x2)
+    h.num(box.y2)
+    h.num(opacity)
+    if s.drawings.renew(slot, h.state) {
+        let list = s.drawings.slots[slot].list
+        let look = std.mem.replace(mut s.look, Look {})
+        let drawn = raster.List.new()
+        push_element(mut drawn, mut fonts, mut images, whole, look, 0.1)
+        drawn.push_clip_rect(box)
+        push_element(mut drawn, mut fonts, mut images, whole, look, opacity)
+        drawn.pop()
+        s.drawings.lists.rebuild(list, { mut out => std.mem.swap(mut out, mut drawn) })
+        s.look = move look
+    }
+    s.drawings.put(slot, place_element(whole, scene, s.grid, !images.has(e.file_id ?? "")))
+    s.push_item(slot, 1.0, clip)
+}
+
+/// Brings a drawing up to date with `e`, which `owner` is drawn as.
+fn StaticScene.redraw(
+    mut s: StaticScene, slot: u32, owner: model.Element, e: model.Element, input: SceneInput, mut fonts: typeface.Fonts, mut images: ImageCache
+) needs { std.tasks.Tasks } {
+    let was = s.drawings.slots[slot]
+    if was.generation > 0 && was.version == owner.version && was.nonce == owner.version_nonce && was.look_epoch == s.look_epoch { return }
+    s.look.style.is_embed_valid = e.ty is .Embeddable && input.valid_embeds.contains(e.id)
+    if s.drawings.renew(slot, draw_key(e, s.look, images)) {
+        let list = s.drawings.slots[slot].list
+        let look = std.mem.replace(mut s.look, Look {})
+        let drawn = raster.List.new()
+        push_element(mut drawn, mut fonts, mut images, e, look)
+        s.drawings.lists.rebuild(list, { mut out => std.mem.swap(mut out, mut drawn) })
+        s.look = move look
+    }
+    s.drawings.slots[slot].version = owner.version
+    s.drawings.slots[slot].nonce = owner.version_nonce
+    s.drawings.slots[slot].look_epoch = s.look_epoch
+    s.drawings.slots[slot].place_key = 0
+}
+
+/// Shows a drawing where it was put, if any of it is on screen.
+fn StaticScene.push_item(mut s: StaticScene, slot: u32, opacity: f64, clip: Option<geo.Bounds>) {
+    let d = s.drawings.slots[slot]
+    let bounds = d.bounds
+    if clip is .Some(c) {
+        bounds = geo.Bounds {
+            x1: std.num.max(bounds.x1, c.x1)
+            y1: std.num.max(bounds.y1, c.y1)
+            x2: std.num.min(bounds.x2, c.x2)
+            y2: std.num.min(bounds.y2, c.y2)
+        }
+    }
+    let on_screen = bounds.x1 + s.scroll.x < s.width.to_f64()
+        && bounds.y1 + s.scroll.y < s.height.to_f64()
+        && bounds.x2 + s.scroll.x > 0.0
+        && bounds.y2 + s.scroll.y > 0.0
+        && bounds.x1 < bounds.x2
+        && bounds.y1 < bounds.y2
+    if !on_screen { return }
+    s.items.push(Item { slot, generation: d.generation, opacity, world: d.world, clip, gap: d.gap, bounds })
+}
+
+/// The `frame` case of `drawElement`. The outline is the same width at every zoom.
+priv fn StaticScene.push_frame_outline(mut s: StaticScene, e: model.Element, state: model.AppState, opacity: f64) {
+    if !state.frame_rendering.enabled || !state.frame_rendering.outline || !(opacity > 0.0) { return }
+    let slot = s.drawings.find(e.id, .Body)
+    let k = s.grid.k()
+    let box = geo.Bounds { x2: e.width * k, y2: e.height * k }
+    let h = shape.KeyHash {}
+    h.num(box.x2)
+    h.num(box.y2)
+    h.num(s.grid.dpr)
+    h.flag(s.look.style.is_dark)
+    h.flag(e.ty is .MagicFrame)
+    if s.drawings.renew(slot, h.state) {
+        let color = frame_color(e, s.look.style.is_dark)
+        let style = raster.StrokeStyle { width: model.FRAME_STROKE_WIDTH * s.grid.dpr }
+        let radii = raster.Radii.all(model.FRAME_RADIUS * s.grid.dpr)
+        s.drawings.lists.rebuild(s.drawings.slots[slot].list, { mut out => out.stroke_rrect(box, radii, style, color) })
+    }
+    s.drawings.put(slot, geo.Affine.translation(e.x * k, e.y * k))
+    s.push_item(slot, opacity, .None)
+}
+
+pub fn frame_color(e: model.Element, is_dark: bool) -> raster.Color {
+    if !(e.ty is .MagicFrame) { return themed(model.FRAME_STROKE_COLOR, is_dark) }
+    if is_dark { themed("#1d8264", true) } else { css_color("#7affd7") }
+}
+
+/// Puts the items into one list. Neighbors cut off by the same frame share the clip.
+priv fn StaticScene.compose(mut s: StaticScene) {
+    s.list.clear()
+    let clip: Option<geo.Bounds> = .None
+    let radii = raster.Radii.all(model.FRAME_RADIUS * s.grid.dpr)
+    for item in s.items {
+        if item.clip != clip {
+            if clip.is_some() { s.list.pop() }
+            clip = item.clip
+            if clip is .Some(c) { s.list.push_clip_rrect(c, radii, true) }
+        }
+        if item.gap is .Some(gap) { push_gap_clip(mut s.list, item.bounds, gap) }
+        if item.opacity < 1.0 { s.list.push_layer(item.opacity, .SrcOver) }
+        s.list.append_ref(s.drawings.lists, s.drawings.slots[item.slot].list, item.world)
+        if item.opacity < 1.0 { s.list.pop() }
+        if item.gap.is_some() { s.list.pop() }
+    }
+    if clip.is_some() { s.list.pop() }
+}
+
+/// Damages the old and new places of everything that changed, came, went or changed its place in the order.
+priv fn StaticScene.compare(s: StaticScene, mut damage: Damage) {
+    let last = s.frame - 1
+    let kept: Vec<bool> = Vec.filled(s.shown.len(), false)
+    let reached: i64 = -1
+    for item in s.items {
+        let d = s.drawings.slots[item.slot]
+        if d.frame != last {
+            damage.add_world(item.bounds, s.scroll)
+            continue
+        }
+        let order = d.order.to_u64()
+        if s.shown[order] == item && order.to_i64() > reached {
+            reached = order.to_i64()
+            kept[order] = true
+        } else {
+            damage.add_world(item.bounds, s.scroll)
+        }
+    }
+    for i in 0..s.shown.len() {
+        if !kept[i] { damage.add_world(s.shown[i].bounds, s.scroll) }
+    }
+}

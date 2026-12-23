@@ -27,6 +27,15 @@ priv fn tangent_axis(a: f64, b: f64, c: f64, d: f64, t: f64, r: f64) -> f64 {
     -3.0 * r * r * a + 3.0 * r * r * b - 6.0 * t * r * b - 3.0 * t * t * c + 6.0 * t * r * c + 3.0 * t * t * d
 }
 
+/// `tangent_axis` with its products grouped as upstream's solver has them, which changes the last bit.
+@inline
+priv fn solver_axis(a: f64, b: f64, c: f64, d: f64, t: f64) -> f64 {
+    let r = 1.0 - t
+    let r2 = r * r
+    let t2 = t * t
+    -3.0 * r2 * a + 3.0 * r2 * b - 6.0 * r * t * b - 3.0 * t2 * c + 6.0 * r * t * c + 3.0 * t2 * d
+}
+
 /// Newton's method on the curve and segment parameters at once.
 priv fn solve_with_analytical_jacobian(c: Curve, l: LineSegment, t0: f64, s0: f64, tolerance: f64, iter_limit: u64) -> Option<Point> {
     let t = t0
@@ -39,7 +48,7 @@ priv fn solve_with_analytical_jacobian(c: Curve, l: LineSegment, t0: f64, s0: f6
         let fy = at.y - (l.a.y + s * dy)
         let error = fx.abs() + fy.abs()
         if error < tolerance { return .Some(pt(t, s)) }
-        let tangent = curve_tangent(c, t)
+        let tangent = pt(solver_axis(c.a.x, c.b.x, c.c.x, c.d.x, t), solver_axis(c.a.y, c.b.y, c.c.y, c.d.y, t))
         let det = tangent.x * -dy + dx * tangent.y
         if det.abs() < 1e-12 || error.is_nan() { return .None }
         let inv = 1.0 / det

@@ -1,0 +1,354 @@
+/// Draws a Gantt chart. Port of Pele's `diagrams/gantt/render.ts`.
+namespace mermaid
+
+const GANTT_WIDTH: f64 = 800.0
+const LEAST_PLOT: f64 = 240.0
+const LABEL_GAP: f64 = 8.0
+
+/// A setting within its limits, none when it isn't a number.
+priv fn gantt_setting(conf: Conf, key: str, lo: f64, hi: f64) -> Option<f64> {
+    if conf.get(key) is .Number(x) { if std.f64.is_finite(x) { return .Some(geo.js.min(hi, geo.js.max(lo, x))) } }
+    .None
+}
+
+fn GanttTask.scheduled(task: GanttTask) -> bool { std.f64.is_finite(task.start) && std.f64.is_finite(task.end) }
+
+/// A task without a marker of its own, its row, its bar and where its name goes: in the bar when it fits, otherwise beside it on the side with room.
+/// `x0` is NaN for a task that has no times.
+struct GanttBar { task: u64, label: Label, row: u64, x0: f64 = std.f64.NAN, x1: f64 = std.f64.NAN, label_x: f64 = 0.0, inside: bool = false }
+
+/// The chart's sizes, and the time scale: `scale` is 0 when the chart covers no time at all.
+struct GanttDrawing {
+    look: Look
+    conf: Conf
+    db: GanttDb
+    label_size: f64
+    section_size: f64
+    tick_size: f64
+    bar_height: f64
+    row_height: f64
+    tick_height: f64
+    top_axis: bool
+    row_of: Map<u64, u64> = Map.new()
+    row_section: Vec<str> = []
+    /// Sections in the order they come.
+    categories: Vec<str> = []
+    start: f64 = std.f64.INFINITY
+    stop: f64 = std.f64.NEG_INFINITY
+    scale: f64 = 0.0
+    left: f64 = 0.0
+    right: f64 = 0.0
+    right_padding: f64 = 0.0
+    plot_width: f64 = 0.0
+    plot_top: f64 = 0.0
+    plot_bottom: f64 = 0.0
+    grid_lead: f64 = 0.0
+    axis_format: str = ""
+    sample_width: f64 = 0.0
+    extent: f64 = 0.0
+}
+
+fn GanttDrawing.of(conf: Conf, look: Look, db: GanttDb) -> GanttDrawing {
+    let label_size = gantt_setting(conf, "fontSize", 4.0, 72.0) ?? geo.js.round(look.size * 0.8125)
+    let bar_height = gantt_setting(conf, "barHeight", 4.0, 400.0) ?? geo.js.round(label_size * 1.85)
+    let tick_size = geo.js.round(look.size * 0.75)
+    GanttDrawing {
+        look: look.clone(), conf: conf.clone(), db: db.clone(), label_size, section_size: gantt_setting(conf, "sectionFontSize", 4.0, 72.0) ?? label_size, tick_size
+        bar_height, row_height: bar_height + (gantt_setting(conf, "barGap", 0.0, 400.0) ?? geo.js.round(bar_height / 4.0)), tick_height: geo.js.round(tick_size * 1.75)
+        top_axis: db.top_axis || conf.get("topAxis").is_true()
+    }
+}
+
+fn GanttDrawing.x(d: GanttDrawing, t: f64) -> f64 { if d.scale == 0.0 { d.left + d.plot_width / 2.0 } else { d.left + (t - d.start) * d.scale } }
+
+fn GanttDrawing.reach(mut d: GanttDrawing, x: f64) { d.extent = geo.js.max(d.extent, x) }
+
+/// A name sits on one row, so only its first line is kept.
+fn GanttDrawing.one_line(d: GanttDrawing, raw: str) -> Label needs { Widths } {
+    let label = layout_label(rx("<br\\s*/?>", "gi").replace_all(raw, " "), false, d.look.face, d.label_size, 4000.0)
+    if label.lines.len() <= 1 { label } else { label.line(0) }
+}
+
+/// Mermaid's compact mode: within a section, a task goes on the first row that is free when it starts.
+fn GanttDrawing.pack_section(mut d: GanttDrawing, section: str) {
+    let offset = d.row_section.len()
+    let timed: Vec<u64> = []
+    let others: Vec<u64> = []
+    for i in 0..d.db.tasks.len() {
+        if d.db.tasks[i].vert || d.db.tasks[i].section != section { continue }
+        if d.db.tasks[i].scheduled() { timed.push(i) } else { others.push(i) }
+    }
+    timed.sort_by { a, b => compare(d.db.tasks[a].start, d.db.tasks[b].start) }
+    let free: Vec<f64> = []
+    for i in timed {
+        let row: u64 = 0
+        while row < free.len() && d.db.tasks[i].start < free[row] { row += 1 }
+        if row == free.len() { free.push(d.db.tasks[i].end) } else { free[row] = d.db.tasks[i].end }
+        d.row_of.insert(i, offset + row)
+    }
+    for k in 0..others.len() { d.row_of.insert(others[k], offset + free.len() + k) }
+    for _ in 0..free.len() + others.len() { d.row_section.push(section.clone()) }
+}
+
+fn GanttDrawing.add_rows(mut d: GanttDrawing) {
+    for task in d.db.tasks { if !task.vert && !contains_text(d.categories, task.section) { d.categories.push(task.section.clone()) } }
+    if d.db.display_mode == "compact" {
+        for section in d.categories.clone() { d.pack_section(section) }
+        return
+    }
+    for i in 0..d.db.tasks.len() {
+        if d.db.tasks[i].vert { continue }
+        d.row_of.insert(i, d.row_section.len())
+        d.row_section.push(d.db.tasks[i].section.clone())
+    }
+}
+
+fn GanttDrawing.set_scale(mut d: GanttDrawing, section_width: f64, title_height: f64) needs { Widths } {
+    d.axis_format = if !d.db.axis_format.is_empty() { d.db.axis_format.clone() } else if d.db.date_format == "D" { "%d" } else { d.conf.get("axisFormat").text() ?? "%Y-%m-%d" }
+    d.sample_width = geo.js.max(text_width(time_format(d.axis_format, d.start), d.tick_size, 0, d.look.face), text_width(time_format(d.axis_format, d.stop), d.tick_size, 0, d.look.face))
+    d.left = PAD + (gantt_setting(d.conf, "leftPadding", 0.0, 2000.0) ?? geo.js.max(if section_width > 0.0 { section_width + 24.0 } else { 0.0 }, d.sample_width / 2.0))
+    d.right_padding = gantt_setting(d.conf, "rightPadding", 0.0, 2000.0) ?? geo.js.max(16.0, d.sample_width / 2.0)
+    d.plot_width = geo.js.max(LEAST_PLOT, (gantt_setting(d.conf, "useWidth", 100.0, 20_000.0) ?? GANTT_WIDTH) - d.left - d.right_padding - PAD)
+    d.right = d.left + d.plot_width
+    d.scale = if d.stop > d.start { d.plot_width / (d.stop - d.start) } else { 0.0 }
+    let top_padding = gantt_setting(d.conf, "topPadding", 0.0, 2000.0)
+    let head = PAD + title_height + (if d.top_axis { d.tick_height } else { 0.0 })
+    d.plot_top = geo.js.max(head, top_padding ?? 0.0)
+    // Mermaid starts its grid lines above the first row by the difference between these two settings. Here that only uses room a larger
+    // `topPadding` leaves free.
+    if top_padding is .Some(above) && gantt_setting(d.conf, "gridLineStartPadding", 0.0, 2000.0) is .Some(grid) {
+        d.grid_lead = geo.js.max(0.0, geo.js.min(above - grid, d.plot_top - head))
+    }
+    d.plot_bottom = d.plot_top + geo.js.max(d.row_section.len().to_f64(), 1.0) * d.row_height
+    d.extent = d.right + d.right_padding
+}
+
+fn GanttDrawing.bar(mut d: GanttDrawing, i: u64) -> GanttBar needs { Widths } {
+    let task = d.db.tasks[i].clone()
+    let label = d.one_line(task.label)
+    let bar = GanttBar { task: i, row: d.row_of.lookup(i) ?? 0, label }
+    if !task.scheduled() {
+        bar.label_x = d.left + LABEL_GAP + bar.label.width / 2.0
+        d.reach(bar.label_x + bar.label.width / 2.0)
+        return bar
+    }
+    let width = bar.label.width
+    let x0 = d.x(task.start)
+    let x1 = geo.js.max(d.x(if task.render_end.is_nan() { task.end } else { task.render_end }), x0 + (if task.milestone { 0.0 } else { 2.0 }))
+    if task.milestone {
+        let middle = x0 + (d.x(task.end) - x0) / 2.0
+        x0 = middle - d.bar_height / 2.0
+        x1 = middle + d.bar_height / 2.0
+    }
+    bar.x0 = x0
+    bar.x1 = x1
+    bar.inside = !task.milestone && width + 2.0 * LABEL_GAP <= x1 - x0
+    bar.label_x = (x0 + x1) / 2.0
+    if !bar.inside {
+        let fits_right = x1 + LABEL_GAP + width <= d.right + d.right_padding
+        let fits_left = x0 - LABEL_GAP - width >= d.left
+        bar.label_x = if fits_right || !fits_left { x1 + LABEL_GAP + width / 2.0 } else { x0 - LABEL_GAP - width / 2.0 }
+        d.reach(bar.label_x + width / 2.0)
+    }
+    bar
+}
+
+struct GanttAxis { grid: str = "", bottom: str = "", top: str = "" }
+
+/// Grid lines and their labels. A label is skipped when it would run into the one before it or only repeat it; its grid line stays.
+fn GanttDrawing.axis(mut d: GanttDrawing) -> GanttAxis needs { Widths } {
+    let out = GanttAxis {}
+    let interval = if d.db.tick_interval.is_empty() { d.conf.get("tickInterval").text() ?? "" } else { d.db.tick_interval.clone() }
+    let weekday = if d.db.weekday.is_empty() { d.conf.get("weekday").text() ?? "sunday" } else { d.db.weekday.clone() }
+    let count = geo.js.max(2.0, geo.js.min(10.0, std.f64.floor(d.plot_width / (d.sample_width + 24.0))))
+    let ticks = interval_ticks(interval, weekday, d.start, d.stop, std.f64.ceil(d.plot_width / 3.0)) ?? auto_ticks(d.start, d.stop, count)
+    let last_right = std.f64.NEG_INFINITY
+    let last_label = ""
+    let bottom_y = d.plot_bottom + d.tick_height / 2.0 + 2.0
+    let top_y = d.plot_top - d.grid_lead - d.tick_height / 2.0 - 2.0
+    for t in ticks {
+        let x = d.x(t)
+        out.grid.push("M${num(x)},${num(d.plot_top - d.grid_lead)}V${num(d.plot_bottom)}")
+        let label = time_format(d.axis_format, t)
+        let width = text_width(label, d.tick_size, 0, d.look.face)
+        if x - width / 2.0 < last_right + 8.0 || label == last_label { continue }
+        last_right = x + width / 2.0
+        d.reach(last_right)
+        let body = "text-anchor=\"middle\">${esc(label)}</text>"
+        last_label = label
+        out.bottom.push("<text x=\"${num(x)}\" y=\"${num(bottom_y + d.tick_size * 0.35)}\" $body")
+        if d.top_axis { out.top.push("<text x=\"${num(x)}\" y=\"${num(top_y + d.tick_size * 0.35)}\" $body") }
+    }
+    out
+}
+
+struct GanttVerts { lines: str = "", labels: str = "", height: f64 = 0.0 }
+
+/// Vertical markers take no row. Their labels go under the axis, on as many lines as it takes to keep them apart.
+fn GanttDrawing.verts(mut d: GanttDrawing) -> GanttVerts needs { Widths } {
+    let out = GanttVerts {}
+    let ends: Vec<f64> = []
+    let line_height = geo.js.round(d.label_size * 1.5)
+    let marks: Vec<u64> = []
+    for i in 0..d.db.tasks.len() { if d.db.tasks[i].vert && d.db.tasks[i].scheduled() { marks.push(i) } }
+    marks.sort_by { a, b => compare(d.db.tasks[a].start, d.db.tasks[b].start) }
+    for i in marks {
+        let id = esc_text(d.db.tasks[i].id)
+        let x = d.x(d.db.tasks[i].start)
+        let label = d.one_line(d.db.tasks[i].label)
+        let cx = geo.js.max(PAD + label.width / 2.0, x)
+        let line: u64 = 0
+        while line < ends.len() && cx - label.width / 2.0 < ends[line] + 8.0 { line += 1 }
+        if line == ends.len() { ends.push(0.0) }
+        ends[line] = cx + label.width / 2.0
+        d.reach(ends[line])
+        out.lines.push("<path class=\"pele-vert\" data-id=\"$id\" d=\"M${num(x)},${num(d.plot_top - d.grid_lead)}V${num(d.plot_bottom)}\"/>")
+        out.labels.push(label_svg(label, cx, d.plot_bottom + d.tick_height + 4.0 + line.to_f64() * line_height + line_height / 2.0, " class=\"pele-vert-label\" data-id=\"$id\""))
+    }
+    if !ends.is_empty() { out.height = 4.0 + ends.len().to_f64() * line_height }
+    out
+}
+
+struct GanttSections { bands: str = "", labels: str = "" }
+
+/// Section bands, one per run of rows that share a section, shaded on alternate sections.
+fn GanttDrawing.sections(d: GanttDrawing, labels: [Label], width: f64) -> GanttSections {
+    let out = GanttSections {}
+    let styles = geo.js.round(gantt_setting(d.conf, "numberSectionStyles", 1.0, 1000.0) ?? 4.0).to_u64()
+    let row: u64 = 0
+    while row < d.row_section.len() {
+        let section = d.row_section[row].clone()
+        let end = row + 1
+        while end < d.row_section.len() && d.row_section[end] == section { end += 1 }
+        let place: u64 = 0
+        while d.categories[place] != section { place += 1 }
+        let index = place % styles
+        let y = d.plot_top + row.to_f64() * d.row_height
+        let h = (end - row).to_f64() * d.row_height
+        if d.categories.len() > 1 || !section.is_empty() {
+            out.bands.push("<rect class=\"pele-section pele-section-$index\" x=\"0\" y=\"${num(y)}\" width=\"${num(width)}\" height=\"${num(h)}\" fill=\"${if index % 2 == 0 { "var(--_s)" } else { "none" }}\"/>")
+        }
+        out.labels.push(label_svg(labels[place], PAD + 8.0 + labels[place].width / 2.0, y + h / 2.0, " class=\"pele-section-label\" data-id=\"${esc_text(section)}\""))
+        row = end
+    }
+    out
+}
+
+/// Excluded days, as Mermaid marks them: a day at a time from the first task's start, and not at all when the chart spans more than five years.
+fn GanttDrawing.excluded(d: GanttDrawing, mut s: GanttSchedule) -> str fails { Fault } {
+    let out = ""
+    if d.db.excludes.is_empty() && d.db.includes.is_empty() || !(add_duration(d.start, 6.0, "y") > d.stop) { return out }
+    let from = std.f64.NAN
+    let to = std.f64.NAN
+    let day = d.start
+    while true {
+        let inside = day <= d.stop
+        if inside && s.is_excluded(day)? {
+            if from.is_nan() { from = day }
+            to = day
+        } else if !from.is_nan() {
+            let x0 = geo.js.max(d.left, d.x(start_of_day(from)))
+            let x1 = geo.js.min(d.right, d.x(start_of_day(to) + DAY_MS - 1.0))
+            if x1 > x0 { out.push("<rect x=\"${num(x0)}\" y=\"${num(d.plot_top)}\" width=\"${num(x1 - x0)}\" height=\"${num(d.plot_bottom - d.plot_top)}\"/>") }
+            from = std.f64.NAN
+        }
+        if !inside { break }
+        day = add_days(day, 1.0)
+    }
+    out
+}
+
+fn GanttDrawing.task_svg(d: GanttDrawing, bar: GanttBar) -> str {
+    let task = d.db.tasks[bar.task]
+    let cy = d.plot_top + bar.row.to_f64() * d.row_height + d.row_height / 2.0
+    let classes = "pele-task"
+    if task.active { classes.push(" pele-active") } else if task.done { classes.push(" pele-done") }
+    if task.crit { classes.push(" pele-crit") }
+    if task.milestone { classes.push(" pele-milestone") }
+    if task.clickable { classes.push(" pele-clickable") }
+    let done = task.done && !task.active
+    let shape = ""
+    let text_fill = ""
+    if bar.x0.is_nan() {
+        classes.push(" pele-unscheduled")
+        text_fill = " fill=\"var(--_m)\""
+    } else {
+        // A critical task takes the critical color in place of the accent. Done, it keeps the fill of finished work and only its border is in that
+        // color.
+        let color = if task.crit { CRITICAL } else { "var(--_c)" }
+        let paint = if done { "fill=\"var(--_a)\"" } else if task.active { "fill=\"$color\" fill-opacity=\"0.25\"" } else { "fill=\"$color\"" }
+        let stroke = if done && !task.crit { "var(--_b)" } else { color[..] }
+        let r = d.bar_height / 2.0
+        if task.milestone {
+            let cx = (bar.x0 + bar.x1) / 2.0
+            shape = "<path d=\"M${num(cx)},${num(cy - r)}L${num(cx + r)},${num(cy)}L${num(cx)},${num(cy + r)}L${num(cx - r)},${num(cy)}Z\" $paint stroke=\"$stroke\" stroke-linejoin=\"round\"/>"
+        } else {
+            shape = "<rect x=\"${num(bar.x0)}\" y=\"${num(cy - r)}\" width=\"${num(bar.x1 - bar.x0)}\" height=\"${num(d.bar_height)}\" $paint stroke=\"$stroke\"$ROUNDED/>"
+        }
+        if bar.inside {
+            if !task.active && !done { text_fill = " fill=\"var(--_bg)\"" }
+        } else if done {
+            text_fill = " fill=\"var(--_m)\""
+        }
+    }
+    let body = "$shape${label_svg(bar.label, bar.label_x, cy, " class=\"pele-label\"$text_fill")}"
+    if d.db.links.lookup(task.id) is .Some(url) { body = linked(body, url) }
+    "<g class=\"$classes\" data-id=\"${esc_text(task.id)}\">$body</g>"
+}
+
+fn GanttDrawing.today(d: GanttDrawing) -> str {
+    let now = d.look.now
+    if d.db.today_marker == "off" || now < d.start || now > d.stop || d.stop <= d.start { return "" }
+    let x = d.x(now)
+    let top = d.plot_top - d.grid_lead
+    let style = if d.db.today_marker.is_empty() { "" } else { resolve_style(split(d.db.today_marker, ",")).line }
+    let tip = if style.is_empty() { "<path d=\"M${num(x - 4.0)},${num(top - 5.0)}H${num(x + 4.0)}L${num(x)},${num(top + 1.0)}Z\" fill=\"var(--_c)\"/>" } else { "" }
+    "<g class=\"pele-today\"><path d=\"M${num(x)},${num(top)}V${num(d.plot_bottom)}\" fill=\"none\" stroke=\"var(--_c)\" stroke-width=\"2\"$style/>$tip</g>"
+}
+
+fn render_gantt(source: GanttDb, config: Conf, look: Look) -> Drawing needs { Widths } fails { Fault } {
+    let s = GanttSchedule.of(source, look.now)
+    s.run()?
+    let d = GanttDrawing.of(config.get("gantt"), look, s.db)
+    d.add_rows()
+    for task in d.db.tasks.clone() {
+        if !task.scheduled() { continue }
+        d.start = geo.js.min(d.start, task.start)
+        d.stop = geo.js.max(d.stop, task.end)
+    }
+    let title = title_label(d.db.title, look.face, look.size, 4000.0)
+    let title_attrs = " class=\"pele-title\" font-weight=\"var(--_tw)\""
+    if !(d.start <= d.stop) {
+        let width = std.f64.ceil(geo.js.max(title.width, 1.0) + 2.0 * PAD)
+        return svg_document("gantt", width, std.f64.ceil(geo.js.max(title.height, 1.0) + 2.0 * PAD), look, d.db.acc, label_svg(title, width / 2.0, PAD + title.height / 2.0, title_attrs))
+    }
+    let section_labels: Vec<Label> = []
+    let section_width: f64 = 0.0
+    for section in d.categories {
+        let label = layout_label(section, false, look.face, d.section_size, 180.0)
+        section_width = geo.js.max(section_width, label.width)
+        section_labels.push(label)
+    }
+    d.set_scale(section_width, if title.height > 0.0 { title.height + 16.0 } else { 0.0 })
+    let bars: Vec<GanttBar> = []
+    for i in 0..d.db.tasks.len() { if !d.db.tasks[i].vert { bars.push(d.bar(i)) } }
+    let axis = d.axis()
+    let verts = d.verts()
+    let width = std.f64.ceil(geo.js.max(d.extent, PAD + title.width) + PAD)
+    let height = std.f64.ceil(d.plot_bottom + d.tick_height + verts.height + PAD)
+    let sections = d.sections(section_labels, width)
+    let excluded = d.excluded(mut s)?
+    let tasks = ""
+    for bar in bars { tasks.push(d.task_svg(bar)) }
+    let axis_line = "M${num(d.left)},${num(d.plot_bottom)}H${num(d.right)}${if d.top_axis { "M${num(d.left)},${num(d.plot_top - d.grid_lead)}H${num(d.right)}" } else { "" }}"
+    let content = cat([
+        label_svg(title, width / 2.0, PAD + title.height / 2.0, title_attrs), group_svg("class=\"pele-sections\"", sections.bands)
+        group_svg("class=\"pele-excluded\" fill=\"var(--_a)\"", excluded)
+        "<g class=\"pele-grid\" fill=\"none\"><path d=\"${axis.grid}\" stroke=\"var(--_b)\" stroke-dasharray=\"1 3\"/><path d=\"$axis_line\" stroke=\"var(--_b)\"/></g>"
+        group_svg("class=\"pele-verts\" fill=\"none\" stroke=\"var(--_l)\" stroke-width=\"1.5\" stroke-dasharray=\"4 3\"", verts.lines), d.today()
+        "<g class=\"pele-tasks\" font-size=\"${num(d.label_size)}\">$tasks</g><g class=\"pele-section-labels\" font-size=\"${num(d.section_size)}\">${sections.labels}</g>"
+        "<g class=\"pele-axis\" font-size=\"${number_text(d.tick_size)}\" fill=\"var(--_m)\">${axis.bottom}${axis.top}</g>"
+        group_svg("class=\"pele-vert-labels\" font-size=\"${num(d.label_size)}\"", verts.labels)
+    ])
+    svg_document("gantt", width, height, look, d.db.acc, content)
+}

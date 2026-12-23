@@ -1,0 +1,407 @@
+/// Draws a sequence diagram from top to bottom. Port of the second half of Pele's `diagrams/sequence/render.ts`.
+namespace mermaid
+
+const SELF_H: f64 = 22.0
+const ACT_STEP: f64 = 4.0
+const ACT_MIN: f64 = 14.0
+const TAB_H: f64 = 20.0
+const DASHED: str = " stroke-dasharray=\"4 4\""
+
+/// Shaded blocks and activations close from the inside out. They are written in reverse, so that the inner ones end up on top.
+struct SeqLayers { rects: Vec<str> = [], activations: Vec<str> = [], frames: str = "", edges: str = "", labels: str = "", notes: str = "", actors: str = "", crosses: str = "" }
+
+struct SeqPainter { d: SeqDrawing, boxes: Vec<SeqBox>, out: SeqLayers = SeqLayers {}, open: Vec<u64> = [], right_angles: bool, align: f64, y: f64 }
+
+/// A head whose tip is at (x, y) and points along `dir`. `up` is the side a half head sits on.
+priv fn seq_head(head: SeqHead, x: f64, y: f64, dir: f64, up: f64, color: str) -> str {
+    let bx = num(x - dir * ARROW)
+    match head {
+        .Arrow => marker("arrow_point", x, y, dir, 0.0, color)
+        .Cross => marker("arrow_cross", x, y, dir, 0.0, color)
+        .Open => "<path class=\"pele-marker\" d=\"M$bx,${num(y - 4.5)}L${num(x)},${num(y)}L$bx,${num(y + 4.5)}\" stroke-linejoin=\"round\"/>"
+        .HalfSolid => "<path class=\"pele-marker\" d=\"M${num(x)},${num(y)}L$bx,${num(y + up * 4.5)}V${num(y)}Z\" fill=\"$color\" stroke=\"none\"/>"
+        .HalfStick => "<path class=\"pele-marker\" d=\"M${num(x)},${num(y)}L$bx,${num(y + up * 5.0)}\"/>"
+        .None => ""
+    }
+}
+
+priv fn seq_trim(head: SeqHead) -> f64 {
+    match head {
+        .Arrow => ARROW - 1.0
+        .Cross => 4.0
+        _ => 0.0
+    }
+}
+
+/// The color text and lines take on a fill; empty for the usual one.
+priv fn ink_on(fill: str) -> str { if fill.is_empty() { "" } else { ink(resolve_style(["fill:$fill"]).shape) } }
+
+priv fn fill_attribute(color: str) -> str { if color.is_empty() { "" } else { " fill=\"$color\"" } }
+
+fn SeqPainter.fill_of_box(p: SeqPainter, col: u64) -> str { if p.d.cols[col].in_box == NONE { "" } else { p.boxes[p.d.cols[col].in_box].fill.clone() } }
+
+/// What is behind a stretch of the page: the innermost shaded block, or a box that holds it.
+fn SeqPainter.fill_under(p: SeqPainter, l: f64, r: f64) -> str {
+    for i in 0..p.open.len() {
+        let frame = p.d.frames[p.open[p.open.len() - 1 - i]]
+        if frame.kind == "rect" { return frame.fill.clone() }
+    }
+    for k in 0..p.d.runs.len() {
+        let (x0, x1) = p.d.run_edges(k)
+        if l >= x0 && r <= x1 { return p.boxes[p.d.runs[k].in_box].fill.clone() }
+    }
+    ""
+}
+
+/// A label, on a plate of the background's color where a lifeline would strike it through.
+fn SeqPainter.backed(p: SeqPainter, label: Label, cx: f64, cy: f64, frame: bool = false) -> str {
+    if label.width == 0.0 { return "" }
+    let l = cx - label.width / 2.0
+    let plate = false
+    for col in p.d.cols { if col.x > l && col.x < l + label.width { plate = true } }
+    let back = if plate { "<rect x=\"${num(l - 3.0)}\" y=\"${num(cy - label.height / 2.0 + 2.0)}\" width=\"${num(label.width + 6.0)}\" height=\"${num(label.height - 4.0)}\" rx=\"3\" fill=\"var(--_bg)\" stroke=\"none\"/>" } else { "" }
+    let fill = if plate { "" } else { fill_attribute(ink_on(p.fill_under(l, l + label.width))) }
+    let attrs = if frame { " class=\"pele-frame-label\"${if fill.is_empty() { " fill=\"var(--_m)\"" } else { fill[..] }} stroke=\"none\"" } else { fill }
+    "$back${label_svg(label, cx, cy, attrs)}"
+}
+
+/// The edges of a lifeline where a message meets it, counting the activations that it starts.
+fn SeqColumn.left_edge(col: SeqColumn, extra: u64 = 0) -> f64 { if col.activations.len() + extra > 0 { col.x - ACT_W / 2.0 } else { col.x } }
+fn SeqColumn.right_edge(col: SeqColumn, extra: u64 = 0) -> f64 {
+    let depth = col.activations.len() + extra
+    if depth > 0 { col.x + ACT_W / 2.0 + (depth - 1).to_f64() * ACT_STEP } else { col.x }
+}
+
+fn SeqPainter.end_activation(mut p: SeqPainter, k: u64, end: f64) -> f64 {
+    let n = p.d.cols[k].activations.len() - 1
+    let start = p.d.cols[k].activations[n]
+    p.d.cols[k].activations.truncate(n)
+    let bottom = geo.js.max(end, start + ACT_MIN)
+    let x = p.d.cols[k].x - ACT_W / 2.0 + n.to_f64() * ACT_STEP
+    p.d.extend(x, x + ACT_W)
+    p.out.activations.push("<rect class=\"pele-activation\" data-id=\"${esc_text(p.d.cols[k].id)}\" x=\"${num(x)}\" y=\"${num(start)}\" width=\"10\" height=\"${num(bottom - start)}\" rx=\"2\"/>")
+    bottom
+}
+
+/// The lifeline of a destroyed participant ends in a cross a little below the message that ends it.
+fn SeqPainter.destroy(mut p: SeqPainter, k: u64, line_y: f64) {
+    let cx = p.d.cols[k].x
+    let cy = line_y + 16.0
+    p.d.cols[k].life_end = cy
+    p.out.crosses.push("<path class=\"pele-destroy\" data-id=\"${esc_text(p.d.cols[k].id)}\" d=\"M${num(cx - 6.0)},${num(cy - 6.0)}L${num(cx + 6.0)},${num(cy + 6.0)}M${num(cx + 6.0)},${num(cy - 6.0)}L${num(cx - 6.0)},${num(cy + 6.0)}\"/>")
+    p.y = geo.js.max(p.y, cy + 6.0)
+}
+
+fn SeqPainter.participant(mut p: SeqPainter, k: u64, top: f64, footer: bool) {
+    let col = p.d.cols[k]
+    let ink = if is_figure(col.kind) { fill_attribute(ink_on(p.fill_of_box(k))) } else { "" }
+    p.out.actors.push("<g class=\"pele-node pele-actor pele-actor-${col.kind}${if footer { " pele-actor-footer" } else { "" }}${class_names(col.class)}\" data-id=\"${esc_text(col.id)}\">${actor_svg(col.kind, col.x, top, col.w, col.h, col.label, ink)}</g>")
+}
+
+fn SeqPainter.badge(p: SeqPainter, i: u64, cx: f64, cy: f64, w: f64) -> str {
+    let tiny = p.d.tiny
+    "<g class=\"pele-sequence-number\"><rect x=\"${num(cx - w / 2.0)}\" y=\"${num(cy - BADGE_H / 2.0)}\" width=\"${num(w)}\" height=\"16\" rx=\"8\" fill=\"var(--_l)\" stroke=\"none\"/><text x=\"${num(cx)}\" y=\"${num(cy + tiny * 0.35)}\" text-anchor=\"middle\" font-size=\"${number_text(tiny)}\" fill=\"var(--_bg)\" stroke=\"none\">${esc(number_text(p.d.badges[i].number))}</text></g>"
+}
+
+fn SeqPainter.open_frame(mut p: SeqPainter, k: u64) {
+    p.open.push(k)
+    if p.d.frames[k].kind == "rect" {
+        p.y += 8.0
+        p.d.frames[k].top = p.y
+    } else {
+        p.y += 12.0
+        p.d.frames[k].top = p.y
+        p.y += geo.js.max(TAB_H, p.d.frames[k].title.height + 2.0)
+    }
+}
+
+fn SeqPainter.close_frame(mut p: SeqPainter, k: u64) {
+    p.open.truncate(p.open.len() - 1)
+    let bottom = p.y + 12.0
+    p.y = bottom
+    let frame = p.d.frames[k].clone()
+    let x = num(frame.x0)
+    let place = "x=\"$x\" y=\"${num(frame.top)}\" width=\"${num(frame.x1 - frame.x0)}\" height=\"${num(bottom - frame.top)}\""
+    if frame.kind == "rect" {
+        let fill = if frame.fill.is_empty() { "" } else { resolve_style(["fill:${frame.fill}"]).shape }
+        p.out.rects.push("<rect class=\"pele-rect\" $place${rounded(if fill.is_empty() { " fill-opacity=\"0.5\"" } else { fill })}/>")
+        return
+    }
+    let inner = "<rect $place fill=\"none\"$ROUNDED/>"
+    for i in 0..frame.divider_y.len() {
+        let dy = frame.divider_y[i]
+        let label = frame.divider_labels[i]
+        inner.push("<path d=\"M$x,${num(dy)}H${num(frame.x1)}\"$DASHED/>${p.backed(label, frame.x0 + 8.0 + label.width / 2.0, dy + 2.0 + label.height / 2.0, true)}")
+    }
+    inner.push("<rect x=\"$x\" y=\"${num(frame.top)}\" width=\"${num(frame.tab_w)}\" height=\"20\" fill=\"var(--_s)\"$ROUNDED/>")
+    inner.push("<text class=\"pele-frame-kind\" x=\"${num(frame.x0 + frame.tab_w / 2.0)}\" y=\"${num(frame.top + TAB_H / 2.0 + p.d.tiny * 0.35)}\" text-anchor=\"middle\" font-size=\"${number_text(p.d.tiny)}\" font-weight=\"var(--_hw)\" fill=\"var(--_m)\" stroke=\"none\">${frame.kind}</text>")
+    inner.push(p.backed(frame.title, frame.x0 + frame.tab_w + 8.0 + frame.title.width / 2.0, frame.top + geo.js.max(TAB_H, frame.title.height) / 2.0, true))
+    p.out.frames.push("<g class=\"pele-frame pele-frame-${frame.kind}\">$inner</g>")
+}
+
+fn SeqPainter.divide(mut p: SeqPainter) {
+    let k = p.open[p.open.len() - 1]
+    p.y += 12.0
+    let height = p.d.frames[k].divider_labels[p.d.frames[k].divider_y.len()].height
+    p.d.frames[k].divider_y.push(p.y)
+    p.y += height
+}
+
+fn SeqPainter.note(mut p: SeqPainter, view: SeqView, placement: SeqPlacement, i: u64) {
+    let h = view.label.height + 2.0 * geo.js.max(4.0, p.d.note_pad - 4.0)
+    let top = p.y + 10.0
+    let a = p.d.cols[view.a]
+    let x = match placement {
+        .Right => view.x + (a.right_edge() - a.x)
+        .Left => view.x + (a.left_edge() - a.x)
+        .Over => view.x
+    }
+    p.d.extend(x, x + view.w)
+    p.out.notes.push("<g class=\"pele-note\" data-id=\"i$i\"><rect x=\"${num(x)}\" y=\"${num(top)}\" width=\"${num(view.w)}\" height=\"${num(h)}\"$ROUNDED/>${label_svg(view.label, x + view.w / 2.0, top + h / 2.0, " class=\"pele-label\" stroke=\"none\" fill=\"var(--_fg)\"")}</g>")
+    p.y = top + h
+}
+
+priv fn central_svg(cx: f64, cy: f64, color: str) -> str { "<circle class=\"pele-central\" cx=\"${num(cx)}\" cy=\"${num(cy)}\" r=\"4\" fill=\"$color\" stroke=\"none\"/>" }
+
+/// A message as it is being drawn: the activations it starts, the width of its number, and the color it has on what is behind it.
+struct SeqStroke { line: SeqLine, circles: SeqCircles, starting: u64, badge: f64, ink: str = "", inner: str = "", heads: str = "" }
+
+fn SeqStroke.color(s: SeqStroke) -> str { if s.ink.is_empty() { "var(--_l)" } else { s.ink.clone() } }
+
+/// Whether the message's tail, where its number goes, is at the receiver.
+fn SeqStroke.is_backward(s: SeqStroke) -> bool { s.line.at_start && !s.line.at_end }
+fn SeqStroke.up(s: SeqStroke) -> f64 { if s.line.bottom { 1.0 } else { -1.0 } }
+fn SeqStroke.start_trim(s: SeqStroke) -> f64 { if s.line.at_start { seq_trim(s.line.head) } else { 0.0 } }
+fn SeqStroke.end_trim(s: SeqStroke) -> f64 { if s.line.at_end { seq_trim(s.line.head) } else { 0.0 } }
+
+/// The activation a `+` starts belongs to its message, so the arrow stops at its edge.
+priv fn started_by(messages: [SeqMessage], i: u64) -> u64 {
+    let starting: u64 = 0
+    for k in i + 1..messages.len() {
+        match messages[k].kind {
+            .ActiveStart => if messages[k].from == messages[i].to { starting += 1 }
+            .ActiveEnd | .Central => {}
+            _ => break
+        }
+    }
+    starting
+}
+
+/// Draws a message from a participant to itself; gives how far down it reaches.
+fn SeqPainter.self_message(mut p: SeqPainter, view: SeqView, mut s: SeqStroke, i: u64) -> f64 {
+    let a = p.d.cols[view.a].clone()
+    let label = view.label
+    let top = p.y + p.d.msg_gap + geo.js.max(0.0, (label.height - SELF_H) / 2.0)
+    let bottom = top + SELF_H
+    let x0 = if s.circles.from { a.x + CENTRAL_R } else { a.right_edge() }
+    let x1 = if s.circles.to { a.x + CENTRAL_R } else { a.right_edge(s.starting) }
+    let out = geo.js.max(x0, x1) + SELF_W + s.badge / 2.0
+    s.ink = ink_on(p.fill_under(a.x, out))
+    if s.circles.from { s.inner.push(central_svg(a.x, top, s.color())) }
+    if s.circles.to { s.inner.push(central_svg(a.x, bottom, s.color())) }
+    if s.badge > 0.0 {
+        if s.is_backward() {
+            s.inner.push(p.badge(i, x1, bottom, s.badge))
+            x1 += s.badge / 2.0
+        } else {
+            s.inner.push(p.badge(i, x0, top, s.badge))
+            x0 += s.badge / 2.0
+        }
+    }
+    // The loop leaves to the right and comes back heading left, which turns a half head over.
+    if s.line.at_start { s.heads.push(seq_head(s.line.head, x0, top, -1.0, s.up(), s.color())) }
+    if s.line.at_end { s.heads.push(seq_head(s.line.head, x1, bottom, -1.0, -s.up(), s.color())) }
+    let from = "M${num(x0 + s.start_trim())},${num(top)}"
+    let to = "H${num(x1 + s.end_trim())}"
+    let path = if p.right_angles {
+        "${from}H${num(out)}V${num(bottom)}$to"
+    } else {
+        "${from}H${num(out - 6.0)}A6,6 0 0 1 ${num(out)},${num(top + 6.0)}V${num(bottom - 6.0)}A6,6 0 0 1 ${num(out - 6.0)},${num(bottom)}$to"
+    }
+    s.inner = "<path d=\"$path\"${if s.line.dotted { DASHED } else { "" }}/>${s.heads}${s.inner}"
+    p.d.extend(a.x, out + 8.0 + label.width)
+    if label.width > 0.0 {
+        let attrs = fill_attribute(ink_on(p.fill_under(out + 8.0, out + 8.0 + label.width)))
+        p.out.labels.push("<g class=\"pele-edge-label\" data-id=\"i$i\">${label_svg(label, out + 8.0 + label.width / 2.0, (top + bottom) / 2.0, attrs)}</g>")
+    }
+    // A label taller than the loop reaches below it, so the next row starts under the label.
+    geo.js.max(bottom, (top + bottom) / 2.0 + label.height / 2.0)
+}
+
+/// Draws a message between two participants; gives its height on the page.
+fn SeqPainter.message(mut p: SeqPainter, view: SeqView, mut s: SeqStroke, i: u64) -> f64 {
+    let a = p.d.cols[view.a].clone()
+    let b = p.d.cols[view.b].clone()
+    let label = view.label
+    let dir = if b.x > a.x { 1.0 } else { -1.0 }
+    let creating = b.create_at == i
+    s.ink = ink_on(p.fill_under(geo.js.min(a.x, b.x), geo.js.max(a.x, b.x)))
+    let line_y = p.y + p.d.msg_gap + geo.js.max(if label.height > 0.0 { label.height + 2.0 } else { 6.0 }, if creating { b.h / 2.0 - p.d.msg_gap + 6.0 } else { 0.0 })
+    let x0 = if dir > 0.0 { a.right_edge() } else { a.left_edge() }
+    let x1 = if dir > 0.0 { b.left_edge(s.starting) } else { b.right_edge(s.starting) }
+    if creating {
+        p.d.cols[view.b].top = line_y - b.h / 2.0
+        p.d.cols[view.b].life_start = line_y - b.h / 2.0 + b.h
+        x1 = b.x - dir * (if is_figure(b.kind) { 18.0 } else { b.w / 2.0 + 1.0 })
+    }
+    if s.circles.from {
+        s.inner.push(central_svg(a.x, line_y, s.color()))
+        x0 = a.x + dir * CENTRAL_R
+    }
+    if s.circles.to {
+        s.inner.push(central_svg(b.x, line_y, s.color()))
+        x1 = b.x - dir * CENTRAL_R
+    }
+    if s.badge > 0.0 {
+        // The number sits on the lifeline at the tail of the arrow, past a connection circle if there is one.
+        if s.is_backward() {
+            let cx = if s.circles.to { x1 - dir * (s.badge / 2.0 + 2.0) } else { x1 }
+            s.inner.push(p.badge(i, cx, line_y, s.badge))
+            x1 = cx - dir * s.badge / 2.0
+        } else {
+            let cx = if s.circles.from { x0 + dir * (s.badge / 2.0 + 2.0) } else { x0 }
+            s.inner.push(p.badge(i, cx, line_y, s.badge))
+            x0 = cx + dir * s.badge / 2.0
+        }
+    }
+    if s.line.at_start { s.heads.push(seq_head(s.line.head, x0, line_y, -dir, s.up() * dir, s.color())) }
+    if s.line.at_end { s.heads.push(seq_head(s.line.head, x1, line_y, dir, s.up() * dir, s.color())) }
+    s.inner = "<path d=\"M${num(x0 + dir * s.start_trim())},${num(line_y)}H${num(x1 - dir * s.end_trim())}\"${if s.line.dotted { DASHED } else { "" }}/>${s.heads}${s.inner}"
+    if label.width > 0.0 {
+        let l = geo.js.min(x0, x1)
+        let r = geo.js.max(x0, x1)
+        let cx = if p.align < 0.0 { l + MSG_PAD + label.width / 2.0 } else if p.align > 0.0 { r - MSG_PAD - label.width / 2.0 } else { (l + r) / 2.0 }
+        p.d.extend(cx - label.width / 2.0, cx + label.width / 2.0)
+        p.out.labels.push("<g class=\"pele-edge-label\" data-id=\"i$i\">${p.backed(label, cx, line_y - 4.0 - label.height / 2.0)}</g>")
+    }
+    if creating { p.y = line_y + b.h / 2.0 - 6.0 }
+    line_y
+}
+
+fn SeqPainter.view(mut p: SeqPainter, view: SeqView, messages: [SeqMessage], i: u64) needs { Widths } {
+    let line = match messages[i].kind {
+        .Note(placement) => {
+            p.note(view, placement, i)
+            return
+        }
+        .Line(line) => line
+        _ => return
+    }
+    let s = SeqStroke { line, circles: messages[i].circles, starting: started_by(messages, i), badge: p.d.badge_width(i) }
+    let line_y = if view.a == view.b { p.self_message(view, mut s, i) } else { p.message(view, mut s, i) }
+    p.out.edges.push("<g class=\"pele-edge pele-message\" data-id=\"i$i\"${if s.ink.is_empty() { "" } else { " stroke=\"${s.ink}\"" }}>${s.inner}</g>")
+    p.y = geo.js.max(p.y, line_y)
+    if p.d.cols[view.a].destroy_at == i { p.destroy(view.a, line_y) }
+    if p.d.cols[view.b].destroy_at == i && view.a != view.b { p.destroy(view.b, line_y) }
+}
+
+fn SeqPainter.step(mut p: SeqPainter, messages: [SeqMessage], i: u64) needs { Widths } {
+    match messages[i].kind {
+        .ActiveStart => if p.d.column(messages[i].from) is .Some(k) { p.d.cols[k].activations.push(p.y) }
+        .ActiveEnd => if p.d.column(messages[i].from) is .Some(k) { if !p.d.cols[k].activations.is_empty() { p.y = geo.js.max(p.y, p.end_activation(k, p.y)) } }
+        .Open(_) => p.open_frame(p.d.frame_at[i])
+        .Divide => p.divide()
+        .Shut => p.close_frame(p.d.frame_at[i])
+        _ => if p.d.views[i].clone() is .Some(view) { p.view(view, messages, i) }
+    }
+}
+
+/// The participants that stand at the top, and the lifelines' starts; gives how low they reach.
+fn SeqPainter.stand(mut p: SeqPainter) {
+    let title_h: f64 = 0.0
+    for run in p.d.runs { title_h = geo.js.max(title_h, run.title.height) }
+    let bottom: f64 = 0.0
+    for col in p.d.cols { if col.create_at == NONE { bottom = geo.js.max(bottom, col.h) } }
+    if !p.d.runs.is_empty() { bottom = p.d.box_pad + (if title_h > 0.0 { title_h + 4.0 } else { 0.0 }) + bottom }
+    for i in 0..p.d.cols.len() {
+        p.d.cols[i].top = bottom - p.d.cols[i].h
+        p.d.cols[i].life_start = bottom
+    }
+    p.y = bottom + 6.0
+}
+
+fn SeqPainter.boxes_svg(p: SeqPainter, bottom: f64) -> str {
+    let out = ""
+    for k in 0..p.d.runs.len() {
+        let (x0, x1) = p.d.run_edges(k)
+        let run = p.d.runs[k]
+        let b = p.boxes[run.in_box]
+        let fill = if b.fill == "transparent" { "" } else { resolve_style(["fill:${b.fill}"]).shape }
+        let ink = fill_attribute(ink_on(b.fill))
+        out.push("<g class=\"pele-cluster pele-box\"${if b.name is .Some(name) { " data-id=\"${esc_text(name)}\"" } else { "" }}>")
+        out.push("<rect x=\"${num(x0)}\" y=\"0\" width=\"${num(x1 - x0)}\" height=\"${num(bottom + p.d.box_pad)}\" fill=\"var(--_a)\" stroke=\"var(--_b)\"${rounded(if fill.is_empty() { " fill-opacity=\"0.5\"" } else { fill })}/>")
+        out.push(label_svg(run.title, (x0 + x1) / 2.0, p.d.box_pad / 2.0 + 2.0 + run.title.height / 2.0, " class=\"pele-cluster-label\"${if ink.is_empty() { " fill=\"var(--_m)\"" } else { ink }}"))
+        out.push("</g>")
+    }
+    out
+}
+
+priv fn group_svg(attrs: str, content: str) -> str { if content.is_empty() { "" } else { "<g $attrs>$content</g>" } }
+
+priv fn last_first(parts: [str]) -> str {
+    let out = ""
+    for i in 0..parts.len() { out.push(parts[parts.len() - 1 - i]) }
+    out
+}
+
+fn render_sequence(db: SeqDb, config: Conf, look: Look) -> Drawing needs { Widths } {
+    let conf = config.get("sequence")
+    let d = SeqDrawing.of(conf, look)
+    d.lay_out(db, conf)
+    let align = match conf.get("messageAlign").text() ?? "" {
+        "left" => -1.0
+        "right" => 1.0
+        _ => 0.0
+    }
+    let p = SeqPainter { d, boxes: db.boxes.clone(), right_angles: conf.get("rightAngles").is_true(), align, y: 0.0 }
+    p.stand()
+    for i in 0..db.messages.len() { p.step(db.messages, i) }
+    p.y += 20.0
+    let y = p.y
+    for k in 0..p.d.cols.len() { while !p.d.cols[k].activations.is_empty() { p.end_activation(k, y) } }
+    let bottom = y
+    if !conf.get("mirrorActors").is_false() {
+        let foot: f64 = 0.0
+        for k in 0..p.d.cols.len() {
+            if p.d.cols[k].life_end >= 0.0 { continue }
+            foot = geo.js.max(foot, p.d.cols[k].h)
+            p.participant(k, y, true)
+        }
+        bottom = y + foot
+    }
+    let lifelines = ""
+    for k in 0..p.d.cols.len() {
+        p.participant(k, p.d.cols[k].top, false)
+        let col = p.d.cols[k]
+        let end = if col.life_end >= 0.0 { col.life_end } else { y }
+        if end > col.life_start { lifelines.push("<path class=\"pele-lifeline\" data-id=\"${esc_text(col.id)}\" d=\"M${num(col.x)},${num(col.life_start)}V${num(end)}\"/>") }
+    }
+    let boxes = p.boxes_svg(bottom)
+    if !p.d.runs.is_empty() { bottom += p.d.box_pad }
+
+    let min_y: f64 = 0.0
+    let title_svg = ""
+    let title = title_label(db.title, look.face, look.size, std.f64.INFINITY)
+    if p.d.min_x > p.d.max_x { p.d.extend(0.0, geo.js.max(title.width, 40.0)) }
+    if title.width > 0.0 {
+        let cx = (p.d.min_x + p.d.max_x) / 2.0
+        p.d.extend(cx - title.width / 2.0, cx + title.width / 2.0)
+        min_y = -title.height - 12.0
+        title_svg = label_svg(title, cx, min_y + title.height / 2.0, " class=\"pele-title\" font-weight=\"var(--_tw)\"")
+    }
+    let small = number_text(p.d.small)
+    let content = cat([
+        "<g transform=\"translate(${num(PAD - p.d.min_x)},${num(PAD - min_y)})\">", title_svg
+        group_svg("class=\"pele-boxes\" font-size=\"$small\"", boxes)
+        group_svg("class=\"pele-rects\" fill=\"var(--_a)\"", last_first(p.out.rects))
+        group_svg("class=\"pele-lifelines\" fill=\"none\" stroke=\"var(--_b)\"", lifelines)
+        group_svg("class=\"pele-activations\" fill=\"var(--_s)\" stroke=\"var(--_b)\"", last_first(p.out.activations))
+        group_svg("class=\"pele-frames\" font-size=\"$small\" stroke=\"var(--_b)\"", p.out.frames)
+        group_svg("class=\"pele-edges\" fill=\"none\" stroke=\"var(--_l)\" stroke-linecap=\"round\"", p.out.edges)
+        group_svg("class=\"pele-destroys\" fill=\"none\" stroke=\"var(--_l)\" stroke-width=\"1.5\" stroke-linecap=\"round\"", p.out.crosses)
+        group_svg("class=\"pele-edge-labels\" font-size=\"$small\"", p.out.labels)
+        group_svg("class=\"pele-notes\" font-size=\"$small\" fill=\"var(--_a)\" stroke=\"var(--_b)\"", p.out.notes)
+        group_svg("class=\"pele-nodes\"", p.out.actors), "</g>"
+    ])
+    svg_document("sequence", std.f64.ceil(p.d.max_x - p.d.min_x + 2.0 * PAD), std.f64.ceil(bottom - min_y + 2.0 * PAD), look, db.acc, content)
+}

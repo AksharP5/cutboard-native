@@ -1,0 +1,186 @@
+/// The state of the editor as `oracle/editor/recorder.tsx` writes it down, and setting state by upstream's names.
+namespace editor
+
+fn quoted(s: str) -> str { std.json.encode(s) }
+
+/// Ids by the names of the script.
+struct Names { given: Map<str, str> = Map.new(), back: Map<str, str> = Map.new() }
+
+fn Names.of(n: Names, id: str) -> str { n.given.lookup(id) ?? id.clone() }
+
+fn Names.id(n: Names, name: str) -> str { n.back.lookup(name) ?? name.clone() }
+
+fn Names.add(mut n: Names, id: str, prefix: str) {
+    if n.given.contains(id) { return }
+    let name = "$prefix${n.given.len()}"
+    n.given.insert(id.clone(), name.clone())
+    n.back.insert(move name, id.clone())
+}
+
+fn id_json(n: Names, id: Option<str>) -> str { if id is .Some(v) { quoted(n.of(v)) } else { "null" } }
+
+fn list_json(n: Names, ids: [str]) -> str {
+    let names = [quoted(n.of(id)) for id in ids]
+    names.sort()
+    "[${std.text.join(names, ",")}]"
+}
+
+fn set_json(n: Names, ids: Set<str>) -> str {
+    let all = [id.clone() for id in ids.items_view()]
+    list_json(n, all)
+}
+
+/// A variant as upstream's string literal.
+fn camel(variant: str) -> str {
+    let out = ""
+    for i in 0..variant.len() { out.push_byte((if i == 0 { std.text.ascii_lower(variant.byte(i)) } else { variant.byte(i) }) & 127) }
+    quoted(out)
+}
+
+fn cursor_name(c: Cursor) -> str {
+    match c {
+        .Auto => "auto"
+        .Text => "text"
+        .Crosshair => "crosshair"
+        .Grabbing => "grabbing"
+        .Grab => "grab"
+        .Pointer => "pointer"
+        .Move => "move"
+        .Wait => "wait"
+        .EwResize => "ew-resize"
+        .NsResize => "ns-resize"
+        .NeswResize => "nesw-resize"
+        .NwseResize => "nwse-resize"
+        .Eraser { .. } => "eraser"
+        .Laser { .. } => "laser"
+        .BucketFill { color } => "bucket $color"
+        .Rotate { degrees } => "rotate ${degrees.to_i64()}"
+    }
+}
+
+/// `key` of `Recorder.state`, as JSON; `.None` when there is no such key.
+fn state_json(e: Editor, n: Names, key: str) -> Option<str> {
+    let s = e.state
+    .Some(match key {
+        "tool" => std.json.encode(s.active_tool.ty)
+        "toolLocked" => "${s.active_tool.locked}"
+        "toolBefore" => if s.active_tool.last_active_tool is .Some(t) { std.json.encode(t) } else { "null" }
+        "fromSelection" => "${s.active_tool.from_selection}"
+        "scrollX" => "${s.scroll_x}"
+        "scrollY" => "${s.scroll_y}"
+        "zoom" => "${s.zoom}"
+        "width" => "${s.width}"
+        "height" => "${s.height}"
+        "selected" => set_json(n, s.selected_element_ids)
+        "previouslySelected" => set_json(n, s.previous_selected_element_ids)
+        "groups" => set_json(n, s.selected_group_ids)
+        "editingGroup" => id_json(n, s.editing_group_id)
+        "line" => if s.selected_linear_element is .Some(l) { "{\"id\":${quoted(n.of(l.element_id))},\"isEditing\":${l.is_editing}}" } else { "null" }
+        "box" => if s.selection_element is .Some(b) { "[${b.x},${b.y},${b.width},${b.height}]" } else { "null" }
+        "newElement" => id_json(n, s.new_element)
+        "resizingElement" => id_json(n, s.resizing_element)
+        "multiElement" => id_json(n, s.multi_element)
+        "editingText" => id_json(n, s.editing_text_element)
+        "editingFrame" => id_json(n, s.editing_frame)
+        "isDragging" => "${s.selected_elements_are_being_dragged}"
+        "isResizing" => "${s.is_resizing}"
+        "isRotating" => "${s.is_rotating}"
+        "isCropping" => "${s.is_cropping}"
+        "cropping" => id_json(n, s.cropping_element_id)
+        "frameToHighlight" => id_json(n, s.frame_to_highlight)
+        "elementsToHighlight" => if s.elements_to_highlight is .Some(ids) { list_json(n, ids) } else { "null" }
+        "hovered" => set_json(n, s.hovered_element_ids)
+        "activeLocked" => id_json(n, s.active_locked_id)
+        "snapLines" => "${s.snap_lines.len()}"
+        "openPopup" => if s.open_popup is .Some(p) { camel("$p") } else { "null" }
+        "openMenu" => if s.open_menu.is_some() { "\"canvas\"" } else { "null" }
+        "openDialog" => if s.open_dialog is .Some(d) { dialog_name(d) } else { "null" }
+        "contextMenu" => if s.context_menu is .Some(m) { "[${m.left},${m.top}]" } else { "null" }
+        "toast" => if s.toast is .Some(t) { quoted(t.message) } else { "null" }
+        "viewMode" => "${s.view_mode_enabled}"
+        "bindingEnabled" => "${s.is_binding_enabled}"
+        "cursorButton" => std.json.encode(s.cursor_button)
+        "scrolledOutside" => "${s.scrolled_outside}"
+        "erasing" => set_json(n, e.pending_erasure)
+        "cursor" => quoted(cursor_name(e.cursor.shown))
+        _ => { return .None }
+    })
+}
+
+fn dialog_name(d: model.Dialog) -> str {
+    match d {
+        .ImageExport { .. } => "\"imageExport\""
+        .Help => "\"help\""
+        .JsonExport => "\"jsonExport\""
+        .Ttd { .. } => "\"ttd\""
+        .CommandPalette => "\"commandPalette\""
+        .Settings => "\"settings\""
+        .ElementLinkSelector { .. } => "\"elementLinkSelector\""
+        .Charts { .. } => "\"charts\""
+    }
+}
+
+fn text_in(c: std.json.Cursor) -> Option<str> { if (c.kind() ?? .Null) is .Str { .Some(c.as_str() ?? "") } else { .None } }
+
+fn texts_in(c: std.json.Cursor) -> Vec<str> {
+    let items = c
+    let out: Vec<str> = []
+    while (items.next_elem() ?? .None) is .Some(x) { out.push(text_in(x) ?? "") }
+    out
+}
+
+/// The keys of an object that are on, as ids.
+fn ids_on(n: Names, c: std.json.Cursor) -> Set<str> {
+    let fields = c
+    let out: Set<str> = Set.new()
+    while (fields.next_field() ?? .None) is .Some(f) { if f.value.as_bool() ?? false { out.insert(n.id(f.key_str() ?? "")) } }
+    out
+}
+
+fn tool_named(name: str) -> model.ToolType { std.json.decode<model.ToolType>(quoted(name)) ?? .Selection }
+
+/// Sets state by upstream's names. Returns the first one it does not know.
+fn patch_state(mut e: Editor, n: Names, patch: std.json.Cursor) -> Option<str> {
+    let fields = patch
+    while (fields.next_field() ?? .None) is .Some(f) {
+        let v = f.value
+        let key = f.key_str() ?? ""
+        let number = v.as_f64() ?? 0.0
+        let on = v.as_bool() ?? false
+        let id: Option<str> = if text_in(v) is .Some(name) { .Some(n.id(name)) } else { .None }
+        match key {
+            "selectedElementIds" => { e.state.selected_element_ids = ids_on(n, v) }
+            "previousSelectedElementIds" => { e.state.previous_selected_element_ids = ids_on(n, v) }
+            "selectedGroupIds" => { e.state.selected_group_ids = ids_on(n, v) }
+            "editingGroupId" => { e.state.editing_group_id = move id }
+            "croppingElementId" => { e.state.cropping_element_id = move id }
+            "editingFrame" => { e.state.editing_frame = move id }
+            "activeLockedId" => { e.state.active_locked_id = move id }
+            "selectedLinearElement" => { e.state.selected_linear_element = .None }
+            "scrollX" => { e.state.scroll_x = number }
+            "scrollY" => { e.state.scroll_y = number }
+            "zoom" => { e.state.zoom = (v.field("value") ?? v).as_f64() ?? 1.0 }
+            "gridSize" => { e.state.grid_size = number }
+            "gridStep" => { e.state.grid_step = number }
+            "gridModeEnabled" => { e.state.grid_mode_enabled = on }
+            "objectsSnapModeEnabled" => { e.state.objects_snap_mode_enabled = on }
+            "viewModeEnabled" => { e.state.view_mode_enabled = on }
+            "zenModeEnabled" => { e.state.zen_mode_enabled = on }
+            "penMode" => { e.state.pen_mode = on }
+            "penDetected" => { e.state.pen_detected = on }
+            "showHints" => { e.state.show_hints = on }
+            "theme" => { e.state.theme = std.json.decode<model.Theme>(quoted(text_in(v) ?? "")) ?? .Light }
+            "boxSelectionMode" => { e.state.box_selection_mode = std.json.decode<model.BoxSelectionMode>(quoted(text_in(v) ?? "")) ?? .Contain }
+            "inputDevice" => { e.state.input_device = std.json.decode<model.InputDevice>(quoted(text_in(v) ?? "")) ?? .Auto }
+            "bindingPreference" => { e.state.binding_preference = std.json.decode<model.BindingPreference>(quoted(text_in(v) ?? "")) ?? .Enabled }
+            "currentItemRoundness" => { e.state.current_item_roundness = std.json.decode<model.StrokeRoundness>(quoted(text_in(v) ?? "")) ?? .Sharp }
+            "currentItemBackgroundColor" => { e.state.current_item_background_color = text_in(v) ?? "" }
+            "currentItemStrokeColor" => { e.state.current_item_stroke_color = text_in(v) ?? "" }
+            "preferredSelectionTool" => {
+                e.state.preferred_selection_tool = model.PreferredSelectionTool { lasso: (text_in(v.field("type") ?? v) ?? "") == "lasso", initialized: true }
+            }
+            _ => { return .Some(move key) }
+        }
+    }
+    .None
+}

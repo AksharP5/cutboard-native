@@ -34,13 +34,6 @@ fn StateLexer.last(mut l: StateLexer, kind: StateToken, end: u64) -> bool {
     l.s.leave(0)
 }
 
-/// Passes over white space up to the end of the line.
-fn StateLexer.blanks(mut l: StateLexer) -> bool {
-    if l.s.byte() == '\n' || !is_space(l.s.src, l.s.p) { return false }
-    while l.s.byte() != '\n' && is_space(l.s.src, l.s.p) { l.s.p += space_len(l.s.src, l.s.p) }
-    true
-}
-
 fn StateLexer.comment(mut l: StateLexer) -> bool {
     if l.s.byte() != '#' && !(l.s.sees("%%") && l.s.byte(2) != '{') { return false }
     l.s.p = l.s.until("\n")
@@ -151,7 +144,7 @@ fn StateLexer.description(mut l: StateLexer) -> bool {
 }
 
 fn StateLexer.document(mut l: StateLexer, root: bool) -> bool {
-    if if root { l.root_first() } else { l.blanks() } { return true }
+    if if root { l.root_first() } else { l.s.blanks() } { return true }
     if l.comment() || l.statement_word(root) || root && l.accessibility() { return true }
     let c = l.s.byte()
     if root {
@@ -197,7 +190,7 @@ fn StateLexer.stereotype(mut l: StateLexer) -> bool {
 }
 
 fn StateLexer.state(mut l: StateLexer) -> bool {
-    if l.blanks() || l.comment() || l.stereotype() { return true }
+    if l.s.blanks() || l.comment() || l.stereotype() { return true }
     let c = l.s.byte()
     if c == '"' { return l.s.enter(.StateString, 1) }
     let q = if c == '\n' { l.s.past_space() } else { l.s.p }
