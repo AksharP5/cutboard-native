@@ -3,7 +3,6 @@
 namespace typeface
 
 priv const MAX_NESTING: u32 = 64
-priv const MAX_GLYPHS: u64 = 1 << 20
 
 /// Runs one lookup over the whole run.
 priv fn substitute(d: [u8], f: Face, mut b: Buffer, use_: Lookup) {
@@ -20,7 +19,6 @@ priv fn substitute(d: [u8], f: Face, mut b: Buffer, use_: Lookup) {
     while at < b.glyphs.len() {
         let next = if may_start(d, f, b, use_, at) { substitute_at(d, f, mut b, use_, at, 0) } else { NO_MATCH }
         at = if next == NO_MATCH { at + 1 } else { next }
-        if b.glyphs.len() > MAX_GLYPHS { return }
     }
 }
 
@@ -33,6 +31,7 @@ priv fn may_start(d: [u8], f: Face, b: Buffer, use_: Lookup, at: u64) -> bool {
 priv fn substitute_at(d: [u8], f: Face, mut b: Buffer, use_: Lookup, at: u64, depth: u32) -> u64 {
     let ty = be16(d, use_.at)
     for i in 0..off16(d, use_.at + 4) {
+        if !b.may_go_on() { return NO_MATCH }
         let sub = use_.at + off16(d, use_.at + 6 + 2 * i)
         let kind = ty
         if ty == 7 {
@@ -99,6 +98,7 @@ priv fn multiple_substitution(d: [u8], f: Face, mut b: Buffer, sub: u64, at: u64
         replace_glyph(d, f, mut b, at, be16(d, sequence + 2), 0, 0)
         return at + 1
     }
+    if b.glyphs.len() + count > b.room { return NO_MATCH }
     let class: u32 = if b.glyphs[at].props & CLASS_LIGATURE != 0 { CLASS_BASE } else { 0 }
     let lig_id = b.glyphs[at].lig_id
     let original = b.glyphs[at]
@@ -126,6 +126,7 @@ priv fn ligature_substitution(d: [u8], f: Face, mut b: Buffer, use_: Lookup, sub
     if index >= be16(d, sub + 4) { return NO_MATCH }
     let set = sub + off16(d, sub + 6 + 2 * index.to_u64())
     for i in 0..off16(d, set) {
+        if !b.may_go_on() { return NO_MATCH }
         let ligature = set + off16(d, set + 2 + 2 * i)
         let count = off16(d, ligature + 2)
         if count == 0 { continue }
@@ -263,6 +264,7 @@ priv fn apply_context(
     if set_offset == 0 { return NO_MATCH }
     let set = sub + set_offset
     for i in 0..off16(d, set) {
+        if !b.may_go_on() { return NO_MATCH }
         let rule = set + off16(d, set + 2 + 2 * i)
         let count = off16(d, rule)
         if count == 0 { continue }
@@ -307,6 +309,7 @@ priv fn apply_chain(
     if set_offset == 0 { return NO_MATCH }
     let set = sub + set_offset
     for i in 0..off16(d, set) {
+        if !b.may_go_on() { return NO_MATCH }
         let rule = set + off16(d, set + 2 + 2 * i)
         let before_count = off16(d, rule)
         let input = rule + 2 + 2 * before_count
@@ -384,6 +387,7 @@ priv fn apply_nested(
     let table = if is_gpos { f.gpos.at } else { f.gsub.at }
     let end = match_end
     for i in 0..rule.record_count {
+        if !b.may_go_on() { return end }
         let which = off16(d, rule.records + 4 * i)
         let count = b.matched.len() - saved
         if which >= count { continue }
