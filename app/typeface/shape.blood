@@ -3,13 +3,45 @@ namespace typeface
 
 /// `b` holds the run's characters in logical order; afterwards it holds its glyphs in visual order.
 priv fn shape_run(d: [u8], mut f: Face, plan: Plan, mut b: Buffer, mut scratch: Vec<Glyph>) {
-    b.limit()
-    if b.is_rtl {
+    let is_rtl = b.is_rtl
+    if is_rtl {
         for g in mut b.glyphs {
             let other = mirrored(g.cp)
             if other != g.cp && f.cached_glyph(d, other) != 0 { g.cp = other }
         }
     }
+    b.is_rtl = runs_right_to_left(plan, b)
+    if b.is_rtl != is_rtl { reverse_graphemes(mut b) }
+    shape_natively(d, mut f, plan, mut b, mut scratch)
+    b.is_rtl = is_rtl
+}
+
+/// Digits of right-to-left scripts run left to right.
+priv fn runs_right_to_left(plan: Plan, b: Buffer) -> bool {
+    match plan.direction {
+        .Either => b.is_rtl
+        .Left => false
+        .Right => b.is_rtl || b.glyphs.any({ g => props(g.cp).gc() == GC_LETTER })
+            || !b.glyphs.any({ g => is_digit(g) || is_regional(g.cp) })
+    }
+}
+
+priv fn reverse_graphemes(mut b: Buffer) {
+    let start: u64 = 0
+    for i in 1..b.glyphs.len() + 1 {
+        if i < b.glyphs.len() && b.glyphs[i].cluster == b.glyphs[start].cluster { continue }
+        reverse_glyphs(mut b, start, i)
+        start = i
+    }
+    b.glyphs.reverse()
+}
+
+priv fn reverse_glyphs(mut b: Buffer, from: u64, to: u64) {
+    for i in 0..(to - from) / 2 { b.glyphs.swap(from + i, to - 1 - i) }
+}
+
+priv fn shape_natively(d: [u8], mut f: Face, plan: Plan, mut b: Buffer, mut scratch: Vec<Glyph>) {
+    b.limit()
     match plan.shaper {
         .Thai => split_sara_am(mut b)
         .Hangul => arrange_jamo(d, mut f, mut b)
@@ -86,7 +118,7 @@ priv fn place_glyphs(d: [u8], mut f: Face, mut b: Buffer, plan: Plan) {
         }
     }
     finish_attachments(mut b)
-    if plan.places_marks { place_marks(d, f, mut b) }
+    if plan.places_marks { place_marks(d, f, mut b, plan.is_rtl) }
     for i in 0..b.glyphs.len() {
         if b.glyphs[i].space > SPACE_PLAIN { size_space(d, mut f, mut b.glyphs[i]) }
     }

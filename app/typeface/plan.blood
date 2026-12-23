@@ -8,6 +8,16 @@ priv enum Shaper { Default, Arabic, Hebrew, Thai, Hangul, Indic, Khmer, Myanmar,
 @derive(Copy, Eq)
 priv enum ZeroMarks { Never, Early, Late }
 
+/// The way a script runs; a run laid out the other way is still shaped the script's own way.
+@derive(Copy, Eq)
+priv enum Direction { Left, Right, Either }
+
+priv const RTL_SCRIPTS: [str; 36] = [
+    "arab", "hebr", "syrc", "thaa", "cprt", "khar", "phnx", "nko ", "lydi", "avst", "armi", "phli", "prti", "sarb",
+    "orkh", "samr", "mand", "merc", "mero", "mani", "mend", "nbat", "narb", "palm", "phlp", "hatr", "adlm", "rohg",
+    "sogo", "sogd", "elym", "chrs", "yezi", "ougr", "gara", "sidt",
+]
+
 /// Feature bits in `Glyph.mask` and `Lookup.mask`; bit 1 is on for every glyph.
 priv const MASK_ALL: u32 = 1
 priv const MASK_FRAC: u32 = 2
@@ -43,6 +53,7 @@ pub struct Plan {
     /// Marks the font has no positions for are placed by hand.
     places_marks: bool = false
     uses_morx: bool = false
+    direction: Direction = .Left
     /// The font only has an Indic script's older layout tables.
     is_old: bool = false
     has_fractions: bool = false
@@ -147,6 +158,11 @@ priv fn chosen_script(d: [u8], table: Table, script: u32) -> u32 {
     0
 }
 
+priv fn direction_of(script: u32) -> Direction {
+    if is_in_tags(RTL_SCRIPTS, script) { return .Right }
+    if is_in_tags(["hung", "ital", "runr", "tfng"], script) { .Either } else { .Left }
+}
+
 priv fn build_plan(d: [u8], f: Face, face: u32, script: u32, is_rtl: bool) -> Plan {
     let chosen = chosen_script(d, f.gsub, script)
     let uses_morx = f.morx.exists() && be16(d, f.morx.at) != 0
@@ -160,7 +176,10 @@ priv fn build_plan(d: [u8], f: Face, face: u32, script: u32, is_rtl: bool) -> Pl
         _ => .Never
     }
     let is_plain = own_shaper is .Default | .Arabic | .Hebrew | .Hangul
-    let plan = Plan { face, script, is_rtl, shaper, is_old: shaper == .Indic && chosen & 255 != '2', zero_marks, uses_morx }
+    let plan = Plan {
+        face, script, is_rtl, shaper, zero_marks, uses_morx, direction: direction_of(script)
+        is_old: shaper == .Indic && chosen & 255 != '2'
+    }
     let features = default_features(shaper, is_rtl)
     let kern = tag(b"kern")
     let mark = tag(b"mark")

@@ -83,21 +83,25 @@ priv fn placement_class(cp: u32, class: u32) -> u32 {
     }
 }
 
-/// Places every mark of the run around the glyph it follows. Characters that aren't drawn don't come between.
-priv fn place_marks(d: [u8], f: Face, mut b: Buffer) {
+/// Places every mark of the run around the glyph it follows; `is_rtl` is how the run is laid out. Characters that aren't drawn don't come between.
+priv fn place_marks(d: [u8], f: Face, mut b: Buffer, is_rtl: bool) {
     let base: u64 = 0
     while base < b.glyphs.len() {
         let end = base + 1
         if !b.glyphs[base].has(IS_UNICODE_MARK) {
-            while end < b.glyphs.len() && b.glyphs[end].has(IS_UNICODE_MARK | IS_IGNORABLE) { end += 1 }
-            if end > base + 1 { place_around(d, f, mut b, base, end) }
+            while end < b.glyphs.len() && b.glyphs[end].has(IS_UNICODE_MARK | IS_IGNORABLE | IS_HIDDEN) { end += 1 }
+            if end > base + 1 { place_around(d, f, mut b, base, end, is_rtl) }
         }
         base = end
     }
 }
 
-priv fn place_around(d: [u8], f: Face, mut b: Buffer, base: u64, end: u64) {
+priv fn place_around(d: [u8], f: Face, mut b: Buffer, base: u64, end: u64, is_rtl: bool) {
     let root = b.glyphs[base]
+    if root.id >= f.glyph_count {
+        for i in base + 1..end { if b.glyphs[i].has(IS_UNICODE_MARK) && props(b.glyphs[i].cp).gc() == GC_MN { b.glyphs[i].set_width(0) } }
+        return
+    }
     let outline = glyph_extents(d, f, root.id)
     let whole = Extents { left: 0, top: outline.top + root.y, width: f.advance(d, root.id), height: outline.height }
     let back: i32 = if b.is_rtl { 0 } else { -root.width() }
@@ -119,7 +123,7 @@ priv fn place_around(d: [u8], f: Face, mut b: Buffer, base: u64, end: u64) {
             if part != last_part {
                 last_part = part
                 last_class = 255
-                let before = if b.is_rtl { part_count - 1 - part } else { part }
+                let before = if is_rtl { part_count - 1 - part } else { part }
                 part_box = Extents { left: before * whole.width / part_count, width: whole.width / part_count, ..whole }
             }
         }
@@ -135,6 +139,7 @@ priv fn place_around(d: [u8], f: Face, mut b: Buffer, base: u64, end: u64) {
 }
 
 priv fn place_mark(d: [u8], f: Face, mut b: Buffer, at: u64, class: u32, mut box: Extents) {
+    if b.glyphs[at].id >= f.glyph_count { return }
     let mark = glyph_extents(d, f, b.glyphs[at].id)
     let gap = (f.upem / 16.0).to_i32()
     let x: i32 = 0
