@@ -35,8 +35,11 @@ struct SvgPainter {
     left: u64 = 300_000
 }
 
-priv const SVG_SHAPES: [str; 7] = ["path", "rect", "circle", "ellipse", "line", "polyline", "polygon"]
-priv const SVG_GROUPS: [str; 4] = ["g", "a", "switch", "svg"]
+fn is_svg_group(name: str) -> bool { name == "g" || name == "a" || name == "switch" || name == "svg" }
+
+priv fn is_svg_shape(name: str) -> bool {
+    match name { "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon" => true, _ => false }
+}
 
 /// `naturalWidth` and `naturalHeight`.
 fn SvgDocument.size(d: SvgDocument) -> (f64, f64) {
@@ -122,7 +125,7 @@ fn SvgPainter.ink_of(p: SvgPainter, at: u32, around: SvgInk) -> SvgInk {
 }
 
 /// What percentages of neither width nor height are of.
-priv fn SvgInk.diagonal(ink: SvgInk) -> f64 { std.f64.sqrt((ink.width * ink.width + ink.height * ink.height) / 2.0) }
+fn SvgInk.diagonal(ink: SvgInk) -> f64 { std.f64.sqrt((ink.width * ink.width + ink.height * ink.height) / 2.0) }
 
 fn share_of(text: str) -> f64 { geo.clamp(svg_length(text, 1.0, 1.0) ?? 1.0, 0.0, 1.0) }
 
@@ -146,8 +149,8 @@ fn SvgPainter.draw_children(mut p: SvgPainter, at: u32, ink: SvgInk, mut out: ra
 
 fn SvgPainter.draw(mut p: SvgPainter, at: u32, around: SvgInk, mut out: raster.List, mut fonts: typeface.Fonts, depth: u32) needs { std.tasks.Tasks } {
     let name = p.doc.nodes[at.to_u64()].name.clone()
-    let is_group = SVG_GROUPS.contains(name) || name == "use"
-    let is_shape = SVG_SHAPES.contains(name)
+    let is_group = is_svg_group(name) || name == "use"
+    let is_shape = is_svg_shape(name)
     if !is_group && !is_shape && name != "text" && name != "image" { return }
     if p.left == 0 || depth > 250 || p.doc.value(at, "display") == .Some("none") { return }
     p.left -= 1

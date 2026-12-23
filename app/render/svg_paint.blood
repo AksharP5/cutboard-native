@@ -155,7 +155,7 @@ fn SvgPainter.box_of(p: SvgPainter, at: u32, ink: SvgInk, depth: u32) -> Option<
         let box = p.box_within(target, ink, depth) ?? return .None
         return .Some(box.translate(p.length(at, "x", ink.width, ink), p.length(at, "y", ink.height, ink)))
     }
-    if SVG_GROUPS.contains(name) || name == "clipPath" || name == "mask" {
+    if is_svg_group(name) || name == "clipPath" || name == "mask" {
         let out: Option<geo.Bounds> = .None
         for child in p.doc.nodes[at.to_u64()].children { out = joined_box(out, p.box_within(child, ink, depth)) }
         return out
@@ -348,7 +348,7 @@ priv fn paint_rings(mut out: raster.List, area: geo.Bounds, to: geo.Affine, cent
     if is_opaque { out.fill_rect(area, last) } else if last.a > 0 {
         // All around the outermost circle.
         let around = path_through(ellipse_path(center.x, center.y, radius, radius), to)
-        around.segs.append_move(rounded_path(area.x1 - 1.0, area.y1 - 1.0, area.width() + 2.0, area.height() + 2.0, 0.0, 0.0).segs)
+        around.segs.append_move(move rounded_path(area.x1 - 1.0, area.y1 - 1.0, area.width() + 2.0, area.height() + 2.0, 0.0, 0.0).segs)
         out.fill(around, .EvenOdd, last)
     }
     out.push_transform(to)
@@ -357,7 +357,7 @@ priv fn paint_rings(mut out: raster.List, area: geo.Bounds, to: geo.Affine, cent
         let inner = t - 1.0 / RINGS.to_f64()
         let color = color_at(stops, (t + inner) / 2.0)
         let ring = ellipse_path(focus.x + (center.x - focus.x) * t, focus.y + (center.y - focus.y) * t, radius * t, radius * t)
-        if !is_opaque { ring.segs.append_move(ellipse_path(focus.x + (center.x - focus.x) * inner, focus.y + (center.y - focus.y) * inner, radius * inner, radius * inner).segs) }
+        if !is_opaque { ring.segs.append_move(move ellipse_path(focus.x + (center.x - focus.x) * inner, focus.y + (center.y - focus.y) * inner, radius * inner, radius * inner).segs) }
         if color.a > 0 { out.fill(ring, .EvenOdd, color) }
     }
     out.pop()
@@ -550,7 +550,8 @@ fn SvgPainter.bake(p: SvgPainter, list: raster.List, view: geo.Affine, width: u3
     let out = raster.Pixels.new(width, height)
     let rect = out.rect()
     let glyphs = GlyphShapes { fonts }
-    raster.Renderer.new().render(list, view, mut out, [rect], .Some(raster.Color.TRANSPARENT), p.images, raster.ListStore.new(), glyphs)
+    let painter = raster.Renderer.new()
+    painter.render(list, view, mut out, [rect], .Some(raster.Color.TRANSPARENT), p.images, raster.ListStore.new(), glyphs)
     out
 }
 

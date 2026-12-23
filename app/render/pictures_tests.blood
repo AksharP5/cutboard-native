@@ -3,16 +3,16 @@ namespace render
 
 struct PictureCase { name: str, scene: model.Scene, images: ImageCache, state: model.AppState, over: OverlayInput, has_overlay: bool, dpr: f64, picture: Vec<u8> }
 
-fn read_files(files: model.Files) -> ImageCache {
+fn read_files(files: model.Files, mut fonts: typeface.Fonts) -> ImageCache needs { std.tasks.Tasks } {
     let images = ImageCache.new()
     for file in files.by_id.values_view() {
-        try { images.insert(file.id, decode_image(file.bytes, file.mime_type)?) } catch { BadImage.Unsupported | BadImage.Unreadable => {} }
+        try { images.insert(file.id, decode_image(file.bytes, file.mime_type, mut fonts)?) } catch { BadImage.Unsupported | BadImage.Unreadable => {} }
     }
     images
 }
 
-fn load_pictures() -> Vec<PictureCase>
-    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, model.InvalidFile }
+fn load_pictures(mut fonts: typeface.Fonts) -> Vec<PictureCase>
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, std.json.Bad, model.InvalidFile }
 {
     let source: str = std.sys.Fs.read_text("app/render/fixtures/pictures.json")?
     let cases = std.json.Cursor.new(source)
@@ -25,7 +25,7 @@ fn load_pictures() -> Vec<PictureCase>
         let OverlayCase { state, over } = read_view(v)
         out.push(PictureCase {
             name
-            images: read_files(doc.files)
+            images: read_files(doc.files, mut fonts)
             scene: model.Scene.new(doc.elements)
             state
             over
@@ -60,7 +60,7 @@ test "scenes look as upstream draws them" {
         defer fonts.close()
         let wrong: Vec<str> = []
         let count: u64 = 0
-        for c in load_pictures()? {
+        for c in load_pictures(mut fonts)? {
             let canvas = Canvas.new()
             let input = SceneInput { dpr: c.dpr, location: "", clock: shape.LocalTime { now: 1.8e12 } }
             let _ = canvas.paint(c.scene, c.state, input, c.over, mut fonts, c.images)

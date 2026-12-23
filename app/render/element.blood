@@ -68,15 +68,26 @@ priv fn push_image(mut out: raster.List, images: ImageCache, e: model.Element, l
         let radius = shape.get_corner_radius(geo.js.min(e.width, e.height), e)
         out.push_clip_rrect(box, raster.Radii.all(radius), true)
     }
-    let stored = images.store.size(picture.image)
-    let kx = stored.0.to_f64() / picture.width
-    let ky = stored.1.to_f64() / picture.height
-    let from = if e.crop is .Some(c) {
-        geo.Bounds { x1: c.x * kx, y1: c.y * ky, x2: (c.x + c.width) * kx, y2: (c.y + c.height) * ky }
-    } else {
-        geo.Bounds { x2: stored.0.to_f64(), y2: stored.1.to_f64() }
+    let from = if e.crop is .Some(c) { geo.Bounds { x1: c.x, y1: c.y, x2: c.x + c.width, y2: c.y + c.height } } else {
+        geo.Bounds { x2: picture.width, y2: picture.height }
     }
-    out.image(if is_dark { picture.dark ?? picture.image } else { picture.image }, from, box, alpha, true)
+    match if is_dark { picture.dark } else { picture.light } {
+        .Pixels(id) => {
+            let stored = images.store.size(id)
+            let kx = stored.0.to_f64() / picture.width
+            let ky = stored.1.to_f64() / picture.height
+            out.image(id, geo.Bounds { x1: from.x1 * kx, y1: from.y1 * ky, x2: from.x2 * kx, y2: from.y2 * ky }, box, alpha, true)
+        }
+        .Drawing(id) => {
+            let kx = e.width / from.width()
+            let ky = e.height / from.height()
+            if alpha < 1.0 { out.push_layer(alpha, .SrcOver) }
+            out.push_clip_rect(box)
+            out.append(images.drawings.get(id), geo.Affine { a: kx, d: ky, e: -from.x1 * kx, f: -from.y1 * ky })
+            out.pop()
+            if alpha < 1.0 { out.pop() }
+        }
+    }
     if e.roundness.is_some() { out.pop() }
 }
 
