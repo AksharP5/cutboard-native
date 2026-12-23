@@ -44,6 +44,7 @@ pub linear struct Editor {
     // caches
     pub bounds: shape.BoundsCache
     pub selected: model.SelectedElements
+    pub live: LiveElements
     pub snap: shape.SnapCache
 
     priv requests: Vec<Request>
@@ -51,6 +52,21 @@ pub linear struct Editor {
     priv timers: Vec<Timer>
     priv deferred: Vec<Deferred>
     priv seen: Seen
+}
+
+/// The positions of the elements that are not deleted, kept until some are added, removed or reordered.
+pub struct LiveElements {
+    priv structure: Option<u64> = .None
+    pub positions: Vec<u64> = []
+}
+
+pub fn LiveElements.update(mut l: LiveElements, scene: model.Scene) {
+    if l.structure == .Some(scene.structure) { return }
+    l.structure = .Some(scene.structure)
+    l.positions.clear()
+    for i in 0..scene.elements.len() {
+        if !scene.elements[i].is_deleted { l.positions.push(i) }
+    }
 }
 
 @derive(Copy, Eq, Show) pub enum FormFactor { Desktop, Tablet, Phone }
@@ -69,6 +85,10 @@ pub struct Ui {
     pub clear_canvas_confirm: bool = false
     /// The colour picker on the screen is open, for the stroke or the background.
     pub eye_dropper: Option<EyeDropper> = .None
+    /// The names above frames are drawn, and can be clicked.
+    pub shows_frame_names: bool = true
+    /// Whether exported images are dark; `.None` follows the theme.
+    pub exports_dark: Option<bool> = .None
 }
 
 @derive(Copy, Eq, Show) pub enum EyeDropper { Stroke, Background, BucketFill }
@@ -104,8 +124,6 @@ pub enum TimerKind {
     ForgetTap
     /// Opens the context menu under a finger that stays put.
     LongPress
-    /// Ends a wheel gesture.
-    WheelEnd
     ToastEnd
 }
 
@@ -118,6 +136,14 @@ pub enum Deferred {
     Perform(Action)
     /// Ends text editing if the editor that was open is still the one open.
     SubmitText { session: u64 }
+    /// `release` says where the mouse is when a gesture just ended there.
+    RefreshHover { release: Option<geo.Point> }
+    /// Advances the list markers of duplicates, once the duplicates are committed.
+    AdvanceListMarkers(Vec<MarkerAdvance>)
+    /// Counts on the list markers of duplicates, as an undo step of its own.
+    NumberDuplicates { ids: Vec<str> }
+    /// Edits a duplicated text, or the words of its only list item.
+    EditDuplicate { id: str, item: Option<MarkerAdvance> }
     Handle(Event)
 }
 
@@ -168,6 +194,7 @@ pub fn Editor.new(move scene: model.Scene, move state: model.AppState, move font
         clipboard: Clipboard {}
         bounds: shape.BoundsCache.new()
         selected: model.SelectedElements.new()
+        live: LiveElements {}
         snap: shape.SnapCache.new()
         requests: []
         next_request: 1
@@ -261,14 +288,22 @@ priv fn Editor.settle(mut e: Editor) {
         match move task {
             .Perform(action) => { let _ = perform(mut e, move action, .Api) }
             .SubmitText { session } => submit_text_session(mut e, session)
+            .RefreshHover { release } => e.refresh_hover(release)
+            .AdvanceListMarkers(advances) => {
+                apply_list_marker_advances(mut e, advances, true)
+                e.store.schedule_capture()
+            }
+            .NumberDuplicates { ids } => {
+                if advance_duplicated_list_markers(mut e, ids).len() > 0 { e.store.schedule_capture() }
+            }
+            .EditDuplicate { id, item } => edit_duplicated_text(mut e, id, move item)
             .Handle(event) => dispatch(mut e, move event)
         }
         commit(mut e)
     }
-    let css = e.cursor.shown
-    if e.cursor.sent != css {
-        e.cursor.sent = css
-        e.requests.push(.SetCursor(css))
+    if e.cursor.sent != e.cursor.shown {
+        e.cursor.sent = e.cursor.shown.clone()
+        e.requests.push(.SetCursor(e.cursor.shown.clone()))
     }
 }
 
@@ -276,9 +311,8 @@ priv fn fire(mut e: Editor, kind: TimerKind) {
     match kind {
         .SettleZoom => { e.state.should_cache_ignore_zoom = false }
         .SnapBack => snap_back(mut e)
-        .ForgetTap => { e.touch.tapped_twice_at = .None }
+        .ForgetTap => forget_tap(mut e)
         .LongPress => long_press(mut e)
-        .WheelEnd => end_wheel_gesture(mut e)
         .ToastEnd => { e.state.toast = .None }
     }
 }
@@ -298,6 +332,7 @@ priv enum FollowUp {
     ExportTheme(bool)
     WelcomeScreen
     SelectionTool
+    ResetCursor
     HideLinkPopup
     ClearLinkHover
     Deselect(Vec<str>)
@@ -313,9 +348,10 @@ priv fn follow_ups(mut e: Editor) -> Vec<FollowUp> {
     if e.seen.view_mode != e.state.view_mode_enabled {
         e.seen.view_mode = e.state.view_mode_enabled
         if e.state.view_mode_enabled { out.push(.EndInteraction) }
+        out.push(.ResetCursor)
     }
     let is_dark = e.state.theme is .Dark
-    if e.state.export_with_dark_mode != (e.ui_export_theme() ?? is_dark) { out.push(.ExportTheme(!e.state.export_with_dark_mode)) }
+    if e.state.export_with_dark_mode != (e.ui.exports_dark ?? is_dark) { out.push(.ExportTheme(!e.state.export_with_dark_mode)) }
     if !e.state.show_welcome_screen && e.scene.elements.is_empty() { out.push(.WelcomeScreen) }
 
     let tool = e.state.active_tool.ty
@@ -360,9 +396,10 @@ priv fn apply_follow_up(mut e: Editor, move f: FollowUp) {
         .ExportTheme(dark) => { e.state.export_with_dark_mode = dark }
         .WelcomeScreen => { e.state.show_welcome_screen = true }
         .SelectionTool => { e.state.active_tool = model.update_active_tool(e.state.active_tool, .Selection) }
+        .ResetCursor => e.reset_cursor()
         .HideLinkPopup => { e.state.show_hyperlink_popup = .Hidden }
         .ClearLinkHover => {
-            clear_selection(mut e)
+            e.clear_selection()
             e.state.hovered_element_ids.clear()
         }
         .Deselect(stale) => {
@@ -416,14 +453,7 @@ pub fn Editor.grid_size(e: Editor) -> Option<f64> { if e.state.grid_mode_enabled
 
 /// `getGridPoint` for a pointer: the grid does not hold while Cmd or Ctrl is held.
 pub fn Editor.grid_point(e: Editor, p: geo.Point, mods: Mods) -> geo.Point {
-    get_grid_point(p, if mods.command() { .None } else { e.grid_size() })
-}
-
-/// `getGridPoint`.
-pub fn get_grid_point(p: geo.Point, grid_size: Option<f64>) -> geo.Point {
-    let .Some(size) = grid_size else { return p }
-    if size == 0.0 { return p }
-    geo.pt(geo.js.round(p.x / size) * size, geo.js.round(p.y / size) * size)
+    geo.get_grid_point(p.x, p.y, if mods.command() { .None } else { e.grid_size() })
 }
 
 /// `isToolLocked`.
