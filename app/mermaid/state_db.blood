@@ -1,0 +1,187 @@
+/// What a state diagram's statements say. Port of Pele's `diagrams/state/db.ts` and `types.ts`: Mermaid's StateDB in its version 2 form,
+/// which is what Mermaid uses for both `stateDiagram` and `stateDiagram-v2`.
+namespace mermaid
+
+pub struct StateNote { pub left: bool, pub text: str }
+
+/// What one statement says about a state.
+@derive(Default)
+pub struct StateItem {
+    pub id: str = ""
+    /// `default`, `divider`, `fork`, `join` or `choice`; empty when the statement doesn't tell.
+    pub kind: str = ""
+    pub description: Vec<str> = []
+    /// Whether the description was given in parts.
+    pub parted: bool = false
+    /// The place of its own document, `NONE` without one.
+    pub doc: u64 = NONE
+    pub note: Option<StateNote> = .None
+    /// Whether a `[*]` is where its document starts, or where it ends.
+    pub start: Option<bool> = .None
+    pub classes: Vec<str> = []
+}
+
+/// A statement; states are places in `StateDb.items`. `Text` is one without effect, of which only that it is there matters.
+pub enum StateStmt {
+    Text
+    State(u64)
+    Relation(u64, u64, str)
+    ClassDef(str, str)
+    Style(str, str)
+    ApplyClass(str, str)
+    Dir(str)
+    Click(str, str, str)
+}
+
+/// The classes and styles given to a state.
+@derive(Default)
+pub struct StateMarks { pub classes: Vec<str> = [], pub styles: Vec<str> = [] }
+
+pub struct StateLink { pub url: str, pub tooltip: str }
+
+@derive(Default)
+pub struct StateDb {
+    pub items: Vec<StateItem> = []
+    /// Documents, the outermost one first.
+    pub docs: Vec<Vec<StateStmt>> = [[]]
+    pub states: Map<str, StateMarks> = Map.new()
+    pub classes: Map<str, Vec<str>> = Map.new()
+    pub links: Map<str, StateLink> = Map.new()
+    pub title: str = ""
+    pub acc: Accessible = Accessible {}
+    graph: StateGraph = StateGraph {}
+    priv dividers: u64 = 0
+}
+
+/// A document's direction: its last `direction` statement.
+pub fn StateDb.direction(db: StateDb, doc: u64) -> str {
+    let out = "TB"
+    for item in db.docs[doc] { if item is .Dir(dir) { out = dir.clone() } }
+    out
+}
+
+fn StateDb.divider_id(mut db: StateDb) -> str {
+    db.dividers += 1
+    "divider-id-${db.dividers}"
+}
+
+fn StateDb.add_item(mut db: StateDb, move item: StateItem) -> u64 {
+    db.items.push(item)
+    db.items.len() - 1
+}
+
+/// Mermaid's docTranslator: gives each `[*]` an id scoped to its parent, and turns a document split by `--` into one region per part.
+fn StateDb.translate(mut db: StateDb) {
+    let pending: Vec<(str, StateStmt, bool)> = []
+    for i in 0..db.docs[0].len() { pending.push(("root", db.docs[0][db.docs[0].len() - 1 - i].clone(), true)) }
+    while !pending.is_empty() {
+        let (parent, stmt, first) = pending[pending.len() - 1].clone()
+        pending.truncate(pending.len() - 1)
+        if stmt is .Relation(a, b, _) {
+            pending.push((parent.clone(), .State(b), false))
+            pending.push((parent, .State(a), true))
+            continue
+        }
+        let .State(k) = stmt else { continue }
+        if db.items[k].id == "[*]" {
+            db.items[k].id = "$parent${if first { "_start" } else { "_end" }}"
+            db.items[k].start = .Some(first)
+        } else {
+            db.items[k].id = trim(db.items[k].id)
+        }
+        if db.items[k].doc == NONE { continue }
+        db.split_regions(k)
+        let id = db.items[k].id.clone()
+        let doc = db.items[k].doc
+        for i in 0..db.docs[doc].len() { pending.push((id.clone(), db.docs[doc][db.docs[doc].len() - 1 - i].clone(), true)) }
+    }
+}
+
+/// Puts the parts between a document's dividers in regions. Mermaid names the region after the last divider with a random id; here it
+/// continues the numbers of the dividers. Mermaid also leaves a document that ends with a divider ungrouped and then fails to draw it; here
+/// the regions before that divider are kept.
+fn StateDb.split_regions(mut db: StateDb, k: u64) {
+    let regions: Vec<StateStmt> = []
+    let current: Vec<StateStmt> = []
+    for stmt in db.docs[db.items[k].doc].clone() {
+        if stmt is .State(i) {
+            if db.items[i].kind == "divider" && db.items[i].doc == NONE {
+                let part = db.items[i].clone()
+                part.doc = db.docs.len()
+                db.docs.push(move current)
+                current = []
+                regions.push(.State(db.add_item(part)))
+                continue
+            }
+        }
+        current.push(stmt.clone())
+    }
+    if regions.is_empty() { return }
+    if !current.is_empty() {
+        let id = db.divider_id()
+        db.docs.push(move current)
+        regions.push(.State(db.add_item(StateItem { id, kind: "divider", doc: db.docs.len() - 1 })))
+    }
+    db.docs[db.items[k].doc] = move regions
+}
+
+/// Reads the outermost document's statements; those inside composites are read when the graph is built.
+fn StateDb.extract(mut db: StateDb) {
+    for stmt in db.docs[0].clone() {
+        match stmt {
+            .State(k) => db.add_state(db.items[k].id)
+            .Relation(a, b, _) => {
+                for k in [a, b] {
+                    let item = db.items[k].clone()
+                    db.add_state(item.id)
+                    for name in item.classes { db.set_css_class(trim(item.id), trim(name)) }
+                }
+            }
+            .ClassDef(id, styles) => db.add_style_class(trim(id), styles)
+            .Style(ids, css) => {
+                let styles: Vec<str> = []
+                for part in split(css, ",") { styles.push(trim(part.replace(";", ""))) }
+                for id in db.named(trim(ids)) {
+                    let marks = db.states.lookup(id) ?? StateMarks {}
+                    marks.styles = styles.clone()
+                    db.states.insert(id.clone(), marks)
+                }
+            }
+            .ApplyClass(ids, name) => db.set_css_class(trim(ids), name)
+            .Click(id, url, tooltip) => db.links.insert(id.clone(), StateLink { url: url.clone(), tooltip: tooltip.clone() })
+            _ => {}
+        }
+    }
+}
+
+fn StateDb.add_state(mut db: StateDb, id: str) { if !db.states.contains(trim(id)) { db.states.insert(trim(id), StateMarks {}) } }
+
+/// `classDef`, which adds to a class that is there.
+fn StateDb.add_style_class(mut db: StateDb, id: str, styles: str) {
+    let found = db.classes.lookup(id) ?? []
+    if !styles.is_empty() { for part in split(styles, ",") { found.push(trim(rx(";").replace_first(part, ""))) } }
+    db.classes.insert(id.clone(), found)
+}
+
+fn StateDb.set_css_class(mut db: StateDb, ids: str, name: str) {
+    for id in db.named(ids) {
+        let marks = db.states.lookup(id) ?? StateMarks {}
+        marks.classes.push(name.clone())
+        db.states.insert(id.clone(), marks)
+    }
+}
+
+/// The states that ids between commas name, created where they don't exist yet. As in Mermaid, an id is looked up as written and trimmed only
+/// when it has to be created.
+fn StateDb.named(mut db: StateDb, ids: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for id in split(ids, ",") {
+        if db.states.contains(id) {
+            out.push(id.clone())
+            continue
+        }
+        db.add_state(id)
+        out.push(trim(id))
+    }
+    out
+}

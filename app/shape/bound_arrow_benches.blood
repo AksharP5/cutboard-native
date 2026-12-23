@@ -1,0 +1,75 @@
+/// How long arrows take to follow what they are bound to, and to be dragged.
+namespace shape
+
+/// 100 pairs of shapes next to each other, each joined by an arrow, `e0` to `e1` by `a0` and so on. Rectangles with
+/// round corners, diamonds and ellipses take turns.
+priv fn paired_scene(elbowed: bool) -> model.Scene {
+    let elements: Vec<model.Element> = []
+    for k in 0u64..100 {
+        let x = (k % 10).to_f64() * 700.0
+        let y = (k / 10).to_f64() * 400.0
+        for side in 0u64..2 {
+            let ty: model.ElementType = match (k + side) % 3 {
+                0 => .Rectangle
+                1 => .Diamond
+                _ => .Ellipse
+            }
+            let list: Vec<model.BoundElement> = [model.BoundElement { id: "a$k", ty: .Arrow }]
+            elements.push(model.Element {
+                id: "e${k * 2 + side}", ty, x: x + side.to_f64() * 350.0, y: y + side.to_f64() * 120.0, width: 160.0, height: 90.0
+                roundness: if ty is .Ellipse { .None } else { .Some(model.Roundness { ty: 3 }) }, bound_elements: .Some(move list)
+            })
+        }
+        elements.push(model.Element {
+            id: "a$k", ty: .Arrow, x: x + 165.0, y: y + 45.0, width: 180.0, height: 120.0, points: [geo.Point.ZERO, geo.pt(180.0, 120.0)]
+            end_arrowhead: .Some(.Arrow), elbowed
+            start_binding: .Some(model.Binding { element_id: "e${k * 2}", fixed_point: geo.pt(if elbowed { 1.04 } else { 0.8 }, 0.5001), mode: .Orbit })
+            end_binding: .Some(model.Binding { element_id: "e${k * 2 + 1}", fixed_point: geo.pt(if elbowed { -0.04 } else { 0.2 }, 0.5001), mode: .Orbit })
+        })
+    }
+    model.Scene.new(move elements)
+}
+
+/// Moves the first shape of every pair and takes the arrows along.
+priv fn follow_shapes(mut b: std.perf.Bencher, elbowed: bool) -> u64 {
+    let scene = paired_scene(elbowed)
+    let nothing: Set<str> = Set.new()
+    let step: f64 = 0.0
+    while b.step() {
+        step = step + 1.37
+        let labels: Vec<u64> = []
+        for k in 0u64..100 {
+            scene.elements[k * 3].y = (k / 10).to_f64() * 400.0 + step % 130.0
+            update_bound_elements(mut scene, k * 3, nothing, mut labels)
+        }
+    }
+    scene.nonce
+}
+
+/// 100 arrows following the shapes they are bound to.
+pub fn bench_shape_follow_100_arrows(mut b: std.perf.Bencher) -> u64 { follow_shapes(mut b, false) }
+
+/// The same with elbow arrows, which are routed again.
+pub fn bench_shape_follow_100_elbow_arrows(mut b: std.perf.Bencher) -> u64 { follow_shapes(mut b, true) }
+
+/// One pointer move with the end of a bound arrow, over 300 elements.
+priv fn drag_arrow_end(mut b: std.perf.Bencher, elbowed: bool) -> u64 {
+    let scene = paired_scene(elbowed)
+    let app = model.AppState { width: 1920.0, height: 1080.0 }
+    let editor = model.LinearElementEditor.new(scene.elements[2])
+    app.selected_linear_element = .Some(move editor)
+    let keys = PointerInput { point: geo.pt(345.0, 165.0) }
+    let _ = handle_linear_pointer_down(mut scene, mut app, keys, false)
+    let step: f64 = 0.0
+    while b.step() {
+        step = step + 1.37
+        let labels: Vec<u64> = []
+        let p = geo.pt(320.0 + step % 210.0, 110.0 + step % 130.0)
+        let _ = handle_point_dragging(mut scene, mut app, PointerInput { point: p }, mut labels)
+    }
+    scene.nonce
+}
+
+pub fn bench_shape_drag_arrow_end(mut b: std.perf.Bencher) -> u64 { drag_arrow_end(mut b, false) }
+
+pub fn bench_shape_drag_elbow_arrow_end(mut b: std.perf.Bencher) -> u64 { drag_arrow_end(mut b, true) }

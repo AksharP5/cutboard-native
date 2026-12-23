@@ -68,10 +68,13 @@ pub struct Digest { a: u64 = 0, b: u64 = 0, c: u64 = 0 }
 }
 @inline pub fn Digest.join(x: Digest, y: Digest) -> Digest { Digest { a: x.a | y.a, b: x.b | y.b, c: x.c | y.c } }
 @inline pub fn Digest.meets(x: Digest, y: Digest) -> bool { x.a & y.a != 0 && x.b & y.b != 0 && x.c & y.c != 0 }
+/// Lets everything through.
+priv const Digest.FULL: Digest = Digest { a: std.u64.MAX, b: std.u64.MAX, c: std.u64.MAX }
+
 pub fn Digest.add_range(mut x: Digest, first: u32, last: u32) {
     if last < first { return }
     if last - first >= 1024 {
-        x = Digest { a: std.u64.MAX, b: std.u64.MAX, c: std.u64.MAX }
+        x = Digest.FULL
         return
     }
     for glyph in first..last + 1 { x = x.join(Digest.of(glyph)) }
@@ -115,9 +118,15 @@ priv fn read_lookup(d: [u8], table: u64, index: u32, mask: u32) -> Lookup {
     Lookup { index, mask, at, props: flags | (filter_set << 16) }
 }
 
+/// More than fonts have of either; a damaged one may claim 65,535.
+priv const MAX_SUBTABLES: u64 = 1024
+priv const MAX_RULES: u64 = 4096
+priv const MAX_DIGESTED: u64 = 65536
+
 /// Whether a lookup of this feature may start at the glyph.
 priv fn lookup_digest(d: [u8], at: u64, is_gpos: bool) -> Digest {
     let digest = Digest {}
+    let entries: u64 = 0
     let ty = be16(d, at)
     for i in 0..off16(d, at + 4) {
         let sub = at + off16(d, at + 6 + 2 * i)
@@ -129,13 +138,16 @@ priv fn lookup_digest(d: [u8], at: u64, is_gpos: bool) -> Digest {
         let format = be16(d, sub)
         let is_context = kind == (if is_gpos { 7 } else { 5 })
         let is_chain = kind == (if is_gpos { 8 } else { 6 })
-        if is_context && format == 3 {
-            digest.add_coverage(d, sub + off16(d, sub + 6))
+        let covered = if is_context && format == 3 {
+            sub + off16(d, sub + 6)
         } else if is_chain && format == 3 {
-            digest.add_coverage(d, sub + off16(d, sub + 6 + 2 * off16(d, sub + 2)))
+            sub + off16(d, sub + 6 + 2 * off16(d, sub + 2))
         } else {
-            digest.add_coverage(d, sub + off16(d, sub + 2))
+            sub + off16(d, sub + 2)
         }
+        entries += off16(d, covered + 2)
+        if entries > MAX_DIGESTED || i >= MAX_SUBTABLES { return Digest.FULL }
+        digest.add_coverage(d, covered)
     }
     digest
 }

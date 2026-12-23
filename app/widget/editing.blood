@@ -16,6 +16,7 @@ fn Field.remember(mut f: Field, kind: EditKind) {
 /// Puts `text` in place of the selection. Runs of typing undo as one.
 fn Field.insert(mut f: Field, text: str, kind: EditKind) {
     if f.is_readonly { return }
+    f.ends_line = false
     let (from, to) = f.range()
     f.remember(if from == to { kind } else { .None })
     if from != to { f.kind = kind }
@@ -28,6 +29,7 @@ fn Field.insert(mut f: Field, text: str, kind: EditKind) {
 /// Deletes the selection, or up to `to` when nothing is selected.
 fn Field.erase(mut f: Field, to: u64) {
     if f.is_readonly { return }
+    f.ends_line = false
     let (from, end) = f.range()
     let is_run = from == end
     if is_run {
@@ -46,6 +48,15 @@ fn Field.go(mut f: Field, to: u64, is_extending: bool) {
     f.head = to
     if !is_extending { f.anchor = to }
     f.kind = .None
+    f.ends_line = false
+}
+
+/// To the end of the line. Where the text wraps that is also the start of the next, and the caret stays on this one.
+fn Field.go_to_end(mut f: Field, is_extending: bool) {
+    let k = f.line_of(f.head)
+    let wraps = k + 1 < f.lines.len() && f.text.byte(f.lines[k + 1].from - 1) != '\n'
+    f.go(if wraps { f.lines[k + 1].from } else { f.line_end() }, is_extending)
+    f.ends_line = wraps
 }
 
 fn Field.step_back(mut f: Field, is_redo: bool) {
@@ -59,32 +70,22 @@ fn Field.step_back(mut f: Field, is_redo: bool) {
     f.has_changed = true
 }
 
-/// The caret position left or right of the caret as it is on screen, whatever direction the text runs there.
-fn Field.beside(f: Field, is_right: bool) -> u64 {
-    let k = f.line_of(f.head)
-    if k >= f.lines.len() { return f.head }
-    let line = f.lines[k]
-    let (_, x) = f.place_of(f.head)
-    let best: Option<(u64, f64)> = .None
+/// Where an end of the selection is on screen. Of two places it is the one in text of the field's own direction.
+fn Field.edge_of(f: Field, offset: u64) -> f64 {
+    let line = f.lines[f.line_of(offset)]
+    let is_rtl = typeface.is_rtl(f.text)
     for g in line.layout.graphemes {
-        for at in [g.start, g.end] {
-            if line.from + at == f.head { continue }
-            let there = line.layout.caret_x(at)
-            if if is_right { there <= x + 0.01 } else { there >= x - 0.01 } { continue }
-            if best is .Some((_, b)) { if if is_right { there >= b } else { there <= b } { continue } }
-            best = .Some((line.from + at, there))
-        }
+        if g.is_rtl != is_rtl { continue }
+        if line.from + g.start == offset { return if is_rtl { g.right } else { g.left } }
+        if line.from + g.end == offset { return if is_rtl { g.left } else { g.right } }
     }
-    if best is .Some((at, _)) { return std.num.min(at, f.text.len()) }
-    // Past the end of the line, on in the order of the text.
-    let is_rtl = typeface.is_rtl(f.text[line.from..std.num.min(line.to, f.text.len())])
-    if is_right != is_rtl { typeface.next_grapheme(f.text, std.num.max(f.head, std.num.min(line.to, f.text.len()))) } else { typeface.previous_grapheme(f.text, f.head) }
+    line.layout.caret_x(std.num.min(offset, line.to) - line.from)
 }
 
 /// The offset a line up or down, staying in the same column.
 fn Field.across(mut f: Field, is_down: bool) -> u64 {
     let (k, x) = f.place_of(f.head)
-    let x = f.column ?? x
+    let x = f.column ?? x.floor()
     f.column = .Some(x)
     if is_down && k + 1 >= f.lines.len() { return f.text.len() }
     if !is_down && k == 0 { return 0 }
@@ -150,20 +151,20 @@ fn Field.take_key(mut f: Field, k: Key, is_mac: bool, mut requests: Vec<Request>
         "ArrowLeft" | "ArrowRight" => {
             let is_right = k.key == "ArrowRight"
             f.near = .None
-            // Words and lines go by the direction of the text.
+            // By the direction of the text, as browsers do, not by where the next character happens to be on screen.
             let is_ahead = is_right != typeface.is_rtl(f.text)
             let next = if to_edge {
                 if is_ahead { f.line_end() } else { f.line_start() }
             } else if by_word {
                 if is_ahead { typeface.next_word(f.text, f.head, !is_mac && STARTS_WORDS) } else { typeface.previous_word(f.text, f.head) }
             } else if from != to && !m.shift {
-                let (_, a) = f.place_of(from)
-                let (_, b) = f.place_of(to)
-                if f.line_of(from) == f.line_of(to) { if (a > b) == is_right { from } else { to } } else if is_ahead { to } else { from }
+                if f.line_of(from) == f.line_of(to) { if (f.edge_of(from) > f.edge_of(to)) == is_right { from } else { to } } else if is_ahead { to } else { from }
+            } else if is_ahead {
+                typeface.next_grapheme(f.text, f.head)
             } else {
-                f.beside(is_right)
+                typeface.previous_grapheme(f.text, f.head)
             }
-            f.go(next, m.shift)
+            if to_edge && is_ahead { f.go_to_end(m.shift) } else { f.go(next, m.shift) }
         }
         "ArrowUp" | "ArrowDown" => {
             if !f.is_area { return false }
@@ -173,7 +174,7 @@ fn Field.take_key(mut f: Field, k: Key, is_mac: bool, mut requests: Vec<Request>
             f.go(next, m.shift)
         }
         "Home" => if !is_mac { f.go(if m.ctrl { 0 } else { f.line_start() }, m.shift) }
-        "End" => if !is_mac { f.go(if m.ctrl { f.text.len() } else { f.line_end() }, m.shift) }
+        "End" => if !is_mac { if m.ctrl { f.go(f.text.len(), m.shift) } else { f.go_to_end(m.shift) } }
         "Backspace" => {
             let start = if to_edge { f.line_start() } else if by_word { typeface.previous_word(f.text, f.head) } else { previous_char(f.text, f.head) }
             f.erase(start)
@@ -220,7 +221,7 @@ fn Field.take_key(mut f: Field, k: Key, is_mac: bool, mut requests: Vec<Request>
                 // The Emacs keys every Cocoa text field knows.
                 match key {
                     "a" => f.go(f.line_start(), m.shift)
-                    "e" => f.go(f.line_end(), m.shift)
+                    "e" => f.go_to_end(m.shift)
                     "b" => f.go(typeface.previous_grapheme(f.text, f.head), m.shift)
                     "f" => f.go(typeface.next_grapheme(f.text, f.head), m.shift)
                     "h" => f.erase(previous_char(f.text, f.head))
@@ -319,6 +320,7 @@ fn Ui.field_down(mut ui: Ui, i: u64, p: Pointer, is_first: bool) {
 
 fn Field.press(mut f: Field, at: u64, x: f64, p: Pointer) {
     f.near = .Some(x)
+    f.ends_line = false
     f.column = .None
     f.kind = .None
     f.grain = if p.clicks % 3 == 2 { .Word } else if p.clicks > 0 && p.clicks % 3 == 0 { .Line } else { .Char }
