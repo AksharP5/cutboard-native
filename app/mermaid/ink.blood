@@ -1,0 +1,367 @@
+/// Styles a diagram gives its shapes and text, and the text color that reads on a fill. Port of Pele's `svg/theme.ts`,
+/// `svg/ink.ts` and `svg/palette.ts`.
+namespace mermaid
+
+/// Rounded corners through CSS, before a style's own declarations so that they can override it.
+const ROUNDED: str = " style=\"rx:var(--_r)\""
+/// The color of what a diagram marks as critical.
+const CRITICAL: str = "var(--pele-critical,#e45756)"
+const ON_LIGHT: str = "var(--pele-fg-on-light,#1f1f1f)"
+const ON_DARK: str = "var(--pele-fg-on-dark,#fff)"
+
+priv fn rounded(attrs: str) -> str {
+    let at = index_of(attrs, " style=\"")
+    if at < 0 { return "$attrs$ROUNDED" }
+    let k = at.to_u64() + 8
+    "${attrs[..k]}rx:var(--_r);${attrs[k..]}"
+}
+
+/// Style declarations by what they apply to, as attributes; `line` is `shape` without its fill.
+struct ResolvedStyle {
+    shape: str = ""
+    line: str = ""
+    text: str = ""
+    /// The stroke, empty when none is set.
+    stroke: str = ""
+    bold: bool = false
+    italic: bool = false
+    font_size: Option<f64> = .None
+}
+
+struct Declaration { prop: str, value: str }
+
+priv fn set_declaration(mut list: Vec<Declaration>, prop: str, value: str) {
+    for i in 0..list.len() {
+        if list[i].prop == prop {
+            list[i].value = value.clone()
+            return
+        }
+    }
+    list.push(Declaration { prop: prop.clone(), value: value.clone() })
+}
+
+priv fn declaration(list: [Declaration], prop: str) -> str {
+    for d in list { if d.prop == prop { return d.value.clone() } }
+    ""
+}
+
+const RE_UNSAFE: str = "url\\s*\\(|expression\\s*\\(|javascript:|[<>{};\\\\]|@import|image-set|/\\*"
+
+/// Splits Mermaid style declarations into what applies to a shape and what applies to its text.
+priv fn resolve_style(declarations: [str]) -> ResolvedStyle {
+    if declarations.is_empty() { return ResolvedStyle {} }
+    let shape: Vec<Declaration> = []
+    let text: Vec<Declaration> = []
+    let hidden = rx(RE_UNSAFE, "i")
+    for decl in declarations {
+        let at = index_of(decl, ":")
+        if at <= 0 { continue }
+        let prop = std.text.lower(trim(decl[..at.to_u64()]))
+        let value = decl[at.to_u64() + 1..].clone()
+        if value.contains("!") { value = rx("!important", "i").replace_all(value, "") }
+        value = trim(value)
+        if value.is_empty() || hidden.test(value) || has_invalid_xml(value) { continue }
+        if prop is "fill" | "fill-opacity" | "stroke" | "stroke-width" | "stroke-dasharray" | "stroke-dashoffset" | "stroke-linecap" |
+            "stroke-linejoin" | "stroke-opacity" | "opacity" | "rx" | "ry" { set_declaration(mut shape, prop, value) }
+        if prop == "color" {
+            set_declaration(mut text, "fill", value)
+        } else if prop is "font-size" | "font-family" | "font-weight" | "font-style" | "text-decoration" | "letter-spacing" | "word-spacing" | "opacity" {
+            set_declaration(mut text, prop, value)
+        }
+    }
+    let out = ResolvedStyle { stroke: declaration(shape, "stroke"), italic: declaration(text, "font-style") == "italic" }
+    let shape_css = ""
+    let line_css = ""
+    let text_css = ""
+    for d in shape {
+        shape_css.push("${d.prop}:${d.value};")
+        if d.prop != "fill" && d.prop != "fill-opacity" { line_css.push("${d.prop}:${d.value};") }
+    }
+    for d in text { text_css.push("${d.prop}:${d.value};") }
+    out.shape = style_attribute(shape_css)
+    out.line = style_attribute(line_css)
+    out.text = style_attribute(text_css)
+    let weight = declaration(text, "font-weight")
+    out.bold = weight == "bold" || weight == "bolder" || !weight.is_empty() && to_number(weight) >= 600.0
+    let size = declaration(text, "font-size")
+    if rx("^[\\d.]+(px)?$$").test(size) {
+        let px = model.js_parse_float(size)
+        if px > 0.0 && px <= 200.0 { out.font_size = .Some(px) }
+    }
+    out
+}
+
+priv fn style_attribute(css: str) -> str { if css.is_empty() { "" } else { " style=\"${esc(css)}\"" } }
+
+/// Class names a diagram gives, as they go into a class attribute.
+priv fn class_names(raw: str) -> str {
+    let cleaned = trim(rx("[^\\w-]+").replace_all(raw, " "))
+    if cleaned.is_empty() { "" } else { " $cleaned" }
+}
+
+const SERIES_COLORS: [str; 8] = ["#4c78a8", "#f58518", "#54a24b", "#e45756", "#72b7b2", "#eeca3b", "#b279a2", "#9d755d"]
+
+/// The color of a chart's nth series, of eight in turn.
+priv fn series_color(index: i64) -> str {
+    let k = (index % 8 + 8) % 8
+    "var(--pele-series-${k + 1},${SERIES_COLORS[k.to_u64()]})"
+}
+
+const DARK_NAMES: str = " black blue blueviolet brown crimson darkblue darkcyan darkgreen darkmagenta darkolivegreen darkorchid darkred darkslateblue darkslategray darkviolet dimgray firebrick forestgreen green indigo maroon mediumblue mediumslateblue mediumvioletred midnightblue navy olive purple rebeccapurple royalblue saddlebrown seagreen sienna slateblue steelblue teal "
+const LIGHT_NAMES: str = " aliceblue antiquewhite aqua aquamarine azure beige bisque blanchedalmond burlywood cadetblue chartreuse chocolate coral cornflowerblue cornsilk cyan darkgoldenrod darkgray darkkhaki darkorange darksalmon darkseagreen darkturquoise deeppink deepskyblue dodgerblue floralwhite fuchsia gainsboro ghostwhite gold goldenrod gray greenyellow honeydew hotpink indianred ivory khaki lavender lavenderblush lawngreen lemonchiffon lightblue lightcoral lightcyan lightgoldenrodyellow lightgray lightgreen lightpink lightsalmon lightseagreen lightskyblue lightslategray lightsteelblue lightyellow lime limegreen linen magenta mediumaquamarine mediumorchid mediumpurple mediumseagreen mediumspringgreen mediumturquoise mintcream mistyrose moccasin navajowhite oldlace olivedrab orange orangered orchid palegoldenrod palegreen paleturquoise palevioletred papayawhip peachpuff peru pink plum powderblue red rosybrown salmon sandybrown seashell silver skyblue slategray snow springgreen tan thistle tomato turquoise violet wheat white whitesmoke yellow yellowgreen "
+
+priv fn is_word_in(list: str, name: str) -> bool { !name.is_empty() && !name.contains(" ") && list.contains(" $name ") }
+
+priv fn is_hex_color(value: str) -> bool {
+    let b: [u8] = value
+    if at(b, 0) != '#' || !(b.len() is 4 | 5 | 7 | 9) { return false }
+    for i in 1..b.len() { if !is_hex(b[i]) { return false } }
+    true
+}
+
+/// A hex color or one of CSS's named colors.
+priv fn plain_color(raw: str) -> bool {
+    let value = std.text.lower(trim(raw))
+    let name = value.replace("grey", "gray")
+    is_hex_color(value) || is_word_in(DARK_NAMES, name) || is_word_in(LIGHT_NAMES, name) || value == "transparent" || value == "currentcolor"
+}
+
+priv fn linear(c: f64) -> f64 { if c <= 0.04045 { c / 12.92 } else { std.f64.pow((c + 0.055) / 1.055, 2.4) } }
+priv fn luminance(r: f64, g: f64, b: f64) -> f64 { 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b) }
+
+const RE_CSS_NUMBER: str = "^[+-]?(?:\\d+(?:\\.\\d+)?|\\.\\d+)(?:e[+-]?\\d+)?(%|deg|grad|rad|turn)?$$"
+
+priv fn color_amount(raw: str, full: f64) -> f64 {
+    let m = rx(RE_CSS_NUMBER, "i").find(raw)
+    let .Some(f) = m else { return std.f64.NAN }
+    let unit = f.text(raw, 1)
+    if unit != "" && unit != "%" { return std.f64.NAN }
+    geo.js.min(geo.js.max(model.js_parse_float(raw) / (if unit == "%" { 100.0 } else { full }), 0.0), 1.0)
+}
+
+priv fn color_hue(raw: str) -> f64 {
+    let m = rx(RE_CSS_NUMBER, "i").find(raw)
+    let .Some(f) = m else { return std.f64.NAN }
+    let n = model.js_parse_float(raw)
+    match std.text.ascii_lower_str(f.text(raw, 1)) {
+        "%" => std.f64.NAN
+        "turn" => n * 360.0
+        "rad" => n * 180.0 / std.f64.PI
+        "grad" => n * 0.9
+        _ => n
+    }
+}
+
+/// The arguments of `rgb()` or `hsl()`, none when the call isn't valid.
+priv fn color_args(body: str, hsl: bool) -> Vec<str> {
+    let legacy = body.contains(",")
+    let main = body.clone()
+    let alpha = ""
+    let has_alpha = false
+    if !legacy {
+        let parts = split(body, "/")
+        if parts.len() > 2 { return [] }
+        main = parts[0].clone()
+        has_alpha = parts.len() == 2
+        if has_alpha { alpha = parts[1].clone() }
+    }
+    let list = rx(if legacy { "\\s*,\\s*" } else { "\\s+" }).split(trim(main))
+    if (if legacy { list.len() < 3 || list.len() > 4 } else { list.len() != 3 }) { return [] }
+    if has_alpha { list.push(trim(alpha)) }
+    if !legacy {
+        for i in 0..list.len() { if list[i] == "none" { list[i] = "0" } }
+        return list
+    }
+    let percent: u64 = 0
+    let first: u64 = if hsl { 1 } else { 0 }
+    for i in first..3 { if list[i].ends_with("%") { percent += 1 } }
+    if percent == (if hsl { 2 } else { 3 }) || !hsl && percent == 0 { list } else { [] }
+}
+
+@derive(Copy)
+struct Shade { luminance: f64, alpha: f64 }
+
+/// Luminance and alpha; named colors count as black or white, which keeps the choice of contrast.
+priv fn color_shade(raw: str) -> Option<Shade> {
+    let value = std.text.lower(trim(raw))
+    let name = value.replace("grey", "gray")
+    if is_word_in(DARK_NAMES, name) { return .Some(Shade { luminance: 0.0, alpha: 1.0 }) }
+    if is_word_in(LIGHT_NAMES, name) { return .Some(Shade { luminance: 1.0, alpha: 1.0 }) }
+    if is_hex_color(value) {
+        let digits: Vec<f64> = []
+        for i in 1..value.len() { digits.push((if is_digit(at(value, i)) { at(value, i) - '0' } else { at(value, i) - 'a' + 10 }).to_f64()) }
+        let c: Vec<f64> = []
+        if digits.len() < 5 {
+            for d in digits { c.push(d * 17.0 / 255.0) }
+        } else {
+            for i in 0..digits.len() / 2 { c.push((digits[2 * i] * 16.0 + digits[2 * i + 1]) / 255.0) }
+        }
+        return .Some(Shade { luminance: luminance(c[0], c[1], c[2]), alpha: if c.len() == 4 { c[3] } else { 1.0 } })
+    }
+    let m = rx("^(rgba?|hsla?)\\(([^()]*)\\)$$", "i").find(value)
+    let .Some(f) = m else { return .None }
+    let hsl = value.starts_with("hsl")
+    let list = color_args(f.text(value, 2), hsl)
+    if list.is_empty() { return .None }
+    let alpha = if list.len() == 4 { color_amount(list[3], 1.0) } else { 1.0 }
+    let rgb: [f64; 3] = [0.0, 0.0, 0.0]
+    if !hsl {
+        for i in 0..3 { rgb[i] = color_amount(list[i], 255.0) }
+    } else {
+        let h = ((color_hue(list[0]) % 360.0 + 360.0) % 360.0) / 30.0
+        let s = color_amount(list[1], 100.0)
+        let l = color_amount(list[2], 100.0)
+        let a = s * geo.js.min(l, 1.0 - l)
+        let offsets: [f64; 3] = [0.0, 8.0, 4.0]
+        for i in 0..3 {
+            let t = (offsets[i] + h) % 12.0
+            rgb[i] = l - a * geo.js.max(-1.0, geo.js.min(geo.js.min(t - 3.0, 9.0 - t), 1.0))
+        }
+    }
+    let lum = luminance(rgb[0], rgb[1], rgb[2])
+    if (lum + alpha).is_nan() { .None } else { .Some(Shade { luminance: lum, alpha }) }
+}
+
+/// The value of a style attribute's `fill`, none when it sets none.
+priv fn fill_of(shape: str) -> Option<str> {
+    let b: [u8] = shape
+    let i = index_of(shape, "fill:")
+    while i > 0 {
+        let k = i.to_u64()
+        if b[k - 1] == '"' || b[k - 1] == ';' {
+            let end = k + 5
+            while end < b.len() && b[end] != ';' && b[end] != '"' { end += 1 }
+            return .Some(shape[k + 5..end].clone())
+        }
+        i = index_of(shape, "fill:", k + 1)
+    }
+    .None
+}
+
+priv fn sets_fill(shape: str) -> bool { fill_of(shape) is .Some(_) }
+
+/// How opaque a style leaves its fill, NaN when that isn't a plain number.
+priv fn fill_opacity(shape: str) -> f64 {
+    if !shape.contains("opacity:") { return 1.0 }
+    let product = 1.0
+    for m in rx("[\";](?:fill-)?opacity:([^;\"]*)").find_all(shape) { product *= color_amount(trim(m.text(shape, 1)), 1.0) }
+    product
+}
+
+/// The text color that reads on a style's fill, empty when the fill isn't known or the text has its own color.
+priv fn ink(shape: str, text: str = "") -> str {
+    let fill = fill_of(shape)
+    let .Some(value) = fill else { return "" }
+    if sets_fill(text) { return "" }
+    let shade = color_shade(value)
+    let .Some(found) = shade else { return "" }
+    if !(found.alpha * fill_opacity(shape) >= 0.5) { return "" }
+    // Where #1f1f1f and #fff have equal contrast.
+    let grey = 31.0 / 255.0
+    let even = (1.05 * (luminance(grey, grey, grey) + 0.05)).sqrt() - 0.05
+    if found.luminance > even { ON_LIGHT } else { ON_DARK }
+}
+
+/// Whether a style's fill hides what is behind it; unknown colors and opacities count as opaque.
+priv fn paints(shape: str) -> bool {
+    let fill = fill_of(shape)
+    let .Some(raw) = fill else { return false }
+    let value = std.text.lower(trim(raw))
+    if value is "" | "none" | "transparent" { return false }
+    let scale = fill_opacity(shape)
+    let shade = color_shade(value)
+    (if shade is .Some(s) { s.alpha } else { 1.0 }) * (if scale.is_nan() { 1.0 } else { scale }) > 0.0
+}
+
+priv fn ink_fill(style: ResolvedStyle, fallback: str = "") -> str {
+    let color = ink(style.shape, style.text)
+    if color.is_empty() { color = fallback.clone() }
+    if color.is_empty() { "" } else { " fill=\"$color\"" }
+}
+
+/// The series colors a diagram's theme variables set: CSS declarations, and label colors for text on each series.
+struct Palette { style: str = "", inks: Vec<str> = [] }
+
+/// A color that can't load a resource, end its declaration or read the page's own variables; empty for any other value.
+priv fn safe_color(value: Conf) -> str {
+    let .Text(raw) = value else { return "" }
+    let color = trim(raw)
+    if !rx("^[\\w\\s#%.,+\\-/()]{1,200}$$").test(color) { return "" }
+    if !color.contains("(") { return if plain_color(color) { color } else { "" } }
+    let depth: i64 = 0
+    let b: [u8] = color
+    for c in b {
+        if c == '(' { depth += 1 }
+        if c == ')' {
+            depth -= 1
+            if depth < 0 { return "" }
+        }
+    }
+    if depth != 0 { return "" }
+    for m in rx("([\\w-]*)\\s*\\(").find_all(color) {
+        let name = std.text.ascii_lower_str(m.text(color, 1))
+        if !(name is "rgb" | "rgba" | "hsl" | "hsla" | "hwb" | "lab" | "lch" | "oklab" | "oklch" | "color" | "color-mix" | "light-dark" | "var") { return "" }
+    }
+    for m in rx("var\\(\\s*([\\w-]*)", "i").find_all(color) { if !m.text(color, 1).starts_with("--pele-") { return "" } }
+    color
+}
+
+/// Splits at the commas between colors, not those inside functions.
+priv fn split_colors(value: str) -> Vec<Conf> {
+    let out: Vec<Conf> = []
+    let depth: i64 = 0
+    let start: u64 = 0
+    let b: [u8] = value
+    for i in 0..b.len() {
+        if b[i] == '(' { depth += 1 }
+        if b[i] == ')' { depth -= 1 }
+        if b[i] == ',' && depth == 0 {
+            out.push(.Text(trim(value[start..i])))
+            start = i + 1
+        }
+    }
+    out.push(.Text(trim(value[start..])))
+    out
+}
+
+/// The palette a diagram's theme variables set. An entry that isn't a usable color leaves its series in the theme's color.
+priv fn read_palette(kind: DiagramType, config: Conf) -> Palette {
+    let vars = config.get("themeVariables")
+    let list: Vec<Conf> = []
+    let repeat = kind is .Xychart | .Venn
+    if kind is .Xychart {
+        if vars.get("xyChart").get("plotColorPalette") is .Text(colors) { list = split_colors(colors) }
+    } else {
+        let first: u64 = if kind is .Pie | .Mindmap | .Venn { 1 } else { 0 }
+        let prefix = match kind {
+            .Pie => "pie"
+            .GitGraph => "git"
+            .Timeline | .Radar | .Treemap | .Mindmap => "cScale"
+            .Venn => "venn"
+            _ => return Palette {}
+        }
+        for i in 0..8 {
+            let v = vars.get("$prefix${first + i}")
+            if repeat && (v is .Null || v.text() == .Some("")) { continue }
+            list.push(move v)
+        }
+    }
+    if list.is_empty() { return Palette {} }
+    let out = Palette { inks: std.Vec.filled(8, "") }
+    for i in 0..8 {
+        if !repeat && i >= list.len() { break }
+        let color = safe_color(list[i % list.len()])
+        if color.is_empty() { continue }
+        out.style.push(";--pele-series-${i + 1}:$color")
+        out.inks[i] = ink(";fill:$color")
+    }
+    if out.style.is_empty() { return Palette {} }
+    out.style = esc(out.style)
+    out
+}
+
+/// A fill for a label on the series color, when the palette sets one that needs it.
+priv fn series_ink_fill(palette: Palette, index: i64) -> str {
+    let k = ((index % 8 + 8) % 8).to_u64()
+    if k >= palette.inks.len() || palette.inks[k].is_empty() { "" } else { " fill=\"${palette.inks[k]}\"" }
+}

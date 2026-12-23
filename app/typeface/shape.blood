@@ -12,6 +12,7 @@ priv fn shape_run(d: [u8], mut f: Face, plan: Plan, mut b: Buffer, mut scratch: 
     match plan.shaper {
         .Thai => split_sara_am(mut b)
         .Hangul => arrange_jamo(d, mut f, mut b)
+        .Indic | .Universal => separate_vowels(mut b)
         _ => ()
     }
     normalize_run(d, mut f, mut b, plan, mut scratch)
@@ -26,6 +27,7 @@ priv fn shape_run(d: [u8], mut f: Face, plan: Plan, mut b: Buffer, mut scratch: 
         .Indic => shape_indic(d, mut f, mut b, plan)
         .Khmer => shape_khmer(d, mut f, mut b, plan)
         .Myanmar => shape_myanmar(d, mut f, mut b, plan)
+        .Universal => shape_universal(d, mut f, mut b, plan)
         _ => run_stages(d, f, mut b, plan, 0, std.u32.MAX)
     }
     place_glyphs(d, mut f, mut b, plan)
@@ -57,9 +59,9 @@ priv fn buffer_digest(b: Buffer) -> Digest {
 
 priv fn place_glyphs(d: [u8], mut f: Face, mut b: Buffer, plan: Plan) {
     for g in mut b.glyphs { g.advance = f.advance(d, g.id) }
-    let marks_early = plan.shaper == .Myanmar
+    let marks_early = plan.shaper is .Myanmar | .Universal
     let marks_late = plan.shaper is .Default | .Arabic | .Hebrew | .Thai
-    if marks_early { zero_marks(mut b, false) }
+    if marks_early { zero_marks(mut b, !plan.uses_gpos && !b.is_rtl) }
     if plan.uses_gpos {
         let present = buffer_digest(b)
         for i in 0..plan.gpos.len() {
