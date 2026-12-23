@@ -1,0 +1,268 @@
+/// Growing a flowchart from a node: new nodes next to it, each joined to it by an elbow arrow. Port of the creating
+/// half of `element/src/flowchart.ts`; `flowchart_navigation.blood` has the rest.
+namespace shape
+
+@derive(Copy, Eq, Show) pub enum LinkDirection { Up, Right, Down, Left }
+
+priv fn runs_sideways(d: LinkDirection) -> bool { d is .Left | .Right }
+
+/// Right or down.
+priv fn runs_forward(d: LinkDirection) -> bool { d is .Right | .Down }
+
+/// The space between a node and the next, in both directions.
+priv const FLOWCHART_GAP: f64 = 100.0
+
+/// `FlowChartCreator`: the nodes and arrows shown while Ctrl is held, which `finish` hands over to be inserted.
+@derive(std.Default)
+pub struct FlowChartCreator {
+    pub is_creating_chart: bool = false
+    /// Nodes, each followed by its arrow. They aren't in the scene yet.
+    pub pending_nodes: Vec<model.Element> = []
+    priv number_of_nodes: u64 = 0
+    priv direction: Option<LinkDirection> = .None
+    /// Where the pending nodes begin across the direction, so that adding one leaves the others in place.
+    priv cluster_cross_start: Option<f64> = .None
+}
+
+/// `clear`. Returns what was pending, to insert it into the scene or drop it.
+pub fn FlowChartCreator.finish(mut c: FlowChartCreator) -> Vec<model.Element> { std.mem.take(mut c).pending_nodes }
+
+/// `createNodes`: adds a node in this direction from the flowchart node at position `start`. Another direction starts
+/// over. As upstream does, this already lists the arrows in the start node's `boundElements`.
+pub fn FlowChartCreator.create_nodes(mut c: FlowChartCreator, mut scene: model.Scene, start: u64, app: model.AppState, direction: LinkDirection) {
+    if c.direction != .Some(direction) {
+        c.number_of_nodes = 0
+        c.cluster_cross_start = .None
+    }
+    c.number_of_nodes += 1
+    let (nodes, cross_start) = add_new_nodes(mut scene, start, app, direction, c.number_of_nodes, c.cluster_cross_start)
+    c.is_creating_chart = true
+    c.direction = .Some(direction)
+    c.cluster_cross_start = .Some(cross_start)
+
+    // They join the start node's frame if every one of them is at least partly in it.
+    if scene.elements[start].frame_id.clone() is .Some(id) {
+        let joins = if scene.get(id) is .Some(frame) { frame.ty is .Frame && nodes.all({ e => element_overlaps_with_frame(e, frame, scene) }) } else { false }
+        if joins {
+            for e in mut nodes { let _ = model.mutate_element(mut e, model.ElementUpdate { frame_id: .Some(.Some(id.clone())) }, mut scene.env) }
+        }
+    }
+    c.pending_nodes = move nodes
+}
+
+/// `addNewNodes`: `count` copies of the node at `start` with their arrows, and where the row of them begins.
+pub fn add_new_nodes(
+    mut scene: model.Scene,
+    start: u64,
+    app: model.AppState,
+    direction: LinkDirection,
+    count: u64,
+    sticky_cross_start: Option<f64> = .None,
+) -> (Vec<model.Element>, f64) {
+    let obstacles = [aabb_for_element(scene.elements[k], scene) for k in connected_flowchart_nodes(scene, start)]
+    let cluster = place_cluster(scene.elements[start], direction, count, obstacles, sticky_cross_start)
+    let nodes: Vec<model.Element> = Vec.with_capacity(count * 2)
+    for k in 0..count {
+        let cross = cluster.cross_start + k.to_f64() * cluster.step
+        let at = if runs_sideways(direction) { geo.pt(cluster.primary_start, cross) } else { geo.pt(cross, cluster.primary_start) }
+        let node = clone_flowchart_node(mut scene, start, at)
+        let arrow = create_binding_arrow(mut scene, start, mut node, direction, app)
+        nodes.push(move node)
+        nodes.push(move arrow)
+    }
+    (move nodes, cluster.cross_start)
+}
+
+/// `getConnectedFlowchartNodes`: everything the arrows lead to from the node, however many arrows away.
+priv fn connected_flowchart_nodes(scene: model.Scene, node: u64) -> Vec<u64> {
+    let links: Vec<(u64, u64)> = []
+    for e in scene.elements {
+        if e.is_deleted || !(e.ty is .Arrow) { continue }
+        let .Some(from) = e.start_binding else { continue }
+        let .Some(to) = e.end_binding else { continue }
+        let a = live_at(scene, from.element_id) ?? { continue }
+        let b = live_at(scene, to.element_id) ?? { continue }
+        links.push((a, b))
+    }
+    let neighbors: Map<u64, Vec<u64>> = Map.new()
+    for (a, b) in links {
+        neighbors.push_entry(a, b)
+        neighbors.push_entry(b, a)
+    }
+    let visited: Set<u64> = Set.new()
+    visited.insert(node)
+    let queue: Vec<u64> = [node]
+    let i: u64 = 0
+    while i < queue.len() {
+        let next: Vec<u64> = neighbors.remove(queue[i]) ?? []
+        for k in next {
+            if visited.contains(k) { continue }
+            visited.insert(k)
+            if scene.elements[k].is_bindable() { queue.push(k) }
+        }
+        i += 1
+    }
+    queue.remove(0)
+    queue
+}
+
+@derive(Copy)
+priv struct Interval { start: f64, end: f64 }
+
+priv fn interval_order(a: f64, b: f64) -> std.Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+
+/// `mergeIntervals`.
+priv fn merge_intervals(move intervals: Vec<Interval>) -> Vec<Interval> {
+    intervals.sort_by({ a, b => interval_order(a.start, b.start) })
+    let merged: Vec<Interval> = []
+    for interval in intervals {
+        let n = merged.len()
+        if n > 0 && interval.start <= merged[n - 1].end {
+            merged[n - 1].end = geo.js.max(merged[n - 1].end, interval.end)
+        } else {
+            merged.push(interval)
+        }
+    }
+    merged
+}
+
+priv fn interval_is_free(start: f64, size: f64, occupied: [Interval]) -> bool { occupied.all({ o => start + size <= o.start || start >= o.end }) }
+
+/// `findNearestFreeSlot`: the start closest to `ideal` with room for `size`; the later one of two as close.
+priv fn find_nearest_free_slot(ideal: f64, size: f64, occupied: [Interval]) -> f64 {
+    if interval_is_free(ideal, size, occupied) { return ideal }
+    let best = ideal
+    let best_distance = std.f64.INFINITY
+    for i in 0..occupied.len() + 1 {
+        let from = if i == 0 { -std.f64.INFINITY } else { occupied[i - 1].end }
+        let to = if i == occupied.len() { std.f64.INFINITY } else { occupied[i].start }
+        if to - from < size { continue }
+        let start = geo.clamp(ideal, from, to - size)
+        let distance = (start - ideal).abs()
+        if distance <= best_distance {
+            best = start
+            best_distance = distance
+        }
+    }
+    best
+}
+
+/// Where a row of new nodes goes: along the direction, and from where and how far apart across it.
+@derive(Copy)
+priv struct Cluster { primary_start: f64, cross_start: f64, step: f64 }
+
+/// `placeCluster`: a gap away from the parent, and across the direction centered on it or in the nearest free slot.
+/// `sticky_cross_start` is where a row shown already begins, which then grows at either end.
+priv fn place_cluster(parent: model.Element, direction: LinkDirection, count: u64, obstacles: [geo.Bounds], sticky_cross_start: Option<f64>) -> Cluster {
+    let horizontal = runs_sideways(direction)
+    let gap = FLOWCHART_GAP
+    let primary_size = if horizontal { parent.width } else { parent.height }
+    let cross_size = if horizontal { parent.height } else { parent.width }
+    let parent_start = if horizontal { parent.x } else { parent.y }
+    let parent_center = if horizontal { parent.y + parent.height / 2.0 } else { parent.x + parent.width / 2.0 }
+    let primary_start = if runs_forward(direction) { parent_start + primary_size + gap } else { parent_start - gap - primary_size }
+
+    // Obstacles are what the row would come closer to than a gap, the parent's own row left out.
+    let (zone_start, zone_end) = if runs_forward(direction) {
+        (parent_start + primary_size, primary_start + primary_size + gap)
+    } else {
+        (primary_start - gap, parent_start)
+    }
+    let taken: Vec<Interval> = []
+    for b in obstacles {
+        let start = if horizontal { b.x1 } else { b.y1 }
+        let end = if horizontal { b.x2 } else { b.y2 }
+        if !(start < zone_end - geo.PRECISION && end > zone_start + geo.PRECISION) { continue }
+        taken.push(if horizontal { Interval { start: b.y1 - gap, end: b.y2 + gap } } else { Interval { start: b.x1 - gap, end: b.x2 + gap } })
+    }
+    let occupied = merge_intervals(move taken)
+
+    let step = cross_size + gap
+    let size = count.to_f64() * cross_size + (count.to_f64() - 1.0) * gap
+    let centered = parent_center - size / 2.0
+    let cross_start: Option<f64> = .None
+    if sticky_cross_start is .Some(sticky) {
+        let nearest = std.f64.INFINITY
+        for start in [centered, sticky, sticky - step] {
+            let off = (start + size / 2.0 - parent_center).abs()
+            if off < nearest && interval_is_free(start, size, occupied) {
+                cross_start = .Some(start)
+                nearest = off
+            }
+        }
+    }
+    Cluster { primary_start, cross_start: cross_start ?? find_nearest_free_slot(centered, size, occupied), step }
+}
+
+/// `cloneFlowchartNode`: a node that looks like the one at position `template`.
+priv fn clone_flowchart_node(mut scene: model.Scene, template: u64, at: geo.Point) -> model.Element {
+    let e = scene.elements[template]
+    let base_height = e.base_height
+    let opts = model.Element {
+        ty: e.ty, x: at.x, y: at.y, width: e.width, height: e.height, roundness: e.roundness, roughness: e.roughness,
+        background_color: e.background_color.clone(), stroke_color: e.stroke_color.clone(), stroke_width: e.stroke_width,
+        opacity: e.opacity, fill_style: e.fill_style, stroke_style: e.stroke_style
+    }
+    if opts.ty is .StickyNote { return model.new_sticky_note_element(move opts, mut scene.env, .Some(base_height)) }
+    model.new_element(move opts, mut scene.env)
+}
+
+/// `createBindingArrow`: an elbow arrow from the node at position `start` to `node`, bound to both.
+priv fn create_binding_arrow(mut scene: model.Scene, start: u64, mut node: model.Element, direction: LinkDirection, app: model.AppState) -> model.Element {
+    let padding: f64 = 6.0
+    let from = scene.elements[start]
+    let at = match direction {
+        .Up => geo.pt(from.x + from.width / 2.0, from.y - padding)
+        .Down => geo.pt(from.x + from.width / 2.0, from.y + from.height + padding)
+        .Right => geo.pt(from.x + from.width + padding, from.y + from.height / 2.0)
+        .Left => geo.pt(from.x - padding, from.y + from.height / 2.0)
+    }
+    let tip = match direction {
+        .Up => geo.pt(node.x + node.width / 2.0 - at.x, node.y + node.height - at.y + padding)
+        .Down => geo.pt(node.x + node.width / 2.0 - at.x, node.y - at.y - padding)
+        .Right => geo.pt(node.x - at.x - padding, node.y - at.y + node.height / 2.0)
+        .Left => geo.pt(node.x + node.width - at.x + padding, node.y - at.y + node.height / 2.0)
+    }
+    let opts = model.Element {
+        ty: .Arrow, x: at.x, y: at.y, end_arrowhead: app.current_item_end_arrowhead, stroke_color: from.stroke_color.clone(),
+        stroke_style: from.stroke_style, stroke_width: from.stroke_width, opacity: from.opacity, roughness: from.roughness,
+        points: [geo.Point.ZERO, tip], elbowed: true
+    }
+    let arrow = model.new_arrow_element(move opts, mut scene.env)
+
+    let start_binding = binding_to(arrow, scene.elements[start], .Orbit, .Start, scene, app.zoom, .None, true)
+    model.mutate_element(mut arrow, with_binding(.Start, .Some(move start_binding)), mut scene.env)
+    let listed: Vec<model.BoundElement> = scene.elements[start].bound_elements.clone() ?? []
+    listed.push(model.BoundElement { id: arrow.id.clone(), ty: .Arrow })
+    scene.mutate(start, model.ElementUpdate { bound_elements: .Some(.Some(move listed)) })
+
+    let end_binding = binding_to(arrow, node, .Orbit, .End, scene, app.zoom, .None, true)
+    model.mutate_element(mut arrow, with_binding(.End, .Some(move end_binding)), mut scene.env)
+    let lists: Vec<model.BoundElement> = [model.BoundElement { id: arrow.id.clone(), ty: .Arrow }]
+    model.mutate_element(mut node, model.ElementUpdate { bound_elements: .Some(.Some(move lists)) }, mut scene.env)
+
+    // First routed as if the new node weren't there, which upstream's `movePoints` can't see yet.
+    let u = model.ElementUpdate { points: .Some(arrow.points.clone()) }
+    if update_elbow_arrow_points(arrow, scene, u) is .Some(route) {
+        merge_route(mut u, move route)
+        model.mutate_element(mut arrow, move u, mut scene.env)
+    }
+    let ends = model.ElementUpdate { points: .Some(arrow.points.clone()) }
+    let end = ElbowEnd { arrowhead: arrow.end_arrowhead, element: .Some(node) }
+    if arrow.end_binding is .Some(b) { end.fixed = .Some(b.fixed_point) }
+    let route = update_elbow_arrow_between(arrow, elbow_end(arrow.start_binding, arrow.start_arrowhead, scene), end, scene, ends, ElbowOptions {})
+    if route is .Some(r) { take_route(mut arrow, move r) }
+    arrow
+}
+
+/// Puts a route on an arrow without counting it as a change.
+priv fn take_route(mut arrow: model.Element, move route: model.ElementUpdate) {
+    arrow.x = route.x ?? arrow.x
+    arrow.y = route.y ?? arrow.y
+    arrow.width = route.width ?? arrow.width
+    arrow.height = route.height ?? arrow.height
+    if std.mem.take(mut route.points) is .Some(points) { arrow.points = move points }
+    if std.mem.take(mut route.fixed_segments) is .Some(segments) { arrow.fixed_segments = move segments }
+    if route.start_is_special is .Some(special) { arrow.start_is_special = special }
+    if route.end_is_special is .Some(special) { arrow.end_is_special = special }
+}
