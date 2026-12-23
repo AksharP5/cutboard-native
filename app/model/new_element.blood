@@ -1,0 +1,208 @@
+/// Port of the constructors in `element/src/newElement.ts`. `opts` is an `Element` with whatever the caller wants to
+/// set; what upstream does not take from its options is reset. An empty `opts.id` gets a new id, and `seed` a random
+/// value unless given. Text layout (`refreshTextDimensions`) lives in `shape`.
+namespace model
+
+/// `_newElementBase`.
+priv fn new_element_base(ty: ElementType, move opts: Element, seed: Option<u32>, mut env: Env) -> Element {
+    let e = Element { x: opts.x, y: opts.y, width: opts.width, height: opts.height, angle: opts.angle, ty }
+    e.id = if opts.id == "" { env.random_id() } else { std.mem.take(mut opts.id) }
+    e.stroke_color = std.mem.take(mut opts.stroke_color)
+    e.background_color = std.mem.take(mut opts.background_color)
+    e.fill_style = opts.fill_style
+    e.stroke_width = opts.stroke_width
+    e.stroke_style = opts.stroke_style
+    e.roughness = opts.roughness
+    e.opacity = opts.opacity
+    e.group_ids = std.mem.take(mut opts.group_ids)
+    e.frame_id = std.mem.take(mut opts.frame_id)
+    e.index = std.mem.take(mut opts.index)
+    e.roundness = opts.roundness
+    e.seed = seed ?? env.random_integer()
+    e.version = if opts.version == 0 { 1 } else { opts.version }
+    e.version_nonce = opts.version_nonce
+    e.bound_elements = std.mem.take(mut opts.bound_elements)
+    e.updated = env.now
+    e.created = .Some(opts.created ?? env.now)
+    e.link = std.mem.take(mut opts.link)
+    e.locked = opts.locked
+    e.custom_data = std.mem.take(mut opts.custom_data)
+    e
+}
+
+/// `newElement`: a rectangle, diamond, ellipse or selection box.
+pub fn new_element(move opts: Element, mut env: Env, seed: Option<u32> = .None) -> Element {
+    let arc = normalize_ellipse_arc(opts.arc)
+    let ty = opts.ty
+    let e = new_element_base(ty, move opts, seed, mut env)
+    if ty is .Ellipse { e.arc = arc }
+    e
+}
+
+/// `newStickyNoteElement`. `base_height` defaults to the height.
+pub fn new_sticky_note_element(
+    move opts: Element,
+    mut env: Env,
+    base_height: Option<f64> = .None,
+    seed: Option<u32> = .None,
+) -> Element {
+    let e = new_element_base(.StickyNote, move opts, seed, mut env)
+    e.base_height = base_height ?? e.height
+    normalize_sticky_note_style(mut e, mut env)
+    e
+}
+
+/// `newEmbeddableElement`.
+pub fn new_embeddable_element(move opts: Element, mut env: Env, seed: Option<u32> = .None) -> Element {
+    new_element_base(.Embeddable, move opts, seed, mut env)
+}
+
+/// `newIframeElement`.
+pub fn new_iframe_element(move opts: Element, mut env: Env, seed: Option<u32> = .None) -> Element {
+    new_element_base(.Iframe, move opts, seed, mut env)
+}
+
+/// `newFrameElement`.
+pub fn new_frame_element(move opts: Element, mut env: Env, seed: Option<u32> = .None) -> Element {
+    new_frame_like(.Frame, move opts, seed, mut env)
+}
+
+/// `newMagicFrameElement`.
+pub fn new_magic_frame_element(move opts: Element, mut env: Env, seed: Option<u32> = .None) -> Element {
+    new_frame_like(.MagicFrame, move opts, seed, mut env)
+}
+
+priv fn new_frame_like(ty: ElementType, move opts: Element, seed: Option<u32>, mut env: Env) -> Element {
+    let name = std.mem.take(mut opts.name)
+    let e = new_element_base(ty, move opts, seed, mut env)
+    if name != .Some("") { e.name = move name }
+    e
+}
+
+/// `newTextElement`. `size` is the measured size of `normalize_text(opts.text)` in the font and line height of
+/// `opts`; `opts.x` and `opts.y` are where the alignment pins the text. An empty `opts.original_text` means the text.
+pub fn new_text_element(move opts: Element, size: geo.Size, mut env: Env, seed: Option<u32> = .None) -> Element {
+    let text = normalize_text(opts.text)
+    let original_text = std.mem.take(mut opts.original_text)
+    let font_family = std.mem.replace(mut opts.font_family, .BuiltIn(DEFAULT_FONT_FAMILY))
+    let container_id = std.mem.take(mut opts.container_id)
+    let styled = TextStyle {
+        font_size: if opts.font_size == 0.0 { DEFAULT_FONT_SIZE } else { opts.font_size },
+        base_font_size: opts.base_font_size,
+        text_align: opts.text_align,
+        vertical_align: opts.vertical_align,
+        auto_resize: opts.auto_resize,
+        line_height: opts.line_height,
+        label_position: opts.label_position,
+    }
+    let e = new_element_base(.Text, move opts, seed, mut env)
+    let anchor = get_text_anchor_ratios(styled.text_align, styled.vertical_align)
+    e.x -= size.width * anchor.x
+    e.y -= size.height * anchor.y
+    e.width = size.width
+    e.height = size.height
+    e.original_text = if original_text == "" { text.clone() } else { move original_text }
+    e.text = move text
+    e.font_size = styled.font_size
+    e.base_font_size = styled.base_font_size
+    e.font_family = move font_family
+    e.text_align = styled.text_align
+    e.vertical_align = styled.vertical_align
+    if container_id != .Some("") { e.container_id = move container_id }
+    e.auto_resize = styled.auto_resize
+    e.line_height = styled.line_height
+    e.label_position = styled.label_position
+    e
+}
+
+@derive(Copy)
+priv struct TextStyle {
+    font_size: f64
+    base_font_size: Option<f64>
+    text_align: TextAlign
+    vertical_align: VerticalAlign
+    auto_resize: bool
+    line_height: f64
+    label_position: Option<f64>
+}
+
+/// `getTextAnchorRatios`: the point of the text box that stays put as the text grows, as ratios of its size.
+pub fn get_text_anchor_ratios(text_align: TextAlign, vertical_align: VerticalAlign) -> geo.Point {
+    let x = match text_align {
+        .Left => 0.0
+        .Center => 0.5
+        .Right => 1.0
+    }
+    let y = match vertical_align {
+        .Top => 0.0
+        .Middle => 0.5
+        .Bottom => 1.0
+    }
+    geo.Point { x, y }
+}
+
+/// `normalizeEOL`.
+pub fn normalize_eol(text: str) -> str { text.replace("\r\n", "\n").replace("\r", "\n") }
+
+/// `normalizeText`: line feeds only, and eight spaces for a tab.
+pub fn normalize_text(text: str) -> str { normalize_eol(text).replace("\t", "        ") }
+
+/// `newFreeDrawElement`, with the points, pressures and stroke options of `opts`.
+pub fn new_free_draw_element(move opts: Element, mut env: Env, seed: Option<u32> = .None) -> Element {
+    let points = std.mem.take(mut opts.points)
+    let pressures = std.mem.take(mut opts.pressures)
+    let simulate_pressure = opts.simulate_pressure
+    let stroke_variability = opts.stroke_variability
+    let streamline = opts.streamline
+    let e = new_element_base(.Freedraw, move opts, seed, mut env)
+    e.points = move points
+    e.pressures = move pressures
+    e.simulate_pressure = simulate_pressure
+    e.stroke_variability = stroke_variability
+    e.streamline = streamline
+    e
+}
+
+/// `newLinearElement`: a line with the points and `polygon` of `opts`.
+pub fn new_linear_element(move opts: Element, mut env: Env, seed: Option<u32> = .None) -> Element {
+    let points = std.mem.take(mut opts.points)
+    let polygon = opts.polygon
+    let e = new_element_base(.Line, move opts, seed, mut env)
+    e.points = move points
+    e.polygon = polygon
+    e
+}
+
+/// `newArrowElement`, with the points, arrowheads, `elbowed` and fixed segments of `opts`.
+pub fn new_arrow_element(move opts: Element, mut env: Env, seed: Option<u32> = .None) -> Element {
+    let points = std.mem.take(mut opts.points)
+    let fixed_segments = std.mem.take(mut opts.fixed_segments)
+    let heads = (opts.start_arrowhead, opts.end_arrowhead)
+    let elbowed = opts.elbowed
+    let e = new_element_base(.Arrow, move opts, seed, mut env)
+    e.points = move points
+    e.start_arrowhead = heads.0
+    e.end_arrowhead = heads.1
+    if elbowed {
+        e.elbowed = true
+        e.fixed_segments = if fixed_segments.is_some() { move fixed_segments } else { .Some([]) }
+        e.start_is_special = .Some(false)
+        e.end_is_special = .Some(false)
+    }
+    e
+}
+
+/// `newImageElement`, with the status, file, scale and crop of `opts`.
+pub fn new_image_element(move opts: Element, mut env: Env, seed: Option<u32> = .None) -> Element {
+    let file_id = std.mem.take(mut opts.file_id)
+    let status = opts.status
+    let scale = opts.scale
+    let crop = opts.crop
+    let e = new_element_base(.Image, move opts, seed, mut env)
+    e.stroke_color = "transparent"
+    e.status = status
+    e.file_id = move file_id
+    e.scale = scale
+    e.crop = crop
+    e
+}
