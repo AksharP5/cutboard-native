@@ -1,0 +1,46 @@
+/// `ImageCache` of `excalidraw/scene`: the decoded pictures of a document's files, by file id.
+namespace render
+
+/// A decoded file. Crops and sizes are in natural pixels; the stored picture may have more or fewer than those.
+@derive(Copy)
+pub struct Picture {
+    pub image: u32
+    /// What is drawn in dark mode, if not the same.
+    pub dark: Option<u32> = .None
+    pub width: f64
+    pub height: f64
+    /// Differs for every picture ever put in, unlike `image`, which is used again.
+    pub serial: u64
+}
+
+/// Decoded pictures and the store they are drawn from. A file that isn't here yet is drawn as a placeholder.
+pub struct ImageCache {
+    pub store: raster.ImageStore = raster.ImageStore.new()
+    priv by_file: Map<str, Picture> = Map.new()
+    priv next_serial: u64 = 1
+}
+
+pub fn ImageCache.new() -> ImageCache { ImageCache {} }
+pub fn ImageCache.get(c: ImageCache, file_id: str) -> Option<Picture> { c.by_file.lookup(file_id) }
+pub fn ImageCache.has(c: ImageCache, file_id: str) -> bool { c.by_file.contains(file_id) }
+
+/// Changes whenever a picture is put in.
+pub fn ImageCache.epoch(c: ImageCache) -> u64 { c.next_serial }
+
+/// Puts in what `decode_image` made of a file, in place of what was there.
+pub fn ImageCache.insert(mut c: ImageCache, file_id: str, move picture: DecodedImage) {
+    c.remove(file_id)
+    let width = picture.width
+    let height = picture.height
+    let dark: Option<u32> = if picture.dark is .Some(pixels) { .Some(c.store.insert(pixels)) } else { .None }
+    let image = c.store.insert(move picture.pixels)
+    c.by_file.insert(file_id.clone(), Picture { image, dark, width, height, serial: c.next_serial })
+    c.next_serial += 1
+}
+
+pub fn ImageCache.remove(mut c: ImageCache, file_id: str) {
+    let .Some(old) = c.by_file.lookup(file_id) else { return }
+    c.store.remove(old.image)
+    if old.dark is .Some(dark) { c.store.remove(dark) }
+    let _ = c.by_file.remove(file_id)
+}

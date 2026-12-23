@@ -1,0 +1,62 @@
+/// Hashes of what a drawing depends on, by which cached drawings are recognised as current.
+namespace render
+
+/// A 64-bit hash of all that `push_element` reads. It stays the same while an element is only moved, rotated,
+/// regrouped or given another opacity.
+pub fn draw_key(e: model.Element, look: Look, images: ImageCache) -> u64 {
+    let h = shape.KeyHash { state: shape.shape_key(e, look.style) }
+    let is_dark = look.style.is_dark
+    match e.ty {
+        .StickyNote => {
+            h.num(e.width)
+            h.num(e.height)
+            h.num(e.roughness)
+            h.word(e.seed.to_u64())
+            h.num(shape.get_sticky_note_corner_radius(e))
+            h.text(e.background_color)
+            h.text(e.stroke_color)
+            h.flag(is_dark)
+            if shape.get_sticky_note_footer(e, look.clock) is .Some(footer) { h.text(footer.text) } else { h.word(3) }
+        }
+        .Image => {
+            h.num(e.width)
+            h.num(e.height)
+            if e.roundness is .Some(r) {
+                h.word(r.ty.to_u64() + 1)
+                h.num(r.value ?? -1.0)
+            }
+            if images.get(e.file_id ?? "") is .Some(picture) {
+                h.word(picture.serial)
+                h.flag(is_dark && picture.dark.is_some())
+                if e.crop is .Some(c) {
+                    h.num(c.x)
+                    h.num(c.y)
+                    h.num(c.width)
+                    h.num(c.height)
+                }
+            } else {
+                h.flag(is_dark)
+                h.flag(e.status is .Error)
+            }
+        }
+        .Text => {
+            h.text(e.text)
+            match e.font_family {
+                .BuiltIn(id) => h.word(id.to_u64())
+                .Custom(name) => h.text(name)
+            }
+            h.num(e.font_size)
+            h.num(e.line_height)
+            h.word(match e.text_align {
+                .Left => 1
+                .Center => 2
+                .Right => 3
+            })
+            if !(e.text_align is .Left) { h.num(e.width) }
+            h.text(e.stroke_color)
+            h.flag(is_dark)
+        }
+        _ => {}
+    }
+    h.state
+}
