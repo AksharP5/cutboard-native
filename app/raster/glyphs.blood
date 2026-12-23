@@ -5,8 +5,9 @@ namespace raster
 priv const MASK_SIZE: f64 = 64.0
 /// Horizontal positions a mask is made for within a pixel.
 priv const SUBPIXELS: f64 = 4.0
-/// The cache starts over once masks take this much.
+/// The masks start over once they take this much, or zooming has gone through this many sizes.
 priv const MASK_BYTES: u64 = 24 * 1024 * 1024
+priv const MAX_STRIKES: u64 = 256
 
 @derive(Copy)
 priv struct Outline { path: PathRec, bounds: geo.Bounds, blank: bool }
@@ -35,7 +36,7 @@ priv struct GlyphCache {
 }
 
 priv fn glyph_cache_trim(mut g: GlyphCache) {
-    if g.bytes.len() < MASK_BYTES { return }
+    if g.bytes.len() < MASK_BYTES && g.strikes.len() < MAX_STRIKES { return }
     g.strikes.clear()
     g.slots.clear()
     g.masks.clear()
@@ -121,9 +122,9 @@ priv fn make_mask<G: GlyphSource>(mut g: GlyphCache, source: G, strike: u32, gly
     while top_row < h {
         let rows = std.num.min(h - top_row, BAND)
         let base = top_row << FX
-        cover_edges(mut g.cover, g.sink.edges, base, base, (top_row + rows) << FX)
+        cover_edges(mut g.cover, g.sink.edges, base, base, (top_row + rows) << FX, false)
         for y in 0..rows {
-            resolve_bytes(mut row.slice_mut(0, g.cover.stride), mut g.cover, y, 0, w + 2, 0, w, .NonZero)
+            resolve_bytes(mut row.slice_mut(0, g.cover.stride), mut g.cover, y, 0, w + 2, 0, w, .NonZero, false)
             let to = at + ((top_row + y) * w).to_u64()
             let _ = std.slice.copy_bytes(mut g.bytes.slice_mut(to, to + w.to_u64()), row.view_of()[0..w.to_u64()])
         }

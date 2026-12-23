@@ -5,8 +5,9 @@ namespace raster
 priv const FX: i32 = 12
 priv const ONE: i32 = 4096
 /// How far a flattened curve may stray from the real one, in device pixels.
-priv const TOLERANCE: f64 = 0.05
+priv const TOLERANCE: f64 = 0.1
 /// Rows a worker draws at a time. A shape's edges are grouped by the bands they cross.
+priv const BAND_SHIFT: i32 = 4
 priv const BAND: i32 = 16
 
 @derive(Copy)
@@ -22,7 +23,13 @@ priv struct Sink {
     max_x: i32 = 0
     min_y: i32 = 0
     max_y: i32 = 0
+    /// Strokes put alternate subpaths and dashes on alternate sheets, see `Cover`. The sheet is the lowest bit of an
+    /// edge's x; `keep` clears it.
+    keep: i32 = -1
+    sheet: i32 = 0
+    paired: bool = false
 }
+
 
 priv fn sink_reset(mut s: Sink, w: i32, h: i32) {
     s.edges.clear()
@@ -32,6 +39,9 @@ priv fn sink_reset(mut s: Sink, w: i32, h: i32) {
     s.max_x = std.i32.MIN
     s.min_y = std.i32.MAX
     s.max_y = std.i32.MIN
+    s.keep = -1
+    s.sheet = 0
+    s.paired = false
 }
 
 @inline(always)
@@ -55,7 +65,8 @@ priv fn push_edge(mut s: Sink, e: Edge) {
     if x_hi > s.max_x { s.max_x = x_hi }
     if y_lo < s.min_y { s.min_y = y_lo }
     if y_hi > s.max_y { s.max_y = y_hi }
-    s.edges.push(e)
+    if s.sheet != 0 { s.paired = true }
+    s.edges.push(Edge { x0: (e.x0 & s.keep) | s.sheet, y0: e.y0, x1: (e.x1 & s.keep) | s.sheet, y1: e.y1 })
 }
 
 @inline(never)
@@ -117,7 +128,23 @@ priv fn bend(p0: geo.Point, c1: geo.Point, c2: geo.Point, p: geo.Point) -> f64 {
     let ay = p0.y - 2.0 * c1.y + c2.y
     let bx = c1.x - 2.0 * c2.x + p.x
     let by = c1.y - 2.0 * c2.y + p.y
-    std.f64.sqrt(most(ax * ax + ay * ay, bx * bx + by * by))
+    let whole = most(ax * ax + ay * ay, bx * bx + by * by)
+    if whole <= 1.0 { return std.f64.sqrt(whole) }
+    // A curve that never turns far from its chord, as sketched lines are, mostly speeds up and slows down along it.
+    // That takes no steps: only the part across the direction of travel, which leaves the chord by `turn` at most.
+    let dx = p.x - p0.x
+    let dy = p.y - p0.y
+    let u0 = (c1.x - p0.x) * dx + (c1.y - p0.y) * dy
+    let u1 = (c2.x - c1.x) * dx + (c2.y - c1.y) * dy
+    let u2 = (p.x - c2.x) * dx + (p.y - c2.y) * dy
+    if !(u0 > 0.0 && u1 > 0.0 && u2 > 0.0) { return std.f64.sqrt(whole) }
+    let turn = most(
+        std.f64.abs((c1.x - p0.x) * dy - (c1.y - p0.y) * dx) / u0,
+        most(std.f64.abs((c2.x - c1.x) * dy - (c2.y - c1.y) * dx) / u1, std.f64.abs((p.x - c2.x) * dy - (p.y - c2.y) * dx) / u2),
+    )
+    let across = most(std.f64.abs(ax * dy - ay * dx), std.f64.abs(bx * dy - by * dx))
+    let along = most(std.f64.abs(ax * dx + ay * dy), std.f64.abs(bx * dx + by * dy))
+    least(std.f64.sqrt(whole), (across + along * turn) / std.f64.sqrt(dx * dx + dy * dy))
 }
 
 /// Curves needing more steps than this are halved first, so parts outside the viewport cost one line.
@@ -250,4 +277,16 @@ priv fn side(mut verbs: Vec<u8>, mut points: Vec<geo.Point>, corner: geo.Point, 
     points.push(corner.add(from.scale(1.0 - KAPPA)))
     points.push(corner.add(to.scale(1.0 - KAPPA)))
     points.push(corner.add(to))
+}
+
+priv fn circle_path(c: geo.Point, r: f64) -> geo.Path {
+    let k = r * KAPPA
+    let p = geo.Path.new()
+    p.move_to(c.x + r, c.y)
+    p.cubic_to(c.x + r, c.y + k, c.x + k, c.y + r, c.x, c.y + r)
+    p.cubic_to(c.x - k, c.y + r, c.x - r, c.y + k, c.x - r, c.y)
+    p.cubic_to(c.x - r, c.y - k, c.x - k, c.y - r, c.x, c.y - r)
+    p.cubic_to(c.x + k, c.y - r, c.x + r, c.y - k, c.x + r, c.y)
+    p.close()
+    p
 }
