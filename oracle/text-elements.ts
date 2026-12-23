@@ -185,7 +185,7 @@ const suites = await withBrowserText(() => {
     const size = { width: r.pick([60, 75, 100, 111, 112, 250]), height: r.pick([60, 75, 250]) };
     const footer = S.getStickyNoteFooter({ created, ...size } as never, near);
     return {
-      created: created === null ? null : round(created) === created ? created : String(created), now: near, ...size,
+      created: created === null || Number.isFinite(created) ? created : String(created), now: near, ...size,
       out: footer && [footer.text, footer.x, footer.y], long: S.getStickyNoteDateLabel(created, { now: near }),
     };
   });
