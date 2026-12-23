@@ -1,0 +1,50 @@
+/// The parts of `element/src/selection.ts` that need geometry; `model` has the rest.
+namespace shape
+
+/// `getFrameChildren` among `elements`, in order.
+priv fn children_among(scene: model.Scene, elements: [u64], frame_id: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in elements {
+        if is_child_of(scene.elements[i], frame_id) { out.push(i) }
+    }
+    out
+}
+
+priv fn is_child_of(e: model.Element, frame_id: str) -> bool { if e.frame_id is .Some(id) { id == frame_id } else { false } }
+
+/// Those of `elements` a selection box takes in.
+pub fn get_elements_within_selection(
+    scene: model.Scene,
+    elements: [u64],
+    selection: model.Element,
+    mode: model.BoxSelectionMode,
+    mut cache: BoundsCache,
+) -> Vec<u64> {
+    let c = get_element_absolute_coords(selection, scene)
+    let b = geo.Bounds {
+        x1: geo.js.min(c.x1, c.x2)
+        y1: geo.js.min(c.y1, c.y2)
+        x2: geo.js.max(c.x1, c.x2)
+        y2: geo.js.max(c.y1, c.y2)
+    }
+    let options = OverlapOptions { mode, exclude_elements_in_frames: true, by_visible_part: true }
+    elements_overlapping_bbox(scene, elements, b, options, mut cache)
+}
+
+/// Those of `elements` in view and not among `selected`, for snapping to.
+pub fn get_visible_and_non_selected_elements(
+    scene: model.Scene,
+    elements: [u64],
+    selected: [u64],
+    v: Viewport,
+    mut cache: BoundsCache,
+) -> Vec<u64> {
+    let view_bounds = padded_scene_bounds(v, Offsets {})
+    let skipped: Set<u64> = Set.new()
+    for i in selected { skipped.insert(i) }
+    let out: Vec<u64> = []
+    for i in elements {
+        if !skipped.contains(i) && is_in_view(view_bounds, cache.bounds(scene, i)) { out.push(i) }
+    }
+    out
+}

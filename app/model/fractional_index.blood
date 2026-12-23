@@ -1,0 +1,204 @@
+/// Order keys: strings that sort like the elements they belong to, with room for another between any two. Port of
+/// `packages/fractional-indexing/src/index.ts`, base 62.
+namespace model
+
+/// A key that is malformed, out of order with its neighbour, or at the end of the key space.
+@derive(Copy, Eq, Show) pub struct InvalidIndex {}
+
+priv const DIGITS: str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+/// The smallest integer, which is not a key by itself.
+priv const SMALLEST: str = "A00000000000000000000000000"
+
+priv fn digit_value(c: u8) -> Option<u64> {
+    if c >= '0' && c <= '9' { return .Some((c - '0').to_u64()) }
+    if c >= 'A' && c <= 'Z' { return .Some((c - 'A').to_u64() + 10) }
+    if c >= 'a' && c <= 'z' { return .Some((c - 'a').to_u64() + 36) }
+    .None
+}
+
+priv fn known_digit(c: u8) -> u64 fails { InvalidIndex } {
+    digit_value(c) ?? { fail InvalidIndex {} }
+}
+
+/// The digit for a value below 62.
+priv fn digit(value: u64) -> u8 {
+    let digits: [u8] = DIGITS
+    digits[value]
+}
+
+priv fn ascii(bytes: [u8]) -> str { std.bytes.to_str(bytes) ?? "" }
+
+priv fn before(a: [u8], b: [u8]) -> bool { a.cmp(b) is .Less }
+
+/// `midpoint`: appends a digit string between `a` and `b`, neither ending in a zero. `a` may be empty.
+priv fn push_midpoint(mut out: std.bytes.Bytes, a: [u8], b: Option<[u8]>) fails { InvalidIndex } {
+    if a.len() > 0 && a[a.len() - 1] == '0' { fail InvalidIndex {} }
+    let first_b: u64 = 62
+    if b is .Some(end) {
+        if !before(a, end) || end[end.len() - 1] == '0' { fail InvalidIndex {} }
+        let n: u64 = 0
+        while n < end.len() && (if n < a.len() { a[n] } else { '0' }) == end[n] { n += 1 }
+        if n > 0 {
+            out.push_bytes(end[0..n])
+            push_midpoint(mut out, a[std.num.min<u64>(n, a.len())..a.len()], .Some(end[n..end.len()]))?
+            return
+        }
+        first_b = known_digit(end[0])?
+    }
+    let first_a: u64 = if a.len() > 0 { known_digit(a[0])? } else { 0 }
+    if first_b > first_a + 1 {
+        out.push_byte(digit((first_a + first_b + 1) / 2))
+        return
+    }
+    if b is .Some(end) {
+        if end.len() > 1 {
+            out.push_byte(end[0])
+            return
+        }
+    }
+    out.push_byte(digit(first_a))
+    push_midpoint(mut out, if a.len() > 0 { a[1..a.len()] } else { a }, .None)?
+}
+
+/// `getIntegerPart`: the length of the key's leading integer, whose first letter says how long it is.
+priv fn integer_length(key: [u8]) -> u64 fails { InvalidIndex } {
+    if key.len() == 0 { fail InvalidIndex {} }
+    let head = key[0]
+    let len = if head >= 'a' && head <= 'z' {
+        (head - 'a').to_u64() + 2
+    } else if head >= 'A' && head <= 'Z' {
+        ('Z' - head).to_u64() + 2
+    } else {
+        fail InvalidIndex {}
+    }
+    if len > key.len() { fail InvalidIndex {} }
+    len
+}
+
+/// `validateOrderKey`.
+pub fn validate_order_key(key: str) fails { InvalidIndex } {
+    let bytes: [u8] = key
+    for c in bytes {
+        if digit_value(c).is_none() { fail InvalidIndex {} }
+    }
+    if key == SMALLEST { fail InvalidIndex {} }
+    let len = integer_length(bytes)?
+    if bytes.len() > len && bytes[bytes.len() - 1] == '0' { fail InvalidIndex {} }
+}
+
+/// `incrementInteger`: `.None` past the largest integer.
+priv fn increment_integer(x: [u8]) -> Option<str> {
+    let digits = x.to_vec()
+    let i = digits.len()
+    while i > 1 {
+        i -= 1
+        let next = (digit_value(digits[i]) ?? 0) + 1
+        if next < 62 {
+            digits[i] = digit(next)
+            return .Some(ascii(digits.view_of()))
+        }
+        digits[i] = '0'
+    }
+    if x[0] == 'Z' { return .Some("a0") }
+    if x[0] == 'z' { return .None }
+    digits[0] = x[0] + 1
+    if digits[0] > 'a' { digits.push('0') } else { digits.truncate(digits.len() - 1) }
+    .Some(ascii(digits.view_of()))
+}
+
+/// `decrementInteger`: `.None` past the smallest integer.
+priv fn decrement_integer(x: [u8]) -> Option<str> {
+    let digits = x.to_vec()
+    let i = digits.len()
+    while i > 1 {
+        i -= 1
+        let value = digit_value(digits[i]) ?? 0
+        if value > 0 {
+            digits[i] = digit(value - 1)
+            return .Some(ascii(digits.view_of()))
+        }
+        digits[i] = 'z'
+    }
+    if x[0] == 'a' { return .Some("Zz") }
+    if x[0] == 'A' { return .None }
+    digits[0] = x[0] - 1
+    if digits[0] < 'Z' { digits.push('z') } else { digits.truncate(digits.len() - 1) }
+    .Some(ascii(digits.view_of()))
+}
+
+priv fn with_midpoint(integer: [u8], a: [u8], b: Option<[u8]>) -> str fails { InvalidIndex } {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(integer)
+    push_midpoint(mut out, a, b)?
+    out.to_str() ?? { fail InvalidIndex {} }
+}
+
+/// `generateKeyBetween`: a key after `a` and before `b`; `.None` leaves that side open.
+pub fn generate_key_between(a: Option<str>, b: Option<str>) -> str fails { InvalidIndex } {
+    if a is .Some(key) { validate_order_key(key)? }
+    if b is .Some(key) { validate_order_key(key)? }
+    let .Some(low) = a else {
+        let .Some(high) = b else { return "a0" }
+        let bytes: [u8] = high
+        let len = integer_length(bytes)?
+        let whole = bytes[0..len]
+        if std.bytes.eq(whole, SMALLEST) { return with_midpoint(whole, bytes[0..0], .Some(bytes[len..bytes.len()]))? }
+        if len < bytes.len() { return ascii(whole) }
+        return decrement_integer(whole) ?? { fail InvalidIndex {} }
+    }
+    let a_bytes: [u8] = low
+    let a_len = integer_length(a_bytes)?
+    let a_whole = a_bytes[0..a_len]
+    let a_rest = a_bytes[a_len..a_bytes.len()]
+    let .Some(high) = b else {
+        return increment_integer(a_whole) ?? with_midpoint(a_whole, a_rest, .None)?
+    }
+    let b_bytes: [u8] = high
+    if !before(a_bytes, b_bytes) { fail InvalidIndex {} }
+    let b_len = integer_length(b_bytes)?
+    if std.bytes.eq(a_whole, b_bytes[0..b_len]) {
+        return with_midpoint(a_whole, a_rest, .Some(b_bytes[b_len..b_bytes.len()]))?
+    }
+    let next = increment_integer(a_whole) ?? { fail InvalidIndex {} }
+    if before(next, b_bytes) { return next }
+    with_midpoint(a_whole, a_rest, .None)?
+}
+
+/// `generateNKeysBetween`: `n` keys in order between `a` and `b`.
+pub fn generate_n_keys_between(a: Option<str>, b: Option<str>, n: u64) -> Vec<str> fails { InvalidIndex } {
+    let out: Vec<str> = Vec.with_capacity(n)
+    push_keys_between(mut out, a, b, n)?
+    out
+}
+
+priv fn push_keys_between(mut out: Vec<str>, a: Option<str>, b: Option<str>, n: u64) fails { InvalidIndex } {
+    if n == 0 { return }
+    let key = generate_key_between(a, b)?
+    if n == 1 {
+        out.push(move key)
+        return
+    }
+    if b.is_none() {
+        out.push(key.clone())
+        for _ in 1..n {
+            key = generate_key_between(.Some(key.clone()), .None)?
+            out.push(key.clone())
+        }
+        return
+    }
+    if a.is_none() {
+        let keys: Vec<str> = [key.clone()]
+        for _ in 1..n {
+            key = generate_key_between(.None, .Some(key.clone()))?
+            keys.push(key.clone())
+        }
+        keys.reverse()
+        out.append_move(move keys)
+        return
+    }
+    let mid = n / 2
+    let middle: Option<str> = .Some(key.clone())
+    push_keys_between(mut out, a, middle, mid)?
+    out.push(move key)
+    push_keys_between(mut out, middle, b, n - mid - 1)?
+}

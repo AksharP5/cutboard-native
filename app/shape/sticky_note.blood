@@ -1,0 +1,422 @@
+/// Sticky notes as containers: fitting the label's font, growing the note, and the one ink of note and label. Port of
+/// the layout half of `element/src/stickyNote.ts`; `sticky_note_path.blood` has the drawing half, `model` the
+/// normalizers.
+namespace shape
+
+@derive(Copy, Eq, Show)
+pub enum ColorProperty { Stroke, Background }
+
+/// `getColorTargetElement`: the element a color pick on `elements[i]` lands on. A note's label has no fill of its own,
+/// so a background pick on it goes to the note.
+pub fn get_color_target_element(scene: model.Scene, i: u64, property: ColorProperty) -> u64 {
+    let e = scene.elements.get_view(i) ?? return i
+    if property is .Stroke || !(e.ty is .Text) || !model.is_sticky_note_bound_text(e, scene) { return i }
+    if e.container_id is .Some(id) { scene.position(id) ?? i } else { i }
+}
+
+/// `getColorUpdate`: applies a picked color. A note is always filled, and its label is never transparent.
+pub fn get_color_update(scene: model.Scene, i: u64, property: ColorProperty, color: str) -> model.ElementUpdate {
+    let e = scene.elements.get_view(i) ?? return model.ElementUpdate {}
+    if property is .Background {
+        let fill = if e.ty is .StickyNote { model.normalize_sticky_note_background_color(color) } else { color.clone() }
+        return model.ElementUpdate { background_color: .Some(move fill) }
+    }
+    if e.ty is .StickyNote { return model.ElementUpdate { stroke_color: .Some(model.normalize_sticky_note_stroke_color(color)) } }
+    if e.ty is .Text && is_clear(color) {
+        if scene.get_container_element(e) is .Some(note) {
+            if note.ty is .StickyNote {
+                return model.ElementUpdate { stroke_color: .Some(model.normalize_sticky_note_stroke_color(note.stroke_color)) }
+            }
+        }
+    }
+    model.ElementUpdate { stroke_color: .Some(color.clone()) }
+}
+
+/// `getBaseFontSizeUpdate`: applies a font size the user picked.
+pub fn get_base_font_size_update(text: model.Element, font_size: f64, scene: model.Scene) -> model.ElementUpdate {
+    if model.is_sticky_note_bound_text(text, scene) {
+        return model.ElementUpdate { base_font_size: .Some(.Some(model.normalize_sticky_note_font_size(font_size))) }
+    }
+    model.ElementUpdate { font_size: .Some(font_size) }
+}
+
+/// `getStickyNoteMinSize`: the smallest note a user can make, with one line at the label's font size.
+pub fn get_sticky_note_min_size(font_size: f64, family: model.FontFamily) -> geo.Size {
+    let line_height = if family is .BuiltIn(id) { typeface.get_line_height(id) } else { typeface.get_line_height(model.DEFAULT_FONT_FAMILY) }
+    let line = std.f64.ceil(model.normalize_sticky_note_font_size(font_size) * line_height)
+    geo.Size {
+        width: geo.js.max(model.STICKY_NOTE_MIN_SIZE, line + model.STICKY_NOTE_PADDING * 2.0)
+        height: geo.js.max(model.STICKY_NOTE_MIN_SIZE, line + model.STICKY_NOTE_BODY_INSET_Y)
+    }
+}
+
+/// `StickyNoteLayoutOpts`. What is left out keeps the note's own value.
+pub struct StickyNoteLayoutOptions {
+    /// The unwrapped text to lay out.
+    pub original_text: Option<str> = .None
+    /// The base height to have: the one at the start of a gesture, or the one a resize asked for.
+    pub base_height: Option<f64> = .None
+    /// The largest font size to have, never a factor on the current one: that would compound over a drag.
+    pub base_font_size: Option<f64> = .None
+    /// The edge that stays put when the text changes the height.
+    pub anchor: VerticalResizeAnchor = .Top
+}
+
+pub struct StickyNoteLabelLayout {
+    pub text: str
+    pub font_size: f64
+    pub base_font_size: f64
+    pub width: f64
+    pub height: f64
+    pub x: f64
+    pub y: f64
+    pub angle: f64
+}
+
+pub struct StickyNoteLayout {
+    pub x: f64
+    pub y: f64
+    pub width: f64
+    pub height: f64
+    pub base_height: f64
+    pub label: Option<StickyNoteLabelLayout> = .None
+}
+
+priv struct FontFit { text: str, font_size: f64, width: f64, height: f64 }
+
+priv fn fit_font(mut fonts: typeface.Fonts, label: model.Element, text: str, font_size: f64, max_width: f64) -> FontFit {
+    let font = fonts.font(label.font_family, font_size)
+    let wrapped = typeface.wrap_text(mut fonts, text, font, max_width)
+    let size = typeface.measure_text(mut fonts, wrapped, font, label.line_height)
+    FontFit { text: move wrapped, font_size, width: size.width, height: size.height }
+}
+
+/// A blank text keeps the largest font size, and never makes the note grow.
+priv fn fit_label(mut fonts: typeface.Fonts, label: model.Element, text: str, base: f64, max: geo.Size) -> FontFit {
+    if model.js_trim(text) == "" { return fit_font(mut fonts, label, "", base, max.width) }
+    fit_sticky_note_font(mut fonts, label, text, base, geo.js.min(model.STICKY_NOTE_MIN_FONT_SIZE, base), max)
+}
+
+/// `fitStickyNoteFont`: the largest font size on the grid down from `base` whose wrapped text fits, or `least` when none
+/// does and the note has to grow. Starts at the size fitted before, so that a keystroke wraps the text once or twice.
+priv fn fit_sticky_note_font(
+    mut fonts: typeface.Fonts,
+    label: model.Element,
+    text: str,
+    base: f64,
+    least: f64,
+    max: geo.Size,
+) -> FontFit {
+    let steps = geo.js.max(0.0, std.f64.ceil((base - least) / model.STICKY_NOTE_FONT_STEP))
+    let size_at = [least, base]
+    if steps == 0.0 { return fit_font(mut fonts, label, text, size_on_grid(size_at, 0.0, steps), max.width) }
+
+    let warm = geo.clamp(geo.js.round((base - label.font_size) / model.STICKY_NOTE_FONT_STEP), 0.0, steps)
+    let best = fit_font(mut fonts, label, text, size_on_grid(size_at, warm, steps), max.width)
+    let low = warm + 1.0
+    let high = steps
+    let is_best_at_high = false
+    if best.width <= max.width && best.height <= max.height {
+        if warm == 0.0 { return best }
+        let larger = fit_font(mut fonts, label, text, size_on_grid(size_at, warm - 1.0, steps), max.width)
+        if !(larger.width <= max.width && larger.height <= max.height) { return best }
+        best = move larger
+        low = 0.0
+        high = warm - 1.0
+        is_best_at_high = true
+    } else if warm == steps {
+        return best
+    }
+    while low < high {
+        let middle = std.f64.floor((low + high) / 2.0)
+        let fit = fit_font(mut fonts, label, text, size_on_grid(size_at, middle, steps), max.width)
+        if fit.width <= max.width && fit.height <= max.height {
+            best = move fit
+            high = middle
+            is_best_at_high = true
+        } else {
+            low = middle + 1.0
+        }
+    }
+    if is_best_at_high { return best }
+    fit_font(mut fonts, label, text, size_on_grid(size_at, low, steps), max.width)
+}
+
+priv fn size_on_grid(ends: [f64; 2], index: f64, steps: f64) -> f64 {
+    if index >= steps { ends[0] } else { ends[1] - index * model.STICKY_NOTE_FONT_STEP }
+}
+
+/// `getStickyNoteLayout`: wraps the label at the note's width, fits its font, grows the note past its base height only
+/// if the text overflows at the smallest size, and places the label.
+pub fn get_sticky_note_layout(
+    container: model.Element,
+    label: Option<view model.Element>,
+    options: StickyNoteLayoutOptions,
+    mut fonts: typeface.Fonts,
+) -> StickyNoteLayout {
+    let width = geo.js.max(container.width, model.STICKY_NOTE_MIN_SIZE)
+    let own = if container.base_height == 0.0 || container.base_height.is_nan() { container.height } else { container.base_height }
+    let base_height = geo.js.max(options.base_height ?? own, model.STICKY_NOTE_MIN_SIZE)
+    let .Some(text) = label else {
+        let at = get_position_after_height_change(container, base_height, options.anchor)
+        return StickyNoteLayout { x: at.x, y: at.y, width, height: base_height, base_height }
+    }
+
+    let base_font_size = model.normalize_sticky_note_font_size(options.base_font_size ?? text.base_font_size ?? text.font_size)
+    let max = geo.Size {
+        width: geo.js.max(width - model.STICKY_NOTE_PADDING * 2.0, 1.0)
+        height: geo.js.max(base_height - model.STICKY_NOTE_BODY_INSET_Y, 0.0)
+    }
+    let fitted = if options.original_text is .Some(given) {
+        fit_label(mut fonts, text, given, base_font_size, max)
+    } else {
+        fit_label(mut fonts, text, text.original_text, base_font_size, max)
+    }
+
+    let height = if fitted.text == "" { base_height } else { geo.js.max(base_height, fitted.height + model.STICKY_NOTE_BODY_INSET_Y) }
+    let at = get_position_after_height_change(container, height, options.anchor)
+    let resized = sized(container, width, height)
+    resized.x = at.x
+    resized.y = at.y
+    let place = compute_bound_text_position(resized, sized(text, fitted.width, fitted.height))
+    StickyNoteLayout {
+        x: at.x
+        y: at.y
+        width
+        height
+        base_height
+        label: .Some(StickyNoteLabelLayout {
+            font_size: fitted.font_size
+            base_font_size
+            width: fitted.width
+            height: fitted.height
+            x: place.x
+            y: place.y
+            angle: container.angle
+            text: move fitted.text
+        })
+    }
+}
+
+/// How a note is being resized.
+@derive(Copy)
+pub struct StickyNoteResize {
+    pub handle: TransformHandle
+    pub proportional: bool = false
+    pub from_center: bool = false
+    pub flip: bool = false
+}
+
+/// `getStickyNoteResizeIntent`: what a resize means for the note, from how it was when the gesture began. `container` has
+/// the requested geometry already.
+///
+/// - Only changing the width keeps the base height; changing the height sets it.
+/// - A proportional resize also scales the largest font size.
+/// - A flip keeps everything.
+/// - The text grows the note away from the edge that the gesture holds still.
+pub fn get_sticky_note_resize_intent(
+    container: model.Element,
+    original: model.Element,
+    original_label: Option<view model.Element>,
+    resize: StickyNoteResize,
+) -> StickyNoteLayoutOptions {
+    let StickyNoteResize { handle, proportional, from_center, flip } = resize
+    let is_note = original.ty is .StickyNote
+    let base_height = if is_note { original.base_height } else { container.base_height }
+    let original_width = if is_note { original.width } else { container.width }
+    let ceiling: Option<f64> = if original_label is .Some(label) { .Some(label.base_font_size ?? label.font_size) } else { .None }
+    if flip { return StickyNoteLayoutOptions { base_height: .Some(base_height), base_font_size: ceiling } }
+
+    let from_north = handle is .N | .Nw | .Ne
+    let changes_height = proportional || from_north || handle is .S | .Sw | .Se
+    let scale = if proportional && original_width != 0.0 { container.width / original_width } else { 1.0 }
+    let anchor: VerticalResizeAnchor = if from_center {
+        .Center
+    } else if from_north {
+        .Bottom
+    } else if proportional && handle is .E | .W {
+        // Holds the middle of the opposite side.
+        .Center
+    } else {
+        .Top
+    }
+    StickyNoteLayoutOptions {
+        base_height: .Some(if changes_height { container.height } else { base_height })
+        base_font_size: if ceiling is .Some(size) { .Some(size * scale) } else { .None }
+        anchor
+    }
+}
+
+/// `updateStickyNoteLayout` with `bindings: false`: lays the note out around `text`, usually its label
+/// (`bound_text_position_in_scene`). The arrows bound to the note are left alone.
+pub fn lay_out_sticky_note(
+    mut scene: model.Scene,
+    container: u64,
+    text: Option<u64>,
+    options: StickyNoteLayoutOptions,
+    mut fonts: typeface.Fonts,
+) {
+    let label: Option<view model.Element> = if text is .Some(i) { scene.elements.get_view(i) } else { .None }
+    let layout = get_sticky_note_layout(scene.elements[container], label, options, mut fonts)
+    scene.mutate(container, model.ElementUpdate {
+        x: .Some(layout.x), y: .Some(layout.y), width: .Some(layout.width), height: .Some(layout.height)
+        base_height: .Some(layout.base_height)
+    })
+    let i = text ?? return
+    let placed = std.mem.take(mut layout.label) ?? return
+    let _ = scene.mutate(i, model.ElementUpdate {
+        text: .Some(move placed.text)
+        font_size: .Some(placed.font_size)
+        base_font_size: .Some(.Some(placed.base_font_size))
+        width: .Some(placed.width)
+        height: .Some(placed.height)
+        x: .Some(placed.x)
+        y: .Some(placed.y)
+        angle: .Some(placed.angle)
+    })
+}
+
+/// `updateStickyNoteLayout`: lays the note out and takes the arrows bound to it along, except those in
+/// `simultaneously_updated`, which change in the same gesture.
+pub fn update_sticky_note_layout(
+    mut scene: model.Scene,
+    container: u64,
+    text: Option<u64>,
+    options: StickyNoteLayoutOptions,
+    simultaneously_updated: Set<str>,
+    mut fonts: typeface.Fonts,
+) {
+    lay_out_sticky_note(mut scene, container, text, options, mut fonts)
+    if scene.elements[container].is_deleted { return }
+    let arrows: Vec<u64> = []
+    update_bound_elements(mut scene, container, simultaneously_updated, mut arrows)
+    wrap_arrow_labels(mut scene, arrows, mut fonts)
+}
+
+/// Wraps and places the labels of these arrows again: the ones `update_bound_elements` and its like collect in
+/// `labels`.
+pub fn wrap_arrow_labels(mut scene: model.Scene, arrows: [u64], mut fonts: typeface.Fonts) {
+    for arrow in arrows { handle_bind_text_resize(mut scene, arrow, BindTextResize {}, mut fonts) }
+}
+
+/// The label a note has or had: what is done to a note is done to a deleted label too.
+priv fn label_even_if_deleted(scene: model.Scene, note: u64) -> Option<u64> {
+    scene.position(model.get_bound_text_element_id(scene.elements[note]) ?? return .None)
+}
+
+/// What a note or label was like before its properties were changed.
+priv struct NoteBefore {
+    stroke_color: str
+    x: f64
+    y: f64
+    width: f64
+    base_height: f64
+    angle: f64
+    has_label: bool
+    original_text: str
+    base_font_size: Option<f64>
+    font_family: model.FontFamily
+    line_height: f64
+    text_align: model.TextAlign
+    vertical_align: model.VerticalAlign
+}
+
+/// How the notes and labels among some elements were before an action changed them: upstream's `prevElementsMap`, as
+/// far as notes need it.
+pub struct StickyNotesBefore { priv by_id: Map<str, NoteBefore> = Map.new() }
+
+/// Call with every element the action is about to change.
+pub fn StickyNotesBefore.of(scene: model.Scene, elements: [u64]) -> StickyNotesBefore {
+    let before = StickyNotesBefore {}
+    for i in elements {
+        before.add(scene, i)
+        if scene.elements[i].ty is .StickyNote {
+            if bound_text_position_in_scene(scene, i) is .Some(label) { before.add(scene, label) }
+        } else if scene.elements[i].container_id is .Some(id) {
+            if scene.position(id) is .Some(container) { before.add(scene, container) }
+        }
+    }
+    before
+}
+
+priv fn StickyNotesBefore.add(mut before: StickyNotesBefore, scene: model.Scene, i: u64) {
+    let e = scene.elements.get_view(i) ?? return
+    if !(e.ty is .StickyNote || model.is_sticky_note_bound_text(e, scene)) || before.by_id.contains(e.id) { return }
+    before.by_id.insert(e.id.clone(), NoteBefore {
+        stroke_color: e.stroke_color.clone()
+        x: e.x
+        y: e.y
+        width: e.width
+        base_height: e.base_height
+        angle: e.angle
+        has_label: model.get_bound_text_element_id(e).is_some()
+        original_text: e.original_text.clone()
+        base_font_size: e.base_font_size
+        font_family: e.font_family.clone()
+        line_height: e.line_height
+        text_align: e.text_align
+        vertical_align: e.vertical_align
+    })
+}
+
+priv fn StickyNotesBefore.changed_ink(before: StickyNotesBefore, e: model.Element) -> bool {
+    if before.by_id.get_view(e.id) is .Some(was) { was.stroke_color != e.stroke_color } else { false }
+}
+
+/// `hasStickyNoteLayoutInputChanged`
+priv fn StickyNotesBefore.changed_layout(before: StickyNotesBefore, note: model.Element, label: Option<view model.Element>) -> bool {
+    let .Some(was) = before.by_id.get_view(note.id) else { return true }
+    if was.x != note.x || was.y != note.y || was.width != note.width || was.base_height != note.base_height || was.angle != note.angle {
+        return true
+    }
+    let .Some(text) = label else { return was.has_label }
+    let .Some(had) = before.by_id.get_view(text.id) else { return true }
+    had.original_text != text.original_text || had.base_font_size != text.base_font_size || had.font_family != text.font_family
+        || had.line_height != text.line_height || had.text_align != text.text_align || had.vertical_align != text.vertical_align
+}
+
+/// `syncStickyNoteInk`: a note and its label have one color. The side that changed is copied onto the other; when both
+/// did or neither, the label's wins, unless it is transparent.
+pub fn sync_sticky_note_ink(mut scene: model.Scene, before: StickyNotesBefore) {
+    for i in 0..scene.elements.len() {
+        if !(scene.elements[i].ty is .StickyNote) || scene.elements[i].is_deleted { continue }
+        let .Some(t) = label_even_if_deleted(scene, i) else { continue }
+        if scene.elements[t].stroke_color == scene.elements[i].stroke_color { continue }
+        let note_wins = model.is_transparent(scene.elements[t].stroke_color)
+            || before.changed_ink(scene.elements[i]) && !before.changed_ink(scene.elements[t])
+        let (from, to) = if note_wins { (i, t) } else { (t, i) }
+        let ink = model.normalize_sticky_note_stroke_color(scene.elements[from].stroke_color)
+        scene.mutate(to, model.ElementUpdate { stroke_color: .Some(move ink) })
+    }
+}
+
+/// `relayoutStickyNotes`: lays out the notes among `affected` and the notes of the labels among them. With `before`,
+/// notes whose layout doesn't depend on what changed are skipped. The arrows bound to them are the caller's to update;
+/// returns the notes that were laid out.
+pub fn relayout_sticky_notes(
+    mut scene: model.Scene,
+    affected: [u64],
+    before: Option<view StickyNotesBefore>,
+    mut fonts: typeface.Fonts,
+) -> Vec<u64> {
+    let notes: Vec<u64> = []
+    for i in affected {
+        if scene.elements[i].is_deleted { continue }
+        let note = i
+        if scene.elements[i].ty is .Text {
+            if scene.elements[i].container_id is .Some(id) { note = scene.position(id) ?? i }
+        }
+        if scene.elements[note].ty is .StickyNote && !scene.elements[note].is_deleted && !notes.contains(note) { notes.push(note) }
+    }
+    let laid_out: Vec<u64> = []
+    for note in notes {
+        let text = label_even_if_deleted(scene, note)
+        if before is .Some(was) {
+            let label: Option<view model.Element> = if text is .Some(t) { scene.elements.get_view(t) } else { .None }
+            if !was.changed_layout(scene.elements[note], label) { continue }
+        }
+        lay_out_sticky_note(mut scene, note, text, StickyNoteLayoutOptions {}, mut fonts)
+        laid_out.push(note)
+    }
+    laid_out
+}

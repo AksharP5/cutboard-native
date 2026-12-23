@@ -1,0 +1,112 @@
+/// Joined scripts: Arabic, Syriac, N'Ko, Mongolian and Phags-pa. Port of `hb-ot-shaper-arabic.cc`.
+namespace typeface
+
+priv const ARABIC_LAST_STAGE: u32 = 12
+
+/// Position of a letter in its word. Each is a feature bit and, with the features' order, a stage.
+priv const FORM_ISOL: u32 = 16
+priv const FORM_FINA: u32 = 32
+priv const FORM_FIN2: u32 = 64
+priv const FORM_FIN3: u32 = 128
+priv const FORM_MEDI: u32 = 256
+priv const FORM_MED2: u32 = 512
+priv const FORM_INIT: u32 = 1024
+priv const FORMS: u32 = 2032
+
+priv fn push_arabic_features(mut features: Vec<Feature>) {
+    // `ccmp` and `locl` run before joining here; their later, default entries are never reached.
+    features.insert(0, Feature { tag: tag(b"ccmp"), stage: 2 }) ?? ()
+    features.insert(0, Feature { tag: tag(b"locl"), stage: 2 }) ?? ()
+    let stage: u32 = 3
+    let mask = FORM_ISOL
+    for name in [b"isol", b"fina", b"fin2", b"fin3", b"medi", b"med2", b"init"] {
+        features.push(Feature { tag: tag(name), mask, stage, manual_zwj: true })
+        stage += 1
+        mask = mask << 1
+    }
+    features.push(Feature { tag: tag(b"rlig"), stage: 10, manual_zwj: true })
+    features.push(Feature { tag: tag(b"calt"), stage: 11, manual_zwj: true })
+    features.push(Feature { tag: tag(b"liga"), stage: 12, manual_zwj: true })
+    features.push(Feature { tag: tag(b"clig"), stage: 12, manual_zwj: true })
+}
+
+/// Columns of the joining table: non-joining, left, right and dual joining, Syriac alaph, Syriac dalath and rish.
+priv fn joining_column(cp: u32) -> Option<u64> {
+    if cp == 0x0710 { return .Some(4) }
+    if cp == 0x0715 || cp == 0x0716 || cp == 0x072A || cp == 0x072F { return .Some(5) }
+    match props(cp).joining() {
+        JOIN_T => .None
+        JOIN_L => .Some(1)
+        JOIN_R => .Some(2)
+        JOIN_D | JOIN_C => .Some(3)
+        _ => .Some(0)
+    }
+}
+
+/// For each state and column: the form the previous letter changes to (0 leaves it), this letter's form, and the
+/// next state.
+priv const JOINING: [[u32; 3]; 42] = [
+    [0, 0, 0], [0, 16, 2], [0, 16, 1], [0, 16, 2], [0, 16, 1], [0, 16, 6],
+    [0, 0, 0], [0, 16, 2], [0, 16, 1], [0, 16, 2], [0, 64, 5], [0, 16, 6],
+    [0, 0, 0], [0, 16, 2], [1024, 32, 1], [1024, 32, 3], [1024, 32, 4], [1024, 32, 6],
+    [0, 0, 0], [0, 16, 2], [256, 32, 1], [256, 32, 3], [256, 32, 4], [256, 32, 6],
+    [0, 0, 0], [0, 16, 2], [512, 16, 1], [512, 16, 2], [512, 64, 5], [512, 16, 6],
+    [0, 0, 0], [0, 16, 2], [16, 16, 1], [16, 16, 2], [16, 64, 5], [16, 16, 6],
+    [0, 0, 0], [0, 16, 2], [0, 16, 1], [0, 16, 2], [0, 128, 5], [0, 16, 6],
+]
+
+priv fn join_arabic(mut b: Buffer, script: u32) {
+    let state: u64 = 0
+    if b.before != 0 && joining_column(b.before) is .Some(column) { state = JOINING[column][2].to_u64() }
+    let previous: Option<u64> = .None
+    for i in 0..b.glyphs.len() {
+        let .Some(column) = joining_column(b.glyphs[i].cp) else { continue }
+        let entry = JOINING[6 * state + column]
+        if entry[0] != 0 && previous is .Some(p) { set_form(mut b.glyphs[p], entry[0]) }
+        set_form(mut b.glyphs[i], entry[1])
+        previous = .Some(i)
+        state = entry[2].to_u64()
+    }
+    if b.after != 0 && joining_column(b.after) is .Some(column) {
+        let entry = JOINING[6 * state + column]
+        if entry[0] != 0 && previous is .Some(p) { set_form(mut b.glyphs[p], entry[0]) }
+    }
+    if script == SCRIPT_MONG {
+        // Variation selectors take the form of the letter they follow.
+        for i in 1..b.glyphs.len() {
+            let cp = b.glyphs[i].cp
+            if cp >= 0x180B && cp <= 0x180D || cp == 0x180F { set_form(mut b.glyphs[i], b.glyphs[i - 1].mask & FORMS) }
+        }
+    }
+}
+
+@inline priv fn set_form(mut g: Glyph, form: u32) { g.mask = (g.mask & ~FORMS) | form }
+
+/// Marks that go closer to the letter than their class says (UTR 53).
+priv fn is_modifier_mark(cp: u32) -> bool {
+    match cp {
+        0x0654 | 0x0655 | 0x0658 | 0x06DC | 0x06E3 | 0x06E7 | 0x06E8 | 0x08CA | 0x08CB | 0x08CD | 0x08CE | 0x08CF
+        | 0x08D3 | 0x08F3 => true
+        _ => false
+    }
+}
+
+priv fn reorder_arabic_marks(mut b: Buffer, from: u64, end: u64) {
+    let start = from
+    let i = from
+    for class in [220u32, 230u32] {
+        while i < end && b.glyphs[i].ccc < class { i += 1 }
+        if i == end { return }
+        if b.glyphs[i].ccc > class { continue }
+        let j = i
+        while j < end && b.glyphs[j].ccc == class && is_modifier_mark(b.glyphs[j].cp) { j += 1 }
+        if i == j { continue }
+        b.merge_clusters(start, j)
+        for k in i..j {
+            b.shift(k, start)
+            b.glyphs[start].ccc = if class == 220 { 25 } else { 26 }
+            start += 1
+        }
+        i = j
+    }
+}

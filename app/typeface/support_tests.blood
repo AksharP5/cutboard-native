@@ -1,0 +1,36 @@
+/// Reads the fixtures that `oracle/typeface-*.ts` write.
+namespace typeface
+
+priv fn fixture(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("app/typeface/fixtures/${name}.json")?
+}
+
+priv fn test_fonts() -> Fonts needs { std.sys.Fs } fails { std.sys.IoError } { Fonts.open("assets/fonts/bundled.ttc")? }
+
+priv fn number_of(n: std.json.DocNode) -> f64 { n.as_f64() ?? std.f64.NAN }
+
+priv fn item(n: std.json.DocNode, i: u64) -> std.json.DocNode from { n } fails { NotFound } {
+    if n.at(i) is .Some(x) { x } else { fail NotFound {} }
+}
+
+priv fn field(n: std.json.DocNode, key: str) -> std.json.DocNode from { n } fails { NotFound } {
+    if n.get(key) is .Some(x) { x } else { fail NotFound {} }
+}
+
+priv fn num(n: std.json.DocNode, key: str) -> f64 { if n.get(key) is .Some(x) { number_of(x) } else { std.f64.NAN } }
+
+priv fn text_of(n: std.json.DocNode) -> str { n.as_str() ?? "" }
+
+priv fn char_text(cp: u32) -> str {
+    let out = std.bytes.Bytes.new()
+    push_char(mut out, cp)
+    out.to_str() ?? ""
+}
+
+/// Collects what went wrong, so that a failing test shows a sample of it.
+priv struct Report { wrong: u64 = 0, sample: str = "" }
+
+priv fn note(mut report: Report, line: str) {
+    report.wrong += 1
+    if report.wrong <= 100000 { report.sample = "${report.sample}\n${line}" }
+}

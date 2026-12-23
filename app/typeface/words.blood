@@ -1,0 +1,184 @@
+/// Moving through text by characters and words: UAX #29 boundaries and what Chromium makes of them in a text field.
+/// Offsets are bytes, always at a character's edge.
+namespace typeface
+
+/// The end of the user-perceived character at `offset`, or `offset` at the end.
+pub fn next_grapheme(text: str, offset: u64) -> u64 { if offset >= text.len() { text.len() } else { std.text.next_grapheme(text, offset) } }
+
+/// The start of the user-perceived character before `offset`, or 0.
+pub fn previous_grapheme(text: str, offset: u64) -> u64 { if offset == 0 { 0 } else { std.text.prev_grapheme(text, offset) } }
+
+/// Where ctrl+right goes from `offset`: the end of the word there or after it, and with `to_start`, as on Windows, on
+/// to the start of the next. A run of punctuation or symbols counts as one word. Lines end the search.
+pub fn next_word(text: str, offset: u64, to_start: bool) -> u64 {
+    let at = std.num.min(offset, text.len())
+    if at < text.len() && text.byte(at) == '\n' {
+        let was_empty = at == 0 || text.byte(at - 1) == '\n'
+        at += 1
+        if was_empty || at == text.len() || text.byte(at) == '\n' { return at }
+    }
+    let start = line_start(text, at)
+    let was_mark = false
+    let is_found = false
+    while start < text.len() && text.byte(start) != '\n' {
+        let first = char_from(text, start)
+        if is_found && !(was_mark && is_mark_or_symbol(first)) { break }
+        start = word_break(text, start, true)
+        if start <= at || is_blank(first) { continue }
+        is_found = true
+        was_mark = is_mark_or_symbol(first)
+    }
+    if to_start && is_found { while start < text.len() && is_blank(char_from(text, start)) && text.byte(start) != '\n' { start = word_break(text, start, true) } }
+    start
+}
+
+/// Where ctrl+left goes from `offset`: the start of the word there or before it, or from the start of a line to the end
+/// of the one above.
+pub fn previous_word(text: str, offset: u64) -> u64 {
+    let at = std.num.min(offset, text.len())
+    let start = line_start(text, at)
+    if start == at { return if at == 0 { 0 } else { at - 1 } }
+    let found = start
+    let was_mark = false
+    while start < at {
+        let first = char_from(text, start)
+        let is_mark = is_mark_or_symbol(first)
+        if !is_blank(first) && !(was_mark && is_mark) { found = start }
+        was_mark = is_mark
+        start = word_break(text, start, true)
+    }
+    found
+}
+
+/// What a double click at `offset` selects: the word there, the run of spaces, or one mark. At the end of a line it is
+/// the last word of the line.
+pub fn word_at(text: str, offset: u64) -> (u64, u64) {
+    let start = line_start(text, std.num.min(offset, text.len()))
+    let end = start
+    while end < text.len() && text.byte(end) != '\n' {
+        start = end
+        end = word_break(text, start, true)
+        if end > offset { break }
+    }
+    (start, end)
+}
+
+priv fn line_start(text: str, offset: u64) -> u64 {
+    let at = offset
+    while at > 0 && text.byte(at - 1) != '\n' { at -= 1 }
+    at
+}
+
+/// Space, and characters that show nothing.
+priv fn is_blank(c: u32) -> bool {
+    if c == ' ' { return true }
+    let kind = props(c).gc()
+    kind == GC_ZS && c != 0x3000 || kind == GC_CF || kind == GC_CC
+}
+
+priv fn is_mark_or_symbol(c: u32) -> bool {
+    let kind = props(c).gc()
+    kind == GC_PUNCTUATION || kind == GC_SYMBOL
+}
+
+/// Scripts written without spaces, whose words only a dictionary could tell apart. A run of one counts as a word.
+priv fn is_unspaced(c: u32) -> bool {
+    if c < 0xE00 { return false }
+    match props(c).script() {
+        SCRIPT_THAI | SCRIPT_LAOO | SCRIPT_KHMR | SCRIPT_MYMR | SCRIPT_HANI | SCRIPT_HIRA | SCRIPT_KANA | SCRIPT_HANG => true
+        _ => false
+    }
+}
+
+/// Chromium's word breaks have full stops join digits only, colons nothing, and Hangul only itself.
+priv fn tailored(c: u32, kind: u32) -> u32 {
+    match c {
+        '.' | 0xFF0E => WB_MIDNUM
+        ':' | 0xFE55 | 0xFF1A => WB_OTHER
+        _ => if c >= 0xAC00 && c <= 0xD7A3 { WB_OTHER } else { kind }
+    }
+}
+
+/// The end of the segment that starts at `start`, by the rules of UAX #29 or, `as_chromium`, with its changes to them.
+priv fn word_break(text: str, start: u64, as_chromium: bool) -> u64 requires start < text.len() {
+    let first = char_from(text, start)
+    let at = start + char_len(first)
+    // The last two characters that count, and whether a run of regional indicators is odd so far.
+    let left = if as_chromium { tailored(first, props(first).word()) } else { props(first).word() }
+    let before = WB_OTHER
+    let previous = left
+    let last = first
+    let odd = left == WB_REGIONAL_INDICATOR
+    while at < text.len() {
+        let c = char_from(text, at)
+        let p = props(c)
+        let kind = if as_chromium { tailored(c, p.word()) } else { p.word() }
+        let joins = if previous == WB_CR && kind == WB_LF {
+            true
+        } else if is_line_kind(previous) || is_line_kind(kind) {
+            false
+        } else if previous == WB_ZWJ && p.is_pictographic() || previous == WB_WSEGSPACE && kind == WB_WSEGSPACE {
+            true
+        } else if is_skipped(kind) {
+            true
+        } else if as_chromium && is_unspaced(c) && props(last).script() == p.script() {
+            true
+        } else {
+            words_join(text, at + char_len(c), before, left, kind, odd)
+        }
+        if !joins { return at }
+        previous = kind
+        if !is_skipped(kind) {
+            odd = kind == WB_REGIONAL_INDICATOR && !odd
+            before = left
+            left = kind
+            last = c
+        }
+        at += char_len(c)
+    }
+    at
+}
+
+@inline priv fn is_line_kind(kind: u32) -> bool { kind == WB_CR || kind == WB_LF || kind == WB_NEWLINE }
+@inline priv fn is_skipped(kind: u32) -> bool { kind == WB_EXTEND || kind == WB_FORMAT || kind == WB_ZWJ }
+@inline priv fn is_letter(kind: u32) -> bool { kind == WB_ALETTER || kind == WB_HEBREW_LETTER }
+
+/// WB5 to WB16: whether the character of `kind` belongs with `left`, whose predecessor is `before`. `next` is where
+/// the text goes on.
+priv fn words_join(text: str, next: u64, before: u32, left: u32, kind: u32, odd: bool) -> bool {
+    let is_quote = kind == WB_MIDNUMLET || kind == WB_SINGLE_QUOTE
+    let was_quote = left == WB_MIDNUMLET || left == WB_SINGLE_QUOTE
+    if is_letter(left) {
+        if is_letter(kind) || kind == WB_NUMERIC || kind == WB_EXTENDNUMLET { return true }
+        if (kind == WB_MIDLETTER || is_quote) && is_letter(kind_after(text, next)) { return true }
+        if left == WB_HEBREW_LETTER {
+            if kind == WB_SINGLE_QUOTE { return true }
+            if kind == WB_DOUBLE_QUOTE && kind_after(text, next) == WB_HEBREW_LETTER { return true }
+        }
+        return false
+    }
+    if is_letter(kind) {
+        if is_letter(before) && (left == WB_MIDLETTER || was_quote) { return true }
+        if kind == WB_HEBREW_LETTER && before == WB_HEBREW_LETTER && left == WB_DOUBLE_QUOTE { return true }
+        return left == WB_NUMERIC || left == WB_EXTENDNUMLET
+    }
+    if left == WB_NUMERIC {
+        if kind == WB_NUMERIC || kind == WB_EXTENDNUMLET { return true }
+        return (kind == WB_MIDNUM || is_quote) && kind_after(text, next) == WB_NUMERIC
+    }
+    if kind == WB_NUMERIC { return left == WB_EXTENDNUMLET || before == WB_NUMERIC && (left == WB_MIDNUM || was_quote) }
+    if left == WB_KATAKANA || left == WB_EXTENDNUMLET { return kind == WB_EXTENDNUMLET || kind == WB_KATAKANA }
+    left == WB_REGIONAL_INDICATOR && kind == WB_REGIONAL_INDICATOR && odd
+}
+
+/// The word-break kind of the next character that counts.
+priv fn kind_after(text: str, start: u64) -> u32 {
+    let at = start
+    while at < text.len() {
+        let c = char_from(text, at)
+        let kind = props(c).word()
+        if !is_skipped(kind) { return kind }
+        at += char_len(c)
+    }
+    WB_OTHER
+}

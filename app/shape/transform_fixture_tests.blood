@@ -1,0 +1,81 @@
+/// Reads the scenes that the `oracle/transform-*.ts` suites write.
+namespace shape
+
+fn field_number(c: std.json.Cursor, name: str) -> Option<f64> {
+    let .Some(v) = optional_field(c, name) else { return .None }
+    .Some(number_of(v))
+}
+
+fn transform_element_of(c: std.json.Cursor) -> model.Element {
+    let e = arrow_element_of(c)
+    if optional_field(c, "scale") is .Some(scale) { e.scale = point_of(scale) }
+    if optional_field(c, "crop") is .Some(crop) { e.crop = .Some(crop_of(crop)) }
+    if field_number(c, "baseHeight") is .Some(x) { e.base_height = x }
+    if field_number(c, "fontSize") is .Some(x) { e.font_size = x }
+    if field_number(c, "lineHeight") is .Some(x) { e.line_height = x }
+    if optional_field(c, "fixedWidth").is_some() { e.auto_resize = false }
+    if optional_field(c, "text") is .Some(x) {
+        e.text = text_of(x)
+        e.original_text = text_of(x)
+    }
+    if optional_field(c, "originalText") is .Some(x) { e.original_text = text_of(x) }
+    if optional_field(c, "textAlign") is .Some(x) {
+        e.text_align = match text_of(x) {
+            "center" => .Center
+            "right" => .Right
+            _ => .Left
+        }
+    }
+    if optional_field(c, "verticalAlign") is .Some(x) {
+        e.vertical_align = match text_of(x) {
+            "middle" => .Middle
+            "bottom" => .Bottom
+            _ => .Top
+        }
+    }
+    e
+}
+
+fn crop_of(c: std.json.Cursor) -> model.ImageCrop {
+    model.ImageCrop {
+        x: number_of(at_key(c, "x"))
+        y: number_of(at_key(c, "y"))
+        width: number_of(at_key(c, "width"))
+        height: number_of(at_key(c, "height"))
+        natural_width: number_of(at_key(c, "naturalWidth"))
+        natural_height: number_of(at_key(c, "naturalHeight"))
+    }
+}
+
+fn transform_scene_of(c: std.json.Cursor) -> model.Scene {
+    let elements: Vec<model.Element> = []
+    let list = c
+    while (list.next_elem() ?? .None) is .Some(e) { elements.push(transform_element_of(e)) }
+    model.Scene.new(move elements)
+}
+
+fn handle_of(c: std.json.Cursor) -> Option<TransformHandle> {
+    match text_of(c) {
+        "nw" => .Some(.Nw)
+        "ne" => .Some(.Ne)
+        "sw" => .Some(.Sw)
+        "se" => .Some(.Se)
+        "rotation" => .Some(.Rotation)
+        "n" => .Some(.N)
+        "s" => .Some(.S)
+        "w" => .Some(.W)
+        "e" => .Some(.E)
+        _ => .None
+    }
+}
+
+fn pointer_of(c: std.json.Cursor) -> model.PointerType {
+    match text_of(c) {
+        "pen" => .Pen
+        "touch" => .Touch
+        _ => .Mouse
+    }
+}
+
+/// An optional string field, which the fixture writes as null when there is none.
+fn nullable_text(c: std.json.Cursor) -> Option<str> { if is_null(c) { .None } else { .Some(text_of(c)) } }

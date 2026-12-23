@@ -1,0 +1,341 @@
+/// Glyph positioning (GPOS and the older `kern` table). Distances stay in font units.
+namespace typeface
+
+priv fn position(d: [u8], f: Face, mut b: Buffer, use_: Lookup) {
+    if use_.at == 0 { return }
+    let at: u64 = 0
+    while at < b.glyphs.len() {
+        let next = if may_start(d, f, b, use_, at) { position_at(d, f, mut b, use_, at, 0) } else { NO_MATCH }
+        at = if next == NO_MATCH { at + 1 } else { next }
+    }
+}
+
+priv fn position_at(d: [u8], f: Face, mut b: Buffer, use_: Lookup, at: u64, depth: u32) -> u64 {
+    let ty = be16(d, use_.at)
+    for i in 0..off16(d, use_.at + 4) {
+        let sub = use_.at + off16(d, use_.at + 6 + 2 * i)
+        let kind = ty
+        if ty == 9 {
+            kind = be16(d, sub + 2)
+            sub += off32(d, sub + 4)
+        }
+        let next = match kind {
+            1 => single_position(d, mut b, sub, at)
+            2 => pair_position(d, f, mut b, use_, sub, at)
+            3 => cursive_position(d, f, mut b, use_, sub, at)
+            4 => mark_to_base(d, f, mut b, use_, sub, at)
+            5 => mark_to_ligature(d, f, mut b, use_, sub, at)
+            6 => mark_to_mark(d, f, mut b, use_, sub, at)
+            7 => apply_context(d, f, mut b, use_, sub, at, depth, true)
+            8 => apply_chain(d, f, mut b, use_, sub, at, depth, true)
+            _ => NO_MATCH
+        }
+        if next != NO_MATCH { return next }
+    }
+    NO_MATCH
+}
+
+/// Bytes a value record takes.
+@inline priv fn value_size(format: u32) -> u64 { 2 * format.popcount().to_u64() }
+
+priv fn add_value(d: [u8], mut b: Buffer, at: u64, format: u32, value: u64) {
+    if format == 4 {
+        b.glyphs[at].kern += int16(d, value)
+        return
+    }
+    let read = value
+    if format & 1 != 0 {
+        b.glyphs[at].x += int16(d, read)
+        read += 2
+    }
+    if format & 2 != 0 {
+        b.glyphs[at].y += int16(d, read)
+        read += 2
+    }
+    if format & 4 != 0 { b.glyphs[at].kern += int16(d, read) }
+}
+
+priv fn single_position(d: [u8], mut b: Buffer, sub: u64, at: u64) -> u64 {
+    let index = coverage(d, sub + off16(d, sub + 2), b.glyphs[at].id)
+    if index == NOT_COVERED { return NO_MATCH }
+    let format = be16(d, sub + 4)
+    if be16(d, sub) == 1 {
+        add_value(d, mut b, at, format, sub + 6)
+    } else {
+        if index >= be16(d, sub + 6) { return NO_MATCH }
+        add_value(d, mut b, at, format, sub + 8 + value_size(format) * index.to_u64())
+    }
+    at + 1
+}
+
+priv fn pair_position(d: [u8], f: Face, mut b: Buffer, use_: Lookup, sub: u64, at: u64) -> u64 {
+    let first = b.glyphs[at].id
+    let index = coverage(d, sub + off16(d, sub + 2), first)
+    if index == NOT_COVERED { return NO_MATCH }
+    let next = step(d, f, b, use_, at, true, false, true, .Any)
+    if next == NO_MATCH { return NO_MATCH }
+    let second = b.glyphs[next].id
+    let format1 = be16(d, sub + 4)
+    let format2 = be16(d, sub + 6)
+    let size1 = value_size(format1)
+    let size = size1 + value_size(format2)
+    let value: u64 = 0
+    if be16(d, sub) == 1 {
+        if index >= be16(d, sub + 8) { return NO_MATCH }
+        let set = sub + off16(d, sub + 10 + 2 * index.to_u64())
+        let low: u64 = 0
+        let high = off16(d, set)
+        while low < high {
+            let middle = (low + high) / 2
+            let record = set + 2 + (2 + size) * middle
+            let found = be16(d, record)
+            if found == second {
+                value = record + 2
+                break
+            }
+            if found < second { low = middle + 1 } else { high = middle }
+        }
+        if value == 0 { return NO_MATCH }
+    } else {
+        let class2 = class_of(d, sub + off16(d, sub + 10), second)
+        if class2 == 0 || class2 >= be16(d, sub + 14) { return NO_MATCH }
+        let class1 = class_of(d, sub + off16(d, sub + 8), first)
+        if class1 >= be16(d, sub + 12) { return NO_MATCH }
+        value = sub + 16 + size * (class1.to_u64() * off16(d, sub + 14) + class2.to_u64())
+    }
+    add_value(d, mut b, at, format1, value)
+    if format2 == 0 { return next }
+    add_value(d, mut b, next, format2, value + size1)
+    next + 1
+}
+
+@inline priv fn anchor_x(d: [u8], anchor: u64) -> i32 { int16(d, anchor + 2) }
+@inline priv fn anchor_y(d: [u8], anchor: u64) -> i32 { int16(d, anchor + 4) }
+
+priv fn cursive_position(d: [u8], f: Face, mut b: Buffer, use_: Lookup, sub: u64, at: u64) -> u64 {
+    let records = sub + 6
+    let cover = sub + off16(d, sub + 2)
+    let this = coverage(d, cover, b.glyphs[at].id)
+    if this == NOT_COVERED { return NO_MATCH }
+    let entry = off16(d, records + 4 * this.to_u64())
+    if entry == 0 { return NO_MATCH }
+    let previous = step(d, f, b, use_, at, false, false, true, .Any)
+    if previous == NO_MATCH { return NO_MATCH }
+    let that = coverage(d, cover, b.glyphs[previous].id)
+    if that == NOT_COVERED { return NO_MATCH }
+    let exit = off16(d, records + 4 * that.to_u64() + 2)
+    if exit == 0 { return NO_MATCH }
+    let exit_x = anchor_x(d, sub + exit)
+    let entry_x = anchor_x(d, sub + entry)
+    if b.is_rtl {
+        let extra = exit_x + b.glyphs[previous].x
+        b.glyphs[previous].kern -= extra
+        b.glyphs[previous].x -= extra
+        b.glyphs[at].set_width(entry_x + b.glyphs[at].x)
+    } else {
+        b.glyphs[previous].set_width(exit_x + b.glyphs[previous].x)
+        let extra = entry_x + b.glyphs[at].x
+        b.glyphs[at].kern -= extra
+        b.glyphs[at].x -= extra
+    }
+    // The flag says which end of the word keeps its height.
+    let child = previous
+    let parent = at
+    let y = anchor_y(d, sub + entry) - anchor_y(d, sub + exit)
+    if use_.props & 1 == 0 {
+        child = at
+        parent = previous
+        y = -y
+    }
+    reverse_cursive_chain(mut b, child, parent)
+    b.glyphs[child].is_cursive = true
+    b.glyphs[child].attached_to = parent.to_i64().to_i32() - child.to_i64().to_i32()
+    b.glyphs[child].y = y
+    if b.glyphs[parent].attached_to == -b.glyphs[child].attached_to { b.glyphs[parent].attached_to = 0 }
+    at + 1
+}
+
+/// If the child already hung on something, turns that chain around so it hangs on the child instead.
+priv fn reverse_cursive_chain(mut b: Buffer, from: u64, new_parent: u64) {
+    let at = from
+    let chain = b.glyphs[at].attached_to
+    let is_cursive = b.glyphs[at].is_cursive
+    let y = b.glyphs[at].y
+    b.glyphs[at].attached_to = 0
+    while chain != 0 && is_cursive {
+        let next = (at.to_i64() + chain.to_i64()).to_u64()
+        if next == new_parent || next >= b.glyphs.len() { return }
+        let next_chain = b.glyphs[next].attached_to
+        let next_cursive = b.glyphs[next].is_cursive
+        let next_y = b.glyphs[next].y
+        b.glyphs[next].y = -y
+        b.glyphs[next].attached_to = -chain
+        b.glyphs[next].is_cursive = true
+        at = next
+        chain = next_chain
+        is_cursive = next_cursive
+        y = next_y
+    }
+}
+
+/// Hangs the mark at `at` on the glyph at `parent`, anchor on anchor.
+priv fn attach_mark(d: [u8], mut b: Buffer, at: u64, parent: u64, marks: u64, mark: u32, anchors: u64, column_base: u64) -> u64 {
+    let record = marks + 2 + 4 * mark.to_u64()
+    let class = off16(d, record)
+    let offset = off16(d, column_base + 2 * class)
+    if offset == 0 { return NO_MATCH }
+    let mark_anchor = marks + off16(d, record + 2)
+    let base_anchor = anchors + offset
+    b.glyphs[at].x = anchor_x(d, base_anchor) - anchor_x(d, mark_anchor)
+    b.glyphs[at].y = anchor_y(d, base_anchor) - anchor_y(d, mark_anchor)
+    b.glyphs[at].attached_to = parent.to_i64().to_i32() - at.to_i64().to_i32()
+    b.glyphs[at].is_cursive = false
+    at + 1
+}
+
+/// The glyph before `at` that isn't a mark. Of a glyph split into several, only the first carries marks.
+priv fn base_before(d: [u8], f: Face, b: Buffer, use_: Lookup, at: u64, cover: u64) -> u64 {
+    let base = at
+    let seen = Lookup { props: CLASS_MARK, ..use_ }
+    while true {
+        base = step(d, f, b, seen, base, false, false, true, .Any)
+        if base == NO_MATCH { return NO_MATCH }
+        let g = b.glyphs[base]
+        let is_first = !g.has(IS_MULTIPLIED) || g.component() == 0 || base == 0 || b.glyphs[base - 1].is_mark()
+            || !b.glyphs[base - 1].has(IS_MULTIPLIED) || b.glyphs[base - 1].lig_id != g.lig_id
+            || g.component() != b.glyphs[base - 1].component() + 1
+        if is_first || covers(d, cover, g.id) { return base }
+    }
+    NO_MATCH
+}
+
+priv fn mark_to_base(d: [u8], f: Face, mut b: Buffer, use_: Lookup, sub: u64, at: u64) -> u64 {
+    let mark = coverage(d, sub + off16(d, sub + 2), b.glyphs[at].id)
+    if mark == NOT_COVERED { return NO_MATCH }
+    let cover = sub + off16(d, sub + 4)
+    let base = base_before(d, f, b, use_, at, cover)
+    if base == NO_MATCH { return NO_MATCH }
+    let index = coverage(d, cover, b.glyphs[base].id)
+    if index == NOT_COVERED { return NO_MATCH }
+    let bases = sub + off16(d, sub + 10)
+    let row = bases + 2 + 2 * off16(d, sub + 6) * index.to_u64()
+    attach_mark(d, mut b, at, base, sub + off16(d, sub + 8), mark, bases, row)
+}
+
+priv fn mark_to_ligature(d: [u8], f: Face, mut b: Buffer, use_: Lookup, sub: u64, at: u64) -> u64 {
+    let mark = coverage(d, sub + off16(d, sub + 2), b.glyphs[at].id)
+    if mark == NOT_COVERED { return NO_MATCH }
+    let cover = sub + off16(d, sub + 4)
+    let base = step(d, f, b, Lookup { props: CLASS_MARK, ..use_ }, at, false, false, true, .Any)
+    if base == NO_MATCH { return NO_MATCH }
+    let index = coverage(d, cover, b.glyphs[base].id)
+    if index == NOT_COVERED { return NO_MATCH }
+    let ligatures = sub + off16(d, sub + 10)
+    let ligature = ligatures + off16(d, ligatures + 2 + 2 * index.to_u64())
+    let count = off16(d, ligature)
+    if count == 0 { return NO_MATCH }
+    let own = b.glyphs[at]
+    let on = if b.glyphs[base].lig_id != 0 && b.glyphs[base].lig_id == own.lig_id && own.component() > 0 {
+        std.num.min(count, own.component().to_u64()) - 1
+    } else {
+        count - 1
+    }
+    let row = ligature + 2 + 2 * off16(d, sub + 6) * on
+    attach_mark(d, mut b, at, base, sub + off16(d, sub + 8), mark, ligature, row)
+}
+
+priv fn mark_to_mark(d: [u8], f: Face, mut b: Buffer, use_: Lookup, sub: u64, at: u64) -> u64 {
+    let mark = coverage(d, sub + off16(d, sub + 2), b.glyphs[at].id)
+    if mark == NOT_COVERED { return NO_MATCH }
+    let base = step(d, f, b, Lookup { props: use_.props & ~14, ..use_ }, at, false, false, true, .Any)
+    if base == NO_MATCH || !b.glyphs[base].is_mark() { return NO_MATCH }
+    let own = b.glyphs[at]
+    let other = b.glyphs[base]
+    let same = if own.lig_id == other.lig_id {
+        own.lig_id == 0 || own.component() == other.component()
+    } else {
+        own.lig_id > 0 && own.component() == 0 || other.lig_id > 0 && other.component() == 0
+    }
+    if !same { return NO_MATCH }
+    let index = coverage(d, sub + off16(d, sub + 4), other.id)
+    if index == NOT_COVERED { return NO_MATCH }
+    let bases = sub + off16(d, sub + 10)
+    let row = bases + 2 + 2 * off16(d, sub + 6) * index.to_u64()
+    attach_mark(d, mut b, at, base, sub + off16(d, sub + 8), mark, bases, row)
+}
+
+/// Turns offsets from a parent glyph into offsets from the glyph's own place.
+priv fn finish_attachments(mut b: Buffer) {
+    for i in 0..b.glyphs.len() { settle_attachment(mut b, i, 0) }
+}
+
+priv fn settle_attachment(mut b: Buffer, at: u64, depth: u32) {
+    let chain = b.glyphs[at].attached_to
+    if chain == 0 { return }
+    b.glyphs[at].attached_to = 0
+    let target = at.to_i64() + chain.to_i64()
+    if target < 0 || target.to_u64() >= b.glyphs.len() || depth > MAX_NESTING { return }
+    let parent = target.to_u64()
+    settle_attachment(mut b, parent, depth + 1)
+    b.glyphs[at].y += b.glyphs[parent].y
+    if b.glyphs[at].is_cursive { return }
+    b.glyphs[at].x += b.glyphs[parent].x
+    if parent > at { return }
+    let between: i32 = 0
+    if b.is_rtl {
+        for i in parent + 1..at + 1 { between += b.glyphs[i].width() }
+        b.glyphs[at].x += between
+    } else {
+        for i in parent..at { between += b.glyphs[i].width() }
+        b.glyphs[at].x -= between
+    }
+}
+
+/// Kerning from a `kern` table, for fonts without GPOS kerning.
+priv fn apply_kern_table(d: [u8], f: Face, mut b: Buffer) {
+    let at = f.kern.at
+    // Apple's version of the table has a 32-bit header.
+    let is_apple = be32(d, at) == 0x00010000
+    let count = if is_apple { off32(d, at + 4) } else { off16(d, at + 2) }
+    let sub = if is_apple { at + 8 } else { at + 4 }
+    for _ in 0..count {
+        let length = if is_apple { off32(d, sub) } else { off16(d, sub + 2) }
+        let format = if is_apple { be8(d, sub + 5) } else { be8(d, sub + 4) }
+        let is_horizontal = if is_apple { be8(d, sub + 4) & 0xE0 == 0 } else { be8(d, sub + 5) & 5 == 1 }
+        if format == 0 && is_horizontal { kern_pairs(d, f, mut b, if is_apple { sub + 8 } else { sub + 6 }) }
+        if length == 0 { return }
+        sub += length
+    }
+}
+
+priv fn kern_pairs(d: [u8], f: Face, mut b: Buffer, table: u64) {
+    let pairs = off16(d, table)
+    let at: u64 = 0
+    let use_ = Lookup { index: 0, mask: 1, props: CLASS_MARK }
+    while at + 1 < b.glyphs.len() {
+        let next = step(d, f, b, use_, at, true, false, true, .Any)
+        if next == NO_MATCH || b.glyphs[at].is_mark() {
+            at += 1
+            continue
+        }
+        let wanted = (b.glyphs[at].id << 16) | b.glyphs[next].id
+        let low: u64 = 0
+        let high = pairs
+        while low < high {
+            let middle = (low + high) / 2
+            let record = table + 8 + 6 * middle
+            let found = be32(d, record)
+            if found == wanted {
+                // Split over both glyphs, as HarfBuzz does.
+                let value = int16(d, record + 4)
+                let half = value >> 1
+                b.glyphs[at].kern += half
+                b.glyphs[next].kern += value - half
+                b.glyphs[next].x += value - half
+                break
+            }
+            if found < wanted { low = middle + 1 } else { high = middle }
+        }
+        at = next
+    }
+}

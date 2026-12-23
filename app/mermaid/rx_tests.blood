@@ -1,0 +1,38 @@
+/// The matcher's cases state what JavaScript answers; the corpus suites cover the ported patterns.
+namespace mermaid
+
+fn first(pattern: str, s: str, flags: str = "") -> str {
+    let m = rx(pattern, flags).find(s)
+    if m is .Some(f) { f.text(s, 0) } else { "<none>" }
+}
+
+test "patterns match as in JavaScript" {
+    assert first("a|ab", "xab") == "a"
+    assert first("(?:a|ab)c", "abc") == "abc"
+    assert first("<br\\s*/?>", "a<BR  />b", "i") == "<BR  />"
+    assert first("\\s*[xo<]?--+[-xo>]\\s*", "a  ---> b") == "  ---> "
+    assert first("[^\\n]*?(?=%%)", "abc %% d") == "abc "
+    assert first("a(?!b)", "abac") == "a"
+    assert first("^b", "a\nb") == "<none>" && first("^b", "a\nb", "m") == "b"
+    assert first("(?:a*)*b", "aaab") == "aaab"
+    assert first("x{2,3}", "xxxxx") == "xxx" && first("x{2,3}?", "xxxxx") == "xx" && first("(xy){2}", "xyxyxy") == "xyxy"
+    assert first("\\bend\\b", "bend end") == "end"
+    assert first(".+", "é漢😀\nx") == "é漢😀"
+    assert first("[漢-鿿]", "a漢") == "漢"
+    assert first("[^\\S\\n]+", " \t\u{a0}\n") == " \t\u{a0}"
+}
+
+test "groups, splitting and replacing" {
+    let r = rx("(\\w+)\\s*:|(\\w+)")
+    let m = r.find("  init: x")
+    let .Some(f) = m else { fail std.NotFound {} }
+    assert f.has(1) && !f.has(2) && f.text("  init: x", 1) == "init"
+    assert rx("\\s+").replace_all("a b\t c", "_") == "a_b_c"
+    assert rx(",").split("a,b,,c").len() == 4
+    assert rx("x*").replace_all("axb", "-") == "-a--b-"
+}
+test "numbers and trimming" {
+    assert to_number(" 12.5 ") == 12.5 && to_number("") == 0.0 && to_number("0x1F") == 31.0 && to_number("1px").is_nan() && to_number("-.5") == -0.5
+    assert trim("\u{feff} a b \n") == "a b" && trim_end(" a ") == " a" && trim("  ") == ""
+    assert is_unicode_letter(0xe9) && is_unicode_letter(0x4e00) && !is_unicode_letter(0xd7) && !is_unicode_letter(0x2019)
+}

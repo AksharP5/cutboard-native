@@ -1,0 +1,180 @@
+/// Which lookups a run needs, worked out once per face, script and direction.
+namespace typeface
+
+/// How a script is shaped, HarfBuzz's `hb_ot_shaper_t`.
+@derive(Copy, Eq)
+priv enum Shaper { Default, Arabic, Hebrew, Thai, Hangul, Indic, Khmer, Myanmar }
+
+/// Feature bits in `Glyph.mask` and `Lookup.mask`; bit 1 is on for every glyph.
+priv const MASK_ALL: u32 = 1
+priv const MASK_FRAC: u32 = 2
+priv const MASK_NUMR: u32 = 4
+priv const MASK_DNOM: u32 = 8
+/// Scripts give the bits from here on their own meaning.
+priv const MASK_SCRIPT: u32 = 16
+
+@derive(Copy)
+priv struct Feature {
+    tag: u32
+    mask: u32 = MASK_ALL
+    /// Lookups of an earlier stage all run before those of a later one.
+    stage: u32 = 0
+    manual_zwj: bool = false
+    manual_zwnj: bool = false
+    per_syllable: bool = false
+}
+
+pub struct Plan {
+    face: u32
+    script: u32
+    is_rtl: bool
+    shaper: Shaper = .Default
+    gsub: Vec<Lookup> = []
+    gpos: Vec<Lookup> = []
+    uses_gpos: bool = false
+    /// Kerning comes from the `kern` table.
+    uses_kern_table: bool = false
+    has_marks: bool = false
+    /// The font only has an Indic script's older layout tables.
+    is_old: bool = false
+    has_fractions: bool = false
+}
+
+/// OpenType's newer tag for scripts that have two.
+priv fn new_script_tag(script: u32) -> u32 {
+    match script {
+        SCRIPT_BENG => tag(b"bng2")
+        SCRIPT_DEVA => tag(b"dev2")
+        SCRIPT_GUJR => tag(b"gjr2")
+        SCRIPT_GURU => tag(b"gur2")
+        SCRIPT_KNDA => tag(b"knd2")
+        SCRIPT_MLYM => tag(b"mlm2")
+        SCRIPT_ORYA => tag(b"ory2")
+        SCRIPT_TAML => tag(b"tml2")
+        SCRIPT_TELU => tag(b"tel2")
+        SCRIPT_MYMR => tag(b"mym2")
+        _ => 0
+    }
+}
+
+priv fn shaper_for(script: u32, has_tables: bool) -> Shaper {
+    match script {
+        SCRIPT_ARAB => .Arabic
+        SCRIPT_SYRC | SCRIPT_NKOO | SCRIPT_MONG | SCRIPT_PHAG => if has_tables { .Arabic } else { .Default }
+        SCRIPT_HEBR => .Hebrew
+        SCRIPT_THAI | SCRIPT_LAOO => .Thai
+        SCRIPT_HANG => .Hangul
+        SCRIPT_BENG | SCRIPT_DEVA | SCRIPT_GUJR | SCRIPT_GURU | SCRIPT_KNDA | SCRIPT_MLYM | SCRIPT_ORYA | SCRIPT_TAML
+        | SCRIPT_TELU | SCRIPT_SINH => if has_tables { .Indic } else { .Default }
+        SCRIPT_KHMR => if has_tables { .Khmer } else { .Default }
+        SCRIPT_MYMR => if has_tables { .Myanmar } else { .Default }
+        _ => .Default
+    }
+}
+
+/// The features a browser applies without being asked, in HarfBuzz's stages.
+priv fn default_features(shaper: Shaper, is_rtl: bool) -> Vec<Feature> {
+    let last = last_stage(shaper)
+    let features: Vec<Feature> = [
+        Feature { tag: tag(b"rvrn") }
+        Feature { tag: if is_rtl { tag(b"rtla") } else { tag(b"ltra") }, stage: 1 }
+        Feature { tag: if is_rtl { tag(b"rtlm") } else { tag(b"ltrm") }, stage: 1 }
+        Feature { tag: tag(b"frac"), mask: MASK_FRAC, stage: 1 }
+        Feature { tag: tag(b"numr"), mask: MASK_NUMR, stage: 1 }
+        Feature { tag: tag(b"dnom"), mask: MASK_DNOM, stage: 1 }
+    ]
+    push_script_features(mut features, shaper)
+    for name in [b"abvm", b"blwm", b"ccmp", b"locl", b"mark", b"mkmk", b"rlig", b"calt", b"clig", b"curs", b"dist", b"kern", b"rclt"] {
+        features.push(Feature { tag: tag(name), stage: last })
+    }
+    // Khmer doesn't use standard ligatures.
+    if shaper != .Khmer { features.push(Feature { tag: tag(b"liga"), stage: last }) }
+    features
+}
+
+priv fn last_stage(shaper: Shaper) -> u32 {
+    match shaper {
+        .Arabic => ARABIC_LAST_STAGE
+        .Indic => INDIC_LAST_STAGE
+        .Khmer => KHMER_LAST_STAGE
+        .Myanmar => MYANMAR_LAST_STAGE
+        _ => 1
+    }
+}
+
+priv fn push_script_features(mut features: Vec<Feature>, shaper: Shaper) {
+    match shaper {
+        .Arabic => push_arabic_features(mut features)
+        .Hangul => push_hangul_features(mut features)
+        .Indic => push_indic_features(mut features)
+        .Khmer => push_khmer_features(mut features)
+        .Myanmar => push_myanmar_features(mut features)
+        _ => ()
+    }
+}
+
+priv fn build_plan(d: [u8], f: Face, face: u32, script: u32, is_rtl: bool) -> Plan {
+    let own = SCRIPT_TAGS[script.to_u64()]
+    let newer = new_script_tag(script)
+    let has_new = newer != 0 && has_script(d, f.gsub, newer)
+    let tags: [u32; 5] = [if newer != 0 { newer } else { own }, own, tag(b"DFLT"), tag(b"dflt"), tag(b"latn")]
+    let shaper = shaper_for(script, has_new || has_script(d, f.gsub, own))
+    let plan = Plan { face, script, is_rtl, shaper, is_old: newer != 0 && !has_new }
+    let features = default_features(shaper, is_rtl)
+    let kern = tag(b"kern")
+    let mark = tag(b"mark")
+    let frac = tag(b"frac")
+    let has_kern = false
+    if f.gsub.exists() {
+        each_feature(d, f.gsub.at, language_system(d, f.gsub.at, tags)) { name, table =>
+            if name == frac { plan.has_fractions = true }
+            add_lookups(d, f.gsub.at, name, table, features, mut plan.gsub)
+        }
+        finish_lookups(d, false, mut plan.gsub)
+    }
+    if f.gpos.exists() {
+        each_feature(d, f.gpos.at, language_system(d, f.gpos.at, tags)) { name, table =>
+            if name == kern { has_kern = true }
+            if name == mark { plan.has_marks = true }
+            add_lookups(d, f.gpos.at, name, table, features, mut plan.gpos)
+        }
+        finish_lookups(d, true, mut plan.gpos)
+        // Hebrew marks are better placed by hand than by tables made for another script.
+        plan.uses_gpos = shaper != .Hebrew || has_script(d, f.gpos, own)
+        if !plan.uses_gpos {
+            plan.gpos.clear()
+            has_kern = false
+        }
+    }
+    plan.uses_kern_table = f.kern.exists() && !has_kern
+    plan
+}
+
+/// Adds a feature's lookups. A lookup named twice in a stage runs once, for either feature.
+priv fn add_lookups(d: [u8], table: u64, name: u32, feature_at: u64, features: Vec<Feature>, mut out: Vec<Lookup>) {
+    let feature = Feature { tag: name }
+    if name != 0 {
+        let known = features.find_index({ x => x.tag == name })
+        let .Some(i) = known else { return }
+        feature = features[i]
+    }
+    for i in 0..off16(d, feature_at + 2) {
+        let index = be16(d, feature_at + 4 + 2 * i)
+        if out.find_index({ x => x.index == index && x.stage == feature.stage }) is .Some(j) {
+            out[j].mask = out[j].mask | feature.mask
+            out[j].manual_zwj = out[j].manual_zwj && feature.manual_zwj
+            out[j].manual_zwnj = out[j].manual_zwnj && feature.manual_zwnj
+            continue
+        }
+        let use_ = read_lookup(d, table, index, feature.mask)
+        out.push(Lookup {
+            stage: feature.stage, manual_zwj: feature.manual_zwj, manual_zwnj: feature.manual_zwnj
+            per_syllable: feature.per_syllable, ..use_
+        })
+    }
+}
+
+priv fn finish_lookups(d: [u8], is_gpos: bool, mut lookups: Vec<Lookup>) {
+    lookups.sort_by { a, b => if a.stage != b.stage { a.stage.cmp(b.stage) } else { a.index.cmp(b.index) } }
+    for lookup in mut lookups { lookup.digest = lookup_digest(d, lookup.at, is_gpos) }
+}

@@ -1,0 +1,212 @@
+/// Keeping `Element.index` in step with the order of the elements. Port of `element/src/fractionalIndex.ts`.
+namespace model
+
+/// Consecutive members to index again, between the elements at `lower` and `upper`.
+priv struct IndexGroup {
+    lower: Option<u64>
+    upper: Option<u64>
+    members: Vec<u64> = []
+}
+
+/// An empty index counts as none.
+priv fn index_at(elements: [Element], i: Option<u64>) -> Option<view str> {
+    if i is .Some(at) {
+        if at < elements.len() {
+            if elements[at].index is .Some(index) {
+                if index != "" { return .Some(index) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn is_after(a: view str, b: view str) -> bool { a.cmp(b) is .Greater }
+
+/// `isValidFractionalIndex`.
+priv fn is_valid_index(index: Option<view str>, predecessor: Option<view str>, successor: Option<view str>) -> bool {
+    let .Some(key) = index else { return false }
+    try { validate_order_key(key)? } catch { InvalidIndex {} => { return false } }
+    if predecessor is .Some(low) {
+        if !is_after(key, low) { return false }
+    }
+    if successor is .Some(high) {
+        if !is_after(high, key) { return false }
+    }
+    true
+}
+
+/// `validateFractionalIndices` without the bound-text check: whether every index is valid and in order.
+pub fn are_indices_valid(elements: [Element]) -> bool {
+    for i in 0..elements.len() {
+        let before_it: Option<u64> = if i > 0 { .Some(i - 1) } else { .None }
+        if !is_valid_index(index_at(elements, .Some(i)), index_at(elements, before_it), index_at(elements, .Some(i + 1))) {
+            return false
+        }
+    }
+    true
+}
+
+/// `getMovedIndicesGroups`.
+priv fn moved_groups(elements: [Element], moved: Set<str>) -> Vec<IndexGroup> {
+    let groups: Vec<IndexGroup> = []
+    let i: u64 = 0
+    while i < elements.len() {
+        if !moved.contains(elements[i].id) {
+            i += 1
+            continue
+        }
+        let group = IndexGroup { lower: if i > 0 { .Some(i - 1) } else { .None }, upper: .None }
+        while i < elements.len() && moved.contains(elements[i].id) {
+            group.members.push(i)
+            i += 1
+        }
+        group.upper = .Some(i)
+        groups.push(move group)
+    }
+    groups
+}
+
+/// The cached bounds of `getInvalidIndicesGroups`.
+@derive(Copy) priv struct Bounds { lower: Option<u64> = .None, upper: u64 = 0 }
+
+priv fn next_bounds(elements: [Element], i: u64, from: Bounds) -> Bounds {
+    let bounds = from
+    if i > 0 {
+        if index_at(elements, .Some(i - 1)) is .Some(candidate) {
+            let raises = if index_at(elements, from.lower) is .Some(low) { is_after(candidate, low) } else { true }
+            if raises { bounds.lower = .Some(i - 1) }
+        }
+    }
+    let upper = index_at(elements, .Some(from.upper))
+    if upper.is_some() && i < from.upper { return bounds }
+    let at = from.upper + 1
+    while at < elements.len() {
+        if index_at(elements, .Some(at)) is .Some(candidate) {
+            let raises = if upper is .Some(high) { is_after(candidate, high) } else { true }
+            if raises { break }
+        }
+        at += 1
+    }
+    bounds.upper = at
+    bounds
+}
+
+priv fn is_valid_within(elements: [Element], i: u64, bounds: Bounds) -> bool {
+    is_valid_index(
+        index_at(elements, .Some(i)),
+        index_at(elements, bounds.lower),
+        index_at(elements, .Some(bounds.upper)),
+    )
+}
+
+/// `getInvalidIndicesGroups`. The bounds are the nearest usable indices, not necessarily the neighbours.
+priv fn invalid_groups(elements: [Element]) -> Vec<IndexGroup> {
+    let groups: Vec<IndexGroup> = []
+    let bounds = Bounds {}
+    let i: u64 = 0
+    while i < elements.len() {
+        bounds = next_bounds(elements, i, bounds)
+        if is_valid_within(elements, i, bounds) {
+            i += 1
+            continue
+        }
+        let group = IndexGroup { lower: bounds.lower, upper: .None, members: [i] }
+        i += 1
+        while i < elements.len() {
+            let next = next_bounds(elements, i, bounds)
+            if is_valid_within(elements, i, next) { break }
+            bounds = next
+            group.members.push(i)
+            i += 1
+        }
+        group.upper = .Some(bounds.upper)
+        groups.push(move group)
+    }
+    groups
+}
+
+priv fn own_index(elements: [Element], i: Option<u64>) -> Option<str> {
+    if i is .Some(at) {
+        if at < elements.len() { return elements[at].index.clone() }
+    }
+    .None
+}
+
+/// `generateIndices`.
+priv fn generate_indices(elements: [Element], groups: [IndexGroup]) -> Vec<(u64, str)> fails { InvalidIndex } {
+    let updates: Vec<(u64, str)> = []
+    for group in groups {
+        let low = own_index(elements, group.lower)
+        let high = own_index(elements, group.upper)
+        let keys = generate_n_keys_between(low, high, group.members.len())?
+        for k in 0..keys.len() { updates.push((group.members[k], keys[k].clone())) }
+    }
+    updates
+}
+
+priv fn set_indices(mut elements: Vec<Element>, move updates: Vec<(u64, str)>, mut env: Env) {
+    for u in updates { mutate_element(mut elements[u.0], ElementUpdate { index: .Some(.Some(u.1.clone())) }, mut env) }
+}
+
+/// `syncInvalidIndices`, failing where upstream throws: when an unusable index bounds the ones to replace.
+pub fn try_sync_invalid_indices(mut elements: Vec<Element>, mut env: Env) fails { InvalidIndex } {
+    let groups = invalid_groups(elements.view_of())
+    if groups.is_empty() { return }
+    let updates = generate_indices(elements.view_of(), groups.view_of())?
+    set_indices(mut elements, move updates, mut env)
+}
+
+/// `syncInvalidIndices`: gives every element whose index is missing or out of order a new one. Where upstream
+/// throws, every element gets one.
+pub fn sync_invalid_indices(mut elements: Vec<Element>, mut env: Env) {
+    try { try_sync_invalid_indices(mut elements, mut env)? } catch { InvalidIndex {} => {
+        let keys = generate_n_keys_between(.None, .None, elements.len()) ?? []
+        let updates: Vec<(u64, str)> = []
+        for i in 0..keys.len() { updates.push((i, keys[i].clone())) }
+        set_indices(mut elements, move updates, mut env)
+    } }
+}
+
+/// `syncMovedIndices`: gives the moved elements indices that fit their new neighbours, and falls back to
+/// `sync_invalid_indices` when that does not leave every index valid.
+pub fn sync_moved_indices(mut elements: Vec<Element>, moved: Set<str>, mut env: Env) {
+    let groups = moved_groups(elements.view_of(), moved)
+    let updates = generate_indices(elements.view_of(), groups.view_of()) ?? {
+        sync_invalid_indices(mut elements, mut env)
+        return
+    }
+    let before_it: Vec<Option<str>> = []
+    for u in updates { before_it.push(std.mem.replace(mut elements[u.0].index, .Some(u.1.clone()))) }
+    let valid = are_indices_valid(elements.view_of())
+    for i in 0..updates.len() { elements[updates[i].0].index = std.mem.take(mut before_it[i]) }
+    if valid { set_indices(mut elements, move updates, mut env) } else { sync_invalid_indices(mut elements, mut env) }
+}
+
+/// `orderByFractionalIndex`: sorts by index, then id. Elements without an index stay where a stable sort leaves them.
+pub fn order_by_fractional_index(mut elements: Vec<Element>) {
+    let order: Vec<u64> = [i for i in 0..elements.len()]
+    order.sort_by { a, b => compare_order(elements[a], elements[b]) }
+    permute(mut elements, order.view_of())
+}
+
+priv fn compare_order(a: Element, b: Element) -> std.Ordering {
+    if a.index is .Some(x) {
+        if b.index is .Some(y) {
+            if x != "" && y != "" {
+                let order = x.cmp(y)
+                return if order is .Equal { a.id.cmp(b.id) } else { order }
+            }
+        }
+    }
+    .Equal
+}
+
+/// Rearranges `elements` so that position `i` holds what was at `order[i]`. `order` must be a permutation.
+pub fn permute(mut elements: Vec<Element>, order: [u64]) {
+    let from = std.mem.replace(mut elements, Vec.with_capacity(order.len()))
+    let old: Vec<Option<Element>> = Vec.with_capacity(from.len())
+    for e in move from { old.push(.Some(move e)) }
+    for i in order {
+        if std.mem.take(mut old[i]) is .Some(e) { elements.push(move e) }
+    }
+}

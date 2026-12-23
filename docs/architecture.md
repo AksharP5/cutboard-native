@@ -15,10 +15,11 @@ Each folder under `app/` is one Blood package. A package may only depend on pack
 | `sketch` | rough shapes, freehand outlines, laser trails | `packages/sloppy`, `perfect-freehand`, `packages/laser-pointer` |
 | `raster` | display lists and the CPU rasterizer that turns them into pixels | Canvas2D |
 | `typeface` | bundled fonts, shaping, measuring, glyph outlines, wrapping | `element/src/{textMeasurements,textWrapping,listMarker}.ts`, browser text layout |
+| `mermaid` | Mermaid definitions: parsing, layout, SVG text and element skeletons | `excalidraw/mermaid.ts`, `@excalidraw/mermaid-to-excalidraw`, `pele` |
 | `shape` | element geometry: bounds, collision, distance, shape generation, text layout, bindings, elbow routing, linear editing, resize, drag, frames, z-order, crop, flowchart, bucket fill | rest of `packages/element` |
 | `history` | store, deltas, undo and redo | `packages/history` |
 | `render` | static scene, interactive scene, snap lines, SVG and PNG export | `excalidraw/renderer`, `excalidraw/scene`, `element/src/renderElement.ts` |
-| `data` | files, library, clipboard formats, charts, mermaid, PNG/SVG scene embedding | `excalidraw/data`, `charts`, `clipboard.ts`, `mermaid.ts` |
+| `data` | files, library, clipboard formats, charts, inserting Mermaid diagrams, PNG/SVG scene embedding | `excalidraw/data`, `charts`, `clipboard.ts` |
 | `editor` | headless editor: pointer, keyboard, wheel, tools, text editing, actions, commands | `components/App*.ts*`, `actions`, `snapping.ts`, `lasso`, `eraser`, `wysiwyg` |
 | `widget` | immediate UI toolkit over `raster` display lists | component primitives |
 | `chrome` | toolbar, panels, menus, dialogs, sidebar, search, stats, help, command palette, i18n | `excalidraw/components` |

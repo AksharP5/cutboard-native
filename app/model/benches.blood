@@ -1,0 +1,90 @@
+/// `blood bench -k model`: opening, saving and editing a scene of 10,000 elements.
+namespace model
+
+priv fn large_scene() -> Vec<Element> {
+    let env = Env.for_tests(1)
+    let types: [ElementType; 8] = [.Rectangle, .Text, .Arrow, .Ellipse, .Freedraw, .Diamond, .Line, .StickyNote]
+    let out: Vec<Element> = []
+    for i in 0..10_000u64 {
+        let ty = types[i % 8]
+        let at = i.to_f64() * 1.37
+        let e = Element { ty, id: env.random_id(), x: at, y: -at, width: 120.5, height: 80.25, seed: env.random_integer() }
+        e.index = .Some("a${1000 + i}V")
+        e.created = .Some(1700000000000.0)
+        if i % 5 == 0 { e.group_ids = ["group${i / 20}"] }
+        match ty {
+            .Text => {
+                e.text = "Label number $i"
+                e.original_text = e.text.clone()
+            }
+            .Arrow | .Line => e.points = [geo.pt(0.0, 0.0), geo.pt(60.25, 12.5), geo.pt(120.5, 80.25)]
+            .Freedraw => for k in 0..24u64 { e.points.push(geo.pt(k.to_f64() * 3.17, (k * k).to_f64() * 0.31)) }
+            _ => {}
+        }
+        out.push(move e)
+    }
+    out
+}
+
+priv fn large_document() -> str {
+    serialize_as_json(large_scene(), AppState {}.clean_for_export(), Files.new(), EXPORT_SOURCE)
+}
+
+pub fn bench_model_open_10k(mut b: std.perf.Bencher) -> u64 {
+    let text = large_document()
+    let total: u64 = 0
+    while b.step() {
+        let document = read_document(text) ?? { return 0 }
+        total += document.elements.len()
+    }
+    total
+}
+
+pub fn bench_model_save_10k(mut b: std.perf.Bencher) -> u64 {
+    let document = read_document(large_document()) ?? { return 0 }
+    let total: u64 = 0
+    while b.step() {
+        total += serialize_as_json(document.elements, document.app_state, document.files, EXPORT_SOURCE).len()
+    }
+    total
+}
+
+/// One frame of dragging: read the selection, move it, bump versions.
+pub fn bench_model_drag_10k(mut b: std.perf.Bencher) -> u64 {
+    let scene = Scene.new(large_scene())
+    let selected: Set<str> = Set.new()
+    for i in 0..20u64 { selected.insert(scene.elements[i * 400].id.clone()) }
+    let cache = SelectedElements.new()
+    let total: u64 = 0
+    while b.step() {
+        cache.update(scene, selected)
+        for i in cache.list() {
+            scene.elements[i].x += 1.0
+            scene.touch(i)
+            total += 1
+        }
+    }
+    total
+}
+
+priv layer Unmeasured: RestoreGeometry {
+    fn migrate_binding(arrow: Element, end: ArrowEnd, scene: Scene) -> Option<Binding> { .None }
+    fn refresh_text_dimensions(text: Element, scene: Scene) -> Option<ElementUpdate> { .None }
+    fn sticky_note_layout(note: Element, scene: Scene) -> StickyNoteLayout { StickyNoteLayout { note: ElementUpdate {} } }
+    fn route_elbow_arrow(arrow: Element, scene: Scene) -> Option<ElementUpdate> { .None }
+}
+
+/// Reading a document and restoring it, as opening a file does.
+pub fn bench_model_read_and_restore_10k(mut b: std.perf.Bencher) -> u64 {
+    let text = large_document()
+    let total: u64 = 0
+    let env = Env.for_tests(1)
+    let options = RestoreOptions { repair_bindings: true, delete_invisible_elements: true }
+    provide { Unmeasured } {
+        while b.step() {
+            let document = read_document(text) ?? { return 0 }
+            total += restore_elements(move document.elements, Scene {}, options, mut env).len()
+        }
+    }
+    total
+}

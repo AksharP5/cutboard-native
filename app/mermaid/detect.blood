@@ -1,0 +1,44 @@
+/// Which diagram a definition is, by Mermaid's detectors in the order Mermaid registers them. Port of Pele's `detect.ts`.
+namespace mermaid
+
+@derive(Copy, Eq)
+pub enum DiagramType {
+    Flowchart, Sequence, Class, State, Er, Pie, Gantt, GitGraph, Mindmap, Timeline, Journey, Xychart, QuadrantChart, Requirement, C4, Sankey
+    Block, Packet, Kanban, Architecture, Radar, Treemap, Info, Agentflow, Usecase, Railroad, TreeView, Venn, Cynefin, Wardley, Swimlane
+    Ishikawa, Eventmodeling
+}
+
+/// The third field: `b` for a word boundary after the word, `i` for either case, `s` for white space or the end, `c` for that
+/// or a colon.
+pub fn detect_diagram(cleaned: str) -> Option<DiagramType> {
+    let from = skip_space(cleaned, 0)
+    let table: [(DiagramType, str, str)] = [
+        (.Flowchart, "flowchart-elk", ""), (.Mindmap, "mindmap", ""), (.Architecture, "architecture", ""), (.Agentflow, "agentflow-beta", "b"),
+        (.C4, "C4Context", ""), (.C4, "C4Container", ""), (.C4, "C4Component", ""), (.C4, "C4Dynamic", ""), (.C4, "C4Deployment", ""),
+        (.Kanban, "kanban", ""), (.Class, "classDiagram", ""), (.Er, "erDiagram", ""), (.Gantt, "gantt", ""), (.Info, "info", ""),
+        (.Pie, "pie", ""), (.Requirement, "requirement", ""), (.Sequence, "sequenceDiagram", ""), (.Swimlane, "swimlane-beta", "b"),
+        (.Flowchart, "graph", ""), (.Flowchart, "flowchart", ""), (.Timeline, "timeline", ""), (.GitGraph, "gitGraph", ""),
+        (.State, "stateDiagram", ""), (.Journey, "journey", ""), (.QuadrantChart, "quadrantChart", ""), (.Sankey, "sankey", ""),
+        (.Packet, "packet", ""), (.Xychart, "xychart", ""), (.Block, "block", ""), (.Eventmodeling, "eventmodeling", ""),
+        (.TreeView, "treeView-beta", ""), (.Radar, "radar-beta", ""), (.Ishikawa, "ishikawa", "ib"), (.Treemap, "treemap", ""),
+        (.Railroad, "railroad-beta", "i"), (.Railroad, "railroad-ebnf-beta", "i"), (.Railroad, "railroad-abnf-beta", "i"),
+        (.Railroad, "railroad-peg-beta", "i"), (.Venn, "venn-beta", ""), (.Wardley, "wardley-beta", "i"), (.Cynefin, "cynefin-beta", "c"),
+        (.Usecase, "usecase-beta", "s"),
+    ]
+    for (kind, word, flags) in table {
+        let whole: [u8] = cleaned
+        let end = from + word.len()
+        if end > cleaned.len() { continue }
+        let head: [u8] = whole[from..end]
+        let want: [u8] = word
+        let same = true
+        for i in 0..want.len() {
+            if head[i] != want[i] && !(flags.contains("i") && ascii_lower(head[i]) == ascii_lower(want[i])) { same = false }
+        }
+        if !same { continue }
+        if flags.contains("b") && is_word(at(cleaned, end)) { continue }
+        if (flags == "s" || flags == "c") && end < cleaned.len() && !is_space(cleaned, end) && !(flags == "c" && at(cleaned, end) == ':') { continue }
+        return .Some(kind)
+    }
+    .None
+}

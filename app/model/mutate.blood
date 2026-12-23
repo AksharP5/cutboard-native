@@ -1,0 +1,206 @@
+/// Port of `element/src/mutateElement.ts`. Hot paths may write `scene.elements[i]` fields directly and then call
+/// `bump_version` or `Scene.touch`; `ElementUpdate` is for the rules on what counts as a change.
+namespace model
+
+/// `ElementUpdate`: the fields to set; `.None` leaves a field alone. `updated` and `created` cannot be set.
+pub struct ElementUpdate {
+    pub x: Option<f64> = .None
+    pub y: Option<f64> = .None
+    pub width: Option<f64> = .None
+    pub height: Option<f64> = .None
+    pub angle: Option<f64> = .None
+    pub stroke_color: Option<str> = .None
+    pub background_color: Option<str> = .None
+    pub fill_style: Option<FillStyle> = .None
+    pub stroke_width: Option<f64> = .None
+    pub stroke_style: Option<StrokeStyle> = .None
+    pub roughness: Option<f64> = .None
+    pub opacity: Option<f64> = .None
+    pub group_ids: Option<Vec<str>> = .None
+    pub frame_id: Option<Option<str>> = .None
+    pub index: Option<Option<str>> = .None
+    pub roundness: Option<Option<Roundness>> = .None
+    pub seed: Option<u32> = .None
+    pub version: Option<u64> = .None
+    pub version_nonce: Option<u32> = .None
+    pub is_deleted: Option<bool> = .None
+    pub bound_elements: Option<Option<Vec<BoundElement>>> = .None
+    pub link: Option<Option<str>> = .None
+    pub locked: Option<bool> = .None
+    pub custom_data: Option<Option<std.json.Value>> = .None
+    pub base_height: Option<f64> = .None
+    pub arc: Option<Option<EllipseArc>> = .None
+    pub file_id: Option<Option<str>> = .None
+    pub status: Option<ImageStatus> = .None
+    pub scale: Option<geo.Point> = .None
+    pub crop: Option<Option<ImageCrop>> = .None
+    pub name: Option<Option<str>> = .None
+    pub text: Option<str> = .None
+    pub original_text: Option<str> = .None
+    pub font_size: Option<f64> = .None
+    pub font_family: Option<FontFamily> = .None
+    pub base_font_size: Option<Option<f64>> = .None
+    pub text_align: Option<TextAlign> = .None
+    pub vertical_align: Option<VerticalAlign> = .None
+    pub container_id: Option<Option<str>> = .None
+    pub auto_resize: Option<bool> = .None
+    pub line_height: Option<f64> = .None
+    pub label_position: Option<Option<f64>> = .None
+    pub points: Option<Vec<geo.Point>> = .None
+    pub start_binding: Option<Option<Binding>> = .None
+    pub end_binding: Option<Option<Binding>> = .None
+    pub start_arrowhead: Option<Option<Arrowhead>> = .None
+    pub end_arrowhead: Option<Option<Arrowhead>> = .None
+    pub polygon: Option<bool> = .None
+    pub elbowed: Option<bool> = .None
+    pub fixed_segments: Option<Option<Vec<FixedSegment>>> = .None
+    pub start_is_special: Option<Option<bool>> = .None
+    pub end_is_special: Option<Option<bool>> = .None
+    pub pressures: Option<Vec<f64>> = .None
+    pub simulate_pressure: Option<bool> = .None
+    /// `strokeOptions` is one object upstream: setting either half counts as a change.
+    pub stroke_variability: Option<StrokeVariability> = .None
+    pub streamline: Option<f64> = .None
+}
+
+/// Sets a string, number, boolean or enum when it differs.
+priv fn set<T: std.Eq>(mut slot: T, move next: Option<T>, mut changed: bool) {
+    if let_go(move next) is .Some(value) {
+        if slot == value { return }
+        slot = move value
+        changed = true
+    }
+}
+
+@inline priv fn let_go<T>(move v: Option<T>) -> Option<T> { move v }
+
+/// Sets an object or list, which counts as a change even when it is equal, as upstream's identity check does.
+priv fn set_object<T>(mut slot: T, move next: Option<T>, mut changed: bool) {
+    if let_go(move next) is .Some(value) {
+        slot = move value
+        changed = true
+    }
+}
+
+/// Sets a nullable object; null over null is no change.
+priv fn set_nullable<T>(mut slot: Option<T>, move next: Option<Option<T>>, mut changed: bool) {
+    if let_go(move next) is .Some(value) {
+        if slot.is_none() && value.is_none() { return }
+        slot = move value
+        changed = true
+    }
+}
+
+priv fn apply_update(mut e: Element, move u: ElementUpdate) -> bool {
+    let changed = false
+    set(mut e.x, u.x, mut changed)
+    set(mut e.y, u.y, mut changed)
+    set(mut e.width, u.width, mut changed)
+    set(mut e.height, u.height, mut changed)
+    set(mut e.angle, u.angle, mut changed)
+    set(mut e.stroke_color, move u.stroke_color, mut changed)
+    set(mut e.background_color, move u.background_color, mut changed)
+    set(mut e.fill_style, u.fill_style, mut changed)
+    set(mut e.stroke_width, u.stroke_width, mut changed)
+    set(mut e.stroke_style, u.stroke_style, mut changed)
+    set(mut e.roughness, u.roughness, mut changed)
+    set(mut e.opacity, u.opacity, mut changed)
+    set_object(mut e.group_ids, move u.group_ids, mut changed)
+    set(mut e.frame_id, move u.frame_id, mut changed)
+    set(mut e.index, move u.index, mut changed)
+    set_nullable(mut e.roundness, u.roundness, mut changed)
+    set(mut e.seed, u.seed, mut changed)
+    set(mut e.version, u.version, mut changed)
+    set(mut e.version_nonce, u.version_nonce, mut changed)
+    set(mut e.is_deleted, u.is_deleted, mut changed)
+    set_nullable(mut e.bound_elements, move u.bound_elements, mut changed)
+    set(mut e.link, move u.link, mut changed)
+    set(mut e.locked, u.locked, mut changed)
+    set_nullable(mut e.custom_data, move u.custom_data, mut changed)
+    set(mut e.base_height, u.base_height, mut changed)
+    set_nullable(mut e.arc, u.arc, mut changed)
+    set(mut e.file_id, move u.file_id, mut changed)
+    set(mut e.status, u.status, mut changed)
+    set_object(mut e.scale, u.scale, mut changed)
+    set_nullable(mut e.crop, u.crop, mut changed)
+    set(mut e.name, move u.name, mut changed)
+    set(mut e.text, move u.text, mut changed)
+    set(mut e.original_text, move u.original_text, mut changed)
+    set(mut e.font_size, u.font_size, mut changed)
+    set(mut e.font_family, move u.font_family, mut changed)
+    set(mut e.base_font_size, u.base_font_size, mut changed)
+    set(mut e.text_align, u.text_align, mut changed)
+    set(mut e.vertical_align, u.vertical_align, mut changed)
+    set(mut e.container_id, move u.container_id, mut changed)
+    set(mut e.auto_resize, u.auto_resize, mut changed)
+    set(mut e.line_height, u.line_height, mut changed)
+    set(mut e.label_position, u.label_position, mut changed)
+    set_object(mut e.points, move u.points, mut changed)
+    set_nullable(mut e.start_binding, move u.start_binding, mut changed)
+    set_nullable(mut e.end_binding, move u.end_binding, mut changed)
+    set(mut e.start_arrowhead, u.start_arrowhead, mut changed)
+    set(mut e.end_arrowhead, u.end_arrowhead, mut changed)
+    set(mut e.polygon, u.polygon, mut changed)
+    set(mut e.elbowed, u.elbowed, mut changed)
+    set_nullable(mut e.fixed_segments, move u.fixed_segments, mut changed)
+    set(mut e.start_is_special, u.start_is_special, mut changed)
+    set(mut e.end_is_special, u.end_is_special, mut changed)
+    set_object(mut e.pressures, move u.pressures, mut changed)
+    set(mut e.simulate_pressure, u.simulate_pressure, mut changed)
+    set_object(mut e.stroke_variability, u.stroke_variability, mut changed)
+    set_object(mut e.streamline, u.streamline, mut changed)
+    changed
+}
+
+/// Lists of the same length compare without their first point, which is (0, 0) in a normalized line.
+priv fn same_points(a: [geo.Point], b: [geo.Point]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 1..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// `mutateElement`, except that an elbow arrow is not routed again: `shape.mutate_element` does that and then calls
+/// this. New points also set the size, unless the update sets it. Returns whether the element changed.
+pub fn mutate_element(mut e: Element, move u: ElementUpdate, mut env: Env) -> bool {
+    if u.points is .Some(points) {
+        let size = geo.get_size_from_points(points)
+        let unchanged = same_points(e.points, points)
+        if u.width.is_none() { u.width = .Some(size.width) }
+        if u.height.is_none() { u.height = .Some(size.height) }
+        if unchanged { u.points = .None }
+    }
+    if u.scale is .Some(scale) {
+        if scale == e.scale { u.scale = .None }
+    }
+    let version = u.version ?? e.version + 1
+    let nonce = u.version_nonce
+    if !apply_update(mut e, move u) { return false }
+    stamp(mut e, version, nonce, mut env)
+    true
+}
+
+/// `newElementWith` in place. Unlike `mutate_element`, points never set the size and any list counts as a change.
+/// `force` bumps the version even without one.
+pub fn new_element_with(mut e: Element, move u: ElementUpdate, mut env: Env, force: bool = false) -> bool {
+    let version = u.version ?? e.version + 1
+    let nonce = u.version_nonce
+    if !apply_update(mut e, move u) && !force { return false }
+    stamp(mut e, version, nonce, mut env)
+    true
+}
+
+/// `bumpVersion`: marks the element as changed, counting from `version` when given.
+pub fn bump_version(mut e: Element, mut env: Env, version: Option<u64> = .None) {
+    stamp(mut e, (version ?? e.version) + 1, .None, mut env)
+}
+
+priv fn stamp(mut e: Element, version: u64, nonce: Option<u32>, mut env: Env) {
+    if e.raw_fields.len() > 0 {
+        for key in [KEY_VERSION, KEY_VERSION_NONCE, KEY_UPDATED] { drop_raw(mut e, key) }
+    }
+    e.version = version
+    e.version_nonce = nonce ?? env.random_integer()
+    e.updated = env.now
+}

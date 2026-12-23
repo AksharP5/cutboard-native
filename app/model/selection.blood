@@ -1,0 +1,147 @@
+/// Which elements are selected. Port of `element/src/selection.ts` except what needs geometry
+/// (`getElementsWithinSelection`, `getVisibleAndNonSelectedElements`), and of `getFrameChildren`.
+namespace model
+
+@derive(Copy, Eq, Show)
+pub struct SelectionOptions {
+    pub include_bound_text_element: bool = false
+    pub include_elements_in_frames: bool = false
+}
+
+/// `shouldIgnoreElementFromSelection`.
+pub fn should_ignore_element_from_selection(e: Element) -> bool { e.locked || e.is_bound_to_container() }
+
+/// `getSelectedElements`, as positions in z-order. With `include_elements_in_frames` a selected frame's children come
+/// before the frame.
+pub fn get_selected_elements(scene: Scene, ids: Set<str>, options: SelectionOptions = SelectionOptions {}) -> Vec<u64> {
+    let selected: Vec<u64> = []
+    if ids.is_empty() { return selected }
+    let has_frame = false
+    for i in 0..scene.elements.len() {
+        let e = scene.elements[i]
+        if e.is_deleted { continue }
+        if ids.contains(e.id) {
+            selected.push(i)
+            if e.is_frame_like() { has_frame = true }
+            continue
+        }
+        if options.include_bound_text_element && e.is_bound_to_container() {
+            if e.container_id is .Some(id) {
+                if ids.contains(id) { selected.push(i) }
+            }
+        }
+    }
+    if !options.include_elements_in_frames || !has_frame { return selected }
+    let out: Vec<u64> = []
+    for i in selected {
+        if scene.elements[i].is_frame_like() {
+            for child in get_frame_children(scene, scene.elements[i].id) {
+                let listed = selected.binary_search(child) ?? scene.elements.len()
+                if listed == scene.elements.len() { out.push(child) }
+            }
+        }
+        out.push(i)
+    }
+    out
+}
+
+/// `getFrameChildren` among the elements that are not deleted.
+pub fn get_frame_children(scene: Scene, frame_id: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..scene.elements.len() {
+        if scene.elements[i].is_deleted { continue }
+        if scene.elements[i].frame_id is .Some(id) {
+            if id == frame_id { out.push(i) }
+        }
+    }
+    out
+}
+
+/// The cache of `Scene.getSelectedElements`: one list per set of options, kept until the selection or
+/// `Scene.structure` changes. Clear it when switching to another scene.
+pub struct SelectedElements {
+    priv structure: Option<u64> = .None
+    priv ids: u64 = 0
+    priv lists: [Vec<u64>; 4] = [[], [], [], []]
+    priv ready: [bool; 4] = [false; 4]
+}
+
+pub fn SelectedElements.new() -> SelectedElements { SelectedElements {} }
+pub fn SelectedElements.clear(mut c: SelectedElements) { c.structure = .None }
+
+/// Brings the list for `options` up to date. Costs the size of the selection when nothing changed.
+pub fn SelectedElements.update(
+    mut c: SelectedElements,
+    scene: Scene,
+    ids: Set<str>,
+    options: SelectionOptions = SelectionOptions {},
+) {
+    let print = fingerprint(ids)
+    if c.structure != .Some(scene.structure) || c.ids != print {
+        c.structure = .Some(scene.structure)
+        c.ids = print
+        c.ready = [false; 4]
+    }
+    if c.ready[options.slot()] { return }
+    c.lists[options.slot()] = get_selected_elements(scene, ids, options)
+    c.ready[options.slot()] = true
+}
+
+/// The selected elements as positions, as of the last `update` with the same options.
+pub fn SelectedElements.list(c: SelectedElements, options: SelectionOptions = SelectionOptions {}) -> [u64] {
+    c.lists[options.slot()].view_of()
+}
+
+priv fn SelectionOptions.slot(o: SelectionOptions) -> u64 {
+    (if o.include_bound_text_element { 1u64 } else { 0 }) + if o.include_elements_in_frames { 2 } else { 0 }
+}
+
+/// Equal for equal sets, whatever their order.
+@overflow(wrap)
+priv fn fingerprint(ids: Set<str>) -> u64 {
+    let sum = ids.len()
+    for id in ids.items_view() { sum += std.hash.mix64(std.hash.fnv1a(id)) }
+    sum
+}
+
+/// `excludeElementsInFramesFromSelection`: drops elements whose frame is in the list too.
+pub fn exclude_elements_in_frames_from_selection(scene: Scene, elements: [u64]) -> Vec<u64> {
+    let frames: Set<str> = Set.new()
+    for i in elements {
+        if scene.elements[i].is_frame_like() { frames.insert(scene.elements[i].id.clone()) }
+    }
+    let out: Vec<u64> = []
+    for i in elements {
+        let inside = if scene.elements[i].frame_id is .Some(id) { frames.contains(id) } else { false }
+        if !inside { out.push(i) }
+    }
+    out
+}
+
+/// `isSomeElementSelected`.
+pub fn is_some_element_selected(scene: Scene, ids: Set<str>) -> bool {
+    for id in ids.items_view() {
+        if scene.get(id).is_some() { return true }
+    }
+    false
+}
+
+/// `getTargetElements`: what a style change applies to: the text being edited, else the element being drawn, else
+/// the selection with its bound text.
+pub fn get_target_elements(scene: Scene, state: AppState) -> Vec<u64> {
+    if state.editing_text_element is .Some(id) {
+        return if scene.position(id) is .Some(i) { [i] } else { [] }
+    }
+    if !(state.active_tool.ty is .Autoshape) {
+        if state.new_element is .Some(id) {
+            if scene.position(id) is .Some(i) { return [i] }
+        }
+    }
+    get_selected_elements(scene, state.selected_element_ids, SelectionOptions { include_bound_text_element: true })
+}
+
+/// `getActiveTextElement`: the text being edited, or the only selected element when it is a text.
+pub fn get_active_text_element(scene: Scene, selected: [u64], state: AppState) -> Option<u64> {
+    if state.editing_text_element is .Some(id) { return scene.position(id) }
+    if selected.len() == 1 && scene.elements[selected[0]].ty is .Text { .Some(selected[0]) } else { .None }
+}

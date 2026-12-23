@@ -1,0 +1,128 @@
+/// Handles, what the pointer grabs and stacking against `oracle/transform-handles.ts`.
+namespace shape
+
+fn cursor_name(c: Option<ResizeCursor>) -> str {
+    let .Some(cursor) = c else { return "" }
+    match cursor {
+        .Ns => "ns-resize"
+        .Nesw => "nesw-resize"
+        .Ew => "ew-resize"
+        .Nwse => "nwse-resize"
+        .Grab => "grab"
+    }
+}
+
+fn box_out(b: Option<Box>, mut g: Got) {
+    let .Some(x) = b else {
+        g.num(std.f64.NAN)
+        return
+    }
+    for v in [x.x, x.y, x.width, x.height] { g.num(v) }
+}
+
+test "transform handles match upstream" {
+    provide { std.sys.SystemFs } {
+        let text: str = std.sys.Fs.read_text("app/shape/fixtures/transform-handles.json")?
+        let all = std.json.Cursor.new(text)
+        let r = Report {}
+        let n: u64 = 0
+        let cases = all.field("handles")?
+        while cases.next_elem()? is .Some(s) {
+            let scene = transform_scene_of(s.field("elements")?)
+            let e = scene.elements[0]
+            let label = "handles $n ${e.ty}"
+            let zoom = number_of(s.field("zoom")?)
+            let pointer = pointer_of(s.field("pointer")?)
+            let g = Got {}
+            let found = get_transform_handles(e, scene, zoom, pointer)
+            let every = get_transform_handles(e, scene, zoom, pointer, OmitSides {})
+            for h in TRANSFORM_HANDLES {
+                box_out(found.get(h), mut g)
+                box_out(every.get(h), mut g)
+            }
+            r.same_numbers(label, g.nums, numbers_of(s.field("boxes")?))
+            let state = model.AppState { cropping_element_id: if s.field("cropping")?.as_bool()? { .Some("x") } else { .None } }
+            state.selected_element_ids.insert(e.id.clone())
+            let hits = s.field("hits")?
+            while hits.next_elem()? is .Some(h) {
+                let p = geo.pt(number_of(h.index(0)?), number_of(h.index(1)?))
+                r.same("$label at $p", resize_test(e, scene, state, p, zoom, pointer), handle_of(h.index(2)?))
+            }
+            let cursors = strings_of(s.field("cursors")?)
+            for k in 0..9 {
+                // Upstream says "undefined-resize", which browsers ignore, when an angle runs off its list.
+                let want = if cursors[k] == "undefined-resize" { "" } else { cursors[k].clone() }
+                r.same("$label cursor $k", cursor_name(get_cursor_for_resizing_element(.Some(e), TRANSFORM_HANDLES[k])), want)
+            }
+            n += 1
+        }
+        assert n == 260
+        n = 0
+        let selections = all.field("selections")?
+        while selections.next_elem()? is .Some(s) {
+            let scene = transform_scene_of(s.field("elements")?)
+            let label = "selection $n"
+            let picked = positions_of(s.field("picked")?)
+            let live: Vec<u64> = [i for i in 0..scene.elements.len()]
+            let state = model.AppState { selected_element_ids: set_of_ids(scene, picked) }
+            let zoom = number_of(s.field("zoom")?)
+            let pointer = pointer_of(s.field("pointer")?)
+            let b = get_common_bounds(scene, live)
+            r.same_numbers(label, [b.x1, b.y1, b.x2, b.y2], numbers_of(s.field("bounds")?))
+            let hits = s.field("hits")?
+            while hits.next_elem()? is .Some(h) {
+                let p = geo.pt(number_of(h.index(0)?), number_of(h.index(1)?))
+                let want: Option<GrabbedHandle> = if handle_of(h.index(3)?) is .Some(handle) {
+                    .Some(GrabbedHandle { element: number_of(h.index(2)?).to_u64(), handle })
+                } else {
+                    .None
+                }
+                r.same("$label at $p", get_element_with_transform_handle_type(scene, live, state, p, zoom, pointer), want)
+                r.same("$label common at $p", get_transform_handle_type_from_coords(b, p, zoom, pointer), handle_of(h.index(4)?))
+            }
+            let boxed = numbers_of(s.field("boxed")?)
+            let flags: Vec<bool> = []
+            let list = s.field("boxed")?
+            while list.next_elem()? is .Some(x) { flags.push(x.as_bool()?) }
+            assert boxed.len() == 4
+            r.same("$label boxed", has_bounding_box(scene, picked, .None), flags[0])
+            for (k, editing, dragging) in [(1u64, false, false), (2u64, true, false), (3u64, false, true)] {
+                let editor = model.LinearElementEditor { element_id: "", is_editing: editing, is_dragging: dragging }
+                r.same("$label boxed $k", has_bounding_box(scene, picked, .Some(move editor)), flags[k])
+            }
+            n += 1
+        }
+        assert n == 60
+        r.check()
+    }
+}
+
+test "stacking matches upstream" {
+    provide { std.sys.SystemFs } {
+        let text: str = std.sys.Fs.read_text("app/shape/fixtures/transform-order.json")?
+        let cases = std.json.Cursor.new(text)
+        let r = Report {}
+        let n: u64 = 0
+        while cases.next_elem()? is .Some(s) {
+            let before = transform_scene_of(s.field("elements")?)
+            let state = model.AppState {
+                selected_element_ids: set_of_ids(before, positions_of(s.field("picked")?))
+                editing_group_id: nullable_text(s.field("editing")?)
+            }
+            let changes = s.field("changes")?
+            for k in 0u64..4 {
+                let after = transform_scene_of(s.field("elements")?)
+                match k {
+                    0 => move_one_left(mut after, state)
+                    1 => move_one_right(mut after, state)
+                    2 => move_all_left(mut after, state)
+                    _ => move_all_right(mut after, state)
+                }
+                same_change(mut r, "order $n change $k", before, after, changes.index(k)?)
+            }
+            n += 1
+        }
+        assert n == 220
+        r.check()
+    }
+}
