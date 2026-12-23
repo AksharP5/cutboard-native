@@ -40,11 +40,10 @@ priv fn font_directories(os: std.os.Os) -> Vec<str> needs { std.sys.Fs, std.sys.
         }
         _ => {
             let out: Vec<str> = ["${std.sys.Env.var("XDG_DATA_HOME") ?? "$home/.local/share"}/fonts", "$home/.fonts"]
-            for dir in std.text.split(std.sys.Env.var("XDG_DATA_DIRS") ?? "/usr/local/share:/usr/share", ":") {
-                if dir.starts_with("/") { out.push("$dir/fonts") }
-            }
-            for dir in ["/usr/share/fonts", "/usr/local/share/fonts", "/run/current-system/sw/share/X11/fonts"] {
-                if !out.any({ x => x == dir }) { out.push(dir.clone()) }
+            let shared = std.sys.Env.var("XDG_DATA_DIRS") ?? ""
+            for data in std.text.split("$shared:/usr/share:/usr/local/share:/run/current-system/sw/share/X11", ":") {
+                let dir = "${if data.ends_with("/") { data[0..data.len() - 1] } else { data }}/fonts"
+                if data.starts_with("/") && !out.any({ x => x == dir }) { out.push(dir) }
             }
             out
         }
