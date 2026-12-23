@@ -1,0 +1,170 @@
+/**
+ * Runs the real converter (`@excalidraw/mermaid-to-excalidraw`) and Pele on every definition of
+ * `app/mermaid/fixtures/corpus` and records what they produce. The browser parts they reach for (canvas text widths, the
+ * DOM parser, CSS color checks, HTML entities) are stood in for here; `MetricsWidths` in Blood measures the same way.
+ * `bun --tsconfig-override=oracle/tsconfig.json oracle/mermaid.ts [type...]`; `--dump <dir>` also writes full outputs.
+ */
+import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { DOMParser } from "linkedom";
+import { decodeHTML } from "entities";
+import { MERMAID_TO_EXCALIDRAW_CONFIG, isMaybeMermaidDefinition } from "@excalidraw/excalidraw/mermaid";
+import { BOLD, REGULAR } from "./mermaid/metrics";
+
+const root = resolve(import.meta.dir, "..");
+process.env.TZ = "UTC";
+export const NOW = Date.UTC(2024, 0, 15, 12, 30, 0);
+const realDate = Date;
+globalThis.Date = class extends realDate {
+  constructor(...args: any[]) {
+    // @ts-ignore a clock stopped at NOW
+    super(...(args.length === 0 ? [NOW] : args));
+  }
+  static override now() {
+    return NOW;
+  }
+} as DateConstructor;
+
+const unpack = (packed: string) => Array.from({ length: 95 }, (_, i) => parseInt(packed.substr(i * 2, 2), 36));
+const regular = unpack(REGULAR);
+const bold = unpack(BOLD);
+const zeroWidth = (c: number) =>
+  c === 0xad || (c >= 0x300 && c <= 0x36f) || (c >= 0x200b && c <= 0x200f) || (c >= 0xdc00 && c <= 0xdfff) || (c >= 0xfe00 && c <= 0xfe0f) || c === 0xfeff;
+const wide = (c: number) =>
+  (c >= 0x1100 && c <= 0x115f) || (c >= 0x2e80 && c <= 0xa4cf) || (c >= 0xac00 && c <= 0xd7a3) || (c >= 0xf900 && c <= 0xfaff) ||
+  (c >= 0xfe30 && c <= 0xfe4f) || (c >= 0xff00 && c <= 0xff60) || (c >= 0xffe0 && c <= 0xffe6) || (c >= 0xd800 && c <= 0xdbff);
+
+/** Pele's own estimate, 8% wider in Excalifont and 4% wider in italics so that no style can be mixed up unnoticed. */
+function measure(font: string, text: string): number {
+  const m = /^(italic )?(bold )?([\d.e+-]+)px (.*)$/.exec(font);
+  if (!m) throw new Error(`unexpected font ${font}`);
+  const mono = m[4] === "monospace";
+  const table = m[2] ? bold : regular;
+  let units = 0;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if (c < 32) continue;
+    if (c < 127) units += mono ? 600 : table[c - 32]!;
+    else if (zeroWidth(c)) continue;
+    else if (wide(c)) units += mono ? 1200 : 1000;
+    else units += mono ? 600 : 580;
+  }
+  if (m[4]!.startsWith("Excalifont")) units *= 1.08;
+  if (m[1]) units *= 1.04;
+  return (units * Number(m[3])) / 1000;
+}
+
+class Context {
+  font = "10px sans-serif";
+  #fill = "#000000";
+  measureText(text: string) {
+    return { width: measure(this.font, text) };
+  }
+  get fillStyle() {
+    return this.#fill;
+  }
+  set fillStyle(value: string) {
+    const c = Bun.color(value, "{rgba}");
+    if (!c) return;
+    const h = (n: number) => n.toString(16).padStart(2, "0");
+    this.#fill = c.a === 1 ? `#${h(c.r)}${h(c.g)}${h(c.b)}` : `rgba(${c.r}, ${c.g}, ${c.b}, ${c.a})`;
+  }
+}
+Object.assign(globalThis, {
+  OffscreenCanvas: class {
+    getContext() {
+      return new Context();
+    }
+  },
+  DOMParser,
+  CSS: { supports: (_: string, value: string) => !/\bvar\(/i.test(value) && (/^currentcolor$/i.test(value) || Bun.color(value, "css") !== null) },
+  document: {
+    createElement(tag: string) {
+      if (tag !== "textarea") throw new Error(`no ${tag} here`);
+      return {
+        value: "",
+        set innerHTML(html: string) {
+          this.value = decodeHTML(html).replace(/\r\n?/g, "\n").replaceAll("\0", "\ufffd");
+        },
+      };
+    },
+  },
+});
+
+const dist = "../node_modules/@excalidraw/mermaid-to-excalidraw/dist";
+const { parseMermaidToExcalidraw } = await import(`${dist}/index.js`);
+const { renderPeleSvg } = await import(`${dist}/pele/parsePele.js`);
+
+export const fnv = (text: string): string => {
+  let h = 0xcbf29ce484222325n;
+  for (const byte of new TextEncoder().encode(text)) h = ((h ^ BigInt(byte)) * 0x100000001b3n) & 0xffffffffffffffffn;
+  return h.toString(16).padStart(16, "0");
+};
+
+/** Keys sorted, `undefined` dropped, image ids fixed: the same text the Blood side prints. */
+const canonical = (value: unknown): unknown => {
+  if (Array.isArray(value)) return value.map(canonical);
+  if (typeof value === "number") return Object.is(value, -0) ? 0 : value;
+  if (value === null || typeof value !== "object") return value;
+  return Object.fromEntries(
+    Object.entries(value).filter(([, v]) => v !== undefined).sort(([a], [b]) => (a < b ? -1 : 1)).map(([k, v]) => [k, canonical(v)]),
+  );
+};
+
+export async function run(text: string) {
+  let svg: string;
+  const errors: string[] = [];
+  const log = console.error;
+  console.error = (...args: unknown[]) => errors.push(args.map(String).join(" "));
+  try {
+    try {
+      svg = await renderPeleSvg(text, MERMAID_TO_EXCALIDRAW_CONFIG);
+    } catch (error) {
+      return { error: String((error as Error).message), maybe: isMaybeMermaidDefinition(text) };
+    }
+    const result = await parseMermaidToExcalidraw(text, MERMAID_TO_EXCALIDRAW_CONFIG);
+    const image = result.elements[0]?.type === "image" ? result.elements[0] : undefined;
+    if (image) {
+      const data = Object.values(result.files)[0] as { dataURL: string };
+      const shown = Buffer.from(data.dataURL.slice("data:image/svg+xml;base64,".length), "base64").toString("utf8");
+      if (shown !== svg && errors.length === 0) throw new Error("the image is not the SVG");
+      svg = shown;
+      image.fileId = "image";
+    }
+    return { svg, elements: JSON.stringify(canonical(result.elements)), maybe: isMaybeMermaidDefinition(text), errors };
+  } finally {
+    console.error = log;
+  }
+}
+
+if (import.meta.main) {
+  const args = process.argv.slice(2);
+  const at = args.indexOf("--dump");
+  const dump = at === -1 ? undefined : args.splice(at, 2)[1];
+  const corpus = join(root, "app/mermaid/fixtures/corpus");
+  for (const file of readdirSync(corpus).sort()) {
+    const type = file.replace(".json", "");
+    if (args.length > 0 && !args.includes(type)) continue;
+    const cases: string[] = JSON.parse(readFileSync(join(corpus, file), "utf8"));
+    const expected: unknown[] = [];
+    let failed = 0;
+    for (const [i, text] of cases.entries()) {
+      const r = await run(text);
+      if ("error" in r) {
+        failed++;
+        expected.push({ maybe: r.maybe, error: r.error });
+      } else {
+        if (r.errors!.length) console.log(type, i, r.errors);
+        expected.push({ maybe: r.maybe, svg: fnv(r.svg), elements: fnv(r.elements) });
+      }
+      if (dump) {
+        mkdirSync(join(dump, type), { recursive: true });
+        writeFileSync(join(dump, type, `${i}.mmd`), text);
+        writeFileSync(join(dump, type, `${i}.svg`), "error" in r ? r.error! : r.svg);
+        if (!("error" in r)) writeFileSync(join(dump, type, `${i}.elements`), r.elements);
+      }
+    }
+    writeFileSync(join(root, "app/mermaid/fixtures/expected", file), JSON.stringify(expected) + "\n");
+    console.log(type, cases.length, "failing definitions", failed);
+  }
+}

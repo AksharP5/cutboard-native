@@ -1,0 +1,364 @@
+/// Elbow arrows with segments the user fixed in place: cleaning them up, releasing one, moving one and dragging an
+/// end past them. Port of the `handle*` functions of `element/src/elbowArrow.ts`.
+namespace shape
+
+priv fn segment_position(segments: [model.FixedSegment], index: u64) -> Option<u64> {
+    for i in 0..segments.len() {
+        if segments[i].index == index { return .Some(i) }
+    }
+    .None
+}
+
+priv fn drop_segment(mut segments: Vec<model.FixedSegment>, i: u64) {
+    for k in i + 1..segments.len() { segments[k - 1] = segments[k] }
+    if i < segments.len() { segments.truncate(segments.len() - 1) }
+}
+
+/// Moves the fixed segments past point `from` along by `by`.
+priv fn shift_segments(mut segments: Vec<model.FixedSegment>, from: u64, by: i64) {
+    for s in mut segments {
+        if s.index > from { s.index = shifted(s.index, by) }
+    }
+}
+
+priv fn shifted(index: u64, by: i64) -> u64 {
+    let to = index.to_i64() + by
+    if to < 0 { 0 } else { to.to_u64() }
+}
+
+priv fn global_points(arrow: model.Element, at: geo.Point) -> Vec<geo.Point> { [at.add(p) for p in arrow.points] }
+
+/// `points.at(index)`: negative indices count from the end.
+priv fn point_at(points: [geo.Point], index: i64) -> Option<geo.Point> {
+    let i = if index < 0 { index + points.len().to_i64() } else { index }
+    if i < 0 || i >= points.len().to_i64() { .None } else { .Some(points[i.to_u64()]) }
+}
+
+/// `handleSegmentRenormalization`: merges collinear and tiny segments of an arrow with fixed ones. `at` is the
+/// arrow's position.
+priv fn handle_segment_renormalization(
+    arrow: model.Element,
+    at: geo.Point,
+    start: ElbowEnd,
+    end: ElbowEnd,
+    scene: model.Scene,
+) -> Option<model.ElementUpdate> {
+    let .Some(fixed) = arrow.fixed_segments else {
+        return .Some(model.ElementUpdate {
+            x: .Some(at.x)
+            y: .Some(at.y)
+            width: .Some(arrow.width)
+            height: .Some(arrow.height)
+            points: .Some(arrow.points.clone())
+            fixed_segments: .Some(.None)
+            start_is_special: .Some(arrow.start_is_special)
+            end_is_special: .Some(arrow.end_is_special)
+        })
+    }
+    let segments = fixed.clone()
+    let from = global_points(arrow, at)
+    let merged: Vec<geo.Point> = Vec.with_capacity(from.len())
+    for i in 0..from.len() {
+        let p = from[i]
+        if i >= 2 && heading_for_point(p, from[i - 1]) == heading_for_point(from[i - 1], from[i - 2]) {
+            // The segment before this one goes on as this one.
+            let before = segment_position(segments, i - 1)
+            if segment_position(segments, i) is .Some(s) { segments[s].start = from[i - 2].sub(at) }
+            if before is .Some(s) { drop_segment(mut segments, s) }
+            let _ = merged.try_pop()
+            shift_segments(mut segments, i - 1, -1)
+        }
+        merged.push(p)
+    }
+
+    let next: Vec<geo.Point> = Vec.with_capacity(merged.len())
+    for i in 0..merged.len() {
+        let p = merged[i]
+        if i < 3 || geo.point_distance(merged[i - 2], merged[i - 1]) >= DEDUP_THRESHOLD {
+            next.push(p)
+            continue
+        }
+        // Too short: the segments around it become one, which nothing fixes any more.
+        let two_back = segment_position(segments, i - 2)
+        if segment_position(segments, i - 1) is .Some(s) {
+            drop_segment(mut segments, s)
+            if two_back is .Some(t) { drop_segment(mut segments, t) }
+        } else if two_back is .Some(t) {
+            drop_segment(mut segments, t)
+        }
+        next.truncate(next.len() - std.num.min<u64>(2, next.len()))
+        shift_segments(mut segments, i - 2, -2)
+        let horizontal = heading_for_point_is_horizontal(p, merged[i - 1])
+        next.push(geo.pt(if horizontal { p.x } else { merged[i - 2].x }, if horizontal { merged[i - 2].y } else { p.y }))
+    }
+
+    let kept = [s for s in segments if s.index != 1 && s.index + 1 != next.len()]
+    if kept.len() == 0 {
+        if next.len() == 0 { return .None }
+        let data = get_elbow_arrow_data(at, start, end, next[0].sub(at), next[next.len() - 1].sub(at), next.len() < 2, scene, ElbowOptions {})
+        let route = get_elbow_arrow_route(data, arrow.start_arrowhead, arrow.end_arrowhead, start.fixed.is_some(), scene)
+        return normalize_arrow_element_update(route, .None, .None, .None)
+    }
+    normalize_arrow_element_update(next, .Some(move kept), arrow.start_is_special, arrow.end_is_special)
+}
+
+/// `handleSegmentRelease`: routes the part of the arrow a fixed segment was removed from again, between the fixed
+/// segments on either side of it.
+priv fn handle_segment_release(
+    arrow: model.Element,
+    at: geo.Point,
+    segments: [model.FixedSegment],
+    scene: model.Scene,
+) -> Option<model.ElementUpdate> {
+    let unchanged = model.ElementUpdate { points: .Some(arrow.points.clone()), width: .Some(arrow.width), height: .Some(arrow.height) }
+    let .Some(old) = arrow.fixed_segments else { return .Some(move unchanged) }
+    let deleted: Option<u64> = .None
+    for i in 0..old.len() {
+        if segment_position(segments, old[i].index).is_none() {
+            deleted = .Some(i)
+            break
+        }
+    }
+    let .Some(d) = deleted else { return .Some(move unchanged) }
+    let deleted_index = old[d].index
+    let previous: Option<model.FixedSegment> = if d > 0 { .Some(old[d - 1]) } else { .None }
+    let following: Option<model.FixedSegment> = if d + 1 < old.len() { .Some(old[d + 1]) } else { .None }
+
+    let offset = if previous is .Some(s) { s.end } else { geo.Point.ZERO }
+    let origin = at.add(offset)
+    let last = if following is .Some(s) { s.start } else { arrow.points[arrow.points.len() - 1] }
+    let start = if previous.is_some() { ElbowEnd {} } else { elbow_end(arrow.start_binding, .None, scene) }
+    let end = if following.is_some() { ElbowEnd {} } else { elbow_end(arrow.end_binding, .None, scene) }
+    let data = get_elbow_arrow_data(origin, start, end, geo.Point.ZERO, at.add(last).sub(origin), false, scene, ElbowOptions {})
+    let route = get_elbow_arrow_route(data, arrow.start_arrowhead, arrow.end_arrowhead, arrow.start_binding.is_some(), scene)
+    if route.len() < 2 { return .None }
+
+    let n = arrow.points.len()
+    let next: Vec<geo.Point> = []
+    if previous is .Some(s) {
+        for i in 0..s.index { next.push(at.add(point_at(arrow.points, i.to_i64())?)) }
+    }
+    let to_local = route[0].scale(-1.0)
+    for p in route {
+        let q = p.add(to_local)
+        next.push(origin.add(geo.pt(geo.clamp(q.x, -MAX_POS, MAX_POS), geo.clamp(q.y, -MAX_POS, MAX_POS))))
+    }
+    if following is .Some(s) {
+        for i in s.index..n { next.push(at.add(arrow.points[i])) }
+    }
+
+    let next_segments = segments.to_vec()
+    let replaced = (if following is .Some(s) { s.index } else { n }).to_i64() - (if previous is .Some(s) { s.index } else { 0 }).to_i64() - 1
+    shift_segments(mut next_segments, deleted_index, route.len().to_i64() - 1 - replaced)
+
+    let simplified: Vec<geo.Point> = Vec.with_capacity(next.len())
+    for i in 0..next.len() {
+        let p = next[i]
+        if i > 0 && i + 1 < next.len() {
+            let before = heading_for_point(p, next[i - 1])
+            let after = heading_for_point(next[i + 1], p)
+            if before == after {
+                shift_segments(mut next_segments, i, -1)
+                continue
+            }
+            if before == after.flip() {
+                shift_segments(mut next_segments, i, 1)
+                simplified.push(p)
+            }
+        }
+        simplified.push(p)
+    }
+    normalize_arrow_element_update(simplified, .Some(move next_segments), .Some(false), .Some(false))
+}
+
+/// Which of the fixed segments is being moved: the first that is new, or displaced along one axis only.
+priv fn moved_segment(old: Option<Vec<model.FixedSegment>>, segments: [model.FixedSegment]) -> Option<u64> {
+    for i in 0..segments.len() {
+        let s = segments[i]
+        let .Some(before) = old else { return .Some(i) }
+        if i >= before.len() || before[i].index != s.index { return .Some(i) }
+        let b = before[i]
+        if (s.start.x != b.start.x && s.end.x != b.end.x) != (s.start.y != b.start.y && s.end.y != b.end.y) { return .Some(i) }
+    }
+    .None
+}
+
+/// How far along `heading` the first or last segment of a bound arrow is moved off the element.
+priv fn end_segment_padding(heading: Heading, length: f64) -> geo.Point {
+    let padding = if length < BASE_PADDING + 5.0 { length / 2.0 } else { BASE_PADDING }
+    let positive = if heading.is_horizontal() { heading == .Right } else { heading == .Down }
+    let by = if positive { padding } else { -padding }
+    if heading.is_horizontal() { geo.pt(by, 0.0) } else { geo.pt(0.0, by) }
+}
+
+/// Sets the coordinate across a segment that runs horizontally or vertically.
+priv fn aligned(p: geo.Point, to: geo.Point, horizontal: bool) -> geo.Point {
+    if horizontal { geo.pt(p.x, to.y) } else { geo.pt(to.x, p.y) }
+}
+
+/// `handleSegmentMove`: the user dragged one segment, which fixes it; its neighbours follow.
+priv fn handle_segment_move(
+    arrow: model.Element,
+    at: geo.Point,
+    move segments: Vec<model.FixedSegment>,
+    data: ElbowData,
+) -> Option<model.ElementUpdate> {
+    let n = arrow.points.len()
+    let unchanged = model.ElementUpdate { points: .Some(arrow.points.clone()), width: .Some(arrow.width), height: .Some(arrow.height) }
+    let .Some(active) = moved_segment(arrow.fixed_segments, segments) else { return .Some(move unchanged) }
+    let index = segments[active].index
+    if index == 0 || index >= n { return .None }
+    let first_is_fixed = has_segment(arrow.fixed_segments, 1)
+    let last_is_fixed = has_segment(arrow.fixed_segments, n - 1)
+    let start_is_bound = data.start_element.is_some()
+    let end_is_bound = data.end_element.is_some()
+
+    let length = geo.point_distance(segments[active].start, segments[active].end)
+    if !first_is_fixed && index == 1 && start_is_bound {
+        segments[active].start = segments[active].start.add(end_segment_padding(data.start_heading, length))
+    }
+    if !last_is_fixed && index == n - 1 && end_is_bound {
+        segments[active].end = segments[active].end.add(end_segment_padding(data.end_heading, length))
+    }
+    for s in mut segments {
+        s.start = at.add(s.start)
+        s.end = at.add(s.end)
+    }
+
+    let points = global_points(arrow, at)
+    let first = points[0]
+    let last = points[n - 1]
+    let from = index - 1
+    let start = segments[active].start
+    let end = segments[active].end
+    let previous_runs: Option<bool> = if from > 0 && !geo.points_equal(points[from], points[from - 1]) {
+        .Some(heading_for_point_is_horizontal(points[from - 1], points[from]))
+    } else {
+        .None
+    }
+    let next_runs: Option<bool> = if index + 1 < n && !geo.points_equal(points[index], points[index + 1]) {
+        .Some(heading_for_point_is_horizontal(points[index + 1], points[index]))
+    } else {
+        .None
+    }
+    if previous_runs is .Some(horizontal) { points[from - 1] = aligned(points[from - 1], start, horizontal) }
+    points[from] = start
+    points[index] = end
+    if next_runs is .Some(horizontal) { points[index + 1] = aligned(points[index + 1], end, horizontal) }
+
+    // Fixed neighbours keep touching the moved segment.
+    if segment_position(segments, from) is .Some(s) {
+        let horizontal = heading_for_point_is_horizontal(segments[s].end, segments[s].start)
+        segments[s].start = aligned(segments[s].start, start, horizontal)
+        segments[s].end = start
+    }
+    if segment_position(segments, index + 1) is .Some(s) {
+        let horizontal = heading_for_point_is_horizontal(segments[s].end, segments[s].start)
+        segments[s].end = aligned(segments[s].end, end, horizontal)
+        segments[s].start = end
+    }
+
+    // Moving the first or last segment takes another one to stay connected.
+    if !first_is_fixed && from == 0 {
+        let horizontal = if start_is_bound { data.start_heading.is_horizontal() } else { heading_for_point_is_horizontal(points[1], points[0]) }
+        let longer: Vec<geo.Point> = Vec.with_capacity(points.len() + 4)
+        if start_is_bound { longer.push(first) }
+        longer.push(if horizontal { geo.pt(start.x, first.y) } else { geo.pt(first.x, start.y) })
+        for p in points { longer.push(p) }
+        points = move longer
+        for s in mut segments { s.index += if start_is_bound { 2 } else { 1 } }
+    }
+    if !last_is_fixed && index == n - 1 {
+        points.push(if data.end_heading.is_horizontal() { geo.pt(end.x, last.y) } else { geo.pt(last.x, end.y) })
+        if end_is_bound { points.push(last) }
+    }
+    for s in mut segments {
+        s.start = s.start.sub(at)
+        s.end = s.end.sub(at)
+    }
+    normalize_arrow_element_update(points, .Some(move segments), .Some(false), .Some(false))
+}
+
+priv fn has_segment(segments: Option<Vec<model.FixedSegment>>, index: u64) -> bool {
+    if segments is .Some(list) { segment_position(list, index).is_some() } else { false }
+}
+
+/// The points connecting an end to the rest of the arrow, from the end inwards, and whether the end needs one more
+/// segment than the arrow had (a "special" end). `second` and `third` are the arrow's next points.
+@derive(Copy)
+priv struct EndConnection { points: [geo.Point; 2], is_special: bool }
+
+priv fn end_connection(end: geo.Point, heading: Heading, is_bound: bool, second: geo.Point, third: geo.Point, second_is_horizontal: bool) -> EndConnection {
+    let horizontal = heading.is_horizontal()
+    if !is_bound || horizontal != second_is_horizontal {
+        let p = if second_is_horizontal { geo.pt(end.x, second.y) } else { geo.pt(second.x, end.y) }
+        return EndConnection { points: [p, p], is_special: false }
+    }
+    let positive = if horizontal { heading == .Right } else { heading == .Down }
+    let by = if positive { BASE_PADDING } else { -BASE_PADDING }
+    EndConnection {
+        points: [
+            if horizontal { geo.pt(end.x + by, end.y) } else { geo.pt(end.x, end.y + by) },
+            if second_is_horizontal { geo.pt(end.x + by, third.y) } else { geo.pt(third.x, end.y + by) },
+        ]
+        is_special: true
+    }
+}
+
+/// `handleEndpointDrag`: an end moved while segments are fixed, so the arrow keeps its segments and only the ones
+/// at its ends change. None where upstream throws, for arrows with too few points.
+priv fn handle_endpoint_drag(
+    arrow: model.Element,
+    at: geo.Point,
+    updated: [geo.Point],
+    segments: [model.FixedSegment],
+    data: ElbowData,
+) -> Option<model.ElementUpdate> {
+    let n = updated.len()
+    let start_was_special = arrow.start_is_special ?? false
+    let end_was_special = arrow.end_is_special ?? false
+    let points: Vec<geo.Point> = Vec.with_capacity(n)
+    for i in 0..n { points.push(at.add(if i == 0 || i == n - 1 { updated[i] } else { point_at(arrow.points, i.to_i64())? })) }
+
+    let count = n.to_i64()
+    let second = point_at(points, if start_was_special { 2 } else { 1 })?
+    let third = point_at(points, if start_was_special { 3 } else { 2 })?
+    let second_last = point_at(points, count - (if end_was_special { 3 } else { 2 }))?
+    let third_last = point_at(points, count - (if end_was_special { 4 } else { 3 }))?
+
+    let start = end_connection(data.start, data.start_heading, data.start_element.is_some(), second, third, vector_to_heading(second.sub(third)).is_horizontal())
+    let end = end_connection(data.end, data.end_heading, data.end_element.is_some(), second_last, third_last, heading_for_point_is_horizontal(third_last, second_last))
+
+    let next: Vec<geo.Point> = Vec.with_capacity(n + 2)
+    next.push(data.start)
+    next.push(start.points[0])
+    if start.is_special { next.push(start.points[1]) }
+    let inner_end = count - (if end_was_special { 3 } else { 2 })
+    let inner_start: u64 = if start_was_special { 3 } else { 2 }
+    for i in inner_start..n {
+        if i.to_i64() >= inner_end { break }
+        next.push(points[i])
+    }
+    if end.is_special { next.push(end.points[1]) }
+    next.push(end.points[0])
+    next.push(data.end)
+
+    let next_segments: Vec<model.FixedSegment> = Vec.with_capacity(segments.len())
+    for s in segments {
+        let index = s.index
+        if index > 1 {
+            if start.is_special && !start_was_special { index += 1 }
+            if !start.is_special && start_was_special { index -= 1 }
+        }
+        if index == 0 { return .None }
+        let a = point_at(next, index.to_i64() - 1)?
+        let b = point_at(next, index.to_i64())?
+        next_segments.push(model.FixedSegment { start: a.sub(data.start), end: b.sub(data.start), index })
+    }
+    normalize_arrow_element_update(next, .Some(move next_segments), special_flag(start, arrow.start_is_special), special_flag(end, arrow.end_is_special))
+}
+
+/// An end that never was special stays unset.
+priv fn special_flag(end: EndConnection, was: Option<bool>) -> Option<bool> {
+    if end.is_special { .Some(true) } else if was.is_some() { .Some(false) } else { .None }
+}

@@ -1,0 +1,120 @@
+/// Port of `getElementLineSegments` in `element/src/bounds.ts` and of the shapes of paths in `geometricShapes.ts`:
+/// an element flattened to straight segments, for frames, the lasso, the eraser and bucket fill.
+namespace shape
+
+/// The straight segments an element is made of, in scene coordinates.
+pub fn get_element_line_segments(e: model.Element, scene: model.Scene) -> Vec<geo.LineSegment> {
+    let out: Vec<geo.LineSegment> = []
+    match e.ty {
+        .Line | .Arrow => push_path_segments(e, scene, mut out)
+        .Freedraw => push_freedraw_segments(e, mut out)
+        .Ellipse => push_polygon(ellipse_polygon(e), mut out)
+        .Diamond => push_outline(e, scene, deconstruct_diamond_element(e), mut out)
+        .Text | .Selection => push_text_segments(e, scene, mut out)
+        _ => push_outline(e, scene, deconstruct_rectanguloid_element(e), mut out)
+    }
+    out
+}
+
+/// Joins the points and closes the loop, even where it already ends on its first point.
+priv fn push_polygon(points: [geo.Point], mut out: Vec<geo.LineSegment>) {
+    push_chain(points, mut out)
+    if points.len() > 0 { out.push(geo.line_segment(points[points.len() - 1], points[0])) }
+}
+
+priv fn push_chain(points: [geo.Point], mut out: Vec<geo.LineSegment>) {
+    for i in 1..points.len() { out.push(geo.line_segment(points[i - 1], points[i])) }
+}
+
+/// A rotated outline, its corners flattened after its sides.
+priv fn push_outline(e: model.Element, scene: model.Scene, o: Outline, mut out: Vec<geo.LineSegment>) {
+    let spin = rotation(get_element_absolute_coords(e, scene).center(), e.angle)
+    for l in o.lines { out.push(geo.line_segment(spin.apply(l.a), spin.apply(l.b))) }
+    for c in o.curves {
+        let points = geo.points_on_bezier_curves([c.a, c.b, c.c, c.d], 10.0)
+        for i in 1..points.len() { out.push(geo.line_segment(spin.apply(points[i - 1]), spin.apply(points[i]))) }
+    }
+}
+
+priv fn push_text_segments(e: model.Element, scene: model.Scene, mut out: Vec<geo.LineSegment>) {
+    if e.ty is .Text && (e.container_id ?? "") == "" {
+        push_outline(e, scene, deconstruct_rectanguloid_element(e), mut out)
+        return
+    }
+    if get_container_element(e, scene) is .Some(container) {
+        if container.is_linear() {
+            // Labels of lines stay upright.
+            let c = get_element_absolute_coords(e, scene)
+            push_polygon([geo.pt(c.x1, c.y1), geo.pt(c.x2, c.y1), geo.pt(c.x2, c.y2), geo.pt(c.x1, c.y2)], mut out)
+            return
+        }
+    }
+    let corners = get_polygon_shape(e)
+    let closed = geo.polygon_from_points(corners[..].to_vec())
+    push_chain(closed, mut out)
+}
+
+priv fn push_freedraw_segments(e: model.Element, mut out: Vec<geo.LineSegment>) {
+    let spin = rotation(freedraw_coords(e).center(), e.angle)
+    let at = geo.pt(e.x, e.y)
+    let points: Vec<geo.Point> = [spin.apply(p.add(at)) for p in e.points]
+    push_chain(points, mut out)
+    let n = points.len()
+    if should_test_inside(e) && !geo.points_equal(points[0], points[n - 1]) {
+        out.push(geo.line_segment(points[n - 1], points[0]))
+    }
+}
+
+/// `getCurveShape` and `getClosedCurveShape`, flattened.
+priv fn push_path_segments(e: model.Element, scene: model.Scene, mut out: Vec<geo.LineSegment>) {
+    let ops = linear_element_outline(e)
+    let spin = rotation(linear_coords(e, ops).center(), e.angle)
+    let at = geo.pt(e.x, e.y)
+    if should_test_inside(e) {
+        if e.roundness.is_none() {
+            push_chain(geo.polygon_from_points([spin.apply(p.add(at)) for p in e.points]), mut out)
+            return
+        }
+        let loop_points = geo.points_on_bezier_curves(first_pass_controls(ops), 10.0, .Some(5.0))
+        push_chain(geo.polygon_from_points([spin.apply(p.add(at)) for p in loop_points]), mut out)
+        return
+    }
+    // The curves of a polygon that can't be hit inside form one chain.
+    let chained = e.ty is .Line && e.polygon
+    let last: Option<geo.Point> = .None
+    let from = geo.Point.ZERO
+    for op in ops {
+        match op {
+            .Move(p) => from = spin.apply(p.add(at))
+            .Cubic { c1, c2, p } => {
+                let to = spin.apply(p.add(at))
+                let points = geo.points_on_bezier_curves([from, spin.apply(c1.add(at)), spin.apply(c2.add(at)), to], 10.0)
+                if chained && last is .Some(end) { out.push(geo.line_segment(end, points[0])) }
+                push_chain(points, mut out)
+                last = .Some(points[points.len() - 1])
+                from = to
+            }
+            .Line(_) | .Quad { .. } | .Close => {}
+        }
+    }
+}
+
+/// The points of every other stroke of the outline: each is drawn twice.
+priv fn first_pass_controls(ops: [geo.Seg]) -> Vec<geo.Point> {
+    let points: Vec<geo.Point> = Vec.with_capacity(ops.len() * 2)
+    let odd = false
+    for op in ops {
+        if op is .Move(_) { odd = !odd }
+        if !odd { continue }
+        match op {
+            .Move(p) | .Line(p) => points.push(p)
+            .Cubic { c1, c2, p } => {
+                points.push(c1)
+                points.push(c2)
+                points.push(p)
+            }
+            .Quad { .. } | .Close => {}
+        }
+    }
+    points
+}
