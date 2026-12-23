@@ -22,7 +22,13 @@ priv struct Sink {
     max_x: i32 = 0
     min_y: i32 = 0
     max_y: i32 = 0
+    /// Strokes put alternate subpaths and dashes on alternate sheets, see `Cover`. The sheet is the lowest bit of an
+    /// edge's x; `keep` clears it.
+    keep: i32 = -1
+    sheet: i32 = 0
+    paired: bool = false
 }
+
 
 priv fn sink_reset(mut s: Sink, w: i32, h: i32) {
     s.edges.clear()
@@ -32,6 +38,9 @@ priv fn sink_reset(mut s: Sink, w: i32, h: i32) {
     s.max_x = std.i32.MIN
     s.min_y = std.i32.MAX
     s.max_y = std.i32.MIN
+    s.keep = -1
+    s.sheet = 0
+    s.paired = false
 }
 
 @inline(always)
@@ -55,7 +64,8 @@ priv fn push_edge(mut s: Sink, e: Edge) {
     if x_hi > s.max_x { s.max_x = x_hi }
     if y_lo < s.min_y { s.min_y = y_lo }
     if y_hi > s.max_y { s.max_y = y_hi }
-    s.edges.push(e)
+    if s.sheet != 0 { s.paired = true }
+    s.edges.push(Edge { x0: (e.x0 & s.keep) | s.sheet, y0: e.y0, x1: (e.x1 & s.keep) | s.sheet, y1: e.y1 })
 }
 
 @inline(never)
@@ -250,4 +260,16 @@ priv fn side(mut verbs: Vec<u8>, mut points: Vec<geo.Point>, corner: geo.Point, 
     points.push(corner.add(from.scale(1.0 - KAPPA)))
     points.push(corner.add(to.scale(1.0 - KAPPA)))
     points.push(corner.add(to))
+}
+
+priv fn circle_path(c: geo.Point, r: f64) -> geo.Path {
+    let k = r * KAPPA
+    let p = geo.Path.new()
+    p.move_to(c.x + r, c.y)
+    p.cubic_to(c.x + r, c.y + k, c.x + k, c.y + r, c.x, c.y + r)
+    p.cubic_to(c.x - k, c.y + r, c.x - r, c.y + k, c.x - r, c.y)
+    p.cubic_to(c.x - r, c.y - k, c.x - k, c.y - r, c.x, c.y - r)
+    p.cubic_to(c.x + k, c.y - r, c.x + r, c.y - k, c.x + r, c.y)
+    p.close()
+    p
 }

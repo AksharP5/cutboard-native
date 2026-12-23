@@ -91,7 +91,7 @@ priv fn draw_range(mut s: Scratch, r: Reads, mut dst: [u8], rows: Rows, at: Span
                 if load_cover(mut s.cover, u, m, d.area, at) {
                     resolve_solid(
                         mut dst, rows, mut s.cover, std.num.max(d.area.y0, at.top) - at.top, std.num.min(d.area.y1, at.bottom) - at.top,
-                        m.x0, m.x1, d.area.x0, d.area.x1, d.rule, d.color,
+                        m.x0, m.x1, d.area.x0, d.area.x1, d.rule, m.paired, d.color,
                     )
                 }
             }
@@ -109,7 +109,7 @@ priv fn load_cover(mut c: Cover, u: Unit, m: Mesh, area: Box, at: Span) -> bool 
     let lo = u.bins[bin].to_u64()
     let hi = u.bins[bin + 1].to_u64()
     if lo == hi { return false }
-    cover_edges(mut c, u.edges.view_of()[lo..hi], at.top << FX, std.num.max(area.y0, at.top) << FX, std.num.min(area.y1, at.bottom) << FX)
+    cover_edges(mut c, u.edges.view_of()[lo..hi], at.top << FX, std.num.max(area.y0, at.top) << FX, std.num.min(area.y1, at.bottom) << FX, m.paired)
     true
 }
 
@@ -132,11 +132,11 @@ priv fn draw_covered(mut s: Scratch, r: Reads, mut dst: [u8], rows: Rows, at: Sp
             shadow_row(mut row, r, r.frame.shadows[d.at], y, lo, hi)
             if any {
                 let hole: [u8] = s.hole.slice_mut(0, n)
-                resolve_bytes(mut hole, mut s.cover, line, m.x0, m.x1, lo, hi, .NonZero)
+                resolve_bytes(mut hole, mut s.cover, line, m.x0, m.x1, lo, hi, .NonZero, false)
                 for x in from..hi.to_u64() { if hole[x] != 0 { row[x] = div255(row[x].to_u32() * (255 - hole[x].to_u32())).to_u8() } }
             }
         } else {
-            resolve_bytes(mut row, mut s.cover, line, m.x0, m.x1, lo, hi, d.rule)
+            resolve_bytes(mut row, mut s.cover, line, m.x0, m.x1, lo, hi, d.rule, m.paired)
         }
         if mask != NONE { scale_bytes(mut row, s.masks[mask], line.to_u64() * n, lo, hi) }
         match d.paint {
@@ -178,7 +178,7 @@ priv fn build_masks(mut s: Scratch, r: Reads, at: Span, base: u64) -> u32 {
         for y in std.num.max(d.area.y0, at.top)..std.num.min(d.area.y1, at.bottom) {
             let line = (y - at.top).to_u64()
             let out: [u8] = mask.slice_mut(line * n, line * n + n)
-            if any { resolve_bytes(mut out, mut s.cover, y - at.top, m.x0, m.x1, d.area.x0, d.area.x1, d.rule) } else { set_bytes(mut out, d.area.x0.to_u64(), d.area.x1.to_u64(), 0) }
+            if any { resolve_bytes(mut out, mut s.cover, y - at.top, m.x0, m.x1, d.area.x0, d.area.x1, d.rule, false) } else { set_bytes(mut out, d.area.x0.to_u64(), d.area.x1.to_u64(), 0) }
             if !d.aa { for x in d.area.x0.to_u64()..d.area.x1.to_u64() { out[x] = if out[x] >= 128 { 255 } else { 0 } } }
             if i > base { scale_bytes(mut out, s.masks[i - 1], line * n, d.area.x0, d.area.x1) }
         }

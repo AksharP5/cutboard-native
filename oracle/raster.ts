@@ -37,6 +37,20 @@ const pictures = IMAGES.map(([w, h, at]) => {
   return canvas;
 });
 
+/** The blur CSS and Canvas2D ask for. Skia's own is three box blurs whose size is off by up to a tenth. */
+function gaussian(src: Float64Array, side: number, sigma: number) {
+  if (sigma === 0) return src;
+  const reach = Math.ceil(sigma * 4);
+  const kernel = Array.from({ length: 2 * reach + 1 }, (_, i) => Math.exp(-((i - reach) ** 2) / (2 * sigma * sigma)));
+  const sum = kernel.reduce((a, b) => a + b);
+  const pass = (from: Float64Array, step: number, along: (i: number) => number) => from.map((_, i) => {
+    let out = 0;
+    for (let k = -reach; k <= reach; k++) if (along(i) + k >= 0 && along(i) + k < side) out += (from[i + k * step]! * kernel[k + reach]!) / sum;
+    return out;
+  });
+  return pass(pass(src, 1, (i) => i % side), side, (i) => Math.floor(i / side));
+}
+
 /** `M x y L x y Q .. C .. Z` as numbers. */
 class Outline {
   segs: number[][] = [];
@@ -48,6 +62,22 @@ class Outline {
   poly(points: number[][], close = true) {
     points.forEach(([x, y], i) => (i ? this.L(x!, y!) : this.M(x!, y!)));
     return close ? this.Z() : this;
+  }
+  /** The same outline with every curve as 200 lines. Skia measures curves in half-pixel steps, which moves its dashes. */
+  flat() {
+    const out = new Outline();
+    let x = 0, y = 0;
+    for (const seg of this.segs) {
+      const [verb, ...n] = seg;
+      if (verb! < 2 || verb === 4) out.segs.push(seg);
+      else {
+        const c = verb === 3 ? n : [x + ((n[0]! - x) * 2) / 3, y + ((n[1]! - y) * 2) / 3, n[2]! + ((n[0]! - n[2]!) * 2) / 3, n[3]! + ((n[1]! - n[3]!) * 2) / 3, n[2]!, n[3]!];
+        const at = (t: number, i: number, from: number) => (1 - t) ** 3 * from + 3 * (1 - t) ** 2 * t * c[i]! + 3 * (1 - t) * t * t * c[i + 2]! + t ** 3 * c[i + 4]!;
+        for (let i = 1; i <= 200; i++) out.L(at(i / 200, 0, x), at(i / 200, 1, y));
+      }
+      if (verb !== 4) [x, y] = n.slice(-2) as [number, number];
+    }
+    return out;
   }
   trace(ctx: SKRSContext2D) {
     ctx.beginPath();
@@ -69,7 +99,9 @@ class Scene {
   canvas = createCanvas(SIZE, SIZE);
   ctx = this.canvas.getContext("2d");
   scopes: ({ saved: true } | { layer: Canvas; below: SKRSContext2D; opacity: number; blend: number })[] = [];
-  constructor(background: RGBA | null) {
+  /** `zoom` draws everything that many times larger, to be averaged down. */
+  constructor(background: RGBA | null, zoom = 1) {
+    if (zoom > 1) { this.canvas = createCanvas(SIZE * zoom, SIZE * zoom); this.ctx = this.canvas.getContext("2d"); this.ctx.scale(zoom, zoom); }
     if (background) { this.ctx.fillStyle = css(background); this.ctx.fillRect(0, 0, SIZE, SIZE); }
   }
   style(s: Style, c: RGBA) {
@@ -85,7 +117,7 @@ class Scene {
   }
   stroke(p: Outline, s: Style, c: RGBA) {
     this.nums.push(STROKE, ...this.style(s, c), ...p.nums);
-    p.trace(this.ctx); this.ctx.stroke();
+    (s.dash?.length ? p.flat() : p).trace(this.ctx); this.ctx.stroke();
     return this;
   }
   rect([x1, y1, x2, y2]: Box, c: RGBA) {
@@ -106,7 +138,12 @@ class Scene {
   }
   strokeRrect(b: Box, r: Box, s: Style, c: RGBA) {
     this.nums.push(STROKE_RRECT, ...b, ...r, ...this.style(s, c));
-    this.round(b, r); this.ctx.stroke();
+    // Skia starts at another corner than the specification of `roundRect()` says, which shows in dashes.
+    const [x1, y1, x2, y2] = b, [tl, tr, br, bl] = r, k = Math.PI / 2;
+    this.ctx.beginPath(); this.ctx.moveTo(x1 + tl, y1);
+    this.ctx.arc(x2 - tr, y1 + tr, tr, -k, 0); this.ctx.arc(x2 - br, y2 - br, br, 0, k);
+    this.ctx.arc(x1 + bl, y2 - bl, bl, k, 2 * k); this.ctx.arc(x1 + tl, y1 + tl, tl, 2 * k, 3 * k);
+    this.ctx.closePath(); this.ctx.stroke();
     return this;
   }
   circle(x: number, y: number, r: number, c: RGBA) {
@@ -122,7 +159,7 @@ class Scene {
   image(id: number, [sx1, sy1, sx2, sy2]: Box, [x1, y1, x2, y2]: Box, alpha = 1, smooth = true) {
     this.nums.push(IMAGE, id, sx1, sy1, sx2, sy2, x1, y1, x2, y2, alpha, smooth ? 1 : 0);
     this.ctx.save();
-    this.ctx.globalAlpha = alpha; this.ctx.imageSmoothingEnabled = smooth; this.ctx.imageSmoothingQuality = "high";
+    this.ctx.globalAlpha = alpha; this.ctx.imageSmoothingEnabled = smooth; this.ctx.imageSmoothingQuality = "medium";
     this.ctx.drawImage(pictures[id]!, sx1, sy1, sx2 - sx1, sy2 - sy1, x1, y1, x2 - x1, y2 - y1);
     this.ctx.restore();
     return this;
@@ -136,13 +173,19 @@ class Scene {
   }
   shadow(b: Box, r: Box, sigma: number, dx: number, dy: number, spread: number, c: RGBA) {
     this.nums.push(SHADOW, ...b, ...r, sigma, dx, dy, spread, ...c);
-    const far = 4 * SIZE;
+    const pad = 64, side = SIZE + 2 * pad;
+    const shape = createCanvas(side, side), g = shape.getContext("2d");
+    g.translate(pad, pad); g.beginPath();
+    g.roundRect(b[0] - spread + dx, b[1] - spread + dy, b[2] - b[0] + 2 * spread, b[3] - b[1] + 2 * spread, r.map((v) => (v > 0 ? v + spread : 0)));
+    g.fill();
+    const data = g.getImageData(0, 0, side, side);
+    const blurred = gaussian(Float64Array.from({ length: side * side }, (_, i) => data.data[i * 4 + 3]!), side, sigma);
+    for (let i = 0; i < side * side; i++) data.data.set([c[0], c[1], c[2], (blurred[i]! * c[3]) / 255], i * 4);
+    g.putImageData(data, 0, 0);
     const ctx = this.ctx;
     ctx.save();
-    ctx.beginPath(); ctx.rect(-far, -far, far * 3, far * 3); ctx.roundRect(b[0], b[1], b[2] - b[0], b[3] - b[1], r); ctx.clip("evenodd");
-    ctx.shadowBlur = sigma * 2; ctx.shadowColor = css(c); ctx.shadowOffsetX = far; ctx.fillStyle = "#000";
-    const g: Box = [b[0] - spread + dx - far, b[1] - spread + dy, b[2] + spread + dx - far, b[3] + spread + dy];
-    this.round(g, r.map((v) => (v > 0 ? v + spread : 0)) as Box); ctx.fill();
+    ctx.beginPath(); ctx.rect(-SIZE, -SIZE, SIZE * 3, SIZE * 3); ctx.roundRect(b[0], b[1], b[2] - b[0], b[3] - b[1], r); ctx.clip("evenodd");
+    ctx.drawImage(shape, -pad, -pad);
     ctx.restore();
     return this;
   }
@@ -178,6 +221,13 @@ class Scene {
     if ("saved" in top) { this.ctx.restore(); return this; }
     this.ctx = top.below;
     this.ctx.save(); this.ctx.resetTransform(); this.ctx.globalAlpha = top.opacity; this.ctx.globalCompositeOperation = BLENDS[top.blend]!;
+    if (BLENDS[top.blend] === "destination-out") {
+      // This binding applies the opacity twice here, so it is multiplied into the layer instead.
+      this.ctx.globalAlpha = 1;
+      const faded = createCanvas(SIZE, SIZE), over = faded.getContext("2d");
+      over.globalAlpha = top.opacity; over.drawImage(top.layer, 0, 0);
+      top.layer = faded;
+    }
     this.ctx.drawImage(top.layer, 0, 0); this.ctx.restore();
     return this;
   }
@@ -186,12 +236,19 @@ class Scene {
 const cases: { name: string; background: RGBA | null; nums: number[] }[] = [];
 const sheet: Buffer[] = [];
 const WHITE: RGBA = [255, 255, 255, 255];
-function scene(name: string, draw: (s: Scene) => unknown, background: RGBA | null = WHITE) {
-  const s = new Scene(background);
+function scene(name: string, draw: (s: Scene) => unknown, background: RGBA | null = WHITE, zoom = 1) {
+  const s = new Scene(background, zoom);
   draw(s);
   if (s.scopes.length) throw new Error(`${name}: ${s.scopes.length} scopes left open`);
   cases.push({ name, background, nums: s.nums });
-  const straight = s.canvas.getContext("2d").getImageData(0, 0, SIZE, SIZE).data;
+  const large = s.canvas.getContext("2d").getImageData(0, 0, SIZE * zoom, SIZE * zoom).data;
+  // Zoomed scenes are opaque, so averaging without premultiplying is exact.
+  const straight = zoom === 1 ? large : Float64Array.from({ length: SIZE * SIZE * 4 }, (_, i) => {
+    const c = i % 4, x = ((i >> 2) % SIZE) * zoom, y = Math.floor((i >> 2) / SIZE) * zoom;
+    let sum = 0;
+    for (let v = 0; v < zoom; v++) for (let u = 0; u < zoom; u++) sum += large[((y + v) * SIZE * zoom + x + u) * 4 + c]!;
+    return sum / zoom ** 2;
+  });
   const out = Buffer.alloc(straight.length);
   for (let i = 0; i < straight.length; i += 4) {
     const a = straight[i + 3]!;
@@ -230,8 +287,8 @@ const zigzag = path().M(14, 80).L(30, 18).L(46, 80).L(82, 22).L(66, 84);
 for (const cap of [0, 1, 2]) for (const join of [0, 1, 2]) scene(`zigzag ${CAPS[cap]} ${JOINS[join]}`, (s) => s.stroke(zigzag, { width: 10, cap, join }, [40, 40, 40, 140]));
 scene("miter limits", (s) => { for (const [i, miter] of [1, 2, 4, 10].entries()) s.stroke(path().M(10 + i * 22, 85).L(18 + i * 22, 25).L(26 + i * 22, 85), { width: 5, miter }, BLACK); });
 scene("closed joins", (s) => s.stroke(path().poly([[14, 14], [80, 20], [46, 80]]), { width: 9 }, BLUE).stroke(path().poly([[34, 32], [58, 34], [46, 56]]), { width: 5, join: 1 }, RED));
-scene("widths", (s) => { for (let i = 0; i < 12; i++) s.stroke(path().M(4, 5 + i * 7.6).L(92, 8 + i * 7.6), { width: 0.1 + i * 0.4 }, BLACK); });
-scene("hairline fan", (s) => { for (let i = 0; i <= 16; i++) s.stroke(path().M(3, 3).L(3 + 90 * Math.cos((i * Math.PI) / 32), 3 + 90 * Math.sin((i * Math.PI) / 32)), { width: 0.5 }, BLACK); });
+scene("widths", (s) => { for (let i = 0; i < 12; i++) s.stroke(path().M(4, 5 + i * 7.6).L(92, 8 + i * 7.6), { width: 0.1 + i * 0.4 }, BLACK); }, WHITE, 8);
+scene("hairline fan", (s) => { for (let i = 0; i <= 16; i++) s.stroke(path().M(3, 3).L(3 + 90 * Math.cos((i * Math.PI) / 32), 3 + 90 * Math.sin((i * Math.PI) / 32)), { width: 0.5 }, BLACK); }, WHITE, 8);
 scene("pixel lines", (s) => { for (let i = 0; i < 6; i++) s.stroke(path().M(8 + i * 14, 6).L(8 + i * 14, 88), { width: 1 }, BLACK).stroke(path().M(6, 8.5 + i * 14).L(88, 8.5 + i * 14), { width: 1 }, RED); });
 scene("curve strokes", (s) => s.stroke(path().M(8, 60).C(20, -30, 60, 140, 88, 20), { width: 7, cap: 1 }, BLUE).stroke(path().M(8, 88).Q(48, 40, 88, 88), { width: 1.5 }, BLACK));
 scene("thick tight curve", (s) => s.stroke(path().M(20, 70).C(44, 10, 52, 10, 76, 70), { width: 26 }, GREEN).stroke(path().M(40, 60).C(47, 20, 49, 20, 56, 60), { width: 14, cap: 1 }, GLASS));
@@ -245,6 +302,22 @@ scene("stroke rects", (s) => s.strokeRect([10.5, 10.5, 50.5, 40.5], { width: 1 }
 scene("stroke rounded", (s) => s.strokeRrect([8, 8, 88, 44], [12, 4, 20, 0], { width: 3 }, BLACK).strokeRrect([12, 54, 60, 88], [9, 9, 9, 9], { width: 6, dash: [9, 5] }, RED).strokeCircle(76, 70, 14, { width: 2 }, BLUE));
 scene("skewed stroke", (s) => s.transform([2, 0.3, 0.8, 0.5, -20, 20]).stroke(path().M(20, 10).L(40, 40).L(30, 80), { width: 8, cap: 1, join: 1 }, BLUE).strokeCircle(26, 60, 10, { width: 3, dash: [6, 4] }, RED).pop());
 scene("flipped stroke", (s) => s.transform([-1, 0, 0, 1, 96, 0]).stroke(zigzag, { width: 7, cap: 1 }, GREEN).stroke(path().M(10, 90).C(40, 40, 60, 90, 90, 60), { width: 5 }, BLACK).pop());
+const sketch = rng(5);
+// The two passes of a sketched line, one after the other in the same path.
+const doubled = (out: Outline, x1: number, y1: number, x2: number, y2: number, rough: number) => {
+  const off = () => sketch.range(-rough, rough);
+  for (let k = 0; k < 2; k++) {
+    const mx = x1 + (x2 - x1) * 0.6 + off(), my = y1 + (y2 - y1) * 0.6 + off();
+    out.M(x1 + off(), y1 + off()).C(mx, my, mx + off(), my + off(), x2 + off(), y2 + off());
+  }
+  return out;
+};
+for (const rough of [0, 0.4, 1.2, 2]) for (const width of [1, 2.5]) scene(`sketched box ${rough} ${width}`, (s) => {
+  const out = path(), at = [[12, 16], [84, 10], [78, 82], [15, 70]] as const;
+  for (let i = 0; i < 4; i++) doubled(out, ...at[i]!, ...at[(i + 1) % 4]!, rough);
+  for (let i = 0; i < 9; i++) doubled(out, 20 + i * 6, 65 - i * 1.3, 32 + i * 6, 20 + i * 0.7, rough);
+  s.stroke(out, { width }, BLACK);
+}, WHITE, 8);
 scene("huge stroke", (s) => s.stroke(path().M(-1e6, -1e6 + 20).L(1e6, 1e6 + 20), { width: 9 }, BLUE).stroke(path().M(-5e4, 60).C(-1e4, 200, 1e4, -100, 5e4, 60), { width: 5 }, RED));
 scene("wide stroke", (s) => s.stroke(path().M(-100, 48).L(200, 60), { width: 60 }, PINK).stroke(path().M(48, 200).L(48, 80).L(300, 80), { width: 40, join: 1 }, GLASS));
 
@@ -252,7 +325,8 @@ scene("wide stroke", (s) => s.stroke(path().M(-100, 48).L(200, 60), { width: 60 
 const wave = path().M(6, 30).C(30, -10, 60, 80, 90, 30);
 scene("dash butt", (s) => s.stroke(wave, { width: 4, dash: [10, 6] }, BLACK).stroke(path().M(6, 70).L(90, 76), { width: 4, dash: [3, 3] }, RED));
 scene("dash round", (s) => s.stroke(wave, { width: 5, cap: 1, dash: [8, 9] }, BLUE).stroke(path().M(6, 70).L(90, 76), { width: 5, cap: 1, dash: [1.5, 8] }, RED));
-scene("dash dots", (s) => s.stroke(path().M(8, 20).L(90, 20), { width: 6, cap: 1, dash: [0, 10] }, RED).stroke(path().M(8, 48).L(90, 60), { width: 6, cap: 2, dash: [0, 12] }, BLUE));
+scene("dash dots", (s) => s.stroke(path().M(8, 20).L(90, 20), { width: 6, cap: 1, dash: [0, 10] }, RED).stroke(path().M(8, 48).L(90, 60), { width: 6, cap: 2, dash: [0.01, 12] }, BLUE));
+scene("dash zero length", (s) => { for (const cap of [0, 1, 2]) s.stroke(path().M(20 + cap * 26, 20).L(20 + cap * 26, 20), { width: 14, cap, dash: [6, 4] }, RED).stroke(path().M(20 + cap * 26, 50).Z(), { width: 14, cap, dash: [6, 4] }, BLUE); s.rotate(0.5).stroke(path().M(48, 70).L(48, 70), { width: 14, cap: 2 }, BLACK).pop(); });
 scene("dash odd", (s) => s.stroke(path().M(6, 20).L(90, 20), { width: 5, dash: [10, 4, 2] }, BLACK).stroke(path().M(6, 40).L(90, 40), { width: 5, dash: [7] }, BLUE));
 scene("dash offset", (s) => { for (let i = 0; i < 8; i++) s.stroke(path().M(6, 8 + i * 11).L(90, 8 + i * 11), { width: 4, dash: [12, 7, 3, 7], offset: i * 5 - 12 }, BLACK); });
 scene("dash corners", (s) => s.stroke(path().poly([[12, 12], [84, 12], [84, 84], [12, 84]]), { width: 8, dash: [30, 11] }, BLUE));
@@ -268,7 +342,7 @@ scene("zoomed", (s) => s.transform([12, 0, 0, 12, -40, -30]).stroke(path().M(4, 
 scene("nested transforms", (s) => s.translate(48, 48).transform([0.6, 0, 0, 0.6, 0, 0]).rotate(0.7, 0, 0).rect([-40, -40, 40, 40], BLUE).translate(10, 0).circle(0, 0, 20, WHITE).pop().pop().pop().pop());
 
 // Clips
-scene("clip rect", (s) => s.clip(path().poly([[20, 20], [70, 20], [70, 70], [20, 70]])).fill(star(48, 48, 46), RED).pop().stroke(path().M(0, 0).L(96, 96), {}, BLACK));
+scene("clip rect", (s) => s.clip(path().poly([[20, 20], [70, 20], [70, 70], [20, 70]])).fill(star(48, 48, 46), RED).pop().stroke(path().M(0, 0).L(96, 96), { width: 3 }, BLACK));
 scene("clip fractional", (s) => s.clipRound([20.4, 20.7, 70.2, 71.5], [0, 0, 0, 0]).rect([0, 0, 96, 96], BLUE).pop());
 scene("clip rounded", (s) => s.clipRound([12, 12, 84, 84], [20, 20, 20, 20]).rect([0, 0, 96, 50], PINK).stroke(zigzag, { width: 12 }, BLUE).pop());
 scene("clip circle path", (s) => s.clip(path().M(48, 8).C(100, 8, 100, 88, 48, 88).C(-4, 88, -4, 8, 48, 8).Z()).rect([10, 10, 86, 40], RED).circle(48, 70, 30, GREEN).pop());
@@ -299,8 +373,8 @@ scene("image down half", (s) => s.image(1, [0, 0, 200, 150], [0, 10, 96, 82]));
 scene("image down far", (s) => s.image(1, [0, 0, 200, 150], [10, 10, 50, 40]).image(1, [0, 0, 200, 150], [60, 10, 80, 25]));
 scene("image fractional", (s) => s.image(0, [0, 0, 64, 48], [10.4, 20.3, 74.4, 68.3]));
 scene("image rotated", (s) => s.rotate(0.45).image(0, [0, 0, 64, 48], [16, 24, 80, 72]).pop());
-scene("image rotated small", (s) => s.rotate(-0.8).image(1, [0, 0, 200, 150], [20, 28, 73, 68]).pop());
-scene("image flipped", (s) => s.transform([-1, 0, 0, 1, 96, 0]).image(0, [0, 0, 64, 48], [10, 20, 74, 68]).pop().transform([1, 0, 0, -1, 0, 96]).image(1, [0, 0, 100, 100], [0, 0, 30, 30]).pop());
+scene("image rotated small", (s) => s.rotate(-0.8).image(1, [0, 0, 200, 150], [20, 28, 73, 68]).pop(), WHITE, 8);
+scene("image flipped", (s) => s.transform([-1, 0, 0, 1, 96, 0]).image(0, [0, 0, 64, 48], [10, 20, 74, 68]).pop().transform([1, 0, 0, -1, 0, 96]).image(1, [0, 0, 100, 100], [0, 0, 30, 30]).pop(), WHITE, 8);
 scene("image faded", (s) => s.rect([0, 0, 96, 48], BLUE).image(1, [0, 0, 200, 150], [8, 8, 88, 68], 0.4));
 scene("image clipped", (s) => s.clipRound([12, 12, 80, 70], [18, 18, 18, 18]).image(0, [0, 0, 64, 48], [8, 8, 88, 74]).pop());
 
@@ -326,12 +400,12 @@ const blob = () => {
   }
   return p;
 };
-for (let i = 0; i < 24; i++) scene(`random fill ${i}`, (s) => s.fill(blob(), color(), r.int(0, 1)).fill(blob(), color(), r.int(0, 1)));
+for (let i = 0; i < 24; i++) scene(`random fill ${i}`, (s) => s.fill(blob(), color(), r.int(0, 1)).fill(blob(), color(), r.int(0, 1)), WHITE, i % 2 ? 8 : 1);
 for (let i = 0; i < 36; i++) {
   scene(`random stroke ${i}`, (s) => {
     const dash = r.next() < 0.4 ? Array.from({ length: r.int(1, 4) }, () => r.range(1, 20)) : [];
     s.rotate(r.range(0, 6)).stroke(blob(), { width: r.pick([0.5, 1, 2, 4, 9, 20]), cap: r.int(0, 2), join: r.int(0, 2), miter: r.pick([2, 10]), dash, offset: r.range(-20, 20) }, color()).pop();
-  });
+  }, WHITE, i % 2 ? 8 : 1);
 }
 
 writeFixture("raster", "scenes", cases);

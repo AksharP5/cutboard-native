@@ -2,7 +2,12 @@
 /// winding-weighted coverage of every pixel. Cells are grouped in blocks of 8 and only touched blocks are read back.
 namespace raster
 
-/// `cells` holds `BAND` rows of `stride`, `marks` one byte per block of 8 cells. Both are zero between shapes.
+/// `cells` holds two sheets of `BAND` rows of `stride`, `marks` one byte per block of 8 cells of either sheet. Both
+/// are zero between shapes.
+///
+/// Two parts of a stroke that both cover a third of a pixel would add up to two thirds even when they cover the same
+/// third, which is what the doubled lines of a sketch do all along their sides. Sketches alternate between the two
+/// passes, so alternate parts go on separate sheets and the larger coverage wins.
 priv struct Cover {
     cells: Vec<i32> = []
     marks: Vec<u8> = []
@@ -14,8 +19,8 @@ priv fn cover_reserve(mut c: Cover, w: i32) {
     let stride = (w.to_u64() + 2 + 63) / 64 * 64
     let n = stride * BAND.to_u64()
     c.stride = stride
-    if c.cells.len() < n {
-        c.cells = Vec.filled<i32>(n, 0)
+    if c.marks.len() < n / 8 {
+        c.cells = Vec.filled<i32>(n * 2, 0)
         c.marks = Vec.filled<u8>(n / 8, 0)
     }
 }
@@ -161,11 +166,18 @@ priv fn take_block(mut cells: [i32], at: u64, carry: i32) -> simd<i32, 8> {
 }
 
 /// Adds every edge to the band whose first row is at `base`, limited to `top..bottom`.
-priv fn cover_edges(mut c: Cover, edges: [Edge], base: i32, top: i32, bottom: i32) {
-    let n = c.cells.len()
+priv fn cover_edges(mut c: Cover, edges: [Edge], base: i32, top: i32, bottom: i32, paired: bool) {
+    let n = c.cells.len() / 2
     let stride = c.stride
     let marks: [u8] = c.marks.slice_mut(0, n / 8)
-    for e in edges { add_edge(mut c.cells.slice_mut(0, n), mut marks, stride, e, base, top, bottom) }
+    if !paired {
+        for e in edges { add_edge(mut c.cells.slice_mut(0, n), mut marks, stride, e, base, top, bottom) }
+        return
+    }
+    for e in edges {
+        let from = (e.x0 & 1).to_u64() * n
+        add_edge(mut c.cells.slice_mut(from, from + n), mut marks, stride, e, base, top, bottom)
+    }
 }
 
 /// The word of marks at `at`, which is zeroed.
@@ -180,11 +192,12 @@ priv fn take_marks(mut marks: [u8], at: u64) -> u64 {
 /// pixels outside `lo..hi` are left alone. `dst` starts at row 0 of the band.
 @overflow(wrap)
 priv fn resolve_solid(
-    mut dst: [u8], rows: Rows, mut c: Cover, from: i32, to: i32, x0: i32, x1: i32, lo: i32, hi: i32, rule: Rule, src: u32,
+    mut dst: [u8], rows: Rows, mut c: Cover, from: i32, to: i32, x0: i32, x1: i32, lo: i32, hi: i32, rule: Rule, paired: bool,
+    src: u32,
 ) {
-    let n = c.cells.len()
+    let n = c.cells.len() / 2
     let stride = c.stride
-    let cells: [i32] = c.cells.slice_mut(0, n)
+    let cells: [i32] = c.cells.slice_mut(0, n * 2)
     let marks: [u8] = c.marks.slice_mut(0, n / 8)
     let word0 = (x0 >> 6).to_u64()
     let word1 = std.num.min(((x1 + 63) >> 6).to_u64(), stride / 64)
@@ -197,6 +210,7 @@ priv fn resolve_solid(
         let row = y * stride
         let out = y * rows.stride + rows.x0 * 4
         let carry: i32 = 0
+        let carry_b: i32 = 0
         let run: u32 = 0
         let pos = left
         for w in word0..word1 {
@@ -212,6 +226,12 @@ priv fn resolve_solid(
                 carry = sums.lane(7)
                 run = alpha1(carry, rule)
                 let a = alpha8(sums, rule)
+                if paired {
+                    let sums_b = take_block(mut cells, n + row + x, carry_b)
+                    carry_b = sums_b.lane(7)
+                    run = std.num.max(run, alpha1(carry_b, rule))
+                    a = a.max(alpha8(sums_b, rule))
+                }
                 pos = x + 8
                 if x >= left && pos <= right {
                     let at = out + x * 4
@@ -244,13 +264,14 @@ priv fn resolve_solid(
 /// Writes the coverage of band row `y` as bytes into `out[lo..hi]` (whole blocks around it may be written too).
 /// `out` has at least `stride` bytes.
 @overflow(wrap)
-priv fn resolve_bytes(mut out: [u8], mut c: Cover, y: i32, x0: i32, x1: i32, lo: i32, hi: i32, rule: Rule) {
-    let n = c.cells.len()
+priv fn resolve_bytes(mut out: [u8], mut c: Cover, y: i32, x0: i32, x1: i32, lo: i32, hi: i32, rule: Rule, paired: bool) {
+    let n = c.cells.len() / 2
     let stride = c.stride
-    let cells: [i32] = c.cells.slice_mut(0, n)
+    let cells: [i32] = c.cells.slice_mut(0, n * 2)
     let marks: [u8] = c.marks.slice_mut(0, n / 8)
     let row = y.to_u64() * stride
     let carry: i32 = 0
+    let carry_b: i32 = 0
     let run: u32 = 0
     let pos = lo.to_u64()
     let right = hi.to_u64()
@@ -263,7 +284,14 @@ priv fn resolve_bytes(mut out: [u8], mut c: Cover, y: i32, x0: i32, x1: i32, lo:
             let sums = take_block(mut cells, row + x, carry)
             carry = sums.lane(7)
             run = alpha1(carry, rule)
-            let a = alpha8(sums, rule).to_array()
+            let a8 = alpha8(sums, rule)
+            if paired {
+                let sums_b = take_block(mut cells, n + row + x, carry_b)
+                carry_b = sums_b.lane(7)
+                run = std.num.max(run, alpha1(carry_b, rule))
+                a8 = a8.max(alpha8(sums_b, rule))
+            }
+            let a = a8.to_array()
             std.bytes.store_u32_le_slice(mut out, x, a[0] | (a[1] << 8) | (a[2] << 16) | (a[3] << 24))
             std.bytes.store_u32_le_slice(mut out, x + 4, a[4] | (a[5] << 8) | (a[6] << 16) | (a[7] << 24))
             if x + 8 > pos { pos = x + 8 }
