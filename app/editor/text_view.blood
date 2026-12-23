@@ -1,0 +1,271 @@
+/// Where the text being edited is on screen: its lines, the caret and the selection, how wide it may get between the
+/// panels, and the view following the caret. Port of the geometry in `App.text.ts` and `wysiwyg/textWysiwyg.tsx`.
+///
+/// The edited text itself is drawn by whoever draws the scene: what is typed, and what an input method is composing,
+/// is in the element at once. `Editor.text_editor_view` has what goes on top.
+namespace editor
+
+/// The panels a text is kept clear of, in pixels from the canvas's top left corner. `.None` for one that is not shown.
+@derive(Copy, Eq, Show)
+pub struct SidePanels {
+    pub sidebar: Option<geo.Bounds> = .None
+    pub stats: Option<geo.Bounds> = .None
+    /// The full styles panel: where it is or, while nothing is selected, would be. Not the compact one.
+    pub styles: Option<geo.Bounds> = .None
+}
+
+/// Where the lines of the text are: its box in the scene before it is turned about its middle.
+@derive(Copy)
+priv struct TextBox {
+    x: f64 = 0.0
+    y: f64 = 0.0
+    width: f64 = 0.0
+    height: f64 = 0.0
+    angle: f64 = 0.0
+    line: f64 = 20.0
+}
+
+priv fn TextBox.center(b: TextBox) -> geo.Point { geo.pt(b.x + b.width / 2.0, b.y + b.height / 2.0) }
+
+/// A point of the scene as a point of the box, from its top left.
+priv fn TextBox.inside(b: TextBox, p: geo.Point) -> geo.Point {
+    let q = geo.point_rotate_rads(p, b.center(), -b.angle)
+    geo.pt(q.x - b.x, q.y - b.y)
+}
+
+/// What to draw over the text that is edited, in the scene. Everything is in the axes of the text, which is turned by
+/// `angle` about `center`.
+pub struct TextEditorView {
+    pub element: str
+    pub center: geo.Point
+    pub angle: f64
+    /// Behind the text, in the colour of selections.
+    pub selection: Vec<geo.Bounds>
+    /// Lines below what an input method is composing, one unit thick.
+    pub preedit: Vec<geo.Bounds>
+    /// Below the clause being converted: twice as thick.
+    pub preedit_clause: Vec<geo.Bounds>
+    /// `.None` while something is selected.
+    pub caret: Option<geo.Bounds>
+    /// The caret is on for half a second from this time in milliseconds, then off for half a second, and so on.
+    pub caret_since: f64
+}
+
+/// How long the caret is on, and then off, in milliseconds.
+pub const CARET_BLINK: f64 = 500.0
+
+/// How far past the edge the view goes when it follows the caret, in screen pixels.
+pub const CARET_FOLLOW_PADDING: f64 = 5.0
+
+/// `getTextViewportOffsets`: the edges of the part of the canvas that a typed or pasted text is kept within. The stats
+/// panel is short, and only counts for a text beside it.
+pub fn text_viewport_offsets(e: Editor, bounds: Option<geo.Bounds>) -> model.Offsets {
+    let pad = model.TEXT_VIEWPORT_PADDING
+    let left: f64 = 0.0
+    let right: f64 = 0.0
+    let panels = e.ui.panels
+    let beside: Option<geo.Bounds> = .None
+    if panels.stats is .Some(p) && bounds is .Some(b) {
+        let top = (b.y1 + e.state.scroll_y) * e.state.zoom
+        let bottom = (b.y2 + e.state.scroll_y) * e.state.zoom
+        if top < p.y2 + pad && bottom > p.y1 - pad { beside = .Some(p) }
+    }
+    for panel in [panels.sidebar, beside, if e.state.zen_mode_enabled { .None } else { panels.styles }] {
+        let .Some(p) = panel else { continue }
+        if (p.x1 + p.x2) / 2.0 < e.state.width / 2.0 { left = geo.js.max(left, p.x2) } else { right = geo.js.max(right, e.state.width - p.x1) }
+    }
+    model.Offsets { top: pad, right: right + pad, bottom: pad, left: left + pad }
+}
+
+/// `getMaxTextWidth`: the widest a text grows by itself, in the scene.
+pub fn max_text_width(e: Editor, offsets: model.Offsets) -> f64 {
+    let zoom = e.state.zoom
+    let view = e.state.width - offsets.left - offsets.right
+    let most = if zoom < 1.0 { geo.js.min(model.TEXT_MAX_WRAP_WIDTH / zoom, model.TEXT_MAX_WRAP_WIDTH_ZOOMED_OUT) } else { model.TEXT_MAX_WRAP_WIDTH }
+    geo.js.min(if view > 0.0 { view / zoom } else { std.f64.INFINITY }, most)
+}
+
+/// Lays out what the field shows in the box of the element, line by line as the canvas draws it.
+priv fn set_text_lines(mut e: Editor, i: u64) {
+    let x = e.scene.elements[i]
+    let container = e.container_position(i)
+    let angle = shape.get_text_element_angle(x, if container is .Some(c) { e.scene.elements.get_view(c) } else { .None })
+    let wrap_at = if container is .Some(c) {
+        let around = e.scene.elements[c]
+        if around.ty is .StickyNote { geo.js.max(around.width - model.STICKY_NOTE_PADDING * 2.0, 1.0) } else { shape.get_bound_text_max_width(around, x.font_size) }
+    } else if x.auto_resize { std.f64.INFINITY } else { x.width }
+    let line = typeface.get_line_height_in_px(x.font_size, x.line_height)
+    let ratio = match x.text_align {
+        .Left => 0.0
+        .Center => 0.5
+        .Right => 1.0
+    }
+    let width = x.width
+    let is_rtl = typeface.is_rtl(x.text)
+    e.text_editor.box = TextBox { x: x.x, y: x.y, width, height: x.height, angle, line }
+    let font = e.fonts.font(e.scene.elements[i].font_family, e.scene.elements[i].font_size)
+
+    let (text, _, _) = e.text_editor.field.shown()
+    let lines: Vec<widget.SetLine> = []
+    for w in typeface.get_wrapped_text_lines(mut e.fonts, text, font, wrap_at) {
+        let layout = typeface.layout_line(mut e.fonts, text[w.start..w.end], font, is_rtl)
+        // From the start of the box, so that a line below another is where it looks to be.
+        let lead = (width - layout.width) * ratio
+        for g in mut layout.graphemes {
+            g.left += lead
+            g.right += lead
+        }
+        if layout.graphemes.is_empty() { layout.graphemes.push(typeface.Grapheme { start: 0, end: 0, left: lead, right: lead, is_rtl }) }
+        lines.push(widget.SetLine { from: w.start, to: w.end, layout: move layout })
+    }
+    e.text_editor.field.lines = move lines
+    e.text_editor.field.setting.line = line
+}
+
+/// The offset in the text nearest to a point of the scene, and how far from the left of the text the point is.
+priv fn text_point(e: Editor, p: geo.Point) -> Option<(u64, f64)> {
+    if e.text_editor.field.lines.is_empty() { return .None }
+    let at = e.text_editor.box.inside(p)
+    .Some((e.text_editor.field.offset_at(at.x, at.y), at.x))
+}
+
+/// The point is on the text being edited, or on the room its caret needs around it.
+priv fn is_over_edited_text(e: Editor, p: geo.Point) -> bool {
+    if !e.text_editor.is_open { return false }
+    let b = e.text_editor.box
+    let at = b.inside(p)
+    // Upstream's text area is a whole number of pixels wide and 5% higher than the text.
+    let slack = b.width.ceil() - b.width
+    let before = if e.text_editor.field.lines.is_empty() { 0.0 } else { slack * lead_ratio(e) }
+    at.x >= -before && at.x <= b.width + slack - before && at.y >= 0.0 && at.y <= b.height * 1.05
+}
+
+priv fn lead_ratio(e: Editor) -> f64 {
+    let i = edited_text(e) ?? return 0.0
+    match e.scene.elements[i].text_align {
+        .Left => 0.0
+        .Center => 0.5
+        .Right => 1.0
+    }
+}
+
+/// The caret in the axes of the text, as high as its line.
+priv fn caret_box(e: Editor) -> geo.Bounds {
+    let b = e.text_editor.box
+    let (line, x) = e.text_editor.field.place_of(e.text_editor.field.caret())
+    let width = geo.js.max(1.0, 1.0 / e.state.zoom)
+    geo.Bounds { x1: b.x + x, y1: b.y + line.to_f64() * b.line, x2: b.x + x + width, y2: b.y + (line + 1).to_f64() * b.line }
+}
+
+/// What to draw over the text that is edited. `.None` while there is none.
+pub fn Editor.text_editor_view(e: Editor) -> Option<TextEditorView> {
+    if !e.text_editor.is_open { return .None }
+    let b = e.text_editor.box
+    let f = e.text_editor.field
+    let (_, from, to) = f.shown()
+    let (low, high) = f.range()
+    let clause: (u64, u64) = (0, 0)
+    if f.preedit is .Some(p) {
+        low = 0
+        high = 0
+        clause = (from + character(p.text, p.cursor), from + character(p.text, p.cursor + p.selected))
+    }
+    .Some(TextEditorView {
+        element: e.text_editor.id.clone()
+        center: b.center()
+        angle: b.angle
+        selection: stretch_boxes(e, low, high, 0.0, b.line, true)
+        preedit: stretch_boxes(e, from, to, b.line - 2.0, b.line - 1.0, false)
+        preedit_clause: stretch_boxes(e, clause.0, clause.1, b.line - 2.0, b.line, false)
+        caret: if low < high || clause.0 < clause.1 { .None } else { .Some(caret_box(e)) }
+        caret_since: e.text_editor.still
+    })
+}
+
+/// The byte offset of the `n`th character.
+priv fn character(text: str, n: u64) -> u64 {
+    let at: u64 = 0
+    for _ in 0..n { if at < text.len() { at += text.decode_char(at).len } }
+    at
+}
+
+/// The boxes of a stretch of the text on each line it is on, between two heights of the line.
+priv fn stretch_boxes(e: Editor, from: u64, to: u64, top: f64, bottom: f64, shows_breaks: bool) -> Vec<geo.Bounds> {
+    let out: Vec<geo.Bounds> = []
+    if from >= to { return out }
+    let b = e.text_editor.box
+    for n in 0..e.text_editor.field.lines.len() {
+        let line = e.text_editor.field.lines[n]
+        if from > line.to || to < line.from { continue }
+        let y = b.y + n.to_f64() * b.line
+        let first = std.num.max(from, line.from) - line.from
+        let last = std.num.min(to, line.to) - line.from
+        if first < last {
+            for part in line.layout.selection(first, last) { out.push(geo.Bounds { x1: b.x + part.0, y1: y + top, x2: b.x + part.1, y2: y + bottom }) }
+        }
+        if shows_breaks && to > line.to && n + 1 < e.text_editor.field.lines.len() {
+            let end = b.x + line.layout.caret_x(line.to - line.from)
+            out.push(geo.Bounds { x1: end, y1: y + top, x2: end + b.line * 0.25, y2: y + bottom })
+        }
+    }
+    out
+}
+
+/// A point of the scene in screen pixels from the top left corner of the canvas.
+priv fn Editor.on_canvas(e: Editor, p: geo.Point) -> geo.Point { geo.pt((p.x + e.state.scroll_x) * e.state.zoom, (p.y + e.state.scroll_y) * e.state.zoom) }
+
+/// `getCaretViewportBounds`: the caret on the canvas, in screen pixels from its top left corner.
+priv fn caret_on_canvas(e: Editor) -> geo.Bounds {
+    let c = caret_box(e)
+    let b = e.text_editor.box
+    let from = e.on_canvas(geo.point_rotate_rads(geo.pt(c.x1, c.y1), b.center(), b.angle))
+    let to = e.on_canvas(geo.point_rotate_rads(geo.pt(c.x1, c.y2), b.center(), b.angle))
+    geo.Bounds { x1: geo.js.min(from.x, to.x), y1: geo.js.min(from.y, to.y), x2: geo.js.max(from.x, to.x), y2: geo.js.max(from.y, to.y) }
+}
+
+/// Where the caret is in the window, for the candidates of an input method (`platform.set_text_area`).
+pub fn Editor.text_caret(e: Editor) -> Option<geo.Bounds> {
+    if !e.text_editor.is_open { return .None }
+    let c = caret_on_canvas(e)
+    let (dx, dy) = (e.state.offset_left, e.state.offset_top)
+    .Some(geo.Bounds { x1: c.x1 + dx, y1: c.y1 + dy, x2: c.x2 + dx, y2: c.y2 + dy })
+}
+
+/// `getCaretZoomAnchor`: the keyboard zooms about the caret, or the point of the canvas nearest to it, in the window.
+priv fn caret_zoom_anchor(e: Editor) -> geo.Point {
+    let c = caret_on_canvas(e)
+    geo.pt(
+        geo.clamp((c.x1 + c.x2) / 2.0, 0.0, e.state.width) + e.state.offset_left,
+        geo.clamp((c.y1 + c.y2) / 2.0, 0.0, e.state.height) + e.state.offset_top,
+    )
+}
+
+/// Moves the view so that a caret past the right or lower edge, or behind the sidebar, is seen again. That is all a
+/// browser does for upstream: its box around the text cannot scroll to the left or up.
+priv fn reveal_caret(mut e: Editor) {
+    let left: f64 = 0.0
+    let right = e.state.width
+    if e.ui.panels.sidebar is .Some(p) { if (p.x1 + p.x2) / 2.0 < e.state.width / 2.0 { left = p.x2 } else { right = p.x1 } }
+    let c = caret_on_canvas(e)
+    let past_x = c.x2 + e.state.zoom - right
+    let past_y = c.y2 - e.state.height
+    let to = e.view()
+    if past_x > 0.0 && right > left { to.scroll_x -= (past_x + CARET_FOLLOW_PADDING) / to.zoom }
+    if past_y > 0.0 { to.scroll_y -= (past_y + CARET_FOLLOW_PADDING) / to.zoom }
+    if to != e.view() { let _ = e.translate(.Some(to)) }
+}
+
+/// `followCaretFromUnderPanels`: a caret under the stats or the styles panel comes out on the side of the canvas.
+priv fn follow_caret_from_under_panels(mut e: Editor) {
+    let c = caret_on_canvas(e)
+    let styles: Option<geo.Bounds> = if e.state.zen_mode_enabled { .None } else { e.ui.panels.styles }
+    for panel in [e.ui.panels.stats, styles] {
+        let .Some(p) = panel else { continue }
+        if c.x2 < p.x1 || c.x1 > p.x2 || c.y2 <= p.y1 || c.y1 >= p.y2 { continue }
+        let by = if p.x1 + p.x2 < e.state.width { p.x2 + CARET_FOLLOW_PADDING - c.x1 } else { p.x1 - CARET_FOLLOW_PADDING - c.x2 }
+        let to = e.view()
+        to.scroll_x += by / to.zoom
+        let _ = e.translate(.Some(to))
+        return
+    }
+}
