@@ -9,7 +9,7 @@ const { maybeHandleArrowPointlikeDrag } = await import("@excalidraw/element/arro
 const { bindOrUnbindBindingElement } = await import("@excalidraw/element/binding");
 silence();
 
-const r = rng(20261226);
+const r = rng(Number(process.env.SEED ?? 20261226));
 const cases: unknown[] = [];
 const seen: Record<string, number> = {};
 const count = (name: string) => (seen[name] = (seen[name] ?? 0) + 1);
@@ -37,9 +37,9 @@ const editorOf = (state: AnyElement) => {
 };
 
 type Mode = "gesture" | "create" | "place" | "edit" | "focus";
-const MODES: Mode[] = ["gesture", "gesture", "gesture", "create", "create", "place", "edit", "focus"];
+const MODES: Mode[] = ["gesture", "gesture", "gesture", "create", "create", "place", "edit", "edit", "focus"];
 
-for (let n = 0; n < 260; n++) {
+for (let n = 0; n < 250; n++) {
   const mode = r.pick(MODES);
   const make = elementMaker(r, 260);
   const list = shapes(r, r.int(1, 3), 260, make);
@@ -47,7 +47,7 @@ for (let n = 0; n < 260; n++) {
   const elbowed = type === "arrow" && (mode === "gesture" || mode === "create") && r.next() < 0.35;
   const points = [[0, 0]];
   const inner = mode === "create" || mode === "place" || mode === "focus" || elbowed ? 1 : r.pick([1, 1, 2, 2, 3, 5]);
-  for (let k = inner; k > 0; k--) points.push(mode === "create" ? [cut(r.range(-3, 3)), 0] : [cut(r.range(-250, 250)), elbowed ? 0 : cut(r.range(-250, 250))]);
+  for (let k = inner; k > 0; k--) points.push(mode === "create" ? [cut(r.range(-3, 3)), cut(r.range(-3, 3))] : [cut(r.range(-250, 250)), elbowed ? 0 : cut(r.range(-250, 250))]);
   const polygon = type === "line" && points.length > 3 && r.next() < 0.4;
   if (polygon) points.push([0, 0]);
   const line = make(type, {
@@ -168,12 +168,16 @@ for (let n = 0; n < 260; n++) {
     record("up", [shift], () => {
       state.selectedLinearElement = L.handlePointerUp({ shiftKey: shift } as AnyElement, state.selectedLinearElement, state, scene);
     });
-  const rekey = (p: number[], k = keys()) =>
+  // A turned line lands on the exact same points only if sines are rounded alike, and they aren't: a repeat there is
+  // a small move.
+  const rekey = (last: number[], k = keys()) => {
+    const p = line.angle ? jitter(last, 2) : last;
     record("rekey", [p, k], () => {
       app.lastPointerMoveCoords = { x: p[0], y: p[1] };
       app.lastPointerMoveEvent = {};
       return maybeHandleArrowPointlikeDrag({ app, event: eventOf(k) });
     });
+  };
 
   const draw = (p: number[], k: AnyElement) =>
     record("draw", [p, k], () => {
@@ -313,7 +317,8 @@ for (let n = 0; n < 260; n++) {
         } else {
           let to = p;
           for (let k = r.int(1, 4); k > 0; k--) {
-            to = r.next() < 0.4 ? jitter(to, 30) : somewhere();
+            const turn = r.next();
+            to = turn < 0.35 ? jitter(to, 30) : turn < 0.6 ? jitter(r.pick([globals()[0]!, globals().at(-1)!]), 3) : somewhere();
             const snap = r.next() < 0.7;
             record("middle", [to, snap], () => {
               if (!L.shouldAddMidpoint(state.selectedLinearElement, { x: to[0]!, y: to[1]! }, state, map)) return false;
