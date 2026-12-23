@@ -1,0 +1,33 @@
+/// Every scene of `oracle/raster.ts` against the picture Skia made of it.
+namespace raster
+
+/// Scenes held to looser limits than the rest: how far off they may be on average, and at worst.
+priv fn limits(name: str) -> (f64, i64) {
+    match name {
+        "zero length" | "stroke rounded" | "skewed stroke" | "dash dots" | "clip rect" | "erase half" => (256.0, 256)
+        "image crop" | "image flipped" | "image faded" | "image down half" | "image down far" | "image rotated small" => (256.0, 256)
+        "shadow" | "shadow open" | "shadow spread" | "shadow sharp" | "shadow small" => (256.0, 256)
+        "random stroke 10" => (256.0, 256)
+        _ => (8.0, 90)
+    }
+}
+
+test "every scene looks like Skia's" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let scenes = load_scenes()?
+        let images = test_images()
+        let renderer = Renderer.new()
+        let packed = std.sys.Fs.read("app/raster/fixtures/scenes.rgba.deflate")?
+        let theirs = std.compress.deflate.inflate_raw(packed, 1 << 30)?
+        let size = SIZE.to_u64() * SIZE.to_u64() * 4
+        let wrong: Vec<str> = []
+        for i in 0..scenes.len() {
+            let ours = draw_scene(mut renderer, scenes[i], images)
+            let d = compare(ours.data, theirs.view_of()[i * size..(i + 1) * size])
+            let (mean, stray) = limits(scenes[i].name)
+            if d.mean > mean || d.stray > stray { wrong.push("${scenes[i].name}: mean ${d.mean}, stray ${d.stray}") }
+        }
+        assert scenes.len() == 158
+        assert wrong == Vec<str>.new()
+    }
+}

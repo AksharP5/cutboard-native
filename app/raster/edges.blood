@@ -79,20 +79,17 @@ priv fn clip_line(mut s: Sink, a: geo.Point, b: geo.Point) {
 }
 
 priv fn clip_right(mut s: Sink, a: geo.Point, b: geo.Point) {
-    if a.x > s.w && b.x > s.w {
-        // Rows it crosses are filled to the right side, so they belong to the shape's height.
-        let y0 = fixed(least(a.y, b.y))
-        let y1 = fixed(most(a.y, b.y))
-        if y0 < s.min_y { s.min_y = y0 }
-        if y1 > s.max_y { s.max_y = y1 }
-        return
-    }
+    // Rows it crosses may be filled to the right side, so they belong to the shape's height either way.
+    let y0 = fixed(least(a.y, b.y))
+    let y1 = fixed(most(a.y, b.y))
+    if y0 < s.min_y { s.min_y = y0 }
+    if y1 > s.max_y { s.max_y = y1 }
+    if a.x > s.w && b.x > s.w { return }
     let p = geo.pt(most(a.x, 0.0), a.y)
     let q = geo.pt(most(b.x, 0.0), b.y)
     if (p.x > s.w) != (q.x > s.w) {
         let k = (q.y - p.y) / (q.x - p.x)
         let cut = geo.pt(s.w, clamp(p.y + (s.w - p.x) * k, least(p.y, q.y), most(p.y, q.y)))
-        if p.x > s.w { clip_right(mut s, p, cut) } else { clip_right(mut s, cut, q) }
         let (from, to) = if p.x > s.w { (cut, q) } else { (p, cut) }
         push_edge(mut s, Edge { x0: fixed(from.x), y0: fixed(from.y), x1: fixed(to.x), y1: fixed(to.y) })
         return
