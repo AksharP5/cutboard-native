@@ -1,0 +1,309 @@
+/// What the ends of an arrow bind to while one of them is dragged. Port of the binding strategies of
+/// `element/src/binding.ts`.
+namespace shape
+
+/// What to do with the binding of one end. `element` is a position in the scene; `focus` is what the end aims at.
+@derive(Copy, Eq, Show)
+pub enum BindingStrategy {
+    Keep
+    Break
+    Bind { mode: model.BindMode, element: u64, focus: geo.Point }
+}
+
+@derive(Copy, Eq, Show)
+pub struct BindingStrategies { pub start: BindingStrategy = .Keep, pub end: BindingStrategy = .Keep }
+
+/// How the end is being dragged. `grid_size` is the grid in effect, if any.
+@derive(Copy)
+pub struct StrategyOptions {
+    pub new_arrow: bool = false
+    /// Shift keeps the arrow at a round angle, so snapping to midpoints is off.
+    pub angle_locked: bool = false
+    pub alt_key: bool = false
+    /// The pointer went up: what is decided here stays.
+    pub finalize: bool = false
+    /// The arrow is just being created.
+    pub initial_binding: bool = false
+    pub grid_size: Option<f64> = .None
+    /// Upstream's `COMPLEX_BINDINGS` feature flag, off by default.
+    pub complex_bindings: bool = false
+}
+
+pub fn BindingStrategy.element(s: BindingStrategy) -> Option<u64> { if s is .Bind { element, .. } { .Some(element) } else { .None } }
+pub fn BindingStrategy.mode(s: BindingStrategy) -> Option<model.BindMode> { if s is .Bind { mode, .. } { .Some(mode) } else { .None } }
+
+@inline
+priv fn bind(mode: model.BindMode, element: u64, focus: geo.Point) -> BindingStrategy { .Bind { mode, element, focus } }
+
+/// Binds to what is hovered, or lets go where there is nothing.
+priv fn bind_hit(hit: Option<u64>, mode: model.BindMode, focus: geo.Point) -> BindingStrategy {
+    if hit is .Some(at) { bind(mode, at, focus) } else { .Break }
+}
+
+/// The strategies for the dragged end and the other one, put where they belong.
+@inline
+priv fn ends(start_dragged: bool, current: BindingStrategy, other: BindingStrategy) -> BindingStrategies {
+    if start_dragged { BindingStrategies { start: current, end: other } } else { BindingStrategies { start: other, end: current } }
+}
+
+priv fn drag_origin(app: model.AppState) -> Option<geo.Point> {
+    if app.selected_linear_element is .Some(editor) { return editor.initial_state.origin }
+    .None
+}
+
+priv fn start_was_inside(app: model.AppState) -> bool {
+    if app.selected_linear_element is .Some(editor) { return editor.initial_state.arrow_start_is_inside }
+    false
+}
+
+/// The ratio-bound point the binding aims at.
+priv fn focus_of(binding: model.Binding, e: model.Element, scene: model.Scene) -> geo.Point {
+    get_global_fixed_point_for_bindable_element(binding.fixed_point, e, scene)
+}
+
+/// `getBindingStrategyForDraggingBindingElementEndpoints`. `moves` says where the dragged points are, `pointer`
+/// where the pointer is in the scene.
+pub fn get_binding_strategy_for_dragging_binding_element_endpoints(
+    arrow: model.Element,
+    moves: [PointMove],
+    pointer: geo.Point,
+    scene: model.Scene,
+    app: model.AppState,
+    options: StrategyOptions = StrategyOptions {},
+) -> BindingStrategies {
+    let n = arrow.points.len()
+    let start = moved_to(moves, 0)
+    if n < 2 { return BindingStrategies {} }
+    let end = moved_to(moves, n - 1)
+    let dragged = match (start, end) {
+        (.None, .None) => return BindingStrategies {}
+        // An arrow moved whole lets go of everything.
+        (.Some(_), .Some(_)) => return BindingStrategies { start: .Break, end: .Break }
+        (.Some(m), .None) => m
+        (.None, .Some(m)) => m
+    }
+    let start_dragged = start.is_some()
+    // Before looking at whether binding is on: Ctrl only turns off the dragged end's, not that of a new arrow's
+    // start going back to orbiting its shape.
+    if arrow.elbowed { return elbow_strategy(arrow, dragged, scene, app, options) }
+    if !app.is_binding_enabled { return ends(start_dragged, .Break, .Keep) }
+    let p = get_point_global_coordinates(arrow, dragged.point)
+    if !options.complex_bindings { return simple_strategy(arrow, start_dragged, p, pointer, scene, app, options) }
+    if options.new_arrow { return complex_new_arrow_strategy(arrow, start_dragged, p, scene, app) }
+    complex_strategy(arrow, start_dragged, p, scene, app, options.finalize)
+}
+
+/// `bindingStrategyForElbowArrowEndpointDragging`.
+priv fn elbow_strategy(arrow: model.Element, dragged: PointMove, scene: model.Scene, app: model.AppState, options: StrategyOptions) -> BindingStrategies {
+    let p = get_point_global_coordinates(arrow, dragged.point)
+    let current: BindingStrategy = .Break
+    let hit: Option<u64> = if app.is_binding_enabled { get_hovered_element_for_binding(p, scene, app.zoom) } else { .None }
+    if hit is .Some(at) {
+        // Shapes around the start of this gesture can be bound to from inside until it ends.
+        let enclosed = false
+        if app.selected_linear_element is .Some(editor) {
+            if editor.initial_state.elbow_drag_enclosing_ids is .Some(ids) { enclosed = ids.contains(scene.elements[at].id) }
+        }
+        let inside = (options.alt_key || options.new_arrow && options.initial_binding || enclosed) && is_point_in_element(p, scene.elements[at], scene)
+        current = if inside { bind(.Inside, at, p) } else { bind(.Orbit, at, get_point_at_index_global_coordinates(arrow, dragged.index.to_i64())) }
+    }
+    if dragged.index == 0 { return BindingStrategies { start: current } }
+
+    // A new arrow started inside a shape without Alt is bound inside at first, and orbits the shape once its end is
+    // out of it.
+    if options.new_arrow && !start_was_inside(app) && arrow.start_binding is .Some(b) {
+        if b.mode is .Inside && live_at(scene, b.element_id) is .Some(at) {
+            let e = scene.elements[at]
+            if e.is_bindable() && !is_point_inside_bindable(p, e, scene) {
+                return BindingStrategies { start: bind(.Orbit, at, get_point_at_index_global_coordinates(arrow, 0)), end: current }
+            }
+        }
+    }
+    BindingStrategies { end: current }
+}
+
+/// `getBindingStrategyForDraggingBindingElementEndpoints_simple` for one dragged end at `p`.
+priv fn simple_strategy(
+    arrow: model.Element,
+    start_dragged: bool,
+    p: geo.Point,
+    pointer: geo.Point,
+    scene: model.Scene,
+    app: model.AppState,
+    options: StrategyOptions,
+) -> BindingStrategies {
+    let end: model.ArrowEnd = if start_dragged { .Start } else { .End }
+    let hit = get_hovered_element_for_binding(if options.angle_locked || app.grid_mode_enabled { pointer } else { p }, scene, app.zoom)
+    let midpoints = app.is_midpoint_snapping_enabled && !options.angle_locked && !app.grid_mode_enabled
+
+    // The element at the other end, and what that end aims at in it.
+    let other_at: Option<u64> = .None
+    let other_focus = geo.Point.ZERO
+    let other_mode: Option<model.BindMode> = .None
+    if binding_at(arrow, other_end(end)) is .Some(b) {
+        other_mode = .Some(b.mode)
+        if live_at(scene, b.element_id) is .Some(at) {
+            other_at = .Some(at)
+            other_focus = focus_of(b, scene.elements[at], scene)
+        }
+    }
+    let origin = drag_origin(app)
+
+    // Both ends on the same element.
+    if hit is .Some(at) && other_at == hit && (!options.new_arrow || origin.is_some()) {
+        let other = if !start_dragged && options.new_arrow && origin is .Some(o) { geo.get_grid_point(o.x, o.y, options.grid_size) } else { other_focus }
+        return ends(start_dragged, bind(.Inside, at, p), bind(.Inside, at, other))
+    }
+    if options.alt_key { return ends(start_dragged, bind_hit(hit, .Inside, p), .Keep) }
+
+    let current: BindingStrategy = .Break
+    if hit is .Some(at) {
+        let e = scene.elements[at]
+        if is_point_in_element(if options.angle_locked { pointer } else { p }, e, scene) {
+            current = bind(.Inside, at, p)
+        } else {
+            let aimed = p
+            if !options.angle_locked && app.grid_mode_enabled {
+                let adjacent = get_point_at_index_global_coordinates(arrow, if start_dragged { 1 } else { -2 })
+                aimed = snap_bound_point_to_grid(pointer, e, scene, .Some(app.grid_size), adjacent)
+            }
+            current = bind(.Orbit, at, project_fixed_point_onto_diagonal(arrow, aimed, e, end, scene, app.zoom, midpoints) ?? p)
+        }
+    }
+
+    let other: BindingStrategy = .Keep
+    if other_at is .Some(at) {
+        let was_inside = false
+        let alt_focus: Option<geo.Point> = .None
+        if app.selected_linear_element is .Some(editor) {
+            alt_focus = editor.initial_state.alt_focus_point
+            if editor.initial_state.arrow_other_endpoint_initial_binding is .Some(b) { was_inside = b.mode is .Inside }
+        }
+        let is_inside = other_mode is .Some(.Inside)
+        let stays = if options.new_arrow { start_was_inside(app) } else { is_inside && was_inside }
+        if !stays {
+            let e = scene.elements[at]
+            if is_inside && !was_inside && !options.new_arrow {
+                other = bind(.Orbit, at, other_focus)
+            } else if alt_focus is .Some(focus) && !hit_element_itself(other_focus, e, scene, 0.0, .None, true)
+                && !hit_element_itself(p, e, scene, max_binding_distance_simple(app.zoom), .None, true) {
+                other = bind(.Orbit, at, focus)
+            } else if options.angle_locked {
+                let endpoint = get_point_at_index_global_coordinates(arrow, if start_dragged { -1 } else { 0 })
+                let focus = project_fixed_point_onto_diagonal(arrow, endpoint, e, other_end(end), scene, app.zoom, app.is_midpoint_snapping_enabled)
+                other = bind(.Orbit, at, focus ?? endpoint)
+            }
+        }
+    }
+    ends(start_dragged, current, other)
+}
+
+/// Whether arrows bind where the pointer is, whatever the shape.
+priv fn binds_freely(app: model.AppState) -> bool { app.bind_mode is .Inside | .Skip }
+
+/// `bindingStrategyForNewSimpleArrowEndpointDragging`.
+priv fn complex_new_arrow_strategy(arrow: model.Element, start_dragged: bool, p: geo.Point, scene: model.Scene, app: model.AppState) -> BindingStrategies {
+    let hit = get_hovered_element_for_binding(p, scene, app.zoom)
+    if start_dragged { return BindingStrategies { start: bind_hit(hit, .Inside, p) } }
+    let free: model.BindMode = if binds_freely(app) { .Inside } else { .Orbit }
+    let .Some(binding) = arrow.start_binding else { return BindingStrategies { end: bind_hit(hit, free, p) } }
+    let multi_point = arrow.points.len() > 2
+    let origin = drag_origin(app)
+    let start_at = live_at(scene, binding.element_id)
+
+    if hit is .Some(at) {
+        if start_at == hit {
+            let e = scene.elements[at]
+            if multi_point { return BindingStrategies { end: bind(.Orbit, at, p) } }
+            return BindingStrategies { start: bind(.Inside, at, origin ?? geo.pt(e.x + e.width / 2.0, e.y + e.height / 2.0)), end: bind(.Inside, at, p) }
+        }
+    }
+    let .Some(other) = start_at else { return BindingStrategies { end: bind_hit(hit, free, p) } }
+    let aim = origin ?? geo.pt(arrow.x, arrow.y)
+    if hit is .Some(at) {
+        // One shape in another.
+        if get_all_hovered_elements_at_point(p, scene, app.zoom).contains(other) {
+            return BindingStrategies { start: if multi_point { .Keep } else { bind(.Orbit, other, aim) }, end: bind(.Orbit, at, p) }
+        }
+    }
+    let start: BindingStrategy = if multi_point { .Keep } else { bind(if start_was_inside(app) { .Inside } else { .Orbit }, other, aim) }
+    let .Some(at) = hit else { return BindingStrategies { start, end: .Break } }
+    let nested = is_bindable_element_inside_other_bindable(scene.elements[other], scene.elements[at], scene)
+    BindingStrategies { start, end: bind(if nested { .Orbit } else { free }, at, p) }
+}
+
+/// `bindingStrategyForSimpleArrowEndpointDragging_complex`.
+priv fn complex_strategy(arrow: model.Element, start_dragged: bool, p: geo.Point, scene: model.Scene, app: model.AppState, finalize: bool) -> BindingStrategies {
+    let end: model.ArrowEnd = if start_dragged { .Start } else { .End }
+    let .Some(at) = get_hovered_element_for_binding(p, scene, app.zoom) else { return ends(start_dragged, .Break, .Keep) }
+    let id = scene.elements[at].id
+    let opposite = binding_at(arrow, other_end(end))
+    let opposite_at: Option<u64> = .None
+    let overlapping = false
+    let covered = false
+    if opposite is .Some(b) {
+        opposite_at = live_at(scene, b.element_id)
+        if opposite_at is .Some(o) {
+            overlapping = get_all_hovered_elements_at_point(p, scene, app.zoom).contains(o)
+            // The other end's element lies over the pointer and hides what is hovered.
+            covered = overlapping && !model.is_transparent(scene.elements[o].background_color)
+        }
+    }
+    let same = if opposite is .Some(b) { b.element_id == id } else { false }
+    let under = if covered { opposite_at ?? at } else { at }
+
+    if binds_freely(app) {
+        return ends(start_dragged, bind(.Inside, under, p), if finalize && same { .Break } else { .Keep })
+    }
+    if binding_at(arrow, end) is .Some(b) {
+        if b.element_id == id && b.mode is .Inside { return ends(start_dragged, bind(.Inside, at, p), .Keep) }
+    }
+    let .Some(b) = opposite else { return ends(start_dragged, bind(.Orbit, at, p), .Keep) }
+    if same {
+        if !(b.mode is .Orbit) { return ends(start_dragged, bind(.Inside, at, p), .Keep) }
+        let lets_go = finalize && arrow.points.len() <= 2
+        return ends(start_dragged, bind(.Orbit, at, p), if lets_go { .Break } else { .Keep })
+    }
+    ends(start_dragged, if covered { bind(.Inside, under, p) } else { bind(.Orbit, at, p) }, .Keep)
+}
+
+/// `bindOrUnbindBindingElement`: binds the dragged ends of the arrow at position `i`, or lets them go, and moves
+/// them to where their bindings put them. Returns what was done; an arrow none of whose ends is in `moves` stays
+/// as it is.
+pub fn bind_or_unbind_binding_element(
+    mut scene: model.Scene,
+    i: u64,
+    moves: [PointMove],
+    pointer: geo.Point,
+    app: model.AppState,
+    options: StrategyOptions = StrategyOptions {},
+) -> BindingStrategies {
+    let settled = options
+    settled.finalize = true
+    let strategies = get_binding_strategy_for_dragging_binding_element_endpoints(scene.elements[i], moves, pointer, scene, app, settled)
+    let midpoints = app.is_midpoint_snapping_enabled && !options.angle_locked && !app.grid_mode_enabled
+    follow_strategy(mut scene, i, strategies.start, .Start, app.zoom, midpoints)
+    follow_strategy(mut scene, i, strategies.end, .End, app.zoom, midpoints)
+
+    let placed: Vec<PointMove> = []
+    let arrow = scene.elements[i]
+    let n = arrow.points.len()
+    if strategies.start is .Bind { element, .. } {
+        let to = update_bound_point(arrow, .Start, arrow.start_binding, scene.elements[element], scene)
+        placed.push(PointMove { index: 0, point: to ?? arrow.points[0] })
+    }
+    if strategies.end is .Bind { element, .. } {
+        let to = update_bound_point(arrow, .End, arrow.end_binding, scene.elements[element], scene)
+        placed.push(PointMove { index: n - 1, point: to ?? arrow.points[n - 1] })
+    }
+    if placed.len() > 0 { move_points(mut scene, i, placed) }
+    strategies
+}
+
+priv fn follow_strategy(mut scene: model.Scene, i: u64, strategy: BindingStrategy, end: model.ArrowEnd, zoom: f64, midpoints: bool) {
+    match strategy {
+        .Keep => {}
+        .Break => { let _ = unbind_binding_element(mut scene, i, end) }
+        .Bind { mode, element, focus } => bind_binding_element(mut scene, i, element, mode, end, zoom, .Some(focus), midpoints)
+    }
+}

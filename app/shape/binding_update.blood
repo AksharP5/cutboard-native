@@ -1,0 +1,244 @@
+/// Keeping arrows on what they are bound to when it moves, or when they do. Port of the updates of
+/// `element/src/binding.ts`. Functions here don't measure text: where one takes `labels`, it adds the positions of
+/// the arrows whose label has to be wrapped again (`handleBindTextResize`).
+namespace shape
+
+const BOTH_ENDS: [model.ArrowEnd; 2] = [model.ArrowEnd.Start, .End]
+
+/// `getBoundPointUpdates`: where the arrow's bindings put its ends.
+priv fn bound_point_moves(arrow: PlacedArrow, scene: model.Scene) -> Vec<PointMove> {
+    let moves: Vec<PointMove> = []
+    for end in BOTH_ENDS {
+        let .Some(b) = (if end is .Start { arrow.start } else { arrow.end }) else { continue }
+        let .Some(e) = bindable_element(b.element_id, scene) else { continue }
+        if bound_end_point(arrow, end, b, e, scene, false) is .Some(point) {
+            moves.push(PointMove { index: if end is .Start { 0 } else { arrow.points.len() - 1 }, point })
+        }
+    }
+    moves
+}
+
+priv fn note_label(scene: model.Scene, arrow: u64, mut labels: Vec<u64>) {
+    if get_bound_text_element(scene.elements[arrow], scene).is_some() && !labels.contains(arrow) { labels.push(arrow) }
+}
+
+/// `updateBoundArrow`: puts both bound ends of the arrow where their bindings say. With `bound_element_moved`, an
+/// arrow with both ends on one element moves with it whole.
+pub fn update_bound_arrow(mut scene: model.Scene, arrow: u64, mut labels: Vec<u64>, bound_element_moved: bool = true) {
+    let whole = false
+    if bound_element_moved {
+        if scene.elements[arrow].start_binding is .Some(b) {
+            whole = binds_to(scene.elements[arrow], .End, b.element_id) && scene.get(b.element_id).is_some()
+        }
+    }
+    let moves = bound_point_moves(placed_arrow(scene.elements[arrow]), scene)
+    move_points(mut scene, arrow, moves, BindingChange {}, ElbowOptions {}, whole)
+    note_label(scene, arrow, mut labels)
+}
+
+/// `updateBoundElements`: call after the element at `changed` moved, turned or changed size, to take the arrows
+/// bound to it along. Arrows in `simultaneously_updated` are changing with it and are left alone; build that set
+/// once for a whole operation.
+pub fn update_bound_elements(mut scene: model.Scene, changed: u64, simultaneously_updated: Set<str>, mut labels: Vec<u64>) {
+    if !scene.elements[changed].is_bindable() { return }
+    let count = bound_element_count(scene.elements[changed])
+    for k in 0..count {
+        let .Some(arrow) = bound_arrow_at(scene, changed, k) else { continue }
+        if simultaneously_updated.contains(scene.elements[arrow].id) { continue }
+        update_bound_arrow(mut scene, arrow, mut labels)
+    }
+}
+
+priv fn bound_element_count(e: model.Element) -> u64 { if e.bound_elements is .Some(items) { items.len() } else { 0 } }
+
+/// The arrow at place `k` of the element's list, if it is still bound to it.
+priv fn bound_arrow_at(scene: model.Scene, i: u64, k: u64) -> Option<u64> {
+    let .Some(items) = scene.elements[i].bound_elements else { return .None }
+    let at = live_at(scene, items[k].id) ?? { return .None }
+    let arrow = scene.elements[at]
+    let id = scene.elements[i].id
+    if arrow.ty is .Arrow && (binds_to(arrow, .Start, id) || binds_to(arrow, .End, id)) { .Some(at) } else { .None }
+}
+
+/// `updateArrowBindings`: binds the end again where it is now, or lets it go if it is no longer by the element.
+priv fn rebind_end(mut scene: model.Scene, i: u64, end: model.ArrowEnd, app: model.AppState) {
+    let p = arrow_tip(scene.elements[i], end).point
+    let target: Option<u64> = .None
+    if binding_at(scene.elements[i], end) is .Some(b) {
+        if live_at(scene, b.element_id) is .Some(at) {
+            if hit_element_itself(p, scene.elements[at], scene, max_binding_distance_simple(app.zoom)) { target = .Some(at) }
+        }
+    }
+    let _ = unbind_binding_element(mut scene, i, end)
+    let .Some(at) = target else { return }
+    let arrow = scene.elements[i]
+    let index = if end is .Start { 0 } else { arrow.points.len() - 1 }
+    let moves = [PointMove { index, point: arrow.points[index] }]
+    let strategies = get_binding_strategy_for_dragging_binding_element_endpoints(arrow, moves, p, scene, app)
+    if (if end is .Start { strategies.start } else { strategies.end }) is .Bind { mode, element, focus } {
+        if element == at { bind_binding_element(mut scene, i, at, mode, end, app.zoom, .Some(focus)) }
+    }
+}
+
+/// `updateBindings`: after the element changed on its own, takes along what is bound to it. An arrow that isn't an
+/// elbow arrow binds its ends again where they are.
+pub fn update_bindings(mut scene: model.Scene, i: u64, app: model.AppState, simultaneously_updated: Set<str>, mut labels: Vec<u64>) {
+    if !(scene.elements[i].ty is .Arrow) { return update_bound_elements(mut scene, i, simultaneously_updated, mut labels) }
+    if scene.elements[i].elbowed { return }
+    for end in BOTH_ENDS {
+        if binding_at(scene.elements[i], end).is_some() { rebind_end(mut scene, i, end, app) }
+    }
+}
+
+/// `isBoundToElementNotIn`: whether the arrow is bound to an element that isn't one of `ids`.
+pub fn is_bound_to_element_not_in(arrow: model.Element, ids: Set<str>) -> bool {
+    for end in BOTH_ENDS {
+        if binding_at(arrow, end) is .Some(b) { if !ids.contains(b.element_id) { return true } }
+    }
+    false
+}
+
+/// `getFrameArrowIdsToReattach`: of the elements moving, at positions `moved` and with ids `moved_ids`, frames
+/// included, the arrows that move with their frame but are bound to elements that don't. Move everything else
+/// first, then these, with `move_frame_arrows`.
+pub fn get_frame_arrow_ids_to_reattach(scene: model.Scene, moved: [u64], moved_ids: Set<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in moved {
+        let e = scene.elements[i]
+        if !(e.ty is .Arrow) || !is_bound_to_element_not_in(e, moved_ids) { continue }
+        if e.frame_id is .Some(frame) { if frame != "" && moved_ids.contains(frame) { out.push(e.id.clone()) } }
+    }
+    out
+}
+
+/// `moveFrameArrows`: moves these arrows by `offset` from where they are in `originals`, or from where they are now
+/// if they aren't in there, and puts their bound ends on what they are bound to.
+pub fn move_frame_arrows(mut scene: model.Scene, arrow_ids: [str], offset: geo.Point, originals: [model.Element], mut labels: Vec<u64>) {
+    for id in arrow_ids {
+        let i = live_at(scene, id) ?? { continue }
+        if !(scene.elements[i].ty is .Arrow) { continue }
+        let from = original_or(scene.elements[i], originals)
+        let x = from.x + offset.x
+        let y = from.y + offset.y
+        let points = from.points.clone()
+        if !scene.elements[i].elbowed {
+            scene.mutate(i, model.ElementUpdate { x: .Some(x), y: .Some(y), points: .Some(move points) })
+            update_bound_arrow(mut scene, i, mut labels, false)
+            continue
+        }
+        let segments: Vec<model.FixedSegment> = if from.elbowed && from.fixed_segments is .Some(list) { list.clone() } else { [] }
+        if segments.len() > 0 {
+            // Routing keeps the fixed segments relative to where the route is, so that goes back to where it was
+            // first, moved. Giving the segments keeps this from routing it.
+            let back = model.ElementUpdate {
+                x: .Some(x)
+                y: .Some(y)
+                points: .Some(points.clone())
+                fixed_segments: .Some(.Some(move segments))
+                start_is_special: .Some(from.start_is_special)
+                end_is_special: .Some(from.end_is_special)
+            }
+            mutate_element(mut scene, i, move back)
+        }
+        // Routed once, with the ends already on what they are bound to.
+        let moves = moved_arrow_point_moves(scene, i, geo.pt(x, y), points)
+        for m in moves { points[m.index] = m.point }
+        mutate_element(mut scene, i, model.ElementUpdate { x: .Some(x), y: .Some(y), points: .Some(move points) })
+        note_label(scene, i, mut labels)
+    }
+}
+
+priv fn original_or(e: model.Element, originals: [model.Element]) -> view model.Element from { e, originals } {
+    for o in originals { if o.id == e.id { return o } }
+    e
+}
+
+/// Where the ends of an elbow arrow go when it is at `at` with these points.
+priv fn moved_arrow_point_moves(scene: model.Scene, i: u64, at: geo.Point, points: [geo.Point]) -> Vec<PointMove> {
+    let placed = placed_arrow(scene.elements[i])
+    placed.at = at
+    placed.points = points
+    bound_point_moves(placed, scene)
+}
+
+/// `flipBindingsToElement`: mirrors where arrows are bound to an element that got flipped and isn't the same
+/// mirrored, an ellipse's wedge. `originals` holds the arrows from before the flip, so that a resize can do this
+/// over as it goes on.
+pub fn flip_bindings_to_element(mut scene: model.Scene, flipped: u64, flip_x: bool, flip_y: bool, originals: [model.Element]) {
+    if !scene.elements[flipped].is_bindable() { return }
+    for k in 0..bound_element_count(scene.elements[flipped]) {
+        let .Some(items) = scene.elements[flipped].bound_elements else { return }
+        let i = live_at(scene, items[k].id) ?? { continue }
+        if !(scene.elements[i].ty is .Arrow) { continue }
+        let u = model.ElementUpdate {}
+        for original in originals {
+            if original.id != items[k].id || !(original.ty is .Arrow) { continue }
+            for end in BOTH_ENDS {
+                let .Some(b) = binding_at(original, end) else { continue }
+                if b.element_id != scene.elements[flipped].id { continue }
+                let p = b.fixed_point
+                let mirrored = geo.pt(if flip_x { 1.0 - p.x } else { p.x }, if flip_y { 1.0 - p.y } else { p.y })
+                set_end(mut u, end, model.Binding { element_id: b.element_id.clone(), fixed_point: mirrored, mode: b.mode, order: b.order })
+            }
+        }
+        scene.mutate(i, move u)
+    }
+}
+
+priv fn set_end(mut u: model.ElementUpdate, end: model.ArrowEnd, move binding: model.Binding) {
+    if end is .Start { u.start_binding = .Some(.Some(move binding)) } else { u.end_binding = .Some(.Some(move binding)) }
+}
+
+/// The point of the element's outline to move a point that isn't by it to.
+priv fn closest_outline_point(e: model.Element, scene: model.Scene, p: geo.Point) -> Option<geo.Point> {
+    // A wedge has no outline in most directions from its centre.
+    if e.is_ellipse_arc() { return .Some(get_closest_point_on_ellipse_arc_outline(e, scene, p)) }
+    let center = element_center_point(e, scene)
+    if p == center { return .None }
+    nearest_to(intersect_element_with_line_segment(e, scene, ray_of(center, p, geo.js.max(e.width, e.height) * 2.0)), p)
+}
+
+/// `reanchorBindingsToOutline`: after the element changed its shape, moves what arrows aim at in it back to it where
+/// that is no longer on it. `by_binding` anchors elbow arrows from where they are bound alone, for a change made in
+/// steps whose routes the step before left.
+pub fn reanchor_bindings_to_outline(mut scene: model.Scene, changed: u64, zoom: f64, by_binding: bool = false) {
+    if !scene.elements[changed].is_bindable() { return }
+    for k in 0..bound_element_count(scene.elements[changed]) {
+        let .Some(i) = bound_arrow_at(scene, changed, k) else { continue }
+        let u = model.ElementUpdate {}
+        for end in BOTH_ENDS {
+            let .Some(b) = binding_at(scene.elements[i], end) else { continue }
+            if b.element_id != scene.elements[changed].id { continue }
+            let .Some(fixed_point) = reanchored(scene.elements[i], end, b, scene.elements[changed], scene, zoom, by_binding) else { continue }
+            set_end(mut u, end, model.Binding { element_id: b.element_id.clone(), fixed_point, mode: b.mode, order: b.order })
+        }
+        scene.mutate(i, move u)
+    }
+}
+
+/// The new fixed point of one end, or none if it stays.
+priv fn reanchored(
+    arrow: model.Element,
+    end: model.ArrowEnd,
+    binding: model.Binding,
+    e: model.Element,
+    scene: model.Scene,
+    zoom: f64,
+    by_binding: bool,
+) -> Option<geo.Point> {
+    let orbits = arrow.elbowed && !(binding.mode is .Inside)
+    if orbits && !by_binding { return .Some(calculate_fixed_point_for_elbow_arrow_binding(arrow, e, end, scene, zoom)) }
+    let gap = get_binding_gap(e.stroke_width)
+    let bound = focus_of(binding, e, scene)
+    if !orbits {
+        if hit_element_itself(bound, e, scene, gap, .None, true) { return .None }
+        let p = closest_outline_point(e, scene, bound) ?? { return .None }
+        return .Some(calculate_fixed_point_for_non_elbow_arrow_binding(arrow, e, end, scene, .Some(p)))
+    }
+    let inside = is_point_in_element(bound, e, scene)
+    if !inside && distance_to_element(e, scene, bound) <= gap + 1.0 { return .None }
+    let p = closest_outline_point(e, scene, bound) ?? { return .None }
+    let outwards = if inside { p.sub(bound) } else { bound.sub(p) }
+    let off = p.add(geo.vector_normalize(outwards).scale(gap))
+    .Some(calculate_fixed_point_for_non_elbow_arrow_binding(arrow, e, end, scene, .Some(off)))
+}
