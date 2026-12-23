@@ -1,0 +1,98 @@
+/// The cursor over the canvas. Port of `components/App.cursor.ts`.
+namespace editor
+
+/// What `chrome` draws: a system cursor, or one of the drawn ones.
+@derive(Eq, Show)
+pub enum Cursor {
+    Auto
+    Text
+    Crosshair
+    Grabbing
+    Grab
+    Pointer
+    Move
+    Wait
+    EwResize
+    NsResize
+    NeswResize
+    NwseResize
+    /// A circle, 20 pixels around its middle.
+    Eraser { dark: bool }
+    Laser { dark: bool }
+    /// The bucket with its paint; the hot spot is the drop at (5, 18).
+    BucketFill { color: str }
+    /// An arrow both ways round, turned clockwise from straight up (`getRotateCursor`).
+    Rotate { degrees: f64 }
+}
+
+pub struct ToolCursor {
+    pub shown: Cursor = .Auto
+    /// The cursor the outside was last told about.
+    pub sent: Cursor = .Auto
+}
+
+pub fn Cursor.of(resize: shape.ResizeCursor) -> Cursor {
+    match resize {
+        .Ns => .NsResize
+        .Nesw => .NeswResize
+        .Ew => .EwResize
+        .Nwse => .NwseResize
+        .Grab => .Grab
+    }
+}
+
+pub fn Editor.set_cursor(mut e: Editor, move cursor: Cursor) { e.cursor.shown = move cursor }
+
+/// `reset`: the cursor of the view mode, or of the active tool.
+pub fn Editor.reset_cursor(mut e: Editor) {
+    if e.state.view_mode_enabled && !e.is_active_tool_pointer_capturing() {
+        e.cursor.shown = .Grab
+        return
+    }
+    apply_tool_cursor(mut e, e.state.active_tool.ty)
+}
+
+/// `applyForTool`. The image tool keeps whatever shows.
+priv fn apply_tool_cursor(mut e: Editor, tool: model.ToolType) {
+    let dark = e.state.theme is .Dark
+    let cursor: Cursor = match tool {
+        .Selection => .Auto
+        .Hand => .Grab
+        .Eraser => .Eraser { dark }
+        .Laser => .Laser { dark }
+        .BucketFill => .BucketFill { color: bucket_fill_color(e) }
+        .Image => { return }
+        _ => .Crosshair
+    }
+    e.cursor.shown = move cursor
+}
+
+/// `refreshHover`: looks again at what is under a mouse that did not move. `release` says where it is when a gesture
+/// just ended there.
+pub fn Editor.refresh_hover(mut e: Editor, release: Option<geo.Point> = .None) {
+    if e.hovering_pointer(release) is .Some(p) { dispatch(mut e, .Pointer(move p)) }
+}
+
+/// The same after the event being handled and its commit.
+pub fn Editor.refresh_hover_later(mut e: Editor, release: Option<geo.Point> = .None) { e.defer(.RefreshHover { release }) }
+
+priv fn Editor.hovering_pointer(e: Editor, release: Option<geo.Point>) -> Option<Pointer> {
+    let last = if e.pointers.moved is .Some(p) { .Some((p.device, geo.pt(p.x, p.y))) }
+        else if e.pointers.up is .Some(p) { .Some((p.device, geo.pt(p.x, p.y))) }
+        else { .None }
+    let at = if release is .Some(p) { p } else {
+        let .Some((device, p)) = last else { return .None }
+        if !(device is .Mouse) { return .None }
+        p
+    }
+    let held = e.modifiers
+    .Some(Pointer {
+        id: 0, x: at.x, y: at.y
+        mods: Mods { shift: held.shift, alt: held.alt, ctrl: held.command && !IS_DARWIN, meta: held.command && IS_DARWIN }
+    })
+}
+
+/// `modifiers.sync`.
+pub fn Editor.sync_modifiers(mut e: Editor, m: Mods) {
+    e.modifiers = HeldModifiers { alt: m.alt, shift: m.shift, command: m.command() }
+}

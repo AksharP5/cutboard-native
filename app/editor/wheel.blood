@@ -1,0 +1,74 @@
+/// The wheel and the touchpad: panning, and zooming with Cmd or Ctrl, with the wheel button held, or with a plain
+/// wheel when the device is a mouse. Port of `components/App.wheel.ts` and the Safari gesture handlers of `App.tsx`.
+namespace editor
+
+/// `MouseEvent.buttons` bit of the wheel button.
+priv const WHEEL_BUTTON_MASK: u32 = 4
+
+priv fn on_wheel(mut e: Editor, w: Wheel) {
+    let button_held = w.buttons & WHEEL_BUTTON_MASK != 0
+    if e.pan.is_active() && !button_held { return }
+    if w.dx == 0.0 && w.dy == 0.0 { return }
+    let zooms = w.mods.meta || w.mods.ctrl
+    let is_mouse = model.resolve_input_device(e.state.input_device) is .Mouse
+    if w.dy != 0.0 && (button_held || (!w.mods.shift && (zooms || is_mouse))) {
+        e.zoom_by(w.dy, e.pointers.position)
+        return
+    }
+    let v = e.view()
+    if w.mods.shift {
+        let delta = (if w.dy != 0.0 { w.dy } else { w.dx }) / v.zoom
+        if zooms { v.scroll_y -= delta } else { v.scroll_x -= delta }
+    } else {
+        v.scroll_x -= w.dx / v.zoom
+        v.scroll_y -= w.dy / v.zoom
+    }
+    let _ = e.translate(.Some(v))
+}
+
+/// `zoomBy`: zooms around a point of the window by a distance of the wheel; positive zooms out.
+pub fn Editor.zoom_by(mut e: Editor, dy: f64, anchor: geo.Point) {
+    let sign = geo.js.sign(dy)
+    let max_step = model.ZOOM_STEP * 100.0
+    let distance = dy.abs()
+    let delta = if distance > max_step { max_step * sign } else { dy }
+    let zoom = e.state.zoom - delta / 100.0
+    zoom += std.f64.log10(geo.js.max(1.0, e.state.zoom)) * -sign * geo.js.min(1.0, distance / 20.0)
+    let min = model.MIN_ZOOM
+    if e.state.scroll_constraints is .Some(c) { if c.lock_zoom { min = c.zoom } }
+    let next = model.get_normalized_zoom(geo.js.max(zoom, min))
+    let to: Option<View> = if next == e.state.zoom { .None } else { .Some(e.view_for_zoom(anchor, next)) }
+    if !e.translate(to, zoom_pre_constrained: true, preserve_snap_back: true) { return }
+    if to.is_some() { e.state.should_cache_ignore_zoom = true }
+    e.set_timer(.SettleZoom, SETTLE_ZOOM_DELAY)
+}
+
+/// `resetShouldCacheIgnoreZoomDebounced`.
+priv const SETTLE_ZOOM_DELAY: f64 = 300.0
+
+/// `onGestureStart`, `onGestureChange` and `onGestureEnd`. On a touch screen the fingers themselves zoom
+/// (`touch.blood`), and this only takes back what the first finger selected.
+priv fn on_pinch(mut e: Editor, pinch: Pinch) {
+    let fingers = e.touch.pointers.len() >= 2
+    match pinch.phase {
+        .Down => {
+            if fingers {
+                e.state.selected_element_ids.clear()
+                e.state.active_embeddable = .None
+            }
+            e.touch.pinch = .Some(e.state.zoom)
+        }
+        .Move => {
+            if fingers { return }
+            let .Some(zoom) = e.touch.pinch else { return }
+            let next = zoom * pinch.scale
+            e.touch.pinch = .Some(next)
+            let to = e.view_for_zoom(e.pointers.position, model.get_normalized_zoom(next))
+            let _ = e.translate(.Some(to), zoom_pre_constrained: true, preserve_snap_back: true)
+        }
+        .Up | .Cancel => {
+            if fingers { restore_previous_selection(mut e) }
+            e.touch.pinch = .None
+        }
+    }
+}
