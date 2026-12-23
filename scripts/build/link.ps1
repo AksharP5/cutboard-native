@@ -17,13 +17,12 @@ $flags = '/NOLOGO /MACHINE:X64 /STACK:8388608 /OPT:REF /OPT:ICF /DEBUG:NONE /Bre
 $libs = 'SDL3.lib kernel32.lib user32.lib synchronization.lib bcrypt.lib ws2_32.lib legacy_stdio_definitions.lib'
 
 # One program, twice: cutboard.exe never opens a console, and typing `cutboard` in a terminal finds cutboard.com first, which prints there.
-$link = @(
-    "call `"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul",
-    "link $flags /SUBSYSTEM:WINDOWS /OUT:`"$app\cutboard.exe`" @objects.rsp cutboard.res $libs",
-    "link $flags /SUBSYSTEM:CONSOLE /OUT:`"$app\cutboard.com`" @objects.rsp cutboard.res $libs"
-) -join ' && '
-Set-Content -Encoding ascii link.cmd "@$link"
-& $env:ComSpec /c link.cmd
+@"
+@call "$vs\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
+link.exe $flags /SUBSYSTEM:WINDOWS /OUT:"$app\cutboard.exe" @objects.rsp cutboard.res $libs || exit /b 1
+link.exe $flags /SUBSYSTEM:CONSOLE /OUT:"$app\cutboard.com" @objects.rsp cutboard.res $libs || exit /b 1
+"@ | Set-Content -Encoding ascii build.cmd
+& $env:ComSpec /c build.cmd
 if ($LASTEXITCODE -ne 0) { throw "link failed ($LASTEXITCODE)" }
 
 if (Test-Path "$app.zip") { Remove-Item "$app.zip" }
