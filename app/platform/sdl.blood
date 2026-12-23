@@ -1,4 +1,4 @@
-/// The SDL 3.4 entry points this package calls, with its own C callbacks and the few user32 calls SDL does not cover. Pointers to SDL's own objects are opaque `u64` words that only this package mints.
+/// The SDL 3.4 entry points this package calls, with its own C callbacks and the few system calls SDL does not cover. Pointers to SDL's own objects are opaque `u64` words that only this package mints.
 namespace platform
 
 pub shareable extern service Sdl {
@@ -132,6 +132,24 @@ pub shareable extern service Sdl {
     fn clip_provide_hook() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>;
     @c_symbol("platform_clip_cleanup")
     fn clip_cleanup_hook() -> std.ffi.CFn<fn(u64) -> ()>;
+
+    @c_symbol("platform_signal")
+    fn signal_hook() -> std.ffi.CFn<fn(i32) -> ()>;
+    @c_symbol("platform_signal_quit")
+    fn signal_quit_hook() -> std.ffi.CFn<fn(u64) -> ()>;
+
+    @target(os: "macos")
+    fn mac_signal(signal: i32, handler: std.ffi.CFn<fn(i32) -> ()>) -> u64 = "signal";
+    @target(os: "macos")
+    fn mac_symbol(library: i64, name: std.ffi.CStr) -> u64 = "dlsym";
+    @target(os: "macos")
+    fn mac_queue(priority: i64, flags: u64) -> u64 = "dispatch_get_global_queue";
+    @target(os: "macos")
+    fn mac_source(kind: u64, handle: u64, mask: u64, queue: u64) -> u64 = "dispatch_source_create";
+    @target(os: "macos")
+    fn mac_source_handler(source: u64, handler: std.ffi.CFn<fn(u64) -> ()>) = "dispatch_source_set_event_handler_f";
+    @target(os: "macos")
+    fn mac_resume(source: u64) = "dispatch_resume";
 
     @target(os: "windows")
     fn win_open(owner: u64) -> i32 = "OpenClipboard";
