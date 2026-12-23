@@ -1,0 +1,63 @@
+# Installs Cutboard for this user, without administrator rights: Start menu, .excalidraw files, `cutboard` in new terminals, and Settings > Apps.
+# Double-click install.cmd to run it.
+param([string]$To = "$env:LOCALAPPDATA\Programs\Cutboard")
+$ErrorActionPreference = 'Stop'
+$here = $PSScriptRoot
+
+if ((Test-Path $To) -and -not (Test-Path "$To\cutboard.exe")) { throw "$To exists and is not a Cutboard installation" }
+if (Get-Process cutboard -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$To\*" }) { throw 'Close Cutboard first, then run this again' }
+$parts = 'cutboard.exe', 'cutboard.com', 'SDL3.dll', 'icon.ico', 'assets', 'licenses', 'uninstall.ps1'
+New-Item -ItemType Directory -Force $To | Out-Null
+foreach ($part in $parts) {
+    if (Test-Path "$To\$part") { Remove-Item -Recurse -Force "$To\$part" }
+    if (Test-Path "$here\$part") { Copy-Item -Recurse "$here\$part" "$To\$part" }
+}
+$exe = "$To\cutboard.exe"
+
+$classes = 'HKCU:\Software\Classes'
+function Set-Key($path, $value, $name = '(default)') {
+    if (-not (Test-Path -LiteralPath $path)) { New-Item -Path $path -Force | Out-Null }
+    Set-ItemProperty -LiteralPath $path -Name $name -Value $value
+}
+foreach ($type in @(@('.excalidraw', 'Cutboard.Drawing', 'Excalidraw drawing', 'application/vnd.excalidraw+json'),
+        @('.excalidrawlib', 'Cutboard.Library', 'Excalidraw library', 'application/vnd.excalidrawlib+json'))) {
+    $extension, $id, $title, $mime = $type
+    Set-Key "$classes\$id" $title
+    Set-Key "$classes\$id\DefaultIcon" "$To\icon.ico"
+    Set-Key "$classes\$id\shell\open\command" "`"$exe`" `"%1`""
+    Set-Key "$classes\$extension" $id
+    Set-Key "$classes\$extension" $mime 'Content Type'
+    Set-Key "$classes\$extension\OpenWithProgids" '' $id
+}
+
+$shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut("$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Cutboard.lnk")
+$shortcut.TargetPath = $exe
+$shortcut.WorkingDirectory = $To
+$shortcut.Description = 'Draw on a local Excalidraw whiteboard'
+$shortcut.Save()
+
+# Read and written unexpanded, so entries such as %USERPROFILE%\bin stay as they are.
+$environment = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+$path = $environment.GetValue('Path', '', 'DoNotExpandEnvironmentNames')
+if (($path -split ';') -notcontains $To) {
+    $environment.SetValue('Path', (($path.TrimEnd(';'), $To | Where-Object { $_ }) -join ';'), 'ExpandString')
+}
+$environment.Close()
+
+$entry = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Cutboard'
+Set-Key $entry 'Cutboard' 'DisplayName'
+Set-Key $entry (Get-Item $exe).VersionInfo.ProductVersion 'DisplayVersion'
+Set-Key $entry $exe 'DisplayIcon'
+Set-Key $entry $To 'InstallLocation'
+Set-Key $entry "powershell -NoProfile -ExecutionPolicy Bypass -File `"$To\uninstall.ps1`"" 'UninstallString'
+foreach ($name in 'NoModify', 'NoRepair') { New-ItemProperty -Path $entry -Name $name -Value 1 -PropertyType DWord -Force | Out-Null }
+
+# Tells Explorer and new terminals about the file types and the path.
+Add-Type -Namespace Cutboard -Name Shell -MemberDefinition @'
+[DllImport("shell32.dll")] public static extern void SHChangeNotify(int e, uint f, IntPtr a, IntPtr b);
+[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr SendMessageTimeout(IntPtr w, uint m, IntPtr p, string l, uint f, uint t, out IntPtr r);
+'@
+[Cutboard.Shell]::SHChangeNotify(0x08000000, 0, [IntPtr]::Zero, [IntPtr]::Zero)
+$ignored = [IntPtr]::Zero
+[void][Cutboard.Shell]::SendMessageTimeout([IntPtr]0xffff, 0x1a, [IntPtr]::Zero, 'Environment', 2, 1000, [ref]$ignored)
+Write-Host "Installed Cutboard in $To"

@@ -1,0 +1,165 @@
+/// Labels in containers against `oracle/text-elements.ts`.
+namespace shape
+
+fn handle_named(name: Option<str>) -> Option<TransformHandle> {
+    let .Some(given) = name else { return .None }
+    match given {
+        "n" => .Some(.N)
+        "s" => .Some(.S)
+        "e" => .Some(.E)
+        "w" => .Some(.W)
+        "nw" => .Some(.Nw)
+        "ne" => .Some(.Ne)
+        "sw" => .Some(.Sw)
+        _ => .Some(.Se)
+    }
+}
+
+test "labels are placed in their containers as upstream places them" {
+    provide { std.sys.SystemFs } {
+        let cases = read_fixture("text_layout")?
+        let list = at(cases, "places")?
+        let r = Report {}
+        for i in 0..list.len() {
+            let c = nth(list, i)?
+            let container = element_from(at(c, "container")?)?
+            let label = element_from(at(c, "label")?)?
+            let p = compute_bound_text_position(container, label)
+            let inner = get_container_coords(container)
+            let center = get_container_center(container)
+            r.same_list("place $i ${container.ty}", [
+                p.x, p.y, inner.x, inner.y, center.x, center.y, get_bound_text_max_width(container, label.font_size), get_bound_text_max_width(container)
+                get_bound_text_max_height(container, label.height), get_bound_text_angle(container)
+                compute_container_dimension_for_bound_text(label.height, container.ty)
+            ], at(c, "out")?, 0.0)
+        }
+        r.verify()
+        assert list.len() == 400
+    }
+}
+
+test "texts are measured again and their containers grow" {
+    provide { std.sys.SystemFs } {
+        let cases = read_fixture("text_layout")?
+        let fonts = open_test_fonts()?
+        defer fonts.close()
+        let list = at(cases, "redraws")?
+        let r = Report {}
+        for i in 0..list.len() {
+            let c = nth(list, i)?
+            let before = elements_from(at(c, "before")?)?
+            let scene = model.Scene.new(before.clone())
+            let container: Option<u64> = if flag_of(at(c, "free")?) { .None } else { .Some(0) }
+            let grown = redraw_text_bounding_box(mut scene, 1, container, mut fonts)
+            let is_note = before[0].ty is .StickyNote
+            r.same("redraw $i grown", grown.is_some(), !is_note && scene.elements[0].height != before[0].height)
+            r.same_scene("redraw $i ${before[0].ty}", scene, before, at(c, "after")?, WIDTH_SLACK)
+        }
+        r.verify()
+        assert list.len() == 320
+    }
+}
+
+test "labels follow their containers through a resize" {
+    provide { std.sys.SystemFs } {
+        let cases = read_fixture("text_layout")?
+        let fonts = open_test_fonts()?
+        defer fonts.close()
+        let list = at(cases, "resizes")?
+        let r = Report {}
+        for i in 0..list.len() {
+            let c = nth(list, i)?
+            let before = elements_from(at(c, "before")?)?
+            let scene = model.Scene.new(before.clone())
+            let flags = at(c, "flags")?
+            handle_bind_text_resize(mut scene, 1, BindTextResize {
+                handle: handle_named(at(c, "handle")?.as_str())
+                should_maintain_aspect_ratio: flag_of(nth(flags, 0)?)
+                should_resize_from_center: flag_of(nth(flags, 1)?)
+                flip_by_y: flag_of(nth(flags, 2)?)
+            }, mut fonts)
+            r.same_scene("resize $i ${before[1].ty}", scene, before, at(c, "after")?, WIDTH_SLACK)
+        }
+        r.verify()
+        assert list.len() == 320
+    }
+}
+
+test "labels turn with their containers" {
+    provide { std.sys.SystemFs } {
+        let cases = read_fixture("text_layout")?
+        let list = at(cases, "angles")?
+        let r = Report {}
+        for i in 0..list.len() {
+            let c = nth(list, i)?
+            let before = elements_from(at(c, "before")?)?
+            let scene = model.Scene.new(before.clone())
+            let _ = update_bound_text_angle(mut scene, 0, 1)
+            r.same_scene("angle $i ${before[0].ty}", scene, before, at(c, "after")?, 0.0)
+        }
+        r.verify()
+        assert list.len() == 60
+    }
+}
+
+test "new texts are measured and pinned by their alignment" {
+    provide { std.sys.SystemFs } {
+        let cases = read_fixture("text_layout")?
+        let fonts = open_test_fonts()?
+        defer fonts.close()
+        let list = at(cases, "news")?
+        let r = Report {}
+        for i in 0..list.len() {
+            let c = nth(list, i)?
+            let opts = at(c, "opts")?
+            let given = element_from(opts)?
+            given.ty = .Text
+            if opts.get_view("lineHeight").is_none() { given.line_height = 0.0 }
+            let env = model.Env.for_tests(1)
+            let e = new_text_element(move given, mut env, mut fonts)
+            r.same_element("new $i", e, model.Element { ty: .Text, id: "id0", created: .Some(1.0) }, .Some(at(c, "out")?), WIDTH_SLACK)
+        }
+        r.verify()
+        assert list.len() == 160
+    }
+}
+
+test "a text keeps its anchor as it is edited" {
+    provide { std.sys.SystemFs } {
+        let cases = read_fixture("text_layout")?
+        let fonts = open_test_fonts()?
+        defer fonts.close()
+        let list = at(cases, "refreshes")?
+        let r = Report {}
+        for i in 0..list.len() {
+            let c = nth(list, i)?
+            let scene = model.Scene.new([element_from(at(c, "container")?)?, element_from(at(c, "text")?)?])
+            let container: Option<view model.Element> = if flag_of(at(c, "bound")?) { .Some(scene.elements[0]) } else { .None }
+            let got = refresh_text_dimensions(scene.elements[1], container, scene, str_of(at(c, "content")?), opt_num(at(c, "maxWidth")?), mut fonts)
+            let want = at(c, "out")?
+            r.same("refresh $i exists", got.is_some(), !want.is_null())
+            if got is .Some(d) {
+                r.same("refresh $i text", d.text, str_of(at(want, "text")?))
+                r.same_list("refresh $i box", [d.x, d.y, d.width, d.height], at(want, "box")?, WIDTH_SLACK)
+                r.same("refresh $i wraps", d.auto_resize == .Some(false), flag_of(at(want, "fixed")?))
+            }
+        }
+        r.verify()
+        assert list.len() == 320
+    }
+}
+
+test "versions and strings hash as upstream's do" {
+    provide { std.sys.SystemFs } {
+        let cases = read_fixture("text_layout")?
+        let list = at(cases, "hashes")?
+        for i in 0..list.len() {
+            let c = nth(list, i)?
+            let elements: Vec<model.Element> = []
+            for nonce in nums_of(at(c, "nonces")?) { elements.push(model.Element { version_nonce: nonce.to_u32(), version: 2 }) }
+            assert hash_elements_version(elements).to_f64() == num_of(at(c, "elements")?)
+            assert hash_string(str_of(at(c, "text")?)).to_f64() == num_of(at(c, "hash")?)
+            assert get_scene_version(elements) == elements.len() * 2
+        }
+    }
+}
