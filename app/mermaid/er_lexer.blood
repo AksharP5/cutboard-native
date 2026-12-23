@@ -1,0 +1,229 @@
+/// ER diagram tokens. Port of Pele's `diagrams/er/lexer.ts` and `tokens.ts`.
+namespace mermaid
+
+@derive(Copy, Eq, Show)
+enum ErToken {
+    End, Invalid, ErDiagram, Eof, Newline, Colon, StyleSeparator, BlockStart, BlockStop, Sqs, Sqe, AccTitle, AccTitleValue, AccDescr, AccDescrValue
+    AccDescrMultilineValue, EndKw, Subgraph, DirectionTb, DirectionBt, DirectionRl, DirectionLr, Classdef, UnicodeText, StyleText, Comma, Class, Style
+    Semi, Num, Brkt, EntityName, DecimalNum, EntityOne, AttributeWord, AttributeKey, Comment, ZeroOrOne, ZeroOrMore, OneOrMore, OnlyOne, MdParent
+    NonIdentifying, Identifying, Word, Char
+}
+
+@derive(Copy, Eq)
+enum ErState { Initial, Block, BackQuoted, AccTitle, AccDescr, AccDescrMultiline, Style }
+
+struct ErLexer { s: Scan<ErToken, ErState>, direction_failed: u64 = 0 }
+
+/// Characters of a name outside quotes; letters beyond ASCII all are.
+priv fn is_er_text(c: u8) -> bool { is_word(c) || c >= 128 || c == '-' || c == '*' || c == '.' }
+
+/// Mermaid's attribute pattern ignores case, which lets the micro sign into its range of À and what follows.
+priv fn is_attribute(b: [u8], i: u64, first: bool) -> bool {
+    let c = at(b, i)
+    if c >= 128 {
+        let code = cell(b, i).c
+        return code >= 0xc0 || code == 0xb5
+    }
+    if first { is_word(c) && !is_digit(c) || c == '*' } else { is_word(c) || has_byte("-*.[](),", c) }
+}
+
+fn ErLexer.enter(mut l: ErLexer, state: ErState, kind: ErToken, end: u64) -> bool {
+    l.s.state = state
+    l.s.emit(kind, end)
+}
+
+fn ErLexer.quoted(mut l: ErLexer) -> bool {
+    let e = l.s.p + 1 + index_or_end(l.s.src[l.s.p + 1..], "\"", 0)
+    if e == l.s.src.len() { return l.s.take(.Char, 1) }
+    let inside = l.s.src[l.s.p + 1..e]
+    l.s.emit(if inside.is_empty() || rx("[%\\\\\\r\\n\\v\\x08]").test(inside) { .Word } else { .EntityName }, e + 1)
+}
+
+fn ErLexer.number(mut l: ErLexer, c: u8) -> bool {
+    let d = l.s.byte(1)
+    if d == '+' && c <= '1' { return l.s.take(if c == '1' { .OneOrMore } else { .ZeroOrMore }, 2) }
+    let decimal = rx("\\d+\\.\\d+").end_at(l.s.src, l.s.p)
+    if decimal >= 0 { return l.s.emit(.DecimalNum, decimal.to_u64()) }
+    if c == '1' {
+        let f = at(l.s.src, l.s.past_space(1))
+        if is_space(l.s.src, l.s.p + 1) && (is_word(f) || f == '"' || f == '\'') { return l.s.take(.OnlyOne, 1) }
+        if (d == '-' || d == '.') && (l.s.byte(2) == '-' || l.s.byte(2) == '.') { return l.s.take(.OnlyOne, 1) }
+        if !is_word(d) { return l.s.take(.EntityOne, 1) }
+    }
+    l.s.emit(.Num, rx("\\d+").end_at(l.s.src, l.s.p).to_u64())
+}
+
+/// Keywords and the marks that end relationships, in either case. A word ends where a word would.
+const ER_WORDS: [(str, ErToken); 24] = [
+    ("erdiagram", .ErDiagram), ("end", .EndKw), ("style", .Style), ("subgraph", .Subgraph), ("classdef", .Classdef), ("class", .Class), ("one or zero", .ZeroOrOne)
+    ("one or more", .OneOrMore), ("one or many", .OneOrMore), ("one", .OnlyOne), ("only one", .OnlyOne), ("o|", .ZeroOrOne), ("o{", .ZeroOrMore)
+    ("optionally to", .NonIdentifying), ("zero or one", .ZeroOrOne), ("zero or more", .ZeroOrMore), ("zero or many", .ZeroOrMore), ("many(0)", .ZeroOrMore)
+    ("many(1)", .OneOrMore), ("many", .ZeroOrMore), ("to", .Identifying), ("|o", .ZeroOrOne), ("||", .OnlyOne), ("|{", .OneOrMore)
+]
+const ER_MARKS: [(str, ErToken); 6] = [("}o", .ZeroOrMore), ("}|", .OneOrMore), ("..", .NonIdentifying), (".-", .NonIdentifying), ("--", .Identifying), ("-.", .NonIdentifying)]
+
+fn ErLexer.keyword(mut l: ErLexer) -> bool {
+    let c = ascii_lower(l.s.byte())
+    if !has_byte("escozmtu|}.-", c) { return false }
+    if c == 'u' { return has_byte(".-|", l.s.byte(1)) && l.s.take(.MdParent, 1) }
+    let end = std.num.min<u64>(l.s.p + 14, l.s.src.len())
+    let ahead: Vec<u8> = []
+    let b: [u8] = l.s.src
+    for x in b[l.s.p..end] { ahead.push(ascii_lower(x)) }
+    for (word, kind) in ER_WORDS {
+        let w: [u8] = word
+        if ahead.len() < w.len() || ahead[..w.len()] != w { continue }
+        let last = w[w.len() - 1]
+        if is_letter(last) && is_word(at(ahead, w.len())) { continue }
+        if kind is .EndKw { return l.s.emit(kind, l.s.past_space(3)) }
+        if kind is .Style | .Classdef { l.s.state = .Style }
+        return l.s.take(kind, w.len())
+    }
+    for (word, kind) in ER_MARKS {
+        let w: [u8] = word
+        if ahead.len() < 2 || ahead[..2] != w || w[1] == 'o' && is_word(at(ahead, 2)) { continue }
+        return l.s.take(kind, 2)
+    }
+    false
+}
+
+fn ErLexer.accessibility(mut l: ErLexer) -> bool {
+    for (pattern, state, kind) in [("accTitle\\s*:\\s*", ErState.AccTitle, ErToken.AccTitle), ("accDescr\\s*:\\s*", .AccDescr, .AccDescr)] {
+        let e = rx(pattern, "i").end_at(l.s.src, l.s.p)
+        if e >= 0 { return l.enter(state, kind, e.to_u64()) }
+    }
+    let e = rx("accDescr\\s*\\{\\s*", "i").end_at(l.s.src, l.s.p)
+    if e < 0 { return false }
+    l.s.state = .AccDescrMultiline
+    l.s.p = e.to_u64()
+    true
+}
+
+fn ErLexer.line_feeds(mut l: ErLexer) -> bool {
+    let e = l.s.p
+    while at(l.s.src, e) == '\n' { e += 1 }
+    l.s.emit(.Newline, e)
+}
+
+fn ErLexer.initial(mut l: ErLexer) -> bool {
+    let c = l.s.byte()
+    if c | 32 == 'a' && l.accessibility() { return true }
+    if l.s.direction(mut l.direction_failed, [("TB", .DirectionTb), ("BT", .DirectionBt), ("RL", .DirectionRl), ("LR", .DirectionLr)], "i") { return true }
+    match c {
+        ' ' | '\t' | '\r' => {
+            while has_byte(" \t\r", l.s.byte()) { l.s.p += 1 }
+            return true
+        }
+        '\n' => return l.line_feeds()
+        '"' => return l.quoted()
+        '{' => return l.enter(.Block, .BlockStart, l.s.p + 1)
+        '#' => return l.s.take(.Brkt, 1)
+        ',' => return l.s.take(.Comma, 1)
+        ':' => return if l.s.sees(":::") { l.s.take(.StyleSeparator, 3) } else { l.s.take(.Colon, 1) }
+        '[' => return l.s.take(.Sqs, 1)
+        ']' => return l.s.take(.Sqe, 1)
+        _ => {}
+    }
+    if is_digit(c) { return l.number(c) }
+    if l.keyword() { return true }
+    if !is_er_text(c) { return l.s.take(.Char, 1) }
+    let e = l.s.p
+    while is_er_text(at(l.s.src, e)) { e += 1 }
+    l.s.emit(.UnicodeText, e)
+}
+
+/// Mermaid's rule for generic types: a run without spaces that holds a `~`, through the last `~` on the line.
+fn ErLexer.generic(mut l: ErLexer) -> bool {
+    let run = l.s.p
+    while run < l.s.src.len() && !is_space(l.s.src, run) { run += char_len(l.s.src, run) }
+    let first = index_of(l.s.src[l.s.p..run], "~")
+    if first < 0 { return false }
+    let last = last_index_of(l.s.src[l.s.p..l.s.line_end()], "~")
+    if last <= first { return false }
+    let e = l.s.p + last.to_u64() + 1
+    while e < l.s.src.len() && !is_space(l.s.src, e) { e += char_len(l.s.src, e) }
+    l.s.emit(.AttributeWord, e)
+}
+
+fn ErLexer.block(mut l: ErLexer) -> bool {
+    let c = l.s.byte()
+    if is_space(l.s.src, l.s.p) {
+        l.s.p = l.s.past_space()
+        return true
+    }
+    if has_byte("pfu", c | 32) && l.s.byte(1) | 32 == 'k' && !is_word(l.s.byte(2)) { return l.s.take(.AttributeKey, 2) }
+    if l.generic() { return true }
+    if is_attribute(l.s.src, l.s.p, true) {
+        let e = l.s.p + char_len(l.s.src, l.s.p)
+        while is_attribute(l.s.src, e, false) { e += char_len(l.s.src, e) }
+        return l.s.emit(.AttributeWord, e)
+    }
+    if c == '`' {
+        l.s.state = .BackQuoted
+        l.s.p += 1
+        return true
+    }
+    if c == '"' {
+        let e = index_of(l.s.src, "\"", l.s.p + 1)
+        if e >= 0 { return l.s.emit(.Comment, e.to_u64() + 1) }
+    }
+    if c == '}' { return l.enter(.Initial, .BlockStop, l.s.p + 1) }
+    l.s.take(.Char, char_len(l.s.src, l.s.p))
+}
+
+fn ErLexer.style(mut l: ErLexer) -> bool {
+    let c = l.s.byte()
+    if c == '\n' {
+        l.s.state = .Initial
+        return l.line_feeds()
+    }
+    if is_space(l.s.src, l.s.p) {
+        l.s.p = l.s.past_space()
+        return true
+    }
+    match c {
+        ':' => return l.s.take(.Colon, 1)
+        ',' => return l.s.take(.Comma, 1)
+        '#' => return l.s.take(.Brkt, 1)
+        ';' => return l.s.take(.Semi, 1)
+        _ => {}
+    }
+    let e = l.s.p
+    while is_er_text(at(l.s.src, e)) && at(l.s.src, e) != '.' { e += 1 }
+    e > l.s.p && l.s.emit(.StyleText, e)
+}
+
+/// One step of any state; false where no rule matches.
+fn ErLexer.step(mut l: ErLexer) -> bool {
+    match l.s.state {
+        .Initial => return l.initial()
+        .Block => return l.block()
+        .Style => return l.style()
+        .AccTitle => return l.enter(.Initial, .AccTitleValue, l.s.until("\n"))
+        .AccDescr => return l.enter(.Initial, .AccDescrValue, l.s.until("\n"))
+        .BackQuoted => if l.s.byte() != '`' { return l.s.emit(.AttributeWord, l.s.until("`")) }
+        .AccDescrMultiline => if l.s.byte() != '}' { return l.s.emit(.AccDescrMultilineValue, l.s.until("}")) }
+    }
+    l.s.state = if l.s.state is .BackQuoted { .Block } else { .Initial }
+    l.s.p += 1
+    true
+}
+
+fn tokenize_er(src: str) -> Tokens<ErToken> {
+    let l = ErLexer { s: Scan.of(src, ErState.Initial) }
+    while !l.s.done() {
+        if !l.step() {
+            l.s.mark(.Invalid, l.s.p)
+            return l.s.out
+        }
+    }
+    match l.s.state {
+        .Initial => l.s.mark(.Eof, src.len())
+        .AccTitle => l.s.mark(.AccTitleValue, src.len())
+        .AccDescr => l.s.mark(.AccDescrValue, src.len())
+        .AccDescrMultiline => l.s.mark(.AccDescrMultilineValue, src.len())
+        _ => {}
+    }
+    l.s.mark(.End, src.len())
+    l.s.out
+}

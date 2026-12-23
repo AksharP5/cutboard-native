@@ -1,0 +1,145 @@
+/// The keys of each action (`keyTest`) and the keys of the tools (`findShapeByKey`). Port of the `keyTest`s in
+/// `actions`, `common/src/keys.ts`, `shortcut.ts` and the table in `components/Tools.tsx`.
+namespace editor
+
+/// Whether the key press is a shortcut of the action, in the current state.
+pub fn key_test(mut e: Editor, name: ActionName, k: Key) -> bool {
+    let command = k.mods.command()
+    let shift = k.mods.shift
+    let alt = k.mods.alt
+    match name {
+        .AlignTop => command && shift && k.key == "ArrowUp"
+        .AlignBottom => command && shift && k.key == "ArrowDown"
+        .AlignLeft => command && shift && k.key == "ArrowLeft"
+        .AlignRight => command && shift && k.key == "ArrowRight"
+        .ZoomIn => (k.code == "Equal" || k.code == "NumpadAdd") && (command || shift)
+        .ZoomOut => (k.code == "Minus" || k.code == "NumpadSubtract") && (command || shift)
+        .ResetZoom => (k.code == "Digit0" || k.code == "Numpad0") && (command || shift)
+        .ZoomToFitSelection => k.code == "Digit3" && shift && !alt && !command
+        .ZoomToFitSelectionInViewport => k.code == "Digit2" && shift && !alt && !command
+        .ZoomToFit => k.code == "Digit1" && shift && !alt && !command
+        .ToggleTheme => !command && alt && shift && k.code == "KeyD"
+        .Cut => command && k.key == "x"
+        .CopyAsPng => k.code == "KeyC" && alt && shift
+        .DeleteSelectedElements => (k.key == "Backspace" || k.key == "Delete") && !command
+        .Deselect => tests_deselect(e, k)
+        .DistributeHorizontally => !command && alt && k.code == "KeyH"
+        .DistributeVertically => !command && alt && k.code == "KeyV"
+        .DuplicateSelection => command && k.key == "d"
+        .ToggleElementLock => std.text.lower(k.key) == "l" && command && shift && e.selection().len() > 0
+        // Without a file to save to, saving asks for one.
+        .SaveToActiveFile => k.key == "s" && command && !shift
+        .SaveFileToDisk => std.text.lower(k.key) == "s" && shift && command
+        .LoadScene => command && k.key == "o"
+        .Finalize => {
+            let is_editing = if e.state.selected_linear_element is .Some(l) { l.is_editing } else { false }
+            (k.key == "Escape" && is_editing) || ((k.key == "Escape" || k.key == "Enter") && e.state.multi_element.is_some())
+        }
+        .FlipHorizontal => shift && k.code == "KeyH"
+        .FlipVertical => shift && k.code == "KeyV" && !command
+        .Group => !shift && command && k.key == "g"
+        .Ungroup => shift && command && k.key == "G"
+        .Undo => command && match_key(k, "z") && !shift
+        .Redo => (command && shift && match_key(k, "z")) || (command && !shift && match_key(k, "y"))
+        .Hyperlink => command && k.key == "k"
+        .ToggleShortcuts => k.key == "?"
+        .DecreaseFontSize => command && shift && (k.key == "<" || k.key == ",")
+        .IncreaseFontSize => command && shift && (k.key == ">" || k.key == ".")
+        .SelectAll => command && k.key == "a"
+        .CopyStyles => command && alt && k.code == "KeyC"
+        .PasteStyles => command && alt && k.code == "KeyV"
+        .AutoResize => is_text_auto_resize_shortcut(k) && e.selection().any { i => is_free_text(e.scene.elements[i]) }
+        .GridMode => command && k.code == "Quote"
+        .ObjectsSnapMode => !command && alt && k.code == "KeyS"
+        .SearchMenu => command && k.key == "f"
+        .Stats => !command && alt && k.code == "Slash"
+        .ViewMode => !command && alt && k.code == "KeyR"
+        .ToggleWrap => !command && !alt && !shift && match_key(k, "w") && e.selection().len() > 0
+        .ZenMode => !command && alt && match_key(k, "z")
+        .SendBackward => command && !shift && k.code == "BracketLeft"
+        .BringForward => command && !shift && k.code == "BracketRight"
+        .SendToBack => command && (if IS_DARWIN { alt } else { shift }) && k.code == "BracketLeft"
+        .BringToFront => command && (if IS_DARWIN { alt } else { shift }) && k.code == "BracketRight"
+        _ => false
+    }
+}
+
+/// `isTextAutoResizeShortcut`.
+pub fn is_text_auto_resize_shortcut(k: Key) -> bool { k.mods.alt && !k.mods.command() && !k.mods.shift && match_key(k, "w") }
+
+/// A text that is no label.
+pub fn is_free_text(e: model.Element) -> bool { e.ty is .Text && !e.is_bound_to_container() }
+
+/// `isCommandPaletteToggleShortcut`.
+pub fn is_command_palette_shortcut(k: Key) -> bool {
+    !k.mods.alt && k.mods.command() && ((k.mods.shift && std.text.lower(k.key) == "p") || k.key == "/")
+}
+
+/// Escape leaves the tool, the group or the selection, when there is one to leave.
+priv fn tests_deselect(e: Editor, k: Key) -> bool {
+    if k.key != "Escape" || k.target is .Field { return false }
+    if e.state.new_element.is_some() || e.state.multi_element.is_some() { return false }
+    if e.state.selected_linear_element is .Some(l) { return !l.is_editing }
+    e.state.active_embeddable.is_some() || e.state.active_tool.ty != e.preferred_selection_tool()
+        || e.state.editing_group_id.is_some() || model.is_some_element_selected(e.scene, e.state.selected_element_ids)
+}
+
+/// `matchKey`: by the letter, or by the place of the key on layouts without Latin letters.
+pub fn match_key(k: Key, key: str) -> bool {
+    if std.text.lower(k.key) == key { return true }
+    let code = match key { "z" => "KeyZ", "y" => "KeyY", "w" => "KeyW", _ => { return false } }
+    let is_latin = k.key.len() == 1 && std.text.is_ascii_alpha(k.key.byte(0))
+    !is_latin && k.code == code
+}
+
+pub fn is_arrow_key(key: str) -> bool { key == "ArrowLeft" || key == "ArrowRight" || key == "ArrowDown" || key == "ArrowUp" }
+
+/// The keys of a tool in the toolbar. `shift` tells that the letters need Shift.
+pub struct ToolKeys { pub tool: model.ToolType, pub letters: str = "", pub digit: str = "", pub shift: bool = false }
+
+/// `TOOLS`, in upstream's order.
+pub const TOOL_KEYS: [ToolKeys; 16] = [
+    ToolKeys { tool: .Hand, letters: "h" }
+    ToolKeys { tool: .Selection, letters: "v", digit: "1" }
+    ToolKeys { tool: .Rectangle, letters: "r", digit: "2" }
+    ToolKeys { tool: .Diamond, letters: "d", digit: "3" }
+    ToolKeys { tool: .Ellipse, letters: "o", digit: "4" }
+    ToolKeys { tool: .Arrow, letters: "a", digit: "5" }
+    ToolKeys { tool: .Line, letters: "l", digit: "6" }
+    ToolKeys { tool: .Freedraw, letters: "px", digit: "7" }
+    ToolKeys { tool: .Text, letters: "t", digit: "8" }
+    ToolKeys { tool: .StickyNote, letters: "n" }
+    ToolKeys { tool: .Image, digit: "9" }
+    ToolKeys { tool: .Eraser, letters: "e", digit: "0" }
+    ToolKeys { tool: .Frame, letters: "f" }
+    ToolKeys { tool: .Autoshape, letters: "x", shift: true }
+    ToolKeys { tool: .Laser, letters: "k" }
+    ToolKeys { tool: .BucketFill, letters: "b" }
+]
+
+/// `findShapeByKey`. The key of the selection tool switches to whichever selection tool is preferred.
+pub fn find_shape_by_key(e: Editor, key: str, shift: bool) -> Option<model.ToolType> {
+    let lower = std.text.lower(key)
+    for t in TOOL_KEYS {
+        if shift != t.shift { continue }
+        let is_letter = lower.len() == 1 && t.letters.contains(lower)
+        if (t.digit.len() > 0 && key == t.digit) || is_letter {
+            return .Some(if t.tool is .Selection { e.preferred_selection_tool() } else { t.tool })
+        }
+    }
+    .None
+}
+
+/// `getShortcutKey`: `CtrlOrCmd+Shift+G` as this system writes it, in English.
+pub fn get_shortcut_key(shortcut: str) -> str {
+    let out = ""
+    for part in shortcut.split("+") {
+        if out.len() > 0 { out.push("+") }
+        match part {
+            "CtrlOrCmd" => out.push(if IS_DARWIN { "Cmd" } else { "Ctrl" })
+            "Alt" => out.push(if IS_DARWIN { "Option" } else { "Alt" })
+            _ => out.push(part)
+        }
+    }
+    out
+}

@@ -1,0 +1,33 @@
+/// SIGTERM and SIGINT as `Event.Quit` on macOS. SDL turns them into its quit event too, but there nothing wakes its event wait, so an idle app would live on until the next event.
+namespace platform
+
+priv const SIGNAL_INT: i32 = 2
+priv const SIGNAL_TERM: i32 = 15
+priv const QUIT: u64 = 0x100
+
+/// Call before `Sdl.init`, which would install SDL's own handlers.
+priv fn listen_for_signals() needs { Sdl } {
+    if !(std.os.target() is .MacOs) { return }
+    if !Sdl.set_hint(c"SDL_NO_SIGNAL_HANDLERS", c"1") { return }
+    let default_symbols: i64 = -2
+    let kind = Sdl.mac_symbol(default_symbols, c"_dispatch_source_type_signal")
+    if kind == 0 { return }
+    for signal in [SIGNAL_INT, SIGNAL_TERM] {
+        // A handler that does nothing, rather than ignoring the signal, which programs started from here would inherit.
+        let _ = Sdl.mac_signal(signal, Sdl.signal_hook())
+        let source = Sdl.mac_source(kind, signal.to_u64(), 0, Sdl.mac_queue(0, 0))
+        Sdl.mac_source_handler(source, Sdl.signal_quit_hook())
+        Sdl.mac_resume(source)
+    }
+}
+
+@c_fn("platform_signal")
+priv fn signal_received(_signal: i32) {}
+
+/// Runs on a dispatch thread, where pushing an event is allowed and wakes the wait.
+@c_fn("platform_signal_quit")
+priv fn signal_quit(_context: u64) needs { Sdl } {
+    let e: [u64; 16] = [0; 16]
+    e[0] = QUIT
+    let _ = Sdl.push_event(e)
+}

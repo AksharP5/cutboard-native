@@ -1,0 +1,136 @@
+/// Pulling the handles of the selection: resizing, turning and cropping. Port of the parts of
+/// `components/App.selectionTool.ts` that `selection_tool.blood` does not have.
+namespace editor
+
+/// `shouldMaintainAspectRatio` and `shouldResizeFromCenter`.
+priv fn keeps_proportions(m: Mods) -> bool { m.shift }
+priv fn resizes_from_center(m: Mods) -> bool { m.alt }
+
+/// `maybeHandleResize`: brings the grabbed handle to `press.last_coords`. Also runs when a key goes down or up during
+/// the press, since the modifiers change the result. `true` when nothing else is to be done.
+priv fn maybe_handle_resize(mut e: Editor, mut p: Press, mods: Mods) -> bool {
+    if e.state.cropping_element_id.is_some() { return maybe_handle_crop(mut e, mut p, mods) }
+    let selected = e.selection()
+    let frames = shape.get_frame_like_elements(e.scene, selected)
+    let handle = p.resize.handle
+    if frames.len() > 0 && handle is .Some(.Rotation) { return false }
+    if selected.len() == 1 && e.scene.elements[selected[0]].is_elbow_arrow() { return false }
+    let rotates = handle is .Some(.Rotation)
+    let resizes = handle.is_some() && !rotates
+    // An alt-click on a handle cycles the selection, so pulling it with Alt takes a deliberate drag.
+    if mods.alt && resizes && !e.state.is_resizing && geo.point_distance(p.origin, p.last_coords) * e.state.zoom < model.DRAGGING_THRESHOLD {
+        return true
+    }
+    e.state.is_resizing = resizes
+    e.state.is_rotating = rotates
+    e.state.active_embeddable = .None
+
+    let at = p.last_coords
+    let pointer = e.grid_point(geo.pt(at.x - p.resize.offset.x, at.y - p.resize.offset.y), mods)
+    if !e.state.selected_elements_are_being_dragged {
+        let on_grid = e.grid_point(at, mods)
+        let by = geo.pt(on_grid.x - p.origin_in_grid.x, on_grid.y - p.origin_in_grid.y)
+        cache_snap_points(mut e, selected, mods, false)
+        let snapped = shape.snap_resizing_elements(e.snap, e.scene, selected, p.resize.bounds, by, handle, e.state, mods.command())
+        pointer = pointer.add(snapped.offset)
+        e.state.snap_lines = move snapped.lines
+    }
+
+    let .Some(h) = handle else {
+        if selected.len() != 1 { return false }
+        if e.scene.elements[selected[0]].ty is .Text {
+            follow_bound_arrows(mut e, selected[0])
+        }
+        e.state.elements_to_highlight = .Some([])
+        return true
+    }
+    // Images keep their proportions unless Shift is held, and so do the corners of a sticky note.
+    let is_proportional = selected.any({ i => e.scene.elements[i].ty is .Image })
+        || (selected.len() == 1 && e.scene.elements[selected[0]].ty is .StickyNote && h.is_corner())
+    let drag = shape.TransformDrag {
+        handle: h
+        pointer
+        center: p.resize.center
+        should_rotate_with_discrete_angle: mods.shift
+        options: shape.ResizeOptions {
+            should_maintain_aspect_ratio: if is_proportional { !keeps_proportions(mods) } else { keeps_proportions(mods) }
+            should_resize_from_center: resizes_from_center(mods)
+        }
+    }
+    let .Some(originals) = p.originals else { return false }
+    if !shape.transform_elements(mut e.scene, originals, selected, drag, mut e.fonts) { return false }
+
+    let highlighted: Vec<str> = []
+    if frames.len() > 0 {
+        e.live.update(e.scene)
+        for f in frames {
+            for i in shape.get_elements_in_resizing_frame(e.scene, e.live.positions, e.scene.elements[f], e.state.editing_group_id, mut e.bounds) {
+                if !highlighted.contains(e.scene.elements[i].id) { highlighted.push(e.scene.elements[i].id.clone()) }
+            }
+        }
+    }
+    e.state.elements_to_highlight = .Some(move highlighted)
+    true
+}
+
+/// `maybeCacheReferenceSnapPoints`: what the selection can snap to, worked out once a gesture.
+priv fn cache_snap_points(mut e: Editor, selected: [u64], mods: Mods, recompute: bool) {
+    if !shape.is_snapping_enabled(e.state, mods.command()) || (!recompute && e.snap.has_reference_points()) { return }
+    e.snap.set_reference_snap_points(e.scene, selected, shape.Viewport.of(e.state), mut e.bounds)
+}
+
+/// `maybeCacheVisibleGaps`.
+priv fn cache_snap_gaps(mut e: Editor, selected: [u64], mods: Mods, recompute: bool) {
+    if !shape.is_snapping_enabled(e.state, mods.command()) || (!recompute && e.snap.has_visible_gaps()) { return }
+    e.snap.set_visible_gaps(e.scene, selected, shape.Viewport.of(e.state), mut e.bounds)
+}
+
+/// `maybeHandleCrop`: while an image is cropped its handles move the edges of the crop.
+priv fn maybe_handle_crop(mut e: Editor, mut p: Press, mods: Mods) -> bool {
+    let .Some(handle) = p.resize.handle else { return false }
+    let .Some(i) = e.find(e.state.cropping_element_id) else { return false }
+    if handle is .Rotation || !(e.scene.elements[i].ty is .Image) { return false }
+    let .Some(natural) = e.image_size(i) else { return true }
+    let .Some(originals) = p.originals else { return true }
+    let .Some(original) = originals.get(e.scene.elements[i].id) else { return true }
+
+    let at = p.last_coords
+    let on_grid = e.grid_point(at, mods)
+    let by = geo.pt(on_grid.x - p.origin_in_grid.x, on_grid.y - p.origin_in_grid.y)
+    cache_snap_points(mut e, [i], mods, false)
+    let snapped = shape.snap_resizing_elements(e.snap, e.scene, [i], p.resize.bounds, by, .Some(handle), e.state, mods.command())
+    let pointer = e.grid_point(geo.pt(at.x - p.resize.offset.x, at.y - p.resize.offset.y), mods).add(snapped.offset)
+    let options = shape.ResizeOptions { should_maintain_aspect_ratio: keeps_proportions(mods), should_resize_from_center: resizes_from_center(mods) }
+    let cropped = shape.crop_element(original, e.scene, handle, natural, pointer, options)
+    let _ = e.scene.mutate(i, cropped.update())
+    follow_bound_arrows(mut e, i)
+    e.state.is_cropping = true
+    e.state.snap_lines = move snapped.lines
+    true
+}
+
+/// The natural size of an image that has arrived.
+pub fn Editor.image_size(e: Editor, i: u64) -> Option<geo.Size> {
+    let .Some(file) = e.scene.elements[i].file_id else { return .None }
+    e.image_sizes.lookup(file)
+}
+
+/// Moves the arrows bound to an element after it changed (`updateBoundElements`).
+pub fn follow_bound_arrows(mut e: Editor, i: u64) {
+    let labels: Vec<u64> = []
+    shape.update_bound_elements(mut e.scene, i, Set.new(), mut labels)
+    shape.wrap_arrow_labels(mut e.scene, labels, mut e.fonts)
+}
+
+/// `maybeUncropSides`: a double click on a handle opens its sides again, and with Alt the opposite ones too. `true`
+/// when there was a handle.
+priv fn maybe_uncrop_sides(mut e: Editor, i: u64, p: geo.Point, mirrored: bool) -> bool {
+    if !is_id(e.state.cropping_element_id, e.scene.elements[i].id) { return false }
+    let .Some(hit) = e.get_transform_handle_at([i], p, e.state.last_pointer_down_with) else { return false }
+    if hit.handle is .Rotation { return false }
+    let .Some(open) = shape.uncrop_element_sides(e.scene.elements[i], e.scene, hit.handle, mirrored) else { return true }
+    e.store.schedule_capture()
+    let _ = e.scene.mutate(i, open.update())
+    follow_bound_arrows(mut e, i)
+    true
+}

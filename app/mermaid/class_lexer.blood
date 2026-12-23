@@ -96,28 +96,8 @@ fn ClassLexer.common(mut l: ClassLexer) -> bool {
     is_unicode_letter(cell(l.s.src, l.s.p).c) && l.s.take(.UnicodeText, char_len(l.s.src, l.s.p))
 }
 
-/// A `direction` statement, which takes its whole line from any place before the word on.
-fn ClassLexer.direction(mut l: ClassLexer) -> bool {
-    if l.s.p < l.direction_failed { return false }
-    let next = index_of(l.s.src, "direction", l.s.p)
-    if next < 0 {
-        l.direction_failed = l.s.src.len() + 1
-        return false
-    }
-    let line_end = l.s.line_end()
-    if next.to_u64() < line_end {
-        for (name, kind) in [("TB", ClassToken.DirectionTb), ("BT", .DirectionBt), ("RL", .DirectionRl), ("LR", .DirectionLr)] {
-            let e = rx(".*direction\\s+$name[^\\n]*").end_at(l.s.src, l.s.p)
-            if e >= 0 { return l.s.emit(kind, e.to_u64()) }
-        }
-    }
-    // No direction statement starts anywhere in the rest of this line either.
-    l.direction_failed = line_end
-    false
-}
-
 fn ClassLexer.initial(mut l: ClassLexer) -> bool {
-    if l.direction() { return true }
+    if l.s.direction(mut l.direction_failed, [("TB", .DirectionTb), ("BT", .DirectionBt), ("RL", .DirectionRl), ("LR", .DirectionLr)]) { return true }
     if is_space(l.s.src, l.s.p) { return l.space(false) }
     if l.s.sees("%%") {
         l.s.p = l.s.until("\n")

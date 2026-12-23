@@ -1,0 +1,93 @@
+/// Reads what the `oracle/data-*.ts` suites write and compares whole elements with it.
+namespace data
+
+/// Chromium adds glyph widths as 32-bit floats; `typeface` agrees with it to about 0.002 px.
+const WIDTH_SLACK: f64 = 0.01
+
+fn read_fixture(name: str) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    std.json.Value.parse(std.sys.Fs.read_text("app/data/fixtures/$name.json")?)?
+}
+
+fn open_test_fonts() -> typeface.Fonts needs { std.sys.Fs } fails { std.sys.IoError } { typeface.Fonts.open("assets/fonts/bundled.ttc")? }
+
+fn at(v: std.json.Value, key: str) -> view std.json.Value from { v } fails { NotFound } { v.get_view(key) ?? fail NotFound {} }
+fn nth(v: std.json.Value, i: u64) -> view std.json.Value from { v } fails { NotFound } { v.at_view(i) ?? fail NotFound {} }
+
+/// A number, which JSON has as text if it isn't finite.
+fn num_of(v: std.json.Value) -> f64 {
+    if v.as_f64() is .Some(x) { return x }
+    match v.as_str() ?? "" {
+        "Infinity" => std.f64.INFINITY
+        "-Infinity" => std.f64.NEG_INFINITY
+        "NaN" => std.f64.NAN
+        text => model.js_parse_float(text)
+    }
+}
+fn str_of(v: std.json.Value) -> str { v.as_str() ?? "" }
+fn opt_str(v: std.json.Value) -> Option<str> { v.as_str() }
+fn flag_of(v: std.json.Value) -> bool { v.as_bool() ?? false }
+fn nums_of(v: std.json.Value) -> Vec<f64> { [if v.at_view(i) is .Some(x) { num_of(x) } else { std.f64.NAN } for i in 0..v.len()] }
+fn strs_of(v: std.json.Value) -> Vec<str> { [if v.at_view(i) is .Some(x) { str_of(x) } else { "" } for i in 0..v.len()] }
+
+fn close_to(a: f64, b: f64, slack: f64) -> bool {
+    if a != a || b != b { return a != a && b != b }
+    a == b || (a - b).abs() <= geo.js.max(slack, 1e-9 * geo.js.max(1.0, b.abs()))
+}
+
+/// A number that isn't finite is null in JSON and text in the fixture.
+fn same_json(got: std.json.Value, want: std.json.Value, slack: f64) -> bool {
+    if want.is_number() { return if got.as_f64() is .Some(x) { close_to(x, num_of(want), slack) } else { false } }
+    if want.is_array() {
+        if !got.is_array() || got.len() != want.len() { return false }
+        for i in 0..want.len() {
+            if got.at_view(i) is .Some(g) && want.at_view(i) is .Some(w) {
+                if !same_json(g, w, slack) { return false }
+            }
+        }
+        return true
+    }
+    if want is .Object { keys, values } {
+        if got.len() != want.len() { return false }
+        for i in 0..keys.len() {
+            let .Some(g) = got.get_view(keys.get(i)) else { return false }
+            if !same_json(g, values.get(i), slack) { return false }
+        }
+        return true
+    }
+    if got.is_null() && want.as_str() is .Some(text) { return text == "NaN" || text == "Infinity" || text == "-Infinity" }
+    got == want
+}
+
+/// Every difference of a test, so that one run shows them all.
+struct Report { count: u64 = 0, text: str = "" }
+
+fn Report.differs(mut r: Report, label: str, got: str, want: str) {
+    r.count += 1
+    if r.count <= 12 { r.text = "${r.text}\n$label: got $got want $want" }
+}
+
+fn Report.same(mut r: Report, label: str, got: str, want: str) { if got != want { r.differs(label, got, want) } }
+
+fn Report.close(mut r: Report, label: str, got: f64, want: f64, slack: f64) { if !close_to(got, want, slack) { r.differs(label, "$got", "$want") } }
+
+fn Report.verify(r: Report) {
+    if r.count > 0 { let _ = dbg("${r.count} differences${r.text}") }
+    assert r.count == 0
+}
+
+/// Every property of `got`, but for `skipped` ones, against `want`, or against a new element's where `want` doesn't
+/// mention it.
+fn Report.same_element(mut r: Report, label: str, got: model.Element, want: std.json.Value, skipped: [u8], slack: f64) {
+    let blank = model.Element { ty: got.ty }
+    for i in 0..model.KEY_COUNT {
+        let key = i.to_u8()
+        if !model.key_belongs(key, got.ty) || skipped.any({ k => k == key }) { continue }
+        let name = model.KEY_NAMES[i]
+        let have = got.field_json(key)
+        if want.get_view(name) is .Some(value) {
+            if !same_json(std.json.Value.parse(have) ?? std.json.Value.Null, value, slack) { r.differs("$label ${got.id}.$name", have, value.encode()) }
+        } else if have != blank.field_json(key) {
+            r.differs("$label ${got.id}.$name", have, blank.field_json(key))
+        }
+    }
+}

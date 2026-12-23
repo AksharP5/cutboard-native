@@ -1,0 +1,186 @@
+/// Recognizes pasted tables of numbers. Port of `excalidraw/charts/charts.parse.ts` and `charts.types.ts`.
+namespace data
+
+@derive(Copy) pub enum ChartType { Bar, Line, Radar }
+
+/// A table to draw as a chart: one value of each series for every label.
+pub struct Spreadsheet {
+    pub title: Option<str> = .None
+    pub labels: Option<Vec<str>> = .None
+    pub series: Vec<SpreadsheetSeries> = []
+}
+
+pub struct SpreadsheetSeries {
+    pub title: Option<str> = .None
+    pub values: Vec<f64> = []
+}
+
+/// Why a text isn't a table of numbers.
+pub struct NotASpreadsheet { pub reason: str }
+
+priv const DELIMITERS: [str; 3] = ["\t", ",", ";"]
+priv const CURRENCIES: [str; 5] = ["$", "\u{20AC}", "\u{A3}", "\u{A5}", "\u{20A9}"]
+
+priv fn sign_len(s: str) -> u64 { if s.starts_with("-") || s.starts_with("+") { 1 } else { 0 } }
+
+/// `tryParseNumber`: a number that may have a sign, a currency and thousands separators, or be a percentage. It is
+/// NaN if it has separators only.
+pub fn try_parse_number(s: str) -> Option<f64> {
+    let is_negative = s.starts_with("-")
+    let start = sign_len(s)
+    let has_sign = start > 0
+    for currency in CURRENCIES {
+        if s[start..].starts_with(currency) {
+            start += currency.len()
+            break
+        }
+    }
+    if !has_sign { is_negative = s[start..].starts_with("-") }
+    start += sign_len(s[start..])
+    let end = if s.ends_with("%") { s.len() - 1 } else { s.len() }
+    if start >= end { return .None }
+    let digits = std.bytes.Bytes.new()
+    let source: [u8] = s
+    for b in source[start..end] {
+        if b == ',' { continue }
+        if !(b >= '0' && b <= '9' || b == '.') { return .None }
+        digits.push_byte(b)
+    }
+    let value = model.js_parse_float(digits.to_str() ?? "")
+    .Some(if is_negative { -value } else { value })
+}
+
+priv fn numbers_from(cells: [str]) -> Option<Vec<f64>> {
+    let out: Vec<f64> = Vec.with_capacity(cells.len())
+    for cell in cells { out.push(try_parse_number(cell) ?? return .None) }
+    .Some(move out)
+}
+
+/// `value || null` of a trimmed text.
+priv fn title_from(text: str) -> Option<str> {
+    let title = model.js_trim(text)
+    if title == "" { .None } else { .Some(move title) }
+}
+
+/// `tryParseCells`: the table in rows of equally many cells.
+pub fn try_parse_cells(cells: [Vec<str>]) -> Spreadsheet fails { NotASpreadsheet } {
+    let columns = cells[0].len()
+    if columns > 2 { return parse_wide_cells(cells)? }
+    let last = columns - 1
+    let has_header = try_parse_number(cells[0][last]).is_none()
+    let rows = if has_header { cells[1..] } else { cells }
+    if columns == 2 && rows.len() < 2 { fail NotASpreadsheet { reason: "Less than 2 rows" } }
+    let values: Vec<f64> = Vec.with_capacity(rows.len())
+    for row in rows { values.push(try_parse_number(row[last]) ?? fail NotASpreadsheet { reason: "Value is not numeric" }) }
+    if values.len() < 2 { fail NotASpreadsheet { reason: "Less than two rows" } }
+    let title: Option<str> = if has_header { .Some(cells[0][last].clone()) } else { .None }
+    Spreadsheet {
+        title: title.clone()
+        labels: if columns == 2 { .Some([row[0].clone() for row in rows]) } else { .None }
+        series: [SpreadsheetSeries { title: move title, values: move values }]
+    }
+}
+
+/// A table with several columns of values.
+priv fn parse_wide_cells(cells: [Vec<str>]) -> Spreadsheet fails { NotASpreadsheet } {
+    let head: [str] = cells[0]
+    let has_header = head.all({ cell => try_parse_number(cell).is_none() })
+    let rows = if has_header { cells[1..] } else { cells }
+    if rows.len() < 1 { fail NotASpreadsheet { reason: "No data rows" } }
+    let numbers: Vec<Vec<f64>> = Vec.with_capacity(rows.len())
+    for row in rows { numbers.push(numbers_from(row[1..]) ?? fail NotASpreadsheet { reason: "Value is not numeric" }) }
+    let corner: Option<str> = if has_header { title_from(head[0]) } else { .None }
+
+    // With more columns than rows the rows are the series.
+    if head.len() - 1 > rows.len() {
+        let series: Vec<SpreadsheetSeries> = Vec.with_capacity(rows.len())
+        for i in 0..rows.len() { series.push(SpreadsheetSeries { title: title_from(rows[i][0]), values: numbers[i].clone() }) }
+        return Spreadsheet {
+            title: if series.len() == 1 { series[0].title.clone() } else { move corner }
+            labels: if has_header { .Some([model.js_trim(h) for h in head[1..]]) } else { .None }
+            series: move series
+        }
+    }
+    let series: Vec<SpreadsheetSeries> = Vec.with_capacity(head.len())
+    for k in 1..head.len() {
+        let given: Option<str> = if has_header { title_from(head[k]) } else { .None }
+        let title = move given ?? "Series $k"
+        series.push(SpreadsheetSeries { title: .Some(move title), values: [row[k - 1] for row in numbers] })
+    }
+    Spreadsheet { title: move corner, labels: .Some([row[0].clone() for row in rows]), series: move series }
+}
+
+/// Where a cell that is quoted as a whole ends, if the one starting at `from` is: `(first, last, end)`, the text between
+/// the quotes and what follows the cell.
+priv fn quoted_cell(text: str, from: u64, delimiter: u8) -> Option<(u64, u64, u64)> {
+    let bytes: [u8] = text
+    let i = from
+    while i < bytes.len() && bytes[i] == ' ' { i += 1 }
+    if i >= bytes.len() || bytes[i] != '"' { return .None }
+    let first = i + 1
+    i = first
+    while i < bytes.len() {
+        if bytes[i] != '"' {
+            i += 1
+            continue
+        }
+        if i + 1 < bytes.len() && bytes[i + 1] == '"' {
+            i += 2
+            continue
+        }
+        let last = i
+        i += 1
+        while i < bytes.len() && bytes[i] == ' ' { i += 1 }
+        return if i == bytes.len() || bytes[i] == delimiter || bytes[i] == '\n' { .Some((first, last, i)) } else { .None }
+    }
+    .None
+}
+
+/// `parseDelimitedText`: rows of trimmed cells without the empty rows. Quotes only count around a whole cell, where the
+/// delimiter, line breaks and doubled quotes are text.
+priv fn parse_delimited_text(text: str, delimiter: str) -> Vec<Vec<str>> {
+    let bytes: [u8] = text
+    let marks: [u8] = delimiter
+    let mark = marks[0]
+    let rows: Vec<Vec<str>> = []
+    let row: Vec<str> = []
+    let at: u64 = 0
+    loop {
+        let end = at
+        if quoted_cell(text, at, mark) is .Some((first, last, next)) {
+            let unescaped = std.text.replace(text[first..last].clone(), "\"\"", "\"")
+            row.push(model.js_trim(unescaped))
+            end = next
+        } else {
+            while end < bytes.len() && bytes[end] != mark && bytes[end] != '\n' { end += 1 }
+            row.push(model.js_trim(text[at..end]))
+        }
+        let is_last = end >= bytes.len()
+        if is_last || bytes[end] == '\n' {
+            let whole = std.mem.take(mut row)
+            if whole.any({ cell => cell != "" }) { rows.push(move whole) }
+        }
+        if is_last { return rows }
+        at = end + 1
+    }
+}
+
+priv fn is_even(rows: [Vec<str>]) -> bool { rows.len() > 0 && rows.all({ row => row.len() == rows[0].len() }) }
+
+/// `tryParseSpreadsheet`: tables copied from a spreadsheet, and comma or semicolon separated ones.
+pub fn try_parse_spreadsheet(text: str) -> Spreadsheet fails { NotASpreadsheet } {
+    let clean = model.normalize_eol(text)
+    let single: Option<Vec<Vec<str>>> = .None
+    let first: Option<Vec<Vec<str>>> = .None
+    for delimiter in DELIMITERS {
+        let rows = parse_delimited_text(clean, delimiter)
+        if is_even(rows) {
+            if rows[0].len() > 1 { return try_parse_cells(rows)? }
+            if single.is_none() { single = .Some(rows.clone()) }
+        }
+        if first.is_none() { first = .Some(move rows) }
+    }
+    if move single is .Some(rows) { return try_parse_cells(rows)? }
+    let is_empty = if first is .Some(rows) { rows.len() == 0 } else { true }
+    fail NotASpreadsheet { reason: if is_empty { "No values" } else { "All rows don't have same number of columns" } }
+}

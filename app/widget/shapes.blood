@@ -1,0 +1,188 @@
+/// Text set in lines, kept from one frame to the next by a hash of what it says and how it is set.
+namespace widget
+
+/// A `Type` with nothing left open.
+@derive(Copy, Eq)
+struct Setting { family: u32, size: f64, weight: Weight, line: f64, spacing: f64 }
+
+struct SetLine {
+    /// The bytes of the text it shows.
+    from: u64
+    to: u64
+    layout: typeface.LineLayout
+}
+
+struct Block { lines: Vec<SetLine>, setting: Setting, width: f64, key: u64, used: u32 }
+
+struct Shapes { blocks: Vec<Block> = [], ids: Ids = Ids {}, frame: u32 = 1 }
+
+priv const MOST_BLOCKS: u64 = 4096
+
+/// Ascent, descent and line gap of a family, in ems, as its font file gives them.
+priv fn line_metrics(family: u32) -> (f64, f64, f64) {
+    match family {
+        2 | 9 => (0.905273, 0.211914, 0.032715)
+        10 => (1.021, 0.287, 0.0)
+        _ => {
+            let m = typeface.font_metrics(family)
+            (m.ascender / m.units_per_em, -m.descender / m.units_per_em, 0.0)
+        }
+    }
+}
+
+/// `line-height: normal`, which browsers round part by part.
+priv fn normal_line(family: u32, size: f64) -> f64 {
+    let (up, down, gap) = line_metrics(family)
+    round(up * size) + round(down * size) + round(gap * size)
+}
+
+@inline
+priv fn round(x: f64) -> f64 { (x + 0.5).floor() }
+
+/// How far below the top of a line its baseline is.
+priv fn baseline(s: Setting) -> f64 {
+    let (up, down, _) = line_metrics(s.family)
+    let up = round(up * s.size)
+    let down = round(down * s.size)
+    (s.line - up - down) / 2.0 + up
+}
+
+fn Ui.set_font(ui: Ui, t: Type) -> Setting {
+    let family = if t.family == 0 { ui.font } else { t.family }
+    let line = if t.line > 0.0 { t.line } else { normal_line(family, t.size) }
+    Setting { family, size: t.size, weight: t.weight, line, spacing: t.spacing }
+}
+
+fn Shapes.clear(mut s: Shapes) {
+    s.blocks.clear()
+    s.ids.clear()
+}
+
+/// Forgets what the last layout did not use, once there is much of it. Every index is void afterwards.
+fn Shapes.sweep(mut s: Shapes) {
+    s.frame += 1
+    if s.blocks.len() < MOST_BLOCKS { return }
+    let frame = s.frame
+    s.blocks.retain { b => b.used + 1 >= frame }
+    s.ids.clear()
+    for i in 0..s.blocks.len() { s.ids.set(s.blocks[i].key, i.to_u32()) }
+}
+
+priv fn block_key(text: str, set: Setting, kind: u64, width: f64) -> u64 {
+    let bits = std.f64.to_bits(set.size) ^ std.f64.to_bits(set.spacing).wrapping_mul(31) ^ std.f64.to_bits(set.line).wrapping_mul(1021)
+    let look = (set.family.to_u64() << 8) | (match set.weight { .Regular => 0, .Medium => 1, .SemiBold => 2, .Bold => 3 })
+    let rest = std.hash.mix64(bits ^ (look << 20) ^ kind) ^ std.hash.mix64(std.f64.to_bits(width).wrapping_add(kind))
+    let key = std.hash.wyhash(text, rest)
+    if key == 0 { 1 } else { key }
+}
+
+fn Shapes.find(mut s: Shapes, key: u64) -> Option<u32> {
+    let at = s.ids.get(key)?
+    s.blocks[at.to_u64()].used = s.frame
+    .Some(at)
+}
+
+fn Shapes.add(mut s: Shapes, key: u64, setting: Setting, move lines: Vec<SetLine>) -> u32 {
+    let width: f64 = 0.0
+    for line in lines { width = std.num.max(width, line.layout.width) }
+    let at = s.blocks.len().to_u32()
+    s.blocks.push(Block { lines: move lines, setting, width, key, used: s.frame })
+    s.ids.set(key, at)
+    at
+}
+
+/// One line, with letter spacing.
+priv fn set_line(mut fonts: typeface.Fonts, text: str, from: u64, to: u64, set: Setting) -> SetLine {
+    let words = text[from..to]
+    let layout = typeface.layout_line(mut fonts, words, typeface.Font { family: set.family, size: set.size }, typeface.is_rtl(words))
+    if set.spacing != 0.0 {
+        let gone: f64 = 0.0
+        for g in mut layout.graphemes {
+            g.left += gone
+            gone += set.spacing
+            g.right += gone
+        }
+        let shift: f64 = 0.0
+        for run in mut layout.runs {
+            for g in mut run.glyphs {
+                g.x += shift
+                shift += set.spacing
+            }
+        }
+        layout.width += gone
+    }
+    SetLine { from, to, layout: move layout }
+}
+
+/// The text on the lines it has itself.
+fn Shapes.plain(mut s: Shapes, mut fonts: typeface.Fonts, text: str, set: Setting) -> u32 {
+    let key = block_key(text, set, 0, 0.0)
+    if s.find(key) is .Some(at) { return at }
+    let lines: Vec<SetLine> = []
+    let from: u64 = 0
+    let bytes: [u8] = text
+    for i in 0..text.len() + 1 {
+        if i < text.len() && bytes[i] != '\n' { continue }
+        lines.push(set_line(mut fonts, text, from, i, set))
+        from = i + 1
+    }
+    s.add(key, set, move lines)
+}
+
+fn Shapes.widest(mut s: Shapes, mut fonts: typeface.Fonts, text: str, set: Setting) -> f64 {
+    let at = s.plain(mut fonts, text, set)
+    s.blocks[at.to_u64()].width
+}
+
+/// Tolerance for a text in a box that was sized for it.
+priv const SLACK: f64 = 0.01
+
+@inline
+fn Shapes.is_wider(s: Shapes, block: u32, width: f64) -> bool { s.blocks[block.to_u64()].width > width + SLACK }
+
+/// The text of block `plain` broken or shortened to a width.
+fn Shapes.fit(mut s: Shapes, mut fonts: typeface.Fonts, text: str, plain: u32, overflow: Overflow, width: f64) -> u32 {
+    let set = s.blocks[plain.to_u64()].setting
+    let key = block_key(text, set, if overflow is .Wrap { 1 } else { 2 }, width)
+    if s.find(key) is .Some(at) { return at }
+    let lines: Vec<SetLine> = []
+    if overflow is .Wrap {
+        return s.add(key, set, wrap_lines(mut fonts, text, set, width))
+    }
+    let mark = set_line(mut fonts, "\u{2026}", 0, 3, set).layout.width
+    for i in 0..s.blocks[plain.to_u64()].lines.len() {
+        let whole = s.blocks[plain.to_u64()].lines[i]
+        if whole.layout.width <= width + SLACK {
+            lines.push(whole.clone())
+            continue
+        }
+        let to = whole.from
+        let used: f64 = 0.0
+        for g in whole.layout.graphemes {
+            used += g.right - g.left
+            if used + mark > width { break }
+            to = whole.from + g.end
+        }
+        let cut = "${text[whole.from..to]}\u{2026}"
+        let line = set_line(mut fonts, cut, 0, cut.len(), set)
+        lines.push(SetLine { from: whole.from, to, layout: move line.layout })
+    }
+    s.add(key, set, move lines)
+}
+
+/// The lines a text takes in a width.
+priv fn wrap_lines(mut fonts: typeface.Fonts, text: str, set: Setting, width: f64) -> Vec<SetLine> {
+    let lines: Vec<SetLine> = []
+    let font = typeface.Font { family: set.family, size: set.size }
+    for line in typeface.get_wrapped_text_lines(mut fonts, text, font, std.num.max(width, 1.0)) {
+        lines.push(set_line(mut fonts, text, line.start, line.end, set))
+    }
+    if lines.is_empty() { lines.push(set_line(mut fonts, text, 0, 0, set)) }
+    lines
+}
+
+@inline
+fn Shapes.height(s: Shapes, block: u32) -> f64 {
+    let b = s.blocks[block.to_u64()]
+    b.lines.len().to_f64() * b.setting.line
+}

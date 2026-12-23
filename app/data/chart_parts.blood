@@ -1,0 +1,237 @@
+/// What all charts are made of: colours, axes, titles and legends. Port of `excalidraw/charts/charts.helpers.ts` and
+/// `charts.constants.ts`.
+namespace data
+
+priv const CARTESIAN_GAP: f64 = 14.0
+priv const BAR_GAP: f64 = 12.0
+priv const BAR_HEIGHT: f64 = 256.0
+priv const GRID_OPACITY: f64 = 10.0
+priv const LEGEND_OFFSET: f64 = 24.0
+priv const LEGEND_SWATCH_SIZE: f64 = 20.0
+priv const LEGEND_ITEM_GAP: f64 = 24.0
+priv const LEGEND_TEXT_GAP: f64 = 12.0
+priv const LILITA_ONE: model.FontFamily = .BuiltIn(7)
+
+/// What drawing needs all the way down.
+priv struct Pen {
+    env: model.Env
+    elements: Vec<model.Element> = []
+}
+
+/// The properties all parts of a chart share, so that the ones of a selected chart read as one value.
+priv fn common(ty: model.ElementType, background: str) -> model.Element {
+    model.Element {
+        ty, background_color: background.clone(), fill_style: .Hachure, stroke_width: 1.0, vertical_align: .Middle, line_height: 0.0
+    }
+}
+
+priv fn text_font(family: model.FontFamily, size: f64, mut fonts: typeface.Fonts) -> (typeface.Font, f64) {
+    let font = fonts.font(family, size)
+    (font, typeface.get_line_height(font.family))
+}
+
+/// `isSpreadsheetValidForChartType`
+pub fn is_spreadsheet_valid_for_chart_type(s: Spreadsheet, ty: ChartType) -> bool {
+    let count = if s.labels is .Some(labels) { labels.len() } else if s.series.len() > 0 { s.series[0].values.len() } else { 0 }
+    count >= (if ty is .Radar { 3 } else { 2 })
+}
+
+priv fn chart_colors() -> [str; 10] { model.get_all_colors_specific_shade(model.DEFAULT_CHART_COLOR_INDEX) }
+
+/// `getColorOffset`: which colour a chart starts with; the same one for the same seed.
+priv fn color_offset(seed: Option<f64>, mut env: model.Env) -> u64 {
+    let count = chart_colors().len()
+    let given = seed ?? std.f64.NAN
+    if !given.is_finite() { return env.random_integer().to_u64() % count }
+    let hash: i32 = 0
+    for unit in model.utf16_units(model.js_number_str(given)) { hash = hash.wrapping_mul(31).wrapping_add(unit.to_i32()) }
+    hash.to_i64().abs().to_u64() % count
+}
+
+/// `getSeriesColors`: colours as far apart on the palette as possible.
+priv fn series_colors(count: u64, offset: u64) -> Vec<str> {
+    let palette = chart_colors()
+    let chosen: Vec<u64> = [offset % palette.len()]
+    while chosen.len() < std.num.min<u64>(count, palette.len()) {
+        let best: u64 = 0
+        let best_nearest: i64 = -1
+        let best_total: u64 = 0
+        for candidate in 0..palette.len() {
+            if chosen.contains(candidate) { continue }
+            let nearest = palette.len()
+            let total: u64 = 0
+            for c in chosen {
+                let apart = if c > candidate { c - candidate } else { candidate - c }
+                let distance = std.num.min<u64>(apart, palette.len() - apart)
+                nearest = std.num.min<u64>(nearest, distance)
+                total += distance
+            }
+            if nearest.to_i64() > best_nearest || nearest.to_i64() == best_nearest && total > best_total {
+                best = candidate
+                best_nearest = nearest.to_i64()
+                best_total = total
+            }
+        }
+        chosen.push(best)
+    }
+    [palette[chosen[i % chosen.len()]].clone() for i in 0..count]
+}
+
+/// The size of the box around a turned one.
+priv fn rotated_size(width: f64, height: f64, angle: f64) -> geo.Size {
+    let cos = std.f64.cos(angle).abs()
+    let sin = std.f64.sin(angle).abs()
+    geo.Size { width: width * cos + height * sin, height: width * sin + height * cos }
+}
+
+/// `getRadarDisplayText`: only text of several words wraps.
+priv fn wrapped_words(text: str, font: typeface.Font, max_width: f64, mut fonts: typeface.Fonts) -> str {
+    if word_count(text) > 1 { typeface.wrap_text(mut fonts, text, font, max_width) } else { text.clone() }
+}
+
+/// `text.trim().split(/\s+/)`, as ranges.
+priv fn word_ranges(text: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let start: Option<u64> = .None
+    let at: u64 = 0
+    while at < text.len() {
+        let c = text.decode_char(at)
+        if model.is_js_space(c.c) {
+            if start is .Some(from) { out.push((from, at)) }
+            start = .None
+        } else if start.is_none() {
+            start = .Some(at)
+        }
+        at += c.len
+    }
+    if start is .Some(from) { out.push((from, at)) }
+    out
+}
+
+priv fn word_count(text: str) -> u64 { word_ranges(text).len() }
+
+/// `Number.toLocaleString` in English: thousands separators and at most three decimals.
+priv fn locale_number(x: f64) -> str {
+    if x != x { return "NaN" }
+    if !x.is_finite() { return if x > 0.0 { "\u{221E}" } else { "-\u{221E}" } }
+    let source = model.js_number_str(x.abs())
+    // The digits before and after the point, without an exponent.
+    let whole = std.bytes.Bytes.new()
+    let fraction = std.bytes.Bytes.new()
+    let bytes: [u8] = source
+    let end = std.bytes.find_byte(bytes, 0, bytes.len(), 'e')
+    let exponent = if end < bytes.len() { model.js_parse_float(std.bytes.to_str(bytes[end + 1..]) ?? "").to_i64() } else { 0 }
+    let dot = std.bytes.find_byte(bytes, 0, end, '.')
+    whole.push_bytes(bytes[..dot])
+    if dot < end { fraction.push_bytes(bytes[dot + 1..end]) }
+    let point = whole.len().to_i64() + exponent
+    // Ahead of the digits: zeros up to the ones place, and one for a carry into a new digit.
+    let digits: Vec<u8> = [0]
+    while point < 1 {
+        digits.push(0)
+        point += 1
+    }
+    for b in whole.view_of() { digits.push(b - '0') }
+    for b in fraction.view_of() { digits.push(b - '0') }
+    point += 1
+    let count = point.to_u64()
+    while digits.len() < count + 4 { digits.push(0) }
+
+    let carries = digits[count + 3] >= 5
+    digits.truncate(count + 3)
+    let i = digits.len()
+    while carries && i > 0 {
+        i -= 1
+        carries = digits[i] == 9
+        digits[i] = if carries { 0 } else { digits[i] + 1 }
+    }
+    while digits.len() > count && digits[digits.len() - 1] == 0 { digits.truncate(digits.len() - 1) }
+
+    let out = std.bytes.Bytes.new()
+    if x < 0.0 { out.push_byte('-') }
+    let first: u64 = if digits[0] == 0 { 1 } else { 0 }
+    for k in first..digits.len() {
+        if k == count { out.push_byte('.') }
+        if k > first && k < count && (count - k) % 3 == 0 { out.push_byte(',') }
+        out.push_byte('0' + digits[k])
+    }
+    out.to_str() ?? ""
+}
+
+/// `createSeriesLegend`: a box naming the series, below everything else; nothing for a single one.
+priv fn draw_legend(
+    mut pen: Pen, series: [SpreadsheetSeries], colors: [str], center_x: f64, min_top: f64, fallback_y: f64, mut fonts: typeface.Fonts
+) {
+    if series.len() <= 1 { return }
+    let (font, line_height) = text_font(LILITA_ONE, model.FONT_SIZE_LG, mut fonts)
+    let names: Vec<str> = []
+    let shown: Vec<str> = []
+    let widths: Vec<f64> = []
+    let half_height = LEGEND_SWATCH_SIZE / 2.0
+    let total_width = LEGEND_ITEM_GAP * (series.len() - 1).to_f64()
+    let items_width = 0.0
+    for i in 0..series.len() {
+        let name = model.js_trim(series[i].title.clone() ?? "")
+        if name == "" { name = "Series ${i + 1}" }
+        let text = wrapped_words(name, font, BAR_HEIGHT, mut fonts)
+        let size = typeface.measure_text(mut fonts, text, font, line_height)
+        let width = LEGEND_SWATCH_SIZE + LEGEND_TEXT_GAP + size.width
+        half_height = geo.js.max(half_height, size.height / 2.0)
+        items_width += width
+        names.push(move name)
+        shown.push(move text)
+        widths.push(width)
+    }
+    total_width += items_width
+    let y = geo.js.max(fallback_y, min_top + half_height + LEGEND_OFFSET)
+    let box_width = total_width + LEGEND_ITEM_GAP * 2.0
+    let box_height = half_height * 2.0 + LEGEND_SWATCH_SIZE * 0.6 * 2.0
+
+    let round: Option<model.Roundness> = .Some(model.Roundness { ty: model.ROUNDNESS_PROPORTIONAL_RADIUS })
+    let frame = common(.Rectangle, "transparent")
+    frame.fill_style = .Solid
+    frame.x = center_x - box_width / 2.0
+    frame.y = y - box_height / 2.0
+    frame.width = box_width
+    frame.height = box_height
+    frame.roughness = 0.0
+    frame.roundness = round
+    add_shape(mut pen, move frame)
+
+    let x = center_x - total_width / 2.0
+    for i in 0..series.len() {
+        let swatch = common(.Rectangle, colors[i])
+        swatch.fill_style = .Solid
+        swatch.stroke_color = colors[i].clone()
+        swatch.x = x
+        swatch.y = y - LEGEND_SWATCH_SIZE / 2.0
+        swatch.width = LEGEND_SWATCH_SIZE
+        swatch.height = LEGEND_SWATCH_SIZE
+        swatch.roughness = 0.0
+        swatch.roundness = round
+        add_shape(mut pen, move swatch)
+
+        let label = common(.Text, "transparent")
+        label.text = shown[i].clone()
+        label.original_text = names[i].clone()
+        label.auto_resize = false
+        label.x = x + LEGEND_SWATCH_SIZE + LEGEND_TEXT_GAP
+        label.y = y
+        label.font_family = LILITA_ONE
+        label.font_size = model.FONT_SIZE_LG
+        add_text(mut pen, move label, mut fonts)
+        x += widths[i] + LEGEND_ITEM_GAP
+    }
+}
+
+priv fn add_shape(mut pen: Pen, move e: model.Element) {
+    pen.elements.push(match e.ty {
+        .Line => model.new_linear_element(move e, mut pen.env)
+        _ => model.new_element(move e, mut pen.env)
+    })
+}
+
+/// Adds a text, of which `x` and `y` are where its alignment pins it.
+priv fn add_text(mut pen: Pen, move e: model.Element, mut fonts: typeface.Fonts) {
+    pen.elements.push(shape.new_text_element(move e, mut pen.env, mut fonts))
+}
