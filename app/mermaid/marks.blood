@@ -1,0 +1,81 @@
+/// Tokens that go by the names Mermaid's grammars give them, for lexers and parsers written by hand: the messages show the names.
+namespace mermaid
+
+struct Mark { name: str, text: str, start: u64 }
+
+/// A lexer's place in a text, the state that decides which rules apply, and the tokens so far.
+struct MarkScan { src: str, state: str = "", p: u64 = 0, stack: Vec<str> = [], out: Vec<Mark> = [] }
+
+fn MarkScan.of(src: str, state: str = "") -> MarkScan { MarkScan { src: src[..].clone(), state: state[..].clone() } }
+
+fn MarkScan.done(l: MarkScan) -> bool { l.p >= l.src.len() }
+
+/// The byte `k` past the current place, 0 past the end.
+fn MarkScan.byte(l: MarkScan, k: u64 = 0) -> u8 { at(l.src, l.p + k) }
+
+/// A token from the current place to `end`.
+fn MarkScan.emit(mut l: MarkScan, name: str, end: u64) {
+    l.out.push(Mark { name: name[..].clone(), text: l.src[l.p..end].clone(), start: l.p })
+    l.p = end
+}
+
+/// Where a pattern that is at the current place ends, or 0 when it isn't there.
+fn MarkScan.past(l: MarkScan, pattern: str, flags: str = "i") -> u64 {
+    let e = rx(pattern, flags).end_at(l.src, l.p)
+    if e < 0 { 0 } else { e.to_u64() }
+}
+
+/// Whether `word`, in lower case, is at the current place in either case.
+fn MarkScan.sees_word(l: MarkScan, word: str) -> bool { word_at(l.src, word, l.p) }
+
+fn MarkScan.push(mut l: MarkScan, state: str) {
+    l.stack.push(l.state.clone())
+    l.state = state[..].clone()
+}
+
+fn MarkScan.pop(mut l: MarkScan) {
+    let n = l.stack.len()
+    if n == 0 { return }
+    l.state = l.stack[n - 1].clone()
+    l.stack.truncate(n - 1)
+}
+
+/// A token up to the next `stop`, or to the end of the text.
+fn MarkScan.emit_until(mut l: MarkScan, name: str, stop: str) { l.emit(name, index_or_end(l.src, stop, l.p)) }
+
+/// A token of the characters from the current place on that `fits` takes, at least one.
+fn MarkScan.emit_run(mut l: MarkScan, name: str, fits: fn(u8) -> bool) {
+    let e = l.p + 1
+    while e < l.src.len() && fits(at(l.src, e)) { e += 1 }
+    l.emit(name, e)
+}
+
+/// A parser's place among tokens.
+struct MarkReader { marks: Vec<Mark>, i: u64 = 0 }
+
+fn MarkReader.name(r: MarkReader, ahead: u64 = 0) -> str { r.marks[r.i + ahead].name.clone() }
+
+fn MarkReader.text(r: MarkReader) -> str { r.marks[r.i].text.clone() }
+
+fn MarkReader.sees(r: MarkReader, name: str) -> bool { r.marks[r.i].name == name }
+
+fn MarkReader.wrong(r: MarkReader, expected: str) -> Fault {
+    let m = r.marks[r.i]
+    if m.name == "INVALID" { lexical_fault(m.start) } else { syntax_fault(m.start, "Expecting $expected, got '${m.name}'") }
+}
+
+fn MarkReader.next(mut r: MarkReader) -> str {
+    r.i += 1
+    r.marks[r.i - 1].text.clone()
+}
+
+fn MarkReader.take(mut r: MarkReader, name: str) -> str fails { Fault } {
+    if !r.sees(name) { fail r.wrong("'$name'") }
+    r.next()
+}
+
+fn MarkReader.eat(mut r: MarkReader, name: str) -> bool {
+    if !r.sees(name) { return false }
+    r.i += 1
+    true
+}

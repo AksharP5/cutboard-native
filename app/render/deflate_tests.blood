@@ -1,0 +1,40 @@
+namespace render
+
+priv fn unpacked(bands: Vec<Vec<u8>>) -> Vec<u8>  {
+    let file: Vec<u8> = [0x78, 0x01]
+    let sum: u32 = 1
+    for band in bands {
+        file = deflate_band(band, move file)
+        sum = adler32_combine(sum, std.compress.deflate.adler32(band), band.len())
+    }
+    file.push_bytes([0x03, 0x00, (sum >> 24).to_u8(), (sum >> 16 & 255).to_u8(), (sum >> 8 & 255).to_u8(), (sum & 255).to_u8()])
+    std.compress.deflate.inflate_zlib(file, std.compress.deflate.Options { max_out: 1 << 24, ..std.compress.deflate.Options.default() }) catch { _ => [] }
+}
+
+test "compressed bands come out as they went in" {
+    let r = std.rand.seeded(7)
+    let bands: Vec<Vec<u8>> = [[], [9], [1, 2, 3, 4, 5, 6, 7, 8, 9]]
+    // Noise, few values, runs of all lengths, and repeats from near and far.
+    for kind in 0u64..12 {
+        let band: Vec<u8> = []
+        while band.len() < 40_000 + kind * 9_000 {
+            match kind % 4 {
+                0 => band.push((r.next() & 255).to_u8())
+                1 => band.push(if r.next() % 40 == 0 { (r.next() & 255).to_u8() } else { 7 })
+                2 => {
+                    let value = (r.next() & 255).to_u8()
+                    for _ in 0..r.next() % 700 { band.push(value) }
+                }
+                _ => {
+                    let back = r.next() % 40_000 + 1
+                    let from = if back < band.len() { band.len() - back } else { band.len() }
+                    for i in 0..r.next() % 300 { band.push(if from + i < band.len() { band[from + i] } else { (r.next() & 15).to_u8() }) }
+                }
+            }
+        }
+        bands.push(move band)
+    }
+    let whole: Vec<u8> = []
+    for band in bands { whole.push_bytes(band) }
+    assert unpacked(bands) == whole
+}
