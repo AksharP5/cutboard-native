@@ -1,13 +1,14 @@
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { upstreamFaces } from "../oracle/typeface-browser";
 
 const root = resolve(import.meta.dir, "..");
 const assets = join(root, "upstream/excalidraw/scripts/woff2/assets");
 // Of two faces whose ranges share a character, CSS uses the one declared last. Xiaolai's hundreds of slices are
 // loaded from the whole font, which holds the same characters.
-const web = Object.values(Object.groupBy(upstreamFaces.filter(face => face.family !== "Xiaolai"), face => face.family))
+const isRegular = (face: (typeof upstreamFaces)[number]) => face.family !== "Assistant" || face.descriptors.weight === "400";
+const web = Object.values(Object.groupBy(upstreamFaces.filter(face => face.family !== "Xiaolai" && isRegular(face)), face => face.family))
   .flatMap(faces => faces!.toReversed())
   .map(face => ({ family: face.family, path: face.uri, unicodeRange: face.descriptors.unicodeRange }));
 const faces = [
@@ -15,6 +16,8 @@ const faces = [
   { family: "Xiaolai", path: join(assets, "Xiaolai-Regular.ttf") },
   { family: "Liberation Full", path: join(assets, "LiberationSans-Regular-2048.ttf") },
   { family: "Noto Emoji", path: join(assets, "NotoEmoji-Regular-2048.ttf") },
+  // The interface's heavier text; upstream's canvas only has regular.
+  ...upstreamFaces.filter(face => !isRegular(face)).map(face => ({ family: basename(face.uri, ".woff2").replace("-", " "), path: face.uri })),
 ];
 const scratch = mkdtempSync(join(tmpdir(), "typeface-fonts-"));
 try {
