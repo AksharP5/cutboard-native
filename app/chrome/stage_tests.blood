@@ -10,9 +10,13 @@ linear struct Stage {
 }
 
 fn Stage.open(w: f64 = 1440.0, h: f64 = 900.0) -> Stage needs { std.sys.Fs } fails { std.sys.IoError } {
-    let scene = model.Scene.new(model.Env.for_tests(7))
-    let e = editor.Editor.new(move scene, model.AppState { show_welcome_screen: true }, typeface.Fonts.open("assets/fonts/bundled.ttc")?)
-    let c = Chrome.new(typeface.Fonts.open("assets/fonts/bundled.ttc")?)
+    let own = typeface.Fonts.open("assets/fonts/bundled.ttc")?
+    errdefer own.close()
+    let others = typeface.Fonts.open("assets/fonts/bundled.ttc")?
+    let scene = model.Scene.new([])
+    scene.env = model.Env.for_tests(7)
+    let e = editor.Editor.new(move scene, model.AppState { show_welcome_screen: true }, move own)
+    let c = Chrome.new(move others)
     let s = Stage { c: move c, e: move e, clock: 1000.0, asked: [] }
     let asked = s.c.resize(mut s.e, widget.Screen { w, h }, s.clock)
     s.asked.append_move(move asked)
@@ -24,7 +28,8 @@ fn Stage.close(move s: Stage) {
     let Stage { c, e, .. } = move s
     let fonts = c.close()
     fonts.close()
-    let _ = e.close()
+    let own = e.close()
+    own.close()
 }
 
 fn Stage.settle(mut s: Stage) {
