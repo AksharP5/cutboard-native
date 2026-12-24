@@ -1,0 +1,139 @@
+/// The window with a drawing in it: everything that lives as long as the window does.
+namespace cutboard
+
+pub linear struct Desk {
+    window: platform.Window
+    editor: editor.Editor
+    images: render.ImageCache
+    view: View
+    time: Time
+    /// Buttons held, for the wheel events, which don't say.
+    buttons: u32
+    path: Option<str>
+    /// What each open file dialog is for.
+    dialogs: Vec<(u32, DialogFor)>
+}
+
+priv enum DialogFor { Open, SaveAs }
+
+/// `Editor`'s clock: milliseconds since 1970 that never go back.
+@derive(Copy)
+pub struct Time { priv started_at: f64, priv ticks: u64 }
+
+pub fn Time.start() -> Time needs { std.sys.Clock, platform.Sdl } { Time { started_at: (std.sys.Clock.wall().ns / 1000).to_f64() / 1000.0, ticks: platform.now_ns() } }
+pub fn Time.now(t: Time) -> f64 needs { platform.Sdl } { t.started_at + ((platform.now_ns() - t.ticks) / 1000).to_f64() / 1000.0 }
+
+priv const EDITOR_TIMER: u32 = 1
+
+pub fn Desk.open(move window: platform.Window) -> Desk needs { std.sys.Fs, std.sys.Clock, std.sys.Random, platform.Sdl } fails { platform.Error } {
+    let size = window.metrics()
+    let view = View.new(mut window, size)?
+    let fonts = open_fonts()?
+    let time = Time.start()
+    let scene = model.Scene.new([])
+    scene.env = model.Env.new(entropy(), time.now())
+    let state = model.AppState { width: size.width, height: size.height }
+    Desk {
+        window: move window, editor: editor.Editor.new(move scene, move state, move fonts), images: render.ImageCache.new(), view: move view
+        time, buttons: 0, path: .None, dialogs: []
+    }
+}
+
+priv fn open_fonts() -> typeface.Fonts needs { std.sys.Fs, platform.Sdl } fails { platform.Error } {
+    let beside = "${platform.resource_dir()}/assets/fonts/bundled.ttc"
+    let path = if (try std.sys.Fs.exists(beside)).ok() ?? false { beside } else { "assets/fonts/bundled.ttc" }
+    try { typeface.Fonts.open(path)? } catch { e => fail platform.Error { action: "open the fonts at $path", reason: "$e" } }
+}
+
+priv fn entropy() -> u64 needs { std.sys.Random, std.sys.Clock } {
+    let bytes = std.sys.Random.bytes(8) catch { _ => return std.sys.Clock.wall().ns.to_u64() }
+    std.bytes.load_u64_le(bytes, 0)
+}
+
+/// What to do after a turn: wait for an event, draw the next frame of something that moves, or end.
+@derive(Copy)
+pub enum Next { Wait, Frame, Quit }
+
+/// Handles every event that is waiting, starting with `first`, and shows the result.
+pub fn Desk.turn(mut d: Desk, mut app: platform.App, move first: Option<platform.Event>) -> Next needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, platform.Sdl } fails { platform.Error } {
+    let next = move first
+    while move next is .Some(event) {
+        if !d.handle(mut app, event)? { return .Quit }
+        next = app.poll()
+    }
+    if d.show(mut app)? { .Frame } else { .Wait }
+}
+
+pub fn Desk.close(move d: Desk) needs { platform.Sdl } {
+    let Desk { window, editor, .. } = move d
+    editor.close().close()
+    window.close()
+}
+
+/// Tells the editor how large the window is.
+pub fn Desk.fit_window(mut d: Desk, mut app: platform.App) needs { platform.Sdl } fails { platform.Error } {
+    let size = d.window.metrics()
+    d.view.fit(mut d.window, size)?
+    d.send(mut app, .Resize { left: 0.0, top: 0.0, width: size.width, height: size.height })
+}
+
+/// False when the window should close.
+pub fn Desk.handle(mut d: Desk, mut app: platform.App, move event: platform.Event) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, platform.Sdl } fails { platform.Error } {
+    match move event {
+        .Quit | .CloseRequest { .. } => return false
+        .Resize { .. } => d.fit_window(mut app)?
+        .Redraw { .. } => { d.view.is_stale = true }
+        .LayersLost { .. } => {
+            d.window.restore_layers()?
+            d.view.lose_layers()
+        }
+        .Focus { gained, .. } => d.send(mut app, .Focus { gained })
+        .Pointer(p) => {
+            d.buttons = p.buttons
+            if pointer_of(p, app.samples()) is .Some(pointer) { d.send(mut app, .Pointer(move pointer)) }
+        }
+        .PointerLeave { .. } => d.send(mut app, .PointerLeave)
+        .Wheel(w) => d.send(mut app, .Wheel(wheel_of(w, d.buttons)))
+        .Pinch(p) => d.send(mut app, .Pinch(pinch_of(p)))
+        .Key(k) => { if !d.shortcut(mut app, k) { d.send(mut app, .Key(key_of(k))) } }
+        .Text { text, .. } => d.send(mut app, .Text { text })
+        .Compose(c) => d.send(mut app, .Compose(composition_of(c)))
+        .DragOver { x, y, .. } => d.send(mut app, .DragOver { x, y })
+        .DragLeave { .. } => d.send(mut app, .DragLeave)
+        .Drop(drop) => { if drop.files.len() > 0 { d.open_file(drop.files[0]) } }
+        .Dialog(answer) => d.on_dialog(answer)
+        .Timer { id } => { if id == EDITOR_TIMER { d.tick(mut app) } }
+        _ => {}
+    }
+    true
+}
+
+pub fn Desk.send(mut d: Desk, mut app: platform.App, move event: editor.Event) needs { platform.Sdl } {
+    let asked = d.editor.handle(move event, d.time.now())
+    for request in move asked { d.fulfil(mut app, move request) }
+}
+
+pub fn Desk.tick(mut d: Desk, mut app: platform.App) needs { platform.Sdl } {
+    let asked = d.editor.tick(d.time.now())
+    for request in move asked { d.fulfil(mut app, move request) }
+}
+
+/// Paints and shows what changed. True while something moves by itself: come back at once then.
+pub fn Desk.show(mut d: Desk, mut app: platform.App) -> bool needs { std.tasks.Tasks, platform.Sdl } fails { platform.Error } {
+    if d.editor.is_animating() { d.tick(mut app) }
+    d.view.show(mut d.window, mut d.editor, mut d.images, d.time.now())?
+    if d.editor.next_deadline() is .Some(due) {
+        app.set_timer(EDITOR_TIMER, (geo.js.max(0.0, due - d.time.now()) * 1_000_000.0).to_u64())
+    } else {
+        app.clear_timer(EDITOR_TIMER)
+    }
+    d.editor.is_animating()
+}
+
+/// The frame during the system's own resize loop, where nothing else happens.
+pub fn Desk.show_resized(mut d: Desk) needs { std.tasks.Tasks, platform.Sdl } fails { platform.Error } {
+    let size = d.window.metrics()
+    d.view.fit(mut d.window, size)?
+    let _ = d.editor.handle(.Resize { left: 0.0, top: 0.0, width: size.width, height: size.height }, d.time.now())
+    d.view.show(mut d.window, mut d.editor, mut d.images, d.time.now())?
+}
