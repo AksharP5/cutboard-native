@@ -28,6 +28,8 @@ fn json_flag(c: std.json.Cursor, key: str) -> bool { if json_part(c, key) is .So
 
 fn raw_text(c: std.json.Cursor) -> str { std.text.from_utf8_lossy(c.raw() ?? []) }
 
+fn start_of(text: str, most: u64) -> str { if text.len() > most { "${std.text.from_utf8_lossy(std.bytes.of_str(text)[0..most])}..." } else { text.clone() } }
+
 fn mods_of(step: std.json.Cursor) -> Mods {
     let held = json_text(step, "mods")
     Mods { shift: held.contains("shift"), ctrl: held.contains("ctrl"), alt: held.contains("alt") }
@@ -170,8 +172,8 @@ fn same_json(want: std.json.Cursor, got: std.json.Cursor, names: Names) -> bool 
     }
 }
 
-/// Not compared: random, or a clock.
-fn is_random(key: str) -> bool { key == "seed" || key == "versionNonce" || key == "updated" || key == "created" || key == "lastRetrieved" }
+/// Not compared: random, a clock, or a picture made smaller, which every encoder does its own way.
+fn is_random(key: str) -> bool { key == "seed" || key == "versionNonce" || key == "updated" || key == "created" || key == "lastRetrieved" || key == "dataURL" }
 
 /// Every field of `a` is the same in `b`.
 fn same_fields(a: std.json.Cursor, b: std.json.Cursor, names: Names) -> bool {
@@ -186,6 +188,37 @@ fn same_fields(a: std.json.Cursor, b: std.json.Cursor, names: Names) -> bool {
         }
     }
     true
+}
+
+/// Down to the smallest part that differs, to be read.
+fn where_different(want: std.json.Cursor, got: std.json.Cursor, names: Names) -> str {
+    let a = want
+    let b = got
+    let kind = a.kind() ?? .Null
+    if kind == (b.kind() ?? .Null) && kind is .Object {
+        while (a.next_field() ?? .None) is .Some(f) {
+            let key = f.key_str() ?? ""
+            let theirs = f.value
+            if is_random(key) { continue }
+            let .Some(mine) = json_part(got, key) else {
+                if (theirs.kind() ?? .Null) is .Null { continue }
+                return ".$key is missing"
+            }
+            if !same_json(theirs, mine, names) { return ".$key${where_different(theirs, mine, names)}" }
+        }
+        while (b.next_field() ?? .None) is .Some(f) {
+            let key = f.key_str() ?? ""
+            if !is_random(key) && json_part(want, key).is_none() { return ".$key: ${start_of(raw_text(f.value), 200)} instead of nothing" }
+        }
+    }
+    if kind == (b.kind() ?? .Null) && kind is .Array {
+        for i in 0..100_000 {
+            let .Some(theirs) = a.next_elem() ?? .None else { break }
+            let .Some(mine) = b.next_elem() ?? .None else { break }
+            if !same_json(theirs, mine, names) { return "[$i]${where_different(theirs, mine, names)}" }
+        }
+    }
+    ": ${start_of(raw_text(got), 500)} instead of ${start_of(raw_text(want), 500)}"
 }
 
 fn is_close(a: f64, b: f64) -> bool { a == b || std.f64.abs(a - b) <= 1e-9 * std.f64.max(1.0, std.f64.max(std.f64.abs(a), std.f64.abs(b))) }
@@ -286,9 +319,9 @@ fn replay_case(case: std.json.Cursor, words: std.json.Value, move fonts: typefac
             if json_part(entry, "out") is .Some(list) { want_out = raw_text(list) }
         }
         let differences = compare(e, names, words, want)
-        if watches && !same_text(want_out, out, names) { differences.push("out: $out\n        instead of $want_out") }
+        if watches && !same_text(want_out, out, names) { differences.push("out: ${where_different(std.json.Cursor.new(std.bytes.of_str(want_out)), std.json.Cursor.new(std.bytes.of_str(out)), names)}") }
         if differences.len() > 0 {
-            return ("step $n ${raw_text(step)}\n    ${std.text.join(differences, "\n    ")}", (move e).close())
+            return ("step $n ${start_of(raw_text(step), 300)}\n    ${std.text.join(differences, "\n    ")}", (move e).close())
         }
         n += 1
         steps += 1

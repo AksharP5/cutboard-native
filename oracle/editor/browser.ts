@@ -135,26 +135,31 @@ const sizeOf = (url: string): { width: number; height: number } | null => {
   return bytes.length > 45 && bytes.toString("latin1", 1, 4) === "PNG" ? { width: bytes.readUInt32BE(16), height: bytes.readUInt32BE(20) } : null;
 };
 
-/** jsdom never loads the source of an `Image`. */
 const urls = new Map<string, Blob>();
+
+async function load(image: HTMLImageElement, url: string) {
+  const blob = urls.get(url);
+  const size = sizeOf(blob ? `data:${blob.type};base64,${Buffer.from(await blob.arrayBuffer()).toString("base64")}` : url);
+  if (!size) return image.onerror?.(new Event("error"));
+  Object.defineProperty(image, "naturalWidth", { value: size.width });
+  Object.defineProperty(image, "naturalHeight", { value: size.height });
+  image.onload?.(new Event("load"));
+}
+
+/** jsdom never loads the source of an `Image`. */
 export class LoadingImage extends window.Image {
-  private url = "";
-  // `src` and the natural size are getters of the prototype, which a field would not cover.
-  override set src(url: string) {
-    this.url = url;
-    void (async () => {
-      const blob = urls.get(url);
-      const size = sizeOf(blob ? `data:${blob.type};base64,${Buffer.from(await blob.arrayBuffer()).toString("base64")}` : url);
-      if (size) {
-        Object.defineProperty(this, "naturalWidth", { value: size.width });
-        Object.defineProperty(this, "naturalHeight", { value: size.height });
-        this.onload?.(new Event("load"));
-      } else {
-        this.onerror?.(new Event("error"));
-      }
-    })();
+  constructor() {
+    super();
+    // jsdom's constructor gives an element of its own class, so what this class defines is not on it.
+    let source = "";
+    Object.defineProperty(this, "src", {
+      get: () => source,
+      set: (url: string) => {
+        source = url;
+        void Promise.resolve().then(() => load(this, url));
+      },
+    });
   }
-  override get src() { return this.url; }
 }
 export const objectUrls = {
   createObjectURL: (blob: Blob) => {
