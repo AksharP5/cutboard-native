@@ -21,8 +21,8 @@ const out = process.env.REPLAY_OUT!;
 const suite = process.env.REPLAY_UPSTREAM!;
 const only = process.env.REPLAY_CASE;
 
-/** Cases of what the native editor does not have: tools and settings that a host page forces on the editor. */
-const SKIPPED = ["props.activeTool", "custom tool"];
+/** Tools and settings that a host page forces on the editor, which this one does not have, and what React batches. */
+const SKIPPED = ["props.activeTool", "custom tool", "in the same React flush"];
 
 /** The state that `patch_state` in `replay_state_tests.blood` can set. */
 const PATCHABLE = [
@@ -48,6 +48,7 @@ let before = [0, 0];
 /** The test is somewhere a script cannot follow. */
 let isLost = false;
 let nested = 0;
+let isRightDown = false;
 
 /** By the clock and by the time that events carry, which some tests set. */
 const clocks = () => [performance.now(), new Event("time").timeStamp];
@@ -65,6 +66,7 @@ const patchNow = () => {
 const finish = () => {
   if (current && recorder?.steps.length) recorded.push({ ...current, steps: recorder.steps, after: recorder.after });
   current = recorder = app = null;
+  isRightDown = false;
 };
 
 /** Starts a case when the test has a new editor, and writes down what it changed since the last event. */
@@ -133,6 +135,7 @@ for (const [name, phase] of [["pointerDown", "down"], ["pointerMove", "move"], [
   fireEvent[name] = ((target: Element, event: any = {}) => {
     if (nested || !isCanvas(target)) return nested ? original[name](target, event) : played(null, () => original[name](target, event));
     const { clientX: x = 0, clientY: y = 0, pointerType, pointerId, button, buttons } = event;
+    if (button === 2) isRightDown = phase === "down";
     const options = {
       ...(button > 0 && { button }), ...(pointerType && pointerType !== "mouse" && { device: pointerType }),
       ...(pointerId > 1 && { id: pointerId }), ...(buttons !== undefined && { buttons }), mods: modsOf(event),
@@ -156,8 +159,10 @@ fireEvent.doubleClick = ((target: Element, event: any = {}) => {
 }) as any;
 fireEvent.contextMenu = ((target: Element, event: any = {}) => {
   if (nested || !isCanvas(target)) return original.contextMenu(target, event);
-  fireEvent.pointerDown(target, { ...event, button: 2 });
-  return fireEvent.pointerUp(target, { ...event, button: 2 });
+  // The press has asked for the menu already.
+  if (isRightDown) return true;
+  fireEvent.pointerDown(target, { ...event, button: 2, buttons: 2 });
+  return fireEvent.pointerUp(target, { ...event, button: 2, buttons: 0 });
 }) as any;
 fireEvent.wheel = ((target: Element, event: any = {}) => {
   if (nested) return original.wheel(target, event);

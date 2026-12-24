@@ -198,7 +198,8 @@ export class Recorder {
     this.after.push(entry);
   }
 
-  private async step(step: Step, play: () => void) {
+  /** Lets time pass, does something to the app, and writes both down. The way to add a kind of step. */
+  async step(step: Step, play: () => void) {
     const { wait } = step;
     if (wait) await act(async () => { await vi.advanceTimersByTimeAsync(wait); });
     act(play);
@@ -231,6 +232,8 @@ export class Recorder {
       const { canvas } = this;
       if (phase === "down") {
         this.clicks = clicks;
+        // A mouse is always moved to where it is pressed.
+        if (device !== "touch") Object.assign(h.app.viewport.lastPosition, { x, y });
         fireEvent.pointerDown(canvas, event);
         if (device === "touch") fireEvent.touchStart(canvas, { touches: this.touches(touch), changedTouches: [touch], targetTouches: this.touches(touch) });
         // Linux and macOS ask for the menu with the press.
