@@ -1,0 +1,714 @@
+/// Shapes, gradients, patterns, markers, clips and masks of SVG images.
+namespace render
+
+/// How far control points are from the ends of a quarter circle.
+priv const ARC: f64 = 0.5522847498307936
+
+priv fn ellipse_path(cx: f64, cy: f64, rx: f64, ry: f64) -> geo.Path {
+    let p = geo.Path.new()
+    if !(rx > 0.0 && ry > 0.0) { return p }
+    let kx = rx * ARC
+    let ky = ry * ARC
+    p.move_to(cx + rx, cy)
+    p.cubic_to(cx + rx, cy + ky, cx + kx, cy + ry, cx, cy + ry)
+    p.cubic_to(cx - kx, cy + ry, cx - rx, cy + ky, cx - rx, cy)
+    p.cubic_to(cx - rx, cy - ky, cx - kx, cy - ry, cx, cy - ry)
+    p.cubic_to(cx + kx, cy - ry, cx + rx, cy - ky, cx + rx, cy)
+    p.close()
+    p
+}
+
+priv fn rounded_path(x: f64, y: f64, w: f64, h: f64, rx: f64, ry: f64) -> geo.Path {
+    let p = geo.Path.new()
+    if !(w > 0.0 && h > 0.0) { return p }
+    let (r, b) = (x + w, y + h)
+    if !(rx > 0.0 && ry > 0.0) {
+        p.move_to(x, y)
+        p.line_to(r, y)
+        p.line_to(r, b)
+        p.line_to(x, b)
+        p.close()
+        return p
+    }
+    let kx = rx * (1.0 - ARC)
+    let ky = ry * (1.0 - ARC)
+    p.move_to(x + rx, y)
+    p.line_to(r - rx, y)
+    p.cubic_to(r - kx, y, r, y + ky, r, y + ry)
+    p.line_to(r, b - ry)
+    p.cubic_to(r, b - ky, r - kx, b, r - rx, b)
+    p.line_to(x + rx, b)
+    p.cubic_to(x + kx, b, x, b - ky, x, b - ry)
+    p.line_to(x, y + ry)
+    p.cubic_to(x, y + ky, x + kx, y, x + rx, y)
+    p.close()
+    p
+}
+
+/// Empty for elements that aren't shapes.
+fn SvgPainter.shape_path(p: SvgPainter, at: u32, ink: SvgInk) -> geo.Path {
+    match p.doc.nodes[at.to_u64()].name {
+        "path" => icon_path(p.doc.value(at, "d") ?? "")
+        "rect" => {
+            let w = p.length(at, "width", ink.width, ink)
+            let h = p.length(at, "height", ink.height, ink)
+            let rx = p.length(at, "rx", ink.width, ink, -1.0)
+            let ry = p.length(at, "ry", ink.height, ink, -1.0)
+            if rx < 0.0 { rx = ry }
+            if ry < 0.0 { ry = rx }
+            rounded_path(p.length(at, "x", ink.width, ink), p.length(at, "y", ink.height, ink), w, h, geo.js.min(rx, w / 2.0), geo.js.min(ry, h / 2.0))
+        }
+        "circle" => {
+            let r = p.length(at, "r", ink.diagonal(), ink)
+            ellipse_path(p.length(at, "cx", ink.width, ink), p.length(at, "cy", ink.height, ink), r, r)
+        }
+        "ellipse" => {
+            let rx = p.length(at, "rx", ink.width, ink, -1.0)
+            let ry = p.length(at, "ry", ink.height, ink, -1.0)
+            ellipse_path(p.length(at, "cx", ink.width, ink), p.length(at, "cy", ink.height, ink), if rx < 0.0 { ry } else { rx }, if ry < 0.0 { rx } else { ry })
+        }
+        "line" => {
+            let out = geo.Path.new()
+            out.move_to(p.length(at, "x1", ink.width, ink), p.length(at, "y1", ink.height, ink))
+            out.line_to(p.length(at, "x2", ink.width, ink), p.length(at, "y2", ink.height, ink))
+            out
+        }
+        "polyline" | "polygon" => {
+            let out = geo.Path.new()
+            let n = svg_numbers(p.doc.value(at, "points") ?? "")
+            for i in 0..n.len() / 2 { if i == 0 { out.move_to(n[0], n[1]) } else { out.line_to(n[i * 2], n[i * 2 + 1]) } }
+            if p.doc.nodes[at.to_u64()].name == "polygon" && n.len() >= 2 { out.close() }
+            out
+        }
+        _ => geo.Path.new()
+    }
+}
+
+// Boxes
+
+priv fn joined_box(a: Option<geo.Bounds>, b: Option<geo.Bounds>) -> Option<geo.Bounds> {
+    if a is .Some(x) { if b is .Some(y) { .Some(x.union(y)) } else { a } } else { b }
+}
+
+/// The box around a path itself, not around its control points.
+fn path_box(path: geo.Path) -> Option<geo.Bounds> {
+    let points: Vec<geo.Point> = []
+    let last = geo.Point.ZERO
+    for s in path.segs {
+        match s {
+            .Move(p) => last = p
+            .Line(p) => last = p
+            .Quad { c, p } => {
+                let (a, b) = (last, p)
+                for t in [turn(a.x - c.x, a.x - 2.0 * c.x + b.x), turn(a.y - c.y, a.y - 2.0 * c.y + b.y)] {
+                    if t > 0.0 && t < 1.0 {
+                        let u = 1.0 - t
+                        points.push(geo.pt(u * u * a.x + 2.0 * u * t * c.x + t * t * b.x, u * u * a.y + 2.0 * u * t * c.y + t * t * b.y))
+                    }
+                }
+                last = p
+            }
+            .Cubic { c1, c2, p } => {
+                let (t1, t2) = cubic_turns(last.x, c1.x, c2.x, p.x)
+                let (t3, t4) = cubic_turns(last.y, c1.y, c2.y, p.y)
+                for t in [t1, t2, t3, t4] {
+                    if t > 0.0 && t < 1.0 {
+                        let u = 1.0 - t
+                        let (w0, w1, w2, w3) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t)
+                        points.push(geo.pt(w0 * last.x + w1 * c1.x + w2 * c2.x + w3 * p.x, w0 * last.y + w1 * c1.y + w2 * c2.y + w3 * p.y))
+                    }
+                }
+                last = p
+            }
+            .Close => continue
+        }
+        points.push(last)
+    }
+    if points.is_empty() { .None } else { .Some(geo.Bounds.of_points(points)) }
+}
+
+priv fn turn(up: f64, over: f64) -> f64 { if over == 0.0 { -1.0 } else { up / over } }
+
+/// Where a cubic turns back along one axis. Out of 0 to 1 if it doesn't.
+priv fn cubic_turns(a: f64, b: f64, c: f64, d: f64) -> (f64, f64) {
+    let q2 = d - 3.0 * c + 3.0 * b - a
+    let q1 = 2.0 * (c - 2.0 * b + a)
+    let q0 = b - a
+    if q2.abs() < 1e-12 { return (if q1 == 0.0 { -1.0 } else { -q0 / q1 }, -1.0) }
+    let under = q1 * q1 - 4.0 * q2 * q0
+    if under < 0.0 { return (-1.0, -1.0) }
+    let root = std.f64.sqrt(under)
+    ((-q1 + root) / (2.0 * q2), (-q1 - root) / (2.0 * q2))
+}
+
+/// The box around what is in an element, in its own coordinates.
+fn SvgPainter.box_of(p: SvgPainter, at: u32, ink: SvgInk, depth: u32) -> Option<geo.Bounds> {
+    if depth > 60 { return .None }
+    let name = p.doc.nodes[at.to_u64()].name.clone()
+    if name == "image" {
+        let x = p.length(at, "x", ink.width, ink)
+        let y = p.length(at, "y", ink.height, ink)
+        return .Some(geo.Bounds { x1: x, y1: y, x2: x + p.length(at, "width", ink.width, ink), y2: y + p.length(at, "height", ink.height, ink) })
+    }
+    if name == "use" {
+        let target = p.doc.target(p.doc.value(at, "href") ?? return .None) ?? return .None
+        let box = p.box_within(target, ink, depth) ?? return .None
+        return .Some(box.translate(p.length(at, "x", ink.width, ink), p.length(at, "y", ink.height, ink)))
+    }
+    if is_svg_group(name) || name == "clipPath" || name == "mask" {
+        let out: Option<geo.Bounds> = .None
+        for child in p.doc.nodes[at.to_u64()].children { out = joined_box(out, p.box_within(child, ink, depth)) }
+        return out
+    }
+    path_box(p.shape_path(at, ink))
+}
+
+/// The same in the coordinates around the element.
+priv fn SvgPainter.box_within(p: SvgPainter, at: u32, ink: SvgInk, depth: u32) -> Option<geo.Bounds> {
+    let box = p.box_of(at, p.ink_of(at, ink), depth + 1) ?? return .None
+    .Some(map_bounds(svg_transform(p.doc.value(at, "transform") ?? ""), box))
+}
+
+priv fn box_transform(b: geo.Bounds) -> geo.Affine { geo.Affine { a: b.width(), d: b.height(), e: b.x1, f: b.y1 } }
+
+// Painting
+
+fn SvgPainter.paint_shape(mut p: SvgPainter, path: geo.Path, ink: SvgInk, mut out: raster.List, mut fonts: typeface.Fonts, depth: u32) needs { std.tasks.Tasks } {
+    let box = path_box(path) ?? return ()
+    if path.segs.len() > 1 {
+        if p.paint_server(ink.fill, ink) is .Some(server) {
+            out.push_clip_path(path, ink.rule, true)
+            p.paint_with(server, box, box, ink, ink.fill_opacity, mut out, mut fonts, depth)
+            out.pop()
+        } else {
+            let color = p.color(plain_paint(ink.fill), ink, ink.fill_opacity)
+            if color.a > 0 { out.fill(path, ink.rule, color) }
+        }
+    }
+    if ink.line.width > 0.0 {
+        if p.paint_server(ink.stroke, ink) is .Some(server) {
+            // Everything but the line is taken away again.
+            let reach = ink.line.width * geo.js.max(1.0, ink.line.miter_limit)
+            let area = geo.Bounds { x1: box.x1 - reach, y1: box.y1 - reach, x2: box.x2 + reach, y2: box.y2 + reach }
+            out.push_layer(1.0, .SrcOver)
+            p.paint_with(server, area, box, ink, ink.stroke_opacity, mut out, mut fonts, depth)
+            out.push_layer(1.0, .DestinationOut)
+            out.fill_rect(area, raster.Color.BLACK)
+            out.push_layer(1.0, .DestinationOut)
+            out.stroke(path, ink.line, raster.Color.BLACK)
+            out.pop()
+            out.pop()
+            out.pop()
+        } else {
+            let color = p.color(plain_paint(ink.stroke), ink, ink.stroke_opacity)
+            if color.a > 0 { out.stroke(path, ink.line, color) }
+        }
+    }
+    p.draw_markers(path, ink, mut out, mut fonts, depth)
+}
+
+/// The color of a paint, or behind a reference that leads nowhere.
+priv fn plain_paint(paint: str) -> str {
+    if !paint.starts_with("url(") { return if paint == "none" || paint.starts_with("context-") { "transparent" } else { paint.clone() } }
+    let close = paint.find(")") ?? return "transparent"
+    let rest = paint[close + 1..paint.len()].trim()
+    if rest == "" || rest == "none" { "transparent" } else { rest }
+}
+
+priv fn SvgPainter.paint_server(p: SvgPainter, paint: str, ink: SvgInk) -> Option<u32> {
+    if !paint.starts_with("url(") { return .None }
+    let target = p.doc.target(paint) ?? return .None
+    let name = p.doc.nodes[target.to_u64()].name.clone()
+    if name == "linearGradient" || name == "radialGradient" || name == "pattern" { .Some(target) } else { .None }
+}
+
+/// An attribute of a gradient or pattern, or of the one it refers to.
+priv fn SvgPainter.passed_on(p: SvgPainter, at: u32, name: str) -> Option<str> {
+    let node = at
+    for _ in 0..16 {
+        if p.doc.value(node, name) is .Some(x) { return .Some(x) }
+        node = p.doc.target(p.doc.value(node, "href") ?? return .None) ?? return .None
+    }
+    .None
+}
+
+/// Whose children count: the first with any.
+priv fn SvgPainter.content_of(p: SvgPainter, at: u32) -> u32 {
+    let node = at
+    for _ in 0..16 {
+        for child in p.doc.nodes[node.to_u64()].children { if p.doc.nodes[child.to_u64()].name != "" { return node } }
+        node = p.doc.target(p.doc.value(node, "href") ?? return node) ?? return node
+    }
+    node
+}
+
+/// Fills `area` with a gradient or pattern for a shape in `box`.
+priv fn SvgPainter.paint_with(
+    mut p: SvgPainter, server: u32, area: geo.Bounds, box: geo.Bounds, ink: SvgInk, opacity: f64, mut out: raster.List, mut fonts: typeface.Fonts, depth: u32
+) needs { std.tasks.Tasks } {
+    let name = p.doc.nodes[server.to_u64()].name.clone()
+    if name == "pattern" {
+        p.paint_pattern(server, area, box, ink, opacity, mut out, mut fonts, depth)
+        return
+    }
+    let stops: Vec<raster.Stop> = []
+    let owner = p.content_of(server)
+    for child in p.doc.nodes[owner.to_u64()].children {
+        if p.doc.nodes[child.to_u64()].name != "stop" { continue }
+        let at = share_of(p.doc.value(child, "offset") ?? "0")
+        if !stops.is_empty() { at = geo.js.max(at, stops[stops.len() - 1].at) }
+        let own = p.ink_of(child, ink)
+        let color = p.light_color(p.doc.value(child, "stop-color") ?? "black", own, share_of(p.doc.value(child, "stop-opacity") ?? "1") * opacity)
+        stops.push(raster.Stop { at, color })
+    }
+    if stops.is_empty() { return }
+    if p.is_dark { stops = darkened_stops(stops) }
+    let last = stops[stops.len() - 1].color
+    if stops.len() == 1 {
+        out.fill_rect(area, last)
+        return
+    }
+    let is_boxed = p.passed_on(server, "gradientUnits") != .Some("userSpaceOnUse")
+    if is_boxed && !(box.width() > 0.0 && box.height() > 0.0) { return }
+    let to = svg_transform(p.passed_on(server, "gradientTransform") ?? "")
+    if is_boxed { to = box_transform(box).then_inner(to) }
+    let w = if is_boxed { 1.0 } else { ink.width }
+    let h = if is_boxed { 1.0 } else { ink.height }
+    let r = if is_boxed { 1.0 } else { ink.diagonal() }
+    let spread = p.passed_on(server, "spreadMethod") ?? "pad"
+
+    if name == "linearGradient" {
+        let p0 = geo.pt(p.server_length(server, "x1", w, 0.0), p.server_length(server, "y1", h, 0.0))
+        let p1 = geo.pt(p.server_length(server, "x2", w, w), p.server_length(server, "y2", h, 0.0))
+        let d = geo.pt(p1.x - p0.x, p1.y - p0.y)
+        let det = to.a * to.d - to.b * to.c
+        let long = d.x * d.x + d.y * d.y
+        if !(long > 0.0) || det == 0.0 {
+            out.fill_rect(area, last)
+            return
+        }
+        // Lines of one color stay straight under `to`, but no longer lie across the way from one end to the other.
+        let n = geo.pt((to.d * d.x - to.b * d.y) / det / long, (to.a * d.y - to.c * d.x) / det / long)
+        let steep = n.x * n.x + n.y * n.y
+        let q0 = to.apply(p0)
+        let step = geo.pt(n.x / steep, n.y / steep)
+        let first: f64 = 0.0
+        let end: f64 = 1.0
+        if spread == "repeat" || spread == "reflect" {
+            let low = std.f64.INFINITY
+            let high = -std.f64.INFINITY
+            for c in [geo.pt(area.x1, area.y1), geo.pt(area.x2, area.y1), geo.pt(area.x1, area.y2), geo.pt(area.x2, area.y2)] {
+                let t = (c.x - q0.x) * n.x + (c.y - q0.y) * n.y
+                low = geo.js.min(low, t)
+                high = geo.js.max(high, t)
+            }
+            first = std.f64.floor(low)
+            end = geo.js.min(std.f64.ceil(high), first + 200.0)
+            stops = repeated_stops(stops, first, end, spread == "reflect")
+        }
+        let shape = rounded_path(area.x1, area.y1, area.width(), area.height(), 0.0, 0.0)
+        out.gradient_fill(shape, .NonZero, geo.pt(q0.x + step.x * first, q0.y + step.y * first), geo.pt(q0.x + step.x * end, q0.y + step.y * end), stops)
+        return
+    }
+
+    let center = geo.pt(p.server_length(server, "cx", w, w / 2.0), p.server_length(server, "cy", h, h / 2.0))
+    let radius = p.server_length(server, "r", r, r / 2.0)
+    let focus = geo.pt(p.server_length(server, "fx", w, center.x), p.server_length(server, "fy", h, center.y))
+    if !(radius > 0.0) || to.a * to.d == to.b * to.c {
+        out.fill_rect(area, last)
+        return
+    }
+    paint_radial(mut out, area, to, center, radius, focus, stops, spread)
+}
+
+priv fn SvgPainter.server_length(p: SvgPainter, at: u32, name: str, whole: f64, missing: f64) -> f64 {
+    svg_length(p.passed_on(at, name) ?? return missing, whole, 16.0) ?? missing
+}
+
+priv fn repeated_stops(stops: Vec<raster.Stop>, first: f64, end: f64, is_reflected: bool) -> Vec<raster.Stop> {
+    let out: Vec<raster.Stop> = []
+    let turn = first
+    while turn < end {
+        let is_back = is_reflected && std.f64.floor(turn / 2.0) * 2.0 != turn
+        for i in 0..stops.len() {
+            let s = if is_back { stops[stops.len() - 1 - i] } else { stops[i] }
+            out.push(raster.Stop { at: (turn + (if is_back { 1.0 - s.at } else { s.at }) - first) / (end - first), color: s.color })
+        }
+        turn += 1.0
+    }
+    out
+}
+
+/// The dark mode filter goes over the finished gradient, whose colors it doesn't keep evenly spaced.
+priv fn darkened_stops(stops: Vec<raster.Stop>) -> Vec<raster.Stop> {
+    let out = [raster.Stop { at: stops[0].at, color: darkened(stops[0].color) }]
+    for i in 1..stops.len() {
+        let (a, b) = (stops[i - 1].at, stops[i].at)
+        if b > a {
+            for k in 1..16 {
+                let at = a + (b - a) * k.to_f64() / 16.0
+                out.push(raster.Stop { at, color: darkened(color_at(stops, at)) })
+            }
+        }
+        out.push(raster.Stop { at: b, color: darkened(stops[i].color) })
+    }
+    out
+}
+
+priv const WEDGES: u64 = 32
+
+/// Keeps the edges off the middles of pixels, which would be in two wedges.
+priv const WEDGE_TURN: f64 = 0.03712
+
+/// A radial gradient as wedges around its focus. Between two points of the circle, colors change along a straight line.
+priv fn paint_radial(
+    mut out: raster.List, area: geo.Bounds, to: geo.Affine, center: geo.Point, radius: f64, focus: geo.Point, stops: Vec<raster.Stop>, spread: str
+) {
+    // A focus on or outside the circle is moved into it.
+    let off = std.f64.hypot(focus.x - center.x, focus.y - center.y)
+    let pull = if off > radius * 0.99 { radius * 0.99 / off } else { 1.0 }
+    let tip = to.apply(geo.pt(center.x + (focus.x - center.x) * pull, center.y + (focus.y - center.y) * pull))
+    let far: f64 = 0.0
+    for c in [geo.pt(area.x1, area.y1), geo.pt(area.x2, area.y1), geo.pt(area.x1, area.y2), geo.pt(area.x2, area.y2)] {
+        far = geo.js.max(far, std.f64.hypot(c.x - tip.x, c.y - tip.y))
+    }
+    let whole = rounded_path(area.x1, area.y1, area.width(), area.height(), 0.0, 0.0)
+    // The straight lines lie as much outside the circle as inside.
+    let half = std.f64.PI / WEDGES.to_f64()
+    let outer = radius * 2.0 / (1.0 + std.f64.cos(half))
+    let turns = to.a * to.d > to.b * to.c
+    for i in 0..WEDGES {
+        let a = to.apply(on_circle(center, outer, WEDGE_TURN + half * 2.0 * i.to_f64()))
+        let b = to.apply(on_circle(center, outer, WEDGE_TURN + half * 2.0 * (i + 1).to_f64()))
+        // Where the line through both is closest to the tip.
+        let along = geo.pt(b.x - a.x, b.y - a.y)
+        let share = ((tip.x - a.x) * along.x + (tip.y - a.y) * along.y) / (along.x * along.x + along.y * along.y)
+        let step = geo.pt(a.x + along.x * share - tip.x, a.y + along.y * share - tip.y)
+        let length = std.f64.hypot(step.x, step.y)
+        if !(length > 0.0) { continue }
+        // Two halves of the plane rather than one thin shape, so that every pixel is in one of the wedges.
+        out.push_clip_path(half_plane(tip, a, far, turns), .NonZero, false)
+        out.push_clip_path(half_plane(tip, b, far, !turns), .NonZero, false)
+        if spread == "repeat" || spread == "reflect" {
+            let end = geo.js.min(std.f64.ceil(far / length), 200.0)
+            out.gradient_fill(whole, .NonZero, tip, geo.pt(tip.x + step.x * end, tip.y + step.y * end), repeated_stops(stops, 0.0, end, spread == "reflect"))
+        } else {
+            out.gradient_fill(whole, .NonZero, tip, geo.pt(tip.x + step.x, tip.y + step.y), stops)
+        }
+        out.pop()
+        out.pop()
+    }
+}
+
+/// What is on one side of the line through two points, as far as `far` from the first.
+priv fn half_plane(tip: geo.Point, to: geo.Point, far: f64, is_left: bool) -> geo.Path {
+    let long = std.f64.hypot(to.x - tip.x, to.y - tip.y)
+    let x = (to.x - tip.x) / long * far * 2.0
+    let y = (to.y - tip.y) / long * far * 2.0
+    let side = if is_left { 1.0 } else { -1.0 }
+    geo.Path {
+        segs: [
+            .Move(geo.pt(tip.x - x, tip.y - y)), .Line(geo.pt(tip.x + x, tip.y + y))
+            .Line(geo.pt(tip.x + x - y * side, tip.y + y + x * side)), .Line(geo.pt(tip.x - x - y * side, tip.y - y + x * side)), .Close
+        ]
+    }
+}
+
+priv fn on_circle(center: geo.Point, radius: f64, angle: f64) -> geo.Point {
+    geo.pt(center.x + radius * std.f64.cos(angle), center.y + radius * std.f64.sin(angle))
+}
+
+priv fn color_at(stops: Vec<raster.Stop>, t: f64) -> raster.Color {
+    if t <= stops[0].at { return stops[0].color }
+    for i in 1..stops.len() {
+        if t > stops[i].at { continue }
+        let (a, b) = (stops[i - 1], stops[i])
+        let k = if b.at > a.at { (t - a.at) / (b.at - a.at) } else { 1.0 }
+        return raster.Color {
+            r: blended(a.color.r, b.color.r, k), g: blended(a.color.g, b.color.g, k)
+            b: blended(a.color.b, b.color.b, k), a: blended(a.color.a, b.color.a, k)
+        }
+    }
+    stops[stops.len() - 1].color
+}
+
+priv fn blended(a: u8, b: u8, k: f64) -> u8 { std.f64.round(a.to_f64() + (b.to_f64() - a.to_f64()) * k).to_u8() }
+
+/// Longest side of the pixels patterns and masks are painted in.
+priv const MOST_PIXELS: f64 = 4096.0
+
+/// Fills `area` with a pattern. That takes pixels: tiles drawn next to each other have seams.
+priv fn SvgPainter.paint_pattern(
+    mut p: SvgPainter, at: u32, area: geo.Bounds, box: geo.Bounds, ink: SvgInk, opacity: f64, mut out: raster.List, mut fonts: typeface.Fonts, depth: u32
+) needs { std.tasks.Tasks } {
+    if depth > 100 { return }
+    let is_boxed = p.passed_on(at, "patternUnits") != .Some("userSpaceOnUse")
+    let w = if is_boxed { box.width() } else { ink.width }
+    let h = if is_boxed { box.height() } else { ink.height }
+    // Fractions of the box count like percentages.
+    let unit_w = if is_boxed { box.width() } else { 1.0 }
+    let unit_h = if is_boxed { box.height() } else { 1.0 }
+    let side = p.pattern_side(at, "x", w, unit_w) + (if is_boxed { box.x1 } else { 0.0 })
+    let top = p.pattern_side(at, "y", h, unit_h) + (if is_boxed { box.y1 } else { 0.0 })
+    let width = p.pattern_side(at, "width", w, unit_w)
+    let height = p.pattern_side(at, "height", h, unit_h)
+    if !(width > 0.0 && height > 0.0) { return }
+    let to = svg_transform(p.passed_on(at, "patternTransform") ?? "")
+    let back = inverse(to) ?? return ()
+
+    let owner = p.content_of(at)
+    let own = p.ink_at(owner, ink)
+    let tile = raster.List.new()
+    let whole = geo.Bounds { x2: width, y2: height }
+    let fit = geo.Affine.translation(-side, -top)
+    let view = svg_numbers(p.passed_on(at, "viewBox") ?? "")
+    if view.len() == 4 && view[2] > 0.0 && view[3] > 0.0 {
+        fit = fit_box(geo.Bounds { x1: view[0], y1: view[1], x2: view[0] + view[2], y2: view[1] + view[3] }, whole, p.passed_on(at, "preserveAspectRatio") ?? "")
+    } else if p.passed_on(at, "patternContentUnits") == .Some("objectBoundingBox") {
+        fit = fit.then_inner(box_transform(box))
+    }
+    let scale = ink.zoom * std.f64.sqrt((to.a * to.d - to.b * to.c).abs())
+    own.zoom = scale * std.f64.sqrt((fit.a * fit.d).abs())
+    tile.push_transform(fit)
+    p.draw_children(owner, own, mut tile, mut fonts, depth + 1)
+    tile.pop()
+
+    let tile_w = geo.clamp(std.f64.ceil(width * scale), 1.0, MOST_PIXELS)
+    let tile_h = geo.clamp(std.f64.ceil(height * scale), 1.0, MOST_PIXELS)
+    let one = p.bake(tile, geo.Affine.scaling(tile_w / width, tile_h / height), tile_w.to_u32(), tile_h.to_u32(), fonts)
+    let k = geo.js.min(ink.zoom, MOST_PIXELS / geo.js.max(area.width(), area.height()))
+    let w = geo.js.max(1.0, std.f64.ceil(area.width() * k)).to_u32()
+    let h = geo.js.max(1.0, std.f64.ceil(area.height() * k)).to_u32()
+    // From a pixel of the area to one of the tile.
+    let look = geo.Affine { a: tile_w / width, d: tile_h / height, e: -side * tile_w / width, f: -top * tile_h / height }
+        .then_inner(back)
+        .then_inner(geo.Affine { a: 1.0 / k, d: 1.0 / k, e: area.x1, f: area.y1 })
+    let id = p.images.store.insert(repeat_tile(one, look, w, h))
+    p.has_images = true
+    let place = geo.Bounds { x1: area.x1, y1: area.y1, x2: area.x1 + w.to_f64() / k, y2: area.y1 + h.to_f64() / k }
+    out.image(id, geo.Bounds { x2: w.to_f64(), y2: h.to_f64() }, place, opacity, true)
+}
+
+priv fn repeat_tile(tile: raster.Pixels, look: geo.Affine, width: u32, height: u32) -> raster.Pixels {
+    let out = raster.Pixels.new(width, height)
+    let tw = tile.width.to_f64()
+    let th = tile.height.to_f64()
+    let at: u64 = 0
+    for y in 0..height {
+        for x in 0..width {
+            let from = look.apply(geo.pt(x.to_f64() + 0.5, y.to_f64() + 0.5))
+            let u = from.x - 0.5 - std.f64.floor((from.x - 0.5) / tw) * tw
+            let v = from.y - 0.5 - std.f64.floor((from.y - 0.5) / th) * th
+            let u0 = std.num.min(u.to_u32(), tile.width - 1)
+            let v0 = std.num.min(v.to_u32(), tile.height - 1)
+            let du = ((u - u0.to_f64()) * 256.0).to_u32()
+            let dv = ((v - v0.to_f64()) * 256.0).to_u32()
+            let u1 = if u0 + 1 == tile.width { 0 } else { u0 + 1 }
+            let v1 = if v0 + 1 == tile.height { 0 } else { v0 + 1 }
+            let stride = tile.width.to_u64()
+            let a = (v0.to_u64() * stride + u0.to_u64()) * 4
+            let b = (v0.to_u64() * stride + u1.to_u64()) * 4
+            let c = (v1.to_u64() * stride + u0.to_u64()) * 4
+            let d = (v1.to_u64() * stride + u1.to_u64()) * 4
+            for i in 0..4 {
+                let upper = tile.data[a + i].to_u32() * (256 - du) + tile.data[b + i].to_u32() * du
+                let lower = tile.data[c + i].to_u32() * (256 - du) + tile.data[d + i].to_u32() * du
+                out.data[at + i] = ((upper * (256 - dv) + lower * dv + 32768) >> 16).to_u8()
+            }
+            at += 4
+        }
+    }
+    out
+}
+
+priv fn SvgPainter.pattern_side(p: SvgPainter, at: u32, name: str, whole: f64, unit: f64) -> f64 {
+    let text = p.passed_on(at, name) ?? return 0.0
+    let length = svg_length(text, whole, 16.0) ?? 0.0
+    if text.contains("%") { length } else { length * unit }
+}
+
+// Transforms
+
+priv fn inverse(m: geo.Affine) -> Option<geo.Affine> {
+    let det = m.a * m.d - m.b * m.c
+    if det == 0.0 || !std.f64.is_finite(det) { return .None }
+    .Some(geo.Affine {
+        a: m.d / det, b: -m.b / det, c: -m.c / det, d: m.a / det
+        e: (m.c * m.f - m.d * m.e) / det, f: (m.b * m.e - m.a * m.f) / det
+    })
+}
+
+priv fn path_through(path: geo.Path, m: geo.Affine) -> geo.Path {
+    geo.Path {
+        segs: [match s {
+            .Move(p) => geo.Seg.Move(m.apply(p))
+            .Line(p) => geo.Seg.Line(m.apply(p))
+            .Quad { c, p } => geo.Seg.Quad { c: m.apply(c), p: m.apply(p) }
+            .Cubic { c1, c2, p } => geo.Seg.Cubic { c1: m.apply(c1), c2: m.apply(c2), p: m.apply(p) }
+            .Close => geo.Seg.Close
+        } for s in path.segs]
+    }
+}
+
+// Clips and masks
+
+/// What a `clipPath` leaves: the shapes in it, together.
+fn SvgPainter.clip_region(p: SvgPainter, at: u32, box: Option<geo.Bounds>, ink: SvgInk) -> (geo.Path, raster.Rule) {
+    let to = svg_transform(p.doc.value(at, "transform") ?? "")
+    if p.doc.value(at, "clipPathUnits") == .Some("objectBoundingBox") { to = box_transform(box ?? geo.Bounds {}).then_inner(to) }
+    let out = geo.Path.new()
+    let rule: raster.Rule = .NonZero
+    let own = p.ink_at(at, ink)
+    for child in p.doc.nodes[at.to_u64()].children {
+        let node = child
+        let place = to
+        let child_ink = p.ink_of(child, own)
+        if p.doc.value(child, "display") == .Some("none") || child_ink.is_hidden { continue }
+        place = place.then_inner(svg_transform(p.doc.value(child, "transform") ?? ""))
+        if p.doc.nodes[child.to_u64()].name == "use" {
+            node = p.doc.target(p.doc.value(child, "href") ?? continue) ?? continue
+            place = place.then_inner(geo.Affine.translation(p.length(child, "x", ink.width, ink), p.length(child, "y", ink.height, ink)))
+                .then_inner(svg_transform(p.doc.value(node, "transform") ?? ""))
+            child_ink = p.ink_of(node, child_ink)
+        }
+        let path = path_through(p.shape_path(node, child_ink), place)
+        if path.segs.is_empty() { continue }
+        if child_ink.clip_rule is .EvenOdd { rule = .EvenOdd }
+        out.segs.append_move(path.segs)
+    }
+    (out, rule)
+}
+
+/// Draws `content` where the mask is light. That takes pixels, so the result is no longer sharp at any zoom.
+fn SvgPainter.draw_masked(
+    mut p: SvgPainter, content: raster.List, mask: u32, box: Option<geo.Bounds>, ink: SvgInk, mut out: raster.List, mut fonts: typeface.Fonts, depth: u32
+) needs { std.tasks.Tasks } {
+    let extent = content.bounds() ?? return ()
+    let whole = box ?? extent
+    let is_boxed = p.doc.value(mask, "maskUnits") != .Some("userSpaceOnUse")
+    let limit = if is_boxed {
+        let x = whole.x1 + share_or(p.doc.value(mask, "x"), -0.1) * whole.width()
+        let y = whole.y1 + share_or(p.doc.value(mask, "y"), -0.1) * whole.height()
+        geo.Bounds { x1: x, y1: y, x2: x + share_or(p.doc.value(mask, "width"), 1.2) * whole.width(), y2: y + share_or(p.doc.value(mask, "height"), 1.2) * whole.height() }
+    } else {
+        let x = p.length(mask, "x", ink.width, ink, whole.x1 - ink.width * 0.1)
+        let y = p.length(mask, "y", ink.height, ink, whole.y1 - ink.height * 0.1)
+        geo.Bounds { x1: x, y1: y, x2: x + p.length(mask, "width", ink.width, ink, ink.width * 1.2), y2: y + p.length(mask, "height", ink.height, ink, ink.height * 1.2) }
+    }
+    extent = geo.Bounds { x1: geo.js.max(extent.x1, limit.x1), y1: geo.js.max(extent.y1, limit.y1), x2: geo.js.min(extent.x2, limit.x2), y2: geo.js.min(extent.y2, limit.y2) }
+    if !(extent.width() > 0.0 && extent.height() > 0.0) { return }
+
+    // Masks are about light and dark, whatever the theme.
+    let is_dark = p.is_dark
+    p.is_dark = false
+    let light = raster.List.new()
+    if p.doc.value(mask, "maskContentUnits") == .Some("objectBoundingBox") { light.push_transform(box_transform(whole)) } else { light.push_transform(geo.Affine.IDENTITY) }
+    p.draw_children(mask, p.ink_at(mask, ink), mut light, mut fonts, depth)
+    light.pop()
+    p.is_dark = is_dark
+
+    let k = geo.js.min(ink.zoom, MOST_PIXELS / geo.js.max(extent.width(), extent.height()))
+    let width = geo.js.max(1.0, std.f64.ceil(extent.width() * k)).to_u32()
+    let height = geo.js.max(1.0, std.f64.ceil(extent.height() * k)).to_u32()
+    let view = geo.Affine { a: k, d: k, e: -extent.x1 * k, f: -extent.y1 * k }
+    let shown = p.bake(content, view, width, height, fonts)
+    let veil = p.bake(light, view, width, height, fonts)
+    let by_alpha = p.doc.value(mask, "mask-type") == .Some("alpha")
+    for i in 0..width.to_u64() * height.to_u64() {
+        let at = i * 4
+        let share = if by_alpha { veil.data[at + 3].to_u32() * 10000 } else {
+            veil.data[at].to_u32() * 2125 + veil.data[at + 1].to_u32() * 7154 + veil.data[at + 2].to_u32() * 721
+        }
+        for c in 0..4 { shown.data[at + c] = ((shown.data[at + c].to_u32() * (share / 100) + 12750) / 25500).to_u8() }
+    }
+    let id = p.images.store.insert(move shown)
+    p.has_images = true
+    let area = geo.Bounds { x1: extent.x1, y1: extent.y1, x2: extent.x1 + width.to_f64() / k, y2: extent.y1 + height.to_f64() / k }
+    out.image(id, geo.Bounds { x2: width.to_f64(), y2: height.to_f64() }, area, 1.0, true)
+}
+
+priv fn share_or(text: Option<str>, missing: f64) -> f64 { if text is .Some(t) { svg_length(t, 1.0, 1.0) ?? missing } else { missing } }
+
+fn SvgPainter.bake(p: SvgPainter, list: raster.List, view: geo.Affine, width: u32, height: u32, fonts: typeface.Fonts) -> raster.Pixels needs { std.tasks.Tasks } {
+    let out = raster.Pixels.new(width, height)
+    let rect = out.rect()
+    let glyphs = GlyphShapes { fonts }
+    let painter = raster.Renderer.new()
+    painter.render(list, view, mut out, [rect], .Some(raster.Color.TRANSPARENT), p.images.store, raster.ListStore.new(), glyphs)
+    out
+}
+
+// Markers
+
+/// A corner of a path with the directions it is reached and left in.
+@derive(Copy)
+priv struct SvgCorner { at: geo.Point, before: Option<geo.Point>, after: Option<geo.Point> }
+
+priv fn corners_of(path: geo.Path) -> Vec<SvgCorner> {
+    let out: Vec<SvgCorner> = []
+    let last = geo.Point.ZERO
+    let start = geo.Point.ZERO
+    for s in path.segs {
+        let (c1, c2, end) = match s {
+            .Move(p) => {
+                out.push(SvgCorner { at: p, before: .None, after: .None })
+                last = p
+                start = p
+                continue
+            }
+            .Line(p) => (p, last, p)
+            .Quad { c, p } => (c, c, p)
+            .Cubic { c1, c2, p } => (if c1 == last { c2 } else { c1 }, if c2 == p { c1 } else { c2 }, p)
+            .Close => (start, last, start)
+        }
+        if s is .Close && last == start { continue }
+        let n = out.len()
+        if n > 0 { out[n - 1].after = .Some(geo.pt(c1.x - last.x, c1.y - last.y)) }
+        out.push(SvgCorner { at: end, before: .Some(geo.pt(end.x - c2.x, end.y - c2.y)), after: .None })
+        last = end
+    }
+    out
+}
+
+priv fn SvgPainter.draw_markers(mut p: SvgPainter, path: geo.Path, ink: SvgInk, mut out: raster.List, mut fonts: typeface.Fonts, depth: u32) needs { std.tasks.Tasks } {
+    if depth > 100 || !(ink.markers[0].starts_with("url(") || ink.markers[1].starts_with("url(") || ink.markers[2].starts_with("url(")) { return }
+    let corners = corners_of(path)
+    for i in 0..corners.len() {
+        let which: u64 = if i == 0 { 0 } else if i + 1 == corners.len() { 2 } else { 1 }
+        if !ink.markers[which].starts_with("url(") { continue }
+        let marker = p.doc.target(ink.markers[which]) ?? continue
+        if p.doc.nodes[marker.to_u64()].name != "marker" { continue }
+        let orient = p.doc.value(marker, "orient") ?? "0"
+        let angle = if orient.starts_with("auto") {
+            let c = corners[i]
+            let to = c.after ?? c.before ?? geo.pt(1.0, 0.0)
+            let from = c.before ?? to
+            let a = std.f64.atan2(from.y, from.x)
+            let b = std.f64.atan2(to.y, to.x)
+            // Halfway, the short way around.
+            if (b - a).abs() > std.f64.PI { a += if b > a { std.f64.PI * 2.0 } else { -std.f64.PI * 2.0 } }
+            (a + b) / 2.0 + (if orient == "auto-start-reverse" && which == 0 { std.f64.PI } else { 0.0 })
+        } else { (svg_length(orient, 0.0, 0.0) ?? 0.0) * std.f64.PI / 180.0 }
+        let own = p.ink_at(marker, ink)
+        own.markers = ["none", "none", "none"]
+        let width = p.length(marker, "markerWidth", 0.0, own, 3.0)
+        let height = p.length(marker, "markerHeight", 0.0, own, 3.0)
+        let unit = if p.doc.value(marker, "markerUnits") == .Some("userSpaceOnUse") { 1.0 } else { ink.line.width }
+        if !(width > 0.0 && height > 0.0 && unit > 0.0) { continue }
+        let view = svg_numbers(p.doc.value(marker, "viewBox") ?? "")
+        let fit = geo.Affine.IDENTITY
+        if view.len() == 4 && view[2] > 0.0 && view[3] > 0.0 {
+            fit = fit_box(geo.Bounds { x1: view[0], y1: view[1], x2: view[0] + view[2], y2: view[1] + view[3] }, geo.Bounds { x2: width, y2: height }, p.doc.value(marker, "preserveAspectRatio") ?? "")
+        }
+        let anchor = fit.apply(geo.pt(p.length(marker, "refX", 0.0, own), p.length(marker, "refY", 0.0, own)))
+        own.zoom = ink.zoom * unit * fit.a
+        out.push_transform(geo.Affine.translation(corners[i].at.x, corners[i].at.y).then_inner(geo.Affine.rotation(angle)).then_inner(geo.Affine.scaling(unit, unit)).then_inner(geo.Affine.translation(-anchor.x, -anchor.y)))
+        let is_clipped = p.doc.value(marker, "overflow") != .Some("visible")
+        if is_clipped { out.push_clip_rect(geo.Bounds { x2: width, y2: height }) }
+        out.push_transform(fit)
+        p.draw_children(marker, own, mut out, mut fonts, depth + 1)
+        out.pop()
+        if is_clipped { out.pop() }
+        out.pop()
+    }
+}

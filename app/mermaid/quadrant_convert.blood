@@ -1,0 +1,187 @@
+/// Quadrant charts as element skeletons. Port of the converter's `pele/quadrant.ts` and `converter/types/quadrant.ts`.
+namespace mermaid
+
+const QUADRANT_FILL_COLOR: str = "#f1f3f5"
+const QUADRANT_STROKE_COLOR: str = "#adb5bd"
+const POINT_COLOR: str = "#1971c2"
+/// The sizes a chart is drawn again at, in turn, while names of its points run into each other.
+const QUADRANT_SCALES: [f64; 4] = [1.25, 1.5, 1.75, 2.0]
+
+struct DrawnQuadrant { box: Area, label: Option<DrawnText> }
+
+/// A point's circle, and its outline when a style sets one.
+struct DrawnPoint { cx: f64, cy: f64, radius: f64, fill: str, stroke: str, stroke_width: Option<f64>, label: Option<DrawnText> }
+
+struct QuadrantChart { quadrants: Vec<DrawnQuadrant> = [], points: Vec<DrawnPoint> = [] }
+
+fn Svg.shown_text(s: Svg, text: u64) -> Option<DrawnText> {
+    if text == NONE { return .None }
+    let t = s.text_block(text, FONT_SIZE)
+    if is_blank_text(t.text) { .None } else { .Some(t) }
+}
+
+/// `readTurnedText`: Excalidraw turns an element about its center, so the text is put where its center ends up.
+fn Svg.turned_text(s: Svg, element: u64) -> DrawnText {
+    let found = s.rotated(element)
+    let .Some((node, degrees)) = found else { return s.text_block(element, FONT_SIZE) }
+    let t = s.text_block(element, FONT_SIZE, node)
+    let y = t.y + t.height / 2.0
+    let radians = degrees * std.f64.PI / 180.0
+    let offset = s.offset(node)
+    let x = t.x
+    t.x = x * radians.cos() - y * radians.sin() + offset.x
+    t.y = x * radians.sin() + y * radians.cos() + offset.y - t.height / 2.0
+    t.align = .Center
+    t.angle = (degrees % 360.0 + 360.0) % 360.0 * (std.f64.PI / 180.0)
+    t
+}
+
+/// `parsePeleQuadrant`, without the names of the axes and the title.
+fn Svg.quadrant_chart(s: Svg) -> QuadrantChart {
+    let out = QuadrantChart {}
+    for group in s.all(0, ".pele-quadrants > g.pele-quadrant") {
+        if s.bounds(s.first(group, "rect")) is .Some(box) { out.quadrants.push(DrawnQuadrant { box, label: s.shown_text(s.first(group, "text.pele-label")) }) }
+    }
+    // Pele draws the points in reverse and their names in order, except empty ones.
+    let circles = s.all(0, ".pele-points > circle.pele-point")
+    let labels = s.all(0, ".pele-point-labels > text.pele-label")
+    let named: u64 = 0
+    for circle in circles { if !s.attr(circle, "data-id").is_empty() { named += 1 } }
+    let left = named
+    for circle in circles {
+        let label: Option<DrawnText> = .None
+        if !s.attr(circle, "data-id").is_empty() {
+            left -= 1
+            if named == labels.len() { label = s.shown_text(labels[left]) }
+        }
+        if s.bounds(circle) is .Some(box) {
+            out.points.push(DrawnPoint {
+                cx: box.x + box.width / 2.0, cy: box.y + box.height / 2.0, radius: box.width / 2.0, fill: s.style_color(circle, "fill"), stroke: s.style_color(circle, "stroke")
+                stroke_width: s.stroke_width(circle), label
+            })
+        }
+    }
+    out
+}
+
+/// `getTextRect`: the box around a text's letters, without the room its line height adds above and below.
+priv fn letters_box(t: DrawnText) -> Bounds needs { Widths } {
+    let width = widest_line(t.text, t.font_size)
+    let left = match t.align {
+        .Center => t.x - width / 2.0
+        .Right => t.x - width
+        _ => t.x
+    }
+    let middle = t.y + t.height / 2.0
+    let height = ((split(t.text, "\n").len() - 1).to_f64() * EXCALIDRAW_LINE + 1.0) * t.font_size
+    Bounds { x0: left, y0: middle - height / 2.0, x1: left + width, y1: middle + height / 2.0 }
+}
+
+fn Bounds.meets(a: Bounds, b: Bounds) -> bool { a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1 }
+
+/// `countOverlaps`: how often names of points run into each other, into other points or into the quadrants' names, and points into the latter.
+fn QuadrantChart.overlaps(c: QuadrantChart) -> u64 needs { Widths } {
+    let headings: Vec<Bounds> = []
+    for q in c.quadrants { if q.label is .Some(t) { headings.push(letters_box(t)) } }
+    let points: Vec<Bounds> = []
+    let names: Vec<(u64, Bounds)> = []
+    for i in 0..c.points.len() {
+        let p = c.points[i]
+        points.push(Bounds { x0: p.cx - p.radius, y0: p.cy - p.radius, x1: p.cx + p.radius, y1: p.cy + p.radius })
+        if p.label is .Some(t) { names.push((i, letters_box(t))) }
+    }
+    let count: u64 = 0
+    for k in 0..names.len() {
+        let (own, name) = names[k]
+        for other in k + 1..names.len() { if name.meets(names[other].1) { count += 1 } }
+        for i in 0..points.len() { if i != own && name.meets(points[i]) { count += 1 } }
+        for h in headings { if name.meets(h) { count += 1 } }
+    }
+    for p in points { for h in headings { if p.meets(h) { count += 1 } } }
+    count
+}
+
+/// `withQuadrantSize`: the definition with a directive that sets the chart's size, after its own configuration so that it wins.
+priv fn with_quadrant_size(definition: str, width: f64, height: f64) -> str {
+    let found = rx("^[ \\t]*quadrantChart\\b(?![ \\t]*:)", "m").find(definition)
+    let .Some(m) = found else { return definition[..].clone() }
+    let size = "{\"quadrantChart\":{\"chartWidth\":${number_text(width)},\"chartHeight\":${number_text(height)}}}"
+    "${definition[..m.start()]}%%{init: $size}%%\n${definition[m.start()..]}"
+}
+
+/// `layOutQuadrant`: a chart with names over each other is drawn bigger, at the smallest size without overlaps or else the one with the fewest.
+priv fn lay_out_quadrant(p: Parsed, extra: Conf) -> Drawing needs { Widths } fails { Fault } {
+    let best = render_diagram(p, .Excalifont, 0.0)?
+    let fewest = parse_svg(best.svg).quadrant_chart().overlaps()
+    let (width, height) = (best.width, best.height)
+    for scale in QUADRANT_SCALES {
+        if fewest == 0 { break }
+        let read = try parse_diagram(with_quadrant_size(p.text, geo.js.round(width * scale), geo.js.round(height * scale)), MAX_TEXT_SIZE, MAX_EDGES, extra)
+        let .Ok(bigger) = read else { break }
+        let rendered = try render_diagram(bigger, .Excalifont, 0.0)
+        let .Ok(drawn) = rendered else { break }
+        let count = parse_svg(drawn.svg).quadrant_chart().overlaps()
+        if count < fewest {
+            fewest = count
+            best = drawn
+        }
+    }
+    best
+}
+
+priv fn quadrant_skeleton(q: DrawnQuadrant) -> model.Skeleton {
+    let e = skeleton(.Rectangle, q.box)
+    e.background_color = .Some(QUADRANT_FILL_COLOR)
+    e.fill_style = .Some(.Solid)
+    e.stroke_color = .Some(QUADRANT_STROKE_COLOR)
+    e.stroke_width = .Some(1.0)
+    e.roundness = .Some(.None)
+    if q.label is .Some(t) {
+        let label = label_skeleton(t.text, t.font_size, color_or(t.color, TEXT_COLOR))
+        label.text_align = .Some(.Center)
+        // Names are in the middle when the chart has no points, and at the top otherwise.
+        label.vertical_align = .Some(if (t.y + t.height / 2.0 - (q.box.y + q.box.height / 2.0)).abs() < 1.0 { .Middle } else { .Top })
+        e.label = .Some(Box.new(label))
+    }
+    e
+}
+
+priv fn point_skeleton(p: DrawnPoint, groups: Vec<str>) -> model.Skeleton {
+    let e = skeleton(.Ellipse, Area { x: p.cx - p.radius, y: p.cy - p.radius, width: p.radius * 2.0, height: p.radius * 2.0 })
+    let fill = color_or(p.fill, POINT_COLOR)
+    let outlined = p.stroke_width is .Some(w) && w != 0.0
+    e.group_ids = .Some(groups.clone())
+    e.stroke_color = .Some(if outlined { color_or(p.stroke, POINT_COLOR) } else { fill.clone() })
+    e.stroke_width = if outlined { p.stroke_width } else { .Some(1.0) }
+    e.background_color = .Some(fill)
+    e.fill_style = .Some(.Solid)
+    e
+}
+
+priv fn convert_quadrant(s: Svg) -> Vec<model.Skeleton> {
+    let chart = s.quadrant_chart()
+    let ids = NewIds {}
+    let out: Vec<model.Skeleton> = []
+    for q in chart.quadrants { out.push(quadrant_skeleton(q)) }
+    for text in s.all(0, ".pele-axis-labels text") {
+        let t = s.turned_text(text)
+        if is_blank_text(t.text) { continue }
+        let e = colored_text(t, MUTED_COLOR)
+        if t.angle != 0.0 { e.angle = .Some(t.angle) }
+        out.push(e)
+    }
+    // Names are above all points, and move with their own.
+    let names: Vec<model.Skeleton> = []
+    for p in chart.points {
+        let groups: Vec<str> = if p.label is .Some(_) && p.radius > 0.0 { [ids.next()] } else { [] }
+        if p.radius > 0.0 { out.push(point_skeleton(p, groups)) }
+        if p.label is .Some(t) {
+            let e = colored_text(t)
+            e.group_ids = .Some(groups)
+            names.push(e)
+        }
+    }
+    out.append_move(names)
+    if s.shown_text(s.first(0, ":scope > text.pele-title")) is .Some(t) { out.push(colored_text(t)) }
+    out
+}

@@ -1,0 +1,136 @@
+/// Where elements go on the device pixel grid. Port of `drawElementFromCanvas` in `element/src/renderElement.ts`,
+/// which copies every element's bitmap onto whole pixels: the same rounding is kept, applied to vectors.
+///
+/// Positions are in world pixels: scene units times `Grid.k`, the origin at the scene's. Panning adds a whole number of
+/// pixels to them and changes nothing else.
+namespace render
+
+/// How scene units become device pixels.
+@derive(Copy, Eq, Show)
+pub struct PixelGrid {
+    pub zoom: f64 = 1.0
+    /// Device pixels per CSS pixel.
+    pub dpr: f64 = 1.0
+    /// `shouldCacheIgnoreZoom`, during a zoom gesture: positions aren't rounded, so that nothing twitches.
+    pub is_loose: bool = false
+}
+
+pub fn PixelGrid.k(g: PixelGrid) -> f64 { g.zoom * g.dpr }
+
+/// `snapScrollToDevicePixels`, in world pixels.
+pub fn PixelGrid.scroll(g: PixelGrid, scroll_x: f64, scroll_y: f64) -> geo.Point {
+    geo.pt(geo.js.round(scroll_x * g.k()), geo.js.round(scroll_y * g.k()))
+}
+
+/// `SNAP_TIE_BIAS`: labels land on half pixels routinely, and must not flip between their neighbors.
+priv const SNAP_TIE_BIAS: f64 = 1e-6
+
+/// `canSnapElement`.
+priv fn can_snap(e: model.Element, g: PixelGrid) -> bool { !g.is_loose && (e.angle == 0.0 || geo.is_right_angle_rads(e.angle)) }
+
+/// From the element's own coordinates, where `push_element` draws, to world pixels. `is_pending` is for an image
+/// without its picture, whose placeholder isn't mirrored.
+pub fn place_element(e: model.Element, scene: model.Scene, g: PixelGrid, is_pending: bool) -> geo.Affine {
+    let k = g.k()
+    let c = shape.get_element_absolute_coords(e, scene)
+    let turn = if e.angle == 0.0 { geo.Affine.IDENTITY } else { geo.Affine.rotation(e.angle) }
+    if e.ty is .Image && !is_pending { turn = turn.then_inner(geo.Affine.scaling(e.scale.x, e.scale.y)) }
+    let is_path = e.is_linear() || e.ty is .Freedraw
+    let inset = if is_path { geo.pt(geo.js.max(e.x - c.x1, 0.0) * k, geo.js.max(e.y - c.y1, 0.0) * k) } else { geo.Point.ZERO }
+    let middle = geo.pt((c.x1 + c.x2) / 2.0 * k, (c.y1 + c.y2) / 2.0 * k)
+    let about = geo.Affine.translation(middle.x, middle.y).then_inner(turn).then_inner(geo.Affine.translation(-middle.x, -middle.y))
+    if !can_snap(e, g) {
+        let origin = about.apply(geo.pt(c.x1 * k + inset.x, c.y1 * k + inset.y))
+        return geo.Affine { a: turn.a * k, b: turn.b * k, c: turn.c * k, d: turn.d * k, e: origin.x, f: origin.y }
+    }
+    let pad = get_canvas_padding(e) * g.zoom
+    let anchor = geo.pt(c.x1, c.y1)
+    let anchor_pad = pad
+    // A label shares the rounding of its unrotated container, so the two never drift apart.
+    if e.ty is .Text {
+        if shape.get_container_element(e, scene) is .Some(container) {
+            if container.angle == 0.0 {
+                let at = shape.get_element_absolute_coords(container, scene)
+                anchor = geo.pt(at.x1, at.y1)
+                anchor_pad = get_canvas_padding(container) * g.zoom
+            }
+        }
+    }
+    let corner = about.apply(geo.pt(anchor.x * k - anchor_pad, anchor.y * k - anchor_pad))
+    let dx = (c.x1 - anchor.x) * k + anchor_pad - pad
+    let dy = (c.y1 - anchor.y) * k + anchor_pad - pad
+    let x = geo.js.round(corner.x) + geo.js.round(turn.a * dx + turn.c * dy + SNAP_TIE_BIAS)
+    let y = geo.js.round(corner.y) + geo.js.round(turn.b * dx + turn.d * dy + SNAP_TIE_BIAS)
+    let lx = pad + inset.x
+    let ly = pad + inset.y
+    geo.Affine {
+        a: turn.a * k
+        b: turn.b * k
+        c: turn.c * k
+        d: turn.d * k
+        e: x + turn.a * lx + turn.c * ly
+        f: y + turn.b * lx + turn.d * ly
+    }
+}
+
+/// `drawElement` when exporting: vectors, straight through the element's rotation. In scene units.
+pub fn place_element_exactly(e: model.Element, scene: model.Scene) -> geo.Affine {
+    let c = shape.get_element_absolute_coords(e, scene)
+    let turn = geo.Affine.translation((c.x1 + c.x2) / 2.0, (c.y1 + c.y2) / 2.0)
+    if e.angle != 0.0 { turn = turn.then_inner(geo.Affine.rotation(e.angle)) }
+    // Upstream mirrors placeholders too when exporting.
+    if e.ty is .Image { turn = turn.then_inner(geo.Affine.scaling(e.scale.x, e.scale.y)) }
+    let at = geo.pt(e.x, e.y)
+    if e.ty is .Text {
+        if shape.get_container_element(e, scene) is .Some(container) {
+            if container.ty is .Arrow { at = shape.get_bound_text_element_position(container, e) }
+        }
+    }
+    let shift = geo.pt((c.x2 - c.x1) / 2.0 - (at.x - c.x1), (c.y2 - c.y1) / 2.0 - (at.y - c.y1))
+    if e.ty is .Arrow && shape.get_bound_text_element(e, scene).is_some() {
+        shift = geo.pt(e.width / 2.0 - (e.x - c.x1), e.height / 2.0 - (e.y - c.y1))
+    }
+    turn.then_inner(geo.Affine.translation(-shift.x, -shift.y))
+}
+
+/// The label an arrow is interrupted for, with room around it, in scene units. It doesn't turn with the arrow.
+pub fn label_gap(e: model.Element, scene: model.Scene) -> Option<geo.Bounds> {
+    if !(e.ty is .Arrow) { return .None }
+    let label = shape.get_bound_text_element(e, scene) ?? return .None
+    let c = shape.get_element_absolute_coords(label, scene)
+    let half_width = label.width / 2.0 + model.BOUND_TEXT_PADDING
+    let half_height = label.height / 2.0 + model.BOUND_TEXT_PADDING
+    .Some(geo.Bounds { x1: c.cx - half_width, y1: c.cy - half_height, x2: c.cx + half_width, y2: c.cy + half_height })
+}
+
+/// The box around `b` once transformed.
+pub fn map_bounds(m: geo.Affine, b: geo.Bounds) -> geo.Bounds {
+    if m.b == 0.0 && m.c == 0.0 {
+        let x1 = m.a * b.x1 + m.e
+        let x2 = m.a * b.x2 + m.e
+        let y1 = m.d * b.y1 + m.f
+        let y2 = m.d * b.y2 + m.f
+        return geo.Bounds { x1: std.num.min(x1, x2), y1: std.num.min(y1, y2), x2: std.num.max(x1, x2), y2: std.num.max(y1, y2) }
+    }
+    geo.Bounds.EMPTY
+        .include(m.apply(geo.pt(b.x1, b.y1)))
+        .include(m.apply(geo.pt(b.x2, b.y1)))
+        .include(m.apply(geo.pt(b.x2, b.y2)))
+        .include(m.apply(geo.pt(b.x1, b.y2)))
+}
+
+/// Clips to the outside of `gap`: an even-odd path of `gap` in a box that holds everything in `around`.
+pub fn push_gap_clip(mut out: raster.List, around: geo.Bounds, gap: geo.Bounds) {
+    let p = geo.Path.new()
+    push_box(mut p, geo.Bounds { x1: around.x1 - 1.0, y1: around.y1 - 1.0, x2: around.x2 + 1.0, y2: around.y2 + 1.0 }.union(gap))
+    push_box(mut p, gap)
+    out.push_clip_path(p, .EvenOdd, true)
+}
+
+pub fn push_box(mut p: geo.Path, b: geo.Bounds) {
+    p.move_to(b.x1, b.y1)
+    p.line_to(b.x2, b.y1)
+    p.line_to(b.x2, b.y2)
+    p.line_to(b.x1, b.y2)
+    p.close()
+}

@@ -1,0 +1,142 @@
+/// Port of the handles in `excalidraw/renderer/interactiveScene.ts`: the points of lines, the boxes to resize and
+/// rotate with, the corners of a crop and the focus points of bound arrows.
+namespace render
+
+/// `highlightPoint`
+fn highlight_point(mut ink: Ink, at: geo.Point, pen: Pen) {
+    ink.circle(at, shape.POINT_HANDLE_SIZE / pen.zoom, .Some(pen.color("rgba(105, 101, 219, 0.4)")), .None, 0.0)
+}
+
+priv const POINT_COLOR: str = "rgba(255, 255, 255, 0.9)"
+priv const SELECTED_POINT_COLOR: str = "rgba(134, 131, 226, 0.9)"
+priv const PHANTOM_POINT_COLOR: str = "rgba(177, 151, 252, 0.7)"
+
+@derive(Copy)
+priv struct PointLook { is_selected: bool = false, is_phantom: bool = false, is_overlapping: bool = false }
+
+/// `renderSingleLinearPoint`
+priv fn draw_point(mut ink: Ink, at: geo.Point, radius: f64, look: PointLook, is_editing: bool, pen: Pen) {
+    let color = if look.is_selected { SELECTED_POINT_COLOR } else if look.is_phantom { PHANTOM_POINT_COLOR } else { POINT_COLOR }
+    let r = (if look.is_overlapping { radius * (if is_editing { 1.5f64 } else { 2.0 }) } else { radius }) / pen.zoom
+    let fill: Option<raster.Color> = if !look.is_overlapping || look.is_selected { .Some(pen.color(color)) } else { .None }
+    let stroke: Option<raster.Color> = if look.is_phantom { .None } else { .Some(pen.color("#5e5ad8")) }
+    ink.circle(at, r, fill, stroke, 1.0 / pen.zoom)
+}
+
+/// `renderLinearPointHandles`
+fn draw_linear_handles(mut ink: Ink, e: model.Element, scene: model.Scene, editor: model.LinearElementEditor, pen: Pen) {
+    let points = shape.get_points_global_coordinates(e)
+    let n = points.len()
+    let elbowed = e.is_elbow_arrow()
+    let is_editing = editor.is_editing
+    let is_polygon = e.ty is .Line && e.polygon
+    let radius = if is_editing { shape.POINT_HANDLE_SIZE } else { shape.POINT_HANDLE_SIZE / 2.0 }
+    for i in 0..n {
+        let is_last = i + 1 == n
+        if elbowed && i != 0 && !is_last { continue }
+        let is_overlapping = i > 0
+            && (!is_last || !is_polygon)
+            && geo.points_equal(points[i], if is_last { points[0] } else { points[i - 1] }, 2.0 / pen.zoom)
+        // The last point of a polygon lies on the first and shows its selection.
+        let is_selected = is_editing && (is_chosen(editor, i) || is_polygon && is_last && is_chosen(editor, 0))
+        draw_point(mut ink, points[i], radius, PointLook { is_selected, is_overlapping }, is_editing, pen)
+    }
+    if elbowed {
+        for i in 1..n {
+            if shape.is_segment_too_short(e, i - 1, pen.zoom) { continue }
+            let is_fixed = if e.fixed_segments is .Some(fixed) { fixed.any({ s => s.index == i }) } else { false }
+            let at = geo.point_center(points[i - 1], points[i])
+            draw_point(mut ink, at, shape.POINT_HANDLE_SIZE / 2.0, PointLook { is_phantom: !is_fixed }, is_editing, pen)
+        }
+        return
+    }
+    if !is_editing && n != 2 { return }
+    for middle in shape.get_editor_mid_points(e, scene, is_editing, pen.zoom) {
+        let at = middle ?? continue
+        draw_point(mut ink, at, shape.POINT_HANDLE_SIZE / 2.0, PointLook { is_phantom: true }, is_editing, pen)
+    }
+}
+
+priv fn is_chosen(editor: model.LinearElementEditor, index: u64) -> bool {
+    if editor.selected_points_indices is .Some(chosen) { chosen.contains(index) } else { false }
+}
+
+/// What the pointer is on along the selected line, and what its ends are aimed at.
+fn draw_line_state(
+    mut ink: Ink, e: model.Element, editor: model.LinearElementEditor, scene: model.Scene, state: model.AppState, pen: Pen
+) {
+    if !editor.is_dragging {
+        if editor.segment_mid_point_hovered_coords is .Some(at) {
+            highlight_point(mut ink, at, pen)
+        } else if editor.hover_point_index is .Some(i) {
+            let is_shown = shape.is_point_handle(e, i) && !(editor.is_editing && is_chosen(editor, i))
+            if is_shown { highlight_point(mut ink, shape.get_point_at_index_global_coordinates(e, i.to_i64()), pen) }
+        }
+    }
+    if e.ty is .Arrow {
+        draw_focus_point(mut ink, e, .Start, editor, scene, state, pen)
+        draw_focus_point(mut ink, e, .End, editor, scene, state, pen)
+    }
+}
+
+/// `renderFocusPointIndicator`: where in the shape an end of the arrow aims.
+priv fn draw_focus_point(
+    mut ink: Ink, arrow: model.Element, end: model.ArrowEnd, editor: model.LinearElementEditor, scene: model.Scene, state: model.AppState,
+    pen: Pen
+) {
+    let binding = shape.binding_at(arrow, end) ?? return ()
+    let bindable = live(scene, binding.element_id) ?? return ()
+    if !bindable.is_bindable() { return }
+    let focus = shape.get_global_fixed_point_for_bindable_element(binding.fixed_point, bindable, scene)
+    if !shape.is_focus_point_visible(focus, arrow, bindable, scene, state, end) { return }
+    let is_hovered = editor.hovered_focus_point_binding == .Some(end)
+    if is_hovered && editor.dragged_focus_point_binding.is_none() { highlight_point(mut ink, focus, pen) }
+    let index: u64 = if end is .Start { 0 } else { arrow.points.len() - 1 }
+    if is_chosen(editor, index) && editor.is_dragging { return }
+    let color = pen.color("rgba(134, 131, 226, 0.6)")
+    let dashed = raster.StrokeStyle { width: 1.0 / pen.zoom, dash: [4.0 / pen.zoom, 4.0 / pen.zoom] }
+    draw_line(mut ink, shape.get_point_at_index_global_coordinates(arrow, index.to_i64()), focus, dashed, color)
+    let fill = pen.color(if is_hovered { SELECTED_POINT_COLOR } else { POINT_COLOR })
+    ink.circle(focus, shape.FOCUS_POINT_SIZE / 1.5 / pen.zoom, .Some(fill), .Some(color), 1.0 / pen.zoom)
+}
+
+/// `renderTransformHandles`
+fn draw_transform_handles(mut ink: Ink, handles: shape.TransformHandles, pen: Pen) {
+    let paper = pen.color("#fff")
+    let line = css_color(pen.selection)
+    let style = raster.StrokeStyle { width: 1.0 / pen.zoom }
+    for kind in shape.TRANSFORM_HANDLES {
+        let b = handles.get(kind) ?? continue
+        if kind is .Rotation {
+            ink.circle(geo.pt(b.x + b.width / 2.0, b.y + b.height / 2.0), b.width / 2.0, .Some(paper), .Some(line), style.width)
+            continue
+        }
+        let box = geo.Bounds { x1: b.x, y1: b.y, x2: b.x + b.width, y2: b.y + b.height }
+        ink.fill_rrect(box, 2.0 / pen.zoom, paper)
+        ink.stroke_rect(box, 2.0 / pen.zoom, style, line)
+    }
+}
+
+/// `renderCropHandles`: an angle in each corner.
+fn draw_crop_handles(mut ink: Ink, e: model.Element, scene: model.Scene, pen: Pen) {
+    let c = shape.get_element_absolute_coords(e, scene)
+    let width = 3.0 / pen.zoom
+    let half = width / 2.0
+    let reach = geo.pt(c.cx - c.x1 + width, c.cy - c.y1 + width)
+    let flat = geo.js.min(20.0 / pen.zoom, reach.x)
+    let tall = geo.js.min(20.0 / pen.zoom, reach.y)
+    let style = raster.StrokeStyle { width }
+    let color = css_color(pen.selection)
+    ink.push(geo.Affine.translation(c.cx, c.cy).then_inner(geo.Affine.rotation(e.angle)))
+    for bottom in [false, true] {
+        let y = if bottom { reach.y } else { -reach.y }
+        let sign = if bottom { -1.0f64 } else { 1.0 }
+        for right in [false, true] {
+            let x = if right { reach.x - half } else { -reach.x }
+            let (x1, x2, side) = if right { (half, half - flat, 0.0f64) } else { (0.0f64, flat, half) }
+            draw_line(mut ink, geo.pt(x + x1, y + sign * half), geo.pt(x + x2, y + sign * half), style, color)
+            draw_line(mut ink, geo.pt(x + side, y), geo.pt(x + side, y + sign * tall), style, color)
+        }
+    }
+    ink.pop()
+}
