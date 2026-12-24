@@ -1,0 +1,100 @@
+/// The fields of an element: what may be written to them, and writing them.
+namespace service
+
+/// The fields that are checked. An element may have others, which are kept as they are.
+pub fn element_fields() -> Kind {
+    let points: Kind = .Tuple([number(), number()])
+    .Shape { open: true, fields: [
+        may("type", choice(["rectangle", "diamond", "ellipse", "arrow", "line", "freedraw", "text", "image", "frame", "magicframe", "embeddable", "iframe", "stickynote"])),
+        may("id", text_in(1)), may("x", number()), may("y", number()), may("angle", number()),
+        may("width", number_in(0.0, std.f64.INFINITY)), may("height", number_in(0.0, std.f64.INFINITY)),
+        may("strokeColor", text()), may("backgroundColor", text()),
+        may("strokeWidth", number_in(0.0, 1000.0)), may("roughness", number_in(0.0, 2.0)), may("opacity", number_in(0.0, 100.0)),
+        may("fillStyle", choice(["solid", "hachure", "cross-hatch", "zigzag"])), may("strokeStyle", choice(["solid", "dashed", "dotted"])),
+        may("fontSize", number_above(0.0, 10000.0)), may("fontFamily", .Code([1, 2, 3, 5, 6, 7, 8, 9, 10])), may("lineHeight", number_above(0.0)),
+        may("text", text()), may("originalText", text()),
+        may("textAlign", choice(["left", "center", "right"])), may("verticalAlign", choice(["top", "middle", "bottom"])),
+        may("points", list(move points, 0, 1_000_000)), may("pressures", list(number(), 0, 1_000_000)),
+        may("groupIds", id_list()), may("frameId", nullable(text())), may("locked", flag()), may("isDeleted", flag()),
+        may("link", nullable(text())),
+    ] }
+}
+
+/// Checks the fields of an element found at `path` of the parameters.
+priv fn check_element_fields(kind: Kind, fields: std.json.Value, path: str) fails { Failure } {
+    kind.check(fields) catch { Misfit { path: at, what } => fail invalid("$path${if at == "" { "" } else { ".$at" }} $what.") }
+}
+
+/// The fields that Cutboard looks after itself.
+priv fn refuse_managed_fields(fields: std.json.Value) fails { Failure } {
+    for name in ["id", "type", "index", "version", "versionNonce", "updated"] {
+        if has_field(fields, name) {
+            fail invalid("\"$name\" is managed by Cutboard, which looks after identity, order and versions; use create_elements or reorder.")
+        }
+    }
+}
+
+/// The element as JSON.
+priv fn element_json(e: model.Element) -> str {
+    let out = std.bytes.Bytes.new()
+    let writer = model.ElementWriter.new()
+    writer.push(mut out, e, 0)
+    std.text.from_utf8_lossy(out)
+}
+
+/// Writes fields of the element at `i` as JSON would, any of them, known or not. Lines are routed and texts measured
+/// again, and the arrows bound to the element follow.
+priv fn write_fields(mut e: editor.Editor, i: u64, fields: std.json.Value, follow: bool) fails { Failure } {
+    let was = e.scene.elements[i]
+    if fields.len() == 0 { return }
+    let whole = std.json.Value.parse(element_json(was)) catch { _ => fail failure("INTERNAL", "Element ${was.id} can't be written.") }
+    let merged = Fields.of(whole)
+    merged.merge(fields)
+    if was.ty is .Text && has_field(fields, "text") && !has_field(fields, "originalText") {
+        merged.set_text("originalText", text_of_field(fields, "text"))
+    }
+    let next = model.read_element((move merged).finish().encode()) catch { _ => fail invalid("The fields don't make a valid element.") }
+    let is_routed = was.is_elbow_arrow() && (has_field(fields, "points") || has_field(fields, "fixedSegments"))
+    let points = next.points.clone()
+    let moves_points = has_field(fields, "points") && next.is_linear()
+    if is_routed { next.points = was.points.clone() }
+    let restructures = next.is_deleted != was.is_deleted || next.frame_id != was.frame_id || next.container_id != was.container_id
+    e.scene.elements[i] = move next
+    e.scene.touch(i)
+    if restructures { e.scene.trigger_restructure() }
+    if is_routed {
+        shape.mutate_element(mut e.scene, i, model.ElementUpdate { points: .Some(move points) })
+    } else if moves_points {
+        fit_to_points(mut e, i)
+    }
+    if e.scene.elements[i].ty is .Text {
+        let container: Option<u64> = if e.scene.elements[i].container_id is .Some(id) { e.scene.position(id) } else { .None }
+        shape.redraw_text_bounding_box(mut e.scene, i, container, mut e.fonts)
+    }
+    if follow { follow_bound(mut e, i) }
+}
+
+/// The size of a line is that of its points.
+priv fn fit_to_points(mut e: editor.Editor, i: u64) {
+    let size = geo.get_size_from_points(e.scene.elements[i].points)
+    e.scene.elements[i].width = size.width
+    e.scene.elements[i].height = size.height
+}
+
+/// Takes along what is attached to an element that changed: its label and the arrows bound to it.
+priv fn follow_bound(mut e: editor.Editor, i: u64) {
+    let label: Option<u64> = if e.scene.get_bound_text_element(e.scene.elements[i]) is .Some(text) { e.scene.position(text.id) } else { .None }
+    if label is .Some(text) {
+        if !e.scene.elements[text].is_deleted { shape.redraw_text_bounding_box(mut e.scene, text, .Some(i), mut e.fonts) }
+    }
+    let labels: Vec<u64> = []
+    shape.update_bound_elements(mut e.scene, i, Set.new(), mut labels)
+    shape.wrap_arrow_labels(mut e.scene, labels, mut e.fonts)
+}
+
+/// `updateBoundElements` for elements that only moved, whose labels moved with them.
+priv fn follow_arrows(mut e: editor.Editor, i: u64, together: Set<str>) {
+    let labels: Vec<u64> = []
+    shape.update_bound_elements(mut e.scene, i, together, mut labels)
+    shape.wrap_arrow_labels(mut e.scene, labels, mut e.fonts)
+}

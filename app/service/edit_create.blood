@@ -1,0 +1,198 @@
+/// Commands that make elements: `create_elements`, `add_text`, `connect`, `duplicate`.
+namespace service
+
+/// Makes elements from skeletons in the current style, puts them on top and selects them. Returns their ids, labels
+/// included.
+priv fn create_elements(mut e: editor.Editor, fragments: [std.json.Value], where_: str) -> Vec<str> fails { Failure } {
+    let kind = element_fields()
+    let known: Set<str> = Set.new()
+    let skeletons: Vec<std.json.Value> = []
+    for k in 0..fragments.len() {
+        let given = fragments[k]
+        let path = "$where_[$k]"
+        check_element_fields(kind, given, path)?
+        let ty = text_of_field(given, "type")
+        if ty == "" { fail invalid("$path.type is missing; each element needs a type.") }
+        if ty == "text" && !has_field(given, "text") { fail invalid("$path.text is missing; text elements need text.") }
+        if ty == "image" && text_of_field(given, "fileId") == "" { fail invalid("$path.fileId is missing; import an image first, with add_image.") }
+        let full = style_fields(e.state, ty)
+        full.set_number("x", 0.0)
+        full.set_number("y", 0.0)
+        full.merge((style_for_element(given, ty)).finish())
+        let id = text_of_field(given, "id")
+        if id == "" {
+            id = e.scene.env.random_id()
+            full.set_text("id", id)
+        }
+        if e.scene.position(id).is_some() || known.contains(id) { fail failure("DUPLICATE_ID", "Element id already exists: $id") }
+        known.insert(move id)
+        if (ty == "frame" || ty == "magicframe") && !full.has("children") { full.set("children", std.json.Value.parse("[]") ?? .Null) }
+        skeletons.push((move full).finish())
+    }
+    let made = make_elements(mut e, skeletons)?
+    let ids: Vec<str> = [x.id.clone() for x in made]
+    let selected: Vec<str> = [x.id.clone() for x in made if !x.is_bound_to_container()]
+    let framed: Vec<(str, str)> = []
+    for x in made { if x.frame_id is .Some(f) { framed.push((x.id.clone(), f.clone())) } }
+    e.scene.insert_elements_at_index(move made, .None)
+    for (id, frame) in framed { join_frame(mut e, id, frame) }
+    select_ids(mut e, selected)
+    ids
+}
+
+/// `convertToExcalidrawElements`, keeping fields it doesn't know.
+priv fn make_elements(mut e: editor.Editor, skeletons: Vec<std.json.Value>) -> Vec<model.Element> fails { Failure } {
+    let texts: Vec<str> = [s.encode() for s in skeletons]
+    let read = shape.read_skeletons("[${std.text.join(texts, ",")}]") catch {
+        shape.SkeletonError { message } => fail invalid("The elements can't be made: $message.")
+        _ => fail invalid("The elements can't be read.")
+    }
+    let made = shape.convert_to_excalidraw_elements(read, mut e.scene.env, mut e.fonts, false) catch {
+        shape.SkeletonError { message } => fail invalid("The elements can't be made: $message.")
+    }
+    if made.len() < skeletons.len() { fail invalid("Not every element could be made.") }
+    for i in 0..made.len() {
+        for s in skeletons { if text_of_field(s, "id") == made[i].id { keep_unknown_fields(mut made[i], s)? } }
+    }
+    made
+}
+
+/// Adds the fields of `given` that the element doesn't have, so that data of other programs is not lost.
+priv fn keep_unknown_fields(mut x: model.Element, given: std.json.Value) fails { Failure } {
+    let .Object { keys, values } = given else { return }
+    let extra: Vec<u64> = [i for i in 0..keys.len() if model.find_key(std.bytes.of_str(keys[i]), 0).is_none() && !is_skeleton_key(keys[i])]
+    if extra.is_empty() { return }
+    let whole = Fields.of(std.json.Value.parse(element_json(x)) catch { _ => fail failure("INTERNAL", "Element ${x.id} can't be written.") })
+    for i in extra { if !whole.has(keys[i]) { whole.set(keys[i], values[i].clone()) } }
+    x = model.read_element((move whole).finish().encode()) catch { _ => fail invalid("The fields of ${x.id} don't make a valid element.") }
+}
+
+/// The fields that only describe how to make an element.
+priv fn is_skeleton_key(key: str) -> bool { key == "label" || key == "start" || key == "end" || key == "children" }
+
+/// A new element that names a frame goes among the frame's children, with its label.
+priv fn join_frame(mut e: editor.Editor, id: str, frame: str) {
+    let i = e.scene.position(id) ?? return
+    let f = e.scene.position(frame) ?? return
+    if !e.scene.elements[f].is_frame_like() || e.scene.elements[i].is_bound_to_container() { return }
+    if e.scene.get_bound_text_element(e.scene.elements[i]).is_none() { return }
+    shape.add_elements_to_frame(mut e.scene, [i], frame)
+}
+
+/// `add_text`
+priv fn add_text(mut e: editor.Editor, p: std.json.Value) -> Vec<str> fails { Failure } {
+    let x = Fields {}
+    x.set_text("type", "text")
+    x.set_number("x", number_of(p, "x"))
+    x.set_number("y", number_of(p, "y"))
+    x.set_text("text", text_of_field(p, "text"))
+    if p.get_view("style") is .Some(style) { x.merge(style) }
+    if x.has("containerId") { fail invalid("Use the containerId parameter to put text in a shape.") }
+    let container = text_if(p, "containerId")
+    if container is .Some(id) {
+        let i = find_element(e, id)?
+        if !e.scene.elements[i].is_text_bindable_container() { fail invalid("This element can't hold text.") }
+        if e.scene.get_bound_text_element(e.scene.elements[i]) is .Some(label) {
+            if !label.is_deleted { fail invalid("This element already has a label.") }
+        }
+    }
+    let ids = create_elements(mut e, [(move x).finish()], "text")?
+    if container is .Some(id) { bind_text(mut e, ids[0], id) }
+    ids
+}
+
+/// `actionBindText`: makes the text the label of the container, which grows if it has to.
+priv fn bind_text(mut e: editor.Editor, text: str, container: str) {
+    let t = e.scene.position(text) ?? return
+    let c = e.scene.position(container) ?? return
+    let is_arrow = e.scene.elements[c].ty is .Arrow
+    let angle = if is_arrow { 0.0 } else { e.scene.elements[c].angle }
+    let position: Option<f64> = if is_arrow { .Some(0.5) } else { .None }
+    e.scene.mutate(t, model.ElementUpdate {
+        container_id: .Some(.Some(container.clone())), vertical_align: .Some(.Middle), text_align: .Some(.Center)
+        auto_resize: .Some(true), angle: .Some(angle), label_position: .Some(position)
+    })
+    let bound: Vec<model.BoundElement> = e.scene.elements[c].bound_elements.clone() ?? []
+    bound.push(model.BoundElement { id: text.clone(), ty: .Text })
+    e.scene.mutate(c, model.ElementUpdate { bound_elements: .Some(.Some(move bound)) })
+    shape.redraw_text_bounding_box(mut e.scene, t, .Some(c), mut e.fonts)
+    follow_arrows(mut e, c, Set.new())
+    // The label lies just above what holds it.
+    let label = e.scene.elements[t].clone()
+    e.scene.elements.remove(t) catch { _ => return }
+    e.scene.reindex()
+    let at = (e.scene.position(container) ?? e.scene.elements.len()) + 1
+    e.scene.insert_elements_at_index([move label], .Some(at))
+    if e.scene.get(container) is .Some(holder) {
+        if holder.frame_id is .Some(frame) {
+            let f = frame.clone()
+            join_frame(mut e, container, f)
+        }
+    }
+    select_ids(mut e, [container.clone()])
+}
+
+/// `connect`: an arrow between the sides of two shapes that face each other.
+priv fn connect(mut e: editor.Editor, p: std.json.Value) -> (Vec<str>, str) fails { Failure } {
+    let from = find_element(e, text_of_field(p, "fromId"))?
+    let to = find_element(e, text_of_field(p, "toId"))?
+    if !e.scene.elements[from].is_bindable() || !e.scene.elements[to].is_bindable() { fail invalid("Only shapes can be connected.") }
+    let a = middle(e.scene.elements[from])
+    let b = middle(e.scene.elements[to])
+    let points = std.json.Value.parse("[[0,0],[${model.js_number_str(b.x - a.x)},${model.js_number_str(b.y - a.y)}]]") ?? .Null
+    let x = Fields {}
+    x.set_text("endArrowhead", "arrow")
+    x.set_flag("elbowed", flag_of(p, "elbowed"))
+    if p.get_view("style") is .Some(style) { x.merge(style) }
+    x.set_text("type", "arrow")
+    x.set_number("x", a.x)
+    x.set_number("y", a.y)
+    x.set("points", move points)
+    let from_id = e.scene.elements[from].id.clone()
+    let to_id = e.scene.elements[to].id.clone()
+    let ids = create_elements(mut e, [(move x).finish()], "style")?
+    let arrow = find_element(e, ids[0])?
+    let source = find_element(e, from_id)?
+    let target = find_element(e, to_id)?
+    let s = e.scene.elements[source]
+    let t = e.scene.elements[target]
+    let across = (t.x - s.x).abs() >= (t.y - s.y).abs()
+    let far: f64 = if (if across { t.x >= s.x } else { t.y >= s.y }) { 1.0 } else { 0.0 }
+    let start = if across { geo.pt(far, 0.5) } else { geo.pt(0.5, far) }
+    let end = if across { geo.pt(1.0 - far, 0.5) } else { geo.pt(0.5, 1.0 - far) }
+    shape.bind_binding_element_to_fixed_point(mut e.scene, arrow, source, .Start, start)
+    shape.bind_binding_element_to_fixed_point(mut e.scene, arrow, target, .End, end)
+    follow_arrows(mut e, source, Set.new())
+    follow_arrows(mut e, target, Set.new())
+    let label = text_of_field(p, "label")
+    if label != "" {
+        let text = Fields {}
+        text.set_text("text", label)
+        text.set_text("containerId", ids[0])
+        for id in add_text(mut e, (move text).finish())? { ids.push(id.clone()) }
+    }
+    let made = ids[0].clone()
+    (ids, move made)
+}
+
+priv fn middle(x: model.Element) -> geo.Point { geo.pt(x.x + x.width / 2.0, x.y + x.height / 2.0) }
+
+/// `duplicate`: copies of the elements, moved, which become the selection.
+priv fn duplicate_elements(mut e: editor.Editor, originals: [u64], dx: f64, dy: f64) -> Vec<str> {
+    let state = state_selecting(e, originals)
+    let mode: shape.DuplicateMode = .InPlace { ids: state.selected_element_ids.clone(), editing_group_id: .None, selected_group_ids: state.selected_group_ids.clone() }
+    let copies = shape.duplicate_elements(mut e.scene, mode)
+    insert_copies(mut e, move copies, dx, dy)
+}
+
+/// Puts copies into the scene, moved, and selects them. Returns the ids of those that aren't labels.
+priv fn insert_copies(mut e: editor.Editor, move copies: shape.Duplicates, dx: f64, dy: f64) -> Vec<str> {
+    for i in 0..copies.copies.elements.len() {
+        copies.copies.elements[i].x += dx
+        copies.copies.elements[i].y += dy
+    }
+    let ids: Vec<str> = [x.id.clone() for x in copies.copies.elements if !x.is_bound_to_container()]
+    (move copies).insert_into(mut e.scene)
+    select_ids(mut e, ids)
+    ids
+}
