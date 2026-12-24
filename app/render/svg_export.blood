@@ -1,0 +1,366 @@
+/// Port of `exportToSvg` of `excalidraw/scene/export.ts` and of `excalidraw/renderer/staticSvgScene.ts`.
+namespace render
+
+pub struct SvgOptions {
+    /// Shows embedded pages where they can be; otherwise there is a link in their place.
+    pub renders_embeddables: bool = false
+    /// Off, texts are in whatever font the viewer finds by its name.
+    pub inlines_fonts: bool = true
+    /// Pictures shown more than once are in the file once. Some programs can't read that.
+    pub reuses_images: bool = true
+}
+
+/// What comes before `export_svg`'s text in a file: `SVG_DOCUMENT_PREAMBLE`.
+pub const SVG_DOCUMENT_PREAMBLE: str = "<?xml version=\"1.0\" standalone=\"no\"?>\n<!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" \"http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd\">\n"
+
+/// `exportScene({ type: "svg" })` and `serializeSvg`: the drawing as SVG markup. `font_file` is the content of
+/// `bundled.ttc`, which the embedded fonts are cut from.
+pub fn export_svg(
+    elements: Vec<model.Element>, state: model.AppState, files: model.Files, options: ExportOptions, svg: SvgOptions,
+    mut env: model.Env, mut fonts: typeface.Fonts, font_file: [u8]
+) -> str {
+    let plan = plan_export(elements, state, options, mut env, mut fonts)
+    let w = SvgWriter {
+        x: -(plan.x - plan.padding)
+        y: -(plan.y - plan.padding)
+        style: shape.ShapeStyle { is_exporting: true, is_dark: plan.is_dark, background: plan.background.clone() }
+        clock: shape.LocalTime { now: options.clock.now, offsets: options.clock.offsets.clone() }
+        options: svg.clone()
+    }
+    let clips = w.frame_clips(plan, options.frame)
+    let faces = if svg.inlines_fonts { font_face_rules(plan.elements, mut fonts, font_file) } else { [] }
+
+    let content = ""
+    w.has_defs = options.frame.is_none()
+    w.push_scene(mut content, plan, files, mut fonts)
+    let symbols = ""
+    for i in 0..w.symbols.len() { symbols.push(w.symbols[w.symbols.len() - 1 - i]) }
+    if options.frame is .Some(frame) {
+        let group = Tag.open("g")
+        group.attr("clip-path", "url(#${frame.id})")
+        content = group.wrap("g", "$symbols$content")
+        symbols = ""
+    }
+
+    let root = Tag.open("svg")
+    root.attr("version", "1.1")
+    root.attr("xmlns", "http://www.w3.org/2000/svg")
+    let width = model.js_number_str(plan.width / plan.scale)
+    let height = model.js_number_str(plan.height / plan.scale)
+    root.attr("viewBox", "0 0 $width $height")
+    root.num("width", plan.width)
+    root.num("height", plan.height)
+    let metadata = if options.embeds_scene {
+        let document = model.serialize_as_json(plan.elements, state.clean_for_export(), files, options.source)
+        "<metadata>${encode_svg_payload(document)}</metadata>"
+    } else {
+        "<metadata></metadata>"
+    }
+    let separator = "\n      "
+    let style = "<style class=\"style-fonts\">$separator${std.text.join(faces, separator)}</style>"
+    let paper = ""
+    if plan.painted != "transparent" {
+        let rect = Tag.open("rect")
+        rect.attr("x", "0")
+        rect.attr("y", "0")
+        rect.attr("width", width)
+        rect.attr("height", height)
+        rect.attr("fill", shape.themed_color(plan.painted, plan.is_dark))
+        paper = rect.empty("rect")
+    }
+    root.wrap("svg", "<!-- svg-source:excalidraw -->$metadata<defs>$symbols$clips$style</defs>$paper$content")
+}
+
+struct SvgWriter {
+    /// From scene units to those of the file.
+    x: f64
+    y: f64
+    style: shape.ShapeStyle
+    clock: shape.LocalTime
+    options: SvgOptions
+    /// Pictures used by several elements, which go in front of everything else.
+    symbols: Vec<str> = []
+    symbol_ids: Set<str> = Set.new()
+    /// Not when a single frame is exported: its group has no `defs`.
+    has_defs: bool = true
+}
+
+/// The corners of frames are cut off round, but not those of a frame exported by itself.
+priv fn SvgWriter.frame_clips(w: SvgWriter, plan: ExportPlan, exported: Option<model.Element>) -> str {
+    let out = ""
+    let scene = plan.scene
+    let is_listed = false
+    for e in plan.elements {
+        if !e.is_frame_like() { continue }
+        if exported is .Some(frame) { is_listed = is_listed || frame.id == e.id }
+        out.push(w.frame_clip(e, scene, exported.is_some()))
+    }
+    if exported is .Some(frame) { if !is_listed { out.push(w.frame_clip(frame, scene, true)) } }
+    out
+}
+
+priv fn SvgWriter.frame_clip(w: SvgWriter, e: model.Element, scene: model.Scene, is_square: bool) -> str {
+    let c = shape.get_element_absolute_coords(e, scene)
+    let rect = Tag.open("rect")
+    let cx = model.js_number_str((c.x2 - c.x1) / 2.0 - (e.x - c.x1))
+    let cy = model.js_number_str((c.y2 - c.y1) / 2.0 - (e.y - c.y1))
+    let x = model.js_number_str(e.x + w.x)
+    let y = model.js_number_str(e.y + w.y)
+    rect.attr("transform", "translate($x $y) rotate(${model.js_number_str(e.angle)} $cx $cy)")
+    rect.num("width", e.width)
+    rect.num("height", e.height)
+    if !is_square {
+        rect.num("rx", model.FRAME_RADIUS)
+        rect.num("ry", model.FRAME_RADIUS)
+    }
+    let clip = Tag.open("clipPath")
+    clip.attr("id", e.id)
+    clip.wrap("clipPath", rect.empty("rect"))
+}
+
+/// `renderSceneToSvg`
+priv fn SvgWriter.push_scene(mut w: SvgWriter, mut out: str, plan: ExportPlan, files: model.Files, mut fonts: typeface.Fonts) {
+    let scene = plan.scene
+    for e in scene.elements {
+        if e.is_iframe_like() { continue }
+        // Labels come with their containers.
+        if e.ty is .Text && has_container(e, scene) { continue }
+        w.push_element(mut out, e, geo.pt(e.x + w.x, e.y + w.y), plan, files, mut fonts)
+        if shape.get_bound_text_element(e, scene) is .Some(label) {
+            w.push_element(mut out, label, geo.pt(label.x + w.x, label.y + w.y), plan, files, mut fonts)
+        }
+    }
+    for e in scene.elements {
+        if e.is_iframe_like() { w.push_element(mut out, e, geo.pt(e.x + w.x, e.y + w.y), plan, files, mut fonts) }
+    }
+}
+
+fn has_container(e: model.Element, scene: model.Scene) -> bool {
+    if e.container_id is .Some(id) { id != "" && scene.get(id).is_some() } else { false }
+}
+
+/// Where an element goes: `at`, turned around `center`, which is relative to that.
+@derive(Copy)
+struct Spot { at: geo.Point, center: geo.Point, degrees: f64 }
+
+fn Spot.transform(s: Spot) -> str {
+    let x = model.js_number_str(if s.at.x.is_nan() { 0.0 } else { s.at.x })
+    let y = model.js_number_str(if s.at.y.is_nan() { 0.0 } else { s.at.y })
+    let degrees = model.js_number_str(s.degrees)
+    "translate($x $y) rotate($degrees ${model.js_number_str(s.center.x)} ${model.js_number_str(s.center.y)})"
+}
+
+/// `renderElementToSvg`
+fn SvgWriter.push_element(
+    mut w: SvgWriter, mut out: str, e: model.Element, at: geo.Point, plan: ExportPlan, files: model.Files, mut fonts: typeface.Fonts
+) {
+    let scene = plan.scene
+    let c = shape.get_element_absolute_coords(e, scene)
+    let spot = Spot {
+        at
+        center: geo.pt((c.x2 - c.x1) / 2.0 - (e.x - c.x1), (c.y2 - c.y1) / 2.0 - (e.y - c.y1))
+        degrees: 180.0 * e.angle / std.f64.PI
+    }
+    if e.ty is .Text {
+        if shape.get_container_element(e, scene) is .Some(container) {
+            if container.ty is .Arrow {
+                let a = shape.get_element_absolute_coords(container, scene)
+                let middle = shape.get_bound_text_element_position(container, e)
+                spot.center = geo.pt((a.x2 - a.x1) / 2.0 - (middle.x - a.x1), (a.y2 - a.y1) / 2.0 - (middle.y - a.y1))
+                spot.at = geo.pt(at.x + middle.x - e.x, at.y + middle.y - e.y)
+            }
+        }
+    }
+    let frame_opacity = if shape.get_containing_frame(e, scene) is .Some(frame) { frame.opacity } else { 100.0 }
+    let opacity = frame_opacity * e.opacity / 10000.0
+    let has_link = (e.link ?? "") != ""
+    let content = ""
+    match e.ty {
+        .StickyNote => w.push_sticky_note(mut content, e, spot, opacity, plan)
+        .Rectangle | .Diamond | .Ellipse => {
+            let drawn = shape.generate_element_shape(e, w.style)
+            for d in drawn.drawables { w.push_clipped(mut content, rough_node(d, spot, opacity), "", e, plan) }
+        }
+        .Iframe | .Embeddable => w.push_embeddable(mut content, e, spot, plan, files, mut fonts)
+        .Line | .Arrow => w.push_linear(mut content, e, spot, opacity, plan)
+        .Freedraw => w.push_freedraw(mut content, e, spot, opacity, plan)
+        .Image => w.push_image(mut content, e, spot, opacity, plan, files, has_link)
+        .Frame | .MagicFrame => if plan.frames.outline { content.push(w.frame_outline(e, spot)) }
+        .Text => w.push_clipped(mut content, w.text_node(e, spot, opacity, mut fonts), "", e, plan)
+        .Selection => return
+    }
+    if has_link {
+        let anchor = Tag.open("a")
+        anchor.attr("href", model.normalize_link(e.link ?? ""))
+        out.push(anchor.wrap("a", content))
+    } else { out.push(content) }
+}
+
+/// Adds nodes under the clip of the element's frame (`maybeWrapNodesInFrameClipPath`), or as they are.
+fn SvgWriter.push_clipped(w: SvgWriter, mut out: str, node: str, after: str, e: model.Element, plan: ExportPlan) {
+    if plan.frames.clip && shape.is_frame_clippable(e, plan.scene) {
+        if shape.get_containing_frame(e, plan.scene) is .Some(frame) {
+            let group = Tag.open("g")
+            group.attr("clip-path", "url(#${frame.id})")
+            out.push(group.wrap("g", "$node$after"))
+            return
+        }
+    }
+    out.push(node)
+    out.push(after)
+}
+
+priv fn Tag.fade(mut t: Tag, opacity: f64) {
+    if opacity == 1.0 { return }
+    t.num("stroke-opacity", opacity)
+    t.num("fill-opacity", opacity)
+}
+
+fn rough_node(d: sketch.Drawable, spot: Spot, opacity: f64) -> str {
+    let g = Tag.open("g")
+    g.fade(opacity)
+    g.attr("stroke-linecap", "round")
+    g.attr("transform", spot.transform())
+    g.wrap("g", rough_paths(d))
+}
+
+/// The children of what `RoughSVG.draw` returns.
+priv fn rough_paths(d: sketch.Drawable) -> str {
+    let o: view sketch.Options = d.options
+    let out = ""
+    for set in d.sets {
+        let path = Tag.open("path")
+        path.attr("d", rough_path_data(set.path))
+        match set.ty {
+            .Path => {
+                path.attr("stroke", o.stroke)
+                path.num("stroke-width", o.stroke_width)
+                path.attr("fill", "none")
+                if !o.stroke_line_dash.is_empty() { path.attr("stroke-dasharray", joined(o.stroke_line_dash)) }
+                if o.stroke_line_dash_offset != 0.0 { path.num("stroke-dashoffset", o.stroke_line_dash_offset) }
+            }
+            .FillPath => {
+                path.attr("stroke", "none")
+                path.attr("stroke-width", "0")
+                path.attr("fill", o.fill)
+                if d.shape is .Curve | .Polygon { path.attr("fill-rule", "evenodd") }
+            }
+            .FillSketch => {
+                path.attr("stroke", o.fill)
+                path.num("stroke-width", o.sketch_weight())
+                path.attr("fill", "none")
+                if !o.fill_line_dash.is_empty() { path.attr("stroke-dasharray", joined(o.fill_line_dash)) }
+                if o.fill_line_dash_offset != 0.0 { path.num("stroke-dashoffset", o.fill_line_dash_offset) }
+            }
+        }
+        out.push(path.empty("path"))
+    }
+    out
+}
+
+priv fn SvgWriter.push_linear(w: SvgWriter, mut out: str, e: model.Element, spot: Spot, opacity: f64, plan: ExportPlan) {
+    let mask = Tag.open("mask")
+    let hole = ""
+    let group = Tag.open("g")
+    if shape.get_bound_text_element(e, plan.scene) is .Some(label) {
+        let id = "mask-${e.id}"
+        let width = e.width + 100.0 + spot.at.x
+        let height = e.height + 100.0 + spot.at.y
+        mask.attr("id", id)
+        // Of its own size, not of the line's box, which may have no area.
+        mask.attr("maskUnits", "userSpaceOnUse")
+        mask.attr("x", "0")
+        mask.attr("y", "0")
+        mask.num("width", width)
+        mask.num("height", height)
+        let shown = Tag.open("rect")
+        shown.attr("x", "0")
+        shown.attr("y", "0")
+        shown.attr("fill", "#fff")
+        shown.num("width", width)
+        shown.num("height", height)
+        let middle = shape.get_bound_text_element_position(e, label)
+        let hidden = Tag.open("rect")
+        hidden.num("x", spot.at.x + middle.x - e.x - model.BOUND_TEXT_PADDING)
+        hidden.num("y", spot.at.y + middle.y - e.y - model.BOUND_TEXT_PADDING)
+        hidden.attr("fill", "#000")
+        hidden.num("width", label.width + model.BOUND_TEXT_PADDING * 2.0)
+        hidden.num("height", label.height + model.BOUND_TEXT_PADDING * 2.0)
+        hidden.attr("opacity", "1")
+        hole = "${shown.empty("rect")}${hidden.empty("rect")}"
+        group.attr("mask", "url(#$id)")
+    }
+    group.attr("stroke-linecap", "round")
+    let is_filled_loop = e.ty is .Line && shape.is_path_a_loop(e.points) && e.background_color != "transparent"
+    let content = ""
+    let drawn = shape.generate_element_shape(e, w.style)
+    for d in drawn.drawables {
+        let node = Tag.open("g")
+        node.fade(opacity)
+        node.attr("transform", spot.transform())
+        if is_filled_loop { node.attr("fill-rule", "evenodd") }
+        content.push(node.wrap("g", rough_paths(d)))
+    }
+    w.push_clipped(mut out, group.wrap("g", content), mask.wrap("mask", hole), e, plan)
+}
+
+priv fn SvgWriter.push_freedraw(w: SvgWriter, mut out: str, e: model.Element, spot: Spot, opacity: f64, plan: ExportPlan) {
+    let drawn = shape.generate_element_shape(e, w.style)
+    let content = ""
+    for d in drawn.drawables { content.push(rough_paths(d)) }
+    let ink = Tag.open("path")
+    ink.attr("fill", shape.themed_color(e.stroke_color, w.style.is_dark))
+    ink.attr("d", sketch.freedraw_svg_path(drawn.ink))
+    content.push(ink.empty("path"))
+    let wrapper = Tag.open("g")
+    wrapper.fade(opacity)
+    wrapper.attr("transform", spot.transform())
+    wrapper.attr("stroke", "none")
+    w.push_clipped(mut out, wrapper.wrap("g", content), "", e, plan)
+}
+
+priv fn SvgWriter.frame_outline(w: SvgWriter, e: model.Element, spot: Spot) -> str {
+    let rect = Tag.open("rect")
+    rect.attr("transform", spot.transform())
+    rect.attr("width", "${model.js_number_str(e.width)}px")
+    rect.attr("height", "${model.js_number_str(e.height)}px")
+    rect.num("rx", model.FRAME_RADIUS)
+    rect.num("ry", model.FRAME_RADIUS)
+    rect.attr("fill", "none")
+    rect.attr("stroke", shape.themed_color(model.FRAME_STROKE_COLOR, w.style.is_dark))
+    rect.num("stroke-width", model.FRAME_STROKE_WIDTH)
+    rect.empty("rect")
+}
+
+priv fn SvgWriter.text_node(w: SvgWriter, e: model.Element, spot: Spot, opacity: f64, mut fonts: typeface.Fonts) -> str {
+    let g = Tag.open("g")
+    g.fade(opacity)
+    g.attr("transform", spot.transform())
+    let line_height = typeface.get_line_height_in_px(e.font_size, e.line_height)
+    let baseline = typeface.get_vertical_offset(fonts.family(e.font_family), e.font_size, line_height)
+    let is_rtl = typeface.is_rtl(e.text)
+    let (x, anchor): (f64, str) = match e.text_align {
+        .Center => (e.width / 2.0, "middle")
+        .Right => (e.width, "end")
+        .Left => (0.0, if is_rtl { "end" } else { "start" })
+    }
+    let content = ""
+    let row: f64 = 0.0
+    for line in e.text.replace("\r\n", "\n").replace("\r", "\n").split("\n") {
+        let text = Tag.open("text")
+        text.num("x", x)
+        text.num("y", row * line_height + baseline)
+        text.attr("font-family", typeface.get_font_family_string(e.font_family))
+        text.attr("font-size", "${model.js_number_str(e.font_size)}px")
+        text.attr("fill", shape.themed_color(e.stroke_color, w.style.is_dark))
+        text.attr("text-anchor", anchor)
+        text.attr("style", "white-space: pre;")
+        text.attr("direction", if is_rtl { "rtl" } else { "ltr" })
+        text.attr("dominant-baseline", "alphabetic")
+        let shown = ""
+        push_escaped(mut shown, line, false)
+        content.push(text.wrap("text", shown))
+        row += 1.0
+    }
+    g.wrap("g", content)
+}

@@ -1,0 +1,235 @@
+/// The time axis: tick intervals, automatic ticks and `axisFormat`, as d3 has them. Port of Pele's `diagrams/gantt/axis.ts`.
+namespace mermaid
+
+@derive(Copy, Eq)
+enum TickUnit { Millisecond, Second, Minute, Hour, Day, Week, Month, Year }
+
+fn TickUnit.ms(u: TickUnit) -> f64 {
+    match u {
+        .Millisecond => 1.0
+        .Second => SECOND_MS
+        .Minute => MINUTE_MS
+        .Hour => HOUR_MS
+        .Day => DAY_MS
+        .Week => WEEK_MS
+        .Month => 30.0 * DAY_MS
+        .Year => 365.0 * DAY_MS
+    }
+}
+
+/// Every so many units; weeks start on `week_start`, counted from Sunday.
+@derive(Copy)
+struct Calendar { unit: TickUnit, step: f64 = 1.0, week_start: f64 = 0.0 }
+
+/// The start of the unit a time is in.
+fn Calendar.unit_floor(c: Calendar, t: f64) -> f64 {
+    let d = date_fields(t)
+    match c.unit {
+        .Month => time_of(d.year, d.month, 1.0)
+        .Year => time_of(d.year, 0.0, 1.0)
+        .Week => start_of_day(t) - modulo(d.weekday + 7.0 - c.week_start, 7.0) * DAY_MS
+        _ => std.f64.floor(t / c.unit.ms()) * c.unit.ms()
+    }
+}
+
+fn Calendar.unit_offset(c: Calendar, t: f64, count: f64) -> f64 {
+    let d = date_fields(t)
+    match c.unit {
+        .Month => with_date(t, d.year, d.month + count, d.day)
+        .Year => with_date(t, d.year + count, d.month, d.day)
+        _ => time_clip(t + std.f64.trunc(count) * c.unit.ms())
+    }
+}
+
+/// Whether a time is on the step, by a field that starts anew with the unit around it.
+fn Calendar.on_step(c: Calendar, t: f64) -> bool {
+    let d = date_fields(t)
+    let field = match c.unit {
+        .Second => d.seconds
+        .Minute => d.minutes
+        .Hour => d.hours
+        .Day => d.day - 1.0
+        _ => d.month
+    }
+    modulo(field, c.step) == 0.0
+}
+
+fn Calendar.floor(c: Calendar, t: f64) -> f64 {
+    if c.step <= 1.0 { return c.unit_floor(t) }
+    match c.unit {
+        .Millisecond => time_clip(std.f64.floor(t / c.step) * c.step)
+        .Year => {
+            let year = std.f64.trunc(std.f64.floor(date_fields(t).year / c.step) * c.step)
+            time_of(year, 0.0, 1.0)
+        }
+        .Week => {
+            let week = c.unit_floor(t)
+            week - std.f64.trunc(modulo(std.f64.floor((week - c.unit_floor(0.0)) / WEEK_MS), c.step)) * WEEK_MS
+        }
+        _ => {
+            let at = c.unit_floor(t)
+            while std.f64.is_finite(at) && !c.on_step(at) { at = c.unit_floor(at - 1.0) }
+            at
+        }
+    }
+}
+
+/// The next tick, or something in it.
+fn Calendar.next(c: Calendar, t: f64) -> f64 {
+    if c.step <= 1.0 { return c.unit_offset(t, 1.0) }
+    if c.unit is .Millisecond | .Year | .Week { return c.unit_offset(t, c.step) }
+    let at = c.unit_offset(t, 1.0)
+    while std.f64.is_finite(at) && !c.on_step(at) { at = c.unit_offset(at, 1.0) }
+    at
+}
+
+/// Ticks from start to stop inclusive, or none when there would be more than `limit`.
+priv fn tick_range(c: Calendar, start: f64, stop: f64, limit: f64) -> Option<Vec<f64>> {
+    let t = c.floor(c.next(c.floor(time_clip(start - 1.0))))
+    let out: Vec<f64> = []
+    let previous = std.f64.NEG_INFINITY
+    while t <= stop && t > previous {
+        if out.len().to_f64() >= limit { return .None }
+        previous = t
+        out.push(t)
+        t = c.floor(c.next(t))
+    }
+    .Some(out)
+}
+
+priv fn tick_step(start: f64, stop: f64, count: f64) -> f64 {
+    let step = (stop - start) / geo.js.max(0.0, count)
+    let power = std.f64.pow(10.0, std.f64.floor(std.f64.log10(step)))
+    let error = step / power
+    let fifty: f64 = 50.0
+    let ten: f64 = 10.0
+    let two: f64 = 2.0
+    power * if error >= fifty.sqrt() { 10.0 } else if error >= ten.sqrt() { 5.0 } else if error >= two.sqrt() { 2.0 } else { 1.0 }
+}
+
+const AUTO_TICKS: [(TickUnit, f64); 18] = [
+    (.Second, 1.0), (.Second, 5.0), (.Second, 15.0), (.Second, 30.0), (.Minute, 1.0), (.Minute, 5.0), (.Minute, 15.0), (.Minute, 30.0), (.Hour, 1.0)
+    (.Hour, 3.0), (.Hour, 6.0), (.Hour, 12.0), (.Day, 1.0), (.Day, 2.0), (.Week, 1.0), (.Month, 1.0), (.Month, 3.0), (.Year, 1.0)
+]
+
+/// About `count` ticks at round times, chosen the way d3's time scale chooses them.
+fn auto_ticks(start: f64, stop: f64, count: f64) -> Vec<f64> {
+    let target = (stop - start) / count
+    let i: u64 = 0
+    while i < AUTO_TICKS.len() && AUTO_TICKS[i].0.ms() * AUTO_TICKS[i].1 <= target { i += 1 }
+    let year = 365.0 * DAY_MS
+    let calendar = if i == AUTO_TICKS.len() {
+        Calendar { unit: .Year, step: geo.js.max(1.0, tick_step(start / year, stop / year, count)) }
+    } else if i == 0 {
+        Calendar { unit: .Millisecond, step: geo.js.max(tick_step(start, stop, count), 1.0) }
+    } else {
+        let before = AUTO_TICKS[i - 1].0.ms() * AUTO_TICKS[i - 1].1
+        let after = AUTO_TICKS[i].0.ms() * AUTO_TICKS[i].1
+        let (unit, step) = AUTO_TICKS[if target / before < after / target { i - 1 } else { i }]
+        Calendar { unit, step }
+    }
+    tick_range(calendar, start, stop, 4.0 * count + 8.0) ?? []
+}
+
+/// Ticks for a `tickInterval` such as `1week`, or none when it is not one or asks for more than `limit`.
+fn interval_ticks(interval: str, weekday: str, start: f64, stop: f64, limit: f64) -> Option<Vec<f64>> {
+    let .Some(m) = rx("^([1-9]\\d*)(millisecond|second|minute|hour|day|week|month)$$").find(interval) else { return .None }
+    let step = to_number(m.text(interval, 1))
+    let (unit, cycle): (TickUnit, f64) = match m.text(interval, 2) {
+        "millisecond" => (.Millisecond, std.f64.INFINITY)
+        "second" => (.Second, 60.0)
+        "minute" => (.Minute, 60.0)
+        "hour" => (.Hour, 24.0)
+        "day" => (.Day, 31.0)
+        "week" => (.Week, std.f64.INFINITY)
+        _ => (.Month, 12.0)
+    }
+    let week_start: f64 = 0.0
+    for i in 0..WEEKDAYS.len() { if std.text.lower(WEEKDAYS[i]) == weekday { week_start = i.to_f64() } }
+    if (stop - start) / (geo.js.min(step, cycle) * unit.ms()) > limit { return .None }
+    tick_range(Calendar { unit, step, week_start }, start, stop, limit)
+}
+
+/// Weeks since the last `week_start` day before the year began, which is d3's %U and %W.
+priv fn week_of_year(t: f64, week_start: f64) -> f64 {
+    let week = Calendar { unit: .Week, week_start }
+    std.f64.floor((week.floor(t) - week.floor(time_of(date_fields(t).year, 0.0, 1.0) - 1.0)) / WEEK_MS)
+}
+
+/// The Thursday that decides which ISO week and ISO year a date belongs to.
+priv fn iso_thursday(t: f64) -> f64 {
+    let day = date_fields(t).weekday
+    let thursdays = Calendar { unit: .Week, week_start: 4.0 }
+    if day >= 4.0 || day == 0.0 { thursdays.floor(t) } else { thursdays.floor(t - 1.0) + WEEK_MS }
+}
+
+priv fn iso_year_week(t: f64) -> f64 {
+    let thursday = iso_thursday(t)
+    let start = time_of(date_fields(thursday).year, 0.0, 1.0)
+    let first = Calendar { unit: .Week, week_start: 4.0 }.floor(start)
+    std.f64.floor((thursday - first) / WEEK_MS) + (if date_fields(start).weekday == 4.0 { 1.0 } else { 0.0 })
+}
+
+/// Formats a date with a d3 time format specifier such as `%Y-%m-%d`.
+fn time_format(specifier: str, t: f64) -> str {
+    let out = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < specifier.len() {
+        if at(specifier, i) != '%' {
+            i += 1
+            continue
+        }
+        out.push(specifier[from..i])
+        i += 1
+        let fill = match at(specifier, i) {
+            '-' => ""
+            '_' | 'e' => " "
+            _ => "0"
+        }
+        if has_byte("-_0", at(specifier, i)) { i += 1 }
+        let end = if i < specifier.len() { i + char_len(specifier, i) } else { i }
+        out.push(time_directive(specifier[i..end], t, fill))
+        from = end
+        i = end
+    }
+    out.push(specifier[from..])
+    out
+}
+
+priv fn time_directive(c: str, t: f64, p: str) -> str {
+    let d = date_fields(t)
+    match c {
+        "a" => day_name(d.weekday)[..3].clone()
+        "A" => day_name(d.weekday)
+        "b" => month_name(d.month)[..3].clone()
+        "B" => month_name(d.month)
+        "c" => time_format("%x, %X", t)
+        "d" | "e" => pad_number(d.day, p, 2)
+        "f" => "${pad_number(d.ms, p, 3)}000"
+        "g" => pad_number(date_fields(iso_thursday(t)).year % 100.0, p, 2)
+        "G" => pad_number(date_fields(iso_thursday(t)).year % 10_000.0, p, 4)
+        "H" => pad_number(d.hours, p, 2)
+        "I" => pad_number(if modulo(d.hours, 12.0) == 0.0 { 12.0 } else { modulo(d.hours, 12.0) }, p, 2)
+        "j" => pad_number(1.0 + std.f64.floor((start_of_day(t) - time_of(d.year, 0.0, 1.0)) / DAY_MS), p, 3)
+        "L" => pad_number(d.ms, p, 3)
+        "m" => pad_number(d.month + 1.0, p, 2)
+        "M" => pad_number(d.minutes, p, 2)
+        "p" => if d.hours >= 12.0 { "PM" } else { "AM" }
+        "q" => number_text(1.0 + std.f64.floor(d.month / 3.0))
+        "Q" => number_text(t)
+        "s" => number_text(std.f64.floor(t / 1000.0))
+        "S" => pad_number(d.seconds, p, 2)
+        "u" => number_text(iso_weekday(d))
+        "U" => pad_number(week_of_year(t, 0.0), p, 2)
+        "V" => pad_number(iso_year_week(t), p, 2)
+        "w" => number_text(d.weekday)
+        "W" => pad_number(week_of_year(t, 1.0), p, 2)
+        "x" => time_format("%-m/%-d/%Y", t)
+        "X" => time_format("%-I:%M:%S %p", t)
+        "y" => pad_number(d.year % 100.0, p, 2)
+        "Y" => pad_number(d.year % 10_000.0, p, 4)
+        "Z" => "+0000"
+        _ => c[..].clone()
+    }
+}

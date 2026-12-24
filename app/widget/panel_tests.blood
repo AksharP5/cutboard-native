@@ -1,0 +1,85 @@
+/// Popovers, scrolling by finger and wheel, and the mirrored layout, driven through events.
+namespace widget
+
+test "a popover opens beside its control, works by pointer and closes" { provide { std.sys.SystemFs } {
+    let fonts = test_fonts()?
+    defer fonts.close()
+    let ui = Ui.new()
+    let g = Gallery {}
+    g.click(mut ui, mut fonts, .Button, "Stroke")?
+    let trigger = ui.find(.Button, "Stroke") ?? fail NotFound {}
+    let panel = ui.find(.Dialog, "Stroke colors") ?? fail NotFound {}
+    assert panel.bounds.x1 == trigger.bounds.x2 + 30.0 && panel.bounds.y1 == trigger.bounds.y1 - 16.0
+    g.click(mut ui, mut fonts, .Radio, "Grape")?
+    assert g.mix.color() == hex(0x9c36b5)
+    assert (ui.find(.Radio, "Grape") ?? fail NotFound {}).checked == .Some(true)
+    // The hue keeps following a pointer that leaves the bar, and stays when the color is dragged to black.
+    let hue = ui.find(.Slider, "Hue") ?? fail NotFound {}
+    let _ = g.point(mut ui, mut fonts, .Down, geo.pt(hue.bounds.x1 + 10.0, hue.bounds.y1 + 6.0))
+    let _ = g.point(mut ui, mut fonts, .Move, geo.pt((hue.bounds.x1 + hue.bounds.x2) / 2.0, 850.0))
+    let _ = g.point(mut ui, mut fonts, .Up, geo.pt((hue.bounds.x1 + hue.bounds.x2) / 2.0, 850.0))
+    assert (g.mix.hue - 0.5).abs() < 0.01
+    let shade = ui.find(.Slider, "Saturation and brightness") ?? fail NotFound {}
+    let _ = g.point(mut ui, mut fonts, .Down, geo.pt(shade.bounds.x1 + 50.0, shade.bounds.y1 + 50.0))
+    let _ = g.point(mut ui, mut fonts, .Move, geo.pt(shade.bounds.x1 - 50.0, shade.bounds.y2 + 50.0))
+    let _ = g.point(mut ui, mut fonts, .Up, geo.pt(shade.bounds.x1 - 50.0, shade.bounds.y2 + 50.0))
+    assert g.mix.color() == hex(0x000000) && (g.mix.hue - 0.5).abs() < 0.01
+    assert g.is_popover_open
+    let _ = g.point(mut ui, mut fonts, .Down, geo.pt(700.0, 850.0))
+    let _ = g.point(mut ui, mut fonts, .Up, geo.pt(700.0, 850.0))
+    assert !g.is_popover_open && !has(ui, .Dialog, "Stroke colors")
+} }
+
+/// How far the list of fonts is scrolled.
+priv fn font_offset(ui: Ui) -> f64 {
+    for s in ui.scrolls { if s.inner > 6000.0 { return s.at } }
+    std.f64.NAN
+}
+
+test "a wheel glides, a finger throws, and both stop" { provide { std.sys.SystemFs } {
+    let fonts = test_fonts()?
+    defer fonts.close()
+    let ui = Ui.new()
+    let g = Gallery {}
+    g.settle(mut ui, mut fonts)
+    let p = middle(ui, .ListItem, "Font 1")?
+    let _ = g.send(mut ui, mut fonts, .Wheel(Wheel { x: p.x, y: p.y, dy: 100.0 }))
+    g.wait(mut ui, mut fonts, 30.0)
+    let part = font_offset(ui)
+    assert part > 0.0 && part < 100.0
+    g.wait(mut ui, mut fonts, 1000.0)
+    assert font_offset(ui) == 100.0
+    let finger = Pointer { id: 7, is_touch: true, phase: .Down, x: p.x, y: p.y }
+    let _ = g.send(mut ui, mut fonts, .Pointer(finger))
+    for i in 1..6 { let _ = g.send(mut ui, mut fonts, .Pointer(Pointer { phase: .Move, y: p.y - i.to_f64() * 20.0, ..finger })) }
+    let held = font_offset(ui)
+    let _ = g.send(mut ui, mut fonts, .Pointer(Pointer { phase: .Up, y: p.y - 100.0, ..finger }))
+    assert g.font == 1
+    g.wait(mut ui, mut fonts, 5000.0)
+    let end = font_offset(ui)
+    assert held > 150.0 && end > held + 50.0
+    g.wait(mut ui, mut fonts, 100.0)
+    assert font_offset(ui) == end && ui.flings.is_empty()
+} }
+
+test "from right to left everything is mirrored" { provide { std.sys.SystemFs } {
+    let fonts = test_fonts()?
+    defer fonts.close()
+    let (plain, turned) = (Ui.new(), Ui.new())
+    turned.is_rtl = true
+    let (a, b) = (Gallery { is_popover_open: true }, Gallery { is_popover_open: true })
+    a.settle(mut plain, mut fonts)
+    b.settle(mut turned, mut fonts)
+    let compared: u64 = 0
+    let others = turned.access()
+    let at: u64 = 0
+    for one in plain.access() {
+        let other = others[at].clone()
+        at += 1
+        if one.name.is_empty() || !(one.role is .Button || one.role is .Radio || one.role is .Dialog || one.role is .Tab) { continue }
+        assert other.name == one.name
+        assert (one.bounds.x1 + other.bounds.x2 - PAGE.w).abs() < 0.01 && (one.bounds.x2 + other.bounds.x1 - PAGE.w).abs() < 0.01 && one.bounds.y1 == other.bounds.y1
+        compared += 1
+    }
+    assert compared > 40
+} }

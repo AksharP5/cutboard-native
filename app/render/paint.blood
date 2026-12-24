@@ -1,0 +1,53 @@
+/// Colours and rough drawings as raster commands.
+namespace render
+
+/// A CSS color as a canvas `fillStyle`, under `globalAlpha`.
+pub fn css_color(color: str, alpha: f64 = 1.0) -> raster.Color {
+    let c = model.parse_color(color)
+    let opacity = c.a * (if alpha > 1.0 { 1.0 } else if alpha > 0.0 { alpha } else { 0.0 })
+    raster.Color { r: c.r.round().to_u8(), g: c.g.round().to_u8(), b: c.b.round().to_u8(), a: (opacity * 255.0).round().to_u8() }
+}
+
+/// `applyDarkModeFilter` and `css_color` in one.
+pub fn themed(color: str, is_dark: bool, alpha: f64 = 1.0) -> raster.Color {
+    if is_dark { css_color(model.apply_dark_mode_filter(color), alpha) } else { css_color(color, alpha) }
+}
+
+/// `RoughCanvas.draw`. `is_round` is the line join and cap the caller has set on the canvas.
+pub fn push_drawable(mut out: raster.List, d: sketch.Drawable, is_round: bool, alpha: f64) {
+    let o: view sketch.Options = d.options
+    let cap: raster.Cap = if is_round { .Round } else { .Butt }
+    let join: raster.Join = if is_round { .Round } else { .Miter }
+    for set in d.sets {
+        match set.ty {
+            .Path => {
+                if o.stroke == "none" { continue }
+                let style = raster.StrokeStyle {
+                    width: o.stroke_width
+                    cap
+                    join
+                    dash: o.stroke_line_dash.clone()
+                    dash_offset: o.stroke_line_dash_offset
+                }
+                out.stroke(set.path, style, css_color(o.stroke, alpha))
+            }
+            .FillPath => out.fill(set.path, if d.fills_even_odd() { .EvenOdd } else { .NonZero }, css_color(o.fill, alpha))
+            .FillSketch => {
+                let style = raster.StrokeStyle {
+                    width: o.sketch_weight()
+                    cap
+                    join
+                    dash: o.fill_line_dash.clone()
+                    dash_offset: o.fill_line_dash_offset
+                }
+                out.stroke(set.path, style, css_color(o.fill, alpha))
+            }
+        }
+    }
+}
+
+/// The path of an SVG icon.
+pub fn icon_path(d: str) -> geo.Path {
+    let commands = sketch.parse_path(d) ?? return geo.Path.new()
+    sketch.normalize(sketch.absolutize(commands))
+}

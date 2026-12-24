@@ -1,0 +1,105 @@
+/// Times a screen of 300 controls: `WIDGET_BENCH=<file> blood test app/widget --release -k timing`.
+namespace widget
+
+priv struct Board {
+    ticks: Vec<bool>
+    share: f64 = 40.0
+    presses: u64 = 0
+}
+
+priv const BOARD: Screen = Screen { w: 1440.0, h: 900.0, scale: 2.0 }
+priv const PANELS: u64 = 20
+
+/// Twenty panels of fifteen: buttons with icons, a radio group, checkboxes, a slider and buttons with words.
+priv fn board(mut b: Board, mut ui: Ui) {
+    ui.row(w: .Fill, gap: 12.0, pad: Pad.all(12.0), wrap: true) { ui =>
+        for p in 0..PANELS {
+            ui.scope("$p") { ui =>
+                ui.island(w: .Px(270.0), gap: 6.0, pad: Pad.all(8.0)) { ui =>
+                    ui.text("Properties", size: 12.0)
+                    ui.row(gap: 4.0) { ui =>
+                        for name in ["Send to back", "Send backward", "Bring forward", "Bring to front", "Lock"] {
+                            if ui.button(name, icon: .Some(Icon.SendToBack)) { b.presses += 1 }
+                        }
+                    }
+                    let widths = [Choice { name: "Thin", icon: .Some(Icon.StrokeWidthBase) }, Choice { name: "Medium", icon: .Some(Icon.StrokeWidthBold) }, Choice { name: "Bold", icon: .Some(Icon.StrokeWidthExtraBold) }]
+                    let _ = ui.choices("Stroke width", widths, .Some(1), .Squares)
+                    let i = p * 3
+                    for name in ["Only selected", "Background", "Embed scene"] {
+                        let _ = ui.checkbox(name, mut b.ticks[i])
+                        i += 1
+                    }
+                    let _ = ui.slider("Opacity", mut b.share)
+                    ui.row(gap: 6.0) { ui =>
+                        for name in ["Copy", "Paste", "Reset"] { if ui.button(name) { b.presses += 1 } }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The middle one of many runs, in microseconds.
+priv fn median(runs: u64, run: (u64) -> ()) -> f64 needs { std.sys.Clock } {
+    let took: Vec<u64> = []
+    for i in 0..runs {
+        let from = std.sys.Clock.now()
+        run(i)
+        took.push(std.sys.Clock.now() - from)
+    }
+    took.sort()
+    took[runs / 2].to_f64() / 1000.0
+}
+
+test "timing" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    let path = std.os.env("WIDGET_BENCH") ?? { return }
+    let fonts = typeface.Fonts.open("assets/fonts/bundled.ttc")?
+    defer fonts.close()
+    let ui = Ui.new()
+    let b = Board { ticks: Vec.filled(PANELS * 3, false) }
+    let lists = raster.ListStore.new()
+    let list = raster.List.new()
+    let whole = geo.Bounds { x1: 0.0, y1: 0.0, x2: BOARD.w, y2: BOARD.h }
+    let same = median(400) { _ =>
+        ui.invalidate()
+        ui.frame(BOARD, 0.0, mut fonts) { ui => board(mut b, mut ui) }
+    }
+    let described = median(400) { _ =>
+        ui.invalidate()
+        ui.must_layout = true
+        ui.frame(BOARD, 0.0, mut fonts) { ui => board(mut b, mut ui) }
+    }
+    let recorded = median(400) { _ =>
+        list.clear()
+        ui.paint(mut list, whole, lists)
+    }
+    let renderer = raster.Renderer.new()
+    let pixels = raster.Pixels.new((BOARD.w * BOARD.scale).to_u32(), (BOARD.h * BOARD.scale).to_u32())
+    let drawn = median(60) { _ => shoot(mut ui, mut fonts, mut renderer, mut pixels, [whole]) }
+    let _ = ui.take_damage()
+    let a = ui.find(.Button, "Copy") ?? fail NotFound {}
+    let z = ui.find(.Button, "Lock") ?? fail NotFound {}
+    let count: u64 = 0
+    let hovered = median(1000) { i =>
+        let at = if i % 2 == 0 { a.bounds } else { z.bounds }
+        let now = ui.now() + 16.0
+        let _ = ui.event(.Pointer(Pointer { x: at.x1 + 5.0, y: at.y1 + 5.0 }), now)
+        if ui.is_stale() {
+            count += 1
+            ui.frame(BOARD, now, mut fonts) { ui => board(mut b, mut ui) }
+        }
+        for area in ui.take_damage() {
+            list.clear()
+            ui.paint(mut list, area, lists)
+        }
+    }
+    let shown = median(300) { i =>
+        let at = if i % 2 == 0 { a.bounds } else { z.bounds }
+        let _ = ui.event(.Pointer(Pointer { x: at.x1 + 5.0, y: at.y1 + 5.0 }), ui.now() + 16.0)
+        shoot(mut ui, mut fonts, mut renderer, mut pixels, ui.take_damage())
+    }
+    let controls = ui.access().len()
+    let line = std.bytes.Bytes.new()
+    line.push_str("$controls in the tree. Microseconds: describe with nothing changed $same, describe and lay out $described, record $recorded, rasterize all $drawn, hover $hovered ($count described), hover rasterized $shown\n")
+    std.sys.Fs.write(path, line.into_vec())?
+} }

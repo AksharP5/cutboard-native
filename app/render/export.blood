@@ -1,0 +1,286 @@
+/// Port of the measuring in `excalidraw/scene/export.ts`: what an export draws, how large and against what.
+namespace render
+
+/// `getExportConfigFromAppState` and more: how a drawing is exported.
+pub struct ExportOptions {
+    pub is_dark: bool = false
+    pub background: ExportBackground = .Scene
+    /// Around the drawing, in its units. Taken from the target size when there is one, and 0 for a single frame.
+    pub padding: f64 = model.DEFAULT_EXPORT_PADDING
+    /// Makes everything larger, the padding too.
+    pub scale: f64 = 1.0
+    pub size: ExportSize = .Region(ExportRegion {})
+    /// Exports what is in this frame, cut off at its edge.
+    pub frame: Option<model.Element> = .None
+    /// Whether frames show their names and outlines, and hide what reaches out of them.
+    pub frames: ExportFrames = ExportFrames {}
+    /// Puts the document into the file, to open it again from there.
+    pub embeds_scene: bool = false
+    /// Which program the embedded document names as its source.
+    pub source: str = model.EXPORT_SOURCE
+    pub clock: shape.LocalTime = shape.LocalTime { now: 0.0 }
+}
+
+pub enum ExportBackground {
+    /// The canvas background of the document.
+    Scene
+    /// Transparent.
+    None
+    /// A CSS color, as in light mode.
+    Color(str)
+}
+
+@derive(Copy)
+pub struct ExportFrames { pub name: bool = true, pub outline: bool = true, pub clip: bool = true }
+
+@derive(Copy)
+pub enum ExportSize {
+    Region(ExportRegion)
+    /// `maxWidthOrHeight`: no larger than this either way.
+    Within(f64)
+    /// `widthOrHeight`: the longer side is this long.
+    Exactly(f64)
+}
+
+/// A part of the canvas, or a size to fit the drawing into.
+@derive(Copy)
+pub struct ExportRegion {
+    pub width: Option<f64> = .None
+    pub height: Option<f64> = .None
+    pub x: Option<f64> = .None
+    pub y: Option<f64> = .None
+    /// `x` and `y` are from the drawing's corner instead of the canvas' origin.
+    pub is_from_content: bool = false
+    /// Scale to fit (`contain`) or leave at its size (`none`). Fits by default when only a size is given.
+    pub fits: Option<bool> = .None
+    /// Where no `x` or `y` is given: at the top left instead of in the middle.
+    pub is_top_left: bool = false
+}
+
+/// `getExportConfigFromAppState`
+pub fn ExportOptions.from_state(state: model.AppState) -> ExportOptions {
+    let f = state.frame_rendering
+    ExportOptions {
+        is_dark: state.export_with_dark_mode
+        background: if state.export_background { .Color(state.view_background_color.clone()) } else { .None }
+        scale: state.export_scale
+        embeds_scene: state.export_embed_scene
+        frames: ExportFrames { name: f.enabled && f.name, outline: f.enabled && f.outline, clip: f.enabled && f.clip }
+    }
+}
+
+/// Everything there is to know before drawing. Lengths are in scene units but for the sizes of the export.
+pub struct ExportPlan {
+    /// The restored elements without the deleted ones: what is embedded.
+    pub elements: Vec<model.Element>
+    /// What is drawn: those with the names of frames as texts, or only what is in the exported frame.
+    pub scene: model.Scene
+    pub x: f64
+    pub y: f64
+    pub padding: f64
+    pub width: f64
+    pub height: f64
+    /// From scene units to the units of the export.
+    pub scale: f64
+    pub frames: ExportFrames
+    pub is_dark: bool
+    /// What the drawing is meant to be seen against.
+    pub background: str
+    /// What is painted under it. `transparent` for nothing.
+    pub painted: str
+}
+
+/// The width and height in whole pixels.
+pub fn ExportPlan.pixels(p: ExportPlan) -> (f64, f64) {
+    (geo.js.max(1.0, geo.js.round(p.width)), geo.js.max(1.0, geo.js.round(p.height)))
+}
+
+/// Content is never padded to less than this.
+priv const SMALLEST_EXPORT: f64 = 20.0
+
+priv fn clamp_padding(padding: f64, target: f64) -> f64 { geo.js.max(0.0, geo.js.min(padding, (target - SMALLEST_EXPORT) / 2.0)) }
+
+/// `configExportDimension`
+pub fn plan_export(
+    elements: Vec<model.Element>, state: model.AppState, options: ExportOptions, mut env: model.Env, mut fonts: typeface.Fonts
+) -> ExportPlan {
+    let restored = shape.restore_elements(
+        elements.clone(), model.Scene.new([]), model.RestoreOptions { delete_invisible_elements: true }, mut env, mut fonts,
+    )
+    restored.retain({ e => !e.is_deleted })
+    let given = if options.background is .Color(color) { color.clone() } else { "" }
+    let scene_background = if state.view_background_color == "" { "#ffffff" } else { state.view_background_color.clone() }
+    let background = if given == "" { scene_background } else { given }
+    let frames = options.frames
+    if options.frame.is_some() { frames = ExportFrames { name: false, outline: false, clip: false } }
+    let scene = if options.frame is .Some(frame) {
+        let whole = model.Scene.new(restored.clone())
+        let all = [i for i in 0..whole.elements.len()]
+        model.Scene.new([whole.elements[i].clone() for i in shape.get_elements_overlapping_frame(whole, all, frame)])
+    } else if frames.name {
+        model.Scene.new(with_frame_names(restored, options.is_dark, mut env, mut fonts))
+    } else {
+        model.Scene.new(restored.clone())
+    }
+
+    let content = if options.frame is .Some(frame) { shape.get_element_bounds(frame, scene) } else {
+        let all = [i for i in 0..scene.elements.len()]
+        shape.get_common_bounds(scene, shape.get_root_elements(scene, all))
+    }
+    let plan = ExportPlan {
+        elements: move restored
+        scene: move scene
+        x: content.x1
+        y: content.y1
+        padding: 0.0
+        width: 0.0
+        height: 0.0
+        scale: 1.0
+        frames
+        is_dark: options.is_dark
+        painted: if options.background is .None { "transparent" } else { background.clone() }
+        background: move background
+    }
+    plan.measure((content.x2 - content.x1).abs(), (content.y2 - content.y1).abs(), options)
+    plan
+}
+
+/// Fits the drawing, `w` by `h` at `x` and `y`, into the size asked for.
+priv fn ExportPlan.measure(mut p: ExportPlan, w: f64, h: f64, options: ExportOptions) {
+    let padding = if options.frame.is_some() { 0.0 } else { options.padding }
+    let width = w
+    let height = h
+    let scale: f64 = 1.0
+    // Sizes of nothing count as none.
+    let part = ExportRegion {}
+    let longest: Option<f64> = .None
+    match options.size {
+        .Region(r) => part = r
+        .Within(most) => if most > 0.0 { longest = .Some(most) }
+        .Exactly(size) => if size > 0.0 { longest = .Some(size) }
+    }
+    if longest is .Some(target) {
+        padding = clamp_padding(padding, target)
+        let room = target - padding * 2.0
+        let now = geo.js.max(width, height)
+        scale = if options.size is .Within(_) && room >= now { 1.0 } else { room / now }
+        width *= scale
+        height *= scale
+        part.x = .None
+        part.y = .None
+    } else {
+        let has_size = part.width.is_some() || part.height.is_some()
+        let fits = part.fits ?? (part.x.is_none() && part.y.is_none() && has_size)
+        width = part.width ?? width
+        height = part.height ?? height
+        if fits {
+            part.x = .None
+            part.y = .None
+            if has_size {
+                if part.width is .Some(target) { padding = clamp_padding(padding, target) }
+                if part.height is .Some(target) { padding = clamp_padding(padding, target) }
+            } else {
+                padding = clamp_padding(clamp_padding(padding, width), height)
+            }
+            if part.width is .Some(target) && part.height.is_none() && w > 0.0 {
+                height = (target - padding * 2.0) * h / w + padding * 2.0
+            } else if part.height is .Some(target) && part.width.is_none() && h > 0.0 {
+                width = (target - padding * 2.0) * w / h + padding * 2.0
+            }
+            width -= padding * 2.0
+            height -= padding * 2.0
+            // A side without length sets no limit.
+            scale = geo.js.min(if w > 0.0 { width / w } else { std.f64.INFINITY }, if h > 0.0 { height / h } else { std.f64.INFINITY })
+            if !scale.is_finite() { scale = 1.0 }
+        }
+    }
+
+    let left = p.x
+    let top = p.y
+    if part.x is .Some(x) { p.x = if part.is_from_content { x + left } else { x } }
+    if part.y is .Some(y) { p.y = if part.is_from_content { y + top } else { y } }
+    if !part.is_top_left {
+        if part.x.is_none() { p.x -= width / scale / 2.0 - w / 2.0 }
+        if part.y.is_none() { p.y -= height / scale / 2.0 - h / 2.0 }
+    }
+    p.padding = padding / scale
+    p.width = width * options.scale + padding * 2.0 * options.scale
+    p.height = height * options.scale + padding * 2.0 * options.scale
+    p.scale = scale * options.scale
+}
+
+/// `addFrameLabelsAsTextElements`: names go under their frames.
+priv fn with_frame_names(elements: Vec<model.Element>, is_dark: bool, mut env: model.Env, mut fonts: typeface.Fonts) -> Vec<model.Element> {
+    let out: Vec<model.Element> = Vec.with_capacity(elements.len())
+    for e in elements {
+        if e.is_frame_like() {
+            let name = shape.new_text_element(model.Element {
+                ty: .Text
+                x: e.x
+                y: e.y - model.FRAME_NAME_OFFSET_Y
+                font_family: .BuiltIn(model.FONT_HELVETICA)
+                font_size: model.FRAME_NAME_FONT_SIZE
+                line_height: model.FRAME_NAME_LINE_HEIGHT
+                // Drawing applies the dark mode filter, so take it off a color that is meant for dark mode.
+                stroke_color: if is_dark { model.remove_dark_mode_filter(model.FRAME_NAME_COLOR_DARK_THEME) } else { model.FRAME_NAME_COLOR_LIGHT_THEME }
+                text: shape.get_frame_like_title(e)
+            }, mut env, mut fonts)
+            name.y -= name.height
+            truncate_text(mut name, e.width, mut fonts)
+            out.push(move name)
+        }
+        out.push(e.clone())
+    }
+    out
+}
+
+/// `truncateText`: as much of the start as fits, with an ellipsis.
+priv fn truncate_text(mut e: model.Element, most: f64, mut fonts: typeface.Fonts) {
+    if e.width <= most { return }
+    let font = fonts.font(e.font_family, e.font_size)
+    if typeface.get_line_width(mut fonts, e.text, font) > most {
+        let units = model.utf16_units(e.text)
+        let kept = ""
+        for n in 0..units.len() + 1 {
+            let cut = "${std.utf16.utf16_to_utf8_lossy(units[0..units.len() - n])}..."
+            if typeface.get_line_width(mut fonts, cut, font) <= most {
+                kept = cut
+                break
+            }
+        }
+        e.text = move kept
+    }
+    e.width = most
+}
+
+/// `getExportSize`: the pixels of an export at `scale`, for a drawing of `width` by `height`.
+pub fn get_export_size(width: f64, height: f64, padding: f64, scale: f64) -> (f64, f64) {
+    (
+        geo.js.max(1.0, geo.js.round(width * scale + padding * 2.0 * scale)),
+        geo.js.max(1.0, geo.js.round(height * scale + padding * 2.0 * scale)),
+    )
+}
+
+/// Clipboards expand pictures into one or more full bitmaps.
+pub const MAX_CLIPBOARD_PIXELS: f64 = 40_000_000.0
+
+/// `fitsPngClipboard`
+pub fn fits_png_clipboard(width: f64, height: f64) -> bool { width * height <= MAX_CLIPBOARD_PIXELS && is_png_size_supported(width, height, 1.0) }
+
+/// `getReducedClipboardSize`: the scale and pixels of the largest export that fits the clipboard, at most 1 or `scale`.
+pub fn get_reduced_clipboard_size(width: f64, height: f64, padding: f64, scale: f64) -> Option<(f64, f64, f64)> {
+    let low: f64 = 0.0
+    let high = geo.js.min(1.0, scale)
+    let at_high = get_export_size(width, height, padding, high)
+    if !fits_png_clipboard(at_high.0, at_high.1) {
+        for _ in 0..40 {
+            let middle = (low + high) / 2.0
+            let size = get_export_size(width, height, padding, middle)
+            if fits_png_clipboard(size.0, size.1) { low = middle } else { high = middle }
+        }
+        high = low
+    }
+    if high <= 0.0 { return .None }
+    let size = get_export_size(width, height, padding, high)
+    .Some((high, size.0, size.1))
+}
