@@ -314,9 +314,21 @@ priv fn recompose(d: [u8], mut f: Face, mut b: Buffer, plan: Plan) {
             if composed != 0 {
                 let id = f.cached_glyph(d, composed)
                 if id != 0 {
-                    let cluster = b.glyphs[starter].cluster
+                    let own = b.glyphs[starter].cluster
+                    let cluster = std.num.min(own, g.cluster)
                     b.glyphs[starter] = Glyph { id, mask: b.glyphs[starter].mask, ..make_glyph(composed, cluster) }
                     for j in starter + 1..kept { b.glyphs[j].cluster = cluster }
+                    // The rest of either character's cluster comes along.
+                    let j = i + 1
+                    while g.cluster != cluster && j < b.glyphs.len() && b.glyphs[j].cluster == g.cluster {
+                        b.glyphs[j].cluster = cluster
+                        j += 1
+                    }
+                    j = starter
+                    while own != cluster && j > 0 && b.glyphs[j - 1].cluster == own {
+                        j -= 1
+                        b.glyphs[j].cluster = cluster
+                    }
                     continue
                 }
             }
