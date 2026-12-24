@@ -1,0 +1,197 @@
+/// Gantt charts as element skeletons. Port of the converter's `pele/gantt.ts` and `converter/types/gantt.ts`.
+namespace mermaid
+
+const SECTION_BAND_COLOR: str = "#f1f3f5"
+const EXCLUDED_BAND_COLOR: str = "#dee2e6"
+const GRID_LINE_COLOR: str = "#adb5bd"
+const AXIS_LINE_COLOR: str = "#868e96"
+const TODAY_LINE_COLOR: str = "#e03131"
+/// Excalidraw's padding above and below a label in a container.
+const BOUND_TEXT_ROOM: f64 = 10.0
+
+/// A task as drawn. One without dates has no box, only its name.
+struct DrawnTask { group: u64, milestone: bool, box: Option<Area>, name: DrawnText, inside: bool }
+
+fn Svg.gantt_tasks(s: Svg) -> Vec<DrawnTask> {
+    let out: Vec<DrawnTask> = []
+    for group in s.all(0, ".pele-tasks > g.pele-task") {
+        let label = s.first(group, "text.pele-label")
+        if label == NONE { continue }
+        let milestone = s.has_class(group, "pele-milestone")
+        let box: Option<Area> = if s.has_class(group, "pele-unscheduled") { .None } else { s.bounds(s.first(group, if milestone { "path" } else { "rect" })) }
+        let name = s.text_block(label, FONT_SIZE)
+        // Pele centers a name in its bar where it fits, and puts it next to the bar otherwise.
+        let inside = box is .Some(b) && !milestone && name.align is .Center && (name.x - (b.x + b.width / 2.0)).abs() < 1.0
+        out.push(DrawnTask { group, milestone, box, name, inside })
+    }
+    out
+}
+
+/// `getTaskSpan`: from where to where a task reaches, with its name when that is next to it. The name's far end, and the gap before it, is
+/// the bar's near end mirrored at the name's center.
+priv fn task_span(t: DrawnTask, box: Area) -> (f64, f64) {
+    let start = box.x
+    let end = box.x + box.width
+    if t.inside { return (start, end) }
+    let center = t.name.x
+    if center > (start + end) / 2.0 { (start, geo.js.max(end, 2.0 * center - end)) } else { (geo.js.min(start, 2.0 * center - start), end) }
+}
+
+/// `hasOverlappingTasks`: whether tasks in one row run into each other. Compact charts are packed by the bars alone, without the names next
+/// to them.
+fn Svg.has_overlapping_tasks(s: Svg) -> bool {
+    let spans: Vec<(f64, f64, f64)> = []
+    for t in s.gantt_tasks() {
+        if t.box is .Some(box) {
+            let (start, end) = task_span(t, box)
+            spans.push((geo.js.round(box.y), start, end))
+        }
+    }
+    spans.sort_by { a, b => compare(a.0, b.0).then(compare(a.1, b.1)) }
+    for i in 1..spans.len() { if spans[i].0 == spans[i - 1].0 && spans[i].1 < spans[i - 1].2 - 0.5 { return true } }
+    false
+}
+
+/// `toBand`.
+priv fn band_skeleton(area: Area, color: str) -> model.Skeleton {
+    let e = skeleton(.Rectangle, area)
+    e.background_color = .Some(color[..].clone())
+    e.fill_style = .Some(.Solid)
+    e.stroke_color = .Some("transparent")
+    e.stroke_width = .Some(1.0)
+    e
+}
+
+/// A text in its own color, or in one for its role.
+priv fn colored_text(t: DrawnText, color: str = TEXT_COLOR) -> model.Skeleton {
+    let e = text_skeleton(t)
+    e.stroke_color = .Some(color_or(t.color, color))
+    e
+}
+
+/// Every segment of the lines a selector finds, in one color.
+fn Svg.colored_lines(s: Svg, paths: Vec<u64>, color: str, style: model.StrokeStyle = .Solid, width: Option<f64> = .None) -> Vec<model.Skeleton> {
+    let out: Vec<model.Skeleton> = []
+    for path in paths {
+        let lines = s.path_lines(path)
+        for line in mut lines {
+            line.color = color[..].clone()
+            line.style = .Some(style)
+            line.width = width
+            out.push(line_skeleton(line))
+        }
+    }
+    out
+}
+
+/// `readOpacity`: from 0 to 1, and 1 when it isn't set.
+priv fn css_opacity(value: str) -> f64 {
+    let x = model.js_parse_float(value)
+    if !std.f64.is_finite(x) { return 1.0 }
+    geo.js.min(1.0, geo.js.max(0.0, if trim(value).ends_with("%") { x / 100.0 } else { x }))
+}
+
+/// The line that marks today as `todayMarker` styles it, or none when that hides it.
+fn Svg.today_line(s: Svg) -> Option<model.Skeleton> {
+    let path = s.first(0, ".pele-today > path[stroke]")
+    let lines = s.path_lines(path)
+    if lines.is_empty() { return .None }
+    let styled = s.style(path, "stroke-width")
+    let width = model.js_parse_float(if styled.is_empty() { s.attr(path, "stroke-width") } else { styled })
+    let opacity = css_opacity(s.style(path, "opacity")) * css_opacity(s.style(path, "stroke-opacity"))
+    if std.text.lower(trim(s.style(path, "stroke"))) is "none" | "transparent" || width == 0.0 || opacity == 0.0 { return .None }
+    let line = lines[0].clone()
+    line.color = color_or(s.style_color(path, "stroke"), TODAY_LINE_COLOR)
+    if width > 0.0 && std.f64.is_finite(width) { line.width = .Some(width) }
+    if !(s.style(path, "stroke-dasharray") is "" | "none") { line.style = .Some(.Dashed) }
+    let e = line_skeleton(line)
+    if opacity < 1.0 { e.opacity = .Some(geo.js.round(opacity * 100.0)) }
+    .Some(e)
+}
+
+/// A task's outline and fill: critical tasks are red, done ones gray.
+priv fn task_colors(crit: bool, active: bool, done: bool) -> (str, str) {
+    if crit { return ("#e03131", if active { "#fff5f5" } else if done { "#e9ecef" } else { "#ffc9c9" }) }
+    if active { ("#1971c2", "#e7f5ff") } else if done { ("#868e96", "#e9ecef") } else { ("#1971c2", "#a5d8ff") }
+}
+
+/// `convertTask`.
+fn Svg.task_skeletons(s: Svg, t: DrawnTask, mut ids: NewIds) -> Vec<model.Skeleton> {
+    let link = some_text(s.attr(s.first(t.group, "a[href]"), "href"))
+    let .Some(box) = t.box else {
+        let e = colored_text(t.name, MUTED_COLOR)
+        e.link = .Some(link)
+        return [e]
+    }
+    // A name in a bar too thin for it would make the bar grow as its label, so it is put over the bar instead.
+    let bound = t.inside && t.name.height + BOUND_TEXT_ROOM <= box.height + 0.5
+    let active = s.has_class(t.group, "pele-active")
+    let done = !active && s.has_class(t.group, "pele-done")
+    let label_color = if done && !t.inside { MUTED_COLOR } else { TEXT_COLOR }
+    let (stroke, fill) = task_colors(s.has_class(t.group, "pele-crit"), active, done)
+    let groups: Vec<str> = if bound { [] } else { [ids.next()] }
+    // Excalidraw shows a link at the top right of its element, so the one further right gets it.
+    let label_linked = !t.inside && t.name.x > box.x + box.width / 2.0
+    let e = skeleton(if t.milestone { .Diamond } else { .Rectangle }, box)
+    e.group_ids = .Some(groups.clone())
+    e.background_color = .Some(fill)
+    e.fill_style = .Some(.Solid)
+    e.stroke_color = .Some(stroke)
+    e.stroke_width = .Some(1.0)
+    e.roundness = .Some(if t.milestone { .None } else { .Some(model.Roundness { ty: 3 }) })
+    e.link = .Some(if label_linked { .None } else { link.clone() })
+    if bound {
+        let label = label_skeleton(t.name.text, t.name.font_size, label_color)
+        label.text_align = .Some(.Center)
+        label.vertical_align = .Some(.Middle)
+        e.label = .Some(Box.new(label))
+        return [e]
+    }
+    let name = colored_text(t.name, label_color)
+    name.group_ids = .Some(groups)
+    name.link = .Some(if label_linked { link } else { .None })
+    [e, name]
+}
+
+fn Svg.colored_texts(s: Svg, selector: str, color: str = TEXT_COLOR) -> Vec<model.Skeleton> {
+    let out: Vec<model.Skeleton> = []
+    for text in s.all(0, selector) { out.push(colored_text(s.text_block(text, FONT_SIZE), color)) }
+    out
+}
+
+priv fn convert_gantt(s: Svg) -> Vec<model.Skeleton> {
+    let out: Vec<model.Skeleton> = []
+    for band in s.all(0, ".pele-sections > rect.pele-section") {
+        if s.attr(band, "fill") is "" | "none" { continue }
+        if s.bounds(band) is .Some(area) { out.push(band_skeleton(area, SECTION_BAND_COLOR)) }
+    }
+    for band in s.all(0, ".pele-excluded > rect") { if s.bounds(band) is .Some(area) { out.push(band_skeleton(area, EXCLUDED_BAND_COLOR)) } }
+    let grid: Vec<u64> = []
+    let axis: Vec<u64> = []
+    for path in s.all(0, ".pele-grid > path") { if s.has(path, "stroke-dasharray") { grid.push(path) } else { axis.push(path) } }
+    out.append_move(s.colored_lines(grid, GRID_LINE_COLOR, .Dotted))
+    out.append_move(s.colored_lines(axis, AXIS_LINE_COLOR))
+    let width = s.number(s.first(0, ".pele-verts"), "stroke-width")
+    out.append_move(s.colored_lines(s.all(0, ".pele-verts > path.pele-vert"), TEXT_COLOR, .Dashed, .Some(width)))
+    if s.today_line() is .Some(line) { out.push(line) }
+    let ids = NewIds {}
+    for t in s.gantt_tasks() { out.append_move(s.task_skeletons(t, mut ids)) }
+    out.append_move(s.colored_texts(".pele-section-labels > text.pele-section-label"))
+    out.append_move(s.colored_texts(".pele-axis > text", MUTED_COLOR))
+    out.append_move(s.colored_texts(".pele-vert-labels > text.pele-vert-label"))
+    let title = s.first(0, ":scope > text.pele-title")
+    if title != NONE {
+        let t = s.text_block(title, FONT_SIZE)
+        if !t.text.is_empty() { out.push(colored_text(t)) }
+    }
+    out
+}
+
+/// `layOutGantt`: a compact chart whose tasks run into each other gets a row for each task instead.
+priv fn lay_out_gantt(p: Parsed, db: GanttDb, now: f64) -> Drawing needs { Widths } fails { Fault } {
+    let drawn = render_diagram(p, .Excalifont, now)?
+    if db.display_mode != "compact" || !parse_svg(drawn.svg).has_overlapping_tasks() { return drawn }
+    let roomy = db.clone()
+    roomy.display_mode = ""
+    render_diagram(Parsed { text: p.text.clone(), source: p.source.clone(), model: .Gantt(roomy) }, .Excalifont, now)?
+}

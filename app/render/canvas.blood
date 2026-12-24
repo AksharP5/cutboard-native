@@ -1,0 +1,181 @@
+/// The picture on screen, kept and repaired from frame to frame.
+namespace render
+
+/// Owns the pixels of the canvas. Call `paint` once per frame with whatever the document and app state are then: it
+/// finds out what changed, moves what only moved, and draws the rest.
+pub struct Canvas {
+    pub scene: StaticScene = StaticScene.new()
+    /// The document as last painted.
+    pub picture: raster.Pixels = raster.Pixels {}
+    pub overlay: Overlay = Overlay.new()
+    /// `picture` with the overlay over it: what to show.
+    pub frame: raster.Pixels = raster.Pixels {}
+    priv renderer: raster.Renderer = raster.Renderer.new()
+    priv damage: Damage = Damage {}
+    priv rects: Vec<raster.IntRect> = []
+    priv changed: Damage = Damage {}
+    priv last_scroll: geo.Point = geo.Point.ZERO
+    priv nothing: raster.List = raster.List.new()
+    priv had_grid: Option<(f64, f64)> = .None
+    /// The last sharp picture and the view it shows, while `picture` is a scaled copy of it.
+    priv sharp: raster.Pixels = raster.Pixels {}
+    priv sharp_k: f64 = 0.0
+    priv sharp_scroll: geo.Point = geo.Point.ZERO
+    /// `picture` is only a preview: paint again, without `should_cache_ignore_zoom`, to get the real one.
+    pub is_preview: bool = false
+}
+
+pub fn Canvas.new() -> Canvas { Canvas {} }
+
+/// With more drawings than this on screen a repaint can take longer than a frame.
+priv const HEAVY_SCENE: u64 = 1500
+
+/// Whether to stretch the last picture instead of drawing the scene at a new zoom: only during a zoom gesture and
+/// only for scenes too large to redraw at every step of one.
+priv fn Canvas.wants_preview(c: Canvas, state: model.AppState, input: SceneInput, width: u32, height: u32) -> bool {
+    let shown = if c.is_preview { c.sharp.width == width && c.sharp.height == height } else { c.picture.width == width && c.picture.height == height }
+    state.should_cache_ignore_zoom && shown && c.scene.drawn() > HEAVY_SCENE && c.scene.grid.k() != state.zoom * input.dpr
+        || c.is_preview && state.should_cache_ignore_zoom && shown
+}
+
+priv fn Canvas.preview(mut c: Canvas, state: model.AppState, input: SceneInput) needs { std.tasks.Tasks } {
+    if !c.is_preview {
+        std.mem.swap(mut c.sharp, mut c.picture)
+        c.picture.resize(c.sharp.width, c.sharp.height)
+        c.sharp_k = c.scene.grid.k()
+        c.sharp_scroll = c.scene.scroll
+        c.is_preview = true
+    }
+    let grid = PixelGrid { zoom: state.zoom, dpr: input.dpr }
+    let ratio = grid.k() / c.sharp_k
+    let scroll = grid.scroll(state.scroll_x, state.scroll_y)
+    let place = geo.Affine { a: ratio, d: ratio, e: scroll.x - c.sharp_scroll.x * ratio, f: scroll.y - c.sharp_scroll.y * ratio }
+    stretch(mut c.picture, c.sharp, place, c.scene.background ?? raster.Color.TRANSPARENT)
+}
+
+/// Call when another document is opened.
+pub fn Canvas.reset(mut c: Canvas) {
+    c.scene.reset()
+    c.overlay.reset()
+    c.is_preview = false
+}
+
+/// Call when `Fonts.load_missing` found fonts, for the text that lacked them.
+pub fn Canvas.fonts_changed(mut c: Canvas) { c.scene.forget_drawings() }
+
+/// What `paint` did to `frame`: the pixels moved by `dx`, `dy`, and then `rects`, which don't overlap, were drawn again.
+pub struct Painted { pub dx: i32, pub dy: i32, pub rects: Vec<raster.IntRect> }
+
+/// Brings `frame` up to date with the document and the state.
+pub fn Canvas.paint(
+    mut c: Canvas, scene: model.Scene, state: model.AppState, input: SceneInput, over: OverlayInput, mut fonts: typeface.Fonts,
+    mut images: ImageCache
+) -> Painted needs { std.tasks.Tasks } {
+    let below = c.paint_scene(scene, state, input, mut fonts, mut images)
+    let grid = PixelGrid { zoom: state.zoom, dpr: input.dpr }
+    let scroll = grid.scroll(state.scroll_x, state.scroll_y)
+    let width = c.picture.width
+    let height = c.picture.height
+    c.changed.reset(width, height)
+    if c.frame.width != width || c.frame.height != height {
+        c.frame.resize(width, height)
+        c.changed.add_all()
+    }
+    if below.dx != 0 || below.dy != 0 { let _ = c.frame.scroll(below.dx, below.dy) }
+    for r in below.rects { c.changed.add(r) }
+    c.overlay.update(scene, state, over, grid, scroll, c.scene.content_bounds(scene, state), mut fonts)
+    c.overlay.scene_ink.compare(mut c.changed, scroll, 0.0, 0.0, false)
+    c.overlay.screen_ink.compare(mut c.changed, geo.Point.ZERO, below.dx.to_f64(), below.dy.to_f64(), true)
+    c.changed.finish()
+    if c.changed.rects.len() > 0 {
+        copy_rects(mut c.frame, c.picture, c.changed.rects)
+        let glyphs = GlyphShapes { fonts }
+        let at = geo.Affine.translation(scroll.x, scroll.y)
+        c.renderer.render(c.overlay.scene_ink.list, at, mut c.frame, c.changed.rects, .None, images.store, c.scene.lists(), glyphs)
+        c.renderer.render(c.overlay.screen_ink.list, geo.Affine.IDENTITY, mut c.frame, c.changed.rects, .None, images.store, c.scene.lists(), glyphs)
+    }
+    Painted { dx: below.dx, dy: below.dy, rects: c.changed.rects.clone() }
+}
+
+/// Copies the same parts of a picture of the same size.
+priv fn copy_rects(mut to: raster.Pixels, from: raster.Pixels, rects: [raster.IntRect]) needs { std.tasks.Tasks } {
+    for r in rects {
+        if r.w.to_u32() != to.width || r.h < 256 {
+            to.blit(from, r, r.x, r.y)
+            continue
+        }
+        let stride = to.width.to_u64() * 4
+        let start = r.y.to_u64() * stride
+        let source: [u8] = from.data[start..start + r.h.to_u64() * stride]
+        let part: [u8] = to.data.slice_mut(start, start + r.h.to_u64() * stride)
+        std.tasks.par_for_chunks_mut(mut part, stride * 64, { i: u64, mut rows: [u8] =>
+            let _ = rows.copy_from(source[i * stride * 64..i * stride * 64 + rows.len()])
+        })
+    }
+}
+
+/// Repairs `picture`, the document alone.
+pub fn Canvas.paint_scene(
+    mut c: Canvas, scene: model.Scene, state: model.AppState, input: SceneInput, mut fonts: typeface.Fonts, mut images: ImageCache
+) -> Painted needs { std.tasks.Tasks } {
+    let width = device_size(state.width, input.dpr)
+    let height = device_size(state.height, input.dpr)
+    if c.wants_preview(state, input, width, height) {
+        c.preview(state, input)
+        return Painted { dx: 0, dy: 0, rects: [c.picture.rect()] }
+    }
+    let was_preview = c.is_preview
+    c.is_preview = false
+    if was_preview { c.scene.forget_picture() }
+    if c.picture.width != width || c.picture.height != height { c.picture.resize(width, height) }
+    c.damage.reset(width, height)
+    c.scene.update(scene, state, input, mut fonts, mut images, mut c.damage)
+    let grid: Option<(f64, f64)> = if state.grid_mode_enabled { .Some((state.grid_size, state.grid_step)) } else { .None }
+    if grid != c.had_grid { c.damage.add_all() }
+    c.had_grid = grid
+
+    let dx = c.scene.scroll.x - c.last_scroll.x
+    let dy = c.scene.scroll.y - c.last_scroll.y
+    c.last_scroll = c.scene.scroll
+    c.rects.clear()
+    let all = c.picture.rect()
+    let kept = all
+    let moved = (0i32, 0i32)
+    if !c.scene.is_new && (dx != 0.0 || dy != 0.0) {
+        if dx.abs() >= width.to_f64() || dy.abs() >= height.to_f64() {
+            kept = raster.IntRect {}
+            c.rects.push(all)
+        } else {
+            moved = (dx.to_i32(), dy.to_i32())
+            let strips = c.picture.scroll(moved.0, moved.1)
+            kept = all.intersect(raster.IntRect.new(moved.0, moved.1, all.w, all.h))
+            if !strips.0.is_empty() { c.rects.push(strips.0) }
+            if !strips.1.is_empty() { c.rects.push(strips.1) }
+        }
+    }
+    c.damage.finish()
+    for r in c.damage.rects {
+        let r = r.intersect(kept)
+        if !r.is_empty() { c.rects.push(r) }
+    }
+
+    let view = c.scene.view()
+    let glyphs = GlyphShapes { fonts }
+    let clear = c.scene.background ?? raster.Color.TRANSPARENT
+    if grid.is_some() {
+        c.renderer.render(c.nothing, view, mut c.picture, c.rects, .Some(clear), images.store, c.scene.lists(), glyphs)
+        paint_grid(mut c.picture, c.rects, GridStyle.of(state), c.scene.grid, c.scene.scroll)
+        c.renderer.render(c.scene.list, view, mut c.picture, c.rects, .None, images.store, c.scene.lists(), glyphs)
+    } else {
+        c.renderer.render(c.scene.list, view, mut c.picture, c.rects, .Some(clear), images.store, c.scene.lists(), glyphs)
+    }
+    Painted { dx: moved.0, dy: moved.1, rects: c.rects.clone() }
+}
+
+/// The open fonts, borrowed for a `raster.Renderer`.
+pub struct GlyphShapes { pub fonts: view typeface.Fonts }
+
+impl raster.GlyphSource for GlyphShapes {
+    fn outline(source: GlyphShapes, font: u32, glyph: u32) -> geo.Path { raster.GlyphSource.outline(source.fonts, font, glyph) }
+    fn units_per_em(source: GlyphShapes, font: u32) -> f64 { raster.GlyphSource.units_per_em(source.fonts, font) }
+}

@@ -1,0 +1,130 @@
+/// Port of `strokeGrid` of `excalidraw/renderer/staticScene.ts`. Lines are horizontal or vertical and mostly whole
+/// pixels wide, so they are painted as spans straight into the picture: tens of thousands of dashes in well under a
+/// millisecond, and any part of the picture can be painted again on its own.
+///
+/// Upstream starts the dashes at the edge of the screen, so they jump each time the scroll passes a grid line. Here they
+/// are fixed to the scene; the two agree while the scroll is less than one cell.
+namespace render
+
+pub struct GridStyle {
+    /// In scene units.
+    pub size: f64
+    /// Every so many lines is a bold one; 1 for none.
+    pub step: f64
+    pub regular: raster.Color
+    pub bold: raster.Color
+}
+
+pub fn GridStyle.of(state: model.AppState) -> GridStyle {
+    let is_dark = state.theme is .Dark
+    GridStyle { size: state.grid_size, step: state.grid_step, regular: themed("#e5e5e5", is_dark), bold: themed("#dddddd", is_dark) }
+}
+
+/// Fills a box of device pixels, with partly covered pixels at its edges.
+priv fn blend_box(mut target: raster.Pixels, clip: raster.IntRect, b: geo.Bounds, color: raster.Color) {
+    let x1 = std.num.max(b.x1, clip.x.to_f64())
+    let y1 = std.num.max(b.y1, clip.y.to_f64())
+    let x2 = std.num.min(b.x2, (clip.x + clip.w).to_f64())
+    let y2 = std.num.min(b.y2, (clip.y + clip.h).to_f64())
+    if !(x1 < x2) || !(y1 < y2) { return }
+    let first = std.f64.floor(x1).to_u64()
+    let last = std.f64.ceil(x2).to_u64()
+    let solid = color.premultiplied()
+    let stride = target.width.to_u64() * 4
+    for y in std.f64.floor(y1).to_u64()..std.f64.ceil(y2).to_u64() {
+        let down = std.num.min(y2, (y + 1).to_f64()) - std.num.max(y1, y.to_f64())
+        for x in first..last {
+            let across = std.num.min(x2, (x + 1).to_f64()) - std.num.max(x1, x.to_f64())
+            let cover = (down * across * 255.0).round().to_u32()
+            let at = y * stride + x * 4
+            if cover == 255 {
+                std.bytes.store_u32_le_slice(mut target.data, at, solid)
+            } else if cover > 0 {
+                let under = std.bytes.load_u32_le(target.data, at)
+                std.bytes.store_u32_le_slice(mut target.data, at, mix(under, solid, cover))
+            }
+        }
+    }
+}
+
+/// `under` with `over` on `cover` 255ths of it. Both premultiplied, `over` opaque.
+@inline
+priv fn mix(under: u32, over: u32, cover: u32) -> u32 {
+    let out: u32 = 0
+    let shift: u32 = 0
+    while shift < 32 {
+        let sum = (under >> shift & 255) * (255 - cover) + (over >> shift & 255) * cover + 127
+        out = out | (sum / 255) << shift
+        shift += 8
+    }
+    out
+}
+
+/// Paints the grid inside the damaged rectangles, over the background and under the elements.
+pub fn paint_grid(mut target: raster.Pixels, damage: [raster.IntRect], style: GridStyle, grid: PixelGrid, scroll: geo.Point) {
+    let k = grid.k()
+    let cell = style.size * k
+    if !(cell > 0.0) { return }
+    let only_bold = style.size * grid.zoom < 10.0
+    if only_bold && !(style.step > 1.0) { return }
+    for rect in damage {
+        let clip = rect.intersect(target.rect())
+        if clip.is_empty() { continue }
+        let left = clip.x.to_f64() - scroll.x
+        let top = clip.y.to_f64() - scroll.y
+        let right = left + clip.w.to_f64()
+        let bottom = top + clip.h.to_f64()
+        let every = if only_bold { style.step } else { 1.0 }
+        let n = std.f64.floor((left - 4.0) / cell / every) * every
+        while n * cell < right + 4.0 {
+            paint_line(mut target, clip, style, grid, scroll, n, geo.pt(top, bottom), true)
+            n += every
+        }
+        n = std.f64.floor((top - 4.0) / cell / every) * every
+        while n * cell < bottom + 4.0 {
+            paint_line(mut target, clip, style, grid, scroll, n, geo.pt(left, right), false)
+            n += every
+        }
+    }
+}
+
+/// Grid line number `n`, along `span.x..span.y`.
+priv fn paint_line(
+    mut target: raster.Pixels, clip: raster.IntRect, style: GridStyle, grid: PixelGrid, scroll: geo.Point, n: f64, span: geo.Point,
+    is_vertical: bool
+) {
+    let k = grid.k()
+    let is_bold = style.step > 1.0 && n % style.step == 0.0
+    // A line at least a pixel wide covers whole pixels; a thinner one keeps its lightness.
+    let width = geo.js.min(grid.dpr, (if is_bold { 4.0 } else { 1.0 }) * k)
+    let middle = n * style.size * k
+    if width >= 1.0 {
+        width = geo.js.round(width)
+        let center = if width % 2.0 == 0.0 { 0.0 } else { 0.5 }
+        middle = geo.js.round(middle - center) + center
+    }
+    let color = if is_bold { style.bold } else { style.regular }
+    let across = middle - width / 2.0 + (if is_vertical { scroll.x } else { scroll.y })
+    let along = if is_vertical { scroll.y } else { scroll.x }
+    if is_bold {
+        blend_box(mut target, clip, line_box(across, width, span.x + along, span.y + along, is_vertical), color)
+        return
+    }
+    let dash = width * 3.0
+    let period = dash + grid.dpr * 2.0 + width
+    let start = -2.0 * style.size * k
+    let at = start + std.f64.floor((span.x - start) / period) * period
+    while at < span.y {
+        blend_box(mut target, clip, line_box(across, width, at + along, at + dash + along, is_vertical), color)
+        at += period
+    }
+}
+
+@inline
+priv fn line_box(across: f64, width: f64, from: f64, to: f64, is_vertical: bool) -> geo.Bounds {
+    if is_vertical {
+        geo.Bounds { x1: across, y1: from, x2: across + width, y2: to }
+    } else {
+        geo.Bounds { x1: from, y1: across, x2: to, y2: across + width }
+    }
+}

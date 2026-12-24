@@ -1,0 +1,112 @@
+/// Writes elements the way browsers serialize them in `outerHTML`, with the change `serializeSvg` makes to it.
+namespace render
+
+/// `<name`, to which attributes are added.
+struct Tag { text: str }
+
+fn Tag.open(name: str) -> Tag { Tag { text: "<$name" } }
+
+fn Tag.attr(mut t: Tag, name: str, value: str) {
+    t.text.push(" ")
+    t.text.push(name)
+    t.text.push("=\"")
+    push_escaped(mut t.text, value, true)
+    t.text.push("\"")
+}
+
+fn Tag.num(mut t: Tag, name: str, value: f64) { t.attr(name, model.js_number_str(value)) }
+
+fn Tag.wrap(move t: Tag, name: str, content: str) -> str { "${t.text}>$content</$name>" }
+
+fn Tag.empty(move t: Tag, name: str) -> str { "${t.text}></$name>" }
+
+fn push_escaped(mut out: str, text: str, is_attribute: bool) {
+    let from: u64 = 0
+    let at: u64 = 0
+    let bytes = std.bytes.of_str(text)
+    while at < bytes.len() {
+        let c = bytes[at]
+        let width: u64 = 1
+        let entity = if c == '&' { "&amp;" }
+            else if c == '<' { "&lt;" }
+            else if c == '>' { "&gt;" }
+            else if c == '"' && is_attribute { "&quot;" }
+            else if c == 0xC2 && at + 1 < bytes.len() && bytes[at + 1] == 0xA0 {
+                width = 2
+                "&#160;"
+            } else { "" }
+        if entity != "" {
+            out.push(text[from..at])
+            out.push(entity)
+            from = at + width
+        }
+        at += width
+    }
+    out.push(text[from..text.len()])
+}
+
+/// A number with at most two decimals, as `+x.toFixed(2)` prints.
+fn push_short(mut out: str, x: f64) {
+    let digits = geo.js.to_fixed(x, 2)
+    let bytes = std.bytes.of_str(digits)
+    let end = bytes.len()
+    if digits.contains(".") {
+        while bytes[end - 1] == '0' { end -= 1 }
+        if bytes[end - 1] == '.' { end -= 1 }
+    }
+    let short = digits[0..end]
+    out.push(if short == "-0" { "0" } else { short })
+}
+
+priv fn push_short_pair(mut out: str, p: geo.Point) {
+    push_short(mut out, p.x)
+    out.push(" ")
+    push_short(mut out, p.y)
+}
+
+/// `RoughGenerator.opsToPath` with two decimals.
+fn rough_path_data(path: geo.Path) -> str {
+    let out = ""
+    for s in path.segs {
+        if out != "" { out.push(" ") }
+        match s {
+            .Move(p) => {
+                out.push("M")
+                push_short_pair(mut out, p)
+            }
+            .Line(p) => {
+                out.push("L")
+                push_short_pair(mut out, p)
+            }
+            .Cubic { c1, c2, p } => {
+                out.push("C")
+                push_short_pair(mut out, c1)
+                out.push(", ")
+                push_short_pair(mut out, c2)
+                out.push(", ")
+                push_short_pair(mut out, p)
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Numbers in CSS come with six digits.
+fn css_px(x: f64) -> str {
+    if x == 0.0 { return "0px" }
+    let magnitude = std.f64.floor(std.f64.log10(x.abs())).to_i64()
+    let places: u64 = if magnitude >= 5 { 0 } else { (5 - magnitude).to_u64() }
+    let digits = geo.js.to_fixed(x, std.num.min<u64>(places, 15))
+    "${model.js_number_str(std.num.parse_f64(digits) ?? x)}px"
+}
+
+/// `join(" ")`
+fn joined(numbers: [f64]) -> str {
+    let out = ""
+    for n in numbers {
+        if out != "" { out.push(" ") }
+        out.push(model.js_number_str(n))
+    }
+    out
+}

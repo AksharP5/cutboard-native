@@ -1,0 +1,55 @@
+/// Quick scaling of a finished picture, for zoom gestures.
+namespace render
+
+/// Rows handed to one worker.
+priv const ROWS: u64 = 32
+
+/// Fills `to` with `from` placed by `place`, which only scales and moves, and with `around` outside of it. Bilinear.
+pub fn stretch(mut to: raster.Pixels, from: raster.Pixels, place: geo.Affine, around: raster.Color) needs { std.tasks.Tasks } {
+    let width = to.width.to_u64()
+    if width == 0 || from.width < 2 || from.height < 2 || !(place.a > 0.0) || !(place.d > 0.0) { return }
+    let outside = around.premultiplied()
+    let bytes: [u8] = to.data.slice_mut(0, to.data.len())
+    std.tasks.par_for_chunks_mut(mut bytes, width * 4 * ROWS, { i: u64, mut part: [u8] => stretch_rows(mut part, i * ROWS, width, from, place, outside) })
+}
+
+priv fn stretch_rows(mut out: [u8], first: u64, width: u64, from: raster.Pixels, place: geo.Affine, outside: u32) {
+    let step = 1.0 / place.a
+    let stride = from.width.to_u64() * 4
+    // Where source positions run from pixel center to pixel center.
+    let right = (from.width - 1).to_f64()
+    let bottom = (from.height - 1).to_f64()
+    for row in 0..out.len() / (width * 4) {
+        let line = row * width * 4
+        let v = ((first + row).to_f64() + 0.5 - place.f) / place.d - 0.5
+        if v < -0.5 || v > bottom + 0.5 {
+            for x in 0..width { std.bytes.store_u32_le_slice(mut out, line + x * 4, outside) }
+            continue
+        }
+        let v = std.num.max(0.0f64, std.num.min(v, bottom - 0.001))
+        let top = v.to_u64() * stride
+        let fy = ((v - std.f64.floor(v)) * 256.0).to_u32()
+        for x in 0..width {
+            let u = (x.to_f64() + 0.5 - place.e) * step - 0.5
+            if u < -0.5 || u > right + 0.5 {
+                std.bytes.store_u32_le_slice(mut out, line + x * 4, outside)
+                continue
+            }
+            let u = std.num.max(0.0f64, std.num.min(u, right - 0.001))
+            let at = top + u.to_u64() * 4
+            let fx = ((u - std.f64.floor(u)) * 256.0).to_u32()
+            let above = lerp(std.bytes.load_u32_le(from.data, at), std.bytes.load_u32_le(from.data, at + 4), fx)
+            let below = lerp(std.bytes.load_u32_le(from.data, at + stride), std.bytes.load_u32_le(from.data, at + stride + 4), fx)
+            std.bytes.store_u32_le_slice(mut out, line + x * 4, lerp(above, below, fy))
+        }
+    }
+}
+
+/// Between two packed colors, `t` 256ths of the way: two channels per multiplication.
+@inline(always)
+@overflow(wrap)
+priv fn lerp(a: u32, b: u32, t: u32) -> u32 {
+    let low = ((a & 0x00ff00ff) * (256 - t) + (b & 0x00ff00ff) * t) >> 8 & 0x00ff00ff
+    let high = (a >> 8 & 0x00ff00ff) * (256 - t) + (b >> 8 & 0x00ff00ff) * t & 0xff00ff00
+    low | high
+}

@@ -306,8 +306,9 @@ priv fn settle_attachment(mut b: Buffer, at: u64, depth: u32) {
     }
 }
 
-/// Kerning from a `kern` table, for fonts without GPOS kerning.
+/// Kerning from a `kern` table, for fonts without GPOS kerning. It is for the order glyphs are seen in.
 priv fn apply_kern_table(d: [u8], f: Face, mut b: Buffer) {
+    if b.is_rtl { b.glyphs.reverse() }
     let at = f.kern.at
     // Apple's version of the table has a 32-bit header.
     let is_apple = be32(d, at) == 0x00010000
@@ -318,9 +319,10 @@ priv fn apply_kern_table(d: [u8], f: Face, mut b: Buffer) {
         let format = if is_apple { be8(d, sub + 5) } else { be8(d, sub + 4) }
         let is_horizontal = if is_apple { be8(d, sub + 4) & 0xE0 == 0 } else { be8(d, sub + 5) & 5 == 1 }
         if format == 0 && is_horizontal { kern_pairs(d, f, mut b, if is_apple { sub + 8 } else { sub + 6 }) }
-        if length == 0 { return }
+        if length == 0 { break }
         sub += length
     }
+    if b.is_rtl { b.glyphs.reverse() }
 }
 
 priv fn kern_pairs(d: [u8], f: Face, mut b: Buffer, table: u64) {
@@ -329,7 +331,7 @@ priv fn kern_pairs(d: [u8], f: Face, mut b: Buffer, table: u64) {
     let use_ = Lookup { index: 0, mask: 1, props: CLASS_MARK }
     while at + 1 < b.glyphs.len() {
         let next = step(d, f, b, use_, at, true, false, true, .Any)
-        if next == NO_MATCH || b.glyphs[at].is_mark() {
+        if next == NO_MATCH {
             at += 1
             continue
         }

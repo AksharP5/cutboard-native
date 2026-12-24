@@ -1,0 +1,121 @@
+/// Documents inside pictures. Port of the text encoding and the SVG payload of `excalidraw/data/encode.ts`, and of
+/// `parseFileContents` of `data/blob.ts`.
+namespace render
+
+pub const EXCALIDRAW_MIME_TYPE: str = "application/vnd.excalidraw+json"
+
+@derive(Copy, Eq, Show)
+pub enum BadSceneImage {
+    /// A picture like any other ("Image doesn't contain scene").
+    NoScene
+    /// There is something in it that can't be read ("Error: cannot restore image").
+    Broken
+}
+
+/// `encode` as JSON: a compressed text, whose bytes are written as characters up to U+00FF. In Latin-1.
+fn encode_scene(text: str) -> Vec<u8> {
+    let packed = std.compress.deflate.deflate_zlib(std.bytes.of_str(text))
+    let hex: [u8] = "0123456789abcdef"
+    let out: Vec<u8> = Vec.with_capacity(packed.len() * 5 / 4 + 80)
+    out.push_bytes(std.bytes.of_str("{\"version\":\"1\",\"encoding\":\"bstring\",\"compressed\":true,\"encoded\":\""))
+    for c in packed {
+        let short: u8 = match c {
+            0x08 => 'b'
+            0x09 => 't'
+            0x0A => 'n'
+            0x0C => 'f'
+            0x0D => 'r'
+            '"' => '"'
+            '\\' => '\\'
+            _ => 0
+        }
+        if short != 0 {
+            out.push('\\')
+            out.push(short)
+        } else if c < 0x20 {
+            out.push_bytes(b"\\u00")
+            out.push(hex[(c >> 4).to_u64()])
+            out.push(hex[(c & 15).to_u64()])
+        } else { out.push(c) }
+    }
+    out.push_bytes(b"\"}")
+    out
+}
+
+/// `decode` of parsed JSON, or the JSON itself when it is a document (`encoded` came later).
+fn decode_scene(json: [u8], is_latin1: bool) -> str fails { BadSceneImage } {
+    let text = if is_latin1 { latin1_to_str(json) } else { std.text.from_utf8_lossy(json) }
+    let v = std.json.Value.parse(text) ?? fail BadSceneImage.Broken
+    let .Some(encoded) = v.get_view("encoded") else {
+        let is_document = if v.get_view("type") is .Some(ty) { ty.as_str() == .Some("excalidraw") } else { false }
+        if is_document { return text }
+        fail BadSceneImage.Broken
+    }
+    let encoding = if v.get_view("encoding") is .Some(x) { x.as_str() ?? "" } else { "" }
+    if encoding != "bstring" { fail BadSceneImage.Broken }
+    let bytes: Vec<u8> = []
+    for c in (encoded.as_str() ?? fail BadSceneImage.Broken).chars() { bytes.push((c & 0xFF).to_u8()) }
+    let is_compressed = if v.get_view("compressed") is .Some(x) { x.as_bool() ?? false } else { false }
+    if !is_compressed { return std.text.from_utf8_lossy(bytes) }
+    let options = std.compress.deflate.Options { max_out: MAX_DOCUMENT, ..std.compress.deflate.Options.default() }
+    let inflated = std.compress.deflate.inflate_zlib(bytes, options) catch { _ => fail BadSceneImage.Broken }
+    std.text.from_utf8_lossy(inflated)
+}
+
+priv const MAX_DOCUMENT: u64 = 1 << 31
+
+priv fn latin1_to_str(bytes: [u8]) -> str {
+    let out = ""
+    let from: u64 = 0
+    for i in 0..bytes.len() {
+        if bytes[i] < 0x80 { continue }
+        out.push(std.bytes.to_str(bytes[from..i]) ?? "")
+        out.push_scalar(bytes[i].to_u32())
+        from = i + 1
+    }
+    out.push(std.bytes.to_str(bytes[from..bytes.len()]) ?? "")
+    out
+}
+
+/// `encodeSvgBase64Payload`: what goes into an SVG's `metadata` element.
+fn encode_svg_payload(document: str) -> str {
+    let bytes = encode_scene(document)
+    let base64 = ""
+    std.enc.push_base64(mut base64, bytes, bytes.len(), .Standard)
+    "<!-- payload-type:$EXCALIDRAW_MIME_TYPE --><!-- payload-version:2 --><!-- payload-start -->$base64<!-- payload-end -->"
+}
+
+/// `decodeSvgBase64Payload`: the document in an SVG.
+pub fn read_svg_scene(svg: str) -> str fails { BadSceneImage } {
+    if !svg.contains("payload-type:$EXCALIDRAW_MIME_TYPE") { fail BadSceneImage.NoScene }
+    let start = (svg.find("<!-- payload-start -->") ?? fail BadSceneImage.NoScene) + 22
+    let length = svg[start..svg.len()].find("<!-- payload-end -->") ?? fail BadSceneImage.NoScene
+    let payload = model.js_trim(svg[start..start + length])
+    if payload == "" { fail BadSceneImage.NoScene }
+    let bytes = std.enc.base64_decode_vec(payload, .Standard) ?? fail BadSceneImage.Broken
+    // The first version had its JSON in UTF-8.
+    decode_scene(bytes, payload_version(svg) != "1")?
+}
+
+/// The digits of the first `<!-- payload-version:(\d+) -->`.
+priv fn payload_version(svg: str) -> str {
+    let from: u64 = 0
+    let marker = "<!-- payload-version:"
+    loop {
+        let found = svg[from..svg.len()].find(marker) ?? return "1"
+        let at = from + found + marker.len()
+        let end = at
+        let bytes = std.bytes.of_str(svg)
+        while end < bytes.len() && bytes[end] >= '0' && bytes[end] <= '9' { end += 1 }
+        if end > at && svg[end..svg.len()].starts_with(" -->") { return svg[at..end].clone() }
+        from = at
+    }
+}
+
+/// `parseFileContents`: the text of a document that may be inside a PNG or SVG. `model.read_file_contents` reads it.
+pub fn read_scene_file(bytes: [u8], mime_type: str) -> str fails { BadSceneImage } {
+    if mime_type == "image/png" { return read_png_scene(bytes)? }
+    let text = std.text.from_utf8_lossy(bytes)
+    if mime_type == "image/svg+xml" { return read_svg_scene(text)? }
+    text
+}
