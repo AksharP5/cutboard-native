@@ -1,0 +1,64 @@
+/// Port of `excalidraw/scene/scrollbars.ts`.
+namespace render
+
+pub const SCROLLBAR_MARGIN: f64 = 4.0
+pub const SCROLLBAR_WIDTH: f64 = 6.0
+
+/// In CSS pixels of the canvas. Dragging it by one scrolls the view by `delta_multiplier`.
+@derive(Copy, Eq, Show)
+pub struct ScrollBar { pub x: f64, pub y: f64, pub width: f64, pub height: f64, pub delta_multiplier: f64 }
+
+@derive(Copy, Eq, Show)
+pub struct ScrollBars { pub horizontal: Option<ScrollBar> = .None, pub vertical: Option<ScrollBar> = .None }
+
+/// `getScrollBars`: where the viewport is in the scene. `content` are the bounds of all elements.
+pub fn get_scroll_bars(content: geo.Bounds, width: f64, height: f64, scroll: geo.Point, zoom: f64, input: OverlayInput) -> ScrollBars {
+    let safe = input.safe_area
+    let shown_width = width / zoom
+    let shown_height = height / zoom
+    let x1 = -scroll.x + safe.left
+    let y1 = -scroll.y + safe.top
+    let x2 = x1 + shown_width - safe.right
+    let y2 = y1 + shown_height - safe.bottom
+    let all = geo.Bounds {
+        x1: std.num.min(content.x1, x1), y1: std.num.min(content.y1, y1), x2: std.num.max(content.x2, x2), y2: std.num.max(content.y2, y2)
+    }
+    let gap_x = std.num.max(SCROLLBAR_MARGIN * 2.0, safe.left + safe.right) + SCROLLBAR_WIDTH * 2.0
+    let gap_y = std.num.max(SCROLLBAR_MARGIN * 2.0, safe.top + safe.bottom) + SCROLLBAR_WIDTH * 2.0
+    let bar_width = width * (shown_width / all.width()) - gap_x
+    let bar_height = height * (shown_height / all.height()) - gap_y
+    let per_x = if all.width() > content.width() { all.width() * zoom / (bar_width + gap_x) } else { width / (bar_width + gap_x) }
+    let per_y = if all.height() > content.height() { all.height() * zoom / (bar_height + gap_y) } else { height / (bar_height + gap_y) }
+    let out = ScrollBars {}
+    if !(x1 == all.x1 && x2 == all.x2) {
+        out.horizontal = .Some(ScrollBar {
+            x: std.num.max(safe.left, SCROLLBAR_MARGIN) + SCROLLBAR_WIDTH + (x1 - all.x1) / all.width() * width
+            y: height - SCROLLBAR_WIDTH - std.num.max(SCROLLBAR_MARGIN, safe.bottom)
+            width: bar_width
+            height: SCROLLBAR_WIDTH
+            delta_multiplier: per_x
+        })
+    }
+    if !(y1 == all.y1 && y2 == all.y2) {
+        out.vertical = .Some(ScrollBar {
+            x: if input.is_rtl { std.num.max(safe.left, SCROLLBAR_MARGIN) } else { width - SCROLLBAR_WIDTH - std.num.max(safe.right, SCROLLBAR_MARGIN) }
+            y: std.num.max(safe.top, SCROLLBAR_MARGIN) + SCROLLBAR_WIDTH + (y1 - all.y1) / all.height() * height
+            width: SCROLLBAR_WIDTH
+            height: bar_height
+            delta_multiplier: per_y
+        })
+    }
+    out
+}
+
+/// `isOverScrollBars`, for one of them.
+pub fn ScrollBar.contains(b: ScrollBar, p: geo.Point) -> bool { b.x <= p.x && p.x <= b.x + b.width && b.y <= p.y && p.y <= b.y + b.height }
+
+fn draw_scroll_bars(mut ink: Ink, bars: ScrollBars, pen: Pen) {
+    for bar in [bars.horizontal, bars.vertical] {
+        let b = bar ?? continue
+        let edge = round_box(geo.Bounds { x1: b.x, y1: b.y, x2: b.x + b.width, y2: b.y + b.height }, SCROLLBAR_WIDTH / 2.0)
+        ink.fill(edge, pen.color("rgba(0,0,0,0.3)"))
+        ink.stroke(edge, raster.StrokeStyle { width: 1.0 }, pen.color("rgba(255,255,255,0.8)"))
+    }
+}

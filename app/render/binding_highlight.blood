@@ -1,0 +1,151 @@
+/// Port of the outlines around what an arrow would bind to, from `excalidraw/renderer/interactiveScene.ts`.
+namespace render
+
+struct HighlightOptions { mid_point: Option<geo.Point> = .None, is_inside: bool = false, is_angle_locked: bool = false }
+
+priv fn highlight_color(pen: Pen, alpha: f64) -> raster.Color {
+    (if pen.is_dark { raster.Color.rgb(104, 182, 240) } else { raster.Color.rgb(106, 189, 252) }).fade(alpha)
+}
+
+/// Clips to the frame `e` is in. False if it is in none.
+priv fn push_frame_clip(mut ink: Ink, e: model.Element, scene: model.Scene, pen: Pen) -> bool {
+    let id = e.frame_id ?? return false
+    let frame = scene.get(id) ?? return false
+    if !frame.is_frame_like() { return false }
+    let b = geo.Bounds { x1: frame.x - 1.0, y1: frame.y - 1.0, x2: frame.x + frame.width, y2: frame.y + frame.height }
+    ink.push_clip_rrect(b, model.FRAME_RADIUS / pen.zoom)
+    true
+}
+
+/// `traceEllipse`
+priv fn ellipse_outline(e: model.Element, grown: f64) -> geo.Path {
+    let p = geo.Path.new()
+    let center = geo.pt(e.x + e.width / 2.0, e.y + e.height / 2.0)
+    let rx = e.width / 2.0 + grown
+    let ry = e.height / 2.0 + grown
+    if shape.ellipse_wedge(e) is .Some(arc) {
+        p.move_to(center.x, center.y)
+        push_ellipse(mut p, center, rx, ry, arc.start, arc.sweep)
+    } else {
+        push_ellipse(mut p, center, rx, ry)
+    }
+    p.close()
+    p
+}
+
+/// The sides and corners of a shape, each a line of its own.
+priv fn draw_outline(mut ink: Ink, outline: shape.Outline, style: raster.StrokeStyle, color: raster.Color) {
+    for s in outline.lines { draw_line(mut ink, s.a, s.b, style, color) }
+    for c in outline.curves {
+        let p = geo.Path.new()
+        p.move_to(c.a.x, c.a.y)
+        p.cubic_to(c.b.x, c.b.y, c.c.x, c.c.y, c.d.x, c.d.y)
+        ink.stroke(p, style, color)
+    }
+}
+
+priv fn draw_shape_outline(mut ink: Ink, e: model.Element, scene: model.Scene, width: f64, grown: f64, color: raster.Color, pen: Pen) {
+    if e.is_frame_like() {
+        let b = geo.Bounds { x1: e.x, y1: e.y, x2: e.x + e.width, y2: e.y + e.height }
+        ink.stroke_rect(b, model.FRAME_RADIUS / pen.zoom, raster.StrokeStyle { width: model.FRAME_STROKE_WIDTH / pen.zoom }, color)
+        return
+    }
+    let style = raster.StrokeStyle { width: width / std.num.max(0.25, pen.zoom) }
+    ink.push(geo.Affine.rotation_about(e.angle, shape.element_center_point(e, scene)))
+    match e.ty {
+        .Ellipse => ink.stroke(ellipse_outline(e, grown), style, color)
+        .Diamond => draw_outline(mut ink, shape.deconstruct_diamond_element(e, grown), style, color)
+        _ => draw_outline(mut ink, shape.deconstruct_rectanguloid_element(e, grown), style, color)
+    }
+    ink.pop()
+}
+
+/// `renderBindingHighlightForBindableElement_simple`
+fn draw_binding_highlight(
+    mut ink: Ink, e: model.Element, how: HighlightOptions, scene: model.Scene, state: model.AppState, pointer: Option<geo.Point>, pen: Pen
+) {
+    let is_clipped = push_frame_clip(mut ink, e, scene, pen)
+    draw_shape_outline(mut ink, e, scene, geo.clamp(1.75, e.stroke_width, 4.0), 0.0, highlight_color(pen, 1.0), pen)
+    if state.is_midpoint_snapping_enabled && !state.grid_mode_enabled && !how.is_angle_locked && !how.is_inside && e.is_bindable() {
+        draw_midpoints(mut ink, e, how.mid_point, scene, state, pointer, pen)
+    }
+    if is_clipped { ink.pop_clip() }
+}
+
+/// The points in the middle of the sides that arrows snap to: all for an elbow arrow, else the one near the pointer.
+priv fn draw_midpoints(
+    mut ink: Ink, e: model.Element, snapped: Option<geo.Point>, scene: model.Scene, state: model.AppState, pointer: Option<geo.Point>, pen: Pen
+) {
+    let is_elbow = state.active_tool.ty is .Arrow && state.current_item_arrow_type is .Elbow
+    if state.selected_linear_element is .Some(editor) {
+        if live(scene, editor.element_id) is .Some(arrow) && arrow.is_elbow_arrow() { is_elbow = true }
+    }
+    if !is_elbow && pointer is .Some(p) {
+        if shape.hit_element_itself(p, e, scene, 0.0, .None, true) { return }
+    }
+    let radius = 4.0 / pen.zoom
+    let grey = css_color(if pen.is_dark { "rgba(237, 237, 237, 0.8)" } else { "rgba(65, 65, 65, 0.5)" })
+    if shape.get_all_midpoints(e, scene) is .Some(middles) {
+        let nearest: Option<geo.Point> = .None
+        if !is_elbow && pointer is .Some(p) {
+            for m in middles {
+                let best = nearest ?? m
+                nearest = .Some(if geo.point_distance(best, p) <= geo.point_distance(m, p) { best } else { m })
+            }
+            let reach = (shape.max_binding_distance_simple(pen.zoom) + e.stroke_width / 2.0) * 2.0
+            if geo.point_distance(nearest ?? p, p) > reach { nearest = .None }
+        }
+        for m in middles {
+            if !is_elbow && nearest != .Some(m) { continue }
+            if snapped is .Some(s) && geo.points_equal(m, s) { continue }
+            ink.circle(m, radius, .Some(grey), .None, 0.0)
+        }
+    }
+    if snapped is .Some(s) { ink.circle(s, radius, .Some(highlight_color(pen, 1.0)), .None, 0.0) }
+}
+
+/// `renderBindingHighlightForBindableElement_complex`: the outline fades while the pointer rests, until the arrow
+/// binds inside of the shape.
+fn draw_complex_binding_highlight(
+    mut ink: Ink, e: model.Element, scene: model.Scene, state: model.AppState, input: OverlayInput, pen: Pen
+) {
+    let is_counting = state.bind_mode is .Orbit && input.bind_countdown.is_some()
+    let elapsed = if is_counting { input.bind_countdown ?? 0.0 } else { model.BIND_MODE_TIMEOUT }
+    let remaining = (model.BIND_MODE_TIMEOUT - elapsed) / model.BIND_MODE_TIMEOUT
+    let opacity = geo.clamp(remaining, 0.0001, 1.0)
+    let grown = e.stroke_width / 2.0
+    let is_clipped = push_frame_clip(mut ink, e, scene, pen)
+    // Room around the midpoints is cleared, which must not reach the scene.
+    ink.push_layer(1.0, .SrcOver)
+    let alpha = if e.is_frame_like() { opacity } else { opacity / 2.0 }
+    draw_shape_outline(mut ink, e, scene, geo.clamp(2.5, e.stroke_width * 1.75, 4.0), grown, highlight_color(pen, alpha), pen)
+    if is_counting && elapsed <= model.BIND_MODE_TIMEOUT && !e.is_frame_like() {
+        let radius = 0.5 * (geo.js.min(e.width, e.height) / 2.0)
+        let center = geo.pt(e.x + e.width / 2.0, e.y + e.height / 2.0)
+        let ring = geo.Path.new()
+        push_ellipse(mut ring, center, radius, radius)
+        let style = raster.StrokeStyle {
+            width: 1.0 / pen.zoom, dash: [4.0 / pen.zoom, 4.0 / pen.zoom], dash_offset: -remaining * 10.0 / pen.zoom
+        }
+        ink.stroke(ring, style, pen.color("rgba(0, 0, 0, 0.2)"))
+        ink.circle(center, radius * (1.0 - opacity), .Some(pen.color("rgba(0, 0, 0, 0.04)")), .None, 0.0)
+        if state.is_midpoint_snapping_enabled && !state.grid_mode_enabled && !input.is_angle_locked {
+            draw_countdown_midpoints(mut ink, e, scene, opacity, pen)
+        }
+    }
+    ink.pop_layer()
+    if is_clipped { ink.pop_clip() }
+}
+
+priv fn draw_countdown_midpoints(mut ink: Ink, e: model.Element, scene: model.Scene, opacity: f64, pen: Pen) {
+    let whole = model.Element { ty: e.ty, x: e.x, y: e.y, width: e.width, height: e.height, angle: e.angle, roundness: e.roundness }
+    let middles = shape.get_all_midpoints(whole, scene) ?? return ()
+    let radius = 5.0 / pen.zoom
+    let room = radius + 5.0 / pen.zoom
+    ink.push_layer(1.0, .DestinationOut)
+    for m in middles {
+        ink.fill_rect(geo.Bounds { x1: m.x - room, y1: m.y - room, x2: m.x + room, y2: m.y + room }, raster.Color.BLACK)
+    }
+    ink.pop_layer()
+    for m in middles { ink.circle(m, radius, .Some(highlight_color(pen, opacity)), .None, 0.0) }
+}

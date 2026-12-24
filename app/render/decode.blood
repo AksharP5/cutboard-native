@@ -1,0 +1,61 @@
+/// Reading the files of image elements. Port of the decoding a browser does behind `new Image()`, and of the image
+/// parts of `excalidraw/data/blob.ts`.
+namespace render
+
+pub struct DecodedImage {
+    pub look: ImageLook
+    /// `naturalWidth` and `naturalHeight`.
+    pub width: f64
+    pub height: f64
+}
+
+pub enum ImageLook {
+    /// Drawn the same in dark mode.
+    Photo(raster.Pixels)
+    /// An SVG, sharp at any zoom, and how it looks under the dark mode filter.
+    Drawing { light: raster.List, dark: raster.List }
+    /// An SVG that took pixels to draw, and the same in dark mode.
+    Baked { light: raster.Pixels, dark: raster.Pixels }
+}
+
+@derive(Copy, Eq, Show)
+pub enum BadImage {
+    /// A format there is no decoder for.
+    Unsupported
+    /// Broken, or larger than the decoder allows.
+    Unreadable
+}
+
+/// SVGs that need pixels are baked at this size or, if they are larger, at their own.
+priv const BAKED_SIZE: f64 = 2048.0
+
+/// Drawings with more steps than this are baked too, so that things moving over them don't get slow.
+priv const LONGEST_DRAWING: u64 = 4000
+
+/// Reads the bytes of a file into a picture. The type may be wrong: like browsers, this looks at the content.
+pub fn decode_image(bytes: [u8], mime_type: str, mut fonts: typeface.Fonts) -> DecodedImage needs { std.tasks.Tasks } fails { BadImage } {
+    if mime_type == "image/svg+xml" { return decode_svg(bytes, mut fonts)? }
+    let pixels = decode_pixels(bytes)?
+    DecodedImage { width: pixels.width.to_f64(), height: pixels.height.to_f64(), look: .Photo(pixels) }
+}
+
+priv fn decode_svg(bytes: [u8], mut fonts: typeface.Fonts) -> DecodedImage needs { std.tasks.Tasks } fails { BadImage } {
+    let light = SvgPainter { doc: SvgDocument.parse(bytes) ?? fail BadImage.Unreadable, is_dark: false }
+    let dark = SvgPainter { doc: SvgDocument.parse(bytes) ?? fail BadImage.Unreadable, is_dark: true }
+    let (width, height) = light.doc.size()
+    let k = geo.js.max(1.0, BAKED_SIZE / geo.js.max(width, height))
+    let day = light.draw_all(mut fonts, k)
+    let night = dark.draw_all(mut fonts, k)
+    if !light.has_images && day.len() <= LONGEST_DRAWING { return DecodedImage { width, height, look: .Drawing { light: day, dark: night } } }
+    k = geo.js.min(k, 8192.0 / geo.js.max(width, height))
+    let w = geo.js.max(1.0, geo.js.round(width * k)).to_u32()
+    let h = geo.js.max(1.0, geo.js.round(height * k)).to_u32()
+    let view = geo.Affine.scaling(w.to_f64() / width, h.to_f64() / height)
+    DecodedImage { width, height, look: .Baked { light: light.bake(day, view, w, h, fonts), dark: dark.bake(night, view, w, h, fonts) } }
+}
+
+/// The pixels of any format but SVG.
+fn decode_pixels(bytes: [u8]) -> raster.Pixels fails { BadImage } {
+    let read = read_upright(bytes)?
+    raster.Pixels.from_straight(read.w, read.h, read.pixels)
+}

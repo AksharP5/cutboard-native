@@ -1,0 +1,82 @@
+/// The scenes of `oracle/render-pixels.ts`, drawn here and by upstream's renderer in Chromium.
+namespace render
+
+struct PictureCase { name: str, scene: model.Scene, images: ImageCache, state: model.AppState, over: OverlayInput, has_overlay: bool, dpr: f64, picture: Vec<u8> }
+
+fn read_files(files: model.Files, mut fonts: typeface.Fonts) -> ImageCache needs { std.tasks.Tasks } {
+    let images = ImageCache.new()
+    for file in files.by_id.values_view() {
+        try { images.insert(file.id, decode_image(file.bytes, file.mime_type, mut fonts)?) } catch { BadImage.Unsupported | BadImage.Unreadable => {} }
+    }
+    images
+}
+
+fn load_pictures(mut fonts: typeface.Fonts) -> Vec<PictureCase>
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, std.json.Bad, model.InvalidFile }
+{
+    let source: str = std.sys.Fs.read_text("app/render/fixtures/pictures.json")?
+    let cases = std.json.Cursor.new(source)
+    let out: Vec<PictureCase> = []
+    while cases.next_elem()? is .Some(c) {
+        let name = c.field("name")?.as_str()?
+        let doc = model.read_document(std.bytes.to_str(c.field("doc")?.raw()?) ?? "")?
+        let v = std.json.Value.parse(std.bytes.to_str(c.field("view")?.raw()?) ?? "")?
+        let png = c.field("picture")?.as_str()?
+        let OverlayCase { state, over } = read_view(v)
+        out.push(PictureCase {
+            name
+            images: read_files(doc.files, mut fonts)
+            scene: model.Scene.new(doc.elements)
+            state
+            over
+            has_overlay: v.get_view("overlay").is_some()
+            dpr: if v.get_view("dpr") is .Some(dpr) { dpr.as_f64() ?? 1.0 } else { 1.0 }
+            picture: std.enc.base64_decode_vec(png, .Standard) ?? []
+        })
+    }
+    out
+}
+
+/// The mean difference of the channels, and how many pixels per thousand are off by more than 48.
+priv fn difference(a: [u8], b: [u8]) -> (f64, f64) {
+    let sum: u64 = 0
+    let far: u64 = 0
+    for i in 0..a.len() / 4 {
+        let most: i32 = 0
+        for k in 0..3 {
+            let d = a[i * 4 + k].to_i32() - b[i * 4 + k].to_i32()
+            most = std.num.max(most, if d < 0 { -d } else { d })
+        }
+        sum += most.to_u64()
+        if most > 48 { far += 1 }
+    }
+    let pixels = (a.len() / 4).to_f64()
+    (sum.to_f64() / pixels, far.to_f64() * 1000.0 / pixels)
+}
+
+test "scenes look as upstream draws them" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let fonts = typeface.Fonts.open("assets/fonts/bundled.ttc")?
+        defer fonts.close()
+        let wrong: Vec<str> = []
+        let count: u64 = 0
+        let cases = load_pictures(mut fonts)?
+        for c in mut cases {
+            let canvas = Canvas.new()
+            let input = SceneInput { dpr: c.dpr, location: "", clock: shape.LocalTime { now: 1.8e12 } }
+            let images = std.mem.replace(mut c.images, ImageCache.new())
+            let _ = canvas.paint(c.scene, c.state, input, c.over, mut fonts, mut images)
+            let theirs = image.decode(c.picture, image.Caps.default())?
+            let ours = if c.has_overlay { canvas.frame.to_straight() } else { canvas.picture.to_straight() }
+            assert ours.len() == theirs.pixels.len()
+            let (mean, far) = difference(ours, theirs.pixels)
+            let is_exact = c.name.starts_with("text") || c.name.starts_with("sticky") || c.name.starts_with("grid")
+            let (most_mean, most_far) = if is_exact { (0.5f64, 3.0f64) } else if c.name.starts_with("svg") { (3.0f64, 3.0f64) } else if c.has_overlay { (0.7f64, 6.0f64) } else { (4.5f64, 10.0f64) }
+            if mean > most_mean || far > most_far { wrong.push("${c.name}: mean $mean, far $far") }
+            count += 1
+        }
+        for line in wrong { std.sys.Stdio.write_out("$line\n")? }
+        assert wrong.is_empty()
+        assert count == 111
+    }
+}

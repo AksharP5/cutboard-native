@@ -1,0 +1,87 @@
+/// The parts of the screen that must be drawn again, collected as tiles so that hundreds of moved elements cost no
+/// more to hand over than one.
+namespace render
+
+priv const TILE: i32 = 32
+
+/// Coordinates are device pixels of the canvas.
+pub struct Damage {
+    priv width: i32 = 0
+    priv height: i32 = 0
+    priv columns: u64 = 0
+    priv rows: u64 = 0
+    priv tiles: Vec<bool> = []
+    priv is_dirty: bool = false
+    /// What `finish` found, without overlaps.
+    pub rects: Vec<raster.IntRect> = []
+}
+
+/// Starts over for a canvas of this size.
+pub fn Damage.reset(mut d: Damage, width: u32, height: u32) {
+    let w = width.to_i32()
+    let h = height.to_i32()
+    d.rects.clear()
+    if w != d.width || h != d.height {
+        d.width = w
+        d.height = h
+        d.columns = ((w + TILE - 1) / TILE).to_u64()
+        d.rows = ((h + TILE - 1) / TILE).to_u64()
+        d.tiles = Vec.filled(d.columns * d.rows, false)
+        d.is_dirty = false
+    }
+    if !d.is_dirty { return }
+    for i in 0..d.tiles.len() { d.tiles[i] = false }
+    d.is_dirty = false
+}
+
+pub fn Damage.add(mut d: Damage, r: raster.IntRect) {
+    let r = r.intersect(raster.IntRect.new(0, 0, d.width, d.height))
+    if r.is_empty() { return }
+    d.is_dirty = true
+    let left = (r.x / TILE).to_u64()
+    let right = ((r.x + r.w - 1) / TILE).to_u64()
+    for row in (r.y / TILE).to_u64()..=((r.y + r.h - 1) / TILE).to_u64() {
+        for column in left..=right { d.tiles[row * d.columns + column] = true }
+    }
+}
+
+/// Adds a box of world pixels, `scroll` being where the world's origin is.
+pub fn Damage.add_world(mut d: Damage, b: geo.Bounds, scroll: geo.Point) {
+    d.add(raster.IntRect.covering(b.translate(scroll.x, scroll.y)))
+}
+
+pub fn Damage.add_all(mut d: Damage) { d.add(raster.IntRect.new(0, 0, d.width, d.height)) }
+
+/// Fills `rects` with the damaged tiles, joined into runs and runs of the same extent into blocks.
+pub fn Damage.finish(mut d: Damage) {
+    d.rects.clear()
+    if !d.is_dirty { return }
+    let above: u64 = 0
+    for row in 0..d.rows {
+        let from = d.rects.len()
+        let y = row.to_i32() * TILE
+        let h = std.num.min(TILE, d.height - y)
+        let column: u64 = 0
+        while column < d.columns {
+            if !d.tiles[row * d.columns + column] {
+                column += 1
+                continue
+            }
+            let start = column
+            while column < d.columns && d.tiles[row * d.columns + column] { column += 1 }
+            let x = start.to_i32() * TILE
+            let w = std.num.min(column.to_i32() * TILE, d.width) - x
+            // Blocks that reach down to this row were moved to the end of the list by the row above.
+            let joined = false
+            for i in above..from {
+                if d.rects[i].x == x && d.rects[i].w == w && d.rects[i].y + d.rects[i].h == y {
+                    d.rects[i].h += h
+                    joined = true
+                    break
+                }
+            }
+            if !joined { d.rects.push(raster.IntRect.new(x, y, w, h)) }
+        }
+        while above < d.rects.len() && d.rects[above].y + d.rects[above].h < y { above += 1 }
+    }
+}
