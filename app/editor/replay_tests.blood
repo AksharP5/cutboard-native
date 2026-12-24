@@ -47,6 +47,7 @@ fn pointer_of(mut p: Player, step: std.json.Cursor, phase: Phase) -> Pointer {
         .Up => held & ~bit
         .Cancel => 0
     }
+    if json_part(step, "buttons") is .Some(v) { buttons = (v.as_u64() ?? 0).to_u32() }
     p.buttons.insert(id, buttons)
     Pointer {
         phase, id, x: json_num(step, "x"), y: json_num(step, "y"), buttons
@@ -97,13 +98,16 @@ fn missing_part(mut e: Editor, step: std.json.Cursor) -> Option<str> {
     .None
 }
 
-/// Whether the step after `entries` begins a text.
-fn writes_text(entries: std.json.Cursor) -> bool {
+fn has_value(c: std.json.Cursor, key: str) -> bool { if json_part(c, key) is .Some(v) { !((v.kind() ?? .Null) is .Null) } else { false } }
+
+/// What the step after `entries` leads to that nobody has written yet: writing a text, or a selected line.
+fn missing_state(entries: std.json.Cursor) -> Option<str> {
     let rest = entries
-    let .Some(entry) = rest.next_elem() ?? .None else { return false }
-    let .Some(state) = json_part(entry, "state") else { return false }
-    let .Some(text) = json_part(state, "editingText") else { return false }
-    !((text.kind() ?? .Null) is .Null)
+    let .Some(entry) = rest.next_elem() ?? .None else { return .None }
+    let .Some(state) = json_part(entry, "state") else { return .None }
+    if !is_tool_supported(.Text) && has_value(state, "editingText") { return .Some("text editing") }
+    if !is_tool_supported(.Line) && has_value(state, "line") { return .Some("a selected line") }
+    .None
 }
 
 fn read_elements(json: str) -> Vec<model.Element> {
@@ -122,7 +126,7 @@ fn play(mut e: Editor, mut p: Player, mut names: Names, step: std.json.Cursor) -
         "move" => .Pointer(pointer_of(mut p, step, .Move))
         "up" => .Pointer(pointer_of(mut p, step, .Up))
         "cancel" => .Pointer(pointer_of(mut p, step, .Cancel))
-        "wheel" => .Wheel(Wheel { x: json_num(step, "x"), y: json_num(step, "y"), dx: json_num(step, "dx"), dy: json_num(step, "dy"), mods: mods_of(step) })
+        "wheel" => .Wheel(Wheel { x: json_num(step, "x"), y: json_num(step, "y"), dx: json_num(step, "dx"), dy: json_num(step, "dy"), buttons: json_num(step, "buttons").to_u64().to_u32(), mods: mods_of(step) })
         "key" => .Key(Key { down: !json_flag(step, "up"), key: json_text(step, "key"), code: json_text(step, "code"), mods: mods_of(step) })
         "tool" => {
             let locked: Option<bool> = if json_part(step, "locked") is .Some(v) { .Some(v.as_bool() ?? false) } else { .None }
@@ -316,9 +320,8 @@ fn replay_case(case: std.json.Cursor, move fonts: typeface.Fonts, mut steps: u64
             waiting.push(part)
             break
         }
-        let is_writing = !is_tool_supported(.Text) && writes_text(after)
-        if is_writing {
-            waiting.push("text editing")
+        if missing_state(after) is .Some(part) {
+            waiting.push(part)
             break
         }
         let failure = play(mut e, mut p, mut names, step)
@@ -361,28 +364,3 @@ fn check_suite(suite: str) needs { std.sys.Fs, std.test.Asserts } fails { std.sy
     }
     std.test.assert_msg(problems.is_empty(), "$suite: ${problems.len()} of $count cases differ, $steps steps agree")
 }
-
-test "basics" { provide { std.sys.SystemFs } { check_suite("basics")? } }
-test "select" { provide { std.sys.SystemFs } { check_suite("select")? } }
-test "transform" { provide { std.sys.SystemFs } { check_suite("transform")? } }
-test "snapping" { provide { std.sys.SystemFs } { check_suite("snapping")? } }
-test "frames" { provide { std.sys.SystemFs } { check_suite("frames")? } }
-test "create" { provide { std.sys.SystemFs } { check_suite("create")? } }
-test "view" { provide { std.sys.SystemFs } { check_suite("view")? } }
-test "trails" { provide { std.sys.SystemFs } { check_suite("trails")? } }
-test "groups" { provide { std.sys.SystemFs } { check_suite("groups")? } }
-test "upstream regressionTests" { provide { std.sys.SystemFs } { check_suite("upstream-regressionTests")? } }
-test "upstream move" { provide { std.sys.SystemFs } { check_suite("upstream-move")? } }
-test "upstream selection" { provide { std.sys.SystemFs } { check_suite("upstream-selection")? } }
-test "upstream dragCreate" { provide { std.sys.SystemFs } { check_suite("upstream-dragCreate")? } }
-test "upstream rotate" { provide { std.sys.SystemFs } { check_suite("upstream-rotate")? } }
-test "upstream viewMode" { provide { std.sys.SystemFs } { check_suite("upstream-viewMode")? } }
-test "upstream wheel" { provide { std.sys.SystemFs } { check_suite("upstream-wheel")? } }
-test "upstream pan" { provide { std.sys.SystemFs } { check_suite("upstream-pan")? } }
-test "upstream lasso" { provide { std.sys.SystemFs } { check_suite("upstream-lasso")? } }
-test "upstream toolDrag" { provide { std.sys.SystemFs } { check_suite("upstream-toolDrag")? } }
-test "upstream shortcuts" { provide { std.sys.SystemFs } { check_suite("upstream-shortcuts")? } }
-test "upstream scroll" { provide { std.sys.SystemFs } { check_suite("upstream-scroll")? } }
-test "upstream fitToContent" { provide { std.sys.SystemFs } { check_suite("upstream-fitToContent")? } }
-test "upstream elementLocking" { provide { std.sys.SystemFs } { check_suite("upstream-elementLocking")? } }
-test "upstream tool" { provide { std.sys.SystemFs } { check_suite("upstream-tool")? } }

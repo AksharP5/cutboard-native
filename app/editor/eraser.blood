@@ -12,6 +12,9 @@ priv const ERASER_TRAIL: sketch.LaserOptions = sketch.LaserOptions {
     streamline: 0.2, size: 5.0, keep_head: true, size_mapping: .Decay { time: 200.0, length: 10.0 }
 }
 
+/// How far from its box a stroke is still looked at.
+priv const FREEDRAW_THRESHOLD: f64 = 15.0
+
 /// How close to the outline of a stroke counts, in the scene and in screen pixels.
 priv const FREEDRAW_REACH: f64 = 2.25
 priv const FREEDRAW_SCREEN_REACH: f64 = 5.0
@@ -33,14 +36,12 @@ priv fn erase_to(mut e: Editor, at: geo.Point, restores: bool) {
     e.trails.eraser.trail.add_point(at.x, at.y, e.now)
     let .Some((to, from)) = last_two_points(e.trails.eraser.trail) else { return }
     let segment = geo.line_segment(to, from)
-    let visible = e.take_visible()
-    for i in visible {
+    for i in e.visible_near(geo.Bounds.of_points([to, from]), FREEDRAW_THRESHOLD * 2.0) {
         if e.scene.elements[i].locked { continue }
         if e.pending_erasure.contains(e.scene.elements[i].id) != restores { continue }
         if !eraser_touches(mut e, segment, i) { continue }
         mark_for_erasure(mut e, i, !restores)
     }
-    e.trails.visible = move visible
 }
 
 priv fn last_two_points(trail: sketch.AnimatedTrail) -> Option<(geo.Point, geo.Point)> {
@@ -75,7 +76,7 @@ priv fn mark_for_erasure(mut e: Editor, i: u64, marked: bool) {
 priv fn eraser_touches(mut e: Editor, segment: geo.LineSegment, i: u64) -> bool {
     let is_freedraw = e.scene.elements[i].ty is .Freedraw
     // Grown by the stroke on both sides. Most of what is in view is nowhere near.
-    let threshold = if is_freedraw { 15.0 } else { e.scene.elements[i].stroke_width / 2.0 }
+    let threshold = if is_freedraw { FREEDRAW_THRESHOLD } else { e.scene.elements[i].stroke_width / 2.0 }
     let reach = geo.Bounds {
         x1: geo.js.min(segment.a.x, segment.b.x) - threshold
         y1: geo.js.min(segment.a.y, segment.b.y) - threshold

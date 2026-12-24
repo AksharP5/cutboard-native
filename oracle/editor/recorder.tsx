@@ -27,6 +27,8 @@ type PointerOptions = {
   id?: number;
   mods?: Mods;
   pressure?: number;
+  /** What is held, where the buttons that went down and up before do not tell. */
+  buttons?: number;
   /** 2 for the second press of a double click; the browser then says so after the release */
   clicks?: number;
   wait?: number;
@@ -216,8 +218,11 @@ export class Recorder {
     this.after.push(entry);
   }
 
-  /** `play` runs as one update of React, unless it fires events: React sees each of those before the next, as in the browser. */
-  private async step(step: Step, play: () => void, isEvents = false) {
+  /**
+   * Lets time pass, does something to the app, and writes both down. The way to add a kind of step. What it does runs as
+   * one update of React, unless it fires events: React sees each of those before the next, as in the browser.
+   */
+  async step(step: Step, play: () => void, isEvents = false) {
     const { wait } = step;
     if (wait) await act(async () => { await vi.advanceTimersByTimeAsync(wait); });
     if (isEvents) play();
@@ -240,7 +245,7 @@ export class Recorder {
     const { button = 0, device = "mouse", id = 1, mods, pressure, clicks = 1 } = options;
     const bits = this.buttons.get(id) ?? 0;
     const bit = BUTTON_BITS[button]!;
-    const buttons = phase === "down" ? bits | bit : phase === "move" ? bits : phase === "up" ? bits & ~bit : 0;
+    const buttons = options.buttons ?? (phase === "down" ? bits | bit : phase === "move" ? bits : phase === "up" ? bits & ~bit : 0);
     this.buttons.set(id, buttons);
     const event = {
       clientX: x, clientY: y, pointerType: device, pointerId: id, buttons, pressure: pressure ?? (buttons ? 0.5 : 0),
@@ -253,6 +258,8 @@ export class Recorder {
     return () => {
       if (phase === "down") {
         this.clicks = clicks;
+        // A mouse is always moved to where it is pressed.
+        if (device !== "touch") Object.assign(h.app.viewport.lastPosition, { x, y });
         fireEvent.pointerDown(canvas, event);
         if (device === "touch") fireEvent.touchStart(canvas, { touches: this.touches(touch), changedTouches: [touch], targetTouches: this.touches(touch) });
         // Linux and macOS ask for the menu with the press.
@@ -317,9 +324,9 @@ export class Recorder {
     await this.up(...points.at(-1)!, rest);
   }
 
-  wheel(x: number, y: number, dx: number, dy: number, options: { mods?: Mods; wait?: number } = {}) {
+  wheel(x: number, y: number, dx: number, dy: number, options: { mods?: Mods; buttons?: number; wait?: number } = {}) {
     return this.step({ do: "wheel", x, y, dx, dy, ...options }, () => {
-      fireEvent.wheel(this.canvas, { clientX: x, clientY: y, deltaX: dx, deltaY: dy, ...held(options.mods) });
+      fireEvent.wheel(this.canvas, { clientX: x, clientY: y, deltaX: dx, deltaY: dy, buttons: options.buttons ?? 0, ...held(options.mods) });
     });
   }
 

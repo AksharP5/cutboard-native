@@ -21,6 +21,9 @@ const out = process.env.REPLAY_OUT!;
 const suite = process.env.REPLAY_UPSTREAM!;
 const only = process.env.REPLAY_CASE;
 
+/** Tools and settings that a host page forces on the editor, which this one does not have, and what React batches. */
+const SKIPPED = ["props.activeTool", "custom tool", "in the same React flush"];
+
 /** The state that `patch_state` in `replay_state_tests.blood` can set. */
 const PATCHABLE = [
   "selectedElementIds", "previousSelectedElementIds", "selectedGroupIds", "editingGroupId", "croppingElementId", "editingFrame",
@@ -45,6 +48,7 @@ let before = [0, 0];
 /** The test is somewhere a script cannot follow. */
 let isLost = false;
 let nested = 0;
+let isRightDown = false;
 
 /** By the clock and by the time that events carry, which some tests set. */
 const clocks = () => [performance.now(), new Event("time").timeStamp];
@@ -62,6 +66,7 @@ const patchNow = () => {
 const finish = () => {
   if (current && recorder?.steps.length) recorded.push({ ...current, steps: recorder.steps, after: recorder.after });
   current = recorder = app = null;
+  isRightDown = false;
 };
 
 /** Starts a case when the test has a new editor, and writes down what it changed since the last event. */
@@ -70,7 +75,7 @@ const catchUp = () => {
     finish();
     const name = expect.getState().currentTestName!;
     app = h.app;
-    isLost = Boolean(only && !name.includes(only)) || !h.app.isInteractionEnabled();
+    isLost = Boolean(only && !name.includes(only)) || SKIPPED.some(part => name.includes(part)) || !h.app.isInteractionEnabled();
     if (isLost) return;
     recorder = new Recorder();
     stateThen = {};
@@ -129,10 +134,11 @@ const original = { ...fireEvent };
 for (const [name, phase] of [["pointerDown", "down"], ["pointerMove", "move"], ["pointerUp", "up"], ["pointerCancel", "cancel"]] as const) {
   fireEvent[name] = ((target: Element, event: any = {}) => {
     if (nested || !isCanvas(target)) return nested ? original[name](target, event) : played(null, () => original[name](target, event));
-    const { clientX: x = 0, clientY: y = 0, pointerType, pointerId, button } = event;
+    const { clientX: x = 0, clientY: y = 0, pointerType, pointerId, button, buttons } = event;
+    if (button === 2) isRightDown = phase === "down";
     const options = {
       ...(button > 0 && { button }), ...(pointerType && pointerType !== "mouse" && { device: pointerType }),
-      ...(pointerId > 1 && { id: pointerId }), mods: modsOf(event),
+      ...(pointerId > 1 && { id: pointerId }), ...(buttons !== undefined && { buttons }), mods: modsOf(event),
     };
     played({ do: phase, x, y, ...options }, () => (recorder ?? new Recorder()).pointerEvents(phase, x, y, options)());
     return true;
@@ -153,13 +159,15 @@ fireEvent.doubleClick = ((target: Element, event: any = {}) => {
 }) as any;
 fireEvent.contextMenu = ((target: Element, event: any = {}) => {
   if (nested || !isCanvas(target)) return original.contextMenu(target, event);
-  fireEvent.pointerDown(target, { ...event, button: 2 });
-  return fireEvent.pointerUp(target, { ...event, button: 2 });
+  // The press has asked for the menu already.
+  if (isRightDown) return true;
+  fireEvent.pointerDown(target, { ...event, button: 2, buttons: 2 });
+  return fireEvent.pointerUp(target, { ...event, button: 2, buttons: 0 });
 }) as any;
 fireEvent.wheel = ((target: Element, event: any = {}) => {
   if (nested) return original.wheel(target, event);
-  const { clientX: x = 0, clientY: y = 0, deltaX: dx = 0, deltaY: dy = 0, deltaMode } = event;
-  played(isCanvas(target) && !deltaMode ? { do: "wheel", x, y, dx, dy, mods: modsOf(event) } : null, () => { original.wheel(target, event); });
+  const { clientX: x = 0, clientY: y = 0, deltaX: dx = 0, deltaY: dy = 0, deltaMode, buttons } = event;
+  played(isCanvas(target) && !deltaMode ? { do: "wheel", x, y, dx, dy, buttons, mods: modsOf(event) } : null, () => { original.wheel(target, event); });
   return true;
 }) as any;
 for (const name of ["keyDown", "keyUp"] as const) {
