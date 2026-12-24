@@ -1,0 +1,160 @@
+/// What a quadrant chart says, and reading it from tokens. Port of Pele's `diagrams/quadrant/db.ts` and `parser.ts`.
+namespace mermaid
+
+struct QuadrantText { text: str, markdown: bool = false }
+
+/// What a point's own style, or its class, sets.
+struct PointStyle { radius: Option<f64> = .None, color: str = "", stroke_color: str = "", stroke_width: str = "" }
+
+/// `x` and `y` are from 0 to 1, from the bottom left.
+struct QuadrantPoint { x: f64, y: f64, text: QuadrantText, class_name: str, style: PointStyle }
+
+struct QuadrantDb {
+    title: str = ""
+    acc: Accessible = Accessible {}
+    /// Quadrants 1 to 4: top right, top left, bottom left, bottom right.
+    quadrants: Vec<Option<QuadrantText>> = [.None, .None, .None, .None]
+    x_left: Option<QuadrantText> = .None
+    x_right: Option<QuadrantText> = .None
+    y_bottom: Option<QuadrantText> = .None
+    y_top: Option<QuadrantText> = .None
+    points: Vec<QuadrantPoint> = []
+    classes: Map<str, PointStyle> = Map.new()
+}
+
+/// The first two parts of `style.trim().split(/\s*:\s*/)`.
+priv fn point_declaration(style: str) -> (str, str) {
+    let parts = split(trim(style), ":")
+    if parts.len() == 1 { return (parts[0].clone(), "undefined") }
+    (trim_end(parts[0]), if parts.len() == 2 { trim_start(parts[1]) } else { trim(parts[1]) })
+}
+
+/// `parseStyles`.
+priv fn parse_point_styles(styles: [str]) -> PointStyle fails { Fault } {
+    let out = PointStyle {}
+    for style in styles {
+        let (key, value) = point_declaration(style)
+        let (pattern, kind) = match key {
+            "radius" => ("^\\d+$$", "number")
+            "color" | "stroke-color" => ("^#?([\\dA-Fa-f]{6}|[\\dA-Fa-f]{3})$$", "hex code")
+            "stroke-width" => ("^\\d+px$$", "number of pixels (eg. 10px)")
+            _ => fail plain_fault("style named $key is not supported.", .Semantic)
+        }
+        if !rx(pattern).test(value) { fail plain_fault("value for $key $value is invalid, please use a valid $kind", .Semantic) }
+        match key {
+            "radius" => out.radius = .Some(to_number(value))
+            "color" => out.color = value
+            "stroke-color" => out.stroke_color = value
+            _ => out.stroke_width = value
+        }
+    }
+    out
+}
+
+struct QuadrantParser { r: MarkReader, db: QuadrantDb }
+
+const QUADRANT_WORDS: str = " PUNCTUATION AMP NUM ALPHA COMMA PLUS EQUALS MULT DOT BRKT UNDERSCORE UNICODE_TEXT "
+const QUADRANT_IDS: str = " ALPHA NUM MINUS COMMA COLON AMP BRKT MULT UNICODE_TEXT "
+const QUADRANT_STYLES: str = " ALPHA NUM COLON SPACE BRKT MINUS "
+const QUADRANT_LINE_ENDS: str = " NEWLINE SEMI EOF "
+
+/// Whether the next token is one of a list, in which spaces stand around every name.
+fn MarkReader.sees_any(r: MarkReader, names: str) -> bool { names.contains(" ${r.marks[r.i].name} ") }
+
+/// The texts of the tokens on from here that a list has.
+fn MarkReader.join_any(mut r: MarkReader, names: str) -> str {
+    let out = ""
+    while r.sees_any(names) { out.push(r.next()) }
+    out
+}
+
+fn QuadrantParser.sees_text(p: QuadrantParser) -> bool { p.r.sees("STR") || p.r.sees("MD_STR") || p.r.sees_any(QUADRANT_WORDS) }
+
+fn QuadrantParser.text(mut p: QuadrantParser) -> QuadrantText fails { Fault } {
+    if !p.sees_text() { fail p.r.wrong("'STR', 'MD_STR', 'ALPHA', 'NUM', 'UNICODE_TEXT', 'PUNCTUATION'") }
+    let markdown = p.r.sees("MD_STR")
+    let first = p.r.next()
+    QuadrantText { text: "$first${p.r.join_any("${QUADRANT_WORDS}SPACE MINUS ")}", markdown }
+}
+
+/// A text as it is kept, without the spaces around it.
+fn QuadrantText.trimmed(t: QuadrantText) -> QuadrantText { QuadrantText { text: trim(t.text), markdown: t.markdown } }
+
+fn QuadrantParser.styles(mut p: QuadrantParser) -> Vec<str> fails { Fault } {
+    let out: Vec<str> = []
+    while true {
+        if !p.r.sees_any(QUADRANT_STYLES) { fail p.r.wrong("'ALPHA', 'NUM', 'COLON', 'SPACE', 'BRKT', 'MINUS'") }
+        out.push(trim(p.r.join_any(QUADRANT_STYLES)))
+        if !p.r.eat("COMMA") { break }
+    }
+    out
+}
+
+fn QuadrantParser.axis(mut p: QuadrantParser, across: bool) fails { Fault } {
+    let from = p.text()?
+    let to: Option<QuadrantText> = .None
+    if p.r.eat("AXIS-TEXT-DELIMITER") { if p.sees_text() { to = .Some(p.text()?.trimmed()) } else { from.text.push(" ⟶ ") } }
+    if across { p.db.x_left = .Some(from.trimmed()) } else { p.db.y_bottom = .Some(from.trimmed()) }
+    if to is .None { return }
+    if across { p.db.x_right = to } else { p.db.y_top = to }
+}
+
+fn QuadrantParser.statement(mut p: QuadrantParser) fails { Fault } {
+    let name = p.r.name()
+    match name {
+        "CLASSDEF" => {
+            p.r.i += 1
+            p.r.take("SPACE")?
+            if !p.r.sees_any(QUADRANT_IDS) { fail p.r.wrong("'ALPHA', 'NUM', 'UNICODE_TEXT'") }
+            let id = p.r.join_any(QUADRANT_IDS)
+            p.r.take("SPACE")?
+            let styles = p.styles()?
+            p.db.classes.insert(id, parse_point_styles(styles)?)
+        }
+        "X-AXIS" | "Y-AXIS" => {
+            p.r.i += 1
+            p.axis(name == "X-AXIS")?
+        }
+        "QUADRANT_1" | "QUADRANT_2" | "QUADRANT_3" | "QUADRANT_4" => {
+            p.r.i += 1
+            let text = p.text()?
+            p.db.quadrants[at(name, 9).to_u64() - '1'] = .Some(text.trimmed())
+        }
+        "title" => {
+            p.r.i += 1
+            p.db.title = trim(p.r.take("title_value")?)
+        }
+        "acc_title" => {
+            p.r.i += 1
+            p.db.acc.title = trim(p.r.take("acc_title_value")?)
+        }
+        "acc_descr" => {
+            p.r.i += 1
+            set_accessible_descr(mut p.db.acc, trim(p.r.take("acc_descr_value")?))
+        }
+        "acc_descr_multiline_value" => set_accessible_descr(mut p.db.acc, trim(p.r.next()))
+        _ => {
+            if !p.sees_text() { return }
+            let label = p.text()?
+            let class_name = if p.r.sees("class_name") { p.r.next() } else { "" }
+            p.r.take("point_start")?
+            let x = to_number(p.r.take("point_x")?)
+            let y = to_number(p.r.take("point_y")?)
+            let styles: Vec<str> = if p.r.sees_any(QUADRANT_STYLES) { p.styles()? } else { [] }
+            p.db.points.push(QuadrantPoint { x, y, text: label.trimmed(), class_name, style: parse_point_styles(styles)? })
+        }
+    }
+}
+
+fn parse_quadrant(source: str, title: str) -> QuadrantDb fails { Fault } {
+    let p = QuadrantParser { r: MarkReader { marks: tokenize_quadrant(source) }, db: QuadrantDb { title: title.clone() } }
+    while p.r.sees_any(QUADRANT_LINE_ENDS) || p.r.sees("SPACE") { p.r.i += 1 }
+    p.r.take("QUADRANT")?
+    while !p.r.sees("$$end") {
+        while p.r.sees("SPACE") { p.r.i += 1 }
+        p.statement()?
+        if !p.r.sees_any(QUADRANT_LINE_ENDS) { fail p.r.wrong("'NEWLINE', 'SEMI', 'EOF'") }
+        p.r.i += 1
+    }
+    p.db
+}

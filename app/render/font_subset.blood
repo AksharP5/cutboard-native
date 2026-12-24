@@ -1,0 +1,301 @@
+/// Cuts a TrueType font down to some of its glyphs. They keep their numbers, so that the tables which shape and place
+/// them stay as they are: the outlines and widths of the others are emptied, and compress to next to nothing.
+namespace render
+
+@derive(Copy)
+struct Mapped { point: u32, glyph: u32 }
+
+priv fn be16(d: [u8], at: u64) -> u32 { if at + 2 > d.len() { 0 } else { d[at].to_u32() << 8 | d[at + 1].to_u32() } }
+priv fn be32(d: [u8], at: u64) -> u32 { be16(d, at) << 16 | be16(d, at + 2) }
+priv fn push16(mut out: Vec<u8>, x: u32) {
+    out.push((x >> 8 & 0xFF).to_u8())
+    out.push((x & 0xFF).to_u8())
+}
+priv fn push32(mut out: Vec<u8>, x: u32) {
+    push16(mut out, x >> 16)
+    push16(mut out, x & 0xFFFF)
+}
+priv fn put16(mut out: Vec<u8>, at: u64, x: u32) {
+    out[at] = (x >> 8 & 0xFF).to_u8()
+    out[at + 1] = (x & 0xFF).to_u8()
+}
+priv fn pad4(mut out: Vec<u8>) { while out.len() % 4 != 0 { out.push(0) } }
+
+priv struct SfntTable { name: str, data: Vec<u8> }
+
+struct SfntFont {
+    data: view [u8]
+    tables: Map<str, (u64, u64)> = Map.new()
+}
+
+/// Face `index` of a font collection.
+fn SfntFont.open(data: [u8], index: u32) -> Option<SfntFont> {
+    if be32(data, 0) != 0x74746366 || index >= be32(data, 8) { return .None }
+    let at = be32(data, 12 + index.to_u64() * 4).to_u64()
+    let font = SfntFont { data }
+    for i in 0..be16(data, at + 4).to_u64() {
+        let entry = at + 12 + i * 16
+        let name = std.bytes.to_str(data[entry..entry + 4]) ?? continue
+        let from = be32(data, entry + 8).to_u64()
+        let len = be32(data, entry + 12).to_u64()
+        if from + len <= data.len() { font.tables.insert(name.clone(), (from, len)) }
+    }
+    if font.table("glyf").is_empty() || font.table("cmap").is_empty() { return .None }
+    .Some(font)
+}
+
+fn SfntFont.table(f: SfntFont, name: str) -> [u8] {
+    let (at, len) = f.tables.lookup(name) ?? (0u64, 0u64)
+    f.data[at..at + len]
+}
+
+/// The glyph of a character, 0 for none.
+fn SfntFont.glyph(f: SfntFont, point: u32) -> u32 {
+    let d = f.table("cmap")
+    let best: u64 = 0
+    for i in 0..be16(d, 2).to_u64() {
+        let platform = be16(d, 4 + i * 8)
+        let at = be32(d, 8 + i * 8).to_u64()
+        let format = be16(d, at)
+        if platform != 0 && platform != 3 { continue }
+        if format == 12 { best = at }
+        if format == 4 && best == 0 { best = at }
+    }
+    if best == 0 { return 0 }
+    if be16(d, best) == 12 {
+        for i in 0..be32(d, best + 12).to_u64() {
+            let group = best + 16 + i * 12
+            if point >= be32(d, group) && point <= be32(d, group + 4) { return be32(d, group + 8) + point - be32(d, group) }
+        }
+        return 0
+    }
+    let doubled = be16(d, best + 6).to_u64()
+    let i: u64 = 0
+    while i < doubled {
+        let end = be16(d, best + 14 + i)
+        if point > end {
+            i += 2
+            continue
+        }
+        let start = be16(d, best + 16 + doubled + i)
+        if point < start { return 0 }
+        let delta = be16(d, best + 16 + doubled * 2 + i)
+        let offset_at = best + 16 + doubled * 3 + i
+        let offset = be16(d, offset_at)
+        if offset == 0 { return point + delta & 0xFFFF }
+        let glyph = be16(d, offset_at + offset.to_u64() + (point - start).to_u64() * 2)
+        return if glyph == 0 { 0 } else { glyph + delta & 0xFFFF }
+    }
+    0
+}
+
+/// The part of `glyf` that glyph `g` is.
+priv fn SfntFont.outline(f: SfntFont, g: u32) -> [u8] {
+    let loca = f.table("loca")
+    let glyf = f.table("glyf")
+    let i = g.to_u64()
+    let is_long = be16(f.table("head"), 50) == 1
+    let from = if is_long { be32(loca, i * 4).to_u64() } else { be16(loca, i * 2).to_u64() * 2 }
+    let to = if is_long { be32(loca, i * 4 + 4).to_u64() } else { be16(loca, i * 2 + 2).to_u64() * 2 }
+    if from < to && to <= glyf.len() { glyf[from..to] } else { glyf[0..0] }
+}
+
+/// Adds the glyphs that others are composed of.
+priv fn SfntFont.close_over_parts(f: SfntFont, mut glyphs: Set<u32>) {
+    let waiting = glyphs.items()
+    while waiting.try_pop() is .Some(g) {
+        let d = f.outline(g)
+        if be16(d, 0) < 0x8000 || d.is_empty() { continue }
+        let at: u64 = 10
+        loop {
+            let flags = be16(d, at)
+            let part = be16(d, at + 2)
+            if !glyphs.contains(part) {
+                glyphs.insert(part)
+                waiting.push(part)
+            }
+            at += 4 + (if flags & 1 != 0 { 4u64 } else { 2u64 })
+            at += if flags & 0x08 != 0 { 2u64 } else if flags & 0x40 != 0 { 4u64 } else if flags & 0x80 != 0 { 8u64 } else { 0u64 }
+            if flags & 0x20 == 0 { break }
+        }
+    }
+}
+
+/// A WOFF file with these characters (in order) and glyphs.
+fn SfntFont.subset(f: SfntFont, kept: Vec<Mapped>, mut glyphs: Set<u32>) -> Vec<u8> {
+    f.close_over_parts(mut glyphs)
+    let count = be16(f.table("maxp"), 4)
+    let glyf: Vec<u8> = []
+    let loca: Vec<u8> = Vec.with_capacity(count.to_u64() * 4 + 4)
+    let hmtx = f.table("hmtx").to_vec()
+    let long_metrics = be16(f.table("hhea"), 34).to_u64()
+    for g in 0..count {
+        push32(mut loca, glyf.len().to_u32())
+        if glyphs.contains(g) {
+            glyf.push_bytes(f.outline(g))
+            pad4(mut glyf)
+        } else if g.to_u64() < long_metrics {
+            put16(mut hmtx, g.to_u64() * 4, 0)
+            put16(mut hmtx, g.to_u64() * 4 + 2, 0)
+        } else {
+            put16(mut hmtx, long_metrics * 4 + (g.to_u64() - long_metrics) * 2, 0)
+        }
+    }
+    push32(mut loca, glyf.len().to_u32())
+    let head = f.table("head").to_vec()
+    put16(mut head, 50, 1)
+    put16(mut head, 8, 0)
+    put16(mut head, 10, 0)
+    // Version 3: glyphs without names.
+    let post: Vec<u8> = Vec.filled(32, 0)
+    put16(mut post, 0, 3)
+
+    let tables: Vec<SfntTable> = []
+    for name in ["GDEF", "GPOS", "GSUB", "OS/2", "cmap", "glyf", "head", "hhea", "hmtx", "loca", "maxp", "name", "post"] {
+        let data = match name {
+            "cmap" => cmap_of(kept)
+            "glyf" => std.mem.take(mut glyf)
+            "head" => std.mem.take(mut head)
+            "hmtx" => std.mem.take(mut hmtx)
+            "loca" => std.mem.take(mut loca)
+            "post" => std.mem.take(mut post)
+            _ => f.table(name).to_vec()
+        }
+        if !data.is_empty() { tables.push(SfntTable { name: name.clone(), data: move data }) }
+    }
+    to_woff(mut tables)
+}
+
+/// Characters to glyphs, in format 4 and, if any need it, 12.
+priv fn cmap_of(kept: Vec<Mapped>) -> Vec<u8> {
+    let runs: Vec<(u32, u32, u32)> = []
+    for m in kept {
+        let n = runs.len()
+        if n > 0 && runs[n - 1].1 + 1 == m.point && runs[n - 1].2 + (m.point - runs[n - 1].0) == m.glyph { runs[n - 1].1 = m.point } else { runs.push((m.point, m.point, m.glyph)) }
+    }
+    let small = [r for r in runs if r.1 < 0xFFFF]
+    let has_large = small.len() < runs.len()
+    let segments = small.len().to_u32() + 1
+    let floor_power: u32 = 1
+    let log: u32 = 0
+    while floor_power * 2 <= segments {
+        floor_power *= 2
+        log += 1
+    }
+    let out: Vec<u8> = []
+    push16(mut out, 0)
+    push16(mut out, if has_large { 2 } else { 1 })
+    push16(mut out, 3)
+    push16(mut out, 1)
+    push32(mut out, if has_large { 20 } else { 12 })
+    let short_len = 16 + segments * 8
+    if has_large {
+        push16(mut out, 3)
+        push16(mut out, 10)
+        push32(mut out, 20 + short_len)
+    }
+    push16(mut out, 4)
+    push16(mut out, short_len)
+    push16(mut out, 0)
+    push16(mut out, segments * 2)
+    push16(mut out, floor_power * 2)
+    push16(mut out, log)
+    push16(mut out, segments * 2 - floor_power * 2)
+    for r in small { push16(mut out, r.1) }
+    push16(mut out, 0xFFFF)
+    push16(mut out, 0)
+    for r in small { push16(mut out, r.0) }
+    push16(mut out, 0xFFFF)
+    for r in small { push16(mut out, r.2 + 0x10000 - r.0 & 0xFFFF) }
+    push16(mut out, 1)
+    for _ in 0..segments { push16(mut out, 0) }
+    if has_large {
+        push16(mut out, 12)
+        push16(mut out, 0)
+        push32(mut out, 16 + runs.len().to_u32() * 12)
+        push32(mut out, 0)
+        push32(mut out, runs.len().to_u32())
+        for r in runs {
+            push32(mut out, r.0)
+            push32(mut out, r.1)
+            push32(mut out, r.2)
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn sfnt_checksum(d: [u8]) -> u32 {
+    let sum: u32 = 0
+    let at: u64 = 0
+    while at < d.len() {
+        let word: u32 = 0
+        for k in 0..4 { word = word << 8 | (if at + k < d.len() { d[at + k].to_u32() } else { 0u32 }) }
+        sum += word
+        at += 4
+    }
+    sum
+}
+
+priv fn table_tag(name: str) -> u32 { be32(std.bytes.of_str(name), 0) }
+
+@overflow(wrap)
+priv fn to_woff(mut tables: Vec<SfntTable>) -> Vec<u8> {
+    let count = tables.len().to_u32()
+    let floor_power: u32 = 1
+    let log: u32 = 0
+    while floor_power * 2 <= count {
+        floor_power *= 2
+        log += 1
+    }
+    // The uncompressed font only lives on in its checksum and size.
+    let header: Vec<u8> = []
+    push32(mut header, 0x00010000)
+    push16(mut header, count)
+    push16(mut header, floor_power * 16)
+    push16(mut header, log)
+    push16(mut header, count * 16 - floor_power * 16)
+    let size = 12 + tables.len() * 16
+    let total: u32 = 0
+    for t in tables {
+        let sum = sfnt_checksum(t.data)
+        push32(mut header, table_tag(t.name))
+        push32(mut header, sum)
+        push32(mut header, size.to_u32())
+        push32(mut header, t.data.len().to_u32())
+        total += sum
+        size += (t.data.len() + 3) / 4 * 4
+    }
+    let adjustment = 0xB1B0AFBAu32 - total - sfnt_checksum(header)
+
+    let directory: Vec<u8> = []
+    let body: Vec<u8> = []
+    for i in 0..tables.len() {
+        let sum = sfnt_checksum(tables[i].data)
+        if tables[i].name == "head" {
+            put16(mut tables[i].data, 8, adjustment >> 16)
+            put16(mut tables[i].data, 10, adjustment & 0xFFFF)
+        }
+        let packed = std.compress.deflate.deflate_zlib_level(tables[i].data, 9)
+        let is_smaller = packed.len() < tables[i].data.len()
+        push32(mut directory, table_tag(tables[i].name))
+        push32(mut directory, (44 + tables.len() * 20 + body.len()).to_u32())
+        push32(mut directory, (if is_smaller { packed.len() } else { tables[i].data.len() }).to_u32())
+        push32(mut directory, tables[i].data.len().to_u32())
+        push32(mut directory, sum)
+        if is_smaller { body.push_bytes(packed) } else { body.push_bytes(tables[i].data) }
+        pad4(mut body)
+    }
+    let out: Vec<u8> = []
+    push32(mut out, 0x774F4646)
+    push32(mut out, 0x00010000)
+    push32(mut out, (44 + directory.len() + body.len()).to_u32())
+    push16(mut out, count)
+    push16(mut out, 0)
+    push32(mut out, size.to_u32())
+    push32(mut out, 0x00010000)
+    for _ in 0..5 { push32(mut out, 0) }
+    out.push_bytes(directory)
+    out.push_bytes(body)
+    out
+}

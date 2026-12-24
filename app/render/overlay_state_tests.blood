@@ -1,0 +1,125 @@
+/// Reads the state of an editor from the cases of `oracle/render-overlay.ts`.
+namespace render
+
+struct OverlayCase { state: model.AppState, over: render.OverlayInput }
+
+priv fn at(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let x = v.get_view(key) ?? return .None
+    if x.is_null() { .None } else { .Some(x.to_owned()) }
+}
+priv fn number(v: std.json.Value, key: str) -> f64 { if at(v, key) is .Some(x) { x.as_f64() ?? 0.0 } else { 0.0 } }
+priv fn flag(v: std.json.Value, key: str) -> bool { if at(v, key) is .Some(x) { x.as_bool() ?? false } else { false } }
+priv fn name(v: std.json.Value, key: str) -> Option<str> { if at(v, key) is .Some(x) { x.as_str() } else { .None } }
+priv fn point_of(v: std.json.Value) -> geo.Point {
+    let x = if v.at_view(0) is .Some(x) { x.as_f64() ?? 0.0 } else { 0.0 }
+    let y = if v.at_view(1) is .Some(y) { y.as_f64() ?? 0.0 } else { 0.0 }
+    geo.pt(x, y)
+}
+priv fn point(v: std.json.Value, key: str) -> Option<geo.Point> { if at(v, key) is .Some(x) { .Some(point_of(x)) } else { .None } }
+priv fn items(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if at(v, key) is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(x) { out.push(x.to_owned()) } } }
+    out
+}
+priv fn names(v: std.json.Value, key: str) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for x in items(v, key) { out.insert(x.as_str() ?? "") }
+    out
+}
+priv fn index(v: std.json.Value, key: str) -> Option<u64> {
+    let x = at(v, key) ?? return .None
+    let n = x.as_f64() ?? -1.0
+    if n < 0.0 { .None } else { .Some(n.to_u64()) }
+}
+priv fn end(v: std.json.Value, key: str) -> Option<model.ArrowEnd> {
+    let x = name(v, key) ?? return .None
+    .Some(if x == "start" { .Start } else { .End })
+}
+
+/// The state and input of a case's `view`, whose `overlay` is what is selected, dragged and so on.
+fn read_view(v: std.json.Value) -> OverlayCase {
+    let state = model.AppState {
+        theme: if name(v, "theme") == .Some("dark") { .Dark } else { .Light }
+        zoom: number(v, "zoom")
+        scroll_x: number(v, "scrollX")
+        scroll_y: number(v, "scrollY")
+        width: number(v, "width")
+        height: number(v, "height")
+        grid_mode_enabled: flag(v, "grid")
+        view_background_color: name(v, "background") ?? "#ffffff"
+    }
+    state.frame_rendering.name = false
+    let o = at(v, "overlay") ?? return OverlayCase { state, over: render.OverlayInput {} }
+    state.selected_element_ids = names(o, "selected")
+    state.selected_group_ids = names(o, "groups")
+    state.editing_group_id = name(o, "editingGroup")
+    state.is_rotating = flag(o, "rotating")
+    state.view_mode_enabled = flag(o, "viewMode")
+    state.zen_mode_enabled = flag(o, "zen")
+    state.cropping_element_id = name(o, "cropping")
+    state.is_cropping = flag(o, "isCropping")
+    state.editing_text_element = name(o, "editingText")
+    state.frame_to_highlight = name(o, "frame")
+    state.active_locked_id = name(o, "locked")
+    if at(o, "highlighted").is_some() { state.elements_to_highlight = .Some([x.as_str() ?? "" for x in items(o, "highlighted")]) }
+    if at(o, "marquee") is .Some(m) {
+        state.selection_element = .Some(model.Element { x: number(m, "x"), y: number(m, "y"), width: number(m, "width"), height: number(m, "height") })
+    }
+    if at(o, "line") is .Some(m) {
+        let editor = model.LinearElementEditor {
+            element_id: name(m, "id") ?? ""
+            is_editing: flag(m, "editing")
+            is_dragging: flag(m, "dragging")
+            hover_point_index: index(m, "hover")
+            segment_mid_point_hovered_coords: point(m, "midPoint")
+            hovered_focus_point_binding: end(m, "focus")
+        }
+        if at(m, "points").is_some() { editor.selected_points_indices = .Some([(x.as_f64() ?? 0.0).to_u64() for x in items(m, "points")]) }
+        state.selected_linear_element = .Some(move editor)
+    }
+    if at(o, "binding") is .Some(m) {
+        state.suggested_binding = .Some(model.SuggestedBinding { element_id: name(m, "id") ?? "", mid_point: point(m, "midPoint"), inside: flag(m, "inside") })
+    }
+    if flag(o, "elbow") {
+        state.active_tool.ty = .Arrow
+        state.current_item_arrow_type = .Elbow
+    }
+    if at(o, "textHover") is .Some(m) {
+        let element_id = name(m, "id") ?? ""
+        let kind = name(m, "kind") ?? ""
+        state.text_tool_hover = .Some(if kind == "text" { .Text { element_id } } else if kind == "container" { .Container { element_id } } else {
+            .Arrow { element_id, anchor: if kind == "start" { .Start } else if kind == "end" { .End } else { .Label } }
+        })
+    }
+    if at(o, "matches").is_some() {
+        let matches: Vec<model.SearchMatch> = []
+        for m in items(o, "matches") {
+            let lines: Vec<model.MatchedLine> = []
+            for l in items(m, "lines") {
+                lines.push(model.MatchedLine {
+                    offset_x: number(l, "offsetX"), offset_y: number(l, "offsetY"), width: number(l, "width"), height: number(l, "height")
+                    show_on_canvas: flag(l, "showOnCanvas")
+                })
+            }
+            matches.push(model.SearchMatch { id: name(m, "id") ?? "", focus: flag(m, "focus"), matched_lines: move lines })
+        }
+        state.search_matches = .Some(model.SearchMatches { matches: move matches })
+    }
+    for l in items(o, "snapLines") {
+        let kind = name(l, "type") ?? ""
+        state.snap_lines.push(model.SnapLine {
+            kind: if kind == "points" { .Points } else if kind == "gap" { .Gap } else { .Pointer }
+            direction: if name(l, "direction") == .Some("vertical") { .Vertical } else { .Horizontal }
+            points: [point_of(p) for p in items(l, "points")]
+        })
+    }
+    let over = render.OverlayInput {
+        pointer: point(o, "pointer")
+        is_angle_locked: flag(o, "shift")
+        complex_bindings: at(o, "countdown").is_some()
+        bind_countdown: if at(o, "countdown") is .Some(x) { x.as_f64() } else { .None }
+        swept_ellipse: name(o, "swept")
+        arc_unit: if name(o, "unit") == .Some("degrees") { .Degrees } else { .Percent }
+    }
+    OverlayCase { state, over }
+}
