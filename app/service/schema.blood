@@ -1,0 +1,416 @@
+/// What the parameters of a command may be. One description of them gives both the check at the door and the JSON
+/// Schema that agents read, so the two can't disagree.
+namespace service
+
+pub enum Kind {
+    Any
+    Flag
+    Text { shortest: u64, longest: u64 }
+    /// `above` says that `least` itself is too small.
+    Number { least: f64, above: bool, most: f64 }
+    Whole { least: f64, most: f64 }
+    Choice(Vec<str>)
+    /// One of these numbers.
+    Code(Vec<u32>)
+    Base64 { longest: u64 }
+    Form(Form)
+    List { of: Box<Kind>, fewest: u64, most: u64 }
+    /// A list with exactly these.
+    Tuple(Vec<Kind>)
+    /// An object with any fields.
+    Record
+    /// An object with these fields. An open one takes others too.
+    Shape { fields: Vec<Field>, open: bool }
+    Nullable(Box<Kind>)
+    /// Any one of these.
+    Either(Vec<Kind>)
+    /// Objects told apart by the word in their field `by`.
+    Variant { by: str, shapes: Vec<Vec<Field>> }
+}
+
+/// Text of a known form.
+pub enum Form { Uuid, Key, Color, Url }
+
+pub struct Field {
+    pub name: str
+    pub kind: Kind
+    pub required: bool = false
+    /// What it is when it is left out.
+    pub fallback: std.json.Value = std.json.Value.Null
+}
+
+/// A number as JSON writes it: `3`, not `3.0`.
+pub fn number_value(n: f64) -> std.json.Value {
+    if n == n.floor() && n.abs() <= MAX_SAFE { std.json.Value.from_i64(n.to_i64()) } else { std.json.Value.from_f64(n) }
+}
+
+/// The first part of a value that doesn't fit. `path` is empty for the value itself.
+pub struct Misfit { pub path: str, pub what: str }
+
+pub const MAX_SAFE: f64 = 9_007_199_254_740_991.0
+pub const MAX_IDS: u64 = 100_000
+
+pub fn flag() -> Kind { .Flag }
+pub fn number() -> Kind { .Number { least: std.f64.NEG_INFINITY, above: false, most: std.f64.INFINITY } }
+pub fn number_in(least: f64, most: f64) -> Kind { .Number { least, above: false, most } }
+pub fn number_above(least: f64, most: f64 = std.f64.INFINITY) -> Kind { .Number { least, above: true, most } }
+pub fn whole() -> Kind { .Whole { least: -MAX_SAFE, most: MAX_SAFE } }
+pub fn count() -> Kind { .Whole { least: 0.0, most: MAX_SAFE } }
+pub fn text() -> Kind { .Text { shortest: 0, longest: 0 } }
+pub fn text_of(form: Form) -> Kind { .Form(form.clone()) }
+/// `longest` of 0 is no limit.
+pub fn text_in(shortest: u64, longest: u64 = 0) -> Kind { .Text { shortest, longest } }
+pub fn choice(names: [str]) -> Kind { .Choice([n.clone() for n in names]) }
+pub fn list(move of: Kind, fewest: u64 = 0, most: u64 = MAX_IDS) -> Kind { .List { of: Box.new(move of), fewest, most } }
+pub fn id_list(fewest: u64 = 0) -> Kind { list(text_in(1), fewest) }
+pub fn nullable(move of: Kind) -> Kind { .Nullable(Box.new(move of)) }
+pub fn shape_of(move fields: Vec<Field>) -> Kind { .Shape { fields: move fields, open: false } }
+
+pub fn need(name: str, move kind: Kind) -> Field { Field { name: name.clone(), kind: move kind, required: true } }
+pub fn may(name: str, move kind: Kind) -> Field { Field { name: name.clone(), kind: move kind } }
+pub fn or_number(name: str, fallback: f64, move kind: Kind = number()) -> Field {
+    Field { name: name.clone(), kind: move kind, fallback: number_value(fallback) }
+}
+pub fn or_flag(name: str) -> Field { Field { name: name.clone(), kind: .Flag, fallback: std.json.Value.Bool(false) } }
+pub fn or_word(name: str, fallback: str, move kind: Kind) -> Field {
+    Field { name: name.clone(), kind: move kind, fallback: std.json.Value.Str(fallback.clone()) }
+}
+
+priv fn misfit(what: str) -> Misfit { Misfit { path: "", what: what.clone() } }
+
+/// `a`, `a[3]`, `a.b`.
+priv fn inside(at: str, m: Misfit) -> Misfit {
+    let path = if m.path == "" || m.path.starts_with("[") { "$at${m.path}" } else { "$at.${m.path}" }
+    Misfit { path: move path, what: m.what.clone() }
+}
+
+priv fn listed(names: [str]) -> str {
+    let out = ""
+    for i in 0..names.len() {
+        if i > 0 { out.push(if i + 1 == names.len() { " or " } else { ", " }) }
+        out.push(names[i])
+    }
+    out
+}
+
+/// Whether the value fits. Says where and why it doesn't.
+pub fn Kind.check(k: Kind, v: std.json.Value) fails { Misfit } {
+    match k {
+        .Any => {}
+        .Flag => if !v.is_bool() { fail misfit("must be true or false") }
+        .Text { shortest, longest } => {
+            let .Some(s) = v.as_str_view() else { fail misfit("must be text") }
+            if s.len() < shortest { fail misfit(if shortest == 1 { "must not be empty" } else { "must have at least $shortest characters" }) }
+            if longest > 0 && s.len() > longest && character_count(s) > longest { fail misfit("must have at most $longest characters") }
+        }
+        .Number { least, above, most } => {
+            let .Some(n) = v.as_f64() else { fail misfit("must be a number") }
+            if !n.is_finite() { fail misfit("must be a finite number") }
+            if above && n <= least { fail misfit("must be more than ${model.js_number_str(least)}") }
+            if n < least { fail misfit("must be at least ${model.js_number_str(least)}") }
+            if n > most { fail misfit("must be at most ${model.js_number_str(most)}") }
+        }
+        .Whole { least, most } => {
+            let .Some(n) = v.as_f64() else { fail misfit("must be a whole number") }
+            if n != n.floor() || !n.is_finite() { fail misfit("must be a whole number") }
+            if n < least { fail misfit("must be at least ${model.js_number_str(least)}") }
+            if n > most { fail misfit("must be at most ${model.js_number_str(most)}") }
+        }
+        .Choice(names) => {
+            let .Some(s) = v.as_str_view() else { fail misfit("must be ${listed(names)}") }
+            if !names.contains(s) { fail misfit("must be ${listed(names)}, not \"$s\"") }
+        }
+        .Code(codes) => {
+            let n = v.as_f64() ?? -1.0
+            for c in codes {
+                if c.to_f64() == n { return }
+            }
+            let names: Vec<str> = ["${c.to_u64()}" for c in codes]
+            fail misfit("must be ${listed(names)}")
+        }
+        .Base64 { longest } => {
+            let .Some(s) = v.as_str_view() else { fail misfit("must be base64 text") }
+            if s.len() > longest { fail misfit("must have at most $longest characters") }
+            if s.len() < 4 || s.len() % 4 != 0 { fail misfit("must be base64 text") }
+        }
+        .Form(form) => {
+            let .Some(s) = v.as_str_view() else { fail misfit("must be text") }
+            if !form.fits(s) { fail misfit("must be ${form.example()}") }
+        }
+        .Either(kinds) => {
+            let reasons: Vec<str> = []
+            for k in kinds {
+                try { return k.check(v)? } catch { m => reasons.push(m.what.clone()) }
+            }
+            fail misfit(std.text.join(reasons, ", or "))
+        }
+        .List { of, fewest, most } => {
+            if !v.is_array() { fail misfit("must be a list") }
+            if v.len() < fewest { fail misfit(if fewest == 1 { "must not be empty" } else { "must have at least $fewest entries" }) }
+            if v.len() > most { fail misfit("must have at most $most entries") }
+            let kind = of.view()
+            for i in 0..v.len() {
+                let .Some(item) = v.at_view(i) else { continue }
+                kind.check(item) catch { m => fail inside("[$i]", m) }
+            }
+        }
+        .Tuple(kinds) => {
+            if !v.is_array() || v.len() != kinds.len() { fail misfit("must be a list of ${kinds.len()}") }
+            for i in 0..kinds.len() {
+                let .Some(item) = v.at_view(i) else { continue }
+                kinds[i].check(item) catch { m => fail inside("[$i]", m) }
+            }
+        }
+        .Record => if !v.is_object() { fail misfit("must be an object") }
+        .Shape { fields, open } => check_fields(fields, open, v)?
+        .Nullable(of) => if !v.is_null() { of.view().check(v)? }
+        .Variant { by, shapes } => {
+            if !v.is_object() { fail misfit("must be an object") }
+            let word = if v.get_view(by) is .Some(w) { w.as_str() ?? "" } else { "" }
+            let names: Vec<str> = []
+            for s in shapes {
+                let name = variant_name(s, by)
+                if name == word { return check_fields(s, false, v)? }
+                names.push(move name)
+            }
+            fail Misfit { path: by.clone(), what: "must be ${listed(names)}" }
+        }
+    }
+}
+
+fn Form.example(f: Form) -> str {
+    match f {
+        .Uuid => "an id such as 3f2504e0-4f89-41d3-9a0c-0305e82c3301"
+        .Key => "an id of 32 hexadecimal digits"
+        .Color => "a colour such as #1e1e1e"
+        .Url => "a web address"
+    }
+}
+
+fn Form.fits(f: Form, s: str) -> bool {
+    match f {
+        .Uuid => {
+            if s.len() != 36 { return false }
+            for i in 0..36 {
+                let b = s.byte(i)
+                let dash = i == 8 || i == 13 || i == 18 || i == 23
+                if dash && b != 45 || !dash && !is_hex(b) { return false }
+            }
+            true
+        }
+        .Key => s.len() == 32 && all_hex(s, 0)
+        .Color => s.len() == 7 && s.starts_with("#") && all_hex(s, 1)
+        .Url => (s.starts_with("http://") || s.starts_with("https://")) && s.len() > 8
+    }
+}
+
+priv fn is_hex(b: u8) -> bool { (b >= 48 && b <= 57) || (b >= 97 && b <= 102) || (b >= 65 && b <= 70) }
+
+priv fn all_hex(s: str, from: u64) -> bool {
+    for i in from..s.len() {
+        let b = s.byte(i)
+        if !is_hex(b) || b < 97 && b > 57 { return false }
+    }
+    true
+}
+
+/// The word that tells this shape apart: the only choice of that field.
+priv fn variant_name(fields: [Field], by: str) -> str {
+    let .Some(at) = find_field(fields, by) else { return "" }
+    if fields[at].kind is .Choice(names) { names[0].clone() } else { "" }
+}
+
+priv fn character_count(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() { n += 1 }
+    n
+}
+
+priv fn check_fields(fields: [Field], open: bool, v: std.json.Value) fails { Misfit } {
+    let .Object { keys, values } = v else { fail misfit("must be an object") }
+    for i in 0..keys.len() {
+        let key = keys[i].clone()
+        let .Some(at) = find_field(fields, key) else {
+            if open { continue }
+            fail Misfit { path: key, what: unknown_field(fields) }
+        }
+        fields[at].kind.check(values[i]) catch { m => fail inside(key, m) }
+    }
+    for f in fields {
+        if f.required && v.get_view(f.name).is_none() { fail Misfit { path: f.name.clone(), what: "is missing" } }
+    }
+}
+
+priv fn find_field(fields: [Field], name: str) -> Option<u64> {
+    for i in 0..fields.len() {
+        if fields[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn unknown_field(fields: [Field]) -> str {
+    if fields.is_empty() { return "is not a field here; there are none" }
+    let names: Vec<str> = [f.name.clone() for f in fields]
+    "is not a field here; there are ${std.text.join(names, ", ")}"
+}
+
+/// The JSON Schema of the value.
+pub fn Kind.write_schema(k: Kind, mut w: std.json.Writer) {
+    w.begin_object()
+    k.write_schema_fields(mut w)
+    w.end_object()
+}
+
+priv fn Kind.write_schema_fields(k: Kind, mut w: std.json.Writer) {
+    match k {
+        .Any => {}
+        .Flag => w.field_str("type", "boolean")
+        .Text { shortest, longest } => {
+            w.field_str("type", "string")
+            if shortest > 0 { w.field_u64("minLength", shortest) }
+            if longest > 0 { w.field_u64("maxLength", longest) }
+        }
+        .Number { least, above, most } => {
+            w.field_str("type", "number")
+            if least.is_finite() { write_number(mut w, if above { "exclusiveMinimum" } else { "minimum" }, least) }
+            if most.is_finite() { write_number(mut w, "maximum", most) }
+        }
+        .Whole { least, most } => {
+            w.field_str("type", "integer")
+            write_number(mut w, "minimum", least)
+            write_number(mut w, "maximum", most)
+        }
+        .Choice(names) => {
+            w.field_str("type", "string")
+            if names.len() == 1 {
+                w.field_str("const", names[0])
+            } else {
+                write_words(mut w, "enum", names)
+            }
+        }
+        .Code(codes) => {
+            w.field_str("type", "number")
+            w.key("enum")
+            w.begin_array()
+            for c in codes { w.u64(c.to_u64()) }
+            w.end_array()
+        }
+        .Base64 { longest } => {
+            w.field_str("type", "string")
+            w.field_u64("minLength", 4)
+            w.field_u64("maxLength", longest)
+            w.field_str("pattern", "^[A-Za-z0-9+/]*={0,2}$")
+        }
+        .Form(form) => {
+            w.field_str("type", "string")
+            match form {
+                .Uuid => w.field_str("format", "uuid")
+                .Url => w.field_str("format", "uri")
+                .Key => w.field_str("pattern", "^[a-f\\d]{32}$")
+                .Color => w.field_str("pattern", "^#[a-f\\d]{6}$")
+            }
+        }
+        .Either(kinds) => {
+            w.key("anyOf")
+            w.begin_array()
+            for k in kinds { k.write_schema(mut w) }
+            w.end_array()
+        }
+        .List { of, fewest, most } => {
+            w.field_str("type", "array")
+            if fewest > 0 { w.field_u64("minItems", fewest) }
+            w.field_u64("maxItems", most)
+            w.key("items")
+            of.view().write_schema(mut w)
+        }
+        .Tuple(kinds) => {
+            w.field_str("type", "array")
+            w.key("prefixItems")
+            w.begin_array()
+            for k in kinds { k.write_schema(mut w) }
+            w.end_array()
+            w.field_u64("minItems", kinds.len())
+            w.field_u64("maxItems", kinds.len())
+        }
+        .Record => {
+            w.field_str("type", "object")
+            w.field_bool("additionalProperties", true)
+        }
+        .Shape { fields, open } => {
+            write_shape(mut w, fields, open)
+        }
+        .Nullable(of) => {
+            w.key("anyOf")
+            w.begin_array()
+            of.view().write_schema(mut w)
+            w.begin_object()
+            w.field_str("type", "null")
+            w.end_object()
+            w.end_array()
+        }
+        .Variant { shapes, .. } => {
+            w.key("oneOf")
+            w.begin_array()
+            for fields in shapes {
+                w.begin_object()
+                write_shape(mut w, fields, false)
+                w.end_object()
+            }
+            w.end_array()
+        }
+    }
+}
+
+priv fn write_shape(mut w: std.json.Writer, fields: [Field], open: bool) {
+    w.field_str("type", "object")
+    w.key("properties")
+    w.begin_object()
+    for f in fields {
+        w.key(f.name)
+        w.begin_object()
+        if !f.fallback.is_null() { w.field("default", f.fallback) }
+        f.kind.write_schema_fields(mut w)
+        w.end_object()
+    }
+    w.end_object()
+    let required: Vec<str> = [f.name.clone() for f in fields if f.required]
+    if required.len() > 0 { write_words(mut w, "required", required) }
+    w.field_bool("additionalProperties", open)
+}
+
+priv fn write_number(mut w: std.json.Writer, name: str, n: f64) {
+    w.key(name)
+    if n == n.floor() && n.abs() <= MAX_SAFE { w.i64(n.to_i64()) } else { w.f64(n) }
+}
+
+priv fn write_words(mut w: std.json.Writer, name: str, words: Vec<str>) {
+    w.key(name)
+    w.begin_array()
+    for word in words { w.str(word) }
+    w.end_array()
+}
+
+priv fn why(k: Kind, text: str) -> str {
+    let v = std.json.Value.parse(text) ?? std.json.Value.Null
+    try {
+        k.check(v)?
+        ""
+    } catch {
+        Misfit { path, what } => "$path $what"
+    }
+}
+
+test "a misfit names the field" {
+    let point = shape_of([need("x", number()), need("y", number_above(0.0, 5.0)), may("tags", id_list(1))])
+    assert why(point, "{\"x\":1,\"y\":2}") == ""
+    assert why(point, "{\"x\":\"1\",\"y\":2}") == "x must be a number"
+    assert why(point, "{\"x\":1}") == "y is missing"
+    assert why(point, "{\"x\":1,\"y\":0}") == "y must be more than 0"
+    assert why(point, "{\"x\":1,\"y\":6}") == "y must be at most 5"
+    assert why(point, "{\"x\":1,\"y\":2,\"tags\":[\"a\",\"\"]}") == "tags[1] must not be empty"
+    assert why(point, "{\"x\":1,\"y\":2,\"z\":3}") == "z is not a field here; there are x, y, tags"
+    let many = shape_of([need("points", list(point.clone()))])
+    assert why(many, "{\"points\":[{\"x\":1,\"y\":1},{\"x\":1,\"y\":true}]}") == "points[1].y must be a number"
+    assert why(nullable(choice(["a", "b"])), "\"c\"") == " must be a or b, not \"c\""
+    assert why(nullable(choice(["a", "b"])), "null") == ""
+}

@@ -1,0 +1,59 @@
+/// The elements a command is about.
+namespace service
+
+priv fn unknown_element(id: str) -> Failure { failure("NOT_FOUND", "Unknown element: $id") }
+
+/// The live element with this id.
+priv fn find_element(e: editor.Editor, id: str) -> u64 fails { Failure } {
+    let i = e.scene.position(id) ?? fail unknown_element(id)
+    if e.scene.elements[i].is_deleted { fail unknown_element(id) }
+    i
+}
+
+/// The elements named by `ids`, or the selection without it, in z-order. With `labels`, the texts they hold too.
+priv fn targets(e: editor.Editor, p: std.json.Value, labels: bool) -> Vec<u64> fails { Failure } {
+    targets_of(e, texts_if(p, "ids"), labels)?
+}
+
+priv fn targets_of(e: editor.Editor, ids: Option<Vec<str>>, labels: bool) -> Vec<u64> fails { Failure } {
+    let wanted: Set<u64> = Set.new()
+    if ids is .Some(given) {
+        for id in given { wanted.insert(find_element(e, id)?) }
+    } else {
+        for id in e.state.selected_element_ids.items_view() {
+            if e.scene.position(id) is .Some(i) { if !e.scene.elements[i].is_deleted { wanted.insert(i) } }
+        }
+    }
+    if labels {
+        for i in wanted.items() {
+            if e.scene.get_bound_text_element(e.scene.elements[i]) is .Some(text) {
+                if !text.is_deleted { if e.scene.position(text.id) is .Some(at) { wanted.insert(at) } }
+            }
+        }
+    }
+    let out = wanted.items()
+    out.sort()
+    out
+}
+
+priv fn ids_at(e: editor.Editor, positions: [u64]) -> Vec<str> { [e.scene.elements[i].id.clone() for i in positions] }
+
+/// Selects exactly these, with their groups, as part of the change being made.
+priv fn select_ids(mut e: editor.Editor, ids: [str]) {
+    let wanted: Set<str> = Set.new()
+    for id in ids { wanted.insert(id.clone()) }
+    let selection = editor.select_groups_for_selected_elements(e.scene, move wanted, .None)
+    e.apply_selection(move selection)
+}
+
+/// The state as it would be with these elements selected, for functions that work on the selection.
+priv fn state_selecting(e: editor.Editor, positions: [u64]) -> model.AppState {
+    let ids: Set<str> = Set.new()
+    for i in positions { ids.insert(e.scene.elements[i].id.clone()) }
+    let selection = editor.select_groups_for_selected_elements(e.scene, move ids, .None)
+    let state = e.state.clone()
+    state.selected_element_ids = selection.ids.clone()
+    state.selected_group_ids = selection.groups.clone()
+    state.editing_group_id = selection.editing_group.clone()
+    state
+}
