@@ -24,7 +24,7 @@ priv fn difference(a: raster.Pixels, b: raster.Pixels, width: u64) -> str {
 }
 
 /// Moves over, presses and types, and compares after every step, at once and while things move.
-fn walk(scale: f64, is_rtl: bool, skip: u64) needs { std.sys.Fs, std.tasks.Tasks, std.test.Asserts } fails { std.sys.IoError, NotFound } {
+fn walk(scale: f64, is_rtl: bool, first: u64, end: u64) needs { std.sys.Fs, std.tasks.Tasks, std.test.Asserts } fails { std.sys.IoError, NotFound } {
     let fonts = typeface.Fonts.open("assets/fonts/bundled.ttc")?
     defer fonts.close()
     let ui = Ui.new()
@@ -44,7 +44,7 @@ fn walk(scale: f64, is_rtl: bool, skip: u64) needs { std.sys.Fs, std.tasks.Tasks
         (.TextField, "Name"), (.Tab, "Markdown"), (.ListItem, "Font 2"), (.Button, "Main menu"), (.MenuItem, "Preferences"), (.Button, "Zoom")
     ]
     let n: u64 = 0
-    for (role, name) in targets[skip..] {
+    for (role, name) in targets[first..end] {
         let a = ui.find(role, name) ?? fail NotFound {}
         let p = geo.pt((a.bounds.x1 + a.bounds.x2) / 2.0, a.bounds.y1 + 14.0)
         let events: [Event] = [.Pointer(Pointer { x: p.x, y: p.y }), .Pointer(Pointer { phase: .Down, x: p.x, y: p.y }), .Pointer(Pointer { phase: .Up, x: p.x, y: p.y }), .Wheel(Wheel { x: p.x, y: p.y, dy: 45.0, is_precise: true }), .Key(Key { key: "ArrowDown" }), .Text("w")]
@@ -68,5 +68,6 @@ fn walk(scale: f64, is_rtl: bool, skip: u64) needs { std.sys.Fs, std.tasks.Tasks
     }
 }
 
-test "partial repaints are exact" { provide { std.sys.Host, std.tasks.PoolTasks } { walk(1.0, false, 0)? } }
-test "partial repaints are exact at one and a half, from right to left" { provide { std.sys.Host, std.tasks.PoolTasks } { walk(1.5, true, 7)? } }
+test "partial repaints are exact" { provide { std.sys.Host, std.tasks.PoolTasks } { walk(1.0, false, 0, 11)? } }
+test "partial repaints are exact at one and a half, from right to left, in menus" { provide { std.sys.Host, std.tasks.PoolTasks } { walk(1.5, true, 7, 10)? } }
+test "partial repaints are exact at one and a half, from right to left, in a dialog" { provide { std.sys.Host, std.tasks.PoolTasks } { walk(1.5, true, 10, 11)? } }
