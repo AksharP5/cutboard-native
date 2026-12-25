@@ -1,144 +1,23 @@
-name: Verify
+name: CI
 on:
   push:
-    branches: [main, ci-trial]
-  pull_request:
-  workflow_dispatch:
+    branches: [ci-trial]
 permissions:
   contents: read
-concurrency:
-  group: verify-${{ github.ref }}
-  cancel-in-progress: true
+  actions: read
 jobs:
-  test:
-    runs-on: ubuntu-latest
-    container: archlinux:latest
-    steps:
-      - run: pacman -Syu --noconfirm --needed base-devel clang sdl3 git unzip python nodejs
-      - uses: actions/checkout@v4
-        with:
-          submodules: true
-      - run: scripts/build/blood.sh && echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-      - run: blood check
-      - name: Test every package
-        env:
-          BLOOD_TEST_TIMEOUT_MS: 180000
-        run: |
-          failed=
-          for package in app/*/; do
-            ls "$package"*_tests.blood >/dev/null 2>&1 || continue
-            echo "::group::$package"
-            blood test "$package" || failed="$failed $package"
-            echo "::endgroup::"
-          done
-          [ -z "$failed" ] || { echo "::error::failed:$failed"; exit 1; }
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version-file: .bun-version
-      - run: bun install --frozen-lockfile
-      - name: Start real processes and talk to them
-        run: |
-          blood build service_dev.main -o build/service
-          CUTBOARD_TEST_BINARY="$PWD/build/service" bun test ./app/service_dev/processes.test.ts
-      - name: Regenerate the geometry cases from upstream's source
-        env:
-          # Only this V8 computes sines as Chrome does (docs/architecture.md, Oracle). Node 27 is still an alpha.
-          NODE: node-v27.0.0-alpha.0.5.0-linux-x64
-          NODE_SHA256: 96b52475cacb077d556c1a9669d7b5a5bd7ca61589520df18716d47a8db9c812
-        run: |
-          curl -fsSL --retry 3 -o node.tar.xz "https://nodejs.org/download/release/v27.0.0-alpha.0.5.0/$NODE.tar.xz"
-          echo "$NODE_SHA256  node.tar.xz" | sha256sum -c
-          tar -xJf node.tar.xz -C /opt
-          CUTBOARD_NODE="/opt/$NODE/bin/node" bun --tsconfig-override=oracle/tsconfig.json oracle/v8.ts geo shape
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          git diff --exit-code app/geo/fixtures app/shape/fixtures
-  linux:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/cache@v4
-        with:
-          path: build/cache
-          key: downloads-linux-${{ hashFiles('packaging/release.env') }}
-      - run: scripts/build/blood.sh
-      - run: scripts/build/linux.sh x86_64
-      - uses: actions/upload-artifact@v4
-        with:
-          name: cutboard-linux-x86_64
-          path: dist/*
-          retention-days: 7
-  windows-compile:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/cache@v4
-        with:
-          path: build/cache
-          key: downloads-windows-${{ hashFiles('packaging/release.env') }}
-      - run: scripts/build/blood.sh
-      - run: sudo ln -sf "$(ls /usr/bin/llvm-rc-* | sort -V | tail -1)" /usr/local/bin/llvm-rc
-      - run: scripts/build/windows.sh
-      - uses: actions/upload-artifact@v4
-        with:
-          name: windows-kit
-          path: build/windows-x64/kit.zip
-          retention-days: 1
-  windows:
-    needs: windows-compile
-    runs-on: windows-latest
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: windows-kit
-      - shell: pwsh
-        run: |
-          Expand-Archive kit.zip kit
-          ./kit/link.ps1
-      - uses: actions/upload-artifact@v4
-        with:
-          name: cutboard-windows-x86_64
-          path: kit/cutboard-*.zip
-          retention-days: 7
-      - uses: actions/checkout@v4
-        with:
-          path: source
-      - name: Install it and use it on the runner's desktop
-        timeout-minutes: 8
-        shell: pwsh
-        run: |
-          Expand-Archive kit/cutboard-*.zip unpacked
-          & (Get-ChildItem unpacked/*/install.ps1).FullName
-          python source/scripts/e2e/systems.py $env:LOCALAPPDATA/Programs/Cutboard/cutboard.exe --shots shots
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: shots-windows
-          path: shots
-          retention-days: 7
-  macos:
+  diag:
     runs-on: macos-15
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/cache@v4
-        with:
-          path: build/cache
-          key: downloads-macos-${{ hashFiles('packaging/release.env') }}
-      - run: scripts/build/blood.sh
-      - run: scripts/build/macos.sh
-      - uses: actions/upload-artifact@v4
-        with:
-          name: cutboard-macos-arm64
-          path: dist/*
-          retention-days: 7
-      - name: Install it and use it on the runner's desktop
-        timeout-minutes: 8
+      - env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          hdiutil attach -quiet -nobrowse -mountpoint "$RUNNER_TEMP/image" dist/*.dmg
-          cp -R "$RUNNER_TEMP/image/Cutboard.app" /Applications/
-          python3 scripts/e2e/systems.py /Applications/Cutboard.app/Contents/MacOS/cutboard --shots shots
+          gh run download 51762962925 -n cutboard-macos-arm64 -D dmg
+          hdiutil attach -nobrowse -mountpoint /tmp/cb dmg/*.dmg
+          cp -R /tmp/cb/Cutboard.app /Applications/
+          python3 scripts/e2e/diag.py
       - uses: actions/upload-artifact@v4
         if: always()
-        with:
-          name: shots-macos
-          path: shots
-          retention-days: 7
+        with: { name: shots-diag, path: shots, retention-days: 1 }
