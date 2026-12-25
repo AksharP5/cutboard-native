@@ -16,7 +16,8 @@ pub fn Wire.open(address: str) -> Wire needs { std.sys.Net, std.sys.Unix } fails
     if parts.len() != 3 || parts[0] != "tcp" { fail not_running(address) }
     let port = std.num.parse_u64(parts[1]) catch { _ => fail not_running(address) }
     if port == 0 || port > 65535 { fail not_running(address) }
-    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port.to_u16()), .Some(std.os.Timespec { sec: 1, nsec: 0 })) catch { _ => fail not_running("port $port") }
+    // The system itself answers for a program that listens, at once. Where none does, Windows keeps trying until this is over.
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port.to_u16()), .Some(std.os.Timespec { sec: 0, nsec: 200_000_000 })) catch { _ => fail not_running("port $port") }
     let wire = Wire { fd: move fd, rx: std.bytes.Bytes.new(), asked: 0 }
     let greeted = try wire.send(parts[2])
     if greeted is .Err(why) {
