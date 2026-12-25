@@ -339,7 +339,7 @@ priv fn is_link(word: str) -> bool {
 /// A file or element link that somebody clicked. Links come from anywhere, so nothing about them is taken for granted.
 priv fn open_link(o: Whereabouts, text: str) -> Start needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix } fails { Failure } {
     // It goes to the window that was used last, which most likely sent the person to the website.
-    if is_library_link(text) {
+    if is_library(text) && !is_library_file(text) {
         if o.file.is_some() { fail misuse("A library is for all drawings. Open the link without --file.") }
         return open_window(o, .Some(text.clone()))
     }
@@ -367,8 +367,12 @@ priv fn file_of_url(text: str) -> str fails { Failure } {
     if std.os.target() is .Windows && path.len() > 2 && path.byte(2) == ':' { path[1..].clone() } else { path }
 }
 
-/// Brings the window that has the drawing to the front, or says that one has to be opened.
+/// Brings the window that has the drawing to the front, or says that one has to be opened. A library file is for all
+/// drawings, so it goes to the window that was used last.
 priv fn open_window(o: Whereabouts, link: Option<str>) -> Start needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix } {
+    if o.file is .Some(file) && is_library_file(file) {
+        return open_window(Whereabouts { places: o.places.clone(), font_path: o.font_path.clone(), socket: o.socket.clone(), is_attached: o.is_attached }, .Some(file.clone()))
+    }
     if raise_other(o.places, o.file, std.sys.Env.var("XDG_ACTIVATION_TOKEN"), link) { return .Done(0) }
     .Window(OpenWindow { file: o.file.clone(), link: link.clone(), socket: o.socket.clone() })
 }
