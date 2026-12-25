@@ -436,7 +436,6 @@ fn check_suite(suite: str, part: u64 = 0, parts: u64 = 1)
     let text = std.sys.Fs.read_text("app/editor/fixtures/$suite.json")?
     let cases = std.json.Cursor.new(std.bytes.of_str(text))
     let words = std.json.Value.parse(std.sys.Fs.read_text("app/editor/fixtures/words.json")?)?
-    let fonts = typeface.Fonts.open("assets/fonts/bundled.ttc")?
     let count: u64 = 0
     let steps: u64 = 0
     let problems: Vec<str> = []
@@ -444,12 +443,12 @@ fn check_suite(suite: str, part: u64 = 0, parts: u64 = 1)
     while (cases.next_elem() ?? .None) is .Some(case) {
         at += 1
         if at % parts != part { continue }
-        let (problem, back) = replay_case(case, words, move fonts, mut steps)
-        fonts = move back
+        // Like upstream's, a new editor has not measured a character yet: the widest so far is how narrow a container gets.
+        let (problem, fonts) = replay_case(case, words, typeface.Fonts.open("assets/fonts/bundled.ttc")?, mut steps)
+        (move fonts).close()
         count += 1
         if problem != "" { problems.push("${json_text(case, "name")}, $problem") }
     }
-    (move fonts).close()
     for i in 0..std.num.min<u64>(problems.len(), 12) { let _ = dbg(problems[i].clone()) }
     std.test.assert_msg(problems.is_empty() && steps > 0, "$suite: ${problems.len()} of $count cases differ, $steps steps agree")
 }
