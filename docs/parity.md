@@ -7,7 +7,7 @@ Cutboard is a port of Excalidraw at the commit pinned in `upstream/excalidraw` (
 - **The editor.** Upstream's real `App` runs through scripted and random sessions, and through its own tests. The Blood editor gets the same input and has to end every step with the same elements, state and undo history.
 - **Geometry, text, files and exports.** Upstream's functions and Chromium write down their answers for thousands of inputs. The Blood tests compare with those.
 - **Pictures.** The canvas is compared with Skia's, and the interface with captures of the real app, light and dark.
-- **The program.** `scripts/e2e` uses the real window on Linux with a mouse and a keyboard.
+- **The program.** `scripts/e2e` uses the real window with a mouse and a keyboard: at length on Linux, and in seven steps on Windows and macOS in CI.
 
 [Architecture](architecture.md#replaying-upstream) says how to run and record these.
 
