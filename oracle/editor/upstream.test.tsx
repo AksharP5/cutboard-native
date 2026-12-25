@@ -328,7 +328,8 @@ fireEvent.click = ((target: Element, event: any) => {
   if (nested) return original.click(target, event);
   if (target?.matches?.(".App-toolbar__extra-tools-trigger")) return original.click(target, event);
   const tool = toolOf(target);
-  const menuItem = target?.closest?.(".context-menu") && target.closest("[data-testid]")?.getAttribute("data-testid");
+  // A test may still hold an item of a menu that has closed.
+  const menuItem = target?.isConnected && target.closest?.(".context-menu") && target.closest("[data-testid]")?.getAttribute("data-testid");
   // A radio button that is on already.
   if (tool === h.state.activeTool.type) return original.click(target, event);
   const step = menuItem ? { do: "menu", name: menuItem } : target?.matches?.("[data-testid=toolbar-lock]") ? { do: "key", key: "q", code: "KeyQ" } : tool ? { do: "tool", tool } : "action";

@@ -2,7 +2,7 @@
 import { inView, moves, randomCases, randomDrag, randomScene, somewhere, textAt } from "../random";
 import { arrow, inOrder } from "../scenes";
 
-import type { ExcalidrawElement } from "@excalidraw/element/types";
+import type { ExcalidrawElement, ExcalidrawTextElement } from "@excalidraw/element/types";
 import type { ActionName } from "../../../actions/types";
 import type { Case, Recorder } from "../recorder";
 import type { Move, Rng, SceneOptions } from "../random";
@@ -13,7 +13,9 @@ const WORDS = ["a", "word", "two words", "several words in a row", "one\ntwo", "
 const typing = (move: Move): Move => async (r, rng) => { if (r.typing) await move(r, rng); };
 const idle = (move: Move): Move => async (r, rng) => { if (!r.typing) await move(r, rng); };
 
-const pickSome = async (r: Recorder, rng: Rng, from = r.elements) => {
+/** A label by itself cannot be selected: its container is. */
+const pickSome = async (r: Recorder, rng: Rng, all = r.elements) => {
+  const from = all.filter(element => !("containerId" in element && element.containerId));
   const picked = from.filter(() => rng.chance(0.4));
   await r.setState({ selectedElementIds: Object.fromEntries((picked.length ? picked : from.slice(0, 1)).map(({ id }) => [id, true as const])), selectedGroupIds: {}, editingGroupId: null, selectedLinearElement: null });
 };
@@ -22,6 +24,16 @@ const range = async (r: Recorder, rng: Rng) => {
   const { length } = r.typing!.value;
   const [from, to] = [rng.int(0, length), rng.int(0, length)].sort((a, b) => a - b) as [number, number];
   await (rng.chance(0.4) ? r.select() : rng.chance(0.4) ? r.select(length, length) : r.select(from, to));
+};
+
+/** The view follows a caret that leaves it, which only a browser does. */
+const hasRoom = ({ h }: Recorder, word: string) => {
+  const element = h.elements.find(({ id }) => id === h.state.editingTextElement?.id) as ExcalidrawTextElement;
+  const { width, height, scrollX, scrollY, zoom: { value: zoom } } = h.state;
+  const lines = word.split("\n");
+  const right = element.x + element.width + Math.max(...lines.map(line => line.length)) * element.fontSize;
+  const bottom = element.y + element.height + lines.length * element.fontSize * element.lineHeight;
+  return (right + scrollX) * zoom < width && (bottom + scrollY) * zoom < height;
 };
 
 const hands = {
@@ -38,6 +50,7 @@ const hands = {
     for (let i = 0; i < (rng.chance(0.4) ? 2 : 1); i++) {
       const word = rng.pick(WORDS);
       // Nobody can type nothing: it stands for Backspace over a selection.
+      if (!hasRoom(r, word)) continue;
       if (word || r.typing!.selectionStart !== r.typing!.selectionEnd) await r.type(word);
     }
   }),
@@ -91,7 +104,8 @@ const labelledArrows = (rng: Rng): ExcalidrawElement[] => [0, 1].flatMap(i => {
 });
 
 const looseTexts = (rng: Rng) => [0, 1, 2].map(i => {
-  const text = textAt(`text${i}`, rng.int(150, 900), rng.int(120, 650), rng.pick(["Hello", "two\nlines", "a longer text"]), {
+  // Equal places in the order are sorted by id, and what is made later is called `id…`.
+  const text = textAt(`a-text${i}`, rng.int(150, 900), rng.int(120, 650), rng.pick(["Hello", "two\nlines", "a longer text"]), {
     textAlign: rng.pick(["left", "center", "right"]), angle: rng.chance(0.3) ? rng.range(0, 6.28) : 0,
   } as any);
   return rng.chance(0.4) ? ({ ...text, autoResize: false, width: text.width + rng.int(10, 60) } as ExcalidrawElement) : text;
