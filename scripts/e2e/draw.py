@@ -5,11 +5,15 @@
 Runs on a private desktop (see desktop.py). Says what each step came to, and fails when any did.
 """
 
+import functools
+import http.server
 import json
 import os
 import subprocess
+import threading
 import time
 from pathlib import Path
+from xml.etree import ElementTree
 
 from desktop import RIGHT
 from program import Steps, drop, near, png
@@ -201,6 +205,58 @@ def export(s):
     time.sleep(0.5)
     s.shot("exported")
     assert picture.read_bytes().startswith(b"\x89PNG")
+    s.hands.click(1239, 223)
+    s.desktop.choose(picture.with_suffix(".svg"))
+    time.sleep(0.5)
+    s.hands.click(1105, 811)
+    s.desktop.wait_for(picture.with_suffix(".svg").exists, "exported SVG")
+    svg = ElementTree.parse(picture.with_suffix(".svg")).getroot()
+    assert (svg.get("width"), svg.get("height")) == ("320", "220") and svg.findall(".//{*}path"), svg.attrib
+
+
+def sharp_after_zoom(s):
+    """While the wheel zooms, the last picture is stretched. Soon after, everything is drawn anew."""
+    s.hands.key("o")
+    s.hands.drag((700, 400), (900, 600))
+    s.hands.key("Escape")
+    s.hands.move(800, 500)
+    s.hands.hold("ctrl")
+    s.hands.press("ctrl")
+    for _ in range(4):
+        s.hands.scroll(notches=-1)
+        time.sleep(0.03)
+    s.hands.release("ctrl")
+    s.hands.hold()
+    time.sleep(1.2)
+    zoomed = s.shot("zoomed")
+    s.desktop.run("swaymsg", "[title=Cutboard] floating enable, resize set 1500 900, move position 0 0")
+    time.sleep(0.4)
+    s.desktop.run("swaymsg", "[title=Cutboard] floating disable")
+    time.sleep(0.8)
+    anew = s.shot("zoomed-anew")
+    assert zoomed.ink(400, 100, 800, 800) > 1000, "nothing there"
+    different = sum(zoomed.pixel(x, y) != anew.pixel(x, y) for y in range(100, 900) for x in range(300, 1300))
+    assert different == 0, f"{different} pixels"
+
+
+def pictures_of_a_page(s):
+    """Pasting a part of a web page brings its pictures, which come from where the page has them."""
+    folder = s.desktop.home / "site"
+    folder.mkdir()
+    (folder / "a.png").write_bytes(png(120, 90, (25, 113, 194)))
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(http.server.SimpleHTTPRequestHandler, directory=folder)) as site:
+        threading.Thread(target=site.serve_forever, daemon=True).start()
+        html = s.desktop.home / "part.html"
+        html.write_text(f'<p>words</p><img src="http://127.0.0.1:{site.server_port}/a.png">')
+        with html.open("rb") as file:
+            s.desktop.start("wl-copy", "-t", "text/html", stdin=file).wait(5)
+        s.hands.move(700, 500)
+        s.hands.key("ctrl+v")
+        time.sleep(1)
+        made = s.save(s.desktop.home / "page.excalidraw")
+        site.shutdown()
+    s.shot("pictures-of-a-page")
+    assert sorted(e["type"] for e in made) == ["image", "text"], made
 
 
 def flowchart(s):
@@ -276,6 +332,8 @@ if __name__ == "__main__":
     steps.run("cursors", alone(cursors))
     steps.run("resize", alone(resize))
     steps.run("export", alone(export))
+    steps.run("sharp after zooming", alone(sharp_after_zoom))
+    steps.run("pictures of a page", alone(pictures_of_a_page))
     steps.run("flowchart", alone(flowchart))
     steps.run("web page", web_page)
     steps.run("context menu", alone(context_menu))

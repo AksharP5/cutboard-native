@@ -136,6 +136,18 @@ def recovers(d, start):
     assert len(s.save()) == 2
 
 
+def quits_while_saving(d, start):
+    """Closing right after Ctrl+S still writes all of a large drawing."""
+    path = write(d.home / "large.excalidraw", *(box(f"b{i}", i % 100 * 250, i // 100 * 150) for i in range(10_000)))
+    s = start(path)
+    s.hands.key("shift+1")
+    draw(s)
+    d.wait_for(lambda: "(unsaved)" in d.title(), "unsaved title")
+    s.hands.key("ctrl+s")
+    assert s.quit() == 0
+    assert len(ids(path)) == 10_001
+
+
 def ended_by_system(d, start):
     path = write(d.home / "logout.excalidraw", box("a"))
     s = start(path)
@@ -379,7 +391,7 @@ def main():
     steps = Steps(__doc__)
     for name, do in [
         ("untitled keeps itself", keeps_itself), ("naming the untitled one", named), ("closing", closing), ("recovers", recovers),
-        ("ended by the system", ended_by_system), ("conflict", conflict), ("changed outside", changed_outside), ("two windows", two_windows),
+        ("quits while saving", quits_while_saving), ("ended by the system", ended_by_system), ("conflict", conflict), ("changed outside", changed_outside), ("two windows", two_windows),
         ("opens another", opens_other), ("commands", commands), ("agent without variables", agent_without_variables), ("centred", centred), ("links", links), ("settings", settings), ("old drawings", old_drawings),
         ("no permission", no_permission), ("unreadable", unreadable), ("picture with a scene", picture_with_scene), ("library", library),
     ]:
