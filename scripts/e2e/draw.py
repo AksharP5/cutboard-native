@@ -355,6 +355,35 @@ def selecting_text(s):
     assert text["text"] == "1 2", text["text"]
 
 
+def menu_of_a_text(s):
+    """A right click on the text being edited opens its own menu, which works on the selection there."""
+    h, d = s.hands, s.desktop
+    h.key("t")
+    h.click(600, 430)
+    time.sleep(0.2)
+    h.type("one two")
+    time.sleep(0.6)
+    h.click(620, 430, times=2)
+    h.click(615, 432, button=RIGHT)
+    time.sleep(0.3)
+    s.shot("text-menu")
+    h.key("Escape")
+    h.click(615, 432, button=RIGHT)
+    time.sleep(0.3)
+    h.click(660, 455)
+    time.sleep(0.3)
+    s.shot("text-cut")
+    h.key("End")
+    h.click(720, 432, button=RIGHT)
+    time.sleep(0.3)
+    s.shot("text-menu-without-selection")
+    h.click(765, 519)
+    time.sleep(0.3)
+    h.key("Escape")
+    [text] = s.save(d.home / "menu.excalidraw")
+    assert text["text"] == " twoone", text["text"]
+
+
 def labels(s):
     """Text in a shape and on an arrow belongs to it, wraps in it and moves with it."""
     h, d = s.hands, s.desktop
@@ -544,6 +573,7 @@ if __name__ == "__main__":
     steps.run("typing", alone(typing))
     steps.run("typing at once", alone(typing_at_once))
     steps.run("selecting text", alone(selecting_text))
+    steps.run("menu of a text", alone(menu_of_a_text))
     steps.run("labels", alone(labels))
     steps.run("input method", alone(input_method))
     steps.run("first text of a script", first_text_of_a_script)
