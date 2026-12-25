@@ -135,7 +135,7 @@ const original = { ...fireEvent };
 
 for (const [name, phase] of [["pointerDown", "down"], ["pointerMove", "move"], ["pointerUp", "up"], ["pointerCancel", "cancel"]] as const) {
   fireEvent[name] = ((target: Element, event: any = {}) => {
-    if (nested || !isCanvas(target)) return nested ? original[name](target, event) : played(null, () => original[name](target, event));
+    if (nested || !isCanvas(target)) return nested ? original[name](target, event) : played(null, () => { original[name](target, event); });
     const { clientX: x = 0, clientY: y = 0, pointerType, pointerId, button, buttons } = event;
     if (button === 2) isRightDown = phase === "down";
     const options = {
