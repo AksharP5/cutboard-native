@@ -148,8 +148,8 @@ priv fn expand<G: GlyphSource>(
                     if d.color >> 24 == 0 { continue }
                 }
                 let (shape, weight): (Shape, u32) = match op.kind {
-                    .FillPath => (Shape.Fill, 2 + path_weight(l, op))
-                    .StrokePath => (Shape.Stroke, 4 + 4 * path_weight(l, op))
+                    .FillPath => (Shape.Fill, 2 + path_weight(l, op, m, f.w, f.h))
+                    .StrokePath => (Shape.Stroke, 4 + 4 * (l.paths[op.at].points_end - l.paths[op.at].points))
                     .FillRect | .FillRRect => (Shape.Rect, 4)
                     _ => (Shape.StrokeRect, 16)
                 }
@@ -201,7 +201,7 @@ priv fn expand<G: GlyphSource>(
                 }
                 o.draw = f.draws.len().to_u32()
                 f.opened.push(o)
-                let (shape, weight): (Shape, u32) = if op.kind is .ClipPath { (Shape.Fill, 2 + path_weight(l, op)) } else { (Shape.Rect, 4) }
+                let (shape, weight): (Shape, u32) = if op.kind is .ClipPath { (Shape.Fill, 2 + path_weight(l, op, m, f.w, f.h)) } else { (Shape.Rect, 4) }
                 add_job(mut f, Draw { paint: .Clip, rule: op.rule, aa: op.aa, masked, area }, Job { shape, list: id, op: (i - 1).to_u32(), m, draw: 0, weight })
             }
             .Layer => {
@@ -238,9 +238,17 @@ priv fn expand<G: GlyphSource>(
 
 priv fn opacity(x: f64) -> u32 { (clamp(x, 0.0, 1.0) * 255.0 + 0.5).to_u32() }
 
-priv fn path_weight(l: List, op: Op) -> u32 {
-    let p = l.paths[op.at]
-    p.points_end - p.points
+priv fn path_weight(l: List, op: Op, m: geo.Affine, w: i32, h: i32) -> u32 {
+    let points: u32 = 0
+    for p in l.paths.view_of()[op.at.to_u64()..(op.at + op.n).to_u64()] { if op.n == 1 || is_piece_seen(p, m, w, h) { points += p.points_end - p.points } }
+    points
+}
+
+/// A closed path that lies wholly to one side of the viewport adds as much winding as it takes away.
+priv fn is_piece_seen(p: PathRec, m: geo.Affine, w: i32, h: i32) -> bool {
+    if p.points == p.points_end { return false }
+    let b = mapped(m, p.bounds)
+    b.x2 >= -1.0 && b.y2 >= -1.0 && b.x1 <= w.to_f64() + 1.0 && b.y1 <= h.to_f64() + 1.0
 }
 
 priv fn add_job(mut f: Frame, d: Draw, job: Job) {

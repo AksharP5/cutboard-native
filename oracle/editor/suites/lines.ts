@@ -55,8 +55,38 @@ const scripted: Case[] = both.flatMap(tool => [
   },
 ]);
 
+const edited: Case[] = [
+  {
+    name: "a line that is left with one point, clicked",
+    async script(r) {
+      await r.tool("line");
+      await r.drag([[700, 300], [820, 400]]);
+      await r.press("Enter", { mods: "ctrl" });
+      await r.click(820, 400);
+      await r.press("Backspace");
+      await r.click(697, 300);
+      await r.press("z", { mods: "ctrl" });
+    },
+  },
+  {
+    name: "a point deleted while another is under the pointer",
+    async script(r) {
+      await r.tool("line");
+      await r.drag([[300, 300], [420, 400]]);
+      await r.press("Enter", { mods: "ctrl" });
+      await r.move(600, 250, { mods: "alt" });
+      await r.click(600, 250, { mods: "alt" });
+      await r.move(700, 350, { mods: "alt" });
+      await r.press("Backspace");
+      await r.move(750, 420);
+      await r.press("z", { mods: "ctrl" });
+    },
+  },
+];
+
 export const cases: Case[] = [
   ...scripted,
+  ...edited,
   ...keyedCases("draw", 16, 7, rng => ({ state: { currentItemArrowType: rng.pick(["round", "sharp"] as const), currentItemRoundness: rng.pick(["round", "sharp"] as const) } }), draw),
   ...keyedCases("draw on a grid", 8, 7, () => ({ state: { gridModeEnabled: true } }), draw),
   ...keyedCases("draw by touch", 10, 6, () => ({}), [placePoints(both, "touch"), undo, redo, escape]),

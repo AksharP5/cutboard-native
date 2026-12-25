@@ -141,6 +141,14 @@ export const cases: Case[] = [
       await r.action("undo");
     },
   })),
+  {
+    name: "the side of a text being edited, pulled away from the pointer",
+    script: async r => {
+      await r.doubleClick(706, 353, { wait: 700 });
+      await r.drag([[703, 353], [687, 373], [711, 381], [660, 350]], { wait: 700 });
+      await r.press("Escape");
+    },
+  },
   ...randomCases("free and bound in frames", 20, 6, scene({ labels: true, texts: true, frames: true, groups: true }), [hands.act("bindText", "unbindText", "wrapTextInContainer"), hands.act("toggleWrap"), wrapKey, undo, redo]),
 ];
 

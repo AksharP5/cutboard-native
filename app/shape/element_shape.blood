@@ -121,14 +121,17 @@ pub fn generate_element_shape(e: model.Element, style: ShapeStyle) -> ElementSha
         .Line | .Arrow => linear_shape(e, style)
         .Freedraw => {
             let shape = ElementShape { ink: sketch.freedraw_outline_points(e.points, e.pressures, freedraw_options(e)) }
-            if is_path_a_loop(e.points) {
-                let options = sketch.Options { stroke: "none", ..generate_rough_options(e, false, style) }
-                shape.drawables.push(sketch.curve(sketch.freedraw_fill_curve_points(e.points), move options))
-            }
+            if is_path_a_loop(e.points) { shape.drawables.push(freedraw_fill(e, style)) }
             shape
         }
         .StickyNote | .Frame | .MagicFrame | .Text | .Image | .Selection => ElementShape {}
     }
+}
+
+/// What a freedraw stroke that ends where it began is filled with.
+pub fn freedraw_fill(e: model.Element, style: ShapeStyle) -> sketch.Drawable {
+    let options = sketch.Options { stroke: "none", ..generate_rough_options(e, false, style) }
+    sketch.curve(sketch.freedraw_fill_curve_points(e.points), move options)
 }
 
 priv fn one_shape(move drawable: sketch.Drawable) -> ElementShape { ElementShape { drawables: [move drawable] } }

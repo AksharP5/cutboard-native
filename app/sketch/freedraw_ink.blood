@@ -1,0 +1,240 @@
+/// The ink of a stroke while it is drawn: a further sample costs its own ink, however long the stroke is.
+namespace sketch
+
+/// A piece is cut off once its sides have this many points.
+priv const PIECE_POINTS: u64 = 64
+
+/// The first `kept` pieces from before and then `pieces` are the ink now. It looks different only within `bounds`.
+pub struct FreedrawChange { pub kept: u64, pub pieces: Vec<geo.Path>, pub bounds: geo.Bounds }
+
+/// How many points of either side lie before a cut, less one: it runs between the middles of the last two of each.
+@derive(Copy)
+priv struct Cut { a: u64, b: u64 }
+
+/// Follows a stroke and gives its ink in closed pieces. Filled together, they cover exactly what `freedraw_path` of
+/// `freedraw_outline_points` does: neighbours go along the line they were cut at in opposite directions.
+pub struct FreedrawInk {
+    pub options: Freedraw
+    /// The samples so far. The pressure is NaN where it isn't read.
+    priv seen: Vec<InkPoint> = []
+    priv cuts: Vec<Cut> = []
+    /// Around the ink that the next sample changes.
+    priv loose: geo.Bounds = geo.Bounds.EMPTY
+    /// A stroke of constant width.
+    priv trail: Vec<LaserPoint> = []
+    priv trail_sides: LaserSides = LaserSides {}
+    /// One of variable width: its centre line without the newest sample, and how many points of that `sides` has passed.
+    priv line: CentreLine = CentreLine {}
+    priv sides: StrokeSides = StrokeSides {}
+    priv passed: u64 = 0
+    /// How many samples the centre line has reached.
+    priv reached: u64 = 0
+}
+
+pub fn FreedrawInk.new(options: Freedraw) -> FreedrawInk { FreedrawInk { options } }
+
+/// The ink of a finished stroke.
+pub fn freedraw_pieces(points: [geo.Point], pressures: [f64], f: Freedraw) -> Vec<geo.Path> {
+    let ink = FreedrawInk.new(f)
+    ink.follow(points, pressures).pieces
+}
+
+/// What changed since the last call. If these samples don't go on from the ones before, everything did.
+pub fn FreedrawInk.follow(mut k: FreedrawInk, points: [geo.Point], pressures: [f64]) -> FreedrawChange {
+    let pressures: [f64] = if k.options.constant || k.options.simulate_pressure { [] } else { pressures }
+    let from = k.seen.len()
+    if from > 0 {
+        if !goes_on(k.seen, points, pressures) {
+            k = FreedrawInk.new(k.options)
+            return k.follow(points, pressures)
+        }
+        if points.len() == from { return FreedrawChange { kept: k.cuts.len() + 1, pieces: [], bounds: geo.Bounds.EMPTY } }
+    }
+    for i in from..points.len() {
+        k.seen.push(InkPoint { x: points[i].x, y: points[i].y, pressure: if i < pressures.len() { pressures[i] } else { std.f64.NAN } })
+    }
+    let change = FreedrawChange { kept: k.cuts.len(), pieces: [], bounds: k.loose }
+    let is_followed = if k.options.constant { k.follow_constant(from, mut change) } else { k.follow_variable(mut change) }
+    if !is_followed {
+        let outline = freedraw_outline_points(points, pressures, k.options)
+        change.pieces.push(freedraw_path(outline))
+        k.loose = geo.Bounds.of_points(outline)
+        for p in outline { change.bounds = change.bounds.include(p) }
+    }
+    // Paths are cut to hundredths.
+    change.bounds = geo.Bounds { x1: change.bounds.x1 - 0.01, y1: change.bounds.y1 - 0.01, x2: change.bounds.x2 + 0.01, y2: change.bounds.y2 + 0.01 }
+    change
+}
+
+/// Around what the outline has after the first points of its sides: those, the `end` and, near it, the `start`.
+priv fn loose_ink(a: [geo.Point], b: [geo.Point], fixed: Cut, end: [geo.Point], start: [geo.Point]) -> geo.Bounds {
+    let all = geo.Bounds.of_points(end)
+    // The curve before a point begins between the two before that.
+    for i in fixed.a - std.num.min(fixed.a, 2)..a.len() { all = all.include(a[i]) }
+    for i in fixed.b - std.num.min(fixed.b, 2)..b.len() { all = all.include(b[i]) }
+    if fixed.a > 2 && fixed.b > 2 { all } else { all.union(geo.Bounds.of_points(start)) }
+}
+
+/// Looks at every sample, but takes about a nanosecond for each.
+priv fn goes_on(seen: [InkPoint], points: [geo.Point], pressures: [f64]) -> bool {
+    if points.len() < seen.len() { return false }
+    let unlike: u64 = 0
+    for i in 0..seen.len() {
+        unlike = unlike | (seen[i].x.to_bits() ^ points[i].x.to_bits()) | (seen[i].y.to_bits() ^ points[i].y.to_bits())
+    }
+    if unlike != 0 { return false }
+    if pressures.len() == 0 { return true }
+    for i in 0..seen.len() {
+        let pressure = if i < pressures.len() { pressures[i] } else { std.f64.NAN }
+        if seen[i].pressure.to_bits() != pressure.to_bits() { return false }
+    }
+    true
+}
+
+/// False while the stroke is too short to have sides.
+priv fn FreedrawInk.follow_constant(mut k: FreedrawInk, from: u64, mut change: FreedrawChange) -> bool {
+    let size = k.options.stroke_width * CONSTANT_FREEDRAW_SIZE
+    if !(size > 0.0) { return false }
+    let known = Cut { a: k.trail_sides.forward.len(), b: k.trail_sides.backward.len() }
+    for i in from..k.seen.len() {
+        let at = LaserPoint { x: k.seen[i].x, y: k.seen[i].y, r: 1.0 }
+        let n = k.trail.len()
+        if n == 0 {
+            k.trail.push(at)
+            continue
+        }
+        if k.seen[i - 1].x == at.x && k.seen[i - 1].y == at.y { continue }
+        k.trail.push(streamlined(k.trail[n - 1], at, k.options.streamline))
+        if n < 2 { continue }
+        k.trail_sides.turn_at(k.trail[n - 2], k.trail[n - 1], k.trail[n], size)
+        if is_piece(k.cuts, k.trail_sides.forward, k.trail_sides.backward) {
+            let start = constant_start(k.trail, size)
+            push_piece(mut change.pieces, mut k.cuts, k.trail_sides.forward, k.trail_sides.backward, start, [start[0]])
+        }
+    }
+    let n = k.trail.len()
+    if n < 3 { return false }
+    let end: Vec<geo.Point> = Vec.with_capacity(50)
+    push_laser_end(mut end, geo.pt(k.trail[n - 2].x, k.trail[n - 2].y), geo.pt(k.trail[n - 1].x, k.trail[n - 1].y), size)
+    let start = constant_start(k.trail, size)
+    push_last_piece(mut change.pieces, k.cuts, k.trail_sides.forward, k.trail_sides.backward, end, start, [start[0]])
+    let (a, b) = (k.trail_sides.forward.len(), k.trail_sides.backward.len())
+    change.bounds = change.bounds.union(loose_ink(k.trail_sides.forward, k.trail_sides.backward, known, end, start))
+    k.loose = loose_ink(k.trail_sides.forward, k.trail_sides.backward, Cut { a, b }, end, start)
+    true
+}
+
+priv fn constant_start(trail: [LaserPoint], size: f64) -> Vec<geo.Point> {
+    let out: Vec<geo.Point> = Vec.with_capacity(20)
+    push_laser_start(mut out, geo.pt(trail[0].x, trail[0].y), geo.pt(trail[1].x, trail[1].y), size)
+    out
+}
+
+/// False while the stroke is too short to have sides.
+priv fn FreedrawInk.follow_variable(mut k: FreedrawInk, mut change: FreedrawChange) -> bool {
+    let o = freedraw_options(k.options)
+    let n = k.seen.len()
+    if n < 3 || !(o.size > 0.0) { return false }
+    let known = Cut { a: k.sides.left.len(), b: k.sides.right.len() }
+    // The newest sample is where the stroke ends, which the next one changes.
+    let from = if k.line.points.is_empty() { 1u64 } else { k.reached }
+    if from == 1 { k.line = CentreLine.new(k.seen[0], n) }
+    for i in from..n - 1 { k.line.reach(k.seen[i], false, o) }
+    k.reached = n - 1
+
+    // The first ten points tell with what pressure it starts.
+    if k.passed == 0 && k.line.points.len() > 10 { k.sides = StrokeSides.new(k.line.points, o) }
+    if k.line.points.len() > 10 {
+        while k.passed + 1 < k.line.points.len() && k.line.running - k.line.points[k.passed].running_length >= STROKE_END_LENGTH {
+            k.sides.pass(k.line.points, k.passed, k.line.running, 0.0, 0.0, o)
+            k.passed += 1
+            if is_piece(k.cuts, k.sides.left, k.sides.right) {
+                push_piece(mut change.pieces, mut k.cuts, k.sides.left, k.sides.right, [], variable_start(k.line, k.sides))
+            }
+        }
+    }
+
+    let length = k.line.points.len()
+    let running = k.line.running
+    k.line.reach(k.seen[n - 1], true, o)
+    let count = k.line.points.len()
+    if count > 1 {
+        if k.passed == 0 { k.sides = StrokeSides.new(k.line.points, o) }
+        let now = Cut { a: k.sides.left.len(), b: k.sides.right.len() }
+        let bend = k.sides.now
+        let last = k.line.points[count - 1]
+        for i in k.passed..count { k.sides.pass(k.line.points, i, last.running_length, 0.0, 0.0, o) }
+        let end: Vec<geo.Point> = Vec.with_capacity(32)
+        push_stroke_end(mut end, last, k.sides.now.radius)
+        let start = variable_start(k.line, k.sides)
+        push_last_piece(mut change.pieces, k.cuts, k.sides.left, k.sides.right, end, [], start)
+        change.bounds = change.bounds.union(loose_ink(k.sides.left, k.sides.right, known, end, start))
+        k.loose = loose_ink(k.sides.left, k.sides.right, now, end, start)
+        k.sides.left.truncate(now.a)
+        k.sides.right.truncate(now.b)
+        k.sides.now = bend
+    }
+    k.line.points.truncate(length)
+    k.line.running = running
+    count > 1
+}
+
+priv fn variable_start(line: CentreLine, sides: StrokeSides) -> Vec<geo.Point> {
+    let out: Vec<geo.Point> = Vec.with_capacity(16)
+    push_stroke_start(mut out, sides.right[0], line.points[0].point)
+    out
+}
+
+/// Whether the sides have come far enough since the last cut.
+priv fn is_piece(cuts: [Cut], a: [geo.Point], b: [geo.Point]) -> bool {
+    let last = if cuts.is_empty() { Cut { a: 0, b: 0 } } else { cuts[cuts.len() - 1] }
+    a.len() > 1 && b.len() > 1 && a.len() + b.len() - 2 - last.a - last.b >= PIECE_POINTS
+}
+
+/// Cuts the sides off at their last points. The first piece begins with `start`, which leads to `a`, and ends with
+/// `close`, which leads from `b` to the first of all.
+priv fn push_piece(mut out: Vec<geo.Path>, mut cuts: Vec<Cut>, a: [geo.Point], b: [geo.Point], start: [geo.Point], close: [geo.Point]) {
+    let to = Cut { a: a.len() - 1, b: b.len() - 1 }
+    let path = geo.Path { segs: Vec.with_capacity(PIECE_POINTS + 80) }
+    if cuts.is_empty() {
+        let first = if start.is_empty() { a[0] } else { start[0] }
+        path.segs.push(.Move(cut_middle(b[to.b], b[to.b - 1])))
+        for i in 1..to.b { bend(mut path, b[to.b - i], b[to.b - i - 1]) }
+        bend(mut path, b[0], close[0])
+        for i in 0..close.len() { bend(mut path, close[i], if i + 1 < close.len() { close[i + 1] } else { first }) }
+        path.segs.push(.Line(geo.pt(cut(first.x), cut(first.y))))
+        for i in 0..start.len() { bend(mut path, start[i], if i + 1 < start.len() { start[i + 1] } else { a[0] }) }
+        for i in 0..to.a { bend(mut path, a[i], a[i + 1]) }
+    } else {
+        let from = cuts[cuts.len() - 1]
+        path.segs.push(.Move(cut_middle(a[from.a - 1], a[from.a])))
+        for i in from.a..to.a { bend(mut path, a[i], a[i + 1]) }
+        path.segs.push(.Line(cut_middle(b[to.b], b[to.b - 1])))
+        for i in 1..to.b - from.b + 1 { bend(mut path, b[to.b - i], b[to.b - i - 1]) }
+    }
+    path.segs.push(.Close)
+    out.push(move path)
+    cuts.push(to)
+}
+
+/// From the last cut around the end of the stroke, or with `start` and `close` all of it.
+priv fn push_last_piece(
+    mut out: Vec<geo.Path>, cuts: [Cut], a: [geo.Point], b: [geo.Point], end: [geo.Point], start: [geo.Point], close: [geo.Point],
+) {
+    let from = if cuts.is_empty() { Cut { a: 0, b: 0 } } else { Cut { a: cuts[cuts.len() - 1].a - 1, b: cuts[cuts.len() - 1].b - 1 } }
+    let around: Vec<geo.Point> = Vec.with_capacity(start.len() + a.len() - from.a + end.len() + b.len() - from.b + close.len())
+    if cuts.is_empty() { for p in start { around.push(p) } }
+    for i in from.a..a.len() { around.push(a[i]) }
+    for p in end { around.push(p) }
+    for i in 1..b.len() - from.b + 1 { around.push(b[b.len() - i]) }
+    if cuts.is_empty() {
+        for p in close { around.push(p) }
+        out.push(freedraw_path(around))
+        return
+    }
+    let path = geo.Path { segs: Vec.with_capacity(around.len() + 2) }
+    path.segs.push(.Move(cut_middle(around[0], around[1])))
+    for i in 1..around.len() - 1 { bend(mut path, around[i], around[i + 1]) }
+    path.segs.push(.Close)
+    out.push(move path)
+}
