@@ -27,8 +27,11 @@ for (const file of readdirSync(folder).filter((f) => f.endsWith(".json")).sort()
       skipped = depth;
       continue;
     }
-    const label = /^(button|a|input|textarea|select)$/.test(tag) ? (name ?? text) : text;
+    const isControl = /^(button|a|input|textarea|select|label|li)$/.test(tag) && !!(name ?? text) && !/control-label/.test(cls ?? "");
+    const label = isControl ? (name ?? text) : text;
     if (label && tag !== "h1" && tag !== "option") list.push([label, ...box]);
+    // What is written inside a control is a part of it.
+    if (isControl) skipped = depth;
   }
   result.push([state, width, height, list]);
 }

@@ -36,6 +36,54 @@ struct Picker {
     offers_transparent: bool = true
 }
 
+/// The picker for one of the colors, as the selection and the tool make it.
+fn Parts.picker_for(p: Parts, mut e: editor.Editor, popup: model.Popup) -> Picker {
+    match popup {
+        .ElementStroke => {
+            let is_note = e.color_target(.Stroke) is .Sticky
+            let offer = e.color_picks(.Stroke)
+            Picker {
+                popup, label: p.t(if is_note { "labels.textColor" } else { "labels.stroke" }), color: e.style_values().stroke_color, picks: offer.picks.clone()
+                slot: .Some(if is_note { .StickyNoteStroke } else { .ElementStroke }), offers_transparent: offer.offers_transparent
+            }
+        }
+        .CanvasBackground => {
+            let color = e.state.view_background_color.clone()
+            Picker { popup, label: p.t("labels.canvasBackground"), color: .Some(color), picks: [c.clone() for c in model.DEFAULT_CANVAS_BACKGROUND_PICKS], has_palette: false }
+        }
+        _ => {
+            let is_bucket = e.state.active_tool.ty is .BucketFill
+            let offer = if is_bucket { e.bucket_fill_picks() } else { e.color_picks(.Background) }
+            let slot: PickSlot = if is_bucket { .BucketFill } else if e.color_target(.Background) is .Sticky { .StickyNoteBackground } else { .ElementBackground }
+            let color: Option<str> = if is_bucket { .Some(bucket_color(e)) } else { e.style_values().background_color }
+            Picker { popup: .ElementBackground, label: p.t("labels.background"), color: move color, picks: offer.picks.clone(), slot: .Some(slot), offers_transparent: offer.offers_transparent }
+        }
+    }
+}
+
+/// `getBucketFillBackgroundColor`: a fill without a color would not show, so green stands in.
+priv fn bucket_color(e: editor.Editor) -> str {
+    let color = e.state.current_item_background_color
+    if model.is_transparent(color) { model.COLOR_GREEN[model.DEFAULT_ELEMENT_BACKGROUND_COLOR_INDEX].clone() } else { color.clone() }
+}
+
+/// The picker whose popup is open.
+fn Parts.open_picker(p: Parts, mut e: editor.Editor) -> Option<Picker> {
+    let popup = e.state.open_popup?
+    if popup is .ElementStroke | .ElementBackground | .CanvasBackground { .Some(p.picker_for(mut e, popup)) } else { .None }
+}
+
+/// Gives the picked color to what the picker is for.
+fn Parts.take_color(mut p: Parts, mut e: editor.Editor, popup: model.Popup, color: str) {
+    let change = editor.ColorChange { color: .Some(color.clone()) }
+    let is_bucket = popup is .ElementBackground && e.state.active_tool.ty is .BucketFill
+    let _ = p.run(mut e, match popup {
+        .ElementStroke => .ChangeStrokeColor(move change)
+        .CanvasBackground => .ChangeViewBackgroundColor(move change)
+        _ => if is_bucket { .ChangeBucketFillBackgroundColor { color: color.clone() } } else { .ChangeBackgroundColor(move change) }
+    })
+}
+
 const PICKER_HOTKEYS: [str; 15] = ["q", "w", "e", "r", "t", "a", "s", "d", "f", "g", "z", "x", "c", "v", "b"]
 
 fn color_of(color: str) -> raster.Color {
@@ -58,6 +106,8 @@ fn place_in_palette(palette: [model.PaletteColor], color: str) -> Option<(u64, u
     .None
 }
 
+fn place_of(palette: [model.PaletteColor], color: Option<str>) -> Option<(u64, u64)> { place_in_palette(palette, color ?? return .None) }
+
 /// The shade a palette colour shows at, for colours that have shades.
 fn shade_at(color: model.PaletteColor, shade: u64) -> str { color.shades[if color.shades.len() > 1 { shade } else { 0 }].clone() }
 
@@ -68,16 +118,17 @@ priv fn custom_colors(e: editor.Editor, popup: model.Popup, palette: [model.Pale
     for x in e.scene.elements {
         if x.is_deleted { continue }
         let color = if popup is .ElementStroke { x.stroke_color } else { x.background_color }
-        if known.get(color) is .Some(i) {
+        if (try known.get(color)).ok() is .Some(i) {
             used[i].1 += 1
             continue
         }
         if model.is_transparent(color) || place_in_palette(palette, color).is_some() { continue }
-        known.set(color.clone(), used.len())
+        known.insert(color.clone(), used.len())
         used.push((color.clone(), 1))
     }
     used.sort_by { a, b => b.1.cmp(a.1) }
-    [c.0.clone() for c in used].take(model.MAX_CUSTOM_COLORS_USED_IN_CANVAS).to_vec()
+    used.truncate(model.MAX_CUSTOM_COLORS_USED_IN_CANVAS)
+    [c.0.clone() for c in used]
 }
 
 /// Shows the strip, unless the panel is a narrow one, and the current colour. Returns a colour that was picked.
@@ -113,7 +164,8 @@ fn describe_picker(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui, k: Pic
     }
     if is_open {
         p.picker.open(mut e, k)
-        properties_popover(mut p, mut ui, trigger, k.label) { ui => picker_popup(mut p, mut e, mut ui, k, strip, mut picked) }
+        let device = p.device
+        properties_popover(device, mut ui, trigger, k.label) { ui => picker_popup(mut p, mut e, mut ui, k, strip, mut picked) }
     } else if p.picker.shown == .Some(k.popup) {
         p.picker.shown = .None
     }
@@ -125,7 +177,7 @@ fn describe_picker(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui, k: Pic
 priv fn PickerState.open(mut s: PickerState, mut e: editor.Editor, k: Picker) {
     if s.shown == .Some(k.popup) { return }
     let palette = model.element_color_palette()
-    let place = if k.color is .Some(color) { place_in_palette(palette, color) } else { .None }
+    let place = place_of(palette, k.color)
     s.shown = .Some(k.popup)
     s.customs = if k.has_palette { custom_colors(e, k.popup, palette) } else { [] }
     s.shade = if k.popup is .ElementBackground { model.DEFAULT_ELEMENT_BACKGROUND_COLOR_INDEX } else { model.DEFAULT_ELEMENT_STROKE_COLOR_INDEX }
@@ -159,7 +211,7 @@ priv fn top_picks(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui, k: Pick
     let slot = k.slot ?? return id
     if reply.moved is .Some((from, to)) {
         let picks = k.picks.clone()
-        if picks.remove(from) is .Some(color) { picks.insert(to, color) }
+        move_item(mut picks, from, to)
         p.pin_colors(mut e, slot, .Some(move picks))
     }
     if reply.placed is .Some((at, value)) {
@@ -169,7 +221,8 @@ priv fn top_picks(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui, k: Pick
     }
     if p.picker.strip_menu_of == .Some(k.popup) {
         let name = p.t("colorPicker.resetTopPicks")
-        let stays = ui.context_menu(p.picker.strip_menu, name) { ui => if ui.menu_item(name, disabled: !is_custom) { p.pin_colors(mut e, slot, .None) } }
+        let at = p.picker.strip_menu
+        let stays = ui.context_menu(at, name) { ui => if ui.menu_item(name, disabled: !is_custom) { p.pin_colors(mut e, slot, .None) } }
         if !stays {
             p.picker.strip_menu = .None
             p.picker.strip_menu_of = .None
@@ -196,6 +249,13 @@ priv fn Parts.pinned(p: Parts, e: editor.Editor, slot: Option<PickSlot>) -> bool
         .StickyNoteStroke => pins.sticky_note_stroke.is_some()
         .StickyNoteBackground => pins.sticky_note_background.is_some()
     }
+}
+
+/// Puts an item in another place, the rest closing up.
+fn move_item<T: std.Clone>(mut list: Vec<T>, from: u64, to: u64) {
+    let item = list[from].clone()
+    let _ = try list.remove(from)
+    let _ = try list.insert(to, move item)
 }
 
 /// Keeps these colours in the strip, or its usual ones.
@@ -262,7 +322,7 @@ priv fn picker_popup(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui, k: P
             let is_narrow = !(p.device.styles_panel is .Full)
             if is_narrow { ui.row(pad: widget.Pad.xy(8.0, 0.0)) { ui => ui.text(p.t(if k.popup is .ElementStroke { "labels.stroke" } else { "labels.background" })) } }
             let palette = model.element_color_palette()
-            let place = if k.color is .Some(color) { place_in_palette(palette, color) } else { .None }
+            let place = place_of(palette, k.color)
             if place is .Some((i, shade)) { if palette[i].shades.len() > 1 { p.picker.shade = shade } }
             let list = Swatches { color: k.color.clone(), strip: if k.slot.is_some() && !is_narrow { strip } else { 0 }, has_keys: !p.device.is_phone() }
             if !p.picker.customs.is_empty() {
@@ -331,7 +391,7 @@ priv struct Swatches { color: Option<str>, strip: u64, has_keys: bool }
 priv fn Swatches.swatch(s: Swatches, mut p: Parts, mut ui: widget.Ui, o: Offer) -> bool {
     // Upstream frames every colour of the drawing's own, however dark.
     let outline = if ui.theme.is_dark { ui.theme.gray_80 } else { ui.theme.gray_20 }
-    let frame = if o.section is .Custom { .Some(widget.Style { base: widget.Look { ring: outline, ring_width: 1.0 }, radii: raster.Radii.all(6.0) }) } else { .None }
+    let frame: Option<widget.Style> = if o.section is .Custom { .Some(widget.Style { base: widget.Look { ring: outline, ring_width: 1.0 }, radii: raster.Radii.all(6.0) }) } else { .None }
     let is_clicked = false
     ui.stack(style: frame) { ui =>
         is_clicked = ui.swatch(o.name, color_of(o.color), size: .Large, is_on: o.is_on, hotkey: if s.has_keys { o.key.clone() } else { "" }, roves: true)

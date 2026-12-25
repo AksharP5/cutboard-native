@@ -48,8 +48,15 @@ pub fn Chrome.handle(mut c: Chrome, mut e: editor.Editor, move event: editor.Eve
     c.parts.now = now
     if c.take_reply(mut e, event) { return std.mem.take(mut c.parts.requests) }
     let is_typing = c.ui.is_typing()
-    if event is .Pointer(x) { c.parts.clicked_with = .Some(x.device) }
+    if event is .Pointer(x) {
+        c.parts.clicked_with = .Some(x.device)
+        c.parts.pointer = geo.pt(x.x, x.y)
+    }
     if event is .Key(_) { c.parts.clicked_with = .None }
+    if c.parts.eye_dropper_event(mut e, event) || c.parts.popup_key(mut e, event, is_typing) {
+        c.is_behind = true
+        return std.mem.take(mut c.parts.requests)
+    }
     let route = if widget_event(event) is .Some(w) { c.ui.event(w, now) } else { widget.Route.Canvas }
     // What the interface makes of it comes first: a field left by a press must still find its element selected.
     if c.ui.is_stale() { c.describe(mut e) }
@@ -66,6 +73,13 @@ pub fn Chrome.handle(mut c: Chrome, mut e: editor.Editor, move event: editor.Eve
         c.keep(move asked)
     }
     std.mem.take(mut c.parts.requests)
+}
+
+/// The popups of the styles that have the keys while they are open.
+priv fn Parts.popup_key(mut p: Parts, mut e: editor.Editor, event: editor.Event, is_typing: bool) -> bool {
+    let .Key(k) = event else { return false }
+    if !k.down || k.composing { return false }
+    p.arrowhead_key(mut e, k) || p.font_key(mut e, k) || p.picker_key(mut e, k, is_typing)
 }
 
 /// The clipboard's text for the field that asked for it.
@@ -85,6 +99,8 @@ fn Chrome.keep(mut c: Chrome, move asked: Vec<editor.Request>) {
             c.ui.set_focus(0, false)
             continue
         }
+        // The eye dropper is a part of the interface here.
+        if r is .PickColor { .. } { continue }
         c.parts.requests.push(move r)
     }
 }

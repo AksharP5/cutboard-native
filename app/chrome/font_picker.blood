@@ -36,7 +36,7 @@ priv fn font_icon(family: model.FontFamily) -> widget.Icon {
 priv fn font_name(family: model.FontFamily) -> str {
     match family {
         .BuiltIn(id) => model.builtin_font_name(id) ?? "Unknown"
-        .Custom(name) => if name.find(":") is .Some(i) { "${name[i + 1..]}" } else { name.clone() }
+        .Custom(name) => "${name[(name.find(":") ?? return name.clone()) + 1..]}"
     }
 }
 
@@ -92,14 +92,14 @@ fn font_picker(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
     let strip: u64 = 0
     if is_narrow {
         if narrow_button(mut p, mut ui, p.t("labels.showFonts"), widget.Icon.Text, NarrowButton { is_open: .Some(is_open) }) { toggle_fonts(mut e, mut is_open) }
-        fonts_popup(mut p, mut e, mut ui, FontList { chosen: chosen.clone(), picks, strip, anchor: ui.last(), is_open })
+        fonts_popup(mut p, mut e, mut ui, FontList { chosen: chosen.clone(), picks: picks.clone(), strip, anchor: ui.last(), is_open })
         return
     }
     ui.row(w: .Fill, h: .Px(40.0)) { ui =>
         strip = font_strip(mut p, mut e, mut ui, picks, chosen, mut picked)
         ui.row(w: .Px(16.0), justify: .Center) { ui => ui.separator(length: .Px(16.0), is_upright: true) }
         if list_button(mut ui, p.t("labels.showFonts"), p.t("labels.showFonts"), widget.Icon.Text, widget.ButtonStyle { is_on: .Some(is_open), opens: .Some(is_open) }) { toggle_fonts(mut e, mut is_open) }
-        fonts_popup(mut p, mut e, mut ui, FontList { chosen: chosen.clone(), picks, strip, anchor: ui.last(), is_open })
+        fonts_popup(mut p, mut e, mut ui, FontList { chosen: chosen.clone(), picks: picks.clone(), strip, anchor: ui.last(), is_open })
     }
     if picked is .Some(family) { p.choose_font(mut e, family) }
 }
@@ -118,9 +118,9 @@ priv fn font_strip(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui, picks:
         let name = pick_name(p, family)
         let has_sample = needs_sample(family, picks)
         let is_on = chosen == .Some(family.clone())
-        let style = widget.ButtonStyle { is_on: .Some(is_on), disabled: !is_known(family), icon: if has_sample { .None } else { .Some(font_icon(family)) } }
+        let icon: Option<widget.Icon> = if has_sample { .None } else { .Some(font_icon(family)) }
         ui.stack(w: .Px(32.0), h: .Px(32.0)) { ui =>
-            if ui.button(name, widget.ButtonStyle { w: .Px(32.0), label: if has_sample { " " } else { "" }, ..style }) { picked = .Some(family.clone()) }
+            if ui.button(name, widget.ButtonStyle { w: .Px(32.0), label: if has_sample { " " } else { "" }, is_on: .Some(is_on), disabled: !is_known(family), icon }) { picked = .Some(family.clone()) }
             let id = ui.last()
             ui.tooltip(name, delay: TITLE_DELAY)
             if ui.context(id) is .Some(at) { p.fonts.strip_menu = .Some(at) }
@@ -130,7 +130,7 @@ priv fn font_strip(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui, picks:
     let id = ui.last()
     if reply.moved is .Some((from, to)) {
         let next = picks.to_vec()
-        if next.remove(from) is .Some(family) { next.insert(to, family) }
+        move_item(mut next, from, to)
         p.pin_fonts(mut e, .Some(move next))
     }
     if reply.placed is .Some((at, value)) {
@@ -144,7 +144,8 @@ priv fn font_strip(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui, picks:
     }
     if p.fonts.strip_menu.is_some() {
         let name = p.t("fontList.resetTopPicks")
-        if !ui.context_menu(p.fonts.strip_menu, name, { ui => if ui.menu_item(name, disabled: !is_custom) { p.pin_fonts(mut e, .None) } }) { p.fonts.strip_menu = .None }
+        let at = p.fonts.strip_menu
+        if !ui.context_menu(at, name, { ui => if ui.menu_item(name, disabled: !is_custom) { p.pin_fonts(mut e, .None) } }) { p.fonts.strip_menu = .None }
     }
     id
 }
@@ -163,6 +164,12 @@ fn Parts.choose_font(mut p: Parts, mut e: editor.Editor, family: model.FontFamil
 priv fn Parts.hover_font(mut p: Parts, mut e: editor.Editor, family: model.FontFamily) {
     p.fonts.hovered = .Some(family.clone())
     let _ = p.run(mut e, .ChangeFontFamily(editor.FontFamilyChange { hovered: .Some(family.clone()), reset_containers: true }))
+}
+
+/// The first font found is tried when the chosen one was not.
+priv fn Parts.hover_first(mut p: Parts, mut e: editor.Editor, chosen: Option<model.FontFamily>) {
+    let fonts = selectable(p, chosen)
+    if fonts.is_empty() { p.leave_fonts(mut e) } else { p.hover_font(mut e, fonts[0]) }
 }
 
 fn Parts.leave_fonts(mut p: Parts, mut e: editor.Editor) {
@@ -187,7 +194,8 @@ priv fn fonts_popup(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui, k: Fo
     } else if p.fonts.hovered.is_none() && p.fonts.scene_of != k.chosen {
         p.fonts.find_in_scene(e, k.chosen)
     }
-    properties_popover(mut p, mut ui, k.anchor, p.t("labels.fontFamily")) { ui =>
+    let device = p.device
+    properties_popover(device, mut ui, k.anchor, p.t("labels.fontFamily")) { ui =>
         ui.column(key: "fonts", w: .Px(216.0)) { ui => font_list(mut p, mut e, mut ui, k) }
         let whole = ui.last()
         let is_outside = if ui.rect(whole) is .Some(r) { p.pointer.x < r.x1 - 12.0 || p.pointer.x > r.x2 + 12.0 || p.pointer.y < r.y1 - 12.0 || p.pointer.y > r.y2 + 12.0 } else { false }
@@ -235,7 +243,7 @@ priv fn font_list(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui, k: Font
             let reply = ui.quick_search(p.t("quickSearch.placeholder"), mut p.fonts.search)
             if reply.changed {
                 p.fonts.hovered = .None
-                if !selectable(p, k.chosen).contains(k.chosen ?? .BuiltIn(0)) { if selectable(p, k.chosen).get(0) is .Some(first) { p.hover_font(mut e, first) } else { p.leave_fonts(mut e) } }
+                if !selectable(p, k.chosen).contains(k.chosen ?? .BuiltIn(0)) { p.hover_first(mut e, k.chosen) }
             }
             if p.fonts.must_search {
                 ui.set_focus(reply.id, false)
@@ -248,7 +256,7 @@ priv fn font_list(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui, k: Font
     let is_empty = scene.is_empty() && others.is_empty()
     let most = 7.0 * (ui.metrics.button + 2.0) + 2.0 * (8.0 + 1.3 * 12.0) + 16.0
     let highlighted = if p.fonts.hovered.is_some() { p.fonts.hovered.clone() } else { k.chosen.clone() }
-    let first = if scene.is_empty() { others.get(0).cloned() } else { scene.get(0).cloned() }
+    let first: Option<model.FontFamily> = if scene.len() > 0 { .Some(scene[0].clone()) } else if others.len() > 0 { .Some(others[0].clone()) } else { .None }
     let list = ui.id("list")
     ui.scroll(widget.Box { key: "list", w: .Fill, max_h: most, shrink: true, role: .Menu, name: p.t("labels.fontFamily") }, false) { ui =>
         if is_empty {
@@ -274,7 +282,7 @@ priv fn font_list(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui, k: Font
     if p.device.styles_panel is .Full {
         ui.block(h: .Px(8.0))
         let is_custom = if e.state.font_top_picks is .Some(pinned) { !pinned.is_empty() } else { false }
-        if tip(mut p, mut ui, p.t("fontList.topPicksTip"), p.t("fontList.resetTopPicks"), is_custom, icon: .Some(widget.Icon.DragDrop)) { p.pin_fonts(mut e, .None) }
+        if tip(mut p, mut ui, p.t("fontList.topPicksTip"), p.t("fontList.resetTopPicks"), is_custom, .Some(widget.Icon.DragDrop)) { p.pin_fonts(mut e, .None) }
     }
 }
 
@@ -329,7 +337,7 @@ fn Parts.font_key(mut p: Parts, mut e: editor.Editor, k: editor.Key) -> bool {
     let chosen = e.chosen_font_family()
     let fonts = selectable(p, chosen)
     let current = if p.fonts.hovered.is_some() { p.fonts.hovered.clone() } else { chosen }
-    let at = if current is .Some(f) { fonts.find_index({ x => x == f }) } else { .None }
+    let at = fonts.find_index({ x => current == .Some(x.clone()) })
     if k.key == "Enter" {
         if at is .Some(i) { p.choose_font(mut e, fonts[i]) }
         return true
