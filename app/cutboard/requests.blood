@@ -1,43 +1,81 @@
-/// What the editor asks for, done by the system.
+/// What the editor and the interface ask for, done by the system. What takes long becomes a job; its answer comes later.
 namespace cutboard
+
+/// What an open file dialog is for.
+@derive(Copy)
+enum Asked { Files { id: u32, purpose: editor.OpenPurpose }, Path { id: u32 } }
 
 pub fn Desk.fulfil(mut d: Desk, mut app: platform.App, move request: editor.Request) needs { platform.Sdl } {
     match move request {
-        .SetCursor(cursor) => { d.cursor = cursor }
-        .OpenUrl { url, .. } => { if (try platform.open_url(url)) is .Err(e) { d.editor.state.error_message = .Some(e.reason.clone()) } }
+        .SetCursor(cursor) => { d.cursor = move cursor }
+        .ReadClipboard { id } => d.read_clipboard(mut app, id)
+        .WriteClipboard { id, content } => {
+            let done = try app.write_clipboard(d.window, clip_items(move content))
+            d.send(mut app, .Reply(.ClipboardWritten { id, ok: done.is_ok() }))
+        }
+        .OpenFiles { id, purpose } => {
+            let filters: Vec<platform.Filter> = match purpose {
+                .Scene => [platform.Filter { name: "Drawings", extensions: ["excalidraw", "json", "png", "svg"] }, any_file()]
+                .Image => [platform.Filter { name: "Pictures", extensions: ["png", "jpg", "jpeg", "svg", "gif", "webp", "bmp", "ico", "avif", "jfif"] }, any_file()]
+                .Library => [platform.Filter { name: "Libraries", extensions: ["excalidrawlib", "json"] }, any_file()]
+            }
+            let is_many = purpose is .Image
+            let shown = app.open_files(d.window, platform.FileDialog { filters, location: d.folder.clone(), many: is_many })
+            d.dialogs.push((shown, .Files { id, purpose }))
+        }
+        .AskSavePath { id, name, extension } => {
+            let filters: Vec<platform.Filter> = [platform.Filter { name: "${std.text.upper(extension)}", extensions: [extension.clone()] }, any_file()]
+            let shown = app.save_file(d.window, platform.FileDialog { filters, location: if d.folder == "" { name } else { std.path.join(d.folder, name) } })
+            d.dialogs.push((shown, .Path { id }))
+        }
+        .WriteFile { id, path, bytes, replaces } => d.jobs.push(.WriteFile { id, path, bytes, replaces })
+        .Export(export) => d.jobs.push(.Export(move export))
+        .PrepareImage { id, file_id, mime_type, bytes, max_side } => d.jobs.push(.PrepareImage { id, file_id, mime_type, bytes, max_side })
+        .ShowFile { file_id } => {
+            if d.editor.files.get(file_id) is .Some(file) {
+                d.jobs.push(.ShowFile { file_id, mime_type: file.mime_type.clone(), bytes: file.bytes.clone() })
+            }
+        }
+        .FetchImages { id, urls } => d.jobs.push(.FetchImages { id, urls })
+        .OpenUrl { url, .. } => { if (try platform.open_url(url)) is .Err(e) { d.say(e.reason) } }
         .ToggleFullScreen => d.window.set_state(if d.window.state() is .Fullscreen { .Normal } else { .Fullscreen })
         _ => {}
     }
 }
 
-fn interface_cursor(c: widget.Cursor) -> platform.Cursor {
-    match c {
-        .Default => .Default
-        .Pointer => .Pointer
-        .Text => .Text
-        .Grab => .Grab
-        .Grabbing => .Grabbing
-        .Move => .Move
-        .Crosshair => .Crosshair
-        .NotAllowed => .NotAllowed
-        .EwResize => .EwResize
-        .NsResize => .NsResize
+priv fn any_file() -> platform.Filter { platform.Filter { name: "All files", extensions: ["*"] } }
+
+/// Shows a message that something went wrong.
+pub fn Desk.say(mut d: Desk, trouble: str) {
+    d.editor.state.error_message = .Some(trouble.clone())
+    d.chrome.invalidate()
+}
+
+fn Desk.on_dialog(mut d: Desk, mut app: platform.App, move answer: platform.DialogResult) needs { platform.Sdl } {
+    let .Some(at) = d.dialogs.find_index({ x => x.0 == answer.id }) else { return }
+    let .Ok((_, asked)) = try d.dialogs.remove(at) else { return }
+    if answer.error is .Some(reason) { d.say(reason) }
+    if answer.paths.len() > 0 { if std.path.parent_view(answer.paths[0]) is .Some(folder) { d.folder = folder.to_owned() } }
+    match asked {
+        .Files { id, purpose } => d.jobs.push(.ReadChosen { id, purpose, paths: answer.paths })
+        .Path { id } => d.send(mut app, .Reply(.SavePath { id, path: if answer.paths.is_empty() { .None } else { .Some(answer.paths[0].clone()) } }))
     }
 }
 
-fn system_cursor(c: editor.Cursor) -> platform.Cursor {
-    match c {
-        .Auto => .Default
-        .Text => .Text
-        .Crosshair | .Eraser { .. } | .Laser { .. } | .BucketFill { .. } => .Crosshair
-        .Grabbing => .Grabbing
-        .Grab | .Rotate { .. } => .Grab
-        .Pointer => .Pointer
-        .Move => .Move
-        .Wait => .Wait
-        .EwResize => .EwResize
-        .NsResize => .NsResize
-        .NeswResize => .NeswResize
-        .NwseResize => .NwseResize
+/// Files are read first; text can go straight to the editor.
+fn Desk.on_drop(mut d: Desk, mut app: platform.App, move drop: platform.Drop) needs { platform.Sdl } {
+    let given = editor.Drop { x: drop.x, y: drop.y, mods: mods_of(app.mods()), text: drop.text.clone() }
+    if drop.files.is_empty() { d.send(mut app, .Drop(move given)) } else { d.jobs.push(.ReadDropped { drop: move given, paths: drop.files }) }
+}
+
+/// What a job came to.
+pub fn Desk.take_answer(mut d: Desk, mut app: platform.App, move answer: Answer) needs { platform.Sdl } {
+    let Answer { event, trouble, picture, copy } = move answer
+    if trouble != "" { d.say(trouble) }
+    if move picture is .Some((file_id, shown)) { d.images.insert(file_id, move shown) }
+    if move copy is .Some(c) {
+        let done = try app.write_clipboard(d.window, picture_items(c.mime, move c.bytes))
+        d.send(mut app, .Reply(.Saved { id: c.id, outcome: if done is .Err(e) { .Failed(e.reason.clone()) } else { .Done } }))
     }
+    if move event is .Some(e) { d.send(mut app, move e) }
 }

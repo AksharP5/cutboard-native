@@ -217,8 +217,8 @@ priv fn straighten_route(route: [f64]) -> Vec<f64> {
 struct ErEnd { edge: u64, at: u64, toward: f64 }
 
 /// The layout brings every edge that ends on one side of a box to the middle of that side, where their markers would cover each other. This
-/// spaces them along the side, in the order they fan out.
-priv fn spread_ends(mut edges: Vec<CEdge>, nodes: [CNode], cards: [ErCard]) {
+/// spaces them along the side, at most `most` apart, in the order they fan out. `sizes` are the boxes as drawn.
+priv fn spread_ends(mut edges: Vec<CEdge>, nodes: [CNode], sizes: [(f64, f64)], most: f64) {
     let sides: Vec<(u64, Vec<ErEnd>)> = []
     for i in 0..edges.len() {
         let e = edges[i].clone()
@@ -243,10 +243,9 @@ priv fn spread_ends(mut edges: Vec<CEdge>, nodes: [CNode], cards: [ErCard]) {
         let node = sides[k].0 / 4
         let vertical = sides[k].0 & 1
         let c = nodes[node]
-        let w = if c.is_group { c.w } else { cards[node].w }
-        let h = if c.is_group { c.h } else { cards[node].h }
+        let (w, h) = sizes[node]
         let gaps = (list.len() - 1).to_f64()
-        let step = geo.js.max(geo.js.min(18.0, ((if vertical == 1 { h } else { w }) - 28.0) / gaps), 0.0)
+        let step = geo.js.max(geo.js.min(most, ((if vertical == 1 { h } else { w }) - 28.0) / gaps), 0.0)
         list.sort_by { a, b => compare(a.toward, b.toward) }
         for i in 0..list.len() { edges[list[i].edge].route[list[i].at + vertical] = (if vertical == 1 { c.y } else { c.x }) + (i.to_f64() - gaps / 2.0) * step }
     }
@@ -435,7 +434,9 @@ fn render_er(db: ErDb, config: Conf, look: Look) -> Drawing needs { Widths } {
     let layout = compound_layout(mut nodes, mut edges, root, LayeredOptions {
         node_sep: number_option(conf, "nodeSpacing", 48.0), edge_sep: 20.0, rank_sep: number_option(conf, "rankSpacing", 64.0), port_sep: 24.0
     })
-    spread_ends(mut edges, nodes, cards)
+    let sizes: Vec<(f64, f64)> = []
+    for i in 0..nodes.len() { sizes.push(if nodes[i].is_group { (nodes[i].w, nodes[i].h) } else { (cards[i].w, cards[i].h) }) }
+    spread_ends(mut edges, nodes, sizes, 18.0)
     // A subgraph gets its size from the layout, so its loops hang outside it and may widen the diagram.
     let layout_width = layout.width
     for own in loops {
