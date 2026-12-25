@@ -13,6 +13,7 @@ const outside = /visually-hidden|drag-input-unit|excalidraw-textEditorContainer|
 /** Controls that upstream leaves without a name of their own. */
 const nameless = ({ cls = "", testid }: Element, before: Element[]) =>
   before.at(-1)?.cls === "frame-name" ? "Frame tool"
+  : cls === "excalidraw-hyperlinkContainer-input" ? "Type or paste your link here"
   : cls === "close" ? "Close"
   : /drag-input$/.test(cls) ? (before.findLast((e) => e.cls === "drag-input-label")?.text ?? ["A", "Sweep", "Start"][before.filter((e) => e.cls === "drag-input-label" && !e.text).length - 1])
   : (testid === "main-menu-trigger" ? "Menu" : cls.includes("disable-view-mode") ? "View mode" : undefined);

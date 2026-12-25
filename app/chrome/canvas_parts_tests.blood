@@ -150,3 +150,31 @@ test "a key that takes up a tool shows it at the pointer for a moment" { provide
     s.wait(3000.0)
     assert s.c.parts.cursor_hint.icon.is_none()
 } }
+
+test "the link of a shape is written, followed, changed and removed over it" { provide { std.sys.SystemFs } {
+    let s = Stage.open()?
+    defer s.close()
+    s.draw("r")
+    s.key("k", CTRL)
+    s.type_text("example.com")
+    s.key("Enter")
+    assert s.e.scene.elements[0].link == .Some("example.com") && s.e.state.show_hyperlink_popup is .Info
+    s.asked.clear()
+    s.click(.Link, "example.com")?
+    assert s.asked.any({ x => x is .OpenUrl { .. } })
+    s.click(.Button, "Edit")?
+    s.key("a", CTRL)
+    s.type_text("example.org")
+    // A press beside it keeps what was typed.
+    s.click_at(1000.0, 700.0)
+    assert s.e.scene.elements[0].link == .Some("example.org") && !s.has(.TextField, "Type or paste your link here")
+    s.click_at(602.0, 400.0)
+    s.key("k", CTRL)
+    s.type_text("nowhere")
+    s.key("Escape")
+    assert s.e.state.show_hyperlink_popup is .Info
+    s.click(.Button, "Remove")?
+    assert s.e.scene.elements[0].link.is_none() && s.e.state.show_hyperlink_popup is .Hidden
+    s.key("z", CTRL)
+    assert s.e.scene.elements[0].link.is_some()
+} }

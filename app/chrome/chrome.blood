@@ -80,6 +80,22 @@ fn Chrome.describe(mut c: Chrome, mut e: editor.Editor) {
     c.parts.has_drawn = true
     if e.state.zen_mode_enabled { c.parts.was_zen = true }
     e.ui.insets = c.parts.regions.insets(c.ui.is_rtl)
+    e.ui.side_panels = c.side_panels(e)
+    e.ui.keeps_sidebar = c.parts.docked > 0.0
+}
+
+/// The part of `getSideInsets` that `getTextViewportOffsets` asks for.
+priv fn Chrome.side_panels(c: Chrome, e: editor.Editor) -> editor.SidePanels {
+    let has_styles = c.parts.device.styles_panel is .Full && !e.state.zen_mode_enabled
+    let start = if has_styles { c.parts.styles_reach } else { 0.0 }
+    let end = if c.parts.device.is_phone() { 0.0 } else { c.parts.docked }
+    let stats: Option<geo.Bounds> = if c.parts.stats.panel != 0 { c.ui.rect(c.parts.stats.panel) } else { .None }
+    let (dx, dy) = (e.state.offset_left, e.state.offset_top)
+    editor.SidePanels {
+        left: if c.ui.is_rtl { end } else { start }
+        right: if c.ui.is_rtl { start } else { end }
+        stats: if stats is .Some(b) { .Some(geo.Bounds { x1: b.x1 - dx, y1: b.y1 - dy, x2: b.x2 - dx, y2: b.y2 - dy }) } else { .None }
+    }
 }
 
 priv fn draw_frame(mut ui: widget.Ui, mut p: Parts, mut fonts: typeface.Fonts, mut e: editor.Editor, screen: widget.Screen) {
