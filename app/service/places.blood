@@ -15,7 +15,7 @@ pub struct Places {
 }
 
 /// The folders that the system sets aside, or those that `CUTBOARD_HOME` names.
-pub fn Places.find() -> Places needs { std.sys.Env } {
+pub fn Places.find() -> Places needs { std.sys.Env, std.sys.Fs } {
     if env_path("CUTBOARD_HOME") is .Some(home) { return Places.inside(home) }
     let home = env_path(if std.os.target() is .Windows { "USERPROFILE" } else { "HOME" }) ?? "."
     match std.os.target() {
@@ -31,10 +31,21 @@ pub fn Places.find() -> Places needs { std.sys.Env } {
         _ => {
             let share = env_path("XDG_DATA_HOME") ?? join(home, ".local/share")
             let state = env_path("XDG_STATE_HOME") ?? join(home, ".local/state")
-            let runtime = env_path("XDG_RUNTIME_DIR") ?? env_path("XDG_CACHE_HOME") ?? join(home, ".cache")
+            let runtime = env_path("XDG_RUNTIME_DIR") ?? own_runtime_folder() ?? env_path("XDG_CACHE_HOME") ?? join(home, ".cache")
             Places { data: join(share, "cutboard"), state: join(state, "cutboard"), runtime: join(runtime, "cutboard"), old_data: join(share, "cutboard-native"), old_state: join(state, "cutboard-native") }
         }
     }
+}
+
+/// The folder that `XDG_RUNTIME_DIR` would name. Programs that start MCP servers often leave that variable out, and
+/// then the server must still find the window. Nobody can look into the folder of another person there.
+priv fn own_runtime_folder() -> Option<str> needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = (try std.sys.Fs.list("/run/user")).ok() ?? []
+    for entry in entries {
+        let folder = "/run/user/${entry.name}"
+        if is_private(folder) && (try std.sys.Fs.list(folder)) is .Ok(_) { return .Some(folder) }
+    }
+    .None
 }
 
 /// Everything inside one folder.
