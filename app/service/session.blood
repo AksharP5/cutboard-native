@@ -1,0 +1,210 @@
+/// One open drawing as clients see it. The window or a process without one owns the `Editor`; a `Session` beside it
+/// answers calls, whoever makes them, so a person and an agent change the same drawing with one history.
+namespace service
+
+pub struct Session {
+    pub commands: Commands
+    pub places: Places
+    /// Goes up with every change that a client could notice.
+    pub revision: u64 = 0
+    pub file: DrawingFile = DrawingFile {}
+    /// What the editor asks of the window. Its owner takes them after every call.
+    pub requests: Vec<editor.Request> = []
+    /// The pasted table that waits for a kind of chart.
+    priv table: Option<PastedTable> = .None
+    priv typing: Option<TextEdit> = .None
+    /// The client whose gesture is in progress, if it isn't the person's.
+    priv drawing: Option<u64> = .None
+    priv preview: Option<Preview> = .None
+    priv jobs: Vec<Job> = []
+    priv next_job: u64 = 1
+    /// The language of the interface. The window shows it and may change it too.
+    pub language: chrome.Lang = chrome.Lang.of("en")
+    priv link: Option<LinkChoice> = .None
+    /// Decoded images, for exports.
+    priv pictures: render.ImageCache = render.ImageCache.new()
+    /// Where `bundled.ttc` is.
+    priv font_path: str
+    priv pid: u64
+    priv mark: Mark = Mark {}
+}
+
+/// One request of one connection.
+pub struct Call {
+    pub client: u64 = 0
+    pub method: str
+    pub params: std.json.Value = std.json.Value.Null
+}
+
+/// `font_path` is where `bundled.ttc` is: SVG exports take their letters from it.
+pub fn Session.new(places: Places, font_path: str, pid: u64) -> Session {
+    Session { commands: Commands.new(), places: places.clone(), font_path: font_path.clone(), pid }
+}
+
+/// What of the editor is compared to notice that something changed.
+@derive(Copy, Eq)
+priv struct Mark {
+    scene: u64 = 0
+    view: (f64, f64, f64) = (0.0, 0.0, 0.0)
+    size: (f64, f64) = (0.0, 0.0)
+    tool: (model.ToolType, bool) = (.Selection, false)
+    grid: (bool, f64) = (false, 0.0)
+    theme: model.Theme = .Light
+    selection: u64 = 0
+    style: u64 = 0
+    modes: u32 = 0
+    history: (u64, u64) = (0, 0)
+}
+
+@overflow(wrap)
+priv fn mark_of(e: editor.Editor) -> Mark {
+    let s = e.state
+    let selection: u64 = 0
+    for id in s.selected_element_ids.items_view() { selection += hash_text(id) }
+    if s.editing_group_id is .Some(id) { selection += hash_text(id) * 3 }
+    let modes: u32 = 0
+    for on in [
+        s.zen_mode_enabled, s.view_mode_enabled, s.stats.open, is_search_open(s), s.open_dialog.is_some()
+        s.show_hyperlink_popup is .Editor, e.ui.shape_switch, s.editing_text_element.is_some(), e.press.is_some()
+        s.multi_element.is_some(), s.objects_snap_mode_enabled, s.is_midpoint_snapping_enabled, s.binding_preference is .Enabled
+        s.export_background, s.export_embed_scene, s.export_with_dark_mode
+    ] { modes = modes * 2 + (if on { 1 } else { 0 }) }
+    let style = hash_text(s.current_item_stroke_color) * 7 + hash_text(s.current_item_background_color) * 11 + hash_text(s.view_background_color) * 13
+    style += (s.current_item_opacity * 16.0).to_u64() + (s.current_item_font_size * 1024.0).to_u64()
+    style += hash_text("${s.current_item_fill_style.name()} ${s.current_item_stroke_style.name()} ${s.current_item_stroke_width_key.name()} ${s.current_item_arrow_type.name()} ${s.current_item_text_align.name()}")
+    Mark {
+        scene: e.scene.nonce, view: (s.scroll_x, s.scroll_y, s.zoom), size: (s.width, s.height)
+        tool: (s.active_tool.ty, s.active_tool.locked), grid: (s.grid_mode_enabled, s.grid_size), theme: s.theme, selection, style, modes
+        history: (e.history.undo_stack.len(), e.history.redo_stack.len())
+    }
+}
+
+/// Counts what the person did since the last call. Returns whether there was anything.
+pub fn Session.observe(mut s: Session, e: editor.Editor) -> bool {
+    let now = mark_of(e)
+    if now == s.mark { return false }
+    s.mark = now
+    s.revision += 1
+    true
+}
+
+/// Carries out a call and returns its result, a JSON object. `now` is in milliseconds since 1970.
+pub fn Session.call(mut s: Session, mut e: editor.Editor, call: Call, now: f64) -> str
+    needs { std.sys.Fs, std.tasks.Tasks } fails { Failure }
+{
+    if call.method == "ping" {
+        s.observe(e)
+        return s.ping()
+    }
+    let at = s.commands.find(call.method) ?? fail unknown_method(call.method)
+    let effect = s.commands.list[at].effect.clone()
+    let p = s.commands.list[at].accept(call.params)?
+    s.observe(e)
+    if number_if(p, "expectedRevision") is .Some(expected) {
+        if expected != s.revision.to_f64() {
+            fail failure("REVISION_CONFLICT", "Expected revision ${expected.to_u64()}, current revision is ${s.revision}.")
+        }
+    }
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    match effect {
+        .Hosted => fail failure("BROWSER_HOST_UNAVAILABLE", "This operation requires an attached native browser host.")
+        .Reads => run_read(mut s, mut e, call, p, now, mut w)?
+        .Edits => run_change(mut s, mut e, now, [Step { method: call.method.clone(), params: move p }], false, mut w)?
+        .Steers => if call.method == "batch" {
+            let steps = steps_of(s.commands, p)?
+            run_change(mut s, mut e, now, steps, true, mut w)?
+        } else {
+            run_steer(mut s, mut e, call.client, call.method, p, now, mut w)?
+        }
+    }
+    s.observe(e)
+    w.field_u64("revision", s.revision)
+    w.end_object()
+    (move w).finish()
+}
+
+priv fn unknown_method(name: str) -> Failure { failure("METHOD_NOT_FOUND", "Unknown command: $name. Run \"cutboard commands\" to list them.") }
+
+/// An editing command with checked parameters.
+priv struct Step { method: str, params: std.json.Value }
+
+/// The commands of a `batch`, all checked before the first one runs.
+priv fn steps_of(commands: Commands, p: std.json.Value) -> Vec<Step> fails { Failure } {
+    let steps: Vec<Step> = []
+    let .Some(list) = p.get_view("commands") else { return steps }
+    for i in 0..list.len() {
+        let .Some(item) = list.at_view(i) else { continue }
+        let method = text_of_field(item, "method")
+        let at = commands.find(method) ?? fail unknown_method(method)
+        if !(commands.list[at].effect is .Edits) { fail invalid("Command $method is not a document mutation allowed inside a batch.") }
+        let params = if item.get_view("params") is .Some(given) { commands.list[at].accept(given) } else { commands.list[at].accept(std.json.Value.Null) }
+        steps.push(Step { method: move method, params: params? })
+    }
+    steps
+}
+
+/// Makes a change that is one undo step, or none at all if any part of it fails. What a single command returns goes
+/// into `w`; a batch makes a list of `results`.
+priv fn run_change(mut s: Session, mut e: editor.Editor, now: f64, steps: [Step], is_batch: bool, mut w: std.json.Writer)
+    needs { std.sys.Fs, std.tasks.Tasks } fails { Failure }
+{
+    s.refuse_while_typing(e)?
+    s.finish_interaction(mut e, now)
+    let elements = e.scene.elements.clone()
+    let state = e.state.clone()
+    let table = s.table.clone()
+    let done = try run_steps(mut s, mut e, now, steps, is_batch, mut w)
+    if done is .Err(why) {
+        e.scene.elements = move elements
+        e.scene.reindex()
+        e.state = move state
+        s.table = move table
+        fail why
+    }
+    e.store.schedule_capture()
+    s.requests.append_move(e.tick(now))
+}
+
+priv fn run_steps(mut s: Session, mut e: editor.Editor, now: f64, steps: [Step], is_batch: bool, mut w: std.json.Writer)
+    needs { std.sys.Fs, std.tasks.Tasks } fails { Failure }
+{
+    if !is_batch {
+        run_edit(mut s, mut e, steps[0].method, steps[0].params, now, mut w)?
+        return
+    }
+    w.key("results")
+    w.begin_array()
+    for i in 0..steps.len() {
+        w.begin_object()
+        run_edit(mut s, mut e, steps[i].method, steps[i].params, now, mut w) catch {
+            Failure { code, message } => fail failure(code, "commands[$i] (${steps[i].method}): $message")
+        }
+        w.end_object()
+    }
+    w.end_array()
+}
+
+/// A text being edited keeps the drawing to itself.
+fn Session.refuse_while_typing(s: Session, e: editor.Editor) fails { Failure } {
+    let id = if s.typing is .Some(t) { t.element.clone() } else { e.state.editing_text_element.clone() ?? return }
+    fail failure("BUSY", "Text element $id is being edited. Finish or cancel that text session before editing the document.")
+}
+
+/// Ends the gesture or line in progress as if the button had been let go, and takes back previews.
+fn Session.finish_interaction(mut s: Session, mut e: editor.Editor, now: f64) {
+    s.end_preview(mut e)
+    if e.press.is_some() {
+        let last = if e.pointers.moved is .Some(p) { p.clone() } else { e.pointers.down.clone() ?? editor.Pointer {} }
+        last.phase = .Up
+        last.button = .Left
+        last.buttons = 0
+        last.samples = []
+        s.requests.append_move(e.handle(.Pointer(move last), now))
+    }
+    s.drawing = .None
+    if e.state.multi_element.is_some() || e.draw_shape.is_drawing {
+        let (_, asked) = e.run(.Finalize(editor.FinalizeInput {}), .Api, now)
+        s.requests.append_move(move asked)
+    }
+}
