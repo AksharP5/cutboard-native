@@ -1,0 +1,71 @@
+/// `Math` against V8, bit for bit: `oracle/geo-maths.ts` writes the cases.
+namespace geo
+
+fn bits_of(text: str) -> f64 {
+    let bits: u64 = 0
+    for b in std.bytes.of_str(text) { bits = (bits << 4) | (if b <= 57 { b - 48 } else { b - 87 }).to_u64() }
+    f64.from_bits(bits)
+}
+
+fn compute(name: str, a: f64, b: f64) -> Option<f64> {
+    .Some(match name {
+        "sin" => js.sin(a)
+        "cos" => js.cos(a)
+        "tan" => js.tan(a)
+        "atan" => js.atan(a)
+        "atan2" => js.atan2(a, b)
+        "hypot" => js.hypot(a, b)
+        "asin" => js.asin(a)
+        "acos" => js.acos(a)
+        _ => return .None
+    })
+}
+
+test "Math gives the bits of V8" {
+    provide { std.sys.SystemFs } {
+        let source: str = std.sys.Fs.read_text("app/geo/fixtures/maths.json")?
+        let suites = std.json.Cursor.new(source)
+        let report: str = ""
+        while suites.next_field()? is .Some(suite) {
+            let name: str = std.bytes.to_str(suite.key_raw)?
+            let wrong: u64 = 0
+            let total: u64 = 0
+            let first: str = ""
+            let cases = suite.value
+            while cases.next_elem()? is .Some(item) {
+                let v: Vec<f64> = []
+                let row = item
+                while row.next_elem()? is .Some(x) { v.push(bits_of(x.as_str()?)) }
+                let got = compute(name, v[0], v[1]) ?? 0.0
+                let want = v[v.len() - 1]
+                total += 1
+                if got.to_bits() == want.to_bits() || got.is_nan() && want.is_nan() { continue }
+                wrong += 1
+                if wrong <= 6 { first.push(" ${v[0]},${v[1]} -> $got not $want;") }
+            }
+            if wrong > 0 { report.push("$name $wrong of $total:$first\n") }
+        }
+        std.test.assert_eq(report, report.len(), 0u64)
+    }
+}
+
+/// How far `quick` is from `exact`, as a part of it.
+priv fn error_of(quick: js.Twice, exact: js.Twice) -> f64 { ((quick.hi - exact.hi + (quick.lo - exact.lo)) / exact.hi).abs() }
+
+test "the first pass is as close as `settled` takes it to be" {
+    let random = Random.new(7)
+    let worst: f64 = 0.0
+    for i in 0..60000 {
+        let x = (random.next() - 0.5) * (if i % 2 == 0 { 1.6 } else { 2000.0 })
+        let y = (random.next() - 0.5) * 20.0
+        let (_, left) = js.quarter_turns(x)
+        let (sin, cos) = js.quick_eighth_turn(left)
+        let (exact_sin, exact_cos) = js.eighth_turn(left)
+        let num = std.num.min(x.abs(), y.abs())
+        let den = std.num.max(x.abs(), y.abs())
+        let angle = js.quick_angle(num, den, false, false)
+        let exact_angle = js.acute_angle(js.Twice { hi: num }, js.Twice { hi: den })
+        for off in [error_of(sin, exact_sin), error_of(cos, exact_cos), error_of(angle, exact_angle)] { if off > worst { worst = off } }
+    }
+    assert worst < js.SURE / 5.0
+}
