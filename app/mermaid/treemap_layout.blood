@@ -1,0 +1,134 @@
+/// Places a treemap's boxes. Port of Pele's `diagrams/treemap/layout.ts`.
+namespace mermaid
+
+/// `value` is a leaf's own, or the sum of the leaves in a section. `series` is the number of the top box it is in, which picks its color.
+struct TreemapBox {
+    node: u64
+    parent: u64
+    series: u64
+    value: f64
+    children: Vec<u64> = []
+    /// Small sections give the room of their header to what is in them.
+    headed: bool = false
+    header: f64 = 0.0
+    area: Area = Area { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }
+}
+
+/// `header` is the room above what is in a section, `short` when there is little; `side` that on the other sides.
+@derive(Copy)
+struct TreemapInsets { gap: f64, header: f64, short: f64, side: f64 }
+
+struct TreemapLayout { boxes: Vec<TreemapBox> = [], placed: Vec<u64> = [], insets: TreemapInsets }
+
+priv fn held(v: f64, low: f64, high: f64) -> f64 { if v >= low { geo.js.min(v, high) } else { low } }
+
+/// Lays boxes out in the area as one squarified treemap: rows are added along the shorter side, and a row stops growing when another box would
+/// make its boxes less square.
+fn TreemapLayout.squarify(mut l: TreemapLayout, list: [u64], total: f64, area: Area) {
+    let (x, y, w, h) = (area.x, area.y, area.width, area.height)
+    let half = l.insets.gap / 2.0
+    let rest = total
+    let from: u64 = 0
+    while from < list.len() {
+        let scale = w * h / rest
+        let side = geo.js.min(w, h)
+        let sum = l.boxes[list[from]].value * scale
+        let largest = sum
+        let worst = geo.js.max(side * side * largest / (sum * sum), sum * sum / (side * side * largest))
+        let to = from + 1
+        while to < list.len() {
+            let smallest = l.boxes[list[to]].value * scale
+            let next = sum + smallest
+            let ratio = geo.js.max(side * side * largest / (next * next), next * next / (side * side * smallest))
+            if ratio > worst { break }
+            worst = ratio
+            sum = next
+            to += 1
+        }
+        let thickness = sum / side
+        let offset: f64 = 0.0
+        let wide = w >= h
+        for i in from..to {
+            let value = l.boxes[list[i]].value
+            let length = if i == to - 1 { side - offset } else { value * scale / thickness }
+            let bx = if wide { x } else { x + offset }
+            let by = if wide { y + offset } else { y }
+            let bw = if wide { thickness } else { length }
+            let bh = if wide { length } else { thickness }
+            // The gap is left out where it would leave nothing of the box.
+            let gx = if geo.js.round(bx + bw - half) > geo.js.round(bx + half) { half } else { 0.0 }
+            let gy = if geo.js.round(by + bh - half) > geo.js.round(by + half) { half } else { 0.0 }
+            let left = geo.js.round(bx + gx)
+            let top = geo.js.round(by + gy)
+            l.boxes[list[i]].area = Area { x: left, y: top, width: geo.js.round(bx + bw - gx) - left, height: geo.js.round(by + bh - gy) - top }
+            offset += length
+            rest -= value
+        }
+        if wide {
+            x += thickness
+            w -= thickness
+        } else {
+            y += thickness
+            h -= thickness
+        }
+        from = to
+    }
+}
+
+fn TreemapLayout.place(mut l: TreemapLayout, children: Vec<u64>, area: Area) {
+    let shown: Vec<u64> = []
+    for b in children { if l.boxes[b].value > 0.0 { shown.push(b) } }
+    shown.sort_by { a, b => compare(l.boxes[b].value, l.boxes[a].value) }
+    let total: f64 = 0.0
+    for b in shown { total += l.boxes[b].value }
+    if shown.is_empty() || !std.f64.is_finite(total) { return }
+    let (x, y) = (area.x, area.y)
+    let w = geo.js.max(0.0, area.width)
+    let h = geo.js.max(0.0, area.height)
+    let gap = l.insets.gap
+    if w > 0.0 && h > 0.0 { l.squarify(shown, total, Area { x: x - gap / 2.0, y: y - gap / 2.0, width: w + gap, height: h + gap }) }
+    for b in shown {
+        let a = l.boxes[b].area
+        let x0 = held(a.x, x, x + w)
+        let y0 = held(a.y, y, y + h)
+        l.boxes[b].area = Area { x: x0, y: y0, width: held(a.x + a.width, x0, x + w) - x0, height: held(a.y + a.height, y0, y + h) - y0 }
+        l.placed.push(b)
+    }
+}
+
+/// `layoutTreemap`: `placed` has the boxes with a value, also those without a size, parents before what is in them.
+priv fn layout_treemap(nodes: [TreemapNode], width: f64, height: f64, insets: TreemapInsets) -> TreemapLayout {
+    let l = TreemapLayout { insets }
+    let top: Vec<u64> = []
+    for i in 0..nodes.len() {
+        let n = nodes[i]
+        let series = top.len()
+        if n.parent == NONE {
+            top.push(i)
+        } else {
+            series = l.boxes[n.parent].series
+            l.boxes[n.parent].children.push(i)
+        }
+        l.boxes.push(TreemapBox { node: i, parent: n.parent, series, value: if n.leaf && std.f64.is_finite(n.value) && n.value > 0.0 { n.value } else { 0.0 } })
+    }
+    for k in 0..nodes.len() {
+        let b = nodes.len() - 1 - k
+        let parent = l.boxes[b].parent
+        if parent != NONE { l.boxes[parent].value += l.boxes[b].value }
+    }
+    l.place(top, Area { x: 0.0, y: 0.0, width, height })
+    let i: u64 = 0
+    while i < l.placed.len() {
+        let k = l.placed[i]
+        i += 1
+        let children = l.boxes[k].children.clone()
+        if children.is_empty() { continue }
+        let a = l.boxes[k].area
+        let head = if a.height - insets.header - insets.side >= 12.0 { insets.header } else { insets.short }
+        let headed = a.width > geo.js.max(24.0, 2.0 * insets.side) && a.height - head - insets.side >= 8.0
+        l.boxes[k].headed = headed
+        l.boxes[k].header = if headed { head } else { 0.0 }
+        l.place(children, if headed { Area { x: a.x + insets.side, y: a.y + head, width: a.width - 2.0 * insets.side, height: a.height - head - insets.side } } else { a })
+    }
+    l
+}

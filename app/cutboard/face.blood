@@ -1,0 +1,61 @@
+/// The picture of the interface: a transparent layer as large as the window, above the drawing. Only what the
+/// interface says has changed is painted and sent to the GPU again.
+namespace cutboard
+
+pub struct Face {
+    priv layer: platform.Layer
+    priv pixels: raster.Pixels = raster.Pixels.new(1, 1)
+    priv renderer: raster.Renderer = raster.Renderer.new()
+    priv list: raster.List = raster.List.new()
+    /// Emojis and other pictures the interface shows.
+    priv images: raster.ImageStore = raster.ImageStore.new()
+    priv rects: Vec<raster.IntRect> = []
+    priv scale: f64 = 1.0
+    /// The layer has none of the picture.
+    priv is_empty: bool = true
+}
+
+fn Face.new(mut window: platform.Window) -> Face needs { platform.Sdl } fails { platform.Error } { Face { layer: window.add_layer(1, 1, false)? } }
+
+fn Face.fit(mut f: Face, mut window: platform.Window, width: u32, height: u32, scale: f64) needs { platform.Sdl } fails { platform.Error } {
+    if f.pixels.width == width && f.pixels.height == height && f.scale == scale { return }
+    window.resize_layer(f.layer, width, height)?
+    f.pixels = raster.Pixels.new(width, height)
+    f.scale = scale
+    f.is_empty = true
+}
+
+fn Face.lose_layer(mut f: Face) { f.is_empty = true }
+
+/// Repairs the picture. True when any of it changed.
+fn Face.paint(mut f: Face, window: platform.Window, mut c: chrome.Chrome) -> bool needs { std.tasks.Tasks, platform.Sdl } fails { platform.Error } {
+    let s = f.scale
+    f.rects.clear()
+    let area = geo.Bounds { x1: std.f64.INFINITY, y1: std.f64.INFINITY, x2: -std.f64.INFINITY, y2: -std.f64.INFINITY }
+    let damage = c.take_damage()
+    if f.is_empty { damage = [geo.Bounds { x1: 0.0, y1: 0.0, x2: f.pixels.width.to_f64() / s, y2: f.pixels.height.to_f64() / s }] }
+    f.is_empty = false
+    for d in damage {
+        let x1 = std.num.max(std.f64.floor(d.x1 * s).to_i32(), 0)
+        let y1 = std.num.max(std.f64.floor(d.y1 * s).to_i32(), 0)
+        let x2 = std.num.min(std.f64.ceil(d.x2 * s).to_i32(), f.pixels.width.to_i32())
+        let y2 = std.num.min(std.f64.ceil(d.y2 * s).to_i32(), f.pixels.height.to_i32())
+        if x2 <= x1 || y2 <= y1 { continue }
+        f.rects.push(raster.IntRect { x: x1, y: y1, w: x2 - x1, h: y2 - y1 })
+        area = geo.Bounds { x1: std.num.min(area.x1, d.x1), y1: std.num.min(area.y1, d.y1), x2: std.num.max(area.x2, d.x2), y2: std.num.max(area.y2, d.y2) }
+    }
+    if f.rects.is_empty() { return false }
+    f.list.clear()
+    let lists = raster.ListStore.new()
+    c.paint(mut f.list, area, lists, mut f.images)
+    let view = geo.Affine { a: s, b: 0.0, c: 0.0, d: s, e: 0.0, f: 0.0 }
+    f.renderer.render(f.list, view, mut f.pixels, f.rects, .Some(raster.Color.TRANSPARENT), f.images, lists, typeface.GlyphShapes { fonts: c.fonts })
+    let sent = [platform.Rect { x: r.x, y: r.y, w: r.w, h: r.h } for r in f.rects]
+    window.upload(f.layer, f.pixels.data, sent)?
+    true
+}
+
+fn Face.draw(f: Face) -> platform.Draw {
+    let whole = area(0, 0, f.pixels.width.to_i32(), f.pixels.height.to_i32())
+    platform.Draw { layer: f.layer, source: whole, target: whole }
+}
