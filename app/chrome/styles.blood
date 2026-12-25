@@ -1,0 +1,284 @@
+/// The controls on the style of the selection and of what is drawn next. Port of the `PanelComponent`s of
+/// `actions/actionProperties.tsx` and of `LayersFieldset` and `AlignFieldset` in `components/Actions.tsx`.
+/// `styles_panel.blood` and `styles_narrow.blood` arrange them.
+namespace chrome
+
+priv const STROKE_WIDTHS: [(model.StrokeWidthKey, widget.Icon, str); 3] = [
+    (.Thin, widget.Icon.StrokeWidthBase, "labels.thin")
+    (.Medium, widget.Icon.StrokeWidthBold, "labels.medium")
+    (.Bold, widget.Icon.StrokeWidthExtraBold, "labels.bold")
+]
+priv const STROKE_STYLES: [(model.StrokeStyle, widget.Icon, str); 3] = [
+    (.Solid, widget.Icon.StrokeWidthBase, "labels.strokeStyle_solid")
+    (.Dashed, widget.Icon.StrokeStyleDashed, "labels.strokeStyle_dashed")
+    (.Dotted, widget.Icon.StrokeStyleDotted, "labels.strokeStyle_dotted")
+]
+priv const PRESSURES: [(model.StrokeVariability, widget.Icon, str); 2] = [
+    (.Constant, widget.Icon.StrokeVariabilityConstant, "labels.pressure_constant")
+    (.Variable, widget.Icon.StrokeVariabilityVariable, "labels.pressure_variable")
+]
+priv const SLOPPINESS: [(f64, widget.Icon, str); 3] = [
+    (0.0, widget.Icon.SloppinessArchitect, "labels.architect")
+    (1.0, widget.Icon.SloppinessArtist, "labels.artist")
+    (2.0, widget.Icon.SloppinessCartoonist, "labels.cartoonist")
+]
+priv const EDGES: [(model.StrokeRoundness, widget.Icon, str); 2] = [
+    (.Sharp, widget.Icon.EdgeSharp, "labels.sharp")
+    (.Round, widget.Icon.EdgeRound, "labels.round")
+]
+priv const ARROW_TYPES: [(model.ArrowType, widget.Icon, str); 3] = [
+    (.Sharp, widget.Icon.SharpArrow, "labels.arrowtype_sharp")
+    (.Round, widget.Icon.RoundArrow, "labels.arrowtype_round")
+    (.Elbow, widget.Icon.ElbowArrow, "labels.arrowtype_elbowed")
+]
+priv const FONT_SIZES: [(f64, widget.Icon, str); 4] = [
+    (model.FONT_SIZE_SM, widget.Icon.FontSizeSmall, "labels.small")
+    (model.FONT_SIZE_MD, widget.Icon.FontSizeMedium, "labels.medium")
+    (model.FONT_SIZE_LG, widget.Icon.FontSizeLarge, "labels.large")
+    (model.FONT_SIZE_XL, widget.Icon.FontSizeExtraLarge, "labels.veryLarge")
+]
+priv const TEXT_ALIGNS: [(model.TextAlign, widget.Icon, str); 3] = [
+    (.Left, widget.Icon.TextAlignLeft, "labels.left")
+    (.Center, widget.Icon.TextAlignCenter, "labels.center")
+    (.Right, widget.Icon.TextAlignRight, "labels.right")
+]
+priv const VERTICAL_ALIGNS: [(model.VerticalAlign, widget.Icon, str); 3] = [
+    (.Top, widget.Icon.TextAlignTop, "labels.alignTop")
+    (.Middle, widget.Icon.TextAlignMiddle, "labels.centerVertically")
+    (.Bottom, widget.Icon.TextAlignBottom, "labels.alignBottom")
+]
+
+/// What the panel shows, and how: the lists of buttons have a little air in the full panel.
+struct Styles { sections: editor.StyleSections, values: editor.StyleValues, list_pad: f64 }
+
+fn Styles.of(p: Parts, mut e: editor.Editor) -> Styles {
+    Styles { sections: e.style_sections(), values: e.style_values(), list_pad: if p.device.styles_panel is .Full { 4.0 } else { 0.0 } }
+}
+
+/// `fieldset` with its `legend`.
+fn fieldset(mut ui: widget.Ui, legend: str, body: (mut widget.Ui) -> ()) {
+    ui.column(w: .Fill, gap: 4.0) { ui =>
+        ui.text(legend, size: 12.0)
+        body(mut ui)
+    }
+}
+
+/// `buttonList`.
+fn Styles.list(s: Styles, mut ui: widget.Ui, role: widget.Role, name: str, body: (mut widget.Ui) -> ()) {
+    ui.row(widget.Box { key: name.clone(), role, name: name.clone(), w: .Fill, gap: 8.0, wrap: true, pad: widget.Pad.xy(0.0, s.list_pad) }, body)
+}
+
+/// A square of the list, with what it is called as the browser shows it.
+fn list_button(mut ui: widget.Ui, name: str, title: str, icon: widget.Icon, move b: widget.ButtonStyle = widget.ButtonStyle {}) -> bool {
+    let is_clicked = ui.button(name, widget.ButtonStyle { icon: .Some(icon), ..move b })
+    ui.tooltip(title, delay: TITLE_DELAY)
+    is_clicked
+}
+
+/// `RadioSelection`. Returns the index of the option that was clicked.
+priv fn Styles.radio<T: std.Copy + std.Eq>(s: Styles, p: Parts, mut ui: widget.Ui, name: str, options: [(T, widget.Icon, str)], chosen: Option<T>) -> Option<u64> {
+    let picked: Option<u64> = .None
+    s.list(mut ui, .RadioGroup, name) { ui =>
+        for i in 0..options.len() {
+            let label = p.t(options[i].2)
+            let is_on = chosen == .Some(options[i].0)
+            if list_button(mut ui, label, label, options[i].1, widget.ButtonStyle { is_on: .Some(is_on), role: .Radio, roves: true }) { picked = .Some(i) }
+        }
+    }
+    picked
+}
+
+fn Styles.fill(s: Styles, mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
+    let legend = p.t("labels.fill")
+    let is_zigzag = e.is_zigzag()
+    let options: [(model.FillStyle, widget.Icon, str); 3] = [
+        (.Hachure, if is_zigzag { widget.Icon.FillZigZag } else { widget.Icon.FillHachure }, "${p.t(if is_zigzag { "labels.zigzag" } else { "labels.hachure" })} (${p.keys("Alt-Click")})")
+        (.CrossHatch, widget.Icon.FillCrossHatch, p.t("labels.crossHatch"))
+        (.Solid, widget.Icon.FillSolid, p.t("labels.solid"))
+    ]
+    let picked: Option<model.FillStyle> = .None
+    fieldset(mut ui, legend) { ui => s.list(mut ui, .RadioGroup, legend) { ui =>
+        for o in options {
+            let is_on = s.values.fill_style == .Some(o.0) || o.0 is .Hachure && is_zigzag
+            if list_button(mut ui, o.2, o.2, o.1, widget.ButtonStyle { is_on: .Some(is_on), role: .Radio, roves: true }) {
+                let id = ui.last()
+                let with_alt = if ui.click(id) is .Some(mods) { mods.alt } else { false }
+                picked = .Some(e.next_fill_style(o.0, with_alt))
+            }
+        }
+    } }
+    if picked is .Some(style) { let _ = p.run(mut e, .ChangeFillStyle(style)) }
+}
+
+fn Styles.stroke_width(s: Styles, mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
+    let legend = p.t("labels.strokeWidth")
+    fieldset(mut ui, legend) { ui =>
+        if s.radio(p, mut ui, legend, STROKE_WIDTHS, s.values.stroke_width) is .Some(i) { let _ = p.run(mut e, .ChangeStrokeWidth(STROKE_WIDTHS[i].0)) }
+    }
+}
+
+fn Styles.stroke_style(s: Styles, mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
+    let legend = p.t("labels.strokeStyle")
+    fieldset(mut ui, legend) { ui =>
+        if s.radio(p, mut ui, legend, STROKE_STYLES, s.values.stroke_style) is .Some(i) { let _ = p.run(mut e, .ChangeStrokeStyle(STROKE_STYLES[i].0)) }
+    }
+}
+
+fn Styles.pressure(s: Styles, mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
+    let legend = p.t("labels.pressure")
+    fieldset(mut ui, legend) { ui =>
+        if s.radio(p, mut ui, legend, PRESSURES, .Some(s.values.freedraw_mode)) is .Some(i) { let _ = p.run(mut e, .ChangeFreedrawMode(PRESSURES[i].0)) }
+    }
+}
+
+fn Styles.sloppiness(s: Styles, mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
+    let legend = p.t("labels.sloppiness")
+    fieldset(mut ui, legend) { ui =>
+        if s.radio(p, mut ui, legend, SLOPPINESS, s.values.roughness) is .Some(i) { let _ = p.run(mut e, .ChangeSloppiness(SLOPPINESS[i].0)) }
+    }
+}
+
+fn Styles.roundness(s: Styles, mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
+    let legend = p.t("labels.edges")
+    let selected = e.selection()
+    // Offered only to open polygons again.
+    let has_polygons = !selected.is_empty() && selected.all { i =>
+        let x = e.scene.elements[i]
+        x.ty is .Line && x.polygon && x.points.len() >= 3
+    }
+    fieldset(mut ui, legend) { ui => s.list(mut ui, .RadioGroup, legend) { ui =>
+        for o in EDGES {
+            let label = p.t(o.2)
+            if list_button(mut ui, label, label, o.1, widget.ButtonStyle { is_on: .Some(s.values.roundness == .Some(o.0)), role: .Radio, roves: true }) { let _ = p.run(mut e, .ChangeRoundness(o.0)) }
+        }
+        if has_polygons {
+            ui.spacer()
+            let label = p.t("labels.polygon.breakPolygon")
+            if list_button(mut ui, label, label, widget.Icon.Polygon, widget.ButtonStyle { is_on: .Some(true) }) { let _ = p.run_named(mut e, .TogglePolygon) }
+        }
+    } }
+}
+
+fn Styles.arrow_type(s: Styles, mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
+    let legend = p.t("labels.arrowtypes")
+    fieldset(mut ui, legend) { ui =>
+        if s.radio(p, mut ui, legend, ARROW_TYPES, s.values.arrow_type) is .Some(i) { let _ = p.run(mut e, .ChangeArrowType(ARROW_TYPES[i].0)) }
+    }
+}
+
+fn Styles.font_size(s: Styles, mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
+    let legend = p.t("labels.fontSize")
+    fieldset(mut ui, legend) { ui =>
+        if s.radio(p, mut ui, legend, FONT_SIZES, s.values.font_size) is .Some(i) { let _ = p.run(mut e, .ChangeFontSize(FONT_SIZES[i].0)) }
+    }
+}
+
+fn Styles.text_align(s: Styles, mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
+    let legend = p.t("labels.textAlign")
+    fieldset(mut ui, legend) { ui =>
+        if s.radio(p, mut ui, legend, TEXT_ALIGNS, s.values.text_align) is .Some(i) { let _ = p.run(mut e, .ChangeTextAlign(TEXT_ALIGNS[i].0)) }
+    }
+}
+
+/// Upstream gives it no legend.
+fn Styles.vertical_align(s: Styles, mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
+    if s.radio(p, mut ui, p.t("app.verticalAlign"), VERTICAL_ALIGNS, s.values.vertical_align) is .Some(i) { let _ = p.run(mut e, .ChangeVerticalAlign(VERTICAL_ALIGNS[i].0)) }
+}
+
+fn Styles.opacity(s: Styles, mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
+    let label = p.t("labels.opacity")
+    let value = s.values.opacity ?? e.state.current_item_opacity
+    ui.column(w: .Fill, min_w: 129.0, pad: widget.Pad { b: 4.0 }) { ui =>
+        ui.text(label, size: 12.0)
+        if ui.slider(label, mut value, mixed: s.values.opacity.is_none()).changed { let _ = p.run(mut e, .ChangeOpacity(value)) }
+    }
+}
+
+/// A button that runs an action, named as upstream names it.
+priv fn Parts.action_button(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui, name: editor.ActionName, icon: widget.Icon, shortcut: str) {
+    let label = p.t(e.action_label(name))
+    let title = if shortcut.is_empty() { label.clone() } else { "$label — ${p.keys(shortcut)}" }
+    if list_button(mut ui, label, title, icon) { let _ = p.run_named(mut e, name) }
+}
+
+fn Styles.layers(s: Styles, mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
+    let legend = p.t("labels.layers")
+    let end = if editor.IS_DARWIN { "CtrlOrCmd+Alt+" } else { "CtrlOrCmd+Shift+" }
+    let buttons: [(editor.ActionName, widget.Icon, str, str); 4] = [
+        (.SendToBack, widget.Icon.SendToBack, "labels.sendToBack", "${end}[")
+        (.SendBackward, widget.Icon.SendBackward, "labels.sendBackward", "CtrlOrCmd+[")
+        (.BringForward, widget.Icon.BringForward, "labels.bringForward", "CtrlOrCmd+]")
+        (.BringToFront, widget.Icon.BringToFront, "labels.bringToFront", "${end}]")
+    ]
+    fieldset(mut ui, legend) { ui => s.list(mut ui, .Group, legend) { ui =>
+        for b in buttons {
+            // These have the whole title for their name.
+            let title = "${p.t(b.2)} — ${p.keys(b.3)}"
+            if list_button(mut ui, title, title, b.1) { let _ = p.run_named(mut e, b.0) }
+        }
+    } }
+}
+
+fn Styles.align(s: Styles, mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
+    let legend = p.t("labels.align")
+    let has_distribute = s.sections.distribute
+    fieldset(mut ui, legend) { ui => ui.column(w: .Fill, gap: 8.0, pad: widget.Pad.xy(0.0, s.list_pad)) { ui =>
+        ui.row(w: .Fill, gap: 8.0) { ui =>
+            // The layout is mirrored for languages from right to left, and what is on the left of the canvas is not.
+            let edges: [(editor.ActionName, widget.Icon, str); 3] = [
+                (.AlignLeft, widget.Icon.AlignLeft, "CtrlOrCmd+Shift+Left")
+                (.AlignHorizontallyCentered, widget.Icon.CenterHorizontally, "")
+                (.AlignRight, widget.Icon.AlignRight, "CtrlOrCmd+Shift+Right")
+            ]
+            for i in 0..3 {
+                let b = edges[if ui.is_rtl { 2 - i } else { i }]
+                p.action_button(mut e, mut ui, b.0, b.1, b.2)
+            }
+            if has_distribute { p.action_button(mut e, mut ui, .DistributeHorizontally, widget.Icon.DistributeHorizontally, "Alt+H") }
+        }
+        ui.row(w: .Fill, gap: 8.0) { ui =>
+            p.action_button(mut e, mut ui, .AlignTop, widget.Icon.AlignTop, "CtrlOrCmd+Shift+Up")
+            p.action_button(mut e, mut ui, .AlignVerticallyCentered, widget.Icon.CenterVertically, "")
+            p.action_button(mut e, mut ui, .AlignBottom, widget.Icon.AlignBottom, "CtrlOrCmd+Shift+Down")
+            if has_distribute { p.action_button(mut e, mut ui, .DistributeVertically, widget.Icon.DistributeVertically, "Alt+V") }
+        }
+    } }
+}
+
+/// Which of the actions on the selection a list has besides grouping.
+@derive(Copy)
+struct Extras { has_duplicate: bool, has_delete: bool, duplicates_last: bool, link: bool, line_editor: bool }
+
+fn Styles.actions(s: Styles, mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui, x: Extras) {
+    let legend = p.t("labels.actions")
+    fieldset(mut ui, legend) { ui => s.list(mut ui, .Group, legend) { ui =>
+        if !x.duplicates_last { copy_and_delete(mut p, mut e, mut ui, x) }
+        if e.is_enabled(.Group) { p.action_button(mut e, mut ui, .Group, widget.Icon.Group, "CtrlOrCmd+G") }
+        if e.is_enabled(.Ungroup) { p.action_button(mut e, mut ui, .Ungroup, widget.Icon.Ungroup, "CtrlOrCmd+Shift+G") }
+        if x.link { link_button(mut p, mut e, mut ui) }
+        if s.sections.crop_editor {
+            let label = p.t("helpDialog.cropStart")
+            if list_button(mut ui, label, label, widget.Icon.Crop) { let _ = p.run_named(mut e, .CropEditor) }
+        }
+        if x.line_editor { p.action_button(mut e, mut ui, .ToggleLinearEditor, widget.Icon.LineEditor, "") }
+        if x.duplicates_last { copy_and_delete(mut p, mut e, mut ui, x) }
+    } }
+}
+
+priv fn copy_and_delete(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui, x: Extras) {
+    if x.has_duplicate { p.action_button(mut e, mut ui, .DuplicateSelection, widget.Icon.Duplicate, "CtrlOrCmd+D") }
+    if x.has_delete {
+        let label = p.t("labels.delete")
+        if list_button(mut ui, label, label, widget.Icon.Trash) { let _ = p.run(mut e, .DeleteSelectedElements { with_frame_children: false }) }
+    }
+}
+
+priv fn link_button(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
+    let selected = e.selection()
+    let has_link = selected.len() == 1 && e.scene.elements[selected[0]].link.is_some()
+    // Upstream looks at the first element of the drawing here, not of the selection.
+    let is_embed = !e.scene.elements.is_empty() && e.scene.elements[0].ty is .Embeddable
+    let label = p.t(e.action_label(.Hyperlink))
+    let title = "${p.t(if is_embed { "labels.link.labelEmbed" } else { "labels.link.label" })} - ${p.keys("CtrlOrCmd+K")}"
+    if list_button(mut ui, label, title, widget.Icon.Link, widget.ButtonStyle { is_on: .Some(has_link) }) { let _ = p.run_named(mut e, .Hyperlink) }
+}

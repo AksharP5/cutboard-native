@@ -1,0 +1,285 @@
+/// Draws railroad diagrams. Port of Pele's `diagrams/railroad/render.ts`.
+namespace mermaid
+
+const RAIL_LEAD: f64 = 12.0
+const RAIL_HEAD_GAP: f64 = 6.0
+const RAIL_RULE_GAP: f64 = 18.0
+const RAIL_COUNT_SIZE: f64 = 12.0
+const RAIL_ARROW: f64 = 7.0
+
+@derive(Copy, Eq)
+enum RailShape { Terminal, NonTerminal, Special, Sequence, Choice, Bypass, Loop }
+
+/// A laid-out part. The track enters at the left edge and leaves at the right edge on one baseline, with `up` above it and `down` below it. `text` is
+/// that of a leaf or the count of a loop, `id` the name a non-terminal refers to, and `reach` how far a bypass rises above the baseline or a loop
+/// drops below it.
+struct RailBox { shape: RailShape, width: f64, up: f64, down: f64, kids: Vec<u64> = [], text: str = "", id: str = "", reach: f64 = 0.0 }
+
+/// `gap` is between the parts of a sequence and `sep` between stacked branches. `stroke` is the attribute with the line width, if set.
+struct RailDrawing {
+    face: Face
+    size: f64
+    padding: f64
+    height: f64
+    gap: f64
+    sep: f64
+    arc: f64
+    stroke: str
+    boxes: Vec<RailBox> = []
+    track: str = ""
+    arrows: str = ""
+    nodes: str = ""
+}
+
+/// Text is literal: a terminal such as `<br>` is itself and not markup. Mermaid's `#35;` codes still stand for characters, and line breaks and tabs,
+/// which would be invisible, are written out.
+priv fn rail_text(text: str) -> str {
+    let s = if text.contains("¶ß") { decode_entities(text.replace("&", "&amp;")) } else { text[..].clone() }
+    s.replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+}
+
+priv fn round_even(value: f64) -> f64 { std.f64.ceil(value / 2.0) * 2.0 }
+
+priv fn rail_count(min: f64, max: f64) -> str {
+    if max == std.f64.INFINITY && min <= 1.0 { return "" }
+    let low = if std.f64.is_finite(min) { number_text(min) } else { "∞" }
+    let high = if std.f64.is_finite(max) { number_text(max) } else { "∞" }
+    if min == max { return "$low×" }
+    if max == std.f64.INFINITY { return "≥$low×" }
+    if min == 0.0 { "≤$high×" } else { "$low–$high×" }
+}
+
+fn RailDrawing.add(mut d: RailDrawing, move box: RailBox) -> u64 {
+    d.boxes.push(box)
+    d.boxes.len() - 1
+}
+
+fn RailDrawing.leaf(mut d: RailDrawing, shape: RailShape, text: str, id: str, style: u8) -> u64 needs { Widths } {
+    let half = d.height / 2.0
+    let width = geo.js.max(round_even(text_width(text, d.size, style, d.face) + 2.0 * d.padding), d.height)
+    d.add(RailBox { shape, width, up: half, down: half, text: text[..].clone(), id: id[..].clone() })
+}
+
+/// Where the next branch of a choice sits below the baseline, given the one above it.
+fn RailDrawing.below(d: RailDrawing, offset: f64, above: u64, branch: u64) -> f64 { geo.js.max(offset + d.boxes[above].down + d.sep + d.boxes[branch].up, 2.0 * d.arc) }
+
+fn RailDrawing.bypass(mut d: RailDrawing, kid: u64) -> u64 {
+    let reach = geo.js.max(d.boxes[kid].up + d.sep, 2.0 * d.arc)
+    let width = d.boxes[kid].width + 4.0 * d.arc
+    let down = d.boxes[kid].down
+    d.add(RailBox { shape: .Bypass, width, up: reach, down, kids: [kid], reach })
+}
+
+fn RailDrawing.repetition(mut d: RailDrawing, kid: u64, min: f64, max: f64) -> u64 needs { Widths } {
+    if min == 1.0 && max == 1.0 { return kid }
+    let text = rail_count(min, max)
+    let reach = geo.js.max(d.boxes[kid].down + d.sep, 2.0 * d.arc)
+    let label = if text.is_empty() { 0.0 } else { round_even(text_width(text, RAIL_COUNT_SIZE, 0, d.face)) }
+    let down = reach + (if text.is_empty() { RAIL_ARROW / 2.0 + 1.0 } else { RAIL_COUNT_SIZE + 6.0 })
+    let width = geo.js.max(d.boxes[kid].width, label) + 2.0 * d.arc
+    let up = d.boxes[kid].up
+    let loop_box = d.add(RailBox { shape: .Loop, width, up, down, kids: [kid], text, reach })
+    if min == 0.0 { d.bypass(loop_box) } else { loop_box }
+}
+
+/// Sizes the box of a node, given those of its parts.
+fn RailDrawing.measure(mut d: RailDrawing, node: RailNode, move kids: Vec<u64>) -> u64 needs { Widths } {
+    match node.kind {
+        .Terminal => {
+            let text = rail_text(node.text)
+            if text.replace(" ", "").is_empty() { text = text.replace(" ", "␣") }
+            d.leaf(.Terminal, text, "", STYLE_MONO)
+        }
+        .NonTerminal => d.leaf(.NonTerminal, rail_text(node.text), node.text, 0)
+        .Special => d.leaf(.Special, "? ${rail_text(node.text)} ?", "", STYLE_ITALIC)
+        .Sequence => {
+            let box = RailBox { shape: .Sequence, width: geo.js.max(0.0, kids.len().to_f64() - 1.0) * d.gap, up: 0.0, down: 0.0 }
+            for kid in kids {
+                box.width += d.boxes[kid].width
+                box.up = geo.js.max(box.up, d.boxes[kid].up)
+                box.down = geo.js.max(box.down, d.boxes[kid].down)
+            }
+            box.kids = kids
+            d.add(box)
+        }
+        .Choice => {
+            let inner: f64 = 0.0
+            let offset: f64 = 0.0
+            for i in 0..kids.len() {
+                inner = geo.js.max(inner, d.boxes[kids[i]].width)
+                if i > 0 { offset = d.below(offset, kids[i - 1], kids[i]) }
+            }
+            let up = d.boxes[kids[0]].up
+            let down = offset + d.boxes[kids[kids.len() - 1]].down
+            d.add(RailBox { shape: .Choice, width: inner + 4.0 * d.arc, up, down, kids })
+        }
+        .Optional => d.bypass(kids[0])
+        .Repetition => d.repetition(kids[0], node.min, node.max)
+    }
+}
+
+fn RailDrawing.line(mut d: RailDrawing, x1: f64, y: f64, x2: f64) { if x2 > x1 { d.track.push("M${num(x1)},${num(y)}H${num(x2)}") } }
+
+/// A quarter turn; `dx` and `dy` are the signs of its directions.
+fn RailDrawing.turn(d: RailDrawing, sweep: u64, dx: str, dy: str) -> str {
+    let a = num(d.arc)
+    "a$a,$a 0 0 $sweep $dx$a,$dy$a"
+}
+
+fn RailDrawing.place(mut d: RailDrawing, root: u64, left: f64, baseline: f64) {
+    let arc = d.arc
+    let (east_to_south, south_to_east, east_to_north, north_to_east) = (d.turn(1, "", ""), d.turn(0, "", ""), d.turn(0, "", "-"), d.turn(1, "", "-"))
+    let stack: Vec<(u64, f64, f64)> = [(root, left, baseline)]
+    while !stack.is_empty() {
+        let (id, x, y) = stack[stack.len() - 1]
+        stack.truncate(stack.len() - 1)
+        let box = d.boxes[id].clone()
+        let kids = box.kids.clone()
+        let right = x + box.width
+        match box.shape {
+            .Sequence => {
+                let kx = right
+                for k in 0..kids.len() {
+                    let i = kids.len() - 1 - k
+                    kx -= d.boxes[kids[i]].width
+                    stack.push((kids[i], kx, y))
+                    if i > 0 { d.line(kx - d.gap, y, kx) }
+                    kx -= d.gap
+                }
+            }
+            .Choice => {
+                let inner = box.width - 4.0 * arc
+                let rail_in = x + arc
+                let rail_out = right - arc
+                let places: Vec<(u64, f64, f64)> = []
+                let offset: f64 = 0.0
+                for i in 0..kids.len() {
+                    if i > 0 { offset = d.below(offset, kids[i - 1], kids[i]) }
+                    let width = d.boxes[kids[i]].width
+                    let ky = y + offset
+                    let kx = x + 2.0 * arc + (inner - width) / 2.0
+                    places.push((kids[i], kx, ky))
+                    if i == 0 {
+                        d.line(x, y, kx)
+                        d.line(kx + width, y, right)
+                        continue
+                    }
+                    let last = i + 1 == kids.len()
+                    d.track.push(if last { "M${num(x)},${num(y)}${east_to_south}V${num(ky - arc)}" } else { "M${num(rail_in)},${num(ky - arc)}" })
+                    d.track.push(south_to_east)
+                    if kx > rail_in + arc { d.track.push("H${num(kx)}") }
+                    d.track.push("M${num(kx + width)},${num(ky)}")
+                    if kx > rail_in + arc { d.track.push("H${num(rail_out - arc)}") }
+                    d.track.push(east_to_north)
+                    if last { d.track.push("V${num(y + arc)}$north_to_east") }
+                }
+                // Reversed, so that the branches come off the stack from top to bottom.
+                for k in 0..places.len() { stack.push(places[places.len() - 1 - k]) }
+            }
+            .Bypass => {
+                let kx = x + 2.0 * arc
+                d.line(x, y, kx)
+                d.line(kx + d.boxes[kids[0]].width, y, right)
+                d.track.push("M${num(x)},${num(y)}${east_to_north}V${num(y - box.reach + arc)}${north_to_east}H${num(right - 2.0 * arc)}${east_to_south}V${num(y - arc)}$south_to_east")
+                stack.push((kids[0], kx, y))
+            }
+            .Loop => {
+                let width = d.boxes[kids[0]].width
+                let kx = x + (box.width - width) / 2.0
+                let loop_y = y + box.reach
+                let middle = x + box.width / 2.0
+                d.line(x, y, kx)
+                d.line(kx + width, y, right)
+                d.track.push("M${num(x + arc)},${num(y)}${d.turn(0, "-", "")}V${num(loop_y - arc)}${south_to_east}H${num(right - arc)}${east_to_north}V${num(y + arc)}${d.turn(0, "-", "-")}")
+                d.arrows.push("M${num(middle - RAIL_ARROW / 2.0)},${num(loop_y)}l7,-3.5v7z")
+                if !box.text.is_empty() {
+                    d.nodes.push("<text class=\"pele-edge-label pele-count\" x=\"${num(middle)}\" y=\"${num(loop_y + RAIL_COUNT_SIZE + 3.0)}\" font-size=\"12\" fill=\"var(--_m)\">${esc(box.text)}</text>")
+                }
+                stack.push((kids[0], kx, y))
+            }
+            _ => d.nodes.push(d.leaf_svg(box, x, y))
+        }
+    }
+}
+
+fn RailDrawing.leaf_svg(d: RailDrawing, box: RailBox, x: f64, y: f64) -> str {
+    let text = box.text.clone()
+    let space = if text.starts_with(" ") || text.ends_with(" ") || text.contains("  ") { " xml:space=\"preserve\"" } else { "" }
+    let shape = "<rect x=\"${num(x)}\" y=\"${num(y - d.height / 2.0)}\" width=\"${num(box.width)}\" height=\"${num(d.height)}\""
+    let label = "<text x=\"${num(x + box.width / 2.0)}\" y=\"${num(y + d.size * 0.35)}\"$space"
+    let stroke = d.stroke
+    match box.shape {
+        .Terminal => "<g class=\"pele-node pele-terminal\">$shape rx=\"${num(d.height / 2.0)}\" fill=\"var(--_s)\" stroke=\"var(--_b)\"$stroke/>$label font-family=\"var(--_fm)\">${esc(text)}</text></g>"
+        .NonTerminal => "<g class=\"pele-node pele-nonterminal\" data-id=\"${esc_text(box.id)}\">$shape fill=\"var(--_bg)\" stroke=\"var(--_b)\"$stroke$ROUNDED/>$label>${esc(text)}</text></g>"
+        _ => cat([
+            "<g class=\"pele-node pele-special\">$shape fill=\"var(--_bg)\" stroke=\"var(--_b)\" stroke-dasharray=\"4 3\"$stroke$ROUNDED/>"
+            "$label font-style=\"italic\"><tspan fill=\"var(--_m)\">? </tspan>${esc(text[2..text.len() - 2])}<tspan fill=\"var(--_m)\"> ?</tspan></text></g>"
+        ])
+    }
+}
+
+fn render_railroad(db: RailroadDb, config: Conf, look: Look) -> Drawing needs { Widths } {
+    let conf = config.get("railroad")
+    let font_size = bounded_setting(conf, "fontSize", 0.0, 0.0, 200.0)
+    let size = if font_size > 0.0 { font_size } else { geo.js.round(look.size * 0.875) }
+    let head_size = if font_size > 0.0 { font_size } else { look.size }
+    let padding = bounded_setting(conf, "padding", -1.0, 0.0, 200.0)
+    let radius = if conf.get("showMarkers") is .Bool(false) { 0.0 } else { bounded_setting(conf, "markerRadius", 4.0, 0.0, 50.0) }
+    let stroke_width = bounded_setting(conf, "strokeWidth", 0.0, 0.0, 20.0)
+    let d = RailDrawing {
+        face: look.face
+        size
+        padding: if padding < 0.0 { 12.0 } else { padding }
+        height: round_even(geo.js.round(size * 1.5) + (if padding < 0.0 { 9.0 } else { 2.0 * padding }))
+        gap: bounded_setting(conf, "horizontalSeparation", 16.0, 0.0, 500.0)
+        sep: bounded_setting(conf, "verticalSeparation", 10.0, 0.0, 500.0)
+        arc: bounded_setting(conf, "arcRadius", 10.0, 0.0, 200.0)
+        stroke: if stroke_width > 0.0 { " stroke-width=\"${num(stroke_width)}\"" } else { "" }
+    }
+    // A node comes after its parts, so each part has its box by the time it is asked for.
+    let boxes: Vec<u64> = []
+    for node in db.nodes {
+        let kids: Vec<u64> = []
+        for kid in node.kids { kids.push(boxes[kid]) }
+        boxes.push(d.measure(node, kids))
+    }
+
+    let title = title_label(db.heading.title, look.face, look.size, 4000.0)
+    let head_height = geo.js.round(head_size * 1.5)
+    let rules = ""
+    let width = title.width
+    let top = PAD + (if title.height > 0.0 { title.height + 16.0 } else { 0.0 })
+    let bottom = PAD + title.height
+    for rule in db.rules {
+        let root = boxes[rule.root]
+        let (box_width, up, down) = (d.boxes[root].width, d.boxes[root].up, d.boxes[root].down)
+        let name = rail_text(rule.name)
+        let baseline = top + head_height + RAIL_HEAD_GAP + up
+        let start = PAD + 2.0 * radius
+        let left = start + RAIL_LEAD
+        let end = left + box_width + RAIL_LEAD
+        d.track = ""
+        d.arrows = ""
+        d.nodes = ""
+        d.line(start, baseline, left)
+        d.line(left + box_width, baseline, end)
+        d.place(root, left, baseline)
+        rules.push("<g class=\"pele-rule\" data-id=\"${esc_text(rule.name)}\"><text class=\"pele-rule-name\" x=\"${num(PAD)}\" y=\"${num(top + head_height / 2.0 + head_size * 0.35)}\" font-size=\"${num(head_size)}\" font-weight=\"var(--_hw)\" text-anchor=\"start\">${esc(name)}</text>")
+        rules.push("<path class=\"pele-edge pele-track\" d=\"${d.track}\" fill=\"none\" stroke=\"var(--_l)\"${d.stroke}/>")
+        if !d.arrows.is_empty() { rules.push("<path class=\"pele-marker\" d=\"${d.arrows}\" fill=\"var(--_l)\"/>") }
+        if radius > 0.0 {
+            rules.push("<circle class=\"pele-marker pele-start\" cx=\"${num(PAD + radius)}\" cy=\"${num(baseline)}\" r=\"${num(radius)}\" fill=\"var(--_l)\"/>")
+            rules.push("<circle class=\"pele-marker pele-end\" cx=\"${num(end + radius)}\" cy=\"${num(baseline)}\" r=\"${num(radius)}\" fill=\"var(--_l)\"/>")
+        }
+        rules.push(d.nodes)
+        rules.push("</g>")
+        width = geo.js.max(geo.js.max(width, end + 2.0 * radius - PAD), text_width(name, head_size, STYLE_BOLD, look.face))
+        bottom = baseline + down
+        top = bottom + d.sep + RAIL_RULE_GAP
+    }
+
+    let total_width = std.f64.ceil(width + 2.0 * PAD)
+    let content = top_title(title, total_width)
+    if !rules.is_empty() { content.push("<g class=\"pele-rules\" transform=\"translate(0.5,0.5)\" font-size=\"${num(size)}\" text-anchor=\"middle\">$rules</g>") }
+    svg_document("railroad", total_width, std.f64.ceil(bottom + PAD), look, db.heading.acc, content)
+}

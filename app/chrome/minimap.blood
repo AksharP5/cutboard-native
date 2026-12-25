@@ -1,0 +1,316 @@
+/// The whole drawing in small, with the part in view, which can be dragged. Port of `components/Minimap`.
+namespace chrome
+
+pub struct MinimapState {
+    /// The elements as they were drawn last, and with what.
+    priv layer: raster.List = raster.List.new()
+    priv layer_fit: Fit = Fit {}
+    priv drawn: Option<Drawn> = .None
+    priv drag: Option<MinimapDrag> = .None
+    /// Kept instead of fitting to the content while a viewport with limits is dragged past them, until it is back.
+    priv held: Option<Fit> = .None
+}
+
+/// From the scene to the minimap: `at * scale + (x, y)`.
+@derive(Copy, Eq)
+struct Fit { scale: f64 = 1.0, x: f64 = 0.0, y: f64 = 0.0 }
+
+@derive(Copy)
+priv struct Drawn { nonce: u64, at: f64, is_dark: bool, content: Option<geo.Bounds> }
+
+@derive(Copy)
+struct MinimapDrag {
+    /// The one the drag began with maps the pointer throughout. Fitting anew would feed back into itself.
+    fit: Fit
+    at: geo.Point
+    /// From the corner of the viewport to the pointer, in the scene.
+    offset: geo.Point
+    /// What the viewport is kept in; `.None` where the limits of the editor apply.
+    bounds: Option<geo.Bounds>
+    /// How far it went by itself so far, and since when it does.
+    pan: geo.Point = geo.Point.ZERO
+    pan_at: Option<f64> = .None
+}
+
+const MINIMAP_WIDTH: f64 = 200.0
+const MINIMAP_HEIGHT: f64 = 140.0
+const MINIMAP_GAP: f64 = 12.0
+priv const MINIMAP_PADDING: f64 = 8.0
+priv const MIN_BLOCK_SIZE: f64 = 1.5
+priv const MIN_VIEWPORT_SIZE: f64 = 6.0
+priv const PATH_WIDTH: f64 = 1.25
+priv const VIEWPORT_ALPHA: f64 = 0.25
+priv const VIEWPORT_OPAQUE_SIZE: f64 = 0.05
+priv const VIEWPORT_TRANSLUCENT_SIZE: f64 = 0.12
+priv const MAX_PATH_POINTS: u64 = 24
+/// In viewports each second: for every pixel that the pointer is outside, and at most.
+priv const AUTO_PAN_SPEED: f64 = 0.125
+priv const AUTO_PAN_MAX_SPEED: f64 = 3.0
+/// Milliseconds between drawings for each element, so that a large scene is not drawn anew for every small change.
+priv const REST_PER_ELEMENT: f64 = 0.002
+
+/// `shouldRenderMinimap`.
+fn Parts.shows_minimap(p: Parts, mut e: editor.Editor) -> bool { !p.device.is_phone() && e.state.minimap_enabled && e.is_enabled(.Minimap) }
+
+fn view_of(e: editor.Editor) -> geo.Bounds {
+    let s = e.state
+    geo.Bounds { x1: -s.scroll_x, y1: -s.scroll_y, x2: s.width / s.zoom - s.scroll_x, y2: s.height / s.zoom - s.scroll_y }
+}
+
+/// The place of an element: what it covers before it is turned.
+priv fn block_of(x: model.Element) -> geo.Bounds {
+    if !x.is_linear() && !(x.ty is .Freedraw) || x.points.is_empty() {
+        return geo.Bounds { x1: geo.js.min(x.x, x.x + x.width), y1: geo.js.min(x.y, x.y + x.height), x2: geo.js.max(x.x, x.x + x.width), y2: geo.js.max(x.y, x.y + x.height) }
+    }
+    let b = geo.Bounds.EMPTY
+    let (count, step) = sampling(x.points.len())
+    for k in 0..count {
+        let at = x.points[geo.js.round(k.to_f64() * step).to_u64()]
+        b = b.union(geo.Bounds { x1: x.x + at.x, y1: x.y + at.y, x2: x.x + at.x, y2: x.y + at.y })
+    }
+    b
+}
+
+/// How many points of a line are drawn, and how far apart they are in it.
+priv fn sampling(points: u64) -> (u64, f64) {
+    let count = std.num.min(points, MAX_PATH_POINTS)
+    (count, if count > 1 { (points - 1).to_f64() / (count - 1).to_f64() } else { 0.0 })
+}
+
+/// Labels are covered by what they are on.
+priv fn is_mapped(x: model.Element) -> bool { !x.is_deleted && !(x.ty is .Text && x.container_id.is_some()) }
+
+/// `getRecordsBounds`.
+priv fn content_bounds(scene: model.Scene) -> Option<geo.Bounds> {
+    let all = geo.Bounds.EMPTY
+    let is_empty = true
+    for x in scene.elements {
+        if !is_mapped(x) { continue }
+        is_empty = false
+        let b = block_of(x)
+        if x.angle != 0.0 {
+            let cos = geo.js.cos(x.angle).abs()
+            let sin = geo.js.sin(x.angle).abs()
+            let (cx, cy) = ((b.x1 + b.x2) / 2.0, (b.y1 + b.y2) / 2.0)
+            let (w, h) = ((b.x2 - b.x1) / 2.0, (b.y2 - b.y1) / 2.0)
+            b = geo.Bounds { x1: cx - w * cos - h * sin, y1: cy - w * sin - h * cos, x2: cx + w * cos + h * sin, y2: cy + w * sin + h * cos }
+        }
+        all = all.union(b)
+    }
+    if is_empty { .None } else { .Some(all) }
+}
+
+/// `getTransform`: the content and the viewport together fill the minimap.
+fn fit_minimap(content: Option<geo.Bounds>, view: geo.Bounds) -> Fit {
+    let b = if content is .Some(c) { c.union(view) } else { view }
+    let scale = geo.js.min((MINIMAP_WIDTH - MINIMAP_PADDING * 2.0) / geo.js.max(b.x2 - b.x1, 1.0), (MINIMAP_HEIGHT - MINIMAP_PADDING * 2.0) / geo.js.max(b.y2 - b.y1, 1.0))
+    Fit { scale, x: MINIMAP_WIDTH / 2.0 - (b.x1 + b.x2) / 2.0 * scale, y: MINIMAP_HEIGHT / 2.0 - (b.y1 + b.y2) / 2.0 * scale }
+}
+
+/// `getMinimapViewportRect`: no smaller than can be seen and grabbed.
+fn viewport_rect(view: geo.Bounds, fit: Fit) -> geo.Bounds {
+    let w = geo.js.max((view.x2 - view.x1) * fit.scale, MIN_VIEWPORT_SIZE)
+    let h = geo.js.max((view.y2 - view.y1) * fit.scale, MIN_VIEWPORT_SIZE)
+    let x = (view.x1 + view.x2) / 2.0 * fit.scale + fit.x - w / 2.0
+    let y = (view.y1 + view.y2) / 2.0 * fit.scale + fit.y - h / 2.0
+    geo.Bounds { x1: x, y1: y, x2: x + w, y2: y + h }
+}
+
+/// `renderLayer`.
+priv fn draw_elements(mut list: raster.List, scene: model.Scene, fit: Fit, color: raster.Color) {
+    list.clear()
+    let line = raster.StrokeStyle { width: PATH_WIDTH, cap: .Round, join: .Round }
+    for x in scene.elements {
+        if !is_mapped(x) { continue }
+        let b = block_of(x)
+        let (cx, cy) = ((b.x1 + b.x2) / 2.0 * fit.scale + fit.x, (b.y1 + b.y2) / 2.0 * fit.scale + fit.y)
+        if x.angle != 0.0 { list.push_transform(geo.Affine.rotation_about(x.angle, geo.pt(cx, cy))) }
+        if x.is_linear() || x.ty is .Freedraw {
+            if !x.points.is_empty() { list.stroke(line_path(x, fit), line, color) }
+        } else {
+            let w = geo.js.max((b.x2 - b.x1) * fit.scale, MIN_BLOCK_SIZE)
+            let h = geo.js.max((b.y2 - b.y1) * fit.scale, MIN_BLOCK_SIZE)
+            let box = geo.Bounds { x1: cx - w / 2.0, y1: cy - h / 2.0, x2: cx + w / 2.0, y2: cy + h / 2.0 }
+            if x.is_frame_like() { list.stroke_rect(box, line, color) } else { list.fill_rect(box, color) }
+        }
+        if x.angle != 0.0 { list.pop() }
+    }
+}
+
+priv fn line_path(x: model.Element, fit: Fit) -> geo.Path {
+    let path = geo.Path.new()
+    let from = geo.pt(x.x * fit.scale + fit.x, x.y * fit.scale + fit.y)
+    let (count, step) = sampling(x.points.len())
+    for k in 0..count {
+        let at = x.points[geo.js.round(k.to_f64() * step).to_u64()]
+        if k == 0 { path.move_to(from.x + at.x * fit.scale, from.y + at.y * fit.scale) } else { path.line_to(from.x + at.x * fit.scale, from.y + at.y * fit.scale) }
+    }
+    if count == 1 { path.line_to(from.x, from.y) }
+    path
+}
+
+fn describe_minimap(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui, look: widget.Style) {
+    let t = ui.theme
+    let left = p.regions.area.x1
+    let top = p.regions.footer - MINIMAP_GAP - MINIMAP_HEIGHT
+    let frame = widget.Style { base: widget.Look { fill: t.island_bg, ..look.base }, radii: raster.Radii.all(8.0), shadow: .Island, ..look }
+    let b = widget.Box { key: "minimap", role: .Image, name: p.t("labels.minimap"), w: .Px(MINIMAP_WIDTH), h: .Px(MINIMAP_HEIGHT), pin: .Some(widget.Pin { l: left, t: top }), style: .Some(frame), clip: true }
+    p.release_minimap(e)
+    let shown = p.minimap.held ?? fit_minimap(if p.minimap.drawn is .Some(d) { d.content } else { .None }, view_of(e))
+    p.draw_minimap(mut ui, e, mut shown)
+    let own = ui.id("minimap")
+    for d in ui.drags(own) {
+        let x = if ui.is_rtl { MINIMAP_WIDTH - (d.x - left) } else { d.x - left }
+        p.drag_minimap(mut e, d.phase, geo.pt(x, d.y - top), shown)
+    }
+    if p.minimap.drag is .Some(drag) {
+        if p.pan_minimap(mut e) { let _ = ui.timer(ui.id("minimap pan ${drag.pan_at ?? 0.0}"), 16.0) }
+        if p.minimap.held is .None { shown = fit_minimap(p.minimap_content(), view_of(e)) }
+    }
+
+    let seen = viewport_rect(view_of(e), shown)
+    let size = geo.js.max((seen.x2 - seen.x1) / MINIMAP_WIDTH, (seen.y2 - seen.y1) / MINIMAP_HEIGHT)
+    let translucency = geo.clamp((size - VIEWPORT_OPAQUE_SIZE) / (VIEWPORT_TRANSLUCENT_SIZE - VIEWPORT_OPAQUE_SIZE), 0.0, 1.0)
+    let alpha = 1.0 - translucency * (1.0 - VIEWPORT_ALPHA)
+    let over = raster.Color { a: geo.js.round(alpha * 255.0).to_u8(), ..t.primary }
+    let h = shape.KeyHash {}
+    if p.minimap.drawn is .Some(d) { h.num(d.at) }
+    for n in [shown.scale, shown.x, shown.y, seen.x1, seen.y1, seen.x2, seen.y2] { h.num(n) }
+    h.flag(t.is_dark)
+    // The layer may still be from before the last change of scale.
+    let ratio = shown.scale / p.minimap.layer_fit.scale
+    let moved = geo.Affine.translation(shown.x - p.minimap.layer_fit.x * ratio, shown.y - p.minimap.layer_fit.y * ratio).then_inner(geo.Affine.scaling(ratio, ratio))
+    let layer = p.minimap.layer
+    let _ = ui.control(b, widget.Control { drags: true, focus: false }) { ui =>
+        ui.draw(.Px(MINIMAP_WIDTH), .Px(MINIMAP_HEIGHT), h.state) { list =>
+            list.append(layer, moved)
+            list.fill_rrect(seen, raster.Radii.all(2.0), over)
+        }
+    }
+}
+
+fn Parts.minimap_content(p: Parts) -> Option<geo.Bounds> { if p.minimap.drawn is .Some(d) { d.content } else { .None } }
+
+/// Draws the elements anew when they or their scale changed, though not more often than is worth it.
+priv fn Parts.draw_minimap(mut p: Parts, mut ui: widget.Ui, e: editor.Editor, mut shown: Fit) {
+    let is_dark = ui.theme.is_dark
+    if p.minimap.drawn is .Some(d) {
+        let is_same = d.nonce == e.scene.nonce && d.is_dark == is_dark
+        if is_same && p.minimap.layer_fit == shown { return }
+        let rest = e.scene.elements.len().to_f64() * REST_PER_ELEMENT
+        if d.is_dark == is_dark && rest > 4.0 && p.now < d.at + rest {
+            let _ = ui.timer(ui.id("minimap rest ${d.at}"), d.at + rest - p.now)
+            return
+        }
+    }
+    let content = content_bounds(e.scene)
+    p.minimap.drawn = .Some(Drawn { nonce: e.scene.nonce, at: p.now, is_dark, content })
+    if p.minimap.held is .None { shown = fit_minimap(content, view_of(e)) }
+    p.minimap.layer_fit = shown
+    draw_elements(mut p.minimap.layer, e.scene, shown, if is_dark { ui.theme.gray_70 } else { ui.theme.gray_40 })
+}
+
+/// `getDragBounds`: until the content is just out of view, or as far as it already is.
+fn drag_bounds(content: Option<geo.Bounds>, v: geo.Bounds) -> geo.Bounds {
+    let .Some(c) = content else { return v }
+    let (w, h) = (v.x2 - v.x1, v.y2 - v.y1)
+    geo.Bounds { x1: geo.js.min(c.x1 - w, v.x1), y1: geo.js.min(c.y1 - h, v.y1), x2: geo.js.max(c.x2 + w, v.x2), y2: geo.js.max(c.y2 + h, v.y2) }
+}
+
+priv fn Parts.drag_minimap(mut p: Parts, mut e: editor.Editor, phase: widget.Phase, at: geo.Point, shown: Fit) {
+    match phase {
+        .Down => {
+            let view = view_of(e)
+            let r = viewport_rect(view, shown)
+            let is_over = at.x >= r.x1 && at.x <= r.x2 && at.y >= r.y1 && at.y <= r.y2
+            let is_locked = if e.state.scroll_constraints is .Some(c) { c.lock_scroll } else { false }
+            // A press beside the viewport brings its center there.
+            let offset = if is_over { geo.pt((at.x - shown.x) / shown.scale - view.x1, (at.y - shown.y) / shown.scale - view.y1) } else { geo.pt((view.x2 - view.x1) / 2.0, (view.y2 - view.y1) / 2.0) }
+            p.minimap.drag = .Some(MinimapDrag { fit: shown, at, offset, bounds: if is_locked { .None } else { .Some(drag_bounds(p.minimap_content(), view)) } })
+            p.minimap.held = if is_locked { .Some(shown) } else { .None }
+            e.begin_viewport_gesture()
+            if !is_over { p.move_by_minimap(mut e) }
+        }
+        .Move => {
+            let .Some(drag) = p.minimap.drag else { return }
+            p.minimap.drag = .Some(MinimapDrag { at, ..drag })
+            p.move_by_minimap(mut e)
+        }
+        .Up | .Cancel => {
+            if p.minimap.drag is .None { return }
+            p.minimap.drag = .None
+            e.end_viewport_gesture()
+            p.commit(mut e)
+        }
+    }
+}
+
+/// `constrain`: the value within its limits, and how far it went by itself without what led past them.
+priv fn constrain(value: f64, min: f64, max: f64, pan: f64) -> (f64, f64) {
+    let to = geo.js.max(min, geo.js.min(value, max))
+    let excess = value - to
+    (to, if excess * pan > 0.0 { pan - geo.js.sign(pan) * geo.js.min(pan.abs(), excess.abs()) } else { pan })
+}
+
+/// `moveViewport`.
+priv fn Parts.move_by_minimap(mut p: Parts, mut e: editor.Editor) {
+    let .Some(drag) = p.minimap.drag else { return }
+    let view = view_of(e)
+    let x = (drag.at.x - drag.fit.x) / drag.fit.scale - drag.offset.x + drag.pan.x
+    let y = (drag.at.y - drag.fit.y) / drag.fit.scale - drag.offset.y + drag.pan.y
+    if drag.bounds is .Some(b) {
+        let across = constrain(x, b.x1, b.x2 - (view.x2 - view.x1), drag.pan.x)
+        let down = constrain(y, b.y1, b.y2 - (view.y2 - view.y1), drag.pan.y)
+        x = across.0
+        y = down.0
+        drag.pan = geo.pt(across.1, down.1)
+        p.minimap.drag = .Some(drag)
+    }
+    let _ = e.translate(.Some(editor.View { scroll_x: -x, scroll_y: -y, zoom: e.state.zoom }))
+    p.commit(mut e)
+}
+
+priv fn auto_pan_speed(at: f64, size: f64) -> f64 {
+    let distance = if at < 0.0 { at } else { geo.js.max(at - size, 0.0) }
+    geo.js.sign(distance) * geo.js.min(distance.abs() * AUTO_PAN_SPEED, AUTO_PAN_MAX_SPEED)
+}
+
+/// `autoPan`: the viewport goes on by itself while the pointer is held outside. `true` while it does.
+priv fn Parts.pan_minimap(mut p: Parts, mut e: editor.Editor) -> bool {
+    let .Some(drag) = p.minimap.drag else { return false }
+    let across = auto_pan_speed(drag.at.x, MINIMAP_WIDTH)
+    let down = auto_pan_speed(drag.at.y, MINIMAP_HEIGHT)
+    if drag.bounds is .None || across == 0.0 && down == 0.0 {
+        drag.pan_at = .None
+        p.minimap.drag = .Some(drag)
+        return false
+    }
+    let before = drag.pan_at
+    drag.pan_at = .Some(p.now)
+    if before is .Some(since) {
+        let view = view_of(e)
+        let elapsed = geo.js.min((p.now - since) / 1000.0, 0.1)
+        drag.pan = geo.pt(drag.pan.x + across * (view.x2 - view.x1) * elapsed, drag.pan.y + down * (view.y2 - view.y1) * elapsed)
+    }
+    p.minimap.drag = .Some(drag)
+    if before.is_some() { p.move_by_minimap(mut e) }
+    true
+}
+
+/// `unlockOnceSettled`.
+priv fn Parts.release_minimap(mut p: Parts, e: editor.Editor) {
+    if p.minimap.held.is_some() && p.minimap.drag.is_none() && !e.is_animating() { p.minimap.held = .None }
+}
+
+/// The wheel over the minimap zooms around the middle of the window and never pans. `true` when it was over it.
+fn Parts.minimap_wheel(mut p: Parts, mut e: editor.Editor, ui: widget.Ui, w: editor.Wheel) -> bool {
+    if !p.shows_minimap(mut e) || e.state.zen_mode_enabled { return false }
+    let left = if ui.is_rtl { ui.screen().w - p.regions.area.x1 - MINIMAP_WIDTH } else { p.regions.area.x1 }
+    let bottom = p.regions.footer - MINIMAP_GAP
+    if w.x < left || w.x > left + MINIMAP_WIDTH || w.y < bottom - MINIMAP_HEIGHT || w.y > bottom || ui.has_modal() { return false }
+    if w.dy != 0.0 && p.minimap.drag.is_none() {
+        e.zoom_by(w.dy, geo.pt(e.state.offset_left + e.state.width / 2.0, e.state.offset_top + e.state.height / 2.0))
+        p.commit(mut e)
+    }
+    true
+}

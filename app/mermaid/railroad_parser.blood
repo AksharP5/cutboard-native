@@ -1,0 +1,419 @@
+/// The rules of a railroad diagram, and reading them from Mermaid's four notations. Port of Pele's `diagrams/railroad/{common,db,ir,ebnf,abnf,peg}.ts`.
+namespace mermaid
+
+/// `Repetition` runs its part at least `min` times and at most `max`, which is infinite without an upper bound.
+@derive(Copy, Eq)
+enum RailKind { Terminal, NonTerminal, Special, Sequence, Choice, Optional, Repetition }
+
+struct RailNode { kind: RailKind, text: str = "", kids: Vec<u64> = [], min: f64 = 0.0, max: f64 = 0.0 }
+
+struct RailRule { name: str, root: u64 }
+
+/// Every rule in the order of the text; a name defined twice is there twice. A node comes after its parts.
+struct RailroadDb { heading: Heading = Heading {}, nodes: Vec<RailNode> = [], rules: Vec<RailRule> = [] }
+
+fn RailroadDb.node(mut db: RailroadDb, move node: RailNode) -> u64 {
+    db.nodes.push(node)
+    db.nodes.len() - 1
+}
+
+fn RailroadDb.leaf(mut db: RailroadDb, kind: RailKind, text: str) -> u64 { db.node(RailNode { kind, text: text[..].clone() }) }
+
+/// A sequence or a choice of one is that one.
+fn RailroadDb.group(mut db: RailroadDb, kind: RailKind, move kids: Vec<u64>) -> u64 { if kids.len() == 1 { kids[0] } else { db.node(RailNode { kind, kids }) } }
+
+fn RailroadDb.optional(mut db: RailroadDb, part: u64) -> u64 { db.node(RailNode { kind: .Optional, kids: [part] }) }
+
+fn RailroadDb.repetition(mut db: RailroadDb, part: u64, min: f64, max: f64 = std.f64.INFINITY) -> u64 {
+    db.node(RailNode { kind: .Repetition, kids: [part], min, max })
+}
+
+/// Alternatives being read, each the parts of a sequence. `close` ends the bracket they are in, and is empty outside of one. `before` is the operator
+/// written in front of the bracket.
+struct RailFrame { alternatives: Vec<Vec<u64>> = [[]], close: str = "", before: str = "" }
+
+fn RailFrame.add(mut f: RailFrame, node: u64) {
+    let last = f.alternatives.len() - 1
+    f.alternatives[last].push(node)
+}
+
+/// Takes back the part added last.
+fn RailFrame.take_last(mut f: RailFrame) -> u64 {
+    let last = f.alternatives.len() - 1
+    let n = f.alternatives[last].len() - 1
+    let node = f.alternatives[last][n]
+    f.alternatives[last].truncate(n)
+    node
+}
+
+fn RailroadDb.choice_of(mut db: RailroadDb, f: RailFrame) -> u64 {
+    let parts: Vec<u64> = []
+    for sequence in f.alternatives { parts.push(db.group(.Sequence, sequence.clone())) }
+    db.group(.Choice, parts)
+}
+
+/// Quoted text. Three escapes stand for control characters, and any other escaped character for itself.
+priv fn rail_string(text: str) -> str {
+    if text.len() < 2 { return "" }
+    let inner = text[1..text.len() - 1]
+    if !inner.contains("\\") { return inner.clone() }
+    let out: Vec<u8> = []
+    let b: [u8] = inner
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == '\\' && i + 1 < b.len() {
+            i += 1
+            c = match b[i] {
+                'n' => 10
+                'r' => 13
+                't' => 9
+                _ => b[i]
+            }
+        }
+        out.push(c)
+        i += 1
+    }
+    std.bytes.to_str(out) ?? ""
+}
+
+const RAIL_IDENTIFIER: str = "[A-Z_a-z][\\w-]*"
+const RAIL_STRING: str = "\"([^\"\\\\]|\\\\.)*\"|'([^'\\\\]|\\\\.)*'"
+
+/// The keyword and the punctuation `signs`, which come first in every grammar. A name may start with the keyword.
+priv fn rail_terminals(keyword: str, name: str, signs: [str]) -> Vec<Terminal> {
+    let out: Vec<Terminal> = [keyword_terminal(keyword, name)]
+    for sign in signs { out.push(literal_terminal(sign)) }
+    out
+}
+
+/// The title and the texts for screen readers, which unlike in the other grammars take no blanks before them.
+priv fn rail_heading_terminals(name_rest: str) -> Vec<Terminal> {
+    [
+        terminal("TITLE", "title(?:[\\t ][^\\n\\r]*?(?=%%)|[\\t ][^\\n\\r]*|(?!$name_rest))", "t"), terminal("ACC_TITLE", "accTitle[\\t ]*:(?:[^\\n\\r]*?(?=%%)|[^\\n\\r]*)", "a")
+        terminal("ACC_DESCR", "accDescr(?:[\\t ]*:([^\\n\\r]*?(?=%%)|[^\\n\\r]*)|\\s*\\{([^}]*)\\})", "a")
+    ]
+}
+
+priv fn rail_hidden_terminals() -> Vec<Terminal> {
+    let out = hidden_terminals()
+    out[0] = hidden_terminal("WHITESPACE", "[\\t \\r\\n]+", "\t \r\n")
+    out
+}
+
+priv fn block_comment_terminal() -> Terminal { hidden_terminal("BLOCK_COMMENT", "/\\*[\\s\\S]*?\\*/", "/", "/\\*") }
+
+/// Reads the keyword and then titles and texts for screen readers. A title in quotes goes without them.
+fn Lexemes.rail_heading(mut r: Lexemes, keyword: str, escapes: bool) -> Heading fails { Fault } {
+    r.expect(keyword)?
+    let h = Heading {}
+    loop {
+        if r.sees("TITLE") {
+            let title = title_value(r.take())
+            let quote = at(title, 0)
+            if (quote == '"' || quote == '\'') && title.ends_with(title[..1]) { title = if escapes || title.len() < 2 { rail_string(title) } else { title[1..title.len() - 1].clone() } }
+            h.title = title
+            continue
+        }
+        if !r.heading(mut h) { return h }
+    }
+}
+
+/// `railroad-beta`: Mermaid's own notation, one call per node.
+priv fn parse_rail_calls(src: str) -> RailroadDb fails { Fault } {
+    let terminals = rail_terminals("railroad-beta", "RR_ID", [])
+    for word in ["nonterminal", "zeroOrMore", "oneOrMore", "sequence", "optional", "terminal", "special", "choice"] { terminals.push(literal_terminal(word, "RR_ID")) }
+    for sign in ["=", ";", "(", ",", ")"] { terminals.push(literal_terminal(sign)) }
+    terminals.append_move(rail_heading_terminals("[\\w-]"))
+    terminals.append_move([terminal("RR_ID", RAIL_IDENTIFIER), terminal("RR_STRING", RAIL_STRING, "\"'")])
+    terminals.append_move(rail_hidden_terminals())
+    terminals.push(block_comment_terminal())
+    let r = read_lexemes(src, terminals)?
+    let db = RailroadDb { heading: r.rail_heading("railroad-beta", true)? }
+    while !r.done() {
+        let name = r.expect("RR_ID")?
+        r.expect("=")?
+        let root = r.rail_call(mut db)?
+        r.expect(";")?
+        db.rules.push(RailRule { name, root })
+    }
+    db
+}
+
+fn Lexemes.rail_call(mut r: Lexemes, mut db: RailroadDb) -> u64 fails { Fault } {
+    let open: Vec<(str, Vec<u64>)> = []
+    loop {
+        let call = r.name()
+        if call is "sequence" | "choice" | "optional" | "oneOrMore" | "zeroOrMore" {
+            r.take()
+            r.expect("(")?
+            open.push((call, []))
+            continue
+        }
+        if !(call is "terminal" | "nonterminal" | "special") { fail r.wrong("an expression") }
+        r.take()
+        r.expect("(")?
+        let text = rail_string(r.expect("RR_STRING")?)
+        r.expect(")")?
+        let value = db.leaf(if call == "terminal" { .Terminal } else if call == "special" { .Special } else { .NonTerminal }, text)
+        loop {
+            if open.is_empty() { return value }
+            let last = open.len() - 1
+            open[last].1.push(value)
+            let outer = open[last].0.clone()
+            let kids = open[last].1.clone()
+            if outer is "sequence" | "choice" && r.eat(",") { break }
+            r.expect(")")?
+            open.truncate(last)
+            value = match outer {
+                "sequence" => db.group(.Sequence, kids)
+                "choice" => db.group(.Choice, kids)
+                "optional" => db.optional(kids[0])
+                "oneOrMore" => db.repetition(kids[0], 1.0)
+                _ => db.repetition(kids[0], 0.0)
+            }
+        }
+    }
+}
+
+/// `railroad-ebnf-beta`: EBNF in the W3C and ISO 14977 styles.
+priv fn parse_rail_ebnf(src: str) -> RailroadDb fails { Fault } {
+    let terminals = rail_terminals("railroad-ebnf-beta", "EBNF_ID", ["::=", "=", ";", "|", ","])
+    terminals.append_move([literal_terminal("(", "ISO_COMMENT"), literal_terminal(")"), literal_terminal("["), literal_terminal("]"), literal_terminal("{"), literal_terminal("}")])
+    terminals.append_move([literal_terminal("?", "SPECIAL"), literal_terminal("*"), literal_terminal("+"), literal_terminal("-", "YAML")])
+    terminals.append_move(rail_heading_terminals("[\\w-]"))
+    terminals.append_move([terminal("EBNF_ID", RAIL_IDENTIFIER), terminal("EBNF_STRING", RAIL_STRING, "\"'"), terminal("SPECIAL", "\\?\\s*[^?\\s;][^?;]*\\?", "?")])
+    terminals.append_move(rail_hidden_terminals())
+    terminals.append_move([block_comment_terminal(), hidden_terminal("ISO_COMMENT", "\\(\\*[\\s\\S]*?\\*\\)", "(", "\\(\\*")])
+    let r = read_lexemes(src, terminals)?
+    let db = RailroadDb { heading: r.rail_heading("railroad-ebnf-beta", true)? }
+    while !r.done() {
+        let name = r.expect("EBNF_ID")?
+        if !r.eat("=") { r.expect("::=")? }
+        let root = r.ebnf_choice(mut db)?
+        r.expect(";")?
+        db.rules.push(RailRule { name, root })
+    }
+    db
+}
+
+/// An operator after a part applies to everything before it in the term, which is the last part of the sequence.
+fn Lexemes.ebnf_choice(mut r: Lexemes, mut db: RailroadDb) -> u64 fails { Fault } {
+    let stack: Vec<RailFrame> = [RailFrame {}]
+    let except = false
+    loop {
+        let name = r.name()
+        if name is "(" | "[" | "{" {
+            r.take()
+            stack.push(RailFrame { close: if name == "(" { ")" } else if name == "[" { "]" } else { "}" }, before: if except { "-" } else { "" } })
+            except = false
+            continue
+        }
+        let part = match name {
+            "EBNF_STRING" => db.leaf(.Terminal, rail_string(r.take()))
+            "EBNF_ID" => db.leaf(.NonTerminal, r.take())
+            "SPECIAL" => {
+                let text = r.take()
+                db.leaf(.Special, trim(text[1..text.len() - 1]))
+            }
+            _ => fail r.wrong("a terminal, a name, or an opening bracket")
+        }
+        loop {
+            let top = stack.len() - 1
+            if except {
+                let base = stack[top].take_last()
+                let minus = db.leaf(.Terminal, "-")
+                part = db.node(RailNode { kind: .Sequence, kids: [base, minus, part] })
+                except = false
+            }
+            while r.name() is "?" | "*" | "+" {
+                part = match r.take() {
+                    "?" => db.optional(part)
+                    "+" => db.repetition(part, 1.0)
+                    _ => db.repetition(part, 0.0)
+                }
+            }
+            stack[top].add(part)
+            let next = r.name()
+            if top > 0 && next == stack[top].close {
+                r.take()
+                let frame = stack[top].clone()
+                stack.truncate(top)
+                part = db.choice_of(frame)
+                if next == "]" { part = db.optional(part) } else if next == "}" { part = db.repetition(part, 0.0) }
+                except = !frame.before.is_empty()
+                continue
+            }
+            if next is "-" | "," | "|" {
+                r.take()
+                except = next == "-"
+                if next == "|" { stack[top].alternatives.push([]) }
+            } else if !(next is "EBNF_STRING" | "EBNF_ID" | "SPECIAL" | "(" | "[" | "{") {
+                if top == 0 { return db.choice_of(stack[0]) }
+                fail r.wrong("token of type '${stack[top].close}'")
+            }
+            break
+        }
+    }
+}
+
+/// `railroad-abnf-beta`: ABNF as in RFC 5234, with a semicolon after each rule.
+priv fn parse_rail_abnf(src: str) -> RailroadDb fails { Fault } {
+    let terminals = rail_terminals("railroad-abnf-beta", "ABNF_RULENAME", ["="])
+    // A semicolon ends a rule only at the end of its line; with anything after it, it starts a comment.
+    terminals.push(literal_terminal(";", "COMMENT"))
+    for sign in ["/", "(", ")", "[", "]"] { terminals.push(literal_terminal(sign)) }
+    terminals.append_move(rail_heading_terminals("[A-Za-z0-9-]"))
+    terminals.append_move([terminal("ABNF_RULENAME", "[A-Za-z][A-Za-z0-9-]*"), terminal("ABNF_STRING", "\"[^\"]*\"", "\"")])
+    terminals.append_move([terminal("ABNF_NUMVAL", "%[xXdDbB][0-9A-Fa-f]+(?:-[0-9A-Fa-f]+|\\.[0-9A-Fa-f]+)*", "%"), terminal("ABNF_REPEAT", "[0-9]*\\*[0-9]*", "0123456789*"), terminal("ABNF_EXACT_REPEAT", "[0-9]+", "0123456789")])
+    terminals.append_move(rail_hidden_terminals())
+    terminals.push(hidden_terminal("COMMENT", ";[^\\n\\r]*", ";"))
+    let r = read_lexemes(src, terminals)?
+    let db = RailroadDb { heading: r.rail_heading("railroad-abnf-beta", false)? }
+    while !r.done() {
+        let name = r.expect("ABNF_RULENAME")?
+        r.expect("=")?
+        let root = r.abnf_choice(mut db)?
+        r.expect(";")?
+        db.rules.push(RailRule { name, root })
+    }
+    db
+}
+
+/// The part under a count like `3`, `*5` or `1*`.
+fn RailroadDb.abnf_repeated(mut db: RailroadDb, part: u64, repeat: str) -> u64 {
+    if repeat.is_empty() { return part }
+    let star = index_of(repeat, "*")
+    let min: f64 = if star == 0 { 0.0 } else { to_number(if star < 0 { repeat } else { repeat[..star.to_u64()] }) }
+    let max = if star < 0 { min } else if star.to_u64() + 1 < repeat.len() { to_number(repeat[star.to_u64() + 1..]) } else { std.f64.INFINITY }
+    if min == 0.0 && max == 1.0 { db.optional(part) } else { db.repetition(part, min, max) }
+}
+
+fn Lexemes.abnf_choice(mut r: Lexemes, mut db: RailroadDb) -> u64 fails { Fault } {
+    let stack: Vec<RailFrame> = [RailFrame {}]
+    loop {
+        let repeat = if r.name() is "ABNF_REPEAT" | "ABNF_EXACT_REPEAT" { r.take() } else { "" }
+        let name = r.name()
+        if name is "(" | "[" {
+            r.take()
+            stack.push(RailFrame { close: if name == "(" { ")" } else { "]" }, before: repeat })
+            continue
+        }
+        let part = match name {
+            "ABNF_STRING" => {
+                let text = r.take()
+                db.leaf(.Terminal, text[1..text.len() - 1])
+            }
+            "ABNF_NUMVAL" => db.leaf(.Terminal, r.take())
+            "ABNF_RULENAME" => db.leaf(.NonTerminal, r.take())
+            _ => fail r.wrong("a string, a number, a name, or an opening bracket")
+        }
+        loop {
+            let top = stack.len() - 1
+            stack[top].add(db.abnf_repeated(part, repeat))
+            let next = r.name()
+            if top > 0 && next == stack[top].close {
+                r.take()
+                let frame = stack[top].clone()
+                stack.truncate(top)
+                part = db.choice_of(frame)
+                if next == "]" { part = db.optional(part) }
+                repeat = frame.before.clone()
+                continue
+            }
+            if next == "/" {
+                r.take()
+                stack[top].alternatives.push([])
+            } else if !(next is "ABNF_STRING" | "ABNF_NUMVAL" | "ABNF_RULENAME" | "(" | "[" | "ABNF_REPEAT" | "ABNF_EXACT_REPEAT") {
+                if top == 0 { return db.choice_of(stack[0]) }
+                fail r.wrong("token of type '${stack[top].close}'")
+            }
+            break
+        }
+    }
+}
+
+/// `railroad-peg-beta`: parsing expression grammars.
+priv fn parse_rail_peg(src: str) -> RailroadDb fails { Fault } {
+    let terminals = rail_terminals("railroad-peg-beta", "PEG_ID", ["<-", ";", "/", "&", "!", "?", "*", "+", "(", ")", "."])
+    terminals.append_move(rail_heading_terminals("[\\w-]"))
+    terminals.append_move([terminal("PEG_ID", RAIL_IDENTIFIER), terminal("PEG_STRING", RAIL_STRING, "\"'")])
+    terminals.append_move(rail_hidden_terminals())
+    terminals.push(hidden_terminal("PEG_LINE_COMMENT", "#[^\\n\\r]*", "#"))
+    let r = read_lexemes(src, terminals)?
+    let db = RailroadDb { heading: r.rail_heading("railroad-peg-beta", true)? }
+    while !r.done() {
+        let name = r.expect("PEG_ID")?
+        r.expect("<-")?
+        let root = r.peg_choice(mut db)?
+        r.expect(";")?
+        db.rules.push(RailRule { name, root })
+    }
+    db
+}
+
+/// A part with the operators around it. Looking ahead shows as a note of what is looked for.
+fn RailroadDb.peg_part(mut db: RailroadDb, before: str, part: u64, after: str) -> u64 {
+    let inner = match after {
+        "" => part
+        "?" => db.optional(part)
+        "+" => db.repetition(part, 1.0)
+        _ => db.repetition(part, 0.0)
+    }
+    if before.is_empty() { return inner }
+    let text = db.nodes[inner].text.clone()
+    let shown = match db.nodes[inner].kind {
+        .Terminal => "\"$text\""
+        .NonTerminal | .Special => text
+        _ => "(...)"
+    }
+    db.leaf(.Special, "$before$shown")
+}
+
+fn Lexemes.peg_choice(mut r: Lexemes, mut db: RailroadDb) -> u64 fails { Fault } {
+    let stack: Vec<RailFrame> = [RailFrame {}]
+    loop {
+        let before = if r.name() is "&" | "!" { r.take() } else { "" }
+        if r.eat("(") {
+            stack.push(RailFrame { close: ")", before })
+            continue
+        }
+        let part = match r.name() {
+            "PEG_STRING" => db.leaf(.Terminal, rail_string(r.take()))
+            "PEG_ID" => db.leaf(.NonTerminal, r.take())
+            "." => db.leaf(.Special, r.take())
+            _ => fail r.wrong("a literal, a name, a dot, or an opening parenthesis")
+        }
+        loop {
+            let top = stack.len() - 1
+            let after = if r.name() is "?" | "*" | "+" { r.take() } else { "" }
+            stack[top].add(db.peg_part(before, part, after))
+            if top > 0 && r.eat(")") {
+                let frame = stack[top].clone()
+                stack.truncate(top)
+                part = db.choice_of(frame)
+                before = frame.before.clone()
+                continue
+            }
+            if r.eat("/") {
+                stack[top].alternatives.push([])
+            } else if !(r.name() is "&" | "!" | "PEG_STRING" | "PEG_ID" | "." | "(") {
+                if top == 0 { return db.choice_of(stack[0]) }
+                fail r.wrong("token of type ')'")
+            }
+            break
+        }
+    }
+}
+
+fn parse_railroad(src: str, title: str) -> RailroadDb fails { Fault } {
+    let .Some(m) = rx("^\\s*railroad-(ebnf-|abnf-|peg-)?beta", "i").find(src) else { fail plain_fault("No railroad diagram keyword found.") }
+    let db = match std.text.lower(m.text(src, 1)) {
+        "ebnf-" => parse_rail_ebnf(src)?
+        "abnf-" => parse_rail_abnf(src)?
+        "peg-" => parse_rail_peg(src)?
+        _ => parse_rail_calls(src)?
+    }
+    db.heading = db.heading.or(title)
+    db
+}
