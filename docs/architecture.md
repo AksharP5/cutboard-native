@@ -174,14 +174,31 @@ To record, set `EXCALIDRAW_APP` to a copy of upstream with its dependencies inst
 
 `app/service` is how anybody but the person at the window gets at a drawing, and how drawings get to disk. `cutboard` is one program: `service.start(args, …)` does what the command line asks, and returns `.Window` when a window has to be opened.
 
-- **`Session`** answers one command at a time on one `Editor`. `schema.blood` and the `commands_*.blood` lists are the only definition of a command: `Command.accept` checks parameters against it at the boundary, and `cutboard commands` and MCP's `tools/list` print it. A command is one of four kinds: it reads, edits, steers the interface, or needs a hosted browser and is refused. An edit is one undo step, or nothing at all when any part of it fails.
+- **`Session`** answers one command at a time on one `Editor`. `schema.blood` and the `commands_*.blood` lists are the only definition of a command: `Command.accept` checks parameters against it at the boundary, and `cutboard commands` and MCP's `tools/list` print it. A command is one of four kinds: it reads, edits, steers the interface, or is about the web pages in the window (`Hosted`). An edit is one undo step, or nothing at all when any part of it fails.
 - **`Host`** is a process that has a drawing open: a `Session`, the drawing's lock, and the clients that asked to hear about changes. A window keeps its drawing. A host without one (`serve`, `rpc`, `mcp`) saves by itself and hands the drawing over when a window wants it. A single call on a drawing that nobody has open reads, changes and saves the file, and ends.
+- **Calls about pages.** `Host.take_page_call` checks one and leaves it in `Host.page_calls`. The window gives it to `web.Pages` and answers when the page has, which may be many frames later; other calls and the drawing go on. A host without a window refuses them.
 - **Fonts.** A call waits for its fonts as an event of the editor does. `Session.look_for_fonts` goes through the parameters and, when the drawing changed, its texts. A window keeps the call in `Host.waiting`; without a window `Session.load_fonts` searches before the call goes on.
 - **`Door`** is the socket. `Door.work` runs in its own fork and only moves lines, so a slow client never holds up drawing. `Host.turn` takes what arrived and answers. One JSON object per line: `{"id":1,"method":"get_scene","params":{}}`. Linux and macOS use a Unix socket (0600, in a folder that is 0700). Windows uses a port on the loopback address whose first line must be a secret, so no web page gets an answer.
 - **Files.** `places.blood` says where everything is; `CUTBOARD_HOME` moves it all, for tests. Locks and sockets are in a folder that only depends on `HOME`, so that an MCP server started without the variables of the desktop still finds the window. The untitled drawing saves itself. For other drawings a copy of unsaved work is kept, and comes back at the next start. Saving never writes over what something else wrote to the file. What is saved by itself while a window is open is written beside the file by a worker, and the window only moves it into place (`Draft`), so that drawing never waits for the disk. The first start copies what the version before this one kept, and leaves the originals alone.
 - **Links.** The installed program answers `cutboard-native:` links. One to an element shows it in its drawing. One from the libraries website goes to the window that was used last, which gets the library, from the addresses that upstream allows, and asks before adding it.
 
 `app/service_dev` is the same program without a window, for trying things and for `processes.test.ts`, which starts real processes and uses the official MCP client. Its `stand_in` shows all that a window has to do for the service.
+
+## Web pages
+
+`app/web` shows the pages of embeds and of generated frames. `Pages.update` follows the drawing once a frame and gives orders to the web views, which report back; nothing waits for an answer. On Linux the views are WebKitGTK's in a process of their own (`serve*.blood`), rendered out of sight and drawn by the canvas. On macOS and Windows they are the system's and lie over the canvas (`overlay.blood`, `mac.blood`, `windows.blood`).
+
+Each view loads the outer document of `page.blood`, with upstream's iframe in it. Its sandbox keeps a page from opening dialogs, so there are no commands for these.
+
+`agent.blood` has what an agent asks of a page:
+
+- `Pages.ask` returns a number at once, and `Pages.take_replies` has the answer with that number later. Each page answers one ask at a time, in order, and has 30 seconds.
+- While an agent uses a page, all of it is rendered, at its own size or larger, wherever it is and however far the person has zoomed out. Positions are CSS pixels of the page.
+- The events go straight to the page's own web view and never through the window, so the person's pointer, focus and undo steps don't change. A person who clicks into the same page takes over.
+- `inspect` is answered by a second script that runs inside the iframe and talks to the outer document through a `MessagePort`.
+- `want.blood` has what a page can open: a list, a file field, a colour field or a download. Whoever brought it about answers it, the agent with `choose` or the person in a dialog of the system.
+
+A page that an AI is writing is a job of the `Session` until it is finished, as in upstream's `magicGenerations`. `Desk.follow_pages` passes the jobs on to the editor, which doesn't activate such a page, and to `Pages`, which streams the HTML into it.
 
 ## Widget
 
@@ -220,6 +237,10 @@ The last digit of `Math.sin` and its like is the engine's own, and a number a di
 Two suites need a browser. `oracle/raster-images.ts` takes Chrome from `PATH` as `chromium`. `oracle/chrome-hints.ts <address>` plays in upstream's built app, served at that address.
 
 Do not write `sort(() => r.next() - 0.5)` in a suite: engines sort differently, so the cases would too. Use `r.shuffle`.
+
+## The running window
+
+`scripts/e2e` starts the built app on a headless desktop of its own and uses it with a mouse and a keyboard. `python3 scripts/e2e/agents.py --shots build/shots` goes through what agents do with pages, next to a person who draws, and through a generated page.
 
 ## Commands
 
