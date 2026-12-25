@@ -88,11 +88,15 @@ def named(d, start):
 
 
 def closing(d, start):
-    """Cancel, don't save and save, when there is unsaved work."""
+    """Cancel, don't save and save, when there is unsaved work, which the menu button has a dot for."""
     path = write(d.home / "work here/plan.excalidraw", box("a"))
     s = start(path)
     s.path = path
+    has_dot = lambda: d.pixel(45, 23) == (105, 101, 219)
+    d.wait_for(lambda: d.pixel(30, 23) != (255, 255, 255), "menu button")
+    assert not has_dot()
     draw(s)
+    d.wait_for(has_dot, "dot for unsaved work")
     d.wait_for(lambda: d.title() == "plan.excalidraw (unsaved) - Cutboard", "unsaved title")
     close(d)
     s.wait_for_question()
@@ -387,13 +391,24 @@ def library(d, start):
     d.wait_for(lambda: kept.exists() and len(json.loads(kept.read_text())["libraryItems"]) == 1, "item in the library")
 
 
+def library_link(d, start):
+    """A link of the libraries website goes to the open window. One that names another website is refused, unfetched."""
+    s = start(write(d.home / "one.excalidraw", box("only")))
+    cli(d, s.program.args[0], "cutboard-native://library#addLibrary=https%3A%2F%2Fexample.com%2Fa.excalidrawlib&token=t")
+    s.wait_for_question()
+    s.shot("library-link-refused")
+    s.hands.key("Escape")
+    s.wait_for_question(False)
+    assert not (d.home / "data/cutboard/library.excalidrawlib").exists()
+
+
 def main():
     steps = Steps(__doc__)
     for name, do in [
         ("untitled keeps itself", keeps_itself), ("naming the untitled one", named), ("closing", closing), ("recovers", recovers),
         ("quits while saving", quits_while_saving), ("ended by the system", ended_by_system), ("conflict", conflict), ("changed outside", changed_outside), ("two windows", two_windows),
         ("opens another", opens_other), ("commands", commands), ("agent without variables", agent_without_variables), ("centred", centred), ("links", links), ("settings", settings), ("old drawings", old_drawings),
-        ("no permission", no_permission), ("unreadable", unreadable), ("picture with a scene", picture_with_scene), ("library", library),
+        ("no permission", no_permission), ("unreadable", unreadable), ("picture with a scene", picture_with_scene), ("library", library), ("link of a library", library_link),
     ]:
         steps.run(name, do)
     steps.end()

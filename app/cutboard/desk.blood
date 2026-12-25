@@ -215,7 +215,8 @@ pub fn Desk.handle(mut d: Desk, mut app: platform.App, move event: platform.Even
         .DragOver { x, y, .. } => d.send(mut app, .DragOver { x, y })
         .DragLeave { .. } => d.send(mut app, .DragLeave)
         .Drop(drop) => d.on_drop(mut app, move drop)
-        .OpenFile { path } => d.jobs.push(.Open { path })
+        // macOS hands links over like files.
+        .OpenFile { path } => if service.is_library_link(path) { d.fetch_library(path) } else { d.jobs.push(.Open { path }) }
         .Theme(theme) => {
             d.chrome.parts.is_system_dark = theme is .Dark
             d.chrome.invalidate()
@@ -265,6 +266,7 @@ priv fn Desk.serve_pages(mut d: Desk) needs { platform.Sdl, web.Native } {
 pub fn Desk.show(mut d: Desk, mut app: platform.App) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks, platform.Sdl, web.Native } fails { platform.Error } {
     // What fell due during a slow frame gets no timer of its own any more.
     if d.editor.is_animating() || (d.editor.next_deadline() ?? std.f64.INFINITY) <= d.time.now() { d.tick(mut app) }
+    d.name_window()
     let asked = d.chrome.frame(mut d.editor, d.time.now())
     for request in move asked { d.fulfil(mut app, move request) }
     d.follow_pages(app)
@@ -272,7 +274,6 @@ pub fn Desk.show(mut d: Desk, mut app: platform.App) -> bool needs { std.sys.Fs,
     let cursor = if d.chrome.cursor() is .Some(c) { interface_cursor(c) } else if d.pages.cursor() is .Some(c) { c } else { d.cursors.get(mut app, d.cursor, d.window.metrics().scale, mut d.editor.fonts) }
     if cursor != app.current_cursor() { app.set_cursor(cursor) }
     d.follow_caret(mut app)
-    d.name_window()
     app.clear_timer(NEXT_FRAME)
     if d.editor.is_animating() { return true }
     let due = std.f64.INFINITY

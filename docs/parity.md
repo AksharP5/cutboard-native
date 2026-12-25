@@ -663,8 +663,8 @@ The tests compare the dialogs, the sidebar and the overlays with captures of the
 
 - Left out: Excalidraw+, sharing, live collaboration, signing up, everything that uses AI, publishing a library, and Help's links to websites. The Mermaid dialog therefore has upstream's title for when AI is off, where the captures have tabs.
 - The menu button has a dot while the drawing has changes that are not in its file. A web page has no file, so upstream has no sign for this.
-- A library from a link is added after a question, as upstream does, but in a dialog of the app and not of the browser. There is none if the libraries page was opened from this window.
-- The sheets of paper over a file that is being dropped stand still. Upstream moves them for as long as the file is there.
+- A library from a link is added after a question, as upstream does, but in a dialog of the app and not of the browser. There is none if the libraries page was opened from this window. The website returns to `cutboard-native://library`, which the installed app registers; the window that was used last gets the library.
+- Missing: the message over the canvas while a file is dragged there, which says that it replaces the drawing, or with Shift is added. SDL says where something is dragged but not what, and upstream shows nothing for pictures. `app/chrome/file_drop.blood` draws the message, and nothing calls it yet. Dropping works, with Shift as well.
 - Code for a Mermaid diagram is set in Cascadia, reads from left to right in every language, and has undo, indentation and colors, but not the other keys of CodeMirror, such as those for comments.
 - The arrow for Enter is not in the fonts, so shortcuts say "Enter".
 

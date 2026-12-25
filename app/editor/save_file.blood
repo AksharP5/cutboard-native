@@ -9,8 +9,6 @@ namespace editor
 pub struct FileActions {
     /// `fileHandle`: the path of the file that is saved to without asking.
     pub active_file: Option<str> = .None
-    /// The version of the drawing in that file (`getSceneVersion`).
-    priv saved_version: Option<f64> = .None
     priv jobs: Vec<FileJob> = []
     /// `sceneGeneration`: counts the documents that were opened.
     priv generation: u32 = 0
@@ -31,10 +29,9 @@ priv struct FileJob {
     /// What to write, unless a picture is still to be drawn.
     bytes: Vec<u8> = []
     export: Option<Export> = .None
-    /// The active file, the document and its version when the job began.
+    /// The active file and the document when the job began.
     active_file: Option<str> = .None
     generation: u32 = 0
-    version: f64 = 0.0
     elements: Vec<str> = []
 }
 
@@ -76,20 +73,6 @@ pub fn Editor.local_time(e: Editor) -> shape.LocalTime {
     shape.LocalTime { now: e.now, offsets: [shape.UtcOffset { from: -std.f64.INFINITY, seconds: e.ui.utc_offset }] }
 }
 
-/// `getSceneVersion`.
-priv fn scene_version(e: Editor) -> f64 {
-    let sum: f64 = 0.0
-    for x in e.scene.elements { sum += x.version.to_f64() }
-    sum
-}
-
-/// Whether the drawing has changes that its file does not have, so that closing it should ask. An empty drawing that
-/// has no file does not.
-pub fn Editor.has_unsaved_changes(e: Editor) -> bool {
-    if e.file_actions.saved_version is .Some(saved) { return saved != scene_version(e) }
-    e.scene.elements.any { x => !x.is_deleted }
-}
-
 /// The name of the file at the path.
 pub fn file_name(path: str) -> str {
     let start = if (try path.rfind("/")) is .Ok(at) { at + 1 } else { 0 }
@@ -121,7 +104,7 @@ pub fn Editor.serialize(e: Editor) -> str { model.serialize_as_json(e.scene.elem
 fn Editor.file_job(mut e: Editor, move what: FileJobKind) -> FileJob {
     FileJob {
         id: e.next_id(), what: move what
-        active_file: e.file_actions.active_file.clone(), generation: e.file_actions.generation, version: scene_version(e)
+        active_file: e.file_actions.active_file.clone(), generation: e.file_actions.generation
     }
 }
 
@@ -313,7 +296,6 @@ priv fn finish_job(mut e: Editor, move job: FileJob, move outcome: FileOutcome) 
             // Another drawing was opened meanwhile: its file is not this one.
             if job.generation != e.file_actions.generation || (is_active && e.file_actions.active_file != job.active_file) { return }
             e.file_actions.active_file = job.path.clone()
-            e.file_actions.saved_version = .Some(job.version)
             if !is_active { e.state.open_dialog = .None }
             let message = "toast.fileSaved"
             if is_active && job.active_file is .Some(path) { message = message_with("toast.fileSavedToFilename", [("filename", "\"${file_name(path)}\"")]) }

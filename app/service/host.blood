@@ -20,6 +20,8 @@ pub linear struct Host {
 pub enum Wish {
     /// Come to the front. `token` is that of the program that asked (`XDG_ACTIVATION_TOKEN`).
     Raise { token: Option<str> }
+    /// Add the library that this link is about (`is_library_link`).
+    AddLibrary { link: str }
 }
 
 /// A client that wants to hear about changes, and what it knows.
@@ -180,7 +182,9 @@ fn Host.answer(mut h: Host, mut e: editor.Editor, client: u64, method: str, move
         }
         "raise" => {
             if !h.is_window { fail failure("NO_WINDOW", "This Cutboard has no window.") }
-            if text_if(params, "link") is .Some(url) { let _ = h.session.go_to(mut e, url, now)? }
+            if text_if(params, "link") is .Some(url) {
+                if is_library_link(url) { h.wishes.push(.AddLibrary { link: url }) } else { let _ = h.session.go_to(mut e, url, now)? }
+            }
             h.wishes.push(.Raise { token: text_if(params, "token") })
             "{\"raised\":true}"
         }
