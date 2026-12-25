@@ -7,38 +7,42 @@ pub struct Places {
     pub data: str
     /// Copies of unsaved work.
     pub state: str
-    /// Sockets and locks. Nobody else may look inside.
+    /// Sockets and locks. Nobody else may look inside. The locks keep two processes from owning one drawing, so every
+    /// process of a person has to come to the same folder.
     pub runtime: str
     /// What the version of Cutboard before this one kept. Only ever read.
     pub old_data: str
+    pub old_state: str
 }
 
 /// The folders that the system sets aside, or those that `CUTBOARD_HOME` names.
-pub fn Places.find() -> Places needs { std.sys.Env } {
+pub fn Places.find() -> Places needs { std.sys.Env, std.sys.Fs } {
     if env_path("CUTBOARD_HOME") is .Some(home) { return Places.inside(home) }
     let home = env_path(if std.os.target() is .Windows { "USERPROFILE" } else { "HOME" }) ?? "."
     match std.os.target() {
         .Windows => {
             let local = env_path("LOCALAPPDATA") ?? join(join(home, "AppData"), "Local")
             let base = join(local, "Cutboard")
-            Places { data: base.clone(), state: base.clone(), runtime: join(base, "run"), old_data: join(home, ".local/share/cutboard-native") }
+            Places { data: base.clone(), state: base.clone(), runtime: join(base, "run"), old_data: join(home, ".local/share/cutboard-native"), old_state: join(home, ".local/state/cutboard-native") }
         }
         .MacOs => {
             let base = join(home, "Library/Application Support/Cutboard")
-            Places { data: base.clone(), state: base.clone(), runtime: join(base, "run"), old_data: join(home, ".local/share/cutboard-native") }
+            Places { data: base.clone(), state: base.clone(), runtime: join(base, "run"), old_data: join(home, ".local/share/cutboard-native"), old_state: join(home, ".local/state/cutboard-native") }
         }
         _ => {
             let share = env_path("XDG_DATA_HOME") ?? join(home, ".local/share")
             let state = env_path("XDG_STATE_HOME") ?? join(home, ".local/state")
-            let runtime = env_path("XDG_RUNTIME_DIR") ?? env_path("XDG_CACHE_HOME") ?? join(home, ".cache")
-            Places { data: join(share, "cutboard"), state: join(state, "cutboard"), runtime: join(runtime, "cutboard"), old_data: join(share, "cutboard-native") }
+            // Not in `XDG_RUNTIME_DIR` or anything else that some processes are told and others aren't: agents often
+            // start an MCP server with little more than `HOME`, and snaps get a runtime folder of their own.
+            let runtime = join(home, ".local/state/cutboard/run")
+            Places { data: join(share, "cutboard"), state: join(state, "cutboard"), runtime, old_data: join(share, "cutboard-native"), old_state: join(state, "cutboard-native") }
         }
     }
 }
 
 /// Everything inside one folder.
 pub fn Places.inside(home: str) -> Places {
-    Places { data: join(home, "data"), state: join(home, "state"), runtime: join(home, "run"), old_data: join(home, "old") }
+    Places { data: join(home, "data"), state: join(home, "state"), runtime: join(home, "run"), old_data: join(home, "old"), old_state: join(home, "old-state") }
 }
 
 /// The drawing that is open when no other was asked for.
@@ -47,6 +51,8 @@ pub fn Places.untitled(p: Places) -> str { join(p.data, "Untitled.excalidraw") }
 fn Places.library(p: Places) -> str { join(p.data, "library.excalidrawlib") }
 
 fn Places.journal(p: Places, path: str) -> str { join(join(p.state, "recovery"), "${file_key(path)}.json") }
+
+fn Places.backup(p: Places, path: str) -> str { join(join(p.state, "backups"), "${file_key(path)}-${base_name(path)}") }
 
 fn Places.lock(p: Places, path: str) -> str { join(p.runtime, "${file_key(path)}.lock") }
 

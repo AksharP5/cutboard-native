@@ -42,6 +42,7 @@ class Wire:
         self.next_id = 2
         self.globals = {}
         self.inbox = b""
+        self.heard = []
         self.registry = self.new_id()
         self.send(1, 1, struct.pack("<I", self.registry))
         self.sync()
@@ -72,6 +73,8 @@ class Wire:
                 if target == self.registry and opcode == 0:
                     name, length = struct.unpack_from("<II", body)
                     self.globals[body[8 : 8 + length - 1].decode()] = name
+                else:
+                    self.heard.append((target, opcode))
             data = self.sock.recv(65536)
             if not data:
                 raise RuntimeError("the compositor closed the connection")
@@ -158,6 +161,14 @@ class Hands:
     def hold(self, *names):
         self.wire.send(self.board, 2, struct.pack("<IIII", sum(MODIFIERS[n] for n in names), 0, 0, 0))
 
+    def press(self, name):
+        self.wire.send(self.board, 1, struct.pack("<III", self.now(), KEYS[name], 1))
+        self.hold(name)
+
+    def release(self, name):
+        self.wire.send(self.board, 1, struct.pack("<III", self.now(), KEYS[name], 0))
+        self.hold()
+
     def key(self, chord, pause=0.03):
         """Presses a key such as `r`, `Escape` or `ctrl+shift+z`."""
         *held, name = chord.split("+") if chord != "+" else ["shift", "="]
@@ -187,52 +198,60 @@ class Hands:
                 self.key(c, 0.01)
 
 
+class InputMethod:
+    """What writes Japanese or Chinese for a person: shows what it is composing in the program, and then gives the text."""
+
+    ACTIVATE, DEACTIVATE, DONE = 0, 1, 5
+
+    def __init__(self, display):
+        self.wire = Wire(display)
+        seat = self.wire.bind("wl_seat")
+        manager = self.wire.bind("zwp_input_method_manager_v2")
+        self.id = self.wire.new_id()
+        self.wire.send(manager, 0, struct.pack("<II", seat, self.id))
+        self.wire.sync()
+
+    def events(self):
+        self.wire.sync()
+        return [opcode for target, opcode in self.wire.heard if target == self.id]
+
+    def is_wanted(self):
+        """The program has a caret."""
+        return next((e == self.ACTIVATE for e in reversed(self.events()) if e in (self.ACTIVATE, self.DEACTIVATE)), False)
+
+    def write(self, composing="", text=""):
+        def string(s):
+            raw = s.encode() + b"\0"
+            return struct.pack("<I", len(raw)) + raw + b"\0" * (-len(raw) % 4)
+
+        if text:
+            self.wire.send(self.id, 0, string(text))
+        end = len(composing.encode())
+        self.wire.send(self.id, 1, string(composing) + struct.pack("<ii", end, end))
+        self.wire.send(self.id, 3, struct.pack("<I", self.events().count(self.DONE)))
+        self.wire.sync()
+
+
 class Picture:
-    """A screenshot, read from PNG."""
+    """What `grim -t ppm` gives: a short header, then three bytes for each pixel."""
 
-    def __init__(self, path):
-        data = Path(path).read_bytes()
-        at, packed = 8, b""
-        while at < len(data):
-            size, kind = struct.unpack_from(">I4s", data, at)
-            body = data[at + 8 : at + 8 + size]
-            if kind == b"IHDR":
-                self.width, self.height, depth, color = struct.unpack_from(">IIBB", body)
-                assert depth == 8 and color in (2, 6), "grim writes RGB"
-                self.channels = 3 if color == 2 else 4
-            if kind == b"IDAT":
-                packed += body
-            at += size + 12
-        raw, stride = zlib.decompress(packed), self.width * self.channels
-        self.rows, above = [], bytearray(stride)
-        for y in range(self.height):
-            kind, row = raw[y * (stride + 1)], bytearray(raw[y * (stride + 1) + 1 : (y + 1) * (stride + 1)])
-            self.unfilter(kind, row, above, self.channels)
-            self.rows.append(row)
-            above = row
+    def __init__(self, ppm):
+        kind, size, most, self.bytes = ppm.split(b"\n", 3)
+        assert kind == b"P6" and most == b"255", "grim writes RGB"
+        self.width, self.height = map(int, size.split())
 
-    @staticmethod
-    def unfilter(kind, row, above, n):
-        if kind == 0:
-            return
-        for i in range(len(row)):
-            a = row[i - n] if i >= n else 0
-            b = above[i]
-            if kind == 1:
-                add = a
-            elif kind == 2:
-                add = b
-            elif kind == 3:
-                add = (a + b) // 2
-            else:
-                c = above[i - n] if i >= n else 0
-                p = a + b - c
-                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
-                add = a if pa <= pb and pa <= pc else b if pb <= pc else c
-            row[i] = (row[i] + add) & 255
+    def save(self, path):
+        def chunk(kind, body):
+            return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+
+        stride = self.width * 3
+        rows = b"".join(b"\0" + self.bytes[y * stride : (y + 1) * stride] for y in range(self.height))
+        header = struct.pack(">IIBBBBB", self.width, self.height, 8, 2, 0, 0, 0)
+        Path(path).write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(rows, 1)) + chunk(b"IEND", b""))
 
     def pixel(self, x, y):
-        return tuple(self.rows[y][x * self.channels : x * self.channels + 3])
+        at = (y * self.width + x) * 3
+        return tuple(self.bytes[at : at + 3])
 
     def ink(self, x, y, w, h, paper=(255, 255, 255)):
         """How many pixels of a part are not `paper`."""
@@ -250,7 +269,7 @@ class Desktop:
             f"output HEADLESS-1 mode --custom {width}x{height}@{refresh}Hz scale {scale}\n"
             "default_border none\nfocus_follows_mouse no\nxwayland disable\n"
         )
-        keep = {k: os.environ[k] for k in ("PATH", "LANG", "LIBGL_ALWAYS_SOFTWARE") if k in os.environ}
+        keep = {k: os.environ[k] for k in ("PATH", "LANG", "LIBGL_ALWAYS_SOFTWARE", "LD_LIBRARY_PATH", "GI_TYPELIB_PATH") if k in os.environ}
         self.env = keep | {
             "HOME": str(self.home), "XDG_RUNTIME_DIR": str(self.folder), "XDG_CONFIG_HOME": str(self.home / "config"),
             "XDG_DATA_HOME": str(self.home / "data"), "XDG_STATE_HOME": str(self.home / "state"), "XDG_CACHE_HOME": str(self.home / "cache"),
@@ -270,7 +289,15 @@ class Desktop:
         (tools / "zenity").write_text(f'#!/bin/sh\n[ "$1" = --version ] && {{ echo 4.0.0; exit 0; }}\necho "$@" >> {self.dialogs}\ncat {self.answer} 2>/dev/null\n')
         os.chmod(tools / "zenity", 0o755)
         self.env["PATH"] = f"{tools}:{self.env['PATH']}"
-        display = self.wait_for(lambda: next((p for p in self.folder.glob("wayland-*") if p.suffix != ".lock"), None), "sway")
+        try:
+            self.meet()
+        except BaseException:
+            self.close()
+            raise
+
+    def meet(self):
+        """Waits until sway takes programs and input."""
+        self.display = display = self.wait_for(lambda: next((p for p in self.folder.glob("wayland-*") if p.suffix != ".lock"), None), "sway")
         self.wait_for(lambda: next(self.folder.glob("sway-ipc.*.sock"), None), "sway")
         self.env |= {"WAYLAND_DISPLAY": display.name, "SWAYSOCK": str(next(self.folder.glob("sway-ipc.*.sock")))}
         self.hands = self.wait_for(lambda: self.try_hands(display), "the virtual mouse")
@@ -280,7 +307,7 @@ class Desktop:
             return Hands(display, round(self.width / self.scale), round(self.height / self.scale))
 
     @staticmethod
-    def wait_for(ready, what, seconds=10):
+    def wait_for(ready, what, seconds=30):
         end = time.monotonic() + seconds
         while time.monotonic() < end:
             if found := ready():
@@ -321,12 +348,22 @@ class Desktop:
         self.answer.write_text(f"{path}\n" if path else "")
 
     def title(self):
-        return next((w["name"] for w in self.windows()), None)
+        return next((w["name"] for w in self.windows() if w["name"] != "source"), None)
+
+    def look(self, *part):
+        """The screen as it is now, or a part of it."""
+        done = subprocess.run(["grim", *part, "-t", "ppm", "-"], env=self.env, capture_output=True, timeout=30)
+        assert done.returncode == 0, done.stderr
+        return Picture(done.stdout)
 
     def shot(self, path):
-        done = self.run("grim", path)
-        assert done.returncode == 0, done.stderr
-        return Picture(path)
+        picture = self.look()
+        picture.save(path)
+        return picture
+
+    def pixel(self, x, y):
+        """One pixel of a screen without scaling. Quick, for waiting until something shows."""
+        return self.look("-g", f"{x},{y} 1x1").pixel(0, 0)
 
     def close(self):
         for program in self.programs + [self.sway]:

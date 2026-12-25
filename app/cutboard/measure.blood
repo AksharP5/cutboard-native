@@ -11,21 +11,23 @@ priv const MEASURED_HEIGHT: f64 = 1440.0
 priv const STEPS: u64 = 120
 
 /// `started` is when the program did, on the clock of `std.sys.Clock.now`.
-pub fn measure(counts: [u64], started: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks, platform.Sdl } fails { platform.Error } {
+pub fn measure(counts: [u64], started: u64) needs { std.sys.Process, platform.Sdl, web.Native, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.Unix, std.tasks.Tasks } fails { platform.Error } {
     let steps: Vec<(str, u64)> = [("main", started)]
     let app = platform.App.open(platform.AppInfo { name: "Cutboard", version: VERSION, id: APP_ID })?
     steps.push(("connected", std.sys.Clock.now()))
     let window = app.open_window(platform.WindowOptions { title: "Cutboard", width: MEASURED_WIDTH, height: MEASURED_HEIGHT, vsync: false })?
     steps.push(("window made", std.sys.Clock.now()))
-    let desk = Desk.open(move window)?
+    let folder = std.path.join(std.sys.Env.var("TMPDIR") ?? std.sys.Env.var("TEMP") ?? "/tmp", "cutboard-measure-${std.sys.Process.pid()}")
+    let desk = Desk.open(move window, Settings { path: std.path.join(folder, "settings.json"), known: std.json.object().finish() }, service.Places.inside(folder), "")?
     steps.push(("editor made", std.sys.Clock.now()))
     let outcome = try desk.measure_all(mut app, counts, mut steps)
     desk.close()
     app.close()
+    let _ = try std.sys.Fs.remove_tree(folder)
     outcome?
 }
 
-priv fn Desk.measure_all(mut d: Desk, mut app: platform.App, counts: [u64], mut steps: Vec<(str, u64)>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks, platform.Sdl } fails { platform.Error } {
+priv fn Desk.measure_all(mut d: Desk, mut app: platform.App, counts: [u64], mut steps: Vec<(str, u64)>) needs { platform.Sdl, web.Native, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.Unix, std.tasks.Tasks } fails { platform.Error } {
     let _ = d.show(mut app)?
     steps.push(("first frame", std.sys.Clock.now()))
     for (name, at) in steps[1..] { say("$name ${number((at - steps[0].1).to_f64() / 1e6)} ms after main began") }
@@ -46,7 +48,7 @@ priv fn Desk.measure_all(mut d: Desk, mut app: platform.App, counts: [u64], mut 
     }
 }
 
-priv fn Desk.measure_view(mut d: Desk, mut app: platform.App, note: str) needs { std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, platform.Sdl } fails { platform.Error } {
+priv fn Desk.measure_view(mut d: Desk, mut app: platform.App, note: str) needs { platform.Sdl, web.Native, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Unix, std.tasks.Tasks } fails { platform.Error } {
     let middle = geo.pt(d.editor.state.width / 2.0, d.editor.state.height / 2.0)
     say("  ms per frame$note           median    p95    max")
 
@@ -82,7 +84,7 @@ priv fn Desk.measure_view(mut d: Desk, mut app: platform.App, note: str) needs {
 }
 
 /// Sends each event and shows its frame, as fast as it goes.
-priv fn Desk.time_steps(mut d: Desk, mut app: platform.App, name: str, event: |u64| -> editor.Event) needs { std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, platform.Sdl } fails { platform.Error } {
+priv fn Desk.time_steps(mut d: Desk, mut app: platform.App, name: str, event: |u64| -> editor.Event) needs { platform.Sdl, web.Native, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Unix, std.tasks.Tasks } fails { platform.Error } {
     let spent: Vec<f64> = []
     for i in 0..STEPS {
         let next = event(i)
@@ -97,19 +99,19 @@ priv fn Desk.time_steps(mut d: Desk, mut app: platform.App, name: str, event: |u
     say("  $padded ${number(spent[STEPS / 2])} ${number(spent[STEPS * 95 / 100])} ${number(spent[STEPS - 1])}")
 }
 
-priv fn Desk.press(mut d: Desk, mut app: platform.App, at: geo.Point) needs { std.tasks.Tasks, platform.Sdl } fails { platform.Error } {
+priv fn Desk.press(mut d: Desk, mut app: platform.App, at: geo.Point) needs { platform.Sdl, web.Native, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Unix, std.tasks.Tasks } fails { platform.Error } {
     d.send(mut app, .Pointer(editor.Pointer { x: at.x, y: at.y }))
     d.send(mut app, .Pointer(editor.Pointer { phase: .Down, x: at.x, y: at.y, buttons: 1, clicks: 1, pressure: 0.5 }))
     let _ = d.show(mut app)?
 }
 
-priv fn Desk.release(mut d: Desk, mut app: platform.App, at: geo.Point) needs { std.tasks.Tasks, platform.Sdl } fails { platform.Error } {
+priv fn Desk.release(mut d: Desk, mut app: platform.App, at: geo.Point) needs { platform.Sdl, web.Native, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Unix, std.tasks.Tasks } fails { platform.Error } {
     d.send(mut app, .Pointer(editor.Pointer { phase: .Up, x: at.x, y: at.y, clicks: 1 }))
     let _ = d.show(mut app)?
 }
 
 /// Shows frames until nothing is left to do by itself.
-priv fn Desk.settle(mut d: Desk, mut app: platform.App) needs { std.sys.Clock, std.tasks.Tasks, platform.Sdl } fails { platform.Error } {
+priv fn Desk.settle(mut d: Desk, mut app: platform.App) needs { platform.Sdl, web.Native, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Unix, std.tasks.Tasks } fails { platform.Error } {
     let _ = d.show(mut app)?
     while d.editor.is_animating() || d.editor.next_deadline().is_some() {
         std.sys.Clock.sleep(std.time.millis(5))

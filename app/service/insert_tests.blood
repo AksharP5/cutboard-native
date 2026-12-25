@@ -12,6 +12,14 @@ test "a diagram and a chart become shapes" {
             assert r.live() == ""
             assert r.refused("import_mermaid", "{\"definition\":\"flowchart LR\\n A -->\"}") != "" && r.live() == ""
 
+            // The size of the text is that of the diagram, not of its shapes alone.
+            for size in ["20", "40"] {
+                let _ = r.ask("import_mermaid", "{\"definition\":\"flowchart LR\\n  A[Start] --> B[End]\",\"fontSize\":$size}")?
+                let sizes = [r.field(x.id, "fontSize") for x in r.e.scene.elements if !x.is_deleted && x.ty is .Text]
+                assert sizes.len() == 2 && sizes.all({ x => x == size })
+                let _ = r.ask("undo")?
+            }
+
             let table = r.ask("paste", "{\"text\":\"Month\\tSales\\nJan\\t10\\nFeb\\t30\\nMar\\t20\"}")?
             assert at(table, "ids") == "[]" && at(table, "chartTypes").contains("bar")
             assert at(r.ask("chart_preview", "{\"type\":\"bar\"}")?, "svg").starts_with("<svg")
@@ -41,6 +49,14 @@ test "pictures go in and come out" {
             assert r.live() == "a"
             let again = at(r.ask("paste_image", "{\"mimeType\":\"image/png\",\"data\":\"${at(shot, "data")}\"}")?, "ids.0")
             assert r.field(again, "type") == "image" && whole > 0.0
+            // A batch that fails leaves no picture behind either.
+            let kept = r.e.files.len()
+            std.sys.Fs.write("${r.home}/b.svg", std.bytes.of_str("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"9\" height=\"9\"/>"))?
+            let step = "{\"method\":\"add_images\",\"params\":{\"paths\":[\"${r.home}/b.svg\"]}}"
+            assert r.refused("batch", "{\"commands\":[$step,{\"method\":\"delete_elements\",\"params\":{\"ids\":[\"none\"]}}]}") != ""
+            assert r.e.files.len() == kept
+            let _ = r.ask("batch", "{\"commands\":[$step]}")?
+            assert r.e.files.len() == kept + 1
             // Its bytes are in what is saved.
             assert r.ask("get_state")?.encode().contains("data:image/png;base64,iVBORw0KGgo")
         })?
@@ -99,6 +115,30 @@ test "a client can hand in a generated page for a frame" {
             let _ = r.ask("generation_partial", "{\"jobId\":\"$id\",\"html\":\"<p>\"}")?
             let _ = r.ask("generation_finish", "{\"jobId\":\"$id\",\"result\":{\"status\":\"done\",\"html\":\"<p>Hi</p>\"}}")?
             assert r.field(at(job, "iframe.id"), "customData.generationData.html") == "<p>Hi</p>"
+        })?
+    }
+}
+
+fn mouse(phase: editor.Phase, at: f64, buttons: u32) -> editor.Pointer { editor.Pointer { phase, x: at, y: at, buttons } }
+
+test "an agent's change ends what the person is drawing, and each is undone by itself" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        on_a_rig({ mut r =>
+            let _ = r.ask("set_tool", "{\"tool\":\"rectangle\"}")?
+            let _ = r.e.handle(.Pointer(mouse(.Down, 100.0, 1)), r.now + 1.0)
+            let _ = r.e.handle(.Pointer(mouse(.Move, 160.0, 1)), r.now + 2.0)
+            r.now += 3.0
+            let drawn = r.live()
+            let _ = r.ask("create_elements", "{\"elements\":[${box_at("agents", 400.0)}]}")?
+            // The button is still down in the window.
+            let _ = r.e.handle(.Pointer(mouse(.Move, 200.0, 1)), r.now + 1.0)
+            let _ = r.e.handle(.Pointer(mouse(.Up, 200.0, 0)), r.now + 2.0)
+            r.now += 3.0
+            assert r.live() == "$drawn agents" && r.field(drawn, "width") == "60"
+            let _ = r.ask("undo")?
+            assert r.live() == drawn
+            let _ = r.ask("undo")?
+            assert r.live() == ""
         })?
     }
 }

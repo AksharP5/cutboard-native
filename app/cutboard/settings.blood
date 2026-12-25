@@ -1,0 +1,131 @@
+/// What Cutboard remembers for every drawing: how large the window was, the language, light or dark, and what the next
+/// element will look like. All windows share one file, so each writes only what changed in it.
+namespace cutboard
+
+/// The parts of upstream's stored state that belong to the person rather than to a drawing, besides `currentItem...`.
+priv const PERSONAL: [str; 18] = [
+    "theme", "fontTopPicks", "colorTopPicks", "preferredSelectionTool", "penMode", "bindingPreference", "isBindingEnabled"
+    "isMidpointSnappingEnabled", "objectsSnapModeEnabled", "boxSelectionMode", "inputDevice", "splitOnPaste", "minimapEnabled"
+    "defaultSidebarDockedPreference", "exportBackground", "exportEmbedScene", "exportWithDarkMode", "exportScale"
+]
+priv const FILE: str = "settings.json"
+
+pub struct Settings {
+    path: str
+    /// As they were when this window read or wrote them last.
+    known: std.json.Value
+}
+
+/// The settings of the last time. At the first start those of the Cutboard before this one, in `old_folder`.
+fn Settings.read(old_folder: str) -> Settings needs { std.sys.Env, std.sys.Fs } {
+    let folder = match std.sys.Env.var("CUTBOARD_HOME") {
+        .Some(home) => if std.path.is_abs(home) { std.path.join(home, "config") } else { "" }
+        .None => ""
+    }
+    if folder == "" { if (try platform.app_dirs("cutboard")) is .Ok(dirs) { folder = dirs.config.clone() } }
+    let path = std.path.join(folder, FILE)
+    if (try std.sys.Fs.exists(path)).ok() ?? true { return Settings { known: settings_at(path), path } }
+    let old = settings_at(std.path.join(old_folder, "preferences/app-state.json"))
+    let known = if old.get_view("appState") is .Some(state) { state.to_owned() } else { std.json.object().finish() }
+    if settings_at(std.path.join(old_folder, "preferences/language.json")).get_view("language") is .Some(code) {
+        let with_language = std.json.object()
+        with_language.push("language", code.to_owned())
+        known = merge_settings(known, std.json.Value.Null, (move with_language).finish())
+    }
+    Settings { known: move known, path }
+}
+
+fn settings_at(path: str) -> std.json.Value needs { std.sys.Fs } {
+    let text = (try std.sys.Fs.read_text(path)).ok() ?? return std.json.object().finish()
+    let read = (try std.json.Value.parse(text)).ok() ?? return std.json.object().finish()
+    if read is .Object { .. } { read } else { std.json.object().finish() }
+}
+
+fn Settings.number(s: Settings, name: str) -> Option<f64> {
+    let .Some(v) = s.known.get_view(name) else { return .None }
+    v.as_f64()
+}
+
+fn Settings.text(s: Settings, name: str) -> Option<str> {
+    let .Some(v) = s.known.get_view(name) else { return .None }
+    v.as_str()
+}
+
+/// The state for an editor of this size.
+fn Settings.state(s: Settings, size: platform.Metrics) -> model.AppState {
+    let state = model.restore_app_state(s.known)
+    state.width = size.width
+    state.height = size.height
+    state.show_welcome_screen = true
+    state
+}
+
+fn Settings.theme(s: Settings) -> chrome.ThemeChoice {
+    match s.text("themeChoice") ?? s.text("theme") ?? "" { "dark" => .Dark, "system" => .System, _ => .Light }
+}
+
+fn Settings.language(s: Settings) -> chrome.Lang needs { platform.Sdl } {
+    if s.text("language") is .Some(code) { return chrome.Lang.of(code) }
+    for locale in platform.preferred_locales() {
+        let lang = chrome.Lang.for_locale(locale)
+        if lang.code() != "en" || std.text.lower(locale).starts_with("en") { return lang }
+    }
+    chrome.Lang.of("en")
+}
+
+/// How the window opens.
+fn Settings.window(s: Settings) -> platform.WindowOptions {
+    let usual = platform.WindowOptions { title: "Cutboard" }
+    platform.WindowOptions {
+        title: "Cutboard", width: std.num.max(s.number("windowWidth") ?? usual.width, usual.min_width), height: std.num.max(s.number("windowHeight") ?? usual.height, usual.min_height)
+        maximized: if s.known.get_view("isMaximized") is .Some(.Bool(on)) { on } else { false }
+    }
+}
+
+/// The settings as this window has them.
+fn Desk.current_settings(d: Desk) -> std.json.Value needs { platform.Sdl } {
+    let out = std.json.object()
+    out.push("windowWidth", service.number_value(d.size.width))
+    out.push("windowHeight", service.number_value(d.size.height))
+    out.push("isMaximized", .Bool(d.window.state() is .Maximized))
+    out.push("themeChoice", .Str(match d.chrome.parts.theme { .Light => "light", .Dark => "dark", .System => "system" }))
+    out.push("language", .Str(d.chrome.parts.lang.code()))
+    if personal_state(d.editor.state) is .Object { keys, values } { for i in 0..keys.len() { out.push(keys[i], values[i].clone()) } }
+    (move out).finish()
+}
+
+/// Writes what differs from what was read. Not being able to is no reason to disturb anybody.
+fn Settings.keep(mut s: Settings, now: std.json.Value) needs { std.sys.Fs } {
+    if now.encode() == s.known.encode() { return }
+    let merged = merge_settings(settings_at(s.path), s.known, now)
+    let _ = try {
+        if std.path.parent_view(s.path) is .Some(folder) { std.sys.Fs.make_dir_all(folder)? }
+        std.sys.Fs.write(s.path, std.bytes.of_str(merged.encode()))?
+    }
+    s.known = now.clone()
+}
+
+/// What of the editor's state is remembered.
+fn personal_state(s: model.AppState) -> std.json.Value {
+    let all = s.clear_for_local_storage()
+    let out = std.json.object()
+    if all is .Object { keys, values } {
+        for i in 0..keys.len() { if keys[i].starts_with("currentItem") || PERSONAL.any({ k => k == keys[i] }) { out.push(keys[i], values[i].clone()) } }
+    }
+    (move out).finish()
+}
+
+/// `file` with what differs between `before` and `after`, and everything else as it is there.
+fn merge_settings(file: std.json.Value, before: std.json.Value, after: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = after else { return file.clone() }
+    let out = std.json.object()
+    if file is .Object { keys: old_keys, values: old_values } {
+        for i in 0..old_keys.len() { if after.get_view(old_keys[i]).is_none() { out.push(old_keys[i], old_values[i].clone()) } }
+    }
+    for i in 0..keys.len() {
+        let is_changed = if before.get_view(keys[i]) is .Some(old) { old.encode() != values[i].encode() } else { true }
+        let kept: Option<std.json.Value> = if is_changed { .None } else if file.get_view(keys[i]) is .Some(there) { .Some(there.to_owned()) } else { .None }
+        out.push(keys[i], kept ?? values[i].clone())
+    }
+    (move out).finish()
+}
