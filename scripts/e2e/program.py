@@ -30,7 +30,7 @@ class Session:
     def __init__(self, desktop, program, shots, *arguments):
         self.desktop, self.hands, self.shots = desktop, desktop.hands, shots
         self.program = desktop.start(program, *arguments)
-        desktop.wait_for(lambda: self.fills(), "window with a picture that fills it")
+        desktop.wait_for(lambda: self.fills(), "window with a picture that fills it", 30)
         time.sleep(0.3)
         self.hands.move(800, 500)
 
