@@ -7,9 +7,17 @@ pub struct Clipboard {
     priv paste: Option<Paste> = .None
     /// The last text pasted, while the message about it is shown.
     pub pasted_text: Option<PastedText> = .None
+    /// Whether that message is about the last paste, and goes with the next.
+    priv offers: bool = false
     /// Copies the outside is making, by request.
-    priv copying: Set<u32> = Set.new()
+    priv copying: Map<u32, CopyMessages> = Map.new()
 }
+
+/// What to say when something is on the clipboard, or could not be put there. Nothing when empty.
+pub struct CopyMessages { pub done: str = "", pub failed: str = "" }
+
+/// What `copyToClipboard` throws, in any language.
+priv const COPY_FAILED: str = "Error copying to clipboard."
 
 @derive(Copy) priv struct Paste { id: u32, is_plain: bool }
 
@@ -43,7 +51,7 @@ pub fn action_clipboard(mut e: Editor, move action: Action) -> ActionResult {
         .Paste => ask_to_paste(mut e, false)
         .CopyText => {
             let texts = e.selection(model.SelectionOptions { include_bound_text_element: true })
-            write_clipboard(mut e, ClipboardContent { text: shape.get_text_from_elements(e.scene, texts) })
+            write_clipboard(mut e, ClipboardContent { text: shape.get_text_from_elements(e.scene, texts) }, CopyMessages {})
         }
         .CopyAsPng => copy_as_image(mut e, .Png)
         .CopyAsSvg => copy_as_image(mut e, .Svg)
@@ -57,20 +65,20 @@ priv fn copy_selection(mut e: Editor) {
     let env = std.mem.replace(mut e.scene.env, model.Env.for_tests(1))
     let json = data.serialize_as_clipboard_json(e.scene, selected, .Some(e.files), mut env)
     e.scene.env = move env
-    write_clipboard(mut e, ClipboardContent { text: json.clone(), elements: move json })
+    write_clipboard(mut e, ClipboardContent { text: json.clone(), elements: move json }, CopyMessages { failed: COPY_FAILED.clone() })
 }
 
-pub fn write_clipboard(mut e: Editor, move content: ClipboardContent) {
+pub fn write_clipboard(mut e: Editor, move content: ClipboardContent, move messages: CopyMessages) {
     let id = e.next_id()
-    e.clipboard.copying.insert(id)
+    e.clipboard.copying.insert(id, move messages)
     e.request(.WriteClipboard { id, content: move content })
 }
 
 /// The answer to a copy. `false` when somebody else asked for it.
 priv fn on_copied(mut e: Editor, id: u32, ok: bool) -> bool {
-    if !e.clipboard.copying.contains(id) { return false }
-    e.clipboard.copying.remove(id)
-    if !ok { e.state.error_message = .Some("errors.copyToSystemClipboardFailed") }
+    let .Some(messages) = e.clipboard.copying.remove(id) else { return false }
+    if ok && messages.done != "" { e.toast(model.Toast { message: messages.done.clone(), closable: true }) }
+    if !ok && messages.failed != "" { e.state.error_message = .Some(messages.failed.clone()) }
     true
 }
 
@@ -80,19 +88,35 @@ priv fn on_paste(mut e: Editor, id: u32, move content: ClipboardContent) -> bool
     if paste.id != id { return false }
     e.clipboard.paste = .None
     if e.state.view_mode_enabled { return true }
-    withdraw_paste_offer(mut e)
-    insert_clipboard_content(mut e, paste_items(move content), paste.is_plain)
+    let offer = withdraw_paste_offer(mut e)
+    insert_clipboard_content(mut e, paste_items(move content), paste.is_plain, move offer)
     e.set_active_tool(e.preferred_selection_tool(), ToolChoice { keep_selection: true })
     true
 }
 
+/// The message about a pasted text, and that text for its button.
+priv struct PasteOffer { toast: model.Toast, text: Option<PastedText> }
+
 /// The button to have a pasted text the other way is for the last paste only.
-priv fn withdraw_paste_offer(mut e: Editor) {
-    if e.clipboard.pasted_text.is_none() { return }
-    e.clipboard.pasted_text = .None
-    if e.state.toast is .Some(toast) && toast.action is .Some(action) {
-        if action.command == SPLIT_PASTED_TEXT || action.command == JOIN_PASTED_TEXT { e.state.toast = .None }
+priv fn withdraw_paste_offer(mut e: Editor) -> Option<PasteOffer> {
+    if !std.mem.replace(mut e.clipboard.offers, false) { return .None }
+    let is_shown = if e.state.toast is .Some(toast) && toast.action is .Some(action) {
+        action.command == SPLIT_PASTED_TEXT || action.command == JOIN_PASTED_TEXT
+    } else {
+        false
     }
+    if !is_shown { return .None }
+    let text = std.mem.take(mut e.clipboard.pasted_text)
+    let .Some(toast) = std.mem.take(mut e.state.toast) else { return .None }
+    .Some(PasteOffer { toast: move toast, text: move text })
+}
+
+/// Upstream puts elements in with the state from before the offer was withdrawn, so with them it stays.
+priv fn restore_paste_offer(mut e: Editor, move offer: Option<PasteOffer>) {
+    let .Some(kept) = move offer else { return }
+    let PasteOffer { toast, text } = move kept
+    e.state.toast = .Some(move toast)
+    e.clipboard.pasted_text = move text
 }
 
 priv fn paste_items(move content: ClipboardContent) -> Vec<data.PasteItem> {
@@ -110,7 +134,7 @@ priv fn paste_items(move content: ClipboardContent) -> Vec<data.PasteItem> {
 }
 
 /// `insertClipboardContent`.
-priv fn insert_clipboard_content(mut e: Editor, move items: Vec<data.PasteItem>, is_plain: bool) {
+priv fn insert_clipboard_content(mut e: Editor, move items: Vec<data.PasteItem>, is_plain: bool, move offer: Option<PasteOffer>) {
     let at = e.state.to_scene(e.pointers.position.x, e.pointers.position.y)
     let read = try data.parse_clipboard(items, is_plain)
     let .Ok(content) = move read else {
@@ -152,11 +176,17 @@ priv fn insert_clipboard_content(mut e: Editor, move items: Vec<data.PasteItem>,
         preserve_frame_children_order: true
     }
     match move content {
-        .Elements { elements, files: attached, .. } => e.insert_elements(move elements, move attached, options)
+        .Elements { elements, files: attached, .. } => {
+            e.insert_elements(move elements, move attached, options)
+            restore_paste_offer(mut e, move offer)
+        }
         .Skeletons { skeletons, files: attached, .. } => {
             let made = try shape.convert_to_excalidraw_elements(skeletons, mut e.scene.env, mut e.fonts)
             match move made {
-                .Ok(elements) => e.insert_elements(move elements, move attached, options)
+                .Ok(elements) => {
+                    e.insert_elements(move elements, move attached, options)
+                    restore_paste_offer(mut e, move offer)
+                }
                 .Err(_) => { e.state.error_message = .Some("errors.asyncPasteFailedOnParse") }
             }
         }

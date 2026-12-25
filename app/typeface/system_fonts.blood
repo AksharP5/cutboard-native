@@ -1,29 +1,10 @@
-/// Fonts installed on the computer, opened for characters and emoji the bundled fonts don't have.
+/// Where fonts are installed on the computer.
 namespace typeface
 
-pub service SystemFonts default SystemFonts.Installed {
-    /// Paths of every font file.
-    fn files() -> Vec<str>
-}
-
-/// Looks through the directories where each system keeps fonts for everyone and for the user.
-pub layer SystemFonts.Installed: SystemFonts needs { std.sys.Fs, std.sys.Env } {
-    fn files() -> Vec<str> {
-        let out: Vec<str> = []
-        for dir in font_directories(std.os.target()) {
-            // A directory that isn't there has no fonts.
-            let .Ok(entries) = try std.fs_ops.walk_dir(dir) else { continue }
-            for entry in entries {
-                if !entry.is_dir && is_font_name(entry.path) { out.push(entry.path.clone()) }
-            }
-        }
-        out
-    }
-}
-
-priv fn font_directories(os: std.os.Os) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+/// The directories where the system keeps fonts for everyone and for the user.
+pub fn font_directories() -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
     let home = std.sys.Env.var("HOME") ?? ""
-    match os {
+    match std.os.target() {
         .Windows => {
             let windows = std.sys.Env.var("WINDIR") ?? "C:\\Windows"
             let local = std.sys.Env.var("LOCALAPPDATA") ?? "C:"
@@ -50,6 +31,23 @@ priv fn font_directories(os: std.os.Os) -> Vec<str> needs { std.sys.Fs, std.sys.
     }
 }
 
+/// Every font file in `places`, which are directories or files.
+priv fn font_files(places: Vec<str>) -> Vec<FontFile> needs { std.sys.Fs } {
+    let out: Vec<FontFile> = []
+    for place in places {
+        if is_font_name(place) {
+            out.push(FontFile { name: font_name(place), path: place.clone() })
+            continue
+        }
+        // A directory that isn't there has no fonts.
+        let .Ok(entries) = try std.fs_ops.walk_dir(place) else { continue }
+        for entry in entries {
+            if !entry.is_dir && is_font_name(entry.path) { out.push(FontFile { name: font_name(entry.path), path: entry.path.clone() }) }
+        }
+    }
+    out
+}
+
 priv fn is_font_name(path: str) -> bool {
     let name = std.text.ascii_lower_str(path)
     name.ends_with(".ttf") || name.ends_with(".otf") || name.ends_with(".ttc") || name.ends_with(".otc")
@@ -57,16 +55,6 @@ priv fn is_font_name(path: str) -> bool {
 
 /// A font file and its name with the parts that differ between distributions taken off.
 priv struct FontFile { path: str, name: str }
-
-/// What has been looked for, so nothing is looked for twice.
-priv struct Missing {
-    chars: Vec<u32> = []
-    wants_emoji: bool = false
-    looked_for_emoji: bool = false
-    /// Characters no font on the system has.
-    nowhere: Vec<u32> = []
-    files: Option<Vec<FontFile>> = .None
-}
 
 /// `NotoSansThai-Regular.ttf` and `NotoSansThai[wdth,wght].ttf` are both `notosansthai`.
 priv fn font_name(path: str) -> str {
@@ -83,224 +71,3 @@ priv fn font_name(path: str) -> str {
     let whole = name.to_str() ?? ""
     if whole.ends_with("regular") { whole[0..whole.len() - 7].clone() } else { whole }
 }
-
-/// Whether text was measured that has characters no open font has, or emoji before their font was looked for.
-/// `load_missing` may help.
-pub fn Fonts.needs_system(fonts: Fonts) -> bool {
-    !fonts.missing.chars.is_empty() || fonts.missing.wants_emoji && !fonts.missing.looked_for_emoji
-}
-
-/// Opens system fonts for the characters that came up missing since the last call. Answers whether any were found;
-/// text with such characters then has other widths and has to be measured and laid out again.
-pub fn Fonts.load_missing(mut fonts: Fonts) -> bool needs { SystemFonts, std.sys.Fs, std.tasks.Tasks } {
-    if !fonts.needs_system() { return false }
-    if fonts.missing.files is .None {
-        fonts.missing.files = .Some([FontFile { name: font_name(path), path: path.clone() } for path in SystemFonts.files()])
-    }
-    let files: Vec<FontFile> = fonts.missing.files.take() ?? []
-    let opened = fonts.faces.len()
-    if fonts.missing.wants_emoji && !fonts.missing.looked_for_emoji {
-        fonts.missing.looked_for_emoji = true
-        load_emoji(mut fonts, files)
-    }
-    let chars: Vec<u32> = []
-    std.mem.swap(mut fonts.missing.chars, mut chars)
-    let rest: Vec<u32> = []
-    for cp in chars {
-        if !has_system_glyph(mut fonts, cp) && !load_preferred(mut fonts, files, cp) { rest.push(cp) }
-    }
-    if !rest.is_empty() { load_best(mut fonts, files, rest) }
-    fonts.missing.files = .Some(files)
-    if fonts.faces.len() == opened { return false }
-    fonts.epoch += 1
-    fonts.char_widths.clear()
-    true
-}
-
-priv fn has_system_glyph(mut fonts: Fonts, cp: u32) -> bool {
-    for i in 0..fonts.system.len() {
-        let face = fonts.faces[fonts.system[i].to_u64()]
-        if face.glyph(fonts.files[face.file.to_u64()].view_of(), cp) != 0 { return true }
-    }
-    false
-}
-
-priv fn load_emoji(mut fonts: Fonts, files: Vec<FontFile>) needs { std.sys.Fs } {
-    for name in EMOJI_FONTS {
-        for file in files {
-            if file.name != name { continue }
-            let .Some(face) = open_font(mut fonts, file.path, 0x1F600) else { continue }
-            if fonts.faces[face.to_u64()].has_color() {
-                fonts.emoji = .Some(face)
-                return
-            }
-        }
-    }
-}
-
-/// Tries the fonts a browser would pick for the character's script.
-priv fn load_preferred(mut fonts: Fonts, files: Vec<FontFile>, cp: u32) -> bool needs { std.sys.Fs } {
-    let script = SCRIPT_TAGS[script_of(cp).to_u64()]
-    for entry in SCRIPT_FONTS {
-        if tag(entry.0) != script { continue }
-        for name in std.text.split(entry.1, " ") {
-            for file in files {
-                if file.name != name { continue }
-                if open_font(mut fonts, file.path, cp) is .Some(face) {
-                    fonts.system.push(face)
-                    return true
-                }
-            }
-        }
-    }
-    false
-}
-
-/// Opens the most suitable face of a file and adds it, if it has the character.
-priv fn open_font(mut fonts: Fonts, path: str, cp: u32) -> Option<u32> needs { std.sys.Fs } {
-    let .Ok(file) = try std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) else { return .None }
-    let face = Face { file: fonts.files.len().to_u32(), index: plainest_face(file.view_of()) }
-    face.open(file.view_of())
-    if face.glyph(file.view_of(), cp) == 0 {
-        let _ = try std.ReadMap.close(move file)
-        return .None
-    }
-    fonts.files.push_linear(move file)
-    fonts.faces.push(face)
-    .Some((fonts.faces.len() - 1).to_u32())
-}
-
-/// How far a face is from upright text of normal weight and width.
-priv fn oddity(d: [u8], start: u64) -> u32 {
-    let out: u32 = 0
-    for i in 0..off16(d, start + 4) {
-        let record = start + 12 + 16 * i
-        let at = off32(d, record + 8)
-        if be32(d, record) == tag(b"OS/2") {
-            let weight = be16(d, at + 4)
-            let width = be16(d, at + 6)
-            out += if weight > 400 { weight - 400 } else { 400 - weight }
-            out += 100 * (if width > 5 { width - 5 } else { 5 - width })
-            if be16(d, at + 62) & 1 != 0 { out += 1000 }
-        } else if be32(d, record) == tag(b"post") {
-            if be32(d, at + 12) != 0 { out += 300 }
-        }
-    }
-    out
-}
-
-priv fn face_start(d: [u8], index: u32) -> u64 {
-    if be32(d, 0) == tag(b"ttcf") { off32(d, 12 + 4 * index.to_u64()) } else { 0 }
-}
-
-/// The regular face of a collection, which often holds several weights.
-priv fn plainest_face(d: [u8]) -> u32 {
-    let best: u32 = 0
-    let least = std.u32.MAX
-    for i in 0..std.num.min(face_count(d), 64) {
-        let odd = oddity(d, face_start(d, i))
-        if odd < least {
-            least = odd
-            best = i
-        }
-    }
-    best
-}
-
-/// Reads the character map of every font file, for characters none of the well-known fonts has. Of the files that have
-/// a character it takes the one that is most like upright text of normal weight.
-priv fn load_best(mut fonts: Fonts, files: Vec<FontFile>, chars: Vec<u32>) needs { std.sys.Fs, std.tasks.Tasks } {
-    let scores = std.tasks.par_map(files, { file => score_file(file, chars) })
-    for i in 0..chars.len() {
-        if has_system_glyph(mut fonts, chars[i]) { continue }
-        let best: u64 = 0
-        let least = std.u32.MAX
-        for j in 0..files.len() {
-            if i < scores[j].len() && scores[j][i] < least {
-                least = scores[j][i]
-                best = j
-            }
-        }
-        if least < std.u32.MAX && open_font(mut fonts, files[best].path, chars[i]) is .Some(face) {
-            fonts.system.push(face)
-        } else {
-            fonts.missing.nowhere.push(chars[i])
-        }
-    }
-}
-
-/// How ill-suited a font is for each of the characters, `u32.MAX` when it lacks one. Empty when it is of no use.
-priv fn score_file(file: FontFile, chars: Vec<u32>) -> Vec<u32> needs { std.sys.Fs } {
-    // Fonts of boxes or of nothing for every character there is.
-    if file.name.starts_with("lastresort") || file.name.starts_with("adobeblank") { return [] }
-    let .Ok(map) = try std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(file.path)) else { return [] }
-    let scores = score_font(map.view_of(), chars)
-    let _ = try std.ReadMap.close(move map)
-    scores
-}
-
-priv fn score_font(d: [u8], chars: Vec<u32>) -> Vec<u32> {
-    if face_count(d) == 0 { return [] }
-    let index = plainest_face(d)
-    let face = Face { file: 0, index }
-    face.open(d)
-    if !chars.any({ c => face.glyph(d, c) != 0 }) { return [] }
-    [score_char(d, face, index, c) for c in chars]
-}
-
-priv fn score_char(d: [u8], face: Face, index: u32, c: u32) -> u32 {
-    if face.glyph(d, c) == 0 { return std.u32.MAX }
-    let script = script_of(c)
-    let is_unreadable = is_complex(script) && shaper_for(script, chosen_script(d, face.gsub, script)) == .Default
-    oddity(d, face_start(d, index)) + (if is_unreadable { 2000 } else { 0 })
-}
-
-/// Scripts that can't be read without the font's substitutions.
-priv fn is_complex(script: u32) -> bool {
-    is_universal(script) || script is SCRIPT_ARAB | SCRIPT_SYRC | SCRIPT_BENG | SCRIPT_DEVA | SCRIPT_GUJR | SCRIPT_GURU
-        | SCRIPT_KNDA | SCRIPT_MLYM | SCRIPT_ORYA | SCRIPT_TAML | SCRIPT_TELU | SCRIPT_KHMR | SCRIPT_MYMR
-}
-
-priv const EMOJI_FONTS: [str; 9] = [
-    "applecoloremoji", "seguiemj", "notocoloremoji", "notocolrv1", "notocoloremojicolrv1", "twittercoloremoji"
-    "twemoji", "twemojimozilla", "joypixels"
-]
-
-/// Fonts for each script by `font_name`, best first: Linux's, then those of macOS, then those of Windows. Only the
-/// ones of the system at hand are there.
-priv const SCRIPT_FONTS: [([u8; 4], str); 34] = [
-    (b"arab", "notosansarabic notonaskharabic sfarabic geezapro arialunicode segoeui tahoma dejavusans")
-    (b"hebr", "notosanshebrew arialhebrew sfhebrew arialunicode segoeui tahoma dejavusans")
-    (b"syrc", "notosanssyriac seguihis estre")
-    (b"thaa", "notosansthaana mvboli")
-    (b"nko ", "notosansnko ebrima")
-    (b"deva", "notosansdevanagari kohinoor devanagarimt devanagarisangammn nirmala mangal lohitdevanagari")
-    (b"beng", "notosansbengali kohinoorbangla banglasangammn nirmala vrinda lohitbengali")
-    (b"guru", "notosansgurmukhi muktamahee gurmukhimn nirmala raavi lohitgurmukhi")
-    (b"gujr", "notosansgujarati kohinoorgujarati gujaratisangammn nirmala shruti lohitgujarati")
-    (b"orya", "notosansoriya oriyasangammn nirmala kalinga lohitodia")
-    (b"taml", "notosanstamil tamilsangammn nirmala latha lohittamil")
-    (b"telu", "notosanstelugu kohinoortelugu telugusangammn nirmala gautami lohittelugu")
-    (b"knda", "notosanskannada kannadasangammn nirmala tunga lohitkannada")
-    (b"mlym", "notosansmalayalam malayalamsangammn nirmala kartika lohitmalayalam")
-    (b"sinh", "notosanssinhala sinhalasangammn nirmala iskpota")
-    (b"thai", "notosansthai notosansthaiui thonburi leelawui tahoma loma garuda")
-    (b"lao ", "notosanslao laosangammn leelawui laoui")
-    (b"khmr", "notosanskhmer khmersangammn leelawui khmerui")
-    (b"mymr", "notosansmyanmar myanmarsangammn mmrtext")
-    (b"tibt", "notoseriftibetan kailasa himalaya")
-    (b"mong", "notosansmongolian monbaiti")
-    (b"java", "notosansjavanese javatext")
-    (b"hang", "notosanscjk notosanscjkkr notosanskr nanumgothic applesdgothicneo malgun gulim")
-    (b"hani", "notosanscjk notosanscjkjp notosanscjksc notosansjp notosanssc pingfang hiraginosansgb stheitilight msyh yugothr msgothic simsun wqymicrohei wqyzenhei droidsansfallbackfull droidsansfallback")
-    (b"ethi", "notosansethiopic kefa ebrima nyala")
-    (b"geor", "notosansgeorgian sfgeorgian arialunicode segoeui sylfaen dejavusans")
-    (b"armn", "notosansarmenian sfarmenian mshtakan segoeui sylfaen dejavusans")
-    (b"cher", "notosanscherokee galvji plantagenetcherokee gadugi")
-    (b"cans", "notosanscanadianaboriginal euphemiacas gadugi euphemia")
-    (b"copt", "notosanscoptic seguihis")
-    (b"yi  ", "notosansyi msyi")
-    (b"tfng", "notosanstifinagh ebrima")
-    (b"runr", "notosansrunic applesymbols seguihis")
-    (b"DFLT", "notosanssymbols notosanssymbols2 notosansmath applesymbols seguisym dejavusans symbola")
-]

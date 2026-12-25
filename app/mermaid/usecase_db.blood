@@ -1,0 +1,403 @@
+/// What a use case diagram holds. Port of Pele's `diagrams/usecase/db.ts`: which ids are actors, use cases, boundaries, JSON nodes or edges, in
+/// what order they appear, and whether the statements about them agree.
+namespace mermaid
+
+struct UseElement {
+    named: UseNamed
+    actor: bool
+    parent: u64 = NONE
+    shape: str = ""
+    stereotype: str = ""
+    stereotype_place: Extent
+    classes: Vec<str> = []
+    styles: Vec<str> = []
+    /// `normal`, `hollow` or `awesome`, where metadata names one.
+    figure: str = ""
+    icon: Option<str> = .None
+    business: Option<bool> = .None
+}
+
+struct UseBoundary { named: UseNamed, classes: Vec<str>, styles: Vec<str> = [], package: bool = false }
+struct UseJson { id: str, rows: Vec<JsonRow>, classes: Vec<str>, styles: Vec<str> = [] }
+struct UseNote { target: str, label: UseLabel }
+
+struct UseRelation {
+    id: str
+    source: str
+    target: str
+    kind: Relation
+    arrow: UseArrow
+    label: Option<UseLabel>
+    minlen: u64
+    classes: Vec<str> = []
+    styles: Vec<str> = []
+    animate: bool = false
+    animation: str = ""
+}
+
+/// `boundary_ids` are those of the boundaries as they were declared, which is how elements name their parents.
+struct UsecaseDb {
+    elements: Vec<UseElement>
+    boundaries: Vec<UseBoundary>
+    jsons: Vec<UseJson>
+    relations: Vec<UseRelation>
+    notes: Vec<UseNote>
+    class_defs: Map<str, Vec<str>>
+    boundary_ids: Vec<str>
+    direction: str
+    title: str
+    acc: Accessible
+}
+
+@derive(Copy, Eq)
+enum UseKind { Actor, Usecase, Boundary, Json, Edge }
+
+fn UseKind.name(k: UseKind) -> str {
+    match k {
+        .Actor => "actor"
+        .Usecase => "usecase"
+        .Boundary => "boundary"
+        .Json => "json"
+        .Edge => "edge"
+    }
+}
+
+/// What an id means and where that was first said, with the label a generated id was made from. `index` is its place among its kind.
+struct UseOrigin { kind: UseKind, place: Extent, generated: Option<str> = .None, index: u64 }
+
+struct UseResolver {
+    symbols: Map<str, UseOrigin>
+    /// The offset at which each id is first mentioned, which decides the order things are drawn in.
+    first: Map<str, u64>
+    boundary_places: Vec<Extent>
+    db: UsecaseDb
+}
+
+priv fn use_fault(message: str, at: Extent) -> Fault { plain_fault("$message at ${place_text(at.start, at.end)}", .Semantic) }
+
+priv fn label_note(label: Option<str>) -> str { if label is .Some(text) { " (label \"$text\")" } else { "" } }
+
+priv fn use_conflict(message: str, now: Extent, before: Extent, label: Option<str> = .None, before_label: Option<str> = .None) -> Fault {
+    plain_fault("$message at ${place_text(now.start, now.end)}${label_note(label)}; previous declaration at ${place_text(before.start, before.end)}${label_note(before_label)}", .Semantic)
+}
+
+/// Which kind of element the keys of a metadata block could only belong to, for the error message.
+priv fn implied_kind(properties: [UseProperty]) -> str {
+    let possible: Vec<str> = ["actor", "usecase", "boundary", "edge"]
+    for p in properties {
+        match p.key {
+            "icon" => possible = ["actor"]
+            "animate" | "animation" => possible = ["edge"]
+            "type" => {
+                possible = []
+                if p.value is "rect" | "package" { possible.push("boundary") }
+                if p.value is "normal" | "hollow" | "awesome" { possible.push("actor") }
+            }
+            "business" => {
+                let kept: Vec<str> = []
+                for kind in possible { if kind is "actor" | "usecase" { kept.push(kind.clone()) } }
+                possible = kept
+            }
+            _ => return ""
+        }
+    }
+    if possible.len() == 1 { possible[0].clone() } else { "" }
+}
+
+fn UseResolver.mention(mut s: UseResolver, id: str, offset: u64) {
+    if s.first.lookup(id) is .Some(before) { if offset >= before { return } }
+    s.first.insert(id[..].clone(), offset)
+}
+
+fn UseResolver.rank(s: UseResolver, id: str) -> u64 { s.first.lookup(id) ?? 0 }
+
+fn UseResolver.register(mut s: UseResolver, named: UseNamed, kind: UseKind, index: u64) {
+    s.symbols.insert(named.id.clone(), UseOrigin { kind, place: named.place, generated: if named.generated { .Some(named.label.text.clone()) } else { .None }, index })
+}
+
+/// An id means one thing in the whole diagram, and an id made from a label may be declared once.
+fn UseResolver.claim(s: UseResolver, named: UseNamed, kind: UseKind) fails { Fault } {
+    let found = s.symbols.lookup(named.id)
+    let .Some(origin) = found else { return }
+    let label: Option<str> = if named.generated { .Some(named.label.text.clone()) } else { .None }
+    let generated = named.generated || origin.generated is .Some(_)
+    if origin.kind != kind { fail use_conflict("ID '${named.id}' is declared as both ${origin.kind.name()} and ${kind.name()}", named.place, origin.place, label, origin.generated) }
+    if generated { fail use_conflict("Generated ID '${named.id}' collides with another declaration", named.place, origin.place, label, origin.generated) }
+}
+
+fn UseResolver.unique(mut s: UseResolver, id: str, kind: UseKind, place: Extent, index: u64) fails { Fault } {
+    if s.symbols.lookup(id) is .Some(before) {
+        fail use_conflict("ID '$id' is declared more than once (${before.kind.name()} and ${kind.name()})", place, before.place, .None, before.generated)
+    }
+    s.symbols.insert(id[..].clone(), UseOrigin { kind, place, index })
+}
+
+priv fn invalid_property(id: str, kind: UseKind, p: UseProperty) -> Fault { use_fault("Metadata property '${p.key}' is invalid for ${kind.name()} '$id'", p.place) }
+
+/// Gives an element what its metadata says. A metadata statement replaces what a declaration said; two declarations have to agree.
+fn UseElement.describe(mut e: UseElement, properties: [UseProperty], replace: bool) fails { Fault } {
+    let id = e.named.id.clone()
+    for p in properties {
+        let differs = false
+        if p.key == "business" && p.yes is .Some(yes) {
+            if e.business is .Some(before) { differs = before != yes }
+            e.business = .Some(yes)
+        } else if !e.actor {
+            fail invalid_property(id, .Usecase, p)
+        } else if p.key == "type" && p.value is "normal" | "hollow" | "awesome" {
+            differs = !e.figure.is_empty() && e.figure != p.value
+            e.figure = p.value.clone()
+        } else if p.key == "icon" && p.yes is .None {
+            if e.icon is .Some(before) { differs = before != p.value }
+            e.icon = .Some(p.value.clone())
+        } else {
+            fail invalid_property(id, .Actor, p)
+        }
+        if replace || !differs { continue }
+        fail use_conflict(if e.actor { "Actor '$id' has conflicting ${p.key} metadata" } else { "Use case '$id' has conflicting business metadata" }, p.place, e.named.place)
+    }
+}
+
+priv fn push_missing(mut list: Vec<str>, values: [str]) { for value in values { if !contains_text(list, value) { list.push(value.clone()) } } }
+
+/// Whether a boundary can hold elements: one whose title makes an empty id is no parent, but it still takes the place of one.
+fn UseResolver.holds(s: UseResolver, parent: u64) -> bool { parent != NONE && !s.db.boundary_ids[parent].is_empty() }
+
+fn UseResolver.declare_element(mut s: UseResolver, item: UseItem) fails { Fault } {
+    let kind = if item.actor { UseKind.Actor } else { UseKind.Usecase }
+    s.claim(item.named, kind)?
+    let id = item.named.id.clone()
+    let here = item.named.place
+    let parent = if s.holds(item.parent) { item.parent } else { NONE }
+    let known = s.symbols.lookup(id)
+    let .Some(origin) = known else {
+        let state = UseElement {
+            named: item.named.clone(), actor: item.actor, parent, shape: item.shape.clone(), stereotype: item.stereotype.clone(), stereotype_place: here
+            classes: item.classes.clone()
+        }
+        state.describe(item.metadata, false)?
+        s.register(item.named, kind, s.db.elements.len())
+        s.db.elements.push(state)
+        return
+    }
+    let e = s.db.elements[origin.index].clone()
+    let before = e.named.place
+    if e.named.label.text != item.named.label.text || e.named.label.markdown != item.named.label.markdown { fail use_conflict("ID '$id' has conflicting labels", here, before) }
+    if !item.shape.is_empty() && !e.shape.is_empty() && item.shape != e.shape { fail use_conflict("Use case '$id' has conflicting shapes", here, before) }
+    if parent != NONE && s.holds(e.parent) && s.db.boundary_ids[parent] != s.db.boundary_ids[e.parent] {
+        fail use_conflict("Element '$id' belongs to more than one system boundary", s.boundary_places[parent], s.boundary_places[e.parent])
+    }
+    if !item.stereotype.is_empty() && !e.stereotype.is_empty() && item.stereotype != e.stereotype {
+        fail use_conflict("Element '$id' has conflicting stereotypes", here, e.stereotype_place)
+    }
+    if e.shape.is_empty() { e.shape = item.shape.clone() }
+    if e.parent == NONE { e.parent = item.parent }
+    if e.stereotype.is_empty() && !item.stereotype.is_empty() {
+        e.stereotype = item.stereotype.clone()
+        e.stereotype_place = here
+    }
+    push_missing(mut e.classes, item.classes)
+    e.describe(item.metadata, false)?
+    s.db.elements[origin.index] = e
+}
+
+fn UseResolver.declare_boundary(mut s: UseResolver, draft: UseBoundaryDraft) fails { Fault } {
+    s.claim(draft.named, .Boundary)?
+    if s.symbols.lookup(draft.named.id) is .Some(origin) {
+        let b = s.db.boundaries[origin.index].clone()
+        if b.named.label.text != draft.named.label.text || b.named.label.markdown != draft.named.label.markdown {
+            fail use_conflict("Boundary '${draft.named.id}' has conflicting titles", draft.named.place, b.named.place)
+        }
+        push_missing(mut b.classes, draft.classes)
+        s.db.boundaries[origin.index] = b
+        return
+    }
+    s.register(draft.named, .Boundary, s.db.boundaries.len())
+    s.db.boundaries.push(UseBoundary { named: draft.named.clone(), classes: draft.classes.clone() })
+}
+
+/// The kind of an end of a relationship. One that nothing declares becomes a use case.
+fn UseResolver.endpoint(mut s: UseResolver, end: UseEnd) -> UseKind fails { Fault } {
+    if end.classed && !end.declares { fail use_fault("Relationship endpoint '${end.named.id}' uses ::: without declaring the node", end.named.place) }
+    if s.symbols.lookup(end.named.id) is .Some(origin) { return origin.kind }
+    s.register(end.named, .Usecase, s.db.elements.len())
+    s.db.elements.push(UseElement { named: end.named.clone(), actor: false, shape: "ellipse", stereotype_place: end.named.place })
+    .Usecase
+}
+
+/// Declarations take effect in the order they were written, whatever they declare.
+fn UseResolver.declare(mut s: UseResolver, d: UseDrafts, tables: [Vec<JsonRow>]) fails { Fault } {
+    let order: Vec<(u64, UseKind, u64)> = []
+    for i in 0..d.elements.len() { order.push((d.elements[i].named.place.start, UseKind.Usecase, i)) }
+    for i in 0..d.boundaries.len() { order.push((d.boundaries[i].named.place.start, UseKind.Boundary, i)) }
+    for i in 0..d.jsons.len() { order.push((d.jsons[i].place.start, UseKind.Json, i)) }
+    for i in 0..d.relations.len() {
+        for end in [d.relations[i].source.named.clone(), d.relations[i].target.named.clone()] { s.mention(end.id, end.place.start) }
+        if d.relations[i].id is .Some(_) { order.push((d.relations[i].id_place.start, UseKind.Edge, i)) }
+    }
+    for e in d.elements { s.mention(e.named.id, e.named.place.start) }
+    for b in d.boundaries { s.mention(b.named.id, b.named.place.start) }
+    for j in d.jsons {
+        s.mention(j.id, j.place.start)
+        s.db.jsons.push(UseJson { id: j.id.clone(), rows: tables[s.db.jsons.len()].clone(), classes: j.classes.clone() })
+    }
+    order.sort_by { a, b => compare(a.0.to_f64(), b.0.to_f64()) }
+    for (_, kind, i) in order {
+        match kind {
+            .Boundary => s.declare_boundary(d.boundaries[i])?
+            .Json => s.unique(d.jsons[i].id, kind, d.jsons[i].place, i)?
+            .Edge => s.unique(d.relations[i].id ?? "", kind, d.relations[i].id_place, i)?
+            _ => s.declare_element(d.elements[i])?
+        }
+    }
+}
+
+fn UseResolver.relate(mut s: UseResolver, d: UseRelationDraft, mut anonymous: u64) fails { Fault } {
+    let source = s.endpoint(d.source)?
+    let target = s.endpoint(d.target)?
+    for (end, kind, name) in [(d.source.named.clone(), source, "source"), (d.target.named.clone(), target, "target")] {
+        if kind is .Actor | .Usecase | .Json { continue }
+        let origin = s.symbols.lookup(end.id)
+        fail use_conflict("Relationship $name '${end.id}' cannot be ${kind.name()}", end.place, if origin is .Some(o) { o.place } else { end.place })
+    }
+    if d.kind is .Include | .Extend && (source != .Usecase || target != .Usecase) { fail use_fault("${d.kind.name()} relationship requires use-case endpoints", d.place) }
+    if d.kind == .Generalization && (source == .Json || source != target) {
+        fail use_fault("Generalization requires actor-to-actor or use-case-to-use-case endpoints", d.place)
+    }
+    if d.kind == .Association && (source == .Json || target == .Json) && !(d.arrow is .Solid | .Back | .Line) {
+        fail use_fault("JSON relationship '${d.source.named.id}' to '${d.target.named.id}' permits only point, reversed-point, or markerless solid association", d.place)
+    }
+    let id = ""
+    if d.id is .Some(given) { id = given.clone() } else {
+        id = "edge-$anonymous"
+        anonymous += 1
+    }
+    s.db.relations.push(UseRelation {
+        id, source: d.source.named.id.clone(), target: d.target.named.id.clone(), kind: d.kind, arrow: d.arrow, label: d.label.clone(), minlen: d.minlen
+    })
+}
+
+fn UseResolver.apply_metadata(mut s: UseResolver, d: UseMetadataDraft) fails { Fault } {
+    let found = s.symbols.lookup(d.target.id)
+    let .Some(origin) = found else {
+        let implied = implied_kind(d.properties)
+        fail use_fault("Metadata target '${d.target.id}' is unresolved${if implied.is_empty() { "" } else { " (metadata implies $implied)" }}", d.target.place)
+    }
+    if origin.kind is .Actor | .Usecase {
+        let e = s.db.elements[origin.index].clone()
+        e.describe(d.properties, true)?
+        s.db.elements[origin.index] = e
+        return
+    }
+    for p in d.properties {
+        if origin.kind == .Boundary && p.key == "type" && p.value is "rect" | "package" {
+            s.db.boundaries[origin.index].package = p.value == "package"
+        } else if origin.kind == .Edge && p.key == "animate" && p.yes is .Some(yes) {
+            s.db.relations[origin.index].animate = yes
+        } else if origin.kind == .Edge && p.key == "animation" && p.value is "fast" | "slow" {
+            s.db.relations[origin.index].animation = p.value.clone()
+        } else {
+            fail invalid_property(d.target.id, origin.kind, p)
+        }
+    }
+}
+
+fn UseElement.verify(e: UseElement) fails { Fault } {
+    let id = e.named.id.clone()
+    let icon = (e.icon ?? "") != ""
+    let business = e.business ?? false
+    if !e.actor {
+        if e.shape == "rect" && business { fail use_fault("Rectangular use case '$id' cannot be a business use case", e.named.place) }
+        return
+    }
+    if icon && e.figure is "hollow" | "awesome" { fail use_fault("Actor '$id' cannot combine icon with type '${e.figure}'", e.named.place) }
+    if business && (icon || e.figure == "awesome") { fail use_fault("Business actor '$id' must use normal or hollow geometry", e.named.place) }
+}
+
+/// Gives a thing more classes and styles.
+fn UseResolver.restyle(mut s: UseResolver, target: UseTarget, classes: [str], styles: [str]) fails { Fault } {
+    let found = s.symbols.lookup(target.id)
+    let .Some(origin) = found else { fail use_fault("Class/style target '${target.id}' is unresolved or anonymous", target.place) }
+    let i = origin.index
+    match origin.kind {
+        .Boundary => {
+            push_missing(mut s.db.boundaries[i].classes, classes)
+            for style in styles { s.db.boundaries[i].styles.push(style.clone()) }
+        }
+        .Json => {
+            push_missing(mut s.db.jsons[i].classes, classes)
+            for style in styles { s.db.jsons[i].styles.push(style.clone()) }
+        }
+        .Edge => {
+            push_missing(mut s.db.relations[i].classes, classes)
+            for style in styles { s.db.relations[i].styles.push(style.clone()) }
+        }
+        _ => {
+            push_missing(mut s.db.elements[i].classes, classes)
+            for style in styles { s.db.elements[i].styles.push(style.clone()) }
+        }
+    }
+}
+
+/// The places of a list of ids in the order of first mention.
+fn UseResolver.in_order(s: UseResolver, ids: [str]) -> Vec<u64> {
+    let ranked: Vec<(u64, u64)> = []
+    for i in 0..ids.len() { ranked.push((s.rank(ids[i]), i)) }
+    ranked.sort_by { a, b => compare(a.0.to_f64(), b.0.to_f64()) }
+    let out: Vec<u64> = []
+    for (_, i) in ranked { out.push(i) }
+    out
+}
+
+/// Puts everything in the order it is drawn in.
+fn UseResolver.arrange(mut s: UseResolver) {
+    let ids: Vec<str> = []
+    for e in s.db.elements { ids.push(e.named.id.clone()) }
+    let elements: Vec<UseElement> = []
+    for i in s.in_order(ids) { elements.push(s.db.elements[i].clone()) }
+    s.db.elements = elements
+    ids = []
+    for b in s.db.boundaries { ids.push(b.named.id.clone()) }
+    let boundaries: Vec<UseBoundary> = []
+    for i in s.in_order(ids) { boundaries.push(s.db.boundaries[i].clone()) }
+    s.db.boundaries = boundaries
+    ids = []
+    for j in s.db.jsons { ids.push(j.id.clone()) }
+    let jsons: Vec<UseJson> = []
+    for i in s.in_order(ids) { jsons.push(s.db.jsons[i].clone()) }
+    s.db.jsons = jsons
+}
+
+/// Resolves what the parser read once the whole diagram is read, with Mermaid's messages.
+priv fn resolve_usecase(d: UseDrafts, tables: [Vec<JsonRow>], title: str) -> UsecaseDb fails { Fault } {
+    let s = UseResolver {
+        symbols: Map.new(), first: Map.new(), boundary_places: []
+        db: UsecaseDb {
+            elements: [], boundaries: [], jsons: [], relations: [], notes: [], class_defs: Map.new(), boundary_ids: [], direction: d.direction.clone()
+            title: title.clone(), acc: d.acc.clone()
+        }
+    }
+    for b in d.boundaries {
+        s.db.boundary_ids.push(b.named.id.clone())
+        s.boundary_places.push(b.named.place)
+    }
+    s.declare(d, tables)?
+    let anonymous: u64 = 0
+    for draft in d.relations { s.relate(draft, mut anonymous)? }
+    for draft in d.metadata { s.apply_metadata(draft)? }
+    for i in 0..s.db.relations.len() { if !s.db.relations[i].animation.is_empty() { s.db.relations[i].animate = true } }
+    for e in s.db.elements { e.verify()? }
+    for draft in d.notes {
+        let found = s.symbols.lookup(draft.target.id)
+        let .Some(origin) = found else { fail use_fault("Note target '${draft.target.id}' is unresolved", draft.target.place) }
+        if !(origin.kind is .Actor | .Usecase) {
+            fail use_conflict("Note target '${draft.target.id}' must be an actor or use case, not ${origin.kind.name()}", draft.target.place, origin.place)
+        }
+        s.db.notes.push(UseNote { target: draft.target.id.clone(), label: draft.label.clone() })
+    }
+    for def in d.class_defs { s.db.class_defs.insert(def.id.clone(), def.styles.clone()) }
+    for draft in d.classes { for target in draft.targets { s.restyle(target, draft.classes, [])? } }
+    for draft in d.styles { s.restyle(draft.target, [], draft.styles)? }
+    s.arrange()
+    s.db.clone()
+}

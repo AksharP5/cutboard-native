@@ -3,6 +3,7 @@
 namespace editor
 
 priv fn dispatch(mut e: Editor, move event: Event) {
+    let is_hover = if event is .Pointer(p) { p.phase is .Move } else { false }
     match move event {
         .Pointer(pointer) => on_pointer(mut e, pointer)
         .PointerLeave => {
@@ -16,7 +17,7 @@ priv fn dispatch(mut e: Editor, move event: Event) {
         .Key(key) => on_key(mut e, key)
         .Text { text } => { if e.state.editing_text_element.is_some() { text_editor_input(mut e, text) } }
         .Compose(composition) => { if e.state.editing_text_element.is_some() { text_editor_compose(mut e, composition) } }
-        .DragOver { x, y } => { e.pointers.position = geo.pt(x, y) }
+        .DragOver { .. } => {}
         .DragLeave => {}
         .Drop(drop) => { if !e.state.view_mode_enabled { on_drop(mut e, move drop) } }
         .DragTool { tool, pointer } => tool_drag_start(mut e, tool, pointer)
@@ -33,6 +34,7 @@ priv fn dispatch(mut e: Editor, move event: Event) {
         .Stats(input) => on_stats(mut e, move input)
         .FrameName(input) => on_frame_name(mut e, move input)
     }
+    if e.links.hiding.is_some() && !is_hover { keep_link_popup(mut e) }
 }
 
 priv fn on_pointer(mut e: Editor, given: Pointer) {
@@ -105,6 +107,7 @@ priv fn on_focus(mut e: Editor, gained: bool) {
     e.pan.is_space_held = false
     e.modifiers = HeldModifiers {}
     e.state.is_binding_enabled = e.state.binding_preference is .Enabled
+    pan_end(mut e, .None)
     tool_drag_cancel(mut e)
 }
 

@@ -1,0 +1,88 @@
+/// Where embedded pages go and how large they are. Port of `App.renderEmbeddables`.
+namespace web
+
+/// `MAX_EMBEDDABLE_VIEWPORT_SCALE`
+priv const MAX_VIEWPORT_SCALE: f64 = 4.0
+
+/// One element's page on the canvas: the styles upstream gives its container, in CSS pixels.
+@derive(Copy, Eq, Show)
+pub struct Place {
+    /// The element's top left corner from the canvas's, before it is turned.
+    pub x: f64
+    pub y: f64
+    pub zoom: f64
+    /// The element's own size; `zoom` scales it.
+    pub width: f64
+    pub height: f64
+    /// Clockwise radians about the element's centre.
+    pub angle: f64
+    pub opacity: f64
+    pub radius: f64
+    /// The element's stroke, which stays visible around the page.
+    pub padding: f64
+    pub is_visible: bool
+    /// Pointer input goes to the page.
+    pub is_active: bool
+    /// The pointer is where a click activates the page.
+    pub is_hovered: bool
+}
+
+/// Whether upstream has a page for this element at all.
+pub fn has_page(e: model.Element) -> bool {
+    if e.is_deleted { return false }
+    if e.ty is .Iframe { return true }
+    if !(e.ty is .Embeddable) { return false }
+    if e.link is .Some(link) { shape.embeddable_url_validator(link) } else { false }
+}
+
+pub fn place_of(e: model.Element, scene: model.Scene, state: model.AppState, input: render.SceneInput) -> Place {
+    let opacity = render.resolve_opacity(e, scene, input)
+    if state.open_dialog is .Some(.ElementLinkSelector { .. }) { opacity *= model.DEFAULT_REDUCED_GLOBAL_ALPHA }
+    let (is_active, is_hovered) = match state.active_embeddable {
+        .Some(a) => (a.element_id == e.id && a.state is .Active, a.element_id == e.id && a.state is .Hover)
+        .None => (false, false)
+    }
+    Place {
+        x: (e.x + state.scroll_x) * state.zoom
+        y: (e.y + state.scroll_y) * state.zoom
+        zoom: state.zoom
+        width: e.width
+        height: e.height
+        angle: e.angle
+        opacity
+        radius: shape.get_corner_radius(std.f64.min(e.width, e.height), e)
+        padding: e.stroke_width
+        is_visible: shape.is_element_in_viewport(e, scene, shape.Viewport.of(state))
+        is_active
+        is_hovered
+    }
+}
+
+/// How much larger than the element the page is laid out, then scaled back. Small videos stay sharp when zoomed in.
+pub fn viewport_scale(is_video: bool, zoom: f64) -> f64 { geo.clamp(if is_video { zoom } else { 1.0 }, 0.75, MAX_VIEWPORT_SCALE) }
+
+/// A point of the canvas in the element's own pixels, from its top left corner.
+pub fn Place.to_element(p: Place, at: geo.Point) -> geo.Point {
+    let center = geo.pt(p.width / 2.0, p.height / 2.0)
+    geo.point_rotate_rads(geo.pt((at.x - p.x) / p.zoom, (at.y - p.y) / p.zoom), center, -p.angle)
+}
+
+/// The inverse of `to_element`.
+pub fn Place.to_canvas(p: Place, at: geo.Point) -> geo.Point {
+    let turned = geo.point_rotate_rads(at, geo.pt(p.width / 2.0, p.height / 2.0), p.angle)
+    geo.pt(p.x + turned.x * p.zoom, p.y + turned.y * p.zoom)
+}
+
+/// Whether a point in the element's pixels is on the rounded shape that clips the page.
+pub fn Place.contains(p: Place, at: geo.Point) -> bool {
+    if at.x < 0.0 || at.y < 0.0 || at.x >= p.width || at.y >= p.height { return false }
+    let r = std.f64.min(p.radius, std.f64.min(p.width, p.height) / 2.0)
+    let dx = std.f64.max(std.f64.max(r - at.x, at.x - (p.width - r)), 0.0)
+    let dy = std.f64.max(std.f64.max(r - at.y, at.y - (p.height - r)), 0.0)
+    dx * dx + dy * dy <= r * r
+}
+
+/// Whether the canvas shows both the same way, up to opacity and who has the pointer.
+fn Place.is_same_view(a: Place, b: Place) -> bool { a.is_same_size(b) && a.x == b.x && a.y == b.y && a.zoom == b.zoom && a.angle == b.angle }
+/// Whether both are laid out the same way.
+fn Place.is_same_size(a: Place, b: Place) -> bool { a.width == b.width && a.height == b.height && a.radius == b.radius && a.padding == b.padding }

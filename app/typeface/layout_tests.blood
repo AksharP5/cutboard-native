@@ -1,9 +1,5 @@
 namespace typeface
 
-priv layer SystemFonts.Arabic: SystemFonts {
-    fn files() -> Vec<str> { ["app/typeface/fixtures/fonts/NotoSansArabic-Regular.ttf"] }
-}
-
 /// Byte offset of each UTF-16 unit of the text and of its end; the second half of a pair has its character's.
 priv fn unit_offsets(text: str) -> Vec<u64> {
     let out: Vec<u64> = []
@@ -19,10 +15,11 @@ priv fn unit_offsets(text: str) -> Vec<u64> {
 }
 
 /// Compares every character's place, hit tests and selections. Fonts the lines miss are looked for first.
-priv fn compare_places(name: str) -> str needs { std.sys.Fs, std.tasks.Tasks, SystemFonts } fails { std.sys.IoError, std.json.Bad, std.Malformed, NotFound } {
+priv fn compare_places(name: str) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad, std.Malformed, NotFound } {
     let doc = std.json.Doc.parse(fixture(name)?)?
     let fonts = test_fonts()?
     defer fonts.close()
+    let finder = FontFinder.new(["app/typeface/fixtures/fonts/NotoSansArabic-Regular.ttf"], .None)
     let report = Report {}
     let root = doc.root()
     for i in 0..root.len() {
@@ -32,7 +29,7 @@ priv fn compare_places(name: str) -> str needs { std.sys.Fs, std.tasks.Tasks, Sy
         let font = Font { family: num(c, "family").to_u32(), size: num(c, "size") }
         let is_rtl = field(c, "rtl")?.as_bool() ?? false
         let line = layout_line(mut fonts, text.replace("\t", " "), font, is_rtl)
-        if name == "mixed" && fonts.load_missing() { line = layout_line(mut fonts, text, font, is_rtl) }
+        if name == "mixed" && fonts.load_missing(mut finder) { line = layout_line(mut fonts, text, font, is_rtl) }
         if text.contains("\t") { continue }
         let rects = field(c, "rects")?
         for g in line.graphemes {
@@ -80,11 +77,11 @@ priv fn compare_places(name: str) -> str needs { std.sys.Fs, std.tasks.Tasks, Sy
 }
 
 test "characters stand where Chromium puts them" {
-    provide { std.sys.SystemFs, std.tasks.PoolTasks, SystemFonts.Arabic } { assert compare_places("carets")? == "0 of 281" }
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } { assert compare_places("carets")? == "0 of 281" }
 }
 
 test "characters of lines with both directions stand where Chromium puts them" {
-    provide { std.sys.SystemFs, std.tasks.PoolTasks, SystemFonts.Arabic } { assert compare_places("mixed")? == "0 of 164" }
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } { assert compare_places("mixed")? == "0 of 164" }
 }
 
 test "words are moved over and selected as in Chromium" {

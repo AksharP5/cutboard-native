@@ -1,0 +1,215 @@
+/// Finds installed fonts for the characters and emoji that came up missing. Meant for another thread than the one that
+/// draws: `Fonts.take_missing` there, `FontFinder.find` here, and `Fonts.add` back there.
+namespace typeface
+
+/// What has been looked for, so nothing is looked for twice.
+priv struct Missing {
+    chars: Vec<u32> = []
+    wants_emoji: bool = false
+    looked_for_emoji: bool = false
+    /// Characters that were handed out by `take_missing`: they are being looked for, or no font has them.
+    asked: Vec<u32> = []
+}
+
+/// Characters no open font has, and whether the emoji font is needed.
+pub struct Wanted { chars: Vec<u32>, emoji: bool }
+
+/// Whether text was measured that has characters no open font has, or emoji, and nobody has looked for them yet.
+pub fn Fonts.needs_system(fonts: Fonts) -> bool {
+    !fonts.missing.chars.is_empty() || fonts.missing.wants_emoji && !fonts.missing.looked_for_emoji
+}
+
+/// What came up missing since the last call. Each character is handed out once.
+pub fn Fonts.take_missing(mut fonts: Fonts) -> Option<Wanted> {
+    if !fonts.needs_system() { return .None }
+    let emoji = fonts.missing.wants_emoji && !fonts.missing.looked_for_emoji
+    if emoji { fonts.missing.looked_for_emoji = true }
+    let chars: Vec<u32> = []
+    std.mem.swap(mut fonts.missing.chars, mut chars)
+    for cp in chars { fonts.missing.asked.push(cp) }
+    .Some(Wanted { chars, emoji })
+}
+
+/// Opens the found fonts for use. Answers whether there were any: text that lacked them then has other widths and has
+/// to be measured and laid out again.
+pub fn Fonts.add(mut fonts: Fonts, move found: Found) -> bool {
+    let Found { files, faces, emoji } = move found
+    if faces.is_empty() {
+        close_files(move files)
+        return false
+    }
+    let first = fonts.files.len().to_u32()
+    Vec.drain_with(move files) { move file => fonts.files.push_linear(move file) }
+    for i in 0..faces.len() {
+        let face = faces[i].clone()
+        face.file += first
+        let at = fonts.faces.len().to_u32()
+        if emoji == .Some(i) { fonts.emoji = .Some(at) } else { fonts.system.push(at) }
+        fonts.faces.push(move face)
+    }
+    fonts.epoch += 1
+    fonts.char_widths.clear()
+    true
+}
+
+/// Finds and opens what is missing before it returns, for programs without anything to keep going meanwhile.
+pub fn Fonts.load_missing(mut fonts: Fonts, mut finder: FontFinder) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    match fonts.take_missing() {
+        .Some(wanted) => fonts.add(finder.find(wanted))
+        .None => false
+    }
+}
+
+/// Opened fonts on their way to `Fonts.add`.
+pub linear struct Found {
+    priv files: Vec<std.ReadMap>
+    /// One for each file, at the same position.
+    priv faces: Vec<Face>
+    /// Which of them has the emoji; the others are for text.
+    priv emoji: Option<u64>
+}
+
+fn Found.new() -> Found { Found { files: Vec.new_linear<std.ReadMap>(), faces: [], emoji: .None } }
+
+pub fn Found.is_empty(f: Found) -> bool { f.faces.is_empty() }
+
+pub fn Found.close(move f: Found) {
+    let Found { files, .. } = move f
+    close_files(move files)
+}
+
+priv fn close_files(move files: Vec<std.ReadMap>) {
+    Vec.drain_with(move files) { move file => let _ = try std.ReadMap.close(move file) }
+}
+
+/// Looks for fonts on behalf of one `Fonts`.
+pub struct FontFinder {
+    priv places: Vec<str>
+    priv index: Option<str>
+    /// Files that were already found.
+    priv given: Vec<str> = []
+}
+
+/// Looks in `places`, directories or files, such as `font_directories`. `index` is the file that remembers what is known
+/// about the fonts, so that they are read only once. Without it they are read again each time a character is in none of
+/// the well-known ones.
+pub fn FontFinder.new(move places: Vec<str>, move index: Option<str>) -> FontFinder { FontFinder { places, index } }
+
+/// Opens the most suitable installed font for each character. Comes back empty when its scope is cancelled.
+pub fn FontFinder.find(mut finder: FontFinder, wanted: Wanted) -> Found needs { std.sys.Fs, std.tasks.Tasks } {
+    let found = Found.new()
+    let files = font_files(finder.places)
+    if wanted.emoji { finder.find_emoji(files, mut found) }
+    let rest: Vec<u32> = []
+    for cp in wanted.chars {
+        if !found.has(cp) && !finder.find_preferred(files, cp, mut found) { rest.push(cp) }
+    }
+    if rest.is_empty() { return found }
+    let index = FontIndex.current(files, finder.index)
+    for cp in rest {
+        if found.has(cp) { continue }
+        for path in index.best_for(cp) {
+            if finder.try_font(path, cp, mut found) { break }
+        }
+    }
+    found
+}
+
+priv fn Found.has(found: Found, cp: u32) -> bool {
+    for i in 0..found.faces.len() {
+        if found.emoji != .Some(i) && found.faces[i].glyph(found.files[i].view_of(), cp) != 0 { return true }
+    }
+    false
+}
+
+priv fn FontFinder.find_emoji(mut finder: FontFinder, files: Vec<FontFile>, mut found: Found) needs { std.sys.Fs } {
+    for name in EMOJI_FONTS {
+        for file in files {
+            if file.name != name { continue }
+            // It may be in use for text already.
+            finder.given.retain { path => path != file.path }
+            if !finder.try_font(file.path, 0x1F600, mut found) { continue }
+            // Without colors it is a font for text like any other.
+            let last = found.faces.len() - 1
+            if found.faces[last].has_color() {
+                found.emoji = .Some(last)
+                return
+            }
+        }
+    }
+}
+
+/// Tries the fonts a browser would pick for the character's script.
+priv fn FontFinder.find_preferred(mut finder: FontFinder, files: Vec<FontFile>, cp: u32, mut found: Found) -> bool needs { std.sys.Fs } {
+    let script = SCRIPT_TAGS[script_of(cp).to_u64()]
+    for entry in SCRIPT_FONTS {
+        if tag(entry.0) != script { continue }
+        for name in std.text.split(entry.1, " ") {
+            for file in files {
+                if file.name == name && finder.try_font(file.path, cp, mut found) { return true }
+            }
+        }
+    }
+    false
+}
+
+/// Opens the most suitable face of a file and adds it, if it has the character.
+fn FontFinder.try_font(mut finder: FontFinder, path: str, cp: u32, mut found: Found) -> bool needs { std.sys.Fs } {
+    let .Ok(file) = try std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) else { return false }
+    let face = plainest_face(file.view_of())
+    let suits = face.glyph(file.view_of(), cp) != 0
+    let is_known = finder.given.any({ x => x == path })
+    if !suits || is_known {
+        let _ = try std.ReadMap.close(move file)
+        return suits
+    }
+    finder.given.push(path.clone())
+    face.file = found.files.len().to_u32()
+    found.files.push_linear(move file)
+    found.faces.push(move face)
+    true
+}
+
+priv const EMOJI_FONTS: [str; 9] = [
+    "applecoloremoji", "seguiemj", "notocoloremoji", "notocolrv1", "notocoloremojicolrv1", "twittercoloremoji"
+    "twemoji", "twemojimozilla", "joypixels"
+]
+
+/// Fonts for each script by `font_name`, best first: Linux's, then those of macOS, then those of Windows. Only the
+/// ones of the system at hand are there.
+priv const SCRIPT_FONTS: [([u8; 4], str); 34] = [
+    (b"arab", "notosansarabic notonaskharabic sfarabic geezapro arialunicode segoeui tahoma dejavusans")
+    (b"hebr", "notosanshebrew arialhebrew sfhebrew arialunicode segoeui tahoma dejavusans")
+    (b"syrc", "notosanssyriac seguihis estre")
+    (b"thaa", "notosansthaana mvboli")
+    (b"nko ", "notosansnko ebrima")
+    (b"deva", "notosansdevanagari kohinoor devanagarimt devanagarisangammn nirmala mangal lohitdevanagari")
+    (b"beng", "notosansbengali kohinoorbangla banglasangammn nirmala vrinda lohitbengali")
+    (b"guru", "notosansgurmukhi muktamahee gurmukhimn nirmala raavi lohitgurmukhi")
+    (b"gujr", "notosansgujarati kohinoorgujarati gujaratisangammn nirmala shruti lohitgujarati")
+    (b"orya", "notosansoriya oriyasangammn nirmala kalinga lohitodia")
+    (b"taml", "notosanstamil tamilsangammn nirmala latha lohittamil")
+    (b"telu", "notosanstelugu kohinoortelugu telugusangammn nirmala gautami lohittelugu")
+    (b"knda", "notosanskannada kannadasangammn nirmala tunga lohitkannada")
+    (b"mlym", "notosansmalayalam malayalamsangammn nirmala kartika lohitmalayalam")
+    (b"sinh", "notosanssinhala sinhalasangammn nirmala iskpota")
+    (b"thai", "notosansthai notosansthaiui thonburi leelawui tahoma loma garuda")
+    (b"lao ", "notosanslao laosangammn leelawui laoui")
+    (b"khmr", "notosanskhmer khmersangammn leelawui khmerui")
+    (b"mymr", "notosansmyanmar myanmarsangammn mmrtext")
+    (b"tibt", "notoseriftibetan kailasa himalaya")
+    (b"mong", "notosansmongolian monbaiti")
+    (b"java", "notosansjavanese javatext")
+    (b"hang", "notosanscjk notosanscjkkr notosanskr nanumgothic applesdgothicneo malgun gulim")
+    (b"hani", "notosanscjk notosanscjkjp notosanscjksc notosansjp notosanssc pingfang hiraginosansgb stheitilight msyh yugothr msgothic simsun wqymicrohei wqyzenhei droidsansfallbackfull droidsansfallback")
+    (b"ethi", "notosansethiopic kefa ebrima nyala")
+    (b"geor", "notosansgeorgian sfgeorgian arialunicode segoeui sylfaen dejavusans")
+    (b"armn", "notosansarmenian sfarmenian mshtakan segoeui sylfaen dejavusans")
+    (b"cher", "notosanscherokee galvji plantagenetcherokee gadugi")
+    (b"cans", "notosanscanadianaboriginal euphemiacas gadugi euphemia")
+    (b"copt", "notosanscoptic seguihis")
+    (b"yi  ", "notosansyi msyi")
+    (b"tfng", "notosanstifinagh ebrima")
+    (b"runr", "notosansrunic applesymbols seguihis")
+    (b"DFLT", "notosanssymbols notosanssymbols2 notosansmath applesymbols seguisym dejavusans symbola")
+]
