@@ -61,6 +61,9 @@ function measure(font: string, text: string): number {
   return (units * Number(m[3])) / 1000;
 }
 
+/** Colors that Chrome takes and Bun doesn't. Chrome's canvas writes them as they are, and `currentcolor` as black. */
+const modernColor = /^(oklab|oklch|lab|lch|color)\([^()]+\)$/i;
+
 class Context {
   font = "10px sans-serif";
   #fill = "#000000";
@@ -71,7 +74,15 @@ class Context {
     return this.#fill;
   }
   set fillStyle(value: string) {
-    const c = Bun.color(value, "{rgba}");
+    if (/^currentcolor$/i.test(value)) {
+      this.#fill = "#000000";
+      return;
+    }
+    if (modernColor.test(value)) {
+      this.#fill = value;
+      return;
+    }
+    const c = Bun.color(value.toLowerCase(), "{rgba}");
     if (!c) return;
     const h = (n: number) => n.toString(16).padStart(2, "0");
     this.#fill = c.a === 1 ? `#${h(c.r)}${h(c.g)}${h(c.b)}` : `rgba(${c.r}, ${c.g}, ${c.b}, ${c.a})`;
@@ -84,7 +95,7 @@ Object.assign(globalThis, {
     }
   },
   DOMParser,
-  CSS: { supports: (_: string, value: string) => !/\bvar\(/i.test(value) && (/^currentcolor$/i.test(value) || Bun.color(value, "css") !== null) },
+  CSS: { supports: (_: string, value: string) => !/\bvar\(/i.test(value) && (/^currentcolor$/i.test(value) || modernColor.test(value) || Bun.color(value.toLowerCase(), "css") !== null) },
   document: {
     createElement(tag: string) {
       if (tag === "canvas") return { getContext: () => new Context() };
