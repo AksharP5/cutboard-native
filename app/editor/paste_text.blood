@@ -1,0 +1,261 @@
+/// Text from the clipboard as a text element or one for each line, and going from the one to the other afterwards.
+/// Port of `addTextFromPaste` and what follows it in `components/App.clipboard.ts`.
+namespace editor
+
+/// The last text pasted, for the button in the message about it.
+pub enum PastedText {
+    /// The one element; the button splits it.
+    Single { id: str }
+    /// One element for each line, and the element the text makes when it isn't split.
+    Lines { ids: Vec<str>, whole: model.Element }
+}
+
+/// What `ToastAction.command` says for a pasted text.
+pub const SPLIT_PASTED_TEXT: str = "splitPastedText"
+pub const JOIN_PASTED_TEXT: str = "joinPastedText"
+
+/// `addTextFromPaste`: centered at the pointer. Text wider than the view, or than text gets by typing, wraps.
+pub fn paste_text(mut e: Editor, given: str, is_plain_paste: bool) {
+    let content = model.js_trim(model.normalize_text(given))
+    if content == "" { return }
+    let is_phone = e.ui.form_factor is .Phone
+    let as_lines = !is_plain_paste && !is_phone && e.state.split_on_paste
+    let offsets = text_viewport_offsets(e, .None)
+    let pasted = paste_within(mut e, content, as_lines, offsets)
+    if e.ui.panels.stats.is_some() {
+        let beside = text_viewport_offsets(e, .Some(common_box(pasted.elements)))
+        if beside != offsets { pasted = paste_within(mut e, content, as_lines, beside) }
+    }
+    let Laid { elements, whole } = move pasted
+    let ids = [x.id.clone() for x in elements]
+    let has_lines = elements.len() == 1 && text_lines(mut e.fonts, elements[0]).len() > 1
+    e.insert_new_elements(move elements)
+    e.store.schedule_capture()
+    e.select_only(ids)
+    if is_plain_paste || is_phone { return }
+    if ids.len() > 1 {
+        offer(mut e, "toast.pastedAsTextElements", "toast.pasteAsSingleText", JOIN_PASTED_TEXT)
+        e.clipboard.pasted_text = .Some(.Lines { ids: move ids, whole: move whole })
+    } else if has_lines {
+        offer(mut e, "toast.pastedAsSingleText", "toast.splitIntoTextElements", SPLIT_PASTED_TEXT)
+        e.clipboard.pasted_text = .Some(.Single { id: ids[0].clone() })
+    }
+}
+
+/// `showPasteToast`.
+priv fn offer(mut e: Editor, message: str, label: str, command: str) {
+    let action = model.ToastAction { label: label.clone(), command: command.clone() }
+    e.toast(model.Toast { message: message.clone(), duration: .Some(8000.0), action: .Some(move action) })
+}
+
+/// Elements that aren't in the scene yet, and the one text they are the lines of.
+priv struct Laid { elements: Vec<model.Element>, whole: model.Element }
+
+/// `createTextElements`, then moved to where all of a wrapped text is in view.
+priv fn paste_within(mut e: Editor, content: str, as_lines: bool, offsets: model.Offsets) -> Laid {
+    let at = e.state.to_scene(e.pointers.position.x, e.pointers.position.y)
+    let laid = lay_out_paste(mut e, content, as_lines, at, max_text_width(e, offsets))
+    if laid.elements.all({ x => x.auto_resize }) { return laid }
+    let .Some(view) = e.scroll_bounds_into_view(common_box(laid.elements), offsets) else { return laid }
+    let dx = view.scroll_x - e.state.scroll_x
+    let dy = view.scroll_y - e.state.scroll_y
+    for i in 0..laid.elements.len() { move_text(mut e, mut laid.elements[i], laid.elements[i].x + dx, laid.elements[i].y + dy) }
+    laid
+}
+
+/// Moves a text to a place, and into the frame at its middle there.
+priv fn move_text(mut e: Editor, mut text: model.Element, x: f64, y: f64) {
+    let frame = e.frame_id_at(geo.pt(x + text.width / 2.0, y + text.height / 2.0))
+    let _ = model.mutate_element(mut text, model.ElementUpdate { x: .Some(x), y: .Some(y), frame_id: .Some(move frame) }, mut e.scene.env)
+}
+
+priv fn Editor.frame_id_at(mut e: Editor, p: geo.Point) -> Option<str> {
+    if e.get_top_layer_frame_at(p) is .Some(f) { .Some(e.scene.elements[f].id.clone()) } else { .None }
+}
+
+priv fn lay_out_paste(mut e: Editor, content: str, as_lines: bool, at: geo.Point, max_width: f64) -> Laid {
+    let opts = e.styled_element(.Text, at)
+    opts.roundness = .None
+    opts.font_size = e.state.current_item_font_size
+    opts.font_family = e.state.current_item_font_family.clone()
+    opts.text_align = e.state.current_item_text_align
+    opts.line_height = model.get_line_height(opts.font_family)
+    opts.original_text = content.clone()
+    opts.text = content.clone()
+    let font = e.fonts.font(opts.font_family, opts.font_size)
+    if typeface.measure_text(mut e.fonts, content, font, opts.line_height).width > max_width {
+        opts.text = typeface.wrap_text(mut e.fonts, content, font, max_width)
+        opts.auto_resize = false
+    }
+    let size = typeface.measure_text(mut e.fonts, opts.text, font, opts.line_height)
+    opts.frame_id = e.frame_id_at(at)
+    let anchor = model.get_text_anchor_ratios(opts.text_align, opts.vertical_align)
+    opts.x = at.x + size.width * (anchor.x - 0.5)
+    opts.y = at.y - size.height / 2.0
+    let whole = shape.new_text_element(move opts, mut e.scene.env, mut e.fonts)
+    if as_lines {
+        if lay_out_text_lines(mut e, whole) is .Some(lines) {
+            // The lines take less room than the text, with its blank lines, does.
+            let b = common_box(lines)
+            let centered = whole.clone()
+            centered.x = whole.x + at.x - (b.x1 + b.x2) / 2.0
+            centered.y = whole.y + at.y - (b.y1 + b.y2) / 2.0
+            return Laid { elements: lay_out_text_lines(mut e, centered) ?? lines, whole: move whole }
+        }
+    }
+    Laid { elements: [whole.clone()], whole: move whole }
+}
+
+priv fn common_box(elements: Vec<model.Element>) -> geo.Bounds {
+    let nothing = model.Scene.new([])
+    let all = geo.Bounds.EMPTY
+    for x in elements {
+        let b = shape.get_element_bounds(x, nothing)
+        all = geo.Bounds { x1: geo.js.min(all.x1, b.x1), y1: geo.js.min(all.y1, b.y1), x2: geo.js.max(all.x2, b.x2), y2: geo.js.max(all.y2, b.y2) }
+    }
+    all
+}
+
+/// `layoutTextLines`: a text element for each line that isn't blank, where the line was across, half a line apart.
+/// `.None` for a text of one line.
+priv fn lay_out_text_lines(mut e: Editor, text: model.Element) -> Option<Vec<model.Element>> {
+    let lines = text_lines(mut e.fonts, text)
+    if lines.len() < 2 { return .None }
+    let font = e.fonts.font(text.font_family, text.font_size)
+    let gap = typeface.get_line_height_in_px(text.font_size, text.line_height) / 2.0
+    let anchor = model.get_text_anchor_ratios(text.text_align, text.vertical_align)
+    let x = text.x + text.width * anchor.x
+    let y = text.y
+    let out: Vec<model.Element> = []
+    for line in move lines {
+        let size = typeface.measure_text(mut e.fonts, line.text, font, text.line_height)
+        let opts = model.Element {
+            ty: .Text
+            x
+            y: y + size.height * anchor.y
+            stroke_color: text.stroke_color.clone()
+            background_color: text.background_color.clone()
+            fill_style: text.fill_style
+            stroke_width: text.stroke_width
+            stroke_style: text.stroke_style
+            roughness: text.roughness
+            roundness: text.roundness
+            opacity: text.opacity
+            group_ids: text.group_ids.clone()
+            frame_id: e.frame_id_at(geo.pt(x + size.width * (0.5 - anchor.x), y + size.height / 2.0))
+            locked: text.locked
+            font_size: text.font_size
+            font_family: text.font_family.clone()
+            text_align: text.text_align
+            vertical_align: text.vertical_align
+            line_height: text.line_height
+            auto_resize: !line.text.contains("\n")
+            text: line.text.clone()
+            original_text: line.original.clone()
+        }
+        out.push(shape.new_text_element(move opts, mut e.scene.env, mut e.fonts))
+        y += size.height + gap
+    }
+    .Some(move out)
+}
+
+/// A line of a text as it was typed, and as it is wrapped.
+priv struct TextLine { original: str, text: str }
+
+/// `getTextLines`: the lines that aren't blank. The rows a line takes are told by their characters, because wrapping
+/// drops nothing but white space.
+priv fn text_lines(mut fonts: typeface.Fonts, x: model.Element) -> Vec<TextLine> {
+    let font = fonts.font(x.font_family, x.font_size)
+    let rows = [row.clone() for row in x.text.split("\n")]
+    let next: u64 = 0
+    let out: Vec<TextLine> = []
+    for line in x.original_text.split("\n") {
+        let length = letter_count(mut fonts, line, font)
+        let text = if next < rows.len() { rows[next].clone() } else { "" }
+        next += 1
+        while next < rows.len() && letter_count(mut fonts, text, font) < length {
+            text.push("\n")
+            text.push(rows[next])
+            next += 1
+        }
+        if length > 0 { out.push(TextLine { original: js_trim_end(line), text: js_trim_end(text) }) }
+    }
+    out
+}
+
+/// UTF-16 units without white space, composed the way wrapping composes them.
+priv fn letter_count(mut fonts: typeface.Fonts, text: str, font: typeface.Font) -> u64 {
+    let count: u64 = 0
+    for c in typeface.wrap_text(mut fonts, text, font, 1e300).chars() {
+        if !model.is_js_space(c) { count += if c > 0xFFFF { 2 } else { 1 } }
+    }
+    count
+}
+
+priv fn js_trim_end(text: str) -> str {
+    let trimmed = model.js_trim("x$text")
+    trimmed[1..trimmed.len()].clone()
+}
+
+/// The button of the message about a pasted text: has the text the other way, now and from now on.
+pub fn change_pasted_text(mut e: Editor, command: str) {
+    let pasted = std.mem.take(mut e.clipboard.pasted_text)
+    e.state.toast = .None
+    e.request(.FocusCanvas)
+    let .Some(text) = move pasted else { return }
+    e.state.split_on_paste = command == SPLIT_PASTED_TEXT
+    match move text {
+        .Single { id } => split_text(mut e, id)
+        .Lines { ids, whole } => join_text_lines(mut e, ids, move whole)
+    }
+}
+
+/// `splitTextIntoLines`.
+priv fn split_text(mut e: Editor, id: str) {
+    let .Some(i) = e.free_text(id) else { return }
+    let text = e.scene.elements[i].clone()
+    if lay_out_text_lines(mut e, text) is .Some(lines) { replace_texts(mut e, [i], lines) }
+}
+
+/// A text that is still there and labels nothing.
+priv fn Editor.free_text(e: Editor, id: str) -> Option<u64> {
+    let .Some(i) = e.scene.position(id) else { return .None }
+    let x = e.scene.elements[i]
+    if x.is_deleted || !(x.ty is .Text) || (x.container_id ?? "") != "" { .None } else { .Some(i) }
+}
+
+/// `replaceTextLines`: at the top of the first line, as aligned.
+priv fn join_text_lines(mut e: Editor, ids: [str], move whole: model.Element) {
+    let lines: Vec<u64> = []
+    for id in ids { lines.push(e.free_text(id) ?? { return }) }
+    let first = e.scene.elements[lines[0]]
+    let anchor = model.get_text_anchor_ratios(first.text_align, first.vertical_align)
+    let x = first.x + (first.width - whole.width) * anchor.x
+    let y = first.y
+    let joined = move whole
+    move_text(mut e, mut joined, x, y)
+    replace_texts(mut e, lines, [move joined])
+}
+
+/// `replaceTextElements`: in the place of the first in the order, though a text in another frame joins its children.
+priv fn replace_texts(mut e: Editor, previous: [u64], move next: Vec<model.Element>) {
+    let frame = e.scene.elements[previous[0]].frame_id.clone()
+    shape.fix_bindings_after_deletion(mut e.scene, previous)
+    for i in previous { let _ = e.scene.mutate(i, model.ElementUpdate { is_deleted: .Some(true) }) }
+    let ids = [x.id.clone() for x in next]
+    let in_place: Vec<model.Element> = []
+    let elsewhere: Vec<model.Element> = []
+    for x in move next {
+        if x.frame_id.is_none() || x.frame_id == frame { in_place.push(move x) } else { elsewhere.push(move x) }
+    }
+    e.scene.insert_elements_at_index(move in_place, .Some(previous[0]))
+    e.insert_new_elements(move elsewhere)
+    e.store.schedule_capture()
+    e.select_only(ids)
+}
+
+/// Selects these elements and changes nothing else (`makeNextSelectedElementIds`).
+priv fn Editor.select_only(mut e: Editor, ids: [str]) {
+    e.state.selected_element_ids.clear()
+    for id in ids { e.state.selected_element_ids.insert(id.clone()) }
+}

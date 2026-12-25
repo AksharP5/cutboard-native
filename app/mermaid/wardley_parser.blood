@@ -1,0 +1,356 @@
+/// What a Wardley map says, and reading its text. Port of Pele's `diagrams/wardley/parser.ts`, `model.ts` and `builder.ts`.
+namespace mermaid
+
+/// A component. `x` is its evolution and `y` its visibility, from 0 to 100. `kind` is `anchor`, `component` or `pipeline-component`, and
+/// `strategy` is empty without one.
+struct WardleyNode {
+    id: str
+    label: str
+    x: f64
+    y: f64
+    kind: str
+    label_x: Option<f64> = .None
+    label_y: Option<f64> = .None
+    in_pipeline: bool = false
+    has_pipeline: bool = false
+    inertia: bool = false
+    strategy: str = ""
+}
+
+/// `forward` and `backward` are the ends that have an arrow.
+struct WardleyLink { source: str, target: str, dashed: bool, label: str, forward: bool, backward: bool }
+
+struct WardleyTrend { node: str, x: f64, y: f64 }
+
+struct WardleyPipeline { node: str, parts: Vec<str> = [] }
+
+struct WardleyAnnotation { number: f64, x: f64, y: f64, text: str }
+
+/// A note, or a force that speeds up or slows down.
+struct WardleyMark { text: str, x: f64, y: f64 }
+
+struct WardleyDb {
+    heading: Heading = Heading {}
+    nodes: Vec<WardleyNode> = []
+    links: Vec<WardleyLink> = []
+    trends: Vec<WardleyTrend> = []
+    pipelines: Vec<WardleyPipeline> = []
+    annotations: Vec<WardleyAnnotation> = []
+    annotations_box: Option<(f64, f64)> = .None
+    notes: Vec<WardleyMark> = []
+    accelerators: Vec<WardleyMark> = []
+    deaccelerators: Vec<WardleyMark> = []
+    stages: Vec<str> = []
+    /// The right edge of each stage, from 0 to 1.
+    boundaries: Vec<f64> = []
+    size: Option<(f64, f64)> = .None
+}
+
+fn WardleyDb.find(db: WardleyDb, id: str) -> u64 {
+    for i in 0..db.nodes.len() { if db.nodes[i].id == id { return i } }
+    NONE
+}
+
+/// A node added again keeps its label offsets unless the new one sets them.
+fn WardleyDb.add(mut db: WardleyDb, move node: WardleyNode) {
+    let i = db.find(node.id)
+    if i == NONE {
+        db.nodes.push(node)
+        return
+    }
+    let old = db.nodes[i].clone()
+    if node.label_x is .None { node.label_x = old.label_x }
+    if node.label_y is .None { node.label_y = old.label_y }
+    node.in_pipeline = old.in_pipeline
+    node.has_pipeline = old.has_pipeline
+    db.nodes[i] = node
+}
+
+/// A name is a node's id, or else the label of the first node that has it. Components of a pipeline have ids like `Parent_Child` and are linked
+/// by their label.
+fn WardleyDb.resolve(db: WardleyDb, name: str) -> str {
+    if db.find(name) != NONE { return name[..].clone() }
+    for node in db.nodes { if node.label == name { return node.id.clone() } }
+    name[..].clone()
+}
+
+const RE_WARDLEY_NAME: str = "(?!title\\s|accTitle|accDescr)[A-Za-z](?:[A-Za-z0-9_()&]|-(?!>))*(?:[ \\t]+[A-Za-z(](?:[A-Za-z0-9_()&]|-(?!>))*)*"
+
+priv fn wardley_terminals() -> Vec<Terminal> {
+    let out: Vec<Terminal> = []
+    for sign in ["[", ",", "]", "@", "/", "(", ")"] { out.push(literal_terminal(sign)) }
+    out.append_move([literal_terminal("-", "ARROW LINK_ARROW YAML"), literal_terminal("{"), literal_terminal("}"), terminal("WARDLEY_NUMBER", "[0-9]+\\.[0-9]+", "0123456789"), terminal("ARROW", "->", "-")])
+    out.append_move([terminal("LINK_PORT", "\\+<>|\\+>|\\+<", "+"), terminal("LINK_ARROW", "-->|-\\.->|>|\\+'[^']*'<>|\\+'[^']*'<|\\+'[^']*'>", "->+"), terminal("LINK_LABEL", ";[^\\n\\r]+", ";")])
+    out.append_move([terminal("STRATEGY", "build|buy|outsource|market", "bom"), terminal("KW_WARDLEY", "wardley-beta", "w")])
+    for word in ["SIZE", "EVOLUTION", "ANCHOR", "COMPONENT", "LABEL", "INERTIA", "EVOLVE", "PIPELINE", "NOTE", "ANNOTATIONS", "ANNOTATION", "ACCELERATOR", "DEACCELERATOR"] {
+        let text = std.text.lower(word)
+        out.push(terminal("KW_$word", text, text[..1]))
+    }
+    out.append_move([terminal("NAME_WITH_SPACES", RE_WARDLEY_NAME), hidden_terminal("WS", "[ \\t]+", "\t ")])
+    out.append_move(acc_terminals())
+    out.append_move([title_terminal(), terminal("INT", "0|[1-9][0-9]*(?!\\.)", "0123456789"), string_terminal(), terminal("ID", "[\\w]([-\\w]*\\w)?"), newline_terminal()])
+    out.append_move(hidden_terminals())
+    out
+}
+
+struct WardleyComponent { name: str, visibility: f64 = 0.0, evolution: f64 = 0.0, label_x: Option<f64> = .None, label_y: Option<f64> = .None, strategy: str = "", inertia: bool = false }
+
+/// The statements in the order that they are played, whatever their order in the text.
+struct WardleyText {
+    heading: Heading = Heading {}
+    size: Option<(f64, f64)> = .None
+    stages: Vec<str> = []
+    boundaries: Vec<f64> = []
+    anchors: Vec<WardleyComponent> = []
+    components: Vec<WardleyComponent> = []
+    notes: Vec<WardleyMark> = []
+    pipelines: Vec<(str, Vec<WardleyComponent>)> = []
+    links: Vec<WardleyLink> = []
+    evolves: Vec<(str, f64)> = []
+    annotations: Vec<(f64, f64)> = []
+    annotation: Vec<WardleyAnnotation> = []
+    accelerators: Vec<WardleyMark> = []
+    deaccelerators: Vec<WardleyMark> = []
+}
+
+fn Lexemes.wardley_name(mut r: Lexemes) -> str fails { Fault } {
+    if r.sees("STRING") { return string_value(r.take()) }
+    if r.name() is "ID" | "NAME_WITH_SPACES" { return r.take() }
+    fail r.wrong("a name")
+}
+
+fn Lexemes.number_of(mut r: Lexemes, name: str) -> f64 fails { Fault } { to_number(r.expect(name)?) }
+
+fn Lexemes.coordinate(mut r: Lexemes) -> f64 fails { Fault } { if r.sees("WARDLEY_NUMBER") { to_number(r.take()) } else { r.number_of("INT")? } }
+
+/// Two numbers in brackets: both of the type `name`, or of either type without one.
+fn Lexemes.wardley_pair(mut r: Lexemes, name: str) -> (f64, f64) fails { Fault } {
+    r.expect("[")?
+    let first = if name.is_empty() { r.coordinate()? } else { r.number_of(name)? }
+    r.expect(",")?
+    let second = if name.is_empty() { r.coordinate()? } else { r.number_of(name)? }
+    r.expect("]")?
+    (first, second)
+}
+
+fn Lexemes.wardley_label(mut r: Lexemes, mut c: WardleyComponent) fails { Fault } {
+    if !r.eat("KW_LABEL") { return }
+    r.expect("[")?
+    let left = r.eat("-")
+    let x = r.number_of("INT")?
+    r.expect(",")?
+    let up = r.eat("-")
+    let y = r.number_of("INT")?
+    r.expect("]")?
+    c.label_x = .Some(if left { -x } else { x })
+    c.label_y = .Some(if up { -y } else { y })
+}
+
+fn Lexemes.wardley_stage(mut r: Lexemes, mut t: WardleyText) fails { Fault } {
+    let name = trim(r.wardley_name()?)
+    if r.eat("@") { t.boundaries.push(r.number_of("WARDLEY_NUMBER")?) }
+    if r.eat("/") {
+        let second = r.wardley_name()?
+        if !second.is_empty() { name = "$name / ${trim(second)}" }
+    }
+    t.stages.push(name)
+}
+
+fn Lexemes.wardley_component(mut r: Lexemes) -> WardleyComponent fails { Fault } {
+    let c = WardleyComponent { name: r.wardley_name()? }
+    let (visibility, evolution) = r.wardley_pair("WARDLEY_NUMBER")?
+    c.visibility = visibility
+    c.evolution = evolution
+    r.wardley_label(mut c)?
+    if r.sees("(") && r.name(1) == "STRATEGY" {
+        r.i += 1
+        c.strategy = r.take()
+        r.expect(")")?
+    }
+    if r.eat("KW_INERTIA") {
+        c.inertia = true
+    } else if r.eat("(") {
+        r.expect("KW_INERTIA")?
+        r.expect(")")?
+        c.inertia = true
+    }
+    c
+}
+
+fn Lexemes.wardley_pipeline(mut r: Lexemes) -> (str, Vec<WardleyComponent>) fails { Fault } {
+    let parent = r.wardley_name()?
+    r.expect("{")?
+    r.expect("NEWLINE")?
+    r.newlines()
+    let parts: Vec<WardleyComponent> = []
+    while true {
+        r.expect("KW_COMPONENT")?
+        let c = WardleyComponent { name: r.wardley_name()? }
+        r.expect("[")?
+        c.evolution = r.number_of("WARDLEY_NUMBER")?
+        r.expect("]")?
+        r.wardley_label(mut c)?
+        r.end_of_line()?
+        parts.push(c)
+        if !r.sees("KW_COMPONENT") { break }
+    }
+    r.expect("}")?
+    (parent, parts)
+}
+
+priv fn arrow_label(arrow: str) -> Option<str> {
+    let end = index_of(arrow, "'", 2)
+    if at(arrow, 1) == '\'' && end >= 0 { .Some(arrow[2..end.to_u64()].clone()) } else { .None }
+}
+
+fn Lexemes.wardley_link(mut r: Lexemes) -> WardleyLink fails { Fault } {
+    if !(r.name() is "STRING" | "ID" | "NAME_WITH_SPACES") { fail r.wrong("a statement") }
+    let source = r.wardley_name()?
+    let flow = if r.sees("LINK_PORT") { r.take() } else { "" }
+    let arrow = if r.name() is "LINK_ARROW" | "ARROW" { r.take() } else { "" }
+    let target = r.wardley_name()?
+    let to_port = if r.sees("LINK_PORT") { r.take() } else { "" }
+    let label = if r.sees("LINK_LABEL") { trim(r.take()[1..]) } else { "" }
+    if flow.is_empty() { flow = to_port }
+    if arrow.starts_with("+") {
+        if arrow_label(arrow) is .Some(own) { label = own.clone() }
+        if flow.is_empty() { flow = if arrow.contains("<>") { "<>" } else if arrow.contains("<") { "<" } else { ">" } }
+    }
+    WardleyLink { source, target, dashed: arrow.contains("-.->") || arrow.contains(".-."), label, forward: flow.contains(">"), backward: flow.contains("<") }
+}
+
+/// Reads one statement, up to its end of line.
+fn Lexemes.wardley_statement(mut r: Lexemes, mut t: WardleyText) fails { Fault } {
+    let word = r.name()
+    if !word.starts_with("KW_") || word == "KW_LABEL" || word == "KW_INERTIA" || word == "KW_WARDLEY" {
+        t.links.push(r.wardley_link()?)
+        return
+    }
+    r.i += 1
+    match word {
+        "KW_SIZE" => t.size = .Some(r.wardley_pair("INT")?)
+        "KW_EVOLUTION" => {
+            t.stages = []
+            t.boundaries = []
+            r.wardley_stage(mut t)?
+            r.expect("ARROW")?
+            r.wardley_stage(mut t)?
+            while r.eat("ARROW") { r.wardley_stage(mut t)? }
+        }
+        "KW_ANCHOR" => {
+            let name = r.wardley_name()?
+            let (visibility, evolution) = r.wardley_pair("WARDLEY_NUMBER")?
+            t.anchors.push(WardleyComponent { name, visibility, evolution })
+        }
+        "KW_COMPONENT" => t.components.push(r.wardley_component()?)
+        "KW_EVOLVE" => {
+            let name = r.wardley_name()?
+            t.evolves.push((name, r.number_of("WARDLEY_NUMBER")?))
+        }
+        "KW_PIPELINE" => t.pipelines.push(r.wardley_pipeline()?)
+        "KW_NOTE" => {
+            let text = string_value(r.expect("STRING")?)
+            let (y, x) = r.wardley_pair("WARDLEY_NUMBER")?
+            t.notes.push(WardleyMark { text, x, y })
+        }
+        "KW_ANNOTATIONS" => t.annotations.push(r.wardley_pair("")?)
+        "KW_ANNOTATION" => {
+            let number = r.number_of("INT")?
+            r.expect(",")?
+            let (y, x) = r.wardley_pair("")?
+            t.annotation.push(WardleyAnnotation { number, x, y, text: string_value(r.expect("STRING")?) })
+        }
+        _ => {
+            let name = r.wardley_name()?
+            let (y, x) = r.wardley_pair("WARDLEY_NUMBER")?
+            let mark = WardleyMark { text: name, x, y }
+            if word == "KW_DEACCELERATOR" { t.deaccelerators.push(mark) } else { t.accelerators.push(mark) }
+        }
+    }
+}
+
+/// Numbers up to 1 are fractions, and larger ones are percentages already.
+priv fn to_percent(value: f64, context: str) -> f64 fails { Fault } {
+    let out = if value <= 1.0 { value * 100.0 } else { value }
+    if out < 0.0 || out > 100.0 { fail plain_fault("$context must be between 0-1 (decimal) or 0-100 (percentage). Received: ${number_text(value)}", .Semantic) }
+    out
+}
+
+priv fn to_place(x: f64, y: f64, context: str) -> (f64, f64) fails { Fault } {
+    let across = to_percent(x, "$context evolution")?
+    (across, to_percent(y, "$context visibility")?)
+}
+
+priv fn placed_marks(marks: [WardleyMark], kind: str) -> Vec<WardleyMark> fails { Fault } {
+    let out: Vec<WardleyMark> = []
+    for m in marks {
+        let (x, y) = to_place(m.x, m.y, "$kind \"${m.text}\"")?
+        out.push(WardleyMark { text: m.text.clone(), x, y })
+    }
+    out
+}
+
+fn WardleyDb.add_pipeline(mut db: WardleyDb, parent: str, parts: [WardleyComponent]) fails { Fault } {
+    let i = db.find(parent)
+    if i == NONE { fail plain_fault("Pipeline \"$parent\" must reference an existing component with coordinates.", .Semantic) }
+    let y = db.nodes[i].y
+    db.nodes[i].has_pipeline = true
+    let pipeline = WardleyPipeline { node: parent[..].clone() }
+    for c in parts {
+        let id = "${parent}_${c.name}"
+        let x = to_percent(c.evolution, "Pipeline component \"${c.name}\" evolution")?
+        db.add(WardleyNode { id: id.clone(), label: c.name.clone(), x, y, kind: "pipeline-component", label_x: c.label_x, label_y: c.label_y })
+        db.nodes[db.find(id)].in_pipeline = true
+        pipeline.parts.push(id)
+    }
+    for k in 0..db.pipelines.len() {
+        if db.pipelines[k].node == parent {
+            db.pipelines[k] = pipeline
+            return
+        }
+    }
+    db.pipelines.push(pipeline)
+}
+
+fn parse_wardley(source: str, title: str) -> WardleyDb fails { Fault } {
+    let r = read_lexemes(source, wardley_terminals())?
+    let t = WardleyText {}
+    r.newlines()
+    r.expect("KW_WARDLEY")?
+    while !r.done() {
+        if r.eat("NEWLINE") { continue }
+        if !r.heading(mut t.heading) { r.wardley_statement(mut t)? }
+        r.end_of_line()?
+    }
+
+    let db = WardleyDb { heading: t.heading.or(title), size: t.size, stages: t.stages.clone(), boundaries: t.boundaries.clone() }
+    for c in t.anchors {
+        let (x, y) = to_place(c.evolution, c.visibility, "Anchor \"${c.name}\"")?
+        db.add(WardleyNode { id: c.name.clone(), label: c.name.clone(), x, y, kind: "anchor" })
+    }
+    for c in t.components {
+        let (x, y) = to_place(c.evolution, c.visibility, "Component \"${c.name}\"")?
+        db.add(WardleyNode { id: c.name.clone(), label: c.name.clone(), x, y, kind: "component", label_x: c.label_x, label_y: c.label_y, inertia: c.inertia, strategy: c.strategy.clone() })
+    }
+    db.notes = placed_marks(t.notes, "Note")?
+    for (parent, parts) in t.pipelines { db.add_pipeline(parent, parts)? }
+    for link in t.links {
+        db.links.push(WardleyLink { source: db.resolve(link.source), target: db.resolve(link.target), dashed: link.dashed, label: link.label.clone(), forward: link.forward, backward: link.backward })
+    }
+    for (name, target) in t.evolves {
+        let i = db.find(name)
+        if i == NONE { continue }
+        let trend = WardleyTrend { node: name.clone(), x: to_percent(target, "Evolve target for \"$name\"")?, y: db.nodes[i].y }
+        let same = NONE
+        for k in 0..db.trends.len() { if db.trends[k].node == name { same = k } }
+        if same == NONE { db.trends.push(trend) } else { db.trends[same] = trend }
+    }
+    if !t.annotations.is_empty() { db.annotations_box = .Some(to_place(t.annotations[0].1, t.annotations[0].0, "Annotations box")?) }
+    for a in t.annotation {
+        let (x, y) = to_place(a.x, a.y, "Annotation ${number_text(a.number)}")?
+        db.annotations.push(WardleyAnnotation { number: a.number, x, y, text: a.text.clone() })
+    }
+    db.accelerators = placed_marks(t.accelerators, "Accelerator")?
+    db.deaccelerators = placed_marks(t.deaccelerators, "Deaccelerator")?
+    db
+}

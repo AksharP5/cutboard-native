@@ -1,0 +1,126 @@
+/// Pictures of the drawing, to save or to copy. Port of `prepareElementsForExport` and `exportCanvas` in
+/// `data/index.ts`; `render` draws them. Drawing takes a while, so the outside does it with what a request holds:
+/// a copy of what was on the canvas when the person asked.
+namespace editor
+
+/// `Request.Export`. A PNG goes through `start_png`, `render.PngExport.step` and `finish_png`; an SVG through `svg`.
+pub struct Export {
+    pub id: u32
+    pub kind: model.ExportFileType
+    pub to: ExportTo
+    pub elements: Vec<model.Element>
+    pub files: model.Files
+    pub state: model.AppState
+    pub options: render.ExportOptions
+    /// The file is written again where it was, whatever its size.
+    pub allows_large: bool = false
+}
+
+pub enum ExportTo {
+    Clipboard
+    /// Without `replaces`, a file that is already there stays, and the answer is `Exists`.
+    File { path: str, replaces: bool }
+}
+
+/// What part of the drawing to export.
+pub struct ExportedElements { pub elements: Vec<model.Element>, pub frame: Option<model.Element> = .None }
+
+/// `prepareElementsForExport`: the selection when there is one and `selected_only`, or all. A single selected frame is
+/// exported with everything that shows in it.
+pub fn Editor.prepare_elements_for_export(mut e: Editor, selected_only: bool) -> ExportedElements {
+    e.live.update(e.scene)
+    if selected_only {
+        let selected = e.selection(model.SelectionOptions { include_bound_text_element: true })
+        if selected.len() == 1 && e.scene.elements[selected[0]].is_frame_like() {
+            let frame = e.scene.elements[selected[0]].clone()
+            let inside = shape.get_elements_overlapping_frame(e.scene, e.live.positions, frame)
+            return ExportedElements { elements: [e.scene.elements[i].clone() for i in inside], frame: .Some(frame) }
+        }
+        if selected.len() > 1 {
+            selected = e.selection(model.SelectionOptions { include_bound_text_element: true, include_elements_in_frames: true })
+        }
+        if selected.len() > 0 { return ExportedElements { elements: [e.scene.elements[i].clone() for i in selected] } }
+    }
+    ExportedElements { elements: [e.scene.elements[i].clone() for i in e.live.positions] }
+}
+
+/// The request for `parts`, with a copy of the files that they show.
+priv fn export_request(e: Editor, id: u32, kind: model.ExportFileType, move to: ExportTo, move parts: ExportedElements) -> Export {
+    let ExportedElements { elements, frame } = move parts
+    let files = model.Files.new()
+    for x in elements {
+        let .Some(file_id) = x.file_id else { continue }
+        if files.has(file_id) { continue }
+        if e.files.get(file_id) is .Some(file) { files.insert(file.to_owned()) }
+    }
+    let options = render.ExportOptions.from_state(e.state)
+    options.frame = move frame
+    options.clock = e.local_time()
+    if to is .Clipboard { options.embeds_scene = false }
+    Export { id, kind, to: move to, elements: move elements, files: move files, state: e.state.clone(), options: move options }
+}
+
+/// Whether there is something to draw.
+pub fn Export.is_empty(x: Export) -> bool { x.elements.is_empty() }
+
+/// Starts drawing a PNG. `TooBig` when it has more pixels than a file, or the clipboard, can take.
+pub fn Export.start_png(x: Export, mut env: model.Env, mut fonts: typeface.Fonts, mut images: render.ImageCache) -> render.PngExport needs { std.tasks.Tasks } fails { render.BadExport } {
+    let options = x.options.clone()
+    let plan = render.plan_export(x.elements, x.state, options, mut env, mut fonts)
+    let (width, height) = plan.pixels()
+    if x.to is .Clipboard {
+        if !render.fits_png_clipboard(width, height) { fail render.BadExport.TooBig }
+    } else if x.allows_large && options.scale != 1.0 && !render.is_png_size_supported(width, height, options.scale, true) {
+        // The scale it was last saved with no longer works for a drawing that grew.
+        options.scale = 1.0
+        plan = render.plan_export(x.elements, x.state, options, mut env, mut fonts)
+    }
+    render.PngExport.new(plan, options, mut fonts, mut images, x.allows_large)?
+}
+
+/// The file, once `step` returned true: with the drawing in it if it is to be opened again.
+pub fn Export.finish_png(x: Export, move drawn: render.PngExport) -> Vec<u8> {
+    let png = drawn.finish()
+    // The elements as they are, not restored: that would change those which can't be drawn.
+    if x.options.embeds_scene { render.add_png_scene(mut png, model.serialize_as_json(x.elements, x.state.clean_for_export(), x.files, model.EXPORT_SOURCE)) }
+    png
+}
+
+/// The markup of an SVG, with the prolog that older programs need when it goes to a file. `font_file` is
+/// `bundled.ttc`.
+pub fn Export.svg(x: Export, mut env: model.Env, mut fonts: typeface.Fonts, font_file: [u8]) -> str {
+    let text = render.export_svg(x.elements, x.state, x.files, x.options, render.SvgOptions {}, mut env, mut fonts, font_file)
+    if x.to is .Clipboard { text } else { "${render.SVG_DOCUMENT_PREAMBLE}$text" }
+}
+
+/// `CopyAsPng` and `CopyAsSvg`: the selection, or the whole drawing.
+pub fn copy_as_image(mut e: Editor, kind: model.ExportFileType) {
+    let is_selection = e.selection(model.SelectionOptions { include_bound_text_element: true, include_elements_in_frames: true }).len() > 0
+    let parts = e.prepare_elements_for_export(true)
+    if parts.elements.is_empty() {
+        e.state.error_message = .Some("alerts.cannotExportEmptyCanvas")
+        return
+    }
+    let id = e.next_id()
+    let is_dark = e.state.export_with_dark_mode
+    let message = message_with(if kind is .Png { "toast.copyToClipboardAsPng" } else { "toast.copyToClipboardAsSvg" }, [
+        ("exportSelection", if is_selection { "@toast.selection" } else { "@toast.canvas" }),
+        ("exportColorScheme", if is_dark { "@buttons.darkMode" } else { "@buttons.lightMode" }),
+    ])
+    e.file_actions.jobs.push(FileJob { id, what: .CopyImage { kind, message } })
+    let request = export_request(e, id, kind, .Clipboard, move parts)
+    e.request(.Export(move request))
+}
+
+/// The answer to a copy as a picture.
+priv fn finish_copied_image(mut e: Editor, kind: model.ExportFileType, message: str, outcome: FileOutcome) {
+    match outcome {
+        .Done => e.toast(model.Toast { message: message.clone() })
+        .TooBig => {
+            e.state.open_dialog = .Some(.ImageExport { confirm_clipboard_size: true })
+            e.store.schedule(.Never)
+        }
+        .Stopped => {}
+        _ => { e.state.error_message = .Some(if kind is .Png { "alerts.couldNotCopyToClipboard" } else { "errors.copyToSystemClipboardFailed" }) }
+    }
+}

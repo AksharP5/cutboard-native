@@ -64,7 +64,7 @@ const widths: Case[] = [
     await finish(r);
   } },
   { name: "it stops short of a sidebar, by the zoom", setup: { state: { zoom: { value: 2 } } as any }, script: async r => {
-    await r.panels({ sidebar: [900, 0, 1400, 900], stylesPanel: [0, 0, 0, 0] });
+    await r.panels({ sidebar: [900, 0, 1400, 900] });
     await toolClick(r, 40, 100);
     await write(r, "Excalidraw is an opensource virtual collaborative whiteboard");
     await finish(r);
@@ -280,4 +280,10 @@ const outside: Case[] = [
   } },
 ];
 
-export const cases = [...starts, ...indents, ...zooms, ...widths, ...wraps, ...outside];
+/** jsdom shows the styles panel without a size, which our editor cannot know. */
+const withoutPanels = (kase: Case): Case => ({ ...kase, script: async r => {
+  await r.panels({ stylesPanel: [0, 0, 0, 0] });
+  await kase.script(r);
+} });
+
+export const cases = [...starts, ...indents, ...zooms, ...widths.map(withoutPanels), ...wraps, ...outside];
