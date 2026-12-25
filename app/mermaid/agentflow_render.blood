@@ -1,0 +1,265 @@
+/// Draws agentflow diagrams. Port of Pele's `diagrams/agentflow/render.ts`.
+namespace mermaid
+
+/// The room for the three dots that end a collapsed flow.
+const DOTS: f64 = 14.0
+
+/// An edge between a node and a container around it. The layout has no place for it, so it is drawn afterwards, between the node and the
+/// container's border.
+struct HeldEdge { edge: GraphEdge, label: Label, src: u64, dst: u64, route: Vec<f64> = [] }
+
+/// A color of the series as an outline, with a light wash of it inside. A fill the author set replaces the wash and stays opaque.
+priv fn tint(slot: i64, wash: str, style: ResolvedStyle) -> str {
+    let color = series_color(slot)
+    " fill=\"$color\"${if sets_fill(style.shape) { "" } else { " fill-opacity=\"$wash\"" }} stroke=\"$color\"${style.shape}"
+}
+
+priv fn dot(x: f64, y: f64) -> str { "M${num(x - 1.75)},${num(y)}a1.75,1.75 0 1 0 3.5,0a1.75,1.75 0 1 0 -3.5,0Z" }
+
+priv fn view_agent(node: GraphNode, look: Look, wrap: f64, min_width: f64) -> (NodeView, CNode) needs { Widths } {
+    if node.is_group {
+        let (view, c) = view_node(node, look, wrap)
+        c.span = 0.0
+        return (view, c)
+    }
+    let style = resolve_style(node.styles)
+    let base = (if style.bold { STYLE_BOLD } else { 0 }) | (if style.italic { STYLE_ITALIC } else { 0 })
+    let label = layout_label(node.label, node.label_type == LabelType.Markdown, look.face, style.font_size ?? look.size, wrap, base)
+    let wide = geo.js.max(label.width, min_width)
+    if node.shape == "collapsedGroup" {
+        let w = wide + 2.0 * PAD_X
+        let h = label.height + 2.0 * PAD_Y + DOTS
+        return (NodeView { node: node.clone(), style, label, shape: "collapsed", w, h, dy: -DOTS / 2.0 }, CNode { w, h })
+    }
+    let shape = canonical_shape(node.shape)
+    // A diamond grows twice as fast as its label, so it keeps the label's own width.
+    let s = shape_size(shape, if shape == "diam" { label.width } else { wide }, label.height)
+    (NodeView { node: node.clone(), style, label, shape, w: s.w, h: s.h, dy: s.dy }, CNode { w: s.w, h: s.h })
+}
+
+priv fn draw_agent_body(view: NodeView) -> str {
+    let w = view.w
+    let h = view.h
+    if view.shape != "collapsed" {
+        let slot = kind_slot(view.node.kind)
+        return draw_shape(view.shape, w, h, tint(slot, "0.14", view.style), " stroke=\"${series_color(slot)}\"${view.style.line}")
+    }
+    let color = series_color(CONTAINER_SLOT)
+    let line = h / 2.0 - DOTS - 2.0
+    let dots = line + (DOTS + 2.0) / 2.0
+    let out = rounded_box(-w / 2.0, -h / 2.0, w, h, tint(CONTAINER_SLOT, "0.06", view.style))
+    out.push("<path d=\"M${num(-w / 2.0 + 10.0)},${num(line)}H${num(w / 2.0 - 10.0)}\" fill=\"none\" stroke=\"$color\" stroke-dasharray=\"3 3\"${view.style.line}/>")
+    out.push("<path class=\"pele-collapsed-mark\" d=\"${dot(-9.0, dots)}${dot(0.0, dots)}${dot(9.0, dots)}\" fill=\"$color\" stroke=\"none\"/>")
+    out
+}
+
+priv fn holds(nodes: [CNode], group: u64, i: u64) -> bool {
+    if !nodes[group].is_group { return false }
+    let p = nodes[i].parent
+    while p != NONE {
+        if p == group { return true }
+        p = nodes[p].parent
+    }
+    false
+}
+
+/// The way between node `n` and the border of `g` around it on `side`, with sides numbered clockwise from the top.
+priv fn border_route(n: CNode, g: CNode, side: u64, out: bool) -> Vec<f64> {
+    let upright = side & 1 == 0
+    let sign = if side == 0 || side == 3 { -1.0 } else { 1.0 }
+    let nx = if upright { n.x } else { n.x + sign * n.w / 2.0 }
+    let ny = if upright { n.y + sign * n.h / 2.0 } else { n.y }
+    let bx = if upright { n.x } else { g.x + sign * g.w / 2.0 }
+    let by = if upright { g.y + sign * g.h / 2.0 } else { n.y }
+    let axis = if upright { 0.0 } else { 1.0 }
+    if out { [nx, ny, axis, bx, by, axis] } else { [bx, by, axis, nx, ny, axis] }
+}
+
+/// Whether a node other than `i` is in the way.
+priv fn is_blocked(nodes: [CNode], i: u64, r: [f64]) -> bool {
+    for k in 0..nodes.len() {
+        let c = nodes[k]
+        if k != i && !c.is_group && c.x + c.w / 2.0 > geo.js.min(r[0], r[3]) - 1.0 && c.x - c.w / 2.0 < geo.js.max(r[0], r[3]) + 1.0 &&
+            c.y + c.h / 2.0 > geo.js.min(r[1], r[4]) - 1.0 && c.y - c.h / 2.0 < geo.js.max(r[1], r[4]) + 1.0 { return true }
+    }
+    false
+}
+
+/// An edge between a node and a container around it runs straight between the two: out along the flow, or in against it. If another node is in
+/// the way it takes a side instead, and failing that the far end.
+priv fn held_route(nodes: [CNode], src: u64, dst: u64, flow: Dir, careful: bool) -> Vec<f64> {
+    let out = holds(nodes, dst, src)
+    let i = if out { src } else { dst }
+    let g = nodes[if out { dst } else { src }]
+    let end: u64 = match flow {
+        .TB => 2
+        .RL => 3
+        .BT => 0
+        .LR => 1
+    }
+    let first = if out { end } else { end + 2 & 3 }
+    let route = border_route(nodes[i], g, first, out)
+    if !careful || !is_blocked(nodes, i, route) { return route }
+    for turn in [1u64, 3u64, 2u64] {
+        let other = border_route(nodes[i], g, first + turn & 3, out)
+        if !is_blocked(nodes, i, other) { return other }
+    }
+    route
+}
+
+/// The drawn edges, in layers.
+struct AgentEdges { casings: str = "", lines: str = "", labels: str = "" }
+
+fn AgentEdges.put(mut a: AgentEdges, e: GraphEdge, label: Label, path: EdgePath, x: f64, y: f64, fills: [Fill]) {
+    let style = resolve_style(e.styles)
+    let over = over_fills(path.d, [path.ex, path.ey], fills, style.line)
+    if over == .Some("") { a.casings.push(edge_casing(path, "none", e.end_marker, style.line)) }
+    let color = over ?? ""
+    let own = if color.is_empty() { "" } else { " stroke=\"$color\"" }
+    if color.is_empty() { color = if style.stroke.is_empty() { "var(--_l)" } else { esc(style.stroke) } }
+    let dotted = e.stroke == "dotted"
+    let kind = if dotted { "reference" } else if e.end_marker == "arrow_cross" { "failure" } else { "sequence" }
+    a.lines.push("<g class=\"pele-edge pele-edge-$kind\" data-id=\"${esc_text(e.id)}\"$own${style.line}><path d=\"${path.d}\"${if dotted { " stroke-dasharray=\"3 4\"" } else { "" }}/>")
+    a.lines.push("${end_markers(path, "none", e.end_marker, color)}</g>")
+    if label.width > 0.0 { a.labels.push(edge_label_svg(e.id, label, x, y, style.text)) }
+}
+
+/// The direction of the level that node `i` sits in.
+priv fn flow_around(nodes: [CNode], i: u64, root: Dir) -> Dir {
+    let p = nodes[i].parent
+    for _ in 0..10000 {
+        if p == NONE { break }
+        if nodes[p].dir is .Some(d) { return d }
+        p = nodes[p].parent
+    }
+    root
+}
+
+fn render_agentflow(db: FlowDb, config: Conf, look: Look) -> Drawing needs { Widths } {
+    let conf = config.get("agentflow")
+    let graph = build_agent_graph(db, config.get("flowchart").get("curve").text() ?? "")
+    let edge_size = geo.js.round(look.size * 0.875)
+    let wrap = number_option(conf, "wrappingWidth", 120.0)
+    let min_width = number_option(conf, "minNodeWidth", 120.0)
+
+    let index: Map<str, u64> = Map.new()
+    let views: Vec<NodeView> = []
+    let nodes: Vec<CNode> = []
+    for i in 0..graph.nodes.len() {
+        index.insert(graph.nodes[i].id.clone(), i)
+        let (view, c) = view_agent(graph.nodes[i], look, wrap, min_width)
+        c.seq = i.to_f64()
+        views.push(view)
+        nodes.push(c)
+    }
+    for i in 0..views.len() { if !graph.nodes[i].parent.is_empty() { nodes[i].parent = index.lookup(graph.nodes[i].parent) ?? NONE } }
+    let ends: Vec<(u64, u64)> = []
+    for e in graph.edges { ends.push((index.lookup(e.start) ?? NONE, index.lookup(e.end) ?? NONE)) }
+    inherit_crossed_directions(mut nodes, ends)
+
+    let root = direction(db.direction)
+    let edges: Vec<CEdge> = []
+    let labels: Vec<Label> = []
+    let drawn: Vec<GraphEdge> = []
+    let held: Vec<HeldEdge> = []
+    for i in 0..graph.edges.len() {
+        let (src, dst) = ends[i]
+        if src == NONE || dst == NONE { continue }
+        let e = graph.edges[i].clone()
+        let label = layout_label(e.label, e.label_type == LabelType.Markdown, look.face, edge_size, wrap)
+        if holds(nodes, src, dst) || holds(nodes, dst, src) {
+            held.push(HeldEdge { edge: e, label, src, dst })
+            continue
+        }
+        if src == dst {
+            // A self-loop sits beside the node, across the flow, and the node's box grows to hold it.
+            if flows_sideways(nodes, src, root) {
+                nodes[src].h += 2.0 * (LOOP + (if label.height > 0.0 { label.height + 8.0 } else { 0.0 }))
+            } else {
+                nodes[src].w += 2.0 * (LOOP + (if label.width > 0.0 { label.width + 12.0 } else { 0.0 }))
+            }
+        }
+        edges.push(CEdge { src, dst, minlen: e.minlen, label_w: if label.width > 0.0 { label.width + 12.0 } else { 0.0 }, label_h: if label.height > 0.0 { label.height + 4.0 } else { 0.0 } })
+        labels.push(label)
+        drawn.push(e)
+    }
+
+    let layout = compound_layout(mut nodes, mut edges, root, LayeredOptions {
+        node_sep: number_option(conf, "nodeSpacing", 40.0), edge_sep: EDGE_SEP, rank_sep: number_option(conf, "rankSpacing", 48.0), port_sep: 20.0
+    })
+    let title = title_label(db.title, look.face, look.size, 4000.0)
+    let title_height = if title.height > 0.0 { title.height + 12.0 } else { 0.0 }
+    let inner = geo.js.max(layout.width, title.width)
+    shift_layout(mut nodes, mut edges, PAD + (inner - layout.width) / 2.0, PAD + title_height)
+    let width = (inner + 2.0 * PAD).ceil()
+    let height = (layout.height + title_height + 2.0 * PAD).ceil()
+
+    let careful = held.len() * nodes.len() < 2_000_000
+    for i in 0..held.len() {
+        let src = held[i].src
+        let dst = held[i].dst
+        let outer = if holds(nodes, dst, src) { dst } else { src }
+        let route = held_route(nodes, src, dst, nodes[outer].dir ?? flow_around(nodes, outer, root), careful)
+        held[i].route = route
+    }
+
+    let crossings = Crossings { at: Map.new() }
+    for e in edges { crossings.mark(e.route) }
+    for h in held { crossings.mark(h.route) }
+    let clusters = ""
+    let nodes_out = ""
+    let fills: Vec<Fill> = []
+    for i in 0..views.len() {
+        let view = views[i]
+        let c = nodes[i]
+        let classes = class_names(rx("^default\\s?").replace_all(view.node.classes, ""))
+        let id = esc_text(view.node.id)
+        if !c.is_group {
+            nodes_out.push(draw_node(view, c, draw_agent_body(view), "${if view.shape == "collapsed" { "" } else { " pele-kind-${view.node.kind}" }}$classes", id))
+            continue
+        }
+        let left = c.x - c.w / 2.0
+        let top = c.y - c.h / 2.0
+        if paints(view.style.shape) { fills.push(Fill { box: (left, top, c.x + c.w / 2.0, c.y + c.h / 2.0), shape: view.style.shape.clone() }) }
+        let title_x = cluster_title_x(c, view.label.width, crossings, GROUP_PAD)
+        clusters.push("<g class=\"pele-cluster pele-flow$classes\" data-id=\"$id\">${rounded_box(left, top, c.w, c.h, tint(CONTAINER_SLOT, "0.06", view.style))}")
+        clusters.push(label_svg(view.label, title_x, top + 8.0 + view.label.height / 2.0, " class=\"pele-cluster-label\"${ink_fill(view.style, "var(--_m)")}${view.style.text}"))
+        clusters.push("</g>")
+    }
+
+    let out = AgentEdges {}
+    let loops: Vec<u64> = std.Vec.filled(nodes.len(), 0)
+    for i in 0..edges.len() {
+        let src = edges[i].src
+        let dst = edges[i].dst
+        let trim = marker_trim(drawn[i].end_marker)
+        let path = if src == dst {
+            let k = loops[src]
+            loops[src] += 1
+            loop_path(nodes[src], views[src].w, views[src].h, k, flows_sideways(nodes, src, root), LOOP, trim, mut edges[i])
+        } else {
+            let route = edges[i].route.clone()
+            let last = route.len() - 3
+            inset_route(mut route, 0, views[src].shape, views[src].w, views[src].h, nodes[src])
+            inset_route(mut route, last, views[dst].shape, views[dst].w, views[dst].h, nodes[dst])
+            route_path(route, drawn[i].curve, 0.0, trim, 0.0, own_reach(trim))
+        }
+        out.put(drawn[i], labels[i], path, edges[i].label_x, edges[i].label_y, fills)
+    }
+    for h in held {
+        let r = h.route.clone()
+        let leaves = holds(nodes, h.dst, h.src)
+        let i = if leaves { h.src } else { h.dst }
+        inset_route(mut r, if leaves { 0 } else { 3 }, views[i].shape, views[i].w, views[i].h, nodes[i])
+        let trim = marker_trim(h.edge.end_marker)
+        out.put(h.edge, h.label, route_path(r, "linear", 0.0, trim, 0.0, own_reach(trim)), (h.route[0] + h.route[3]) / 2.0, (h.route[1] + h.route[4]) / 2.0, fills)
+    }
+
+    let content = label_svg(title, width / 2.0, PAD + title.height / 2.0, " class=\"pele-title\" font-weight=\"var(--_tw)\"")
+    if !clusters.is_empty() { content.push("<g class=\"pele-clusters\">$clusters</g>") }
+    content.push(casings_svg(out.casings))
+    if !out.lines.is_empty() { content.push("<g class=\"pele-edges\" fill=\"none\" stroke=\"var(--_l)\" stroke-linecap=\"round\">${out.lines}</g>") }
+    if !out.labels.is_empty() { content.push("<g class=\"pele-edge-labels\" font-size=\"${number_text(edge_size)}\">${out.labels}</g>") }
+    content.push("<g class=\"pele-nodes\">$nodes_out</g>")
+    svg_document("agentflow", width, height, look, db.acc, content)
+}

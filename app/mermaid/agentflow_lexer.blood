@@ -1,0 +1,147 @@
+/// Tokens of agentflow diagrams: those of flowcharts, but for fewer kinds of links, blocks of their own, and comments, which are tokens here.
+/// Port of Pele's `diagrams/agentflow/lexer.ts`.
+namespace mermaid
+
+/// The end of a `%%` comment at `q`, or 0 when there is none.
+priv fn comment_end(src: str, q: u64) -> u64 { if starts_at(src, "%%", q) && at(src, q + 2) != '{' { index_or_end(src, "\n", q + 2) } else { 0 } }
+
+fn FlowLexer.agent_keyword(mut l: FlowLexer, src: str, c: u8) -> bool {
+    let p = l.p
+    for (name, kind) in [("agentflow-beta", FlowToken.Graph), ("connector", .Connector), ("style", .Style), ("flow", .Flow), ("global", .Global), ("end", .EndWord)] {
+        if !l.word(src, name) { continue }
+        if kind is .Graph && l.first_graph {
+            l.first_graph = false
+            l.push(.Dir)
+        }
+        let end = p + name.len()
+        l.emit(src, kind, if kind is .Global | .EndWord { skip_blanks(src, end) } else { end })
+        return true
+    }
+    if c is 's' | 'f' | 'g' | 'e' { false } else { l.keyword(src, c) }
+}
+
+fn FlowLexer.agent_link(mut l: FlowLexer, src: str) -> bool {
+    if at(src, l.past_space(src, l.p)) != '-' { return false }
+    for pattern in [l.link.clone(), l.dotted_link.clone()] {
+        let e = pattern.end_at(src, l.p)
+        if e >= 0 {
+            l.emit(src, .Link, e.to_u64())
+            return true
+        }
+    }
+    let e = l.start_link.end_at(src, l.p)
+    if e < 0 { return false }
+    l.open(src, .EdgeText, .StartLink, e.to_u64() - l.p)
+    true
+}
+
+fn FlowLexer.agent_space(mut l: FlowLexer, src: str) {
+    let comment = comment_end(src, skip_blanks(src, l.p))
+    if comment > 0 && is_blank(at(src, l.p)) {
+        l.emit(src, .Comment, comment)
+        return
+    }
+    let e = l.p
+    while at(src, e) == '\n' || at(src, e) == '\r' && at(src, e + 1) == '\n' { e += if at(src, e) == '\n' { 1 } else { 2 } }
+    if e > l.p { l.emit(src, .Newline, e) } else { l.emit(src, .Space, l.p + space_len(src, l.p)) }
+}
+
+fn FlowLexer.agent_initial(mut l: FlowLexer, src: str, c: u8) -> bool {
+    if c == '"' {
+        l.quote(src)
+        return true
+    }
+    if l.agent_keyword(src, c) || l.direction(src) || l.link_id(src, c) { return true }
+    match c {
+        '-' => if !l.agent_link(src) && !l.node_string(src) { l.emit(src, .Minus, l.p + 1) }
+        '<' => l.emit(src, .TagStart, l.p + 1)
+        '=' | '~' => return false
+        'x' | 'o' | '.' | 's' | 'f' | 'g' | 'e' => return l.node_string(src)
+        '%' => {
+            let e = comment_end(src, l.p)
+            if e == 0 { return l.node_string(src) }
+            l.emit(src, .Comment, e)
+        }
+        _ => {
+            if !is_space(src, l.p) { return l.initial(src, c) }
+            if !l.agent_link(src) { l.agent_space(src) }
+        }
+    }
+    true
+}
+
+/// The text on an edge, up to the rest of its arrow.
+fn FlowLexer.agent_edge_text(mut l: FlowLexer, src: str, c: u8) -> bool {
+    if c == '"' {
+        l.quote(src)
+        return true
+    }
+    let e = l.link.end_at(src, l.p)
+    if e >= 0 {
+        l.close(src, .Link, e.to_u64() - l.p)
+        return true
+    }
+    if starts_at(src, "--", l.p) { return false }
+    let q = l.p + char_len(src, l.p)
+    while q < src.len() && at(src, q) != '"' {
+        if starts_at(src, "--", q) || is_space(src, q) && at(src, l.past_space(src, q)) == '-' && l.link.end_at(src, q) >= 0 { break }
+        q += char_len(src, q)
+    }
+    l.emit(src, .EdgeText, q)
+    true
+}
+
+/// Text in brackets. Comments in it are dropped, and any other `%` ends it.
+fn FlowLexer.agent_text(mut l: FlowLexer, src: str, c: u8) -> bool {
+    if c == '%' {
+        let e = comment_end(src, l.p)
+        if e == 0 { return false }
+        l.p = e
+        return true
+    }
+    if l.state is .Text {
+        if has_byte("\"([{])|}", c) { return l.node_text(src, c) }
+        l.emit_until(src, .Text, "[](){}|\"%")
+        return true
+    }
+    if has_byte("\"([{\\/])}", c) || (c == '?' || c == '=') && at(src, l.p + 1) == ']' { return l.trap_text(src, c) }
+    l.emit_until(src, .Text, "\\[](){}/%")
+    true
+}
+
+fn FlowLexer.agent_ellipse_text(mut l: FlowLexer, src: str, c: u8) -> bool {
+    let comment = comment_end(src, l.p)
+    if comment > 0 {
+        l.p = comment
+        return true
+    }
+    if has_byte("\"([{])}", c) || (c == '-' || c == '/') && at(src, l.p + 1) == ')' { return l.ellipse_text(src, c) }
+    let q = l.p + char_len(src, l.p)
+    while q < src.len() {
+        let ch = at(src, q)
+        if has_byte("\"()[]{}", ch) || (ch == '-' || ch == '/') && at(src, q + 1) == ')' || comment_end(src, q) > 0 { break }
+        q += char_len(src, q)
+    }
+    l.emit(src, .Text, q)
+    true
+}
+
+/// One step in any state; false where no rule matches.
+fn FlowLexer.agent_step(mut l: FlowLexer, src: str, c: u8) -> bool {
+    match l.state {
+        .Initial => l.agent_initial(src, c)
+        .Text | .TrapText => l.agent_text(src, c)
+        .EllipseText => l.agent_ellipse_text(src, c)
+        .EdgeText => l.agent_edge_text(src, c)
+        _ => l.step(src, c)
+    }
+}
+
+priv fn agent_tokens(src: str) -> FlowTokens {
+    let link = rx("\\s*--+[x>]\\s*")
+    let never = rx("(?!)")
+    read_flow_tokens(src, FlowLexer {
+        agent: true, link: link.clone(), start_link: rx("\\s*--\\s*"), dotted_link: rx("\\s*-\\.+-\\s*"), thick_link: link.clone(), thick_start: link.clone()
+        dotted_start: link, invisible_link: never
+    })
+}
