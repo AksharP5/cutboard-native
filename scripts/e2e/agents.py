@@ -339,6 +339,15 @@ def generating(s, agent):
     s.hands.click(1013, 673)
     s.desktop.wait_for(lambda: not ask("get_generations")["jobs"], "stop of the person")
     assert "interrupted" in agent.see()["text"]
+    # What is sent while the page is still opening isn't lost.
+    for wait in range(8):
+        job = ask("generation_begin", frameId=job["frameId"]) | {"frameId": job["frameId"]}
+        agent.page = job["iframe"]["id"]
+        time.sleep(wait * 0.03)
+        ask("generation_partial", jobId=job["jobId"], html=start)
+        s.desktop.wait_for(lambda: "First part" in agent.see()["text"], f"text sent {wait * 30} ms after the start", seconds=5)
+        ask("generation_cancel", jobId=job["jobId"])
+        agent.ask("delete_elements", ids=[agent.page])
     rpc.stdin.close()
     rpc.wait(10)
 

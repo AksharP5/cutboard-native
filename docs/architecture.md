@@ -192,7 +192,7 @@ Each view loads the outer document of `page.blood`, with upstream's iframe in it
 
 `agent.blood` has what an agent asks of a page:
 
-- `Pages.ask` returns a number at once, and `Pages.take_replies` has the answer with that number later. Each page answers one ask at a time, in order, and has 30 seconds.
+- `Pages.ask` returns a number at once, and `Pages.take_replies` has the answer with that number later. Each page answers one ask at a time, in order, and has 25 seconds.
 - While an agent uses a page, all of it is rendered, at its own size or larger, wherever it is and however far the person has zoomed out. Positions are CSS pixels of the page.
 - The events go straight to the page's own web view and never through the window, so the person's pointer, focus and undo steps don't change. A person who clicks into the same page takes over.
 - `inspect` is answered by a second script that runs inside the iframe and talks to the outer document through a `MessagePort`.

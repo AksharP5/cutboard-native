@@ -52,13 +52,15 @@ priv const SCRIPT: str = r#"
   const drawn = () => new Promise((done) => { requestAnimationFrame(() => requestAnimationFrame(done)); setTimeout(done, 200); });
   // The empty document before a page has an event too, so without the script of a page this waits for it a little.
   frame.addEventListener("load", () => { if (port) loaded(); else if (loading) { clearTimeout(loading); loading = setTimeout(loaded, 1000); } });
-  let turn = 0, playing = null, autoplayed = false, unhinted = 0;
+  let turn = 0, playing = null, autoplayed = false, unhinted = 0, written = "";
   const settled = (n, width, height) => {
     if (n !== turn) return;
     if (Math.abs(innerWidth - width) > 1 || Math.abs(innerHeight - height) > 1) { requestAnimationFrame(() => settled(n, width, height)); return; }
     requestAnimationFrame(() => requestAnimationFrame(() => { if (n === turn) say("placed", n); }));
   };
   const post = (data) => frame.contentWindow && frame.contentWindow.postMessage(JSON.stringify(data), "*");
+  // A page that is still loading hears nothing, so it gets all of it again once it is there, and skips what it has.
+  const stream = () => { if (written) frame.contentWindow.postMessage({ type: "excalidraw:diagramToCode:partial", html: written }, "*"); };
   const pick = (index) => { if (!menu.hidden) { menu.hidden = at("cover").hidden = true; menu.textContent = ""; say("picked", index); } };
   const closeMenu = () => pick(-1);
   const aim = (row) => {
@@ -71,6 +73,7 @@ priv const SCRIPT: str = r#"
     if (event.source === frame.contentWindow && event.data === "cutboard" && event.ports.length === 1) {
       port = event.ports[0];
       port.onmessage = (said) => answer(said.data.call, said.data.page);
+      stream();
       loaded();
       return;
     }
@@ -95,6 +98,7 @@ priv const SCRIPT: str = r#"
       playing = null;
       autoplayed = false;
       port = null;
+      written = "";
       clearTimeout(loading);
       loading = setTimeout(loaded, 10000);
       closeMenu();
@@ -141,7 +145,7 @@ priv const SCRIPT: str = r#"
       waiting.set(call, setTimeout(() => answer(call, { address: frame.src, title: "", text: "", controls: [], unreadable: true }), port ? 3000 : 0));
       if (port) port.postMessage(call);
     },
-    partial(html) { frame.contentWindow.postMessage({ type: "excalidraw:diagramToCode:partial", html }, "*"); },
+    partial(html) { written = html; stream(); },
     closeMenu,
     fullscreen() { frame.requestFullscreen().catch(() => say("fullscreen", 0)); },
     leaveFullscreen() { if (document.fullscreenElement) document.exitFullscreen(); },
@@ -189,7 +193,8 @@ pub fn page_script() -> str { SCRIPT.clone() }
 /// Runs in the pages themselves, on WebKit where they can't reach it, and tells the outer document what they show.
 priv const INSPECTOR: str = r#"
 (() => {
-  if (window === top || parent !== top) return;
+  // The iframe has an empty document before it has a page.
+  if (window === top || parent !== top || location.href === "about:blank") return;
   const clip = (text, length) => String(text || "").replace(/\s+/g, " ").trim().slice(0, length);
   const CONTROLS = "a[href], button, input:not([type=hidden]), select, textarea, summary, iframe, video, audio[controls], label, [contenteditable]:not([contenteditable=false]), [onclick], [tabindex]:not([tabindex='-1']), [role=button], [role=link], [role=checkbox], [role=radio], [role=switch], [role=tab], [role=menuitem], [role=option], [role=slider], [role=textbox]";
   const describe = (element) => {
