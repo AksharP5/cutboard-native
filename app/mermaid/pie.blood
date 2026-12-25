@@ -49,7 +49,7 @@ fn parse_pie(source: str, title: str) -> PieDb fails { Fault } {
 }
 
 /// A place at an angle from the top, clockwise, as a path writes it.
-priv fn pie_point(angle: f64, radius: f64) -> str { "${num(angle.sin() * radius)},${num(-angle.cos() * radius)}" }
+priv fn pie_point(angle: f64, radius: f64) -> str { "${num(geo.js.sin(angle) * radius)},${num(-geo.js.cos(angle) * radius)}" }
 
 priv fn pie_ring(r: f64, sweep: u64) -> str {
     "M0,${num(-r)}A${num(r)},${num(r)} 0 1 $sweep 0,${num(r)}A${num(r)},${num(r)} 0 1 $sweep 0,${num(-r)}Z"
@@ -92,19 +92,19 @@ fn PieDb.slices(db: PieDb, shares: [f64], narrow: [bool], inner: f64, position: 
         let text = "${percent_text(shares[i])}%"
         if !narrow[i] {
             let r = PIE_RADIUS * position
-            out.labels.push("<text x=\"${num(mid.sin() * r)}\" y=\"${num(-mid.cos() * r + small * 0.35)}\"${series_ink_fill(look.palette, i.to_i64())}>$text</text>")
+            out.labels.push("<text x=\"${num(geo.js.sin(mid) * r)}\" y=\"${num(-geo.js.cos(mid) * r + small * 0.35)}\"${series_ink_fill(look.palette, i.to_i64())}>$text</text>")
             continue
         }
         let width = text_width(text, small, 0, look.face)
         let turn = mid
         for _ in 0..360 {
-            let (x, y) = (turn.sin() * rim, -turn.cos() * rim)
+            let (x, y) = (geo.js.sin(turn) * rim, -geo.js.cos(turn) * rim)
             let clear = true
             for other in placed { if !((x - other.x).abs() >= (width + other.width) / 2.0 + 2.0 || (y - other.y).abs() >= small + 2.0) { clear = false } }
             if clear { break }
             turn += 2.0 / rim
         }
-        let (x, y) = (turn.sin() * rim, -turn.cos() * rim)
+        let (x, y) = (geo.js.sin(turn) * rim, -geo.js.cos(turn) * rim)
         placed.push(PieLabelSpot { x, y, width })
         out.outside.push("<text x=\"${num(x)}\" y=\"${num(y + small * 0.35)}\">$text</text>")
     }
@@ -141,7 +141,7 @@ fn render_pie(db: PieDb, config: Conf, look: Look) -> Drawing needs { Widths } {
         if !(share * 100.0 >= 1.0 && percent_text(share) != "0") { share = 0.0 }
         shares.push(share)
         // A slice too thin for its percentage gets it outside the rim, which needs a margin.
-        let thin = share != 0.0 && share < 0.5 && 2.0 * PIE_RADIUS * position * (share * std.f64.PI).sin() < text_width("${percent_text(share)}%", small, 0, look.face) + 6.0
+        let thin = share != 0.0 && share < 0.5 && 2.0 * PIE_RADIUS * position * geo.js.sin(share * std.f64.PI) < text_width("${percent_text(share)}%", small, 0, look.face) + 6.0
         if thin { margin = OUTSIDE }
         narrow.push(thin)
     }

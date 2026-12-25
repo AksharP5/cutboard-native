@@ -113,6 +113,7 @@ fn TreemapDrawing.leaf(d: TreemapDrawing, b: TreemapBox) -> str needs { Widths }
 
 fn render_treemap(db: TreemapDb, config: Conf, look: Look) -> Drawing needs { Widths } {
     let conf = config.get("treemap")
+    let pad = bounded_setting(conf, "diagramPadding", 8.0, 0.0, 2000.0)
     let width = geo.js.round(bounded_setting(conf, "nodeWidth", 64.0, 1.0, 400.0) * 10.0)
     let height = geo.js.round(bounded_setting(conf, "nodeHeight", 40.0, 1.0, 400.0) * 10.0)
     let leaves: f64 = 0.0
@@ -124,15 +125,15 @@ fn render_treemap(db: TreemapDb, config: Conf, look: Look) -> Drawing needs { Wi
     let title_height = if title.height > 0.0 { title.height + 8.0 } else { 0.0 }
     let d = TreemapDrawing {
         db: db.clone(), look: look.clone(), layout: layout_treemap(db.nodes, width, height, insets), format: NumberFormat.of(conf.get("valueFormat").text() ?? ",")
-        show_values: !conf.get("showValues").is_false(), left: PAD + geo.js.max(0.0, (title.width - width) / 2.0), top: PAD + title_height
+        show_values: !conf.get("showValues").is_false(), left: pad + geo.js.max(0.0, (title.width - width) / 2.0), top: pad + title_height
     }
     let sections = ""
     let leaf_boxes = ""
     for k in d.layout.placed { if db.nodes[k].leaf { leaf_boxes.push(d.leaf(d.layout.boxes[k])) } else { sections.push(d.section(d.layout.boxes[k])) } }
-    let total_w = std.f64.ceil(geo.js.max(width, title.width) + 2.0 * PAD)
-    let total_h = std.f64.ceil(height + title_height + 2.0 * PAD)
+    let total_w = std.f64.ceil(geo.js.max(width, title.width) + 2.0 * pad)
+    let total_h = std.f64.ceil(height + title_height + 2.0 * pad)
     let content = cat([
-        top_title(title, total_w), group_svg("class=\"pele-sections\" font-size=\"${number_text(geo.js.round(look.size * 0.875))}\"", sections)
+        label_svg(title, total_w / 2.0, pad + title.height / 2.0, " class=\"pele-title\" font-weight=\"var(--_tw)\""), group_svg("class=\"pele-sections\" font-size=\"${number_text(geo.js.round(look.size * 0.875))}\"", sections)
         group_svg("class=\"pele-leaves\" text-anchor=\"middle\" fill=\"var(--_bg)\"", leaf_boxes)
     ])
     svg_document("treemap", total_w, total_h, look, db.heading.acc, content)
