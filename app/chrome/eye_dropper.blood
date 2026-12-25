@@ -1,0 +1,170 @@
+/// Taking a colour from the drawing. Port of `components/EyeDropper.tsx`. The window tells the colour of the canvas
+/// under the pointer: see `Chrome.wants_pixel`.
+namespace chrome
+
+/// Whose colour is picked. `Element` is for the keys that open it without a picker.
+@derive(Copy, Eq, Show) enum EyeFor { Picker(model.Popup), Element(editor.EyeDropper) }
+
+@derive(Copy)
+pub struct EyeDropper {
+    priv target: EyeFor
+    /// Alt opened it, and leaves it open after a pick for as long as it is held.
+    priv keeps_on_alt: bool = false
+    priv at: geo.Point
+    /// The colour of the canvas there, once the window told.
+    priv color: Option<raster.Color> = .None
+    priv is_held: bool = false
+    /// The pointer let go: the next colour told is the one picked.
+    priv is_picking: bool = false
+    priv has_alt: bool = false
+}
+
+priv const PREVIEW: f64 = 34.0
+priv const PREVIEW_GAP: f64 = 7.0
+
+/// Opens or closes it for a picker.
+fn Parts.toggle_eye_dropper(mut p: Parts, mut e: editor.Editor, popup: model.Popup) {
+    if p.eye.is_some() { p.close_eye_dropper(mut e) } else { p.eye = .Some(EyeDropper { target: .Picker(popup), at: e.pointers.position }) }
+}
+
+/// Alt is held.
+fn Parts.hold_eye_dropper(mut p: Parts, mut e: editor.Editor, popup: model.Popup) {
+    let eye = p.eye ?? EyeDropper { target: .Picker(popup), at: e.pointers.position }
+    p.eye = .Some(EyeDropper { keeps_on_alt: true, ..eye })
+}
+
+fn Parts.close_eye_dropper(mut p: Parts, mut e: editor.Editor) {
+    p.eye = .None
+    e.ui.eye_dropper = .None
+}
+
+/// Opens it when the editor asked for it, and closes it when the editor took that back.
+fn Parts.follow_eye_dropper(mut p: Parts, e: editor.Editor) {
+    if e.ui.eye_dropper is .Some(target) {
+        if p.eye is .None { p.eye = .Some(EyeDropper { target: .Element(target), keeps_on_alt: target is .BucketFill, at: e.pointers.position }) }
+    } else if p.eye is .Some(eye) {
+        if eye.target is .Element(_) { p.eye = .None }
+    }
+}
+
+/// `positionAxis`: beside the pointer, on its other side near the edge of the window.
+fn beside_pointer(at: f64, size: f64, room: f64, gap: f64) -> f64 {
+    let to = if at + gap + size > room { at - gap - size } else { at + gap }
+    geo.clamp(to, 0.0, geo.js.max(room - size, 0.0))
+}
+
+/// The disc with the colour, over everything.
+fn describe_eye_dropper(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
+    let eye = p.eye ?? return
+    let color = eye.color ?? return
+    let screen = ui.screen()
+    let is_dark = (color.r.to_f64() * 299.0 + color.g.to_f64() * 587.0 + color.b.to_f64() * 114.0) / 1000.0 < 160.0
+    let edge = if is_dark { raster.Color.WHITE } else { raster.Color.rgb(34, 34, 34) }
+    let x = beside_pointer(eye.at.x, PREVIEW, screen.w, PREVIEW_GAP)
+    let y = beside_pointer(eye.at.y, PREVIEW, screen.h, PREVIEW_GAP)
+    let look = widget.Style { base: widget.Look { fill: color, border: edge }, border_width: 1.0, radii: raster.Radii.all(PREVIEW / 2.0) }
+    let float = widget.Float { x: if ui.is_rtl { screen.w - x } else { x }, y, margin: 0.0, flip: false, z: 10, dismiss: false, focus: false }
+    let shade = widget.Style { base: widget.Look { fill: raster.Color.rgba(73, 73, 73, 124) }, radii: raster.Radii.all(PREVIEW / 2.0) }
+    let _ = ui.float(true, float, widget.Box { key: "eye dropper", w: .Px(PREVIEW), h: .Px(PREVIEW), role: .Image, name: p.t("labels.eyeDropper") }) { ui =>
+        ui.block(pin: .Some(widget.Pin { l: 2.0, t: 2.0, r: -2.0, b: -2.0 }), style: .Some(shade))
+        ui.block(pin: .Some(widget.Pin { l: 0.0, t: 0.0, r: 0.0, b: 0.0 }), style: .Some(look))
+    }
+}
+
+/// Follows the pointer over the whole window while it is open. Whether it took the event.
+fn Parts.eye_dropper_event(mut p: Parts, mut e: editor.Editor, event: editor.Event) -> bool {
+    let eye = p.eye ?? return false
+    match event {
+        .Pointer(x) => {
+            eye.at = geo.pt(x.x, x.y)
+            eye.has_alt = x.mods.alt
+            match x.phase {
+                .Down => { eye.is_held = true }
+                .Up => { eye.is_picking = eye.is_held }
+                .Cancel => { eye.is_held = false }
+                .Move => ()
+            }
+            p.eye = .Some(eye)
+            true
+        }
+        .Key(k) => {
+            if !k.down {
+                if k.key == "Alt" && eye.keeps_on_alt { p.close_eye_dropper(mut e) }
+                return false
+            }
+            if k.key == "Escape" { p.close_eye_dropper(mut e) }
+            k.key == "Escape"
+        }
+        .Focus { gained } => {
+            if !gained { p.close_eye_dropper(mut e) }
+            false
+        }
+        .ContextMenu(_) | .DoubleClick(_) => true
+        _ => false
+    }
+}
+
+/// Where the window should look up the colour of the canvas for `give_pixel`, without the interface over it.
+pub fn Chrome.wants_pixel(c: Chrome) -> Option<geo.Point> { if c.parts.eye is .Some(eye) { .Some(eye.at) } else { .None } }
+
+/// The colour of the canvas where `wants_pixel` asked.
+pub fn Chrome.give_pixel(mut c: Chrome, mut e: editor.Editor, color: raster.Color, now: f64) -> Vec<editor.Request> {
+    c.parts.now = now
+    if c.parts.eye is .Some(eye) {
+        if eye.color != .Some(color) { c.is_behind = true }
+        c.parts.eye = .Some(EyeDropper { color: .Some(color), ..eye })
+        let shown = model.rgb_to_hex(color.r.to_f64(), color.g.to_f64(), color.b.to_f64(), 1.0)
+        let picked = if e.state.theme is .Dark { model.remove_dark_mode_filter(shown) } else { shown }
+        if eye.is_picking { c.parts.take_eye_color(mut e, eye, picked) } else if eye.is_held && eye.color != .Some(color) { try_color(mut e, eye, picked) }
+    }
+    std.mem.take(mut c.parts.requests)
+}
+
+priv fn property_of(eye: EyeDropper) -> Option<shape.ColorProperty> {
+    match eye.target {
+        .Picker(popup) => match popup { .ElementStroke => .Some(.Stroke), .ElementBackground => .Some(.Background), _ => .None }
+        // Alt swaps the two where no picker says which it is.
+        .Element(target) => match target {
+            .Stroke => .Some(if eye.has_alt { .Background } else { .Stroke })
+            .Background => .Some(if eye.has_alt { .Stroke } else { .Background })
+            .BucketFill => .None
+        }
+    }
+}
+
+/// Shows the colour on the selection while the pointer is held, without a step of undo.
+priv fn try_color(mut e: editor.Editor, eye: EyeDropper, color: str) {
+    let property = property_of(eye) ?? return
+    let targets = e.selection(model.SelectionOptions { include_bound_text_element: property is .Stroke })
+    for i in targets {
+        let update = shape.get_color_update(e.scene, i, property, color)
+        let _ = e.scene.mutate(i, move update)
+    }
+    if targets.len() > 0 { e.scene.trigger_update() }
+}
+
+priv fn Parts.take_eye_color(mut p: Parts, mut e: editor.Editor, eye: EyeDropper, color: str) {
+    if eye.keeps_on_alt && eye.has_alt { p.eye = .Some(EyeDropper { is_held: false, is_picking: false, ..eye }) } else { p.close_eye_dropper(mut e) }
+    match eye.target {
+        .Picker(popup) => p.take_color(mut e, popup, color)
+        .Element(target) => {
+            if target is .BucketFill {
+                let _ = p.run(mut e, .ChangeBucketFillBackgroundColor { color: color.clone() })
+                return
+            }
+            // What is drawn next keeps its colours when there are elements to colour.
+            let keeps = e.selection().len() > 0 && e.state.active_tool.ty is .Selection
+            let s = e.state
+            let before = [s.current_item_stroke_color.clone(), s.current_item_background_color.clone(), s.current_item_stickynote_stroke_color.clone(), s.current_item_stickynote_background_color.clone()]
+            let is_stroke = property_of(eye) is .Some(.Stroke)
+            let change = editor.ColorChange { color: .Some(color.clone()) }
+            let _ = p.run(mut e, if is_stroke { .ChangeStrokeColor(move change) } else { .ChangeBackgroundColor(move change) })
+            if keeps {
+                e.state.current_item_stroke_color = before[0].clone()
+                e.state.current_item_background_color = before[1].clone()
+                e.state.current_item_stickynote_stroke_color = before[2].clone()
+                e.state.current_item_stickynote_background_color = before[3].clone()
+            }
+        }
+    }
+}

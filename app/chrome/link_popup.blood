@@ -1,0 +1,105 @@
+/// The link of the selected element over it, to follow, change or remove, and what the link icons on the canvas lead to.
+/// Port of `components/hyperlink/Hyperlink.tsx`.
+namespace chrome
+
+pub struct LinkPopup {
+    /// Whose link is being typed.
+    priv element: Option<str> = .None
+    priv typed: str = ""
+}
+
+priv const LINK_POPUP_MIN_HEIGHT: f64 = 42.0
+priv const LINK_RED: raster.Color = raster.Color { r: 250, g: 82, b: 82, a: 255 }
+
+fn describe_link_popup(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
+    let is_editing = e.state.show_hyperlink_popup is .Editor
+    let selected = e.selection()
+    let of: Option<u64> = if selected.len() == 1 && !(e.state.show_hyperlink_popup is .Hidden) && !e.is_linking() { .Some(selected[0]) } else { .None }
+    p.keep_typed_link(mut e, if is_editing { of } else { .None })
+    describe_link_tooltip(p, e, mut ui)
+    let .Some(at) = e.link_popup_position() else { return }
+    let .Some(i) = of else { return }
+    let id = e.scene.elements[i].id.clone()
+    let link = e.scene.elements[i].link.clone() ?? ""
+    let can_remove = !link.is_empty() && !(e.scene.elements[i].ty is .Embeddable)
+    let is_new = is_editing && p.link_popup.element is .None
+    if is_new {
+        p.link_popup.element = .Some(id.clone())
+        p.link_popup.typed = link.clone()
+    }
+    let x = at.x + e.state.offset_left
+    let look = widget.Style { base: widget.Look { fill: ui.theme.island_bg }, radii: raster.Radii.all(6.0), shadow: .Knob }
+    let b = widget.Box { key: "link popup", w: .Px(editor.LINK_POPUP_WIDTH), min_h: LINK_POPUP_MIN_HEIGHT, pad: widget.Pad.all(editor.LINK_POPUP_PADDING), align: .Center, justify: .Between, style: .Some(look), is_solid: true, pin: .Some(widget.Pin { t: at.y + e.state.offset_top, ..at_left(ui, x) }) }
+    let edit: Option<editor.LinkEdit> = .None
+    let usual = ui.metrics.button
+    ui.metrics.button = 32.0
+    ui.row(b) { ui =>
+        if is_editing {
+            let hint = p.t("labels.link.hint")
+            let clear = widget.Style { base: widget.Look {} }
+            let r = ui.field(hint, mut p.link_popup.typed, key: "link of $id", placeholder: hint.clone(), w: .Px(304.0), h: .Px(24.0), size: 14.4, weight: .Medium, line: 24.0, pad: widget.Pad.xy(8.0, 0.0), style: .Some(clear), select_all: !p.device.is_phone() && !e.ui.is_touch_screen)
+            if is_new { ui.set_focus(r.id, false) }
+            if r.submitted { edit = .Some(.Enter { element: id.clone(), text: p.link_popup.typed.clone() }) }
+        } else if link.is_empty() {
+            ui.row(pad: widget.Pad.xy(8.0, 0.0)) { ui => ui.text(p.t("labels.link.empty"), size: 14.4, weight: .Medium, line: 24.0) }
+        } else {
+            let t = ui.theme
+            let base = widget.Look { ink: t.link }
+            let words = widget.Style { base, hover: .Some(widget.Look { ink: t.link_hover }), press: .Some(widget.Look { ink: t.link_active }), focus: .Some(t.focus_ring(base)), radii: raster.Radii.all(2.0) }
+            let line = widget.Box { name: link.clone(), role: .Link, max_w: 240.0, h: .Px(24.0), pad: widget.Pad.xy(8.0, 0.0), align: .Center, clip: true, style: .Some(words), cursor: .Pointer }
+            let is_followed = ui.control(line, widget.Control {}) { ui => ui.text(link, size: 14.4, weight: .Medium, line: 24.0, ellipsis: true, is_hidden: true) }
+            if is_followed { edit = .Some(.Follow { element: id.clone() }) }
+        }
+        ui.row() { ui =>
+            if !is_editing && bare_button(mut ui, p.t("buttons.edit"), widget.Icon.Freedraw, CLEAR) { edit = .Some(.Edit) }
+            if bare_button(mut ui, p.t("labels.linkToElement"), widget.Icon.ElementLink, CLEAR) { edit = .Some(.PickTarget { element: id.clone() }) }
+            if can_remove && bare_button(mut ui, p.t("buttons.remove"), widget.Icon.Trash, LINK_RED) { edit = .Some(.Remove { element: id.clone() }) }
+        }
+    }
+    ui.metrics.button = usual
+    let .Some(change) = edit else { return }
+    if change is .Enter { .. } | .Remove { .. } { p.link_popup.element = .None }
+    p.tell_link(mut e, move change)
+    if ui.has_focus() { ui.set_focus(0, false) }
+}
+
+/// The buttons are bare here, and do not change under the pointer.
+priv fn bare_button(mut ui: widget.Ui, name: str, icon: widget.Icon, ink: raster.Color) -> bool {
+    let base = widget.Look { ink: ui.theme.text_primary }
+    let look = widget.Style { base, focus: .Some(ui.theme.focus_ring(base)), radii: raster.Radii.all(8.0) }
+    let is_clicked = ui.control(widget.Box { name: name.clone(), w: .Px(32.0), h: .Px(32.0), align: .Center, justify: .Center, style: .Some(look), cursor: .Pointer }, widget.Control {}) { ui => ui.icon(icon, size: 16.0, ink: ink) }
+    ui.tooltip(name, delay: TITLE_DELAY)
+    is_clicked
+}
+
+fn Parts.tell_link(mut p: Parts, mut e: editor.Editor, move edit: editor.LinkEdit) { p.requests.append_move(e.handle(.Link(move edit), p.now)) }
+
+/// What was typed counts also when the popup goes away, or on to another element.
+priv fn Parts.keep_typed_link(mut p: Parts, mut e: editor.Editor, of: Option<u64>) {
+    let .Some(id) = p.link_popup.element.clone() else { return }
+    if of is .Some(i) { if e.scene.elements[i].id == id { return } }
+    p.link_popup.element = .None
+    let text = std.mem.take(mut p.link_popup.typed)
+    p.tell_link(mut e, .Submit { element: id, text })
+}
+
+/// Escape in the field takes the link as Enter does.
+fn Parts.link_key(mut p: Parts, mut e: editor.Editor) -> bool {
+    let .Some(id) = p.link_popup.element.clone() else { return false }
+    p.link_popup.element = .None
+    let text = std.mem.take(mut p.link_popup.typed)
+    p.tell_link(mut e, .Enter { element: id, text })
+    true
+}
+
+priv fn describe_link_tooltip(p: Parts, e: editor.Editor, mut ui: widget.Ui) {
+    let .Some(tip) = e.link_tooltip() else { return }
+    let b = tip.1
+    let words = if tip.0 == "labels.link.goToElement" { p.t("labels.link.goToElement") } else { tip.0.clone() }
+    ui.block(key: "link icon", w: .Px(b.x2 - b.x1), h: .Px(b.y2 - b.y1), pin: .Some(widget.Pin { t: b.y1, ..at_left(ui, b.x1) }))
+    let look = widget.Style { base: widget.Look { fill: raster.Color.BLACK, ink: raster.Color.WHITE }, radii: raster.Radii.all(6.0) }
+    let bubble = widget.Box { key: "link tooltip", pad: widget.Pad.all(8.0), min_w: 81.0, max_w: 336.0, style: .Some(look), role: .Tooltip, name: words.clone() }
+    let _ = ui.float(true, widget.Float { anchor: ui.id("link icon"), side: .Above, align: .Center, gap: 5.0, margin: 5.0, z: 9, dismiss: false, focus: false }, bubble) { ui =>
+        ui.text(words, size: 13.0, weight: .Medium, line: 19.5, wrap: true, align: .Center, is_hidden: true)
+    }
+}

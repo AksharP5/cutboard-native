@@ -1,0 +1,281 @@
+/// What a block diagram says, and reading its text. Port of Pele's `diagrams/block/parser.ts` and `db.ts`.
+namespace mermaid
+
+const MAX_SPACES: f64 = 100000.0
+
+/// A block, or a container of blocks when `type` is `composite`. Without an id it gets one when it is placed. `span` is how many columns it asks
+/// for. `columns` is how many a container has: -1 puts every block on one row, and 0 stands for a count that isn't one.
+struct Block {
+    id: str = ""
+    type: str = "na"
+    label: str = ""
+    directions: Vec<str> = []
+    span: u64 = 1
+    columns: i64 = -1
+    classes: Vec<str> = []
+    styles: Vec<str> = []
+    kids: Vec<u64> = []
+}
+
+struct BlockEdge { id: str, src: str, dst: str, label: str, link: str }
+
+/// A statement; a block comes with the places of the statements inside it. In `Class` and `Style`, `id` names blocks and `text` what they get.
+enum BlockStatement {
+    Block(Block, Vec<u64>)
+    Space(f64)
+    Edge(BlockEdge)
+    Columns(i64)
+    ClassDef(str, str)
+    Class(str, str)
+    Style(str, str)
+}
+
+/// The first of `blocks` is the diagram itself. A block named only by a class or style statement waits in `pending` for its declaration.
+struct BlockDb {
+    title: str
+    statements: Vec<BlockStatement> = []
+    blocks: Vec<Block>
+    edges: Vec<BlockEdge> = []
+    classes: Map<str, Vec<str>>
+    by_id: Map<str, u64>
+    pending: Map<str, bool>
+    edge_counts: Map<str, u64>
+    ids: u64 = 0
+    spaces: f64 = 0.0
+}
+
+priv fn block_type(brackets: str) -> str {
+    match brackets {
+        "[]" => "square"
+        "()" => "round"
+        "(())" => "circle"
+        ">]" => "rect_left_inv_arrow"
+        "{}" => "diamond"
+        "{{}}" => "hexagon"
+        "([])" => "stadium"
+        "[[]]" => "subroutine"
+        "[()]" => "cylinder"
+        "((()))" => "doublecircle"
+        "[//]" => "lean_right"
+        "[\\\\]" => "lean_left"
+        "[/\\]" => "trapezoid"
+        "[\\/]" => "inv_trapezoid"
+        "<[]>" => "block_arrow"
+        _ => "na"
+    }
+}
+
+/// A count of columns, 0 when it is none.
+priv fn block_columns(text: str) -> i64 {
+    let n = to_number(text)
+    if std.f64.is_finite(n) { geo.js.min(n, 1000000.0).to_i64() } else { 0 }
+}
+
+const BLOCK_STATEMENT: str = "'NODE_ID', 'COLUMNS', 'SPACE_BLOCK', 'BLOCK_DIAGRAM_KEY', 'id-block', 'classDef', 'class', 'style'"
+
+/// Statements inside a container that is still open, with the block it will be.
+struct OpenBlock { list: Vec<u64>, header: Block }
+
+fn MarkReader.block_node(mut r: MarkReader) -> Block fails { Fault } {
+    let block = Block { id: r.take("NODE_ID")? }
+    if r.sees("NODE_DSTART") {
+        let open = r.next()
+        block.label = r.take("STR")?
+        block.type = block_type("$open${r.take("NODE_DEND")?}")
+    } else if r.sees("BLOCK_ARROW_START") {
+        let open = r.next()
+        block.label = r.take("STR")?
+        block.directions.push(r.take("DIR")?)
+        while r.sees("DIR") { block.directions.push(r.next()) }
+        block.type = block_type("$open${r.take("BLOCK_ARROW_END")?}")
+    }
+    block
+}
+
+/// A block with its width, or a chain of blocks and links, in which widths don't count.
+fn MarkReader.block_chain(mut r: MarkReader) -> Vec<BlockStatement> fails { Fault } {
+    let first = r.block_node()?
+    if r.sees("SIZE") { first.span = geo.js.max(1.0, geo.js.min(to_number(r.next()), 1000.0)).to_u64() }
+    let from = first.id.clone()
+    if !(r.name() is "LINK" | "START_LINK") { return [.Block(first, [])] }
+    first.span = 1
+    let out: Vec<BlockStatement> = [.Block(first, [])]
+    while r.name() is "LINK" | "START_LINK" {
+        let labelled = r.sees("START_LINK")
+        let link = r.next()
+        let label = ""
+        if labelled {
+            r.take("LINK_LABEL")?
+            label = r.take("STR")?
+            link = r.take("LINK")?
+        }
+        let to = r.block_node()?
+        out.push(.Edge(BlockEdge { id: "$from-${to.id}", src: from.clone(), dst: to.id.clone(), label, link: trim(link) }))
+        from = to.id.clone()
+        out.push(.Block(to, []))
+    }
+    out
+}
+
+/// Two texts of a statement: what it is for, and what that gets.
+fn MarkReader.block_pair(mut r: MarkReader, first: str, second: str) -> (str, str) fails { Fault } {
+    r.next()
+    let a = trim(r.take(first)?)
+    (a, trim(r.take(second)?))
+}
+
+fn BlockDb.statement(mut db: BlockDb, move statement: BlockStatement) -> u64 {
+    db.statements.push(statement)
+    db.statements.len() - 1
+}
+
+fn parse_block(src: str, title: str) -> BlockDb fails { Fault } {
+    let db = BlockDb { title: title[..].clone(), blocks: [Block { id: "root", type: "composite" }], classes: Map.new(), by_id: Map.new(), pending: Map.new(), edge_counts: Map.new() }
+    let r = MarkReader { marks: read_block_marks(src) }
+    r.take("BLOCK_DIAGRAM_KEY")?
+    let open: Vec<OpenBlock> = []
+    let list: Vec<u64> = []
+    loop {
+        match r.name() {
+            "NODE_ID" => for statement in r.block_chain()? { list.push(db.statement(statement.clone())) }
+            "COLUMNS" => list.push(db.statement(.Columns(block_columns(r.next()))))
+            "SPACE_BLOCK" => {
+                db.ids += 1
+                list.push(db.statement(.Space(to_number(r.next()))))
+            }
+            "BLOCK_DIAGRAM_KEY" => {
+                r.next()
+                open.push(OpenBlock { list: std.mem.take(mut list), header: Block { type: "composite" } })
+            }
+            "id-block" => {
+                r.next()
+                let header = Block {}
+                let chain = r.block_chain()?
+                // A chain of links gives the container no name.
+                if chain.len() == 1 && chain[0] is .Block(block, _) { header = block.clone() }
+                open.push(OpenBlock { list: std.mem.take(mut list), header })
+            }
+            "end" => {
+                if open.is_empty() || list.is_empty() { fail r.wrong(BLOCK_STATEMENT) }
+                r.next()
+                db.ids += 1
+                let last = open.len() - 1
+                let frame = OpenBlock { list: open[last].list.clone(), header: open[last].header.clone() }
+                open.truncate(last)
+                if frame.header.type == "composite" { frame.header.id = "id-${db.ids}" }
+                frame.header.type = "composite"
+                let inner = std.mem.take(mut list)
+                list = frame.list
+                list.push(db.statement(.Block(frame.header, inner)))
+            }
+            "classDef" => {
+                let (id, css) = r.block_pair("CLASSDEF_ID", "CLASSDEF_STYLEOPTS")?
+                list.push(db.statement(.ClassDef(id, css)))
+            }
+            "class" => {
+                let (ids, name) = r.block_pair("CLASSENTITY_IDS", "STYLECLASS")?
+                list.push(db.statement(.Class(ids, name)))
+            }
+            "style" => {
+                let (id, css) = r.block_pair("STYLE_ENTITY_IDS", "STYLE_DEFINITION_DATA")?
+                list.push(db.statement(.Style(id, css)))
+            }
+            name => {
+                let expected = if list.is_empty() { BLOCK_STATEMENT } else if open.is_empty() { "$BLOCK_STATEMENT, 'EOF'" } else { "$BLOCK_STATEMENT, 'end'" }
+                if name == "EOF" && !open.is_empty() { expected = "$BLOCK_STATEMENT, 'end'" }
+                if name != "EOF" || !open.is_empty() || list.is_empty() { fail r.wrong(expected) }
+                db.play(list)?
+                return db
+            }
+        }
+    }
+}
+
+/// A block by its id. A class or a style may name one that is declared later, or never.
+fn BlockDb.named(mut db: BlockDb, id: str) -> u64 {
+    if db.by_id.lookup(id) is .Some(i) { return i }
+    db.blocks.push(Block { id: id[..].clone() })
+    db.by_id.insert(id[..].clone(), db.blocks.len() - 1)
+    db.pending.insert(id[..].clone(), true)
+    db.blocks.len() - 1
+}
+
+fn BlockDb.define_class(mut db: BlockDb, id: str, css: str) {
+    let styles: Vec<str> = if db.classes.lookup(id) is .Some(found) { found.clone() } else { [] }
+    for attribute in split(css, ",") { 
+        let semi = index_of(attribute, ";")
+        styles.push(trim(if semi < 0 { attribute[..] } else { "${attribute[..semi.to_u64()]}${attribute[semi.to_u64() + 1..]}" }))
+    }
+    db.classes.insert(id[..].clone(), styles)
+}
+
+/// Declares a block inside `parent`. One that is there already takes the new type and label; the result is where the statements inside it go.
+fn BlockDb.declare(mut db: BlockDb, move block: Block, parent: u64) -> u64 {
+    if block.id.is_empty() {
+        db.ids += 1
+        block.id = "id-${db.ids}"
+    }
+    if block.label.is_empty() && block.type != "composite" { block.label = block.id.clone() }
+    let id = block.id.clone()
+    let known = db.by_id.lookup(id) ?? NONE
+    let place = db.blocks.len()
+    if known != NONE && !(db.pending.lookup(id) ?? false) {
+        if block.type != "na" { db.blocks[known].type = block.type.clone() }
+        if block.label != id { db.blocks[known].label = block.label.clone() }
+        db.blocks.push(block)
+        return place
+    }
+    if known != NONE {
+        db.pending.insert(id.clone(), false)
+        block.classes = db.blocks[known].classes.clone()
+        block.styles = db.blocks[known].styles.clone()
+    }
+    db.by_id.insert(id, place)
+    db.blocks.push(block)
+    db.blocks[parent].kids.push(place)
+    place
+}
+
+/// Carries out statements in order, those inside a block right after its declaration.
+fn BlockDb.play(mut db: BlockDb, list: [u64]) fails { Fault } {
+    let stack: Vec<(Vec<u64>, u64, u64)> = [(std.slice.to_vec(list), 0, 0)]
+    while !stack.is_empty() {
+        let top = stack.len() - 1
+        let i = stack[top].1
+        let parent = stack[top].2
+        if i == stack[top].0.len() {
+            stack.truncate(top)
+            continue
+        }
+        stack[top].1 += 1
+        match db.statements[stack[top].0[i]].clone() {
+            .Block(block, inner) => {
+                let place = db.declare(block, parent)
+                if !inner.is_empty() { stack.push((inner, 0, place)) }
+            }
+            .Space(count) => {
+                if !(count <= MAX_SPACES - db.spaces) { fail plain_fault("A block diagram can hold at most 100000 space blocks.", .Limit) }
+                db.spaces += count
+                for _ in 0..count.to_u64() {
+                    db.blocks.push(Block { type: "space" })
+                    db.blocks[parent].kids.push(db.blocks.len() - 1)
+                }
+            }
+            .Edge(edge) => {
+                let n = (db.edge_counts.lookup(edge.id) ?? 0) + 1
+                db.edge_counts.insert(edge.id.clone(), n)
+                db.edges.push(BlockEdge { id: "$n-${edge.id}", ..edge })
+            }
+            .Columns(n) => db.blocks[parent].columns = n
+            .ClassDef(id, css) => db.define_class(id, css)
+            .Class(ids, name) => for id in split(ids, ",") {
+                let k = db.named(trim(id))
+                db.blocks[k].classes.push(name.clone())
+            }
+            .Style(id, css) => if !css.is_empty() {
+                let k = db.named(id)
+                db.blocks[k].styles = split(css, ",")
+            }
+        }
+    }
+}

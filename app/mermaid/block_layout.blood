@@ -1,0 +1,222 @@
+/// The grid that a block diagram's blocks are on, and the arrow blocks. Port of Pele's `diagrams/block/layout.ts` and `arrows.ts`.
+namespace mermaid
+
+@derive(Copy, Eq)
+enum BlockKind { Leaf, Arrow, Composite, Space }
+
+/// A block as it is drawn. `head` is the height kept free above a container's grid for its title, `nw` by `nh` the size the content needs. `x`, `y`
+/// is its center and `w` by `h` its cell. `row_gaps` and `col_gaps` are extra space after each row and column. `dx`, `dy` shifts the label, and
+/// `bw` by `bh` is the size as drawn, which for some shapes is smaller than the cell.
+struct BlockView {
+    block: u64
+    kind: BlockKind
+    shape: str
+    label: Label
+    style: ResolvedStyle
+    mask: u64
+    parent: u64
+    kids: Vec<u64> = []
+    columns: i64
+    span: u64
+    head: f64
+    nw: f64
+    nh: f64
+    col: u64 = 0
+    row: u64 = 0
+    cols: u64 = 0
+    heights: Vec<f64> = []
+    row_gaps: Vec<f64> = []
+    col_gaps: Vec<f64> = []
+    x: f64 = 0.0
+    y: f64 = 0.0
+    w: f64 = 0.0
+    h: f64 = 0.0
+    dx: f64
+    dy: f64
+    bw: f64 = 0.0
+    bh: f64 = 0.0
+}
+
+priv fn sum_of(list: [f64]) -> f64 {
+    let sum: f64 = 0.0
+    for x in list { sum += x }
+    sum
+}
+
+priv fn value_or_zero(list: [f64], i: u64) -> f64 { if i < list.len() { list[i] } else { 0.0 } }
+
+/// Puts each block of a container in its cell and sizes the container. Every column is as wide as the widest block needs. Every row that holds a plain
+/// block is as tall as the tallest block in the container; a row of nothing but containers is only as tall as they need.
+priv fn measure_blocks(mut views: Vec<BlockView>, place: u64, gap: f64, inset: f64) fails { Fault } {
+    let columns = views[place].columns
+    if columns == 0 { fail plain_fault("Columns must be an integer !== 0.") }
+    let heights: Vec<f64> = []
+    let position: u64 = 0
+    let cols: u64 = 0
+    let column_w: f64 = 0.0
+    let tallest: f64 = 0.0
+    for id in views[place].kids.clone() {
+        let (px, py) = if columns < 0 { (position, 0u64) } else { (position % columns.to_u64(), position / columns.to_u64()) }
+        // A block wider than the rest of its row stops at the last column.
+        if columns > 0 { views[id].span = std.num.min(views[id].span, columns.to_u64() - px) }
+        views[id].col = px
+        views[id].row = py
+        position += views[id].span
+        cols = std.num.max(cols, px + views[id].span)
+        if py == heights.len() { heights.push(0.0) }
+        if views[id].kids.is_empty() { heights[py] = -1.0 } else if heights[py] >= 0.0 { heights[py] = geo.js.max(heights[py], views[id].nh) }
+        if views[id].kind is .Space { continue }
+        let span = views[id].span.to_f64()
+        column_w = geo.js.max(column_w, (views[id].nw - gap * (span - 1.0)) / span)
+        tallest = geo.js.max(tallest, views[id].nh)
+    }
+    let height = (heights.len().to_f64() - 1.0) * gap + sum_of(views[place].row_gaps)
+    for row in 0..heights.len() {
+        if heights[row] < 0.0 { heights[row] = tallest }
+        height += heights[row]
+    }
+    let needed = cols.to_f64() * column_w + (cols.to_f64() - 1.0) * gap + sum_of(views[place].col_gaps) + 2.0 * inset
+    views[place].cols = cols
+    views[place].heights = heights
+    views[place].nw = geo.js.max(views[place].nw, needed)
+    views[place].nh = height + 2.0 * inset + views[place].head
+}
+
+/// Gives each block of a container its cell, sharing out any room the container has beyond what it needs.
+priv fn arrange_blocks(mut views: Vec<BlockView>, place: u64, gap: f64, inset: f64) {
+    let box = views[place].clone()
+    let rows = box.heights.len().to_f64()
+    let cols = box.cols.to_f64()
+    let column_w = (box.w - 2.0 * inset - (cols - 1.0) * gap - sum_of(box.col_gaps)) / cols
+    let room = box.h - 2.0 * inset - box.head - (rows - 1.0) * gap - sum_of(box.row_gaps)
+    let offsets: Vec<f64> = []
+    let sum: f64 = 0.0
+    for col in 0..box.cols {
+        offsets.push(sum)
+        sum += value_or_zero(box.col_gaps, col)
+    }
+    let needed = sum_of(box.heights)
+    let scale = if needed > 0.0 { room / needed } else { 0.0 }
+    let share = if needed > 0.0 { 0.0 } else { room / rows }
+    let left = box.x - box.w / 2.0 + inset
+    let top = box.y - box.h / 2.0 + inset + box.head
+    let row: u64 = 0
+    for id in box.kids {
+        while row < views[id].row {
+            top += box.heights[row] * scale + share + gap + value_or_zero(box.row_gaps, row)
+            row += 1
+        }
+        let before = offsets[views[id].col]
+        let span = views[id].span.to_f64()
+        views[id].w = column_w * span + gap * (span - 1.0) + value_or_zero(offsets, views[id].col + views[id].span - 1) - before
+        views[id].h = box.heights[row] * scale + share
+        views[id].x = left + views[id].col.to_f64() * (column_w + gap) + before + views[id].w / 2.0
+        views[id].y = top + views[id].h / 2.0
+    }
+}
+
+/// Lays out the tree of blocks, in which each comes after its container. The first has no border, so its grid starts at the origin.
+priv fn layout_blocks(mut views: Vec<BlockView>, gap: f64) fails { Fault } {
+    for k in 0..views.len() {
+        let i = views.len() - 1 - k
+        if !views[i].kids.is_empty() { measure_blocks(mut views, i, gap, if i == 0 { 0.0 } else { gap })? }
+    }
+    views[0].w = views[0].nw
+    views[0].h = views[0].nh
+    views[0].x = views[0].w / 2.0
+    views[0].y = views[0].h / 2.0
+    for i in 0..views.len() { if !views[i].kids.is_empty() { arrange_blocks(mut views, i, gap, if i == 0 { 0.0 } else { gap }) } }
+}
+
+const POINTS_RIGHT: u64 = 1
+const POINTS_LEFT: u64 = 2
+const POINTS_UP: u64 = 4
+const POINTS_DOWN: u64 = 8
+/// How far a head reaches past each side of its shaft.
+const HEAD_OVERHANG: f64 = 7.0
+const MAX_HEAD: f64 = 20.0
+const HEAD_NUB: f64 = 12.0
+
+priv fn arrow_mask(directions: [str]) -> u64 {
+    let mask: u64 = 0
+    for d in directions {
+        mask |= match d {
+            "right" => POINTS_RIGHT
+            "left" => POINTS_LEFT
+            "up" => POINTS_UP
+            "down" => POINTS_DOWN
+            "x" => POINTS_RIGHT | POINTS_LEFT
+            _ => POINTS_UP | POINTS_DOWN
+        }
+    }
+    mask
+}
+
+/// An arrow along one axis, `x` or `y`, has a shaft and heads wider than it. One that points along both is a box with a small point on each side it
+/// names.
+priv fn arrow_axis(mask: u64) -> str {
+    if mask != 0 && mask & (POINTS_UP | POINTS_DOWN) == 0 { return "x" }
+    if mask != 0 && mask & (POINTS_RIGHT | POINTS_LEFT) == 0 { "y" } else { "" }
+}
+
+priv fn mask_bit(mask: u64, flag: u64) -> f64 { if mask & flag != 0 { 1.0 } else { 0.0 } }
+
+/// The size of an arrow around a text, and how far the text is moved away from the heads.
+priv fn arrow_size(mask: u64, tw: f64, th: f64) -> (f64, f64, f64, f64) {
+    let across = mask_bit(mask, POINTS_LEFT) - mask_bit(mask, POINTS_RIGHT)
+    let along = mask_bit(mask, POINTS_UP) - mask_bit(mask, POINTS_DOWN)
+    let heads = mask_bit(mask, POINTS_LEFT) + mask_bit(mask, POINTS_RIGHT)
+    let caps = mask_bit(mask, POINTS_UP) + mask_bit(mask, POINTS_DOWN)
+    match arrow_axis(mask) {
+        "x" => {
+            let h = geo.js.max(th + 8.0, 14.0) + 2.0 * HEAD_OVERHANG
+            let depth = geo.js.min(h / 2.0, MAX_HEAD)
+            (geo.js.max(tw + 12.0, 16.0) + depth * heads, h, across * depth / 2.0, 0.0)
+        }
+        "y" => {
+            let w = geo.js.max(tw + 16.0, 14.0) + 2.0 * HEAD_OVERHANG
+            let depth = geo.js.min(w / 2.0, MAX_HEAD)
+            (w, geo.js.max(th + 8.0, 16.0) + depth * caps, 0.0, along * depth / 2.0)
+        }
+        _ => (geo.js.max(tw + 16.0, 24.0) + HEAD_NUB * heads, geo.js.max(th + 8.0, 24.0) + HEAD_NUB * caps, across * HEAD_NUB / 2.0, along * HEAD_NUB / 2.0)
+    }
+}
+
+priv fn draw_arrow(mask: u64, w: f64, h: f64, attrs: str) -> str {
+    let axis = arrow_axis(mask)
+    let x = w / 2.0
+    let y = h / 2.0
+    let depth = if axis == "x" { geo.js.min(y, MAX_HEAD) } else if axis == "y" { geo.js.min(x, MAX_HEAD) } else { HEAD_NUB }
+    let x0 = if mask & POINTS_LEFT != 0 { -x + depth } else { -x }
+    let x1 = if mask & POINTS_RIGHT != 0 { x - depth } else { x }
+    let y0 = if mask & POINTS_UP != 0 { -y + depth } else { -y }
+    let y1 = if mask & POINTS_DOWN != 0 { y - depth } else { y }
+    let p: Vec<f64> = []
+    if axis == "x" {
+        let s = y - HEAD_OVERHANG
+        p.append_move([x0, -s, x1, -s])
+        if mask & POINTS_RIGHT != 0 { p.append_move([x1, -y, x, 0.0, x1, y]) }
+        p.append_move([x1, s, x0, s])
+        if mask & POINTS_LEFT != 0 { p.append_move([x0, y, -x, 0.0, x0, -y]) }
+    } else if axis == "y" {
+        let s = x - HEAD_OVERHANG
+        p.append_move([s, y0, s, y1])
+        if mask & POINTS_DOWN != 0 { p.append_move([x, y1, 0.0, y, -x, y1]) }
+        p.append_move([-s, y1, -s, y0])
+        if mask & POINTS_UP != 0 { p.append_move([-x, y0, 0.0, -y, x, y0]) }
+    } else {
+        let cx = (x0 + x1) / 2.0
+        let cy = (y0 + y1) / 2.0
+        let kx = geo.js.min(10.0, (x1 - x0) / 2.0)
+        let ky = geo.js.min(10.0, (y1 - y0) / 2.0)
+        p.append_move([x0, y0])
+        if mask & POINTS_UP != 0 { p.append_move([cx - kx, y0, cx, -y, cx + kx, y0]) }
+        p.append_move([x1, y0])
+        if mask & POINTS_RIGHT != 0 { p.append_move([x1, cy - ky, x, cy, x1, cy + ky]) }
+        p.append_move([x1, y1])
+        if mask & POINTS_DOWN != 0 { p.append_move([cx + kx, y1, cx, y, cx - kx, y1]) }
+        p.append_move([x0, y1])
+        if mask & POINTS_LEFT != 0 { p.append_move([x0, cy + ky, -x, cy, x0, cy - ky]) }
+    }
+    polygon(p, " stroke-linejoin=\"round\"$attrs")
+}
