@@ -117,7 +117,7 @@ function worldOf(r: Recorder) {
     world.answers = answers;
     r.settle = settle;
     return r.step({ ...step, ...(Object.keys(answers).length ? { answers } : {}), ...(wait ? { wait } : {}) }, play)
-      .finally(() => { r.settle = undefined; });
+      .finally(() => { r.settle = undefined; world.answers = {}; });
   };
   const focus = () => document.querySelector<HTMLElement>(".excalidraw-container")!.focus();
   const popup = () => document.querySelector<HTMLElement>(".excalidraw-hyperlinkContainer")!;

@@ -10,6 +10,7 @@ import { CaptureUpdateAction } from "@excalidraw/history";
 import type { ExcalidrawElement } from "@excalidraw/element/types";
 
 import { Excalidraw } from "../../index";
+import { world } from "./browser";
 import english from "../../locales/en.json";
 import { act, fireEvent, GlobalTestState, render, unmountComponent } from "../test-utils";
 
@@ -434,6 +435,8 @@ const goToElement: ExcalidrawProps["onLinkOpen"] = (element, event) => {
 /** Runs one case in a fresh editor. */
 export async function record({ name, setup, script, watch, inWorld }: Case) {
   localStorage.clear();
+  world.isOn = Boolean(inWorld);
+  world.answers = {};
   reseed(7);
   setDateTimeForTests("2026-01-01-0000");
   await render(<Excalidraw handleKeyboardGlobally onLinkOpen={goToElement} />);

@@ -226,7 +226,7 @@ fn same_json(want: std.json.Cursor, got: std.json.Cursor, names: Names) -> bool 
     match kind {
         .Null => true
         .Bool => (want.as_bool() ?? false) == (got.as_bool() ?? true)
-        .Number => is_close(want.as_f64() ?? 0.0, got.as_f64() ?? std.f64.NAN)
+        .Number => is_close(want.as_f64() ?? 0.0, got.as_f64() ?? std.f64.NAN, names.slack)
         .Str => {
             let mine = got.as_str() ?? ""
             let theirs = want.as_str() ?? ""
@@ -300,7 +300,7 @@ fn where_different(want: std.json.Cursor, got: std.json.Cursor, names: Names) ->
     ": ${start_of(raw_text(got), 500)} instead of ${start_of(raw_text(want), 500)}"
 }
 
-fn is_close(a: f64, b: f64) -> bool { a == b || std.f64.abs(a - b) <= 1e-9 * std.f64.max(1.0, std.f64.max(std.f64.abs(a), std.f64.abs(b))) }
+fn is_close(a: f64, b: f64, slack: f64 = 0.0) -> bool { a == b || std.f64.abs(a - b) <= slack || std.f64.abs(a - b) <= 1e-9 * std.f64.max(1.0, std.f64.max(std.f64.abs(a), std.f64.abs(b))) }
 
 /// Properties made of measured text, which the two sides measure to about 0.002 pixels of each other.
 fn has_slack(ty: model.ElementType, key: str) -> bool { ty is .Text && (key == "x" || key == "y" || key == "width" || key == "height") }
@@ -319,6 +319,12 @@ fn name_all(e: Editor, mut names: Names) {
     }
 }
 
+/// A property that is none of ours.
+fn extra_json(x: model.Element, key: str) -> str {
+    for extra in x.extra { if extra.key == key { return extra.value.encode() } }
+    "null"
+}
+
 /// What is different, in one line each.
 fn compare(mut e: Editor, names: Names, words: std.json.Value, want: Expected) -> Vec<str> {
     let out: Vec<str> = []
@@ -330,7 +336,7 @@ fn compare(mut e: Editor, names: Names, words: std.json.Value, want: Expected) -
         fields.for_each { key, theirs =>
             if key != "id" {
                 let at = model.find_key(std.bytes.of_str(key), 0)
-                let mine = if at is .Some(k) && model.key_belongs(k, x.ty) { x.field_json(k) } else { "null" }
+                let mine = if at is .Some(k) && model.key_belongs(k, x.ty) { x.field_json(k) } else { extra_json(x, key) }
                 if !same_text(theirs, mine, names) {
                     let close = has_slack(x.ty, key) && std.f64.abs(num_in(theirs) - num_in(mine)) < 0.01
                     if !close { out.push("$name.$key: $mine instead of $theirs") }
@@ -408,7 +414,10 @@ fn replay_case(case: std.json.Cursor, words: std.json.Value, move fonts: typefac
             if json_part(entry, "out") is .Some(list) { want_out = raw_text(list) }
         }
         let differences = compare(mut e, names, words, want)
+        // Files and copies have measured texts in them, and what is bound to those.
+        names.slack = 0.01
         if in_world && !same_text(want_out, out, names) { differences.push("out: ${where_different(std.json.Cursor.new(std.bytes.of_str(want_out)), std.json.Cursor.new(std.bytes.of_str(out)), names)}") }
+        names.slack = 0.0
         if differences.len() > 0 {
             return ("step $n ${start_of(raw_text(step), 300)}\n    ${std.text.join(differences, "\n    ")}", (move e).close())
         }
@@ -437,7 +446,7 @@ fn check_suite(suite: str)
         if problem != "" { problems.push("${json_text(case, "name")}, $problem") }
     }
     (move fonts).close()
-    for i in 0..std.num.min<u64>(problems.len(), 6) { let _ = dbg(problems[i].clone()) }
+    for i in 0..std.num.min<u64>(problems.len(), 12) { let _ = dbg(problems[i].clone()) }
     if !waiting.is_empty() {
         let ends = waiting.len()
         waiting.sort()
