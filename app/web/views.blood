@@ -1,0 +1,35 @@
+/// The web views behind `Pages`, whichever system has them: orders go in, reports come out, and `WAKE` says when.
+namespace web
+
+@derive(Show)
+priv struct NoViews { reason: str }
+
+/// `links` holds one, or none before the first page.
+struct Views { links: Vec<Link> = [], chunk: Vec<u8> = [] }
+
+fn Views.none() -> Views { Views {} }
+
+fn Views.open(waker: platform.Waker, _window: platform.Window, options: Options) -> Views needs { Native } fails { NoViews } {
+    let link = open_link(waker, options.program) catch { _ => fail NoViews { reason: "Web pages need more memory than there is." } }
+    link.send(.Start { data: options.data.clone(), cache: options.cache.clone(), muted: options.muted, sandboxed: false })
+    Views { links: [link], chunk: Vec.filled<u8>(CHUNK, 0) }
+}
+
+fn Views.close(v: Views) needs { Native } { for link in v.links { link.close() } }
+fn Views.tell(mut v: Views, order: Order) needs { Native } { for link in mut v.links { link.send(order) } }
+fn Views.flush(mut v: Views) needs { Native } { for link in mut v.links { link.flush() } }
+fn Views.is_drained(v: Views) -> bool { v.links.all({ link => link.unsent.is_empty() }) }
+
+/// Reads what has arrived. False once the web views are gone.
+fn Views.receive(mut v: Views) -> bool needs { Native } {
+    let is_alive = false
+    for link in mut v.links { is_alive = link.receive(mut v.chunk) }
+    is_alive
+}
+
+fn Views.next(mut v: Views) -> Option<Report> fails { Garbled } {
+    for link in mut v.links { return take_message<Report>(mut link.mailbox)? }
+    .None
+}
+
+fn Views.copy_patch(v: Views, slot: u32, width: u32, patch: Patch, mut out: Vec<u8>) needs { Native } { for link in v.links { link.copy_patch(slot, width, patch, mut out) } }

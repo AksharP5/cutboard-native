@@ -1,15 +1,15 @@
 /// Which elements have pages, where and with what, against `oracle/web.ts`, which runs upstream's `renderEmbeddables`.
 namespace web
 
-struct Report { count: u64 = 0, text: str = "" }
+struct Differences { count: u64 = 0, text: str = "" }
 
-fn Report.same<T: std.Eq + std.Show>(mut r: Report, label: str, got: T, want: T) {
+fn Differences.same<T: std.Eq + std.Show>(mut r: Differences, label: str, got: T, want: T) {
     if got == want { return }
     r.count += 1
     if r.count <= 20 { r.text = "${r.text} | $label: got $got want $want" }
 }
 
-fn Report.near(mut r: Report, label: str, got: [f64], want: [f64]) {
+fn Differences.near(mut r: Differences, label: str, got: [f64], want: [f64]) {
     let is_near = got.len() == want.len()
     if is_near { for i in 0..got.len() { is_near = is_near && std.f64.abs(got[i] - want[i]) <= 1e-9 * std.f64.max(1.0, std.f64.abs(want[i])) } }
     if is_near { return }
@@ -47,7 +47,7 @@ fn state_at(c: std.json.Value) -> model.AppState {
     state
 }
 
-fn compare(mut r: Report, label: str, e: model.Element, place: Place, content: Content, want: std.json.Value) {
+fn compare(mut r: Differences, label: str, e: model.Element, place: Place, content: Content, want: std.json.Value) {
     r.same("$label visible", place.is_visible, is_true(want, "visible"))
     r.same("$label active", place.is_active, is_true(want, "active"))
     r.same("$label hovered", place.is_hovered, is_true(want, "hovered"))
@@ -73,7 +73,7 @@ test "pages are where upstream puts them and show the same" {
     provide { std.sys.SystemFs } {
         let all = std.json.Value.parse(std.sys.Fs.read_text("app/web/fixtures/embeds.json")?)?
         let .Some(cases) = all.get_view("cases") else { return assert false }
-        let r = Report {}
+        let r = Differences {}
         let n: u64 = 0
         for k in 0..cases.len() {
             let .Some(c) = cases.at_view(k) else { continue }

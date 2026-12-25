@@ -1,0 +1,33 @@
+namespace web
+
+test "messages survive the socket, however it cuts them" {
+    let orders: Vec<Order> = [
+        .Start { data: "/a b/ä", cache: "", muted: true, sandboxed: false }
+        .Run { page: 7, script: "x" }
+        .Size { page: 1, n: 4, width: 640, height: 0, density: 1.25 }
+        .Input { page: 2, input: .Compose { text: "かな", cursor: 1 } }
+        .Input { page: 2, input: .Scroll { x: 0.5, y: -1.0, dx: 0.0, dy: 120.0, state: 4 } }
+    ]
+    let bytes: Vec<u8> = []
+    for order in orders { push_message(mut bytes, order) }
+    for step in [1u64, 7, 1000] {
+        let box = Mailbox {}
+        let got: Vec<Order> = []
+        let from: u64 = 0
+        while from < bytes.len() {
+            let to = std.num.min(from + step, bytes.len())
+            box.bytes.push_bytes(bytes[from..to])
+            while take_message<Order>(mut box)? is .Some(order) { got.push(move order) }
+            from = to
+        }
+        assert got == orders
+        assert box.bytes.is_empty() && box.at == 0
+    }
+}
+
+test "garbage from the other process is refused" {
+    let long = Mailbox { bytes: [255, 255, 255, 255, 1] }
+    assert (try take_message<Report>(mut long)) is .Err(_)
+    let unknown = Mailbox { bytes: [1, 0, 0, 0, 200] }
+    assert (try take_message<Report>(mut unknown)) is .Err(_)
+}

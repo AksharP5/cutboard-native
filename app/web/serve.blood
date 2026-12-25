@@ -1,0 +1,323 @@
+/// The process that has the web views on Linux. GTK renders each into a window that no compositor knows, and the pictures go to the app through shared memory.
+/// A page that crashes takes at most this process down, never the drawing.
+namespace web
+
+/// The argument that makes the program this process instead of the app.
+pub const SERVE: str = "--web-pages"
+
+/// Runs the web views until the app closes its end of the socket. For `main` when the first argument is `SERVE`.
+pub fn serve() -> u8 needs { Native } {
+    if !(std.os.target() is .Linux) { return 1 }
+    if Native.serve_pages() == 0 { 0 } else { 1 }
+}
+
+/// What a C callback saw. They may run while `Host` is busy, so they only leave this.
+priv enum Note {
+    /// The page's window has new pixels.
+    Painted(u64)
+    Cursor(u64)
+    /// The page's document said something.
+    Said { manager: u64, words: str }
+    Menu { view: u64, menu: u64, x: i32, y: i32, width: i32, height: i32 }
+    Caret { context: u64, x: i32, y: i32, height: i32 }
+    Crashed(u64)
+    Link(str)
+    /// A page took the clipboard.
+    Copied
+    CopiedHtml(str)
+    CopiedText(str)
+}
+
+priv struct Inbox {
+    notes: Vec<Note> = []
+    is_scheduled: bool = false
+    host: u64 = 0
+    /// This process is putting the system's clipboard in place itself.
+    is_claiming: bool = false
+    clip_text: str = ""
+    clip_html: str = ""
+    /// The composition a page asks for while `Host` is busy.
+    preedit: str = ""
+    preedit_cursor: u32 = 0
+}
+
+/// One element's web view.
+struct Sheet {
+    page: u32
+    slot: u32
+    window: u64
+    view: u64
+    manager: u64
+    context: u64
+    /// Ran before the document was ready, in order.
+    waiting: Vec<str> = []
+    is_ready: bool = false
+    is_shown: bool = false
+    width: u32 = 0
+    height: u32 = 0
+    /// The placement the view is on its way to, and the one its pixels show.
+    turn: u32 = 0
+    shown_turn: u32 = 0
+    is_painted: bool = false
+    /// The whole picture is new to the app.
+    is_fresh: bool = true
+    /// The app has not copied the last frame yet.
+    is_out: bool = false
+    menu: u64 = 0
+    cursor: u64 = 0
+    is_focused: bool = false
+}
+
+struct Host {
+    inbox: u64
+    pixels: u64
+    /// Bytes the socket had no room for.
+    unsent: Vec<u8> = []
+    mailbox: Mailbox = Mailbox {}
+    web: u64 = 0
+    settings: u64 = 0
+    policies: u64 = 0
+    window_type: u64 = 0
+    input_type: u64 = 0
+    muted: bool = false
+    sheets: Vec<Sheet> = []
+    cursors: Vec<(str, u64)> = []
+    clipboard_html: str = ""
+}
+
+@export("web_serve_pages")
+priv fn serve_pages() -> i32 {
+    if !(std.os.target() is .Linux) { return 1 }
+    provide { std.Unsafe } {
+        provide { Native, Library, Hook } { run_host() }
+    }
+}
+
+priv fn run_host() -> i32 needs { Native, Library, Hook, std.Unsafe } {
+    if !(std.os.target() is .Linux) { return 1 }
+    // WebKit draws with the GPU driver but hands over plain memory, the only kind a window without a compositor can show.
+    let _ = Native.setenv(c"WEBKIT_DMABUF_RENDERER_FORCE_SHM", c"1", 1)
+    // Otherwise a video stops when its page goes fullscreen.
+    let _ = Native.setenv(c"WEBKIT_GST_ALLOW_PLAYBACK_OF_INVISIBLE_VIDEOS", c"1", 1)
+    let _ = Native.setenv(c"GDK_SCALE", c"1", 1)
+    let _ = Native.setenv(c"GDK_DPI_SCALE", c"1", 1)
+    let _ = Native.setenv(c"GTK_MODULES", c"", 1)
+    let host = Host { inbox: std.hot.box_new(Inbox {}), pixels: 0 }
+    let reason = load_libraries()
+    if reason.is_none() && !is_so(c"gtk_init_check") { reason = .Some("Web pages need a Wayland or X11 display.") }
+    if reason is .Some(why) {
+        host.report(.Unusable { reason: why })
+        return 1
+    }
+    // PROT_READ | PROT_WRITE, MAP_SHARED | MAP_NORESERVE
+    host.pixels = Native.mmap(0, SLOT_BYTES * SLOTS.to_u64(), 3, 0x4001, PIXELS_FD, 0)
+    if host.pixels == std.u64.MAX { return 1 }
+    host.register_types()
+    let inbox = host.inbox
+    let raw = std.hot.box_new(move host)
+    std.hot.with_box_mut<Inbox, ()>(inbox) { box => box.host = raw }
+    // G_IO_IN | G_IO_HUP | G_IO_ERR
+    let _ = gtk(c"g_unix_fd_add", SOCKET_FD.to_u64(), 25, Hook.orders().raw(), raw)
+    let _ = gtk(c"gtk_main")
+    let _ = Native.munmap(std.hot.box_into_inner<Host>(raw).pixels, SLOT_BYTES * SLOTS.to_u64())
+    std.hot.box_drop<Inbox>(inbox)
+    0
+}
+
+/// Sends what it can now. The rest leaves when the app reads.
+fn Host.report(mut h: Host, message: Report) needs { Native } {
+    push_message(mut h.unsent, message)
+    h.flush()
+}
+
+fn Host.flush(mut h: Host) needs { Native } {
+    if !(std.os.target() is .Linux) { return }
+    let sent: u64 = 0
+    while sent < h.unsent.len() {
+        // MSG_NOSIGNAL, and blocking: the app drains the socket whenever anything is in it.
+        let n = Native.send(SOCKET_FD, h.unsent[sent..], h.unsent.len() - sent, 0x4000)
+        if n <= 0 { break }
+        sent += n.to_u64()
+    }
+    h.unsent.clear()
+}
+
+/// The app wrote something, or is gone.
+@c_fn("web_on_orders")
+priv fn on_orders(_fd: i32, _condition: i32, raw: u64) -> i32 {
+    if !(std.os.target() is .Linux) { return 0 }
+    provide { std.Unsafe } {
+        provide { Native, Library, Hook } {
+            // Something of GTK's is running its own loop inside a call from here: the next round finds the bytes still there.
+            let .Some(host) = std.hot.try_box_take<Host>(raw) else { return 1 }
+            let is_open = host.read_orders()
+            std.hot.box_put(raw, move host)
+            if !is_open { let _ = gtk(c"gtk_main_quit") }
+            if is_open { 1 } else { 0 }
+        }
+    }
+}
+
+fn Host.read_orders(mut h: Host) -> bool needs { Native, Library, Hook, std.Unsafe } {
+    if !(std.os.target() is .Linux) { return false }
+    let chunk = Vec.filled<u8>(CHUNK, 0)
+    // MSG_DONTWAIT
+    let n = Native.recv(SOCKET_FD, mut chunk, CHUNK, 0x40)
+    if n == 0 { return false }
+    if n < 0 { return true }
+    h.mailbox.bytes.push_bytes(chunk[0..n.to_u64()])
+    try { while take_message<Order>(mut h.mailbox)? is .Some(order) { h.obey(move order) } } catch { _ => return false }
+    true
+}
+
+fn Host.find(h: Host, page: u32) -> Option<u64> { h.sheets.find_index({ s => s.page == page }) }
+
+fn Host.obey(mut h: Host, move order: Order) needs { Native, Library, Hook, std.Unsafe } {
+    match move order {
+        .Start { data, cache, muted, sandboxed } => h.start(data, cache, muted, sandboxed)
+        .Open { page, slot } => h.open(page, slot)
+        .Clipboard { text, html } => h.claim_clipboard(move text, move html)
+        .Run { page, script } => { if h.find(page) is .Some(i) { run_script(mut h.sheets[i], script) } }
+        .Size { page, n, width, height, density } => {
+            if h.find(page) is .Some(i) {
+                h.sheets[i].turn = n
+                h.sheets[i].width = width
+                h.sheets[i].height = height
+                let view = h.sheets[i].view
+                let at = Native.dlsym(0, c"webkit_web_view_set_zoom_level")
+                if at != 0 { Library.call_f64(at, view, density) }
+                let _ = gtk(c"gtk_widget_set_size_request", view, width.to_u64(), height.to_u64())
+            }
+        }
+        .Show { page, is_shown } => {
+            if h.find(page) is .Some(i) {
+                h.sheets[i].is_shown = is_shown
+                let _ = if is_shown { gtk(c"gtk_widget_show", h.sheets[i].window) } else { gtk(c"gtk_widget_hide", h.sheets[i].window) }
+                if is_shown { h.watch_cursor(i) }
+            }
+        }
+        .Taken { page } => {
+            if h.find(page) is .Some(i) {
+                h.sheets[i].is_out = false
+                h.send_frame(i)
+            }
+        }
+        .Refresh { page } => {
+            if h.find(page) is .Some(i) {
+                h.sheets[i].is_painted = true
+                h.sheets[i].is_fresh = true
+                h.send_frame(i)
+            }
+        }
+        .Input { page, input } => { if h.find(page) is .Some(i) { h.input(i, input) } }
+        .LeaveFullscreen { page } => { if h.find(page) is .Some(i) { run_script(mut h.sheets[i], "cutboard.leaveFullscreen()") } }
+        .Close { page } => {
+            if h.find(page) is .Some(i) {
+                h.close_menu(i, -1)
+                let s = h.sheets.swap_remove(i) ?? return
+                let _ = gtk(c"gtk_widget_destroy", s.window)
+                let _ = gtk(c"g_object_unref", s.context)
+                h.empty_slot(s.slot)
+            }
+        }
+    }
+}
+
+/// Gives the memory of a slot back.
+fn Host.empty_slot(_h: Host, slot: u32) needs { Native } {
+    if !(std.os.target() is .Linux) { return }
+    // FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE
+    let _ = Native.fallocate(PIXELS_FD, 3, (slot.to_u64() * SLOT_BYTES).to_i64(), SLOT_BYTES.to_i64())
+}
+
+/// Runs `script` beside the page's document, now or once it is there.
+priv fn run_script(mut s: Sheet, script: str) needs { Native, Library, std.Unsafe } {
+    if !s.is_ready { return s.waiting.push(script.clone()) }
+    provide { std.mem.Arena } {
+        let text = c_text(script)
+        let _ = gtk(c"webkit_web_view_evaluate_javascript", s.view, text.as_ptr(), text.len(), WORLD.as_ptr())
+    }
+}
+
+/// The script world that pages can't reach.
+priv const WORLD: std.ffi.CStr = c"canvas"
+
+/// Leaves a note and has it read soon.
+priv fn leave(inbox: u64, move note: Note) needs { Native, Library, Hook, std.Unsafe } {
+    let .Some(box) = std.hot.try_box_take<Inbox>(inbox) else { return }
+    box.notes.push(move note)
+    let is_first = !box.is_scheduled
+    box.is_scheduled = true
+    let host = box.host
+    std.hot.box_put(inbox, move box)
+    // Before GTK draws again (G_PRIORITY_HIGH_IDLE).
+    if is_first { let _ = gtk(c"g_idle_add_full", 100, Hook.idle().raw(), host) }
+}
+
+/// Reads the notes.
+@c_fn("web_on_idle")
+priv fn on_idle(raw: u64) -> i32 {
+    if !(std.os.target() is .Linux) { return 0 }
+    provide { std.Unsafe } {
+        provide { Native, Library, Hook } {
+            let .Some(host) = std.hot.try_box_take<Host>(raw) else { return 1 }
+            let notes: Vec<Note> = []
+            if std.hot.try_box_take<Inbox>(host.inbox) is .Some(box) {
+                notes = std.mem.replace(mut box.notes, [])
+                box.is_scheduled = false
+                std.hot.box_put(host.inbox, move box)
+            }
+            for note in move notes { host.read(move note) }
+            std.hot.box_put(raw, move host)
+        }
+    }
+    0
+}
+
+fn Host.read(mut h: Host, move note: Note) needs { Native, Library, Hook, std.Unsafe } {
+    match move note {
+        .Painted(window) => {
+            if (h.sheets.find_index({ s => s.window == window })) is .Some(i) {
+                h.sheets[i].is_painted = true
+                h.send_frame(i)
+            }
+        }
+        .Said { manager, words } => { if (h.sheets.find_index({ s => s.manager == manager })) is .Some(i) { h.hear(i, words) } }
+        .Cursor(window) => h.show_cursor(window)
+        .Menu { view, menu, x, y, width, height } => {
+            if (h.sheets.find_index({ s => s.view == view })) is .Some(i) { h.show_menu(i, menu, x, y, width, height) } else { let _ = gtk(c"g_object_unref", menu) }
+        }
+        .Caret { context, x, y, height } => {
+            if (h.sheets.find_index({ s => s.context == context })) is .Some(i) { h.report(.Caret { page: h.sheets[i].page, x, y, height }) }
+        }
+        .Crashed(view) => { if (h.sheets.find_index({ s => s.view == view })) is .Some(i) { h.report(.Crashed { page: h.sheets[i].page }) } }
+        .Link(url) => h.report(.Link { url })
+        .Copied => h.read_clipboard()
+        .CopiedHtml(html) => h.clipboard_html = move html
+        .CopiedText(text) => h.report(.Copied { text, html: std.mem.replace(mut h.clipboard_html, "") })
+    }
+}
+
+/// What the script of `page.blood` says.
+fn Host.hear(mut h: Host, i: u64, words: str) needs { Native, Library, Hook, std.Unsafe } {
+    let parts = words.split(" ")
+    let value = if parts.len() > 1 { parts[1].parse_i64() ?? 0 } else { 0 }
+    match parts[0] {
+        "ready" => {
+            h.sheets[i].is_ready = true
+            let waiting = std.mem.replace(mut h.sheets[i].waiting, [])
+            for script in waiting { run_script(mut h.sheets[i], script) }
+        }
+        "placed" => {
+            if value == h.sheets[i].turn.to_i64() {
+                h.sheets[i].shown_turn = h.sheets[i].turn
+                h.sheets[i].is_painted = true
+                h.sheets[i].is_fresh = true
+                h.send_frame(i)
+            }
+        }
+        "fullscreen" => h.report(.Fullscreen { page: h.sheets[i].page, is_on: value != 0 })
+        "picked" => h.close_menu(i, value)
+        _ => {}
+    }
+}

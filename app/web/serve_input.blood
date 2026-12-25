@@ -1,0 +1,270 @@
+/// The pointer, keys, input methods, menus, cursor and clipboard of the web views.
+namespace web
+
+/// `GdkEventType`
+priv const MOTION: u64 = 3
+priv const BUTTON_PRESS: u64 = 4
+priv const BUTTON_RELEASE: u64 = 7
+priv const KEY_PRESS: u64 = 8
+priv const KEY_RELEASE: u64 = 9
+priv const LEAVE: u64 = 11
+priv const FOCUS_CHANGE: u64 = 12
+priv const SCROLL: u64 = 31
+
+/// Hands GTK an event as if a compositor had sent it. `fields` are the bytes of the event's struct after its window, for GDK 3 on a 64-bit system.
+priv fn send_event(kind: u64, window: u64, fields: [u64], is_key: bool = false) needs { Native, Library, std.Unsafe } {
+    let event = gtk(c"gdk_event_new", kind)
+    write_word(event + 8, gtk(c"g_object_ref", window))
+    let _ = Native.write_words(event + 16, fields, fields.len() * 8)
+    let seat = gtk(c"gdk_display_get_default_seat", gtk(c"gdk_display_get_default"))
+    let device = if is_key { gtk(c"gdk_seat_get_keyboard", seat) } else { gtk(c"gdk_seat_get_pointer", seat) }
+    if device != 0 { let _ = gtk(c"gdk_event_set_device", event, device) }
+    let _ = gtk(c"gtk_main_do_event", event)
+    let _ = gtk(c"gdk_event_free", event)
+}
+
+/// `send_event` as the first word of every event struct, with the time in milliseconds behind it.
+priv fn stamp() -> u64 needs { Native, Library, std.Unsafe } { (gtk(c"g_get_monotonic_time") / 1000 & 0xffff_ffff) << 32 }
+
+fn Host.input(mut h: Host, i: u64, input: Input) needs { Native, Library, Hook, std.Unsafe } {
+    let window = gtk(c"gtk_widget_get_window", h.sheets[i].view)
+    if window == 0 { return }
+    let time = stamp()
+    match input {
+        .Move { x, y, state } => send_event(MOTION, window, [time, x.to_bits(), y.to_bits(), 0, state.to_u64(), 0, x.to_bits(), y.to_bits()])
+        .Press { x, y, button, state } => send_event(BUTTON_PRESS, window, [time, x.to_bits(), y.to_bits(), 0, state.to_u64() | button.to_u64() << 32, 0, x.to_bits(), y.to_bits()])
+        .Release { x, y, button, state } => send_event(BUTTON_RELEASE, window, [time, x.to_bits(), y.to_bits(), 0, state.to_u64() | button.to_u64() << 32, 0, x.to_bits(), y.to_bits()])
+        // subwindow, time, position, position on the screen, mode, detail (GDK_NOTIFY_ANCESTOR), focus, state
+        .Leave => send_event(LEAVE, window, [0, 0, time >> 32, 0, 0, 0, 0, 0, 0])
+        // GDK_SCROLL_SMOOTH, whose unit is a step of 40 pixels.
+        .Scroll { x, y, dx, dy, state } => {
+            let steps: [f64; 2] = [dx / 40.0, dy / 40.0]
+            send_event(SCROLL, window, [time, x.to_bits(), y.to_bits(), state.to_u64() | 4 << 32, 0, x.to_bits(), y.to_bits(), steps[0].to_bits(), steps[1].to_bits()])
+        }
+        .Key { is_down, symbol, keycode, state } => {
+            let text = gtk(c"g_strdup", c"".as_ptr())
+            send_event(if is_down { KEY_PRESS } else { KEY_RELEASE }, window, [time, state.to_u64() | symbol.to_u64() << 32, 0, text, keycode.to_u64()], true)
+        }
+        .Commit { text } => h.commit(i, text)
+        .Compose { text, cursor } => h.compose(i, text, cursor)
+        .Focus { is_on } => h.focus(i, is_on)
+    }
+}
+
+/// A page has the caret and `document.hasFocus()` only while its window thinks it is the active one.
+fn Host.focus(mut h: Host, i: u64, is_on: bool) needs { Native, Library, Hook, std.Unsafe } {
+    if h.sheets[i].is_focused == is_on { return }
+    h.sheets[i].is_focused = is_on
+    if is_on { let _ = gtk(c"gtk_window_set_focus", h.sheets[i].window, h.sheets[i].view) }
+    let window = gtk(c"gtk_widget_get_window", h.sheets[i].window)
+    // send_event is a byte, `in` the 16 bits after it.
+    if window != 0 { send_event(FOCUS_CHANGE, window, [1 | (if is_on { 1u64 << 16 } else { 0u64 })], true) }
+}
+
+fn Host.commit(h: Host, i: u64, text: str) needs { Native, Library, std.Unsafe } {
+    let context = h.sheets[i].context
+    provide { std.mem.Arena } { let _ = gtk(c"g_signal_emit_by_name", context, c"committed".as_ptr(), c_text(text).as_ptr()) }
+}
+
+/// Shows what an input method has so far. WebKit asks for it in `on_preedit`. Empty text ends it.
+fn Host.compose(h: Host, i: u64, text: str, cursor: u32) needs { Native, Library, std.Unsafe } {
+    let context = h.sheets[i].context
+    let was = ""
+    if std.hot.try_box_take<Inbox>(h.inbox) is .Some(box) {
+        was = std.mem.replace(mut box.preedit, text.clone())
+        box.preedit_cursor = cursor
+        std.hot.box_put(h.inbox, move box)
+    }
+    if was == "" && text == "" { return }
+    if was == "" { let _ = gtk(c"g_signal_emit_by_name", context, c"preedit-started".as_ptr()) }
+    let _ = gtk(c"g_signal_emit_by_name", context, c"preedit-changed".as_ptr())
+    if text == "" { let _ = gtk(c"g_signal_emit_by_name", context, c"preedit-finished".as_ptr()) }
+}
+
+@c_fn("web_on_preedit")
+priv fn on_preedit(context: u64, text: u64, underlines: u64, cursor: u64) {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.Unsafe } {
+        provide { Native, Library, std.mem.Arena } {
+            let inbox = gtk(c"g_object_get_data", context, c"inbox".as_ptr())
+            let shown = ""
+            let at: u32 = 0
+            if std.hot.try_box_take<Inbox>(inbox) is .Some(box) {
+                shown = box.preedit.clone()
+                at = box.preedit_cursor
+                std.hot.box_put(inbox, move box)
+            }
+            let length: u64 = 0
+            for _ in shown.chars() { length += 1 }
+            if text != 0 { write_word(text, gtk(c"g_strdup", c_text(shown).as_ptr())) }
+            if underlines != 0 {
+                write_word(underlines, if length == 0 { 0 } else { gtk(c"g_list_append", 0, gtk(c"webkit_input_method_underline_new", 0, length)) })
+            }
+            if cursor != 0 { std.ffi.MutPtr.from_raw<u32>(cursor).write(at) }
+        }
+    }
+}
+
+@c_fn("web_on_caret")
+priv fn on_caret(context: u64, x: i32, y: i32, _width: i32, height: i32) {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.Unsafe } {
+        provide { Native, Library, Hook } { leave(gtk(c"g_object_get_data", context, c"inbox".as_ptr()), .Caret { context, x, y, height }) }
+    }
+}
+
+/// The page's window tells when WebKit gives it another cursor.
+fn Host.watch_cursor(mut h: Host, i: u64) needs { Native, Library, Hook, std.Unsafe } {
+    let window = gtk(c"gtk_widget_get_window", h.sheets[i].view)
+    if window == 0 || window == h.sheets[i].cursor { return }
+    h.sheets[i].cursor = window
+    connect(window, c"notify::cursor", Hook.cursor().raw(), h.inbox)
+}
+
+@c_fn("web_on_cursor")
+priv fn on_cursor(window: u64, _property: u64, inbox: u64) {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.Unsafe } { provide { Native, Library, Hook } { leave(inbox, .Cursor(window)) } }
+}
+
+/// WebKit makes its cursors by these names, and GDK has one object for each name.
+priv const CURSOR_NAMES: [str; 30] = [
+    "default", "pointer", "text", "vertical-text", "grab", "grabbing", "wait", "progress", "help", "crosshair", "move", "all-scroll", "not-allowed", "no-drop", "cell"
+    "context-menu", "alias", "copy", "zoom-in", "zoom-out", "none", "ew-resize", "ns-resize", "nwse-resize", "nesw-resize", "col-resize", "row-resize", "e-resize", "s-resize", "se-resize"
+]
+
+fn Host.show_cursor(mut h: Host, window: u64) needs { Native, Library, std.Unsafe } {
+    let .Some(i) = h.sheets.find_index({ s => s.cursor == window }) else { return }
+    if h.cursors.is_empty() {
+        let display = gtk(c"gdk_display_get_default")
+        for name in CURSOR_NAMES {
+            provide { std.mem.Arena } {
+                let cursor = gtk(c"gdk_cursor_new_from_name", display, c_text(name).as_ptr())
+                if cursor != 0 { h.cursors.push((name.clone(), cursor)) }
+            }
+        }
+    }
+    let shown = gtk(c"gdk_window_get_cursor", window)
+    let name = "default"
+    for (known, cursor) in h.cursors { if cursor == shown { name = known.clone() } }
+    h.report(.Cursor { page: h.sheets[i].page, name })
+}
+
+/// A `<select>`'s choices. GTK would open them in a window, so the page's document shows them.
+@c_fn("web_on_menu")
+priv fn on_menu(view: u64, menu: u64, _event: u64, rectangle: u64, inbox: u64) -> i32 {
+    if !(std.os.target() is .Linux) { return 0 }
+    provide { std.Unsafe } {
+        provide { Native, Library, Hook } {
+            let area: [u64; 2] = [0; 2]
+            if rectangle != 0 { let _ = Native.read_words(mut area, rectangle, 16) }
+            leave(inbox, .Menu { view, menu: gtk(c"g_object_ref", menu), x: word_i32(area[0]), y: word_i32(area[0] >> 32), width: word_i32(area[1]), height: word_i32(area[1] >> 32) })
+        }
+    }
+    1
+}
+
+fn Host.show_menu(mut h: Host, i: u64, menu: u64, x: i32, y: i32, width: i32, height: i32) needs { Native, Library, std.Unsafe } {
+    h.close_menu(i, -1)
+    h.sheets[i].menu = menu
+    let out = std.bytes.Bytes.new()
+    out.push_str("cutboard.menu({x:$x,y:$y,width:$width,height:$height,items:[")
+    let n = gtk(c"webkit_option_menu_get_n_items", menu) & 0xffff_ffff
+    for k in 0..n {
+        let item = gtk(c"webkit_option_menu_get_item", menu, k)
+        if k > 0 { out.push_str(",") }
+        out.push_str("{group:${is_so(c"webkit_option_menu_item_is_group_label", item)},off:${!is_so(c"webkit_option_menu_item_is_enabled", item)},on:${is_so(c"webkit_option_menu_item_is_selected", item)}")
+        push_text(mut out, "label", text_at(gtk(c"webkit_option_menu_item_get_label", item)))
+        out.push_str("}")
+    }
+    out.push_str("]})")
+    run_script(mut h.sheets[i], out.to_str() ?? "")
+}
+
+/// `choice` is an item's position, or -1 for none.
+fn Host.close_menu(mut h: Host, i: u64, choice: i64) needs { Native, Library, std.Unsafe } {
+    let menu = std.mem.replace(mut h.sheets[i].menu, 0)
+    if menu == 0 { return }
+    let _ = if choice >= 0 { gtk(c"webkit_option_menu_activate_item", menu, choice.to_u64()) } else { 0 }
+    let _ = gtk(c"webkit_option_menu_close", menu)
+    let _ = gtk(c"g_object_unref", menu)
+}
+
+/// `GDK_SELECTION_CLIPBOARD`
+priv fn clipboard() -> u64 needs { Native, Library, std.Unsafe } { gtk(c"gtk_clipboard_get", 69) }
+
+/// GTK has no clipboard here, because this process never has the keyboard. What the system's holds is put in place for a paste, and
+/// a page that copies takes that place, which GTK tells.
+fn Host.claim_clipboard(mut h: Host, move text: str, move html: str) needs { Native, Library, Hook, std.Unsafe } {
+    let has_html = html != ""
+    let .Some(box) = std.hot.try_box_take<Inbox>(h.inbox) else { return }
+    box.clip_text = move text
+    box.clip_html = move html
+    box.is_claiming = true
+    std.hot.box_put(h.inbox, move box)
+    // GtkTargetEntry: a name, then flags and our own number for it.
+    let targets = gtk(c"g_malloc0", 48)
+    let names: [std.ffi.CStr; 3] = [c"UTF8_STRING", c"text/plain;charset=utf-8", c"text/html"]
+    for k in 0..names.len() {
+        write_word(targets + k * 16, names[k].as_ptr())
+        write_word(targets + k * 16 + 8, (if k == 2 { 1u64 } else { 0u64 }) << 32)
+    }
+    let _ = gtk(c"gtk_clipboard_set_with_data", clipboard(), targets, if has_html { 3 } else { 2 }, Hook.paste().raw(), Hook.clipboard_lost().raw(), h.inbox)
+    let _ = gtk(c"g_free", targets)
+    if std.hot.try_box_take<Inbox>(h.inbox) is .Some(back) {
+        back.is_claiming = false
+        std.hot.box_put(h.inbox, move back)
+    }
+}
+
+/// A page pastes what the system's clipboard holds.
+@c_fn("web_on_paste")
+priv fn on_paste(_clipboard: u64, selection: u64, kind: u32, inbox: u64) {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.Unsafe } {
+        provide { Native, Library, std.mem.Arena } {
+            let .Some(box) = std.hot.try_box_take<Inbox>(inbox) else { return }
+            let text = c_text(if kind == 1 { box.clip_html } else { box.clip_text })
+            std.hot.box_put(inbox, move box)
+            if kind == 1 {
+                let _ = gtk(c"gtk_selection_data_set", selection, gtk(c"gdk_atom_intern_static_string", c"text/html".as_ptr()), 8, text.as_ptr(), text.len())
+            } else {
+                let _ = gtk(c"gtk_selection_data_set_text", selection, text.as_ptr(), text.len())
+            }
+        }
+    }
+}
+
+@c_fn("web_on_clipboard_lost")
+priv fn on_clipboard_lost(_clipboard: u64, inbox: u64) {
+    if !(std.os.target() is .Linux) { return }
+    let is_own = std.hot.try_with_box<Inbox, bool>(inbox) { box => box.is_claiming } ?? true
+    if is_own { return }
+    provide { std.Unsafe } { provide { Native, Library, Hook } { leave(inbox, .Copied) } }
+}
+
+fn Host.read_clipboard(h: Host) needs { Native, Library, Hook, std.Unsafe } {
+    let _ = gtk(c"gtk_clipboard_request_contents", clipboard(), gtk(c"gdk_atom_intern_static_string", c"text/html".as_ptr()), Hook.clipboard_html().raw(), h.inbox)
+    let _ = gtk(c"gtk_clipboard_request_text", clipboard(), Hook.clipboard_text().raw(), h.inbox)
+}
+
+@c_fn("web_on_clipboard_html")
+priv fn on_clipboard_html(_clipboard: u64, selection: u64, inbox: u64) {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.Unsafe } {
+        provide { Native, Library, Hook } {
+            let n = number_of(c"gtk_selection_data_get_length", selection)
+            if n <= 0 { return }
+            let data = gtk(c"gtk_selection_data_get_data", selection)
+            let bytes = Vec.filled<u8>(n.to_u64(), 0)
+            let _ = Native.copy_out(mut bytes, data, n.to_u64())
+            leave(inbox, .CopiedHtml(std.text.from_utf8_lossy(bytes)))
+        }
+    }
+}
+
+@c_fn("web_on_clipboard_text")
+priv fn on_clipboard_text(_clipboard: u64, text: u64, inbox: u64) {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.Unsafe } { provide { Native, Library, Hook } { leave(inbox, .CopiedText(text_at(text))) } }
+}

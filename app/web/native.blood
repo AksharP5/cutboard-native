@@ -1,0 +1,96 @@
+/// The system calls of this package. Pointers and handles are opaque `u64` words.
+namespace web
+
+/// Everything the app's own process needs. The web views themselves are reached through functions found at run time, so no program links them.
+pub shareable extern service Native {
+    fn copy_out(@ptr mut dst: [u8], src: u64, n: u64) -> u64 = "memcpy";
+    fn copy_in(dst: u64, @ptr src: [u8], n: u64) -> u64 = "memcpy";
+    fn read_words(@ptr mut dst: [u64], src: u64, n: u64) -> u64 = "memcpy";
+    fn write_words(dst: u64, @ptr src: [u64], n: u64) -> u64 = "memcpy";
+    fn strlen(text: u64) -> u64 = "strlen";
+
+    @target(os: "linux")
+    fn socketpair(domain: i32, kind: i32, protocol: i32, @ptr mut fds: [i32]) -> i32 = "socketpair";
+    @target(os: "linux")
+    fn send(fd: i32, @ptr bytes: [u8], n: u64, flags: i32) -> i64 = "send";
+    @target(os: "linux")
+    fn recv(fd: i32, @ptr mut bytes: [u8], n: u64, flags: i32) -> i64 = "recv";
+    @target(os: "linux")
+    fn shutdown(fd: i32, how: i32) -> i32 = "shutdown";
+    @target(os: "linux")
+    fn close(fd: i32) -> i32 = "close";
+    @target(os: "linux")
+    fn poll(@ptr mut fds: [u64], count: u64, timeout_ms: i32) -> i32 = "poll";
+    @target(os: "linux")
+    fn eventfd(start: u32, flags: i32) -> i32 = "eventfd";
+    @target(os: "linux")
+    fn read_count(fd: i32, @ptr mut count: [u64], n: u64) -> i64 = "read";
+    @target(os: "linux")
+    fn write_count(fd: i32, @ptr count: [u64], n: u64) -> i64 = "write";
+    @target(os: "linux")
+    fn memfd_create(name: std.ffi.CStr, flags: u32) -> i32 = "memfd_create";
+    @target(os: "linux")
+    fn ftruncate(fd: i32, size: i64) -> i32 = "ftruncate";
+    @target(os: "linux")
+    fn fallocate(fd: i32, mode: i32, from: i64, size: i64) -> i32 = "fallocate";
+    @target(os: "linux")
+    fn mmap(at: u64, size: u64, protection: i32, flags: i32, fd: i32, from: i64) -> u64 = "mmap";
+    @target(os: "linux")
+    fn munmap(at: u64, size: u64) -> i32 = "munmap";
+    @target(os: "linux")
+    fn spawn_actions(@ptr mut actions: [u64]) -> i32 = "posix_spawn_file_actions_init";
+    @target(os: "linux")
+    fn spawn_dup(@ptr mut actions: [u64], from: i32, to: i32) -> i32 = "posix_spawn_file_actions_adddup2";
+    @target(os: "linux")
+    fn spawn_close(@ptr mut actions: [u64], fd: i32) -> i32 = "posix_spawn_file_actions_addclose";
+    @target(os: "linux")
+    fn spawn_actions_end(@ptr mut actions: [u64]) -> i32 = "posix_spawn_file_actions_destroy";
+    @target(os: "linux")
+    fn spawn(@ptr mut pid: [i32], path: std.ffi.CStr, @ptr actions: [u64], attributes: u64, @ptr words: [u64], environment: u64) -> i32 = "posix_spawn";
+    @target(os: "linux")
+    fn waitpid(pid: i32, status: u64, options: i32) -> i32 = "waitpid";
+    @target(os: "linux")
+    fn kill(pid: i32, signal: i32) -> i32 = "kill";
+    @target(os: "linux")
+    fn thread_start(@ptr mut thread: [u64], attributes: u64, body: std.ffi.CFn<fn(u64) -> u64>, context: u64) -> i32 = "pthread_create";
+    @target(os: "linux")
+    fn thread_join(thread: u64, result: u64) -> i32 = "pthread_join";
+    @target(os: "linux")
+    fn setenv(name: std.ffi.CStr, value: std.ffi.CStr, replace: i32) -> i32 = "setenv";
+    fn dlopen(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen";
+    @target(os: "linux", os: "macos")
+    fn dlsym(library: u64, name: std.ffi.CStr) -> u64 = "dlsym";
+
+    /// The web view process, whose body needs calls that a package using this one may not make.
+    @target(os: "linux")
+    fn serve_pages() -> i32 = "web_serve_pages";
+    @target(os: "linux")
+    @c_symbol("web_watch")
+    fn watch_hook() -> std.ffi.CFn<fn(u64) -> u64>;
+}
+
+priv fn write_word(at: u64, word: u64) needs { Native } {
+    let words: [u64; 1] = [word]
+    let _ = Native.write_words(at, words, 8)
+}
+
+priv fn read_word(at: u64) -> u64 needs { Native } {
+    let words: [u64; 1] = [0]
+    let _ = Native.read_words(mut words, at, 8)
+    words[0]
+}
+
+/// A NUL-terminated string at `at`. Invalid UTF-8 becomes U+FFFD.
+priv fn text_at(at: u64) -> str needs { Native } {
+    if at == 0 { return "" }
+    let n = Native.strlen(at)
+    let bytes = Vec.filled<u8>(n, 0)
+    let _ = Native.copy_out(mut bytes, at, n)
+    std.text.from_utf8_lossy(bytes)
+}
+
+/// `s` for C, cut at the first NUL because C would stop there anyway.
+priv fn c_text(s: str) -> std.ffi.CStr needs { std.mem.Arena } {
+    let end = s.find("\0") ?? s.len()
+    std.ffi.CStr.from_str(s[0..end]) ?? c""
+}
