@@ -1,0 +1,86 @@
+/// The lines between Cynefin domains: wavy ones, the same for the same seed, and the cliff between Clear and Chaotic. Port of Pele's
+/// `diagrams/cynefin/boundaries.ts`. A curve is a list of numbers: a start point, then two control points and an end point for each segment.
+namespace mermaid
+
+/// What JavaScript's `| 0` keeps of a number, as bits.
+priv fn low_bits(x: f64) -> u32 {
+    let t = std.f64.trunc(x)
+    let r = t - std.f64.floor(t / 4294967296.0) * 4294967296.0
+    r.to_u64().to_u32()
+}
+
+/// One step of mulberry32: a number from 0 to 1.
+priv fn seeded_random(seed: f64) -> f64 {
+    let t = low_bits(seed + 1831565813.0)
+    t = (t ^ t >> 15).wrapping_mul(t | 1)
+    t = t ^ t.wrapping_add((t ^ t >> 7).wrapping_mul(t | 61))
+    (t ^ t >> 14).to_f64() / 4294967296.0
+}
+
+/// The seed of a diagram that sets none: the hash of the name `pele`.
+const NAME_SEED: f64 = 3437102.0
+
+/// Multipliers that vary the seed for each point and each control point. A pinned end stays on the center line.
+struct WaveLook { vertical: bool, point_step: f64, control_step: f64, control_shift: f64, pin_start: bool = false, pin_end: bool = false }
+
+/// A wavy line along one axis, centered on `center` in the other. Points are off by up to `amplitude`.
+priv fn wave_curve(from: f64, to: f64, center: f64, seed: f64, amplitude: f64, look: WaveLook) -> Vec<f64> {
+    let step = (to - from) / 4.0
+    let along: Vec<f64> = []
+    let across: Vec<f64> = []
+    for i in 0..5 {
+        let pinned = i == 0 && look.pin_start || i == 4 && look.pin_end
+        along.push(from + i.to_f64() * step)
+        across.push(if pinned { center } else { center + seeded_random(seed + i.to_f64() * look.point_step) * amplitude * 2.0 - amplitude })
+    }
+    let out = if look.vertical { [across[0], along[0]] } else { [along[0], across[0]] }
+    for i: u64 in 0..4 {
+        let mid = (along[i] + along[i + 1]) / 2.0
+        let offset = amplitude * 1.5 * (if i % 2 == 0 { 1.0 } else { -1.0 }) * seeded_random(seed + i.to_f64() * look.control_step + look.control_shift)
+        let points = if look.vertical {
+            [across[i] + offset, mid, across[i + 1] - offset, mid, across[i + 1], along[i + 1]]
+        } else {
+            [mid, across[i] + offset, mid, across[i + 1] - offset, along[i + 1], across[i + 1]]
+        }
+        push_all(mut out, points)
+    }
+    out
+}
+
+/// The cliff: a steep S from the top down to the bottom.
+priv fn cliff_curve(cx: f64, top: f64, bottom: f64, amplitude: f64) -> Vec<f64> {
+    let h = bottom - top
+    [
+        cx, top, cx + amplitude, top + h * 0.2, cx - amplitude * 1.5, top + h * 0.55, cx + amplitude * 0.5, top + h * 0.75
+        cx - amplitude, top + h * 0.85, cx + amplitude * 0.3, top + h * 0.95, cx, bottom
+    ]
+}
+
+priv fn curve_start(c: [f64]) -> str { xy(c[0], c[1]) }
+priv fn curve_end(c: [f64]) -> str { xy(c[c.len() - 2], c[c.len() - 1]) }
+
+/// Goes on from the curve's start to its end.
+priv fn along_curve(c: [f64]) -> str {
+    let d = ""
+    let i: u64 = 2
+    while i < c.len() {
+        d.push("C${xy(c[i], c[i + 1])} ${xy(c[i + 2], c[i + 3])} ${xy(c[i + 4], c[i + 5])}")
+        i += 6
+    }
+    d
+}
+
+/// Goes on from the curve's end back to its start.
+priv fn back_along_curve(c: [f64]) -> str {
+    let d = ""
+    let i = c.len()
+    while i > 2 {
+        i -= 6
+        d.push("C${xy(c[i + 2], c[i + 3])} ${xy(c[i], c[i + 1])} ${xy(c[i - 2], c[i - 1])}")
+    }
+    d
+}
+
+priv fn curve_path(c: [f64]) -> str { "M${curve_start(c)}${along_curve(c)}" }
+
+priv fn ellipse_path(cx: f64, cy: f64, rx: f64, ry: f64) -> str { "M${xy(cx - rx, cy)}A${xy(rx, ry)} 0 1,1 ${xy(cx + rx, cy)}A${xy(rx, ry)} 0 1,1 ${xy(cx - rx, cy)}Z" }

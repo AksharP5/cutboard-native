@@ -115,7 +115,9 @@ function worldOf(r: Recorder) {
 
   const step = (step: { do: string; [key: string]: unknown }, play: () => void, answers: Answers = {}, wait?: number) => {
     world.answers = answers;
-    return r.step({ ...step, ...(Object.keys(answers).length ? { answers } : {}), ...(wait ? { wait } : {}) }, play, settle);
+    r.settle = settle;
+    return r.step({ ...step, ...(Object.keys(answers).length ? { answers } : {}), ...(wait ? { wait } : {}) }, play)
+      .finally(() => { r.settle = undefined; });
   };
   const focus = () => document.querySelector<HTMLElement>(".excalidraw-container")!.focus();
   const popup = () => document.querySelector<HTMLElement>(".excalidraw-hyperlinkContainer")!;

@@ -87,11 +87,12 @@ priv fn hover_handles(mut e: Editor, selected: [u64], at: geo.Point, device: mod
         if shape.get_cursor_for_resizing_element(.None, handle) is .Some(cursor) { e.set_cursor(Cursor.of(cursor)) }
         return true
     }
-    // The points of a line come before the handles of its box.
+    // The points of a line come before the handles of its box, once a move has found the pointer on one.
+    let over = e.get_transform_handle_at(selected, at, device)
     if e.state.selected_linear_element is .Some(line) {
         if selected.len() == 1 && !line.is_editing { hover_selected_linear_element(mut e, at) }
     }
-    let .Some(grabbed) = e.get_transform_handle_at(selected, at, device) else { return false }
+    let .Some(grabbed) = over else { return false }
     let cursor = if grabbed.element is .Some(i) {
         shape.get_cursor_for_resizing_element(.Some(e.scene.elements[i]), grabbed.handle)
     } else {
@@ -153,7 +154,7 @@ priv fn move_press(mut e: Editor, mut p: Press, event: Pointer) {
         return
     }
     if tool is .Laser { e.trails.laser.add_point(at.x, at.y, e.now) }
-    if draw_shape_pointer_move(mut e, at) { return }
+    if draw_shape_pointer_move(mut e, at, event) { return }
     if p.resize.is_resizing {
         p.last_coords = at
         if maybe_handle_resize(mut e, mut p, event.mods) { return }

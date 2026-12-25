@@ -1,0 +1,71 @@
+namespace typeface
+
+priv fn weight_of(n: std.json.DocNode) -> Weight {
+    match num(n, "weight").to_u32() {
+        500 => .Medium
+        600 => .SemiBold
+        700 => .Bold
+        _ => .Regular
+    }
+}
+
+test "heavier text is as wide as in Chromium" {
+    provide { std.sys.SystemFs } {
+        let doc = std.json.Doc.parse(fixture("weights")?)?
+        let fonts = test_fonts()?
+        defer fonts.close()
+        let report = Report {}
+        let lines = field(doc.root(), "lines")?
+        for i in 0..lines.len() {
+            let c = item(lines, i)?
+            let text = text_of(field(c, "text")?)
+            let font = Font { family: num(c, "family").to_u32(), size: num(c, "size"), weight: weight_of(c) }
+            for width in [get_line_width(mut fonts, text, font), layout_line(mut fonts, text, font, false).width] {
+                if (width - num(c, "width")).abs() > 0.002 {
+                    note(mut report, "family ${font.family} ${num(c, "weight")} ${font.size}px '${text}': ${width}, not ${num(c, "width")}")
+                }
+            }
+        }
+        assert "${report.wrong} of ${lines.len()}${report.sample}" == "0 of 240"
+    }
+}
+
+priv fn compare_weights() -> str needs { std.sys.Fs, std.tasks.Tasks }
+    fails { std.sys.IoError, std.json.Bad, std.Malformed, NotFound, image.Error } {
+    let doc = std.json.Doc.parse(fixture("weights")?)?
+    let fonts = test_fonts()?
+    defer fonts.close()
+    let report = Report {}
+    let pictures = field(doc.root(), "pictures")?
+    let renderer = raster.Renderer.new()
+    for i in 0..pictures.len() {
+        let c = item(pictures, i)?
+        let font = Font { family: num(c, "family").to_u32(), size: num(c, "size"), weight: weight_of(c) }
+        let .Some(stored) = model.parse_data_url("data:image/png;base64,${text_of(field(c, "png")?)}") else { fail NotFound {} }
+        let decoded = image.decode(stored.bytes, image.Caps {})?
+        let line = layout_line(mut fonts, text_of(field(c, "text")?), font, false)
+        let list = raster.List.new()
+        for run in line.runs { list.glyph_run(run.face, font.size, run.glyphs, raster.Color.BLACK) }
+        let got = raster.Pixels.new(decoded.w, decoded.h)
+        renderer.render(list, geo.Affine.translation(num(c, "x"), num(c, "y")), mut got, [got.rect()], .None,
+            raster.ImageStore.new(), raster.ListStore.new(), GlyphShapes { fonts })
+        let sum: f64 = 0.0
+        let ink: f64 = 0.0
+        let drawn: f64 = 0.0
+        for j in 0..got.data.len() / 4 {
+            let a = got.data[4 * j + 3].to_f64()
+            let b = decoded.pixels[4 * j + 3].to_f64()
+            sum += (a - b).abs()
+            drawn += a
+            ink += b
+        }
+        if sum / ink > 0.07 || (drawn / ink - 1.0).abs() > 0.04 { note(mut report, "family ${font.family} ${num(c, "weight")} ${font.size}px: off by ${sum / ink}, ${drawn / ink} of the ink") }
+    }
+    "${report.wrong} of ${pictures.len()}${report.sample}"
+}
+
+test "heavier letters look as they do in Chromium" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        assert compare_weights()? == "0 of 24"
+    }
+}
