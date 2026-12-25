@@ -1,7 +1,7 @@
 /// Sine and cosine to within a hair of half an ulp. Hachure lines end on whole pixels, so whether a dash fits, or
 /// which pixel an edge rounds to, hangs on the last bit of these; `std.f64.sin_cos` is off by one there about one
 /// time in five, against one in hundreds for the C library JavaScript engines use.
-namespace sketch
+namespace geo.js
 
 priv const HALF_PI_HEAD: f64 = 1.5707963267341256
 priv const HALF_PI_MIDDLE: f64 = 6.077100506303966e-11
@@ -10,10 +10,13 @@ priv const HALF_PI_TAIL: f64 = 2.0222662487959506e-21
 priv const HALF_PI: f64 = 1.5707963267948966
 priv const HALF_PI_REST: f64 = 6.123233995736766e-17
 
-/// `(sin(x), cos(x))`, by the angle sum with the nearest of the tabulated `k / 128`.
+/// Sine and what it leaves out, then cosine and the same, by the angle sum with the nearest of the tabulated `k / 128`.
 @overflow(wrap)
-priv fn sin_cos(x: f64) -> (f64, f64) {
-    if !(x.abs() < 100000.0) { return std.f64.sin_cos(x) }
+priv fn sin_cos_parts(x: f64) -> (f64, f64, f64, f64) {
+    if !(x.abs() < 100000.0) {
+        let (sin, cos) = std.f64.sin_cos(x)
+        return (sin, 0.0, cos, 0.0)
+    }
     let n = std.f64.round_ties_even(x / HALF_PI_HEAD)
     let head = x - n * HALF_PI_HEAD
     let middle = n * HALF_PI_MIDDLE
@@ -30,18 +33,41 @@ priv fn sin_cos(x: f64) -> (f64, f64) {
     let t2 = t * t
     let s = t + (dt - t * t2 * (1.0 / 6.0 - t2 * (1.0 / 120.0)))
     let c = t * dt + t2 * (0.5 - t2 * (1.0 / 24.0 - t2 * (1.0 / 720.0)))
-    let sin = sign * (row[0] + (row[1] + s * row[3] - row[0] * c + row[2] * s))
-    let cos = row[2] + (row[3] - s * row[1] - row[2] * c - row[0] * s)
+    let sin_rest = row[1] + s * row[3] - row[0] * c + row[2] * s
+    let cos_rest = row[3] - s * row[1] - row[2] * c - row[0] * s
+    let sin = row[0] + sin_rest
+    let cos = row[2] + cos_rest
+    let sin_left = sign * (sin_rest - (sin - row[0]))
+    let cos_left = cos_rest - (cos - row[2])
+    sin = sign * sin
     match n.to_i64() & 3 {
-        0 => (sin, cos)
-        1 => (cos, -sin)
-        2 => (-sin, -cos)
-        _ => (-cos, sin)
+        0 => (sin, sin_left, cos, cos_left)
+        1 => (cos, cos_left, -sin, -sin_left)
+        2 => (-sin, -sin_left, -cos, -cos_left)
+        _ => (-cos, -cos_left, sin, sin_left)
     }
 }
 
+/// `(Math.sin(x), Math.cos(x))`.
+pub fn sin_cos(x: f64) -> (f64, f64) {
+    let (sin, _, cos, _) = sin_cos_parts(x)
+    (sin, cos)
+}
+
+/// `Math.sin`.
+pub fn sin(x: f64) -> f64 { sin_cos_parts(x).0 }
+/// `Math.cos`.
+pub fn cos(x: f64) -> f64 { sin_cos_parts(x).2 }
+
+/// `Math.tan`.
+pub fn tan(x: f64) -> f64 {
+    let (sin, sin_left, cos, cos_left) = sin_cos_parts(x)
+    let rough = sin / cos
+    rough + (std.f64.fma(-rough, cos, sin) + sin_left - rough * cos_left) / cos
+}
+
 /// `Math.atan2`, as close as `sin_cos`. The laser draws one more or one fewer cap point depending on this last bit.
-priv fn atan2(y: f64, x: f64) -> f64 {
+pub fn atan2(y: f64, x: f64) -> f64 {
     let rough = std.f64.atan2(y, x)
     let steep = y.abs() > x.abs()
     let num = if steep { x.abs() } else { y.abs() }
@@ -56,7 +82,7 @@ priv fn atan2(y: f64, x: f64) -> f64 {
     let exact_part = std.f64.fma(num, row[2], -p) - std.f64.fma(den, row[0], -q)
     let tan = (p - q + (exact_part + (num * row[3] - den * row[1]))) / (den * row[2] + num * row[0])
     let t2 = tan * tan
-    let d = tan - tan * t2 * (1.0 / 3.0 - t2 * (1.0 / 5.0))
+    let d = tan - tan * t2 * (1.0 / 3.0 - t2 * (1.0 / 5.0 - t2 * (1.0 / 7.0)))
 
     let toward = if steep == (x < 0.0) { 1.0 } else { -1.0 }
     let quarter = if steep { 1.0 } else if x < 0.0 { 2.0 } else { 0.0 }
@@ -67,6 +93,9 @@ priv fn atan2(y: f64, x: f64) -> f64 {
     let angle = head + (step - (head - base) + (sign * d + quarter * HALF_PI_REST))
     if y < 0.0 { -angle } else { angle }
 }
+
+/// `Math.atan`.
+pub fn atan(x: f64) -> f64 { atan2(x, 1.0) }
 
 /// `sin(k / 128)` and `cos(k / 128)`, each as a double and what it leaves out.
 priv const SIN_COS: [[f64; 4]; 102] = [
