@@ -7,9 +7,10 @@ import { boxOf, HEIGHT, WIDTH } from "./screen";
 import React from "react";
 import { vi } from "vitest";
 import { reseed, setDateTimeForTests } from "@excalidraw/common";
-import { getLineWidth, isElementLink } from "@excalidraw/element";
+import { getLineWidth, hitElementItself, isElementLink, newElement } from "@excalidraw/element";
 import { CaptureUpdateAction } from "@excalidraw/history";
-import type { ExcalidrawElement, FontString } from "@excalidraw/element/types";
+import { pointFrom } from "@excalidraw/math";
+import type { ElementsMap, ExcalidrawElement, FileId, FontString } from "@excalidraw/element/types";
 
 import { Excalidraw } from "../../index";
 import english from "../../locales/en.json";
@@ -41,7 +42,8 @@ type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 type Record_ = { [key: string]: Json };
 type Snapshot = { elements: { [id: string]: Record_ }; order: string[]; state: Record_; undo: number; redo: number };
 
-export type Setup = { elements?: readonly ExcalidrawElement[]; state?: Partial<AppState> };
+/** `images` holds the natural sizes of the images that have loaded, by file id. */
+export type Setup = { elements?: readonly ExcalidrawElement[]; state?: Partial<AppState>; images?: { [file: string]: { width: number; height: number } } };
 /** `watch` adds to the state that is compared, with `Recorder.named` for ids; `app/editor/replay_panel_tests.blood` and `outside_tests.blood` know the keys. */
 export type Case = {
   name: string;
@@ -404,6 +406,17 @@ export class Recorder {
 
   wait(ms: number) { return this.step({ do: "wait", wait: ms }, () => {}); }
 
+  /**
+   * The window gets or loses the keyboard. Upstream keeps the answer of its last hit test, and gives it again for an
+   * element that a drag has moved since; that is forgotten here.
+   */
+  focus(gained: boolean) {
+    return this.step({ do: "focus", gained }, () => {
+      hitElementItself({ point: pointFrom(FAR.x, FAR.y), element: FAR, threshold: 1, elementsMap: new Map() as ElementsMap });
+      fireEvent[gained ? "focus" : "blur"](window);
+    });
+  }
+
   /** State as the replayer sets it: the names of `AppState`, with the ids of the script. */
   patch(patch: Partial<AppState>) {
     const byId = Object.fromEntries(ID_MAPS.filter(key => patch[key]).map(key => [
@@ -446,6 +459,8 @@ export const codeOf = (key: string) => {
     "\\": "Backslash", Shift: "ShiftLeft", Control: "ControlLeft", Alt: "AltLeft", Meta: "MetaLeft" } as Record<string, string>)[key] ?? key;
 };
 
+const FAR = newElement({ type: "rectangle", x: -1e6, y: -1e6, width: 10, height: 10 });
+
 const START = Date.UTC(2026, 0, 1);
 
 /** Where a browser puts the name of a frame. */
@@ -481,7 +496,11 @@ export async function record({ name, setup, script, watch, inWorld }: Case) {
       h.app.refreshEditorInterface();
       (h.app as any).updateDOMRect();
     });
-    const { elements = [], state = {} } = typeof setup === "function" ? setup() : setup ?? {};
+    const { elements = [], state = {}, images = {} } = typeof setup === "function" ? setup() : setup ?? {};
+    for (const [file, { width, height }] of Object.entries(images)) {
+      const image = Object.defineProperties(new Image(), { naturalWidth: { value: width }, naturalHeight: { value: height } });
+      h.app.imageCache.set(file as FileId, { image, mimeType: "image/png" });
+    }
     await act(async () => {
       h.app.updateScene({ elements, appState: state as any, captureUpdate: CaptureUpdateAction.NEVER });
       await vi.advanceTimersByTimeAsync(1000);
@@ -499,6 +518,7 @@ export async function record({ name, setup, script, watch, inWorld }: Case) {
       formFactor: h.app.editorInterface.formFactor,
       elements: named,
       state: recorder.patch(state),
+      ...(Object.keys(images).length && { images }),
       before,
       steps: recorder.steps,
       after: recorder.after,

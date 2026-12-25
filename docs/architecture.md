@@ -101,7 +101,7 @@ The proof is the real `App`, driven in upstream's own vitest setup, against `Edi
 }
 ```
 
-`elements` and `state` start the case. `wait` is how many milliseconds pass before the step, 0 if left out, and timers that fall due run first. `after` has one entry for each step, and each holds only what is different from the entry before it: changed properties by element id, `null` for one that was removed, the order of the elements, the watched state, and the lengths of the two stacks.
+`elements` and `state` start the case, and `images` has the natural sizes of loaded images by file id. `wait` is how many milliseconds pass before the step, 0 if left out, and timers that fall due run first. `after` has one entry for each step, and each holds only what is different from the entry before it: changed properties by element id, `null` for one that was removed, the order of the elements, the watched state, and the lengths of the two stacks.
 
 | `do` | Fields |
 |---|---|
@@ -114,6 +114,7 @@ The proof is the real `App`, driven in upstream's own vitest setup, against `Edi
 | `frameName` | `text` typed into the field for the name of a frame, `null` for Enter |
 | `state` | `patch`: state by upstream's names |
 | `set` | `tool`, `elements` and `state`: what a test of upstream changed without an event |
+| `focus` | `gained`: whether the window got the keyboard or lost it |
 | `wait` | nothing, only time passes |
 
 `mods` is any of `shift`, `ctrl` and `alt`, separated by spaces.

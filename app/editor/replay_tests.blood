@@ -138,6 +138,7 @@ fn play(mut e: Editor, mut p: Player, mut names: Names, step: std.json.Cursor) -
         "cancel" => .Pointer(pointer_of(mut p, step, .Cancel))
         "wheel" => .Wheel(Wheel { x: json_num(step, "x"), y: json_num(step, "y"), dx: json_num(step, "dx"), dy: json_num(step, "dy"), buttons: json_num(step, "buttons").to_u64().to_u32(), mods: mods_of(step) })
         "key" => .Key(Key { down: !json_flag(step, "up"), key: json_text(step, "key"), code: json_text(step, "code"), mods: mods_of(step) })
+        "focus" => .Focus { gained: json_flag(step, "gained") }
         "frameName" => .FrameName(if json_part(step, "text") is .Some(text) { if text_in(text) is .Some(typed) { .Typed { text: typed } } else { .Done } } else { .Done })
         "tool" => {
             let locked: Option<bool> = if json_part(step, "locked") is .Some(v) { .Some(v.as_bool() ?? false) } else { .None }
@@ -379,6 +380,12 @@ fn replay_case(case: std.json.Cursor, words: std.json.Value, move fonts: typefac
     e.ui.shows_frame_names = json_part(case, "frameNames").is_some()
     e.links.location = "http://localhost:3000/"
     e.ui.form_factor = match json_text(case, "formFactor") { "phone" => .Phone, "tablet" => .Tablet, _ => .Desktop }
+    if json_part(case, "images") is .Some(images) {
+        let files = images
+        while (files.next_field() ?? .None) is .Some(f) {
+            e.image_sizes.insert(f.key_str() ?? "", geo.Size { width: json_num(f.value, "width"), height: json_num(f.value, "height") })
+        }
+    }
     let names = Names {}
     name_all(e, mut names)
     let p = Player { now: REPLAY_START }
