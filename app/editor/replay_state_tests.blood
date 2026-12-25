@@ -224,7 +224,14 @@ fn patch_state(mut e: Editor, n: Names, patch: std.json.Cursor) -> Option<str> {
             "croppingElementId" => { e.state.cropping_element_id = move id }
             "editingFrame" => { e.state.editing_frame = move id }
             "activeLockedId" => { e.state.active_locked_id = move id }
-            "selectedLinearElement" => { e.state.selected_linear_element = .None }
+            "selectedLinearElement" => {
+                e.state.selected_linear_element = .None
+                if e.scene.position(n.id(json_text(v, "id"))) is .Some(i) {
+                    let line = model.LinearElementEditor.new(e.scene.elements[i])
+                    line.is_editing = json_flag(v, "isEditing")
+                    e.state.selected_linear_element = .Some(move line)
+                }
+            }
             "width" => { e.state.width = number }
             "height" => { e.state.height = number }
             "offsetLeft" => { e.state.offset_left = number }
@@ -250,6 +257,17 @@ fn patch_state(mut e: Editor, n: Names, patch: std.json.Cursor) -> Option<str> {
             "currentItemArrowType" => { e.state.current_item_arrow_type = match text_in(v) ?? "" { "elbow" => .Elbow, "sharp" => .Sharp, _ => .Round } }
             "currentItemStrokeVariability" => { e.state.current_item_stroke_variability = model.StrokeVariability.parse(text_in(v) ?? "") ?? .Constant }
             "currentItemStrokeWidthKey" => { e.state.current_item_stroke_width_key = model.StrokeWidthKey.parse(text_in(v) ?? "") ?? .Medium }
+            "frameRendering" => { e.state.frame_rendering = model.FrameRendering { enabled: json_flag(v, "enabled"), clip: json_flag(v, "clip"), name: json_flag(v, "name"), outline: json_flag(v, "outline") } }
+            "imageSizes" => {
+                let sizes = v
+                while (sizes.next_field() ?? .None) is .Some(file) {
+                    let size = file.value
+                    let width = if (size.next_elem() ?? .None) is .Some(x) { x.as_f64() ?? 0.0 } else { 0.0 }
+                    let height = if (size.next_elem() ?? .None) is .Some(x) { x.as_f64() ?? 0.0 } else { 0.0 }
+                    e.image_sizes.insert(file.key_str() ?? "", geo.Size { width, height })
+                }
+            }
+            "arcUnit" => { e.ellipse_arc.unit = if text_in(v) == .Some("degrees") { .Degrees } else { .Percent } }
             "bindingPreference" => { e.state.binding_preference = std.json.decode<model.BindingPreference>(quoted(text_in(v) ?? "")) ?? .Enabled }
             "currentItemStartArrowhead" => { e.state.current_item_start_arrowhead = model.Arrowhead.parse(text_in(v) ?? "") }
             "currentItemEndArrowhead" => { e.state.current_item_end_arrowhead = model.Arrowhead.parse(text_in(v) ?? "") }
