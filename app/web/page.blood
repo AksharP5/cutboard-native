@@ -20,16 +20,18 @@ iframe { width: 100%; height: 100%; border: 0 }
 .Spinner circle { stroke: #fff; stroke-linecap: round; animation: dash 1.6s linear 0s infinite }
 @keyframes rotate { 100% { transform: rotate(360deg) } }
 @keyframes dash { 0% { stroke-dasharray: 1, 300; stroke-dashoffset: 0 } 50% { stroke-dasharray: 150, 300; stroke-dashoffset: -200 } 100% { stroke-dasharray: 1, 300; stroke-dashoffset: -280 } }
+#cover { position: absolute; inset: 0; z-index: 8; pointer-events: all }
 #menu { position: absolute; z-index: 9; box-sizing: border-box; overflow-y: auto; margin: 0; padding: 4px; border-radius: 8px; background: #fff; color: #1b1b1f; box-shadow: 0 0 1px rgba(0, 0, 0, 0.6), 0 3px 12px rgba(0, 0, 0, 0.25); font: 14px "Assistant", sans-serif; pointer-events: all; cursor: default }
 #menu div { padding: 4px 8px; border-radius: 4px; white-space: nowrap }
 #menu .group { font-weight: 700 }
 #menu .off { opacity: 0.4 }
-#menu .on, #menu div:not(.off):not(.group):hover { background: #e0dfff }
+#menu .on { background: #e0dfff }
 [hidden] { display: none !important }
 "#
 
 priv const BODY: str = r#"
 <div id="container"><div id="inner"><div id="hint" hidden></div><div id="outer"><div id="content"><iframe scrolling="no" referrerpolicy="no-referrer-when-downgrade" title="Excalidraw Embedded Content" allowfullscreen></iframe></div></div><div id="generating" hidden><div class="Spinner"><svg viewBox="0 0 100 100"><circle cx="50" cy="50" r="46" stroke-width="8" fill="none" stroke-miterlimit="10"></circle></svg></div>Generating…</div></div></div>
+<div id="cover" hidden></div>
 <div id="menu" hidden></div>
 "#
 
@@ -48,7 +50,14 @@ priv const SCRIPT: str = r#"
     requestAnimationFrame(() => requestAnimationFrame(() => { if (n === turn) say("placed", n); }));
   };
   const post = (data) => frame.contentWindow && frame.contentWindow.postMessage(JSON.stringify(data), "*");
-  const closeMenu = () => { if (!menu.hidden) { menu.hidden = true; menu.textContent = ""; say("picked", -1); } };
+  const pick = (index) => { if (!menu.hidden) { menu.hidden = at("cover").hidden = true; menu.textContent = ""; say("picked", index); } };
+  const closeMenu = () => pick(-1);
+  const aim = (row) => {
+    if (!row || row.classList.contains("on")) return;
+    menu.querySelectorAll(".on").forEach((other) => other.classList.remove("on"));
+    row.classList.add("on");
+    row.scrollIntoView({ block: "nearest" });
+  };
   window.addEventListener("message", (event) => {
     if (event.source !== frame.contentWindow || (event.origin !== "https://player.vimeo.com" && event.origin !== "https://www.youtube.com")) return;
     let data = null;
@@ -60,12 +69,10 @@ priv const SCRIPT: str = r#"
   });
   document.addEventListener("fullscreenchange", () => say("fullscreen", document.fullscreenElement ? 1 : 0));
   document.addEventListener("pointerdown", (event) => { if (!menu.contains(event.target)) closeMenu(); }, true);
-  menu.addEventListener("click", (event) => {
-    const item = event.target.closest("[data-index]");
-    if (!item) return;
-    menu.hidden = true;
-    say("picked", item.dataset.index);
-  });
+  // The list belongs to the page, which must keep the focus.
+  document.addEventListener("mousedown", (event) => event.preventDefault());
+  menu.addEventListener("pointermove", (event) => aim(event.target.closest("[data-index]")));
+  menu.addEventListener("click", (event) => { const row = event.target.closest("[data-index]"); if (row) pick(row.dataset.index); });
   globalThis.cutboard = {
     load(page) {
       frame.setAttribute("allow", page.allow);
@@ -113,15 +120,30 @@ priv const SCRIPT: str = r#"
       p.items.forEach((item, index) => {
         const row = document.createElement("div");
         row.textContent = item.label || "\u00a0";
-        row.className = item.group ? "group" : item.off ? "off" : item.on ? "on" : "";
+        row.className = item.group ? "group" : item.off ? "off" : "";
         if (!item.group && !item.off) row.dataset.index = index;
         menu.append(row);
       });
-      menu.hidden = false;
+      menu.hidden = at("cover").hidden = false;
       Object.assign(menu.style, { minWidth: `${p.width}px`, maxWidth: `${innerWidth}px`, maxHeight: `${innerHeight}px` });
       const below = innerHeight - p.y - p.height, height = menu.offsetHeight;
       menu.style.left = `${Math.max(0, Math.min(p.x, innerWidth - menu.offsetWidth))}px`;
       menu.style.top = `${height <= below ? p.y + p.height : height <= p.y ? p.y - height : Math.max(0, innerHeight - height)}px`;
+      aim(menu.children[p.items.findIndex((item) => item.on)]);
+    },
+    // A GDK keyval, which for a character is its code.
+    menuKey(key) {
+      const rows = [...menu.querySelectorAll("[data-index]")], now = rows.findIndex((row) => row.classList.contains("on"));
+      if (key === 0xff1b || key === 0xff09) closeMenu();
+      else if (key === 0xff0d || key === 0xff8d || key === 0x20) pick(now < 0 ? -1 : rows[now].dataset.index);
+      else if (key === 0xff54) aim(rows[Math.min(now + 1, rows.length - 1)]);
+      else if (key === 0xff52) aim(rows[Math.max(now - 1, 0)]);
+      else if (key === 0xff50) aim(rows[0]);
+      else if (key === 0xff57) aim(rows[rows.length - 1]);
+      else if (key < 0x100) {
+        const letter = String.fromCharCode(key).toLowerCase();
+        aim([...rows.slice(now + 1), ...rows.slice(0, now + 1)].find((row) => row.textContent.trim().toLowerCase().startsWith(letter)));
+      }
     },
   };
   say("ready");

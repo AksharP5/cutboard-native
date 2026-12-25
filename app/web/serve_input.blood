@@ -42,6 +42,10 @@ fn Host.input(mut h: Host, i: u64, input: Input) needs { Native, Library, Hook, 
             send_event(SCROLL, window, [time, x.to_bits(), y.to_bits(), state.to_u64() | 4 << 32, 0, x.to_bits(), y.to_bits(), steps[0].to_bits(), steps[1].to_bits()])
         }
         .Key { is_down, symbol, keycode, state } => {
+            if h.sheets[i].menu != 0 {
+                if is_down { run_script(mut h.sheets[i], "cutboard.menuKey($symbol)") }
+                return
+            }
             let text = gtk(c"g_strdup", c"".as_ptr())
             send_event(if is_down { KEY_PRESS } else { KEY_RELEASE }, window, [time, state.to_u64() | symbol.to_u64() << 32, 0, text, keycode.to_u64()], true)
         }
@@ -167,6 +171,7 @@ priv fn on_menu(view: u64, menu: u64, _event: u64, rectangle: u64, inbox: u64) -
 fn Host.show_menu(mut h: Host, i: u64, menu: u64, x: i32, y: i32, width: i32, height: i32) needs { Native, Library, std.Unsafe } {
     h.close_menu(i, -1)
     h.sheets[i].menu = menu
+    h.report(.Menu { page: h.sheets[i].page, is_on: true })
     let out = std.bytes.Bytes.new()
     out.push_str("cutboard.menu({x:$x,y:$y,width:$width,height:$height,items:[")
     let n = gtk(c"webkit_option_menu_get_n_items", menu) & 0xffff_ffff
@@ -185,6 +190,7 @@ fn Host.show_menu(mut h: Host, i: u64, menu: u64, x: i32, y: i32, width: i32, he
 fn Host.close_menu(mut h: Host, i: u64, choice: i64) needs { Native, Library, std.Unsafe } {
     let menu = std.mem.replace(mut h.sheets[i].menu, 0)
     if menu == 0 { return }
+    h.report(.Menu { page: h.sheets[i].page, is_on: false })
     let _ = if choice >= 0 { gtk(c"webkit_option_menu_activate_item", menu, choice.to_u64()) } else { 0 }
     let _ = gtk(c"webkit_option_menu_close", menu)
     let _ = gtk(c"g_object_unref", menu)

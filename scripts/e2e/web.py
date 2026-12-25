@@ -105,6 +105,7 @@ def try_page(desk, site, shots):
     program = desk.start(DEMO, "--data", desk.folder / "pages", "--site", site.address, site.address + "/page", env=SILENT)
     hands = desk.hands
     log = lambda: desk.output(program)
+    logged = lambda text: desk.wait_for(lambda: text in log(), text)
     size = site.wait("ready", seconds=20)
     assert size[0] > 480 and size[1:] == [320, "refused", "http://canvas.localhost/"], size
     time.sleep(0.4)
@@ -139,7 +140,7 @@ def try_page(desk, site, shots):
     site.wait("click", True)
     hands.move(*at(430, 85))
     site.wait("hover")
-    assert "Cursor.Pointer" in log(), log()
+    logged("Cursor.Pointer")
     hands.move(*at(100, 180))
     hands.scroll(dy=60)
     site.wait("scroll")
@@ -154,14 +155,23 @@ def try_page(desk, site, shots):
     hands.key("ArrowDown")
     hands.key("Enter")
     site.wait("select", "Two")
+    hands.click(*at(190, 85))
+    time.sleep(0.3)
+    hands.key("Escape")
+    time.sleep(0.2)
+    assert "canvas key Escape" not in log(), "Escape closes the choices first"
+    hands.click(*at(190, 85))
+    time.sleep(0.3)
+    desk.shot(shots / "choices.png")
+    hands.click(*at(190, 170))
+    site.wait("select", "Three")
 
     hands.click(*at(100, 200), button=RIGHT)
     time.sleep(0.4)
     desk.shot(shots / "menu.png")
 
     hands.click(*at(310, 35))
-    time.sleep(0.5)
-    assert f"OpenUrl(\"{site.address}/other\")" in log() or "OpenUrl" in log(), log()
+    logged(f"Request.OpenUrl {{ 0: {site.address}/other }}")
     assert "/other" not in site.asked, "a link left the page"
     hands.click(*at(310, 85))
     time.sleep(0.5)
