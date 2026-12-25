@@ -182,6 +182,14 @@ fn play(mut e: Editor, mut p: Player, mut names: Names, step: std.json.Cursor) -
             settle(mut e)
             return if unknown is .Some(key) { "no state $key" } else { "" }
         }
+        "stats" => {
+            play_stats(mut e, names, step, p.now)
+            return ""
+        }
+        "search" => {
+            play_search(mut e, step, p.now)
+            return ""
+        }
         "viewport" => {
             start_event(mut e, p.now)
             play_viewport(mut e, names, step)
@@ -361,7 +369,9 @@ fn compare(mut e: Editor, names: Names, words: std.json.Value, want: Expected) -
         let shown = state_json(e, names, words, key)
         if shown.is_none() { shown = panel_json(mut e, names, key, theirs) }
         if shown is .Some(mine) {
-            if !same_text(theirs, mine, names) { out.push("state $key: $mine instead of $theirs") }
+            // Searching goes to where a measured text is.
+            let close = want.state.get_view("search.tab").is_some() && (key == "scrollX" || key == "scrollY" || key == "zoom") && std.f64.abs(num_in(theirs) - num_in(mine)) < 0.01
+            if !close && !same_text(theirs, mine, names) { out.push("state $key: $mine instead of $theirs") }
         } else {
             out.push("state $key is not compared")
         }

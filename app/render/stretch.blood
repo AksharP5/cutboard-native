@@ -4,45 +4,82 @@ namespace render
 /// Rows handed to one worker.
 priv const ROWS: u64 = 32
 
+/// The pixels a column or row is mixed from: `at` and the next one, `share` 256ths of that.
+@derive(Copy)
+priv struct Mix { at: u32, share: u32 }
+
+/// The first of `count` positions inside a picture of `size`, the end of them, and what each is mixed from.
+priv fn mixes(count: u64, size: u32, scale: f64, offset: f64) -> (u64, u64, Vec<Mix>) {
+    let out: Vec<Mix> = Vec.with_capacity(count)
+    let last = (size - 1).to_f64()
+    let first = count
+    let end: u64 = 0
+    for i in 0..count {
+        let u = (i.to_f64() + 0.5 - offset) / scale - 0.5
+        if u >= -0.5 && u <= last + 0.5 {
+            first = std.num.min(first, i)
+            end = i + 1
+        }
+        let u = std.num.max(0.0f64, std.num.min(u, last - 0.001))
+        out.push(Mix { at: u.to_u32(), share: ((u - std.f64.floor(u)) * 256.0).to_u32() })
+    }
+    (std.num.min(first, end), end, out)
+}
+
 /// Fills `to` with `from` placed by `place`, which only scales and moves, and with `around` outside of it. Bilinear.
 pub fn stretch(mut to: raster.Pixels, from: raster.Pixels, place: geo.Affine, around: raster.Color) needs { std.tasks.Tasks } {
     let width = to.width.to_u64()
     if width == 0 || from.width < 2 || from.height < 2 || !(place.a > 0.0) || !(place.d > 0.0) { return }
     let outside = around.premultiplied()
+    let (left, right, columns) = mixes(width, from.width, place.a, place.e)
+    let (top, bottom, rows) = mixes(to.height.to_u64(), from.height, place.d, place.f)
     let bytes: [u8] = to.data.slice_mut(0, to.data.len())
-    std.tasks.par_for_chunks_mut(mut bytes, width * 4 * ROWS, { i: u64, mut part: [u8] => stretch_rows(mut part, i * ROWS, width, from, place, outside) })
-}
-
-priv fn stretch_rows(mut out: [u8], first: u64, width: u64, from: raster.Pixels, place: geo.Affine, outside: u32) {
-    let step = 1.0 / place.a
-    let stride = from.width.to_u64() * 4
-    // Where source positions run from pixel center to pixel center.
-    let right = (from.width - 1).to_f64()
-    let bottom = (from.height - 1).to_f64()
-    for row in 0..out.len() / (width * 4) {
-        let line = row * width * 4
-        let v = ((first + row).to_f64() + 0.5 - place.f) / place.d - 0.5
-        if v < -0.5 || v > bottom + 0.5 {
-            for x in 0..width { std.bytes.store_u32_le_slice(mut out, line + x * 4, outside) }
-            continue
-        }
-        let v = std.num.max(0.0f64, std.num.min(v, bottom - 0.001))
-        let top = v.to_u64() * stride
-        let fy = ((v - std.f64.floor(v)) * 256.0).to_u32()
-        for x in 0..width {
-            let u = (x.to_f64() + 0.5 - place.e) * step - 0.5
-            if u < -0.5 || u > right + 0.5 {
-                std.bytes.store_u32_le_slice(mut out, line + x * 4, outside)
+    std.tasks.par_for_chunks_mut(mut bytes, width * 4 * ROWS, { i: u64, mut part: [u8] =>
+        // The two rows of `from` last used, at their new width. Neighboring rows are mostly mixed from the same ones.
+        let above: Vec<u32> = Vec.filled(width, 0)
+        let below: Vec<u32> = Vec.filled(width, 0)
+        let above_at: u32 = 0xFFFF_FFFF
+        let below_at: u32 = 0xFFFF_FFFF
+        for k in 0..part.len() / (width * 4) {
+            let row = i * ROWS + k
+            let line = k * width * 4
+            if row < top || row >= bottom || left >= right {
+                for x in 0..width { std.bytes.store_u32_le_slice(mut part, line + x * 4, outside) }
                 continue
             }
-            let u = std.num.max(0.0f64, std.num.min(u, right - 0.001))
-            let at = top + u.to_u64() * 4
-            let fx = ((u - std.f64.floor(u)) * 256.0).to_u32()
-            let above = lerp(std.bytes.load_u32_le(from.data, at), std.bytes.load_u32_le(from.data, at + 4), fx)
-            let below = lerp(std.bytes.load_u32_le(from.data, at + stride), std.bytes.load_u32_le(from.data, at + stride + 4), fx)
-            std.bytes.store_u32_le_slice(mut out, line + x * 4, lerp(above, below, fy))
+            let mix = rows[row]
+            if mix.at == below_at {
+                std.mem.swap(mut above, mut below)
+                std.mem.swap(mut above_at, mut below_at)
+            }
+            if mix.at != above_at {
+                stretch_row(mut above, from, mix.at, columns, left, right)
+                above_at = mix.at
+            }
+            if mix.at + 1 != below_at {
+                stretch_row(mut below, from, mix.at + 1, columns, left, right)
+                below_at = mix.at + 1
+            }
+            for x in 0..left { std.bytes.store_u32_le_slice(mut part, line + x * 4, outside) }
+            blend_rows(mut part[line + left * 4..line + right * 4], above[left..right], below[left..right], mix.share)
+            for x in right..width { std.bytes.store_u32_le_slice(mut part, line + x * 4, outside) }
         }
+    })
+}
+
+@overflow(wrap)
+priv fn stretch_row(mut out: Vec<u32>, from: raster.Pixels, row: u32, columns: Vec<Mix>, left: u64, right: u64) {
+    let start = row.to_u64() * from.width.to_u64() * 4
+    let source: [u8] = from.data[start..start + from.width.to_u64() * 4]
+    for x in left..right {
+        let at = columns[x].at.to_u64() * 4
+        out[x] = lerp(std.bytes.load_u32_le(source, at), std.bytes.load_u32_le(source, at + 4), columns[x].share)
     }
+}
+
+@overflow(wrap)
+priv fn blend_rows(mut out: [u8], above: [u32], below: [u32], share: u32) {
+    for x in 0..above.len() { std.bytes.store_u32_le_slice(mut out, x * 4, lerp(above[x], below[x], share)) }
 }
 
 /// Between two packed colors, `t` 256ths of the way: two channels per multiplication.
