@@ -8,7 +8,7 @@ Drawings stay on your computer, and there is no account. Cutboard goes online on
 
 It is written in [Blood](https://github.com/anomalyco/blood) and draws its own pixels, without a browser engine. The editor is a port of Excalidraw's source, tested against recordings of the real one. This is an independent project. It is not made or endorsed by Excalidraw.
 
-**Status:** in development, and there are no releases yet. I use Linux most, so that is the best tested. [What differs from Excalidraw](docs/parity.md) also lists what nobody has checked.
+**Status:** in development, and there are no releases yet. It runs on all three systems, and Linux is the best tested. [What differs from Excalidraw](docs/parity.md) also lists what nobody has checked.
 
 ## Build and run
 
