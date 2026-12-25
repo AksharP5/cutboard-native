@@ -342,6 +342,8 @@ def web_page(start, folder):
         done = a.call("embed_browser", json.dumps({"id": "page", "operation": operation, "input": given}), file=path)
         return json.loads(done.stdout) if done.returncode == 0 else done.stderr
 
+    # macOS offers to correct what was typed. Cutboard has to go on meanwhile.
+    assert a.call("ping", file=path).returncode == 0
     seen = agent("inspect")
     assert 590 <= seen["width"] <= 600 and seen["height"] == 400 and any("abc" in c.get("value", "") for c in seen["controls"]), seen
     assert "NOT_SUPPORTED" in agent("pointer", x=100, y=37)
