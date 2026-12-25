@@ -20,8 +20,8 @@ Each folder under `app/` is one Blood package. A package may only depend on pack
 | `history` | store, deltas, undo and redo | `packages/history` |
 | `render` | static scene, interactive scene, snap lines, SVG and PNG export with the scene embedded | `excalidraw/renderer`, `excalidraw/scene`, `element/src/renderElement.ts` |
 | `data` | clipboard formats and pasted HTML, tables and their charts, merging drawings and libraries, file types, what an export contains | `excalidraw/data/{reconcile,library,blob}.ts`, `charts`, `clipboard.ts` |
-| `editor` | headless editor: pointer, keyboard, wheel, tools, text editing, actions, commands | `components/App*.ts*`, `actions`, `snapping.ts`, `lasso`, `eraser`, `wysiwyg` |
 | `widget` | immediate UI toolkit over `raster` display lists | component primitives |
+| `editor` | headless editor: pointer, keyboard, wheel, tools, text editing, actions, commands | `components/App*.ts*`, `actions`, `snapping.ts`, `lasso`, `eraser`, `wysiwyg` |
 | `chrome` | toolbar, panels, menus, dialogs, sidebar, search, stats, help, command palette, i18n | `excalidraw/components` |
 | `platform` | window, input, clipboard, dialogs, cursors, IME, presentation, paths | SDL3 |
 | `web` | live pages in embeds: where they go, their web views and input | `App.renderEmbeddables`; WebKitGTK |
@@ -53,31 +53,28 @@ Everything below `platform` is pure: no FFI, no clock, no randomness, no files. 
 
 `dispatch.blood` sends events on. `pointer_down.blood`, `pointer_move.blood` and `pointer_up.blood` decide which tool gets them, in upstream's order, and `keyboard.blood` does the same for keys.
 
-### Open files
-
-Each of these has its real signatures, and its callers are in place, but not its behaviour. Whoever takes a file can change everything in it, and add fields to its struct, without touching the core. Two lists keep unfinished things out of reach: `is_tool_supported` in `tools.blood` and `is_available` in `perform.blood`. Remove a tool or an action from its list when it works. An action that is still listed answers `.Unavailable`.
+### Tools and actions
 
 A handler that returns `bool` returns `true` when it used the event up, and then the caller does nothing more with it. The doc comment of each function names the upstream function and says when it is called.
 
-| File | What it has to do |
+| File | What it does |
 |---|---|
 | `text_tool` | the text tool's hover, its press, dragging out a width, `finish_new_text` |
-| `text_editing` | `start_text_editing`, the caret, typing, input methods, submitting; the box handles of an edited text; `get_text_bindable_container_at`; `action_text` |
+| `text_editing`, `text_keys`, `text_press`, `text_view` | the text being edited: starting, writing, submitting; its keys, input methods and clipboard; the mouse in and beside it; its lines, caret and panels |
+| `text_targets`, `text_wrap`, `action_text` | what a text would label, wrapping and its undo, `action_text` |
 | `arrow_text` | texts at the ends of arrows, dragging a label along its arrow |
-| `linear_tool` | drawing arrows and lines, the point editor, elbow segments, focus points, `action_shape` (finalize, line editor, polygon, pie slice, crop). `linear_editor_pointer_up` already hides the handles when more than the line is selected |
+| `linear_tool` | drawing arrows and lines, the point editor, elbow segments, focus points, `action_shape` (finalize, line editor, polygon, pie slice, crop) |
 | `flowchart` | Cmd or Ctrl and arrows grow a chart, Alt and arrows walk it |
-| `freedraw` | the pen, from `event.samples` |
-| `draw_shape` | the tool that turns a sketch into a shape |
-| `ellipse_arc` | pulling the sides of a pie slice |
-| `bucket_fill` | filling, cycling the colour, the temporary eye dropper |
-| `shape_switch` | `convert_element_types` |
-| `links` | link icons, following links, embedded pages, `action_links` |
-| `clipboard` | copy, paste, drop, images, the library, open, save, export; the answers in `on_reply` |
-| `action_arrange` | order, alignment, distribution, flipping |
-| `action_group` | groups, select all, locks, frame actions |
-| `action_edit` | delete, duplicate, copy and paste styles |
-| `action_properties` | styles of the selection and of new elements |
-| `action_toggles` | modes, panels, theme, background, clearing the canvas |
+| `freedraw`, `draw_shape` | the pen, from `event.samples`; the tool that turns a sketch into a shape |
+| `ellipse_arc`, `bucket_fill`, `shape_switch` | pie slices, filling, changing shapes |
+| `links`, `clipboard` | links and embedded pages; copy, paste, drop, images, library, files, and the answers in `on_reply` |
+| `action_*` | the actions, by what they are about |
+
+### Editing a text
+
+The text area of upstream is `Editor.text_editor`, which holds a `widget.Field`: the same buffer, caret movement, undo and list markers as a text field of the interface. While it is open, keys, text, input methods and presses on the text go to it first, and what is typed is in the element at once, so whoever draws the scene draws it. On top go the selection, the caret and the marks of an input method: `Editor.text_editor_view()` has them in the scene, `Editor.text_caret()` has the caret in the window for `platform.set_text_area`, and `Editor.visible_cursor()` is the cursor over the text or the canvas.
+
+A typed or pasted text stops growing at the panels beside it, and the view moves when the caret goes under one. Whoever draws the panels keeps `e.ui.panels` up to date.
 
 ### Replaying upstream
 
@@ -111,6 +108,13 @@ The proof is the real `App`, driven in upstream's own vitest setup, against `Edi
 | `key` | `key`, `code`, `mods`, `up` for the release, `repeat` for a key that is held |
 | `tool` | `tool`, `locked` |
 | `action` | `name` |
+| `type`, `write` | `text`: typed over the selection of the edited text, or over all of it |
+| `select`, `caret` | `from` and `to` in the edited text, in bytes: selected, or where the selection has to be |
+| `paste` | `text` and `elements`, into the edited text; without one, `text`, `html` and `files` onto the canvas |
+| `leave`, `away`, `back` | the keyboard goes elsewhere in the page; the window loses and gains it |
+| `change` | `id` and `update`: what a collaborator changed |
+| `panels` | `sidebar`, `stats` and `stylesPanel` as `[left, top, right, bottom]` |
+| `menu` | `name` of an item of the open context menu |
 | `viewport` | the options of `setViewport`, with ids for elements; without a `target` it lets the viewport go |
 | `frameName` | `text` typed into the field for the name of a frame, `null` for Enter |
 | `state` | `patch`: state by upstream's names |
@@ -124,8 +128,9 @@ To record, set `EXCALIDRAW_APP` to a copy of upstream with its dependencies inst
 
 - **Scripts of our own.** `oracle/editor/suites/<suite>.ts` exports `cases`; `basics.ts` is the shortest and `random.ts` has seeded scenes and moves for long sessions. `bun --tsconfig-override=oracle/tsconfig.json oracle/editor/run.ts <suite>` plays them. `REPLAY_CASE` records only the cases with that in their name. `REPLAY_FROM=1000` and `REPLAY_TIMES=10` try other and more seeds; do not commit what that writes.
 - **Upstream's own tests.** `run.ts --upstream move element/resize` runs those test files and writes down the events they fire, as `upstream-<name>.json`. A case ends where its test leaves the canvas.
-- **Playing.** Add `test "<suite>" { provide { std.sys.SystemFs } { check_suite("<suite>")? } }` to the file of your part, as `replay_core_tests.blood` does. A case stops, without failing, at a step that needs a tool or an action that `is_tool_supported` or `is_available` says nobody has written, and says so in the output of a failing run. It goes on by itself once that changes.
-- **A new kind of step** is a method that calls `Recorder.step` and an arm in `play` of `replay_tests.blood`. More state to watch is a line in `Recorder.state` and one in `state_json`; state to set, one in `patch_state`, which also takes `imageSizes` (the natural size of each image that has loaded) and `arcUnit`.
+- **Playing.** Add `test "<suite>" { provide { std.sys.SystemFs, std.tasks.PoolTasks } { check_suite("<suite>")? } }` to the file of your part, as `replay_core_tests.blood` does.
+- **What jsdom lacks.** It has no layout, so `Recorder.isOverTyping` finds out whether a press goes to the text area or the canvas, and the text area does not place its caret by a press, move it by keys or scroll. `text_editing_tests.blood` covers that part.
+- **A new kind of step** is a method that calls `Recorder.step` and an arm in `play` of `replay_tests.blood`. Everything a browser fires as an event of its own is a function of its own there: React handles one before the next. More state to watch is a line in `Recorder.state` and one in `state_json`; state to set, one in `patch_state`, which also takes `imageSizes` (the natural size of each image that has loaded) and `arcUnit`.
 
 ## Widget
 

@@ -10,6 +10,7 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { basename } from "node:path";
 import { TOOL_TYPE } from "@excalidraw/common";
 import { setCustomTextMetricsProvider } from "@excalidraw/element";
+import { flushSync } from "react-dom";
 
 import { CaptureUpdateAction } from "@excalidraw/history";
 
@@ -30,8 +31,12 @@ const suite = process.env.REPLAY_UPSTREAM!;
 const file = suite.split("/").at(-1)!;
 const only = process.env.REPLAY_CASE;
 
-/** Tools and settings that a host page forces on the editor, which this one does not have, and what React batches. */
-const SKIPPED = ["props.activeTool", "custom tool", "in the same React flush", "toggling `interaction`", "props.onDuplicate", "until an animated lock settles", "dragging the label along the arrow"];
+/** What no person can do: settings that a host page forces, what React batches, and changes undone before the next event. */
+const UNREACHABLE = ["props.activeTool", "custom tool", "in the same React flush", "toggling `interaction`", "props.onDuplicate", "until an animated lock settles",
+  "once the selection changed", "drops plain text instead of binding the endpoint"];
+/** The view follows the caret out of sight in a browser, and jsdom has no caret to follow. */
+const TALLER_THAN_VIEW = ["when height is updated while editing the text", "shrink a bound-text container using a custom font"];
+const SKIPPED = [...UNREACHABLE, ...TALLER_THAN_VIEW];
 
 /** The state that `patch_state` in `replay_state_tests.blood` can set. */
 const PATCHABLE = [
@@ -60,12 +65,17 @@ let isPopupOpenThen = false;
 let lineThen = "null";
 let sceneThen = "";
 let undoThen = 0;
+let areaListening: HTMLTextAreaElement | null = null;
+let areaThen: { area?: HTMLTextAreaElement | null; value: string; from: number; to: number } = { value: "", from: 0, to: 0 };
 let toolThen = "";
 let before = [0, 0];
 /** The test is somewhere a script cannot follow. */
 let isLost = false;
 let nested = 0;
+let isDown = false;
+let performed: { [key: string]: unknown; do: string } | null = null;
 let isRightDown = false;
+let isToolDragged = false;
 
 /** By the clock and by the time that events carry, which some tests set. */
 const clocks = () => [performance.now(), new Event("time").timeStamp];
@@ -98,6 +108,26 @@ const finish = () => {
   isRightDown = false;
 };
 
+/** A test that sets the text or the selection of the text area by itself: written, and selected, in the script. */
+const catchUpText = () => {
+  const area = recorder?.typing;
+  if (!area) return;
+  const { value, selectionStart, selectionEnd } = area;
+  const bytes = (end: number) => new TextEncoder().encode(value.slice(0, end)).length;
+  if (value !== areaThen.value) {
+    original.input(area);
+    area.setSelectionRange(selectionStart, selectionEnd);
+    recorder!.write({ do: "write", text: value });
+    settled();
+    // Where a script leaves the caret after writing.
+    areaThen = { ...areaThen, value, from: value.length, to: value.length };
+  }
+  if (selectionStart !== areaThen.from || selectionEnd !== areaThen.to) {
+    recorder!.write({ do: "select", from: bytes(selectionStart), to: bytes(selectionEnd) });
+    settled();
+  }
+};
+
 /** Starts a case when the test has a new editor, and writes down what it changed since the last event. */
 const catchUp = () => {
   if (app !== h.app) {
@@ -107,7 +137,10 @@ const catchUp = () => {
     isLost = Boolean(only && !name.includes(only)) || SKIPPED.some(part => name.includes(part)) || !h.app.isInteractionEnabled();
     if (isLost) return;
     recorder = new Recorder();
+    watchActions();
     stateThen = {};
+    // What earlier cases tapped is kept in the module.
+    (h.app.constructor as unknown as { resetTapTwice(): void }).resetTapTwice();
     lineThen = "null";
     arcUnitThen = "percent";
     imagesThen = "{}";
@@ -123,6 +156,7 @@ const catchUp = () => {
     const hasOwnNames = !elements.every(({ id }: { id: string }) => /^id\d+$/.test(id));
     current = { name, formFactor: h.app.editorInterface.formFactor, elements: hasOwnNames ? elements : recorder.rename(elements), state: recorder.patch(state as Partial<AppState>), before: start };
   } else if (!isLost && recorder) {
+    catchUpText();
     const scene = sceneNow();
     const tool = h.state.activeTool.type;
     const isNewTool = tool !== toolThen;
@@ -165,23 +199,48 @@ const settled = () => {
   isPopupOpenThen = isPopupOpen();
   toolThen = h.state.activeTool.type;
   undoThen = h.history.undoStack.length;
+  const area = recorder?.typing;
+  if (area !== areaThen.area) requestAnimationFrame(() => { areaListening = area ?? null; });
+  areaThen = { area, value: area?.value ?? "", from: area?.selectionStart ?? 0, to: area?.selectionEnd ?? 0 };
   before = clocks();
 };
 
+/** What a button of a panel, or the test itself, makes the action manager do. */
+const watchActions = () => {
+  const { actionManager } = h.app;
+  for (const action of Object.values(actionManager.actions)) {
+    if (!action || "watched" in action.perform) continue;
+    const { perform } = action;
+    const watched = (...args: Parameters<typeof perform>) => {
+      performed ??= { do: "action", name: action.name, ...(args[2] !== null && args[2] !== undefined && { value: args[2] }) };
+      return perform(...args);
+    };
+    action.perform = Object.assign(watched, { watched: true });
+  }
+  if (Object.hasOwn(actionManager, "executeAction")) return;
+  const execute = actionManager.executeAction.bind(actionManager);
+  actionManager.executeAction = ((...args: Parameters<typeof execute>) => {
+    if (nested) return execute(...args);
+    // The test calls it in an `act` of its own, which would hold back what follows from it.
+    played("action", () => { flushSync(() => execute(...args)); });
+  }) as typeof execute;
+};
+
 /** Plays a step with the events the test meant, or lets the event through where there is no step for it. */
-const played = (step: { [key: string]: unknown; do: string } | null, play: () => void | (() => void)[]) => {
+const played = (given: { [key: string]: unknown; do: string } | "action" | null, play: () => void | (() => void)[]) => {
   if (nested) return play();
   catchUp();
   const waited = Math.round(Math.max(...clocks().map((now, i) => now - before[i]!)));
+  performed = null;
   nested++;
   try {
-    let events: void | (() => void)[] = [];
-    act(() => { events = play(); });
+    const events = play();
     for (const event of events ?? []) act(event);
   } finally {
     nested--;
   }
   if (isLost) return;
+  const step = given === "action" ? performed as { do: string } | null : given;
   if (!step) {
     // A button that changes nothing but settings, which the next step starts with.
     isLost = !recorder?.isAsNoted();
@@ -192,14 +251,31 @@ const played = (step: { [key: string]: unknown; do: string } | null, play: () =>
 };
 
 const modsOf = (event: any = {}) => ["shift", "ctrl", "alt"].filter(mod => event[`${mod}Key`] || (mod === "ctrl" && event.metaKey)).join(" ") || undefined;
-const isCanvas = (target: unknown) => target === GlobalTestState.interactiveCanvas;
+/** The text being edited is above the canvas; which of them a press goes to, `pointerEvents` finds out by itself. */
+const isCanvas = (target: unknown) => target === GlobalTestState.interactiveCanvas || isTyping(target);
+const isTyping = (target: unknown): target is HTMLTextAreaElement => target instanceof HTMLTextAreaElement && target === recorder?.typing;
+/** The tool of a button in the toolbar. */
+const toolOf = (target: Element) => {
+  const button = /^toolbar-(\w+)$/.exec(target?.getAttribute?.("data-testid") ?? "")?.[1]?.toLowerCase();
+  return Object.values(TOOL_TYPE).find(type => type.toLowerCase() === button);
+};
 const original = { ...fireEvent };
 
 for (const [name, phase] of [["pointerDown", "down"], ["pointerMove", "move"], ["pointerUp", "up"], ["pointerCancel", "cancel"]] as const) {
   fireEvent[name] = ((target: Element, event: any = {}) => {
-    if (nested || !isCanvas(target)) return nested ? original[name](target, event) : played(null, () => { original[name](target, event); });
+    if (nested) return original[name](target, event);
     const { clientX: x = 0, clientY: y = 0, pointerType, pointerId, button, buttons } = event;
+    if (!isCanvas(target)) {
+      const tool = phase === "down" && toolOf(target);
+      const step = tool ? { do: "dragTool", tool, x, y } : phase === "move" && isToolDragged ? { do: "move", x, y } : null;
+      if (phase !== "move") isToolDragged = Boolean(tool);
+      return played(step, () => { original[name](target, event); });
+    }
+    isToolDragged &&= phase === "move";
+    // The text area listens to presses beside it from the next frame on. Nobody is as quick as that.
+    if (phase === "down" && recorder?.typing && recorder.typing !== areaListening) return true;
     if (button === 2) isRightDown = phase === "down";
+    if (phase !== "move") isDown = phase === "down";
     const options = {
       ...(button > 0 && { button }), ...(pointerType && pointerType !== "mouse" && { device: pointerType }),
       ...(pointerId > 1 && { id: pointerId }), ...(buttons !== undefined && { buttons }), mods: modsOf(event),
@@ -239,7 +315,7 @@ for (const name of ["keyDown", "keyUp"] as const) {
     if (nested) return original[name](target, event);
     const code = event.code ?? codeOf(event.key ?? "");
     const key = event.key ?? /^(?:Key|Digit)(.)$/.exec(code)?.[1]?.toLowerCase() ?? code;
-    const isFor = h.app.props.handleKeyboardGlobally && [document, window, document.body].includes(target as any);
+    const isFor = recorder?.typing ? isTyping(target) : h.app.props.handleKeyboardGlobally && [document, window, document.body].includes(target as any);
     played(isFor ? { do: "key", key, code, ...(name === "keyUp" && { up: true }), ...(event.repeat && { repeat: true }), mods: modsOf(event) } : null, () => {
       original[name](target, { ...event, key, code });
     });
@@ -249,15 +325,39 @@ for (const name of ["keyDown", "keyUp"] as const) {
 fireEvent.click = ((target: Element, event: any) => {
   if (nested) return original.click(target, event);
   if (target?.matches?.(".App-toolbar__extra-tools-trigger")) return original.click(target, event);
-  const button = /^toolbar-(\w+)$/.exec(target?.getAttribute?.("data-testid") ?? "")?.[1];
-  const tool = Object.values(TOOL_TYPE).find(type => type.toLowerCase() === button?.toLowerCase());
+  const tool = toolOf(target);
+  const menuItem = target?.closest?.(".context-menu") && target.closest("[data-testid]")?.getAttribute("data-testid");
   // A radio button that is on already.
   if (tool === h.state.activeTool.type) return original.click(target, event);
-  const step = button === "lock" ? { do: "key", key: "q", code: "KeyQ" } : tool ? { do: "tool", tool } : null;
+  const step = menuItem ? { do: "menu", name: menuItem } : target?.matches?.("[data-testid=toolbar-lock]") ? { do: "key", key: "q", code: "KeyQ" } : tool ? { do: "tool", tool } : "action";
   played(step, () => { original.click(target, event); });
   return true;
 }) as any;
-for (const name of ["touchStart", "touchMove", "touchEnd", "drop", "change", "input", "paste"] as const) {
+fireEvent.input = ((target: Element, event: any) => {
+  if (nested) return original.input(target, event);
+  const text = event?.target?.value;
+  played(isTyping(target) && text !== undefined ? { do: "write", text } : null, () => { original.input(target, event); });
+  return true;
+}) as any;
+fireEvent.blur = ((target: Element, event: any) => {
+  if (nested) return original.blur(target, event);
+  // A press beside the text has done this already.
+  if (target as unknown !== window && !isTyping(target) || isDown) return original.blur(target, event);
+  // The window goes away: the text area stays the active element.
+  played({ do: "away" }, () => { original.blur(target, event); });
+  return true;
+}) as any;
+const { blur } = HTMLTextAreaElement.prototype;
+HTMLTextAreaElement.prototype.blur = function () {
+  if (nested || !isTyping(this)) return blur.call(this);
+  played({ do: "leave" }, () => { blur.call(this); });
+};
+fireEvent.focus = ((target: Element, event: any) => {
+  if (nested || target as unknown !== window) return original.focus(target, event);
+  played({ do: "back" }, () => { original.focus(target, event); });
+  return true;
+}) as any;
+for (const name of ["touchStart", "touchMove", "touchEnd", "drop", "change", "paste"] as const) {
   fireEvent[name] = ((target: Element, event: any) => {
     if (nested) return original[name](target, event);
     played(null, () => { original[name](target, event); });

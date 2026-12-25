@@ -1,0 +1,109 @@
+/** Random hands at texts and labels: the text tool, typing, ending the edit, wrapping, binding and freeing. */
+import { inView, moves, randomCases, randomDrag, randomScene, somewhere, textAt } from "../random";
+import { arrow, inOrder } from "../scenes";
+
+import type { ExcalidrawElement } from "@excalidraw/element/types";
+import type { ActionName } from "../../../actions/types";
+import type { Case, Recorder } from "../recorder";
+import type { Move, Rng, SceneOptions } from "../random";
+
+const WORDS = ["a", "word", "two words", "several words in a row", "one\ntwo", "\n", " ", "", "漢字かな", "žluť", "- item", "Supercalifragilistic"];
+
+/** Only while a text is being edited, or only while none is. */
+const typing = (move: Move): Move => async (r, rng) => { if (r.typing) await move(r, rng); };
+const idle = (move: Move): Move => async (r, rng) => { if (!r.typing) await move(r, rng); };
+
+const pickSome = async (r: Recorder, rng: Rng, from = r.elements) => {
+  const picked = from.filter(() => rng.chance(0.4));
+  await r.setState({ selectedElementIds: Object.fromEntries((picked.length ? picked : from.slice(0, 1)).map(({ id }) => [id, true as const])), selectedGroupIds: {}, editingGroupId: null, selectedLinearElement: null });
+};
+
+const range = async (r: Recorder, rng: Rng) => {
+  const { length } = r.typing!.value;
+  const [from, to] = [rng.int(0, length), rng.int(0, length)].sort((a, b) => a - b) as [number, number];
+  await (rng.chance(0.4) ? r.select() : rng.chance(0.4) ? r.select(length, length) : r.select(from, to));
+};
+
+const hands = {
+  tool: idle(async (r, rng) => { await r.tool("text", rng.chance(0.2) ? { locked: true } : {}); }),
+  aim: idle(async (r, rng) => {
+    if (r.h.state.activeTool.type !== "text") await r.tool("text");
+    const at = somewhere(r, rng);
+    if (!inView(at)) return;
+    if (rng.chance(0.25)) await randomDrag(r, rng, at);
+    else await r.click(...at, { mods: rng.pick(["", "", "", "ctrl", "alt", "shift"]), wait: 700 });
+  }),
+  write: typing(async (r, rng) => {
+    await range(r, rng);
+    await r.type(rng.pick(WORDS));
+    if (rng.chance(0.4)) await r.type(rng.pick(WORDS));
+  }),
+  indent: typing(async (r, rng) => {
+    await range(r, rng);
+    await r.press("Tab", { mods: rng.pick(["", "shift"]) });
+    await r.caret();
+  }),
+  finish: typing(async (r, rng) => {
+    const way = rng.int(0, 4);
+    if (way === 0) await r.key("Enter", { mods: "ctrl" });
+    else if (way === 1) await moves.click(r, rng);
+    else if (way === 2) await r.leave();
+    else await r.press("Escape");
+  }),
+  zoom: typing(async (r, rng) => r.press(rng.pick(["=", "-"]), { mods: "ctrl" })),
+  resize: async (r: Recorder) => r.press("w", { mods: "alt" }),
+  enter: idle(async (r, rng) => {
+    if (rng.chance(0.6)) await pickSome(r, rng, [rng.pick(r.elements)]);
+    if (r.elements.length) await r.press("Enter");
+  }),
+  double: idle(async (r, rng) => {
+    const at = somewhere(r, rng);
+    if (inView(at)) await r.doubleClick(...at, { mods: rng.pick(["", "", "", "ctrl"]), wait: 700 });
+  }),
+  act: (...names: ActionName[]) => idle(async (r, rng) => {
+    await pickSome(r, rng);
+    await r.action(rng.pick(names));
+    if (rng.chance(0.4)) await r.action(rng.pick(names));
+  }),
+  wrapKey: idle(async (r, rng) => {
+    if (rng.chance(0.7)) await pickSome(r, rng);
+    for (let i = 0; i < rng.int(1, 3); i++) await r.press("w");
+  }),
+  hover: moves.hover,
+  drag: idle(moves.drag),
+  handle: moves.handle,
+  undo: idle(moves.undo),
+  redo: idle(moves.redo),
+} satisfies Record<string, Move | ((...names: ActionName[]) => Move)>;
+
+const labelledArrows = (rng: Rng): ExcalidrawElement[] => [0, 1].flatMap(i => {
+  const [x, y, dx, dy] = [rng.int(150, 700), rng.int(500, 650), rng.int(100, 250), rng.int(-120, 120)];
+  const id = `arrow${i}`;
+  if (rng.chance(0.4)) return [arrow(id, x, y, [[0, 0], [dx, dy]])];
+  const label = textAt(`${id}-label`, x + dx / 2 - 20, y + dy / 2 - 12.5, "Label", { containerId: id, textAlign: "center", verticalAlign: "middle", labelPosition: rng.chance(0.3) ? 0.7 : null } as any);
+  return [arrow(id, x, y, [[0, 0], [dx, dy]], { boundElements: [{ id: label.id, type: "text" }] }), label];
+});
+
+const looseTexts = (rng: Rng) => [0, 1, 2].map(i => {
+  const text = textAt(`text${i}`, rng.int(150, 900), rng.int(120, 650), rng.pick(["Hello", "two\nlines", "a longer text"]), {
+    textAlign: rng.pick(["left", "center", "right"]), angle: rng.chance(0.3) ? rng.range(0, 6.28) : 0,
+  } as any);
+  return rng.chance(0.4) ? ({ ...text, autoResize: false, width: text.width + rng.int(10, 60) } as ExcalidrawElement) : text;
+});
+
+const scene = (options: SceneOptions, more: (rng: Rng) => ExcalidrawElement[] = () => []) => (rng: Rng) => ({
+  elements: inOrder([...randomScene(rng, { count: rng.int(2, 5), ...options }), ...more(rng)]),
+});
+
+const { tool, aim, write, indent, finish, zoom, resize, enter, double, wrapKey, hover, drag, handle, undo, redo } = hands;
+
+export const cases: Case[] = [
+  ...randomCases("text tool", 30, 9, scene({ labels: true, rotated: true }, looseTexts), [tool, aim, aim, aim, write, write, finish, finish, hover, undo, redo]),
+  ...randomCases("labels", 30, 9, scene({ labels: true, rotated: true, notes: true }), [enter, enter, double, write, write, write, finish, handle, undo, redo]),
+  ...randomCases("notes", 20, 9, scene({ notes: true, count: 3 }), [enter, enter, write, write, write, finish, handle, handle, undo]),
+  ...randomCases("arrow labels", 20, 9, scene({ count: 1 }, labelledArrows), [aim, enter, double, write, write, finish, drag, drag, undo]),
+  ...randomCases("editing", 30, 10, scene({ texts: true, count: 4 }, looseTexts), [double, double, enter, write, write, write, indent, zoom, resize, finish, handle]),
+  ...randomCases("free and bound", 40, 6, scene({ labels: true, texts: true, notes: true, rotated: true }, looseTexts), [hands.act("bindText", "unbindText", "wrapTextInContainer"), hands.act("toggleWrap"), wrapKey, wrapKey, resize, handle, undo, redo]),
+  ...randomCases("free and bound in frames", 20, 6, scene({ labels: true, texts: true, frames: true, groups: true }), [hands.act("bindText", "unbindText", "wrapTextInContainer"), hands.act("toggleWrap"), wrapKey, undo, redo]),
+];
+

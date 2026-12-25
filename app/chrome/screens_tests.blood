@@ -307,12 +307,6 @@ priv fn is_in_place(from: f64, to: f64, start: f64, size: f64, is_words: bool) -
     near && far || is_words && (near || far || (from + to - start * 2.0 - size).abs() <= 2.0)
 }
 
-/// Writing on the canvas comes from another part of the editor. Its states are left out until it is there.
-priv fn can_play(state: str) -> bool {
-    let of = state.replace("context-", "")
-    editor.is_tool_supported(.Text) || !(of.contains("text") || of.contains("sticky") || of.contains("label") || of.contains("font"))
-}
-
 priv fn Stage.differences(s: Stage, state: str, spots: [Spot]) -> Vec<str> {
     let off: Vec<str> = []
     let ours = s.c.ui.access()
@@ -356,7 +350,6 @@ test "controls and words are where upstream has them in every state" { provide {
     let pictures = (try std.os.env("CHROME_PICTURES")).ok()
     let screens = std.json.Cursor.new(source)
     let off = ""
-    let left_out = ""
     while screens.next_elem()? is .Some(screen) {
         let state = screen.index(0)?.as_str()?
         if only is .Some(o) { if !state.starts_with(o) { continue } }
@@ -367,10 +360,6 @@ test "controls and words are where upstream has them in every state" { provide {
         }
         let s = Stage.open(screen.index(1)?.as_f64()?, screen.index(2)?.as_f64()?)?
         defer s.close()
-        if !can_play(state) {
-            left_out.push(" $state")
-            continue
-        }
         if state.starts_with("rtl-") {
             s.c.parts.lang = Lang.of("he-IL")
             s.c.invalidate()
@@ -381,9 +370,6 @@ test "controls and words are where upstream has them in every state" { provide {
         for line in s.differences(state, spots) { off.push("\n$line") }
         if pictures is .Some(folder) { s.picture("$folder/light-$state.pam", false)?; s.picture("$folder/dark-$state.pam", true)? }
     }
-    if pictures is .Some(folder) {
-        std.sys.write_text("$folder/differences.txt", off)?
-        std.sys.write_text("$folder/left_out.txt", left_out)?
-    }
+    if pictures is .Some(folder) { std.sys.write_text("$folder/differences.txt", off)? }
     if !off.is_empty() { std.test.fail_msg(off) }
 } }

@@ -1,0 +1,249 @@
+/// The pointer while a text is edited: placing the caret and selecting, pulling the sides of the text, and the handle
+/// that makes it fit its content again. Port of the pointer handling of `wysiwyg/textWysiwyg.tsx`, of
+/// `resizeEditedTextOnPointerDown` and its neighbours in `App.text.ts`, and of `textAutoResizeHandle.ts`.
+namespace editor
+
+/// What the pointer that is down does to the edited text.
+priv enum TextPress {
+    None
+    Select
+    Side(SidePull)
+    /// Something of the editor's own was clicked; the release means nothing.
+    Taken
+}
+
+/// A side of the box is being pulled.
+priv struct SidePull {
+    handle: shape.TransformHandle
+    /// Where the pointer went down, in the window and in the scene.
+    from: geo.Point
+    origin: geo.Point
+    origin_in_grid: geo.Point
+    offset: geo.Point
+    originals: shape.Originals
+    bounds: geo.Bounds
+    has_moved: bool = false
+}
+
+/// Every pointer event comes here first. `true` when it was for the text being edited: placing the caret,
+/// selecting, or pulling a side of its box. A press elsewhere is the canvas's, and ends the edit afterwards.
+pub fn text_editor_pointer(mut e: Editor, event: Pointer) -> bool {
+    if !e.text_editor.is_open { return false }
+    let at = e.state.to_scene(event.x, event.y)
+    match event.phase {
+        .Down => text_editor_down(mut e, event, at)
+        .Move => text_editor_move(mut e, event, at)
+        .Up => text_editor_up(mut e, true)
+        .Cancel => text_editor_up(mut e, false)
+    }
+}
+
+priv fn text_editor_down(mut e: Editor, event: Pointer, at: geo.Point) -> bool {
+    match event.target {
+        .Canvas => {}
+        // What the person picks there is for the text, which goes on being edited.
+        .Chrome => return true
+        .Field | .Dialog => {
+            finish_text_edit(mut e, false)
+            return true
+        }
+    }
+    e.pointers.position = geo.pt(event.x, event.y)
+    if !(event.device is .Mouse) { e.ui.is_touch_screen = true }
+    let is_over = is_over_edited_text(e, at)
+    // Panning does not end the edit.
+    if event.button is .Middle { return is_over && pan_start(mut e, event) }
+    if is_over {
+        // The text has a menu of its own.
+        if !(event.button is .Left) { return true }
+        if event.mods.alt && !event.mods.command() && e.state.active_tool.ty is .Selection | .Lasso {
+            // Duplicates the text, as on the canvas.
+            let id = e.text_editor.id.clone()
+            finish_text_edit(mut e, true)
+            e.duplicate.handed_over_text = .Some(move id)
+            return false
+        }
+        keep_composition(mut e)
+        if text_point(e, at) is .Some((offset, x)) {
+            e.text_editor.field.press(offset, x, widget.Pointer { phase: .Down, clicks: event.clicks, mods: widget.Mods { shift: event.mods.shift } })
+        }
+        e.text_editor.press = .Select
+        e.text_editor.still = e.now
+        return true
+    }
+    if event.button is .Left {
+        let selected = e.selection()
+        if text_auto_resize_handle_pointer_down(mut e, selected, at) || start_side_pull(mut e, event, at) { return true }
+    }
+    e.defer(.SubmitText { session: e.text_editor.session })
+    false
+}
+
+priv fn text_editor_move(mut e: Editor, event: Pointer, at: geo.Point) -> bool {
+    match e.text_editor.press {
+        .None => {}
+        .Taken => return true
+        .Select => {
+            if text_point(e, at) is .Some((offset, x)) {
+                if e.text_editor.field.drag_to(offset, x) { caret_moved(mut e) }
+            }
+            return true
+        }
+        .Side(_) => {
+            pull_side(mut e, event, at)
+            return true
+        }
+    }
+    if e.pan.is_active() || e.press.is_some() || event.target != .Canvas || !is_over_edited_text(e, at) { return false }
+    if event.id != 0 { e.pointers.moved = .Some(event.clone()) }
+    e.pointers.position = geo.pt(event.x, event.y)
+    e.sync_modifiers(event.mods)
+    e.pointers.coords = .Some(at)
+    prime_cursor_around_edited_text(mut e, at)
+    true
+}
+
+/// `primeCursorAroundEditedText`: gives the canvas the cursor that the pointer needs where it would leave the text, of
+/// a side if one is nearest.
+priv fn prime_cursor_around_edited_text(mut e: Editor, p: geo.Point) {
+    let .Some(i) = edited_free_text(e) else { return }
+    let x = e.scene.elements[i]
+    let at = geo.point_rotate_rads(p, geo.pt(x.x + x.width / 2.0, x.y + x.height / 2.0), -x.angle)
+    let to_left = at.x - x.x
+    let to_right = x.x + x.width - at.x
+    if geo.js.min(to_left, to_right) < geo.js.min(at.y - x.y, x.y + x.height - at.y) {
+        if shape.get_cursor_for_resizing_element(.Some(x), if to_left < to_right { .W } else { .E }) is .Some(c) { e.set_cursor(Cursor.of(c)) }
+        return
+    }
+    e.reset_cursor()
+}
+
+/// What the pointer looks like: over the text being edited it is always the one for text.
+pub fn Editor.visible_cursor(e: Editor) -> Cursor {
+    let p = e.pointers.position
+    if is_over_edited_text(e, e.state.to_scene(p.x, p.y)) { .Text } else { e.cursor.shown.clone() }
+}
+
+priv fn text_editor_up(mut e: Editor, is_release: bool) -> bool {
+    match std.mem.replace(mut e.text_editor.press, .None) {
+        .None => false
+        .Select | .Taken => true
+        .Side(pull) => {
+            e.snap.destroy()
+            e.state.snap_lines.clear()
+            // A mere click there is a click outside.
+            if is_release && !pull.has_moved { finish_text_edit(mut e, false) }
+            true
+        }
+    }
+}
+
+/// `getEditedTextResizableFromSides`: the free text being edited.
+priv fn edited_free_text(e: Editor) -> Option<u64> {
+    if e.ui.form_factor is .Phone && e.ui.is_mobile_device { return .None }
+    let i = e.find(e.state.editing_text_element)?
+    if is_free_text(e.scene.elements[i]) && e.scene.elements[i].container_id.is_none() { .Some(i) } else { .None }
+}
+
+/// `getTextBoxPadding`.
+priv fn text_box_padding(zoom: f64) -> f64 { model.DEFAULT_TRANSFORM_HANDLE_SPACING * 2.0 / zoom }
+
+/// `getEditedTextResizeHandleAt`: the strip along a side, from the edge of the text to as far past the box drawn
+/// around it as the box is from the text.
+pub fn get_edited_text_resize_handle_at(e: Editor, p: geo.Point) -> Option<shape.TransformHandle> {
+    let i = edited_free_text(e)?
+    let x = e.scene.elements[i]
+    let pad = text_box_padding(e.state.zoom)
+    let at = geo.point_rotate_rads(p, geo.pt(x.x + x.width / 2.0, x.y + x.height / 2.0), -x.angle)
+    if at.y < x.y - pad || at.y > x.y + x.height + pad { return .None }
+    let right = x.x + x.width
+    if at.x >= right && at.x <= right + pad * 2.0 { return .Some(.E) }
+    if at.x <= x.x && at.x >= x.x - pad * 2.0 { .Some(.W) } else { .None }
+}
+
+/// `resizeEditedTextOnPointerDown`.
+priv fn start_side_pull(mut e: Editor, event: Pointer, at: geo.Point) -> bool {
+    let .Some(handle) = get_edited_text_resize_handle_at(e, at) else { return false }
+    let .Some(i) = edited_free_text(e) else { return false }
+    let originals = shape.Originals.of(e.scene, [i])
+    e.text_editor.press = .Side(SidePull {
+        handle
+        from: geo.pt(event.x, event.y)
+        origin: at
+        origin_in_grid: e.grid_point(at, event.mods)
+        offset: shape.get_resize_offset_xy(.Some(handle), e.scene, [i], at)
+        originals: move originals
+        bounds: e.common_bounds([i])
+    })
+    true
+}
+
+priv fn pull_side(mut e: Editor, event: Pointer, at: geo.Point) {
+    let .Side(pull) = std.mem.replace(mut e.text_editor.press, .None) else { return }
+    if edited_free_text(e) is .Some(i) && (pull.has_moved || geo.pt(event.x, event.y) != pull.from) {
+        pull.has_moved = true
+        let on_grid = e.grid_point(at, event.mods)
+        let pointer = e.grid_point(geo.pt(at.x - pull.offset.x, at.y - pull.offset.y), event.mods)
+        // The dragged side holds to the other elements, as when a selected text is resized.
+        cache_snap_points(mut e, [i], event.mods, false)
+        let by = geo.pt(on_grid.x - pull.origin_in_grid.x, on_grid.y - pull.origin_in_grid.y)
+        let snapped = shape.snap_resizing_elements(e.snap, e.scene, [i], pull.bounds, by, .Some(pull.handle), e.state, event.mods.command())
+        let drag = shape.TransformDrag {
+            handle: pull.handle
+            pointer: pointer.add(snapped.offset)
+            center: pull.origin
+            options: shape.ResizeOptions { should_maintain_aspect_ratio: false, should_resize_from_center: event.mods.alt }
+        }
+        e.state.snap_lines = move snapped.lines
+        let _ = shape.transform_elements(mut e.scene, pull.originals, [i], drag, mut e.fonts)
+        place_edited_text(mut e)
+    }
+    e.text_editor.press = .Side(move pull)
+}
+
+// The auto-resize handle
+
+const TEXT_AUTO_RESIZE_HANDLE_GAP: f64 = 12.0
+const TEXT_AUTO_RESIZE_HANDLE_LENGTH: f64 = 16.0
+
+/// The handle beside a text that wraps at a width of its own, in the scene: a line from `start` to `end`.
+pub struct TextAutoResizeHandle { pub center: geo.Point, pub start: geo.Point, pub end: geo.Point, pub angle: f64 }
+
+/// `getTextAutoResizeHandle`, for the renderer too. `.None` on small screens, and for a text too low to have it.
+pub fn text_auto_resize_handle(text: model.Element, zoom: f64, form_factor: FormFactor) -> Option<TextAutoResizeHandle> {
+    let pad = text_box_padding(zoom)
+    if !(form_factor is .Desktop) || TEXT_AUTO_RESIZE_HANDLE_LENGTH > (text.height + pad * 2.0) * zoom * 0.8 { return .None }
+    let middle = geo.pt(text.x + text.width / 2.0, text.y + text.height / 2.0)
+    let center = geo.point_rotate_rads(geo.pt(middle.x + text.width / 2.0 + pad + TEXT_AUTO_RESIZE_HANDLE_GAP / zoom, middle.y), middle, text.angle)
+    let half = TEXT_AUTO_RESIZE_HANDLE_LENGTH / zoom / 2.0
+    .Some(TextAutoResizeHandle {
+        center
+        start: geo.point_rotate_rads(geo.pt(center.x, center.y - half), center, text.angle)
+        end: geo.point_rotate_rads(geo.pt(center.x, center.y + half), center, text.angle)
+        angle: text.angle
+    })
+}
+
+/// `isHittingTextAutoResizeHandle`.
+pub fn is_hitting_text_auto_resize_handle(e: Editor, selected: [u64], p: geo.Point) -> bool {
+    let .Some(i) = model.get_active_text_element(e.scene, selected, e.state) else { return false }
+    let x = e.scene.elements[i]
+    if x.is_deleted || x.auto_resize { return false }
+    let zoom = e.state.zoom
+    let .Some(handle) = text_auto_resize_handle(x, zoom, e.ui.form_factor) else { return false }
+    let at = geo.point_rotate_rads(p, handle.center, -x.angle)
+    (at.x - handle.center.x).abs() <= 5.0 / zoom && (at.y - handle.center.y).abs() <= (TEXT_AUTO_RESIZE_HANDLE_LENGTH + 2.0) / zoom / 2.0
+}
+
+/// `handleTextAutoResizeHandlePointerDown`: a press on the handle that makes a text fit its content again.
+pub fn text_auto_resize_handle_pointer_down(mut e: Editor, selected: [u64], origin: geo.Point) -> bool {
+    if !is_hitting_text_auto_resize_handle(e, selected, origin) { return false }
+    let .Some(i) = model.get_active_text_element(e.scene, selected, e.state) else { return false }
+    let id = e.scene.elements[i].id.clone()
+    let _ = perform(mut e, .AutoResize { element: .Some(move id) }, .Ui)
+    // The action sets back the state it was given.
+    e.state.cursor_button = .Up
+    e.reset_cursor()
+    if e.text_editor.is_open { e.text_editor.press = .Taken }
+    true
+}

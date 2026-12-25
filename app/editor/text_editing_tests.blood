@@ -1,0 +1,246 @@
+/// What a person does inside the text being edited that jsdom's text area does not do, so that the replays cannot show
+/// it: the caret by mouse and keys, input methods, the clipboard, undo, and the view following the caret.
+namespace editor
+
+/// An editor with a text like `opts` being edited, the caret at its end. Closes the edit afterwards.
+fn with_text(move opts: model.Element, body: (mut Editor) -> ()) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fonts = typeface.Fonts.open("assets/fonts/bundled.ttc")?
+    let words = opts.text.clone()
+    let env = model.Env.for_tests(5)
+    let text = shape.new_text_element(model.Element { x: 200.0, y: opts.y + 200.0, original_text: words.clone(), font_size: 20.0, font_family: .BuiltIn(5), index: .Some("a0"), ..opts }, mut env, mut fonts)
+    if !opts.auto_resize { text.width = opts.width }
+    let e = Editor.new(model.Scene.new([move text]), model.AppState { width: 1000.0, height: 700.0 }, move fonts)
+    start_event(mut e, 0.0)
+    e.store.schedule(.Never)
+    settle(mut e)
+    edit_text(mut e, e.scene.elements[0].id.clone(), true)
+    settle(mut e)
+    e.text_editor.select(words.len(), words.len())
+    body(mut e)
+    (move e).close().close()
+}
+
+fn hit_key(mut e: Editor, key: str, mods: Mods = Mods {}) -> Vec<Request> {
+    let code = if key.len() == 1 { "Key${std.text.upper(key)}" } else { key.clone() }
+    e.handle(.Key(Key { key: key.clone(), code, mods }), e.now + 10.0)
+}
+
+fn command(shift: bool = false) -> Mods { Mods { ctrl: !IS_DARWIN, meta: IS_DARWIN, shift } }
+fn by_word(shift: bool = false) -> Mods { Mods { ctrl: !IS_DARWIN, alt: IS_DARWIN, shift } }
+
+fn write_text(mut e: Editor, text: str) { let _ = e.handle(.Text { text: text.clone() }, e.now + 10.0) }
+
+/// The middle of the caret in the window, when it is at `at`.
+fn caret_spot(mut e: Editor, at: u64) -> geo.Point {
+    let kept = (e.text_editor.field.anchor, e.text_editor.field.head)
+    e.text_editor.select(at, at)
+    let c = e.text_caret() ?? geo.Bounds { x1: 0.0, y1: 0.0, x2: 0.0, y2: 0.0 }
+    e.text_editor.field.anchor = kept.0
+    e.text_editor.field.head = kept.1
+    geo.pt((c.x1 + c.x2) / 2.0, (c.y1 + c.y2) / 2.0)
+}
+
+fn use_mouse(mut e: Editor, phase: Phase, p: geo.Point, clicks: u32 = 1, mods: Mods = Mods {}) {
+    let _ = e.handle(.Pointer(Pointer { phase, x: p.x, y: p.y, clicks, mods, buttons: if phase is .Up { 0 } else { 1 } }), e.now + 10.0)
+}
+
+fn press_and_release(mut e: Editor, p: geo.Point, clicks: u32 = 1, mods: Mods = Mods {}) {
+    use_mouse(mut e, .Down, p, clicks, mods)
+    use_mouse(mut e, .Up, p, clicks, mods)
+}
+
+fn range_of(e: Editor) -> (u64, u64) { e.text_editor.field.range() }
+fn words_of(e: Editor) -> str { e.scene.elements[0].original_text.clone() }
+
+/// A press at each place the caret can be puts it there.
+fn check_caret_by_mouse(mut e: Editor, offsets: [u64]) -> str {
+    for at in offsets {
+        let p = caret_spot(mut e, at)
+        press_and_release(mut e, p)
+        if !e.text_editor.is_open { return "the press at $at ended the edit" }
+        if range_of(e) != (at, at) { return "${range_of(e).0} instead of $at" }
+    }
+    ""
+}
+
+test "a press puts the caret between the letters under it" {
+    provide { std.sys.SystemFs } {
+        let plain: [u64] = [0, 3, 5, 6, 9, 11]
+        with_text(model.Element { ty: .Text, text: "Hello\nworld" }, { e => std.test.assert_msg(check_caret_by_mouse(mut e, plain) == "", "plain") })?
+        with_text(model.Element { ty: .Text, text: "Hello\nworld", angle: 0.8, text_align: .Right }, { e =>
+            e.state.zoom = 1.7
+            e.state.scroll_x = -60.0
+            e.state.scroll_y = 25.0
+            settle(mut e)
+            std.test.assert_msg(check_caret_by_mouse(mut e, plain) == "", "turned, zoomed and to the right")
+        })?
+        // Two bytes for each letter.
+        with_text(model.Element { ty: .Text, text: "שלום עולם" }, { e => std.test.assert_msg(check_caret_by_mouse(mut e, [2, 4, 9, 13]) == "", "right to left") })?
+        with_text(model.Element { ty: .Text, text: "one two three", auto_resize: false, width: 80.0 }, { e =>
+            assert e.scene.elements[0].text == "one two\nthree"
+            std.test.assert_msg(check_caret_by_mouse(mut e, [2, 6, 10, 13]) == "", "wrapped")
+        })?
+    }
+}
+
+test "the mouse selects letters, words and lines" {
+    provide { std.sys.SystemFs } {
+        with_text(model.Element { ty: .Text, text: "one two three\nfour" }, { e =>
+            let (from, to) = (caret_spot(mut e, 1), caret_spot(mut e, 6))
+            use_mouse(mut e, .Down, from)
+            use_mouse(mut e, .Move, to)
+            assert range_of(e) == (1, 6)
+            use_mouse(mut e, .Up, to)
+            let view = e.text_editor_view()
+            assert view.is_some()
+            if view is .Some(v) {
+                assert v.caret.is_none()
+                assert v.selection.len() == 1
+            }
+            press_and_release(mut e, caret_spot(mut e, 10), 1, Mods { shift: true })
+            assert range_of(e) == (1, 10)
+
+            let middle = caret_spot(mut e, 5)
+            press_and_release(mut e, middle)
+            press_and_release(mut e, middle, 2)
+            assert e.text_editor.field.selected() == "two"
+            // Goes on by whole words.
+            use_mouse(mut e, .Down, middle, 2)
+            use_mouse(mut e, .Move, caret_spot(mut e, 9))
+            use_mouse(mut e, .Up, caret_spot(mut e, 9))
+            assert e.text_editor.field.selected() == "two three"
+            press_and_release(mut e, middle, 3)
+            assert e.text_editor.field.selected() == "one two three"
+        })?
+    }
+}
+
+test "the keys of the system move the caret, select and delete" {
+    provide { std.sys.SystemFs } {
+        with_text(model.Element { ty: .Text, text: "one two\nthree" }, { e =>
+            let _ = hit_key(mut e, "ArrowLeft", by_word())
+            assert range_of(e) == (8, 8)
+            let _ = hit_key(mut e, "ArrowUp")
+            assert range_of(e) == (0, 0)
+            let _ = hit_key(mut e, "ArrowRight", Mods { shift: true })
+            assert range_of(e) == (0, 1)
+            let _ = hit_key(mut e, "Delete")
+            assert words_of(e) == "ne two\nthree"
+            let _ = hit_key(mut e, "a", command())
+            assert range_of(e) == (0, 12)
+            write_text(mut e, "x")
+            let _ = hit_key(mut e, "Enter")
+            write_text(mut e, "y")
+            assert words_of(e) == "x\ny"
+            let _ = hit_key(mut e, "Backspace", by_word())
+            assert words_of(e) == "x\n"
+        })?
+    }
+}
+
+test "undo stays within the text while it is edited, and outside it is one step" {
+    provide { std.sys.SystemFs } {
+        with_text(model.Element { ty: .Text, text: "one" }, { e =>
+            write_text(mut e, "!")
+            let _ = hit_key(mut e, "Enter")
+            write_text(mut e, "two")
+            let _ = hit_key(mut e, "z", command())
+            assert words_of(e) == "one!\n"
+            let _ = hit_key(mut e, "z", command())
+            assert words_of(e) == "one!"
+            let _ = hit_key(mut e, "z", command(true))
+            assert words_of(e) == "one!\n"
+            assert e.history.undo_stack.is_empty()
+            write_text(mut e, "three")
+            let _ = hit_key(mut e, "Escape")
+            assert !e.text_editor.is_open
+            assert e.history.undo_stack.len() == 1
+            let _ = hit_key(mut e, "z", command())
+            assert words_of(e) == "one"
+        })?
+    }
+}
+
+test "an input method's text is drawn in place until it is committed or given up" {
+    provide { std.sys.SystemFs } {
+        with_text(model.Element { ty: .Text, text: "ab" }, { e =>
+            e.text_editor.select(1, 1)
+            let _ = e.handle(.Compose(Composition { text: "にほ", cursor: 1, selected: 1 }), 10.0)
+            assert e.scene.elements[0].text == "aにほb"
+            let view = e.text_editor_view()
+            assert view.is_some()
+            if view is .Some(v) {
+                assert v.preedit.len() == 1
+                assert v.preedit_clause.len() == 1
+                assert v.preedit_clause[0].x1 > v.preedit[0].x1
+                assert v.caret.is_none()
+            }
+            // The keys are the input method's own.
+            let _ = e.handle(.Key(Key { key: "Escape", code: "Escape", composing: true }), 20.0)
+            assert e.text_editor.is_open
+            let _ = e.handle(.Compose(Composition { text: "" }), 30.0)
+            assert e.scene.elements[0].text == "ab"
+            let _ = e.handle(.Compose(Composition { text: "に", cursor: 1 }), 40.0)
+            write_text(mut e, "日")
+            assert e.scene.elements[0].text == "a日b"
+            assert range_of(e) == (4, 4)
+            // What is being composed stays when the edit ends.
+            let _ = e.handle(.Compose(Composition { text: "本", cursor: 1 }), 50.0)
+            press_and_release(mut e, geo.pt(700.0, 600.0))
+            assert !e.text_editor.is_open
+            assert words_of(e) == "a日本b"
+        })?
+    }
+}
+
+test "copy, cut and paste" {
+    provide { std.sys.SystemFs } {
+        with_text(model.Element { ty: .Text, text: "one two" }, { e =>
+            e.text_editor.select(0, 3)
+            let copied = ""
+            for r in hit_key(mut e, "x", command()) { if r is .WriteClipboard { content, .. } { copied = content.text.clone() } }
+            assert copied == "one"
+            assert words_of(e) == " two"
+            let asked: Option<u32> = .None
+            for r in hit_key(mut e, "v", command()) { if r is .ReadClipboard { id } { asked = .Some(id) } }
+            assert asked.is_some()
+            let _ = e.handle(.Reply(.Clipboard { id: asked ?? 0, content: ClipboardContent { text: "1\r\n2\tb" } }), 100.0)
+            assert words_of(e) == "1\n2        b two"
+            assert e.scene.elements.len() == 1
+        })?
+    }
+}
+
+test "the view follows a caret that leaves it" {
+    provide { std.sys.SystemFs } {
+        with_text(model.Element { ty: .Text, text: "a", y: 440.0 }, { e =>
+            for _ in 0..4 { let _ = hit_key(mut e, "Enter") }
+            write_text(mut e, "b")
+            let c = e.text_caret()
+            assert c.is_some()
+            if c is .Some(b) { assert b.y2 <= 700.0 && b.y2 > 650.0 }
+            assert e.text_editor.is_open
+        })?
+    }
+}
+
+test "the wheel button pans over the text, and alt takes a copy of it along" {
+    provide { std.sys.SystemFs } {
+        with_text(model.Element { ty: .Text, text: "Hello" }, { e =>
+            let p = caret_spot(mut e, 2)
+            let _ = e.handle(.Pointer(Pointer { phase: .Down, button: .Middle, buttons: 4, x: p.x, y: p.y, clicks: 1 }), 10.0)
+            let _ = e.handle(.Pointer(Pointer { phase: .Move, buttons: 4, x: p.x + 50.0, y: p.y + 20.0 }), 20.0)
+            let _ = e.handle(.Pointer(Pointer { phase: .Up, button: .Middle, x: p.x + 50.0, y: p.y + 20.0 }), 30.0)
+            assert e.text_editor.is_open
+            assert (e.state.scroll_x, e.state.scroll_y) == (50.0, 20.0)
+
+            let alt = Mods { alt: true }
+            let from = caret_spot(mut e, 2)
+            use_mouse(mut e, .Down, from, 1, alt)
+            assert !e.text_editor.is_open
+            use_mouse(mut e, .Move, geo.pt(from.x + 30.0, from.y + 100.0), 1, alt)
+            use_mouse(mut e, .Up, geo.pt(from.x + 30.0, from.y + 100.0), 1, alt)
+            assert e.scene.elements.len() == 2
+        })?
+    }
+}
