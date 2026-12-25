@@ -19,15 +19,22 @@ const open = async (c: TextCase) => {
     text: c.text, originalText: c.text, x: 300, y: 260, fontSize: c.size ?? 20, fontFamily: c.family ?? 5, textAlign: c.align ?? "left", angle: (c.angle ?? 0) as never,
     containerId: c.box ? "box" : null, ...(c.box ? { textAlign: "center", verticalAlign: "middle" } : {}),
   }, h.app.renderEnvironment) as ExcalidrawElement;
-  Object.assign(text, { id: "text" }, c.width && { width: c.width, autoResize: false });
+  Object.assign(text, { id: "text", x: 300, y: 260 }, c.width && { width: c.width, autoResize: false });
   const box = newElement({ type: "rectangle", x: 300, y: 200, width: c.box, height: 180, boundElements: [{ type: "text", id: "text" }] } as never);
   h.elements = c.box ? [Object.assign(box, { id: "box" }), text] : [text];
   h.setState({ selectedElementIds: { [c.box ? "box" : "text"]: true }, zoom: { value: c.zoom ?? 1 } as never });
   await frame();
-  document.querySelector<HTMLElement>(".excalidraw")!.focus();
 };
 
 const area = () => document.querySelector<HTMLTextAreaElement>(".excalidraw-wysiwyg");
+/** Whether the text is being edited, or is within a few frames. */
+const isEditing = async () => {
+  for (let n = 0; n < 60; n++) {
+    if (area() && document.activeElement === area()) return true;
+    await frame();
+  }
+  return false;
+};
 /** Where a part of the box of the text is in the window. */
 const at = (u: number, v: number) => {
   const e = h.elements.find(({ id }) => id === "text")!, z = h.state.zoom.value;
@@ -43,4 +50,4 @@ const read = () => {
   return { text: f.value, shown: e.text, scene: e.originalText, anchor, head, width: e.width, height: e.height, scroll: [h.state.scrollX, h.state.scrollY] };
 };
 
-Object.assign(globalThis, { open, area, at, read, frame });
+Object.assign(globalThis, { open, isEditing, area, at, read, frame });

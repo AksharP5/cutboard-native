@@ -90,6 +90,10 @@ The text area of upstream is `Editor.text_editor`, which holds a `widget.Field`:
 
 A typed or pasted text stops growing at the panels beside it, and the view moves when the caret goes under one. Whoever draws the panels keeps `e.ui.panels` up to date.
 
+**Text waits for its fonts.** A character that no open font has is as wide as the box that stands for it, so nothing is measured before the installed fonts have been searched for it. Before each event, whoever drives the editor asks `Editor.waits_for_fonts(event)`. If the answer is yes, that event and all after it wait until `Fonts.add` has had the answer of the search, also when it found nothing. The window searches on a thread of its own and goes on drawing meanwhile (`Desk.held`). A drawing that is opened keeps the sizes in its file, so it waits for nothing.
+
+`oracle/editor/text-area.ts` runs the real `App` in a real Chrome, since the text area is the browser's own work: keys, the mouse, undo and input methods, on wrapped, right to left, turned and labelled text. `text_area_tests.blood` replays that.
+
 ### Replaying upstream
 
 The proof is the real `App`, driven in upstream's own vitest setup, against `Editor` given the same input. A script is one case in `app/editor/fixtures/<suite>.json`:
@@ -162,6 +166,7 @@ To record, set `EXCALIDRAW_APP` to a copy of upstream with its dependencies inst
 
 - **`Session`** answers one command at a time on one `Editor`. `schema.blood` and the `commands_*.blood` lists are the only definition of a command: `Command.accept` checks parameters against it at the boundary, and `cutboard commands` and MCP's `tools/list` print it. A command is one of four kinds: it reads, edits, steers the interface, or needs a hosted browser and is refused. An edit is one undo step, or nothing at all when any part of it fails.
 - **`Host`** is a process that has a drawing open: a `Session`, the drawing's lock, and the clients that asked to hear about changes. A window keeps its drawing. A host without one (`serve`, `rpc`, `mcp`) saves by itself and hands the drawing over when a window wants it. A single call on a drawing that nobody has open reads, changes and saves the file, and ends.
+- **Fonts.** A call waits for its fonts as an event of the editor does. `Session.look_for_fonts` goes through the parameters and, when the drawing changed, its texts. A window keeps the call in `Host.waiting`; without a window `Session.load_fonts` searches before the call goes on.
 - **`Door`** is the socket. `Door.work` runs in its own fork and only moves lines, so a slow client never holds up drawing. `Host.turn` takes what arrived and answers. One JSON object per line: `{"id":1,"method":"get_scene","params":{}}`. Linux and macOS use a Unix socket (0600, in a folder that is 0700). Windows uses a port on the loopback address whose first line must be a secret, so no web page gets an answer.
 - **Files.** `places.blood` says where everything is; `CUTBOARD_HOME` moves it all, for tests. Locks and sockets are in a folder that only depends on `HOME`, so that an MCP server started without the variables of the desktop still finds the window. The untitled drawing saves itself. For other drawings a copy of unsaved work is kept, and comes back at the next start. Saving never writes over what something else wrote to the file. What is saved by itself while a window is open is written beside the file by a worker, and the window only moves it into place (`Draft`), so that drawing never waits for the disk. The first start copies what the version before this one kept, and leaves the originals alone.
 

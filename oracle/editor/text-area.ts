@@ -91,9 +91,12 @@ const pasted = ["pasted", "two\nlines", "a\tb", "CR\r\nLF", " ", "שלום", "�
 async function record(page: Page, seed: number, { name, ...c }: TextCase, kind: string, count: number) {
   const r = rng(seed), { send, evaluate } = page, steps: unknown[] = [];
   await evaluate(`open(${JSON.stringify({ name, ...c })})`);
-  await page.send("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
-  await page.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
-  await evaluate("(async () => { while (!area() || document.activeElement !== area()) await frame() })()");
+  // The app takes a moment to listen to the keys.
+  for (let tries = 0; tries === 0 || !(await evaluate("isEditing()")); tries++) {
+    if (tries === 5) throw new Error(`${name} ${kind} ${seed} did not open`);
+    await evaluate(`document.querySelector(".excalidraw").focus()`);
+    await play(page, ["key", "Enter"]);
+  }
   const take = async (step: Step) => {
     await play(page, step);
     const { isOver, text, shown, scene, anchor, head, width, scroll } = await evaluate("frame().then(read)");

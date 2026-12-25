@@ -4,20 +4,23 @@ namespace editor
 
 /// The editor as the recorder set it up: the text at 300, 260, or in a box of its own, and all of it selected.
 fn open_recorded(c: std.json.Cursor) -> Editor needs { std.sys.Fs } fails { std.sys.IoError } {
-    let number = { key, other => if (c.field(key) ?? .None) is .Some(v) { v.as_f64() ?? other } else { other } }
     let words = json_text(c, "text")
     let fonts = typeface.Fonts.open("assets/fonts/bundled.ttc")?
     let env = model.Env.for_tests(5)
-    let box = number("box", 0.0)
-    let width = number("width", 0.0)
+    let box = json_num(c, "box")
+    let width = json_num(c, "width")
+    let family = json_num(c, "family")
+    let zoom = json_num(c, "zoom")
     let align = json_text(c, "align")
     let text = shape.new_text_element(model.Element {
-        ty: .Text, text: words.clone(), original_text: words, x: 300.0, y: 260.0, angle: number("angle", 0.0), font_size: 20.0
-        font_family: .BuiltIn(number("family", 5.0).to_u32()), index: .Some("a1"), auto_resize: width == 0.0
+        ty: .Text, text: words.clone(), original_text: words, angle: json_num(c, "angle"), font_size: 20.0
+        font_family: .BuiltIn(if family == 0.0 { 5 } else { family.to_u32() }), index: .Some("a1"), auto_resize: width == 0.0
         text_align: if box > 0.0 || align == "center" { .Center } else if align == "right" { .Right } else { .Left }
         vertical_align: if box > 0.0 { .Middle } else { .Top }, container_id: if box > 0.0 { .Some("box") } else { .None }
     }, mut env, mut fonts)
     text.id = "text"
+    text.x = 300.0
+    text.y = 260.0
     if width > 0.0 { text.width = width }
     let elements = [move text]
     if box > 0.0 {
@@ -25,7 +28,7 @@ fn open_recorded(c: std.json.Cursor) -> Editor needs { std.sys.Fs } fails { std.
         around.bound_elements = .Some([model.BoundElement { ty: .Text, id: "text" }])
         elements.insert(0, move around)
     }
-    let e = Editor.new(model.Scene.new(move elements), model.AppState { width: 1200.0, height: 800.0, zen_mode_enabled: true, zoom: number("zoom", 1.0) }, move fonts)
+    let e = Editor.new(model.Scene.new(move elements), model.AppState { width: 1200.0, height: 800.0, zen_mode_enabled: true, zoom: if zoom == 0.0 { 1.0 } else { zoom } }, move fonts)
     e.ui.panels = SidePanels { styles: .None }
     start_event(mut e, 0.0)
     e.store.schedule(.Never)
@@ -35,9 +38,9 @@ fn open_recorded(c: std.json.Cursor) -> Editor needs { std.sys.Fs } fails { std.
     move e
 }
 
-struct Clipboard { text: str = "" }
+struct CopiedText { text: str = "" }
 
-fn Clipboard.serve(mut c: Clipboard, mut e: Editor, requests: Vec<Request>) {
+fn CopiedText.serve(mut c: CopiedText, mut e: Editor, requests: Vec<Request>) {
     for r in requests {
         match r {
             .WriteClipboard { content, .. } => c.text = content.text.clone()
@@ -47,18 +50,18 @@ fn Clipboard.serve(mut c: Clipboard, mut e: Editor, requests: Vec<Request>) {
     }
 }
 
-fn play_key(mut e: Editor, mut clipboard: Clipboard, combination: str) {
+fn play_key(mut e: Editor, mut clipboard: CopiedText, combination: str) {
     let mods = Mods { ctrl: combination.contains("ctrl+"), shift: combination.contains("shift+") }
     let key = combination.replace("ctrl+", "").replace("shift+", "")
     let is_letter = key.len() == 1 && key != " "
     let code = if is_letter { "Key${std.text.upper(key)}" } else if key == " " { "Space" } else { key.clone() }
     let types = !mods.ctrl && (is_letter || key == " ")
     let asked = e.handle(.Key(Key { key: key.clone(), code: move code, mods }), e.now + 10.0)
-    clipboard.serve(mut e, move asked)
+    clipboard.serve(mut e, asked)
     if types { let _ = e.handle(.Text { text: key }, e.now + 1.0) }
 }
 
-fn play_step(mut e: Editor, mut clipboard: Clipboard, step: std.json.Cursor) fails { std.json.JsonError } {
+fn play_step(mut e: Editor, mut clipboard: CopiedText, step: std.json.Cursor) fails { std.json.Bad } {
     let what = step.index(0)?.as_str()?
     match what {
         "key" | "type" => play_key(mut e, mut clipboard, step.index(1)?.as_str()?)
@@ -101,7 +104,7 @@ fn state_of(e: Editor) -> str {
 }
 
 /// Replays the recorded cases whose names have `kind` in them.
-fn check_recorded(kind: str) {
+fn check_recorded(kind: str) fails { std.sys.IoError, std.json.Bad } {
     provide { std.sys.SystemFs } {
         let source = std.sys.Fs.read_text("app/editor/fixtures/text_area.json")?
         let cases = std.json.Cursor.new(source)
@@ -112,7 +115,7 @@ fn check_recorded(kind: str) {
             let name = c.field("name")?.as_str()?
             if !name.contains(kind) { continue }
             let e = open_recorded(c)?
-            let clipboard = Clipboard {}
+            let clipboard = CopiedText {}
             let steps = c.field("steps")?
             let n: u64 = 0
             while steps.next_elem()? is .Some(row) {
@@ -142,7 +145,7 @@ fn check_recorded(kind: str) {
     }
 }
 
-test "typed keys do what they do in Chrome" { check_recorded(" keys ") }
-test "the mouse does what it does in Chrome" { check_recorded(" mouse ") }
-test "undo goes back as in Chrome" { check_recorded(" undo ") }
-test "input methods write as in Chrome" { check_recorded(" compose ") }
+test "typed keys do what they do in Chrome" { check_recorded(" keys ")? }
+test "the mouse does what it does in Chrome" { check_recorded(" mouse ")? }
+test "undo goes back as in Chrome" { check_recorded(" undo ")? }
+test "input methods write as in Chrome" { check_recorded(" compose ")? }

@@ -639,9 +639,9 @@ The recorded suites in `app/editor/fixtures` compare the headless Blood editor w
 
 - When the window regains the keyboard during a drag, upstream may show the cursor of an element that is no longer there, until the mouse moves: its last hit test is kept although the element has moved. Cutboard looks again.
 - Frame names are hit on the canvas, where upstream has HTML over it.
-- What a browser's text area does by itself is not in the recordings: the caret by mouse and keys, word and line movement, undo while typing, input methods, and the view following the caret. `app/typeface` compares caret places and word movement with Chromium; the rest has tests of its own in `text_editing_tests.blood` and is not compared with a browser.
-- A right click on the text being edited does nothing. Upstream shows the browser's own menu there.
-- Dropping text onto the text being edited, and dragging a selection within it, are missing.
+- What a browser's text area does by itself is recorded from the real `App` in Chrome 155 on Linux (`oracle/editor/text-area.ts`): the caret by keys and mouse, deleting, undo while typing, the clipboard and input methods. Not compared: the keys of macOS and Windows, and the view following the caret, which have tests of their own in `text_editing_tests.blood`.
+- A right click on the text being edited opens a menu of Cutboard's own with Cut, Copy, Paste and Select all. Upstream shows the browser's menu there, which also has undo, spelling and more. It is on Linux that a right click beside the selection moves the caret, and so it does here on every system.
+- Text dropped onto the text being edited, and a selection dragged within it, go nowhere, in upstream as here: its `App` cancels every `dragover` and `drop`. Pressing on the selection keeps it until the button is let go, as in Chrome. Upstream makes a page of a dropped address there; for one dragged out of the text itself, Cutboard doesn't.
 - The selection in the text being edited is a translucent box in the selection colour of the theme, not in the browser's own colours.
 - Saving goes to the file that was opened without asking again. Upstream loses the handle of an opened `.excalidraw` file in `normalizeFile` and asks for a place.
 - A "save as" that fails says why. Upstream only writes it to the console.
