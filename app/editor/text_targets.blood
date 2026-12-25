@@ -1,0 +1,54 @@
+/// The shapes and arrows a click with text in mind is about. Port of the queries of `App.text.ts`.
+namespace editor
+
+/// `getSelectedTextEditingContainerAtPosition`: the selected container whose label a click at the point would edit.
+pub fn get_selected_text_editing_container_at(mut e: Editor, hit: Option<str>, p: geo.Point) -> Option<str> {
+    let selected = e.selection()
+    if selected.len() != 1 { return .None }
+    let x = e.scene.elements[selected[0]]
+    if !is_id(hit, x.id) || x.ty is .Text || !shape.is_valid_text_container(x.ty) { return .None }
+    let label = e.label_position(selected[0])?
+    let found = text_element_at(mut e, p)?
+    if found == label { .Some(e.scene.elements[selected[0]].id.clone()) } else { .None }
+}
+
+/// A container under the point, and its size for telling which is the innermost.
+@derive(Copy)
+priv struct ContainerHit { at: u64, area: f64 }
+
+/// `getTextBindableContainerAtPosition`: the shape or arrow that a new text at the point would label. Whatever is
+/// filled hides what lies below. Of the others the innermost one that has its middle here wins, an arrow before any
+/// shape, and otherwise the topmost.
+pub fn get_text_bindable_container_at(mut e: Editor, p: geo.Point) -> Option<u64> {
+    let top: Option<u64> = .None
+    let innermost: Option<ContainerHit> = .None
+    for n in 0..e.scene.elements.len() {
+        let i = e.scene.elements.len() - 1 - n
+        let x = e.scene.elements[i]
+        if x.is_deleted || x.is_frame_like() { continue }
+        let is_arrow = x.ty is .Arrow
+        let threshold = e.get_element_hit_threshold(i)
+        if is_arrow {
+            let label = e.label_position(i)
+            let may_hit = e.bounds.may_hit(e.scene, i, p, threshold) || (if label is .Some(l) { e.bounds.may_hit(e.scene, l, p, threshold) } else { false })
+            if !may_hit || e.is_clipped_by_frame_at(p, i) { continue }
+            let x = e.scene.elements[i]
+            if !shape.hit_element_bound_text(p, x, e.scene, threshold / 2.0) && !shape.hit_element_itself(p, x, e.scene, threshold) { continue }
+        } else {
+            let b = shape.get_element_absolute_coords(x, e.scene)
+            if !(b.x1 < p.x && p.x < b.x2 && b.y1 < p.y && p.y < b.y2) || e.is_clipped_by_frame_at(p, i) { continue }
+        }
+        let x = e.scene.elements[i]
+        if x.is_text_bindable_container() && !x.locked {
+            if top.is_none() { top = .Some(i) }
+            let area = if is_arrow { 0.0 } else {
+                let b = shape.get_element_absolute_coords(x, e.scene)
+                (b.x2 - b.x1) * (b.y2 - b.y1)
+            }
+            let is_smaller = if innermost is .Some(hit) { area < hit.area } else { true }
+            if is_smaller && snapped_text_center(e, i, p).is_some() { innermost = .Some(ContainerHit { at: i, area }) }
+        }
+        if is_arrow || shape.is_opaque_for_binding(x) { break }
+    }
+    if innermost is .Some(hit) { .Some(hit.at) } else { top }
+}

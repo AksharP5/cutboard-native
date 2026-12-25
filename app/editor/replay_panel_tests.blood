@@ -97,7 +97,7 @@ fn patch_setting(mut e: Editor, key: str, value: std.json.Cursor) -> bool {
 /// `key` of what a case watches, as JSON. `theirs` is what it should be.
 fn panel_json(mut e: Editor, n: Names, key: str, theirs: str) -> Option<str> {
     match key {
-        "menu" | "arrange" => .Some(menu_json(mut e, key == "arrange", theirs))
+        "menu" | "arrange" => .Some(menu_json(mut e, key == "arrange"))
         "hoveredFont" => {
             .Some(if e.state.current_hovered_font_family is .Some(f) { if f is .BuiltIn(id) { "$id" } else { "\"custom\"" } } else { "null" })
         }
@@ -194,9 +194,8 @@ fn sections_json(on: StyleSections) -> str {
     std.json.encode(names)
 }
 
-/// The open context menu as `contextMenu` in `oracle/editor/panels.ts` has it. What is not written yet is missing from
-/// ours, and is not asked for: `theirs` comes back when the rest is the same.
-fn menu_json(mut e: Editor, is_submenu: bool, theirs: str) -> str {
+/// The open context menu as `contextMenu` in `oracle/editor/panels.ts` has it.
+fn menu_json(mut e: Editor, is_submenu: bool) -> str {
     let .Some(open) = e.state.context_menu else { return "null" }
     let ours: Vec<str> = []
     let arrange: Option<Vec<str>> = .None
@@ -216,16 +215,7 @@ fn menu_json(mut e: Editor, is_submenu: bool, theirs: str) -> str {
         if arrange is .Some(names) { return std.json.encode(names) }
         return "null"
     }
-    let all = std.json.Cursor.new(std.bytes.of_str(theirs))
-    let wanted: Vec<str> = []
-    while (all.next_elem() ?? .None) is .Some(c) {
-        let name = c.as_str() ?? ""
-        if ActionName.parse(name) is .Some(action) { if !is_available(action) { continue } }
-        if name == "-" && (wanted.is_empty() || wanted[wanted.len() - 1] == "-") { continue }
-        wanted.push(name)
-    }
-    if wanted.len() > 0 && wanted[wanted.len() - 1] == "-" { wanted.truncate(wanted.len() - 1) }
-    if wanted == ours { theirs.clone() } else { std.json.encode(ours) }
+    std.json.encode(ours)
 }
 
 const STATS_FIELDS: [(str, StatsProperty); 9] = [

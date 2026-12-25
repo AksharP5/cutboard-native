@@ -16,6 +16,8 @@ pub struct SceneInput {
     pub location: str = "https://excalidraw.com/"
     /// Nodes a flowchart shortcut would create.
     pub pending_flowchart_nodes: Vec<model.Element> = []
+    /// Draws the text being edited over everything. Upstream leaves it out, as its text area shows it.
+    pub shows_edited_text: bool = false
 }
 
 /// A drawing as it is on screen. Everything in world pixels.
@@ -186,6 +188,7 @@ priv fn StaticScene.settled_key(s: StaticScene, scene: model.Scene, state: model
     h.flag(state.frame_rendering.outline)
     h.text(state.new_element ?? "")
     h.text(state.editing_text_element ?? "")
+    h.flag(input.shows_edited_text)
     h.text(state.cropping_element_id ?? "")
     h.text(state.editing_frame ?? "")
     for id in input.pending_erasure.items_view() { h.text(id) }
@@ -390,12 +393,17 @@ priv fn StaticScene.collect(
         }
     }
     for node in input.pending_flowchart_nodes { s.push_body(node, scene, state, input, mut fonts, mut images, .None) }
-    if new_at is .Some(i) {
+    let typed: Option<u64> = if input.shows_edited_text { scene.position(state.editing_text_element ?? "") } else { .None }
+    if new_at is .Some(i) && new_at != typed {
         let e = scene.elements[i]
         let clip = s.clip_of(e, scene, state, mut checked)
         s.push_body(e, scene, state, input, mut fonts, mut images, clip)
     }
     s.push_titles(scene, state, input, mut fonts, mut images)
+    if typed is .Some(i) {
+        let e = scene.elements[i]
+        if !e.is_deleted { s.push_drawing(e, scene, input, mut fonts, mut images, geo.clamp(e.opacity, 0.0, 100.0) / 100.0, .None) }
+    }
 }
 
 /// `sortSelectedElementsIntoHighlightedFrame`: elements dragged over a frame are drawn where they would end up.
@@ -467,6 +475,14 @@ priv fn StaticScene.push_body(
         s.push_crop_editor(e, scene, opacity, mut fonts, mut images, clip)
         return
     }
+    s.push_drawing(e, scene, input, mut fonts, mut images, opacity, clip)
+}
+
+priv fn StaticScene.push_drawing(
+    mut s: StaticScene, e: model.Element, scene: model.Scene, input: SceneInput, mut fonts: typeface.Fonts, mut images: ImageCache,
+    opacity: f64, clip: Option<geo.Bounds>
+) needs { std.tasks.Tasks } {
+    if !(opacity > 0.0) { return }
     let slot = s.drawings.find(e.id, .Body)
     s.redraw(slot, e, e, input, mut fonts, mut images)
 

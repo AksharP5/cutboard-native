@@ -56,7 +56,7 @@ try {
     const measured = await browserWidths(keys.map(key => {
       const [font, ...text] = key.split("\n");
       const [, size, name] = /^([\d.e+-]+)px "?([^,"]+)/.exec(font!)!;
-      return { font: bundledFont(families.get(name!) ?? FONT_FAMILY.Excalifont, Number(size)), text: text.join("\n") };
+      return { font: bundledFont(families.get(name!) ?? FONT_FAMILY.Helvetica, Number(size)), text: text.join("\n") };
     }));
     measured.forEach((width, i) => { widths[keys[i]!] = width; });
   }

@@ -11,7 +11,9 @@ priv fn dispatch(mut e: Editor, move event: Event) {
             e.state.suggested_binding = .None
         }
         .DoubleClick(pointer) => double_click(mut e, pointer)
-        .ContextMenu(pointer) => open_context_menu(mut e, geo.pt(pointer.x, pointer.y), pointer.button, pointer.device)
+        .ContextMenu(pointer) => {
+            if !is_over_edited_text(e, e.state.to_scene(pointer.x, pointer.y)) { open_context_menu(mut e, geo.pt(pointer.x, pointer.y), pointer.button, pointer.device) }
+        }
         .Wheel(wheel) => on_wheel(mut e, wheel)
         .Pinch(pinch) => on_pinch(mut e, pinch)
         .Key(key) => on_key(mut e, key)
@@ -29,7 +31,7 @@ priv fn dispatch(mut e: Editor, move event: Event) {
         .Library(edit) => on_library_edit(mut e, move edit)
         .Insert { elements, files, options } => e.insert_elements(move elements, move files, options)
         .ToastButton => on_toast_button(mut e)
-        .Reply(reply) => on_reply(mut e, move reply)
+        .Reply(reply) => { if !text_editor_reply(mut e, reply) { on_reply(mut e, move reply) } }
         .Search(input) => on_search(mut e, move input)
         .Stats(input) => on_stats(mut e, move input)
         .FrameName(input) => on_frame_name(mut e, move input)
@@ -54,7 +56,10 @@ priv fn on_pointer(mut e: Editor, given: Pointer) {
             // From the next stroke on: this one began as the state was before the press.
             if is_first_pen { e.state.current_item_stroke_variability = .Variable }
             e.duplicate.handed_over_text = .None
-            touch_start(mut e, event)
+            if event.device is .Touch {
+                settle(mut e)
+                touch_start(mut e, event)
+            }
         }
         .Move => {
             e.pointers.position = geo.pt(event.x, event.y)
@@ -62,8 +67,11 @@ priv fn on_pointer(mut e: Editor, given: Pointer) {
         }
         .Up => {
             pointer_up(mut e, event)
-            touch_end(mut e, event)
-            if event.device is .Touch { return }
+            if event.device is .Touch {
+                settle(mut e)
+                touch_end(mut e, event)
+                return
+            }
             remember_click(mut e, event)
             if event.button is .Left && event.clicks > 0 && event.clicks % 2 == 0 {
                 settle(mut e)

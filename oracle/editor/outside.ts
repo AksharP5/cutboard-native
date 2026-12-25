@@ -77,7 +77,7 @@ export const watch: Case["watch"] = r => {
   const s = h.state;
   return {
     linkPopup: s.showHyperlinkPopup || null,
-    embed: s.activeEmbeddable && [s.activeEmbeddable.element.id, s.activeEmbeddable.state],
+    embed: s.activeEmbeddable && [r.named(s.activeEmbeddable.element.id), s.activeEmbeddable.state],
     sidebar: s.openSidebar?.tab ?? null,
     error: s.errorMessage,
     files: Object.values(h.app.files).map(file => `${r.named(file.id)} ${file.mimeType}`).sort(),

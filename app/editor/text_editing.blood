@@ -1,10 +1,36 @@
-/// Editing text in place: the caret, selection, typing, input methods, and what starting and ending do to the
-/// drawing. Port of `App.text.ts` and `wysiwyg/textWysiwyg.tsx`. Open: nothing starts an edit yet.
+/// Editing text in place: which text an edit is about, and what starting, typing and ending do to the drawing. Port of
+/// the session in `App.text.ts` and `wysiwyg/textWysiwyg.tsx`. The text while it is edited is a `widget.Field`, so
+/// that the canvas and the text fields of the interface behave alike. Its keys and input are in `text_keys.blood`,
+/// the pointer in `text_press.blood`, where its caret and selection show in `text_view.blood`.
 namespace editor
 
 pub struct TextEditor {
-    /// Counts the edits, so that a late submission does not end the next one. 0 while no text is edited.
+    /// Counts the edits, so that a late submission does not end the next one. 0 before the first.
     pub session: u64 = 0
+    /// Whether the text can be typed into. It is not yet while a new text is dragged to a width, though
+    /// `state.editing_text_element` has it already.
+    pub is_open: bool = false
+    /// `originalContainerCache`: how high shapes were before their labels made them grow. Kept between edits.
+    pub heights: Map<str, f64> = Map.new()
+    /// The text element.
+    priv id: str = ""
+    /// It was in the drawing before, so that emptying it is worth an undo step.
+    priv is_existing: bool = false
+    priv field: widget.Field = widget.Field { id: 0, is_area: true }
+    /// Nothing was typed yet, so changes to the text from outside are taken.
+    priv follows_scene: bool = true
+    /// The font at the last layout. With another one the shape has a new height of its own.
+    priv font: Option<(model.FontFamily, f64)> = .None
+    priv press: TextPress = .None
+    /// `scene.nonce` when the edit last looked at the scene.
+    priv seen: Option<u64> = .None
+    /// How far apart lines are, and the box they are laid out in.
+    priv box: TextBox = TextBox {}
+    /// Since when the caret stands still, to blink from.
+    priv still: f64 = 0.0
+    /// Requests to the clipboard that are still to be answered.
+    priv asked: Vec<u32> = []
+    priv last_wrap: Option<WrapMemory> = .None
 }
 
 /// Which text `start_text_editing` edits.
@@ -34,47 +60,403 @@ pub struct StartText {
 }
 
 /// `startTextEditing`: edits the text at the point or of the container, or makes one.
-pub fn start_text_editing(mut e: Editor, move start: StartText) {}
+pub fn start_text_editing(mut e: Editor, move start: StartText) {
+    if e.text_editor.is_open { finish_text_edit(mut e, false) }
+    let at = start.at
+    let container = e.find(start.container)
+    let end: Option<shape.ArrowEndpoint> = .None
+    if start.arrow_end is .Some((id, side)) {
+        if e.find(.Some(id.clone())) is .Some(arrow) { end = .Some(shape.ArrowEndpoint { arrow, end: side }) }
+    }
+    // With the stroke width the text gets below: the gap to the arrow depends on it.
+    let stroke_width = model.get_stroke_width_by_key(.Text, e.state.current_item_stroke_width_key)
+    let binding: Option<shape.EndpointTextBinding> = if end is .Some(a) {
+        shape.get_text_binding_for_arrow_endpoint(e.scene.elements[a.arrow], a.end, stroke_width)
+    } else { .None }
+    if binding is .Some(b) {
+        container = .None
+        start.insert_at_parent_center = false
+        at = b.anchor
+    }
+
+    let center: Option<geo.Point> = .None
+    if start.insert_at_parent_center && container is .Some(c) { center = snapped_text_center(e, c, at) }
+    let binds = if container is .Some(c) { center.is_some() && e.label_position(c).is_none() } else { false }
+    let existing: Option<u64> = if binding.is_some() { .None } else {
+        match start.text {
+            .New => .None
+            .Existing(id) => e.find(.Some(id.clone()))
+            .Find => text_to_edit(mut e, container, at)
+        }
+    }
+
+    let family = e.state.current_item_font_family.clone()
+    let font_size = e.state.current_item_font_size
+    let line_height: f64 = 0.0
+    if existing is .Some(t) {
+        family = e.scene.elements[t].font_family.clone()
+        line_height = e.scene.elements[t].line_height
+    }
+    let font = e.fonts.font(family, font_size)
+    if line_height == 0.0 { line_height = typeface.get_line_height(font.family) }
+
+    if existing.is_none() && binds && container is .Some(c) {
+        if !(e.scene.elements[c].ty is .Arrow | .StickyNote) {
+            let width = geo.js.max(e.scene.elements[c].width, typeface.get_approx_min_line_width(mut e.fonts, font))
+            let height = geo.js.max(e.scene.elements[c].height, typeface.get_approx_min_line_height(font_size, line_height))
+            let _ = e.scene.mutate(c, model.ElementUpdate { height: .Some(height), width: .Some(width) })
+            at = geo.pt(e.scene.elements[c].x + width / 2.0, e.scene.elements[c].y + height / 2.0)
+            center = snapped_text_center(e, c, at)
+        }
+    }
+
+    let place = at
+    if binding.is_none() {
+        if center is .Some(p) {
+            place = p
+        } else if existing.is_none() {
+            place = if e.grid_size() is .Some(grid) {
+                geo.pt((at.x / grid).floor() * grid, (at.y / grid).floor() * grid)
+            } else {
+                // The pointer is at the middle of the first line.
+                geo.pt(at.x, at.y - font_size * line_height / 2.0)
+            }
+        }
+    }
+
+    let id = ""
+    if existing is .Some(t) {
+        id = e.scene.elements[t].id.clone()
+        e.state.editing_text_element = .Some(id.clone())
+    } else {
+        let frame: Option<str> = .None
+        if e.get_top_layer_frame_at(place) is .Some(f) { frame = .Some(e.scene.elements[f].id.clone()) }
+        if binds && container is .Some(c) { if e.scene.elements[c].frame_id != frame { frame = .None } }
+        let opts = model.Element {
+            stroke_width
+            text: ""
+            font_size
+            font_family: family
+            line_height
+            text_align: e.state.current_item_text_align
+            vertical_align: .Top
+            frame_id: move frame
+            roundness: .None
+            ..e.styled_element(.Text, place)
+        }
+        if center.is_some() {
+            opts.text_align = .Center
+            opts.vertical_align = .Middle
+        }
+        if binding is .Some(b) {
+            opts.text_align = b.text_align
+            opts.vertical_align = b.vertical_align
+        }
+        let label_of: Option<u64> = if binds { container } else { .None }
+        if label_of is .Some(c) {
+            let x = e.scene.elements[c]
+            opts.container_id = .Some(x.id.clone())
+            opts.group_ids = x.group_ids.clone()
+            if x.ty is .Arrow { opts.label_position = .Some(shape.DEFAULT_BOUND_TEXT_LABEL_POSITION) } else { opts.angle = x.angle }
+            if x.ty is .StickyNote {
+                opts.stroke_color = x.stroke_color.clone()
+                opts.base_font_size = .Some(font_size)
+            }
+        }
+        let made = shape.new_text_element(move opts, mut e.scene.env, mut e.fonts)
+        id = made.id.clone()
+        if label_of is .Some(c) { add_label_to(mut e, c, id) }
+        e.state.editing_text_element = .Some(id.clone())
+        if label_of is .Some(c) { e.scene.insert_elements_at_index([move made], .Some(c + 1)) } else { e.insert_new_element(move made) }
+    }
+
+    if binding is .Some(b) && start.arrow_end is .Some((arrow, side)) {
+        if e.scene.position(arrow) is .Some(a) && e.scene.position(id) is .Some(t) {
+            shape.bind_binding_element_to_fixed_point(mut e.scene, a, t, side, b.fixed_point)
+        }
+    }
+    if start.auto_edit || existing.is_some() || binds {
+        let is_existing = existing.is_some()
+        open_text_editor(mut e, id, is_existing, if is_existing { start.caret_at } else { .None }, if is_existing { start.selection } else { .None })
+        return
+    }
+    e.state.new_element = .Some(move id)
+    e.state.multi_element = .None
+}
 
 /// `handleTextWysiwyg` for a text already in the scene.
-pub fn edit_text(mut e: Editor, id: str, is_existing: bool) {}
+pub fn edit_text(mut e: Editor, id: str, is_existing: bool) { open_text_editor(mut e, id, is_existing, .None, .None) }
 
 /// Ends the edit and keeps the text, if `session` is still the one open.
-pub fn submit_text_session(mut e: Editor, session: u64) {}
+pub fn submit_text_session(mut e: Editor, session: u64) {
+    if e.text_editor.is_open && e.text_editor.session == session { finish_text_edit(mut e, false) }
+}
 
-/// `isEditingTextContent`: a text is edited, and what is changed is the text rather than its box.
-pub fn is_editing_text_content(e: Editor) -> bool { e.state.editing_text_element.is_some() }
+/// `isEditingTextContent`: a text is edited or dragged out, so that a click is no undo step of its own.
+pub fn is_editing_text_content(e: Editor) -> bool {
+    if e.state.editing_text_element.is_some() { return true }
+    if e.find(e.state.new_element) is .Some(i) { e.scene.elements[i].ty is .Text } else { false }
+}
 
-/// Every pointer event comes here first. `true` when it was for the text being edited: placing the caret,
-/// selecting, or pulling a side of its box.
-pub fn text_editor_pointer(mut e: Editor, event: Pointer) -> bool { false }
+/// `getTextWysiwygSnappedToCenterPosition`: the middle of the container, if the point is close to it.
+pub fn snapped_text_center(e: Editor, container: u64, p: geo.Point) -> Option<geo.Point> {
+    let center = shape.get_container_center(e.scene.elements[container])
+    if geo.point_distance(p, center) < model.TEXT_TO_CENTER_SNAP_THRESHOLD { .Some(center) } else { .None }
+}
 
-/// Every key press comes here first while a text is edited. `true` when it was used up.
-pub fn text_editor_key(mut e: Editor, key: Key) -> bool { false }
+priv fn text_to_edit(mut e: Editor, container: Option<u64>, at: geo.Point) -> Option<u64> {
+    if selected_text(mut e, container.is_some()) is .Some(t) { return .Some(t) }
+    if container is .Some(c) {
+        if e.scene.elements[c].ty is .Arrow { if e.label_position(c) is .Some(t) { return .Some(t) } }
+    }
+    text_element_at(mut e, at)
+}
 
-/// Text typed or committed by an input method.
-pub fn text_editor_input(mut e: Editor, text: str) {}
+/// `getSelectedTextElement`: the only selected element if it is a text, or its label.
+priv fn selected_text(mut e: Editor, or_label: bool) -> Option<u64> {
+    let selected = e.selection()
+    if selected.len() != 1 { return .None }
+    if e.scene.elements[selected[0]].ty is .Text { return .Some(selected[0]) }
+    if or_label { e.label_position(selected[0]) } else { .None }
+}
 
-pub fn text_editor_compose(mut e: Editor, composition: Composition) {}
+/// `getTextElementAtPosition`.
+pub fn text_element_at(mut e: Editor, p: geo.Point) -> Option<u64> {
+    let i = e.get_element_at_position(p, HitOptions { include_bound_text: true })?
+    if e.scene.elements[i].ty is .Text { .Some(i) } else { .None }
+}
 
-/// The keyboard went to another window or came back.
-pub fn text_editor_focus(mut e: Editor, gained: bool) {}
+/// Lists the text among what is bound to the container.
+priv fn add_label_to(mut e: Editor, container: u64, id: str) {
+    let bound = e.scene.elements[container].bound_elements.clone() ?? []
+    bound.push(model.BoundElement { ty: .Text, id: id.clone() })
+    let _ = e.scene.mutate(container, model.ElementUpdate { bound_elements: .Some(.Some(move bound)) })
+}
 
-/// `handleTextAutoResizeHandlePointerDown`: a press on the handle that makes a text fit its content again.
-pub fn text_auto_resize_handle_pointer_down(mut e: Editor, selected: [u64], origin: geo.Point) -> bool { false }
+priv fn open_text_editor(mut e: Editor, id: str, is_existing: bool, caret_at: Option<geo.Point>, selection: Option<(u64, u64)>) {
+    if e.text_editor.is_open { finish_text_edit(mut e, false) }
+    let .Some(i) = e.scene.position(id) else { return }
+    if !(e.scene.elements[i].ty is .Text) { return }
+    let text = e.scene.elements[i].original_text.replace("\r\n", "\n").replace("\r", "\n")
+    let field = widget.Field { id: 1, is_area: true, text: text.clone() }
+    e.text_editor.session += 1
+    e.text_editor.is_open = true
+    e.text_editor.id = id.clone()
+    e.text_editor.is_existing = is_existing
+    e.text_editor.follows_scene = true
+    e.text_editor.font = .None
+    e.text_editor.press = .None
+    e.text_editor.still = e.now
+    e.text_editor.field = move field
+    e.state.editing_text_element = .Some(id.clone())
+    place_edited_text(mut e)
 
-/// `isHittingTextAutoResizeHandle`.
-pub fn is_hitting_text_auto_resize_handle(e: Editor, selected: [u64], p: geo.Point) -> bool { false }
+    if selection is .Some((from, to)) {
+        e.text_editor.select(from, to)
+    } else if caret_at is .Some(p) {
+        if text_point(e, p) is .Some((at, x)) { e.text_editor.field.press(at, x, widget.Pointer { phase: .Down }) }
+    } else if e.ui.is_touch_screen {
+        e.text_editor.select(text.len(), text.len())
+    } else {
+        e.text_editor.select(0, text.len())
+    }
+    e.clear_selection()
+    e.reset_cursor()
+    if std.mem.take(mut e.state.selected_linear_element) is .Some(line) {
+        line.hover_point_index = .None
+        line.segment_mid_point_hovered_coords = .None
+        line.hovered_focus_point_binding = .None
+        e.state.selected_linear_element = .Some(move line)
+    }
+    write_edited_text(mut e, text, false)
+}
 
-/// `getEditedTextResizeHandleAt`.
-pub fn get_edited_text_resize_handle_at(e: Editor, p: geo.Point) -> Option<shape.TransformHandle> { .None }
+fn TextEditor.select(mut t: TextEditor, from: u64, to: u64) {
+    t.field.anchor = std.num.min(from, t.field.text.len())
+    t.field.head = std.num.min(to, t.field.text.len())
+}
 
-/// `getSelectedTextEditingContainerAtPosition`: the selected container whose label a click at the point would edit.
-pub fn get_selected_text_editing_container_at(mut e: Editor, hit: Option<str>, p: geo.Point) -> Option<str> { .None }
+/// The text being typed into, as long as it is in the scene.
+priv fn edited_text(e: Editor) -> Option<u64> {
+    if !e.text_editor.is_open { return .None }
+    e.find(.Some(e.text_editor.id.clone()))
+}
 
-/// `getTextBindableContainerAtPosition`: the shape or arrow that a new text at the point would label.
-pub fn get_text_bindable_container_at(mut e: Editor, p: geo.Point) -> Option<u64> { .None }
+/// The position of the live container of a text.
+pub fn Editor.container_position(e: Editor, text: u64) -> Option<u64> {
+    let id = e.scene.elements[text].container_id ?? return .None
+    if id == "" { .None } else { e.find(.Some(id.clone())) }
+}
 
-/// `UnbindText`, `BindText`, `WrapTextInContainer`, `AutoResize` and `ToggleWrap` (`actionBoundText.tsx`,
-/// `actionTextAutoResize.ts`, `actionToggleWrap.ts`, `App.wrap.ts`).
-pub fn action_text(mut e: Editor, move action: Action) -> ActionResult { .Unavailable }
+priv fn is_unmoved(now: Option<f64>, before: f64) -> bool { if now is .Some(v) { (v - before).abs() < 0.001 } else { false } }
+
+/// `updateElement`: gives the scene the text as it is now, wrapped and measured.
+priv fn write_edited_text(mut e: Editor, text: str, is_deleted: bool) {
+    let .Some(i) = e.find(.Some(e.text_editor.id.clone())) else { return }
+    if !(e.scene.elements[i].ty is .Text) { return }
+    let container = e.container_position(i)
+    let note: Option<u64> = if container is .Some(c) { if e.scene.elements[c].ty is .StickyNote { .Some(c) } else { .None } } else { .None }
+    let offsets = text_viewport_offsets(e, .Some(shape.get_element_bounds(e.scene.elements[i], e.scene)))
+    let update = model.ElementUpdate {}
+    if note is .Some(c) {
+        let options = shape.StickyNoteLayoutOptions { original_text: .Some(text.clone()) }
+        let layout = shape.get_sticky_note_layout(e.scene.elements[c], .Some(e.scene.elements[i]), options, mut e.fonts)
+        let model.StickyNoteLayout { note: around, label } = (move layout).into_updates()
+        let _ = e.scene.mutate(c, move around)
+        update = move label ?? model.ElementUpdate {}
+    } else {
+        let widest = max_text_width(e, offsets)
+        let around: Option<view model.Element> = if container is .Some(c) { e.scene.elements.get_view(c) } else { .None }
+        if shape.refresh_text_dimensions(e.scene.elements[i], around, e.scene, text, .Some(widest), mut e.fonts) is .Some(d) { update = d.into_update() }
+    }
+    update.original_text = .Some(text.clone())
+    update.is_deleted = .Some(is_deleted)
+    // Browsers measure a hair differently, which is no change of the text.
+    let old = e.scene.elements[i]
+    if is_unmoved(update.width, old.width) { update.width = .None }
+    if is_unmoved(update.x, old.x) { update.x = .None }
+    let was_growing = e.scene.elements[i].auto_resize
+    let _ = e.scene.mutate(i, move update)
+    e.scene.trigger_update()
+    place_edited_text(mut e)
+
+    if is_deleted { return }
+    if was_growing && !e.scene.elements[i].auto_resize {
+        let b = shape.get_element_bounds(e.scene.elements[i], e.scene)
+        if e.scroll_bounds_into_view(b, offsets, .Leave) is .Some(to) { let _ = e.translate(.Some(to)) }
+    }
+    if note is .Some(c) { follow_bound_arrows(mut e, c) }
+}
+
+/// `updateWysiwygStyle`: the container grows with its label and shrinks again, down to the height it had by itself, and
+/// the text goes where the container has it. Each change is looked at again, as upstream's scene listener does.
+priv fn place_edited_text(mut e: Editor) {
+    let .Some(i) = e.scene.position(e.text_editor.id) else { return }
+    if !e.text_editor.is_open { return }
+    let text = e.scene.elements[i]
+    let height = text.height
+    let at = geo.pt(text.x, text.y)
+    let font = (text.font_family.clone(), text.font_size)
+    if e.container_position(i) is .Some(c) {
+        let is_note = e.scene.elements[c].ty is .StickyNote
+        if is_note || e.scene.elements[c].ty is .Arrow { at = shape.compute_bound_text_position(e.scene.elements[c], e.scene.elements[i]) }
+        if !is_note {
+            let id = e.scene.elements[c].id.clone()
+            let own_height = e.scene.elements[c].height
+            let is_new_font = if e.text_editor.font is .Some(last) { last != font } else { false }
+            let first = if is_new_font { own_height } else { e.text_editor.heights.lookup(id) ?? own_height }
+            e.text_editor.heights.insert(id, first)
+            let grows = shape.container_grows_with_bound_text(e.scene.elements[c])
+            let most = shape.get_bound_text_max_height(e.scene.elements[c], height)
+            let fitting = shape.compute_container_dimension_for_bound_text(height, e.scene.elements[c].ty)
+            if grows && height > most {
+                if e.scene.mutate(c, model.ElementUpdate { height: .Some(fitting) }) { place_edited_text(mut e) }
+                follow_bound_arrows(mut e, c)
+                return
+            }
+            if grows && own_height > first && height < most {
+                if e.scene.mutate(c, model.ElementUpdate { height: .Some(fitting) }) { place_edited_text(mut e) }
+                follow_bound_arrows(mut e, c)
+            } else {
+                at = shape.compute_bound_text_position(e.scene.elements[c], e.scene.elements[i])
+            }
+        }
+    }
+    e.text_editor.font = .Some(move font)
+    if e.scene.mutate(i, model.ElementUpdate { x: .Some(at.x), y: .Some(at.y) }) { place_edited_text(mut e) } else { set_text_lines(mut e, i) }
+}
+
+/// The scene changed under the edit: `scene.onUpdate` in `textWysiwyg`. Called before every commit.
+priv fn follow_edited_text(mut e: Editor) {
+    forget_wrap(mut e)
+    if !e.text_editor.is_open || e.text_editor.seen == .Some(e.scene.nonce) { return }
+    let .Some(i) = edited_text(e) else {
+        finish_text_edit(mut e, false)
+        return
+    }
+    if e.text_editor.follows_scene {
+        let now = typeface.normalize_text(e.scene.elements[i].original_text)
+        if now != e.text_editor.field.text { e.text_editor.field.replace(now) }
+    }
+    place_edited_text(mut e)
+    e.text_editor.seen = .Some(e.scene.nonce)
+}
+
+/// `handleSubmit` and `onSubmit`: ends the edit. A blank text is deleted. `via_keyboard` leaves what was edited selected.
+priv fn finish_text_edit(mut e: Editor, via_keyboard: bool) {
+    let (text, _, _) = e.text_editor.field.shown()
+    e.text_editor.is_open = false
+    e.text_editor.press = .None
+    e.text_editor.field = widget.Field { id: 1, is_area: true }
+    let id = e.text_editor.id.clone()
+    e.reset_cursor()
+    let is_blank = model.js_trim(text) == ""
+    let container_id: Option<str> = .None
+    if e.scene.position(id) is .Some(i) { container_id = e.scene.elements[i].container_id.clone() }
+
+    if e.find(.Some(id.clone())) is .Some(i) {
+        if e.container_position(i) is .Some(c) {
+            let x = e.scene.elements[c]
+            if is_blank {
+                if x.bound_elements is .Some(bound) {
+                    let rest = [b.clone() for b in bound if !(b.ty is .Text)]
+                    let _ = e.scene.mutate(c, model.ElementUpdate { bound_elements: .Some(.Some(move rest)) })
+                }
+            } else if !is_id(own_label_id(x), id) {
+                add_label_to(mut e, c, id)
+            } else if x.ty is .Arrow {
+                e.scene.touch(c)
+            }
+            redraw_text(mut e, i, .Some(c))
+        }
+        write_edited_text(mut e, text, is_blank)
+    }
+
+    if via_keyboard && !e.is_tool_locked() && !(e.state.active_tool.ty is .Autoshape) {
+        let kept: Option<str> = if container_id is .Some(c) { if c == "" { .None } else { .Some(c.clone()) } } else { .None }
+        if kept.is_none() && !is_blank { kept = .Some(id.clone()) }
+        if kept is .Some(to_select) { e.state.selected_element_ids.insert(move to_select) }
+    }
+    if is_blank && e.scene.position(id) is .Some(i) { shape.fix_bindings_after_deletion(mut e.scene, [i]) }
+    if !is_blank || e.text_editor.is_existing { e.store.schedule_capture() }
+    e.state.new_element = .None
+    e.state.editing_text_element = .None
+    if e.is_tool_locked() || e.state.active_tool.ty is .Autoshape { apply_tool_cursor(mut e, e.state.active_tool.ty) }
+    e.request(.FocusCanvas)
+}
+
+priv fn own_label_id(x: model.Element) -> Option<str> {
+    if model.get_bound_text_element_id(x) is .Some(id) { .Some(id.to_owned()) } else { .None }
+}
+
+/// `redrawTextBoundingBox`, keeping the height a container had to grow to as its own.
+pub fn redraw_text(mut e: Editor, text: u64, container: Option<u64>) {
+    let grown = shape.redraw_text_bounding_box(mut e.scene, text, container, mut e.fonts)
+    if grown is .Some(height) && container is .Some(c) { e.text_editor.heights.insert(e.scene.elements[c].id.clone(), height) }
+}
+
+/// `redrawTextBoundingBox` of a changed copy of the text. While the text is edited, its editor hears of the container
+/// growing before it knows the copy, and shrinks the container to fit the text of `old_height`.
+priv fn redraw_restyled_text(mut e: Editor, i: u64, old_height: f64) {
+    let container = e.find(e.scene.elements[i].container_id)
+    let first: Option<f64> = .None
+    let height: f64 = 0.0
+    if container is .Some(c) {
+        first = e.text_editor.heights.lookup(e.scene.elements[c].id)
+        height = e.scene.elements[c].height
+    }
+    redraw_text(mut e, i, container)
+    let .Some(c) = container else { return }
+    let around = e.scene.elements[c]
+    if edited_text(e) != .Some(i) || around.ty is .StickyNote || around.height == height || !shape.container_grows_with_bound_text(around) { return }
+    if around.height <= (first ?? around.height) || old_height >= shape.get_bound_text_max_height(around, old_height) { return }
+    let _ = e.scene.mutate(c, model.ElementUpdate { height: .Some(shape.compute_container_dimension_for_bound_text(old_height, around.ty)) })
+    let at = shape.compute_bound_text_position(e.scene.elements[c], e.scene.elements[i])
+    e.scene.elements[i].x = at.x
+    e.scene.elements[i].y = at.y
+}
+
+/// `resetOriginalContainerCache`: these were resized, so the heights they have now are their own.
+pub fn forget_container_heights(mut e: Editor, elements: [u64]) {
+    for i in elements { e.text_editor.heights.remove(e.scene.elements[i].id) }
+}

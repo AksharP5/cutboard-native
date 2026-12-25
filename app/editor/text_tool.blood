@@ -1,30 +1,196 @@
 /// The text tool: what a click would act on, and dragging out a text of a given width. Port of `App.textTool.ts`.
-/// Open: the calls are in place, the behaviour is not, so `is_tool_supported` refuses the tool.
 namespace editor
 
 /// What the tool remembers between events. The hover it shows is `state.text_tool_hover`.
-pub struct TextTool {}
+pub struct TextTool {
+    /// A press in the middle of an empty container. The release puts a label there; a drag makes a text of its own
+    /// instead, without the container having grown for a label.
+    priv pending: Option<PendingLabel> = .None
+    /// Cmd or Ctrl was held when the hover was last worked out.
+    priv with_command: bool = false
+}
 
-/// `handlePointerDown`: the tool is active and the press is on the canvas.
-pub fn text_tool_pointer_down(mut e: Editor, mut p: Press, event: Pointer) {}
+priv struct PendingLabel { container: str, origin: geo.Point }
 
-/// `handlePointerMove`: `true` when the press belongs to the tool, and nothing else should happen.
-pub fn text_tool_pointer_move(mut e: Editor, mut p: Press, event: Pointer) -> bool { false }
+/// `TextToolTarget`: what a click would do.
+@derive(Copy)
+priv enum TextTarget {
+    /// Binds a new text to this free end of an arrow.
+    Endpoint(shape.ArrowEndpoint)
+    /// Edits this text, which may be a label.
+    Text(u64)
+    /// Labels this empty container or arrow.
+    Container(u64)
+    Free
+}
 
-/// `handlePointerUp`: called first at every release.
-pub fn text_tool_pointer_up(mut e: Editor, mut p: Press, event: Pointer) {}
+/// `getTargetAt`, in the order in which a click looks. Cmd or Ctrl is for binding to nothing.
+priv fn text_target_at(mut e: Editor, p: geo.Point, with_command: bool) -> TextTarget {
+    if bindable_arrow_end_at(mut e, p) is .Some(end) { return .Endpoint(end) }
+    if text_element_at(mut e, p) is .Some(i) { return .Text(i) }
+    if with_command { return .Free }
+    let .Some(c) = get_text_bindable_container_at(mut e, p) else { return .Free }
+    if model.get_bound_text_element_id(e.scene.elements[c]).is_some() || snapped_text_center(e, c, p).is_none() { return .Free }
+    .Container(c)
+}
 
-/// The release of a text that was dragged out to a width: too narrow a one fits its content, and then it is edited.
-pub fn finish_new_text(mut e: Editor, new_element: u64) {}
+/// `toHoverState`.
+priv fn hover_of(e: Editor, target: TextTarget) -> Option<model.TextToolHover> {
+    match target {
+        .Endpoint(end) => .Some(.Arrow { element_id: e.scene.elements[end.arrow].id.clone(), anchor: if end.end is .Start { .Start } else { .End } })
+        .Text(i) => .Some(.Text { element_id: e.scene.elements[i].id.clone() })
+        .Container(i) => {
+            let id = e.scene.elements[i].id.clone()
+            if e.scene.elements[i].ty is .Arrow { .Some(.Arrow { element_id: id, anchor: .Label }) } else { .Some(.Container { element_id: id }) }
+        }
+        .Free => .None
+    }
+}
 
 /// `updateHover`: on every move over the canvas, whatever the tool.
-pub fn text_tool_update_hover(mut e: Editor, pointer: geo.Point, event: Pointer) {}
+pub fn text_tool_update_hover(mut e: Editor, pointer: geo.Point, event: Pointer) { hover_text_tool(mut e, pointer, event.mods.command()) }
 
-/// `cursorFor` what is hovered.
-pub fn text_tool_cursor(e: Editor) -> Cursor { .Text }
+priv fn hover_text_tool(mut e: Editor, pointer: geo.Point, with_command: bool) {
+    // A press in the middle of a container shows that container until it is over.
+    if !(e.state.active_tool.ty is .Text) || e.text_tool.pending.is_some() { return }
+    e.text_tool.with_command = with_command
+    let s = e.state
+    let is_busy = s.editing_text_element.is_some() || s.new_element.is_some() || s.multi_element.is_some() || s.selection_element.is_some()
+        || s.selected_elements_are_being_dragged
+    let hover: Option<model.TextToolHover> = if is_busy { .None } else {
+        let target = text_target_at(mut e, pointer, with_command)
+        hover_of(e, target)
+    }
+    if e.state.text_tool_hover != hover { e.state.text_tool_hover = move hover }
+}
 
-/// `refresh`: the scene, the view or a modifier changed under a still pointer.
-pub fn text_tool_refresh(mut e: Editor) {}
+/// `cursorFor` what is hovered: a hand over what a new text would be attached to, a caret over a text.
+pub fn text_tool_cursor(e: Editor) -> Cursor {
+    if e.text_tool.pending.is_some() { return .Crosshair }
+    let .Some(hover) = e.state.text_tool_hover else { return .Crosshair }
+    match hover {
+        .Arrow { .. } => .Pointer
+        .Text { .. } => .Text
+        .Container { .. } => .Crosshair
+    }
+}
+
+/// `refresh`: the scene, the view or a modifier changed under a still pointer. A finger never hovers.
+pub fn text_tool_refresh(mut e: Editor) {
+    if !(e.state.active_tool.ty is .Text) { return }
+    let at = geo.Point.ZERO
+    if e.pointers.moved is .Some(p) {
+        if p.device is .Touch { return }
+        at = e.state.to_scene(p.x, p.y)
+    } else { return }
+    hover_text_tool(mut e, at, e.modifiers.command)
+    if !e.is_navigating() { e.set_cursor(text_tool_cursor(e)) }
+}
+
+/// `cancel`: a pending press is not decided by any release any more.
+priv fn cancel_pending_label(mut e: Editor) {
+    if e.text_tool.pending.is_none() { return }
+    e.text_tool.pending = .None
+    e.state.text_tool_hover = .None
+}
 
 /// `cancel` and `clearHover`: the tool was left.
-pub fn text_tool_cancel(mut e: Editor) { e.state.text_tool_hover = .None }
+pub fn text_tool_cancel(mut e: Editor) {
+    e.text_tool.pending = .None
+    e.state.text_tool_hover = .None
+}
+
+/// `handlePointerDown`: the tool is active and the press is on the canvas.
+pub fn text_tool_pointer_down(mut e: Editor, mut p: Press, event: Pointer) {
+    // A click outside of the text being edited only ends the edit.
+    if e.state.editing_text_element.is_some() { return }
+    let at = p.origin
+    let target = text_target_at(mut e, at, event.mods.command())
+    match target {
+        .Endpoint(end) => {
+            // The arrow says where the text goes, but its width can still be dragged out.
+            let id = e.scene.elements[end.arrow].id.clone()
+            start_text_editing(mut e, StartText { at, text: .New, auto_edit: false, arrow_end: .Some((id, end.end)) })
+        }
+        .Text(i) => {
+            let id = e.scene.elements[i].id.clone()
+            start_text_editing(mut e, StartText { at, text: .Existing(id), auto_edit: false, caret_at: .Some(at) })
+        }
+        .Container(i) => {
+            e.text_tool.pending = .Some(PendingLabel { container: e.scene.elements[i].id.clone(), origin: at })
+            e.state.text_tool_hover = hover_of(e, target)
+            return
+        }
+        .Free => start_text_editing(mut e, StartText { at, text: .New, insert_at_parent_center: false, auto_edit: false })
+    }
+    finish_text_click(mut e)
+}
+
+/// `handlePointerMove`: `true` when the press belongs to the tool, and nothing else should happen.
+pub fn text_tool_pointer_move(mut e: Editor, mut p: Press, event: Pointer) -> bool {
+    if e.text_tool.pending.is_none() { return false }
+    if !(e.state.active_tool.ty is .Text) {
+        cancel_pending_label(mut e)
+        return true
+    }
+    let at = e.state.to_scene(event.x, event.y)
+    if is_text_drag(e, at) { resolve_pending_label(mut e, mut p, true, at, event) }
+    true
+}
+
+/// `handlePointerUp`: called first at every release. A release that was lost and is made up for puts no label.
+pub fn text_tool_pointer_up(mut e: Editor, mut p: Press, event: Pointer) {
+    if e.text_tool.pending.is_none() { return }
+    if !(event.phase is .Up) || !(e.state.active_tool.ty is .Text) {
+        cancel_pending_label(mut e)
+        return
+    }
+    let at = e.state.to_scene(event.x, event.y)
+    resolve_pending_label(mut e, mut p, is_text_drag(e, at), at, event)
+}
+
+/// A text is only ever sized sideways. Farther than other drags, so that an unsteady click still counts as one.
+priv fn is_text_drag(e: Editor, at: geo.Point) -> bool {
+    let .Some(pending) = e.text_tool.pending else { return false }
+    (at.x - pending.origin.x).abs() * e.state.zoom > model.TEXT_AUTOWRAP_THRESHOLD
+}
+
+priv fn resolve_pending_label(mut e: Editor, mut p: Press, is_drag: bool, at: geo.Point, event: Pointer) {
+    let .Some(PendingLabel { container, origin }) = std.mem.take(mut e.text_tool.pending) else { return }
+    // It may have been deleted meanwhile.
+    let is_there = if e.find(.Some(container.clone())) is .Some(c) { e.scene.elements[c].is_text_bindable_container() && !e.scene.elements[c].locked } else { false }
+    if is_there {
+        start_text_editing(mut e, StartText {
+            at: origin
+            text: .New
+            container: if is_drag { .None } else { .Some(move container) }
+            insert_at_parent_center: !is_drag
+            auto_edit: !is_drag
+        })
+    }
+    finish_text_click(mut e)
+    if is_there && is_drag {
+        p.last_coords = at
+        drag_new(mut e, mut p, event.mods)
+    }
+}
+
+/// `finish`: the click has done what it does.
+priv fn finish_text_click(mut e: Editor) {
+    e.state.text_tool_hover = .None
+    if !e.is_tool_locked() { e.state.active_tool = model.update_active_tool(e.state.active_tool, e.preferred_selection_tool()) }
+    e.reset_cursor()
+}
+
+/// The release of a text that was dragged out to a width: too narrow a one fits its content, and then it is edited.
+pub fn finish_new_text(mut e: Editor, new_element: u64) {
+    let x = e.scene.elements[new_element]
+    let id = x.id.clone()
+    let width = x.width
+    let font = e.fonts.font(x.font_family, x.font_size)
+    if width < typeface.get_min_text_element_width(mut e.fonts, font) {
+        let _ = e.scene.mutate(new_element, model.ElementUpdate { auto_resize: .Some(true) })
+    }
+    e.reset_cursor()
+    edit_text(mut e, id, true)
+}
