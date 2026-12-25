@@ -2,6 +2,8 @@
  * Plays scripts into the real `App` and writes down what it does after each step. Runs inside a copy of upstream with
  * its dependencies installed, in its vitest setup; see `run.ts`. The format is described in `docs/architecture.md`.
  */
+import { HEIGHT, WIDTH } from "./screen";
+
 import React from "react";
 import { vi } from "vitest";
 import { reseed, setDateTimeForTests } from "@excalidraw/common";
@@ -16,8 +18,7 @@ import type { AppState, ToolType } from "../../types";
 
 const { h } = window;
 
-export const WIDTH = 1400;
-export const HEIGHT = 900;
+export { HEIGHT, WIDTH };
 
 type Mods = string;
 type PointerOptions = {
@@ -362,8 +363,6 @@ export async function record({ name, setup, script }: Case) {
   reseed(7);
   setDateTimeForTests("202601010000");
   await render(<Excalidraw handleKeyboardGlobally />);
-  const container = document.querySelector<HTMLElement>(".excalidraw-container") ?? document.querySelector<HTMLElement>(".excalidraw")!;
-  container.getBoundingClientRect = () => ({ x: 0, y: 0, left: 0, top: 0, right: WIDTH, bottom: HEIGHT, width: WIDTH, height: HEIGHT, toJSON() {} }) as DOMRect;
   vi.useFakeTimers({ now: START, toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date", "performance", "requestAnimationFrame", "cancelAnimationFrame"] });
   const errors: string[] = [];
   try {
@@ -380,11 +379,12 @@ export async function record({ name, setup, script }: Case) {
     const recorder = new Recorder();
     const initial = JSON.parse(JSON.stringify(h.elements));
     const before = recorder.begin();
+    const named = recorder.rename(initial);
     await script(recorder);
     return {
       name,
       formFactor: h.app.editorInterface.formFactor,
-      elements: initial,
+      elements: named,
       state: recorder.patch(state),
       before,
       steps: recorder.steps,

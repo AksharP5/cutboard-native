@@ -6,6 +6,7 @@
 import "./screen";
 
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { basename } from "node:path";
 import { TOOL_TYPE } from "@excalidraw/common";
 import { setCustomTextMetricsProvider } from "@excalidraw/element";
 
@@ -18,11 +19,12 @@ import type { AppState } from "../../types";
 
 const { h } = window;
 const out = process.env.REPLAY_OUT!;
+/** Such as `move`, or `element/resize`. */
 const suite = process.env.REPLAY_UPSTREAM!;
 const only = process.env.REPLAY_CASE;
 
 /** Tools and settings that a host page forces on the editor, which this one does not have, and what React batches. */
-const SKIPPED = ["props.activeTool", "custom tool", "in the same React flush"];
+const SKIPPED = ["props.activeTool", "custom tool", "in the same React flush", "toggling `interaction`", "props.onDuplicate", "until an animated lock settles"];
 
 /** The state that `patch_state` in `replay_state_tests.blood` can set. */
 const PATCHABLE = [
@@ -30,7 +32,7 @@ const PATCHABLE = [
   "activeLockedId", "scrollX", "scrollY", "zoom", "gridSize", "gridStep", "gridModeEnabled", "objectsSnapModeEnabled",
   "viewModeEnabled", "zenModeEnabled", "penMode", "penDetected", "showHints", "theme", "boxSelectionMode", "inputDevice",
   "bindingPreference", "currentItemRoundness", "currentItemBackgroundColor", "currentItemStrokeColor", "preferredSelectionTool",
-  "width", "height", "offsetLeft", "offsetTop", "activeTool",
+  "currentItemStickynoteStrokeColor", "currentItemStickynoteBackgroundColor", "scrollConstraints", "width", "height", "offsetLeft", "offsetTop", "activeTool",
 ] as const satisfies readonly (keyof AppState)[];
 
 const widths: Record<string, number> = existsSync(`${out}/widths.json`) ? JSON.parse(readFileSync(`${out}/widths.json`, "utf8")) : {};
@@ -85,7 +87,7 @@ const catchUp = () => {
     h.app.store.commit(h.app.scene.getElementsMapIncludingDeleted(), h.state);
     h.history.clear();
     const start = recorder.begin();
-    current = { name, formFactor: h.app.editorInterface.formFactor, elements, state: recorder.patch(state as Partial<AppState>), before: start };
+    current = { name, formFactor: h.app.editorInterface.formFactor, elements: recorder.rename(elements), state: recorder.patch(state as Partial<AppState>), before: start };
   } else if (!isLost && recorder) {
     const scene = sceneNow();
     const tool = h.state.activeTool.type;
@@ -94,9 +96,12 @@ const catchUp = () => {
     const isChanged = scene !== sceneThen;
     if (isChanged || Object.keys(state).length) {
       if (h.history.undoStack.length !== undoThen) { isLost = true; return; }
+      // `CaptureUpdateAction.NEVER`: the store has taken the change in already.
+      const { elements: seen } = h.app.store.snapshot;
+      const isNever = isChanged && h.elements.every(element => seen.get(element.id)?.version === element.version);
       recorder.nameAll();
       recorder.write({
-        do: "set", ...(isNewTool && { tool }), ...(isChanged && { elements: recorder.rename(JSON.parse(scene)) }), state: recorder.patch(state as Partial<AppState>),
+        do: "set", ...(isNewTool && { tool }), ...(isNever && { never: true }), ...(isChanged && { elements: recorder.rename(JSON.parse(scene)) }), state: recorder.patch(state as Partial<AppState>),
       });
     }
   }
@@ -211,10 +216,10 @@ beforeEach(() => {
   });
 });
 
-await import(`../${suite}.test.tsx`);
+await import(/* @vite-ignore */ `${process.cwd()}/packages/excalidraw/tests/${suite}.test.tsx`);
 
 afterEach(finish);
 afterAll(() => {
-  writeFileSync(`${out}/${suite}.json`, `${JSON.stringify(recorded)}\n`);
-  writeFileSync(`${out}/${suite}.missing.json`, JSON.stringify([...missing]));
+  writeFileSync(`${out}/${basename(suite)}.json`, `${JSON.stringify(recorded)}\n`);
+  writeFileSync(`${out}/${basename(suite)}.missing.json`, JSON.stringify([...missing]));
 });
