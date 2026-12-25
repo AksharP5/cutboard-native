@@ -84,6 +84,7 @@ export function contextMenu(r: Recorder) {
   if (!state.contextMenu) return { menu: null };
   // A separator is known by its style only.
   const shown = [...document.querySelectorAll(".context-menu [data-testid], .context-menu div[style*='height: 1px']")]
+    .filter(item => !item.closest(".context-menu-submenu"))
     .map(item => item.getAttribute("data-testid") ?? "-");
   const arrange = state.contextMenu.items.find(item => item && item !== "separator" && "items" in item) as { items: any[] } | undefined;
   return {
