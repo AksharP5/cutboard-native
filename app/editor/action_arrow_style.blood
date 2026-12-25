@@ -1,0 +1,107 @@
+/// The ends of lines and the type of arrows. Port of `actionChangeArrowhead` and `actionChangeArrowType` in
+/// `actionProperties.tsx`.
+namespace editor
+
+pub fn change_arrowhead(mut e: Editor, end: LineEnd, arrowhead: Option<model.Arrowhead>) -> ActionResult {
+    for i in e.styled_elements(false) {
+        if !e.scene.elements[i].is_linear() { continue }
+        e.update_element(i, match end {
+            .Start => model.ElementUpdate { start_arrowhead: .Some(arrowhead) }
+            .End => model.ElementUpdate { end_arrowhead: .Some(arrowhead) }
+        })
+        reroute_elbow_arrow(mut e, i)
+    }
+    match end {
+        .Start => { e.state.current_item_start_arrowhead = arrowhead }
+        .End => { e.state.current_item_end_arrowhead = arrowhead }
+    }
+    .Done(.Immediately)
+}
+
+pub fn change_arrow_type(mut e: Editor, ty: model.ArrowType) -> ActionResult {
+    for i in e.styled_elements(false) {
+        if !(e.scene.elements[i].ty is .Arrow) { continue }
+        convert_arrow(mut e, i, ty)
+        if ty is .Elbow { route_converted_arrow(mut e, i) } else { bind_converted_arrow(mut e, i) }
+    }
+    e.state.current_item_arrow_type = ty
+    if e.state.selected_linear_element is .Some(line) {
+        if e.scene.position(line.element_id) is .Some(i) {
+            // Elbow arrows cannot be edited, and changing the type ends editing.
+            e.state.selected_linear_element = .Some(model.LinearElementEditor.new(e.scene.elements[i]))
+        }
+    }
+    .Done(.Immediately)
+}
+
+/// Between elbow and the others only the ends stay, and an elbow arrow is never rotated.
+priv fn convert_arrow(mut e: Editor, i: u64, ty: model.ArrowType) {
+    let arrow = e.scene.elements[i]
+    let start = shape.get_point_at_index_global_coordinates(arrow, 0)
+    let end = shape.get_point_at_index_global_coordinates(arrow, -1)
+    let points = arrow.points.clone()
+    if ty is .Elbow || arrow.elbowed {
+        let upright = arrow.clone()
+        upright.x = start.x
+        upright.y = start.y
+        upright.angle = 0.0
+        points = [shape.point_from_absolute_coords(upright, start), shape.point_from_absolute_coords(upright, end)]
+    }
+    let update = model.ElementUpdate { roundness: .Some(.None), elbowed: .Some(ty is .Elbow), points: .Some(move points) }
+    match ty {
+        .Elbow => {
+            update.x = .Some(start.x)
+            update.y = .Some(start.y)
+            update.angle = .Some(0.0)
+        }
+        .Round => { update.roundness = .Some(.Some(model.Roundness { ty: model.ROUNDNESS_PROPORTIONAL_RADIUS })) }
+        .Sharp => {}
+    }
+    e.update_element(i, move update)
+}
+
+/// Binds an arrow that just became an elbow arrow to the outlines, and gives it its route.
+priv fn route_converted_arrow(mut e: Editor, i: u64) {
+    e.scene.elements[i].fixed_segments = .None
+    let arrow = e.scene.elements[i]
+    let at = geo.pt(arrow.x, arrow.y)
+    let start = shape.get_point_at_index_global_coordinates(arrow, 0).sub(at)
+    let end = shape.get_point_at_index_global_coordinates(arrow, -1).sub(at)
+    let start_binding = elbow_binding(e, arrow, arrow.start_binding, .Start)
+    let end_binding = elbow_binding(e, arrow, arrow.end_binding, .End)
+    let route = shape.update_elbow_arrow_points(arrow, e.scene, model.ElementUpdate {
+        points: .Some([start, end])
+        start_binding: .Some(start_binding.clone())
+        end_binding: .Some(end_binding.clone())
+        fixed_segments: .Some(.None)
+    }) ?? model.ElementUpdate {}
+    route.version = .Some(arrow.version)
+    if route.start_binding.is_none() { route.start_binding = .Some(move start_binding) }
+    if route.end_binding.is_none() { route.end_binding = .Some(move end_binding) }
+    e.update_element(i, move route)
+}
+
+/// An end bound inside an element stays where it is; any other goes to the outline.
+priv fn elbow_binding(e: Editor, arrow: model.Element, binding: Option<model.Binding>, end: model.ArrowEnd) -> Option<model.Binding> {
+    let .Some(bound) = binding else { return .None }
+    let .Some(hovered) = e.scene.get(bound.element_id) else { return .None }
+    let next = bound.clone()
+    if next.mode is .Inside { return .Some(move next) }
+    next.fixed_point = if e.state.is_binding_enabled {
+        shape.calculate_fixed_point_for_elbow_arrow_binding(arrow, hovered, end, e.scene, e.state.zoom)
+    } else {
+        shape.calculate_fixed_point_for_non_elbow_arrow_binding(arrow, hovered, end, e.scene)
+    }
+    .Some(move next)
+}
+
+priv fn bind_converted_arrow(mut e: Editor, i: u64) {
+    for end in [model.ArrowEnd.Start, .End] {
+        let binding = if end is .Start { e.scene.elements[i].start_binding } else { e.scene.elements[i].end_binding }
+        let .Some(bound) = binding else { continue }
+        let mode = bound.mode
+        let .Some(hovered) = e.scene.position(bound.element_id) else { continue }
+        if e.scene.elements[hovered].is_deleted { continue }
+        shape.bind_binding_element(mut e.scene, i, hovered, mode, end, e.state.zoom)
+    }
+}
