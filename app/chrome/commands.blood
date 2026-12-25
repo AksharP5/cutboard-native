@@ -29,6 +29,9 @@ enum Deed {
     Library
     Search
     Assets
+    Pages
+    NewProject
+    OpenProject
     Popup(model.Popup)
     CanvasBackground
     Choose(model.ToolType)
@@ -81,6 +84,9 @@ fn Parts.commands(p: Parts, mut e: editor.Editor) -> Vec<Command> {
     out.push(command(p.t("toolBar.library"), widget.Icon.Library, .App, "", "", .Library))
     out.push(command(p.t("search.title"), widget.Icon.Search, .App, "", "", .Search))
     out.push(command(p.t("app.assets"), widget.Icon.Image, .App, "", "logos images icons pictures find web", .Assets))
+    out.push(command(p.t("app.pages"), widget.Icon.Load, .App, "", "project folder drawings files", .Pages))
+    out.push(command(p.t("app.project.new"), widget.Icon.Plus, .App, "", "folder pages", .NewProject))
+    out.push(command(p.t("app.project.open"), widget.Icon.Load, .App, "", "folder pages", .OpenProject))
 
     out.push(command(p.t("buttons.exportImage"), widget.Icon.ExportImage, .Export, p.keys("CtrlOrCmd+Shift+E"), "export image png jpeg svg clipboard picture", .ExportImage))
     for name in EXPORT_ACTIONS { out.push(p.action_command(mut e, name, .Export)) }
@@ -222,13 +228,13 @@ fn is_command_available(mut e: editor.Editor, c: Command) -> bool {
             name is .Undo | .Redo || e.is_enabled(name)
         }
         .FitEnlarged => !has_selection && e.is_enabled(.ZoomToFitSelection)
-        .ExportImage | .Search => true
+        .ExportImage | .Search | .NewProject | .OpenProject => true
         .Popup(popup) => {
             if is_viewing || !has_selection { return false }
             let sections = e.style_sections()
             if popup is .ElementStroke { sections.stroke_color } else { sections.background_color }
         }
-        .ConfirmClear | .Library | .Assets | .CanvasBackground | .Choose(_) | .Lock | .Mermaid | .Insert(_) => !is_viewing
+        .ConfirmClear | .Library | .Assets | .Pages | .CanvasBackground | .Choose(_) | .Lock | .Mermaid | .Insert(_) => !is_viewing
     }
 }
 
@@ -245,7 +251,10 @@ fn Parts.do_command(mut p: Parts, mut e: editor.Editor, deed: Deed) {
             let is_showing = if e.state.open_sidebar is .Some(s) { s.tab is .None | .Some(.Library) } else { false }
             e.state.open_sidebar = if is_showing { .None } else { .Some(model.OpenSidebar { tab: .Some(.Library) }) }
         }
-        .Assets => { e.state.open_sidebar = .Some(model.OpenSidebar { tab: .Some(.Assets) }) }
+        .Assets => p.go_to_tab(mut e, .Assets)
+        .Pages => p.go_to_tab(mut e, .Pages)
+        .NewProject => p.sidebar.pages.wishes.push(.New)
+        .OpenProject => p.sidebar.pages.wishes.push(.Open)
         .Popup(popup) => e.state.open_popup = .Some(popup)
         .CanvasBackground => {
             e.state.open_menu = if e.state.open_menu is .Some(.Canvas) { .None } else { .Some(.Canvas) }

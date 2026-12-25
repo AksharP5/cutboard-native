@@ -22,6 +22,7 @@ pub enum Job {
     /// What the drawing saves by itself, up to where only the last step is left for the window.
     WriteDraft { places: service.Places, draft: service.Draft }
     FetchLibrary { link: data.LibraryLink }
+    ListPages { folder: str }
     /// The pictures of a pasted page.
     FetchImages { id: u32, urls: Vec<str> }
 }
@@ -47,7 +48,11 @@ pub struct Answer {
     /// A draft that was written, and what went wrong if anything did.
     pub draft: Option<(str, Option<str>)> = .None
     pub found: Option<FoundLibrary> = .None
+    pub pages: Option<ListedPages> = .None
 }
+
+/// The files of the drawings in a folder, or why they can't be told.
+pub struct ListedPages { pub folder: str, pub files: Vec<str>, pub trouble: str }
 
 /// A picture for the clipboard, which only the thread of the window may touch.
 pub struct Copied { pub id: u32, pub items: Vec<platform.ClipItem> }
@@ -108,6 +113,14 @@ fn do_job(move job: Job, answers: std.sync.Channel<Answer>, stopped: std.sync.At
         .StoreLibrary { places, items } => {
             let stored = try service.store_library(places, move items)
             Answer { trouble: if stored is .Err(why) { why.message.clone() } else { "" }, library_stamp: service.library_stamp(places) }
+        }
+        .ListPages { folder } => {
+            let trouble = ""
+            let files = service.pages_in(folder) catch { why => {
+                trouble = why.message.clone()
+                []
+            } }
+            Answer { pages: .Some(ListedPages { folder, files, trouble }) }
         }
         .KeepSettings { settings, current } => {
             settings.keep(current)

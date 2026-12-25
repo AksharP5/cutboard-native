@@ -238,15 +238,20 @@ priv fn read_whole(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Failure } 
     }
 }
 
-/// `project_list`
-priv fn list_project(given: str, mut w: std.json.Writer) needs { std.sys.Fs } fails { Failure } {
-    let path = whole_path(given) catch { why => fail failure("UNREADABLE", "$why") }
-    let names = std.sys.Fs.list(path) catch { why => fail folder_failure(why, path) }
+/// The files of the drawings in a folder, in order.
+pub fn pages_in(folder: str) -> Vec<str> needs { std.sys.Fs } fails { Failure } {
     let pages: Vec<str> = []
-    for entry in names {
+    for entry in std.sys.Fs.list(folder) catch { why => fail folder_failure(why, folder) } {
         if extension_of(entry.name) == "excalidraw" && !(entry.kind is .Dir) { pages.push(entry.name.clone()) }
     }
     pages.sort()
+    pages
+}
+
+/// `project_list`
+priv fn list_project(given: str, mut w: std.json.Writer) needs { std.sys.Fs } fails { Failure } {
+    let path = whole_path(given) catch { why => fail failure("UNREADABLE", "$why") }
+    let pages = pages_in(path)?
     w.field_str("path", path)
     w.key("pages")
     w.begin_array()

@@ -1,0 +1,94 @@
+/// The project of the drawing in the window, which is the folder it is in, for the Pages panel and the menu. Opening and
+/// making pages asks about unsaved work as opening a file does, and nothing is made before that is answered.
+namespace cutboard
+
+@derive(std.Default)
+struct Binder {
+    /// The folder whose pages are shown; empty while there is none.
+    folder: str = ""
+    /// The files in it, as they were last read.
+    files: Vec<str> = []
+    /// The drawing that `folder` was taken from.
+    drawing: Option<str> = .None
+    /// `Session.pages_made` when the folder was last read.
+    version: u64 = 0
+}
+
+/// What a new project starts with, and the name that a new page is offered.
+priv const FIRST_PAGE: str = "Untitled"
+priv const PAGE_ENDING: str = ".excalidraw"
+
+/// Follows the drawing to its folder, and does what the person wants with it.
+fn Desk.serve_project(mut d: Desk, mut app: platform.App) needs { platform.Sdl } {
+    let drawing: Option<str> = if d.host.session.file.saves_itself { .None } else { d.host.session.file.path.clone() }
+    if drawing != d.binder.drawing {
+        if drawing is .Some(path) { if service.folder_of(path) is .Some(folder) { d.binder.folder = folder.to_owned() } }
+        d.binder.drawing = move drawing
+        d.binder.version = std.u64.MAX
+    }
+    if d.binder.version != d.host.session.pages_made && d.chrome.shows_tab(.Pages) { d.list_pages() }
+    for wish in d.chrome.take_project_wishes() {
+        match wish {
+            .List => d.list_pages()
+            .New => {
+                let shown = app.save_file(d.window, platform.FileDialog { location: service.join(d.projects_folder(), "New project") })
+                d.dialogs.push((shown, .NewProject))
+            }
+            .Open => {
+                let shown = app.pick_folder(d.window, platform.FileDialog { location: d.projects_folder() })
+                d.dialogs.push((shown, .Project))
+            }
+            .NewPage => {
+                let filters: Vec<platform.Filter> = [platform.Filter { name: "Drawings", extensions: ["excalidraw"] }, any_file()]
+                let shown = app.save_file(d.window, platform.FileDialog { filters, location: service.join(d.binder.folder, d.free_name()) })
+                d.dialogs.push((shown, .NewPage))
+            }
+            .OpenPage(path) => d.read_file(.Open { path: path.clone() })
+        }
+    }
+}
+
+/// Where a project is looked for: beside the one there is.
+priv fn Desk.projects_folder(d: Desk) -> str { if service.folder_of(d.binder.folder) is .Some(above) { above.to_owned() } else { d.folder.clone() } }
+
+/// A name that no page has yet.
+priv fn Desk.free_name(d: Desk) -> str {
+    let name = "$FIRST_PAGE$PAGE_ENDING"
+    let n: u64 = 1
+    while d.binder.files.any({ x => std.text.lower(x) == std.text.lower(name) }) {
+        n += 1
+        name = "$FIRST_PAGE $n$PAGE_ENDING"
+    }
+    name
+}
+
+fn Desk.list_pages(mut d: Desk) {
+    d.binder.version = d.host.session.pages_made
+    if d.binder.folder != "" { d.jobs.push(.ListPages { folder: d.binder.folder.clone() }) }
+}
+
+/// What is in a folder, unless another one is shown by now.
+fn Desk.show_pages(mut d: Desk, listed: ListedPages) {
+    if listed.folder != d.binder.folder { return }
+    d.binder.files = listed.files.clone()
+    let pages = [chrome.Page { name: file[..file.len() - PAGE_ENDING.len()].clone(), path: service.join(listed.folder, file) } for file in listed.files]
+    d.chrome.show_project(chrome.Project { name: editor.file_name(listed.folder), pages, trouble: listed.trouble.clone() })
+}
+
+/// Shows the pages of a folder that the person chose. The drawing stays until one of them is opened.
+fn Desk.open_project(mut d: Desk, path: str) needs { std.sys.Fs } {
+    d.binder.folder = (try service.whole_path(path)).ok() ?? path
+    d.show_pages_tab()
+    d.list_pages()
+}
+
+fn Desk.show_pages_tab(mut d: Desk) {
+    d.editor.state.open_sidebar = .Some(model.OpenSidebar { tab: .Some(.Pages) })
+    d.chrome.invalidate()
+}
+
+/// The file of a new page, as it was named in the dialog.
+fn page_path(chosen: str) -> str { if std.text.lower(chosen).ends_with(PAGE_ENDING) { chosen.clone() } else { "$chosen$PAGE_ENDING" } }
+
+/// Makes a folder with an empty page in it. Returns that page.
+fn make_project(path: str) -> str needs { std.sys.Fs } fails { service.Failure } { service.make_page(service.join(service.make_folder(path)?, "$FIRST_PAGE$PAGE_ENDING"))? }

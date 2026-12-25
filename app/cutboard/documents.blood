@@ -4,7 +4,7 @@ namespace cutboard
 
 /// What goes on once the drawing may leave the window.
 @derive(Eq)
-pub enum Plan { Close, Open { path: str } }
+pub enum Plan { Close, Open { path: str }, NewProject { path: str }, NewPage { path: str } }
 
 /// What the question on the screen is about. The numbers are those of the editor's requests.
 enum Asking {
@@ -98,13 +98,24 @@ priv fn Desk.go_on(mut d: Desk, move plan: Plan, forgets: bool) needs { std.sys.
             if forgets { d.host.forget_changes() }
             d.is_closing = true
         }
-        .Open { path } => {
-            let left = d.host.session.file.path.clone()
-            if !(d.show_drawing(.Some(path)) is .Here) { return }
-            if forgets && left is .Some(old) { service.forget_unsaved_work(d.host.session.places, old) }
-            d.chrome.invalidate()
+        .Open { path } => d.move_to(move path, forgets)
+        .NewProject { path } => {
+            let first = make_project(path) catch { why => return d.say(why.message) }
+            d.move_to(move first, forgets)
+            d.show_pages_tab()
+        }
+        .NewPage { path } => {
+            let made = service.make_page(path) catch { why => return d.say(why.message) }
+            d.move_to(move made, forgets)
         }
     }
+}
+
+priv fn Desk.move_to(mut d: Desk, move path: str, forgets: bool) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks, platform.Sdl, web.Native } {
+    let left = d.host.session.file.path.clone()
+    if !(d.show_drawing(.Some(path)) is .Here) { return }
+    if forgets && left is .Some(old) { service.forget_unsaved_work(d.host.session.places, old) }
+    d.chrome.invalidate()
 }
 
 /// Acts on the answer to the question on the screen.
@@ -178,6 +189,7 @@ fn Desk.serve(mut d: Desk, mut app: platform.App, door: service.Door) needs { st
     d.host.session.open_pages = d.pages.open_ids()
     d.due = d.host.turn(mut d.editor, door, d.time.now())
     d.serve_assets(door)
+    d.serve_project(mut app)
     d.take_page_calls(door)
     for draft in move std.mem.take(mut d.host.session.drafts) { d.jobs.push(.WriteDraft { places: d.host.session.places.clone(), draft }) }
     for request in move std.mem.take(mut d.host.session.requests) { d.fulfil(mut app, move request) }

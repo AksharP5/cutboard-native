@@ -117,7 +117,8 @@ The tests compare the dialogs, the sidebar and the overlays with captures of the
 
 - Left out: Excalidraw+, sharing, live collaboration, signing up, everything that uses AI, publishing a library, and Help's links to websites. The Mermaid dialog therefore has upstream's title for when AI is off, where the captures have tabs.
 - The menu button has a dot while the drawing has changes that are not in its file. A web page has no file, so upstream has no sign for this.
-- The sidebar has a third tab, Assets, which the command palette opens too. It finds logos and pictures, and keeps those that were used. Upstream has no such thing.
+- The sidebar has two more tabs, which the command palette opens too. Assets finds logos and pictures, and keeps those that were used. Pages lists the drawings in the folder of the open one, opens them and makes new ones. Upstream has no such things.
+- The menu and the command palette have "New project" and "Open project". A project is a folder of drawings.
 - A library from a link is added after a question, as upstream does, but in a dialog of the app and not of the browser. There is none if the libraries page was opened from this window. The website returns to `cutboard-native://library`, which the installed app registers; the window that was used last gets the library.
 - The sheets of paper over a file that is being dropped stand still. Upstream moves them for as long as the file is there.
 - Code for a Mermaid diagram is set in Cascadia, reads from left to right in every language, and has undo, indentation and colors, but not the other keys of CodeMirror, such as those for comments.

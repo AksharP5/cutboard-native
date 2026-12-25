@@ -316,6 +316,8 @@ priv fn Stage.differences(s: Stage, state: str, spots: [Spot]) -> Vec<str> {
     let heading = spots.find_index({ x => x.name == "welcome heading" })
     let own = s.c.ui.find(.None, s.c.parts.t("app.savedHere"))
     let lift = if heading is .Some(i) && own is .Some(o) { (spots[i].h - (o.bounds.y2 - o.bounds.y1)) / 2.0 } else { 0.0 }
+    // The menu has two lines of its own, which push what is below them down.
+    let added = if s.c.ui.find(.MenuItem, s.c.parts.t("app.project.new")) is .Some(line) { (line.bounds.y2 - line.bounds.y1 + 1.0) * 2.0 } else { 0.0 }
     for spot in spots {
         if spot.name == "welcome heading" { continue }
         let y = if spot.w == 300.0 { spot.y - lift } else { spot.y }
@@ -332,7 +334,7 @@ priv fn Stage.differences(s: Stage, state: str, spots: [Spot]) -> Vec<str> {
             let is_ticked = state == "context-canvas" && a.role is .MenuItem | .MenuItemCheckbox && (spot.w - b.x2 + b.x1 - 10.0).abs() < 1.0
             // Upstream's words start with the icon before them.
             let is_after_icon = state == "font-picker" && a.role is .None && (b.x1 - spot.x - 17.2).abs() < 1.0
-            is_found = is_found || (is_ticked || is_mirrored || is_after_icon || is_in_place(b.x1, b.x2, spot.x, spot.w, is_words)) && is_in_place(b.y1, b.y2, y, spot.h, is_words)
+            is_found = is_found || (is_ticked || is_mirrored || is_after_icon || is_in_place(b.x1, b.x2, spot.x, spot.w, is_words)) && (is_in_place(b.y1, b.y2, y, spot.h, is_words) || is_in_place(b.y1, b.y2, y + added, spot.h, is_words))
             seen.push(" (${b.x1} ${b.y1} ${b.x2 - b.x1} ${b.y2 - b.y1})")
         }
         if !is_found { off.push("$state / ${spot.name}:${if seen.is_empty() { " missing" } else { seen }}, upstream ${spot.x} ${spot.y} ${spot.w} ${spot.h}") }
@@ -344,6 +346,7 @@ priv fn Stage.differences(s: Stage, state: str, spots: [Spot]) -> Vec<str> {
         if state == "font-picker" && a.role is .TextField { continue }
         if a.role is .None | .Status | .Tooltip | .Group | .Toolbar | .Region | .RadioGroup | .Menu | .Dialog | .List | .Separator | .Image { continue }
         let name = a.name.clone()
+        if name == s.c.parts.t("app.project.new") || name == s.c.parts.t("app.project.open") { continue }
         if spots.find_index({ x => x.name == name }) is .None { off.push("$state / $name: only here, ${a.role} (${a.bounds.x1} ${a.bounds.y1})") }
     }
     off

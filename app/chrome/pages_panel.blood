@@ -1,0 +1,104 @@
+/// The pages of the project in the sidebar: a project is a folder, and each drawing in it a page. Only this app has it.
+/// The window reads the folder and makes what is new: it takes the wishes of this panel, and tells it what there is.
+namespace chrome
+
+pub struct Page {
+    /// Without the ending of its file.
+    pub name: str
+    pub path: str
+}
+
+pub struct Project {
+    /// That of the folder.
+    pub name: str
+    pub pages: Vec<Page> = []
+    /// Why its pages can't be listed.
+    pub trouble: str = ""
+}
+
+pub enum ProjectWish {
+    /// Tell which pages there are.
+    List
+    New
+    Open
+    NewPage
+    OpenPage(str)
+}
+
+@derive(std.Default)
+pub struct PagesPanel {
+    priv project: Option<Project> = .None
+    /// The tab was opened just now, and what is in the folder isn't known yet.
+    priv is_opening: bool = false
+    /// The page of the drawing gets the keyboard, once it is laid out.
+    priv takes_focus: bool = false
+    priv wishes: Vec<ProjectWish> = []
+}
+
+priv const PAGE_HEIGHT: f64 = 36.0
+/// How many pages are to be seen above that of the drawing when the tab opens.
+priv const PAGES_ABOVE: u64 = 4
+
+fn describe_pages(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui, is_new: bool) {
+    let a = std.mem.take(mut p.sidebar.pages)
+    if is_new {
+        a.wishes.push(.List)
+        a.is_opening = true
+    }
+    if a.project is .Some(project) { a.list(p, mut e, mut ui, project.clone()) } else { a.start(p, mut ui) }
+    p.sidebar.pages = move a
+}
+
+/// Without a project: the untitled drawing is in no folder of the person.
+priv fn PagesPanel.start(mut a: PagesPanel, p: Parts, mut ui: widget.Ui) {
+    ui.column(w: .Fill, grow: 1.0, justify: .Center, pad: widget.Pad.all(16.0), gap: 8.0) { ui =>
+        if ui.button(p.t("app.project.open"), skin: .Filled(.Primary), w: .Fill) { a.wishes.push(.Open) }
+        if ui.button(p.t("app.project.new"), skin: .Outlined(.Primary), w: .Fill) { a.wishes.push(.New) }
+    }
+}
+
+priv fn PagesPanel.list(mut a: PagesPanel, p: Parts, mut e: editor.Editor, mut ui: widget.Ui, project: Project) {
+    let t = ui.theme
+    ui.row(w: .Fill, pad: widget.Pad { l: 16.0, t: 16.0, r: 16.0, b: 8.0 }) { ui =>
+        ui.text(project.name, size: 18.0, weight: .Bold, line: HEADING_HEIGHT, ink: t.primary, w: .Fill, ellipsis: true, role: .Heading)
+    }
+    if project.trouble != "" {
+        ui.row(w: .Fill, pad: widget.Pad.xy(16.0, 0.0)) { ui => ui.text(project.trouble, size: 12.8, line: 17.0, ink: t.danger, w: .Fill, wrap: true, role: .Alert) }
+    }
+    let shown: Option<u64> = if e.file_actions.active_file is .Some(path) { project.pages.find_index({ x => x.path == path }) } else { .None }
+    if a.takes_focus {
+        if shown is .Some(i) { ui.scroll_to(ui.id("pages"), i.saturating_sub(PAGES_ABOVE).to_f64() * PAGE_HEIGHT) } else { a.takes_focus = false }
+    }
+    let _ = ui.virtual_list(widget.Box { key: "pages", w: .Fill, grow: 1.0, shrink: true, pad: widget.Pad { l: 8.0, r: 8.0, b: 8.0 } }, project.pages.len(), PAGE_HEIGHT) { ui, i =>
+        let page = project.pages[i]
+        let is_shown = shown == .Some(i)
+        let is_clicked = ui.list_row(page.name, widget.RowStyle { key: page.path.clone(), is_on: is_shown, h: .Px(PAGE_HEIGHT), focus: true }) { ui =>
+            ui.text(page.name, size: 14.0, line: 18.0, w: .Px(0.0), grow: 1.0, ellipsis: true, is_hidden: true)
+        }
+        if is_shown && a.takes_focus {
+            ui.set_focus(ui.last(), false)
+            a.takes_focus = false
+        }
+        if !is_clicked { return }
+        if !is_shown { a.wishes.push(.OpenPage(page.path.clone())) }
+        // There the sidebar covers the drawing.
+        if p.device.is_phone() { e.state.open_sidebar = .None }
+    }
+    ui.column(w: .Fill, pad: widget.Pad { l: 12.0, r: 12.0, b: 16.0 }, gap: 16.0) { ui =>
+        ui.block(w: .Fill, h: .Px(1.0), style: .Some(widget.Style.fill(t.sidebar_border, 0.0)))
+        if ui.button(p.t("app.project.newPage"), skin: .Filled(.Primary), w: .Fill) { a.wishes.push(.NewPage) }
+    }
+}
+
+/// What the panel and the menu want done, for the window.
+pub fn Chrome.take_project_wishes(mut c: Chrome) -> Vec<ProjectWish> { std.mem.take(mut c.parts.sidebar.pages.wishes) }
+
+/// The project of the drawing in the window, as its folder has it now.
+pub fn Chrome.show_project(mut c: Chrome, move project: Project) {
+    let a = std.mem.take(mut c.parts.sidebar.pages)
+    a.project = .Some(move project)
+    if a.is_opening { a.takes_focus = true }
+    a.is_opening = false
+    c.parts.sidebar.pages = move a
+    c.is_behind = true
+}

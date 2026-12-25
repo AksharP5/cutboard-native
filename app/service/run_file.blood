@@ -22,22 +22,32 @@ priv fn run_file_command(mut s: Session, mut e: editor.Editor, client: u64, meth
             w.field_u64("count", count)
         }
         "project_create" => {
-            let path = new_path(text_of_field(p, "path"))?
-            std.sys.Fs.create_dir_mode(path, 0o700) catch { why => fail folder_failure(why, path) }
-            w.field_str("path", path)
+            w.field_str("path", make_folder(text_of_field(p, "path"))?)
         }
         "page_create" => {
-            let path = new_path(text_of_field(p, "path"))?
-            if extension_of(path) != "excalidraw" { fail invalid("A page path must end in .excalidraw.") }
-            let empty = model.serialize_as_json([], model.AppState {}.clean_for_export(), model.Files.new(), model.EXPORT_SOURCE)
-            write_new_file(path, empty)?
-            w.field_str("path", path)
+            w.field_str("path", make_page(text_of_field(p, "path"))?)
+            s.pages_made += 1
         }
         "library_add" | "library_remove" | "library_import" | "library_export" => run_library(mut s, mut e, method, p, now, mut w)?
         "generation_begin" | "generation_partial" | "generation_finish" | "generation_cancel" | "generation_claim" | "select_magicframe_tool" =>
             run_job(mut s, mut e, client, method, p, now, mut w)?
         _ => fail unknown_method(method)
     }
+}
+
+/// `project_create`. Returns the whole path.
+pub fn make_folder(given: str) -> str needs { std.sys.Fs } fails { Failure } {
+    let path = new_path(given)?
+    std.sys.Fs.create_dir_mode(path, 0o700) catch { why => fail folder_failure(why, path) }
+    path
+}
+
+/// `page_create`: a file with an empty drawing, where there is none. Returns its whole path.
+pub fn make_page(given: str) -> str needs { std.sys.Fs } fails { Failure } {
+    let path = new_path(given)?
+    if extension_of(path) != "excalidraw" { fail invalid("A page path must end in .excalidraw.") }
+    write_new_file(path, model.serialize_as_json([], model.AppState {}.clean_for_export(), model.Files.new(), model.EXPORT_SOURCE))?
+    path
 }
 
 /// The path of something that is to be made in a folder that exists.

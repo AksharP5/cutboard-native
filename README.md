@@ -4,7 +4,7 @@ A local, native [Excalidraw](https://excalidraw.com) for Linux, macOS and Window
 
 ![Two flowcharts in the Cutboard window](docs/cutboard.png)
 
-Drawings stay on your computer, and there is no account. Cutboard goes online only when you open a link, show an embedded web page, browse the public libraries or paste a web page with pictures in it.
+Drawings stay on your computer, and there is no account. Cutboard goes online only when you open a link, show an embedded web page, browse the public libraries, look for logos and pictures or paste a web page with pictures in it.
 
 It is written in [Blood](https://github.com/anomalyco/blood) and draws its own pixels, without a browser engine. The editor is a port of Excalidraw's source, tested against recordings of the real one. This is an independent project. It is not made or endorsed by Excalidraw.
 
@@ -35,6 +35,8 @@ cutboard plan.excalidraw      # a file, saved with Ctrl+S
 ```
 
 Cutboard keeps a copy of unsaved work and brings it back at the next start. If another program changed the file in the meantime, Cutboard doesn't write over it.
+
+A project is a folder, and each drawing in it is a page. **New project** and **Open project** are in the menu. The Pages tab of the sidebar lists the pages of the folder that the open drawing is in, opens them and makes new ones.
 
 ## Agents
 
