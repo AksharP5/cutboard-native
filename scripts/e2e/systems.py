@@ -103,7 +103,7 @@ class Hands(system.Hands):
 class App:
     """The program with one drawing. Positions are in logical pixels of the window."""
 
-    def __init__(self, program, folder, shots, *arguments, home=True, at=(20, 20, 1200, 700)):
+    def __init__(self, program, folder, shots, *arguments, home=True, at=(10, 30, 1000, 660)):
         self.path, self.folder, self.shots, self.hands = Path(program), Path(folder), Path(shots), Hands()
         self.env = os.environ | ({"CUTBOARD_HOME": str(self.folder / "home")} if home else {})
         self.log = open(self.folder / f"program-{time.monotonic_ns()}.log", "w+")
@@ -111,7 +111,10 @@ class App:
         wait_for(self.window, "window", 10)
         if at:
             system.place(self.window(), *at)
-        time.sleep(1.5)
+        time.sleep(1)
+        # On the title bar: a program that another one starts isn't always given the keyboard.
+        self.click(300, -12)
+        time.sleep(0.5)
 
     def window(self):
         return next((w for w in system.windows() if w.pid == self.program.pid and w.width > 200 and w.kind != "#32770"), None)
@@ -188,22 +191,22 @@ def draws(start, folder):
     """Every tool with the mouse and shortcuts, typing, saving with the system's dialog, and opening the file again."""
     a = start()
     h = a.hands
-    a.click(600, 560)
+    a.click(500, 540)
     for i, key in enumerate(SHAPES):
         h.key(key)
-        a.drag((230 + i * 170, 140), (330 + i * 170, 220))
+        a.drag((260 + i * 140, 140), (360 + i * 140, 220))
         h.key("Escape")
     h.key("p")
-    a.drag((230, 280), (270, 340), (310, 280), (350, 340))
+    a.drag((260, 280), (300, 340), (340, 280), (380, 340))
     h.key("Escape")
     h.key("t")
-    a.click(430, 310)
+    a.click(450, 310)
     time.sleep(0.3)
     h.type("Hello, Cutboard! (1+2) é 日本 😀")
     h.key("Escape")
     h.key("Escape")
     h.key("f")
-    a.drag((560, 390), (860, 560))
+    a.drag((520, 390), (820, 540))
     h.key("Escape")
     a.shot("tools")
     # A space and letters outside ASCII, which every part of the way has to keep.
@@ -214,7 +217,7 @@ def draws(start, folder):
     assert kinds == [*SHAPES.values(), "freedraw", "text", "frame"], kinds
     first = made[0]
     for i, e in enumerate(made[:5]):
-        assert near((e["x"] - first["x"], e["y"] - first["y"], e["width"], e["height"]), (i * 170, 0, 100, 80)), e
+        assert near((e["x"] - first["x"], e["y"] - first["y"], e["width"], e["height"]), (i * 140, 0, 100, 80)), e
     assert made[6]["text"] == "Hello, Cutboard! (1+2) é 日本 😀", made[6]["text"]
     for _ in range(3):
         h.key("cmd+z")
@@ -234,7 +237,7 @@ def clipboard(start, folder):
     """Text and pictures to and from other programs."""
     a = start()
     h = a.hands
-    a.click(600, 560)
+    a.click(500, 540)
     system.copy("text", "From elsewhere: é 日本")
     h.key("cmd+v")
     time.sleep(0.8)
@@ -314,6 +317,8 @@ def web_page(start, folder):
     try:
         wait_for(lambda: shows((211, 249, 216)), "page")
         a.shot("page")
+        # Chromium and WebKit ignore the pointer for a moment after they first show a page.
+        time.sleep(2)
         a.click(x + 300, y + 200)
         time.sleep(0.6)
         a.click(x + 100, y + 37)

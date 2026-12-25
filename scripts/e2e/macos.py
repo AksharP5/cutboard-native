@@ -212,7 +212,8 @@ def answer_dialog(hands, path):
     hands.type(str(path))
     time.sleep(0.5)
     hands.key("Enter")
-    time.sleep(1)
+    # The field slides away first, and takes a second Enter with it.
+    time.sleep(2.5)
     hands.key("Enter")
 
 
