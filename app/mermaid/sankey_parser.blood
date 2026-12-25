@@ -1,0 +1,209 @@
+/// What a Sankey diagram says, and reading its text. Port of Pele's `diagrams/sankey/db.ts`, `lexer.ts` and `parser.ts`.
+namespace mermaid
+
+/// Nodes by their place in the list.
+struct SankeyLink { source: u64, target: u64, value: f64 }
+
+struct SankeyDb { title: str = "", nodes: Vec<str> = [], links: Vec<SankeyLink> = [] }
+
+/// How long the white space at `i` is, not counting line breaks.
+priv fn row_blank_len(b: [u8], i: u64) -> u64 { if at(b, i) is '\n' | '\r' { 0 } else { space_len(b, i) } }
+
+/// The edits that take blanks off the edges of rows, outside quoted fields. A blank first field stays, as it is an empty name.
+priv fn row_trims(text: str) -> Vec<Edit> {
+    let end: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let blank = row_blank_len(text, i)
+        i += if blank > 0 { blank } else { char_len(text, i) }
+        if blank == 0 { end = i }
+    }
+    let edits: Vec<Edit> = []
+    let quoted = false
+    i = 0
+    while i < end {
+        let c = at(text, i)
+        if c == '"' {
+            if quoted && at(text, i + 1) == '"' { i += 1 } else { quoted = !quoted }
+            i += 1
+            continue
+        }
+        let j = i
+        if !quoted { while row_blank_len(text, j) > 0 { j += row_blank_len(text, j) } }
+        if j == i {
+            i += char_len(text, i)
+            continue
+        }
+        let next = at(text, j)
+        if i == 0 || next is '\n' | '\r' || at(text, i - 1) is '\n' | '\r' && next != ',' { edits.push(Edit { from: i, to: j, len: 0 }) }
+        i = j
+    }
+    if end < text.len() { edits.push(Edit { from: end, to: text.len(), len: 0 }) }
+    edits
+}
+
+struct SankeyText { text: str, steps: Vec<Vec<Edit>> }
+
+/// The rows without blanks around them and without empty ones, and how they come from the text.
+priv fn sankey_rows(text: str) -> SankeyText {
+    let trims = row_trims(text)
+    let rows = ""
+    let kept: u64 = 0
+    for e in trims {
+        rows.push(text[kept..e.from])
+        kept = e.to
+    }
+    rows.push(text[kept..])
+    let breaks: Vec<Edit> = []
+    let lines = rx("[\\n\\r]+")
+    for m in lines.find_all(rows) { breaks.push(Edit { from: m.start(), to: m.end(), len: 1 }) }
+    let collapsed = lines.replace_all(rows, "\n")
+    let lead = skip_space(collapsed, 0)
+    let trimmed = trim(collapsed)
+    let ends: Vec<Edit> = [Edit { from: 0, to: lead, len: 0 }, Edit { from: lead + trimmed.len(), to: collapsed.len(), len: 0 }]
+    SankeyText { text: trimmed, steps: [trims, breaks, ends] }
+}
+
+/// Whether a comma-separated field may have the character at `i` without quotes.
+priv fn is_text_data(b: [u8], i: u64) -> bool {
+    let c = at(b, i)
+    if c < 128 { return c >= 32 && c <= 126 && c != '"' && c != ',' }
+    if c == 0xc2 { return at(b, i + 1) >= 0xa0 }
+    !(c == 0xef && at(b, i + 1) == 0xbf && at(b, i + 2) >= 0xbe)
+}
+
+fn MarkScan.quoted_field(mut l: MarkScan) {
+    if l.byte() == '"' && l.byte(1) != '"' {
+        l.pop()
+        l.emit("DQUOTE", l.p + 1)
+        return
+    }
+    let q = l.p
+    while q < l.src.len() {
+        if is_text_data(l.src, q) || at(l.src, q) is ',' | '\r' | '\n' {
+            q += char_len(l.src, q)
+        } else if at(l.src, q) == '"' && at(l.src, q + 1) == '"' {
+            q += 2
+        } else {
+            break
+        }
+    }
+    l.emit("ESCAPED_TEXT", q)
+}
+
+fn MarkScan.sankey_token(mut l: MarkScan) {
+    let c = l.byte()
+    if l.state.is_empty() {
+        for word in ["sankey-beta", "sankey"] {
+            if !l.sees_word(word) || is_word(l.byte(word.len())) { continue }
+            l.push("rows")
+            l.emit("SANKEY", l.p + word.len())
+            return
+        }
+    }
+    if c == '\n' || c == '\r' && l.byte(1) == '\n' {
+        l.emit("NEWLINE", if c == '\n' { l.p + 1 } else { l.p + 2 })
+    } else if c == ',' {
+        l.emit("COMMA", l.p + 1)
+    } else if c == '"' {
+        l.push("quoted")
+        l.emit("DQUOTE", l.p + 1)
+    } else {
+        let q = l.p
+        while q < l.src.len() && is_text_data(l.src, q) { q += char_len(l.src, q) }
+        l.emit("NON_ESCAPED_TEXT", q)
+    }
+}
+
+/// A character that no field may have ends the tokens after an empty text.
+priv fn tokenize_sankey(src: str) -> Vec<Mark> {
+    let l = MarkScan.of(src)
+    while !l.done() {
+        let start = l.p
+        if l.state == "quoted" { l.quoted_field() } else { l.sankey_token() }
+        if l.p == start {
+            let stuck = l.out[l.out.len() - 1].name.clone()
+            l.emit(stuck, l.p)
+            return l.out.clone()
+        }
+    }
+    l.emit(if l.state == "quoted" { "ESCAPED_TEXT" } else { "EOF" }, l.p)
+    l.emit("$$end", l.p)
+    l.out.clone()
+}
+
+fn MarkReader.sankey_name(mut r: MarkReader) -> str fails { Fault } {
+    let start = r.marks[r.i].start
+    let text = trim(r.sankey_field()?).replace("\"\"", "\"")
+    // Entity codes can write characters that a field may not have.
+    if has_invalid_xml(decode_entities(text)) { fail syntax_fault(start, "Invalid XML character in node name") }
+    text
+}
+
+fn MarkReader.sankey_field(mut r: MarkReader) -> str fails { Fault } {
+    if r.sees("NON_ESCAPED_TEXT") { return r.next() }
+    if !r.eat("DQUOTE") { fail r.wrong("'DQUOTE', 'NON_ESCAPED_TEXT'") }
+    let text = r.take("ESCAPED_TEXT")?
+    r.take("DQUOTE")?
+    text
+}
+
+fn SankeyDb.node(mut db: SankeyDb, mut places: Map<str, u64>, name: str) -> u64 {
+    if places.lookup(name) is .Some(i) { return i }
+    let i = db.nodes.len()
+    places.insert(name.clone(), i)
+    db.nodes.push(name.clone())
+    i
+}
+
+priv fn read_sankey(src: str) -> SankeyDb fails { Fault } {
+    let r = MarkReader { marks: tokenize_sankey(src) }
+    let db = SankeyDb {}
+    let places: Map<str, u64> = Map.new()
+    r.take("SANKEY")?
+    r.take("NEWLINE")?
+    while true {
+        let from = r.sankey_name()?
+        if !r.eat("COMMA") { fail r.wrong("'COMMA', 'NEWLINE', 'EOF'") }
+        let to = r.sankey_name()?
+        if !r.eat("COMMA") { fail r.wrong("'COMMA', 'NEWLINE', 'EOF'") }
+        let start = r.marks[r.i].start
+        // Text after a number is ignored, as in Mermaid.
+        let value = model.js_parse_float(r.sankey_field()?)
+        if !std.f64.is_finite(value) { fail syntax_fault(start, "Expecting a number") }
+        let source = db.node(mut places, from)
+        let target = db.node(mut places, to)
+        db.links.push(SankeyLink { source, target, value })
+        if !r.eat("NEWLINE") { break }
+    }
+    r.eat("EOF")
+    if !r.sees("$$end") { fail r.wrong("'NEWLINE', 'EOF'") }
+    db
+}
+
+/// Errors name places in the text before its rows were trimmed.
+fn parse_sankey(source: str, title: str) -> SankeyDb fails { Fault } {
+    let rows = sankey_rows(source)
+    let read = try read_sankey(rows.text)
+    match move read {
+        .Ok(s) => {
+            let db = s
+            db.title = title.clone()
+            db
+        }
+        .Err(e) => {
+            let place = e.at.to_u64()
+            let past = place > 0 && place >= rows.text.len()
+            if past { place = last_char_start(rows.text) }
+            for k in 0..rows.steps.len() { place = step_input(rows.steps[rows.steps.len() - 1 - k], place) }
+            fail e.moved(if past { place + char_len(source, place) } else { place })
+        }
+    }
+}
+
+priv fn last_char_start(text: str) -> u64 {
+    let b: [u8] = text
+    let i = b.len() - 1
+    while b[i] & 0xc0 == 0x80 { i -= 1 }
+    i
+}
