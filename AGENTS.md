@@ -9,5 +9,3 @@ Commands: `bun install`, `bun run test`, `bun run typecheck`, `cargo check`, `ca
 The upstream submodule is unmodified. Updates go through `scripts/upstream.ts` and compatibility checks. Preserve unknown document properties. Validate inputs at the command boundary. Mutations must be atomic, undoable, and observable by all attached clients.
 
 Reuse the checkout's Cargo target directory. Remove isolated build caches and temporary packaged runtimes after their consumers have stopped. Preserve drawings, recovery data, sessions, backups and verification receipts; check live process paths before removing a runtime.
-
-During parallel implementation, the root agent owns Cargo files, `src/`, installation, and project documentation. Engine owner owns `engine/document.ts`, `engine/server.ts`, `engine/protocol.ts`, and `tests/engine.test.ts`. Rendering owner owns `engine/upstream.ts`, `engine/render.ts`, `engine/files.ts`, `tests/upstream.test.ts`, and `scripts/upstream.ts`. Agent integration owner owns `agent/` and `tests/agent.test.ts`. Coordinate interface changes before changing another owner's files.

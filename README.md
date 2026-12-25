@@ -1,10 +1,14 @@
 # Cutboard Native
 
-A native GPUI whiteboard that uses the actual Excalidraw TypeScript engine. The drawing canvas and controls run in a native Wayland window. Interactive web content is composited into the canvas beneath native controls and text editing.
+A local, native whiteboard for Linux that runs Excalidraw's own TypeScript engine. The canvas and controls are drawn with GPUI in a Wayland window. Web pages embedded in a drawing appear inside the canvas, below the controls.
 
-The GUI, CLI, and MCP connect to one local document process and share edits, selection, revisions, and undo. Drawings stay on your computer. Local drawing and agent control need no account or API key.
+The window, the CLI and the MCP server connect to one process that owns the drawing, so you and your agents edit the same document with the same undo history. Drawings stay on your computer. Drawing and agent control need no account or API key.
 
-**Status: under active development. Full Excalidraw feature parity is not yet established.** See [the parity ledger](docs/parity.md) for implemented, verified, and open behavior. Do not use a passing build as evidence of full parity.
+This is an independent project. It is not made or endorsed by Excalidraw.
+
+**Status:** in development, Linux only. It does not do everything Excalidraw does. [The parity ledger](docs/parity.md) lists what works, what is tested and what is missing.
+
+I am rewriting the app in [Blood](https://github.com/anomalyco/blood) for Linux, Windows and macOS, on the [`blood-excalidraw-rewrite`](https://github.com/AksharP5/cutboard-native/tree/blood-excalidraw-rewrite) branch. It will replace the code described here.
 
 ## Build and run
 
@@ -359,4 +363,10 @@ The engine listens on a user-owned Unix socket in a directory with mode `0700`; 
 
 If an engine crash or an agent takeover interrupts native text editing, unconfirmed text appears in **Recover text**. **Keep as new text** creates a separate, undoable copy; **Later** retains the draft for that drawing. Draft journals use `$XDG_STATE_HOME/cutboard-native/text-drafts` (default `~/.local/state`) with private permissions. Recovery does not automatically replay edits or overwrite another client's text. If a draft cannot be saved on disk, closing or switching drawings is blocked until it is kept or discarded.
 
-MIT for original project code. See [third-party notices](THIRD_PARTY_NOTICES.md).
+## Contributing
+
+Bug reports and pull requests are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) says how to set up, what to run and where new work should go. Report security problems [in private](SECURITY.md).
+
+## License
+
+[MIT](LICENSE) for the project's own code. Code and assets from other projects keep their licenses, which [the third-party notices](THIRD_PARTY_NOTICES.md) list.
