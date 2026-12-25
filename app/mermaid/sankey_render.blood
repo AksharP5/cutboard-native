@@ -23,10 +23,6 @@ struct SankeyDrawing {
 }
 
 /// A setting that is at least `min`, and at most `max` or else that.
-priv fn capped_setting(conf: Conf, key: str, fallback: f64, min: f64, max: f64) -> f64 {
-    if conf.get(key) is .Number(x) && x >= min { geo.js.min(x, max) } else { fallback }
-}
-
 priv fn affix_setting(conf: Conf, key: str) -> str {
     match conf.get(key) {
         .Text(s) => decode_entities(s)
@@ -153,14 +149,14 @@ fn render_sankey(db: SankeyDb, config: Conf, look: Look) -> Drawing needs { Widt
     let conf = config.get("sankey")
     let least = geo.js.round(look.size * 0.625)
     let small = geo.js.max(least, geo.js.round(look.size * 0.875))
-    let width = capped_setting(conf, "width", 600.0, 1.0, 10000.0)
-    let height = capped_setting(conf, "height", 400.0, 1.0, 10000.0)
+    let width = bounded_setting(conf, "width", 600.0, 1.0, 10000.0)
+    let height = bounded_setting(conf, "height", 400.0, 1.0, 10000.0)
     let show_values = !conf.get("showValues").is_false()
     let prefix = affix_setting(conf, "prefix")
     let suffix = affix_setting(conf, "suffix")
     let outlined = conf.get("labelStyle").text() == .Some("outlined")
     let link_color = conf.get("linkColor").text() ?? "gradient"
-    let room = SankeyRoom { width, height, node_width: geo.js.min(capped_setting(conf, "nodeWidth", 10.0, 1.0, 200.0), width), gap: capped_setting(conf, "nodePadding", 12.0, 0.0, 200.0) + (if show_values { 15.0 } else { 0.0 }),
+    let room = SankeyRoom { width, height, node_width: geo.js.min(bounded_setting(conf, "nodeWidth", 10.0, 1.0, 200.0), width), gap: bounded_setting(conf, "nodePadding", 12.0, 0.0, 200.0) + (if show_values { 15.0 } else { 0.0 }),
                             label_height: small * 1.15, alignment: conf.get("nodeAlignment").text() ?? "" }
     let layout = layout_sankey(db, room.clone())?
     // Labels shrink with the most crowded column, so each keeps nearly two lines.
