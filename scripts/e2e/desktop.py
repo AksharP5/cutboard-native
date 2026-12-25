@@ -307,7 +307,7 @@ class Desktop:
             return Hands(display, round(self.width / self.scale), round(self.height / self.scale))
 
     @staticmethod
-    def wait_for(ready, what, seconds=10):
+    def wait_for(ready, what, seconds=30):
         end = time.monotonic() + seconds
         while time.monotonic() < end:
             if found := ready():

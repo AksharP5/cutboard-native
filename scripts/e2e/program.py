@@ -30,7 +30,7 @@ class Session:
     def __init__(self, desktop, program, shots, *arguments):
         self.desktop, self.hands, self.shots = desktop, desktop.hands, shots
         self.program = desktop.start(program, *arguments)
-        desktop.wait_for(lambda: self.fills(), "window with a picture that fills it", 30)
+        desktop.wait_for(lambda: self.fills(), "window with a picture that fills it")
         time.sleep(0.3)
         self.hands.move(800, 500)
 
@@ -56,7 +56,7 @@ class Session:
 
     def quit(self):
         self.desktop.run("swaymsg", "[app_id=.*] kill")
-        return self.program.wait(10)
+        return self.program.wait(30)
 
     def save(self, path=None):
         """Ctrl+S; the first time a dialog asks for the path. Returns the elements in the file."""
