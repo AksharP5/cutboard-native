@@ -1,0 +1,145 @@
+/// What the controls of the sidebar do.
+namespace chrome
+
+const SHIFT: editor.Mods = editor.Mods { shift: true }
+
+priv fn Stage.alive(s: Stage) -> u64 { s.e.scene.elements.count({ x => !x.is_deleted }) }
+
+priv fn Stage.ticked(s: Stage) -> Vec<bool> { [a.checked == .Some(true) for a in s.units()] }
+
+priv fn Stage.is_library_open(s: Stage) -> bool { s.e.state.open_sidebar is .Some(_) }
+
+test "items of the library go to the canvas" { provide { std.sys.Host } {
+    let s = Stage.open()?
+    defer s.close()
+    s.fill_library()
+    s.click(.Button, "Library")?
+    s.wait(300.0)
+    assert s.units().len() == 3
+    s.press_unit(0)
+    assert s.alive() == 4
+    assert s.is_library_open()
+
+    // One that is not selected goes alone, a selected one takes the others along.
+    s.tick_unit(1)
+    s.tick_unit(2)
+    assert s.ticked() == [false, true, true]
+    s.press_unit(0)
+    assert s.alive() == 5
+    s.press_unit(1)
+    assert s.alive() == 7
+} }
+
+test "an item is dragged to where it should be" { provide { std.sys.Host } {
+    let s = Stage.open()?
+    defer s.close()
+    s.fill_library()
+    s.click(.Button, "Library")?
+    s.wait(300.0)
+    let b = s.units()[0].bounds
+    let (x, y) = ((b.x1 + b.x2) / 2.0, (b.y1 + b.y2) / 2.0)
+    s.drag(x, y, 400.0, 600.0)
+    assert s.alive() == 4
+    let last = s.e.scene.elements[s.e.scene.elements.len() - 1].clone()
+    assert (last.x + last.width / 2.0 - 400.0).abs() < 1.0
+    assert (last.y + last.height / 2.0 - 600.0).abs() < 1.0
+    // Let go over the sidebar, it goes nowhere.
+    s.drag(x, y, x, y + 200.0)
+    assert s.alive() == 4
+} }
+
+test "items are selected one by one and in a row" { provide { std.sys.Host } {
+    let s = Stage.open()?
+    defer s.close()
+    s.fill_library()
+    s.click(.Button, "Library")?
+    s.wait(300.0)
+    s.tick_unit(0)
+    s.press_unit(2, SHIFT)
+    assert s.ticked() == [true, true, true]
+    s.tick_unit(1)
+    assert s.ticked() == [true, false, true]
+    // Taking one away forgets where the row starts.
+    s.press_unit(1, SHIFT)
+    assert s.ticked() == [true, true, true]
+    s.key("Escape")
+    assert s.ticked() == [false, false, false]
+    assert s.is_library_open()
+    assert s.alive() == 3
+} }
+
+test "removing items asks first" { provide { std.sys.Host } {
+    let s = Stage.open()?
+    defer s.close()
+    s.fill_library()
+    s.click(.Button, "Library")?
+    s.wait(300.0)
+    s.tick_unit(1)
+    for answer in ["Cancel", "Confirm"] {
+        s.click(.Button, "Library menu")?
+        s.click(.MenuItem, "Remove")?
+        assert s.e.library.len() == 3
+        s.click(.Button, answer)?
+    }
+    assert s.e.library.len() == 2
+    assert s.ticked() == [false, false]
+} }
+
+test "Escape empties the library's search and then closes it" { provide { std.sys.Host } {
+    let s = Stage.open()?
+    defer s.close()
+    s.fill_library()
+    s.click(.Button, "Library")?
+    s.wait(300.0)
+    s.type_text("zz")
+    s.wait(300.0)
+    assert s.units().is_empty()
+    s.key("Escape")
+    s.wait(300.0)
+    assert s.units().len() == 3
+    s.key("Escape")
+    assert !s.is_library_open()
+} }
+
+test "a sidebar that is kept open stays when the canvas is pressed" { provide { std.sys.Host } {
+    let s = Stage.open()?
+    defer s.close()
+    s.click(.Button, "Library")?
+    s.wait(300.0)
+    s.click_at(400.0, 600.0)
+    assert !s.is_library_open()
+
+    s.click(.Button, "Library")?
+    s.wait(300.0)
+    s.click(.Button, "Keep sidebar open")?
+    s.wait(300.0)
+    s.click_at(400.0, 600.0)
+    assert s.is_library_open()
+    // The button closes what it opened.
+    s.click(.Button, "Library")?
+    assert !s.is_library_open()
+} }
+
+test "the keys of the search go through the results" { provide { std.sys.Host } {
+    let s = Stage.open()?
+    defer s.close()
+    s.write_words("Hello there", 500.0, 300.0)
+    s.write_words("hello again", 500.0, 380.0)
+    s.key("f", CTRL)
+    s.type_text("hello")
+    s.wait(1200.0)
+    assert s.e.search.results.len() == 2
+    let first = s.e.search.focused()
+    s.key("ArrowDown")
+    let second = s.e.search.focused()
+    assert second != first
+    s.key("ArrowUp")
+    assert s.e.search.focused() == first
+    s.key("Enter")
+    assert s.e.search.focused() == second
+    s.key("Escape")
+    assert !s.is_library_open()
+    // The keyboard is the canvas's again.
+    s.key("r")
+    assert s.is_on(.Radio, "Rectangle")
+} }
