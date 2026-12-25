@@ -12,6 +12,7 @@ pub struct MenuStyle {
     pub shift: f64 = 0.0
     pub min_w: f64 = 0.0
     pub max_w: f64 = 320.0
+    pub pad: Pad = Pad { l: 8.0, t: 8.0, r: 8.0, b: 8.0 }
 }
 
 pub struct MenuItem {
@@ -35,7 +36,7 @@ pub struct MenuItem {
 /// A menu that hangs on the control `anchor`. Clicking an item closes it. Returns whether it is still open.
 pub fn Ui.menu(mut ui: Ui, open: bool, anchor: u64, m: MenuStyle, body: (mut Ui) -> ()) -> bool {
     let f = Float { anchor, side: m.side, align: m.align, gap: m.gap, shift: m.shift, margin: 0.0, z: 5 }
-    ui.menu_box(open, f, m.name, m.min_w, m.max_w, "menu", false, body)
+    ui.menu_box(open, f, m, "menu", false, body)
 }
 
 /// A menu at the pointer, open while `at` is there. Returns whether it is still open.
@@ -43,17 +44,17 @@ pub fn Ui.context_menu(mut ui: Ui, at: Option<geo.Point>, name: str, body: (mut 
     let p = at ?? return false
     let x = if ui.is_rtl { ui.screen.w - p.x } else { p.x }
     let f = Float { x, y: p.y, side: .Right, gap: 2.0, margin: 8.0, z: 6 }
-    ui.menu_box(true, f, name, 0.0, ui.screen.w - 16.0, "context ${p.x}:${p.y}", true, body)
+    ui.menu_box(true, f, MenuStyle { name: name.clone(), max_w: ui.screen.w - 16.0 }, "context ${p.x}:${p.y}", true, body)
 }
 
-fn Ui.menu_box(mut ui: Ui, open: bool, f: Float, name: str, min_w: f64, max_w: f64, key: str, is_compact: bool, body: (mut Ui) -> ()) -> bool {
+fn Ui.menu_box(mut ui: Ui, open: bool, f: Float, m: MenuStyle, key: str, is_compact: bool, body: (mut Ui) -> ()) -> bool {
     let look = ui.theme.island()
     if ui.theme.is_dark { look.base = Look { ring: raster.Color.rgba(0, 0, 0, 38), ring_width: 1.0, ..look.base } }
     let most = if is_compact { ui.screen.h - 16.0 } else { ui.screen.h - ui.metrics.margin * 2.0 - 36.0 }
-    let b = Box { key: key.clone(), min_w, max_w, max_h: most, style: .Some(look), role: .Menu, name: name.clone() }
+    let b = Box { key: key.clone(), min_w: m.min_w, max_w: m.max_w, max_h: most, style: .Some(look), role: .Menu, name: m.name.clone() }
     let before = ui.is_compact
     ui.is_compact = is_compact
-    let stays = ui.float(open, f, b) { ui => ui.scroll(Box { key: "items", w: .Fill, pad: Pad.all(8.0), gap: 1.0, shrink: true }, false, body) }
+    let stays = ui.float(open, f, b) { ui => ui.scroll(Box { key: "items", w: .Fill, pad: m.pad, gap: 1.0, shrink: true }, false, body) }
     ui.is_compact = before
     stays
 }
@@ -164,7 +165,7 @@ pub fn Ui.submenu(mut ui: Ui, name: str, m: MenuItem, body: (mut Ui) -> ()) {
     }
     if !is_open { return }
     let f = Float { anchor: id, side: .Right, gap: 4.0, shift: -4.0, margin: 8.0, flip: false, laps: true, dismiss: false, focus: false }
-    let _ = ui.menu_box(true, f, name, 0.0, 320.0, "beside ${name}", is_compact, body)
+    let _ = ui.menu_box(true, f, MenuStyle { name: name.clone() }, "beside ${name}", is_compact, body)
     ui.last = id
 }
 

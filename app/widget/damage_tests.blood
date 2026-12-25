@@ -11,8 +11,9 @@ priv fn difference(a: raster.Pixels, b: raster.Pixels, width: u64) -> str {
         if a.data[k] == b.data[k] && a.data[k + 1] == b.data[k + 1] && a.data[k + 2] == b.data[k + 2] { continue }
         let by: i64 = 0
         for c in k..k + 3 { by = std.num.max(by, (a.data[c].to_i64() - b.data[c].to_i64()).abs()) }
-        // Where a path starts within the area that is drawn can round the last bit of its coverage another way.
-        if by <= 1 { continue }
+        // Where a path starts within the area that is drawn can round the last bit of its coverage another way,
+        // and the ring around a button lies on the edge of another path.
+        if by <= 2 { continue }
         most = std.num.max(most, by)
         x1 = std.num.min(x1, i % width)
         x2 = std.num.max(x2, i % width)
@@ -23,7 +24,7 @@ priv fn difference(a: raster.Pixels, b: raster.Pixels, width: u64) -> str {
 }
 
 /// Moves over, presses and types, and compares after every step, at once and while things move.
-fn walk(scale: f64, is_rtl: bool, skip: u64) needs { std.sys.Fs, std.tasks.Tasks, std.test.Asserts } fails { std.sys.IoError, NotFound } {
+fn walk(scale: f64, is_rtl: bool, first: u64, end: u64) needs { std.sys.Fs, std.tasks.Tasks, std.test.Asserts } fails { std.sys.IoError, NotFound } {
     let fonts = typeface.Fonts.open("assets/fonts/bundled.ttc")?
     defer fonts.close()
     let ui = Ui.new()
@@ -43,7 +44,7 @@ fn walk(scale: f64, is_rtl: bool, skip: u64) needs { std.sys.Fs, std.tasks.Tasks
         (.TextField, "Name"), (.Tab, "Markdown"), (.ListItem, "Font 2"), (.Button, "Main menu"), (.MenuItem, "Preferences"), (.Button, "Zoom")
     ]
     let n: u64 = 0
-    for (role, name) in targets[skip..] {
+    for (role, name) in targets[first..end] {
         let a = ui.find(role, name) ?? fail NotFound {}
         let p = geo.pt((a.bounds.x1 + a.bounds.x2) / 2.0, a.bounds.y1 + 14.0)
         let events: [Event] = [.Pointer(Pointer { x: p.x, y: p.y }), .Pointer(Pointer { phase: .Down, x: p.x, y: p.y }), .Pointer(Pointer { phase: .Up, x: p.x, y: p.y }), .Wheel(Wheel { x: p.x, y: p.y, dy: 45.0, is_precise: true }), .Key(Key { key: "ArrowDown" }), .Text("w")]
@@ -51,13 +52,12 @@ fn walk(scale: f64, is_rtl: bool, skip: u64) needs { std.sys.Fs, std.tasks.Tasks
             let _ = ui.event(event, ui.now() + 5.0)
             for wait in [0.0f64, 110.0] {
                 let _ = ui.advance(ui.now() + wait)
-                if ui.is_stale() { ui.frame(screen, ui.now(), mut fonts) { ui => gallery(mut g, mut ui) } }
+                let is_described = ui.is_stale()
+                if is_described { ui.frame(screen, ui.now(), mut fonts) { ui => gallery(mut g, mut ui) } }
                 let areas = ui.take_damage()
-                for area in areas {
-                    // A renderer that has drawn wider areas before can run out of its mask buffers (app/raster/band.blood).
-                    let once = raster.Renderer.new()
-                    shoot(mut ui, mut fonts, mut once, mut kept, [area])
-                }
+                // Whatever this leaves unsaid shows in the next comparison.
+                if !is_described && areas.is_empty() { continue }
+                for area in areas { shoot(mut ui, mut fonts, mut renderer, mut kept, [area]) }
                 shoot(mut ui, mut fonts, mut renderer, mut full, everything(ui))
                 n += 1
                 let off = difference(kept, full, w.to_u64())
@@ -67,8 +67,13 @@ fn walk(scale: f64, is_rtl: bool, skip: u64) needs { std.sys.Fs, std.tasks.Tasks
     }
 }
 
-test "partial repaints are exact" { provide { std.sys.Host, std.tasks.PoolTasks } { walk(1.0, false, 0)? } }
-test "partial repaints are exact at one and a half, from right to left" { provide { std.sys.Host, std.tasks.PoolTasks } { walk(1.5, true, 7)? } }
+test "partial repaints are exact, of buttons and sliders" { provide { std.sys.Host, std.tasks.PoolTasks } { walk(1.0, false, 0, 3)? } }
+test "partial repaints are exact, of switches and fields" { provide { std.sys.Host, std.tasks.PoolTasks } { walk(1.0, false, 3, 6)? } }
+test "partial repaints are exact, of tabs and lists" { provide { std.sys.Host, std.tasks.PoolTasks } { walk(1.0, false, 6, 8)? } }
+test "partial repaints are exact, of menus and a dialog" { provide { std.sys.Host, std.tasks.PoolTasks } { walk(1.0, false, 8, 11)? } }
+test "partial repaints are exact at one and a half, from right to left, of a list" { provide { std.sys.Host, std.tasks.PoolTasks } { walk(1.5, true, 7, 8)? } }
+test "partial repaints are exact at one and a half, from right to left, of menus" { provide { std.sys.Host, std.tasks.PoolTasks } { walk(1.5, true, 8, 10)? } }
+test "partial repaints are exact at one and a half, from right to left, of a dialog" { provide { std.sys.Host, std.tasks.PoolTasks } { walk(1.5, true, 10, 11)? } }
 
 test "a text is cleared when a box without looks takes its place" {
     provide { std.sys.SystemFs } {

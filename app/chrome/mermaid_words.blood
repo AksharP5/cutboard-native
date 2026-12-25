@@ -1,0 +1,75 @@
+/// The colors of a Mermaid definition. Port of `TTDDialog/mermaid-lang-lite.ts` and of the two themes in
+/// `CodeMirrorEditor.tsx`.
+namespace chrome
+
+@derive(Copy, Eq, Show)
+enum WordKind { Comment, String, Keyword, Operator, Bracket, Variable, Number, Punctuation }
+
+@derive(Copy)
+struct Word { from: u64, to: u64, kind: WordKind }
+
+priv const DIAGRAMS: str = r"(?:flowchart|graph|sequenceDiagram|classDiagram|stateDiagram|erDiagram|gantt|pie|mindmap|journey|gitGraph|timeline|quadrantChart|sankey|xychart)\b"
+priv const KEYWORDS: str = r"(?:subgraph|end|participant|actor|loop|alt|else|opt|par|critical|break|rect|note|over|activate|deactivate|title|section|class|style|linkStyle|classDef|click)\b"
+
+fn code_words(text: str) -> Vec<Word> {
+    let rules: Vec<(mermaid.Rx, WordKind)> = [
+        (mermaid.rx("%%.*"), .Comment)
+        (mermaid.rx(r#""(?:[^"\\]|\\.)*""#), .String)
+        (mermaid.rx(DIAGRAMS, "i"), .Keyword)
+        (mermaid.rx(r"(?:TB|TD|BT|RL|LR)\b"), .Keyword)
+        (mermaid.rx(KEYWORDS, "i"), .Keyword)
+        (mermaid.rx("[-.=<>|ox]+>"), .Operator)
+        (mermaid.rx("<[-.=<>|ox]+"), .Operator)
+        (mermaid.rx(r"--+|\.\.+|==+"), .Operator)
+        (mermaid.rx(r"[\[\](){}|<>]"), .Bracket)
+        (mermaid.rx("[A-Za-z_][A-Za-z0-9_]*"), .Variable)
+        (mermaid.rx(r"\d+(?:\.\d+)?"), .Number)
+        (mermaid.rx("[,:;]"), .Punctuation)
+    ]
+    let out: Vec<Word> = []
+    let start: u64 = 0
+    for line in text.split("\n") {
+        let at: u64 = 0
+        while at < line.len() {
+            let found: Option<Word> = .None
+            for (rule, kind) in rules {
+                let end = rule.end_at(line, at)
+                if end <= at.to_i64() { continue }
+                found = .Some(Word { from: start + at, to: start + end.to_u64(), kind })
+                break
+            }
+            if found is .Some(w) {
+                out.push(w)
+                at = w.to - start
+            } else { at += std.text.decode_char(line, at).len }
+        }
+        start += line.len() + 1
+    }
+    out
+}
+
+priv fn ink_of(kind: WordKind, is_dark: bool) -> raster.Color {
+    let (light, dark): (u32, u32) = match kind {
+        .Keyword => (0x0000ff, 0x569cd6)
+        .String => (0xa31515, 0xce9178)
+        .Comment => (0x008000, 0x6a9955)
+        .Number => (0x098658, 0xb5cea8)
+        .Operator | .Punctuation => (0x1e1e1e, 0xd4d4d4)
+        .Variable => (0x001080, 0x9cdcfe)
+        .Bracket => (0xaf00db, 0xffd700)
+    }
+    let c = if is_dark { dark } else { light }
+    raster.Color.rgb((c >> 16).to_u8(), ((c >> 8) & 0xff).to_u8(), (c & 0xff).to_u8())
+}
+
+/// How the field for a definition looks, with the line that is wrong marked.
+fn code_style(text: str, is_dark: bool, wrong: Option<u64>) -> widget.CodeStyle {
+    widget.CodeStyle {
+        inks: [widget.Ink { from: w.from, to: w.to, ink: ink_of(w.kind, is_dark) } for w in code_words(text)]
+        number_ink: if is_dark { raster.Color.rgb(0x85, 0x85, 0x85) } else { raster.Color.rgb(0x99, 0x99, 0x99) }
+        // Those of CodeMirror itself.
+        selected: if is_dark { raster.Color.rgb(0x22, 0x33, 0x33) } else { raster.Color.rgb(0xd7, 0xd4, 0xf0) }
+        wrong
+        wrong_fill: raster.Color.rgba(255, 0, 0, if is_dark { 38 } else { 26 })
+    }
+}

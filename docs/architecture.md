@@ -167,6 +167,8 @@ state.is_menu_open = ui.menu(state.is_menu_open, anchor, name: "Main menu") { ui
 - **Repainting.** The new description is compared with the last. If it is the same, nothing is laid out. Otherwise only the rectangles of what looks different are damaged. Hover, press and focus are looks of one description, so a pointer passing over buttons describes nothing, unless the interface asked `is_hovered`.
 - **Time and motion.** Animations and delays follow the `now` that is passed in and end by themselves. `is_calm` is the reduced motion setting: things jump to where they end.
 - **Accessibility.** `access()` lists every control with role, name, value, state and bounds, parents first. Tests find controls with `find(role, name)` and work them through `event`.
+- **Focus ring.** Drawn when a browser would match `:focus-visible`: after a key without Ctrl, Alt or Meta, or a press on the canvas, and not after a press on a control.
+- **Code.** A `text_area` with `FieldStyle.code` numbers its lines, paints the ranges in `inks`, marks the line that is `wrong` and keeps the indentation on Enter.
 
 `theme.blood` and `icon_data.blood` are generated from upstream's SCSS and `icons.tsx` by `scripts/widget-theme.ts` and `scripts/widget-icons.ts`. Colors on controls come from `ui.theme`, never from literals. To see every widget, `WIDGET_GALLERY=<folder> blood test app/widget -k gallery` writes pictures; `WIDGET_BENCH=<file> blood test app/widget --release -k timing` writes timings.
 

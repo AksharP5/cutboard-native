@@ -1,0 +1,162 @@
+/// The dialogs that put something on the canvas or point at something there: charts and links to elements.
+namespace chrome
+
+priv const TABLE: str = "Month\tSales\nJan\t10\nFeb\t24\nMar\t18"
+
+priv fn Stage.paste_table(mut s: Stage, table: str) needs { std.tasks.Tasks } {
+    s.point(.Move, 700.0, 450.0)
+    s.paste(table)
+    s.wait(500.0)
+    // Their colors are up to chance.
+    s.finish_pictures()
+}
+
+test "paste charts" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    let states: [(str, str, f64, f64); 3] = [("chart-paste", TABLE, 1440.0, 900.0), ("chart-paste-two", "Jan\t10\nFeb\t24", 1440.0, 900.0), ("chart-paste-phone", TABLE, 390.0, 844.0)]
+    for (state, table, w, h) in states {
+        let s = open_page(w, h)?
+        defer s.close()
+        s.paste_table(table)
+        s.compare(state)?
+    }
+} }
+
+test "a chosen chart is on the canvas and undone at once" { provide { std.sys.Host } {
+    for (name, is_text) in [("Bar chart", false), ("Line chart", false), ("Radar chart", false), ("Plain text", true)] {
+        let s = Stage.open()?
+        defer s.close()
+        s.point(.Move, 700.0, 450.0)
+        s.paste(TABLE)
+        s.click(.Button, name)?
+        assert s.e.state.open_dialog is .None
+        let made = s.e.scene.elements.len()
+        assert (made == 1) == is_text
+        assert s.e.state.selected_element_ids.len() == made
+        s.key("z", CTRL)
+        assert !s.e.scene.elements.any({ x => !x.is_deleted })
+    }
+} }
+
+test "shuffling gives the charts other colors" { provide { std.sys.Host } {
+    let s = Stage.open()?
+    defer s.close()
+    s.paste(TABLE)
+    let before = s.c.parts.charts.seed
+    s.click(.Button, "Shuffle colors")?
+    assert s.c.parts.charts.seed != before
+    s.key("Escape")
+    assert s.e.state.open_dialog is .None
+    assert s.e.scene.elements.is_empty()
+} }
+
+/// A circle, and a rectangle whose link is being made.
+priv fn Stage.start_link(mut s: Stage) {
+    s.draw("o", 850.0, 350.0, 950.0, 450.0)
+    s.draw("r")
+    let _ = s.c.parts.run_named(mut s.e, .LinkToElement)
+    s.c.invalidate()
+    s.wait(500.0)
+}
+
+priv fn Stage.link_of(s: Stage, i: u64) -> str { s.e.scene.elements[i].link.clone() ?? "" }
+
+test "link to an element" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    let s = open_page()?
+    defer s.close()
+    s.start_link()
+    s.compare("element-link")?
+    s.click_at(850.0, 400.0)
+    s.wait(300.0)
+    s.compare("element-link-picked")?
+    let circle = s.e.scene.elements[0].id.clone()
+    s.click(.Button, "Confirm")?
+    assert !s.e.is_linking()
+    assert s.link_of(1).contains("element=$circle")
+    assert s.link_of(0) == ""
+} }
+
+test "a typed link, a cancelled one and one that is removed" { provide { std.sys.Host } {
+    let s = Stage.open()?
+    defer s.close()
+    s.start_link()
+    s.type_text("https://example.com")
+    s.key("Enter")
+    assert !s.e.is_linking()
+    assert s.link_of(1) == "https://example.com"
+    s.click_at(600.0, 400.0)
+    let _ = s.c.parts.run_named(mut s.e, .LinkToElement)
+    s.c.invalidate()
+    s.wait(100.0)
+    s.type_text("https://other.com")
+    s.key("Escape")
+    assert !s.e.is_linking()
+    assert s.link_of(1) == "https://example.com"
+    s.click_at(600.0, 400.0)
+    let _ = s.c.parts.run_named(mut s.e, .LinkToElement)
+    s.c.invalidate()
+    s.wait(100.0)
+    s.click(.Button, "Remove")?
+    s.click(.Button, "Confirm")?
+    assert s.link_of(1) == ""
+} }
+
+priv fn Stage.open_mermaid(mut s: Stage, text: str) needs { std.tasks.Tasks } {
+    s.e.state.open_dialog = .Some(.Ttd { tab: .Mermaid })
+    s.c.invalidate()
+    s.wait(300.0)
+    s.key("a", CTRL)
+    if text.is_empty() { s.key("Backspace") } else { s.type_text(text) }
+    s.wait(1200.0)
+    s.finish_pictures()
+    s.wait(300.0)
+}
+
+test "mermaid dialog" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    // The title stands where upstream has the tabs, one of which is for the AI features: what follows is higher, apart
+    // from what is at the bottom. The numbers of the lines are part of the field.
+    let skip: Vec<str> = ["Mermaid", ", , , and diagrams, , and are converted to Excalidraw elements. Other types are inserted as an image.", "Selection deleted", "1", "2", "3", "4", "5", "6"]
+    let states: [(str, str, f64, f64); 4] = [
+        ("mermaid-flow", "flowchart TD\n A[Start] --> B{Ready?}\n B -->|Yes| C[Go]\n B -->|No| A", 1440.0, 900.0)
+        ("mermaid-error", "flowchart TD\n A[Start --> B", 1440.0, 900.0), ("mermaid-empty", "", 1440.0, 900.0), ("mermaid-phone", "", 390.0, 844.0)
+    ]
+    for (state, text, w, h) in states {
+        let s = open_page(w, h)?
+        defer s.close()
+        if state == "mermaid-phone" {
+            s.e.state.open_dialog = .Some(.Ttd { tab: .Mermaid })
+            s.c.invalidate()
+            s.wait(500.0)
+            s.finish_pictures()
+        } else { s.open_mermaid(text) }
+        let middle = if state == "mermaid-error" { 400.0 } else { 700.0 }
+        // The words of a link are apart there, so that it can go on in the next line.
+        if state == "mermaid-phone" { for name in ["Entity Relationship", "Gantt charts", "Quadrant charts"] { skip.push(name.clone()) } }
+        // On a phone, the button without a name is the one that inserts.
+        s.compare(state, skip: skip.clone(), without: [16.0, 40.0, 41.0, 61.0, 86.0], gaps: [Gap { from: 100.0, up: 30.0 }, Gap { from: middle, up: -15.0 }, Gap { from: 700.0, up: -15.0 }])?
+    }
+} }
+
+test "a Mermaid diagram on the canvas" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    for uses_keys in [false, true] {
+        let s = Stage.open()?
+        defer s.close()
+        s.open_mermaid("flowchart TD\n A[One] --> B[Two]")
+        if uses_keys { s.key("Enter", CTRL) } else { s.click(.Button, "Insert")? }
+        assert s.e.state.open_dialog is .None
+        assert [x.text.clone() for x in s.e.scene.elements if x.ty is .Text] == ["One", "Two"]
+        s.key("z", CTRL)
+        assert !s.e.scene.elements.any({ x => !x.is_deleted })
+        s.open_mermaid("flowchart TD\n A[One")
+        s.click(.Button, "Auto-fix is available")?
+        s.wait(100.0)
+        assert s.c.parts.mermaid.definition == "flowchart TD\n A[One]"
+        assert s.c.parts.mermaid.problem.is_none()
+        s.key("Escape")
+        assert s.e.state.open_dialog is .None
+        // It is there again the next time.
+        s.e.state.open_dialog = .Some(.Ttd { tab: .Mermaid })
+        s.c.invalidate()
+        s.wait(300.0)
+        assert s.c.parts.mermaid.definition == "flowchart TD\n A[One]"
+    }
+} }

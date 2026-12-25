@@ -36,26 +36,28 @@ struct Picker {
     offers_transparent: bool = true
 }
 
-/// The picker for one of the colors, as the selection and the tool make it.
-fn Parts.picker_for(p: Parts, mut e: editor.Editor, popup: model.Popup) -> Picker {
+/// The picker of the canvas.
+fn Parts.canvas_picker(p: Parts, e: editor.Editor) -> Picker {
+    let color = e.state.view_background_color.clone()
+    Picker { popup: .CanvasBackground, label: p.t("labels.canvasBackground"), color: .Some(color), picks: [c.clone() for c in model.DEFAULT_CANVAS_BACKGROUND_PICKS], has_palette: false }
+}
+
+/// The picker for the strokes or, for any other popup, the backgrounds, as the selection and the tool make it.
+fn Parts.picker_for(p: Parts, mut e: editor.Editor, popup: model.Popup, values: editor.StyleValues) -> Picker {
     match popup {
         .ElementStroke => {
             let is_note = e.color_target(.Stroke) is .Sticky
             let offer = e.color_picks(.Stroke)
             Picker {
-                popup, label: p.t(if is_note { "labels.textColor" } else { "labels.stroke" }), color: e.style_values().stroke_color, picks: offer.picks.clone()
+                popup, label: p.t(if is_note { "labels.textColor" } else { "labels.stroke" }), color: values.stroke_color.clone(), picks: offer.picks.clone()
                 slot: .Some(if is_note { .StickyNoteStroke } else { .ElementStroke }), offers_transparent: offer.offers_transparent
             }
-        }
-        .CanvasBackground => {
-            let color = e.state.view_background_color.clone()
-            Picker { popup, label: p.t("labels.canvasBackground"), color: .Some(color), picks: [c.clone() for c in model.DEFAULT_CANVAS_BACKGROUND_PICKS], has_palette: false }
         }
         _ => {
             let is_bucket = e.state.active_tool.ty is .BucketFill
             let offer = if is_bucket { e.bucket_fill_picks() } else { e.color_picks(.Background) }
             let slot: PickSlot = if is_bucket { .BucketFill } else if e.color_target(.Background) is .Sticky { .StickyNoteBackground } else { .ElementBackground }
-            let color: Option<str> = if is_bucket { .Some(bucket_color(e)) } else { e.style_values().background_color }
+            let color: Option<str> = if is_bucket { .Some(bucket_color(e)) } else { values.background_color.clone() }
             Picker { popup: .ElementBackground, label: p.t("labels.background"), color: move color, picks: offer.picks.clone(), slot: .Some(slot), offers_transparent: offer.offers_transparent }
         }
     }
@@ -70,7 +72,10 @@ priv fn bucket_color(e: editor.Editor) -> str {
 /// The picker whose popup is open.
 fn Parts.open_picker(p: Parts, mut e: editor.Editor) -> Option<Picker> {
     let popup = e.state.open_popup?
-    if popup is .ElementStroke | .ElementBackground | .CanvasBackground { .Some(p.picker_for(mut e, popup)) } else { .None }
+    if popup is .CanvasBackground { return .Some(p.canvas_picker(e)) }
+    if !(popup is .ElementStroke | .ElementBackground) { return .None }
+    let values = e.style_values()
+    .Some(p.picker_for(mut e, popup, values))
 }
 
 /// Gives the picked color to what the picker is for.
