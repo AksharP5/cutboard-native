@@ -73,10 +73,22 @@ pub fn join(base: str, child: str) -> str { std.path.join_in(std.path.host_flavo
 pub fn folder_of(path: str) -> Option<view str> { std.path.parent_view_in(std.path.host_flavor(), path) }
 priv fn tidy(path: str) -> str { std.path.normalize_in(std.path.host_flavor(), path) }
 
-/// A short name for a file, the same for every way to write its path once that is canonical. Windows and macOS find a
-/// file under any mix of capitals.
+/// Whether two whole paths, as `whole_path` gives them, name the same file.
+pub fn is_same_file(a: str, b: str) -> bool { folded_on(std.os.target(), a) == folded_on(std.os.target(), b) }
+
+/// The same for every way to write a path that this system takes for the same file. Windows and macOS find a file under
+/// any mix of capitals, and macOS under any way to write an accent: the Finder and a terminal differ in that.
+fn folded_on(system: std.os.Os, path: str) -> str {
+    match system {
+        .Windows => std.text.lower(path)
+        .MacOs => std.text.lower(typeface.nfc(path) ?? path)
+        _ => path.clone()
+    }
+}
+
+/// A short name for a file, the same for every way to write its path.
 priv fn file_key(path: str) -> str {
-    let digest = std.crypto.sha256(if std.os.target() is .Linux { path.clone() } else { std.text.lower(path) })
+    let digest = std.crypto.sha256(folded_on(std.os.target(), path))
     std.enc.hex_str(digest[0..8])
 }
 

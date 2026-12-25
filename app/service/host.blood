@@ -48,7 +48,7 @@ pub fn Host.show(mut h: Host, mut e: editor.Editor, path: Option<str>, now: f64)
     needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock } fails { Failure }
 {
     let wanted = whole_path(path.clone() ?? h.session.places.untitled()) catch { why => fail failure("UNREADABLE", "$why") }
-    if h.path == .Some(wanted.clone()) { return }
+    if h.path is .Some(own) && is_same_file(own, wanted) { return }
     let claim = h.session.open_patiently(mut e, path, wanted, now)?
     h.let_go()
     h.take_over(move claim, wanted)
@@ -127,7 +127,7 @@ pub fn Host.turn(mut h: Host, mut e: editor.Editor, door: Door, now: f64) -> Opt
 /// Saving can give the drawing a file.
 fn Host.follow_file(mut h: Host) needs { std.sys.Fs } {
     let path = h.session.file.path.clone() ?? return
-    if h.path == .Some(path.clone()) || h.is_released { return }
+    if h.is_released || h.path is .Some(own) && is_same_file(own, path) { return }
     let claimed = try claim_drawing(h.session.places, path)
     let claim: Option<Claim> = match move claimed { .Ok(c) => move c, .Err(_) => .None }
     if move claim is .Some(own) {
@@ -167,7 +167,7 @@ fn Host.answer(mut h: Host, mut e: editor.Editor, client: u64, method: str, move
 {
     if h.is_released { fail failure("RELEASED", "This process no longer has the drawing. Connect again.") }
     if file is .Some(wanted) {
-        if h.path != file { fail failure("WRONG_DOCUMENT", "This Cutboard owns ${h.path.clone() ?? "a drawing without a file"}, not $wanted. Use --file without --socket, or another --socket.") }
+        if !(h.path is .Some(own) && is_same_file(own, wanted)) { fail failure("WRONG_DOCUMENT", "This Cutboard owns ${h.path.clone() ?? "a drawing without a file"}, not $wanted. Use --file without --socket, or another --socket.") }
     }
     match method {
         "subscribe" => {
@@ -236,7 +236,7 @@ pub fn Host.save_to(mut h: Host, mut e: editor.Editor, path: str, replaces: bool
     h.session.finish_typing(mut e, now)
     h.session.finish_interaction(mut e, now)
     h.session.revision += 1
-    if h.session.file.path == .Some(wanted.clone()) {
+    if h.session.file.path is .Some(own) && is_same_file(own, wanted) {
         h.session.file.save(h.session.places, e, is_sure)?
         return
     }
