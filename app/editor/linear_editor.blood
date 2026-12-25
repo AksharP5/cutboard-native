@@ -157,6 +157,9 @@ pub fn linear_editor_pointer_up(mut e: Editor, mut p: Press, event: Pointer) -> 
     let is_elbow = line.elbowed
     let holds_focus = line.dragged_focus_point_binding.is_some()
     let is_hit = is_id(p.hit.element, line.element_id)
+    let is_placing = e.state.new_element.is_some() && (if e.find(e.state.multi_element) is .Some(i) { e.scene.elements[i].is_linear() } else { false })
+    // Placing goes on from the line as it was before the release, even when that finished it.
+    let placed: Option<model.LinearElementEditor> = if is_placing { .Some(line.clone()) } else { .None }
     let at = e.state.to_scene(event.x, event.y)
     if is_editing && e.state.new_element.is_none() && !holds_focus {
         if !p.box_selected && !is_hit {
@@ -188,23 +191,41 @@ pub fn linear_editor_pointer_up(mut e: Editor, mut p: Press, event: Pointer) -> 
         finalize_at(mut e, event, at, p.hit.arrow_label)
     }
     let is_finished = !holds_focus && is_hit && is_dragging
-    if e.state.new_element.is_none() { return is_finished }
-    let .Some(i) = e.find(e.state.multi_element) else { return is_finished }
-    if !e.scene.elements[i].is_linear() { return is_finished }
-    if std.mem.take(mut e.state.selected_linear_element) is .Some(now) {
-        let points = e.scene.elements[i].points
-        now.last_committed_point = .Some(points[points.len() - 1])
-        e.state.selected_linear_element = .Some(move now)
+    if placed is .Some(now) {
+        if e.scene.position(now.element_id) is .Some(i) {
+            let points = e.scene.elements[i].points
+            now.last_committed_point = .Some(points[points.len() - 1])
+            e.state.selected_linear_element = .Some(move now)
+        }
     }
     is_finished
 }
+
+/// The last point of the line that is drawn click by click.
+priv fn Editor.last_placed_point(e: Editor) -> Option<geo.Point> {
+    let i = e.find(e.state.multi_element)?
+    let points = e.scene.elements[i].points
+    if points.len() > 0 { .Some(points[points.len() - 1]) } else { .None }
+}
+
+/// Tells two points apart, and is too little to matter for anything else.
+priv const LOOSE: f64 = 1e-10
 
 /// `maybeHandleArrowPointlikeDrag`: a modifier changed under a still pointer while an end is placed or dragged.
 pub fn linear_modifiers_changed(mut e: Editor, mods: Mods) {
     let .Some(at) = e.pointers.coords else { return }
     if e.state.selected_linear_element.is_none() { return }
     let labels: Vec<u64> = []
+    let placed = e.last_placed_point()
     let _ = shape.maybe_handle_arrow_pointlike_drag(mut e.scene, mut e.state, pointer_input(at, mods), mut labels)
+    // Upstream knows the last placed point by its object, and this gave it a new one: from here on the point counts as
+    // not placed yet, even where it ends up in the same spot.
+    if placed != e.last_placed_point() {
+        if std.mem.take(mut e.state.selected_linear_element) is .Some(line) {
+            if line.last_committed_point is .Some(p) { line.last_committed_point = .Some(geo.pt(p.x + LOOSE, p.y)) }
+            e.state.selected_linear_element = .Some(move line)
+        }
+    }
     shape.wrap_arrow_labels(mut e.scene, labels, mut e.fonts)
 }
 

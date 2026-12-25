@@ -140,7 +140,8 @@ export class Recorder {
       editingGroup: s.editingGroupId,
       line: line ? { id: line.elementId, isEditing: line.isEditing } : null,
       box: box ? [box.x, box.y, box.width, box.height] : null,
-      newElement: s.newElement?.id,
+      // What a sketch turns into is shown before it is in the scene.
+      newElement: s.newElement ? this.names.get(s.newElement.id) ?? "preview" : null,
       resizingElement: s.resizingElement?.id,
       multiElement: s.multiElement?.id,
       editingText: s.editingTextElement?.id,

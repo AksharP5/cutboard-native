@@ -19,6 +19,7 @@ import type { AppState } from "../../types";
 const { h } = window;
 const out = process.env.REPLAY_OUT!;
 const suite = process.env.REPLAY_UPSTREAM!;
+const file = suite.split("/").at(-1);
 const only = process.env.REPLAY_CASE;
 
 /** Tools and settings that a host page forces on the editor, which this one does not have, and what React batches. */
@@ -29,7 +30,9 @@ const PATCHABLE = [
   "selectedElementIds", "previousSelectedElementIds", "selectedGroupIds", "editingGroupId", "croppingElementId", "editingFrame",
   "activeLockedId", "scrollX", "scrollY", "zoom", "gridSize", "gridStep", "gridModeEnabled", "objectsSnapModeEnabled",
   "viewModeEnabled", "zenModeEnabled", "penMode", "penDetected", "showHints", "theme", "boxSelectionMode", "inputDevice",
-  "bindingPreference", "currentItemRoundness", "currentItemBackgroundColor", "currentItemStrokeColor", "preferredSelectionTool",
+  "bindingPreference", "isBindingEnabled", "isMidpointSnappingEnabled", "currentItemArrowType", "currentItemStartArrowhead",
+  "currentItemEndArrowhead", "currentItemStrokeVariability", "currentItemStrokeWidthKey", "currentItemRoundness",
+  "currentItemBackgroundColor", "currentItemStrokeColor", "preferredSelectionTool",
   "width", "height", "offsetLeft", "offsetTop", "activeTool",
 ] as const satisfies readonly (keyof AppState)[];
 
@@ -217,6 +220,6 @@ await import(`../${suite}.test.tsx`);
 
 afterEach(finish);
 afterAll(() => {
-  writeFileSync(`${out}/${suite}.json`, `${JSON.stringify(recorded)}\n`);
-  writeFileSync(`${out}/${suite}.missing.json`, JSON.stringify([...missing]));
+  writeFileSync(`${out}/${file}.json`, `${JSON.stringify(recorded)}\n`);
+  writeFileSync(`${out}/${file}.missing.json`, JSON.stringify([...missing]));
 });
