@@ -99,6 +99,21 @@ jobs:
           name: cutboard-windows-x86_64
           path: kit/cutboard-*.zip
           retention-days: 7
+      - uses: actions/checkout@v4
+        with:
+          path: source
+      - name: Use it on the runner's desktop
+        timeout-minutes: 8
+        shell: pwsh
+        run: |
+          $program = (Get-ChildItem kit/cutboard-*-windows-x86_64/cutboard.exe).FullName
+          python source/scripts/e2e/systems.py $program --shots shots
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shots-windows
+          path: shots
+          retention-days: 7
   macos:
     runs-on: macos-15
     steps:
@@ -113,4 +128,16 @@ jobs:
         with:
           name: cutboard-macos-arm64
           path: dist/*
+          retention-days: 7
+      - name: Use it on the runner's desktop
+        timeout-minutes: 8
+        run: |
+          hdiutil attach -quiet -nobrowse -mountpoint "$RUNNER_TEMP/image" dist/*.dmg
+          cp -R "$RUNNER_TEMP/image/Cutboard.app" /Applications/
+          python3 scripts/e2e/systems.py /Applications/Cutboard.app/Contents/MacOS/cutboard --shots shots
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shots-macos
+          path: shots
           retention-days: 7
