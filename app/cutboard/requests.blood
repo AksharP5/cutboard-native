@@ -63,6 +63,7 @@ fn Desk.on_dialog(mut d: Desk, mut app: platform.App, move answer: platform.Dial
     if answer.paths.len() > 0 { if std.path.parent_view(answer.paths[0]) is .Some(folder) { d.folder = folder.to_owned() } }
     match asked {
         .Files { id, purpose } => {
+            if answer.paths.is_empty() { d.given_up = .None }
             if purpose is .Scene && answer.paths.len() > 0 {
                 // Opened here rather than by the editor, together with its file.
                 d.send(mut app, .Reply(.Files { id, purpose, files: [] }))
@@ -77,11 +78,10 @@ fn Desk.on_dialog(mut d: Desk, mut app: platform.App, move answer: platform.Dial
     }
 }
 
-/// Files are read first; text can go straight to the editor. Some programs give the paths of files as text.
+/// Files are read first; text can go straight to the editor.
 fn Desk.on_drop(mut d: Desk, mut app: platform.App, move drop: platform.Drop) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, platform.Sdl } {
     let given = editor.Drop { x: drop.x, y: drop.y, mods: mods_of(app.mods()), text: drop.text.clone() }
-    let paths = if drop.files.is_empty() { paths_in(drop.text) } else { drop.files.clone() }
-    if paths.is_empty() { d.send(mut app, .Drop(move given)) } else { d.jobs.push(.ReadDropped { drop: move given, paths }) }
+    if drop.files.is_empty() { d.send(mut app, .Drop(move given)) } else { d.jobs.push(.ReadDropped { drop: move given, paths: drop.files.clone() }) }
 }
 
 /// What a job came to.
@@ -100,15 +100,4 @@ pub fn Desk.take_answer(mut d: Desk, mut app: platform.App, move answer: Answer)
     }
     if move event is .Some(e) { d.send(mut app, move e) }
     if opens is .Some(path) { d.open_drawing(path) }
-}
-
-/// The files that a dropped text names, if it is nothing but whole paths or `file:` addresses.
-fn paths_in(text: str) -> Vec<str> {
-    let out: Vec<str> = []
-    for line in text.split("\n") {
-        let word = line.trim()
-        if word == "" { continue }
-        if std.text.lower(word).starts_with("file:") { out.append_move(platform.paths_from_uri_list(word)) } else if std.path.is_abs(word) { out.push(word) } else { return [] }
-    }
-    out
 }

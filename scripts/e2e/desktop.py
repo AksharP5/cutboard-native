@@ -250,7 +250,7 @@ class Desktop:
             f"output HEADLESS-1 mode --custom {width}x{height}@{refresh}Hz scale {scale}\n"
             "default_border none\nfocus_follows_mouse no\nxwayland disable\n"
         )
-        keep = {k: os.environ[k] for k in ("PATH", "LANG", "LIBGL_ALWAYS_SOFTWARE") if k in os.environ}
+        keep = {k: os.environ[k] for k in ("PATH", "LANG", "LIBGL_ALWAYS_SOFTWARE", "LD_LIBRARY_PATH") if k in os.environ}
         self.env = keep | {
             "HOME": str(self.home), "XDG_RUNTIME_DIR": str(self.folder), "XDG_CONFIG_HOME": str(self.home / "config"),
             "XDG_DATA_HOME": str(self.home / "data"), "XDG_STATE_HOME": str(self.home / "state"), "XDG_CACHE_HOME": str(self.home / "cache"),

@@ -1,0 +1,355 @@
+"""Opens, saves and closes drawings in the real program, and shares them with other programs, without losing anything.
+
+    python3 scripts/e2e/documents.py [PROGRAM] [--shots FOLDER] [--only NAME]
+
+Runs on a private desktop (see desktop.py). Says what each step came to, and fails when any did.
+"""
+
+import json
+import signal
+import sys
+import time
+from pathlib import Path
+from urllib.parse import quote
+
+from program import Steps, drop, png
+
+QUESTION_IS_THERE = 0.35
+
+
+def box(name, x=0, y=0, **more):
+    return {"id": name, "type": "rectangle", "x": x, "y": y, "width": 200, "height": 100, "seed": 3, "version": 1, "versionNonce": 1} | more
+
+
+def write(path, *elements, **more):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"type": "excalidraw", "version": 2, "source": "test", "elements": list(elements), "appState": {}, "files": {}} | more))
+    return path
+
+
+def ids(path):
+    return [e["id"] for e in json.loads(path.read_text())["elements"] if not e.get("isDeleted")]
+
+
+def draw(s, x=400, y=600):
+    s.hands.key("r")
+    s.hands.drag((x, y), (x + 120, y + 80))
+    s.hands.key("Escape")
+
+
+def untitled(d):
+    return d.home / "data/cutboard/Untitled.excalidraw"
+
+
+def cli(d, program, *words):
+    done = d.run(program, *words)
+    assert done.returncode == 0, (words, done.stdout, done.stderr)
+    return done.stdout
+
+
+def close(d, title=None):
+    d.run("swaymsg", f'[title="^{title}"] kill' if title else "[app_id=.*] kill")
+
+
+def keeps_itself(d, start):
+    """The untitled drawing is saved without being asked, and is there the next time."""
+    first = start()
+    assert d.title() == "Untitled - Cutboard", d.title()
+    draw(first)
+    d.wait_for(lambda: untitled(d).exists() and len(ids(untitled(d))) == 1, "saved Untitled")
+    draw(first, 700)
+    assert first.quit() == 0
+    assert len(ids(untitled(d))) == 2
+    again = start()
+    draw(again, 1000)
+    assert again.quit() == 0
+    assert len(ids(untitled(d))) == 3
+
+
+def named(d, start):
+    """Ctrl+S in the untitled drawing asks for a name; the next untitled one is empty again."""
+    s = start()
+    draw(s)
+    d.choose(d.home / "named")
+    s.path = d.home / "named.excalidraw"
+    assert len(s.save()) == 1
+    assert d.title() == "named.excalidraw - Cutboard", d.title()
+    assert s.quit() == 0
+    second = start()
+    assert d.title() == "Untitled - Cutboard"
+    assert second.quit() == 0
+    assert not untitled(d).exists() or ids(untitled(d)) == []
+
+
+def closing(d, start):
+    """Cancel, don't save and save, when there is unsaved work."""
+    path = write(d.home / "work here/plan.excalidraw", box("a"))
+    s = start(path)
+    s.path = path
+    draw(s)
+    d.wait_for(lambda: d.title() == "plan.excalidraw (unsaved) - Cutboard", "unsaved title")
+    close(d)
+    time.sleep(QUESTION_IS_THERE)
+    s.shot("unsaved")
+    s.hands.key("Escape")
+    time.sleep(0.3)
+    assert s.program.poll() is None
+    close(d)
+    time.sleep(QUESTION_IS_THERE)
+    s.hands.key("Enter")
+    assert s.program.wait(10) == 0
+    assert len(ids(path)) == 2
+    s = start(path)
+    draw(s, 800)
+    close(d)
+    time.sleep(QUESTION_IS_THERE)
+    s.hands.key("shift+Tab")
+    s.hands.key("Enter")
+    assert s.program.wait(10) == 0
+    assert len(ids(path)) == 2
+    s = start(path)
+    assert d.title() == "plan.excalidraw - Cutboard", "what was thrown away came back"
+    assert s.quit() == 0
+
+
+def recovers(d, start):
+    """What was not saved when the program died is there again, and the file is as it was."""
+    path = write(d.home / "crash.excalidraw", box("a"))
+    before = path.read_bytes()
+    s = start(path)
+    draw(s)
+    time.sleep(2.5)
+    s.program.kill()
+    s.program.wait(5)
+    assert path.read_bytes() == before
+    s = start(path)
+    s.path = path
+    s.shot("recovered")
+    assert d.title() == "crash.excalidraw (unsaved) - Cutboard", d.title()
+    assert len(s.save()) == 2
+
+
+def ended_by_system(d, start):
+    path = write(d.home / "logout.excalidraw", box("a"))
+    s = start(path)
+    draw(s)
+    s.program.send_signal(signal.SIGTERM)
+    assert s.program.wait(5) == 0
+    assert ids(path) == ["a"]
+    s = start(path)
+    assert d.title() == "logout.excalidraw (unsaved) - Cutboard", d.title()
+
+
+def conflict(d, start):
+    """Another program writes the file while there is unsaved work here: neither is lost without asking."""
+    path = write(d.home / "shared.excalidraw", box("a"))
+    s = start(path)
+    draw(s)
+    time.sleep(1.1)
+    write(path, box("theirs"), box("other", 300))
+    s.hands.key("ctrl+s")
+    time.sleep(QUESTION_IS_THERE)
+    s.shot("file-changed")
+    s.hands.key("Escape")
+    time.sleep(0.3)
+    assert ids(path) == ["theirs", "other"]
+    assert "(unsaved)" in d.title()
+    s.hands.key("ctrl+s")
+    time.sleep(QUESTION_IS_THERE)
+    s.hands.key("Tab")
+    s.hands.key("Enter")
+    d.wait_for(lambda: len(ids(path)) == 2 and "a" in ids(path), "our drawing in the file")
+    kept = [ids(p) for p in (d.home / "state").rglob("*.excalidraw")]
+    assert ["theirs", "other"] in kept, kept
+
+
+def changed_outside(d, start):
+    """Without unsaved work the window shows what another program wrote, once it is used again."""
+    path = write(d.home / "shared.excalidraw", box("a"))
+    s = start(path)
+    s.path = path
+    d.start(sys.executable, Path(__file__).with_name("drag_source.py"), "text", "nothing")
+    d.wait_for(lambda: len(d.windows()) == 2, "other window")
+    time.sleep(1.1)
+    write(path, box("theirs"), box("other", 300))
+    close(d, "source")
+    time.sleep(0.6)
+    draw(s)
+    assert len(s.save()) == 3
+
+
+def two_windows(d, start):
+    """Each file has a window; a second start with the same file brings its window to the front."""
+    a, b = write(d.home / "a.excalidraw", box("a")), write(d.home / "b.excalidraw", box("b"))
+    one = start(a)
+    two = start(b)
+    d.wait_for(lambda: len(d.windows()) == 2, "two windows")
+    focused = lambda: next((w["name"] for w in d.windows() if w["focused"]), "")
+    assert focused().startswith("b."), focused()
+    done = d.run(one.program.args[0], a)
+    assert done.returncode == 0, done
+    time.sleep(0.3)
+    assert len(d.windows()) == 2
+    # Sway has a window ask for attention instead of giving it the focus when nobody clicked.
+    assert focused().startswith("a.") or any(w["urgent"] for w in d.windows() if w["name"].startswith("a.")), d.windows()
+    assert one.program.poll() is None and two.program.poll() is None
+
+
+def opens_other(d, start):
+    """Ctrl+O in a window with unsaved work: cancel keeps it, and going on replaces it."""
+    a, b = write(d.home / "a.excalidraw", box("a")), write(d.home / "b.excalidraw", box("b"))
+    s = start(a)
+    draw(s)
+    d.choose(b)
+    s.hands.key("ctrl+o")
+    time.sleep(0.8)
+    s.shot("open-over-unsaved")
+    s.hands.key("Escape")
+    time.sleep(0.5)
+    assert d.title() == "a.excalidraw (unsaved) - Cutboard", d.title()
+    s.hands.key("ctrl+o")
+    time.sleep(QUESTION_IS_THERE)
+    s.hands.click(1108, 424)
+    d.wait_for(lambda: d.title() == "b.excalidraw - Cutboard", "the other drawing")
+    assert ids(a) == ["a"]
+
+
+def commands(d, start):
+    """Commands of a script reach the window and its unsaved drawing, as steps to undo."""
+    path = write(d.home / "agent.excalidraw", box("a"))
+    s = start(path)
+    s.path = path
+    program = s.program.args[0]
+    draw(s)
+    seen = json.loads(cli(d, program, "--file", path, "--json", "scene"))
+    assert len(seen["elements"]) == 2, seen
+    cli(d, program, "--file", path, "text", '{"text":"From a script","x":120,"y":140}')
+    time.sleep(0.3)
+    s.shot("command")
+    s.hands.key("ctrl+z")
+    assert len(s.save()) == 2
+    s.hands.key("ctrl+shift+z")
+    assert sorted(e["type"] for e in s.save()) == ["rectangle", "rectangle", "text"]
+    page = "\n".join(json.dumps({"jsonrpc": "2.0", "id": i, "method": m, "params": p}) for i, (m, p) in enumerate([
+        ("initialize", {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}),
+        ("tools/call", {"name": "create_elements", "arguments": {"elements": [{"type": "ellipse", "x": 400, "y": 100, "width": 90, "height": 90}]}}),
+    ]))
+    done = d.run(program, "--file", path, "mcp", input=page + "\n")
+    assert done.returncode == 0 and '"isError":true' not in done.stdout, (done.stdout, done.stderr)
+    assert "ellipse" in [e["type"] for e in s.save()]
+
+
+def links(d, start):
+    path = write(d.home / "with a space.excalidraw", box("here", 5000, 5000), box("not here"))
+    s = start("file://" + quote(str(path)))
+    assert d.title() == "with a space.excalidraw - Cutboard", d.title()
+    assert s.quit() == 0
+
+
+def settings(d, start):
+    """The size of the window, the theme and the styles are the same the next time."""
+    s = start(write(d.home / "one.excalidraw"))
+    d.run("swaymsg", "[title=Cutboard] floating enable, resize set 1100 700, move position 100 100")
+    time.sleep(0.4)
+    s.hands.move(600, 500)
+    s.hands.key("shift+alt+d")
+    s.hands.key("q")
+    time.sleep(0.3)
+    s.shot("dark")
+    assert s.quit() == 0
+    kept = json.loads((d.home / "config/cutboard/settings.json").read_text())
+    assert (kept["windowWidth"], kept["windowHeight"]) == (1100, 700), kept
+    assert kept["themeChoice"] == "dark" and kept["currentItemStrokeColor"], kept
+    s = start(write(d.home / "two.excalidraw"))
+    picture = s.shot("dark-again")
+    assert max(picture.pixel(800, 700)) < 60, picture.pixel(800, 700)
+
+
+def old_drawings(d, start):
+    """The drawing and the settings of the Cutboard before this one are copied, and their files stay as they were."""
+    old = d.home / "data/cutboard-native"
+    write(old / "Untitled.excalidraw", box("old", 100, 100))
+    (old / "preferences").mkdir()
+    (old / "preferences/app-state.json").write_text('{"version":1,"appState":{"theme":"dark","currentItemStrokeColor":"#e03131"}}')
+    (old / "library").mkdir()
+    (old / "library/library.excalidrawlib").write_text('{"type":"excalidrawlib","version":2,"source":"x","libraryItems":[{"id":"i","status":"unpublished","created":1,"elements":[' + json.dumps(box("item")) + "]}]}")
+    before = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in old.rglob("*") if p.is_file()}
+    s = start()
+    draw(s, 900)
+    time.sleep(0.5)
+    s.shot("old-drawing")
+    assert s.quit() == 0
+    assert {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in old.rglob("*") if p.is_file()} == before
+    [first, second] = json.loads(untitled(d).read_text())["elements"]
+    assert first["id"] == "old" and second["strokeColor"] == "#e03131", (first["id"], second["strokeColor"])
+
+
+def no_permission(d, start):
+    """A file that can't be written: says so, keeps the work, and the file."""
+    path = write(d.home / "locked/plan.excalidraw", box("a"))
+    s = start(path)
+    draw(s)
+    path.parent.chmod(0o500)
+    path.chmod(0o400)
+    s.hands.key("ctrl+s")
+    time.sleep(0.6)
+    s.shot("no-permission")
+    assert "(unsaved)" in d.title(), d.title()
+    path.parent.chmod(0o700)
+    assert ids(path) == ["a"]
+
+
+def unreadable(d, start):
+    """A file that is no drawing says so, and is never written to."""
+    path = d.home / "broken.excalidraw"
+    path.write_text("{ this is no drawing")
+    s = start(path)
+    s.shot("unreadable")
+    s.hands.key("Escape")
+    draw(s)
+    time.sleep(1)
+    assert path.read_text() == "{ this is no drawing"
+
+
+def picture_with_scene(d, start):
+    """Saving a drawing that came out of a picture must not replace the picture."""
+    drawing = write(d.home / "scene.excalidraw", box("a")).read_bytes()
+    path = d.home / "scene.png"
+    path.write_bytes(png(20, 20, (255, 0, 0), {"application/vnd.excalidraw+json": drawing}))
+    before = path.read_bytes()
+    s = start(path)
+    draw(s)
+    s.shot("picture-with-scene")
+    s.path = d.home / "from picture.excalidraw"
+    d.choose(s.path)
+    assert len(s.save()) == 2
+    assert path.read_bytes() == before
+
+
+def library(d, start):
+    """A library file that is opened adds to the library, which all drawings share and which stays."""
+    path = d.home / "shapes.excalidrawlib"
+    item = {"id": "i", "status": "published", "created": 1, "elements": [box("item")]}
+    path.write_text(json.dumps({"type": "excalidrawlib", "version": 2, "source": "x", "libraryItems": [item]}))
+    s = start(write(d.home / "one.excalidraw"))
+    drop(s, "uris", path)
+    s.shot("library-asks")
+    s.hands.key("Enter")
+    kept = d.home / "data/cutboard/library.excalidrawlib"
+    d.wait_for(lambda: kept.exists() and len(json.loads(kept.read_text())["libraryItems"]) == 1, "item in the library")
+
+
+def main():
+    steps = Steps(__doc__)
+    for name, do in [
+        ("untitled keeps itself", keeps_itself), ("naming the untitled one", named), ("closing", closing), ("recovers", recovers),
+        ("ended by the system", ended_by_system), ("conflict", conflict), ("changed outside", changed_outside), ("two windows", two_windows),
+        ("opens another", opens_other), ("commands", commands), ("links", links), ("settings", settings), ("old drawings", old_drawings),
+        ("no permission", no_permission), ("unreadable", unreadable), ("picture with a scene", picture_with_scene), ("library", library),
+    ]:
+        steps.run(name, do)
+    steps.end()
+
+
+if __name__ == "__main__":
+    main()

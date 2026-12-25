@@ -37,7 +37,9 @@ fn Desk.show_drawing(mut d: Desk, path: Option<str>) -> Shown needs { std.sys.Fs
 /// Opens another drawing in this window, after asking about unsaved work.
 fn Desk.open_drawing(mut d: Desk, path: str) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, platform.Sdl } {
     let wanted = (try service.whole_path(path)).ok() ?? path
-    if d.host.session.file.path == .Some(wanted.clone()) { d.window.raise() } else { d.leave_for(.Open { path: wanted }) }
+    let is_given_up = std.mem.take(mut d.given_up) == .Some(d.drawing)
+    if d.host.session.file.path == .Some(wanted.clone()) { return d.window.raise() }
+    if is_given_up { d.go_on(.Open { path: wanted }, true) } else { d.leave_for(.Open { path: wanted }) }
 }
 
 /// Goes on with `plan` once nothing can get lost.
@@ -77,7 +79,10 @@ fn Desk.take_choice(mut d: Desk, mut app: platform.App) needs { std.sys.Fs, std.
             }
             .No => {}
         }
-        .Replacing { id } => d.send(mut app, .Reply(.Confirmed { id, is_confirmed: choice is .Yes }))
+        .Replacing { id } => {
+            d.given_up = if choice is .Yes { .Some(d.drawing) } else { .None }
+            d.send(mut app, .Reply(.Confirmed { id, is_confirmed: choice is .Yes }))
+        }
         .Overwriting { id } => {
             if !(choice is .Yes) {
                 d.plan = .None

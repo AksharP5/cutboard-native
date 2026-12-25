@@ -1,69 +1,20 @@
 """Draws with a real mouse and keyboard in the real program, saves, opens the file again and compares.
 
-    python3 scripts/e2e/draw.py [PROGRAM] [--shots FOLDER]
+    python3 scripts/e2e/draw.py [PROGRAM] [--shots FOLDER] [--only NAME]
 
 Runs on a private desktop (see desktop.py). Says what each step came to, and fails when any did.
 """
 
-import argparse
 import json
 import os
-import struct
-import sys
+import subprocess
 import time
-import traceback
-import zlib
 from pathlib import Path
 
-from desktop import RIGHT, Desktop
+from desktop import RIGHT
+from program import Steps, drop, near, png
 
-PROGRAM = Path(__file__).resolve().parents[2] / "build/cutboard"
 SHAPES = {"r": "rectangle", "d": "diamond", "o": "ellipse", "a": "arrow", "l": "line"}
-
-
-def png(width, height, color):
-    def chunk(kind, body):
-        return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
-
-    rows = (b"\0" + bytes(color) * width) * height
-    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
-
-
-class Session:
-    """The program with one drawing, and what the person does to it."""
-
-    def __init__(self, desktop, program, shots, *arguments):
-        self.desktop, self.hands, self.shots = desktop, desktop.hands, shots
-        self.program = desktop.start(program, *arguments)
-        desktop.wait_for(desktop.windows, "window")
-        time.sleep(0.6)
-        self.hands.move(800, 500)
-
-    def shot(self, name):
-        path = self.shots / f"{name}.png"
-        return self.desktop.shot(path)
-
-    def quit(self):
-        self.desktop.run("swaymsg", "[app_id=.*] kill")
-        return self.program.wait(10)
-
-    def save(self, path=None):
-        """Ctrl+S; the first time a dialog asks for the path. Returns the elements in the file."""
-        if path:
-            self.path = path
-            self.desktop.choose(path)
-        before = self.path.stat().st_mtime_ns if self.path.exists() else 0
-        self.hands.key("ctrl+s")
-        self.desktop.wait_for(lambda: self.path.exists() and self.path.stat().st_mtime_ns != before, f"new {self.path.name}")
-        self.desktop.wait_for(lambda: "(unsaved)" not in self.desktop.title(), "saved title")
-        return self.read()
-
-    def read(self):
-        return [e for e in json.loads(self.path.read_text())["elements"] if not e.get("isDeleted")]
-
-
-def near(got, want, off=1.5):
-    return all(abs(g - w) <= off for g, w in zip(got, want, strict=True))
 
 
 def draw_everything(s):
@@ -177,34 +128,24 @@ def paste_picture(s):
     assert s.shot("pasted-picture").pixel(700, 500) == (25, 113, 194)
 
 
-def drop(s, kind, *things):
-    """Drags things out of another window, which floats at the top left, to the middle of this one."""
-    d = s.desktop
-    source = d.start(sys.executable, Path(__file__).with_name("drag_source.py"), kind, *things)
-    d.wait_for(lambda: any(w["name"] == "source" for w in d.windows()), "window to drag from")
-    d.run("swaymsg", "[title=source] floating enable, move position 20 300")
-    time.sleep(0.5)
-    s.shot("before-drop")
-    s.hands.drag((100, 400), (300, 450), (900, 500), steps=20)
-    time.sleep(0.8)
-    source.terminate()
-    source.wait(5)
-
-
-def drop_picture(s):
+def drop_picture(s, kind="uris"):
     picture = s.desktop.home / "dropped.png"
     picture.write_bytes(png(120, 90, (47, 158, 68)))
-    drop(s, "files", picture)
+    drop(s, kind, picture)
     [e] = s.save(s.desktop.home / "drop.excalidraw")
     assert e["type"] == "image" and near((e["width"], e["height"]), (120, 90)), e
     assert s.shot("dropped-picture").pixel(900, 500) == (47, 158, 68)
+
+
+def drop_from_gtk(s):
+    drop_picture(s, "files")
 
 
 def drop_drawing(s):
     path = s.desktop.home / "other one.excalidraw"
     box = {"id": "a", "type": "rectangle", "x": 0, "y": 0, "width": 200, "height": 100, "seed": 3, "version": 1, "versionNonce": 1}
     path.write_text(json.dumps({"type": "excalidraw", "version": 2, "source": "test", "elements": [box], "appState": {}, "files": {}}))
-    drop(s, "files", path)
+    drop(s, "uris", path)
     s.desktop.wait_for(lambda: s.desktop.title().startswith("other one"), "title of the dropped drawing")
 
 
@@ -228,62 +169,39 @@ def context_menu(s):
     h.key("Escape")
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("program", nargs="?", default=PROGRAM, type=Path)
-    parser.add_argument("--shots", type=Path, help="where to keep screenshots")
-    parser.add_argument("--only", help="part of the name of the steps to run")
-    options = parser.parse_args()
-    program, failed = options.program.resolve(), []
+def everything(_, start):
+    first = start()
+    draw_everything(first)
+    assert first.quit() == 0
+    second = start(first.path)
+    second.path = first.path
+    assert second.desktop.title().startswith("everything"), second.desktop.title()
+    open_again(second, first.read())
+    assert second.quit() == 0
 
-    def step(name, do):
-        if options.only and options.only not in name:
-            return
-        with Desktop() as desktop:
-            shots = options.shots or desktop.folder
-            shots.mkdir(parents=True, exist_ok=True)
-            try:
-                do(desktop, shots)
-                print(f"ok    {name}")
-            except Exception:
-                failed.append(name)
-                print(f"FAIL  {name}\n{traceback.format_exc()}")
-                desktop.run("grim", shots / f"failed-{name.replace(' ', '-')}.png")
-                for each in desktop.programs:
-                    print(desktop.output(each)[-2000:])
-            sys.stdout.flush()
 
-    def alone(do):
-        def run(desktop, shots):
-            session = Session(desktop, program, shots)
-            do(session)
-            assert session.program.poll() is None, "it ended"
+def alone(do):
+    def run(_, start):
+        session = start()
+        do(session)
+        assert session.program.poll() is None, "it ended"
 
-        return run
-
-    def everything(desktop, shots):
-        first = Session(desktop, program, shots)
-        draw_everything(first)
-        assert first.quit() == 0
-        path = first.path
-        second = Session(desktop, program, shots, path)
-        second.path = path
-        assert desktop.title().startswith("everything"), desktop.title()
-        open_again(second, first.read())
-        assert second.quit() == 0
-
-    step("draw everything", everything)
-    step("undo and redo", alone(undo_all))
-    step("move with the mouse", alone(move_with_mouse))
-    step("copy and paste", alone(copy_and_paste))
-    step("paste a picture", alone(paste_picture))
-    step("drop a picture", alone(drop_picture))
-    step("drop a drawing", alone(drop_drawing))
-    step("cursors", alone(cursors))
-    step("context menu", alone(context_menu))
-    return 1 if failed else 0
+    return run
 
 
 if __name__ == "__main__":
-    os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")
-    sys.exit(main())
+    steps = Steps(__doc__)
+    steps.run("draw everything", everything)
+    steps.run("undo and redo", alone(undo_all))
+    steps.run("move with the mouse", alone(move_with_mouse))
+    steps.run("copy and paste", alone(copy_and_paste))
+    steps.run("paste a picture", alone(paste_picture))
+    steps.run("drop a picture", alone(drop_picture))
+    steps.run("drop a drawing", alone(drop_drawing))
+    if "libSDL3" in subprocess.run(["ldd", steps.program], capture_output=True, text=True).stdout and "LD_LIBRARY_PATH" not in os.environ:
+        print("skip  drop from a GTK program: that needs the SDL of a release, see packaging/linux/sdl-file-drop.patch")
+    else:
+        steps.run("drop from a GTK program", alone(drop_from_gtk))
+    steps.run("cursors", alone(cursors))
+    steps.run("context menu", alone(context_menu))
+    steps.end()
