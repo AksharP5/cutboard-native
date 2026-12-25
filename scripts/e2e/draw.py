@@ -406,6 +406,40 @@ def input_method(s):
     assert text["text"] == "a 日本語", text["text"]
 
 
+def first_text_of_a_script(d, start):
+    """Text is as wide as its font the first time too: pasted into one program and typed into the other, neither of which had
+    a font for it yet."""
+    words = ["ไทยไทยไทย", "ខ្មែរ", "አማርኛ"]
+    kept = []
+    for i, word in enumerate(words):
+        d.env["HOME"], d.env["XDG_DATA_HOME"], d.env["XDG_CACHE_HOME"] = (str(d.home / f"{i}{part}") for part in ("", "/data", "/cache"))
+        typed = start()
+        typed.hands.key("t")
+        typed.hands.click(600, 430)
+        writer = InputMethod(d.display)
+        d.wait_for(writer.is_wanted, "caret that the input method hears of")
+        writer.write(text=word)
+        typed.hands.key("ctrl+a")
+        typed.hands.key("ctrl+c")
+        typed.hands.key("Escape")
+        [first] = typed.save(d.home / f"typed{i}.excalidraw")
+        d.env["HOME"], d.env["XDG_DATA_HOME"], d.env["XDG_CACHE_HOME"] = (str(d.home / f"{i}b{part}") for part in ("", "/data", "/cache"))
+        pasted = start()
+        pasted.hands.key("ctrl+v")
+        time.sleep(1)
+        pasted.hands.move(800, 700)
+        pasted.hands.key("ctrl+v")
+        time.sleep(0.5)
+        pasted.shot(f"first-text-{i}")
+        both = pasted.save(d.home / f"pasted{i}.excalidraw")
+        assert [e["text"] for e in both] == [word, word], [e["text"] for e in both]
+        kept.append((word, first["width"], *(e["width"] for e in both)))
+        assert pasted.program.terminate() is None and typed.program.terminate() is None
+        pasted.program.wait(10), typed.program.wait(10)
+    print("      " + ", ".join(f"{word} {typed:.3f}" for word, typed, *_ in kept))
+    assert all(max(widths) - min(widths) < 0.001 for _, *widths in kept), kept
+
+
 def web_page(d, start):
     """An embedded page is live: a click in its middle activates it, and the next ones and the keys are its own."""
     page = "<body style='margin:0;background:#d3f9d8'><input id=i autofocus style='position:absolute;left:20px;top:20px;width:200px' oninput=\"document.body.style.background='#ffd43b'\">"
@@ -457,6 +491,7 @@ if __name__ == "__main__":
     steps.run("selecting text", alone(selecting_text))
     steps.run("labels", alone(labels))
     steps.run("input method", alone(input_method))
+    steps.run("first text of a script", first_text_of_a_script)
     steps.run("undo and redo", alone(undo_all))
     steps.run("move with the mouse", alone(move_with_mouse))
     steps.run("copy and paste", alone(copy_and_paste))

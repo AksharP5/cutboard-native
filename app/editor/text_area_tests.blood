@@ -22,12 +22,13 @@ fn open_recorded(c: std.json.Cursor) -> Editor needs { std.sys.Fs } fails { std.
     text.x = 300.0
     text.y = 260.0
     if width > 0.0 { text.width = width }
-    let elements: Vec<model.Element> = [move text]
+    let elements: Vec<model.Element> = []
     if box > 0.0 {
         let around = model.Element { id: "box", ty: .Rectangle, x: 300.0, y: 200.0, width: box, height: 180.0, index: .Some("a0") }
         around.bound_elements = .Some([model.BoundElement { ty: .Text, id: "text" }])
-        elements.insert(0, move around)
+        elements.push(move around)
     }
+    elements.push(move text)
     let e = Editor.new(model.Scene.new(move elements), model.AppState { width: 1200.0, height: 800.0, zen_mode_enabled: true, zoom: if zoom == 0.0 { 1.0 } else { zoom } }, move fonts)
     e.ui.panels = SidePanels { styles: .None }
     start_event(mut e, 0.0)
@@ -108,7 +109,7 @@ fn state_of(e: Editor) -> str {
 }
 
 /// Replays the recorded cases whose names have `kind` in them.
-fn check_recorded(kind: str) fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+fn check_recorded(kind: str) needs { std.test.Asserts } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     provide { std.sys.SystemFs } {
         let source = std.sys.Fs.read_text("app/editor/fixtures/text_area.json")?
         let cases = std.json.Cursor.new(source)
@@ -140,7 +141,7 @@ fn check_recorded(kind: str) fails { std.sys.IoError, std.Malformed, std.json.Ba
                 let trouble = if now != want { "$now, not $want" } else if e.scene.elements[i].text != shown { "wraps as ${e.scene.elements[i].text}, not $shown" } else if (e.scene.elements[i].width - width).abs() > 0.01 { "is ${e.scene.elements[i].width} wide, not $width" } else { "" }
                 if trouble != "" {
                     failed += 1
-                    wrong.push("\n$name.$n ${step.raw()}: $before -> $trouble")
+                    wrong.push("\n$name.$n ${step.raw()?}: $before -> $trouble")
                     break
                 }
             }
