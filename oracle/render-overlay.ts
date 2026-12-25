@@ -87,6 +87,10 @@ export function overlayCases(width: number, height: number): Case[] {
     const e = m.shape("arrow", { ...PLAIN, x: -90, y: -40, width: 170, height: 80, points: [[0, 0], [170, 80]] });
     return { selected: [e.id], line: { id: e.id, midPoint: [-5, 0] } };
   });
+  add("turned arrow with a label", 8, (m) => {
+    const e = m.labelled("arrow", { ...PLAIN, x: -60, y: -60, width: 130, height: 90, angle: 0.7, elbowed: false, roundness: null, points: [[0, 0], [0, 90], [130, 90]] });
+    return { selected: [e.id, box(m, 60, -90).id] };
+  });
   add("elbow arrow", 8, (m) => {
     const e = m.shape("arrow", {
       ...PLAIN, x: -90, y: -40, width: 170, height: 80, elbowed: true, roundness: null, points: [[0, 0], [80, 0], [80, 80], [170, 80]],

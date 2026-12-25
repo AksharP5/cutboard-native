@@ -8,7 +8,7 @@ struct NarrowButton { is_open: Option<bool> = .None, disabled: bool = false, sho
 /// `compact-action-button`, and the buttons of actions beside it.
 fn narrow_button(mut p: Parts, mut ui: widget.Ui, name: str, icon: widget.Icon, b: NarrowButton = NarrowButton {}) -> bool {
     let t = ui.theme
-    let base = widget.Look { ink: t.on_surface, fill: if b.is_open == .Some(true) { t.surface_primary_container } else { t.mobile_action_button_bg }, opacity: if b.disabled { 0.3 } else { 1.0 } }
+    let base = widget.Look { ink: if b.disabled { t.on_surface.fade(0.3) } else { t.on_surface }, fill: if b.is_open == .Some(true) { t.surface_primary_container } else { t.mobile_action_button_bg } }
     let look = widget.Style { base, focus: .Some(widget.Look { ring: t.focus_highlight, ring_width: 2.0, ..base }), radii: raster.Radii.all(8.0) }
     let is_clicked = ui.control(widget.Box { name: name.clone(), w: .Px(32.0), h: .Px(32.0), justify: .Center, style: .Some(look) }, widget.Control { disabled: b.disabled, opens: b.is_open }) { ui => ui.icon(icon, size: 16.0) }
     if b.is_open != .Some(true) { ui.tooltip(if b.shortcut.is_empty() { name.clone() } else { "$name — ${p.keys(b.shortcut)}" }, delay: TITLE_DELAY) }
@@ -22,11 +22,15 @@ priv fn popup_button(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui, popu
         if narrow_button(mut p, mut ui, name, icon, NarrowButton { is_open: .Some(is_open) }) {
             is_open = !is_open
             e.state.open_popup = if is_open { .Some(popup) } else { .None }
+            p.rings_first = is_open && popup is .CompactStrokeStyles | .CompactTextProperties
         }
         if is_open {
             let device = p.device
             properties_popover(device, mut ui, ui.last(), name) { ui =>
+                let theme = ui.theme
+                if theme.is_dark { ui.theme.surface_high = theme.surface_mid }
                 ui.column(gap: 8.0) { ui => body(mut p, mut e, mut ui) }
+                ui.theme = theme
                 if ui.shortcut("Escape", widget.Mods {}) { e.state.open_popup = .None }
             }
         }
@@ -128,6 +132,7 @@ priv fn Styles.shape_and_text(s: Styles, mut p: Parts, mut e: editor.Editor, mut
     if x.arrow_type {
         let icon = match s.values.arrow_type ?? .Sharp { .Elbow => widget.Icon.ElbowArrow, .Round => widget.Icon.RoundArrow, .Sharp => widget.Icon.SharpArrow }
         popup_button(mut p, mut e, mut ui, .CompactArrowProperties, p.t("labels.arrowtypes"), icon) { p, e, ui =>
+            let s = Styles { has_edges: true, ..Styles.of(p, mut e) }
             s.arrowheads(mut p, mut e, mut ui)
             s.arrow_type(mut p, mut e, mut ui)
         }

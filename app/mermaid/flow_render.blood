@@ -112,7 +112,8 @@ priv fn draw_node_body(view: NodeView) -> str {
     draw_shape(view.shape, view.w, view.h, "$SHAPE_ATTRS${view.style.shape}", "$LINE_ATTRS${view.style.line}")
 }
 
-priv fn draw_node(view: NodeView, c: CNode, classes: str, id: str) -> str {
+/// `picture` is the node without its text.
+priv fn draw_node(view: NodeView, c: CNode, picture: str, classes: str, id: str) -> str {
     let node = view.node
     let pictured = !node.img.is_empty() || !node.icon.is_empty()
     let color = if !pictured && shape_filled(view.shape) { ink_fill(view.style) } else { "" }
@@ -125,7 +126,7 @@ priv fn draw_node(view: NodeView, c: CNode, classes: str, id: str) -> str {
         text = "<a class=\"internal-link\"$href data-href=\"$target\">$text</a>"
     }
     let tip = if node.tooltip.is_empty() { "" } else { "<title>${esc_text(node.tooltip)}</title>" }
-    let body = "$tip${draw_node_body(view)}$text"
+    let body = "$tip$picture$text"
     if !node.link.is_empty() { body = linked(body, node.link, if node.link_target.is_empty() { "" } else { " target=\"${esc(node.link_target)}\"" }) }
     "<g class=\"pele-node pele-shape-${view.shape}$classes\" data-id=\"$id\" transform=\"translate(${num(c.x)},${num(c.y)})\">$body</g>"
 }
@@ -209,7 +210,7 @@ fn render_flowchart(db: FlowDb, config: Conf, look: Look, swimlane: bool) -> Dra
         let left = c.x - c.w / 2.0
         let top = c.y - c.h / 2.0
         if !c.is_group {
-            nodes_out.push(draw_node(view, c, classes, id))
+            nodes_out.push(draw_node(view, c, draw_node_body(view), classes, id))
             continue
         }
         let painted = paints(view.style.shape)

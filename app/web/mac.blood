@@ -1,0 +1,323 @@
+/// `WKWebView`s over the canvas on macOS. Each is inside a view of our own, which is cut where the interface is and lets the pointer through where the page doesn't take it.
+/// Everything is found at run time, so WebKit is loaded with the first page and no program links it.
+namespace web
+
+/// The methods below, by address.
+priv extern service MacHook {
+    @c_symbol("web_mac_hit")
+    fn hit() -> std.ffi.CFn<fn(u64, u64, f64, f64) -> u64>;
+    @c_symbol("web_mac_said")
+    fn said() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> ()>;
+    @c_symbol("web_mac_action")
+    fn action() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64) -> ()>;
+    @c_symbol("web_mac_response")
+    fn response() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64) -> ()>;
+    @c_symbol("web_mac_crashed")
+    fn crashed() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>;
+    @c_symbol("web_mac_new_window")
+    fn new_window() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64, u64) -> u64>;
+    @c_symbol("web_mac_files")
+    fn files() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64, u64) -> ()>;
+    @c_symbol("web_mac_capture")
+    fn capture() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64, u64, u64) -> ()>;
+}
+
+/// `RTLD_DEFAULT`
+priv const ANYWHERE: u64 = 0xffff_ffff_ffff_fffe
+
+/// Calls the C function called `name` on macOS, and does nothing elsewhere.
+priv fn mac(name: std.ffi.CStr, a: u64 = 0, b: u64 = 0, c: u64 = 0, d: u64 = 0, e: u64 = 0) -> u64 needs { Native, Library, std.Unsafe } {
+    if !(std.os.target() is .MacOs) { return 0 }
+    let at = Native.dlsym(ANYWHERE, name)
+    if at == 0 { 0 } else { Library.call(at, a, b, c, d, e, 0, 0, 0) }
+}
+
+/// `[object selector: a : b ...]`, for arguments and answers that are words.
+priv fn send(object: u64, selector: std.ffi.CStr, a: u64 = 0, b: u64 = 0, c: u64 = 0, d: u64 = 0) -> u64 needs { Native, Library, std.Unsafe } {
+    if !(std.os.target() is .MacOs) { return 0 }
+    if object == 0 { return 0 }
+    Library.call(Native.dlsym(ANYWHERE, c"objc_msgSend"), object, mac(c"sel_registerName", selector.as_ptr()), a, b, c, d, 0, 0)
+}
+
+/// The same with up to four `CGFloat`s after an object. Structures of them go the same way on Apple silicon.
+priv fn send_floats(object: u64, selector: std.ffi.CStr, a: u64, x: f64, y: f64, w: f64 = 0.0, h: f64 = 0.0) -> u64 needs { Native, Library, std.Unsafe } {
+    if !(std.os.target() is .MacOs) { return 0 }
+    if object == 0 { return 0 }
+    Library.call_floats(Native.dlsym(ANYWHERE, c"objc_msgSend"), object, mac(c"sel_registerName", selector.as_ptr()), a, x, y, w, h)
+}
+
+/// For a `BOOL`, whose upper bits are noise.
+priv fn is_yes(word: u64) -> bool { word & 0xff != 0 }
+
+priv fn class_called(name: std.ffi.CStr) -> u64 needs { Native, Library, std.Unsafe } { mac(c"objc_getClass", name.as_ptr()) }
+
+priv fn responds(object: u64, selector: std.ffi.CStr) -> bool needs { Native, Library, std.Unsafe } {
+    is_yes(send(object, c"respondsToSelector:", mac(c"sel_registerName", selector.as_ptr())))
+}
+
+/// An `NSString` that the current pool frees.
+priv fn ns_string(s: str) -> u64 needs { Native, Library, std.Unsafe } {
+    provide { std.mem.Arena } { send(class_called(c"NSString"), c"stringWithUTF8String:", c_text(s).as_ptr()) }
+}
+
+priv fn ns_text(string: u64) -> str needs { Native, Library, std.Unsafe } { text_at(send(string, c"UTF8String")) }
+
+/// Our classes keep the address of the `Post` in a variable of this name.
+priv const POST_VARIABLE: std.ffi.CStr = c"post"
+
+/// Makes a class with `POST_VARIABLE`, or gives the one that is there already. `methods` are a selector, a type encoding and an address each.
+priv fn make_class(name: std.ffi.CStr, parent: std.ffi.CStr, methods: [(std.ffi.CStr, std.ffi.CStr, u64)]) -> u64 needs { Native, Library, std.Unsafe } {
+    let known = class_called(name)
+    if known != 0 { return known }
+    let class = mac(c"objc_allocateClassPair", class_called(parent), name.as_ptr())
+    // The size of a word, and its alignment as a power of two.
+    let _ = mac(c"class_addIvar", class, POST_VARIABLE.as_ptr(), 8, 3, c"Q".as_ptr())
+    for (selector, encoding, at) in methods { let _ = mac(c"class_addMethod", class, mac(c"sel_registerName", selector.as_ptr()), at, encoding.as_ptr()) }
+    let _ = mac(c"objc_registerClassPair", class)
+    class
+}
+
+priv fn post_place(object: u64) -> u64 needs { Native, Library, std.Unsafe } {
+    let variable = mac(c"class_getInstanceVariable", mac(c"object_getClass", object), POST_VARIABLE.as_ptr())
+    object + mac(c"ivar_getOffset", variable)
+}
+
+priv fn post_of(object: u64) -> u64 needs { Native, Library, std.Unsafe } { if mac(c"object_getClass", object) == 0 { 0 } else { read_word(post_place(object)) } }
+
+fn Overlay.mac_start(mut o: Overlay, data: str) -> Option<str> needs { Native, Library, MacHook, std.Unsafe } {
+    if !(std.os.target() is .MacOs) { return .None }
+    // RTLD_LAZY | RTLD_GLOBAL
+    if Native.dlopen(c"/System/Library/Frameworks/WebKit.framework/WebKit", 9) == 0 || class_called(c"WKContentWorld") == 0 {
+        return .Some("Web pages need macOS 11 or newer.")
+    }
+    let pool = mac(c"objc_autoreleasePoolPush")
+    let config = send(class_called(c"WKWebViewConfiguration"), c"new")
+    let store = class_called(c"WKWebsiteDataStore")
+    // The default one belongs to this app, not to Safari.
+    let _ = send(config, c"setWebsiteDataStore:", if data == "" { send(store, c"nonPersistentDataStore") } else { send(store, c"defaultDataStore") })
+    // Whether a page starts by itself is its own address's choice, as in a browser that the person has clicked in.
+    let _ = send(config, c"setMediaTypesRequiringUserActionForPlayback:", 0)
+    let preferences = send(config, c"preferences")
+    if responds(preferences, c"setElementFullscreenEnabled:") { let _ = send(preferences, c"setElementFullscreenEnabled:", 1) }
+    let _ = send(preferences, c"setJavaScriptCanOpenWindowsAutomatically:", 0)
+
+    let delegate = make_class(c"CutboardPagesDelegate", c"NSObject", [
+        (c"userContentController:didReceiveScriptMessage:", c"v@:@@", MacHook.said().raw())
+        (c"webView:decidePolicyForNavigationAction:decisionHandler:", c"v@:@@@?", MacHook.action().raw())
+        (c"webView:decidePolicyForNavigationResponse:decisionHandler:", c"v@:@@@?", MacHook.response().raw())
+        (c"webViewWebContentProcessDidTerminate:", c"v@:@", MacHook.crashed().raw())
+        (c"webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:", c"@@:@@@@", MacHook.new_window().raw())
+        (c"webView:runOpenPanelWithParameters:initiatedByFrame:completionHandler:", c"v@:@@@@?", MacHook.files().raw())
+        (c"webView:requestMediaCapturePermissionForOrigin:initiatedByFrame:type:decisionHandler:", c"v@:@@@q@?", MacHook.capture().raw())
+    ])
+    o.delegate = send(delegate, c"new")
+    write_word(post_place(o.delegate), o.post)
+    o.world = send(send(class_called(c"WKContentWorld"), c"worldWithName:", ns_string("canvas")), c"retain")
+
+    let content = send(config, c"userContentController")
+    let _ = send(content, c"addScriptMessageHandler:contentWorld:name:", o.delegate, o.world, ns_string("say"))
+    // WKUserScriptInjectionTimeAtDocumentEnd, and only in the outer document.
+    let script = send(send(class_called(c"WKUserScript"), c"alloc"), c"initWithSource:injectionTime:forMainFrameOnly:inContentWorld:", ns_string(page_script()), 1, 1, o.world)
+    let _ = send(content, c"addUserScript:", script)
+    let _ = send(script, c"release")
+    o.maker = config
+    let _ = mac(c"objc_autoreleasePoolPop", pool)
+    .None
+}
+
+fn Overlay.mac_open(mut o: Overlay, page: u32) needs { Native, Library, MacHook, std.Unsafe } {
+    if !(std.os.target() is .MacOs) { return }
+    let class = make_class(c"CutboardPageHolder", c"NSView", [(c"hitTest:", c"@@:{CGPoint=dd}", MacHook.hit().raw())])
+    let holder = send(class, c"new")
+    write_word(post_place(holder), o.post)
+    let _ = send(holder, c"setWantsLayer:", 1)
+    let _ = send(holder, c"setHidden:", 1)
+    // NSViewMinYMargin: the holder stays where it is from the top while the window is resized.
+    let _ = send(holder, c"setAutoresizingMask:", 8)
+    let _ = send_floats(holder, c"setFrameSize:", 0, 100.0, 100.0)
+
+    let view = send_floats(send(class_called(c"WKWebView"), c"alloc"), c"initWithFrame:configuration:", o.maker, 0.0, 0.0, 100.0, 100.0)
+    let _ = send(view, c"setValue:forKey:", send(class_called(c"NSNumber"), c"numberWithBool:", 0), ns_string("drawsBackground"))
+    // NSViewWidthSizable | NSViewHeightSizable
+    let _ = send(view, c"setAutoresizingMask:", 18)
+    let _ = send(view, c"setNavigationDelegate:", o.delegate)
+    let _ = send(view, c"setUIDelegate:", o.delegate)
+    // Only for tests. WKWebView has no public way to be silent.
+    if o.muted && responds(view, c"_setPageMuted:") { let _ = send(view, c"_setPageMuted:", 1) }
+    let _ = send(holder, c"addSubview:", view)
+    let _ = send(send(o.window, c"contentView"), c"addSubview:", holder)
+    let base = send(class_called(c"NSURL"), c"URLWithString:", ns_string(o.origin))
+    let _ = send(view, c"loadHTMLString:baseURL:", ns_string(page_html()), base)
+    o.leaves.push(Leaf { page, key: view, holder, view })
+}
+
+priv fn mac_run(leaf: Leaf, world: u64, script: str) needs { Native, Library, std.Unsafe } {
+    let _ = send(leaf.view, c"evaluateJavaScript:inFrame:inContentWorld:completionHandler:", ns_string(script), 0, world, 0)
+}
+
+priv fn mac_show(leaf: Leaf) needs { Native, Library, std.Unsafe } { let _ = send(leaf.holder, c"setHidden:", if leaf.is_shown { 0 } else { 1 }) }
+
+priv fn mac_focus(window: u64, leaf: Leaf, is_on: bool) needs { Native, Library, std.Unsafe } {
+    let _ = send(window, c"makeFirstResponder:", if is_on { leaf.view } else { send(window, c"contentView") })
+}
+
+/// The window has no Edit menu, which is what gives a web view these keys.
+priv fn mac_edit(symbol: u32, state: u32) needs { Native, Library, std.Unsafe } {
+    let has_command = state & 0x1000_0040 != 0
+    let has_shift = state & 1 != 0
+    if !has_command { return }
+    let action = match symbol {
+        0x61 | 0x41 => c"selectAll:"
+        0x63 | 0x43 => c"copy:"
+        0x76 | 0x56 => c"paste:"
+        0x78 | 0x58 => c"cut:"
+        0x7a | 0x5a => if has_shift { c"redo:" } else { c"undo:" }
+        _ => return
+    }
+    let _ = send(send(class_called(c"NSApplication"), c"sharedApplication"), c"sendAction:to:from:", mac(c"sel_registerName", action.as_ptr()))
+}
+
+/// The frame first, then what is cut out of it: the whole view is one piece when nothing covers it.
+priv fn mac_put(leaf: Leaf, put: Put, density: f64, height: f64) needs { Native, Library, std.Unsafe } {
+    if !(std.os.target() is .MacOs) { return }
+    let w = put.w.to_f64() / density
+    let h = put.h.to_f64() / density
+    let y = put.y.to_f64() / density
+    let is_flipped = is_yes(send(send(leaf.holder, c"superview"), c"isFlipped"))
+    let _ = send_floats(leaf.holder, c"setFrameSize:", 0, w, h)
+    let _ = send_floats(leaf.holder, c"setFrameOrigin:", 0, put.x.to_f64() / density, if is_flipped { y } else { height - y - h })
+    if (leaf.put is .Some(last)) && last.parts == put.parts { return }
+
+    let layer = send(leaf.holder, c"layer")
+    let is_whole = put.parts.len() == 1 && put.parts[0].w == put.w && put.parts[0].h == put.h
+    let transaction = class_called(c"CATransaction")
+    let _ = send(transaction, c"begin")
+    let _ = send(transaction, c"setDisableActions:", 1)
+    if is_whole {
+        let _ = send(layer, c"setMask:", 0)
+    } else {
+        let path = mac(c"CGPathCreateMutable")
+        let add = Native.dlsym(ANYWHERE, c"CGPathAddRect")
+        // Layers of a view that isn't flipped count from the bottom.
+        for r in put.parts {
+            let _ = Library.call_floats(add, path, 0, 0, r.x.to_f64() / density, (put.h - r.y - r.h).to_f64() / density, r.w.to_f64() / density, r.h.to_f64() / density)
+        }
+        let mask = send(class_called(c"CAShapeLayer"), c"layer")
+        let _ = send(mask, c"setPath:", path)
+        let _ = mac(c"CGPathRelease", path)
+        let _ = send(layer, c"setMask:", mask)
+    }
+    let _ = send(transaction, c"commit")
+}
+
+priv fn mac_close(leaf: Leaf) needs { Native, Library, std.Unsafe } {
+    let _ = send(leaf.view, c"stopLoading")
+    let _ = send(leaf.view, c"setNavigationDelegate:", 0)
+    let _ = send(leaf.view, c"setUIDelegate:", 0)
+    let _ = send(leaf.holder, c"removeFromSuperview")
+    let _ = send(leaf.view, c"removeFromSuperview")
+    let _ = send(leaf.view, c"release")
+    let _ = send(leaf.holder, c"release")
+}
+
+priv fn mac_end(o: Overlay) needs { Native, Library, std.Unsafe } {
+    let content = send(o.maker, c"userContentController")
+    let _ = send(content, c"removeAllUserScripts")
+    let _ = send(content, c"removeAllScriptMessageHandlers")
+    let _ = send(o.delegate, c"release")
+    let _ = send(o.maker, c"release")
+    let _ = send(o.world, c"release")
+}
+
+/// `hitTest:` of the holder. A press that a page takes also gives it the keyboard.
+@c_fn("web_mac_hit")
+priv fn on_hit(holder: u64, _selector: u64, x: f64, y: f64) -> u64 {
+    if !(std.os.target() is .MacOs) { return 0 }
+    provide { std.Unsafe } {
+        provide { Native, Library, platform.Sdl } {
+            let post = post_of(holder)
+            let found: Option<Gate> = .None
+            if std.hot.try_box_take<Post>(post) is .Some(box) {
+                if (box.gates.find_index({ g => g.holder == holder })) is .Some(k) { found = .Some(box.gates[k].clone()) }
+                std.hot.box_put(post, move box)
+            }
+            let .Some(gate) = found else { return 0 }
+            if is_yes(send(holder, c"isHidden")) { return 0 }
+            let is_flipped = is_yes(send(send(holder, c"superview"), c"isFlipped"))
+            let from_top = if is_flipped { y } else { gate.height - y }
+            let at = geo.pt(x * gate.density - gate.put.x.to_f64(), from_top * gate.density - gate.put.y.to_f64())
+            if !gate.put.takes(at) { return 0 }
+            // NSEventTypeLeftMouseDown, RightMouseDown and OtherMouseDown
+            let event = send(send(class_called(c"NSApplication"), c"sharedApplication"), c"currentEvent")
+            if send(event, c"type") is 1 | 3 | 25 { post_call(post, .Pressed(gate.view)) }
+            let below = if is_flipped { at.y } else { gate.put.h.to_f64() - at.y }
+            send_floats(gate.view, c"hitTest:", 0, at.x / gate.density, below / gate.density)
+        }
+    }
+}
+
+@c_fn("web_mac_said")
+priv fn on_mac_said(this: u64, _selector: u64, _content: u64, message: u64) {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.Unsafe } {
+        provide { Native, Library, platform.Sdl } { post_call(post_of(this), .Said { key: send(message, c"webView"), words: ns_text(send(message, c"body")) }) }
+    }
+}
+
+/// Calls a block that takes one word.
+priv fn answer(block: u64, word: u64) needs { Native, Library, std.Unsafe } { let _ = Library.call(read_word(block + 16), block, word, 0, 0, 0, 0, 0, 0) }
+
+priv fn url_of_action(action: u64) -> str needs { Native, Library, std.Unsafe } { ns_text(send(send(send(action, c"request"), c"URL"), c"absoluteString")) }
+
+/// Pages go to other pages, the outer document goes nowhere, and nothing is downloaded. Links that want a window of their own go on to `on_mac_new_window`.
+@c_fn("web_mac_action")
+priv fn on_mac_action(_this: u64, _selector: u64, _view: u64, action: u64, block: u64) {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.Unsafe } {
+        provide { Native, Library } {
+            let url = url_of_action(action)
+            let frame = send(action, c"targetFrame")
+            let is_download = responds(action, c"shouldPerformDownload") && is_yes(send(action, c"shouldPerformDownload"))
+            let may = if frame != 0 && is_yes(send(frame, c"isMainFrame")) { is_ours(url) } else { may_go(url) }
+            answer(block, if may && !is_download { 1 } else { 0 })
+        }
+    }
+}
+
+@c_fn("web_mac_response")
+priv fn on_mac_response(_this: u64, _selector: u64, _view: u64, response: u64, block: u64) {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.Unsafe } { provide { Native, Library } { answer(block, if is_yes(send(response, c"canShowMIMEType")) { 1 } else { 0 }) } }
+}
+
+@c_fn("web_mac_crashed")
+priv fn on_mac_crashed(this: u64, _selector: u64, view: u64) {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.Unsafe } { provide { Native, Library, platform.Sdl } { post_call(post_of(this), .Crashed(view)) } }
+}
+
+/// WebKit only asks after a click, because windows may not open by themselves.
+@c_fn("web_mac_new_window")
+priv fn on_mac_new_window(this: u64, _selector: u64, _view: u64, _config: u64, action: u64, _features: u64) -> u64 {
+    if !(std.os.target() is .MacOs) { return 0 }
+    provide { std.Unsafe } {
+        provide { Native, Library, platform.Sdl } {
+            let url = url_of_action(action)
+            if is_web(url) { post_call(post_of(this), .Link(url)) }
+        }
+    }
+    0
+}
+
+@c_fn("web_mac_files")
+priv fn on_mac_files(_this: u64, _selector: u64, _view: u64, _parameters: u64, _frame: u64, block: u64) {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.Unsafe } { provide { Native, Library } { answer(block, 0) } }
+}
+
+/// WKPermissionDecisionDeny
+@c_fn("web_mac_capture")
+priv fn on_mac_capture(_this: u64, _selector: u64, _view: u64, _origin: u64, _frame: u64, _kind: u64, block: u64) {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.Unsafe } { provide { Native, Library } { answer(block, 2) } }
+}
