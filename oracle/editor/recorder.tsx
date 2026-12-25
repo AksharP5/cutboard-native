@@ -624,7 +624,8 @@ export async function record({ name, setup, script, watch, inWorld }: Case) {
     h.history.clear();
     const initial = JSON.parse(JSON.stringify(h.elements));
     const before = recorder.begin();
-    const named = recorder.rename(initial);
+    // Files and copies know the elements by their own ids.
+    const named = inWorld ? initial : recorder.rename(initial);
     const patch = recorder.patch({ ...state, ...imageSizes() });
     await script(recorder);
     return {

@@ -409,8 +409,9 @@ fn replay_case(case: std.json.Cursor, words: std.json.Value, move fonts: typefac
     ("", (move e).close())
 }
 
-/// Plays the cases of `app/editor/fixtures/<suite>.json`.
-fn check_suite(suite: str)
+/// Plays the cases of `app/editor/fixtures/<suite>.json`. A suite that takes long is several tests, which run side by
+/// side: each of `parts` tests plays its own cases.
+fn check_suite(suite: str, part: u64 = 0, parts: u64 = 1)
     needs { std.sys.Fs, std.test.Asserts, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, std.json.Bad }
 {
     let text = std.sys.Fs.read_text("app/editor/fixtures/$suite.json")?
@@ -420,7 +421,10 @@ fn check_suite(suite: str)
     let count: u64 = 0
     let steps: u64 = 0
     let problems: Vec<str> = []
+    let at: u64 = 0
     while (cases.next_elem() ?? .None) is .Some(case) {
+        at += 1
+        if at % parts != part { continue }
         let (problem, back) = replay_case(case, words, move fonts, mut steps)
         fonts = move back
         count += 1
