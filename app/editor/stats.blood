@@ -1,0 +1,275 @@
+/// The stats panel: what it shows of the drawing and of the selection. Port of `components/Stats`. `chrome` draws it
+/// from `Editor.stats_panel()` and sends what the person does there as `Event.Stats` (`stats_input.blood`).
+namespace editor
+
+@derive(Copy, Eq, Show)
+pub enum StatsProperty { X, Y, Width, Height, Angle, ArcSweep, ArcStart, FontSize, GridStep }
+
+/// The parts that fold.
+@derive(Copy, Eq, Show)
+pub enum StatsSection { General, Element }
+
+pub struct StatsPanel {
+    /// `state.stats.panels` says which of the two sections are open.
+    pub shapes: u64
+    pub width: f64
+    pub height: f64
+    /// While the grid is on.
+    pub grid_step: Option<StatsField>
+    /// `.None` when nothing is selected, or a frame along with what is in it.
+    pub selection: Option<StatsSelection>
+}
+
+pub struct StatsSelection {
+    pub heading: StatsHeading
+    /// How many elements, shown when it is more than one.
+    pub count: u64
+    /// The size of the whole image, shown while it is cropped.
+    pub uncropped: Option<geo.Size>
+    /// The fields to show, in order. Both arc fields go on one row.
+    pub fields: Vec<StatsField>
+}
+
+@derive(Copy, Eq, Show)
+pub enum StatsHeading { None, Cropping, Element(model.ElementType), Group }
+
+@derive(Copy, Eq, Show)
+pub struct StatsField {
+    pub property: StatsProperty
+    /// `.None` for "Mixed".
+    pub value: Option<f64>
+}
+
+/// What a field shows and changes.
+struct StatsTarget {
+    property: StatsProperty
+    elements: Vec<str>
+    /// One element is selected, which is shown and changed by other rules than several.
+    is_single: bool
+    editing_group: Option<str>
+    groups: Set<str>
+    cropping: Option<str>
+}
+
+pub fn Editor.stats_panel(mut e: Editor) -> StatsPanel {
+    e.live.update(e.scene)
+    measure_scene(mut e)
+    StatsPanel {
+        shapes: e.live.positions.len()
+        width: e.stats.scene_size.width
+        height: e.stats.scene_size.height
+        grid_step: stats_field(mut e, .GridStep)
+        selection: stats_selection(mut e)
+    }
+}
+
+/// The size of everything drawn, worked out again when something changed.
+priv fn measure_scene(mut e: Editor) {
+    if e.stats.measured_at == .Some(e.scene.nonce) { return }
+    e.stats.measured_at = .Some(e.scene.nonce)
+    if e.live.positions.is_empty() {
+        e.stats.scene_size = geo.Size { width: 0.0, height: 0.0 }
+        return
+    }
+    let b = geo.Bounds.EMPTY
+    for i in e.live.positions {
+        let x = e.bounds.bounds(e.scene, i)
+        b = geo.Bounds { x1: geo.js.min(b.x1, x.x1), y1: geo.js.min(b.y1, x.y1), x2: geo.js.max(b.x2, x.x2), y2: geo.js.max(b.y2, x.y2) }
+    }
+    e.stats.scene_size = geo.Size {
+        width: geo.js.round(b.x2) - geo.js.round(b.x1)
+        height: geo.js.round(b.y2) - geo.js.round(b.y1)
+    }
+}
+
+priv fn stats_selection(mut e: Editor) -> Option<StatsSelection> {
+    let selected = e.selection()
+    if selected.is_empty() || shape.frame_and_children_selected_together(e.scene, selected) { return .None }
+    let is_single = selected.len() == 1
+    let first = e.scene.elements[selected[0]]
+    let is_cropping = is_single && e.state.cropping_element_id.is_some()
+    let heading: StatsHeading = if is_cropping {
+        .Cropping
+    } else if is_single {
+        .Element(first.ty)
+    } else if shape.elements_are_in_same_group(e.scene, selected) {
+        .Group
+    } else {
+        .None
+    }
+    let uncropped: Option<geo.Size> = .None
+    if is_cropping && first.ty is .Image {
+        let size = shape.get_uncropped_width_and_height(first)
+        uncropped = .Some(geo.Size { width: geo.round(size.width, 2.0), height: geo.round(size.height, 2.0) })
+    }
+    let fields: Vec<StatsField> = []
+    for property in [StatsProperty.X, .Y, .Width, .Height, .Angle, .ArcSweep, .ArcStart, .FontSize] {
+        if stats_field(mut e, property) is .Some(field) { fields.push(field) }
+    }
+    .Some(StatsSelection { heading, count: selected.len(), uncropped, fields: move fields })
+}
+
+/// `.None` when the field is not there or cannot be changed, and so isn't shown.
+priv fn stats_field(mut e: Editor, property: StatsProperty) -> Option<StatsField> {
+    let target = stats_target(mut e, property) ?? { return .None }
+    .Some(StatsField { property, value: stats_value(e, target) })
+}
+
+/// What a field would change now.
+fn stats_target(mut e: Editor, property: StatsProperty) -> Option<StatsTarget> {
+    let selected = e.selection()
+    let elements = match property {
+        .GridStep => { if e.state.grid_mode_enabled { [] } else { return .None } }
+        .Angle => angle_elements(e.scene, selected)
+        .FontSize => text_elements(e.scene, selected)
+        .ArcSweep | .ArcStart => {
+            if selected.len() != 1 || !(e.scene.elements[selected[0]].ty is .Ellipse) { return .None }
+            // Where a whole ellipse starts makes no difference.
+            if property is .ArcStart && !e.scene.elements[selected[0]].is_ellipse_arc() { return .None }
+            selected.clone()
+        }
+        .X | .Y | .Width | .Height => selected.clone()
+    }
+    if elements.is_empty() && !(property is .GridStep) { return .None }
+    .Some(StatsTarget {
+        property
+        elements: [e.scene.elements[i].id.clone() for i in elements]
+        is_single: selected.len() == 1
+        editing_group: e.state.editing_group_id.clone()
+        groups: e.state.selected_group_ids.clone()
+        cropping: e.state.cropping_element_id.clone()
+    })
+}
+
+/// What can be turned: no frames and, of several elements, none in groups.
+fn angle_elements(scene: model.Scene, selected: [u64]) -> Vec<u64> {
+    [i for i in selected if !scene.elements[i].is_frame_like() && (selected.len() == 1 || !shape.is_in_group(scene.elements[i]))]
+}
+
+/// `getApplicableTextElements`: the texts and labels, without those in groups when several elements are selected.
+priv fn text_elements(scene: model.Scene, selected: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in selected {
+        let x = scene.elements[i]
+        if selected.len() > 1 && shape.is_in_group(x) { continue }
+        if x.ty is .Text { out.push(i) } else if shape.bound_text_position_in_scene(scene, i) is .Some(t) { out.push(t) }
+    }
+    out
+}
+
+/// The number in the field, as `StatsField.value`.
+fn stats_value(e: Editor, target: StatsTarget) -> Option<f64> {
+    if target.property is .GridStep { return .Some(e.state.grid_step) }
+    let elements = found(e, target.elements)
+    if elements.is_empty() { return .None }
+    if target.is_single {
+        return if target.property is .FontSize { .Some(shown_font_size(e.scene, elements[0])) } else { single_value(e, target, elements[0]) }
+    }
+    let common: Option<f64> = .None
+    let values: Vec<f64> = match target.property {
+        .Angle => [shown_angle(e.scene.elements[i]) for i in elements]
+        .FontSize => [shown_font_size(e.scene, i) for i in elements]
+        _ => [unit_value(e.scene, unit, target.property) for unit in atomic_units(e.scene, elements, target)]
+    }
+    for v in values {
+        if common is .Some(c) { if c != v { return .None } }
+        common = .Some(v)
+    }
+    common
+}
+
+/// The elements with these ids that are still there.
+fn found(e: Editor, ids: [str]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for id in ids {
+        if e.scene.position(id) is .Some(i) { if !e.scene.elements[i].is_deleted { out.push(i) } }
+    }
+    out
+}
+
+fn first_found(e: Editor, target: StatsTarget) -> Option<u64> { if target.elements.is_empty() { .None } else { e.find(.Some(target.elements[0].clone())) } }
+
+priv fn single_value(e: Editor, target: StatsTarget, i: u64) -> Option<f64> {
+    let x = e.scene.elements[i]
+    if target.crops(x) {
+        let at = shape.get_flip_adjusted_crop_position(x) ?? geo.pt(0.0, 0.0)
+        let whole = shape.get_uncropped_width_and_height(x)
+        if x.crop is .Some(crop) {
+            match target.property {
+                .X => { return .Some(geo.round(at.x, 2.0)) }
+                .Y => { return .Some(geo.round(at.y, 2.0)) }
+                .Width => { return .Some(geo.round(crop.width * (whole.width / crop.natural_width), 2.0)) }
+                .Height => { return .Some(geo.round(crop.height * (whole.height / crop.natural_height), 2.0)) }
+                _ => {}
+            }
+        }
+    }
+    match target.property {
+        .X => .Some(geo.round(top_left(x).x, 2.0))
+        .Y => .Some(geo.round(top_left(x).y, 2.0))
+        .Width => .Some(geo.round(x.width, 2.0))
+        .Height => .Some(geo.round(x.height, 2.0))
+        .Angle => .Some(shown_angle(x))
+        .ArcSweep | .ArcStart => .Some(shown_arc(e, x, target.property))
+        .FontSize | .GridStep => .None
+    }
+}
+
+/// Whether the field is about the crop of this image rather than the element.
+fn StatsTarget.crops(t: StatsTarget, x: model.Element) -> bool {
+    is_id(t.cropping, x.id) && x.ty is .Image && x.crop.is_some()
+}
+
+/// Where the top left corner of an element is once it is turned.
+fn top_left(x: model.Element) -> geo.Point {
+    geo.point_rotate_rads(geo.pt(x.x, x.y), geo.pt(x.x + x.width / 2.0, x.y + x.height / 2.0), x.angle)
+}
+
+fn two_digits(value: f64) -> f64 { geo.js.round(value * 100.0) / 100.0 }
+
+priv fn shown_angle(x: model.Element) -> f64 { two_digits(geo.radians_to_degrees(x.angle) % 360.0) }
+
+priv fn shown_font_size(scene: model.Scene, text: u64) -> f64 {
+    geo.js.round(model.get_base_font_size(scene.elements[text], scene) * 10.0) / 10.0
+}
+
+/// `getAtomicUnits`: what is moved and sized as one, the selected groups and then every other element.
+fn atomic_units(scene: model.Scene, elements: [u64], target: StatsTarget) -> Vec<Vec<u64>> {
+    let groups: Vec<Vec<u64>> = []
+    let ids: Vec<str> = []
+    let alone: Vec<Vec<u64>> = []
+    for i in elements {
+        let .Some(id) = shape.get_selected_group_for_element(scene.elements[i], target.editing_group, target.groups) else {
+            alone.push([i])
+            continue
+        }
+        let k: u64 = 0
+        while k < ids.len() && ids[k] != id { k += 1 }
+        if k == ids.len() {
+            ids.push(id.to_owned())
+            groups.push([])
+        }
+        groups[k].push(i)
+    }
+    for unit in alone { groups.push(unit.clone()) }
+    groups
+}
+
+priv fn unit_value(scene: model.Scene, unit: [u64], property: StatsProperty) -> f64 {
+    if unit.len() > 1 {
+        let b = shape.get_common_bounds(scene, unit)
+        return two_digits(match property {
+            .X => b.x1
+            .Y => b.y1
+            .Width => b.x2 - b.x1
+            _ => b.y2 - b.y1
+        })
+    }
+    let x = scene.elements[unit[0]]
+    two_digits(match property {
+        .X => top_left(x).x
+        .Y => top_left(x).y
+        .Width => x.width
+        _ => x.height
+    })
+}
