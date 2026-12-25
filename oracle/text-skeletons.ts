@@ -1,6 +1,6 @@
 import { rng, writeFixture } from "./fixture";
 import { cut, type AnyElement } from "./shape-scene";
-import { withBrowserText } from "./text-metrics";
+import { nudge, withBrowserText } from "./text-metrics";
 import { brief, words } from "./text-scene";
 
 const { convertToExcalidrawElements } = await import("@excalidraw/element/transform");
@@ -79,7 +79,7 @@ const scene = (r: R, i: number): AnyElement[] => {
   const arrows = i % 4 === 3 ? [] : Array.from({ length: r.int(1, 4) }, (_, k) =>
     shapes.length > 1 && r.next() < 0.45 ? between(r, `a${k}`, shapes[0]!, r.pick(shapes.slice(1))) : arrow(r, `a${k}`, targets.map((e) => e.id), i % 10 === 0));
   const all = [...shapes, ...more, ...arrows];
-  if (r.next() < 0.4) all.sort(() => r.next() - 0.5);
+  if (r.next() < 0.4) r.shuffle(all);
   if (r.next() < 0.1) delete r.pick(all).id;
   if (r.next() < 0.05) all.push({ ...shape(r, "s0") });
   if (r.next() < 0.35) {
@@ -101,16 +101,29 @@ const suite = await withBrowserText(() => {
   return Array.from({ length: 300 }, (_, i) => {
     const skeletons = JSON.parse(JSON.stringify(scene(r, i)));
     const regenerateIds = r.next() < 0.6;
-    reseed(1);
+    const make = (by: number): AnyElement[] => {
+      nudge.by = by;
+      reseed(1);
+      return convertToExcalidrawElements(structuredClone(skeletons), { regenerateIds });
+    };
     try {
-      return { skeletons, regenerateIds, elements: convertToExcalidrawElements(structuredClone(skeletons), { regenerateIds }).map((e) => known(brief(e as AnyElement), skeletons)) };
+      const elements = make(0);
+      const versions = (list: AnyElement[]) => list.map((e) => e.version).join();
+      const isTied = [-0.001, 0.001].some((by) => versions(make(by)) !== versions(elements));
+      return { skeletons, regenerateIds, isTied, elements: elements.map((e) => known(brief(e), skeletons)) };
     } catch (error) {
       return { skeletons, regenerateIds, error: String(error).slice(0, 80) };
+    } finally {
+      nudge.by = 0;
     }
   });
 });
 // Upstream can't bind to a diamond without a size and fails; the port makes it.
-const scenes = suite.filter((s) => !s.error?.includes("no width or height"));
+const complete = suite.filter((s) => !s.error?.includes("no width or height"));
+// Whether an arrow at a text moved by a last digit, and counts as changed once more, hangs on the exact width of the text.
+const tied = complete.filter((s) => s.isTied);
+console.log(tied.length, "tied:", tied.map((s) => complete.indexOf(s)));
+const scenes = complete.filter((s) => !s.isTied).map(({ isTied: _, ...s }) => s);
 writeFixture("shape", "skeletons", scenes);
 const errors = scenes.filter((s) => "error" in s).map((s) => s.error);
 console.log(scenes.length, "scenes", errors.length, "refused", [...new Set(errors)]);

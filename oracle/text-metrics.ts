@@ -5,6 +5,9 @@ import { browserWidths, bundledFont } from "./typeface-browser";
 
 const FAMILIES = new Map<string, number>(Object.entries(FONT_FAMILY));
 
+/** Added to every known width, to see what hangs on less than the port can measure. */
+export const nudge = { by: 0 };
+
 const parse = (font: string) => {
   const [, size, name] = /^([\d.e+-]+)px "?([^,"]+)/.exec(font)!;
   return { size: Number(size), family: FAMILIES.get(name!) ?? FONT_FAMILY.Excalifont };
@@ -26,7 +29,7 @@ export async function withBrowserText<T>(make: () => T | Promise<T>): Promise<T>
         fonts.add(font);
         const key = `${font}\n${text}`;
         const width = known.get(key);
-        if (width !== undefined) return width;
+        if (width !== undefined) return width + nudge.by;
         const { size, family } = parse(font);
         missing.set(key, { font: bundledFont(family, size), text });
         return text.length * size * 0.5;

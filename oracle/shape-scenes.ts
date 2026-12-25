@@ -16,6 +16,7 @@ import { cut, elementMaker, short, slim, TYPES, type AnyElement } from "./shape-
 
 const r = rng(77123);
 console.error = () => {};
+Date.now = () => 1766620800000;
 const BINDABLE = ["rectangle", "stickynote", "diamond", "ellipse", "image", "embeddable", "iframe", "frame", "magicframe", "text"];
 const numbers = (x: unknown): (number | string)[] => {
   if (x === null || x === undefined) return [];
