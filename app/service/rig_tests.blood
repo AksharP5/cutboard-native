@@ -1,0 +1,108 @@
+/// A session for tests, in a folder of its own.
+namespace service
+
+/// The drawing and everything around it. `home` has the places, `now` goes on with every call.
+linear struct Rig { s: Session, e: editor.Editor, claim: Option<Claim>, home: str, now: f64 }
+
+fn new_home() -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let id = std.enc.hex_str(std.sys.Random.bytes(8) catch { _ => [0u8, 1].to_vec() })
+    let home = "/tmp/cutboard-service-$id"
+    std.sys.Fs.create_dir_mode(home, 0o700)?
+    home
+}
+
+fn rig(home: str) -> Rig needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fonts = typeface.Fonts.open("assets/fonts/bundled.ttc")?
+    Rig {
+        s: Session.new(Places.inside(home), "assets/fonts/bundled.ttc", 1), e: empty_editor(move fonts, 42, 1000.0), claim: .None, home: home.clone(), now: 1000.0
+    }
+}
+
+fn Rig.close(move r: Rig) needs { std.sys.Fs } {
+    let Rig { e, claim, .. } = move r
+    if move claim is .Some(held) { held.release() }
+    e.close().close()
+}
+
+/// Runs a test on a new untitled drawing, and removes everything of it afterwards.
+@inline
+fn on_a_rig(body: |mut Rig| -> () fails E) needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { E, std.sys.IoError } {
+    let home = new_home()?
+    defer { let _ = try std.sys.Fs.remove_tree(home) }
+    let r = rig(home)?
+    defer r.close()
+    body(mut r)?
+}
+
+/// Calls a command as a client. The parameters are JSON.
+fn Rig.ask(mut r: Rig, method: str, params: str = "{}", client: u64 = 1) -> std.json.Value needs { std.sys.Fs, std.tasks.Tasks, std.sys.Stdio } fails { Failure } {
+    r.attempt(method, params, client) catch {
+        Failure { code, message } => {
+            std.sys.Stdio.eprintln("$method $params: $code: $message")
+            fail Failure { code, message }
+        }
+    }
+}
+
+fn Rig.attempt(mut r: Rig, method: str, params: str, client: u64) -> std.json.Value needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
+    r.now += 1.0
+    let given = std.json.Value.parse(params) catch { _ => fail failure("TEST", "not JSON: $params") }
+    let text = r.s.call(mut r.e, Call { client, method: method.clone(), params: move given }, r.now)?
+    std.json.Value.parse(text) catch { _ => fail failure("TEST", "the answer is not JSON: $text") }
+}
+
+/// The code of the failure of a call, and empty when it worked.
+fn Rig.refused(mut r: Rig, method: str, params: str = "{}", client: u64 = 1) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+    let done = try r.attempt(method, params, client)
+    if done is .Err(why) { why.code.clone() } else { "" }
+}
+
+/// `a.0.b` in a JSON value, as text.
+fn at(v: std.json.Value, path: str) -> str {
+    let now = v.clone()
+    for part in path.split(".") {
+        let next: Option<std.json.Value> = if now.is_array() {
+            if now.at_view((try std.text.parse_u64(part)).ok() ?? 0) is .Some(x) { .Some(x.to_owned()) } else { .None }
+        } else if now.get_view(part) is .Some(x) { .Some(x.to_owned()) } else { .None }
+        now = next ?? return "nothing"
+    }
+    if now is .Str { value } { value.clone() } else { now.encode() }
+}
+
+/// The ids of the live elements, in order.
+fn Rig.live(r: Rig) -> str { std.text.join([x.id.clone() for x in r.e.scene.elements if !x.is_deleted], " ") }
+
+fn Rig.field(r: Rig, id: str, name: str) -> str {
+    let i = r.e.scene.position(id) ?? return "nothing"
+    at(std.json.Value.parse(element_json(r.e.scene.elements[i])) ?? std.json.Value.Null, name)
+}
+
+/// NaN when the element or the field is missing.
+fn Rig.number(r: Rig, id: str, name: str) -> f64 { (try std.num.parse_f64(r.field(id, name))).ok() ?? std.f64.NAN }
+
+/// The ids of the live elements inside a JSON list.
+fn Rig.quoted(r: Rig) -> str { std.text.join([std.json.Value.Str(x.id.clone()).encode() for x in r.e.scene.elements if !x.is_deleted], ",") }
+
+fn box_at(id: str, x: f64 = 0.0) -> str { "{\"id\":\"$id\",\"type\":\"rectangle\",\"x\":${x.to_i64()},\"y\":0,\"width\":100,\"height\":80}" }
+
+/// Opens a drawing in this rig, keeping its lock until the test ends.
+fn Rig.show(mut r: Rig, path: Option<str>) needs { std.sys.Fs } fails { Failure } {
+    let claim = r.s.open(mut r.e, path, r.now)?
+    let old = std.mem.replace<Option<Claim>>(mut r.claim, .Some(move claim))
+    if move old is .Some(left) { left.release() }
+}
+
+/// Lets time pass, as the window would.
+fn Rig.wait(mut r: Rig, ms: f64) needs { std.sys.Fs } {
+    let until = r.now + ms
+    while r.now < until {
+        let due = r.s.tick(mut r.e, r.now) ?? until
+        r.now = due.max(r.now + 1.0).min(until)
+    }
+    let _ = r.s.tick(mut r.e, r.now)
+}
+
+fn read(path: str) -> str needs { std.sys.Fs } { (try std.sys.Fs.read_text(path)).ok() ?? "" }
+
+/// A drawing in a file, with a field that Cutboard doesn't know.
+fn drawing(elements: str) -> str { "{\"type\":\"excalidraw\",\"version\":2,\"source\":\"test\",\"elements\":[$elements],\"appState\":{\"viewBackgroundColor\":\"#fffce8\"},\"files\":{},\"theirs\":{\"keep\":true}}" }

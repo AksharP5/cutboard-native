@@ -1,0 +1,56 @@
+/// `run_action`: the actions of the editor's menus and shortcuts, by name.
+namespace service
+
+priv fn run_action(mut s: Session, mut e: editor.Editor, client: u64, p: std.json.Value, now: f64, mut w: std.json.Writer)
+    needs { std.sys.Fs, std.tasks.Tasks } fails { Failure }
+{
+    let given = text_of_field(p, "name")
+    if texts_if(p, "expectedSelection") is .Some(ids) { refuse_other_selection(e, ids)? }
+    if given == "elementStats" {
+        e.state.stats.open = true
+        s.settle(mut e, now)
+        w.field_bool("applied", true)
+        return
+    }
+    let name = editor.ActionName.parse(given) ?? fail failure("NOT_FOUND", "Unknown action: $given. get_actions lists them.")
+    let data = p.get_view("data")
+    let params = if data is .Some(v) { v.to_owned() } else { std.json.Value.Null }
+    match name {
+        .Undo | .Redo => run_steer(mut s, mut e, client, name.id(), params, now, mut w)?
+        .Copy => write_copied(mut w, mut e, targets_of(e, .None, true)?)
+        .CopyText => w.field_str("text", shape.get_text_from_elements(e.scene, targets_of(e, .None, true)?))
+        .CopyElementLink => w.field_str("text", s.link_to(e, targets_of(e, .None, false)?)?.1)
+        .LinkToElement => {
+            s.start_link(mut e, now)?
+            w.field_bool("applied", true)
+        }
+        .Cut | .Paste => run_named(mut s, mut e, client, if name is .Cut { "cut" } else { "paste" }, params, now, mut w)?
+        .SaveToActiveFile | .SaveFileToDisk => run_named(mut s, mut e, client, "save", params, now, mut w)?
+        .LoadScene => run_named(mut s, mut e, client, "import_file", params, now, mut w)?
+        .AddToLibrary => run_named(mut s, mut e, client, "library_add", params, now, mut w)?
+        .CopyAsSvg | .CopyAsPng => {
+            let chosen = targets_of(e, .None, true)?
+            let ids: Option<Vec<str>> = if chosen.is_empty() { .None } else { .Some(ids_at(e, chosen)) }
+            write_export(mut s, mut e, if name is .CopyAsSvg { "svg" } else { "png" }, .None, ids, now, mut w)?
+        }
+        _ => {
+            s.refuse_while_typing(e)?
+            let action = action_with(name, if data is .Some(v) { .Some(v.to_owned()) } else { .None })?
+            if name is .Finalize { s.end_preview(mut e) } else { s.finish_interaction(mut e, now) }
+            w.field_bool("applied", s.perform(mut e, move action, now)?)
+        }
+    }
+}
+
+/// Carries out another command in place of an action.
+priv fn run_named(mut s: Session, mut e: editor.Editor, client: u64, method: str, params: std.json.Value, now: f64, mut w: std.json.Writer)
+    needs { std.sys.Fs, std.tasks.Tasks } fails { Failure }
+{
+    let at = s.commands.find(method) ?? fail unknown_method(method)
+    let p = s.commands.list[at].accept(params)?
+    if s.commands.list[at].effect is .Edits {
+        run_change(mut s, mut e, now, [Step { method: method.clone(), params: move p }], false, mut w)?
+    } else {
+        run_steer(mut s, mut e, client, method, p, now, mut w)?
+    }
+}

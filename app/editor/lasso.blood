@@ -88,10 +88,10 @@ priv fn lasso_selected(e: Editor, near: [u64], drawn: [geo.Point], around: geo.B
         if contains && !shape.bounds_contain_bounds(holds, shown) { continue }
         let is_enclosed = encloses(e, polygon, x, shown, clip, contains)
         if contains {
-            if is_enclosed && !path_crosses(e, path, x, clip) { enclosed.push(x.id.clone()) }
+            if is_enclosed && !path_crosses(e, path, i, clip) { enclosed.push(x.id.clone()) }
         } else if is_enclosed {
             enclosed.push(x.id.clone())
-        } else if path_crosses(e, path, x, clip) {
+        } else if path_crosses(e, path, i, clip) {
             crossed.push(x.id.clone())
         }
     }
@@ -174,10 +174,15 @@ priv fn clip_segment(s: geo.LineSegment, b: geo.Bounds) -> Option<geo.LineSegmen
 }
 
 /// `intersectionTest`: the loop crosses the element or its label where they show.
-priv fn path_crosses(e: Editor, path: [geo.Point], x: model.Element, clip: Option<geo.Bounds>) -> bool {
+priv fn path_crosses(e: Editor, path: [geo.Point], i: u64, clip: Option<geo.Bounds>) -> bool {
+    let x = e.scene.elements[i]
     let label: Option<model.Element> = if shape.get_bound_text_element(x, e.scene) is .Some(text) { .Some(label_in_place(x, text)) } else { .None }
+    // Most sides of the loop are nowhere near.
+    let reach = e.near.boxes[i]
+    if label is .Some(text) { reach = reach.union(shape.get_element_bounds(text, e.scene)) }
     for k in 0..path.len() {
         let side = geo.line_segment(path[k], path[(k + 1) % path.len()])
+        if !shape.do_bounds_intersect(geo.Bounds.of_points([side.a, side.b]), reach) { continue }
         if side_crosses(e, side, x, clip) { return true }
         if label is .Some(text) { if side_crosses(e, side, text, clip) { return true } }
     }
