@@ -6,7 +6,7 @@ import { loadImage } from "@napi-rs/canvas";
 import { FRAME_STYLE, toBrandedType } from "@excalidraw/common";
 import { z } from "zod";
 import { projectRoot } from "../agent/client";
-import { chromiumExecutable, chromiumScratchDirectory } from "../engine/chromium";
+import { chromiumExecutable, chromiumScratchDirectory } from "../oracle/chromium";
 import { drawFrameLabel, layoutFrameLabel } from "../engine/frame-labels";
 import { SceneHitTest } from "../engine/hit";
 import { frameLabelLayerId, renderLayers } from "../engine/render";

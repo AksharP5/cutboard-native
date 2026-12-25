@@ -31,6 +31,7 @@ const families = new Map<string, number>(Object.entries(FONT_FAMILY));
 
 try {
   cpSync(import.meta.dir, copy, { recursive: true });
+  cpSync(join(root, "app/mermaid/fixtures/corpus"), join(copy, "corpus"), { recursive: true });
   rmSync(join(copy, "run.ts"));
   rmSync(join(copy, isUpstream ? "replay.test.tsx" : "upstream.test.tsx"));
   // Kept between runs, so that most need no second round.
