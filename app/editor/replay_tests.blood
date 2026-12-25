@@ -189,6 +189,16 @@ fn expect(mut want: Expected, entry: std.json.Cursor) {
     if json_part(entry, "redo") is .Some(v) { want.redo = v.as_u64() ?? 0 }
 }
 
+/// Gives new elements the seeds they have in the recording: how rough a line looks decides where it is hit.
+fn take_seeds(mut e: Editor, names: Names, entry: std.json.Cursor) {
+    let .Some(seeds) = json_part(entry, "seeds") else { return }
+    while (seeds.next_field() ?? .None) is .Some(f) {
+        if e.scene.position(names.id(f.key_str() ?? "")) is .Some(i) { e.scene.elements[i].seed = json_u32(f.value) }
+    }
+}
+
+fn json_u32(c: std.json.Cursor) -> u32 { (c.as_u64() ?? 1).to_u32() }
+
 /// Equal up to rounding, with our ids renamed. What is missing on one side has to be null on the other.
 fn same_json(want: std.json.Cursor, got: std.json.Cursor, names: Names) -> bool {
     let kind = want.kind() ?? .Null
@@ -265,7 +275,7 @@ fn compare(mut e: Editor, names: Names, want: Expected) -> Vec<str> {
         fields.for_each { key, theirs =>
             if key != "id" {
                 let at = model.find_key(std.bytes.of_str(key), 0)
-                let mine = if at is .Some(k) { x.field_json(k) } else { "null" }
+                let mine = if at is .Some(k) && model.key_belongs(k, x.ty) { x.field_json(k) } else { "null" }
                 if !same_text(theirs, mine, names) {
                     let close = has_slack(x.ty, key) && std.f64.abs(num_in(theirs) - num_in(mine)) < 0.01
                     if !close { out.push("$name.$key: $mine instead of $theirs") }
@@ -329,7 +339,10 @@ fn replay_case(case: std.json.Cursor, move fonts: typeface.Fonts, mut steps: u64
         let failure = play(mut e, mut p, mut names, step)
         if failure != "" { return ("step $n: $failure", (move e).close()) }
         name_all(e, mut names)
-        if (after.next_elem() ?? .None) is .Some(entry) { expect(mut want, entry) }
+        if (after.next_elem() ?? .None) is .Some(entry) {
+            expect(mut want, entry)
+            take_seeds(mut e, names, entry)
+        }
         let differences = compare(mut e, names, want)
         if differences.len() > 0 {
             return ("step $n ${raw_text(step)}\n    ${std.text.join(differences, "\n    ")}", (move e).close())

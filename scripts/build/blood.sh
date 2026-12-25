@@ -1,5 +1,6 @@
 #!/bin/bash
-# blood.sh: installs the pinned Blood toolchain under ~/.blood, for machines that have none, such as CI.
+# blood.sh: installs the pinned Blood toolchain under ~/.blood and fetches the packages in package.lock,
+# for machines that have neither, such as CI.
 . "$(dirname "$0")/common.sh"
 
 case $(uname -s)-$(uname -m) in
@@ -22,3 +23,4 @@ fi
 mkdir -p "$HOME_DIR/bin"
 [ -e "$HOME_DIR/bin/blood" ] || ln -s ../default/blood "$HOME_DIR/bin/blood"
 "$HOME_DIR/bin/blood" --version
+"$HOME_DIR/bin/blood" pkg fetch

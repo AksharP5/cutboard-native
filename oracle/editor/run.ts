@@ -1,7 +1,7 @@
 /**
  * Records what the real `App` does with the scripts in `suites/`:
  * `bun --tsconfig-override=oracle/tsconfig.json oracle/editor/run.ts [suite...]`,
- * or with what upstream's own tests do to it: `run.ts --upstream regressionTests move`.
+ * or with what upstream's own tests do to it: `run.ts --upstream regressionTests element/flowchart`.
  *
  * It needs a copy of upstream at the pinned commit with its dependencies installed (`pnpm install`), since the
  * submodule has none. `EXCALIDRAW_APP` says where. The scripts are copied into its tests while they run.
@@ -41,7 +41,7 @@ try {
     // What upstream's tests assert may fail in this setting, which is of no interest here.
     if (isUpstream) for (let i = 0; i < suites.length; i += 4) await Promise.all(suites.slice(i, i + 4).map(suite => run({ REPLAY_UPSTREAM: suite })));
     else if (await run({ REPLAY_SUITES: suites.join(",") })) throw new Error("the scripts did not play");
-    const missing = new Set(suites.flatMap(suite => JSON.parse(readFileSync(join(out, `${suite}.missing.json`), "utf8")) as string[]));
+    const missing = new Set(suites.flatMap(suite => JSON.parse(readFileSync(join(out, `${basename(suite)}.missing.json`), "utf8")) as string[]));
     if (!missing.size) break;
     console.log(`round ${round}: ${missing.size} new widths`);
     const keys = [...missing];
@@ -54,7 +54,7 @@ try {
   }
   const fixtures = join(root, "app/editor/fixtures");
   mkdirSync(fixtures, { recursive: true });
-  for (const suite of suites) cpSync(join(out, `${suite}.json`), join(fixtures, `${isUpstream ? "upstream-" : ""}${suite}.json`));
+  for (const suite of suites) cpSync(join(out, `${basename(suite)}.json`), join(fixtures, `${isUpstream ? "upstream-" : ""}${basename(suite)}.json`));
 } finally {
   rmSync(copy, { recursive: true, force: true });
   rmSync(out, { recursive: true, force: true });
