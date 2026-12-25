@@ -300,7 +300,7 @@ priv fn narrow_swatch(mut p: Parts, mut ui: widget.Ui, k: Picker, is_open: bool)
     let look = widget.Style { base, press: .Some(widget.Look { ring: t.primary, ring_width: 1.0 }), focus: .Some(widget.Look { ring: t.focus_highlight, ring_width: 3.0 }), radii: raster.Radii.all(5.0) }
     let b = widget.Box { key: "current ${k.label}", name: k.label.clone(), w: .Px(side), h: .Px(side), justify: .Center, style: .Some(look) }
     let is_clicked = ui.control(b, widget.Control { opens: .Some(is_open) }) { ui =>
-        color_block(mut ui, color_of(shown), side)
+        color_block(mut ui, color_of(shown), if p.device.is_phone() { 1.0 } else { 0.0 })
         if p.device.is_phone() {
             let edge = widget.Style { base: widget.Look { border: t.default_border }, border_width: 1.0, radii: raster.Radii.all(5.0) }
             ui.block(pin: .Some(widget.Pin { l: 0.0, t: 0.0, r: 0.0, b: 0.0 }), style: .Some(edge))
@@ -314,21 +314,13 @@ priv fn narrow_swatch(mut p: Parts, mut ui: widget.Ui, k: Picker, is_open: bool)
     is_clicked
 }
 
-/// A square of a colour, or the checkerboard upstream shows for none.
-priv fn color_block(mut ui: widget.Ui, color: raster.Color, side: f64) {
-    let whole = widget.Pin { l: 0.0, t: 0.0, r: 0.0, b: 0.0 }
+/// A square of a colour, or the checkerboard upstream shows for none. That starts inside the edge phones draw.
+priv fn color_block(mut ui: widget.Ui, color: raster.Color, edge: f64) {
     if color.a > 0 {
-        ui.block(pin: .Some(whole), style: .Some(widget.Style.fill(color, 5.0)))
+        ui.block(pin: .Some(widget.Pin { l: 0.0, t: 0.0, r: 0.0, b: 0.0 }), style: .Some(widget.Style.fill(color, 5.0)))
         return
     }
-    ui.stack(pin: .Some(whole)) { ui => ui.draw(.Fill, .Fill, 1) { list =>
-        list.push_clip_rrect(geo.Bounds { x1: 0.0, y1: 0.0, x2: side, y2: side }, raster.Radii.all(5.0), true)
-        for i in 0..16 {
-            let (x, y) = ((i % 4).to_f64() * 8.0, (i / 4).to_f64() * 8.0)
-            if (i % 4 + i / 4) % 2 == 0 { list.fill_rect(geo.Bounds { x1: x, y1: y, x2: x + 8.0, y2: y + 8.0 }, raster.Color.rgba(0, 0, 0, 20)) }
-        }
-        list.pop()
-    } }
+    ui.stack(pin: .Some(widget.Pin { l: edge, t: edge, r: edge, b: edge })) { ui => ui.checkers((5.0 - edge).to_f32()) }
 }
 
 priv fn heading(mut ui: widget.Ui, words: str) { ui.row(pad: widget.Pad.xy(8.0, 0.0)) { ui => ui.text(words, size: 12.0) } }
