@@ -81,8 +81,6 @@ pub fn Chrome.handle(mut c: Chrome, mut e: editor.Editor, move event: editor.Eve
         if passes { event = .Key(editor.Key { target, ..k.clone() }) }
     }
     if event is .Pointer(x) { c.follow_tool_drag(mut e, x, mut passes) }
-    let named: Option<str> = if event is .Pointer(x) { frame_named_at(mut e, x) } else { .None }
-    if named.is_some() && event is .Pointer(x) { event = .Pointer(editor.Pointer { clicks: 1, ..x.clone() }) }
     if event is .Pointer(x) && c.parts.hint_pointer(x.phase) { c.is_behind = true }
     let before: Option<ToolBefore> = if event is .Key(k) && passes { tool_before(e, k) } else { .None }
     if passes {
@@ -90,7 +88,6 @@ pub fn Chrome.handle(mut c: Chrome, mut e: editor.Editor, move event: editor.Eve
         c.is_behind = true
         c.keep(move asked)
         if before is .Some(b) { c.parts.hint_tool(e, b) }
-        if named.is_some() { e.state.editing_frame = named.clone() }
     }
     std.mem.take(mut c.parts.requests)
 }
@@ -100,20 +97,6 @@ priv fn Chrome.leaves_field(mut c: Chrome, mut e: editor.Editor) -> bool {
     if e.state.editing_frame.is_none() { return c.parts.link_key(mut e) }
     c.parts.finish_naming(mut e, mut c.ui)
     true
-}
-
-/// The frame whose name, which is a part of the canvas here, is double clicked with this.
-priv fn frame_named_at(mut e: editor.Editor, x: editor.Pointer) -> Option<str> {
-    if !(x.phase is .Up) || !(x.button is .Left) || x.clicks == 0 || x.clicks % 2 != 0 || e.state.view_mode_enabled { return .None }
-    let at = e.state.to_scene(x.x, x.y)
-    let frames = e.scene.frames().to_vec()
-    for back in 0..frames.len() {
-        let i = frames[frames.len() - 1 - back]
-        if e.scene.elements[i].is_deleted { continue }
-        let .Some(b) = e.frame_name_bounds(i, at) else { continue }
-        if at.x >= b.x1 && at.x <= b.x2 && at.y >= b.y1 && at.y <= b.y2 { return .Some(e.scene.elements[i].id.clone()) }
-    }
-    .None
 }
 
 /// The popups of the styles that have the keys while they are open.

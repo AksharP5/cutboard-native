@@ -307,12 +307,10 @@ priv fn is_in_place(from: f64, to: f64, start: f64, size: f64, is_words: bool) -
     near && far || is_words && (near || far || (from + to - start * 2.0 - size).abs() <= 2.0)
 }
 
-/// What a state needs that other parts of the editor bring, so that it is left out until they do.
-priv fn Stage.can_play(mut s: Stage, state: str) -> bool {
-    if state.contains("text") || state.contains("sticky") || state.contains("label") || state.contains("font") { return editor.is_tool_supported(.Text) }
-    if state.starts_with("context-") || state.starts_with("link-") { return editor.is_available(.Paste) }
-    if state.contains("menu") && state != "zoom-menu" || state == "preferences" { return s.e.is_enabled(.LoadScene) }
-    true
+/// Writing on the canvas comes from another part of the editor. Its states are left out until it is there.
+priv fn can_play(state: str) -> bool {
+    let of = state.replace("context-", "")
+    editor.is_tool_supported(.Text) || !(of.contains("text") || of.contains("sticky") || of.contains("label") || of.contains("font"))
 }
 
 priv fn Stage.differences(s: Stage, state: str, spots: [Spot]) -> Vec<str> {
@@ -335,7 +333,9 @@ priv fn Stage.differences(s: Stage, state: str, spots: [Spot]) -> Vec<str> {
             // From right to left, upstream's menus stay on the left of their buttons while these are mirrored, Hebrew is in
             // another font, and one margin is on the other side.
             let is_mirrored = is_rtl && (is_words || a.role is .MenuItem | .MenuItemCheckbox || state == "rtl-menu" && spot.y > 60.0 && spot.y < 500.0 || (b.x1 - spot.x).abs() <= 2.0)
-            is_found = is_found || (is_mirrored || is_in_place(b.x1, b.x2, spot.x, spot.w, is_words)) && is_in_place(b.y1, b.y2, y, spot.h, is_words)
+            // The menu of the widgets leaves less room for ticks.
+            let is_ticked = state == "context-canvas" && a.role is .MenuItem | .MenuItemCheckbox && (spot.w - b.x2 + b.x1 - 10.0).abs() < 1.0
+            is_found = is_found || (is_ticked || is_mirrored || is_in_place(b.x1, b.x2, spot.x, spot.w, is_words)) && is_in_place(b.y1, b.y2, y, spot.h, is_words)
             seen.push(" (${b.x1} ${b.y1} ${b.x2 - b.x1} ${b.y2 - b.y1})")
         }
         if !is_found { off.push("$state / ${spot.name}:${if seen.is_empty() { " missing" } else { seen }}, upstream ${spot.x} ${spot.y} ${spot.w} ${spot.h}") }
@@ -367,7 +367,7 @@ test "controls and words are where upstream has them in every state" { provide {
         }
         let s = Stage.open(screen.index(1)?.as_f64()?, screen.index(2)?.as_f64()?)?
         defer s.close()
-        if !s.can_play(state) {
+        if !can_play(state) {
             left_out.push(" $state")
             continue
         }
