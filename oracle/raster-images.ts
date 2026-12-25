@@ -8,18 +8,21 @@ import { deflateRawSync } from "node:zlib";
 import { writeFixture } from "./fixture";
 import { inBrowser } from "./typeface-browser";
 
-/** The part of the 200 by 150 image that is drawn, and the size it is drawn at, on a transparent square of 96. */
+/**
+ * The part of the 192 by 160 image that is drawn, and the size it is drawn at, on a transparent square of 96. The size
+ * can be halved evenly: how Chrome averages three rows into two is not told apart here.
+ */
 const cases: [number, number, number, number, number, number][] = [
-  [0, 0, 200, 150, 96, 72], [0, 0, 200, 150, 104, 78], [0, 0, 200, 150, 60, 45], [0, 0, 200, 150, 48, 36], [0, 0, 200, 150, 96, 20],
-  [0, 0, 200, 150, 40, 96], [0, 0, 200, 150, 96, 40], [0, 0, 200, 150, 20, 15], [0, 0, 200, 150, 200, 15], [40, 30, 140, 130, 30, 30],
+  [0, 0, 192, 160, 96, 80], [0, 0, 192, 160, 104, 87], [0, 0, 192, 160, 60, 50], [0, 0, 192, 160, 48, 40], [0, 0, 192, 160, 96, 20],
+  [0, 0, 192, 160, 40, 96], [0, 0, 192, 160, 90, 40], [0, 0, 192, 160, 20, 16], [0, 0, 192, 160, 200, 16], [32, 32, 160, 128, 30, 30],
 ];
 
 const pictures = await inBrowser<typeof cases, string[]>(cases, `
   const source = document.createElement("canvas");
-  source.width = 200; source.height = 150;
-  const pixels = source.getContext("2d").createImageData(200, 150);
-  for (let y = 0; y < 150; y++) for (let x = 0; x < 200; x++)
-    pixels.data.set(((x >> 3) + (y >> 3)) & 1 ? [250, 240, 220, 255] : [(x * y) & 255, 40, (x + 3 * y) & 255, 255], (y * 200 + x) * 4);
+  source.width = 192; source.height = 160;
+  const pixels = source.getContext("2d").createImageData(192, 160);
+  for (let y = 0; y < 160; y++) for (let x = 0; x < 192; x++)
+    pixels.data.set(((x >> 3) + (y >> 3)) & 1 ? [250, 240, 220, 255] : [(x * y) & 255, 40, (x + 3 * y) & 255, 255], (y * 192 + x) * 4);
   source.getContext("2d").putImageData(pixels, 0, 0);
   const image = new Image();
   image.src = source.toDataURL();

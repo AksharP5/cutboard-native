@@ -28,7 +28,7 @@ test "every scene looks like Skia's" {
             if d.mean > mean || d.stray > stray { wrong.push("${scenes[i].name}: mean ${d.mean}, stray ${d.stray}") }
         }
         assert scenes.len() == 167
-        assert wrong == Vec<str>.new()
+        std.test.assert_eq(std.text.join(wrong, "\n"), wrong.len(), 0)
     }
 }
 
@@ -36,20 +36,21 @@ test "an image that is scaled down looks like Chrome's" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let cases = std.json.decode<Vec<Vec<f64>>>(std.sys.Fs.read_text("app/raster/fixtures/images.json")?)?
         let theirs = std.compress.deflate.inflate_raw(std.sys.Fs.read("app/raster/fixtures/images.rgba.deflate")?, 1 << 30)?
-        let images = test_images()
+        let images = ImageStore.new()
+        let image = images.insert(busy_image(192, 160))
         let renderer = Renderer.new()
         let size = SIZE.to_u64() * SIZE.to_u64() * 4
         let wrong: Vec<str> = []
         for i in 0..cases.len() {
             let c = cases[i]
             let list = List.new()
-            list.image(1, geo.Bounds { x1: c[0], y1: c[1], x2: c[2], y2: c[3] }, geo.Bounds { x2: c[4], y2: c[5] }, 1.0, .Linear)
+            list.image(image, geo.Bounds { x1: c[0], y1: c[1], x2: c[2], y2: c[3] }, geo.Bounds { x2: c[4], y2: c[5] }, 1.0, .Linear)
             let out = Pixels.new(SIZE, SIZE)
             renderer.render(list, geo.Affine.IDENTITY, mut out, [out.rect()], .Some(Color.TRANSPARENT), images, ListStore.new(), NoGlyphs {})
             let d = compare(out.data, theirs.view_of()[i * size..(i + 1) * size])
-            if d.mean > 6.0 || d.stray > 24 { wrong.push("${c[4]} by ${c[5]}: mean ${d.mean}, stray ${d.stray}") }
+            if d.mean > 4.0 || d.stray > 24 { wrong.push("${c[4]} by ${c[5]}: mean ${d.mean}, stray ${d.stray}") }
         }
         assert cases.len() == 10
-        assert wrong == Vec<str>.new()
+        std.test.assert_eq(std.text.join(wrong, "\n"), wrong.len(), 0)
     }
 }
