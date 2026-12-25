@@ -407,6 +407,10 @@ describe.skipIf(!binary)("the program", () => {
     expect((await at.run([library])).exitCode).toBe(0);
     expect(await window.line()).toBe(`library ${library}`);
     expect(await window.line()).toBe("raise ");
+    // So does a library file from the file manager.
+    expect((await at.run(["shapes.excalidrawlib"])).exitCode).toBe(0);
+    expect(await window.line()).toBe(`library ${join(at.directory, "shapes.excalidrawlib")}`);
+    expect(await window.line()).toBe("raise ");
 
     // The window saves this file only when told to. What it had is kept all the same.
     await Bun.sleep(1200);

@@ -37,7 +37,11 @@ fn action_of(step: std.json.Cursor) -> Option<Action> {
         .ChangeStrokeColor => .ChangeStrokeColor(color_change(value, "color"))
         .ChangeBackgroundColor => .ChangeBackgroundColor(color_change(value, "color"))
         .ChangeViewBackgroundColor => .ChangeViewBackgroundColor(color_change(value, "viewBackgroundColor"))
-        .ChangeBucketFillBackgroundColor => .ChangeBucketFillBackgroundColor { color: if text != "" { text } else { json_text(value, "currentItemBackgroundColor") } }
+        .ChangeBucketFillBackgroundColor => {
+            // The picker opens and closes with the same action and no color.
+            let color = if text != "" { text } else { json_text(value, "currentItemBackgroundColor") }
+            if color != "" { .ChangeBucketFillBackgroundColor { color } } else { .ChangeBackgroundColor(color_change(value, "color")) }
+        }
         .ChangeFillStyle => .ChangeFillStyle(model.FillStyle.parse(text) ?? { return .None })
         .ChangeStrokeWidth => .ChangeStrokeWidth(model.StrokeWidthKey.parse(text) ?? { return .None })
         .ChangeStrokeStyle => .ChangeStrokeStyle(model.StrokeStyle.parse(text) ?? { return .None })
@@ -87,10 +91,12 @@ fn patch_setting(mut e: Editor, key: str, value: std.json.Cursor) -> bool {
     let zoom = e.state.zoom
     let grid_size = e.state.grid_size
     let grid_step = e.state.grid_step
+    let editing_frame = e.state.editing_frame.clone()
     e.state = model.restore_app_state(o.finish(), .Some(e.state.clone()))
     e.state.zoom = zoom
     e.state.grid_size = grid_size
     e.state.grid_step = grid_step
+    e.state.editing_frame = move editing_frame
     true
 }
 

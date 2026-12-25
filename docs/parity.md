@@ -18,9 +18,27 @@ Cutboard is a port of Excalidraw at the commit pinned in `upstream/excalidraw` (
 
 ## Not checked yet
 
-- Windows and macOS have had much less use than Linux. Web pages in a drawing have only been tried on Linux.
+- Windows and macOS have had much less use than Linux: see [Windows and macOS](#windows-and-macos).
 - Screen readers. The interface keeps a list of its controls with their names and roles, but no system can read it yet.
 - Real pens, tablets and touchscreens. Their input is tested with recorded events only.
+
+## Windows and macOS
+
+CI installs each build on Windows Server 2025 and macOS 15 and uses it there with a mouse and a keyboard. [Building Cutboard](building.md#on-a-real-desktop) lists the steps. Beyond those, this was tried by hand on Windows Server 2025, with a screen of 1280 x 800 and no graphics card:
+
+- A Japanese input method, text from Notepad, a picture into Paint, and a picture and a drawing dropped from the Explorer.
+- Scaling of 150% and 200%, two strokes of the pen of more than a thousand points, `cutboard` in a new terminal, and the uninstaller, which leaves drawings and settings.
+
+Known to differ on macOS: after Cmd+Shift+G, "Go to folder", in a panel for files, Enter doesn't press Save or Open. Click it. TextEdit's panel does take Enter then, so this is about how SDL shows the panel.
+
+Known to differ on Windows: the first press ever in a web page of a drawing may not give it the keyboard. Press again. It comes from WebView2 setting up its new profile and doesn't happen after that.
+
+Not tried:
+
+- Windows 10 and 11 themselves, a graphics card, larger screens, several screens, touch.
+- On macOS: a Retina screen, an input method, dropping files, the clipboard of other apps such as Preview, and a double-click in the Finder itself. CI opens files with `open`, which sends the same event.
+- What SmartScreen and Gatekeeper say about a downloaded copy.
+- Getting a library from the libraries website.
 
 ## Drawing
 
@@ -28,6 +46,7 @@ The recorded suites in `app/editor/fixtures` compare the headless Blood editor w
 
 - When the window regains the keyboard during a drag, upstream may show the cursor of an element that is no longer there, until the mouse moves: its last hit test is kept although the element has moved. Cutboard looks again.
 - Frame names are hit on the canvas, where upstream has HTML over it.
+- The search panel looks again after every change of the drawing. Upstream misses changes that do not replace its list of elements, like a nudge, and after the others forgets which match was in focus. Words typed before the panel is closed are not looked for once it is.
 - What a browser's text area does by itself is recorded from the real `App` in Chrome 155 on Linux (`oracle/editor/text-area.ts`): the caret by keys and mouse, deleting, undo while typing, the clipboard and input methods. Not compared: the keys of macOS and Windows, and the view following the caret, which have tests of their own in `text_editing_tests.blood`.
 - Undo in the text being edited keeps working after Tab, shift+Tab and a pasted tab. Upstream sets the value of the text area for those, after which the browser can't undo anything before them. Undoing what an input method wrote leaves the caret there, where Chrome selects as many of the characters behind it as were written. A composition that was given up is no step of undo, where Chrome has one that changes nothing.
 - Ctrl+Left goes back over a line break in the text being edited. In upstream's text area Chrome stays at the start of a line that has text.

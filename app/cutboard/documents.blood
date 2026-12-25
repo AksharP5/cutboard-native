@@ -79,7 +79,7 @@ priv fn Desk.tell_about_import(mut d: Desk) {
 fn Desk.open_drawing(mut d: Desk, path: str) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks, platform.Sdl, web.Native } {
     let wanted = (try service.whole_path(path)).ok() ?? path
     let is_given_up = std.mem.take(mut d.given_up) == .Some(d.drawing)
-    if d.host.session.file.path == .Some(wanted.clone()) { return d.window.raise() }
+    if d.host.session.file.path is .Some(own) && service.is_same_file(own, wanted) { return d.window.raise() }
     if is_given_up { d.go_on(.Open { path: wanted }, true) } else { d.leave_for(.Open { path: wanted }) }
 }
 
@@ -177,7 +177,7 @@ fn Desk.serve(mut d: Desk, mut app: platform.App, door: service.Door) needs { st
     d.due = d.host.turn(mut d.editor, door, d.time.now())
     for draft in move std.mem.take(mut d.host.session.drafts) { d.jobs.push(.WriteDraft { places: d.host.session.places.clone(), draft }) }
     for request in move std.mem.take(mut d.host.session.requests) { d.fulfil(mut app, move request) }
-    for wish in move std.mem.take(mut d.host.wishes) { match move wish { .Raise { .. } => d.window.raise(), .AddLibrary { link } => d.fetch_library(link) } }
+    for wish in move std.mem.take(mut d.host.wishes) { match move wish { .Raise { .. } => d.window.raise(), .AddLibrary { link } => d.add_library(link) } }
     if d.host.is_ending { d.is_closing = true }
     if d.host.session.revision != before { d.chrome.invalidate() }
     d.follow_language()

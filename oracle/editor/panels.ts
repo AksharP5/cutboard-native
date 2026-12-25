@@ -84,6 +84,7 @@ export function contextMenu(r: Recorder) {
   if (!state.contextMenu) return { menu: null };
   // A separator is known by its style only.
   const shown = [...document.querySelectorAll(".context-menu [data-testid], .context-menu div[style*='height: 1px']")]
+    .filter(item => !item.closest(".context-menu-submenu"))
     .map(item => item.getAttribute("data-testid") ?? "-");
   const arrange = state.contextMenu.items.find(item => item && item !== "separator" && "items" in item) as { items: any[] } | undefined;
   return {
@@ -95,6 +96,9 @@ export function contextMenu(r: Recorder) {
 }
 
 const statsFields = () => components("StatsDragInput").filter(({ props }) => props.editable !== false);
+/** What the field with this node in it is about. */
+export const statsPropertyOf = (node: Element): string | undefined =>
+  (document.querySelector(".exc-stats") ? statsFields().find(({ dom }) => dom?.contains(node))?.props.property : undefined);
 export const statsField = (property: string) => {
   const field = statsFields().find(({ props }) => props.property === property);
   if (!field) throw new Error(`no field ${property}`);

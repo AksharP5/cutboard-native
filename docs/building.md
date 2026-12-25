@@ -102,3 +102,23 @@ SDL_VIDEODRIVER=offscreen ./cutboard --for 1000 --shot shot.pam   # the platform
 ```
 
 Use `SDL_VIDEODRIVER=dummy` on macOS and where there is no OpenGL at all, such as a bare container. To see it in a real window without disturbing your own session, run it in a nested compositor: `WLR_BACKENDS=headless sway` and `grim` give a Wayland screen to draw on and take pictures of.
+
+### On a real desktop
+
+`scripts/e2e/systems.py` uses the program on a real Windows or macOS desktop the way a person does, with nothing but Python: it moves the mouse, types, answers the system's file dialogs, copies to and from other programs, and keeps screenshots.
+
+```sh
+python scripts/e2e/systems.py PROGRAM --shots shots [--only NAME]
+```
+
+| Step | What it does |
+| --- | --- |
+| `draws` | Every tool, text outside ASCII, saving with the system's dialog, undo and redo, closing, opening again |
+| `clipboard` | Text and a picture from another program, and back |
+| `keeps_work` | The question about unsaved work, and what comes back after the program is killed |
+| `agents` | An MCP client and the command line change the drawing in the open window |
+| `web_page` | A page in the drawing: a click activates it, and it gets the keyboard |
+| `looks` | A long stroke of the pen, dark mode, the sidebar, and a picture saved from the export dialog |
+| `file_manager` | Drawings and a library opened as the Explorer and the Finder do, with the program closed and open. On macOS also the menu bar and Cmd+Q. The program has to be installed |
+
+It takes over the mouse, the keyboard and the clipboard, so run it only on a computer that nobody is using. CI runs it on its Windows and macOS runners after each build and keeps the screenshots for a week.

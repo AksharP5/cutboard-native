@@ -203,7 +203,7 @@ def file_dialog(pid):
     return next((w for w in windows() if w.pid == pid and w.kind == "#32770"), None)
 
 
-def answer_dialog(hands, path):
+def answer_dialog(hands, path, pid):
     """Types the name of a file into the open dialog, whose field for it has the keyboard."""
     hands.key("alt+n")
     hands.type(str(path))
