@@ -68,7 +68,7 @@ priv fn run_at(door: service.Door, places: service.Places, asked: service.OpenWi
     }
     if asked.link is .Some(link) {
         let now = desk.time.now()
-        if (try desk.host.session.go_to(mut desk.editor, link, now)) is .Err(why) { desk.say(why.message) }
+        if (try desk.host.session.go_to(mut desk.editor, link, now)) is .Err(why) { desk.say(why.message) } else { desk.arrive(link) }
     }
     desk.jobs.push(.ReadLibrary { places: places.clone(), seen: "" })
     let board: u64 = 0
@@ -83,9 +83,10 @@ priv fn run_at(door: service.Door, places: service.Places, asked: service.OpenWi
     let files = std.sync.Channel.unbounded<Job>()
     let pictures = std.sync.Channel.unbounded<Job>()
     let answers = std.sync.Channel.unbounded<Answer>()
+    let stopped: std.sync.Atomic<u32> = std.sync.Atomic.new(0)
     let wanted = std.sync.Channel.unbounded<WantedFonts>()
     let found = std.sync.Channel.unbounded<FoundFonts>()
-    let failure = work_and_wait(mut app, board, door, files, pictures, answers, wanted, found, installed_fonts())
+    let failure = work_and_wait(mut app, board, door, files, pictures, answers, stopped, wanted, found, installed_fonts())
     std.sync.Channel.release(move files)
     std.sync.Channel.release(move pictures)
     std.sync.Channel.release(move answers)
@@ -99,16 +100,16 @@ priv fn run_at(door: service.Door, places: service.Places, asked: service.OpenWi
 
 /// The loop of the window, with the workers beside it. Files that are still to be written when it ends are.
 priv fn work_and_wait(
-    mut app: platform.App, board: u64, door: service.Door, files: std.sync.Channel<Job>, pictures: std.sync.Channel<Job>, answers: std.sync.Channel<Answer>,
+    mut app: platform.App, board: u64, door: service.Door, files: std.sync.Channel<Job>, pictures: std.sync.Channel<Job>, answers: std.sync.Channel<Answer>, stopped: std.sync.Atomic<u32>,
     wanted: std.sync.Channel<WantedFonts>, found: std.sync.Channel<FoundFonts>, installed: InstalledFonts,
 ) -> Option<platform.Error> needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.tasks.Tasks, http.Client, platform.Sdl } {
     let waker = app.waker()
     scope {
-        let clerk = fork { work(files, answers, installed, waker) }
-        let painter = fork { work(pictures, answers, installed, waker) }
+        let clerk = fork { work(files, answers, stopped, installed, waker) }
+        let painter = fork { work(pictures, answers, stopped, installed, waker) }
         let librarian = fork { find_fonts(wanted, found, installed, waker) }
         let porter = fork { provide { Wake(waker) } { door.work() } }
-        let failure = loop_until_closed(mut app, board, door, files, pictures, answers, wanted, found)
+        let failure = loop_until_closed(mut app, board, door, files, pictures, answers, stopped, wanted, found)
         std.tasks.Task.cancel(move librarian)
         while pictures.try_recv() is .Ok(_) {}
         std.sync.Channel.close(pictures)
@@ -122,7 +123,7 @@ priv fn work_and_wait(
 }
 
 priv fn loop_until_closed(
-    mut app: platform.App, board: u64, door: service.Door, files: std.sync.Channel<Job>, pictures: std.sync.Channel<Job>, answers: std.sync.Channel<Answer>,
+    mut app: platform.App, board: u64, door: service.Door, files: std.sync.Channel<Job>, pictures: std.sync.Channel<Job>, answers: std.sync.Channel<Answer>, stopped: std.sync.Atomic<u32>,
     wanted: std.sync.Channel<WantedFonts>, found: std.sync.Channel<FoundFonts>,
 ) -> Option<platform.Error> needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Process, std.tasks.Tasks, platform.Sdl } {
     let next: Next = .Frame
@@ -133,6 +134,7 @@ priv fn loop_until_closed(
         let first: Option<platform.Event> = if can_wait { .Some(app.next()) } else { app.poll() }
         let desk = std.hot.box_take<Desk>(board)
         while answers.try_recv() is .Ok(answer) { desk.take_answer(mut app, move answer) }
+        stopped.store(desk.stopped_export, .Release)
         while found.try_recv() is .Ok(fonts) { desk.take_fonts(move fonts) }
         let turned = try desk.turn(mut app, door, move first)
         desk.ask_for_fonts(wanted)

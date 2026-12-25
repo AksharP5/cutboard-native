@@ -16,6 +16,28 @@ enum Asking {
 /// Where a drawing is after an attempt to show it. `Elsewhere`: another window has it, and that one is in front now.
 enum Shown { Here, Elsewhere, Nowhere }
 
+/// Many window managers only give a window its size once it is on the screen, and by then the drawing was put in the
+/// middle of a window of another size.
+struct Arrival { link: Option<str>, scroll: geo.Point, zoom: f64 }
+
+fn Desk.arrive(mut d: Desk, link: Option<str>) {
+    let s = d.editor.state
+    d.arrival = .Some(Arrival { link, scroll: geo.pt(s.scroll_x, s.scroll_y), zoom: s.zoom })
+}
+
+/// Puts what the window opened on in the middle again, if nobody has moved it since.
+fn Desk.arrive_again(mut d: Desk) needs { std.sys.Fs } {
+    let there = std.mem.take(mut d.arrival) ?? return
+    let s = d.editor.state
+    if s.scroll_x != there.scroll.x || s.scroll_y != there.scroll.y || s.zoom != there.zoom { return }
+    if there.link is .Some(link) {
+        if !((try d.host.session.go_to(mut d.editor, link, d.time.now())).ok() ?? false) { return }
+    } else {
+        d.editor.set_view(d.editor.scroll_to_content())
+    }
+    d.arrive(there.link)
+}
+
 /// Shows a drawing instead of the one that is there, or without a path the untitled one. Says why when it can't.
 fn Desk.show_drawing(mut d: Desk, path: Option<str>) -> Shown needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, platform.Sdl } {
     let shown = try d.host.show(mut d.editor, path, d.time.now())
@@ -30,8 +52,20 @@ fn Desk.show_drawing(mut d: Desk, path: Option<str>) -> Shown needs { std.sys.Fs
     d.editor.state.show_welcome_screen = true
     if path is .Some(p) { if std.path.parent_view(p) is .Some(folder) { d.folder = folder.to_owned() } }
     if d.host.session.file.is_recovered { d.editor.toast(model.Toast { message: "app.recovered", closable: true, duration: .Some(8000.0) }) }
+    d.tell_about_import()
     d.follow_file()
+    d.arrive(.None)
     .Here
+}
+
+/// Says where the drawings of the version before this one went. The untitled one needs no word: it is on the screen.
+priv fn Desk.tell_about_import(mut d: Desk) {
+    let brought = std.mem.replace(mut d.host.session.imported, service.Imported {})
+    let folder = service.imported_folder(d.host.session.places)
+    if brought.drawings.any({ path => path.starts_with(folder) }) {
+        d.editor.toast(model.Toast { message: "app.imported\nfolder=$folder", closable: true, duration: .Some(12000.0) })
+    }
+    if brought.problems.len() > 0 { d.say(std.text.join(brought.problems, "\n")) }
 }
 
 /// Opens another drawing in this window, after asking about unsaved work.

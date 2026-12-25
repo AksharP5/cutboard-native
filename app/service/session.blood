@@ -23,6 +23,10 @@ pub struct Session {
     priv next_job: u64 = 1
     /// The language of the interface. The window shows it and may change it too.
     pub language: chrome.Lang = chrome.Lang.of("en")
+    /// Set by `Host.new`.
+    pub has_window: bool = true
+    /// What was brought over from the old version when this process first opened a drawing. A window should say so.
+    pub imported: Imported = Imported {}
     priv link: Option<LinkChoice> = .None
     /// Decoded images, for exports.
     priv pictures: render.ImageCache = render.ImageCache.new()
@@ -159,12 +163,14 @@ priv fn run_change(mut s: Session, mut e: editor.Editor, now: f64, steps: [Step]
     s.finish_interaction(mut e, now)
     let elements = e.scene.elements.clone()
     let state = e.state.clone()
+    let files = [id.clone() for id in e.files.by_id.keys_view()]
     let table = s.table.clone()
     let done = try run_steps(mut s, mut e, now, steps, is_batch, mut w)
     if done is .Err(why) {
         e.scene.elements = move elements
         e.scene.reindex()
         e.state = move state
+        for id in [id.clone() for id in e.files.by_id.keys_view()] { if !files.contains(id) { let _ = e.files.by_id.remove(id) } }
         s.table = move table
         fail why
     }

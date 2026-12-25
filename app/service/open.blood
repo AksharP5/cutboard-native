@@ -4,6 +4,8 @@ namespace service
 /// A drawing that saves itself waits this long for the next change, but no longer than `LONGEST_WAIT`.
 priv const SAVE_AFTER: f64 = 500.0
 priv const LONGEST_WAIT: f64 = 5000.0
+/// Without a window the process can be ended at any time, by whoever started it.
+priv const SAVE_AFTER_ALONE: f64 = 50.0
 /// How often to look whether something else wrote the file.
 priv const LOOK_EVERY: f64 = 2000.0
 
@@ -11,6 +13,11 @@ priv const LOOK_EVERY: f64 = 2000.0
 /// isn't there is a new drawing. Unsaved work of last time comes back. Release the claim once the drawing is closed or
 /// another is open. Fails `BUSY` when another process has the drawing; then ask that process.
 pub fn Session.open(mut s: Session, mut e: editor.Editor, path: Option<str>, now: f64) -> Claim needs { std.sys.Fs } fails { Failure } {
+    let brought = try import_old(s.places, mut e)
+    match move brought {
+        .Ok(found) => if !found.is_empty() { s.imported = move found }
+        .Err(why) => s.imported.problems.push(why.message.clone())
+    }
     let name = if path is .Some(given) { given } else { s.places.untitled() }
     let full = whole_path(name) catch { why => fail failure("UNREADABLE", "$why") }
     let .Some(claim) = claim_drawing(s.places, full)? else { fail failure("BUSY", "$full is open in another Cutboard.") }
@@ -60,7 +67,7 @@ pub fn Session.tick(mut s: Session, mut e: editor.Editor, now: f64) -> Option<f6
     if s.typing.is_some() || s.preview.is_some() { return .Some(now + SAVE_AFTER) }
     if s.file.has_new_changes(e, now) {
         let first = s.file.changed_at ?? now
-        let due = geo.js.min(s.file.last_change + SAVE_AFTER, first + LONGEST_WAIT)
+        let due = geo.js.min(s.file.last_change + (if s.has_window { SAVE_AFTER } else { SAVE_AFTER_ALONE }), first + LONGEST_WAIT)
         if now < due { return .Some(due) }
         s.file.check_dirty(e)
         s.revision += 1

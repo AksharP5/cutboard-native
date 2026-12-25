@@ -31,6 +31,8 @@ pub linear struct Desk {
     due: Option<f64>
     /// Counts the drawings shown in this window, so that a dialog can tell whether the one it was for is still there.
     drawing: u32
+    /// What the window opened on, until the person or an agent does something with it.
+    arrival: Option<Arrival>
     asking: Option<Asking>
     /// The person agreed to lose this drawing, by its number, and is choosing another.
     given_up: Option<u32>
@@ -42,6 +44,8 @@ pub linear struct Desk {
     trouble: str
     language: str
     library_stamp: str
+    /// The export that the person stopped last, for the worker that draws it.
+    stopped_export: u32
     is_closing: bool
 }
 
@@ -84,7 +88,7 @@ pub fn Desk.open(move window: platform.Window, move settings: Settings, places: 
         window: move window, editor: move e, chrome: move interface, cursor: .Auto, is_typing: false, images: render.ImageCache.new(), view: move view
         time, buttons: 0, title: "", dialogs: [], folder: platform.documents_dir() ?? "", cursors: Cursors {}, jobs: []
         settings: move settings, size: geo.Size { width: size.width, height: size.height }
-        host: move host, due: .None, drawing: 0, asking: .None, given_up: .None, plan: .None, changed_file: .None, trouble: "", language, library_stamp: "", is_closing: false
+        host: move host, due: .None, drawing: 0, arrival: .None, asking: .None, given_up: .None, plan: .None, changed_file: .None, trouble: "", language, library_stamp: "", stopped_export: 0, is_closing: false
     }
     desk.set_time_zone()
     desk
@@ -143,6 +147,7 @@ pub fn Desk.fit_window(mut d: Desk, mut app: platform.App) needs { std.sys.Fs, s
     d.chrome.display_width = d.window.display_width()
     let asked = d.chrome.resize(mut d.editor, widget.Screen { w: size.width, h: size.height, scale: size.scale }, d.time.now())
     for request in move asked { d.fulfil(mut app, move request) }
+    d.arrive_again()
 }
 
 pub fn Desk.handle(mut d: Desk, mut app: platform.App, move event: platform.Event) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, platform.Sdl } fails { platform.Error } {
@@ -168,12 +173,16 @@ pub fn Desk.handle(mut d: Desk, mut app: platform.App, move event: platform.Even
         }
         .Pointer(p) => {
             d.buttons = p.buttons
+            if p.buttons != 0 { d.arrival = .None }
             if pointer_of(p, app.samples()) is .Some(pointer) { d.send(mut app, .Pointer(move pointer)) }
         }
         .PointerLeave { .. } => d.send(mut app, .PointerLeave)
         .Wheel(w) => d.send(mut app, .Wheel(wheel_of(w, d.buttons)))
         .Pinch(p) => d.send(mut app, .Pinch(pinch_of(p)))
-        .Key(k) => d.send(mut app, .Key(key_of(k)))
+        .Key(k) => {
+            d.arrival = .None
+            d.send(mut app, .Key(key_of(k)))
+        }
         .Text { text, .. } => d.send(mut app, .Text { text })
         .Compose(c) => d.send(mut app, .Compose(composition_of(c)))
         .DragOver { x, y, .. } => d.send(mut app, .DragOver { x, y })

@@ -127,6 +127,17 @@ To record, set `EXCALIDRAW_APP` to a copy of upstream with its dependencies inst
 - **Playing.** Add `test "<suite>" { provide { std.sys.SystemFs } { check_suite("<suite>")? } }` to the file of your part, as `replay_core_tests.blood` does. A case stops, without failing, at a step that needs a tool or an action that `is_tool_supported` or `is_available` says nobody has written, and says so in the output of a failing run. It goes on by itself once that changes.
 - **A new kind of step** is a method that calls `Recorder.step` and an arm in `play` of `replay_tests.blood`. More state to watch is a line in `Recorder.state` and one in `state_json`; state to set, one in `patch_state`, which also takes `imageSizes` (the natural size of each image that has loaded) and `arcUnit`.
 
+## Service
+
+`app/service` is how anybody but the person at the window gets at a drawing, and how drawings get to disk. `cutboard` is one program: `service.start(args, …)` does what the command line asks, and returns `.Window` when a window has to be opened.
+
+- **`Session`** answers one command at a time on one `Editor`. `schema.blood` and the `commands_*.blood` lists are the only definition of a command: `Command.accept` checks parameters against it at the boundary, and `cutboard commands` and MCP's `tools/list` print it. A command is one of four kinds: it reads, edits, steers the interface, or needs a hosted browser and is refused. An edit is one undo step, or nothing at all when any part of it fails.
+- **`Host`** is a process that has a drawing open: a `Session`, the drawing's lock, and the clients that asked to hear about changes. A window keeps its drawing. A host without one (`serve`, `rpc`, `mcp`) saves by itself and hands the drawing over when a window wants it. A single call on a drawing that nobody has open reads, changes and saves the file, and ends.
+- **`Door`** is the socket. `Door.work` runs in its own fork and only moves lines, so a slow client never holds up drawing. `Host.turn` takes what arrived and answers. One JSON object per line: `{"id":1,"method":"get_scene","params":{}}`. Linux and macOS use a Unix socket (0600, in a folder that is 0700). Windows uses a port on the loopback address whose first line must be a secret, so no web page gets an answer.
+- **Files.** `places.blood` says where everything is; `CUTBOARD_HOME` moves it all, for tests. The untitled drawing saves itself. For other drawings a copy of unsaved work is kept, and comes back at the next start. Saving never writes over what something else wrote to the file. The first start copies what the version before this one kept, and leaves the originals alone.
+
+`app/service_dev` is the same program without a window, for trying things and for `processes.test.ts`, which starts real processes and uses the official MCP client. Its `stand_in` shows all that a window has to do for the service.
+
 ## Widget
 
 `app/widget` is the toolkit that `chrome` draws the interface with. The application keeps all state in its own structs. A function describes the whole interface from that state, and runs again whenever something may have changed. A control returns what happened to it from the call that describes it:

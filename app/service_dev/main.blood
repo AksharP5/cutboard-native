@@ -9,9 +9,58 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, 
         match service.start(args, "0-dev", fonts, move signals) {
             .Done(code) => code
             .Window(w) => {
+                if std.sys.Env.var("CUTBOARD_STAND_IN") is .Some(how) {
+                    let shown = try stand_in(w, fonts, how == "loopback")
+                    if shown is .Err(why) { std.sys.Stdio.eprintln("cutboard: ${why.code}: ${why.message}") }
+                    return if shown is .Ok(_) { 0 } else { 1 }
+                }
                 std.sys.Stdio.eprintln("cutboard: this build has no window. It would open ${w.file ?? "the untitled drawing"}${if w.link is .Some(url) { " at $url" } else { "" }}.")
                 3
             }
         }
     }
 }
+
+/// What a window does for the service, without one: prints the address, then a line for everything that is asked of it.
+priv fn stand_in(w: service.OpenWindow, font_path: str, loopback: bool)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
+    fails { service.Failure }
+{
+    let places = service.Places.find()
+    let fonts = typeface.Fonts.open(font_path) catch { why => fail service.Failure { code: "NO_FONTS", message: "$why" } }
+    let e = service.empty_editor(move fonts, 1, now_ms())
+    defer e.close().close()
+    let door = service.open_door(places, w.socket, loopback)?
+    let shown = provide { service.Quiet } {
+        scope {
+            let work = fork { door.work() }
+            let shown = try show_and_wait(w, places, font_path, door, mut e)
+            door.stop()
+            work.join_ok()
+            shown
+        }
+    }
+    door.close()
+    shown?
+}
+
+priv fn show_and_wait(w: service.OpenWindow, places: service.Places, font_path: str, door: service.Door, mut e: editor.Editor)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { service.Failure }
+{
+    let h = service.Host.new(places, font_path, std.sys.Process.pid().to_u64(), door.address, true)
+    let shown = try h.show(mut e, w.file, now_ms())
+    if shown is .Ok(_) {
+        say(door.address)
+        while !h.is_ending {
+            let _ = h.turn(mut e, door, now_ms())
+            for wish in std.mem.take(mut h.wishes) { match wish { .Raise { token } => say("raise ${token ?? ""}") } }
+            std.sys.Clock.sleep(std.time.millis(2))
+        }
+    }
+    h.close(mut e, now_ms())
+    shown?
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$line\n")) }
+
+priv fn now_ms() -> f64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1000000).to_f64() }
