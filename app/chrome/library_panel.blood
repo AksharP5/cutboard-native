@@ -271,17 +271,19 @@ priv fn unit_box(mut ui: widget.Ui, name: str, is_on: bool) -> Option<widget.Mod
 }
 
 priv fn LibraryPanel.picture(l: LibraryPanel, mut p: Parts, mut e: editor.Editor, item: Option<u64>, room: geo.Size, is_large: bool, density: f64) -> Option<Shown> {
-    let is_dark = e.state.theme is .Dark
-    let look = std.f64.to_bits(density) ^ (if is_dark { 1 } else { 0 })
-    let (key, content) = if item is .Some(i) {
-        let x = e.library[i]
-        let content: u64 = 0
-        for y in x.elements { content = std.hash.mix64(content ^ y.version_nonce.to_u64()) }
-        (if is_large { "large item ${x.id}" } else { "item ${x.id}" }, content)
-    } else { ("selected", l.pending) }
-    p.pictures.show(key, std.hash.mix64(content ^ look), p.now) {
-        let elements = if item is .Some(i) { e.library[i].elements.clone() } else { [e.scene.elements[i].clone() for i in pending_elements(mut e)] }
-        PictureOrder { elements: move elements, state: model.AppState {}, options: render.ExportOptions { is_dark, background: .None }, room, fills: is_large, keeps: item is .Some(_) }
+    if item is .Some(i) { return p.item_picture(e, e.library[i], if is_large { "large item ${e.library[i].id}" } else { "item ${e.library[i].id}" }, room, density, is_large) }
+    p.pictures.show("selected", std.hash.mix64(l.pending ^ picture_look(e, density)), p.now) {
+        PictureOrder { elements: [e.scene.elements[i].clone() for i in pending_elements(mut e)], state: model.AppState {}, options: render.ExportOptions { is_dark: e.state.theme is .Dark, background: .None }, room }
+    }
+}
+
+priv fn picture_look(e: editor.Editor, density: f64) -> u64 { std.f64.to_bits(density) ^ (if e.state.theme is .Dark { 1 } else { 0 }) }
+
+fn Parts.item_picture(mut p: Parts, e: editor.Editor, item: model.LibraryItem, key: str, room: geo.Size, density: f64, fills: bool) -> Option<Shown> {
+    let content: u64 = 0
+    for y in item.elements { content = std.hash.mix64(content ^ y.version_nonce.to_u64()) }
+    p.pictures.show(key, std.hash.mix64(content ^ picture_look(e, density)), p.now) {
+        PictureOrder { elements: item.elements.clone(), state: model.AppState {}, options: render.ExportOptions { is_dark: e.state.theme is .Dark, background: .None }, room, fills, keeps: true }
     }
 }
 

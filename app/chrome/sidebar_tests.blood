@@ -82,3 +82,63 @@ test "search on the canvas" { provide { std.sys.Host, std.tasks.PoolTasks } {
         s.compare(state, without: [x for x in AI_TABS], skip: ["there", "hello", "say again to everyone who ..."])?
     }
 } }
+
+/// A library file as the public ones are: the old format, whose items have no status, and one item with a name.
+priv fn library_file(mut s: Stage) -> str {
+    s.draw("r")
+    let items = [model.LibraryItem { id: "named", created: 1.0, name: .Some("Café table"), elements: [x.clone() for x in s.e.scene.elements] }]
+    s.key("Delete")
+    model.serialize_library_as_json(items, model.EXPORT_SOURCE)
+}
+
+test "a library from a link is added after a question, unless it was asked for here" { provide { std.sys.Host } {
+    let s = Stage.open()?
+    defer s.close()
+    let text = library_file(mut s)
+    let question = "This will add 1 shape(s) to your library. Are you sure?"
+    let _ = s.c.install_library(mut s.e, .Some(text), .Some("someone else"), s.clock)
+    s.settle()
+    assert s.e.library.is_empty()
+    assert s.c.ui.access().any({ a => a.name == question })
+    s.click(.Button, "Cancel")?
+    assert s.e.library.is_empty()
+    let _ = s.c.install_library(mut s.e, .Some(text), .None, s.clock)
+    s.settle()
+    s.click(.Button, "Confirm")?
+    assert s.e.library.len() == 1
+    assert s.e.state.open_sidebar is .Some(_)
+
+    s.e.library.clear()
+    s.c.parts.sidebar.token = "ours"
+    let _ = s.c.install_library(mut s.e, .Some(text), .Some("ours"), s.clock)
+    assert s.e.library.len() == 1
+    // The same again changes nothing.
+    let _ = s.c.install_library(mut s.e, .Some(text), .Some("ours"), s.clock)
+    assert s.e.library.len() == 1
+    let _ = s.c.install_library(mut s.e, .Some("no library"), .Some("ours"), s.clock)
+    s.settle()
+    assert s.has(.Dialog, "Error")
+} }
+
+test "items of the library in the command palette" { provide { std.sys.Host } {
+    let s = Stage.open()?
+    defer s.close()
+    let text = library_file(mut s)
+    s.c.parts.sidebar.token = "ours"
+    let _ = s.c.install_library(mut s.e, .Some(text), .Some("ours"), s.clock)
+    s.e.state.open_sidebar = .None
+    s.key("/", CTRL)
+    s.wait(300.0)
+    assert !s.has(.ListItem, "Café table")
+    s.type_text("c")
+    assert !s.has(.ListItem, "Café table")
+    s.type_text("afe t")
+    assert s.has(.ListItem, "Café table")
+    let before = s.e.scene.elements.count({ x => !x.is_deleted })
+    s.key("Enter")
+    assert s.e.scene.elements.count({ x => !x.is_deleted }) == before + 1
+    // It can be used again without typing.
+    s.key("/", CTRL)
+    s.wait(300.0)
+    assert s.has(.ListItem, "Café table")
+} }

@@ -4,7 +4,7 @@ namespace chrome
 
 /// Where a command is listed, in the order of the palette.
 @derive(Copy, Eq, Show)
-enum Category { App, Export, Editor, Tools, Elements }
+enum Category { App, Export, Editor, Tools, Elements, Library }
 
 /// Upstream has these in English only.
 fn category_name(c: Category) -> str {
@@ -14,6 +14,7 @@ fn category_name(c: Category) -> str {
         .Editor => "Editor"
         .Tools => "Tools"
         .Elements => "Elements"
+        .Library => "Library"
     }
 }
 
@@ -32,6 +33,8 @@ enum Deed {
     Choose(model.ToolType)
     Lock
     Mermaid
+    /// Puts an item of the library on the canvas, which is known by a hash of its id.
+    Insert(u64)
 }
 
 struct Command {
@@ -97,6 +100,10 @@ fn Parts.commands(p: Parts, mut e: editor.Editor) -> Vec<Command> {
     for name in ELEMENT_ACTIONS { out.push(p.action_command(mut e, name, .Elements)) }
     out.push(command(p.t("labels.changeStroke"), widget.Icon.BucketFill, .Elements, "", "color outline", .Popup(.ElementStroke)))
     out.push(command(p.t("labels.changeBackground"), widget.Icon.BucketFill, .Elements, "", "color fill", .Popup(.ElementBackground)))
+    for item in e.library {
+        let name = item.name ?? ""
+        if !name.is_empty() { out.push(command(name.clone(), widget.Icon.Library, .Library, "", "", .Insert(item_hash(item)))) }
+    }
     out
 }
 
@@ -217,9 +224,11 @@ fn is_command_available(mut e: editor.Editor, c: Command) -> bool {
             let sections = e.style_sections()
             if popup is .ElementStroke { sections.stroke_color } else { sections.background_color }
         }
-        .ConfirmClear | .Library | .CanvasBackground | .Choose(_) | .Lock | .Mermaid => !is_viewing
+        .ConfirmClear | .Library | .CanvasBackground | .Choose(_) | .Lock | .Mermaid | .Insert(_) => !is_viewing
     }
 }
+
+fn item_hash(item: model.LibraryItem) -> u64 { std.hash.wyhash(item.id, 0) }
 
 fn Parts.do_command(mut p: Parts, mut e: editor.Editor, deed: Deed) {
     match deed {
@@ -240,6 +249,10 @@ fn Parts.do_command(mut p: Parts, mut e: editor.Editor, deed: Deed) {
         .Choose(ty) => e.set_active_tool(ty)
         .Lock => e.toggle_lock()
         .Mermaid => e.state.open_dialog = .Some(.Ttd { tab: .Mermaid })
+        .Insert(of) => {
+            let ids = [x.id.clone() for x in e.library if item_hash(x) == of]
+            p.requests.append_move(e.handle(.Library(.Insert { ids }), p.now))
+        }
     }
     p.commit(mut e)
 }
