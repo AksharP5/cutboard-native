@@ -5,7 +5,6 @@
 Runs on a private desktop (see desktop.py). Says what each step came to, and fails when any did.
 """
 
-import functools
 import http.server
 import json
 import os
@@ -240,23 +239,26 @@ def sharp_after_zoom(s):
 
 
 def pictures_of_a_page(s):
-    """Pasting a part of a web page brings its pictures, which come from where the page has them."""
-    folder = s.desktop.home / "site"
-    folder.mkdir()
-    (folder / "a.png").write_bytes(png(120, 90, (25, 113, 194)))
-    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(http.server.SimpleHTTPRequestHandler, directory=folder)) as site:
+    """Pasting a part of a web page fetches its pictures, but never from this computer or the home network: a page could
+    otherwise have Cutboard ask the router or a local program for something."""
+    asked = []
+
+    class Site(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            asked.append(self.path)
+            self.send_error(404)
+
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Site) as site:
         threading.Thread(target=site.serve_forever, daemon=True).start()
         html = s.desktop.home / "part.html"
         html.write_text(f'<p>words</p><img src="http://127.0.0.1:{site.server_port}/a.png">')
         with html.open("rb") as file:
             s.desktop.start("wl-copy", "-t", "text/html", stdin=file).wait(5)
-        s.hands.move(700, 500)
         s.hands.key("ctrl+v")
-        time.sleep(1)
-        made = s.save(s.desktop.home / "page.excalidraw")
+        s.wait_for_question()
         site.shutdown()
-    s.shot("pictures-of-a-page")
-    assert sorted(e["type"] for e in made) == ["image", "text"], made
+    s.shot("picture-not-fetched")
+    assert not asked, asked
 
 
 def flowchart(s):
