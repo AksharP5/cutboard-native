@@ -1,0 +1,228 @@
+/// Draws Cynefin diagrams. Port of Pele's `diagrams/cynefin/render.ts`.
+namespace mermaid
+
+/// `column` and `row` are its place among the four around the middle, `color` its series color.
+struct DomainLook { name: str, title: str, model: str, practice: str, column: f64 = 0.0, row: f64 = 0.0, color: i64 }
+
+const BADGE_GAP: f64 = 6.0
+const DOMAIN_MARGIN: f64 = 20.0
+const OVAL_ROOM: f64 = 10.0
+const CONFUSION: u64 = 4
+
+/// The confusion domain, in the middle, is the last.
+priv fn domain_looks() -> [DomainLook; 5] {
+    [
+        DomainLook { name: "complex", title: "Complex", model: "Probe → Sense → Respond", practice: "Emergent Practices", color: 0 }
+        DomainLook { name: "complicated", title: "Complicated", model: "Sense → Analyse → Respond", practice: "Good Practices", column: 1.0, color: 1 }
+        DomainLook { name: "chaotic", title: "Chaotic", model: "Act → Sense → Respond", practice: "Novel Practices", row: 1.0, color: 3 }
+        DomainLook { name: "clear", title: "Clear", model: "Sense → Categorise → Respond", practice: "Best Practices", column: 1.0, row: 1.0, color: 2 }
+        DomainLook { name: "confusion", title: "Confusion", model: "", practice: "Disorder", color: 4 }
+    ]
+}
+
+struct DomainBadge { text: str, label: Label, w: f64, h: f64, overflow: bool }
+
+struct DomainBlock { name: str, title: Label, subtitles: Vec<Label> = [], badges: Vec<DomainBadge> = [], w: f64 = 0.0, h: f64 = 0.0, cx: f64 = 0.0, cy: f64 = 0.0 }
+
+/// A curve between two domains with one control point.
+@derive(Copy)
+struct Bow { x0: f64, y0: f64, x1: f64, y1: f64, x2: f64, y2: f64 }
+
+fn Bow.point(b: Bow, t: f64) -> geo.Point {
+    let u = 1.0 - t
+    geo.Point { x: u * u * b.x0 + 2.0 * u * t * b.x1 + t * t * b.x2, y: u * u * b.y0 + 2.0 * u * t * b.y1 + t * t * b.y2 }
+}
+
+struct CynefinDrawing { look: Look, small: f64, badge_size: f64, blocks: Vec<DomainBlock> = [], rx: f64 = 0.0, ry: f64 = 0.0, x0: f64 = 0.0, right: f64 = 0.0, cx: f64 = 0.0, cy: f64 = 0.0 }
+
+fn CynefinDrawing.badge(d: CynefinDrawing, text: str, overflow: bool) -> DomainBadge needs { Widths } {
+    let label = layout_label(text, false, d.look.face, d.badge_size, 200.0)
+    DomainBadge { text: text.clone(), label: label.clone(), w: label.width + 20.0, h: geo.js.max(label.height, geo.js.round(d.badge_size * 1.5)) + 8.0, overflow }
+}
+
+fn CynefinDrawing.block(d: CynefinDrawing, look: DomainLook, items: [str], described: bool) -> DomainBlock needs { Widths } {
+    let title = title_label(look.title, d.look.face, d.look.size, 4000.0)
+    let b = DomainBlock { name: look.name.clone(), title: title.clone(), w: title.width, h: title.height }
+    if described { for text in [look.model.clone(), look.practice.clone()] { if !text.is_empty() { b.subtitles.push(layout_label(text, false, d.look.face, d.small, 4000.0, STYLE_ITALIC)) } } }
+    let shown = if look.name == "confusion" && items.len() > 3 { 3 } else { items.len() }
+    for i in 0..shown { b.badges.push(d.badge(items[i], false)) }
+    if shown < items.len() { b.badges.push(d.badge("+${items.len() - shown} more", true)) }
+    for s in b.subtitles {
+        b.w = geo.js.max(b.w, s.width)
+        b.h += s.height
+    }
+    if !b.badges.is_empty() { b.h += 4.0 }
+    for badge in b.badges {
+        b.w = geo.js.max(b.w, badge.w)
+        b.h += BADGE_GAP + badge.h
+    }
+    b
+}
+
+fn CynefinDrawing.block_svg(d: CynefinDrawing, b: DomainBlock) -> str {
+    let y = b.cy - b.h / 2.0
+    let out = label_svg(b.title, b.cx, y + b.title.height / 2.0, " class=\"pele-label\" font-weight=\"var(--_hw)\"")
+    y += b.title.height
+    for s in b.subtitles {
+        out.push(label_svg(s, b.cx, y + s.height / 2.0, " class=\"pele-cynefin-subtitle\" font-size=\"${number_text(d.small)}\" font-style=\"italic\" fill=\"var(--_m)\""))
+        y += s.height
+    }
+    y += 4.0
+    for item in b.badges {
+        y += BADGE_GAP
+        let open = if item.overflow { "<g class=\"pele-node pele-cynefin-overflow\">" } else { "<g class=\"pele-node\" data-id=\"${esc_text(item.text)}\">" }
+        out.push("$open<rect x=\"${num(b.cx - item.w / 2.0)}\" y=\"${num(y)}\" width=\"${num(item.w)}\" height=\"${num(item.h)}\" fill=\"var(--_bg)\" stroke=\"var(--_b)\"${if item.overflow { " stroke-dasharray=\"3 2\"" } else { "" }}$ROUNDED/>")
+        out.push(label_svg(item.label, b.cx, y + item.h / 2.0, " class=\"pele-label\" font-size=\"${number_text(d.badge_size)}\"${if item.overflow { " fill=\"var(--_m)\"" } else { "" }}"))
+        out.push("</g>")
+        y += item.h
+    }
+    "<g class=\"pele-cynefin-domain\" data-id=\"${b.name}\">$out</g>"
+}
+
+priv fn squared(x: f64) -> f64 { x * x }
+
+/// Whether a point is in a domain's texts, with some room around, or in the oval in the middle.
+fn CynefinDrawing.holds(d: CynefinDrawing, k: u64, p: geo.Point) -> bool {
+    let b = d.blocks[k]
+    if k == CONFUSION { return squared((p.x - d.cx) / (d.rx + 4.0)) + squared((p.y - d.cy) / (d.ry + 4.0)) <= 1.0 }
+    (p.x - b.cx).abs() <= b.w / 2.0 + 8.0 && (p.y - b.cy).abs() <= b.h / 2.0 + 8.0
+}
+
+/// Where a curve goes over the edge of a domain, between two places on it.
+fn CynefinDrawing.crossing(d: CynefinDrawing, bow: Bow, k: u64, from: f64, to: f64, leaving: bool) -> f64 {
+    let lo = from
+    let hi = to
+    for _ in 0..16 {
+        let mid = (lo + hi) / 2.0
+        if d.holds(k, bow.point(mid)) == leaving { lo = mid } else { hi = mid }
+    }
+    (lo + hi) / 2.0
+}
+
+/// An arrow from domain `a` to `b`, or nothing when they cover each other. `repeat` is how many there are between them already.
+fn CynefinDrawing.transition(d: CynefinDrawing, t: CynefinTransition, a: u64, b: u64, repeat: f64) -> str needs { Widths } {
+    let from = d.blocks[a]
+    let to = d.blocks[b]
+    let dx = to.cx - from.cx
+    let dy = to.cy - from.cy
+    let len = one_if_zero(hypot(dx, dy))
+    let mx = (from.cx + to.cx) / 2.0
+    let my = (from.cy + to.cy) / 2.0
+    // Curves bow away from the middle of the diagram, which keeps them off the oval.
+    let outward = if -dy * (mx - d.cx) + dx * (my - d.cy) >= 0.0 { 1.0 } else { -1.0 }
+    let nx = -dy / len * outward
+    let ny = dx / len * outward
+    // A diagonal runs through the middle, so it bows far enough to pass the oval.
+    let diagonal = a != CONFUSION && b != CONFUSION && dx.abs() > 1.0 && dy.abs() > 1.0
+    let off = (if diagonal { 2.0 * (hypot(d.rx * nx, d.ry * ny) + 16.0) } else { len * 0.15 }) + repeat * 56.0
+    let bow = Bow { x0: from.cx, y0: from.cy, x1: mx + nx * off, y1: my + ny * off, x2: to.cx, y2: to.cy }
+    let i: f64 = 1.0
+    while i <= 48.0 && d.holds(a, bow.point(i / 48.0)) { i += 1.0 }
+    if i > 48.0 { return "" }
+    let t0 = d.crossing(bow, a, (i - 1.0) / 48.0, i / 48.0, true)
+    while i <= 48.0 && !d.holds(b, bow.point(i / 48.0)) { i += 1.0 }
+    let t1 = if i > 48.0 { 1.0 } else { d.crossing(bow, b, (i - 1.0) / 48.0, i / 48.0, false) }
+
+    let start = bow.point(t0)
+    let end = bow.point(t1)
+    let mixed = (1.0 - t0) * t1 + t0 * (1.0 - t1)
+    let qx = (1.0 - t0) * (1.0 - t1) * bow.x0 + mixed * bow.x1 + t0 * t1 * bow.x2
+    let qy = (1.0 - t0) * (1.0 - t1) * bow.y0 + mixed * bow.y1 + t0 * t1 * bow.y2
+    let el = one_if_zero(hypot(end.x - qx, end.y - qy))
+    let ux = (end.x - qx) / el
+    let uy = (end.y - qy) / el
+    let head = marker("arrow_point", end.x, end.y, ux, uy, "var(--_l)")
+    let trim = marker_trim("arrow_point")
+    let text = ""
+    if !t.label.is_empty() {
+        let label = layout_label(t.label, false, d.look.face, d.small, 200.0)
+        let p = bow.point((t0 + t1) / 2.0)
+        let away = nx.abs() * label.width / 2.0 + ny.abs() * label.height / 2.0 + 6.0
+        let half = label.width / 2.0 + 4.0
+        let tx = geo.js.min(geo.js.max(p.x + nx * away, d.x0 + half), geo.js.max(d.right - half, d.x0 + half))
+        text = label_svg(label, tx, p.y + ny * away, " class=\"pele-edge-label\" font-size=\"${number_text(d.small)}\"")
+    }
+    "<g class=\"pele-edge\" data-id=\"${t.from}-${t.to}\"><path d=\"M${xy(start.x, start.y)}Q${xy(qx, qy)} ${xy(end.x - ux * trim, end.y - uy * trim)}\" fill=\"none\" stroke=\"var(--_l)\"/>$head$text</g>"
+}
+
+priv fn one_if_zero(x: f64) -> f64 { if x == 0.0 { 1.0 } else { x } }
+
+fn render_cynefin(db: CynefinDb, config: Conf, look: Look) -> Drawing needs { Widths } {
+    let conf = config.get("cynefin")
+    let amplitude = bounded_setting(conf, "boundaryAmplitude", 8.0, 0.0, 50.0)
+    let own_seed = bounded_setting(conf, "seed", 0.0, -1000000000000000.0, 1000000000000000.0)
+    let seed = if own_seed == 0.0 { NAME_SEED } else { own_seed }
+    let d = CynefinDrawing { look: look.clone(), small: geo.js.round(look.size * 0.8125), badge_size: geo.js.round(look.size * 0.875) }
+    let looks = domain_looks()
+    for l in looks { d.blocks.push(d.block(l, db.items(l.name), !conf.get("showDomainDescriptions").is_false())) }
+    d.rx = geo.js.max(88.0, d.blocks[CONFUSION].w * 0.71 + 8.0)
+    d.ry = geo.js.max(64.0, d.blocks[CONFUSION].h * 0.71 + 6.0)
+
+    let quad_w = bounded_setting(conf, "width", 640.0, 100.0, 10000.0) / 2.0
+    let quad_h = bounded_setting(conf, "height", 440.0, 100.0, 10000.0) / 2.0
+    for b in d.blocks[..4] {
+        quad_w = geo.js.max(quad_w, b.w + 2.0 * DOMAIN_MARGIN)
+        quad_h = geo.js.max(quad_h, b.h + 2.0 * DOMAIN_MARGIN)
+    }
+    // A block sits in the middle of its quadrant, so its inner corner must stay clear of the oval.
+    for b in d.blocks[..4] {
+        if squared((quad_w - b.w) / 2.0 / (d.rx + OVAL_ROOM)) + squared((quad_h - b.h) / 2.0 / (d.ry + OVAL_ROOM)) >= 1.0 { continue }
+        let wider = b.w + 2.0 * (d.rx + OVAL_ROOM)
+        let taller = b.h + 2.0 * (d.ry + OVAL_ROOM)
+        if wider * quad_h <= quad_w * taller { quad_w = geo.js.max(quad_w, wider) } else { quad_h = geo.js.max(quad_h, taller) }
+    }
+
+    let title = title_label(db.heading.title, look.face, look.size, 4000.0)
+    let title_h = if title.height > 0.0 { title.height + 12.0 } else { 0.0 }
+    let width = 2.0 * quad_w
+    let height = 2.0 * quad_h
+    let y0 = PAD + title_h
+    let bottom = y0 + height
+    d.x0 = PAD
+    d.right = PAD + width
+    d.cx = PAD + quad_w
+    d.cy = y0 + quad_h
+
+    let fold = wave_curve(y0, d.cy, d.cx, seed, amplitude, WaveLook { vertical: true, point_step: 17.0, control_step: 31.0, control_shift: 7.0, pin_end: true })
+    let west = wave_curve(PAD, d.cx, d.cy, seed + 100.0, amplitude, WaveLook { vertical: false, point_step: 23.0, control_step: 37.0, control_shift: 11.0, pin_end: true })
+    let east = wave_curve(d.cx, d.right, d.cy, seed + 200.0, amplitude, WaveLook { vertical: false, point_step: 23.0, control_step: 37.0, control_shift: 11.0, pin_start: true })
+    let drop = cliff_curve(d.cx, d.cy, bottom, width * 0.03)
+    let regions = [
+        "M${xy(PAD, y0)}L${curve_start(fold)}${along_curve(fold)}${back_along_curve(west)}Z"
+        "M${curve_start(fold)}L${xy(d.right, y0)}L${curve_end(east)}${back_along_curve(east)}${back_along_curve(fold)}Z"
+        "M${curve_start(west)}${along_curve(west)}${along_curve(drop)}L${xy(PAD, bottom)}Z"
+        "M${curve_start(east)}${along_curve(east)}L${xy(d.right, bottom)}L${curve_end(drop)}${back_along_curve(drop)}Z"
+    ]
+    let fills = ""
+    let domains = ""
+    for i: u64 in 0..5 {
+        d.blocks[i].cx = if i == CONFUSION { d.cx } else { PAD + quad_w * (looks[i].column + 0.5) }
+        d.blocks[i].cy = if i == CONFUSION { d.cy } else { y0 + quad_h * (looks[i].row + 0.5) }
+        if i < 4 { fills.push("<path class=\"pele-cynefin-region\" data-id=\"${looks[i].name}\" d=\"${regions[i]}\" fill=\"${series_color(looks[i].color)}\" fill-opacity=\"0.14\"/>") }
+        domains.push(d.block_svg(d.blocks[i]))
+    }
+
+    let edges = ""
+    let seen: Map<u64, u64> = Map.new()
+    for t in db.transitions {
+        let a: u64 = 0
+        let b: u64 = 0
+        for i: u64 in 0..5 {
+            if looks[i].name == t.from { a = i }
+            if looks[i].name == t.to { b = i }
+        }
+        let key = std.num.min<u64>(a, b) * 5 + std.num.max<u64>(a, b)
+        let repeat = seen.lookup(key) ?? 0
+        seen.insert(key, repeat + 1)
+        edges.push(d.transition(t, a, b, repeat.to_f64()))
+    }
+    let oval = ellipse_path(d.cx, d.cy, d.rx, d.ry)
+    let content = cat([
+        label_svg(title, PAD + width / 2.0, PAD + title.height / 2.0, " class=\"pele-title\" font-weight=\"var(--_tw)\""), "<g class=\"pele-cynefin-regions\">$fills</g>"
+        "<g class=\"pele-cynefin-boundaries\" fill=\"none\" stroke=\"var(--_b)\" stroke-dasharray=\"6 3\"><path d=\"${curve_path(fold)}\"/><path d=\"${curve_path(west)}\"/><path d=\"${curve_path(east)}\"/>"
+        "<path class=\"pele-cynefin-cliff\" d=\"${curve_path(drop)}\" stroke=\"var(--_l)\" stroke-width=\"2\" stroke-dasharray=\"none\" stroke-linecap=\"round\"/></g><path d=\"$oval\" fill=\"var(--_bg)\"/>"
+        "<path class=\"pele-cynefin-region\" data-id=\"confusion\" d=\"$oval\" fill=\"${series_color(4)}\" fill-opacity=\"0.18\" stroke=\"var(--_b)\" stroke-dasharray=\"4 2\"/>"
+        domains, group_svg("class=\"pele-edges\"", edges)
+    ])
+    svg_document("cynefin", std.f64.ceil(geo.js.max(width, title.width) + 2.0 * PAD), std.f64.ceil(height + title_h + 2.0 * PAD), look, db.heading.acc, content)
+}

@@ -1,0 +1,237 @@
+/// Mindmaps. Port of Pele's `diagrams/mindmap/db.ts` and `render.ts`.
+namespace mermaid
+
+const MIND_GAP_X: f64 = 36.0
+const MIND_GAP_Y: f64 = 8.0
+/// Between two subtrees, of which at least one has children of its own.
+const MIND_GROUP_GAP: f64 = 18.0
+const BRANCH_GAP_X: f64 = 52.0
+const BRANCH_GAP_Y: f64 = 28.0
+
+/// `section` is the number of the branch off the root it is in, up to eleven, and -1 for the root. Nodes are depth first, the root first.
+struct MindNode { id: str, text: str, shape: str, level: i64, section: i64 = -1, parent: u64 = NONE, children: Vec<u64> = [], class_name: str = "" }
+
+struct MindmapDb { title: str = "", nodes: Vec<MindNode> = [] }
+
+fn parse_mindmap(source: str, title: str) -> MindmapDb fails { Fault } {
+    let outline = parse_outline(source, "mindmap")
+    let db = MindmapDb { title: title.clone() }
+    // The chain of nodes that can still take children, each indented more than the one before.
+    let open: Vec<u64> = []
+    for item in outline.items {
+        let n = db.nodes.len()
+        match item {
+            .Node(o) => {
+                while !open.is_empty() && db.nodes[open[open.len() - 1]].level >= o.level { open.truncate(open.len() - 1) }
+                if open.is_empty() && n > 0 { fail plain_fault("There can be only one root. No parent could be found for (\"${o.text}\")", .Semantic) }
+                let node = MindNode { id: o.id.clone(), text: o.text.clone(), shape: o.shape.clone(), level: o.level }
+                if !open.is_empty() {
+                    let p = open[open.len() - 1]
+                    node.parent = p
+                    node.section = if p == 0 { (db.nodes[p].children.len() % 11).to_i64() } else { db.nodes[p].section }
+                    db.nodes[p].children.push(n)
+                }
+                open.push(n)
+                db.nodes.push(node)
+            }
+            .Class(name) => if n > 0 { db.nodes[n - 1].class_name = name.clone() }
+            .Icon(_) => {}
+        }
+    }
+    if outline.fault is .Some(e) { fail e.clone() }
+    db
+}
+
+/// A node on the map. Each subtree takes a band of height `extent`: `rel` is a subtree's offset among its siblings, `own` the node's offset inside
+/// its band, and `kids` that of its children's bands. Links meet a node at its middle.
+struct MindBox {
+    label: Label
+    shape: str
+    w: f64 = 0.0
+    h: f64 = 0.0
+    dy: f64 = 0.0
+    extent: f64 = 0.0
+    rel: f64 = 0.0
+    own: f64 = 0.0
+    kids: f64 = 0.0
+    x: f64 = 0.0
+    y: f64 = 0.0
+    band: f64 = 0.0
+    dir: f64 = 0.0
+}
+
+fn MindBox.middle(b: MindBox) -> f64 { b.h / 2.0 }
+
+struct MindMap { nodes: Vec<MindNode>, boxes: Vec<MindBox> = [], stacked: f64 = 0.0 }
+
+fn MindMap.measure(mut m: MindMap, look: Look, wrap: f64) needs { Widths } {
+    for i in 0..m.nodes.len() {
+        let node = m.nodes[i]
+        let label = layout_label(node.text, true, look.face, look.size, wrap)
+        let th = geo.js.max(label.height, geo.js.round(look.size * 1.5))
+        let shape = if node.shape.is_empty() && i == 0 { "stadium" } else { node.shape[..] }
+        let b = MindBox { label: label.clone(), shape: shape.clone() }
+        if shape.is_empty() {
+            // Without a shape of its own a node is plain text when it ends a branch, and a tinted pill when the branch goes on.
+            let pill = !node.children.is_empty()
+            b.w = label.width + 2.0 * (if pill { 12.0 } else { 6.0 })
+            b.h = th + (if pill { 6.0 } else { 0.0 })
+        } else {
+            let s = shape_size(shape, label.width, th)
+            b.w = s.w
+            b.h = s.h
+            b.dy = s.dy
+        }
+        m.boxes.push(b)
+    }
+}
+
+/// Stacks subtrees top to bottom and returns the height at which the middle of their parent belongs.
+fn MindMap.stack(mut m: MindMap, list: [u64], gap: f64) -> f64 {
+    let y: f64 = 0.0
+    let last: f64 = 0.0
+    for k in 0..list.len() {
+        let c = list[k]
+        m.boxes[c].rel = y
+        let grouped = !m.nodes[c].children.is_empty() || k + 1 < list.len() && !m.nodes[list[k + 1]].children.is_empty()
+        last = if grouped { geo.js.max(gap, MIND_GROUP_GAP) } else { gap }
+        y += m.boxes[c].extent + last
+    }
+    m.stacked = y - last
+    let a = m.boxes[list[0]]
+    let b = m.boxes[list[list.len() - 1]]
+    (a.rel + a.own + a.middle() + b.rel + b.own + b.middle()) / 2.0
+}
+
+/// The first branches go right and the rest left, split where the two sides are closest in height.
+fn MindMap.split_at(m: MindMap, branches: [u64]) -> u64 {
+    let total: f64 = 0.0
+    for c in branches { total += m.boxes[c].extent }
+    let count = branches.len()
+    let split = count
+    let best: f64 = std.f64.INFINITY
+    let right: f64 = 0.0
+    for k in 1..count {
+        right += m.boxes[branches[k - 1]].extent
+        let diff = (2.0 * right - total + (2.0 * k.to_f64() - count.to_f64()) * BRANCH_GAP_Y).abs()
+        if diff < best {
+            best = diff
+            split = k
+        }
+    }
+    split
+}
+
+fn MindMap.place(mut m: MindMap) {
+    let n = m.nodes.len()
+    if n == 0 { return }
+    for k in 1..n {
+        let i = n - k
+        let children = m.nodes[i].children.clone()
+        let h = m.boxes[i].h
+        if children.is_empty() {
+            m.boxes[i].extent = h
+            continue
+        }
+        let top = m.stack(children, MIND_GAP_Y) - m.boxes[i].middle()
+        let low = geo.js.min(0.0, top)
+        m.boxes[i].extent = geo.js.max(m.stacked, top + h) - low
+        m.boxes[i].own = top - low
+        m.boxes[i].kids = -low
+    }
+    let branches = m.nodes[0].children.clone()
+    let split = m.split_at(branches)
+    for right in [true, false] {
+        let list = if right { branches[..split] } else { branches[split..] }
+        if list.is_empty() { continue }
+        let middle = m.stack(list, BRANCH_GAP_Y)
+        for c in list {
+            m.boxes[c].band = m.boxes[c].rel - middle
+            m.boxes[c].dir = if right { 1.0 } else { -1.0 }
+        }
+    }
+    m.boxes[0].y = -m.boxes[0].h / 2.0
+    for i in 0..n {
+        if i > 0 { m.boxes[i].y = m.boxes[i].band + m.boxes[i].own }
+        let p = m.boxes[i].clone()
+        for c in m.nodes[i].children {
+            if i > 0 {
+                m.boxes[c].dir = p.dir
+                m.boxes[c].band = p.band + p.kids + m.boxes[c].rel
+            }
+            m.boxes[c].x = p.x + m.boxes[c].dir * (p.w / 2.0 + (if i > 0 { MIND_GAP_X } else { BRANCH_GAP_X }) + m.boxes[c].w / 2.0)
+        }
+    }
+}
+
+fn MindMap.link(m: MindMap, i: u64) -> str {
+    let b = m.boxes[i]
+    let p = m.boxes[m.nodes[i].parent]
+    let from: i64 = if b.dir > 0.0 { 1 } else { 3 }
+    let x1 = p.x + b.dir * (p.w / 2.0 - (if p.shape.is_empty() { 0.0 } else { shape_inset(p.shape, p.w, p.h, from) }))
+    let y1 = p.y + p.middle()
+    let x2 = b.x - b.dir * b.w / 2.0 + (if b.shape.is_empty() { 0.0 } else { b.dir * shape_inset(b.shape, b.w, b.h, 4 - from) })
+    let y2 = b.y + b.middle()
+    let mid = num((x1 + x2) / 2.0)
+    "<path class=\"pele-edge\" d=\"M${xy(x1, y1)}C$mid,${num(y1)} $mid,${num(y2)} ${xy(x2, y2)}\"/>"
+}
+
+/// Every node off the root is filled with a tint of its branch's color and outlined in it. The root is neutral.
+fn MindMap.node_svg(m: MindMap, i: u64, color: str) -> str {
+    let node = m.nodes[i]
+    let b = m.boxes[i]
+    let pill = b.shape.is_empty() && !node.children.is_empty()
+    let tint = " fill=\"$color\" fill-opacity=\"0.22\" stroke=\"$color\""
+    let inner = ""
+    if !b.shape.is_empty() {
+        inner = if i > 0 { draw_shape(b.shape, b.w, b.h, tint, " stroke=\"$color\"") } else { draw_shape(b.shape, b.w, b.h, " fill=\"var(--_s)\" stroke=\"var(--_b)\"", " stroke=\"var(--_b)\"") }
+    } else if pill {
+        inner = "<rect x=\"${num(-b.w / 2.0)}\" y=\"${num(-b.h / 2.0)}\" width=\"${num(b.w)}\" height=\"${num(b.h)}\" rx=\"${num(b.h / 2.0)}\"$tint/>"
+    }
+    let shape = if !b.shape.is_empty() { b.shape[..] } else if pill { "branch" } else { "text" }
+    "<g class=\"pele-node pele-shape-$shape${if i > 0 { "" } else { " pele-root" }}${class_names(node.class_name)}\" data-id=\"${esc_text(node.id)}\" transform=\"translate(${xy(b.x, b.y + b.h / 2.0)})\">$inner${label_svg(b.label, 0.0, b.dy, " class=\"pele-label\"")}</g>"
+}
+
+/// The branches one after the other, and the root last, on top of the links that leave it.
+fn MindMap.content(m: MindMap) -> str {
+    if m.nodes.is_empty() { return "" }
+    let out = ""
+    for branch in m.nodes[0].children {
+        let color = series_color(m.nodes[branch].section)
+        let links = ""
+        let body = ""
+        let i = branch
+        while i < m.nodes.len() && (i == branch || m.nodes[i].parent != 0) {
+            links.push(m.link(i))
+            body.push(m.node_svg(i, color))
+            i += 1
+        }
+        out.push("<g class=\"pele-branch pele-section-${m.nodes[branch].section}\"><g class=\"pele-edges\" fill=\"none\" stroke=\"$color\" stroke-width=\"1.5\">$links</g>$body</g>")
+    }
+    out.push(m.node_svg(0, ""))
+    out
+}
+
+fn render_mindmap(db: MindmapDb, config: Conf, look: Look) -> Drawing needs { Widths } {
+    let own = number_option(config.get("mindmap"), "maxNodeWidth", 0.0)
+    let m = MindMap { nodes: db.nodes.clone() }
+    m.measure(look, if own > 0.0 { geo.js.min(own, 2000.0) } else { 200.0 })
+    m.place()
+    let min_x: f64 = 0.0
+    let max_x: f64 = 0.0
+    let min_y: f64 = 0.0
+    let max_y: f64 = 0.0
+    for b in m.boxes {
+        min_x = geo.js.min(min_x, b.x - b.w / 2.0)
+        max_x = geo.js.max(max_x, b.x + b.w / 2.0)
+        min_y = geo.js.min(min_y, b.y)
+        max_y = geo.js.max(max_y, b.y + b.h)
+    }
+    let title = title_label(db.title, look.face, look.size, 4000.0)
+    let title_h = if title.height > 0.0 { title.height + 16.0 } else { 0.0 }
+    let width = geo.js.max(max_x - min_x, title.width)
+    let total_w = std.f64.ceil(width + 2.0 * PAD)
+    let total_h = std.f64.ceil(max_y - min_y + title_h + 2.0 * PAD)
+    let content = "${top_title(title, total_w)}<g transform=\"translate(${xy(PAD - min_x + (width - max_x + min_x) / 2.0, PAD + title_h - min_y)})\">${m.content()}</g>"
+    svg_document("mindmap", total_w, total_h, look, Accessible {}, content)
+}
