@@ -1,0 +1,101 @@
+/// Pictures of the web views on their way to the app: only what changed, once the app has taken the last ones.
+namespace web
+
+/// Changes are found in tiles this wide, and in bands this high.
+priv const TILE: u32 = 64
+priv const BAND: u32 = 16
+/// More changed bands than this go out as one patch around them.
+priv const MAX_PATCHES: u64 = 24
+
+/// Copies one run of a cairo surface (premultiplied BGRA words) as RGBA bytes. Non-zero when any of it differs from what was there.
+@export("web_convert")
+priv fn convert(src: [u32], mut dst: [u32]) -> u32 {
+    let n = std.num.min(src.len(), dst.len())
+    let changed: u32 = 0
+    for i in 0..n {
+        let p = src[i]
+        let word = p & 0xff00_ff00 | p >> 16 & 0xff | (p & 0xff) << 16
+        changed = changed | word ^ dst[i]
+        dst[i] = word
+    }
+    changed
+}
+
+/// `convert` on memory that is no slice of this process's: rows of `width` pixels. Gives back the changed patches.
+priv fn convert_picture(src: u64, stride: u64, dst: u64, width: u32, height: u32) -> Vec<Patch> needs { Library } {
+    let out: Vec<Patch> = []
+    let row: u64 = width.to_u64() * 4
+    let top: u32 = 0
+    while top < height {
+        let bottom = std.num.min(top + BAND, height)
+        let first = width
+        let last: u32 = 0
+        for y in top..bottom {
+            let from = src + y.to_u64() * stride
+            let to = dst + y.to_u64() * row
+            let x: u32 = 0
+            while x < width {
+                let n = std.num.min(TILE, width - x).to_u64()
+                if Library.convert_run(from + x.to_u64() * 4, n, to + x.to_u64() * 4, n) != 0 {
+                    first = std.num.min(first, x)
+                    last = std.num.max(last, x + n.to_u32())
+                }
+                x += TILE
+            }
+        }
+        if last > first { out.push(Patch { x: first, y: top, w: last - first, h: bottom - top }) }
+        top = bottom
+    }
+    join_patches(move out)
+}
+
+/// Joins patches that touch along their whole width, and all of them when there are too many.
+priv fn join_patches(move bands: Vec<Patch>) -> Vec<Patch> {
+    let out: Vec<Patch> = []
+    for b in bands {
+        if out.len() > 0 {
+            let last = out[out.len() - 1]
+            if last.x == b.x && last.w == b.w && last.y + last.h == b.y {
+                out[out.len() - 1] = Patch { h: last.h + b.h, ..last }
+                continue
+            }
+        }
+        out.push(b)
+    }
+    if out.len() <= MAX_PATCHES { return out }
+    let all = out[0]
+    for p in out {
+        let right = std.num.max(all.x + all.w, p.x + p.w)
+        let bottom = std.num.max(all.y + all.h, p.y + p.h)
+        all.x = std.num.min(all.x, p.x)
+        all.y = std.num.min(all.y, p.y)
+        all.w = right - all.x
+        all.h = bottom - all.y
+    }
+    [all]
+}
+
+/// Sends the picture of a sheet when the app wants one and it shows the placement last asked for.
+fn Host.send_frame(mut h: Host, i: u64) needs { Native, Library, std.Unsafe } {
+    let is_wanted = h.sheets[i].is_painted && !h.sheets[i].is_out && h.sheets[i].is_shown && h.sheets[i].turn != 0 && h.sheets[i].shown_turn == h.sheets[i].turn
+    if !is_wanted { return }
+    let window = gtk(c"gtk_widget_get_window", h.sheets[i].window)
+    if window == 0 { return }
+    let surface = gtk(c"gdk_offscreen_window_get_surface", window)
+    if surface == 0 { return }
+    let _ = gtk(c"cairo_surface_flush", surface)
+    let width = h.sheets[i].width
+    let height = h.sheets[i].height
+    // The window has not caught up with its size yet: painting it will bring this back.
+    if number_of(c"cairo_image_surface_get_width", surface) != width.to_i32() || number_of(c"cairo_image_surface_get_height", surface) != height.to_i32() { return }
+    let data = gtk(c"cairo_image_surface_get_data", surface)
+    if data == 0 { return }
+    let stride = number_of(c"cairo_image_surface_get_stride", surface).to_u64()
+    let patches = convert_picture(data, stride, h.pixels + h.sheets[i].slot.to_u64() * SLOT_BYTES, width, height)
+    if h.sheets[i].is_fresh { patches = [Patch { x: 0, y: 0, w: width, h: height }] }
+    h.sheets[i].is_painted = false
+    h.sheets[i].is_fresh = false
+    if patches.is_empty() { return }
+    h.sheets[i].is_out = true
+    h.report(.Frame { page: h.sheets[i].page, n: h.sheets[i].turn, width, height, patches })
+}

@@ -1,0 +1,267 @@
+/// Tokens of use case diagrams. Port of Pele's `diagrams/usecase/lexer.ts` and `tokens.ts`.
+namespace mermaid
+
+/// Mermaid's tokens that count as words, and those that text without quotes may be made of.
+const USE_WORDS: str = " USECASE ACTOR SYSTEM_BOUNDARY END DIRECTION TD TB BT LR RL NOTE FOR JSON CLASS_DEF CLASS STYLE INCLUDE EXTEND TRUE FALSE IDENTIFIER "
+const USE_LABEL_MARKS: str = " NUMBER AT COMMA COLON HASH_COLOR CSS_IDENTIFIER CSS_ESCAPED_COMMA DASH DOT PERCENT CSS_PUNCTUATION LABEL_PUNCTUATION LABEL_SYMBOL "
+
+/// Keywords, in the order they are tried. One that only starts a longer word is no keyword, but still ends the word before a dash.
+const USE_KEYWORDS: [(str, str); 19] = [
+    ("actor", "ACTOR"), ("systemBoundary", "SYSTEM_BOUNDARY"), ("style", "STYLE"), ("end", "END"), ("direction", "DIRECTION"), ("TD", "TD"), ("TB", "TB"),
+    ("BT", "BT"), ("LR", "LR"), ("RL", "RL"), ("note", "NOTE"), ("for", "FOR"), ("false", "FALSE"), ("json", "JSON"), ("classDef", "CLASS_DEF"),
+    ("class", "CLASS"), ("true", "TRUE"), ("extend", "EXTEND"), ("include", "INCLUDE")
+]
+
+/// Where a span is: its line, its column and its offsets, all in the definition as it was written.
+priv fn place_text(start: u64, end: u64) -> str { "line ${written_line(start)}, column ${written_column(start)} [${written_offset(start)},${written_offset(end)})" }
+
+/// The end of a string that opens at `from`, or 0 when its line ends first.
+priv fn quoted_end(src: str, from: u64) -> u64 {
+    let quote = at(src, from)
+    let q = from + 1
+    while q < src.len() && !(at(src, q) is '\n' | '\r') {
+        if at(src, q) == quote { return q + 1 }
+        q += 1
+    }
+    0
+}
+
+/// Mermaid names the first character that no token starts with, and how many characters its lexer skipped until one did.
+priv fn unexpected_character(src: str, from: u64, end: u64) -> Fault {
+    plain_fault("Error lexing usecase diagram: unexpected character: ->${src[from..from + 1]}<- at offset: ${written_offset(from)}, skipped ${written_length(from, end)} characters. at ${place_text(from, end)}")
+}
+
+/// The end of the blanks at `from`.
+priv fn skip_blanks(src: str, from: u64) -> u64 {
+    let q = from
+    while is_blank(at(src, q)) { q += 1 }
+    q
+}
+
+priv fn line_end(src: str, from: u64) -> u64 {
+    let q = from
+    while q < src.len() && !(at(src, q) is '\n' | '\r') { q += 1 }
+    q
+}
+
+/// An accessibility line or block at the start of a line.
+fn MarkScan.usecase_accessibility(mut l: MarkScan) -> bool {
+    let descr = starts_at(l.src, "accDescr", l.p)
+    if !descr && !starts_at(l.src, "accTitle", l.p) { return false }
+    let q = skip_blanks(l.src, l.p + 8)
+    if at(l.src, q) == ':' {
+        l.emit(if descr { "ACC_DESCR_LINE" } else { "ACC_TITLE_LINE" }, line_end(l.src, q + 1))
+        return true
+    }
+    if at(l.src, q) != '{' || !descr { return false }
+    let close = index_of(l.src, "}", q + 1)
+    if close < 0 { return false }
+    l.emit("ACC_DESCR_BLOCK", close.to_u64() + 1)
+    true
+}
+
+/// `json id@` and the object after it, up to the brace that closes it.
+fn MarkScan.usecase_json(mut l: MarkScan) -> bool {
+    if !starts_at(l.src, "json", l.p) || !is_blank(l.byte(4)) { return false }
+    let id = skip_blanks(l.src, l.p + 5)
+    let q = skip_word(l.src, id)
+    if q == id { return false }
+    q = skip_blanks(l.src, q)
+    if at(l.src, q) != '@' { return false }
+    q = skip_blanks(l.src, q + 1)
+    if at(l.src, q) != '{' { return false }
+    l.emit("JSON_DECLARATION_START", q)
+    let depth: u64 = 0
+    let quoted = false
+    while q < l.src.len() {
+        let c = at(l.src, q)
+        if quoted {
+            if c == '\\' { q += 1 } else if c == '"' { quoted = false }
+        } else if c == '"' {
+            quoted = true
+        } else if c == '{' {
+            depth += 1
+        } else if c == '}' {
+            depth -= 1
+            if depth == 0 {
+                l.emit("JSON_OBJECT_LITERAL", q + 1)
+                return true
+            }
+        }
+        q += 1
+    }
+    l.emit("UNCLOSED_JSON_OBJECT_LITERAL", l.src.len())
+    true
+}
+
+fn MarkScan.usecase_word(mut l: MarkScan) {
+    let end = skip_word(l.src, l.p)
+    if starts_at(l.src, "usecase-beta", l.p) {
+        l.emit("USECASE", l.p + 12)
+        return
+    }
+    for (word, name) in USE_KEYWORDS {
+        let here = if name is "EXTEND" | "INCLUDE" { l.sees_word(word) } else { starts_at(l.src, word, l.p) }
+        if here {
+            l.emit(if end - l.p == word.len() { name } else { "IDENTIFIER" }, end)
+            return
+        }
+    }
+    let c = l.byte()
+    if c is 'o' | 'x' && l.byte(1) == '-' && l.byte(2) == '-' {
+        l.emit(if c == 'o' { "BACKWARD_CIRCLE" } else { "BACKWARD_CROSS" }, l.p + 3)
+        return
+    }
+    if is_digit(c) {
+        // `1mg` is an identifier, and `1.5px` is a number because the identifier stops at the dot.
+        let q = skip_digits(l.src, l.p)
+        if at(l.src, q) == '.' && is_digit(at(l.src, q + 1)) {
+            q = skip_digits(l.src, q + 1)
+            while is_letter(at(l.src, q)) { q += 1 }
+            l.emit("NUMBER", q)
+        } else {
+            l.emit("IDENTIFIER", end)
+        }
+        return
+    }
+    let q = end
+    while at(l.src, q) == '-' && is_word(at(l.src, q + 1)) { q = skip_word(l.src, q + 1) }
+    l.emit(if q == end { "IDENTIFIER" } else { "CSS_IDENTIFIER" }, q)
+}
+
+fn MarkScan.usecase_string(mut l: MarkScan) fails { Fault } {
+    if l.byte() == '"' && l.byte(1) == '`' {
+        let close = index_of(l.src, "`\"", l.p + 2)
+        if close < 0 { l.emit("UNCLOSED_MARKDOWN_STRING", l.src.len()) } else { l.emit("MARKDOWN_STRING", close.to_u64() + 2) }
+        return
+    }
+    let end = quoted_end(l.src, l.p)
+    if end == 0 {
+        let q = l.p + 1
+        while q < l.src.len() && at(l.src, q) is '"' | '\'' && !(at(l.src, q) == '"' && at(l.src, q + 1) == '`') && quoted_end(l.src, q) == 0 { q += 1 }
+        fail unexpected_character(l.src, l.p, q)
+    }
+    l.emit("PLAIN_STRING", end)
+}
+
+/// `<<`, the text of a stereotype, and `>>`.
+fn MarkScan.usecase_stereotype(mut l: MarkScan) fails { Fault } {
+    l.emit("STEREOTYPE_START", l.p + 2)
+    if l.done() { return }
+    let stop = line_end(l.src, l.p)
+    let close = index_of(l.src[..stop], ">>", l.p)
+    if close == l.p.to_i64() {
+        l.emit("STEREOTYPE_END", l.p + 2)
+        return
+    }
+    if close >= 0 && !is_blank_text(l.src[l.p..close.to_u64()]) {
+        l.emit("STEREOTYPE_TEXT", close.to_u64())
+        l.emit("STEREOTYPE_END", l.p + 2)
+        return
+    }
+    if stop == l.p {
+        while at(l.src, stop) is '\n' | '\r' { stop += 1 }
+        fail unexpected_character(l.src, l.p, stop)
+    }
+    l.emit("UNCLOSED_STEREOTYPE_TEXT", stop)
+}
+
+fn MarkScan.usecase_dashes(mut l: MarkScan) {
+    let q = l.p
+    while at(l.src, q) == '-' { q += 1 }
+    let count = q - l.p
+    let next = at(l.src, q)
+    if count == 1 {
+        l.emit("DASH", q)
+    } else if count == 2 && next == '|' && at(l.src, q + 1) == '>' {
+        l.emit("GENERALIZATION", q + 2)
+    } else if next == '>' {
+        l.emit("FORWARD_SOLID", q + 1)
+    } else if count == 2 && next is 'o' | 'x' {
+        l.emit(if next == 'o' { "FORWARD_CIRCLE" } else { "FORWARD_CROSS" }, q + 1)
+    } else {
+        l.emit("MARKERLESS_SOLID", q)
+    }
+}
+
+/// A token that starts with a sign.
+fn MarkScan.usecase_sign(mut l: MarkScan, line_start: bool) fails { Fault } {
+    let c = l.byte()
+    let next = l.byte(1)
+    match c {
+        '\n' => l.emit("NEWLINE", l.p + 1)
+        '\r' => l.emit("NEWLINE", l.p + (if next == '\n' { 2 } else { 1 }))
+        '"' | '\'' => l.usecase_string()?
+        '%' => if line_start && next == '%' { l.emit("COMMENT", line_end(l.src, l.p)) } else { l.emit("PERCENT", l.p + 1) }
+        '-' => l.usecase_dashes()
+        '.' => {
+            if next == '.' && l.byte(2) == '>' {
+                l.emit("DEPENDENCY_ARROW", l.p + 3)
+            } else if is_digit(next) {
+                let q = skip_digits(l.src, l.p + 1)
+                while is_letter(at(l.src, q)) { q += 1 }
+                l.emit("NUMBER", q)
+            } else {
+                l.emit("DOT", l.p + 1)
+            }
+        }
+        '<' => {
+            if next == '<' {
+                l.usecase_stereotype()?
+            } else if next == '-' && l.byte(2) == '-' {
+                let q = l.p + 3
+                while at(l.src, q) == '-' { q += 1 }
+                l.emit("BACKWARD_SOLID", q)
+            } else {
+                l.emit("LABEL_PUNCTUATION", l.p + 1)
+            }
+        }
+        ':' => if next == ':' && l.byte(2) == ':' { l.emit("CLASS_SEPARATOR", l.p + 3) } else { l.emit("COLON", l.p + 1) }
+        '@' => if next == '{' { l.emit("METADATA_START", l.p + 2) } else { l.emit("AT", l.p + 1) }
+        '{' => l.emit("LBRACE", l.p + 1)
+        '}' => l.emit("RBRACE", l.p + 1)
+        '[' => l.emit("LBRACKET", l.p + 1)
+        ']' => l.emit("RBRACKET", l.p + 1)
+        '(' => l.emit("LPAREN", l.p + 1)
+        ')' => l.emit("RPAREN", l.p + 1)
+        ',' => l.emit("COMMA", l.p + 1)
+        '#' => {
+            let q = l.p + 1
+            while is_hex(at(l.src, q)) { q += 1 }
+            l.emit(if q > l.p + 1 { "HASH_COLOR" } else { "CSS_PUNCTUATION" }, q)
+        }
+        '\\' => if next == ',' { l.emit("CSS_ESCAPED_COMMA", l.p + 2) } else { l.emit("LABEL_PUNCTUATION", l.p + 1) }
+        '!' | '$' | '&' | '*' | '+' | '/' | '=' | '?' | '^' | '|' | '~' => l.emit("CSS_PUNCTUATION", l.p + 1)
+        _ => {
+            if c > 32 && c < 127 {
+                l.emit("LABEL_PUNCTUATION", l.p + 1)
+            } else {
+                l.emit_run("LABEL_SYMBOL") { b => !(b >= 32 && b < 127 || b is '\t' | '\n' | '\r') }
+            }
+        }
+    }
+}
+
+/// The tokens of Mermaid's Chevrotain lexer: the first pattern in its list that matches wins, a keyword gives way to a longer identifier, and
+/// `json id@` and `<<` lead to a JSON object and a stereotype. Three `EOF` tokens end them, as many as the parser looks ahead.
+priv fn read_usecase_marks(src: str) -> Vec<Mark> fails { Fault } {
+    let l = MarkScan.of(src)
+    // Whether only blanks came before on this line, where comments and accessibility lines may start.
+    let line_start = true
+    while !l.done() {
+        let c = l.byte()
+        if is_blank(c) {
+            l.p += 1
+            continue
+        }
+        let fresh = c is '\n' | '\r'
+        if is_word(c) {
+            if !(line_start && l.usecase_accessibility()) && !l.usecase_json() { l.usecase_word() }
+        } else {
+            l.usecase_sign(line_start)?
+        }
+        line_start = fresh
+    }
+    for _ in 0..3 { l.emit("EOF", src.len()) }
+    l.out.clone()
+}

@@ -125,13 +125,17 @@ priv fn on_image_prepared(mut e: Editor, id: u32, move mime: str, move bytes: Ve
             if image.request != .Some(id) { continue }
             is_mine = true
             image.request = .None
+            if size.is_none() && mime == data.MIME_SVG {
+                e.state.error_message = .Some("errors.svgImageInsertError")
+                continue
+            }
             if !e.files.has(image.file_id) {
                 if bytes.len() > model.DEFAULT_MAX_IMAGE_FILE_SIZE_BYTES {
                     let most = model.DEFAULT_MAX_IMAGE_FILE_SIZE_BYTES / 1024 / 1024
                     e.state.error_message = .Some(message_with("errors.fileTooBig", [("maxSize", "${most}MB")]))
                     break
                 }
-                if size.is_some() { e.files.insert(model.BinaryFileData.new(image.file_id.clone(), mime.clone(), std.mem.take(mut bytes), e.now)) }
+                e.files.insert(model.BinaryFileData.new(image.file_id.clone(), mime.clone(), std.mem.take(mut bytes), e.now))
             }
             if size is .Some(natural) {
                 e.image_sizes.insert(image.file_id.clone(), natural)

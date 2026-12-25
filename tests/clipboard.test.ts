@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { EXPORT_DATA_TYPES } from "@excalidraw/common";
 import { getEmbedLink } from "@excalidraw/element";
 import { layoutClipboardText, prepareClipboardPaste } from "../engine/clipboard";
-import { chromiumExecutable } from "../engine/chromium";
+import { chromiumExecutable } from "../oracle/chromium";
 import { DocumentStore } from "../engine/document";
 import { convertToExcalidrawElements, getDefaultAppState, isCursorInFrame, type AppState } from "../engine/upstream";
 

@@ -1,0 +1,112 @@
+/// What a page shows. Port of the `src` part of `App.renderEmbeddables`.
+namespace web
+
+@derive(Eq, Show)
+pub enum Source {
+    Address(str)
+    /// The text of a page, as an iframe's `srcdoc`.
+    Document(str)
+}
+
+@derive(Eq, Show)
+pub struct Content {
+    pub source: Source
+    pub is_video: bool = false
+    pub allow_same_origin: bool = false
+    /// "Generating…" is shown over the page, and it takes no input.
+    pub is_generating: bool = false
+}
+
+/// `COLOR_PALETTE.red[3]`
+priv const ERROR_COLOR: str = "#fa5252"
+
+/// What the page of `e` shows. `e` must be one that `has_page`.
+pub fn content_of(e: model.Element, theme: model.Theme) -> Content {
+    if e.ty is .Iframe { return generation_of(e) }
+    let link: str = if e.link is .Some(l) { l.clone() } else { "" }
+    let .Some(embed) = shape.get_embed_link(model.to_valid_url(link, "https://excalidraw.com")) else { return Content { source: .Address("") } }
+    Content {
+        source: if embed.srcdoc(theme) is .Some(html) { .Document(html) } else { .Address(embed.link.clone()) }
+        is_video: embed.kind is .Video
+        allow_same_origin: embed.allow_same_origin
+    }
+}
+
+/// The page an AI made, or how far it got.
+priv fn generation_of(e: model.Element) -> Content {
+    if e.custom_data is .Some(custom) {
+        if custom.get_view("generationData") is .Some(data) {
+            if data.is_object() {
+                return match text_in(data, "status") {
+                    "done" => Content { source: .Document(text_in(data, "html")) }
+                    "pending" => Content { source: .Document(document(PENDING)), is_generating: true }
+                    _ => {
+                        let message = text_in(data, "message")
+                        if text_in(data, "code") == "ERR_GENERATION_INTERRUPTED" { message = "Generation was interrupted..." }
+                        Content { source: .Document(document(failure_page(if message == "" { "Generation failed" } else { message }))) }
+                    }
+                }
+            }
+        }
+    }
+    Content { source: .Document(document(failure_page("No generation data"))) }
+}
+
+priv fn text_in(v: std.json.Value, name: str) -> str { if v.get_view(name) is .Some(x) { x.as_str() ?? "" } else { "" } }
+
+priv fn document(body: str) -> str { "<html><body>$body</body></html>" }
+
+/// Shows the partial pages an editor streams in while an AI writes one.
+priv const PENDING: str = r#"
+                    <style>
+                      html, body {
+                        width: 100%;
+                        height: 100%;
+                        margin: 0;
+                      }
+                    </style>
+                    <script>
+                      // progressively renders the partial HTML snapshots the
+                      // editor streams in during generation by document.write-
+                      // ing them into this very document — feeding the
+                      // browser's incremental HTML parser, so incomplete
+                      // markup renders progressively
+                      // (see App.onMagicFrameGenerate)
+                      let writtenLength = 0;
+                      let opened = false;
+
+                      const onPartialMessage = (event) => {
+                        const data = event.data;
+                        if (
+                          !data ||
+                          data.type !== "excalidraw:diagramToCode:partial" ||
+                          typeof data.html !== "string" ||
+                          data.html.length <= writtenLength
+                        ) {
+                          return;
+                        }
+                        if (!opened) {
+                          opened = true;
+                          document.open();
+                          // document.open() wipes all listeners from both the
+                          // document and the window, so re-register
+                          window.addEventListener("message", onPartialMessage);
+                        }
+                        document.write(data.html.slice(writtenLength));
+                        writtenLength = data.html.length;
+                      };
+
+                      window.addEventListener("message", onPartialMessage);
+                    </script>
+                  "#
+
+priv fn failure_page(message: str) -> str {
+    "\n                    <style>\n                    html, body {\n                      height: 100%;\n                    }\n                      body {\n                        display: flex;\n                        flex-direction: column;\n                        align-items: center;\n                        justify-content: center;\n                        color: ${ERROR_COLOR};\n                      }\n                      h1, h3 {\n                        margin-top: 0;\n                        margin-bottom: 0.5rem;\n                      }\n                    </style>\n                    <h1>Error!</h1>\n                    <h3>$message</h3>\n                  "
+}
+
+/// The iframe attributes upstream sets on every page.
+pub const ALLOW: str = "accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+
+pub fn sandbox_of(allow_same_origin: bool) -> str {
+    "${if allow_same_origin { "allow-same-origin" } else { "" }} allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-presentation allow-downloads"
+}

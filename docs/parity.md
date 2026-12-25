@@ -633,6 +633,15 @@ Every action in the pinned `ActionName` union is assigned below. This is an audi
 - E16: `hyperlink`, `copyElementLink`, `linkToElement`.
 - H01: `goToCollaborator`.
 
+## Where `app/editor` differs on purpose
+
+The recorded suites in `app/editor/fixtures` compare the headless Blood editor with the real `App`; [the architecture](architecture.md) describes them. These differences are deliberate:
+
+- When the window regains the keyboard during a drag, upstream may show the cursor of an element that is no longer there, until the mouse moves: its last hit test is kept although the element has moved. Cutboard looks again.
+- Frame names are hit on the canvas, where upstream has HTML over it.
+- The search panel looks again after every change of the drawing. Upstream misses changes that do not replace its list of elements, like a nudge, and after the others forgets which match was in focus. Words typed before the panel is closed are not looked for once it is.
+- Left out: scroll bars, collaboration, custom tools and the props of a host page, `goToCollaborator`, `createContainerFromText`, `elementStats`, and the experimental `COMPLEX_BINDINGS`.
+
 ## Upstream and CI acceptance plan: OPEN
 
 1. Keep the upstream submodule pristine and pinned by commit; record the old/new commit in each update PR. Run submodule initialization in clean CI. Do not use `git submodule update --remote` at ordinary app startup or install time.

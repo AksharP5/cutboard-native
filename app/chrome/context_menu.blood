@@ -1,0 +1,92 @@
+/// The menu of a right click, at the pointer. Port of `components/ContextMenu.tsx`; the editor decides what is in it.
+namespace chrome
+
+fn describe_context_menu(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
+    let .Some(menu) = e.state.context_menu else { return }
+    let entries = e.context_menu_items(menu.kind)
+    if entries.is_empty() { return }
+    let at = geo.pt(menu.left + e.state.offset_left, menu.top + e.state.offset_top)
+    // Room for ticks is only made where something is ticked.
+    let has_ticks = entries.any({ entry => if entry is .Do(name) { e.is_checked(name) == .Some(true) } else { false } })
+    let chosen: Option<editor.ActionName> = .None
+    let stays = ui.context_menu(.Some(at), p.t("app.contextMenu")) { ui =>
+        for entry in entries {
+            match entry {
+                .Separator => ui.menu_separator()
+                .Do(name) => context_item(p, mut e, mut ui, name, has_ticks, mut chosen)
+                .Arrange(sections) => ui.submenu(p.t("labels.arrange"), widget.MenuItem { icon: .Some(widget.Icon.Arrange) }) { ui =>
+                    for i in 0..sections.len() {
+                        if i > 0 { ui.menu_separator() }
+                        for name in sections[i] { context_item(p, mut e, mut ui, name, false, mut chosen) }
+                    }
+                }
+            }
+        }
+    }
+    if stays && chosen.is_none() { return }
+    // Closed first: actions look at whether it is open.
+    e.state.context_menu = .None
+    if chosen is .Some(name) { let _ = p.run_named(mut e, name, .ContextMenu) } else { p.commit(mut e) }
+}
+
+priv fn context_item(p: Parts, mut e: editor.Editor, mut ui: widget.Ui, name: editor.ActionName, has_ticks: bool, mut chosen: Option<editor.ActionName>) {
+    let item = widget.MenuItem {
+        icon: menu_icon(mut e, name)
+        shortcut: p.hint_keys(name.shortcut())
+        is_on: if has_ticks { .Some(e.is_checked(name) == .Some(true)) } else { .None }
+        is_danger: name is .DeleteSelectedElements
+    }
+    if ui.menu_item(p.t(e.action_label(name)), item) { chosen = .Some(name) }
+}
+
+/// The `icon` of the actions that a context menu may have.
+priv fn menu_icon(mut e: editor.Editor, name: editor.ActionName) -> Option<widget.Icon> {
+    .Some(match name {
+        .Cut => widget.Icon.Cut
+        .Copy => widget.Icon.Duplicate
+        .Paste => widget.Icon.Paste
+        .CopyAsPng => widget.Icon.Png
+        .CopyAsSvg => widget.Icon.Svg
+        .CopyText | .CopyElementLink => widget.Icon.Copy
+        .SelectAll => widget.Icon.SelectAll
+        .UnlockAllElements => widget.Icon.Unlocked
+        .GridMode => widget.Icon.Grid
+        .ObjectsSnapMode => widget.Icon.Magnet
+        .ArrowBinding => widget.Icon.ArrowBinding
+        .MidpointSnapping => widget.Icon.MidpointSnapping
+        .ZenMode => widget.Icon.Coffee
+        .ViewMode => widget.Icon.Eye
+        .Minimap => widget.Icon.Minimap
+        .Stats => widget.Icon.Abacus
+        .SelectAllElementsInFrame | .RemoveAllElementsFromFrame | .WrapSelectionInFrame => widget.Icon.FrameTool
+        .CropEditor => widget.Icon.Crop
+        .ConvertToPieSlice => widget.Icon.ArcSweep
+        .CopyStyles | .PasteStyles => widget.Icon.Paint
+        .Group => widget.Icon.Group
+        .Ungroup => widget.Icon.Ungroup
+        .AutoResize => widget.Icon.TextAutoResize
+        .UnbindText => widget.Icon.UnbindText
+        .BindText | .WrapTextInContainer => widget.Icon.TextInContainer
+        .AddToLibrary => widget.Icon.Library
+        .SendBackward => widget.Icon.SendBackward
+        .BringForward => widget.Icon.BringForward
+        .SendToBack => widget.Icon.SendToBack
+        .BringToFront => widget.Icon.BringToFront
+        .AlignLeft => widget.Icon.AlignLeft
+        .AlignHorizontallyCentered => widget.Icon.CenterHorizontally
+        .AlignRight => widget.Icon.AlignRight
+        .AlignTop => widget.Icon.AlignTop
+        .AlignVerticallyCentered => widget.Icon.CenterVertically
+        .AlignBottom => widget.Icon.AlignBottom
+        .DistributeHorizontally => widget.Icon.DistributeHorizontally
+        .DistributeVertically => widget.Icon.DistributeVertically
+        .FlipHorizontal => widget.Icon.FlipHorizontal
+        .FlipVertical => widget.Icon.FlipVertical
+        .ToggleLinearEditor => widget.Icon.LineEditor
+        .Hyperlink => widget.Icon.Link
+        .DuplicateSelection => widget.Icon.DuplicateSelection
+        .ToggleElementLock => if e.action_label(name) == "labels.elementLock.lock" { widget.Icon.Locked } else { widget.Icon.Unlocked }
+        .DeleteSelectedElements => widget.Icon.Trash
+        _ => { return .None }
+    })
+}

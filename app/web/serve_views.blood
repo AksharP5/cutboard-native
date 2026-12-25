@@ -1,0 +1,216 @@
+/// Making the web views, and what they may do.
+namespace web
+
+/// Bytes in `GTypeInfo`, and where its fields are.
+priv const TYPE_INFO_WORDS: u64 = 9
+
+/// A type derived from `parent` whose class `init` changes.
+priv fn derive_type(parent: u64, name: std.ffi.CStr, init: u64) -> u64 needs { Native, Library, std.Unsafe } {
+    // GTypeQuery: the type, its name, then the sizes of its class and of an instance.
+    let query = gtk(c"g_malloc0", 24)
+    let _ = gtk(c"g_type_query", parent, query)
+    let sizes = read_word(query + 16)
+    let _ = gtk(c"g_free", query)
+    // GTypeInfo: class size, base init and finalize, class init and finalize, class data, instance size and preallocations, instance init, value table.
+    let info: [u64; 9] = [sizes & 0xffff, 0, 0, init, 0, 0, sizes >> 32 & 0xffff, 0, 0]
+    let at = gtk(c"g_malloc0", TYPE_INFO_WORDS * 8)
+    let _ = Native.write_words(at, info, TYPE_INFO_WORDS * 8)
+    gtk(c"g_type_register_static", parent, name.as_ptr(), at)
+}
+
+/// Offsets in `GtkWidgetClass` and `GtkContainerClass` of GTK 3, whose layout is final.
+priv const WINDOW_METHODS: [u64; 7] = [160, 176, 200, 216, 304, 320, 840]
+
+/// A window that behaves as `GtkOffscreenWindow` does. WebKit refuses to play media inside that type itself, so this one only borrows its methods:
+/// show, hide, realize, size_allocate, get_preferred_height, get_preferred_width and check_resize.
+@c_fn("web_on_window_class")
+priv fn on_window_class(class: u64, _data: u64) {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.Unsafe } {
+        provide { Native, Library } {
+            let model = gtk(c"g_type_class_ref", gtk(c"gtk_offscreen_window_get_type"))
+            for at in WINDOW_METHODS { write_word(class + at, read_word(model + at)) }
+        }
+    }
+}
+
+/// `get_preedit` and `notify_cursor_area` of `WebKitInputMethodContextClass`.
+@c_fn("web_on_input_class")
+priv fn on_input_class(class: u64, _data: u64) {
+    if !(std.os.target() is .Linux) { return }
+    provide { Native, Hook } {
+        write_word(class + 184, Hook.preedit().raw())
+        write_word(class + 216, Hook.caret().raw())
+    }
+}
+
+fn Host.register_types(mut h: Host) needs { Native, Library, Hook, std.Unsafe } {
+    h.window_type = derive_type(gtk(c"gtk_window_get_type"), c"WebPagesWindow", Hook.window_class().raw())
+    h.input_type = derive_type(gtk(c"webkit_input_method_context_get_type"), c"WebPagesInput", Hook.input_class().raw())
+}
+
+/// WebKit's own process for pages, with the cookies and storage of the app.
+fn Host.start(mut h: Host, origin: str, data: str, cache: str, muted: bool, sandboxed: bool) needs { Native, Library, Hook, std.Unsafe } {
+    h.origin = origin.clone()
+    provide { std.mem.Arena } {
+        let manager = if data == "" {
+            gtk(c"webkit_website_data_manager_new_ephemeral")
+        } else {
+            gtk(c"webkit_website_data_manager_new", c"base-data-directory".as_ptr(), c_text(data).as_ptr(), c"base-cache-directory".as_ptr(), c_text(cache).as_ptr())
+        }
+        h.web = gtk(c"webkit_web_context_new_with_website_data_manager", manager)
+        if data != "" {
+            let cookies = gtk(c"webkit_web_context_get_cookie_manager", h.web)
+            // WEBKIT_COOKIE_PERSISTENT_STORAGE_SQLITE
+            let _ = gtk(c"webkit_cookie_manager_set_persistent_storage", cookies, c_text("$data/cookies.sqlite").as_ptr(), 1)
+        }
+    }
+    if sandboxed { let _ = gtk(c"webkit_web_context_set_sandbox_enabled", h.web, 1) }
+    connect(h.web, c"download-started", Hook.download().raw(), h.inbox)
+    h.settings = gtk(c"webkit_settings_new")
+    // WEBKIT_HARDWARE_ACCELERATION_POLICY_ALWAYS: without it only the last changed part of the window is painted.
+    let _ = gtk(c"webkit_settings_set_hardware_acceleration_policy", h.settings, 1)
+    let _ = gtk(c"webkit_settings_set_javascript_can_open_windows_automatically", h.settings, 0)
+    // WEBKIT_AUTOPLAY_ALLOW: whether a page starts by itself is its own address's choice, as in a browser that the person has clicked in.
+    h.policies = gtk(c"webkit_website_policies_new_with_policies", c"autoplay".as_ptr(), 0)
+    h.muted = muted
+    h.claim_clipboard("", "")
+    h.report(.Ready)
+}
+
+fn Host.open(mut h: Host, page: u32, slot: u32) needs { Native, Library, Hook, std.Unsafe } {
+    let manager = gtk(c"webkit_user_content_manager_new")
+    connect(manager, c"script-message-received::say", Hook.say().raw(), h.inbox)
+    let _ = gtk(c"webkit_user_content_manager_register_script_message_handler_in_world", manager, c"say".as_ptr(), WORLD.as_ptr())
+    provide { std.mem.Arena } {
+        // WEBKIT_USER_CONTENT_INJECT_TOP_FRAME, WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_END
+        let script = gtk(c"webkit_user_script_new_for_world", c_text(page_script()).as_ptr(), 1, 1, WORLD.as_ptr())
+        let _ = gtk(c"webkit_user_content_manager_add_script", manager, script)
+        let _ = gtk(c"webkit_user_script_unref", script)
+    }
+    let view = gtk(
+        c"g_object_new", gtk(c"webkit_web_view_get_type"), c"web-context".as_ptr(), h.web, c"user-content-manager".as_ptr(), manager
+        c"settings".as_ptr(), h.settings, 0
+    )
+    let context = gtk(c"g_object_new", h.input_type)
+    let _ = gtk(c"g_object_set_data", context, c"inbox".as_ptr(), h.inbox)
+    let _ = gtk(c"webkit_web_view_set_input_method_context", view, context)
+    let _ = gtk(c"webkit_web_view_set_is_muted", view, if h.muted { 1 } else { 0 })
+    let clear = gtk(c"g_malloc0", 32)
+    let _ = gtk(c"webkit_web_view_set_background_color", view, clear)
+    let _ = gtk(c"g_free", clear)
+    for (signal, hook) in [
+        (c"decide-policy", Hook.policy().raw()), (c"show-option-menu", Hook.menu().raw()), (c"web-process-terminated", Hook.crash().raw())
+        (c"permission-request", Hook.permission().raw()), (c"run-file-chooser", Hook.file_chooser().raw())
+        (c"run-color-chooser", Hook.color_chooser().raw()), (c"authenticate", Hook.login().raw())
+        (c"print", Hook.handled().raw()), (c"script-dialog", Hook.handled().raw()), (c"show-notification", Hook.handled().raw())
+        (c"context-menu", Hook.context_menu().raw()), (c"enter-fullscreen", Hook.fullscreen().raw()), (c"leave-fullscreen", Hook.fullscreen().raw())
+    ] { connect(view, signal, hook, h.inbox) }
+
+    let window = gtk(c"g_object_new", h.window_type)
+    let _ = gtk(c"gtk_widget_set_app_paintable", window, 1)
+    let visual = gtk(c"gdk_screen_get_rgba_visual", gtk(c"gtk_widget_get_screen", window))
+    if visual != 0 { let _ = gtk(c"gtk_widget_set_visual", window, visual) }
+    let _ = gtk(c"gtk_container_add", window, view)
+    let _ = gtk(c"gtk_widget_show", view)
+    connect(window, c"damage-event", Hook.damage().raw(), h.inbox)
+    provide { std.mem.Arena } {
+        let _ = gtk(c"webkit_web_view_load_html", view, c_text(page_html()).as_ptr(), c_text(h.origin).as_ptr())
+    }
+    h.sheets.push(Sheet { page, slot, window, view, manager, context })
+}
+
+@c_fn("web_on_damage")
+priv fn on_damage(window: u64, _event: u64, inbox: u64) -> i32 {
+    if !(std.os.target() is .Linux) { return 0 }
+    provide { std.Unsafe } { provide { Native, Library, Hook } { leave(inbox, .Painted(window)) } }
+    0
+}
+
+@c_fn("web_on_say")
+priv fn on_say(manager: u64, result: u64, inbox: u64) {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.Unsafe } {
+        provide { Native, Library, Hook } {
+            let words = take_text(gtk(c"jsc_value_to_string", gtk(c"webkit_javascript_result_get_js_value", result)))
+            leave(inbox, .Said { manager, words })
+        }
+    }
+}
+
+@c_fn("web_on_crash")
+priv fn on_crash(view: u64, _reason: i32, inbox: u64) {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.Unsafe } { provide { Native, Library, Hook } { leave(inbox, .Crashed(view)) } }
+}
+
+/// Where a page may go: the web, and documents made of text. Whatever wants a window of its own opens in the browser, and only after a click.
+@c_fn("web_on_policy")
+priv fn on_policy(_view: u64, decision: u64, kind: i32, inbox: u64) -> i32 {
+    if !(std.os.target() is .Linux) { return 0 }
+    provide { std.Unsafe } {
+        provide { Native, Library, Hook } {
+            // WEBKIT_POLICY_DECISION_TYPE_RESPONSE: what can't be shown would be downloaded.
+            if kind == 2 {
+                if is_so(c"webkit_response_policy_decision_is_mime_type_supported", decision) { return 0 }
+                let _ = gtk(c"webkit_policy_decision_ignore", decision)
+                return 1
+            }
+            let action = gtk(c"webkit_navigation_policy_decision_get_navigation_action", decision)
+            let url = text_at(gtk(c"webkit_uri_request_get_uri", gtk(c"webkit_navigation_action_get_request", action)))
+            if kind == 0 && may_go(url) { return 0 }
+            if kind == 1 && is_web(url) && is_so(c"webkit_navigation_action_is_user_gesture", action) { leave(inbox, .Link(url)) }
+            let _ = gtk(c"webkit_policy_decision_ignore", decision)
+            1
+        }
+    }
+}
+
+priv fn is_web(url: str) -> bool { url.starts_with("https://") || url.starts_with("http://") }
+priv fn may_go(url: str) -> bool { is_web(url) || url.starts_with("about:") || url.starts_with("data:") || url.starts_with("blob:") }
+
+@c_fn("web_on_download")
+priv fn on_download(_context: u64, download: u64, _inbox: u64) {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.Unsafe } { provide { Native, Library } { let _ = gtk(c"webkit_download_cancel", download) } }
+}
+
+@c_fn("web_on_permission")
+priv fn on_permission(_view: u64, request: u64, _inbox: u64) -> i32 {
+    if !(std.os.target() is .Linux) { return 0 }
+    provide { std.Unsafe } { provide { Native, Library } { let _ = gtk(c"webkit_permission_request_deny", request) } }
+    1
+}
+
+@c_fn("web_on_file_chooser")
+priv fn on_file_chooser(_view: u64, request: u64, _inbox: u64) -> i32 {
+    if !(std.os.target() is .Linux) { return 0 }
+    provide { std.Unsafe } { provide { Native, Library } { let _ = gtk(c"webkit_file_chooser_request_cancel", request) } }
+    1
+}
+
+@c_fn("web_on_color_chooser")
+priv fn on_color_chooser(_view: u64, request: u64, _inbox: u64) -> i32 {
+    if !(std.os.target() is .Linux) { return 0 }
+    provide { std.Unsafe } { provide { Native, Library } { let _ = gtk(c"webkit_color_chooser_request_cancel", request) } }
+    1
+}
+
+@c_fn("web_on_login")
+priv fn on_login(_view: u64, request: u64, _inbox: u64) -> i32 {
+    if !(std.os.target() is .Linux) { return 0 }
+    provide { std.Unsafe } { provide { Native, Library } { let _ = gtk(c"webkit_authentication_request_cancel", request) } }
+    1
+}
+
+/// Printing, alerts and notifications do nothing.
+@c_fn("web_on_handled")
+priv fn on_handled(_view: u64, _what: u64, _inbox: u64) -> i32 { 1 }
+
+/// No context menu: GTK would open it at the wrong place, in a window of its own.
+@c_fn("web_on_context_menu")
+priv fn on_context_menu(_view: u64, _menu: u64, _event: u64, _hit: u64, _inbox: u64) -> i32 { 1 }
+
+/// The view fills the window by itself, so there is nothing to do to the window. The document tells the app.
+@c_fn("web_on_fullscreen")
+priv fn on_fullscreen(_view: u64, _inbox: u64) -> i32 { 1 }

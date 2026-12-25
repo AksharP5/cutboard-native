@@ -225,6 +225,58 @@ pub fn Face.lookup(f: Face, d: [u8], cp: u32) -> u32 {
     if glyph == 0 { 0 } else { (glyph + delta) & 0xFFFF }
 }
 
+/// Every character the face has, as pairs of the first and last of a span, in order.
+pub fn Face.coverage(f: Face, d: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if f.cmap == 0 { return out }
+    if f.is_symbol { f.cover(d, mut out, 0, 0xFF) }
+    let at = f.cmap
+    if f.cmap_format == 12 {
+        for i in 0..std.num.min(off32(d, at + 12), d.len() / 12) {
+            let group = at + 16 + 12 * i
+            let first = be32(d, group)
+            let last = std.num.min(be32(d, group + 4), 0x10FFFF)
+            // A group may start with the glyph for missing characters.
+            if be32(d, group + 8) != 0 { add_span(mut out, first, last) } else if first < last { add_span(mut out, first + 1, last) }
+        }
+        return out
+    }
+    if f.cmap_format == 6 {
+        let first = be16(d, at + 6)
+        f.cover(d, mut out, first, first + be16(d, at + 8))
+        return out
+    }
+    let doubled = off16(d, at + 6)
+    // Damaged fonts have segments out of order; no character is looked at twice.
+    let next: u32 = 0
+    for i in 0..doubled / 2 {
+        let last = be16(d, at + 14 + 2 * i)
+        f.cover(d, mut out, std.num.max(next, be16(d, at + 16 + doubled + 2 * i)), last)
+        next = std.num.max(next, last + 1)
+    }
+    out
+}
+
+/// Adds the characters of `first..=last` that have a glyph.
+priv fn Face.cover(f: Face, d: [u8], mut out: Vec<u32>, first: u32, last: u32) {
+    if first > last { return }
+    for cp in first..last + 1 { if f.glyph(d, cp) != 0 { add_span(mut out, cp, cp) } }
+}
+
+priv fn add_span(mut out: Vec<u32>, first: u32, last: u32) {
+    if first > last { return }
+    if !out.is_empty() {
+        let end = out[out.len() - 1]
+        if first <= end { return }
+        if first == end + 1 {
+            out[out.len() - 1] = last
+            return
+        }
+    }
+    out.push(first)
+    out.push(last)
+}
+
 /// The glyph for a character followed by a variation selector; `.None` when the font doesn't list the pair.
 pub fn Face.variant_glyph(f: Face, d: [u8], cp: u32, selector: u32) -> Option<u32> {
     if f.variations == 0 { return .None }

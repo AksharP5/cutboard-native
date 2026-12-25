@@ -24,6 +24,7 @@ Each folder under `app/` is one Blood package. A package may only depend on pack
 | `widget` | immediate UI toolkit over `raster` display lists | component primitives |
 | `chrome` | toolbar, panels, menus, dialogs, sidebar, search, stats, help, command palette, i18n | `excalidraw/components` |
 | `platform` | window, input, clipboard, dialogs, cursors, IME, presentation, paths | SDL3 |
+| `web` | live pages in embeds: where they go, their web views and input | `App.renderEmbeddables`; WebKitGTK |
 | `service` | local socket, command protocol, CLI, MCP | replaces `agent/` |
 | `cutboard` | `main`: wires everything together | |
 
@@ -101,13 +102,13 @@ The proof is the real `App`, driven in upstream's own vitest setup, against `Edi
 }
 ```
 
-`elements` and `state` start the case. `wait` is how many milliseconds pass before the step, 0 if left out, and timers that fall due run first. `after` has one entry for each step, and each holds only what is different from the entry before it: changed properties by element id, `null` for one that was removed, the order of the elements, the watched state, and the lengths of the two stacks.
+`elements` and `state` start the case. `wait` is how many milliseconds pass before the step, 0 if left out, and timers that fall due run first. `after` has one entry for each step, and each holds only what is different from the entry before it: changed properties by element id, `null` for one that was removed, the order of the elements, the watched state, and the lengths of the two stacks. It also has the `seeds` of new elements, since how rough a line looks decides where it is hit. An id in the state that never was in the scene, like that of a preview, is `unseen`.
 
 | `do` | Fields |
 |---|---|
 | `down`, `move`, `up`, `cancel` | `x`, `y`, `button` (0 to 5), `device` (`mouse`, `pen`, `touch`), `id`, `mods`, `pressure`, `clicks` (2 for the second press of a double click), `buttons` where the presses before do not tell what is held |
 | `wheel` | `x`, `y`, `dx`, `dy`, `mods`, `buttons` |
-| `key` | `key`, `code`, `mods`, `up` for the release |
+| `key` | `key`, `code`, `mods`, `up` for the release, `repeat` for a key that is held |
 | `tool` | `tool`, `locked` |
 | `action` | `name`, `value` |
 | `actions` | `actions`: what a control of the interface ran, each with `name` and `value`; `via` is `contextMenu` for an item of that |
@@ -117,6 +118,7 @@ The proof is the real `App`, driven in upstream's own vitest setup, against `Edi
 | `frameName` | `text` typed into the field for the name of a frame, `null` for Enter |
 | `state` | `patch`: state by upstream's names |
 | `set` | `tool`, `elements` and `state`: what a test of upstream changed without an event |
+| `focus` | `gained`: whether the window got the keyboard or lost it |
 | `wait` | nothing, only time passes |
 
 `mods` is any of `shift`, `ctrl` and `alt`, separated by spaces.
@@ -126,7 +128,7 @@ To record, set `EXCALIDRAW_APP` to a copy of upstream with its dependencies inst
 - **Scripts of our own.** `oracle/editor/suites/<suite>.ts` exports `cases`; `basics.ts` is the shortest and `random.ts` has seeded scenes and moves for long sessions. `bun --tsconfig-override=oracle/tsconfig.json oracle/editor/run.ts <suite>` plays them. `REPLAY_CASE` records only the cases with that in their name. `REPLAY_FROM=1000` and `REPLAY_TIMES=10` try other and more seeds; do not commit what that writes.
 - **Upstream's own tests.** `run.ts --upstream move element/resize` runs those test files and writes down the events they fire, as `upstream-<name>.json`. A case ends where its test leaves the canvas for something that has no step, like a text field.
 - **Playing.** Add `test "<suite>" { provide { std.sys.SystemFs } { check_suite("<suite>")? } }` to the file of your part, as `replay_core_tests.blood` does. A case stops, without failing, at a step that needs a tool or an action that `is_tool_supported` or `is_available` says nobody has written, and says so in the output of a failing run. It goes on by itself once that changes.
-- **A new kind of step** is a method that calls `Recorder.step` and an arm in `play` of `replay_tests.blood`. More state to watch is a line in `Recorder.state` and one in `state_json`; state to set, one in `patch_state`. What a panel shows is compared by the cases that set `watch` to a function of `panels.ts`; `panel_json` has the other side.
+- **A new kind of step** is a method that calls `Recorder.step` and an arm in `play` of `replay_tests.blood`. More state to watch is a line in `Recorder.state` and one in `state_json`; state to set, one in `patch_state`, which also takes `imageSizes` (the natural size of each image that has loaded) and `arcUnit`. What a panel shows is compared by the cases that set `watch` to a function of `panels.ts`; `panel_json` has the other side.
 
 ## Widget
 

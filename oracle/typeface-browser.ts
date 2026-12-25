@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
-import { chromiumExecutable } from "../engine/chromium";
+import { chromiumExecutable } from "./chromium";
 import { FONT_FAMILY } from "@excalidraw/common";
 import { CascadiaFontFaces } from "@excalidraw/excalidraw/fonts/Cascadia/index";
 import { ComicShannsFontFaces } from "@excalidraw/excalidraw/fonts/ComicShanns/index";

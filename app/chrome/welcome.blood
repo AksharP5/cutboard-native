@@ -1,0 +1,127 @@
+/// What an empty canvas shows: the name, where drawings are kept, two ways to begin, and hints with arrows to the
+/// corners. Port of `components/welcome-screen` and `excalidraw-app/components/AppWelcomeScreen.tsx`.
+namespace chrome
+
+/// The font of drawings, for words that are a part of one.
+priv const EXCALIFONT: u32 = 5
+
+fn Parts.shows_welcome(p: Parts, e: editor.Editor) -> bool {
+    let s = e.state
+    !s.is_loading && s.show_welcome_screen && s.active_tool.ty == e.preferred_selection_tool() && !s.zen_mode_enabled && !s.view_mode_enabled && e.scene.elements.is_empty()
+}
+
+fn describe_welcome(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
+    if !p.shows_welcome(e) { return }
+    let screen = ui.screen()
+    if screen.h > 780.0 && !p.device.is_phone() { welcome_hints(mut p, mut ui) }
+    if screen.h <= 500.0 || screen.w <= 320.0 { return }
+    let ink = faint_ink(ui.theme)
+    let below = if p.device.is_phone() { 48.0 } else { 16.0 }
+    let place = widget.Pin { l: 16.0, t: 16.0, r: 16.0, b: below }
+    ui.column(key: "welcome", pin: .Some(place), gap: 32.0, align: .Center, justify: .Center, style: .Some(widget.Style { base: widget.Look { ink } })) { ui =>
+        ui.row(gap: 12.0) { ui =>
+            ui.icon(widget.Icon.ExcalLogo, size: 40.0, ink: ui.theme.primary)
+            ui.text(p.t("app.name"), size: 36.0, line: 40.0, family: EXCALIFONT, ink: raster.Color.hex(if ui.theme.is_dark { 0xe2dfff } else { 0x190064 }))
+        }
+        ui.text(p.t("app.savedHere"), size: 18.0, line: 21.6, family: EXCALIFONT, wrap: true, align: .Center)
+        ui.column(gap: 2.0) { ui =>
+            if welcome_item(mut ui, p.t("buttons.load"), widget.Icon.Load, if p.device.is_phone() { "" } else { p.shortcut(.LoadScene) }) { let _ = p.run_named(mut e, .LoadScene) }
+            if welcome_item(mut ui, p.t("helpDialog.title"), widget.Icon.Help, if p.device.is_phone() { "" } else { "?" }) { let _ = p.run_named(mut e, .ToggleShortcuts) }
+        }
+    }
+}
+
+/// `WelcomeScreenMenuItem`.
+/// Liberation Sans, what browsers write in buttons with when nothing says otherwise. Upstream's says nothing here.
+priv const BUTTON_FONT: u32 = 9
+
+priv fn welcome_item(mut ui: widget.Ui, name: str, icon: widget.Icon, shortcut: str) -> bool {
+    let t = ui.theme
+    let ink = if t.is_dark { t.gray_60 } else { t.gray_50 }
+    let strong = if t.is_dark { t.gray_10 } else { t.gray_100 }
+    let fill = if t.is_dark { t.surface_low } else { t.button_hover_bg }
+    let look = widget.Style {
+        base: widget.Look { ink }, hover: .Some(widget.Look { fill, ink: strong }), press: .Some(widget.Look { fill, ink: strong, border: t.brand_active })
+        radii: raster.Radii.all(6.0), border_width: 1.0
+    }
+    ui.control(widget.Box { key: name.clone(), name: name.clone(), w: .Px(300.0), h: .Px(42.0), pad: widget.Pad.xy(12.0, 0.0), gap: 8.0, style: .Some(look) }, widget.Control {}) { ui =>
+        ui.icon(icon)
+        ui.text(name, size: 14.0, is_hidden: true)
+        ui.spacer()
+        // It takes the ink of the item once that is pointed at.
+        if !shortcut.is_empty() {
+            let is_lit = ui.is_hovered(ui.id(""))
+            ui.text(shortcut, size: 12.0, family: BUTTON_FONT, ink: if is_lit { CLEAR } else { faint_ink(ui.theme) }, is_hidden: true)
+        }
+    }
+}
+
+/// `WelcomeScreen.Hints`.
+priv fn welcome_hints(mut p: Parts, mut ui: widget.Ui) {
+    let r = p.regions
+    let ink = faint_ink(ui.theme)
+    let button = ui.metrics.large_button
+    let is_rtl = ui.is_rtl
+    let version = ink.r.to_u64() * 2 + (if is_rtl { 1 } else { 0 })
+    let style: Option<widget.Style> = .Some(widget.Style { base: widget.Look { ink } })
+    ui.row(key: "hint of the menu", style: style, pin: .Some(widget.Pin { l: r.area.x1 + 9.6, t: r.area.y1 + button + 4.0 }), gap: 8.0, align: .End) { ui =>
+        ui.draw(.Px(41.0), .Px(94.0), version) { list => menu_arrow(mut list, ink, is_rtl) }
+        ui.text(p.t("welcomeScreen.app.menuHint"), size: 16.0, line: 20.0, family: EXCALIFONT, wrap: true, max_w: if ui.screen().w <= 860.0 { 160.0 } else { 271.0 })
+    }
+    let middle = (r.toolbar.x1 + r.toolbar.x2) / 2.0
+    ui.row(key: "hint of the tools", style: style, pin: .Some(widget.Pin { l: middle - 79.0, t: r.toolbar.y2 + 40.0 }), align: .Start) { ui =>
+        ui.column(w: .Px(120.0), pad: widget.Pad { t: 56.0 }) { ui => ui.text(p.t("welcomeScreen.defaults.toolbarHint"), size: 16.0, line: 20.0, family: EXCALIFONT, w: .Fill, wrap: true) }
+        ui.draw(.Px(38.0), .Px(78.0), version) { list => tool_arrow(mut list, ink, is_rtl) }
+    }
+    ui.row(key: "hint of the help", style: style, pin: .Some(widget.Pin { r: ui.screen().w - r.area.x2, b: ui.screen().h - r.footer }), align: .Start) { ui =>
+        ui.text(p.t("welcomeScreen.defaults.helpHint"), size: 16.0, line: 20.0, family: EXCALIFONT, wrap: true, max_w: 100.0)
+        ui.column(pad: widget.Pad { t: 8.0 }) { ui => ui.draw(.Px(HELP_ARROW_WIDTH), .Px(71.0), version) { list => help_arrow(mut list, ink, is_rtl) } }
+    }
+}
+
+/// A curve from `from` and the head at its end: a filled triangle with a rounded edge.
+priv fn arrow(mut list: raster.List, ink: raster.Color, from: geo.Point, curves: [[f64; 6]], head: [geo.Point; 3]) {
+    let pen = raster.StrokeStyle { width: 2.0, cap: .Round, join: .Round }
+    let line = geo.Path.new()
+    line.move_to(from.x, from.y)
+    for c in curves { line.cubic_to(c[0], c[1], c[2], c[3], c[4], c[5]) }
+    list.stroke(line, pen, ink)
+    let tip = geo.Path.new()
+    tip.move_to(head[0].x, head[0].y)
+    tip.line_to(head[1].x, head[1].y)
+    tip.line_to(head[2].x, head[2].y)
+    tip.close()
+    list.fill(tip, .NonZero, ink)
+    list.stroke(tip, pen, ink)
+}
+
+priv fn mirror(w: f64) -> geo.Affine { geo.Affine { a: -1.0, e: w } }
+
+/// `WelcomeScreenMenuArrow`.
+priv fn menu_arrow(mut list: raster.List, ink: raster.Color, is_rtl: bool) {
+    if is_rtl { list.push_transform(mirror(41.0)) }
+    arrow(mut list, ink, geo.pt(38.5, 83.5), [[24.5, 81.5, 20.667, 73.027, 17.5, 61.0], [14.333, 48.984, 12.0, 22.0, 12.0, 12.5]], [geo.pt(12.005, 10.478), geo.pt(19.91, 24.901), geo.pt(6.0, 25.75)])
+    if is_rtl { list.pop() }
+}
+
+/// `WelcomeScreenTopToolbarArrow`.
+priv fn tool_arrow(mut list: raster.List, ink: raster.Color, is_rtl: bool) {
+    if is_rtl { list.push_transform(mirror(38.0)) }
+    arrow(mut list, ink, geo.pt(1.0, 77.0), [[15.0, 75.0, 32.833, 65.027, 36.0, 53.0], [39.167, 40.984, 30.0, 18.0, 26.5, 9.5]], [geo.pt(24.165, 1.093), geo.pt(22.033, 17.402), geo.pt(35.303, 13.144)])
+    if is_rtl { list.pop() }
+}
+
+/// What the label leaves of the arrow's 85 pixels.
+priv const HELP_ARROW_WIDTH: f64 = 64.0
+
+/// `WelcomeScreenHelpArrow`, turned by 80 degrees and mirrored where reading starts on the left.
+priv fn help_arrow(mut list: raster.List, ink: raster.Color, is_rtl: bool) {
+    if !is_rtl { list.push_transform(mirror(HELP_ARROW_WIDTH)) }
+    list.push_transform(geo.Affine.rotation_about(80.0 * std.f64.PI / 180.0, geo.pt(HELP_ARROW_WIDTH / 2.0, 35.5)))
+    let scale = HELP_ARROW_WIDTH / 85.0
+    list.push_transform(geo.Affine { a: scale, d: scale, f: 35.5 * (1.0 - scale) })
+    arrow(mut list, ink, geo.pt(18.026, 1.232), [[12.758, 14.357, 12.478, 34.787, 21.311, 43.543], [30.134, 52.293, 54.621, 55.847, 63.733, 57.066]], [geo.pt(72.181, 59.247), geo.pt(59.123, 49.247), geo.pt(56.175, 62.867)])
+    list.pop()
+    list.pop()
+    if !is_rtl { list.pop() }
+}

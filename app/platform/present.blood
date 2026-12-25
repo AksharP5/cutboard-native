@@ -12,9 +12,9 @@ pub struct Layer { priv index: u64 }
 @derive(Copy, Eq, Show)
 pub struct Area { pub x: f64, pub y: f64, pub w: f64, pub h: f64 }
 
-/// `source` of the layer, stretched over `target` of the window.
+/// `source` of the layer, stretched over `target` of the window, turned clockwise by `turn` radians about the target's centre and faded.
 @derive(Copy, Eq, Show)
-pub struct Draw { pub layer: Layer, pub source: Area, pub target: Area }
+pub struct Draw { pub layer: Layer, pub source: Area, pub target: Area, pub turn: f64 = 0.0, pub opacity: f64 = 1.0 }
 
 /// `[R, G, B, A]` bytes in memory.
 priv const RGBA32: u32 = 0x1676_2004
@@ -109,8 +109,23 @@ priv fn compose(w: Window, background: [u8; 3], draws: [Draw]) needs { Sdl } fai
     for d in draws {
         let source = corners(d.source)
         let target = corners(d.target)
-        if !Sdl.render_texture(w.renderer, w.layers[d.layer.index].texture, source, target) { fail sdl_error("draw a layer") }
+        let texture = w.layers[d.layer.index].texture
+        if d.opacity != 1.0 { fade(texture, d.opacity) }
+        let drawn = if d.turn == 0.0 {
+            Sdl.render_texture(w.renderer, texture, source, target)
+        } else {
+            Sdl.render_texture_rotated(w.renderer, texture, source, target, d.turn * 180.0 / std.f64.PI, 0, 0)
+        }
+        if d.opacity != 1.0 { fade(texture, 1.0) }
+        if !drawn { fail sdl_error("draw a layer") }
     }
+}
+
+/// The pixels are premultiplied, so colour fades with alpha.
+priv fn fade(texture: u64, opacity: f64) needs { Sdl } {
+    let x = opacity.to_f32()
+    let _ = Sdl.set_texture_color_mod(texture, x, x, x)
+    let _ = Sdl.set_texture_alpha_mod(texture, x)
 }
 
 priv fn corners(a: Area) -> [f32; 4] { [a.x.to_f32(), a.y.to_f32(), a.w.to_f32(), a.h.to_f32()] }

@@ -5,6 +5,7 @@ namespace editor
 /// event, or with the one that started it.
 priv fn recover_lost_release(mut e: Editor, event: Option<view Pointer>) {
     pan_end(mut e, .None)
+    if e.ellipse_arc.is_dragging { ellipse_arc_release(mut e, .None) }
     if std.mem.take(mut e.press) is .Some(p) {
         if event is .Some(now) { release_press(mut e, mut p, now, false) } else {
             let down = p.down.clone()
@@ -17,6 +18,8 @@ priv fn recover_lost_release(mut e: Editor, event: Option<view Pointer>) {
 priv fn pointer_down(mut e: Editor, event: Pointer) {
     if !event.mods.ctrl { e.state.is_binding_enabled = e.state.binding_preference is .Enabled }
     let selected = [e.scene.elements[i].id.clone() for i in e.selection()]
+    // Before a lost release is made up for, which may select what it finishes.
+    let was_selected = e.state.selected_element_ids.clone()
     let at = e.state.to_scene(event.x, event.y)
     e.pointers.coords = .Some(at)
     recover_lost_release(mut e, .Some(event))
@@ -55,7 +58,7 @@ priv fn pointer_down(mut e: Editor, event: Pointer) {
     e.state.selected_elements_are_being_dragged = false
     if text_auto_resize_handle_pointer_down(mut e, selection, at) { return }
     if ellipse_arc_pointer_down(mut e, selection, at, event) { return }
-    if press_with_tool(mut e, mut p, event) { e.press = .Some(move p) }
+    if press_with_tool(mut e, mut p, event, was_selected) { e.press = .Some(move p) }
 }
 
 /// A second finger while the pen tool draws means the first was the start of a pinch: a short stroke is dropped, a
@@ -108,14 +111,13 @@ priv fn start_press(mut e: Editor, event: Pointer, at: geo.Point, selected: [u64
 }
 
 /// What the press does with the active tool. `false` when it is over already, without a release to wait for.
-priv fn press_with_tool(mut e: Editor, mut p: Press, event: Pointer) -> bool {
+priv fn press_with_tool(mut e: Editor, mut p: Press, event: Pointer, was_selected: Set<str>) -> bool {
     let tool = e.state.active_tool.ty
     // Creating an element looks at what is under the pointer with the old selection still in place.
     // A line drawn click by click stays selected if this click finishes it.
     let is_placing = tool is .Arrow | .Line && e.state.multi_element.is_some()
     if !model.is_selection_like_tool(tool) && element_type_of(tool).is_none() && !is_placing { e.clear_selection() }
-    let was_selected = e.state.selected_element_ids.clone()
-    if selection_pointer_down(mut e, mut p, event) { return false }
+    if selection_pointer_down(mut e, mut p, event, was_selected) { return false }
     let is_kept_from_touch = e.state.pen_mode && event.device is .Touch && !(tool is .Selection | .Lasso | .Text | .Image)
     if is_kept_from_touch {
         if !model.is_selection_like_tool(tool) { e.clear_selection() }

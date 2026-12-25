@@ -1,0 +1,142 @@
+/// The two buttons for the ends of an arrow and the popup to choose from. Port of `components/IconPicker.tsx` and of
+/// `getArrowheadOptions` and `actionChangeArrowhead` in `actions/actionProperties.tsx`.
+namespace chrome
+
+pub struct ArrowheadState {
+    pub open: Option<editor.LineEnd> = .None
+    /// The rarer ones are shown. It stays that way for the next time.
+    pub shows_more: bool = false
+    /// The chosen one has yet to get the focus.
+    priv must_focus: bool = false
+}
+
+priv struct Head { value: Option<model.Arrowhead>, label: str, key: str, start: widget.Icon, end: widget.Icon }
+
+/// In sections: the usual ones, more of them, and those for diagrams of data.
+priv const HEADS: [Head; 15] = [
+    Head { value: .None, label: "labels.arrowhead_none", key: "q", start: widget.Icon.ArrowheadNoneStart, end: widget.Icon.ArrowheadNoneEnd }
+    Head { value: .Some(.Arrow), label: "labels.arrowhead_arrow", key: "w", start: widget.Icon.ArrowheadArrowStart, end: widget.Icon.ArrowheadArrowEnd }
+    Head { value: .Some(.Triangle), label: "labels.arrowhead_triangle", key: "e", start: widget.Icon.ArrowheadTriangleStart, end: widget.Icon.ArrowheadTriangleEnd }
+    Head { value: .Some(.TriangleOutline), label: "labels.arrowhead_triangle_outline", key: "r", start: widget.Icon.ArrowheadTriangleOutlineStart, end: widget.Icon.ArrowheadTriangleOutlineEnd }
+    Head { value: .Some(.Circle), label: "labels.arrowhead_circle", key: "a", start: widget.Icon.ArrowheadCircleStart, end: widget.Icon.ArrowheadCircleEnd }
+    Head { value: .Some(.CircleOutline), label: "labels.arrowhead_circle_outline", key: "s", start: widget.Icon.ArrowheadCircleOutlineStart, end: widget.Icon.ArrowheadCircleOutlineEnd }
+    Head { value: .Some(.Diamond), label: "labels.arrowhead_diamond", key: "d", start: widget.Icon.ArrowheadDiamondStart, end: widget.Icon.ArrowheadDiamondEnd }
+    Head { value: .Some(.DiamondOutline), label: "labels.arrowhead_diamond_outline", key: "f", start: widget.Icon.ArrowheadDiamondOutlineStart, end: widget.Icon.ArrowheadDiamondOutlineEnd }
+    Head { value: .Some(.Bar), label: "labels.arrowhead_bar", key: "z", start: widget.Icon.ArrowheadBarStart, end: widget.Icon.ArrowheadBarEnd }
+    Head { value: .Some(.CardinalityOne), label: "labels.arrowhead_cardinality_one", key: "x", start: widget.Icon.ArrowheadCardinalityOneStart, end: widget.Icon.ArrowheadCardinalityOneEnd }
+    Head { value: .Some(.CardinalityMany), label: "labels.arrowhead_cardinality_many", key: "c", start: widget.Icon.ArrowheadCardinalityManyStart, end: widget.Icon.ArrowheadCardinalityManyEnd }
+    Head { value: .Some(.CardinalityOneOrMany), label: "labels.arrowhead_cardinality_one_or_many", key: "v", start: widget.Icon.ArrowheadCardinalityOneOrManyStart, end: widget.Icon.ArrowheadCardinalityOneOrManyEnd }
+    Head { value: .Some(.CardinalityExactlyOne), label: "labels.arrowhead_cardinality_exactly_one", key: "", start: widget.Icon.ArrowheadCardinalityExactlyOneStart, end: widget.Icon.ArrowheadCardinalityExactlyOneEnd }
+    Head { value: .Some(.CardinalityZeroOrOne), label: "labels.arrowhead_cardinality_zero_or_one", key: "", start: widget.Icon.ArrowheadCardinalityZeroOrOneStart, end: widget.Icon.ArrowheadCardinalityZeroOrOneEnd }
+    Head { value: .Some(.CardinalityZeroOrMany), label: "labels.arrowhead_cardinality_zero_or_many", key: "", start: widget.Icon.ArrowheadCardinalityZeroOrManyStart, end: widget.Icon.ArrowheadCardinalityZeroOrManyEnd }
+]
+/// Where the sections of `HEADS` end.
+priv const USUAL: u64 = 4
+priv const MORE: u64 = 9
+
+priv fn head_at(value: Option<model.Arrowhead>) -> u64 { HEADS.find_index({ h => h.value == value }) ?? 0 }
+
+/// The icon of a head at the end `end` of an arrow, which is drawn the other way round where text goes that way.
+priv fn icon_of(h: Head, end: editor.LineEnd, is_rtl: bool) -> widget.Icon { if (end is .Start) != is_rtl { h.start } else { h.end } }
+
+fn Styles.arrowheads(s: Styles, mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
+    let legend = p.t("labels.arrowheads")
+    fieldset(mut ui, legend) { ui => s.list(mut ui, .Group, legend) { ui =>
+        head_picker(mut p, mut e, mut ui, .Start, s.values.start_arrowhead)
+        head_picker(mut p, mut e, mut ui, .End, s.values.end_arrowhead)
+    } }
+}
+
+priv fn head_picker(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui, end: editor.LineEnd, value: Option<model.Arrowhead>) {
+    let is_open = p.arrowheads.open == .Some(end)
+    let name = if end is .Start { "arrowhead_start" } else { "arrowhead_end" }
+    let at = head_at(value)
+    if ui.button(name, icon: .Some(icon_of(HEADS[at], end, ui.is_rtl)), is_on: .Some(is_open), opens: .Some(is_open)) {
+        is_open = !is_open
+        p.arrowheads.open = if is_open { .Some(end) } else { .None }
+        p.arrowheads.must_focus = is_open
+        if at >= USUAL { p.arrowheads.shows_more = true }
+    }
+    let anchor = ui.last()
+    let t = ui.theme
+    let look = widget.Style { base: widget.Look { fill: t.popup_bg }, radii: raster.Radii.all(4.0), shadow: .IslandStronger }
+    let float = widget.Float { anchor, gap: 12.0, shift: 12.0, margin: 0.0, z: 4 }
+    let stays = ui.float(is_open, float, widget.Box { key: "options of $name", role: .Dialog, name: name.clone(), pad: widget.Pad.all(if ui.is_rtl { 6.4 } else { 8.0 }), gap: 8.0, style: .Some(look) }) { ui =>
+        heads(mut p, mut e, mut ui, end, at, 0, USUAL)
+        let label = p.t("labels.more_options")
+        let is_toggled = ui.control(widget.Box { name: label.clone(), w: .Fill, justify: .Between, pad: widget.Pad { r: 3.0 } }, widget.Control { opens: .Some(p.arrowheads.shows_more), focus: false }) { ui =>
+            ui.text(label, size: 12.0, is_hidden: true)
+            ui.icon(if p.arrowheads.shows_more { widget.Icon.CollapseUp } else { widget.Icon.CollapseDown }, size: 12.0)
+        }
+        if is_toggled { p.arrowheads.shows_more = !p.arrowheads.shows_more }
+        if p.arrowheads.shows_more {
+            heads(mut p, mut e, mut ui, end, at, USUAL, MORE)
+            ui.text(p.t("labels.cardinality"), size: 12.0)
+            heads(mut p, mut e, mut ui, end, at, MORE, HEADS.len())
+        }
+    }
+    if is_open && !stays { p.arrowheads.open = .None }
+}
+
+/// The options from `first` to `last` in rows of four.
+priv fn heads(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui, end: editor.LineEnd, at: u64, first: u64, last: u64) {
+    ui.row(w: .Px(152.0), gap: 8.0, wrap: true) { ui => for i in first..last {
+        let h = HEADS[i]
+        let label = p.t(h.label)
+        let title = if h.key.is_empty() { label.clone() } else { "$label — ${std.text.upper(h.key)}" }
+        ui.stack(key: "$i") { ui =>
+            if list_button(mut ui, label, title, icon_of(h, end, ui.is_rtl), widget.ButtonStyle { is_on: .Some(i == at) }) { p.choose_head(mut e, end, i) }
+            if i == at { focus_when_there(mut ui, mut p.arrowheads.must_focus, ui.last(), p.clicked_with is .None) }
+            if !h.key.is_empty() && !p.device.is_phone() { ui.text(h.key, size: 9.33, line: 13.0, ink: ui.theme.keybinding, pin: .Some(widget.Pin { r: 3.0, b: 3.0 }), is_hidden: true) }
+        }
+    } }
+}
+
+priv fn Parts.choose_head(mut p: Parts, mut e: editor.Editor, end: editor.LineEnd, i: u64) {
+    p.arrowheads.must_focus = true
+    let _ = p.run(mut e, .ChangeArrowhead { end, arrowhead: HEADS[i].value })
+    if i >= USUAL { p.arrowheads.shows_more = true }
+}
+
+/// The rows as they are shown, by where each starts and ends.
+priv fn rows(shows_more: bool) -> Vec<(u64, u64)> {
+    if shows_more { [(0, 4), (4, 8), (8, 9), (9, 13), (13, 15)] } else { [(0, 4)] }
+}
+
+/// `handleKeyDown` of the popup, which has the keys while it is open.
+fn Parts.arrowhead_key(mut p: Parts, mut e: editor.Editor, k: editor.Key) -> bool {
+    let end = p.arrowheads.open ?? return false
+    if k.key == "Escape" || k.key == "Enter" {
+        p.arrowheads.open = .None
+        return true
+    }
+    let values = e.style_values()
+    let at = head_at(if end is .Start { values.start_arrowhead } else { values.end_arrowhead })
+    let count = HEADS.len()
+    let letter = std.text.lower(k.key)
+    if !k.mods.command() && !k.mods.alt && !letter.is_empty() {
+        if HEADS.find_index({ h => h.key == letter }) is .Some(i) {
+            p.choose_head(mut e, end, i)
+            return true
+        }
+    }
+    let is_rtl = p.lang.is_rtl()
+    let next: Option<u64> = match k.key {
+        "Tab" => .Some((at + (if k.mods.shift { count - 1 } else { 1 })) % count)
+        "ArrowRight" => .Some((at + (if is_rtl { count - 1 } else { 1 })) % count)
+        "ArrowLeft" => .Some((at + (if is_rtl { 1 } else { count - 1 })) % count)
+        "ArrowDown" => row_from(at, p.arrowheads.shows_more, true)
+        "ArrowUp" => row_from(at, p.arrowheads.shows_more, false)
+        _ => .None
+    }
+    if next is .Some(i) { p.choose_head(mut e, end, i) }
+    // Nothing else hears the keys meanwhile.
+    true
+}
+
+priv fn row_from(at: u64, shows_more: bool, is_down: bool) -> Option<u64> {
+    let all = rows(shows_more)
+    let row = all.find_index({ r => at >= r.0 && at < r.1 }) ?? return .None
+    let (first, last) = all[(row + (if is_down { 1 } else { all.len() - 1 })) % all.len()]
+    .Some(std.num.min(first + at - all[row].0, last - 1))
+}
