@@ -345,3 +345,24 @@ test "a list scrolls and describes only what shows" { provide { std.sys.SystemFs
     assert g.font == 12
     assert g.send(mut ui, mut fonts, .Wheel(Wheel { x: 700.0, y: 860.0, dy: 30.0 })) == .Canvas
 } }
+
+/// What Chromium does with `:focus-visible`: each row was tried there.
+test "the focus ring follows the keyboard" { provide { std.sys.SystemFs } {
+    let fonts = test_fonts()?
+    defer fonts.close()
+    let ui = Ui.new()
+    let g = Gallery {}
+    g.settle(mut ui, mut fonts)
+    g.click(mut ui, mut fonts, .Switch, "Dark mode")?
+    assert !ui.is_focus_visible
+    // A key with a modifier is a shortcut and leaves it, any other shows it.
+    let _ = g.key(mut ui, mut fonts, "x", Mods { ctrl: true })
+    assert !ui.is_focus_visible
+    let _ = g.key(mut ui, mut fonts, "Shift")
+    assert ui.is_focus_visible
+    // It stays on the control that is clicked while it has it, and does not move with a click to another.
+    g.click(mut ui, mut fonts, .Switch, "Dark mode")?
+    assert ui.is_focus_visible
+    g.click(mut ui, mut fonts, .Checkbox, "Embed the scene")?
+    assert !ui.is_focus_visible
+} }
