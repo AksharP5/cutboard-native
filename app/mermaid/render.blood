@@ -6,7 +6,7 @@ const OUTPUT_LIMIT: u64 = 4_000_000
 const FONT_SIZE: f64 = 20.0
 
 /// What a definition says, by diagram type.
-enum Model { Flowchart(FlowDb), Class(ClassDb), Er(ErDb), State(StateDb), Sequence(SeqDb), Gantt(GanttDb), Quadrant(QuadrantDb) }
+enum Model { Flowchart(FlowDb), Class(ClassDb), Er(ErDb), State(StateDb), Sequence(SeqDb), Gantt(GanttDb), Quadrant(QuadrantDb), Timeline(TimelineDb) }
 
 /// A definition that has been read, and what it said.
 struct Parsed {
@@ -29,6 +29,7 @@ priv fn read_model(s: Source, max_edges: u64) -> Model fails { Fault } {
         .Sequence => .Sequence(parse_sequence(s.text, s.config, title)?)
         .Gantt => .Gantt(parse_gantt(s.text, s.config, title)?)
         .QuadrantChart => .Quadrant(parse_quadrant(s.text, title)?)
+        .Timeline => .Timeline(parse_timeline(s.text, title)?)
         _ => fail plain_fault("not yet")
     }
 }
@@ -72,6 +73,7 @@ fn render_diagram(p: Parsed, face: Face, now: f64, size: f64 = FONT_SIZE) -> Dra
         .Sequence(db) => render_sequence(db, s.config, look)
         .Gantt(db) => render_gantt(db, s.config, look)?
         .Quadrant(db) => render_quadrant(db, s.config, look)
+        .Timeline(db) => render_timeline(db, s.config, look)
     }
     if units(out.svg) > OUTPUT_LIMIT { fail plain_fault("Diagram output is longer than the limit of $OUTPUT_LIMIT characters.", .Limit) }
     out
@@ -129,6 +131,7 @@ priv fn convert_diagram(p: Parsed, svg: Svg, extra: Conf) -> Vec<model.Skeleton>
         .Sequence(db) => convert_sequence(db, svg)
         .Gantt(_) => convert_gantt(svg)
         .Quadrant(_) => convert_quadrant(svg)
+        .Timeline(_) => convert_timeline(svg)
     }
 }
 
