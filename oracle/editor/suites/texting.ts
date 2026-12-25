@@ -35,8 +35,11 @@ const hands = {
   }),
   write: typing(async (r, rng) => {
     await range(r, rng);
-    await r.type(rng.pick(WORDS));
-    if (rng.chance(0.4)) await r.type(rng.pick(WORDS));
+    for (let i = 0; i < (rng.chance(0.4) ? 2 : 1); i++) {
+      const word = rng.pick(WORDS);
+      // Nobody can type nothing: it stands for Backspace over a selection.
+      if (word || r.typing!.selectionStart !== r.typing!.selectionEnd) await r.type(word);
+    }
   }),
   indent: typing(async (r, rng) => {
     await range(r, rng);

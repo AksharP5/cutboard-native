@@ -7,7 +7,7 @@ import { boxOf, HEIGHT, WIDTH } from "./screen";
 import React from "react";
 import { vi } from "vitest";
 import { MIME_TYPES, reseed, setDateTimeForTests } from "@excalidraw/common";
-import { getLineWidth, hitElementItself, isElementLink, newElement, newElementWith, syncInvalidIndices } from "@excalidraw/element";
+import { getLineWidth, hitElementItself, isElementLink, newElement, newElementWith, originalContainerCache, resetOriginalContainerCache, syncInvalidIndices } from "@excalidraw/element";
 import { CaptureUpdateAction } from "@excalidraw/history";
 import { pointFrom } from "@excalidraw/math";
 import type { ElementsMap, ExcalidrawElement, FileId, FontString } from "@excalidraw/element/types";
@@ -528,6 +528,8 @@ export class Recorder {
 
   /** Names what the case starts with. */
   begin() {
+    // Upstream keeps these for as long as the page is open, and cases name their elements alike.
+    for (const id of Object.keys(originalContainerCache)) resetOriginalContainerCache(id);
     this.last = { elements: {}, order: [], state: {}, undo: 0, redo: 0 };
     this.note();
     return this.after.pop();

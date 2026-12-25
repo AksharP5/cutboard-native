@@ -1,4 +1,8 @@
 /** Styles changed while a text is being edited: loose, wrapped, turned, in shapes, notes and arrows, or not typed yet. */
+import { CLASSES } from "@excalidraw/common";
+
+import { fireEvent } from "../../test-utils";
+import { components } from "../panels";
 import { arrow, inOrder } from "../scenes";
 import { at, finish, labelled, selecting, shape, textAt, textOf, toolClick, wrapped, write } from "../texts";
 
@@ -17,7 +21,7 @@ const CHANGES: [name: string, changes: [ActionName, unknown?][]][] = [
 
 const around = (type: string, more = {}) => () => labelled({ id: "box", type, x: 200, y: 200, width: 200, height: 120, ...more } as any, "In a shape");
 
-const LABEL = textAt("label", 320, 330, "Label", { containerId: "arrow", textAlign: "center", verticalAlign: "middle" } as any);
+const label = () => textAt("label", 320, 330, "Label", { containerId: "arrow", textAlign: "center", verticalAlign: "middle" } as any);
 
 const PLACES: [name: string, elements: () => ExcalidrawElement[]][] = [
   ["a text", () => [textAt("text1", 200, 200, "some words\nand more")]],
@@ -27,7 +31,7 @@ const PLACES: [name: string, elements: () => ExcalidrawElement[]][] = [
   ["a rectangle", around("rectangle")],
   ["a turned diamond", around("diamond", { angle: 0.4 })],
   ["a sticky note", around("stickynote", { height: 200, baseHeight: 200, backgroundColor: "#ffec99" })],
-  ["an arrow", () => [arrow("arrow", 200, 300, [[0, 0], [300, 80]], { boundElements: [{ id: "label", type: "text" }] }), LABEL]],
+  ["an arrow", () => [arrow("arrow", 200, 300, [[0, 0], [300, 80]], { boundElements: [{ id: "label", type: "text" }] }), label()]],
 ];
 
 const edit = async (r: Recorder) => {
@@ -66,6 +70,8 @@ const fresh: Case[] = CHANGES.map(([change, actions]): Case => ({
   },
 }));
 
+const picker = () => components("FontPicker")[0]!.props;
+
 const others: Case[] = [
   { name: "only the edited text and the selection change", setup: () => ({ elements: inOrder([textAt("text1", 200, 200, "edited"), textAt("text2", 200, 300, "another"), shape({ type: "rectangle", x: 500 })]) }), script: async r => {
     await r.setState(selecting("text1"));
@@ -78,13 +84,14 @@ const others: Case[] = [
   } },
   { name: "fonts tried while typing", setup: () => ({ elements: inOrder([textAt("text1", 200, 200, "edited")]) }), script: async r => {
     await edit(r);
-    for (const value of [
-      { currentHoveredFontFamily: 6, resetContainers: true },
-      { currentHoveredFontFamily: 7, resetContainers: true },
-      { currentHoveredFontFamily: null, resetAll: true },
-      { currentHoveredFontFamily: 8, resetContainers: true },
-      { currentHoveredFontFamily: null, currentItemFontFamily: 8 },
-    ]) await r.action("changeFontFamily", value);
+    // The press is what keeps the edit going while the picker has the keyboard.
+    await r.use(() => { fireEvent.pointerDown(document.querySelector(`.${CLASSES.SHAPE_ACTIONS_MENU}`)!); picker().onPopupChange(true); });
+    await r.use(() => picker().onHover(6));
+    await r.use(() => picker().onHover(7));
+    await r.use(() => picker().onLeave());
+    await r.use(() => picker().onHover(8));
+    await r.use(() => picker().onSelect(8));
+    await r.use(() => picker().onPopupChange(false));
     await r.type("more");
     await finish(r);
   } },

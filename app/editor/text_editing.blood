@@ -407,7 +407,7 @@ priv fn finish_text_edit(mut e: Editor, via_keyboard: bool) {
             } else if x.ty is .Arrow {
                 e.scene.touch(c)
             }
-            redraw_label(mut e, i, c)
+            redraw_text(mut e, i, .Some(c))
         }
         write_edited_text(mut e, text, is_blank)
     }
@@ -429,10 +429,31 @@ priv fn own_label_id(x: model.Element) -> Option<str> {
     if model.get_bound_text_element_id(x) is .Some(id) { .Some(id.to_owned()) } else { .None }
 }
 
-/// `redrawTextBoundingBox` for a label, keeping the height its container had to grow to as its own.
-pub fn redraw_label(mut e: Editor, text: u64, container: u64) {
-    let id = e.scene.elements[container].id.clone()
-    if shape.redraw_text_bounding_box(mut e.scene, text, .Some(container), mut e.fonts) is .Some(height) { e.text_editor.heights.insert(id, height) }
+/// `redrawTextBoundingBox`, keeping the height a container had to grow to as its own.
+pub fn redraw_text(mut e: Editor, text: u64, container: Option<u64>) {
+    let grown = shape.redraw_text_bounding_box(mut e.scene, text, container, mut e.fonts)
+    if grown is .Some(height) && container is .Some(c) { e.text_editor.heights.insert(e.scene.elements[c].id.clone(), height) }
+}
+
+/// `redrawTextBoundingBox` of a changed copy of the text. While the text is edited, its editor hears of the container
+/// growing before it knows the copy, and shrinks the container to fit the text of `old_height`.
+priv fn redraw_restyled_text(mut e: Editor, i: u64, old_height: f64) {
+    let container = e.find(e.scene.elements[i].container_id)
+    let first: Option<f64> = .None
+    let height: f64 = 0.0
+    if container is .Some(c) {
+        first = e.text_editor.heights.lookup(e.scene.elements[c].id)
+        height = e.scene.elements[c].height
+    }
+    redraw_text(mut e, i, container)
+    let .Some(c) = container else { return }
+    let around = e.scene.elements[c]
+    if edited_text(e) != .Some(i) || around.ty is .StickyNote || around.height == height || !shape.container_grows_with_bound_text(around) { return }
+    if around.height <= (first ?? around.height) || old_height >= shape.get_bound_text_max_height(around, old_height) { return }
+    let _ = e.scene.mutate(c, model.ElementUpdate { height: .Some(shape.compute_container_dimension_for_bound_text(old_height, around.ty)) })
+    let at = shape.compute_bound_text_position(e.scene.elements[c], e.scene.elements[i])
+    e.scene.elements[i].x = at.x
+    e.scene.elements[i].y = at.y
 }
 
 /// `resetOriginalContainerCache`: these were resized, so the heights they have now are their own.
