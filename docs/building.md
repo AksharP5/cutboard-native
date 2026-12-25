@@ -46,7 +46,7 @@ scripts/build/linux.sh x86_64
 scripts/build/linux.sh aarch64
 ```
 
-Blood and clang compile on your machine. SDL is built and everything is linked in a Debian 12 container, so the program runs with glibc 2.36 or newer; the script fails if that ever stops being true. SDL loads Wayland, X11, EGL and D-Bus libraries when it starts and uses those it finds.
+Blood and clang compile on your machine. SDL is built and everything is linked in a Debian 12 container, so the program runs with glibc 2.36 or newer; the script fails if that ever stops being true. SDL gets one change, `packaging/linux/sdl-file-drop.patch`: without it, files dragged from GTK programs such as GNOME Files never arrive. SDL loads Wayland, X11, EGL and D-Bus libraries when it starts and uses those it finds.
 
 The archive runs in place with `./cutboard`. `./install.sh` adds the menu entry, the icon, the `.excalidraw` and `.excalidrawlib` file types and a `cutboard` command under `~/.local`, or under the folder you name. `~/.local/lib/cutboard/uninstall.sh` takes them away again and leaves drawings alone.
 

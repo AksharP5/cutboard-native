@@ -641,6 +641,15 @@ The recorded suites in `app/editor/fixtures` compare the headless Blood editor w
 - Frame names are hit on the canvas, where upstream has HTML over it.
 - Left out: scroll bars, collaboration, custom tools and the props of a host page, `goToCollaborator`, `createContainerFromText`, `elementStats`, and the experimental `COMPLEX_BINDINGS`.
 
+## Where files differ on purpose
+
+Upstream is a web page that keeps one drawing in the browser. Cutboard's window has a file, so:
+
+- Opening, starting anew and closing ask only when there is unsaved work. Upstream asks before it replaces any drawing that isn't empty.
+- The untitled drawing saves itself. Saving it under a name moves its copy to the backups, and the next untitled drawing is empty.
+- A file that another program changed is noticed when the window gets the keyboard back or saves, not while it is in the background.
+- Agents and windows find each other through a folder under `HOME` alone, never `XDG_RUNTIME_DIR`. A home folder shared by several computers therefore shares that folder too; this has not been tried.
+
 ## Upstream and CI acceptance plan: OPEN
 
 1. Keep the upstream submodule pristine and pinned by commit; record the old/new commit in each update PR. Run submodule initialization in clean CI. Do not use `git submodule update --remote` at ordinary app startup or install time.
