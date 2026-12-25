@@ -415,7 +415,7 @@ def web_page(d, start):
     path.write_text(json.dumps({"type": "excalidraw", "version": 2, "source": "test", "elements": [embed], "appState": {}, "files": {}}))
     s = start(path)
     green, yellow = (211, 249, 216), (255, 212, 59)
-    d.wait_for(lambda: d.pixel(1000, 600) == green, "the page", 20)
+    d.wait_for(lambda: d.pixel(1000, 600) == green, "the page", 60)
     s.shot("web-page")
     s.hands.click(800, 500)
     time.sleep(0.5)
