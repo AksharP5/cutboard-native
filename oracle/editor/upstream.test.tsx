@@ -12,7 +12,10 @@ import { setCustomTextMetricsProvider } from "@excalidraw/element";
 import { CaptureUpdateAction } from "@excalidraw/history";
 
 import { act, fireEvent, GlobalTestState } from "../test-utils";
-import { codeOf, Recorder } from "./recorder";
+import { convertElementTypePopupAtom } from "../../components/ConvertElementTypePopup";
+import { editorJotaiStore } from "../../editor-jotai";
+import { arcUnitAtom } from "../../ellipseArcUnit";
+import { codeOf, imageSizes, Recorder } from "./recorder";
 
 import type { AppState } from "../../types";
 
@@ -32,7 +35,8 @@ const PATCHABLE = [
   "viewModeEnabled", "zenModeEnabled", "penMode", "penDetected", "showHints", "theme", "boxSelectionMode", "inputDevice",
   "bindingPreference", "isBindingEnabled", "isMidpointSnappingEnabled", "currentItemArrowType", "currentItemStartArrowhead",
   "currentItemEndArrowhead", "currentItemStrokeVariability", "currentItemStrokeWidthKey", "currentItemRoundness",
-  "currentItemBackgroundColor", "currentItemStrokeColor", "preferredSelectionTool",
+  "currentItemBackgroundColor", "currentItemFillStyle", "currentItemOpacity", "currentItemStrokeStyle", "currentItemRoughness",
+  "currentItemStrokeWidth", "currentItemFontFamily", "currentItemFontSize", "currentItemTextAlign", "frameRendering", "currentItemStrokeColor", "preferredSelectionTool",
   "width", "height", "offsetLeft", "offsetTop", "activeTool",
 ] as const satisfies readonly (keyof AppState)[];
 
@@ -44,6 +48,10 @@ let app: unknown = null;
 let recorder: Recorder | null = null;
 let current: { [key: string]: unknown } | null = null;
 let stateThen: { [key: string]: string } = {};
+let arcUnitThen = "percent";
+let imagesThen = "{}";
+let isPopupOpenThen = false;
+let lineThen = "null";
 let sceneThen = "";
 let undoThen = 0;
 let toolThen = "";
@@ -63,8 +71,20 @@ const patchNow = () => {
     if (now !== stateThen[key]) patch[key] = h.state[key];
     stateThen[key] = now;
   }
+  const { elementId: id, isEditing } = h.state.selectedLinearElement ?? {};
+  const line = JSON.stringify(id ? { id, isEditing } : null);
+  if (line !== lineThen) patch.selectedLinearElement = JSON.parse(line);
+  lineThen = line;
+  const arcUnit = editorJotaiStore.get(arcUnitAtom);
+  if (arcUnit !== arcUnitThen) patch.arcUnit = arcUnitThen = arcUnit;
+  const images = JSON.stringify(imageSizes());
+  if (images !== imagesThen) Object.assign(patch, imageSizes());
+  imagesThen = images;
   return patch;
 };
+
+/** Tests open it without an event. */
+const isPopupOpen = () => Boolean(editorJotaiStore.get(convertElementTypePopupAtom));
 
 const finish = () => {
   if (current && recorder?.steps.length) recorded.push({ ...current, steps: recorder.steps, after: recorder.after });
@@ -82,13 +102,20 @@ const catchUp = () => {
     if (isLost) return;
     recorder = new Recorder();
     stateThen = {};
+    lineThen = "null";
+    arcUnitThen = "percent";
+    imagesThen = "{}";
+    isPopupOpenThen = false;
+    followSketch();
     const state = patchNow();
     const elements = JSON.parse(sceneNow());
     h.app.store.scheduleAction(CaptureUpdateAction.NEVER);
     h.app.store.commit(h.app.scene.getElementsMapIncludingDeleted(), h.state);
     h.history.clear();
     const start = recorder.begin();
-    current = { name, formFactor: h.app.editorInterface.formFactor, elements, state: recorder.patch(state as Partial<AppState>), before: start };
+    // Drawn ids would be drawn again by the replayer. Names like "frame" are values of other properties too.
+    const hasOwnNames = !elements.every(({ id }: { id: string }) => /^id\d+$/.test(id));
+    current = { name, formFactor: h.app.editorInterface.formFactor, elements: hasOwnNames ? elements : recorder.rename(elements), state: recorder.patch(state as Partial<AppState>), before: start };
   } else if (!isLost && recorder) {
     const scene = sceneNow();
     const tool = h.state.activeTool.type;
@@ -103,11 +130,29 @@ const catchUp = () => {
       });
     }
   }
+  if (isPopupOpen() !== isPopupOpenThen) isLost = true;
+};
+
+/** Tests hand points to a sketch without moving the pointer, and lose a release by asking for what makes up for it. */
+const followSketch = () => {
+  const { trail } = h.app.drawShape;
+  const addPoint = trail.addPointToPath.bind(trail);
+  trail.addPointToPath = (x, y, ...rest) => {
+    if (nested) addPoint(x, y, ...rest);
+    else fireEvent.pointerMove(GlobalTestState.interactiveCanvas, { clientX: x, clientY: y });
+  };
+  const own = h.app as unknown as { maybeCleanupAfterMissingPointerUp(event: PointerEvent | null): void };
+  const cleanUp = own.maybeCleanupAfterMissingPointerUp;
+  own.maybeCleanupAfterMissingPointerUp = event => {
+    if (nested) cleanUp(event);
+    else played(null, () => { cleanUp(event); });
+  };
 };
 
 const settled = () => {
   sceneThen = sceneNow();
   patchNow();
+  isPopupOpenThen = isPopupOpen();
   toolThen = h.state.activeTool.type;
   undoThen = h.history.undoStack.length;
   before = clocks();

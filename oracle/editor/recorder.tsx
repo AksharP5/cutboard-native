@@ -4,9 +4,9 @@
  */
 import React from "react";
 import { vi } from "vitest";
-import { reseed, setDateTimeForTests } from "@excalidraw/common";
+import { MIME_TYPES, reseed, setDateTimeForTests } from "@excalidraw/common";
 import { CaptureUpdateAction } from "@excalidraw/history";
-import type { ExcalidrawElement } from "@excalidraw/element/types";
+import type { ExcalidrawElement, FileId } from "@excalidraw/element/types";
 
 import { Excalidraw } from "../../index";
 import english from "../../locales/en.json";
@@ -38,7 +38,8 @@ type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 type Record_ = { [key: string]: Json };
 type Snapshot = { elements: { [id: string]: Record_ }; order: string[]; state: Record_; undo: number; redo: number };
 
-export type Setup = { elements?: readonly ExcalidrawElement[]; state?: Partial<AppState> };
+/** `images` has the natural sizes of images that have loaded, by file. */
+export type Setup = { elements?: readonly ExcalidrawElement[]; state?: Partial<AppState>; images?: { [fileId: string]: [number, number] } };
 /** `watch` adds to the state that is compared; `app/editor/replay_panel_tests.blood` knows the keys. */
 export type Case = {
   name: string;
@@ -414,6 +415,12 @@ export const codeOf = (key: string) => {
 
 const START = Date.UTC(2026, 0, 1);
 
+/** The natural sizes of the images that have loaded, as `patch_state` takes them. */
+export const imageSizes = () => {
+  const sizes = [...h.app.imageCache].flatMap(([id, { image }]) => (image instanceof Promise ? [] : [[id, [image.naturalWidth, image.naturalHeight]]]));
+  return sizes.length ? { imageSizes: Object.fromEntries(sizes) } : {};
+};
+
 /** Runs one case in a fresh editor. */
 export async function record({ name, setup, script, watch }: Case) {
   localStorage.clear();
@@ -429,7 +436,11 @@ export async function record({ name, setup, script, watch }: Case) {
       h.app.refreshEditorInterface();
       (h.app as any).updateDOMRect();
     });
-    const { elements = [], state = {} } = typeof setup === "function" ? setup() : setup ?? {};
+    const { elements = [], state = {}, images = {} } = typeof setup === "function" ? setup() : setup ?? {};
+    for (const [fileId, [naturalWidth, naturalHeight]] of Object.entries(images)) {
+      const image = Object.defineProperties(new Image(), { naturalWidth: { value: naturalWidth }, naturalHeight: { value: naturalHeight } });
+      h.app.imageCache.set(fileId as FileId, { image, mimeType: MIME_TYPES.png });
+    }
     await act(async () => {
       h.app.updateScene({ elements, appState: state as any, captureUpdate: CaptureUpdateAction.NEVER });
       await vi.advanceTimersByTimeAsync(1000);
@@ -443,7 +454,7 @@ export async function record({ name, setup, script, watch }: Case) {
       name,
       formFactor: h.app.editorInterface.formFactor,
       elements: initial,
-      state: recorder.patch(state),
+      state: recorder.patch({ ...state, ...imageSizes() }),
       before,
       steps: recorder.steps,
       after: recorder.after,
