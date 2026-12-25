@@ -6,7 +6,7 @@ const OUTPUT_LIMIT: u64 = 4_000_000
 const FONT_SIZE: f64 = 20.0
 
 /// What a definition says, by diagram type.
-enum Model { Flowchart(FlowDb), Class(ClassDb), Er(ErDb), State(StateDb), Sequence(SeqDb), Gantt(GanttDb), Quadrant(QuadrantDb), Timeline(TimelineDb) }
+enum Model { Flowchart(FlowDb), Class(ClassDb), Er(ErDb), State(StateDb), Sequence(SeqDb), Gantt(GanttDb), Quadrant(QuadrantDb), Timeline(TimelineDb), Journey(JourneyDb), Treemap(TreemapDb), Radar(RadarDb), Packet(PacketDb), Pie(PieDb), Info(Heading) }
 
 /// A definition that has been read, and what it said.
 struct Parsed {
@@ -30,6 +30,12 @@ priv fn read_model(s: Source, max_edges: u64) -> Model fails { Fault } {
         .Gantt => .Gantt(parse_gantt(s.text, s.config, title)?)
         .QuadrantChart => .Quadrant(parse_quadrant(s.text, title)?)
         .Timeline => .Timeline(parse_timeline(s.text, title)?)
+        .Info => .Info(parse_info(s.text, title)?)
+        .Pie => .Pie(parse_pie(s.text, title)?)
+        .Packet => .Packet(parse_packet(s.text, s.config, title)?)
+        .Radar => .Radar(parse_radar(s.text, title)?)
+        .Treemap => .Treemap(parse_treemap(s.text, title)?)
+        .Journey => .Journey(parse_journey(s.text, title)?)
         _ => fail plain_fault("not yet")
     }
 }
@@ -74,6 +80,12 @@ fn render_diagram(p: Parsed, face: Face, now: f64, size: f64 = FONT_SIZE) -> Dra
         .Gantt(db) => render_gantt(db, s.config, look)?
         .Quadrant(db) => render_quadrant(db, s.config, look)
         .Timeline(db) => render_timeline(db, s.config, look)
+        .Journey(db) => render_journey(db, look)
+        .Treemap(db) => render_treemap(db, s.config, look)
+        .Radar(db) => render_radar(db, s.config, look)
+        .Packet(db) => render_packet(db, s.config, look)
+        .Pie(db) => render_pie(db, s.config, look)
+        .Info(db) => render_info(db, look)
     }
     if units(out.svg) > OUTPUT_LIMIT { fail plain_fault("Diagram output is longer than the limit of $OUTPUT_LIMIT characters.", .Limit) }
     out
@@ -132,6 +144,7 @@ priv fn convert_diagram(p: Parsed, svg: Svg, extra: Conf) -> Vec<model.Skeleton>
         .Gantt(_) => convert_gantt(svg)
         .Quadrant(_) => convert_quadrant(svg)
         .Timeline(_) => convert_timeline(svg)
+        _ => []
     }
 }
 

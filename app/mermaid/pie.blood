@@ -1,0 +1,186 @@
+/// Pie charts. Port of Pele's `diagrams/pie`.
+namespace mermaid
+
+const PIE_RADIUS: f64 = 120.0
+const SWATCH: f64 = 12.0
+const LEGEND_ROW: f64 = 26.0
+const PIE_GAP: f64 = 32.0
+const OUTSIDE: f64 = 28.0
+
+struct PieSection { label: str, value: f64 }
+
+struct PieDb { heading: Heading = Heading {}, show_data: bool = false, sections: Vec<PieSection> = [] }
+
+fn parse_pie(source: str, title: str) -> PieDb fails { Fault } {
+    let terminals: Vec<Terminal> = [
+        keyword_terminal("showData"), keyword_terminal("pie"), literal_terminal(":")
+        terminal("NUMBER_PIE", "(?:-?[0-9]+\\.[0-9]+(?!\\.))|(?:-?(0|[1-9][0-9]*)(?!\\.))", "-0123456789")
+    ]
+    terminals.append_move(acc_terminals())
+    terminals.append_move([title_terminal(), string_terminal(), newline_terminal()])
+    terminals.append_move(hidden_terminals())
+    let r = read_lexemes(source, move terminals)?
+    let db = PieDb {}
+    let read: Vec<PieSection> = []
+    r.newlines()
+    r.expect("pie")?
+    db.show_data = r.eat("showData")
+    while !r.done() {
+        if r.eat("NEWLINE") { continue }
+        if !r.heading(mut db.heading) {
+            if !r.sees("STRING") { fail r.wrong("a section, a title, or a line break") }
+            let label = string_value(r.take())
+            r.expect(":")?
+            read.push(PieSection { label, value: to_number(r.expect("NUMBER_PIE")?) })
+        }
+        r.end_of_line()?
+    }
+    let seen: Map<str, bool> = Map.new()
+    for s in read {
+        if s.value < 0.0 {
+            fail plain_fault("\"${s.label}\" has invalid value: ${number_text(s.value)}. Negative values are not allowed in pie charts. All slice values must be >= 0.", .Semantic)
+        }
+        if seen.contains(s.label) { continue }
+        seen.insert(s.label.clone(), true)
+        db.sections.push(s.clone())
+    }
+    db.heading = db.heading.or(title)
+    db
+}
+
+/// A place at an angle from the top, clockwise, as a path writes it.
+priv fn pie_point(angle: f64, radius: f64) -> str { "${num(angle.sin() * radius)},${num(-angle.cos() * radius)}" }
+
+priv fn pie_ring(r: f64, sweep: u64) -> str {
+    "M0,${num(-r)}A${num(r)},${num(r)} 0 1 $sweep 0,${num(r)}A${num(r)},${num(r)} 0 1 $sweep 0,${num(-r)}Z"
+}
+
+priv fn pie_slice(start: f64, end: f64, outer: f64, inner: f64) -> str {
+    if end - start >= std.f64.PI * 2.0 - 1e-9 { return "${pie_ring(outer, 1)}${if inner > 0.0 { pie_ring(inner, 0) } else { "" }}" }
+    let large: u64 = if end - start > std.f64.PI { 1 } else { 0 }
+    let rim = "${pie_point(start, outer)}A${num(outer)},${num(outer)} 0 $large 1 ${pie_point(end, outer)}"
+    if inner <= 0.0 { return "M0,0L${rim}Z" }
+    "M${rim}L${pie_point(end, inner)}A${num(inner)},${num(inner)} 0 $large 0 ${pie_point(start, inner)}Z"
+}
+
+/// A slice's percentage, in whole percent.
+priv fn percent_text(share: f64) -> str { geo.js.to_fixed(share * 100.0, 0) }
+
+/// A legend's entry: a swatch and a label beside it.
+priv fn legend_item(id: str, label: Label, x: f64, y: f64, paint: str) -> str {
+    let text = label_svg(label, x + SWATCH + 8.0 + label.width / 2.0, y, "")
+    "<g class=\"pele-legend-item\" data-id=\"${esc_text(id)}\"><rect x=\"${num(x)}\" y=\"${num(y - SWATCH / 2.0)}\" width=\"12\" height=\"12\" rx=\"2\"$paint/>$text</g>"
+}
+
+@derive(Copy)
+struct PieLabelSpot { x: f64, y: f64, width: f64 }
+
+/// Percentages: in the slices, and outside the rim for slices too thin for theirs.
+struct PieSlices { slices: str = "", labels: str = "", outside: str = "" }
+
+fn PieDb.slices(db: PieDb, shares: [f64], narrow: [bool], inner: f64, position: f64, small: f64, look: Look) -> PieSlices needs { Widths } {
+    let out = PieSlices {}
+    let angle: f64 = 0.0
+    let rim = PIE_RADIUS + OUTSIDE / 2.0
+    let placed: Vec<PieLabelSpot> = []
+    for i in 0..db.sections.len() {
+        if shares[i] == 0.0 { continue }
+        let end = angle + shares[i] * std.f64.PI * 2.0
+        out.slices.push("<path class=\"pele-slice\" data-id=\"${esc_text(db.sections[i].label)}\" d=\"${pie_slice(angle, end, PIE_RADIUS, inner)}\" fill=\"${series_color(i.to_i64())}\"/>")
+        let mid = (angle + end) / 2.0
+        angle = end
+        let text = "${percent_text(shares[i])}%"
+        if !narrow[i] {
+            let r = PIE_RADIUS * position
+            out.labels.push("<text x=\"${num(mid.sin() * r)}\" y=\"${num(-mid.cos() * r + small * 0.35)}\"${series_ink_fill(look.palette, i.to_i64())}>$text</text>")
+            continue
+        }
+        let width = text_width(text, small, 0, look.face)
+        let turn = mid
+        for _ in 0..360 {
+            let (x, y) = (turn.sin() * rim, -turn.cos() * rim)
+            let clear = true
+            for other in placed { if !((x - other.x).abs() >= (width + other.width) / 2.0 + 2.0 || (y - other.y).abs() >= small + 2.0) { clear = false } }
+            if clear { break }
+            turn += 2.0 / rim
+        }
+        let (x, y) = (turn.sin() * rim, -turn.cos() * rim)
+        placed.push(PieLabelSpot { x, y, width })
+        out.outside.push("<text x=\"${num(x)}\" y=\"${num(y + small * 0.35)}\">$text</text>")
+    }
+    if out.slices.is_empty() { out.slices = "<circle class=\"pele-slice\" r=\"120\" fill=\"none\" stroke=\"var(--_b)\"/>" }
+    out
+}
+
+fn render_pie(db: PieDb, config: Conf, look: Look) -> Drawing needs { Widths } {
+    let conf = config.get("pie")
+    let small = geo.js.round(look.size * 0.875)
+    let position: f64 = if conf.get("textPosition") is .Number(x) && x >= 0.0 && x <= 1.0 { x } else { 0.75 }
+    let inner = if conf.get("donutHole") is .Number(x) && x > 0.0 && x <= 0.9 { x * PIE_RADIUS } else { 0.0 }
+    let legend_at = if conf.get("legendPosition") is .Null { "right" } else { conf.get("legendPosition").show() }
+
+    let sum: f64 = 0.0
+    for s in db.sections { sum += s.value }
+    let legend: Vec<Label> = []
+    let legend_w: f64 = 0.0
+    for s in db.sections {
+        let label = layout_label(if db.show_data { "${s.label} [${number_text(s.value)}]" } else { s.label.clone() }, false, look.face, small, 4000.0)
+        legend_w = geo.js.max(legend_w, label.width)
+        legend.push(label)
+    }
+    if !legend.is_empty() { legend_w += SWATCH + 8.0 }
+    let legend_h = legend.len().to_f64() * LEGEND_ROW
+    let title = title_label(db.heading.title, look.face, look.size, 4000.0)
+    let title_h = if title.height > 0.0 { title.height + 16.0 } else { 0.0 }
+
+    let shares: Vec<f64> = []
+    let narrow: Vec<bool> = []
+    let margin: f64 = 0.0
+    for s in db.sections {
+        let share = if sum > 0.0 { s.value / sum } else { 0.0 }
+        if !(share * 100.0 >= 1.0 && percent_text(share) != "0") { share = 0.0 }
+        shares.push(share)
+        // A slice too thin for its percentage gets it outside the rim, which needs a margin.
+        let thin = share != 0.0 && share < 0.5 && 2.0 * PIE_RADIUS * position * (share * std.f64.PI).sin() < text_width("${percent_text(share)}%", small, 0, look.face) + 6.0
+        if thin { margin = OUTSIDE }
+        narrow.push(thin)
+    }
+
+    let stacked = legend_at is "top" | "bottom"
+    let diameter = (PIE_RADIUS + margin) * 2.0
+    let width = diameter
+    let height = diameter
+    if legend_at is "left" | "right" {
+        if legend_w > 0.0 { width += PIE_GAP + legend_w }
+        height = geo.js.max(height, legend_h)
+    } else if stacked {
+        width = geo.js.max(width, legend_w)
+        if legend_h > 0.0 { height += 20.0 + legend_h }
+    }
+    width = geo.js.max(width, title.width)
+    let cx = PAD + (if legend_at == "left" { legend_w + PIE_GAP + diameter / 2.0 } else if legend_at == "right" { diameter / 2.0 } else { width / 2.0 })
+    let body_top = PAD + title_h
+    let cy = body_top + (if legend_at == "top" { legend_h + 20.0 + diameter / 2.0 } else if stacked { diameter / 2.0 } else { height / 2.0 })
+    let drawn = db.slices(shares, narrow, inner, position, small, look)
+
+    let (lx, ly): (f64, f64) = match legend_at {
+        "right" => (cx + diameter / 2.0 + PIE_GAP, body_top + (height - legend_h) / 2.0)
+        "left" => (PAD, body_top + (height - legend_h) / 2.0)
+        "center" => (cx - legend_w / 2.0, cy - legend_h / 2.0)
+        "top" => (PAD + (width - legend_w) / 2.0, body_top)
+        _ => (PAD + (width - legend_w) / 2.0, body_top + diameter + 20.0)
+    }
+    let legend_out = ""
+    for i in 0..legend.len() { legend_out.push(legend_item(db.sections[i].label, legend[i], lx, ly + i.to_f64() * LEGEND_ROW + LEGEND_ROW / 2.0, " fill=\"${series_color(i.to_i64())}\"")) }
+
+    let total_w = std.f64.ceil(width + 2.0 * PAD)
+    let total_h = std.f64.ceil(height + title_h + 2.0 * PAD)
+    let origin = "transform=\"translate(${num(cx)},${num(cy)})\""
+    let content = cat([
+        top_title(title, total_w), "<g class=\"pele-slices\" $origin stroke=\"var(--_bg)\" stroke-width=\"1\" stroke-linejoin=\"round\">${drawn.slices}</g>"
+        group_svg("class=\"pele-slice-labels\" $origin font-size=\"${number_text(small)}\" text-anchor=\"middle\" fill=\"var(--_bg)\"", drawn.labels)
+        group_svg("class=\"pele-slice-labels\" $origin font-size=\"${number_text(small)}\" text-anchor=\"middle\"", drawn.outside)
+        group_svg("class=\"pele-legend\" font-size=\"${number_text(small)}\"", legend_out)
+    ])
+    svg_document("pie", total_w, total_h, look, db.heading.acc, content)
+}

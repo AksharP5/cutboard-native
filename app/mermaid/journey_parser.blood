@@ -1,0 +1,106 @@
+/// What a user journey says, and reading its text. Port of Pele's `diagrams/journey/db.ts`, `lexer.ts` and `parser.ts`.
+namespace mermaid
+
+/// `score` is any number, or NaN when it isn't one. `section` is the one in force, empty before the first.
+struct JourneyTask { name: str, score: f64, people: Vec<str>, section: str }
+
+struct JourneyDb { title: str = "", acc: Accessible = Accessible {}, tasks: Vec<JourneyTask> = [] }
+
+/// Everyone named on a task, once each. A name can be empty in the text; those are left out.
+fn JourneyDb.actors(db: JourneyDb) -> Vec<str> {
+    let out: Vec<str> = []
+    for task in db.tasks { for name in task.people { if !name.is_empty() && !contains_text(out, name) { out.push(name.clone()) } } }
+    out.sort_by { a, b => unit_order(a, b) }
+    out
+}
+
+/// Where a text that starts at `from` ends: at `#`, a line break, `;`, and for some at a colon.
+priv fn journey_text_end(src: str, from: u64, colon: bool) -> u64 {
+    let e = from
+    while e < src.len() && !(at(src, e) is '#' | '\n' | ';') && !(colon && at(src, e) == ':') { e += 1 }
+    e
+}
+
+/// The title. Unlike in Mermaid, one without text is passed over.
+fn MarkScan.journey_title(mut l: MarkScan) -> bool {
+    if !l.sees_word("title") { return false }
+    let e = l.p + 5
+    while at(l.src, e) != '\n' && is_space(l.src, e) { e += space_len(l.src, e) }
+    if e >= l.src.len() || at(l.src, e) == '\n' {
+        l.p = e
+        return true
+    }
+    if l.byte(5) == '\r' || !is_space(l.src, l.p + 5) { return false }
+    let from = l.p + 5 + space_len(l.src, l.p + 5)
+    let end = journey_text_end(l.src, from, false)
+    if end == from { return false }
+    l.emit("title", end)
+    true
+}
+
+fn MarkScan.journey_token(mut l: MarkScan) {
+    let c = l.byte()
+    if c == '\n' {
+        l.emit_run("NEWLINE") { c => c == '\n' }
+        return
+    }
+    if l.sees_word("journey") && !is_word(l.byte(7)) {
+        l.emit("journey", l.p + 7)
+        return
+    }
+    if l.journey_title() || l.accessibility() { return }
+    // As in Mermaid, a section without a name takes the next line as its name.
+    if l.sees_word("section") && is_space(l.src, l.p + 7) {
+        let from = l.p + 7 + space_len(l.src, l.p + 7)
+        let e = journey_text_end(l.src, from, true)
+        if e > from {
+            l.emit("section", e)
+            return
+        }
+    }
+    if c == ':' {
+        let e = journey_text_end(l.src, l.p + 1, false)
+        if e > l.p + 1 { l.emit("taskData", e) } else { l.emit(":", l.p + 1) }
+    } else if c == ';' {
+        l.emit("INVALID", l.p + 1)
+    } else {
+        l.emit("taskName", journey_text_end(l.src, l.p + char_len(l.src, l.p), true))
+    }
+}
+
+fn parse_journey(source: str, title: str) -> JourneyDb fails { Fault } {
+    let l = MarkScan.of(source)
+    while true {
+        l.skip_trivia()
+        if l.done() { break }
+        l.journey_token()
+    }
+    l.end_marks()
+    let r = MarkReader { marks: std.mem.take(mut l.out) }
+    let db = JourneyDb { title: title.clone() }
+    let section = ""
+    r.take("journey")?
+    while !r.sees("EOF") {
+        let name = r.name()
+        let text = r.next()
+        match name {
+            "NEWLINE" => {}
+            "title" => db.title = after_first_space(text, 5)
+            "acc_title" => db.acc.title = trim(r.next())
+            "acc_descr" => set_accessible_descr(mut db.acc, trim(r.next()))
+            "acc_descr_multiline_value" => set_accessible_descr(mut db.acc, trim(text))
+            "section" => section = after_first_space(text, 7)
+            "taskName" => {
+                let pieces = split(r.take("taskData")?[1..], ":")
+                let people: Vec<str> = []
+                if pieces.len() > 1 { for name in split(pieces[1], ",") { people.push(trim(name)) } }
+                db.tasks.push(JourneyTask { name: text, score: to_number(pieces[0]), people, section: section.clone() })
+            }
+            _ => {
+                r.i -= 1
+                fail r.wrong("'EOF', 'SPACE', 'NEWLINE', 'title', 'acc_title', 'acc_descr', 'acc_descr_multiline_value', 'section', 'taskName'")
+            }
+        }
+    }
+    db
+}

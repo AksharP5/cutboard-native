@@ -1,0 +1,103 @@
+/// What a treemap says, reading it, and how its values are written. Port of Pele's `diagrams/treemap/parser.ts`, `model.ts` and `format.ts`.
+namespace mermaid
+
+/// A section or a leaf. A parent comes before what is in it.
+struct TreemapNode { name: str, leaf: bool, value: f64 = 0.0, class_name: str = "", styles: Vec<str> = [], parent: u64 = NONE }
+
+struct TreemapDb { heading: Heading = Heading {}, nodes: Vec<TreemapNode> = [] }
+
+const RE_CLASS_DEF: str = "classDef\\s+([a-zA-Z_][a-zA-Z0-9_]+)(?:\\s+([^;\\r\\n]*))?(?:;)?"
+
+/// The grammar has terminals of its own. Every run of spaces is an `INDENTATION`, and line breaks are hidden.
+priv fn treemap_terminals() -> Vec<Terminal> {
+    let out = acc_terminals()
+    out.append_move([
+        title_terminal("\\w"), terminal("TREEMAP_KEYWORD", "treemap-beta|treemap"), terminal("CLASS_DEF", RE_CLASS_DEF), terminal("STYLE_SEPARATOR", ":::"), terminal("SEPARATOR", ":")
+        terminal("COMMA", ","), terminal("INDENTATION", "[ \\t]{1,}"), hidden_terminal("ML_COMMENT", "%%[^\\n]*", "%"), hidden_terminal("NL", "\\r?\\n", "\r\n")
+        terminal("ID2", "[a-zA-Z_][a-zA-Z0-9_]*"), terminal("NUMBER2", "[0-9_\\.\\,]+"), terminal("STRING2", "\"[^\"]*\"|'[^']*'")
+    ])
+    out
+}
+
+/// A class's declarations. An escaped comma stays in the value; the others separate declarations.
+priv fn treemap_class_styles(text: str) -> Vec<str> { split(text[..].clone().replace("\\,", "§§§").replace(",", ";").replace("§§§", ","), ";") }
+
+fn parse_treemap(source: str, title: str) -> TreemapDb fails { Fault } {
+    let r = read_lexemes(source, treemap_terminals())?
+    let db = TreemapDb {}
+    let classes: Map<str, Vec<str>> = Map.new()
+    let open: Vec<(u64, u64)> = []
+    r.expect("TREEMAP_KEYWORD")?
+    while !r.done() {
+        if r.heading(mut db.heading) { continue }
+        if !(r.name() is "INDENTATION" | "STRING2" | "CLASS_DEF") { fail r.wrong("a node, a class definition, or a title") }
+        let level = if r.sees("INDENTATION") { r.take().len() } else { 0 }
+        if r.sees("CLASS_DEF") {
+            let text = r.take()
+            let found = rx(RE_CLASS_DEF).find(text)
+            let .Some(m) = found else { continue }
+            let styles = classes.lookup(m.text(text, 1)) ?? []
+            styles.append_move(treemap_class_styles(m.text(text, 2)))
+            classes.insert(m.text(text, 1), styles)
+            continue
+        }
+        let quoted = r.expect("STRING2")?
+        let node = TreemapNode { name: quoted[1..quoted.len() - 1].clone(), leaf: false }
+        // A leaf is a name with a colon or a comma after it, with or without white space before that.
+        let after: u64 = if r.sees("INDENTATION") { 1 } else { 0 }
+        if r.name(after) is "SEPARATOR" | "COMMA" {
+            r.i += after + 1
+            r.eat("INDENTATION")
+            node.leaf = true
+            node.value = model.js_parse_float(r.expect("NUMBER2")?.replace(",", ""))
+        }
+        if r.eat("STYLE_SEPARATOR") { node.class_name = r.expect("ID2")? }
+        while !open.is_empty() && open[open.len() - 1].1 >= level { open.truncate(open.len() - 1) }
+        if !open.is_empty() { node.parent = open[open.len() - 1].0 }
+        if !node.leaf { open.push((db.nodes.len(), level)) }
+        db.nodes.push(node)
+    }
+    for node in mut db.nodes { if !node.class_name.is_empty() { node.styles = classes.lookup(node.class_name) ?? [] } }
+    db.heading = db.heading.or(title)
+    db
+}
+
+priv fn grouped_digits(digits: str) -> str {
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+/// The parts of a d3-format specifier that a treemap's values use: `$`, a sign, commas between thousands, a precision, and a type.
+struct NumberFormat { plus: bool, dollar: bool, comma: bool, precision: Option<u64>, trim: bool, ty: str }
+
+fn NumberFormat.of(spec: str) -> NumberFormat {
+    let pattern = rx("^(?:.?[<>=^])?([-+( ])?(\\$$)?0?\\d*(,)?(?:\\.(\\d+))?(~)?([a-zA-Z%])?$$")
+    // Mermaid documents `$0,0` for dollars with commas between thousands.
+    let text = if spec == "$$0,0" { "$$," } else { spec[..].clone() }
+    let found = pattern.find(text)
+    let .Some(m) = found else { return NumberFormat { plus: false, dollar: false, comma: true, precision: .None, trim: false, ty: "" } }
+    let precision: Option<u64> = if m.has(4) { .Some(geo.js.min(to_number(m.text(text, 4)), 20.0).to_u64()) } else { .None }
+    NumberFormat { plus: m.text(text, 1) == "+", dollar: m.has(2), comma: m.has(3), precision, trim: m.has(5), ty: m.text(text, 6) }
+}
+
+fn NumberFormat.show(f: NumberFormat, value: f64) -> str {
+    let x = value.abs()
+    let body = match f.ty {
+        "f" => fixed_text(x, f.precision ?? 6)
+        "%" => fixed_text(x * 100.0, f.precision ?? 6)
+        "d" => fixed_text(geo.js.round(x), 0)
+        "e" => exponential_text(x, f.precision ?? 6)
+        _ => number_text(to_precision(x, std.num.max<u64>(1, f.precision ?? 12)))
+    }
+    if f.trim && body.contains(".") && !body.contains("e") { body = rx("\\.?0+$$").replace_first(body, "") }
+    if f.comma && !body.contains("e") {
+        let dot = index_or_end(body, ".", 0)
+        body = "${grouped_digits(body[..dot])}${body[dot..]}"
+    }
+    let sign = if value < 0.0 { "-" } else if f.plus { "+" } else { "" }
+    "$sign${if f.dollar { "$$" } else { "" }}$body${if f.ty == "%" { "%" } else { "" }}"
+}
