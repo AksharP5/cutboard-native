@@ -1,0 +1,91 @@
+/// The dialogs and the sidebar in a language that goes from right to left and in one with long words, on a desktop and
+/// on a phone.
+namespace chrome
+
+priv const PLACES: [str; 9] = ["menu", "help", "palette", "export", "clear", "charts", "mermaid", "library", "search"]
+
+priv fn Stage.go_to(mut s: Stage, place: str) needs { std.tasks.Tasks } {
+    match place {
+        "menu" => s.e.state.open_menu = .Some(.Canvas)
+        "help" => s.key("?")
+        "palette" => s.key("/", CTRL)
+        "export" => s.e.state.open_dialog = .Some(.ImageExport { confirm_clipboard_size: false })
+        "clear" => {
+            s.draw("r", 150.0, 300.0, 250.0, 400.0)
+            s.key("Delete", CTRL)
+        }
+        "charts" => s.paste("Month\tSales\nJan\t10\nFeb\t24\nMar\t18")
+        "mermaid" => s.e.state.open_dialog = .Some(.Ttd { tab: .Mermaid })
+        "library" => s.e.state.open_sidebar = .Some(model.OpenSidebar { tab: .Some(.Library) })
+        _ => s.key("f", CTRL)
+    }
+    s.c.invalidate()
+    s.wait(500.0)
+    s.finish_pictures()
+}
+
+/// What sticks out of the side of what it is in.
+priv fn Stage.sticking_out(s: Stage) -> str {
+    let seen = s.c.ui.access()
+    let screen = s.c.ui.screen()
+    let out = ""
+    for a in seen {
+        let b = a.bounds
+        let room = if a.parent is .Some(i) { seen[i].bounds } else { geo.Bounds { x1: 0.0, y1: 0.0, x2: screen.w, y2: screen.h } }
+        if b.x2 <= b.x1 || room.x2 <= room.x1 { continue }
+        if b.x1 < room.x1 - 1.0 || b.x2 > room.x2 + 1.0 { out.push("\n  '${a.name}' ${b.x1} to ${b.x2} in ${room.x1} to ${room.x2}") }
+    }
+    out
+}
+
+test "every dialog fits in other languages" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    let folder = (try std.os.env("CHROME_PICTURES")).ok()
+    let wrong = ""
+    for code in ["ar-SA", "de-DE"] {
+        for (device, w, h) in [("desktop", 1440.0, 900.0), ("phone", 390.0, 844.0)] {
+            for place in PLACES {
+                let s = open_page(w, h)?
+                defer s.close()
+                s.c.parts.lang = Lang.of(code)
+                s.go_to(place)
+                let out = s.sticking_out()
+                if !out.is_empty() { wrong.push("\n$place, $code, $device:$out") }
+                if folder is .Some(to) { s.draw_to("$to/$code.$device.$place.pam", false)? }
+            }
+        }
+    }
+    assert wrong == ""
+} }
+
+test "from right to left the sidebar is on the left" { provide { std.sys.Host } {
+    let s = Stage.open()?
+    defer s.close()
+    s.fill_library()
+    s.c.parts.lang = Lang.of("ar-SA")
+    s.e.state.open_sidebar = .Some(model.OpenSidebar { tab: .Some(.Library) })
+    s.c.invalidate()
+    s.wait(300.0)
+    let first = s.units()[0].bounds
+    let second = s.units()[1].bounds
+    let whole = s.c.ui.rect(s.c.parts.sidebar.id) ?? geo.Bounds {}
+    assert whole.x1 == 0.0 && first.x2 < whole.x2
+    assert second.x2 < first.x1
+    s.drag((first.x1 + first.x2) / 2.0, (first.y1 + first.y2) / 2.0, 900.0, 600.0)
+    assert s.alive() == 4
+} }
+
+test "from right to left the picked color is still beside the pointer" { provide { std.sys.Host } {
+    let places: Vec<geo.Bounds> = []
+    for code in ["en", "ar-SA"] {
+        let s = Stage.open()?
+        defer s.close()
+        s.c.parts.lang = Lang.of(code)
+        s.c.parts.toggle_eye_dropper(mut s.e, .ElementStroke)
+        s.point(.Move, 520.0, 610.0)
+        let _ = s.c.give_pixel(mut s.e, raster.Color.rgb(200, 30, 30), s.clock)
+        s.settle()
+        for a in s.c.ui.access() { if a.role is .Image && a.name == t(Lang.of(code), "labels.eyeDropper") { places.push(a.bounds) } }
+    }
+    assert places.len() == 2
+    assert places[0] == places[1]
+} }
