@@ -1,0 +1,196 @@
+/// Commands that change elements that are there: their fields, points, style, crop and fill.
+namespace service
+
+/// `update_elements`. Returns the ids in the order given.
+priv fn update_elements(mut e: editor.Editor, updates: std.json.Value) -> Vec<str> fails { Failure } {
+    let kind = element_fields()
+    let ids: Vec<str> = []
+    for k in 0..updates.len() {
+        let .Some(update) = updates.at_view(k) else { continue }
+        let .Some(fields) = update.get_view("fields") else { continue }
+        check_element_fields(kind, fields, "updates[$k].fields")?
+        refuse_managed_fields(fields)?
+        let id = text_of_field(update, "id")
+        let i = find_element(e, id)?
+        if e.scene.elements[i].ty is .Image && has_field(fields, "fileId") && text_of_field(fields, "fileId") == "" {
+            fail invalid("updates[$k].fields.fileId must not be empty.")
+        }
+        let given = style_for_element(fields, e.scene.elements[i].ty.name())
+        write_fields(mut e, i, (move given).finish(), true)?
+        ids.push(move id)
+    }
+    ids
+}
+
+/// `delete_elements`: the elements with their labels, and what bound to them let go.
+priv fn delete_elements(mut e: editor.Editor, positions: [u64]) -> Vec<str> {
+    let ids = ids_at(e, positions)
+    for i in positions { e.scene.mutate(i, model.ElementUpdate { is_deleted: .Some(true) }) }
+    shape.fix_bindings_after_deletion(mut e.scene, positions)
+    let left = [id.clone() for id in e.state.selected_element_ids.items_view() if !ids.contains(id)]
+    if left.len() < e.state.selected_element_ids.len() { select_ids(mut e, left) }
+    ids
+}
+
+/// The elements with the children of frames among them.
+priv fn with_frame_children(e: editor.Editor, positions: [u64]) -> Vec<u64> {
+    let all: Set<u64> = Set.new()
+    for i in positions {
+        all.insert(i)
+        if e.scene.elements[i].is_frame_like() {
+            for child in model.get_frame_children(e.scene, e.scene.elements[i].id) { all.insert(child) }
+        }
+    }
+    let out = all.items()
+    out.sort()
+    out
+}
+
+/// `set_style`: the default style, and the style of the targets.
+priv fn set_style(mut e: editor.Editor, p: std.json.Value) -> Vec<u64> fails { Failure } {
+    let .Some(given) = p.get_view("style") else { return [] }
+    let checked = Fields.of(given)
+    checked.drop("roundness")
+    checked.drop("arrowType")
+    if text_if(given, "roundness") is .Some(r) { if r != "round" && r != "sharp" { fail invalid("style.roundness must be round or sharp, not \"$r\".") } }
+    if text_if(given, "arrowType") is .Some(t) { if model.ArrowType.parse(t).is_none() { fail invalid("style.arrowType must be sharp, round or elbow, not \"$t\".") } }
+    check_element_fields(element_fields(), (move checked).finish(), "style")?
+    refuse_managed_fields(given)?
+    let positions = targets(e, p, true)?
+    set_default_style(mut e.state, given)
+    for i in positions {
+        let ty = e.scene.elements[i].ty
+        let fields = style_for_element(given, ty.name())
+        drop_inapplicable(mut fields, ty)
+        write_fields(mut e, i, (move fields).finish(), true)?
+    }
+    positions
+}
+
+/// Drops the parts of a style that elements of this type don't have.
+priv fn drop_inapplicable(mut style: Fields, ty: model.ElementType) {
+    if !(ty is .Text) { for name in ["fontSize", "fontFamily", "textAlign", "verticalAlign", "lineHeight"] { style.drop(name) } }
+    if !(ty is .Arrow | .Line) { for name in ["startArrowhead", "endArrowhead"] { style.drop(name) } }
+    if !(ty is .Arrow) { style.drop("elbowed") }
+    if !is_roundable(ty.name()) { style.drop("roundness") }
+}
+
+/// The line or arrow whose points are edited.
+priv fn find_line(e: editor.Editor, id: str) -> u64 fails { Failure } {
+    let i = find_element(e, id)?
+    if !e.scene.elements[i].is_linear() { fail invalid("Only lines and arrows have points to edit.") }
+    if e.scene.elements[i].is_elbow_arrow() { fail invalid("An elbow arrow routes itself; move what it is attached to, or its ends.") }
+    i
+}
+
+priv fn add_points(mut e: editor.Editor, p: std.json.Value) -> u64 fails { Failure } {
+    let i = find_line(e, text_of_field(p, "id"))?
+    let points = points_of(p, "points")
+    if text_of_field(p, "coordinates") == "world" {
+        for k in 0..points.len() { points[k] = shape.point_from_absolute_coords(e.scene.elements[i], points[k]) }
+    }
+    shape.add_points(mut e.scene, i, points)
+    follow_bound(mut e, i)
+    i
+}
+
+/// `.None` when too few points were left and the line was deleted.
+priv fn delete_points(mut e: editor.Editor, p: std.json.Value) -> Option<u64> fails { Failure } {
+    let i = find_line(e, text_of_field(p, "id"))?
+    let count = e.scene.elements[i].points.len()
+    let gone: Set<u64> = Set.new()
+    let .Some(list) = p.get_view("indices") else { return .Some(i) }
+    for k in 0..list.len() {
+        let .Some(v) = list.at_view(k) else { continue }
+        let index = (v.as_f64() ?? 0.0).to_u64()
+        if index >= count { fail invalid("indices[$k] is $index, but the line has $count points, counted from 0.") }
+        gone.insert(index)
+    }
+    if count - gone.len() < 2 {
+        delete_elements(mut e, targets_of(e, .Some([e.scene.elements[i].id.clone()]), true)?)
+        return .None
+    }
+    let indices = gone.items()
+    indices.sort()
+    shape.delete_points(mut e.scene, i, indices)
+    follow_bound(mut e, i)
+    .Some(i)
+}
+
+priv fn find_image(e: editor.Editor, id: str) -> u64 fails { Failure } {
+    let i = find_element(e, id)?
+    if !(e.scene.elements[i].ty is .Image) { fail invalid("Element $id is not an image.") }
+    i
+}
+
+priv fn crop_image(mut e: editor.Editor, p: std.json.Value) fails { Failure } {
+    let i = find_image(e, text_of_field(p, "id"))?
+    let handle: shape.TransformHandle = match text_of_field(p, "handle") {
+        "n" => .N
+        "s" => .S
+        "e" => .E
+        "w" => .W
+        "nw" => .Nw
+        "ne" => .Ne
+        "sw" => .Sw
+        _ => .Se
+    }
+    let natural = geo.Size { width: number_of(p, "naturalWidth"), height: number_of(p, "naturalHeight") }
+    let options = shape.ResizeOptions { should_maintain_aspect_ratio: flag_of(p, "maintainAspectRatio"), should_resize_from_center: flag_of(p, "fromCenter") }
+    let cropped = shape.crop_element(e.scene.elements[i], e.scene, handle, natural, geo.pt(number_of(p, "x"), number_of(p, "y")), options)
+    e.scene.mutate(i, cropped.update())
+    follow_arrows(mut e, i, Set.new())
+}
+
+/// Shows all of these images again. Returns their ids in z-order.
+priv fn uncrop_images(mut e: editor.Editor, ids: [str]) -> Vec<str> fails { Failure } {
+    for id in ids { find_image(e, id)? }
+    let positions = targets_of(e, .Some(ids.to_vec()), false)?
+    for i in positions {
+        let whole = shape.get_uncropped_image_element(e.scene.elements[i], e.scene) ?? continue
+        let update = whole.update()
+        update.crop = .Some(.None)
+        e.scene.mutate(i, move update)
+        follow_arrows(mut e, i, Set.new())
+    }
+    ids_at(e, positions)
+}
+
+/// `bucket_fill`: fills the region around the point, or recolours the fill that is there. Fails with the reason when
+/// there is nothing to fill.
+priv fn bucket_fill(mut e: editor.Editor, p: std.json.Value) -> Vec<str> fails { Failure, shape.BucketFillFailure } {
+    let at = geo.pt(number_of(p, "x"), number_of(p, "y"))
+    let found = shape.compute_bucket_fill_polygon(e.scene, at)?
+    let all = style_fields(e.state, "")
+    if p.get_view("style") is .Some(given) { all.merge(given) }
+    let style = (move all).finish()
+    let color = text_of_field(style, "backgroundColor")
+    if color == "transparent" { color = model.get_all_colors_specific_shade(model.DEFAULT_ELEMENT_BACKGROUND_COLOR_INDEX)[6].clone() }
+    let fill = Fields {}
+    fill.set_text("backgroundColor", color)
+    fill.set_text("fillStyle", text_of_field(style, "fillStyle"))
+    fill.set_number("opacity", number_of(style, "opacity"))
+    if e.get_element_at_position(at) is .Some(hit) {
+        if shape.is_restylable_fill(e.scene.elements[hit], e.scene, found.points) {
+            write_fields(mut e, hit, (move fill).finish(), false)?
+            return [e.scene.elements[hit].id.clone()]
+        }
+    }
+    let origin = found.points[0]
+    let x = model.Element {
+        ty: .Line, x: origin.x, y: origin.y, polygon: true, stroke_color: "transparent", stroke_width: 1.0, roughness: 0.0
+        background_color: move color, opacity: number_of(style, "opacity")
+        fill_style: model.FillStyle.parse(text_of_field(style, "fillStyle")) ?? .Solid
+    }
+    for q in found.points { x.points.push(q.sub(origin)) }
+    if found.owner is .Some(owner) {
+        x.group_ids = e.scene.elements[owner].group_ids.clone()
+        x.frame_id = e.scene.elements[owner].frame_id.clone()
+    }
+    let made = model.new_linear_element(move x, mut e.scene.env)
+    let id = made.id.clone()
+    e.scene.insert_elements_at_index([move made], .Some(found.index))
+    if e.scene.position(id) is .Some(i) { fit_to_points(mut e, i) }
+    e.clear_selection()
+    [move id]
+}

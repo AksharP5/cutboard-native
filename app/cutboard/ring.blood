@@ -1,0 +1,46 @@
+/// A layer as large as the window whose picture can move without being uploaded again: its pixels are kept shifted, and
+/// what leaves on one side makes room for what comes in on the other.
+namespace cutboard
+
+@derive(Copy, Eq, Show)
+pub struct Ring {
+    pub width: i32 = 0
+    pub height: i32 = 0
+    /// Where the picture's top left pixel is kept.
+    priv x: i32 = 0
+    priv y: i32 = 0
+}
+
+/// A part of the picture, and where in the layer it is kept.
+@derive(Copy, Eq, Show)
+pub struct Piece { pub from: platform.Rect, pub x: i32, pub y: i32 }
+
+priv fn wrap(at: i32, size: i32) -> i32 {
+    let rest = at % size
+    if rest < 0 { rest + size } else { rest }
+}
+
+/// Every pixel of the picture moved by `dx`, `dy`.
+pub fn Ring.move_by(mut r: Ring, dx: i32, dy: i32) {
+    if r.width == 0 || r.height == 0 { return }
+    r.x = wrap(r.x - dx, r.width)
+    r.y = wrap(r.y - dy, r.height)
+}
+
+/// Where the pixels of `part` are kept: up to four pieces, cut where the layer ends.
+pub fn Ring.pieces(r: Ring, part: platform.Rect) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    if part.w <= 0 || part.h <= 0 { return out }
+    let x = wrap(r.x + part.x, r.width)
+    let y = wrap(r.y + part.y, r.height)
+    let left = std.num.min(part.w, r.width - x)
+    let above = std.num.min(part.h, r.height - y)
+    for (row, h) in [(0i32, above), (above, part.h - above)] {
+        for (column, w) in [(0i32, left), (left, part.w - left)] {
+            if w <= 0 || h <= 0 { continue }
+            let from = platform.Rect { x: part.x + column, y: part.y + row, w, h }
+            out.push(Piece { from, x: if column == 0 { x } else { 0 }, y: if row == 0 { y } else { 0 } })
+        }
+    }
+    out
+}

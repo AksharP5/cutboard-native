@@ -13,7 +13,8 @@ from pathlib import Path
 
 import uharfbuzz as hb
 from fontTools import subset
-from fontTools.ttLib import TTFont
+from fontTools.ttLib import TTFont, newTable
+from fontTools.ttLib.tables._k_e_r_n import KernTable_format_0
 
 root = Path(__file__).parent.parent
 fixtures = root / "app/typeface/fixtures"
@@ -44,6 +45,10 @@ SCRIPTS = {
     "sinh": ("NotoSansSinhala-Regular", False, [(0xD9A, 0xDC6), (0xDCA, 0xDDF), (0xDCA, 0xDCA), (0xDBB, 0xDBB), (0x200D, 0x200D)], "ආයුබෝවන් සිංහල ශ්‍රී ක්‍ය කො කෝ කෞ ර්‍ක ක්‍ර"),
     "khmr": ("NotoSansKhmer-Regular", False, [(0x1780, 0x17A2), (0x1780, 0x17A2), (0x17B6, 0x17D3), (0x17D2, 0x17D2), (0x179A, 0x179A), (0x200C, 0x200C)], "សួស្តី ភាសាខ្មែរ ក្រុម ព្រះ ស្ត្រី ខ្ញុំ កើ កៀ កោ ចំពោះ ប៉ាន់"),
     "mymr": ("NotoSansMyanmar-Regular", False, [(0x1000, 0x1021), (0x1000, 0x1021), (0x102B, 0x103E), (0x1039, 0x1039), (0x103A, 0x103A), (0x1031, 0x1031), (0x1050, 0x1074)], "မင်္ဂလာပါ မြန်မာ ကျွန်တော် ဗုဒ္ဓ ကြော ကွေး သ္မီး င်္က"),
+    # Without GPOS, where marks are placed by the glyphs' boxes.
+    "latn-bare": ("NotoSans-Regular", False, [(0x41, 0x5A), (0x61, 0x7A), (0x300, 0x36F), (0x300, 0x315), (0x200C, 0x200D)], "e\u0301 a\u0323\u0302 f\u0302 T\u0327\u0301 o\u0361o fi\u0301"),
+    "arab-bare": ("NotoSansArabic-Regular", True, [(0x621, 0x64A), (0x64B, 0x65F), (0x644, 0x644), (0x622, 0x627), (0x200C, 0x200D)], "بِسْمِ اللَّهِ الرَّحْمَٰنِ لَا لِأَ لأَُ"),
+    "hebr-bare": ("NotoSansHebrew-Regular", True, [(0x5D0, 0x5EA), (0x5B0, 0x5C7)], "שָׁלוֹם בְּרֵאשִׁית יִשְׂרָאֵל"),
 }
 
 
@@ -59,6 +64,18 @@ def shape(font, script, rtl, text):
             for info, pos in zip(buffer.glyph_infos, buffer.glyph_positions)]
 
 
+def add_kerning(font, texts):
+    """A `kern` table with values for some pairs of the letters."""
+    table = KernTable_format_0()
+    table.coverage, table.tupleIndex, table.kernTable = 1, None, {}
+    cmap = font.getBestCmap()
+    letters = sorted({cmap[ord(c)] for text in texts for c in text if ord(c) in cmap and not 0x300 <= ord(c) < 0x370})
+    for _ in range(200):
+        table.kernTable[random.choice(letters), random.choice(letters)] = random.randint(-90, 90)
+    font["kern"] = newTable("kern")
+    font["kern"].version, font["kern"].kernTables = 0, [table]
+
+
 def cases(key, count):
     random.seed(key)
     _, _, blocks, words = SCRIPTS[key]
@@ -69,6 +86,9 @@ def cases(key, count):
 
 
 args = sys.argv[1:]
+# With --reversed, right-to-left scripts laid out left to right and the others right to left.
+reverse = "--reversed" in args
+args = [arg for arg in args if arg != "--reversed"]
 full = args[:1] == ["--full"]
 target, count = (Path(args[1]), int(args[2])) if full else (fixtures / "shaping.json", 60)
 wanted = args[3:] if full else args
@@ -76,19 +96,28 @@ result = []
 for key, (name, rtl, blocks, words) in SCRIPTS.items():
     if wanted and key not in wanted:
         continue
+    rtl ^= reverse
     texts, path = cases(key, count), system / f"{name}.ttf"
     if not full:
-        options = subset.Options(notdef_outline=True, layout_features=["*"], glyph_names=False, hinting=False, name_IDs=[0, 1], drop_tables=["vhea", "vmtx", "VORG", "DSIG", "post", "cvt ", "fpgm", "prep", "gasp", "OS/2", "STAT"])
+        options = subset.Options(notdef_outline=True, layout_features=["*"], glyph_names=False, hinting=False, name_IDs=[0, 1], drop_tables=["vhea", "vmtx", "VORG", "DSIG", "post", "cvt ", "fpgm", "prep", "gasp", "OS/2", "STAT"] + (["GPOS"] if key.endswith("-bare") else []))
         font = TTFont(path, recalcTimestamp=False)
         # Random cases only from the letters the words need keep the fonts small.
         cutter = subset.Subsetter(options)
         cutter.populate(text="".join(texts) + " \u25cc")
         cutter.subset(font)
-        path = fixtures / "fonts" / f"{name}.ttf"
+        if key.endswith("-bare"):
+            add_kerning(font, texts)
+        path = fixtures / "fonts" / f"{name}{'-bare' if key.endswith('-bare') else ''}.ttf"
         path.parent.mkdir(exist_ok=True)
         font.save(path)
+    elif key.endswith("-bare"):
+        font = TTFont(path)
+        del font["GPOS"]
+        add_kerning(font, texts)
+        path = target.parent / f"{name}-bare.ttf"
+        font.save(path)
     font = hb.Font(hb.Face(hb.Blob.from_file_path(str(path))))
-    script = {"naskh": "arab", "urdu": "arab", "deva-serif": "deva"}.get(key, key).strip().title()
+    script = {"naskh": "arab", "urdu": "arab", "deva-serif": "deva"}.get(key, key).removesuffix("-bare").title()
     script = {"Nko": "Nkoo", "Lao": "Laoo"}.get(script, script)
     result.append({"font": str(path) if full else str(path.relative_to(root)), "script": script, "rtl": rtl,
                    "cases": [[text, shape(font, script, rtl, text)] for text in texts]})
