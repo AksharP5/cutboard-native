@@ -69,18 +69,19 @@ priv fn Session.font_file(s: Session) -> Vec<u8> needs { std.sys.Fs } fails { Fa
 }
 
 /// Decodes the pictures that these elements show and that weren't needed before.
-priv fn Session.read_pictures(mut s: Session, mut e: editor.Editor, positions: [u64]) needs { std.tasks.Tasks } {
+priv fn Session.read_pictures(mut s: Session, mut e: editor.Editor, positions: [u64]) needs { std.sys.Fs, std.tasks.Tasks } {
     for i in positions {
         let id = e.scene.elements[i].file_id.clone() ?? continue
         if s.pictures.has(id) { continue }
         let .Some(file) = e.files.get(id) else { continue }
+        if file.mime_type == data.MIME_SVG && e.fonts.look_for(std.text.from_utf8_lossy(file.bytes)) { s.load_fonts(mut e) }
         let read = try render.decode_image(file.bytes, file.mime_type, mut e.fonts)
         if move read is .Ok(picture) { s.pictures.insert(id, move picture) }
     }
 }
 
 /// `sample_color`: the colour of the drawing at a point, without selection or grid.
-priv fn read_color(mut s: Session, mut e: editor.Editor, p: std.json.Value, mut w: std.json.Writer) needs { std.tasks.Tasks } fails { Failure } {
+priv fn read_color(mut s: Session, mut e: editor.Editor, p: std.json.Value, mut w: std.json.Writer) needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
     let x = number_of(p, "x").floor()
     let y = number_of(p, "y").floor()
     let cell = geo.Bounds { x1: x, y1: y, x2: x + 1.0, y2: y + 1.0 }

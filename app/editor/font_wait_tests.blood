@@ -1,0 +1,77 @@
+/// The first text of a script nothing here had yet, handled as the window does: `waits_for_fonts` first, then the
+/// search, then the event. How wide it has to be is Chromium's word (`oracle/typeface-system.ts`).
+namespace editor
+
+fn test_finder() -> typeface.FontFinder { typeface.FontFinder.new(["app/typeface/fixtures/color/NotoColorEmoji.ttf", "app/typeface/fixtures/fonts"], .None) }
+
+fn hand_over(mut e: Editor, mut finder: typeface.FontFinder, move event: Event) -> Vec<Request> needs { std.sys.Fs, std.tasks.Tasks } {
+    if e.waits_for_fonts(event) { let _ = e.fonts.load_missing(mut finder) }
+    e.handle(move event, e.now + 10.0)
+}
+
+fn paste_words(mut e: Editor, mut finder: typeface.FontFinder, text: str) needs { std.sys.Fs, std.tasks.Tasks } {
+    for r in hand_over(mut e, mut finder, .Key(Key { key: "v", code: "KeyV", mods: command() })) {
+        if r is .ReadClipboard { id } { let _ = hand_over(mut e, mut finder, .Reply(.Clipboard { id, content: ClipboardContent { text: text.clone() } })) }
+    }
+}
+
+fn empty_page() -> Editor needs { std.sys.Fs } fails { std.sys.IoError } {
+    let e = Editor.new(model.Scene.new([]), model.AppState { width: 1000.0, height: 700.0 }, typeface.Fonts.open("assets/fonts/bundled.ttc")?)
+    start_event(mut e, 0.0)
+    e.store.schedule(.Never)
+    settle(mut e)
+    move e
+}
+
+/// Every ninth of the recorded widths, so that each script comes up, each in an editor that never saw it.
+fn each_new_script(body: |mut Editor, mut typeface.FontFinder, str, f64| -> str) needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let source = std.sys.Fs.read_text("app/typeface/fixtures/system_widths.json")?
+    let rows = std.json.Cursor.new(source)
+    let index: u64 = 0
+    let seen: u64 = 0
+    let wrong = ""
+    while rows.next_elem()? is .Some(row) {
+        index += 1
+        let text = json_text(row, "text")
+        if index % 9 != 1 || model.js_trim(text) != text { continue }
+        seen += 1
+        let e = empty_page()?
+        e.state.current_item_font_family = .BuiltIn(json_num(row, "family").to_u32())
+        e.state.current_item_font_size = json_num(row, "size")
+        let finder = test_finder()
+        let trouble = body(mut e, mut finder, text, json_num(row, "width"))
+        if trouble != "" { wrong.push("\n$text: $trouble") }
+        (move e).close().close()
+    }
+    if wrong != "" { std.test.fail_msg(wrong) }
+    assert seen == 60
+}
+
+fn is_off(width: f64, wanted: f64) -> bool { (width - wanted).abs() > 0.002 }
+
+test "the first paste of a script is as wide as in Chromium, as is the next, and undo brings no other width" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        each_new_script({ e, finder, text, wanted =>
+            for _ in 0..2 { paste_words(mut e, mut finder, text) }
+            if e.scene.elements.len() != 2 { return "${e.scene.elements.len()} elements" }
+            let _ = hit_key(mut e, "z", command())
+            let _ = hit_key(mut e, "z", command())
+            let _ = hit_key(mut e, "z", command(true))
+            let _ = hit_key(mut e, "z", command(true))
+            for x in e.scene.elements { if x.is_deleted || is_off(x.width, wanted) { return "${x.width}, not $wanted" } }
+            ""
+        })?
+    }
+}
+
+test "the first typed character of a script is measured with its font" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        each_new_script({ e, finder, text, wanted =>
+            start_text_editing(mut e, StartText { at: geo.pt(200.0, 200.0), text: .New })
+            let _ = hand_over(mut e, mut finder, .Text { text: text.clone() })
+            let width = e.scene.elements[0].width
+            if is_off(width, wanted) { return "$width, not $wanted" }
+            ""
+        })?
+    }
+}

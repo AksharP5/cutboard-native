@@ -114,18 +114,48 @@ pub fn LineLayout.caret_near(line: LineLayout, offset: u64, x: f64) -> f64 {
     if (second - x).abs() < (first - x).abs() { second } else { first }
 }
 
-/// The byte offset of the caret position closest to `x`.
-pub fn LineLayout.offset_at(line: LineLayout, x: f64) -> u64 {
-    let best: u64 = 0
+/// The byte offset of the caret position closest to `x`, as Chromium's canvas has it.
+pub fn LineLayout.offset_at(line: LineLayout, x: f64) -> u64 { line.nearest(x).0 }
+
+/// The same for a press in a text area, whose paragraph runs `is_rtl`. At either edge of a stretch that runs the other
+/// way it is the offset that the text around it has there. Chromium's `HitTestAdjuster`.
+pub fn LineLayout.pressed_at(line: LineLayout, x: f64, is_rtl: bool) -> u64 {
+    let (at, i) = line.nearest(x)
+    if i >= line.graphemes.len() || line.graphemes[i].is_rtl == is_rtl { return at }
+    let (from, to) = line.stretch_around(i)
+    if at == from { to } else if at == to { from } else { at }
+}
+
+/// The ends of the stretch running against the paragraph that byte `offset` is inside of, not at an end.
+pub fn LineLayout.stretch_against(line: LineLayout, offset: u64, is_rtl: bool) -> Option<(u64, u64)> {
+    let i = grapheme_at(line, offset)
+    if i >= line.graphemes.len() || line.graphemes[i].is_rtl == is_rtl { return .None }
+    let (from, to) = line.stretch_around(i)
+    if from < offset && offset < to { .Some((from, to)) } else { .None }
+}
+
+/// The bytes around a character that run in its direction.
+priv fn LineLayout.stretch_around(line: LineLayout, i: u64) -> (u64, u64) {
+    let is_rtl = line.graphemes[i].is_rtl
+    let (first, last) = (i, i)
+    while first > 0 && line.graphemes[first - 1].is_rtl == is_rtl { first -= 1 }
+    while last + 1 < line.graphemes.len() && line.graphemes[last + 1].is_rtl == is_rtl { last += 1 }
+    (line.graphemes[first].start, line.graphemes[last].end)
+}
+
+/// The offset closest to `x` and the character it belongs to.
+priv fn LineLayout.nearest(line: LineLayout, x: f64) -> (u64, u64) {
+    let best: (u64, u64) = (0, line.graphemes.len())
     let closest = std.f64.INFINITY
-    for g in line.graphemes {
+    for i in 0..line.graphemes.len() {
+        let g = line.graphemes[i]
         if g.right <= g.left { continue }
         let middle = (g.left + g.right) / 2.0
         let offset = if (x < middle) == g.is_rtl { g.end } else { g.start }
         let distance = if x < g.left { g.left - x } else if x >= g.right { x - g.right } else { 0.0 }
         if distance < closest {
             closest = distance
-            best = offset
+            best = (offset, i)
         }
     }
     best

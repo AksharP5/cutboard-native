@@ -92,7 +92,9 @@ priv fn set_text_lines(mut e: Editor, i: u64) {
 
     let (text, _, _) = e.text_editor.field.shown()
     let lines: Vec<widget.SetLine> = []
-    for w in typeface.get_wrapped_text_lines(mut e.fonts, text, font, wrap_at) {
+    let wrapped = typeface.get_wrapped_text_lines(mut e.fonts, text, font, wrap_at)
+    for n in 0..wrapped.len() {
+        let w = wrapped[n]
         let layout = typeface.layout_line(mut e.fonts, text[w.start..w.end], font, is_rtl)
         // From the start of the box, so that a line below another is where it looks to be.
         let lead = (width - layout.width) * ratio
@@ -101,17 +103,24 @@ priv fn set_text_lines(mut e: Editor, i: u64) {
             g.right += lead
         }
         if layout.graphemes.is_empty() { layout.graphemes.push(typeface.Grapheme { start: 0, end: 0, left: lead, right: lead, is_rtl }) }
-        lines.push(widget.SetLine { from: w.start, to: w.end, layout: move layout })
+        let next = if n + 1 < wrapped.len() { wrapped[n + 1].start } else { w.end }
+        let rest = 0.0
+        if next > w.end && text.byte(w.end) == ' ' {
+            let end = if text.byte(next - 1) == '\n' { next - 1 } else { next }
+            let room = if is_rtl { lead } else { width - lead - layout.width }
+            rest = geo.js.max(0.0, geo.js.min(typeface.layout_line(mut e.fonts, text[w.end..end], font, is_rtl).width, room))
+        }
+        lines.push(widget.SetLine { from: w.start, to: w.end, layout: move layout, rest })
     }
     e.text_editor.field.lines = move lines
     e.text_editor.field.setting.line = line
 }
 
-/// The offset in the text nearest to a point of the scene, and how far from the left of the text the point is.
-priv fn text_point(e: Editor, p: geo.Point) -> Option<(u64, f64)> {
+/// What a point of the scene means in the text.
+priv fn text_point(e: Editor, p: geo.Point) -> Option<widget.Aim> {
     if e.text_editor.field.lines.is_empty() { return .None }
     let at = e.text_editor.box.inside(p)
-    .Some((e.text_editor.field.offset_at(at.x, at.y), at.x))
+    .Some(e.text_editor.field.aim_at(at.x, at.y))
 }
 
 /// The point is on the text being edited, or on the room its caret needs around it.

@@ -1,9 +1,9 @@
 import { execFile } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { promisify } from "node:util";
-import { chromiumExecutable } from "./chromium";
+import { chromiumExecutable, onlyFonts } from "./chromium";
 import { FONT_FAMILY } from "@excalidraw/common";
 import { CascadiaFontFaces } from "@excalidraw/excalidraw/fonts/Cascadia/index";
 import { ComicShannsFontFaces } from "@excalidraw/excalidraw/fonts/ComicShanns/index";
@@ -62,15 +62,9 @@ const faces = ${JSON.stringify(faces)};
   document.title = "done";
 })().catch(e => { out.textContent = JSON.stringify({ error: String(e.stack) }); });
 </script>`);
-    // Only the system fonts asked for exist, so results don't depend on the machine; without hinting widths aren't whole pixels.
-    mkdirSync(join(directory, "fonts"));
-    for (const path of systemFonts) symlinkSync(path, join(directory, "fonts", basename(path)));
-    writeFileSync(join(directory, "fonts.conf"), `<?xml version="1.0"?><!DOCTYPE fontconfig SYSTEM "fonts.dtd">
-<fontconfig><dir>${join(directory, "fonts")}</dir><cachedir>${join(directory, "cache")}</cachedir>
-<match target="pattern"><edit name="hinting"><bool>false</bool></edit><edit name="hintstyle"><const>hintnone</const></edit></match></fontconfig>`);
     const { stdout: dom } = await promisify(execFile)(executable, ["--headless=new", "--enable-blink-features=ExtendedTextMetrics", "--no-sandbox", "--disable-gpu", "--allow-file-access-from-files",
       "--force-device-scale-factor=2", `--user-data-dir=${join(directory, "profile")}`, "--virtual-time-budget=60000", "--dump-dom", ...flags,
-      `file://${join(directory, "page.html")}`], { maxBuffer: 2 ** 30, env: { ...process.env, FONTCONFIG_FILE: join(directory, "fonts.conf") } });
+      `file://${join(directory, "page.html")}`], { maxBuffer: 2 ** 30, env: { ...process.env, ...onlyFonts(directory, systemFonts) } });
     const text = dom.match(/<pre id="out">([\s\S]*?)<\/pre>/)?.[1]?.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&nbsp;", "\u00a0").replaceAll("&amp;", "&");
     if (!text) throw new Error(`Chromium returned no result: ${dom.slice(0, 500)}`);
     const result = JSON.parse(text);
