@@ -26,19 +26,21 @@ fn inactive_participant(message: str) -> Option<str> {
     .Some(model.js_trim(m.text(message, 1)))
 }
 
+/// The first line from there on that is not empty and no comment.
+priv fn skip_comments(lines: [str], from: u64) -> u64 {
+    let comment = mermaid.rx(r"^\s*%%")
+    let i = from
+    while i < lines.len() && (model.js_trim(lines[i]).is_empty() || comment.test(lines[i])) { i += 1 }
+    i
+}
+
 /// `getMermaidHeaderLineIndex`: the line that names the kind of diagram.
 fn header_line(lines: [str]) -> Option<u64> {
-    let comment = mermaid.rx(r"^\s*%%")
-    let next = |from: u64| -> u64 {
-        let i = from
-        while i < lines.len() && (model.js_trim(lines[i]).is_empty() || comment.test(lines[i])) { i += 1 }
-        i
-    }
-    let at = next(0)
+    let at = skip_comments(lines, 0)
     if at < lines.len() && model.js_trim(lines[at]) == "---" {
         for end in at + 1..lines.len() {
             if model.js_trim(lines[end]) != "---" { continue }
-            at = next(end + 1)
+            at = skip_comments(lines, end + 1)
             break
         }
     }

@@ -19,7 +19,7 @@ priv fn with_line(lines: [str], from: u64, to: u64, others: [str]) -> str {
     let out = lines[..from].to_vec()
     for x in others { out.push(x.clone()) }
     for x in lines[to..] { out.push(x.clone()) }
-    out.join("\n")
+    std.text.join(out, "\n")
 }
 
 /// What closes a bracket that opens.
@@ -61,7 +61,7 @@ priv fn without_deactivation(text: str, participant: str, all: bool) -> str {
         if (all || !has_removed) && deactivates(line, participant) { has_removed = true } else { kept.push(line.clone()) }
     }
     kept.reverse()
-    if has_removed { kept.join("\n") } else { "" }
+    if has_removed { std.text.join(kept, "\n") } else { "" }
 }
 
 priv fn indent_of(line: str) -> str { if mermaid.rx(r"^\s*").find(line) is .Some(m) { m.text(line, 0) } else { "" } }
@@ -72,11 +72,12 @@ priv fn close_blocks(text: str, opener: str, closing: str, closer: str, at_end: 
     let opens = mermaid.rx(opener)
     let closes = mermaid.rx(closing)
     let open: Vec<u64> = []
-    for i in 0..lines.len() { if opens.test(lines[i]) { open.push(i) } else if closes.test(lines[i]) { let _ = open.pop() } }
+    for i in 0..lines.len() { if opens.test(lines[i]) { open.push(i) } else if closes.test(lines[i]) { let _ = open.pop() ?? 0 } }
     if open.is_empty() { return "" }
     // What goes before each line, and after the last.
     let added: Vec<Vec<str>> = [[] for _ in 0..=lines.len()]
-    while open.pop() is .Some(from) {
+    while !open.is_empty() {
+        let from = open.pop() ?? break
         let indent = indent_of(lines[from])
         let i = from + 1
         while !at_end && i < lines.len() && (model.js_trim(lines[i]).is_empty() || indent_of(lines[i]).len() > indent.len()) { i += 1 }
@@ -90,7 +91,7 @@ priv fn close_blocks(text: str, opener: str, closing: str, closer: str, at_end: 
         for x in added[i] { out.push(x.clone()) }
         if i < lines.len() { out.push(lines[i].clone()) }
     }
-    out.join("\n")
+    std.text.join(out, "\n")
 }
 
 /// `mapOutsideLabels`: changes a line of a flowchart, but not what is in brackets, bars or quotes.
@@ -132,10 +133,10 @@ priv fn close_shape(line: str) -> Vec<str> {
     let in_quotes = false
     let at: u64 = 0
     for c in letters_of(line) {
-        if c == "\"" { in_quotes = !in_quotes } else if !in_quotes && closer_of(c) != "" { open.push((at, closer_of(c))) } else if !in_quotes && is_closer(c) { let _ = open.pop() }
+        if c == "\"" { in_quotes = !in_quotes } else if !in_quotes && closer_of(c) != "" { open.push((at, closer_of(c))) } else if !in_quotes && is_closer(c) { let _ = open.pop() ?? (0, "") }
         at += c.len()
     }
-    let .Some((from, closer)) = open.pop() else { return [] }
+    let (from, closer) = open.pop() ?? return []
     let out: Vec<str> = []
     if mermaid.rx(r"\s*(?:<?-->|<?---|<?-\.->|-\.-|<?==>|===|--[ox])").find(line, from) is .Some(m) {
         if m.start() > from { out.push("${line[..m.start()]}$closer${line[m.start()..]}") }
@@ -152,7 +153,7 @@ priv fn drop_closers(line: str) -> str {
     for c in letters_of(line) {
         if c == "\"" { in_quotes = !in_quotes } else if !in_quotes && closer_of(c) != "" { open.push(closer_of(c)) } else if !in_quotes && is_closer(c) {
             if open.is_empty() || open[open.len() - 1] != c { continue }
-            let _ = open.pop()
+            let _ = open.pop() ?? ""
         }
         out.push(c)
     }
@@ -214,7 +215,7 @@ priv fn fix_directions(lines: [str], removes: bool) -> str {
         let way = statement_way(m.text(line, 2))
         if !removes && !way.is_empty() { out.push("${m.text(line, 1)}$way") }
     }
-    out.join("\n")
+    std.text.join(out, "\n")
 }
 
 /// `fixHeaderDirection`: a direction beside the kind of diagram goes on a line of its own.
@@ -281,6 +282,23 @@ priv fn fix_diagram_type(mut f: Fixes, lines: [str]) {
     } else if mermaid.rx(r"-->|---|==>|-\.->").test(header) { f.add(with_line(lines, at, at, ["flowchart TD"])) }
 }
 
+/// The mistakes that are mended a line at a time.
+@derive(Copy)
+priv enum LineFix { Arrowhead, Quotes, Arrows, Closers, EndNode, StateArrows, MessageColon, RelationColon }
+
+priv fn LineFix.apply(f: LineFix, line: str) -> str {
+    match f {
+        .Arrowhead => strip_arrowhead(line)
+        .Quotes => quote_labels(line)
+        .Arrows => fix_arrows(line)
+        .Closers => drop_closers(line)
+        .EndNode => capitalize_end(line)
+        .StateArrows => fix_state_arrows(line)
+        .MessageColon => colon_message(line)
+        .RelationColon => colon_relation(line)
+    }
+}
+
 /// `getMermaidAutoFixCandidates`: what to try, the most likely first.
 fn fixes_of(text: str, message: str) -> Vec<str> {
     if !is_fixable(message) || model.js_trim(text).is_empty() { return [] }
@@ -300,21 +318,21 @@ fn fixes_of(text: str, message: str) -> Vec<str> {
     let kind = diagram_kind(text)
     let is_flow = kind == .Some(.Flowchart)
     // Mistakes of one line, and those that are often made again on others.
-    let line_fixes: Vec<(str) -> str> = []
-    let text_fixes: Vec<(str) -> str> = [strip_arrowhead]
+    let line_fixes: Vec<LineFix> = []
+    let text_fixes: Vec<LineFix> = [.Arrowhead]
     match kind {
         .Some(.Flowchart) => {
-            line_fixes = [quote_labels, fix_arrows, drop_closers]
-            text_fixes = [strip_arrowhead, quote_labels, fix_arrows, capitalize_end]
+            line_fixes = [.Quotes, .Arrows, .Closers]
+            text_fixes = [.Arrowhead, .Quotes, .Arrows, .EndNode]
         }
         .Some(.State) => {
-            line_fixes = [fix_state_arrows]
-            text_fixes = [strip_arrowhead, fix_state_arrows]
+            line_fixes = [.StateArrows]
+            text_fixes = [.Arrowhead, .StateArrows]
         }
-        .Some(.Sequence) => { line_fixes = [colon_message] }
+        .Some(.Sequence) => { line_fixes = [.MessageColon] }
         .Some(.Er) => {
-            line_fixes = [colon_relation]
-            text_fixes = [strip_arrowhead, colon_relation]
+            line_fixes = [.RelationColon]
+            text_fixes = [.Arrowhead, .RelationColon]
         }
         _ => {}
     }
@@ -323,11 +341,11 @@ fn fixes_of(text: str, message: str) -> Vec<str> {
         for i in [at, at - 1, at + 1] {
             f.add_line(lines, i, strip_tail)
             f.add_line(lines, i, strip_arrowhead)
-            for fix in line_fixes { f.add_line(lines, i, fix) }
+            for fix in line_fixes { f.add_line(lines, i, { line => fix.apply(line) }) }
             if is_flow && i >= 0 && i < lines.len().to_i64() { for closed in close_shape(lines[i.to_u64()]) { f.add_line(lines, i, { _line => closed.clone() }) } }
         }
     }
-    for fix in text_fixes { f.add([fix(line) for line in lines].join("\n")) }
+    for fix in text_fixes { f.add(std.text.join([fix.apply(line) for line in lines], "\n")) }
     if is_flow || kind == .Some(.Sequence) { f.add(fix_directions(lines, !is_flow)) }
     f.add(fix_header_direction(lines, kind))
     let has_braces = kind is .Some(.Class) | .Some(.State) | .Some(.Er)

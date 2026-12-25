@@ -10,7 +10,7 @@ test "mistakes in diagrams" { provide { std.sys.SystemFs } {
         let text = c.field("text")?.as_str()?
         let message = c.field("message")?.as_str()?
         let line = c.field("line")?
-        let expected: Option<u64> = if line.is_null() { .None } else { .Some(line.as_u64()?) }
+        let expected = (try line.as_u64()).ok()
         let wrong: Vec<str> = []
         if is_fixable(message) != c.field("fixable")?.as_bool()? { wrong.push("fixable") }
         if error_line(message, text) != expected { wrong.push("line") }
@@ -18,15 +18,15 @@ test "mistakes in diagrams" { provide { std.sys.SystemFs } {
         let carets = c.field("carets")?
         for shown in lines_of(message) { if is_caret_line(shown) != (carets.next_elem()? ?? fail std.json.Bad.Eof).as_bool()? { wrong.push("caret") } }
         let given = c.field("guidance")?
-        if given.is_null() { if guidance_of(message, text) is .Some(_) { wrong.push("guidance") } } else {
+        if (try given.field("summary")).is_err() { if guidance_of(message, text) is .Some(_) { wrong.push("guidance") } } else {
             let causes = texts(given.field("likelyCauses")?)?
             let ours = guidance_of(message, text) ?? Guidance { summary: "", causes: [] }
-            if ours.summary != given.field("summary")?.as_str()? || ours.causes != causes { wrong.push("guidance: ${ours.causes.join(" / ")}") }
+            if ours.summary != given.field("summary")?.as_str()? || ours.causes != causes { wrong.push("guidance: ${std.text.join(ours.causes, " / ")}") }
         }
         let fixes = texts(c.field("fixes")?)?
         let ours = fixes_of(text, message)
-        if ours != fixes { wrong.push("fixes, expected:\n${fixes.join("\n~~\n")}\ngot:\n${ours.join("\n~~\n")}") }
-        if !wrong.is_empty() && off.len() < 4000 { off.push("\n#$seen ${wrong.join(", ")}\nof:\n$text\nmessage: $message\n") }
+        if ours != fixes { wrong.push("fixes, expected:\n${std.text.join(fixes, "\n~~\n")}\ngot:\n${std.text.join(ours, "\n~~\n")}") }
+        if !wrong.is_empty() && off.len() < 4000 { off.push("\n#$seen ${std.text.join(wrong, ", ")}\nof:\n$text\nmessage: $message\n") }
         seen += 1
     }
     if !off.is_empty() { std.test.fail_msg(off) }
@@ -62,7 +62,7 @@ test "words of a definition" { provide { std.sys.SystemFs } {
             end = w.to
         }
         if last is .Some(before) { ours.push("${text[before.from..before.to]} ${kind_name(before.kind)}") }
-        if ours != expected && off.len() < 3000 { off.push("\n$text\nexpected ${expected.join(" | ")}\ngot      ${ours.join(" | ")}\n") }
+        if ours != expected && off.len() < 3000 { off.push("\n$text\nexpected ${std.text.join(expected, " | ")}\ngot      ${std.text.join(ours, " | ")}\n") }
         seen += 1
     }
     if !off.is_empty() { std.test.fail_msg(off) }

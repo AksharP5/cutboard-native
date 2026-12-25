@@ -58,17 +58,17 @@ priv layer PreviewWidths(fonts: view std.sync.Mutex<typeface.Fonts>): mermaid.Wi
 }
 
 /// The diagram, or what the parser says is wrong.
-priv fn read_definition(mut e: editor.Editor, definition: str, file_id: str) -> (Option<mermaid.Converted>, str) {
-    let shared = std.sync.Mutex.new(move e.fonts)
+priv fn read_definition(mut fonts: typeface.Fonts, now: f64, definition: str, file_id: str) -> (Option<mermaid.Converted>, str) {
+    let shared = std.sync.Mutex.new(move fonts)
     let converted: Option<mermaid.Converted> = .None
     let message = ""
     provide { PreviewWidths(shared) } {
-        match try mermaid.mermaid_to_excalidraw(definition, file_id, e.now) {
+        match try mermaid.mermaid_to_excalidraw(definition, file_id, now) {
             .Ok(x) => converted = .Some(move x)
             .Err(fault) => message = fault.message.clone()
         }
     }
-    e.fonts = shared.into_inner()
+    fonts = shared.into_inner()
     (converted, message)
 }
 
@@ -97,8 +97,8 @@ fn describe_mermaid(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
             ui.row(w: .Fill, h: .Px(34.0), pad: widget.Pad.xy(40.0, 0.0)) { ui => ui.text(title, size: 20.0, weight: .Bold, line: 26.0, role: .Heading, ellipsis: true) }
             ui.column(w: .Fill, grow: 1.0, pad: widget.Pad { l: pad, t: 8.0, r: pad }) { ui =>
                 let b = widget.Box { key: "about", w: .Fill }
-                let about = ui.column(b) { ui => mermaid_links(p.t("mermaid.description"), mut ui, { page => p.request(.OpenUrl { url: "https://mermaid.js.org/syntax/$page.html", new_window: true }) }) }
-                let about_h = if ui.rect(about) is .Some(r) { r.y2 - r.y1 } else { 19.0 }
+                ui.column(b) { ui => mermaid_links(p.t("mermaid.description"), mut ui, { page => p.request(.OpenUrl { url: "https://mermaid.js.org/syntax/$page.html", new_window: true }) }) }
+                let about_h = if ui.rect(ui.last()) is .Some(r) { r.y2 - r.y1 } else { 19.0 }
                 ui.block(h: .Px(24.0))
                 let w = size.width - pad * 2.0
                 let h = size.height - 80.0 - 34.0 - 8.0 - about_h - 24.0
@@ -142,8 +142,8 @@ priv fn Parts.read_mermaid(mut p: Parts, mut e: editor.Editor) {
         return
     }
     let file_id = e.scene.env.random_id()
-    let (diagram, message) = read_definition(mut e, text, file_id)
-    if diagram.is_none() && text.contains("\"") { diagram = read_definition(mut e, text.replace("\"", "'"), file_id).0 }
+    let (diagram, message) = read_definition(mut e.fonts, e.now, text, file_id)
+    if diagram.is_none() && text.contains("\"") { diagram = read_definition(mut e.fonts, e.now, text.replace("\"", "'"), file_id).0 }
     if diagram is .Some(d) {
         if (try shape.convert_to_excalidraw_elements(d.elements, mut e.scene.env, mut e.fonts)) is .Ok(elements) { p.mermaid.elements = move elements }
         p.mermaid.files = model.Files.new()
@@ -177,7 +177,7 @@ priv fn MermaidState.find_fix(mut m: MermaidState, mut e: editor.Editor, mut ui:
         if probe.seen.contains(text) { continue }
         probe.seen.push(text.clone())
         probe.tried += 1
-        let (diagram, message) = read_definition(mut e, text, "")
+        let (diagram, message) = read_definition(mut e.fonts, e.now, text, "")
         if diagram.is_some() {
             m.fix = .Some(text)
             return
@@ -269,7 +269,7 @@ priv fn mermaid_links(text: str, mut ui: widget.Ui, open: (str) -> ()) {
 
 priv fn Parts.mermaid_editor(mut p: Parts, mut ui: widget.Ui, w: f64, h: f64, is_new: bool) {
     let t = ui.theme
-    let wrong = if p.mermaid.problem is .Some(x) { x.line } else { .None }
+    let wrong: Option<u64> = if p.mermaid.problem is .Some(x) { x.line } else { .None }
     let key = std.hash.wyhash(p.mermaid.definition, (wrong ?? 0) * 2 + (if t.is_dark { 1 } else { 0 }) + 1)
     if p.mermaid.code_of != key {
         p.mermaid.code_of = key
@@ -370,7 +370,7 @@ priv fn Parts.mermaid_button(p: Parts, mut ui: widget.Ui, is_stretched: bool) ->
 }
 
 /// `ttd-dialog-panel-button`
-priv fn panel_button(mut ui: widget.Ui, name: str, icon: Option<widget.Icon>, b: widget.Box) -> bool {
+priv fn panel_button(mut ui: widget.Ui, name: str, icon: Option<widget.Icon>, move b: widget.Box) -> bool {
     let t = ui.theme
     let base = widget.Look { fill: t.primary, border: t.default_border, ink: if t.is_dark { t.gray_100 } else { raster.Color.WHITE } }
     let look = widget.Style { base, hover: .Some(widget.Look { fill: t.primary_darker, ..base }), press: .Some(widget.Look { fill: t.primary_darkest, ..base }), focus: .Some(t.focus_ring(base)), radii: raster.Radii.all(8.0), border_width: 1.0 }
