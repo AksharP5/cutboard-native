@@ -1,8 +1,8 @@
 /// Where the text being edited is on screen: its lines, the caret and the selection, how wide it may get between the
 /// panels, and the view following the caret. Port of the geometry in `App.text.ts` and `wysiwyg/textWysiwyg.tsx`.
 ///
-/// The edited text itself is drawn by whoever draws the scene: what is typed, and what an input method is composing,
-/// is in the element at once. `Editor.text_editor_view` has what goes on top.
+/// What is typed, and what an input method is composing, is in the element at once, so the scene draws the edited text
+/// (`SceneInput.shows_edited_text`). `Editor.text_editor_view` has what the overlay draws on top.
 namespace editor
 
 /// `STYLES_PANEL_APPROX_WIDTH`: how far the styles panel reaches before anyone has seen it.
@@ -36,26 +36,8 @@ priv fn TextBox.inside(b: TextBox, p: geo.Point) -> geo.Point {
     geo.pt(q.x - b.x, q.y - b.y)
 }
 
-/// What to draw over the text that is edited, in the scene. Everything is in the axes of the text, which is turned by
-/// `angle` about `center`.
-pub struct TextEditorView {
-    pub element: str
-    pub center: geo.Point
-    pub angle: f64
-    /// Behind the text, in the colour of selections.
-    pub selection: Vec<geo.Bounds>
-    /// Lines below what an input method is composing, one unit thick.
-    pub preedit: Vec<geo.Bounds>
-    /// Below the clause being converted: twice as thick.
-    pub preedit_clause: Vec<geo.Bounds>
-    /// `.None` while something is selected.
-    pub caret: Option<geo.Bounds>
-    /// The caret is on for half a second from this time in milliseconds, then off for half a second, and so on.
-    pub caret_since: f64
-}
-
 /// How long the caret is on, and then off, in milliseconds.
-pub const CARET_BLINK: f64 = 500.0
+priv const CARET_BLINK: f64 = 500.0
 
 /// How far past the edge the view goes when it follows the caret, in screen pixels.
 pub const CARET_FOLLOW_PADDING: f64 = 5.0
@@ -160,9 +142,9 @@ priv fn caret_box(e: Editor) -> geo.Bounds {
     geo.Bounds { x1: b.x + x, y1: b.y + line.to_f64() * b.line, x2: b.x + x + width, y2: b.y + (line + 1).to_f64() * b.line }
 }
 
-/// What to draw over the text that is edited. `.None` while there is none.
-pub fn Editor.text_editor_view(e: Editor) -> Option<TextEditorView> {
-    if !e.text_editor.is_open { return .None }
+/// What to draw over the text that is edited (`OverlayInput.typed`). `.None` while there is none.
+pub fn Editor.text_editor_view(e: Editor, now: f64) -> Option<render.TypedText> {
+    let x = e.scene.elements.get_view(edited_text(e)?)?
     let b = e.text_editor.box
     let f = e.text_editor.field
     let (_, from, to) = f.shown()
@@ -173,16 +155,26 @@ pub fn Editor.text_editor_view(e: Editor) -> Option<TextEditorView> {
         high = 0
         clause = (from + character(p.text, p.cursor), from + character(p.text, p.cursor + p.selected))
     }
-    .Some(TextEditorView {
-        element: e.text_editor.id.clone()
+    let preedit = stretch_boxes(e, from, to, b.line - 2.0, b.line - 1.0, false)
+    // The clause being converted has a line twice as thick.
+    preedit.append_move(stretch_boxes(e, clause.0, clause.1, b.line - 1.0, b.line, false))
+    let is_lit = ((now - e.text_editor.still) / CARET_BLINK).floor() % 2.0 == 0.0
+    .Some(render.TypedText {
         center: b.center()
         angle: b.angle
         selection: stretch_boxes(e, low, high, 0.0, b.line, true)
-        preedit: stretch_boxes(e, from, to, b.line - 2.0, b.line - 1.0, false)
-        preedit_clause: stretch_boxes(e, clause.0, clause.1, b.line - 2.0, b.line, false)
-        caret: if low < high || clause.0 < clause.1 { .None } else { .Some(caret_box(e)) }
-        caret_since: e.text_editor.still
+        preedit: move preedit
+        caret: if low < high || clause.0 < clause.1 || !is_lit { .None } else { .Some(caret_box(e)) }
+        color: x.stroke_color.clone()
+        opacity: x.opacity
     })
+}
+
+/// When the caret of the edited text next goes on or off. `.None` while there is none to blink.
+pub fn Editor.next_blink(e: Editor, now: f64) -> Option<f64> {
+    if !e.text_editor.is_open || e.text_editor.field.range().0 != e.text_editor.field.range().1 { return .None }
+    let still = e.text_editor.still
+    .Some(still + (((now - still) / CARET_BLINK).floor() + 1.0) * CARET_BLINK)
 }
 
 /// The byte offset of the `n`th character.

@@ -1,0 +1,31 @@
+/// What goes over the text being edited. Upstream leaves this to the browser's text area.
+namespace render
+
+/// The selection, the caret and the marks of an input method, in the scene. All boxes are in the axes of the text, which
+/// is turned by `angle` about `center`.
+pub struct TypedText {
+    pub center: geo.Point = geo.Point.ZERO
+    pub angle: f64 = 0.0
+    pub selection: Vec<geo.Bounds> = []
+    /// Lines below what an input method is composing.
+    pub preedit: Vec<geo.Bounds> = []
+    /// `.None` while something is selected, and between two blinks.
+    pub caret: Option<geo.Bounds> = .None
+    /// Of the text, as in `stroke_color` and `opacity`.
+    pub color: str = ""
+    pub opacity: f64 = 100.0
+}
+
+priv const SELECTION_OPACITY: f64 = 0.3
+
+fn draw_typed_text(mut ink: Ink, typed: TypedText, pen: Pen) {
+    let opacity = geo.clamp(typed.opacity, 0.0, 100.0) / 100.0
+    if !(opacity > 0.0) { return }
+    let turned = geo.Affine.translation(typed.center.x, typed.center.y).then_inner(geo.Affine.rotation(typed.angle))
+    ink.push(turned.then_inner(geo.Affine.translation(-typed.center.x, -typed.center.y)))
+    let color = themed(typed.color, pen.is_dark, opacity)
+    for b in typed.selection { ink.fill_rect(b, css_color(pen.selection, SELECTION_OPACITY * opacity)) }
+    for b in typed.preedit { ink.fill_rect(b, color) }
+    if typed.caret is .Some(b) { ink.fill_rect(b, color) }
+    ink.pop()
+}

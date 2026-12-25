@@ -62,8 +62,11 @@ const hands = {
   }),
   act: (...names: ActionName[]) => idle(async (r, rng) => {
     await pickSome(r, rng);
-    await r.action(rng.pick(names));
-    if (rng.chance(0.4)) await r.action(rng.pick(names));
+    for (let i = 0; i < (rng.chance(0.4) ? 2 : 1); i++) {
+      const name = rng.pick(names);
+      const { actionManager } = r.h.app;
+      if (actionManager.isActionEnabled(actionManager.actions[name])) await r.action(name);
+    }
   }),
   wrapKey: idle(async (r, rng) => {
     if (rng.chance(0.7)) await pickSome(r, rng);

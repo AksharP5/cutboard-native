@@ -639,6 +639,9 @@ The recorded suites in `app/editor/fixtures` compare the headless Blood editor w
 
 - When the window regains the keyboard during a drag, upstream may show the cursor of an element that is no longer there, until the mouse moves: its last hit test is kept although the element has moved. Cutboard looks again.
 - Frame names are hit on the canvas, where upstream has HTML over it.
+- What a browser's text area does by itself is not in the recordings: the caret by mouse and keys, word and line movement, undo while typing, input methods, and the view following the caret. `app/typeface` compares caret places and word movement with Chromium; the rest has tests of its own in `text_editing_tests.blood` and is not compared with a browser.
+- A right click on the text being edited does nothing. Upstream shows the browser's own menu there.
+- Dropping text onto the text being edited, and dragging a selection within it, are missing.
 - Left out: scroll bars, collaboration, custom tools and the props of a host page, `goToCollaborator`, `createContainerFromText`, `elementStats`, and the experimental `COMPLEX_BINDINGS`.
 
 ## Upstream and CI acceptance plan: OPEN

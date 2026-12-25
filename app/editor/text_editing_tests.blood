@@ -91,7 +91,7 @@ test "the mouse selects letters, words and lines" {
             use_mouse(mut e, .Move, to)
             assert range_of(e) == (1, 6)
             use_mouse(mut e, .Up, to)
-            let view = e.text_editor_view()
+            let view = e.text_editor_view(e.now)
             assert view.is_some()
             if view is .Some(v) {
                 assert v.caret.is_none()
@@ -167,12 +167,11 @@ test "an input method's text is drawn in place until it is committed or given up
             e.text_editor.select(1, 1)
             let _ = e.handle(.Compose(Composition { text: "にほ", cursor: 1, selected: 1 }), 10.0)
             assert e.scene.elements[0].text == "aにほb"
-            let view = e.text_editor_view()
+            let view = e.text_editor_view(e.now)
             assert view.is_some()
             if view is .Some(v) {
-                assert v.preedit.len() == 1
-                assert v.preedit_clause.len() == 1
-                assert v.preedit_clause[0].x1 > v.preedit[0].x1
+                assert v.preedit.len() == 2
+                assert v.preedit[1].x1 > v.preedit[0].x1
                 assert v.caret.is_none()
             }
             // The keys are the input method's own.
@@ -241,6 +240,40 @@ test "the wheel button pans over the text, and alt takes a copy of it along" {
             use_mouse(mut e, .Move, geo.pt(from.x + 30.0, from.y + 100.0), 1, alt)
             use_mouse(mut e, .Up, geo.pt(from.x + 30.0, from.y + 100.0), 1, alt)
             assert e.scene.elements.len() == 2
+        })?
+    }
+}
+
+/// How many pixels are darker than half where the text is.
+fn ink_on_screen(mut canvas: render.Canvas, mut e: Editor, now: f64) -> u64 needs { std.tasks.Tasks } {
+    let images = render.ImageCache.new()
+    let over = render.OverlayInput { typed: e.text_editor_view(now), shows_scrollbars: false }
+    let _ = canvas.paint(e.scene, e.state, render.SceneInput { shows_edited_text: true }, over, mut e.fonts, mut images)
+    let dark: u64 = 0
+    for i in 0..canvas.frame.data.len() / 4 { if canvas.frame.data[i * 4 + 1] < 128 { dark += 1 } }
+    dark
+}
+
+test "the edited text and its caret are on screen, and the caret blinks" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        with_text(model.Element { ty: .Text, text: "word" }, { e =>
+            let canvas = render.Canvas.new()
+            let since = e.now
+            let lit = ink_on_screen(mut canvas, mut e, since)
+            assert e.next_blink(since) == .Some(since + 500.0)
+            let unlit = ink_on_screen(mut canvas, mut e, since + 500.0)
+            assert unlit > 50
+            assert lit > unlit + 20
+            assert ink_on_screen(mut canvas, mut e, since + 1000.0) == lit
+            write_text(mut e, "s")
+            assert ink_on_screen(mut canvas, mut e, e.now + 500.0) > unlit
+            // Finished, it looks as it did while it was typed.
+            e.text_editor.select(5, 5)
+            let typed = ink_on_screen(mut canvas, mut e, e.now + 500.0)
+            press_and_release(mut e, geo.pt(700.0, 600.0))
+            assert !e.text_editor.is_open
+            assert ink_on_screen(mut canvas, mut e, e.now) == typed
+            assert e.next_blink(e.now).is_none()
         })?
     }
 }

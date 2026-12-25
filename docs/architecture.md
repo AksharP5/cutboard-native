@@ -72,7 +72,11 @@ A handler that returns `bool` returns `true` when it used the event up, and then
 
 ### Editing a text
 
-The text area of upstream is `Editor.text_editor`, which holds a `widget.Field`: the same buffer, caret movement, undo and list markers as a text field of the interface. While it is open, keys, text, input methods and presses on the text go to it first, and what is typed is in the element at once, so whoever draws the scene draws it. On top go the selection, the caret and the marks of an input method: `Editor.text_editor_view()` has them in the scene, `Editor.text_caret()` has the caret in the window for `platform.set_text_area`, and `Editor.visible_cursor()` is the cursor over the text or the canvas.
+The text area of upstream is `Editor.text_editor`, which holds a `widget.Field`: the same buffer, caret movement, undo and list markers as a text field of the interface. While it is open, keys, text, input methods and presses on the text go to it first, and what is typed is in the element at once. Upstream's canvas leaves the edited text out, since the text area shows it. Whoever shows the editor on a screen has to:
+
+- pass `SceneInput.shows_edited_text`, which draws it over everything else, and `Editor.text_editor_view(now)` as `OverlayInput.typed`: the selection, the caret and the marks of an input method;
+- paint again at `Editor.next_blink(now)`, when the caret goes on or off;
+- give the caret in the window, `Editor.text_caret()`, to the system for its input method, and stop text input when it is `.None`.
 
 A typed or pasted text stops growing at the panels beside it, and the view moves when the caret goes under one. Whoever draws the panels keeps `e.ui.panels` up to date.
 
