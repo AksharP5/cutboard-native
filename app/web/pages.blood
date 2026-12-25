@@ -7,6 +7,8 @@ pub struct Options {
     pub cache: str = ""
     /// The word over a page that a click would activate.
     pub hint: str = "Click to interact"
+    /// An address that may be shown besides the sites upstream allows, for tests.
+    pub site: str = ""
     /// No sound at all, for tests.
     pub muted: bool = false
     /// The program that `serve`s when its first argument is `SERVE`.
@@ -169,7 +171,7 @@ pub fn Pages.update(
     if p.nonce != .Some(scene.nonce) {
         p.nonce = .Some(scene.nonce)
         p.embeds.clear()
-        for i in 0..scene.elements.len() { if scene.elements[i].is_iframe_like() { if has_page(scene.elements[i]) { p.embeds.push(i) } } }
+        for i in 0..scene.elements.len() { if scene.elements[i].is_iframe_like() { if p.lets_in(scene.elements[i]) { p.embeds.push(i) } } }
     }
     p.draws.clear()
     if p.embeds.is_empty() && p.pages.is_empty() && !p.is_open { return }
@@ -200,6 +202,12 @@ pub fn Pages.update(
     } else {
         p.idle_since = .None
     }
+}
+
+fn Pages.lets_in(p: Pages, e: model.Element) -> bool {
+    if has_page(e) { return true }
+    let .Some(link) = e.link else { return false }
+    !e.is_deleted && p.options.site != "" && link.starts_with(p.options.site)
 }
 
 /// Brings one element's page up to date.

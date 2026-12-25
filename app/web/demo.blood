@@ -1,0 +1,296 @@
+/// Web pages on a small canvas, to try this package by hand and in tests. It prints what happens.
+///
+/// `web.demo.main [URL or FILE.html]...` shows each as an element, or two pages of its own. Click the middle of one to use it, and outside or Escape to stop.
+/// Scroll to pan, Ctrl and scroll to zoom, F for fullscreen, P to click its player, Q quits.
+/// `--site ADDRESS` lets in a site that Excalidraw does not, `--data FOLDER` keeps cookies there, `--turn RADIANS`, `--opacity PERCENT` and `--zoom Z` change the elements,
+/// `--loud` plays sound, `--glide` pans by itself and prints how long frames take, `--for MS` quits and `--shot FILE` first writes the window as a PAM image.
+namespace web.demo
+
+priv const QUIT: u32 = 1
+priv const NEXT: u32 = 2
+/// Stands for the interface: pages stay under it and don't get its clicks.
+priv const PANEL: geo.Bounds = geo.Bounds { x1: 20.0, y1: 20.0, x2: 260.0, y2: 60.0 }
+
+priv struct Flags {
+    pages: Vec<str> = []
+    site: str = ""
+    data: str = ""
+    turn: f64 = 0.0
+    opacity: f64 = 100.0
+    zoom: f64 = 1.0
+    is_loud: bool = false
+    is_gliding: bool = false
+    quit_after_ms: Option<u64> = .None
+    shot: Option<str> = .None
+}
+
+priv struct Board {
+    window: platform.Window
+    pages: web.Pages
+    scene: model.Scene
+    state: model.AppState
+    input: render.SceneInput
+    panel: platform.Layer
+    paper: platform.Layer
+    is_loud: bool
+    cursor: Option<platform.Cursor> = .None
+    /// Where the pointer went down, for a click.
+    down: Option<geo.Point> = .None
+    is_typing: bool = false
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    provide { platform.Sdl, web.Native } {
+        if std.sys.Env.arg(0) is .Some(first) { if first == web.SERVE { return web.serve() } }
+        try { run()? } catch {
+            platform.Error { action, reason } => {
+                say("could not $action: $reason")
+                return 1
+            }
+        }
+    }
+    0
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$line\n") }
+
+priv fn read_flags() -> Flags needs { std.sys.Env } {
+    let f = Flags {}
+    let i: u64 = 0
+    while std.sys.Env.arg(i) is .Some(word) {
+        let value = std.sys.Env.arg(i + 1) ?? ""
+        i += 2
+        match word {
+            "--site" => f.site = value
+            "--data" => f.data = value
+            "--turn" => f.turn = std.num.parse_f64(value) ?? 0.0
+            "--opacity" => f.opacity = std.num.parse_f64(value) ?? 100.0
+            "--zoom" => f.zoom = std.num.parse_f64(value) ?? 1.0
+            "--for" => f.quit_after_ms = (try value.parse_u64()).ok()
+            "--shot" => f.shot = .Some(value)
+            _ => {
+                i -= 1
+                match word {
+                    "--loud" => f.is_loud = true
+                    "--glide" => f.is_gliding = true
+                    _ => f.pages.push(word.clone())
+                }
+            }
+        }
+    }
+    f
+}
+
+priv const TYPING: str = "<body style='font:16px sans-serif;margin:16px;background:#e7f5ff'><h3>Type here</h3><input placeholder=name autofocus> <select><option>One<option>Two<option>Three</select> <button onclick=\"this.textContent='clicked '+(++window.n||(window.n=1))\">Click</button><p><a href='https://example.com/' target=_blank>A link</a><div style='height:90px;overflow:auto;border:1px solid'>Scroll<br>1<br>2<br>3<br>4<br>5<br>6<br>7<br>8</div>"
+
+/// An element that shows `page`: an address, a file, or else the text of a page.
+priv fn element_of(page: str, k: u64, f: Flags) -> model.Element needs { std.sys.Fs } {
+    let is_address = page.starts_with("http://") || page.starts_with("https://")
+    let e = model.Element {
+        id: "page$k", ty: if is_address { .Embeddable } else { .Iframe }, x: 60.0 + k.to_f64() * 540.0, y: 120.0, width: 500.0, height: 320.0, angle: f.turn, opacity: f.opacity
+        version_nonce: k.to_u32() + 1, roundness: .Some(model.Roundness { ty: 3 })
+    }
+    if is_address {
+        e.link = .Some(page.clone())
+        return e
+    }
+    let html = if page.ends_with(".html") { std.sys.Fs.read_text(page) ?? "Can't read $page" } else { page.clone() }
+    let data = std.bytes.Bytes.new()
+    data.push_str("{\"generationData\":{\"status\":\"done\",\"html\":")
+    std.json.push_str_with(mut data, html, std.json.PutStrOptions {})
+    data.push_str("}}")
+    e.custom_data = (try std.json.Value.parse(data.to_str() ?? "{}")).ok()
+    e
+}
+
+priv fn run() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, platform.Sdl, web.Native } fails { platform.Error } {
+    let flags = read_flags()
+    let app = platform.App.open(platform.AppInfo { name: "Cutboard", version: "2.0.0", id: "dev.akshar.Cutboard" })?
+    let window = app.open_window(platform.WindowOptions { title: "Cutboard web demo", width: 1200.0, height: 640.0 })?
+    let panel = window.add_layer(1, 1, false)?
+    window.upload(panel, [112, 92, 236, 255], [platform.Rect { x: 0, y: 0, w: 1, h: 1 }])?
+    let paper = window.add_layer(PAPER, PAPER, true)?
+    window.upload(paper, checkers(), [platform.Rect { x: 0, y: 0, w: PAPER.to_i32(), h: PAPER.to_i32() }])?
+    let shown: Vec<str> = if flags.pages.is_empty() { [TYPING.clone(), "https://www.youtube.com/watch?v=gkGMXY0wekg"] } else { flags.pages.clone() }
+    let elements = [element_of(shown[k], k, flags) for k in 0..shown.len()]
+    let options = web.Options { data: flags.data.clone(), cache: if flags.data == "" { "" } else { "${flags.data}/cache" }, muted: !flags.is_loud, site: flags.site.clone() }
+    say("driver ${platform.driver_name()}, renderer ${window.renderer_name()}, ${window.metrics()}")
+    let board = Board {
+        window: move window, pages: web.Pages.new(move options), scene: model.Scene.new(move elements), state: model.AppState { zoom: flags.zoom }, input: render.SceneInput {}, panel, paper, is_loud: flags.is_loud
+    }
+    if flags.quit_after_ms is .Some(ms) { app.set_timer(QUIT, ms * 1_000_000) }
+    show(mut app, mut board)?
+    let result = if flags.is_gliding { try glide(mut app, mut board) } else { try follow(mut app, mut board) }
+    if flags.shot is .Some(path) { save_shot(board, path)? }
+    let Board { window: open, pages, .. } = move board
+    pages.close()
+    open.close()
+    app.close()
+    result?
+}
+
+priv fn now() -> f64 needs { platform.Sdl } { platform.now_ns().to_f64() / 1_000_000.0 }
+
+priv fn follow(mut app: platform.App, mut b: Board) needs { std.sys.Stdio, platform.Sdl, web.Native } fails { platform.Error } {
+    loop {
+        let next: Option<platform.Event> = .Some(app.next())
+        while move next is .Some(event) {
+            if !handle(mut app, mut b, event)? { return }
+            next = app.poll()
+        }
+        show(mut app, mut b)?
+    }
+}
+
+/// Pans for four seconds, zooms for two, and says how long the frames took.
+priv fn glide(mut app: platform.App, mut b: Board) needs { std.sys.Stdio, platform.Sdl, web.Native } fails { platform.Error } {
+    let start = now()
+    while now() - start < 3000.0 {
+        while app.poll() is .Some(event) { if !handle(mut app, mut b, event)? { return } }
+        show(mut app, mut b)?
+    }
+    let last = now()
+    let times: Vec<f64> = []
+    let work: Vec<f64> = []
+    for k in 0u64..360 {
+        while app.poll() is .Some(event) { if !handle(mut app, mut b, event)? { return } }
+        let t = k.to_f64() / 60.0
+        if k < 240 { b.state.scroll_x = 300.0 * std.f64.abs(t % 2.0 - 1.0) - 150.0 } else { b.state.zoom = 1.0 + 0.6 * std.f64.abs(t % 2.0 - 1.0) }
+        let begin = now()
+        update(mut app, mut b)?
+        work.push(now() - begin)
+        present(mut b)?
+        times.push(now() - last)
+        last = now()
+    }
+    times.sort_by({ a, b => compare(a, b) })
+    work.sort_by({ a, b => compare(a, b) })
+    say("frames ${times.len()}: median ${times[180]} ms, 99th ${times[356]} ms, longest ${times[359]} ms; our work: median ${work[180]} ms, 99th ${work[356]} ms, longest ${work[359]} ms")
+}
+
+/// What `cutboard` does with the package, and what the editor does with a click.
+priv fn handle(mut app: platform.App, mut b: Board, event: platform.Event) -> bool needs { std.sys.Stdio, platform.Sdl, web.Native } fails { platform.Error } {
+    if event is .LayersLost { .. } { b.window.restore_layers()? }
+    if b.pages.handle(mut app, mut b.window, event, now())? { return true }
+    match event {
+        .Quit | .CloseRequest { .. } => return false
+        .Timer { id } => return id != QUIT
+        .Pointer(p) => click(mut b, p)
+        .Wheel(w) => {
+            if w.mods.ctrl {
+                let next = geo.clamp(b.state.zoom * std.f64.exp(-w.dy / 300.0), 0.1, 30.0)
+                b.state.scroll_x += w.x / next - w.x / b.state.zoom
+                b.state.scroll_y += w.y / next - w.y / b.state.zoom
+                b.state.zoom = next
+            } else {
+                b.state.scroll_x -= w.dx / b.state.zoom
+                b.state.scroll_y -= w.dy / b.state.zoom
+            }
+        }
+        .Key(k) => {
+            if !k.down { return true }
+            say("canvas key ${k.key}")
+            match k.key {
+                "Escape" => b.state.active_embeddable = .None
+                "q" => return false
+                "f" => {
+                    b.state.active_embeddable = .Some(model.ActiveEmbeddable { element_id: "page0", state: .Active })
+                    b.pages.enter_fullscreen("page0")
+                }
+                "p" => b.pages.play("page0")
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    true
+}
+
+priv fn click(mut b: Board, p: platform.Pointer) needs { std.sys.Stdio } {
+    let over: Option<str> = .None
+    let at = geo.pt(p.x / b.state.zoom - b.state.scroll_x, p.y / b.state.zoom - b.state.scroll_y)
+    for e in b.scene.elements {
+        if at.x >= e.x + e.width / 3.0 && at.x <= e.x + e.width * 2.0 / 3.0 && at.y >= e.y + e.height / 3.0 && at.y <= e.y + e.height * 2.0 / 3.0 { over = .Some(e.id.clone()) }
+    }
+    if p.phase is .Down {
+        say("canvas pressed at ${p.x}, ${p.y}")
+        b.state.active_embeddable = .None
+    }
+    let is_active = if b.state.active_embeddable is .Some(a) { a.state is .Active } else { false }
+    if is_active { return }
+    b.state.active_embeddable = if over is .Some(id) { .Some(model.ActiveEmbeddable { element_id: id, state: if p.phase is .Up { .Active } else { .Hover } }) } else { .None }
+}
+
+priv fn update(mut app: platform.App, mut b: Board) needs { std.sys.Stdio, platform.Sdl, web.Native } fails { platform.Error } {
+    let size = b.window.metrics()
+    b.state.width = size.width
+    b.state.height = size.height
+    b.pages.update(app, mut b.window, b.scene, b.state, b.input, [PANEL], now())?
+    for request in b.pages.take_requests() {
+        say("$request")
+        if request is .Deactivate { b.state.active_embeddable = .None }
+    }
+    let cursor = b.pages.cursor()
+    if cursor != b.cursor {
+        say("cursor $cursor")
+        app.set_cursor(cursor ?? .Default)
+        b.cursor = cursor
+    }
+    if b.pages.caret() is .Some(rect) { b.window.start_text(rect) } else if b.is_typing { b.window.stop_text() }
+    b.is_typing = b.pages.caret().is_some()
+}
+
+priv fn show(mut app: platform.App, mut b: Board) needs { std.sys.Stdio, platform.Sdl, web.Native } fails { platform.Error } {
+    update(mut app, mut b)?
+    present(mut b)?
+    app.clear_timer(NEXT)
+    if b.pages.next_wake() is .Some(at) { app.set_timer(NEXT, (std.f64.max(at - now(), 1.0) * 1_000_000.0).to_u64()) }
+}
+
+priv const PAPER: u32 = 256
+
+/// Something to see through a page and at its corners.
+priv fn checkers() -> Vec<u8> {
+    let out: Vec<u8> = []
+    for y in 0..PAPER {
+        for x in 0..PAPER {
+            let v: u8 = if (x / 16 + y / 16) % 2 == 0 { 255 } else { 226 }
+            for c in [v, v, v, 255u8] { out.push(c) }
+        }
+    }
+    out
+}
+
+priv fn layers(b: Board) -> Vec<platform.Draw> needs { platform.Sdl } {
+    let scale = b.window.metrics().scale
+    let one = platform.Area { x: 0.0, y: 0.0, w: 1.0, h: 1.0 }
+    let side = PAPER.to_f64()
+    let out: Vec<platform.Draw> = []
+    if !b.pages.is_fullscreen() {
+        for k in 0u64..24 {
+            let x = (k % 6).to_f64() * side
+            let y = (k / 6).to_f64() * side
+            out.push(platform.Draw { layer: b.paper, source: platform.Area { x: 0.0, y: 0.0, w: side, h: side }, target: platform.Area { x, y, w: side, h: side } })
+        }
+    }
+    for d in b.pages.draws() { out.push(d) }
+    if !b.pages.is_fullscreen() {
+        out.push(platform.Draw { layer: b.panel, source: one, target: platform.Area { x: PANEL.x1 * scale, y: PANEL.y1 * scale, w: (PANEL.x2 - PANEL.x1) * scale, h: (PANEL.y2 - PANEL.y1) * scale } })
+    }
+    out
+}
+
+priv fn present(mut b: Board) needs { platform.Sdl } fails { platform.Error } {
+    let draws = layers(b)
+    b.window.present([0, 0, 0], draws)?
+}
+
+priv fn save_shot(b: Board, path: str) needs { std.sys.Fs, std.sys.Stdio, platform.Sdl } fails { platform.Error } {
+    let size = b.window.metrics()
+    let file = std.bytes.Bytes.new()
+    file.push_str("P7\nWIDTH ${size.pixel_width}\nHEIGHT ${size.pixel_height}\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n")
+    file.push_bytes(b.window.capture([0, 0, 0], layers(b))?)
+    try { std.sys.Fs.write(path, file.into_vec())? } catch { e => say("could not write $path: $e") }
+}
+
+priv fn compare(a: f64, b: f64) -> Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
