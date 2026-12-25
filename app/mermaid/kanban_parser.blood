@@ -1,0 +1,60 @@
+/// What a kanban board says. Port of Pele's `diagrams/kanban/db.ts`.
+namespace mermaid
+
+struct KanbanCard { id: str, label: str, assigned: str = "", ticket: str = "", priority: str = "", class_name: str = "" }
+
+struct KanbanColumn { head: KanbanCard, cards: Vec<KanbanCard> = [] }
+
+struct KanbanDb { title: str = "", columns: Vec<KanbanColumn> = [] }
+
+/// A card, or the head of a column, with what the data after it says.
+priv fn kanban_card(o: OutlineNode) -> KanbanCard fails { Fault } {
+    let card = KanbanCard { id: o.id.clone(), label: o.text.clone() }
+    let .Some(data) = o.data else { return card }
+    let read = try parse_yaml(if data.contains("\n") { "$data\n" } else { "{\n$data\n}" })
+    let doc = match move read {
+        .Ok(d) => d
+        .Err(e) => fail plain_fault("Metadata of \"${o.id}\" is not valid YAML. ${e.message}")
+    }
+    // Data that isn't a mapping is ignored.
+    if !doc.is_map() { return card }
+    let shape = shown(doc.get("shape")) ?? ""
+    if shape != std.text.lower(shape) || shape.contains("_") { fail plain_fault("No such shape: $shape. Shape names should be lowercase.", .Semantic) }
+    card.label = shown(doc.get("label")) ?? card.label.clone()
+    card.assigned = shown(doc.get("assigned")) ?? ""
+    card.ticket = shown(doc.get("ticket")) ?? ""
+    card.priority = shown(doc.get("priority")) ?? ""
+    card
+}
+
+priv fn shown(value: Conf) -> Option<str> { if value.truthy() { .Some(value.show()) } else { .None } }
+
+fn parse_kanban(source: str, title: str) -> KanbanDb fails { Fault } {
+    let outline = parse_outline(source, "kanban")
+    let db = KanbanDb { title: title.clone() }
+    let level: i64 = 0
+    // The last card indented less than the first column. As in Mermaid, nothing can follow it.
+    let misplaced: Option<str> = .None
+    let in_card = false
+    for item in outline.items {
+        let n = db.columns.len()
+        match item {
+            .Node(o) => {
+                let card = kanban_card(o)?
+                if misplaced is .Some(label) { fail plain_fault("Items without section detected, found section (\"$label\")", .Semantic) }
+                if n == 0 { level = o.level }
+                in_card = o.level != level
+                if o.level < level { misplaced = .Some(card.label.clone()) }
+                if in_card { db.columns[n - 1].cards.push(card) } else { db.columns.push(KanbanColumn { head: card }) }
+            }
+            .Class(name) => {
+                if n == 0 { continue }
+                let last = db.columns[n - 1].cards.len()
+                if in_card { db.columns[n - 1].cards[last - 1].class_name = name.clone() } else { db.columns[n - 1].head.class_name = name.clone() }
+            }
+            .Icon(_) => {}
+        }
+    }
+    if outline.fault is .Some(e) { fail e.clone() }
+    db
+}

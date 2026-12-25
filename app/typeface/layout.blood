@@ -1,8 +1,9 @@
 /// A line of text laid out for drawing and editing: where each glyph goes, and where the caret can stand.
 namespace typeface
 
-/// Consecutive glyphs of one face, positioned from the line's start with the baseline at y = 0. Draw them with
-/// `raster.List.glyph_run(run.face, size, run.glyphs, color)`, or when `is_color` each with `Fonts.color_glyph`.
+/// Consecutive glyphs of one face, positioned from the line's start with the baseline at y = 0. `ColorGlyphs.draw_line`
+/// draws all of a line's; those not `is_color` can be drawn with
+/// `raster.List.glyph_run(run.face, size, run.glyphs, color)`. Either is rendered with `GlyphShapes`.
 pub struct GlyphRun { pub face: u32, pub is_color: bool, pub glyphs: Vec<raster.GlyphPos> }
 
 /// One user-perceived character of a line and the space it takes. Bytes `start..end` of the text.
@@ -25,6 +26,7 @@ pub fn layout_line(mut fonts: Fonts, line: str, font: Font, is_rtl: bool) -> Lin
     let width = shape_line(mut fonts, line, font, is_rtl)
     let runs: Vec<GlyphRun> = []
     let extents: Vec<Extent> = []
+    let is_bold = font.weight == .SemiBold || font.weight == .Bold
     for p in fonts.line {
         if extents.is_empty() || extents[extents.len() - 1].cluster != p.cluster || extents[extents.len() - 1].is_rtl != p.is_rtl {
             extents.push(Extent { cluster: p.cluster, is_rtl: p.is_rtl, left: p.pen, right: p.pen + p.advance })
@@ -34,9 +36,13 @@ pub fn layout_line(mut fonts: Fonts, line: str, font: Font, is_rtl: bool) -> Lin
             extents[last].right = std.num.max(extents[last].right, p.pen + p.advance)
         }
         if p.is_hidden { continue }
-        if runs.is_empty() || runs[runs.len() - 1].face != p.face {
-            runs.push(GlyphRun { face: p.face, is_color: fonts.faces[p.face.to_u64()].has_color(), glyphs: [] })
+        let is_color = fonts.faces[p.face.to_u64()].has_color()
+        let face = if is_bold && !is_color && p.face != ASSISTANT_SEMIBOLD.first && p.face != ASSISTANT_BOLD.first {
+            thickened(p.face, font.size)
+        } else {
+            p.face
         }
+        if runs.is_empty() || runs[runs.len() - 1].face != face { runs.push(GlyphRun { face, is_color, glyphs: [] }) }
         runs[runs.len() - 1].glyphs.push(raster.GlyphPos { glyph: p.glyph, x: p.x, y: p.y })
     }
     extents.sort_by { a, b => a.cluster.cmp(b.cluster) }

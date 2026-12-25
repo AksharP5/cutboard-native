@@ -4,6 +4,7 @@ namespace cutboard
 pub struct View {
     priv canvas: render.Canvas
     priv layer: platform.Layer
+    priv face: Face
     priv ring: Ring = Ring {}
     priv scale: f64 = 1.0
     /// The layer has none of the picture.
@@ -13,7 +14,7 @@ pub struct View {
 }
 
 pub fn View.new(mut window: platform.Window, size: platform.Metrics) -> View needs { platform.Sdl } fails { platform.Error } {
-    let view = View { canvas: render.Canvas.new(), layer: window.add_layer(1, 1, false)? }
+    let view = View { canvas: render.Canvas.new(), layer: window.add_layer(1, 1, false)?, face: Face.new(mut window)? }
     view.fit(mut window, size)?
     view
 }
@@ -23,6 +24,7 @@ pub fn View.fit(mut v: View, mut window: platform.Window, size: platform.Metrics
     let height = std.f64.floor(size.height * size.scale).to_i32()
     v.scale = size.scale
     v.is_stale = true
+    v.face.fit(mut window, width.to_u32(), height.to_u32(), size.scale)?
     if v.ring.width == width && v.ring.height == height { return }
     window.resize_layer(v.layer, width.to_u32(), height.to_u32())?
     v.ring = Ring { width, height }
@@ -30,14 +32,18 @@ pub fn View.fit(mut v: View, mut window: platform.Window, size: platform.Metrics
 }
 
 pub fn View.lose_layers(mut v: View) {
+    v.face.lose_layer()
     v.is_empty = true
     v.is_stale = true
 }
 
+/// Text that lacked a font has one now.
+pub fn View.fonts_changed(mut v: View) { v.canvas.fonts_changed() }
+
 /// Another document is shown from now on.
 pub fn View.reset(mut v: View) { v.canvas.reset() }
 
-pub fn View.show(mut v: View, mut window: platform.Window, mut e: editor.Editor, mut images: render.ImageCache, now: f64) needs { std.tasks.Tasks, platform.Sdl } fails { platform.Error } {
+pub fn View.show(mut v: View, mut window: platform.Window, mut e: editor.Editor, mut c: chrome.Chrome, mut images: render.ImageCache, now: f64) needs { std.tasks.Tasks, platform.Sdl } fails { platform.Error } {
     let input = render.SceneInput { dpr: v.scale, clock: shape.LocalTime { now }, pending_erasure: std.mem.take(mut e.pending_erasure) }
     let over = render.OverlayInput {
         pointer: e.pointers.coords, is_angle_locked: e.modifiers.shift, is_small_device: !(e.ui.form_factor is .Desktop), trails: trails_of(e, now)
@@ -45,6 +51,7 @@ pub fn View.show(mut v: View, mut window: platform.Window, mut e: editor.Editor,
     let painted = v.canvas.paint(e.scene, e.state, input, over, mut e.fonts, mut images)
     e.pending_erasure = std.mem.take(mut input.pending_erasure)
     v.upload(window, painted)?
+    if v.face.paint(window, mut c)? { v.is_stale = true }
     if !v.is_stale { return }
     v.is_stale = false
     let paper = v.canvas.scene.background ?? raster.Color.rgb(255, 255, 255)
@@ -68,10 +75,12 @@ priv fn View.upload(mut v: View, window: platform.Window, painted: render.Painte
 priv fn View.whole(v: View) -> platform.Rect { platform.Rect { x: 0, y: 0, w: v.ring.width, h: v.ring.height } }
 
 priv fn View.draws(v: View) -> Vec<platform.Draw> {
-    [platform.Draw { layer: v.layer, source: area(p.x, p.y, p.from.w, p.from.h), target: area(p.from.x, p.from.y, p.from.w, p.from.h) } for p in v.ring.pieces(v.whole())]
+    let out = [platform.Draw { layer: v.layer, source: area(p.x, p.y, p.from.w, p.from.h), target: area(p.from.x, p.from.y, p.from.w, p.from.h) } for p in v.ring.pieces(v.whole())]
+    out.push(v.face.draw())
+    out
 }
 
-priv fn area(x: i32, y: i32, w: i32, h: i32) -> platform.Area { platform.Area { x: x.to_f64(), y: y.to_f64(), w: w.to_f64(), h: h.to_f64() } }
+fn area(x: i32, y: i32, w: i32, h: i32) -> platform.Area { platform.Area { x: x.to_f64(), y: y.to_f64(), w: w.to_f64(), h: h.to_f64() } }
 
 /// What the laser, the eraser and the lasso leave behind the pointer.
 priv fn trails_of(e: editor.Editor, now: f64) -> Vec<render.TrailShape> {

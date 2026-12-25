@@ -27,12 +27,8 @@ pub struct ImageCache {
     pub drawings: raster.ListStore = raster.ListStore.new()
     priv by_file: Map<str, Picture> = Map.new()
     priv next_serial: u64 = 1
-    priv color_glyphs: Map<u64, Option<StoredGlyph>> = Map.new()
+    emojis: typeface.ColorGlyphs = typeface.ColorGlyphs.new()
 }
-
-/// An emoji in `ImageCache.store`, and its place in ems, y down, from where it is written.
-@derive(Copy)
-struct StoredGlyph { image: u32, left: f64, top: f64, width: f64, height: f64 }
 
 pub fn ImageCache.new() -> ImageCache { ImageCache {} }
 pub fn ImageCache.get(c: ImageCache, file_id: str) -> Option<Picture> { c.by_file.lookup(file_id) }
@@ -71,33 +67,4 @@ pub fn ImageCache.remove(mut c: ImageCache, file_id: str) {
         }
     }
     let _ = c.by_file.remove(file_id)
-}
-
-/// Pictures of emojis have this many pixels per em, or twice as many for large text.
-priv const EMOJI_SIZE: f64 = 128.0
-
-/// The picture of a glyph with colors of its own. `.None` when it has to be drawn from its outline.
-fn ImageCache.color_glyph(mut c: ImageCache, mut fonts: typeface.Fonts, face: u32, glyph: u32, size: f64, color: raster.Color) -> Option<StoredGlyph>
-    needs { std.tasks.Tasks }
-{
-    let is_large = size > EMOJI_SIZE / 2.0
-    let ink = raster.Color.rgb(color.r, color.g, color.b)
-    let any_ink = face.to_u64() << 42 | glyph.to_u64() << 26 | (if is_large { 1u64 << 25 } else { 0u64 })
-    let key = any_ink | ink.r.to_u64() << 16 | ink.g.to_u64() << 8 | ink.b.to_u64()
-    if c.color_glyphs.lookup(key) is .Some(known) { return known }
-    let made: Option<StoredGlyph> = .None
-    if fonts.color_glyph(face, glyph, if is_large { EMOJI_SIZE * 2.0 } else { EMOJI_SIZE }, ink) is .Some(drawn) {
-        // Few emojis have parts in the color of the text. Of the others one picture is enough.
-        let first_key = any_ink | 1 << 24
-        if (c.color_glyphs.lookup(first_key) ?? .None) is .Some(first) {
-            if c.store.get(first.image).data == drawn.image.data { made = .Some(first) }
-        }
-        if made.is_none() {
-            let stored = StoredGlyph { left: drawn.left, top: drawn.top, width: drawn.width, height: drawn.height, image: c.store.insert(drawn.image) }
-            c.color_glyphs.insert(first_key, .Some(stored))
-            made = .Some(stored)
-        }
-    }
-    c.color_glyphs.insert(key, made)
-    made
 }

@@ -1,105 +1,104 @@
 name: Verify
 on:
   push:
+    branches: [main, ci-trial]
   pull_request:
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  group: verify-${{ github.workflow }}-${{ github.ref }}
+  group: verify-${{ github.ref }}
   cancel-in-progress: true
 jobs:
-  engine:
+  test:
     runs-on: ubuntu-latest
-    env:
-      CUTBOARD_BROWSER_PYTHON: /usr/bin/python3
-      CUTBOARD_BROWSER_TEST_TRACE: "1"
+    container: archlinux:latest
     steps:
+      - run: pacman -Syu --noconfirm --needed base-devel clang sdl3 git unzip python nodejs
       - uses: actions/checkout@v4
         with:
           submodules: true
+      - run: scripts/build/blood.sh && echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: blood check
+      - name: Test every package
+        env:
+          BLOOD_TEST_TIMEOUT_MS: 180000
+        run: |
+          failed=
+          for package in app/*/; do
+            echo "::group::$package"
+            blood test "$package" || failed="$failed $package"
+            echo "::endgroup::"
+          done
+          [ -z "$failed" ] || { echo "::error::failed:$failed"; exit 1; }
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version-file: .bun-version
       - run: bun install --frozen-lockfile
-      - uses: astral-sh/setup-uv@v7
-      - run: bun run assets:generate --check
-      - run: bun run typecheck
-      - name: Configure Chromium for isolated fixture tests
+      - name: Regenerate the geometry cases from upstream's source
         run: |
-          browser=$(command -v google-chrome || command -v chromium || command -v chromium-browser)
-          mkdir -p "$RUNNER_TEMP/cutboard-browser"
-          cat > "$RUNNER_TEMP/cutboard-browser/chromium" <<'SH'
-          #!/bin/sh
-          exec "$CUTBOARD_TEST_BROWSER" --no-sandbox "$@"
-          SH
-          chmod +x "$RUNNER_TEMP/cutboard-browser/chromium"
-          echo "CUTBOARD_TEST_BROWSER=$browser" >> "$GITHUB_ENV"
-          echo "$RUNNER_TEMP/cutboard-browser" >> "$GITHUB_PATH"
-      - name: Check cold Chromium startup before layout tests
-        run: |
-          directory=$(mktemp -d "$RUNNER_TEMP/cutboard-browser-check.XXXXXX")
-          trap 'rm -rf "$directory"' EXIT
-          timeout 30s chromium --version
-          printf '<!doctype html><html><body>cutboard-browser-ready</body></html>' > "$directory/index.html"
-          time timeout 30s chromium --headless --disable-gpu --no-first-run --disable-extensions --disable-sync \
-            --disable-background-networking --disable-component-update --disable-default-apps --mute-audio \
-            '--host-resolver-rules=MAP * ~NOTFOUND' --user-data-dir="$directory/profile" \
-            --dump-dom "file://$directory/index.html" > "$directory/output.html"
-          grep -q cutboard-browser-ready "$directory/output.html"
-      - run: sudo apt-get update && sudo apt-get install -y python3-gi python3-gi-cairo python3-cairo gir1.2-gtk-3.0 gir1.2-webkit2-4.1 xvfb xauth libgl1-mesa-dri libegl-mesa0 librsvg2-bin
-      - run: xvfb-run -a bun run test
-  native:
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          bun --tsconfig-override=oracle/tsconfig.json oracle/geo.ts
+          git diff --exit-code app/geo/fixtures
+  linux:
     runs-on: ubuntu-latest
-    env:
-      CUTBOARD_BROWSER_PYTHON: /usr/bin/python3
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/cache@v4
         with:
-          submodules: true
-      - uses: dtolnay/rust-toolchain@stable
+          path: build/cache
+          key: downloads-linux-${{ hashFiles('packaging/release.env') }}
+      - run: scripts/build/blood.sh
+      - run: scripts/build/linux.sh x86_64
+      - uses: actions/upload-artifact@v4
         with:
-          components: rustfmt, clippy
-      - uses: oven-sh/setup-bun@v2
+          name: cutboard-linux-x86_64
+          path: dist/*
+          retention-days: 7
+  windows-compile:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
         with:
-          bun-version-file: .bun-version
-      - run: bun install --frozen-lockfile
-      - uses: Swatinem/rust-cache@v2
-      - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-dev libfontconfig1-dev libssl-dev python3-gi python3-gi-cairo python3-cairo gir1.2-gtk-3.0 gir1.2-webkit2-4.1 xvfb xauth mesa-vulkan-drivers
-      - run: cargo fmt --check
-      - run: cargo test --locked
-      - run: cargo test --locked -p gpui-pre-linux --lib tablet_
-      - run: cargo test --locked -p gpui-pre-linux --lib linux::wayland::client::touch::tests
-      - run: cargo test --locked -p gpui-pre-linux --lib linux::wayland::serial::tests
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      - name: Verify native pressure strokes with GPU rendering
-        run: CUTBOARD_CAPTURE_DIR="$RUNNER_TEMP/cutboard-pen" timeout --kill-after=10s 120s xvfb-run -a cargo test --locked pen_tests::native_pen_pressure_samples_keep_capture_and_one_undo -- --exact --nocapture
-      - name: Verify native touchscreen viewport with GPU rendering
-        run: CUTBOARD_CAPTURE_DIR="$RUNNER_TEMP/cutboard-touch" timeout --kill-after=10s 120s xvfb-run -a cargo test --locked touch_tests::native_touch_pinch_adopts_source_viewport_and_keeps_capture_without_history -- --exact --nocapture
-      - name: Verify asset keyboard navigation and preview cache with GPU rendering
-        run: CUTBOARD_CAPTURE_DIR="$RUNNER_TEMP/cutboard-assets" timeout --kill-after=10s 120s xvfb-run -a cargo test --locked asset_panel::tests::native_asset_keyboard_reopen_long_list_and_insertion_share_one_undo -- --exact --nocapture
-      - name: Verify live opacity and inspector pixels
+          path: build/cache
+          key: downloads-windows-${{ hashFiles('packaging/release.env') }}
+      - run: scripts/build/blood.sh
+      - run: sudo ln -sf "$(ls /usr/bin/llvm-rc-* | sort -V | tail -1)" /usr/local/bin/llvm-rc
+      - run: scripts/build/windows.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-kit
+          path: build/windows-x64/kit.zip
+          retention-days: 1
+  windows:
+    needs: windows-compile
+    runs-on: windows-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-kit
+      - shell: pwsh
         run: |
-          cargo test --locked shape_actions_tests:: -- --list | sed -n -E '/^shape_actions_tests::/s/: test$//p' > "$RUNNER_TEMP/cutboard-inspector-tests.txt"
-          test -s "$RUNNER_TEMP/cutboard-inspector-tests.txt"
-          while IFS= read -r test_name; do
-            CUTBOARD_CAPTURE_DIR="$RUNNER_TEMP/cutboard-shape-actions" timeout --kill-after=10s 120s xvfb-run -a cargo test --locked "$test_name" -- --exact --nocapture
-          done < "$RUNNER_TEMP/cutboard-inspector-tests.txt"
-      - name: Verify source drawing feedback pixels
-        run: |
-          cargo test --locked -- --ignored --list | sed -n -E '/^(drawing_feedback_tests|elbow_tests|arrow_label_tests|font_picker_tests|canvas_projection_tests|arrow_projection_tests)::/s/: test$//p' > "$RUNNER_TEMP/cutboard-drawing-tests.txt"
-          test -s "$RUNNER_TEMP/cutboard-drawing-tests.txt"
-          while IFS= read -r test_name; do
-            timeout --kill-after=10s 120s xvfb-run -a cargo test --locked "$test_name" -- --exact --ignored --nocapture
-          done < "$RUNNER_TEMP/cutboard-drawing-tests.txt"
-      - name: Verify embedded browser input, pages, GPU composition and recovery
-        # GPUI display/renderer teardown must not leak between libtest cases.
-        run: |
-          cargo test --locked -- --ignored --list | sed -n -E '/^(embed_tests|browser_dialogs::tests|browser_file_chooser::tests|browser_option_menu::tests|browser_color_chooser::tests|browser_popups::tests)::/s/: test$//p' > "$RUNNER_TEMP/cutboard-embed-tests.txt"
-          test -s "$RUNNER_TEMP/cutboard-embed-tests.txt"
-          while IFS= read -r test_name; do
-            timeout --kill-after=10s 120s xvfb-run -a cargo test --locked "$test_name" -- --exact --ignored --nocapture
-          done < "$RUNNER_TEMP/cutboard-embed-tests.txt"
-      - run: cargo build --release --locked
-      - name: Verify the built immutable runtime through its bundled CLI
-        run: CUTBOARD_VERIFY_BUILT_RELEASE=1 bun run test tests/installed-runtime.test.ts
+          Expand-Archive kit.zip kit
+          ./kit/link.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cutboard-windows-x86_64
+          path: kit/cutboard-*.zip
+          retention-days: 7
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: build/cache
+          key: downloads-macos-${{ hashFiles('packaging/release.env') }}
+      - run: scripts/build/blood.sh
+      - run: scripts/build/macos.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cutboard-macos-arm64
+          path: dist/*
+          retention-days: 7
