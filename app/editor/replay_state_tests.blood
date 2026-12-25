@@ -6,7 +6,15 @@ fn quoted(s: str) -> str { std.json.encode(s) }
 /// Ids by the names of the script.
 struct Names { given: Map<str, str> = Map.new(), back: Map<str, str> = Map.new() }
 
-fn Names.of(n: Names, id: str) -> str { n.given.lookup(id) ?? id.clone() }
+/// `unseen` stands for elements that never were in the scene, like a preview.
+fn Names.of(n: Names, id: str) -> str { n.given.lookup(id) ?? (if is_drawn_id(id) { "unseen" } else { id.clone() }) }
+
+/// `id` and a number: what both sides give to new elements in tests.
+fn is_drawn_id(id: str) -> bool {
+    if id.len() < 3 || !id.starts_with("id") { return false }
+    for i in 2..id.len() { if id.byte(i) < 48 || id.byte(i) > 57 { return false } }
+    true
+}
 
 fn Names.id(n: Names, name: str) -> str { n.back.lookup(name) ?? name.clone() }
 
@@ -32,8 +40,8 @@ fn set_json(n: Names, ids: Set<str>) -> str {
 
 /// A variant as upstream's string literal.
 fn camel(shown: str) -> str {
-    let variant = shown.clone()
-    for part in shown.split(".") { variant = part.clone() }
+    let parts = shown.split(".")
+    let variant = parts[parts.len() - 1]
     let out = ""
     for i in 0..variant.len() { out.push_byte((if i == 0 { std.text.ascii_lower(variant.byte(i)) } else { variant.byte(i) }) & 127) }
     quoted(out)
@@ -61,7 +69,7 @@ fn cursor_name(c: Cursor) -> str {
 }
 
 /// `key` of `Recorder.state`, as JSON; `.None` when there is no such key.
-fn state_json(e: Editor, n: Names, key: str) -> Option<str> {
+fn state_json(e: Editor, n: Names, words: std.json.Value, key: str) -> Option<str> {
     let s = e.state
     .Some(match key {
         "tool" => std.json.encode(s.active_tool.ty)
@@ -98,14 +106,14 @@ fn state_json(e: Editor, n: Names, key: str) -> Option<str> {
         "openMenu" => if s.open_menu.is_some() { "\"canvas\"" } else { "null" }
         "openDialog" => if s.open_dialog is .Some(d) { dialog_name(d) } else { "null" }
         "contextMenu" => if s.context_menu is .Some(m) { "[${m.left},${m.top}]" } else { "null" }
-        "toast" => if s.toast is .Some(t) { quoted(t.message) } else { "null" }
+        "toast" => if s.toast is .Some(t) { quoted(said(words, t.message)) } else { "null" }
         "viewMode" => "${s.view_mode_enabled}"
         "bindingEnabled" => "${s.is_binding_enabled}"
         "cursorButton" => std.json.encode(s.cursor_button)
         "scrolledOutside" => "${s.scrolled_outside}"
         "erasing" => set_json(n, e.pending_erasure)
         "cursor" => quoted(cursor_name(e.cursor.shown))
-        _ => { return .None }
+        _ => { return outside_state_json(e, n, words, key) }
     })
 }
 
@@ -232,7 +240,14 @@ fn patch_state(mut e: Editor, n: Names, patch: std.json.Cursor) -> Option<str> {
             "theme" => { e.state.theme = std.json.decode<model.Theme>(quoted(text_in(v) ?? "")) ?? .Light }
             "boxSelectionMode" => { e.state.box_selection_mode = std.json.decode<model.BoxSelectionMode>(quoted(text_in(v) ?? "")) ?? .Contain }
             "inputDevice" => { e.state.input_device = std.json.decode<model.InputDevice>(quoted(text_in(v) ?? "")) ?? .Auto }
+            "isBindingEnabled" => { e.state.is_binding_enabled = on }
+            "isMidpointSnappingEnabled" => { e.state.is_midpoint_snapping_enabled = on }
+            "currentItemArrowType" => { e.state.current_item_arrow_type = match text_in(v) ?? "" { "elbow" => .Elbow, "sharp" => .Sharp, _ => .Round } }
+            "currentItemStrokeVariability" => { e.state.current_item_stroke_variability = model.StrokeVariability.parse(text_in(v) ?? "") ?? .Constant }
+            "currentItemStrokeWidthKey" => { e.state.current_item_stroke_width_key = model.StrokeWidthKey.parse(text_in(v) ?? "") ?? .Medium }
             "bindingPreference" => { e.state.binding_preference = std.json.decode<model.BindingPreference>(quoted(text_in(v) ?? "")) ?? .Enabled }
+            "currentItemStartArrowhead" => { e.state.current_item_start_arrowhead = model.Arrowhead.parse(text_in(v) ?? "") }
+            "currentItemEndArrowhead" => { e.state.current_item_end_arrowhead = model.Arrowhead.parse(text_in(v) ?? "") }
             "currentItemRoundness" => { e.state.current_item_roundness = std.json.decode<model.StrokeRoundness>(quoted(text_in(v) ?? "")) ?? .Sharp }
             "currentItemBackgroundColor" => { e.state.current_item_background_color = text_in(v) ?? "" }
             "currentItemStickynoteStrokeColor" => { e.state.current_item_stickynote_stroke_color = text_in(v) ?? "" }

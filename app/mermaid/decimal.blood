@@ -1,0 +1,110 @@
+/// `toFixed`, `toExponential` and rounding to significant digits, from a number's exact decimal expansion.
+namespace mermaid
+
+/// The value is `0.` followed by the digits, times ten to the power of `point`. Zero has no digits.
+struct Decimal { digits: Vec<u8>, point: i64 }
+
+const BIG_BASE: u64 = 1_000_000_000
+
+priv fn multiply_big(mut limbs: Vec<u64>, by: u64) {
+    let carry: u64 = 0
+    for i in 0..limbs.len() {
+        let v = limbs[i] * by + carry
+        limbs[i] = v % BIG_BASE
+        carry = v / BIG_BASE
+    }
+    if carry > 0 { limbs.push(carry) }
+}
+
+/// Every digit of a finite number that isn't negative.
+fn Decimal.of(x: f64) -> Decimal {
+    let bits = std.f64.to_bits(x)
+    let exponent = ((bits >> 52) & 0x7ff).to_i64()
+    let mantissa = bits & 0xf_ffff_ffff_ffff
+    if exponent == 0 { exponent = 1 } else { mantissa |= 1u64 << 52 }
+    exponent -= 1075
+    if mantissa == 0 { return Decimal { digits: [], point: 0 } }
+    while mantissa % 2 == 0 {
+        mantissa /= 2
+        exponent += 1
+    }
+    let limbs: Vec<u64> = [mantissa % BIG_BASE, mantissa / BIG_BASE]
+    let times = if exponent < 0 { -exponent } else { exponent }
+    for _ in 0..times { multiply_big(mut limbs, if exponent < 0 { 5 } else { 2 }) }
+    let digits: Vec<u8> = []
+    for i in 0..limbs.len() {
+        let limb = limbs[limbs.len() - 1 - i]
+        let unit = BIG_BASE / 10
+        while unit > 0 {
+            let d = (limb / unit % 10).to_u8()
+            if d > 0 || !digits.is_empty() { digits.push(d) }
+            unit /= 10
+        }
+    }
+    let point = digits.len().to_i64() - (if exponent < 0 { times } else { 0 })
+    Decimal { digits, point }
+}
+
+/// Rounded to its first `keep` digits, halves up.
+fn Decimal.rounded(d: Decimal, keep: i64) -> Decimal {
+    let n = d.digits.len().to_i64()
+    if keep >= n { return d.clone() }
+    if keep < 0 { return Decimal { digits: [], point: 0 } }
+    let k = keep.to_u64()
+    let up = d.digits[k] >= 5
+    let digits = std.slice.to_vec(d.digits[..k])
+    if !up { return Decimal { digits, point: d.point } }
+    let i = k
+    while i > 0 {
+        i -= 1
+        if digits[i] < 9 {
+            digits[i] += 1
+            return Decimal { digits, point: d.point }
+        }
+        digits[i] = 0
+    }
+    let carried: Vec<u8> = [1]
+    for c in digits { carried.push(c) }
+    Decimal { digits: carried, point: d.point + 1 }
+}
+
+/// The digit that stands for ten to the power of `power`.
+fn Decimal.digit(d: Decimal, power: i64) -> u64 {
+    let i = d.point - 1 - power
+    if i < 0 || i >= d.digits.len().to_i64() { 0 } else { d.digits[i.to_u64()].to_u64() }
+}
+
+/// `Number.prototype.toFixed` of a number that isn't negative, for any count of digits.
+priv fn fixed_text(x: f64, digits: u64) -> str {
+    if !(x < 1e21) { return number_text(x) }
+    let d = Decimal.of(x)
+    d = d.rounded(d.point + digits.to_i64())
+    let out = ""
+    let power = if d.point > 0 { d.point - 1 } else { 0 }
+    while power >= 0 {
+        out.push("${d.digit(power)}")
+        power -= 1
+    }
+    if digits > 0 { out.push(".") }
+    for i in 0..digits { out.push("${d.digit(-1 - i.to_i64())}") }
+    out
+}
+
+/// `Number.prototype.toExponential` of a number that isn't negative.
+priv fn exponential_text(x: f64, digits: u64) -> str {
+    let d = Decimal.of(x).rounded(digits.to_i64() + 1)
+    let power = if d.digits.is_empty() { 0 } else { d.point - 1 }
+    let out = "${d.digit(d.point - 1)}"
+    if digits > 0 { out.push(".") }
+    for i in 0..digits { out.push("${d.digit(d.point - 2 - i.to_i64())}") }
+    "${out}e${if power < 0 { "-" } else { "+" }}${if power < 0 { -power } else { power }}"
+}
+
+/// `Number(x.toPrecision(digits))` of a number that isn't negative.
+priv fn to_precision(x: f64, digits: u64) -> f64 {
+    let d = Decimal.of(x).rounded(digits.to_i64())
+    if d.digits.is_empty() { return 0.0 }
+    let out = "0."
+    for c in d.digits { out.push("$c") }
+    to_number("${out}e${d.point}")
+}

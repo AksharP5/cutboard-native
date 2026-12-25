@@ -21,6 +21,7 @@ const { h } = window;
 const out = process.env.REPLAY_OUT!;
 /** Such as `move`, or `element/resize`. */
 const suite = process.env.REPLAY_UPSTREAM!;
+const file = suite.split("/").at(-1);
 const only = process.env.REPLAY_CASE;
 
 /** Tools and settings that a host page forces on the editor, which this one does not have, and what React batches. */
@@ -31,10 +32,12 @@ const PATCHABLE = [
   "selectedElementIds", "previousSelectedElementIds", "selectedGroupIds", "editingGroupId", "croppingElementId", "editingFrame",
   "activeLockedId", "scrollX", "scrollY", "zoom", "gridSize", "gridStep", "gridModeEnabled", "objectsSnapModeEnabled",
   "viewModeEnabled", "zenModeEnabled", "penMode", "penDetected", "showHints", "theme", "boxSelectionMode", "inputDevice",
-  "bindingPreference", "currentItemRoundness", "currentItemBackgroundColor", "currentItemStrokeColor", "preferredSelectionTool",
-  "currentItemStickynoteStrokeColor", "currentItemStickynoteBackgroundColor", "scrollConstraints", "width", "height", "offsetLeft", "offsetTop", "activeTool",
-  "currentItemArrowType", "currentItemFontFamily", "currentItemFontSize", "currentItemStrokeVariability", "currentItemTextAlign", "currentItemEndArrowhead", "currentItemFillStyle", "currentItemOpacity", "currentItemRoughness", "currentItemStartArrowhead", "currentItemStrokeStyle", "currentItemStrokeWidthKey",
-  "viewBackgroundColor",
+  "bindingPreference", "isBindingEnabled", "isMidpointSnappingEnabled", "preferredSelectionTool", "currentItemStrokeColor",
+  "currentItemBackgroundColor", "currentItemFillStyle", "currentItemStrokeWidthKey", "currentItemStrokeStyle", "currentItemRoughness",
+  "currentItemOpacity", "currentItemRoundness", "currentItemFontFamily", "currentItemFontSize", "currentItemTextAlign",
+  "currentItemStartArrowhead", "currentItemEndArrowhead", "currentItemArrowType", "currentItemStrokeVariability",
+  "currentItemStickynoteStrokeColor", "currentItemStickynoteBackgroundColor", "viewBackgroundColor",
+  "scrollConstraints", "width", "height", "offsetLeft", "offsetTop", "activeTool",
 ] as const satisfies readonly (keyof AppState)[];
 
 const widths: Record<string, number> = existsSync(`${out}/widths.json`) ? JSON.parse(readFileSync(`${out}/widths.json`, "utf8")) : {};
@@ -118,14 +121,16 @@ const settled = () => {
   before = clocks();
 };
 
-/** Plays a step with the event the test meant, or lets the event through where there is no step for it. */
-const played = (step: { [key: string]: unknown; do: string } | null, play: () => void) => {
+/** Plays a step with the events the test meant, or lets the event through where there is no step for it. */
+const played = (step: { [key: string]: unknown; do: string } | null, play: () => void | (() => void)[]) => {
   if (nested) return play();
   catchUp();
   const waited = Math.round(Math.max(...clocks().map((now, i) => now - before[i]!)));
   nested++;
   try {
-    act(play);
+    let events: void | (() => void)[] = [];
+    act(() => { events = play(); });
+    for (const event of events ?? []) act(event);
   } finally {
     nested--;
   }
@@ -145,14 +150,14 @@ const original = { ...fireEvent };
 
 for (const [name, phase] of [["pointerDown", "down"], ["pointerMove", "move"], ["pointerUp", "up"], ["pointerCancel", "cancel"]] as const) {
   fireEvent[name] = ((target: Element, event: any = {}) => {
-    if (nested || !isCanvas(target)) return nested ? original[name](target, event) : played(null, () => original[name](target, event));
+    if (nested || !isCanvas(target)) return nested ? original[name](target, event) : played(null, () => { original[name](target, event); });
     const { clientX: x = 0, clientY: y = 0, pointerType, pointerId, button, buttons } = event;
     if (button === 2) isRightDown = phase === "down";
     const options = {
       ...(button > 0 && { button }), ...(pointerType && pointerType !== "mouse" && { device: pointerType }),
       ...(pointerId > 1 && { id: pointerId }), ...(buttons !== undefined && { buttons }), mods: modsOf(event),
     };
-    played({ do: phase, x, y, ...options }, () => (recorder ?? new Recorder()).pointerEvents(phase, x, y, options)());
+    played({ do: phase, x, y, ...options }, () => (recorder ?? new Recorder()).pointerEvents(phase, x, y, options));
     return true;
   }) as any;
 }
@@ -165,7 +170,7 @@ fireEvent.doubleClick = ((target: Element, event: any = {}) => {
   const { clientX: x = 0, clientY: y = 0 } = event;
   for (const phase of ["down", "up"] as const) {
     const options = { clicks: 2, mods: modsOf(event) };
-    played({ do: phase, x, y, ...options }, () => (recorder ?? new Recorder()).pointerEvents(phase, x, y, options)());
+    played({ do: phase, x, y, ...options }, () => (recorder ?? new Recorder()).pointerEvents(phase, x, y, options));
   }
   return true;
 }) as any;
@@ -227,6 +232,6 @@ await import(/* @vite-ignore */ `${process.cwd()}/packages/excalidraw/tests/${su
 
 afterEach(finish);
 afterAll(() => {
-  writeFileSync(`${out}/${basename(suite)}.json`, `${JSON.stringify(recorded)}\n`);
-  writeFileSync(`${out}/${basename(suite)}.missing.json`, JSON.stringify([...missing]));
+  writeFileSync(`${out}/${file}.json`, `${JSON.stringify(recorded)}\n`);
+  writeFileSync(`${out}/${file}.missing.json`, JSON.stringify([...missing]));
 });

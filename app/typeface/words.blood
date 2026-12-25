@@ -9,27 +9,58 @@ pub fn next_grapheme(text: str, offset: u64) -> u64 { if offset >= text.len() { 
 pub fn previous_grapheme(text: str, offset: u64) -> u64 { if offset == 0 { 0 } else { std.text.prev_grapheme(text, offset) } }
 
 /// Where ctrl+right goes from `offset`: the end of the word there or after it, and with `to_start`, as on Windows, on
-/// to the start of the next. A run of punctuation or symbols counts as one word. Lines end the search.
+/// to the start of the next. A run of punctuation or symbols counts as one word.
 pub fn next_word(text: str, offset: u64, to_start: bool) -> u64 {
     let at = std.num.min(offset, text.len())
-    if at < text.len() && text.byte(at) == '\n' {
-        let was_empty = at == 0 || text.byte(at - 1) == '\n'
-        at += 1
-        if was_empty || at == text.len() || text.byte(at) == '\n' { return at }
+    if next_word_in_line(text, at, to_start) is .Some(found) { return found }
+    // From the end of a line to the next, or into it when it starts with a space.
+    while line_end(text, at) < text.len() {
+        at = line_end(text, at) + 1
+        let end = line_end(text, at)
+        if at == end { return at }
+        if stops_words(char_from(text, at)) { return if to_start { skip_spaces(text, at, end) } else { at } }
+        if next_word_in_line(text, at, to_start) is .Some(found) { return found }
     }
-    let start = line_start(text, at)
-    let was_mark = false
-    let is_found = false
-    while start < text.len() && text.byte(start) != '\n' {
-        let first = char_from(text, start)
-        if is_found && !(was_mark && is_mark_or_symbol(first)) { break }
-        start = word_break(text, start, true)
-        if start <= at || is_blank(first) { continue }
-        is_found = true
-        was_mark = is_mark_or_symbol(first)
+    text.len()
+}
+
+priv fn next_word_in_line(text: str, offset: u64, to_start: bool) -> Option<u64> {
+    let end = line_end(text, offset)
+    if offset == end { return .None }
+    let runner = line_start(text, offset)
+    // With `to_start`, where punctuation after a space begins.
+    let mark: Option<u64> = .None
+    let last = char_from(text, offset)
+    while runner < end {
+        runner = word_break(text, runner, true)
+        if runner <= offset { continue }
+        last = char_from(text, previous_char(text, runner))
+        if runner == end { break }
+        let first = char_from(text, runner)
+        if is_mark_or_symbol(first) {
+            if is_alphanumeric(last) { return .Some(if to_start { skip_spaces(text, runner, end) } else { runner }) }
+            if to_start && mark is .None && is_space(last) { mark = .Some(runner) }
+            continue
+        }
+        if mark is .Some(found) { return .Some(found) }
+        if stops_words(last) { return .Some(if to_start { skip_spaces(text, runner, end) } else { runner }) }
+        if to_start && is_space(last) && stops_words(first) { return .Some(skip_spaces(text, runner, end)) }
     }
-    if to_start && is_found { while start < text.len() && is_blank(char_from(text, start)) && text.byte(start) != '\n' { start = word_break(text, start, true) } }
-    start
+    .Some(mark ?? end)
+}
+
+/// Where the spaces at `offset` end, unless nothing but spaces follows in the text.
+priv fn skip_spaces(text: str, offset: u64, end: u64) -> u64 {
+    let at = offset
+    while at < end {
+        let c = char_from(text, at)
+        if !is_space(c) && props(c).bidi() != BIDI_WS { return at }
+        let next = next_grapheme(text, at)
+        // A space with an accent.
+        if next > at + char_len(c) { return next }
+        at = next
+    }
+    if end == text.len() { offset } else { end }
 }
 
 /// Where ctrl+left goes from `offset`: the start of the word there or before it, or from the start of a line to the end
@@ -38,16 +69,24 @@ pub fn previous_word(text: str, offset: u64) -> u64 {
     let at = std.num.min(offset, text.len())
     let start = line_start(text, at)
     if start == at { return if at == 0 { 0 } else { at - 1 } }
-    let found = start
-    let was_mark = false
+    let breaks: Vec<u64> = []
     while start < at {
-        let first = char_from(text, start)
-        let is_mark = is_mark_or_symbol(first)
-        if !is_blank(first) && !(was_mark && is_mark) { found = start }
-        was_mark = is_mark
+        breaks.push(start)
         start = word_break(text, start, true)
     }
-    found
+    let mark: Option<u64> = .None
+    for i in 0..breaks.len() {
+        let runner = breaks[breaks.len() - 1 - i]
+        let first = char_from(text, runner)
+        if is_mark_or_symbol(first) {
+            if runner > breaks[0] && is_alphanumeric(char_from(text, previous_char(text, runner))) { return runner }
+            mark = .Some(runner)
+            continue
+        }
+        if mark is .Some(found) { return found }
+        if stops_words(first) { return runner }
+    }
+    breaks[0]
 }
 
 /// What a double click at `offset` selects: the word there, the run of spaces, or one mark. At the end of a line it is
@@ -69,16 +108,37 @@ priv fn line_start(text: str, offset: u64) -> u64 {
     at
 }
 
-/// Space, and characters that show nothing.
-priv fn is_blank(c: u32) -> bool {
-    if c == ' ' { return true }
+priv fn line_end(text: str, offset: u64) -> u64 {
+    let at = offset
+    while at < text.len() && text.byte(at) != '\n' { at += 1 }
+    at
+}
+
+priv fn previous_char(text: str, offset: u64) -> u64 requires offset > 0 {
+    let at = offset - 1
+    while at > 0 && text.byte(at) & 0xC0 == 0x80 { at -= 1 }
+    at
+}
+
+// What Chromium's `position_units_word.cc` tells characters apart by.
+
+@inline priv fn is_space(c: u32) -> bool { c == ' ' || c == '\t' || c == '\n' || c == 0xA0 }
+
+/// Anything that shows, and what takes two UTF-16 units.
+priv fn stops_words(c: u32) -> bool {
+    if c >= 0x10000 || c == '\n' { return true }
     let kind = props(c).gc()
-    kind == GC_ZS && c != 0x3000 || kind == GC_CF || kind == GC_CC
+    !is_space(c) && kind != GC_OTHER && kind != GC_CF && kind != GC_CC
+}
+
+priv fn is_alphanumeric(c: u32) -> bool {
+    let kind = props(c).gc()
+    c < 0x10000 && (kind == GC_LETTER || kind == GC_ND)
 }
 
 priv fn is_mark_or_symbol(c: u32) -> bool {
     let kind = props(c).gc()
-    kind == GC_PUNCTUATION || kind == GC_SYMBOL
+    c >= 0x10000 || kind == GC_PUNCTUATION || kind == GC_SYMBOL
 }
 
 /// Scripts written without spaces, whose words only a dictionary could tell apart. A run of one counts as a word.

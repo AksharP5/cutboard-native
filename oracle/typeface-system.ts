@@ -9,7 +9,7 @@ const root = resolve(import.meta.dir, "..");
 type Group = { font: string; cases: [string, unknown][] };
 const groups: Group[] = JSON.parse(readFileSync(join(root, "app/typeface/fixtures/shaping.json"), "utf8"));
 // One font for each script, so there is no choice to make.
-const fonts = groups.filter(group => !/Naskh|Nastaliq|Serif/.test(group.font));
+const fonts = groups.filter(group => !/Naskh|Nastaliq|Serif|-bare/.test(group.font));
 // Browsers differ in the box they draw for a code point that isn't a character.
 const wordsOf = (group: Group) => group.cases.map(c => c[0]).filter(word => !/\p{Cn}/u.test(word));
 const latin = ["Hello", "AVA", "12", "(ok)", "x"];
