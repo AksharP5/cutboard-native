@@ -13,12 +13,15 @@ pub linear struct Desk {
     time: Time
     /// Buttons held, for the wheel events, which don't say.
     buttons: u32
-    path: Option<str>
+    title: str
     /// What each open file dialog is for.
-    dialogs: Vec<(u32, DialogFor)>
+    dialogs: Vec<(u32, Asked)>
+    /// Where file dialogs start: the folder of the last one.
+    folder: str
+    cursors: Cursors
+    /// What takes long and is to be done beside the window.
+    jobs: Vec<Job>
 }
-
-priv enum DialogFor { Open, SaveAs }
 
 /// `Editor`'s clock: milliseconds since 1970 that never go back.
 @derive(Copy)
@@ -48,19 +51,25 @@ pub fn Desk.open(move window: platform.Window) -> Desk needs { std.sys.Fs, std.s
     interface.display_width = window.display_width()
     interface.parts.is_system_dark = platform.system_theme() is .Dark
     let e = editor.Editor.new(move scene, move state, move fonts)
-    Desk {
+    let desk = Desk {
         window: move window, editor: move e, chrome: move interface, cursor: .Auto, is_typing: false, images: render.ImageCache.new(), view: move view
-        time, buttons: 0, path: .None, dialogs: []
+        time, buttons: 0, title: "", dialogs: [], folder: platform.documents_dir() ?? "", cursors: Cursors {}, jobs: []
     }
+    desk.set_time_zone()
+    desk
 }
 
-priv fn open_fonts() -> typeface.Fonts needs { std.sys.Fs, platform.Sdl } fails { platform.Error } {
+fn font_path() -> str needs { std.sys.Fs, platform.Sdl } {
     let beside = "${platform.resource_dir()}/assets/fonts/bundled.ttc"
-    let path = if (try std.sys.Fs.exists(beside)).ok() ?? false { beside } else { "assets/fonts/bundled.ttc" }
+    if (try std.sys.Fs.exists(beside)).ok() ?? false { beside } else { "assets/fonts/bundled.ttc" }
+}
+
+fn open_fonts() -> typeface.Fonts needs { std.sys.Fs, platform.Sdl } fails { platform.Error } {
+    let path = font_path()
     try { typeface.Fonts.open(path)? } catch { e => fail platform.Error { action: "open the fonts at $path", reason: "$e" } }
 }
 
-priv fn entropy() -> u64 needs { std.sys.Random, std.sys.Clock } {
+fn entropy() -> u64 needs { std.sys.Random, std.sys.Clock } {
     let bytes = std.sys.Random.bytes(8) catch { _ => return std.sys.Clock.wall().ns.to_u64() }
     std.bytes.load_u64_le(bytes, 0)
 }
@@ -70,7 +79,7 @@ priv fn entropy() -> u64 needs { std.sys.Random, std.sys.Clock } {
 pub enum Next { Wait, Frame, Quit }
 
 /// Handles every event that is waiting, starting with `first`, and shows the result.
-pub fn Desk.turn(mut d: Desk, mut app: platform.App, move first: Option<platform.Event>) -> Next needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, platform.Sdl, typeface.SystemFonts } fails { platform.Error } {
+pub fn Desk.turn(mut d: Desk, mut app: platform.App, move first: Option<platform.Event>) -> Next needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, platform.Sdl, typeface.SystemFonts } fails { platform.Error } {
     let next = move first
     while move next is .Some(event) {
         if !d.handle(mut app, event)? { return .Quit }
@@ -83,7 +92,7 @@ pub fn Desk.turn(mut d: Desk, mut app: platform.App, move first: Option<platform
 
 /// Opens installed fonts for what was just shown and the bundled ones lack: emojis and other scripts. True when any
 /// of it looks different now.
-priv fn Desk.find_fonts(mut d: Desk) -> bool needs { std.sys.Fs, typeface.SystemFonts } {
+priv fn Desk.find_fonts(mut d: Desk) -> bool needs { std.sys.Fs, std.tasks.Tasks, typeface.SystemFonts } {
     let has_drawing = d.editor.fonts.load_missing()
     if has_drawing { d.view.fonts_changed() }
     let has_interface = d.chrome.fonts.load_missing()
@@ -101,6 +110,9 @@ pub fn Desk.close(move d: Desk) needs { platform.Sdl } {
     window.close()
 }
 
+/// Names and dates are in local time. The offset changes in spring and autumn, and with a traveller.
+priv fn Desk.set_time_zone(mut d: Desk) needs { std.sys.Clock } { d.editor.ui.utc_offset = (std.sys.Clock.zone_offset(std.sys.Clock.wall()) catch { _ => 0 }).to_f64() }
+
 /// Tells the editor how large the window is.
 pub fn Desk.fit_window(mut d: Desk, mut app: platform.App) needs { platform.Sdl } fails { platform.Error } {
     let size = d.window.metrics()
@@ -111,7 +123,7 @@ pub fn Desk.fit_window(mut d: Desk, mut app: platform.App) needs { platform.Sdl 
 }
 
 /// False when the window should close.
-pub fn Desk.handle(mut d: Desk, mut app: platform.App, move event: platform.Event) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, platform.Sdl } fails { platform.Error } {
+pub fn Desk.handle(mut d: Desk, mut app: platform.App, move event: platform.Event) -> bool needs { std.sys.Clock, platform.Sdl } fails { platform.Error } {
     match move event {
         .Quit | .CloseRequest { .. } => return false
         .Resize { .. } => d.fit_window(mut app)?
@@ -120,7 +132,10 @@ pub fn Desk.handle(mut d: Desk, mut app: platform.App, move event: platform.Even
             d.window.restore_layers()?
             d.view.lose_layers()
         }
-        .Focus { gained, .. } => d.send(mut app, .Focus { gained })
+        .Focus { gained, .. } => {
+            d.set_time_zone()
+            d.send(mut app, .Focus { gained })
+        }
         .Pointer(p) => {
             d.buttons = p.buttons
             if pointer_of(p, app.samples()) is .Some(pointer) { d.send(mut app, .Pointer(move pointer)) }
@@ -128,17 +143,18 @@ pub fn Desk.handle(mut d: Desk, mut app: platform.App, move event: platform.Even
         .PointerLeave { .. } => d.send(mut app, .PointerLeave)
         .Wheel(w) => d.send(mut app, .Wheel(wheel_of(w, d.buttons)))
         .Pinch(p) => d.send(mut app, .Pinch(pinch_of(p)))
-        .Key(k) => { if !d.shortcut(mut app, k) { d.send(mut app, .Key(key_of(k))) } }
+        .Key(k) => d.send(mut app, .Key(key_of(k)))
         .Text { text, .. } => d.send(mut app, .Text { text })
         .Compose(c) => d.send(mut app, .Compose(composition_of(c)))
         .DragOver { x, y, .. } => d.send(mut app, .DragOver { x, y })
         .DragLeave { .. } => d.send(mut app, .DragLeave)
-        .Drop(drop) => { if drop.files.len() > 0 { d.open_file(drop.files[0]) } }
+        .Drop(drop) => d.on_drop(mut app, move drop)
+        .OpenFile { path } => d.jobs.push(.Open { path })
         .Theme(theme) => {
             d.chrome.parts.is_system_dark = theme is .Dark
             d.chrome.invalidate()
         }
-        .Dialog(answer) => d.on_dialog(answer)
+        .Dialog(answer) => d.on_dialog(mut app, move answer)
         .Timer { id } => { if id == NEXT_FRAME { d.tick(mut app) } }
         _ => {}
     }
@@ -169,8 +185,10 @@ pub fn Desk.show(mut d: Desk, mut app: platform.App) -> bool needs { std.tasks.T
     let asked = d.chrome.frame(mut d.editor, d.time.now())
     for request in move asked { d.fulfil(mut app, move request) }
     d.view.show(mut d.window, mut d.editor, mut d.chrome, mut d.images, d.time.now())?
-    app.set_cursor(if d.chrome.cursor() is .Some(c) { interface_cursor(c) } else { system_cursor(d.cursor) })
+    let cursor = if d.chrome.cursor() is .Some(c) { interface_cursor(c) } else { d.cursors.get(mut app, d.cursor, d.window.metrics().scale, mut d.editor.fonts) }
+    if cursor != app.current_cursor() { app.set_cursor(cursor) }
     d.follow_caret()
+    d.name_window()
     app.clear_timer(NEXT_FRAME)
     if d.editor.is_animating() { return true }
     let due = std.num.min(d.editor.next_deadline() ?? std.f64.INFINITY, d.chrome.next_wake() ?? std.f64.INFINITY)

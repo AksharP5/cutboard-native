@@ -5,6 +5,7 @@
 import React from "react";
 import { vi } from "vitest";
 import { reseed, setDateTimeForTests } from "@excalidraw/common";
+import { isElementLink } from "@excalidraw/element";
 import { CaptureUpdateAction } from "@excalidraw/history";
 import type { ExcalidrawElement } from "@excalidraw/element/types";
 
@@ -13,7 +14,7 @@ import english from "../../locales/en.json";
 import { act, fireEvent, GlobalTestState, render, unmountComponent } from "../test-utils";
 
 import type { ActionName } from "../../actions/types";
-import type { AppState, ToolType } from "../../types";
+import type { AppState, ExcalidrawProps, ToolType } from "../../types";
 
 const { h } = window;
 
@@ -39,12 +40,14 @@ type Record_ = { [key: string]: Json };
 type Snapshot = { elements: { [id: string]: Record_ }; order: string[]; state: Record_; undo: number; redo: number };
 
 export type Setup = { elements?: readonly ExcalidrawElement[]; state?: Partial<AppState> };
-/** `watch` adds to the state that is compared; `app/editor/replay_panel_tests.blood` knows the keys. */
+/** `watch` adds to the state that is compared; `app/editor/replay_panel_tests.blood` and `outside_tests.blood` know the keys. */
 export type Case = {
   name: string;
   setup?: Setup | (() => Setup);
   script: (r: Recorder) => Promise<void>;
   watch?: (r: Recorder) => { [key: string]: unknown };
+  /** The script plays with files, the clipboard and the network; see `outside.ts`. */
+  inWorld?: boolean;
 };
 
 /** Not compared: random, or a clock. */
@@ -92,6 +95,8 @@ export class Recorder {
   private seeded = new Set<string>();
   private buttons = new Map<number, number>();
   private clicks = 1;
+  /** What the current step gave to the outside: the clipboard, files, addresses. */
+  readonly out: unknown[] = [];
 
   get h() { return h; }
   get canvas() { return GlobalTestState.interactiveCanvas; }
@@ -222,9 +227,13 @@ export class Recorder {
     if (Object.keys(state).length) entry.state = state;
     if (now.undo !== this.last.undo) entry.undo = now.undo;
     if (now.redo !== this.last.redo) entry.redo = now.redo;
+    if (this.out.length) entry.out = this.rename(this.out.splice(0));
     this.last = now;
     this.after.push(entry);
   }
+
+  /** Waits for work that a step started. */
+  settle?: () => Promise<void>;
 
   /** Lets time pass, does something to the app, and writes both down. The way to add a kind of step. Each of several
    * plays is an event of its own, which sees what the one before did to the state. */
@@ -235,6 +244,7 @@ export class Recorder {
     if (document.activeElement === document.body) document.querySelector<HTMLElement>(".excalidraw-container")?.focus();
     for (const play of plays) act(play);
     await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    await this.settle?.();
     this.write(step);
   }
 
@@ -414,12 +424,19 @@ export const codeOf = (key: string) => {
 
 const START = Date.UTC(2026, 0, 1);
 
+/** `onLinkOpen` of `excalidraw-app`: goes to the element a link points at. */
+const goToElement: ExcalidrawProps["onLinkOpen"] = (element, event) => {
+  if (!element.link || !isElementLink(element.link)) return;
+  event.preventDefault();
+  h.app.viewport.setViewport({ target: element.link, fit: "scale-down", animation: true });
+};
+
 /** Runs one case in a fresh editor. */
-export async function record({ name, setup, script, watch }: Case) {
+export async function record({ name, setup, script, watch, inWorld }: Case) {
   localStorage.clear();
   reseed(7);
-  setDateTimeForTests("202601010000");
-  await render(<Excalidraw handleKeyboardGlobally />);
+  setDateTimeForTests("2026-01-01-0000");
+  await render(<Excalidraw handleKeyboardGlobally onLinkOpen={goToElement} />);
   const container = document.querySelector<HTMLElement>(".excalidraw-container") ?? document.querySelector<HTMLElement>(".excalidraw")!;
   container.getBoundingClientRect = () => ({ x: 0, y: 0, left: 0, top: 0, right: WIDTH, bottom: HEIGHT, width: WIDTH, height: HEIGHT, toJSON() {} }) as DOMRect;
   vi.useFakeTimers({ now: START, toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date", "performance", "requestAnimationFrame", "cancelAnimationFrame"] });
@@ -441,6 +458,7 @@ export async function record({ name, setup, script, watch }: Case) {
     await script(recorder);
     return {
       name,
+      inWorld: Boolean(inWorld),
       formFactor: h.app.editorInterface.formFactor,
       elements: initial,
       state: recorder.patch(state),

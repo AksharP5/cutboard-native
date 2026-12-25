@@ -1,0 +1,211 @@
+/// Draws requirement diagrams. Port of Pele's `diagrams/requirement/graph.ts` and `render.ts`.
+namespace mermaid
+
+const REQUIREMENT_PAD_X: f64 = 14.0
+const REQUIREMENT_PAD_Y: f64 = 10.0
+const FIELD_GAP: f64 = 2.0
+const FIELD_COLUMN_GAP: f64 = 12.0
+const REQUIREMENT_LOOP: f64 = 26.0
+const CONTAINS_RADIUS: f64 = 6.0
+
+struct RequirementRow { key: Label, value: Label, height: f64 }
+
+struct RequirementView { style: ResolvedStyle, kind: Label, name: Label, rows: Vec<RequirementRow>, key_width: f64, head_height: f64, w: f64, h: f64 }
+
+/// Adds bold or italic to a whole label after its markdown is read, since the marks for emphasis only toggle styles that a label doesn't start
+/// with.
+priv fn restyled(label: Label, bits: u8, face: Face) -> Label needs { Widths } {
+    let out = label.clone()
+    if bits == 0 || label.lines.is_empty() { return out }
+    out.width = 0.0
+    for i in 0..out.lines.len() {
+        let total: f64 = 0.0
+        for j in 0..out.lines[i].len() {
+            let style = out.lines[i][j].style | bits
+            let width = text_width(out.lines[i][j].text, out.size, style, face)
+            out.lines[i][j].style = style
+            out.lines[i][j].width = width
+            total += width
+        }
+        out.widths[i] = total
+        if total > out.width { out.width = total }
+    }
+    out
+}
+
+/// Its lines start at `x`, and the first one's box starts at `top`.
+priv fn start_text(label: Label, x: f64, top: f64, attrs: str) -> str {
+    let shared = shared_style(label)
+    let body = ""
+    for i in 0..label.lines.len() {
+        let place = " x=\"${num(x)}\" y=\"${num(top + label.line_middle(i) + label.size * 0.35)}\""
+        for span in label.lines[i] {
+            if span.text.is_empty() { continue }
+            body.push("<tspan$place${span_style(span.style & (255 - shared))}>${esc(span.text)}</tspan>")
+            place = ""
+        }
+    }
+    if body.is_empty() { "" } else { "<text${text_style(attrs, shared)} text-anchor=\"start\" xml:space=\"preserve\">$body</text>" }
+}
+
+/// The mark of containment: a circled plus whose rim touches the end of the line, on the side away from the node.
+priv fn contains_marker(p: EdgePath) -> str {
+    let r = CONTAINS_RADIUS
+    let (dx, dy) = (p.sdx, p.sdy)
+    let cx = p.sx - dx * r
+    let cy = p.sy - dy * r
+    let plus = "M${xy(cx - dx * r, cy - dy * r)}L${xy(cx + dx * r, cy + dy * r)}M${xy(cx + dy * r, cy - dx * r)}L${xy(cx - dy * r, cy + dx * r)}"
+    "<circle class=\"pele-marker\" cx=\"${num(cx)}\" cy=\"${num(cy)}\" r=\"6\"/><path class=\"pele-marker\" d=\"$plus\"/>"
+}
+
+/// An open arrowhead at the end of the line.
+priv fn open_arrow(p: EdgePath) -> str {
+    let (dx, dy) = (p.edx, p.edy)
+    let bx = p.ex - dx * 9.0
+    let by = p.ey - dy * 9.0
+    "<path class=\"pele-marker\" d=\"M${xy(bx - dy * 4.5, by + dx * 4.5)}L${xy(p.ex, p.ey)}L${xy(bx + dy * 4.5, by - dx * 4.5)}\" stroke-linejoin=\"round\"/>"
+}
+
+priv fn view_requirement(node: RequirementNode, look: Look, small: f64) -> RequirementView needs { Widths } {
+    let style = resolve_style(node.styles)
+    let base = (if style.bold { STYLE_BOLD } else { 0 }) | (if style.italic { STYLE_ITALIC } else { 0 })
+    let body_size = style.font_size ?? small
+    let face = look.face
+    let kind = restyled(layout_label("«${if node.element { "Element" } else { node.kind }}»", false, face, body_size, 4000.0), base, face)
+    let name = restyled(layout_label(node.name, true, face, style.font_size ?? look.size, 280.0), base | STYLE_BOLD, face)
+    let rows: Vec<RequirementRow> = []
+    let key_width: f64 = 0.0
+    let value_width: f64 = 0.0
+    let body_height: f64 = 0.0
+    for (label, text) in node.fields {
+        if text.is_empty() { continue }
+        let key = restyled(layout_label(label, false, face, body_size, 4000.0), base, face)
+        let value = restyled(layout_label(text, true, face, body_size, 240.0), base, face)
+        let height = geo.js.max(key.height, value.height)
+        key_width = geo.js.max(key_width, key.width)
+        value_width = geo.js.max(value_width, value.width)
+        body_height += height + FIELD_GAP
+        rows.push(RequirementRow { key, value, height })
+    }
+    if !rows.is_empty() { body_height += 2.0 * REQUIREMENT_PAD_Y - FIELD_GAP }
+    let head_height = 2.0 * REQUIREMENT_PAD_Y + kind.height + name.height
+    let table = if rows.is_empty() { 0.0 } else { key_width + FIELD_COLUMN_GAP + value_width + 2.0 * REQUIREMENT_PAD_X }
+    let w = geo.js.max(geo.js.max(120.0, geo.js.max(kind.width, name.width) + 2.0 * REQUIREMENT_PAD_X), table)
+    RequirementView { style, kind, name, rows, key_width, head_height, w, h: head_height + body_height }
+}
+
+fn RequirementView.svg(v: RequirementView, node: RequirementNode, c: CNode) -> str {
+    let color = ink_fill(v.style)
+    let muted = color_or(color, " fill=\"var(--_m)\"")
+    let text = v.style.text
+    let left = -v.w / 2.0
+    let top = -v.h / 2.0
+    let body = "<rect x=\"${num(left)}\" y=\"${num(top)}\" width=\"${num(v.w)}\" height=\"${num(v.h)}\" fill=\"var(--_s)\" stroke=\"var(--_b)\"${rounded(v.style.shape)}/>"
+    body.push(label_svg(v.kind, 0.0, top + REQUIREMENT_PAD_Y + v.kind.height / 2.0, " class=\"pele-stereotype\" font-size=\"${number_text(v.kind.size)}\"$muted$text"))
+    body.push(label_svg(v.name, 0.0, top + REQUIREMENT_PAD_Y + v.kind.height + v.name.height / 2.0, " class=\"pele-label\" font-size=\"${number_text(v.name.size)}\" font-weight=\"var(--_hw)\"$color$text"))
+    if !v.rows.is_empty() {
+        let divider = top + v.head_height
+        body.push("<path class=\"pele-divider\" d=\"M${xy(left, divider)}H${num(-left)}\" stroke=\"var(--_b)\"${v.style.line}/><g class=\"pele-fields\" font-size=\"${number_text(v.rows[0].key.size)}\">")
+        let y = divider + REQUIREMENT_PAD_Y
+        for row in v.rows {
+            body.push(start_text(row.key, left + REQUIREMENT_PAD_X, y, " class=\"pele-field\"$muted$text"))
+            body.push(start_text(row.value, left + REQUIREMENT_PAD_X + v.key_width + FIELD_COLUMN_GAP, y, " class=\"pele-value\"$color$text"))
+            y += row.height + FIELD_GAP
+        }
+        body.push("</g>")
+    }
+    let classes = class_names(rx("^default\\s?").replace_all(join(node.classes, " "), ""))
+    "<g class=\"pele-node ${if node.element { "pele-element" } else { "pele-requirement" }}$classes\" data-id=\"${esc_text(node.name)}\" transform=\"translate(${xy(c.x, c.y)})\">$body</g>"
+}
+
+/// The `k`th loop of a node to itself, out of the side that lies across the flow. Also places its label.
+priv fn requirement_loop(view: RequirementView, c: CNode, k: f64, sideways: bool, trim: f64, mut edge: CEdge) -> EdgePath {
+    let spread = geo.js.min((if sideways { view.w } else { view.h }) / 2.0 - 4.0, 12.0 + k * 6.0)
+    let reach = REQUIREMENT_LOOP + k * 8.0
+    // A cubic whose control points are this far out peaks at `reach`.
+    let pull = reach / 0.75
+    if sideways {
+        let y = c.y + view.h / 2.0
+        edge.label_x = c.x
+        edge.label_y = y + reach + 4.0 + edge.label_h / 2.0
+        let d = "M${xy(c.x - spread, y + trim)}C${xy(c.x - spread, y + pull)} ${xy(c.x + spread, y + pull)} ${xy(c.x + spread, y + 0.0)}"
+        return EdgePath { d, sx: c.x - spread, sy: y, sdx: 0.0, sdy: -1.0, ex: c.x + spread, ey: y, edx: 0.0, edy: -1.0 }
+    }
+    let x = c.x + view.w / 2.0
+    edge.label_x = x + reach + 4.0 + edge.label_w / 2.0
+    edge.label_y = c.y
+    let d = "M${xy(x + trim, c.y - spread)}C${xy(x + pull, c.y - spread)} ${xy(x + pull, c.y + spread)} ${xy(x + 0.0, c.y + spread)}"
+    EdgePath { d, sx: x, sy: c.y - spread, sdx: -1.0, sdy: 0.0, ex: x, ey: c.y + spread, edx: -1.0, edy: 0.0 }
+}
+
+fn render_requirement(db: RequirementDb, look: Look) -> Drawing needs { Widths } {
+    let small = geo.js.round(look.size * 0.875)
+    let root = direction(db.dir)
+    let sideways = root.is_sideways()
+    // Requirements first, then elements, as Mermaid orders them.
+    let listed: Vec<RequirementNode> = []
+    for element in [false, true] { for node in db.nodes { if node.element == element { listed.push(node.clone()) } } }
+    let views: Vec<RequirementView> = []
+    let nodes: Vec<CNode> = []
+    let sizes: Vec<(f64, f64)> = []
+    // A requirement and an element may share a name. Relationships then go to the requirement.
+    let index: Map<str, u64> = Map.new()
+    for i in 0..listed.len() {
+        let view = view_requirement(listed[i], look, small)
+        if !index.contains(listed[i].name) { index.insert(listed[i].name.clone(), i) }
+        nodes.push(CNode { w: view.w, h: view.h, seq: i.to_f64() })
+        sizes.push((view.w, view.h))
+        views.push(view)
+    }
+
+    let edges: Vec<CEdge> = []
+    let labels: Vec<Label> = []
+    let drawn: Vec<u64> = []
+    for k in 0..db.relations.len() {
+        let src = index.lookup(db.relations[k].from) ?? NONE
+        let dst = index.lookup(db.relations[k].to) ?? NONE
+        if src == NONE || dst == NONE { continue }
+        let label = layout_label("«${db.relations[k].kind}»", false, look.face, small, 4000.0)
+        if src == dst {
+            // A loop sits beside its node, across the flow, and the node's box grows to hold it.
+            if sideways { nodes[src].h += 2.0 * (REQUIREMENT_LOOP + label.height + 8.0) } else { nodes[src].w += 2.0 * (REQUIREMENT_LOOP + label.width + 12.0) }
+        }
+        edges.push(CEdge { src, dst, label_w: label.width + 12.0, label_h: label.height + 4.0 })
+        labels.push(label)
+        drawn.push(k)
+    }
+    let layout = compound_layout(mut nodes, mut edges, root, LayeredOptions { node_sep: 40.0, edge_sep: 16.0, rank_sep: 56.0, port_sep: 20.0 })
+    spread_ends(mut edges, nodes, sizes, 28.0)
+
+    let title = title_label(db.title, look.face, look.size, 4000.0)
+    let title_h = if title.height > 0.0 { title.height + 12.0 } else { 0.0 }
+    let inner = geo.js.max(layout.width, title.width)
+    shift_layout(mut nodes, mut edges, PAD + (inner - layout.width) / 2.0, PAD + title_h)
+
+    let nodes_out = ""
+    for i in 0..listed.len() { nodes_out.push(views[i].svg(listed[i], nodes[i])) }
+    let edges_out = ""
+    let labels_out = ""
+    let loops: Vec<f64> = std.Vec.filled(nodes.len(), 0.0)
+    for i in 0..edges.len() {
+        let relation = db.relations[drawn[i]]
+        let id = "${relation.from}-${relation.to}-${drawn[i]}"
+        let contains = relation.kind == "contains"
+        let trim = if contains { 2.0 * CONTAINS_RADIUS } else { 0.0 }
+        let src = edges[i].src
+        let path = if src == edges[i].dst {
+            loops[src] += 1.0
+            requirement_loop(views[src], nodes[src], loops[src] - 1.0, sideways, trim, mut edges[i])
+        } else {
+            route_path(edges[i].route, "", trim, 0.0, own_reach(trim), 0.0)
+        }
+        edges_out.push("<g class=\"pele-edge pele-relationship-${if contains { "contains" } else { "arrow" }}\" data-id=\"${esc_text(id)}\"><path d=\"${path.d}\"${if contains { "" } else { " stroke-dasharray=\"5 4\"" }}/>${if contains { contains_marker(path) } else { open_arrow(path) }}</g>")
+        labels_out.push(edge_label_svg(id, labels[i], edges[i].label_x, edges[i].label_y, ""))
+    }
+    let width = std.f64.ceil(inner + 2.0 * PAD)
+    let content = cat([
+        top_title(title, width), group_svg("class=\"pele-edges\" fill=\"none\" stroke=\"var(--_l)\" stroke-linecap=\"round\"", edges_out)
+        group_svg("class=\"pele-edge-labels\" font-size=\"${number_text(small)}\" fill=\"var(--_m)\"", labels_out), "<g class=\"pele-nodes\">$nodes_out</g>"
+    ])
+    svg_document("requirement", width, std.f64.ceil(layout.height + title_h + 2.0 * PAD), look, db.acc, content)
+}
