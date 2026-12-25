@@ -1,0 +1,106 @@
+namespace sketch
+
+/// Counts how much more often each line and curve is drawn in one direction than in the other.
+priv fn count_bends(mut bends: Map<str, i64>, path: geo.Path) {
+    let start = geo.Point.ZERO
+    let last = geo.Point.ZERO
+    for seg in path.segs {
+        let (to, via) = match seg {
+            .Move(p) => {
+                start = p
+                last = p
+                continue
+            }
+            .Line(p) => (p, "")
+            .Quad { c, p } => (p, "${c.x} ${c.y}")
+            .Close => (start, "")
+            .Cubic { p, .. } => (p, "cubic")
+        }
+        if to != last || via != "" {
+            let there = "${last.x} ${last.y} $via ${to.x} ${to.y}"
+            let back = "${to.x} ${to.y} $via ${last.x} ${last.y}"
+            if bends.lookup(back) is .Some(n) { bends.insert(back, n - 1) } else { bends.insert(there.clone(), (bends.lookup(there) ?? 0) + 1) }
+        }
+        last = to
+    }
+}
+
+/// Whether filling all of `pieces` at once winds around every point as often as `path` does.
+priv fn winds_the_same(pieces: [geo.Path], path: geo.Path) -> bool {
+    let bends: Map<str, i64> = Map.new()
+    for piece in pieces { count_bends(mut bends, piece) }
+    let backwards = geo.Path.new()
+    let start = geo.Point.ZERO
+    let last = geo.Point.ZERO
+    for seg in path.segs {
+        match seg {
+            .Move(p) => {
+                start = p
+                last = p
+            }
+            .Line(p) => {
+                backwards.segs.push(.Move(p))
+                backwards.segs.push(.Line(last))
+                last = p
+            }
+            .Quad { c, p } => {
+                backwards.segs.push(.Move(p))
+                backwards.segs.push(.Quad { c, p: last })
+                last = p
+            }
+            _ => {
+                backwards.segs.push(.Move(start))
+                backwards.segs.push(.Line(last))
+                last = start
+            }
+        }
+    }
+    count_bends(mut bends, backwards)
+    bends.values_view().all({ n => n == 0 })
+}
+
+test "a stroke followed sample by sample has the ink of its whole outline" {
+    provide { std.sys.SystemFs } {
+        let source = fixture("freedraw")?
+        let doc = std.json.Doc.parse(source)?
+        let root = doc.root()
+        let cut: u64 = 0
+        for i in 0..root.len() {
+            let c = item(root, i)?
+            // Long enough to be cut: there and back again, each time a little further along.
+            let once = flat_pairs(number_list(c, "points"))
+            if once.is_empty() { continue }
+            let given = number_list(c, "pressures")
+            let points: Vec<geo.Point> = []
+            let pressures: Vec<f64> = []
+            for round in 0..6 {
+                for p in once { points.push(geo.pt(p.x + round.to_f64() * 3.7, p.y - round.to_f64() * 1.9)) }
+                pressures.append_copy(given)
+            }
+            let f = Freedraw {
+                stroke_width: num(c, "strokeWidth", 1.0)
+                constant: flag(c, "constant", false)
+                streamline: num(c, "streamline", 0.5)
+                simulate_pressure: flag(c, "simulatePressure", true)
+            }
+            let ink = FreedrawInk.new(f)
+            let pieces: Vec<geo.Path> = []
+            let count: u64 = 0
+            while count < points.len() {
+                count = std.num.min(count + 1 + (count * 7 + i) % 5, points.len())
+                let change = ink.follow(points[0..count], pressures)
+                pieces.truncate(change.kept)
+                for piece in change.pieces { pieces.push(piece.clone()) }
+                if count % 3 != 0 && count < points.len() { continue }
+                let whole = freedraw_path(freedraw_outline_points(points[0..count], pressures, f))
+                std.test.assert_eq("stroke $i after $count samples", winds_the_same(pieces, whole), true)
+            }
+            if pieces.len() > 2 { cut += 1 }
+            assert ink.follow(points, pressures).pieces.is_empty()
+            points[points.len() / 2].x += 1.0
+            let changed = ink.follow(points, pressures)
+            assert changed.kept == 0 && winds_the_same(changed.pieces, freedraw_path(freedraw_outline_points(points, pressures, f)))
+        }
+        assert cut > root.len() / 4
+    }
+}

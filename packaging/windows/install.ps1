@@ -29,6 +29,10 @@ foreach ($type in @(@('.excalidraw', 'Cutboard.Drawing', 'Excalidraw drawing', '
     Set-Key "$classes\$extension" $mime 'Content Type'
     Set-Key "$classes\$extension\OpenWithProgids" '' $id
 }
+# Links to elements, and those of the libraries website.
+Set-Key "$classes\cutboard-native" 'URL:Cutboard'
+Set-Key "$classes\cutboard-native" '' 'URL Protocol'
+Set-Key "$classes\cutboard-native\shell\open\command" "`"$exe`" `"%1`""
 
 $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut("$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Cutboard.lnk")
 $shortcut.TargetPath = $exe

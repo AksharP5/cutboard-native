@@ -50,7 +50,7 @@ priv fn get_arrowhead_corner(e: model.Element, end: model.ArrowEnd) -> Option<Co
         prev_length -= rounding
     }
     let dot = (tip.x - corner.x) * (corner.x - prev.x) + (tip.y - corner.y) * (corner.y - prev.y)
-    .Some(Corner { length, prev_length, turn: std.f64.acos(geo.clamp(dot / (length * prev_length), -1.0, 1.0)) })
+    .Some(Corner { length, prev_length, turn: geo.js.acos(geo.clamp(dot / (length * prev_length), -1.0, 1.0)) })
 }
 
 /// The size up to which an arrowhead longer than the last segment keeps its sides `clearance` away from the
@@ -167,11 +167,11 @@ pub fn get_arrowhead_points(
     let t = 0.3
     let u = 1.0 - t
     let near = geo.pt(
-        u * u * u * to.x + 3.0 * t * (u * u) * c2.x + 3.0 * (t * t) * (1.0 - t) * c1.x + from.x * (t * t * t),
-        u * u * u * to.y + 3.0 * t * (u * u) * c2.y + 3.0 * (t * t) * (1.0 - t) * c1.y + from.y * (t * t * t)
+        std.f64.pow(u, 3.0) * to.x + 3.0 * t * (u * u) * c2.x + 3.0 * (t * t) * (1.0 - t) * c1.x + from.x * std.f64.pow(t, 3.0),
+        std.f64.pow(u, 3.0) * to.y + 3.0 * t * (u * u) * c2.y + 3.0 * (t * t) * (1.0 - t) * c1.y + from.y * std.f64.pow(t, 3.0)
     )
     let end_point = if end is .Start { from } else { to }
-    let distance = std.f64.hypot(end_point.x - near.x, end_point.y - near.y)
+    let distance = geo.js.hypot(end_point.x - near.x, end_point.y - near.y)
     let nx = (end_point.x - near.x) / distance
     let ny = (end_point.y - near.y) / distance
 
@@ -179,7 +179,7 @@ pub fn get_arrowhead_points(
     let n = e.points.len()
     let last = e.points[if end is .End { n - 1 } else { 0u64 }]
     let previous = if n < 2 { geo.Point.ZERO } else if end is .End { e.points[n - 2] } else { e.points[1] }
-    let length = std.f64.hypot(last.x - previous.x, last.y - previous.y)
+    let length = geo.js.hypot(last.x - previous.x, last.y - previous.y)
     let size = get_arrowhead_size(arrowhead)
     let min_size = geo.js.min(size, length * (if arrowhead is .Diamond | .DiamondOutline { 0.25 } else { 0.5 }))
     if min_size < size {
@@ -189,7 +189,7 @@ pub fn get_arrowhead_points(
     let tip = geo.pt(end_point.x - nx * min_size * offset_multiplier, end_point.y - ny * min_size * offset_multiplier)
     let back = geo.pt(tip.x - nx * min_size, tip.y - ny * min_size)
     if arrowhead is .Circle | .CircleOutline {
-        return .Some(ArrowheadPoints { tip, diameter: std.f64.hypot(back.y - tip.y, back.x - tip.x) + e.stroke_width - 2.0 })
+        return .Some(ArrowheadPoints { tip, diameter: geo.js.hypot(back.y - tip.y, back.x - tip.x) + e.stroke_width - 2.0 })
     }
     let angle = geo.degrees_to_radians(get_arrowhead_angle(arrowhead, min_size))
     if arrowhead is .CardinalityMany | .CardinalityOneOrMany {

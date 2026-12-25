@@ -58,17 +58,20 @@ pub fn LaserPointer.add_point(mut p: LaserPointer, point: LaserPoint) {
     }
     let tail = p.tail.len()
     let last = if tail > 0 { p.tail[tail - 1] } else { p.stable[p.stable.len() - 1] }
-    let next = point
-    if p.options.streamline > 0.0 {
-        let t = 1.0 - p.options.streamline
-        next = LaserPoint { x: last.x + (point.x - last.x) * t, y: last.y + (point.y - last.y) * t, r: last.r + (point.r - last.r) * t }
-    }
+    let next = streamlined(last, point, p.options.streamline)
     p.tail.push(next)
     if tail == 0 { return }
     // `runLength` counts the last step twice.
     let step = laser_distance(last, next)
     p.tail_length = p.tail_length + step
     if p.tail_length + step > MAX_TAIL_LENGTH { p.stabilize_tail() }
+}
+
+/// Where the centre line goes on to from `last` when the pointer is at `point`.
+priv fn streamlined(last: LaserPoint, point: LaserPoint, streamline: f64) -> LaserPoint {
+    if !(streamline > 0.0) { return point }
+    let t = 1.0 - streamline
+    LaserPoint { x: last.x + (point.x - last.x) * t, y: last.y + (point.y - last.y) * t, r: last.r + (point.r - last.r) * t }
 }
 
 /// `close`.
@@ -138,12 +141,6 @@ priv fn douglas_peucker(count: u64, epsilon: f64, at: u64 -> geo.Point from { at
     kept
 }
 
-/// `easeOut`.
-priv fn ease_out(k: f64) -> f64 {
-    let rest = (1.0 - k) * (1.0 - k)
-    1.0 - rest * rest
-}
-
 priv fn SizeMapping.scale(m: SizeMapping, now: f64, r: f64, index: u64, total: u64) -> f64 {
     match m {
         .One => 1.0
@@ -152,7 +149,7 @@ priv fn SizeMapping.scale(m: SizeMapping, now: f64, r: f64, index: u64, total: u
         .Decay { time, length } => {
             let fresh = geo.js.max(0.0, 1.0 - (now - r) / time)
             let along = (length - geo.js.min(length, (total - index).to_f64())) / length
-            geo.js.min(ease_out(along), ease_out(fresh))
+            geo.js.min(geo.ease_out(along), geo.ease_out(fresh))
         }
     }
 }
@@ -160,6 +157,12 @@ priv fn SizeMapping.scale(m: SizeMapping, now: f64, r: f64, index: u64, total: u
 priv fn turned(p: geo.Point, radians: f64) -> geo.Point {
     let (sin, cos) = geo.js.sin_cos(radians)
     geo.pt(cos * p.x - sin * p.y, sin * p.x + cos * p.y)
+}
+
+/// `turned` by `side * PI / 2`, whose cosine is not 0 in doubles.
+priv fn quarter_turned(p: geo.Point, side: f64) -> geo.Point {
+    let cos = 6.123233995736766e-17
+    geo.pt(cos * p.x - side * p.y, side * p.x + cos * p.y)
 }
 
 priv fn normalized(p: geo.Point) -> geo.Point {
@@ -216,10 +219,12 @@ pub fn LaserPointer.get_stroke_outline(p: LaserPointer, size: Option<f64>, now: 
         return out
     }
 
-    let forward: Vec<geo.Point> = Vec.with_capacity(len + 16)
-    let backward: Vec<geo.Point> = Vec.with_capacity(len + 16)
+    let sides = LaserSides { forward: Vec.with_capacity(len + 16), backward: Vec.with_capacity(len + 16) }
     let visible_start: u64 = 0
-    laser_body(points, base, mapping, now, mut visible_start, mut forward, mut backward)
+    for i in 1..len - 1 {
+        let size = base * mapping.scale(now, points[i].r, i, len)
+        if size == 0.0 { visible_start = i + 1 } else { sides.turn_at(points[i - 1], points[i], points[i + 1], size) }
+    }
 
     if visible_start >= len - 2 {
         if o.keep_head { push_dot(geo.pt(points[len - 1].x, points[len - 1].y), o.size, mut out) }
@@ -229,34 +234,15 @@ pub fn LaserPointer.get_stroke_outline(p: LaserPointer, size: Option<f64>, now: 
     let second = geo.pt(points[visible_start + 1].x, points[visible_start + 1].y)
     let penultimate = geo.pt(points[len - 2].x, points[len - 2].y)
     let ultimate = geo.pt(points[len - 1].x, points[len - 1].y)
-    let start_side = turned(normalized(second.sub(first)), -std.f64.PI / 2.0)
-    let end_side = turned(normalized(penultimate.sub(ultimate)), std.f64.PI / 2.0)
     let start_size = base * mapping.scale(now, points[visible_start].r, 0, len)
     let end_size = if o.keep_head { o.size } else { base * mapping.scale(now, points[len - 2].r, len - 2, len) }
 
-    out.reserve(forward.len() + backward.len() + 72)
-    if start_size > 0.1 {
-        let theta = 0.0
-        while theta <= std.f64.PI {
-            out.push(first.add(turned(start_side.scale(start_size), -theta)))
-            theta = theta + std.f64.PI / 16.0
-        }
-        out.push(first.add(start_side.scale(-start_size)))
-        out.reverse()
-    } else {
-        out.push(first)
-    }
-    out.append_copy(forward)
-    let end_cap: Vec<geo.Point> = Vec.with_capacity(50)
-    let theta = 0.0
-    while theta <= std.f64.PI * 3.0 {
-        end_cap.push(ultimate.add(turned(end_side.scale(-end_size), -theta)))
-        theta = theta + std.f64.PI / 16.0
-    }
-    end_cap.reverse()
-    out.append_copy(end_cap)
-    backward.reverse()
-    out.append_copy(backward)
+    out.reserve(sides.forward.len() + sides.backward.len() + 72)
+    push_laser_start(mut out, first, second, start_size)
+    out.append_copy(sides.forward)
+    push_laser_end(mut out, penultimate, ultimate, end_size)
+    sides.backward.reverse()
+    out.append_copy(sides.backward)
     out.push(out[0])
 
     if o.simplify > 0.0 && o.simplify_phase is .Output {
@@ -265,61 +251,86 @@ pub fn LaserPointer.get_stroke_outline(p: LaserPointer, size: Option<f64>, now: 
     out
 }
 
-/// The two sides of the trail between its caps, with corners rounded.
-priv fn laser_body(
-    points: [LaserPoint], base: f64, mapping: SizeMapping, now: f64,
-    mut visible_start: u64, mut forward: Vec<geo.Point>, mut backward: Vec<geo.Point>,
-) {
-    let len = points.len()
-    let prev_speed = 0.0
-    for i in 1..len - 1 {
-        let p = geo.pt(points[i - 1].x, points[i - 1].y)
-        let c = geo.pt(points[i].x, points[i].y)
-        let n = geo.pt(points[i + 1].x, points[i + 1].y)
-        let speed = prev_speed + (span_length(p, c) - prev_speed) * 0.2
-        let size = base * mapping.scale(now, points[i].r, i, len)
-        if size == 0.0 {
-            visible_start = i + 1
-            continue
-        }
-
-        let to_prev = normalized(p.sub(c))
-        let to_next = normalized(n.sub(c))
-        let prev_left = turned(to_prev, std.f64.PI / 2.0)
-        let prev_right = turned(to_prev, -std.f64.PI / 2.0)
-        let next_left = turned(to_next, std.f64.PI / 2.0)
-        let next_right = turned(to_next, -std.f64.PI / 2.0)
-        let forward_dir = prev_left.add(next_right)
-        let backward_dir = prev_right.add(next_left)
-        let flat_forward = forward_dir.x * forward_dir.x + forward_dir.y * forward_dir.y == 0.0
-        let flat_backward = backward_dir.x * backward_dir.x + backward_dir.y * backward_dir.y == 0.0
-        let forward_mid = c.add((if flat_forward { to_prev } else { normalized(forward_dir) }).scale(size))
-        let backward_mid = c.add((if flat_backward { to_next } else { normalized(backward_dir) }).scale(size))
-
-        let corner = norm_angle(geo.js.atan2(n.y - c.y, n.x - c.x) - geo.js.atan2(p.y - c.y, p.x - c.x))
-        let limit = CORNER_DETECTION_MAX_ANGLE / 180.0 * std.f64.PI * (if speed > 35.0 { 0.5 } else { 1.0 })
-        if corner.abs() < limit {
-            let turn = norm_angle(std.f64.PI - corner).abs()
-            if turn == 0.0 { continue }
-            if corner < 0.0 {
-                backward.push(c.add(prev_right.scale(size)))
-                backward.push(backward_mid)
-                push_corner(c, prev_left.scale(size), turn, 1.0, mut forward, mut backward)
-                backward.push(backward_mid)
-                backward.push(c.add(next_left.scale(size)))
-            } else {
-                forward.push(c.add(prev_left.scale(size)))
-                forward.push(forward_mid)
-                push_corner(c, prev_left.scale(-size), turn, -1.0, mut backward, mut forward)
-                forward.push(forward_mid)
-                forward.push(c.add(next_right.scale(size)))
-            }
-        } else {
-            forward.push(forward_mid)
-            backward.push(backward_mid)
-        }
-        prev_speed = speed
+/// The round start of a trail, from its backward to its forward side.
+priv fn push_laser_start(mut out: Vec<geo.Point>, first: geo.Point, second: geo.Point, size: f64) {
+    if !(size > 0.1) {
+        out.push(first)
+        return
     }
+    let side = turned(normalized(second.sub(first)), -std.f64.PI / 2.0)
+    let cap: Vec<geo.Point> = Vec.with_capacity(20)
+    let theta = 0.0
+    while theta <= std.f64.PI {
+        cap.push(first.add(turned(side.scale(size), -theta)))
+        theta = theta + std.f64.PI / 16.0
+    }
+    cap.push(first.add(side.scale(-size)))
+    cap.reverse()
+    out.append_copy(cap)
+}
+
+/// The round end of a trail, from its forward to its backward side.
+priv fn push_laser_end(mut out: Vec<geo.Point>, penultimate: geo.Point, ultimate: geo.Point, size: f64) {
+    let side = turned(normalized(penultimate.sub(ultimate)), std.f64.PI / 2.0)
+    let cap: Vec<geo.Point> = Vec.with_capacity(50)
+    let theta = 0.0
+    while theta <= std.f64.PI * 3.0 {
+        cap.push(ultimate.add(turned(side.scale(-size), -theta)))
+        theta = theta + std.f64.PI / 16.0
+    }
+    cap.reverse()
+    out.append_copy(cap)
+}
+
+/// The two sides of a trail between its caps, with corners rounded, as far as `turn_at` has come.
+struct LaserSides {
+    forward: Vec<geo.Point> = []
+    backward: Vec<geo.Point> = []
+    prev_speed: f64 = 0.0
+}
+
+/// Goes on past the point `at`, which lies between `before` and `after`.
+fn LaserSides.turn_at(mut s: LaserSides, before: LaserPoint, at: LaserPoint, after: LaserPoint, size: f64) {
+    let p = geo.pt(before.x, before.y)
+    let c = geo.pt(at.x, at.y)
+    let n = geo.pt(after.x, after.y)
+    let speed = s.prev_speed + (span_length(p, c) - s.prev_speed) * 0.2
+    let to_prev = normalized(p.sub(c))
+    let to_next = normalized(n.sub(c))
+    let prev_left = quarter_turned(to_prev, 1.0)
+    let prev_right = quarter_turned(to_prev, -1.0)
+    let next_left = quarter_turned(to_next, 1.0)
+    let next_right = quarter_turned(to_next, -1.0)
+    let forward_dir = prev_left.add(next_right)
+    let backward_dir = prev_right.add(next_left)
+    let flat_forward = forward_dir.x * forward_dir.x + forward_dir.y * forward_dir.y == 0.0
+    let flat_backward = backward_dir.x * backward_dir.x + backward_dir.y * backward_dir.y == 0.0
+    let forward_mid = c.add((if flat_forward { to_prev } else { normalized(forward_dir) }).scale(size))
+    let backward_mid = c.add((if flat_backward { to_next } else { normalized(backward_dir) }).scale(size))
+
+    let corner = norm_angle(geo.js.atan2(n.y - c.y, n.x - c.x) - geo.js.atan2(p.y - c.y, p.x - c.x))
+    let limit = CORNER_DETECTION_MAX_ANGLE / 180.0 * std.f64.PI * (if speed > 35.0 { 0.5 } else { 1.0 })
+    if corner.abs() < limit {
+        let turn = norm_angle(std.f64.PI - corner).abs()
+        if turn == 0.0 { return }
+        if corner < 0.0 {
+            s.backward.push(c.add(prev_right.scale(size)))
+            s.backward.push(backward_mid)
+            push_corner(c, prev_left.scale(size), turn, 1.0, mut s.forward, mut s.backward)
+            s.backward.push(backward_mid)
+            s.backward.push(c.add(next_left.scale(size)))
+        } else {
+            s.forward.push(c.add(prev_left.scale(size)))
+            s.forward.push(forward_mid)
+            push_corner(c, prev_left.scale(-size), turn, -1.0, mut s.backward, mut s.forward)
+            s.forward.push(forward_mid)
+            s.forward.push(c.add(next_right.scale(size)))
+        }
+    } else {
+        s.forward.push(forward_mid)
+        s.backward.push(backward_mid)
+    }
+    s.prev_speed = speed
 }
 
 /// The fan around a corner: out along `outer`, back along `inner`.

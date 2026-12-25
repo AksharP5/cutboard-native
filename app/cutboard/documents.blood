@@ -170,7 +170,7 @@ fn Desk.serve(mut d: Desk, mut app: platform.App, door: service.Door) needs { st
     d.due = d.host.turn(mut d.editor, door, d.time.now())
     for draft in move std.mem.take(mut d.host.session.drafts) { d.jobs.push(.WriteDraft { places: d.host.session.places.clone(), draft }) }
     for request in move std.mem.take(mut d.host.session.requests) { d.fulfil(mut app, move request) }
-    for wish in move std.mem.take(mut d.host.wishes) { match wish { .Raise { .. } => d.window.raise() } }
+    for wish in move std.mem.take(mut d.host.wishes) { match move wish { .Raise { .. } => d.window.raise(), .AddLibrary { link } => d.fetch_library(link) } }
     if d.host.is_ending { d.is_closing = true }
     if d.host.session.revision != before { d.chrome.invalidate() }
     d.follow_language()
@@ -204,10 +204,15 @@ fn Desk.drawing_name(d: Desk) -> str {
     if file.path is .Some(path) { editor.file_name(path) } else { "Untitled" }
 }
 
-/// The name of the window, after the drawing in it.
+/// The name of the window, after the drawing in it, and whether that is saved.
 fn Desk.name_window(mut d: Desk) needs { platform.Sdl, web.Native } {
     let file = d.host.session.file
-    let title = if file.is_dirty && !file.saves_itself { "${d.drawing_name()} (unsaved) - Cutboard" } else { "${d.drawing_name()} - Cutboard" }
+    let is_unsaved = file.is_dirty && !file.saves_itself
+    if is_unsaved != d.chrome.parts.is_unsaved {
+        d.chrome.parts.is_unsaved = is_unsaved
+        d.chrome.invalidate()
+    }
+    let title = if is_unsaved { "${d.drawing_name()} (unsaved) - Cutboard" } else { "${d.drawing_name()} - Cutboard" }
     if title == d.title { return }
     d.window.set_title(title)
     d.title = move title

@@ -23,7 +23,7 @@ priv enum Kind {
 priv const NONE: u32 = 0xffff_ffff
 
 /// `bounds` is in list space, after `xform` and including stroke width. `at` and `n` index the array the
-/// kind uses. For `ClipPath`, `ClipRRect` and `Layer`, `end` is the index of the matching `Pop`.
+/// kind uses; `FillPath` fills `n` paths as one. For `ClipPath`, `ClipRRect` and `Layer`, `end` is the index of the matching `Pop`.
 @derive(Copy)
 priv struct Op {
     kind: Kind
@@ -47,8 +47,9 @@ priv const VERB_QUAD: u8 = 2
 priv const VERB_CUBIC: u8 = 3
 priv const VERB_CLOSE: u8 = 4
 
+/// `bounds` holds the control points. It is only read for the pieces of `fill_pieces`.
 @derive(Copy)
-priv struct PathRec { verbs: u32, verbs_end: u32, points: u32, points_end: u32 }
+priv struct PathRec { verbs: u32, verbs_end: u32, points: u32, points_end: u32, bounds: geo.Bounds = geo.Bounds {} }
 
 @derive(Copy)
 priv struct StrokeRec { width: f64, miter_limit: f64, dash_offset: f64, dash: u32, dash_n: u32, cap: Cap, join: Join }
@@ -133,7 +134,30 @@ pub fn List.bounds(l: List) -> Option<geo.Bounds> { l.extent }
 pub fn List.fill(mut l: List, path: geo.Path, rule: Rule, color: Color) {
     if color.a == 0 { return }
     let .Some((at, bounds)) = add_path(mut l, path) else { return }
-    draw(mut l, Op { kind: .FillPath, rule, color, at, bounds })
+    draw(mut l, Op { kind: .FillPath, rule, color, at, n: 1, bounds })
+}
+
+/// Fills closed paths as if they were one, so nothing shows where they touch. Those out of view cost next to nothing.
+pub fn List.fill_pieces(mut l: List, pieces: [geo.Path], color: Color) {
+    if color.a == 0 || pieces.is_empty() { return }
+    let at = l.paths.len().to_u32()
+    let bounds = add_pieces(mut l, pieces)
+    draw(mut l, Op { kind: .FillPath, color, at, n: pieces.len().to_u32(), bounds })
+}
+
+/// For a list with nothing but one `fill_pieces` in it: keeps the first `kept` pieces and puts `pieces` after them.
+pub fn List.refill(mut l: List, kept: u64, pieces: [geo.Path]) {
+    if kept < l.paths.len() {
+        l.verbs.truncate(l.paths[kept].verbs.to_u64())
+        l.points.truncate(l.paths[kept].points.to_u64())
+        l.paths.truncate(kept)
+    }
+    let _ = add_pieces(mut l, pieces)
+    let whole = no_bounds()
+    for p in l.paths { whole = around(whole, p.bounds) }
+    l.ops[0].n = l.paths.len().to_u32()
+    l.ops[0].bounds = whole
+    l.extent = .Some(whole)
 }
 
 pub fn List.stroke(mut l: List, path: geo.Path, style: StrokeStyle, color: Color) {
@@ -204,7 +228,7 @@ pub fn List.gradient_fill(mut l: List, path: geo.Path, rule: Rule, p0: geo.Point
     if stops.len() == 0 { return }
     let .Some((at, bounds)) = add_path(mut l, path) else { return }
     let gradient = add_gradient(mut l, p0, p1, stops)
-    draw(mut l, Op { kind: .FillPath, rule, color: Color.BLACK, at, gradient, bounds })
+    draw(mut l, Op { kind: .FillPath, rule, color: Color.BLACK, at, n: 1, gradient, bounds })
 }
 
 /// A CSS `box-shadow` of `rect`: grown by `spread`, moved by `offset`, blurred with `sigma` (half the CSS blur
@@ -223,7 +247,7 @@ pub fn List.shadow(mut l: List, rect: geo.Bounds, radii: Radii, sigma: f64, offs
 pub fn List.glyph_run(mut l: List, font: u32, size: f64, glyphs: [GlyphPos], color: Color) {
     if color.a == 0 || glyphs.len() == 0 || !(size > 0.0) { return }
     let from = l.glyphs.len()
-    let b = geo.Bounds { x1: std.f64.INFINITY, y1: std.f64.INFINITY, x2: std.f64.NEG_INFINITY, y2: std.f64.NEG_INFINITY }
+    let b = no_bounds()
     for g in glyphs {
         l.glyphs.push(g)
         b = geo.Bounds { x1: least(b.x1, g.x), y1: least(b.y1, g.y), x2: most(b.x2, g.x), y2: most(b.y2, g.y) }
@@ -260,7 +284,7 @@ pub fn List.push_transform(mut l: List, m: geo.Affine) {
 
 pub fn List.push_clip_path(mut l: List, path: geo.Path, rule: Rule, antialiased: bool) {
     match add_path(mut l, path) {
-        .Some((at, bounds)) => open(mut l, Op { kind: .ClipPath, rule, aa: antialiased, at, bounds })
+        .Some((at, bounds)) => open(mut l, Op { kind: .ClipPath, rule, aa: antialiased, at, n: 1, bounds })
         .None => open(mut l, Op { kind: .ClipRRect, at: add_shape(mut l, geo.Bounds {}, Radii {}) })
     }
 }
@@ -320,6 +344,7 @@ pub fn List.append(mut l: List, other: List, m: geo.Affine) {
             verbs_end: p.verbs_end + verbs
             points: p.points + points
             points_end: p.points_end + points
+            bounds: p.bounds
         })
     }
     let dash = l.dashes.len().to_u32()
@@ -401,6 +426,9 @@ pub fn ListStore.remove(mut s: ListStore, id: u32) {
     s.free.push(id)
 }
 
+/// `List.refill` for list `id`.
+pub fn ListStore.refill(mut s: ListStore, id: u32, kept: u64, pieces: [geo.Path]) { s.slots[id].refill(kept, pieces) }
+
 pub fn ListStore.bounds(s: ListStore, id: u32) -> Option<geo.Bounds> { s.slots[id].extent }
 pub fn ListStore.get(s: ListStore, id: u32) -> view List { s.slots[id] }
 
@@ -442,9 +470,17 @@ priv fn common(a: geo.Bounds, b: geo.Bounds) -> geo.Bounds {
     geo.Bounds { x1: most(a.x1, b.x1), y1: most(a.y1, b.y1), x2: least(a.x2, b.x2), y2: least(a.y2, b.y2) }
 }
 
+/// The bounds of nothing, for `around` to start from.
+priv fn no_bounds() -> geo.Bounds {
+    geo.Bounds { x1: std.f64.INFINITY, y1: std.f64.INFINITY, x2: std.f64.NEG_INFINITY, y2: std.f64.NEG_INFINITY }
+}
+priv fn around(a: geo.Bounds, b: geo.Bounds) -> geo.Bounds {
+    geo.Bounds { x1: least(a.x1, b.x1), y1: least(a.y1, b.y1), x2: most(a.x2, b.x2), y2: most(a.y2, b.y2) }
+}
+
 priv fn extend(mut l: List, b: geo.Bounds) {
     l.extent = .Some(if l.extent is .Some(e) {
-        geo.Bounds { x1: least(e.x1, b.x1), y1: least(e.y1, b.y1), x2: most(e.x2, b.x2), y2: most(e.y2, b.y2) }
+        around(e, b)
     } else {
         b
     })
@@ -460,6 +496,20 @@ priv fn is_drawable(seg: geo.Seg) -> bool {
         .Cubic { c1, c2, p } => std.f64.is_finite(c1.x + c1.y + c2.x + c2.y + p.x + p.y)
         .Close => true
     }
+}
+
+/// The bounds of all of them together.
+priv fn add_pieces(mut l: List, pieces: [geo.Path]) -> geo.Bounds {
+    let all = no_bounds()
+    for piece in pieces {
+        if add_path(mut l, piece) is .Some((_, b)) {
+            all = around(all, b)
+        } else {
+            let (verbs, points) = (l.verbs.len().to_u32(), l.points.len().to_u32())
+            l.paths.push(PathRec { verbs, verbs_end: verbs, points, points_end: points, bounds: no_bounds() })
+        }
+    }
+    all
 }
 
 priv fn add_path(mut l: List, path: geo.Path) -> Option<(u32, geo.Bounds)> {
@@ -495,12 +545,12 @@ priv fn add_path(mut l: List, path: geo.Path) -> Option<(u32, geo.Bounds)> {
         l.verbs.truncate(verbs.to_u64())
         return .None
     }
-    let b = geo.Bounds { x1: std.f64.INFINITY, y1: std.f64.INFINITY, x2: std.f64.NEG_INFINITY, y2: std.f64.NEG_INFINITY }
+    let b = no_bounds()
     for i in points.to_u64()..points_end {
         let p = l.points[i]
         b = geo.Bounds { x1: least(b.x1, p.x), y1: least(b.y1, p.y), x2: most(b.x2, p.x), y2: most(b.y2, p.y) }
     }
-    l.paths.push(PathRec { verbs, verbs_end: l.verbs.len().to_u32(), points, points_end: points_end.to_u32() })
+    l.paths.push(PathRec { verbs, verbs_end: l.verbs.len().to_u32(), points, points_end: points_end.to_u32(), bounds: b })
     .Some(((l.paths.len() - 1).to_u32(), b))
 }
 

@@ -328,6 +328,10 @@ describe.skipIf(!binary)("the program", () => {
       expect(rejected.stderr).not.toBe("");
     }
     expect((await at.run(["--file", at.file, uri])).exitCode).toBe(1);
+    const library = "cutboard-native://library#addLibrary=https%3A%2F%2Flibraries.excalidraw.com%2Flibraries%2Fa.excalidrawlib&token=t";
+    expect((await at.run([library])).exitCode).toBe(3);
+    expect((await at.run(["--file", at.file, library])).exitCode).toBe(1);
+    expect((await at.run(["cutboard-native://library"])).exitCode).toBe(1);
   }, 60_000);
 
   test("a call to a running Cutboard takes less than 10 ms with the start of the process", async () => {
@@ -397,6 +401,12 @@ describe.skipIf(!binary)("the program", () => {
     const again = Bun.spawn([binary, at.file], { cwd: at.directory, env: { ...at.env, CUTBOARD_STAND_IN: "1", XDG_ACTIVATION_TOKEN: "token-1" }, stdout: "pipe", stderr: "pipe" });
     expect(await again.exited).toBe(0);
     expect(await window.line()).toBe("raise token-1");
+
+    // The libraries website doesn't say which drawing it was opened from: the window that was used last gets the library.
+    const library = "cutboard-native://library#addLibrary=https%3A%2F%2Flibraries.excalidraw.com%2Fa.excalidrawlib&token=t";
+    expect((await at.run([library])).exitCode).toBe(0);
+    expect(await window.line()).toBe(`library ${library}`);
+    expect(await window.line()).toBe("raise ");
 
     // The window saves this file only when told to. What it had is kept all the same.
     await Bun.sleep(1200);

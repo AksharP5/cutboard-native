@@ -648,10 +648,23 @@ The recorded suites in `app/editor/fixtures` compare the headless Blood editor w
 - A "save as" that fails says why. Upstream only writes it to the console.
 - A dropped PNG or SVG with a drawing in it that can't be read shows `alerts.couldNotLoadInvalidFile`. Upstream throws that error where nothing catches it. A library file that is no JSON shows "Invalid library" rather than the words of JavaScript's parser.
 - Pictures too large for a drawing become smaller PNG files, apart from JPEG and WebP, which keep their type. Upstream leaves the type to what the browser can write.
-- While files are dragged over the window, `Editor.file_drag` can't say whether they are pictures: the system tells their kind only when they are dropped.
+- While files are dragged over the window, `Editor.file_drag` can't say whether they are pictures: the system tells their kind only when they are dropped. So the message that dropping replaces the drawing also shows over pictures and text, where upstream shows none.
 - Selecting groups and leaving them again makes an undo step upstream that changes nothing. Cutboard makes none.
+- The first move that pulls the last segment of some elbow arrows fails upstream with "The first and last segments cannot be fixed", and the next one works. Cutboard's first move works.
+- When editing a line's points is switched on while an empty text is edited, which only a program can do, upstream deletes the text and then puts it back. Cutboard leaves it deleted.
+- Flowchart nodes that are shown but not added yet move the view to fit their arrows too, whose hand-drawn look is random. A recording has the seeds of these only once they are added, so its scroll may differ by a fraction of a pixel.
 - An arrow whose points are open stays open while its label is edited, and upstream then finishes it over and over on a timer. Cutboard finishes it once per event, with the same result.
 - Left out: scroll bars, collaboration, custom tools and the props of a host page, `goToCollaborator`, `createContainerFromText`, `elementStats`, and the experimental `COMPLEX_BINDINGS`.
+
+## Numbers: the last digit
+
+The reference is Chrome. 40,000 inputs to each of 22 `Math` functions gave the same bits in Chrome 155, Chromium 158 and Node 27, all on Linux arm64. `geo.js` gives those bits for `sin`, `cos`, `tan`, `asin`, `acos`, `atan2` and `hypot` on all values in `app/geo/fixtures/maths.json`. Known to differ, always by one in the last place:
+
+- `Math.atan`: 2 of 1,844 values. Chrome's own is not the nearest double there; ours is.
+- `**` and `Math.pow`: 2 of 836 values, and 7 of 2,349 cubes. Chrome takes these from the C library of the system it runs on, so it differs from itself between systems.
+- `Math.log10`, used by the zoom of the wheel and by radar charts: 2 of 1,249 values.
+
+Unverified: Chrome on x86, macOS and Windows. Fixtures of `history`, the `model_basics`, `model_scene`, `data-library`, `raster`, `render-decode` and `mermaid` suites are recorded in Bun or a browser; their tests pass with the new numbers.
 
 ## Where files differ on purpose
 
@@ -670,7 +683,7 @@ The tests compare the dialogs, the sidebar and the overlays with captures of the
 
 - Left out: Excalidraw+, sharing, live collaboration, signing up, everything that uses AI, publishing a library, and Help's links to websites. The Mermaid dialog therefore has upstream's title for when AI is off, where the captures have tabs.
 - The menu button has a dot while the drawing has changes that are not in its file. A web page has no file, so upstream has no sign for this.
-- A library from a link is added after a question, as upstream does, but in a dialog of the app and not of the browser. There is none if the libraries page was opened from this window.
+- A library from a link is added after a question, as upstream does, but in a dialog of the app and not of the browser. There is none if the libraries page was opened from this window. The website returns to `cutboard-native://library`, which the installed app registers; the window that was used last gets the library.
 - The sheets of paper over a file that is being dropped stand still. Upstream moves them for as long as the file is there.
 - Code for a Mermaid diagram is set in Cascadia, reads from left to right in every language, and has undo, indentation and colors, but not the other keys of CodeMirror, such as those for comments.
 - The arrow for Enter is not in the fonts, so shortcuts say "Enter".
