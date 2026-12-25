@@ -2,7 +2,7 @@
 //   blood build app/service_dev -o /tmp/cutboard && CUTBOARD_TEST_BINARY=/tmp/cutboard bun test ./app/service_dev/processes.test.ts
 import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, statSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { createConnection, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -57,6 +57,25 @@ async function serve(at: Home, ...flags: string[]) {
   }
   const about = JSON.parse(text) as { address: string; enginePid: number; filePath: string };
   return { child, ...about, socket: about.address.slice("unix:".length) };
+}
+
+/** The stand-in for a window: everything but the window. */
+async function openWindow(at: Home, env: Record<string, string>, ...args: string[]) {
+  const child = Bun.spawn([binary, ...args], { cwd: at.directory, env: { ...at.env, ...env }, stdout: "pipe", stderr: "pipe", stdin: "ignore" });
+  cleanups.push(() => { child.kill("SIGKILL"); return child.exited; });
+  const reader = child.stdout.getReader();
+  let text = "";
+  const line = async () => {
+    while (!text.includes("\n")) {
+      const { value, done } = await reader.read();
+      if (done) throw new Error(await new Response(child.stderr).text());
+      text += Buffer.from(value).toString();
+    }
+    const [first, ...rest] = text.split("\n");
+    text = rest.join("\n");
+    return first!;
+  };
+  return { child, address: await line(), line };
 }
 
 /** Lines over a socket, with nothing of the program's own client. */
@@ -326,4 +345,65 @@ describe.skipIf(!binary)("the program", () => {
     console.log(`selection: median ${times[30]!.toFixed(2)} ms, slowest ${times[59]!.toFixed(2)} ms`);
     expect(times[30]!).toBeLessThan(10);
   }, 60_000);
+
+  test("the transport of Windows answers only those who know the secret", async () => {
+    const at = await home();
+    const door = join(at.directory, "door");
+    await openWindow(at, { CUTBOARD_STAND_IN: "loopback" }, "--socket", door);
+    const [, port, secret] = (await readFile(door, "utf8")).split(":");
+    expect(secret).toMatch(/^[a-f0-9]{64}$/);
+    expect((await stat(join(at.env.CUTBOARD_HOME, "run"))).mode & 0o777).toBe(0o700);
+    const answerTo = async (text: string) => {
+      const socket = createConnection(Number(port), "127.0.0.1");
+      let heard = "";
+      socket.on("data", data => { heard += data; });
+      socket.on("error", () => {});
+      socket.write(text);
+      await new Promise(done => socket.once("close", done));
+      return heard;
+    };
+    const request = `${JSON.stringify({ id: 1, method: "ping", params: {} })}\n`;
+    expect(await answerTo(`POST / HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nContent-Type: text/plain\r\n\r\n${request}`)).toBe("");
+    expect(await answerTo(`${"0".repeat(64)}\n${request}`)).toBe("");
+    expect(await answerTo(request)).toBe("");
+    expect(await answerTo("x".repeat(100_000))).toBe("");
+    const trusted = await dial(Number(port));
+    trusted.socket.write(`${secret}\n`);
+    expect(await trusted.ask("create_elements", { elements: [box("known")] })).toMatchObject({ result: { ids: ["known"] } });
+    const called = await at.run(["--socket", door, "--json", "call", "get_scene"]);
+    expect(JSON.parse(called.stdout).elements.map((element: Reply) => element.id)).toEqual(["known"]);
+  });
+
+  test("a window takes the drawing over from an agent, who goes on in it, and gets it back when the window is killed", async () => {
+    const at = await home();
+    const client = new Client({ name: "test", version: "1" });
+    cleanups.push(() => client.close());
+    await client.connect(new StdioClientTransport({ command: binary, args: ["--file", at.file, "mcp"], cwd: at.directory, env: at.env }));
+    const agent = async (name: string, args: Reply = {}) => (await client.callTool({ name, arguments: args })).structuredContent as Reply;
+    await agent("create_elements", { elements: [box("agent")] });
+
+    const window = await openWindow(at, { CUTBOARD_STAND_IN: "1" }, "--file", at.file);
+    const ids = async () => (await agent("get_scene")).elements.map((element: Reply) => element.id);
+    expect(await ids()).toEqual(["agent"]);
+    await agent("create_elements", { elements: [box("later", 200)] });
+    expect((await at.ask("ping")).enginePid).toBe(window.child.pid);
+    // One drawing and one history, whoever asks.
+    expect(await at.live()).toEqual(["agent", "later"]);
+    await at.ask("undo");
+    expect(await ids()).toEqual(["agent"]);
+    await at.ask("redo");
+
+    // Opening it again only brings the window to the front.
+    const again = Bun.spawn([binary, at.file], { cwd: at.directory, env: { ...at.env, CUTBOARD_STAND_IN: "1", XDG_ACTIVATION_TOKEN: "token-1" }, stdout: "pipe", stderr: "pipe" });
+    expect(await again.exited).toBe(0);
+    expect(await window.line()).toBe("raise token-1");
+
+    // The window saves this file only when told to. What it had is kept all the same.
+    await Bun.sleep(1200);
+    expect(JSON.parse(await readFile(at.file, "utf8")).elements.length).toBe(1);
+    window.child.kill("SIGKILL");
+    await window.child.exited;
+    expect(await ids()).toEqual(["agent", "later"]);
+    expect((await at.ask("ping")).enginePid).not.toBe(window.child.pid);
+  });
 });

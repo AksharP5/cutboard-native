@@ -4,6 +4,8 @@ namespace service
 /// A drawing that saves itself waits this long for the next change, but no longer than `LONGEST_WAIT`.
 priv const SAVE_AFTER: f64 = 500.0
 priv const LONGEST_WAIT: f64 = 5000.0
+/// Without a window the process can be ended at any time, by whoever started it.
+priv const SAVE_AFTER_ALONE: f64 = 50.0
 /// How often to look whether something else wrote the file.
 priv const LOOK_EVERY: f64 = 2000.0
 
@@ -65,7 +67,7 @@ pub fn Session.tick(mut s: Session, mut e: editor.Editor, now: f64) -> Option<f6
     if s.typing.is_some() || s.preview.is_some() { return .Some(now + SAVE_AFTER) }
     if s.file.has_new_changes(e, now) {
         let first = s.file.changed_at ?? now
-        let due = geo.js.min(s.file.last_change + SAVE_AFTER, first + LONGEST_WAIT)
+        let due = geo.js.min(s.file.last_change + (if s.has_window { SAVE_AFTER } else { SAVE_AFTER_ALONE }), first + LONGEST_WAIT)
         if now < due { return .Some(due) }
         s.file.check_dirty(e)
         s.revision += 1
