@@ -67,7 +67,7 @@ fn Desk.on_dialog(mut d: Desk, mut app: platform.App, move answer: platform.Dial
             if purpose is .Scene && answer.paths.len() > 0 {
                 // Opened here rather than by the editor, together with its file.
                 d.send(mut app, .Reply(.Files { id, purpose, files: [] }))
-                d.jobs.push(.Open { path: answer.paths[0].clone() })
+                d.read_file(.Open { path: answer.paths[0].clone() })
             } else { d.jobs.push(.ReadChosen { id, purpose, paths: answer.paths }) }
         }
         .Path { id, drawing } => {
@@ -81,7 +81,22 @@ fn Desk.on_dialog(mut d: Desk, mut app: platform.App, move answer: platform.Dial
 /// Files are read first; text can go straight to the editor.
 fn Desk.on_drop(mut d: Desk, mut app: platform.App, move drop: platform.Drop) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, platform.Sdl, web.Native } {
     let given = editor.Drop { x: drop.x, y: drop.y, mods: mods_of(app.mods()), text: drop.text.clone() }
-    if drop.files.is_empty() { d.send(mut app, .Drop(move given)) } else { d.jobs.push(.ReadDropped { drop: move given, paths: drop.files.clone() }) }
+    if drop.files.is_empty() { return d.send(mut app, .Drop(move given)) }
+    // The drag is over, also while the files are read.
+    d.send(mut app, .DragLeave)
+    d.read_file(.ReadDropped { drop: move given, paths: drop.files.clone() })
+}
+
+/// Has a file read, which the interface says when it takes long.
+fn Desk.read_file(mut d: Desk, move job: Job) {
+    if job.opens_file() { d.opening += 1 }
+    d.jobs.push(move job)
+    d.show_opening()
+}
+
+priv fn Desk.show_opening(mut d: Desk) {
+    d.editor.state.is_loading = d.opening > 0
+    d.chrome.invalidate()
 }
 
 /// Gets the library that a link of the libraries website is about.
@@ -89,7 +104,11 @@ pub fn Desk.fetch_library(mut d: Desk, link: str) { if data.parse_library_link(l
 
 /// What a job came to.
 pub fn Desk.take_answer(mut d: Desk, mut app: platform.App, move answer: Answer) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, platform.Sdl, web.Native } {
-    let Answer { event, trouble, picture, copy, opens, library, library_stamp, progress, draft, found } = move answer
+    let Answer { event, trouble, picture, copy, opens, library, library_stamp, progress, draft, found, ends_opening } = move answer
+    if ends_opening {
+        d.opening -= 1
+        d.show_opening()
+    }
     if trouble != "" { d.say(trouble) }
     if progress is .Some((id, done)) { if !d.chrome.export_progress(id, done) { d.stopped_export = id } }
     if draft is .Some((aside, why)) { d.host.session.place_draft(d.editor, aside, why) }
