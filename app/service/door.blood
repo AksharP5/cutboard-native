@@ -243,6 +243,8 @@ priv fn Door.serve(door: Door) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, st
                 continue
             }
             let at = event.token.raw
+            // All input came, and now nobody reads the answers either.
+            if visitors[at].is_done && event.hangup { visitors[at].is_broken = true }
             if event.readable && !visitors[at].is_done { hear(mut visitors[at], fds[at], secret, door) }
         }
         while move door.outgoing.try_recv() is .Ok(o) {
@@ -415,6 +417,8 @@ priv fn settle(at: u64, mut fds: Vec<Option<std.os.Fd>>, mut visitors: Vec<Visit
             let want = std.sys.Interest.empty()
             if !v.is_done && v.waiting < MAX_WAITING { want = want.with(.Readable) }
             if !v.tx.is_empty() { want = want.with(.Writable) }
+            // A client that is done asking may still wait for answers. When it leaves, only this tells.
+            if v.is_done && !(std.os.target() is .Windows) { want = want.with(.Writable).with(.Edge) }
             if want != v.watched {
                 let token = std.sys.Token { raw: at }
                 let _ = if want.is_empty() {

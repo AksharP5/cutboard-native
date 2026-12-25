@@ -24,7 +24,7 @@ pub enum Outcome {
 }
 
 /// An asset of the catalogue for a list with pictures.
-pub struct SavedAsset { pub id: str, pub title: str, pub entity: str, pub page: str, pub license: str, pub picture: Option<raster.Pixels> }
+pub struct SavedAsset { pub id: str, pub title: str, pub entity: str, pub page: str, pub license: str, pub reason: str, pub preview: Vec<u8> }
 
 /// What the threads need to know besides the order.
 priv struct Workplace { places: Places, font_path: str }
@@ -70,6 +70,7 @@ priv fn carry_out(order: Order, at: Workplace) -> Outcome
     defer fonts.close()
     match order {
         .Search(wanted) => {
+            make_private_folder(at.places.runtime) catch { why => fail failure("WRITE_FAILED", "$why") }
             let codex = assets.Codex { program: at.places.codex.clone(), folder: at.places.runtime.clone() }
             .Found(assets.search(catalog_beside(at.font_path), codex, wanted, mut fonts) catch { why => fail failure(why.code, why.message) })
         }
@@ -102,18 +103,12 @@ priv fn saved_assets(places: Places) -> Vec<SavedAsset> needs { std.sys.Fs } {
     [
         SavedAsset {
             id: text_of_field(x, "id"), title: text_of_field(x, "title"), entity: text_of_field(x, "entity"), page: text_of_field(x, "sourcePageUrl"), license: text_of_field(x, "license")
-            picture: small_picture(text_of_field(x, "previewDataURL"))
+            reason: text_of_field(x, "rationale"), preview: small_picture(text_of_field(x, "previewDataURL"))
         } for x in records_of(places)
     ]
 }
 
-priv fn small_picture(url: str) -> Option<raster.Pixels> {
-    if !url.starts_with(PNG_URL) { return .None }
-    let png = std.enc.base64_decode_vec(url[PNG_URL.len()..], .Standard) catch { _ => return .None }
-    let read = try image.decode(png, image.Caps.default())
-    let .Ok(image.Image { w, h, pixels }) = move read else { return .None }
-    .Some(raster.Pixels.from_straight(w, h, move pixels))
-}
+priv fn small_picture(url: str) -> Vec<u8> { if url.starts_with(PNG_URL) { std.enc.base64_decode_vec(url[PNG_URL.len()..], .Standard) ?? [] } else { [] } }
 
 /// What the client wants done, once its parameters are checked.
 priv fn order_of(method: str, p: std.json.Value) -> Order fails { Failure } {
@@ -226,6 +221,27 @@ fn Session.conclude(mut s: Session, mut e: editor.Editor, client: u64, move outc
     }
 }
 
+/// How large a picture that a person chose is at most.
+priv const CHOSEN_SIDE: f64 = 256.0
+
+/// Places an asset for the person, with its middle at a point of the drawing.
+pub fn Host.place_asset(mut h: Host, mut e: editor.Editor, move asset: ReadyAsset, middle: geo.Point, now: f64) needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
+    let (w, tall) = (asset.picture.width, asset.picture.height)
+    let place = Fields {}
+    place.set_text("id", asset.id)
+    place.set_number("x", middle.x)
+    place.set_number("y", middle.y)
+    place.set_number("width", CHOSEN_SIDE * geo.js.min(1.0, w / tall))
+    place.set_text("positioning", "cursor")
+    h.session.ready_asset = .Some(move asset)
+    let out = std.json.Writer.new()
+    out.begin_object()
+    let done = try run_change(mut h.session, mut e, now, [Step { method: "asset_place", params: (move place).finish() }], false, mut out)
+    h.session.ready_asset = .None
+    let _ = h.session.observe(e)
+    done?
+}
+
 fn found_json(found: assets.Found, job: str, revision: u64) -> str {
     let w = std.json.Writer.with_capacity(4096)
     w.begin_object()
@@ -243,7 +259,7 @@ fn found_json(found: assets.Found, job: str, revision: u64) -> str {
         if c.license is .Some(text) { w.field_str("license", text) }
         if c.license_url is .Some(url) { w.field_str("licenseUrl", url) }
         if c.svg_color is .Some(color) { w.field_str("svgColor", color) }
-        if c.preview is .Some(preview) { w.field_str("previewDataURL", png_url(preview.png)) }
+        if c.preview is .Some(preview) { w.field_str("previewDataURL", png_url(preview)) }
         w.end_object()
     }
     w.end_array()
