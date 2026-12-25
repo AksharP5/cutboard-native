@@ -3,7 +3,7 @@ import {
 } from "@excalidraw/element";
 import { getFontString, getLineHeight } from "@excalidraw/common";
 
-import { createNativeCanvas } from "../engine/upstream";
+import { createCanvas } from "./canvas";
 import type { rng } from "./fixture";
 import { cut, elementMaker, type AnyElement } from "./shape-scene";
 
@@ -16,7 +16,7 @@ const WORDS = ["Hello", "box", "server", "A longer label", "fi fl ffi", "Tj AV T
 
 /** A small picture with a gradient, an edge and transparency, so scaling and cropping show. */
 export function picture(r: Rng, width: number, height: number) {
-  const canvas = createNativeCanvas(width, height);
+  const canvas = createCanvas(width, height);
   const context = canvas.getContext("2d");
   const wash = context.createLinearGradient(0, 0, width, height);
   wash.addColorStop(0, `rgb(${r.int(0, 255)}, 80, 200)`);

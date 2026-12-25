@@ -25,7 +25,7 @@ pub fn Desk.fulfil(mut d: Desk, mut app: platform.App, move request: editor.Requ
         }
         .AskSavePath { id, name, extension } => {
             let filters: Vec<platform.Filter> = [platform.Filter { name: "${std.text.upper(extension)}", extensions: [extension.clone()] }, any_file()]
-            let shown = app.save_file(d.window, platform.FileDialog { filters, location: if d.folder == "" { name } else { std.path.join(d.folder, name) } })
+            let shown = app.save_file(d.window, platform.FileDialog { filters, location: if d.folder == "" { name } else { service.join(d.folder, name) } })
             d.dialogs.push((shown, .Path { id, drawing: d.drawing }))
         }
         .WriteFile { id, path, bytes, replaces } => {
@@ -60,7 +60,7 @@ fn Desk.on_dialog(mut d: Desk, mut app: platform.App, move answer: platform.Dial
     let .Some(at) = d.dialogs.find_index({ x => x.0 == answer.id }) else { return }
     let .Ok((_, asked)) = try d.dialogs.remove(at) else { return }
     if answer.error is .Some(reason) { d.say(reason) }
-    if answer.paths.len() > 0 { if std.path.parent_view(answer.paths[0]) is .Some(folder) { d.folder = folder.to_owned() } }
+    if answer.paths.len() > 0 { if service.folder_of(answer.paths[0]) is .Some(folder) { d.folder = folder.to_owned() } }
     match asked {
         .Files { id, purpose } => {
             if answer.paths.is_empty() { d.given_up = .None }
@@ -114,7 +114,7 @@ pub fn Desk.take_answer(mut d: Desk, mut app: platform.App, move answer: Answer)
     if draft is .Some((aside, why)) { d.host.session.place_draft(d.editor, aside, why) }
     if move picture is .Some((file_id, shown)) { d.images.insert(file_id, move shown) }
     if move copy is .Some(c) {
-        let done = try app.write_clipboard(d.window, picture_items(c.mime, move c.bytes))
+        let done = try app.write_clipboard(d.window, move c.items)
         d.send(mut app, .Reply(.Saved { id: c.id, outcome: if done is .Err(e) { .Failed(e.reason.clone()) } else { .Done } }))
     }
     if library_stamp != "" { d.library_stamp = move library_stamp }

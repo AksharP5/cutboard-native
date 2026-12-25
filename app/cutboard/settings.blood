@@ -20,15 +20,15 @@ pub struct Settings {
 /// The settings of the last time. At the first start those of the Cutboard before this one, in `old_folder`.
 fn Settings.read(old_folder: str) -> Settings needs { std.sys.Env, std.sys.Fs } {
     let folder = match std.sys.Env.var("CUTBOARD_HOME") {
-        .Some(home) => if std.path.is_abs(home) { std.path.join(home, "config") } else { "" }
+        .Some(home) => if service.is_whole_path(home) { service.join(home, "config") } else { "" }
         .None => ""
     }
     if folder == "" { if (try platform.app_dirs("cutboard")) is .Ok(dirs) { folder = dirs.config.clone() } }
-    let path = std.path.join(folder, FILE)
+    let path = service.join(folder, FILE)
     if (try std.sys.Fs.exists(path)).ok() ?? true { return Settings { known: settings_at(path), path } }
-    let old = settings_at(std.path.join(old_folder, "preferences/app-state.json"))
+    let old = settings_at(service.join(old_folder, "preferences/app-state.json"))
     let known = if old.get_view("appState") is .Some(state) { state.to_owned() } else { std.json.object().finish() }
-    if settings_at(std.path.join(old_folder, "preferences/language.json")).get_view("language") is .Some(code) {
+    if settings_at(service.join(old_folder, "preferences/language.json")).get_view("language") is .Some(code) {
         let with_language = std.json.object()
         with_language.push("language", code.to_owned())
         known = merge_settings(known, std.json.Value.Null, (move with_language).finish())
@@ -101,7 +101,7 @@ fn Settings.keep(mut s: Settings, now: std.json.Value) needs { std.sys.Fs } {
     if now.encode() == s.known.encode() { return }
     let merged = merge_settings(settings_at(s.path), s.known, now)
     let _ = try {
-        if std.path.parent_view(s.path) is .Some(folder) { std.sys.Fs.make_dir_all(folder)? }
+        if service.folder_of(s.path) is .Some(folder) { std.sys.Fs.make_dir_all(folder)? }
         std.sys.Fs.write(s.path, std.bytes.of_str(merged.encode()))?
     }
     s.known = now.clone()
