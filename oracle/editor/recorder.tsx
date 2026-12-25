@@ -112,8 +112,9 @@ export class Recorder {
     return this.names.get(id)!;
   }
 
-  /** The name the script knows an element or group by; `unseen` for what never was in the scene, like a preview. */
-  named = (id: string | null | undefined) => (id == null ? null : this.names.get(id) ?? (/^id\d+$/.test(id) ? "unseen" : id));
+  /** The name the script knows an element or group by; `unseen` for what never was in the scene, like a preview, and
+   * for the id that the Mermaid converter draws for a picture. */
+  named = (id: string | null | undefined) => (id == null ? null : this.names.get(id) ?? (/^(id\d+|[\w-]{21})$/.test(id) ? "unseen" : id));
 
   /** `value` with the names of the script instead of ids, wherever a string is not prose. */
   rename(value: unknown): Json {

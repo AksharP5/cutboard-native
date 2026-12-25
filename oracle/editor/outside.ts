@@ -72,14 +72,15 @@ async function settle() {
   library = await h.app.library.getLatestLibrary();
 }
 
-export const watch: Case["watch"] = ({ h }) => {
+export const watch: Case["watch"] = r => {
+  const { h } = r;
   const s = h.state;
   return {
     linkPopup: s.showHyperlinkPopup || null,
     embed: s.activeEmbeddable && [s.activeEmbeddable.element.id, s.activeEmbeddable.state],
     sidebar: s.openSidebar?.tab ?? null,
     error: s.errorMessage,
-    files: Object.values(h.app.files).map(file => `${file.id} ${file.mimeType}`).sort(),
+    files: Object.values(h.app.files).map(file => `${r.named(file.id)} ${file.mimeType}`).sort(),
     splits: s.splitOnPaste,
     background: s.viewBackgroundColor,
     grid: s.gridModeEnabled,
@@ -167,6 +168,11 @@ function worldOf(r: Recorder) {
     },
     toastButton() {
       return step({ do: "toastButton" }, () => { fireEvent.click(document.querySelector(".Toast__action")!); });
+    },
+    /** Clicks one of the charts, or the text, that a pasted table can become. */
+    chart(kind: "bar" | "line" | "radar" | "text") {
+      const label = { bar: "Bar chart", line: "Line chart", radar: "Radar chart", text: "Plain text" }[kind];
+      return step({ do: "chart", kind }, () => { fireEvent.click(document.querySelector(`.ChartPreview[aria-label="${label}"]`)!); });
     },
     /** Types into the field of the popup and presses Enter, or clicks one of its buttons. */
     link(what: "type" | "edit" | "remove", value = "", element = "") {
