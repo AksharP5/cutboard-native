@@ -81,22 +81,33 @@ fn Chrome.describe(mut c: Chrome, mut e: editor.Editor) {
     c.parts.has_drawn = true
     if e.state.zen_mode_enabled { c.parts.was_zen = true }
     e.ui.insets = c.parts.regions.insets(c.ui.is_rtl)
-    e.ui.side_panels = c.side_panels(e)
+    e.ui.panels = c.side_panels(e)
     e.ui.keeps_sidebar = c.parts.docked > 0.0
 }
 
-/// The part of `getSideInsets` that `getTextViewportOffsets` asks for.
+/// `getSideUIRect` of what a text is kept clear of. The styles panel reserves its side while nothing is selected.
 priv fn Chrome.side_panels(c: Chrome, e: editor.Editor) -> editor.SidePanels {
-    let has_styles = c.parts.device.styles_panel is .Full && !e.state.zen_mode_enabled
-    let start = if has_styles { c.parts.styles_reach } else { 0.0 }
-    let end = if c.parts.device.is_phone() { 0.0 } else { c.parts.docked }
-    let stats: Option<geo.Bounds> = if c.parts.stats.panel != 0 { c.ui.rect(c.parts.stats.panel) } else { .None }
+    let w = c.screen.w - e.state.offset_left
+    let is_rtl = c.ui.is_rtl
+    let docked = if c.parts.device.is_phone() { 0.0 } else { c.parts.docked }
+    let styles: Option<geo.Bounds> = if c.parts.device.styles_panel is .Full && !e.state.zen_mode_enabled {
+        let shown = c.panel(e, c.parts.styles_id)
+        let top: f64 = if shown is .Some(b) { b.y1 } else { 0.0 }
+        let bottom: f64 = if shown is .Some(b) { b.y2 } else { 0.0 }
+        let reach = c.parts.styles_reach
+        .Some(if is_rtl { geo.Bounds { x1: w - reach, y1: top, x2: w, y2: bottom } } else { geo.Bounds { x1: 0.0, y1: top, x2: reach, y2: bottom } })
+    } else { .None }
+    let sidebar: Option<geo.Bounds> = if docked > 0.0 {
+        .Some(if is_rtl { geo.Bounds { x1: 0.0, y1: 0.0, x2: docked, y2: c.screen.h } } else { geo.Bounds { x1: w - docked, y1: 0.0, x2: w, y2: c.screen.h } })
+    } else { .None }
+    editor.SidePanels { sidebar, stats: c.panel(e, c.parts.stats.panel), styles }
+}
+
+/// Where a panel is on the canvas, while it is shown.
+priv fn Chrome.panel(c: Chrome, e: editor.Editor, id: u64) -> Option<geo.Bounds> {
+    let b = c.ui.rect(id)?
     let (dx, dy) = (e.state.offset_left, e.state.offset_top)
-    editor.SidePanels {
-        left: if c.ui.is_rtl { end } else { start }
-        right: if c.ui.is_rtl { start } else { end }
-        stats: if stats is .Some(b) { .Some(geo.Bounds { x1: b.x1 - dx, y1: b.y1 - dy, x2: b.x2 - dx, y2: b.y2 - dy }) } else { .None }
-    }
+    .Some(geo.Bounds { x1: b.x1 - dx, y1: b.y1 - dy, x2: b.x2 - dx, y2: b.y2 - dy })
 }
 
 priv fn draw_frame(mut ui: widget.Ui, mut p: Parts, mut fonts: typeface.Fonts, mut e: editor.Editor, screen: widget.Screen) {

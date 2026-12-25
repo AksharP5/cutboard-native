@@ -88,7 +88,8 @@ pub fn LiveElements.update(mut l: LiveElements, scene: model.Scene) {
     pub is_mobile_device: bool = false
     /// How far the visible panels reach into the canvas from each edge.
     pub insets: model.Offsets = model.Offsets {}
-    pub side_panels: SidePanels = SidePanels {}
+    /// Where the panels are that a text being typed stays clear of.
+    pub panels: SidePanels = SidePanels {}
     /// The sidebar is docked and there is room for it, so inserting from the library leaves it open.
     pub keeps_sidebar: bool = false
     /// `convertElementTypePopupAtom`: the panel that changes the shape of the selection is open.
@@ -105,16 +106,6 @@ pub fn LiveElements.update(mut l: LiveElements, scene: model.Scene) {
     pub exports_dark: Option<bool> = .None
     /// `getDefaultExportScale`: that of the screen.
     pub default_export_scale: f64 = 1.0
-}
-
-/// What a text that is typed or pasted keeps clear of, in screen pixels.
-@derive(Copy, Eq, Show)
-pub struct SidePanels {
-    /// How far the sidebar and the styles panel reach into the canvas, the latter even while it is hidden.
-    pub left: f64 = 216.0
-    pub right: f64 = 0.0
-    /// The stats, relative to the canvas, while they are shown.
-    pub stats: Option<geo.Bounds> = .None
 }
 
 @derive(Copy, Eq, Show) pub enum EyeDropper { Stroke, Background, BucketFill }
@@ -196,6 +187,8 @@ priv struct Seen {
     /// What `scrolledOutside` was computed for.
     outside_of: Option<OutsideKey> = .None
     is_outside: bool = false
+    /// `finish_line_later` was called in this event.
+    finished_line: bool = false
 }
 
 /// `scene` should have been restored. Its `env` is the only source of random numbers.
@@ -329,6 +322,21 @@ pub fn Editor.next_id(mut e: Editor) -> u32 {
 priv fn start_event(mut e: Editor, now: f64) {
     e.now = now
     e.scene.env.now = now
+    e.seen.finished_line = false
+    if leaves_line_open(e) { finish_line_later(mut e) }
+}
+
+/// The points of a line are open that is no longer selected.
+priv fn leaves_line_open(e: Editor) -> bool {
+    let .Some(line) = e.state.selected_linear_element else { return false }
+    line.is_editing && !e.state.selected_element_ids.contains(line.element_id)
+}
+
+/// Upstream finishes such a line on a timer, again and again until something is selected. The last of those comes after
+/// the event that selects it. Here it is once in each event.
+priv fn finish_line_later(mut e: Editor) {
+    e.seen.finished_line = true
+    e.deferred.push(.Perform(.Finalize(FinalizeInput { only_if_editing: true })))
 }
 
 /// Commits, then runs what was put off, until there is nothing left.
@@ -338,9 +346,10 @@ priv fn settle(mut e: Editor) {
         for task in move std.mem.take(mut e.deferred) { perform_deferred(mut e, move task) }
     }
     request_pictures(mut e)
-    if e.cursor.sent != e.cursor.shown {
-        e.cursor.sent = e.cursor.shown.clone()
-        e.requests.push(.SetCursor(e.cursor.shown.clone()))
+    let cursor = e.visible_cursor()
+    if e.cursor.sent != cursor {
+        e.cursor.sent = cursor.clone()
+        e.requests.push(.SetCursor(move cursor))
     }
 }
 
@@ -380,6 +389,7 @@ priv fn fire(mut e: Editor, kind: TimerKind) {
 /// seen by the next round, as upstream's nested `setState` is.
 priv fn commit(mut e: Editor) {
     for _ in 0..8 {
+        follow_edited_text(mut e)
         let after = follow_ups(mut e)
         e.store.commit(mut e.history, e.scene, e.state)
         if after.is_empty() { return }
@@ -437,11 +447,7 @@ priv fn follow_ups(mut e: Editor) -> Vec<FollowUp> {
         e.seen.linking = linking
         out.push(.ClearLinkHover)
     }
-    if e.state.selected_linear_element is .Some(editing) {
-        if editing.is_editing && !e.state.selected_element_ids.contains(editing.element_id) {
-            e.deferred.push(.Perform(.Finalize(FinalizeInput { only_if_editing: true })))
-        }
-    }
+    if !e.seen.finished_line && leaves_line_open(e) { finish_line_later(mut e) }
     let stale = [id.clone() for id in e.state.selected_element_ids.items_view() if e.scene.get(id).is_none()]
     if stale.len() > 0 { out.push(.Deselect(move stale)) }
     if e.state.editing_text_element is .Some(id) {

@@ -318,17 +318,23 @@ const handOf = (r: Recorder): Hand => {
   return hand;
 };
 
+/** The keys below would go to the text being edited. */
+const leaveText = async (r: Recorder) => { if (r.typing) await r.press("Escape"); };
+
 const paste: Move = async (r, rng) => {
+  await leaveText(r);
   const { o, held } = handOf(r);
   await r.move(...somewhere(r, rng));
   if (held) await o.paste({ text: held }, { isPlain: rng.chance(0.2) });
 };
 const copy: Move = async r => {
+  await leaveText(r);
   const hand = handOf(r);
   const copied = await hand.o.copy();
   if (copied) hand.held = copied;
 };
 const text: Move = async (r, rng) => {
+  await leaveText(r);
   const { o } = handOf(r);
   await r.move(...somewhere(r, rng));
   await o.paste({ text: rng.pick(PASTED) }, { isPlain: rng.chance(0.3) });

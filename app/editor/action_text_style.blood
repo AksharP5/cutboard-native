@@ -13,15 +13,10 @@ pub fn restyle_texts(mut e: Editor, update: model.ElementUpdate) {
             normalize_note(mut e, i)
             continue
         }
+        let old_height = e.scene.elements[i].height
         e.update_element(i, update.clone())
-        lay_out_text(mut e, i)
+        redraw_restyled_text(mut e, i, old_height)
     }
-}
-
-/// `redrawTextBoundingBox` within the text's own container.
-priv fn lay_out_text(mut e: Editor, i: u64) {
-    let container = e.find(e.scene.elements[i].container_id)
-    let _ = shape.redraw_text_bounding_box(mut e.scene, i, container, mut e.fonts)
 }
 
 priv const FONT_SIZE_RELATIVE_INCREASE_STEP: f64 = 0.1
@@ -58,7 +53,7 @@ pub fn change_font_size(mut e: Editor, change: FontSizeChange) -> ActionResult {
         }
         let update = shape.get_base_font_size_update(old, size, e.scene)
         e.update_element(i, move update)
-        lay_out_text(mut e, i)
+        redraw_restyled_text(mut e, i, old.height)
         keep_text_in_place(mut e, i, old)
         before.push((i, move old))
     }
@@ -141,7 +136,7 @@ priv fn preview_font(mut e: Editor, family: model.FontFamily, resets_containers:
             }
         }
     }
-    for i in changed { lay_out_text(mut e, i) }
+    for i in changed { redraw_restyled_text(mut e, i, e.scene.elements[i].height) }
 }
 
 /// What the font picker keeps while it is open: the text being edited, or the selection.
@@ -175,7 +170,7 @@ priv fn take_back_preview(mut e: Editor) -> ActionResult {
             // The layout is another text's by now.
             if font_restored(e.scene.elements[i], old) is .Some(update) {
                 e.update_element(i, move update)
-                lay_out_text(mut e, i)
+                redraw_restyled_text(mut e, i, e.scene.elements[i].height)
             }
             continue
         }

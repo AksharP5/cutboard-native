@@ -20,10 +20,10 @@ pub fn paste_text(mut e: Editor, given: str, is_plain_paste: bool) {
     if content == "" { return }
     let is_phone = e.ui.form_factor is .Phone
     let as_lines = !is_plain_paste && !is_phone && e.state.split_on_paste
-    let offsets = e.text_viewport_offsets(.None)
+    let offsets = text_viewport_offsets(e, .None)
     let pasted = paste_within(mut e, content, as_lines, offsets)
-    if e.ui.side_panels.stats.is_some() {
-        let beside = e.text_viewport_offsets(.Some(common_box(pasted.elements)))
+    if e.ui.panels.stats.is_some() {
+        let beside = text_viewport_offsets(e, .Some(common_box(pasted.elements)))
         if beside != offsets { pasted = paste_within(mut e, content, as_lines, beside) }
     }
     let Laid { elements, whole } = move pasted
@@ -55,7 +55,7 @@ priv struct Laid { elements: Vec<model.Element>, whole: model.Element }
 /// `createTextElements`, then moved to where all of a wrapped text is in view.
 priv fn paste_within(mut e: Editor, content: str, as_lines: bool, offsets: model.Offsets) -> Laid {
     let at = e.state.to_scene(e.pointers.position.x, e.pointers.position.y)
-    let laid = lay_out_paste(mut e, content, as_lines, at, e.max_text_width(offsets))
+    let laid = lay_out_paste(mut e, content, as_lines, at, max_text_width(e, offsets))
     if laid.elements.all({ x => x.auto_resize }) { return laid }
     let .Some(view) = e.scroll_bounds_into_view(common_box(laid.elements), offsets) else { return laid }
     let dx = view.scroll_x - e.state.scroll_x
@@ -259,28 +259,4 @@ priv fn replace_texts(mut e: Editor, previous: [u64], move next: Vec<model.Eleme
 priv fn Editor.select_only(mut e: Editor, ids: [str]) {
     e.state.selected_element_ids.clear()
     for id in ids { e.state.selected_element_ids.insert(id.clone()) }
-}
-
-/// `getTextViewportOffsets`: what a typed or pasted text keeps clear of, in screen pixels: the panels at the sides, and
-/// some room at every edge. The stats count only for a text beside them, given by its box.
-pub fn Editor.text_viewport_offsets(e: Editor, text: Option<geo.Bounds>) -> model.Offsets {
-    let room = model.TEXT_VIEWPORT_PADDING
-    let left = e.ui.side_panels.left
-    let right = e.ui.side_panels.right
-    if text is .Some(b) && e.ui.side_panels.stats is .Some(stats) {
-        let top = (b.y1 + e.state.scroll_y) * e.state.zoom
-        let bottom = (b.y2 + e.state.scroll_y) * e.state.zoom
-        if top < stats.y2 + room && bottom > stats.y1 - room {
-            if (stats.x1 + stats.x2) / 2.0 < e.state.width / 2.0 { left = geo.js.max(left, stats.x2) } else { right = geo.js.max(right, e.state.width - stats.x1) }
-        }
-    }
-    model.Offsets { top: room, right: right + room, bottom: room, left: left + room }
-}
-
-/// `getMaxTextWidth`: how wide a text gets by typing or pasting before it wraps, in the scene.
-pub fn Editor.max_text_width(e: Editor, offsets: model.Offsets) -> f64 {
-    let zoom = e.state.zoom
-    let view = e.state.width - offsets.left - offsets.right
-    let widest = if zoom < 1.0 { geo.js.min(model.TEXT_MAX_WRAP_WIDTH / zoom, model.TEXT_MAX_WRAP_WIDTH_ZOOMED_OUT) } else { model.TEXT_MAX_WRAP_WIDTH }
-    geo.js.min(if view > 0.0 { view / zoom } else { std.f64.INFINITY }, widest)
 }
