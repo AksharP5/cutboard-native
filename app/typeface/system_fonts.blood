@@ -92,7 +92,7 @@ pub fn Fonts.needs_system(fonts: Fonts) -> bool {
 
 /// Opens system fonts for the characters that came up missing since the last call. Answers whether any were found;
 /// text with such characters then has other widths and has to be measured and laid out again.
-pub fn Fonts.load_missing(mut fonts: Fonts) -> bool needs { SystemFonts, std.sys.Fs } {
+pub fn Fonts.load_missing(mut fonts: Fonts) -> bool needs { SystemFonts, std.sys.Fs, std.tasks.Tasks } {
     if !fonts.needs_system() { return false }
     if fonts.missing.files is .None {
         fonts.missing.files = .Some([FontFile { name: font_name(path), path: path.clone() } for path in SystemFonts.files()])
@@ -207,22 +207,21 @@ priv fn plainest_face(d: [u8]) -> u32 {
     best
 }
 
-@derive(Copy)
-priv struct Found { file: u64, oddity: u32 }
-
-/// Reads the character map of every font file, for characters none of the well-known fonts has.
-priv fn load_best(mut fonts: Fonts, files: Vec<FontFile>, chars: Vec<u32>) needs { std.sys.Fs } {
-    let best: Vec<Option<Found>> = [.None for _ in chars]
-    for i in 0..files.len() {
-        // Fonts of boxes or of nothing for every character there is.
-        if files[i].name.starts_with("lastresort") || files[i].name.starts_with("adobeblank") { continue }
-        let .Ok(file) = try std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(files[i].path)) else { continue }
-        score_font(file.view_of(), i, chars, mut best)
-        let _ = try std.ReadMap.close(move file)
-    }
+/// Reads the character map of every font file, for characters none of the well-known fonts has. Of the files that have
+/// a character it takes the one that is most like upright text of normal weight.
+priv fn load_best(mut fonts: Fonts, files: Vec<FontFile>, chars: Vec<u32>) needs { std.sys.Fs, std.tasks.Tasks } {
+    let scores = std.tasks.par_map(files, { file => score_file(file, chars) })
     for i in 0..chars.len() {
         if has_system_glyph(mut fonts, chars[i]) { continue }
-        if best[i] is .Some(found) && open_font(mut fonts, files[found.file].path, chars[i]) is .Some(face) {
+        let best: u64 = 0
+        let least = std.u32.MAX
+        for j in 0..files.len() {
+            if i < scores[j].len() && scores[j][i] < least {
+                least = scores[j][i]
+                best = j
+            }
+        }
+        if least < std.u32.MAX && open_font(mut fonts, files[best].path, chars[i]) is .Some(face) {
             fonts.system.push(face)
         } else {
             fonts.missing.nowhere.push(chars[i])
@@ -230,19 +229,30 @@ priv fn load_best(mut fonts: Fonts, files: Vec<FontFile>, chars: Vec<u32>) needs
     }
 }
 
-priv fn score_font(d: [u8], file: u64, chars: Vec<u32>, mut best: Vec<Option<Found>>) {
-    if face_count(d) == 0 { return }
+/// How ill-suited a font is for each of the characters, `u32.MAX` when it lacks one. Empty when it is of no use.
+priv fn score_file(file: FontFile, chars: Vec<u32>) -> Vec<u32> needs { std.sys.Fs } {
+    // Fonts of boxes or of nothing for every character there is.
+    if file.name.starts_with("lastresort") || file.name.starts_with("adobeblank") { return [] }
+    let .Ok(map) = try std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(file.path)) else { return [] }
+    let scores = score_font(map.view_of(), chars)
+    let _ = try std.ReadMap.close(move map)
+    scores
+}
+
+priv fn score_font(d: [u8], chars: Vec<u32>) -> Vec<u32> {
+    if face_count(d) == 0 { return [] }
     let index = plainest_face(d)
     let face = Face { file: 0, index }
     face.open(d)
-    for i in 0..chars.len() {
-        if face.glyph(d, chars[i]) == 0 { continue }
-        let odd = oddity(d, face_start(d, index))
-        let script = script_of(chars[i])
-        if is_complex(script) && shaper_for(script, chosen_script(d, face.gsub, script)) == .Default { odd += 2000 }
-        if best[i] is .Some(found) && found.oddity <= odd { continue }
-        best[i] = .Some(Found { file, oddity: odd })
-    }
+    if !chars.any({ c => face.glyph(d, c) != 0 }) { return [] }
+    [score_char(d, face, index, c) for c in chars]
+}
+
+priv fn score_char(d: [u8], face: Face, index: u32, c: u32) -> u32 {
+    if face.glyph(d, c) == 0 { return std.u32.MAX }
+    let script = script_of(c)
+    let is_unreadable = is_complex(script) && shaper_for(script, chosen_script(d, face.gsub, script)) == .Default
+    oddity(d, face_start(d, index)) + (if is_unreadable { 2000 } else { 0 })
 }
 
 /// Scripts that can't be read without the font's substitutions.
