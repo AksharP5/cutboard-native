@@ -29,6 +29,8 @@ CI installs each build on Windows Server 2025 and macOS 15 and uses it there wit
 - A Japanese input method, text from Notepad, a picture into Paint, and a picture and a drawing dropped from the Explorer.
 - Scaling of 150% and 200%, two strokes of the pen of more than a thousand points, `cutboard` in a new terminal, and the uninstaller, which leaves drawings and settings.
 
+Known to differ on macOS: after Cmd+Shift+G, "Go to folder", in a panel for files, Enter doesn't press Save or Open. Click it. TextEdit's panel does take Enter then, so this is about how SDL shows the panel.
+
 Known to differ on Windows: the first press ever in a web page of a drawing may not give it the keyboard. Press again. It comes from WebView2 setting up its new profile and doesn't happen after that.
 
 Not tried:

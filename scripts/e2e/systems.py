@@ -16,6 +16,7 @@ import sys
 import tempfile
 import time
 import traceback
+import unicodedata
 import zlib
 from pathlib import Path
 
@@ -213,7 +214,7 @@ def draws(start, folder):
     # A space and letters outside ASCII, which every part of the way has to keep.
     made = a.save(folder / "Drawing é one.excalidraw")
     a.shot("saved")
-    assert a.window().title in ("Drawing é one.excalidraw - Cutboard", ""), a.window().title
+    assert unicodedata.normalize("NFC", a.window().title) in ("Drawing é one.excalidraw - Cutboard", ""), a.window().title
     kinds = [e["type"] for e in made]
     assert kinds == [*SHAPES.values(), "freedraw", "text", "frame"], kinds
     first = made[0]
@@ -284,8 +285,12 @@ def keeps_work(start, folder):
 
 def agents(start, folder):
     """The command line and an MCP client change the drawing in the open window."""
-    path = write(folder / "agent.excalidraw", box("a"))
+    path = write(folder / "Agent é.excalidraw", box("a"))
     a = start(path)
+    # Any mix of capitals names the same file, and on a Mac either way to write the accent.
+    for name in (path.name.upper(), path.name.lower(), *([unicodedata.normalize("NFD", path.name)] if sys.platform == "darwin" else [])):
+        found = a.call("ping", file=path.with_name(name))
+        assert found.returncode == 0 and json.loads(found.stdout)["enginePid"] == a.program.pid, (name, found.stdout, found.stderr)
     red = {"type": "rectangle", "x": 600, "y": 200, "width": 200, "height": 100, "backgroundColor": "#ff0000", "fillStyle": "solid", "strokeColor": "#ff0000", "roughness": 0}
     asked = [
         {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}},
