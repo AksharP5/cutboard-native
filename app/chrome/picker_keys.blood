@@ -1,0 +1,111 @@
+/// The keys of the colour picker's popup, which has them while it is open. Port of `keyboardNavHandlers.ts`.
+namespace chrome
+
+/// `arrowHandler`: where an arrow key goes from `at` among `count` colours in rows of five.
+priv fn arrow_from(key: str, at: Option<u64>, count: u64) -> Option<u64> {
+    let row = model.COLORS_PER_ROW
+    match key {
+        "ArrowLeft" => .Some(if at is .Some(i) && i > 0 { i - 1 } else { count - 1 })
+        "ArrowRight" => .Some(if at is .Some(i) { (i + 1) % count } else { 0 })
+        "ArrowDown" => {
+            let to = if at is .Some(i) { i + row } else { row - 1 }
+            .Some(if to < count { to } else { (at ?? 0) % row })
+        }
+        "ArrowUp" => {
+            let rows = (count + row - 1) / row
+            let i = at ?? return if row * rows - row - 1 < count { .Some(row * rows - row - 1) } else { .None }
+            let to = if i >= row { i - row } else { row * rows + i - row }
+            if to < count { .Some(to) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+/// `colorPickerKeyNavHandler`. Whether the key was for the picker.
+fn Parts.picker_key(mut p: Parts, mut e: editor.Editor, k: editor.Key, is_typing: bool) -> bool {
+    let picker = p.open_picker(mut e) ?? return false
+    if !picker.has_palette || is_typing && k.key != "Tab" || k.mods.command() { return false }
+    if k.key == "Escape" {
+        if p.eye.is_some() { p.close_eye_dropper(mut e) } else { e.state.open_popup = .None }
+        return true
+    }
+    if k.key == "Alt" {
+        p.hold_eye_dropper(mut e, picker.popup)
+        return true
+    }
+    if k.key == "i" {
+        p.toggle_eye_dropper(mut e, picker.popup)
+        return true
+    }
+    let palette = model.element_color_palette()
+    let place = if picker.color is .Some(color) { place_in_palette(palette, color) } else { .None }
+    let shade: Option<u64> = .None
+    if place is .Some((i, at)) { if palette[i].shades.len() > 1 { shade = .Some(at) } }
+    if k.key == "Tab" {
+        p.next_section(mut e, picker, palette, place, shade, k.mods.shift)
+        return true
+    }
+    if p.picker_hotkey(mut e, picker, palette, place, shade, k) { return true }
+    if p.picker.section is .Shades && shade is .Some(at) && place is .Some((i, _)) {
+        let to = arrow_from(k.key, .Some(at), model.COLORS_PER_ROW) ?? return false
+        p.pick(mut e, picker, palette[i].shades[to], .Shades)
+        return true
+    }
+    if p.picker.section is .Base && place is .Some((i, _)) {
+        let to = arrow_from(k.key, .Some(i), palette.len()) ?? return false
+        // Over what this picker leaves out, and on.
+        if !picker.offers_transparent && palette[to].name == "transparent" { to = arrow_from(k.key, .Some(to), palette.len()) ?? return false }
+        p.pick(mut e, picker, shade_at(palette[to], p.picker.shade), .Base)
+        return true
+    }
+    if p.picker.section is .Custom && !p.picker.customs.is_empty() {
+        let at = if picker.color is .Some(color) { p.picker.customs.find_index({ c => c == color }) } else { .Some(0) }
+        let to = arrow_from(k.key, at, p.picker.customs.len()) ?? return false
+        p.pick(mut e, picker, p.picker.customs[to].clone(), .Custom)
+        return true
+    }
+    false
+}
+
+/// `hotkeyHandler`: Shift with a digit for the shades, a digit for the drawing's own colours, letters for the palette.
+priv fn Parts.picker_hotkey(mut p: Parts, mut e: editor.Editor, picker: Picker, palette: [model.PaletteColor], place: Option<(u64, u64)>, shade: Option<u64>, k: editor.Key) -> bool {
+    if k.mods.shift && shade.is_some() && k.code.starts_with("Digit") && place is .Some((i, _)) {
+        let n = k.code.byte(5)
+        if n >= '1' && n <= '5' {
+            p.pick(mut e, picker, palette[i].shades[(n - '1').to_u64()], .Shades)
+            return true
+        }
+    }
+    if k.key.len() != 1 { return false }
+    let n = k.key.byte(0)
+    if n >= '1' && n <= '5' && (n - '1').to_u64() < p.picker.customs.len() {
+        p.pick(mut e, picker, p.picker.customs[(n - '1').to_u64()].clone(), .Custom)
+        return true
+    }
+    let i = PICKER_HOTKEYS.find_index({ key => key == k.key }) ?? return false
+    let color = shade_at(palette[i], p.picker.shade)
+    // The key of a colour that is left out does nothing, and nobody else gets it.
+    if picker.offers_transparent || !model.is_transparent(color) { p.pick(mut e, picker, color, .Base) }
+    true
+}
+
+/// Tab goes round the groups of colours that there are, and the field.
+priv fn Parts.next_section(mut p: Parts, mut e: editor.Editor, picker: Picker, palette: [model.PaletteColor], place: Option<(u64, u64)>, shade: Option<u64>, is_back: bool) {
+    let sections: Vec<PickerSection> = []
+    if !p.picker.customs.is_empty() { sections.push(.Custom) }
+    sections.push(.Base)
+    if shade.is_some() { sections.push(.Shades) }
+    sections.push(.Hex)
+    let n = sections.len()
+    let next = if sections.find_index({ s => s == p.picker.section }) is .Some(i) { sections[if is_back { (i + n - 1) % n } else { (i + 1) % n }] } else if is_back { sections[n - 1] } else { sections[0] }
+    p.picker.section = next
+    p.picker.must_focus = true
+    if next is .Custom { p.pick(mut e, picker, p.picker.customs[0].clone(), .Custom) }
+    if next is .Base && place.is_none() { p.pick(mut e, picker, model.COLOR_BLACK, .Base) }
+}
+
+priv fn Parts.pick(mut p: Parts, mut e: editor.Editor, picker: Picker, color: str, section: PickerSection) {
+    p.picker.section = section
+    p.picker.must_focus = true
+    p.take_color(mut e, picker.popup, color)
+}
