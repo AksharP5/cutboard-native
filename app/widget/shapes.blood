@@ -3,7 +3,7 @@ namespace widget
 
 /// A `Type` with nothing left open.
 @derive(Copy, Eq)
-struct Setting { family: u32, size: f64, weight: typeface.Weight, line: f64, spacing: f64, bold: Span = Span {} }
+struct Setting { family: u32, size: f64, weight: typeface.Weight, line: f64, spacing: f64, bold: Span = Span {}, slant: bool = false }
 
 struct SetLine {
     /// The bytes of the text it shows.
@@ -50,7 +50,7 @@ priv fn baseline(s: Setting) -> f64 {
 fn Ui.set_font(ui: Ui, t: Type) -> Setting {
     let family = if t.family == 0 { ui.font } else { t.family }
     let line = if t.line > 0.0 { t.line } else { normal_line(family, t.size) }
-    Setting { family, size: t.size, weight: t.weight, line, spacing: t.spacing, bold: t.bold }
+    Setting { family, size: t.size, weight: t.weight, line, spacing: t.spacing, bold: t.bold, slant: t.slant }
 }
 
 fn Shapes.clear(mut s: Shapes) {
@@ -72,7 +72,7 @@ priv fn block_key(text: str, set: Setting, kind: u64, width: f64) -> u64 {
     let bits = std.f64.to_bits(set.size) ^ std.f64.to_bits(set.spacing).wrapping_mul(31) ^ std.f64.to_bits(set.line).wrapping_mul(1021)
     let look = (set.family.to_u64() << 8) | (match set.weight { .Regular => 0, .Medium => 1, .SemiBold => 2, .Bold => 3 })
     let bold = (set.bold.from.to_u64() << 32) | set.bold.to.to_u64()
-    let rest = std.hash.mix64(bits ^ (look << 20) ^ kind) ^ std.hash.mix64(std.f64.to_bits(width).wrapping_add(kind)) ^ (if bold == 0 { 0 } else { std.hash.mix64(bold) })
+    let rest = std.hash.mix64(bits ^ (look << 20) ^ (if set.slant { 1 << 40 } else { 0 }) ^ kind) ^ std.hash.mix64(std.f64.to_bits(width).wrapping_add(kind)) ^ (if bold == 0 { 0 } else { std.hash.mix64(bold) })
     let key = std.hash.wyhash(text, rest)
     if key == 0 { 1 } else { key }
 }

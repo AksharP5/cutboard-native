@@ -1,0 +1,389 @@
+/// Making a drawing of a Mermaid definition. Port of `components/TTDDialog/MermaidToExcalidraw.tsx`, `TTDDialogOutput.tsx`
+/// and `common.ts`, as they are for an app without the AI features.
+namespace chrome
+
+pub struct MermaidState {
+    /// The definition, also while the dialog is closed. The window keeps it for the next time, as upstream does.
+    pub definition: str = "flowchart TD\n A[Christmas] -->|Get money| B(Go shopping)\n B --> C{Let me think}\n C -->|One| D[Laptop]\n C -->|Two| E[iPhone]\n C -->|Three| F[Car]"
+    priv is_open: bool = false
+    /// The definition that the rest was made from, and which one it was.
+    priv read: str = ""
+    priv version: u64 = 0
+    priv problem: Option<Problem> = .None
+    /// The last diagram that could be drawn. It stays when the definition has a mistake, and is what gets inserted.
+    priv elements: Vec<model.Element> = []
+    priv files: model.Files = model.Files.new()
+    /// The picture that a diagram is of that can't be converted, while the window reads it.
+    priv picture: Option<u32> = .None
+    priv drawn: u64 = 0
+    /// The preview is on the color of the canvas.
+    priv is_shown: bool = false
+    priv fix: Option<str> = .None
+    priv probe: Option<Probe> = .None
+    /// The colors of the definition, by what they depend on.
+    priv code: widget.CodeStyle = widget.CodeStyle {}
+    priv code_of: u64 = 0
+    priv field: u64 = 0
+}
+
+/// What the dialog says about a mistake.
+priv struct Problem { message: str, guidance: Option<Guidance>, lines: Vec<str>, line: Option<u64> }
+
+/// Looks for a definition that works among those that this one may have been meant to be.
+priv struct Probe { queue: Vec<(str, u64)>, next: u64 = 0, seen: Vec<str>, tried: u64 = 0 }
+
+priv const FIX_DELAY: f64 = 500.0
+priv const MOST_DEPTH: u64 = 4
+priv const MOST_TRIES: u64 = 30
+
+/// How much smaller text above or below the line is.
+priv const SMALLER: f64 = 1.2
+
+/// The widths of text in the fonts that the elements will have.
+priv layer PreviewWidths(fonts: view std.sync.Mutex<typeface.Fonts>): mermaid.Widths {
+    fn width(text: str, size: f64, style: u8, face: mermaid.Face) -> f64 {
+        let family = if style & mermaid.STYLE_MONO != 0 {
+            model.FONT_CASCADIA
+        } else if face is .Excalifont {
+            model.FONT_EXCALIFONT
+        } else {
+            model.FONT_HELVETICA
+        }
+        let actual = if style & (mermaid.STYLE_SUB | mermaid.STYLE_SUP) != 0 { size / SMALLER } else { size }
+        fonts.with(|mut f: typeface.Fonts| -> f64 {
+            let font = f.font(.BuiltIn(family), actual)
+            typeface.get_line_width(mut f, text, font)
+        })
+    }
+}
+
+/// The diagram, or what the parser says is wrong.
+priv fn read_definition(mut e: editor.Editor, definition: str, file_id: str) -> (Option<mermaid.Converted>, str) {
+    let shared = std.sync.Mutex.new(move e.fonts)
+    let converted: Option<mermaid.Converted> = .None
+    let message = ""
+    provide { PreviewWidths(shared) } {
+        match try mermaid.mermaid_to_excalidraw(definition, file_id, e.now) {
+            .Ok(x) => converted = .Some(move x)
+            .Err(fault) => message = fault.message.clone()
+        }
+    }
+    e.fonts = shared.into_inner()
+    (converted, message)
+}
+
+fn describe_mermaid(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
+    if !(e.state.open_dialog is .Some(.Ttd { .. })) {
+        if p.mermaid.is_open { p.mermaid = MermaidState { definition: p.mermaid.definition.clone(), version: p.mermaid.version, drawn: p.mermaid.drawn } }
+        return
+    }
+    let is_new = !p.mermaid.is_open
+    p.mermaid.is_open = true
+    if is_new || p.mermaid.read != p.mermaid.definition { p.read_mermaid(mut e) }
+    if is_new && p.mermaid.definition.is_empty() { p.mermaid.definition = MermaidState {}.definition }
+    p.mermaid.find_fix(mut e, mut ui)
+
+    let screen = ui.screen()
+    let is_full = p.device.is_phone()
+    // Upstream's $verticalBreakpoint: the two halves are side by side or one above the other.
+    let is_wide = screen.w >= 861.0
+    let title = p.t("mermaid.title")
+    let wants_insert = false
+    let is_closed = false
+    let shell = Shell { w: 1520.0, h: if is_wide { geo.js.min(950.0, screen.h - 64.0) } else { screen.h - 40.0 }, edge: 20.0, is_full }
+    let stays = dialog_shell(mut ui, title, shell) { ui, size =>
+        let pad = if is_wide { 40.0 } else { 16.0 }
+        ui.column(w: .Fill, h: .Fill, pad: widget.Pad { t: 40.0, b: 40.0 }) { ui =>
+            ui.row(w: .Fill, h: .Px(34.0), pad: widget.Pad.xy(40.0, 0.0)) { ui => ui.text(title, size: 20.0, weight: .Bold, line: 26.0, role: .Heading, ellipsis: true) }
+            ui.column(w: .Fill, grow: 1.0, pad: widget.Pad { l: pad, t: 8.0, r: pad }) { ui =>
+                let b = widget.Box { key: "about", w: .Fill }
+                let about = ui.column(b) { ui => mermaid_links(p.t("mermaid.description"), mut ui, { page => p.request(.OpenUrl { url: "https://mermaid.js.org/syntax/$page.html", new_window: true }) }) }
+                let about_h = if ui.rect(about) is .Some(r) { r.y2 - r.y1 } else { 19.0 }
+                ui.block(h: .Px(24.0))
+                let w = size.width - pad * 2.0
+                let h = size.height - 80.0 - 34.0 - 8.0 - about_h - 24.0
+                if is_wide {
+                    let half = (w - 32.0) / 2.0
+                    ui.row(w: .Fill, gap: 32.0, align: .Start) { ui =>
+                        p.mermaid_editor(mut ui, half, h - 64.0, is_new)
+                        ui.column(w: .Px(half)) { ui =>
+                            p.mermaid_preview(mut e, mut ui, geo.Size { width: half, height: h - 64.0 })
+                            ui.block(h: .Px(16.0))
+                            wants_insert = p.mermaid_button(mut ui, false)
+                        }
+                    }
+                } else {
+                    p.mermaid_editor(mut ui, w, h / 2.0, is_new)
+                    p.mermaid_preview(mut e, mut ui, geo.Size { width: w, height: h / 2.0 - 56.0 })
+                    ui.block(h: .Px(8.0))
+                    wants_insert = p.mermaid_button(mut ui, true)
+                }
+            }
+        }
+        if is_full && close_corner(mut ui, p.t("buttons.close")) { is_closed = true }
+    }
+    if wants_insert { p.insert_mermaid(mut e, mut ui) }
+    if !stays || is_closed {
+        e.state.open_dialog = .None
+        p.commit(mut e)
+    }
+}
+
+/// Draws the definition as it is now. One with straight quotes that can't be drawn is tried with others.
+priv fn Parts.read_mermaid(mut p: Parts, mut e: editor.Editor) {
+    let text = p.mermaid.definition.clone()
+    p.mermaid.read = text.clone()
+    p.mermaid.version += 1
+    p.mermaid.probe = .None
+    if model.js_trim(text).is_empty() {
+        p.mermaid.problem = .None
+        p.mermaid.fix = .None
+        p.mermaid.is_shown = false
+        return
+    }
+    let file_id = e.scene.env.random_id()
+    let (diagram, message) = read_definition(mut e, text, file_id)
+    if diagram.is_none() && text.contains("\"") { diagram = read_definition(mut e, text.replace("\"", "'"), file_id).0 }
+    if diagram is .Some(d) {
+        if try shape.convert_to_excalidraw_elements(d.elements, mut e.scene.env, mut e.fonts) is .Ok(elements) { p.mermaid.elements = move elements }
+        p.mermaid.files = model.Files.new()
+        p.mermaid.picture = .None
+        if d.image is .Some(image) {
+            let bytes: [u8] = image.svg
+            let id = e.next_id()
+            p.mermaid.files.insert(model.BinaryFileData.new(file_id.clone(), data.MIME_SVG.clone(), bytes.to_vec(), p.now))
+            p.mermaid.picture = .Some(id)
+            p.request(.PrepareImage { id, file_id, mime_type: data.MIME_SVG.clone(), bytes: bytes.to_vec(), max_side: .None })
+        }
+        p.mermaid.drawn += 1
+        p.mermaid.is_shown = true
+        p.mermaid.problem = .None
+        p.mermaid.fix = .None
+        return
+    }
+    p.mermaid.problem = .Some(Problem { guidance: guidance_of(message, text), lines: lines_of(short_message(message)), line: error_line(message, text), message: message.clone() })
+    let fixes = if is_fixable(message) { fixes_of(text, message) } else { [] }
+    if fixes.is_empty() { p.mermaid.fix = .None } else { p.mermaid.probe = .Some(Probe { queue: [(x.clone(), 1) for x in fixes], seen: [text] }) }
+}
+
+/// Tries one definition at a time, once the person stops typing.
+priv fn MermaidState.find_fix(mut m: MermaidState, mut e: editor.Editor, mut ui: widget.Ui) {
+    let id = std.hash.wyhash("mermaid fix", m.version)
+    if m.probe.is_none() || !ui.timer(id, FIX_DELAY) { return }
+    let .Some(probe) = std.mem.take(mut m.probe) else { return }
+    while probe.next < probe.queue.len() && probe.tried < MOST_TRIES {
+        let (text, depth) = probe.queue[probe.next].clone()
+        probe.next += 1
+        if probe.seen.contains(text) { continue }
+        probe.seen.push(text.clone())
+        probe.tried += 1
+        let (diagram, message) = read_definition(mut e, text, "")
+        if diagram.is_some() {
+            m.fix = .Some(text)
+            return
+        }
+        if depth < MOST_DEPTH && !message.is_empty() { for x in fixes_of(text, message) { if !probe.seen.contains(x) { probe.queue.push((x.clone(), depth + 1)) } } }
+        let _ = ui.timer(id ^ probe.tried, 1.0)
+        m.probe = .Some(move probe)
+        return
+    }
+    m.fix = .None
+}
+
+/// The window has read the picture of the diagram.
+fn MermaidState.take_picture(mut m: MermaidState, id: u32) -> bool {
+    if m.picture != .Some(id) { return false }
+    m.picture = .None
+    m.drawn += 1
+    true
+}
+
+priv fn Parts.insert_mermaid(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
+    if p.mermaid.elements.is_empty() { return }
+    let elements = std.mem.take(mut p.mermaid.elements)
+    let files = std.mem.replace(mut p.mermaid.files, model.Files.new())
+    e.state.open_dialog = .None
+    p.requests.append_move(e.handle(.Insert { elements: move elements, files: move files, options: editor.InsertOptions { reveals: true } }, p.now))
+    ui.set_focus(0, false)
+}
+
+/// Ctrl+Enter in the definition.
+fn Chrome.mermaid_key(mut c: Chrome, mut e: editor.Editor, event: editor.Event) -> bool {
+    let .Key(k) = event else { return false }
+    if !c.parts.mermaid.is_open || !k.down || k.key != "Enter" || !k.mods.command() || !c.ui.is_focused(c.parts.mermaid.field) { return false }
+    if c.parts.mermaid.read != c.parts.mermaid.definition { c.parts.read_mermaid(mut e) }
+    c.parts.insert_mermaid(mut e, mut c.ui)
+    true
+}
+
+/// The sentence about what can be drawn. `open` gets the page about a kind of diagram.
+priv fn mermaid_links(text: str, mut ui: widget.Ui, open: (str) -> ()) {
+    let at: u64 = 0
+    let page = ""
+    // Words, and what of each is a link to which page.
+    let words: Vec<Vec<(str, str)>> = [[]]
+    while at < text.len() {
+        if text.byte(at) == '<' {
+            let end = at + (text[at..].find(">") ?? 0)
+            page = match text[at + 1..end] {
+                "flowchartLink" => "flowchart"
+                "sequenceLink" => "sequenceDiagram"
+                "classLink" => "classDiagram"
+                "stateLink" => "stateDiagram"
+                "erdLink" => "entityRelationshipDiagram"
+                "ganttLink" => "gantt"
+                "quadrantLink" => "quadrantChart"
+                "timelineLink" => "timeline"
+                _ => ""
+            }
+            at = end + 1
+            continue
+        }
+        let end = at
+        while end < text.len() && text.byte(end) != '<' && (!page.is_empty() || text.byte(end) != ' ') { end += 1 }
+        if end > at { words[words.len() - 1].push((text[at..end].clone(), page.clone())) }
+        at = end
+        if at < text.len() && text.byte(at) == ' ' {
+            words.push([])
+            at += 1
+        }
+    }
+    let t = ui.theme
+    let set = widget.TextStyle { size: 15.0, weight: .Medium, line: 19.0, slant: true, is_hidden: true }
+    ui.row(w: .Fill, wrap: true, gap: 3.0, line_gap: 0.0, role: .Group, name: plain_words(text)) { ui =>
+        for word in words {
+            ui.row() { ui =>
+                for (part, target) in word {
+                    if target.is_empty() {
+                        ui.text(part, set)
+                        continue
+                    }
+                    let base = widget.Look { ink: t.link }
+                    let look = widget.Style { base, hover: .Some(widget.Look { ink: t.link_hover }), press: .Some(widget.Look { ink: t.link_active }), focus: .Some(t.focus_ring(base)), radii: raster.Radii.all(2.0) }
+                    if ui.control(widget.Box { name: part.clone(), role: .Link, style: .Some(look) }, widget.Control {}, { ui => ui.text(part, set) }) { open(target) }
+                }
+            }
+        }
+    }
+}
+
+priv fn Parts.mermaid_editor(mut p: Parts, mut ui: widget.Ui, w: f64, h: f64, is_new: bool) {
+    let t = ui.theme
+    let wrong = if p.mermaid.problem is .Some(x) { x.line } else { .None }
+    let key = std.hash.wyhash(p.mermaid.definition, (wrong ?? 0) * 2 + (if t.is_dark { 1 } else { 0 }) + 1)
+    if p.mermaid.code_of != key {
+        p.mermaid.code_of = key
+        p.mermaid.code = code_style(p.mermaid.definition, t.is_dark, wrong)
+    }
+    let fill = if t.is_dark { raster.Color.rgb(0x1e, 0x1e, 0x1e) } else { raster.Color.WHITE }
+    let look = widget.Style { base: widget.Look { fill, border: t.dialog_border }, radii: raster.Radii.all(8.0), border_width: 1.0 }
+    ui.stack(widget.Box { key: "editor", w: .Px(w), h: .Px(h), pad: widget.Pad.all(1.0), style: .Some(look), clip: true }) { ui =>
+        ui.scroll(widget.Box { key: "scroller", w: .Px(w - 2.0), h: .Px(h - 2.0) }, false) { ui =>
+            let style = widget.FieldStyle {
+                size: 13.0, line: 18.2, family: MONOSPACE, area: true, autofocus: true, min_h: h - 2.0, pad: widget.Pad { t: 13.6, r: 2.0, b: 13.6 }
+                ink: if t.is_dark { raster.Color.rgb(0xd4, 0xd4, 0xd4) } else { raster.Color.rgb(0x1e, 0x1e, 0x1e) }
+                placeholder: p.t("mermaid.inputPlaceholder"), placeholder_ink: t.gray_40, code: .Some(p.mermaid.code.clone())
+            }
+            let r = ui.field(p.t("mermaid.label"), mut p.mermaid.definition, style)
+            p.mermaid.field = r.id
+            if is_new { ui.set_focus(r.id, false) }
+        }
+    }
+}
+
+priv fn Parts.mermaid_preview(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui, size: geo.Size) {
+    let t = ui.theme
+    let inside = geo.Size { width: size.width - 2.0, height: size.height - 2.0 }
+    let is_wrong = p.mermaid.problem.is_some()
+    let shown: Option<Shown> = .None
+    if p.mermaid.is_shown {
+        let is_dark = e.state.theme is .Dark
+        let version = std.hash.wyhash("${p.mermaid.drawn} $is_dark ${inside.width} ${inside.height} ${ui.screen().scale}", 0)
+        let elements = std.mem.take(mut p.mermaid.elements)
+        shown = p.pictures.show("mermaid", version, p.now) {
+            PictureOrder { elements: [x.clone() for x in elements], state: model.AppState {}, options: render.ExportOptions { is_dark, background: .None }, room: inside }
+        }
+        p.mermaid.elements = move elements
+    }
+    let look = widget.Style { base: widget.Look { fill: if p.mermaid.is_shown { t.default_bg } else { raster.Color.TRANSPARENT }, border: t.dialog_border }, radii: raster.Radii.all(8.0), border_width: 1.0 }
+    let is_applied = false
+    ui.stack(widget.Box { key: "preview", w: .Px(size.width), h: .Px(size.height), pad: widget.Pad.all(1.0), style: .Some(look), clip: true, align: .Center, justify: .Center }) { ui =>
+        if p.mermaid.problem is .Some(problem) {
+            is_applied = mermaid_problem(p, mut ui, problem, inside.width)
+        } else if p.mermaid.is_shown {
+            show_picture(mut ui, p.t("mermaid.preview"), inside, shown, p.mermaid.drawn, { _list, _place => () })
+        } else {
+            ui.draw(.Px(inside.width), .Px(inside.height), std.hash.wyhash("checkers", inside.height.to_u64())) { list => paint_checkers(mut list, inside) }
+        }
+    }
+    if is_applied && p.mermaid.fix is .Some(text) {
+        p.mermaid.definition = text.clone()
+        ui.set_focus(p.mermaid.field, false)
+    }
+}
+
+/// `TTDDialogOutput` for a definition that can't be drawn. Returns whether the fix was asked for.
+priv fn mermaid_problem(p: Parts, mut ui: widget.Ui, x: Problem, room: f64) -> bool {
+    let t = ui.theme
+    let most = geo.js.min(640.0, room - 128.0)
+    let is_applied = false
+    ui.column(pad: widget.Pad.xy(64.0, 72.0), gap: 16.0) { ui =>
+        ui.row(align_self: .Center) { ui => ui.icon(widget.Icon.AlertTriangle, size: 52.0, ink: t.danger) }
+        if x.guidance is .Some(g) {
+            ui.column(max_w: most) { ui =>
+                ui.text(g.summary, size: 14.4, weight: .SemiBold, line: 19.0, ink: t.gray_60, wrap: true)
+                ui.block(h: .Px(5.6))
+                ui.text("Likely causes:", size: 14.4, weight: .Medium, line: 19.0, ink: t.gray_50)
+                ui.block(h: .Px(5.6))
+                for cause in g.causes {
+                    ui.row(align: .Start) { ui =>
+                        ui.row(w: .Px(32.0), h: .Px(19.0), pad: widget.Pad { l: 14.5 }) { ui => ui.block(w: .Px(6.0), h: .Px(6.0), style: .Some(widget.Style.fill(t.gray_50, 3.0))) }
+                        ui.column(max_w: most - 32.0) { ui => ui.text(cause, size: 14.4, line: 19.0, ink: t.gray_50, wrap: true) }
+                    }
+                }
+            }
+        }
+        ui.column(max_w: most) { ui =>
+            for line in x.lines { ui.text(line, size: 13.0, line: 17.0, family: MONOSPACE, ink: if is_caret_line(line) { t.danger } else { t.gray_50 }, wrap: true) }
+        }
+        ui.row(min_h: 45.6, pad: widget.Pad { t: 5.6 }) { ui =>
+            if p.mermaid.fix.is_some() { is_applied = panel_button(mut ui, p.t("mermaid.autoFixAvailable"), .None, widget.Box { pad: widget.Pad.xy(11.0, 0.0) }) }
+        }
+    }
+    is_applied
+}
+
+/// Inserts the diagram, with the keys that do the same.
+priv fn Parts.mermaid_button(p: Parts, mut ui: widget.Ui, is_stretched: bool) -> bool {
+    let is_clicked = false
+    ui.row(w: .Fill, h: .Px(40.0), gap: 8.0) { ui =>
+        let b = if is_stretched { widget.Box { w: .Px(0.0), grow: 1.0 } } else { widget.Box { min_w: 120.0 } }
+        is_clicked = panel_button(mut ui, p.t("mermaid.button"), .Some(widget.Icon.ArrowRight), b)
+        ui.row(gap: 2.0) { ui =>
+            for key in [p.keys("Ctrl"), p.keys("Enter")] {
+                let look = widget.Style { base: widget.Look { border: raster.Color.rgb(128, 128, 128), opacity: 0.6 }, radii: raster.Radii.all(4.0), border_width: 1.0 }
+                ui.row(pad: widget.Pad.xy(4.0, 3.0), style: .Some(look)) { ui => ui.text(key, size: 10.0, line: 13.0) }
+            }
+        }
+    }
+    is_clicked
+}
+
+/// `ttd-dialog-panel-button`
+priv fn panel_button(mut ui: widget.Ui, name: str, icon: Option<widget.Icon>, b: widget.Box) -> bool {
+    let t = ui.theme
+    let base = widget.Look { fill: t.primary, border: t.default_border, ink: if t.is_dark { t.gray_100 } else { raster.Color.WHITE } }
+    let look = widget.Style { base, hover: .Some(widget.Look { fill: t.primary_darker, ..base }), press: .Some(widget.Look { fill: t.primary_darkest, ..base }), focus: .Some(t.focus_ring(base)), radii: raster.Radii.all(8.0), border_width: 1.0 }
+    ui.control(widget.Box { name: name.clone(), h: .Px(40.0), justify: .Center, gap: 8.0, style: .Some(look), ..b }, widget.Control {}) { ui =>
+        ui.text(name, size: 12.0, weight: .SemiBold, is_hidden: true)
+        if icon is .Some(i) { ui.icon(i, size: 16.0) }
+    }
+}
+
+/// The cross of a dialog over the whole screen.
+priv fn close_corner(mut ui: widget.Ui, name: str) -> bool {
+    let base = widget.Look { ink: ui.theme.gray_40 }
+    let look = widget.Style { base, hover: .Some(widget.Look { ink: ui.theme.gray_60 }), press: .Some(base), focus: .Some(ui.theme.focus_ring(base)), radii: raster.Radii.all(4.0) }
+    let b = widget.Box { name: name.clone(), w: .Px(36.0), h: .Px(26.0), justify: .Center, pin: .Some(widget.Pin { t: 20.0, r: 20.0 }), style: .Some(look) }
+    ui.control(b, widget.Control {}, { ui => ui.icon(widget.Icon.Close, size: 24.0) })
+}

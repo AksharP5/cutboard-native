@@ -39,3 +39,36 @@ priv fn texts(list: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
     while list.next_elem()? is .Some(x) { out.push(x.as_str()?) }
     out
 }
+
+/// Against `oracle/chrome-mermaid-words.ts`.
+test "words of a definition" { provide { std.sys.SystemFs } {
+    let source = std.sys.Fs.read_text("app/chrome/fixtures/mermaid_words.json")?
+    let cases = std.json.Cursor.new(source)
+    let off = ""
+    let seen: u64 = 0
+    while cases.next_elem()? is .Some(c) {
+        let text = c.field("text")?.as_str()?
+        let expected: Vec<str> = []
+        let words = c.field("words")?
+        while words.next_elem()? is .Some(w) { expected.push("${w.index(0)?.as_str()?} ${w.index(1)?.as_str()?}") }
+        let ours: Vec<str> = []
+        let end: u64 = 0
+        let last: Option<Word> = .None
+        for w in words_of(text) {
+            if last is .Some(before) && end == w.from && before.kind == w.kind { last = .Some(Word { from: before.from, ..w }) } else {
+                if last is .Some(before) { ours.push("${text[before.from..before.to]} ${kind_name(before.kind)}") }
+                last = .Some(w)
+            }
+            end = w.to
+        }
+        if last is .Some(before) { ours.push("${text[before.from..before.to]} ${kind_name(before.kind)}") }
+        if ours != expected && off.len() < 3000 { off.push("\n$text\nexpected ${expected.join(" | ")}\ngot      ${ours.join(" | ")}\n") }
+        seen += 1
+    }
+    if !off.is_empty() { std.test.fail_msg(off) }
+    assert seen > 200
+} }
+
+priv fn kind_name(k: WordKind) -> str {
+    match k { .Comment => "comment", .String => "string", .Keyword => "keyword", .Operator => "operator", .Bracket => "bracket", .Variable => "variableName", .Number => "number", .Punctuation => "punctuation" }
+}
