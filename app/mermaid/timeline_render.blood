@@ -1,0 +1,250 @@
+/// Draws a timeline. Port of Pele's `diagrams/timeline/render.ts`.
+namespace mermaid
+
+const TIMELINE_PAD_X: f64 = 12.0
+const TIMELINE_PAD_Y: f64 = 8.0
+const PERIOD_TEXT: f64 = 152.0
+const WIDEST_PERIOD_TEXT: f64 = 216.0
+const EVENT_TEXT_DOWN: f64 = 264.0
+const PERIOD_GAP: f64 = 20.0
+const AXIS_ROOM: f64 = 20.0
+const SPINE: f64 = 14.0
+const EVENT_GAP: f64 = 8.0
+const SECTION_GAP: f64 = 8.0
+const AXIS_TAIL: f64 = 12.0
+const ON_SERIES: str = " fill=\"var(--_bg)\""
+
+/// A section and the periods in it; -1 is for periods that come before the first section.
+struct TimelineGroup { section: i64, periods: Vec<u64> = [] }
+
+struct TimelineDrawing {
+    db: TimelineDb
+    look: Look
+    small: f64
+    multicolor: bool
+    groups: Vec<TimelineGroup> = []
+    period_labels: Vec<Label> = []
+    event_labels: Vec<Vec<Label>> = []
+    col_w: f64 = 0.0
+    event_w: f64 = 0.0
+}
+
+priv fn rounded_box(x: f64, y: f64, w: f64, h: f64, attrs: str) -> str { "<rect x=\"${num(x)}\" y=\"${num(y)}\" width=\"${num(w)}\" height=\"${num(h)}\"${rounded(attrs)}/>" }
+
+/// Mermaid draws nothing for periods before the first section. Here they lead.
+priv fn timeline_groups(db: TimelineDb) -> Vec<TimelineGroup> {
+    let out: Vec<TimelineGroup> = []
+    let leading: Vec<u64> = []
+    for i in 0..db.periods.len() { if db.periods[i].section < 0 { leading.push(i) } }
+    if !leading.is_empty() { out.push(TimelineGroup { section: -1, periods: leading }) }
+    for section in 0..db.sections.len() {
+        let periods: Vec<u64> = []
+        for i in 0..db.periods.len() { if db.periods[i].section == section.to_i64() { periods.push(i) } }
+        out.push(TimelineGroup { section: section.to_i64(), periods })
+    }
+    out
+}
+
+/// Lays the texts out. Columns widen, up to a point, for a word that would not fit; past that the word is cut.
+fn TimelineDrawing.set_labels(mut d: TimelineDrawing) needs { Widths } {
+    let face = d.look.face
+    let event_text = if d.db.down { EVENT_TEXT_DOWN } else { PERIOD_TEXT }
+    let widest: f64 = 0.0
+    let overflow = false
+    for p in d.db.periods {
+        let label = plain_label(p.text, face, d.look.size, PERIOD_TEXT)
+        widest = geo.js.max(widest, label.width)
+        d.period_labels.push(label)
+        let events: Vec<Label> = []
+        for e in p.events {
+            let label = plain_label(e, face, d.small, event_text)
+            if !d.db.down { widest = geo.js.max(widest, label.width) } else if label.width > event_text { overflow = true }
+            events.push(label)
+        }
+        d.event_labels.push(events)
+    }
+    let text = PERIOD_TEXT
+    if overflow || widest > PERIOD_TEXT {
+        text = geo.js.min(geo.js.max(std.f64.ceil(widest), PERIOD_TEXT), WIDEST_PERIOD_TEXT)
+        if !d.db.down { event_text = text }
+        for i in 0..d.db.periods.len() {
+            d.period_labels[i] = fit_label(d.db.periods[i].text, face, d.look.size, text)
+            for k in 0..d.db.periods[i].events.len() { d.event_labels[i][k] = fit_label(d.db.periods[i].events[k], face, d.small, event_text) }
+        }
+    }
+    d.col_w = text + 2.0 * TIMELINE_PAD_X
+    d.event_w = event_text + 2.0 * TIMELINE_PAD_X
+}
+
+fn TimelineDrawing.chip_height(d: TimelineDrawing, label: Label) -> f64 { geo.js.max(label.height, geo.js.round(d.look.size * 1.5)) + 2.0 * TIMELINE_PAD_Y }
+fn TimelineDrawing.event_height(d: TimelineDrawing, label: Label) -> f64 { geo.js.max(label.height, geo.js.round(d.small * 1.5)) + 2.0 * TIMELINE_PAD_Y }
+
+/// The series a period is colored as, -1 for none.
+fn TimelineDrawing.series_of(d: TimelineDrawing, group: TimelineGroup, period: u64) -> i64 {
+    if group.section >= 0 { return group.section }
+    if !d.db.sections.is_empty() { return -1 }
+    if d.multicolor { period.to_i64() } else { 0 }
+}
+
+fn TimelineDrawing.color_of(d: TimelineDrawing, group: TimelineGroup, period: u64) -> str {
+    let series = d.series_of(group, period)
+    if series < 0 { "var(--_m)" } else { series_color(series) }
+}
+
+fn TimelineDrawing.on_color(d: TimelineDrawing, series: i64) -> str { color_or(if series < 0 { "" } else { series_ink_fill(d.look.palette, series) }, ON_SERIES) }
+
+fn TimelineDrawing.section_label(d: TimelineDrawing, group: TimelineGroup, w: f64) -> Label needs { Widths } {
+    fit_label(d.db.sections[group.section.to_u64()], d.look.face, d.look.size, w - 2.0 * TIMELINE_PAD_X, STYLE_BOLD)
+}
+
+fn TimelineDrawing.header(d: TimelineDrawing, group: TimelineGroup, label: Label, x: f64, y: f64, w: f64, h: f64) -> str {
+    let text = label_svg(label, x + w / 2.0, y + h / 2.0, " font-weight=\"var(--_hw)\"${d.on_color(group.section)}")
+    "${rounded_box(x, y, w, h, " fill=\"${series_color(group.section)}\"")}$text"
+}
+
+fn TimelineDrawing.open(d: TimelineDrawing, group: TimelineGroup) -> str {
+    if group.section < 0 { return "" }
+    "<g class=\"pele-cluster pele-section\" data-id=\"${esc_text(trim(d.db.sections[group.section.to_u64()]))}\">"
+}
+
+/// A period with its box, its way to the axis and the events, and its dot on the axis.
+fn TimelineDrawing.period(d: TimelineDrawing, i: u64, group: TimelineGroup, x: f64, y: f64, h: f64, line: str, dot: geo.Point, move cards: str) -> str {
+    let color = d.color_of(group, i)
+    cat([
+        "<g class=\"pele-node pele-period\" data-id=\"${esc_text(trim(d.db.periods[i].text))}\">", rounded_box(x, y, d.col_w, h, " fill=\"$color\"")
+        label_svg(d.period_labels[i], x + d.col_w / 2.0, y + h / 2.0, d.on_color(d.series_of(group, i)))
+        "<path class=\"pele-edge\" d=\"$line\" fill=\"none\" stroke=\"var(--_b)\"/>"
+        "<circle class=\"pele-dot\" cx=\"${num(dot.x)}\" cy=\"${num(dot.y)}\" r=\"4\" fill=\"$color\" stroke=\"var(--_bg)\" stroke-width=\"2\"/>", cards, "</g>"
+    ])
+}
+
+fn TimelineDrawing.event(d: TimelineDrawing, label: Label, color: str, x: f64, y: f64, h: f64) -> str {
+    let text = label_svg(label, x + d.event_w / 2.0, y + h / 2.0, " font-size=\"${number_text(d.small)}\"")
+    "<g class=\"pele-node pele-event\">${rounded_box(x, y, d.event_w, h, " fill=\"$color\" fill-opacity=\"0.16\"")}$text</g>"
+}
+
+struct TimelineBody { content: str, bottom: f64 }
+
+fn TimelineDrawing.draw_down(d: TimelineDrawing, left: f64, top: f64, body_w: f64) -> TimelineBody needs { Widths } {
+    let axis_x = left + d.col_w + AXIS_ROOM
+    let spine_x = axis_x + SPINE
+    let events_x = spine_x + SPINE
+    let y = top
+    let body = ""
+    for group in d.groups {
+        body.push(d.open(group))
+        if group.section >= 0 {
+            let label = d.section_label(group, body_w)
+            let h = d.chip_height(label)
+            body.push(d.header(group, label, left, y, body_w, h))
+            y += h + SECTION_GAP + 4.0
+        }
+        for i in group.periods {
+            let color = d.color_of(group, i)
+            let h = d.chip_height(d.period_labels[i])
+            // A period and its first event share one center line, so the line between them runs straight.
+            let first = if d.event_labels[i].is_empty() { h } else { d.event_height(d.event_labels[i][0]) }
+            let cy = y + geo.js.max(h, first) / 2.0
+            let line = "M${num(left + d.col_w)},${num(cy)}H${num(axis_x)}"
+            let cards = ""
+            let ey = cy - first / 2.0
+            let last = cy
+            for label in d.event_labels[i] {
+                let eh = d.event_height(label)
+                last = ey + eh / 2.0
+                line.push("M${num(spine_x)},${num(last)}H${num(events_x)}")
+                cards.push(d.event(label, color, events_x, ey, eh))
+                ey += eh + EVENT_GAP
+            }
+            if !cards.is_empty() { line.push("M${num(axis_x)},${num(cy)}H${num(spine_x)}V${num(last)}") }
+            body.push(d.period(i, group, left, cy - h / 2.0, h, line, geo.Point { x: axis_x, y: cy }, cards))
+            y = geo.js.max(cy + h / 2.0, ey - EVENT_GAP) + PERIOD_GAP
+        }
+        if group.periods.is_empty() { y += PERIOD_GAP - SECTION_GAP - 4.0 }
+        if group.section >= 0 { body.push("</g>") }
+    }
+    if !d.groups.is_empty() { y -= PERIOD_GAP }
+    if d.db.periods.is_empty() { return TimelineBody { content: body, bottom: y } }
+    let tip = y + AXIS_TAIL + ARROW
+    let axis = "<path class=\"pele-axis\" d=\"M${num(axis_x)},${num(top)}V${num(tip - ARROW + 1.0)}\" fill=\"none\" stroke=\"var(--_l)\"/>"
+    TimelineBody { content: "$axis${marker("arrow_point", axis_x, tip, 0.0, 1.0, "var(--_l)")}$body", bottom: tip }
+}
+
+fn TimelineDrawing.draw_across(d: TimelineDrawing, left: f64, top: f64, body_w: f64) -> TimelineBody needs { Widths } {
+    let drawn = !d.db.periods.is_empty()
+    let pitch = d.col_w + PERIOD_GAP
+    let header_h: f64 = 0.0
+    let labels: Vec<Label> = []
+    for group in d.groups {
+        if group.section < 0 {
+            labels.push(Label {})
+            continue
+        }
+        let label = d.section_label(group, geo.js.max(group.periods.len().to_f64(), 1.0) * pitch - PERIOD_GAP)
+        header_h = geo.js.max(header_h, d.chip_height(label))
+        labels.push(label)
+    }
+    let chip_h: f64 = 0.0
+    for label in d.period_labels { chip_h = geo.js.max(chip_h, d.chip_height(label)) }
+    let periods_y = top + (if d.db.sections.is_empty() { 0.0 } else { header_h + SECTION_GAP })
+    let axis_y = periods_y + chip_h + (if chip_h > 0.0 { AXIS_ROOM } else { 0.0 })
+    let events_y = axis_y + AXIS_ROOM
+    let bottom = if drawn { axis_y + AXIS_TAIL } else { top + header_h }
+    let slot: f64 = 0.0
+    let body = ""
+    for g in 0..d.groups.len() {
+        let group = d.groups[g]
+        let span = geo.js.max(group.periods.len().to_f64(), 1.0)
+        let gx = left + slot * pitch
+        body.push(d.open(group))
+        if group.section >= 0 { body.push(d.header(group, labels[g], gx, top, span * pitch - PERIOD_GAP, header_h)) }
+        for k in 0..group.periods.len() {
+            let i = group.periods[k]
+            let color = d.color_of(group, i)
+            let x = gx + k.to_f64() * pitch
+            let cx = x + d.col_w / 2.0
+            let line = "M${num(cx)},${num(periods_y + chip_h)}V${num(if d.event_labels[i].is_empty() { axis_y } else { events_y })}"
+            let cards = ""
+            let ey = events_y
+            for label in d.event_labels[i] {
+                let eh = d.event_height(label)
+                if ey > events_y { line.push("M${num(cx)},${num(ey - EVENT_GAP)}V${num(ey)}") }
+                cards.push(d.event(label, color, x, ey, eh))
+                ey += eh + EVENT_GAP
+            }
+            bottom = geo.js.max(bottom, ey - EVENT_GAP)
+            body.push(d.period(i, group, x, periods_y, chip_h, line, geo.Point { x: cx, y: axis_y }, cards))
+        }
+        if group.section >= 0 { body.push("</g>") }
+        slot += span
+    }
+    if !drawn { return TimelineBody { content: body, bottom } }
+    let tip = left + body_w
+    let axis = "<path class=\"pele-axis\" d=\"M${num(left)},${num(axis_y)}H${num(tip - ARROW + 1.0)}\" fill=\"none\" stroke=\"var(--_l)\"/>"
+    TimelineBody { content: "$axis${marker("arrow_point", tip, axis_y, 1.0, 0.0, "var(--_l)")}$body", bottom }
+}
+
+fn render_timeline(db: TimelineDb, config: Conf, look: Look) -> Drawing needs { Widths } {
+    let d = TimelineDrawing { db: db.clone(), look: look.clone(), small: geo.js.round(look.size * 0.875), multicolor: !config.get("timeline").get("disableMulticolor").is_true(), groups: timeline_groups(db) }
+    d.set_labels()
+    let has_events = false
+    for p in db.periods { if !p.events.is_empty() { has_events = true } }
+    let slots: f64 = 0.0
+    for group in d.groups { slots += geo.js.max(group.periods.len().to_f64(), 1.0) }
+    let drawn = !db.periods.is_empty()
+    let body_w = if db.down {
+        d.col_w + (if has_events { AXIS_ROOM + SPINE * 2.0 + d.event_w } else if drawn { AXIS_ROOM + AXIS_TAIL } else { 0.0 })
+    } else if slots > 0.0 {
+        slots * (d.col_w + PERIOD_GAP) - PERIOD_GAP + (if drawn { AXIS_TAIL + ARROW } else { 0.0 })
+    } else {
+        0.0
+    }
+    let title = fit_label(db.title, look.face, look.size, geo.js.max(body_w, 320.0), STYLE_BOLD)
+    let width = geo.js.max(body_w, title.width)
+    let left = PAD + (width - body_w) / 2.0
+    let top = PAD + (if title.height > 0.0 { title.height + 16.0 } else { 0.0 })
+    let body = if db.down { d.draw_down(left, top, body_w) } else { d.draw_across(left, top, body_w) }
+    let total_w = std.f64.ceil(width + 2.0 * PAD)
+    let total_h = std.f64.ceil(geo.js.max(body.bottom + PAD, PAD * 2.0))
+    svg_document("timeline", total_w, total_h, look, db.acc, "${label_svg(title, total_w / 2.0, PAD + title.height / 2.0, " class=\"pele-title\" font-weight=\"var(--_tw)\"")}${body.content}")
+}
