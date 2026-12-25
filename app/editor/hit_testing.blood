@@ -39,7 +39,7 @@ pub fn Editor.pick_hit(mut e: Editor, p: geo.Point, hits: [u64], prefer_selected
 pub fn Editor.get_elements_at_position(mut e: Editor, p: geo.Point, options: HitOptions = HitOptions {}) -> Vec<u64> {
     let hits: Vec<u64> = []
     let embeds: Vec<u64> = []
-    for i in 0..e.scene.elements.len() {
+    for i in e.hit_candidates(p) {
         let x = e.scene.elements[i]
         if x.is_deleted || (x.locked && !options.include_locked) { continue }
         if !options.include_bound_text && x.is_bound_to_container() { continue }
@@ -49,6 +49,25 @@ pub fn Editor.get_elements_at_position(mut e: Editor, p: geo.Point, options: Hit
     hits.append_move(move embeds)
     hits
 }
+
+/// The elements that can be hit at a point, lowest first: those near it, those whose label is, and the frames, which
+/// have a name outside of their box.
+priv fn Editor.hit_candidates(mut e: Editor, p: geo.Point) -> Vec<u64> {
+    let near = e.elements_near(geo.Bounds { x1: p.x, y1: p.y, x2: p.x, y2: p.y }, MAX_HIT_REACH + 1.5 * hit_reach_on_screen(e))
+    let count = near.len()
+    for k in 0..count {
+        let x = e.scene.elements[near[k]]
+        if x.ty is .Text && x.container_id is .Some(container) { if e.scene.position(container) is .Some(i) { near.push(i) } }
+    }
+    for i in e.scene.frames() { near.push(i) }
+    if near.len() == count { near } else { sorted_once(move near) }
+}
+
+/// More than `hit_element` ever adds for the width of a stroke.
+priv const MAX_HIT_REACH: f64 = 1.5 * (32.0 / 2.0 + 0.1)
+
+/// The part of `getElementHitThreshold` that is the same for all elements.
+priv fn hit_reach_on_screen(e: Editor) -> f64 { 0.85 * (model.DEFAULT_COLLISION_THRESHOLD / e.state.zoom) }
 
 /// `isClippedByFrameAt`.
 pub fn Editor.is_clipped_by_frame_at(e: Editor, p: geo.Point, i: u64) -> bool {
@@ -60,7 +79,7 @@ pub fn Editor.is_clipped_by_frame_at(e: Editor, p: geo.Point, i: u64) -> bool {
 
 /// `getElementHitThreshold`.
 pub fn Editor.get_element_hit_threshold(e: Editor, i: u64) -> f64 {
-    geo.js.max(e.scene.elements[i].stroke_width / 2.0 + 0.1, 0.85 * (model.DEFAULT_COLLISION_THRESHOLD / e.state.zoom))
+    geo.js.max(e.scene.elements[i].stroke_width / 2.0 + 0.1, hit_reach_on_screen(e))
 }
 
 /// `hitElement`. A selected element is hit anywhere in its box, unless `consider_bounding_box` is off.

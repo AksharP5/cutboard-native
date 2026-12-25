@@ -1,0 +1,81 @@
+namespace chrome
+
+priv const BUTTONS: [(str, model.ToolType); 10] = [
+    ("Hand (panning tool)", .Hand), ("Rectangle", .Rectangle), ("Diamond", .Diamond), ("Ellipse", .Ellipse), ("Arrow", .Arrow), ("Line", .Line), ("Draw", .Freedraw), ("Text", .Text), ("Sticky note", .StickyNote), ("Eraser", .Eraser)
+]
+
+test "every button of the toolbar chooses its tool" { provide { std.sys.SystemFs } {
+    let s = Stage.open()?
+    defer s.close()
+    for (name, tool) in BUTTONS {
+        if !editor.is_tool_supported(tool) { continue }
+        s.click(.Button, name)?
+        if s.e.state.active_tool.ty != tool { std.test.fail_msg("$name: ${s.e.state.active_tool.ty} $tool") }
+        assert s.is_on(.Button, name)
+    }
+    s.click(.Button, "Selection")?
+    assert s.e.state.active_tool.ty is .Selection
+} }
+
+test "another click on the selection tool goes over to the lasso, a key does not" { provide { std.sys.SystemFs } {
+    let s = Stage.open()?
+    defer s.close()
+    s.key("v")
+    assert s.e.state.active_tool.ty is .Selection
+    s.click(.Button, "Selection")?
+    assert s.e.state.active_tool.ty is .Lasso
+} }
+
+test "the menu of the toolbar has the other tools" { provide { std.sys.SystemFs } {
+    let s = Stage.open()?
+    defer s.close()
+    for (name, tool) in [("Frame tool", model.ToolType.Frame), ("Web Embed", .Embeddable), ("Laser pointer", .Laser), ("Bucket fill", .BucketFill), ("Lasso selection", .Lasso)] {
+        if !editor.is_tool_supported(tool) { continue }
+        s.click(.Button, "More tools")?
+        s.click(.MenuItem, name)?
+        if s.e.state.active_tool.ty != tool { std.test.fail_msg("$name: ${s.e.state.active_tool.ty} $tool") }
+        assert !s.has(.MenuItem, name)
+        assert s.is_on(.Button, "More tools")
+    }
+} }
+
+test "tools that do not fit the window move into the menu" {
+    assert folded_at(700.0) == 0
+    assert folded_at(640.0) == 1
+    assert folded_at(600.0) == 2
+}
+
+priv fn folded_at(w: f64) -> u64 { Regions.of(RegionInput { screen: widget.Screen { w, h: 900.0 }, metrics: widget.Metrics {}, device: Device.of(w, 900.0, false) }).folded }
+
+test "presses on the canvas draw, those on the interface do not" { provide { std.sys.SystemFs } {
+    let s = Stage.open()?
+    defer s.close()
+    s.click(.Button, "Rectangle")?
+    assert s.e.scene.elements.len() == 0
+    s.drag(500.0, 300.0, 700.0, 420.0)
+    assert s.e.scene.elements.len() == 1
+    s.click(.Button, "Undo")?
+    assert s.e.scene.elements[0].is_deleted
+    s.click(.Button, "Redo")?
+    assert !s.e.scene.elements[0].is_deleted
+} }
+
+test "the main menu opens with a click and closes with one outside" { provide { std.sys.SystemFs } {
+    let s = Stage.open()?
+    defer s.close()
+    s.click(.Button, "Menu")?
+    assert s.e.state.open_menu is .Some(.Canvas)
+    s.click_at(900.0, 600.0)
+    assert s.e.state.open_menu is .None
+    assert !s.has(.MenuItem, "Help")
+} }
+
+test "a locked tool stays after drawing" { provide { std.sys.SystemFs } {
+    let s = Stage.open()?
+    defer s.close()
+    s.click(.Button, "Keep selected tool active after drawing")?
+    s.draw("r")
+    assert s.e.state.active_tool.ty is .Rectangle
+    s.click(.Button, "Keep selected tool active after drawing")?
+    assert s.e.state.active_tool.ty is .Selection
+} }

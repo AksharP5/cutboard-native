@@ -40,38 +40,44 @@ priv fn lasso_to(mut e: Editor, at: geo.Point, keeps_selection: bool) {
         for p in current.original_points { path.push(geo.pt(p.x, p.y)) }
     }
     if path.is_empty() { return }
-    let visible = e.take_visible()
-    update_outlines(mut e, visible)
-    let ids = lasso_selected(e, visible, path)
-    e.trails.visible = move visible
+    let around = geo.Bounds.of_points(path)
+    let near = e.visible_near(around, 0.0)
+    update_outlines(mut e, near)
+    let ids = lasso_selected(e, near, path, around)
     select_lassoed(mut e, move ids)
 }
 
-priv fn update_outlines(mut e: Editor, visible: [u64]) {
+priv fn update_outlines(mut e: Editor, near: [u64]) {
     let at = (e.state.scroll_x, e.state.scroll_y, e.state.zoom)
-    if e.trails.lasso.outlines_at == .Some(at) { return }
-    e.trails.lasso.outlines_at = .Some(at)
-    e.trails.lasso.outlines.clear()
-    for i in visible {
-        let x = e.scene.elements[i]
-        e.trails.lasso.outlines.insert(x.id.clone(), shape.get_element_line_segments(x, e.scene))
+    if e.trails.lasso.outlines_at != .Some(at) {
+        e.trails.lasso.outlines_at = .Some(at)
+        e.trails.lasso.outlines.clear()
+    }
+    let v = shape.Viewport.of(e.state)
+    for i in near {
+        add_outline(mut e, i)
+        if e.label_position(i) is .Some(label) {
+            if shape.is_element_in_viewport(e.scene.elements[label], e.scene, v) { add_outline(mut e, label) }
+        }
     }
 }
 
+priv fn add_outline(mut e: Editor, i: u64) {
+    let x = e.scene.elements[i]
+    if e.trails.lasso.outlines.contains(x.id) { return }
+    e.trails.lasso.outlines.insert(x.id.clone(), shape.get_element_line_segments(x, e.scene))
+}
+
 /// `getLassoSelectedElementIds`.
-priv fn lasso_selected(e: Editor, visible: [u64], drawn: [geo.Point]) -> Vec<str> {
+priv fn lasso_selected(e: Editor, near: [u64], drawn: [geo.Point], around: geo.Bounds) -> Vec<str> {
     let contains = e.state.box_selection_mode is .Contain
     let path = geo.simplify(drawn, 5.0 / e.state.zoom)
-    let around = geo.Bounds.EMPTY
-    for p in drawn {
-        around = geo.Bounds { x1: geo.js.min(around.x1, p.x), y1: geo.js.min(around.y1, p.y), x2: geo.js.max(around.x2, p.x), y2: geo.js.max(around.y2, p.y) }
-    }
     let holds = geo.Bounds { x1: around.x1 - geo.PRECISION, y1: around.y1 - geo.PRECISION, x2: around.x2 + geo.PRECISION, y2: around.y2 + geo.PRECISION }
     let polygon = geo.polygon_from_points(path[..].to_vec())
 
     let enclosed: Vec<str> = []
     let crossed: Vec<str> = []
-    for i in visible {
+    for i in near {
         let x = e.scene.elements[i]
         // A label is covered by its container.
         if x.locked || x.is_bound_to_container() { continue }

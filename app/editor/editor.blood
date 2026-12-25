@@ -44,6 +44,7 @@ pub linear struct Editor {
 
     // caches
     pub bounds: shape.BoundsCache
+    pub near: HitIndex
     pub selected: model.SelectedElements
     pub live: LiveElements
     pub snap: shape.SnapCache
@@ -150,7 +151,7 @@ pub enum Deferred {
     Handle(Event)
 }
 
-@derive(Copy, Eq) priv struct OutsideKey { scene: u64, scroll_x: f64, scroll_y: f64, zoom: f64, width: f64, height: f64 }
+@derive(Copy, Eq) priv struct OutsideKey { scene: u64, has_new: bool, scroll_x: f64, scroll_y: f64, zoom: f64, width: f64, height: f64 }
 
 /// What the last commit saw, to notice changes (`prevState` of `componentDidUpdate`).
 priv struct Seen {
@@ -202,6 +203,7 @@ pub fn Editor.new(move scene: model.Scene, move state: model.AppState, move font
         clipboard: Clipboard {}
         tool_drag: ToolDrag {}
         bounds: shape.BoundsCache.new()
+        near: HitIndex {}
         selected: model.SelectedElements.new()
         live: LiveElements {}
         snap: shape.SnapCache.new()
@@ -426,7 +428,7 @@ priv fn apply_follow_up(mut e: Editor, move f: FollowUp) {
 /// to the first visible element.
 priv fn is_scrolled_outside(mut e: Editor) -> bool {
     let key = OutsideKey {
-        scene: e.scene.nonce, scroll_x: e.state.scroll_x, scroll_y: e.state.scroll_y, zoom: e.state.zoom
+        scene: e.scene.nonce, has_new: e.state.new_element.is_some(), scroll_x: e.state.scroll_x, scroll_y: e.state.scroll_y, zoom: e.state.zoom
         width: e.state.width, height: e.state.height
     }
     if e.seen.outside_of == .Some(key) { return e.seen.is_outside }
@@ -435,7 +437,9 @@ priv fn is_scrolled_outside(mut e: Editor) -> bool {
     let has_any = false
     let is_outside = true
     for i in 0..e.scene.elements.len() {
-        if e.scene.elements[i].is_deleted { continue }
+        let x = e.scene.elements[i]
+        // The element being created is drawn apart from the others, unless a frame has to clip it.
+        if x.is_deleted || (x.frame_id.is_none() && is_id(e.state.new_element, x.id)) { continue }
         has_any = true
         let b = e.bounds.bounds(e.scene, i)
         if view.x1 <= b.x2 && view.y1 <= b.y2 && view.x2 >= b.x1 && view.y2 >= b.y1 {

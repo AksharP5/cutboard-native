@@ -1,0 +1,36 @@
+/// The ring must show the picture wherever it moved.
+namespace cutboard
+
+test "pieces cover the part once, inside the layer, and a pixel keeps its place when the picture moves" {
+    let ring = Ring { width: 7, height: 5 }
+    let whole = platform.Rect { x: 0, y: 0, w: 7, h: 5 }
+    let kept: Vec<i32> = Vec.filled(35, -1)
+    // The picture is numbered; moving it brings in new numbers.
+    let origin = (0i32, 0i32)
+    let next = [i.to_i32() for i in 0..35]
+    for p in ring.pieces(whole) {
+        for y in 0..p.from.h { for x in 0..p.from.w { kept[((p.y + y) * 7 + p.x + x).to_u64()] = next[((p.from.y + y) * 7 + p.from.x + x).to_u64()] } }
+    }
+    for (dx, dy) in [(3i32, 0i32), (-5, 2), (6, -4), (0, 1), (-1, -1)] {
+        ring.move_by(dx, dy)
+        origin = (origin.0 + dx, origin.1 + dy)
+        for p in ring.pieces(whole) {
+            for y in 0..p.from.h {
+                for x in 0..p.from.w {
+                    assert p.x + x < 7 && p.y + y < 5
+                    let old_x = p.from.x + x - dx
+                    let old_y = p.from.y + y - dy
+                    let at = ((p.y + y) * 7 + p.x + x).to_u64()
+                    if old_x >= 0 && old_x < 7 && old_y >= 0 && old_y < 5 { assert kept[at] == next[(old_y * 7 + old_x).to_u64()] }
+                }
+            }
+        }
+        let fresh: Vec<i32> = Vec.filled(35, 0)
+        for p in ring.pieces(whole) {
+            for y in 0..p.from.h {
+                for x in 0..p.from.w { fresh[((p.from.y + y) * 7 + p.from.x + x).to_u64()] = kept[((p.y + y) * 7 + p.x + x).to_u64()] }
+            }
+        }
+        next = move fresh
+    }
+}
