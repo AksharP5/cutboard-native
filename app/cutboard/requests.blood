@@ -3,9 +3,9 @@ namespace cutboard
 
 /// What an open file dialog is for.
 @derive(Copy)
-enum Asked { Files { id: u32, purpose: editor.OpenPurpose }, Path { id: u32 } }
+enum Asked { Files { id: u32, purpose: editor.OpenPurpose }, Path { id: u32, drawing: u32 } }
 
-pub fn Desk.fulfil(mut d: Desk, mut app: platform.App, move request: editor.Request) needs { platform.Sdl } {
+pub fn Desk.fulfil(mut d: Desk, mut app: platform.App, move request: editor.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, platform.Sdl } {
     match move request {
         .SetCursor(cursor) => { d.cursor = move cursor }
         .ReadClipboard { id } => d.read_clipboard(mut app, id)
@@ -26,9 +26,13 @@ pub fn Desk.fulfil(mut d: Desk, mut app: platform.App, move request: editor.Requ
         .AskSavePath { id, name, extension } => {
             let filters: Vec<platform.Filter> = [platform.Filter { name: "${std.text.upper(extension)}", extensions: [extension.clone()] }, any_file()]
             let shown = app.save_file(d.window, platform.FileDialog { filters, location: if d.folder == "" { name } else { std.path.join(d.folder, name) } })
-            d.dialogs.push((shown, .Path { id }))
+            d.dialogs.push((shown, .Path { id, drawing: d.drawing }))
         }
-        .WriteFile { id, path, bytes, replaces } => d.jobs.push(.WriteFile { id, path, bytes, replaces })
+        .WriteFile { id, path, bytes, replaces } => {
+            if path.ends_with(".excalidrawlib") { d.jobs.push(.WriteFile { id, path, bytes, replaces }) } else { d.save_drawing(mut app, id, path, replaces) }
+        }
+        .Confirm { id, question } => d.confirm(mut app, id, question)
+        .StoreLibrary { .. } => d.jobs.push(.StoreLibrary { places: d.host.session.places.clone(), items: d.editor.library.clone() })
         .Export(export) => d.jobs.push(.Export(move export))
         .PrepareImage { id, file_id, mime_type, bytes, max_side } => d.jobs.push(.PrepareImage { id, file_id, mime_type, bytes, max_side })
         .ShowFile { file_id } => {
@@ -39,7 +43,8 @@ pub fn Desk.fulfil(mut d: Desk, mut app: platform.App, move request: editor.Requ
         .FetchImages { id, urls } => d.jobs.push(.FetchImages { id, urls })
         .OpenUrl { url, .. } => { if (try platform.open_url(url)) is .Err(e) { d.say(e.reason) } }
         .ToggleFullScreen => d.window.set_state(if d.window.state() is .Fullscreen { .Normal } else { .Fullscreen })
-        _ => {}
+        // The interface sees to these itself.
+        .PickColor { .. } | .FocusCanvas | .Show(_) => {}
     }
 }
 
@@ -51,31 +56,48 @@ pub fn Desk.say(mut d: Desk, trouble: str) {
     d.chrome.invalidate()
 }
 
-fn Desk.on_dialog(mut d: Desk, mut app: platform.App, move answer: platform.DialogResult) needs { platform.Sdl } {
+fn Desk.on_dialog(mut d: Desk, mut app: platform.App, move answer: platform.DialogResult) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, platform.Sdl } {
     let .Some(at) = d.dialogs.find_index({ x => x.0 == answer.id }) else { return }
     let .Ok((_, asked)) = try d.dialogs.remove(at) else { return }
     if answer.error is .Some(reason) { d.say(reason) }
     if answer.paths.len() > 0 { if std.path.parent_view(answer.paths[0]) is .Some(folder) { d.folder = folder.to_owned() } }
     match asked {
-        .Files { id, purpose } => d.jobs.push(.ReadChosen { id, purpose, paths: answer.paths })
-        .Path { id } => d.send(mut app, .Reply(.SavePath { id, path: if answer.paths.is_empty() { .None } else { .Some(answer.paths[0].clone()) } }))
+        .Files { id, purpose } => {
+            if answer.paths.is_empty() { d.given_up = .None }
+            if purpose is .Scene && answer.paths.len() > 0 {
+                // Opened here rather than by the editor, together with its file.
+                d.send(mut app, .Reply(.Files { id, purpose, files: [] }))
+                d.jobs.push(.Open { path: answer.paths[0].clone() })
+            } else { d.jobs.push(.ReadChosen { id, purpose, paths: answer.paths }) }
+        }
+        .Path { id, drawing } => {
+            let path: Option<str> = if answer.paths.is_empty() || drawing != d.drawing { .None } else { .Some(answer.paths[0].clone()) }
+            if path.is_none() { d.plan = .None }
+            d.send(mut app, .Reply(.SavePath { id, path }))
+        }
     }
 }
 
 /// Files are read first; text can go straight to the editor.
-fn Desk.on_drop(mut d: Desk, mut app: platform.App, move drop: platform.Drop) needs { platform.Sdl } {
+fn Desk.on_drop(mut d: Desk, mut app: platform.App, move drop: platform.Drop) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, platform.Sdl } {
     let given = editor.Drop { x: drop.x, y: drop.y, mods: mods_of(app.mods()), text: drop.text.clone() }
-    if drop.files.is_empty() { d.send(mut app, .Drop(move given)) } else { d.jobs.push(.ReadDropped { drop: move given, paths: drop.files }) }
+    if drop.files.is_empty() { d.send(mut app, .Drop(move given)) } else { d.jobs.push(.ReadDropped { drop: move given, paths: drop.files.clone() }) }
 }
 
 /// What a job came to.
-pub fn Desk.take_answer(mut d: Desk, mut app: platform.App, move answer: Answer) needs { platform.Sdl } {
-    let Answer { event, trouble, picture, copy } = move answer
+pub fn Desk.take_answer(mut d: Desk, mut app: platform.App, move answer: Answer) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, platform.Sdl } {
+    let Answer { event, trouble, picture, copy, opens, library, library_stamp } = move answer
     if trouble != "" { d.say(trouble) }
     if move picture is .Some((file_id, shown)) { d.images.insert(file_id, move shown) }
     if move copy is .Some(c) {
         let done = try app.write_clipboard(d.window, picture_items(c.mime, move c.bytes))
         d.send(mut app, .Reply(.Saved { id: c.id, outcome: if done is .Err(e) { .Failed(e.reason.clone()) } else { .Done } }))
     }
+    if library_stamp != "" { d.library_stamp = move library_stamp }
+    if move library is .Some(items) {
+        d.editor.library = shape.restore_library_items(move items, mut d.editor.scene.env, mut d.editor.fonts)
+        d.chrome.invalidate()
+    }
     if move event is .Some(e) { d.send(mut app, move e) }
+    if opens is .Some(path) { d.open_drawing(path) }
 }

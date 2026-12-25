@@ -1,9 +1,178 @@
-/// The name of the window, after the drawing in it.
+/// The drawing in the window and its file: opening another, saving, and closing without losing anything. `service`
+/// keeps the file safe and lets other programs use the same drawing; this asks the person where that is needed.
 namespace cutboard
 
+/// What goes on once the drawing may leave the window.
+@derive(Eq)
+pub enum Plan { Close, Open { path: str } }
+
+/// What the question on the screen is about. The numbers are those of the editor's requests.
+enum Asking {
+    Leaving(Plan)
+    Replacing { id: u32 }
+    Overwriting { id: u32 }
+}
+
+/// Where a drawing is after an attempt to show it. `Elsewhere`: another window has it, and that one is in front now.
+enum Shown { Here, Elsewhere, Nowhere }
+
+/// Shows a drawing instead of the one that is there, or without a path the untitled one. Says why when it can't.
+fn Desk.show_drawing(mut d: Desk, path: Option<str>) -> Shown needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, platform.Sdl } {
+    let shown = try d.host.show(mut d.editor, path, d.time.now())
+    if shown is .Err(why) {
+        if why.code == "BUSY" && service.raise_other(d.host.session.places, path, .None) { return .Elsewhere }
+        d.say(why.message)
+        return .Nowhere
+    }
+    d.drawing += 1
+    d.view.reset()
+    d.images = render.ImageCache.new()
+    d.editor.state.show_welcome_screen = true
+    if path is .Some(p) { if std.path.parent_view(p) is .Some(folder) { d.folder = folder.to_owned() } }
+    if d.host.session.file.is_recovered { d.editor.toast(model.Toast { message: "app.recovered", closable: true, duration: .Some(8000.0) }) }
+    d.follow_file()
+    .Here
+}
+
+/// Opens another drawing in this window, after asking about unsaved work.
+fn Desk.open_drawing(mut d: Desk, path: str) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, platform.Sdl } {
+    let wanted = (try service.whole_path(path)).ok() ?? path
+    let is_given_up = std.mem.take(mut d.given_up) == .Some(d.drawing)
+    if d.host.session.file.path == .Some(wanted.clone()) { return d.window.raise() }
+    if is_given_up { d.go_on(.Open { path: wanted }, true) } else { d.leave_for(.Open { path: wanted }) }
+}
+
+/// Goes on with `plan` once nothing can get lost.
+fn Desk.leave_for(mut d: Desk, move plan: Plan) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, platform.Sdl } {
+    if d.asking.is_some() { return }
+    if !d.host.has_unsaved_work(mut d.editor, d.time.now()) { return d.go_on(move plan, false) }
+    d.chrome.ask(.Unsaved { name: d.drawing_name() })
+    d.asking = .Some(.Leaving(move plan))
+}
+
+/// `forgets` when the person chose not to save.
+priv fn Desk.go_on(mut d: Desk, move plan: Plan, forgets: bool) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, platform.Sdl } {
+    match move plan {
+        .Close => {
+            if forgets { d.host.forget_changes() }
+            d.is_closing = true
+        }
+        .Open { path } => {
+            let left = d.host.session.file.path.clone()
+            if !(d.show_drawing(.Some(path)) is .Here) { return }
+            if forgets && left is .Some(old) { service.forget_unsaved_work(d.host.session.places, old) }
+            d.chrome.invalidate()
+        }
+    }
+}
+
+/// Acts on the answer to the question on the screen.
+fn Desk.take_choice(mut d: Desk, mut app: platform.App) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, platform.Sdl } {
+    let choice = d.chrome.take_choice() ?? return
+    let asked = std.mem.take(mut d.asking) ?? return
+    match move asked {
+        .Leaving(plan) => match choice {
+            .Yes => d.go_on(move plan, true)
+            .Save => {
+                d.plan = .Some(move plan)
+                let _ = d.run(mut app, .Do(.SaveToActiveFile))
+            }
+            .No => {}
+        }
+        .Replacing { id } => {
+            d.given_up = if choice is .Yes { .Some(d.drawing) } else { .None }
+            d.send(mut app, .Reply(.Confirmed { id, is_confirmed: choice is .Yes }))
+        }
+        .Overwriting { id } => {
+            if !(choice is .Yes) {
+                d.plan = .None
+                d.changed_file = .None
+            }
+            d.send(mut app, .Reply(.Confirmed { id, is_confirmed: choice is .Yes }))
+        }
+    }
+}
+
+/// The editor's questions.
+fn Desk.confirm(mut d: Desk, mut app: platform.App, id: u32, question: editor.Question) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, platform.Sdl } {
+    if question is .OverwriteFile { name } {
+        d.chrome.ask(if d.changed_file == .Some(id) { .FileChanged { name: name.clone() } } else { .OverwriteFile { name: name.clone() } })
+        d.asking = .Some(.Overwriting { id })
+        return
+    }
+    // What is saved can be opened again, so replacing it needs no warning.
+    if !d.host.has_unsaved_work(mut d.editor, d.time.now()) { return d.send(mut app, .Reply(.Confirmed { id, is_confirmed: true })) }
+    d.chrome.ask(.ReplaceDrawing)
+    d.asking = .Some(.Replacing { id })
+}
+
+/// Writes the drawing to `path`, which is its file from then on.
+fn Desk.save_drawing(mut d: Desk, mut app: platform.App, id: u32, path: str, replaces: bool) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, platform.Sdl } {
+    let is_sure = d.changed_file == .Some(id)
+    d.changed_file = .None
+    let saved = try d.host.save_to(mut d.editor, path, replaces, is_sure, d.time.now())
+    let outcome: editor.FileOutcome = match saved {
+        .Ok(_) => .Done
+        .Err(why) => match why.code {
+            "FILE_EXISTS" => .Exists
+            "FILE_CONFLICT" => {
+                d.changed_file = .Some(id)
+                .Exists
+            }
+            _ => .Failed(why.message)
+        }
+    }
+    let plan = std.mem.take(mut d.plan)
+    if outcome is .Exists { d.plan = std.mem.take(mut plan) }
+    let is_done = outcome is .Done
+    d.send(mut app, .Reply(.Saved { id, outcome: move outcome }))
+    d.follow_file()
+    if move plan is .Some(next) { if is_done { d.go_on(move next, false) } }
+}
+
+/// Lets `service` do what is due: save by itself, keep a copy of unsaved work, and answer other programs.
+fn Desk.serve(mut d: Desk, mut app: platform.App, door: service.Door) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks, platform.Sdl } {
+    let before = d.host.session.revision
+    d.due = d.host.turn(mut d.editor, door, d.time.now())
+    for request in move std.mem.take(mut d.host.session.requests) { d.fulfil(mut app, move request) }
+    for wish in move std.mem.take(mut d.host.wishes) { match wish { .Raise { .. } => d.window.raise() } }
+    if d.host.is_ending { d.is_closing = true }
+    if d.host.session.revision != before { d.chrome.invalidate() }
+    d.follow_language()
+    d.follow_file()
+}
+
+/// Both the menu and `set_language` change the language.
+priv fn Desk.follow_language(mut d: Desk) {
+    let (asked, chosen) = (d.host.session.language.code(), d.chrome.parts.lang.code())
+    if asked == chosen { return }
+    if asked != d.language { d.chrome.parts.lang = d.host.session.language } else { d.host.session.language = d.chrome.parts.lang }
+    d.language = d.chrome.parts.lang.code()
+    d.chrome.invalidate()
+}
+
+/// Tells the editor where Ctrl+S saves to. The untitled drawing saves itself, so there it asks for a name.
+priv fn Desk.follow_file(mut d: Desk) needs { platform.Sdl } {
+    let file = d.host.session.file
+    let active: Option<str> = if file.saves_itself { .None } else { file.path.clone() }
+    if d.editor.file_actions.active_file != active { d.editor.file_actions.active_file = move active }
+    let trouble = file.error.clone() ?? ""
+    if trouble != d.trouble {
+        d.trouble = trouble.clone()
+        if trouble != "" { d.say(trouble) }
+    }
+}
+
+fn Desk.drawing_name(d: Desk) -> str {
+    let file = d.host.session.file
+    if file.saves_itself { return "Untitled" }
+    if file.path is .Some(path) { editor.file_name(path) } else { "Untitled" }
+}
+
+/// The name of the window, after the drawing in it.
 fn Desk.name_window(mut d: Desk) needs { platform.Sdl } {
-    let name = if d.editor.file_actions.active_file is .Some(path) { editor.file_name(path) } else { "Untitled" }
-    let title = if d.editor.has_unsaved_changes() { "$name (unsaved) - Cutboard" } else { "$name - Cutboard" }
+    let file = d.host.session.file
+    let title = if file.is_dirty && !file.saves_itself { "${d.drawing_name()} (unsaved) - Cutboard" } else { "${d.drawing_name()} - Cutboard" }
     if title == d.title { return }
     d.window.set_title(title)
     d.title = move title

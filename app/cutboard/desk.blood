@@ -21,6 +21,28 @@ pub linear struct Desk {
     cursors: Cursors
     /// What takes long and is to be done beside the window.
     jobs: Vec<Job>
+    settings: Settings
+    /// The size of the window when it doesn't fill the screen.
+    size: geo.Size
+
+    /// The file of the drawing, and the way in for other programs.
+    host: service.Host
+    /// When `host` wants to be asked again.
+    due: Option<f64>
+    /// Counts the drawings shown in this window, so that a dialog can tell whether the one it was for is still there.
+    drawing: u32
+    asking: Option<Asking>
+    /// The person agreed to lose this drawing, by its number, and is choosing another.
+    given_up: Option<u32>
+    /// What goes on once the drawing is saved.
+    plan: Option<Plan>
+    /// The save that found its file changed by another program.
+    changed_file: Option<u32>
+    /// The last trouble with the file that was shown.
+    trouble: str
+    language: str
+    library_stamp: str
+    is_closing: bool
 }
 
 /// `Editor`'s clock: milliseconds since 1970 that never go back.
@@ -32,7 +54,10 @@ pub fn Time.now(t: Time) -> f64 needs { platform.Sdl } { t.started_at + ((platfo
 
 priv const NEXT_FRAME: u32 = 1
 
-pub fn Desk.open(move window: platform.Window) -> Desk needs { std.sys.Fs, std.sys.Clock, std.sys.Random, platform.Sdl } fails { platform.Error } {
+/// `address` is where other programs reach this window.
+pub fn Desk.open(move window: platform.Window, move settings: Settings, places: service.Places, address: str) -> Desk
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Clock, std.sys.Random, platform.Sdl } fails { platform.Error }
+{
     let size = window.metrics()
     let view = View.new(mut window, size)?
     let fonts = open_fonts()?
@@ -46,14 +71,20 @@ pub fn Desk.open(move window: platform.Window) -> Desk needs { std.sys.Fs, std.s
     let time = Time.start()
     let scene = model.Scene.new([])
     scene.env = model.Env.new(entropy(), time.now())
-    let state = model.AppState { width: size.width, height: size.height }
+    let e = editor.Editor.new(move scene, settings.state(size), move fonts)
     let interface = chrome.Chrome.new(move chrome_fonts)
     interface.display_width = window.display_width()
     interface.parts.is_system_dark = platform.system_theme() is .Dark
-    let e = editor.Editor.new(move scene, move state, move fonts)
+    interface.parts.lang = settings.language()
+    interface.parts.choose_theme(mut e, settings.theme())
+    let host = service.Host.new(places, font_path(), std.sys.Process.pid().to_u64(), address, true)
+    host.session.language = interface.parts.lang
+    let language = interface.parts.lang.code()
     let desk = Desk {
         window: move window, editor: move e, chrome: move interface, cursor: .Auto, is_typing: false, images: render.ImageCache.new(), view: move view
         time, buttons: 0, title: "", dialogs: [], folder: platform.documents_dir() ?? "", cursors: Cursors {}, jobs: []
+        settings: move settings, size: geo.Size { width: size.width, height: size.height }
+        host: move host, due: .None, drawing: 0, asking: .None, given_up: .None, plan: .None, changed_file: .None, trouble: "", language, library_stamp: "", is_closing: false
     }
     desk.set_time_zone()
     desk
@@ -79,17 +110,23 @@ fn entropy() -> u64 needs { std.sys.Random, std.sys.Clock } {
 pub enum Next { Wait, Frame, Quit }
 
 /// Handles every event that is waiting, starting with `first`, and shows the result.
-pub fn Desk.turn(mut d: Desk, mut app: platform.App, move first: Option<platform.Event>) -> Next needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, platform.Sdl } fails { platform.Error } {
+pub fn Desk.turn(mut d: Desk, mut app: platform.App, door: service.Door, move first: Option<platform.Event>) -> Next needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks, platform.Sdl } fails { platform.Error } {
     let next = move first
     while move next is .Some(event) {
-        if !d.handle(mut app, event)? { return .Quit }
+        d.handle(mut app, event)?
         next = app.poll()
     }
+    d.take_choice(mut app)
+    d.serve(mut app, door)
+    if d.is_closing { return .Quit }
     if d.show(mut app)? { .Frame } else { .Wait }
 }
 
-pub fn Desk.close(move d: Desk) needs { platform.Sdl } {
-    let Desk { window, editor, chrome, .. } = move d
+pub fn Desk.close(move d: Desk) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, platform.Sdl } {
+    d.settings.keep(d.current_settings())
+    let now = d.time.now()
+    let Desk { window, editor, chrome, host, .. } = move d
+    host.close(mut editor, now)
     chrome.close().close()
     editor.close().close()
     window.close()
@@ -99,18 +136,21 @@ pub fn Desk.close(move d: Desk) needs { platform.Sdl } {
 priv fn Desk.set_time_zone(mut d: Desk) needs { std.sys.Clock } { d.editor.ui.utc_offset = (std.sys.Clock.zone_offset(std.sys.Clock.wall()) catch { _ => 0 }).to_f64() }
 
 /// Tells the editor how large the window is.
-pub fn Desk.fit_window(mut d: Desk, mut app: platform.App) needs { platform.Sdl } fails { platform.Error } {
+pub fn Desk.fit_window(mut d: Desk, mut app: platform.App) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, platform.Sdl } fails { platform.Error } {
     let size = d.window.metrics()
+    if d.window.state() is .Normal { d.size = geo.Size { width: size.width, height: size.height } }
     d.view.fit(mut d.window, size)?
     d.chrome.display_width = d.window.display_width()
     let asked = d.chrome.resize(mut d.editor, widget.Screen { w: size.width, h: size.height, scale: size.scale }, d.time.now())
     for request in move asked { d.fulfil(mut app, move request) }
 }
 
-/// False when the window should close.
-pub fn Desk.handle(mut d: Desk, mut app: platform.App, move event: platform.Event) -> bool needs { std.sys.Clock, platform.Sdl } fails { platform.Error } {
+pub fn Desk.handle(mut d: Desk, mut app: platform.App, move event: platform.Event) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, platform.Sdl } fails { platform.Error } {
     match move event {
-        .Quit | .CloseRequest { .. } => return false
+        .CloseRequest { .. } => d.leave_for(.Close)
+        // The system ends the session and won't wait for an answer: unsaved work is kept for the next time. On macOS
+        // this is what the person's Cmd+Q comes as.
+        .Quit => { if std.os.target() is .MacOs { d.leave_for(.Close) } else { d.is_closing = true } }
         .Resize { .. } => d.fit_window(mut app)?
         .Redraw { .. } => { d.view.is_stale = true }
         .LayersLost { .. } => {
@@ -120,6 +160,11 @@ pub fn Desk.handle(mut d: Desk, mut app: platform.App, move event: platform.Even
         .Focus { gained, .. } => {
             d.set_time_zone()
             d.send(mut app, .Focus { gained })
+            if gained {
+                d.host.is_used()
+                d.host.session.look_at_file(mut d.editor, d.time.now())
+                d.jobs.push(.ReadLibrary { places: d.host.session.places.clone(), seen: d.library_stamp.clone() })
+            } else { d.jobs.push(.KeepSettings { settings: d.settings.clone(), current: d.current_settings() }) }
         }
         .Pointer(p) => {
             d.buttons = p.buttons
@@ -143,29 +188,28 @@ pub fn Desk.handle(mut d: Desk, mut app: platform.App, move event: platform.Even
         .Timer { id } => { if id == NEXT_FRAME { d.tick(mut app) } }
         _ => {}
     }
-    true
 }
 
-pub fn Desk.send(mut d: Desk, mut app: platform.App, move event: editor.Event) needs { platform.Sdl } {
+pub fn Desk.send(mut d: Desk, mut app: platform.App, move event: editor.Event) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, platform.Sdl } {
     let asked = d.chrome.handle(mut d.editor, move event, d.time.now())
     for request in move asked { d.fulfil(mut app, move request) }
 }
 
-pub fn Desk.run(mut d: Desk, mut app: platform.App, move action: editor.Action) -> editor.Outcome needs { platform.Sdl } {
+pub fn Desk.run(mut d: Desk, mut app: platform.App, move action: editor.Action) -> editor.Outcome needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, platform.Sdl } {
     let (outcome, asked) = d.editor.run(move action, .Ui, d.time.now())
     d.chrome.invalidate()
     for request in move asked { d.fulfil(mut app, move request) }
     outcome
 }
 
-pub fn Desk.tick(mut d: Desk, mut app: platform.App) needs { platform.Sdl } {
+pub fn Desk.tick(mut d: Desk, mut app: platform.App) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, platform.Sdl } {
     let asked = d.editor.tick(d.time.now())
     d.chrome.invalidate()
     for request in move asked { d.fulfil(mut app, move request) }
 }
 
 /// Paints and shows what changed. True while something moves by itself: come back at once then.
-pub fn Desk.show(mut d: Desk, mut app: platform.App) -> bool needs { std.tasks.Tasks, platform.Sdl } fails { platform.Error } {
+pub fn Desk.show(mut d: Desk, mut app: platform.App) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks, platform.Sdl } fails { platform.Error } {
     if d.editor.is_animating() { d.tick(mut app) }
     let asked = d.chrome.frame(mut d.editor, d.time.now())
     for request in move asked { d.fulfil(mut app, move request) }
@@ -176,7 +220,7 @@ pub fn Desk.show(mut d: Desk, mut app: platform.App) -> bool needs { std.tasks.T
     d.name_window()
     app.clear_timer(NEXT_FRAME)
     if d.editor.is_animating() { return true }
-    let due = std.num.min(d.editor.next_deadline() ?? std.f64.INFINITY, d.chrome.next_wake() ?? std.f64.INFINITY)
+    let due = std.num.min(std.num.min(d.editor.next_deadline() ?? std.f64.INFINITY, d.chrome.next_wake() ?? std.f64.INFINITY), d.due ?? std.f64.INFINITY)
     if due == std.f64.INFINITY { return false }
     let left = due - d.time.now()
     if left <= 0.0 { return true }
