@@ -258,6 +258,10 @@ fn Host.obey(mut h: Host, move order: Order) needs { Native, Library, Hook, std.
             if h.find(page) is .Some(i) {
                 h.choose(i, .Nothing)
                 let s = h.sheets.swap_remove(i) ?? return
+                // G_SIGNAL_MATCH_DATA: the next view may be at the same address, and must not be taken for the one that ended.
+                let _ = gtk(c"g_signal_handlers_disconnect_matched", s.view, 16, 0, 0, 0, 0, h.inbox)
+                // A page that hangs would go on in its process after the view is gone.
+                let _ = gtk(c"webkit_web_view_terminate_web_process", s.view)
                 let _ = gtk(c"gtk_widget_destroy", s.window)
                 let _ = gtk(c"g_object_unref", s.context)
                 h.empty_slot(s.slot)

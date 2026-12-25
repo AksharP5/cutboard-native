@@ -9,6 +9,7 @@ import struct
 import subprocess
 import threading
 import time
+from pathlib import Path
 
 from program import Steps, near
 
@@ -200,6 +201,12 @@ def anywhere(s, agent):
         assert agent.ask("get_state")["ui"] == view
 
 
+def page_processes(s):
+    found = subprocess.run(["pgrep", "-f", "WebKitWebProcess"], capture_output=True, text=True).stdout.split()
+    environment = lambda pid: Path(f"/proc/{pid}/environ")
+    return [pid for pid in found if environment(pid).exists() and str(s.desktop.home) in environment(pid).read_text(errors="replace")]
+
+
 def broken_pages(s, agent):
     """A page that hangs holds up neither the window nor other calls, and restart brings it back, also after a crash."""
     h = s.hands
@@ -215,10 +222,8 @@ def broken_pages(s, agent):
     agent.use("restart")
     hang.join()
     assert agent.see()["title"] == "Test page"
-    running = subprocess.run(["pgrep", "-f", "WebKitWebProcess"], capture_output=True, text=True).stdout.split()
-    own = [pid for pid in running if str(s.desktop.home) in open(f"/proc/{pid}/environ").read()]
-    assert len(own) == 1, "the process of the page that hung is gone"
-    subprocess.run(["kill", "-KILL", own[0]], check=True)
+    s.desktop.wait_for(lambda: len(page_processes(s)) == 1, "end of the process of the page that hung")
+    subprocess.run(["kill", "-KILL", *page_processes(s)], check=True)
     time.sleep(1)
     assert agent.refused("embed_browser", id="page", operation="inspect") == "PAGE_CRASHED"
     agent.use("restart")
