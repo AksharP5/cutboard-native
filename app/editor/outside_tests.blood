@@ -67,7 +67,12 @@ fn chosen_chart(mut e: Editor, kind: str) -> Option<Event> {
         let size = typeface.measure_text(mut e.fonts, text, font, line_height)
         elements.push(model.new_text_element(model.Element { text, line_height }, geo.Size { width: size.width, height: size.height }, mut e.scene.env))
     } else {
-        let table = data.try_parse_spreadsheet(text) catch { _ => return .None }
+        let table = data.try_parse_spreadsheet(text) catch {
+            _ => {
+                let _ = dbg("the dialog has no table")
+                return .None
+            }
+        }
         let ty: data.ChartType = match kind { "bar" => .Bar, "line" => .Line, _ => .Radar }
         elements = data.render_spreadsheet(ty, table, 0.0, 0.0, .Some(0.3), mut e.scene.env, mut e.fonts) ?? []
     }
@@ -213,7 +218,7 @@ fn outside_state_json(e: Editor, n: Names, words: std.json.Value, key: str) -> O
             let list = json_part(c, "libraryItems") ?? c
             let items: Vec<str> = []
             while (list.next_elem() ?? .None) is .Some(item) {
-                let fields = [if json_part(item, key) is .Some(v) { "\"$key\":${raw_text(v)}" } else { "\"$key\":null" } for key in ["status", "name", "elements"]]
+                let fields = [if json_part(item, name) is .Some(v) { "\"$name\":${raw_text(v)}" } else { "\"$name\":null" } for name in ["status", "name", "elements"]]
                 items.push("{${std.text.join(fields, ",")}}")
             }
             "[${std.text.join(items, ",")}]"
