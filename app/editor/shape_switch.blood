@@ -135,7 +135,7 @@ priv fn common_target(e: Editor, elements: [u64]) -> Option<ShapeTarget> {
     if elements.all({ i => target_of(e.scene.elements[i]) == first }) { .Some(first) } else { .None }
 }
 
-priv fn line_key(id: str, target: ShapeTarget) -> str { "{id}:{target}" }
+priv fn line_key(id: str, target: ShapeTarget) -> str { "$id:$target" }
 
 /// What the panel does by itself after each change: it closes when the selection leaves its family, and remembers what
 /// it sees for the first time.
@@ -143,7 +143,7 @@ pub fn follow_shape_switch(mut e: Editor) {
     if !e.ui.shape_switch { return forget_shapes(mut e) }
     let selected = e.selection()
     let family = shape_family(e, selected)
-    if family.is_none() || e.shape_switch.family.is_some() && family != e.shape_switch.family {
+    if selected.is_empty() || e.shape_switch.family.is_some() && family != e.shape_switch.family {
         e.ui.shape_switch = false
         return forget_shapes(mut e)
     }
@@ -284,6 +284,11 @@ priv fn route_as_elbow(mut e: Editor, i: u64) {
     for k in 2..points.len() - 1 { fixed.push(model.FixedSegment { start: points[k - 1], end: points[k], index: k }) }
     let update = model.ElementUpdate { points: .Some(move points), fixed_segments: .Some(.Some(move fixed)) }
     let .Some(route) = shape.update_elbow_arrow_points(e.scene.elements[i], e.scene, update) else { return }
+    // Fixed segments are taken as they are given, and then there is nothing in the route.
+    if route.points.is_none() {
+        route.points = std.mem.take(mut update.points)
+        route.fixed_segments = std.mem.take(mut update.fixed_segments)
+    }
     route.end_arrowhead = .Some(.Some(.Arrow))
     let _ = shape.mutate_element(mut e.scene, i, move route)
 }

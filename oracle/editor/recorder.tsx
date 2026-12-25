@@ -103,8 +103,8 @@ export class Recorder {
     return this.names.get(id)!;
   }
 
-  /** The name the script knows an element or group by. */
-  named = (id: string | null | undefined) => (id == null ? null : this.names.get(id) ?? id);
+  /** The name the script knows an element or group by; `unseen` for what never was in the scene, like a preview. */
+  named = (id: string | null | undefined) => (id == null ? null : this.names.get(id) ?? (/^id\d+$/.test(id) ? "unseen" : id));
 
   /** `value` with the names of the script instead of ids. */
   rename(value: unknown): Json {
@@ -140,8 +140,7 @@ export class Recorder {
       editingGroup: s.editingGroupId,
       line: line ? { id: line.elementId, isEditing: line.isEditing } : null,
       box: box ? [box.x, box.y, box.width, box.height] : null,
-      // What a sketch turns into is shown before it is in the scene.
-      newElement: s.newElement ? this.names.get(s.newElement.id) ?? "preview" : null,
+      newElement: s.newElement?.id,
       resizingElement: s.resizingElement?.id,
       multiElement: s.multiElement?.id,
       editingText: s.editingTextElement?.id,
@@ -232,6 +231,8 @@ export class Recorder {
   async step(step: Step, ...plays: (() => void)[]) {
     const { wait } = step;
     if (wait) await act(async () => { await vi.advanceTimersByTimeAsync(wait); });
+    // As a press does in a browser. Some keys, like Tab, only work with the focus on the editor.
+    if (document.activeElement === document.body) document.querySelector<HTMLElement>(".excalidraw-container")?.focus();
     for (const play of plays) act(play);
     await act(async () => { await vi.advanceTimersByTimeAsync(0); });
     this.write(step);

@@ -6,7 +6,15 @@ fn quoted(s: str) -> str { std.json.encode(s) }
 /// Ids by the names of the script.
 struct Names { given: Map<str, str> = Map.new(), back: Map<str, str> = Map.new() }
 
-fn Names.of(n: Names, id: str) -> str { n.given.lookup(id) ?? id.clone() }
+/// `unseen` stands for elements that never were in the scene, like a preview.
+fn Names.of(n: Names, id: str) -> str { n.given.lookup(id) ?? (if is_drawn_id(id) { "unseen" } else { id.clone() }) }
+
+/// `id` and a number: what both sides give to new elements in tests.
+fn is_drawn_id(id: str) -> bool {
+    if id.len() < 3 || !id.starts_with("id") { return false }
+    for i in 2..id.len() { if id.byte(i) < 48 || id.byte(i) > 57 { return false } }
+    true
+}
 
 fn Names.id(n: Names, name: str) -> str { n.back.lookup(name) ?? name.clone() }
 
@@ -77,7 +85,7 @@ fn state_json(e: Editor, n: Names, key: str) -> Option<str> {
         "editingGroup" => id_json(n, s.editing_group_id)
         "line" => if s.selected_linear_element is .Some(l) { "{\"id\":${quoted(n.of(l.element_id))},\"isEditing\":${l.is_editing}}" } else { "null" }
         "box" => if s.selection_element is .Some(b) { "[${b.x},${b.y},${b.width},${b.height}]" } else { "null" }
-        "newElement" => if s.new_element is .Some(id) { quoted(n.given.lookup(id) ?? "preview") } else { "null" }
+        "newElement" => id_json(n, s.new_element)
         "resizingElement" => id_json(n, s.resizing_element)
         "multiElement" => id_json(n, s.multi_element)
         "editingText" => id_json(n, s.editing_text_element)

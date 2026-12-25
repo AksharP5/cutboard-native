@@ -7,6 +7,8 @@ const { undo, redo, click, drag, box, escape, nudge } = moves;
 const lines = ["arrow", "line"] as const;
 
 const turn: Move = async (r, rng) => {
+  // Upstream goes on drawing the line as it was before the switch, which nobody sees but the cursor.
+  if (r.h.state.multiElement) return;
   if (rng.chance(0.2)) await r.action("toggleShapeSwitch");
   const back = rng.chance(0.3);
   for (let i = 0; i < rng.int(1, 5); i++) await r.press("Tab", back ? { mods: "shift" } : {});
