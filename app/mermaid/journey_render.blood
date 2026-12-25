@@ -1,0 +1,197 @@
+/// Draws a user journey. Port of Pele's `diagrams/journey/render.ts`.
+namespace mermaid
+
+const CARD_PAD_X: f64 = 10.0
+const CARD_PAD_Y: f64 = 8.0
+const CARD_SPACE: f64 = 12.0
+const JOURNEY_BAND_PAD: f64 = 6.0
+const JOURNEY_GUTTER: f64 = 24.0
+const SCORE_STEP: f64 = 26.0
+const FACE_RADIUS: f64 = 11.0
+const PERSON_DOT: f64 = 5.0
+const EYES: str = "<circle cx=\"-3.6\" cy=\"-2.8\" r=\"1.3\"/><circle cx=\"3.6\" cy=\"-2.8\" r=\"1.3\"/>"
+
+struct PersonItem { name: str, label: Label, x: f64, y: f64, h: f64 }
+
+/// A band covers a run of tasks that share a section. Outside a section there is no label.
+struct SectionRun { start: u64, count: u64, label: Option<Label> }
+
+/// The people under the chart, in rows no wider than `limit`.
+struct JourneyLegend { items: Vec<PersonItem> = [], width: f64 = 0.0, height: f64 = 0.0 }
+
+priv fn face_svg(x: f64, y: f64, score: f64) -> str {
+    let (mood, mouth) = if score > 3.0 { ("happy", "M-5,2A6,6 0 0 0 5,2") } else if score < 3.0 { ("sad", "M-5,6.5A6,6 0 0 1 5,6.5") } else { ("neutral", "M-4.5,4.5H4.5") }
+    cat([
+        "<g class=\"pele-face pele-face-$mood\" transform=\"translate(${num(x)},${num(y)})\"><circle r=\"${number_text(FACE_RADIUS)}\" fill=\"var(--_bg)\" stroke=\"var(--_l)\"/>"
+        "<g fill=\"var(--_l)\">$EYES</g><path d=\"$mouth\" fill=\"none\" stroke=\"var(--_l)\" stroke-linecap=\"round\"/></g>"
+    ])
+}
+
+priv fn journey_legend(names: [str], face: Face, small: f64, line_h: f64, limit: f64) -> JourneyLegend needs { Widths } {
+    let out = JourneyLegend {}
+    let x: f64 = 0.0
+    for name in names {
+        let label = fit_label(name, face, small, limit - 2.0 * PERSON_DOT - 6.0)
+        let w = 2.0 * PERSON_DOT + 6.0 + label.width
+        if x > 0.0 && x + w > limit {
+            x = 0.0
+            out.height += 4.0
+        }
+        let y = if x > 0.0 { out.items[out.items.len() - 1].y } else { out.height }
+        let h = geo.js.max(label.height, line_h)
+        out.items.push(PersonItem { name: name.clone(), label, x, y, h })
+        x += w
+        out.width = geo.js.max(out.width, x)
+        out.height = geo.js.max(out.height, y + h)
+        x += 20.0
+    }
+    out
+}
+
+struct JourneyDrawing { db: JourneyDb, names: Vec<str>, labels: Vec<Label>, runs: Vec<SectionRun> = [], card_w: f64, small: f64, left: f64 = 0.0, top: f64 = 0.0, band_h: f64 = 0.0, text_h: f64 = 0.0 }
+
+fn JourneyDrawing.color(d: JourneyDrawing, name: str) -> str {
+    for i in 0..d.names.len() { if d.names[i] == name { return series_color(i.to_i64()) } }
+    series_color(0)
+}
+
+fn JourneyDrawing.pitch(d: JourneyDrawing) -> f64 { d.card_w + CARD_SPACE }
+
+fn JourneyDrawing.card_h(d: JourneyDrawing) -> f64 { d.text_h + (if d.names.is_empty() { 0.0 } else { 2.0 * PERSON_DOT + 6.0 }) + 2.0 * CARD_PAD_Y }
+
+fn JourneyDrawing.card(d: JourneyDrawing, i: u64, y: f64) -> str {
+    let task = d.db.tasks[i]
+    let x = d.left + i.to_f64() * d.pitch()
+    let cx = x + d.card_w / 2.0
+    let h = d.card_h()
+    let people: Vec<str> = []
+    for name in task.people { if !name.is_empty() { people.push(name.clone()) } }
+    let last = people.len().to_f64() - 1.0
+    let step = geo.js.min(13.0, (d.card_w - 2.0 * CARD_PAD_X - 2.0 * PERSON_DOT) / geo.js.max(last, 1.0))
+    let dots = ""
+    for k in 0..people.len() {
+        dots.push("<circle class=\"pele-actor\" cx=\"${num(cx + (k.to_f64() - last / 2.0) * step)}\" cy=\"${num(y + h - CARD_PAD_Y - PERSON_DOT)}\" r=\"5\" fill=\"${d.color(people[k])}\" stroke=\"var(--_s)\"><title>${esc_text(people[k])}</title></circle>")
+    }
+    cat([
+        "<g class=\"pele-node pele-task\" data-id=\"${esc_text(trim(task.name))}\"><rect x=\"${num(x)}\" y=\"${num(y)}\" width=\"${num(d.card_w)}\" height=\"${num(h)}\" fill=\"var(--_s)\" stroke=\"var(--_b)\"$ROUNDED/>"
+        label_svg(d.labels[i], cx, y + CARD_PAD_Y + d.text_h / 2.0, " font-size=\"${number_text(d.small)}\""), dots, "</g>"
+    ])
+}
+
+/// The grid of scores, the line through the tasks' faces, and the cards above it in their sections. `right` is where the grid ends.
+fn JourneyDrawing.chart(d: JourneyDrawing, cards_y: f64, chart_top: f64, right: f64, tiny: f64) -> str {
+    let n = d.db.tasks.len()
+    let grid = ""
+    let scale = ""
+    for k in 0..5 {
+        let y = chart_top + k.to_f64() * SCORE_STEP
+        grid.push("M${num(d.left - 6.0)},${num(y)}H${num(right)}")
+        scale.push("<text x=\"${num(d.left - 12.0)}\" y=\"${num(y + tiny * 0.35)}\">${5 - k}</text>")
+    }
+    let line = ""
+    let stems = ""
+    let faces = ""
+    for i in 0..n {
+        let cx = d.left + i.to_f64() * d.pitch() + d.card_w / 2.0
+        let score = d.db.tasks[i].score
+        let level = if std.f64.is_nan(score) { 3.0 } else { geo.js.min(5.0, geo.js.max(1.0, score)) }
+        let y = chart_top + (5.0 - level) * SCORE_STEP
+        line.push("${if i == 0 { "M" } else { "L" }}${num(cx)},${num(y)}")
+        stems.push("M${num(cx)},${num(cards_y + d.card_h())}V${num(y - FACE_RADIUS)}")
+        faces.push(face_svg(cx, y, score))
+    }
+    let out = cat([
+        "<path class=\"pele-grid\" d=\"$grid\" fill=\"none\" stroke=\"var(--_a)\"/><g class=\"pele-scale\" font-size=\"${number_text(tiny)}\" text-anchor=\"end\" fill=\"var(--_m)\">$scale</g>"
+        "<path class=\"pele-stems\" d=\"$stems\" fill=\"none\" stroke=\"var(--_b)\" stroke-dasharray=\"2 3\"/>"
+        if n > 1 { "<path class=\"pele-edge\" d=\"$line\" fill=\"none\" stroke=\"var(--_l)\" stroke-linejoin=\"round\"/>" } else { "" }, faces
+    ])
+    for run in d.runs {
+        let members = ""
+        for i in run.start..run.start + run.count { members.push(d.card(i, cards_y)) }
+        let .Some(label) = run.label else {
+            out.push(members)
+            continue
+        }
+        let x = d.left + run.start.to_f64() * d.pitch()
+        let w = run.count.to_f64() * d.pitch() - CARD_SPACE
+        out.push("<g class=\"pele-cluster pele-section\" data-id=\"${esc_text(trim(d.db.tasks[run.start].section))}\"><rect x=\"${num(x)}\" y=\"${num(d.top)}\" width=\"${num(w)}\" height=\"${num(d.band_h)}\" fill=\"var(--_a)\"$ROUNDED/>")
+        out.push(label_svg(label, x + w / 2.0, d.top + d.band_h / 2.0, " font-size=\"${number_text(d.small)}\" font-weight=\"var(--_hw)\""))
+        out.push(members)
+        out.push("</g>")
+    }
+    out
+}
+
+fn render_journey(db: JourneyDb, look: Look) -> Drawing needs { Widths } {
+    let size = look.size
+    let small = geo.js.round(size * 0.875)
+    let n = db.tasks.len()
+    let names = db.actors()
+
+    // Cards widen, up to a point, for a word that would not fit; past that the word is cut.
+    let text_w: f64 = 124.0
+    let labels: Vec<Label> = []
+    let widest: f64 = 0.0
+    for task in db.tasks {
+        let label = plain_label(task.name, look.face, small, text_w)
+        widest = geo.js.max(widest, label.width)
+        labels.push(label)
+    }
+    if widest > text_w {
+        text_w = geo.js.min(std.f64.ceil(widest), 200.0)
+        labels = []
+        for task in db.tasks { labels.push(fit_label(task.name, look.face, small, text_w)) }
+    }
+    let d = JourneyDrawing { db: db.clone(), names: names.clone(), labels, card_w: text_w + 2.0 * CARD_PAD_X, small }
+    let plot_w = if n > 0 { n.to_f64() * d.pitch() - CARD_SPACE } else { 0.0 }
+    let line_h = geo.js.round(small * 1.5)
+    let legend = journey_legend(names, look.face, small, line_h, geo.js.max(plot_w, 240.0))
+
+    let body_w = if n > 0 { JOURNEY_GUTTER + plot_w } else { 0.0 }
+    let title = fit_label(db.title, look.face, size, geo.js.max(body_w, 320.0), STYLE_BOLD)
+    let width = geo.js.max(geo.js.max(body_w, title.width), if n > 0 { JOURNEY_GUTTER + legend.width } else { 0.0 })
+    d.left = PAD + (width - body_w) / 2.0 + JOURNEY_GUTTER
+    d.top = PAD + (if title.height > 0.0 { title.height + 16.0 } else { 0.0 })
+
+    let i: u64 = 0
+    while i < n {
+        let section = db.tasks[i].section.clone()
+        let end = i + 1
+        while end < n && db.tasks[end].section == section { end += 1 }
+        let label: Option<Label> = .None
+        if !section.is_empty() {
+            let fitted = fit_label(section, look.face, small, (end - i).to_f64() * d.pitch() - CARD_SPACE - 2.0 * CARD_PAD_X, STYLE_BOLD)
+            d.band_h = geo.js.max(d.band_h, geo.js.max(fitted.height, line_h) + 2.0 * JOURNEY_BAND_PAD)
+            label = .Some(fitted)
+        }
+        d.runs.push(SectionRun { start: i, count: end - i, label })
+        i = end
+    }
+    d.text_h = line_h
+    for label in d.labels { d.text_h = geo.js.max(d.text_h, label.height) }
+
+    let body = ""
+    let bottom = d.top
+    if n > 0 {
+        let cards_y = d.top + (if d.band_h > 0.0 { d.band_h + JOURNEY_BAND_PAD } else { 0.0 })
+        let chart_top = cards_y + d.card_h() + FACE_RADIUS + 16.0
+        body = d.chart(cards_y, chart_top, d.left + plot_w, geo.js.round(size * 0.75))
+        bottom = chart_top + 4.0 * SCORE_STEP + FACE_RADIUS
+        if !legend.items.is_empty() {
+            let x0 = d.left + (plot_w - legend.width) / 2.0
+            let y0 = bottom + 16.0
+            let items = ""
+            for item in legend.items {
+                let cy = y0 + item.y + item.h / 2.0
+                items.push("<g class=\"pele-legend-item\" data-id=\"${esc_text(item.name)}\"><circle cx=\"${num(x0 + item.x + PERSON_DOT)}\" cy=\"${num(cy)}\" r=\"5\" fill=\"${d.color(item.name)}\"/>")
+                items.push(label_svg(item.label, x0 + item.x + 2.0 * PERSON_DOT + 6.0 + item.label.width / 2.0, cy, ""))
+                items.push("</g>")
+            }
+            body.push("<g class=\"pele-legend\" font-size=\"${number_text(small)}\">$items</g>")
+            bottom = y0 + legend.height
+        }
+    }
+    let total_w = std.f64.ceil(width + 2.0 * PAD)
+    let total_h = std.f64.ceil(geo.js.max(bottom, PAD) + PAD)
+    svg_document("journey", total_w, total_h, look, db.acc, "${label_svg(title, PAD + width / 2.0, PAD + title.height / 2.0, " class=\"pele-title\" font-weight=\"var(--_tw)\"")}$body")
+}
