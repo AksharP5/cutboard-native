@@ -14,12 +14,18 @@ priv fn dispatch(mut e: Editor, move event: Event) {
         .ContextMenu(pointer) => open_context_menu(mut e, geo.pt(pointer.x, pointer.y), pointer.button, pointer.device)
         .Wheel(wheel) => on_wheel(mut e, wheel)
         .Pinch(pinch) => on_pinch(mut e, pinch)
-        .Key(key) => on_key(mut e, key)
+        .Key(key) => {
+            if key.key == "Escape" { e.file_actions.is_dragged_over = false }
+            on_key(mut e, key)
+        }
         .Text { text } => { if e.state.editing_text_element.is_some() { text_editor_input(mut e, text) } }
         .Compose(composition) => { if e.state.editing_text_element.is_some() { text_editor_compose(mut e, composition) } }
-        .DragOver { .. } => {}
-        .DragLeave => {}
-        .Drop(drop) => { if !e.state.view_mode_enabled { on_drop(mut e, move drop) } }
+        .DragOver { .. } => { e.file_actions.is_dragged_over = true }
+        .DragLeave => { e.file_actions.is_dragged_over = false }
+        .Drop(drop) => {
+            e.file_actions.is_dragged_over = false
+            if !e.state.view_mode_enabled { on_drop(mut e, move drop) }
+        }
         .DragTool { tool, pointer } => tool_drag_start(mut e, tool, pointer)
         .Focus { gained } => on_focus(mut e, gained)
         .Resize { left, top, width, height } => on_resize(mut e, left, top, width, height)
@@ -104,6 +110,7 @@ priv fn on_focus(mut e: Editor, gained: bool) {
         recover_lost_release(mut e, .None)
         return
     }
+    e.file_actions.is_dragged_over = false
     e.pan.is_space_held = false
     e.modifiers = HeldModifiers {}
     e.state.is_binding_enabled = e.state.binding_preference is .Enabled

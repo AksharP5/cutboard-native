@@ -75,7 +75,7 @@ async function settle() {
 export const watch: Case["watch"] = r => {
   const { h } = r;
   const s = h.state;
-  return {
+  return r.rename({
     linkPopup: s.showHyperlinkPopup || null,
     embed: s.activeEmbeddable && [s.activeEmbeddable.element.id, s.activeEmbeddable.state],
     sidebar: s.openSidebar?.tab ?? null,
@@ -89,7 +89,7 @@ export const watch: Case["watch"] = r => {
     toastButton: s.toast?.action?.label ?? null,
     library: library.map(({ status, name, elements }) => withoutRandom({ status, name, elements })),
     tooltip: document.querySelector(".excalidraw-tooltip--visible")?.textContent ?? null,
-  };
+  }) as { [key: string]: unknown };
 };
 
 const held = (mods = "") => ({ shiftKey: mods.includes("shift"), ctrlKey: mods.includes("ctrl"), altKey: mods.includes("alt") });
