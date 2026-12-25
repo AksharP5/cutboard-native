@@ -94,6 +94,18 @@ test "help" { provide { std.sys.Host, std.tasks.PoolTasks } {
     s.compare("help", skip: skip, gaps: [Gap { from: 144.0, up: 62.0 }])?
 } }
 
+test "help on smaller windows" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    let skip: Vec<str> = ["Documentation", "Read our blog", "Found an issue? Submit", "YouTube", "or", "or or"]
+    let states: [(str, f64, f64); 2] = [("help-narrow", 900.0, 900.0), ("help-phone", 390.0, 844.0)]
+    for (state, w, h) in states {
+        let s = open_page(w, h)?
+        defer s.close()
+        s.key("?")
+        s.wait(500.0)
+        s.compare(state, skip: skip.clone(), gaps: [Gap { from: 144.0, up: if state == "help-narrow" { 62.0 } else { 112.0 } }])?
+    }
+} }
+
 const PALETTE_WITHOUT: [str; 14] = ["Live collaboration...", "Share", "Export to Excalidraw+", "Text to diagram...", "Links", "GitHub", "Follow us", "Discord chat", "YouTube", "Excalidraw+", "Sign up", "", "", ""]
 
 test "command palette, searched" { provide { std.sys.Host, std.tasks.PoolTasks } {
@@ -116,6 +128,12 @@ test "clear canvas" { provide { std.sys.Host, std.tasks.PoolTasks } {
     s.key("Delete", CTRL)
     s.wait(500.0)
     s.compare("reset-confirm")?
+    let s = open_page(390.0, 844.0)?
+    defer s.close()
+    s.draw("r", 120.0, 250.0, 240.0, 330.0)
+    s.key("Delete", CTRL)
+    s.wait(500.0)
+    s.compare("reset-confirm-phone")?
 } }
 
 test "toast" { provide { std.sys.Host, std.tasks.PoolTasks } {
@@ -125,6 +143,12 @@ test "toast" { provide { std.sys.Host, std.tasks.PoolTasks } {
     s.key("c", editor.Mods { ctrl: true, alt: true })
     s.wait(700.0)
     s.compare("toast")?
+    let s = open_page()?
+    defer s.close()
+    s.point(.Move, 600.0, 400.0)
+    s.paste("one line\nanother line")
+    s.wait(700.0)
+    s.compare("toast-action")?
 } }
 
 test "error" { provide { std.sys.Host, std.tasks.PoolTasks } {
@@ -143,6 +167,12 @@ test "save to a file" { provide { std.sys.Host, std.tasks.PoolTasks } {
     s.c.invalidate()
     s.wait(500.0)
     s.compare("save-to")?
+    let s = open_page(390.0, 844.0)?
+    defer s.close()
+    s.e.state.open_dialog = .Some(.JsonExport)
+    s.c.invalidate()
+    s.wait(500.0)
+    s.compare("save-to-phone")?
 } }
 
 test "export to a picture" { provide { std.sys.Host, std.tasks.PoolTasks } {
@@ -166,5 +196,18 @@ test "export to a picture" { provide { std.sys.Host, std.tasks.PoolTasks } {
         s.finish_pictures()
         s.wait(300.0)
         s.compare(state)?
+    }
+} }
+
+test "load over a drawing" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    let states: [(str, f64, f64, f64); 2] = [("load-confirm", 1440.0, 900.0, 600.0), ("load-confirm-phone", 390.0, 844.0, 120.0)]
+    for (state, w, h, x) in states {
+        let s = open_page(w, h)?
+        defer s.close()
+        s.draw("r", x, 350.0, x + 100.0, 450.0)
+        s.key("o", CTRL)
+        s.wait(500.0)
+        // The page counts the words in bold apart from their sentence. Where it ends shows in what follows.
+        s.compare(state, skip: ["Loading from a file will . You can back up your drawing first using one of the options below.", "replace your existing content"])?
     }
 } }

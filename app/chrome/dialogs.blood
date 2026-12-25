@@ -3,9 +3,20 @@
 namespace chrome
 
 /// What the open dialogs remember.
-pub struct DialogState {}
+pub struct DialogState {
+    /// What the editor wants to know, and the number to answer with.
+    priv question: Option<(u32, editor.Question)> = .None
+}
+
+/// Keeps the questions of the editor, which the interface asks itself.
+fn Parts.take_question(mut p: Parts, r: editor.Request) -> bool {
+    let .Confirm { id, question } = r else { return false }
+    p.dialogs.question = .Some((id, question.clone()))
+    true
+}
 
 fn describe_dialogs(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
+    describe_question(mut p, mut e, mut ui)
     if e.ui.clear_canvas_confirm { confirm_clear(mut p, mut e, mut ui) }
     if e.state.open_dialog is .Some(.JsonExport) { save_dialog(mut p, mut e, mut ui) }
     describe_export(mut p, mut e, mut ui)
@@ -22,22 +33,25 @@ fn describe_dialogs(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
 /// screen. Returns whether it is still open.
 fn show_dialog(p: Parts, title: str, size: widget.DialogSize, mut ui: widget.Ui, body: (mut widget.Ui) -> ()) -> bool {
     ui.dialog(true, title, bare_dialog(p, size)) { ui =>
-        dialog_title(title, mut ui)
+        dialog_title(title, p.device.is_phone(), mut ui)
         body(mut ui)
     }
 }
+
+/// What the button that closes a dialog on a phone keeps free.
+priv const BELOW_CLOSE: f64 = 28.0
 
 /// The same without a title in sight.
 fn bare_dialog(p: Parts, size: widget.DialogSize) -> widget.DialogStyle {
     widget.DialogStyle { size: if p.device.is_phone() { .Fullscreen } else { size }, close_name: p.t("buttons.close"), is_bare: true }
 }
 
-fn dialog_title(title: str, mut ui: widget.Ui) {
+fn dialog_title(title: str, is_phone: bool, mut ui: widget.Ui) {
     let line = ui.theme.dialog_border
     ui.text(title, size: 20.0, weight: .Bold, line: 26.0, role: .Heading, wrap: true)
     ui.block(h: .Px(12.0))
     ui.block(w: .Fill, h: .Px(1.0), style: .Some(widget.Style.fill(line, 0.0)))
-    ui.block(h: .Px(24.0))
+    ui.block(h: .Px(if is_phone { BELOW_CLOSE } else { 24.0 }))
 }
 
 /// A dialog of a size of its own, which its body fills.
@@ -60,7 +74,7 @@ fn dialog_shell(mut ui: widget.Ui, title: str, s: Shell, body: (mut widget.Ui, g
     let h = if s.is_full { screen.h } else { geo.js.min(s.h, screen.h - edge * 2.0) }
     let line = if s.is_full { 0.0 } else { 1.0 }
     let is_left = false
-    let f = widget.Float { margin: 0.0, flip: false, z: 7, modal: true, starts_empty: true }
+    let f = widget.Float { margin: 0.0, flip: false, z: 7, modal: true, starts_at: .None }
     let stays = ui.float(true, f, widget.Box { key: "dialog $title", w: .Fill, h: .Fill, align: .Center, justify: .Center }) { ui =>
         let veil = widget.Style { base: widget.Look { fill: t.overlay_bg }, enter: .Fade(220.0) }
         let around = widget.Box { key: "around", w: .Fill, h: .Fill, pin: .Some(widget.Pin { l: 0.0, t: 0.0, r: 0.0, b: 0.0 }), style: .Some(veil), role: .Region, cursor: .Default }
@@ -84,10 +98,25 @@ fn confirm_dialog(p: Parts, title: str, question: str, mut ui: widget.Ui) -> Ans
         ui.block(h: .Px(16.0))
         ui.dialog_buttons { ui =>
             if ui.button(p.t("buttons.cancel"), skin: .Action(.None)) { answer = .No }
-            if ui.button(p.t("buttons.confirm"), skin: .Action(.Some(.Danger)), autofocus: true) { answer = .Yes }
+            if ui.button(p.t("buttons.confirm"), skin: .Action(.Some(.Danger))) { answer = .Yes }
         }
     }
     if stays { answer } else { .No }
+}
+
+priv fn describe_question(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
+    let .Some((id, question)) = p.dialogs.question else { return }
+    let answer = match question {
+        .ReplaceDrawing => load_dialog(mut p, mut e, mut ui)
+        .OverwriteFile { name } => {
+            confirm_dialog(p, p.t("app.replaceFile"), t_with(p.lang, "app.replaceFileMessage", [("name", name.clone())]), mut ui)
+        }
+    }
+    if answer is .Waiting { return }
+    p.dialogs.question = .None
+    let reply = editor.Event.Reply(.Confirmed { id, is_confirmed: answer is .Yes })
+    p.watch_reply(reply)
+    p.requests.append_move(e.handle(move reply, p.now))
 }
 
 priv fn confirm_clear(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
@@ -106,18 +135,19 @@ priv const CARD_DARKEST: raster.Color = raster.Color.rgb(0x5c, 0x94, 0x0d)
 
 priv fn save_dialog(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
     let is_saving = false
+    let is_phone = p.device.is_phone()
     let stays = show_dialog(p, p.t("buttons.export"), .Regular, mut ui) { ui =>
         ui.column(w: .Fill, pad: widget.Pad.all(16.0), align: .Center) { ui =>
             ui.row(w: .Px(89.6), h: .Px(89.6), justify: .Center, style: .Some(widget.Style.fill(CARD, 44.8))) { ui => ui.icon(widget.Icon.ExportToFile, size: 44.8, ink: raster.Color.WHITE) }
             ui.block(h: .Px(19.9))
             ui.text(p.t("exportDialog.disk_title"), size: 24.0, weight: .Bold, line: 32.0, role: .Heading, align: .Center, wrap: true)
             ui.block(h: .Px(19.9))
-            ui.column(w: .Fill, max_w: 290.0, min_h: 90.0, pad: widget.Pad.xy(15.36, 0.0)) { ui => ui.text(p.t("exportDialog.disk_details"), size: 15.36, line: 20.0, w: .Fill, align: .Center, wrap: true) }
+            ui.column(w: .Fill, max_w: 290.0, min_h: if is_phone { 40.0 } else { 90.0 }, pad: widget.Pad.xy(15.36, 0.0)) { ui => ui.text(p.t("exportDialog.disk_details"), size: 15.36, line: 20.0, w: .Fill, align: .Center, wrap: true) }
             ui.block(h: .Px(16.0))
             let base = widget.Look { fill: CARD, ink: raster.Color.WHITE }
             let look = widget.Style { base, hover: .Some(widget.Look { fill: CARD_DARKER, ..base }), press: .Some(widget.Look { fill: CARD_DARKEST, ..base }), focus: .Some(widget.Look { ring: ui.theme.focus_highlight, ring_width: 2.0, ..base }), radii: raster.Radii.all(8.0) }
             let name = p.t("exportDialog.disk_button")
-            is_saving = ui.control(widget.Box { name: name.clone(), h: .Px(40.0), pad: widget.Pad.xy(12.8, 0.0), style: .Some(look) }, widget.Control { autofocus: true }, { ui => ui.text(name, size: 16.0, line: 21.0) })
+            is_saving = ui.control(widget.Box { name: name.clone(), h: .Px(40.0), pad: widget.Pad.xy(12.8, 0.0), style: .Some(look) }, widget.Control {}, { ui => ui.text(name, size: 16.0, line: 21.0) })
             ui.block(h: .Px(4.8))
         }
     }
@@ -137,6 +167,7 @@ fn load_dialog(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) -> Answer 
     let is_phone = p.device.is_phone()
     let stays = ui.dialog(true, name, bare_dialog(p, .Width(916.0))) { ui =>
         let t = ui.theme
+        if is_phone { ui.block(h: .Px(BELOW_CLOSE)) }
         ui.column(w: .Fill, gap: 12.0) { ui =>
             ui.text(name, size: 21.0, weight: .Bold, line: 27.3, ink: t.text_primary, role: .Heading, wrap: true)
             let banner = widget.Style { base: widget.Look { fill: t.warning_background, ink: t.warning_color }, radii: raster.Radii.all(8.0) }
@@ -157,7 +188,8 @@ priv fn load_banner(p: Parts, is_phone: bool, mut ui: widget.Ui) -> Answer {
     ui.column(w: if is_phone { .Fill } else { .Px(0.0) }, grow: if is_phone { 0.0 } else { 1.0 }) { ui =>
         rich(mut ui, p.t("overwriteConfirm.modal.loadFromFile.description"), justify: if is_phone { .Center } else { .Start })
     }
-    if ui.button(p.t("overwriteConfirm.modal.loadFromFile.button"), skin: .Filled(.Warning), is_large: true, autofocus: true) { .Yes } else { .Waiting }
+    if is_phone { ui.block(h: .Px(0.0)) }
+    if ui.button(p.t("overwriteConfirm.modal.loadFromFile.button"), skin: .Filled(.Warning), is_large: true) { .Yes } else { .Waiting }
 }
 
 priv fn ways_to_keep(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {

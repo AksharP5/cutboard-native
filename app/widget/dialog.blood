@@ -51,7 +51,10 @@ pub fn Ui.dialog(mut ui: Ui, open: bool, title: str, d: DialogStyle, body: (mut 
         .Width(w) => w
         .Fullscreen => std.f64.INFINITY
     }
-    let f = Float { margin: 0.0, flip: false, z: 7, dismiss: d.is_closable, modal: true, starts_empty: d.starts_empty }
+    let has_close = d.has_close || is_full
+    // The second control, as upstream's dialogs, whose first one is the button that closes them.
+    let starts_at: Option<u64> = if d.starts_empty { .None } else if has_close { .Some(0) } else { .Some(1) }
+    let f = Float { margin: 0.0, flip: false, z: 7, dismiss: d.is_closable, modal: true, starts_at }
     let is_left = false
     let edge = if is_full { 0.0 } else { 40.0 }
     let stays = ui.float(open, f, Box { key: "dialog ${title}", w: .Fill, h: .Fill, pad: Pad.all(edge), align: .Center, justify: .Center }) { ui =>
@@ -73,11 +76,11 @@ pub fn Ui.dialog(mut ui: Ui, open: bool, title: str, d: DialogStyle, body: (mut 
                 }
                 body(mut ui)
             }
-            if d.has_close || is_full {
+            if has_close {
                 let at = if is_full { 20.0 } else { 12.0 }
                 let base = Look { ink: t.gray_40 }
                 let look = Style { base, hover: .Some(Look { ink: t.gray_60 }), press: .Some(base), focus: .Some(t.focus_ring(base)), radii: raster.Radii.all(4.0) }
-                let b = Box { name: d.close_name.clone(), pin: .Some(Pin { t: at, r: if is_full { 20.0 } else { 8.0 } }), style: .Some(look) }
+                let b = Box { name: d.close_name.clone(), w: if is_full { .Px(36.0) } else { .Hug }, h: if is_full { .Px(26.0) } else { .Hug }, justify: .Center, pin: .Some(Pin { t: at, r: if is_full { 20.0 } else { 8.0 } }), style: .Some(look) }
                 if ui.control(b, Control {}, { ui => ui.icon(Icon.Close, size: 24.0) }) { is_left = true }
             }
         }

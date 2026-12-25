@@ -33,8 +33,9 @@ pub struct Float {
     pub dismiss: bool = true
     /// Moves the focus inside when it opens, keeps Tab in, and gives the focus back when it closes.
     pub focus: bool = true
-    /// Nothing inside has the focus until Tab, unless a control asks for it.
-    pub starts_empty: bool = false
+    /// Which of the controls inside gets the focus when none asks for it, or the last when there are fewer. With
+    /// `.None` nothing has it until Tab.
+    pub starts_at: Option<u64> = .Some(0)
     /// Covers the window: nothing behind it can be reached.
     pub modal: bool = false
 }
@@ -83,7 +84,7 @@ fn Ui.begin_float(mut ui: Ui, f: Float, b: Box) -> bool {
         is_modal: f.modal
         is_dismissable: f.dismiss
         takes_focus: f.focus
-        starts_empty: f.starts_empty
+        starts_at: f.starts_at
     })
     true
 }
@@ -248,10 +249,9 @@ fn Ui.focus_inside(mut ui: Ui, id: u64) {
         ui.set_focus(0, false)
         return
     }
-    // Upstream's dialogs pass over their close button.
-    let is_modal = ui.is_modal_box(root)
+    let starts_at: Option<u64> = if ui.stack.find_index({ s => s.id == id }) is .Some(k) { ui.stack[k].starts_at } else { .Some(0) }
     let first: Option<u64> = .None
-    let is_second = false
+    let passed: u64 = 0
     for i in root..ui.nodes[root].end.to_u64() {
         let node = ui.nodes[i]
         if node.has(AUTOFOCUS) && !node.has(DISABLED) {
@@ -259,12 +259,13 @@ fn Ui.focus_inside(mut ui: Ui, id: u64) {
             ui.select_field(node.id)
             return
         }
-        if (first is .None || is_modal && !is_second) && ui.is_tab_stop(i) {
-            is_second = first is .Some(_)
-            first = .Some(i)
+        if starts_at is .Some(n) {
+            if passed <= n && ui.is_tab_stop(i) {
+                first = .Some(i)
+                passed += 1
+            }
         }
     }
-    if ui.stack.any({ s => s.id == id && s.starts_empty }) { first = .None }
     if first is .Some(i) { ui.set_focus(ui.nodes[i].id, ui.is_key_last) } else { ui.set_focus(0, false) }
 }
 
