@@ -13,11 +13,11 @@ JOBS=${JOBS:-$(getconf _NPROCESSORS_ONLN)}
 
 say() { printf '\n== %s\n' "$*"; }
 
-# fetch FILE SHA256: downloads a pinned SDL file into build/cache and checks it.
+# fetch FILE SHA256 [URL]: downloads a pinned file, from the SDL release unless URL says otherwise, into build/cache and checks it.
 fetch() {
     mkdir -p build/cache
     [ -f "build/cache/$1" ] || {
-        curl -fL --retry 3 -o "build/cache/$1.part" "$SDL_URL/$1"
+        curl -fL --retry 3 -o "build/cache/$1.part" "${3:-$SDL_URL}/$1"
         mv "build/cache/$1.part" "build/cache/$1"
     }
     local sum
