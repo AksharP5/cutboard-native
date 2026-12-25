@@ -109,50 +109,48 @@ fn state_of(e: Editor) -> str {
 }
 
 /// Replays the recorded cases whose names have `kind` in them.
-fn check_recorded(kind: str) needs { std.test.Asserts } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
-    provide { std.sys.SystemFs } {
-        let source = std.sys.Fs.read_text("app/editor/fixtures/text_area.json")?
-        let cases = std.json.Cursor.new(source)
-        let wrong = ""
-        let failed: u64 = 0
-        let steps_seen: u64 = 0
-        while cases.next_elem()? is .Some(c) {
-            let name = c.field("name")?.as_str()?
-            if !name.contains(kind) { continue }
-            let e = open_recorded(c)?
-            let clipboard = CopiedText {}
-            let steps = c.field("steps")?
-            let n: u64 = 0
-            while steps.next_elem()? is .Some(row) {
-                let step = row.index(0)?
-                let before = state_of(e)
-                play_step(mut e, mut clipboard, step)?
-                n += 1
-                let .Ok(said) = try row.index(1) else { continue }
-                let text = said.as_str()?
-                steps_seen += 1
-                let anchor = row.index(2)?.as_f64()?
-                let is_only_text = anchor < 0.0
-                let want = if is_only_text { text } else { with_marks(text, anchor.to_u64(), row.index(3)?.as_f64()?.to_u64()) }
-                let now = if is_only_text { e.text_editor.field.shown().0 } else { state_of(e) }
-                let i = e.find(.Some("text")) ?? 0
-                let shown = (try row.index(4)?.as_str()).ok() ?? text
-                let width = row.index(5)?.as_f64()?
-                let trouble = if now != want { "$now, not $want" } else if e.scene.elements[i].text != shown { "wraps as ${e.scene.elements[i].text}, not $shown" } else if (e.scene.elements[i].width - width).abs() > 0.01 { "is ${e.scene.elements[i].width} wide, not $width" } else { "" }
-                if trouble != "" {
-                    failed += 1
-                    wrong.push("\n$name.$n ${std.text.from_utf8_lossy(step.raw()?)}: $before -> $trouble")
-                    break
-                }
+fn check_recorded(kind: str) needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let source = std.sys.Fs.read_text("app/editor/fixtures/text_area.json")?
+    let cases = std.json.Cursor.new(source)
+    let wrong = ""
+    let failed: u64 = 0
+    let steps_seen: u64 = 0
+    while cases.next_elem()? is .Some(c) {
+        let name = c.field("name")?.as_str()?
+        if !name.contains(kind) { continue }
+        let e = open_recorded(c)?
+        let clipboard = CopiedText {}
+        let steps = c.field("steps")?
+        let n: u64 = 0
+        while steps.next_elem()? is .Some(row) {
+            let step = row.index(0)?
+            let before = state_of(e)
+            play_step(mut e, mut clipboard, step)?
+            n += 1
+            let .Ok(said) = try row.index(1) else { continue }
+            let text = said.as_str()?
+            steps_seen += 1
+            let anchor = row.index(2)?.as_f64()?
+            let is_only_text = anchor < 0.0
+            let want = if is_only_text { text } else { with_marks(text, anchor.to_u64(), row.index(3)?.as_f64()?.to_u64()) }
+            let now = if is_only_text { e.text_editor.field.shown().0 } else { state_of(e) }
+            let i = e.find(.Some("text")) ?? 0
+            let shown = (try row.index(4)?.as_str()).ok() ?? text
+            let width = row.index(5)?.as_f64()?
+            let trouble = if now != want { "$now, not $want" } else if e.scene.elements[i].text != shown { "wraps as ${e.scene.elements[i].text}, not $shown" } else if (e.scene.elements[i].width - width).abs() > 0.01 { "is ${e.scene.elements[i].width} wide, not $width" } else { "" }
+            if trouble != "" {
+                failed += 1
+                wrong.push("\n$name.$n ${std.text.from_utf8_lossy(step.raw()?)}: $before -> $trouble")
+                break
             }
-            (move e).close().close()
         }
-        if !wrong.is_empty() { std.test.fail_msg("$failed cases$wrong") }
-        assert steps_seen > 100
+        (move e).close().close()
     }
+    if !wrong.is_empty() { std.test.fail_msg("$failed cases$wrong") }
+    assert steps_seen > 100
 }
 
-test "typed keys do what they do in Chrome" { check_recorded(" keys ")? }
-test "the mouse does what it does in Chrome" { check_recorded(" mouse ")? }
-test "undo goes back as in Chrome" { check_recorded(" undo ")? }
-test "input methods write as in Chrome" { check_recorded(" compose ")? }
+test "typed keys do what they do in Chrome" { provide { std.sys.SystemFs } { check_recorded(" keys ")? } }
+test "the mouse does what it does in Chrome" { provide { std.sys.SystemFs } { check_recorded(" mouse ")? } }
+test "undo goes back as in Chrome" { provide { std.sys.SystemFs } { check_recorded(" undo ")? } }
+test "input methods write as in Chrome" { provide { std.sys.SystemFs } { check_recorded(" compose ")? } }

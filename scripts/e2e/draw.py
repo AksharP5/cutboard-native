@@ -410,13 +410,12 @@ def first_text_of_a_script(d, start):
     """Text is as wide as its font the first time too: pasted into one program and typed into the other, neither of which had
     a font for it yet."""
     words = ["ไทยไทยไทย", "ខ្មែរ", "አማርኛ"]
-    kept = []
+    writer, kept = InputMethod(d.display), []
     for i, word in enumerate(words):
         d.env["HOME"], d.env["XDG_DATA_HOME"], d.env["XDG_CACHE_HOME"] = (str(d.home / f"{i}{part}") for part in ("", "/data", "/cache"))
         typed = start()
         typed.hands.key("t")
         typed.hands.click(600, 430)
-        writer = InputMethod(d.display)
         d.wait_for(writer.is_wanted, "caret that the input method hears of")
         writer.write(text=word)
         typed.hands.key("ctrl+a")
