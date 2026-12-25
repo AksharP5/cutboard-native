@@ -25,7 +25,7 @@ Each folder under `app/` is one Blood package. A package may only depend on pack
 | `chrome` | toolbar, panels, menus, dialogs, sidebar, search, stats, help, command palette, i18n | `excalidraw/components` |
 | `platform` | window, input, clipboard, dialogs, cursors, IME, presentation, paths | SDL3 |
 | `web` | live pages in embeds: where they go, their web views and input | `App.renderEmbeddables`; WebKitGTK |
-| `service` | local socket, command protocol, CLI, MCP | replaces `agent/` |
+| `service` | local socket, command protocol, CLI, MCP | |
 | `cutboard` | `main`: wires everything together | |
 
 Everything below `platform` is pure: no FFI, no clock, no randomness, no files. Time, random numbers and measured text come in as arguments or services, so every behaviour can be tested headlessly and gives the same result on Linux, macOS and Windows.

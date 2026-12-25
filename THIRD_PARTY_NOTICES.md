@@ -40,5 +40,4 @@ SOFTWARE.
 
 ## Only in the repository
 
-- `upstream/excalidraw` is Excalidraw's own repository as a submodule, unmodified, with its licenses.
-- `src`, `engine`, `agent`, `browser` and `vendor` are the previous version of Cutboard, which will be removed. `src/text_input.rs`, `vendor/gpui` and `vendor/gpui-linux` come from [Zed](https://github.com/zed-industries/zed) under Apache-2.0, in `LICENSE-APACHE`. [vendor/GPUI.md](vendor/GPUI.md) lists what was changed.
+`upstream/excalidraw` is Excalidraw's own repository as a submodule, unmodified, with its licenses.
