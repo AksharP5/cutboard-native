@@ -2,23 +2,26 @@
  * Plays scripts into the real `App` and writes down what it does after each step. Runs inside a copy of upstream with
  * its dependencies installed, in its vitest setup; see `run.ts`. The format is described in `docs/architecture.md`.
  */
+import { boxOf, HEIGHT, WIDTH } from "./screen";
+
 import React from "react";
 import { vi } from "vitest";
 import { reseed, setDateTimeForTests } from "@excalidraw/common";
+import { getLineWidth, isElementLink } from "@excalidraw/element";
 import { CaptureUpdateAction } from "@excalidraw/history";
-import type { ExcalidrawElement } from "@excalidraw/element/types";
+import type { ExcalidrawElement, FontString } from "@excalidraw/element/types";
 
 import { Excalidraw } from "../../index";
 import english from "../../locales/en.json";
 import { act, fireEvent, GlobalTestState, render, unmountComponent } from "../test-utils";
 
 import type { ActionName } from "../../actions/types";
-import type { AppState, ToolType } from "../../types";
+import type { AppState, ExcalidrawProps, ToolType } from "../../types";
+import type { SetViewportOptions } from "../../viewport";
 
 const { h } = window;
 
-export const WIDTH = 1400;
-export const HEIGHT = 900;
+export { HEIGHT, WIDTH };
 
 type Mods = string;
 type PointerOptions = {
@@ -39,16 +42,19 @@ type Record_ = { [key: string]: Json };
 type Snapshot = { elements: { [id: string]: Record_ }; order: string[]; state: Record_; undo: number; redo: number };
 
 export type Setup = { elements?: readonly ExcalidrawElement[]; state?: Partial<AppState> };
-/** `watch` adds to the state that is compared; `app/editor/replay_panel_tests.blood` knows the keys. */
+/** `watch` adds to the state that is compared, with `Recorder.named` for ids; `app/editor/replay_panel_tests.blood` and `outside_tests.blood` know the keys. */
 export type Case = {
   name: string;
   setup?: Setup | (() => Setup);
   script: (r: Recorder) => Promise<void>;
   watch?: (r: Recorder) => { [key: string]: unknown };
+  /** The script plays with files, the clipboard and the network; see `outside.ts`. */
+  inWorld?: boolean;
 };
 
 /** Not compared: random, or a clock. */
 const IGNORED = new Set(["seed", "versionNonce", "updated", "created"]);
+const PROSE = new Set(["type", "text", "originalText", "name"]);
 const ID_MAPS = ["selectedElementIds", "previousSelectedElementIds", "selectedGroupIds"] as const;
 const BUTTON_BITS = [1, 4, 2, 8, 16, 32];
 
@@ -92,6 +98,8 @@ export class Recorder {
   private seeded = new Set<string>();
   private buttons = new Map<number, number>();
   private clicks = 1;
+  /** What the current step gave to the outside: the clipboard, files, addresses. */
+  readonly out: unknown[] = [];
 
   get h() { return h; }
   get canvas() { return GlobalTestState.interactiveCanvas; }
@@ -106,25 +114,25 @@ export class Recorder {
   /** The name the script knows an element or group by; `unseen` for what never was in the scene, like a preview. */
   named = (id: string | null | undefined) => (id == null ? null : this.names.get(id) ?? (/^id\d+$/.test(id) ? "unseen" : id));
 
-  /** `value` with the names of the script instead of ids. */
+  /** `value` with the names of the script instead of ids, wherever a string is not prose. */
   rename(value: unknown): Json {
     if (typeof value === "string") return this.named(value);
     if (value === undefined || value === null) return null;
     if (Array.isArray(value)) return value.map(item => this.rename(item));
     if (typeof value === "object") {
-      return Object.fromEntries(Object.entries(value).filter(([, v]) => v !== undefined).map(([k, v]) => [k, this.rename(v)]));
+      return Object.fromEntries(Object.entries(value).filter(([, v]) => v !== undefined).map(([k, v]) => [k, PROSE.has(k) ? v as Json : this.rename(v)]));
     }
     return value as Json;
   }
 
-  private watched(): Record_ { return { ...this.state(), ...this.rename(this.watch?.(this) ?? {}) as Record_ }; }
+  private watched(): Record_ { return { ...this.state(), ...JSON.parse(JSON.stringify(this.watch?.(this) ?? {})) }; }
 
   private state(): Record_ {
     const s = h.state;
     const app = h.app as any;
     const box = s.selectionElement;
     const line = s.selectedLinearElement;
-    return this.rename({
+    return JSON.parse(JSON.stringify({
       tool: s.activeTool.type,
       toolLocked: s.activeTool.locked,
       toolBefore: s.activeTool.lastActiveTool?.type ?? null,
@@ -137,23 +145,23 @@ export class Recorder {
       selected: keysOn(s.selectedElementIds).map(this.named).sort(),
       previouslySelected: keysOn(s.previousSelectedElementIds).map(this.named).sort(),
       groups: keysOn(s.selectedGroupIds).map(this.named).sort(),
-      editingGroup: s.editingGroupId,
-      line: line ? { id: line.elementId, isEditing: line.isEditing } : null,
+      editingGroup: this.named(s.editingGroupId),
+      line: line ? { id: this.named(line.elementId), isEditing: line.isEditing } : null,
       box: box ? [box.x, box.y, box.width, box.height] : null,
-      newElement: s.newElement?.id,
-      resizingElement: s.resizingElement?.id,
-      multiElement: s.multiElement?.id,
-      editingText: s.editingTextElement?.id,
-      editingFrame: s.editingFrame,
+      newElement: this.named(s.newElement?.id),
+      resizingElement: this.named(s.resizingElement?.id),
+      multiElement: this.named(s.multiElement?.id),
+      editingText: this.named(s.editingTextElement?.id),
+      editingFrame: this.named(s.editingFrame),
       isDragging: s.selectedElementsAreBeingDragged,
       isResizing: s.isResizing,
       isRotating: s.isRotating,
       isCropping: s.isCropping,
-      cropping: s.croppingElementId,
-      frameToHighlight: s.frameToHighlight?.id,
+      cropping: this.named(s.croppingElementId),
+      frameToHighlight: this.named(s.frameToHighlight?.id),
       elementsToHighlight: s.elementsToHighlight?.map(element => this.named(element.id)).sort(),
       hovered: keysOn(s.hoveredElementIds).map(this.named).sort(),
-      activeLocked: s.activeLockedId,
+      activeLocked: this.named(s.activeLockedId),
       snapLines: s.snapLines.length,
       openPopup: s.openPopup,
       openMenu: s.openMenu,
@@ -166,7 +174,7 @@ export class Recorder {
       scrolledOutside: s.scrolledOutside,
       erasing: [...app.elementsPendingErasure].map(this.named).sort(),
       cursor: cursorName(this.canvas.style.cursor),
-    }) as Record_;
+    })) as Record_;
   }
 
   /** Names what the scene shows for the first time. */
@@ -193,6 +201,9 @@ export class Recorder {
       redo: h.history.redoStack.length,
     };
   }
+
+  /** Whether the watched state is what it was the last time. */
+  isAsNoted() { return JSON.stringify(this.watched()) === JSON.stringify(this.last.state); }
 
   /** Writes down what is different from the last time. */
   note() {
@@ -222,9 +233,13 @@ export class Recorder {
     if (Object.keys(state).length) entry.state = state;
     if (now.undo !== this.last.undo) entry.undo = now.undo;
     if (now.redo !== this.last.redo) entry.redo = now.redo;
+    if (this.out.length) entry.out = this.rename(this.out.splice(0));
     this.last = now;
     this.after.push(entry);
   }
+
+  /** Waits for work that a step started. */
+  settle?: () => Promise<void>;
 
   /** Lets time pass, does something to the app, and writes both down. The way to add a kind of step. Each of several
    * plays is an event of its own, which sees what the one before did to the state. */
@@ -235,6 +250,7 @@ export class Recorder {
     if (document.activeElement === document.body) document.querySelector<HTMLElement>(".excalidraw-container")?.focus();
     for (const play of plays) act(play);
     await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    await this.settle?.();
     this.write(step);
   }
 
@@ -266,6 +282,8 @@ export class Recorder {
         // A mouse is always moved to where it is pressed.
         if (device !== "touch") Object.assign(h.app.viewport.lastPosition, { x, y });
         fireEvent.pointerDown(canvas, event);
+        const field = document.querySelector(".frame-name input");
+        if (field) fireEvent.blur(field);
         if (device === "touch") fireEvent.touchStart(canvas, { touches: this.touches(touch), changedTouches: [touch], targetTouches: this.touches(touch) });
         // Linux and macOS ask for the menu with the press.
         if (button === 2 && device !== "touch") fireEvent.contextMenu(canvas, event);
@@ -291,7 +309,7 @@ export class Recorder {
       }
     };
     const isSecondClick = phase === "up" && device !== "touch" && button === 0 && this.clicks === 2;
-    return isSecondClick ? [play, () => { fireEvent.doubleClick(this.canvas, { ...event, detail: 2 }); }] : [play];
+    return isSecondClick ? [play, () => { fireEvent.doubleClick(nameAt(x, y) ?? this.canvas, { ...event, detail: 2 }); }] : [play];
   }
 
   private fingers = new Map<number, { identifier: number; clientX: number; clientY: number }>();
@@ -368,6 +386,22 @@ export class Recorder {
     return this.step({ do: "state", patch: this.patch(patch) }, () => { h.setState(patch as any); });
   }
 
+  /** Types into the field that a double click on the name of a frame opens, or leaves it with Enter. */
+  frameName(text: string | null) {
+    const field = () => document.querySelector(".frame-name input")!;
+    return this.step({ do: "frameName", text }, () => {
+      if (text === null) fireEvent.keyDown(field(), { key: "Enter" });
+      else fireEvent.change(field(), { target: { value: text } });
+    });
+  }
+
+  /** `setViewport`, or letting the viewport go. */
+  viewport(options: SetViewportOptions | null) {
+    const target = options?.target;
+    const ids = Array.isArray(target) ? target.map(item => (typeof item === "object" ? item.id : item)) : target;
+    return this.step({ do: "viewport", ...(options && this.rename({ ...options, target: ids }) as object) }, () => { h.app.viewport.setViewport(options); });
+  }
+
   wait(ms: number) { return this.step({ do: "wait", wait: ms }, () => {}); }
 
   /** State as the replayer sets it: the names of `AppState`, with the ids of the script. */
@@ -414,14 +448,32 @@ export const codeOf = (key: string) => {
 
 const START = Date.UTC(2026, 0, 1);
 
+/** Where a browser puts the name of a frame. */
+function nameBox(name: HTMLElement) {
+  const x = parseFloat(name.style.left);
+  const bottom = HEIGHT - parseFloat(name.style.bottom);
+  const width = Math.min(getLineWidth(name.textContent!, "14px Assistant" as FontString), parseFloat(name.style.maxWidth));
+  return { x, left: x, right: x + width, y: bottom - 17.5, top: bottom - 17.5, bottom, width, height: 17.5, toJSON() {} };
+}
+const nameAt = (x: number, y: number) => [...document.querySelectorAll<HTMLElement>(".frame-name")].findLast(name => {
+  const box = nameBox(name);
+  return name.style.display !== "none" && name.style.pointerEvents !== "none" && x >= box.left && x <= box.right && y >= box.top && y <= box.bottom;
+});
+
+/** `onLinkOpen` of `excalidraw-app`: goes to the element a link points at. */
+const goToElement: ExcalidrawProps["onLinkOpen"] = (element, event) => {
+  if (!element.link || !isElementLink(element.link)) return;
+  event.preventDefault();
+  h.app.viewport.setViewport({ target: element.link, fit: "scale-down", animation: true });
+};
+
 /** Runs one case in a fresh editor. */
-export async function record({ name, setup, script, watch }: Case) {
+export async function record({ name, setup, script, watch, inWorld }: Case) {
+  HTMLDivElement.prototype.getBoundingClientRect = function () { return this.classList.contains("frame-name") ? nameBox(this) : boxOf.call(this); };
   localStorage.clear();
   reseed(7);
-  setDateTimeForTests("202601010000");
-  await render(<Excalidraw handleKeyboardGlobally />);
-  const container = document.querySelector<HTMLElement>(".excalidraw-container") ?? document.querySelector<HTMLElement>(".excalidraw")!;
-  container.getBoundingClientRect = () => ({ x: 0, y: 0, left: 0, top: 0, right: WIDTH, bottom: HEIGHT, width: WIDTH, height: HEIGHT, toJSON() {} }) as DOMRect;
+  setDateTimeForTests("2026-01-01-0000");
+  await render(<Excalidraw handleKeyboardGlobally onLinkOpen={goToElement} />);
   vi.useFakeTimers({ now: START, toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date", "performance", "requestAnimationFrame", "cancelAnimationFrame"] });
   const errors: string[] = [];
   try {
@@ -438,11 +490,14 @@ export async function record({ name, setup, script, watch }: Case) {
     const recorder = new Recorder(watch);
     const initial = JSON.parse(JSON.stringify(h.elements));
     const before = recorder.begin();
+    const named = recorder.rename(initial);
     await script(recorder);
     return {
       name,
+      frameNames: true,
+      inWorld: Boolean(inWorld),
       formFactor: h.app.editorInterface.formFactor,
-      elements: initial,
+      elements: named,
       state: recorder.patch(state),
       before,
       steps: recorder.steps,

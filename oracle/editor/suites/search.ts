@@ -57,8 +57,8 @@ const LONG = "The quick brown fox jumps over the lazy dog and then test the quic
 const library = () => inOrder([
   textAt("one", 200, 500, "test one"),
   textAt("two", 200, 300, "Test two\nand a TEST in the next line"),
-  textAt("center", 500, 300, "short\na longer line with test in it\nend", { textAlign: "center" } as any),
-  textAt("right", 500, 500, "short\na longer line with test in it\nend", { textAlign: "right", angle: 0.4 } as any),
+  textAt("in-the-middle", 500, 300, "short\na longer line with test in it\nend", { textAlign: "center" } as any),
+  textAt("to-the-right", 500, 500, "short\na longer line with test in it\nend", { textAlign: "right", angle: 0.4 } as any),
   wrapped("narrow", 900, 300, LONG, "The quick\nbrown fox\njumps over\nthe lazy dog\nand then test\nthe quick\ntest of a\nfox once\nmore"),
   wrapped("mid", 900, 600, "first second  third", "first\nsecond\nthird", { textAlign: "center", width: 200 }),
   textAt("small", 200, 700, "tiny test", { fontSize: 6 } as any),

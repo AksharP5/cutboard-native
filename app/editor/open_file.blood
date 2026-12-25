@@ -1,0 +1,214 @@
+/// Opening drawings and dropping things on the canvas. Port of `LoadScene` in `actions/actionExport.tsx`, of
+/// `loadSceneOrLibraryFromBlob` in `data/blob.ts`, and of `handleAppOnDrop`, `loadFileToCanvas` and `syncActionResult`
+/// in `components/App.tsx`. A file is read whole before anything changes, so one that can't be read leaves the drawing
+/// as it is; one that can replaces it as a step that can be undone.
+namespace editor
+
+/// `ImageSceneDataError` and `Error: invalid file`.
+@derive(Copy, Eq, Show)
+pub enum BadFile {
+    /// A picture without a drawing in it.
+    NoScene
+    /// A picture whose drawing can't be read.
+    Broken
+    Invalid
+}
+
+/// `loadSceneOrLibraryFromBlob`: reads a drawing or a library, which may be inside a picture.
+pub fn read_drawing_file(file: File) -> model.Loaded fails { BadFile } {
+    let mime = data.normalize_file_type(file.name, file.mime_type, file.bytes)
+    if mime == "" { mime = data.get_mime_type(file.name) }
+    let is_picture = data.is_supported_image_file_type(mime)
+    let text = render.read_scene_file(file.bytes, mime) catch {
+        render.BadSceneImage.NoScene => fail BadFile.NoScene
+        render.BadSceneImage.Broken => fail BadFile.Broken
+    }
+    if is_picture && mime != data.MIME_PNG && mime != data.MIME_SVG { fail BadFile.NoScene }
+    model.read_file_contents(text, .Unpublished) catch { _ => fail BadFile.Invalid }
+}
+
+/// `LoadScene`: the file replaces the drawing, so asks first unless there is none.
+priv fn load_scene(mut e: Editor) -> ActionResult {
+    e.live.update(e.scene)
+    let id = e.next_id()
+    e.file_actions.opening = .Some(id)
+    if e.live.positions.is_empty() {
+        e.request(.OpenFiles { id, purpose: .Scene })
+    } else {
+        e.request(.Confirm { id, question: .ReplaceDrawing })
+    }
+    .Nothing
+}
+
+/// The answer to the question of `load_scene`. `false` when it was another question.
+priv fn on_replace_confirmed(mut e: Editor, id: u32, is_confirmed: bool) -> bool {
+    if e.file_actions.opening != .Some(id) { return false }
+    // The editor may have gone into view mode while the question was open.
+    if is_confirmed && !e.state.view_mode_enabled { e.request(.OpenFiles { id, purpose: .Scene }) } else { e.file_actions.opening = .None }
+    true
+}
+
+/// The file that was chosen for `load_scene`.
+priv fn on_scene_chosen(mut e: Editor, id: u32, move files: Vec<File>) -> bool {
+    if e.file_actions.opening != .Some(id) { return false }
+    e.file_actions.opening = .None
+    if files.is_empty() { return true }
+    let read = try read_drawing_file(files[0])
+    match move read {
+        .Ok(.Scene(document)) => {
+            document.elements = restored_elements(mut e, mut document)
+            replace_drawing(mut e, move document, files[0].path, false)
+        }
+        .Err(.NoScene) => { e.state.error_message = .Some("Image doesn't contain scene") }
+        .Err(.Broken) => { e.state.error_message = .Some("Error: cannot restore image") }
+        _ => { e.state.error_message = .Some("Error: invalid file") }
+    }
+    true
+}
+
+/// The document as elements for the canvas, repaired (`restoreElements`).
+priv fn restored_elements(mut e: Editor, mut document: model.Document) -> Vec<model.Element> {
+    let env = std.mem.replace(mut e.scene.env, model.Env.for_tests(1))
+    let options = model.RestoreOptions { repair_bindings: true, delete_invisible_elements: true }
+    let elements = shape.restore_elements(std.mem.take(mut document.elements), e.scene, options, mut env, mut e.fonts)
+    e.scene.env = move env
+    elements
+}
+
+/// Shows a document, whose elements are already repaired, instead of the drawing: with its own settings, and centered.
+priv fn replace_drawing(mut e: Editor, move document: model.Document, path: Option<str>, replaces_files: bool) {
+    e.scene.replace_all_elements(std.mem.take(mut document.elements))
+    let view = e.scroll_to_content()
+    let state = model.restore_app_state(model.clean_app_state_for_export(document.app_state), .Some(e.state.clone()))
+    state.scroll_x = view.scroll_x
+    state.scroll_y = view.scroll_y
+    state.context_menu = .None
+    if state.editing_text_element is .Some(id) { if e.find(.Some(id.clone())).is_none() { state.editing_text_element = .None } }
+    e.state = move state
+    if replaces_files { e.files = model.Files.new() }
+    add_missing_files(mut e, std.mem.replace(mut document.files, model.Files.new()))
+    e.store.schedule_capture()
+    e.file_actions.active_file = path.clone()
+    e.file_actions.generation += 1
+    e.file_actions.saved_version = .Some(scene_version(e))
+}
+
+/// `loadFileToCanvas`: opens a file that was dropped, named on the command line or given by the system. Whether it
+/// replaced the drawing. With `at` it is added at that place of the window instead.
+priv fn load_file_to_canvas(mut e: Editor, file: File, at: Option<geo.Point>) -> bool {
+    let read = try read_drawing_file(file)
+    match move read {
+        .Ok(.Scene(document)) => {
+            if at is .Some(p) {
+                insert_drawing(mut e, move document, p)
+                return false
+            }
+            keep_old_elements_apart(mut e, mut document)
+            replace_drawing(mut e, move document, file.path, true)
+            true
+        }
+        .Ok(.Library(library)) => {
+            open_library_menu(mut e)
+            merge_into_library(mut e, move library.items)
+            false
+        }
+        .Err(error) => {
+            e.state.error_message = .Some(if error is .Invalid { "alerts.couldNotLoadInvalidFile" } else { "alerts.cannotRestoreFromImage" })
+            false
+        }
+    }
+}
+
+/// Adds the drawing of a file to this one.
+priv fn insert_drawing(mut e: Editor, move document: model.Document, at: geo.Point) {
+    let elements = restored_elements(mut e, mut document)
+    let options = InsertOptions { at: .Window(at), retain_seed: true, preserve_frame_children_order: true }
+    e.insert_elements(move elements, std.mem.replace(mut document.files, model.Files.new()), options)
+}
+
+/// Gives the elements of the document places in the order after the ones on the canvas, which an undo would bring back
+/// among them. The old ones that had to move for that did not change as far as the history is concerned.
+priv fn keep_old_elements_apart(mut e: Editor, mut document: model.Document) {
+    document.elements = restored_elements(mut e, mut document)
+    let old = e.scene.elements.len()
+    let all = e.scene.elements.clone()
+    all.append_move(std.mem.take(mut document.elements))
+    model.sync_invalid_indices(mut all, mut e.scene.env)
+    let moved: Vec<u64> = []
+    for i in 0..old {
+        if e.scene.elements[i].index == all[i].index { continue }
+        let _ = e.scene.mutate(i, model.ElementUpdate { index: .Some(all[i].index.clone()) })
+        moved.push(i)
+    }
+    if moved.len() > 0 { e.store.schedule_edit(.Never, e.scene, moved, e.state, 0) }
+    for x in move all {
+        if old > 0 {
+            old -= 1
+            continue
+        }
+        document.elements.push(move x)
+    }
+}
+
+/// `showSceneReplacedToast`.
+priv fn show_replaced_toast(mut e: Editor) {
+    e.toast(model.Toast { message: message_with("fileDrop.replacedToast", [("shortcut", "CtrlOrCmd+Z")]), closable: true, duration: .Some(8000.0) })
+}
+
+/// `handleAppOnDrop`. With Shift, a drawing is added where it is dropped rather than opened.
+priv fn on_drop(mut e: Editor, move drop: Drop) {
+    e.pointers.position = geo.pt(drop.x, drop.y)
+    let at = e.state.to_scene(drop.x, drop.y)
+    let place: Option<geo.Point> = if drop.mods.shift { .Some(geo.pt(drop.x, drop.y)) } else { .None }
+    if drop.files.len() == 1 && open_dropped_picture(mut e, drop.files[0], place) { return }
+
+    let pictures: Vec<File> = []
+    let others: Vec<File> = []
+    for file in move std.mem.take(mut drop.files) {
+        let mime = data.normalize_file_type(file.name, file.mime_type, file.bytes)
+        if data.is_supported_image_file_type(mime) { pictures.push(move file) } else { others.push(move file) }
+    }
+    if pictures.len() > 0 && is_tool_supported(.Image) {
+        insert_images(mut e, move pictures, at)
+        return
+    }
+    if drop.library_items.len() > 0 || drop.library != "" {
+        drop_library(mut e, drop)
+        return
+    }
+    others.append_move(move pictures)
+    if others.len() > 0 { if load_file_to_canvas(mut e, others[0], place) { show_replaced_toast(mut e) } }
+    if drop.text != "" { drop_link(mut e, drop.text, at) }
+}
+
+/// A single picture may have a drawing in it. `false` when it has none.
+priv fn open_dropped_picture(mut e: Editor, file: File, place: Option<geo.Point>) -> bool {
+    let mime = data.normalize_file_type(file.name, file.mime_type, file.bytes)
+    if mime != data.MIME_PNG && mime != data.MIME_SVG { return false }
+    let read = try read_drawing_file(file)
+    match move read {
+        .Ok(.Scene(document)) => {
+            if place is .Some(p) {
+                insert_drawing(mut e, move document, p)
+            } else {
+                document.elements = restored_elements(mut e, mut document)
+                replace_drawing(mut e, move document, file.path, true)
+                show_replaced_toast(mut e)
+            }
+            true
+        }
+        .Err(.NoScene) | .Err(.Broken) => false
+        _ => {
+            e.state.error_message = .Some("alerts.couldNotLoadInvalidFile")
+            true
+        }
+    }
+}
+
+priv fn drop_link(mut e: Editor, text: str, at: geo.Point) {
+    if !shape.embeddable_url_validator(text) || !is_web_page(text) { return }
+    let .Some(id) = insert_embeddable_element(mut e, at, model.normalize_link(text)) else { return }
+    e.store.schedule_capture()
+    e.state.selected_element_ids.clear()
+    let _ = e.state.selected_element_ids.insert(id)
+}

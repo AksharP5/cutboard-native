@@ -1,0 +1,240 @@
+/// What a Git graph says: reading its text and playing its commands. Port of Pele's `diagrams/git/parser.ts` and `db.ts`.
+namespace mermaid
+
+@derive(Copy, Eq)
+enum CommitKind { Normal, Reverse, Highlight, Merge, CherryPick }
+
+/// A commit. `drawn_as` is the kind that the text gives a merge, and `named` is whether the text gives a merge its id.
+struct GitCommit {
+    id: str
+    message: str = ""
+    seq: f64
+    kind: CommitKind
+    drawn_as: CommitKind
+    named: bool = false
+    tags: Vec<str> = []
+    parents: Vec<str> = []
+    branch: str
+}
+
+/// A branch with its latest commit, empty while it has none.
+struct GitBranch { name: str, order: f64, head: str = "" }
+
+/// The commits in the order that their ids first appeared, and the branches as they were made.
+struct GitDb { heading: Heading = Heading {}, dir: str = "LR", commits: Vec<GitCommit> = [], branches: Vec<GitBranch>, current: u64 = 0, head: str = "", seq: u64 = 0 }
+
+const GIT_NAME: str = "\\w([-\\./\\w]*[-\\w])?"
+
+priv fn git_terminals() -> Vec<Terminal> {
+    let name = "REFERENCE"
+    let out: Vec<Terminal> = [
+        literal_terminal("cherry-pick", name), literal_terminal("gitGraph:"), literal_terminal("HIGHLIGHT", name), keyword_terminal("gitGraph", name), literal_terminal("checkout", name)
+        literal_terminal("REVERSE", name), literal_terminal("parent:"), literal_terminal("commit", name), literal_terminal("NORMAL", name), literal_terminal("branch", name)
+        literal_terminal("order:"), literal_terminal("switch", name), literal_terminal("type:"), literal_terminal("merge", name), literal_terminal("msg:"), literal_terminal("tag:"), literal_terminal("id:")
+        literal_terminal("LR", name), literal_terminal("TB", name), literal_terminal("BT", name), literal_terminal(":")
+    ]
+    let acc = acc_terminals()
+    acc[0].opener = "[\\t ]*accDescr\\s*\\{"
+    out.append_move(move acc)
+    out.append_move([title_terminal("[-./\\w]*[-\\w]"), terminal("INT", "0|[1-9][0-9]*(?!\\.)", "0123456789"), string_terminal(), newline_terminal()])
+    out.append_move(hidden_terminals())
+    out.push(terminal(name, GIT_NAME))
+    out
+}
+
+/// What may follow `commit`, `merge` and `cherry-pick`.
+struct GitWords { id: str = "", message: str = "", parent: str = "", tags: Vec<str> = [], kind: Option<CommitKind> = .None }
+
+fn Lexemes.quoted(mut r: Lexemes) -> str fails { Fault } { string_value(r.expect("STRING")?) }
+
+fn Lexemes.git_words(mut r: Lexemes, allowed: str) -> GitWords fails { Fault } {
+    let out = GitWords {}
+    while true {
+        let name = r.name()
+        if name == "STRING" && allowed.contains("msg:") {
+            out.message = r.quoted()?
+            continue
+        }
+        if name.is_empty() || name == ":" || !name.ends_with(":") || !allowed.contains(name) { break }
+        r.i += 1
+        match name {
+            "id:" => out.id = r.quoted()?
+            "tag:" => out.tags.push(r.quoted()?)
+            "msg:" => out.message = r.quoted()?
+            "parent:" => out.parent = r.quoted()?
+            _ => {
+                if !(r.name() is "NORMAL" | "REVERSE" | "HIGHLIGHT") { fail r.wrong("NORMAL, REVERSE, or HIGHLIGHT") }
+                out.kind = .Some(match r.take() {
+                    "REVERSE" => .Reverse
+                    "HIGHLIGHT" => .Highlight
+                    _ => .Normal
+                })
+            }
+        }
+    }
+    r.end_of_line()?
+    out
+}
+
+fn Lexemes.git_branch_name(mut r: Lexemes) -> str fails { Fault } {
+    if r.sees("REFERENCE") { return r.take() }
+    if r.sees("STRING") { return string_value(r.take()) }
+    fail r.wrong("a branch name")
+}
+
+priv fn git_fault(message: str) -> Fault { plain_fault(message, .Semantic) }
+
+fn GitDb.index(db: GitDb, id: str) -> u64 {
+    for i in 0..db.commits.len() { if db.commits[i].id == id { return i } }
+    NONE
+}
+
+fn GitDb.branch(db: GitDb, name: str) -> u64 {
+    for i in 0..db.branches.len() { if db.branches[i].name == name { return i } }
+    NONE
+}
+
+/// An id for a commit without one: its number, and digits that are always the same for the number.
+fn GitDb.next_id(db: GitDb) -> str {
+    let salt = db.seq + 1
+    while true {
+        let mixed = (salt & 0xffff_ffff) * 0x9e37_79b1 & 0xffff_ffff
+        let digits = ""
+        for k: u64 in 0..7 { digits.push(HEX_DIGITS[(mixed >> (28 - k * 4)) & 15..((mixed >> (28 - k * 4)) & 15) + 1]) }
+        let id = "${db.seq}-$digits"
+        if db.index(id) == NONE { return id }
+        salt += 0x9e37_79b1
+    }
+    ""
+}
+
+/// Puts a commit at the end of the current branch. One with the id of another takes its place.
+fn GitDb.add(mut db: GitDb, move commit: GitCommit) {
+    db.head = commit.id.clone()
+    db.branches[db.current].head = commit.id.clone()
+    let same = db.index(commit.id)
+    if same == NONE { db.commits.push(commit) } else { db.commits[same] = commit }
+    db.seq += 1
+}
+
+fn GitDb.checkout(mut db: GitDb, name: str) fails { Fault } {
+    let branch = db.branch(name)
+    if branch == NONE { fail git_fault("Trying to checkout branch which is not yet created. (Help try using \"branch $name\")") }
+    db.current = branch
+    db.head = db.branches[branch].head.clone()
+}
+
+fn GitDb.commit(mut db: GitDb, words: GitWords) {
+    let kind = words.kind ?? .Normal
+    let id = if words.id.is_empty() { db.next_id() } else { words.id.clone() }
+    let parents: Vec<str> = if db.head.is_empty() { [] } else { [db.head.clone()] }
+    db.add(GitCommit { id, message: words.message.clone(), seq: db.seq.to_f64(), kind, drawn_as: kind, tags: words.tags.clone(), parents, branch: db.branches[db.current].name.clone() })
+}
+
+fn GitDb.merge(mut db: GitDb, name: str, words: GitWords) fails { Fault } {
+    let current = db.branches[db.current].clone()
+    let other = db.branch(name)
+    let own = db.index(current.head)
+    let theirs = if other == NONE { NONE } else { db.index(db.branches[other].head) }
+    if own != NONE && theirs != NONE && db.commits[own].branch == name { fail git_fault("Cannot merge branch '$name' into itself.") }
+    if current.name == name { fail git_fault("Incorrect usage of \"merge\". Cannot merge a branch to itself") }
+    if own == NONE { fail git_fault("Incorrect usage of \"merge\". Current branch (${current.name})has no commits") }
+    if other == NONE { fail git_fault("Incorrect usage of \"merge\". Branch to be merged ($name) does not exist") }
+    if theirs == NONE { fail git_fault("Incorrect usage of \"merge\". Branch to be merged ($name) has no commits") }
+    if own == theirs { fail git_fault("Incorrect usage of \"merge\". Both branches have same head") }
+    if !words.id.is_empty() && db.index(words.id) != NONE { fail git_fault("Incorrect usage of \"merge\". Commit with id:${words.id} already exists, use different custom id") }
+    let id = if words.id.is_empty() { db.next_id() } else { words.id.clone() }
+    let parents: Vec<str> = [db.head.clone(), db.branches[other].head.clone()]
+    db.add(GitCommit { id, seq: db.seq.to_f64(), kind: .Merge, drawn_as: words.kind ?? .Merge, named: !words.id.is_empty(), tags: words.tags.clone(), parents, branch: current.name })
+}
+
+fn GitDb.cherry_pick(mut db: GitDb, words: GitWords) fails { Fault } {
+    let place = if words.id.is_empty() { NONE } else { db.index(words.id) }
+    if place == NONE { fail git_fault("Incorrect usage of \"cherryPick\". Source commit id should exist and provided") }
+    let source = db.commits[place].clone()
+    let merged = source.kind == .Merge
+    if !words.parent.is_empty() && !contains_text(source.parents, words.parent) { fail git_fault("Invalid operation: The specified parent commit is not an immediate parent of the cherry-picked commit.") }
+    if merged && words.parent.is_empty() { fail git_fault("Incorrect usage of cherry-pick: If the source commit is a merge commit, an immediate parent commit must be specified.") }
+    let current = db.branches[db.current].name.clone()
+    if source.branch == current { fail git_fault("Incorrect usage of \"cherryPick\". Source commit is already on current branch") }
+    if db.index(db.branches[db.current].head) == NONE { fail git_fault("Incorrect usage of \"cherry-pick\". Current branch ($current)has no commits") }
+    let tags: Vec<str> = []
+    if words.tags.is_empty() { tags.push("cherry-pick:${source.id}${if merged { "|parent:${words.parent}" } else { "" }}") }
+    for tag in words.tags { if !tag.is_empty() { tags.push(tag.clone()) } }
+    let parents: Vec<str> = [db.head.clone(), source.id.clone()]
+    db.add(GitCommit { id: db.next_id(), seq: db.seq.to_f64(), kind: .CherryPick, drawn_as: .CherryPick, tags, parents, branch: current })
+}
+
+/// The branches in the order they are drawn.
+fn GitDb.lanes(db: GitDb) -> Vec<str> {
+    let branches = db.branches.clone()
+    branches.sort_by { a, b => compare(a.order, b.order) }
+    let out: Vec<str> = []
+    for b in branches { out.push(b.name.clone()) }
+    out
+}
+
+enum GitStatement { Commit(GitWords), Branch(str, f64), Merge(str, GitWords), Checkout(str), CherryPick(GitWords) }
+
+fn GitDb.run(mut db: GitDb, statement: GitStatement) fails { Fault } {
+    match statement {
+        .Commit(words) => db.commit(words)
+        .Branch(name, order) => {
+            if db.branch(name) != NONE { fail git_fault("Trying to create an existing branch. (Help: Either use a new name if you want create a new branch or try using \"checkout $name\")") }
+            db.branches.push(GitBranch { name: name.clone(), order, head: db.head.clone() })
+            db.current = db.branches.len() - 1
+        }
+        .Merge(name, words) => db.merge(name, words)?
+        .Checkout(name) => db.checkout(name)?
+        .CherryPick(words) => db.cherry_pick(words)?
+    }
+}
+
+fn parse_git(source: str, config: Conf, title: str) -> GitDb fails { Fault } {
+    let r = read_lexemes(source, git_terminals())?
+    let conf = config.get("gitGraph")
+    let db = GitDb { branches: [GitBranch { name: conf.get("mainBranchName").text() ?? "main", order: conf.get("mainBranchOrder").number() ?? 0.0 }] }
+    let statements: Vec<GitStatement> = []
+    r.newlines()
+    if !r.eat("gitGraph:") {
+        r.expect("gitGraph")?
+        if r.name() is "LR" | "TB" | "BT" && r.name(1) == ":" {
+            db.dir = r.take()
+            r.i += 1
+        } else {
+            r.eat(":")
+        }
+    }
+    while !r.done() {
+        if r.eat("NEWLINE") { continue }
+        if r.heading(mut db.heading) {
+            r.end_of_line()?
+            continue
+        }
+        let word = r.name()
+        if !(word is "commit" | "branch" | "merge" | "checkout" | "switch" | "cherry-pick") { fail r.wrong("a statement, a title, or a line break") }
+        r.i += 1
+        match word {
+            "commit" => statements.push(.Commit(r.git_words("id: tag: type: msg:")?))
+            "cherry-pick" => statements.push(.CherryPick(r.git_words("id: tag: parent:")?))
+            "merge" => {
+                let name = r.git_branch_name()?
+                statements.push(.Merge(name, r.git_words("id: tag: type:")?))
+            }
+            "branch" => {
+                let name = r.git_branch_name()?
+                let order = if r.eat("order:") { to_number(r.expect("INT")?) } else { 0.0 }
+                r.end_of_line()?
+                statements.push(.Branch(name, order))
+            }
+            _ => {
+                let name = r.git_branch_name()?
+                r.end_of_line()?
+                statements.push(.Checkout(name))
+            }
+        }
+    }
+    for s in statements { db.run(s)? }
+    db.heading = db.heading.or(title)
+    db
+}

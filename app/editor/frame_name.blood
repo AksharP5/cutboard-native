@@ -1,0 +1,41 @@
+/// The names above frames: where they are, and typing a new one. Port of `renderFrameNames`, `resetEditingFrame` and
+/// `frameNameBoundsCache` in `components/App.tsx`.
+namespace editor
+
+/// What happens in the field that a double click on the name of a frame opens, `state.editing_frame`.
+pub enum FrameNameInput {
+    Typed { text: str }
+    /// Enter, Escape, or the keyboard went elsewhere.
+    Done
+}
+
+priv fn on_frame_name(mut e: Editor, move input: FrameNameInput) {
+    match move input {
+        .Typed { text } => {
+            if e.find(e.state.editing_frame) is .Some(i) { let _ = e.scene.mutate(i, model.ElementUpdate { name: .Some(.Some(move text)) }) }
+        }
+        .Done => finish_frame_name(mut e)
+    }
+}
+
+/// A name of nothing but spaces is no name.
+priv fn finish_frame_name(mut e: Editor) {
+    if e.find(e.state.editing_frame) is .Some(i) {
+        let name = model.js_trim(e.scene.elements[i].name ?? "")
+        let _ = e.scene.mutate(i, model.ElementUpdate { name: .Some(if name == "" { .None } else { .Some(move name) }) })
+    }
+    e.state.editing_frame = .None
+}
+
+/// The frame whose name is at the point, the topmost if there are several.
+pub fn Editor.frame_with_name_at(mut e: Editor, at: geo.Point) -> Option<u64> {
+    if e.state.view_mode_enabled { return .None }
+    let found: Option<u64> = .None
+    let frames = [i for i in e.scene.frames() if !e.scene.elements[i].is_deleted]
+    for i in frames {
+        if e.frame_name_bounds(i, at) is .Some(b) {
+            if at.x >= b.x1 && at.x <= b.x2 && at.y >= b.y1 && at.y <= b.y2 { found = .Some(i) }
+        }
+    }
+    found
+}

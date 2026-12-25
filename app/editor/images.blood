@@ -1,0 +1,304 @@
+/// Inserting pictures. Port of `insertImages`, `initializeImage`, `newImagePlaceholder`, `onImageToolbarButtonClick`
+/// and `updateImageCache` in `components/App.tsx`.
+///
+/// Reading a picture is slow, so the outside does it with `prepare_image`. Until it is ready a placeholder is on the
+/// canvas.
+namespace editor
+
+pub struct Images {
+    priv batches: Vec<ImageBatch> = []
+    priv fetches: Vec<ImageFetch> = []
+    /// The file chooser of the image tool, and where its pictures go.
+    priv choosing: Option<(u32, geo.Point)> = .None
+    /// Files whose pictures were asked for, by id.
+    priv requested: Set<str> = Set.new()
+    /// The elements and the number of files that `request_pictures` last looked at.
+    priv looked_at: Option<(u64, u64)> = .None
+}
+
+/// Pictures inserted together. They are laid out when the last one is ready.
+priv struct ImageBatch { at: geo.Point, padding: f64, images: Vec<PendingImage> }
+
+priv struct PendingImage {
+    element: str
+    file_id: str = ""
+    /// The request that is out for it.
+    request: Option<u32> = .None
+    /// Its natural size, once it is ready.
+    size: Option<geo.Size> = .None
+}
+
+/// Pictures of a page, in the order they are inserted. `waiting` says which of them were asked for.
+priv struct ImageFetch { id: u32, at: geo.Point, files: Vec<Option<File>>, waiting: Vec<u64> }
+
+/// `insertImages`, around a point of the scene.
+pub fn insert_images(mut e: Editor, move files: Vec<File>, at: geo.Point) {
+    let batch = ImageBatch { at, padding: 50.0 / e.state.zoom, images: [] }
+    let made: Vec<model.Element> = []
+    for _ in files { made.push(image_placeholder(mut e, at)) }
+    let alone = model.Scene.new(move made)
+    let places = place_on_grid(mut alone, at, batch.padding)
+    for i in 0..places.len() { let _ = alone.mutate(i, model.ElementUpdate { x: .Some(places[i].x), y: .Some(places[i].y) }) }
+    let placed = std.mem.take(mut alone.elements)
+    for x in placed { batch.images.push(PendingImage { element: x.id.clone() }) }
+    e.insert_new_elements(move placed)
+
+    let k: u64 = 0
+    for file in move files {
+        start_image(mut e, mut batch, k, move file)
+        k += 1
+    }
+    e.images.batches.push(move batch)
+    finish_ready_batches(mut e)
+}
+
+/// `newImagePlaceholder`.
+priv fn image_placeholder(mut e: Editor, at: geo.Point) -> model.Element {
+    let mods = if e.pointers.down is .Some(down) { down.mods } else { Mods {} }
+    let corner = e.grid_point(at, mods)
+    let x = e.styled_element(.Image, corner)
+    if e.get_top_layer_frame_at(corner) is .Some(f) { x.frame_id = .Some(e.scene.elements[f].id.clone()) }
+    let size = 100.0 / e.state.zoom
+    x.x = corner.x - size / 2.0
+    x.y = corner.y - size / 2.0
+    x.width = size
+    x.height = size
+    x.roundness = .None
+    model.new_image_element(move x, mut e.scene.env)
+}
+
+priv fn place_on_grid(mut scene: model.Scene, at: geo.Point, padding: f64) -> Vec<geo.Point> {
+    let units: Vec<Vec<u64>> = []
+    for i in 0..scene.elements.len() { units.push([i]) }
+    shape.position_elements_on_grid(scene, units, at, padding)
+}
+
+/// The first half of `initializeImage`: finds the id of the file, and has it read unless the drawing already shows it.
+priv fn start_image(mut e: Editor, mut batch: ImageBatch, k: u64, move file: File) {
+    let mime = data.normalize_file_type(file.name, file.mime_type, file.bytes)
+    if !data.is_supported_image_file_type(mime) {
+        e.state.error_message = .Some("errors.unsupportedFileType")
+        return
+    }
+    e.set_cursor(.Wait)
+    let bytes = move file.bytes
+    if mime == data.MIME_SVG {
+        let .Some(text) = shape.normalize_svg(std.text.from_utf8_lossy(bytes)) else {
+            e.state.error_message = .Some("errors.svgImageInsertError")
+            return
+        }
+        bytes = bytes_of(text)
+    }
+    // The id is that of the file before it is made smaller, so that the same file is only kept once.
+    let id = file_id_of(bytes)
+    batch.images[k].file_id = id.clone()
+    let is_known = e.files.has(id)
+    if is_known {
+        if e.image_sizes.lookup(id) is .Some(size) {
+            batch.images[k].size = .Some(size)
+            return
+        }
+        if e.files.get(id) is .Some(kept) { bytes = kept.bytes.clone() }
+    }
+    let request = e.next_id()
+    batch.images[k].request = .Some(request)
+    let max_side: Option<f64> = if is_known || mime == data.MIME_SVG { .None } else { .Some(model.DEFAULT_MAX_IMAGE_WIDTH_OR_HEIGHT) }
+    e.request(.PrepareImage { id: request, file_id: id, mime_type: move mime, bytes: move bytes, max_side })
+}
+
+/// `generateIdFromFile`: the SHA-1 of the content.
+priv fn file_id_of(bytes: [u8]) -> str {
+    let id = ""
+    for b in std.crypto.sha1(bytes) {
+        id.push_scalar(std.enc.hex_digit_lower((b >> 4).to_u64()).to_u32())
+        id.push_scalar(std.enc.hex_digit_lower(b.to_u64()).to_u32())
+    }
+    id
+}
+
+/// The answer to `PrepareImage`: the second half of `initializeImage`. `false` when no picture waits for it.
+priv fn on_image_prepared(mut e: Editor, id: u32, move mime: str, move bytes: Vec<u8>, size: Option<geo.Size>) -> bool {
+    let batches = std.mem.take(mut e.images.batches)
+    let is_mine = false
+    for batch in mut batches {
+        for image in mut batch.images {
+            if image.request != .Some(id) { continue }
+            is_mine = true
+            image.request = .None
+            if !e.files.has(image.file_id) {
+                if bytes.len() > model.DEFAULT_MAX_IMAGE_FILE_SIZE_BYTES {
+                    let most = model.DEFAULT_MAX_IMAGE_FILE_SIZE_BYTES / 1024 / 1024
+                    e.state.error_message = .Some(message_with("errors.fileTooBig", [("maxSize", "${most}MB")]))
+                    break
+                }
+                if size.is_some() { e.files.insert(model.BinaryFileData.new(image.file_id.clone(), mime.clone(), std.mem.take(mut bytes), e.now)) }
+            }
+            if size is .Some(natural) {
+                e.image_sizes.insert(image.file_id.clone(), natural)
+                image.size = size
+            } else {
+                e.state.error_message = .Some("errors.imageInsertError")
+            }
+        }
+    }
+    e.images.batches = move batches
+    if is_mine { finish_ready_batches(mut e) }
+    is_mine
+}
+
+priv fn finish_ready_batches(mut e: Editor) {
+    let batches = std.mem.take(mut e.images.batches)
+    for batch in move batches {
+        if batch.images.any({ image => image.request.is_some() }) {
+            e.images.batches.push(move batch)
+        } else {
+            finish_images(mut e, move batch)
+        }
+    }
+}
+
+/// The end of `insertImages`: the pictures take the place of their placeholders and are selected. A placeholder that
+/// was moved or styled in the meantime keeps that.
+priv fn finish_images(mut e: Editor, move batch: ImageBatch) {
+    let shown: Vec<u64> = []
+    for image in batch.images {
+        let .Some(i) = e.scene.position(image.element) else { continue }
+        let .Some(natural) = image.size else {
+            let _ = e.scene.mutate(i, model.ElementUpdate { is_deleted: .Some(true) })
+            continue
+        }
+        let update = model.ElementUpdate { file_id: .Some(.Some(image.file_id.clone())) }
+        if !is_id(e.state.new_element, image.element) {
+            let x = e.scene.elements[i]
+            let size = natural_dimensions(e, natural)
+            update.x = .Some(x.x + x.width / 2.0 - size.width / 2.0)
+            update.y = .Some(x.y + x.height / 2.0 - size.height / 2.0)
+            update.width = .Some(size.width)
+            update.height = .Some(size.height)
+            update.crop = .Some(.None)
+        }
+        let _ = e.scene.mutate(i, move update)
+        if !e.scene.elements[i].is_deleted { shown.push(i) }
+    }
+    let units: Vec<Vec<u64>> = []
+    for i in shown { units.push([i]) }
+    let places = shape.position_elements_on_grid(e.scene, units, batch.at, batch.padding)
+    e.state.selected_element_ids.clear()
+    for k in 0..shown.len() {
+        let _ = e.scene.mutate(shown[k], model.ElementUpdate { x: .Some(places[k].x), y: .Some(places[k].y) })
+        e.state.selected_element_ids.insert(e.scene.elements[shown[k]].id.clone())
+    }
+    e.store.schedule_capture()
+    e.defer(.Perform(.Finalize(FinalizeInput {})))
+}
+
+/// `getImageNaturalDimensions`: at most half as high as the canvas.
+priv fn natural_dimensions(e: Editor, natural: geo.Size) -> geo.Size {
+    let least = geo.js.max(e.state.height - 120.0, 160.0)
+    let most = geo.js.min(least, std.f64.floor(e.state.height * 0.5) / e.state.zoom)
+    let height = geo.js.min(natural.height, most)
+    geo.Size { width: height * (natural.width / natural.height), height }
+}
+
+/// `onImageToolbarButtonClick`.
+pub fn on_image_tool(mut e: Editor) {
+    let middle = e.state.to_scene(e.state.width / 2.0 + e.state.offset_left, e.state.height / 2.0 + e.state.offset_top)
+    let id = e.next_id()
+    e.images.choosing = .Some((id, middle))
+    e.request(.OpenFiles { id, purpose: .Image })
+}
+
+/// The answer of the file chooser. `false` when it was not the one of the image tool.
+priv fn on_images_chosen(mut e: Editor, id: u32, move files: Vec<File>) -> bool {
+    let .Some((asked, at)) = e.images.choosing else { return false }
+    if asked != id { return false }
+    e.images.choosing = .None
+    if files.len() > 0 {
+        insert_images(mut e, move files, at)
+        return true
+    }
+    e.state.new_element = .None
+    e.state.active_tool = model.update_active_tool(e.state.active_tool, e.preferred_selection_tool())
+    e.defer(.Perform(.Finalize(FinalizeInput {})))
+    true
+}
+
+/// Inserts the pictures of a pasted page (`addElementsFromMixedContentPaste`). Those that are not in the page itself
+/// are fetched by the outside.
+pub fn fetch_images(mut e: Editor, move urls: Vec<str>, at: geo.Point) {
+    let fetch = ImageFetch { id: e.next_id(), at, files: [], waiting: [] }
+    let missing: Vec<str> = []
+    for url in move urls {
+        if model.parse_data_url(url) is .Some(content) {
+            fetch.files.push(.Some(File { mime_type: content.mime_type.clone(), bytes: content.bytes.clone() }))
+            continue
+        }
+        fetch.waiting.push(fetch.files.len())
+        fetch.files.push(.None)
+        missing.push(move url)
+    }
+    if missing.is_empty() {
+        insert_fetched(mut e, move fetch)
+        return
+    }
+    e.request(.FetchImages { id: fetch.id, urls: move missing })
+    e.images.fetches.push(move fetch)
+}
+
+/// The answer to `FetchImages`.
+priv fn on_images_fetched(mut e: Editor, id: u32, move files: Vec<Option<File>>) {
+    let .Some(k) = e.images.fetches.find_index({ f => f.id == id }) else { return }
+    let .Ok(fetch) = try e.images.fetches.remove(k) else { return }
+    let n: u64 = 0
+    for file in move files {
+        if n < fetch.waiting.len() { fetch.files[fetch.waiting[n]] = move file }
+        n += 1
+    }
+    insert_fetched(mut e, move fetch)
+}
+
+priv fn insert_fetched(mut e: Editor, move fetch: ImageFetch) {
+    let files: Vec<File> = []
+    let error: Option<str> = .None
+    for fetched in move fetch.files {
+        let .Some(file) = move fetched else {
+            if error.is_none() { error = .Some("errors.failedToFetchImage") }
+            continue
+        }
+        if data.is_supported_image_file_type(file.mime_type) { files.push(move file) } else if error.is_none() { error = .Some("errors.unsupportedFileType") }
+    }
+    insert_images(mut e, move files, fetch.at)
+    if error is .Some(message) { e.state.error_message = .Some(message) }
+}
+
+/// `addNewImagesToImageCache`: asks for the pictures of the elements that have none yet. Only looks at the elements
+/// after some were added or removed, or files were.
+priv fn request_pictures(mut e: Editor) {
+    let now = (e.scene.structure, e.files.len())
+    if e.images.looked_at == .Some(now) { return }
+    e.images.looked_at = .Some(now)
+    let wanted: Vec<str> = []
+    for x in e.scene.elements {
+        if x.is_deleted || !(x.ty is .Image) { continue }
+        let .Some(id) = x.file_id else { continue }
+        if e.image_sizes.contains(id) || e.images.requested.contains(id) || !e.files.has(id) { continue }
+        e.images.requested.insert(id.clone())
+        wanted.push(id.clone())
+    }
+    for file_id in move wanted { e.request(.ShowFile { file_id }) }
+}
+
+/// The answer to `ShowFile`. The elements of a file that can't be read say so.
+priv fn on_file_shown(mut e: Editor, move file_id: str, size: Option<geo.Size>) {
+    e.images.requested.remove(file_id)
+    if size is .Some(natural) {
+        e.image_sizes.insert(move file_id, natural)
+        return
+    }
+    e.store.schedule(.Never)
+    for i in 0..e.scene.elements.len() {
+        if e.scene.elements[i].ty is .Image && is_id(e.scene.elements[i].file_id, file_id) {
+            let _ = e.scene.mutate(i, model.ElementUpdate { status: .Some(.Error) })
+        }
+    }
+}

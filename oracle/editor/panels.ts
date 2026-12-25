@@ -117,7 +117,7 @@ export function statsScene() {
 }
 
 /** The search panel: what it counts and lists, and what it marks on the canvas. */
-export function searchPanel({ h }: Recorder) {
+export function searchPanel({ h, named }: Recorder) {
   const { searchMatches, openSidebar } = h.state;
   const panel = document.querySelector(".layer-ui__search");
   const count = panel?.querySelector(".layer-ui__search-count");
@@ -128,7 +128,7 @@ export function searchPanel({ h }: Recorder) {
     "search.nothing": Boolean(count && !panel!.querySelector(".result-nav") && count.textContent),
     "search.results": [...panel?.querySelectorAll(".layer-ui__result-item") ?? []].map(item =>
       [item.classList.contains("active"), item.querySelector("b")!.textContent, item.textContent]),
-    "search.marked": searchMatches && [searchMatches.focusedId, ...searchMatches.matches.map(match => [match.id, match.focus])],
+    "search.marked": searchMatches && [named(searchMatches.focusedId), ...searchMatches.matches.map(match => [named(match.id), match.focus])],
     "search.lines": searchMatches && searchMatches.matches.flatMap(match =>
       match.matchedLines.flatMap(line => [line.offsetX, line.offsetY, line.width, line.height, line.showOnCanvas ? 1 : 0])),
   };
