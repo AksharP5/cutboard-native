@@ -121,6 +121,11 @@ const menus: Case[] = [
     await choose(r, name);
     await rightClick(r, 1100, 700);
   } })),
+  { name: "a deleted element is not unlocked", setup: () => ({ elements: grouped() }), script: async r => {
+    await rightClick(r, 840, 240);
+    await choose(r, "deleteSelectedElements");
+    await rightClick(r, 1100, 700);
+  } },
   { name: "copy styles by the menu", setup: () => ({ elements: grouped() }), script: async r => {
     await rightClick(r, 640, 240);
     await choose(r, "copyStyles");

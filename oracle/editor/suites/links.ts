@@ -85,6 +85,31 @@ export const cases: Case[] = [
     await r.click(501, 340);
     await r.click(800, 800);
   }, [linked("a", 300, 300, page), linked("b", 500, 300, null)]),
+  one("the popup stays when the pointer leaves the page of an embed", async (_, r) => {
+    await r.click(301, 320);
+    await r.move(480, 420, { wait: 100 });
+    await r.move(900, 700, { wait: 100 });
+    await r.wait(700);
+    await r.move(910, 700, { wait: 100 });
+    await r.wait(700);
+  }, [embed("e", 300, 300, "https://vimeo.com/123456789")]),
+  one("the popup stays while the view moves", async (_, r) => {
+    await r.click(301, 340);
+    await r.click(...icon(r, "b"));
+    await r.move(900, 700, { wait: 100 });
+    // Two waits: React draws at the end of each, where a browser has it draw every frame.
+    await r.wait(300);
+    await r.wait(700);
+  }, [linked("a", 300, 300, page), linked("b", 500, 300, "http://localhost:3000/?element=c"), box("c", 700, 400)]),
+  one("the tooltip stays when its element is undone", async (o, r) => {
+    await o.action("duplicateSelection");
+    await r.click(900, 800);
+    await r.move(...iconOf(r, r.elements.at(-1)!), { wait: 100 });
+    await r.wait(400);
+    await r.press("z", { mods: "ctrl" });
+    await r.press("z", { mods: "ctrl" });
+    await r.move(900, 700, { wait: 100 });
+  }, [linked("a", 300, 300, page)], { selectedElementIds: { a: true } }),
   one("the icon tells and opens the link", async (_, r) => {
     const [x, y] = icon(r, "a");
     await r.move(x, y, { wait: 100 });

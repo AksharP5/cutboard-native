@@ -3,6 +3,7 @@ import { readFileSync, writeFileSync, existsSync } from "node:fs";
 import { vi } from "vitest";
 import { setCustomTextMetricsProvider } from "@excalidraw/element";
 
+import { API } from "../helpers/api";
 import { record } from "./recorder";
 
 import type { Case } from "./recorder";
@@ -20,6 +21,11 @@ await vi.hoisted(async () => {
 });
 vi.mock("browser-fs-access", async () => (await import("./browser")).fileSystem);
 vi.mock("image-blob-reduce", async () => (await import("./browser")).reducer);
+
+/** What upstream's helper leaves out, without a word, of an element that is asked for. */
+const LEFT_OUT = ["link", "autoResize", "originalText", "name", "crop", "labelPosition", "customData"];
+const { createElement } = API;
+API.createElement = (part => Object.assign(createElement(part), Object.fromEntries(Object.entries(part).filter(([key, value]) => LEFT_OUT.includes(key) && value !== undefined)))) as typeof createElement;
 
 const out = process.env.REPLAY_OUT!;
 const widthsFile = `${out}/widths.json`;
