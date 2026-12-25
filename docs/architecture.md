@@ -53,6 +53,16 @@ Everything below `platform` is pure: no FFI, no clock, no randomness, no files. 
 
 `dispatch.blood` sends events on. `pointer_down.blood`, `pointer_move.blood` and `pointer_up.blood` decide which tool gets them, in upstream's order, and `keyboard.blood` does the same for keys.
 
+### Files, clipboard and links
+
+The editor never touches the outside. It asks with a `Request` that has an `id` and goes on when `Event.Reply` brings the answer; an answer that nothing waits for any more is dropped.
+
+- **Saving.** Each save or export is a `FileJob` in `save_file.blood`. A file dialog of the system neither adds the extension nor asks about the name with it, so `AskSavePath` only gets a place. The editor adds the extension, and when that changed the name it writes with `replaces: false`. If the answer is `Exists`, it asks the person first.
+- **Opening.** `open_file.blood` reads and repairs a file whole before it changes anything, so a file that can't be read leaves the drawing as it was. Opening is one undo step.
+- **Pictures.** `images.blood` puts placeholders on the canvas and asks for `PrepareImage`. `prepare_image` does that work and can run in the background. The batch is placed once all of its pictures have answered.
+- **Pasting.** `clipboard.blood` decides what a paste is, in the order of `insertClipboardContent`. Everything with elements ends in `Editor.insert_elements`.
+- **Links.** `links.blood` holds the icon, the tooltip and the popup's timing. `chrome` draws the popup where `link_popup_position` says and sends `LinkEdit`. It has to send `Submit` when the field goes away.
+
 ### Tools and actions
 
 A handler that returns `bool` returns `true` when it used the event up, and then the caller does nothing more with it. The doc comment of each function names the upstream function and says when it is called.
@@ -123,8 +133,18 @@ The proof is the real `App`, driven in upstream's own vitest setup, against `Edi
 | `frameName` | `text` typed into the field for the name of a frame, `null` for Enter |
 | `state` | `patch`: state by upstream's names |
 | `set` | `tool`, `elements` and `state`: what a test of upstream changed without an event |
+| `paste` | `text`, `html`, `files` on the clipboard, `isPlain` |
+| `clipboardKey` | `key`: `c` or `x` |
+| `drop` | `x`, `y`, `mods`, `files`, `text`, `library` (its JSON), `libraryItems` (ids) |
+| `link` | `what`: `type`, `edit`, `remove`, `confirm` or `cancel`; `value`, `element` |
+| `exportImage` | `kind`, `toClipboard`, `selectedOnly` |
+| `restoreLibrary`, `insertLibrary` | `text`; `ids` |
+| `chart` | `kind`: `bar`, `line`, `radar` or `text`, in the dialog for a pasted table |
+| `toastButton` | nothing |
 | `focus` | `gained`: whether the window got the keyboard or lost it |
 | `wait` | nothing, only time passes |
+
+A step may have `answers`: what the person and the system say while it runs (`Answers` in `oracle/editor/browser.ts`). In a case with `inWorld`, `after` has `out`: what was copied, written, asked and opened.
 
 `mods` is any of `shift`, `ctrl` and `alt`, separated by spaces.
 

@@ -341,11 +341,16 @@ const text: Move = async (r, rng) => {
   if (r.h.state.openDialog) await r.setState({ openDialog: null });
   if (r.h.state.toast?.action && rng.chance(0.5)) await o.toastButton();
 };
+const cut: Move = async r => {
+  const hand = handOf(r);
+  const copied = await hand.o.copy("x");
+  if (copied) hand.held = copied;
+};
 /** Copies and pastes among other things a hand does. */
 const hands = [copy, copy, paste, paste, paste, text, moves.click, moves.click, moves.box, moves.drag, moves.undo, moves.redo, moves.escape];
 
-const random = (name: string, seeds: number, options: Parameters<typeof randomScene>[1]): Case[] =>
-  randomCases(name, seeds, 12, rng => ({ elements: randomScene(rng, options) }), hands).map(inWorld);
+const random = (name: string, seeds: number, options: Parameters<typeof randomScene>[1], does = hands): Case[] =>
+  randomCases(name, seeds, 12, rng => ({ elements: randomScene(rng, options) }), does).map(inWorld);
 
 export const cases: Case[] = [
   ...texts, ...elements, ...copying, ...routing,
@@ -353,4 +358,5 @@ export const cases: Case[] = [
   ...random("paste, groups", 40, { groups: true, rotated: true, labels: true }),
   ...random("paste, frames", 40, { frames: true, groups: true, labels: true, notes: true }),
   ...random("paste, locked", 20, { locked: true, fractions: true }),
+  ...random("cut", 40, { frames: true, groups: true, labels: true, notes: true }, [cut, cut, ...hands]),
 ];
