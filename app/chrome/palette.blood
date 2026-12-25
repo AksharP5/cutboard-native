@@ -1,6 +1,110 @@
-/// Filled in by the package owner of these parts.
+/// The command palette: every command, found by typing. Port of `components/CommandPalette/CommandPalette.tsx`.
 namespace chrome
 
-pub struct PaletteState {}
+priv const RECENT_LIMIT: u64 = 5
+priv const RECENT_SHOWN: u64 = 3
 
-fn describe_palette(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {}
+pub struct PaletteState {
+    priv is_open: bool = false
+    priv query: str = ""
+    priv commands: Vec<Command> = []
+    /// What was used last comes first.
+    priv recent: Vec<Deed> = []
+
+    /// The recent ones that are shown, as places in `commands`.
+    priv offered: Vec<u64> = []
+    priv sections: Vec<Section> = []
+    priv current: Option<u64> = .None
+    priv seen: Seen = Seen {}
+    /// The row under the pointer, and when the keyboard last moved the choice: rows that scroll under a pointer that
+    /// rests do not take it.
+    priv pointed: Option<u64> = .None
+    priv steered: f64 = 0.0
+}
+
+priv struct Section { category: Category, commands: Vec<u64> }
+
+/// What the lists are made from.
+@derive(Eq)
+priv struct Seen { query: str = "", nonce: u64 = 0, is_viewing: bool = false, selected: u64 = 0 }
+
+fn describe_palette(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
+    if !(e.state.open_dialog is .Some(.CommandPalette)) {
+        if p.palette.is_open { p.palette = PaletteState { recent: std.mem.take(mut p.palette.recent) } }
+        return
+    }
+    if !p.palette.is_open {
+        p.palette.is_open = true
+        p.palette.commands = p.commands(mut e)
+        p.palette.steered = ui.now()
+    }
+    let seen = Seen { query: p.palette.query.clone(), nonce: e.scene.nonce, is_viewing: e.state.view_mode_enabled, selected: e.state.selected_element_ids.len() }
+    if seen != p.palette.seen || p.palette.current is .None {
+        p.palette.find_commands(mut e, seen.query != p.palette.seen.query)
+        p.palette.seen = move seen
+    }
+    let chosen: Option<u64> = .None
+    let style = widget.DialogStyle { size: if p.device.is_phone() { .Fullscreen } else { .Width(720.0) }, close_name: p.t("buttons.close"), is_bare: true, pad: 24.0 }
+    let stays = ui.dialog(true, p.t("commandPalette.title"), style) { ui => describe_commands(mut p, mut e, mut ui, mut chosen) }
+    let deed: Option<Deed> = if chosen is .Some(i) && is_command_available(mut e, p.palette.commands[i]) { .Some(p.palette.commands[i].deed) } else { .None }
+    if stays && chosen is .None { return }
+    e.state.open_dialog = .None
+    p.commit(mut e)
+    let .Some(deed) = deed else { return }
+    p.palette.recent.retain { other => other != deed }
+    p.palette.recent.insert(0, deed)
+    p.palette.recent.truncate(RECENT_LIMIT)
+    p.do_command(mut e, deed)
+}
+
+/// Fills the lists for what is typed, and keeps the choice unless that changed.
+priv fn PaletteState.find_commands(mut s: PaletteState, mut e: editor.Editor, is_new_query: bool) {
+    let available: Vec<bool> = []
+    for c in s.commands { available.push(is_command_available(mut e, c)) }
+
+    s.offered.clear()
+    let first: Option<u64> = .None
+    for deed in s.recent {
+        let i = s.commands.find_index({ c => c.deed == deed }) ?? continue
+        if first is .None { first = .Some(i) }
+        if available[i] && s.offered.len() < RECENT_SHOWN { s.offered.push(i) }
+    }
+
+    let matching: Vec<u64> = []
+    if s.query.is_empty() {
+        for i in 0..s.commands.len() { if available[i] && !s.offered.contains(i) { matching.push(i) } }
+    } else {
+        let query = deburr(std.text.lower(std.text.replace_all(s.query, "<>_| -")))
+        let scores: Vec<(f64, u64)> = []
+        for i in 0..s.commands.len() {
+            if !available[i] { continue }
+            if fuzzy_score(query, s.commands[i].haystack) is .Some(score) { scores.push((score, i)) }
+        }
+        scores.sort_by({ a, b => b.0.cmp(a.0) })
+        matching = [x.1 for x in scores]
+    }
+
+    s.sections.clear()
+    for i in matching {
+        let category = s.commands[i].category
+        let at = s.sections.find_index({ x => x.category == category }) ?? {
+            s.sections.push(Section { category, commands: [] })
+            s.sections.len() - 1
+        }
+        s.sections[at].commands.push(i)
+    }
+
+    let order = s.order()
+    if !is_new_query && s.current is .Some(i) && order.contains(i) { return }
+    s.current = if order.is_empty() { .None } else { .Some(order[0]) }
+    // Nothing used lately applies: the last one is shown all the same, dimmed.
+    if s.offered.is_empty() && first is .Some(i) { s.offered.push(i) }
+}
+
+/// The commands that the arrow keys go through, in the order they are shown.
+priv fn PaletteState.order(s: PaletteState) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if s.query.is_empty() && !s.is_recent_dimmed() { out.extend(s.offered) }
+    for section in s.sections { out.extend(section.commands) }
+    out
+}
