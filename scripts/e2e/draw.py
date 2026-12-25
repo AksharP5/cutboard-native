@@ -377,6 +377,35 @@ def primary_selection(s):
     assert [e["text"] for e in texts] == ["one two", "from elsewhere"], texts
 
 
+def menu_of_a_text(s):
+    """A right click on the text being edited opens its own menu, which works on the selection there."""
+    h, d = s.hands, s.desktop
+    h.key("t")
+    h.click(600, 430)
+    time.sleep(0.2)
+    h.type("one two")
+    time.sleep(0.6)
+    h.click(620, 430, times=2)
+    h.click(615, 432, button=RIGHT)
+    time.sleep(0.3)
+    s.shot("text-menu")
+    h.key("Escape")
+    h.click(615, 432, button=RIGHT)
+    time.sleep(0.3)
+    h.click(660, 455)
+    time.sleep(0.3)
+    s.shot("text-cut")
+    h.key("End")
+    h.click(644, 432, button=RIGHT)
+    time.sleep(0.3)
+    s.shot("text-menu-without-selection")
+    h.click(690, 513)
+    time.sleep(0.3)
+    h.key("Escape")
+    [text] = s.save(d.home / "menu.excalidraw")
+    assert text["text"] == " twoone", text["text"]
+
+
 def labels(s):
     """Text in a shape and on an arrow belongs to it, wraps in it and moves with it."""
     h, d = s.hands, s.desktop
@@ -426,6 +455,39 @@ def input_method(s):
     d.wait_for(lambda: not writer.is_wanted(), "end of typing")
     [text] = s.save(d.home / "composed.excalidraw")
     assert text["text"] == "a 日本語", text["text"]
+
+
+def first_text_of_a_script(d, start):
+    """Text is as wide as its font the first time too: pasted into one program and typed into the other, neither of which had
+    a font for it yet."""
+    words = ["ไทยไทยไทย", "ខ្មែរ", "አማርኛ"]
+    writer, kept = InputMethod(d.display), []
+    for i, word in enumerate(words):
+        d.env["HOME"], d.env["XDG_DATA_HOME"], d.env["XDG_CACHE_HOME"] = (str(d.home / f"{i}{part}") for part in ("", "/data", "/cache"))
+        typed = start()
+        typed.hands.key("t")
+        typed.hands.click(600, 430)
+        d.wait_for(writer.is_wanted, "caret that the input method hears of")
+        writer.write(text=word)
+        typed.hands.key("ctrl+a")
+        typed.hands.key("ctrl+c")
+        typed.hands.key("Escape")
+        [first] = typed.save(d.home / f"typed{i}.excalidraw")
+        d.env["HOME"], d.env["XDG_DATA_HOME"], d.env["XDG_CACHE_HOME"] = (str(d.home / f"{i}b{part}") for part in ("", "/data", "/cache"))
+        pasted = start()
+        pasted.hands.key("ctrl+v")
+        time.sleep(1)
+        pasted.hands.move(800, 700)
+        pasted.hands.key("ctrl+v")
+        time.sleep(0.5)
+        pasted.shot(f"first-text-{i}")
+        both = pasted.save(d.home / f"pasted{i}.excalidraw")
+        assert [e["text"] for e in both] == [word, word], [e["text"] for e in both]
+        kept.append((word, first["width"], *(e["width"] for e in both)))
+        assert pasted.program.terminate() is None and typed.program.terminate() is None
+        pasted.program.wait(10), typed.program.wait(10)
+    print("      " + ", ".join(f"{word} {typed:.3f}" for word, typed, *_ in kept))
+    assert all(max(widths) - min(widths) < 0.001 for _, *widths in kept), kept
 
 
 def web_page(d, start):
@@ -555,8 +617,10 @@ if __name__ == "__main__":
     steps.run("typing at once", alone(typing_at_once))
     steps.run("selecting text", alone(selecting_text))
     steps.run("primary selection", alone(primary_selection))
+    steps.run("menu of a text", alone(menu_of_a_text))
     steps.run("labels", alone(labels))
     steps.run("input method", alone(input_method))
+    steps.run("first text of a script", first_text_of_a_script)
     steps.run("undo and redo", alone(undo_all))
     steps.run("move with the mouse", alone(move_with_mouse))
     steps.run("copy and paste", alone(copy_and_paste))

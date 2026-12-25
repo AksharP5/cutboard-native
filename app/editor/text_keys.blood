@@ -90,13 +90,7 @@ priv fn text_changed(mut e: Editor) {
 /// Text typed or committed by an input method.
 pub fn text_editor_input(mut e: Editor, text: str) {
     if !e.text_editor.is_open { return }
-    e.text_editor.field.preedit = .None
-    let words = plain_text(text)
-    if words == "" {
-        text_changed(mut e)
-        return
-    }
-    e.text_editor.field.insert(words, .Type)
+    e.text_editor.field.write(plain_text(text))
     text_changed(mut e)
 }
 
@@ -113,9 +107,7 @@ priv fn plain_text(text: str) -> str {
 pub fn text_editor_compose(mut e: Editor, composition: Composition) {
     if !e.text_editor.is_open { return }
     if composition.text == "" && e.text_editor.field.preedit.is_none() { return }
-    e.text_editor.field.preedit = if composition.text == "" { .None } else {
-        .Some(widget.Preedit { text: composition.text.clone(), cursor: composition.cursor, selected: composition.selected })
-    }
+    e.text_editor.field.compose(composition.text, composition.cursor, composition.selected)
     text_changed(mut e)
 }
 
@@ -130,12 +122,30 @@ pub fn text_editor_focus(mut e: Editor, gained: bool) {
 
 /// What is being composed becomes text, as when the text area loses the keyboard.
 priv fn keep_composition(mut e: Editor) {
-    let .Some(p) = std.mem.take(mut e.text_editor.field.preedit) else { return }
-    e.text_editor.field.insert(p.text, .Type)
+    let .Some(p) = e.text_editor.field.preedit else { return }
+    let text = p.text.clone()
+    e.text_editor.field.write(text)
     text_changed(mut e)
 }
 
 // The clipboard
+
+/// Whether the menu of the edited text can do that now: there is nothing to cut or copy without a selection.
+pub fn Editor.can_edit_text_by(e: Editor, name: ActionName) -> bool {
+    let (from, to) = e.text_editor.field.range()
+    from < to || !(name is .Cut | .Copy)
+}
+
+/// Carries out what was chosen in the menu of the edited text, as its keys do.
+pub fn Editor.edit_text_by(mut e: Editor, name: ActionName) {
+    let key = match name {
+        .Cut => "x"
+        .Copy => "c"
+        .Paste => "v"
+        _ => "a"
+    }
+    let _ = text_editor_key(mut e, Key { key, mods: Mods { ctrl: !IS_DARWIN, meta: IS_DARWIN } })
+}
 
 priv fn ask_clipboard(mut e: Editor, move r: widget.Request) {
     let id = e.next_id()
@@ -171,10 +181,18 @@ priv fn is_asked(mut e: Editor, id: u32) -> bool {
 pub fn text_editor_paste(mut e: Editor, content: ClipboardContent) {
     let words = content.text.clone()
     if content.elements != "" { words = texts_of_elements(content.elements) ?? "" }
-    let words = plain_text(words)
-    if words == "" { return }
+    let clean = plain_text(words)
+    if clean == "" { return }
+    let (from, _) = e.text_editor.field.range()
     e.text_editor.field.preedit = .None
-    e.text_editor.field.insert(words, .None)
+    e.text_editor.field.insert(clean, .None)
+    if words.contains("\t") {
+        // Upstream replaces tabs once they are pasted, and leaves the caret as far in as it was before that.
+        let units = model.utf16_units(words.replace("\r\n", "\n")).len()
+        let kept = std.utf16.utf16_to_utf8_lossy(model.utf16_units(clean)[0..units]).len()
+        e.text_editor.field.go(from + kept, false)
+        e.text_editor.field.note_edit()
+    }
     text_changed(mut e)
 }
 
@@ -214,37 +232,32 @@ priv fn selected_line_starts(f: widget.Field) -> Vec<u64> {
 
 priv fn indent(mut f: widget.Field) {
     let (from, to) = f.range()
-    let is_backward = f.head < f.anchor
     let starts = selected_line_starts(f)
     f.remember(.None)
     for at in starts { f.text = "${f.text[0..at]}${TAB}${f.text[at..]}" }
-    set_range(mut f, from + TAB.len(), to + TAB.len() * starts.len(), is_backward)
-    f.has_changed = true
+    f.anchor = from + TAB.len()
+    f.go(to + TAB.len() * starts.len(), true)
+    f.note_edit()
 }
 
 /// Takes up to four spaces off the start of each line.
 priv fn outdent(mut f: widget.Field) {
     let (from, to) = f.range()
-    let is_backward = f.head < f.anchor
-    f.remember(.None)
-    // The first line that lost some, and how many did.
+    // The first line that loses some, and how many do.
     let first: Option<u64> = .None
     let count: u64 = 0
     for at in selected_line_starts(f) {
         let spaces: u64 = 0
         while spaces < TAB.len() && at + spaces < f.text.len() && f.text.byte(at + spaces) == ' ' { spaces += 1 }
         if spaces == 0 { continue }
+        if count == 0 { f.remember(.None) }
         f.text = "${f.text[0..at]}${f.text[at + spaces..]}"
         first = .Some(at)
         count += 1
     }
-    f.has_changed = true
     let .Some(line) = first else { return }
-    let start = if from > line { std.num.max(from.saturating_sub(TAB.len()), line) } else { from }
-    set_range(mut f, start, std.num.max(start, to.saturating_sub(TAB.len() * count)), is_backward)
-}
-
-priv fn set_range(mut f: widget.Field, from: u64, to: u64, is_backward: bool) {
-    f.anchor = if is_backward { to } else { from }
-    f.go(if is_backward { from } else { to }, true)
+    f.anchor = if from > line { std.num.max(from.saturating_sub(TAB.len()), line) } else { from }
+    let end = std.num.max(f.anchor, to.saturating_sub(TAB.len() * count))
+    f.go(end, true)
+    f.note_edit()
 }

@@ -2,9 +2,8 @@
 // Run: bun oracle/widget-editing.ts
 import { mkdirSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { chromiumPage } from "./chromium";
+import { withPage } from "./chromium";
 
-const { send, evaluate, close } = await chromiumPage(["--font-render-hinting=none"]);
 let seed = 7;
 const random = (n: number) => { seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff; return (seed >> 8) % n; };
 const codes: Record<string, number> = { ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, Home: 36, End: 35, Backspace: 8, Delete: 46, Enter: 13, a: 65, z: 90, x: 88, " ": 32 };
@@ -20,7 +19,7 @@ const samples = [
   { area: true, text: "  indented\n\ttabbed words here and there\n" },
 ];
 
-try {
+await withPage(async ({ send, evaluate }) => {
   await evaluate(`document.body.innerHTML = '<style>*{margin:0;padding:0;border:0;outline:0;font:14px/18px "Liberation Sans"}</style><input id=line dir=auto style="width:260px"><textarea id=area dir=auto style="width:220px;height:300px;overflow:hidden;resize:none"></textarea>'`);
   const cases = [];
   for (let i = 0; i < 120; i++) {
@@ -61,6 +60,4 @@ try {
   mkdirSync(out, { recursive: true });
   await Bun.write(join(out, "editing.json"), `[\n${cases.map((c) => JSON.stringify(c)).join(",\n")}\n]\n`);
   console.log(`${cases.length} cases`);
-} finally {
-  await close();
-}
+});

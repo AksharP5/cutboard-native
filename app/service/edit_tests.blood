@@ -163,3 +163,26 @@ test "fields of other programs stay on an element" {
         })?
     }
 }
+
+test "the first text of a script is as wide as in Chromium" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        on_a_rig({ mut r =>
+            r.s.finder = typeface.FontFinder.new(["app/typeface/fixtures/color/NotoColorEmoji.ttf", "app/typeface/fixtures/fonts"], .None)
+            let source = std.sys.Fs.read_text("app/typeface/fixtures/system_widths.json")?
+            let rows = std.json.Cursor.new(source)
+            let wrong = ""
+            let index: u64 = 0
+            while rows.next_elem()? is .Some(row) {
+                index += 1
+                let text = row.field("text")?.as_str()?
+                if index % 9 != 1 || model.js_trim(text) != text { continue }
+                let made = r.ask("add_text", "{\"text\":${std.json.Value.Str(text.clone()).encode()},\"x\":0,\"y\":0,\"style\":{\"fontFamily\":${row.field("family")?.as_f64()?.to_u64()},\"fontSize\":${row.field("size")?.as_f64()?.to_u64()}}}")?
+                let width = r.number(at(made, "ids.0"), "width")
+                let wanted = row.field("width")?.as_f64()?
+                if (width - wanted).abs() > 0.002 { wrong.push("\n$text: $width, not $wanted") }
+            }
+            if wrong != "" { std.test.fail_msg(wrong) }
+            assert index == 540
+        })?
+    }
+}

@@ -7,6 +7,9 @@ namespace editor
 priv enum TextPress {
     None
     Select
+    /// The press at this point of the window was on what is selected. Released there, it puts the caret there. Moved,
+    /// it would drag the selection, which upstream lets nobody drop.
+    Hold(geo.Point)
     Side(SidePull)
     /// Something of the editor's own was clicked; the release means nothing.
     Taken
@@ -33,8 +36,8 @@ pub fn text_editor_pointer(mut e: Editor, event: Pointer) -> bool {
     match event.phase {
         .Down => text_editor_down(mut e, event, at)
         .Move => text_editor_move(mut e, event, at)
-        .Up => text_editor_up(mut e, true)
-        .Cancel => text_editor_up(mut e, false)
+        .Up => text_editor_up(mut e, event, true)
+        .Cancel => text_editor_up(mut e, event, false)
     }
 }
 
@@ -54,9 +57,8 @@ priv fn text_editor_down(mut e: Editor, event: Pointer, at: geo.Point) -> bool {
     // Panning does not end the edit.
     if event.button is .Middle { return is_over && pan_start(mut e, event) }
     if is_over {
-        // The text has a menu of its own.
-        if !(event.button is .Left) { return true }
-        if event.mods.alt && !event.mods.command() && e.state.active_tool.ty is .Selection | .Lasso {
+        if !(event.button is .Left | .Right) { return true }
+        if event.button is .Left && event.mods.alt && !event.mods.command() && e.state.active_tool.ty is .Selection | .Lasso {
             // Duplicates the text, as on the canvas.
             let id = e.text_editor.id.clone()
             finish_text_edit(mut e, true)
@@ -64,11 +66,21 @@ priv fn text_editor_down(mut e: Editor, event: Pointer, at: geo.Point) -> bool {
             return false
         }
         keep_composition(mut e)
-        if text_point(e, at) is .Some((offset, x)) {
-            e.text_editor.field.press(offset, x, widget.Pointer { phase: .Down, clicks: event.clicks, mods: widget.Mods { shift: event.mods.shift } })
-        }
-        e.text_editor.press = .Select
+        let .Some(aim) = text_point(e, at) else { return true }
         e.text_editor.still = e.now
+        let (from, to) = e.text_editor.field.range()
+        let is_on_selection = from < to && from <= aim.at && aim.at <= to
+        if event.button is .Right {
+            if !is_on_selection { e.text_editor.field.press(aim, widget.Pointer { phase: .Down }) }
+            show_context_menu(mut e, .Text, geo.pt(event.x, event.y))
+            return true
+        }
+        if is_on_selection && event.clicks <= 1 && !event.mods.shift {
+            e.text_editor.press = .Hold(geo.pt(event.x, event.y))
+            return true
+        }
+        e.text_editor.field.press(aim, widget.Pointer { phase: .Down, clicks: event.clicks, mods: widget.Mods { shift: event.mods.shift } })
+        e.text_editor.press = .Select
         return true
     }
     if event.button is .Left {
@@ -82,10 +94,10 @@ priv fn text_editor_down(mut e: Editor, event: Pointer, at: geo.Point) -> bool {
 priv fn text_editor_move(mut e: Editor, event: Pointer, at: geo.Point) -> bool {
     match e.text_editor.press {
         .None => {}
-        .Taken => return true
+        .Taken | .Hold(_) => return true
         .Select => {
-            if text_point(e, at) is .Some((offset, x)) {
-                if e.text_editor.field.drag_to(offset, x) { caret_moved(mut e) }
+            if text_point(e, at) is .Some(aim) {
+                if e.text_editor.field.drag_to(aim) { caret_moved(mut e) }
             }
             return true
         }
@@ -125,10 +137,16 @@ pub fn Editor.visible_cursor(e: Editor) -> Cursor {
     if is_over_edited_text(e, e.state.to_scene(p.x, p.y)) { .Text } else { e.cursor.shown.clone() }
 }
 
-priv fn text_editor_up(mut e: Editor, is_release: bool) -> bool {
+priv fn text_editor_up(mut e: Editor, event: Pointer, is_release: bool) -> bool {
     match std.mem.replace(mut e.text_editor.press, .None) {
         .None => false
         .Select | .Taken => true
+        .Hold(from) => {
+            if is_release && geo.pt(event.x, event.y) == from {
+                if text_point(e, e.state.to_scene(event.x, event.y)) is .Some(aim) { e.text_editor.field.press(aim, widget.Pointer { phase: .Down }) }
+            }
+            true
+        }
         .Side(pull) => {
             e.snap.destroy()
             e.state.snap_lines.clear()

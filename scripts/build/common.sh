@@ -48,7 +48,7 @@ assets() {
         cp "assets/$file" "$1/assets/$file"
     done
     mkdir -p "$1/licenses"
-    cp LICENSE LICENSE-APACHE THIRD_PARTY_NOTICES.md "$1/licenses/"
+    cp LICENSE THIRD_PARTY_NOTICES.md "$1/licenses/"
     cp packaging/SDL-LICENSE.txt packaging/BLOOD-LICENSE.txt "$1/licenses/"
     for file in app/*/LICENSES.txt; do
         [ ! -f "$file" ] || cp "$file" "$1/licenses/$(basename "$(dirname "$file")").txt"

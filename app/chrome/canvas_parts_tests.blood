@@ -248,3 +248,24 @@ test "the wheel button pastes into a field where it is pressed" { provide { std.
     s.key("a", CTRL)
     std.test.assert_eq("pasted", s.c.ui.selected_text(), "finder")
 } }
+
+test "the text being edited has a menu of its own" { provide { std.sys.SystemFs } {
+    let s = Stage.open()?
+    defer s.close()
+    s.key("t")
+    s.click_at(700.0, 400.0)
+    s.type_text("one two")
+    s.click_at(710.0, 400.0, RIGHT)
+    // Nothing is selected, so there is nothing to cut.
+    let cut = s.c.ui.find(.MenuItem, "Cut")
+    assert cut.is_some()
+    if cut is .Some(item) { assert item.is_disabled }
+    s.click(.MenuItem, "Select all")?
+    assert s.e.state.context_menu.is_none()
+    s.type_text("three")
+    assert s.e.state.editing_text_element.is_some()
+    assert s.e.scene.elements[0].original_text == "three"
+    s.key("Escape")
+    s.click_at(1000.0, 700.0, RIGHT)
+    assert !s.has(.MenuItem, "Cut")
+} }

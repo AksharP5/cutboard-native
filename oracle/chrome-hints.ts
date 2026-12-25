@@ -1,6 +1,6 @@
 // Writes app/chrome/fixtures/hints.json: what upstream's app says under the toolbar after every press, key and move.
 // Run: bun oracle/chrome-hints.ts <address of upstream's built app>, with Chromium in the PATH.
-import { chromiumPage } from "./chromium";
+import { withPage } from "./chromium";
 import { writeFixture } from "./fixture";
 
 type Step = ["key", string, ...string[]] | ["hold" | "release", "Alt" | "Shift" | "Control"] | ["move" | "down" | "up", number, number] | ["type", string];
@@ -27,9 +27,8 @@ const bits: Record<string, number> = { Alt: 1, Control: 2, Shift: 8 };
 const pause = (ms: number) => new Promise((done) => setTimeout(done, ms));
 
 /** Plays one of them on a page of its own. */
-async function play(name: string, steps: Step[]) {
-  const { send, evaluate, close } = await chromiumPage(["--window-size=1440,900", "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1"]);
-  try {
+const play = (name: string, steps: Step[]) =>
+  withPage(async ({ send, evaluate }) => {
     await send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
     await send("Page.navigate", { url: process.argv[2]! });
     for (let i = 0; !(await evaluate(`!!document.querySelector(".HintViewer")`)); i++) {
@@ -67,10 +66,7 @@ async function play(name: string, steps: Step[]) {
       said.push([step, await evaluate(`document.querySelector(".HintViewer")?.textContent ?? ""`)]);
     }
     return [name, said] as const;
-  } finally {
-    await close();
-  }
-}
+  }, ["--window-size=1440,900", "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1"]);
 
 const result: Awaited<ReturnType<typeof play>>[] = [];
 const waiting = Object.entries(plays);

@@ -52,6 +52,8 @@ pub linear struct Desk {
     stopped_export: u32
     /// The text that this window selected last, while it is selected.
     selected: str
+    /// Events that wait for the fonts of a text that came in.
+    held: Vec<editor.Event>
     is_closing: bool
 }
 
@@ -97,7 +99,7 @@ pub fn Desk.open(move window: platform.Window, move settings: Settings, places: 
         window: move window, editor: move e, chrome: move interface, cursor: .Auto, is_typing: false, images: render.ImageCache.new(), view: move view, pages: move pages
         time, buttons: 0, title: "", dialogs: [], folder: platform.documents_dir() ?? "", cursors: Cursors {}, jobs: [], opening: 0
         settings: move settings, size: geo.Size { width: size.width, height: size.height }
-        host: move host, due: .None, drawing: 0, arrival: .None, asking: .None, given_up: .None, plan: .None, changed_file: .None, trouble: "", language, library_stamp: "", stopped_export: 0, selected: "", is_closing: false
+        host: move host, due: .None, drawing: 0, arrival: .None, asking: .None, given_up: .None, plan: .None, changed_file: .None, trouble: "", language, library_stamp: "", stopped_export: 0, selected: "", held: [], is_closing: false
     }
     desk.set_time_zone()
     desk
@@ -105,8 +107,8 @@ pub fn Desk.open(move window: platform.Window, move settings: Settings, places: 
 
 /// Pages keep their cookies apart from the person's browser.
 priv fn page_options(places: service.Places, lang: chrome.Lang) -> web.Options {
-    let folder = std.path.join(places.data, "web")
-    web.Options { data: folder.clone(), cache: std.path.join(folder, "cache"), hint: chrome.t(lang, "buttons.embeddableInteractionButton") }
+    let folder = service.join(places.data, "web")
+    web.Options { data: folder.clone(), cache: service.join(folder, "cache"), hint: chrome.t(lang, "buttons.embeddableInteractionButton") }
 }
 
 fn font_path() -> str needs { std.sys.Fs, platform.Sdl } {
@@ -143,7 +145,7 @@ pub fn Desk.turn(mut d: Desk, mut app: platform.App, door: service.Door, move fi
     if d.show(mut app)? { .Frame } else { .Wait }
 }
 
-priv fn Desk.answer_eye_dropper(mut d: Desk, mut app: platform.App) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, platform.Sdl, web.Native } {
+priv fn Desk.answer_eye_dropper(mut d: Desk, mut app: platform.App) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks, platform.Sdl, web.Native } {
     let at = d.chrome.wants_pixel() ?? return
     let color = d.view.color_at(at) ?? return
     let asked = d.chrome.give_pixel(mut d.editor, color, d.time.now())
@@ -165,7 +167,7 @@ pub fn Desk.close(move d: Desk) needs { std.sys.Fs, platform.Sdl, web.Native } {
 priv fn Desk.set_time_zone(mut d: Desk) needs { std.sys.Clock } { d.editor.ui.utc_offset = (std.sys.Clock.zone_offset(std.sys.Clock.wall()) catch { _ => 0 }).to_f64() }
 
 /// Tells the editor how large the window is.
-pub fn Desk.fit_window(mut d: Desk, mut app: platform.App) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, platform.Sdl, web.Native } fails { platform.Error } {
+pub fn Desk.fit_window(mut d: Desk, mut app: platform.App) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks, platform.Sdl, web.Native } fails { platform.Error } {
     let size = d.window.metrics()
     if d.window.state() is .Normal { d.size = geo.Size { width: size.width, height: size.height } }
     d.view.fit(mut d.window, size)?
@@ -175,7 +177,7 @@ pub fn Desk.fit_window(mut d: Desk, mut app: platform.App) needs { std.sys.Fs, s
     d.arrive_again()
 }
 
-pub fn Desk.handle(mut d: Desk, mut app: platform.App, move event: platform.Event) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, platform.Sdl, web.Native } fails { platform.Error } {
+pub fn Desk.handle(mut d: Desk, mut app: platform.App, move event: platform.Event) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks, platform.Sdl, web.Native } fails { platform.Error } {
     if d.pages.handle(mut app, mut d.window, event, d.time.now())? {
         // The pointer is no longer over the interface.
         if event is .Pointer(_) { d.send(mut app, .PointerLeave) }
@@ -232,19 +234,23 @@ pub fn Desk.handle(mut d: Desk, mut app: platform.App, move event: platform.Even
     }
 }
 
-pub fn Desk.send(mut d: Desk, mut app: platform.App, move event: editor.Event) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, platform.Sdl, web.Native } {
+pub fn Desk.send(mut d: Desk, mut app: platform.App, move event: editor.Event) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks, platform.Sdl, web.Native } {
+    if d.editor.waits_for_fonts(event) || !d.held.is_empty() {
+        d.held.push(move event)
+        return
+    }
     let asked = d.chrome.handle(mut d.editor, move event, d.time.now())
     for request in move asked { d.fulfil(mut app, move request) }
 }
 
-pub fn Desk.run(mut d: Desk, mut app: platform.App, move action: editor.Action) -> editor.Outcome needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, platform.Sdl, web.Native } {
+pub fn Desk.run(mut d: Desk, mut app: platform.App, move action: editor.Action) -> editor.Outcome needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks, platform.Sdl, web.Native } {
     let (outcome, asked) = d.editor.run(move action, .Ui, d.time.now())
     d.chrome.invalidate()
     for request in move asked { d.fulfil(mut app, move request) }
     outcome
 }
 
-pub fn Desk.tick(mut d: Desk, mut app: platform.App) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, platform.Sdl, web.Native } {
+pub fn Desk.tick(mut d: Desk, mut app: platform.App) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks, platform.Sdl, web.Native } {
     let before = d.active_page()
     let asked = d.editor.tick(d.time.now())
     // The first click on a page also starts or stops its video. It becomes active after a delay, by the clock.

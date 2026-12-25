@@ -9,6 +9,10 @@ priv struct Missing {
     looked_for_emoji: bool = false
     /// Characters that were handed out by `take_missing`: they are being looked for, or no font has them.
     asked: Vec<u32> = []
+    /// How many times `take_missing` was not followed by `add` yet.
+    searches: u32 = 0
+    /// The characters of the texts that `look_for` had.
+    known: Set<u32> = Set.new()
 }
 
 /// Characters no open font has, and whether the emoji font is needed.
@@ -19,7 +23,28 @@ pub fn Fonts.needs_system(fonts: Fonts) -> bool {
     !fonts.missing.chars.is_empty() || fonts.missing.wants_emoji && !fonts.missing.looked_for_emoji
 }
 
-/// What came up missing since the last call. Each character is handed out once.
+/// Whether fonts may still come, so that text without its font has a width that won't last.
+pub fn Fonts.is_waiting(fonts: Fonts) -> bool { fonts.needs_system() || fonts.missing.searches > 0 }
+
+/// Notes for `take_missing` what a text lacks that has not been measured yet. Answers whether fonts for it may still
+/// come: until they do, it has the width of the boxes of missing characters.
+pub fn Fonts.look_for(mut fonts: Fonts, text: str) -> bool {
+    let is_plain = true
+    let is_new = false
+    for c in text.chars() {
+        if c < 0x80 { continue }
+        is_plain = false
+        let cp: u32 = c
+        if fonts.missing.known.contains(cp) { continue }
+        fonts.missing.known.insert(cp)
+        is_new = true
+    }
+    if is_new { let _ = get_text_width(mut fonts, text, Font { family: 5, size: 20.0 }) }
+    !is_plain && fonts.is_waiting()
+}
+
+/// What came up missing since the last call. Each character is handed out once. Give `add` what `FontFinder.find` makes
+/// of it, also when that is empty.
 pub fn Fonts.take_missing(mut fonts: Fonts) -> Option<Wanted> {
     if !fonts.needs_system() { return .None }
     let emoji = fonts.missing.wants_emoji && !fonts.missing.looked_for_emoji
@@ -27,6 +52,7 @@ pub fn Fonts.take_missing(mut fonts: Fonts) -> Option<Wanted> {
     let chars: Vec<u32> = []
     std.mem.swap(mut fonts.missing.chars, mut chars)
     for cp in chars { fonts.missing.asked.push(cp) }
+    fonts.missing.searches += 1
     .Some(Wanted { chars, emoji })
 }
 
@@ -34,6 +60,7 @@ pub fn Fonts.take_missing(mut fonts: Fonts) -> Option<Wanted> {
 /// to be measured and laid out again.
 pub fn Fonts.add(mut fonts: Fonts, move found: Found) -> bool {
     let Found { files, faces, emoji } = move found
+    if fonts.missing.searches > 0 { fonts.missing.searches -= 1 }
     if faces.is_empty() {
         close_files(move files)
         return false

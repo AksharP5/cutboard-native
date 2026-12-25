@@ -56,3 +56,21 @@ test "the font for emoji is found even when text uses it already" {
         assert fonts.emoji.is_some()
     }
 }
+
+test "a text waits for its fonts until the search for them ends" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let fonts = test_fonts()?
+        defer fonts.close()
+        let finder = FontFinder.new(["app/typeface/fixtures/color/NotoColorEmoji.ttf", "app/typeface/fixtures/fonts/NotoSansThai-Regular.ttf"], .None)
+        assert !fonts.look_for("hello é 中") && !fonts.is_waiting()
+        // The last has characters that no font has.
+        for text in ["ไทย", "hello\n\u{1F600}", "ไทย កខគ"] {
+            assert fonts.look_for(text) && fonts.look_for(text)
+            let wanted = fonts.take_missing() ?? Wanted { chars: [], emoji: false }
+            assert fonts.look_for(text) && fonts.is_waiting()
+            assert !fonts.look_for("hello")
+            assert fonts.add(finder.find(wanted)) == !text.ends_with("គ")
+            assert !fonts.look_for(text) && !fonts.is_waiting()
+        }
+    }
+}

@@ -37,6 +37,9 @@ pub struct Session {
     priv link: Option<LinkChoice> = .None
     /// Decoded images, for exports.
     priv pictures: render.ImageCache = render.ImageCache.new()
+    priv finder: typeface.FontFinder
+    /// `scene.structure` when `look_for_fonts` last read the texts of the drawing.
+    priv read_texts: Option<u64> = .None
     /// Where `bundled.ttc` is.
     priv font_path: str
     priv pid: u64
@@ -52,7 +55,7 @@ pub struct Call {
 
 /// `font_path` is where `bundled.ttc` is: SVG exports take their letters from it.
 pub fn Session.new(places: Places, font_path: str, pid: u64) -> Session {
-    Session { commands: Commands.new(), places: places.clone(), font_path: font_path.clone(), pid, mark: Mark {} }
+    Session { commands: Commands.new(), places: places.clone(), finder: places.font_finder(), font_path: font_path.clone(), pid, mark: Mark {} }
 }
 
 /// What of the editor is compared to notice that something changed.
@@ -105,6 +108,29 @@ pub fn Session.observe(mut s: Session, e: editor.Editor) -> bool {
     true
 }
 
+/// Notes which characters of the drawing and of what a client sent have no font yet. `is_waiting` says whether there are
+/// any: a call that measured text now would keep the width of the boxes of missing characters.
+fn Session.look_for_fonts(mut s: Session, mut e: editor.Editor, params: std.json.Value) {
+    look_in_json(mut e.fonts, params)
+    if s.read_texts == .Some(e.scene.structure) { return }
+    s.read_texts = .Some(e.scene.structure)
+    for x in e.scene.elements { if x.ty is .Text && !x.is_deleted { let _ = e.fonts.look_for(x.original_text) } }
+}
+
+priv fn look_in_json(mut fonts: typeface.Fonts, v: std.json.Value) {
+    match v {
+        .Str { value } => { let _ = fonts.look_for(value) }
+        .List { items } => { for i in 0..items.len() { look_in_json(mut fonts, items.get(i)) } }
+        .Object { values, .. } => { for i in 0..values.len() { look_in_json(mut fonts, values.get(i)) } }
+        _ => {}
+    }
+}
+
+/// Opens the fonts that were noted before it returns.
+fn Session.load_fonts(mut s: Session, mut e: editor.Editor) needs { std.sys.Fs, std.tasks.Tasks } {
+    if e.fonts.needs_system() { let _ = e.fonts.load_missing(mut s.finder) }
+}
+
 /// Carries out a call and returns its result, a JSON object. `now` is in milliseconds since 1970.
 pub fn Session.call(mut s: Session, mut e: editor.Editor, call: Call, now: f64) -> str
     needs { std.sys.Fs, std.tasks.Tasks } fails { Failure }
@@ -122,6 +148,8 @@ pub fn Session.call(mut s: Session, mut e: editor.Editor, call: Call, now: f64) 
             fail failure("REVISION_CONFLICT", "Expected revision ${expected.to_u64()}, current revision is ${s.revision}.")
         }
     }
+    s.look_for_fonts(mut e, p)
+    s.load_fonts(mut e)
     let w = std.json.Writer.with_capacity(256)
     w.begin_object()
     match effect {
