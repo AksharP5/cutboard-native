@@ -16,10 +16,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Cloc
     let started = std.sys.Clock.now()
     let words: Vec<str> = []
     while std.sys.Env.arg(words.len()) is .Some(word) { words.push(move word) }
+    if words.len() > 0 && words[0] == web.SERVE { provide { web.Native } { return web.serve() } }
     // Before there are threads, which would get the signals instead.
     let signals = service.hear_signals(words)
     let code: u8 = 0
-    provide { platform.Sdl, Hook, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true }) } {
+    provide { platform.Sdl, web.Native, Hook, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true }) } {
         if words.len() > 0 && words[0] == "--measure" {
             if move signals is .Some(w) { let _ = try std.sys.Signals.close(move w) }
             let counts = [n.parse_u64() ?? 0 for n in words[1..]]
@@ -44,7 +45,7 @@ priv fn report(e: platform.Error) -> u8 needs { std.sys.Stdio, platform.Sdl } {
 }
 
 /// The window from its start to its end.
-priv fn run(asked: service.OpenWindow) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks, http.Client, platform.Sdl, Hook } fails { platform.Error } {
+priv fn run(asked: service.OpenWindow) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks, http.Client, platform.Sdl, web.Native, Hook } fails { platform.Error } {
     let places = service.Places.find()
     let opened = try service.open_door(places, asked.socket)
     let door = match move opened {
@@ -56,7 +57,7 @@ priv fn run(asked: service.OpenWindow) needs { std.sys.Env, std.sys.Fs, std.sys.
     if failure is .Some(e) { fail e }
 }
 
-priv fn run_at(door: service.Door, places: service.Places, asked: service.OpenWindow) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks, http.Client, platform.Sdl, Hook } fails { platform.Error } {
+priv fn run_at(door: service.Door, places: service.Places, asked: service.OpenWindow) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks, http.Client, platform.Sdl, web.Native, Hook } fails { platform.Error } {
     let app = platform.App.open(platform.AppInfo { name: "Cutboard", version: VERSION, id: APP_ID })?
     let settings = Settings.read(places.old_data)
     let window = app.open_window(settings.window())?
@@ -68,7 +69,7 @@ priv fn run_at(door: service.Door, places: service.Places, asked: service.OpenWi
     }
     if asked.link is .Some(link) {
         let now = desk.time.now()
-        if (try desk.host.session.go_to(mut desk.editor, link, now)) is .Err(why) { desk.say(why.message) } else { desk.arrive(link) }
+        if (try desk.host.session.go_to(mut desk.editor, link, now)) is .Err(why) { desk.say(why.message) } else { desk.arrive(.Some(link.clone())) }
     }
     desk.jobs.push(.ReadLibrary { places: places.clone(), seen: "" })
     let board: u64 = 0
@@ -102,7 +103,7 @@ priv fn run_at(door: service.Door, places: service.Places, asked: service.OpenWi
 priv fn work_and_wait(
     mut app: platform.App, board: u64, door: service.Door, files: std.sync.Channel<Job>, pictures: std.sync.Channel<Job>, answers: std.sync.Channel<Answer>, stopped: std.sync.Atomic<u32>,
     wanted: std.sync.Channel<WantedFonts>, found: std.sync.Channel<FoundFonts>, installed: InstalledFonts,
-) -> Option<platform.Error> needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.tasks.Tasks, http.Client, platform.Sdl } {
+) -> Option<platform.Error> needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.tasks.Tasks, http.Client, platform.Sdl, web.Native } {
     let waker = app.waker()
     scope {
         let clerk = fork { work(files, answers, stopped, installed, waker) }
@@ -125,7 +126,7 @@ priv fn work_and_wait(
 priv fn loop_until_closed(
     mut app: platform.App, board: u64, door: service.Door, files: std.sync.Channel<Job>, pictures: std.sync.Channel<Job>, answers: std.sync.Channel<Answer>, stopped: std.sync.Atomic<u32>,
     wanted: std.sync.Channel<WantedFonts>, found: std.sync.Channel<FoundFonts>,
-) -> Option<platform.Error> needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Process, std.tasks.Tasks, platform.Sdl } {
+) -> Option<platform.Error> needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Process, std.tasks.Tasks, platform.Sdl, web.Native } {
     let next: Next = .Frame
     while true {
         // The box is full while this waits, so that a resize can be drawn.
@@ -154,7 +155,7 @@ priv fn loop_until_closed(
 /// The system's own resize loop, on Windows and macOS, only comes back here until the button is released.
 @c_fn("cutboard_resized")
 priv fn resized(board: u64, event: u64) -> bool {
-    provide { platform.Sdl, std.tasks.PoolTasks } {
+    provide { platform.Sdl, web.Native, std.tasks.PoolTasks } {
         if platform.live_resize_window(event).is_none() { return true }
         let .Some(desk) = std.hot.try_box_take<Desk>(board) else { return true }
         // The next frame reports a lasting failure.

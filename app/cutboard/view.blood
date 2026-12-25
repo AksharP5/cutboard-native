@@ -7,6 +7,13 @@ pub struct View {
     priv face: Face
     priv ring: Ring = Ring {}
     priv scale: f64 = 1.0
+    /// Web pages, between the drawing and the interface.
+    priv pages: Vec<platform.Draw> = []
+    priv has_full_page: bool = false
+    priv has_pages: bool = true
+    /// Embeds with an address that may be shown, and the scene they are from.
+    priv valid_embeds: Set<str> = Set.new()
+    priv embeds_of: Option<(u64, bool)> = .None
     /// The layer has none of the picture.
     priv is_empty: bool = true
     /// The window has to be shown again even if nothing changed.
@@ -37,6 +44,16 @@ pub fn View.lose_layers(mut v: View) {
     v.is_stale = true
 }
 
+/// The colour of the drawing at a point of the window, without handles and selections.
+fn View.color_at(v: View, at: geo.Point) -> Option<raster.Color> {
+    let picture = v.canvas.picture
+    let x = std.f64.floor(at.x * v.scale).to_i64()
+    let y = std.f64.floor(at.y * v.scale).to_i64()
+    if x < 0 || y < 0 || x >= picture.width.to_i64() || y >= picture.height.to_i64() { return .None }
+    let i = (y * picture.width.to_i64() + x).to_u64() * 4
+    .Some(raster.Color.rgb(picture.data[i], picture.data[i + 1], picture.data[i + 2]))
+}
+
 /// Text that lacked a font has one now.
 pub fn View.fonts_changed(mut v: View) { v.canvas.fonts_changed() }
 
@@ -44,18 +61,43 @@ pub fn View.fonts_changed(mut v: View) { v.canvas.fonts_changed() }
 pub fn View.reset(mut v: View) { v.canvas.reset() }
 
 pub fn View.show(mut v: View, mut window: platform.Window, mut e: editor.Editor, mut c: chrome.Chrome, mut images: render.ImageCache, now: f64) needs { std.tasks.Tasks, platform.Sdl } fails { platform.Error } {
-    let input = render.SceneInput { dpr: v.scale, clock: e.local_time(), pending_erasure: std.mem.take(mut e.pending_erasure) }
+    v.find_embeds(e.scene)
+    let input = render.SceneInput {
+        dpr: v.scale, clock: e.local_time(), pending_erasure: std.mem.take(mut e.pending_erasure), valid_embeds: std.mem.take(mut v.valid_embeds)
+        pending_flowchart_nodes: std.mem.take(mut e.flowchart.creator.pending_nodes)
+    }
     let over = render.OverlayInput {
         pointer: e.pointers.coords, is_angle_locked: e.modifiers.shift, is_small_device: !(e.ui.form_factor is .Desktop), trails: trails_of(e, now)
     }
     let painted = v.canvas.paint(e.scene, e.state, input, over, mut e.fonts, mut images)
     e.pending_erasure = std.mem.take(mut input.pending_erasure)
+    e.flowchart.creator.pending_nodes = std.mem.take(mut input.pending_flowchart_nodes)
+    v.valid_embeds = std.mem.take(mut input.valid_embeds)
     v.upload(window, painted)?
     if v.face.paint(window, mut e, mut c, mut images)? { v.is_stale = true }
     if !v.is_stale { return }
     v.is_stale = false
     let paper = v.canvas.scene.background ?? raster.Color.rgb(255, 255, 255)
-    window.present([paper.r, paper.g, paper.b], v.draws())?
+    if v.has_full_page { window.present([0, 0, 0], v.pages)? } else { window.present([paper.r, paper.g, paper.b], v.draws())? }
+}
+
+/// Shows the pages as they are now.
+fn View.show_pages(mut v: View, pages: web.Pages) {
+    v.has_pages = pages.is_available()
+    v.has_full_page = pages.is_fullscreen()
+    let shown = pages.draws()
+    if shown == v.pages { return }
+    v.pages = shown.to_vec()
+    v.is_stale = true
+}
+
+/// `embedsValidationStatus`
+priv fn View.find_embeds(mut v: View, scene: model.Scene) {
+    if v.embeds_of == .Some((scene.nonce, v.has_pages)) { return }
+    v.embeds_of = .Some((scene.nonce, v.has_pages))
+    v.valid_embeds.clear()
+    if !v.has_pages { return }
+    for x in scene.elements { if x.ty is .Embeddable && web.has_page(x) { v.valid_embeds.insert(x.id.clone()) } }
 }
 
 priv fn View.upload(mut v: View, window: platform.Window, painted: render.Painted) needs { platform.Sdl } fails { platform.Error } {
@@ -76,6 +118,7 @@ priv fn View.whole(v: View) -> platform.Rect { platform.Rect { x: 0, y: 0, w: v.
 
 priv fn View.draws(v: View) -> Vec<platform.Draw> {
     let out = [platform.Draw { layer: v.layer, source: area(p.x, p.y, p.from.w, p.from.h), target: area(p.from.x, p.from.y, p.from.w, p.from.h) } for p in v.ring.pieces(v.whole())]
+    for page in v.pages { out.push(page) }
     out.push(v.face.draw())
     out
 }

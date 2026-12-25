@@ -5,7 +5,7 @@ namespace cutboard
 @derive(Copy)
 enum Asked { Files { id: u32, purpose: editor.OpenPurpose }, Path { id: u32, drawing: u32 } }
 
-pub fn Desk.fulfil(mut d: Desk, mut app: platform.App, move request: editor.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, platform.Sdl } {
+pub fn Desk.fulfil(mut d: Desk, mut app: platform.App, move request: editor.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, platform.Sdl, web.Native } {
     match move request {
         .SetCursor(cursor) => { d.cursor = move cursor }
         .ReadClipboard { id } => d.read_clipboard(mut app, id)
@@ -56,7 +56,7 @@ pub fn Desk.say(mut d: Desk, trouble: str) {
     d.chrome.invalidate()
 }
 
-fn Desk.on_dialog(mut d: Desk, mut app: platform.App, move answer: platform.DialogResult) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, platform.Sdl } {
+fn Desk.on_dialog(mut d: Desk, mut app: platform.App, move answer: platform.DialogResult) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, platform.Sdl, web.Native } {
     let .Some(at) = d.dialogs.find_index({ x => x.0 == answer.id }) else { return }
     let .Ok((_, asked)) = try d.dialogs.remove(at) else { return }
     if answer.error is .Some(reason) { d.say(reason) }
@@ -79,13 +79,13 @@ fn Desk.on_dialog(mut d: Desk, mut app: platform.App, move answer: platform.Dial
 }
 
 /// Files are read first; text can go straight to the editor.
-fn Desk.on_drop(mut d: Desk, mut app: platform.App, move drop: platform.Drop) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, platform.Sdl } {
+fn Desk.on_drop(mut d: Desk, mut app: platform.App, move drop: platform.Drop) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, platform.Sdl, web.Native } {
     let given = editor.Drop { x: drop.x, y: drop.y, mods: mods_of(app.mods()), text: drop.text.clone() }
     if drop.files.is_empty() { d.send(mut app, .Drop(move given)) } else { d.jobs.push(.ReadDropped { drop: move given, paths: drop.files.clone() }) }
 }
 
 /// What a job came to.
-pub fn Desk.take_answer(mut d: Desk, mut app: platform.App, move answer: Answer) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, platform.Sdl } {
+pub fn Desk.take_answer(mut d: Desk, mut app: platform.App, move answer: Answer) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, platform.Sdl, web.Native } {
     let Answer { event, trouble, picture, copy, opens, library, library_stamp, progress } = move answer
     if trouble != "" { d.say(trouble) }
     if progress is .Some((id, done)) { if !d.chrome.export_progress(id, done) { d.stopped_export = id } }
