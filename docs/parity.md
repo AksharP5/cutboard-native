@@ -643,6 +643,12 @@ The recorded suites in `app/editor/fixtures` compare the headless Blood editor w
 - A right click on the text being edited does nothing. Upstream shows the browser's own menu there.
 - Dropping text onto the text being edited, and dragging a selection within it, are missing.
 - The selection in the text being edited is a translucent box in the selection colour of the theme, not in the browser's own colours.
+- Saving goes to the file that was opened without asking again. Upstream loses the handle of an opened `.excalidraw` file in `normalizeFile` and asks for a place.
+- A "save as" that fails says why. Upstream only writes it to the console.
+- A dropped PNG or SVG with a drawing in it that can't be read shows `alerts.couldNotLoadInvalidFile`. Upstream throws that error where nothing catches it. A library file that is no JSON shows "Invalid library" rather than the words of JavaScript's parser.
+- Pictures too large for a drawing become smaller PNG files, apart from JPEG and WebP, which keep their type. Upstream leaves the type to what the browser can write.
+- While files are dragged over the window, `Editor.file_drag` can't say whether they are pictures: the system tells their kind only when they are dropped.
+- Selecting groups and leaving them again makes an undo step upstream that changes nothing. Cutboard makes none.
 - An arrow whose points are open stays open while its label is edited, and upstream then finishes it over and over on a timer. Cutboard finishes it once per event, with the same result.
 - Left out: scroll bars, collaboration, custom tools and the props of a host page, `goToCollaborator`, `createContainerFromText`, `elementStats`, and the experimental `COMPLEX_BINDINGS`.
 
