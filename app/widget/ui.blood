@@ -346,6 +346,10 @@ pub struct TextStyle {
     pub ink: raster.Color = CLEAR
     /// Breaks into lines at the width it gets.
     pub wrap: bool = false
+    /// Breaks within words too, to fill every line.
+    pub wrap_anywhere: bool = false
+    /// The bytes of the text that are bold.
+    pub bold: Span = Span {}
     /// Ends in an ellipsis when it is too long, and gives up space in a row.
     pub ellipsis: bool = false
     pub align: Align = .Start
@@ -362,14 +366,14 @@ pub struct TextStyle {
 pub fn Ui.text(mut ui: Ui, words: str, t: TextStyle = TextStyle {}) {
     let id = ui.make_id("")
     let span = ui.say(words)
-    let overflow: Overflow = if t.wrap { .Wrap } else if t.ellipsis { .Ellipsis } else { .Clip }
-    let kind = Type { size: t.size, weight: t.weight, line: t.line, spacing: t.spacing, family: t.family }
+    let overflow: Overflow = if t.wrap_anywhere { .WrapAnywhere } else if t.wrap { .Wrap } else if t.ellipsis { .Ellipsis } else { .Clip }
+    let kind = Type { size: t.size, weight: t.weight, line: t.line, spacing: t.spacing, family: t.family, bold: t.bold }
     let flow = Flow {
         w: t.w
         min_w: t.min_w
         max_w: t.max_w
         grow: t.grow
-        is_shrinkable: t.wrap || t.ellipsis
+        is_shrinkable: !(overflow is .Clip)
         pin: t.pin
     }
     let what: What = .Text { words: span, kind, overflow, align: t.align }
@@ -500,4 +504,16 @@ fn Ui.is_alike(ui: Ui, now: Node, old: Node) -> bool {
 pub fn Ui.rect(ui: Ui, id: u64) -> Option<geo.Bounds> {
     let at = (if ui.is_settled { ui.ids.get(id) } else { ui.old_ids.get(id) })?
     .Some(ui.places[at.to_u64()].rect())
+}
+
+/// Whether a text described with `ellipsis` was too long for its room the last time.
+pub fn Ui.is_cut(ui: Ui, id: u64) -> bool {
+    let i = (if ui.is_settled { ui.ids.get(id) } else { ui.old_ids.get(id) }) ?? return false
+    let i = i.to_u64()
+    let node = if ui.is_settled { ui.nodes[i] } else { ui.old_nodes[i] }
+    let .Text { words, .. } = node.what else { return false }
+    let at = ui.places[i].text
+    if at == NOBODY || at.to_u64() >= ui.shapes.blocks.len() { return false }
+    let lines = ui.shapes.blocks[at.to_u64()].lines
+    !lines.is_empty() && lines[lines.len() - 1].to < (words.to - words.from).to_u64()
 }

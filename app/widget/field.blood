@@ -39,6 +39,7 @@ struct Field {
     offset: f64 = 0.0
     lines: Vec<SetLine> = []
     hint: Vec<SetLine> = []
+    hint_size: f64 = 0.0
     setting: Setting = Setting { family: 10, size: 14.0, weight: .Regular, line: 18.0, spacing: 0.0 }
     laid: u64 = 0
     /// Since when the caret has been still, to blink from.
@@ -53,6 +54,8 @@ pub struct FieldStyle {
     /// Shown while it is empty.
     pub placeholder: str = ""
     pub placeholder_ink: raster.Color = CLEAR
+    /// 0 for the size of the text.
+    pub placeholder_size: f64 = 0.0
     pub size: f64 = 14.0
     pub weight: typeface.Weight = .Regular
     pub line: f64 = 0.0
@@ -105,6 +108,7 @@ pub fn Ui.field(mut ui: Ui, name: str, mut value: str, f: FieldStyle = FieldStyl
     ui.fields[k].is_area = f.area
     ui.fields[k].selects_all = f.select_all || f.readonly
     ui.fields[k].is_readonly = f.readonly
+    ui.fields[k].hint_size = f.placeholder_size
     let is_changed = ui.fields[k].has_changed
     if is_changed {
         ui.fields[k].has_changed = false
@@ -224,8 +228,10 @@ fn Field.lay(mut f: Field, mut fonts: typeface.Fonts, hint: str, width: f64) {
     if key == f.laid { return }
     f.laid = key
     f.lines = set_lines(mut fonts, text, f.setting, f.is_area, width)
-    f.hint = if hint.is_empty() { [] } else { set_lines(mut fonts, hint, f.setting, f.is_area, width) }
+    f.hint = if hint.is_empty() { [] } else { set_lines(mut fonts, hint, f.hint_setting(), f.is_area, width) }
 }
+
+priv fn Field.hint_setting(f: Field) -> Setting { if f.hint_size > 0.0 { Setting { size: f.hint_size, ..f.setting } } else { f.setting } }
 
 priv fn set_lines(mut fonts: typeface.Fonts, text: str, set: Setting, is_area: bool, width: f64) -> Vec<SetLine> {
     if is_area { wrap_lines(mut fonts, text, set, width) } else { [set_line(mut fonts, text, 0, text.len(), set)] }
@@ -336,7 +342,8 @@ fn Ui.paint_field(
         for n in 0..f.hint.len() {
             let free = area.x2 - area.x1 - f.hint[n].layout.width
             let x = area.x1 + (if free > 0.0 { ui.lead_in(node.flow.align, free, "") } else { 0.0 })
-            ui.paint_line(mut list, f.hint[n].layout, set, x, ui.snap(start.y + n.to_f64() * set.line + up), hint_ink, mut fonts, mut images)
+            let set = f.hint_setting()
+            ui.paint_line(mut list, f.hint[n].layout, set, x, ui.snap(start.y + n.to_f64() * set.line + baseline(set)), hint_ink, mut fonts, mut images)
         }
     } else {
         let (low, high) = if f.preedit is .Some(p) { (from + char_offset(p.text, p.cursor), from + char_offset(p.text, p.cursor + p.selected)) } else { f.range() }

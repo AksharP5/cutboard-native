@@ -1,0 +1,190 @@
+/// Finding text on the canvas, in the sidebar. Port of what `components/SearchMenu.tsx` shows; `editor` does the
+/// finding.
+namespace chrome
+
+pub struct SearchPanel {
+    priv field: u64 = 0
+    /// How tall each result turned out, 0 for those that were not seen yet.
+    priv heights: Vec<f64> = []
+    /// The result that was scrolled into view.
+    priv revealed: Option<u64> = .None
+    /// What `heights` are of.
+    priv seen: u64 = 0
+}
+
+/// A result of one line, and the space between two.
+priv const RESULT_HEIGHT: f64 = 40.0
+priv const RESULT_GAP: f64 = 2.0
+priv const GROUP_TITLE: f64 = 24.0
+
+fn describe_search(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui, is_new: bool) {
+    let query = e.search.query.clone()
+    let name = p.t("search.placeholder")
+    let change: Option<editor.SearchInput> = .None
+    ui.column(w: .Fill, grow: 1.0, shrink: true) { ui =>
+        ui.row(w: .Fill, pad: widget.Pad { l: 12.0, r: 12.0, t: 8.0 }) { ui =>
+            let reply = ui.text_field(name, mut query, icon: .Some(widget.Icon.Search), placeholder: name.clone(), placeholder_size: 14.4, is_soft: true)
+            p.sidebar.search.field = reply.id
+            if reply.changed { change = .Some(.Query(query.clone())) }
+            if is_new {
+                ui.set_focus(reply.id, true)
+                ui.select_field(reply.id)
+            }
+        }
+        let results = e.search.results.len()
+        if results == 0 {
+            ui.row(w: .Fill, justify: .Center, pad: widget.Pad { t: 24.0 }) { ui =>
+                if e.search.found_nothing() { ui.text(p.t("search.noMatch"), size: 12.8, line: 17.0) }
+            }
+            return
+        }
+        ui.row(w: .Fill, pad: widget.Pad { l: 20.0, r: 20.0, t: 8.0, b: 4.0 }) { ui =>
+            let count = "$results ${p.t(if results == 1 { "search.singleResult" } else { "search.multipleResults" })}"
+            ui.text(if e.search.focused() is .Some(i) { "${i + 1} / $count" } else { count }, size: 12.8, line: 17.0, grow: 1.0)
+            if result_step(mut ui, p.t("app.nextResult"), widget.Icon.CollapseDown) { change = .Some(.Next) }
+            ui.block(w: .Px(4.0))
+            if result_step(mut ui, p.t("app.previousResult"), widget.Icon.Up) { change = .Some(.Previous) }
+        }
+        if describe_results(mut p, e, mut ui) is .Some(i) { change = .Some(.Focus(i)) }
+    }
+    if change is .Some(input) { p.requests.append_move(e.handle(.Search(input), p.now)) }
+}
+
+priv fn result_step(mut ui: widget.Ui, name: str, icon: widget.Icon) -> bool {
+    let t = ui.theme
+    let base = widget.Look { fill: t.island_bg, ink: t.on_surface }
+    let look = widget.Style { base, hover: .Some(widget.Look { ink: t.text_primary, ..base }), press: .Some(widget.Look { fill: t.surface_high, ..base }), focus: .Some(widget.Look { ring: t.brand_hover, ring_width: 1.0, ..base }), radii: raster.Radii.all(8.0) }
+    let is_clicked = ui.control(widget.Box { name: name.clone(), w: .Px(36.0), h: .Px(36.0), justify: .Center, style: .Some(look) }, widget.Control {}, { ui => ui.icon(icon) })
+    ui.tooltip(name, delay: TITLE_DELAY)
+    is_clicked
+}
+
+/// The results in view. Returns the one that was clicked.
+priv fn describe_results(mut p: Parts, e: editor.Editor, mut ui: widget.Ui) -> Option<u64> {
+    let results = e.search.results
+    let s = std.mem.take(mut p.sidebar.search)
+    let seen = e.search.query.len()
+    let frames: u64 = 0
+    for r in results {
+        seen = std.hash.mix64(seen ^ std.hash.wyhash(r.element, r.before.len()))
+        if r.is_frame { frames += 1 }
+    }
+    if seen != s.seen {
+        s.seen = seen
+        s.heights = [0.0 for _ in results]
+        s.revealed = .None
+    }
+    let clicked: Option<u64> = .None
+    let list = ui.id("results")
+    let (offset, view) = ui.scroll_offset(list)
+    let current = e.search.focused()
+    if current != s.revealed && view > 0.0 {
+        s.revealed = current
+        if current is .Some(i) { ui.show_stretch(list, s.top_of(i, frames), s.top_of(i, frames) + s.height_of(i)) }
+    }
+    ui.scroll(widget.Box { key: "results", w: .Fill, grow: 1.0, shrink: true, role: .List, pad: widget.Pad.xy(12.0, 0.0) }, false) { ui =>
+        let y = 0.0
+        for (from, to) in [(0, frames), (frames, results.len())] {
+            if from == to { continue }
+            if from > 0 {
+                ui.block(w: .Fill, h: .Px(22.0))
+                y += 22.0
+            }
+            ui.row(w: .Fill, h: .Px(GROUP_TITLE), pad: widget.Pad { b: 6.0 }, gap: 8.0) { ui =>
+                ui.icon(if from < frames { widget.Icon.FrameTool } else { widget.Icon.Text }, size: 14.0)
+                ui.text(p.t(if from < frames { "search.frames" } else { "search.texts" }), size: 14.0, weight: .Bold, line: 18.0, role: .Heading)
+            }
+            y += GROUP_TITLE
+            let skipped = 0.0
+            for i in from..to {
+                let h = s.height_of(i) + RESULT_GAP
+                let is_near = y + h > offset - 200.0 && y < offset + view + 200.0
+                y += h
+                if !is_near {
+                    skipped += h
+                    continue
+                }
+                if skipped > 0.0 {
+                    ui.block(h: .Px(skipped))
+                    skipped = 0.0
+                }
+                if describe_result(mut ui, results[i], i, current == .Some(i)) { clicked = .Some(i) }
+                if ui.rect(ui.last()) is .Some(r) {
+                    let real = r.y2 - r.y1
+                    if real > 0.0 && real != s.heights[i] {
+                        s.heights[i] = real
+                        ui.invalidate()
+                    }
+                }
+                ui.block(h: .Px(RESULT_GAP))
+            }
+            if skipped > 0.0 { ui.block(h: .Px(skipped)) }
+        }
+    }
+    p.sidebar.search = move s
+    clicked
+}
+
+priv fn SearchPanel.height_of(s: SearchPanel, i: u64) -> f64 { if s.heights[i] > 0.0 { s.heights[i] } else { RESULT_HEIGHT } }
+
+/// Where a result starts in the list.
+priv fn SearchPanel.top_of(s: SearchPanel, i: u64, frames: u64) -> f64 {
+    let y = GROUP_TITLE
+    if i >= frames && frames > 0 { y += 22.0 + GROUP_TITLE }
+    for k in 0..i { y += s.height_of(k) + RESULT_GAP }
+    y
+}
+
+priv fn describe_result(mut ui: widget.Ui, r: editor.SearchResult, i: u64, is_current: bool) -> bool {
+    let t = ui.theme
+    let lead = if r.more_before { "..." } else { "" }
+    let before = one_line("$lead${r.before}")
+    let matched = one_line(r.matched)
+    let tail = if r.more_after { "..." } else { "" }
+    let words = "$before$matched${one_line(r.after)}$tail"
+    let base = widget.Look { fill: if is_current { t.surface_high } else { CLEAR } }
+    let over = widget.Look { fill: t.surface_high }
+    let look = widget.Style { base, hover: .Some(over), press: .Some(widget.Look { border: t.primary, ..over }), radii: raster.Radii.all(6.0), border_width: 1.0 }
+    let b = widget.Box { key: "result $i", name: words.clone(), role: .ListItem, w: .Fill, min_h: RESULT_HEIGHT, pad: widget.Pad.xy(12.0, 4.0), style: .Some(look) }
+    ui.control(b, widget.Control { focus: false, checked: .Some(is_current) }) { ui =>
+        ui.stack(w: .Fill, max_h: 48.0, clip: true) { ui =>
+            let bold = widget.Span { from: before.len().to_u32(), to: (before.len() + matched.len()).to_u32() }
+            ui.text(words, size: 16.0, line: 24.0, w: .Fill, wrap_anywhere: true, bold: bold, is_hidden: true)
+        }
+    }
+}
+
+/// White space as a page shows it.
+priv fn one_line(text: str) -> str { text.replace("\r", "").replace("\n", " ").replace("\t", " ") }
+
+/// The keys of the search. They work wherever the keyboard is.
+priv fn Chrome.search_key(mut c: Chrome, mut e: editor.Editor, k: editor.Key) -> bool {
+    let is_inside = c.ui.is_focused_inside(c.parts.sidebar.id)
+    let has_results = !e.search.results.is_empty()
+    let step: Option<editor.SearchInput> = match k.key {
+        "Enter" | "ArrowDown" => .Some(.Next)
+        "ArrowUp" => .Some(.Previous)
+        _ => .None
+    }
+    if step is .Some(input) {
+        // Enter on a button of the panel presses that.
+        if !is_inside || !has_results || k.key == "Enter" && !c.ui.is_typing() { return false }
+        let asked = e.handle(.Search(input), c.parts.now)
+        c.keep(move asked)
+        c.is_behind = true
+        return true
+    }
+    if k.key != "Escape" { return false }
+    c.close_sidebar(mut e)
+    if is_inside { c.ui.set_focus(0, false) }
+    true
+}
+
+/// The search was asked for while it is open.
+fn Chrome.focus_search(mut c: Chrome) {
+    let field = c.parts.sidebar.search.field
+    if field == 0 { return }
+    c.ui.set_focus(field, true)
+    c.ui.select_field(field)
+    c.is_behind = true
+}
