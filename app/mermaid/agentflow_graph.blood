@@ -1,0 +1,171 @@
+/// Resolves a parsed agentflow into the nodes and edges that are drawn: membership of flows, collapsed flows, shapes reduced to the ones
+/// agentflows have, class styles, and what each node is. Port of Pele's `diagrams/agentflow/graph.ts` and `colorSlots.ts`.
+namespace mermaid
+
+/// The colors of the series: one for each kind of node, the last for all containers.
+priv fn kind_slot(kind: str) -> i64 {
+    match kind {
+        "tool" => 0
+        "decision" => 2
+        "input" => 3
+        "refdoc" => 4
+        "connector" => 5
+        "action" => 6
+        _ => 1
+    }
+}
+const CONTAINER_SLOT: i64 = 7
+
+priv fn vertex_kind(shape: str) -> str {
+    match shape {
+        "subroutine" | "subprocess" | "subproc" | "framed-rectangle" | "tool" => "tool"
+        "action" | "hexagon" | "hex" => "action"
+        "input" | "lean-right" | "lean_right" => "input"
+        "refdoc" | "lin-doc" | "lined-document" => "refdoc"
+        "decision" | "diamond" => "decision"
+        _ => "task"
+    }
+}
+
+/// The shape an agentflow draws for a vertex.
+priv fn agent_drawn_shape(shape: str) -> str {
+    let s = agent_shape(shape)
+    if s is "subroutine" | "subprocess" | "subproc" | "framed-rectangle" | "lean-right" | "diamond" | "lin-doc" | "lined-document" | "hexagon" | "hex" | "connector" | "collapsedGroup" { s } else { "roundedRect" }
+}
+
+/// Everything inside a collapsed flow, with the outermost collapsed flow it stands for. Flows are walked in the order they closed, and a walk stops
+/// at what an earlier one reached, whose owner is followed afterwards.
+priv fn collapsed_owners(db: FlowDb) -> Map<str, str> {
+    let owner: Map<str, str> = Map.new()
+    let hidden: Vec<str> = []
+    let walked: Set<str> = Set.new()
+    for sg in db.subgraphs {
+        if !is_collapsed(db, sg.id) || owner.contains(sg.id) { continue }
+        let pending: Vec<str> = [sg.id.clone()]
+        while pending.len() > 0 {
+            let .Some(k) = db.subgraph(pending.pop() ?? "") else { continue }
+            for child in db.subgraphs[k].nodes {
+                if child == sg.id || owner.contains(child) { continue }
+                owner.insert(child.clone(), sg.id.clone())
+                hidden.push(child.clone())
+                if !walked.contains(child) { pending.push(child.clone()) }
+            }
+        }
+        walked.insert(sg.id.clone())
+    }
+    let out: Map<str, str> = Map.new()
+    for id in hidden {
+        let top = owner.lookup(id) ?? ""
+        while owner.lookup(top) is .Some(up) { top = up.clone() }
+        out.insert(id.clone(), top)
+    }
+    out
+}
+
+/// The flow around each member. Two flows can each name the other: the nesting that would close the loop is dropped.
+priv fn agent_parents(db: FlowDb, hidden: Map<str, str>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for back in 0..db.subgraphs.len() {
+        let i = db.subgraphs.len() - 1 - back
+        let sg = db.subgraphs[i].clone()
+        if hidden.contains(sg.id) { continue }
+        for id in sg.nodes {
+            // Only a flow handled earlier can already be above this one.
+            if db.subgraph(id) is .Some(k) {
+                if k >= i && is_above(out, id, sg.id, db.subgraphs.len()) { continue }
+            }
+            out.insert(id.clone(), sg.id.clone())
+        }
+    }
+    out
+}
+
+/// Whether `id` is `from` or a flow around it.
+priv fn is_above(parents: Map<str, str>, id: str, from: str, most: u64) -> bool {
+    let current = from[..].clone()
+    for _ in 0..most + 1 {
+        if current == id { return true }
+        let .Some(up) = parents.lookup(current) else { return false }
+        current = up.clone()
+    }
+    false
+}
+
+fn build_agent_graph(db: FlowDb, default_curve: str) -> FlowGraph {
+    let out = FlowGraph {}
+    let hidden = collapsed_owners(db)
+    let parent_of = agent_parents(db, hidden)
+    let by_id: Map<str, u64> = Map.new()
+    for back in 0..db.subgraphs.len() {
+        let sg = db.subgraphs[db.subgraphs.len() - 1 - back].clone()
+        if hidden.contains(sg.id) { continue }
+        let collapsed = is_collapsed(db, sg.id)
+        by_id.insert(sg.id.clone(), out.nodes.len())
+        out.nodes.push(GraphNode {
+            id: sg.id.clone()
+            label: sg.title.clone()
+            label_type: sg.label_type
+            parent: parent_of.lookup(sg.id) ?? ""
+            styles: compiled(db, sg.classes)
+            classes: join(sg.classes, " ")
+            shape: if collapsed { "collapsedGroup" } else { "rect" }
+            dir: sg.dir.clone()
+            is_group: !collapsed
+        })
+    }
+    for node in db.nodes {
+        if hidden.contains(node.id) { continue }
+        if by_id.lookup(node.id) is .Some(k) {
+            let styles = compiled(db, node.classes)
+            for s in node.styles { styles.push(s.clone()) }
+            out.nodes[k].styles = styles
+            out.nodes[k].classes = join(node.classes, " ")
+            continue
+        }
+        let styles = compiled(db, ["default", "node"])
+        for s in compiled(db, node.classes) { styles.push(s.clone()) }
+        for s in node.styles { styles.push(s.clone()) }
+        out.nodes.push(GraphNode {
+            id: node.id.clone()
+            label: node.text.clone()
+            label_type: node.label_type
+            parent: parent_of.lookup(node.id) ?? ""
+            styles
+            classes: "default ${join(node.classes, " ")}"
+            link: node.link.clone()
+            link_target: node.link_target.clone()
+            tooltip: db.tooltips.lookup(node.id) ?? ""
+            shape: agent_drawn_shape(node.shape)
+            kind: if db.connectors.contains(node.id) { "connector" } else { vertex_kind(node.shape) }
+        })
+    }
+    for i in 0..db.edges.len() {
+        let raw = db.edges[i].clone()
+        let start = hidden.lookup(raw.start) ?? raw.start.clone()
+        let end = hidden.lookup(raw.end) ?? raw.end.clone()
+        // An edge between two things inside one collapsed flow has nothing left to connect.
+        if start == end && raw.start != raw.end { continue }
+        let styles = compiled(db, raw.classes)
+        for s in db.default_edge_style { styles.push(s.clone()) }
+        for s in raw.style { styles.push(s.clone()) }
+        let curve = if !raw.curve.is_empty() { raw.curve.clone() } else if !db.default_curve.is_empty() { db.default_curve.clone() } else { default_curve[..].clone() }
+        out.edges.push(GraphEdge {
+            id: if raw.id.is_empty() { "L_${start}_${end}_$i" } else { raw.id.clone() }
+            start
+            end
+            label: raw.text.clone()
+            label_type: raw.label_type
+            stroke: raw.stroke.clone()
+            minlen: raw.length
+            start_marker: "none"
+            end_marker: match raw.arrow {
+                "arrow_open" => "none"
+                "arrow_cross" => "arrow_cross"
+                _ => "arrow_point"
+            }
+            styles
+            curve
+        })
+    }
+    out
+}

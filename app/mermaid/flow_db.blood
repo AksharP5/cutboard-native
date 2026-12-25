@@ -72,6 +72,10 @@ pub struct FlowDb {
     priv edge_at: Map<str, u64> = Map.new()
     priv subgraph_at: Map<str, u64> = Map.new()
     priv members: Set<str> = Set.new()
+    /// Whether the text is an agentflow; its connectors, which are nodes as well, and the nodes that no flow holds.
+    agent: bool = false
+    connectors: Set<str> = Set.new()
+    global_nodes: Set<str> = Set.new()
     priv pairs: Map<str, u64> = Map.new()
     priv sub_count: u64 = 0
     priv inherit_dir: bool = false
@@ -189,6 +193,8 @@ fn FlowDb.add_vertex(mut db: FlowDb, id: str, text: Option<FlowText> = .None, sh
         if doc.has("curve") { db.edges[k].curve = if doc.get("curve").truthy() { doc.get("curve").show() } else { "" } }
         return
     }
+    // Mermaid reserves this id and creates no node for it.
+    if db.agent && id == "connectors" { return }
     let k: u64 = 0
     if db.node_at.lookup(id) is .Some(found) {
         k = found
@@ -390,10 +396,12 @@ fn FlowDb.add_subgraph(mut db: FlowDb, id_text: Option<FlowText>, list: [DocItem
     db.sub_count += 1
     // A node belongs to the first subgraph that lists it, and a subgraph never contains itself.
     let own: Vec<str> = []
-    for n in nodes { if !db.members.contains(n) && n != id { own.push(n.clone()) } }
+    for n in nodes { if !db.members.contains(n) && n != id && !db.global_nodes.contains(n) { own.push(n.clone()) } }
     for n in own { db.members.insert(n.clone()) }
     if db.subgraph_at.lookup(id) is .Some(k) {
         for n in own { db.subgraphs[k].nodes.push(n.clone()) }
+        if db.agent && !is_blank_text(title) { db.subgraphs[k].title = trim(title) }
+        if db.agent && !dir.is_empty() { db.subgraphs[k].dir = dir }
     } else {
         db.subgraph_at.insert(id.clone(), db.subgraphs.len())
         db.subgraphs.push(FlowSubgraph { id: id.clone(), nodes: move own, title: trim(title), dir, label_type })

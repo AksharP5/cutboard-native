@@ -8,7 +8,7 @@ enum FlowToken {
     DirectionBt, DirectionRl, DirectionLr, DirectionTd, LinkId, Num, Brkt, StyleSeparator, Colon, Amp, Semi, Comma, Mult, Link, StartLink
     EdgeText, EllipseEnd, Text, EllipseStart, StadiumEnd, StadiumStart, SubroutineEnd, SubroutineStart, VertexWithPropsStart, TagEnd
     CylinderEnd, CylinderStart, DoubleCircleEnd, DoubleCircleStart, TrapEnd, InvTrapEnd, TrapStart, InvTrapStart, TagStart, Up, Sep, Down
-    NodeString, Minus, UnicodeText, Pipe, Pe, Ps, Sqe, Sqs, DiamondStop, DiamondStart, Newline, Space, Eof
+    NodeString, Minus, UnicodeText, Pipe, Pe, Ps, Sqe, Sqs, DiamondStop, DiamondStart, Newline, Space, Eof, Flow, Connector, Global, Comment
 }
 
 /// The name Mermaid's grammar gives the token, as its messages show it.
@@ -91,6 +91,10 @@ fn FlowToken.name(t: FlowToken) -> str {
         .Newline => "NEWLINE"
         .Space => "SPACE"
         .Eof => "EOF"
+        .Flow => "flow"
+        .Connector => "connector"
+        .Global => "global"
+        .Comment => "COMMENT"
     }
 }
 
@@ -105,6 +109,8 @@ enum FlowState {
 struct FlowTokens { kinds: Vec<FlowToken> = [], texts: Vec<str> = [], starts: Vec<u64> = [] }
 
 struct FlowLexer {
+    /// Whether the text is an agentflow.
+    agent: bool = false
     out: FlowTokens = FlowTokens {}
     stack: Vec<FlowState> = []
     state: FlowState = .Initial
@@ -672,13 +678,17 @@ fn FlowLexer.step(mut l: FlowLexer, src: str, c: u8) -> bool {
 }
 
 priv fn flow_tokens(src: str) -> FlowTokens {
-    let l = FlowLexer {
+    read_flow_tokens(src, FlowLexer {
         link: rx("\\s*[xo<]?--+[-xo>]\\s*"), start_link: rx("\\s*[xo<]?--\\s*"), thick_link: rx("\\s*[xo<]?==+[=xo>]\\s*"),
         thick_start: rx("\\s*[xo<]?==\\s*"), dotted_link: rx("\\s*[xo<]?-?\\.+-[xo>]?\\s*"), dotted_start: rx("\\s*[xo<]?-\\.\\s*"),
         invisible_link: rx("\\s*~~~+\\s*"),
-    }
+    })
+}
+
+priv fn read_flow_tokens(src: str, move l: FlowLexer) -> FlowTokens {
     while l.p < src.len() {
-        if !l.step(src, at(src, l.p)) {
+        let c = at(src, l.p)
+        if !(if l.agent { l.agent_step(src, c) } else { l.step(src, c) }) {
             l.emit(src, .Invalid, l.p)
             return std.mem.take(mut l.out)
         }

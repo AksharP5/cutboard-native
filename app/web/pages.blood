@@ -61,6 +61,8 @@ struct Page {
     /// The placement the layer shows.
     drawn: Option<(u32, Region)> = .None
     layer: Option<platform.Layer> = .None
+    /// What an overlaid view shows.
+    frame: Option<Frame> = .None
     /// When `place` last changed.
     moved_at: f64 = 0.0
     cursor: platform.Cursor = .Default
@@ -113,7 +115,7 @@ pub fn Pages.new(move options: Options) -> Pages {
 }
 
 /// Ends every page. The cookies are safe by now.
-pub fn Pages.close(move p: Pages) needs { Native } {
+pub fn Pages.close(move p: Pages) needs { Native, platform.Sdl } {
     let Pages { views, .. } = move p
     views.close()
 }
@@ -135,6 +137,7 @@ pub fn Pages.take_requests(mut p: Pages) -> Vec<Request> { std.mem.replace(mut p
 
 /// The cursor of the page under the pointer.
 pub fn Pages.cursor(p: Pages) -> Option<platform.Cursor> {
+    if are_overlaid() { return .None }
     let .Some(number) = p.under else { return .None }
     let .Some(i) = p.find(number) else { return .None }
     .Some(p.pages[i].cursor)
@@ -142,6 +145,7 @@ pub fn Pages.cursor(p: Pages) -> Option<platform.Cursor> {
 
 /// Where the page with the keyboard types, in CSS pixels of the window: the system's input method belongs there.
 pub fn Pages.caret(p: Pages) -> Option<platform.Rect> {
+    if are_overlaid() { return .None }
     let .Some(number) = p.focus else { return .None }
     let .Some(i) = p.find(number) else { return .None }
     let at = p.pages[i].caret ?? geo.Bounds { x1: 0.0, y1: 0.0, x2: 0.0, y2: 0.0 }
@@ -159,20 +163,20 @@ pub fn Pages.next_wake(p: Pages) -> Option<f64> {
 }
 
 /// `handleIframeLikeCenterClick`: a click in the middle of an element also starts or stops its video.
-pub fn Pages.play(mut p: Pages, id: str) needs { Native } {
+pub fn Pages.play(mut p: Pages, id: str) needs { Native, platform.Sdl } {
     let .Some(i) = p.pages.find_index({ page => page.id == id }) else { return }
     p.run(i, play_script(id))
 }
 
 /// The element's "Enter fullscreen" button.
-pub fn Pages.enter_fullscreen(mut p: Pages, id: str) needs { Native } {
+pub fn Pages.enter_fullscreen(mut p: Pages, id: str) needs { Native, platform.Sdl } {
     let .Some(i) = p.pages.find_index({ page => page.id == id }) else { return }
     p.focus_page(.Some(p.pages[i].number))
     p.run(i, "cutboard.fullscreen()")
 }
 
 fn Pages.find(p: Pages, number: u32) -> Option<u64> { p.pages.find_index({ page => page.number == number }) }
-fn Pages.run(mut p: Pages, i: u64, move script: str) needs { Native } { if p.pages[i].is_open { p.views.tell(.Run { page: p.pages[i].number, script }) } }
+fn Pages.run(mut p: Pages, i: u64, move script: str) needs { Native, platform.Sdl } { if p.pages[i].is_open { p.views.tell(.Run { page: p.pages[i].number, script }) } }
 
 /// Follows the drawing: opens pages that come into view, moves the ones there are and closes those whose element is gone. `covered` are the parts of the window that the interface is on.
 pub fn Pages.update(
@@ -249,6 +253,7 @@ fn Pages.follow(mut p: Pages, app: platform.App, mut window: platform.Window, e:
     if !p.pages[i].is_open { p.open_page(app, window, i, now) }
     if p.trouble.is_some() { return }
     p.look(i)
+    if are_overlaid() { return p.lay(i) }
     p.aim(i, now)
     p.draw(i)
 }
@@ -271,7 +276,7 @@ fn Pages.open_page(mut p: Pages, app: platform.App, window: platform.Window, i: 
 }
 
 /// Tells the page's document who has the pointer and what to say over the page.
-fn Pages.look(mut p: Pages, i: u64) needs { Native } {
+fn Pages.look(mut p: Pages, i: u64) needs { Native, platform.Sdl } {
     let look = (p.pages[i].place.is_active, p.pages[i].place.is_hovered, p.pages[i].content.is_generating)
     if look == p.pages[i].look { return }
     p.pages[i].look = look
@@ -294,13 +299,14 @@ fn Pages.wanted(p: Pages, page: Page, margin: f64) -> Option<Region> {
 
 /// Whether the picture is not yet the sharp one of where the page is now.
 fn Pages.is_unsettled(p: Pages, page: Page) -> bool {
+    if are_overlaid() { return false }
     let .Some(sent) = page.sent else { return true }
     if page.is_fullscreen { return false }
     !sent.is_sharp(page.place, p.metrics.scale) || !page.sent_place.is_same_size(page.place)
 }
 
 /// Asks for a new picture when the canvas has come to rest, or at once when the old one doesn't do.
-fn Pages.aim(mut p: Pages, i: u64, now: f64) needs { Native } {
+fn Pages.aim(mut p: Pages, i: u64, now: f64) needs { Native, platform.Sdl } {
     let page = p.pages[i]
     let number = page.number
     let needed = p.wanted(page, 0.0)
@@ -330,7 +336,37 @@ fn Pages.aim(mut p: Pages, i: u64, now: f64) needs { Native } {
     p.views.tell(.Size { page: number, n, width: part.w, height: part.h, density: scale })
     let x = (part.phase_x - part.x.to_f64()) / scale
     let y = (part.phase_y - part.y.to_f64()) / scale
-    p.run(i, place_script(n, place, viewport_scale(p.pages[i].content.is_video, place.zoom), x, y, part.w.to_f64() / scale, part.h.to_f64() / scale))
+    p.run(i, place_script(n, place, 0.0, 1.0, viewport_scale(p.pages[i].content.is_video, place.zoom), x, y, part.w.to_f64() / scale, part.h.to_f64() / scale))
+}
+
+/// Moves an overlaid view with the canvas, and lays its document out again when it no longer has what the window shows or looks different.
+fn Pages.lay(mut p: Pages, i: u64) needs { Native, platform.Sdl } {
+    let number = p.pages[i].number
+    let place = p.pages[i].place
+    let density = p.metrics.scale
+    let width = p.metrics.pixel_width.to_f64()
+    let height = p.metrics.pixel_height.to_f64()
+    let needed: Option<Frame> = if place.is_visible || p.pages[i].is_fullscreen { frame_of(place, density, width, height, 0.0) } else { .None }
+    if needed.is_some() != p.pages[i].is_shown {
+        p.pages[i].is_shown = needed.is_some()
+        p.views.tell(.Show { page: number, is_shown: needed.is_some() })
+    }
+    let .Some(need) = needed else { return }
+    if p.pages[i].is_fullscreen { return p.views.put(number, whole_window(p.metrics), density, p.metrics.height) }
+    let last = p.pages[i].sent_place
+    let is_same = place.is_same_size(last) && place.zoom == last.zoom && place.angle == last.angle && place.opacity == last.opacity
+    let does = if p.pages[i].frame is .Some(shown) { is_same && shown.does(need) } else { false }
+    if !does {
+        let frame = frame_of(place, density, width, height, MARGIN) ?? need
+        p.pages[i].frame = .Some(frame)
+        p.pages[i].sent_place = place
+        p.pages[i].drawn = .Some((0, Region { x: 0, y: 0, w: frame.w, h: frame.h, scale: 1.0, phase_x: 0.0, phase_y: 0.0 }))
+        let x = (frame.phase_x - frame.x.to_f64()) / density
+        let y = (frame.phase_y - frame.y.to_f64()) / density
+        let view = (frame.w.to_f64() / density, frame.h.to_f64() / density)
+        p.run(i, place_script(1, place, place.angle, place.opacity, viewport_scale(p.pages[i].content.is_video, place.zoom), x, y, view.0, view.1))
+    }
+    if p.pages[i].frame is .Some(frame) { p.views.put(number, frame.put(place, density, p.covered), density, p.metrics.height) }
 }
 
 /// Puts the page's picture where the element is now.
@@ -354,7 +390,7 @@ fn Pages.free_slot(p: Pages) -> u32 {
     slot
 }
 
-fn Pages.close_page(mut p: Pages, i: u64) needs { Native } {
+fn Pages.close_page(mut p: Pages, i: u64) needs { Native, platform.Sdl } {
     let page = p.pages.remove(i) ?? return
     if page.is_open { p.views.tell(.Close { page: page.number }) }
     if page.layer is .Some(layer) { p.spare.push(layer) }
@@ -364,7 +400,7 @@ fn Pages.close_page(mut p: Pages, i: u64) needs { Native } {
 }
 
 /// Ends the web views but keeps the pages, which open again when they are next in view.
-fn Pages.stop(mut p: Pages) needs { Native } {
+fn Pages.stop(mut p: Pages) needs { Native, platform.Sdl } {
     p.is_open = false
     p.idle_since = .None
     std.mem.replace(mut p.views, Views.none()).close()
@@ -377,10 +413,11 @@ fn Pages.stop(mut p: Pages) needs { Native } {
         page.is_fullscreen = false
         page.sent = .None
         page.drawn = .None
+        page.frame = .None
     }
 }
 
-fn Pages.give_up(mut p: Pages, reason: str) needs { Native } {
+fn Pages.give_up(mut p: Pages, reason: str) needs { Native, platform.Sdl } {
     p.stop()
     p.trouble = .Some(reason.clone())
     p.draws.clear()
@@ -430,11 +467,19 @@ fn Pages.learn(mut p: Pages, mut app: platform.App, mut window: platform.Window,
         }
         .Fullscreen { page, is_on } => {
             let .Some(i) = p.find(page) else { return }
-            if p.pages[i].is_fullscreen == is_on { return }
+            if !is_on { p.requests.push(.Deactivate) }
+            // macOS gives the page a screen of its own.
+            if std.os.target() is .MacOs { return }
             p.pages[i].is_fullscreen = is_on
             // The next picture must be made for the other shape.
             p.pages[i].sent = .None
-            if !is_on { p.requests.push(.Deactivate) }
+        }
+        .Pressed { page } => p.focus = .Some(page)
+        .Escaped { page } => {
+            let .Some(i) = p.find(page) else { return }
+            if p.pages[i].is_fullscreen { return }
+            p.focus_page(.None)
+            p.requests.push(.Deactivate)
         }
         .Menu { page, is_on } => { if p.find(page) is .Some(i) { p.pages[i].has_menu = is_on } }
         .Crashed { page } => {
@@ -446,6 +491,7 @@ fn Pages.learn(mut p: Pages, mut app: platform.App, mut window: platform.Window,
             p.pages[i].is_fullscreen = false
             p.pages[i].sent = .None
             p.pages[i].drawn = .None
+            p.pages[i].frame = .None
             if p.focus == .Some(page) { p.focus = .None }
         }
     }

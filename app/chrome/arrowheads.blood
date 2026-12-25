@@ -42,22 +42,27 @@ priv fn icon_of(h: Head, end: editor.LineEnd, is_rtl: bool) -> widget.Icon { if 
 fn Styles.arrowheads(s: Styles, mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
     let legend = p.t("labels.arrowheads")
     fieldset(mut ui, legend) { ui => s.list(mut ui, .Group, legend) { ui =>
-        head_picker(mut p, mut e, mut ui, .Start, s.values.start_arrowhead)
-        head_picker(mut p, mut e, mut ui, .End, s.values.end_arrowhead)
+        s.head_picker(mut p, mut e, mut ui, .Start, s.values.start_arrowhead)
+        s.head_picker(mut p, mut e, mut ui, .End, s.values.end_arrowhead)
     } }
 }
 
-priv fn head_picker(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui, end: editor.LineEnd, value: Option<model.Arrowhead>) {
+priv fn Styles.head_picker(s: Styles, mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui, end: editor.LineEnd, value: Option<model.Arrowhead>) {
     let is_open = p.arrowheads.open == .Some(end)
     let name = if end is .Start { "arrowhead_start" } else { "arrowhead_end" }
     let at = head_at(value)
-    if ui.button(name, icon: .Some(icon_of(HEADS[at], end, ui.is_rtl)), is_on: .Some(is_open), opens: .Some(is_open)) {
+    let anchor: u64 = 0
+    let is_clicked = false
+    s.edged(mut ui) { ui =>
+        is_clicked = ui.button(name, icon: .Some(icon_of(HEADS[at], end, ui.is_rtl)), is_on: .Some(is_open), opens: .Some(is_open))
+        anchor = ui.last()
+    }
+    if is_clicked {
         is_open = !is_open
         p.arrowheads.open = if is_open { .Some(end) } else { .None }
         p.arrowheads.must_focus = is_open
         if at >= USUAL { p.arrowheads.shows_more = true }
     }
-    let anchor = ui.last()
     let t = ui.theme
     let look = widget.Style { base: widget.Look { fill: t.popup_bg }, radii: raster.Radii.all(4.0), shadow: .IslandStronger }
     let float = widget.Float { anchor, gap: 12.0, shift: 12.0, margin: 0.0, z: 4 }
