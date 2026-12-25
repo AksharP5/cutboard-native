@@ -641,6 +641,19 @@ The recorded suites in `app/editor/fixtures` compare the headless Blood editor w
 - Frame names are hit on the canvas, where upstream has HTML over it.
 - Left out: scroll bars, collaboration, custom tools and the props of a host page, `goToCollaborator`, `createContainerFromText`, `elementStats`, and the experimental `COMPLEX_BINDINGS`.
 
+## Where `app/chrome` differs on purpose
+
+The tests compare the dialogs, the sidebar and the overlays with captures of the real app at the pinned commit. These differences are deliberate:
+
+- Left out: Excalidraw+, sharing, live collaboration, signing up, everything that uses AI, publishing a library, and Help's links to websites. The Mermaid dialog therefore has upstream's title for when AI is off, where the captures have tabs.
+- The menu button has a dot while the drawing has changes that are not in its file. A web page has no file, so upstream has no sign for this.
+- A library from a link is added after a question, as upstream does, but in a dialog of the app and not of the browser. There is none if the libraries page was opened from this window.
+- The sheets of paper over a file that is being dropped stand still. Upstream moves them for as long as the file is there.
+- Code for a Mermaid diagram is set in Cascadia, reads from left to right in every language, and has undo, indentation and colors, but not the other keys of CodeMirror, such as those for comments.
+- The arrow for Enter is not in the fonts, so shortcuts say "Enter".
+
+Not compared with upstream: the interface from right to left, for which there are no captures.
+
 ## Upstream and CI acceptance plan: OPEN
 
 1. Keep the upstream submodule pristine and pinned by commit; record the old/new commit in each update PR. Run submodule initialization in clean CI. Do not use `git submodule update --remote` at ordinary app startup or install time.
