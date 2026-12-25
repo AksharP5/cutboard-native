@@ -33,6 +33,8 @@ const PATCHABLE = [
   "viewModeEnabled", "zenModeEnabled", "penMode", "penDetected", "showHints", "theme", "boxSelectionMode", "inputDevice",
   "bindingPreference", "currentItemRoundness", "currentItemBackgroundColor", "currentItemStrokeColor", "preferredSelectionTool",
   "currentItemStickynoteStrokeColor", "currentItemStickynoteBackgroundColor", "scrollConstraints", "width", "height", "offsetLeft", "offsetTop", "activeTool",
+  "currentItemArrowType", "currentItemFontFamily", "currentItemFontSize", "currentItemStrokeVariability", "currentItemTextAlign", "currentItemEndArrowhead", "currentItemFillStyle", "currentItemOpacity", "currentItemRoughness", "currentItemStartArrowhead", "currentItemStrokeStyle", "currentItemStrokeWidthKey",
+  "viewBackgroundColor",
 ] as const satisfies readonly (keyof AppState)[];
 
 const widths: Record<string, number> = existsSync(`${out}/widths.json`) ? JSON.parse(readFileSync(`${out}/widths.json`, "utf8")) : {};
@@ -98,7 +100,8 @@ const catchUp = () => {
       if (h.history.undoStack.length !== undoThen) { isLost = true; return; }
       // `CaptureUpdateAction.NEVER`: the store has taken the change in already.
       const { elements: seen } = h.app.store.snapshot;
-      const isNever = isChanged && h.elements.every(element => seen.get(element.id)?.version === element.version);
+      const versions = new Map((JSON.parse(sceneThen) as { id: string; version: number }[]).map(({ id, version }) => [id, version]));
+      const isNever = isChanged && h.elements.every(({ id, version }) => versions.get(id) === version || seen.get(id)?.version === version);
       recorder.nameAll();
       recorder.write({
         do: "set", ...(isNewTool && { tool }), ...(isNever && { never: true }), ...(isChanged && { elements: recorder.rename(JSON.parse(scene)) }), state: recorder.patch(state as Partial<AppState>),
@@ -127,8 +130,12 @@ const played = (step: { [key: string]: unknown; do: string } | null, play: () =>
     nested--;
   }
   if (isLost) return;
-  if (!step) isLost = true;
-  else recorder?.write({ ...step, ...(waited >= 16 && waited < 10_000 && { wait: waited }) });
+  if (!step) {
+    // A button that changes nothing but settings, which the next step starts with.
+    isLost = !recorder?.isAsNoted();
+    return;
+  }
+  recorder?.write({ ...step, ...(waited >= 16 && waited < 10_000 && { wait: waited }) });
   settled();
 };
 

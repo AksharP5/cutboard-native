@@ -31,7 +31,9 @@ fn set_json(n: Names, ids: Set<str>) -> str {
 }
 
 /// A variant as upstream's string literal.
-fn camel(variant: str) -> str {
+fn camel(shown: str) -> str {
+    let variant = shown.clone()
+    for part in shown.split(".") { variant = part.clone() }
     let out = ""
     for i in 0..variant.len() { out.push_byte((if i == 0 { std.text.ascii_lower(variant.byte(i)) } else { variant.byte(i) }) & 127) }
     quoted(out)
@@ -138,6 +140,37 @@ fn ids_on(n: Names, c: std.json.Cursor) -> Set<str> {
 }
 
 fn tool_named(name: str) -> model.ToolType { std.json.decode<model.ToolType>(quoted(name)) ?? .Selection }
+
+/// What `Recorder.viewport` wrote down.
+fn play_viewport(mut e: Editor, n: Names, step: std.json.Cursor) {
+    let .Some(target) = json_part(step, "target") else { return e.release_viewport() }
+    let ids: Vec<str> = []
+    let numbers: Vec<f64> = []
+    let list = target
+    while (list.next_elem() ?? .None) is .Some(item) {
+        if text_in(item) is .Some(name) { ids.push(n.id(name)) } else { numbers.push(item.as_f64() ?? 0.0) }
+    }
+    let lock: Option<ViewportLock> = .None
+    if json_part(step, "lock") is .Some(l) {
+        let overscroll = if json_part(l, "overscroll") is .Some(v) { v.as_f64() ?? 0.0 } else { DEFAULT_OVERSCROLL }
+        lock = .Some(ViewportLock { scroll: json_flag(l, "scroll"), zoom: json_flag(l, "zoom"), overscroll })
+    }
+    let animation: Option<f64> = .None
+    if json_part(step, "animation") is .Some(a) {
+        if json_part(a, "duration") is .Some(ms) { animation = .Some(ms.as_f64() ?? 0.0) } else if json_flag(step, "animation") { animation = .Some(DEFAULT_SCROLL_ANIMATION_DURATION) }
+    }
+    let offsets = model.Offsets {}
+    if json_part(step, "offsets") is .Some(o) {
+        offsets = model.Offsets { top: json_num(o, "top"), right: json_num(o, "right"), bottom: json_num(o, "bottom"), left: json_num(o, "left") }
+    }
+    e.set_viewport(SetViewport {
+        target: if text_in(target) is .Some(name) { .Id(n.id(name)) }
+            else if numbers.len() == 4 { .Area(geo.Bounds { x1: numbers[0], y1: numbers[1], x2: numbers[2], y2: numbers[3] }) }
+            else { .Elements(move ids) }
+        fit: match json_text(step, "fit") { "contain" => .Contain, "none" => .Keep, _ => .ScaleDown }
+        lock, animation, offsets
+    })
+}
 
 /// JSON with our ids in place of the names of the script.
 fn own_ids(n: Names, json: str) -> str {

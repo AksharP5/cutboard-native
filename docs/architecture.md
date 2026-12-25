@@ -110,6 +110,8 @@ The proof is the real `App`, driven in upstream's own vitest setup, against `Edi
 | `key` | `key`, `code`, `mods`, `up` for the release |
 | `tool` | `tool`, `locked` |
 | `action` | `name` |
+| `viewport` | the options of `setViewport`, with ids for elements; without a `target` it lets the viewport go |
+| `frameName` | `text` typed into the field for the name of a frame, `null` for Enter |
 | `state` | `patch`: state by upstream's names |
 | `set` | `tool`, `elements` and `state`: what a test of upstream changed without an event |
 | `wait` | nothing, only time passes |

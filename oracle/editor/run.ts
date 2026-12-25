@@ -42,9 +42,12 @@ try {
     const run = (env: Record<string, string>) => Bun.spawn(["pnpm", "exec", "vitest", "run", `packages/excalidraw/tests/${basename(out)}`], {
       cwd: app, stdout: "inherit", stderr: "inherit", env: { ...process.env, REPLAY_OUT: out, CI: "1", ...env },
     }).exited;
-    // What upstream's tests assert may fail in this setting, which is of no interest here.
-    if (isUpstream) for (let i = 0; i < tests.length; i += 2) await Promise.all(tests.slice(i, i + 2).map(test => run({ REPLAY_UPSTREAM: test })));
-    else if (await run({ REPLAY_SUITES: suites.join(",") })) throw new Error("the scripts did not play");
+    // Two at a time, and each in its own process, as one alone runs out of memory.
+    for (let i = 0; i < tests.length; i += 2) {
+      const ends = await Promise.all(tests.slice(i, i + 2).map(test => run(isUpstream ? { REPLAY_UPSTREAM: test } : { REPLAY_SUITES: test })));
+      // What upstream's tests assert may fail in this setting, which is of no interest here.
+      if (!isUpstream && ends.some(Boolean)) throw new Error("the scripts did not play");
+    }
     const missing = new Set(suites.flatMap(suite => JSON.parse(readFileSync(join(out, `${suite}.missing.json`), "utf8")) as string[]));
     if (!missing.size) break;
     console.log(`round ${round}: ${missing.size} new widths`);
