@@ -34,6 +34,9 @@ const states: Record<string, string> = {
   "drop-library": "file-drop-overlay",
 };
 
+/** Parts that are clicked without saying so. */
+const clickable = /(^| )(layer-ui__result-item|library-unit)( |$)/;
+
 const isControl = ({ tag, role }: Element) =>
   /^(button|a|input|textarea|select)$/.test(tag) || /^(button|checkbox|radio|tab|switch|textbox|menuitem)$/.test(role ?? "");
 
@@ -54,7 +57,8 @@ for (const [state, root] of Object.entries(states)) {
     if (e.cls?.includes("visually-hidden")) continue;
     if (control && e.depth <= control.depth) control = undefined;
     if (control) continue;
-    if (isControl(e)) {
+    if (clickable.test(e.cls ?? "")) entries.push(["control", "", ...e.box]);
+    else if (isControl(e)) {
       control = e;
       entries.push(["control", (e.name ?? e.text ?? "").trim(), ...e.box]);
     } else if (e.text?.trim()) entries.push(["text", e.text.trim(), ...e.box]);

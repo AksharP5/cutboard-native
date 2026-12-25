@@ -1,0 +1,104 @@
+/// Pointing the link of an element at another one, which is picked on the canvas. Port of
+/// `components/ElementLinkDialog.tsx`.
+namespace chrome
+
+pub struct ElementLinkState {
+    /// The element that gets the link, while the dialog is open.
+    priv source: str = ""
+    priv typed: str = ""
+    priv is_edited: bool = false
+    /// The link that what is selected would give.
+    priv picked: Option<str> = .None
+}
+
+priv const REMOVE_LINK: raster.Color = raster.Color { r: 0xfa, g: 0x52, b: 0x52, a: 255 }
+
+fn describe_element_link(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
+    let .Some(.ElementLinkSelector { source_element_id }) = e.state.open_dialog else {
+        if !p.element_link.source.is_empty() { p.element_link = ElementLinkState {} }
+        return
+    }
+    let source = source_element_id.clone()
+    let original = if e.scene.get(source) is .Some(x) { x.link.clone() ?? "" } else { "" }
+    let is_new = p.element_link.source != source
+    if is_new { p.element_link = ElementLinkState { source, typed: original.clone() } }
+    // Before the selection of the source is let go of, it would link to itself.
+    let picked = if is_new { .None } else { e.selected_link() }
+    if picked != p.element_link.picked {
+        p.element_link.typed = if picked is .Some(link) { model.normalize_link(link) } else { original.clone() }
+        p.element_link.picked = move picked
+    }
+    let t = ui.theme
+    let is_phone = p.device.is_phone()
+    let title = p.t("elementLink.title")
+    let edit: Option<editor.LinkEdit> = .None
+    let look = widget.Style { base: widget.Look { fill: t.island_bg, ink: t.on_surface }, radii: raster.Radii.all(10.0), shadow: .Island }
+    let margin = if is_phone { 8.0 } else { ui.metrics.margin }
+    let b = widget.Box {
+        key: "element link", w: if is_phone { .Px(ui.screen().w - 16.0) } else { .Hug }, pad: widget.Pad.all(24.0), style: .Some(look), role: .Region, name: title.clone(), is_solid: true
+        pin: .Some(widget.Pin { l: margin, t: ui.metrics.margin })
+    }
+    ui.column(b) { ui =>
+        ui.text(title, size: if is_phone { 20.0 } else { 24.0 }, weight: .Bold, line: if is_phone { 26.0 } else { 32.0 }, role: .Heading)
+        ui.block(h: .Px(8.0))
+        ui.text(p.t("elementLink.desc"), size: if is_phone { 14.0 } else { 16.0 }, line: if is_phone { 18.0 } else { 21.0 })
+        ui.block(h: .Px(if is_phone { 16.0 } else { 24.0 }))
+        ui.row(w: .Fill) { ui =>
+            ui.row(w: .Px(0.0), grow: 1.0) { ui =>
+                let r = ui.text_field(p.t("app.link"), mut p.element_link.typed)
+                if is_new {
+                    ui.set_focus(r.id, true)
+                    ui.select_field(r.id)
+                }
+                if r.changed { p.element_link.is_edited = true }
+                if r.submitted { edit = .Some(p.element_link.confirm(original)) }
+            }
+            if !original.is_empty() && !p.element_link.typed.is_empty() {
+                ui.block(w: .Px(16.0))
+                if remove_link(mut ui, p.t("buttons.remove")) {
+                    p.element_link.typed = ""
+                    p.element_link.is_edited = true
+                }
+            }
+        }
+        ui.block(h: .Px(if is_phone { 16.0 } else { 24.0 }))
+        ui.row(w: .Fill, justify: .End, gap: 10.0) { ui =>
+            if ui.button(p.t("buttons.cancel"), skin: .Action(.None)) { edit = .Some(.CancelTarget) }
+            if ui.button(p.t("buttons.confirm"), skin: .Action(.Some(.Primary))) { edit = .Some(p.element_link.confirm(original)) }
+        }
+    }
+    if edit is .Some(done) {
+        p.tell_link(mut e, done)
+        ui.set_focus(0, false)
+    }
+}
+
+/// `handleConfirm`: an empty field takes the link away only when the person emptied it.
+priv fn ElementLinkState.confirm(s: ElementLinkState, original: str) -> editor.LinkEdit {
+    let is_kept = if s.typed.is_empty() { !s.is_edited } else { s.typed == original }
+    if is_kept { .CancelTarget } else { .ConfirmTarget { link: if s.typed.is_empty() { .None } else { .Some(s.typed.clone()) } } }
+}
+
+priv fn remove_link(mut ui: widget.Ui, name: str) -> bool {
+    let base = widget.Look { ink: REMOVE_LINK }
+    let look = widget.Style { base, hover: .Some(widget.Look { fill: ui.theme.button_hover_bg, ..base }), focus: .Some(ui.theme.focus_ring(base)), radii: raster.Radii.all(8.0) }
+    let is_clicked = ui.control(widget.Box { name: name.clone(), w: .Px(32.0), h: .Px(32.0), justify: .Center, align_self: .Center, style: .Some(look) }, widget.Control {}, { ui => ui.icon(widget.Icon.Trash, size: 16.0) })
+    ui.tooltip(name, delay: TITLE_DELAY)
+    is_clicked
+}
+
+/// Enter and Escape work wherever the keyboard is.
+fn Chrome.element_link_key(mut c: Chrome, mut e: editor.Editor, event: editor.Event) -> bool {
+    let .Key(k) = event else { return false }
+    if !e.is_linking() || !k.down || k.composing || c.parts.element_link.source.is_empty() { return false }
+    let edit: editor.LinkEdit = .CancelTarget
+    if k.key == "Enter" {
+        // On a button of the dialog it presses that.
+        if c.ui.has_focus() { return false }
+        let original = if e.scene.get(c.parts.element_link.source) is .Some(x) { x.link.clone() ?? "" } else { "" }
+        edit = c.parts.element_link.confirm(original)
+    } else if k.key != "Escape" { return false }
+    c.parts.tell_link(mut e, move edit)
+    c.ui.set_focus(0, false)
+    true
+}

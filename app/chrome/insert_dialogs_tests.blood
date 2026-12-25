@@ -1,0 +1,100 @@
+/// The dialogs that put something on the canvas or point at something there: charts and links to elements.
+namespace chrome
+
+priv const TABLE: str = "Month\tSales\nJan\t10\nFeb\t24\nMar\t18"
+
+priv fn Stage.paste_table(mut s: Stage, table: str) {
+    s.point(.Move, 700.0, 450.0)
+    s.paste(table)
+    s.wait(500.0)
+    // Their colors are up to chance.
+    s.finish_pictures()
+}
+
+test "paste charts" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    for (state, table, w, h) in [("chart-paste", TABLE, 1440.0, 900.0), ("chart-paste-two", "Jan\t10\nFeb\t24", 1440.0, 900.0), ("chart-paste-phone", TABLE, 390.0, 844.0)] {
+        let s = open_page(w, h)?
+        defer s.close()
+        s.paste_table(table)
+        s.compare(state)?
+    }
+} }
+
+test "a chosen chart is on the canvas and undone at once" { provide { std.sys.Host } {
+    for (name, is_text) in [("Bar chart", false), ("Line chart", false), ("Radar chart", false), ("Plain text", true)] {
+        let s = Stage.open()?
+        defer s.close()
+        s.point(.Move, 700.0, 450.0)
+        s.paste(TABLE)
+        s.click(.Button, name)?
+        assert s.e.state.open_dialog is .None
+        let made = s.e.scene.elements.len()
+        assert (made == 1) == is_text
+        assert s.e.state.selected_element_ids.len() == made
+        s.key("z", CTRL)
+        assert !s.e.scene.elements.any({ x => !x.is_deleted })
+    }
+} }
+
+test "shuffling gives the charts other colors" { provide { std.sys.Host } {
+    let s = Stage.open()?
+    defer s.close()
+    s.paste(TABLE)
+    let before = s.c.parts.charts.seed
+    s.click(.Button, "Shuffle colors")?
+    assert s.c.parts.charts.seed != before
+    s.key("Escape")
+    assert s.e.state.open_dialog is .None
+    assert s.e.scene.elements.is_empty()
+} }
+
+/// A circle, and a rectangle whose link is being made.
+priv fn Stage.start_link(mut s: Stage) {
+    s.draw("o", 850.0, 350.0, 950.0, 450.0)
+    s.draw("r")
+    let _ = s.c.parts.run_named(mut s.e, .LinkToElement)
+    s.c.invalidate()
+    s.wait(500.0)
+}
+
+priv fn Stage.link_of(s: Stage, i: u64) -> str { s.e.scene.elements[i].link.clone() ?? "" }
+
+test "link to an element" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    let s = open_page()?
+    defer s.close()
+    s.start_link()
+    s.compare("element-link")?
+    s.click_at(850.0, 400.0)
+    s.wait(300.0)
+    s.compare("element-link-picked")?
+    let circle = s.e.scene.elements[0].id.clone()
+    s.click(.Button, "Confirm")?
+    assert !s.e.is_linking()
+    assert s.link_of(1).contains("element=$circle")
+    assert s.link_of(0) == ""
+} }
+
+test "a typed link, a cancelled one and one that is removed" { provide { std.sys.Host } {
+    let s = Stage.open()?
+    defer s.close()
+    s.start_link()
+    s.type_text("https://example.com")
+    s.key("Enter")
+    assert !s.e.is_linking()
+    assert s.link_of(1) == "https://example.com"
+    s.click_at(600.0, 400.0)
+    let _ = s.c.parts.run_named(mut s.e, .LinkToElement)
+    s.c.invalidate()
+    s.wait(100.0)
+    s.type_text("https://other.com")
+    s.key("Escape")
+    assert !s.e.is_linking()
+    assert s.link_of(1) == "https://example.com"
+    s.click_at(600.0, 400.0)
+    let _ = s.c.parts.run_named(mut s.e, .LinkToElement)
+    s.c.invalidate()
+    s.wait(100.0)
+    s.click(.Button, "Remove")?
+    s.click(.Button, "Confirm")?
+    assert s.link_of(1) == ""
+} }

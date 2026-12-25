@@ -1,0 +1,340 @@
+/// Mermaid definitions that a broken one may have been meant to be. Port of `TTDDialog/utils/mermaidAutoFix.ts`. The
+/// dialog offers the first of them that can be drawn.
+namespace chrome
+
+/// Texts to try, each once and without the one that failed.
+priv struct Fixes { of: str, found: Vec<str> = [] }
+
+priv fn Fixes.add(mut f: Fixes, fixed: str) { if !fixed.is_empty() && fixed != f.of && !f.found.contains(fixed) { f.found.push(fixed.clone()) } }
+
+priv fn Fixes.add_line(mut f: Fixes, lines: [str], at: i64, fix: (str) -> str) {
+    if at < 0 || at >= lines.len().to_i64() { return }
+    let i = at.to_u64()
+    let line = fix(lines[i])
+    if line != lines[i] { f.add(with_line(lines, i, i + 1, [line])) }
+}
+
+/// The lines with those from `from` to `to` replaced, as one text.
+priv fn with_line(lines: [str], from: u64, to: u64, others: [str]) -> str {
+    let out = lines[..from].to_vec()
+    for x in others { out.push(x.clone()) }
+    for x in lines[to..] { out.push(x.clone()) }
+    out.join("\n")
+}
+
+/// What closes a bracket that opens.
+priv fn closer_of(c: str) -> str { match c { "[" => "]", "(" => ")", "{" => "}", _ => "" } }
+
+priv fn is_closer(c: str) -> bool { c is "]" | ")" | "}" }
+
+/// The characters of a text, each as a text.
+fn letters_of(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let end = at + std.text.decode_char(text, at).len
+        out.push(text[at..end].clone())
+        at = end
+    }
+    out
+}
+
+/// `stripTrailingTokenAfterShape`
+priv fn strip_tail(line: str) -> str {
+    let shape = r#"^(.*(?:\[[^\]]*]|\([^)]*\)|\{[^}]*}|"(?:[^"]*)"|'(?:[^']*)'))"#
+    for tail in [r"([A-Za-z]+)\s*$", r"([,;:])\s*$"] {
+        if mermaid.rx("$shape$tail").find(line) is .Some(m) { return m.text(line, 1) }
+    }
+    line.clone()
+}
+
+/// `removeExtraArrowheadAfterEdgeLabel`: `-->|label|> B` to `-->|label| B`.
+priv fn strip_arrowhead(line: str) -> str { mermaid.rx(r#"(\|[^|\n]+\|)\s*>\s*(?=[A-Za-z0-9_("[{'`])"#).replace_all(line, "$$1 ") }
+
+/// `removeLastDeactivateForParticipant`, or all of them.
+priv fn without_deactivation(text: str, participant: str, all: bool) -> str {
+    let lines = lines_of(text)
+    let kept: Vec<str> = []
+    let has_removed = false
+    for back in 1..=lines.len() {
+        let line = lines[lines.len() - back]
+        if (all || !has_removed) && deactivates(line, participant) { has_removed = true } else { kept.push(line.clone()) }
+    }
+    kept.reverse()
+    if has_removed { kept.join("\n") } else { "" }
+}
+
+priv fn indent_of(line: str) -> str { if mermaid.rx(r"^\s*").find(line) is .Some(m) { m.text(line, 0) } else { "" } }
+
+/// `closeUnclosedBlocks`: closes the blocks that are not, where their indentation says or, with `at_end`, after everything.
+priv fn close_blocks(text: str, opener: str, closing: str, closer: str, at_end: bool) -> str {
+    let lines = lines_of(trim_end(text))
+    let opens = mermaid.rx(opener)
+    let closes = mermaid.rx(closing)
+    let open: Vec<u64> = []
+    for i in 0..lines.len() { if opens.test(lines[i]) { open.push(i) } else if closes.test(lines[i]) { let _ = open.pop() } }
+    if open.is_empty() { return "" }
+    // What goes before each line, and after the last.
+    let added: Vec<Vec<str>> = [[] for _ in 0..=lines.len()]
+    while open.pop() is .Some(from) {
+        let indent = indent_of(lines[from])
+        let i = from + 1
+        while !at_end && i < lines.len() && (model.js_trim(lines[i]).is_empty() || indent_of(lines[i]).len() > indent.len()) { i += 1 }
+        // Without an indented body, where the block ends is anyone's guess.
+        if at_end || i == from + 1 { i = lines.len() }
+        while i > from + 1 && model.js_trim(lines[i - 1]).is_empty() { i -= 1 }
+        added[i].push("$indent$closer")
+    }
+    let out: Vec<str> = []
+    for i in 0..=lines.len() {
+        for x in added[i] { out.push(x.clone()) }
+        if i < lines.len() { out.push(lines[i].clone()) }
+    }
+    out.join("\n")
+}
+
+/// `mapOutsideLabels`: changes a line of a flowchart, but not what is in brackets, bars or quotes.
+priv fn outside_labels(line: str, fix: (str) -> str) -> str {
+    let out = ""
+    let part = ""
+    let depth: u64 = 0
+    let in_quotes = false
+    let in_bars = false
+    for c in letters_of(line) {
+        let is_label = depth > 0 || in_quotes || in_bars
+        if c == "\"" { in_quotes = !in_quotes } else if !in_quotes && c == "|" && depth == 0 { in_bars = !in_bars } else if !in_quotes && !in_bars && closer_of(c) != "" { depth += 1 } else if !in_quotes && !in_bars && is_closer(c) { depth = depth.saturating_sub(1) }
+        if is_label || depth > 0 || in_quotes || in_bars {
+            out.push(fix(part))
+            out.push(c)
+            part = ""
+        } else { part.push(c) }
+    }
+    out.push(fix(part))
+    out
+}
+
+/// `quoteLabelsWithBrackets`: `A[Process (main)]` to `A["Process (main)"]`.
+priv fn quote_labels(line: str) -> str {
+    let rules: [(str, str); 4] = [
+        (r#"([\w-]+)\[(?![[(/\\])([^[\]"]*?[(){}][^[\]"]*?)\](?!\])"#, "$$1[\"$$2\"]")
+        (r#"([\w-]+)\{(?!\{)([^{}"]*?[()[\]][^{}"]*?)\}(?!\})"#, "$$1{\"$$2\"}")
+        (r#"([\w-]+)\((?![([])([^()"]*?[[\]{}][^()"]*?)\)(?!\))"#, "$$1(\"$$2\")")
+        (r#"([\w-]+)\((?![([])([^()"]*\([^()"]*\)[^()"]*)\)(?!\))"#, "$$1(\"$$2\")")
+    ]
+    let out = line.clone()
+    for (pattern, with) in rules { out = mermaid.rx(pattern).replace_all(out, with) }
+    out
+}
+
+/// `closeUnclosedShape`: closes a label left open before the arrow after it, or at the end of the line.
+priv fn close_shape(line: str) -> Vec<str> {
+    let open: Vec<(u64, str)> = []
+    let in_quotes = false
+    let at: u64 = 0
+    for c in letters_of(line) {
+        if c == "\"" { in_quotes = !in_quotes } else if !in_quotes && closer_of(c) != "" { open.push((at, closer_of(c))) } else if !in_quotes && is_closer(c) { let _ = open.pop() }
+        at += c.len()
+    }
+    let .Some((from, closer)) = open.pop() else { return [] }
+    let out: Vec<str> = []
+    if mermaid.rx(r"\s*(?:<?-->|<?---|<?-\.->|-\.-|<?==>|===|--[ox])").find(line, from) is .Some(m) {
+        if m.start() > from { out.push("${line[..m.start()]}$closer${line[m.start()..]}") }
+    }
+    out.push("${trim_end(line)}$closer")
+    out
+}
+
+/// `removeUnmatchedClosers`
+priv fn drop_closers(line: str) -> str {
+    let open: Vec<str> = []
+    let in_quotes = false
+    let out = ""
+    for c in letters_of(line) {
+        if c == "\"" { in_quotes = !in_quotes } else if !in_quotes && closer_of(c) != "" { open.push(closer_of(c)) } else if !in_quotes && is_closer(c) {
+            if open.is_empty() || open[open.len() - 1] != c { continue }
+            let _ = open.pop()
+        }
+        out.push(c)
+    }
+    out
+}
+
+priv fn long_arrows(text: str) -> str { mermaid.rx(r"(^|[^-<=.])->(?!>)").replace_all(text, "$$1-->") }
+
+/// `fixSingleDashArrows`: only sequence diagrams have `->`.
+priv fn fix_arrows(line: str) -> str { outside_labels(line, long_arrows) }
+
+/// `fixStateSingleDashArrows`: up to the label of the transition.
+priv fn fix_state_arrows(line: str) -> str {
+    let at = line.find(":") ?? line.len()
+    "${long_arrows(line[..at])}${line[at..]}"
+}
+
+/// `capitalizeEndNodes`: `end` closes subgraphs and can't be a node.
+priv fn capitalize_end(line: str) -> str {
+    if mermaid.rx(END_LINE).test(line) { return line.clone() }
+    outside_labels(line) { part => mermaid.rx(r"(^|[\s&;>])end(?=$|[\s&;[({]|--|==|-\.)").replace_all(part, "$$1End") }
+}
+
+/// `addSequenceMessageColon`: `Alice->>Bob hi` to `Alice->>Bob: hi`.
+priv fn colon_message(line: str) -> str {
+    mermaid.rx(r"^(\s*[^\s:]+?\s*(?:<<-->>|<<->>|-->>|->>|-->|->|--x|-x|--\)|-\))\s*[+-]?[^\s:]+)\s+([^\s:].*)$").replace_first(line, "$$1: $$2")
+}
+
+/// `addRelationshipColon`: `A ||--o{ B places` to `A ||--o{ B : places`.
+priv fn colon_relation(line: str) -> str {
+    mermaid.rx(r"^(\s*[\w-]+\s+[|o{}]{1,2}(?:--|\.\.)[|o{}]{1,2}\s+[\w-]+)\s+([^\s:].*)$").replace_first(line, "$$1 : $$2")
+}
+
+/// `fixFlowchartDirection`
+priv fn fix_flow_direction(line: str) -> str {
+    let m = mermaid.rx(r"^(\s*(?:flowchart|graph)\s+)(\S+)").find(line) ?? return line.clone()
+    let way = std.text.upper(m.text(line, 2))
+    let known = way is "TB" | "TD" | "BT" | "RL" | "LR"
+    "${m.text(line, 1)}${if known { way } else { "TD" }}${line[m.end()..]}"
+}
+
+priv const DIRECTION: str = r"^(\s*direction\s+)(\S+)\s*$"
+
+/// A direction as a statement has it, or nothing when it is none.
+priv fn statement_way(given: str) -> str {
+    let way = std.text.upper(given)
+    if way == "TD" { "TB" } else if way is "TB" | "BT" | "RL" | "LR" { way } else { "" }
+}
+
+/// `fixDirectionStatements`
+priv fn fix_directions(lines: [str], removes: bool) -> str {
+    let out: Vec<str> = []
+    let statement = mermaid.rx(DIRECTION)
+    for line in lines {
+        let .Some(m) = statement.find(line) else {
+            out.push(line.clone())
+            continue
+        }
+        let way = statement_way(m.text(line, 2))
+        if !removes && !way.is_empty() { out.push("${m.text(line, 1)}$way") }
+    }
+    out.join("\n")
+}
+
+/// `fixHeaderDirection`: a direction beside the kind of diagram goes on a line of its own.
+priv fn fix_header_direction(lines: [str], kind: Option<DiagramKind>) -> str {
+    let at = header_line(lines) ?? return ""
+    let kind = kind ?? return ""
+    if kind is .Flowchart { return "" }
+    let m = mermaid.rx(r"^(\s*\S+)\s+(.+?)\s*$").find(lines[at]) ?? return ""
+    let rest = m.text(lines[at], 2)
+    let value = if mermaid.rx(r"^(?:direction\s+)?(\S+)$").find(rest) is .Some(v) { v.text(rest, 1) } else { "" }
+    if value.is_empty() && !(kind is .Sequence) { return "" }
+    let statement = mermaid.rx(DIRECTION)
+    let depth: i64 = 0
+    let has_one = false
+    let indent: Option<str> = .None
+    for line in lines[at + 1..] {
+        // That of the diagram, not of a state within it.
+        if depth == 0 && statement.test(line) { has_one = true }
+        depth += line.count("{").to_i64() - line.count("}").to_i64()
+        if indent.is_none() && !model.js_trim(line).is_empty() { indent = .Some(indent_of(line)) }
+    }
+    let way = statement_way(value)
+    let header: Vec<str> = [m.text(lines[at], 1)]
+    if !(kind is .Sequence) && !has_one && !way.is_empty() {
+        let before = indent ?? ""
+        header.push("${if before.is_empty() { "  " } else { before }}direction $way")
+    }
+    with_line(lines, at, at + 1, header)
+}
+
+/// `getEditDistance`
+priv fn edit_distance(a: [u16], b: [u16]) -> u64 {
+    let row: Vec<u64> = [i for i in 0..=b.len()]
+    for i in 0..a.len() {
+        let before = row[0]
+        row[0] = i + 1
+        for j in 0..b.len() {
+            let now = row[j + 1]
+            row[j + 1] = std.num.min(std.num.min(now + 1, row[j] + 1), before + (if a[i] == b[j] { 0 } else { 1 }))
+            before = now
+        }
+    }
+    row[b.len()]
+}
+
+/// `getDiagramTypeCandidates`: the kind of diagram with its spelling corrected, or the one its first line looks like.
+priv fn fix_diagram_type(mut f: Fixes, lines: [str]) {
+    let at = header_line(lines) ?? return
+    let header = lines[at]
+    let m = mermaid.rx(r"^(\s*)(\S+)(.*)$").find(header) ?? return
+    let word = model.utf16_units(std.text.lower(m.text(header, 2)))
+    let best = ""
+    let least = std.u64.MAX
+    for name in ["flowchart", "graph", "sequenceDiagram", "classDiagram", "stateDiagram-v2", "stateDiagram", "erDiagram"] {
+        let d = edit_distance(word, model.utf16_units(std.text.lower(name)))
+        if d < least {
+            least = d
+            best = name.clone()
+        }
+    }
+    if least <= std.num.min(2, word.len() / 3) { f.add(with_line(lines, at, at + 1, ["${m.text(header, 1)}$best${m.text(header, 3)}"])) }
+    if mermaid.rx("-->>|->>").test(header) {
+        f.add(with_line(lines, at, at, ["sequenceDiagram"]))
+    } else if mermaid.rx(r"-->|---|==>|-\.->").test(header) { f.add(with_line(lines, at, at, ["flowchart TD"])) }
+}
+
+/// `getMermaidAutoFixCandidates`: what to try, the most likely first.
+fn fixes_of(text: str, message: str) -> Vec<str> {
+    if !is_fixable(message) || model.js_trim(text).is_empty() { return [] }
+    let f = Fixes { of: text.clone() }
+    let lines = lines_of(text)
+    if is_unknown_diagram(message) {
+        fix_diagram_type(mut f, lines)
+        return f.found
+    }
+    if inactive_participant(message) is .Some(name) {
+        if !name.is_empty() {
+            f.add(without_deactivation(text, name, false))
+            f.add(without_deactivation(text, name, true))
+        }
+    }
+    if !is_parse_error(message) { return f.found }
+    let kind = diagram_kind(text)
+    let is_flow = kind == .Some(.Flowchart)
+    // Mistakes of one line, and those that are often made again on others.
+    let line_fixes: Vec<(str) -> str> = []
+    let text_fixes: Vec<(str) -> str> = [strip_arrowhead]
+    match kind {
+        .Some(.Flowchart) => {
+            line_fixes = [quote_labels, fix_arrows, drop_closers]
+            text_fixes = [strip_arrowhead, quote_labels, fix_arrows, capitalize_end]
+        }
+        .Some(.State) => {
+            line_fixes = [fix_state_arrows]
+            text_fixes = [strip_arrowhead, fix_state_arrows]
+        }
+        .Some(.Sequence) => { line_fixes = [colon_message] }
+        .Some(.Er) => {
+            line_fixes = [colon_relation]
+            text_fixes = [strip_arrowhead, colon_relation]
+        }
+        _ => {}
+    }
+    if error_line(message, text) is .Some(n) {
+        let at = n.to_i64() - 1
+        for i in [at, at - 1, at + 1] {
+            f.add_line(lines, i, strip_tail)
+            f.add_line(lines, i, strip_arrowhead)
+            for fix in line_fixes { f.add_line(lines, i, fix) }
+            if is_flow && i >= 0 && i < lines.len().to_i64() { for closed in close_shape(lines[i.to_u64()]) { f.add_line(lines, i, { _line => closed.clone() }) } }
+        }
+    }
+    for fix in text_fixes { f.add([fix(line) for line in lines].join("\n")) }
+    if is_flow || kind == .Some(.Sequence) { f.add(fix_directions(lines, !is_flow)) }
+    f.add(fix_header_direction(lines, kind))
+    let has_braces = kind is .Some(.Class) | .Some(.State) | .Some(.Er)
+    for at_end in [false, true] {
+        f.add(if has_braces { close_blocks(text, r"\{\s*$", r"^\s*\}\s*$", "}", at_end) } else { close_blocks(text, block_opener(kind) ?? r"^\s*subgraph\b", END_LINE, "end", at_end) })
+    }
+    if is_flow && header_line(lines) is .Some(at) { f.add_line(lines, at.to_i64(), fix_flow_direction) }
+    f.add(text.replace("\u{201c}", "\"").replace("\u{201d}", "\"").replace("\u{2018}", "'").replace("\u{2019}", "'"))
+    f.found
+}

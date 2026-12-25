@@ -1,0 +1,41 @@
+/// What the Mermaid dialog says about mistakes and what it tries instead, against upstream (`oracle/chrome-mermaid.ts`).
+namespace chrome
+
+test "mistakes in diagrams" { provide { std.sys.SystemFs } {
+    let source = std.sys.Fs.read_text("app/chrome/fixtures/mermaid_mistakes.json")?
+    let cases = std.json.Cursor.new(source)
+    let seen: u64 = 0
+    let off = ""
+    while cases.next_elem()? is .Some(c) {
+        let text = c.field("text")?.as_str()?
+        let message = c.field("message")?.as_str()?
+        let line = c.field("line")?
+        let expected: Option<u64> = if line.is_null() { .None } else { .Some(line.as_u64()?) }
+        let wrong: Vec<str> = []
+        if is_fixable(message) != c.field("fixable")?.as_bool()? { wrong.push("fixable") }
+        if error_line(message, text) != expected { wrong.push("line") }
+        if short_message(message) != c.field("short")?.as_str()? { wrong.push("short") }
+        let carets = c.field("carets")?
+        for shown in lines_of(message) { if is_caret_line(shown) != (carets.next_elem()? ?? fail std.json.Bad.Eof).as_bool()? { wrong.push("caret") } }
+        let given = c.field("guidance")?
+        if given.is_null() { if guidance_of(message, text) is .Some(_) { wrong.push("guidance") } } else {
+            let causes = texts(given.field("likelyCauses")?)?
+            let ours = guidance_of(message, text) ?? Guidance { summary: "", causes: [] }
+            if ours.summary != given.field("summary")?.as_str()? || ours.causes != causes { wrong.push("guidance: ${ours.causes.join(" / ")}") }
+        }
+        let fixes = texts(c.field("fixes")?)?
+        let ours = fixes_of(text, message)
+        if ours != fixes { wrong.push("fixes, expected:\n${fixes.join("\n~~\n")}\ngot:\n${ours.join("\n~~\n")}") }
+        if !wrong.is_empty() && off.len() < 4000 { off.push("\n#$seen ${wrong.join(", ")}\nof:\n$text\nmessage: $message\n") }
+        seen += 1
+    }
+    if !off.is_empty() { std.test.fail_msg(off) }
+    assert seen == 410
+} }
+
+priv fn texts(list: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let list = list
+    let out: Vec<str> = []
+    while list.next_elem()? is .Some(x) { out.push(x.as_str()?) }
+    out
+}

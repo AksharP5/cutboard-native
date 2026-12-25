@@ -1,0 +1,171 @@
+/// What went wrong with a Mermaid definition, in words that help. Port of `TTDDialog/utils/mermaidError.ts`.
+namespace chrome
+
+@derive(Copy, Eq)
+priv enum DiagramKind { Flowchart, Sequence, Class, State, Er }
+
+priv const SYNTAX_ERROR_LINE: str = r"(?:Parse|Lexical) error on line (\d+)[.:]"
+/// A line that closes a block with `end`.
+priv const END_LINE: str = r"^\s*end\s*$"
+
+/// `.split(/\r?\n/)`
+fn lines_of(text: str) -> Vec<str> { mermaid.rx(r"\r?\n").split(text) }
+
+fn is_parse_error(message: str) -> bool { mermaid.rx(SYNTAX_ERROR_LINE, "i").test(message) }
+
+fn is_unknown_diagram(message: str) -> bool { mermaid.rx("No diagram type detected", "i").test(message) }
+
+fn is_fixable(message: str) -> bool { is_parse_error(message) || inactive_participant(message).is_some() || is_unknown_diagram(message) }
+
+/// Whether a line of a message points at the place in the line above it.
+fn is_caret_line(line: str) -> bool { mermaid.rx(r"^\s*-+\^\s*$").test(line) }
+
+/// `getMermaidInactiveParticipant`. An empty name is one too, as in upstream's test of what can be fixed.
+fn inactive_participant(message: str) -> Option<str> {
+    let m = mermaid.rx(r"Trying to inactivate an inactive participant \((.+)\)", "i").find(message)?
+    .Some(model.js_trim(m.text(message, 1)))
+}
+
+/// `getMermaidHeaderLineIndex`: the line that names the kind of diagram.
+fn header_line(lines: [str]) -> Option<u64> {
+    let comment = mermaid.rx(r"^\s*%%")
+    let next = |from: u64| -> u64 {
+        let i = from
+        while i < lines.len() && (model.js_trim(lines[i]).is_empty() || comment.test(lines[i])) { i += 1 }
+        i
+    }
+    let at = next(0)
+    if at < lines.len() && model.js_trim(lines[at]) == "---" {
+        for end in at + 1..lines.len() {
+            if model.js_trim(lines[end]) != "---" { continue }
+            at = next(end + 1)
+            break
+        }
+    }
+    if at < lines.len() { .Some(at) } else { .None }
+}
+
+/// `getMermaidDiagramType`, for the kinds that become elements.
+fn diagram_kind(text: str) -> Option<DiagramKind> {
+    let lines = lines_of(text)
+    let at = header_line(lines)?
+    let header = model.js_trim(lines[at])
+    let first = mermaid.rx(r"^\S*").find(header)?
+    match std.text.lower(first.text(header, 0)) {
+        "flowchart" | "graph" => .Some(.Flowchart)
+        "sequencediagram" => .Some(.Sequence)
+        "classdiagram" | "classdiagram-v2" => .Some(.Class)
+        "statediagram" | "statediagram-v2" => .Some(.State)
+        "erdiagram" => .Some(.Er)
+        _ => .None
+    }
+}
+
+/// Whether a line stops a participant from being active.
+fn deactivates(line: str, participant: str) -> bool {
+    let special = mermaid.rx(r"[.*+?^${}()|[\]\\]")
+    let name = ""
+    for letter in letters_of(participant) {
+        if special.test(letter) { name.push("\\") }
+        name.push(letter)
+    }
+    mermaid.rx("^\\s*deactivate\\s+$name(?:\\s+%%.*)?\\s*$$").test(line)
+}
+
+/// `getMermaidErrorLineNumber`, from 1.
+fn error_line(message: str, text: str) -> Option<u64> {
+    if mermaid.rx(SYNTAX_ERROR_LINE, "i").find(message) is .Some(m) { return (try std.num.parse_u64(m.text(message, 1))).ok() }
+    if text.is_empty() { return .None }
+    let lines = lines_of(text)
+    if is_unknown_diagram(message) { return .Some(header_line(lines)? + 1) }
+    let name = inactive_participant(message)?
+    if name.is_empty() { return .None }
+    for back in 1..=lines.len() { if deactivates(lines[lines.len() - back], name) { return .Some(lines.len() - back + 1) } }
+    .None
+}
+
+/// `getMermaidEndBlockOpener`: how the blocks that end with `end` begin.
+fn block_opener(kind: Option<DiagramKind>) -> Option<str> {
+    match kind {
+        .Some(.Flowchart) => .Some(r"^\s*subgraph\b")
+        .Some(.Sequence) => .Some(r"^\s*(?:loop|alt|opt|par|par_over|critical|break|rect|box)\b")
+        _ => .None
+    }
+}
+
+struct Guidance { summary: str, causes: Vec<str> }
+
+/// `getMermaidSyntaxErrorGuidance`
+fn guidance_of(message: str, text: str) -> Option<Guidance> {
+    if is_unknown_diagram(message) {
+        return .Some(Guidance {
+            summary: "Unknown diagram type."
+            causes: ["The first line must name the diagram type, e.g. `flowchart TD`, `sequenceDiagram`, `classDiagram`, `stateDiagram-v2` or `erDiagram`."]
+        })
+    }
+    if !is_parse_error(message) { return .None }
+    let summary = if error_line(message, text) is .Some(n) { if n > 0 { "Syntax error near line $n." } else { "Syntax error in Mermaid diagram." } } else { "Syntax error in Mermaid diagram." }
+    let causes: Vec<str> = []
+    let kind = diagram_kind(text)
+    let is_flow = kind == .Some(.Flowchart)
+    if text.count("[") != text.count("]") { causes.push(if is_flow { "Unbalanced square brackets in a node label." } else { "Unbalanced square brackets." }) }
+    if text.count("(") != text.count(")") { causes.push(if is_flow { "Unbalanced parentheses in a node shape." } else { "Unbalanced parentheses." }) }
+    let opened = text.count("{")
+    let closed = text.count("}")
+    if opened != closed {
+        causes.push(match kind {
+            .Some(.Flowchart) => "Unbalanced braces in a decision node."
+            .Some(.Class) if opened > closed => "A class body is missing its closing `}`."
+            .Some(.State) if opened > closed => "A composite state is missing its closing `}`."
+            .Some(.Er) if opened > closed => "An entity's attributes are missing their closing `}`."
+            _ => "Unbalanced braces."
+        })
+    }
+    let lines = lines_of(text)
+    if block_opener(kind) is .Some(opener) {
+        let opens = mermaid.rx(opener)
+        let ends = mermaid.rx(END_LINE)
+        let balance: i64 = 0
+        for line in lines {
+            if opens.test(line) { balance += 1 }
+            if ends.test(line) { balance -= 1 }
+        }
+        if balance > 0 { causes.push("A block is missing an `end` statement.") }
+    }
+    let header = lines[header_line(lines) ?? 0]
+    let rest = if mermaid.rx(r"^\s*\S+\s+(?!%%)(.+?)\s*$").find(header) is .Some(m) { m.text(header, 1) } else { "" }
+    if kind == .Some(.Sequence) && (!rest.is_empty() || mermaid.rx(r"^\s*direction\b", "m").test(text)) { causes.push("Sequence diagrams have no `direction`.") }
+    let is_misplaced = match kind {
+        .Some(.Class) => mermaid.rx(r"^(?:direction\s+)?\S+$").test(rest)
+        .Some(.State) | .Some(.Er) => mermaid.rx(r"^direction\b").test(rest)
+        _ => false
+    }
+    if !rest.is_empty() && is_misplaced { causes.push("The diagram's direction goes on the next line, as a `direction` statement: e.g. `direction LR`.") }
+    if is_flow {
+        if mermaid.rx(r"^\s*(?:flowchart|graph)\s+(\S+)").find(header) is .Some(m) {
+            if !mermaid.rx("^(?:TB|TD|BT|RL|LR)$$").test(m.text(header, 1)) { causes.push("The flowchart's direction must be `TB` (or `TD`), `BT`, `RL` or `LR`.") }
+        }
+        let statement = mermaid.rx(r"^\s*direction\s+(\S+)\s*$")
+        let known = mermaid.rx("^(?:TB|BT|RL|LR)$$")
+        if lines.any({ line => if statement.find(line) is .Some(m) { !known.test(m.text(line, 1)) } else { false } }) { causes.push("A subgraph's `direction` must be `TB`, `BT`, `RL` or `LR`.") }
+    }
+    if mermaid.rx("got '(?:PS|PE|SQS|SQE|DIAMOND_START|DIAMOND_STOP)'").test(message) {
+        causes.push(r#"A label contains brackets or parentheses: wrap it in double quotes, e.g. `A["Label (detail)"]`."#)
+    } else if message.contains("got 'NODE_STRING'") {
+        causes.push("An extra character/token may appear after a node or label definition.")
+    }
+    if message.contains("got 'end'") { causes.push("`end` is a reserved word: capitalize it (e.g. `End`) to use it as a node.") }
+    if causes.is_empty() {
+        causes.push("A node or edge line is malformed (missing/extra delimiters).")
+        causes.push("A block (`subgraph`, `class`, etc.) may be incomplete.")
+    }
+    .Some(Guidance { summary: move summary, causes: move causes })
+}
+
+/// `formatMermaidParseErrorMessage`: without the list of what was expected.
+fn short_message(message: str) -> str {
+    if !is_parse_error(message) { return message.clone() }
+    trim_end(mermaid.rx(r"\n\s*Expecting[\s\S]*$").replace_first(message, ""))
+}
+
+fn trim_end(text: str) -> str { mermaid.rx(r"\s+$").replace_first(text, "") }

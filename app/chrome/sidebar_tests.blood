@@ -1,0 +1,84 @@
+/// The sidebar next to upstream's, and what its controls do.
+namespace chrome
+
+/// Where upstream has the tabs of its AI features, which this app leaves out.
+priv const AI_TABS: [f64; 2] = [1234.0, 1270.0]
+
+/// Three drawings, each added to the library.
+priv fn Stage.fill_library(mut s: Stage) {
+    for (key, x, y, w, h) in [("r", 600.0, 350.0, 200.0, 120.0), ("o", 850.0, 350.0, 100.0, 100.0), ("d", 600.0, 560.0, 100.0, 100.0)] {
+        s.draw(key, x, y, x + w, y + h)
+        let _ = s.c.parts.run_named(mut s.e, .AddToLibrary)
+        s.c.invalidate()
+        s.wait(100.0)
+    }
+    s.key("Escape")
+    s.wait(5500.0)
+}
+
+priv fn Stage.write_words(mut s: Stage, words: str, x: f64, y: f64) {
+    s.point(.Move, x, y)
+    s.paste(words)
+    s.wait(100.0)
+    s.key("Escape")
+}
+
+/// The items in the library's grid, in order.
+priv fn Stage.units(s: Stage) -> Vec<widget.Access> { [a.clone() for a in s.c.ui.access() if a.role is .ListItem] }
+
+priv fn Stage.press_unit(mut s: Stage, i: u64, mods: editor.Mods = editor.Mods {}) {
+    let b = s.units()[i].bounds
+    s.click_at((b.x1 + b.x2) / 2.0, (b.y1 + b.y2) / 2.0, Press { mods })
+}
+
+/// Ticks the box in the corner of an item.
+priv fn Stage.tick_unit(mut s: Stage, i: u64, mods: editor.Mods = editor.Mods {}) {
+    let b = s.units()[i].bounds
+    s.point(.Move, b.x1 + 20.0, b.y1 + 20.0)
+    s.click_at(b.x2 - 11.0, b.y1 + 11.0, Press { mods })
+}
+
+test "library in the sidebar" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    for state in ["library-items", "library-menu", "library-selected", "library-search", "library-reset", "library-remove", "library-docked"] {
+        let s = open_page()?
+        defer s.close()
+        s.fill_library()
+        s.click(.Button, "Library")?
+        if state == "library-selected" || state == "library-remove" { s.tick_unit(0) }
+        if state == "library-menu" || state == "library-reset" || state == "library-remove" { s.click(.Button, "Library menu")? }
+        if state == "library-reset" { s.click(.MenuItem, "Reset library")? }
+        if state == "library-remove" { s.click(.MenuItem, "Remove")? }
+        if state == "library-search" { s.type_text("zz") }
+        if state == "library-docked" { s.click(.Button, "Keep sidebar open")? }
+        s.wait(500.0)
+        s.finish_pictures()
+        s.compare(state, without: [x for x in AI_TABS])?
+    }
+} }
+
+test "library without items, on a phone, and of a selection" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    for state in ["library-empty", "library-phone", "library-pending"] {
+        let s = if state == "library-phone" { open_page(390.0, 844.0)? } else { open_page()? }
+        defer s.close()
+        if state == "library-pending" { s.draw("r") }
+        s.click(.Button, "Library")?
+        s.wait(500.0)
+        s.finish_pictures()
+        // The welcome behind it has words of its own here.
+        let skip: Vec<str> = ["Your drawings are saved in your browser's storage. Browser storage can be cleared unexpectedly. Save your work to a file regularly to avoid losing it."]
+        s.compare(state, without: if state == "library-phone" { [184.0, 220.0, 45.0] } else { [x for x in AI_TABS] }, skip: move skip)?
+    }
+} }
+
+test "search on the canvas" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    for (state, query) in [("search-empty", ""), ("search-none", "nothing here"), ("search-results", "hello")] {
+        let s = open_page()?
+        defer s.close()
+        if state != "search-empty" { s.write_words("Hello there", 500.0, 300.0) }
+        if state == "search-results" { s.write_words("say hello again to everyone who reads this", 500.0, 380.0) }
+        s.key("f", CTRL)
+        s.type_text(query)
+        s.wait(1200.0)
+        s.compare(state, without: [x for x in AI_TABS], skip: ["there", "hello", "say again to everyone who ..."])?
+    }
+} }
