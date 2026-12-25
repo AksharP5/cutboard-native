@@ -84,6 +84,8 @@ const others: Case[] = [
   } },
   { name: "fonts tried while typing", setup: () => ({ elements: inOrder([textAt("text1", 200, 200, "edited")]) }), script: async r => {
     await edit(r);
+    // Upstream hears presses on its panels from the next frame on.
+    await r.wait(100);
     // The press is what keeps the edit going while the picker has the keyboard.
     await r.use(() => { fireEvent.pointerDown(document.querySelector(`.${CLASSES.SHAPE_ACTIONS_MENU}`)!); picker().onPopupChange(true); });
     await r.use(() => picker().onHover(6));

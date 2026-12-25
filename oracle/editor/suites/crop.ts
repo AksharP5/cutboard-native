@@ -5,17 +5,18 @@ import { inOrder } from "../scenes";
 import type { Move, Rng } from "../random";
 import type { Case, Recorder, Setup } from "../recorder";
 
-const NATURAL: Record<string, [number, number]> = { wide: [640, 320], tall: [150, 500] };
+const NATURAL: Record<string, [number, number]> = { "wide-file": [640, 320], "tall-file": [150, 500] };
 
 /** Two images that have loaded, one that has not and a shape. */
 const scene = (rng: Rng, isPlain = false): Setup => {
   const image = (id: string, x: number, y: number, width: number, height: number) => {
-    const natural = NATURAL[id];
+    const fileId = `${id}-file`;
+    const natural = NATURAL[fileId];
     const crop = natural && rng.chance(0.4)
       ? { x: natural[0] / 4, y: natural[1] / 8, width: natural[0] / 2, height: natural[1] / 2, naturalWidth: natural[0], naturalHeight: natural[1] }
       : null;
     return API.createElement({
-      type: "image", id, fileId: id, x, y, width, height, crop, angle: !isPlain && rng.chance(0.4) ? rng.range(0, 6.28) : 0,
+      type: "image", id, fileId, x, y, width, height, crop, angle: !isPlain && rng.chance(0.4) ? rng.range(0, 6.28) : 0,
       scale: [rng.pick([1, 1, -1]), rng.pick([1, 1, -1])], groupIds: !isPlain && rng.chance(0.3) ? ["g"] : [],
     } as any);
   };

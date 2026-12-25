@@ -187,6 +187,8 @@ priv struct Seen {
     /// What `scrolledOutside` was computed for.
     outside_of: Option<OutsideKey> = .None
     is_outside: bool = false
+    /// The line whose points are open was finished in this event, since it is no longer selected.
+    finished_line: bool = false
 }
 
 /// `scene` should have been restored. Its `env` is the only source of random numbers.
@@ -320,6 +322,7 @@ pub fn Editor.next_id(mut e: Editor) -> u32 {
 priv fn start_event(mut e: Editor, now: f64) {
     e.now = now
     e.scene.env.now = now
+    e.seen.finished_line = false
 }
 
 /// Commits, then runs what was put off, until there is nothing left.
@@ -432,7 +435,11 @@ priv fn follow_ups(mut e: Editor) -> Vec<FollowUp> {
     }
     if e.state.selected_linear_element is .Some(editing) {
         if editing.is_editing && !e.state.selected_element_ids.contains(editing.element_id) {
-            e.deferred.push(.Perform(.Finalize(FinalizeInput { only_if_editing: true })))
+            // Finishing leaves the points open while nothing is selected. Upstream then tries again on every timer.
+            if !e.seen.finished_line {
+                e.seen.finished_line = true
+                e.deferred.push(.Perform(.Finalize(FinalizeInput { only_if_editing: true })))
+            }
         }
     }
     let stale = [id.clone() for id in e.state.selected_element_ids.items_view() if e.scene.get(id).is_none()]

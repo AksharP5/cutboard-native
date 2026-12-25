@@ -110,6 +110,23 @@ export const cases: Case[] = [
   ...randomCases("arrow labels", 20, 9, scene({ count: 1 }, labelledArrows), [aim, enter, double, write, write, finish, drag, drag, undo]),
   ...randomCases("editing", 30, 10, scene({ texts: true, count: 4 }, looseTexts), [double, double, enter, write, write, write, indent, zoom, resize, finish, handle]),
   ...randomCases("free and bound", 40, 6, scene({ labels: true, texts: true, notes: true, rotated: true }, looseTexts), [hands.act("bindText", "unbindText", "wrapTextInContainer"), hands.act("toggleWrap"), wrapKey, wrapKey, resize, handle, undo, redo]),
+  ...[true, false].map((isLabelled): Case => ({
+    name: `${isLabelled ? "the label" : "the middle"} of an arrow whose points are open`,
+    setup: () => ({ elements: inOrder([
+      arrow("arrow", 200, 300, [[0, 0], [300, 80]], isLabelled ? { boundElements: [{ id: "label", type: "text" }] } : {}),
+      ...(isLabelled ? [textAt("label", 320, 330, "Label", { containerId: "arrow", textAlign: "center", verticalAlign: "middle" } as any)] : []),
+    ]) }),
+    script: async r => {
+      await r.click(230, 308);
+      await r.press("Enter", { mods: "ctrl" });
+      await r.doubleClick(350, 340, { wait: 700 });
+      await r.wait(100);
+      if (r.typing) await r.type("more");
+      await r.press("Escape");
+      await r.click(800, 600, { wait: 700 });
+      await r.action("undo");
+    },
+  })),
   ...randomCases("free and bound in frames", 20, 6, scene({ labels: true, texts: true, frames: true, groups: true }), [hands.act("bindText", "unbindText", "wrapTextInContainer"), hands.act("toggleWrap"), wrapKey, undo, redo]),
 ];
 

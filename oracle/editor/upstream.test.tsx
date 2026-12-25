@@ -36,7 +36,9 @@ const UNREACHABLE = ["props.activeTool", "custom tool", "in the same React flush
   "once the selection changed", "drops plain text instead of binding the endpoint"];
 /** The view follows the caret out of sight in a browser, and jsdom has no caret to follow. */
 const TALLER_THAN_VIEW = ["when height is updated while editing the text", "shrink a bound-text container using a custom font"];
-const SKIPPED = [...UNREACHABLE, ...TALLER_THAN_VIEW];
+/** Looks at the label before the timer that finishes the line. `texting` has what is left after it. */
+const BEFORE_TIMER = ["should return correct position for arrow with even points"];
+const SKIPPED = [...UNREACHABLE, ...TALLER_THAN_VIEW, ...BEFORE_TIMER];
 
 /** The state that `patch_state` in `replay_state_tests.blood` can set. */
 const PATCHABLE = [
