@@ -30,15 +30,17 @@ pub fn push_element(
             for d in drawn.drawables { push_drawable(mut out, d, true, alpha) }
         }
         .Freedraw => {
-            let drawn = shape.generate_element_shape(e, look.style)
-            for d in drawn.drawables { push_drawable(mut out, d, false, alpha) }
-            out.fill(sketch.freedraw_path(drawn.ink), .NonZero, themed(e.stroke_color, look.style.is_dark, alpha))
+            if is_freedraw_filled(e) { push_drawable(mut out, shape.freedraw_fill(e, look.style), false, alpha) }
+            let pieces = sketch.freedraw_pieces(e.points, e.pressures, shape.freedraw_options(e))
+            out.fill_pieces(pieces, themed(e.stroke_color, look.style.is_dark, alpha))
         }
         .Image => push_image(mut out, images, e, look, alpha)
         .Text => push_text(mut out, mut fonts, mut images, e, look, alpha)
         .Frame | .MagicFrame | .Selection => {}
     }
 }
+
+fn is_freedraw_filled(e: model.Element) -> bool { e.background_color != "transparent" && shape.is_path_a_loop(e.points) }
 
 priv fn push_sticky_note(
     mut out: raster.List, mut fonts: typeface.Fonts, mut images: ImageCache, e: model.Element, look: Look, alpha: f64

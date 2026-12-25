@@ -649,6 +649,9 @@ The recorded suites in `app/editor/fixtures` compare the headless Blood editor w
 - Pictures too large for a drawing become smaller PNG files, apart from JPEG and WebP, which keep their type. Upstream leaves the type to what the browser can write.
 - While files are dragged over the window, `Editor.file_drag` can't say whether they are pictures: the system tells their kind only when they are dropped. So the message that dropping replaces the drawing also shows over pictures and text, where upstream shows none.
 - Selecting groups and leaving them again makes an undo step upstream that changes nothing. Cutboard makes none.
+- The first move that pulls the last segment of some elbow arrows fails upstream with "The first and last segments cannot be fixed", and the next one works. Cutboard's first move works.
+- When editing a line's points is switched on while an empty text is edited, which only a program can do, upstream deletes the text and then puts it back. Cutboard leaves it deleted.
+- Flowchart nodes that are shown but not added yet move the view to fit their arrows too, whose hand-drawn look is random. A recording has the seeds of these only once they are added, so its scroll may differ by a fraction of a pixel.
 - An arrow whose points are open stays open while its label is edited, and upstream then finishes it over and over on a timer. Cutboard finishes it once per event, with the same result.
 - Left out: scroll bars, collaboration, custom tools and the props of a host page, `goToCollaborator`, `createContainerFromText`, `elementStats`, and the experimental `COMPLEX_BINDINGS`.
 
