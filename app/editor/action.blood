@@ -39,6 +39,8 @@ pub enum Action {
     /// On a text by id, or on the selected ones.
     AutoResize { element: Option<str> }
     Finalize(FinalizeInput)
+    /// A button of the panel that `ToggleShapeSwitch` opens.
+    SwitchShape(ShapeTarget)
 }
 
 @derive(Copy, Eq, Show) pub enum LineEnd { Start, End }
@@ -52,6 +54,7 @@ pub struct FontFamilyChange {
     pub hovered: Option<model.FontFamily> = .None
     pub reset_all: bool = false
     pub reset_containers: bool = false
+    pub open_popup: Option<Option<model.Popup>> = .None
 }
 
 /// How a line or a tool is finished: by a key when empty, else by the release of the pointer.
@@ -96,6 +99,7 @@ pub fn Action.name(a: Action) -> ActionName {
         .DeleteSelectedElements { .. } => .DeleteSelectedElements
         .AutoResize { .. } => .AutoResize
         .Finalize(_) => .Finalize
+        .SwitchShape(_) => .ToggleShapeSwitch
     }
 }
 
@@ -104,7 +108,7 @@ pub fn Action.name(a: Action) -> ActionName {
 
 /// What an action function did (`ActionResult`). The scene and state are already changed; this says how the store
 /// should take it.
-pub enum ActionResult {
+@derive(Copy) pub enum ActionResult {
     /// `false`: the action refused.
     Nothing
     Done(history.CaptureUpdateAction)
@@ -117,6 +121,8 @@ pub enum ActionResult {
 
 /// `executeAction`.
 pub fn perform(mut e: Editor, move action: Action, source: ActionSource) -> Outcome {
+    // The menu is gone whatever comes of its item.
+    if source is .ContextMenu { e.state.context_menu = .None }
     let name = action.name()
     if !is_available(name) { return .Unavailable }
     if name.is_navigation() && e.viewport.is_locked_transition_pending() { return .Refused }

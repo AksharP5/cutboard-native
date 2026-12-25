@@ -1,0 +1,216 @@
+/// Draws event models. Port of Pele's `diagrams/eventmodeling/render.ts`.
+namespace mermaid
+
+const EVENT_PAD_X: f64 = 12.0
+const EVENT_PAD_Y: f64 = 10.0
+const EVENT_MIN_WIDTH: f64 = 96.0
+const EVENT_BOX_GAP: f64 = 16.0
+const EVENT_STAGGER: f64 = 80.0
+const EVENT_LANE_PAD: f64 = 12.0
+const EVENT_LANE_GAP: f64 = 8.0
+const EVENT_CARD_GAP: f64 = 8.0
+
+struct PlacedEvent { name: Label, data: Vec<str>, x: f64, y: f64 = 0.0, w: f64, h: f64 }
+
+struct EventBand { label: Label, right: f64, y: f64 = 0.0, h: f64 = 0.0 }
+
+/// The color of each kind. A UI has none and is drawn plain.
+priv fn event_series(kind: str) -> i64 {
+    match kind {
+        "command" => 0
+        "event" => 1
+        "readmodel" => 2
+        "processor" => 6
+        _ => -1
+    }
+}
+
+/// Splits text into lines of at most `columns` characters, keeping its own line breaks.
+priv fn hard_wrap(text: str, columns: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in split(decode_entities(text), "\n") {
+        let ends = char_offsets(line)
+        let count = ends.len() - 1
+        if count <= columns {
+            out.push(line.clone())
+            continue
+        }
+        let i: u64 = 0
+        while i < count {
+            out.push(line[ends[i]..ends[std.num.min<u64>(count, i + columns)]].clone())
+            i += columns
+        }
+    }
+    out
+}
+
+priv fn text_rows(rows: [str], x: f64, y: f64, step: f64, attrs: str) -> str {
+    let body = ""
+    for i in 0..rows.len() { if !rows[i].is_empty() { body.push("<tspan x=\"${num(x)}\" y=\"${num(y + i.to_f64() * step)}\">${esc(rows[i])}</tspan>") } }
+    if body.is_empty() { "" } else { "<text$attrs xml:space=\"preserve\">$body</text>" }
+}
+
+priv fn widest_row(rows: [str], size: f64, style: u8, face: Face) -> f64 needs { Widths } {
+    let width: f64 = 0.0
+    for row in rows { width = geo.js.max(width, text_width(row, size, style, face)) }
+    width
+}
+
+struct EventDrawing {
+    db: EventModelDb
+    look: Look
+    name_size: f64
+    small: f64
+    mono: f64
+    mono_step: f64
+    small_step: f64
+    label_column: f64 = 0.0
+    bands: Vec<EventBand> = []
+    placed: Vec<PlacedEvent> = []
+    bottom: f64 = 0.0
+    cards: str = ""
+    cards_right: f64 = 0.0
+}
+
+/// Time runs left to right. A frame in a new lane starts under the end of the one before it, so that the arrow between them can drop straight
+/// down. A frame in the same lane follows on.
+fn EventDrawing.place(mut d: EventDrawing) needs { Widths } {
+    let face = d.look.face
+    for lane in d.db.lanes {
+        let label = layout_label(lane.label, false, face, d.small, 4000.0, STYLE_BOLD)
+        d.label_column = geo.js.max(d.label_column, label.width)
+        d.bands.push(EventBand { label, right: -std.f64.INFINITY })
+    }
+    d.label_column += 2.0 * EVENT_LANE_PAD
+    for i in 0..d.db.boxes.len() {
+        let box = d.db.boxes[i]
+        let name = layout_label(box.name, false, face, d.name_size, 4000.0, STYLE_BOLD)
+        let data: Vec<str> = if box.data.is_empty() { [] } else { hard_wrap(box.data, 48) }
+        let w = geo.js.max(EVENT_MIN_WIDTH, geo.js.max(name.width, widest_row(data, d.mono, STYLE_MONO, face)) + 2.0 * EVENT_PAD_X)
+        let h = 2.0 * EVENT_PAD_Y + name.height + (if data.is_empty() { 0.0 } else { 6.0 + data.len().to_f64() * d.mono_step })
+        let after = d.bands[box.lane].right + EVENT_BOX_GAP
+        let x: f64 = 0.0
+        if i > 0 {
+            let previous = d.placed[i - 1]
+            x = if d.db.boxes[i - 1].lane == box.lane { after } else { geo.js.max(previous.x + geo.js.max(previous.w / 2.0, previous.w - EVENT_STAGGER), after) }
+        }
+        d.bands[box.lane].right = x + w
+        d.bands[box.lane].h = geo.js.max(d.bands[box.lane].h, h)
+        d.placed.push(PlacedEvent { name, data, x, w, h })
+    }
+}
+
+fn EventDrawing.lanes(mut d: EventDrawing, top: f64, width: f64) -> str {
+    let out = ""
+    let y = top
+    for i in 0..d.bands.len() {
+        d.bands[i].y = y
+        d.bands[i].h += 2.0 * EVENT_LANE_PAD
+        let band = d.bands[i]
+        out.push("<g class=\"pele-cluster pele-em-lane\" data-id=\"${esc_text(d.db.lanes[i].label)}\"><rect x=\"8\" y=\"${num(y)}\" width=\"${num(width)}\" height=\"${num(band.h)}\" fill=\"var(--_s)\"$ROUNDED/>")
+        out.push(label_svg(band.label, PAD + EVENT_LANE_PAD + band.label.width / 2.0, y + band.h / 2.0, " class=\"pele-cluster-label\" font-size=\"${number_text(d.small)}\" font-weight=\"var(--_hw)\" fill=\"var(--_m)\""))
+        out.push("</g>")
+        y += band.h + EVENT_LANE_GAP
+    }
+    d.bottom = if d.bands.is_empty() { top } else { y - EVENT_LANE_GAP }
+    out
+}
+
+fn EventDrawing.nodes(mut d: EventDrawing) -> str {
+    let out = ""
+    for i in 0..d.placed.len() {
+        let box = d.db.boxes[i]
+        let y = d.bands[box.lane].y + (d.bands[box.lane].h - d.placed[i].h) / 2.0
+        d.placed[i].x += PAD + d.label_column
+        d.placed[i].y = y
+        let item = d.placed[i]
+        let series = event_series(box.kind)
+        let frame = "x=\"${num(item.x)}\" y=\"${num(y)}\" width=\"${num(item.w)}\" height=\"${num(item.h)}\""
+        out.push("<g class=\"pele-node pele-em-${box.kind}${if box.reset { " pele-em-reset" } else { "" }}\" data-id=\"${esc_text(box.id)}\">")
+        if series < 0 {
+            out.push("<rect $frame fill=\"var(--_bg)\" stroke=\"var(--_b)\"$ROUNDED/>")
+        } else {
+            out.push("<rect $frame fill=\"var(--_bg)\"$ROUNDED/><rect $frame fill=\"${series_color(series)}\" fill-opacity=\"0.22\" stroke=\"${series_color(series)}\"$ROUNDED/>")
+        }
+        out.push(label_svg(item.name, item.x + item.w / 2.0, y + EVENT_PAD_Y + item.name.height / 2.0, " class=\"pele-label\" font-size=\"${number_text(d.name_size)}\" font-weight=\"var(--_hw)\""))
+        out.push(text_rows(item.data, item.x + EVENT_PAD_X, y + EVENT_PAD_Y + item.name.height + 6.0 + d.mono_step / 2.0 + d.mono * 0.35, d.mono_step, " class=\"pele-em-data\" font-family=\"var(--_fm)\" font-size=\"${number_text(d.mono)}\""))
+        out.push("</g>")
+    }
+    out
+}
+
+fn EventDrawing.edge(d: EventDrawing, from: u64, to: u64) -> str {
+    let trim = marker_trim("arrow_point")
+    let (s, t) = (d.placed[from].clone(), d.placed[to].clone())
+    let path = ""
+    let head = ""
+    if d.db.boxes[from].lane == d.db.boxes[to].lane {
+        // Along the lane, from the side of one box to the side of the other.
+        let forward = t.x >= s.x
+        let sx = if forward { s.x + s.w } else { s.x }
+        let tx = if forward { t.x } else { t.x + t.w }
+        let ty = t.y + t.h / 2.0
+        let dir = if tx >= sx { 1.0 } else { -1.0 }
+        path = "M${xy(sx, s.y + s.h / 2.0)}L${xy(tx - dir * trim, ty)}"
+        head = marker("arrow_point", tx, ty, dir, 0.0, "var(--_l)")
+    } else {
+        // Between lanes, straight down or up where the boxes overlap, else in an S.
+        let down = t.y > s.y
+        let left = geo.js.max(s.x, t.x)
+        let right = geo.js.min(s.x + s.w, t.x + t.w)
+        let inset_s = geo.js.min(24.0, s.w / 4.0)
+        let inset_t = geo.js.min(24.0, t.w / 4.0)
+        let overlap = right - left >= 16.0
+        let sx = if overlap { (left + right) / 2.0 } else if t.x > s.x { s.x + s.w - inset_s } else { s.x + inset_s }
+        let tx = if overlap { sx } else if t.x > s.x { t.x + inset_t } else { t.x + t.w - inset_t }
+        let sy = if down { s.y + s.h } else { s.y }
+        let ty = if down { t.y } else { t.y + t.h }
+        let dir = if down { 1.0 } else { -1.0 }
+        let end = ty - dir * trim
+        let mid = (sy + end) / 2.0
+        path = if sx == tx { "M${xy(sx, sy)}V${num(end)}" } else { "M${xy(sx, sy)}C${xy(sx, mid)} ${xy(tx, mid)} ${xy(tx, end)}" }
+        head = marker("arrow_point", tx, ty, 0.0, dir, "var(--_l)")
+    }
+    "<g class=\"pele-edge\" data-id=\"${esc_text(d.db.boxes[from].id)}-${esc_text(d.db.boxes[to].id)}\"><path d=\"$path\" fill=\"none\" stroke=\"var(--_l)\"/>$head</g>"
+}
+
+/// A note or a specification under the lanes, with the frame it belongs to.
+fn EventDrawing.card(mut d: EventDrawing, kind: str, heading: str, frame: str, rows: [str]) needs { Widths } {
+    let name = ""
+    for box in d.db.boxes { if box.id == frame { name = " ${box.name}" } }
+    let head = layout_label("$heading · $frame$name", false, d.look.face, d.small, 4000.0, STYLE_BOLD)
+    let w = geo.js.max(head.width, widest_row(rows, d.small, 0, d.look.face)) + 2.0 * EVENT_PAD_X
+    let h = 2.0 * EVENT_PAD_Y + head.height + rows.len().to_f64() * d.small_step
+    let y = d.bottom + (if d.cards.is_empty() && d.bands.is_empty() { 0.0 } else { EVENT_CARD_GAP })
+    d.cards.push("<g class=\"pele-em-$kind\" data-id=\"${esc_text(frame)}\"><rect x=\"8\" y=\"${num(y)}\" width=\"${num(w)}\" height=\"${num(h)}\" fill=\"var(--_bg)\" stroke=\"var(--_b)\"$ROUNDED/>")
+    d.cards.push(label_svg(head, PAD + EVENT_PAD_X + head.width / 2.0, y + EVENT_PAD_Y + head.height / 2.0, " font-size=\"${number_text(d.small)}\" font-weight=\"var(--_hw)\""))
+    d.cards.push(text_rows(rows, PAD + EVENT_PAD_X, y + EVENT_PAD_Y + head.height + d.small_step / 2.0 + d.small * 0.35, d.small_step, " font-size=\"${number_text(d.small)}\""))
+    d.cards.push("</g>")
+    d.bottom = y + h
+    d.cards_right = geo.js.max(d.cards_right, w)
+}
+
+fn render_event_model(db: EventModelDb, look: Look) -> Drawing needs { Widths } {
+    let small = geo.js.round(look.size * 0.8125)
+    let mono = geo.js.round(look.size * 0.75)
+    let d = EventDrawing { db: db.clone(), look: look.clone(), name_size: geo.js.round(look.size * 0.875), small, mono, mono_step: geo.js.round(mono * 1.4), small_step: geo.js.round(small * 1.5) }
+    d.place()
+    let right: f64 = 0.0
+    for item in d.placed { right = geo.js.max(right, item.x + item.w) }
+    let lane_width = d.label_column + right + EVENT_LANE_PAD
+    let title = title_label(db.heading.title, look.face, look.size, 4000.0)
+    let lanes = d.lanes(PAD + (if title.height > 0.0 { title.height + 12.0 } else { 0.0 }), lane_width)
+    let nodes = d.nodes()
+    let edges = ""
+    for (from, to) in db.relations { if from != to { edges.push(d.edge(from, to)) } }
+    for note in db.notes { d.card("note", "Note", note.frame, hard_wrap(note.text, 80)) }
+    for spec in db.specs {
+        let rows = hard_wrap("Given  ${join(spec.given, ", ")}", 80)
+        if !spec.when.is_empty() { rows.append_move(hard_wrap("When  ${join(spec.when, ", ")}", 80)) }
+        rows.append_move(hard_wrap("Then  ${join(spec.then, ", ")}", 80))
+        d.card("specification", "Given / When / Then", spec.frame, rows)
+    }
+    let width = geo.js.max(geo.js.max(if d.bands.is_empty() { 0.0 } else { lane_width }, d.cards_right), title.width)
+    let total = std.f64.ceil(width + 2.0 * PAD)
+    svg_document("eventmodeling", total, std.f64.ceil(d.bottom + PAD), look, db.heading.acc, cat([top_title(title, total), lanes, edges, nodes, d.cards]))
+}

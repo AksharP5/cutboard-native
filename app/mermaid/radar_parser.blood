@@ -1,0 +1,147 @@
+/// What a radar chart says, and reading it. Port of Pele's `diagrams/radar/parser.ts` and `model.ts`.
+namespace mermaid
+
+struct RadarAxis { name: str, label: str }
+
+struct RadarCurve { name: str, label: str, entries: Vec<f64> }
+
+struct RadarDb {
+    heading: Heading = Heading {}
+    axes: Vec<RadarAxis> = []
+    curves: Vec<RadarCurve> = []
+    show_legend: bool = true
+    ticks: f64 = 5.0
+    /// None for the largest value there is.
+    max: Option<f64> = .None
+    min: f64 = 0.0
+    polygon: bool = false
+}
+
+/// A curve's value, for an axis when it names one.
+struct RadarEntry { axis: Option<str> = .None, value: f64 }
+
+struct RadarParser { r: Lexemes, db: RadarDb = RadarDb {}, entries: Vec<Vec<RadarEntry>> = [] }
+
+const RADAR_NAME: str = "[-\\w]*\\w"
+
+priv fn radar_terminals() -> Vec<Terminal> {
+    let out: Vec<Terminal> = [literal_terminal("radar-beta:"), keyword_terminal("radar-beta", "ID")]
+    for word in ["showLegend", "graticule", "curve", "ticks", "axis", "max", "min"] { out.push(literal_terminal(word, "ID")) }
+    for mark in [":", ",", "[", "]", "{", "}"] { out.push(literal_terminal(mark)) }
+    // These give way to a longer name, except right after their option, as in `graticule polygonaxis`.
+    let shape = terminal("GRATICULE", "(?:circle|polygon)(?!$RADAR_NAME)")
+    shape.after = "graticule"
+    shape.after_pattern = "circle|polygon"
+    let truth = terminal("BOOLEAN", "(?:true|false)(?!$RADAR_NAME)")
+    truth.after = "showLegend"
+    truth.after_pattern = "true|false"
+    out.append_move([move shape, move truth])
+    out.append_move(acc_terminals())
+    out.append_move([
+        title_terminal(RADAR_NAME), terminal("NUMBER", "(?:[0-9]+\\.[0-9]+(?!\\.))|(?:0|[1-9][0-9]*(?!\\.))", "0123456789"), string_terminal(), terminal("ID", "[\\w]([-\\w]*\\w)?")
+        newline_terminal()
+    ])
+    out.append_move(hidden_terminals())
+    out
+}
+
+/// A name with the label it may have after it.
+fn RadarParser.named(mut p: RadarParser) -> (str, str) fails { Fault } {
+    let name = p.r.expect("ID")?
+    if !p.r.eat("[") { return (name.clone(), name) }
+    let label = string_value(p.r.expect("STRING")?)
+    p.r.expect("]")?
+    (name, label)
+}
+
+fn RadarParser.entry(mut p: RadarParser, detailed: bool) -> RadarEntry fails { Fault } {
+    if !detailed { return RadarEntry { value: to_number(p.r.expect("NUMBER")?) } }
+    let axis = p.r.expect("ID")?
+    p.r.eat(":")
+    RadarEntry { axis: .Some(axis), value: to_number(p.r.expect("NUMBER")?) }
+}
+
+fn RadarParser.curve(mut p: RadarParser) fails { Fault } {
+    let (name, label) = p.named()?
+    p.r.expect("{")?
+    p.r.newlines()
+    if !p.r.sees("NUMBER") && !p.r.sees("ID") { fail p.r.wrong("a number or an axis name") }
+    let detailed = p.r.sees("ID")
+    let entries: Vec<RadarEntry> = [p.entry(detailed)?]
+    while p.r.eat(",") {
+        p.r.newlines()
+        entries.push(p.entry(detailed)?)
+    }
+    p.r.newlines()
+    p.r.expect("}")?
+    p.db.curves.push(RadarCurve { name, label, entries: [] })
+    p.entries.push(entries)
+}
+
+fn RadarParser.option(mut p: RadarParser, expected: str) fails { Fault } {
+    let name = p.r.name()
+    if !(name is "showLegend" | "ticks" | "max" | "min" | "graticule") { fail p.r.wrong(expected) }
+    p.r.i += 1
+    match name {
+        "showLegend" => p.db.show_legend = p.r.expect("BOOLEAN")? == "true"
+        "graticule" => p.db.polygon = p.r.expect("GRATICULE")? == "polygon"
+        _ => {
+            let value = to_number(p.r.expect("NUMBER")?)
+            match name {
+                "ticks" => p.db.ticks = value
+                "max" => p.db.max = .Some(value)
+                _ => p.db.min = value
+            }
+        }
+    }
+}
+
+fn RadarParser.statement(mut p: RadarParser) fails { Fault } {
+    if p.r.eat("NEWLINE") { return }
+    if p.r.heading(mut p.db.heading) {
+        p.r.end_of_line()?
+    } else if p.r.eat("axis") {
+        while true {
+            let (name, label) = p.named()?
+            p.db.axes.push(RadarAxis { name, label })
+            if !p.r.eat(",") { break }
+        }
+    } else if p.r.eat("curve") {
+        while true {
+            p.curve()?
+            if !p.r.eat(",") { break }
+        }
+    } else {
+        p.option("an axis, a curve, an option, a title, or a line break")?
+        while p.r.eat(",") { p.option("an option")? }
+    }
+}
+
+fn parse_radar(source: str, title: str) -> RadarDb fails { Fault } {
+    let p = RadarParser { r: read_lexemes(source, radar_terminals())? }
+    p.r.newlines()
+    if !p.r.eat("radar-beta:") {
+        p.r.expect("radar-beta")?
+        p.r.eat(":")
+    }
+    p.r.newlines()
+    while !p.r.done() { p.statement()? }
+    let db = p.db.clone()
+    for i in 0..db.curves.len() {
+        let entries = p.entries[i]
+        if entries[0].axis is .None {
+            for e in entries { db.curves[i].entries.push(e.value) }
+            continue
+        }
+        if db.axes.is_empty() { fail plain_fault("Axes must be populated before curves for reference entries", .Semantic) }
+        for axis in db.axes {
+            let value: Option<f64> = .None
+            for e in entries { if value is .None && e.axis is .Some(name) && name == axis.name { value = .Some(e.value) } }
+            let .Some(v) = value else { fail plain_fault("Missing entry for axis ${axis.label}", .Semantic) }
+            db.curves[i].entries.push(v)
+        }
+    }
+    db.ticks = geo.js.min(db.ticks, 32.0)
+    db.heading = db.heading.or(title)
+    db
+}

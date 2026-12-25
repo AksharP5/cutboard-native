@@ -120,7 +120,8 @@ priv fn grab_handle(mut e: Editor, mut p: Press, event: Pointer, selected: [u64]
     p.resize.handle = .Some(grabbed.handle)
     p.resize.is_resizing = true
     p.resize.offset = shape.get_resize_offset_xy(.Some(grabbed.handle), e.scene, selected, p.origin)
-    p.originals = .Some(shape.Originals.of(e.scene, selected))
+    // Undoing can leave another image being cropped than the one that is selected.
+    p.originals = .Some(if e.find(e.state.cropping_element_id) is .Some(i) { shape.Originals.of(e.scene, [i]) } else { shape.Originals.of(e.scene, selected) })
     if selected.len() == 1 {
         let x = e.scene.elements[selected[0]]
         if x.is_linear() && x.points.len() == 2 { p.resize.arrow_direction = shape.get_resize_arrow_direction(.Some(grabbed.handle), x) }
@@ -170,17 +171,13 @@ pub fn Editor.get_transform_handle_at(mut e: Editor, selected: [u64], p: geo.Poi
 
 /// `handleSelectionOnPointerUp`: what a click does, one that did not drag. `was_resizing` is from before the release.
 /// `true` when the release is completely handled.
-priv fn selection_pointer_up(mut e: Editor, p: Press, event: Pointer, was_resizing: bool) -> bool {
+priv fn selection_pointer_up(mut e: Editor, p: Press, event: Pointer, was_resizing: bool, was_dragging_point: bool) -> bool {
     if e.state.context_menu.is_some() { return false }
     let is_click = !p.drag.has_occurred
     let is_lasso = e.state.active_tool.ty is .Lasso
-    let line: Option<str> = .None
     let is_editing_line = false
-    let is_dragging_point = false
     if e.state.selected_linear_element is .Some(editor) {
-        line = .Some(editor.element_id.clone())
         is_editing_line = editor.is_editing
-        is_dragging_point = editor.is_dragging
     }
     let hit = e.find(p.hit.element)
 
@@ -197,7 +194,7 @@ priv fn selection_pointer_up(mut e: Editor, p: Press, event: Pointer, was_resizi
             e.select([i])
         } else if e.is_selected(id) {
             let is_in_group = shape.is_selected_via_group(e.scene.elements[i], e.state.editing_group_id, e.state.selected_group_ids)
-            if is_in_group || !is_dragging_point { e.remove_from_selection([i]) }
+            if is_in_group || !was_dragging_point { e.remove_from_selection([i]) }
         } else if e.scene.elements[i].frame_id is .Some(frame) && e.is_selected(frame) {
             e.swap_frame_for_child(i)
         } else {
@@ -205,7 +202,8 @@ priv fn selection_pointer_up(mut e: Editor, p: Press, event: Pointer, was_resizi
         }
     }
 
-    if is_lasso || !is_click || was_resizing { return false }
+    // The move that pulls a new point out of a line is no drag yet, but no click either.
+    if is_lasso || !is_click || was_resizing || p.hit.pulled_midpoint { return false }
     if hit is .Some(i) { if e.scene.elements[i].is_elbow_arrow() { return false } }
     let hits_only_box = if hit is .Some(i) {
         let threshold = e.get_element_hit_threshold(i)

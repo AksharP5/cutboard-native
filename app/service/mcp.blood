@@ -1,0 +1,143 @@
+/// The drawing for agents: the Model Context Protocol over standard input and output, one JSON-RPC message per line.
+namespace service
+
+priv const PROTOCOLS: [str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
+priv const INSTRUCTIONS: str = "Control the same document shown in the Cutboard window. Inspect get_scene and get_selection before editing. Use batch for atomic multi-step edits, undo to reverse one edit, and expectedRevision to reject edits based on stale state. To see the drawing, call export_file with format png and no path: the answer is an image. Without a window the same tools work on the file, and every change is saved to it. File paths refer to this computer."
+
+/// Serves until standard input ends.
+fn serve_mcp(move o: Whereabouts, version: str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
+{
+    let k = Keeper.new(move o)
+    let commands = Commands.new()
+    scope {
+        let work = fork { k.work() }
+        let link = Link {}
+        let input = Input {}
+        while input.line() is .Some(line) {
+            if line.trim() == "" { continue }
+            if answer_message(mut link, k, commands, version, line) is .Some(answer) { print_line(answer) }
+        }
+        link.close()
+        k.stop()
+        work.join_ok()
+    }
+    k.close()
+}
+
+/// The answer to one message; notifications have none.
+priv fn answer_message(mut link: Link, k: Keeper, commands: Commands, version: str, line: str) -> Option<str>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock }
+{
+    let message = (try std.json.Value.parse(line)).ok() ?? return .Some(rpc_error("null", -32700, "Parse error"))
+    let method = text_if(message, "method") ?? {
+        // An answer to something we never asked, or no message at all.
+        return if message.get_view("result").is_some() || message.get_view("error").is_some() { .None } else { .Some(rpc_error("null", -32600, "Invalid request")) }
+    }
+    let id = if message.get_view("id") is .Some(v) { v.encode() } else { return .None }
+    let params = if message.get_view("params") is .Some(v) { v.to_owned() } else { std.json.Value.Null }
+    let result = match method {
+        "initialize" => {
+            let asked = text_of_field(params, "protocolVersion")
+            let protocol = if PROTOCOLS.any({ p => p == asked }) { asked } else { PROTOCOLS[0].clone() }
+            "{\"protocolVersion\":\"$protocol\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"cutboard\",\"title\":\"Cutboard\",\"version\":\"$version\"},\"instructions\":${std.json.Value.Str(INSTRUCTIONS.clone()).encode()}}"
+        }
+        "ping" => "{}"
+        "tools/list" => {
+            let w = std.json.Writer.with_capacity(65536)
+            w.begin_object()
+            commands.manifest(false, mut w, "tools")
+            w.end_object()
+            (move w).finish()
+        }
+        "tools/call" => {
+            let name = text_if(params, "name") ?? return .Some(rpc_error(id, -32602, "tools/call needs the name of a tool."))
+            let given = if params.get_view("arguments") is .Some(v) { v.to_owned() } else { std.json.Value.Null }
+            let done = try call_tool(mut link, k, name, given)
+            match move done {
+                .Ok(text) => text
+                .Err(why) => "{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":${std.json.Value.Str("${why.code}: ${why.message}").encode()}}]}"
+            }
+        }
+        _ => return .Some(rpc_error(id, -32601, "Method not found: $method"))
+    }
+    .Some("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}")
+}
+
+priv fn rpc_error(id: str, code: i64, message: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${std.json.Value.Str(message.clone()).encode()}}}" }
+
+priv fn call_tool(mut link: Link, k: Keeper, name: str, given: std.json.Value) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock } fails { Failure } {
+    let params = if given is .Null { "{}" } else if given is .Object { .. } { whole_paths(name, given).encode() } else { fail invalid("The arguments of a tool are a JSON object.") }
+    let result = link.ask(k, name, params)?
+    if result.starts_with("{\"format\":\"png\"") {
+        let picture = std.json.Value.parse(result) catch { _ => std.json.Value.Null }
+        if text_if(picture, "data") is .Some(data) {
+            let about = "{\"format\":\"png\",\"mimeType\":\"image/png\"}"
+            return "{\"content\":[{\"type\":\"image\",\"data\":\"$data\",\"mimeType\":\"image/png\"},{\"type\":\"text\",\"text\":${std.json.Value.Str(about.clone()).encode()}}],\"structuredContent\":$about}"
+        }
+    }
+    let text = std.json.Value.Str(result.clone()).encode()
+    "{\"content\":[{\"type\":\"text\",\"text\":$text}],\"structuredContent\":$result}"
+}
+
+/// Standard input, line by line.
+priv struct Input { buffer: std.bytes.Bytes = std.bytes.Bytes.new(), seen: u64 = 0, is_over: bool = false }
+
+/// The next line, waiting for it; nothing once the input has ended.
+fn Input.line(mut i: Input) -> Option<str> needs { std.sys.Stdio } {
+    while true {
+        if std.bytes.find_byte_opt(i.buffer.view_range(i.seen, i.buffer.len()), 10) is .Some(n) {
+            let line = std.text.from_utf8_lossy(i.buffer.view_range(0, i.seen + n))
+            i.buffer.consume(i.seen + n + 1)
+            i.seen = 0
+            return .Some(line)
+        }
+        i.seen = i.buffer.len()
+        if i.is_over {
+            if i.buffer.is_empty() { return .None }
+            let rest = std.text.from_utf8_lossy(i.buffer.view_of())
+            i.buffer.clear()
+            i.seen = 0
+            return .Some(rest)
+        }
+        if ((try std.sys.Stdio.read_in(mut i.buffer)).ok() ?? 0) == 0 { i.is_over = true }
+    }
+    .None
+}
+
+priv fn print_line(text: str) needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 1)
+    out.push_str(text)
+    out.push_byte(10)
+    let _ = try std.sys.Stdio.write_out(out.view_of())
+}
+
+/// `rpc`: requests on standard input, answers on standard output, all of one client, so that a gesture or a text can
+/// go on over several lines.
+fn serve_rpc(move o: Whereabouts)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
+{
+    let k = Keeper.new(move o)
+    scope {
+        let work = fork { k.work() }
+        let link = Link {}
+        let input = Input {}
+        while input.line() is .Some(line) {
+            if line.trim() == "" { continue }
+            let Request { id, method, params, .. } = request_of(line) ?? {
+                print_line("{\"id\":null,${error_json(failure("INVALID_REQUEST", "Expected one line of JSON with an id, a method and params."))}}")
+                continue
+            }
+            let given = if params is .Null { "{}" } else { whole_paths(method, params).encode() }
+            let done = try link.ask(k, method, given)
+            match done {
+                .Ok(result) => print_line("{\"id\":${id.encode()},\"result\":$result}")
+                .Err(why) => print_line("{\"id\":${id.encode()},${error_json(why)}}")
+            }
+        }
+        link.close()
+        k.stop()
+        work.join_ok()
+    }
+    k.close()
+}

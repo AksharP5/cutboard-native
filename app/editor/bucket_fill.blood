@@ -1,23 +1,121 @@
-/// The paint bucket. Port of `App.bucketFill.ts`. Open: `is_tool_supported` refuses the tool.
+/// The paint bucket. Port of `App.bucketFill.ts`.
 namespace editor
 
-pub struct BucketFill {
+@derive(Copy) pub struct BucketFill {
     /// `pending`: where the press was, until its release fills.
     pub pending: Option<geo.Point> = .None
 }
 
 pub fn bucket_fill_pointer_down(mut e: Editor, pointer: geo.Point) { e.bucket_fill.pending = .Some(pointer) }
 
-/// Fills, on a real release with the tool still active.
-pub fn bucket_fill_pointer_up(mut e: Editor) { e.bucket_fill.pending = .None }
+/// Fills where the press was, on a real release with the tool still active.
+pub fn bucket_fill_pointer_up(mut e: Editor) {
+    if std.mem.take(mut e.bucket_fill.pending) is .Some(at) { fill_region(mut e, at) }
+}
 
 pub fn bucket_fill_cancel(mut e: Editor) { e.bucket_fill.pending = .None }
 
-/// `cycleBackgroundColor`: the key of the tool pressed again.
-pub fn bucket_fill_cycle_color(mut e: Editor) {}
+/// `cycleBackgroundColor`: the key of the tool pressed again. White is left out.
+pub fn bucket_fill_cycle_color(mut e: Editor) {
+    let picks = [c.clone() for c in model.BUCKET_FILL_BACKGROUND_PICKS if c != model.COLOR_WHITE]
+    let current = paint_color(e)
+    let next = if picks.find_index({ c => c == current }) is .Some(i) { (i + 1) % picks.len() } else { 0 }
+    let _ = perform(mut e, .ChangeBucketFillBackgroundColor { color: picks[next].clone() }, .Keyboard)
+}
 
-/// `openTemporaryEyeDropper` and `closeTemporaryEyeDropper`, while Alt is held.
-pub fn bucket_fill_eye_dropper(mut e: Editor, is_open: bool) {}
+/// `openTemporaryEyeDropper` and `closeTemporaryEyeDropper`, while Alt is held. Another picker that is open stays.
+pub fn bucket_fill_eye_dropper(mut e: Editor, is_open: bool) {
+    if is_open {
+        if e.ui.eye_dropper.is_none() { open_eye_dropper(mut e, .BucketFill) }
+        return
+    }
+    if e.ui.eye_dropper is .Some(target) { if target is .BucketFill { e.ui.eye_dropper = .None } }
+}
 
-/// `getBucketFillBackgroundColor`: what the bucket fills with, for its cursor.
-pub fn bucket_fill_color(e: Editor) -> str { e.state.current_item_background_color.clone() }
+/// `getBucketFillBackgroundColor`, as the theme shows it: the paint on the cursor.
+pub fn bucket_fill_color(e: Editor) -> str {
+    let color = paint_color(e)
+    if e.state.theme is .Dark { model.apply_dark_mode_filter(color) } else { color }
+}
+
+/// What the bucket fills with. Shapes may have no background, but a fill without one would not show.
+priv fn paint_color(e: Editor) -> str {
+    let color = e.state.current_item_background_color
+    if model.is_transparent(color) { model.COLOR_GREEN[model.DEFAULT_ELEMENT_BACKGROUND_COLOR_INDEX].clone() } else { color.clone() }
+}
+
+priv const BUCKET_FILL_TOAST: f64 = 3000.0
+
+priv fn fill_region(mut e: Editor, at: geo.Point) {
+    let hit = e.get_element_at_position(at)
+    let found = shape.compute_bucket_fill_polygon(e.scene, at) catch { reason => {
+        // No region, but there may be paint under the pointer, such as a fill whose shapes are gone.
+        if hit is .Some(i) {
+            if shape.is_bucket_fill_compatible(e.scene.elements[i]) {
+                repaint(mut e, i)
+                return
+            }
+        }
+        let message = match reason {
+            .NoOwner => return
+            .TooComplex => "bucketfill.tooComplex"
+            .OpenRegion | .TooSmall | .InvalidPolygon => "bucketfill.noRegion"
+        }
+        e.toast(model.Toast { message, duration: .Some(BUCKET_FILL_TOAST) })
+        return
+    } }
+    if hit is .Some(i) {
+        if shape.is_restylable_fill(e.scene.elements[i], e.scene, found.points) {
+            repaint(mut e, i)
+            return
+        }
+    }
+
+    let origin = found.points[0]
+    let size = geo.get_size_from_points(found.points)
+    let frame_id: Option<str> = .None
+    let group_ids: Vec<str> = []
+    if found.owner is .Some(o) {
+        let owner = e.scene.elements[o]
+        frame_id = if owner.is_frame_like() { .Some(owner.id.clone()) } else { owner.frame_id.clone() }
+        group_ids = owner.group_ids.clone()
+    } else {
+        if e.get_top_layer_frame_at(at) is .Some(f) { frame_id = .Some(e.scene.elements[f].id.clone()) }
+        // Only the groups that everything around the region is in.
+        for n in 0..found.boundaries.len() {
+            let others = e.scene.elements[found.boundaries[n]].group_ids
+            if n == 0 { group_ids = others.clone() } else { group_ids.retain { id => others.any({ o => o == id }) } }
+        }
+    }
+    let fill = model.new_linear_element(model.Element {
+        ty: .Line
+        x: origin.x
+        y: origin.y
+        width: size.width
+        height: size.height
+        points: [p.sub(origin) for p in found.points]
+        polygon: true
+        stroke_color: model.COLOR_TRANSPARENT.clone()
+        background_color: paint_color(e)
+        fill_style: e.state.current_item_fill_style
+        stroke_width: 1.0
+        stroke_style: .Solid
+        roughness: 0.0
+        opacity: e.state.current_item_opacity
+        frame_id: move frame_id
+        group_ids: move group_ids
+    }, mut e.scene.env)
+    e.scene.insert_elements_at_index([move fill], .Some(found.index))
+    e.store.schedule_capture()
+}
+
+/// `restyle`: gives a fill the current paint, as one step of undo.
+priv fn repaint(mut e: Editor, i: u64) {
+    let color = paint_color(e)
+    let x = e.scene.elements[i]
+    let style = e.state.current_item_fill_style
+    let opacity = e.state.current_item_opacity
+    if x.background_color == color && x.fill_style == style && x.opacity == opacity { return }
+    let _ = e.scene.mutate(i, model.ElementUpdate { background_color: .Some(move color), fill_style: .Some(style), opacity: .Some(opacity) })
+    e.store.schedule_capture()
+}

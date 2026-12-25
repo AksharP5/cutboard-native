@@ -1,0 +1,123 @@
+/// Text entry by a client: it starts an edit, sends the text as often as it changes, and finishes or cancels. Until then
+/// the drawing takes no other edits, and the whole entry is one undo step.
+namespace service
+
+priv struct TextEdit {
+    id: str
+    client: u64
+    element: str
+    /// The drawing before the edit.
+    elements: Vec<model.Element>
+}
+
+fn Session.begin_typing(mut s: Session, mut e: editor.Editor, client: u64, p: std.json.Value, now: f64, mut w: std.json.Writer) fails { Failure } {
+    if s.typing.is_some() || e.state.editing_text_element.is_some() {
+        fail failure("BUSY", "A text edit is already active. Finish or cancel it before starting another edit.")
+    }
+    s.finish_interaction(mut e, now)
+    let at = geo.pt(number_of(p, "x"), number_of(p, "y"))
+    let hit: Option<u64> = .None
+    if text_if(p, "id") is .Some(id) {
+        let i = find_element(e, id)?
+        if !(e.scene.elements[i].ty is .Text) && !e.scene.elements[i].is_text_bindable_container() { fail invalid("This element cannot contain bound text.") }
+        hit = .Some(i)
+    } else if flag_of(p, "hitTest") {
+        hit = e.get_element_at_position(at)
+        if hit is .Some(i) { if !(e.scene.elements[i].ty is .Text) && !e.scene.elements[i].is_text_bindable_container() { hit = .None } }
+    }
+    let element: Option<str> = .None
+    if hit is .Some(i) {
+        let x = e.scene.elements[i]
+        if x.ty is .Text { element = .Some(x.id.clone()) } else if e.scene.get_bound_text_element(x) is .Some(label) { element = .Some(label.id.clone()) }
+    }
+    let elements = e.scene.elements.clone()
+    if element.is_none() {
+        let entry = Fields {}
+        entry.set_text("text", " ")
+        entry.set_number("x", at.x)
+        entry.set_number("y", at.y)
+        if hit is .Some(i) { entry.set_text("containerId", e.scene.elements[i].id) }
+        if p.get_view("style") is .Some(style) { entry.set("style", style.to_owned()) }
+        let made = add_text(mut e, (move entry).finish()) catch {
+            Failure { code, message } => {
+                e.scene.elements = move elements
+                e.scene.reindex()
+                fail Failure { code, message }
+            }
+        }
+        element = .Some(made[0].clone())
+    }
+    let text = element ?? ""
+    let id = e.scene.env.random_id()
+    let edit = TextEdit { id: id.clone(), client, element: text.clone(), elements: move elements }
+    s.typing = .Some(move edit)
+    s.settle(mut e, now)
+    let i = find_element(e, text)?
+    w.field_str("sessionId", id)
+    w.field_str("elementId", text)
+    w.field_str("text", if e.scene.elements[i].original_text == " " { "" } else { e.scene.elements[i].original_text })
+}
+
+priv fn no_text_session() -> Failure { failure("TEXT_SESSION_CONFLICT", "This text edit session has ended or changed.") }
+
+fn Session.type_text(mut s: Session, mut e: editor.Editor, p: std.json.Value, now: f64, mut w: std.json.Writer) fails { Failure } {
+    let .Some(edit) = s.typing else { fail no_text_session() }
+    if edit.id != text_of_field(p, "sessionId") { fail no_text_session() }
+    let element = edit.element.clone()
+    let i = e.scene.position(element) ?? fail no_text_session()
+    let fields = Fields {}
+    let text = text_of_field(p, "text")
+    fields.set_text("text", text)
+    fields.set_text("originalText", text)
+    write_fields(mut e, i, (move fields).finish(), true)?
+    s.settle(mut e, now)
+    w.field_str("sessionId", text_of_field(p, "sessionId"))
+    w.field_str("elementId", element)
+}
+
+fn Session.end_typing(mut s: Session, mut e: editor.Editor, client: u64, p: std.json.Value, now: f64, mut w: std.json.Writer) fails { Failure } {
+    let cancels = flag_of(p, "cancel")
+    let takeover = flag_of(p, "takeover")
+    if s.typing is .Some(edit) {
+        if edit.id != text_of_field(p, "sessionId") && !takeover { fail no_text_session() }
+        if edit.client != client && !takeover { fail failure("BUSY", "This text edit belongs to another connected client.") }
+        w.field_str("elementId", edit.element)
+    } else if takeover && e.state.editing_text_element is .Some(id) {
+        w.field_str("elementId", id)
+        let session = e.text_editor.session
+        editor.submit_text_session(mut e, session)
+        s.settle(mut e, now)
+    } else {
+        fail no_text_session()
+    }
+    if cancels { s.cancel_typing(mut e, now) } else { s.finish_typing(mut e, now) }
+    w.field_bool("canceled", cancels)
+}
+
+/// Keeps what was written. A text left empty goes away.
+fn Session.finish_typing(mut s: Session, mut e: editor.Editor, now: f64) {
+    let edit = std.mem.take(mut s.typing) ?? return
+    if e.scene.position(edit.element) is .Some(i) {
+        if model.js_trim(e.scene.elements[i].original_text) == "" { let _ = delete_elements(mut e, [i]) }
+    }
+    e.store.schedule_capture()
+    s.settle(mut e, now)
+}
+
+/// Puts the drawing back as it was.
+fn Session.cancel_typing(mut s: Session, mut e: editor.Editor, now: f64) {
+    let edit = std.mem.take(mut s.typing) ?? return
+    let TextEdit { elements, .. } = move edit
+    e.scene.elements = move elements
+    e.scene.reindex()
+    s.settle(mut e, now)
+}
+
+/// A connection closed: what it was doing ends as if it had finished it.
+pub fn Session.forget_client(mut s: Session, mut e: editor.Editor, client: u64, now: f64) {
+    if s.typing is .Some(edit) { if edit.client == client { s.finish_typing(mut e, now) } }
+    if s.preview is .Some(shown) { if shown.client == client { s.end_preview(mut e) } }
+    if s.drawing == .Some(client) { s.finish_interaction(mut e, now) }
+    s.release_jobs(mut e, client, now)
+    let _ = s.observe(e)
+}

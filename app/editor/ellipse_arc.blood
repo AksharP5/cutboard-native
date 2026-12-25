@@ -31,6 +31,8 @@ pub struct EllipseArcTool {
     priv turned: f64 = 0.0
     priv last_angle: f64 = 0.0
     priv cursor: Cursor = .Auto
+    priv device: model.PointerType = .Mouse
+    priv last_pointer: geo.Point = geo.pt(0.0, 0.0)
     priv change: ArcChange = ArcChange {}
 }
 
@@ -79,7 +81,7 @@ priv fn size_without_growth(ellipse: model.Element, change: ArcChange) -> geo.Si
     now
 }
 
-/// `handleSidePointerDown`: `true` when a side was grabbed. The press then belongs to `ellipse_arc_pointer`.
+/// `handleSidePointerDown`: `true` when a side was grabbed. The press then belongs to `drag_ellipse_arc_side` and `ellipse_arc_release`.
 pub fn ellipse_arc_pointer_down(mut e: Editor, selected: [u64], origin: geo.Point, event: Pointer) -> bool {
     let .Some(side) = side_at(mut e, selected, origin, event.device) else { return false }
     let x = e.scene.elements[selected[0]]
@@ -97,25 +99,26 @@ pub fn ellipse_arc_pointer_down(mut e: Editor, selected: [u64], origin: geo.Poin
         last_angle: angle_at(x, geo.Size { width: x.width, height: x.height }, origin)
         cursor: cursor.clone()
         change: move change
+        device: event.device
+        last_pointer: geo.pt(event.x, event.y)
     }
     e.set_cursor(move cursor)
     true
 }
 
-/// Moves and the release while `is_dragging`.
-pub fn ellipse_arc_pointer(mut e: Editor, event: Pointer) {
-    if event.phase is .Move {
-        drag_side(mut e, event)
-        return
-    }
+/// The release while `is_dragging`, or what makes up for a lost one: that says nothing of where the pointer is.
+pub fn ellipse_arc_release(mut e: Editor, at: Option<geo.Point>) {
+    let (device, last) = (e.ellipse_arc.device, e.ellipse_arc.last_pointer)
     e.ellipse_arc = EllipseArcTool { unit: e.ellipse_arc.unit }
     e.state.cursor_button = .Up
     e.reset_cursor()
-    if event.device is .Mouse { e.refresh_hover_later(.Some(geo.pt(event.x, event.y))) }
+    if device is .Mouse { e.refresh_hover_later(.Some(at ?? last)) }
     e.store.schedule_capture()
 }
 
-priv fn drag_side(mut e: Editor, event: Pointer) {
+/// A move while `is_dragging`.
+pub fn drag_ellipse_arc_side(mut e: Editor, event: Pointer) {
+    e.ellipse_arc.last_pointer = geo.pt(event.x, event.y)
     let .Some(i) = e.scene.position(e.ellipse_arc.element) else { return }
     if e.scene.elements[i].is_deleted || !(e.scene.elements[i].ty is .Ellipse) { return }
     let turn = std.f64.TAU
@@ -196,7 +199,7 @@ priv fn are_sides_close(x: model.Element, zoom: f64) -> bool {
     let ArcSides { center, start, end } = arc_sides(x)
     let a = start.sub(center)
     let b = end.sub(center)
-    let angle = std.f64.atan2(a.x * b.y - a.y * b.x, a.x * b.x + a.y * b.y).abs()
+    let angle = geo.js.atan2(a.x * b.y - a.y * b.x, a.x * b.x + a.y * b.y).abs()
     angle < SIDES_APART_ANGLE && geo.point_distance(start, end) * zoom < SIDES_APART_DISTANCE
 }
 
@@ -222,10 +225,10 @@ priv fn distance_to_side(p: geo.Point, center: geo.Point, end: geo.Point, margin
 priv fn side_cursor(x: model.Element, side: ArcSide) -> Cursor {
     let ArcSides { center, start, end } = arc_sides(x)
     if side is .Start {
-        let angle = geo.radians_to_degrees(std.f64.atan2(start.x - center.x, center.y - start.y))
+        let angle = geo.radians_to_degrees(geo.js.atan2(start.x - center.x, center.y - start.y))
         return .Rotate { degrees: geo.js.round(angle / ROTATE_CURSOR_STEP) * ROTATE_CURSOR_STEP }
     }
-    let across = std.f64.atan2(end.y - center.y, end.x - center.x) + std.f64.PI / 2.0
+    let across = geo.js.atan2(end.y - center.y, end.x - center.x) + std.f64.PI / 2.0
     let index = geo.js.round(across / (std.f64.PI / 4.0)) % 4.0
     if index < 0.0 { index += 4.0 }
     if index == 0.0 { .EwResize } else if index == 1.0 { .NwseResize } else if index == 2.0 { .NsResize } else { .NeswResize }
@@ -237,7 +240,7 @@ priv fn angle_at(x: model.Element, size: geo.Size, p: geo.Point) -> f64 {
     let ry = size.height / 2.0
     let center = geo.pt(x.x + rx, x.y + ry)
     let at = geo.point_rotate_rads(p, center, -x.angle)
-    std.f64.atan2((at.y - center.y) / (if ry == 0.0 { 1.0 } else { ry }), (at.x - center.x) / (if rx == 0.0 { 1.0 } else { rx }))
+    geo.js.atan2((at.y - center.y) / (if ry == 0.0 { 1.0 } else { ry }), (at.x - center.x) / (if rx == 0.0 { 1.0 } else { rx }))
 }
 
 /// `actionConvertToPieSlice`, for the only selected element, if it is a whole ellipse.

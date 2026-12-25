@@ -1,0 +1,306 @@
+/// What an XY chart says, and reading its text. Port of Pele's `diagrams/xychart/db.ts`, `lexer.ts` and `parser.ts`.
+namespace mermaid
+
+/// The category axis has names for places, or is `linear` and runs from one number to another.
+struct XyAxis { title: str = "", linear: bool = false, categories: Vec<str> = [], min: f64 = 0.0, max: f64 = 0.0 }
+
+/// `values` has one for each category; a category can be without. `labels` are those on the points of a line, empty when none has one.
+struct XyPlot { bar: bool, title: str, values: Vec<Option<f64>>, labels: Vec<str> = [] }
+
+/// `ranged` says that the text gives the range of the value axis; otherwise it comes from the data.
+struct XyChartDb { title: str = "", acc: Accessible = Accessible {}, orientation: str = "", x: XyAxis = XyAxis {}, x_set: bool = false, y_title: str = "", min: f64, max: f64, ranged: bool = false, plots: Vec<XyPlot> = [] }
+
+fn XyChartDb.set_x_range(mut db: XyChartDb, min: f64, max: f64) {
+    db.x = XyAxis { title: db.x.title.clone(), linear: true, min, max }
+    db.x_set = true
+}
+
+fn XyChartDb.add_plot(mut db: XyChartDb, bar: bool, title: str, values: Vec<f64>, labels: Vec<str>) {
+    // The first series fixes the range of the category axis when no statement did.
+    if !db.x_set { db.set_x_range(1.0, values.len().to_f64()) }
+    let n = if db.x.linear { values.len() } else { db.x.categories.len() }
+    let plot = XyPlot { bar, title: trim(title), values: [] }
+    for i in 0..n {
+        if i >= values.len() {
+            plot.values.push(.None)
+            continue
+        }
+        plot.values.push(.Some(values[i]))
+        if db.ranged { continue }
+        if values[i] < db.min { db.min = values[i] }
+        if values[i] > db.max { db.max = values[i] }
+    }
+    let labeled = false
+    for label in labels { if !is_blank_text(label) { labeled = true } }
+    // Mermaid accepts labels on the points of a bar series and ignores them.
+    if labeled && !bar { for label in labels { plot.labels.push(trim(label)) } }
+    db.plots.push(plot)
+}
+
+/// Text that Mermaid's lexer takes for a rule of its own, as the grammar's quoting is broken there. It is passed over and leaves the state.
+priv fn broken_rule() -> str {
+    "`)${repeat(" ", 36)}{ this.pushstate(md_string); }\n<md_string>(?:(?!`\").)+${repeat(" ", 18)}{ return md_str; }\n<md_string>(?:`"
+}
+
+fn MarkScan.sees_whole(l: MarkScan, word: str) -> bool { l.sees_word(word) && !is_word(l.byte(word.len())) }
+
+fn MarkScan.enter(mut l: MarkScan, name: str, len: u64, state: str) {
+    l.emit(name, l.p + len)
+    l.push(state)
+}
+
+/// The statements, which a word starts. False when none does here.
+fn MarkScan.xy_word(mut l: MarkScan) -> bool {
+    if l.sees_whole("title") {
+        l.emit("title", l.p + 5)
+    } else if l.sees_whole("xychart-beta") {
+        l.emit("XYCHART", l.p + 12)
+    } else if l.sees_whole("xychart") {
+        l.emit("XYCHART", l.p + 7)
+    } else if l.sees_whole("x-axis") {
+        l.enter("X_AXIS", 6, "axis")
+    } else if l.sees_whole("y-axis") {
+        l.enter("Y_AXIS", 6, "axis")
+    } else if l.sees_word("vertical") {
+        l.emit("CHART_ORIENTATION", l.p + 8)
+    } else if l.sees_word("horizontal") {
+        l.emit("CHART_ORIENTATION", l.p + 10)
+    } else if l.sees_whole("line") {
+        l.enter("LINE", 4, "data")
+    } else if l.sees_whole("bar") {
+        l.enter("BAR", 3, "data")
+    } else {
+        return l.xy_accessibility()
+    }
+    true
+}
+
+fn MarkScan.xy_accessibility(mut l: MarkScan) -> bool {
+    let descr = l.sees_word("accdescr")
+    if !descr && !l.sees_word("acctitle") { return false }
+    let k = skip_space(l.src, l.p + 8)
+    if at(l.src, k) == ':' {
+        l.emit(if descr { "acc_descr" } else { "acc_title" }, skip_space(l.src, k + 1))
+        l.push(if descr { "acc_descr" } else { "acc_title" })
+        return true
+    }
+    if !descr || at(l.src, k) != '{' { return false }
+    l.p = skip_space(l.src, k + 1)
+    l.push("acc_descr_multiline")
+    true
+}
+
+/// Only a line break right after an axis or a series ends it; one after spaces is passed over with them, and the state goes on to the next line.
+fn MarkScan.xy_break(mut l: MarkScan) {
+    let c = l.byte()
+    if l.state is "axis" | "data" && (c == '\n' || l.byte(1) == '\n') {
+        l.emit("NEWLINE", if c == '\n' { l.p + 1 } else { l.p + 2 })
+        l.pop()
+        return
+    }
+    l.emit_run("NEWLINE") { c => c == '\n' || c == '\r' }
+}
+
+/// Text in quotes or after an accessibility keyword.
+fn MarkScan.xy_text(mut l: MarkScan) {
+    match l.state {
+        "string" => if l.byte() == '"' {
+            l.p += 1
+            l.pop()
+        } else {
+            l.emit_until("STR", "\"")
+        }
+        "acc_descr_multiline" => if l.byte() == '}' {
+            l.p += 1
+            l.pop()
+        } else {
+            l.emit_until("acc_descr_multiline_value", "}")
+        }
+        _ => {
+            l.emit_until("${l.state}_value", "\n")
+            l.pop()
+        }
+    }
+}
+
+/// False when the text has something here that no rule takes.
+fn MarkScan.xy_token(mut l: MarkScan) -> bool {
+    let c = l.byte()
+    if l.state is "string" | "acc_title" | "acc_descr" | "acc_descr_multiline" {
+        l.xy_text()
+        return true
+    }
+    if c == '%' && l.byte(1) == '%' {
+        l.p = index_or_end(l.src, "\n", l.p + 2)
+        return true
+    }
+    if c is '\n' | '\r' {
+        l.xy_break()
+        return true
+    }
+    if l.xy_word() { return true }
+    if c == '[' {
+        if l.state == "axis" { l.push("bands") } else if l.state == "data" { l.push("points") }
+        l.emit("SQUARE_BRACES_START", l.p + 1)
+        return true
+    }
+    if c == ']' {
+        if l.state is "points" | "bands" { l.pop() }
+        l.emit("SQUARE_BRACES_END", l.p + 1)
+        return true
+    }
+    if l.state == "axis" && starts_at(l.src, "-->", l.p) {
+        l.emit("ARROW_DELIMITER", l.p + 3)
+        return true
+    }
+    if l.state is "axis" | "points" {
+        let e = l.past("[+-]?(?:\\d+(?:\\.\\d+)?|\\.\\d+)")
+        if e > 0 {
+            l.emit("NUMBER_WITH_DECIMAL", e)
+            return true
+        }
+    }
+    let broken = broken_rule()
+    if c == '`' && l.sees_word(broken) {
+        l.p += broken.len()
+        l.pop()
+    } else if c == '"' {
+        l.p += 1
+        l.push("string")
+    } else if is_letter(c) {
+        l.emit_run("ALPHA", is_letter)
+    } else if is_digit(c) {
+        l.emit_run("NUM", is_digit)
+    } else if is_space(l.src, l.p) {
+        l.p = skip_space(l.src, l.p)
+    } else {
+        let name = xy_sign(c)
+        if name.is_empty() { return false }
+        l.emit(name, l.p + 1)
+    }
+    true
+}
+
+priv fn xy_sign(c: u8) -> str {
+    match c {
+        ':' => "COLON"
+        '+' => "PLUS"
+        ',' => "COMMA"
+        '=' => "EQUALS"
+        '*' => "MULT"
+        '#' => "BRKT"
+        '_' => "UNDERSCORE"
+        '.' => "DOT"
+        '&' => "AMP"
+        '-' => "MINUS"
+        ';' => "SEMI"
+        _ => ""
+    }
+}
+
+priv fn tokenize_xychart(src: str) -> Vec<Mark> {
+    let l = MarkScan.of(src)
+    while !l.done() {
+        if l.xy_token() { continue }
+        l.emit("", l.p)
+        return l.out.clone()
+    }
+    // The rules of the state are tried once more on the empty rest of the text.
+    l.emit(match l.state {
+        "string" => "STR"
+        "acc_title" => "acc_title_value"
+        "acc_descr" => "acc_descr_value"
+        "acc_descr_multiline" => "acc_descr_multiline_value"
+        _ => "EOF"
+    }, l.p)
+    l.emit("$$end", l.p)
+    l.out.clone()
+}
+
+fn MarkReader.sees_xy_word(r: MarkReader) -> bool { r.name() is "AMP" | "NUM" | "ALPHA" | "PLUS" | "EQUALS" | "MULT" | "DOT" | "BRKT" | "MINUS" | "UNDERSCORE" }
+
+fn MarkReader.xy_text(mut r: MarkReader) -> str fails { Fault } {
+    if r.sees("STR") { return r.next() }
+    if !r.sees_xy_word() { fail r.wrong("'STR', 'ALPHA', 'NUM'") }
+    let out = ""
+    while r.sees_xy_word() { out.push(r.next()) }
+    out
+}
+
+fn XyChartDb.axis(mut db: XyChartDb, mut r: MarkReader, is_x: bool) fails { Fault } {
+    let titled = r.sees("STR") || r.sees_xy_word()
+    let title = if titled { r.xy_text()? } else { "" }
+    if is_x && r.sees("SQUARE_BRACES_START") {
+        let categories: Vec<str> = []
+        while true {
+            r.i += 1
+            categories.push(trim(r.xy_text()?))
+            if !r.sees("COMMA") { break }
+        }
+        r.take("SQUARE_BRACES_END")?
+        db.x = XyAxis { categories }
+        db.x_set = true
+    } else if r.sees("NUMBER_WITH_DECIMAL") || !titled {
+        let min = to_number(r.take("NUMBER_WITH_DECIMAL")?)
+        r.take("ARROW_DELIMITER")?
+        let max = to_number(r.take("NUMBER_WITH_DECIMAL")?)
+        if is_x {
+            db.set_x_range(min, max)
+        } else {
+            db.min = min
+            db.max = max
+            db.ranged = true
+        }
+    }
+    if is_x { db.x.title = trim(title) } else { db.y_title = trim(title) }
+}
+
+fn XyChartDb.series(mut db: XyChartDb, mut r: MarkReader, bar: bool) fails { Fault } {
+    let title = if r.sees("SQUARE_BRACES_START") { "" } else { r.xy_text()? }
+    let values: Vec<f64> = []
+    let labels: Vec<str> = []
+    r.take("SQUARE_BRACES_START")?
+    while true {
+        values.push(to_number(r.take("NUMBER_WITH_DECIMAL")?))
+        labels.push(if r.sees("STR") { r.next() } else { "" })
+        if !r.eat("COMMA") { break }
+    }
+    r.take("SQUARE_BRACES_END")?
+    db.add_plot(bar, title, values, labels)
+}
+
+fn MarkReader.ends_xy(r: MarkReader) -> bool { r.name() is "NEWLINE" | "SEMI" | "EOF" }
+
+fn parse_xychart(source: str, title: str) -> XyChartDb fails { Fault } {
+    let r = MarkReader { marks: tokenize_xychart(source) }
+    let db = XyChartDb { title: title.clone(), min: std.f64.INFINITY, max: -std.f64.INFINITY }
+    while true {
+        if r.ends_xy() {
+            r.i += 1
+        } else if r.eat("XYCHART") {
+            if r.sees("CHART_ORIENTATION") { db.orientation = if r.next() == "horizontal" { "horizontal" } else { "vertical" } }
+        } else {
+            break
+        }
+    }
+    while !r.sees("$$end") {
+        let name = r.name()
+        let text = r.next()
+        match name {
+            "title" => db.title = trim(r.xy_text()?)
+            "X_AXIS" => db.axis(mut r, true)?
+            "Y_AXIS" => db.axis(mut r, false)?
+            "LINE" => db.series(mut r, false)?
+            "BAR" => db.series(mut r, true)?
+            "acc_title" => db.acc.title = trim(r.take("acc_title_value")?)
+            "acc_descr" => set_accessible_descr(mut db.acc, trim(r.take("acc_descr_value")?))
+            "acc_descr_multiline_value" => set_accessible_descr(mut db.acc, trim(text))
+            _ => {
+                r.i -= 1
+                fail r.wrong("'title', 'X_AXIS', 'Y_AXIS', 'LINE', 'BAR', 'acc_title', 'acc_descr', 'acc_descr_multiline_value'")
+            }
+        }
+        while r.ends_xy() { r.i += 1 }
+    }
+    db
+}

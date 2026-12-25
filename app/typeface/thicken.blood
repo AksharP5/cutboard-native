@@ -1,0 +1,128 @@
+/// Bold letters for fonts that have none, made as Skia makes them: grown on every side by a part of the size that is
+/// larger for small text. Edges move as FreeType's `FT_Outline_EmboldenXY` moves them.
+namespace typeface
+
+/// `GlyphRun.face` is a position in `Fonts.faces` and, above this bit, how much to thicken its outlines, 0 for none.
+priv const FACE_BITS: u32 = 22
+priv const LEAST_GROWTH: f64 = 1.0 / 32.0
+priv const MOST_GROWTH: f64 = 1.0 / 24.0
+priv const GROWTH_STEPS: f64 = 1000.0
+
+priv fn thickened(face: u32, size: f64) -> u32 {
+    let growth = MOST_GROWTH + (LEAST_GROWTH - MOST_GROWTH) * std.num.max(0.0, std.num.min((size - 9.0) / 27.0, 1.0))
+    face | (1.0 + std.f64.round((growth - LEAST_GROWTH) / (MOST_GROWTH - LEAST_GROWTH) * GROWTH_STEPS)).to_u32() << FACE_BITS
+}
+
+@inline
+priv fn face_of(font: u32) -> u64 { (font & ((1 << FACE_BITS) - 1)).to_u64() }
+
+/// How much wider than the font's own strokes those of `font` are, in ems.
+priv fn growth_of(font: u32) -> f64 {
+    let step = font >> FACE_BITS
+    if step == 0 { return 0.0 }
+    LEAST_GROWTH + (MOST_GROWTH - LEAST_GROWTH) * (step - 1).to_f64() / GROWTH_STEPS
+}
+
+/// Moves every edge of a closed path outwards by `far`.
+priv fn thicken(mut path: geo.Path, far: f64) {
+    let points: Vec<geo.Point> = []
+    let ends: Vec<u64> = []
+    for seg in path.segs {
+        match seg {
+            .Move(p) | .Line(p) => points.push(p)
+            .Quad { c, p } => {
+                points.push(c)
+                points.push(p)
+            }
+            .Cubic { c1, c2, p } => {
+                points.push(c1)
+                points.push(c2)
+                points.push(p)
+            }
+            .Close => ends.push(points.len())
+        }
+    }
+    // Outer contours run clockwise in TrueType fonts and the other way in PostScript ones.
+    let area: f64 = 0.0
+    let first: u64 = 0
+    for end in ends {
+        for i in first..end {
+            let p = points[i]
+            let before = points[if i == first { end - 1 } else { i - 1 }]
+            area += (p.y - before.y) * (p.x + before.x)
+        }
+        first = end
+    }
+    if area == 0.0 { return }
+    first = 0
+    for end in ends {
+        if end > first { thicken_contour(mut points, first, end - 1, far, if area < 0.0 { -1.0 } else { 1.0 }) }
+        first = end
+    }
+    let next: u64 = 0
+    for seg in mut path.segs {
+        match seg {
+            .Move(_) => seg = .Move(points[next])
+            .Line(_) => seg = .Line(points[next])
+            .Quad { .. } => {
+                seg = .Quad { c: points[next], p: points[next + 1] }
+                next += 1
+            }
+            .Cubic { .. } => {
+                seg = .Cubic { c1: points[next], c2: points[next + 1], p: points[next + 2] }
+                next += 2
+            }
+            .Close => continue
+        }
+        next += 1
+    }
+}
+
+/// `side` is 1 when the shape is to the left of its edges and -1 when it is to the right.
+priv fn thicken_contour(mut points: Vec<geo.Point>, first: u64, last: u64, far: f64, side: f64) {
+    let from = last
+    let at = first
+    let anchor: Option<u64> = .None
+    let anchor_edge = geo.pt(0.0, 0.0)
+    let anchor_length: f64 = 0.0
+    let before = geo.pt(0.0, 0.0)
+    let before_length: f64 = 0.0
+    while at != from && anchor != .Some(from) {
+        let edge = anchor_edge
+        let length = anchor_length
+        if anchor != .Some(at) {
+            edge = geo.pt(points[at].x - points[from].x, points[at].y - points[from].y)
+            length = std.f64.hypot(edge.x, edge.y)
+            if length == 0.0 {
+                at = if at < last { at + 1 } else { first }
+                continue
+            }
+            edge = geo.pt(edge.x / length, edge.y / length)
+        }
+        if before_length > 0.0 {
+            if anchor is .None {
+                anchor = .Some(from)
+                anchor_edge = before
+                anchor_length = before_length
+            }
+            let shift = geo.pt(0.0, 0.0)
+            let turn = before.x * edge.x + before.y * edge.y
+            if turn > -0.9375 {
+                let d = turn + 1.0
+                let q = (edge.x * before.y - edge.y * before.x) * side
+                let shortest = std.num.min(before_length, length)
+                let by = if far * q <= shortest * d { far / d } else { shortest / q }
+                shift = geo.pt((before.y + edge.y) * side * by, (before.x + edge.x) * -side * by)
+            }
+            while from != at {
+                points[from] = geo.pt(points[from].x + shift.x, points[from].y + shift.y)
+                from = if from < last { from + 1 } else { first }
+            }
+        } else {
+            from = at
+        }
+        before = edge
+        before_length = length
+        at = if at < last { at + 1 } else { first }
+    }
+}

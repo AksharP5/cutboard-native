@@ -1,0 +1,274 @@
+/// What a Venn diagram says, and reading its text. Port of Pele's `diagrams/venn/types.ts`, `db.ts`, `lexer.ts` and `parser.ts`.
+namespace mermaid
+
+/// A set, with one id, or an overlap of sets, with several in order, and its relative area.
+struct VennSubset { sets: Vec<str>, size: f64, label: Option<str> }
+
+/// A line of text shown inside the region of the given sets.
+struct VennText { sets: Vec<str>, id: str, label: Option<str> }
+
+/// Declarations for a set, an overlap, or the id of a text.
+struct VennStyle { targets: Vec<str>, styles: Vec<Declaration> }
+
+struct VennDb { title: str = "", subsets: Vec<VennSubset> = [], texts: Vec<VennText> = [], styles: Vec<VennStyle> = [] }
+
+/// Takes one pair of quotes off an id, a label or the value of a style.
+priv fn unquoted(text: str) -> str {
+    let out = trim(text)
+    if out.len() >= 2 && out.starts_with("\"") && out.ends_with("\"") { out[1..out.len() - 1].clone() } else { out }
+}
+
+priv fn unquoted_label(text: Option<str>) -> Option<str> { if text is .Some(s) && !s.is_empty() { .Some(unquoted(s)) } else { .None } }
+
+priv fn venn_ids(ids: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for id in ids { out.push(unquoted(id)) }
+    out.sort_by { a, b => unit_order(a, b) }
+    out
+}
+
+/// Reads tokens one at a time. After a set or a union an indented `text` line belongs to it, which the parser turns on with `indent`, so no token is
+/// read before the parser needs it. `current` holds the ids of that set or union.
+struct VennReader { l: MarkScan, line_start: bool = false, ended: bool = false, indent: bool = false, token: Option<Mark> = .None, current: Vec<str> = [] }
+
+fn VennReader.after_line_feed(r: VennReader) -> bool {
+    let k = r.l.p
+    while k > 0 && is_blank(at(r.l.src, k - 1)) { k -= 1 }
+    k > 0 && at(r.l.src, k - 1) == '\n'
+}
+
+/// Passes over what comes before a token, and tells when that is the indentation of a text.
+fn VennReader.skip(mut r: VennReader) -> bool {
+    while !r.l.done() {
+        let c = r.l.byte()
+        if c == '%' && r.l.byte(1) == '%' && r.l.byte(2) != '{' {
+            r.l.p = index_or_end(r.l.src, "\n", r.l.p + 2)
+            continue
+        }
+        if r.line_start && r.l.sees_word("title") && r.after_line_feed() {
+            // A bare title is passed over like a comment, so it doesn't end indented text.
+            let end = index_or_end(r.l.src, "\n", r.l.p + 5)
+            if is_blank_text(r.l.src[r.l.p + 5..end]) {
+                while at(r.l.src, end) is '\n' | '\r' { end += 1 }
+                r.l.p = end
+                continue
+            }
+        }
+        if is_blank(c) {
+            while is_blank(r.l.byte()) { r.l.p += 1 }
+            if r.line_start && r.indent && r.l.sees_whole("text") { return true }
+            continue
+        }
+        if r.line_start && !(c is '\n' | '\r') {
+            r.indent = false
+            r.line_start = false
+        }
+        if c != '%' || r.l.byte(1) != '%' { return false }
+        r.l.p = index_or_end(r.l.src, "\n", r.l.p)
+    }
+    false
+}
+
+/// A name or a keyword. A hyphen goes on with a name, as in `set-theory`.
+fn MarkScan.venn_word(mut l: MarkScan) {
+    if l.sees_word("title") && is_space(l.src, l.p + 5) && !(l.byte(5) is '\n' | '\r') {
+        let from = l.p + 5 + space_len(l.src, l.p + 5)
+        let end = from
+        while end < l.src.len() && !(at(l.src, end) is '#' | '\n' | ';') { end += 1 }
+        if end > from {
+            l.emit("TITLE", end)
+            return
+        }
+    }
+    for word in ["venn-beta", "set", "union", "text", "style"] {
+        if !l.sees_whole(word) || l.byte(word.len()) == '-' { continue }
+        l.emit(if word == "venn-beta" { "VENN" } else { std.text.upper(word) }, l.p + word.len())
+        return
+    }
+    let rgb = l.past("rgb\\((?:\\s*[\\d.]+\\s*,){2}\\s*[\\d.]+\\s*\\)")
+    let rgba = l.past("rgba\\((?:\\s*[\\d.]+\\s*,){3}\\s*[\\d.]+\\s*\\)")
+    if rgb > 0 {
+        l.emit("RGBCOLOR", rgb)
+    } else if rgba > 0 {
+        l.emit("RGBACOLOR", rgba)
+    } else {
+        l.emit("IDENTIFIER", l.past("[\\w-]+"))
+    }
+}
+
+/// Without a match the token has no name.
+fn MarkScan.venn_token(mut l: MarkScan) {
+    let c = l.byte()
+    if is_letter(c) || c == '_' {
+        l.venn_word()
+        return
+    }
+    let (name, pattern) = match c {
+        '\n' | '\r' => ("NEWLINE", "[\\r\\n]+")
+        '[' => ("BRACKET_LABEL", "\\[\"[^\"]*\"\\]|\\[[^\"\\]]+\\]")
+        '#' => ("HEXCOLOR", "#[0-9a-f]{3,8}")
+        '"' => ("STRING", "\"[^\"]*\"")
+        ',' => ("COMMA", ",")
+        ':' => ("COLON", ":")
+        _ => ("NUMERIC", "[+-]?(?:\\d+(?:\\.\\d+)?|\\.\\d+)")
+    }
+    let end = l.past(pattern)
+    if end == 0 { l.emit("", l.p) } else { l.emit(name, end) }
+}
+
+fn VennReader.read(mut r: VennReader) -> Mark {
+    let start = r.l.p
+    if r.skip() {
+        r.line_start = false
+        r.l.p += 4
+        return Mark { name: "INDENT_TEXT", text: "", start }
+    }
+    if r.l.done() {
+        let name = if r.ended { "$$end" } else { "EOF" }
+        r.ended = true
+        return Mark { name, text: "", start: r.l.p }
+    }
+    r.l.venn_token()
+    let token = r.l.out[r.l.out.len() - 1].clone()
+    if token.name == "NEWLINE" { r.line_start = true }
+    if token.name == "BRACKET_LABEL" {
+        let quoted = at(token.text, 1) == '"'
+        token.text = if quoted { token.text[2..token.text.len() - 2].clone() } else { trim(token.text[1..token.text.len() - 1]) }
+    }
+    token
+}
+
+fn VennReader.name(mut r: VennReader) -> str {
+    if r.token is .None { r.token = .Some(r.read()) }
+    if r.token is .Some(t) { t.name.clone() } else { "" }
+}
+
+fn VennReader.take(mut r: VennReader) -> str {
+    r.name()
+    let text = if r.token is .Some(t) { t.text.clone() } else { "" }
+    r.token = .None
+    text
+}
+
+fn VennReader.wrong(mut r: VennReader, expected: str) -> Fault {
+    let name = r.name()
+    let start = if r.token is .Some(t) { t.start } else { 0 }
+    if name.is_empty() { lexical_fault(start) } else { syntax_fault(start, "Expecting $expected, got '$name'") }
+}
+
+fn VennReader.expect(mut r: VennReader, name: str) -> str fails { Fault } {
+    if r.name() != name { fail r.wrong("'$name'") }
+    r.take()
+}
+
+fn VennReader.ids(mut r: VennReader) -> Vec<str> fails { Fault } {
+    let out: Vec<str> = []
+    while true {
+        if !(r.name() is "IDENTIFIER" | "STRING") { fail r.wrong("'IDENTIFIER', 'STRING'") }
+        out.push(r.take())
+        if r.name() != "COMMA" { return out }
+        r.take()
+    }
+    out
+}
+
+/// A set without a size gets 10, and an overlap of n sets 10 / n².
+fn VennDb.subset(mut db: VennDb, mut r: VennReader, ids: Vec<str>, overlap: bool) fails { Fault } {
+    let label: Option<str> = if r.name() == "BRACKET_LABEL" { .Some(r.take()) } else { .None }
+    let n = ids.len().to_f64()
+    let size = 10.0 / (n * n)
+    if r.name() == "COLON" {
+        r.take()
+        size = model.js_parse_float(r.expect("NUMERIC")?)
+    }
+    let sets = venn_ids(ids)
+    if overlap {
+        if ids.len() < 2 { fail plain_fault("union requires multiple identifiers", .Semantic) }
+        let unknown: Vec<str> = []
+        for id in ids {
+            let known = false
+            for s in db.subsets { if s.sets.len() == 1 && s.sets[0] == unquoted(id) { known = true } }
+            if !known { unknown.push(unquoted(id)) }
+        }
+        if !unknown.is_empty() { fail plain_fault("unknown set identifier: ${join(unknown, ", ")}", .Semantic) }
+    }
+    r.current = sets.clone()
+    db.subsets.push(VennSubset { sets, size, label: unquoted_label(label) })
+    r.indent = true
+}
+
+/// The id of a text, and the label in brackets that an id which is not a number may carry.
+fn VennDb.text(mut db: VennDb, mut r: VennReader, sets: Option<Vec<str>>) fails { Fault } {
+    let kind = r.name()
+    if !(kind is "IDENTIFIER" | "STRING" | "NUMERIC") { fail r.wrong("'NUMERIC', 'IDENTIFIER', 'STRING'") }
+    let id = r.take()
+    let label: Option<str> = if kind != "NUMERIC" && r.name() == "BRACKET_LABEL" { .Some(r.take()) } else { .None }
+    let ids = if sets is .Some(own) { own.clone() } else { r.current.clone() }
+    if ids.is_empty() { fail plain_fault("text requires set", .Semantic) }
+    db.texts.push(VennText { sets: venn_ids(ids), id: unquoted(id), label: unquoted_label(label) })
+}
+
+fn VennDb.style(mut db: VennDb, mut r: VennReader) fails { Fault } {
+    let ids = r.ids()?
+    let styles: Vec<Declaration> = []
+    while true {
+        let key = r.expect("IDENTIFIER")?
+        r.expect("COLON")?
+        let value = ""
+        if r.name() == "STRING" {
+            value = r.take()
+        } else {
+            let parts: Vec<str> = []
+            while r.name() is "IDENTIFIER" | "NUMERIC" | "HEXCOLOR" | "RGBCOLOR" | "RGBACOLOR" { parts.push(r.take()) }
+            if parts.is_empty() { fail r.wrong("'NUMERIC', 'IDENTIFIER', 'STRING', 'HEXCOLOR', 'RGBCOLOR', 'RGBACOLOR'") }
+            value = join(parts, " ")
+        }
+        put_declaration(mut styles, key, unquoted(value))
+        if r.name() != "COMMA" { break }
+        r.take()
+    }
+    db.styles.push(VennStyle { targets: venn_ids(ids), styles })
+}
+
+/// A later value for a property goes where the first one is.
+priv fn put_declaration(mut list: Vec<Declaration>, prop: str, value: str) {
+    for d in mut list {
+        if d.prop == prop {
+            d.value = value.clone()
+            return
+        }
+    }
+    list.push(Declaration { prop: prop.clone(), value: value.clone() })
+}
+
+fn parse_venn(source: str, title: str) -> VennDb fails { Fault } {
+    let r = VennReader { l: MarkScan.of(source) }
+    let db = VennDb { title: title.clone() }
+    while r.name() == "NEWLINE" { r.take() }
+    r.expect("VENN")?
+    while r.name() != "EOF" {
+        let name = r.name()
+        if !(name is "NEWLINE" | "TITLE" | "SET" | "UNION" | "TEXT" | "INDENT_TEXT" | "STYLE") { fail r.wrong("'EOF', 'NEWLINE', 'TITLE', 'SET', 'UNION', 'TEXT', 'INDENT_TEXT', 'STYLE'") }
+        let text = r.take()
+        match name {
+            "TITLE" => db.title = after_first_space(text, 5)
+            "SET" => {
+                if !(r.name() is "IDENTIFIER" | "STRING") { fail r.wrong("'IDENTIFIER', 'STRING'") }
+                let id = r.take()
+                db.subset(mut r, [id], false)?
+            }
+            "UNION" => {
+                let ids = r.ids()?
+                db.subset(mut r, ids, true)?
+            }
+            "TEXT" => {
+                let ids = r.ids()?
+                db.text(mut r, .Some(ids))?
+            }
+            "INDENT_TEXT" => db.text(mut r, .None)?
+            "STYLE" => db.style(mut r)?
+            _ => {}
+        }
+    }
+    db
+}

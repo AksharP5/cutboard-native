@@ -102,3 +102,35 @@ priv fn exit_zen_mode(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
     let is_clicked = ui.control(widget.Box { name: name.clone(), pin: .Some(place), pad: widget.Pad.all(10.0), style: .Some(look) }, widget.Control {}) { ui => ui.text(name, size: 12.0, weight: .Medium, is_hidden: true) }
     if is_clicked { let _ = p.run_named(mut e, .ZenMode) }
 }
+
+/// `FloatingStatusStack` with the button back to the drawing: in the middle of the footer if there is room between its
+/// corners, or else above it.
+fn describe_scroll_back(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
+    if !e.state.scrolled_outside || e.state.toast.is_some() { return }
+    let area = p.regions.area
+    let h = ui.metrics.large_button
+    let corner = if e.state.view_mode_enabled || e.is_linking() { 60.0 + h } else { 60.0 + h * 3.0 + 9.6 }
+    let is_between = area.x2 - area.x1 - 2.0 * ((geo.js.max(corner, h)).ceil() + 8.0) >= p.scroll_back_width
+    let x = (area.x1 + area.x2 - p.scroll_back_width) / 2.0
+    scroll_back_button(mut p, mut e, mut ui, .Some(widget.Pin { l: x, t: if is_between { p.regions.footer } else { p.regions.footer - 8.0 - h } }), h)
+}
+
+fn scroll_back_button(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui, place: Option<widget.Pin>, h: f64) {
+    let t = ui.theme
+    let base = widget.Look { fill: t.island_bg, border: t.default_border, ink: t.icon_fill }
+    let look = widget.Style { base, hover: .Some(widget.Look { fill: t.button_hover_bg, ..base }), press: .Some(widget.Look { fill: t.button_hover_bg, border: t.button_active_border, ..base }), focus: .Some(t.focus_ring(base)), radii: raster.Radii.all(8.0), border_width: 1.0 }
+    if e.state.zen_mode_enabled && !p.device.is_phone() { look.base = widget.Look { fill: CLEAR, border: CLEAR, ink: t.icon_fill } }
+    let name = p.t("buttons.scrollBackToContent")
+    let b = widget.Box { key: "scroll back", name: name.clone(), h: .Px(h), pad: widget.Pad.xy(20.0, 0.0), justify: .Center, pin: place, style: .Some(look), cursor: .Pointer }
+    let is_clicked = ui.control(b, widget.Control {}) { ui => ui.text(name, size: 13.3328, is_hidden: true) }
+    if ui.rect(ui.last()) is .Some(r) {
+        if (r.x2 - r.x1 - p.scroll_back_width).abs() > 0.01 {
+            p.scroll_back_width = r.x2 - r.x1
+            ui.invalidate()
+        }
+    }
+    if !is_clicked { return }
+    let to = e.scroll_to_content()
+    e.set_view(to)
+    p.commit(mut e)
+}

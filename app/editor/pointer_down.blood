@@ -5,6 +5,7 @@ namespace editor
 /// event, or with the one that started it.
 priv fn recover_lost_release(mut e: Editor, event: Option<view Pointer>) {
     pan_end(mut e, .None)
+    if e.ellipse_arc.is_dragging { ellipse_arc_release(mut e, .None) }
     if std.mem.take(mut e.press) is .Some(p) {
         if event is .Some(now) { release_press(mut e, mut p, now, false) } else {
             let down = p.down.clone()
@@ -21,11 +22,7 @@ priv fn pointer_down(mut e: Editor, event: Pointer) {
     e.pointers.coords = .Some(at)
     recover_lost_release(mut e, .Some(event))
 
-    if std.mem.take(mut e.state.search_matches) is .Some(search) {
-        search.focused_id = .None
-        for m in mut search.matches { m.focus = false }
-        e.state.search_matches = .Some(move search)
-    }
+    leave_match(mut e)
     e.ui.shape_switch = false
     e.state.context_menu = .None
     e.state.snap_lines.clear()
@@ -37,7 +34,6 @@ priv fn pointer_down(mut e: Editor, event: Pointer) {
     if !e.state.pen_detected && event.device is .Pen {
         e.state.pen_mode = true
         e.state.pen_detected = true
-        e.state.current_item_stroke_variability = .Variable
     }
     if e.pan.is_active() { return }
     e.pointers.down = .Some(event.clone())
@@ -116,7 +112,9 @@ priv fn start_press(mut e: Editor, event: Pointer, at: geo.Point, selected: [u64
 priv fn press_with_tool(mut e: Editor, mut p: Press, event: Pointer) -> bool {
     let tool = e.state.active_tool.ty
     // Creating an element looks at what is under the pointer with the old selection still in place.
-    if !model.is_selection_like_tool(tool) && element_type_of(tool).is_none() { e.clear_selection() }
+    // A line drawn click by click stays selected if this click finishes it.
+    let is_placing = tool is .Arrow | .Line && e.state.multi_element.is_some()
+    if !model.is_selection_like_tool(tool) && element_type_of(tool).is_none() && !is_placing { e.clear_selection() }
     let was_selected = e.state.selected_element_ids.clone()
     if selection_pointer_down(mut e, mut p, event) { return false }
     let is_kept_from_touch = e.state.pen_mode && event.device is .Touch && !(tool is .Selection | .Lasso | .Text | .Image)

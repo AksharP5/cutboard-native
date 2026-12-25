@@ -1,16 +1,30 @@
 /// The open fonts and everything remembered about them. One value of this lives as long as the program.
 namespace typeface
 
+/// How heavy the letters are: 400, 500, 600 and 700 in CSS. Assistant has a font for each; the letters of others are
+/// thickened from `SemiBold` on, as browsers do.
+@derive(Copy, Eq)
+pub enum Weight { Regular, Medium, SemiBold, Bold }
+
+priv fn weight_code(w: Weight) -> u64 {
+    match w {
+        .Regular => 0
+        .Medium => 1
+        .SemiBold => 2
+        .Bold => 3
+    }
+}
+
 /// Which font to measure or draw in: a family as numbered by upstream's `FONT_FAMILY` (or by `Fonts.family`), and
 /// the size in pixels.
 @derive(Copy, Eq)
-pub struct Font { pub family: u32, pub size: f64 }
+pub struct Font { pub family: u32, pub size: f64, pub weight: Weight = .Regular }
 
 /// Families that `Fonts.family` numbers itself, for names upstream doesn't know, start here.
 priv const FIRST_NAMED_FAMILY: u32 = 1 << 16
 
 /// The faces a family is drawn with, in the order they are tried.
-priv struct Stack { family: u32, faces: Vec<u32> }
+priv struct Stack { family: u32, weight: Weight, faces: Vec<u32> }
 
 priv struct Named { name: str, faces: Vec<u32> }
 
@@ -109,7 +123,7 @@ pub fn Fonts.family(mut fonts: Fonts, family: model.FontFamily) -> u32 {
 pub fn Fonts.font(mut fonts: Fonts, family: model.FontFamily, size: f64) -> Font { Font { family: fonts.family(family), size } }
 
 /// Upstream's fallbacks: a handwritten CJK font behind Excalifont, monospace behind the code fonts, else sans-serif.
-priv fn push_stack(mut out: Vec<u32>, family: u32) {
+priv fn push_stack(mut out: Vec<u32>, family: u32, weight: Weight) {
     match family {
         1 => push_faces(mut out, VIRGIL)
         3 => push_faces(mut out, CASCADIA)
@@ -123,7 +137,12 @@ priv fn push_stack(mut out: Vec<u32>, family: u32) {
             push_faces(mut out, COMIC_SHANNS)
             push_faces(mut out, CASCADIA)
         }
-        10 => push_faces(mut out, ASSISTANT)
+        10 => push_faces(mut out, match weight {
+            .Regular => ASSISTANT
+            .Medium => ASSISTANT_MEDIUM
+            .SemiBold => ASSISTANT_SEMIBOLD
+            .Bold => ASSISTANT_BOLD
+        })
         100 => push_faces(mut out, XIAOLAI)
         _ => ()
     }
@@ -135,15 +154,16 @@ priv fn push_faces(mut out: Vec<u32>, faces: Faces) {
     for i in faces.first..faces.first + faces.count { out.push(i) }
 }
 
-/// Position of the family's stack in `Fonts.stacks`.
-pub fn Fonts.stack(mut fonts: Fonts, family: u32) -> u64 {
+/// Position of the font's stack in `Fonts.stacks`.
+pub fn Fonts.stack(mut fonts: Fonts, font: Font) -> u64 {
+    let family = font.family
     for i in 0..fonts.stacks.len() {
-        if fonts.stacks[i].family == family { return i }
+        if fonts.stacks[i].family == family && fonts.stacks[i].weight == font.weight { return i }
     }
     let faces: Vec<u32> = []
     if family >= FIRST_NAMED_FAMILY { for face in fonts.named[(family - FIRST_NAMED_FAMILY).to_u64()].faces { faces.push(face) } }
-    push_stack(mut faces, family)
-    fonts.stacks.push(Stack { family, faces: move faces })
+    push_stack(mut faces, family, font.weight)
+    fonts.stacks.push(Stack { family, weight: font.weight, faces: move faces })
     fonts.stacks.len() - 1
 }
 
@@ -159,10 +179,17 @@ pub fn Fonts.plan(mut fonts: Fonts, face: u32, script: u32, is_rtl: bool) -> u64
     fonts.plans.len() - 1
 }
 
-impl raster.GlyphSource for Fonts {
-    fn outline(source: Fonts, font: u32, glyph: u32) -> geo.Path {
-        let f = source.faces[font.to_u64()]
-        glyph_outline(source.files[f.file.to_u64()].view_of(), f, glyph)
+/// The fonts as the renderer asks for them, by the `GlyphRun.face` of what was laid out.
+@derive(Copy)
+pub struct GlyphShapes { pub fonts: view Fonts }
+
+impl raster.GlyphSource for GlyphShapes {
+    fn outline(source: GlyphShapes, font: u32, glyph: u32) -> geo.Path {
+        let f = source.fonts.faces[face_of(font)]
+        let path = glyph_outline(source.fonts.files[f.file.to_u64()].view_of(), f, glyph)
+        let growth = growth_of(font)
+        if growth > 0.0 { thicken(mut path, f.upem * growth / 2.0) }
+        path
     }
-    fn units_per_em(source: Fonts, font: u32) -> f64 { source.faces[font.to_u64()].upem }
+    fn units_per_em(source: GlyphShapes, font: u32) -> f64 { source.fonts.faces[face_of(font)].upem }
 }
