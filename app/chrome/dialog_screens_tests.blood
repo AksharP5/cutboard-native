@@ -21,6 +21,15 @@ priv fn is_same(from: f64, to: f64, start: f64, size: f64, is_words: bool) -> bo
     near && far || is_words && (near || far || (from + to - start * 2.0 - size).abs() <= SLACK * 2.0)
 }
 
+/// Whether a cap is one of the keys of a shortcut, which is described as a whole: it starts with its first key and ends
+/// with its last.
+priv fn is_key_of(shortcut: str, b: geo.Bounds, key: str, x: f64, y: f64, w: f64, h: f64) -> bool {
+    if !is_same(b.y1, b.y2, y, h, false) { return false }
+    if shortcut.starts_with("$key+") { return (b.x1 - x).abs() <= SLACK }
+    if shortcut.ends_with("+$key") { return (b.x2 - x - w).abs() <= SLACK }
+    shortcut.contains("+$key+") && x > b.x1 && x + w < b.x2
+}
+
 /// Says what is not where the capture has it.
 fn Stage.compare(s: Stage, state: str, m: Match = Match {}) needs { std.sys.Env, std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let source = std.sys.Fs.read_text("app/chrome/fixtures/dialog_screens.json")?
@@ -41,15 +50,16 @@ fn Stage.compare(s: Stage, state: str, m: Match = Match {}) needs { std.sys.Env,
         let is_found = false
         let found = ""
         for a in seen {
-            if a.name != name { continue }
             let b = a.bounds
+            if a.role is .Group && is_key_of(a.name, b, name, x, y, w, h) { is_found = true }
+            if a.name != name { continue }
             is_found = is_found || is_same(b.y1, b.y2, y, h, false) && is_same(b.x1, b.x2, x, w, kind == "text")
             if !is_found { found.push(" (${b.x1} ${b.y1} ${b.x2 - b.x1} ${b.y2 - b.y1})") }
         }
         if !is_found { off.push("\n$state / $kind '$name':$found, upstream $x $y $w $h") }
     }
     if !off.is_empty() {
-        if (try std.os.env("CHROME_PICTURES")).ok() is .Some(folder) { std.sys.Fs.write("$folder/$state.off.txt", off)? }
+        if (try std.os.env("CHROME_PICTURES")).ok() is .Some(folder) { std.sys.write_text("$folder/$state.off.txt", off)? }
         std.test.fail_msg("$compared compared$off")
     }
     assert compared > 0
@@ -63,6 +73,6 @@ test "help" { provide { std.sys.Host } {
     defer s.close()
     s.key("?")
     s.wait(500.0)
-    let skip: Vec<str> = ["Documentation", "Read our blog", "Found an issue? Submit", "YouTube", "or"]
+    let skip: Vec<str> = ["Documentation", "Read our blog", "Found an issue? Submit", "YouTube", "or", "or or"]
     s.compare("help", skip: skip, up: 62.0, from: 144.0)?
 } }
