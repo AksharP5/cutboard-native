@@ -6,8 +6,9 @@ fn play_text(mut e: Editor, names: Names, name: str, step: std.json.Cursor, now:
     let from = json_num(step, "from").to_u64()
     let to = json_num(step, "to").to_u64()
     match name {
-        "type" => {
+        "type" | "write" => {
             let text = json_text(step, "text")
+            if name == "write" { e.text_editor.select(0, e.text_editor.field.text.len()) }
             let event: Event = match text {
                 "" => .Key(Key { key: "Backspace", code: "Backspace" })
                 "\n" => .Key(Key { key: "Enter", code: "Enter" })
@@ -28,6 +29,12 @@ fn play_text(mut e: Editor, names: Names, name: str, step: std.json.Cursor, now:
                 let content = ClipboardContent { text: if elements != "" { elements.clone() } else { json_text(step, "text") }, elements: elements.clone() }
                 let _ = e.handle(.Reply(.Clipboard { id, content: move content }), now)
             }
+        }
+        // An item of the context menu.
+        "menu" => {
+            let .Some(action) = ActionName.parse(json_text(step, "name")) else { return .Some("no action ${json_text(step, "name")}") }
+            e.state.context_menu = .None
+            let _ = e.run(.Do(action), .ContextMenu, now)
         }
         "away" => {
             let _ = e.handle(.Focus { gained: false }, now)
@@ -87,3 +94,4 @@ fn update_in(c: std.json.Cursor) -> model.ElementUpdate {
 }
 
 test "typing" { provide { std.sys.SystemFs } { check_suite("typing")? } }
+test "upstream textWysiwyg" { provide { std.sys.SystemFs } { check_suite("upstream-textWysiwyg")? } }

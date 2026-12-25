@@ -73,6 +73,7 @@ export class Recorder {
   private last: Snapshot = { elements: {}, order: [], state: {}, undo: 0, redo: 0 };
   private buttons = new Map<number, number>();
   private clicks = 1;
+  private pointerAt = { x: 0, y: 0 };
   /** whether the last press went to the text area */
   private isOnTyping = false;
 
@@ -103,7 +104,7 @@ export class Recorder {
   }
 
   /** Whether the mouse is over the text area, which shows a cursor of its own. */
-  private isOverTyping({ x: px, y: py } = h.app.viewport.lastPosition) {
+  private isOverTyping({ x: px, y: py } = this.pointerAt) {
     const area = this.typing;
     const [, x, y, degrees, zoom, dx] = /^translate\((\S+)px, (\S+)px\) rotate\((\S+)deg\) scale\((\S+)\) translate\((\S+)px/.exec(area?.style.transform ?? "")?.map(Number) ?? [];
     if (!area || x === undefined) return false;
@@ -253,7 +254,8 @@ export class Recorder {
     };
     const touch = { identifier: id, clientX: x, clientY: y, target: this.canvas };
     const { typing } = this;
-    if (phase === "down") this.isOnTyping = this.isOverTyping({ x, y });
+    if (phase === "down" || (phase === "move" && !buttons)) this.isOnTyping = this.isOverTyping({ x, y });
+    if (phase === "down" || phase === "move") this.pointerAt = { x, y };
     const canvas = (this.isOnTyping && typing) || this.canvas;
     return () => {
       if (phase === "down") {

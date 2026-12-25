@@ -30,7 +30,7 @@ const PATCHABLE = [
   "activeLockedId", "scrollX", "scrollY", "zoom", "gridSize", "gridStep", "gridModeEnabled", "objectsSnapModeEnabled",
   "viewModeEnabled", "zenModeEnabled", "penMode", "penDetected", "showHints", "theme", "boxSelectionMode", "inputDevice",
   "bindingPreference", "currentItemRoundness", "currentItemBackgroundColor", "currentItemStrokeColor", "preferredSelectionTool",
-  "width", "height", "offsetLeft", "offsetTop", "activeTool",
+  "width", "height", "offsetLeft", "offsetTop", "activeTool", "currentItemFontSize", "currentItemFontFamily", "currentItemTextAlign",
 ] as const satisfies readonly (keyof AppState)[];
 
 const widths: Record<string, number> = existsSync(`${out}/widths.json`) ? JSON.parse(readFileSync(`${out}/widths.json`, "utf8")) : {};
@@ -43,11 +43,13 @@ let current: { [key: string]: unknown } | null = null;
 let stateThen: { [key: string]: string } = {};
 let sceneThen = "";
 let undoThen = 0;
+let areaThen: { area?: HTMLTextAreaElement | null; since: number; value: string; from: number; to: number } = { since: 0, value: "", from: 0, to: 0 };
 let toolThen = "";
 let before = [0, 0];
 /** The test is somewhere a script cannot follow. */
 let isLost = false;
 let nested = 0;
+let isDown = false;
 let isRightDown = false;
 
 /** By the clock and by the time that events carry, which some tests set. */
@@ -69,6 +71,26 @@ const finish = () => {
   isRightDown = false;
 };
 
+/** A test that sets the text or the selection of the text area by itself: written, and selected, in the script. */
+const catchUpText = () => {
+  const area = recorder?.typing;
+  if (!area) return;
+  const { value, selectionStart, selectionEnd } = area;
+  const bytes = (end: number) => new TextEncoder().encode(value.slice(0, end)).length;
+  if (value !== areaThen.value) {
+    original.input(area);
+    area.setSelectionRange(selectionStart, selectionEnd);
+    recorder!.write({ do: "write", text: value });
+    settled();
+    // Where a script leaves the caret after writing.
+    areaThen = { ...areaThen, value, from: value.length, to: value.length };
+  }
+  if (selectionStart !== areaThen.from || selectionEnd !== areaThen.to) {
+    recorder!.write({ do: "select", from: bytes(selectionStart), to: bytes(selectionEnd) });
+    settled();
+  }
+};
+
 /** Starts a case when the test has a new editor, and writes down what it changed since the last event. */
 const catchUp = () => {
   if (app !== h.app) {
@@ -79,6 +101,8 @@ const catchUp = () => {
     if (isLost) return;
     recorder = new Recorder();
     stateThen = {};
+    // What earlier cases tapped is kept in the module.
+    (h.app.constructor as unknown as { resetTapTwice(): void }).resetTapTwice();
     const state = patchNow();
     const elements = JSON.parse(sceneNow());
     h.app.store.scheduleAction(CaptureUpdateAction.NEVER);
@@ -87,6 +111,7 @@ const catchUp = () => {
     const start = recorder.begin();
     current = { name, formFactor: h.app.editorInterface.formFactor, elements, state: recorder.patch(state as Partial<AppState>), before: start };
   } else if (!isLost && recorder) {
+    catchUpText();
     const scene = sceneNow();
     const tool = h.state.activeTool.type;
     const isNewTool = tool !== toolThen;
@@ -107,6 +132,8 @@ const settled = () => {
   patchNow();
   toolThen = h.state.activeTool.type;
   undoThen = h.history.undoStack.length;
+  const area = recorder?.typing;
+  areaThen = { area, since: area === areaThen.area ? areaThen.since : performance.now(), value: area?.value ?? "", from: area?.selectionStart ?? 0, to: area?.selectionEnd ?? 0 };
   before = clocks();
 };
 
@@ -117,7 +144,7 @@ const played = (step: { [key: string]: unknown; do: string } | null, play: () =>
   const waited = Math.round(Math.max(...clocks().map((now, i) => now - before[i]!)));
   nested++;
   try {
-    act(play);
+    play();
   } finally {
     nested--;
   }
@@ -128,14 +155,19 @@ const played = (step: { [key: string]: unknown; do: string } | null, play: () =>
 };
 
 const modsOf = (event: any = {}) => ["shift", "ctrl", "alt"].filter(mod => event[`${mod}Key`] || (mod === "ctrl" && event.metaKey)).join(" ") || undefined;
-const isCanvas = (target: unknown) => target === GlobalTestState.interactiveCanvas;
+/** The text being edited is above the canvas; which of them a press goes to, `pointerEvents` finds out by itself. */
+const isCanvas = (target: unknown) => target === GlobalTestState.interactiveCanvas || isTyping(target);
+const isTyping = (target: unknown): target is HTMLTextAreaElement => target instanceof HTMLTextAreaElement && target === recorder?.typing;
 const original = { ...fireEvent };
 
 for (const [name, phase] of [["pointerDown", "down"], ["pointerMove", "move"], ["pointerUp", "up"], ["pointerCancel", "cancel"]] as const) {
   fireEvent[name] = ((target: Element, event: any = {}) => {
     if (nested || !isCanvas(target)) return nested ? original[name](target, event) : played(null, () => original[name](target, event));
     const { clientX: x = 0, clientY: y = 0, pointerType, pointerId, button, buttons } = event;
+    // The text area listens to presses beside it from the next frame on. Nobody is as quick as that.
+    if (phase === "down" && recorder?.typing && recorder.typing === areaThen.area && performance.now() - areaThen.since < 100) return true;
     if (button === 2) isRightDown = phase === "down";
+    if (phase !== "move") isDown = phase === "down";
     const options = {
       ...(button > 0 && { button }), ...(pointerType && pointerType !== "mouse" && { device: pointerType }),
       ...(pointerId > 1 && { id: pointerId }), ...(buttons !== undefined && { buttons }), mods: modsOf(event),
@@ -175,7 +207,7 @@ for (const name of ["keyDown", "keyUp"] as const) {
     if (nested) return original[name](target, event);
     const code = event.code ?? codeOf(event.key ?? "");
     const key = event.key ?? /^(?:Key|Digit)(.)$/.exec(code)?.[1]?.toLowerCase() ?? code;
-    const isFor = [document, window, document.body].includes(target as any);
+    const isFor = recorder?.typing ? isTyping(target) : [document, window, document.body].includes(target as any);
     played(isFor ? { do: "key", key, code, ...(name === "keyUp" && { up: true }), mods: modsOf(event) } : null, () => {
       original[name](target, { ...event, key, code });
     });
@@ -187,17 +219,34 @@ fireEvent.click = ((target: Element, event: any) => {
   if (target?.matches?.(".App-toolbar__extra-tools-trigger")) return original.click(target, event);
   const button = /^toolbar-(\w+)$/.exec(target?.getAttribute?.("data-testid") ?? "")?.[1];
   const tool = Object.values(TOOL_TYPE).find(type => type.toLowerCase() === button?.toLowerCase());
-  const step = button === "lock" ? { do: "key", key: "q", code: "KeyQ" } : tool ? { do: "tool", tool } : null;
+  const menuItem = target?.closest?.(".context-menu") && target.closest("[data-testid]")?.getAttribute("data-testid");
+  const step = menuItem ? { do: "menu", name: menuItem } : button === "lock" ? { do: "key", key: "q", code: "KeyQ" } : tool ? { do: "tool", tool } : null;
   played(step, () => { original.click(target, event); });
   return true;
 }) as any;
-for (const name of ["touchStart", "touchMove", "touchEnd", "drop", "change", "input", "paste"] as const) {
+fireEvent.input = ((target: Element, event: any) => {
+  if (nested) return original.input(target, event);
+  const text = event?.target?.value;
+  played(isTyping(target) && text !== undefined ? { do: "write", text } : null, () => { original.input(target, event); });
+  return true;
+}) as any;
+fireEvent.blur = ((target: Element, event: any) => {
+  if (nested) return original.blur(target, event);
+  // A press beside the text has done this already.
+  if (!isTyping(target) || isDown) return original.blur(target, event);
+  played({ do: "leave" }, () => { original.blur(target, event); });
+  return true;
+}) as any;
+for (const name of ["touchStart", "touchMove", "touchEnd", "drop", "change", "paste"] as const) {
   fireEvent[name] = ((target: Element, event: any) => {
     if (nested) return original[name](target, event);
     played(null, () => { original[name](target, event); });
     return true;
   }) as any;
 }
+
+// A script goes on after what upstream expects of other fonts than ours.
+globalThis.expect = new Proxy(expect, { apply: (_, __, args: Parameters<typeof expect>) => expect.soft(...args) });
 
 beforeEach(() => {
   setCustomTextMetricsProvider({
@@ -211,7 +260,7 @@ beforeEach(() => {
   });
 });
 
-await import(`../${suite}.test.tsx`);
+await (suite.includes("Wysiwyg") ? import(`../../wysiwyg/${suite}.test.tsx`) : import(`../${suite}.test.tsx`));
 
 afterEach(finish);
 afterAll(() => {
