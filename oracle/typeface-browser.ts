@@ -43,7 +43,7 @@ export function bundledFont(id: number, size: number, weight = 400) {
 }
 
 /** Runs `body` (an async function of `input`) in headless Chromium with upstream's own web fonts registered. */
-export async function inBrowser<I, O>(input: I, body: string, faces: Face[] = bundledFaces, systemFonts = [bundledFaces.at(-2)!.uri]): Promise<O> {
+export async function inBrowser<I, O>(input: I, body: string, faces: Face[] = bundledFaces, systemFonts = [bundledFaces.at(-2)!.uri], flags: string[] = []): Promise<O> {
   const executable = chromiumExecutable();
   if (!executable) throw new Error("Chromium is not installed");
   const directory = mkdtempSync(join(tmpdir(), "typeface-"));
@@ -67,7 +67,7 @@ const faces = ${JSON.stringify(faces)};
 <fontconfig><dir>${join(directory, "fonts")}</dir><cachedir>${join(directory, "cache")}</cachedir>
 <match target="pattern"><edit name="hinting"><bool>false</bool></edit><edit name="hintstyle"><const>hintnone</const></edit></match></fontconfig>`);
     const process = Bun.spawn([executable, "--headless=new", "--enable-blink-features=ExtendedTextMetrics", "--no-sandbox", "--disable-gpu", "--allow-file-access-from-files",
-      "--force-device-scale-factor=2", `--user-data-dir=${join(directory, "profile")}`, "--virtual-time-budget=60000", "--dump-dom",
+      "--force-device-scale-factor=2", `--user-data-dir=${join(directory, "profile")}`, "--virtual-time-budget=60000", "--dump-dom", ...flags,
       `file://${join(directory, "page.html")}`], { stdout: "pipe", stderr: "ignore", env: { ...Bun.env, FONTCONFIG_FILE: join(directory, "fonts.conf") } });
     const dom = await new Response(process.stdout).text();
     const text = dom.match(/<pre id="out">([\s\S]*?)<\/pre>/)?.[1]?.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&nbsp;", "\u00a0").replaceAll("&amp;", "&");
