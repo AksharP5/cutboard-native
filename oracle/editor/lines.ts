@@ -191,6 +191,8 @@ export const editPoints: Move = async (r, rng) => {
   if (!r.h.state.selectedLinearElement?.isEditing) return editLine(r, rng);
   await rng.pick<() => Promise<unknown>>([
     () => r.press("a", { mods: "ctrl" }),
+    () => r.press("d", { mods: "ctrl" }),
+    () => r.press(rng.pick(["Delete", "Backspace"])),
     () => r.press(rng.pick(["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"]), { mods: rng.pick(["", "shift"]) }),
     () => r.click(...spot(r, rng), { mods: "alt", wait: 700 }),
     () => r.move(...spot(r, rng), { mods: "alt", wait: 50 }),

@@ -1,0 +1,70 @@
+/// The icon that shows beside the pointer for a moment when a key chose the arrow or line tool. Port of
+/// `components/CursorHint.tsx` and `components/positionElementBesideCursor.ts`.
+namespace chrome
+
+pub struct CursorHint {
+    priv icon: Option<widget.Icon> = .None
+    /// Another one for every time it shows, so that its time starts anew.
+    priv count: u64 = 0
+    priv shown_at: Option<f64> = .None
+}
+
+/// How long it stays before it fades, and how long that takes.
+priv const HINT_DURATION: f64 = 700.0
+priv const HINT_FADE: f64 = 100.0
+priv const HINT_GAP: f64 = 16.0
+priv const HINT_SIDE: f64 = 28.0
+/// Choosing the tool by its letter again so soon needs no reminder.
+priv const HINT_COOLDOWN: f64 = 30000.0
+
+/// The arrow and line tools before a key, to know afterwards what it did.
+struct ToolBefore { tool: model.ToolType, kind: model.ArrowType, by_digit: bool }
+
+fn tool_before(e: editor.Editor, k: editor.Key) -> Option<ToolBefore> {
+    if !k.down || k.mods.ctrl || k.mods.alt || k.mods.meta { return .None }
+    let .Some(tool) = editor.find_shape_by_key(e, k.key, k.mods.shift) else { return .None }
+    if !(tool is .Arrow | .Line) { return .None }
+    .Some(ToolBefore { tool, kind: e.state.current_item_arrow_type, by_digit: k.key.byte(0) >= '0' && k.key.byte(0) <= '9' })
+}
+
+fn Parts.hint_tool(mut p: Parts, e: editor.Editor, before: ToolBefore) {
+    if e.state.active_tool.ty != before.tool || e.state.new_element.is_some() { return }
+    let is_cycled = before.kind != e.state.current_item_arrow_type
+    let is_fresh = if p.cursor_hint.shown_at is .Some(at) { p.now - at < HINT_COOLDOWN } else { false }
+    if !is_cycled && !before.by_digit && is_fresh { return }
+    let at = e.pointers.position
+    if at.x == 0.0 && at.y == 0.0 { return }
+    p.cursor_hint.icon = .Some(if before.tool is .Line { widget.Icon.Line } else {
+        match e.state.current_item_arrow_type { .Sharp => widget.Icon.SharpArrow, .Round => widget.Icon.RoundArrow, .Elbow => widget.Icon.ElbowArrow }
+    })
+    p.cursor_hint.count += 1
+    p.cursor_hint.shown_at = .Some(p.now)
+}
+
+/// `true` when there is a hint, which moves with the pointer and leaves when a button goes down.
+fn Parts.hint_pointer(mut p: Parts, phase: editor.Phase) -> bool {
+    if p.cursor_hint.icon is .None { return false }
+    if phase is .Down { p.cursor_hint.icon = .None }
+    true
+}
+
+/// `positionAxis`: past the pointer, or before it where there is no room.
+priv fn beside(at: f64, room: f64) -> f64 {
+    let to = if at + HINT_GAP + HINT_SIDE > room { at - HINT_GAP - HINT_SIDE } else { at + HINT_GAP }
+    geo.clamp(to, 0.0, geo.js.max(0.0, room - HINT_SIDE))
+}
+
+fn describe_cursor_hint(mut p: Parts, mut ui: widget.Ui) {
+    let .Some(icon) = p.cursor_hint.icon else { return }
+    let key = "cursor hint ${p.cursor_hint.count}"
+    if ui.timer(ui.id("$key gone"), HINT_DURATION + HINT_FADE) {
+        p.cursor_hint.icon = .None
+        return
+    }
+    let is_leaving = ui.timer(ui.id("$key leaves"), HINT_DURATION)
+    let base = widget.Look { fill: raster.Color.rgb(35, 35, 41), ink: raster.Color.rgb(227, 227, 232), opacity: if is_leaving { 0.0 } else { 1.0 } }
+    let look = widget.Style { base, radii: raster.Radii.all(6.0), shadow: .Island, ease: HINT_FADE.to_f32(), enter: .Fade(HINT_FADE.to_f32()) }
+    let screen = ui.screen()
+    let place = widget.Pin { t: beside(p.pointer.y, screen.h), ..at_left(ui, beside(p.pointer.x, screen.w)) }
+    ui.row(key: key, role: .Status, name: "", pin: .Some(place), pad: widget.Pad.all(6.0), style: .Some(look)) { ui => ui.icon(icon, size: 16.0) }
+}

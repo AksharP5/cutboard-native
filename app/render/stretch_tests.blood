@@ -1,0 +1,32 @@
+namespace render
+
+test "a ramp of color stays one when it is stretched" {
+    provide { std.tasks.PoolTasks } {
+        let ramp = raster.Pixels.new(120, 100)
+        for y in 0..100u64 {
+            for x in 0..120u64 {
+                let at = (y * 120 + x) * 4
+                ramp.data[at] = (x * 2).to_u8()
+                ramp.data[at + 1] = (y * 2).to_u8()
+                ramp.data[at + 3] = 255
+            }
+        }
+        for (k, left, top) in [(1.0f64, 0.0f64, 0.0f64), (1.7, 13.0, 20.0), (0.6, 30.0, -9.0), (3.0, -100.0, -80.0)] {
+            let out = raster.Pixels.new(120, 100)
+            stretch(mut out, ramp, geo.Affine { a: k, d: k, e: left, f: top }, raster.Color.rgb(1, 2, 3))
+            for y in 0..100u64 {
+                for x in 0..120u64 {
+                    let at = (y * 120 + x) * 4
+                    let u = (x.to_f64() + 0.5 - left) / k - 0.5
+                    let v = (y.to_f64() + 0.5 - top) / k - 0.5
+                    if u < -0.5 || u > 119.5 || v < -0.5 || v > 99.5 {
+                        assert out.data[at..at + 4] == [1u8, 2, 3, 255]
+                        continue
+                    }
+                    assert (out.data[at].to_f64() - geo.clamp(u, 0.0, 119.0) * 2.0).abs() <= 1.5
+                    assert (out.data[at + 1].to_f64() - geo.clamp(v, 0.0, 99.0) * 2.0).abs() <= 1.5
+                }
+            }
+        }
+    }
+}

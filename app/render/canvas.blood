@@ -28,17 +28,34 @@ pub struct Canvas {
 pub fn Canvas.new() -> Canvas { Canvas {} }
 
 /// With more drawings than this on screen a repaint can take longer than a frame.
-priv const HEAVY_SCENE: u64 = 1500
+priv const HEAVY_SCENE: u64 = 600
 
-/// Whether to stretch the last picture instead of drawing the scene at a new zoom: only during a zoom gesture and
-/// only for scenes too large to redraw at every step of one.
-priv fn Canvas.wants_preview(c: Canvas, state: model.AppState, input: SceneInput, width: u32, height: u32) -> bool {
-    let shown = if c.is_preview { c.sharp.width == width && c.sharp.height == height } else { c.picture.width == width && c.picture.height == height }
-    state.should_cache_ignore_zoom && shown && c.scene.drawn() > HEAVY_SCENE && c.scene.grid.k() != state.zoom * input.dpr
-        || c.is_preview && state.should_cache_ignore_zoom && shown
+/// How much of the canvas may stay empty around a stretched picture.
+priv const MOST_UNCOVERED: f64 = 0.35
+
+/// Where to stretch the last sharp picture to instead of drawing the scene at a new zoom: only during a zoom gesture,
+/// only for scenes too large to redraw at every step of one, and until too much comes into view that isn't in it.
+priv fn Canvas.preview_place(c: Canvas, state: model.AppState, input: SceneInput, width: u32, height: u32) -> Option<geo.Affine> {
+    if !state.should_cache_ignore_zoom || c.scene.drawn() <= HEAVY_SCENE { return .None }
+    let (kept_width, kept_height) = if c.is_preview { (c.sharp.width, c.sharp.height) } else { (c.picture.width, c.picture.height) }
+    if kept_width != width || kept_height != height { return .None }
+    let grid = PixelGrid { zoom: state.zoom, dpr: input.dpr }
+    let k = if c.is_preview { c.sharp_k } else { c.scene.grid.k() }
+    if !c.is_preview && k == grid.k() { return .None }
+    let from = if c.is_preview { c.sharp_scroll } else { c.scene.scroll }
+    let scroll = grid.scroll(state.scroll_x, state.scroll_y)
+    let ratio = grid.k() / k
+    let place = geo.Affine { a: ratio, d: ratio, e: scroll.x - from.x * ratio, f: scroll.y - from.y * ratio }
+    let w = width.to_f64()
+    let h = height.to_f64()
+    let shown = map_bounds(place, geo.Bounds { x2: w, y2: h })
+    let covered_w = std.num.min(shown.x2, w) - std.num.max(shown.x1, 0.0f64)
+    let covered_h = std.num.min(shown.y2, h) - std.num.max(shown.y1, 0.0f64)
+    let is_enough = covered_w > 0.0 && covered_h > 0.0 && covered_w * covered_h >= (1.0 - MOST_UNCOVERED) * w * h
+    if is_enough { .Some(place) } else { .None }
 }
 
-priv fn Canvas.preview(mut c: Canvas, state: model.AppState, input: SceneInput) needs { std.tasks.Tasks } {
+priv fn Canvas.preview(mut c: Canvas, place: geo.Affine) needs { std.tasks.Tasks } {
     if !c.is_preview {
         std.mem.swap(mut c.sharp, mut c.picture)
         c.picture.resize(c.sharp.width, c.sharp.height)
@@ -46,10 +63,6 @@ priv fn Canvas.preview(mut c: Canvas, state: model.AppState, input: SceneInput) 
         c.sharp_scroll = c.scene.scroll
         c.is_preview = true
     }
-    let grid = PixelGrid { zoom: state.zoom, dpr: input.dpr }
-    let ratio = grid.k() / c.sharp_k
-    let scroll = grid.scroll(state.scroll_x, state.scroll_y)
-    let place = geo.Affine { a: ratio, d: ratio, e: scroll.x - c.sharp_scroll.x * ratio, f: scroll.y - c.sharp_scroll.y * ratio }
     stretch(mut c.picture, c.sharp, place, c.scene.background ?? raster.Color.TRANSPARENT)
 }
 
@@ -120,8 +133,8 @@ pub fn Canvas.paint_scene(
 ) -> Painted needs { std.tasks.Tasks } {
     let width = device_size(state.width, input.dpr)
     let height = device_size(state.height, input.dpr)
-    if c.wants_preview(state, input, width, height) {
-        c.preview(state, input)
+    if c.preview_place(state, input, width, height) is .Some(place) {
+        c.preview(place)
         return Painted { dx: 0, dy: 0, rects: [c.picture.rect()] }
     }
     let was_preview = c.is_preview

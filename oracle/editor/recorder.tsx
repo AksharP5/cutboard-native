@@ -6,10 +6,10 @@ import { boxOf, HEIGHT, WIDTH } from "./screen";
 
 import React from "react";
 import { vi } from "vitest";
-import { reseed, setDateTimeForTests } from "@excalidraw/common";
+import { MIME_TYPES, reseed, setDateTimeForTests } from "@excalidraw/common";
 import { getLineWidth, isElementLink } from "@excalidraw/element";
 import { CaptureUpdateAction } from "@excalidraw/history";
-import type { ExcalidrawElement, FontString } from "@excalidraw/element/types";
+import type { ExcalidrawElement, FileId, FontString } from "@excalidraw/element/types";
 
 import { Excalidraw } from "../../index";
 import english from "../../locales/en.json";
@@ -41,7 +41,8 @@ type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 type Record_ = { [key: string]: Json };
 type Snapshot = { elements: { [id: string]: Record_ }; order: string[]; state: Record_; undo: number; redo: number };
 
-export type Setup = { elements?: readonly ExcalidrawElement[]; state?: Partial<AppState> };
+/** `images` has the natural sizes of images that have loaded, by file. */
+export type Setup = { elements?: readonly ExcalidrawElement[]; state?: Partial<AppState>; images?: { [fileId: string]: [number, number] } };
 /** `watch` adds to the state that is compared, with `Recorder.named` for ids; `app/editor/replay_panel_tests.blood` and `outside_tests.blood` know the keys. */
 export type Case = {
   name: string;
@@ -448,6 +449,12 @@ export const codeOf = (key: string) => {
 
 const START = Date.UTC(2026, 0, 1);
 
+/** The natural sizes of the images that have loaded, as `patch_state` takes them. */
+export const imageSizes = () => {
+  const sizes = [...h.app.imageCache].flatMap(([id, { image }]) => (image instanceof Promise ? [] : [[id, [image.naturalWidth, image.naturalHeight]]]));
+  return sizes.length ? { imageSizes: Object.fromEntries(sizes) } : {};
+};
+
 /** Where a browser puts the name of a frame. */
 function nameBox(name: HTMLElement) {
   const x = parseFloat(name.style.left);
@@ -481,7 +488,11 @@ export async function record({ name, setup, script, watch, inWorld }: Case) {
       h.app.refreshEditorInterface();
       (h.app as any).updateDOMRect();
     });
-    const { elements = [], state = {} } = typeof setup === "function" ? setup() : setup ?? {};
+    const { elements = [], state = {}, images = {} } = typeof setup === "function" ? setup() : setup ?? {};
+    for (const [fileId, [naturalWidth, naturalHeight]] of Object.entries(images)) {
+      const image = Object.defineProperties(new Image(), { naturalWidth: { value: naturalWidth }, naturalHeight: { value: naturalHeight } });
+      h.app.imageCache.set(fileId as FileId, { image, mimeType: MIME_TYPES.png });
+    }
     await act(async () => {
       h.app.updateScene({ elements, appState: state as any, captureUpdate: CaptureUpdateAction.NEVER });
       await vi.advanceTimersByTimeAsync(1000);
@@ -491,6 +502,7 @@ export async function record({ name, setup, script, watch, inWorld }: Case) {
     const initial = JSON.parse(JSON.stringify(h.elements));
     const before = recorder.begin();
     const named = recorder.rename(initial);
+    const patch = recorder.patch({ ...state, ...imageSizes() });
     await script(recorder);
     return {
       name,
@@ -498,7 +510,7 @@ export async function record({ name, setup, script, watch, inWorld }: Case) {
       inWorld: Boolean(inWorld),
       formFactor: h.app.editorInterface.formFactor,
       elements: named,
-      state: recorder.patch(state),
+      state: patch,
       before,
       steps: recorder.steps,
       after: recorder.after,
