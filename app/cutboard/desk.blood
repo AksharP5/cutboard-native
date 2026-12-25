@@ -64,6 +64,9 @@ pub struct Time { priv started_at: f64, priv ticks: u64 }
 pub fn Time.start() -> Time needs { std.sys.Clock, platform.Sdl } { Time { started_at: (std.sys.Clock.wall().ns / 1000).to_f64() / 1000.0, ticks: platform.now_ns() } }
 pub fn Time.now(t: Time) -> f64 needs { platform.Sdl } { t.started_at + ((platform.now_ns() - t.ticks) / 1000).to_f64() / 1000.0 }
 
+/// When an event of the window happened.
+priv fn Time.of(t: Time, ns: u64) -> f64 { t.started_at + (ns.to_f64() - t.ticks.to_f64()) / 1.0e6 }
+
 priv const NEXT_FRAME: u32 = 1
 
 /// `address` is where other programs reach this window.
@@ -208,7 +211,7 @@ pub fn Desk.handle(mut d: Desk, mut app: platform.App, move event: platform.Even
         .Pointer(p) => {
             d.buttons = p.buttons
             if p.buttons != 0 { d.arrival = .None }
-            if pointer_of(p, app.samples()) is .Some(pointer) { d.send(mut app, .Pointer(move pointer)) }
+            if pointer_of(p, app.samples(), d.time.of(p.time_ns)) is .Some(pointer) { d.send(mut app, .Pointer(move pointer)) }
         }
         .PointerLeave { .. } => d.send(mut app, .PointerLeave)
         .Wheel(w) => d.send(mut app, .Wheel(wheel_of(w, d.buttons)))

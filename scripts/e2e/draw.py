@@ -155,12 +155,18 @@ def drop_drawing(s):
 
 def cursors(s):
     """Looks at the mouse cursors that are pictures of ours; `grim -c` has them in the screenshot."""
-    s.hands.move(700, 500)
+    h, d = s.hands, s.desktop
+    look = lambda: d.run("grim", "-c", "-t", "ppm", "-g", "660,460 80x80", s.shots / "cursor.ppm") and (s.shots / "cursor.ppm").read_bytes()
+    h.move(700, 500)
+    before = look()
     for key, name in (("e", "eraser"), ("k", "laser"), ("h", "hand"), ("r", "cross"), ("i", "eye-dropper")):
-        s.hands.key(key)
-        s.hands.move(701, 500)
-        time.sleep(0.2)
-        s.desktop.run("grim", "-c", "-g", "660,460 80x80", s.shots / f"cursor-{name}.png")
+        h.key(key)
+        h.move(701, 500)
+        d.wait_for(lambda: look() != before, f"new cursor for {name}")
+        time.sleep(0.3)
+        before = look()
+        d.run("grim", "-c", "-g", "660,460 80x80", s.shots / f"cursor-{name}.png")
+    (s.shots / "cursor.ppm").unlink()
 
 
 def context_menu(s):
@@ -501,9 +507,13 @@ def web_page(d, start):
     green, yellow = (211, 249, 216), (255, 212, 59)
     d.wait_for(lambda: d.pixel(1000, 600) == green, "the page", 60)
     s.shot("web-page")
+    s.hands.move(801, 500)
+    d.wait_for(lambda: d.pixel(720, 500) != green, "what a click does")
     s.hands.click(800, 500)
-    time.sleep(0.5)
+    d.wait_for(lambda: d.pixel(720, 500) == green, "the page without that")
+    time.sleep(0.3)
     s.hands.click(620, 332)
+    d.wait_for(lambda: d.pixel(600, 321) not in (green, (255, 255, 255)), "the ring of the field with the keyboard")
     s.hands.type("abc")
     d.wait_for(lambda: d.pixel(1000, 600) == yellow, "what typing in the page does")
     s.shot("web-page-typed")

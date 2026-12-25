@@ -199,6 +199,25 @@ test "the buttons beside a generated page copy it and give it the window" { prov
     assert !s.has(.Button, "Enter fullscreen")
 } }
 
+test "a click on a page counts by when it was made, however late it is handled" { provide { std.sys.SystemFs } {
+    let presses: [(f64, bool); 2] = [(20.0, true), (400.0, false)]
+    for (length, is_click) in presses {
+        let s = Stage.open()?
+        defer s.close()
+        s.draw("r")
+        s.e.scene.elements[0].ty = .Iframe
+        s.c.invalidate()
+        s.settle()
+        let at = s.clock
+        s.send(.Pointer(editor.Pointer { phase: .Down, x: 700.0, y: 410.0, buttons: 1, at: .Some(at) }))
+        s.wait(500.0)
+        s.send(.Pointer(editor.Pointer { phase: .Up, x: 700.0, y: 410.0, at: .Some(at + length) }))
+        s.wait(200.0)
+        let is_active = if s.e.state.active_embeddable is .Some(active) { active.state is .Active } else { false }
+        std.test.assert_eq("released after $length ms", is_active, is_click)
+    }
+} }
+
 test "the wheel button pastes what was selected last, unless it pans" { provide { std.sys.SystemFs } {
     if !editor.IS_LINUX { return }
     let s = Stage.open()?
