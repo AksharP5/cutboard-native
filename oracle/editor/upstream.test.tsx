@@ -48,6 +48,7 @@ let app: unknown = null;
 let recorder: Recorder | null = null;
 let current: { [key: string]: unknown } | null = null;
 let stateThen: { [key: string]: string } = {};
+let lineThen = "";
 let sceneThen = "";
 let undoThen = 0;
 let toolThen = "";
@@ -67,6 +68,10 @@ const patchNow = () => {
     if (now !== stateThen[key]) patch[key] = h.state[key];
     stateThen[key] = now;
   }
+  // Putting the handles of a line away; `patch_state` cannot bring them.
+  const line = h.state.selectedLinearElement?.elementId ?? "";
+  if (!line && lineThen) patch.selectedLinearElement = null;
+  lineThen = line;
   return patch;
 };
 
@@ -86,6 +91,7 @@ const catchUp = () => {
     if (isLost) return;
     recorder = new Recorder();
     stateThen = {};
+    lineThen = "";
     const state = patchNow();
     const elements = JSON.parse(sceneNow());
     h.app.store.scheduleAction(CaptureUpdateAction.NEVER);
@@ -204,6 +210,8 @@ fireEvent.click = ((target: Element, event: any) => {
   if (target?.matches?.(".App-toolbar__extra-tools-trigger")) return original.click(target, event);
   const button = /^toolbar-(\w+)$/.exec(target?.getAttribute?.("data-testid") ?? "")?.[1];
   const tool = Object.values(TOOL_TYPE).find(type => type.toLowerCase() === button?.toLowerCase());
+  // A radio button that is on already.
+  if (tool === h.state.activeTool.type) return original.click(target, event);
   const step = button === "lock" ? { do: "key", key: "q", code: "KeyQ" } : tool ? { do: "tool", tool } : null;
   played(step, () => { original.click(target, event); });
   return true;
