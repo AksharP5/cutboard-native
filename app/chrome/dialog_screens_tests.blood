@@ -216,9 +216,9 @@ test "load over a drawing" { provide { std.sys.Host, std.tasks.PoolTasks } {
 
 test "command palette" { provide { std.sys.Host, std.tasks.PoolTasks } {
     // Where what this app leaves out was: two commands, one, and one.
-    let states: [(str, f64, f64, f64); 3] = [
+    let states: [(str, f64, f64, f64); 4] = [
         ("command-palette", 360.0, 610.0, 2235.0), ("palette-phone", 284.0, 535.0, 2080.0)
-        ("palette-recent", 451.0, 701.0, 2285.0)
+        ("palette-recent", 451.0, 701.0, 2285.0), ("palette-selection", 360.0, 690.0, 2315.0)
     ]
     for (state, share, plus, generate) in states {
         let s = if state == "palette-phone" { open_page(390.0, 844.0)? } else { open_page()? }
@@ -233,6 +233,12 @@ test "command palette" { provide { std.sys.Host, std.tasks.PoolTasks } {
         s.key("/", CTRL)
         s.wait(500.0)
         let gaps: Vec<Gap> = [Gap { from: share, up: 80.0 }, Gap { from: plus, up: 40.0 }, Gap { from: generate, up: 40.0 }]
-        s.compare(state, skip: [x.clone() for x in PALETTE_WITHOUT], gaps: move gaps)?
+        let skip = [x.clone() for x in PALETTE_WITHOUT]
+        if state == "palette-selection" && !editor.is_available(.ToggleWrap) {
+            skip.push("Wrap or unwrap selection")
+            skip.push("W")
+            gaps.push(Gap { from: 2605.0, up: 40.0 })
+        }
+        s.compare(state, skip: move skip, gaps: move gaps)?
     }
 } }
