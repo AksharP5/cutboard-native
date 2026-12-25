@@ -1,0 +1,114 @@
+/// A CSS color's channels. Port of `parseCSSColor` in the converter's `cssUtils.ts`.
+namespace mermaid
+
+@derive(Copy)
+struct Channels { r: f64, g: f64, b: f64, a: f64 }
+
+/// `parseNumberOrPercentage`; NaN for anything else.
+priv fn css_amount(value: str, max: f64) -> f64 {
+    if !rx("^[-+]?(\\d+\\.?\\d*|\\.\\d+)(e[-+]?\\d+)?%?$$", "i").test(value) { return std.f64.NAN }
+    let x = model.js_parse_float(value)
+    if value.ends_with("%") { x / 100.0 * max } else { x }
+}
+
+/// `parseHue`, in degrees from 0 to 360.
+priv fn css_hue(value: str) -> f64 {
+    let found = rx("^([-+]?(?:\\d+\\.?\\d*|\\.\\d+)(?:e[-+]?\\d+)?)([a-z]*)$$", "i").find(value)
+    let .Some(m) = found else { return std.f64.NAN }
+    let scale = match std.text.lower(m.text(value, 2)) {
+        "" | "deg" => 1.0
+        "grad" => 0.9
+        "rad" => 180.0 / std.f64.PI
+        "turn" => 360.0
+        _ => return std.f64.NAN
+    }
+    (model.js_parse_float(m.text(value, 1)) * scale % 360.0 + 360.0) % 360.0
+}
+
+priv fn hsl_channel(hue: f64, saturation: f64, lightness: f64, offset: f64) -> f64 {
+    let k = (offset + hue / 30.0) % 12.0
+    let amount = saturation * geo.js.min(lightness, 1.0 - lightness)
+    (lightness - amount * geo.js.max(-1.0, geo.js.min(geo.js.min(k - 3.0, 9.0 - k), 1.0))) * 255.0
+}
+
+priv fn clamped(x: f64, max: f64) -> f64 { if x.is_nan() { x } else { geo.js.min(max, geo.js.max(0.0, x)) } }
+
+priv fn hex_channels(digits: str) -> Channels {
+    let short = digits.len() <= 4
+    let c: [f64; 4] = [255.0, 255.0, 255.0, 255.0]
+    for i in 0..digits.len() / (if short { 1 } else { 2 }) {
+        let high = hex_value(at(digits, if short { i } else { 2 * i }))
+        let low = hex_value(at(digits, if short { i } else { 2 * i + 1 }))
+        c[i] = (high.to_u64() * 16 + low.to_u64()).to_f64()
+    }
+    Channels { r: c[0], g: c[1], b: c[2], a: c[3] / 255.0 }
+}
+
+/// What a color function is given, at commas, slashes or spaces.
+priv fn color_parts(args: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in rx("\\s*[\\s,/]\\s*").split(args) { if !part.is_empty() { out.push(part.clone()) } }
+    out
+}
+
+/// `hwb()`, which a browser's canvas writes as hex, in whole channels.
+priv fn hwb_channels(args: str) -> Option<Channels> {
+    let parts = color_parts(args)
+    if parts.len() < 3 || parts.len() > 4 { return .None }
+    let hue = css_hue(parts[0])
+    let white = clamped(css_amount(parts[1], 1.0), 1.0)
+    let black = clamped(css_amount(parts[2], 1.0), 1.0)
+    if white + black > 1.0 {
+        let sum = white + black
+        white /= sum
+        black /= sum
+    }
+    let tint: [f64; 3] = [0.0, 8.0, 4.0]
+    for i in 0..3 { tint[i] = geo.js.round(hsl_channel(hue, 1.0, 0.5, tint[i]) * (1.0 - white - black) + white * 255.0) }
+    let a = if parts.len() == 4 { clamped(css_amount(parts[3], 1.0), 1.0) } else { 1.0 }
+    if (tint[0] + tint[1] + tint[2] + a).is_nan() { .None } else { .Some(Channels { r: tint[0], g: tint[1], b: tint[2], a }) }
+}
+
+/// The channels of a hex, `rgb()`, `hsl()`, `hwb()` or named color, from 0 to 255 and alpha from 0 to 1.
+priv fn parse_css_color(raw: str) -> Option<Channels> {
+    let value = clean_css_value(raw)
+    if rx("^#([\\da-f]{3,4}|[\\da-f]{6}|[\\da-f]{8})$$", "i").test(value) { return .Some(hex_channels(value[1..])) }
+    let name = std.text.lower(value)
+    if name == "transparent" { return .Some(Channels { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }) }
+    if name == "currentcolor" { return .Some(Channels { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }) }
+    if model.named_color(name) is .Some(rgb) {
+        return .Some(Channels { r: (rgb >> 16).to_f64(), g: ((rgb >> 8) & 255).to_f64(), b: (rgb & 255).to_f64(), a: 1.0 })
+    }
+    let found = rx("^(rgba?|hsla?|hwb)\\(\\s*([^)]*)\\)$$", "i").find(value)
+    let .Some(m) = found else { return .None }
+    if name.starts_with("hwb") { return hwb_channels(m.text(value, 2)) }
+    let parts = color_parts(m.text(value, 2))
+    if parts.len() < 3 || parts.len() > 4 { return .None }
+    let c: [f64; 3] = [0.0, 8.0, 4.0]
+    if name.starts_with("rgb") {
+        for i in 0..3 { c[i] = css_amount(parts[i], 255.0) }
+    } else {
+        let hue = css_hue(parts[0])
+        let percent: [f64; 2] = [0.0, 0.0]
+        for i in 0..2 { percent[i] = clamped(css_amount(if parts[i + 1].ends_with("%") { parts[i + 1].clone() } else { "${parts[i + 1]}%" }, 1.0), 1.0) }
+        for i in 0..3 { c[i] = hsl_channel(hue, percent[0], percent[1], c[i]) }
+    }
+    let a = if parts.len() == 4 { clamped(css_amount(parts[3], 1.0), 1.0) } else { 1.0 }
+    if (c[0] + c[1] + c[2] + a).is_nan() { return .None }
+    .Some(Channels { r: clamped(c[0], 255.0), g: clamped(c[1], 255.0), b: clamped(c[2], 255.0), a })
+}
+
+const HEX_DIGITS: str = "0123456789abcdef"
+
+/// `overWhite`: a color drawn with an opacity over white, as an opaque one; empty for what isn't a color.
+priv fn over_white(color: str, opacity: f64) -> str {
+    let found = parse_css_color(color)
+    let .Some(c) = found else { return "" }
+    let out = "#"
+    for channel in [c.r, c.g, c.b] {
+        let v = geo.js.round(255.0 - (255.0 - channel) * opacity * c.a).to_u64()
+        out.push(HEX_DIGITS[v / 16..v / 16 + 1])
+        out.push(HEX_DIGITS[v % 16..v % 16 + 1])
+    }
+    out
+}
