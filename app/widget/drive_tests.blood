@@ -196,6 +196,24 @@ test "a dialog holds the focus and hides the rest" { provide { std.sys.SystemFs 
     assert !g.is_dialog_open
 } }
 
+test "a dialog shows the focus ring only when a key opened it" { provide { std.sys.SystemFs } {
+    let fonts = test_fonts()?
+    defer fonts.close()
+    let ui = Ui.new()
+    let g = Gallery {}
+    g.settle(mut ui, mut fonts)
+    g.click(mut ui, mut fonts, .Button, "Zoom")?
+    assert focused(ui) == "Confirm"
+    assert !ui.is_focus_visible
+    let _ = g.key(mut ui, mut fonts, "Escape")
+    assert !g.is_dialog_open
+    let zoom = ui.find(.Button, "Zoom") ?? fail NotFound {}
+    ui.set_focus(zoom.id, true)
+    let _ = g.key(mut ui, mut fonts, "Enter")
+    assert focused(ui) == "Confirm"
+    assert ui.is_focus_visible
+} }
+
 test "Tab reaches a group once and the arrows choose in it" { provide { std.sys.SystemFs } {
     let fonts = test_fonts()?
     defer fonts.close()

@@ -33,6 +33,8 @@ pub struct Float {
     pub dismiss: bool = true
     /// Moves the focus inside when it opens, keeps Tab in, and gives the focus back when it closes.
     pub focus: bool = true
+    /// Nothing inside has the focus until Tab, unless a control asks for it.
+    pub starts_empty: bool = false
     /// Covers the window: nothing behind it can be reached.
     pub modal: bool = false
 }
@@ -78,10 +80,10 @@ fn Ui.begin_float(mut ui: Ui, f: Float, b: Box) -> bool {
         id
         anchor: f.anchor
         back_to: 0
-        was_visible: false
         is_modal: f.modal
         is_dismissable: f.dismiss
         takes_focus: f.focus
+        starts_empty: f.starts_empty
     })
     true
 }
@@ -210,16 +212,16 @@ fn Ui.settle_floats(mut ui: Ui) {
             // The control it hung on, when nothing had the focus: from there the keyboard goes on.
             let to = if ui.index(s.back_to) is .Some(_) { s.back_to } else if ui.is_focus_visible && ui.index(s.anchor) is .Some(_) { s.anchor } else { 0 }
             ui.focus = 0
-            ui.set_focus(to, s.was_visible || ui.is_focus_visible)
+            ui.set_focus(to, ui.is_key_last)
         }
     }
     for i in 0..ui.opened.len() {
         let o = ui.opened[i]
         if ui.stack.find_index({ s => s.id == o.id }) is .Some(at) {
-            ui.stack[at] = Standing { back_to: ui.stack[at].back_to, was_visible: ui.stack[at].was_visible, ..o }
+            ui.stack[at] = Standing { back_to: ui.stack[at].back_to, ..o }
             continue
         }
-        ui.stack.push(Standing { back_to: ui.focus, was_visible: ui.is_focus_visible, ..o })
+        ui.stack.push(Standing { back_to: ui.focus, ..o })
         if o.takes_focus { ui.focus_inside(o.id) }
     }
     if ui.to_enter != 0 {
@@ -253,7 +255,7 @@ fn Ui.focus_inside(mut ui: Ui, id: u64) {
     for i in root..ui.nodes[root].end.to_u64() {
         let node = ui.nodes[i]
         if node.has(AUTOFOCUS) && !node.has(DISABLED) {
-            ui.set_focus(node.id, ui.is_focus_visible)
+            ui.set_focus(node.id, ui.is_key_last)
             ui.select_field(node.id)
             return
         }
@@ -262,7 +264,8 @@ fn Ui.focus_inside(mut ui: Ui, id: u64) {
             first = .Some(i)
         }
     }
-    if first is .Some(i) { ui.set_focus(ui.nodes[i].id, ui.is_focus_visible) } else { ui.set_focus(0, false) }
+    if ui.stack.any({ s => s.id == id && s.starts_empty }) { first = .None }
+    if first is .Some(i) { ui.set_focus(ui.nodes[i].id, ui.is_key_last) } else { ui.set_focus(0, false) }
 }
 
 /// The box that keeps Tab inside: the frontmost one that takes the focus.
