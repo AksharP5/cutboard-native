@@ -35,7 +35,9 @@ Known to differ on macOS: after Cmd+Shift+G, "Go to folder", in a panel for file
 
 Known to differ on Windows: the first press ever in a web page of a drawing may not give it the keyboard. Press again. It comes from WebView2 setting up its new profile and doesn't happen after that.
 
-On macOS and Windows an agent can `inspect` an embedded page, `restart` it, show it `fullscreen` and make pages silent. `pointer`, `key`, `scroll`, `ime`, `screenshot` and `choose` answer `NOT_SUPPORTED`: the system's web views take input only through the window, where it would move the person's focus. These builds have only been compiled with this, not used.
+On macOS and Windows an agent can `inspect` an embedded page, `restart` it, show it `fullscreen` and make pages silent. `pointer`, `key`, `scroll`, `ime`, `screenshot` and `choose` answer `NOT_SUPPORTED`: the system's web views take input only through the window, where it would move the person's focus. CI does this on both.
+
+On macOS, web pages in a drawing don't correct spelling while you type. The system's bubble for it stops the whole window until it is answered.
 
 Not tried:
 

@@ -117,7 +117,7 @@ python scripts/e2e/systems.py PROGRAM --shots shots [--only NAME]
 | `clipboard` | Text and a picture from another program, and back |
 | `keeps_work` | The question about unsaved work, and what comes back after the program is killed |
 | `agents` | An MCP client and the command line change the drawing in the open window |
-| `web_page` | A page in the drawing: a click activates it, and it gets the keyboard |
+| `web_page` | A page in the drawing: a click activates it, and it gets the keyboard. An agent looks at it, shows it on the whole window, silences it and loads it again |
 | `looks` | A long stroke of the pen, dark mode, the sidebar, and a picture saved from the export dialog |
 | `file_manager` | Drawings and a library opened as the Explorer and the Finder do, with the program closed and open. On macOS also the menu bar and Cmd+Q. The program has to be installed |
 
