@@ -1,0 +1,100 @@
+/// Files: what a dialog of the system leaves to us, and when a drawing counts as saved. The rest is in the "files"
+/// replays.
+namespace editor
+
+/// Saves the drawing at `path` as a dialog of the system would answer, and returns what is asked for next.
+fn save_as(mut e: Editor, path: Option<str>) -> Vec<Request> {
+    let (_, asked) = e.run(.Do(.SaveFileToDisk), .Api, 1000.0)
+    for request in asked { if request is .AskSavePath { id, .. } { return e.handle(.Reply(.SavePath { id, path: path.clone() }), 1000.0) } }
+    []
+}
+
+/// What is to be written: the number of the request, the path, and whether it may replace a file. No path for nothing.
+fn written(requests: [Request]) -> (u32, str, bool) {
+    for request in requests { if request is .WriteFile { id, path, replaces, .. } { return (id, path.clone(), replaces) } }
+    (0, "", false)
+}
+
+fn draw_box(mut e: Editor, at: f64) {
+    e.state.active_tool = model.update_active_tool(e.state.active_tool, .Rectangle)
+    drag_with_mouse(mut e, geo.pt(at, at), geo.pt(at + 50.0, at + 50.0), 5000.0)
+}
+
+test "a file gets the extension that the dialog left out" {
+    assert with_extension("/home/a", "excalidraw") == "/home/a.excalidraw"
+    assert with_extension("/home/a.excalidraw", "excalidraw") == "/home/a.excalidraw"
+    assert with_extension("/home/a.EXCALIDRAW", "excalidraw") == "/home/a.EXCALIDRAW"
+    assert with_extension("/home/v1.2/plan", "png") == "/home/v1.2/plan.png"
+    assert with_extension("/home/plan.v2", "png") == "/home/plan.v2.png"
+    assert with_extension("/home/plan.png", "excalidraw.png") == "/home/plan.excalidraw.png"
+    assert with_extension("/home/plan.excalidraw.png", "excalidraw.png") == "/home/plan.excalidraw.png"
+}
+
+test "a file under the completed name is replaced only after asking" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let e = open_test_editor()?
+        draw_box(mut e, 100.0)
+        // The dialog never saw this name, so it can't have asked.
+        let (id, path, replaces) = written(save_as(mut e, .Some("/home/a")))
+        assert path == "/home/a.excalidraw" && !replaces
+        let asked = e.handle(.Reply(.Saved { id, outcome: .Exists }), 1100.0)
+        assert asked.any({ request => request is .Confirm { .. } })
+        let after = e.handle(.Reply(.Confirmed { id, is_confirmed: false }), 1200.0)
+        assert written(after).1 == ""
+        assert e.has_unsaved_changes()
+        assert e.file_actions.active_file.is_none()
+
+        let (again, _, _) = written(save_as(mut e, .Some("/home/a")))
+        let _ = e.handle(.Reply(.Saved { id: again, outcome: .Exists }), 1300.0)
+        let (_, _, now_replaces) = written(e.handle(.Reply(.Confirmed { id: again, is_confirmed: true }), 1400.0))
+        assert now_replaces
+        let _ = e.handle(.Reply(.Saved { id: again, outcome: .Done }), 1500.0)
+        assert e.file_actions.active_file == .Some("/home/a.excalidraw")
+        assert !e.has_unsaved_changes()
+        (move e).close().close()
+    }
+}
+
+test "a drawing that changes while it is saved is not saved" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let e = open_test_editor()?
+        assert !e.has_unsaved_changes()
+        draw_box(mut e, 100.0)
+        assert e.has_unsaved_changes()
+        let (id, _, _) = written(save_as(mut e, .Some("/home/a.excalidraw")))
+        draw_box(mut e, 300.0)
+        let _ = e.handle(.Reply(.Saved { id, outcome: .Done }), 6000.0)
+        assert e.has_unsaved_changes()
+        (move e).close().close()
+    }
+}
+
+test "a file that can't be written or read leaves the drawing and its file alone" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let e = open_test_editor()?
+        draw_box(mut e, 100.0)
+        let (id, _, _) = written(save_as(mut e, .Some("/home/a.excalidraw")))
+        let _ = e.handle(.Reply(.Saved { id, outcome: .Failed("No space left on device") }), 1100.0)
+        assert e.has_unsaved_changes()
+        assert e.state.error_message == .Some("No space left on device")
+        let before = e.serialize()
+        let _ = e.handle(.OpenFile(File { name: "b.excalidraw", path: .Some("/home/b.excalidraw"), bytes: bytes_of("{\"type\":\"excalidraw\",\"elem") }), 1200.0)
+        assert e.serialize() == before
+        assert e.file_actions.active_file.is_none()
+        (move e).close().close()
+    }
+}
+
+test "what dropping a file would do is told while it is dragged" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let e = open_test_editor()?
+        assert e.file_drag().is_none()
+        let _ = e.handle(.DragOver { x: 10.0, y: 10.0 }, 0.0)
+        assert e.file_drag() == .Some(FileDrag.Replace)
+        let _ = e.handle(.Key(Key { key: "Shift", code: "ShiftLeft", mods: Mods { shift: true } }), 0.0)
+        assert e.file_drag() == .Some(FileDrag.Add)
+        let _ = e.handle(.DragLeave, 0.0)
+        assert e.file_drag().is_none()
+        (move e).close().close()
+    }
+}

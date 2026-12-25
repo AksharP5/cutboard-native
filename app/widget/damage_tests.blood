@@ -74,3 +74,18 @@ test "partial repaints are exact, of menus and a dialog" { provide { std.sys.Hos
 test "partial repaints are exact at one and a half, from right to left, of a list" { provide { std.sys.Host, std.tasks.PoolTasks } { walk(1.5, true, 7, 8)? } }
 test "partial repaints are exact at one and a half, from right to left, of menus" { provide { std.sys.Host, std.tasks.PoolTasks } { walk(1.5, true, 8, 10)? } }
 test "partial repaints are exact at one and a half, from right to left, of a dialog" { provide { std.sys.Host, std.tasks.PoolTasks } { walk(1.5, true, 10, 11)? } }
+
+test "a text is cleared when a box without looks takes its place" {
+    provide { std.sys.SystemFs } {
+        let fonts = typeface.Fonts.open("assets/fonts/bundled.ttc")?
+        defer fonts.close()
+        let ui = Ui.new()
+        let screen = Screen { w: 300.0, h: 100.0 }
+        ui.frame(screen, 0.0, mut fonts) { ui => ui.row() { ui => ui.text("Hello") } }
+        let _ = ui.take_damage()
+        ui.invalidate()
+        ui.frame(screen, 1.0, mut fonts) { ui => ui.row() { ui => ui.row(w: .Px(5.0), h: .Px(5.0)) { ui => } } }
+        let areas = ui.take_damage()
+        assert areas.len() == 1 && areas[0].x1 == 0.0 && areas[0].x2 > 20.0
+    }
+}

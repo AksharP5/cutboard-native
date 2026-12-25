@@ -53,6 +53,16 @@ Everything below `platform` is pure: no FFI, no clock, no randomness, no files. 
 
 `dispatch.blood` sends events on. `pointer_down.blood`, `pointer_move.blood` and `pointer_up.blood` decide which tool gets them, in upstream's order, and `keyboard.blood` does the same for keys.
 
+### Files, clipboard and links
+
+The editor never touches the outside. It asks with a `Request` that has an `id` and goes on when `Event.Reply` brings the answer; an answer that nothing waits for any more is dropped.
+
+- **Saving.** Each save or export is a `FileJob` in `save_file.blood`. A file dialog of the system neither adds the extension nor asks about the name with it, so `AskSavePath` only gets a place. The editor adds the extension, and when that changed the name it writes with `replaces: false`. If the answer is `Exists`, it asks the person first.
+- **Opening.** `open_file.blood` reads and repairs a file whole before it changes anything, so a file that can't be read leaves the drawing as it was. Opening is one undo step. While files are dragged over the window, `Editor.file_drag()` says what dropping them would do, for the hint over the canvas.
+- **Pictures.** `images.blood` puts placeholders on the canvas and asks for `PrepareImage`. `prepare_image` does that work and can run in the background. The batch is placed once all of its pictures have answered.
+- **Pasting.** `clipboard.blood` decides what a paste is, in the order of `insertClipboardContent`. Everything with elements ends in `Editor.insert_elements`.
+- **Links.** `links.blood` holds the icon, the tooltip and the popup's timing. `chrome` draws the popup where `link_popup_position` says and sends `LinkEdit`. It has to send `Submit` when the field goes away.
+
 ### Tools and actions
 
 A handler that returns `bool` returns `true` when it used the event up, and then the caller does nothing more with it. The doc comment of each function names the upstream function and says when it is called.
@@ -123,8 +133,18 @@ The proof is the real `App`, driven in upstream's own vitest setup, against `Edi
 | `frameName` | `text` typed into the field for the name of a frame, `null` for Enter |
 | `state` | `patch`: state by upstream's names |
 | `set` | `tool`, `elements` and `state`: what a test of upstream changed without an event |
+| `paste` | `text`, `html`, `files` on the clipboard, `isPlain` |
+| `clipboardKey` | `key`: `c` or `x` |
+| `drop` | `x`, `y`, `mods`, `files`, `text`, `library` (its JSON), `libraryItems` (ids) |
+| `link` | `what`: `type`, `edit`, `remove`, `confirm` or `cancel`; `value`, `element` |
+| `exportImage` | `kind`, `toClipboard`, `selectedOnly` |
+| `restoreLibrary`, `insertLibrary` | `text`; `ids` |
+| `chart` | `kind`: `bar`, `line`, `radar` or `text`, in the dialog for a pasted table |
+| `toastButton` | nothing |
 | `focus` | `gained`: whether the window got the keyboard or lost it |
 | `wait` | nothing, only time passes |
+
+A step may have `answers`: what the person and the system say while it runs (`Answers` in `oracle/editor/browser.ts`). In a case with `inWorld`, `after` has `out`: what was copied, written, asked and opened.
 
 `mods` is any of `shift`, `ctrl` and `alt`, separated by spaces.
 
@@ -135,6 +155,17 @@ To record, set `EXCALIDRAW_APP` to a copy of upstream with its dependencies inst
 - **Playing.** Add `test "<suite>" { provide { std.sys.SystemFs, std.tasks.PoolTasks } { check_suite("<suite>")? } }` to the file of your part, as `replay_core_tests.blood` does.
 - **What jsdom lacks.** It has no layout, so `Recorder.isOverTyping` finds out whether a press goes to the text area or the canvas, and the text area does not place its caret by a press, move it by keys or scroll. `text_editing_tests.blood` covers that part.
 - **A new kind of step** is a method that calls `Recorder.step` and an arm in `play` of `replay_tests.blood`. Everything a browser fires as an event of its own is a function of its own there: React handles one before the next. More state to watch is a line in `Recorder.state` and one in `state_json`; state to set, one in `patch_state`, which also takes `imageSizes` (the natural size of each image that has loaded) and `arcUnit`.
+
+## Service
+
+`app/service` is how anybody but the person at the window gets at a drawing, and how drawings get to disk. `cutboard` is one program: `service.start(args, …)` does what the command line asks, and returns `.Window` when a window has to be opened.
+
+- **`Session`** answers one command at a time on one `Editor`. `schema.blood` and the `commands_*.blood` lists are the only definition of a command: `Command.accept` checks parameters against it at the boundary, and `cutboard commands` and MCP's `tools/list` print it. A command is one of four kinds: it reads, edits, steers the interface, or needs a hosted browser and is refused. An edit is one undo step, or nothing at all when any part of it fails.
+- **`Host`** is a process that has a drawing open: a `Session`, the drawing's lock, and the clients that asked to hear about changes. A window keeps its drawing. A host without one (`serve`, `rpc`, `mcp`) saves by itself and hands the drawing over when a window wants it. A single call on a drawing that nobody has open reads, changes and saves the file, and ends.
+- **`Door`** is the socket. `Door.work` runs in its own fork and only moves lines, so a slow client never holds up drawing. `Host.turn` takes what arrived and answers. One JSON object per line: `{"id":1,"method":"get_scene","params":{}}`. Linux and macOS use a Unix socket (0600, in a folder that is 0700). Windows uses a port on the loopback address whose first line must be a secret, so no web page gets an answer.
+- **Files.** `places.blood` says where everything is; `CUTBOARD_HOME` moves it all, for tests. Locks and sockets are in a folder that only depends on `HOME`, so that an MCP server started without the variables of the desktop still finds the window. The untitled drawing saves itself. For other drawings a copy of unsaved work is kept, and comes back at the next start. Saving never writes over what something else wrote to the file. What is saved by itself while a window is open is written beside the file by a worker, and the window only moves it into place (`Draft`), so that drawing never waits for the disk. The first start copies what the version before this one kept, and leaves the originals alone.
+
+`app/service_dev` is the same program without a window, for trying things and for `processes.test.ts`, which starts real processes and uses the official MCP client. Its `stand_in` shows all that a window has to do for the service.
 
 ## Widget
 

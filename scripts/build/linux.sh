@@ -20,11 +20,13 @@ say "container for $ARCH"
 "$CONTAINER" build -q -t "cutboard-link-$ARCH" --build-arg ARCH=$DEB -f scripts/build/linux.Containerfile scripts/build
 
 say "SDL $SDL_VERSION and link"
+cp packaging/linux/sdl-file-drop.patch build/
 "$CONTAINER" run --rm -v "$ROOT/build:/build" -w "/$WORK" \
     -e T=$TRIPLE -e JOBS="$JOBS" -e SDL="SDL3-$SDL_VERSION" -e SOURCE="/build/cache/$SDL_SOURCE" \
     -e PKG_CONFIG_LIBDIR=/usr/lib/$TRIPLE/pkgconfig:/usr/share/pkgconfig "cutboard-link-$ARCH" bash -euc '
     if [ ! -f "$SDL/out/libSDL3.a" ]; then
         rm -rf "$SDL" && tar -xzf "$SOURCE"
+        patch -d "$SDL" -p1 < /build/sdl-file-drop.patch
         cmake -S "$SDL" -B "$SDL/out" -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=${T%%-*} \
             -DCMAKE_C_COMPILER=$T-gcc -DCMAKE_CXX_COMPILER=$T-g++ -DCMAKE_C_FLAGS="-ffunction-sections -fdata-sections" \

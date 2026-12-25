@@ -643,8 +643,25 @@ The recorded suites in `app/editor/fixtures` compare the headless Blood editor w
 - A right click on the text being edited does nothing. Upstream shows the browser's own menu there.
 - Dropping text onto the text being edited, and dragging a selection within it, are missing.
 - The selection in the text being edited is a translucent box in the selection colour of the theme, not in the browser's own colours.
+- Saving goes to the file that was opened without asking again. Upstream loses the handle of an opened `.excalidraw` file in `normalizeFile` and asks for a place.
+- A "save as" that fails says why. Upstream only writes it to the console.
+- A dropped PNG or SVG with a drawing in it that can't be read shows `alerts.couldNotLoadInvalidFile`. Upstream throws that error where nothing catches it. A library file that is no JSON shows "Invalid library" rather than the words of JavaScript's parser.
+- Pictures too large for a drawing become smaller PNG files, apart from JPEG and WebP, which keep their type. Upstream leaves the type to what the browser can write.
+- While files are dragged over the window, `Editor.file_drag` can't say whether they are pictures: the system tells their kind only when they are dropped.
+- Selecting groups and leaving them again makes an undo step upstream that changes nothing. Cutboard makes none.
 - An arrow whose points are open stays open while its label is edited, and upstream then finishes it over and over on a timer. Cutboard finishes it once per event, with the same result.
 - Left out: scroll bars, collaboration, custom tools and the props of a host page, `goToCollaborator`, `createContainerFromText`, `elementStats`, and the experimental `COMPLEX_BINDINGS`.
+
+## Where files differ on purpose
+
+Upstream is a web page that keeps one drawing in the browser. Cutboard's window has a file, so:
+
+- Opening, starting anew and closing ask only when there is unsaved work. Upstream asks before it replaces any drawing that isn't empty.
+- The untitled drawing saves itself. Saving it under a name moves its copy to the backups, and the next untitled drawing is empty.
+- A file that another program changed is noticed when the window gets the keyboard back or saves, not while it is in the background.
+- On Linux, text selected in the drawing isn't put in the primary selection, and the middle button doesn't paste into it. Upstream pans with that button too, but a browser fills the primary selection.
+- Two presses are a double press by when Cutboard handles them, upstream by when they were made. That differs only when a frame between them takes long.
+- Agents and windows find each other through a folder under `HOME` alone, never `XDG_RUNTIME_DIR`. A home folder shared by several computers therefore shares that folder too; this has not been tried.
 
 ## Where `app/chrome` differs on purpose
 

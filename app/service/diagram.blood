@@ -27,9 +27,8 @@ priv layer ElementWidths(fonts: view std.sync.Mutex<typeface.Fonts>): mermaid.Wi
 
 /// The elements of a Mermaid definition, or the picture of a diagram of a kind that has none.
 priv fn convert_diagram(mut e: editor.Editor, given: str, font_size: f64) -> (Vec<model.Element>, model.Files) fails { Failure } {
-    let definition = if font_size == DIAGRAM_FONT_SIZE { given.clone() } else { with_font_size(given, font_size) }
     let file_id = e.scene.env.random_id()
-    let read: Result<mermaid.Converted, mermaid.Fault> = read_diagram(definition, file_id, e.now, mut e.fonts)
+    let read: Result<mermaid.Converted, mermaid.Fault> = read_diagram(given, file_id, e.now, mut e.fonts)
     let converted = match move read {
         .Ok(made) => made
         .Err(why) => fail failure("INVALID_MERMAID", "The Mermaid definition can't be read: ${model.js_trim(why.message)}")
@@ -38,6 +37,7 @@ priv fn convert_diagram(mut e: editor.Editor, given: str, font_size: f64) -> (Ve
     if converted.image is .Some(image) {
         files.insert(model.BinaryFileData.new(move file_id, data.MIME_SVG.clone(), std.bytes.of_str(image.svg), e.now))
     }
+    if font_size != DIAGRAM_FONT_SIZE { for i in 0..converted.elements.len() { enlarge(mut converted.elements[i], font_size / DIAGRAM_FONT_SIZE) } }
     let made = shape.convert_to_excalidraw_elements(converted.elements, mut e.scene.env, mut e.fonts) catch {
         shape.SkeletonError { message } => fail invalid("The diagram can't be made: $message.")
     }
@@ -52,11 +52,18 @@ priv fn read_diagram(definition: str, file_id: str, now: f64, mut fonts: typefac
     read
 }
 
-/// The definition with a directive for the size of its text, which goes after the settings at its top.
-priv fn with_font_size(definition: str, size: f64) -> str {
-    let directive = "%%{init: {\"themeVariables\": {\"fontSize\": \"${model.js_number_str(size)}px\"}}}%%\n"
-    if definition.starts_with("---\n") {
-        if (try definition[4..].find("\n---\n")) is .Ok(at) { return "${definition[..at + 9]}$directive${definition[at + 9..]}" }
+/// The same diagram with everything `k` times as large, and so its text too. `mermaid` lays diagrams out for one size.
+priv fn enlarge(mut s: model.Skeleton, k: f64) {
+    if s.x is .Some(v) { s.x = .Some(v * k) }
+    if s.y is .Some(v) { s.y = .Some(v * k) }
+    if s.width is .Some(v) { s.width = .Some(v * k) }
+    if s.height is .Some(v) { s.height = .Some(v * k) }
+    if s.font_size.is_some() || s.text.is_some() { s.font_size = .Some((s.font_size ?? DIAGRAM_FONT_SIZE) * k) }
+    if s.points is .Some(points) { s.points = .Some([geo.pt(p.x * k, p.y * k) for p in points]) }
+    let label = std.mem.replace<Option<Box<model.Skeleton>>>(mut s.label, .None)
+    if move label is .Some(inner) {
+        let text = inner.view().to_owned()
+        enlarge(mut text, k)
+        s.label = .Some(Box.new(move text))
     }
-    "$directive$definition"
 }
