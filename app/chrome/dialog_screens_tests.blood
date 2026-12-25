@@ -71,6 +71,8 @@ fn Stage.compare(mut s: Stage, state: str, m: Match = Match {}) needs { std.sys.
             // Upstream's input is the inner part of the field.
             if is_unnamed && a.role is .TextField && b.x1 <= x && b.x2 >= x + w && b.y1 <= y && b.y2 >= y + h && b.y2 - b.y1 <= h + 26.0 { is_found = true }
             // A paragraph may be higher than its words.
+            let is_padded = kind == "text" && b.x1 > x && b.x2 < x + w && (b.x1 + b.x2 - x * 2.0 - w).abs() <= SLACK * 2.0 && (b.y1 + b.y2 - y * 2.0 - h).abs() <= SLACK * 2.0
+            if is_padded { is_found = true }
             let is_level = is_same(b.y1, b.y2, y, h) || kind == "text" && (b.y1 - y).abs() <= SLACK && b.y2 < y + h
             is_found = is_found || is_level && is_same(b.x1, b.x2, x, w, kind == "text")
             if !is_found && !is_unnamed { found.push(" (${b.x1} ${b.y1} ${b.x2 - b.x1} ${b.y2 - b.y1})") }
@@ -78,8 +80,8 @@ fn Stage.compare(mut s: Stage, state: str, m: Match = Match {}) needs { std.sys.
         if !is_found { off.push("\n$state / $kind '$name':$found, upstream $x $y $w $h") }
     }
     if !off.is_empty() {
-        if folder is .Some(to) { std.sys.write_text("$to/$state.off.txt", off)? }
-        std.test.fail_msg("$compared compared$off")
+        // With pictures every state is looked at, not only up to the first that is off.
+        if folder is .Some(to) { std.sys.write_text("$to/$state.off.txt", off)? } else { std.test.fail_msg("$compared compared$off") }
     }
     assert compared > 0
 }

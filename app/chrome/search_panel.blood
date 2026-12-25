@@ -55,7 +55,7 @@ priv fn result_step(mut ui: widget.Ui, name: str, icon: widget.Icon) -> bool {
     let t = ui.theme
     let base = widget.Look { fill: t.island_bg, ink: t.on_surface }
     let look = widget.Style { base, hover: .Some(widget.Look { ink: t.text_primary, ..base }), press: .Some(widget.Look { fill: t.surface_high, ..base }), focus: .Some(widget.Look { ring: t.brand_hover, ring_width: 1.0, ..base }), radii: raster.Radii.all(8.0) }
-    let is_clicked = ui.control(widget.Box { name: name.clone(), w: .Px(36.0), h: .Px(36.0), justify: .Center, style: .Some(look) }, widget.Control {}, { ui => ui.icon(icon) })
+    let is_clicked = ui.control(widget.Box { name: name.clone(), w: .Px(36.0), h: .Px(36.0), justify: .Center, style: .Some(look) }, widget.Control {}, { ui => ui.icon(icon, size: 14.0) })
     ui.tooltip(name, delay: TITLE_DELAY)
     is_clicked
 }
@@ -141,6 +141,7 @@ priv fn describe_result(mut ui: widget.Ui, r: editor.SearchResult, i: u64, is_cu
     let t = ui.theme
     let lead = if r.more_before { "..." } else { "" }
     let before = one_line("$lead${r.before}")
+    if before.starts_with(" ") { before = before[1..].clone() }
     let matched = one_line(r.matched)
     let tail = if r.more_after { "..." } else { "" }
     let words = "$before$matched${one_line(r.after)}$tail"
@@ -157,7 +158,14 @@ priv fn describe_result(mut ui: widget.Ui, r: editor.SearchResult, i: u64, is_cu
 }
 
 /// White space as a page shows it.
-priv fn one_line(text: str) -> str { text.replace("\r", "").replace("\n", " ").replace("\t", " ") }
+priv fn one_line(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        let is_space = c is ' ' | '\n' | '\r' | '\t'
+        if !is_space { out.push_char(c) } else if !out.ends_with(" ") { out.push(" ") }
+    }
+    out
+}
 
 /// The keys of the search. They work wherever the keyboard is.
 fn Chrome.search_key(mut c: Chrome, mut e: editor.Editor, k: editor.Key) -> bool {
