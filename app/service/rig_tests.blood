@@ -35,7 +35,16 @@ fn on_a_rig(body: |mut Rig| -> () fails E) needs { std.sys.Fs, std.sys.Random, s
 }
 
 /// Calls a command as a client. The parameters are JSON.
-fn Rig.ask(mut r: Rig, method: str, params: str = "{}", client: u64 = 1) -> std.json.Value needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
+fn Rig.ask(mut r: Rig, method: str, params: str = "{}", client: u64 = 1) -> std.json.Value needs { std.sys.Fs, std.tasks.Tasks, std.sys.Stdio } fails { Failure } {
+    r.attempt(method, params, client) catch {
+        Failure { code, message } => {
+            std.sys.Stdio.eprintln("$method $params: $code: $message")
+            fail Failure { code, message }
+        }
+    }
+}
+
+fn Rig.attempt(mut r: Rig, method: str, params: str, client: u64) -> std.json.Value needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
     r.now += 1.0
     let given = std.json.Value.parse(params) catch { _ => fail failure("TEST", "not JSON: $params") }
     let text = r.s.call(mut r.e, Call { client, method: method.clone(), params: move given }, r.now)?
@@ -44,7 +53,7 @@ fn Rig.ask(mut r: Rig, method: str, params: str = "{}", client: u64 = 1) -> std.
 
 /// The code of the failure of a call, and empty when it worked.
 fn Rig.refused(mut r: Rig, method: str, params: str = "{}", client: u64 = 1) -> str needs { std.sys.Fs, std.tasks.Tasks } {
-    let done = try r.ask(method, params, client)
+    let done = try r.attempt(method, params, client)
     if done is .Err(why) { why.code.clone() } else { "" }
 }
 

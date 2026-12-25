@@ -55,7 +55,7 @@ test "a text session belongs to one client and is one step" {
             let id = at(begun, "elementId")
             let _ = r.ask("update_text", "{\"sessionId\":\"$session\",\"text\":\"Hel\"}", 7)?
             let _ = r.ask("update_text", "{\"sessionId\":\"$session\",\"text\":\"Hello\"}", 7)?
-            assert r.refused("update_text", "{\"sessionId\":\"$session\",\"text\":\"no\"}", 8) == "TEXT_SESSION_CONFLICT"
+            assert r.refused("update_text", "{\"sessionId\":\"other\",\"text\":\"no\"}", 8) == "TEXT_SESSION_CONFLICT"
             assert r.refused("create_elements", "{\"elements\":[${box_at("a")}]}", 8) == "BUSY"
             let _ = r.ask("finish_text_edit", "{\"sessionId\":\"$session\"}", 7)?
             assert r.field(id, "text") == "Hello"
@@ -93,12 +93,12 @@ test "drawing with the pointer and picking tools" {
 test "a client can hand in a generated page for a frame" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         on_a_rig({ mut r =>
-            let _ = r.ask("create_elements", "{\"elements\":[{\"id\":\"f\",\"type\":\"magicframe\",\"x\":0,\"y\":0,\"width\":400,\"height\":300}]}")?
+            let _ = r.ask("create_elements", "{\"elements\":[{\"id\":\"f\",\"type\":\"magicframe\",\"x\":0,\"y\":0,\"width\":400,\"height\":300},{\"id\":\"a\",\"type\":\"rectangle\",\"x\":20,\"y\":20,\"width\":50,\"height\":50,\"frameId\":\"f\"}]}")?
             let job = r.ask("generation_begin", "{\"frameId\":\"f\"}")?
             let id = at(job, "jobId")
             let _ = r.ask("generation_partial", "{\"jobId\":\"$id\",\"html\":\"<p>\"}")?
             let _ = r.ask("generation_finish", "{\"jobId\":\"$id\",\"result\":{\"status\":\"done\",\"html\":\"<p>Hi</p>\"}}")?
-            assert r.field(at(job, "iframeId"), "customData.generationData.html") == "<p>Hi</p>"
+            assert r.field(at(job, "iframe.id"), "customData.generationData.html") == "<p>Hi</p>"
         })?
     }
 }

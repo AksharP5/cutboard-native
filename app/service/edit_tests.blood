@@ -12,7 +12,7 @@ test "a batch is one undo step, and nothing when a part of it fails" {
             assert r.live().split(" ").len() == 4
 
             let before = r.s.file.text(r.e)
-            let failed = try r.ask("batch", "{\"commands\":[{\"method\":\"delete_elements\",\"params\":{\"ids\":[\"a\"]}},{\"method\":\"update_elements\",\"params\":{\"updates\":[{\"id\":\"missing\",\"fields\":{\"x\":1}}]}}]}")
+            let failed = try r.attempt("batch", "{\"commands\":[{\"method\":\"delete_elements\",\"params\":{\"ids\":[\"a\"]}},{\"method\":\"update_elements\",\"params\":{\"updates\":[{\"id\":\"missing\",\"fields\":{\"x\":1}}]}}]}", 1)
             assert failed.is_err()
             if failed is .Err(why) { assert why.message == "commands[1] (update_elements): Unknown element: missing" }
             assert r.s.file.text(r.e) == before
@@ -31,12 +31,11 @@ test "arrows and labels follow the shape they are on" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         on_a_rig({ mut r =>
             let _ = r.ask("create_elements", "{\"elements\":[${box_at("a")},${box_at("b", 300.0)}]}")?
-            let _ = r.ask("connect", "{\"fromId\":\"a\",\"toId\":\"b\"}")?
+            let arrow = at(r.ask("connect", "{\"fromId\":\"a\",\"toId\":\"b\"}")?, "arrowId")
             let label = at(r.ask("add_text", "{\"text\":\"inside\",\"containerId\":\"b\"}")?, "ids.0")
             let before = r.number(label, "x")
             let _ = r.ask("update_elements", "{\"updates\":[{\"id\":\"b\",\"fields\":{\"x\":500}}]}")?
-            assert (r.number(label, "x") - before - 200.0).abs() < 0.001
-            let arrow = r.live().split(" ")[2].clone()
+            assert r.number(label, "x") == before + 200.0
             let end = r.number(arrow, "x") + r.number(arrow, "points.1.0")
             assert end > 490.0 && end <= 500.0
             assert r.refused("update_elements", "{\"updates\":[{\"id\":\"b\",\"fields\":{\"version\":3}}]}") == "INVALID_PARAMS"
@@ -49,7 +48,7 @@ test "wrong parameters are named" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         on_a_rig({ mut r =>
             for (method, params, message) in [
-                ("create_elements", "{}", "create_elements: elements is required.")
+                ("create_elements", "{}", "create_elements: elements is missing.")
                 ("create_elements", "{\"elements\":[{\"type\":\"rectangle\",\"opacity\":300}]}", "elements[0].opacity must be from 0 to 100.")
                 ("create_elements", "{\"elements\":[{\"x\":1}]}", "elements[0].type is missing; each element needs a type.")
                 ("align", "{\"axis\":\"z\",\"position\":\"start\"}", "align: axis must be one of \"x\", \"y\".")
@@ -57,7 +56,7 @@ test "wrong parameters are named" {
                 ("get_scene", "{\"idz\":[]}", "get_scene: idz is not a known field.")
                 ("paint_it", "{}", "Unknown command: paint_it. Run \"cutboard commands\" to list them.")
             ] {
-                let done = try r.ask(method, params)
+                let done = try r.attempt(method, params, 1)
                 assert done.is_err()
                 if done is .Err(why) { assert why.message == message }
             }

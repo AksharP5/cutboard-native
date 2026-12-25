@@ -17,7 +17,8 @@ fn Whereabouts.on(o: Whereabouts, file: str) -> Whereabouts {
     Whereabouts { places: o.places.clone(), font_path: o.font_path.clone(), file: .Some(file.clone()), socket: o.socket.clone(), is_attached: o.is_attached }
 }
 
-fn wall_ms() -> f64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1000).to_f64() / 1000.0 }
+/// `Date.now()`
+fn wall_ms() -> f64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1000000).to_f64() }
 
 /// Connects to the process that has the drawing. Without a name for it, that is the window that was used last, or
 /// whoever has the untitled drawing.
@@ -70,10 +71,10 @@ fn call_alone(o: Whereabouts, method: str, move params: std.json.Value) -> str
 
 /// Holds a drawing open until another process takes it over or this one is asked to end. `opened` hears the address
 /// once others can connect, or why it can't be opened. Returns whether it was asked to end.
-fn hold_drawing(o: Whereabouts, opened: std.sync.Channel<std.Result<str, Failure>>, watches_signals: bool) -> bool
+fn hold_drawing(o: Whereabouts, opened: std.sync.Channel<std.Result<str, Failure>>, move signals: Option<std.sys.SignalWatcher>) -> bool
     needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Signals, std.tasks.Tasks }
 {
-    let made = try open_door(o.places, o.socket, false, watches_signals)
+    let made = try open_door(o.places, o.socket, false, move signals)
     match move made {
         .Err(why) => {
             let _ = opened.try_send(.Err(why))
@@ -135,7 +136,7 @@ fn Keeper.new(move o: Whereabouts) -> Keeper { Keeper { o: move o, wanted: std.s
 fn Keeper.work(k: Keeper)
     needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Signals, std.tasks.Tasks }
 {
-    while (try k.wanted.recv()) is .Ok(_) { let _ = hold_drawing(k.o, k.opened, false) }
+    while (try k.wanted.recv()) is .Ok(_) { let _ = hold_drawing(k.o, k.opened, .None) }
 }
 
 fn Keeper.stop(k: Keeper) { k.wanted.close() }

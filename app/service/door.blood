@@ -31,7 +31,7 @@ pub struct Door {
 }
 
 /// What only the serving thread touches.
-priv linear struct Porter { priv listener: std.os.Fd, priv poller: std.sys.Poller, priv secret: Option<str>, priv socket: Option<str>, priv signals: Option<std.sys.SignalWatcher> }
+priv linear struct Porter { priv listener: std.os.Fd, priv poller: std.sys.Poller, priv secret: Option<str>, priv socket: Option<str>, priv address: str, priv signals: Option<std.sys.SignalWatcher> = .None }
 
 priv const MAX_REQUEST: u64 = 64 * 1024 * 1024
 /// A client with this many open requests isn't read from until some are answered.
@@ -43,36 +43,28 @@ priv const SIGNAL: u64 = 0x1_0000_0002
 
 /// Opens a door that only this person can use. `socket` is the path it gets; without one it has a name of its own in the
 /// runtime folder. Windows, and `loopback`, use a port of this computer with a secret instead, and then the file at
-/// `socket` says which. With `watches_signals`, being told to end by the
-/// system arrives as `Stop`. Fails `ALREADY_RUNNING` when somebody answers at `socket`.
-pub fn open_door(places: Places, socket: Option<str> = .None, loopback: bool = false, watches_signals: bool = false) -> Door
+/// `socket` says which. What `signals` hears arrives as `Stop`. Fails `ALREADY_RUNNING` when somebody answers at
+/// `socket`.
+pub fn open_door(places: Places, socket: Option<str> = .None, loopback: bool = false, move signals: Option<std.sys.SignalWatcher> = .None) -> Door
     needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, std.sys.Signals } fails { Failure }
 {
-    let folder = if socket is .Some(path) { if std.path.parent_view(path) is .Some(up) { up.to_owned() } else { "." } } else { places.runtime.clone() }
-    make_private_folder(folder) catch { why => fail failure("LISTEN_FAILED", "Could not make a folder for the socket: $why") }
-    if !is_private(folder) { fail failure("UNSAFE_SOCKET_DIRECTORY", "Nobody else may be able to look into the folder of the socket (mode 0700): $folder") }
-    let name = random_name()?
-    let path = socket.clone() ?? join(folder, "$name.sock")
-    // Two starting at once must not take away each other's socket.
-    let claim = take_lock(folder, base_name(path), true)?
-    let made = try listen_at(path, loopback || std.os.target() is .Windows, socket.is_some())
-    if move claim is .Some(held) { held.release() }
-    let _ = try std.sys.Fs.remove(join(folder, "${base_name(path)}.lock"))
-    let listening = match move made { .Ok(there) => there, .Err(why) => fail why }
-    let Listening { listener, address, secret } = move listening
-    let opened = try {
-        std.sys.Net.set_nonblocking(listener, true)?
-        let poller = std.sys.Poll.open()?
-        std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
-        let waker = poller.waker(std.sys.Token { raw: WAKE })?
-        (move poller, move waker)
+    let made = try prepare_door(places, socket, loopback)
+    let porter = match move made {
+        .Ok(p) => p
+        .Err(why) => {
+            if move signals is .Some(w) { let _ = try std.sys.Signals.close(move w) }
+            fail why
+        }
     }
-    match move opened {
-        .Ok((poller, waker)) => {
-            let signals: Option<std.sys.SignalWatcher> = if watches_signals { watch_signals(mut poller) } else { .None }
+    let Porter { listener, poller, secret, socket, address, signals: unused } = move porter
+    if move unused is .Some(w) { let _ = try std.sys.Signals.close(move w) }
+    if signals is .Some(w) { if std.sys.Signals.poll_fd(w) is .Some(fd) { let _ = try std.sys.Poll.register_fd(mut poller, fd, std.sys.Token { raw: SIGNAL }, std.sys.Interest.of(.Readable)) } }
+    let attached = try poller.waker(std.sys.Token { raw: WAKE })
+    let whole = Porter { listener: move listener, poller: move poller, secret, socket, address: address.clone(), signals: move signals }
+    match move attached {
+        .Ok(waker) => {
             let porter: std.sync.Channel<Porter> = std.sync.Channel.new<Porter>(1)
-            let sent = porter.try_send(Porter { listener: move listener, poller: move poller, secret, socket: if secret.is_none() || socket.is_some() { .Some(path) } else { .None }, signals: move signals })
-            match move sent {
+            match move porter.try_send(move whole) {
                 .Ok(_) => {}
                 .Err(.Full { item }) | .Err(.Closed { item }) => item.close()
             }
@@ -82,17 +74,40 @@ pub fn open_door(places: Places, socket: Option<str> = .None, loopback: bool = f
             }
         }
         .Err(why) => {
-            std.sys.Net.close_quiet(move listener)
+            whole.close()
             fail failure("LISTEN_FAILED", "Could not listen: $why")
         }
     }
 }
 
-priv fn watch_signals(mut poller: std.sys.Poller) -> Option<std.sys.SignalWatcher> needs { std.sys.Poll, std.sys.Signals } {
-    let opened = try std.sys.Signals.open([.Term, .Int, .Hup])
-    let .Ok(watcher) = move opened else { return .None }
-    if std.sys.Signals.poll_fd(watcher) is .Some(fd) { let _ = try std.sys.Poll.register_fd(mut poller, fd, std.sys.Token { raw: SIGNAL }, std.sys.Interest.of(.Readable)) }
-    .Some(move watcher)
+/// Listens, without anybody to be told yet.
+priv fn prepare_door(places: Places, socket: Option<str>, loopback: bool) -> Porter
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random } fails { Failure }
+{
+    let folder = if socket is .Some(path) { if std.path.parent_view(path) is .Some(up) { up.to_owned() } else { "." } } else { places.runtime.clone() }
+    make_private_folder(folder) catch { why => fail failure("LISTEN_FAILED", "Could not make a folder for the socket: $why") }
+    if !is_private(folder) { fail failure("UNSAFE_SOCKET_DIRECTORY", "Nobody else may be able to look into the folder of the socket (mode 0700): $folder") }
+    let name = random_name()?
+    let path = socket.clone() ?? join(folder, "$name.sock")
+    // Two starting at once must not take away each other's socket.
+    let claim: Option<Claim> = if socket.is_some() { take_lock(folder, base_name(path), true)? } else { .None }
+    let made = try listen_at(path, loopback || std.os.target() is .Windows, socket.is_some())
+    if move claim is .Some(held) { held.release() }
+    let listening = match move made { .Ok(there) => there, .Err(why) => fail why }
+    let Listening { listener, address, secret } = move listening
+    let opened = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        let poller = std.sys.Poll.open()?
+        std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+        poller
+    }
+    match move opened {
+        .Ok(poller) => Porter { listener: move listener, poller: move poller, secret, address, socket: if secret.is_none() || socket.is_some() { .Some(path) } else { .None } }
+        .Err(why) => {
+            std.sys.Net.close_quiet(move listener)
+            fail failure("LISTEN_FAILED", "Could not listen: $why")
+        }
+    }
 }
 
 priv fn random_name() -> str needs { std.sys.Random } fails { Failure } {
@@ -189,7 +204,7 @@ priv struct Visitor {
 pub fn Door.work(door: Door) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, Doorbell } {
     let received = door.porter.try_recv()
     let .Ok(p) = move received else { return }
-    let Porter { listener, poller, secret, socket, signals } = move p
+    let Porter { listener, poller, secret, socket, signals, address } = move p
     let fds = Vec.new_linear<Option<std.os.Fd>>()
     let visitors: Vec<Visitor> = []
     let next: u64 = 1
@@ -228,7 +243,7 @@ pub fn Door.work(door: Door) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.
     }
     for at in 0..visitors.len() { if fds[at] is .Some(fd) { let _ = speak(mut visitors[at], fd) } }
     Vec.drain_with<Option<std.os.Fd>>(move fds) { move held => if move held is .Some(fd) { std.sys.Net.close_quiet(move fd) } }
-    Porter { listener: move listener, poller: move poller, secret, socket, signals: move signals }.close()
+    Porter { listener: move listener, poller: move poller, secret, socket, address, signals: move signals }.close()
 }
 
 fn Porter.close(move p: Porter) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals } {

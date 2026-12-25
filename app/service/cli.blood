@@ -54,19 +54,39 @@ Examples:
 
 priv struct Words { rest: Vec<str> = [], file: Option<str> = .None, socket: Option<str> = .None, is_json: bool = false, is_attached: bool = false, wants_help: bool = false, wants_version: bool = false }
 
-/// Does what the arguments ask, without the name of the program. `font_path` is where `bundled.ttc` is.
-pub fn start(args: [str], version: str, font_path: str) -> Start
+/// The signals that `serve` ends on. Call this in `main` before `provide { std.tasks.PoolTasks }`: a thread that is
+/// there earlier would get them instead. Other commands leave the signals alone.
+pub fn hear_signals(args: [str]) -> Option<std.sys.SignalWatcher> needs { std.sys.Signals } {
+    if !args.any({ word => word == "serve" }) { return .None }
+    let opened = try std.sys.Signals.open([.Term, .Int, .Hup])
+    match move opened { .Ok(w) => .Some(move w), .Err(_) => .None }
+}
+
+/// Does what the arguments ask, without the name of the program. `font_path` is where `bundled.ttc` is, `signals` what
+/// `hear_signals` returned.
+pub fn start(args: [str], version: str, font_path: str, move signals: Option<std.sys.SignalWatcher> = .None) -> Start
     needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
 {
     let done = try run_words(args, version, font_path)
+    let failed: Option<Failure> = .None
+    let then: Start = .Done(0)
     match move done {
-        .Ok(then) => then
-        .Err(why) => {
-            // Mistakes in the arguments have no code.
-            std.sys.Stdio.eprintln(if why.code == "" { "cutboard: ${why.message}" } else { "cutboard: ${why.code}: ${why.message}" })
-            .Done(1)
-        }
+        .Ok(.Start(start)) => { then = start }
+        .Ok(.Serve { o, is_json }) => { failed = (try serve_drawing(o, is_json, move signals)).err(); signals = .None }
+        .Err(why) => { failed = .Some(why) }
     }
+    if move signals is .Some(w) { let _ = try std.sys.Signals.close(move w) }
+    if failed is .Some(why) {
+        // Mistakes in the arguments have no code.
+        std.sys.Stdio.eprintln(if why.code == "" { "cutboard: ${why.message}" } else { "cutboard: ${why.code}: ${why.message}" })
+        return .Done(1)
+    }
+    then
+}
+
+priv enum Then {
+    Start(Start)
+    Serve { o: Whereabouts, is_json: bool }
 }
 
 priv fn misuse(message: str) -> Failure { failure("", message) }
@@ -110,20 +130,20 @@ priv fn read_words(args: [str]) -> Words fails { Failure } {
     w
 }
 
-priv fn run_words(args: [str], version: str, font_path: str) -> Start
+priv fn run_words(args: [str], version: str, font_path: str) -> Then
     needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
     fails { Failure }
 {
     let w = read_words(args)?
     if w.wants_version {
         print_line("cutboard $version")
-        return .Done(0)
+        return .Start(.Done(0))
     }
     let command = if w.rest.is_empty() { "gui" } else { w.rest[0].clone() }
     let rest = if w.rest.is_empty() { [] } else { w.rest[1..].to_vec() }
     if w.wants_help || (command == "help" && rest.is_empty()) {
         let _ = try std.sys.Stdio.write_out(std.bytes.of_str(USAGE))
-        return .Done(0)
+        return .Start(.Done(0))
     }
     let o = Whereabouts {
         places: Places.find(), font_path: font_path.clone(), is_attached: w.is_attached
@@ -132,12 +152,12 @@ priv fn run_words(args: [str], version: str, font_path: str) -> Start
     }
     if is_link(command) {
         if rest.len() > 0 { fail misuse("A URL must be the only argument.") }
-        return open_link(o, command)?
+        return .Start(open_link(o, command)?)
     }
     match command {
         "gui" => {
             if rest.len() > 0 { fail misuse("Use cutboard FILE to open a drawing.") }
-            return open_window(o, .None)
+            return .Start(open_window(o, .None))
         }
         "mcp" => {
             if rest.len() > 0 { fail misuse("mcp takes no arguments. Use --file or --socket to choose a drawing.") }
@@ -149,7 +169,7 @@ priv fn run_words(args: [str], version: str, font_path: str) -> Start
         }
         "serve" => {
             if rest.len() > 0 { fail misuse("serve takes no arguments.") }
-            serve_drawing(o, w.is_json)?
+            return .Serve { o: move o, is_json: w.is_json }
         }
         "help" => {
             if rest.len() != 1 { fail misuse("Usage: cutboard help COMMAND") }
@@ -171,7 +191,7 @@ priv fn run_words(args: [str], version: str, font_path: str) -> Start
             let is_call = command == "call"
             if is_call && rest.is_empty() { fail misuse("Usage: cutboard call METHOD [JSON | @FILE | -]") }
             if !is_call && rest.is_empty() && w.file.is_none() && looks_like_file(command) {
-                return open_window(o.on(whole_name(command)?), .None)
+                return .Start(open_window(o.on(whole_name(command)?), .None))
             }
             let method = if is_call { rest[0].clone() } else { full_name(command) }
             let given = if is_call { rest[1..] } else { rest[0..] }
@@ -180,7 +200,7 @@ priv fn run_words(args: [str], version: str, font_path: str) -> Start
             print_result(call_command(o, method, move params)?, w.is_json)
         }
     }
-    .Done(0)
+    .Start(.Done(0))
 }
 
 priv fn full_name(word: str) -> str {
@@ -270,21 +290,25 @@ priv fn whole_step(v: std.json.Value) -> std.json.Value needs { std.sys.Fs } {
 }
 
 /// `serve`: says where the drawing can be reached, and stays until it is asked to end.
-priv fn serve_drawing(o: Whereabouts, is_json: bool)
+priv fn serve_drawing(o: Whereabouts, is_json: bool, move signals: Option<std.sys.SignalWatcher>)
     needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
     fails { Failure }
 {
     if o.reach() is .Some(wire) {
+        if move signals is .Some(unused) { let _ = try std.sys.Signals.close(move unused) }
         let answer = try wire.ask("ping", "{}", o.file)
         wire.close()
         print_result((move answer)?, is_json)
         return
     }
-    if o.is_attached { fail not_attached(o) }
+    if o.is_attached {
+        if move signals is .Some(unused) { let _ = try std.sys.Signals.close(move unused) }
+        fail not_attached(o)
+    }
     let opened: std.sync.Channel<std.Result<str, Failure>> = std.sync.Channel.unbounded<std.Result<str, Failure>>()
     let failed: Option<Failure> = scope {
         let says = fork { say_opened(o, opened, is_json) }
-        let _ = hold_drawing(o, opened, true)
+        let _ = hold_drawing(o, opened, move signals)
         opened.close()
         says.join_ok()
     }
