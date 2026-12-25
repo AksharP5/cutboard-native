@@ -24,6 +24,7 @@ Each folder under `app/` is one Blood package. A package may only depend on pack
 | `widget` | immediate UI toolkit over `raster` display lists | component primitives |
 | `chrome` | toolbar, panels, menus, dialogs, sidebar, search, stats, help, command palette, i18n | `excalidraw/components` |
 | `platform` | window, input, clipboard, dialogs, cursors, IME, presentation, paths | SDL3 |
+| `web` | live pages in embeds: where they go, their web views and input | `App.renderEmbeddables`; WebKitGTK |
 | `service` | local socket, command protocol, CLI, MCP | replaces `agent/` |
 | `cutboard` | `main`: wires everything together | |
 
@@ -114,6 +115,7 @@ The proof is the real `App`, driven in upstream's own vitest setup, against `Edi
 | `frameName` | `text` typed into the field for the name of a frame, `null` for Enter |
 | `state` | `patch`: state by upstream's names |
 | `set` | `tool`, `elements` and `state`: what a test of upstream changed without an event |
+| `focus` | `gained`: whether the window got the keyboard or lost it |
 | `wait` | nothing, only time passes |
 
 `mods` is any of `shift`, `ctrl` and `alt`, separated by spaces.

@@ -39,16 +39,16 @@ priv const LARGEST_FILE: u64 = 512 * 1024 * 1024
 pub fn Job.is_picture(j: Job) -> bool { j is .Export(_) | .PrepareImage { .. } | .ShowFile { .. } }
 
 /// Does what is in the queue until it is closed and empty.
-pub fn work(jobs: std.sync.Channel<Job>, answers: std.sync.Channel<Answer>, waker: platform.Waker) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, http.Client, platform.Sdl } {
+fn work(jobs: std.sync.Channel<Job>, answers: std.sync.Channel<Answer>, installed: InstalledFonts, waker: platform.Waker) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, http.Client, platform.Sdl } {
     while true {
         let next = try jobs.recv()
         let .Ok(job) = move next else { return }
-        let _ = answers.send(do_job(move job))
+        let _ = answers.send(do_job(move job, installed))
         waker.wake(0)
     }
 }
 
-pub fn do_job(move job: Job) -> Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, http.Client, platform.Sdl } {
+fn do_job(move job: Job, installed: InstalledFonts) -> Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, http.Client, platform.Sdl } {
     match move job {
         .WriteFile { id, path, bytes, replaces } => Answer { event: .Some(.Reply(.Saved { id, outcome: write_file(path, bytes, replaces) })) }
         .Open { path } => {
@@ -70,7 +70,7 @@ pub fn do_job(move job: Job) -> Answer needs { std.sys.Fs, std.sys.Clock, std.sy
             drop.files = move files
             Answer { event: .Some(.Drop(drop)), trouble }
         }
-        .Export(export) => finish_export(move export)
+        .Export(export) => finish_export(move export, installed)
         .PrepareImage { id, file_id, mime_type, bytes, max_side } => {
             let fonts = open_fonts() catch { e => return Answer { event: .Some(.Reply(.Failed { id, error: e.reason })) } }
             let made = editor.prepare_image(mime_type, move bytes, max_side, mut fonts)
@@ -142,10 +142,10 @@ priv fn write_file(path: str, bytes: Vec<u8>, replaces: bool) -> editor.FileOutc
 }
 
 /// Draws a picture and writes it, or gives it back for the clipboard.
-priv fn finish_export(move x: editor.Export) -> Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, platform.Sdl } {
+priv fn finish_export(move x: editor.Export, installed: InstalledFonts) -> Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, platform.Sdl } {
     let id = x.id
     let is_png = x.kind is .Png
-    let drawn = try draw_export(x)
+    let drawn = try draw_export(x, installed)
     let bytes = match move drawn {
         .Ok(made) => move made
         .Err(outcome) => return Answer { event: .Some(.Reply(.Saved { id, outcome: outcome.what })) }
@@ -156,7 +156,7 @@ priv fn finish_export(move x: editor.Export) -> Answer needs { std.sys.Fs, std.s
 
 priv struct Undrawn { what: editor.FileOutcome }
 
-priv fn draw_export(x: editor.Export) -> Vec<u8> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, platform.Sdl } fails { Undrawn } {
+priv fn draw_export(x: editor.Export, installed: InstalledFonts) -> Vec<u8> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, platform.Sdl } fails { Undrawn } {
     let env = model.Env.new(entropy(), (std.sys.Clock.wall().ns / 1000).to_f64() / 1000.0)
     let fonts = open_fonts() catch { e => fail Undrawn { what: .Failed(e.reason) } }
     if x.kind is .Svg {
@@ -172,6 +172,8 @@ priv fn draw_export(x: editor.Export) -> Vec<u8> needs { std.sys.Fs, std.sys.Clo
         if move read is .Ok(picture) { images.insert(file.id, move picture) }
     }
     let started = try x.start_png(mut env, mut fonts, mut images)
+    let finder = installed.finder()
+    if fonts.load_missing(mut finder) { started = try x.start_png(mut env, mut fonts, mut images) }
     let made: Option<Vec<u8>> = .None
     if move started is .Ok(drawing) {
         while !drawing.step(fonts, images) {}

@@ -1,0 +1,160 @@
+/// The app's end of the web view process on Linux: starts it, writes to it without waiting, and is woken when it answers.
+namespace web
+
+/// The `code` of the `platform.Event.Wake` that means the web views have something.
+pub const WAKE: i32 = 0x7765
+
+/// Added to the drained count to end the thread.
+priv const STOP: u64 = 1_000_000
+
+struct Link {
+    pid: i32
+    socket: i32
+    pixels_file: i32
+    pixels: u64
+    thread: u64
+    drained: i32
+    mailbox: Mailbox = Mailbox {}
+    unsent: Vec<u8> = []
+}
+
+/// What the waiting thread needs.
+@derive(Copy)
+priv struct Watch { waker: platform.Waker, socket: i32, drained: i32 }
+
+/// Starts the program again as the web view process. The answer to a failure is what to tell the person.
+priv fn open_link(waker: platform.Waker, program: str) -> Link needs { Native } fails { NoLink } {
+    if !(std.os.target() is .Linux) { fail NoLink {} }
+    let ends: [i32; 2] = [-1; 2]
+    // AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC
+    if Native.socketpair(1, 0x80001, 0, mut ends) != 0 { fail NoLink {} }
+    let pixels_file = Native.memfd_create(c"pages", 1)
+    let size = SLOT_BYTES * SLOTS.to_u64()
+    let is_sized = pixels_file >= 0 && Native.ftruncate(pixels_file, size.to_i64()) == 0
+    // PROT_READ
+    let pixels = if is_sized { map_pixels(pixels_file, 1) } else { std.u64.MAX }
+    let drained = Native.eventfd(0, 0x80000)
+    let link = Link { pid: 0, socket: ends[0], pixels_file, pixels, thread: 0, drained }
+    if pixels == std.u64.MAX || drained < 0 || !link.spawn(ends[1], program) {
+        let _ = Native.close(ends[1])
+        link.close()
+        fail NoLink {}
+    }
+    let _ = Native.close(ends[1])
+    let watch = std.hot.box_new_shared(Watch { waker, socket: ends[0], drained })
+    let thread: [u64; 1] = [0]
+    if Native.thread_start(mut thread, 0, Native.watch_hook(), watch) != 0 {
+        std.hot.box_drop<Watch>(watch)
+        link.close()
+        fail NoLink {}
+    }
+    link.thread = thread[0]
+    link
+}
+
+@derive(Copy, Show)
+priv struct NoLink {}
+
+fn Link.spawn(mut l: Link, socket: i32, program: str) -> bool needs { Native } {
+    if !(std.os.target() is .Linux) { return false }
+    let actions: [u64; 16] = [0; 16]
+    if Native.spawn_actions(mut actions) != 0 { return false }
+    // Out of the way first: either could already have the other's number.
+    let _ = Native.spawn_dup(mut actions, socket, 100)
+    let _ = Native.spawn_dup(mut actions, l.pixels_file, 101)
+    let _ = Native.spawn_dup(mut actions, 100, SOCKET_FD)
+    let _ = Native.spawn_dup(mut actions, 101, PIXELS_FD)
+    let _ = Native.spawn_close(mut actions, 100)
+    let _ = Native.spawn_close(mut actions, 101)
+    let pid: [i32; 1] = [0]
+    let environment = read_word(Native.dlsym(0, c"environ"))
+    let result = provide { std.mem.Arena } {
+        let path = c_text(program)
+        let words: [u64; 3] = [path.as_ptr(), c_text(SERVE).as_ptr(), 0]
+        Native.spawn(mut pid, path, actions, 0, words, environment)
+    }
+    let _ = Native.spawn_actions_end(mut actions)
+    l.pid = pid[0]
+    result == 0
+}
+
+/// Waits for the web views off the app's thread, so that nothing polls. Each round wakes the app once and then rests until the app has read everything.
+@c_fn("web_watch")
+priv fn watch(raw: u64) -> u64 {
+    if !(std.os.target() is .Linux) { return 0 }
+    let w = std.hot.box_into_inner<Watch>(raw)
+    provide { Native, platform.Sdl } {
+        loop {
+            // struct pollfd: the descriptor, then POLLIN.
+            let wait: [u64; 1] = [w.socket.to_u64() | 1 << 32]
+            if Native.poll(mut wait, 1, -1) < 0 { continue }
+            w.waker.wake(WAKE)
+            let count: [u64; 1] = [0]
+            if Native.read_count(w.drained, mut count, 8) == 8 && count[0] >= STOP { break }
+        }
+    }
+    0
+}
+
+fn Link.send(mut l: Link, order: Order) needs { Native } {
+    push_message(mut l.unsent, order)
+    l.flush()
+}
+
+/// Writes what the socket takes now.
+fn Link.flush(mut l: Link) needs { Native } {
+    if !(std.os.target() is .Linux) { return }
+    let sent: u64 = 0
+    while sent < l.unsent.len() {
+        // MSG_NOSIGNAL | MSG_DONTWAIT
+        let n = Native.send(l.socket, l.unsent[sent..], l.unsent.len() - sent, 0x4040)
+        if n <= 0 { break }
+        sent += n.to_u64()
+    }
+    l.unsent.drop_front(sent)
+}
+
+/// Reads everything that has arrived. False once the other process is gone.
+fn Link.receive(mut l: Link, mut chunk: Vec<u8>) -> bool needs { Native } {
+    if !(std.os.target() is .Linux) { return false }
+    let is_open = true
+    loop {
+        let n = Native.recv(l.socket, mut chunk, CHUNK, 0x40)
+        if n > 0 { l.mailbox.bytes.push_bytes(chunk[0..n.to_u64()]) }
+        if n == 0 { is_open = false }
+        if n < CHUNK.to_i64() { break }
+    }
+    let count: [u64; 1] = [1]
+    let _ = Native.write_count(l.drained, count, 8)
+    is_open
+}
+
+/// The pixels of `patch` in a picture `width` wide, tightly packed.
+fn Link.copy_patch(l: Link, slot: u32, width: u32, patch: Patch, mut out: Vec<u8>) needs { Native } {
+    let row = patch.w.to_u64() * 4
+    let need = row * patch.h.to_u64()
+    if out.len() < need { out = Vec.filled<u8>(need, 0) }
+    let from = l.pixels + slot.to_u64() * SLOT_BYTES + (patch.y.to_u64() * width.to_u64() + patch.x.to_u64()) * 4
+    for y in 0..patch.h.to_u64() {
+        let _ = Native.copy_out(mut out.slice_mut(y * row, (y + 1) * row), from + y * width.to_u64() * 4, row)
+    }
+}
+
+/// Ends the process and the thread.
+fn Link.close(l: Link) needs { Native } {
+    if !(std.os.target() is .Linux) { return }
+    // The other side reads the end of the socket and quits; the thread sees it too.
+    let _ = Native.shutdown(l.socket, 2)
+    if l.thread != 0 {
+        let count: [u64; 1] = [STOP]
+        let _ = Native.write_count(l.drained, count, 8)
+        let _ = Native.thread_join(l.thread, 0)
+    }
+    if l.pid > 0 {
+        // SIGTERM, for a page that keeps it busy.
+        let _ = Native.kill(l.pid, 15)
+        let _ = Native.waitpid(l.pid, 0, 0)
+    }
+    if l.pixels != std.u64.MAX { let _ = Native.munmap(l.pixels, SLOT_BYTES * SLOTS.to_u64()) }
+    for fd in [l.socket, l.pixels_file, l.drained] { if fd >= 0 { let _ = Native.close(fd) } }
+}

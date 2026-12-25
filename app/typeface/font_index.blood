@@ -1,0 +1,230 @@
+/// What is known about every installed font: how unusual it looks and which characters it has. Kept in a file, because
+/// reading thousands of fonts takes seconds after the computer starts.
+namespace typeface
+
+/// One font file, by the path, size and time that say whether it is still the same.
+priv struct FontRecord {
+    path: str
+    size: u64
+    modified: i64
+    oddity: u32
+    /// Where its characters are in `FontIndex.spans`. Files of one family often share them.
+    first: u32
+    count: u32
+}
+
+struct FontIndex {
+    fonts: Vec<FontRecord> = []
+    /// First and last characters of spans, in pairs.
+    spans: Vec<u32> = []
+}
+
+/// What is read from a font for the index. `spans` is empty for files that are of no use.
+priv struct FontTraits { size: u64, modified: i64, oddity: u32, spans: Vec<u32> }
+
+priv const INDEX_MARK: u32 = 0x58494643
+/// Goes up whenever the format, or the meaning of anything in it, changes.
+priv const INDEX_VERSION: u32 = 1
+/// At once, so that a search leaves most of the processor to the rest of the program.
+priv const READERS: u64 = 4
+
+/// The index of `files`: what the one at `path` says about those that did not change, and the others read again. Saves
+/// it when it differs. Empty when the scope is cancelled.
+fn FontIndex.current(files: Vec<FontFile>, path: Option<str>) -> FontIndex needs { std.sys.Fs, std.tasks.Tasks } {
+    let saved = if path is .Some(at) { load_index(at) } else { FontIndex {} }
+    let places: Map<str, u64> = Map.with_capacity(saved.fonts.len())
+    for i in 0..saved.fonts.len() { places.insert(saved.fonts[i].path.clone(), i) }
+    let known: Vec<Option<u64>> = []
+    let changed: Vec<u64> = []
+    for i in 0..files.len() {
+        let place = known_font(saved, places, files[i].path)
+        if place.is_none() { changed.push(i) }
+        known.push(place)
+    }
+    if changed.is_empty() && files.len() == saved.fonts.len() { return saved }
+    let read = std.tasks.for_n_bounded(changed.len(), READERS, { i => if std.tasks.scope_cancelled() { Option<FontTraits>.None } else { read_font(files[changed[i]]) } })
+    if std.tasks.scope_cancelled() { return FontIndex {} }
+    let index = FontIndex {}
+    let shared: Map<Vec<u32>, u32> = Map.new()
+    let next: u64 = 0
+    let is_new = false
+    for i in 0..files.len() {
+        if known[i] is .Some(at) {
+            let font = saved.fonts[at]
+            index.add(mut shared, files[i].path, FontTraits { size: font.size, modified: font.modified, oddity: font.oddity, spans: saved.spans_of(font).to_vec() })
+            continue
+        }
+        if read[next] is .Some(traits) {
+            index.add(mut shared, files[i].path, traits)
+            is_new = true
+        }
+        next += 1
+    }
+    if path is .Some(at) && (is_new || index.fonts.len() != saved.fonts.len()) { save_index(index, at) }
+    index
+}
+
+/// Where the saved index has a file that did not change since.
+priv fn known_font(saved: FontIndex, places: Map<str, u64>, path: str) -> Option<u64> needs { std.sys.Fs } {
+    let .Some(i) = places.lookup(path) else { return .None }
+    let .Some((size, modified)) = stamp_of(path) else { return .None }
+    if saved.fonts[i].size == size && saved.fonts[i].modified == modified { .Some(i) } else { .None }
+}
+
+priv fn stamp_of(path: str) -> Option<(u64, i64)> needs { std.sys.Fs } {
+    let .Ok(stat) = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) else { return .None }
+    .Some((stat.len, stat.modified.ns))
+}
+
+priv fn FontIndex.add(mut index: FontIndex, mut shared: Map<Vec<u32>, u32>, path: str, traits: FontTraits) {
+    let first = index.spans.len().to_u32()
+    if shared.lookup(traits.spans) is .Some(same) {
+        first = same
+    } else {
+        for value in traits.spans { index.spans.push(value) }
+        shared.insert(traits.spans.clone(), first)
+    }
+    index.fonts.push(FontRecord { path: path.clone(), size: traits.size, modified: traits.modified, oddity: traits.oddity, first, count: traits.spans.len().to_u32() })
+}
+
+priv fn FontIndex.spans_of(index: FontIndex, font: FontRecord) -> [u32] from { index } {
+    index.spans[font.first.to_u64()..font.first.to_u64() + font.count.to_u64()]
+}
+
+/// Reads one font's style and all its characters.
+priv fn read_font(file: FontFile) -> Option<FontTraits> needs { std.sys.Fs } {
+    let .Some(stamp) = stamp_of(file.path) else { return .None }
+    let .Ok(map) = try std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(file.path)) else { return .None }
+    let d = map.view_of()
+    let traits = FontTraits { size: stamp.0, modified: stamp.1, oddity: 0, spans: [] }
+    // Fonts of boxes or of nothing for every character there is.
+    let is_blank = file.name.starts_with("lastresort") || file.name.starts_with("adobeblank")
+    if !is_blank && face_count(d) > 0 {
+        let face = plainest_face(d)
+        traits.oddity = oddity(d, face_start(d, face.index))
+        traits.spans = face.coverage(d)
+    }
+    let _ = try std.ReadMap.close(move map)
+    .Some(traits)
+}
+
+/// The fonts that have a character, the one most like upright text of normal weight first.
+fn FontIndex.best_for(index: FontIndex, cp: u32) -> Vec<str> needs { std.sys.Fs } {
+    let script = script_of(cp)
+    let found: Vec<(u32, u64)> = []
+    for i in 0..index.fonts.len() {
+        let font = index.fonts[i]
+        if !has_char(index.spans_of(font), cp) { continue }
+        found.push((font.oddity + (if is_complex(script) && !shapes(font.path, script) { 2000 } else { 0 }), i))
+    }
+    std.slice.sort(mut found)
+    [index.fonts[place.1].path.clone() for place in found]
+}
+
+priv fn has_char(spans: [u32], cp: u32) -> bool {
+    let low: u64 = 0
+    let high = spans.len() / 2
+    while low < high {
+        let middle = (low + high) / 2
+        if spans[2 * middle + 1] < cp { low = middle + 1 } else { high = middle }
+    }
+    low < spans.len() / 2 && spans[2 * low] <= cp
+}
+
+/// Whether a font has the substitutions a script needs.
+priv fn shapes(path: str, script: u32) -> bool needs { std.sys.Fs } {
+    let .Ok(map) = try std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) else { return false }
+    let face = plainest_face(map.view_of())
+    let answer = shaper_for(script, chosen_script(map.view_of(), face.gsub, script)) != .Default
+    let _ = try std.ReadMap.close(move map)
+    answer
+}
+
+/// What the index file says, or an empty index when there is none or it is damaged.
+priv fn load_index(path: str) -> FontIndex needs { std.sys.Fs } {
+    let .Ok(bytes) = try std.sys.Fs.read(path) else { return FontIndex {} }
+    parse_index(bytes) ?? FontIndex {}
+}
+
+priv fn parse_index(bytes: [u8]) -> Option<FontIndex> {
+    let r = std.bytes.Reader.new(bytes)
+    if r.u32_le()? != INDEX_MARK || r.u32_le()? != INDEX_VERSION { return .None }
+    let sum = r.u64_le()?
+    if std.hash.xxh64(bytes[r.pos()..], 0) != sum { return .None }
+    let count = r.u32_le()?
+    let index = FontIndex {}
+    for _ in 0..count {
+        let length = r.u32_le()?
+        let path = std.bytes.to_str(r.take(length.to_u64())?) catch { _ => return .None }
+        index.fonts.push(FontRecord { path, size: r.u64_le()?, modified: r.i64_le()?, oddity: r.u32_le()?, first: r.u32_le()?, count: r.u32_le()? })
+    }
+    while !r.is_empty() { index.spans.push(r.u32_le()?) }
+    if index.fonts.any({ f => f.first.to_u64() + f.count.to_u64() > index.spans.len() }) { return .None }
+    .Some(index)
+}
+
+/// Failing only means that the fonts are read again next time.
+priv fn save_index(index: FontIndex, path: str) needs { std.sys.Fs } {
+    let body = std.bytes.Writer.new()
+    body.push_u32_le(index.fonts.len().to_u32())
+    for font in index.fonts {
+        body.push_u32_le(font.path.len().to_u32())
+        body.push_bytes(font.path)
+        body.push_u64_le(font.size)
+        body.push_u64_le(font.modified.to_u64())
+        for value in [font.oddity, font.first, font.count] { body.push_u32_le(value) }
+    }
+    for value in index.spans { body.push_u32_le(value) }
+    let out = std.bytes.Writer.with_capacity(body.len() + 16)
+    out.push_u32_le(INDEX_MARK)
+    out.push_u32_le(INDEX_VERSION)
+    out.push_u64_le(std.hash.xxh64(body.view_of(), 0))
+    out.push_bytes(body.view_of())
+    if (try std.path.parent(path)) is .Ok(dir) { let _ = try std.sys.Fs.make_dir_all(dir) }
+    let _ = try std.sys.Fs.write_atomic(path, out.view_of())
+}
+
+/// How far a face is from upright text of normal weight and width.
+priv fn oddity(d: [u8], start: u64) -> u32 {
+    let out: u32 = 0
+    for i in 0..off16(d, start + 4) {
+        let record = start + 12 + 16 * i
+        let at = off32(d, record + 8)
+        if be32(d, record) == tag(b"OS/2") {
+            let weight = be16(d, at + 4)
+            let width = be16(d, at + 6)
+            out += if weight > 400 { weight - 400 } else { 400 - weight }
+            out += 100 * (if width > 5 { width - 5 } else { 5 - width })
+            if be16(d, at + 62) & 1 != 0 { out += 1000 }
+        } else if be32(d, record) == tag(b"post") {
+            if be32(d, at + 12) != 0 { out += 300 }
+        }
+    }
+    out
+}
+
+priv fn face_start(d: [u8], index: u32) -> u64 {
+    if be32(d, 0) == tag(b"ttcf") { off32(d, 12 + 4 * index.to_u64()) } else { 0 }
+}
+
+/// The regular face of a collection, which often holds several weights, or the only face of another file.
+priv fn plainest_face(d: [u8]) -> Face {
+    let best: u32 = 0
+    let least = std.u32.MAX
+    for i in 0..std.num.min(face_count(d), 64) {
+        let odd = oddity(d, face_start(d, i))
+        if odd < least {
+            least = odd
+            best = i
+        }
+    }
+    let face = Face { file: 0, index: best }
+    face.open(d)
+    face
+}
+
+/// Scripts that can't be read without the font's substitutions.
+priv fn is_complex(script: u32) -> bool {
+    is_universal(script) || script is SCRIPT_ARAB | SCRIPT_SYRC | SCRIPT_BENG | SCRIPT_DEVA | SCRIPT_GUJR | SCRIPT_GURU
+        | SCRIPT_KNDA | SCRIPT_MLYM | SCRIPT_ORYA | SCRIPT_TAML | SCRIPT_TELU | SCRIPT_KHMR | SCRIPT_MYMR
+}

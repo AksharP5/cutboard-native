@@ -1,0 +1,102 @@
+/// WebKitGTK, GTK and GLib, found at run time so that the program starts without them. Only the web view process uses this.
+namespace web
+
+/// Any function of theirs that takes words and gives back at most one. The unused words are ignored by the C calling convention.
+priv shareable extern service Library {
+    @indirect fn call(at: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64) -> u64;
+    @indirect fn call_f64(at: u64, a: u64, x: f64);
+    /// `convert` below, given addresses.
+    fn convert_run(src: u64, src_len: u64, dst: u64, dst_len: u64) -> u32 = "web_convert";
+}
+
+/// The C functions below, by address.
+priv extern service Hook {
+    @c_symbol("web_on_window_class")
+    fn window_class() -> std.ffi.CFn<fn(u64, u64) -> ()>;
+    @c_symbol("web_on_input_class")
+    fn input_class() -> std.ffi.CFn<fn(u64, u64) -> ()>;
+    @c_symbol("web_on_preedit")
+    fn preedit() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> ()>;
+    @c_symbol("web_on_caret")
+    fn caret() -> std.ffi.CFn<fn(u64, i32, i32, i32, i32) -> ()>;
+    @c_symbol("web_on_orders")
+    fn orders() -> std.ffi.CFn<fn(i32, i32, u64) -> i32>;
+    @c_symbol("web_on_idle")
+    fn idle() -> std.ffi.CFn<fn(u64) -> i32>;
+    @c_symbol("web_on_damage")
+    fn damage() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>;
+    @c_symbol("web_on_cursor")
+    fn cursor() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>;
+    @c_symbol("web_on_say")
+    fn say() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>;
+    @c_symbol("web_on_policy")
+    fn policy() -> std.ffi.CFn<fn(u64, u64, i32, u64) -> i32>;
+    @c_symbol("web_on_menu")
+    fn menu() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64) -> i32>;
+    @c_symbol("web_on_crash")
+    fn crash() -> std.ffi.CFn<fn(u64, i32, u64) -> ()>;
+    @c_symbol("web_on_download")
+    fn download() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>;
+    @c_symbol("web_on_permission")
+    fn permission() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>;
+    @c_symbol("web_on_file_chooser")
+    fn file_chooser() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>;
+    @c_symbol("web_on_color_chooser")
+    fn color_chooser() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>;
+    @c_symbol("web_on_login")
+    fn login() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>;
+    @c_symbol("web_on_handled")
+    fn handled() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>;
+    @c_symbol("web_on_context_menu")
+    fn context_menu() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64) -> i32>;
+    @c_symbol("web_on_fullscreen")
+    fn fullscreen() -> std.ffi.CFn<fn(u64, u64) -> i32>;
+    @c_symbol("web_on_clipboard_lost")
+    fn clipboard_lost() -> std.ffi.CFn<fn(u64, u64) -> ()>;
+    @c_symbol("web_on_clipboard_text")
+    fn clipboard_text() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>;
+    @c_symbol("web_on_clipboard_html")
+    fn clipboard_html() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>;
+    @c_symbol("web_on_paste")
+    fn paste() -> std.ffi.CFn<fn(u64, u64, u32, u64) -> ()>;
+}
+
+/// Calls the C function called `name`, which every library loaded so far is searched for. Does nothing when there is none.
+priv fn gtk(name: std.ffi.CStr, a: u64 = 0, b: u64 = 0, c: u64 = 0, d: u64 = 0, e: u64 = 0, f: u64 = 0, g: u64 = 0, h: u64 = 0) -> u64 needs { Native, Library, std.Unsafe } {
+    let at = Native.dlsym(0, name)
+    if at == 0 { 0 } else { Library.call(at, a, b, c, d, e, f, g, h) }
+}
+
+/// The same for a `gboolean`, whose upper half is noise.
+priv fn is_so(name: std.ffi.CStr, a: u64 = 0, b: u64 = 0, c: u64 = 0) -> bool needs { Native, Library, std.Unsafe } { gtk(name, a, b, c) & 0xffff_ffff != 0 }
+
+/// The same for an `int`.
+priv fn number_of(name: std.ffi.CStr, a: u64 = 0, b: u64 = 0) -> i32 needs { Native, Library, std.Unsafe } { word_i32(gtk(name, a, b)) }
+
+priv fn word_i32(word: u64) -> i32 { (word & 0xffff_ffff).to_u32().to_i32() }
+
+/// A string of theirs that the caller must free.
+priv fn take_text(at: u64) -> str needs { Native, Library, std.Unsafe } {
+    let text = text_at(at)
+    if at != 0 { let _ = gtk(c"g_free", at) }
+    text
+}
+
+priv fn connect(object: u64, signal: std.ffi.CStr, hook: u64, context: u64) needs { Native, Library, std.Unsafe } {
+    let _ = gtk(c"g_signal_connect_data", object, signal.as_ptr(), hook, context)
+}
+
+/// Functions that only newer libraries have. Without one of them there can be no pages.
+priv const NEEDED: [std.ffi.CStr; 6] = [
+    c"gtk_init_check", c"gdk_offscreen_window_get_surface", c"webkit_web_view_new"
+    c"webkit_web_view_evaluate_javascript", c"webkit_user_content_manager_register_script_message_handler_in_world", c"webkit_input_method_context_get_type"
+]
+
+/// Loads the libraries. The answer is why that failed.
+priv fn load_libraries() -> Option<str> needs { Native } {
+    if !(std.os.target() is .Linux) { return .None }
+    // RTLD_LAZY | RTLD_GLOBAL, so that `gtk` finds what this one depends on too.
+    if Native.dlopen(c"libwebkit2gtk-4.1.so.0", 0x101) == 0 { return .Some("Install WebKitGTK 4.1 to see web pages here.") }
+    for name in NEEDED { if Native.dlsym(0, name) == 0 { return .Some("Update WebKitGTK 4.1 to see web pages here.") } }
+    .None
+}

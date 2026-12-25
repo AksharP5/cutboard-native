@@ -1,0 +1,103 @@
+/// Which part of a page its web view renders, in device pixels, and where that picture goes while the canvas moves under it.
+namespace web
+
+/// Rendered beyond what is visible, so that a pan has something to show at once.
+priv const MARGIN: f64 = 192.0
+/// No view is larger: GPUs take textures up to this at least.
+priv const MAX_SIDE: f64 = 8192.0
+
+/// Device pixels of an element that is not turned, from its top left corner. `phase` is how far that corner is into its pixel on the screen,
+/// so that a picture drawn where it belongs falls on whole pixels.
+@derive(Copy, Eq, Show)
+struct Region { x: i32, y: i32, w: u32, h: u32, scale: f64, phase_x: f64, phase_y: f64 }
+
+/// Where in the window the page's picture goes, turned about its own centre.
+@derive(Copy, Eq, Show)
+struct Target { area: platform.Area, turn: f64 }
+
+priv fn fraction(x: f64) -> f64 { x - std.f64.floor(x) }
+
+/// What of `p` is inside a window of `width` by `height` device pixels, and `margin` more. `None` when nothing is.
+priv fn region_of(p: Place, density: f64, width: f64, height: f64, margin: f64) -> Option<Region> {
+    let scale = p.zoom * density
+    let phase_x = if p.angle == 0.0 { fraction(p.x * density) } else { 0.0 }
+    let phase_y = if p.angle == 0.0 { fraction(p.y * density) } else { 0.0 }
+    // The window's corners as the element sees them.
+    let x1 = std.f64.INFINITY
+    let y1 = std.f64.INFINITY
+    let x2 = std.f64.NEG_INFINITY
+    let y2 = std.f64.NEG_INFINITY
+    for corner in [geo.pt(0.0, 0.0), geo.pt(width, 0.0), geo.pt(0.0, height), geo.pt(width, height)] {
+        let at = p.to_element(geo.pt(corner.x / density, corner.y / density))
+        x1 = std.f64.min(x1, at.x * scale + phase_x)
+        y1 = std.f64.min(y1, at.y * scale + phase_y)
+        x2 = std.f64.max(x2, at.x * scale + phase_x)
+        y2 = std.f64.max(y2, at.y * scale + phase_y)
+    }
+    let (left, right) = part_of(x1, x2, phase_x + p.width * scale, margin)
+    let (top, bottom) = part_of(y1, y2, phase_y + p.height * scale, margin)
+    if right <= left || bottom <= top { return .None }
+    .Some(Region { x: left.to_i32(), y: top.to_i32(), w: (right - left).to_u32(), h: (bottom - top).to_u32(), scale, phase_x, phase_y })
+}
+
+/// The whole pixels of `0..size` within `from..to`, with one empty pixel around, over which a turned edge fades out.
+priv fn part_of(from: f64, to: f64, size: f64, margin: f64) -> (f64, f64) {
+    let last = std.f64.ceil(size) + 1.0
+    let a = std.f64.max(std.f64.floor(from - margin), -1.0)
+    let b = std.f64.min(std.f64.ceil(to + margin), last)
+    if b - a <= MAX_SIDE { return (a, b) }
+    let middle = std.f64.floor((std.f64.max(from, -1.0) + std.f64.min(to, last)) / 2.0)
+    (std.f64.max(a, middle - MAX_SIDE / 2.0), std.f64.min(b, middle + MAX_SIDE / 2.0))
+}
+
+/// Whether the picture of `r` has everything that `needed` shows, whatever their scales. Half a pixel is not missed.
+fn Region.covers(r: Region, needed: Region) -> bool {
+    let k = r.scale / needed.scale
+    let slack = 0.5 + std.f64.max(k, 1.0)
+    let x1 = (needed.x.to_f64() - needed.phase_x) * k + r.phase_x
+    let y1 = (needed.y.to_f64() - needed.phase_y) * k + r.phase_y
+    x1 >= r.x.to_f64() - slack && y1 >= r.y.to_f64() - slack
+        && x1 + needed.w.to_f64() * k <= r.x.to_f64() + r.w.to_f64() + slack
+        && y1 + needed.h.to_f64() * k <= r.y.to_f64() + r.h.to_f64() + slack
+}
+
+/// Whether drawing `r` for an element now at `p` puts its pixels exactly on the screen's.
+fn Region.is_sharp(r: Region, p: Place, density: f64) -> bool {
+    if r.scale != p.zoom * density { return false }
+    if p.angle != 0.0 { return true }
+    is_close_phase(r.phase_x, fraction(p.x * density)) && is_close_phase(r.phase_y, fraction(p.y * density))
+}
+
+priv fn is_close_phase(a: f64, b: f64) -> bool {
+    let apart = std.f64.abs(a - b)
+    std.f64.min(apart, 1.0 - apart) < 1.0 / 16.0
+}
+
+/// Where the picture of `r` belongs now that the element is at `p`.
+fn Region.target(r: Region, p: Place, density: f64) -> Target {
+    let now = p.zoom * density
+    let w = r.w.to_f64() / r.scale
+    let h = r.h.to_f64() / r.scale
+    let left = (r.x.to_f64() - r.phase_x) / r.scale
+    let top = (r.y.to_f64() - r.phase_y) / r.scale
+    let center = p.to_canvas(geo.pt(left + w / 2.0, top + h / 2.0))
+    let x = center.x * density - w * now / 2.0
+    let y = center.y * density - h * now / 2.0
+    // At its own scale the picture is not filtered, so it must start on a pixel.
+    let is_exact = p.angle == 0.0 && r.is_sharp(p, density)
+    Target {
+        area: platform.Area { x: if is_exact { std.f64.floor(x + 0.5) } else { x }, y: if is_exact { std.f64.floor(y + 0.5) } else { y }, w: w * now, h: h * now }
+        turn: p.angle
+    }
+}
+
+/// A point of the window, in CSS pixels, as device pixels of the picture.
+fn Region.to_view(r: Region, p: Place, at: geo.Point) -> geo.Point {
+    let e = p.to_element(at)
+    geo.pt(e.x * r.scale + r.phase_x - r.x.to_f64(), e.y * r.scale + r.phase_y - r.y.to_f64())
+}
+
+/// The inverse of `to_view`.
+fn Region.to_window(r: Region, p: Place, at: geo.Point) -> geo.Point {
+    p.to_canvas(geo.pt((at.x + r.x.to_f64() - r.phase_x) / r.scale, (at.y + r.y.to_f64() - r.phase_y) / r.scale))
+}

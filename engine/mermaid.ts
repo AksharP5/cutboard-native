@@ -7,7 +7,7 @@ import { z } from "zod";
 import { parseDocument } from "./files";
 import { EngineError, elementFieldsSchema } from "./protocol";
 import { convertToExcalidrawElements, nativeFontFiles, renderEnvironment, type ExcalidrawElementSkeleton } from "./upstream";
-import { chromiumExecutable, chromiumScratchDirectory } from "./chromium";
+import { chromiumExecutable, chromiumScratchDirectory } from "../oracle/chromium";
 
 const MAX_SOURCE = 50_000;
 const OUTPUT_LIMIT = 16 * 1024 * 1024;
