@@ -101,3 +101,32 @@ test "what a process that died while it wrote has left is removed" {
         })?
     }
 }
+
+test "work that was undone is not kept for the next start, and is again once it is redone" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        on_a_rig({ mut r =>
+            let path = "${r.home}/plan.excalidraw"
+            let copies = "${r.home}/state/recovery"
+            std.sys.Fs.write(path, std.bytes.of_str(drawing(box_at("a"))))?
+            r.show(.Some(path.clone()))?
+            r.add("b")?
+            let first = r.next_draft()?
+            r.finish(first)?
+            assert std.sys.Fs.list(copies.clone())?.len() == 1
+
+            let _ = r.ask("undo")?
+            r.wait(3000.0)
+            assert at(r.ask("get_state")?, "dirty") == "false"
+            assert std.sys.Fs.list(copies.clone())?.len() == 0
+
+            let _ = r.ask("redo")?
+            let again = r.next_draft()?
+            assert std.sys.Fs.list(copies.clone())?.len() == 0
+            // The drawing is left before the copy is in its place.
+            let _ = r.ask("undo")?
+            r.s.leave(mut r.e, r.now)
+            r.finish(again)?
+            assert std.sys.Fs.list(copies.clone())?.len() == 0
+        })?
+    }
+}

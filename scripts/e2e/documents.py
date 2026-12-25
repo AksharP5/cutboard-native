@@ -142,6 +142,24 @@ def recovers(d, start):
     assert len(s.save()) == 2
 
 
+def undone(d, start):
+    """What was undone before closing doesn't come back."""
+    path = write(d.home / "undone.excalidraw", box("a"))
+    before = path.read_bytes()
+    s = start(path)
+    draw(s)
+    copies = d.home / "state/cutboard/recovery"
+    d.wait_for(lambda: any(copies.glob("*.json")), "copy of the unsaved work")
+    s.hands.key("ctrl+z")  # selects it again
+    s.hands.key("ctrl+z")
+    d.wait_for(lambda: d.title() == "undone.excalidraw - Cutboard", "title without unsaved work")
+    assert s.quit() == 0
+    assert path.read_bytes() == before
+    s = start(path)
+    assert d.title() == "undone.excalidraw - Cutboard", "what was undone came back"
+    assert s.quit() == 0
+
+
 def quits_while_saving(d, start):
     """Closing right after Ctrl+S still writes all of a large drawing."""
     path = write(d.home / "large.excalidraw", *(box(f"b{i}", i % 100 * 250, i // 100 * 150) for i in range(10_000)))
@@ -449,7 +467,7 @@ def library_link(d, start):
 def main():
     steps = Steps(__doc__)
     for name, do in [
-        ("untitled keeps itself", keeps_itself), ("naming the untitled one", named), ("closing", closing), ("recovers", recovers),
+        ("untitled keeps itself", keeps_itself), ("naming the untitled one", named), ("closing", closing), ("recovers", recovers), ("undone", undone),
         ("quits while saving", quits_while_saving), ("ended by the system", ended_by_system), ("conflict", conflict), ("changed outside", changed_outside), ("two windows", two_windows),
         ("opens another", opens_other), ("commands", commands), ("agent without variables", agent_without_variables), ("centred", centred), ("links", links), ("settings", settings), ("old drawings", old_drawings), ("unsaved work of the old version", old_unsaved_work),
         ("no permission", no_permission), ("slow file", slow_file), ("unreadable", unreadable), ("picture with a scene", picture_with_scene), ("library", library), ("link of a library", library_link),
