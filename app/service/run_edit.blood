@@ -7,7 +7,8 @@ priv fn run_edit(mut s: Session, mut e: editor.Editor, method: str, p: std.json.
     match method {
         "create_elements" => {
             let list = p.get_view("elements") ?? fail invalid("create_elements needs elements.")
-            let given: Vec<std.json.Value> = [list.at_view(i).unwrap_or(std.json.Value.Null).clone() for i in 0..list.len()]
+            let given: Vec<std.json.Value> = []
+            for i in 0..list.len() { if list.at_view(i) is .Some(x) { given.push(x.to_owned()) } }
             write_ids(mut w, "ids", create_elements(mut e, given, "elements")?)
         }
         "update_elements" => write_ids(mut w, "ids", update_elements(mut e, p.get_view("updates") ?? fail invalid("update_elements needs updates."))?)
@@ -84,18 +85,18 @@ priv fn write_copied(mut w: std.json.Writer, mut e: editor.Editor, chosen: [u64]
 
 priv fn run_bucket_fill(mut e: editor.Editor, p: std.json.Value, mut w: std.json.Writer) fails { Failure } {
     let filled = bucket_fill(mut e, p) catch {
-        why => {
-            w.field_bool("filled", false)
-            w.field_str("reason", match why {
-                .NoOwner => "no_owner"
-                .OpenRegion => "open_region"
-                .TooComplex => "too_complex"
-                .TooSmall => "too_small"
-                .InvalidPolygon => "invalid_polygon"
-            })
-            return
-        }
+        shape.BucketFillFailure.NoOwner => return refuse_fill(mut w, "no_owner")
+        shape.BucketFillFailure.OpenRegion => return refuse_fill(mut w, "open_region")
+        shape.BucketFillFailure.TooComplex => return refuse_fill(mut w, "too_complex")
+        shape.BucketFillFailure.TooSmall => return refuse_fill(mut w, "too_small")
+        shape.BucketFillFailure.InvalidPolygon => return refuse_fill(mut w, "invalid_polygon")
+        Failure { code, message } => fail Failure { code, message }
     }
     w.field_bool("filled", true)
     write_ids(mut w, "ids", filled)
+}
+
+priv fn refuse_fill(mut w: std.json.Writer, reason: str) {
+    w.field_bool("filled", false)
+    w.field_str("reason", reason)
 }

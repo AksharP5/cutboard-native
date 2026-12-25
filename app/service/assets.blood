@@ -32,7 +32,7 @@ priv fn list_assets(places: Places, mut w: std.json.Writer) needs { std.sys.Fs }
     for entry in entries {
         if !entry.name.ends_with(".json") || !is_asset_id(entry.name[..entry.name.len() - 5]) { continue }
         // One that was damaged by something else doesn't hide the others.
-        if (try read_asset(places, entry.name[..entry.name.len() - 5].to_owned())) is .Ok(asset) { assets.push(asset.clone()) }
+        if (try read_asset(places, entry.name[..entry.name.len() - 5].clone())) is .Ok(asset) { assets.push(asset.clone()) }
     }
     assets.sort_by({ a, b => std.Ord.cmp(text_of_field(b, "createdAt"), text_of_field(a, "createdAt")) })
     let seen = ""
@@ -50,7 +50,8 @@ priv fn list_assets(places: Places, mut w: std.json.Writer) needs { std.sys.Fs }
 /// `asset_import`: keeps a file in the catalogue and returns its id. The same file from the same place is one asset.
 priv fn import_asset(places: Places, mut e: editor.Editor, p: std.json.Value, now: f64) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
     if has_field(p, "assetUrl") { fail failure("UNAVAILABLE", "This version doesn't download images. Save the file yourself and pass its path.") }
-    let path = whole_path(text_if(p, "path") ?? fail invalid("asset_import needs path.")) catch { why => fail failure("UNREADABLE", "$why") }
+    let given = text_if(p, "path") ?? fail invalid("asset_import needs path.")
+    let path = whole_path(given) catch { why => fail failure("UNREADABLE", "$why") }
     let bytes = read_whole(path)?
     if bytes.len() > LARGEST_ASSET { fail failure("FILE_TOO_BIG", "An asset may have 20 MB at most.") }
     let color = text_if(p, "svgColor")
@@ -70,7 +71,7 @@ priv fn import_asset(places: Places, mut e: editor.Editor, p: std.json.Value, no
     let folder = places.assets()
     try {
         make_private_folder(folder)?
-        std.sys.Fs.write(join(folder, if is_svg { "$id.svg" } else { "$id.png" }), move kept)?
+        std.sys.Fs.write(join(folder, if is_svg { "$id.svg" } else { "$id.png" }), kept)?
     } catch { why => fail failure("WRITE_FAILED", "Could not keep the asset: $why") }
 
     let old = try read_asset(places, id)

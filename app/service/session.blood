@@ -26,7 +26,7 @@ pub struct Session {
     /// Where `bundled.ttc` is.
     priv font_path: str
     priv pid: u64
-    priv mark: Mark = Mark {}
+    priv mark: Mark
 }
 
 /// One request of one connection.
@@ -38,22 +38,25 @@ pub struct Call {
 
 /// `font_path` is where `bundled.ttc` is: SVG exports take their letters from it.
 pub fn Session.new(places: Places, font_path: str, pid: u64) -> Session {
-    Session { commands: Commands.new(), places: places.clone(), font_path: font_path.clone(), pid }
+    Session { commands: Commands.new(), places: places.clone(), font_path: font_path.clone(), pid, mark: Mark {} }
 }
 
 /// What of the editor is compared to notice that something changed.
 @derive(Copy, Eq)
 priv struct Mark {
     scene: u64 = 0
-    view: (f64, f64, f64) = (0.0, 0.0, 0.0)
-    size: (f64, f64) = (0.0, 0.0)
-    tool: (model.ToolType, bool) = (.Selection, false)
-    grid: (bool, f64) = (false, 0.0)
+    view: geo.Point = geo.Point { x: 0.0, y: 0.0 }
+    zoom: f64 = 1.0
+    size: geo.Point = geo.Point { x: 0.0, y: 0.0 }
+    tool: model.ToolType = .Selection
+    is_locked: bool = false
+    grid: f64 = 0.0
     theme: model.Theme = .Light
     selection: u64 = 0
     style: u64 = 0
     modes: u32 = 0
-    history: (u64, u64) = (0, 0)
+    undo: u64 = 0
+    redo: u64 = 0
 }
 
 @overflow(wrap)
@@ -73,9 +76,9 @@ priv fn mark_of(e: editor.Editor) -> Mark {
     style += (s.current_item_opacity * 16.0).to_u64() + (s.current_item_font_size * 1024.0).to_u64()
     style += hash_text("${s.current_item_fill_style.name()} ${s.current_item_stroke_style.name()} ${s.current_item_stroke_width_key.name()} ${s.current_item_arrow_type.name()} ${s.current_item_text_align.name()}")
     Mark {
-        scene: e.scene.nonce, view: (s.scroll_x, s.scroll_y, s.zoom), size: (s.width, s.height)
-        tool: (s.active_tool.ty, s.active_tool.locked), grid: (s.grid_mode_enabled, s.grid_size), theme: s.theme, selection, style, modes
-        history: (e.history.undo_stack.len(), e.history.redo_stack.len())
+        scene: e.scene.nonce, view: geo.pt(s.scroll_x, s.scroll_y), zoom: s.zoom, size: geo.pt(s.width, s.height)
+        tool: s.active_tool.ty, is_locked: s.active_tool.locked, grid: if s.grid_mode_enabled { s.grid_size } else { 0.0 }, theme: s.theme, selection, style, modes
+        undo: e.history.undo_stack.len(), redo: e.history.redo_stack.len()
     }
 }
 
@@ -138,8 +141,8 @@ priv fn steps_of(commands: Commands, p: std.json.Value) -> Vec<Step> fails { Fai
         let method = text_of_field(item, "method")
         let at = commands.find(method) ?? fail unknown_method(method)
         if !(commands.list[at].effect is .Edits) { fail invalid("Command $method is not a document mutation allowed inside a batch.") }
-        let params = if item.get_view("params") is .Some(given) { commands.list[at].accept(given) } else { commands.list[at].accept(std.json.Value.Null) }
-        steps.push(Step { method: move method, params: params? })
+        let given = if item.get_view("params") is .Some(v) { v.to_owned() } else { std.json.Value.Null }
+        steps.push(Step { method: move method, params: commands.list[at].accept(given)? })
     }
     steps
 }

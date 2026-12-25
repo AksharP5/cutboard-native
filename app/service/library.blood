@@ -17,7 +17,7 @@ priv fn load_library(places: Places) -> (Vec<model.LibraryItem>, str) needs { st
     let path = places.library()
     let text = std.sys.Fs.read_text(path) catch {
         std.sys.IoError { kind: .NotFound, .. } => return ([], content_hash(""))
-        why => fail failure("UNREADABLE", "Could not read the library: $why")
+        std.sys.IoError { .. } | std.Malformed { .. } => fail failure("UNREADABLE", "Could not read the library at $path.")
     }
     let library = model.read_library(text, .Unpublished) catch { _ => fail failure("INVALID_FILE", "The library at $path is damaged. Move it away to start a new one.") }
     (library.items.clone(), content_hash(text))
@@ -173,7 +173,8 @@ priv fn run_library(mut s: Session, mut e: editor.Editor, method: str, p: std.js
             let path = whole_path(text_of_field(p, "path")) catch { why => fail failure("UNREADABLE", "$why") }
             let read = try model.read_library(std.text.from_utf8_lossy(read_whole(path)?), .Unpublished)
             let .Ok(library) = read else { fail failure("INVALID_FILE", "${base_name(path)} is not an Excalidraw library.") }
-            let made = change_library(s.places, mut e.scene.env, .Add(shape.restore_library_items(library.items.clone(), mut e.scene.env, mut e.fonts)))?
+            let items = shape.restore_library_items(library.items.clone(), mut e.scene.env, mut e.fonts)
+            let made = change_library(s.places, mut e.scene.env, .Add(move items))?
             w.field_u64("count", library.items.len())
             w.field_u64("added", made.ids.len())
             made.revision
@@ -191,7 +192,7 @@ priv fn run_library(mut s: Session, mut e: editor.Editor, method: str, p: std.js
         }
     }
     w.field_str("libraryRevision", revision)
-    if method != "library_export" { e.library = shape.restore_library_items(load_library(s.places)?.0, mut e.scene.env, mut e.fonts) }
+    if method != "library_export" { e.library = shape.restore_library_items(load_library(s.places)?.0.clone(), mut e.scene.env, mut e.fonts) }
 }
 
 priv fn library_item(mut e: editor.Editor, chosen: [u64], name: str, now: f64) -> model.LibraryItem {

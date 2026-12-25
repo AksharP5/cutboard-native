@@ -21,7 +21,7 @@ pub fn is_deep_link(text: str) -> bool { std.text.lower(text).starts_with(LINK_S
 pub fn parse_deep_link(text: str) -> DeepLink fails { Failure } {
     let wrong = failure("INVALID_LINK", "Expected cutboard-native://element?document=ABSOLUTE_PATH&id=ID&type=element|group.")
     let lower = std.text.lower(text)
-    let query = if lower.starts_with("cutboard-native://element?") { text[26..] } else if lower.starts_with("cutboard-native://element/?") { text[27..] } else { fail wrong }
+    let query = if lower.starts_with("cutboard-native://element?") { text[26..].clone() } else if lower.starts_with("cutboard-native://element/?") { text[27..].clone() } else { fail wrong }
     if query.contains("#") { fail wrong }
     let document: Option<str> = .None
     let id: Option<str> = .None
@@ -67,8 +67,9 @@ fn Session.start_link(mut s: Session, mut e: editor.Editor, now: f64) fails { Fa
 fn Session.link_to(s: Session, e: editor.Editor, chosen: [u64]) -> (DeepLink, str) fails { Failure } {
     let document = s.file.path.clone() ?? fail failure("NEEDS_PATH", "Save the drawing before copying a deep link.")
     let state = state_selecting(e, chosen)
-    let target = if chosen.is_empty() { .None } else { shape.get_link_id_and_type_from_selection(e.scene, chosen, state) }
-    let found = target ?? fail failure("INVALID_LINK_TARGET", "Choose one element or elements in the same group.")
+    let wrong = failure("INVALID_LINK_TARGET", "Choose one element or elements in the same group.")
+    if chosen.is_empty() { fail wrong }
+    let found = shape.get_link_id_and_type_from_selection(e.scene, chosen, state) ?? fail wrong
     let link = DeepLink { document: move document, id: found.id.clone(), is_group: found.kind is .Group }
     let text = link.text()
     (move link, move text)

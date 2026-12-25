@@ -21,8 +21,13 @@ pub struct DrawingFile {
     priv disk_stamp: Option<(u64, i64)> = .None
     priv saved: Print = Print {}
     priv kept: Print = Print {}
-    /// When the oldest change was made that is in no file yet.
+    /// When the oldest change was made that is in no file yet, and the latest.
     priv changed_at: Option<f64> = .None
+    priv last_change: f64 = 0.0
+    priv seen_scene: u64 = 0
+    priv seen_settings: u64 = 0
+    /// How many steps could be undone when it was saved. Only from there can undoing lead back to what was saved.
+    priv saved_steps: u64 = 0
     priv looked_at: f64 = 0.0
     priv is_backed_up: bool = false
 }
@@ -78,8 +83,9 @@ priv fn content_of(text: str) -> u64 {
 }
 
 /// Reads a drawing, which may be inside a PNG or SVG. Such a picture isn't written back to: its drawing has no file
-/// until it is saved as one. A path without a file is a new drawing there.
-pub fn read_drawing(places: Places, path: str) -> ReadDrawing needs { std.sys.Fs } fails { Failure } {
+/// until it is saved as one. A path without a file is a new drawing there. With `recovers`, unsaved work that was kept
+/// for the file comes back.
+pub fn read_drawing(places: Places, path: str, recovers: bool = true) -> ReadDrawing needs { std.sys.Fs } fails { Failure } {
     let full = whole_path(path) catch { e => fail failure("UNREADABLE", "$e") }
     let kind = extension_of(full)
     let is_picture = kind == "png" || kind == "svg"
@@ -99,7 +105,7 @@ pub fn read_drawing(places: Places, path: str) -> ReadDrawing needs { std.sys.Fs
         }
         .Err(e) => if !(e.kind is .NotFound) || is_picture { fail failure(if e.kind is .NotFound { "NOT_FOUND" } else { "UNREADABLE" }, "$e") }
     }
-    if !is_picture && read_journal(places, full) is .Some(journal) {
+    if recovers && !is_picture && read_journal(places, full) is .Some(journal) {
         let (text, disk) = move journal
         let parsed = try parse_drawing(full, text)
         if parsed is .Ok((kept, extras)) {
@@ -177,15 +183,38 @@ fn DrawingFile.is_saved_now(mut f: DrawingFile, e: editor.Editor, text: str) {
     f.is_recovered = false
     f.has_conflict = false
     f.changed_at = .None
+    f.seen_scene = e.scene.nonce
+    f.seen_settings = settings_of(e)
+    f.saved_steps = e.history.undo_stack.len()
     f.error = .None
+}
+
+/// Changes with what a drawing has besides its elements.
+@overflow(wrap)
+priv fn settings_of(e: editor.Editor) -> u64 {
+    let s = e.state
+    let grid = s.grid_size.to_u64() * 2 + (if s.grid_mode_enabled { 1 } else { 0 })
+    hash_text(s.view_background_color) + grid * 31 + e.files.len() * 1009
+}
+
+/// Whether there are changes that nothing was done about yet.
+fn DrawingFile.has_new_changes(mut f: DrawingFile, e: editor.Editor, now: f64) -> bool {
+    let settings = settings_of(e)
+    if e.scene.nonce != f.seen_scene || settings != f.seen_settings {
+        f.seen_scene = e.scene.nonce
+        f.seen_settings = settings
+        f.last_change = now
+        if f.changed_at.is_none() { f.changed_at = .Some(now) }
+    }
+    f.changed_at.is_some()
 }
 
 /// Whether the drawing differs from its file. Undoing back to what was saved counts as saved.
 fn DrawingFile.check_dirty(mut f: DrawingFile, e: editor.Editor) {
     let print = print_of(e)
     let same = print.versions == f.saved.versions && print.settings == f.saved.settings
-    f.is_dirty = !same && content_of(f.text(e)) != f.saved.content || f.is_recovered
-    if !f.is_dirty { f.changed_at = .None }
+    let is_back = same || (e.history.undo_stack.len() == f.saved_steps && content_of(f.text(e)) == f.saved.content)
+    f.is_dirty = !is_back || f.is_recovered
 }
 
 /// Writes the drawing to its file. Refuses to write over changes that something else made there, unless told to.

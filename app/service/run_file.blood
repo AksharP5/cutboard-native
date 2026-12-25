@@ -47,7 +47,7 @@ priv fn new_path(given: str) -> str needs { std.sys.Fs } fails { Failure } {
     let parent = std.path.parent_view(path) ?? fail invalid("Name something inside a folder.")
     let found = std.sys.Fs.stat(parent) catch { why => fail folder_failure(why, path) }
     if !(found.kind is .Dir) { fail failure("NOT_DIRECTORY", "Project path or parent is not a directory: $path") }
-    if std.sys.Fs.exists(path) catch { why => fail folder_failure(why, path) } { fail failure("FILE_EXISTS", "Path already exists: $path") }
+    if (try std.sys.Fs.exists(path)).ok() ?? true { fail failure("FILE_EXISTS", "Path already exists: $path") }
     path
 }
 
@@ -67,11 +67,12 @@ fn Session.save(mut s: Session, mut e: editor.Editor, given: Option<str>, force:
     s.finish_interaction(mut e, now)
     let path = if given is .Some(name) { whole_path(name) catch { why => fail failure("UNREADABLE", "$why") } } else { s.file.path.clone() ?? "" }
     if path == "" { fail failure("NEEDS_PATH", "This drawing has no file yet. Give a path that ends in .excalidraw.") }
-    let is_copy = s.file.path.is_some() && s.file.path != .Some(path)
-    if s.file.path != .Some(path) {
+    let own = s.file.path.clone() ?? ""
+    let is_copy = own != "" && own != path
+    if own != path {
         let kind = extension_of(path)
         if kind == "png" || kind == "svg" { fail invalid("save writes drawings, not pictures. Use export_file with format $kind.") }
-        if !force && std.sys.Fs.exists(path) catch { why => fail failure("UNREADABLE", "$why") } {
+        if !force && ((try std.sys.Fs.exists(path)).ok() ?? true) {
             fail failure("FILE_CONFLICT", "File already exists: $path. Save to another path, or with force to replace it.")
         }
     }
@@ -95,8 +96,8 @@ fn Session.save(mut s: Session, mut e: editor.Editor, given: Option<str>, force:
 /// `discard_changes`: the drawing as its file has it, with a history that starts anew.
 pub fn Session.reload(mut s: Session, mut e: editor.Editor, now: f64) needs { std.sys.Fs } fails { Failure } {
     let path = s.file.path.clone()
+    let read = if path is .Some(at) { read_drawing(s.places, at, false)? } else { ReadDrawing { document: model.Document {}, file: DrawingFile {} } }
     if path is .Some(at) { let _ = try std.sys.Fs.remove(s.places.journal(at)) }
-    let read = if path is .Some(at) { read_drawing(s.places, at)? } else { ReadDrawing { document: model.Document {}, file: DrawingFile {} } }
     s.forget_everything()
     let ReadDrawing { document, file } = move read
     let saves_itself = s.file.saves_itself
@@ -104,8 +105,9 @@ pub fn Session.reload(mut s: Session, mut e: editor.Editor, now: f64) needs { st
     s.file.saves_itself = saves_itself
     show_document(mut e, move document)
     s.settle(mut e, now)
-    s.file.is_saved_now(e, s.file.text(e))
-    s.observe(e)
+    let text = s.file.text(e)
+    s.file.is_saved_now(e, text)
+    let _ = s.observe(e)
 }
 
 fn Session.forget_everything(mut s: Session) {

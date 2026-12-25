@@ -8,15 +8,15 @@ priv fn write_export(mut s: Session, mut e: editor.Editor, format: str, path: Op
     let target: Option<str> = .None
     if path is .Some(given) {
         let full = whole_path(given) catch { why => fail failure("UNREADABLE", "$why") }
-        if s.file.path == .Some(full) { fail failure("FILE_CONFLICT", "Use save to update the open drawing, or choose another export path.") }
+        if s.file.path == .Some(full.clone()) { fail failure("FILE_CONFLICT", "Use save to update the open drawing, or choose another export path.") }
         let is_picture = extension_of(full) == format && format != "excalidraw"
         // A picture is exported again and again. A drawing is somebody's work.
-        if !is_picture && (try std.sys.Fs.exists(full)).ok() ?? true {
+        if !is_picture && ((try std.sys.Fs.exists(full)).ok() ?? true) {
             fail failure("FILE_CONFLICT", "File already exists: $full. Choose another export path, or use save with force to replace a closed drawing.")
         }
         target = .Some(move full)
     }
-    let chosen = if ids is .Some(given) { targets_of(e, .Some(given), true)? } else { live_positions(e) }
+    let chosen = if ids.is_some() { targets_of(e, ids, true)? } else { live_positions(e) }
     let mime = match format {
         "png" => "image/png"
         "svg" => "image/svg+xml"
@@ -32,9 +32,7 @@ priv fn write_export(mut s: Session, mut e: editor.Editor, format: str, path: Op
     }
     if format == "png" {
         w.field_str("encoding", "base64")
-        let text = std.bytes.Bytes.with_capacity(bytes.len() * 4 / 3 + 4)
-        std.enc.push_base64(mut text, bytes)
-        w.field_str("data", text.into_str() ?? "")
+        w.field_str("data", std.enc.base64_str(bytes, .Standard))
     } else {
         w.field_str("encoding", "utf8")
         w.field_str("data", std.text.from_utf8_lossy(bytes))
@@ -98,7 +96,8 @@ priv fn read_color(mut s: Session, mut e: editor.Editor, p: std.json.Value, mut 
     let pixel = picture.pixels(e.fonts, s.pictures).to_straight()
     if pixel.len() < 4 { fail failure("INTERNAL", "The colour could not be read.") }
     let shown = "#"
-    for k in 0..(if pixel[3] == 255 { 3 } else { 4 }) { shown.push(std.enc.hex_str(pixel[k..k + 1])) }
+    let parts: u64 = if pixel[3] == 255 { 3 } else { 4 }
+    for k in 0..parts { shown.push(std.enc.hex_str(pixel[k..k + 1])) }
     w.field_str("color", if e.state.theme is .Dark { model.remove_dark_mode_filter(shown) } else { shown })
     w.field_str("displayColor", shown)
     w.key("rgba")
