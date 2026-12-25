@@ -46,10 +46,19 @@ priv fn menu_action(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui, name:
     if ui.menu_item(p.t(label), icon: .Some(icon), shortcut: p.hint_keys(name.shortcut())) { let _ = p.run_named(mut e, name) }
 }
 
+/// A label with choices behind it, in line with the items that have an icon.
+priv fn choice_row(mut ui: widget.Ui, label: str, body: (mut widget.Ui) -> ()) {
+    ui.row(w: .Fill, h: .Px(ui.metrics.button), pad: widget.Pad.xy(8.0, 0.0), gap: 10.0) { ui =>
+        ui.block(w: .Px(16.0), h: .Px(16.0))
+        ui.text(label, ellipsis: true, grow: 1.0)
+        body(mut ui)
+    }
+}
+
 /// `Preferences`. The menu stays open while they are changed.
 priv fn preferences(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
     ui.submenu(p.t("labels.preferences"), widget.MenuItem { icon: .Some(widget.Icon.Settings) }) { ui =>
-        ui.menu_row(.None, p.t("labels.boxSelectionMode")) { ui =>
+        choice_row(mut ui, p.t("labels.boxSelectionMode")) { ui =>
             let choices: Vec<widget.Choice> = [widget.Choice { name: p.t("labels.boxSelectionContain") }, widget.Choice { name: p.t("labels.boxSelectionOverlap") }]
             let chosen: u64 = if e.state.box_selection_mode is .Contain { 0 } else { 1 }
             if ui.choices(p.t("labels.boxSelectionMode"), choices, .Some(chosen)) is .Some(i) {
@@ -57,7 +66,7 @@ priv fn preferences(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
                 p.commit(mut e)
             }
         }
-        ui.menu_row(.None, p.t("labels.inputDevice")) { ui =>
+        choice_row(mut ui, p.t("labels.inputDevice")) { ui =>
             let choices: Vec<widget.Choice> = [widget.Choice { name: p.t("labels.inputDeviceTrackpad") }, widget.Choice { name: p.t("labels.inputDeviceMouse") }]
             let chosen: u64 = if model.resolve_input_device(e.state.input_device) is .Trackpad { 0 } else { 1 }
             if ui.choices(p.t("labels.inputDevice"), choices, .Some(chosen)) is .Some(i) {
