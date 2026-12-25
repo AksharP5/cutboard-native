@@ -121,7 +121,10 @@ The proof is the real `App`, driven in upstream's own vitest setup, against `Edi
 | `wheel` | `x`, `y`, `dx`, `dy`, `mods`, `buttons` |
 | `key` | `key`, `code`, `mods`, `up` for the release, `repeat` for a key that is held |
 | `tool` | `tool`, `locked` |
-| `action` | `name` |
+| `action` | `name`, `value` |
+| `actions` | `actions`: what a control of the interface ran, each with `name` and `value`; `via` is `contextMenu` for an item of that |
+| `stats` | the stats panel: `property` with the `text` typed and `by` `enter` or `blur`, or `drag` (`start`, `move`, `end`) with `x` and `shift`, or `toggle` for a section |
+| `search` | the search panel: `query`, `go` (`next`, `previous`) or `focus` with the number of a result |
 | `type`, `write` | `text`: typed over the selection of the edited text, or over all of it |
 | `select`, `caret` | `from` and `to` in the edited text, in bytes: selected, or where the selection has to be |
 | `paste` | `text` and `elements`, into the edited text; without one, `text`, `html` and `files` onto the canvas |
@@ -151,10 +154,10 @@ A step may have `answers`: what the person and the system say while it runs (`An
 To record, set `EXCALIDRAW_APP` to a copy of upstream with its dependencies installed.
 
 - **Scripts of our own.** `oracle/editor/suites/<suite>.ts` exports `cases`; `basics.ts` is the shortest and `random.ts` has seeded scenes and moves for long sessions. `bun --tsconfig-override=oracle/tsconfig.json oracle/editor/run.ts <suite>` plays them. `REPLAY_CASE` records only the cases with that in their name. `REPLAY_FROM=1000` and `REPLAY_TIMES=10` try other and more seeds; do not commit what that writes.
-- **Upstream's own tests.** `run.ts --upstream move element/resize` runs those test files and writes down the events they fire, as `upstream-<name>.json`. A case ends where its test leaves the canvas.
+- **Upstream's own tests.** `run.ts --upstream move element/resize` runs those test files and writes down the events they fire, as `upstream-<name>.json`. A case ends where its test does something that has no step, like dropping a file, and the recorder prints `[ends]` with the name of the test and the reason. `SKIPPED` in `upstream.test.tsx` has the tests that are left out, and why.
 - **Playing.** Add `test "<suite>" { provide { std.sys.SystemFs, std.tasks.PoolTasks } { check_suite("<suite>")? } }` to the file of your part, as `replay_core_tests.blood` does.
 - **What jsdom lacks.** It has no layout, so `Recorder.isOverTyping` finds out whether a press goes to the text area or the canvas, and the text area does not place its caret by a press, move it by keys or scroll. `text_editing_tests.blood` covers that part.
-- **A new kind of step** is a method that calls `Recorder.step` and an arm in `play` of `replay_tests.blood`. Everything a browser fires as an event of its own is a function of its own there: React handles one before the next. More state to watch is a line in `Recorder.state` and one in `state_json`; state to set, one in `patch_state`, which also takes `imageSizes` (the natural size of each image that has loaded) and `arcUnit`.
+- **A new kind of step** is a method that calls `Recorder.step` and an arm in `play` of `replay_tests.blood`. Everything a browser fires as an event of its own is a function of its own there: React handles one before the next. More state to watch is a line in `Recorder.state` and one in `state_json`; state to set, one in `patch_state`, which also takes `imageSizes` (the natural size of each image that has loaded) and `arcUnit`. What a panel shows is compared by the cases that set `watch` to a function of `panels.ts`; `panel_json` has the other side.
 
 ## Service
 

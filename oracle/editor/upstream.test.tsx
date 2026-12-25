@@ -8,21 +8,33 @@ import "./screen";
 
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { basename } from "node:path";
+import { vi } from "vitest";
 import { TOOL_TYPE } from "@excalidraw/common";
 import { setCustomTextMetricsProvider } from "@excalidraw/element";
 import { flushSync } from "react-dom";
 
 import { CaptureUpdateAction } from "@excalidraw/history";
+import { ActionManager } from "../../actions/manager";
 
 import { configure, getConfig } from "@testing-library/react";
 
-import { act, fireEvent, GlobalTestState } from "../test-utils";
+import { act, fireEvent, GlobalTestState, unmountComponent } from "../test-utils";
+import { UI } from "../helpers/ui";
 import { convertElementTypePopupAtom } from "../../components/ConvertElementTypePopup";
 import { editorJotaiStore } from "../../editor-jotai";
 import { arcUnitAtom } from "../../ellipseArcUnit";
-import { codeOf, imageSizes, Recorder } from "./recorder";
+import { contextMenu, statsPanel, statsPropertyOf, stylePanel } from "./panels";
+import { actionsAsked, codeOf, imageSizes, Recorder } from "./recorder";
 
 import type { AppState } from "../../types";
+import type { Case } from "./recorder";
+
+// Upstream looks for the clipboard when it loads, and offers to copy pictures if there is one.
+await vi.hoisted(async () => {
+  const { clipboard } = await import("./browser");
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: clipboard });
+  vi.stubGlobal("ClipboardItem", class { constructor(readonly data: Record<string, Blob>) {} });
+});
 
 const { h } = window;
 const out = process.env.REPLAY_OUT!;
@@ -31,8 +43,15 @@ const suite = process.env.REPLAY_UPSTREAM!;
 const file = suite.split("/").at(-1)!;
 const only = process.env.REPLAY_CASE;
 
+/** Tests of a panel, with what it shows compared too. */
+const WATCHES: { [file: string]: Case["watch"] } = {
+  actionProperties: stylePanel, actionStyles: stylePanel, freedrawMode: stylePanel,
+  actionElementLock: contextMenu, contextmenu: contextMenu, stats: statsPanel,
+};
+const watch = WATCHES[file];
+
 /** What no person can do: settings that a host page forces, what React batches, and changes undone before the next event. */
-const UNREACHABLE = ["props.activeTool", "custom tool", "in the same React flush", "toggling `interaction`", "props.onDuplicate", "until an animated lock settles",
+const UNREACHABLE = ["props.activeTool", "custom tool", "in the same React flush", "toggling `interaction`", "props.onDuplicate", "until an animated lock settles", "host-swapped duplicates",
   "once the selection changed", "drops plain text instead of binding the endpoint"];
 /** The view follows the caret out of sight in a browser, and jsdom has no caret to follow. */
 const TALLER_THAN_VIEW = ["when height is updated while editing the text", "shrink a bound-text container using a custom font"];
@@ -73,9 +92,9 @@ let toolThen = "";
 let before = [0, 0];
 /** The test is somewhere a script cannot follow. */
 let isLost = false;
+let isOver = false;
 let nested = 0;
 let isDown = false;
-let performed: { [key: string]: unknown; do: string } | null = null;
 let isRightDown = false;
 let isToolDragged = false;
 
@@ -103,6 +122,12 @@ const patchNow = () => {
 
 /** Tests open it without an event. */
 const isPopupOpen = () => Boolean(editorJotaiStore.get(convertElementTypePopupAtom));
+
+/** The script ends here, as far as it has come. */
+const lose = (why: string) => {
+  if (!isLost) console.log(`[ends] ${expect.getState().currentTestName}, after ${recorder?.steps.length ?? 0} steps: ${why}`);
+  isLost = true;
+};
 
 const finish = () => {
   if (current && recorder?.steps.length) recorded.push({ ...current, steps: recorder.steps, after: recorder.after });
@@ -136,10 +161,11 @@ const catchUp = () => {
     finish();
     const name = expect.getState().currentTestName!;
     app = h.app;
-    isLost = Boolean(only && !name.includes(only)) || SKIPPED.some(part => name.includes(part)) || !h.app.isInteractionEnabled();
+    isLost = Boolean(only && !name.includes(only));
+    if (SKIPPED.some(part => name.includes(part))) lose("skipped");
+    if (!h.app.isInteractionEnabled()) lose("the host page switched the editor off");
     if (isLost) return;
-    recorder = new Recorder();
-    watchActions();
+    recorder = new Recorder(watch);
     stateThen = {};
     // What earlier cases tapped is kept in the module.
     (h.app.constructor as unknown as { resetTapTwice(): void }).resetTapTwice();
@@ -165,7 +191,7 @@ const catchUp = () => {
     const state = patchNow();
     const isChanged = scene !== sceneThen;
     if (isChanged || Object.keys(state).length) {
-      if (h.history.undoStack.length !== undoThen) { isLost = true; return; }
+      if (h.history.undoStack.length !== undoThen) return lose("the test changed the scene with an undo step of its own");
       // `CaptureUpdateAction.NEVER`: the store has taken the change in already.
       const { elements: seen } = h.app.store.snapshot;
       const versions = new Map((JSON.parse(sceneThen) as { id: string; version: number }[]).map(({ id, version }) => [id, version]));
@@ -176,7 +202,7 @@ const catchUp = () => {
       });
     }
   }
-  if (isPopupOpen() !== isPopupOpenThen) isLost = true;
+  if (isPopupOpen() !== isPopupOpenThen) lose("the test opened the popup that converts shapes");
 };
 
 /** Tests hand points to a sketch without moving the pointer, and lose a release by asking for what makes up for it. */
@@ -191,7 +217,7 @@ const followSketch = () => {
   const cleanUp = own.maybeCleanupAfterMissingPointerUp;
   own.maybeCleanupAfterMissingPointerUp = event => {
     if (nested) cleanUp(event);
-    else played(null, () => { cleanUp(event); });
+    else played("a release asked for by the test", null, () => { cleanUp(event); });
   };
 };
 
@@ -207,33 +233,13 @@ const settled = () => {
   before = clocks();
 };
 
-/** What a button of a panel, or the test itself, makes the action manager do. */
-const watchActions = () => {
-  const { actionManager } = h.app;
-  for (const action of Object.values(actionManager.actions)) {
-    if (!action || "watched" in action.perform) continue;
-    const { perform } = action;
-    const watched = (...args: Parameters<typeof perform>) => {
-      performed ??= { do: "action", name: action.name, ...(args[2] !== null && args[2] !== undefined && { value: args[2] }) };
-      return perform(...args);
-    };
-    action.perform = Object.assign(watched, { watched: true });
-  }
-  if (Object.hasOwn(actionManager, "executeAction")) return;
-  const execute = actionManager.executeAction.bind(actionManager);
-  actionManager.executeAction = ((...args: Parameters<typeof execute>) => {
-    if (nested) return execute(...args);
-    // The test calls it in an `act` of its own, which would hold back what follows from it.
-    played("action", () => { flushSync(() => execute(...args)); });
-  }) as typeof execute;
-};
-
-/** Plays a step with the events the test meant, or lets the event through where there is no step for it. */
-const played = (given: { [key: string]: unknown; do: string } | "action" | null, play: () => void | (() => void)[]) => {
-  if (nested) return play();
+type Step = { [key: string]: unknown; do: string } | null;
+/** Plays a step with the events the test meant, or lets the event through where there is no step for it. A step that
+ * is only known by what came of it is a function. */
+const played = (what: string, given: Step | (() => Step), play: () => void | (() => void)[]) => {
+  if (nested || isOver) return play();
   catchUp();
   const waited = Math.round(Math.max(...clocks().map((now, i) => now - before[i]!)));
-  performed = null;
   nested++;
   try {
     const events = play();
@@ -241,16 +247,43 @@ const played = (given: { [key: string]: unknown; do: string } | "action" | null,
   } finally {
     nested--;
   }
+  const step = typeof given === "function" ? given() : given;
   if (isLost) return;
-  const step = given === "action" ? performed as { do: string } | null : given;
   if (!step) {
     // A button that changes nothing but settings, which the next step starts with.
-    isLost = !recorder?.isAsNoted();
+    if (!recorder?.isAsNoted()) lose(what);
     return;
   }
   recorder?.write({ ...step, ...(waited >= 16 && waited < 10_000 && { wait: waited }) });
   settled();
 };
+
+/** Works a control of the interface: the step is the actions that came of it. */
+const worked = (what: string, play: () => void) => {
+  let asked: ReturnType<typeof actionsAsked>;
+  played(what, () => {
+    asked.stop();
+    return asked.actions.length ? { do: "actions", actions: asked.actions } : null;
+  }, () => { asked = actionsAsked(play); });
+};
+
+const { executeAction } = ActionManager.prototype;
+ActionManager.prototype.executeAction = function (this: ActionManager, action, source, value) {
+  const isEvent = "clipboardData" in Object(value);
+  const execute = () => { executeAction.call(this, action, source, value as any); };
+  if (nested || isOver) return execute();
+  // The test calls it in an `act` of its own, which would hold back what follows from it.
+  played(action.name, { do: "action", name: action.name, ...(value != null && !isEvent && { value }) }, () => { flushSync(execute); });
+} as typeof executeAction;
+
+/** Before the editor is gone. Tests of a panel often only look at it after they changed the state. */
+const atEnd = () => {
+  if (watch && !isLost && document.querySelector(".excalidraw")) played("", { do: "wait" }, () => {});
+  finish();
+  isOver = true;
+};
+
+const nameOf = (target: Element) => target?.getAttribute?.("data-testid") ?? target?.getAttribute?.("aria-label") ?? (target?.className || target?.nodeName || "the page");
 
 const modsOf = (event: any = {}) => ["shift", "ctrl", "alt"].filter(mod => event[`${mod}Key`] || (mod === "ctrl" && event.metaKey)).join(" ") || undefined;
 /** The text being edited is above the canvas; which of them a press goes to, `pointerEvents` finds out by itself. */
@@ -263,15 +296,30 @@ const toolOf = (target: Element) => {
 };
 const original = { ...fireEvent };
 
+/** Dragging the label of a field of the stats panel. */
+let isDraggingLabel = false;
+const dragsLabel = (target: Element, drag: "start" | "move" | "end", event: any, play: () => void) => {
+  const property = drag === "start" && target.matches?.(".drag-input-label") ? statsPropertyOf(target) : undefined;
+  if (!property && !(isDraggingLabel && target as unknown === window)) return false;
+  isDraggingLabel = drag !== "end";
+  const at = drag === "move" ? { x: event.clientX ?? 0, ...(event.shiftKey && { shift: true }) } : {};
+  played("stats", { do: "stats", drag, ...(property && { property }), ...at }, play);
+  return true;
+};
+/** What was typed into a field of the stats panel and not entered yet. */
+let statsTyped: { property: string; text: string } | null = null;
+
 for (const [name, phase] of [["pointerDown", "down"], ["pointerMove", "move"], ["pointerUp", "up"], ["pointerCancel", "cancel"]] as const) {
   fireEvent[name] = ((target: Element, event: any = {}) => {
     if (nested) return original[name](target, event);
+    const drag = ({ down: "start", move: "move", up: "end", cancel: "end" } as const)[phase];
+    if (dragsLabel(target, drag, event, () => { original[name](target, event); })) return true;
     const { clientX: x = 0, clientY: y = 0, pointerType, pointerId, button, buttons } = event;
     if (!isCanvas(target)) {
       const tool = phase === "down" && toolOf(target);
       const step = tool ? { do: "dragTool", tool, x, y } : phase === "move" && isToolDragged ? { do: "move", x, y } : null;
       if (phase !== "move") isToolDragged = Boolean(tool);
-      return played(step, () => { original[name](target, event); });
+      return played(`${name} on ${nameOf(target)}`, step, () => { original[name](target, event); });
     }
     isToolDragged &&= phase === "move";
     // The text area listens to presses beside it from the next frame on. Nobody is as quick as that.
@@ -282,7 +330,7 @@ for (const [name, phase] of [["pointerDown", "down"], ["pointerMove", "move"], [
       ...(button > 0 && { button }), ...(pointerType && pointerType !== "mouse" && { device: pointerType }),
       ...(pointerId > 1 && { id: pointerId }), ...(buttons !== undefined && { buttons }), mods: modsOf(event),
     };
-    played({ do: phase, x, y, ...options }, () => (recorder ?? new Recorder()).pointerEvents(phase, x, y, options));
+    played(phase, { do: phase, x, y, ...options }, () => (recorder ?? new Recorder()).pointerEvents(phase, x, y, options));
     return true;
   }) as any;
 }
@@ -295,7 +343,7 @@ fireEvent.doubleClick = ((target: Element, event: any = {}) => {
   const { clientX: x = 0, clientY: y = 0 } = event;
   for (const phase of ["down", "up"] as const) {
     const options = { clicks: 2, mods: modsOf(event) };
-    played({ do: phase, x, y, ...options }, () => (recorder ?? new Recorder()).pointerEvents(phase, x, y, options));
+    played(phase, { do: phase, x, y, ...options }, () => (recorder ?? new Recorder()).pointerEvents(phase, x, y, options));
   }
   return true;
 }) as any;
@@ -309,16 +357,21 @@ fireEvent.contextMenu = ((target: Element, event: any = {}) => {
 fireEvent.wheel = ((target: Element, event: any = {}) => {
   if (nested) return original.wheel(target, event);
   const { clientX: x = 0, clientY: y = 0, deltaX: dx = 0, deltaY: dy = 0, deltaMode, buttons } = event;
-  played(isCanvas(target) && !deltaMode ? { do: "wheel", x, y, dx, dy, buttons, mods: modsOf(event) } : null, () => { original.wheel(target, event); });
+  played("a wheel that turns by lines or beside the canvas", isCanvas(target) && !deltaMode ? { do: "wheel", x, y, dx, dy, buttons, mods: modsOf(event) } : null, () => { original.wheel(target, event); });
   return true;
 }) as any;
 for (const name of ["keyDown", "keyUp"] as const) {
   fireEvent[name] = ((target: Element, event: any = {}) => {
     if (nested) return original[name](target, event);
+    if (name === "keyDown" && event.key === "Enter" && statsTyped && statsPropertyOf(target)) {
+      played("stats", { do: "stats", ...statsTyped, by: "enter" }, () => { original[name](target, event); });
+      statsTyped = null;
+      return true;
+    }
     const code = event.code ?? codeOf(event.key ?? "");
     const key = event.key ?? /^(?:Key|Digit)(.)$/.exec(code)?.[1]?.toLowerCase() ?? code;
     const isFor = recorder?.typing ? isTyping(target) : h.app.props.handleKeyboardGlobally && [document, window, document.body].includes(target as any);
-    played(isFor ? { do: "key", key, code, ...(name === "keyUp" && { up: true }), ...(event.repeat && { repeat: true }), mods: modsOf(event) } : null, () => {
+    played(`${key} in ${nameOf(target)}`, isFor ? { do: "key", key, code, ...(name === "keyUp" && { up: true }), ...(event.repeat && { repeat: true }), mods: modsOf(event) } : null, () => {
       original[name](target, { ...event, key, code });
     });
     return true;
@@ -332,14 +385,29 @@ fireEvent.click = ((target: Element, event: any) => {
   const menuItem = target?.isConnected && target.closest?.(".context-menu") && target.closest("[data-testid]")?.getAttribute("data-testid");
   // A radio button that is on already.
   if (tool === h.state.activeTool.type) return original.click(target, event);
-  const step = menuItem ? { do: "menu", name: menuItem } : target?.matches?.("[data-testid=toolbar-lock]") ? { do: "key", key: "q", code: "KeyQ" } : tool ? { do: "tool", tool } : "action";
-  played(step, () => { original.click(target, event); });
+  const step = menuItem ? { do: "menu", name: menuItem } : target?.matches?.("[data-testid=toolbar-lock]") ? { do: "key", key: "q", code: "KeyQ" } : tool ? { do: "tool", tool } : null;
+  const what = `a click on ${nameOf(target)}`;
+  if (step || isCanvas(target)) played(what, step, () => { original.click(target, event); });
+  else worked(what, () => { original.click(target, event); });
   return true;
 }) as any;
+fireEvent.change = ((target: Element, event: any) => {
+  if (nested) return original.change(target, event);
+  const property = statsPropertyOf(target);
+  if (property) statsTyped = { property, text: String(event?.target?.value) };
+  worked(`a change of ${nameOf(target)}`, () => { original.change(target, event); });
+  return true;
+}) as any;
+const { updateInput } = UI;
+UI.updateInput = (input, value) => {
+  const property = statsPropertyOf(input);
+  const isEdited = property && input.value !== String(value);
+  played(`a change of ${nameOf(input)}`, isEdited ? { do: "stats", property, text: String(value), by: "blur" } : null, () => { updateInput(input, value); });
+};
 fireEvent.input = ((target: Element, event: any) => {
   if (nested) return original.input(target, event);
   const text = event?.target?.value;
-  played(isTyping(target) && text !== undefined ? { do: "write", text } : null, () => { original.input(target, event); });
+  played(`input into ${nameOf(target)}`, isTyping(target) && text !== undefined ? { do: "write", text } : null, () => { original.input(target, event); });
   return true;
 }) as any;
 fireEvent.blur = ((target: Element, event: any) => {
@@ -347,26 +415,33 @@ fireEvent.blur = ((target: Element, event: any) => {
   // A press beside the text has done this already.
   if (target as unknown !== window && !isTyping(target) || isDown) return original.blur(target, event);
   // The window goes away: the text area stays the active element.
-  played({ do: "away" }, () => { original.blur(target, event); });
+  played("away", { do: "away" }, () => { original.blur(target, event); });
   return true;
 }) as any;
 const { blur } = HTMLTextAreaElement.prototype;
 HTMLTextAreaElement.prototype.blur = function () {
   if (nested || !isTyping(this)) return blur.call(this);
-  played({ do: "leave" }, () => { blur.call(this); });
+  played("leave", { do: "leave" }, () => { blur.call(this); });
 };
 fireEvent.focus = ((target: Element, event: any) => {
   if (nested || target as unknown !== window) return original.focus(target, event);
-  played({ do: "back" }, () => { original.focus(target, event); });
+  played("back", { do: "back" }, () => { original.focus(target, event); });
   return true;
 }) as any;
-for (const name of ["touchStart", "touchMove", "touchEnd", "drop", "change", "paste"] as const) {
+for (const name of ["touchStart", "touchMove", "touchEnd", "drop", "paste"] as const) {
   fireEvent[name] = ((target: Element, event: any) => {
     if (nested) return original[name](target, event);
-    played(null, () => { original[name](target, event); });
+    played(`${name} on ${nameOf(target)}`, null, () => { original[name](target, event); });
     return true;
   }) as any;
 }
+
+const ending = (run: any) => new Proxy(run, {
+  apply: (target, self, args) => target.apply(self, args.map((arg: unknown) => (typeof arg !== "function" ? arg : async (...given: unknown[]) => {
+    try { await arg(...given); } finally { atEnd(); }
+  }))),
+});
+Object.assign(globalThis, { it: ending(it), test: ending(test) });
 
 // Snapshots differ in this setting, and a test that throws records no further. `waitFor` repeats what throws.
 const strict = globalThis.expect;
@@ -381,6 +456,9 @@ configure({
 globalThis.expect = new Proxy(strict, { apply: (_, __, [value, message]) => (waits ? strict : strict.soft)(value, message) });
 
 beforeEach(() => {
+  isOver = false;
+  // A failed snapshot leaves the editor of the test before.
+  unmountComponent();
   setCustomTextMetricsProvider({
     getLineWidth(text, font) {
       const key = `${font}\n${text}`;
