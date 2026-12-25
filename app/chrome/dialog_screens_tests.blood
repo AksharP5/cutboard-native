@@ -65,13 +65,13 @@ fn Stage.compare(mut s: Stage, state: str, m: Match = Match {}) needs { std.sys.
             let b = a.bounds
             if a.role is .Group && is_key_of(a.name, b, name, x, y, w, h) { is_found = true }
             let is_unnamed = kind == "control" && name.is_empty() && !(a.role is .None)
-            if a.name != name && !is_unnamed { continue }
+            if a.name.trim() != name && !is_unnamed { continue }
             // The words of a control that is called by them are not listed by themselves.
             if kind == "text" && a.checked.is_some() && x > b.x1 && x + w < b.x2 && ((b.y1 + b.y2) / 2.0 - y - h / 2.0).abs() <= SLACK { is_found = true }
             // Upstream's input is the inner part of the field.
             if is_unnamed && a.role is .TextField && b.x1 <= x && b.x2 >= x + w && b.y1 <= y && b.y2 >= y + h && b.y2 - b.y1 <= h + 26.0 { is_found = true }
             // A paragraph may be higher than its words.
-            let is_padded = kind == "text" && b.x1 > x && b.x2 < x + w && (b.x1 + b.x2 - x * 2.0 - w).abs() <= SLACK * 2.0 && (b.y1 + b.y2 - y * 2.0 - h).abs() <= SLACK * 2.0
+            let is_padded = kind == "text" && b.y1 > y && b.y2 < y + h && (b.x1 + b.x2 - x * 2.0 - w).abs() <= SLACK * 2.0 && (b.y1 + b.y2 - y * 2.0 - h).abs() <= SLACK * 2.0
             if is_padded { is_found = true }
             let is_level = is_same(b.y1, b.y2, y, h) || kind == "text" && (b.y1 - y).abs() <= SLACK && b.y2 < y + h
             is_found = is_found || is_level && is_same(b.x1, b.x2, x, w, kind == "text")
@@ -167,8 +167,8 @@ test "error" { provide { std.sys.Host, std.tasks.PoolTasks } {
 test "save to a file" { provide { std.sys.Host, std.tasks.PoolTasks } {
     let s = open_page()?
     defer s.close()
-    s.e.state.open_dialog = .Some(.JsonExport)
-    s.c.invalidate()
+    s.click(.Button, "Main menu")?
+    s.click(.MenuItem, "Save to...")?
     s.wait(500.0)
     s.compare("save-to")?
     let s = open_page(390.0, 844.0)?
