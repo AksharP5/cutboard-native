@@ -1,0 +1,37 @@
+/// The two fields of an ellipse's arc: how much of the ellipse is drawn, and from where, clockwise from 12 o'clock. Port
+/// of `components/Stats/Arc.tsx`.
+namespace editor
+
+/// The smallest sweep that the field can show.
+priv const SMALLEST_SWEEP: f64 = 0.01
+
+fn arc_full_turn(e: Editor) -> f64 { if e.ellipse_arc.unit is .Percent { 100.0 } else { 360.0 } }
+
+fn switch_arc_unit(mut e: Editor) { e.ellipse_arc.unit = if e.ellipse_arc.unit is .Percent { .Degrees } else { .Percent } }
+
+/// `getArcValue`
+fn shown_arc(e: Editor, x: model.Element, property: StatsProperty) -> f64 {
+    let full_turn = arc_full_turn(e)
+    let arc = x.ellipse_arc()
+    if property is .ArcSweep { return two_digits(arc.sweep / std.f64.TAU * full_turn) }
+    let turn = std.f64.TAU
+    let from_top = ((arc.start - model.DEFAULT_ELLIPSE_ARC_START) % turn + turn) % turn
+    two_digits(from_top / turn * full_turn) % full_turn
+}
+
+fn change_arc(mut e: Editor, mut edit: StatsEdit, i: u64, k: u64, change: StatsChange) {
+    if !(e.scene.elements[i].ty is .Ellipse) || !(edit.before.elements[k].ty is .Ellipse) { return }
+    let property = edit.target.property
+    let full_turn = arc_full_turn(e)
+    let value = change.typed ?? {
+        let to = shown_arc(e, edit.before.elements[k], property) + geo.js.round(change.total)
+        if change.is_stepped { step_sized(to, if e.ellipse_arc.unit is .Percent { 5.0 } else { 15.0 }) } else { to }
+    }
+    let arc = edit.before.elements[k].ellipse_arc()
+    if property is .ArcSweep {
+        arc.sweep = geo.js.min(geo.js.max(value, SMALLEST_SWEEP), full_turn) / full_turn * std.f64.TAU
+    } else {
+        arc.start = model.DEFAULT_ELLIPSE_ARC_START + value / full_turn * std.f64.TAU
+    }
+    set_ellipse_arc(mut e, i, model.normalize_ellipse_arc(.Some(arc)), mut edit.arc)
+}
