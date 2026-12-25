@@ -71,7 +71,7 @@ priv fn delete_selected_elements(mut e: Editor, with_frame_children: bool) {
     let replaced: Set<u64> = Set.new()
     for i in 0..e.scene.elements.len() {
         if e.scene.elements[i].is_deleted { continue }
-        let container: Option<u64> = if e.scene.elements[i].is_bound_to_container() { e.find(e.scene.elements[i].container_id) } else { .None }
+        let container = container_before(e, i, replaced)
         if doomed[i] || (if container is .Some(c) { doomed[c] } else { false }) {
             unbind_elbow_arrows(mut e, i, replaced)
             e.update_element(i, model.ElementUpdate { is_deleted: .Some(true) })
@@ -105,6 +105,14 @@ priv fn delete_selected_elements(mut e: Editor, with_frame_children: bool) {
     e.state.selected_element_ids = move next
     e.state.selected_group_ids = move groups
     e.state.editing_group_id = move editing_group
+}
+
+/// What `i` is the label of, unless that was deleted before any of `replaced` were.
+priv fn container_before(e: Editor, i: u64, replaced: Set<u64>) -> Option<u64> {
+    if !e.scene.elements[i].is_bound_to_container() { return .None }
+    let id = e.scene.elements[i].container_id ?? { return .None }
+    let at = e.scene.position(id) ?? { return .None }
+    if e.scene.elements[at].is_deleted && !replaced.contains(at) { .None } else { .Some(at) }
 }
 
 priv fn parent_group_of(x: model.Element, group: str) -> Option<str> {
