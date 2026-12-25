@@ -19,6 +19,8 @@ pub enum Job {
     ReadLibrary { places: service.Places, seen: str }
     StoreLibrary { places: service.Places, items: Vec<model.LibraryItem> }
     KeepSettings { settings: Settings, current: std.json.Value }
+    /// What the drawing saves by itself, up to where only the last step is left for the window.
+    WriteDraft { places: service.Places, draft: service.Draft }
     /// The pictures of a pasted page.
     FetchImages { id: u32, urls: Vec<str> }
 }
@@ -39,6 +41,8 @@ pub struct Answer {
     pub library_stamp: str = ""
     /// How much of an export is drawn, from 0 to 1, by the number of its request.
     pub progress: Option<(u32, f64)> = .None
+    /// A draft that was written, and what went wrong if anything did.
+    pub draft: Option<(str, Option<str>)> = .None
 }
 
 /// A picture for the clipboard, which only the thread of the window may touch.
@@ -47,7 +51,7 @@ pub struct Copied { pub id: u32, pub mime: str, pub bytes: Vec<u8> }
 /// No drawing or picture is this large, and reading more would fill the memory.
 priv const LARGEST_FILE: u64 = 512 * 1024 * 1024
 
-pub fn Job.is_picture(j: Job) -> bool { j is .Export(_) | .PrepareImage { .. } | .ShowFile { .. } }
+pub fn Job.is_picture(j: Job) -> bool { j is .Export(_) | .PrepareImage { .. } | .ShowFile { .. } | .FetchImages { .. } }
 
 /// How often the interface hears how far an export is.
 priv const REPORT_EVERY_NS: u64 = 50_000_000
@@ -65,6 +69,10 @@ fn work(jobs: std.sync.Channel<Job>, answers: std.sync.Channel<Answer>, stopped:
 fn do_job(move job: Job, answers: std.sync.Channel<Answer>, stopped: std.sync.Atomic<u32>, installed: InstalledFonts, waker: platform.Waker) -> Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, http.Client, platform.Sdl } {
     match move job {
         .WriteFile { id, path, bytes, replaces } => Answer { event: .Some(.Reply(.Saved { id, outcome: write_file(path, bytes, replaces) })) }
+        .WriteDraft { places, draft } => {
+            let done = try service.write_draft(places, draft)
+            Answer { draft: .Some((draft.aside.clone(), if done is .Err(why) { .Some("$why") } else { .None })) }
+        }
         .Open { path } => {
             let (files, trouble) = read_files([path.clone()])
             if files.is_empty() { return Answer { trouble } }

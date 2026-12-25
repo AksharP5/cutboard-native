@@ -200,7 +200,7 @@ def export(s):
     picture = s.desktop.home / "out.png"
     s.desktop.choose(picture)
     s.hands.click(1105, 811)
-    s.desktop.wait_for(picture.exists, "exported picture")
+    s.desktop.wait_for(lambda: picture.exists() and picture.stat().st_size, "exported picture")
     time.sleep(0.5)
     s.shot("exported")
     assert picture.read_bytes().startswith(b"\x89PNG")
@@ -208,8 +208,9 @@ def export(s):
     s.desktop.choose(picture.with_suffix(".svg"))
     time.sleep(0.5)
     s.hands.click(1105, 811)
-    s.desktop.wait_for(picture.with_suffix(".svg").exists, "exported SVG")
-    svg = ElementTree.parse(picture.with_suffix(".svg")).getroot()
+    picture = picture.with_suffix(".svg")
+    s.desktop.wait_for(lambda: picture.exists() and picture.stat().st_size, "exported SVG")
+    svg = ElementTree.parse(picture).getroot()
     assert (svg.get("width"), svg.get("height")) == ("320", "220") and svg.findall(".//{*}path"), svg.attrib
 
 
@@ -268,10 +269,9 @@ def flowchart(s):
     h = s.hands
     h.press("ctrl")
     h.key("ArrowRight")
-    time.sleep(0.3)
-    shown = s.shot("flowchart").ink(640, 380, 300, 130)
+    s.desktop.wait_for(lambda: s.desktop.look().ink(640, 380, 300, 130) > 100, "node beside the first")
+    s.shot("flowchart")
     h.release("ctrl")
-    assert shown > 100, "nothing shown"
     assert len(s.save(s.desktop.home / "flow.excalidraw")) == 3
 
 

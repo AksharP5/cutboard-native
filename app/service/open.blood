@@ -65,13 +65,20 @@ pub fn Session.tick(mut s: Session, mut e: editor.Editor, now: f64) -> Option<f6
     let _ = s.observe(e)
     if s.file.path.is_none() { return .None }
     if s.typing.is_some() || s.preview.is_some() { return .Some(now + SAVE_AFTER) }
-    if s.file.has_new_changes(e, now) {
+    // While a draft is on its way, what changes meanwhile waits for the next one.
+    if s.file.has_new_changes(e, now) && s.file.drafted.is_none() {
         let first = s.file.changed_at ?? now
         let due = geo.js.min(s.file.last_change + (if s.has_window { SAVE_AFTER } else { SAVE_AFTER_ALONE }), first + LONGEST_WAIT)
         if now < due { return .Some(due) }
         s.file.check_dirty(e)
         s.revision += 1
-        if s.file.is_dirty {
+        if s.file.is_dirty && s.writes_aside {
+            s.drafts_made += 1
+            if s.file.draft(s.places, e, "${s.pid}-${s.drafts_made}", now) is .Some(d) {
+                s.asides.push(d.aside.clone())
+                s.drafts.push(d)
+            }
+        } else if s.file.is_dirty {
             if s.file.saves_itself && !s.file.has_conflict {
                 let _ = try s.file.save(s.places, e, false)
             } else {
@@ -86,6 +93,13 @@ pub fn Session.tick(mut s: Session, mut e: editor.Editor, now: f64) -> Option<f6
         s.look_at_file(mut e, now)
     }
     .Some(s.file.looked_at + LOOK_EVERY)
+}
+
+/// Ends what `write_draft` began, with what went wrong there if anything did.
+pub fn Session.place_draft(mut s: Session, e: editor.Editor, aside: str, trouble: Option<str>) needs { std.sys.Fs } {
+    s.asides.retain { a => a != aside }
+    s.file.place(s.places, e, aside, trouble)
+    s.revision += 1
 }
 
 /// Takes over what something else wrote to the file, as a step that can be undone. With unsaved changes here, only
