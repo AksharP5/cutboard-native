@@ -1,4 +1,5 @@
 import { FONT_FAMILY } from "@excalidraw/common";
+import { resolve } from "node:path";
 import { rng, writeFixture } from "./fixture";
 import { bundledFont, inBrowser } from "./typeface-browser";
 
@@ -20,6 +21,8 @@ const cases = lines.flatMap(text => (/[\u0590-\u05ff]/.test(text) ? [FONT_FAMILY
   .map(family => ({ text, family, size: random.pick([20, 28, 36]), rtl: /[\u0590-\u05ff]/.test(text) && random.next() < 0.5 })));
 
 type Result = { rects: number[][]; selected: number[]; parts: number[][]; hits: number[][]; right: number[]; left: number[]; words: number[][] };
+const round = (x: number) => Math.round(x * 1000) / 1000;
+async function record(name: string, lines: string[], cases: { text: string; family: number; size: number; rtl: boolean }[], systemFonts?: string[]) {
 const spans = lines.map(text => { const a = random.int(0, text.length); return [a, random.int(a, text.length)]; });
 const results = await inBrowser<{ text: string; font: string; rtl: boolean; span: number[]; at: number[] }[], Result[]>(
   cases.map(c => ({ ...c, font: bundledFont(c.family, c.size), span: spans[lines.indexOf(c.text)]!, at: Array.from({ length: 6 }, () => random.range(-0.1, 1.1)) })), `
@@ -46,7 +49,20 @@ const results = await inBrowser<{ text: string; font: string; rtl: boolean; span
       area.setSelectionRange(i, i); getSelection().modify("move", "backward", "word"); left.push(area.selectionStart);
     }
     return { rects, selected: c.span, parts, hits, right, left, words };
-  });`);
-const round = (x: number) => Math.round(x * 1000) / 1000;
-writeFixture("typeface", "carets", cases.map((c, i) => ({ ...c, ...results[i]!,
+  });`, undefined, systemFonts);
+writeFixture("typeface", name, cases.map((c, i) => ({ ...c, ...results[i]!,
   rects: results[i]!.rects.map(r => r.map(round)), parts: results[i]!.parts.map(r => r.map(round)), hits: results[i]!.hits.map(r => r.map(round)) })));
+}
+await record("carets", lines, cases);
+
+// Directions mixed and overridden, with a font for Arabic that the bundled ones lack.
+const arabic = ["سلام", "عَرَبِيّ", "لا", "ب", "١٢٣", "كتاب،", "(نص)"];
+const signs = ["12", "3.5", "-", "/", "+4", "(", ")", "!", "$7", "10%", ":"];
+const controls = ["\u202e", "\u202d", "\u202b", "\u202a", "\u202c", "\u2067", "\u2066", "\u2068", "\u2069", "\u200f", "\u200e"];
+const mixed = [
+  "\u202eoffice AVA fi\u202c end", "\u202eVie\u0302\u0323t (a)\u202c", "\u202dשלום AVA\u202c", "\u202dسلام لا\u202c", "abc سلام def", "سلام abc 12 كتاب",
+  ...Array.from({ length: 160 }, () => Array.from({ length: random.int(2, 7) }, () => random.pick(random.pick([arabic, arabic, hebrew, latin, signs, controls]))).join(random.pick([" ", " ", ""]))),
+].filter(text => /[^\p{Cf} ]/u.test(text));
+await record("mixed", mixed, mixed.map(text => ({ text, family: /[\u0590-\u05ff]/.test(text) ? FONT_FAMILY.Assistant : FONT_FAMILY.Excalifont, size: random.pick([20, 28]), rtl: random.next() < 0.5 })), [
+  resolve(import.meta.dir, "../upstream/excalidraw/scripts/woff2/assets/LiberationSans-Regular-2048.ttf"), resolve(import.meta.dir, "../app/typeface/fixtures/fonts/NotoSansArabic-Regular.ttf"),
+]);

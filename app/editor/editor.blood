@@ -32,14 +32,18 @@ pub linear struct Editor {
     // the state of each tool, owned by the file of the same name
     pub text_tool: TextTool
     pub text_editor: TextEditor
-    pub linear_tool: LinearTool
+    pub freedraw: Freedraw
     pub flowchart: Flowchart
+    pub shape_switch: ShapeSwitch
     pub draw_shape: DrawShape
     pub ellipse_arc: EllipseArcTool
     pub bucket_fill: BucketFill
     pub duplicate: Duplicate
     pub links: Links
+    pub embeds: Embeds
     pub clipboard: Clipboard
+    pub images: Images
+    pub file_actions: FileActions
     pub tool_drag: ToolDrag
     pub properties: Properties
     pub search: Search
@@ -84,6 +88,9 @@ pub struct Ui {
     pub is_mobile_device: bool = false
     /// How far the visible panels reach into the canvas from each edge.
     pub insets: model.Offsets = model.Offsets {}
+    pub side_panels: SidePanels = SidePanels {}
+    /// The sidebar is docked and there is room for it, so inserting from the library leaves it open.
+    pub keeps_sidebar: bool = false
     /// `convertElementTypePopupAtom`: the panel that changes the shape of the selection is open.
     pub shape_switch: bool = false
     /// `activeConfirmDialogAtom` is asking whether to clear the canvas.
@@ -92,10 +99,22 @@ pub struct Ui {
     pub eye_dropper: Option<EyeDropper> = .None
     /// The names above frames are drawn, and can be clicked.
     pub shows_frame_names: bool = true
+    /// Seconds that the clock of the person is ahead of UTC.
+    pub utc_offset: f64 = 0.0
     /// Whether exported images are dark; `.None` follows the theme.
     pub exports_dark: Option<bool> = .None
     /// `getDefaultExportScale`: that of the screen.
     pub default_export_scale: f64 = 1.0
+}
+
+/// What a text that is typed or pasted keeps clear of, in screen pixels.
+@derive(Copy, Eq, Show)
+pub struct SidePanels {
+    /// How far the sidebar and the styles panel reach into the canvas, the latter even while it is hidden.
+    pub left: f64 = 216.0
+    pub right: f64 = 0.0
+    /// The stats, relative to the canvas, while they are shown.
+    pub stats: Option<geo.Bounds> = .None
 }
 
 @derive(Copy, Eq, Show) pub enum EyeDropper { Stroke, Background, BucketFill }
@@ -134,6 +153,10 @@ pub enum TimerKind {
     /// Opens the context menu under a finger that stays put.
     LongPress
     ToastEnd
+    /// Shows the tooltip of a hovered link (`HYPERLINK_TOOLTIP_DELAY`).
+    LinkTooltip
+    HideLinkPopup
+    ActivateEmbed
     /// `handleSearch`.
     Search
 }
@@ -200,14 +223,18 @@ pub fn Editor.new(move scene: model.Scene, move state: model.AppState, move font
         pending_erasure: Set.new()
         text_tool: TextTool {}
         text_editor: TextEditor {}
-        linear_tool: LinearTool {}
-        flowchart: Flowchart {}
+        freedraw: Freedraw {}
+        flowchart: Flowchart.new()
+        shape_switch: ShapeSwitch {}
         draw_shape: DrawShape {}
         ellipse_arc: EllipseArcTool {}
         bucket_fill: BucketFill {}
         duplicate: Duplicate {}
         links: Links {}
+        embeds: Embeds {}
         clipboard: Clipboard {}
+        images: Images {}
+        file_actions: FileActions {}
         tool_drag: ToolDrag {}
         properties: Properties {}
         search: Search {}
@@ -261,6 +288,7 @@ pub fn Editor.tick(mut e: Editor, now: f64) -> Vec<Request> {
     }
     animate_viewport(mut e)
     animate_trails(mut e)
+    animate_draw_shape(mut e)
     settle(mut e)
     std.mem.take(mut e.requests)
 }
@@ -273,7 +301,7 @@ pub fn Editor.next_deadline(e: Editor) -> Option<f64> {
     next
 }
 
-pub fn Editor.is_animating(e: Editor) -> bool { e.viewport.is_animating() || e.trails.is_animating() }
+pub fn Editor.is_animating(e: Editor) -> bool { e.viewport.is_animating() || e.trails.is_animating() || e.draw_shape.is_drawing || !e.draw_shape.path.segs.is_empty() }
 
 /// Starts the timer over, as a debounced function does.
 pub fn Editor.set_timer(mut e: Editor, kind: TimerKind, after: f64) {
@@ -321,6 +349,7 @@ priv fn settle(mut e: Editor) {
         }
         commit(mut e)
     }
+    request_pictures(mut e)
     if e.cursor.sent != e.cursor.shown {
         e.cursor.sent = e.cursor.shown.clone()
         e.requests.push(.SetCursor(e.cursor.shown.clone()))
@@ -334,6 +363,9 @@ priv fn fire(mut e: Editor, kind: TimerKind) {
         .ForgetTap => forget_tap(mut e)
         .LongPress => long_press(mut e)
         .ToastEnd => { e.state.toast = .None }
+        .LinkTooltip => { e.links.tooltip = e.links.hit.clone() }
+        .HideLinkPopup => hide_link_popup(mut e)
+        .ActivateEmbed => finish_embed_click(mut e)
         .Search => run_search(mut e)
     }
 }
@@ -366,6 +398,7 @@ priv enum FollowUp {
 
 priv fn follow_ups(mut e: Editor) -> Vec<FollowUp> {
     let out: Vec<FollowUp> = []
+    follow_shape_switch(mut e)
     if e.seen.view_mode != e.state.view_mode_enabled {
         e.seen.view_mode = e.state.view_mode_enabled
         if e.state.view_mode_enabled { out.push(.EndInteraction) }

@@ -1,0 +1,24 @@
+/// Paints the interface into an image, to be looked at beside upstream's.
+namespace chrome
+
+/// The interface alone, over the empty page of the theme, as a PAM file.
+fn Stage.draw_to(mut s: Stage, path: str, is_dark: bool) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    s.e.state.theme = if is_dark { .Dark } else { .Light }
+    s.c.invalidate()
+    s.settle()
+    s.wait(400.0)
+    let screen = s.c.ui.screen()
+    let whole = geo.Bounds { x1: 0.0, y1: 0.0, x2: screen.w, y2: screen.h }
+    let pixels = raster.Pixels.new(screen.w.to_u32(), screen.h.to_u32())
+    let renderer = raster.Renderer.new()
+    let list = raster.List.new()
+    let lists = raster.ListStore.new()
+    let images = raster.ImageStore.new()
+    s.c.paint(mut list, whole, lists, mut images)
+    let page = if is_dark { raster.Color.rgba(18, 18, 18, 255) } else { raster.Color.rgba(255, 255, 255, 255) }
+    renderer.render(list, geo.Affine {}, mut pixels, [raster.IntRect { x: 0, y: 0, w: screen.w.to_i32(), h: screen.h.to_i32() }], .Some(page), images, lists, typeface.GlyphShapes { fonts: s.c.fonts })
+    let file = std.bytes.Bytes.new()
+    file.push_str("P7\nWIDTH ${pixels.width}\nHEIGHT ${pixels.height}\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n")
+    file.push_bytes(pixels.data)
+    std.sys.Fs.write(path, file.into_vec())?
+}

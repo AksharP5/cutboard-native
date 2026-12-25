@@ -1,6 +1,228 @@
-/// Filled in by the package owner of these parts.
+/// The command palette: every command, found by typing. Port of `components/CommandPalette/CommandPalette.tsx`.
 namespace chrome
 
-pub struct PaletteState {}
+priv const RECENT_LIMIT: u64 = 5
+priv const RECENT_SHOWN: u64 = 3
 
-fn describe_palette(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {}
+pub struct PaletteState {
+    priv is_open: bool = false
+    priv query: str = ""
+    priv commands: Vec<Command> = []
+    /// What was used last comes first.
+    priv recent: Vec<Deed> = []
+
+    /// The recent ones that are shown, as places in `commands`.
+    priv offered: Vec<u64> = []
+    /// None of the recent ones applies: the last is shown all the same, dimmed.
+    priv is_dimmed: bool = false
+    priv sections: Vec<Section> = []
+    priv current: Option<u64> = .None
+    priv seen: Seen = Seen {}
+    /// The row under the pointer, and when the keyboard last moved the choice: rows that scroll under a pointer that
+    /// rests do not take it.
+    priv pointed: Option<u64> = .None
+    priv steered: f64 = 0.0
+}
+
+priv struct Section { category: Category, commands: Vec<u64> }
+
+/// What the lists are made from.
+@derive(Eq)
+priv struct Seen { query: str = "", nonce: u64 = 0, is_viewing: bool = false, selected: u64 = 0 }
+
+fn describe_palette(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
+    if !(e.state.open_dialog is .Some(.CommandPalette)) {
+        if p.palette.is_open { p.palette = PaletteState { recent: std.mem.take(mut p.palette.recent) } }
+        return
+    }
+    if !p.palette.is_open {
+        p.palette.is_open = true
+        p.palette.commands = p.commands(mut e)
+        p.palette.steered = ui.now()
+    }
+    let seen = Seen { query: p.palette.query.clone(), nonce: e.scene.nonce, is_viewing: e.state.view_mode_enabled, selected: e.state.selected_element_ids.len() }
+    if seen != p.palette.seen || p.palette.current is .None {
+        p.palette.find_commands(mut e, seen.query != p.palette.seen.query)
+        p.palette.seen = move seen
+    }
+    let chosen: Option<u64> = .None
+    let style = widget.DialogStyle { size: if p.device.is_phone() { .Fullscreen } else { .Width(720.0) }, close_name: p.t("buttons.close"), is_bare: true, pad: 24.0 }
+    let stays = ui.dialog(true, p.t("commandPalette.title"), style) { ui => describe_commands(mut p, mut ui, mut chosen) }
+    let deed: Option<Deed> = if chosen is .Some(i) && is_command_available(mut e, p.palette.commands[i]) { .Some(p.palette.commands[i].deed) } else { .None }
+    if stays && chosen is .None { return }
+    e.state.open_dialog = .None
+    p.commit(mut e)
+    let .Some(deed) = deed else { return }
+    p.palette.recent.retain { other => other != deed }
+    let recent: Vec<Deed> = [deed]
+    recent.append_move(std.mem.take(mut p.palette.recent))
+    recent.truncate(RECENT_LIMIT)
+    p.palette.recent = move recent
+    p.do_command(mut e, deed)
+}
+
+/// Its shortcut works from anywhere, before anything else sees the key.
+fn Chrome.toggle_palette(mut c: Chrome, mut e: editor.Editor) {
+    e.state.open_dialog = if e.state.open_dialog is .Some(.CommandPalette) { .None } else { .Some(.CommandPalette) }
+    c.parts.commit(mut e)
+    c.invalidate()
+}
+
+/// Fills the lists for what is typed, and keeps the choice unless that changed.
+priv fn PaletteState.find_commands(mut s: PaletteState, mut e: editor.Editor, is_new_query: bool) {
+    let available: Vec<bool> = []
+    for c in s.commands { available.push(is_command_available(mut e, c)) }
+
+    let remembered: Vec<u64> = []
+    for deed in s.recent { if s.commands.find_index({ c => c.deed == deed }) is .Some(i) { remembered.push(i) } }
+    s.offered = [i for i in remembered if available[i]]
+    s.offered.truncate(RECENT_SHOWN)
+    s.is_dimmed = s.offered.is_empty() && !remembered.is_empty()
+
+    let matching: Vec<u64> = []
+    if s.query.is_empty() {
+        for i in 0..s.commands.len() { if available[i] && !s.offered.contains(i) { matching.push(i) } }
+    } else {
+        let query = deburr(search_letters(s.query))
+        let scores: Vec<(f64, u64)> = []
+        for i in 0..s.commands.len() {
+            if !available[i] { continue }
+            if fuzzy_score(query, s.commands[i].haystack) is .Some(score) { scores.push((score, i)) }
+        }
+        scores.sort_by({ a, b => b.0.cmp(a.0) })
+        matching = [x.1 for x in scores]
+    }
+
+    s.sections.clear()
+    for i in matching {
+        let category = s.commands[i].category
+        let at = s.sections.find_index({ x => x.category == category }) ?? {
+            s.sections.push(Section { category, commands: [] })
+            s.sections.len() - 1
+        }
+        s.sections[at].commands.push(i)
+    }
+
+    let order = s.order()
+    if s.is_dimmed { s.offered.push(remembered[0]) }
+    if !is_new_query && s.current is .Some(i) && order.contains(i) { return }
+    s.current = if order.is_empty() { .None } else { .Some(order[0]) }
+}
+
+/// The commands that the arrow keys go through, in the order they are shown.
+priv fn PaletteState.order(s: PaletteState) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if s.query.is_empty() && !s.is_dimmed { out.append_move(s.offered.clone()) }
+    for section in s.sections { out.append_move(section.commands.clone()) }
+    out
+}
+
+/// A query without the characters that only part its words.
+priv fn search_letters(query: str) -> str {
+    let out = ""
+    for c in std.text.lower(query).chars() { if !(c is '<' | '>' | '_' | '|' | ' ' | '-') { out.push_char(c) } }
+    out
+}
+
+priv fn PaletteState.steer(mut s: PaletteState, by_one: bool, now: f64) {
+    let order = s.order()
+    if order.is_empty() { return }
+    let n = order.len()
+    let current = s.current ?? std.u64.MAX
+    let at = order.find_index({ i => i == current })
+    let next = if by_one { if at is .Some(i) { (i + 1) % n } else { 0 } } else if at is .Some(i) && i > 0 { i - 1 } else { n - 1 }
+    s.current = .Some(order[next])
+    s.steered = now
+}
+
+priv fn describe_commands(mut p: Parts, mut ui: widget.Ui, mut chosen: Option<u64>) {
+    let screen = ui.screen()
+    let is_phone = p.device.is_phone()
+    // The dialog is as high as it may be on a wide screen, and as its list elsewhere.
+    let edge = if is_phone { 0.0 } else { 40.0 }
+    let border = if is_phone { 0.0 } else { 2.0 }
+    let most = screen.h - edge * 2.0
+    if screen.w >= 861.0 && most > 750.0 { most = 750.0 }
+    let room = most - border - 48.0
+    ui.column(key: "palette", w: .Fill, h: if screen.w >= 861.0 || is_phone { .Px(room) } else { .Hug }, max_h: room) { ui =>
+        let by: Option<bool> = if ui.shortcut("ArrowDown") { .Some(true) } else if ui.shortcut("ArrowUp") { .Some(false) } else { .None }
+        let field = ui.text_field(p.t("commandPalette.title"), mut p.palette.query, placeholder: p.t("commandPalette.search.placeholder"), autofocus: true)
+        if field.submitted { chosen = p.palette.current }
+        if by is .Some(is_down) { p.palette.steer(is_down, ui.now()) }
+        if !is_phone {
+            ui.row(w: .Fill, justify: .Center, gap: 24.0, pad: widget.Pad { t: 12.0 }) { ui =>
+                hint(mut ui, "↑↓", p.t("commandPalette.shortcuts.select"))
+                hint(mut ui, "↵", p.t("commandPalette.shortcuts.confirm"))
+                hint(mut ui, p.keys("Esc"), p.t("commandPalette.shortcuts.close"))
+            }
+        }
+        ui.block(h: .Px(12.0))
+        let ink = ui.theme.popup_text
+        let steered = by is .Some(_) || field.changed
+        ui.scroll(widget.Box { key: "commands", w: .Fill, shrink: true, role: .List, name: p.t("commandPalette.title"), style: .Some(widget.Style { base: widget.Look { ink } }) }, false) { ui =>
+            let hovered: Option<u64> = .None
+            if !p.palette.offered.is_empty() && p.palette.query.is_empty() {
+                ui.column(w: .Fill, pad: widget.Pad { t: 12.0, r: 4.0, b: 12.0 }) { ui =>
+                    ui.row(gap: 6.0, pad: widget.Pad { b: 6.0 }) { ui =>
+                        ui.text(p.t("commandPalette.recents"), size: 16.0, weight: .SemiBold, line: 21.0)
+                        ui.icon(widget.Icon.HistoryCommand, size: 16.0)
+                    }
+                    for i in p.palette.offered.clone() { command_row(p, mut ui, i, p.palette.is_dimmed, steered, mut hovered, mut chosen) }
+                }
+            }
+            for section in p.palette.sections {
+                ui.column(key: "${section.category}", w: .Fill, pad: widget.Pad { t: 12.0, r: 4.0, b: 12.0 }) { ui =>
+                    ui.text(category_name(section.category), size: 16.0, weight: .SemiBold, line: 21.0, role: .Heading)
+                    ui.block(h: .Px(6.0))
+                    for i in section.commands { command_row(p, mut ui, i, false, steered, mut hovered, mut chosen) }
+                }
+            }
+            if p.palette.sections.is_empty() {
+                ui.row(w: .Fill, justify: .Center, gap: 10.0, pad: widget.Pad { t: 36.0 }) { ui =>
+                    ui.icon(widget.Icon.Search, size: 16.0)
+                    ui.text(p.t("commandPalette.search.noMatch"), size: 16.0, line: 21.0)
+                }
+            }
+            if hovered != p.palette.pointed {
+                p.palette.pointed = hovered
+                if hovered is .Some(_) && p.palette.steered != ui.now() {
+                    p.palette.current = hovered
+                    ui.invalidate()
+                }
+            }
+        }
+    }
+}
+
+/// `CommandShortcutHint` with what it does.
+priv fn hint(mut ui: widget.Ui, keys: str, does: str) {
+    let ink = ui.theme.gray_50
+    ui.row(gap: 8.0) { ui =>
+        ui.kbd(keys, .Small)
+        ui.text(does, size: 10.0, ink: ink)
+    }
+}
+
+priv fn command_row(p: Parts, mut ui: widget.Ui, i: u64, is_dimmed: bool, was_steered: bool, mut hovered: Option<u64>, mut chosen: Option<u64>) {
+    let c = p.palette.commands[i]
+    let is_current = p.palette.current == .Some(i)
+    let t = ui.theme
+    let base = widget.Look { fill: if is_current { t.surface_mid } else { CLEAR }, opacity: if is_dimmed { 0.3 } else { 1.0 } }
+    let style = widget.Style { base, press: .Some(widget.Look { fill: t.surface_low, ..base }), radii: raster.Radii.all(8.0) }
+    let b = widget.Box { name: c.label.clone(), role: .ListItem, w: .Fill, h: .Px(40.0), pad: widget.Pad { l: 12.0, r: 16.0 }, justify: .Between, gap: 8.0, style: .Some(style) }
+    let is_clicked = ui.control(b, widget.Control { disabled: is_dimmed, focus: false, checked: .Some(is_current) }) { ui =>
+        ui.row(gap: 8.0, shrink: true) { ui =>
+            ui.icon(c.icon, size: 16.0)
+            ui.text(c.label, size: 16.0, line: 21.0, ellipsis: true)
+        }
+        if !c.shortcut.is_empty() && !p.device.is_phone() { ui.kbd(c.shortcut, .Small) }
+    }
+    let id = ui.last()
+    if is_clicked { chosen = .Some(i) }
+    if is_dimmed {
+        ui.tooltip(p.t("commandPalette.itemNotAvailable"), delay: TITLE_DELAY)
+        return
+    }
+    if ui.is_hovered(id) { hovered = .Some(i) }
+    if is_current && was_steered { ui.reveal(id) }
+}

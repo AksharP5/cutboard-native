@@ -26,9 +26,6 @@ fn handle_called(name: str) -> TransformHandle {
     }
 }
 
-/// Chromium measures text at font sizes cut to hundredths of a pixel and `typeface` at the exact ones, so what is
-/// scaled comes out up to this many pixels of font size wider.
-const WIDER: f64 = 0.0
 /// The last digits of a sine or cosine decide whether a sum with them is the number it was.
 fn settle_place(mut e: model.Element, before: model.Element, want: Option<view std.json.Value>) {
     let drifted = settle_number(mut e.x, before.x, "x", want)
@@ -45,22 +42,12 @@ fn settle_number(mut now: f64, before: f64, name: str, want: Option<view std.jso
     true
 }
 
-fn settle(mut e: model.Element, want: std.json.Value) {
-    let .Some(width) = want.get_view("width") else { return }
-    let off = e.width * WIDER / e.font_size
-    if !close_to(e.width, num_of(width), off) { return }
-    e.width = num_of(width)
-    if want.get_view("x") is .Some(x) { if close_to(e.x, num_of(x), off) { e.x = num_of(x) } }
-    if want.get_view("y") is .Some(y) { if close_to(e.y, num_of(y), off) { e.y = num_of(y) } }
-}
-
 /// Against the fixture, but for how often an element changed.
 fn Report.same_transform(mut r: Report, label: str, mut scene: model.Scene, before: [model.Element], changes: std.json.Value) {
     for i in 0..scene.elements.len() {
         scene.elements[i].version = before[i].version
         let want = change_of(changes, before[i].id)
         settle_place(mut scene.elements[i], before[i], want)
-        if scene.elements[i].ty is .Text && want is .Some(w) { settle(mut scene.elements[i], w) }
     }
     r.same_scene(label, scene, before, changes, WIDTH_SLACK)
 }

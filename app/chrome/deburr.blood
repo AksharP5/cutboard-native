@@ -1,0 +1,49 @@
+/// Letters without their accents, so that a search finds them either way. Port of `deburr.ts`, which keeps one letter
+/// for each letter.
+namespace chrome
+
+priv const PLAIN: [(str, str); 38] = [
+    ("A", "ÀÁÂÃÄÅĀĂĄ"), ("a", "àáâãäåāăą"), ("C", "ÇĆĈĊČ"), ("c", "çćĉċč"), ("D", "ÐĎĐ"), ("d", "ðďđ")
+    ("E", "ÈÉÊËÆĒĔĖĘĚŒ"), ("e", "èéêëæēĕėęěœ"), ("G", "ĜĞĠĢ"), ("g", "ĝğġģ"), ("H", "ĤĦ"), ("h", "ĥħ")
+    ("I", "ÌÍÎÏĨĪĬĮİĲ"), ("i", "ìíîïĩīĭįıĳ"), ("J", "Ĵ"), ("j", "ĵ"), ("K", "Ķ"), ("k", "ķĸ"), ("L", "ĹĻĽĿŁ"), ("l", "ĺļľŀł")
+    ("N", "ÑŃŅŇŊ"), ("n", "ñńņňŋŉ"), ("O", "ÒÓÔÕÖØŌŎŐ"), ("o", "òóôõöøōŏő"), ("R", "ŔŖŘ"), ("r", "ŕŗř"), ("S", "ŚŜŞŠ"), ("s", "ßśŝşšſ")
+    ("T", "ÞŢŤŦ"), ("t", "þţťŧ"), ("U", "ÙÚÛÜŨŪŬŮŰŲ"), ("u", "ùúûüũūŭůűų"), ("W", "Ŵ"), ("w", "ŵ"), ("Y", "ÝŶŸ"), ("y", "ýÿŷ")
+    ("Z", "ŹŻŽ"), ("z", "źżž")
+]
+
+fn deburr(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        let n = c.to_u64()
+        if n < 0xc0 {
+            out.push_char(c)
+            continue
+        }
+        // Marks that combine with the letter before them.
+        if n >= 0x300 && n <= 0x36f || n >= 0xfe20 && n <= 0xfe2f || n >= 0x20d0 && n <= 0x20ff { continue }
+        let letter = ""
+        letter.push_char(c)
+        if n <= 0x17f && PLAIN.find_index({ pair => pair.1.contains(letter) }) is .Some(i) { out.push(PLAIN[i].0) } else { out.push_char(c) }
+    }
+    out
+}
+
+/// How well `pattern` matches `text`, or `.None` if its letters are not in it in this order. Port of `match` of the
+/// `fuzzy` library: letters in a row count more than each for itself.
+fn fuzzy_score(pattern: str, text: str) -> Option<f64> {
+    if pattern == text { return .Some(std.f64.INFINITY) }
+    let wanted = [c for c in pattern.chars()]
+    let at: u64 = 0
+    let total: f64 = 0.0
+    let run: f64 = 0.0
+    for c in text.chars() {
+        if at < wanted.len() && c == wanted[at] {
+            at += 1
+            run += 1.0 + run
+        } else {
+            run = 0.0
+        }
+        total += run
+    }
+    if at == wanted.len() { .Some(total) } else { .None }
+}
