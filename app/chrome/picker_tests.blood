@@ -1,0 +1,61 @@
+/// The colour picker by pointer and by key, and the eye dropper.
+namespace chrome
+
+priv fn drawn(s: Stage) -> str { s.e.scene.elements[0].stroke_color.clone() }
+
+test "letters, digits and arrows choose a color" { provide { std.sys.SystemFs } {
+    let s = Stage.open()?
+    defer s.close()
+    s.draw("r")
+    s.key("s")
+    assert s.e.state.open_popup is .Some(.ElementStroke)
+    s.key("a")
+    expect("a", drawn(s), "#0c8599")
+    s.key("1", editor.Mods { shift: true })
+    expect("the first shade", drawn(s), "#e3fafc")
+    s.key("ArrowRight")
+    expect("the next shade", drawn(s), "#99e9f2")
+    s.key("Tab")
+    assert s.c.ui.is_typing()
+    // As in upstream, Escape does nothing in the field; Tab leaves it.
+    s.key("Tab")
+    assert !s.c.ui.is_typing()
+    s.key("Escape")
+    assert s.e.state.open_popup is .None
+    s.key("g")
+    assert s.e.state.open_popup is .Some(.ElementBackground)
+    s.key("a")
+    expect("the background", s.e.scene.elements[0].background_color, "#99e9f2")
+} }
+
+test "a typed color is taken as soon as it is one" { provide { std.sys.SystemFs } {
+    let s = Stage.open()?
+    defer s.close()
+    s.draw("r")
+    s.key("s")
+    s.click(.TextField, "Stroke")?
+    s.key("a", CTRL)
+    s.type_text("12")
+    expect("two digits", drawn(s), "#1e1e1e")
+    assert s.c.parts.picker.error != ""
+    s.type_text("3")
+    expect("three digits", drawn(s), "#123")
+    assert s.c.parts.picker.error == ""
+} }
+
+test "the eye dropper takes a color of the canvas" { provide { std.sys.SystemFs } {
+    let s = Stage.open()?
+    defer s.close()
+    s.draw("r")
+    s.key("s")
+    s.key("i")
+    s.point(.Move, 900.0, 300.0)
+    assert s.c.wants_pixel() == .Some(geo.pt(900.0, 300.0))
+    s.point(.Down, 900.0, 300.0)
+    s.point(.Up, 900.0, 300.0)
+    let _ = s.c.give_pixel(mut s.e, raster.Color.rgb(18, 52, 86), s.clock)
+    s.settle()
+    expect("the pixel", drawn(s), "#123456")
+    assert s.c.wants_pixel() is .None
+    assert s.e.scene.elements.len() == 1
+} }
