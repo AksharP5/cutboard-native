@@ -1,0 +1,178 @@
+/// The line under the toolbar that says what the keys and the pointer do right now. Port of `components/HintViewer.tsx`.
+namespace chrome
+
+/// Keys in a hint, marked for `Parts.hint_line` to give them a cap.
+priv fn Parts.cap(p: Parts, keys: [str]) -> str {
+    let all = ""
+    for k in keys {
+        if !all.is_empty() { all.push(" + ") }
+        all.push(p.keys(k))
+    }
+    "<kbd>$all</kbd>"
+}
+
+priv fn Parts.hint1(p: Parts, key: str, shortcut: [str]) -> str { t_with(p.lang, key, [("shortcut", p.cap(shortcut))]) }
+
+priv fn Parts.hint2(p: Parts, key: str, first: [str], second: [str]) -> str {
+    t_with(p.lang, key, [("shortcut_1", p.cap(first)), ("shortcut_2", p.cap(second))])
+}
+
+/// `getHints`: the hints for the state as it is, one or two that belong together.
+fn Parts.hints(p: Parts, mut e: editor.Editor) -> Vec<str> {
+    let is_phone = p.device.is_phone()
+    if e.state.open_sidebar is .Some(sidebar) {
+        let has_matches = if e.state.search_matches is .Some(found) { !found.matches.is_empty() } else { false }
+        if sidebar.tab is .Some(.Search) && has_matches { return [p.hint1("hints.dismissSearch", ["Escape"])] }
+        if !p.device.can_fit_sidebar { return [] }
+    }
+    if e.state.is_eraser_active() { return [p.hint1("hints.eraserRevert", ["Alt"])] }
+
+    let selected = e.selection()
+    let only: Option<u64> = if selected.len() == 1 { .Some(selected[0]) } else { .None }
+    let line = e.state.selected_linear_element
+    let is_dragging_point = if line is .Some(l) { l.is_dragging } else { false }
+    if is_dragging_point && !selected.is_empty() && e.scene.elements[selected[0]].ty is .Arrow {
+        return [p.hint2("hints.arrowBindModifiers", ["Ctrl"], ["Alt"])]
+    }
+
+    match e.state.active_tool.ty {
+        .Arrow | .Line => {
+            if e.state.multi_element.is_some() { return [p.hint2("hints.linearElementMulti", ["Escape"], ["Enter"])] }
+            return [if e.state.active_tool.ty is .Arrow { p.hint1("hints.arrowTool", ["A"]) } else { p.t("hints.linearElement") }]
+        }
+        .Freedraw => return [p.t("hints.freeDraw")]
+        .Text => return [p.t("hints.text")]
+        .Embeddable => return [p.t("hints.embeddable")]
+        .StickyNote => return [p.t("hints.stickynote")]
+        .Autoshape => return [p.t("hints.autoshape")]
+        _ => ()
+    }
+
+    let is_mouse = e.state.last_pointer_down_with is .Mouse
+    if e.state.is_resizing && is_mouse && only is .Some(i) { return [p.resize_hint(e, e.scene.elements[i])] }
+    if e.state.is_rotating && is_mouse { return [p.hint1("hints.rotate", ["Shift"])] }
+
+    let held = e.modifiers
+    let is_selecting = model.is_selection_like_tool(e.state.active_tool.ty)
+    if held.alt && !held.shift && !held.command && !is_phone && is_selecting && e.state.editing_text_element.is_none() && !e.state.selected_elements_are_being_dragged && e.can_cycle_selection() {
+        return [p.hint1("hints.cycleSelection", ["Alt"])]
+    }
+
+    let toggle_auto_resize = p.hint1("hints.toggleTextAutoResize", ["Alt", "W"])
+    // Before the selected text: one just made is selected while it is written.
+    if e.find(e.state.editing_text_element) is .Some(i) {
+        let finish = p.hint2("hints.text_editing", ["Escape"], ["CtrlOrCmd", "Enter"])
+        return if e.scene.elements[i].container_id.is_some() { [finish] } else { [finish, toggle_auto_resize] }
+    }
+    if only is .Some(i) {
+        if e.scene.elements[i].ty is .Text {
+            let edit = p.hint1("hints.text_selected", ["Enter"])
+            return if e.scene.elements[i].auto_resize { [edit] } else { [edit, toggle_auto_resize] }
+        }
+    }
+    if e.state.cropping_element_id.is_some() { return [p.hint2("hints.leaveCropEditor", ["Enter"], ["Escape"])] }
+    if only is .Some(i) { if e.scene.elements[i].ty is .Image { return [p.hint1("hints.enterCropEditor", ["Enter"])] } }
+
+    if e.state.active_tool.ty is .Selection { p.selection_hints(e, selected) } else { [] }
+}
+
+priv fn Parts.resize_hint(p: Parts, e: editor.Editor, x: model.Element) -> str {
+    if x.is_linear() && x.points.len() == 2 { return p.hint1("hints.lockAngle", ["Shift"]) }
+    // The corners of a note keep its proportions unless Shift frees them; its edges are free as those of others.
+    let is_corner = if e.press is .Some(press) { press.resize.handle is .Some(.Nw | .Ne | .Sw | .Se) } else { false }
+    if x.ty is .StickyNote && is_corner { return p.hint2("hints.resizeStickyNote", ["Shift"], ["Alt"]) }
+    p.hint2(if x.ty is .Image { "hints.resizeImage" } else { "hints.resize" }, ["Shift"], ["Alt"])
+}
+
+/// What selecting has to say with these selected.
+priv fn Parts.selection_hints(p: Parts, e: editor.Editor, selected: [u64]) -> Vec<str> {
+    let s = e.state
+    let is_editing_line = if s.selected_linear_element is .Some(l) { l.is_editing } else { false }
+    if s.selection_element.is_some() && selected.is_empty() && s.editing_text_element.is_none() && !is_editing_line {
+        return [p.hint1("hints.deepBoxSelect", ["CtrlOrCmd"])]
+    }
+    if s.grid_mode_enabled && s.selected_elements_are_being_dragged { return [p.hint1("hints.disableSnapping", ["CtrlOrCmd"])] }
+    if selected.is_empty() {
+        return if p.device.is_phone() { [] } else { [p.hint2("hints.canvasPanning", [p.t("keys.mmb")], ["Space"])] }
+    }
+    if selected.len() != 1 { return [] }
+    let x = e.scene.elements[selected[0]]
+    if x.is_linear() { return [p.line_hint(e, x)] }
+    if s.new_element.is_some() || s.selected_elements_are_being_dragged || !x.is_text_bindable_container() { return [] }
+    let bind = p.hint1("hints.bindTextToElement", ["Enter"])
+    if x.is_flowchart_node() { [bind, p.hint1("hints.createFlowchart", ["CtrlOrCmd", "↑↓"])] } else { [bind] }
+}
+
+priv fn Parts.line_hint(p: Parts, e: editor.Editor, x: model.Element) -> str {
+    if e.state.selected_linear_element is .Some(l) {
+        let is_at_end = l.hover_point_index is .Some(at) && (at == 0 || at + 1 == x.points.len())
+        if x.ty is .Arrow && l.element_id == x.id && is_at_end { return p.t("hints.toggleArrowhead") }
+        if l.is_editing {
+            return if l.selected_points_indices.is_some() {
+                p.hint2("hints.lineEditor_pointSelected", ["Delete"], ["CtrlOrCmd", "D"])
+            } else {
+                p.hint2("hints.lineEditor_nothingSelected", ["Shift"], ["Alt"])
+            }
+        }
+    }
+    if x.ty is .Line { p.hint1("hints.lineEditor_line_info", ["Enter"]) } else { p.hint2("hints.lineEditor_info", ["CtrlOrCmd"], ["CtrlOrCmd", "Enter"]) }
+}
+
+/// The hints as one line: those that belong together lose their full stop and get a comma.
+priv fn joined(hints: [str]) -> str {
+    if hints.len() == 1 { return hints[0].clone() }
+    let out = ""
+    for h in hints {
+        if !out.is_empty() { out.push(", ") }
+        let end = h.trim()
+        if end.ends_with(".") { out.push(end[..end.len() - 1]) } else { out.push(end) }
+    }
+    out
+}
+
+/// The ink of what is only said in passing.
+fn faint_ink(t: widget.Theme) -> raster.Color { if t.is_dark { t.gray_60 } else { t.gray_40 } }
+
+fn describe_hint(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
+    if !e.state.show_hints { return }
+    let hints = p.hints(mut e)
+    if hints.is_empty() { return }
+    let words = joined(hints).replace("\n", " ")
+    let at = p.regions.toolbar
+    let ink = faint_ink(ui.theme)
+    let place = widget.Pin { l: at.x1, t: at.y2 + 8.0 }
+    let plain = words.replace("<kbd>", "").replace("</kbd>", "")
+    let line = widget.Box { key: "hint", role: .Status, name: plain, pin: .Some(place), w: .Px(at.x2 - at.x1), pad: widget.Pad.all(4.0), wrap: true, justify: .Center, style: .Some(widget.Style { base: widget.Look { ink } }) }
+    ui.row(line) { ui =>
+        let is_key = false
+        for part in words.replace("</kbd>", "<kbd>").split("<kbd>") {
+            if is_key {
+                let cap = widget.Style { base: widget.Look { border: ink }, radii: raster.Radii.all(4.0), border_width: 1.0 }
+                ui.row(pad: widget.Pad.xy(1.0, 0.0)) { ui =>
+                    ui.row(pad: widget.Pad.xy(4.0, 2.0), style: .Some(cap)) { ui => ui.text(part, size: 10.0, line: 13.0, family: MONOSPACE) }
+                }
+            } else {
+                // Each word by itself, so that long hints can break between any two.
+                for (from, to) in words_of_line(part) { ui.text(part[from..to], size: 12.0, line: 15.0, is_hidden: true) }
+            }
+            is_key = !is_key
+        }
+    }
+}
+
+/// The bundled family for `monospace`.
+const MONOSPACE: u32 = 3
+
+/// Where each word starts and ends, with the spaces after it.
+priv fn words_of_line(text: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    while from < text.len() {
+        let to = from
+        while to < text.len() && text.byte(to) != ' ' { to += 1 }
+        while to < text.len() && text.byte(to) == ' ' { to += 1 }
+        out.push((from, to))
+        from = to
+    }
+    out
+}

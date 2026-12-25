@@ -4,12 +4,15 @@
 import { readdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
-type Element = { depth: number; tag: string; cls?: string; role?: string; name?: string; text?: string; box: [number, number, number, number] };
+type Element = { depth: number; tag: string; cls?: string; role?: string; name?: string; text?: string; testid?: string; box: [number, number, number, number]; style: Record<string, string> };
 
 /** States whose dialogs and panels have tests of their own. */
 const elsewhere = /^(chart-paste|command-palette.*|export-image.*|help|library-.*|load-overwrite|mermaid|reset-confirm|search|toast|eyedropper)$/;
 /** Text of the drawing, and what is only there for screen readers. */
-const outside = /visually-hidden|excalidraw-textEditorContainer|excalidraw-wysiwyg|SVGLayer|frame-name/;
+const outside = /visually-hidden|excalidraw-textEditorContainer|excalidraw-wysiwyg|SVGLayer|frame-name|value-bubble|zero-label|encrypted-icon/;
+/** Controls that upstream leaves without a name of their own. */
+const nameless = ({ cls = "", testid }: Element) => (testid === "main-menu-trigger" ? "Menu" : cls.includes("disable-view-mode") ? "View mode" : undefined);
+const inside = ([x, y, w, h]: Element["box"], [px, py, pw, ph]: Element["box"]) => x >= px - 1 && y >= py - 1 && x + w <= px + pw + 1 && y + h <= py + ph + 1;
 
 const folder = resolve(process.argv[2] ?? "");
 const result: [string, number, number, [string, ...number[]][]][] = [];
@@ -19,19 +22,33 @@ for (const file of readdirSync(folder).filter((f) => f.endsWith(".json")).sort()
   const elements: Element[] = await Bun.file(join(folder, file)).json();
   const [, , width, height] = elements[0]!.box;
   const list: [string, ...number[]][] = [];
-  let skipped = Infinity;
-  for (const { depth, tag, cls, name, text, box } of elements) {
-    if (depth > skipped) continue;
-    skipped = Infinity;
-    if (cls && outside.test(cls)) {
-      skipped = depth;
+  let skipped: Element | undefined;
+  for (const [i, { depth, tag, cls, name, text, box, style }] of elements.entries()) {
+    // Parents without a box of their own are not in the capture, so depth alone does not tell.
+    if (skipped && depth > skipped.depth && (inside(box, skipped.box) || outside.test(skipped.cls ?? "") || skipped.style.opacity === "0")) continue;
+    skipped = undefined;
+    if ((cls && outside.test(cls)) || style.opacity === "0") {
+      skipped = elements[i];
       continue;
     }
-    const isControl = /^(button|a|input|textarea|select|label|li)$/.test(tag) && !!(name ?? text) && !/control-label/.test(cls ?? "");
-    const label = isControl ? (name ?? text) : text;
-    if (label && tag !== "h1" && tag !== "option") list.push([label, ...box]);
-    // What is written inside a control is a part of it.
-    if (isControl) skipped = depth;
+    const mayBeControl = (/^(button|a|input|textarea|select|label|li)$/.test(tag) && !/control-label/.test(cls ?? "")) || /eye-dropper-trigger/.test(cls ?? "");
+    if (mayBeControl) {
+      const end = elements.findIndex((e, j) => j > i && e.depth <= depth);
+      const words = elements.slice(i + 1, end < 0 ? undefined : end).map((e) => e.text);
+      const label = name ?? text ?? nameless(elements[i]!) ?? words.find(Boolean);
+      if (label) {
+        list.push([label, ...box]);
+        // What is written inside a control is a part of it.
+        skipped = elements[i];
+      }
+      continue;
+    }
+    // The words around keys are one line with them, and the title of a color repeats the name of its button.
+    const next = elements[i + 1];
+    if (!text || tag === "h1" || tag === "option" || (tag === "span" && next?.tag === "kbd") || (tag === "h3" && /color-picker/.test(next?.cls ?? ""))) continue;
+    const [l, t, r, b] = [style.paddingLeft, style.paddingTop, style.paddingRight, style.paddingBottom].map((v) => parseFloat(v ?? "0"));
+    const label = cls?.includes("center__heading") ? "welcome heading" : text;
+    list.push([label, box[0] + l!, box[1] + t!, box[2] - l! - r!, box[3] - t! - b!].map((v) => (typeof v === "number" ? Math.round(v * 100) / 100 : v)) as [string, ...number[]]);
   }
   result.push([state, width, height, list]);
 }
