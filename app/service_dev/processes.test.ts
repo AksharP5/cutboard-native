@@ -66,7 +66,7 @@ async function dial(where: string | number) {
   cleanups.push(() => { socket.destroy(); });
   const lines: string[] = [];
   const waiting: ((line: string) => void)[] = [];
-  let rest = "", closed = false;
+  let rest = "";
   socket.setEncoding("utf8");
   socket.on("data", (data: string) => {
     const parts = (rest + data).split("\n");
@@ -74,11 +74,10 @@ async function dial(where: string | number) {
     for (const line of parts) { const next = waiting.shift(); if (next) next(line); else lines.push(line); }
   });
   socket.on("error", () => {});
-  const ended = new Promise<void>(done => socket.on("close", () => { closed = true; done(); }));
   await new Promise<void>((done, fail) => { socket.once("connect", done); socket.once("error", fail); });
   const read = () => lines.length ? Promise.resolve(JSON.parse(lines.shift()!) as Reply) : new Promise<Reply>(done => waiting.push(line => done(JSON.parse(line))));
   const ask = (method: string, params: Json = {}) => { socket.write(`${JSON.stringify({ id: 1, method, params })}\n`); return read(); };
-  return { socket, read, ask, ended, isClosed: () => closed };
+  return { socket, read, ask };
 }
 
 describe.skipIf(!binary)("the program", () => {
@@ -253,10 +252,10 @@ describe.skipIf(!binary)("the program", () => {
     expect((await wire.ask("ping")).result.enginePid).toBe(host.enginePid);
     const long = await dial(host.socket);
     const chunk = "x".repeat(1024 * 1024);
-    for (let i = 0; i < 66 && !long.isClosed(); i++) if (!long.socket.write(chunk)) await new Promise<void>(done => { long.socket.once("drain", done); long.socket.once("close", () => done()); });
+    for (let i = 0; i < 70; i++) if (!long.socket.write(chunk)) await new Promise<void>(done => long.socket.once("drain", done));
+    long.socket.write("\n");
     expect((await long.read()).error.code).toBe("REQUEST_TOO_LARGE");
-    await long.ended;
-    expect((await wire.ask("ping")).result.enginePid).toBe(host.enginePid);
+    expect((await long.ask("ping")).result.enginePid).toBe(host.enginePid);
   }, 60_000);
 
   test("ending the process saves the drawing and leaves no socket; a killed one is replaced", async () => {

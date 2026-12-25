@@ -197,6 +197,8 @@ priv struct Visitor {
     /// It won't ask anything more.
     is_done: bool = false
     is_broken: bool = false
+    /// What comes until the next line end belongs to a request that was too long.
+    is_skipping: bool = false
     watched: std.sys.Interest = std.sys.Interest.of(.Readable)
 }
 
@@ -295,6 +297,16 @@ priv fn hear(mut v: Visitor, held: Option<std.os.Fd>, secret: Option<str>, door:
 
 priv fn read_lines(mut v: Visitor, secret: Option<str>, door: Door) {
     let from: u64 = 0
+    if v.is_skipping {
+        let .Some(n) = std.bytes.find_byte_opt(v.rx.view_of(), 10) else {
+            v.rx.clear()
+            v.seen = 0
+            return
+        }
+        v.is_skipping = false
+        v.seen = 0
+        from = n + 1
+    }
     while v.waiting < MAX_WAITING && !v.is_broken {
         let start = std.num.max(from, v.seen)
         let n = std.bytes.find_byte_opt(v.rx.view_range(start, v.rx.len()), 10) ?? {
@@ -302,8 +314,9 @@ priv fn read_lines(mut v: Visitor, secret: Option<str>, door: Door) {
             break
         }
         let line = v.rx.view_range(from, start + n)
-        if line.len() > MAX_REQUEST { refuse_long(mut v); break }
-        if !v.is_trusted {
+        if line.len() > MAX_REQUEST {
+            refuse_long(mut v)
+        } else if !v.is_trusted {
             // Anything else, such as the request of a web page, gets no answer at all.
             if secret is .Some(word) && is_same_secret(std.bytes.of_str(word), line) { v.is_trusted = true } else { v.is_broken = true }
         } else {
@@ -316,15 +329,17 @@ priv fn read_lines(mut v: Visitor, secret: Option<str>, door: Door) {
         v.rx.consume(from)
         v.seen = if v.seen > from { v.seen - from } else { 0 }
     }
-    if v.rx.len() > MAX_REQUEST && v.seen == v.rx.len() { refuse_long(mut v) }
+    if v.rx.len() > MAX_REQUEST && v.seen == v.rx.len() {
+        refuse_long(mut v)
+        v.is_skipping = true
+        v.rx.clear()
+        v.seen = 0
+    }
     if !v.is_trusted && v.rx.len() > 4096 { v.is_broken = true }
 }
 
 priv fn refuse_long(mut v: Visitor) {
     v.tx.push_str("{\"id\":null,\"error\":{\"code\":\"REQUEST_TOO_LARGE\",\"message\":\"Maximum request is $MAX_REQUEST bytes\"}}\n")
-    v.rx.clear()
-    v.seen = 0
-    v.is_done = true
 }
 
 priv fn is_same_secret(a: [u8], b: [u8]) -> bool {
