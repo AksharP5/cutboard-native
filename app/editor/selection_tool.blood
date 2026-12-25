@@ -8,7 +8,7 @@ namespace editor
 pub struct HandleHit { pub element: Option<u64>, pub handle: shape.TransformHandle }
 
 /// `handleSelectionOnPointerDown`. `true` when the press is completely handled.
-priv fn selection_pointer_down(mut e: Editor, mut p: Press, event: Pointer) -> bool {
+priv fn selection_pointer_down(mut e: Editor, mut p: Press, event: Pointer, was_selected: Set<str>) -> bool {
     if !model.is_selection_like_tool(e.state.active_tool.ty) { return false }
     if hit_edited_element(mut e, mut p) { return false }
     let selected = e.selection()
@@ -17,7 +17,6 @@ priv fn selection_pointer_down(mut e: Editor, mut p: Press, event: Pointer) -> b
         return false
     }
 
-    let was_selected = e.state.selected_element_ids.clone()
     let line: Option<str> = .None
     let is_editing_line = false
     if e.state.selected_linear_element is .Some(editor) {
@@ -60,7 +59,7 @@ priv fn selection_pointer_down(mut e: Editor, mut p: Press, event: Pointer) -> b
     if e.get_selection_cycle_target(event.mods, unlocked) is .Some(i) {
         // Selected on release, or duplicated by an alt-drag.
         p.hit.cycle_target = .Some(e.scene.elements[i].id.clone())
-        e.state.previous_selected_element_ids = move was_selected
+        e.state.previous_selected_element_ids = was_selected.clone()
         return false
     }
 
@@ -79,11 +78,11 @@ priv fn selection_pointer_down(mut e: Editor, mut p: Press, event: Pointer) -> b
             editor.is_editing = stays
             e.state.selected_linear_element = .Some(move editor)
         }
-        e.state.previous_selected_element_ids = move was_selected
+        e.state.previous_selected_element_ids = was_selected.clone()
         return false
     }
     let .Some(i) = hit else {
-        e.state.previous_selected_element_ids = move was_selected
+        e.state.previous_selected_element_ids = was_selected.clone()
         return false
     }
     let id = e.scene.elements[i].id.clone()
@@ -96,7 +95,7 @@ priv fn selection_pointer_down(mut e: Editor, mut p: Press, event: Pointer) -> b
             return false
         }
         if !was_hit_selected { p.hit.was_added_to_selection = true }
-        e.state.previous_selected_element_ids = move was_selected
+        e.state.previous_selected_element_ids = was_selected.clone()
         e.select([i], SelectOptions { deep: true })
         return false
     }
@@ -109,7 +108,7 @@ priv fn selection_pointer_down(mut e: Editor, mut p: Press, event: Pointer) -> b
             p.hit.was_added_to_selection = true
         }
     }
-    e.state.previous_selected_element_ids = move was_selected
+    e.state.previous_selected_element_ids = was_selected.clone()
     false
 }
 
@@ -120,7 +119,8 @@ priv fn grab_handle(mut e: Editor, mut p: Press, event: Pointer, selected: [u64]
     p.resize.handle = .Some(grabbed.handle)
     p.resize.is_resizing = true
     p.resize.offset = shape.get_resize_offset_xy(.Some(grabbed.handle), e.scene, selected, p.origin)
-    p.originals = .Some(shape.Originals.of(e.scene, selected))
+    // Undoing can leave another image being cropped than the one that is selected.
+    p.originals = .Some(if e.find(e.state.cropping_element_id) is .Some(i) { shape.Originals.of(e.scene, [i]) } else { shape.Originals.of(e.scene, selected) })
     if selected.len() == 1 {
         let x = e.scene.elements[selected[0]]
         if x.is_linear() && x.points.len() == 2 { p.resize.arrow_direction = shape.get_resize_arrow_direction(.Some(grabbed.handle), x) }
@@ -201,7 +201,8 @@ priv fn selection_pointer_up(mut e: Editor, p: Press, event: Pointer, was_resizi
         }
     }
 
-    if is_lasso || !is_click || was_resizing { return false }
+    // The move that pulls a new point out of a line is no drag yet, but no click either.
+    if is_lasso || !is_click || was_resizing || p.hit.pulled_midpoint { return false }
     if hit is .Some(i) { if e.scene.elements[i].is_elbow_arrow() { return false } }
     let hits_only_box = if hit is .Some(i) {
         let threshold = e.get_element_hit_threshold(i)

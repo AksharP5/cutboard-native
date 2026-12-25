@@ -1,0 +1,240 @@
+/// Tokens of C4 diagrams, with the quirks of the lexer that Mermaid's grammar compiles to. Port of Pele's `diagrams/c4/lexer.ts`.
+namespace mermaid
+
+/// The words that start a statement: the token's name, the group the statement belongs to, and what it makes.
+const C4_WORDS: [(str, str, str, str); 48] = [
+    ("C4Context", "C4_CONTEXT", "header", ""), ("C4Container", "C4_CONTAINER", "header", ""), ("C4Component", "C4_COMPONENT", "header", ""),
+    ("C4Dynamic", "C4_DYNAMIC", "header", ""), ("C4Deployment", "C4_DEPLOYMENT", "header", ""), ("Person", "PERSON", "system", "person"),
+    ("Person_Ext", "PERSON_EXT", "system", "external_person"), ("System", "SYSTEM", "system", "system"), ("SystemDb", "SYSTEM_DB", "system", "system_db"),
+    ("SystemQueue", "SYSTEM_QUEUE", "system", "system_queue"), ("System_Ext", "SYSTEM_EXT", "system", "external_system"),
+    ("SystemDb_Ext", "SYSTEM_EXT_DB", "system", "external_system_db"), ("SystemQueue_Ext", "SYSTEM_EXT_QUEUE", "system", "external_system_queue"),
+    ("Container", "CONTAINER", "container", "container"), ("ContainerDb", "CONTAINER_DB", "container", "container_db"),
+    ("ContainerQueue", "CONTAINER_QUEUE", "container", "container_queue"), ("Container_Ext", "CONTAINER_EXT", "container", "external_container"),
+    ("ContainerDb_Ext", "CONTAINER_EXT_DB", "container", "external_container_db"), ("ContainerQueue_Ext", "CONTAINER_EXT_QUEUE", "container", "external_container_queue"),
+    ("Component", "COMPONENT", "container", "component"), ("ComponentDb", "COMPONENT_DB", "container", "component_db"),
+    ("ComponentQueue", "COMPONENT_QUEUE", "container", "component_queue"), ("Component_Ext", "COMPONENT_EXT", "container", "external_component"),
+    ("ComponentDb_Ext", "COMPONENT_EXT_DB", "container", "external_component_db"), ("ComponentQueue_Ext", "COMPONENT_EXT_QUEUE", "container", "external_component_queue"),
+    ("Enterprise_Boundary", "ENTERPRISE_BOUNDARY", "boundary", "ENTERPRISE"), ("System_Boundary", "SYSTEM_BOUNDARY", "boundary", "SYSTEM"),
+    ("Boundary", "BOUNDARY", "boundary", ""), ("Container_Boundary", "CONTAINER_BOUNDARY", "boundary", "CONTAINER"), ("Deployment_Node", "NODE", "node", "node"),
+    ("Node", "NODE", "node", "node"), ("Node_L", "NODE_L", "node", "nodeL"), ("Node_R", "NODE_R", "node", "nodeR"), ("Rel", "REL", "rel", "rel"),
+    ("BiRel", "BIREL", "rel", "birel"), ("Rel_Up", "REL_U", "rel", "rel"), ("Rel_U", "REL_U", "rel", "rel"), ("Rel_Down", "REL_D", "rel", "rel"),
+    ("Rel_D", "REL_D", "rel", "rel"), ("Rel_Left", "REL_L", "rel", "rel"), ("Rel_L", "REL_L", "rel", "rel"), ("Rel_Right", "REL_R", "rel", "rel"),
+    ("Rel_R", "REL_R", "rel", "rel"), ("Rel_Back", "REL_B", "rel", "rel_b"),
+    ("RelIndex", "REL_INDEX", "rel", "index"), ("UpdateElementStyle", "UPDATE_EL_STYLE", "style", "element"),
+    ("UpdateRelStyle", "UPDATE_REL_STYLE", "style", "rel"), ("UpdateLayoutConfig", "UPDATE_LAYOUT_CONFIG", "style", "layout")
+]
+
+/// The token, group and product of a word, or empty texts.
+priv fn c4_word(word: str) -> (str, str, str) {
+    for (text, token, group, made) in C4_WORDS { if text == word { return (token.clone(), group.clone(), made.clone()) } }
+    ("", "", "")
+}
+
+/// The next line break of those that `.` in a pattern stops at.
+priv fn c4_line_end(src: str, from: u64) -> u64 {
+    let q = from
+    while q < src.len() {
+        let c = at(src, q)
+        if c == '\n' || c == '\r' || c == 0xe2 && at(src, q + 1) == 0x80 && at(src, q + 2) is 0xa8 | 0xa9 { return q }
+        q += 1
+    }
+    q
+}
+
+/// `word\s[^#\n;]+`
+fn MarkScan.c4_line(mut l: MarkScan, word: str) -> bool {
+    let from = l.p + word.len()
+    if !starts_at(l.src, word, l.p) || !is_space(l.src, from) { return false }
+    from += space_len(l.src, from)
+    let q = from
+    while q < l.src.len() && !(at(l.src, q) is '#' | '\n' | ';') { q += 1 }
+    if q == from { return false }
+    l.emit(word, q)
+    true
+}
+
+struct C4Lexer {
+    scan: MarkScan
+    /// A line that has no direction statement in it ends here.
+    checked: u64 = 0
+    directions: Vec<Rx>
+    bare_title: Rx
+}
+
+/// A direction may be anywhere in a line, and takes everything before it.
+fn C4Lexer.direction(mut x: C4Lexer) -> bool {
+    let p = x.scan.p
+    if p < x.checked { return false }
+    let end = c4_line_end(x.scan.src, p)
+    x.checked = end
+    if !x.scan.src[p..end].contains("direction") { return false }
+    for i in 0..4 {
+        let e = x.directions[i].end_at(x.scan.src, p)
+        if e < 0 { continue }
+        x.scan.emit(match i {
+            0 => "direction_tb"
+            1 => "direction_bt"
+            2 => "direction_rl"
+            _ => "direction_lr"
+        }, e.to_u64())
+        return true
+    }
+    false
+}
+
+/// A statement's start; false when no rule applies.
+fn MarkScan.c4_start(mut l: MarkScan) -> bool {
+    if l.c4_line("title") || l.c4_line("accDescription") { return true }
+    let src = l.src.clone()
+    let descr = starts_at(src, "accDescr", l.p)
+    if descr || starts_at(src, "accTitle", l.p) {
+        let q = skip_space(src, l.p + 8)
+        if at(src, q) == ':' {
+            l.state = if descr { "acc_descr_value" } else { "acc_title_value" }
+            l.emit(if descr { "acc_descr" } else { "acc_title" }, skip_space(src, q + 1))
+            return true
+        }
+        if at(src, q) == '{' && descr {
+            l.p = skip_space(src, q + 1)
+            l.state = "acc_descr_multiline_value"
+            return true
+        }
+    }
+    if starts_at(src, "%%", l.p) {
+        let q = index_or_end(src, "\n", l.p + 2)
+        while at(src, q) is '\n' | '\r' { q += 1 }
+        l.p = q
+        return true
+    }
+    if is_space(src, l.p) {
+        let q = skip_space(src, l.p)
+        let last = q
+        while last > l.p && at(src, last - 1) != '\n' { last -= 1 }
+        if last > l.p { l.emit("NEWLINE", last) } else { l.p = q }
+        return true
+    }
+    if l.byte() is '{' | '}' {
+        l.emit(if l.byte() == '{' { "LBRACE" } else { "RBRACE" }, l.p + 1)
+        return true
+    }
+    let q = skip_word(src, l.p)
+    if q - l.p > 19 { return false }
+    let (token, group, _) = c4_word(src[l.p..q])
+    if token.is_empty() { return false }
+    if group != "header" { l.state = "struct" }
+    l.emit(token, q)
+    true
+}
+
+/// What stands inside the brackets of a statement.
+fn MarkScan.c4_attribute(mut l: MarkScan) {
+    let c = l.byte()
+    if c == ')' {
+        l.p += 1
+        l.state = ""
+        return
+    }
+    if c == ',' {
+        if l.byte(1) == ',' { l.emit("ATTRIBUTE_EMPTY", l.p + 2) } else { l.p += 1 }
+        return
+    }
+    let q = l.p
+    while at(l.src, q) == ' ' { q += 1 }
+    if at(l.src, q) == '"' {
+        if at(l.src, q + 1) == '"' {
+            l.emit("ATTRIBUTE_EMPTY", q + 2)
+        } else {
+            l.p = q + 1
+            l.state = "string"
+        }
+    } else if at(l.src, q) == '$' {
+        l.p = q + 1
+        l.state = "key"
+    } else {
+        // An unquoted value runs to the next comma, through closing brackets and line breaks.
+        l.emit_until("STR", ",")
+    }
+}
+
+/// One step in the state the lexer is in; false when no rule applies.
+fn C4Lexer.step(mut x: C4Lexer) -> bool {
+    if x.scan.state != "" { return x.scan.c4_step() }
+    if x.scan.done() {
+        x.scan.emit("EOF", x.scan.p)
+        return true
+    }
+    if x.direction() { return true }
+    let e = x.bare_title.end_at(x.scan.src, x.scan.p)
+    if e < 0 { return x.scan.c4_start() }
+    x.scan.p = e.to_u64()
+    true
+}
+
+/// A step in any state but the first.
+fn MarkScan.c4_step(mut l: MarkScan) -> bool {
+    let c = l.byte()
+    match l.state {
+        "struct" => {
+            if l.done() {
+                l.emit("EOF_IN_STRUCT", l.p)
+            } else if c == '(' {
+                let q = l.p + 1
+                while at(l.src, q) == ' ' { q += 1 }
+                if at(l.src, q) == ',' { l.emit("ATTRIBUTE_EMPTY", q + 1) } else { l.p += 1 }
+                l.state = "attribute"
+            } else if c == ')' {
+                l.p += 1
+                l.state = ""
+            } else {
+                return false
+            }
+        }
+        "attribute" => if !l.done() { l.c4_attribute() }
+        "string" | "value" => {
+            if c == '"' {
+                l.p += 1
+                l.state = "attribute"
+            } else if l.state == "string" || !l.done() {
+                l.emit_until(if l.state == "string" { "STR" } else { "STR_VALUE" }, "\"")
+            }
+        }
+        "key" => {
+            l.emit_until("STR_KEY", "=")
+            l.state = "after_key"
+        }
+        "after_key" => if !l.done() {
+            let q = l.p + 1
+            while at(l.src, q) == ' ' { q += 1 }
+            if c != '=' || at(l.src, q) != '"' { return false }
+            l.p = q + 1
+            l.state = "value"
+        }
+        "acc_descr_multiline_value" => {
+            if c == '}' {
+                l.p += 1
+                l.state = ""
+            } else {
+                l.emit_until("acc_descr_multiline_value", "}")
+            }
+        }
+        name => {
+            l.emit_until(name.clone(), "\n")
+            l.state = ""
+        }
+    }
+    true
+}
+
+priv fn read_c4_marks(src: str) -> Vec<Mark> {
+    let directions: Vec<Rx> = []
+    for way in ["TB", "BT", "RL", "LR"] { directions.push(rx("[^\\n\\r\\u2028\\u2029]*direction\\s+$way[^\\n]*")) }
+    let x = C4Lexer { scan: MarkScan.of(src), directions, bare_title: rx("title[^\\S\\r\\n]*(?=[\\r\\n]|$$)\\s*") }
+    loop {
+        // The end is noted one step before it is reported, so a rule that matches nothing gets one last turn.
+        let last = x.scan.done()
+        if !x.step() { return x.scan.fail_here() }
+        if last { break }
+    }
+    x.scan.emit("$$end", x.scan.p)
+    x.scan.out
+}
