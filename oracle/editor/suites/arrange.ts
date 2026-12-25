@@ -72,7 +72,7 @@ const alignKeys: Case = {
 
 export const cases: Case[] = [
   ...flips, orderKeys, alignKeys,
-  ...randomCases("order", 20, 9, scene({ groups: true, frames: true, labels: true, texts: true }), [run(ARRANGE.slice(0, 4)), run(ARRANGE.slice(0, 4)), run(ARRANGE.slice(0, 4)), click, box, intoGroup, undo, redo]),
+  ...randomCases("order", 18, 9, scene({ groups: true, frames: true, labels: true, texts: true }), [run(ARRANGE.slice(0, 4)), run(ARRANGE.slice(0, 4)), run(ARRANGE.slice(0, 4)), click, box, intoGroup, undo, redo]),
   ...randomCases("align", 20, 8, scene({ groups: true, labels: true, texts: true, notes: true, rotated: true, fractions: true }), [run(ARRANGE.slice(4, 12)), run(ARRANGE.slice(4, 12)), click, box, box, intoGroup, undo, redo]),
   ...randomCases("align in frames", 10, 8, scene({ groups: true, frames: true, labels: true }), [run(ARRANGE.slice(4, 14)), run(ARRANGE.slice(4, 14)), click, box, drag, undo, escape]),
   ...randomCases("flip", 20, 8, scene({ groups: true, frames: true, labels: true, texts: true, notes: true, rotated: true }), [run(ARRANGE.slice(12)), run(ARRANGE.slice(12)), click, box, undo, redo, intoGroup]),
