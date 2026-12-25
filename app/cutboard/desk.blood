@@ -48,6 +48,8 @@ pub linear struct Desk {
     library_stamp: str
     /// The export that the person stopped last, for the worker that draws it.
     stopped_export: u32
+    /// Events that wait for the fonts of a text that came in.
+    held: Vec<editor.Event>
     is_closing: bool
 }
 
@@ -92,7 +94,7 @@ pub fn Desk.open(move window: platform.Window, move settings: Settings, places: 
         window: move window, editor: move e, chrome: move interface, cursor: .Auto, is_typing: false, images: render.ImageCache.new(), view: move view, pages: move pages
         time, buttons: 0, title: "", dialogs: [], folder: platform.documents_dir() ?? "", cursors: Cursors {}, jobs: []
         settings: move settings, size: geo.Size { width: size.width, height: size.height }
-        host: move host, due: .None, drawing: 0, arrival: .None, asking: .None, given_up: .None, plan: .None, changed_file: .None, trouble: "", language, library_stamp: "", stopped_export: 0, is_closing: false
+        host: move host, due: .None, drawing: 0, arrival: .None, asking: .None, given_up: .None, plan: .None, changed_file: .None, trouble: "", language, library_stamp: "", stopped_export: 0, held: [], is_closing: false
     }
     desk.set_time_zone()
     desk
@@ -227,6 +229,10 @@ pub fn Desk.handle(mut d: Desk, mut app: platform.App, move event: platform.Even
 }
 
 pub fn Desk.send(mut d: Desk, mut app: platform.App, move event: editor.Event) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, platform.Sdl, web.Native } {
+    if d.editor.waits_for_fonts(event) || !d.held.is_empty() {
+        d.held.push(move event)
+        return
+    }
     let asked = d.chrome.handle(mut d.editor, move event, d.time.now())
     for request in move asked { d.fulfil(mut app, move request) }
 }

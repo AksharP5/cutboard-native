@@ -94,7 +94,7 @@ fn Session.save(mut s: Session, mut e: editor.Editor, given: Option<str>, force:
 }
 
 /// `discard_changes`: the drawing as its file has it, with a history that starts anew.
-pub fn Session.reload(mut s: Session, mut e: editor.Editor, now: f64) needs { std.sys.Fs } fails { Failure } {
+pub fn Session.reload(mut s: Session, mut e: editor.Editor, now: f64) needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
     let path = s.file.path.clone()
     let read = if path is .Some(at) { read_drawing(s.places, at, false)? } else { ReadDrawing { document: model.Document {}, file: DrawingFile {} } }
     if path is .Some(at) { let _ = try std.sys.Fs.remove(s.places.journal(at)) }
@@ -103,11 +103,19 @@ pub fn Session.reload(mut s: Session, mut e: editor.Editor, now: f64) needs { st
     let saves_itself = s.file.saves_itself
     s.file = move file
     s.file.saves_itself = saves_itself
+    s.find_note_fonts(mut e, document)
     show_document(mut e, move document)
     s.settle(mut e, now)
     let text = s.file.text(e)
     s.file.is_saved_now(e, text)
     let _ = s.observe(e)
+}
+
+/// Loading measures nothing but sticky notes, whose labels are fitted again.
+fn Session.find_note_fonts(mut s: Session, mut e: editor.Editor, document: model.Document) needs { std.sys.Fs, std.tasks.Tasks } {
+    if !document.elements.any({ x => x.ty is .StickyNote }) { return }
+    for x in document.elements { let _ = e.fonts.look_for(x.original_text) }
+    s.load_fonts(mut e)
 }
 
 fn Session.forget_everything(mut s: Session) {
@@ -151,7 +159,8 @@ fn show_document(mut e: editor.Editor, move document: model.Document) {
 const RESTORING: model.RestoreOptions = model.RestoreOptions { repair_bindings: true, delete_invisible_elements: true }
 
 /// `import_file`: the elements of the document take the place of those that are there, as one undo step.
-fn Session.replace_drawing(mut s: Session, mut e: editor.Editor, move document: model.Document, now: f64) -> u64 {
+fn Session.replace_drawing(mut s: Session, mut e: editor.Editor, move document: model.Document, now: f64) -> u64 needs { std.sys.Fs, std.tasks.Tasks } {
+    s.find_note_fonts(mut e, document)
     let env = std.mem.replace(mut e.scene.env, model.Env.for_tests(1))
     let elements = shape.restore_elements(std.mem.take(mut document.elements), model.Scene.new([]), RESTORING, mut env, mut e.fonts)
     e.scene.env = move env

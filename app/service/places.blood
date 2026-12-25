@@ -13,21 +13,31 @@ pub struct Places {
     /// What the version of Cutboard before this one kept. Only ever read.
     pub old_data: str
     pub old_state: str
+    /// The folders with fonts, and the file that remembers which font has which characters.
+    pub fonts: Vec<str> = []
+    pub font_index: str
 }
 
 /// The folders that the system sets aside, or those that `CUTBOARD_HOME` names.
 pub fn Places.find() -> Places needs { std.sys.Env, std.sys.Fs } {
-    if env_path("CUTBOARD_HOME") is .Some(home) { return Places.inside(home) }
+    let fonts = typeface.font_directories()
+    if env_path("CUTBOARD_HOME") is .Some(home) { return Places { fonts, ..Places.inside(home) } }
     let home = env_path(if std.os.target() is .Windows { "USERPROFILE" } else { "HOME" }) ?? "."
     match std.os.target() {
         .Windows => {
             let local = env_path("LOCALAPPDATA") ?? join(join(home, "AppData"), "Local")
             let base = join(local, "Cutboard")
-            Places { data: base.clone(), state: base.clone(), runtime: join(base, "run"), old_data: join(home, ".local/share/cutboard-native"), old_state: join(home, ".local/state/cutboard-native") }
+            Places {
+                data: base.clone(), state: base.clone(), runtime: join(base, "run"), old_data: join(home, ".local/share/cutboard-native")
+                old_state: join(home, ".local/state/cutboard-native"), fonts, font_index: join(base, "cache/fonts")
+            }
         }
         .MacOs => {
             let base = join(home, "Library/Application Support/Cutboard")
-            Places { data: base.clone(), state: base.clone(), runtime: join(base, "run"), old_data: join(home, ".local/share/cutboard-native"), old_state: join(home, ".local/state/cutboard-native") }
+            Places {
+                data: base.clone(), state: base.clone(), runtime: join(base, "run"), old_data: join(home, ".local/share/cutboard-native")
+                old_state: join(home, ".local/state/cutboard-native"), fonts, font_index: join(home, "Library/Caches/Cutboard/fonts")
+            }
         }
         _ => {
             let share = env_path("XDG_DATA_HOME") ?? join(home, ".local/share")
@@ -35,15 +45,25 @@ pub fn Places.find() -> Places needs { std.sys.Env, std.sys.Fs } {
             // Not in `XDG_RUNTIME_DIR` or anything else that some processes are told and others aren't: agents often
             // start an MCP server with little more than `HOME`, and snaps get a runtime folder of their own.
             let runtime = join(home, ".local/state/cutboard/run")
-            Places { data: join(share, "cutboard"), state: join(state, "cutboard"), runtime, old_data: join(share, "cutboard-native"), old_state: join(state, "cutboard-native") }
+            let cache = env_path("XDG_CACHE_HOME") ?? join(home, ".cache")
+            Places {
+                data: join(share, "cutboard"), state: join(state, "cutboard"), runtime, old_data: join(share, "cutboard-native")
+                old_state: join(state, "cutboard-native"), fonts, font_index: join(cache, "cutboard/fonts")
+            }
         }
     }
 }
 
-/// Everything inside one folder.
+/// Everything inside one folder, and no fonts.
 pub fn Places.inside(home: str) -> Places {
-    Places { data: join(home, "data"), state: join(home, "state"), runtime: join(home, "run"), old_data: join(home, "old"), old_state: join(home, "old-state") }
+    Places {
+        data: join(home, "data"), state: join(home, "state"), runtime: join(home, "run"), old_data: join(home, "old"), old_state: join(home, "old-state")
+        font_index: join(home, "cache/fonts")
+    }
 }
+
+/// Finds installed fonts for characters that the bundled ones lack.
+pub fn Places.font_finder(p: Places) -> typeface.FontFinder { typeface.FontFinder.new(p.fonts.clone(), .Some(p.font_index.clone())) }
 
 /// The drawing that is open when no other was asked for.
 pub fn Places.untitled(p: Places) -> str { join(p.data, "Untitled.excalidraw") }
