@@ -1,0 +1,94 @@
+/// The interface around the drawing. The window keeps one `Chrome` next to its `Editor` and
+///
+/// - hands every input event to `Chrome.handle`, which gives it to the interface or the canvas;
+/// - calls `Chrome.frame` before it paints, and again when `next_wake` is due;
+/// - paints the canvas, then `Chrome.paint` over it, where `take_damage` or the canvas changed;
+/// - does what the returned requests ask, and answers the numbered ones with `Event.Reply` through `handle`.
+///
+/// `describe.blood` says what is where; each part is in a file of its own.
+namespace chrome
+
+pub linear struct Chrome {
+    pub ui: widget.Ui
+    pub parts: Parts
+    /// Measures the interface's text. The editor has its own.
+    pub fonts: typeface.Fonts
+    /// The whole display in logical pixels, when it is larger than the window: large screens get larger buttons.
+    pub display_width: f64
+    /// The size and density of the window.
+    priv screen: widget.Screen
+    /// The editor changed since the interface was described.
+    priv is_behind: bool
+}
+
+pub fn Chrome.new(move fonts: typeface.Fonts) -> Chrome {
+    Chrome { ui: widget.Ui.new(), parts: Parts {}, fonts: move fonts, display_width: 0.0, screen: widget.Screen { w: 0.0, h: 0.0 }, is_behind: true }
+}
+
+/// Gives back the fonts, which have to be closed.
+pub fn Chrome.close(move c: Chrome) -> typeface.Fonts {
+    let Chrome { fonts, .. } = move c
+    fonts
+}
+
+/// The window has this size now. The canvas is all of it, under the interface.
+pub fn Chrome.resize(mut c: Chrome, mut e: editor.Editor, screen: widget.Screen, now: f64) -> Vec<editor.Request> {
+    c.screen = screen
+    c.is_behind = true
+    c.parts.now = now
+    let asked = e.handle(.Resize { left: 0.0, top: 0.0, width: screen.w, height: screen.h }, now)
+    c.keep(move asked)
+    std.mem.take(mut c.parts.requests)
+}
+
+/// Has the interface described again, for changes of the editor that did not come through `handle`.
+pub fn Chrome.invalidate(mut c: Chrome) { c.is_behind = true }
+
+/// Whether `frame` has anything to do.
+pub fn Chrome.is_stale(c: Chrome) -> bool { c.is_behind || c.ui.is_stale() }
+
+/// Brings the interface up to date with the editor and the time. Afterwards `take_damage` tells what to paint again.
+pub fn Chrome.frame(mut c: Chrome, mut e: editor.Editor, now: f64) -> Vec<editor.Request> {
+    c.parts.now = now
+    let _ = c.ui.advance(now)
+    if c.is_stale() { c.describe(mut e) }
+    std.mem.take(mut c.parts.requests)
+}
+
+/// When `frame` has something to do by itself: a tooltip, an animation, a toast that leaves.
+pub fn Chrome.next_wake(c: Chrome) -> Option<f64> { if c.is_stale() { .Some(c.parts.now) } else { c.ui.next_wake() } }
+
+pub fn Chrome.take_damage(mut c: Chrome) -> Vec<geo.Bounds> { c.ui.take_damage() }
+
+pub fn Chrome.paint(mut c: Chrome, mut list: raster.List, area: geo.Bounds, lists: raster.ListStore) { c.ui.paint(mut list, area, lists) }
+
+/// The cursor over the interface; `.None` where the editor's shows.
+pub fn Chrome.cursor(c: Chrome) -> Option<widget.Cursor> { c.ui.cursor() }
+
+fn Chrome.describe(mut c: Chrome, mut e: editor.Editor) {
+    c.is_behind = false
+    c.parts.follow_theme(mut e)
+    c.set_device(mut e)
+    c.ui.invalidate()
+    draw_frame(mut c.ui, mut c.parts, mut c.fonts, mut e, c.screen)
+    c.keep_widget_requests(mut e)
+    let asked = std.mem.take(mut c.parts.requests)
+    c.keep(move asked)
+    c.parts.has_drawn = true
+    if e.state.zen_mode_enabled { c.parts.was_zen = true }
+    e.ui.insets = c.parts.regions.insets(c.ui.is_rtl)
+}
+
+priv fn draw_frame(mut ui: widget.Ui, mut p: Parts, mut fonts: typeface.Fonts, mut e: editor.Editor, screen: widget.Screen) {
+    let now = p.now
+    ui.frame(screen, now, mut fonts) { ui => describe_all(mut p, mut e, mut ui) }
+}
+
+priv fn Chrome.set_device(mut c: Chrome, mut e: editor.Editor) {
+    c.parts.device = Device.of(c.screen.w, c.screen.h, c.parts.prefers_compact)
+    e.ui.form_factor = c.parts.device.form_factor
+    c.ui.theme = widget.Theme.of(e.state.theme is .Dark)
+    c.ui.metrics = widget.Metrics.of(geo.js.max(c.display_width, c.screen.w), c.parts.device.is_phone())
+    c.ui.is_rtl = c.parts.lang.is_rtl()
+    c.ui.keys = if editor.IS_DARWIN { .Mac } else { .Pc }
+}

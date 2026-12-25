@@ -1,0 +1,89 @@
+/// Where the regions of the interface are. Port of `.exc-regions` in `css/styles.scss`, `hooks/useToolbarFolding.ts`
+/// and `getOffsets` of `components/App.viewport.ts`.
+namespace chrome
+
+/// Everything is measured from the side where reading starts, so right to left only mirrors it.
+@derive(Copy, Eq, Show)
+pub struct Regions {
+    /// The rectangle the regions share, inside the margin of the window and beside a docked sidebar.
+    pub area: geo.Bounds = geo.Bounds {}
+    /// The island with the tools, without the hint below it.
+    pub toolbar: geo.Bounds = geo.Bounds {}
+    /// How many tools moved from the toolbar into its menu.
+    pub folded: u64 = 0
+    /// What hangs below the top corners, the styles panel and the stats, may take this stretch.
+    pub side_top: f64 = 0.0
+    pub side_bottom: f64 = 0.0
+    /// The top of the footer.
+    pub footer: f64 = 0.0
+    /// What covers the canvas on each side, for fitting the drawing into the rest.
+    pub covered: geo.Bounds = geo.Bounds {}
+}
+
+/// The tools that may leave the toolbar, in its order, and which goes first: the lowest number, and of equals the last.
+priv const FOLDABLE: [model.ToolType; 9] = [.Rectangle, .Diamond, .Ellipse, .Arrow, .Line, .Freedraw, .Text, .StickyNote, .Eraser]
+priv const KEEP: [u32; 9] = [4, 0, 2, 4, 1, 3, 4, 2, 3]
+
+/// `getFoldedTools`: whether the tool at `i` of `FOLDABLE` is among the first `count` to go.
+priv fn is_among_first(i: u64, count: u64) -> bool {
+    let before: u64 = 0
+    for k in 0..FOLDABLE.len() { if KEEP[k] < KEEP[i] || KEEP[k] == KEEP[i] && k > i { before += 1 } }
+    before < count
+}
+
+pub fn Regions.is_folded(r: Regions, tool: model.ToolType) -> bool {
+    for i in 0..FOLDABLE.len() { if FOLDABLE[i] == tool { return is_among_first(i, r.folded) } }
+    false
+}
+
+/// The tools in the menu of the toolbar for want of room.
+pub fn Regions.folded_tools(r: Regions) -> Vec<model.ToolType> { [FOLDABLE[i] for i in 0..FOLDABLE.len() if is_among_first(i, r.folded)] }
+
+/// What decides where the regions go.
+@derive(Copy)
+pub struct RegionInput {
+    pub screen: widget.Screen
+    pub metrics: widget.Metrics
+    pub device: Device
+    /// The width a docked sidebar takes, 0 without one.
+    pub sidebar: f64 = 0.0
+    pub has_toolbar: bool = true
+    pub has_pen_button: bool = false
+    pub has_minimap: bool = false
+}
+
+priv const MINIMAP_HEIGHT: f64 = 140.0
+priv const MINIMAP_GAP: f64 = 12.0
+
+pub fn Regions.of(i: RegionInput) -> Regions {
+    let margin = i.metrics.margin
+    let area = geo.Bounds { x1: margin, y1: margin, x2: i.screen.w - i.sidebar - (if i.sidebar > 0.0 { margin + 8.0 } else { margin }), y2: i.screen.h - margin }
+    let corner = i.metrics.large_button
+    let is_compact = i.device.is_compact()
+    let footer = area.y2 - corner
+    let r = Regions { area, footer, side_top: area.y1 + corner + (if is_compact { 16.0 } else { 24.0 }), side_bottom: footer - margin_below(i) }
+    if !i.has_toolbar { return r }
+    let gap = if is_compact { 2.0 } else { 4.0 }
+    let step = corner + gap
+    let full = 8.0 + corner + gap + 1.0 + 4.0 + gap + 11.0 * step + 4.0 + 1.0 + gap + corner
+    if i.has_pen_button && !is_compact { full += step }
+    let least = full - FOLDABLE.len().to_f64() * step
+    let between = if i.screen.w >= 1536.0 { 48.0 } else { 16.0 }
+    let room = area.x2 - area.x1 - 2.0 * between
+    // The corners keep the width of their button; the rest is the toolbar's as long as it needs it.
+    let track = geo.clamp(room - 2.0 * corner, least, full)
+    let side = geo.js.max((room - track) / 2.0, corner)
+    r.folded = geo.clamp(((full - track - 0.5) / step).ceil(), 0.0, FOLDABLE.len().to_f64()).to_u64()
+    let w = full - r.folded.to_f64() * step
+    let x = area.x1 + side + between + (track - w) / 2.0
+    r.toolbar = geo.Bounds { x1: x, y1: area.y1, x2: x + w, y2: area.y1 + corner + 8.0 }
+    r
+}
+
+priv fn margin_below(i: RegionInput) -> f64 { if i.has_minimap { 16.0 + MINIMAP_HEIGHT + MINIMAP_GAP } else { 16.0 } }
+
+/// What covers each side of the canvas, on the screen as it is seen.
+pub fn Regions.insets(r: Regions, is_rtl: bool) -> model.Offsets {
+    let c = r.covered
+    if is_rtl { model.Offsets { top: c.y1, right: c.x1, bottom: c.y2, left: c.x2 } } else { model.Offsets { top: c.y1, right: c.x2, bottom: c.y2, left: c.x1 } }
+}

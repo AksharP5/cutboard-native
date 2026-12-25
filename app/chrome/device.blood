@@ -1,0 +1,43 @@
+/// The kind of screen, and which layout it gets. Port of `common/src/editorInterface.ts`.
+namespace chrome
+
+@derive(Copy, Eq, Show) pub enum StylesPanel { Full, Compact, Mobile }
+
+@derive(Copy, Eq, Show)
+pub struct Device {
+    pub form_factor: editor.FormFactor = .Desktop
+    pub styles_panel: StylesPanel = .Full
+    /// Wide enough for the sidebar to stand beside the canvas.
+    pub can_fit_sidebar: bool = true
+    pub is_landscape: bool = true
+}
+
+priv const MAX_MOBILE: f64 = 599.0
+priv const MAX_WIDTH_LANDSCAPE: f64 = 1000.0
+priv const MAX_HEIGHT_LANDSCAPE: f64 = 500.0
+priv const MAX_TABLET: f64 = 1180.0
+priv const RIGHT_SIDEBAR_MIN_WIDTH: f64 = 1229.0
+
+/// `getFormFactor`.
+pub fn form_factor_of(w: f64, h: f64) -> editor.FormFactor {
+    if w <= MAX_MOBILE || h < MAX_HEIGHT_LANDSCAPE && w < MAX_WIDTH_LANDSCAPE { return .Phone }
+    if geo.js.min(w, h) > MAX_MOBILE && geo.js.max(w, h) <= MAX_TABLET { .Tablet } else { .Desktop }
+}
+
+/// `refreshEditorInterface` and `deriveStylesPanelMode`. `prefers_compact` is the `desktopUIMode` that was chosen.
+pub fn Device.of(w: f64, h: f64, prefers_compact: bool) -> Device {
+    let form_factor = form_factor_of(w, h)
+    Device {
+        form_factor
+        styles_panel: match form_factor {
+            .Phone => .Mobile
+            .Tablet => .Compact
+            .Desktop => if prefers_compact { .Compact } else { .Full }
+        }
+        can_fit_sidebar: w > RIGHT_SIDEBAR_MIN_WIDTH
+        is_landscape: w > h
+    }
+}
+
+pub fn Device.is_phone(d: Device) -> bool { d.form_factor is .Phone }
+pub fn Device.is_compact(d: Device) -> bool { d.styles_panel is .Compact }

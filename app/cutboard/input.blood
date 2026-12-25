@@ -1,0 +1,56 @@
+/// Input as the editor takes it. Both sides name things as browsers do.
+namespace cutboard
+
+pub fn mods_of(m: platform.Mods) -> editor.Mods { editor.Mods { shift: m.shift, ctrl: m.ctrl, alt: m.alt, meta: m.meta } }
+
+priv fn phase_of(p: platform.Phase) -> editor.Phase {
+    match p {
+        .Down => .Down
+        .Move => .Move
+        .Up => .Up
+        .Cancel => .Cancel
+    }
+}
+
+/// `.None` for a button that browsers don't report either.
+priv fn button_of(b: platform.Button) -> Option<editor.Button> {
+    match b {
+        .Left => .Some(.Left)
+        .Middle => .Some(.Middle)
+        .Right => .Some(.Right)
+        .Back => .Some(.Back)
+        .Forward => .Some(.Forward)
+        .Eraser => .Some(.Eraser)
+        .Other(_) => .None
+    }
+}
+
+priv fn device_of(d: platform.Device) -> model.PointerType {
+    match d {
+        .Mouse => .Mouse
+        .Touch => .Touch
+        .Pen => .Pen
+    }
+}
+
+/// `samples` are the motions folded into it.
+pub fn pointer_of(p: platform.Pointer, samples: [platform.Sample]) -> Option<editor.Pointer> {
+    let .Some(button) = button_of(p.button) else { return .None }
+    .Some(editor.Pointer {
+        phase: phase_of(p.phase), device: device_of(p.device), id: p.id, x: p.x, y: p.y, button, buttons: p.buttons, clicks: p.clicks
+        pressure: p.pressure, mods: mods_of(p.mods)
+        samples: if p.phase is .Move && samples.len() > 1 { [editor.Sample { x: s.x, y: s.y, pressure: s.pressure } for s in samples] } else { [] }
+    })
+}
+
+pub fn wheel_of(w: platform.Wheel, buttons: u32) -> editor.Wheel {
+    editor.Wheel { x: w.x, y: w.y, dx: w.dx, dy: w.dy, buttons, mods: mods_of(w.mods) }
+}
+
+pub fn pinch_of(p: platform.Pinch) -> editor.Pinch { editor.Pinch { phase: phase_of(p.phase), x: p.x, y: p.y, scale: p.scale } }
+
+pub fn key_of(k: platform.Key) -> editor.Key {
+    editor.Key { down: k.down, repeat: k.repeat, code: k.code.clone(), key: k.key.clone(), mods: mods_of(k.mods), composing: k.composing }
+}
+
+pub fn composition_of(c: platform.Composition) -> editor.Composition { editor.Composition { text: c.text.clone(), cursor: c.cursor, selected: c.selected } }
