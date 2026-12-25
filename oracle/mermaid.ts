@@ -2,10 +2,12 @@
  * Runs the real converter (`@excalidraw/mermaid-to-excalidraw`) and Pele on every definition of
  * `app/mermaid/fixtures/corpus` and records what they produce. The browser parts they reach for (canvas text widths, the
  * DOM parser, CSS color checks, HTML entities) are stood in for here; `MetricsWidths` in Blood measures the same way.
- * `bun --tsconfig-override=oracle/tsconfig.json oracle/mermaid.ts [type...]`; `--dump <dir>` also writes full outputs, and
+ * Lengths and angles have the last digit of the engine, so what is kept comes from Node 27, through `oracle/v8.ts mermaid`.
+ * `bun --tsconfig-override=oracle/tsconfig.json oracle/mermaid.ts [type...]` runs some types; `--dump <dir>` also writes full outputs, and
  * `--fixtures <dir>` takes the `corpus` there and writes `expected` there, for definitions that are not to be kept.
  * `MERMAID_FIXTURES=<dir> blood test app/mermaid -k corpus` then plays those.
  */
+import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { DOMParser } from "linkedom";
@@ -66,6 +68,16 @@ function measure(font: string, text: string): number {
 /** Colors that Chrome takes and Bun doesn't. Chrome's canvas writes them as they are, and `currentcolor` as black. */
 const modernColor = /^(oklab|oklch|lab|lch|color)\([^()]+\)$/i;
 
+/** Bun's reading of a CSS color, for Node too. */
+const readColors = new Map<string, any>();
+const cssColor = (text: string): { r: number; g: number; b: number; a: number } | null => {
+  if (!readColors.has(text)) {
+    const program = "console.log(JSON.stringify(Bun.color(process.argv.at(-1), '{rgba}')))";
+    readColors.set(text, typeof Bun === "undefined" ? JSON.parse(execFileSync("bun", ["-e", program, "--", text], { encoding: "utf8" })) : Bun.color(text, "{rgba}"));
+  }
+  return readColors.get(text);
+};
+
 class Context {
   font = "10px sans-serif";
   #fill = "#000000";
@@ -84,7 +96,7 @@ class Context {
       this.#fill = value;
       return;
     }
-    const c = Bun.color(value.toLowerCase(), "{rgba}");
+    const c = cssColor(value.toLowerCase());
     if (!c) return;
     const h = (n: number) => n.toString(16).padStart(2, "0");
     this.#fill = c.a === 1 ? `#${h(c.r)}${h(c.g)}${h(c.b)}` : `rgba(${c.r}, ${c.g}, ${c.b}, ${c.a})`;
@@ -97,7 +109,7 @@ Object.assign(globalThis, {
     }
   },
   DOMParser,
-  CSS: { supports: (_: string, value: string) => !/\bvar\(/i.test(value) && (/^currentcolor$/i.test(value) || modernColor.test(value) || Bun.color(value.toLowerCase(), "css") !== null) },
+  CSS: { supports: (_: string, value: string) => !/\bvar\(/i.test(value) && (/^currentcolor$/i.test(value) || modernColor.test(value) || cssColor(value.toLowerCase()) !== null) },
   document: {
     createElement(tag: string) {
       if (tag === "canvas") return { getContext: () => new Context() };
@@ -112,18 +124,18 @@ Object.assign(globalThis, {
   },
 });
 
-// The converter's random ids, counted from 1 in each run.
+// The converter's random ids, counted from 1 in each run. `v8.ts` puts the same in place of the package.
 let ids = 0;
-Bun.plugin({
+Object.assign(globalThis, { countedId: () => `nanoid~${++ids}` });
+if (typeof Bun !== "undefined") Bun.plugin({
   name: "counted-ids",
   setup(build) {
-    build.module("nanoid", () => ({ exports: { nanoid: () => `nanoid~${++ids}` }, loader: "object" }));
+    build.module("nanoid", () => ({ exports: { nanoid: () => (globalThis as any).countedId() }, loader: "object" }));
   },
 });
 
-const dist = "../node_modules/@excalidraw/mermaid-to-excalidraw/dist";
-const { parseMermaidToExcalidraw } = await import(`${dist}/index.js`);
-const { renderPeleSvg } = await import(`${dist}/pele/parsePele.js`);
+const { parseMermaidToExcalidraw } = await import("../node_modules/@excalidraw/mermaid-to-excalidraw/dist/index.js");
+const { renderPeleSvg } = await import("../node_modules/@excalidraw/mermaid-to-excalidraw/dist/pele/parsePele.js");
 
 export const fnv = (text: string): string => {
   let h = 0xcbf29ce484222325n;
@@ -177,7 +189,7 @@ if (import.meta.main) {
   const at = args.indexOf("--dump");
   const dump = at === -1 ? undefined : args.splice(at, 2)[1];
   const own = args.indexOf("--fixtures");
-  const fixtures = own === -1 ? join(root, "app/mermaid/fixtures") : resolve(args.splice(own, 2)[1]!);
+  const fixtures = own === -1 ? (process.env.MERMAID_FIXTURES ?? join(root, "app/mermaid/fixtures")) : resolve(args.splice(own, 2)[1]!);
   const corpus = join(fixtures, "corpus");
   mkdirSync(join(fixtures, "expected"), { recursive: true });
   for (const file of readdirSync(corpus).sort()) {
