@@ -1,0 +1,274 @@
+/// Draws C4 diagrams. Port of Pele's `diagrams/c4/render.ts`.
+namespace mermaid
+
+const C4_PAIR_SHIFT: f64 = 7.0
+const C4_MAX_OFFSET: f64 = 2000.0
+/// A label may cover this much of a shape's edge, where there is no text.
+const C4_EDGE: f64 = 8.0
+const C4_LABEL_PAD: f64 = 8.0
+/// Places along a line to try for its label, nearest the middle first.
+const C4_SLIDE: [f64; 7] = [0.5, 0.4, 0.6, 0.3, 0.7, 0.2, 0.8]
+
+/// `taken` is what labels should not cover: shapes, arrowheads, the headings of boundaries, and the labels before them. Above so many comparisons
+/// that it would be slow, labels stay at the middle and lines go straight: then the drawing isn't `careful`.
+struct C4Drawing {
+    db: C4Db
+    small: f64
+    groups: Vec<C4Group>
+    careful: bool
+    routes: Vec<C4Route> = []
+    taken: Vec<Bounds> = []
+    bounds: Bounds
+    casings: str = ""
+    edges: str = ""
+    labels: str = ""
+}
+
+priv fn c4_style(fill: str, stroke: str, color: str) -> ResolvedStyle {
+    let declarations: Vec<str> = []
+    if !fill.is_empty() { declarations.push("fill:$fill") }
+    if !stroke.is_empty() { declarations.push("stroke:$stroke") }
+    if !color.is_empty() { declarations.push("color:$color") }
+    resolve_style(declarations)
+}
+
+/// Entity codes hide in an address; they are put back, so that the check sees what a browser would.
+priv fn c4_linked(body: str, url: str) -> str {
+    if url.is_empty() { return body[..].clone() }
+    linked(body, sanitize_url(if url.contains("¶ß") { rx("ﬂ°°?").replace_all(url, "#").replace("¶ß", ";") } else { url[..].clone() }))
+}
+
+priv fn c4_offset(value: f64) -> f64 { if value.is_nan() { 0.0 } else { geo.js.max(-C4_MAX_OFFSET, geo.js.min(C4_MAX_OFFSET, value)) } }
+
+/// How much of what labels should not cover is under a rectangle.
+fn C4Drawing.covered(d: C4Drawing, x0: f64, y0: f64, x1: f64, y1: f64) -> f64 {
+    let area: f64 = 0.0
+    for t in d.taken {
+        let w = geo.js.min(x1, t.x1) - geo.js.max(x0, t.x0)
+        if w <= 0.0 { continue }
+        let h = geo.js.min(y1, t.y1) - geo.js.max(y0, t.y0)
+        if h > 0.0 { area += w * h }
+    }
+    area
+}
+
+/// The boxes at both ends of every relation.
+fn C4Drawing.ends(d: C4Drawing) -> Vec<(C4Box, C4Box)> fails { Fault } {
+    let boxes: Map<u64, C4Box> = Map.new()
+    for i in 0..d.groups.len() {
+        for node in d.groups[i].nodes { boxes.insert(node.box.id, node.box) }
+        if i > 0 { boxes.insert(d.groups[i].box.id, d.groups[i].box) }
+    }
+    let out: Vec<(C4Box, C4Box)> = []
+    for rel in d.db.rels {
+        let found: Vec<C4Box> = []
+        if !rel.nameless { for name in [rel.from.clone(), rel.to.clone()] { if d.db.box_id(name) is .Some(id) && boxes.lookup(id) is .Some(box) { found.push(box) } } }
+        if found.len() < 2 { fail plain_fault("C4 rel \"${rel.from}\" -> \"${rel.to}\" references an unknown shape or boundary") }
+        out.push((found[0], found[1]))
+    }
+    out
+}
+
+/// The id that the box of a shape, or else of a boundary, has.
+fn C4Db.box_id(db: C4Db, alias: str) -> Option<u64> {
+    if db.shape_index.lookup(alias) is .Some(i) { return .Some(i) }
+    if db.boundary_index.lookup(alias) is .Some(i) { .Some(db.shapes.len() + i) } else { .None }
+}
+
+/// Every line is drawn before any label is placed, so that labels can keep off the arrowheads.
+fn C4Drawing.draw_lines(mut d: C4Drawing) fails { Fault } {
+    let ends = d.ends()?
+    let pairs: Map<str, bool> = Map.new()
+    for (a, b) in ends { pairs.insert("${a.id} ${b.id}", true) }
+    let router = C4Router { others: [], careful: d.careful, taken: Map.new() }
+    let fills: Vec<Fill> = []
+    for i in 0..d.groups.len() {
+        for node in d.groups[i].nodes {
+            let b = node.box
+            router.others.push(b)
+            d.taken.push(Bounds { x0: b.x + C4_EDGE, y0: b.y + C4_EDGE, x1: b.x + b.w - C4_EDGE, y1: b.y + b.h - C4_EDGE })
+        }
+        if i == 0 { continue }
+        let b = d.groups[i].box
+        router.frame(b)
+        let shape = c4_style(d.db.boundaries[d.groups[i].boundary].fill, "", "").shape
+        if paints(shape) { fills.push(Fill { box: (b.x, b.y, b.x + b.w, b.y + b.h), shape }) }
+    }
+    for i in 0..d.db.rels.len() {
+        let rel = d.db.rels[i].clone()
+        let (a, b) = ends[i]
+        let style = c4_style("", rel.stroke, "")
+        let start = if rel.type is "birel" | "rel_b" { "arrow_point" } else { "none" }
+        let end = if rel.type == "rel_b" { "none" } else { "arrow_point" }
+        router.start_trim = marker_trim(start)
+        router.end_trim = marker_trim(end)
+        let r = router.route(a, b, if a.id != b.id && pairs.contains("${b.id} ${a.id}") { C4_PAIR_SHIFT } else { 0.0 })
+        let p = r.path
+        d.bounds.grow(geo.js.min(r.x0, r.x1), geo.js.min(r.y0, r.y1), geo.js.max(r.x0, r.x1), geo.js.max(r.y0, r.y1))
+        if start != "none" { d.taken.push(Bounds { x0: p.sx - ARROW, y0: p.sy - ARROW, x1: p.sx + ARROW, y1: p.sy + ARROW }) }
+        if end != "none" { d.taken.push(Bounds { x0: p.ex - ARROW, y0: p.ey - ARROW, x1: p.ex + ARROW, y1: p.ey + ARROW }) }
+        let over = over_fills(p.d, [p.sx, p.sy, p.ex, p.ey], fills, style.line)
+        if over == .Some("") { d.casings.push(edge_casing(p, start, end, style.line)) }
+        let ink = over ?? ""
+        let color = if !ink.is_empty() { ink.clone() } else if !style.stroke.is_empty() { esc(style.stroke) } else { "var(--_l)" }
+        let own = if ink.is_empty() { "" } else { " stroke=\"$ink\"" }
+        d.edges.push("<g class=\"pele-edge\" data-id=\"${esc_text("${rel.from}-${rel.to}")}\"$own${style.line}><path d=\"${p.d}\"/>${end_markers(p, start, end, color)}</g>")
+        d.routes.push(r)
+    }
+}
+
+/// The heading of a boundary goes at the left, the middle or the right of its top edge: the first of them that no line crosses.
+fn C4Drawing.place_headings(mut d: C4Drawing) {
+    for i in 0..d.groups.len() {
+        let g = d.groups[i].clone()
+        if g.head_w == 0.0 { continue }
+        let top = g.box.y + C4_HEAD_TOP
+        let bottom = g.box.y + g.head - C4_LANE
+        let fewest = NONE
+        for x in [C4_HEAD_LEFT, (g.box.w - g.head_w) / 2.0, g.box.w - C4_HEAD_LEFT - g.head_w] {
+            let count: u64 = 0
+            for r in d.routes { if !r.points.is_empty() && line_crosses(r.points, g.box.x + x - 4.0, top, g.box.x + x + g.head_w + 4.0, bottom) { count += 1 } }
+            if count < fewest {
+                fewest = count
+                d.groups[i].head_x = x
+            }
+            if count == 0 { break }
+        }
+        let left = g.box.x + d.groups[i].head_x
+        d.taken.push(Bounds { x0: left - 4.0, y0: top, x1: left + g.head_w + 4.0, y1: bottom })
+    }
+}
+
+/// The label of a relation sits on the line, or just beside it when another line runs the opposite way.
+fn C4Drawing.draw_label(mut d: C4Drawing, i: u64, face: Face) needs { Widths } {
+    let rel = d.db.rels[i].clone()
+    let r = d.routes[i].clone()
+    let style = c4_style("", "", rel.color)
+    let label = layout_label("${if d.db.header == "C4Dynamic" { "${i + 1}: " } else { "" }}${rel.label}", false, face, d.small, r.room, 0)
+    let techn = layout_label(in_brackets(rel.techn), false, face, d.small, r.room, STYLE_ITALIC)
+    let lw = geo.js.max(label.width, techn.width) + C4_LABEL_PAD
+    let lh = label.height + techn.height
+    if lh == 0.0 { return }
+    let beside = r.nx.abs() * (lw / 2.0) + r.ny.abs() * (lh / 2.0) + 2.0
+    let aside = if r.lean != 0.0 { geo.js.max(0.0, geo.js.min(r.lean, beside - 14.0)) } else { beside }
+    let base_x = r.nx * aside
+    let base_y = r.ny * aside
+    let dx = base_x + c4_offset(rel.offset_x)
+    let dy = base_y + c4_offset(rel.offset_y)
+    let along: f64 = 0.5
+    if d.careful {
+        // The label slides along the line to the spot that covers least. An offset is kept unless a spot on the line itself covers less.
+        let least = std.f64.INFINITY
+        let tries: Vec<(f64, f64)> = [(dx, dy)]
+        if dx != base_x || dy != base_y { tries.push((base_x, base_y)) }
+        for (px, py) in tries {
+            if least <= 0.0 { break }
+            for t in C4_SLIDE {
+                let cx = r.x0 + (r.x1 - r.x0) * t + px
+                let cy = r.y0 + (r.y1 - r.y0) * t + py
+                let area = d.covered(cx - lw / 2.0, cy - lh / 2.0, cx + lw / 2.0, cy + lh / 2.0)
+                if area < least {
+                    least = area
+                    along = t
+                    dx = px
+                    dy = py
+                }
+                if area == 0.0 { break }
+            }
+        }
+    }
+    let cx = r.x0 + (r.x1 - r.x0) * along + dx
+    let top = r.y0 + (r.y1 - r.y0) * along + dy - lh / 2.0
+    d.taken.push(Bounds { x0: cx - lw / 2.0, y0: top, x1: cx + lw / 2.0, y1: top + lh })
+    d.bounds.grow(cx - lw / 2.0, top, cx + lw / 2.0, top + lh)
+    let texts = "${label_svg(label, cx, top + label.height / 2.0, style.text)}${label_svg(techn, cx, top + label.height + techn.height / 2.0, " class=\"pele-c4-techn\" fill=\"var(--_m)\"${style.text}")}"
+    d.labels.push(cat([
+        "<g class=\"pele-edge-label\" data-id=\"${esc_text("${rel.from}-${rel.to}")}\">", if rel.descr.is_empty() { "" } else { "<title>${esc_text(rel.descr)}</title>" }
+        "<rect x=\"${num(cx - lw / 2.0)}\" y=\"${num(top)}\" width=\"${num(lw)}\" height=\"${num(lh)}\" rx=\"3\" fill=\"var(--_bg)\"/>", c4_linked(texts, rel.link), "</g>"
+    ]))
+}
+
+fn C4Drawing.group_svg(d: C4Drawing, g: C4Group) -> str {
+    let b = d.db.boundaries[g.boundary]
+    let style = c4_style(b.fill, b.stroke, b.color)
+    let x = g.box.x + g.head_x
+    let y = g.box.y + C4_HEAD_TOP
+    let color = "${ink_fill(style)}${style.text}"
+    let muted = "${ink_fill(style, "var(--_m)")}${style.text}"
+    let small = number_text(d.small)
+    let text = left_label_svg(g.labels[0], x, y, " class=\"pele-cluster-label\" font-weight=\"var(--_hw)\"$color")
+    y += g.labels[0].height
+    text.push(left_label_svg(g.labels[1], x, y, " class=\"pele-c4-type\" font-size=\"$small\"$muted"))
+    y += g.labels[1].height
+    text.push(left_label_svg(g.labels[2], x, y, " class=\"pele-c4-descr\" font-size=\"$small\"$muted"))
+    let node = !b.kind.is_empty()
+    cat([
+        "<g class=\"pele-cluster pele-c4-${if node { "node" } else { "boundary" }}\" data-id=\"${esc_text(b.alias)}\"><rect x=\"${num(g.box.x)}\" y=\"${num(g.box.y)}\" width=\"${num(g.box.w)}\""
+        " height=\"${num(g.box.h)}\" fill=\"none\" stroke=\"var(--_b)\"${if node { "" } else { " stroke-dasharray=\"6 4\"" }}${rounded(style.shape)}/>", c4_linked(text, b.link), "</g>"
+    ])
+}
+
+fn C4Drawing.node_svg(d: C4Drawing, n: C4Node) -> str {
+    let shape = d.db.shapes[n.shape]
+    let external = shape.kind.starts_with("external")
+    let style = c4_style(shape.fill, shape.stroke, shape.color)
+    let stroke = " stroke=\"var(--_b)\"${if external { " stroke-dasharray=\"4 3\"" } else { "" }}"
+    let (w, h) = (n.box.w, n.box.h)
+    let dx = if n.box.form is .Queue { -geo.js.min(12.0, h / 4.0) / 2.0 } else { 0.0 }
+    let dy = if n.box.form is .Person { PERSON_HEAD / 2.0 } else if n.box.form is .Cylinder { cap_height(w) / 2.0 } else { 0.0 }
+    let color = "${ink_fill(style)}${style.text}"
+    let muted = "${ink_fill(style, "var(--_m)")}${style.text}"
+    let small = number_text(d.small)
+    let form = n.box.form.shape()
+    let body = draw_shape(form, w, h, " fill=\"var(${if external { "--_bg" } else { "--_s" }})\"$stroke${style.shape}", "$stroke${style.line}")
+    let y = dy - n.text_h / 2.0
+    for i in 0..4 {
+        let attrs = match i {
+            0 => " class=\"pele-c4-type\" font-size=\"${number_text(d.small - 1.0)}\"$muted"
+            1 => " class=\"pele-label\" font-weight=\"var(--_hw)\"$color"
+            2 => " class=\"pele-c4-techn\" font-size=\"$small\"$muted"
+            _ => " class=\"pele-c4-descr\" font-size=\"$small\"$color"
+        }
+        if i == 3 { y += 4.0 }
+        body.push(label_svg(n.labels[i], dx, y + n.labels[i].height / 2.0, attrs))
+        y += n.labels[i].height
+    }
+    cat([
+        "<g class=\"pele-node pele-shape-$form pele-c4-${shape.kind}${if external { " pele-c4-external" } else { "" }}\" data-id=\"${esc_text(shape.alias)}\" transform=\"translate(${xy(n.box.x + w / 2.0, n.box.y + h / 2.0)})\">"
+        c4_linked(body, shape.link), "</g>"
+    ])
+}
+
+fn render_c4(db: C4Db, look: Look) -> Drawing needs { Widths } fails { Fault } {
+    let small = geo.js.round(look.size * 0.8125)
+    let groups = layout_c4(db, look.face, look.size, small)
+    let rels = db.rels.len()
+    let drawn: u64 = 0
+    for g in groups { drawn += g.nodes.len() }
+    let bounds = Bounds { x0: 0.0, y0: 0.0, x1: groups[0].box.w, y1: groups[0].box.h }
+    let d = C4Drawing { db: db.clone(), small, careful: rels * (drawn + groups.len() + 3 * rels) <= OBSTACLE_BUDGET, groups, bounds }
+    d.draw_lines()?
+    if d.careful { d.place_headings() }
+    for i in 0..rels { d.draw_label(i, look.face) }
+    let clusters = ""
+    let nodes = ""
+    for i in 0..d.groups.len() {
+        if i > 0 { clusters.push(d.group_svg(d.groups[i])) }
+        for node in d.groups[i].nodes { nodes.push(d.node_svg(node)) }
+    }
+
+    let title = title_label(db.heading.title, look.face, look.size, 4000.0)
+    let title_height = if title.height > 0.0 { title.height + 12.0 } else { 0.0 }
+    let (across, down) = (d.bounds.x1 - d.bounds.x0, d.bounds.y1 - d.bounds.y0)
+    let inner = geo.js.max(across, title.width)
+    let width = std.f64.ceil(inner + 2.0 * PAD)
+    let content = top_title(title, width)
+    content.push("<g transform=\"translate(${xy(PAD - d.bounds.x0 + (inner - across) / 2.0, PAD + title_height - d.bounds.y0)})\">")
+    content.push(group_svg("class=\"pele-clusters\"", clusters))
+    content.push(casings_svg(d.casings))
+    content.push(group_svg("class=\"pele-edges\" fill=\"none\" stroke=\"var(--_l)\" stroke-linecap=\"round\"", d.edges))
+    content.push(group_svg("class=\"pele-nodes\"", nodes))
+    content.push(group_svg("class=\"pele-edge-labels\" font-size=\"${number_text(small)}\"", d.labels))
+    content.push("</g>")
+    svg_document("c4", width, std.f64.ceil(down + title_height + 2.0 * PAD), look, db.heading.acc, content)
+}

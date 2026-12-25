@@ -1,0 +1,473 @@
+/// The lines between the shapes of a C4 diagram. Port of Pele's `diagrams/c4/route.ts`.
+namespace mermaid
+
+const C4_LOOP: f64 = 28.0
+const C4_LANE_STEP: f64 = 7.0
+const C4_CORNER: f64 = 8.0
+/// A wide label on an upright lane leans this far out from it, to the middle of the gap between columns.
+const C4_LEAN: f64 = 30.0
+/// Label widths that fit the gap between two columns, and where there is room to spare.
+const C4_NARROW: f64 = 88.0
+const C4_WIDE: f64 = 160.0
+/// Parallel stretches closer than this read as one line, and a line this close to a boundary's frame as part of it.
+const C4_NEAR: f64 = 6.0
+const C4_FRAME_NEAR: f64 = 3.0
+const C4_PORT_STEP: f64 = 12.0
+
+/// A line. The label may sit on the stretch from (x0, y0) to (x1, y1), pushed to the side (nx, ny). With a `lean` it stays over the line and moves that
+/// way by at most this much. `room` is the widest it should be, and `points` are the corners of the line.
+struct C4Route { path: EdgePath, x0: f64, y0: f64, x1: f64, y1: f64, nx: f64 = 0.0, ny: f64 = 0.0, lean: f64 = 0.0, room: f64, points: Vec<f64> }
+
+/// How far along the segment from (px, py) by (dx, dy) it first meets the rectangle; infinite when it misses.
+priv fn hit_rect(x0: f64, y0: f64, x1: f64, y1: f64, px: f64, py: f64, dx: f64, dy: f64) -> f64 {
+    let enter: f64 = 0.0
+    let leave: f64 = 1.0
+    for (lo, hi, p, d) in [(x0, x1, px, dx), (y0, y1, py, dy)] {
+        if d == 0.0 {
+            if p < lo || p > hi { return std.f64.INFINITY }
+            continue
+        }
+        let a = (lo - p) / d
+        let b = (hi - p) / d
+        enter = geo.js.max(enter, geo.js.min(a, b))
+        leave = geo.js.min(leave, geo.js.max(a, b))
+    }
+    if enter <= leave { enter } else { std.f64.INFINITY }
+}
+
+priv fn hit_ellipse(cx: f64, cy: f64, rx: f64, ry: f64, px: f64, py: f64, dx: f64, dy: f64) -> f64 {
+    let ux = dx / rx
+    let uy = dy / ry
+    let vx = (px - cx) / rx
+    let vy = (py - cy) / ry
+    let a = ux * ux + uy * uy
+    let b = 2.0 * (ux * vx + uy * vy)
+    let c = vx * vx + vy * vy - 1.0
+    let disc = b * b - 4.0 * a * c
+    if a == 0.0 || disc < 0.0 { return std.f64.INFINITY }
+    let t = (-b - std.f64.sqrt(disc)) / (2.0 * a)
+    if t >= 0.0 && t <= 1.0 { t } else if c <= 0.0 { 0.0 } else { std.f64.INFINITY }
+}
+
+/// Where a segment from outside first meets the outline of a shape, as a fraction of the segment.
+fn C4Box.hit(b: C4Box, px: f64, py: f64, qx: f64, qy: f64) -> f64 {
+    let dx = qx - px
+    let dy = qy - py
+    let (x, y, w, h) = (b.x, b.y, b.w, b.h)
+    match b.form {
+        .Rect => hit_rect(x, y, x + w, y + h, px, py, dx, dy)
+        .Person => geo.js.min(hit_rect(x, y + PERSON_HEAD, x + w, y + h, px, py, dx, dy), hit_ellipse(x + w / 2.0, y + 14.0, 13.0, 13.0, px, py, dx, dy))
+        .Cylinder => {
+            let ry = cap_height(w)
+            let caps = geo.js.min(hit_ellipse(x + w / 2.0, y + ry, w / 2.0, ry, px, py, dx, dy), hit_ellipse(x + w / 2.0, y + h - ry, w / 2.0, ry, px, py, dx, dy))
+            geo.js.min(hit_rect(x, y + ry, x + w, y + h - ry, px, py, dx, dy), caps)
+        }
+        .Queue => {
+            let rx = geo.js.min(12.0, h / 4.0)
+            let caps = geo.js.min(hit_ellipse(x + rx, y + h / 2.0, rx, h / 2.0, px, py, dx, dy), hit_ellipse(x + w - rx, y + h / 2.0, rx, h / 2.0, px, py, dx, dy))
+            geo.js.min(hit_rect(x + rx, y, x + w - rx, y + h, px, py, dx, dy), caps)
+        }
+    }
+}
+
+/// Where the segment along x from `from` to `to` at `y` meets the shape, or its end when it doesn't.
+fn C4Box.meet_x(b: C4Box, from: f64, to: f64, y: f64) -> f64 { from + (to - from) * geo.js.min(b.hit(from, y, to, y), 1.0) }
+fn C4Box.meet_y(b: C4Box, from: f64, to: f64, x: f64) -> f64 { from + (to - from) * geo.js.min(b.hit(x, from, x, to), 1.0) }
+
+/// Whether a line through `points` meets a rectangle.
+priv fn line_crosses(points: [f64], x0: f64, y0: f64, x1: f64, y1: f64) -> bool {
+    for k in 1..points.len() / 2 {
+        let px = points[2 * k - 2]
+        let py = points[2 * k - 1]
+        if hit_rect(x0, y0, x1, y1, px, py, points[2 * k] - px, points[2 * k + 1] - py) <= 1.0 { return true }
+    }
+    false
+}
+
+fn C4Box.is_crossed(b: C4Box, points: [f64]) -> bool { line_crosses(points, b.x, b.y, b.x + b.w, b.y + b.h) }
+
+fn C4Box.holds(a: C4Box, b: C4Box) -> bool { a.x <= b.x && a.y <= b.y && a.x + a.w >= b.x + b.w && a.y + a.h >= b.y + b.h }
+
+/// A short line between a box and one it holds, from the outer box's nearest side: its points from the inner box out.
+priv fn line_out(inner: C4Box, outer: C4Box) -> (f64, f64, f64, f64) {
+    let (ix, iy) = (inner.cx(), inner.cy())
+    let left = inner.x - outer.x
+    let right = outer.x + outer.w - inner.x - inner.w
+    let top = inner.y - outer.y
+    let bottom = outer.y + outer.h - inner.y - inner.h
+    let least = geo.js.min(geo.js.min(left, right), geo.js.min(top, bottom))
+    let ox = if least == left { outer.x } else if least == right { outer.x + outer.w } else { ix }
+    let oy = if least == left || least == right { iy } else if least == bottom { outer.y + outer.h } else { outer.y }
+    let t = geo.js.min(inner.hit(ox, oy, ix, iy), 1.0)
+    (ox + (ix - ox) * t, oy + (iy - oy) * t, ox, oy)
+}
+
+/// The straight line from a to b.
+priv fn c4_connect(a: C4Box, b: C4Box, shift: f64) -> (f64, f64, f64, f64) {
+    if a.holds(b) {
+        let (ix, iy, ox, oy) = line_out(b, a)
+        return (ox, oy, ix, iy)
+    }
+    if b.holds(a) { return line_out(a, b) }
+    let (px, py, qx, qy) = (a.cx(), a.cy(), b.cx(), b.cy())
+    // Shapes that share a column or a row are joined by an upright or level line through the shared span.
+    let x0 = geo.js.max(a.x, b.x)
+    let x1 = geo.js.min(a.x + a.w, b.x + b.w)
+    let y0 = geo.js.max(a.y, b.y)
+    let y1 = geo.js.min(a.y + a.h, b.y + b.h)
+    if x0 < x1 {
+        px = (x0 + x1) / 2.0
+        qx = px
+    } else if y0 < y1 {
+        py = (y0 + y1) / 2.0
+        qy = py
+    }
+    let len = or_one(hypot(qx - px, qy - py))
+    let nx = -(qy - py) / len * shift
+    let ny = (qx - px) / len * shift
+    let ta = a.hit(qx + nx, qy + ny, px + nx, py + ny)
+    let tb = b.hit(px + nx, py + ny, qx + nx, qy + ny)
+    if ta <= 1.0 && tb <= 1.0 {
+        px += nx
+        py += ny
+        qx += nx
+        qy += ny
+    } else {
+        px = a.cx()
+        py = a.cy()
+        qx = b.cx()
+        qy = b.cy()
+        ta = geo.js.min(a.hit(qx, qy, px, py), 1.0)
+        tb = geo.js.min(b.hit(px, py, qx, qy), 1.0)
+    }
+    (qx + (px - qx) * ta, qy + (py - qy) * ta, px + (qx - px) * tb, py + (qy - py) * tb)
+}
+
+/// A stretch of a line, or a side of a frame: where it is across its direction, and from where to where it goes along it.
+@derive(Copy)
+struct C4Stretch { place: f64, lo: f64, hi: f64 }
+
+/// Routes lines around `others`, the shapes to steer clear of, if `careful`. The rest is what the lines drawn so far take up: upright and level
+/// stretches, and where lines leave or reach a side of a shape, by the shape's id.
+struct C4Router {
+    others: Vec<C4Box>
+    careful: bool
+    start_trim: f64 = 0.0
+    end_trim: f64 = 0.0
+    upright: Vec<C4Stretch> = []
+    level: Vec<C4Stretch> = []
+    upright_frames: Vec<C4Stretch> = []
+    level_frames: Vec<C4Stretch> = []
+    taken: Map<u64, Vec<(u64, f64)>>
+}
+
+fn C4Router.frame(mut r: C4Router, b: C4Box) {
+    for x in [b.x, b.x + b.w] { r.upright_frames.push(C4Stretch { place: x, lo: b.y, hi: b.y + b.h }) }
+    for y in [b.y, b.y + b.h] { r.level_frames.push(C4Stretch { place: y, lo: b.x, hi: b.x + b.w }) }
+}
+
+priv fn is_lane_near(list: [C4Stretch], place: f64, lo: f64, hi: f64, gap: f64) -> bool {
+    for s in list { if (s.place - place).abs() < gap && s.lo < hi && s.hi > lo { return true } }
+    false
+}
+
+fn C4Router.is_free(r: C4Router, upright: bool, place: f64, a: f64, b: f64) -> bool {
+    let lo = geo.js.min(a, b)
+    let hi = geo.js.max(a, b)
+    if upright { !is_lane_near(r.upright, place, lo, hi, C4_NEAR) && !is_lane_near(r.upright_frames, place, lo, hi, C4_FRAME_NEAR) } else {
+        !is_lane_near(r.level, place, lo, hi, C4_NEAR) && !is_lane_near(r.level_frames, place, lo, hi, C4_FRAME_NEAR)
+    }
+}
+
+/// The stretch that ends at corner `k` of a line, and whether it is upright.
+priv fn stretch_at(points: [f64], k: u64) -> (bool, C4Stretch) {
+    let (px, py, x, y) = (points[2 * k - 2], points[2 * k - 1], points[2 * k], points[2 * k + 1])
+    if x == px { return (true, C4Stretch { place: x, lo: geo.js.min(py, y), hi: geo.js.max(py, y) }) }
+    (false, C4Stretch { place: y, lo: geo.js.min(px, x), hi: geo.js.max(px, x) })
+}
+
+/// How many of the lines drawn so far a line crosses.
+fn C4Router.crossings(r: C4Router, points: [f64]) -> f64 {
+    let count: f64 = 0.0
+    for k in 1..points.len() / 2 {
+        let (upright, s) = stretch_at(points, k)
+        for o in if upright { r.level } else { r.upright } { if o.place > s.lo && o.place < s.hi && o.lo < s.place && o.hi > s.place { count += 1.0 } }
+    }
+    count
+}
+
+fn C4Router.take(mut r: C4Router, points: [f64]) {
+    for k in 1..points.len() / 2 {
+        let (upright, s) = stretch_at(points, k)
+        if upright { r.upright.push(s) } else if points[2 * k + 1] == points[2 * k - 1] { r.level.push(s) }
+    }
+}
+
+/// Where on a side of a shape, left 0, right 1, top 2 or bottom 3, a line can leave or arrive between `lo` and `hi`: the places clear of the lines
+/// already there, the nearest to `want` first.
+fn C4Router.ports(r: C4Router, b: C4Box, side: u64, want: f64, lo: f64, hi: f64) -> Vec<f64> {
+    let used: Vec<(u64, f64)> = r.taken.lookup(b.id) ?? []
+    let out: Vec<f64> = []
+    for k in 0..9 {
+        if out.len() >= 4 { break }
+        let place = want + step_out(k) * C4_PORT_STEP
+        if place < lo || place > hi { continue }
+        let clear = true
+        for (s, p) in used { if s == side && (p - place).abs() < C4_PORT_STEP { clear = false } }
+        if clear { out.push(place) }
+    }
+    if out.is_empty() { [want] } else { out }
+}
+
+/// 0, 1, -1, 2, -2 and so on.
+priv fn step_out(k: u64) -> f64 { (if k % 2 == 1 { 1.0 } else { -1.0 }) * ((k + 1) / 2).to_f64() }
+
+/// The ports on a side of `a`, a quarter of the way from its middle towards where `towards` points.
+fn C4Router.side_ports(r: C4Router, a: C4Box, side: u64, towards: f64) -> Vec<f64> {
+    if side < 2 { r.ports(a, side, a.cy() + towards * a.h / 4.0, a.y + 8.0, a.y + a.h - 8.0) } else { r.ports(a, side, a.cx() + towards * a.w / 4.0, a.x + 8.0, a.x + a.w - 8.0) }
+}
+
+fn C4Router.claim(mut r: C4Router, b: C4Box, side: u64, place: f64) {
+    let used: Vec<(u64, f64)> = r.taken.lookup(b.id) ?? []
+    used.push((side, place))
+    r.taken.insert(b.id, used)
+}
+
+fn C4Router.is_clear(r: C4Router, points: [f64], a: C4Box, b: C4Box) -> bool {
+    for o in r.others { if o.id != a.id && o.id != b.id && o.is_crossed(points) { return false } }
+    true
+}
+
+/// The path along level and upright stretches, with the corners rounded.
+priv fn cornered_path(p: [f64], start_trim: f64, end_trim: f64) -> str {
+    let n = p.len()
+    let d = "M${xy(p[0] + geo.js.sign(p[2] - p[0]) * start_trim, p[1] + geo.js.sign(p[3] - p[1]) * start_trim)}"
+    for k in 1..n / 2 - 1 {
+        let i = 2 * k
+        let (x, y) = (p[i], p[i + 1])
+        let ix = geo.js.sign(x - p[i - 2])
+        let iy = geo.js.sign(y - p[i - 1])
+        let ox = geo.js.sign(p[i + 2] - x)
+        let oy = geo.js.sign(p[i + 3] - y)
+        let r = geo.js.min(C4_CORNER, geo.js.min((x - p[i - 2] + y - p[i - 1]).abs() / 2.0, (p[i + 2] - x + p[i + 3] - y).abs() / 2.0))
+        d.push("${if ix != 0.0 { "H${num(x - ix * r)}" } else { "V${num(y - iy * r)}" }}Q${xy(x, y)} ${xy(x + ox * r, y + oy * r)}")
+    }
+    let lx = geo.js.sign(p[n - 2] - p[n - 4])
+    let ly = geo.js.sign(p[n - 1] - p[n - 3])
+    d.push(if lx != 0.0 { "H${num(p[n - 2] - lx * end_trim)}" } else { "V${num(p[n - 1] - ly * end_trim)}" })
+    d
+}
+
+/// The route of a line with four corners, whose label is on the middle stretch.
+fn C4Router.bent(r: C4Router, move p: Vec<f64>, nx: f64, lean: f64, room: f64) -> C4Route {
+    let path = EdgePath {
+        d: cornered_path(p, r.start_trim, r.end_trim)
+        sx: p[0]
+        sy: p[1]
+        sdx: -geo.js.sign(p[2] - p[0])
+        sdy: -geo.js.sign(p[3] - p[1])
+        ex: p[6]
+        ey: p[7]
+        edx: geo.js.sign(p[6] - p[4])
+        edy: geo.js.sign(p[7] - p[5])
+    }
+    C4Route { path, x0: p[2], y0: p[3], x1: p[4], y1: p[5], nx, lean, room, points: p }
+}
+
+/// Places for a lane in a gap, those nearest its middle first.
+priv fn lanes_across(lo: f64, hi: f64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let step = geo.js.max(C4_LANE_STEP, (hi - lo) / 4.0)
+    for k in 0..9 {
+        let place = (lo + hi) / 2.0 + step_out(k) * step
+        if place >= lo + C4_NEAR && place <= hi - C4_NEAR { out.push(place) }
+    }
+    out
+}
+
+/// What a line between shapes in different rows and columns costs, or none when it doesn't fit.
+fn C4Router.elbow_cost(r: C4Router, points: [f64], a: C4Box, b: C4Box) -> Option<f64> {
+    if !r.is_clear(points, a, b) { return .None }
+    let cost = r.crossings(points) * 1000000.0
+    for k in 1..points.len() / 2 {
+        let (upright, s) = stretch_at(points, k)
+        if !r.is_free(upright, s.place, s.lo, s.hi) { return .None }
+        cost += (points[2 * k] - points[2 * k - 2]).abs() + (points[2 * k + 1] - points[2 * k - 1]).abs()
+    }
+    .Some(cost)
+}
+
+/// The first line that fits and costs less than `limit`, with its middle stretch in the gap between the columns of the shapes, or between their rows.
+fn C4Router.first_elbow(r: C4Router, a: C4Box, b: C4Box, upright: bool, limit: f64) -> Option<(Vec<f64>, f64)> {
+    let forward = if upright { b.cx() > a.cx() } else { b.cy() > a.cy() }
+    let towards = if upright { geo.js.sign(b.cy() - a.cy()) } else { geo.js.sign(b.cx() - a.cx()) }
+    let (near, far) = if forward { (a, b) } else { (b, a) }
+    let lanes = if upright { lanes_across(near.x + near.w, far.x) } else { lanes_across(near.y + near.h, far.y) }
+    let (from, to) = c4_sides(upright, forward)
+    let arrivals = r.side_ports(b, to, -towards)
+    for p in r.side_ports(a, from, towards) {
+        for q in arrivals {
+            for lane in lanes {
+                let points: Vec<f64> = if upright { [a.meet_x(lane, a.cx(), p), p, lane, p, lane, q, b.meet_x(lane, b.cx(), q), q] } else {
+                    [p, a.meet_y(lane, a.cy(), p), p, lane, q, lane, q, b.meet_y(lane, b.cy(), q)]
+                }
+                if r.elbow_cost(points, a, b) is .Some(cost) && cost < limit { return .Some((points, cost)) }
+            }
+        }
+    }
+    .None
+}
+
+/// The sides that a line leaves by and arrives at, when it goes across columns or rows.
+priv fn c4_sides(upright: bool, forward: bool) -> (u64, u64) { if upright { if forward { (1, 0) } else { (0, 1) } } else if forward { (3, 2) } else { (2, 3) } }
+
+fn C4Router.elbow(mut r: C4Router, a: C4Box, b: C4Box) -> Option<C4Route> {
+    let best: Option<(Vec<f64>, f64)> = .None
+    let upright = true
+    if a.x + a.w <= b.x || b.x + b.w <= a.x { best = r.first_elbow(a, b, true, std.f64.INFINITY) }
+    if a.y + a.h <= b.y || b.y + b.h <= a.y {
+        let found = r.first_elbow(a, b, false, if best is .Some((_, cost)) { cost } else { std.f64.INFINITY })
+        if found is .Some(_) {
+            best = found
+            upright = false
+        }
+    }
+    let .Some((points, _)) = best else { return .None }
+    let (from, to) = c4_sides(upright, if upright { b.cx() > a.cx() } else { b.cy() > a.cy() })
+    r.take(points)
+    r.claim(a, from, if upright { points[1] } else { points[0] })
+    r.claim(b, to, if upright { points[7] } else { points[6] })
+    .Some(r.bent(points.clone(), 0.0, 0.0, if upright { C4_NARROW } else { C4_WIDE }))
+}
+
+/// A line around the shapes in its way, which leaves and arrives on the same `side`. `step` is how many lanes out it went, 5 when none was free.
+struct C4Detour { points: Vec<f64>, side: u64, from: f64, to: f64, step: f64 }
+
+/// A line between shapes in a column, which is upright, or in a row, with others in its way.
+struct C4Passage { a: C4Box, b: C4Box, upright: bool, blocking: Vec<C4Box> }
+
+/// Where the shapes end on one side of the line.
+fn C4Passage.lane(p: C4Passage, forward: bool) -> f64 {
+    let lane = -std.f64.INFINITY
+    let sign = if forward { 1.0 } else { -1.0 }
+    let boxes = p.blocking.clone()
+    boxes.append_move([p.a, p.b])
+    for o in boxes {
+        let edge = if p.upright { o.x } else { o.y }
+        if forward { edge += if p.upright { o.w } else { o.h } }
+        lane = geo.js.max(lane, sign * edge)
+    }
+    sign * lane
+}
+
+/// Whether no other shape beside the line is further out on that side than its lane.
+fn C4Router.is_outside(r: C4Router, p: C4Passage, forward: bool) -> bool {
+    let lane = p.lane(forward)
+    let (a, b) = (p.a, p.b)
+    let lo = if p.upright { geo.js.min(a.y, b.y) } else { geo.js.min(a.x, b.x) }
+    let hi = if p.upright { geo.js.max(a.y + a.h, b.y + b.h) } else { geo.js.max(a.x + a.w, b.x + b.w) }
+    for o in r.others {
+        if o.id == a.id || o.id == b.id { continue }
+        let beside = if p.upright { o.y < hi && o.y + o.h > lo } else { o.x < hi && o.x + o.w > lo }
+        let start = if p.upright { o.x } else { o.y }
+        let end = start + (if p.upright { o.w } else { o.h })
+        if beside && (if forward { end > lane } else { start < lane }) { return false }
+    }
+    true
+}
+
+fn C4Passage.points(p: C4Passage, lane: f64, from: f64, to: f64) -> Vec<f64> {
+    if p.upright { return [p.a.meet_x(lane, p.a.cx(), from), from, lane, from, lane, to, p.b.meet_x(lane, p.b.cx(), to), to] }
+    [from, p.a.meet_y(lane, p.a.cy(), from), from, lane, to, lane, to, p.b.meet_y(lane, p.b.cy(), to)]
+}
+
+/// The way around on one side: each end leaves its shape a quarter of the way from the middle towards the other, clear of the straight lines that meet
+/// the middle of that side. The lane runs a little further out for each line already along that gap, and never behind a shape.
+fn C4Router.detour(r: C4Router, p: C4Passage, forward: bool) -> C4Detour {
+    let sign = if forward { 1.0 } else { -1.0 }
+    let side: u64 = if p.upright { if forward { 1 } else { 0 } } else if forward { 3 } else { 2 }
+    let towards = if p.upright { geo.js.sign(p.b.cy() - p.a.cy()) } else { geo.js.sign(p.b.cx() - p.a.cx()) }
+    let from = r.side_ports(p.a, side, towards)[0]
+    let to = r.side_ports(p.b, side, -towards)[0]
+    let lane = p.lane(forward)
+    let points = p.points(lane + sign * C4_LANE, from, to)
+    for k in 0..5 {
+        let place = lane + sign * (C4_LANE + k.to_f64() * C4_LANE_STEP)
+        let tried = p.points(place, from, to)
+        if !r.is_clear(tried, p.a, p.b) { continue }
+        points = tried
+        if r.is_free(p.upright, place, from, to) { return C4Detour { points, side, from, to, step: k.to_f64() } }
+    }
+    C4Detour { points, side, from, to, step: 5.0 }
+}
+
+/// A detour takes the outside of the drawing when only one side is outside, leaving the gaps between columns and rows to the lines that cross them.
+/// Otherwise it takes the side where it crosses fewer lines, then the one where it runs nearer its shapes.
+fn C4Router.around(mut r: C4Router, p: C4Passage, natural: bool) -> C4Route {
+    let out = r.is_outside(p, natural)
+    let back = r.is_outside(p, !natural)
+    let first = r.detour(p, natural)
+    let forward = natural
+    let way = first
+    if back != out {
+        if back {
+            forward = !natural
+            way = r.detour(p, forward)
+        }
+    } else {
+        let other = r.detour(p, !natural)
+        if r.crossings(other.points) * 8.0 + other.step < r.crossings(way.points) * 8.0 + way.step {
+            forward = !natural
+            way = other
+        }
+    }
+    r.take(way.points)
+    r.claim(p.a, way.side, way.from)
+    r.claim(p.b, way.side, way.to)
+    if !p.upright { return r.bent(way.points, 0.0, 0.0, C4_WIDE) }
+    r.bent(way.points, if forward { 1.0 } else { -1.0 }, C4_LEAN, C4_NARROW)
+}
+
+/// From a shape to itself, beside it.
+fn C4Router.loop_back(r: C4Router, a: C4Box) -> C4Route {
+    let spread = geo.js.min(a.h / 2.0 - 4.0, 10.0)
+    let len = hypot(C4_LOOP, spread)
+    let x = a.x + a.w
+    let cy = a.cy()
+    let ux = C4_LOOP / len
+    let uy = spread / len
+    let start = xy(x + ux * r.start_trim, cy - spread - uy * r.start_trim)
+    let end = xy(x + ux * r.end_trim, cy + spread + uy * r.end_trim)
+    let path = EdgePath { d: "M${start}C${xy(x + C4_LOOP, cy - spread * 2.0)} ${xy(x + C4_LOOP, cy + spread * 2.0)} $end", sx: x, sy: cy - spread, sdx: -ux, sdy: uy, ex: x, ey: cy + spread, edx: -ux, edy: -uy }
+    C4Route { path, x0: x + C4_LOOP + 4.0, y0: cy, x1: x + C4_LOOP + 4.0, y1: cy, nx: 1.0, room: 64.0, points: [] }
+}
+
+/// Routes a line from a to b. `shift` moves it sideways when another runs the opposite way.
+fn C4Router.route(mut r: C4Router, a: C4Box, b: C4Box, shift: f64) -> C4Route {
+    if a.id == b.id { return r.loop_back(a) }
+    let (sx, sy, ex, ey) = c4_connect(a, b, shift)
+    let blocking: Vec<C4Box> = []
+    if r.careful && !a.holds(b) && !b.holds(a) { for o in r.others { if o.id != a.id && o.id != b.id && o.is_crossed([sx, sy, ex, ey]) { blocking.push(o) } } }
+    let straight = sx == ex || sy == ey
+    if !blocking.is_empty() {
+        if straight { return r.around(C4Passage { a, b, upright: sx == ex, blocking }, if sx == ex { ey > sy } else { ex < sx }) }
+        if r.elbow(a, b) is .Some(route) { return route }
+    }
+    let len = or_one(hypot(ex - sx, ey - sy))
+    let dx = (ex - sx) / len
+    let dy = (ey - sy) / len
+    if straight { r.take([sx, sy, ex, ey]) }
+    let d = "M${xy(sx + dx * r.start_trim, sy + dy * r.start_trim)}L${xy(ex - dx * r.end_trim, ey - dy * r.end_trim)}"
+    let shifted = shift != 0.0
+    C4Route {
+        path: EdgePath { d, sx, sy, sdx: -dx, sdy: -dy, ex, ey, edx: dx, edy: dy }
+        x0: sx
+        y0: sy
+        x1: ex
+        y1: ey
+        nx: if shifted { -dy } else { 0.0 }
+        ny: if shifted { dx } else { 0.0 }
+        room: if dx.abs() > dy.abs() { C4_NARROW } else { C4_WIDE }
+        points: [sx, sy, ex, ey]
+    }
+}
