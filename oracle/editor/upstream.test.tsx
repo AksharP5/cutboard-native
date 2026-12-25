@@ -16,7 +16,10 @@ import { CaptureUpdateAction } from "@excalidraw/history";
 import { configure, getConfig } from "@testing-library/react";
 
 import { act, fireEvent, GlobalTestState } from "../test-utils";
-import { codeOf, Recorder } from "./recorder";
+import { convertElementTypePopupAtom } from "../../components/ConvertElementTypePopup";
+import { editorJotaiStore } from "../../editor-jotai";
+import { arcUnitAtom } from "../../ellipseArcUnit";
+import { codeOf, imageSizes, Recorder } from "./recorder";
 
 import type { AppState } from "../../types";
 
@@ -24,11 +27,11 @@ const { h } = window;
 const out = process.env.REPLAY_OUT!;
 /** Such as `move`, or `element/resize`. */
 const suite = process.env.REPLAY_UPSTREAM!;
-const file = suite.split("/").at(-1);
+const file = suite.split("/").at(-1)!;
 const only = process.env.REPLAY_CASE;
 
 /** Tools and settings that a host page forces on the editor, which this one does not have, and what React batches. */
-const SKIPPED = ["props.activeTool", "custom tool", "in the same React flush", "toggling `interaction`", "props.onDuplicate", "until an animated lock settles"];
+const SKIPPED = ["props.activeTool", "custom tool", "in the same React flush", "toggling `interaction`", "props.onDuplicate", "until an animated lock settles", "dragging the label along the arrow"];
 
 /** The state that `patch_state` in `replay_state_tests.blood` can set. */
 const PATCHABLE = [
@@ -40,7 +43,7 @@ const PATCHABLE = [
   "currentItemOpacity", "currentItemRoundness", "currentItemFontFamily", "currentItemFontSize", "currentItemTextAlign",
   "currentItemStartArrowhead", "currentItemEndArrowhead", "currentItemArrowType", "currentItemStrokeVariability",
   "currentItemStickynoteStrokeColor", "currentItemStickynoteBackgroundColor", "viewBackgroundColor",
-  "scrollConstraints", "width", "height", "offsetLeft", "offsetTop", "activeTool",
+  "scrollConstraints", "frameRendering", "width", "height", "offsetLeft", "offsetTop", "activeTool",
 ] as const satisfies readonly (keyof AppState)[];
 
 const widths: Record<string, number> = existsSync(`${out}/widths.json`) ? JSON.parse(readFileSync(`${out}/widths.json`, "utf8")) : {};
@@ -51,7 +54,10 @@ let app: unknown = null;
 let recorder: Recorder | null = null;
 let current: { [key: string]: unknown } | null = null;
 let stateThen: { [key: string]: string } = {};
-let lineThen = "";
+let arcUnitThen = "percent";
+let imagesThen = "{}";
+let isPopupOpenThen = false;
+let lineThen = "null";
 let sceneThen = "";
 let undoThen = 0;
 let toolThen = "";
@@ -71,12 +77,20 @@ const patchNow = () => {
     if (now !== stateThen[key]) patch[key] = h.state[key];
     stateThen[key] = now;
   }
-  // Putting the handles of a line away; `patch_state` cannot bring them.
-  const line = h.state.selectedLinearElement?.elementId ?? "";
-  if (!line && lineThen) patch.selectedLinearElement = null;
+  const { elementId: id, isEditing } = h.state.selectedLinearElement ?? {};
+  const line = JSON.stringify(id ? { id, isEditing } : null);
+  if (line !== lineThen) patch.selectedLinearElement = JSON.parse(line);
   lineThen = line;
+  const arcUnit = editorJotaiStore.get(arcUnitAtom);
+  if (arcUnit !== arcUnitThen) patch.arcUnit = arcUnitThen = arcUnit;
+  const images = JSON.stringify(imageSizes());
+  if (images !== imagesThen) Object.assign(patch, imageSizes());
+  imagesThen = images;
   return patch;
 };
+
+/** Tests open it without an event. */
+const isPopupOpen = () => Boolean(editorJotaiStore.get(convertElementTypePopupAtom));
 
 const finish = () => {
   if (current && recorder?.steps.length) recorded.push({ ...current, steps: recorder.steps, after: recorder.after });
@@ -94,14 +108,20 @@ const catchUp = () => {
     if (isLost) return;
     recorder = new Recorder();
     stateThen = {};
-    lineThen = "";
+    lineThen = "null";
+    arcUnitThen = "percent";
+    imagesThen = "{}";
+    isPopupOpenThen = false;
+    followSketch();
     const state = patchNow();
     const elements = JSON.parse(sceneNow());
     h.app.store.scheduleAction(CaptureUpdateAction.NEVER);
     h.app.store.commit(h.app.scene.getElementsMapIncludingDeleted(), h.state);
     h.history.clear();
     const start = recorder.begin();
-    current = { name, formFactor: h.app.editorInterface.formFactor, elements: recorder.rename(elements), state: recorder.patch(state as Partial<AppState>), before: start };
+    // Drawn ids would be drawn again by the replayer. Names like "frame" are values of other properties too.
+    const hasOwnNames = !elements.every(({ id }: { id: string }) => /^id\d+$/.test(id));
+    current = { name, formFactor: h.app.editorInterface.formFactor, elements: hasOwnNames ? elements : recorder.rename(elements), state: recorder.patch(state as Partial<AppState>), before: start };
   } else if (!isLost && recorder) {
     const scene = sceneNow();
     const tool = h.state.activeTool.type;
@@ -120,11 +140,29 @@ const catchUp = () => {
       });
     }
   }
+  if (isPopupOpen() !== isPopupOpenThen) isLost = true;
+};
+
+/** Tests hand points to a sketch without moving the pointer, and lose a release by asking for what makes up for it. */
+const followSketch = () => {
+  const { trail } = h.app.drawShape;
+  const addPoint = trail.addPointToPath.bind(trail);
+  trail.addPointToPath = (x, y, ...rest) => {
+    if (nested) addPoint(x, y, ...rest);
+    else fireEvent.pointerMove(GlobalTestState.interactiveCanvas, { clientX: x, clientY: y });
+  };
+  const own = h.app as unknown as { maybeCleanupAfterMissingPointerUp(event: PointerEvent | null): void };
+  const cleanUp = own.maybeCleanupAfterMissingPointerUp;
+  own.maybeCleanupAfterMissingPointerUp = event => {
+    if (nested) cleanUp(event);
+    else played(null, () => { cleanUp(event); });
+  };
 };
 
 const settled = () => {
   sceneThen = sceneNow();
   patchNow();
+  isPopupOpenThen = isPopupOpen();
   toolThen = h.state.activeTool.type;
   undoThen = h.history.undoStack.length;
   before = clocks();
@@ -201,8 +239,8 @@ for (const name of ["keyDown", "keyUp"] as const) {
     if (nested) return original[name](target, event);
     const code = event.code ?? codeOf(event.key ?? "");
     const key = event.key ?? /^(?:Key|Digit)(.)$/.exec(code)?.[1]?.toLowerCase() ?? code;
-    const isFor = [document, window, document.body].includes(target as any);
-    played(isFor ? { do: "key", key, code, ...(name === "keyUp" && { up: true }), mods: modsOf(event) } : null, () => {
+    const isFor = h.app.props.handleKeyboardGlobally && [document, window, document.body].includes(target as any);
+    played(isFor ? { do: "key", key, code, ...(name === "keyUp" && { up: true }), ...(event.repeat && { repeat: true }), mods: modsOf(event) } : null, () => {
       original[name](target, { ...event, key, code });
     });
     return true;
