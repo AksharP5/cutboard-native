@@ -1,0 +1,206 @@
+/// Commands that answer a question about the drawing.
+namespace service
+
+priv fn live_positions(e: editor.Editor) -> Vec<u64> { [i for i in 0..e.scene.elements.len() if !e.scene.elements[i].is_deleted] }
+
+/// `get_scene`
+priv fn read_scene(e: editor.Editor, p: std.json.Value, mut w: std.json.Writer) fails { Failure } {
+    let kind = text_of_field(p, "type")
+    let deleted = flag_of(p, "includeDeleted")
+    let positions: Vec<u64> = []
+    if texts_if(p, "ids") is .Some(ids) {
+        let wanted: Set<u64> = Set.new()
+        for id in ids {
+            let i = e.scene.position(id) ?? fail unknown_element(id)
+            if e.scene.elements[i].is_deleted && !deleted { fail unknown_element(id) }
+            wanted.insert(i)
+        }
+        positions = wanted.items()
+        positions.sort()
+    } else {
+        positions = [i for i in 0..e.scene.elements.len() if deleted || !e.scene.elements[i].is_deleted]
+    }
+    if kind != "" { positions.retain({ i => e.scene.elements[i].ty.name() == kind }) }
+    put_elements(mut w, "elements", e, positions)
+    w.field("appState", e.state.clean_for_export())
+    put_files(mut w, "files", e, positions)
+}
+
+/// `get_stats`
+priv fn read_stats(e: editor.Editor, p: std.json.Value, mut w: std.json.Writer) fails { Failure } {
+    let live = live_positions(e)
+    let chosen = targets(e, p, false)?
+    let types: Vec<(str, u64)> = []
+    let groups: Set<str> = Set.new()
+    for i in live {
+        let x = e.scene.elements[i]
+        let name = x.ty.name()
+        if types.find_index({ t => t.0 == name }) is .Some(at) { types[at].1 += 1 } else { types.push((move name, 1)) }
+        for g in x.group_ids { if !groups.contains(g) { groups.insert(g.clone()) } }
+    }
+    let b = bounds_of(e, live)
+    w.field_u64("elements", live.len())
+    w.field_u64("selected", chosen.len())
+    w.key("byType")
+    w.begin_object()
+    for t in types { w.field_u64(t.0, t.1) }
+    w.end_object()
+    put_bounds(mut w, "bounds", b)
+    put_bounds(mut w, "selectionBounds", bounds_of(e, chosen))
+    put_field(mut w, "width", geo.js.round(b.x2) - geo.js.round(b.x1))
+    put_field(mut w, "height", geo.js.round(b.y2) - geo.js.round(b.y1))
+    w.field_u64("images", count_of(types, "image"))
+    w.field_u64("groups", groups.len())
+    w.field_u64("frames", count_of(types, "frame") + count_of(types, "magicframe"))
+    w.field_u64("sceneBytes", minify(document_text(e)).len())
+}
+
+priv fn count_of(types: [(str, u64)], name: str) -> u64 { if types.find_index({ t => t.0 == name }) is .Some(at) { types[at].1 } else { 0 } }
+
+/// The box around the elements, of no size when there are none.
+priv fn bounds_of(e: editor.Editor, positions: [u64]) -> geo.Bounds {
+    if positions.is_empty() { return geo.Bounds { x1: 0.0, y1: 0.0, x2: 0.0, y2: 0.0 } }
+    shape.get_common_bounds(e.scene, positions)
+}
+
+/// `search`: frames by name, then texts, each from top to bottom.
+priv fn read_search(e: editor.Editor, p: std.json.Value, mut w: std.json.Writer) {
+    let query = text_of_field(p, "query")
+    let folds = !flag_of(p, "caseSensitive")
+    let needle = if folds { std.text.lower(query) } else { query.clone() }
+    w.field_str("query", query)
+    w.key("matches")
+    w.begin_array()
+    let frames = [i for i in live_positions(e) if e.scene.elements[i].is_frame_like()]
+    let texts = [i for i in live_positions(e) if e.scene.elements[i].ty is .Text]
+    frames.sort_by({ a, b => number_order(e.scene.elements[a].y, e.scene.elements[b].y) })
+    texts.sort_by({ a, b => number_order(e.scene.elements[a].y, e.scene.elements[b].y) })
+    for i in texts { frames.push(i) }
+    for i in frames {
+        if needle == "" { break }
+        let x = e.scene.elements[i]
+        let text = if x.ty is .Text { x.original_text.clone() } else { shape.get_frame_like_title(x) }
+        let hay = if folds { std.text.lower(text) } else { text.clone() }
+        // Lowering keeps almost every text's length. Where it doesn't, the places are those of the lowered text.
+        for at in places_of(hay, needle) {
+            w.begin_object()
+            w.field_str("id", x.id)
+            w.field_str("type", x.ty.name())
+            w.field_str("text", text)
+            w.field_u64("index", at)
+            w.key("ranges")
+            w.begin_array()
+            w.begin_array()
+            w.u64(at)
+            w.u64(at + model.utf16_units(needle).len())
+            w.end_array()
+            w.end_array()
+            put_bounds(mut w, "bounds", shape.get_element_bounds(x, e.scene))
+            if x.container_id is .Some(id) { w.field_str("containerId", id) }
+            w.end_object()
+        }
+    }
+    w.end_array()
+}
+
+priv fn number_order(a: f64, b: f64) -> std.Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+
+/// Where the needle is, in UTF-16 units, without overlaps.
+priv fn places_of(hay: str, needle: str) -> Vec<u64> {
+    let h = model.utf16_units(hay)
+    let n = model.utf16_units(needle)
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    while i + n.len() <= h.len() {
+        let same = true
+        for k in 0..n.len() {
+            if h[i + k] != n[k] {
+                same = false
+                break
+            }
+        }
+        if same {
+            out.push(i)
+            i += n.len()
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+/// `get_actions`
+priv fn read_actions(mut e: editor.Editor, mut w: std.json.Writer) {
+    w.key("actions")
+    w.begin_array()
+    for name in editor.ACTION_NAMES { put_action(mut e, mut w, name) }
+    w.end_array()
+}
+
+/// `get_context_menu`: what the menu would offer at a point of the drawing.
+priv fn read_context_menu(mut e: editor.Editor, p: std.json.Value, mut w: std.json.Writer) {
+    let at = geo.pt(number_of(p, "x"), number_of(p, "y"))
+    let hit = e.get_element_at_position(at, editor.HitOptions { prefer_selected: true, include_locked: true })
+    let kept_ids = e.state.selected_element_ids.clone()
+    let kept_groups = e.state.selected_group_ids.clone()
+    if hit is .Some(i) {
+        if !e.is_selected(e.scene.elements[i].id) {
+            let state = state_selecting(e, [i])
+            e.state.selected_element_ids = state.selected_element_ids.clone()
+            e.state.selected_group_ids = state.selected_group_ids.clone()
+        }
+    }
+    let kind: model.ContextMenuKind = if hit.is_some() { .Element } else { .Canvas }
+    w.field_str("type", if hit.is_some() { "element" } else { "canvas" })
+    w.key("items")
+    w.begin_array()
+    for item in e.context_menu_items(kind) {
+        match item {
+            .Separator => w.str("separator")
+            .Do(name) => put_action(mut e, mut w, name)
+            .Arrange(sections) => for names in sections { for name in names { put_action(mut e, mut w, name) } }
+        }
+    }
+    w.end_array()
+    e.state.selected_element_ids = move kept_ids
+    e.state.selected_group_ids = move kept_groups
+}
+
+priv fn put_action(mut e: editor.Editor, mut w: std.json.Writer, name: editor.ActionName) {
+    w.begin_object()
+    w.field_str("name", name.id())
+    w.field_str("label", e.action_label(name))
+    w.field_bool("enabled", e.is_enabled(name))
+    w.key("checked")
+    if e.is_checked(name) is .Some(on) { w.bool(on) } else { w.null() }
+    let keys = name.shortcut()
+    if keys != "" { w.field_str("shortcut", editor.get_shortcut_key(keys)) }
+    w.field_bool("viewMode", name.works_in_view_mode())
+    if action_data(name) is .Some(kind) {
+        w.field_bool("requiresData", action_needs_data(name))
+        w.key("dataSchema")
+        kind.write_schema(mut w)
+    } else {
+        w.field_bool("requiresData", false)
+    }
+    w.field_bool("available", true)
+    w.end_object()
+}
+
+/// `get_tools`
+priv fn read_tools(mut w: std.json.Writer) {
+    w.key("tools")
+    w.begin_array()
+    for t in TOOL_NAMES {
+        w.begin_object()
+        w.field_str("type", t.name)
+        w.field_str("label", t.label)
+        for keys in editor.TOOL_KEYS {
+            if keys.tool != t.tool { continue }
+            if keys.letters != "" { w.field_str("letters", if keys.shift { std.text.upper(keys.letters) } else { keys.letters.clone() }) }
+            if keys.digit != "" { w.field_str("digit", keys.digit) }
+        }
+        w.end_object()
+    }
+    w.end_array()
+}

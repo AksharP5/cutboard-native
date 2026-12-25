@@ -1,0 +1,102 @@
+/// Carries out the editing commands. `Session.call` makes what they do one undo step, or takes it back.
+namespace service
+
+priv fn run_edit(mut s: Session, mut e: editor.Editor, method: str, p: std.json.Value, now: f64, mut w: std.json.Writer)
+    needs { std.sys.Fs, std.tasks.Tasks } fails { Failure }
+{
+    match method {
+        "create_elements" => {
+            let list = p.get_view("elements") ?? fail invalid("create_elements needs elements.")
+            let given: Vec<std.json.Value> = []
+            for i in 0..list.len() { if list.at_view(i) is .Some(x) { given.push(x.to_owned()) } }
+            write_ids(mut w, "ids", create_elements(mut e, given, "elements")?)
+        }
+        "update_elements" => write_ids(mut w, "ids", update_elements(mut e, p.get_view("updates") ?? fail invalid("update_elements needs updates."))?)
+        "set_position" => write_ids(mut w, "ids", set_position(mut e, p)?)
+        "set_dimension" => write_ids(mut w, "ids", set_dimension(mut e, p)?)
+        "delete_elements" => {
+            let chosen = targets(e, p, true)?
+            write_ids(mut w, "ids", delete_elements(mut e, chosen))
+        }
+        "connect" => {
+            let (ids, arrow) = connect(mut e, p)?
+            write_ids(mut w, "ids", ids)
+            w.field_str("arrowId", arrow)
+        }
+        "add_text" => write_ids(mut w, "ids", add_text(mut e, p)?)
+        "add_points" => {
+            let i = add_points(mut e, p)?
+            write_points_of(mut w, e.scene.elements[i])
+        }
+        "delete_points" => {
+            if delete_points(mut e, p)? is .Some(i) { write_points_of(mut w, e.scene.elements[i]) } else { write_ids(mut w, "ids", [text_of_field(p, "id")]) }
+        }
+        "duplicate" => {
+            let chosen = targets(e, p, true)?
+            write_ids(mut w, "ids", duplicate_elements(mut e, chosen, number_of(p, "dx"), number_of(p, "dy")))
+        }
+        "cut" => {
+            let chosen = targets(e, p, true)?
+            write_copied(mut w, mut e, chosen)
+            let _ = delete_elements(mut e, chosen)
+        }
+        "crop_image" => {
+            crop_image(mut e, p)?
+            w.field_str("id", text_of_field(p, "id"))
+        }
+        "uncrop_image" => {
+            let _ = uncrop_images(mut e, [text_of_field(p, "id")])?
+            w.field_str("id", text_of_field(p, "id"))
+        }
+        "uncrop_images" => write_ids(mut w, "ids", uncrop_images(mut e, texts_if(p, "ids") ?? [])?)
+        "bucket_fill" => run_bucket_fill(mut e, p, mut w)?
+        "group" => {
+            let chosen = targets(e, p, true)?
+            if chosen.len() < 2 { fail invalid("Select at least two elements to group.") }
+            w.field_str("groupId", group_elements(mut e, chosen))
+        }
+        "ungroup" => ungroup_elements(mut e, targets(e, p, true)?)
+        "align" => align(mut e, p)?
+        "distribute" => distribute(mut e, p)?
+        "reorder" => reorder(mut e, p)?
+        "lock" | "unlock" => {
+            for i in targets(e, p, true)? { let _ = e.scene.mutate(i, model.ElementUpdate { locked: .Some(method == "lock") }) }
+        }
+        "set_style" => {
+            let changed = set_style(mut e, p)?
+            w.field("style", style_fields(e.state, "").finish())
+            write_ids(mut w, "ids", ids_at(e, changed))
+        }
+        _ => run_insert(mut s, mut e, method, p, now, mut w)?
+    }
+}
+
+priv fn write_points_of(mut w: std.json.Writer, x: model.Element) {
+    w.field_str("id", x.id)
+    put_points(mut w, "points", x.points)
+}
+
+/// The elements as clipboard text, with their ids.
+priv fn write_copied(mut w: std.json.Writer, mut e: editor.Editor, chosen: [u64]) {
+    let ids = ids_at(e, chosen)
+    w.field_str("text", data.serialize_as_clipboard_json(e.scene, chosen, .Some(e.files), mut e.scene.env))
+    write_ids(mut w, "ids", ids)
+}
+
+priv fn run_bucket_fill(mut e: editor.Editor, p: std.json.Value, mut w: std.json.Writer) fails { Failure } {
+    let filled = bucket_fill(mut e, p) catch {
+        shape.BucketFillFailure.NoOwner => return refuse_fill(mut w, "no_owner")
+        shape.BucketFillFailure.OpenRegion => return refuse_fill(mut w, "open_region")
+        shape.BucketFillFailure.TooComplex => return refuse_fill(mut w, "too_complex")
+        shape.BucketFillFailure.TooSmall => return refuse_fill(mut w, "too_small")
+        shape.BucketFillFailure.InvalidPolygon => return refuse_fill(mut w, "invalid_polygon")
+        Failure { code, message } => fail Failure { code, message }
+    }
+    w.field_bool("filled", true)
+    write_ids(mut w, "ids", filled)
+}
+
+priv fn refuse_fill(mut w: std.json.Writer, reason: str) {
+    w.field_bool("filled", false)
+    w.field_str("reason", reason)
+}
