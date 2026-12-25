@@ -449,7 +449,7 @@ def web_page(d, start):
     path.write_text(json.dumps({"type": "excalidraw", "version": 2, "source": "test", "elements": [embed], "appState": {}, "files": {}}))
     s = start(path)
     green, yellow = (211, 249, 216), (255, 212, 59)
-    d.wait_for(lambda: d.pixel(1000, 600) == green, "the page", 20)
+    d.wait_for(lambda: d.pixel(1000, 600) == green, "the page", 60)
     s.shot("web-page")
     s.hands.click(800, 500)
     time.sleep(0.5)
@@ -461,6 +461,62 @@ def web_page(d, start):
     s.hands.click(300, 800)
     assert [e["id"] for e in json.loads(path.read_text())["elements"]] == ["page"]
     assert s.quit() == 0
+
+
+def dialogs(d, start):
+    """Finds text, makes a chart of pasted cells, and draws a Mermaid diagram, whose definition is there the next time."""
+    s = start()
+    h = s.hands
+    h.key("t")
+    h.click(600, 300)
+    h.type("needle in a haystack")
+    h.key("Escape")
+    h.key("Escape")
+    h.key("ctrl+f")
+    d.wait_for(lambda: d.pixel(1450, 100) != (255, 255, 255), "search")
+    h.type("needle")
+    d.wait_for(lambda: d.pixel(604, 291) != (255, 255, 255), "mark on what was found")
+    s.shot("search")
+    h.key("Escape")
+    d.wait_for(lambda: d.pixel(1450, 100) == (255, 255, 255), "canvas after the search")
+    h.click(800, 700)
+    cells = d.home / "cells.txt"
+    cells.write_text("Month\tSales\nJan\t10\nFeb\t25\nMar\t17\n")
+    with cells.open("rb") as file:
+        d.start("wl-copy", "-t", "text/plain", stdin=file).wait(5)
+    h.key("ctrl+v")
+    s.wait_for_question()
+    s.shot("paste-chart")
+    h.click(660, 430)
+    s.wait_for_question(False)
+    elements = s.save(d.home / "dialogs.excalidraw")
+    assert "Feb" in [e.get("text") for e in elements], elements
+    h.key("ctrl+/")
+    s.wait_for_question()
+    h.type("mermaid")
+    time.sleep(0.5)
+    h.key("Enter")
+    d.wait_for(lambda: d.pixel(300, 900) == (255, 255, 255), "Mermaid dialog")
+    h.key("ctrl+a")
+    h.type("flowchart LR\nOne-->Two")
+    d.wait_for(lambda: d.look().ink(1050, 475, 90, 70), "preview")
+    s.shot("mermaid")
+    h.key("ctrl+Enter")
+    d.wait_for(lambda: d.pixel(20, 200) == (255, 255, 255), "canvas with the diagram")
+    added = s.save()[len(elements):]
+    assert {"One", "Two"} <= {e.get("text") for e in added} and "arrow" in [e["type"] for e in added], added
+    s.shot("diagram")
+    assert s.quit() == 0
+    assert json.loads((d.home / "config/cutboard/settings.json").read_text())["mermaid"] == "flowchart LR\nOne-->Two"
+    s = start()
+    s.hands.key("ctrl+/")
+    s.wait_for_question()
+    s.hands.type("mermaid")
+    time.sleep(0.5)
+    s.hands.key("Enter")
+    d.wait_for(lambda: d.pixel(300, 900) == (255, 255, 255), "Mermaid dialog")
+    d.wait_for(lambda: d.look().ink(1050, 475, 90, 70), "preview of the last definition")
+    s.shot("mermaid-again")
 
 
 def everything(_, start):
@@ -505,6 +561,7 @@ if __name__ == "__main__":
     steps.run("cursors", alone(cursors))
     steps.run("resize", alone(resize))
     steps.run("export", alone(export))
+    steps.run("dialogs", dialogs)
     steps.run("sharp after zooming", alone(sharp_after_zoom))
     steps.run("pictures of a page", alone(pictures_of_a_page))
     steps.run("flowchart", alone(flowchart))

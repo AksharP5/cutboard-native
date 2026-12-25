@@ -23,6 +23,8 @@ pub linear struct Desk {
     cursors: Cursors
     /// What takes long and is to be done beside the window.
     jobs: Vec<Job>
+    /// How many files are being read to be opened.
+    opening: u32
     settings: Settings
     /// The size of the window when it doesn't fill the screen.
     size: geo.Size
@@ -84,6 +86,7 @@ pub fn Desk.open(move window: platform.Window, move settings: Settings, places: 
     interface.display_width = window.display_width()
     interface.parts.is_system_dark = platform.system_theme() is .Dark
     interface.parts.lang = settings.language()
+    if settings.text("mermaid") is .Some(definition) { if definition != "" { interface.parts.mermaid.definition = definition } }
     interface.parts.choose_theme(mut e, settings.theme())
     let host = service.Host.new(places, font_path(), std.sys.Process.pid().to_u64(), address, true)
     host.session.language = interface.parts.lang
@@ -92,7 +95,7 @@ pub fn Desk.open(move window: platform.Window, move settings: Settings, places: 
     let pages = web.Pages.new(page_options(places, interface.parts.lang))
     let desk = Desk {
         window: move window, editor: move e, chrome: move interface, cursor: .Auto, is_typing: false, images: render.ImageCache.new(), view: move view, pages: move pages
-        time, buttons: 0, title: "", dialogs: [], folder: platform.documents_dir() ?? "", cursors: Cursors {}, jobs: []
+        time, buttons: 0, title: "", dialogs: [], folder: platform.documents_dir() ?? "", cursors: Cursors {}, jobs: [], opening: 0
         settings: move settings, size: geo.Size { width: size.width, height: size.height }
         host: move host, due: .None, drawing: 0, arrival: .None, asking: .None, given_up: .None, plan: .None, changed_file: .None, trouble: "", language, library_stamp: "", stopped_export: 0, held: [], is_closing: false
     }
@@ -218,7 +221,7 @@ pub fn Desk.handle(mut d: Desk, mut app: platform.App, move event: platform.Even
         .DragLeave { .. } => d.send(mut app, .DragLeave)
         .Drop(drop) => d.on_drop(mut app, move drop)
         // macOS hands links over like files.
-        .OpenFile { path } => if service.is_library_link(path) { d.fetch_library(path) } else { d.jobs.push(.Open { path }) }
+        .OpenFile { path } => if service.is_library_link(path) { d.fetch_library(path) } else { d.read_file(.Open { path }) }
         .Theme(theme) => {
             d.chrome.parts.is_system_dark = theme is .Dark
             d.chrome.invalidate()

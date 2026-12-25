@@ -37,6 +37,8 @@ pub struct Answer {
     pub copy: Option<Copied> = .None
     /// A drawing to show instead of the one in the window. It was read already, so opening it won't wait for the disk.
     pub opens: Option<str> = .None
+    /// The job was one that `Job.opens_file` is about.
+    pub ends_opening: bool = false
     /// What is in the library now, and what its file looked like when it was last read or written.
     pub library: Option<Vec<model.LibraryItem>> = .None
     pub library_stamp: str = ""
@@ -55,6 +57,15 @@ priv const LARGEST_FILE: u64 = 512 * 1024 * 1024
 
 pub fn Job.is_picture(j: Job) -> bool { j is .Export(_) | .PrepareImage { .. } | .ShowFile { .. } | .FetchImages { .. } | .FetchLibrary { .. } }
 
+/// Whether the person waits for a drawing. A picture is only told by its name here, and has a sign of its own.
+pub fn Job.opens_file(j: Job) -> bool {
+    match j {
+        .Open { .. } => true
+        .ReadDropped { paths, .. } => paths.any { path => !data.is_supported_image_file_type(data.get_mime_type(editor.file_name(path))) }
+        _ => false
+    }
+}
+
 /// How often the interface hears how far an export is.
 priv const REPORT_EVERY_NS: u64 = 50_000_000
 
@@ -63,7 +74,10 @@ fn work(jobs: std.sync.Channel<Job>, answers: std.sync.Channel<Answer>, stopped:
     while true {
         let next = try jobs.recv()
         let .Ok(job) = move next else { return }
-        let _ = answers.send(do_job(move job, answers, stopped, places, waker))
+        let opens_file = job.opens_file()
+        let answer = do_job(move job, answers, stopped, places, waker)
+        answer.ends_opening = opens_file
+        let _ = answers.send(move answer)
         waker.wake(0)
     }
 }

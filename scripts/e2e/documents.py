@@ -7,6 +7,7 @@ Runs on a private desktop (see desktop.py). Says what each step came to, and fai
 
 import hashlib
 import json
+import os
 import signal
 import sys
 import time
@@ -197,7 +198,7 @@ def changed_outside(d, start):
     time.sleep(1.1)
     write(path, box("theirs"), box("other", 300))
     close(d, "source")
-    time.sleep(0.6)
+    d.wait_for(lambda: d.look().ink(990, 440, 30, 120), "box that the other program added")
     draw(s)
     assert len(s.save()) == 3
 
@@ -377,6 +378,23 @@ def no_permission(d, start):
     assert ids(path) == ["a"]
 
 
+def slow_file(d, start):
+    """A file that is long in coming, as from another computer, holds nothing up, and the window says that it loads."""
+    s = start(write(d.home / "one.excalidraw", box("only")))
+    path = d.home / "slow.excalidraw"
+    os.mkfifo(path)
+    drop(s, "uris", path)
+    with path.open("wb") as pipe:
+        s.wait_for_question(False)
+        d.wait_for(lambda: d.look().ink(760, 460, 80, 80), "sign of loading")
+        s.shot("loading")
+        whole = write(d.home / "whole.excalidraw", box("slow", 100, 100))
+        pipe.write(whole.read_bytes())
+        whole.replace(path)
+    d.wait_for(lambda: d.title() == "slow.excalidraw - Cutboard", "slow drawing")
+    s.shot("loaded")
+
+
 def unreadable(d, start):
     """A file that is no drawing says so, and is never written to."""
     path = d.home / "broken.excalidraw"
@@ -434,7 +452,7 @@ def main():
         ("untitled keeps itself", keeps_itself), ("naming the untitled one", named), ("closing", closing), ("recovers", recovers),
         ("quits while saving", quits_while_saving), ("ended by the system", ended_by_system), ("conflict", conflict), ("changed outside", changed_outside), ("two windows", two_windows),
         ("opens another", opens_other), ("commands", commands), ("agent without variables", agent_without_variables), ("centred", centred), ("links", links), ("settings", settings), ("old drawings", old_drawings), ("unsaved work of the old version", old_unsaved_work),
-        ("no permission", no_permission), ("unreadable", unreadable), ("picture with a scene", picture_with_scene), ("library", library), ("link of a library", library_link),
+        ("no permission", no_permission), ("slow file", slow_file), ("unreadable", unreadable), ("picture with a scene", picture_with_scene), ("library", library), ("link of a library", library_link),
     ]:
         steps.run(name, do)
     steps.end()
