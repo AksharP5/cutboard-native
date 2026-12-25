@@ -1,0 +1,109 @@
+/// The drawing and the state of the interface as the JSON that clients read.
+namespace service
+
+/// A tool and the name it has in commands.
+priv struct ToolName { tool: model.ToolType, name: str, label: str }
+
+priv const TOOL_NAMES: [ToolName; 19] = [
+    ToolName { tool: .Selection, name: "selection", label: "Selection" }
+    ToolName { tool: .Lasso, name: "lasso", label: "Lasso selection" }
+    ToolName { tool: .Rectangle, name: "rectangle", label: "Rectangle" }
+    ToolName { tool: .Diamond, name: "diamond", label: "Diamond" }
+    ToolName { tool: .Ellipse, name: "ellipse", label: "Ellipse" }
+    ToolName { tool: .Arrow, name: "arrow", label: "Arrow" }
+    ToolName { tool: .Line, name: "line", label: "Line" }
+    ToolName { tool: .Freedraw, name: "freedraw", label: "Draw" }
+    ToolName { tool: .Text, name: "text", label: "Text" }
+    ToolName { tool: .Image, name: "image", label: "Insert image" }
+    ToolName { tool: .Eraser, name: "eraser", label: "Eraser" }
+    ToolName { tool: .Hand, name: "hand", label: "Hand (panning tool)" }
+    ToolName { tool: .Frame, name: "frame", label: "Frame tool" }
+    ToolName { tool: .MagicFrame, name: "magicframe", label: "Wireframe to code" }
+    ToolName { tool: .StickyNote, name: "stickynote", label: "Sticky note" }
+    ToolName { tool: .Embeddable, name: "embeddable", label: "Web embed" }
+    ToolName { tool: .Laser, name: "laser", label: "Laser pointer" }
+    ToolName { tool: .Autoshape, name: "autoshape", label: "Autoshape" }
+    ToolName { tool: .BucketFill, name: "bucketfill", label: "Bucket fill" }
+]
+
+priv fn tool_name(tool: model.ToolType) -> str {
+    for t in TOOL_NAMES { if t.tool == tool { return t.name.clone() } }
+    "selection"
+}
+
+priv fn tool_named(name: str) -> Option<model.ToolType> {
+    for t in TOOL_NAMES { if t.name == name { return .Some(t.tool) } }
+    .None
+}
+
+priv fn theme_name(t: model.Theme) -> str { if t is .Dark { "dark" } else { "light" } }
+
+/// Elements in the scene as a list of JSON objects.
+priv fn put_elements(mut w: std.json.Writer, name: str, e: editor.Editor, positions: [u64]) {
+    let out = std.bytes.Bytes.with_capacity(positions.len() * 900 + 2)
+    let writer = model.ElementWriter.new()
+    out.push_byte('[')
+    for k in 0..positions.len() {
+        if k > 0 { out.push_byte(',') }
+        writer.push(mut out, e.scene.elements[positions[k]], 0)
+    }
+    out.push_byte(']')
+    put_json(mut w, name, out.into_str() ?? "[]")
+}
+
+/// `{"id":{"mimeType","id","dataURL",..}}` for the images these elements show.
+priv fn put_files(mut w: std.json.Writer, name: str, e: editor.Editor, positions: [u64]) {
+    w.key(name)
+    w.begin_object()
+    let written: Set<str> = Set.new()
+    for i in positions {
+        let id = e.scene.elements[i].file_id.clone() ?? continue
+        if written.contains(id) { continue }
+        if e.files.get(id) is .Some(file) {
+            let out = std.bytes.Bytes.new()
+            model.push_file(mut out, file, 0)
+            put_json(mut w, id, out.into_str() ?? "null")
+        }
+        written.insert(move id)
+    }
+    w.end_object()
+}
+
+/// What the interface shows: tool, view, selection, style and what is open.
+priv fn put_interface(mut w: std.json.Writer, name: str, e: editor.Editor) {
+    let s = e.state
+    w.key(name)
+    w.begin_object()
+    w.field_str("tool", tool_name(s.active_tool.ty))
+    w.field_bool("toolLocked", s.active_tool.locked)
+    write_ids(mut w, "selectedIds", s.selected_element_ids.items_view())
+    put_field(mut w, "zoom", s.zoom)
+    put_field(mut w, "scrollX", s.scroll_x)
+    put_field(mut w, "scrollY", s.scroll_y)
+    put_field(mut w, "width", s.width)
+    put_field(mut w, "height", s.height)
+    w.field_str("theme", theme_name(s.theme))
+    w.key("gridSize")
+    if s.grid_mode_enabled { put_number(mut w, s.grid_size) } else { w.null() }
+    w.field_bool("zenMode", s.zen_mode_enabled)
+    w.field_bool("viewMode", s.view_mode_enabled)
+    w.field_bool("statsOpen", s.stats.open)
+    w.field_bool("searchOpen", is_search_open(s))
+    w.field_bool("shortcutsOpen", s.open_dialog == .Some(.Help))
+    w.field_bool("commandPaletteOpen", s.open_dialog == .Some(.CommandPalette))
+    w.field_bool("hyperlinkOpen", s.show_hyperlink_popup is .Editor)
+    w.field_bool("shapeSwitchOpen", e.ui.shape_switch)
+    w.key("editingTextId")
+    if s.editing_text_element is .Some(id) { w.str(id) } else { w.null() }
+    w.field("style", style_fields(s, "").finish())
+    w.end_object()
+}
+
+priv fn is_search_open(s: model.AppState) -> bool {
+    if s.open_sidebar is .Some(bar) { bar.tab == .Some(.Search) } else { false }
+}
+
+/// The document as it would be saved, less the files when `with_files` is false.
+priv fn document_text(e: editor.Editor) -> str {
+    model.serialize_as_json(e.scene.elements, e.state.clean_for_export(), e.files, model.EXPORT_SOURCE)
+}

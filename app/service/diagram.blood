@@ -1,0 +1,62 @@
+/// Mermaid definitions as elements.
+namespace service
+
+/// The size of text that Excalidraw's own configuration for diagrams has.
+priv const DIAGRAM_FONT_SIZE: f64 = 20.0
+
+/// How much smaller text above or below the line is.
+priv const SMALLER: f64 = 1.2
+
+/// The widths of text in the fonts that the elements will have.
+priv layer ElementWidths(fonts: view std.sync.Mutex<typeface.Fonts>): mermaid.Widths {
+    fn width(text: str, size: f64, style: u8, face: mermaid.Face) -> f64 {
+        let family = if style & mermaid.STYLE_MONO != 0 {
+            model.FONT_CASCADIA
+        } else if face is .Excalifont {
+            model.FONT_EXCALIFONT
+        } else {
+            model.FONT_HELVETICA
+        }
+        let actual = if style & (mermaid.STYLE_SUB | mermaid.STYLE_SUP) != 0 { size / SMALLER } else { size }
+        fonts.with(|mut f: typeface.Fonts| -> f64 {
+            let font = f.font(.BuiltIn(family), actual)
+            typeface.get_line_width(mut f, text, font)
+        })
+    }
+}
+
+/// The elements of a Mermaid definition, or the picture of a diagram of a kind that has none.
+priv fn convert_diagram(mut e: editor.Editor, given: str, font_size: f64) -> (Vec<model.Element>, model.Files) fails { Failure } {
+    let definition = if font_size == DIAGRAM_FONT_SIZE { given.clone() } else { with_font_size(given, font_size) }
+    let file_id = e.scene.env.random_id()
+    let read: Result<mermaid.Converted, mermaid.Fault> = read_diagram(definition, file_id, e.now, mut e.fonts)
+    let converted = match move read {
+        .Ok(made) => made
+        .Err(why) => fail failure("INVALID_MERMAID", "The Mermaid definition can't be read: ${model.js_trim(why.message)}")
+    }
+    let files = model.Files.new()
+    if converted.image is .Some(image) {
+        files.insert(model.BinaryFileData.new(move file_id, data.MIME_SVG.clone(), std.bytes.of_str(image.svg), e.now))
+    }
+    let made = shape.convert_to_excalidraw_elements(converted.elements, mut e.scene.env, mut e.fonts) catch {
+        shape.SkeletonError { message } => fail invalid("The diagram can't be made: $message.")
+    }
+    (move made, move files)
+}
+
+priv fn read_diagram(definition: str, file_id: str, now: f64, mut fonts: typeface.Fonts) -> Result<mermaid.Converted, mermaid.Fault> {
+    let shared = std.sync.Mutex.new(move fonts)
+    let read: Result<mermaid.Converted, mermaid.Fault> = .Err(mermaid.plain_fault(""))
+    provide { ElementWidths(shared) } { read = try mermaid.mermaid_to_excalidraw(definition, file_id, now) }
+    fonts = shared.into_inner()
+    read
+}
+
+/// The definition with a directive for the size of its text, which goes after the settings at its top.
+priv fn with_font_size(definition: str, size: f64) -> str {
+    let directive = "%%{init: {\"themeVariables\": {\"fontSize\": \"${model.js_number_str(size)}px\"}}}%%\n"
+    if definition.starts_with("---\n") {
+        if (try definition[4..].find("\n---\n")) is .Ok(at) { return "${definition[..at + 9]}$directive${definition[at + 9..]}" }
+    }
+    "$directive$definition"
+}

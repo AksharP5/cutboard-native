@@ -1,0 +1,347 @@
+/// Draws Git graphs. Port of Pele's `diagrams/git/render.ts`.
+namespace mermaid
+
+const DOT: f64 = 7.0
+const COMMIT_STEP: f64 = 44.0
+const BRANCH_STEP: f64 = 44.0
+/// Shorter than a step, so a curve between lanes never runs through a commit on a lane it crosses.
+const BRANCH_CURVE: f64 = 36.0
+const COMMIT_GAP: f64 = 8.0
+const BRANCH_LABEL_GAP: f64 = 20.0
+const BRANCH_TAIL: f64 = 20.0
+const TAG_NOTCH: f64 = 7.0
+const TAG_GAP: f64 = 6.0
+const HALF_ROOT: f64 = 0.7071067811865476
+
+/// A commit with its place along the graph and the room it needs there. `lead` is how far before it a connector from a lane above joins its lane,
+/// so as to be clear of the tags.
+struct CommitView { commit: GitCommit, lane: u64, m: f64 = 0.0, label: Option<Label>, tags: Vec<Label>, half: f64 = 0.0, tag_half: f64 = 0.0, lead: f64 = 0.0 }
+
+/// `lo` and `hi` are the room each lane needs towards the previous and the next one, and `cross` is where it lies.
+struct GitDrawing {
+    look: Look
+    vertical: bool
+    flip: bool
+    rotate: bool
+    parallel: bool
+    views: Vec<CommitView> = []
+    index: Map<str, u64>
+    names: Vec<Label> = []
+    lo: Vec<f64>
+    hi: Vec<f64>
+    cross: Vec<f64>
+    /// The places of the commits on each lane.
+    taken: Vec<Vec<f64>> = []
+    bounds: Bounds
+}
+
+fn Bounds.grow(mut b: Bounds, x0: f64, y0: f64, x1: f64, y1: f64) {
+    if x0 < b.x0 { b.x0 = x0 }
+    if y0 < b.y0 { b.y0 = y0 }
+    if x1 > b.x1 { b.x1 = x1 }
+    if y1 > b.y1 { b.y1 = y1 }
+}
+
+/// The bounds of nothing.
+priv fn no_bounds() -> Bounds { Bounds { x0: std.f64.INFINITY, y0: std.f64.INFINITY, x1: -std.f64.INFINITY, y1: -std.f64.INFINITY } }
+
+priv fn tag_width(tag: Label) -> f64 { TAG_NOTCH + 4.0 + tag.width + 6.0 }
+
+priv fn commit_symbol(kind: CommitKind, x: f64, y: f64, color: str) -> str {
+    let place = "cx=\"${num(x)}\" cy=\"${num(y)}\""
+    let dot = "<circle $place r=\"7\" fill=\"$color\"/>"
+    match kind {
+        .Highlight => "<rect x=\"${num(x - DOT - 1.0)}\" y=\"${num(y - DOT - 1.0)}\" width=\"16\" height=\"16\" rx=\"2\" fill=\"$color\"/>"
+        .Merge => "<circle $place r=\"6\" fill=\"var(--_bg)\" stroke=\"$color\" stroke-width=\"2\"/><circle $place r=\"2.5\" fill=\"$color\"/>"
+        .Reverse => "$dot<path d=\"M${xy(x - 3.0, y - 3.0)}l6,6M${xy(x - 3.0, y + 3.0)}l6,-6\" fill=\"none\" stroke=\"var(--_bg)\" stroke-width=\"1.5\" stroke-linecap=\"round\"/>"
+        .CherryPick => cat([
+            "$dot<path d=\"M${xy(x - 2.6, y + 1.0)}L${xy(x + 0.8, y - 4.2)}L${xy(x + 2.6, y + 1.0)}\" fill=\"none\" stroke=\"var(--_bg)\" stroke-linejoin=\"round\"/>"
+            "<circle cx=\"${num(x - 2.6)}\" cy=\"${num(y + 2.2)}\" r=\"1.8\" fill=\"var(--_bg)\"/><circle cx=\"${num(x + 2.6)}\" cy=\"${num(y + 2.2)}\" r=\"1.8\" fill=\"var(--_bg)\"/>"
+        ])
+        .Normal => dot
+    }
+}
+
+fn GitDrawing.px(d: GitDrawing, m: f64, c: f64) -> f64 { if d.vertical { c } else { m } }
+fn GitDrawing.py(d: GitDrawing, m: f64, c: f64) -> f64 { if !d.vertical { c } else if d.flip { -m } else { m } }
+fn GitDrawing.point(d: GitDrawing, m: f64, c: f64) -> str { xy(d.px(m, c), d.py(m, c)) }
+
+/// Finds the room each commit and lane needs. Tags are on one side of a lane and ids on the other.
+fn GitDrawing.reserve(mut d: GitDrawing) {
+    for k in 0..d.views.len() {
+        let tags_main: f64 = 0.0
+        let tags_cross: f64 = 0.0
+        for tag in d.views[k].tags {
+            let w = tag_width(tag)
+            tags_main = geo.js.max(tags_main, if d.vertical { tag.height } else { w })
+            tags_cross += if d.vertical { w + 4.0 } else { tag.height + 3.0 }
+        }
+        let label_main: f64 = 0.0
+        let label_cross: f64 = 0.0
+        if d.views[k].label is .Some(label) && !label.lines.is_empty() {
+            if d.rotate {
+                label_cross = 3.0 + HALF_ROOT * (label.width + label.height)
+            } else {
+                label_main = if d.vertical { label.height } else { label.width }
+                label_cross = 6.0 + (if d.vertical { label.width } else { label.height })
+            }
+        }
+        d.views[k].half = geo.js.max(geo.js.max(DOT, tags_main / 2.0), label_main / 2.0)
+        d.views[k].tag_half = tags_main / 2.0
+        let tag_side = DOT + (if d.views[k].tags.is_empty() { 0.0 } else { TAG_GAP + tags_cross })
+        let label_side = DOT + label_cross
+        let lane = d.views[k].lane
+        d.lo[lane] = geo.js.max(d.lo[lane], if d.vertical { label_side } else { tag_side })
+        d.hi[lane] = geo.js.max(d.hi[lane], if d.vertical { tag_side } else { label_side })
+    }
+    if d.vertical { return }
+    for k in 0..d.views.len() {
+        if d.views[k].tag_half == 0.0 { continue }
+        for id in d.views[k].commit.parents.clone() {
+            let parent = d.index.lookup(id) ?? NONE
+            if parent != NONE && d.views[parent].lane < d.views[k].lane { d.views[k].lead = d.views[k].tag_half + 4.0 }
+        }
+    }
+}
+
+fn GitDrawing.space(d: GitDrawing, p: u64, k: u64) -> f64 {
+    let a = d.views[p].half
+    let b = d.views[k]
+    geo.js.max(geo.js.max(COMMIT_STEP, a + b.half + COMMIT_GAP), if b.lead > 0.0 { a + BRANCH_CURVE + b.lead } else { 0.0 })
+}
+
+/// Places the commits one after another, or, with `parallelCommits`, each one step after its furthest parent, so that branches that grow side
+/// by side share places. Then places the lanes.
+fn GitDrawing.place(mut d: GitDrawing) {
+    for k in 0..d.views.len() {
+        if !d.parallel {
+            d.views[k].m = if k == 0 { 0.0 } else { d.views[k - 1].m + d.space(k - 1, k) }
+            continue
+        }
+        let m: f64 = 0.0
+        for id in d.views[k].commit.parents {
+            let parent = d.index.lookup(id) ?? NONE
+            if parent < k { m = geo.js.max(m, d.views[parent].m + d.space(parent, k)) }
+        }
+        d.views[k].m = m
+    }
+    for i in 0..d.names.len() {
+        let name = d.names[i]
+        let reach = if name.lines.is_empty() { 0.0 } else if d.vertical { name.width / 2.0 + 8.0 } else { name.height / 2.0 + 2.0 }
+        d.lo[i] = geo.js.max(d.lo[i], reach)
+        d.hi[i] = geo.js.max(d.hi[i], reach)
+        if i > 0 { d.cross[i] = d.cross[i - 1] + geo.js.max(BRANCH_STEP, d.hi[i - 1] + d.lo[i] + COMMIT_GAP) }
+        d.taken.push([])
+    }
+    for k in 0..d.views.len() { d.taken[d.views[k].lane].push(d.views[k].m) }
+    if d.parallel { for i in 0..d.taken.len() { d.taken[i].sort_by { a, b => compare(a, b) } } }
+}
+
+fn GitDrawing.branches(mut d: GitDrawing, lanes: [str]) -> str {
+    let end: f64 = 0.0
+    for view in d.views { end = geo.js.max(end, view.m) }
+    let out = ""
+    for i in 0..lanes.len() {
+        let name = d.names[i].clone()
+        let color = series_color(i.to_i64())
+        let c = d.cross[i]
+        let w = name.width + 16.0
+        let h = name.height + 4.0
+        let long = if d.vertical { h } else { w }
+        let from = if name.lines.is_empty() { -BRANCH_LABEL_GAP } else { -BRANCH_LABEL_GAP - long }
+        let cx = d.px(from + long / 2.0, c)
+        let cy = d.py(from + long / 2.0, c)
+        for m in [-BRANCH_LABEL_GAP, end + BRANCH_TAIL] { d.bounds.grow(d.px(m, c), d.py(m, c), d.px(m, c), d.py(m, c)) }
+        out.push("<g class=\"pele-branch\" data-id=\"${esc_text(lanes[i])}\"><path class=\"pele-lane\" d=\"M${d.point(-BRANCH_LABEL_GAP, c)}L${d.point(end + BRANCH_TAIL, c)}\" stroke=\"$color\" stroke-dasharray=\"2 4\"/>")
+        if !name.lines.is_empty() {
+            d.bounds.grow(cx - w / 2.0, cy - h / 2.0, cx + w / 2.0, cy + h / 2.0)
+            out.push("<rect x=\"${num(cx - w / 2.0)}\" y=\"${num(cy - h / 2.0)}\" width=\"${num(w)}\" height=\"${num(h)}\" fill=\"$color\"$ROUNDED/>")
+            out.push(label_svg(name, cx, cy, " class=\"pele-label\"${color_or(series_ink_fill(d.look.palette, i.to_i64()), " fill=\"var(--_bg)\"")}"))
+        }
+        out.push("</g>")
+    }
+    out
+}
+
+/// Whether a commit stands on a lane between two places.
+fn GitDrawing.busy(d: GitDrawing, lane: u64, from: f64, to: f64) -> bool {
+    let list = d.taken[lane]
+    let low: u64 = 0
+    let high = list.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if list[mid] <= from { low = mid + 1 } else { high = mid }
+    }
+    low < list.len() && list[low] < to
+}
+
+fn GitDrawing.bend(d: GitDrawing, m: f64, s: f64, from: f64, to: f64) -> str { "C${d.point(m + s / 2.0, from)} ${d.point(m + s / 2.0, to)} ${d.point(m + s, to)}" }
+
+/// The way from a parent to a child on another lane.
+fn GitDrawing.connector(d: GitDrawing, parent: CommitView, view: CommitView, merged: bool) -> str {
+    let (c1, m1) = (d.cross[parent.lane], parent.m)
+    let (c2, m2) = (d.cross[view.lane], view.m)
+    let start = "M${d.point(m1, c1)}"
+    if m2 <= m1 {
+        let mid = (m1 + m2) / 2.0
+        return "${start}C${d.point(mid, c1)} ${d.point(mid, c2)} ${d.point(m2, c2)}"
+    }
+    // Leaves the parent at once and runs along the child's lane.
+    if !merged && !d.busy(view.lane, m1, m2) { return "$start${d.bend(m1, geo.js.min(BRANCH_CURVE, m2 - m1), c1, c2)}L${d.point(m2, c2)}" }
+    // Turns in just before the child, or before its tags when it comes from their side.
+    let to = if parent.lane < view.lane && m2 - view.lead > m1 { m2 - view.lead } else { m2 }
+    let s = geo.js.min(BRANCH_CURVE, to - m1)
+    let along = c1
+    let out = start
+    if !merged || d.busy(parent.lane, m1, m2) {
+        // Neither lane is free to run along. Between two lanes, past the ids of one and before the tags of the next, a strip stays empty.
+        along = if c1 > c2 { c2 + d.hi[view.lane] + COMMIT_GAP / 2.0 } else { c2 - d.lo[view.lane] - COMMIT_GAP / 2.0 }
+        s = geo.js.min(BRANCH_CURVE, (to - m1) / 2.0)
+        out.push(d.bend(m1, s, c1, along))
+    }
+    out.push("L${d.point(to - s, along)}C${d.point(to - s / 2.0, along)} ${d.point(to - s / 2.0, c2)} ${d.point(to, c2)}")
+    if to < m2 { out.push("L${d.point(m2, c2)}") }
+    out
+}
+
+fn GitDrawing.edges(d: GitDrawing) -> str {
+    let curves = ""
+    let lines = ""
+    for k in 0..d.views.len() {
+        let view = d.views[k]
+        for j in 0..view.commit.parents.len() {
+            let p = d.index.lookup(view.commit.parents[j]) ?? NONE
+            if p == NONE || p == k { continue }
+            let parent = d.views[p]
+            if parent.lane == view.lane {
+                lines.push("<path class=\"pele-edge\" d=\"M${d.point(parent.m, d.cross[parent.lane])}L${d.point(view.m, d.cross[view.lane])}\" stroke=\"${series_color(view.lane.to_i64())}\"/>")
+                continue
+            }
+            let merged = j > 0 && view.commit.kind == .Merge
+            let picked = j > 0 && !merged
+            curves.push("<path class=\"pele-edge${if merged { " pele-edge-merge" } else if picked { " pele-edge-cherry-pick" } else { "" }}\" d=\"${d.connector(parent, view, merged)}\" stroke=\"${series_color((if merged { parent.lane } else { view.lane }).to_i64())}\"${if picked { " stroke-dasharray=\"4 3\"" } else { "" }}/>")
+        }
+    }
+    cat([curves, lines])
+}
+
+priv fn id_back(label: Label, cx: f64, cy: f64) -> str {
+    "<rect x=\"${num(cx - label.width / 2.0 - 2.0)}\" y=\"${num(cy - label.height / 2.0 + 2.0)}\" width=\"${num(label.width + 4.0)}\" height=\"${num(label.height - 4.0)}\" rx=\"3\" fill=\"var(--_bg)\"/>"
+}
+
+/// The id of a commit beside it, trailing back the way the history came when it is turned.
+fn GitDrawing.commit_label(mut d: GitDrawing, label: Label, x: f64, y: f64) -> str {
+    let w = label.width
+    let h = label.height
+    if !d.rotate {
+        let cx = if d.vertical { x - DOT - 6.0 - w / 2.0 } else { x }
+        let cy = if d.vertical { y } else { y + DOT + 6.0 + h / 2.0 }
+        d.bounds.grow(cx - w / 2.0, cy - h / 2.0, cx + w / 2.0, cy + h / 2.0)
+        return "<g class=\"pele-commit-label\">${id_back(label, cx, cy)}${label_svg(label, cx, cy, "")}</g>"
+    }
+    let k = HALF_ROOT * h / 2.0
+    let ax = if d.vertical { x - DOT - 3.0 - k } else { x + 3.0 }
+    let ay = if d.vertical { y } else { y + DOT + 3.0 + k }
+    let reach = HALF_ROOT * w + k
+    d.bounds.grow(ax - reach, if d.flip { ay - reach } else { ay - k }, ax + k, if d.flip { ay + k } else { ay + reach })
+    "<g class=\"pele-commit-label\" transform=\"rotate(${if d.flip { "45" } else { "-45" }} ${num(ax)} ${num(ay)})\">${id_back(label, ax - w / 2.0, ay)}${label_svg(label, ax - w / 2.0, ay, "")}</g>"
+}
+
+/// The tags of a commit: a row beside the lane, or above it a stack with the first one furthest out.
+fn GitDrawing.commit_tags(mut d: GitDrawing, tags: [Label], x: f64, y: f64) -> str {
+    let out = ""
+    let offset = DOT + TAG_GAP
+    for i in 0..tags.len() {
+        let tag = tags[if d.vertical { i } else { tags.len() - 1 - i }]
+        let w = tag_width(tag)
+        let h = tag.height
+        let left = if d.vertical { x + offset } else { x - w / 2.0 }
+        let cy = if d.vertical { y } else { y - offset - h / 2.0 }
+        offset += if d.vertical { w + 4.0 } else { h + 3.0 }
+        d.bounds.grow(left, cy - h / 2.0, left + w, cy + h / 2.0)
+        out.push("<g class=\"pele-tag\"><path d=\"M${xy(left, cy)}L${xy(left + TAG_NOTCH, cy - h / 2.0)}H${num(left + w)}V${num(cy + h / 2.0)}H${num(left + TAG_NOTCH)}Z\" fill=\"var(--_s)\" stroke=\"var(--_b)\" stroke-linejoin=\"round\"/>")
+        out.push("<circle cx=\"${num(left + TAG_NOTCH)}\" cy=\"${num(cy)}\" r=\"1.5\" fill=\"var(--_b)\"/>${label_svg(tag, left + TAG_NOTCH + 4.0 + tag.width / 2.0, cy, " fill=\"var(--_fg)\"")}</g>")
+    }
+    out
+}
+
+priv fn commit_class(kind: CommitKind) -> str {
+    match kind {
+        .Normal => "normal"
+        .Reverse => "reverse"
+        .Highlight => "highlight"
+        .Merge => "merge"
+        .CherryPick => "cherry-pick"
+    }
+}
+
+fn GitDrawing.commits(mut d: GitDrawing) -> str {
+    let out = ""
+    for k in 0..d.views.len() {
+        let view = d.views[k].clone()
+        let commit = view.commit.clone()
+        let x = d.px(view.m, d.cross[view.lane])
+        let y = d.py(view.m, d.cross[view.lane])
+        d.bounds.grow(x - DOT - 1.0, y - DOT - 1.0, x + DOT + 1.0, y + DOT + 1.0)
+        let merge = if commit.kind == .Merge && commit.drawn_as != .Merge { " pele-commit-merge" } else { "" }
+        out.push("<g class=\"pele-commit pele-commit-${commit_class(commit.drawn_as)}$merge\" data-id=\"${esc_text(commit.id)}\">")
+        if !commit.message.is_empty() { out.push("<title>${esc_text(commit.message)}</title>") }
+        out.push(commit_symbol(commit.drawn_as, x, y, series_color(view.lane.to_i64())))
+        if view.label is .Some(label) && !label.lines.is_empty() { out.push(d.commit_label(label, x, y)) }
+        out.push(d.commit_tags(view.tags, x, y))
+        out.push("</g>")
+    }
+    out
+}
+
+priv fn git_flag(conf: Conf, key: str, fallback: bool) -> bool { if fallback { !conf.get(key).is_false() } else { conf.get(key).is_true() } }
+
+fn render_git(db: GitDb, config: Conf, look: Look) -> Drawing needs { Widths } {
+    let conf = config.get("gitGraph")
+    let small = geo.js.round(look.size * 0.75)
+    let medium = geo.js.round(look.size * 0.875)
+    let show_branches = git_flag(conf, "showBranches", true)
+    let show_ids = git_flag(conf, "showCommitLabel", true)
+    let lanes = db.lanes()
+    let count = lanes.len()
+    let d = GitDrawing { look: look.clone(), vertical: db.dir != "LR", flip: db.dir == "BT", rotate: git_flag(conf, "rotateCommitLabel", true), parallel: git_flag(conf, "parallelCommits", false),
+                         index: Map.new(), bounds: no_bounds(), lo: std.Vec.filled(count, DOT), hi: std.Vec.filled(count, DOT), cross: std.Vec.filled(count, 0.0) }
+    let lane_of: Map<str, u64> = Map.new()
+    for i in 0..count {
+        lane_of.insert(lanes[i].clone(), i)
+        // Mermaid writes branch names, tags and commit ids as plain text, so tags in them show as written.
+        d.names.push(plain_label(if show_branches { lanes[i][..].clone() } else { "" }, look.face, medium, 4000.0))
+    }
+    let commits = db.commits.clone()
+    commits.sort_by { a, b => compare(a.seq, b.seq) }
+    for commit in commits {
+        let labelled = show_ids && commit.kind != .CherryPick && (commit.kind != .Merge || commit.named)
+        let tags: Vec<Label> = []
+        for tag in commit.tags {
+            let label = plain_label(tag, look.face, small, 4000.0)
+            if !label.lines.is_empty() { tags.push(label) }
+        }
+        let label: Option<Label> = if labelled { .Some(plain_label(commit.id, look.face, small, 4000.0)) } else { .None }
+        d.index.insert(commit.id.clone(), d.views.len())
+        d.views.push(CommitView { commit: commit.clone(), lane: lane_of.lookup(commit.branch) ?? 0, label, tags })
+    }
+    d.reserve()
+    d.place()
+    let branches = if show_branches { d.branches(lanes) } else { "" }
+    let edges = d.edges()
+    let drawn = d.commits()
+    if d.bounds.x0 > d.bounds.x1 { d.bounds.grow(0.0, 0.0, 0.0, 0.0) }
+    let b = d.bounds
+
+    let title = title_label(db.heading.title, look.face, look.size, 4000.0)
+    let title_h = if title.height > 0.0 { title.height + 16.0 } else { 0.0 }
+    let inner = geo.js.max(b.x1 - b.x0, title.width)
+    let width = std.f64.ceil(inner + 2.0 * PAD)
+    let content = cat([
+        top_title(title, width), "<g transform=\"translate(${xy(PAD - b.x0 + (inner - (b.x1 - b.x0)) / 2.0, PAD + title_h - b.y0)})\">"
+        group_svg("class=\"pele-branches\" fill=\"none\" font-size=\"${number_text(medium)}\"", branches)
+        group_svg("class=\"pele-edges\" fill=\"none\" stroke-width=\"2\" stroke-linecap=\"round\"", edges)
+        group_svg("class=\"pele-commits\" font-size=\"${number_text(small)}\" fill=\"var(--_m)\"", drawn), "</g>"
+    ])
+    svg_document("gitGraph", width, std.f64.ceil(b.y1 - b.y0 + title_h + 2.0 * PAD), look, db.heading.acc, content)
+}

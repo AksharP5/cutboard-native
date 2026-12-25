@@ -1,0 +1,423 @@
+/// The way in for other processes: a socket with one JSON object per line. `Door.work` runs beside the window and
+/// only moves lines, so that a slow client never holds up drawing. The thread with the drawing takes what arrived and
+/// sends the answers.
+namespace service
+
+pub enum Arrival {
+    /// `file` is the drawing that the client believes is here, when it said.
+    Asked { client: u64, id: std.json.Value, method: str, params: std.json.Value, file: Option<str> }
+    Left { client: u64 }
+    /// The process was asked to end, by the system or `Door.end`.
+    Stop
+}
+
+priv struct Outgoing { client: u64, line: str, is_answer: bool }
+
+/// Told whenever something arrived. A window wakes its event queue; `Quiet` is for those that wait at the door.
+pub shareable service Doorbell { fn ring(); }
+
+pub layer Quiet: Doorbell { fn ring() {} }
+
+/// What both threads share. Borrow it in the forked `work`.
+pub struct Door {
+    /// How others get here, for `Wire.open`.
+    pub address: str
+    priv arrivals: std.sync.Channel<Arrival>
+    priv outgoing: std.sync.Channel<Outgoing>
+    priv waker: std.sys.Waker
+    priv is_closing: std.sync.Atomic<bool>
+    /// For the thread that serves it.
+    priv porter: std.sync.Channel<Porter>
+}
+
+/// What only the serving thread touches.
+priv linear struct Porter { priv listener: std.os.Fd, priv poller: std.sys.Poller, priv secret: Option<str>, priv socket: Option<str>, priv address: str, priv signals: Option<std.sys.SignalWatcher> = .None }
+
+priv const MAX_REQUEST: u64 = 64 * 1024 * 1024
+/// A client with this many open requests isn't read from until some are answered.
+priv const MAX_WAITING: u64 = 64
+priv const READ_BYTES: u64 = 256 * 1024
+priv const LISTENER: u64 = 0x1_0000_0000
+priv const WAKE: u64 = 0x1_0000_0001
+priv const SIGNAL: u64 = 0x1_0000_0002
+
+/// Opens a door that only this person can use. `socket` is the path it gets; without one it has a name of its own in the
+/// runtime folder. Windows, and `loopback`, use a port of this computer with a secret instead, and then the file at
+/// `socket` says which. What `signals` hears arrives as `Stop`. Fails `ALREADY_RUNNING` when somebody answers at
+/// `socket`.
+pub fn open_door(places: Places, socket: Option<str> = .None, loopback: bool = false, move signals: Option<std.sys.SignalWatcher> = .None) -> Door
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, std.sys.Signals } fails { Failure }
+{
+    let made = try prepare_door(places, socket, loopback)
+    let porter = match move made {
+        .Ok(p) => p
+        .Err(why) => {
+            if move signals is .Some(w) { let _ = try std.sys.Signals.close(move w) }
+            fail why
+        }
+    }
+    let Porter { listener, poller, secret, socket, address, signals: unused } = move porter
+    if move unused is .Some(w) { let _ = try std.sys.Signals.close(move w) }
+    if signals is .Some(w) { if std.sys.Signals.poll_fd(w) is .Some(fd) { let _ = try std.sys.Poll.register_fd(mut poller, fd, std.sys.Token { raw: SIGNAL }, std.sys.Interest.of(.Readable)) } }
+    let attached = try poller.waker(std.sys.Token { raw: WAKE })
+    let whole = Porter { listener: move listener, poller: move poller, secret, socket, address: address.clone(), signals: move signals }
+    match move attached {
+        .Ok(waker) => {
+            let porter: std.sync.Channel<Porter> = std.sync.Channel.new<Porter>(1)
+            match move porter.try_send(move whole) {
+                .Ok(_) => {}
+                .Err(.Full { item }) | .Err(.Closed { item }) => item.close()
+            }
+            Door {
+                porter: move porter, address, arrivals: std.sync.Channel.unbounded<Arrival>(), outgoing: std.sync.Channel.unbounded<Outgoing>()
+                waker: move waker, is_closing: std.sync.Atomic.new(false)
+            }
+        }
+        .Err(why) => {
+            whole.close()
+            fail failure("LISTEN_FAILED", "Could not listen: $why")
+        }
+    }
+}
+
+/// Listens, without anybody to be told yet.
+priv fn prepare_door(places: Places, socket: Option<str>, loopback: bool) -> Porter
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random } fails { Failure }
+{
+    let folder = if socket is .Some(path) { if std.path.parent_view(path) is .Some(up) { up.to_owned() } else { "." } } else { places.runtime.clone() }
+    make_private_folder(folder) catch { why => fail failure("LISTEN_FAILED", "Could not make a folder for the socket: $why") }
+    if !is_private(folder) { fail failure("UNSAFE_SOCKET_DIRECTORY", "Nobody else may be able to look into the folder of the socket (mode 0700): $folder") }
+    let name = random_name()?
+    let path = socket.clone() ?? join(folder, "$name.sock")
+    // Two starting at once must not take away each other's socket.
+    let claim: Option<Claim> = if socket.is_some() { take_lock(folder, base_name(path), true)? } else { .None }
+    let made = try listen_at(path, loopback || std.os.target() is .Windows, socket.is_some())
+    if move claim is .Some(held) { held.release() }
+    let listening = match move made { .Ok(there) => there, .Err(why) => fail why }
+    let Listening { listener, address, secret } = move listening
+    let opened = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        let poller = std.sys.Poll.open()?
+        std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+        poller
+    }
+    match move opened {
+        .Ok(poller) => Porter { listener: move listener, poller: move poller, secret, address, socket: if secret.is_none() || socket.is_some() { .Some(path) } else { .None } }
+        .Err(why) => {
+            std.sys.Net.close_quiet(move listener)
+            fail failure("LISTEN_FAILED", "Could not listen: $why")
+        }
+    }
+}
+
+priv fn random_name() -> str needs { std.sys.Random } fails { Failure } {
+    std.enc.hex_str(std.sys.Random.bytes(16) catch { _ => fail failure("LISTEN_FAILED", "The system gives no random numbers.") })
+}
+
+priv linear struct Listening { listener: std.os.Fd, address: str, secret: Option<str> }
+
+priv fn listen_at(path: str, loopback: bool, is_given: bool) -> Listening
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Random } fails { Failure }
+{
+    let found = try std.sys.Fs.lstat(path)
+    if found is .Ok(st) {
+        if (try Wire.open(address_at(path))) is .Ok(line) {
+            line.close()
+            fail failure("ALREADY_RUNNING", "Cutboard is already listening at $path")
+        }
+        if !(st.kind is .Other) && !loopback { fail failure("UNSAFE_SOCKET", "Refusing to replace something that isn't a socket: $path") }
+        let _ = try std.sys.Fs.remove(path)
+    }
+    if !loopback {
+        let fd = std.sys.Unix.listen_with_mode(path, 64, 0o600) catch { why => fail failure("LISTEN_FAILED", "Could not listen: $why") }
+        return Listening { listener: move fd, address: "unix:$path", secret: .None }
+    }
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { reuse_addr: false }) catch {
+        why => fail failure("LISTEN_FAILED", "Could not listen: $why")
+    }
+    let named: Option<str> = try {
+        let address = "tcp:${std.sys.Net.local_port(fd)?}:${std.enc.hex_str(std.sys.Random.bytes(32)?)}"
+        if is_given { std.sys.Fs.write(path, std.bytes.of_str(address))? }
+        address
+    }
+    let .Some(address) = named else {
+        std.sys.Net.close_quiet(move fd)
+        fail failure("LISTEN_FAILED", "Could not say where the port is: $path")
+    }
+    let secret = address.split(":")[2].clone()
+    Listening { listener: move fd, address: move address, secret: .Some(move secret) }
+}
+
+/// The next thing that arrived, waiting until `timeout_ns` has passed when there is nothing. `0` doesn't wait.
+pub fn Door.take(d: Door, timeout_ns: u64 = 0) -> Option<Arrival> {
+    if timeout_ns == 0 { return if move d.arrivals.try_recv() is .Ok(a) { .Some(move a) } else { .None } }
+    if move d.arrivals.recv_timeout(timeout_ns) is .Ok(a) { .Some(move a) } else { .None }
+}
+
+/// Answers a request. `text` is the object without its end: `{"id":1,"result":2}`.
+fn Door.answer(d: Door, client: u64, move text: str) { d.post(Outgoing { client, line: move text, is_answer: true }) }
+
+/// Tells a client something it didn't ask.
+fn Door.tell(d: Door, client: u64, move text: str) { d.post(Outgoing { client, line: move text, is_answer: false }) }
+
+priv fn Door.post(d: Door, move o: Outgoing) {
+    let _ = d.outgoing.try_send(move o)
+    d.waker.wake()
+}
+
+/// Asks the host behind the door to end.
+fn Door.end(d: Door) { let _ = d.arrivals.try_send(.Stop) }
+
+/// Lets `work` end once what was sent before is on its way.
+pub fn Door.stop(d: Door) {
+    d.is_closing.store(true, .Release)
+    d.waker.wake()
+}
+
+/// After `work` ended.
+pub fn Door.close(move d: Door) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals } {
+    let Door { arrivals, outgoing, waker, porter, .. } = move d
+    std.sync.Channel.close_drain(move porter) { move left => left.close() }
+    std.sync.Channel.release(move arrivals)
+    std.sync.Channel.release(move outgoing)
+    waker.release()
+}
+
+/// One connected client.
+priv struct Visitor {
+    client: u64
+    /// Received and not read yet. `seen` bytes of it have no line end.
+    rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    seen: u64 = 0
+    tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    sent: u64 = 0
+    /// Requests without an answer.
+    waiting: u64 = 0
+    is_trusted: bool
+    /// It won't ask anything more.
+    is_done: bool = false
+    is_broken: bool = false
+    /// What comes until the next line end belongs to a request that was too long.
+    is_skipping: bool = false
+    watched: std.sys.Interest = std.sys.Interest.of(.Readable)
+}
+
+/// Serves the door until `Door.stop`. For its own fork: `scope { let t = fork { door.work() }; ... }`.
+pub fn Door.work(door: Door) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, Doorbell } {
+    let received = door.porter.try_recv()
+    let .Ok(p) = move received else { return }
+    let Porter { listener, poller, secret, socket, signals, address } = move p
+    let fds = Vec.new_linear<Option<std.os.Fd>>()
+    let visitors: Vec<Visitor> = []
+    let next: u64 = 1
+    let events: Vec<std.sys.PollEvent> = []
+    while !door.is_closing.load(.Acquire) {
+        if (try std.sys.Poll.wait(mut poller, mut events, .None)) is .Err(why) { if why.is_interrupted() { continue } else { break } }
+        let before = door.arrivals.len()
+        for i in 0..events.len() {
+            let event = events[i]
+            if event.token.raw == WAKE { continue }
+            if event.token.raw == SIGNAL {
+                if signals is .Some(w) { let _ = try std.sys.Signals.try_recv(w) }
+                door.end()
+                continue
+            }
+            if event.token.raw == LISTENER {
+                welcome(listener, secret.is_none(), mut fds, mut visitors, mut next, mut poller)
+                continue
+            }
+            let at = event.token.raw
+            if event.readable && !visitors[at].is_done { hear(mut visitors[at], fds[at], secret, door) }
+        }
+        while move door.outgoing.try_recv() is .Ok(o) {
+            let Outgoing { client, line, is_answer } = move o
+            let at = std.slice.find_index(visitors, { v => v.client == client }) ?? continue
+            if fds[at] is .None { continue }
+            visitors[at].tx.push_str(line)
+            visitors[at].tx.push_byte(10)
+            if is_answer {
+                visitors[at].waiting -= 1
+                read_lines(mut visitors[at], secret, door)
+            }
+        }
+        for at in 0..visitors.len() { settle(at, mut fds, mut visitors, mut poller, door) }
+        if door.arrivals.len() > before { Doorbell.ring() }
+    }
+    for at in 0..visitors.len() { if fds[at] is .Some(fd) { let _ = speak(mut visitors[at], fd) } }
+    Vec.drain_with<Option<std.os.Fd>>(move fds) { move held => if move held is .Some(fd) { std.sys.Net.close_quiet(move fd) } }
+    Porter { listener: move listener, poller: move poller, secret, socket, address, signals: move signals }.close()
+}
+
+fn Porter.close(move p: Porter) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals } {
+    let Porter { listener, poller, socket, signals, .. } = move p
+    std.sys.Net.close_quiet(move listener)
+    let _ = try std.sys.Poll.close(mut poller)
+    if socket is .Some(path) { let _ = try std.sys.Fs.remove(path) }
+    if move signals is .Some(w) { let _ = try std.sys.Signals.close(move w) }
+}
+
+priv fn welcome(listener: std.os.Fd, is_trusted: bool, mut fds: Vec<Option<std.os.Fd>>, mut visitors: Vec<Visitor>, mut next: u64, mut poller: std.sys.Poller)
+    needs { std.sys.Net, std.sys.Poll }
+{
+    while true {
+        let accepted = try std.sys.Net.accept_nonblocking(listener)
+        let .Ok(fd) = move accepted else { return }
+        let free: Option<u64> = .None
+        for i in 0..visitors.len() { if fds[i] is .None { free = .Some(i) } }
+        let at = free ?? visitors.len()
+        let watched = try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: at }, std.sys.Interest.of(.Readable))
+        if watched is .Err(_) {
+            std.sys.Net.close_quiet(move fd)
+            continue
+        }
+        let visitor = Visitor { client: next, is_trusted }
+        next += 1
+        if at == visitors.len() {
+            visitors.push(move visitor)
+            fds.push_linear(.Some(move fd))
+        } else {
+            visitors[at] = move visitor
+            let old = std.mem.replace<Option<std.os.Fd>>(mut fds[at], .Some(move fd))
+            if move old is .Some(left) { std.sys.Net.close_quiet(move left) }
+        }
+    }
+}
+
+/// Reads what a client sent.
+priv fn hear(mut v: Visitor, held: Option<std.os.Fd>, secret: Option<str>, door: Door) needs { std.sys.Net } {
+    let .Some(fd) = held else { return }
+    match (try std.sys.Net.recv_upto(fd, mut v.rx, READ_BYTES)) {
+        .Ok(got) => {
+            read_lines(mut v, secret, door)
+            if got == 0 { v.is_done = true }
+        }
+        .Err(why) => if !(why.kind is .WouldBlock) && !why.is_interrupted() { v.is_broken = true }
+    }
+}
+
+priv fn read_lines(mut v: Visitor, secret: Option<str>, door: Door) {
+    let from: u64 = 0
+    if v.is_skipping {
+        let .Some(n) = std.bytes.find_byte_opt(v.rx.view_of(), 10) else {
+            v.rx.clear()
+            v.seen = 0
+            return
+        }
+        v.is_skipping = false
+        v.seen = 0
+        from = n + 1
+    }
+    while v.waiting < MAX_WAITING && !v.is_broken {
+        let start = std.num.max(from, v.seen)
+        let n = std.bytes.find_byte_opt(v.rx.view_range(start, v.rx.len()), 10) ?? {
+            v.seen = v.rx.len()
+            break
+        }
+        let line = v.rx.view_range(from, start + n)
+        if line.len() > MAX_REQUEST {
+            refuse_long(mut v)
+        } else if !v.is_trusted {
+            // Anything else, such as the request of a web page, gets no answer at all.
+            if secret is .Some(word) && is_same_secret(std.bytes.of_str(word), line) { v.is_trusted = true } else { v.is_broken = true }
+        } else {
+            let bad = read_request(line, v.client, door)
+            if bad is .Some(answer) { v.tx.push_str(answer) } else { v.waiting += 1 }
+        }
+        from = start + n + 1
+    }
+    if from > 0 {
+        v.rx.consume(from)
+        v.seen = if v.seen > from { v.seen - from } else { 0 }
+    }
+    if v.rx.len() > MAX_REQUEST && v.seen == v.rx.len() {
+        refuse_long(mut v)
+        v.is_skipping = true
+        v.rx.clear()
+        v.seen = 0
+    }
+    if !v.is_trusted && v.rx.len() > 4096 { v.is_broken = true }
+}
+
+priv fn refuse_long(mut v: Visitor) {
+    v.tx.push_str("{\"id\":null,\"error\":{\"code\":\"REQUEST_TOO_LARGE\",\"message\":\"Maximum request is $MAX_REQUEST bytes\"}}\n")
+}
+
+priv fn is_same_secret(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let differing: u8 = 0
+    for i in 0..a.len() { differing = differing | (a[i] ^ b[i]) }
+    differing == 0
+}
+
+/// Passes a request on, or returns the line that says what is wrong with it. Empty lines are nothing.
+priv fn read_request(line: [u8], client: u64, door: Door) -> Option<str> {
+    let wrong = "{\"id\":null,\"error\":{\"code\":\"INVALID_REQUEST\",\"message\":\"Expected one line of JSON: {\\\"id\\\":1,\\\"method\\\":\\\"get_scene\\\",\\\"params\\\":{}}\"}}\n"
+    if line.all({ b => b == 32 || b == 9 || b == 13 }) { return .Some("") }
+    let asked = request_of((try std.bytes.to_str(line)).ok() ?? "") ?? return .Some(wrong)
+    let Request { id, method, params, file } = move asked
+    let _ = door.arrivals.try_send(.Asked { client, id: move id, method: move method, params: move params, file: move file })
+    .None
+}
+
+priv struct Request { id: std.json.Value, method: str, params: std.json.Value, file: Option<str> }
+
+priv fn request_of(text: str) -> Option<Request> {
+    let v = (try std.json.Value.parse(text)).ok() ?? return .None
+    if !(v is .Object { .. }) { return .None }
+    let id = if v.get_view("id") is .Some(i) { i.to_owned() } else { return .None }
+    if !(id is .Str { .. }) && !(id is .Number { .. }) { return .None }
+    let method = text_if(v, "method") ?? return .None
+    let params = if v.get_view("params") is .Some(given) { given.to_owned() } else { std.json.Value.Null }
+    if !(params is .Object { .. }) && !(params is .Null) { return .None }
+    .Some(Request { id: move id, method: move method, params: move params, file: text_if(v, "file") })
+}
+
+/// Writes what it can; false when the client is gone.
+priv fn speak(mut v: Visitor, fd: std.os.Fd) -> bool needs { std.sys.Net } {
+    while v.sent < v.tx.len() {
+        match (try std.sys.Net.send_from(fd, v.tx, v.sent)) {
+            .Ok(n) => { v.sent += n }
+            .Err(why) => {
+                if why.is_interrupted() { continue }
+                return why.kind is .WouldBlock
+            }
+        }
+    }
+    v.tx.clear()
+    v.sent = 0
+    true
+}
+
+/// Sends what waits, watches for what comes next, and lets go of clients that are done.
+priv fn settle(at: u64, mut fds: Vec<Option<std.os.Fd>>, mut visitors: Vec<Visitor>, mut poller: std.sys.Poller, door: Door) needs { std.sys.Net, std.sys.Poll } {
+    let is_gone = false
+    if fds[at] is .Some(fd) {
+        is_gone = !speak(mut visitors[at], fd)
+        let v = visitors[at]
+        is_gone = is_gone || v.is_broken || v.tx.len() - v.sent > MAX_REQUEST || (v.is_done && v.waiting == 0 && v.tx.is_empty())
+        if !is_gone {
+            let want = std.sys.Interest.empty()
+            if !v.is_done && v.waiting < MAX_WAITING { want = want.with(.Readable) }
+            if !v.tx.is_empty() { want = want.with(.Writable) }
+            if want != v.watched {
+                let token = std.sys.Token { raw: at }
+                let _ = if want.is_empty() {
+                    try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+                } else if v.watched.is_empty() {
+                    try std.sys.Poll.register_fd(mut poller, fd.borrow(), token, want)
+                } else {
+                    try std.sys.Poll.modify_fd(mut poller, fd.borrow(), token, want)
+                }
+                visitors[at].watched = want
+            }
+        }
+    } else { return }
+    if !is_gone { return }
+    let left = std.mem.replace<Option<std.os.Fd>>(mut fds[at], .None)
+    if move left is .Some(fd) {
+        let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+        std.sys.Net.close_quiet(move fd)
+    }
+    let _ = door.arrivals.try_send(.Left { client: visitors[at].client })
+    visitors[at] = Visitor { client: 0, is_trusted: false }
+}
