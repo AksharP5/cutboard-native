@@ -51,18 +51,23 @@ fn Host.input(mut h: Host, i: u64, input: Input) needs { Native, Library, Hook, 
         }
         .Commit { text } => h.commit(i, text)
         .Compose { text, cursor } => h.compose(i, text, cursor)
-        .Focus { is_on } => h.focus(i, is_on)
+        .Focus { is_on } => {
+            h.sheets[i].is_persons = is_on
+            h.refocus(i)
+        }
     }
 }
 
 /// A page has the caret and `document.hasFocus()` only while its window thinks it is the active one.
-fn Host.focus(mut h: Host, i: u64, is_on: bool) needs { Native, Library, Hook, std.Unsafe } {
+fn Host.refocus(mut h: Host, i: u64) needs { Native, Library, Hook, std.Unsafe } {
+    let is_on = h.sheets[i].is_persons || h.sheets[i].is_used
     if h.sheets[i].is_focused == is_on { return }
+    if gtk(c"gtk_widget_get_window", h.sheets[i].window) == 0 { return }
     h.sheets[i].is_focused = is_on
     if is_on { let _ = gtk(c"gtk_window_set_focus", h.sheets[i].window, h.sheets[i].view) }
     let window = gtk(c"gtk_widget_get_window", h.sheets[i].window)
     // send_event is a byte, `in` the 16 bits after it.
-    if window != 0 { send_event(FOCUS_CHANGE, window, [1 | (if is_on { 1u64 << 16 } else { 0u64 })], true) }
+    send_event(FOCUS_CHANGE, window, [1 | (if is_on { 1u64 << 16 } else { 0u64 })], true)
 }
 
 fn Host.commit(h: Host, i: u64, text: str) needs { Native, Library, std.Unsafe } {
@@ -171,26 +176,31 @@ priv fn on_menu(view: u64, menu: u64, _event: u64, rectangle: u64, inbox: u64) -
 fn Host.show_menu(mut h: Host, i: u64, menu: u64, x: i32, y: i32, width: i32, height: i32) needs { Native, Library, std.Unsafe } {
     h.close_menu(i, -1)
     h.sheets[i].menu = menu
-    h.report(.Menu { page: h.sheets[i].page, is_on: true })
+    let items: Vec<str> = []
     let out = std.bytes.Bytes.new()
     out.push_str("cutboard.menu({x:$x,y:$y,width:$width,height:$height,items:[")
     let n = gtk(c"webkit_option_menu_get_n_items", menu) & 0xffff_ffff
     for k in 0..n {
         let item = gtk(c"webkit_option_menu_get_item", menu, k)
         if k > 0 { out.push_str(",") }
-        out.push_str("{group:${is_so(c"webkit_option_menu_item_is_group_label", item)},off:${!is_so(c"webkit_option_menu_item_is_enabled", item)},on:${is_so(c"webkit_option_menu_item_is_selected", item)}")
-        push_text(mut out, "label", text_at(gtk(c"webkit_option_menu_item_get_label", item)))
+        let label = text_at(gtk(c"webkit_option_menu_item_get_label", item))
+        let is_group = is_so(c"webkit_option_menu_item_is_group_label", item)
+        let is_off = !is_so(c"webkit_option_menu_item_is_enabled", item)
+        items.push(if is_group || is_off { "" } else { label.clone() })
+        out.push_str("{group:$is_group,off:$is_off,on:${is_so(c"webkit_option_menu_item_is_selected", item)}")
+        push_text(mut out, "label", label)
         out.push_str("}")
     }
     out.push_str("]})")
     run_script(mut h.sheets[i], out.to_str() ?? "")
+    h.report(.Wants { page: h.sheets[i].page, want: .Some(.Menu { items }) })
 }
 
 /// `choice` is an item's position, or -1 for none.
 fn Host.close_menu(mut h: Host, i: u64, choice: i64) needs { Native, Library, std.Unsafe } {
     let menu = std.mem.replace(mut h.sheets[i].menu, 0)
     if menu == 0 { return }
-    h.report(.Menu { page: h.sheets[i].page, is_on: false })
+    h.report(.Wants { page: h.sheets[i].page, want: .None })
     let _ = if choice >= 0 { gtk(c"webkit_option_menu_activate_item", menu, choice.to_u64()) } else { 0 }
     let _ = gtk(c"webkit_option_menu_close", menu)
     let _ = gtk(c"g_object_unref", menu)

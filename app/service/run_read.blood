@@ -5,7 +5,7 @@ priv fn run_read(mut s: Session, mut e: editor.Editor, call: Call, p: std.json.V
     needs { std.sys.Fs, std.tasks.Tasks } fails { Failure }
 {
     match call.method {
-        "commands" => s.commands.manifest(true, mut w, "commands")
+        "commands" => s.commands.manifest(mut w, "commands")
         "get_scene" => read_scene(e, p, mut w)?
         "get_selection" => {
             let ids = [id.clone() for id in e.state.selected_element_ids.items_view()]
@@ -23,7 +23,7 @@ priv fn run_read(mut s: Session, mut e: editor.Editor, call: Call, p: std.json.V
         "sample_color" => read_color(mut s, mut e, p, mut w)?
         "get_font_picker" => read_fonts(e, text_of_field(p, "query"), mut w)
         "get_locales" => write_languages(mut w, s.language)
-        "get_embeds" => read_embeds(e, mut w)
+        "get_embeds" => read_embeds(s, e, mut w)
         "get_generations" => s.list_jobs(e, call.client, mut w)
         "inspect_file" => inspect_file(mut e, text_of_field(p, "path"), mut w)?
         "copy" => {
@@ -182,23 +182,24 @@ priv fn write_languages(mut w: std.json.Writer, language: chrome.Lang) {
     w.end_array()
 }
 
-/// `get_embeds`: the pages in the drawing. The window shows them, but no command reads or steers them, so none is `live`.
-priv fn read_embeds(e: editor.Editor, mut w: std.json.Writer) {
+/// `get_embeds`: the pages in the drawing. `live` are those that a window has open.
+priv fn read_embeds(s: Session, e: editor.Editor, mut w: std.json.Writer) {
     w.key("embeds")
     w.begin_array()
     for x in e.scene.elements {
-        if x.is_deleted || !(x.ty is .Embeddable | .Iframe) { continue }
+        if !is_page(x) { continue }
         w.begin_object()
         w.field_str("id", x.id)
         w.field_str("type", x.ty.name())
         put_path(mut w, "link", x.link)
-        w.field_bool("live", false)
+        w.field_bool("live", s.open_pages.contains(x.id))
         put_bounds(mut w, "bounds", shape.get_element_bounds(x, e.scene))
         w.end_object()
     }
     w.end_array()
     w.key("activeEmbedId")
-    if e.state.active_embeddable is .Some(active) { w.str(active.element_id) } else { w.null() }
+    let active: Option<str> = if e.state.active_embeddable is .Some(a) { if a.state is .Active { .Some(a.element_id.clone()) } else { .None } } else { .None }
+    if active is .Some(id) { w.str(id) } else { w.null() }
 }
 
 /// `inspect_file`

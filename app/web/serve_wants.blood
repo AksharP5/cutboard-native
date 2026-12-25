@@ -1,0 +1,209 @@
+/// What pages have open that a browser would show in a window: file and colour fields and downloads. And the pictures of pages for agents.
+namespace web
+
+/// Which kind of object `Sheet.request` is.
+@derive(Copy)
+priv enum Asking { Files, Color, Download }
+
+/// A picture to take once the page has been drawn, as `Order.Shoot` has it.
+@derive(Copy)
+priv struct Shot { call: u32, x: f64, y: f64, width: f64, height: f64, out_width: u32, out_height: u32 }
+
+/// A download that has a place.
+priv struct Save { page: u32, download: u64, path: str, error: str = "" }
+
+@c_fn("web_on_file_chooser")
+priv fn on_file_chooser(view: u64, request: u64, inbox: u64) -> i32 {
+    if !(std.os.target() is .Linux) { return 0 }
+    provide { std.Unsafe } { provide { Native, Library, Hook } { leave(inbox, .Asks { view, request: gtk(c"g_object_ref", request), what: .Files, name: "" }) } }
+    1
+}
+
+@c_fn("web_on_color_chooser")
+priv fn on_color_chooser(view: u64, request: u64, inbox: u64) -> i32 {
+    if !(std.os.target() is .Linux) { return 0 }
+    provide { std.Unsafe } { provide { Native, Library, Hook } { leave(inbox, .Asks { view, request: gtk(c"g_object_ref", request), what: .Color, name: "" }) } }
+    1
+}
+
+@c_fn("web_on_download")
+priv fn on_download(_context: u64, download: u64, inbox: u64) {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.Unsafe } {
+        provide { Native, Library, Hook } {
+            connect(download, c"decide-destination", Hook.destination().raw(), inbox)
+            connect(download, c"failed", Hook.download_failed().raw(), inbox)
+            connect(download, c"finished", Hook.download_finished().raw(), inbox)
+        }
+    }
+}
+
+/// The download waits until it has a place.
+@c_fn("web_on_destination")
+priv fn on_destination(download: u64, name: u64, inbox: u64) -> i32 {
+    if !(std.os.target() is .Linux) { return 0 }
+    provide { std.Unsafe } {
+        provide { Native, Library, Hook } { leave(inbox, .Asks { view: gtk(c"webkit_download_get_web_view", download), request: gtk(c"g_object_ref", download), what: .Download, name: text_at(name) }) }
+    }
+    1
+}
+
+@c_fn("web_on_download_failed")
+priv fn on_download_failed(download: u64, error: u64, inbox: u64) {
+    if !(std.os.target() is .Linux) { return }
+    // GError: two numbers, then the message.
+    provide { std.Unsafe } { provide { Native, Library, Hook } { leave(inbox, .Failed { download, error: if error == 0 { "The download failed." } else { text_at(read_word(error + 8)) } }) } }
+}
+
+@c_fn("web_on_download_finished")
+priv fn on_download_finished(download: u64, inbox: u64) {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.Unsafe } { provide { Native, Library, Hook } { leave(inbox, .Finished(download)) } }
+}
+
+@c_fn("web_on_sound")
+priv fn on_sound(view: u64, _property: u64, inbox: u64) {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.Unsafe } { provide { Native, Library, Hook } { leave(inbox, .Sound(view)) } }
+}
+
+/// Says that a page waits for an answer. A page can ask for one thing at a time.
+fn Host.ask(mut h: Host, view: u64, request: u64, what: Asking, name: str) needs { Native, Library, std.Unsafe } {
+    let .Some(i) = h.sheets.find_index({ s => s.view == view }) else { return drop_request(request, what) }
+    h.choose(i, .Nothing)
+    h.sheets[i].request = request
+    h.sheets[i].asking = what
+    let want: Want = match what {
+        .Files => {
+            let types: Vec<str> = []
+            let list = gtk(c"webkit_file_chooser_request_get_mime_types", request)
+            if list != 0 {
+                while read_word(list + types.len() * 8) != 0 { types.push(text_at(read_word(list + types.len() * 8))) }
+            }
+            .Files { many: is_so(c"webkit_file_chooser_request_get_select_multiple", request), types }
+        }
+        .Color => {
+            // GdkRGBA: four doubles.
+            let at = gtk(c"g_malloc0", 32)
+            let _ = gtk(c"webkit_color_chooser_request_get_rgba", request, at)
+            let color = "#"
+            for k in 0u64..3 { color.push(hex_byte((f64.from_bits(read_word(at + k * 8)) * 255.0).round().to_u64())) }
+            let _ = gtk(c"g_free", at)
+            .Color { color }
+        }
+        .Download => .Save { name: name.clone(), address: text_at(gtk(c"webkit_uri_request_get_uri", gtk(c"webkit_download_get_request", request))) }
+    }
+    h.report(.Wants { page: h.sheets[i].page, want: .Some(want) })
+}
+
+priv fn hex_byte(x: u64) -> str {
+    let digits = "0123456789abcdef"
+    let high = x / 16 % 16
+    let low = x % 16
+    "${digits[high..high + 1]}${digits[low..low + 1]}"
+}
+
+priv fn drop_request(request: u64, what: Asking) needs { Native, Library, std.Unsafe } {
+    let _ = match what {
+        .Files => gtk(c"webkit_file_chooser_request_cancel", request)
+        .Color => gtk(c"webkit_color_chooser_request_cancel", request)
+        .Download => gtk(c"webkit_download_cancel", request)
+    }
+    let _ = gtk(c"g_object_unref", request)
+}
+
+/// Answers what the page has open. What doesn't fit refuses it.
+fn Host.choose(mut h: Host, i: u64, choice: Choice) needs { Native, Library, std.Unsafe } {
+    if h.sheets[i].menu != 0 {
+        run_script(mut h.sheets[i], "cutboard.closeMenu()")
+        return h.close_menu(i, if choice is .Item(at) { at.to_i64() } else { -1 })
+    }
+    let request = std.mem.replace(mut h.sheets[i].request, 0)
+    if request == 0 { return }
+    let page = h.sheets[i].page
+    let what = h.sheets[i].asking
+    h.report(.Wants { page, want: .None })
+    match (what, choice) {
+        (.Files, .Files(paths)) => {
+            provide { std.mem.Arena } {
+                let list = gtk(c"g_malloc0", (paths.len() + 1) * 8)
+                // WebKitGTK takes %20 in a path for a space.
+                for k in 0..paths.len() { write_word(list + k * 8, c_text(paths[k].replace("%", "%25")).as_ptr()) }
+                let _ = gtk(c"webkit_file_chooser_request_select_files", request, list)
+                let _ = gtk(c"g_free", list)
+            }
+            let _ = gtk(c"g_object_unref", request)
+        }
+        (.Color, .Color(color)) => {
+            let at = gtk(c"g_malloc0", 32)
+            for k in 0u64..3 { write_word(at + k * 8, (hex_value(color[1 + k * 2..3 + k * 2]).to_f64() / 255.0).to_bits()) }
+            write_word(at + 24, 1.0f64.to_bits())
+            let _ = gtk(c"webkit_color_chooser_request_set_rgba", request, at)
+            let _ = gtk(c"webkit_color_chooser_request_finish", request)
+            let _ = gtk(c"g_free", at)
+            let _ = gtk(c"g_object_unref", request)
+        }
+        (.Download, .Path(path)) => {
+            h.saves.push(Save { page, download: request, path: path.clone() })
+            let _ = gtk(c"webkit_download_set_allow_overwrite", request, 1)
+            provide { std.mem.Arena } { let _ = gtk(c"webkit_download_set_destination", request, c_text(path).as_ptr()) }
+        }
+        _ => drop_request(request, what)
+    }
+}
+
+priv fn hex_value(s: str) -> u64 {
+    let out: u64 = 0
+    for k in 0..s.len() {
+        let c = s.byte(k).to_u64()
+        out = out * 16 + (if c >= 97 { c - 87 } else if c >= 65 { c - 55 } else { c - 48 }) % 16
+    }
+    out
+}
+
+fn Host.finish_save(mut h: Host, download: u64) needs { Native, Library, std.Unsafe } {
+    let .Some(k) = h.saves.find_index({ s => s.download == download }) else { return }
+    let s = h.saves.swap_remove(k) ?? return
+    let _ = gtk(c"g_object_unref", download)
+    h.report(.Saved { page: s.page, path: s.path, error: s.error })
+}
+
+/// Takes the picture that was asked for from what the page's window shows, over white as in a browser.
+fn Host.take_shot(mut h: Host, i: u64, call: u32) needs { Native, Library, std.Unsafe } {
+    let .Some(k) = h.sheets[i].shots.find_index({ s => s.call == call }) else { return }
+    let s = h.sheets[i].shots.swap_remove(k) ?? return
+    let png: Vec<u8> = []
+    let window = gtk(c"gtk_widget_get_window", h.sheets[i].window)
+    let shown = if window == 0 { 0u64 } else { gtk(c"gdk_offscreen_window_get_surface", window) }
+    if shown != 0 {
+        // CAIRO_FORMAT_RGB24
+        let out = gtk(c"cairo_image_surface_create", 1, s.out_width.to_u64(), s.out_height.to_u64())
+        let pen = gtk(c"cairo_create", out)
+        paint(c"cairo_set_source_rgb", pen, 0, 1.0, 1.0, 1.0)
+        let _ = gtk(c"cairo_paint", pen)
+        paint(c"cairo_scale", pen, 0, s.out_width.to_f64() / s.width, s.out_height.to_f64() / s.height)
+        paint(c"cairo_set_source_surface", pen, shown, -s.x, -s.y)
+        let _ = gtk(c"cairo_paint", pen)
+        let _ = gtk(c"cairo_destroy", pen)
+        let picture = gtk(c"gdk_pixbuf_get_from_surface", out, 0, 0, s.out_width.to_u64(), s.out_height.to_u64())
+        let _ = gtk(c"cairo_surface_destroy", out)
+        // Where the bytes are, and how many.
+        let found = gtk(c"g_malloc0", 16)
+        if picture != 0 && is_so8(c"gdk_pixbuf_save_to_bufferv", picture, found, found + 8, c"png".as_ptr()) {
+            let size = read_word(found + 8)
+            png = Vec.filled<u8>(size, 0)
+            let _ = Native.copy_out(mut png, read_word(found), size)
+            let _ = gtk(c"g_free", read_word(found))
+        }
+        let _ = gtk(c"g_free", found)
+        if picture != 0 { let _ = gtk(c"g_object_unref", picture) }
+    }
+    h.report(.Shot { page: h.sheets[i].page, call, width: s.out_width, height: s.out_height, png })
+}
+
+priv fn paint(name: std.ffi.CStr, pen: u64, surface: u64, x: f64, y: f64, z: f64 = 0.0) needs { Native, Library, std.Unsafe } {
+    let at = Native.dlsym(0, name)
+    if at != 0 { let _ = Library.call_floats(at, pen, surface, 0, x, y, z, 0.0) }
+}
+
+priv fn is_so8(name: std.ffi.CStr, a: u64, b: u64, c: u64, d: u64) -> bool needs { Native, Library, std.Unsafe } { gtk(name, a, b, c, d) & 0xffff_ffff != 0 }

@@ -87,6 +87,10 @@ fn Host.open(mut h: Host, page: u32, slot: u32) needs { Native, Library, Hook, s
         let script = gtk(c"webkit_user_script_new_for_world", c_text(page_script()).as_ptr(), 1, 1, WORLD.as_ptr())
         let _ = gtk(c"webkit_user_content_manager_add_script", manager, script)
         let _ = gtk(c"webkit_user_script_unref", script)
+        // WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES
+        let inspector = gtk(c"webkit_user_script_new_for_world", c_text(inspector_script()).as_ptr(), 0, 1, WORLD.as_ptr())
+        let _ = gtk(c"webkit_user_content_manager_add_script", manager, inspector)
+        let _ = gtk(c"webkit_user_script_unref", inspector)
     }
     let view = gtk(
         c"g_object_new", gtk(c"webkit_web_view_get_type"), c"web-context".as_ptr(), h.web, c"user-content-manager".as_ptr(), manager
@@ -99,6 +103,7 @@ fn Host.open(mut h: Host, page: u32, slot: u32) needs { Native, Library, Hook, s
     let clear = gtk(c"g_malloc0", 32)
     let _ = gtk(c"webkit_web_view_set_background_color", view, clear)
     let _ = gtk(c"g_free", clear)
+    connect(view, c"notify::is-playing-audio", Hook.sound().raw(), h.inbox)
     for (signal, hook) in [
         (c"decide-policy", Hook.policy().raw()), (c"show-option-menu", Hook.menu().raw()), (c"web-process-terminated", Hook.crash().raw())
         (c"permission-request", Hook.permission().raw()), (c"run-file-chooser", Hook.file_chooser().raw())
@@ -146,20 +151,20 @@ priv fn on_crash(view: u64, _reason: i32, inbox: u64) {
 
 /// Where a page may go: the web, and documents made of text. Whatever wants a window of its own opens in the browser, and only after a click.
 @c_fn("web_on_policy")
-priv fn on_policy(_view: u64, decision: u64, kind: i32, inbox: u64) -> i32 {
+priv fn on_policy(view: u64, decision: u64, kind: i32, inbox: u64) -> i32 {
     if !(std.os.target() is .Linux) { return 0 }
     provide { std.Unsafe } {
         provide { Native, Library, Hook } {
-            // WEBKIT_POLICY_DECISION_TYPE_RESPONSE: what can't be shown would be downloaded.
+            // WEBKIT_POLICY_DECISION_TYPE_RESPONSE: what can't be shown is something to save.
             if kind == 2 {
                 if is_so(c"webkit_response_policy_decision_is_mime_type_supported", decision) { return 0 }
-                let _ = gtk(c"webkit_policy_decision_ignore", decision)
+                let _ = gtk(c"webkit_policy_decision_download", decision)
                 return 1
             }
             let action = gtk(c"webkit_navigation_policy_decision_get_navigation_action", decision)
             let url = text_at(gtk(c"webkit_uri_request_get_uri", gtk(c"webkit_navigation_action_get_request", action)))
             if kind == 0 && may_go(url) { return 0 }
-            if kind == 1 && is_web(url) && is_so(c"webkit_navigation_action_is_user_gesture", action) { leave(inbox, .Link(url)) }
+            if kind == 1 && is_web(url) && is_so(c"webkit_navigation_action_is_user_gesture", action) { leave(inbox, .Link { view, url }) }
             let _ = gtk(c"webkit_policy_decision_ignore", decision)
             1
         }
@@ -169,30 +174,10 @@ priv fn on_policy(_view: u64, decision: u64, kind: i32, inbox: u64) -> i32 {
 priv fn is_web(url: str) -> bool { url.starts_with("https://") || url.starts_with("http://") }
 priv fn may_go(url: str) -> bool { is_web(url) || url.starts_with("about:") || url.starts_with("data:") || url.starts_with("blob:") }
 
-@c_fn("web_on_download")
-priv fn on_download(_context: u64, download: u64, _inbox: u64) {
-    if !(std.os.target() is .Linux) { return }
-    provide { std.Unsafe } { provide { Native, Library } { let _ = gtk(c"webkit_download_cancel", download) } }
-}
-
 @c_fn("web_on_permission")
 priv fn on_permission(_view: u64, request: u64, _inbox: u64) -> i32 {
     if !(std.os.target() is .Linux) { return 0 }
     provide { std.Unsafe } { provide { Native, Library } { let _ = gtk(c"webkit_permission_request_deny", request) } }
-    1
-}
-
-@c_fn("web_on_file_chooser")
-priv fn on_file_chooser(_view: u64, request: u64, _inbox: u64) -> i32 {
-    if !(std.os.target() is .Linux) { return 0 }
-    provide { std.Unsafe } { provide { Native, Library } { let _ = gtk(c"webkit_file_chooser_request_cancel", request) } }
-    1
-}
-
-@c_fn("web_on_color_chooser")
-priv fn on_color_chooser(_view: u64, request: u64, _inbox: u64) -> i32 {
-    if !(std.os.target() is .Linux) { return 0 }
-    provide { std.Unsafe } { provide { Native, Library } { let _ = gtk(c"webkit_color_chooser_request_cancel", request) } }
     1
 }
 

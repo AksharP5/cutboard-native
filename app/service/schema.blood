@@ -26,6 +26,8 @@ pub enum Kind {
     Either(Vec<Kind>)
     /// Objects told apart by the word in their field `by`.
     Variant { by: str, shapes: Vec<Vec<Field>> }
+    /// An object whose fields depend on the word in the field `by` beside it: the word, what the object is for, and its fields.
+    Keyed { by: str, shapes: Vec<(str, str, Vec<Field>)> }
 }
 
 /// Text of a known form.
@@ -162,7 +164,8 @@ pub fn Kind.check(k: Kind, v: std.json.Value) fails { Misfit } {
                 kinds[i].check(item) catch { m => fail inside("[$i]", m) }
             }
         }
-        .Record => if !v.is_object() { fail misfit("must be an object") }
+        // `check_fields` looks inside, because it has the field `by`.
+        .Record | .Keyed { .. } => if !v.is_object() { fail misfit("must be an object") }
         .Shape { fields, open } => check_fields(fields, open, v)?
         .Nullable(of) => if !v.is_null() { of.view().check(v)? }
         .Variant { by, shapes } => {
@@ -239,6 +242,11 @@ priv fn check_fields(fields: [Field], open: bool, v: std.json.Value) fails { Mis
     }
     for f in fields {
         if f.required && v.get_view(f.name).is_none() { fail Misfit { path: f.name.clone(), what: "is missing" } }
+        if f.kind is .Keyed { by, shapes } {
+            let word = if v.get_view(by) is .Some(w) { w.as_str() ?? "" } else { "" }
+            let given = if v.get_view(f.name) is .Some(x) { x.to_owned() } else { std.json.object().finish() }
+            for (name, _, inner) in shapes { if name == word { check_fields(inner, false, given) catch { m => fail inside(f.name, m) } } }
+        }
     }
 }
 
@@ -347,6 +355,18 @@ priv fn Kind.write_schema_fields(k: Kind, mut w: std.json.Writer) {
             w.begin_object()
             w.field_str("type", "null")
             w.end_object()
+            w.end_array()
+        }
+        .Keyed { shapes, .. } => {
+            w.key("anyOf")
+            w.begin_array()
+            for (name, about, fields) in shapes {
+                w.begin_object()
+                w.field_str("title", name)
+                w.field_str("description", about)
+                write_shape(mut w, fields, false)
+                w.end_object()
+            }
             w.end_array()
         }
         .Variant { shapes, .. } => {

@@ -40,6 +40,25 @@ priv fn region_of(p: Place, density: f64, width: f64, height: f64, margin: f64) 
     .Some(Region { x: left.to_i32(), y: top.to_i32(), w: (right - left).to_u32(), h: (bottom - top).to_u32(), scale, phase_x, phase_y })
 }
 
+/// More pixels than this are never made of a page for an agent.
+priv const MAX_PIXELS: f64 = 16_777_216.0
+
+/// All of `p` for an agent, who sees no less than one pixel for each of the element's. The canvas's own scale where that does.
+priv fn whole_region(p: Place, density: f64) -> Region {
+    let own = p.zoom * density
+    let most = std.f64.min(std.f64.sqrt(MAX_PIXELS / (p.width * p.height)), (MAX_SIDE - 4.0) / std.f64.max(p.width, p.height))
+    let scale = std.f64.min(std.f64.max(own, 1.0), most)
+    let is_exact = scale == own && p.angle == 0.0
+    let phase_x = if is_exact { fraction(p.x * density) } else { 0.0 }
+    let phase_y = if is_exact { fraction(p.y * density) } else { 0.0 }
+    Region { x: -1, y: -1, w: (std.f64.ceil(phase_x + p.width * scale) + 2.0).to_u32(), h: (std.f64.ceil(phase_y + p.height * scale) + 2.0).to_u32(), scale, phase_x, phase_y }
+}
+
+/// Whether nothing of the element is missing in `r`.
+fn Region.is_whole(r: Region, p: Place) -> bool {
+    r.x <= 0 && r.y <= 0 && r.x.to_f64() + r.w.to_f64() >= r.phase_x + p.width * r.scale && r.y.to_f64() + r.h.to_f64() >= r.phase_y + p.height * r.scale
+}
+
 /// The whole pixels of `0..size` within `from..to`, with one empty pixel around, over which a turned edge fades out.
 priv fn part_of(from: f64, to: f64, size: f64, margin: f64) -> (f64, f64) {
     let last = std.f64.ceil(size) + 1.0

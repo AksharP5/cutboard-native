@@ -185,7 +185,7 @@ priv fn run_words(args: [str], version: str, font_path: str) -> Then
         "commands" | "tools" if rest.is_empty() => {
             let out = std.json.Writer.with_capacity(65536)
             out.begin_object()
-            Commands.new().manifest(true, mut out, "commands")
+            Commands.new().manifest(mut out, "commands")
             out.end_object()
             print_result((move out).finish(), w.is_json)
         }
@@ -261,8 +261,10 @@ fn whole_paths(method: str, params: std.json.Value) -> std.json.Value needs { st
         let v = values[i]
         let changed: Option<std.json.Value> = if keys[i] == "path" && v is .Str { value } {
             if value == "" { .None } else { .Some(.Str(tidy(join(folder, value)))) }
-        } else if keys[i] == "paths" && method == "add_images" && v.is_array() {
+        } else if keys[i] == "paths" && (method == "add_images" || method == "embed_browser") && v.is_array() {
             .Some(json_list([if v.at_view(j) is .Some(x) { whole_word(folder, x) } else { std.json.Value.Null } for j in 0..v.len()]))
+        } else if keys[i] == "input" && method == "embed_browser" {
+            .Some(whole_paths(method, v))
         } else if keys[i] == "commands" && method == "batch" && v.is_array() {
             .Some(json_list([if v.at_view(j) is .Some(x) { whole_step(x) } else { std.json.Value.Null } for j in 0..v.len()]))
         } else { .None }

@@ -9,7 +9,7 @@ pub enum Effect {
     Edits
     /// Drives the editor, the file or the library.
     Steers
-    /// Needs a web browser inside the window, which this version doesn't have.
+    /// Uses the web pages that a window shows. Without one it is refused.
     Hosted
 }
 
@@ -45,6 +45,8 @@ pub fn Commands.new() -> Commands {
 
 pub fn Commands.find(c: Commands, name: str) -> Option<u64> { c.places.lookup(name) }
 
+fn Commands.is_about_pages(c: Commands, name: str) -> bool { if c.find(name) is .Some(at) { c.list[at].effect is .Hosted } else { false } }
+
 /// The parameters of a call, checked and with what was left out filled in.
 pub fn Command.accept(c: Command, params: std.json.Value) -> std.json.Value fails { Failure } {
     if !params.is_null() && !params.is_object() { fail failure("INVALID_PARAMS", "The parameters of ${c.name} must be an object.") }
@@ -59,15 +61,11 @@ pub fn Command.accept(c: Command, params: std.json.Value) -> std.json.Value fail
     out
 }
 
-/// `{"commands":[{"name","description","inputSchema"}]}`, the form MCP lists tools in. `hosted` includes the commands
-/// that need a browser in the window.
-pub fn Commands.manifest(c: Commands, hosted: bool, mut w: std.json.Writer, key: str) {
+/// `{"commands":[{"name","description","inputSchema"}]}`, the form MCP lists tools in.
+pub fn Commands.manifest(c: Commands, mut w: std.json.Writer, key: str) {
     w.key(key)
     w.begin_array()
-    for command in c.list {
-        if !hosted && command.effect is .Hosted { continue }
-        command.write(mut w)
-    }
+    for command in c.list { command.write(mut w) }
     w.end_array()
 }
 

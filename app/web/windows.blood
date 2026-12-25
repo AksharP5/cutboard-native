@@ -297,6 +297,12 @@ priv fn installed_runtime(root: u64) -> str needs { Native, Library, std.Unsafe 
 
 priv const WINDOW_CLASS: std.ffi.CStr = c"CutboardPageHolder"
 
+priv fn win_mute(view: u64, is_muted: bool) needs { Native, Library, std.Unsafe } {
+    let sound = cast_com(view, VIEW_8)
+    if sound != 0 { let _ = com(sound, 84, if is_muted { 1 } else { 0 }) }
+    release_com(sound)
+}
+
 fn Overlay.win_open(mut o: Overlay, page: u32) needs { Native, Library, WinHook, std.Unsafe } {
     if !(std.os.target() is .Windows) { return }
     let instance = win(c"kernel32.dll", c"GetModuleHandleA", 0)
@@ -358,11 +364,10 @@ fn Overlay.win_made(mut o: Overlay, key: u64, object: u64) needs { Native, Libra
     let newer = cast_com(view, VIEW_4)
     if newer != 0 { o.listen_to(newer, 75, .Download, key) }
     release_com(newer)
-    if o.muted {
-        let sound = cast_com(view, VIEW_8)
-        if sound != 0 { let _ = com(sound, 84, 1) }
-        release_com(sound)
-    }
+    if o.muted { win_mute(view, true) }
+    let inspector = wide(inspector_script())
+    let _ = com(view, 27, inspector, 0)
+    free_memory(inspector)
     let all = wide("${o.origin}*")
     // COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT
     let _ = com(view, 57, all, 1)
