@@ -1,0 +1,279 @@
+/// Logos and pictures from the web, and those that were saved before, in the sidebar. Only this app has it. The window
+/// does the searching and saving: it takes the wishes of this panel, and tells it what came of them.
+namespace chrome
+
+/// Something to put on the canvas.
+pub struct AssetCard {
+    /// Tells it apart from the others of its list.
+    pub id: str
+    pub title: str
+    /// The page it is from; empty for a file of the person.
+    pub page: str = ""
+    pub license: str = ""
+    /// Why it is the right one.
+    pub reason: str = ""
+    /// A small PNG, empty when there is none.
+    pub preview: Vec<u8> = []
+}
+
+pub enum AssetWish {
+    /// Tell which assets are saved.
+    List
+    Find { query: str, context: str, wants_images: bool, research: bool }
+    StopFinding
+    /// One of the found ones, by its place.
+    InsertFound(u64)
+    InsertSaved(str)
+}
+
+@derive(std.Default)
+pub struct AssetsPanel {
+    priv query: str = ""
+    priv context: str = ""
+    priv wants_images: bool = false
+    priv research: bool = false
+    priv is_finding: bool = false
+    priv is_inserting: bool = false
+    /// What there is to say about the last search, and about the last insertion.
+    priv notes: Vec<str> = []
+    priv trouble: str = ""
+    priv found: Vec<AssetCard> = []
+    priv saved: Vec<AssetCard> = []
+    /// The one the keyboard is at, the found ones first.
+    priv chosen: Option<u64> = .None
+    priv query_field: u64 = 0
+    priv context_field: u64 = 0
+    priv list: u64 = 0
+    priv wishes: Vec<AssetWish> = []
+}
+
+priv const CARD_HEIGHT: f64 = 80.0
+priv const CARD_GAP: f64 = 4.0
+priv const CARD_PICTURE: geo.Size = geo.Size { width: 72.0, height: 64.0 }
+priv const LIST_TOP: f64 = 8.0
+/// How far Page Up and Page Down go.
+priv const CARDS_PER_PAGE: u64 = 3
+
+fn describe_assets(mut p: Parts, mut ui: widget.Ui, is_new: bool) {
+    let a = std.mem.take(mut p.sidebar.assets)
+    if is_new { a.wishes.push(.List) }
+    ui.column(w: .Fill, pad: widget.Pad { l: 12.0, t: 16.0, r: 12.0, b: 8.0 }, gap: 8.0) { ui =>
+        let find = p.t(if a.wants_images { "app.assets.findImage" } else { "app.assets.findLogo" })
+        let query = ui.text_field(find, mut a.query, icon: .Some(widget.Icon.Search), placeholder: find.clone(), h: 40.0, size: 14.0)
+        a.query_field = query.id
+        if is_new { ui.set_focus(query.id, true) }
+        let about = p.t("app.assets.context")
+        let context = ui.text_field(about, mut a.context, placeholder: about.clone(), h: 40.0, size: 14.0)
+        a.context_field = context.id
+        if query.changed || context.changed { a.chosen = .None }
+        a.kinds(p, mut ui)
+        a.news(p, mut ui)
+    }
+    a.cards(mut p, mut ui)
+    p.sidebar.assets = move a
+}
+
+/// What to look for, and whether Codex is asked. Pictures are only found that way.
+priv fn AssetsPanel.kinds(mut a: AssetsPanel, p: Parts, mut ui: widget.Ui) {
+    ui.row(w: .Fill, h: .Px(32.0), gap: 8.0) { ui =>
+        let kinds = [widget.Choice { name: p.t("app.assets.logos"), disabled: a.is_finding }, widget.Choice { name: p.t("app.assets.images"), disabled: a.is_finding }]
+        if ui.choices(p.t("app.assets"), kinds, .Some(if a.wants_images { 1 } else { 0 })) is .Some(i) {
+            if a.wants_images != (i == 1) { a.forget_found() }
+            a.wants_images = i == 1
+        }
+        ui.block(grow: 1.0)
+        if a.wants_images { return }
+        let research = p.t("app.assets.research")
+        ui.text(research, size: 12.0, is_hidden: true)
+        let _ = ui.switch(research, mut a.research, disabled: a.is_finding)
+    }
+}
+
+priv fn AssetsPanel.news(mut a: AssetsPanel, p: Parts, mut ui: widget.Ui) {
+    let t = ui.theme
+    if a.is_finding {
+        ui.row(w: .Fill, gap: 8.0, role: .Status) { ui =>
+            ui.spinner()
+            ui.text(p.t(if a.research || a.wants_images { "app.assets.asking" } else { "app.assets.searching" }), size: 12.8, line: 17.0, grow: 1.0)
+            if ui.button(p.t("buttons.cancel"), skin: .Link) { a.wishes.push(.StopFinding) }
+        }
+    }
+    for note in a.notes { ui.text(note, size: 12.8, line: 17.0, ink: t.border_outline, w: .Fill, wrap: true) }
+    if a.is_inserting { ui.text(p.t("app.assets.inserting"), size: 12.8, line: 17.0, role: .Status) }
+    if a.trouble != "" { ui.text(a.trouble, size: 12.8, line: 17.0, ink: t.danger, w: .Fill, wrap: true, role: .Alert) }
+}
+
+priv fn AssetsPanel.cards(mut a: AssetsPanel, mut p: Parts, mut ui: widget.Ui) {
+    let list = ui.id("assets")
+    a.list = list
+    ui.scroll(widget.Box { key: "assets", w: .Fill, grow: 1.0, shrink: true, role: .List, pad: widget.Pad { l: 12.0, t: LIST_TOP, r: 16.0, b: 16.0 } }, false) { ui =>
+        if !a.found.is_empty() {
+            card_heading(mut ui, p.t("app.assets.results"))
+            let _ = unit_grid(mut ui, "found", list, a.top_of(0), a.found.len(), 1, CARD_HEIGHT, CARD_GAP) { ui, i => a.card(mut p, mut ui, i) }
+            ui.block(h: .Px(CARD_GAP + LIST_TOP))
+        }
+        if !a.saved.is_empty() {
+            card_heading(mut ui, p.t("app.assets.saved"))
+            let _ = unit_grid(mut ui, "saved", list, a.top_of(a.found.len()), a.saved.len(), 1, CARD_HEIGHT, CARD_GAP) { ui, i => a.card(mut p, mut ui, a.found.len() + i) }
+        }
+    }
+}
+
+priv fn card_heading(mut ui: widget.Ui, words: str) {
+    ui.row(w: .Fill, h: .Px(GROUP_TITLE), pad: widget.Pad { b: 6.0 }) { ui => ui.text(words, size: 14.0, weight: .Bold, line: 18.0, role: .Heading) }
+}
+
+/// Where a card is in the list.
+priv fn AssetsPanel.top_of(a: AssetsPanel, i: u64) -> f64 {
+    let headings = if a.found.is_empty() || i < a.found.len() { 1.0 } else { 2.0 }
+    let gap = if headings == 2.0 { LIST_TOP } else { 0.0 }
+    LIST_TOP + headings * GROUP_TITLE + gap + i.to_f64() * (CARD_HEIGHT + CARD_GAP)
+}
+
+priv fn AssetsPanel.at(a: AssetsPanel, i: u64) -> AssetCard { if i < a.found.len() { a.found[i].clone() } else { a.saved[i - a.found.len()].clone() } }
+
+priv fn AssetsPanel.card(mut a: AssetsPanel, mut p: Parts, mut ui: widget.Ui, i: u64) {
+    let t = ui.theme
+    let c = a.at(i)
+    let is_chosen = a.chosen == .Some(i)
+    let look = widget.Style {
+        base: widget.Look { fill: if is_chosen { t.surface_high } else { CLEAR } }, hover: .Some(widget.Look { fill: if is_chosen { t.surface_high } else { t.surface_mid } })
+        press: .Some(widget.Look { fill: t.surface_high }), radii: raster.Radii.all(8.0)
+    }
+    let key = "${if i < a.found.len() { "found" } else { "saved" }} ${c.id}"
+    let b = widget.Box { key: key.clone(), name: c.title.clone(), role: .ListItem, w: .Px(ITEMS_WIDTH), h: .Px(CARD_HEIGHT), pad: widget.Pad.all(8.0), gap: 12.0, style: .Some(look) }
+    let picture = p.pictures.show_file(key, c.preview, CARD_PICTURE, p.now)
+    let goes_to_page = false
+    let is_clicked = ui.control(b, widget.Control { focus: false, checked: .Some(is_chosen) }) { ui =>
+        ui.stack(w: .Px(CARD_PICTURE.width), h: .Px(CARD_PICTURE.height)) { ui =>
+            // A light and a dark logo both have to show on it.
+            ui.block(w: .Fill, h: .Fill, pin: .Some(widget.Pin { l: 0.0, t: 0.0, r: 0.0, b: 0.0 }), style: .Some(widget.Style.fill(PAPER, 4.0)))
+            ui.checkers(4.0)
+            show_picture(mut ui, "", CARD_PICTURE, picture, 0, { _list, _place => () })
+        }
+        ui.column(grow: 1.0, w: .Px(0.0), gap: 2.0) { ui =>
+            ui.text(c.title, size: 14.0, line: 18.0, w: .Fill, ellipsis: true, is_hidden: true)
+            for line in [site_of(c.page), c.license.clone()] { if line != "" { ui.text(line, size: 12.0, line: 16.0, w: .Fill, ellipsis: true, ink: t.border_outline) } }
+        }
+        if c.page != "" {
+            let link = widget.Style { base: widget.Look { ink: t.icon_fill }, hover: .Some(widget.Look { ink: t.primary, fill: t.surface_high }), radii: raster.Radii.all(6.0) }
+            let page = widget.Box { key: "page", name: p.t("app.assets.page"), role: .Link, w: .Px(28.0), h: .Px(28.0), justify: .Center, align: .Center, style: .Some(link) }
+            goes_to_page = ui.control(page, widget.Control { focus: false }) { ui => ui.icon(widget.Icon.ExternalLink) }
+        }
+    }
+    if c.reason != "" { ui.tooltip(c.reason, side: .Above, delay: TITLE_DELAY) }
+    if goes_to_page {
+        p.request(.OpenUrl { url: c.page, new_window: true })
+        return
+    }
+    if !is_clicked { return }
+    a.chosen = .Some(i)
+    a.insert()
+    ui.set_focus(0, false)
+}
+
+priv const PAPER: raster.Color = raster.Color { r: 0xd8, g: 0xd8, b: 0xd8, a: 255 }
+
+/// `https://www.example.com/brand` is `example.com`.
+priv fn site_of(page: str) -> str {
+    let start = if (try page.find("://")) is .Ok(at) { at + 3 } else { 0 }
+    let rest = page[start..]
+    let end = if (try rest.find("/")) is .Ok(at) { at } else { rest.len() }
+    let host = rest[..end]
+    if host.starts_with("www.") { host[4..].clone() } else { host.clone() }
+}
+
+/// One at a time: pressing Enter again while a picture is on its way doesn't put it there twice.
+priv fn AssetsPanel.insert(mut a: AssetsPanel) {
+    let i = a.chosen ?? return
+    if a.is_inserting || i >= a.found.len() + a.saved.len() { return }
+    a.is_inserting = true
+    a.trouble = ""
+    a.wishes.push(if i < a.found.len() { .InsertFound(i) } else { .InsertSaved(a.saved[i - a.found.len()].id.clone()) })
+}
+
+priv fn AssetsPanel.find(mut a: AssetsPanel) {
+    let query = a.query.trim().clone()
+    if a.is_finding || query == "" { return }
+    a.forget_found()
+    a.is_finding = true
+    a.wishes.push(.Find { query, context: a.context.trim().clone(), wants_images: a.wants_images, research: a.research || a.wants_images })
+}
+
+priv fn AssetsPanel.forget_found(mut a: AssetsPanel) {
+    a.found.clear()
+    a.notes.clear()
+    a.chosen = .None
+}
+
+/// The keys of the panel while one of its fields has the keyboard: the arrows go through the cards, and Enter puts the
+/// chosen one on the canvas or searches.
+fn Chrome.assets_key(mut c: Chrome, mut e: editor.Editor, k: editor.Key) -> bool {
+    if !c.ui.is_focused_inside(c.parts.sidebar.id) {
+        if k.key == "Escape" && !is_docked(c.parts, e) { c.close_sidebar(mut e) }
+        return false
+    }
+    if k.key == "Escape" {
+        c.close_sidebar(mut e)
+        c.ui.set_focus(0, false)
+        return true
+    }
+    let a = c.parts.sidebar.assets
+    if !c.ui.is_focused(a.query_field) && !c.ui.is_focused(a.context_field) { return false }
+    if k.key == "Enter" {
+        if a.chosen.is_some() { c.parts.sidebar.assets.insert() } else { c.parts.sidebar.assets.find() }
+        c.is_behind = true
+        return true
+    }
+    let count = a.found.len() + a.saved.len()
+    if count == 0 { return false }
+    let next = match k.key {
+        "ArrowDown" => if a.chosen is .Some(i) { i + 1 } else { 0 }
+        "ArrowUp" => if a.chosen is .Some(i) { i.saturating_sub(1) } else { return true }
+        "PageDown" => (a.chosen ?? 0) + CARDS_PER_PAGE
+        "PageUp" => (a.chosen ?? 0).saturating_sub(CARDS_PER_PAGE)
+        _ => return false
+    }
+    let to = std.num.min(next, count - 1)
+    let (list, top) = (a.list, a.top_of(to))
+    c.parts.sidebar.assets.chosen = .Some(to)
+    c.ui.show_stretch(list, if to == 0 { 0.0 } else { top }, top + CARD_HEIGHT)
+    c.is_behind = true
+    true
+}
+
+/// What the panel wants done, for the window.
+pub fn Chrome.take_asset_wishes(mut c: Chrome) -> Vec<AssetWish> { std.mem.take(mut c.parts.sidebar.assets.wishes) }
+
+/// A search ended with these, and with something to say about it.
+pub fn Chrome.show_found(mut c: Chrome, move cards: Vec<AssetCard>, move notes: Vec<str>) {
+    let a = std.mem.take(mut c.parts.sidebar.assets)
+    a.is_finding = false
+    a.chosen = .None
+    a.found = move cards
+    a.notes = move notes
+    c.parts.sidebar.assets = move a
+    c.is_behind = true
+}
+
+/// The saved assets, newest first. The one that was chosen stays so.
+pub fn Chrome.show_saved(mut c: Chrome, move cards: Vec<AssetCard>) {
+    let a = std.mem.take(mut c.parts.sidebar.assets)
+    if a.chosen is .Some(i) && i >= a.found.len() {
+        let id = a.at(i).id
+        a.chosen = if cards.find_index({ x => x.id == id }) is .Some(at) { .Some(a.found.len() + at) } else { .None }
+    }
+    a.saved = move cards
+    c.parts.sidebar.assets = move a
+    c.is_behind = true
+}
+
+/// The insertion ended, or `trouble` says why not.
+pub fn Chrome.end_insertion(mut c: Chrome, trouble: str) {
+    c.parts.sidebar.assets.is_inserting = false
+    c.parts.sidebar.assets.trouble = trouble.clone()
+    c.is_behind = true
+}
+
+/// Whether the saved assets are on the screen.
+pub fn Chrome.shows_assets(c: Chrome) -> bool { c.parts.sidebar.shown == .Some(.Assets) }

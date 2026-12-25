@@ -10,7 +10,7 @@ pub struct Codex {
 }
 
 priv const PATIENCE_NS: u64 = 270_000_000_000
-priv const ANSWER_SHAPE: str = "{\"type\":\"object\",\"properties\":{\"candidates\":{\"maxItems\":6,\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":160},\"entity\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":160},\"sourcePageUrl\":{\"type\":\"string\",\"format\":\"uri\"},\"sourceKind\":{\"type\":\"string\",\"enum\":[\"official\",\"repository\",\"reference\",\"other\"]},\"rationale\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":1000},\"assetUrl\":{\"type\":\"string\",\"format\":\"uri\"},\"svgColor\":{\"anyOf\":[{\"type\":\"string\",\"pattern\":\"^#[a-f\\\\d]{6}$$\"},{\"type\":\"null\"}]},\"license\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"null\"}]},\"licenseUrl\":{\"anyOf\":[{\"type\":\"string\",\"format\":\"uri\"},{\"type\":\"null\"}]}},\"required\":[\"title\",\"entity\",\"sourcePageUrl\",\"sourceKind\",\"rationale\",\"assetUrl\",\"svgColor\",\"license\",\"licenseUrl\"],\"additionalProperties\":false}}},\"required\":[\"candidates\"],\"additionalProperties\":false}"
+priv const ANSWER_SHAPE: str = "{\"type\":\"object\",\"properties\":{\"candidates\":{\"maxItems\":6,\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":160},\"entity\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":160},\"sourcePageUrl\":{\"type\":\"string\"},\"sourceKind\":{\"type\":\"string\",\"enum\":[\"official\",\"repository\",\"reference\",\"other\"]},\"rationale\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":1000},\"assetUrl\":{\"type\":\"string\"},\"svgColor\":{\"anyOf\":[{\"type\":\"string\",\"pattern\":\"^#[a-f\\\\d]{6}$$\"},{\"type\":\"null\"}]},\"license\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"null\"}]},\"licenseUrl\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"null\"}]}},\"required\":[\"title\",\"entity\",\"sourcePageUrl\",\"sourceKind\",\"rationale\",\"assetUrl\",\"svgColor\",\"license\",\"licenseUrl\"],\"additionalProperties\":false}}},\"required\":[\"candidates\"],\"additionalProperties\":false}"
 
 @derive(std.Json) priv struct CodexAnswer { candidates: Vec<CodexCandidate> }
 
@@ -76,7 +76,7 @@ priv fn ask_codex(program: str, folder: str, wanted: Wanted) needs { std.sys.Fs,
                 if is_cancelled { fail cancelled() }
                 if how is .Code { code: 0 } { return }
                 let said = (try std.sys.Fs.read_text("$folder/errors.txt")).ok() ?? ""
-                fail failed("Codex asset research failed. Check codex login status. ${last_of(said, 1500)}")
+                fail failed("Codex asset research failed. Check codex login status. ${last_line(said, 300)}")
             }
             .Ok(.None) => {
                 if !is_cancelled && std.sys.Clock.now() < until { continue }
@@ -100,11 +100,14 @@ priv fn end_kindly(move child: std.sys.IoChild) needs { std.sys.Process, std.sys
     child.abort()
 }
 
-priv fn last_of(text: str, most: u64) -> str {
-    let from = if text.len() > most { text.len() - most } else { 0 }
-    let bytes: [u8] = text
-    while from < bytes.len() && bytes[from] >= 128 && bytes[from] < 192 { from += 1 }
-    text[from..].trim().clone()
+/// Codex ends with what went wrong, after everything it was asked.
+priv fn last_line(text: str, most: u64) -> str {
+    let line = ""
+    for each in text.lines() { if each.trim() != "" { line = each.trim().clone() } }
+    let bytes: [u8] = line
+    let end = std.num.min(bytes.len(), most)
+    while end < bytes.len() && bytes[end] >= 128 && bytes[end] < 192 { end -= 1 }
+    line[..end].clone()
 }
 
 priv fn read_answer(text: str) -> Vec<Candidate> fails { Refusal } {

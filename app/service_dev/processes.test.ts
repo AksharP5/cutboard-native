@@ -187,6 +187,7 @@ sleep 60 & wait
     expect((await wires[5]!.ask("asset_cancel", { jobId: "job 0" })).result.cancelled).toBe(false);
     wires[1]!.socket.destroy();
     await until("ended", 2);
+    expect((await wires[4]!.ask("asset_search", { query: "quick", research: true })).result.candidates).toHaveLength(1);
     host.child.kill("SIGTERM");
     expect(await host.child.exited).toBe(0);
     expect(await count("ended")).toBe(4);

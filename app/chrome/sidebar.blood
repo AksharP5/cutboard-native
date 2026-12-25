@@ -1,10 +1,12 @@
-/// The sidebar beside the drawing with its two tabs. Port of `components/DefaultSidebar.tsx` and `components/Sidebar/`.
-/// `library_panel.blood` and `search_panel.blood` have what is in it.
+/// The sidebar beside the drawing with its tabs. Port of `components/DefaultSidebar.tsx` and `components/Sidebar/`, with a
+/// tab of our own. `search_panel.blood`, `library_panel.blood` and `assets_panel.blood` have what is in it.
 namespace chrome
 
 pub struct SidebarState {
     priv library: LibraryPanel = LibraryPanel {}
     priv search: SearchPanel = SearchPanel {}
+    /// Stays as it is while the sidebar is closed.
+    priv assets: AssetsPanel = AssetsPanel {}
     priv id: u64 = 0
     /// The button that opens it.
     priv trigger: u64 = 0
@@ -37,12 +39,13 @@ fn describe_sidebar(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) -> f6
     let docks = is_docked(p, e)
     let library = capitalized(p.t("toolBar.library"))
     let search = p.t("search.title")
+    let assets = p.t("app.assets")
     let next: Option<model.OpenSidebar> = e.state.open_sidebar
     ui.sidebar("sidebar", w: SIDEBAR_WIDTH, is_docked: docks || tab is .Search) { ui =>
         ui.sidebar_header { ui =>
-            let tabs = [widget.Choice { name: search.clone(), icon: .Some(widget.Icon.Search) }, widget.Choice { name: library.clone(), icon: .Some(widget.Icon.Library) }]
-            if ui.choices("tabs", tabs, .Some(if tab is .Search { 0 } else { 1 }), .SidebarTabs) is .Some(i) {
-                next = .Some(model.OpenSidebar { tab: .Some(if i == 0 { .Search } else { .Library }) })
+            let tabs = [widget.Choice { name: search.clone(), icon: .Some(widget.Icon.Search) }, widget.Choice { name: library.clone(), icon: .Some(widget.Icon.Library) }, widget.Choice { name: assets.clone(), icon: .Some(widget.Icon.Image) }]
+            if ui.choices("tabs", tabs, .Some(match tab { .Search => 0, .Library => 1, .Assets => 2 }), .SidebarTabs) is .Some(i) {
+                next = .Some(model.OpenSidebar { tab: .Some(if i == 0 { .Search } else if i == 1 { .Library } else { .Assets }) })
             }
             let usual = ui.metrics.large_button
             if p.device.is_phone() { ui.metrics.large_button = ui.metrics.button }
@@ -59,8 +62,12 @@ fn describe_sidebar(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) -> f6
             }
             ui.metrics.large_button = usual
         }
-        ui.tab_panel(if tab is .Search { search } else { library }) { ui =>
-            if tab is .Search { describe_search(mut p, mut e, mut ui, is_new) } else { describe_library(mut p, mut e, mut ui, is_new) }
+        ui.tab_panel(match tab { .Search => search, .Library => library, .Assets => assets }) { ui =>
+            match tab {
+                .Search => describe_search(mut p, mut e, mut ui, is_new)
+                .Library => describe_library(mut p, mut e, mut ui, is_new)
+                .Assets => describe_assets(mut p, mut ui, is_new)
+            }
         }
     }
     p.sidebar.id = ui.last()
@@ -89,6 +96,7 @@ fn Chrome.sidebar_event(mut c: Chrome, mut e: editor.Editor, event: editor.Event
         .Key(k) => {
             if !k.down || k.composing || c.ui.is_open() { return false }
             if tab is .Search { return c.search_key(mut e, k) }
+            if tab is .Assets { return c.assets_key(mut e, k) }
             if k.key != "Escape" { return false }
             if c.parts.leave_library(mut c.ui, place) { return true }
             if c.parts.sidebar.library.field_is_empty(mut c.ui) {

@@ -50,17 +50,27 @@ fn Door.run_errands(door: Door) needs { std.sys.Fs, std.sys.Process, std.sys.Clo
         let next = try door.errands.recv()
         let .Ok(errand) = move next else { return }
         let Errand { id, order, at, stop } = move errand
-        let outcome = race { try carry_out(order, at), until_stopped(stop) }
+        let done = std.sync.Channel.unbounded<std.Result<Outcome, Failure>>()
+        scope {
+            let work = fork {
+                let _ = done.try_send(try carry_out(order, at))
+                stop.cancel()
+            }
+            // The window that ends doesn't stop every errand first.
+            while !stop.token().wait_timeout(LOOK_EVERY_NS) && !std.tasks.scope_cancelled() {}
+            work.cancel()
+        }
+        let came = done.try_recv()
+        let outcome: std.Result<Outcome, Failure> = match move came { .Ok(it) => move it, .Err(_) => .Err(failure("CANCELLED", "Cancelled.")) }
+        std.sync.Channel.release(move done)
         stop.close()
         let _ = door.arrivals.try_send(.Done { errand: id, outcome: move outcome })
         Doorbell.ring()
     }
 }
 
-priv fn until_stopped(stop: std.tasks.CancelSource) -> std.Result<Outcome, Failure> needs { std.tasks.Tasks } {
-    stop.token().wait()
-    .Err(failure("CANCELLED", "Cancelled."))
-}
+/// How soon an errand notices that the program ends.
+priv const LOOK_EVERY_NS: u64 = 100_000_000
 
 priv fn carry_out(order: Order, at: Workplace) -> Outcome
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, http.Client } fails { Failure }

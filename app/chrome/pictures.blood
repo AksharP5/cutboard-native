@@ -16,6 +16,8 @@ priv struct Entry {
     /// A hash of what it shows.
     version: u64
     order: Option<PictureOrder> = .None
+    /// A picture that is drawn already, as a PNG, and the room for it.
+    file: Option<(Vec<u8>, geo.Size)> = .None
     work: Option<Work> = .None
     shown: Option<Shown> = .None
     /// Since when a newer one is on its way.
@@ -36,6 +38,8 @@ struct PictureOrder {
     /// It stays for a while when nothing shows it.
     keeps: bool = false
 }
+
+priv struct Finished { pixels: raster.Pixels, shown: Shown }
 
 priv struct Work { picture: render.ExportPicture, pixels: raster.Pixels, next_row: u32 = 0, shown: Shown }
 
@@ -72,10 +76,27 @@ fn Pictures.show(mut s: Pictures, key: str, version: u64, now: f64, make: () -> 
     s.all[at].shown
 }
 
+/// The same for a PNG. Smaller ones keep their size.
+fn Pictures.show_file(mut s: Pictures, key: str, png: [u8], room: geo.Size, now: f64) -> Option<Shown> {
+    if png.is_empty() { return .None }
+    let version = std.hash.wyhash(png, 0)
+    let at = s.all.find_index({ x => x.key == key }) ?? {
+        s.all.push(Entry { key: key.clone(), version: ~version })
+        s.all.len() - 1
+    }
+    s.all[at].is_used = true
+    if s.all[at].version != version {
+        s.all[at].since = now
+        s.all[at].version = version
+        s.all[at].file = .Some((png.to_vec(), room))
+    }
+    s.all[at].shown
+}
+
 /// What a finished picture takes, 0 while there is none.
 priv fn Entry.bytes(d: Entry) -> u64 { if d.shown is .Some(s) && !d.is_busy() { (s.pixels.width * s.pixels.height).to_u64() * 4 } else { 0 } }
 
-priv fn Entry.is_busy(d: Entry) -> bool { d.order.is_some() || d.work.is_some() }
+priv fn Entry.is_busy(d: Entry) -> bool { d.order.is_some() || d.work.is_some() || d.file.is_some() }
 
 /// Since when the picture is out of date, or `.None`.
 fn Pictures.behind_since(s: Pictures, key: str) -> Option<f64> {
@@ -109,8 +130,8 @@ pub fn Chrome.draw_pictures(mut c: Chrome, mut e: editor.Editor, mut store: rast
     c.parts.pictures.drop_unused(mut store)
     let left = SLICE
     for i in 0..c.parts.pictures.all.len() {
-        if left > 0 && c.parts.pictures.all[i].draw(mut left, density, mut e.scene.env, mut c.fonts, mut cache) is .Some(work) {
-            let Work { pixels, shown, .. } = move work
+        if left > 0 && c.parts.pictures.all[i].draw(mut left, density, mut e.scene.env, mut c.fonts, mut cache) is .Some(finished) {
+            let Finished { pixels, shown } = move finished
             if c.parts.pictures.all[i].shown is .Some(old) { c.parts.pictures.retired.push(old.image) }
             c.parts.pictures.serial += 1
             shown.serial = c.parts.pictures.serial
@@ -142,7 +163,11 @@ priv fn Pictures.drop_unused(mut s: Pictures, mut store: raster.ImageStore) {
 /// Gives back the picture when it is finished.
 priv fn Entry.draw(
     mut d: Entry, mut left: u64, density: f64, mut env: model.Env, mut fonts: typeface.Fonts, mut cache: render.ImageCache
-) -> Option<Work> needs { std.tasks.Tasks } {
+) -> Option<Finished> needs { std.tasks.Tasks } {
+    if std.mem.take(mut d.file) is .Some((png, room)) {
+        left = left.saturating_sub(ELEMENT_COST)
+        return read_file(png, room, density, mut fonts)
+    }
     if std.mem.take(mut d.order) is .Some(order) {
         d.work = .Some(start_work(order, density, mut env, mut fonts, mut cache))
         left = left.saturating_sub(order.elements.len() * ELEMENT_COST)
@@ -155,9 +180,20 @@ priv fn Entry.draw(
     work.pixels.blit(band, band.rect(), 0, work.next_row.to_i32())
     work.next_row += rows
     left = left.saturating_sub(width * rows.to_u64())
-    if work.next_row == work.pixels.height { return .Some(move work) }
-    d.work = .Some(move work)
-    .None
+    if work.next_row < work.pixels.height {
+        d.work = .Some(move work)
+        return .None
+    }
+    let Work { pixels, shown, .. } = move work
+    .Some(Finished { pixels: move pixels, shown })
+}
+
+priv fn read_file(png: [u8], room: geo.Size, density: f64, mut fonts: typeface.Fonts) -> Option<Finished> needs { std.tasks.Tasks } {
+    let picture = (try render.decode_image(png, "image/png", mut fonts)).ok()?
+    let fit = geo.js.min(1.0, geo.js.min(room.width / picture.width, room.height / picture.height))
+    let (w, h) = (geo.js.max(1.0, geo.js.round(picture.width * fit * density)), geo.js.max(1.0, geo.js.round(picture.height * fit * density)))
+    let size = geo.Size { width: w / density, height: h / density }
+    .Some(Finished { pixels: picture.pixels(w.to_u32(), h.to_u32(), fonts), shown: Shown { size, content: size, padding: 0.0 } })
 }
 
 priv fn start_work(
