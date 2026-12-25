@@ -41,6 +41,9 @@ pub linear struct Editor {
     pub links: Links
     pub clipboard: Clipboard
     pub tool_drag: ToolDrag
+    pub properties: Properties
+    pub search: Search
+    pub stats: Stats
 
     // caches
     pub bounds: shape.BoundsCache
@@ -93,6 +96,8 @@ pub struct Ui {
     pub shows_frame_names: bool = true
     /// Whether exported images are dark; `.None` follows the theme.
     pub exports_dark: Option<bool> = .None
+    /// `getDefaultExportScale`: that of the screen.
+    pub default_export_scale: f64 = 1.0
 }
 
 @derive(Copy, Eq, Show) pub enum EyeDropper { Stroke, Background, BucketFill }
@@ -131,6 +136,8 @@ pub enum TimerKind {
     /// Opens the context menu under a finger that stays put.
     LongPress
     ToastEnd
+    /// `handleSearch`.
+    Search
 }
 
 @derive(Copy)
@@ -204,6 +211,9 @@ pub fn Editor.new(move scene: model.Scene, move state: model.AppState, move font
         links: Links {}
         clipboard: Clipboard {}
         tool_drag: ToolDrag {}
+        properties: Properties {}
+        search: Search {}
+        stats: Stats {}
         bounds: shape.BoundsCache.new()
         near: HitIndex {}
         selected: model.SelectedElements.new()
@@ -327,6 +337,7 @@ priv fn fire(mut e: Editor, kind: TimerKind) {
         .ForgetTap => forget_tap(mut e)
         .LongPress => long_press(mut e)
         .ToastEnd => { e.state.toast = .None }
+        .Search => run_search(mut e)
     }
 }
 
@@ -401,6 +412,7 @@ priv fn follow_ups(mut e: Editor) -> Vec<FollowUp> {
     if e.state.editing_text_element is .Some(id) {
         if e.scene.get(id).is_none() { out.push(.ForgetEditedText) }
     }
+    follow_search(mut e)
     let outside = if e.state.editing_text_element.is_some() || e.viewport.is_animating() { false } else { is_scrolled_outside(mut e) }
     if e.state.scrolled_outside != outside { out.push(.ScrolledOutside(outside)) }
     out

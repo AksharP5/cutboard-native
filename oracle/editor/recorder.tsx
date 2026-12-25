@@ -10,6 +10,7 @@ import { CaptureUpdateAction } from "@excalidraw/history";
 import type { ExcalidrawElement } from "@excalidraw/element/types";
 
 import { Excalidraw } from "../../index";
+import english from "../../locales/en.json";
 import { act, fireEvent, GlobalTestState, render, unmountComponent } from "../test-utils";
 
 import type { ActionName } from "../../actions/types";
@@ -40,7 +41,13 @@ type Record_ = { [key: string]: Json };
 type Snapshot = { elements: { [id: string]: Record_ }; order: string[]; state: Record_; undo: number; redo: number };
 
 export type Setup = { elements?: readonly ExcalidrawElement[]; state?: Partial<AppState> };
-export type Case = { name: string; setup?: Setup | (() => Setup); script: (r: Recorder) => Promise<void> };
+/** `watch` adds to the state that is compared; `app/editor/replay_panel_tests.blood` knows the keys. */
+export type Case = {
+  name: string;
+  setup?: Setup | (() => Setup);
+  script: (r: Recorder) => Promise<void>;
+  watch?: (r: Recorder) => { [key: string]: unknown };
+};
 
 /** Not compared: random, or a clock. */
 const IGNORED = new Set(["seed", "versionNonce", "updated", "created"]);
@@ -65,7 +72,19 @@ const cursorName = (css: string) => {
 
 const keysOn = (map: { [id: string]: unknown } | undefined | null) => Object.keys(map ?? {}).filter(id => map![id]).sort();
 
+/** Translation keys by their English text: the editor shows messages by key. */
+const messages = new Map<string, string>();
+const collect = (part: object, path: string) => {
+  for (const [key, value] of Object.entries(part)) {
+    if (typeof value === "string") messages.set(value, path + key);
+    else collect(value, `${path}${key}.`);
+  }
+};
+collect(english, "");
+
 export class Recorder {
+  constructor(private watch: Case["watch"]) {}
+
   readonly steps: Step[] = [];
   readonly after: object[] = [];
   /** Ids are renamed in the order the scene shows them, so that both sides agree whatever else drew an id. */
@@ -115,6 +134,8 @@ export class Recorder {
     return left >= 0 && top >= 0 && left <= parseFloat(area.style.width) && top <= parseFloat(area.style.height);
   }
 
+  private watched(): Record_ { return { ...this.state(), ...this.rename(this.watch?.(this) ?? {}) as Record_ }; }
+
   private state(): Record_ {
     const s = h.state;
     const app = h.app as any;
@@ -155,7 +176,7 @@ export class Recorder {
       openMenu: s.openMenu,
       openDialog: s.openDialog?.name,
       contextMenu: s.contextMenu ? [s.contextMenu.left, s.contextMenu.top] : null,
-      toast: s.toast?.message,
+      toast: typeof s.toast?.message === "string" ? messages.get(s.toast.message) ?? s.toast.message : null,
       viewMode: s.viewModeEnabled,
       bindingEnabled: s.isBindingEnabled,
       cursorButton: s.cursorButton,
@@ -186,7 +207,7 @@ export class Recorder {
     return {
       elements,
       order: scene.map(element => this.named(element.id)!),
-      state: this.state(),
+      state: this.watched(),
       undo: h.history.undoStack.length,
       redo: h.history.redoStack.length,
     };
@@ -417,8 +438,8 @@ export class Recorder {
     return this.step({ do: "tool", tool, ...options }, () => { h.app.setActiveTool({ type: tool, ...options } as any); });
   }
 
-  action(name: ActionName) {
-    return this.step({ do: "action", name }, () => { h.app.actionManager.executeAction(h.app.actionManager.actions[name]!, "api"); });
+  action(name: ActionName, value?: unknown) {
+    return this.step({ do: "action", name, value }, () => { h.app.actionManager.executeAction(h.app.actionManager.actions[name]!, "api", value as any); });
   }
 
   setState(patch: Partial<AppState>) {
@@ -457,7 +478,7 @@ document.elementFromPoint ??= () => document.querySelector("textarea.excalidraw-
 const START = Date.UTC(2026, 0, 1);
 
 /** Runs one case in a fresh editor. */
-export async function record({ name, setup, script }: Case) {
+export async function record({ name, setup, script, watch }: Case) {
   localStorage.clear();
   reseed(7);
   setDateTimeForTests("202601010000");
@@ -465,7 +486,7 @@ export async function record({ name, setup, script }: Case) {
   const container = document.querySelector<HTMLElement>(".excalidraw-container") ?? document.querySelector<HTMLElement>(".excalidraw")!;
   container.getBoundingClientRect = () => ({ x: 0, y: 0, left: 0, top: 0, right: WIDTH, bottom: HEIGHT, width: WIDTH, height: HEIGHT, toJSON() {} }) as DOMRect;
   vi.useFakeTimers({ now: START, toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date", "performance", "requestAnimationFrame", "cancelAnimationFrame"] });
-  const recorder = new Recorder();
+  const recorder = new Recorder(watch);
   try {
     act(() => {
       h.app.refreshEditorInterface();

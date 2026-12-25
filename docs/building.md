@@ -6,7 +6,7 @@ Everything a release is made of is pinned in [`packaging/release.env`](../packag
 
 ## For development
 
-Install [Blood](https://github.com/anomalyco/blood) 0.0.19 and SDL 3.4 with its headers (`sdl3` on Arch, `brew install sdl3` on macOS), then:
+Install [Blood](https://github.com/anomalyco/blood) 0.0.22 and SDL 3.4 with its headers (`sdl3` on Arch, `brew install sdl3` on macOS), then:
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
