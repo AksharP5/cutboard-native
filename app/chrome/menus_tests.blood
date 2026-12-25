@@ -1,0 +1,163 @@
+/// The menus, the narrow layouts and the ways out of the modes, used as a person would.
+namespace chrome
+
+priv fn Stage.open_menu(mut s: Stage) needs { std.test.Asserts } fails { NoControl } {
+    if s.e.state.open_menu is .None { s.click(.Button, "Menu")? }
+}
+
+test "the main menu opens what it names" { provide { std.sys.SystemFs } {
+    let s = Stage.open()?
+    defer s.close()
+    s.draw("r")
+    for (name, wanted) in [("Save to...", "JsonExport"), ("Export image...", "ImageExport"), ("Command palette", "CommandPalette"), ("Help", "Help")] {
+        s.open_menu()?
+        s.click(.MenuItem, name)?
+        let shown = if s.e.state.open_dialog is .Some(d) { "$d" } else { "nothing" }
+        if !shown.contains(wanted) { std.test.fail_msg("$name opens $shown") }
+        assert s.e.state.open_menu is .None
+        s.e.state.open_dialog = .None
+        s.c.invalidate()
+        s.settle()
+    }
+    s.open_menu()?
+    s.click(.MenuItem, "Find on canvas")?
+    assert s.e.state.open_sidebar.is_some()
+    s.asked.clear()
+    s.open_menu()?
+    s.click(.MenuItem, "Open")?
+    assert s.asked.len() == 1
+    s.open_menu()?
+    s.click(.MenuItem, "Reset the canvas")?
+    assert s.e.ui.clear_canvas_confirm
+} }
+
+test "the preferences change while their menu stays" { provide { std.sys.SystemFs } {
+    let s = Stage.open()?
+    defer s.close()
+    s.open_menu()?
+    s.click(.MenuItem, "Preferences")?
+    s.click(.MenuItemCheckbox, "Tool lock")?
+    assert s.e.state.active_tool.locked
+    s.click(.MenuItemCheckbox, "Snap to objects")?
+    assert s.e.state.objects_snap_mode_enabled
+    s.click(.MenuItemCheckbox, "Toggle grid")?
+    assert s.e.state.grid_mode_enabled
+    s.click(.MenuItemCheckbox, "Minimap")?
+    assert s.e.state.minimap_enabled
+    s.click(.MenuItemCheckbox, "Canvas & Shape properties")?
+    assert s.e.state.stats.open
+    let binds = s.e.is_checked(.ArrowBinding)
+    s.click(.MenuItemCheckbox, "Arrow binding")?
+    assert s.e.is_checked(.ArrowBinding) != binds
+    let snaps = s.e.is_checked(.MidpointSnapping)
+    s.click(.MenuItemCheckbox, "Snap to midpoints")?
+    assert s.e.is_checked(.MidpointSnapping) != snaps
+    s.click(.MenuItemCheckbox, "Toolbar hints")?
+    assert s.e.is_checked(.ShowHints) == .Some(false)
+    for (name, mode) in [("Overlap", model.BoxSelectionMode.Overlap), ("Wrap", .Contain)] {
+        s.press(name)?
+        assert s.e.state.box_selection_mode == mode
+    }
+    s.press("Mouse")?
+    assert model.resolve_input_device(s.e.state.input_device) is .Mouse
+    s.press("Trackpad")?
+    assert model.resolve_input_device(s.e.state.input_device) is .Trackpad
+    assert s.has(.MenuItemCheckbox, "Tool lock")
+} }
+
+test "the theme, the language and the color of the canvas" { provide { std.sys.SystemFs } {
+    let s = Stage.open()?
+    defer s.close()
+    s.open_menu()?
+    let keys = if editor.IS_DARWIN { "⌥⇧D" } else { "Shift+Alt+D" }
+    s.click(.Radio, "Dark mode - $keys")?
+    assert s.e.state.theme is .Dark
+    s.click(.Radio, "Light mode - $keys")?
+    assert s.e.state.theme is .Light
+    s.press("#f5faff")?
+    assert s.e.state.view_background_color == "#f5faff"
+    s.click(.Button, "Select language")?
+    s.click(.MenuItem, "Deutsch")?
+    assert s.has(.Button, "Rechteck")
+    assert !s.has(.Button, "Rectangle")
+} }
+
+test "the zoom menu" { provide { std.sys.SystemFs } {
+    let s = Stage.open()?
+    defer s.close()
+    s.draw("r")
+    s.click(.Button, "Zoom: 100%")?
+    s.click(.MenuItem, "Zoom in")?
+    assert percent(s.e.state.zoom) == "110%"
+    s.click(.Button, "Zoom: 110%")?
+    s.click(.MenuItem, "Reset zoom")?
+    assert percent(s.e.state.zoom) == "100%"
+    s.click(.Button, "Zoom: 100%")?
+    s.click(.MenuItem, "Zoom out")?
+    assert percent(s.e.state.zoom) == "90%"
+    for name in ["Zoom to fit", "Zoom to selection"] {
+        let level = percent(s.e.state.zoom)
+        s.click(.Button, "Zoom: $level")?
+        s.click(.MenuItem, name)?
+        s.wait(600.0)
+        if s.e.state.zoom <= 0.9 { std.test.fail_msg("$name: ${s.e.state.zoom}") }
+    }
+} }
+
+test "zen mode and view mode have a way out" { provide { std.sys.SystemFs } {
+    let s = Stage.open()?
+    defer s.close()
+    s.key("z", ALT)
+    s.wait(700.0)
+    assert s.e.state.zen_mode_enabled && !s.has(.Button, "Undo")
+    s.click(.Button, "Exit zen mode")?
+    assert !s.e.state.zen_mode_enabled && s.has(.Button, "Undo")
+    s.key("r", ALT)
+    assert s.e.state.view_mode_enabled && !s.has(.Button, "Rectangle")
+    s.key("r", ALT)
+    assert s.has(.Button, "Rectangle")
+} }
+
+test "a phone has its tools and styles in panels" { provide { std.sys.SystemFs } {
+    let s = Stage.open(390.0, 844.0)?
+    defer s.close()
+    s.click(.Button, "Rectangle")?
+    s.drag(120.0, 300.0, 260.0, 420.0)
+    assert s.e.scene.elements.len() == 1
+    s.nth(2)
+    s.click(.Radio, "Dashed")?
+    assert s.e.scene.elements[0].stroke_style is .Dashed
+    s.nth(2)
+    assert !s.has(.Radio, "Dashed")
+    s.click(.Button, "Undo")?
+    assert s.e.scene.elements[0].stroke_style is .Solid
+    s.click(.Button, "Redo")?
+    s.click(.Button, "More tools")?
+    s.click(.MenuItem, "Laser pointer")?
+    assert s.e.state.active_tool.ty is .Laser
+} }
+
+test "a tablet has a column of buttons" { provide { std.sys.SystemFs } {
+    let s = Stage.open(800.0, 900.0)?
+    defer s.close()
+    s.draw("a", 300.0, 300.0, 500.0, 420.0)
+    s.click(.Button, "Arrow type")?
+    s.click(.Radio, "Elbow arrow")?
+    assert s.e.scene.elements[0].elbowed
+    s.click(.Button, "Actions")?
+    assert !s.has(.Radio, "Elbow arrow")
+    s.click(.Button, "Send to back — ${if editor.IS_DARWIN { "⌘⌥[" } else { "Ctrl+Shift+[" }}")?
+    s.click(.Button, "Delete")?
+    assert s.e.scene.elements[0].is_deleted
+} }
+
+test "a pen brings the button that keeps fingers from drawing" { provide { std.sys.SystemFs } {
+    let s = Stage.open()?
+    defer s.close()
+    s.key("p")
+    for phase in [editor.Phase.Down, .Up] { s.point(phase, 600.0, 400.0, Press { device: .Pen }) }
+    assert s.e.state.pen_detected
+    let was = s.e.state.pen_mode
+    s.press("Pen mode - prevent touch")?
+    assert s.e.state.pen_mode != was
+} }

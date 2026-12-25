@@ -35,14 +35,14 @@ fn describe_toolbar(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
             if p.regions.is_folded(tool) { continue }
             if is_compact && tool is .Freedraw { drawing_popover(mut p, mut e, mut ui) } else { tool_button(mut p, mut e, mut ui, tool) }
         }
-        divider(mut ui)
+        divider(mut ui, .End)
         more_tools(mut p, mut e, mut ui)
     }
 }
 
 /// `App-toolbar__divider` with the margin upstream gives it on one side.
-priv fn divider(mut ui: widget.Ui) {
-    ui.row(w: .Px(5.0)) { ui => ui.separator(length: .Px(24.0), is_upright: true) }
+priv fn divider(mut ui: widget.Ui, side: widget.Justify = .Start) {
+    ui.row(w: .Px(5.0), justify: side) { ui => ui.separator(length: .Px(24.0), is_upright: true) }
 }
 
 /// Keeps the tool after drawing with it.
@@ -182,10 +182,23 @@ struct MoreTools {
     gap: f64
 }
 
+/// Unlike the tools beside it, it stays clear under the pointer. On a phone it is lit while its menu is open.
+priv fn MoreTools.trigger(m: MoreTools, mut ui: widget.Ui, name: str, is_open: bool, is_phone: bool) -> bool {
+    let icon = m.icon ?? widget.Icon.Dots
+    if is_phone { return ui.button(name, skin: .Tool, icon: .Some(icon), is_on: .Some(m.icon.is_some() || is_open), opens: .Some(is_open)) }
+    let t = ui.theme
+    let base = if m.icon.is_some() { widget.Look { fill: t.surface_primary_container, ink: t.on_primary_container } } else { widget.Look { ink: t.icon_fill } }
+    let press = widget.Look { fill: if m.icon.is_some() { base.fill } else { t.button_hover_bg }, ring: t.button_active_border, ring_width: -1.0, ..base }
+    let look = widget.Style { base, press: .Some(press), focus: .Some(widget.Look { ring: t.focus_highlight, ring_width: 2.0, ..base }), radii: raster.Radii.all(8.0) }
+    let side = widget.Size.Px(ui.metrics.large_button)
+    let size = ui.metrics.large_icon
+    ui.control(widget.Box { name: name.clone(), w: side, h: side, justify: .Center, style: .Some(look) }, widget.Control { opens: .Some(is_open), checked: .Some(m.icon.is_some()) }) { ui => ui.icon(icon, size: size) }
+}
+
 fn MoreTools.describe(m: MoreTools, mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
     let active = e.state.active_tool.ty
     let name = p.t("toolBar.extraTools")
-    if ui.button(name, skin: .Tool, icon: .Some(m.icon ?? widget.Icon.Dots), is_on: .Some(m.icon.is_some()), opens: .Some(p.toolbar.is_more_open)) {
+    if m.trigger(mut ui, name, p.toolbar.is_more_open, p.device.is_phone()) {
         p.toolbar.is_more_open = !p.toolbar.is_more_open
         e.state.open_menu = .None
         e.state.open_popup = .None
@@ -196,7 +209,7 @@ fn MoreTools.describe(m: MoreTools, mut p: Parts, mut e: editor.Editor, mut ui: 
         for ty in m.folded { tool_item(mut p, mut e, mut ui, ty, active) }
         if !m.folded.is_empty() { ui.menu_separator() }
         for ty in m.items { tool_item(mut p, mut e, mut ui, ty, active) }
-        ui.row(pad: widget.Pad.xy(0.0, 6.0)) { ui => ui.text(p.t("app.generate"), size: 14.0, line: 18.0, weight: .Bold, role: .Heading) }
+        ui.row(pad: widget.Pad.xy(0.0, 6.0)) { ui => ui.text(p.t("app.generate"), size: 14.0, line: 18.0, weight: .SemiBold, role: .Heading) }
         if ui.menu_item(p.t("toolBar.mermaidToExcalidraw"), icon: .Some(widget.Icon.MermaidLogo)) {
             e.state.open_dialog = .Some(.Ttd { tab: .Mermaid })
             p.commit(mut e)
