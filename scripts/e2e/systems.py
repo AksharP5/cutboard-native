@@ -312,7 +312,7 @@ def agents(start, folder):
 
 
 def web_page(start, folder):
-    """An embedded page is live: a click in its middle activates it, and the next ones and the keys are its own."""
+    """An embedded page is live: a click in its middle activates it, and the next ones and the keys are its own. An agent sees it too."""
     page = "<body style='margin:0;background:#d3f9d8'><input style='position:absolute;left:20px;top:20px;width:200px;height:30px' oninput=\"document.body.style.background='#ffd43b'\">"
     embed = box("page", 0, 0) | {"type": "iframe", "width": 600, "height": 400, "roughness": 0, "strokeColor": "transparent", "customData": {"generationData": {"status": "done", "html": page}}}
     path = write(folder / "page.excalidraw", embed)
@@ -337,6 +337,27 @@ def web_page(start, folder):
         wait_for(lambda: shows((255, 212, 59)), "what typing in the page does")
     finally:
         a.shot("page-typed")
+
+    def agent(operation, **given):
+        done = a.call("embed_browser", json.dumps({"id": "page", "operation": operation, "input": given}), file=path)
+        return json.loads(done.stdout) if done.returncode == 0 else done.stderr
+
+    # macOS offers to correct what was typed. Cutboard has to go on meanwhile.
+    assert a.call("ping", file=path).returncode == 0
+    seen = agent("inspect")
+    assert 590 <= seen["width"] <= 600 and seen["height"] == 400 and any("abc" in c.get("value", "") for c in seen["controls"]), seen
+    assert "NOT_SUPPORTED" in agent("pointer", x=100, y=37)
+    shown = agent("fullscreen", enabled=True)
+    time.sleep(2)
+    a.shot("page-fullscreen")
+    assert shown["fullscreen"] is True and agent("inspect")["width"] > 900, shown
+    assert agent("fullscreen", enabled=False)["fullscreen"] is False
+    wait_for(lambda: agent("inspect")["width"] == seen["width"], "page back in the drawing")
+    sound = a.call("browser_audio", '{"muted":true}', file=path)
+    assert sound.returncode == 0 and json.loads(sound.stdout)["muted"] is True, sound.stderr
+    agent("restart")
+    wait_for(lambda: shows((211, 249, 216)), "page as it was at first")
+    assert not any(c.get("value") for c in agent("inspect")["controls"]), "the page wasn't loaded again"
     a.hands.key("Escape")
     assert a.quit() == 0
 
