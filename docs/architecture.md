@@ -80,6 +80,12 @@ A handler that returns `bool` returns `true` when it used the event up, and then
 | `links`, `clipboard` | links and embedded pages; copy, paste, drop, images, library, files, and the answers in `on_reply` |
 | `action_*` | the actions, by what they are about |
 
+### The stroke under the pen
+
+A further sample costs the same however long the stroke is, but for a few passes over its points that take nanoseconds each. `sketch.FreedrawInk` follows the stroke and gives its ink in closed pieces. Neighbours go along the line they were cut at in opposite directions, so filled together they cover exactly what the one outline does, to the pixel. A sample replaces the last piece, `raster` skips pieces outside of what is repainted, and `StaticScene` damages only what looks different. When the stroke grows to the left or upwards, all of it is repainted: upstream puts a drawing on whole pixels by its top left corner, so all of it moves by a part of a pixel.
+
+`PEN_BENCH=<file> blood test app/render --release -k timing` writes what a sample costs for strokes of 100 to 20,000 points.
+
 ### Editing a text
 
 The text area of upstream is `Editor.text_editor`, which holds a `widget.Field`: the same buffer, caret movement, undo and list markers as a text field of the interface. While it is open, keys, text, input methods and presses on the text go to it first, and what is typed is in the element at once. Upstream's canvas leaves the edited text out, since the text area shows it. Whoever shows the editor on a screen has to:
