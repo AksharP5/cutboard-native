@@ -39,6 +39,8 @@ struct Field {
     offset: f64 = 0.0
     lines: Vec<SetLine> = []
     hint: Vec<SetLine> = []
+    hint_size: f64 = 0.0
+    code: Option<CodeStyle> = .None
     setting: Setting = Setting { family: 10, size: 14.0, weight: .Regular, line: 18.0, spacing: 0.0 }
     laid: u64 = 0
     /// Since when the caret has been still, to blink from.
@@ -53,6 +55,8 @@ pub struct FieldStyle {
     /// Shown while it is empty.
     pub placeholder: str = ""
     pub placeholder_ink: raster.Color = CLEAR
+    /// 0 for the size of the text.
+    pub placeholder_size: f64 = 0.0
     pub size: f64 = 14.0
     pub weight: typeface.Weight = .Regular
     pub line: f64 = 0.0
@@ -77,6 +81,8 @@ pub struct FieldStyle {
     pub disabled: bool = false
     /// Can be selected and copied, but not changed.
     pub readonly: bool = false
+    /// Shows it as code.
+    pub code: Option<CodeStyle> = .None
     pub key: str = ""
     pub pin: Option<Pin> = .None
 }
@@ -98,13 +104,20 @@ pub struct FieldReply {
 pub fn Ui.field(mut ui: Ui, name: str, mut value: str, f: FieldStyle = FieldStyle {}) -> FieldReply {
     let id = ui.make_id(if f.key.is_empty() { name } else { f.key })
     let k = ui.field_of(id) ?? {
-        ui.fields.push(Field { id, text: value.clone(), anchor: value.len(), head: value.len() })
+        // CodeMirror starts at the beginning, a text area at the end.
+        let start = if f.code.is_some() { 0 } else { value.len() }
+        ui.fields.push(Field { id, text: value.clone(), anchor: start, head: start })
         ui.fields.len() - 1
     }
     ui.fields[k].is_wanted = true
     ui.fields[k].is_area = f.area
     ui.fields[k].selects_all = f.select_all || f.readonly
     ui.fields[k].is_readonly = f.readonly
+    ui.fields[k].hint_size = f.placeholder_size
+    if ui.fields[k].code != f.code {
+        ui.fields[k].code = f.code.clone()
+        if ui.rect(id) is .Some(r) { ui.touch(r) }
+    }
     let is_changed = ui.fields[k].has_changed
     if is_changed {
         ui.fields[k].has_changed = false
@@ -128,6 +141,7 @@ pub fn Ui.field(mut ui: Ui, name: str, mut value: str, f: FieldStyle = FieldStyl
         w: f.w, h: f.h, min_w: f.min_w, min_h: f.min_h, max_h: f.max_h, pad: f.pad
         align: f.align, is_shrinkable: true, pin: f.pin
     }
+    if f.code.is_some() { flow.pad.l += gutter(value, setting) }
     let style = NOBODY
     if f.style is .Some(s) {
         style = ui.push_style(s)
@@ -224,8 +238,10 @@ fn Field.lay(mut f: Field, mut fonts: typeface.Fonts, hint: str, width: f64) {
     if key == f.laid { return }
     f.laid = key
     f.lines = set_lines(mut fonts, text, f.setting, f.is_area, width)
-    f.hint = if hint.is_empty() { [] } else { set_lines(mut fonts, hint, f.setting, f.is_area, width) }
+    f.hint = if hint.is_empty() { [] } else { set_lines(mut fonts, hint, f.hint_setting(), f.is_area, width) }
 }
+
+priv fn Field.hint_setting(f: Field) -> Setting { if f.hint_size > 0.0 { Setting { size: f.hint_size, ..f.setting } } else { f.setting } }
 
 priv fn set_lines(mut fonts: typeface.Fonts, text: str, set: Setting, is_area: bool, width: f64) -> Vec<SetLine> {
     if is_area { wrap_lines(mut fonts, text, set, width) } else { [set_line(mut fonts, text, 0, text.len(), set)] }
@@ -261,8 +277,10 @@ fn Ui.field_area(ui: Ui, i: u64, k: u64) -> (geo.Bounds, geo.Point) {
     let r = ui.places[i].rect()
     let node = ui.nodes[i]
     let pad = node.flow.pad
-    let area = geo.Bounds { x1: r.x1 + pad.l, y1: r.y1 + pad.t, x2: r.x2 - pad.r, y2: r.y2 - pad.b }
     let f = ui.fields[k]
+    // Code reads from left to right in every language.
+    let (before, after) = if ui.is_rtl && f.code.is_none() { (pad.r, pad.l) } else { (pad.l, pad.r) }
+    let area = geo.Bounds { x1: r.x1 + before, y1: r.y1 + pad.t, x2: r.x2 - after, y2: r.y2 - pad.b }
     if f.is_area { return (area, geo.pt(area.x1, area.y1 - f.offset)) }
     let y = area.y1 + (area.y2 - area.y1 - f.setting.line) / 2.0
     let width = if f.lines.is_empty() { 0.0 } else { f.lines[0].layout.width }
@@ -307,10 +325,12 @@ fn Ui.settle_fields(mut ui: Ui) {
     }
     let to = if low < before { low } else if high > before + view { high - view } else { before }
     let to = clamp(to, 0.0, std.num.max(size - view, 0.0))
+    let is_area = f.is_area
     if to != before {
         ui.fields[k].offset = to
         ui.touch(ui.places[i].reach)
     }
+    if is_area { ui.reveal_in(i, ui.caret_box(i, k)) }
 }
 
 // Painting
@@ -330,13 +350,15 @@ fn Ui.paint_field(
     let set = f.setting
     let up = baseline(set)
     let (text, from, to) = f.shown()
+    if f.code is .Some(code) { ui.paint_code_lines(mut list, i, k, code, mut fonts, mut images) }
     list.push_clip_rect(grown(ui.snapped(area), 1.0))
     if text.is_empty() {
         let hint_ink = if node.what is .Field { ink: c, .. } { if c.a != 0 { c } else { ink.fade(0.5) } } else { ink }
         for n in 0..f.hint.len() {
             let free = area.x2 - area.x1 - f.hint[n].layout.width
             let x = area.x1 + (if free > 0.0 { ui.lead_in(node.flow.align, free, "") } else { 0.0 })
-            ui.paint_line(mut list, f.hint[n].layout, set, x, ui.snap(start.y + n.to_f64() * set.line + up), hint_ink, mut fonts, mut images)
+            let set = f.hint_setting()
+            ui.paint_line(mut list, f.hint[n].layout, set, x, ui.snap(start.y + n.to_f64() * set.line + baseline(set)), hint_ink, mut fonts, mut images)
         }
     } else {
         let (low, high) = if f.preedit is .Some(p) { (from + char_offset(p.text, p.cursor), from + char_offset(p.text, p.cursor + p.selected)) } else { f.range() }
@@ -345,8 +367,12 @@ fn Ui.paint_field(
             let y = start.y + n.to_f64() * set.line
             if y > area.y2 || y + set.line < area.y1 { continue }
             let x = start.x + ui.line_lead(f, n, area.x2 - area.x1)
-            ui.paint_line(mut list, line.layout, set, x, ui.snap(y + up), ink, mut fonts, mut images)
-            if is_focused && low < high && low <= line.to && high >= line.from {
+            if f.code is .Some(code) {
+                ui.paint_code(mut list, line, set, code, geo.pt(x, y), ink, mut fonts, mut images)
+            } else {
+                ui.paint_line(mut list, line.layout, set, x, ui.snap(y + up), ink, mut fonts, mut images)
+            }
+            if f.code.is_none() && is_focused && low < high && low <= line.to && high >= line.from {
                 let a = std.num.max(low, line.from) - line.from
                 let b = std.num.min(high, line.to) - line.from
                 for part in line.layout.selection(a, b) {

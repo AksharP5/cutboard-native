@@ -5,17 +5,26 @@ namespace chrome
 /// What the person chose for the colors of the interface: `appTheme`.
 @derive(Copy, Eq, Show) pub enum ThemeChoice { Light, Dark, System }
 
+/// A dot on its button says that the drawing has changes that are in no file. The title of the window says it too, but
+/// not every desktop shows one.
 fn main_menu(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
     let name = p.t("app.menu")
     let is_open = e.state.open_menu is .Some(.Canvas)
     let skin: widget.Skin = if e.state.zen_mode_enabled { .Plain } else { .Corner }
-    if ui.button(name, key: "main menu", skin: skin, icon: .Some(widget.Icon.HamburgerMenu), opens: .Some(is_open)) {
-        is_open = !is_open
-        e.state.open_menu = if is_open { .Some(.Canvas) } else { .None }
-        e.state.open_popup = .None
-        e.state.open_dialog = .None
+    let trigger: u64 = 0
+    ui.stack(key: "menu corner") { ui =>
+        if ui.button(name, key: "main menu", skin: skin, icon: .Some(widget.Icon.HamburgerMenu), opens: .Some(is_open)) {
+            is_open = !is_open
+            e.state.open_menu = if is_open { .Some(.Canvas) } else { .None }
+            e.state.open_popup = .None
+            e.state.open_dialog = .None
+        }
+        trigger = ui.last()
+        if e.has_unsaved_changes() {
+            ui.block(w: .Px(6.0), h: .Px(6.0), pin: .Some(widget.Pin { t: 4.0, r: 4.0 }), role: .Status, name: p.t("app.unsaved"), style: .Some(widget.Style.fill(ui.theme.primary, 3.0)))
+        }
     }
-    let stays = ui.menu(is_open, ui.last(), name: name) { ui =>
+    let stays = ui.menu(is_open, trigger, name: name) { ui =>
         menu_action(mut p, mut e, mut ui, .LoadScene, widget.Icon.Load, "buttons.load")
         menu_action(mut p, mut e, mut ui, .SaveToActiveFile, widget.Icon.Save, "buttons.save")
         if ui.menu_item(p.t("buttons.export"), icon: .Some(widget.Icon.Export)) { p.open_dialog(mut e, .JsonExport) }
@@ -152,7 +161,7 @@ priv fn language_choice(mut p: Parts, mut ui: widget.Ui) {
 
 /// `ChangeCanvasBackground`.
 priv fn canvas_background(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
-    let k = p.picker_for(mut e, .CanvasBackground)
+    let k = p.canvas_picker(e)
     ui.column(w: .Fill, pad: widget.Pad { t: 12.0 }, gap: 4.0) { ui =>
         ui.row(pad: widget.Pad.xy(8.0, 0.0)) { ui => ui.text(k.label, size: 14.0, line: 18.0) }
         if p.device.styles_panel is .Full {
