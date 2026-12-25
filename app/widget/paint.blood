@@ -2,13 +2,16 @@
 namespace widget
 
 /// Records everything that touches `area` into `list`, in logical pixels: render it scaled by `Screen.scale`, after
-/// clearing `area` rounded outwards to whole pixels. `lists` holds the pictures shown with `Ui.picture`.
-pub fn Ui.paint(mut ui: Ui, mut list: raster.List, area: geo.Bounds, lists: raster.ListStore) {
+/// clearing `area` rounded outwards to whole pixels. `lists` holds the pictures shown with `Ui.picture`, and `images`
+/// those of `Ui.image`; emojis are added to it, so it has to be the same one every time.
+pub fn Ui.paint(
+    mut ui: Ui, mut list: raster.List, area: geo.Bounds, lists: raster.ListStore, mut fonts: typeface.Fonts, mut images: raster.ImageStore
+) needs { std.tasks.Tasks } {
     if ui.nodes.is_empty() { return }
     let area = grown(area, 1.0 / ui.screen.scale)
-    ui.paint_node(mut list, 0, area, ui.theme.on_surface, lists)
-    for k in 0..ui.floats.len() { ui.paint_node(mut list, ui.floats[k].to_u64(), area, ui.theme.on_surface, lists) }
-    ui.paint_lift(mut list, area, lists)
+    ui.paint_node(mut list, 0, area, ui.theme.on_surface, lists, mut fonts, mut images)
+    for k in 0..ui.floats.len() { ui.paint_node(mut list, ui.floats[k].to_u64(), area, ui.theme.on_surface, lists, mut fonts, mut images) }
+    ui.paint_lift(mut list, area, lists, mut fonts, mut images)
 }
 
 /// The nearest edge between device pixels.
@@ -28,7 +31,9 @@ priv fn grown_radii(r: raster.Radii, by: f64) -> raster.Radii {
 @inline
 priv fn grown_radius(r: f64, by: f64) -> f64 { if r > 0.0 { std.num.max(r + by, 0.0) } else { 0.0 } }
 
-fn Ui.paint_node(mut ui: Ui, mut list: raster.List, i: u64, area: geo.Bounds, ink: raster.Color, lists: raster.ListStore) {
+fn Ui.paint_node(
+    mut ui: Ui, mut list: raster.List, i: u64, area: geo.Bounds, ink: raster.Color, lists: raster.ListStore, mut fonts: typeface.Fonts, mut images: raster.ImageStore
+) needs { std.tasks.Tasks } {
     let place = ui.places[i]
     if !touches(place.reach, area) { return }
     let node = ui.nodes[i]
@@ -56,12 +61,12 @@ fn Ui.paint_node(mut ui: Ui, mut list: raster.List, i: u64, area: geo.Bounds, in
         ui.paint_box(mut list, r, s, look)
         if node.afloat is .Some(_) { ui.paint_arrow(mut list, i, r) }
     }
-    ui.paint_what(mut list, i, r, ink, lists)
+    ui.paint_what(mut list, i, r, ink, lists, mut fonts, mut images)
     if node.end.to_u64() > i + 1 {
         if node.has(CLIPS) { list.push_clip_rrect(grown(r, -ui.border_of(i)), grown_radii(radii, -ui.border_of(i)), true) }
         let c = i + 1
         while c < node.end.to_u64() {
-            if ui.nodes[c].afloat is .None { ui.paint_node(mut list, c, area, ink, lists) }
+            if ui.nodes[c].afloat is .None { ui.paint_node(mut list, c, area, ink, lists, mut fonts, mut images) }
             c = ui.nodes[c].end.to_u64()
         }
         if node.has(CLIPS) { list.pop() }
@@ -142,13 +147,15 @@ fn Ui.paint_box(ui: Ui, mut list: raster.List, r: geo.Bounds, s: Style, look: Lo
     }
 }
 
-fn Ui.paint_what(mut ui: Ui, mut list: raster.List, i: u64, r: geo.Bounds, ink: raster.Color, lists: raster.ListStore) {
+fn Ui.paint_what(
+    mut ui: Ui, mut list: raster.List, i: u64, r: geo.Bounds, ink: raster.Color, lists: raster.ListStore, mut fonts: typeface.Fonts, mut images: raster.ImageStore
+) needs { std.tasks.Tasks } {
     let node = ui.nodes[i]
     match node.what {
         .Box => ()
-        .Text { align, .. } => ui.paint_text(mut list, i, align, ink)
+        .Text { align, .. } => ui.paint_text(mut list, i, align, ink, mut fonts, mut images)
         .Icon(icon) => ui.icons.draw(mut list, icon, r, ink, ui.theme, node.has(CHECKED), ui.is_rtl)
-        .Field { .. } => ui.paint_field(mut list, i, ink)
+        .Field { .. } => ui.paint_field(mut list, i, ink, mut fonts, mut images)
         .Drawing(k) => list.append(ui.drawings[k.to_u64()].list, geo.Affine.translation(r.x1, r.y1))
         .Picture { list: id, x, y, scale } => {
             list.push_clip_rect(r)
@@ -170,31 +177,18 @@ fn Ui.paint_what(mut ui: Ui, mut list: raster.List, i: u64, r: geo.Bounds, ink: 
     }
 }
 
-/// How far a glyph is drawn again to look bold, in ems, where a family has no bold face.
-priv fn smear(w: Weight) -> f64 {
-    match w {
-        .Regular => 0.0
-        .Medium => 0.012
-        .SemiBold => 0.026
-        .Bold => 0.04
-    }
-}
-
-priv fn paint_line(mut list: raster.List, line: typeface.LineLayout, set: Setting, x: f64, y: f64, ink: raster.Color) {
+fn Ui.paint_line(
+    mut ui: Ui, mut list: raster.List, line: typeface.LineLayout, set: Setting, x: f64, y: f64, ink: raster.Color, mut fonts: typeface.Fonts,
+    mut images: raster.ImageStore
+) needs { std.tasks.Tasks } {
     list.push_transform(geo.Affine.translation(x, y))
-    for run in line.runs {
-        list.glyph_run(run.face, set.size, run.glyphs, ink)
-        let by = smear(set.weight) * set.size
-        if by > 0.0 && !run.is_color {
-            list.push_transform(geo.Affine.translation(by, 0.0))
-            list.glyph_run(run.face, set.size, run.glyphs, ink)
-            list.pop()
-        }
-    }
+    ui.emojis.draw_line(mut list, mut fonts, mut images, line, set.size, ink)
     list.pop()
 }
 
-fn Ui.paint_text(mut ui: Ui, mut list: raster.List, i: u64, align: Align, ink: raster.Color) {
+fn Ui.paint_text(
+    mut ui: Ui, mut list: raster.List, i: u64, align: Align, ink: raster.Color, mut fonts: typeface.Fonts, mut images: raster.ImageStore
+) needs { std.tasks.Tasks } {
     let place = ui.places[i]
     if place.text == NOBODY { return }
     let block = ui.shapes.blocks[place.text.to_u64()]
@@ -204,7 +198,7 @@ fn Ui.paint_text(mut ui: Ui, mut list: raster.List, i: u64, align: Align, ink: r
         let is_end = (align is .End) != ui.is_rtl && !(align is .Center)
         let x = place.x + (if align is .Center { free / 2.0 } else if is_end { free } else { 0.0 })
         let y = ui.snap(place.y + k.to_f64() * block.setting.line + up)
-        paint_line(mut list, block.lines[k].layout, block.setting, x, y, ink)
+        ui.paint_line(mut list, block.lines[k].layout, block.setting, x, y, ink, mut fonts, mut images)
     }
 }
 
@@ -226,13 +220,13 @@ priv fn arc(radius: f64, from: f64, to: f64) -> geo.Path {
     let p = geo.Path.new()
     let steps = std.num.max(((to - from) / (std.f64.PI / 4.0)).ceil(), 1.0)
     let step = (to - from) / steps
-    let k = 4.0 / 3.0 * std.f64.tan(step / 4.0)
-    p.move_to(radius * std.f64.cos(from), radius * std.f64.sin(from))
+    let k = 4.0 / 3.0 * geo.js.tan(step / 4.0)
+    p.move_to(radius * geo.js.cos(from), radius * geo.js.sin(from))
     for n in 0..steps.to_u64() {
         let a = from + step * n.to_f64()
         let b = a + step
-        let (ax, ay) = (std.f64.cos(a), std.f64.sin(a))
-        let (bx, by) = (std.f64.cos(b), std.f64.sin(b))
+        let (ax, ay) = (geo.js.cos(a), geo.js.sin(a))
+        let (bx, by) = (geo.js.cos(b), geo.js.sin(b))
         p.cubic_to(radius * (ax - k * ay), radius * (ay + k * ax), radius * (bx + k * by), radius * (by - k * bx), radius * bx, radius * by)
     }
     p

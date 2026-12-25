@@ -1,21 +1,15 @@
 /// Embedded pages. Port of `handleIframeLikeElementHover`, `handleIframeLikeCenterClick` and `insertEmbeddableElement`
 /// in `components/App.tsx`, and of the embed part of `insertClipboardContent` in `components/App.clipboard.ts`.
 ///
-/// There is no web page inside this app: an embed shows its link, and activating it opens the page in the browser.
+/// `app/web` draws the page and its hint (`buttons.embeddableInteractionButton`) from `state.active_embeddable`.
 namespace editor
-
-/// What to write on a hovered embed, where upstream has `buttons.embeddableInteractionButton` ("Click to interact").
-pub const EMBED_HINT: str = "Click to open in browser"
 
 pub struct Embeds {
     /// The embed that was clicked, until it activates.
     priv activating: Option<str> = .None
-    /// The page opened last, and when: a double click opens it once.
-    priv opened: Option<(str, f64)> = .None
 }
 
 priv const ACTIVATION_DELAY: f64 = 100.0
-priv const REOPEN_DELAY: f64 = 1000.0
 
 /// `isIframeLikeInteractive`: a page that is still being generated is not.
 pub fn is_embeddable_interactive(e: Editor, i: u64) -> bool {
@@ -83,17 +77,9 @@ priv fn finish_embed_click(mut e: Editor) {
     activate_embed(mut e, id)
 }
 
-/// Lets the person use the page, which here means opening it in the browser. A generated page has no address.
-priv fn activate_embed(mut e: Editor, id: str) {
-    e.state.active_embeddable = .Some(model.ActiveEmbeddable { element_id: id.clone(), state: .Active })
-    let .Some(i) = e.find(.Some(id.clone())) else { return }
-    if !(e.scene.elements[i].ty is .Embeddable) { return }
-    let url = model.to_valid_url(e.scene.elements[i].link ?? "", location_origin(e.links.location))
-    if url == "" || url == "about:blank" { return }
-    let was_opened_just_now = if e.embeds.opened is .Some((last, at)) { last == id && e.now - at < REOPEN_DELAY } else { false }
-    if was_opened_just_now { return }
-    e.embeds.opened = .Some((id.clone(), e.now))
-    e.request(.OpenUrl { url, new_window: true })
+/// The page takes the pointer and the keyboard from now on.
+priv fn activate_embed(mut e: Editor, move id: str) {
+    e.state.active_embeddable = .Some(model.ActiveEmbeddable { element_id: move id, state: .Active })
 }
 
 /// `insertEmbeddableElement`: its id, or `.None` for no link.

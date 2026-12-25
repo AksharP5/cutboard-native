@@ -1,0 +1,57 @@
+/// What a Cynefin diagram says, and reading its text. Port of Pele's `diagrams/cynefin/parser.ts` and `model.ts`.
+namespace mermaid
+
+struct CynefinDomain { name: str, items: Vec<str> }
+
+struct CynefinTransition { from: str, to: str, label: str }
+
+/// The domains are those that the text declares. All five are drawn either way.
+struct CynefinDb { heading: Heading = Heading {}, domains: Vec<CynefinDomain> = [], transitions: Vec<CynefinTransition> = [] }
+
+/// The items of a domain. A later block for a domain replaces an earlier one.
+fn CynefinDb.items(db: CynefinDb, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for d in db.domains { if d.name == name { out = d.items.clone() } }
+    out
+}
+
+priv fn cynefin_terminals() -> Vec<Terminal> {
+    let out = [literal_terminal("cynefin-beta:"), keyword_terminal("cynefin-beta"), literal_terminal("-->"), literal_terminal(":"), terminal("DOMAIN_NAME", "complex|complicated|clear|chaotic|confusion", "c")]
+    out.append_move(acc_terminals())
+    out.append_move([title_terminal(), string_terminal(), newline_terminal()])
+    out.append_move(hidden_terminals())
+    out
+}
+
+fn parse_cynefin(source: str, title: str) -> CynefinDb fails { Fault } {
+    let r = read_lexemes(source, cynefin_terminals())?
+    let db = CynefinDb {}
+    r.newlines()
+    if !(r.name() is "cynefin-beta" | "cynefin-beta:") { fail r.wrong("'cynefin-beta'") }
+    r.i += 1
+    while !r.done() {
+        if r.eat("NEWLINE") { continue }
+        if r.heading(mut db.heading) {
+            r.end_of_line()?
+            continue
+        }
+        if !r.sees("DOMAIN_NAME") { fail r.wrong("a domain, a transition, a title, or a line break") }
+        let name = r.take()
+        if r.eat("-->") {
+            let to = r.expect("DOMAIN_NAME")?
+            let label = if r.eat(":") { string_value(r.expect("STRING")?) } else { "" }
+            r.end_of_line()?
+            if to != name { db.transitions.push(CynefinTransition { from: name, to, label }) }
+            continue
+        }
+        r.newlines()
+        let items: Vec<str> = []
+        while r.sees("STRING") {
+            items.push(string_value(r.take()))
+            r.newlines()
+        }
+        db.domains.push(CynefinDomain { name, items })
+    }
+    db.heading = db.heading.or(title)
+    db
+}

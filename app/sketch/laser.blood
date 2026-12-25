@@ -158,7 +158,7 @@ priv fn SizeMapping.scale(m: SizeMapping, now: f64, r: f64, index: u64, total: u
 }
 
 priv fn turned(p: geo.Point, radians: f64) -> geo.Point {
-    let (sin, cos) = sin_cos(radians)
+    let (sin, cos) = geo.js.sin_cos(radians)
     geo.pt(cos * p.x - sin * p.y, sin * p.x + cos * p.y)
 }
 
@@ -169,15 +169,15 @@ priv fn normalized(p: geo.Point) -> geo.Point {
 
 /// `normAngle`.
 priv fn norm_angle(a: f64) -> f64 {
-    let (sin, cos) = sin_cos(a)
-    atan2(sin, cos)
+    let (sin, cos) = geo.js.sin_cos(a)
+    geo.js.atan2(sin, cos)
 }
 
 /// Points on a circle from `from` to `to` in sixteenths of a half turn, by repeated addition as upstream steps.
 priv fn push_arc(c: geo.Point, size: f64, from: f64, to: f64, mut out: Vec<geo.Point>) {
     let theta = from
     while theta <= to {
-        let (sin, cos) = sin_cos(theta)
+        let (sin, cos) = geo.js.sin_cos(theta)
         out.push(geo.pt(c.x + cos * size, c.y + sin * size))
         theta = theta + std.f64.PI / 16.0
     }
@@ -209,7 +209,7 @@ pub fn LaserPointer.get_stroke_outline(p: LaserPointer, size: Option<f64>, now: 
         let c_size = base * mapping.scale(now, points[0].r, 0, len)
         let n_size = base * mapping.scale(now, points[1].r, 0, len)
         if c_size < 0.5 || n_size < 0.5 { return out }
-        let facing = atan2(n.y - c.y, n.x - c.x) - atan2(c.y - 100.0 - c.y, c.x - c.x)
+        let facing = geo.js.atan2(n.y - c.y, n.x - c.x) - geo.js.atan2(c.y - 100.0 - c.y, c.x - c.x)
         push_arc(c, c_size, facing, std.f64.PI + facing, mut out)
         push_arc(n, n_size, std.f64.PI + facing, TAU + facing, mut out)
         out.push(out[0])
@@ -296,7 +296,7 @@ priv fn laser_body(
         let forward_mid = c.add((if flat_forward { to_prev } else { normalized(forward_dir) }).scale(size))
         let backward_mid = c.add((if flat_backward { to_next } else { normalized(backward_dir) }).scale(size))
 
-        let corner = norm_angle(atan2(n.y - c.y, n.x - c.x) - atan2(p.y - c.y, p.x - c.x))
+        let corner = norm_angle(geo.js.atan2(n.y - c.y, n.x - c.x) - geo.js.atan2(p.y - c.y, p.x - c.x))
         let limit = CORNER_DETECTION_MAX_ANGLE / 180.0 * std.f64.PI * (if speed > 35.0 { 0.5 } else { 1.0 })
         if corner.abs() < limit {
             let turn = norm_angle(std.f64.PI - corner).abs()

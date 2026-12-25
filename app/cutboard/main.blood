@@ -10,14 +10,19 @@ priv extern service Hook {
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
-    let files: Vec<str> = []
-    let i: u64 = 0
-    while std.sys.Env.arg(i) is .Some(word) {
-        if !word.starts_with("-") { files.push(move word) }
-        i += 1
-    }
+    let started = std.sys.Clock.now()
+    let words: Vec<str> = []
+    while std.sys.Env.arg(words.len()) is .Some(word) { words.push(move word) }
     let failure: Option<platform.Error> = .None
-    provide { platform.Sdl, Hook, std.tasks.PoolTasks } { failure = (try run(if files.len() > 0 { .Some(files[0].clone()) } else { .None })).err() }
+    provide { platform.Sdl, typeface.SystemFonts.Installed, Hook, std.tasks.PoolTasks } {
+        failure = if words.len() > 0 && words[0] == "--measure" {
+            let counts = [n.parse_u64() ?? 0 for n in words[1..]]
+            if counts.is_empty() { counts = [0, 1000, 10_000] }
+            (try measure(counts, started)).err()
+        } else {
+            (try run(if words.len() > 0 { .Some(words[0].clone()) } else { .None })).err()
+        }
+    }
     if failure is .Some(e) {
         std.sys.Stdio.eprintln("cutboard: could not ${e.action}: ${e.reason}")
         return 1
@@ -26,7 +31,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Cloc
 }
 
 /// The window from its start to its end.
-priv fn run(file: Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks, platform.Sdl, Hook } fails { platform.Error } {
+priv fn run(file: Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks, platform.Sdl, typeface.SystemFonts, Hook } fails { platform.Error } {
     let app = platform.App.open(platform.AppInfo { name: "Cutboard", version: VERSION, id: APP_ID })?
     let window = app.open_window(platform.WindowOptions { title: "Cutboard" })?
     let desk = Desk.open(move window)?

@@ -1,8 +1,119 @@
 /// Modes, dialogs and the background. Port of the `actionToggle*` files, `actionMenu.tsx` and, from
-/// `actionCanvas.tsx`, the background, the theme and clearing. Open.
+/// `actionCanvas.tsx`, the background, the theme and clearing.
 namespace editor
 
-pub fn action_toggles(mut e: Editor, move action: Action) -> ActionResult { .Unavailable }
+pub fn action_toggles(mut e: Editor, move action: Action) -> ActionResult {
+    match action.name() {
+        .GridMode => {
+            e.state.grid_mode_enabled = !e.state.grid_mode_enabled
+            e.state.objects_snap_mode_enabled = false
+        }
+        .ObjectsSnapMode => {
+            e.state.objects_snap_mode_enabled = !e.state.objects_snap_mode_enabled
+            e.state.grid_mode_enabled = false
+        }
+        .ArrowBinding => {
+            e.state.is_binding_enabled = !(e.state.binding_preference is .Enabled)
+            e.state.binding_preference = if e.state.is_binding_enabled { .Enabled } else { .Disabled }
+            return .Done(.Never)
+        }
+        .MidpointSnapping => {
+            e.state.is_midpoint_snapping_enabled = !e.state.is_midpoint_snapping_enabled
+            return .Done(.Never)
+        }
+        .ShowHints => {
+            e.state.show_hints = !e.state.show_hints
+            return .Done(.Never)
+        }
+        .ZenMode => { e.state.zen_mode_enabled = !e.state.zen_mode_enabled }
+        .ViewMode => { e.state.view_mode_enabled = !e.state.view_mode_enabled }
+        .Stats => { e.state.stats.open = !e.state.stats.open }
+        .Minimap => { e.state.minimap_enabled = !e.state.minimap_enabled }
+        .ToggleFullScreen => e.request(.ToggleFullScreen)
+        .ToggleShortcuts => toggle_shortcuts(mut e)
+        .CommandPalette => {
+            let is_open = e.state.open_dialog is .Some(.CommandPalette)
+            e.state.open_dialog = if is_open { .None } else { .Some(.CommandPalette) }
+        }
+        .SearchMenu => { return open_search(mut e) }
+        _ => { return .Unavailable }
+    }
+    .Done(.Eventually)
+}
+
+priv fn toggle_shortcuts(mut e: Editor) {
+    let is_open = e.state.open_dialog is .Some(.Help)
+    if is_open { e.request(.FocusCanvas) }
+    e.state.open_dialog = if is_open { .None } else { .Some(.Help) }
+    e.state.open_menu = .None
+    e.state.open_popup = .None
+}
+
+/// When the search is open already, its field gets the keyboard instead.
+priv fn open_search(mut e: Editor) -> ActionResult {
+    if e.state.open_dialog.is_some() { return .Nothing }
+    if e.is_searching() {
+        e.request(.Show(.FocusSearch))
+        return .Nothing
+    }
+    e.state.open_sidebar = .Some(model.OpenSidebar { tab: .Some(.Search) })
+    .Done(.Eventually)
+}
+
+/// The search panel is on the screen.
+pub fn Editor.is_searching(e: Editor) -> bool { e.state.open_sidebar == .Some(model.OpenSidebar { tab: .Some(.Search) }) }
 
 /// `ChangeViewBackgroundColor`, `ClearCanvas` and `ToggleTheme`.
-pub fn action_canvas(mut e: Editor, move action: Action) -> ActionResult { .Unavailable }
+pub fn action_canvas(mut e: Editor, move action: Action) -> ActionResult {
+    match move action {
+        .ChangeViewBackgroundColor(change) => {
+            let ColorChange { color, open_popup } = move change
+            if open_popup is .Some(popup) { e.state.open_popup = popup }
+            let .Some(next) = move color else { return .Done(.Eventually) }
+            let is_set = next != ""
+            e.state.view_background_color = move next
+            .Done(if is_set { .Immediately } else { .Eventually })
+        }
+        .ToggleTheme(theme) => toggle_theme(mut e, theme)
+        .Do(name) => match name {
+            .ClearCanvas => clear_canvas(mut e)
+            .ToggleTheme => toggle_theme(mut e, .None)
+            _ => .Unavailable
+        }
+        _ => .Unavailable
+    }
+}
+
+priv fn toggle_theme(mut e: Editor, theme: Option<model.Theme>) -> ActionResult {
+    e.state.theme = theme ?? if e.state.theme is .Light { .Dark } else { .Light }
+    .Done(.Eventually)
+}
+
+/// Everything starts over but the preferences that are about the person and not the drawing.
+priv fn clear_canvas(mut e: Editor) -> ActionResult {
+    e.image_sizes.clear()
+    for i in 0..e.scene.elements.len() { e.update_element(i, model.ElementUpdate { is_deleted: .Some(true) }) }
+    let next = model.AppState { export_scale: e.ui.default_export_scale }
+    let was = std.mem.replace(mut e.state, move next)
+    e.state.theme = was.theme
+    e.state.pen_mode = was.pen_mode
+    e.state.pen_detected = was.pen_detected
+    e.state.export_background = was.export_background
+    e.state.export_embed_scene = was.export_embed_scene
+    e.state.grid_size = was.grid_size
+    e.state.grid_step = was.grid_step
+    e.state.grid_mode_enabled = was.grid_mode_enabled
+    e.state.stats = was.stats
+    e.state.color_top_picks = move was.color_top_picks
+    e.state.font_top_picks = move was.font_top_picks
+    e.state.active_tool = was.active_tool
+    if was.active_tool.ty is .Image { e.state.active_tool.ty = if was.preferred_selection_tool.lasso { .Lasso } else { .Selection } }
+    e.state.width = was.width
+    e.state.height = was.height
+    e.state.offset_left = was.offset_left
+    e.state.offset_top = was.offset_top
+    e.state.name = move was.name
+    e.state.error_message = move was.error_message
+    e.file_actions.active_file = .None
+    .Done(.Immediately)
+}

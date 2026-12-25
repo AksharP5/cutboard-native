@@ -1,0 +1,223 @@
+/// Where a query occurs in texts and frame names, what to show around it, and which part of the text it covers.
+/// Everything counts UTF-16 units, as upstream's strings do.
+namespace editor
+
+priv const WORDS_BEFORE: i64 = 2
+priv const WORDS_AFTER: u64 = 5
+priv const MAX_ALLOWED_CHARS: u64 = 20
+
+/// Every match of a query that is trimmed. Frames come first, and both go from top to bottom.
+pub fn find_matches(mut e: Editor, query: str) -> Vec<SearchResult> {
+    let out: Vec<SearchResult> = []
+    if query == "" { return out }
+    let q = model.utf16_units(query)
+    let folded = [fold_unit(u) for u in q]
+    let frames: Vec<u64> = []
+    let texts: Vec<u64> = []
+    for i in 0..e.scene.elements.len() {
+        let x = e.scene.elements[i]
+        if x.is_deleted { continue }
+        if x.ty is .Text { texts.push(i) } else if x.is_frame_like() { frames.push(i) }
+    }
+    frames.sort_by { a, b => above(e.scene.elements[a], e.scene.elements[b]) }
+    texts.sort_by { a, b => above(e.scene.elements[a], e.scene.elements[b]) }
+
+    for i in frames {
+        let name = model.utf16_units(shape.get_frame_like_title(e.scene.elements[i]))
+        for at in occurrences(name, folded) {
+            let line = match_in_frame(mut e.fonts, name, at, q.len(), e.scene.elements[i].width * e.state.zoom)
+            out.push(result_of(e.scene.elements[i], name, at, q, [line]))
+        }
+    }
+    for i in texts {
+        let original = model.utf16_units(e.scene.elements[i].original_text)
+        let found = occurrences(original, folded)
+        if found.is_empty() { continue }
+        let lines = unwrapped_lines(model.utf16_units(e.scene.elements[i].text), original)
+        for at in found {
+            let matched = matched_lines(mut e.fonts, e.scene.elements[i], original, lines, at, q.len())
+            if matched.len() > 0 { out.push(result_of(e.scene.elements[i], original, at, q, move matched)) }
+        }
+    }
+    out
+}
+
+priv fn above(a: model.Element, b: model.Element) -> std.Ordering {
+    if a.y < b.y { .Less } else if a.y > b.y { .Greater } else { .Equal }
+}
+
+/// How a case-insensitive regular expression compares a unit: by its capital, unless that takes several units or is
+/// ASCII while the unit is not.
+priv fn fold_unit(u: u16) -> u16 {
+    if u < 128 { return if u >= 97 && u <= 122 { u - 32 } else { u } }
+    if u >= 0xD800 && u < 0xE000 { return u }
+    let units = model.utf16_units(std.text.upper(text_of_units([u])))
+    if units.len() != 1 || units[0] < 128 { u } else { units[0] }
+}
+
+/// Where `folded` starts in `text`. Matches do not overlap.
+priv fn occurrences(text: [u16], folded: [u16]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let n = folded.len()
+    let at: u64 = 0
+    while at + n <= text.len() {
+        let k: u64 = 0
+        while k < n && fold_unit(text[at + k]) == folded[k] { k += 1 }
+        if k == n {
+            out.push(at)
+            at += n
+        } else {
+            at += 1
+        }
+    }
+    out
+}
+
+priv fn text_of_units(units: [u16]) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < units.len() {
+        let c = units[at].to_u32()
+        at += 1
+        if c >= 0xD800 && c < 0xDC00 && at < units.len() && units[at] >= 0xDC00 && units[at] < 0xE000 {
+            c = 0x10000 + ((c - 0xD800) << 10) + (units[at].to_u32() - 0xDC00)
+            at += 1
+        }
+        std.text.push_scalar(mut out, if c >= 0xD800 && c < 0xE000 { 0xFFFD } else { c })
+    }
+    out
+}
+
+/// `split(/\s+/)`, as ranges.
+priv fn words(text: [u16]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        if !model.is_js_space(text[at].to_u32()) {
+            at += 1
+            continue
+        }
+        out.push((from, at))
+        while at < text.len() && model.is_js_space(text[at].to_u32()) { at += 1 }
+        from = at
+    }
+    out.push((from, text.len()))
+    out
+}
+
+priv fn join_words(text: [u16], ranges: [(u64, u64)]) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for k in 0..ranges.len() {
+        if k > 0 { out.push(32) }
+        for u in text[ranges[k].0..ranges[k].1] { out.push(u) }
+    }
+    out
+}
+
+/// `getMatchPreview`: a few words on both sides.
+priv fn result_of(x: model.Element, text: [u16], at: u64, query: [u16], move lines: Vec<model.MatchedLine>) -> SearchResult {
+    let head = text[0..at]
+    let head_words = words(head)
+    let starts_word = at > 0 && head[at - 1] == 32
+    let first = head_words.len().to_i64() - WORDS_BEFORE - 1 - (if starts_word { 0 } else { 1 })
+    let before = join_words(head, head_words[(if first <= 0 { 0 } else { first.to_u64() })..head_words.len()])
+    if starts_word { before.push(32) }
+    let cut = if before.len() > MAX_ALLOWED_CHARS { before.len() - MAX_ALLOWED_CHARS } else { 0 }
+
+    let tail = text[at + query.len()..text.len()]
+    let tail_words = words(tail)
+    let ends_word = tail.len() > 0 && tail[0] == 32
+    let take = if ends_word { WORDS_AFTER } else { WORDS_AFTER + 1 }
+    let after = text_of_units(join_words(tail, tail_words[0..std.num.min<u64>(take, tail_words.len())]))
+    SearchResult {
+        element: x.id.clone()
+        is_frame: x.is_frame_like()
+        before: text_of_units(before[cut..before.len()])
+        matched: text_of_units(query)
+        after: if ends_word { " $after" } else { move after }
+        more_before: first > 0
+        more_after: tail_words.len() > take
+        lines: move lines
+    }
+}
+
+/// `normalizeWrappedText`: the lines on the canvas, with the spaces back that were dropped where a line was wrapped.
+priv fn unwrapped_lines(wrapped: [u16], original: [u16]) -> Vec<Vec<u16>> {
+    let lines: Vec<Vec<u16>> = [[]]
+    for u in wrapped {
+        if u == 10 { lines.push([]) } else { lines[lines.len() - 1].push(u) }
+    }
+    let from: u64 = 0
+    for k in 0..lines.len() {
+        if k + 1 < lines.len() && lines[k + 1].len() > 0 {
+            if index_of(original, lines[k + 1], from) is .Some(next) {
+                while lines[k].len() + from < next { lines[k].push(32) }
+            }
+        }
+        from += lines[k].len()
+    }
+    lines
+}
+
+priv fn index_of(text: [u16], part: [u16], from: u64) -> Option<u64> {
+    for at in from..text.len() {
+        if at + part.len() > text.len() { break }
+        if text[at..at + part.len()] == part { return .Some(at) }
+    }
+    .None
+}
+
+/// `getMatchedLines`: a match can go on over several lines.
+priv fn matched_lines(
+    mut fonts: typeface.Fonts,
+    x: model.Element,
+    original: [u16],
+    lines: [Vec<u16>],
+    at: u64,
+    length: u64,
+) -> Vec<model.MatchedLine> {
+    let out: Vec<model.MatchedLine> = []
+    let font = fonts.font(x.font_family, x.font_size)
+    let from = at
+    let end = at + length
+    let line_start: u64 = 0
+    for k in 0..lines.len() {
+        if from >= end { break }
+        let line = lines[k]
+        let line_end = line_start + line.len()
+        if from >= line_start && from < line_end {
+            let to = std.num.min<u64>(end, line_end)
+            let lead = typeface.measure_text(mut fonts, text_of_units(line[0..from - line_start]), font, x.line_height)
+            let offset = if from == line_start { 0.0 } else { lead.width }
+            if !(x.text_align is .Left) {
+                let space = x.width - typeface.measure_text(mut fonts, text_of_units(line), font, x.line_height).width
+                offset += if x.text_align is .Center { space / 2.0 } else { space }
+            }
+            let word = typeface.measure_text(mut fonts, text_of_units(original[from..to]), font, x.line_height)
+            out.push(model.MatchedLine {
+                offset_x: offset, offset_y: k.to_f64() * lead.height, width: word.width, height: word.height, show_on_canvas: true
+            })
+            // Upstream goes on from the end of the line even when the match is over.
+            from = if to == end { end } else { line_end }
+        }
+        line_start = line_end
+    }
+    out
+}
+
+/// `getMatchInFrame`. A match beyond the frame's edge is cut off along with the name.
+priv fn match_in_frame(mut fonts: typeface.Fonts, name: [u16], at: u64, length: u64, width: f64) -> model.MatchedLine {
+    let font = fonts.font(.BuiltIn(model.FONT_ASSISTANT), model.FRAME_NAME_FONT_SIZE)
+    let line_height = typeface.get_line_height(model.FONT_ASSISTANT)
+    let lead = typeface.measure_text(mut fonts, text_of_units(name[0..at]), font, line_height)
+    let offset = if at == 0 { 0.0 } else { lead.width }
+    let word = typeface.measure_text(mut fonts, text_of_units(name[at..at + length]), font, line_height)
+    model.MatchedLine {
+        offset_x: offset
+        offset_y: -lead.height - model.FRAME_STROKE_WIDTH
+        width: word.width
+        height: word.height
+        show_on_canvas: offset + word.width <= width
+    }
+}

@@ -5,7 +5,7 @@
 import { deflateSync } from "node:zlib";
 
 /** `data` is base64. With a `path` the browser knows where the file is and can save to it. */
-export type TestFile = { name: string; type: string; data: string; path?: string };
+export type TestFile = { name: string; type: string; data: string; path?: string; /** that many zeros after it */ padding?: number };
 
 /** What the person and the system answer while a step runs. */
 export type Answers = {
@@ -56,8 +56,8 @@ export const png = (width: number, height: number, shade = 128): Buffer => {
 const nameOf = (path: string) => path.split("/").at(-1)!;
 const handleOf = (path: string) => ({ kind: "file", name: nameOf(path), path, getFile: async () => new File([], nameOf(path)) });
 
-export const fileOf = ({ name, type, data, path }: TestFile): File => {
-  const file = new File([Buffer.from(data, "base64")], name, { type });
+export const fileOf = ({ name, type, data, path, padding = 0 }: TestFile): File => {
+  const file = new File([Buffer.from(data, "base64"), new Uint8Array(padding)], name, { type });
   return path ? Object.assign(file, { handle: handleOf(path) }) : file;
 };
 

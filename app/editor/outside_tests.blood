@@ -11,6 +11,7 @@ struct Outside {
 
 fn file_in(c: std.json.Cursor) -> File {
     let bytes = std.enc.base64_decode_vec(json_text(c, "data"), .Standard) ?? []
+    for _ in 0..json_num(c, "padding").to_u64() { bytes.push(0) }
     let path: Option<str> = if json_part(c, "path") is .Some(v) { text_in(v) } else { .None }
     File { name: json_text(c, "name"), path, mime_type: json_text(c, "type"), bytes: move bytes }
 }
@@ -38,8 +39,9 @@ fn outside_event(e: Editor, names: Names, step: std.json.Cursor, what: str) -> O
         "toastButton" => .ToastButton
         "link" => .Link(match json_text(step, "what") {
             "type" => .Enter { element, text: json_text(step, "value") }
-            "leave" => .Submit { element, text: json_text(step, "value") }
             "remove" => .Remove { element }
+            "confirm" => .ConfirmTarget { link: .Some(json_text(step, "value")) }
+            "cancel" => .CancelTarget
             _ => .Edit
         })
         "exportImage" => .ExportImage(ImageExport {
@@ -47,6 +49,7 @@ fn outside_event(e: Editor, names: Names, step: std.json.Cursor, what: str) -> O
             to_clipboard: json_flag(step, "toClipboard")
             selected_only: json_flag(step, "selectedOnly")
         })
+        "insertLibrary" => .Library(.Insert { ids: if json_part(step, "ids") is .Some(ids) { texts_in(ids) } else { [] } })
         "restoreLibrary" => .Library(.Restore { text: move text })
         _ => { return .None }
     })
@@ -171,7 +174,7 @@ fn outside_state_json(e: Editor, n: Names, words: std.json.Value, key: str) -> O
     let s = e.state
     .Some(match key {
         "linkPopup" => match s.show_hyperlink_popup { .Hidden => "null", .Info => "\"info\"", .Editor => "\"editor\"" }
-        "embed" => if s.active_embeddable is .Some(x) { "[${quoted(n.of(x.element_id))},${camel("${x.state}")}]" } else { "null" }
+        "embed" => if s.active_embeddable is .Some(x) { "[${quoted(n.of(x.element_id))},${if x.state is .Active { "\"active\"" } else { "\"hover\"" }}]" } else { "null" }
         "sidebar" => if s.open_sidebar is .Some(x) && x.tab is .Some(tab) { std.json.encode(tab) } else { "null" }
         "error" => if s.error_message is .Some(message) { quoted(said(words, message)) } else { "null" }
         "files" => {

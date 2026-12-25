@@ -1,0 +1,108 @@
+/// Texts with bold words, line breaks and values in them. Port of `components/Trans.tsx` for what upstream's
+/// translations contain, and of the messages the editor sends.
+namespace chrome
+
+/// What the editor says to the person: a key of the translations, then a line `name=value` for each value in it. A
+/// value that starts with `@` is a key itself. Anything else is shown as it is.
+fn Parts.say(p: Parts, message: str) -> str {
+    let end = message.find("\n") ?? message.len()
+    let key = message[..end].clone()
+    if !has_word(key) { return message.clone() }
+    let values: Vec<(str, str)> = []
+    if end < message.len() {
+        let rest = message[end + 1..].clone()
+        for line in rest.split("\n") {
+            let at = line.find("=") ?? continue
+            let value = line[at + 1..].clone()
+            let name = line[..at].clone()
+            let shown = if value.starts_with("@") { p.t(value[1..].clone()) } else if name == "shortcut" { p.keys(value) } else { value }
+            values.push((name, shown))
+        }
+    } else if key == "commandPalette.shortcutHint" { values.push(("shortcut", p.shortcut(.CommandPalette))) }
+    t_with(p.lang, key, values)
+}
+
+/// How `Ui.rich` sets a text.
+@derive(Copy)
+struct Rich {
+    size: f64 = 16.0
+    line: f64 = 24.0
+    justify: widget.Justify = .Start
+    /// A `<shift>` in it is drawn as a key.
+    ink: raster.Color = CLEAR
+}
+
+/// Part of a word: `it</bold>.` is two.
+priv struct Piece { words: str, is_bold: bool, is_key: bool }
+
+/// A text with `<bold>`, `<br>` and `<shift>` in it, broken into lines at the width it gets.
+fn rich(mut ui: widget.Ui, text: str, r: Rich = Rich {}) {
+    // The width of a space in the font of the interface.
+    let space = r.size * 0.2
+    ui.column(w: .Fill, role: .Group, name: plain_words(text)) { ui =>
+        for line in rich_lines(text) {
+            ui.row(w: .Fill, wrap: true, justify: r.justify, line_gap: 0.0) { ui =>
+                for word in line {
+                    ui.row(pad: widget.Pad { r: space }) { ui =>
+                        for piece in word {
+                            if piece.is_key {
+                                let look = widget.Style { base: widget.Look { fill: ui.theme.surface_low, border: ui.theme.default_border }, border_width: 1.0, radii: raster.Radii.all(4.0) }
+                                ui.row(pad: widget.Pad.xy(7.0, 3.0), style: .Some(look)) { ui => ui.text(piece.words, size: r.size, is_hidden: true) }
+                                continue
+                            }
+                            ui.text(piece.words, size: r.size, line: r.line, weight: if piece.is_bold { .Bold } else { .Regular }, ink: r.ink, is_hidden: true)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The words without their marks, for assistive technology.
+priv fn plain_words(text: str) -> str {
+    let out = ""
+    for line in rich_lines(text) {
+        for word in line {
+            if !out.is_empty() { out.push(" ") }
+            for piece in word { out.push(piece.words) }
+        }
+    }
+    out
+}
+
+/// Lines of words of pieces.
+priv fn rich_lines(text: str) -> Vec<Vec<Vec<Piece>>> {
+    let lines: Vec<Vec<Vec<Piece>>> = [[]]
+    let word: Vec<Piece> = []
+    let words = ""
+    let is_bold = false
+    let is_key = false
+    let at: u64 = 0
+    while at <= text.len() {
+        let is_end = at == text.len()
+        let tag_end: Option<u64> = if !is_end && text.byte(at) == '<' { (try text[at..].find(">")).ok() } else { .None }
+        let is_space = !is_end && text.byte(at) == ' '
+        if (is_end || is_space || tag_end is .Some(_)) && !words.is_empty() {
+            word.push(Piece { words: std.mem.replace(mut words, ""), is_bold, is_key })
+        }
+        let tag = if tag_end is .Some(n) { text[at + 1..at + n] } else { "" }
+        if (is_end || is_space || tag == "br") && !word.is_empty() { lines[lines.len() - 1].push(std.mem.take(mut word)) }
+        if is_end { break }
+        if tag_end is .Some(n) {
+            match tag {
+                "bold" | "strong" => is_bold = true
+                "/bold" | "/strong" => is_bold = false
+                "shift" => is_key = true
+                "/shift" => is_key = false
+                "br" => lines.push([])
+                _ => ()
+            }
+            at += n + 1
+            continue
+        }
+        if !is_space { words.push(text[at..std.text.next_grapheme(text, at)]) }
+        at = if is_space { at + 1 } else { std.text.next_grapheme(text, at) }
+    }
+    lines
+}

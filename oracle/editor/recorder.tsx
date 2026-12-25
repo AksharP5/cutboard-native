@@ -5,14 +5,16 @@
 import React from "react";
 import { vi } from "vitest";
 import { reseed, setDateTimeForTests } from "@excalidraw/common";
+import { isElementLink } from "@excalidraw/element";
 import { CaptureUpdateAction } from "@excalidraw/history";
 import type { ExcalidrawElement } from "@excalidraw/element/types";
 
 import { Excalidraw } from "../../index";
+import english from "../../locales/en.json";
 import { act, fireEvent, GlobalTestState, render, unmountComponent } from "../test-utils";
 
 import type { ActionName } from "../../actions/types";
-import type { AppState, ToolType } from "../../types";
+import type { AppState, ExcalidrawProps, ToolType } from "../../types";
 
 const { h } = window;
 
@@ -38,12 +40,14 @@ type Record_ = { [key: string]: Json };
 type Snapshot = { elements: { [id: string]: Record_ }; order: string[]; state: Record_; undo: number; redo: number };
 
 export type Setup = { elements?: readonly ExcalidrawElement[]; state?: Partial<AppState> };
+/** `watch` adds to the state that is compared; `app/editor/replay_panel_tests.blood` and `outside_tests.blood` know the keys. */
 export type Case = {
   name: string;
   setup?: Setup | (() => Setup);
-  /** more state to compare than `Recorder.state` */
-  watch?: () => { [key: string]: unknown };
   script: (r: Recorder) => Promise<void>;
+  watch?: (r: Recorder) => { [key: string]: unknown };
+  /** The script plays with files, the clipboard and the network; see `outside.ts`. */
+  inWorld?: boolean;
 };
 
 /** Not compared: random, or a clock. */
@@ -69,18 +73,30 @@ const cursorName = (css: string) => {
 
 const keysOn = (map: { [id: string]: unknown } | undefined | null) => Object.keys(map ?? {}).filter(id => map![id]).sort();
 
+/** Translation keys by their English text: the editor shows messages by key. */
+export const messages = new Map<string, string>();
+const collect = (part: object, path: string) => {
+  for (const [key, value] of Object.entries(part)) {
+    if (typeof value === "string") messages.set(value, path + key);
+    else collect(value, `${path}${key}.`);
+  }
+};
+collect(english, "");
+
 export class Recorder {
+  constructor(private watch: Case["watch"]) {}
+
   readonly steps: Step[] = [];
   readonly after: object[] = [];
   /** Ids are renamed in the order the scene shows them, so that both sides agree whatever else drew an id. */
   private names = new Map<string, string>();
   private last: Snapshot = { elements: {}, order: [], state: {}, undo: 0, redo: 0 };
+  /** How rough lines look, and so where they are hit, hangs on a random seed: the replayer gives its elements these. */
+  private seeded = new Set<string>();
   private buttons = new Map<number, number>();
   private clicks = 1;
   /** What the current step gave to the outside: the clipboard, files, addresses. */
   readonly out: unknown[] = [];
-
-  constructor(private watch: Case["watch"] = () => ({})) {}
 
   get h() { return h; }
   get canvas() { return GlobalTestState.interactiveCanvas; }
@@ -92,8 +108,8 @@ export class Recorder {
     return this.names.get(id)!;
   }
 
-  /** The name the script knows an element or group by. */
-  named = (id: string | null | undefined) => (id == null ? null : this.names.get(id) ?? id);
+  /** The name the script knows an element or group by; `unseen` for what never was in the scene, like a preview. */
+  named = (id: string | null | undefined) => (id == null ? null : this.names.get(id) ?? (/^id\d+$/.test(id) ? "unseen" : id));
 
   /** `value` with the names of the script instead of ids. */
   rename(value: unknown): Json {
@@ -105,6 +121,8 @@ export class Recorder {
     }
     return value as Json;
   }
+
+  private watched(): Record_ { return { ...this.state(), ...this.rename(this.watch?.(this) ?? {}) as Record_ }; }
 
   private state(): Record_ {
     const s = h.state;
@@ -146,14 +164,13 @@ export class Recorder {
       openMenu: s.openMenu,
       openDialog: s.openDialog?.name,
       contextMenu: s.contextMenu ? [s.contextMenu.left, s.contextMenu.top] : null,
-      toast: s.toast?.message,
+      toast: typeof s.toast?.message === "string" ? messages.get(s.toast.message) ?? s.toast.message : null,
       viewMode: s.viewModeEnabled,
       bindingEnabled: s.isBindingEnabled,
       cursorButton: s.cursorButton,
       scrolledOutside: s.scrolledOutside,
       erasing: [...app.elementsPendingErasure].map(this.named).sort(),
       cursor: cursorName(this.canvas.style.cursor),
-      ...this.watch(),
     }) as Record_;
   }
 
@@ -176,7 +193,7 @@ export class Recorder {
     return {
       elements,
       order: scene.map(element => this.named(element.id)!),
-      state: this.state(),
+      state: this.watched(),
       undo: h.history.undoStack.length,
       redo: h.history.redoStack.length,
     };
@@ -201,6 +218,11 @@ export class Recorder {
     for (const id of Object.keys(this.last.elements)) if (!now.elements[id]) elements[id] = null;
     if (Object.keys(elements).length) entry.elements = elements;
     if (now.order.join() !== this.last.order.join()) entry.order = now.order;
+    const seeds = h.elements.filter(element => !this.seeded.has(element.id)).map(element => {
+      this.seeded.add(element.id);
+      return [this.named(element.id)!, element.seed];
+    });
+    if (seeds.length) entry.seeds = Object.fromEntries(seeds);
     const state = diff(this.last.state, now.state);
     if (Object.keys(state).length) entry.state = state;
     if (now.undo !== this.last.undo) entry.undo = now.undo;
@@ -210,16 +232,19 @@ export class Recorder {
     this.after.push(entry);
   }
 
-  /**
-   * Lets time pass, does something to the app, and writes both down. The way to add a kind of step. `settle` waits for
-   * work that the step started.
-   */
-  async step(step: Step, play: () => void, settle?: () => Promise<void>) {
+  /** Waits for work that a step started. */
+  settle?: () => Promise<void>;
+
+  /** Lets time pass, does something to the app, and writes both down. The way to add a kind of step. Each of several
+   * plays is an event of its own, which sees what the one before did to the state. */
+  async step(step: Step, ...plays: (() => void)[]) {
     const { wait } = step;
     if (wait) await act(async () => { await vi.advanceTimersByTimeAsync(wait); });
-    act(play);
+    // As a press does in a browser. Some keys, like Tab, only work with the focus on the editor.
+    if (document.activeElement === document.body) document.querySelector<HTMLElement>(".excalidraw-container")?.focus();
+    for (const play of plays) act(play);
     await act(async () => { await vi.advanceTimersByTimeAsync(0); });
-    await settle?.();
+    await this.settle?.();
     this.write(step);
   }
 
@@ -229,11 +254,11 @@ export class Recorder {
   }
 
   private pointer(phase: "down" | "move" | "up" | "cancel", x: number, y: number, options: PointerOptions = {}) {
-    return this.step({ do: phase, x, y, ...options }, this.pointerEvents(phase, x, y, options));
+    return this.step({ do: phase, x, y, ...options }, ...this.pointerEvents(phase, x, y, options));
   }
 
-  /** What a browser fires for it. */
-  pointerEvents(phase: "down" | "move" | "up" | "cancel", x: number, y: number, options: PointerOptions = {}): () => void {
+  /** What a browser fires for it, a double click apart from the release before it. */
+  pointerEvents(phase: "down" | "move" | "up" | "cancel", x: number, y: number, options: PointerOptions = {}): (() => void)[] {
     const { button = 0, device = "mouse", id = 1, mods, pressure, clicks = 1 } = options;
     const bits = this.buttons.get(id) ?? 0;
     const bit = BUTTON_BITS[button]!;
@@ -244,7 +269,7 @@ export class Recorder {
       button: phase === "move" ? -1 : button, ...held(mods),
     };
     const touch = { identifier: id, clientX: x, clientY: y, target: this.canvas };
-    return () => {
+    const play = () => {
       const { canvas } = this;
       if (phase === "down") {
         this.clicks = clicks;
@@ -253,7 +278,7 @@ export class Recorder {
         fireEvent.pointerDown(canvas, event);
         if (device === "touch") fireEvent.touchStart(canvas, { touches: this.touches(touch), changedTouches: [touch], targetTouches: this.touches(touch) });
         // Linux and macOS ask for the menu with the press.
-        if (button === 2 && device === "mouse") fireEvent.contextMenu(canvas, event);
+        if (button === 2 && device !== "touch") fireEvent.contextMenu(canvas, event);
       }
       if (phase === "move") {
         fireEvent.pointerMove(canvas, event);
@@ -268,7 +293,6 @@ export class Recorder {
           fireEvent.touchEnd(canvas, { touches: [...this.fingers.values()], changedTouches: [touch] });
         } else if (button === 0) {
           fireEvent.click(canvas, { ...event, detail: this.clicks });
-          if (this.clicks === 2) fireEvent.doubleClick(canvas, { ...event, detail: 2 });
         }
       }
       if (phase === "cancel") {
@@ -276,6 +300,8 @@ export class Recorder {
         fireEvent.pointerCancel(canvas, event);
       }
     };
+    const isSecondClick = phase === "up" && device !== "touch" && button === 0 && this.clicks === 2;
+    return isSecondClick ? [play, () => { fireEvent.doubleClick(this.canvas, { ...event, detail: 2 }); }] : [play];
   }
 
   private fingers = new Map<number, { identifier: number; clientX: number; clientY: number }>();
@@ -336,8 +362,16 @@ export class Recorder {
     return this.step({ do: "tool", tool, ...options }, () => { h.app.setActiveTool({ type: tool, ...options } as any); });
   }
 
-  action(name: ActionName) {
-    return this.step({ do: "action", name }, () => { h.app.actionManager.executeAction(h.app.actionManager.actions[name]!, "api"); });
+  action(name: ActionName, value?: unknown) {
+    return this.step({ do: "action", name, value }, () => { h.app.actionManager.executeAction(h.app.actionManager.actions[name]!, "api", value as any); });
+  }
+
+  /** Works a control of the interface. The steps are the actions that came of it. */
+  async use(play: () => void, via?: "contextMenu") {
+    const asked = actionsAsked(() => { act(play); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    asked.stop();
+    this.write({ do: "actions", via, actions: asked.actions });
   }
 
   setState(patch: Partial<AppState>) {
@@ -362,6 +396,24 @@ export class Recorder {
   }
 }
 
+/** The actions that `play` runs and with what, until `stop`. Caches that the font picker sends along are left out. */
+export function actionsAsked(play: () => void) {
+  const { actions } = h.app.actionManager;
+  const asked: { name: ActionName; value?: unknown }[] = [];
+  const all = Object.values(actions).filter(Boolean) as { name: ActionName; perform: (...args: any[]) => unknown }[];
+  const performs = all.map(action => action.perform);
+  all.forEach((action, i) => {
+    action.perform = (elements, appState, value, app) => {
+      const { cachedElements, refreshCache, ...data } = value && typeof value === "object" ? value : ({} as any);
+      asked.push(JSON.parse(JSON.stringify({ name: action.name, value: value && typeof value === "object" ? data : value })));
+      return performs[i]!.call(action, elements, appState, value, app);
+    };
+  });
+  const stop = () => { all.forEach((action, i) => { action.perform = performs[i]!; }); };
+  play();
+  return { actions: asked, stop };
+}
+
 export const codeOf = (key: string) => {
   if (/^[a-zA-Z]$/.test(key)) return `Key${key.toUpperCase()}`;
   if (/^[0-9]$/.test(key)) return `Digit${key}`;
@@ -372,12 +424,19 @@ export const codeOf = (key: string) => {
 
 const START = Date.UTC(2026, 0, 1);
 
+/** `onLinkOpen` of `excalidraw-app`: goes to the element a link points at. */
+const goToElement: ExcalidrawProps["onLinkOpen"] = (element, event) => {
+  if (!element.link || !isElementLink(element.link)) return;
+  event.preventDefault();
+  h.app.viewport.setViewport({ target: element.link, fit: "scale-down", animation: true });
+};
+
 /** Runs one case in a fresh editor. */
-export async function record({ name, setup, watch, script }: Case) {
+export async function record({ name, setup, script, watch, inWorld }: Case) {
   localStorage.clear();
   reseed(7);
   setDateTimeForTests("2026-01-01-0000");
-  await render(<Excalidraw handleKeyboardGlobally />);
+  await render(<Excalidraw handleKeyboardGlobally onLinkOpen={goToElement} />);
   const container = document.querySelector<HTMLElement>(".excalidraw-container") ?? document.querySelector<HTMLElement>(".excalidraw")!;
   container.getBoundingClientRect = () => ({ x: 0, y: 0, left: 0, top: 0, right: WIDTH, bottom: HEIGHT, width: WIDTH, height: HEIGHT, toJSON() {} }) as DOMRect;
   vi.useFakeTimers({ now: START, toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date", "performance", "requestAnimationFrame", "cancelAnimationFrame"] });
@@ -399,7 +458,7 @@ export async function record({ name, setup, watch, script }: Case) {
     await script(recorder);
     return {
       name,
-      watches: Boolean(watch),
+      inWorld: Boolean(inWorld),
       formFactor: h.app.editorInterface.formFactor,
       elements: initial,
       state: recorder.patch(state),

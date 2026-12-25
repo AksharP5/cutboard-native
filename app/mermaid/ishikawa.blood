@@ -1,0 +1,261 @@
+/// Ishikawa diagrams, of an effect and its causes. Port of Pele's `diagrams/ishikawa/{lexer,parser,db,render}.ts`.
+namespace mermaid
+
+/// How far a bone moves toward the tail for each unit it rises from the spine.
+const BONE_SLANT: f64 = 0.5
+const TWIG_STEP: f64 = 22.0
+const BONE_TEXT_GAP: f64 = 5.0
+const HEAD_ROOM: f64 = 34.0
+
+struct IshikawaNode { text: str, children: Vec<u64> = [] }
+
+/// The first node is the effect, its children the categories of causes, theirs the causes, and so on.
+struct IshikawaDb { title: str = "", nodes: Vec<IshikawaNode> = [] }
+
+/// White space up to a comment or up to the last line break in it is a blank line, a single line break before text is a new line, other white
+/// space is indentation, and the rest of a line is text.
+fn MarkScan.ishikawa_token(mut l: MarkScan) {
+    let j = skip_space(l.src, l.p)
+    if at(l.src, j) == '%' && at(l.src, j + 1) == '%' {
+        l.emit("SPACELINE", rx(".*").end_at(l.src, j).to_u64())
+    } else if j > l.p {
+        let last = last_index_of(l.src, "\n", j - 1)
+        if last > l.p.to_i64() {
+            l.emit("SPACELINE", last.to_u64() + 1)
+        } else if last == l.p.to_i64() {
+            l.emit("NL", l.p + 1)
+        } else {
+            l.emit("SPACELIST", j)
+        }
+    } else if l.sees_word("ishikawa-beta") && !is_word(l.byte(13)) {
+        l.emit("ISHIKAWA", l.p + 13)
+    } else if l.sees_word("ishikawa") && !is_word(l.byte(8)) {
+        l.emit("ISHIKAWA", l.p + 8)
+    } else {
+        l.emit_until("TEXT", "\n")
+    }
+}
+
+/// The first line is the effect. Every later line is a cause, nested by its indentation relative to the first cause, so the effect itself may be
+/// indented more than the causes.
+fn parse_ishikawa(source: str, title: str) -> IshikawaDb fails { Fault } {
+    let l = MarkScan.of(source)
+    while !l.done() { l.ishikawa_token() }
+    l.emit("EOF", l.p)
+    l.emit("$$end", l.p)
+    let r = MarkReader { marks: l.out.clone() }
+    if r.eat("SPACELINE") {
+        while r.name() is "SPACELINE" | "NL" { r.i += 1 }
+        if !r.sees("ISHIKAWA") { fail r.wrong("'SPACELINE', 'NL', 'ISHIKAWA'") }
+    } else if !r.sees("ISHIKAWA") {
+        fail r.wrong("'SPACELINE', 'ISHIKAWA'")
+    }
+    r.i += 1
+    r.eat("NL")
+
+    let db = IshikawaDb { title: title.clone() }
+    // The ancestors of the last node, each with its level.
+    let open: Vec<(u64, i64)> = []
+    let base: i64 = -1
+    while !r.sees("$$end") {
+        if !(r.name() is "SPACELINE" | "SPACELIST" | "TEXT") { fail r.wrong("'SPACELINE', 'SPACELIST', 'TEXT'") }
+        let blank = r.sees("SPACELINE")
+        let raw: i64 = 0
+        if !r.sees("TEXT") { raw = units(r.next()).to_i64() }
+        if !blank && r.sees("TEXT") {
+            let text = trim(r.next())
+            if !r.line_stops() { fail r.wrong(LINE_STOP) }
+            let n = db.nodes.len()
+            let level: i64 = 0
+            if n > 0 {
+                if base < 0 { base = raw }
+                level = std.num.max<i64>(raw - base + 1, 1)
+                while open.len() > 1 && open[open.len() - 1].1 >= level { open.truncate(open.len() - 1) }
+                db.nodes[open[open.len() - 1].0].children.push(n)
+            }
+            open.push((n, level))
+            db.nodes.push(IshikawaNode { text })
+        } else if !r.line_stops() {
+            fail r.wrong(if blank { LINE_STOP[..].clone() } else { "$LINE_STOP, 'TEXT'" })
+        }
+        r.i += 1
+        while r.name() is "NL" | "EOF" { r.i += 1 }
+    }
+    db
+}
+
+/// A cause below a category. Bones at even depths run level, from the slanted bone above them toward the tail; bones at odd depths slant away from
+/// the spine, from the level bone above them.
+struct Bone {
+    label: Label
+    depth: u64
+    parent: u64
+    /// Its place among its siblings, counted from the spine outward.
+    slot: u64
+    kids: u64
+    /// How far its row is from the spine.
+    rise: f64 = 0.0
+    /// Where it meets its parent, measured level from the category's bone: 0 on it, negative toward the tail.
+    joint: f64 = 0.0
+    text_end: f64 = 0.0
+}
+
+/// `rise` is the length of its bone, as distance from the spine; `reach` how far its causes go toward the tail, measured level from its bone.
+struct BoneCategory { node: u64, label: Label, box_w: f64, box_h: f64, bones: Vec<Bone>, rise: f64, reach: f64 }
+
+/// A cause still to place. `bone` is set when its bone was made and only its row is still to come.
+@derive(Copy)
+struct BoneFrame { node: u64, depth: u64, parent: u64, slot: u64, bone: u64 = NONE }
+
+struct BoneWalk { up: bool, stack: Vec<BoneFrame> = [] }
+
+/// Above the spine the first cause goes farthest out, so that the causes read from the top down.
+fn BoneWalk.push(mut w: BoneWalk, children: [u64], depth: u64, parent: u64) {
+    let n = children.len()
+    for k in 0..n {
+        let slot = n - 1 - k
+        w.stack.push(BoneFrame { node: children[if w.up { n - 1 - slot } else { slot }], depth, parent, slot })
+    }
+}
+
+/// Gives every cause of a category a row of its own, so that no two texts can meet, and measures how far the whole of it reaches. A level bone
+/// takes the row nearest the spine and its twigs the rows beyond; a slanted twig takes the row beyond everything that hangs off it.
+fn IshikawaDb.arrange(db: IshikawaDb, node: u64, up: bool, look: Look, small: f64) -> BoneCategory needs { Widths } {
+    let label = layout_label(db.nodes[node].text, false, look.face, look.size, 180.0)
+    let bones: Vec<Bone> = []
+    let rows: Vec<u64> = []
+    let walk = BoneWalk { up }
+    walk.push(db.nodes[node].children, 2, NONE)
+    while !walk.stack.is_empty() {
+        let frame = walk.stack[walk.stack.len() - 1]
+        walk.stack.truncate(walk.stack.len() - 1)
+        if frame.bone != NONE {
+            rows.push(frame.bone)
+            continue
+        }
+        let index = bones.len()
+        let cause = db.nodes[frame.node]
+        bones.push(Bone { label: layout_label(cause.text, false, look.face, small, 200.0), depth: frame.depth, parent: frame.parent, slot: frame.slot, kids: cause.children.len() })
+        if frame.depth % 2 == 0 {
+            rows.push(index)
+        } else {
+            frame.bone = index
+            walk.stack.push(frame)
+        }
+        walk.push(cause.children, frame.depth + 1, index)
+    }
+
+    let rise: f64 = 14.0
+    for index in rows {
+        let height = geo.js.max(bones[index].label.height, geo.js.round(small * 1.5)) + 6.0
+        bones[index].rise = rise + height / 2.0
+        rise += height
+    }
+    let box_w = label.width + 20.0
+    let reach = box_w / 2.0
+    for i in 0..bones.len() {
+        let bone = bones[i].clone()
+        let joint: f64 = 0.0
+        let end: f64 = 0.0
+        if bone.depth % 2 == 0 {
+            if bone.parent != NONE { joint = bones[bone.parent].joint }
+            end = joint - (if bone.kids > 0 { (bone.kids + 1).to_f64() * TWIG_STEP } else { 18.0 }) - BONE_TEXT_GAP
+        } else {
+            // Twigs stand along their level bone, the one nearest the spine nearest the tail.
+            let parent = bones[bone.parent]
+            joint = parent.joint - (parent.kids - bone.slot).to_f64() * TWIG_STEP
+            end = joint - BONE_TEXT_GAP
+        }
+        bones[i].joint = joint
+        bones[i].text_end = end
+        reach = geo.js.max(reach, bone.label.width - end)
+    }
+    BoneCategory { node, label: label.clone(), box_w, box_h: label.height + 10.0, bones, rise: rise + 8.0, reach }
+}
+
+/// What is drawn, around the point where the spine meets the head.
+struct IshikawaBody { content: str = "", min_x: f64 = 0.0, max_x: f64 = 0.0, min_y: f64 = 0.0, max_y: f64 = 0.0 }
+
+fn IshikawaBody.category(mut b: IshikawaBody, c: BoneCategory, text: str, ax: f64, sign: f64, small: f64) {
+    let length = hypot(BONE_SLANT, 1.0)
+    let end_x = ax - c.rise * BONE_SLANT
+    let end_y = sign * c.rise
+    // The bone stops short of the spine to leave its arrowhead a clean point.
+    let trim = ARROW - 1.0
+    let d = "M${num(ax - BONE_SLANT / length * trim)},${num(sign * trim / length)}L${xy(end_x, end_y)}"
+    let texts = ""
+    for bone in c.bones {
+        let y = sign * bone.rise
+        if bone.depth % 2 == 0 {
+            d.push("M${xy(ax + bone.joint - bone.rise * BONE_SLANT, y)}H${num(ax + (bone.text_end + BONE_TEXT_GAP) - bone.rise * BONE_SLANT)}")
+        } else {
+            let from = c.bones[bone.parent].rise
+            d.push("M${xy(ax + bone.joint - from * BONE_SLANT, sign * from)}L${xy(ax + bone.joint - bone.rise * BONE_SLANT, y)}")
+        }
+        let right = ax + bone.text_end - bone.rise * BONE_SLANT
+        texts.push(label_svg(bone.label, right - bone.label.width / 2.0, y, if bone.depth > 2 { " fill=\"var(--_m)\"" } else { "" }))
+        b.min_x = geo.js.min(b.min_x, right - bone.label.width)
+    }
+    let box_y = end_y + sign * (c.box_h / 2.0)
+    b.min_x = geo.js.min(b.min_x, end_x - c.box_w / 2.0)
+    b.max_x = geo.js.max(b.max_x, end_x + c.box_w / 2.0)
+    b.min_y = geo.js.min(b.min_y, box_y - c.box_h / 2.0)
+    b.max_y = geo.js.max(b.max_y, box_y + c.box_h / 2.0)
+    b.content.push("<g class=\"pele-ishikawa-category\" data-id=\"${esc_text(text)}\"><path class=\"pele-ishikawa-bones\" d=\"$d\" fill=\"none\" stroke=\"var(--_l)\"/>")
+    b.content.push(marker("arrow_point", ax, 0.0, BONE_SLANT / length, -sign / length, "var(--_l)"))
+    b.content.push("<rect x=\"${num(end_x - c.box_w / 2.0)}\" y=\"${num(box_y - c.box_h / 2.0)}\" width=\"${num(c.box_w)}\" height=\"${num(c.box_h)}\" fill=\"var(--_s)\" stroke=\"var(--_b)\"$ROUNDED/>")
+    b.content.push(label_svg(c.label, end_x, box_y, " class=\"pele-label\""))
+    b.content.push(group_svg("class=\"pele-ishikawa-causes\" font-size=\"${number_text(small)}\"", texts))
+    b.content.push("</g>")
+}
+
+fn IshikawaDb.body(db: IshikawaDb, look: Look) -> IshikawaBody needs { Widths } {
+    if db.nodes.is_empty() { return IshikawaBody {} }
+    let small = geo.js.round(look.size * 0.875)
+    let head = layout_label(db.nodes[0].text, false, look.face, look.size, 200.0, STYLE_BOLD)
+    let head_h = geo.js.max(head.height + 24.0, 48.0)
+    let head_w = head.width + 24.0 + head_h / 2.0
+    let categories: Vec<BoneCategory> = []
+    for node in db.nodes[0].children {
+        let c = db.arrange(node, categories.len() % 2 == 0, look, small)
+        // Even a category without causes has a bone long enough to carry its name clear of the head.
+        c.rise = geo.js.max(c.rise, head_h / 2.0 + 14.0)
+        categories.push(c)
+    }
+
+    // Categories meet the spine in pairs, one above and one below, each pair as far toward the tail from the one before as the wider of the two needs.
+    let xs: Vec<f64> = []
+    let x = -HEAD_ROOM
+    for i in 0..categories.len() {
+        if i % 2 == 1 {
+            xs.push(x)
+            continue
+        }
+        if i > 0 {
+            let room: f64 = 0.0
+            for k in i - 2..i { room = geo.js.max(room, categories[k].reach + (if k + 2 < categories.len() { categories[k + 2].box_w / 2.0 } else { 0.0 })) }
+            x -= room + 26.0
+        }
+        xs.push(x)
+    }
+    let tail = if categories.is_empty() { -HEAD_ROOM } else { x - 28.0 }
+    let r = head_h / 2.0
+    let b = IshikawaBody { min_x: tail, max_x: head_w, min_y: -head_h / 2.0, max_y: r }
+    b.content = "<path class=\"pele-ishikawa-spine\" d=\"M${num(tail)},0H${num(-(ARROW - 1.0))}\" fill=\"none\" stroke=\"var(--_l)\"/>${marker("arrow_point", 0.0, 0.0, 1.0, 0.0, "var(--_l)")}"
+    for i in 0..categories.len() { b.category(categories[i], db.nodes[categories[i].node].text, xs[i], if i % 2 == 0 { -1.0 } else { 1.0 }, small) }
+    b.content.push("<g class=\"pele-ishikawa-head\" data-id=\"${esc_text(db.nodes[0].text)}\">")
+    b.content.push("<path d=\"M0,${num(-r)}H${num(head_w - r)}A${xy(r, r)} 0 0 1 ${xy(head_w - r, r)}H0Z\" fill=\"var(--_s)\" stroke=\"var(--_b)\" stroke-linejoin=\"round\"/>")
+    b.content.push("${label_svg(head, 12.0 + head.width / 2.0, 0.0, " class=\"pele-label\" font-weight=\"var(--_hw)\"")}</g>")
+    b
+}
+
+fn render_ishikawa(db: IshikawaDb, look: Look) -> Drawing needs { Widths } {
+    let title = layout_label(db.title, false, look.face, look.size, 4000.0, STYLE_BOLD)
+    let title_h = if title.height > 0.0 { title.height + 12.0 } else { 0.0 }
+    let b = db.body(look)
+    let inner = geo.js.max(b.max_x - b.min_x, title.width)
+    let width = std.f64.ceil(inner + 2.0 * PAD)
+    let height = std.f64.ceil(b.max_y - b.min_y + title_h + 2.0 * PAD)
+    let body = if b.content.is_empty() { "" } else { "<g transform=\"translate(${xy(PAD + (inner - (b.max_x - b.min_x)) / 2.0 - b.min_x, PAD + title_h - b.min_y)})\">${b.content}</g>" }
+    svg_document("ishikawa", width, height, look, Accessible {}, "${top_title(title, width)}$body")
+}
