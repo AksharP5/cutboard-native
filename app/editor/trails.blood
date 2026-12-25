@@ -10,8 +10,6 @@ pub struct Trails {
     /// The outlines at the last tick, in the window.
     pub laser_path: geo.Path = geo.Path {}
     pub eraser_path: geo.Path = geo.Path {}
-    /// `visibleElements`: scratch space for the eraser and the lasso, which look at them on every move.
-    priv visible: Vec<u64> = []
 }
 
 priv const LASER_TRAIL: sketch.LaserOptions = sketch.LaserOptions {
@@ -34,10 +32,10 @@ priv fn animate_trails(mut e: Editor) {
     let _ = e.trails.eraser.trail.frame(view, e.now, mut e.trails.eraser_path)
 }
 
-/// The elements in view, in z-order. Give the list back to `e.trails.visible` when done, so that its memory is kept.
-pub fn Editor.take_visible(mut e: Editor) -> Vec<u64> {
-    let out = std.mem.take(mut e.trails.visible)
-    out.clear()
-    shape.push_elements_in_viewport(e.scene, shape.Viewport.of(e.state), mut e.bounds, mut out)
-    out
+/// Those of `visibleElements` that come near `area`, in z-order.
+pub fn Editor.visible_near(mut e: Editor, area: geo.Bounds, reach: f64) -> Vec<u64> {
+    let found = e.elements_near(area, reach)
+    let v = shape.Viewport.of(e.state)
+    found.retain { i => shape.is_element_in_viewport(e.scene.elements[i], e.scene, v) }
+    found
 }

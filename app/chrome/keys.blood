@@ -1,0 +1,38 @@
+/// Shortcuts as people read them. Port of `shortcut.ts`.
+namespace chrome
+
+/// `getShortcutKey`: `CtrlOrCmd+Shift+E` with the names the keys have here and in the interface's language.
+pub fn Parts.keys(p: Parts, shortcut: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    while from < shortcut.len() {
+        let to = from
+        while to < shortcut.len() && is_letter(shortcut.byte(to)) { to += 1 }
+        if to == from {
+            to = std.text.next_grapheme(shortcut, from)
+            out.push(shortcut[from..to])
+        } else {
+            out.push(p.key_name(shortcut[from..to]))
+        }
+        from = to
+    }
+    out
+}
+
+priv fn is_letter(b: u8) -> bool { b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' }
+
+priv fn Parts.key_name(p: Parts, word: str) -> str {
+    match std.text.lower(word) {
+        "opt" | "option" | "alt" => p.t(if editor.IS_DARWIN { "keys.option" } else { "keys.alt" })
+        "shift" => p.t("keys.shift")
+        "enter" | "return" => p.t("keys.enter")
+        "ctrl" | "cmd" | "command" | "ctrlorcmd" => p.t(if editor.IS_DARWIN { "keys.cmd" } else { "keys.ctrl" })
+        "esc" | "escape" => p.t("keys.escape")
+        "space" | "spacebar" => p.t("keys.spacebar")
+        "del" | "delete" => p.t("keys.delete")
+        _ => "$word"
+    }
+}
+
+/// The shortcut of an action, for menus. Empty for those without.
+pub fn Parts.shortcut(p: Parts, name: editor.ActionName) -> str { p.keys(name.shortcut()) }
