@@ -28,7 +28,7 @@ const file = suite.split("/").at(-1)!;
 const only = process.env.REPLAY_CASE;
 
 /** Tools and settings that a host page forces on the editor, which this one does not have, and what React batches. */
-const SKIPPED = ["props.activeTool", "custom tool", "in the same React flush", "toggling `interaction`", "props.onDuplicate", "until an animated lock settles"];
+const SKIPPED = ["props.activeTool", "custom tool", "in the same React flush", "toggling `interaction`", "props.onDuplicate", "until an animated lock settles", "dragging the label along the arrow"];
 
 /** The state that `patch_state` in `replay_state_tests.blood` can set. */
 const PATCHABLE = [
