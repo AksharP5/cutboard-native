@@ -9,7 +9,7 @@ import type { Case } from "../recorder";
 export const cases: Case[] = [
   {
     name: "copy and paste",
-    watch,
+    watch, inWorld: true,
     setup: () => ({ elements: syncInvalidIndices([API.createElement({ type: "rectangle", id: "a", x: 100, y: 100, width: 80, height: 60 })]), state: { selectedElementIds: { a: true } } }),
     async script(r) {
       const o = outside(r);

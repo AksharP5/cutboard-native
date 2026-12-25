@@ -139,8 +139,8 @@ fn play(mut e: Editor, mut p: Player, mut names: Names, step: std.json.Cursor) -
             return ""
         }
         "action" => {
-            let .Some(name) = ActionName.parse(json_text(step, "name")) else { return "no action ${json_text(step, "name")}" }
-            let (_, sent) = e.run(.Do(name), .Api, p.now)
+            let .Some(action) = action_of(step) else { return "no action ${raw_text(step)}" }
+            let (_, sent) = e.run(move action, .Api, p.now)
             p.outside.sent.append_move(move sent)
             return ""
         }
@@ -294,7 +294,7 @@ fn name_all(e: Editor, mut names: Names) {
 }
 
 /// What is different, in one line each.
-fn compare(e: Editor, names: Names, words: std.json.Value, want: Expected) -> Vec<str> {
+fn compare(mut e: Editor, names: Names, words: std.json.Value, want: Expected) -> Vec<str> {
     let out: Vec<str> = []
     let order = [names.of(x.id) for x in e.scene.elements]
     if order != want.order { out.push("order: ${std.text.join(order, " ")} instead of ${std.text.join(want.order, " ")}") }
@@ -312,8 +312,12 @@ fn compare(e: Editor, names: Names, words: std.json.Value, want: Expected) -> Ve
             }
         }
     }
-    want.state.for_each { key, theirs =>
-        if state_json(e, names, words, key) is .Some(mine) {
+    want.state.for_each { key, wanted =>
+        // Messages are compared in English: several keys may say the same.
+        let theirs = if key == "toast" && text_in(std.json.Cursor.new(std.bytes.of_str(wanted))) is .Some(message) { quoted(said(words, message)) } else { wanted.clone() }
+        let shown = state_json(e, names, words, key)
+        if shown.is_none() { shown = panel_json(mut e, names, key) }
+        if shown is .Some(mine) {
             if !same_text(theirs, mine, names) { out.push("state $key: $mine instead of $theirs") }
         } else {
             out.push("state $key is not compared")
@@ -352,11 +356,11 @@ fn replay_case(case: std.json.Cursor, words: std.json.Value, move fonts: typefac
 
     let want = Expected {}
     if json_part(case, "before") is .Some(before) { expect(mut want, before) }
-    let wrong = compare(e, names, words, want)
+    let wrong = compare(mut e, names, words, want)
     if wrong.len() > 0 { return ("before the first step\n    ${std.text.join(wrong, "\n    ")}", (move e).close()) }
     let after = json_part(case, "after") ?? case
     let list = json_part(case, "steps") ?? case
-    let watches = json_flag(case, "watches")
+    let in_world = json_flag(case, "inWorld")
     let n: u64 = 0
     while (list.next_elem() ?? .None) is .Some(step) {
         if missing_part(mut e, step) is .Some(part) {
@@ -369,15 +373,15 @@ fn replay_case(case: std.json.Cursor, words: std.json.Value, move fonts: typefac
         }
         let failure = play(mut e, mut p, mut names, step)
         if failure != "" { return ("step $n: $failure", (move e).close()) }
-        let out = if watches { answer_requests(mut e, mut p, step) } else { "[]" }
+        let out = if in_world { answer_requests(mut e, mut p, step) } else { "[]" }
         name_all(e, mut names)
         let want_out = "[]"
         if (after.next_elem() ?? .None) is .Some(entry) {
             expect(mut want, entry)
             if json_part(entry, "out") is .Some(list) { want_out = raw_text(list) }
         }
-        let differences = compare(e, names, words, want)
-        if watches && !same_text(want_out, out, names) { differences.push("out: ${where_different(std.json.Cursor.new(std.bytes.of_str(want_out)), std.json.Cursor.new(std.bytes.of_str(out)), names)}") }
+        let differences = compare(mut e, names, words, want)
+        if in_world && !same_text(want_out, out, names) { differences.push("out: ${where_different(std.json.Cursor.new(std.bytes.of_str(want_out)), std.json.Cursor.new(std.bytes.of_str(out)), names)}") }
         if differences.len() > 0 {
             return ("step $n ${start_of(raw_text(step), 300)}\n    ${std.text.join(differences, "\n    ")}", (move e).close())
         }

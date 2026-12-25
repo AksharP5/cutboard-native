@@ -5,14 +5,16 @@
 import React from "react";
 import { vi } from "vitest";
 import { reseed, setDateTimeForTests } from "@excalidraw/common";
+import { isElementLink } from "@excalidraw/element";
 import { CaptureUpdateAction } from "@excalidraw/history";
 import type { ExcalidrawElement } from "@excalidraw/element/types";
 
 import { Excalidraw } from "../../index";
+import english from "../../locales/en.json";
 import { act, fireEvent, GlobalTestState, render, unmountComponent } from "../test-utils";
 
 import type { ActionName } from "../../actions/types";
-import type { AppState, ToolType } from "../../types";
+import type { AppState, ExcalidrawProps, ToolType } from "../../types";
 
 const { h } = window;
 
@@ -38,12 +40,14 @@ type Record_ = { [key: string]: Json };
 type Snapshot = { elements: { [id: string]: Record_ }; order: string[]; state: Record_; undo: number; redo: number };
 
 export type Setup = { elements?: readonly ExcalidrawElement[]; state?: Partial<AppState> };
+/** `watch` adds to the state that is compared; `app/editor/replay_panel_tests.blood` and `outside_tests.blood` know the keys. */
 export type Case = {
   name: string;
   setup?: Setup | (() => Setup);
-  /** more state to compare than `Recorder.state` */
-  watch?: () => { [key: string]: unknown };
   script: (r: Recorder) => Promise<void>;
+  watch?: (r: Recorder) => { [key: string]: unknown };
+  /** The script plays with files, the clipboard and the network; see `outside.ts`. */
+  inWorld?: boolean;
 };
 
 /** Not compared: random, or a clock. */
@@ -69,7 +73,19 @@ const cursorName = (css: string) => {
 
 const keysOn = (map: { [id: string]: unknown } | undefined | null) => Object.keys(map ?? {}).filter(id => map![id]).sort();
 
+/** Translation keys by their English text: the editor shows messages by key. */
+const messages = new Map<string, string>();
+const collect = (part: object, path: string) => {
+  for (const [key, value] of Object.entries(part)) {
+    if (typeof value === "string") messages.set(value, path + key);
+    else collect(value, `${path}${key}.`);
+  }
+};
+collect(english, "");
+
 export class Recorder {
+  constructor(private watch: Case["watch"]) {}
+
   readonly steps: Step[] = [];
   readonly after: object[] = [];
   /** Ids are renamed in the order the scene shows them, so that both sides agree whatever else drew an id. */
@@ -79,8 +95,6 @@ export class Recorder {
   private clicks = 1;
   /** What the current step gave to the outside: the clipboard, files, addresses. */
   readonly out: unknown[] = [];
-
-  constructor(private watch: Case["watch"] = () => ({})) {}
 
   get h() { return h; }
   get canvas() { return GlobalTestState.interactiveCanvas; }
@@ -105,6 +119,8 @@ export class Recorder {
     }
     return value as Json;
   }
+
+  private watched(): Record_ { return { ...this.state(), ...this.rename(this.watch?.(this) ?? {}) as Record_ }; }
 
   private state(): Record_ {
     const s = h.state;
@@ -146,14 +162,13 @@ export class Recorder {
       openMenu: s.openMenu,
       openDialog: s.openDialog?.name,
       contextMenu: s.contextMenu ? [s.contextMenu.left, s.contextMenu.top] : null,
-      toast: s.toast?.message,
+      toast: typeof s.toast?.message === "string" ? messages.get(s.toast.message) ?? s.toast.message : null,
       viewMode: s.viewModeEnabled,
       bindingEnabled: s.isBindingEnabled,
       cursorButton: s.cursorButton,
       scrolledOutside: s.scrolledOutside,
       erasing: [...app.elementsPendingErasure].map(this.named).sort(),
       cursor: cursorName(this.canvas.style.cursor),
-      ...this.watch(),
     }) as Record_;
   }
 
@@ -176,7 +191,7 @@ export class Recorder {
     return {
       elements,
       order: scene.map(element => this.named(element.id)!),
-      state: this.state(),
+      state: this.watched(),
       undo: h.history.undoStack.length,
       redo: h.history.redoStack.length,
     };
@@ -336,8 +351,8 @@ export class Recorder {
     return this.step({ do: "tool", tool, ...options }, () => { h.app.setActiveTool({ type: tool, ...options } as any); });
   }
 
-  action(name: ActionName) {
-    return this.step({ do: "action", name }, () => { h.app.actionManager.executeAction(h.app.actionManager.actions[name]!, "api"); });
+  action(name: ActionName, value?: unknown) {
+    return this.step({ do: "action", name, value }, () => { h.app.actionManager.executeAction(h.app.actionManager.actions[name]!, "api", value as any); });
   }
 
   setState(patch: Partial<AppState>) {
@@ -372,12 +387,19 @@ export const codeOf = (key: string) => {
 
 const START = Date.UTC(2026, 0, 1);
 
+/** `onLinkOpen` of `excalidraw-app`: goes to the element a link points at. */
+const goToElement: ExcalidrawProps["onLinkOpen"] = (element, event) => {
+  if (!element.link || !isElementLink(element.link)) return;
+  event.preventDefault();
+  h.app.viewport.setViewport({ target: element.link, fit: "scale-down", animation: true });
+};
+
 /** Runs one case in a fresh editor. */
-export async function record({ name, setup, watch, script }: Case) {
+export async function record({ name, setup, script, watch, inWorld }: Case) {
   localStorage.clear();
   reseed(7);
   setDateTimeForTests("2026-01-01-0000");
-  await render(<Excalidraw handleKeyboardGlobally />);
+  await render(<Excalidraw handleKeyboardGlobally onLinkOpen={goToElement} />);
   const container = document.querySelector<HTMLElement>(".excalidraw-container") ?? document.querySelector<HTMLElement>(".excalidraw")!;
   container.getBoundingClientRect = () => ({ x: 0, y: 0, left: 0, top: 0, right: WIDTH, bottom: HEIGHT, width: WIDTH, height: HEIGHT, toJSON() {} }) as DOMRect;
   vi.useFakeTimers({ now: START, toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date", "performance", "requestAnimationFrame", "cancelAnimationFrame"] });
@@ -399,7 +421,7 @@ export async function record({ name, setup, watch, script }: Case) {
     await script(recorder);
     return {
       name,
-      watches: Boolean(watch),
+      inWorld: Boolean(inWorld),
       formFactor: h.app.editorInterface.formFactor,
       elements: initial,
       state: recorder.patch(state),

@@ -44,6 +44,9 @@ pub linear struct Editor {
     pub images: Images
     pub file_actions: FileActions
     pub tool_drag: ToolDrag
+    pub properties: Properties
+    pub search: Search
+    pub stats: Stats
 
     // caches
     pub bounds: shape.BoundsCache
@@ -99,6 +102,8 @@ pub struct Ui {
     pub utc_offset: f64 = 0.0
     /// Whether exported images are dark; `.None` follows the theme.
     pub exports_dark: Option<bool> = .None
+    /// `getDefaultExportScale`: that of the screen.
+    pub default_export_scale: f64 = 1.0
 }
 
 /// What a text that is typed or pasted keeps clear of, in screen pixels.
@@ -151,6 +156,8 @@ pub enum TimerKind {
     LinkTooltip
     HideLinkPopup
     ActivateEmbed
+    /// `handleSearch`.
+    Search
 }
 
 @derive(Copy)
@@ -227,6 +234,9 @@ pub fn Editor.new(move scene: model.Scene, move state: model.AppState, move font
         images: Images {}
         file_actions: FileActions {}
         tool_drag: ToolDrag {}
+        properties: Properties {}
+        search: Search {}
+        stats: Stats {}
         bounds: shape.BoundsCache.new()
         near: HitIndex {}
         selected: model.SelectedElements.new()
@@ -353,6 +363,7 @@ priv fn fire(mut e: Editor, kind: TimerKind) {
         .LinkTooltip => { e.links.tooltip = e.links.hit.clone() }
         .HideLinkPopup => hide_link_popup(mut e)
         .ActivateEmbed => finish_embed_click(mut e)
+        .Search => run_search(mut e)
     }
 }
 
@@ -426,6 +437,7 @@ priv fn follow_ups(mut e: Editor) -> Vec<FollowUp> {
     if e.state.editing_text_element is .Some(id) {
         if e.scene.get(id).is_none() { out.push(.ForgetEditedText) }
     }
+    follow_search(mut e)
     let outside = if e.state.editing_text_element.is_some() || e.viewport.is_animating() { false } else { is_scrolled_outside(mut e) }
     if e.state.scrolled_outside != outside { out.push(.ScrolledOutside(outside)) }
     out

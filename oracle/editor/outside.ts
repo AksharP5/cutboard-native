@@ -6,11 +6,16 @@
 import { vi } from "vitest";
 import { act, fireEvent } from "../test-utils";
 
+import { duplicateElements, syncInvalidIndices } from "@excalidraw/element";
 import { createPasteEvent } from "../../clipboard";
+import { prepareElementsForExport } from "../../data";
+import { distributeLibraryItemsOnSquareGrid } from "../../data/library";
+import { API } from "../helpers/api";
 import * as confirm from "../../components/OverwriteConfirm/OverwriteConfirmState";
 import { fileOf, png, readable, withoutRandom, world } from "./browser";
 
-import type { LibraryItems } from "../../types";
+import type { ExcalidrawElement } from "@excalidraw/element/types";
+import type { AppState, LibraryItems } from "../../types";
 import type { ActionName } from "../../actions/types";
 import type { Answers, TestFile } from "./browser";
 import type { Case, Recorder } from "./recorder";
@@ -29,6 +34,31 @@ export const pngFile = (width: number, height: number, shade?: number, name = "p
 });
 
 let library: LibraryItems = [];
+const known = new WeakMap<Recorder, ReturnType<typeof worldOf>>();
+
+export type Outside = ReturnType<typeof worldOf>;
+
+export type Part = Parameters<typeof API.createElement>[0];
+export const scene = (...parts: Part[]) => syncInvalidIndices(parts.map(part => API.createElement(part))) as ExcalidrawElement[];
+export const box = (id: string, x: number, y: number, more: Partial<Part> = {}): Part => ({ type: "rectangle", id, x, y, width: 50, height: 50, ...more }) as Part;
+export const frame = (id: string, x: number, y: number, width: number, height: number): Part => ({ type: "frame", id, x, y, width, height }) as Part;
+
+/** A case that plays with the world around the editor. */
+export const one = (name: string, script: (o: Outside, r: Recorder) => Promise<unknown>, elements: Part[] = [], state: Partial<AppState> = {}): Case => ({
+  name, watch, inWorld: true, setup: () => { library = []; return { elements: scene(...elements), state }; }, script: async r => void (await script(outside(r), r)),
+});
+/** Any case, with that world around it. */
+export const inWorld = (one: Case): Case => ({
+  ...one, watch, inWorld: true,
+  setup: () => { library = []; return typeof one.setup === "function" ? one.setup() : one.setup ?? {}; },
+  script: async r => { outside(r); await one.script(r); },
+});
+
+/** What a script does around the editor. */
+export function outside(r: Recorder): Outside {
+  if (!known.has(r)) known.set(r, worldOf(r));
+  return known.get(r)!;
+}
 
 /** Lets promises, file readers and timers that are due finish. */
 async function settle() {
@@ -42,7 +72,7 @@ async function settle() {
   library = await h.app.library.getLatestLibrary();
 }
 
-export const watch: Case["watch"] = () => {
+export const watch: Case["watch"] = ({ h }) => {
   const s = h.state;
   return {
     linkPopup: s.showHyperlinkPopup || null,
@@ -66,8 +96,8 @@ const held = (mods = "") => ({ shiftKey: mods.includes("shift"), ctrlKey: mods.i
 export type Pasted = { text?: string; html?: string; files?: TestFile[] };
 export type Dropped = { mods?: string; files?: TestFile[]; text?: string; library?: string; libraryItems?: string[] };
 
-export function outside(r: Recorder) {
-  Object.assign(document, { elementFromPoint: () => r.canvas });
+function worldOf(r: Recorder) {
+  Object.assign(document, { elementFromPoint: () => r.canvas, execCommand: () => false });
   Object.defineProperty(window, "open", {
     configurable: true,
     value: (url?: string) => {
@@ -82,7 +112,6 @@ export function outside(r: Recorder) {
   });
   window.EXCALIDRAW_EXPORT_SOURCE = "https://excalidraw.com";
   world.out = r.out;
-  library = [];
 
   const step = (step: { do: string; [key: string]: unknown }, play: () => void, answers: Answers = {}, wait?: number) => {
     world.answers = answers;
@@ -138,18 +167,28 @@ export function outside(r: Recorder) {
       return step({ do: "toastButton" }, () => { fireEvent.click(document.querySelector(".Toast__action")!); });
     },
     /** Types into the field of the popup and presses Enter, or clicks one of its buttons. */
-    link(what: "type" | "leave" | "edit" | "remove", value = "", element = "") {
+    link(what: "type" | "edit" | "remove", value = "", element = "") {
       return step({ do: "link", what, value, element: r.named(element) }, () => {
-        if (what === "edit") return void fireEvent.click(popup().querySelector(".excalidraw-hyperlinkContainer--edit")!);
-        if (what === "remove") return void fireEvent.click(popup().querySelector(".excalidraw-hyperlinkContainer--remove")!);
+        if (what !== "type") return void fireEvent.click(popup().querySelector(`.excalidraw-hyperlinkContainer--${what}`)!);
         const field = popup().querySelector("input")!;
         fireEvent.change(field, { target: { value } });
-        if (what === "type") fireEvent.keyDown(field, { key: "Enter" });
+        fireEvent.keyDown(field, { key: "Enter" });
       });
+    },
+    /** Takes what the dialog offers to link to, or what is typed there. */
+    confirmTarget(typed?: string) {
+      const field = document.querySelector<HTMLInputElement>(".ElementLinkDialog__input input")!;
+      return step({ do: "link", what: "confirm", value: typed ?? field.value }, () => {
+        if (typed !== undefined) fireEvent.change(field, { target: { value: typed } });
+        fireEvent.click(document.querySelector(".ElementLinkDialog__actions .Dialog__action-button--primary")!);
+      });
+    },
+    cancelTarget() {
+      return step({ do: "link", what: "cancel" }, () => { fireEvent.click(document.querySelector(".ElementLinkDialog__actions button")!); });
     },
     exportImage(how: { kind: "png" | "svg"; toClipboard?: boolean; selectedOnly?: boolean }, answers: Answers = {}) {
       return step({ do: "exportImage", ...how }, () => {
-        const { exportedElements, exportingFrame } = h.app.data.prepareElementsForExport(h.elements, h.state, Boolean(how.selectedOnly));
+        const { exportedElements, exportingFrame } = prepareElementsForExport(h.elements, h.state, Boolean(how.selectedOnly));
         const type = how.toClipboard ? (how.kind === "png" ? "clipboard" : "clipboard-svg") : how.kind;
         void h.app.onExportImage(type as any, exportedElements, { exportingFrame });
       }, answers);
@@ -159,6 +198,15 @@ export function outside(r: Recorder) {
         void h.app.library.updateLibrary({ libraryItems: new Blob([content], { type: "application/vnd.excalidrawlib+json" }), merge: false, defaultStatus: "unpublished" });
       });
     },
+    /** Clicks items in the menu of the library. */
+    insertLibrary(ids: string[]) {
+      return step({ do: "insertLibrary", ids }, () => {
+        const items = library.filter(item => ids.includes(item.id)).map(item => ({
+          ...item,
+          elements: duplicateElements({ type: "everything", elements: item.elements, randomizeSeed: true, preserveFrameChildrenOrder: true }).duplicatedElements,
+        }));
+        h.app.onInsertElements(distributeLibraryItemsOnSquareGrid(items));
+      });
+    },
   };
 }
-export type Outside = ReturnType<typeof outside>;
