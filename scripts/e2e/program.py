@@ -13,6 +13,7 @@ from pathlib import Path
 from desktop import Desktop
 
 PROGRAM = Path(__file__).resolve().parents[2] / "build/cutboard"
+EMPTY_DESKTOP = (63, 63, 63)
 
 
 def png(width, height, color, notes={}):
@@ -29,13 +30,24 @@ class Session:
     def __init__(self, desktop, program, shots, *arguments):
         self.desktop, self.hands, self.shots = desktop, desktop.hands, shots
         self.program = desktop.start(program, *arguments)
-        desktop.wait_for(desktop.windows, "window")
-        time.sleep(0.6)
+        desktop.wait_for(lambda: self.fills(), "window with a picture that fills it")
+        time.sleep(0.3)
         self.hands.move(800, 500)
+
+    def fills(self):
+        """Sway shows a picture that is smaller than the window in its middle, and tells the mouse's place on the picture.
+        The first one often is, as a window only gets its size once it is on the screen."""
+        windows = [w["rect"] for w in self.desktop.windows() if w["pid"] == self.program.pid]
+        return windows and self.desktop.pixel(windows[0]["x"] + 3, windows[0]["y"] + 3) != EMPTY_DESKTOP
 
     def shot(self, name):
         path = self.shots / f"{name}.png"
         return self.desktop.shot(path)
+
+    def wait_for_question(self, is_there=True):
+        """A question greys the canvas out, which is white in the light theme."""
+        self.desktop.wait_for(lambda: (self.desktop.pixel(300, 900) != (255, 255, 255)) == is_there, "question" if is_there else "canvas after the question")
+        time.sleep(0.1)
 
     def quit(self):
         self.desktop.run("swaymsg", "[app_id=.*] kill")

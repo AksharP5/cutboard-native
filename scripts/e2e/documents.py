@@ -14,8 +14,6 @@ from urllib.parse import quote
 
 from program import Steps, drop, png
 
-QUESTION_IS_THERE = 0.35
-
 
 def box(name, x=0, y=0, **more):
     return {"id": name, "type": "rectangle", "x": x, "y": y, "width": 200, "height": 100, "seed": 3, "version": 1, "versionNonce": 1} | more
@@ -47,6 +45,14 @@ def cli(d, program, *words):
     return done.stdout
 
 
+def mcp(name, arguments):
+    """What a client sends to call one tool."""
+    return "".join(json.dumps({"jsonrpc": "2.0", "id": i, "method": m, "params": p}) + "\n" for i, (m, p) in enumerate([
+        ("initialize", {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}),
+        ("tools/call", {"name": name, "arguments": arguments}),
+    ]))
+
+
 def close(d, title=None):
     d.run("swaymsg", f'[title="^{title}"] kill' if title else "[app_id=.*] kill")
 
@@ -73,7 +79,7 @@ def named(d, start):
     d.choose(d.home / "named")
     s.path = d.home / "named.excalidraw"
     assert len(s.save()) == 1
-    assert d.title() == "named.excalidraw - Cutboard", d.title()
+    d.wait_for(lambda: d.title() == "named.excalidraw - Cutboard", "title of the named drawing")
     assert s.quit() == 0
     second = start()
     assert d.title() == "Untitled - Cutboard"
@@ -89,20 +95,20 @@ def closing(d, start):
     draw(s)
     d.wait_for(lambda: d.title() == "plan.excalidraw (unsaved) - Cutboard", "unsaved title")
     close(d)
-    time.sleep(QUESTION_IS_THERE)
+    s.wait_for_question()
     s.shot("unsaved")
     s.hands.key("Escape")
-    time.sleep(0.3)
+    s.wait_for_question(False)
     assert s.program.poll() is None
     close(d)
-    time.sleep(QUESTION_IS_THERE)
+    s.wait_for_question()
     s.hands.key("Enter")
     assert s.program.wait(10) == 0
     assert len(ids(path)) == 2
     s = start(path)
     draw(s, 800)
     close(d)
-    time.sleep(QUESTION_IS_THERE)
+    s.wait_for_question()
     s.hands.key("shift+Tab")
     s.hands.key("Enter")
     assert s.program.wait(10) == 0
@@ -118,7 +124,8 @@ def recovers(d, start):
     before = path.read_bytes()
     s = start(path)
     draw(s)
-    time.sleep(2.5)
+    copies = d.home / "state/cutboard/recovery"
+    d.wait_for(lambda: copies.exists() and any(copies.iterdir()), "copy of the unsaved work")
     s.program.kill()
     s.program.wait(5)
     assert path.read_bytes() == before
@@ -148,14 +155,14 @@ def conflict(d, start):
     time.sleep(1.1)
     write(path, box("theirs"), box("other", 300))
     s.hands.key("ctrl+s")
-    time.sleep(QUESTION_IS_THERE)
+    s.wait_for_question()
     s.shot("file-changed")
     s.hands.key("Escape")
-    time.sleep(0.3)
+    s.wait_for_question(False)
     assert ids(path) == ["theirs", "other"]
     assert "(unsaved)" in d.title()
     s.hands.key("ctrl+s")
-    time.sleep(QUESTION_IS_THERE)
+    s.wait_for_question()
     s.hands.key("Tab")
     s.hands.key("Enter")
     d.wait_for(lambda: len(ids(path)) == 2 and "a" in ids(path), "our drawing in the file")
@@ -202,13 +209,13 @@ def opens_other(d, start):
     draw(s)
     d.choose(b)
     s.hands.key("ctrl+o")
-    time.sleep(0.8)
+    s.wait_for_question()
     s.shot("open-over-unsaved")
     s.hands.key("Escape")
-    time.sleep(0.5)
+    s.wait_for_question(False)
     assert d.title() == "a.excalidraw (unsaved) - Cutboard", d.title()
     s.hands.key("ctrl+o")
-    time.sleep(QUESTION_IS_THERE)
+    s.wait_for_question()
     s.hands.click(1108, 424)
     d.wait_for(lambda: d.title() == "b.excalidraw - Cutboard", "the other drawing")
     assert ids(a) == ["a"]
@@ -230,13 +237,42 @@ def commands(d, start):
     assert len(s.save()) == 2
     s.hands.key("ctrl+shift+z")
     assert sorted(e["type"] for e in s.save()) == ["rectangle", "rectangle", "text"]
-    page = "\n".join(json.dumps({"jsonrpc": "2.0", "id": i, "method": m, "params": p}) for i, (m, p) in enumerate([
-        ("initialize", {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}),
-        ("tools/call", {"name": "create_elements", "arguments": {"elements": [{"type": "ellipse", "x": 400, "y": 100, "width": 90, "height": 90}]}}),
-    ]))
-    done = d.run(program, "--file", path, "mcp", input=page + "\n")
+    page = mcp("create_elements", {"elements": [{"type": "ellipse", "x": 400, "y": 100, "width": 90, "height": 90}]})
+    done = d.run(program, "--file", path, "mcp", input=page)
     assert done.returncode == 0 and '"isError":true' not in done.stdout, (done.stdout, done.stderr)
     assert "ellipse" in [e["type"] for e in s.save()]
+
+
+def agent_without_variables(d, start):
+    """An MCP server that got only HOME and PATH, as many clients start them, works in the window and not beside it."""
+    path = write(d.home / "agent.excalidraw", box("a"))
+    s = start(path)
+    draw(s)
+    told = [f"{name}={d.env[name]}" for name in ("HOME", "PATH", "LD_LIBRARY_PATH") if name in d.env]
+    done = d.run("env", "-i", *told, s.program.args[0], "--file", path, "mcp", input=mcp("get_scene", {}))
+    assert done.returncode == 0, done
+    seen = json.loads(done.stdout.splitlines()[-1])["result"]["structuredContent"]["elements"]
+    assert len(seen) == 2, seen
+
+
+def centred(d, start):
+    """A drawing opens in the middle of the window, whatever size that gets once it is on the screen. Until somebody
+    touches it, it stays there."""
+    path = write(d.home / "far away.excalidraw", box("a", 3000, 2000))
+    for _ in range(3):
+        s = start(path)
+        state = json.loads(cli(d, s.program.args[0], "--file", path, "--json", "state"))["ui"]
+        middle = (3100 + state["scrollX"], 2050 + state["scrollY"])
+        assert middle == (800, 500), middle
+        assert s.quit() == 0
+    s = start(path)
+    d.run("swaymsg", "[title=far] floating enable, resize set 1100 700, move position 100 100")
+
+    def middle():
+        ui = json.loads(cli(d, s.program.args[0], "--file", path, "--json", "state"))["ui"]
+        return 3100 + ui["scrollX"], 2050 + ui["scrollY"]
+
+    d.wait_for(lambda: middle() == (550, 350), "drawing in the middle of the smaller window")
 
 
 def links(d, start):
@@ -344,7 +380,7 @@ def main():
     for name, do in [
         ("untitled keeps itself", keeps_itself), ("naming the untitled one", named), ("closing", closing), ("recovers", recovers),
         ("ended by the system", ended_by_system), ("conflict", conflict), ("changed outside", changed_outside), ("two windows", two_windows),
-        ("opens another", opens_other), ("commands", commands), ("links", links), ("settings", settings), ("old drawings", old_drawings),
+        ("opens another", opens_other), ("commands", commands), ("agent without variables", agent_without_variables), ("centred", centred), ("links", links), ("settings", settings), ("old drawings", old_drawings),
         ("no permission", no_permission), ("unreadable", unreadable), ("picture with a scene", picture_with_scene), ("library", library),
     ]:
         steps.run(name, do)

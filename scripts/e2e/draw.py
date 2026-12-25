@@ -105,8 +105,7 @@ def copy_and_paste(s):
     h.key("r")
     h.drag((400, 300), (500, 400))
     h.key("ctrl+c")
-    kinds = s.desktop.run("wl-paste", "-l").stdout
-    assert "text/plain" in kinds, kinds
+    s.desktop.wait_for(lambda: "text/plain" in s.desktop.run("wl-paste", "-l").stdout, "drawing on the clipboard")
     h.move(900, 600)
     h.key("ctrl+v")
     elements = s.save(s.desktop.home / "paste.excalidraw")
@@ -122,19 +121,20 @@ def paste_picture(s):
         s.desktop.start("wl-copy", "-t", "image/png", stdin=file).wait(5)
     s.hands.move(700, 500)
     s.hands.key("ctrl+v")
-    time.sleep(0.8)
+    s.desktop.wait_for(lambda: s.desktop.pixel(680, 480) == (25, 113, 194), "picture on the canvas")
     [e] = s.save(s.desktop.home / "picture.excalidraw")
     assert e["type"] == "image" and near((e["width"], e["height"]), (120, 90)), e
-    assert s.shot("pasted-picture").pixel(700, 500) == (25, 113, 194)
+    s.shot("pasted-picture")
 
 
 def drop_picture(s, kind="uris"):
     picture = s.desktop.home / "dropped.png"
     picture.write_bytes(png(120, 90, (47, 158, 68)))
     drop(s, kind, picture)
+    s.desktop.wait_for(lambda: s.desktop.pixel(870, 480) == (47, 158, 68), "picture on the canvas")
     [e] = s.save(s.desktop.home / "drop.excalidraw")
     assert e["type"] == "image" and near((e["width"], e["height"]), (120, 90)), e
-    assert s.shot("dropped-picture").pixel(900, 500) == (47, 158, 68)
+    s.shot("dropped-picture")
 
 
 def drop_from_gtk(s):
@@ -167,6 +167,77 @@ def context_menu(s):
     time.sleep(0.3)
     s.shot("context-menu")
     h.key("Escape")
+
+
+def resize(s):
+    """The canvas fills a window whose size changes, and the drawing stays where it was."""
+    s.hands.key("r")
+    s.hands.drag((400, 300), (500, 400))
+    s.hands.key("Escape")
+    s.desktop.run("swaymsg", "[title=Cutboard] floating enable, resize set 1000 700, move position 0 0")
+    time.sleep(0.6)
+    small = s.shot("resized")
+    assert small.ink(395, 295, 110, 10) > 80, "the rectangle moved"
+    assert small.pixel(980, 500) == (255, 255, 255), small.pixel(980, 500)
+    s.desktop.run("swaymsg", "[title=Cutboard] floating disable")
+    time.sleep(0.6)
+    assert s.shot("resized-back").pixel(1580, 500) == (255, 255, 255)
+
+
+def export(s):
+    """The dialog shows the drawing, and its button writes a picture that has the drawing in it."""
+    s.hands.key("r")
+    s.hands.drag((400, 300), (700, 500))
+    s.hands.key("Escape")
+    s.hands.key("ctrl+shift+e")
+    white = (255, 255, 255)
+    s.desktop.wait_for(lambda: s.desktop.pixel(300, 300) != white and s.desktop.pixel(620, 480) == white, "picture of the drawing in the dialog")
+    time.sleep(0.5)
+    assert s.shot("export-dialog").ink(462, 380, 316, 216) > 300, "the picture is empty"
+    picture = s.desktop.home / "out.png"
+    s.desktop.choose(picture)
+    s.hands.click(1105, 811)
+    s.desktop.wait_for(picture.exists, "exported picture")
+    time.sleep(0.5)
+    s.shot("exported")
+    assert picture.read_bytes().startswith(b"\x89PNG")
+
+
+def flowchart(s):
+    """The nodes that Ctrl and an arrow key will add show before the key is released."""
+    s.hands.key("r")
+    s.hands.drag((400, 400), (550, 480))
+    h = s.hands
+    h.press("ctrl")
+    h.key("ArrowRight")
+    time.sleep(0.3)
+    shown = s.shot("flowchart").ink(640, 380, 300, 130)
+    h.release("ctrl")
+    assert shown > 100, "nothing shown"
+    assert len(s.save(s.desktop.home / "flow.excalidraw")) == 3
+
+
+def web_page(d, start):
+    """An embedded page is live: a click in its middle activates it, and the next ones and the keys are its own."""
+    page = "<body style='margin:0;background:#d3f9d8'><input id=i autofocus style='position:absolute;left:20px;top:20px;width:200px' oninput=\"document.body.style.background='#ffd43b'\">"
+    embed = {"id": "page", "type": "iframe", "x": 0, "y": 0, "width": 600, "height": 400, "seed": 3, "version": 1, "versionNonce": 1, "roughness": 0, "strokeColor": "transparent",
+             "customData": {"generationData": {"status": "done", "html": page}}}
+    path = d.home / "page.excalidraw"
+    path.write_text(json.dumps({"type": "excalidraw", "version": 2, "source": "test", "elements": [embed], "appState": {}, "files": {}}))
+    s = start(path)
+    green, yellow = (211, 249, 216), (255, 212, 59)
+    d.wait_for(lambda: d.pixel(1000, 600) == green, "the page", 20)
+    s.shot("web-page")
+    s.hands.click(800, 500)
+    time.sleep(0.5)
+    s.hands.click(620, 332)
+    s.hands.type("abc")
+    d.wait_for(lambda: d.pixel(1000, 600) == yellow, "what typing in the page does")
+    s.shot("web-page-typed")
+    s.hands.key("Escape")
+    s.hands.click(300, 800)
+    assert [e["id"] for e in json.loads(path.read_text())["elements"]] == ["page"]
+    assert s.quit() == 0
 
 
 def everything(_, start):
@@ -203,5 +274,9 @@ if __name__ == "__main__":
     else:
         steps.run("drop from a GTK program", alone(drop_from_gtk))
     steps.run("cursors", alone(cursors))
+    steps.run("resize", alone(resize))
+    steps.run("export", alone(export))
+    steps.run("flowchart", alone(flowchart))
+    steps.run("web page", web_page)
     steps.run("context menu", alone(context_menu))
     steps.end()
