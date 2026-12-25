@@ -5,6 +5,7 @@
 Runs on a private desktop (see desktop.py). Says what each step came to, and fails when any did.
 """
 
+import hashlib
 import json
 import signal
 import sys
@@ -336,6 +337,31 @@ def old_drawings(d, start):
     assert first["id"] == "old" and second["strokeColor"] == "#e03131", (first["id"], second["strokeColor"])
 
 
+def old_unsaved_work(d, start):
+    """What the Cutboard before this one kept of a drawing that wasn't saved comes back, and its copy stays as it was."""
+    path = write(d.home / "plan.excalidraw", box("saved"))
+    name = lambda data: hashlib.sha256(data).hexdigest()
+    journal = d.home / "state/cutboard-native/recovery" / f"{name(str(path).encode())}.json"
+    journal.parent.mkdir(parents=True)
+    document = json.loads(path.read_text())
+    document["elements"].append(box("unsaved", 300))
+    disk = name(path.read_bytes())
+    journal.write_text(json.dumps({"version": 1, "filePath": str(path), "diskHash": disk, "savedHash": disk, "document": document, "updatedAt": 1}))
+    before = journal.read_bytes()
+    s = start(path)
+    s.path = path
+    d.wait_for(lambda: d.title() == "plan.excalidraw (unsaved) - Cutboard", "unsaved work of the old version")
+    s.shot("old-unsaved-work")
+    assert ids(path) == ["saved"]
+    assert [e["id"] for e in s.save()] == ["saved", "unsaved"]
+    assert journal.read_bytes() == before
+    assert s.quit() == 0
+    # It was brought over once: saving is not undone by the next start.
+    s = start(path)
+    assert d.title() == "plan.excalidraw - Cutboard", d.title()
+    assert s.quit() == 0
+
+
 def no_permission(d, start):
     """A file that can't be written: says so, keeps the work, and the file."""
     path = write(d.home / "locked/plan.excalidraw", box("a"))
@@ -407,7 +433,7 @@ def main():
     for name, do in [
         ("untitled keeps itself", keeps_itself), ("naming the untitled one", named), ("closing", closing), ("recovers", recovers),
         ("quits while saving", quits_while_saving), ("ended by the system", ended_by_system), ("conflict", conflict), ("changed outside", changed_outside), ("two windows", two_windows),
-        ("opens another", opens_other), ("commands", commands), ("agent without variables", agent_without_variables), ("centred", centred), ("links", links), ("settings", settings), ("old drawings", old_drawings),
+        ("opens another", opens_other), ("commands", commands), ("agent without variables", agent_without_variables), ("centred", centred), ("links", links), ("settings", settings), ("old drawings", old_drawings), ("unsaved work of the old version", old_unsaved_work),
         ("no permission", no_permission), ("unreadable", unreadable), ("picture with a scene", picture_with_scene), ("library", library), ("link of a library", library_link),
     ]:
         steps.run(name, do)
