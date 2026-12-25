@@ -12,7 +12,7 @@ import { flushSync } from "react-dom";
 
 import { CaptureUpdateAction } from "@excalidraw/history";
 
-import { fireEvent, GlobalTestState } from "../test-utils";
+import { act, fireEvent, GlobalTestState } from "../test-utils";
 import { codeOf, Recorder } from "./recorder";
 
 import type { AppState } from "../../types";
@@ -20,6 +20,7 @@ import type { AppState } from "../../types";
 const { h } = window;
 const out = process.env.REPLAY_OUT!;
 const suite = process.env.REPLAY_UPSTREAM!;
+const file = suite.split("/").at(-1);
 const only = process.env.REPLAY_CASE;
 
 /** Tools and settings that a host page forces on the editor, which this one does not have, and what React batches. */
@@ -30,7 +31,9 @@ const PATCHABLE = [
   "selectedElementIds", "previousSelectedElementIds", "selectedGroupIds", "editingGroupId", "croppingElementId", "editingFrame",
   "activeLockedId", "scrollX", "scrollY", "zoom", "gridSize", "gridStep", "gridModeEnabled", "objectsSnapModeEnabled",
   "viewModeEnabled", "zenModeEnabled", "penMode", "penDetected", "showHints", "theme", "boxSelectionMode", "inputDevice",
-  "bindingPreference", "currentItemRoundness", "currentItemBackgroundColor", "currentItemStrokeColor", "preferredSelectionTool",
+  "bindingPreference", "isBindingEnabled", "isMidpointSnappingEnabled", "currentItemArrowType", "currentItemStartArrowhead",
+  "currentItemEndArrowhead", "currentItemStrokeVariability", "currentItemStrokeWidthKey", "currentItemRoundness",
+  "currentItemBackgroundColor", "currentItemStrokeColor", "preferredSelectionTool",
   "width", "height", "offsetLeft", "offsetTop", "activeTool", "currentItemFontSize", "currentItemFontFamily", "currentItemTextAlign",
 ] as const satisfies readonly (keyof AppState)[];
 
@@ -163,15 +166,16 @@ const watchActions = () => {
   }) as typeof execute;
 };
 
-/** Plays a step with the event the test meant, or lets the event through where there is no step for it. */
-const played = (given: { [key: string]: unknown; do: string } | "action" | null, play: () => void) => {
+/** Plays a step with the events the test meant, or lets the event through where there is no step for it. */
+const played = (given: { [key: string]: unknown; do: string } | "action" | null, play: () => void | (() => void)[]) => {
   if (nested) return play();
   catchUp();
   const waited = Math.round(Math.max(...clocks().map((now, i) => now - before[i]!)));
   performed = null;
   nested++;
   try {
-    play();
+    const events = play();
+    for (const event of events ?? []) act(event);
   } finally {
     nested--;
   }
@@ -190,7 +194,7 @@ const original = { ...fireEvent };
 
 for (const [name, phase] of [["pointerDown", "down"], ["pointerMove", "move"], ["pointerUp", "up"], ["pointerCancel", "cancel"]] as const) {
   fireEvent[name] = ((target: Element, event: any = {}) => {
-    if (nested || !isCanvas(target)) return nested ? original[name](target, event) : played(null, () => original[name](target, event));
+    if (nested || !isCanvas(target)) return nested ? original[name](target, event) : played(null, () => { original[name](target, event); });
     const { clientX: x = 0, clientY: y = 0, pointerType, pointerId, button, buttons } = event;
     // The text area listens to presses beside it from the next frame on. Nobody is as quick as that.
     if (phase === "down" && recorder?.typing && recorder.typing !== areaListening) return true;
@@ -200,7 +204,7 @@ for (const [name, phase] of [["pointerDown", "down"], ["pointerMove", "move"], [
       ...(button > 0 && { button }), ...(pointerType && pointerType !== "mouse" && { device: pointerType }),
       ...(pointerId > 1 && { id: pointerId }), ...(buttons !== undefined && { buttons }), mods: modsOf(event),
     };
-    played({ do: phase, x, y, ...options }, () => (recorder ?? new Recorder()).pointerEvents(phase, x, y, options)());
+    played({ do: phase, x, y, ...options }, () => (recorder ?? new Recorder()).pointerEvents(phase, x, y, options));
     return true;
   }) as any;
 }
@@ -213,7 +217,7 @@ fireEvent.doubleClick = ((target: Element, event: any = {}) => {
   const { clientX: x = 0, clientY: y = 0 } = event;
   for (const phase of ["down", "up"] as const) {
     const options = { clicks: 2, mods: modsOf(event) };
-    played({ do: phase, x, y, ...options }, () => (recorder ?? new Recorder()).pointerEvents(phase, x, y, options)());
+    played({ do: phase, x, y, ...options }, () => (recorder ?? new Recorder()).pointerEvents(phase, x, y, options));
   }
   return true;
 }) as any;
@@ -266,6 +270,11 @@ fireEvent.blur = ((target: Element, event: any) => {
   played({ do: "away" }, () => { original.blur(target, event); });
   return true;
 }) as any;
+const { blur } = HTMLTextAreaElement.prototype;
+HTMLTextAreaElement.prototype.blur = function () {
+  if (nested || !isTyping(this)) return blur.call(this);
+  played({ do: "leave" }, () => { blur.call(this); });
+};
 fireEvent.focus = ((target: Element, event: any) => {
   if (nested || target as unknown !== window) return original.focus(target, event);
   played({ do: "back" }, () => { original.focus(target, event); });
@@ -298,6 +307,6 @@ await (suite.includes("Wysiwyg") ? import(`../../wysiwyg/${suite}.test.tsx`) : i
 
 afterEach(finish);
 afterAll(() => {
-  writeFileSync(`${out}/${suite}.json`, `${JSON.stringify(recorded)}\n`);
-  writeFileSync(`${out}/${suite}.missing.json`, JSON.stringify([...missing]));
+  writeFileSync(`${out}/${file}.json`, `${JSON.stringify(recorded)}\n`);
+  writeFileSync(`${out}/${file}.missing.json`, JSON.stringify([...missing]));
 });

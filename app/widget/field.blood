@@ -54,7 +54,7 @@ pub struct FieldStyle {
     pub placeholder: str = ""
     pub placeholder_ink: raster.Color = CLEAR
     pub size: f64 = 14.0
-    pub weight: Weight = .Regular
+    pub weight: typeface.Weight = .Regular
     pub line: f64 = 0.0
     pub spacing: f64 = 0.0
     pub family: u32 = 0
@@ -319,7 +319,9 @@ fn Ui.settle_fields(mut ui: Ui) {
 priv const SELECTED: raster.Color = raster.Color { r: 51, g: 103, b: 209, a: 255 }
 priv const BLINK: f64 = 500.0
 
-fn Ui.paint_field(mut ui: Ui, mut list: raster.List, i: u64, ink: raster.Color) {
+fn Ui.paint_field(
+    mut ui: Ui, mut list: raster.List, i: u64, ink: raster.Color, mut fonts: typeface.Fonts, mut images: raster.ImageStore
+) needs { std.tasks.Tasks } {
     let node = ui.nodes[i]
     let k = ui.field_of(node.id) ?? return
     let (area, start) = ui.field_area(i, k)
@@ -334,7 +336,7 @@ fn Ui.paint_field(mut ui: Ui, mut list: raster.List, i: u64, ink: raster.Color) 
         for n in 0..f.hint.len() {
             let free = area.x2 - area.x1 - f.hint[n].layout.width
             let x = area.x1 + (if free > 0.0 { ui.lead_in(node.flow.align, free, "") } else { 0.0 })
-            paint_line(mut list, f.hint[n].layout, set, x, ui.snap(start.y + n.to_f64() * set.line + up), hint_ink)
+            ui.paint_line(mut list, f.hint[n].layout, set, x, ui.snap(start.y + n.to_f64() * set.line + up), hint_ink, mut fonts, mut images)
         }
     } else {
         let (low, high) = if f.preedit is .Some(p) { (from + char_offset(p.text, p.cursor), from + char_offset(p.text, p.cursor + p.selected)) } else { f.range() }
@@ -343,7 +345,7 @@ fn Ui.paint_field(mut ui: Ui, mut list: raster.List, i: u64, ink: raster.Color) 
             let y = start.y + n.to_f64() * set.line
             if y > area.y2 || y + set.line < area.y1 { continue }
             let x = start.x + ui.line_lead(f, n, area.x2 - area.x1)
-            paint_line(mut list, line.layout, set, x, ui.snap(y + up), ink)
+            ui.paint_line(mut list, line.layout, set, x, ui.snap(y + up), ink, mut fonts, mut images)
             if is_focused && low < high && low <= line.to && high >= line.from {
                 let a = std.num.max(low, line.from) - line.from
                 let b = std.num.min(high, line.to) - line.from
@@ -351,7 +353,7 @@ fn Ui.paint_field(mut ui: Ui, mut list: raster.List, i: u64, ink: raster.Color) 
                     let r = ui.snapped(geo.Bounds { x1: x + part.0, y1: y, x2: x + part.1, y2: y + set.line })
                     list.fill_rect(r, SELECTED)
                     list.push_clip_rect(r)
-                    paint_line(mut list, line.layout, set, x, ui.snap(y + up), raster.Color.WHITE)
+                    ui.paint_line(mut list, line.layout, set, x, ui.snap(y + up), raster.Color.WHITE, mut fonts, mut images)
                     list.pop()
                 }
                 // The line break itself.

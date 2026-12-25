@@ -32,8 +32,9 @@ pub linear struct Editor {
     // the state of each tool, owned by the file of the same name
     pub text_tool: TextTool
     pub text_editor: TextEditor
-    pub linear_tool: LinearTool
+    pub freedraw: Freedraw
     pub flowchart: Flowchart
+    pub shape_switch: ShapeSwitch
     pub draw_shape: DrawShape
     pub ellipse_arc: EllipseArcTool
     pub bucket_fill: BucketFill
@@ -202,8 +203,9 @@ pub fn Editor.new(move scene: model.Scene, move state: model.AppState, move font
         pending_erasure: Set.new()
         text_tool: TextTool {}
         text_editor: TextEditor {}
-        linear_tool: LinearTool {}
-        flowchart: Flowchart {}
+        freedraw: Freedraw {}
+        flowchart: Flowchart.new()
+        shape_switch: ShapeSwitch {}
         draw_shape: DrawShape {}
         ellipse_arc: EllipseArcTool {}
         bucket_fill: BucketFill {}
@@ -263,6 +265,7 @@ pub fn Editor.tick(mut e: Editor, now: f64) -> Vec<Request> {
     }
     animate_viewport(mut e)
     animate_trails(mut e)
+    animate_draw_shape(mut e)
     settle(mut e)
     std.mem.take(mut e.requests)
 }
@@ -275,7 +278,7 @@ pub fn Editor.next_deadline(e: Editor) -> Option<f64> {
     next
 }
 
-pub fn Editor.is_animating(e: Editor) -> bool { e.viewport.is_animating() || e.trails.is_animating() }
+pub fn Editor.is_animating(e: Editor) -> bool { e.viewport.is_animating() || e.trails.is_animating() || e.draw_shape.is_drawing || !e.draw_shape.path.segs.is_empty() }
 
 /// Starts the timer over, as a debounced function does.
 pub fn Editor.set_timer(mut e: Editor, kind: TimerKind, after: f64) {
@@ -370,6 +373,7 @@ priv enum FollowUp {
 
 priv fn follow_ups(mut e: Editor) -> Vec<FollowUp> {
     let out: Vec<FollowUp> = []
+    follow_shape_switch(mut e)
     if e.seen.view_mode != e.state.view_mode_enabled {
         e.seen.view_mode = e.state.view_mode_enabled
         if e.state.view_mode_enabled { out.push(.EndInteraction) }

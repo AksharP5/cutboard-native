@@ -9,7 +9,10 @@ priv const PREVIEW_MAX_LENGTH: u64 = 5000
 /// Changes every text among the selection and its labels, and lays it out again.
 pub fn restyle_texts(mut e: Editor, update: model.ElementUpdate) {
     for i in e.styled_elements(true) {
-        if !(e.scene.elements[i].ty is .Text) { continue }
+        if !(e.scene.elements[i].ty is .Text) {
+            normalize_note(mut e, i)
+            continue
+        }
         e.update_element(i, update.clone())
         lay_out_text(mut e, i)
     }
@@ -41,7 +44,10 @@ pub fn change_font_size(mut e: Editor, change: FontSizeChange) -> ActionResult {
     let sizes: u64 = 0
     let before: Vec<(u64, model.Element)> = []
     for i in e.styled_elements(true) {
-        if !(e.scene.elements[i].ty is .Text) { continue }
+        if !(e.scene.elements[i].ty is .Text) {
+            normalize_note(mut e, i)
+            continue
+        }
         let old = e.scene.elements[i].clone()
         let size = change.of(model.get_base_font_size(old, e.scene))
         if sizes == 0 {
@@ -83,7 +89,8 @@ priv fn keep_text_in_place(mut e: Editor, i: u64, old: model.Element) {
 }
 
 pub fn change_font_family(mut e: Editor, move change: FontFamilyChange) -> ActionResult {
-    let FontFamilyChange { family, hovered, reset_all, reset_containers } = move change
+    let FontFamilyChange { family, hovered, reset_all, reset_containers, open_popup } = move change
+    if open_popup is .Some(popup) { e.state.open_popup = popup }
     if reset_all { return take_back_preview(mut e) }
     if family is .Some(picked) {
         restyle_texts(mut e, font_update(picked))
@@ -119,7 +126,10 @@ priv fn preview_font(mut e: Editor, family: model.FontFamily, resets_containers:
     let update = font_update(family)
     let changed: Vec<u64> = []
     for i in e.styled_elements(true) {
-        if !(e.scene.elements[i].ty is .Text) || e.scene.elements[i].font_family == family { continue }
+        if !(e.scene.elements[i].ty is .Text) || e.scene.elements[i].font_family == family {
+            normalize_note(mut e, i)
+            continue
+        }
         e.update_element(i, update.clone())
         changed.push(i)
         // Back to the size it had before, so that it does not keep that of the largest font tried.

@@ -1,7 +1,7 @@
 /** Deleting, duplicating, copying styles, grouping, selecting all, locking and frames, by their actions and keys. */
 import { API } from "../../helpers/api";
 import { labelled, moves, randomCases, randomScene, textAt } from "../random";
-import { arrow, inOrder, intoGroup, picked, zoo } from "../scenes";
+import { arrow, inOrder, intoGroup, KINDS, picked, styled, zoo } from "../scenes";
 
 import type { ExcalidrawElement } from "@excalidraw/element/types";
 import type { ActionName } from "../../../actions/types";
@@ -71,25 +71,6 @@ const duplicating: Case[] = [
   { name: "duplicate by key", setup: () => ({ elements: zoo(), state: { selectedElementIds: picked("box") } }), script: async r => { await r.press("d", { mods: "ctrl" }); await r.press("d", { mods: "ctrl" }); await r.press("Delete"); await r.press("Backspace"); } },
 ];
 
-const styled = () => inOrder([
-  API.createElement({ type: "rectangle", id: "from", x: 150, y: 150, width: 120, height: 80, strokeColor: "#e03131", backgroundColor: "#a5d8ff", fillStyle: "cross-hatch", strokeWidth: 4, strokeStyle: "dashed", roughness: 2, opacity: 60, roundness: { type: 3 } }),
-  API.createElement({ type: "rectangle", id: "to", x: 350, y: 150, width: 120, height: 80, groupIds: ["g"] }),
-  API.createElement({ type: "diamond", id: "round", x: 500, y: 150, width: 120, height: 80, groupIds: ["g"], strokeColor: "#2f9e44" }),
-  API.createElement({ type: "line", id: "line", x: 650, y: 150, width: 100, height: 80, points: [[0, 0], [100, 80]] as any }),
-  arrow("arrow", 800, 150, [[0, 0], [100, 80]], { startArrowhead: "bar", endArrowhead: "triangle", strokeStyle: "dotted" }),
-  arrow("arrow2", 950, 150, [[0, 0], [100, 80]], {}),
-  textAt("text", 150, 300, "some words", { fontSize: 28, strokeColor: "#1971c2", textAlign: "right" } as any),
-  textAt("text2", 400, 300, "others", {}),
-  ...labelled({ id: "box", type: "rectangle", x: 550, y: 300, width: 200, height: 100, strokeColor: "#f08c00", strokeWidth: 1 }, "In a box"),
-  ...labelled({ id: "box2", type: "ellipse", x: 800, y: 300, width: 200, height: 140 }, "Round"),
-  API.createElement({ type: "frame", id: "f", x: 150, y: 480, width: 200, height: 150 }),
-  API.createElement({ type: "frame", id: "f2", x: 450, y: 480, width: 200, height: 150 }),
-  API.createElement({ type: "stickynote", id: "note", x: 700, y: 480, width: 160, height: 160, baseHeight: 160, backgroundColor: "#b2f2bb", strokeColor: "#099268" } as any),
-  API.createElement({ type: "stickynote", id: "note2", x: 900, y: 480, width: 160, height: 160, baseHeight: 160 } as any),
-  API.createElement({ type: "freedraw", id: "pen", x: 1100, y: 480, width: 90, height: 60, points: [[0, 0], [20, 30], [60, 10], [90, 60]] as any, strokeWidth: 2 }),
-]);
-
-const KINDS = ["from", "to", "round", "line", "arrow", "arrow2", "text", "text2", "box", "box2", "f", "f2", "note", "note2", "pen", "box-label"];
 
 const styles: Case[] = KINDS.map((id): Case => ({
   name: `copy the styles of ${id}`,

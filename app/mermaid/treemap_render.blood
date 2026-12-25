@@ -1,0 +1,140 @@
+/// Draws a treemap. Port of Pele's `diagrams/treemap/render.ts`.
+namespace mermaid
+
+const TREEMAP_HEADER: f64 = 28.0
+const SHORT_HEADER: f64 = 18.0
+const HEADER_SIDE: f64 = 6.0
+const TREEMAP_LINE: f64 = 1.25
+
+struct TreemapDrawing { db: TreemapDb, look: Look, layout: TreemapLayout, format: NumberFormat, show_values: bool, left: f64, top: f64 }
+
+priv fn tooltip_part(raw: str) -> str { trim(esc(trim(decode_entities(raw)))) }
+
+/// Rounds the corners, of small boxes by at most a quarter of their shorter side.
+priv fn capped_corners(attrs: str, a: Area) -> str {
+    let cap = geo.js.min(a.width, a.height) / 4.0
+    let out = rounded(attrs)
+    if cap < 4.0 { rx("rx:var\\(--_r\\)").replace_first(out, "rx:min(var(--_r),${num(cap)}px)") } else { out }
+}
+
+/// The names of a box and of the sections around it that show none of their own.
+fn TreemapDrawing.tooltip(d: TreemapDrawing, b: TreemapBox, name: str, drawn: Option<str>) -> str {
+    let own = tooltip_part(d.db.nodes[b.node].name)
+    let full = own.clone()
+    let p = b.parent
+    while p != NONE && !d.layout.boxes[p].headed {
+        let section = tooltip_part(d.db.nodes[p].name)
+        if !section.is_empty() { full = if full.is_empty() { section } else { "$section › $full" } }
+        p = d.layout.boxes[p].parent
+    }
+    if full.is_empty() || full == own && drawn is .Some(text) && text == name { "" } else { "<title>$full</title>" }
+}
+
+fn TreemapDrawing.box_ink(d: TreemapDrawing, b: TreemapBox, style: ResolvedStyle) -> str { if sets_fill(style.shape) { ink_fill(style) } else { series_ink_fill(d.look.palette, b.series.to_i64()) } }
+
+priv fn weight_style(style: ResolvedStyle) -> u8 { (if style.bold { STYLE_BOLD } else { 0 }) | (if style.italic { STYLE_ITALIC } else { 0 }) }
+
+fn TreemapDrawing.section(d: TreemapDrawing, b: TreemapBox) -> str needs { Widths } {
+    let node = d.db.nodes[b.node]
+    let style = resolve_style(node.styles)
+    let color = series_color(b.series.to_i64())
+    let a = b.area
+    let x = d.left + a.x
+    let y = d.top + a.y
+    let name = trim(decode_entities(node.name))
+    let small = geo.js.round(d.look.size * 0.875)
+    let tiny = geo.js.round(d.look.size * 0.75)
+    let text = ""
+    let drawn: Option<str> = .None
+    if b.headed {
+        let value = if d.show_values { d.format.show(b.value) } else { "" }
+        let ink = d.box_ink(b, style)
+        let short = b.header < TREEMAP_HEADER
+        let label_size = style.font_size ?? (if short { tiny } else { small })
+        let value_size = style.font_size ?? tiny
+        let room = a.width - 2.0 * HEADER_SIDE - 4.0
+        let value_width = if value.is_empty() { 0.0 } else { text_width(value, value_size, weight_style(style), d.look.face) }
+        let with_value = !short && value_width > 0.0 && room - value_width - 12.0 >= 3.0 * label_size
+        let baseline = y + b.header / 2.0 + 1.0
+        if label_size * TREEMAP_LINE < b.header {
+            if fit_text(name, if with_value { room - value_width - 12.0 } else { room }, label_size, label_size, d.look.face, weight_style(style) | STYLE_BOLD) is .Some(label) {
+                let own = if short { " font-size=\"${number_text(label_size)}\"" } else { "" }
+                text.push("<text x=\"${num(x + HEADER_SIDE + 2.0)}\" y=\"${num(baseline + label_size * 0.35)}\" font-weight=\"var(--_hw)\"$own$ink${style.text}>${esc(label.text)}</text>")
+                drawn = .Some(label.text.clone())
+            }
+        }
+        if with_value && value_size * TREEMAP_LINE <= TREEMAP_HEADER {
+            let paint = if ink.is_empty() { " fill=\"var(--_m)\"" } else { ink[..] }
+            text.push("<text class=\"pele-value\" x=\"${num(x + a.width - HEADER_SIDE - 2.0)}\" y=\"${num(baseline + value_size * 0.35)}\" font-size=\"${number_text(tiny)}\" text-anchor=\"end\"$paint${style.text}>${esc(value)}</text>")
+        }
+    }
+    let box = "<rect x=\"${num(x)}\" y=\"${num(y)}\" width=\"${num(a.width)}\" height=\"${num(a.height)}\""
+    // A section is a tint of its color, unless a class gives it a fill. One without a header draws no box.
+    let tint = if rx("[\";]fill:").test(style.shape) { "" } else { " fill-opacity=\"0.12\"" }
+    let shape = if b.headed { "$box fill=\"$color\"${capped_corners("$tint stroke=\"$color\"${style.shape}", a)}/>" } else { "$box fill=\"none\"/>" }
+    "<g class=\"pele-node pele-section${class_names(node.class_name)}\" data-id=\"${esc_text(node.name)}\">${d.tooltip(b, name, drawn)}$shape$text</g>"
+}
+
+fn TreemapDrawing.leaf(d: TreemapDrawing, b: TreemapBox) -> str needs { Widths } {
+    let node = d.db.nodes[b.node]
+    let style = resolve_style(node.styles)
+    let a = b.area
+    let x = d.left + a.x
+    let y = d.top + a.y
+    let name = trim(decode_entities(node.name))
+    let value = if d.show_values { d.format.show(b.value) } else { "" }
+    let ink = d.box_ink(b, style)
+    let least = geo.js.round(d.look.size * 0.5625)
+    let room = a.width - 8.0
+    // A size that a style sets wins over the attribute, so the text is cut short and doesn't shrink.
+    let smallest = style.font_size ?? least
+    let tallest = if style.font_size is .Some(fixed) { if fixed * TREEMAP_LINE <= a.height - 4.0 { fixed } else { 0.0 } } else { geo.js.min(d.look.size, std.f64.floor((a.height - 4.0) / TREEMAP_LINE)) }
+    let fitted: Option<Fitted> = if tallest >= smallest { fit_text(name, room, tallest, smallest, d.look.face, weight_style(style)) } else { .None }
+    let text = ""
+    let drawn: Option<str> = .None
+    if fitted is .Some(label) {
+        drawn = .Some(label.text.clone())
+        let cx = num(x + a.width / 2.0)
+        let cy = y + a.height / 2.0
+        let value_size = style.font_size ?? geo.js.max(least, geo.js.round(label.size * 0.8))
+        let lines = (label.size + value_size) * TREEMAP_LINE
+        let own = " font-size=\"${num(label.size)}\"$ink${style.text}>${esc(label.text)}</text>"
+        if !value.is_empty() && lines <= a.height - 4.0 && text_width(value, value_size, weight_style(style), d.look.face) <= room {
+            let first = cy - lines / 2.0 + label.size * TREEMAP_LINE / 2.0
+            let second = cy + lines / 2.0 - value_size * TREEMAP_LINE / 2.0
+            text = "<text x=\"$cx\" y=\"${num(first + label.size * 0.35)}\"$own<text class=\"pele-value\" x=\"$cx\" y=\"${num(second + value_size * 0.35)}\" font-size=\"${num(value_size)}\"$ink${style.text}>${esc(value)}</text>"
+        } else {
+            text = "<text x=\"$cx\" y=\"${num(cy + label.size * 0.35)}\"$own"
+        }
+    }
+    let box = "<rect x=\"${num(x)}\" y=\"${num(y)}\" width=\"${num(a.width)}\" height=\"${num(a.height)}\" fill=\"${series_color(b.series.to_i64())}\"${capped_corners(style.shape, a)}/>"
+    "<g class=\"pele-node pele-leaf${class_names(node.class_name)}\" data-id=\"${esc_text(node.name)}\">${d.tooltip(b, name, drawn)}$box$text</g>"
+}
+
+fn render_treemap(db: TreemapDb, config: Conf, look: Look) -> Drawing needs { Widths } {
+    let conf = config.get("treemap")
+    let pad = bounded_setting(conf, "diagramPadding", 8.0, 0.0, 2000.0)
+    let width = geo.js.round(bounded_setting(conf, "nodeWidth", 64.0, 1.0, 400.0) * 10.0)
+    let height = geo.js.round(bounded_setting(conf, "nodeHeight", 40.0, 1.0, 400.0) * 10.0)
+    let leaves: f64 = 0.0
+    for n in db.nodes { if n.leaf && std.f64.is_finite(n.value) && n.value > 0.0 { leaves += 1.0 } }
+    // Gaps and insets shrink with the average area of a leaf.
+    let crowd = geo.js.min(1.0, geo.js.max(0.0, std.f64.log10(width * height / geo.js.max(1.0, leaves) / 800.0)))
+    let insets = TreemapInsets { gap: bounded_setting(conf, "padding", geo.js.round(2.0 + 2.0 * crowd), 0.0, 200.0), header: TREEMAP_HEADER, short: SHORT_HEADER, side: geo.js.round(3.0 + 3.0 * crowd) }
+    let title = title_label(db.heading.title, look.face, look.size, 4000.0)
+    let title_height = if title.height > 0.0 { title.height + 8.0 } else { 0.0 }
+    let d = TreemapDrawing {
+        db: db.clone(), look: look.clone(), layout: layout_treemap(db.nodes, width, height, insets), format: NumberFormat.of(conf.get("valueFormat").text() ?? ",")
+        show_values: !conf.get("showValues").is_false(), left: pad + geo.js.max(0.0, (title.width - width) / 2.0), top: pad + title_height
+    }
+    let sections = ""
+    let leaf_boxes = ""
+    for k in d.layout.placed { if db.nodes[k].leaf { leaf_boxes.push(d.leaf(d.layout.boxes[k])) } else { sections.push(d.section(d.layout.boxes[k])) } }
+    let total_w = std.f64.ceil(geo.js.max(width, title.width) + 2.0 * pad)
+    let total_h = std.f64.ceil(height + title_height + 2.0 * pad)
+    let content = cat([
+        label_svg(title, total_w / 2.0, pad + title.height / 2.0, " class=\"pele-title\" font-weight=\"var(--_tw)\""), group_svg("class=\"pele-sections\" font-size=\"${number_text(geo.js.round(look.size * 0.875))}\"", sections)
+        group_svg("class=\"pele-leaves\" text-anchor=\"middle\" fill=\"var(--_bg)\"", leaf_boxes)
+    ])
+    svg_document("treemap", total_w, total_h, look, db.heading.acc, content)
+}

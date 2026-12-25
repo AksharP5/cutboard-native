@@ -1,0 +1,267 @@
+/// Editing the selected line: its points, midpoints, segments and focus points. Port of what `App.tsx` does with
+/// `LinearElementEditor`, whose own work is in `shape`. The line is `state.selected_linear_element`, and all of its
+/// points show while `is_editing`.
+namespace editor
+
+/// What a press on the selected line did (`LinearElementEditor.handlePointerDown` and the focus point after it).
+pub struct LinearPress {
+    /// A point, a midpoint or the label of the line was hit: the press is about the line.
+    pub hit_element: Option<str> = .None
+    pub hit_bound_text: bool = false
+    /// Nothing else happens: a point was added or a focus point grabbed. The value is what the caller returns.
+    pub done: Option<bool> = .None
+}
+
+/// Where the selected line is in the scene.
+pub fn Editor.selected_line(e: Editor) -> Option<u64> {
+    if e.state.selected_linear_element is .Some(line) { shape.editor_element(line, e.scene) } else { .None }
+}
+
+/// A press with the selection tool while a line is selected.
+pub fn linear_editor_pointer_down(mut e: Editor, mut p: Press, event: Pointer) -> LinearPress {
+    let out = LinearPress {}
+    let .Some(before) = e.state.selected_linear_element.clone() else { return out }
+    let .Some(i) = e.selected_line() else { return out }
+    let is_grabbable = is_arrow_text_grabbable(mut e, i, p.origin)
+    let pressed = shape.handle_linear_pointer_down(mut e.scene, mut e.state, pointer_input(p.origin, event.mods), is_grabbable)
+    if pressed.captures { e.store.schedule_capture() }
+    out.hit_bound_text = pressed.hit_bound_text
+    if pressed.hit_element { out.hit_element = .Some(before.element_id.clone()) }
+    if pressed.did_add_point {
+        out.done = .Some(true)
+        return out
+    }
+    let x = e.scene.elements[i]
+    if !(x.ty is .Arrow) { return out }
+    if shape.get_focus_point_at(x, p.origin, e.scene, e.state) is .Some(grabbed) {
+        // The handle inside of a shape that says what the arrow aims at. What else was hit no longer counts.
+        before.hovered_focus_point_binding = .Some(grabbed.end)
+        before.dragged_focus_point_binding = .Some(grabbed.end)
+        before.pointer_offset = p.origin.sub(grabbed.focus)
+        before.initial_state.arrow_other_endpoint_initial_binding = if grabbed.end is .Start { x.end_binding.clone() } else { x.start_binding.clone() }
+        e.state.selected_linear_element = .Some(move before)
+        out.done = .Some(false)
+    }
+    out
+}
+
+/// `handleHoverSelectedLinearElement`: highlights the handle under the pointer and sets the cursor. What it promises is
+/// what a press would do.
+pub fn hover_selected_linear_element(mut e: Editor, pointer: geo.Point) {
+    let .Some(i) = e.selected_line() else { return }
+    if e.state.editing_text_element.is_some() { return }
+    let .Some(line) = std.mem.take(mut e.state.selected_linear_element) else { return }
+    let x = e.scene.elements[i]
+    let point = shape.get_point_index_under_cursor(x, pointer, e.state.zoom)
+    let is_on_handle = if point is .Some(k) { shape.is_point_handle(x, k) } else { false }
+    let middle: Option<geo.Point> = if is_on_handle { .None } else {
+        shape.get_segment_midpoint_hit_coords(line, pointer, e.scene, line.is_editing, e.state.zoom)
+    }
+    line.hover_point_index = point
+    line.segment_mid_point_hovered_coords = middle
+    let is_free = !x.is_elbow_arrow() || (x.start_binding.is_none() && x.end_binding.is_none())
+    e.state.selected_linear_element = .Some(move line)
+
+    if is_on_handle || middle.is_some() {
+        e.set_cursor(.Pointer)
+    } else if is_arrow_text_grabbable(mut e, i, pointer) {
+        e.set_cursor(.Grab)
+    } else if is_free && (!(e.state.active_tool.ty is .Lasso) || e.state.selected_element_ids.len() > 0) && e.hit_element(pointer, i) {
+        e.set_cursor(.Move)
+    }
+
+    let focus: Option<model.ArrowEnd> = .None
+    if shape.get_focus_point_at(e.scene.elements[i], pointer, e.scene, e.state) is .Some(hit) { focus = .Some(hit.end) }
+    if focus.is_some() { e.set_cursor(.Pointer) }
+    if std.mem.take(mut e.state.selected_linear_element) is .Some(now) {
+        if now.hovered_focus_point_binding != focus {
+            now.is_dragging = false
+            now.hovered_focus_point_binding = focus
+        }
+        e.state.selected_linear_element = .Some(move now)
+    }
+}
+
+/// The segment of an elbow arrow that is dragged. Comes before everything else a drag may do.
+pub fn drag_fixed_segment(mut e: Editor, mut p: Press, pointer: geo.Point, event: Pointer) -> bool {
+    let .Some(line) = e.state.selected_linear_element else { return false }
+    let grabbed = line.initial_state.segment_midpoint
+    if !line.elbowed || (grabbed.index.is_none() && grabbed.value.is_none()) { return false }
+    let at = e.grid_point(pointer, event.mods)
+    let index = grabbed.index
+    if index.is_none() {
+        // The segment was gone when it was pressed on: another one may be there now.
+        if std.mem.take(mut e.state.selected_linear_element) is .Some(now) {
+            let hovered = std.mem.take(mut now.segment_mid_point_hovered_coords)
+            let is_editing = now.is_editing
+            if shape.editor_element(now, e.scene) is .Some(i) {
+                if shape.get_segment_midpoint_hit_coords(now, at, e.scene, is_editing, e.state.zoom) is .Some(m) {
+                    index = shape.get_segment_mid_point_index(e.scene.elements[i], m, e.scene, is_editing, e.state.zoom)
+                }
+            }
+            now.segment_mid_point_hovered_coords = hovered
+            e.state.selected_linear_element = .Some(move now)
+        }
+    }
+    if std.mem.take(mut e.state.selected_linear_element) is .Some(now) {
+        if index is .Some(k) { let _ = shape.move_fixed_segment(mut e.scene, mut now, k, at) }
+        now.is_dragging = true
+        e.state.selected_linear_element = .Some(move now)
+    }
+    true
+}
+
+/// Points, midpoints and focus points of the selected line that are dragged. `true` when one is.
+pub fn drag_linear_editor(mut e: Editor, mut p: Press, pointer: geo.Point, event: Pointer) -> bool {
+    let .Some(line) = e.state.selected_linear_element else { return false }
+    let middle = line.initial_state.segment_midpoint
+    let clicked = line.initial_state.last_clicked_point
+    if line.dragged_focus_point_binding.is_some() {
+        shape.handle_focus_point_drag(mut e.scene, e.state, pointer, event.mods.alt)
+        if std.mem.take(mut e.state.selected_linear_element) is .Some(now) {
+            now.is_dragging = false
+            now.selected_points_indices = .Some([])
+            now.initial_state.last_clicked_point = .None
+            e.state.selected_linear_element = .Some(move now)
+        }
+        return true
+    }
+    if maybe_drag_arrow_label(mut e, mut p, pointer) { return true }
+    if shape.should_add_midpoint(e.scene, e.state, pointer) {
+        if !shape.add_midpoint(mut e.scene, mut e.state, pointer, !event.mods.command()) { return true }
+        if std.mem.take(mut e.state.selected_linear_element) is .Some(now) {
+            now.segment_mid_point_hovered_coords = .None
+            now.is_dragging = true
+            e.state.selected_linear_element = .Some(move now)
+        }
+        return true
+    }
+    if middle.value.is_some() && !middle.added { return true }
+    if clicked.is_none() || e.selected_line().is_none() { return false }
+    let labels: Vec<u64> = []
+    if !shape.handle_point_dragging(mut e.scene, mut e.state, pointer_input(pointer, event.mods), mut labels) { return false }
+    shape.wrap_arrow_labels(mut e.scene, labels, mut e.fonts)
+    p.last_coords = pointer
+    p.drag.has_occurred = true
+    true
+}
+
+/// `LinearElementEditor.handleBoxSelection`: selects the points of the edited line inside the box.
+pub fn box_select_points(mut e: Editor, event: Pointer) { let _ = shape.handle_box_selection(e.scene, mut e.state, event.mods.shift) }
+
+/// The release, for the selected line: closes loops, binds ends, ends drags. `true` when it was finished.
+pub fn linear_editor_pointer_up(mut e: Editor, mut p: Press, event: Pointer) -> bool {
+    let .Some(line) = e.state.selected_linear_element else { return false }
+    let is_editing = line.is_editing
+    let is_dragging = line.is_dragging
+    let is_elbow = line.elbowed
+    let holds_focus = line.dragged_focus_point_binding.is_some()
+    let is_hit = is_id(p.hit.element, line.element_id)
+    let is_placing = e.state.new_element.is_some() && (if e.find(e.state.multi_element) is .Some(i) { e.scene.elements[i].is_linear() } else { false })
+    // Placing goes on from the line as it was before the release, even when that finished it.
+    let placed: Option<model.LinearElementEditor> = if is_placing { .Some(line.clone()) } else { .None }
+    let at = e.state.to_scene(event.x, event.y)
+    if is_editing && e.state.new_element.is_none() && !holds_focus {
+        if !p.box_selected && !is_hit {
+            let _ = perform(mut e, .Finalize(FinalizeInput {}), .Api)
+            return true
+        }
+        // Finishing would leave the editor, so it goes on from what the release made of it.
+        let now = line.clone()
+        shape.handle_linear_pointer_up(mut e.scene, mut now, event.mods.shift, e.state.zoom)
+        finalize_at(mut e, event, at, p.hit.arrow_label)
+        e.state.selected_linear_element = .Some(move now)
+        e.state.suggested_binding = .None
+        return true
+    }
+
+    // Segments that ended up on one line become one.
+    if is_elbow { if e.selected_line() is .Some(i) { let _ = shape.renormalize_elbow_arrow(mut e.scene, i) } }
+    if holds_focus {
+        if std.mem.take(mut e.state.selected_linear_element) is .Some(now) {
+            shape.handle_focus_point_pointer_up(mut e.scene, mut now)
+            now.dragged_focus_point_binding = .None
+            now.initial_state.arrow_other_endpoint_initial_binding = .None
+            e.state.selected_linear_element = .Some(move now)
+        }
+    } else if !is_hit {
+        // The handles of a line do not show while more than the line is selected.
+        if e.selection().len() > 1 { e.state.selected_linear_element = .None }
+    } else if is_dragging {
+        finalize_at(mut e, event, at, p.hit.arrow_label)
+    }
+    let is_finished = !holds_focus && is_hit && is_dragging
+    if placed is .Some(now) {
+        if e.scene.position(now.element_id) is .Some(i) {
+            let points = e.scene.elements[i].points
+            now.last_committed_point = .Some(points[points.len() - 1])
+            e.state.selected_linear_element = .Some(move now)
+        }
+    }
+    is_finished
+}
+
+/// The last point of the line that is drawn click by click.
+priv fn Editor.last_placed_point(e: Editor) -> Option<geo.Point> {
+    let i = e.find(e.state.multi_element)?
+    let points = e.scene.elements[i].points
+    if points.len() > 0 { .Some(points[points.len() - 1]) } else { .None }
+}
+
+/// Tells two points apart, and is too little to matter for anything else.
+priv const LOOSE: f64 = 1e-10
+
+/// `maybeHandleArrowPointlikeDrag`: a modifier changed under a still pointer while an end is placed or dragged.
+pub fn linear_modifiers_changed(mut e: Editor, mods: Mods) {
+    let .Some(at) = e.pointers.coords else { return }
+    if e.state.selected_linear_element.is_none() { return }
+    let labels: Vec<u64> = []
+    let placed = e.last_placed_point()
+    let _ = shape.maybe_handle_arrow_pointlike_drag(mut e.scene, mut e.state, pointer_input(at, mods), mut labels)
+    // Upstream knows the last placed point by its object, and this gave it a new one: from here on the point counts as
+    // not placed yet, even where it ends up in the same spot.
+    if placed != e.last_placed_point() {
+        if std.mem.take(mut e.state.selected_linear_element) is .Some(line) {
+            if line.last_committed_point is .Some(p) { line.last_committed_point = .Some(geo.pt(p.x + LOOSE, p.y)) }
+            e.state.selected_linear_element = .Some(move line)
+        }
+    }
+    shape.wrap_arrow_labels(mut e.scene, labels, mut e.fonts)
+}
+
+/// A double click on the selected line edits its points, or lets go of the segment of an elbow arrow that it hit. `true`
+/// when nothing else should happen.
+pub fn linear_double_click(mut e: Editor, event: Pointer, pointer: geo.Point) -> bool {
+    let selected = e.selection()
+    let i = selected[0]
+    let x = e.scene.elements[i]
+    let is_edited = if e.state.selected_linear_element is .Some(line) { line.is_editing && line.element_id == x.id } else { false }
+    let is_line = x.ty is .Line
+    if !is_edited && (is_line || (event.mods.command() && !x.is_elbow_arrow())) {
+        let _ = perform(mut e, .Do(.ToggleLinearEditor), .Api)
+        return true
+    }
+    if e.state.selected_linear_element.is_some() && x.is_elbow_arrow() { return release_segment(mut e, i, pointer) }
+    is_edited && is_line
+}
+
+priv fn release_segment(mut e: Editor, i: u64, pointer: geo.Point) -> bool {
+    let .Some(line) = std.mem.take(mut e.state.selected_linear_element) else { return false }
+    let is_editing = line.is_editing
+    let zoom = e.state.zoom
+    let hit = shape.get_segment_midpoint_hit_coords(line, pointer, e.scene, is_editing, zoom)
+    let index: Option<u64> = if hit is .Some(m) { shape.get_segment_mid_point_index(e.scene.elements[i], m, e.scene, is_editing, zoom) } else { .None }
+    let .Some(k) = index else {
+        e.state.selected_linear_element = .Some(move line)
+        return false
+    }
+    e.store.schedule_capture()
+    let _ = shape.delete_fixed_segment(mut e.scene, i, k)
+    line.segment_mid_point_hovered_coords = .None
+    let next = shape.get_segment_midpoint_hit_coords(line, pointer, e.scene, is_editing, zoom)
+    let next_index: Option<u64> = if next is .Some(m) { shape.get_segment_mid_point_index(e.scene.elements[i], m, e.scene, is_editing, zoom) } else { .None }
+    line.initial_state.segment_midpoint = model.SegmentMidpoint { value: hit, index: next_index }
+    line.segment_mid_point_hovered_coords = next
+    e.state.selected_linear_element = .Some(move line)
+    true
+}

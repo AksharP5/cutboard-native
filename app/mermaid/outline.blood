@@ -1,0 +1,227 @@
+/// The indented outline that mindmaps and kanban boards share. Port of Pele's `diagrams/common/outline.ts`. Kanban adds `@{ ... }` data after a
+/// node and keeps `@` out of node ids.
+namespace mermaid
+
+/// `level` is the length of its indentation, and `shape` the one its delimiters ask for: empty for none.
+struct OutlineNode { level: i64, id: str, text: str, shape: str, data: Option<str> = .None }
+
+/// A node, or what a line of its own says about the node before it.
+enum OutlineItem { Node(OutlineNode), Icon(str), Class(str) }
+
+/// The items up to a mistake in the text, if there is one. What the items say can be wrong too, and that comes first.
+struct Outline { items: Vec<OutlineItem> = [], fault: Option<Fault> = .None }
+
+/// Any opening delimiter pairs with any closing one, as in Mermaid.
+priv fn outline_shape(start: str, end: str) -> str {
+    match start {
+        "[" => "rect"
+        "(" => if end == ")" { "rounded" } else { "cloud" }
+        "((" => "circle"
+        ")" => "cloud"
+        "))" => "bang"
+        "{{" => "hex"
+        _ => ""
+    }
+}
+
+fn MarkScan.emit_into(mut l: MarkScan, name: str, end: u64, state: str) {
+    l.emit(name, end)
+    l.state = state[..].clone()
+}
+
+fn MarkScan.skip_into(mut l: MarkScan, len: u64, state: str) {
+    l.p += len
+    l.state = state[..].clone()
+}
+
+/// White space: a line break alone, all up to the last break, or the indentation of what follows.
+fn MarkScan.outline_space(mut l: MarkScan, w: u64) {
+    if index_or_end(l.src, "\n", l.p) >= w {
+        l.emit("SPACELIST", w)
+        return
+    }
+    let e = last_index_of(l.src, "\n", w - 1)
+    if e > l.p.to_i64() { l.emit("SPACELINE", e.to_u64() + 1) } else { l.emit("NL", l.p + 1) }
+}
+
+/// False when the text has something here that no rule takes.
+fn MarkScan.outline_token(mut l: MarkScan, keyword: str) -> bool {
+    let c = l.byte()
+    let d = l.byte(1)
+    let kanban = keyword == "kanban"
+    let w = skip_space(l.src, l.p)
+    if kanban && c == '@' && d == '{' {
+        l.out.push(Mark { name: "SHAPE_DATA", text: "", start: l.p })
+        l.skip_into(2, "data")
+    } else if at(l.src, w) == '%' && at(l.src, w + 1) == '%' {
+        l.emit("SPACELINE", rx(".+").end_at(l.src, w).to_u64())
+    } else if w > l.p {
+        l.outline_space(w)
+    } else if l.sees_word(keyword) && !is_word(l.byte(keyword.len())) {
+        l.emit(std.text.upper(keyword), l.p + keyword.len())
+    } else if c == ':' && d == ':' && l.byte(2) == ':' {
+        l.skip_into(3, "class")
+    } else if c == ':' && d == ':' && word_at(l.src, "icon", l.p + 2) && l.byte(6) == '(' {
+        l.skip_into(7, "icon")
+    } else if c == '-' && d == ')' || c == '(' && d is '-' | '(' || c is ')' | '{' && d == c {
+        l.emit_into("NODE_DSTART", l.p + 2, "node")
+    } else if c is ')' | '(' | '[' {
+        l.emit_into("NODE_DSTART", l.p + 1, "node")
+    } else {
+        let e = l.past(if kanban { "[^(\\[\\n){}@]+" } else { "[^(\\[\\n){}]+" })
+        if e == 0 { return false }
+        l.emit("NODE_ID", e)
+    }
+    true
+}
+
+fn MarkScan.outline_node_token(mut l: MarkScan) {
+    let c = l.byte()
+    let d = l.byte(1)
+    if c == '"' {
+        if d == '`' { l.skip_into(2, "markdown") } else { l.skip_into(1, "string") }
+    } else if c is ')' | '(' {
+        l.emit_into("NODE_DEND", if d == c || c == '(' && d == '-' { l.p + 2 } else { l.p + 1 }, "")
+    } else if c == ']' {
+        l.emit_into("NODE_DEND", l.p + 1, "")
+    } else if c == '}' && d == '}' || c == '-' && d == ')' {
+        l.emit_into("NODE_DEND", l.p + 2, "")
+    } else {
+        // A lone closing brace takes the rest of its line as text.
+        l.emit("NODE_DESCR", l.past(if c == '}' { ".+" } else { "[^)\\](}]+" }))
+    }
+}
+
+fn MarkScan.outline_text_token(mut l: MarkScan) -> bool {
+    let c = l.byte()
+    match l.state {
+        "node" => l.outline_node_token()
+        "string" => if c == '"' { l.skip_into(1, "node") } else { l.emit_until("NODE_DESCR", "\"") }
+        "markdown" => {
+            if c == '`' && l.byte(1) == '"' {
+                l.skip_into(2, "node")
+            } else {
+                let e = l.past("[^`\"]+")
+                if e == 0 { return false }
+                l.emit("NODE_DESCR", e)
+            }
+        }
+        "class" => {
+            let e = l.past(".+")
+            if e > 0 {
+                l.emit_into("CLASS", e, "")
+            } else if c == '\n' {
+                l.skip_into(1, "")
+            } else {
+                return false
+            }
+        }
+        "icon" => if c == ')' { l.skip_into(1, "") } else { l.emit_until("ICON", ")") }
+        "data" => {
+            if c == '"' {
+                l.emit_into("SHAPE_DATA", l.p + 1, "data string")
+            } else if c == '}' {
+                l.skip_into(1, "")
+            } else {
+                let e = l.past("[^}^\"]+")
+                if e == 0 { return false }
+                l.emit("SHAPE_DATA", e)
+            }
+        }
+        _ => {
+            if c == '"' {
+                l.emit_into("SHAPE_DATA", l.p + 1, "data")
+            } else {
+                let e = index_or_end(l.src, "\"", l.p)
+                l.out.push(Mark { name: "SHAPE_DATA", text: rx("\\n\\s*").replace_all(l.src[l.p..e], "<br/>"), start: l.p })
+                l.p = e
+            }
+        }
+    }
+    true
+}
+
+priv fn tokenize_outline(src: str, keyword: str) -> Vec<Mark> {
+    let l = MarkScan.of(src)
+    while !l.done() {
+        let known = if l.state.is_empty() { l.outline_token(keyword) } else { l.outline_text_token() }
+        if known { continue }
+        l.out.push(Mark { name: "", text: "", start: l.p })
+        return l.out.clone()
+    }
+    if l.state.is_empty() { l.emit("EOF", l.p) }
+    l.emit("1", l.p)
+    l.out.clone()
+}
+
+const LINE_STOP: str = "'SPACELINE', 'NL', 'EOF'"
+
+fn MarkReader.line_stops(r: MarkReader) -> bool { r.name() is "SPACELINE" | "NL" | "EOF" }
+
+/// A node after its indentation.
+fn MarkReader.outline_node(mut r: MarkReader, level: i64, kanban: bool) -> OutlineNode fails { Fault } {
+    let data = if kanban { ", 'SHAPE_DATA'" } else { "" }
+    let named = r.sees("NODE_ID")
+    let id = if named { r.next() } else { "" }
+    let node = OutlineNode { level, id: id.clone(), text: id, shape: "" }
+    if r.sees("NODE_DSTART") {
+        let start = r.next()
+        node.text = r.take("NODE_DESCR")?
+        let end = r.take("NODE_DEND")?
+        if !named { node.id = node.text.clone() }
+        if !r.line_stops() && !r.sees("SHAPE_DATA") { fail r.wrong("$LINE_STOP$data") }
+        node.shape = outline_shape(start, end)
+    } else if !r.line_stops() && !r.sees("SHAPE_DATA") {
+        fail r.wrong("$LINE_STOP, 'NODE_DSTART'$data")
+    }
+    if r.sees("SHAPE_DATA") {
+        let text = ""
+        while r.sees("SHAPE_DATA") { text.push(r.next()) }
+        if !r.line_stops() { fail r.wrong("$LINE_STOP$data") }
+        node.data = .Some(text)
+    }
+    node
+}
+
+fn MarkReader.outline_items(mut r: MarkReader, keyword: str, mut items: Vec<OutlineItem>) fails { Fault } {
+    let name = std.text.upper(keyword)
+    if r.eat("SPACELINE") {
+        while r.name() is "SPACELINE" | "NL" { r.i += 1 }
+        if !r.sees(name) { fail r.wrong("'SPACELINE', 'NL', '$name'") }
+    } else if !r.sees(name) {
+        fail r.wrong("'SPACELINE', '$name'")
+    }
+    r.i += 1
+    let first = if r.eat("NL") { "'SPACELINE'" } else { "'SPACELINE', 'NL'" }
+    while true {
+        let indented = r.sees("SPACELIST")
+        let level = if indented { units(r.next()).to_i64() } else { 0 }
+        if r.name() is "NODE_ID" | "NODE_DSTART" {
+            items.push(.Node(r.outline_node(level, keyword == "kanban")?))
+        } else if r.name() is "ICON" | "CLASS" {
+            let icon = r.sees("ICON")
+            let text = r.next()
+            if !r.line_stops() { fail r.wrong(LINE_STOP) }
+            items.push(if icon { .Icon(text) } else { .Class(text) })
+        } else if indented {
+            if !r.line_stops() { fail r.wrong("$LINE_STOP, 'ICON', 'CLASS', 'NODE_DSTART', 'NODE_ID'") }
+        } else if r.eat("SPACELINE") {
+            if !r.line_stops() { fail r.wrong(LINE_STOP) }
+        } else {
+            fail r.wrong("$first, 'SPACELIST', 'ICON', 'CLASS', 'NODE_DSTART', 'NODE_ID'")
+        }
+        r.i += 1
+        while r.name() is "NL" | "EOF" { r.i += 1 }
+        if r.sees("1") { return }
+        if !(r.name() is "SPACELINE" | "SPACELIST" | "ICON" | "CLASS" | "NODE_DSTART" | "NODE_ID") { fail r.wrong("$LINE_STOP, 'SPACELIST', 'ICON', 'CLASS', 'NODE_DSTART', 'NODE_ID'") }
+    }
+}
+
+/// Reads a `mindmap` or a `kanban`, whichever the keyword is.
+fn parse_outline(source: str, keyword: str) -> Outline {
+    let r = MarkReader { marks: tokenize_outline(source, keyword) }
+    let out = Outline {}
+    let read = try r.outline_items(keyword, mut out.items)
+    if move read is .Err(e) { out.fault = .Some(e) }
+    out
+}
