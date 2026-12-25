@@ -9,10 +9,21 @@ type Element = { depth: number; tag: string; cls?: string; role?: string; name?:
 /** States whose dialogs and panels have tests of their own. */
 const elsewhere = /^(chart-paste|command-palette.*|export-image.*|help|library-.*|load-overwrite|mermaid|reset-confirm|search|toast|eyedropper)$/;
 /** Text of the drawing, and what is only there for screen readers. */
-const outside = /visually-hidden|excalidraw-textEditorContainer|excalidraw-wysiwyg|SVGLayer|frame-name|value-bubble|zero-label|encrypted-icon/;
+const outside = /visually-hidden|excalidraw-textEditorContainer|excalidraw-wysiwyg|^SVGLayer|value-bubble|zero-label|encrypted-icon/;
 /** Controls that upstream leaves without a name of their own. */
-const nameless = ({ cls = "", testid }: Element) => (testid === "main-menu-trigger" ? "Menu" : cls.includes("disable-view-mode") ? "View mode" : undefined);
+const nameless = ({ cls = "", testid, tag, depth }: Element) => (tag === "input" && depth === 5 ? "Frame" : testid === "main-menu-trigger" ? "Menu" : cls.includes("disable-view-mode") ? "View mode" : undefined);
 const inside = ([x, y, w, h]: Element["box"], [px, py, pw, ph]: Element["box"]) => x >= px - 1 && y >= py - 1 && x + w <= px + pw + 1 && y + h <= py + ph + 1;
+
+/** The versions and the storage of the website are not in this app, and what is below them moves up. */
+const leaveOutWebsite = (elements: Element[]) => {
+  const panel = elements.find(({ cls }) => cls === "exc-stats");
+  const from = elements.findIndex(({ text }) => text === "Version") - 1;
+  const rows = elements[from];
+  if (!panel || !rows) return;
+  const [, top, , height] = rows.box;
+  elements.splice(from, elements.slice(from).findIndex((e, i) => i > 0 && e.depth <= rows.depth));
+  for (const { box } of elements) if (inside(box, panel.box) && box[1] >= top) box[1] -= height;
+};
 
 const folder = resolve(process.argv[2] ?? "");
 const result: [string, number, number, [string, ...number[]][]][] = [];
@@ -26,15 +37,19 @@ for (const file of readdirSync(folder).filter((f) => f.endsWith(".json")).sort()
   const [, , width, height] = elements[0]!.box;
   const list: [string, ...number[]][] = [];
   let skipped: Element | undefined;
+  leaveOutWebsite(elements);
   for (const [i, { depth, tag, cls, role, name, text, box, style }] of elements.entries()) {
     // Parents without a box of their own are not in the capture, so depth alone does not tell.
     if (skipped && depth > skipped.depth && (inside(box, skipped.box) || outside.test(skipped.cls ?? "") || skipped.style.opacity === "0")) continue;
     skipped = undefined;
-    if ((cls && outside.test(cls)) || style.opacity === "0") {
+    const isFrameName = cls === "frame-name" && elements[i + 1]?.tag !== "input";
+    // Layers over the whole window have nothing of their own, but the box of what comes after them is inside theirs.
+    if (cls && outside.test(cls) && box[2] === width && box[3] === height) continue;
+    if ((cls && outside.test(cls)) || isFrameName || style.opacity === "0") {
       skipped = elements[i];
       continue;
     }
-    const mayBeControl = (/^(button|a|input|textarea|select|label|li)$/.test(tag) && !/control-label/.test(cls ?? "")) || /eye-dropper-trigger|RadioGroup__choice/.test(cls ?? "") || role === "menuitem";
+    const mayBeControl = (/^(button|a|input|textarea|select|label|li)$/.test(tag) && !/control-label/.test(cls ?? "")) || /eye-dropper-trigger|RadioGroup__choice|UnlockPopup/.test(cls ?? "") || role === "menuitem";
     if (mayBeControl) {
       const end = elements.findIndex((e, j) => j > i && e.depth <= depth);
       const words = elements.slice(i + 1, end < 0 ? undefined : end).map((e) => e.text);

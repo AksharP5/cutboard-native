@@ -76,6 +76,44 @@ priv fn Stage.play_full(mut s: Stage, state: str) -> bool fails { NoControl } {
             s.key("/", ALT)
         }
         "stats-empty" => s.key("/", ALT)
+        "stats-ellipse" => {
+            s.draw("o")
+            s.key("/", ALT)
+        }
+        "stats-multi" => {
+            s.draw("r")
+            s.draw("o", 300.0, 350.0, 400.0, 470.0)
+            s.key("a", CTRL)
+            s.key("/", ALT)
+        }
+        "stats-grid" => {
+            s.draw("r")
+            s.key("'", CTRL)
+            s.key("/", ALT)
+        }
+        "unlock-popup" => {
+            s.draw("r")
+            s.key("l", SHIFT_CTRL)
+        }
+        "frame-name" => {
+            s.draw("f")
+            s.click_at(615.0, 338.0)
+            s.click_at(615.0, 338.0, Press { clicks: 2 })
+        }
+        "cursor-hint" => {
+            s.point(.Move, 700.0, 400.0)
+            s.key("a")
+        }
+        "scroll-back" => {
+            s.draw("r")
+            s.send(.Wheel(editor.Wheel { x: 700.0, y: 600.0, dy: 4000.0 }))
+        }
+        "link-info" => {
+            s.draw("r")
+            s.key("k", CTRL)
+            s.type_text("example.com")
+            s.key("Enter")
+        }
         "web-embed-tool" => {
             s.click(.Button, "More tools")?
             s.click(.MenuItem, "Web Embed")?
@@ -264,7 +302,7 @@ priv struct Spot { name: str, x: f64, y: f64, w: f64, h: f64 }
 
 
 /// Whether a box, from one place to another, is the one upstream has. The box of words may be wider in one of the two.
-priv fn is_same(from: f64, to: f64, start: f64, size: f64, is_words: bool) -> bool {
+priv fn is_in_place(from: f64, to: f64, start: f64, size: f64, is_words: bool) -> bool {
     let near = (from - start).abs() <= 1.0
     let far = (to - start - size).abs() <= 1.0
     near && far || is_words && (near || far || (from + to - start * 2.0 - size).abs() <= 2.0)
@@ -286,7 +324,7 @@ priv fn Stage.differences(s: Stage, state: str, spots: [Spot]) -> Vec<str> {
             if a.name != spot.name { continue }
             let b = a.bounds
             let is_words = a.role is .None | .Status | .Heading
-            is_found = is_found || is_same(b.x1, b.x2, spot.x, spot.w, is_words) && is_same(b.y1, b.y2, y, spot.h, is_words)
+            is_found = is_found || is_in_place(b.x1, b.x2, spot.x, spot.w, is_words) && is_in_place(b.y1, b.y2, y, spot.h, is_words)
             seen.push(" (${b.x1} ${b.y1} ${b.x2 - b.x1} ${b.y2 - b.y1})")
         }
         if !is_found { off.push("$state / ${spot.name}:${if seen.is_empty() { " missing" } else { seen }}, upstream ${spot.x} ${spot.y} ${spot.w} ${spot.h}") }
