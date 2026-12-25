@@ -10,7 +10,11 @@ pub struct Fault { pub message: str, pub code: FaultCode, priv at: i64 = -1, pri
 
 /// How a message names its place: as a parse or a lexical error with the line shown, or by the number of the line alone.
 @derive(Copy, Eq)
-enum PlaceStyle { Parse, Lexical, Line }
+enum PlaceStyle { Parse, Lexical, Line, Filled }
+
+/// What stands for the line and for the column in the message of a `filled_fault`.
+const LINE_HERE: str = "\u{1}line"
+const COLUMN_HERE: str = "\u{1}column"
 
 /// The same error at another place.
 fn Fault.moved(e: Fault, at: u64) -> Fault { Fault { message: e.message.clone(), code: e.code, at: at.to_i64(), style: e.style } }
@@ -26,6 +30,9 @@ pub fn lexical_fault(offset: u64) -> Fault { Fault { message: "", code: .Syntax,
 
 /// An error on the line that `offset` of the parsed text is on.
 fn line_fault(offset: u64, message: str) -> Fault { Fault { message: message.clone(), code: .Syntax, at: offset.to_i64(), style: .Line } }
+
+/// An error whose message names its line and column in its own words.
+fn filled_fault(offset: u64, message: str, code: FaultCode = .Syntax) -> Fault { Fault { message: message.clone(), code, at: offset.to_i64(), style: .Filled } }
 
 /// An error whose message names no place.
 pub fn plain_fault(message: str, code: FaultCode = .Syntax) -> Fault { Fault { message: message.clone(), code } }
@@ -81,6 +88,7 @@ priv fn located(parsed: str, offset: u64, source: str, steps: [Vec<Edit>], detai
     let column = units(source[line_start..std.num.min<u64>(at, b.len())])
     if at > b.len() { column += at - b.len() }
     if style == .Line { return "Line $line: $detail" }
+    if style == .Filled { return detail.replace(LINE_HERE, "$line").replace(COLUMN_HERE, "${column + 1}") }
     let head = if style == .Lexical { "Lexical error on line $line. Unrecognized text." } else { "Parse error on line $line:" }
     let out = "$head\n${source[line_start..line_end]}\n${repeat("-", column)}^"
     if style == .Parse {
