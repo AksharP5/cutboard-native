@@ -657,7 +657,7 @@ The tests compare the dialogs, the sidebar and the overlays with captures of the
 - Code for a Mermaid diagram is set in Cascadia, reads from left to right in every language, and has undo, indentation and colors, but not the other keys of CodeMirror, such as those for comments.
 - The arrow for Enter is not in the fonts, so shortcuts say "Enter".
 
-Not compared with upstream: the interface from right to left, for which there are no captures.
+Not compared with upstream: the dialogs, the sidebar and the phone layout from right to left. There are captures only of the menus and the styles panel.
 
 ## Upstream and CI acceptance plan: OPEN
 
