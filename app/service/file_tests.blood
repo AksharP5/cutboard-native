@@ -1,0 +1,160 @@
+/// Files: nothing is lost, and nobody's changes are overwritten.
+namespace service
+
+test "a drawing is saved whole, with what other programs keep in it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        on_a_rig({ mut r =>
+            let path = "${r.home}/a.excalidraw"
+            std.sys.Fs.write(path, std.bytes.of_str(drawing(box_at("a"))))?
+            r.show(.Some(path.clone()))?
+            assert r.live() == "a" && at(r.ask("get_state")?, "dirty") == "false"
+            let _ = r.ask("create_elements", "{\"elements\":[${box_at("b", 200.0)}]}")?
+            r.wait(3000.0)
+            assert at(r.ask("get_state")?, "dirty") == "true"
+            assert !read(path).contains("\"b\"")
+            assert at(r.ask("save")?, "copy") == "false"
+            let saved = std.json.Value.parse(read(path))?
+            assert at(saved, "elements.1.id") == "b" && at(saved, "theirs.keep") == "true"
+            assert at(saved, "appState.viewBackgroundColor") == "#fffce8"
+            assert at(r.ask("get_state")?, "dirty") == "false"
+            // What was there before the first save is kept.
+            let backups = std.sys.Fs.list("${r.home}/state/backups")?
+            assert backups.len() == 1
+            assert read("${r.home}/state/backups/${backups[0].name}") == drawing(box_at("a"))
+            // Undoing back to what was saved is no change.
+            let _ = r.ask("create_elements", "{\"elements\":[${box_at("c", 400.0)}]}")?
+            let _ = r.ask("undo")?
+            r.wait(3000.0)
+            assert at(r.ask("get_state")?, "dirty") == "false"
+        })?
+    }
+}
+
+test "somebody else's change is taken over, and never overwritten" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        on_a_rig({ mut r =>
+            let path = "${r.home}/a.excalidraw"
+            std.sys.Fs.write(path, std.bytes.of_str(drawing(box_at("a"))))?
+            r.show(.Some(path.clone()))?
+            std.sys.Fs.write(path, std.bytes.of_str(drawing("${box_at("a")},${box_at("theirs", 300.0)}")))?
+            r.wait(3000.0)
+            assert r.live() == "a theirs" && at(r.ask("get_state")?, "dirty") == "false"
+            let _ = r.ask("undo")?
+            assert r.live() == "a"
+            let _ = r.ask("redo")?
+
+            let _ = r.ask("create_elements", "{\"elements\":[${box_at("mine", 600.0)}]}")?
+            std.sys.Fs.write(path, std.bytes.of_str(drawing("${box_at("later")}")))?
+            r.wait(3000.0)
+            assert at(r.ask("get_state")?, "conflict") == "true" && r.live() == "a theirs mine"
+            assert r.refused("save") == "FILE_CONFLICT"
+            assert read(path).contains("later")
+            assert at(r.ask("save", "{\"path\":\"${r.home}/copy.excalidraw\"}")?, "copy") == "true"
+            assert read("${r.home}/copy.excalidraw").contains("mine")
+            assert r.refused("save", "{\"path\":\"${r.home}/copy.excalidraw\"}") == "FILE_CONFLICT"
+            let _ = r.ask("save", "{\"force\":true}")?
+            assert read(path).contains("mine") && !read(path).contains("later")
+        })?
+    }
+}
+
+test "unsaved work comes back after the process ended" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        on_a_rig({ mut r =>
+            let path = "${r.home}/a.excalidraw"
+            std.sys.Fs.write(path, std.bytes.of_str(drawing(box_at("a"))))?
+            r.show(.Some(path.clone()))?
+            let _ = r.ask("create_elements", "{\"elements\":[${box_at("unsaved", 200.0)}]}")?
+            r.wait(3000.0)
+            let kept = std.sys.Fs.list("${r.home}/state/recovery")?
+            assert kept.len() == 1
+            assert std.sys.Fs.stat("${r.home}/state/recovery")?.mode & 0o777 == 0o700
+            assert !read(path).contains("unsaved")
+
+            // Nobody can take the drawing while it is open here.
+            let second = rig(r.home)?
+            let refused = try second.show(.Some(path.clone()))
+            second.close()
+            assert refused is .Err(why) && why.code == "BUSY"
+
+            if move std.mem.replace<Option<Claim>>(mut r.claim, .None) is .Some(held) { held.release() }
+            let third = rig(r.home)?
+            let shown = try third.show(.Some(path.clone()))
+            let live = third.live()
+            let state = try third.ask("get_state")
+            let _ = try third.ask("discard_changes")
+            let after = third.live()
+            third.close()
+            shown?
+            assert live == "a unsaved" && after == "a"
+            assert at(state?, "recovered") == "true"
+            assert std.sys.Fs.list("${r.home}/state/recovery")?.len() == 0
+        })?
+    }
+}
+
+test "the untitled drawing saves itself" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        on_a_rig({ mut r =>
+            r.show(.None)?
+            assert !std.sys.Fs.exists("${r.home}/data/Untitled.excalidraw")?
+            let _ = r.ask("create_elements", "{\"elements\":[${box_at("a")}]}")?
+            r.wait(100.0)
+            assert read("${r.home}/data/Untitled.excalidraw") == ""
+            r.wait(1000.0)
+            assert read("${r.home}/data/Untitled.excalidraw").contains("\"a\"")
+            assert at(r.ask("get_state")?, "dirty") == "false"
+        })?
+    }
+}
+
+test "a file is imported as one step, and broken ones change nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        on_a_rig({ mut r =>
+            let _ = r.ask("create_elements", "{\"elements\":[${box_at("mine")}]}")?
+            std.sys.Fs.write("${r.home}/other.excalidraw", std.bytes.of_str(drawing("${box_at("a")},${box_at("b", 200.0)}")))?
+            std.sys.Fs.write("${r.home}/broken.excalidraw", std.bytes.of_str("{\"type\":\"excalidraw\",\"elements\":["))?
+            assert r.refused("import_file", "{\"path\":\"${r.home}/broken.excalidraw\"}") != ""
+            assert r.refused("import_file", "{\"path\":\"${r.home}/missing.excalidraw\"}") == "NOT_FOUND"
+            assert r.live() == "mine"
+            assert at(r.ask("import_file", "{\"path\":\"${r.home}/other.excalidraw\"}")?, "count") == "2"
+            assert r.live() == "a b"
+            let _ = r.ask("undo")?
+            assert r.live() == "mine"
+        })?
+    }
+}
+
+test "the library is shared, and what other programs wrote in it stays" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        on_a_rig({ mut r =>
+            let _ = r.ask("create_elements", "{\"elements\":[${box_at("a")}]}")?
+            assert at(r.ask("library_add", "{\"ids\":[\"a\"],\"name\":\"Box\"}")?, "added") == "1"
+            let second = rig(r.home)?
+            let seen = try second.ask("library_get")
+            let id = if seen is .Ok(v) { at(v, "items.0.id") } else { "" }
+            let placed = try second.ask("library_insert", "{\"id\":\"$id\",\"x\":500,\"y\":500}")
+            let live = second.live()
+            let removed = try second.ask("library_remove", "{\"id\":\"$id\"}")
+            second.close()
+            assert at(seen?, "items.0.name") == "Box"
+            assert at(placed?, "ids.0") == live && live != ""
+            assert at(removed?, "removed") == "1"
+            assert at(r.ask("library_get")?, "items") == "[]"
+        })?
+    }
+}
+
+test "folders of drawings" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        on_a_rig({ mut r =>
+            let _ = r.ask("project_create", "{\"path\":\"${r.home}/work\"}")?
+            let _ = r.ask("page_create", "{\"path\":\"${r.home}/work/one.excalidraw\"}")?
+            assert r.refused("page_create", "{\"path\":\"${r.home}/work/one.excalidraw\"}") == "FILE_EXISTS"
+            assert r.refused("page_create", "{\"path\":\"${r.home}/work/one.txt\"}") == "INVALID_PARAMS"
+            assert r.refused("project_list", "{\"path\":\"${r.home}/work/one.excalidraw\"}") == "NOT_DIRECTORY"
+            assert r.ask("project_list", "{\"path\":\"${r.home}/work\"}")?.encode().contains("one.excalidraw")
+            let _ = r.ask("import_file", "{\"path\":\"${r.home}/work/one.excalidraw\"}")?
+        })?
+    }
+}

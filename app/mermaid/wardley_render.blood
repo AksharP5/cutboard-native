@@ -1,0 +1,354 @@
+/// Draws Wardley maps. Port of Pele's `diagrams/wardley/render.ts`.
+namespace mermaid
+
+/// Mermaid's canvas has this much room around the plot on every side.
+const CANVAS_MARGIN: f64 = 48.0
+const WARDLEY_R: f64 = 6.0
+const WARDLEY_SQUARE: f64 = 10.0
+const FORCE_WIDTH: f64 = 60.0
+const FORCE_HEAD: f64 = 20.0
+const WARDLEY_LINE: str = "var(--_l)"
+const WARDLEY_ACCENT: str = "var(--_c)"
+
+/// `spots` are the centers of the nodes. `taken` has the corners around each that a link runs through: 1 up and right, 2 down and right, 4 up and
+/// left, 8 down and left.
+struct WardleyMap { db: WardleyDb, look: Look, w: f64, h: f64, small: f64, tiny: f64, bounds: Bounds, spots: Vec<(f64, f64)> = [], taken: Vec<u64> }
+
+/// Its lines start at `x`, and its first baseline is at `y`.
+priv fn start_label(label: Label, x: f64, y: f64, attrs: str) -> str {
+    let shared = shared_style(label)
+    let body = ""
+    for i in 0..label.lines.len() {
+        let line = label.lines[i]
+        for j in 0..line.len() {
+            let start = if j == 0 { " x=\"${num(x)}\" y=\"${num(y + i.to_f64() * label.line_height)}\"" } else { "" }
+            body.push("<tspan$start${span_style(line[j].style & (255 - shared))}>${esc(line[j].text)}</tspan>")
+        }
+    }
+    if body.is_empty() { "" } else { "<text${text_style(attrs, shared)} xml:space=\"preserve\">$body</text>" }
+}
+
+fn WardleyMap.x(m: WardleyMap, value: f64) -> f64 { value / 100.0 * m.w }
+fn WardleyMap.y(m: WardleyMap, value: f64) -> f64 { m.h - value / 100.0 * m.h }
+
+fn WardleyMap.text(m: WardleyMap, raw: str, size: f64, max: f64 = 4000.0, style: u8 = 0) -> Label needs { Widths } { layout_label(raw, false, m.look.face, size, max, style) }
+
+fn WardleyMap.centered(mut m: WardleyMap, label: Label, cx: f64, cy: f64, attrs: str) -> str {
+    m.bounds.grow(cx - label.width / 2.0, cy - label.height / 2.0, cx + label.width / 2.0, cy + label.height / 2.0)
+    label_svg(label, cx, cy, attrs)
+}
+
+fn WardleyMap.starting(mut m: WardleyMap, label: Label, x: f64, y: f64, attrs: str) -> str {
+    m.bounds.grow(x, y - label.size, x + label.width, y - label.size + label.height + 4.0)
+    start_label(label, x, y, attrs)
+}
+
+struct WardleyAxes { frame: str, labels: str, legend_top: f64 }
+
+/// The stages from left to right, the grid, the axes and their names.
+fn WardleyMap.axes(mut m: WardleyMap, grid: bool) -> WardleyAxes needs { Widths } {
+    let stages = m.db.stages.clone()
+    if stages.is_empty() { stages = ["Genesis", "Custom Built", "Product", "Commodity"] }
+    let count = stages.len().to_f64()
+    let custom = m.db.boundaries.len() == stages.len()
+    let frame = ""
+    let labels = ""
+    let bottom = m.h
+    let previous: f64 = 0.0
+    for i in 0..stages.len() {
+        let start = if custom { previous } else { i.to_f64() / count }
+        let end = if custom { clamped(m.db.boundaries[i], 1.0) } else { (i + 1).to_f64() / count }
+        previous = end
+        if i > 0 { frame.push("<path class=\"pele-wardley-stage\" d=\"M${num(start * m.w)},0V${num(m.h)}\" stroke=\"var(--_b)\" stroke-dasharray=\"4 4\"/>") }
+        let label = m.text(stages[i], m.small, geo.js.max(48.0, (end - start).abs() * m.w - 12.0))
+        labels.push(m.centered(label, (start + end) / 2.0 * m.w, m.h + 8.0 + label.height / 2.0, " class=\"pele-wardley-stage-label\" font-size=\"${number_text(m.small)}\" fill=\"var(--_m)\""))
+        bottom = geo.js.max(bottom, m.h + 8.0 + label.height)
+    }
+    if grid {
+        for i in 1..4 {
+            let k = i.to_f64()
+            frame.push("<path class=\"pele-wardley-grid\" d=\"M${num(m.w * k / 4.0)},0V${num(m.h)}M0,${num(m.h * k / 4.0)}H${num(m.w)}\" stroke=\"var(--_b)\" stroke-dasharray=\"2 6\"/>")
+        }
+    }
+    frame.push("<path class=\"pele-wardley-axis\" d=\"M0,0V${num(m.h)}H${num(m.w)}\" stroke=\"$WARDLEY_LINE\"/>")
+    let across = m.text("Evolution", m.small)
+    let up = m.text("Visibility", m.small)
+    let attrs = " class=\"pele-wardley-axis-label\" font-size=\"${number_text(m.small)}\" font-weight=\"var(--_hw)\""
+    labels.push(m.centered(across, m.w / 2.0, bottom + 6.0 + across.height / 2.0, attrs))
+    labels.push(label_svg(up, -16.0, m.h / 2.0, "$attrs transform=\"rotate(-90 -16 ${num(m.h / 2.0)})\""))
+    m.bounds.grow(-16.0 - up.height / 2.0, 0.0, 0.0, 0.0)
+    WardleyAxes { frame, labels, legend_top: bottom + 6.0 + across.height + 10.0 }
+}
+
+/// A box around the components of each pipeline, whose parent becomes a square on its top edge.
+fn WardleyMap.pipelines(mut m: WardleyMap) -> str {
+    let out = ""
+    for pipeline in m.db.pipelines.clone() {
+        let left: f64 = std.f64.INFINITY
+        let right: f64 = -std.f64.INFINITY
+        let y: f64 = 0.0
+        for id in pipeline.parts {
+            let (px, py) = m.spots[m.db.find(id)]
+            if px < left {
+                left = px
+                y = py
+            }
+            right = geo.js.max(right, px)
+        }
+        let top = y - 2.0 * WARDLEY_R
+        m.spots[m.db.find(pipeline.node)] = ((left + right) / 2.0, top - WARDLEY_SQUARE / 6.0)
+        m.bounds.grow(left - 15.0, top, right + 15.0, top + 4.0 * WARDLEY_R)
+        let row = if pipeline.parts.len() > 1 { "<path d=\"M${xy(left, y)}H${num(right)}\" stroke=\"$WARDLEY_LINE\" stroke-dasharray=\"4 4\"/>" } else { "" }
+        out.push("<g class=\"pele-wardley-pipeline\" data-id=\"${esc_text(pipeline.node)}\"><rect x=\"${num(left - 15.0)}\" y=\"${num(top)}\" width=\"${num(right - left + 30.0)}\" height=\"24\" fill=\"var(--_s)\" stroke=\"var(--_b)\"$ROUNDED/>$row</g>")
+    }
+    out
+}
+
+/// How far from a node's center a line to it stops.
+fn WardleyMap.reach(m: WardleyMap, i: u64, ux: f64, uy: f64) -> f64 needs { Widths } {
+    let node = m.db.nodes[i]
+    if node.kind == "anchor" { return 1.0 / hypot(ux / (m.text(node.label, m.small, 4000.0, STYLE_BOLD).width / 2.0 + 5.0), uy / (m.small * 0.8)) }
+    if node.has_pipeline { return WARDLEY_SQUARE / 1.4142135623730951 }
+    if node.strategy.is_empty() { WARDLEY_R } else { 2.0 * WARDLEY_R }
+}
+
+fn WardleyMap.occupy(mut m: WardleyMap, i: u64, ux: f64, uy: f64) {
+    if ux.abs() < 0.25 || uy.abs() < 0.25 { return }
+    m.taken[i] |= if ux > 0.0 { if uy < 0.0 { 1 } else { 2 } } else if uy < 0.0 { 4 } else { 8 }
+}
+
+fn WardleyMap.link(mut m: WardleyMap, link: WardleyLink) -> str needs { Widths } {
+    let from = m.db.find(link.source)
+    let to = m.db.find(link.target)
+    if from == NONE || to == NONE || from == to { return "" }
+    // A component of a pipeline belongs to its parent already.
+    for p in m.db.pipelines { if p.node == link.target && contains_text(p.parts, link.source) { return "" } }
+    let (ax, ay) = m.spots[from]
+    let (bx, by) = m.spots[to]
+    let distance = hypot(bx - ax, by - ay)
+    if distance < 0.01 { return "" }
+    let ux = (bx - ax) / distance
+    let uy = (by - ay) / distance
+    let start = m.reach(from, ux, uy)
+    let end = m.reach(to, ux, uy)
+    if start + end >= distance { return "" }
+    m.occupy(from, ux, uy)
+    m.occupy(to, -ux, -uy)
+    let x1 = ax + ux * start
+    let y1 = ay + uy * start
+    let x2 = bx - ux * end
+    let y2 = by - uy * end
+    let trim = marker_trim("arrow_point")
+    let extra = ""
+    if link.forward {
+        extra.push(marker("arrow_point", x2, y2, ux, uy, WARDLEY_LINE))
+        x2 -= ux * trim
+        y2 -= uy * trim
+    }
+    if link.backward {
+        extra.push(marker("arrow_point", x1, y1, -ux, -uy, WARDLEY_LINE))
+        x1 += ux * trim
+        y1 += uy * trim
+    }
+    if !link.label.is_empty() {
+        let label = m.text(link.label, m.tiny + 1.0, 200.0)
+        // Beside the middle of the line, on its upper side.
+        let side = if ux >= 0.0 { 1.0 } else { -1.0 }
+        let px = uy * side
+        let py = -ux * side
+        let away = 5.0 + px.abs() * label.width / 2.0 + py.abs() * label.height / 2.0
+        extra.push(m.centered(label, (ax + bx) / 2.0 + px * away, (ay + by) / 2.0 + py * away, " class=\"pele-edge-label\" font-size=\"${number_text(m.tiny + 1.0)}\" fill=\"var(--_m)\""))
+    }
+    "<g class=\"pele-edge${if link.dashed { " pele-wardley-dashed" } else { "" }}\" data-id=\"${esc_text(link.source)}-${esc_text(link.target)}\"><path d=\"M${xy(x1, y1)}L${xy(x2, y2)}\" stroke=\"$WARDLEY_LINE\"${if link.dashed { " stroke-dasharray=\"6 6\"" } else { "" }}/>$extra</g>"
+}
+
+/// A dashed arrow to where a component is heading, drawn as an open circle.
+fn WardleyMap.trend(mut m: WardleyMap, trend: WardleyTrend) -> str needs { Widths } {
+    let i = m.db.find(trend.node)
+    let (x, y) = m.spots[i]
+    let tx = m.x(trend.x)
+    let ty = m.y(trend.y)
+    let distance = hypot(tx - x, ty - y)
+    let arrow = ""
+    if distance > 0.0 {
+        let ux = (tx - x) / distance
+        let uy = (ty - y) / distance
+        let start = m.reach(i, ux, uy)
+        if distance > start + WARDLEY_R + 4.0 {
+            let ex = tx - ux * (WARDLEY_R + 2.0)
+            let ey = ty - uy * (WARDLEY_R + 2.0)
+            let trim = marker_trim("arrow_point")
+            arrow = "<path d=\"M${xy(x + ux * start, y + uy * start)}L${xy(ex - ux * trim, ey - uy * trim)}\" stroke=\"$WARDLEY_ACCENT\" stroke-dasharray=\"4 4\"/>${marker("arrow_point", ex, ey, ux, uy, WARDLEY_ACCENT)}"
+        }
+    }
+    m.bounds.grow(tx - WARDLEY_R, ty - WARDLEY_R, tx + WARDLEY_R, ty + WARDLEY_R)
+    "<g class=\"pele-wardley-trend\" data-id=\"${esc_text(trend.node)}\">$arrow<circle cx=\"${num(tx)}\" cy=\"${num(ty)}\" r=\"6\" fill=\"var(--_bg)\" stroke=\"$WARDLEY_ACCENT\"/></g>"
+}
+
+priv fn wardley_shape(node: WardleyNode, x: f64, y: f64) -> str {
+    let out = ""
+    if !node.strategy.is_empty() {
+        let fill = match node.strategy {
+            "outsource" => "var(--_m)"
+            "buy" => "var(--_a)"
+            "build" => "var(--_s)"
+            _ => "var(--_bg)"
+        }
+        out.push("<circle class=\"pele-wardley-${node.strategy}\" cx=\"${num(x)}\" cy=\"${num(y)}\" r=\"12\" fill=\"$fill\" stroke=\"$WARDLEY_LINE\"/>")
+    }
+    if node.strategy == "market" {
+        let tri = 1.2 * WARDLEY_R
+        let bx = tri * geo.js.cos(std.f64.PI / 6.0)
+        let by = y + tri * geo.js.sin(std.f64.PI / 6.0)
+        out.push("<path d=\"M${xy(x, y - tri)}L${xy(x - bx, by)}H${num(x + bx)}Z\" fill=\"none\" stroke=\"$WARDLEY_LINE\"/>")
+        for (cx, cy) in [(x, y - tri), (x - bx, by), (x + bx, by)] { out.push("<circle cx=\"${num(cx)}\" cy=\"${num(cy)}\" r=\"${num(0.7 * WARDLEY_R)}\" fill=\"var(--_bg)\" stroke=\"$WARDLEY_LINE\"/>") }
+    } else if node.has_pipeline {
+        out.push("<rect x=\"${num(x - 5.0)}\" y=\"${num(y - 5.0)}\" width=\"10\" height=\"10\" fill=\"var(--_bg)\" stroke=\"$WARDLEY_LINE\"/>")
+    } else if node.kind != "anchor" {
+        out.push("<circle cx=\"${num(x)}\" cy=\"${num(y)}\" r=\"6\" fill=\"var(--_bg)\" stroke=\"$WARDLEY_LINE\"/>")
+    }
+    if node.inertia {
+        let offset = (if node.has_pipeline { WARDLEY_SQUARE / 2.0 } else { WARDLEY_R }) + 10.0 + (if node.strategy.is_empty() { 0.0 } else { WARDLEY_R + 4.0 })
+        out.push("<rect class=\"pele-wardley-inertia\" x=\"${num(x + offset)}\" y=\"${num(y - WARDLEY_R)}\" width=\"4\" height=\"12\" fill=\"$WARDLEY_LINE\"/>")
+    }
+    out
+}
+
+priv fn label_offset(value: Option<f64>, fallback: f64) -> f64 { if value is .Some(v) { geo.js.max(-5000.0, geo.js.min(5000.0, v)) } else { fallback } }
+
+fn WardleyMap.caption(mut m: WardleyMap, i: u64) -> str needs { Widths } {
+    let node = m.db.nodes[i].clone()
+    let (x, y) = m.spots[i]
+    if node.kind == "anchor" {
+        let label = m.text(node.label, m.small, 4000.0, STYLE_BOLD)
+        return m.centered(label, x + label_offset(node.label_x, 0.0), y + label_offset(node.label_y, -3.0), " class=\"pele-label\" font-size=\"${number_text(m.small)}\" font-weight=\"var(--_hw)\"")
+    }
+    let label = m.text(node.label, m.small)
+    let attrs = " class=\"pele-label\" font-size=\"${number_text(m.small)}\""
+    let lift = if node.strategy.is_empty() { 8.0 } else { 18.0 }
+    if node.label_x is .Some(_) || node.label_y is .Some(_) { return m.starting(label, x + label_offset(node.label_x, lift), y + label_offset(node.label_y, -lift), attrs) }
+    if node.in_pipeline { return m.centered(label, x, y + 2.0 * WARDLEY_R + 4.0 + label.height / 2.0, attrs) }
+    // The label goes up and to the right unless a link leaves that way, and then into the next free corner.
+    let corner: u64 = 1
+    for c in [8u64, 4, 2, 1] { if m.taken[i] & c == 0 { corner = c } }
+    m.starting(label, if corner <= 2 { x + lift } else { x - lift - label.width }, if corner is 1 | 4 { y - lift } else { y + lift + m.small * 0.75 }, attrs)
+}
+
+fn WardleyMap.nodes(mut m: WardleyMap) -> str needs { Widths } {
+    let out = ""
+    for i in 0..m.db.nodes.len() {
+        let node = m.db.nodes[i].clone()
+        let (x, y) = m.spots[i]
+        let kind = if node.kind == "anchor" { "anchor" } else if node.has_pipeline { "pipeline-parent" } else if node.in_pipeline { "pipeline-component" } else { "component" }
+        out.push("<g class=\"pele-node pele-wardley-$kind\" data-id=\"${esc_text(node.id)}\">${wardley_shape(node, x, y)}${m.caption(i)}</g>")
+        m.bounds.grow(x - 2.0 * WARDLEY_R, y - 2.0 * WARDLEY_R, x + 2.0 * WARDLEY_R + 20.0, y + 2.0 * WARDLEY_R)
+    }
+    out
+}
+
+/// The numbered marks, and the list of their texts. Without a place of its own the list goes under the map, where it covers nothing.
+fn WardleyMap.annotations(mut m: WardleyMap, legend_top: f64) -> str needs { Widths } {
+    let out = ""
+    for a in m.db.annotations.clone() {
+        let label = m.text(number_text(a.number), m.tiny, 4000.0, STYLE_BOLD)
+        let x = m.x(a.x)
+        let y = m.y(a.y)
+        let r = geo.js.max(10.0, label.width / 2.0 + 4.0)
+        m.bounds.grow(x - r, y - r, x + r, y + r)
+        out.push("<g class=\"pele-wardley-annotation\" data-id=\"${number_text(a.number)}\"><circle cx=\"${num(x)}\" cy=\"${num(y)}\" r=\"${num(r)}\" fill=\"var(--_bg)\" stroke=\"$WARDLEY_LINE\"/>")
+        out.push(label_svg(label, x, y, " font-size=\"${number_text(m.tiny)}\" font-weight=\"var(--_hw)\""))
+        out.push("</g>")
+    }
+    let listed: Vec<WardleyAnnotation> = []
+    for a in m.db.annotations { if !a.text.is_empty() { listed.push(a.clone()) } }
+    if listed.is_empty() { return out }
+    listed.sort_by { a, b => compare(a.number, b.number) }
+    let lines: Vec<Label> = []
+    let width: f64 = 0.0
+    let height: f64 = 0.0
+    for a in listed {
+        let line = m.text("${number_text(a.number)}. ${a.text}", m.small, 320.0)
+        width = geo.js.max(width, line.width)
+        height += line.height
+        lines.push(line)
+    }
+    width += 20.0
+    height += 14.0
+    let bx: f64 = 0.0
+    let by = legend_top
+    if m.db.annotations_box is .Some((x, y)) {
+        bx = clamped(m.x(x), geo.js.max(0.0, m.w - width))
+        by = clamped(m.y(y), geo.js.max(0.0, m.h - height))
+    }
+    m.bounds.grow(bx, by, bx + width, by + height)
+    out.push("<g class=\"pele-wardley-annotations\"><rect x=\"${num(bx)}\" y=\"${num(by)}\" width=\"${num(width)}\" height=\"${num(height)}\" fill=\"var(--_bg)\" stroke=\"var(--_b)\"$ROUNDED/>")
+    let y = by + 7.0
+    for line in lines {
+        out.push(start_label(line, bx + 10.0, y + line.line_height / 2.0 + m.small * 0.35, " font-size=\"${number_text(m.small)}\""))
+        y += line.height
+    }
+    out.push("</g>")
+    out
+}
+
+/// Accelerators point right, and deaccelerators left.
+fn WardleyMap.force(mut m: WardleyMap, mark: WardleyMark, forward: bool) -> str needs { Widths } {
+    let x = m.x(mark.x)
+    let y = m.y(mark.y)
+    let half = 15.0
+    let tip = if forward { x + FORCE_WIDTH } else { x }
+    let tail = if forward { x } else { x + FORCE_WIDTH }
+    let neck = if forward { x + FORCE_WIDTH - FORCE_HEAD } else { x + FORCE_HEAD }
+    let path = "M${xy(tail, y - half)}H${num(neck)}V${num(y - half - 8.0)}L${xy(tip, y)}L${xy(neck, y + half + 8.0)}V${num(y + half)}H${num(tail)}Z"
+    m.bounds.grow(x, y - half - 8.0, x + FORCE_WIDTH, y + half + 8.0)
+    let size = m.tiny + 1.0
+    let name = m.centered(m.text(mark.text, size, 160.0, STYLE_BOLD), x + FORCE_WIDTH / 2.0, y + half + 8.0 + 12.0, " font-size=\"${number_text(size)}\" font-weight=\"var(--_hw)\"")
+    "<g class=\"pele-wardley-${if forward { "accelerator" } else { "deaccelerator" }}\" data-id=\"${esc_text(mark.text)}\"><path d=\"$path\" fill=\"var(--_s)\" stroke=\"$WARDLEY_LINE\"/>$name</g>"
+}
+
+priv fn map_dimension(conf: Conf, given: Option<f64>, key: str, fallback: f64) -> f64 {
+    let value = given ?? bounded_setting(conf, key, fallback, 1.0, 1000000.0)
+    if !std.f64.is_finite(value) { value = bounded_setting(conf, key, fallback, 1.0, 1000000.0) }
+    geo.js.min(10000.0, geo.js.max(200.0, value)) - 2.0 * CANVAS_MARGIN
+}
+
+fn render_wardley(db: WardleyDb, config: Conf, look: Look) -> Drawing needs { Widths } {
+    let conf = config.get("wardley-beta")
+    let own_w: Option<f64> = .None
+    let own_h: Option<f64> = .None
+    if db.size is .Some((w, h)) {
+        own_w = .Some(w)
+        own_h = .Some(h)
+    }
+    let w = map_dimension(conf, own_w, "width", 900.0)
+    let h = map_dimension(conf, own_h, "height", 600.0)
+    let m = WardleyMap { db: db.clone(), look: look.clone(), w, h, small: geo.js.round(look.size * 0.8125), tiny: geo.js.round(look.size * 0.6875),
+                         bounds: Bounds { x0: 0.0, y0: 0.0, x1: w, y1: h }, taken: std.Vec.filled(db.nodes.len(), 0) }
+    let axes = m.axes(conf.get("showGrid").is_true())
+    for node in db.nodes { m.spots.push((m.x(node.x), m.y(node.y))) }
+    let pipelines = m.pipelines()
+    let links = ""
+    for link in db.links { links.push(m.link(link)) }
+    let trends = ""
+    for trend in db.trends { trends.push(m.trend(trend)) }
+    let rest = m.nodes()
+    rest.push(m.annotations(axes.legend_top))
+    for note in db.notes {
+        let label = m.text(note.text, m.small, geo.js.min(360.0, w * 0.6), STYLE_BOLD)
+        rest.push(m.starting(label, m.x(note.x), m.y(note.y), " class=\"pele-wardley-note\" font-size=\"${number_text(m.small)}\" font-weight=\"var(--_hw)\""))
+    }
+    for a in db.accelerators { rest.push(m.force(a, true)) }
+    for a in db.deaccelerators { rest.push(m.force(a, false)) }
+
+    let title = title_label(db.heading.title, look.face, look.size, 4000.0)
+    let title_h = if title.height > 0.0 { title.height + 12.0 } else { 0.0 }
+    let left = geo.js.min(m.bounds.x0, w / 2.0 - title.width / 2.0)
+    let right = geo.js.max(m.bounds.x1, w / 2.0 + title.width / 2.0)
+    let tx = PAD - left
+    let content = cat([
+        label_svg(title, tx + w / 2.0, PAD + title.height / 2.0, " class=\"pele-title\" font-weight=\"var(--_tw)\""), "<g transform=\"translate(${xy(tx, PAD + title_h - m.bounds.y0)})\">"
+        "<g class=\"pele-wardley-frame\" fill=\"none\">${axes.frame}</g>", axes.labels, pipelines, group_svg("class=\"pele-edges\" fill=\"none\"", links)
+        group_svg("class=\"pele-wardley-trends\" fill=\"none\"", trends), rest, "</g>"
+    ])
+    svg_document("wardley", std.f64.ceil(right - left + 2.0 * PAD), std.f64.ceil(m.bounds.y1 - m.bounds.y0 + title_h + 2.0 * PAD), look, db.heading.acc, content)
+}

@@ -72,6 +72,15 @@ fn patch_setting(mut e: Editor, key: str, value: std.json.Cursor) -> bool {
         e.state.context_menu = .None
         return true
     }
+    if key == "openSidebar" {
+        let tab: Option<model.SidebarTab> = match json_text(value, "tab") { "search" => .Some(.Search), "library" => .Some(.Library), _ => .None }
+        e.state.open_sidebar = if (value.kind() ?? .Null) is .Null { .None } else { .Some(model.OpenSidebar { tab }) }
+        return true
+    }
+    if key == "openPopup" {
+        e.state.open_popup = if text_in(value) is .Some("elementStroke") { .Some(.ElementStroke) } else { .None }
+        return true
+    }
     if !key.starts_with("currentItem") && key != "viewBackgroundColor" && key != "lockedMultiSelections" && key != "colorTopPicks" && key != "stats" { return false }
     let o = std.json.object()
     o.push(key, std.json.Value.parse(raw_text(value)) ?? .Null)
@@ -93,8 +102,22 @@ fn panel_json(mut e: Editor, n: Names, key: str, theirs: str) -> Option<str> {
             .Some(if e.state.current_hovered_font_family is .Some(f) { if f is .BuiltIn(id) { "$id" } else { "\"custom\"" } } else { "null" })
         }
         "lockedMultiSelections" => .Some(set_json(n, e.state.locked_multi_selections))
+        "stats.fields" => .Some(stats_json(mut e))
+        "stats.scene" => {
+            let panel = e.stats_panel()
+            .Some("[${panel.shapes},${panel.width},${panel.height}]")
+        }
+        "stats.heading" => {
+            let kind = if shown_stats(mut e) is .Some(s) { s.heading } else { StatsHeading.None }
+            .Some(match kind {
+                .Cropping => "\"labels.imageCropping\""
+                .Element(ty) => quoted("element.${ty.name()}")
+                .None | .Group => "null"
+            })
+        }
         _ => {
             if key.starts_with("style.") { return .Some(style_json(mut e, key[6..])) }
+            if key.starts_with("search.") { return .Some(search_json(e, key[7..], theirs)) }
             let saved = e.state.clear_for_local_storage()
             if saved.get_view(key) is .Some(v) { .Some(v.encode()) } else { .None }
         }
@@ -203,4 +226,127 @@ fn menu_json(mut e: Editor, is_submenu: bool, theirs: str) -> str {
     }
     if wanted.len() > 0 && wanted[wanted.len() - 1] == "-" { wanted.truncate(wanted.len() - 1) }
     if wanted == ours { theirs.clone() } else { std.json.encode(ours) }
+}
+
+const STATS_FIELDS: [(str, StatsProperty); 9] = [
+    ("x", .X), ("y", .Y), ("width", .Width), ("height", .Height), ("angle", .Angle)
+    ("arcSweep", .ArcSweep), ("arcStart", .ArcStart), ("fontSize", .FontSize), ("gridStep", .GridStep)
+]
+
+fn stats_property(name: str) -> StatsProperty {
+    for (known, property) in STATS_FIELDS { if known == name { return property } }
+    .X
+}
+
+/// What the person did in the stats panel. `select` is a click on another element while the field has the keyboard.
+fn play_stats(mut e: Editor, n: Names, step: std.json.Cursor, now: f64) {
+    let property = stats_property(json_text(step, "property"))
+    let input: Option<StatsInput> = match json_text(step, "drag") {
+        "start" => .Some(.DragStart(property))
+        "move" => .Some(.Drag { x: json_num(step, "x"), shift: json_flag(step, "shift") })
+        "end" => .Some(.DragEnd)
+        _ => match json_text(step, "toggle") {
+            "general" => .Some(.Toggle(.General))
+            "element" => .Some(.Toggle(.Element))
+            _ => .None
+        }
+    }
+    if move input is .Some(one) {
+        let _ = e.handle(.Stats(move one), now)
+        return
+    }
+    let by = json_text(step, "by")
+    start_event(mut e, now)
+    on_stats(mut e, .Focus(property))
+    if json_part(step, "next") is .Some(next) {
+        e.state.selected_element_ids.clear()
+        for name in texts_in(next) { e.state.selected_element_ids.insert(n.id(name)) }
+    }
+    on_stats(mut e, .Commit { property, text: json_text(step, "text"), by_enter: by == "enter" })
+    settle(mut e)
+}
+
+fn shown_stats(mut e: Editor) -> Option<StatsSelection> {
+    let s = e.state.stats
+    if s.open && s.panels & model.STATS_PANEL_ELEMENT_PROPERTIES != 0 { e.stats_panel().selection } else { .None }
+}
+
+fn stats_json(mut e: Editor) -> str {
+    let shown: Vec<StatsField> = []
+    let s = e.state.stats
+    if s.open && s.panels & model.STATS_PANEL_GENERAL != 0 && e.stats_panel().grid_step is .Some(field) { shown.push(field) }
+    if shown_stats(mut e) is .Some(selection) { for field in selection.fields { shown.push(field) } }
+    let parts: Vec<str> = []
+    for field in shown {
+        for (name, property) in STATS_FIELDS {
+            if property == field.property { parts.push("[${quoted(name)},${if field.value is .Some(v) { "$v" } else { "\"Mixed\"" }}]") }
+        }
+    }
+    "[${std.text.join(parts, ",")}]"
+}
+
+fn play_search(mut e: Editor, step: std.json.Cursor, now: f64) {
+    let input: SearchInput = if json_part(step, "query") is .Some(text) {
+        .Query(text_in(text) ?? "")
+    } else if json_part(step, "focus") is .Some(i) {
+        .Focus(i.as_u64() ?? 0)
+    } else if json_text(step, "go") == "next" {
+        .Next
+    } else {
+        .Previous
+    }
+    let _ = e.handle(.Search(move input), now)
+}
+
+/// The counterpart of `searchPanel`.
+fn search_json(e: Editor, key: str, theirs: str) -> str {
+    let s = e.search
+    let count = s.results.len()
+    let is_open = e.is_searching()
+    match key {
+        "tab" => {
+            let .Some(open) = e.state.open_sidebar else { return "null" }
+            if open.tab is .Some(tab) { camel("$tab") } else { "\"\"" }
+        }
+        "query" => if is_open { quoted(s.query) } else { "null" }
+        "count" => if !is_open { "null" } else if count == 0 { "\"\"" } else if s.focused() is .Some(i) { "\"${i + 1} / $count\"" } else { "\"$count\"" }
+        "nothing" => "${is_open && s.found_nothing()}"
+        "results" => {
+            if !is_open { return "[]" }
+            let rows: Vec<str> = []
+            for i in 0..count {
+                let r = s.results[i]
+                let shown = "${if r.more_before { "..." } else { "" }}${r.before}${r.matched}${r.after}${if r.more_after { "..." } else { "" }}"
+                rows.push("[${s.focused() == .Some(i)},${quoted(r.matched)},${quoted(shown)}]")
+            }
+            "[${std.text.join(rows, ",")}]"
+        }
+        "marked" => {
+            let .Some(found) = e.state.search_matches else { return "null" }
+            let rows: Vec<str> = [if found.focused_id is .Some(id) { quoted(id) } else { "null" }]
+            for m in found.matches { rows.push("[${quoted(m.id)},${m.focus}]") }
+            "[${std.text.join(rows, ",")}]"
+        }
+        "lines" => {
+            let .Some(found) = e.state.search_matches else { return "null" }
+            let mine: Vec<f64> = []
+            for m in found.matches {
+                for line in m.matched_lines {
+                    for v in [line.offset_x, line.offset_y, line.width, line.height, if line.show_on_canvas { 1.0 } else { 0.0 }] { mine.push(v) }
+                }
+            }
+            if is_near(mine, theirs) { theirs.clone() } else { std.json.encode(mine) }
+        }
+        _ => "\"no search.$key\""
+    }
+}
+
+/// Whether these are the numbers in `theirs`, up to what the two sides measure texts apart.
+fn is_near(mine: [f64], theirs: str) -> bool {
+    let all = std.json.Cursor.new(std.bytes.of_str(theirs))
+    for v in mine {
+        let .Some(c) = all.next_elem() ?? .None else { return false }
+        if !(std.f64.abs((c.as_f64() ?? std.f64.NAN) - v) < 0.01) { return false }
+    }
+    (all.next_elem() ?? .None).is_none()
 }

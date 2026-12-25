@@ -1,0 +1,131 @@
+/// The lines between the nodes of an architecture diagram. Port of the first half of Pele's `diagrams/architecture/render.ts`.
+namespace mermaid
+
+const ARCH_STUB: f64 = 12.0
+
+/// Where an edge meets its node or group, and the direction out of there. `x0` to `y1` is the box that the route has to stay out of when it cannot
+/// leave straight.
+@derive(Copy)
+struct ArchPort {
+    x: f64
+    y: f64
+    dx: f64
+    dy: f64
+    x0: f64
+    y0: f64
+    x1: f64
+    y1: f64
+    /// How far short of the port an arrowhead stops: the radius of a junction's dot.
+    gap: f64 = 0.0
+    /// Set where a junction is reached through the border of its group: the line carries on to the junction.
+    wire: bool = false
+}
+
+/// The place between two ranges, or past both when they are too close.
+priv fn free_lane(a0: f64, a1: f64, b0: f64, b1: f64) -> f64 {
+    if a1 + ARCH_STUB <= b0 { return (a1 + b0) / 2.0 }
+    if b1 + ARCH_STUB <= a0 { return (b1 + a0) / 2.0 }
+    geo.js.max(a1, b1) + ARCH_STUB
+}
+
+/// A route at right angles from one port to another, which leaves each straight out of its side.
+priv fn arch_route(s: ArchPort, e: ArchPort) -> Vec<f64> {
+    let s1x = s.x + s.dx * ARCH_STUB
+    let s1y = s.y + s.dy * ARCH_STUB
+    let e1x = e.x + e.dx * ARCH_STUB
+    let e1y = e.y + e.dy * ARCH_STUB
+    let sideways = s.dx != 0.0
+    if s.dx * e.dx + s.dy * e.dy == 0.0 {
+        let cx = if sideways { e.x } else { s.x }
+        let cy = if sideways { s.y } else { e.y }
+        if (cx - s.x) * s.dx + (cy - s.y) * s.dy > 0.0 && (cx - e.x) * e.dx + (cy - e.y) * e.dy > 0.0 { return [s.x, s.y, cx, cy, e.x, e.y] }
+        return if sideways { [s.x, s.y, s1x, s1y, s1x, e1y, e1x, e1y, e.x, e.y] } else { [s.x, s.y, s1x, s1y, e1x, s1y, e1x, e1y, e.x, e.y] }
+    }
+    let offset = if sideways { e.y - s.y } else { e.x - s.x }
+    if s.dx == -e.dx && s.dy == -e.dy {
+        if (e.x - s.x) * s.dx + (e.y - s.y) * s.dy > 0.0 {
+            if offset.abs() < 0.5 { return [s.x, s.y, e.x, e.y] }
+            // Turn midway between the two boxes, which is clear of both titles, when there is such a place.
+            if sideways {
+                let lo = if s.dx > 0.0 { s.x1 } else { e.x1 }
+                let hi = if s.dx > 0.0 { e.x0 } else { s.x0 }
+                let mx = if lo < hi { (lo + hi) / 2.0 } else { (s.x + e.x) / 2.0 }
+                return [s.x, s.y, mx, s.y, mx, e.y, e.x, e.y]
+            }
+            let lo = if s.dy > 0.0 { s.y1 } else { e.y1 }
+            let hi = if s.dy > 0.0 { e.y0 } else { s.y0 }
+            let my = if lo < hi { (lo + hi) / 2.0 } else { (s.y + e.y) / 2.0 }
+            return [s.x, s.y, s.x, my, e.x, my, e.x, e.y]
+        }
+    } else if offset.abs() >= 1.0 {
+        if sideways {
+            let x = if s.dx > 0.0 { geo.js.max(s.x, e.x) + ARCH_STUB } else { geo.js.min(s.x, e.x) - ARCH_STUB }
+            return [s.x, s.y, x, s.y, x, e.y, e.x, e.y]
+        }
+        let y = if s.dy > 0.0 { geo.js.max(s.y, e.y) + ARCH_STUB } else { geo.js.min(s.y, e.y) - ARCH_STUB }
+        return [s.x, s.y, s.x, y, e.x, y, e.x, e.y]
+    }
+    // The straight way is blocked by one of the two nodes: go between them, or around both.
+    if sideways {
+        let lane = free_lane(s.y0, s.y1, e.y0, e.y1)
+        return [s.x, s.y, s1x, s.y, s1x, lane, e1x, lane, e1x, e.y, e.x, e.y]
+    }
+    let lane = free_lane(s.x0, s.x1, e.x0, e.x1)
+    [s.x, s.y, s.x, s1y, lane, s1y, lane, e1y, e.x, e1y, e.x, e.y]
+}
+
+/// Drops repeated points, and joins runs that go on in a straight line.
+priv fn joined_runs(p: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = [p[0], p[1]]
+    for k in 1..p.len() / 2 {
+        let x = p[2 * k]
+        let y = p[2 * k + 1]
+        let n = out.len()
+        let same_x = (x - out[n - 2]).abs() < 0.01
+        let same_y = (y - out[n - 1]).abs() < 0.01
+        if same_x && same_y { continue }
+        if n >= 4 && (same_x && (out[n - 4] - out[n - 2]).abs() < 0.01 || same_y && (out[n - 3] - out[n - 1]).abs() < 0.01) {
+            out[n - 2] = x
+            out[n - 1] = y
+        } else {
+            out.push(x)
+            out.push(y)
+        }
+    }
+    out
+}
+
+/// Moves a point of a route toward another by `amount`, but not all the way.
+priv fn pull_end(mut p: Vec<f64>, at: u64, toward: u64, amount: f64) {
+    let dx = p[2 * toward] - p[2 * at]
+    let dy = p[2 * toward + 1] - p[2 * at + 1]
+    let len = hypot(dx, dy)
+    let t = geo.js.min(amount, geo.js.max(0.0, len - 1.0))
+    if len <= 0.0 || t <= 0.0 { return }
+    p[2 * at] += dx / len * t
+    p[2 * at + 1] += dy / len * t
+}
+
+/// The line through a route's points, with its corners rounded.
+priv fn arch_path(points: [f64], start_trim: f64, end_trim: f64) -> str {
+    let p = std.slice.to_vec(points)
+    let n = p.len() / 2
+    pull_end(mut p, 0, 1, start_trim)
+    pull_end(mut p, n - 1, n - 2, end_trim)
+    let out = "M${xy(p[0], p[1])}"
+    for i in 1..n - 1 {
+        let (x, y) = (p[2 * i], p[2 * i + 1])
+        let (bx, by) = (x - p[2 * i - 2], y - p[2 * i - 1])
+        let (ax, ay) = (p[2 * i + 2] - x, p[2 * i + 3] - y)
+        let before = hypot(bx, by)
+        let after = hypot(ax, ay)
+        let r = geo.js.min(geo.js.min(6.0, before / 2.0), after / 2.0)
+        if r < 0.5 {
+            out.push("L${xy(x, y)}")
+        } else {
+            out.push("L${xy(x - bx / before * r, y - by / before * r)}Q${xy(x, y)} ${xy(x + ax / after * r, y + ay / after * r)}")
+        }
+    }
+    out.push("L${xy(p[2 * n - 2], p[2 * n - 1])}")
+    out
+}

@@ -30,6 +30,23 @@ priv struct Item {
     bounds: geo.Bounds
 }
 
+/// What is known of an element from the last update, so that one that didn't change isn't looked at again.
+@derive(Copy)
+priv struct Known {
+    version: u64 = 0
+    nonce: u32 = 0
+    /// A hash of the elements it is tied to: its label, container, frame and groups. 0 when there are none.
+    ties: u64 = 0
+    /// The update in which it or something it is tied to was last different.
+    changed: u64 = 0
+    /// Where its items were in the update `seen`.
+    item: u32 = 0
+    count: u32 = 0
+    seen: u64 = 0
+}
+
+priv const NO_ITEM: u32 = 0xFFFF_FFFF
+
 pub struct StaticScene {
     /// The scene under the elements' cached drawings: draw it with `lists()` and `view()`.
     pub list: raster.List = raster.List.new()
@@ -46,14 +63,25 @@ pub struct StaticScene {
     /// The bounds of every element in scene order, for finding the visible ones without touching the elements.
     priv boxes: Vec<geo.Bounds> = []
     priv boxes_key: Option<(u64, u64, u64, u32)> = .None
+    /// In scene order, like `boxes`.
+    priv known: Vec<Known> = []
     priv is_lost: bool = false
     priv visible: Vec<u64> = []
     priv items: Vec<Item> = []
     priv shown: Vec<Item> = []
+    /// For each of `items` the same one in `shown`, where that is known.
+    priv kept_from: Vec<u32> = []
     priv frame: u64 = 1
     priv look: Look = Look {}
     priv look_key: u64 = 0
     priv look_epoch: u64 = 1
+    /// What `items` was made for besides the scroll, and which elements were in view then.
+    priv items_key: Option<u64> = .None
+    /// The same without the elements.
+    priv settings_key: Option<u64> = .None
+    priv in_view: Vec<u64> = []
+    /// Whether an element with a link was in view. Selected ones hide their icon.
+    priv has_links: bool = false
 }
 
 pub fn StaticScene.new() -> StaticScene { StaticScene {} }
@@ -61,7 +89,7 @@ pub fn StaticScene.new() -> StaticScene { StaticScene {} }
 /// Call when another document is opened: positions and versions of the old one mean nothing in it.
 pub fn StaticScene.reset(mut s: StaticScene) { s = StaticScene.new() }
 
-/// How many drawings are on screen.
+/// How many drawings are on screen or close to it.
 pub fn StaticScene.drawn(s: StaticScene) -> u64 { s.items.len() }
 /// The picture of the last update was lost: the next one is all new.
 pub fn StaticScene.forget_picture(mut s: StaticScene) { s.is_lost = true }
@@ -86,7 +114,6 @@ pub fn StaticScene.update(
     mut s: StaticScene, scene: model.Scene, state: model.AppState, input: SceneInput, mut fonts: typeface.Fonts, mut images: ImageCache,
     mut damage: Damage
 ) needs { std.tasks.Tasks } {
-    s.frame += 1
     let grid = PixelGrid { zoom: state.zoom, dpr: input.dpr, is_loose: state.should_cache_ignore_zoom }
     let width = device_size(state.width, input.dpr)
     let height = device_size(state.height, input.dpr)
@@ -101,9 +128,23 @@ pub fn StaticScene.update(
     s.scroll = grid.scroll(state.scroll_x, state.scroll_y)
     s.refresh_look(state, input, images, is_dark)
 
+    s.find_visible(scene, state)
+    let settings = s.settled_key(scene, state, input)
+    let key: Option<u64> = if settings is .Some(hash) { .Some(s.with_elements(hash)) } else { .None }
+    if key.is_some() && key == s.items_key && s.visible == s.in_view {
+        if s.is_new { damage.add_all() }
+        return
+    }
+    let keeps_same = settings.is_some() && settings == s.settings_key
+    s.items_key = key
+    s.settings_key = settings
+    s.in_view.clear()
+    s.in_view.append_copy(s.visible)
+    s.frame += 1
     std.mem.swap(mut s.items, mut s.shown)
     s.items.clear()
-    s.collect(scene, state, input, mut fonts, mut images)
+    s.kept_from.clear()
+    s.collect(scene, state, input, mut fonts, mut images, keeps_same)
     s.compose()
     if s.is_new { damage.add_all() } else { s.compare(mut damage) }
     for i in 0..s.items.len() {
@@ -113,6 +154,45 @@ pub fn StaticScene.update(
     }
     let in_use = s.items.len()
     s.drawings.trim(s.frame, in_use)
+}
+
+priv fn StaticScene.with_elements(s: StaticScene, settings: u64) -> u64 {
+    let h = shape.KeyHash { state: settings }
+    if s.boxes_key is .Some((nonce, _, _, last)) {
+        h.word(nonce)
+        h.word(last.to_u64())
+    }
+    h.state
+}
+
+/// A hash of all that `collect` reads besides the elements in view. `.None` while something is going on that it reads
+/// more for: then everything is collected anew.
+priv fn StaticScene.settled_key(s: StaticScene, scene: model.Scene, state: model.AppState, input: SceneInput) -> Option<u64> {
+    let is_choosing = if state.open_dialog is .Some(dialog) { dialog is .ElementLinkSelector { .. } } else { false }
+    if is_choosing || state.frame_to_highlight.is_some() || !input.pending_flowchart_nodes.is_empty() || state.search_matches.is_some() { return .None }
+    let h = shape.KeyHash {}
+    if s.boxes_key is .Some((_, structure, count, _)) {
+        h.word(structure)
+        h.word(count)
+    }
+    h.word(s.look_epoch)
+    h.num(s.grid.zoom)
+    h.num(s.grid.dpr)
+    h.flag(s.grid.is_loose)
+    h.flag(state.selected_elements_are_being_dragged)
+    h.flag(state.frame_rendering.enabled)
+    h.flag(state.frame_rendering.clip)
+    h.flag(state.frame_rendering.name)
+    h.flag(state.frame_rendering.outline)
+    h.text(state.new_element ?? "")
+    h.text(state.editing_text_element ?? "")
+    h.text(state.cropping_element_id ?? "")
+    h.text(state.editing_frame ?? "")
+    for id in input.pending_erasure.items_view() { h.text(id) }
+    if s.has_links { for id in state.selected_element_ids.items_view() { h.text(id) } }
+    let viewport = shape.Viewport.of(state)
+    for i in scene.frames() { h.flag(shape.is_element_in_viewport(scene.elements[i], scene, viewport)) }
+    .Some(h.state)
 }
 
 /// The bounds of all elements on the canvas as of the last update, but for the ones being drawn or typed.
@@ -164,9 +244,17 @@ priv fn StaticScene.find_visible(mut s: StaticScene, scene: model.Scene, state: 
     let n = scene.elements.len()
     let key = (scene.nonce, scene.structure, n, if n > 0 { scene.elements[n - 1].version_nonce } else { 0u32 })
     if s.boxes_key != .Some(key) {
+        let is_same_order = if s.boxes_key is .Some((_, structure, count, _)) { structure == scene.structure && count == n } else { false }
         s.boxes_key = .Some(key)
-        s.boxes.clear()
-        for i in 0..n { s.boxes.push(if scene.elements[i].is_deleted { NOWHERE } else { s.bounds.bounds(scene, i) }) }
+        if is_same_order { s.look_for_changes(scene) } else {
+            s.boxes.clear()
+            s.known.clear()
+            for i in 0..n {
+                s.boxes.push(NOWHERE)
+                s.known.push(Known { ties: ties_of(scene.elements[i]) })
+                s.look_again(scene, i)
+            }
+        }
     }
     let v = shape.Viewport.of(state).visible_scene_bounds()
     s.visible.clear()
@@ -178,21 +266,78 @@ priv fn StaticScene.find_visible(mut s: StaticScene, scene: model.Scene, state: 
     }
 }
 
+/// Finds the elements that changed and those whose look depends on them.
+priv fn StaticScene.look_for_changes(mut s: StaticScene, scene: model.Scene) {
+    let changed: Vec<u64> = []
+    let is_far_reaching = false
+    for i in 0..scene.elements.len() {
+        let e = scene.elements[i]
+        if s.known[i].version == e.version && s.known[i].nonce == e.version_nonce { continue }
+        let ties = ties_of(e)
+        is_far_reaching = is_far_reaching || ties != s.known[i].ties || e.is_frame_like() || e.frame_id.is_some() && !e.group_ids.is_empty()
+        s.known[i].ties = ties
+        s.look_again(scene, i)
+        if ties != 0 { changed.push(i) }
+    }
+    if is_far_reaching {
+        for i in 0..scene.elements.len() { if s.known[i].ties != 0 { s.look_again(scene, i) } }
+        return
+    }
+    for i in changed {
+        let e = scene.elements[i]
+        if e.container_id is .Some(id) { if scene.position(id) is .Some(k) { s.look_again(scene, k) } }
+        if e.bound_elements is .Some(bound) { for b in bound { if scene.position(b.id) is .Some(k) { s.look_again(scene, k) } } }
+    }
+}
+
+priv fn StaticScene.look_again(mut s: StaticScene, scene: model.Scene, i: u64) {
+    let e = scene.elements[i]
+    s.boxes[i] = if e.is_deleted { NOWHERE } else { s.bounds.bounds(scene, i) }
+    s.known[i].version = e.version
+    s.known[i].nonce = e.version_nonce
+    s.known[i].changed = s.frame + 1
+}
+
+priv fn ties_of(e: model.Element) -> u64 {
+    let h = shape.KeyHash {}
+    let has_any = false
+    if e.frame_id is .Some(id) {
+        h.text(id)
+        has_any = true
+        for group in e.group_ids { h.text(group) }
+    }
+    h.word(1)
+    if e.container_id is .Some(id) {
+        h.text(id)
+        has_any = true
+    }
+    if e.bound_elements is .Some(bound) {
+        for b in bound {
+            h.text(b.id)
+            has_any = true
+        }
+    }
+    if has_any { h.state | 1 } else { 0 }
+}
+
 priv const NOWHERE: geo.Bounds = geo.Bounds {
     x1: std.f64.INFINITY, y1: std.f64.INFINITY, x2: -std.f64.INFINITY, y2: -std.f64.INFINITY
 }
 
 /// `getRenderableElements` and the three layers of `prepareStaticScene`.
 priv fn StaticScene.collect(
-    mut s: StaticScene, scene: model.Scene, state: model.AppState, input: SceneInput, mut fonts: typeface.Fonts, mut images: ImageCache
+    mut s: StaticScene, scene: model.Scene, state: model.AppState, input: SceneInput, mut fonts: typeface.Fonts, mut images: ImageCache,
+    keeps_same: bool
 ) needs { std.tasks.Tasks } {
-    s.find_visible(scene, state)
+    s.has_links = false
     // The element being drawn comes last, unless it is in a frame.
     let new_at: Option<u64> = .None
-    s.visible.retain({ i =>
-        let e = scene.elements[i]
-        !(is_element(state.editing_text_element, e) || is_element(state.new_element, e) && (e.frame_id ?? "") == "")
-    })
+    if state.editing_text_element.is_some() || state.new_element.is_some() {
+        s.visible.retain({ i =>
+            let e = scene.elements[i]
+            !(is_element(state.editing_text_element, e) || is_element(state.new_element, e) && (e.frame_id ?? "") == "")
+        })
+    }
     if state.new_element is .Some(id) {
         if scene.get(id) is .Some(e) {
             if (e.frame_id ?? "") == "" && !model.is_invisibly_small_element(e) { new_at = scene.position(id) }
@@ -203,11 +348,25 @@ priv fn StaticScene.collect(
     let checked = shape.CheckedGroups.new()
     let has_embeds = false
     for n in 0..s.visible.len() {
-        let e = scene.elements[s.visible[n]]
+        let at = s.visible[n]
+        let known = s.known[at]
+        if keeps_same && known.changed != s.frame && known.seen + 1 == s.frame {
+            s.known[at].item = s.items.len().to_u32()
+            s.known[at].seen = s.frame
+            for k in known.item..known.item + known.count {
+                s.items.push(s.shown[k])
+                s.kept_from.push(k)
+            }
+            continue
+        }
+        let e = scene.elements[at]
         if e.is_iframe_like() {
             has_embeds = true
             continue
         }
+        s.known[at].item = s.items.len().to_u32()
+        s.known[at].count = 0
+        s.known[at].seen = s.frame
         // Labels are drawn with their containers.
         if e.ty is .Text && shape.get_container_element(e, scene).is_some() { continue }
         let clip = s.clip_of(e, scene, state, mut checked)
@@ -216,6 +375,7 @@ priv fn StaticScene.collect(
             if !is_element(state.editing_text_element, label) { s.push_body(label, scene, state, input, mut fonts, mut images, clip) }
         }
         s.push_link(e, scene, state, input, .None)
+        s.known[at].count = s.items.len().to_u32() - s.known[at].item
     }
     if has_embeds {
         for n in 0..s.visible.len() {
@@ -392,7 +552,7 @@ fn StaticScene.redraw(
     s.drawings.slots[slot].place_key = 0
 }
 
-/// Shows a drawing where it was put, if any of it is on screen.
+/// Shows a drawing where it was put, unless its clip hides it.
 fn StaticScene.push_item(mut s: StaticScene, slot: u32, opacity: f64, clip: Option<geo.Bounds>) {
     let d = s.drawings.slots[slot]
     let bounds = d.bounds
@@ -404,13 +564,8 @@ fn StaticScene.push_item(mut s: StaticScene, slot: u32, opacity: f64, clip: Opti
             y2: std.num.min(bounds.y2, c.y2)
         }
     }
-    let on_screen = bounds.x1 + s.scroll.x < s.width.to_f64()
-        && bounds.y1 + s.scroll.y < s.height.to_f64()
-        && bounds.x2 + s.scroll.x > 0.0
-        && bounds.y2 + s.scroll.y > 0.0
-        && bounds.x1 < bounds.x2
-        && bounds.y1 < bounds.y2
-    if !on_screen { return }
+    if !(bounds.x1 < bounds.x2 && bounds.y1 < bounds.y2) { return }
+    s.kept_from.push(NO_ITEM)
     s.items.push(Item { slot, generation: d.generation, opacity, world: d.world, clip, gap: d.gap, bounds })
 }
 
@@ -466,7 +621,13 @@ priv fn StaticScene.compare(s: StaticScene, mut damage: Damage) {
     let last = s.frame - 1
     let kept: Vec<bool> = Vec.filled(s.shown.len(), false)
     let reached: i64 = -1
-    for item in s.items {
+    for i in 0..s.items.len() {
+        if s.kept_from[i] != NO_ITEM && s.kept_from[i].to_i64() > reached {
+            reached = s.kept_from[i].to_i64()
+            kept[s.kept_from[i]] = true
+            continue
+        }
+        let item = s.items[i]
         let d = s.drawings.slots[item.slot]
         if d.frame != last {
             damage.add_world(item.bounds, s.scroll)

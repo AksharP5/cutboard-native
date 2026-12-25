@@ -1,0 +1,182 @@
+/// What an architecture diagram says, and reading its text. Port of Pele's `diagrams/architecture/parser.ts` and `db.ts`.
+namespace mermaid
+
+/// A service, or a junction where edges meet. `parent` is the group it is in, empty outside every group.
+struct ArchNode { id: str, junction: bool = false, icon: str = "", icon_text: str = "", title: str = "", parent: str = "" }
+
+struct ArchGroup { id: str, icon: str = "", title: str = "", parent: str = "" }
+
+/// An end of an edge: the side of its node that it is on, left 0, right 1, top 2 or bottom 3, whether it has an arrowhead, and whether it stops at
+/// the border of the node's group.
+struct ArchEnd { id: str, side: u64, into: bool, at_group: bool }
+
+struct ArchEdge { a: ArchEnd, b: ArchEnd, title: str }
+
+/// Nodes to put in a row, or else in a column.
+struct ArchAlignment { row: bool, members: Vec<str> }
+
+struct ArchitectureDb { heading: Heading = Heading {}, nodes: Vec<ArchNode> = [], groups: Vec<ArchGroup> = [], edges: Vec<ArchEdge> = [], alignments: Vec<ArchAlignment> = [] }
+
+/// The direction letters come before names and give way to no longer token, so a name that starts with L, R, T or B is read as a direction and the
+/// rest, as in Mermaid.
+priv fn architecture_terminals() -> Vec<Terminal> {
+    let out: Vec<Terminal> = []
+    for word in ["architecture-beta", "junction", "service", "column", "group", "align", "row"] { out.push(literal_terminal(word, "ID")) }
+    out.append_move([literal_terminal("--", "YAML"), literal_terminal("in", "ID"), literal_terminal(":"), literal_terminal("-", "YAML"), terminal("ARROW_DIRECTION", "L|R|T|B", "LRTB"), literal_terminal("{group}")])
+    out.push(terminal("ARROW_INTO", "<|>", "<>"))
+    let acc = acc_terminals()
+    acc[0].opener = "[\\t ]*accDescr\\s*\\{"
+    out.append_move(move acc)
+    out.append_move([title_terminal("[-\\w]*\\w"), string_terminal(), terminal("ID", "[\\w]([-\\w]*\\w)?"), newline_terminal()])
+    out.append_move(hidden_terminals())
+    out.append_move([terminal("ARCH_ICON", "\\([\\w:-]+\\)", "("), terminal("ARCH_TITLE", "\\[(?:\"([^\"\\\\]|\\\\.)*\"|'([^'\\\\]|\\\\.)*'|[^\\[\\]\\r\\n]+)\\]", "[")])
+    out
+}
+
+/// The text of a label in brackets.
+priv fn arch_label(text: str) -> str {
+    let out = trim(text[1..text.len() - 1])
+    if out.len() == 1 && (out == "\"" || out == "'") { return "" }
+    if out.len() > 1 && (out.starts_with("\"") && out.ends_with("\"") || out.starts_with("'") && out.ends_with("'")) { out = out[1..out.len() - 1].clone().replace("\\\"", "\"").replace("\\'", "'") }
+    trim(out)
+}
+
+fn Lexemes.arch_group_of(mut r: Lexemes) -> str fails { Fault } { if r.eat("in") { r.expect("ID")? } else { "" } }
+
+priv fn arch_side(letter: str) -> u64 {
+    match letter {
+        "L" => 0
+        "R" => 1
+        "T" => 2
+        _ => 3
+    }
+}
+
+fn Lexemes.arch_edge(mut r: Lexemes) -> ArchEdge fails { Fault } {
+    let a = ArchEnd { id: r.take(), side: 0, into: false, at_group: r.eat("{group}") }
+    r.expect(":")?
+    a.side = arch_side(r.expect("ARROW_DIRECTION")?)
+    a.into = r.eat("ARROW_INTO")
+    let title = ""
+    if !r.eat("--") {
+        if !r.eat("-") { fail r.wrong("'--' or '-'") }
+        title = arch_label(r.expect("ARCH_TITLE")?)
+        r.expect("-")?
+    }
+    let into = r.eat("ARROW_INTO")
+    let side = arch_side(r.expect("ARROW_DIRECTION")?)
+    r.expect(":")?
+    let id = r.expect("ID")?
+    ArchEdge { a, b: ArchEnd { id, side, into, at_group: r.eat("{group}") }, title }
+}
+
+fn ArchitectureDb.node(db: ArchitectureDb, id: str) -> u64 {
+    for i in 0..db.nodes.len() { if db.nodes[i].id == id { return i } }
+    NONE
+}
+
+fn ArchitectureDb.group(db: ArchitectureDb, id: str) -> u64 {
+    for i in 0..db.groups.len() { if db.groups[i].id == id { return i } }
+    NONE
+}
+
+fn ArchitectureDb.check_new(db: ArchitectureDb, kind: str, id: str, parent: str) fails { Fault } {
+    let holder = if db.group(id) != NONE { "group" } else if db.node(id) != NONE { "node" } else { "" }
+    if !holder.is_empty() { fail plain_fault("The $kind id [$id] is already in use by another $holder", .Semantic) }
+    if parent.is_empty() { return }
+    if id == parent { fail plain_fault("The $kind [$id] cannot be placed within itself", .Semantic) }
+    if db.group(parent) != NONE { return }
+    if db.node(parent) != NONE { fail plain_fault("The $kind [$id]'s parent is not a group", .Semantic) }
+    fail plain_fault("The $kind [$id]'s parent does not exist. Please make sure the parent is created before this $kind", .Semantic)
+}
+
+fn ArchitectureDb.check_edge(db: ArchitectureDb, e: ArchEdge) fails { Fault } {
+    for (side, end) in [("left", e.a.clone()), ("right", e.b.clone())] {
+        if db.node(end.id) == NONE && db.group(end.id) == NONE { fail plain_fault("The $side-hand id [${end.id}] does not yet exist. Please create the service/group before declaring an edge to it.", .Semantic) }
+    }
+    for (side, end) in [("left", e.a.clone()), ("right", e.b.clone())] { if db.node(end.id) == NONE { fail plain_fault("The $side-hand id [${end.id}] is a group. Add {group} to a service inside it instead.", .Semantic) } }
+    let parent = db.nodes[db.node(e.a.id)].parent
+    if parent.is_empty() || parent != db.nodes[db.node(e.b.id)].parent { return }
+    for (side, end) in [("left", e.a.clone()), ("right", e.b.clone())] {
+        if end.at_group { fail plain_fault("The $side-hand id [${end.id}] is modified to traverse the group boundary, but the edge does not pass through two groups.", .Semantic) }
+    }
+}
+
+fn ArchitectureDb.check_alignment(db: ArchitectureDb, a: ArchAlignment) fails { Fault } {
+    let name = if a.row { "row" } else { "column" }
+    let seen: Vec<str> = []
+    for id in a.members {
+        if db.node(id) == NONE { fail plain_fault("align $name references [$id], which is not a service or junction", .Semantic) }
+        if contains_text(seen, id) { fail plain_fault("align $name lists [$id] more than once", .Semantic) }
+        seen.push(id.clone())
+    }
+}
+
+/// Groups are declared before all else, then services, junctions, edges and alignments, whatever their order in the text.
+fn parse_architecture(source: str, title: str) -> ArchitectureDb fails { Fault } {
+    let r = read_lexemes(source, architecture_terminals())?
+    let db = ArchitectureDb {}
+    let groups: Vec<ArchGroup> = []
+    let services: Vec<ArchNode> = []
+    let junctions: Vec<ArchNode> = []
+    r.newlines()
+    r.expect("architecture-beta")?
+    while !r.done() {
+        if r.eat("NEWLINE") { continue }
+        if r.heading(mut db.heading) {
+            r.end_of_line()?
+            continue
+        }
+        match r.name() {
+            "group" => {
+                r.i += 1
+                let g = ArchGroup { id: r.expect("ID")? }
+                if r.sees("ARCH_ICON") { g.icon = unwrapped(r.take()) }
+                if r.sees("ARCH_TITLE") { g.title = arch_label(r.take()) }
+                g.parent = r.arch_group_of()?
+                groups.push(g)
+            }
+            "service" => {
+                r.i += 1
+                let s = ArchNode { id: r.expect("ID")? }
+                if r.sees("STRING") { s.icon_text = string_value(r.take()) } else if r.sees("ARCH_ICON") { s.icon = unwrapped(r.take()) }
+                if r.sees("ARCH_TITLE") { s.title = arch_label(r.take()) }
+                s.parent = r.arch_group_of()?
+                services.push(s)
+            }
+            "junction" => {
+                r.i += 1
+                junctions.push(ArchNode { id: r.expect("ID")?, junction: true, parent: r.arch_group_of()? })
+            }
+            "ID" => db.edges.push(r.arch_edge()?)
+            "align" => {
+                r.i += 1
+                if !(r.name() is "row" | "column") { fail r.wrong("'row' or 'column'") }
+                let row = r.take() == "row"
+                let members: Vec<str> = [r.expect("ID")?, r.expect("ID")?]
+                while r.sees("ID") { members.push(r.take()) }
+                db.alignments.push(ArchAlignment { row, members })
+            }
+            _ => fail r.wrong("a group, a service, a junction, an edge, an alignment, a title, or a line break")
+        }
+        r.end_of_line()?
+    }
+    for g in groups {
+        db.check_new("group", g.id, g.parent)?
+        db.groups.push(g.clone())
+    }
+    for s in services {
+        db.check_new("service", s.id, s.parent)?
+        db.nodes.push(s.clone())
+    }
+    for j in junctions {
+        db.check_new("junction", j.id, j.parent)?
+        db.nodes.push(j.clone())
+    }
+    for e in db.edges { db.check_edge(e)? }
+    for a in db.alignments { db.check_alignment(a)? }
+    db.heading = db.heading.or(title)
+    db
+}
+
+priv fn unwrapped(text: str) -> str { text[1..text.len() - 1].clone() }
