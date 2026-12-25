@@ -9,6 +9,8 @@ pub struct WindowOptions {
     pub min_width: f64 = 320.0
     pub min_height: f64 = 240.0
     pub maximized: bool = false
+    /// `Window.present` waits for the screen to refresh.
+    pub vsync: bool = true
 }
 
 /// Sizes of a window. `scale` is `devicePixelRatio`: physical pixels per logical pixel.
@@ -59,7 +61,7 @@ pub fn App.open_window(mut _app: App, options: WindowOptions) -> Window needs { 
     Sdl.destroy_properties(render_props)
     if renderer == 0 { fail sdl_error("draw in the window") }
     // Software and headless renderers have no vertical sync to wait for.
-    let _ = Sdl.set_render_vsync(renderer, 1)
+    let _ = Sdl.set_render_vsync(renderer, if options.vsync { 1 } else { 0 })
 
     let window = Window { id: Sdl.get_window_id(handle), handle, renderer, maximize: options.maximized }
     window.set_min_size(options.min_width, options.min_height)
@@ -96,6 +98,13 @@ pub fn Window.metrics(w: Window) -> Metrics needs { Sdl } {
         pixel_height: pixel_h.to_u32()
         scale: if scale > 0.0 { scale } else { 1.0 }
     }
+}
+
+/// The width in logical pixels of the display the window is on, or 0 where the system doesn't tell.
+pub fn Window.display_width(w: Window) -> f64 needs { Sdl } {
+    let area: [i32; 4] = [0; 4]
+    if !Sdl.get_display_bounds(Sdl.get_display_for_window(w.handle), mut area) { return 0.0 }
+    area[2].to_f64() * unit_scale(w.handle)
 }
 
 priv fn window_state(handle: u64) -> WindowState needs { Sdl } {
