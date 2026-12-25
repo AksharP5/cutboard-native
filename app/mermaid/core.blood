@@ -58,8 +58,42 @@ priv fn read_source(text: str, limit: u64, extra: Conf) -> Source fails { Fault 
              written: "${normalize_breaks(text)}\n", steps }
 }
 
+/// The place in the definition that `offset` of the parsed text comes from.
+priv fn Source.origin(s: Source, offset: u64) -> u64 {
+    let place = offset
+    let k = s.steps.len()
+    while k > 0 {
+        k -= 1
+        place = step_input(s.steps[k], place)
+    }
+    std.num.min<u64>(place, s.written.len())
+}
+
+/// Puts the places that `written_line` and its like stand for into a message.
+priv fn Source.fill_places(s: Source, message: str) -> str {
+    if !message.contains("\u{2}") { return message[..].clone() }
+    let out = ""
+    let last: u64 = 0
+    for m in rx("\u{2}([LCOD])(\\d+),(\\d+)\u{3}").find_all(message) {
+        let place = s.origin(to_number(m.text(message, 2)).to_u64())
+        let more = to_number(m.text(message, 3)).to_u64()
+        let before: view str = s.written[..place]
+        out.push(message[last..m.start()])
+        let n = match m.text(message, 1) {
+            "L" => count_byte(before, '\n') + 1 + more
+            "C" => units(before[(last_index_of(before, "\n") + 1).to_u64()..]) + 1 + more
+            "O" => units(before)
+            _ => units(s.written[place..s.origin(more)])
+        }
+        out.push("$n")
+        last = m.end()
+    }
+    out.push(message[last..])
+    out
+}
+
 /// The error with its place in the definition written into the message, and entity codes as they were written.
 fn Source.placed(s: Source, e: Fault) -> Fault {
     let message = if e.at < 0 { e.message.clone() } else { located(s.text, e.at.to_u64(), s.written, s.steps, e.message, e.style) }
-    Fault { message: written_codes(message), code: e.code }
+    Fault { message: written_codes(s.fill_places(message)), code: e.code }
 }
