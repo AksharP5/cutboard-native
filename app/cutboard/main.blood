@@ -1,4 +1,4 @@
-/// `cutboard [FILE]`: draw in a window.
+/// `cutboard [FILE]`: draw in a window. Everything else on the command line is for `service`.
 namespace cutboard
 
 pub const APP_ID: str = "dev.akshar.Cutboard"
@@ -9,33 +9,68 @@ priv extern service Hook {
     fn resized() -> std.ffi.CFn<fn(u64, u64) -> bool>;
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns } {
+/// Other programs that ask for something wake the window, wherever it waits.
+priv layer Wake(waker: platform.Waker): service.Doorbell needs { platform.Sdl } { fn ring() { waker.wake(0) } }
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.TlsRoots, std.sys.Dns } {
     let started = std.sys.Clock.now()
     let words: Vec<str> = []
     while std.sys.Env.arg(words.len()) is .Some(word) { words.push(move word) }
-    let failure: Option<platform.Error> = .None
+    // Before there are threads, which would get the signals instead.
+    let signals = service.hear_signals(words)
+    let code: u8 = 0
     provide { platform.Sdl, typeface.SystemFonts.Installed, Hook, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true }) } {
-        failure = if words.len() > 0 && words[0] == "--measure" {
+        if words.len() > 0 && words[0] == "--measure" {
+            if move signals is .Some(w) { let _ = try std.sys.Signals.close(move w) }
             let counts = [n.parse_u64() ?? 0 for n in words[1..]]
             if counts.is_empty() { counts = [0, 1000, 10_000] }
-            (try measure(counts, started)).err()
+            if (try measure(counts, started)) is .Err(e) { code = report(e) }
         } else {
-            (try run(if words.len() > 0 { .Some(words[0].clone()) } else { .None })).err()
+            match service.start(words, VERSION, font_path(), move signals) {
+                .Done(then) => { code = then }
+                .Window(asked) => { if (try run(asked)) is .Err(e) { code = report(e) } }
+            }
         }
     }
-    if failure is .Some(e) {
-        std.sys.Stdio.eprintln("cutboard: could not ${e.action}: ${e.reason}")
-        return 1
-    }
-    0
+    code
+}
+
+/// Tells somebody who may have no terminal that the program could not start.
+priv fn report(e: platform.Error) -> u8 needs { std.sys.Stdio, platform.Sdl } {
+    let what = "Cutboard could not ${e.action}: ${e.reason}"
+    std.sys.Stdio.eprintln(what)
+    let _ = try platform.message_box(.None, .Error, "Cutboard", what, ["Close"])
+    1
 }
 
 /// The window from its start to its end.
-priv fn run(file: Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks, http.Client, platform.Sdl, typeface.SystemFonts, Hook } fails { platform.Error } {
+priv fn run(asked: service.OpenWindow) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks, http.Client, platform.Sdl, typeface.SystemFonts, Hook } fails { platform.Error } {
+    let places = service.Places.find()
+    let opened = try service.open_door(places, asked.socket)
+    let door = match move opened {
+        .Ok(d) => move d
+        .Err(why) => fail platform.Error { action: "start", reason: why.message }
+    }
+    let failure = (try run_at(door, places, asked)).err()
+    door.close()
+    if failure is .Some(e) { fail e }
+}
+
+priv fn run_at(door: service.Door, places: service.Places, asked: service.OpenWindow) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks, http.Client, platform.Sdl, typeface.SystemFonts, Hook } fails { platform.Error } {
     let app = platform.App.open(platform.AppInfo { name: "Cutboard", version: VERSION, id: APP_ID })?
-    let window = app.open_window(platform.WindowOptions { title: "Cutboard" })?
-    let desk = Desk.open(move window)?
-    if file is .Some(path) { desk.jobs.push(.Open { path: path.clone() }) }
+    let settings = Settings.read(places.old_data)
+    let window = app.open_window(settings.window())?
+    let desk = Desk.open(move window, move settings, places, door.address)?
+    if desk.show_drawing(asked.file) is .Elsewhere {
+        desk.close()
+        app.close()
+        return
+    }
+    if asked.link is .Some(link) {
+        let now = desk.time.now()
+        if (try desk.host.session.go_to(mut desk.editor, link, now)) is .Err(why) { desk.say(why.message) }
+    }
+    desk.jobs.push(.ReadLibrary { places: places.clone(), seen: "" })
     let board: u64 = 0
     match move std.hot.try_box_new<Desk>(move desk) {
         .Ok(handle) => { board = handle }
@@ -48,7 +83,7 @@ priv fn run(file: Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, s
     let files = std.sync.Channel.unbounded<Job>()
     let pictures = std.sync.Channel.unbounded<Job>()
     let answers = std.sync.Channel.unbounded<Answer>()
-    let failure = work_and_wait(mut app, board, files, pictures, answers)
+    let failure = work_and_wait(mut app, board, door, files, pictures, answers)
     std.sync.Channel.release(move files)
     std.sync.Channel.release(move pictures)
     std.sync.Channel.release(move answers)
@@ -59,29 +94,32 @@ priv fn run(file: Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, s
 }
 
 /// The loop of the window, with the workers beside it. Files that are still to be written when it ends are.
-priv fn work_and_wait(mut app: platform.App, board: u64, files: std.sync.Channel<Job>, pictures: std.sync.Channel<Job>, answers: std.sync.Channel<Answer>) -> Option<platform.Error> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, http.Client, platform.Sdl, typeface.SystemFonts } {
+priv fn work_and_wait(mut app: platform.App, board: u64, door: service.Door, files: std.sync.Channel<Job>, pictures: std.sync.Channel<Job>, answers: std.sync.Channel<Answer>) -> Option<platform.Error> needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.tasks.Tasks, http.Client, platform.Sdl, typeface.SystemFonts } {
     let waker = app.waker()
     scope {
         let clerk = fork { work(files, answers, waker) }
         let painter = fork { work(pictures, answers, waker) }
-        let failure = loop_until_closed(mut app, board, files, pictures, answers)
+        let porter = fork { provide { Wake(waker) } { door.work() } }
+        let failure = loop_until_closed(mut app, board, door, files, pictures, answers)
         while pictures.try_recv() is .Ok(_) {}
         std.sync.Channel.close(pictures)
         std.sync.Channel.close(files)
+        door.stop()
         std.tasks.Task.join_ok(move clerk)
         std.tasks.Task.join_ok(move painter)
+        std.tasks.Task.join_ok(move porter)
         failure
     }
 }
 
-priv fn loop_until_closed(mut app: platform.App, board: u64, files: std.sync.Channel<Job>, pictures: std.sync.Channel<Job>, answers: std.sync.Channel<Answer>) -> Option<platform.Error> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, platform.Sdl, typeface.SystemFonts } {
+priv fn loop_until_closed(mut app: platform.App, board: u64, door: service.Door, files: std.sync.Channel<Job>, pictures: std.sync.Channel<Job>, answers: std.sync.Channel<Answer>) -> Option<platform.Error> needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Process, std.tasks.Tasks, platform.Sdl, typeface.SystemFonts } {
     let next: Next = .Frame
     while true {
         // The box is full while this waits, so that a resize can be drawn.
         let first: Option<platform.Event> = if next is .Wait { .Some(app.next()) } else { app.poll() }
         let desk = std.hot.box_take<Desk>(board)
         while answers.try_recv() is .Ok(answer) { desk.take_answer(mut app, move answer) }
-        let turned = try desk.turn(mut app, move first)
+        let turned = try desk.turn(mut app, door, move first)
         for job in move std.mem.take(mut desk.jobs) {
             let _ = if job.is_picture() { pictures.send(move job) } else { files.send(move job) }
         }

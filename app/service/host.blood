@@ -34,7 +34,9 @@ priv const PATIENCE_NS: u64 = 3_000_000_000
 /// away when a window wants it.
 pub fn Host.new(places: Places, font_path: str, pid: u64, address: str, is_window: bool) -> Host needs { std.sys.Fs, std.sys.Net, std.sys.Unix } {
     sweep_sockets(places)
-    Host { session: Session.new(places, font_path, pid), address: address.clone(), is_window }
+    let session = Session.new(places, font_path, pid)
+    session.looks_by_itself = !is_window
+    Host { session: move session, address: address.clone(), is_window }
 }
 
 /// Shows another drawing, or without a path the untitled one. What was open is saved or kept first. Fails `BUSY` when
@@ -220,6 +222,66 @@ fn Host.tell_listeners(mut h: Host, e: editor.Editor, door: Door) {
         h.listeners[i].revision = h.session.revision
         h.listeners[i].versions = versions.clone()
     }
+}
+
+/// Saves the drawing to a file that is its own from then on. Fails `FILE_EXISTS` when something is there and `replaces`
+/// is false, and `FILE_CONFLICT` when something else changed its file and `is_sure` is false.
+pub fn Host.save_to(mut h: Host, mut e: editor.Editor, path: str, replaces: bool, is_sure: bool, now: f64) needs { std.sys.Fs } fails { Failure } {
+    let wanted = whole_path(path) catch { why => fail failure("UNREADABLE", "$why") }
+    h.session.finish_typing(mut e, now)
+    h.session.finish_interaction(mut e, now)
+    h.session.revision += 1
+    if h.session.file.path == .Some(wanted.clone()) {
+        h.session.file.save(h.session.places, e, is_sure)?
+        return
+    }
+    if !replaces && ((try std.sys.Fs.exists(wanted)).ok() ?? true) { fail failure("FILE_EXISTS", "File already exists: $wanted") }
+    let .Some(claim) = claim_drawing(h.session.places, wanted)? else { fail failure("BUSY", "$wanted is open in another Cutboard.") }
+    let file = DrawingFile { path: .Some(wanted.clone()), extras: h.session.file.extras.clone() }
+    let saved = try file.save(h.session.places, e, true)
+    if saved is .Err(why) {
+        claim.release()
+        fail failure(why.code, why.message)
+    }
+    let old = std.mem.replace(mut h.session.file, move file)
+    if old.path is .Some(left) {
+        // What it had that its file didn't is in the new file now.
+        let _ = try std.sys.Fs.remove(h.session.places.journal(left))
+        if old.saves_itself { put_away(h.session.places, left, now) }
+    }
+    h.let_go()
+    h.take_over(move claim, wanted)
+}
+
+/// The untitled drawing got a name, so the next untitled one starts empty. The file stays among the backups.
+priv fn put_away(places: Places, path: str, now: f64) needs { std.sys.Fs } {
+    let backups = join(places.state, "backups")
+    let _ = try {
+        make_private_folder(places.state)?
+        make_private_folder(backups)?
+        std.sys.Fs.rename(path, join(backups, "${now.to_u64()}-${base_name(path)}"))?
+    }
+}
+
+/// Whether closing the drawing now would lose something. A drawing that saves itself is saved here, and only counts
+/// when that fails.
+pub fn Host.has_unsaved_work(mut h: Host, mut e: editor.Editor, now: f64) -> bool needs { std.sys.Fs } {
+    h.session.finish_typing(mut e, now)
+    h.session.finish_interaction(mut e, now)
+    h.session.file.check_dirty(e)
+    if !h.session.file.is_dirty { return false }
+    if h.session.file.path.is_none() { return e.scene.elements.any({ x => !x.is_deleted }) }
+    if h.session.file.saves_itself { return (try h.session.file.save(h.session.places, e, false)).is_err() }
+    true
+}
+
+/// Forgets the unsaved work that was kept for a drawing which isn't open any more.
+pub fn forget_unsaved_work(places: Places, path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove(places.journal(path)) }
+
+/// Lets go of unsaved work: nothing is saved or kept when the drawing closes.
+pub fn Host.forget_changes(mut h: Host) needs { std.sys.Fs } {
+    if h.session.file.path is .Some(path) { forget_unsaved_work(h.session.places, path) }
+    h.session.file = DrawingFile {}
 }
 
 /// Before the process ends: saves or keeps the drawing, and gives it back.
