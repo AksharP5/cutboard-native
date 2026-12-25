@@ -7,9 +7,10 @@ import { boxOf, HEIGHT, WIDTH } from "./screen";
 import React from "react";
 import { vi } from "vitest";
 import { MIME_TYPES, reseed, setDateTimeForTests } from "@excalidraw/common";
-import { getLineWidth, isElementLink } from "@excalidraw/element";
+import { getLineWidth, hitElementItself, isElementLink, newElement } from "@excalidraw/element";
 import { CaptureUpdateAction } from "@excalidraw/history";
-import type { ExcalidrawElement, FileId, FontString } from "@excalidraw/element/types";
+import { pointFrom } from "@excalidraw/math";
+import type { ElementsMap, ExcalidrawElement, FileId, FontString } from "@excalidraw/element/types";
 
 import { Excalidraw } from "../../index";
 import { world } from "./browser";
@@ -407,6 +408,17 @@ export class Recorder {
 
   wait(ms: number) { return this.step({ do: "wait", wait: ms }, () => {}); }
 
+  /**
+   * The window gets or loses the keyboard. Upstream keeps the answer of its last hit test, and gives it again for an
+   * element that a drag has moved since; that is forgotten here.
+   */
+  focus(gained: boolean) {
+    return this.step({ do: "focus", gained }, () => {
+      hitElementItself({ point: pointFrom(FAR.x, FAR.y), element: FAR, threshold: 1, elementsMap: new Map() as ElementsMap });
+      fireEvent[gained ? "focus" : "blur"](window);
+    });
+  }
+
   /** State as the replayer sets it: the names of `AppState`, with the ids of the script. */
   patch(patch: Partial<AppState>) {
     const byId = Object.fromEntries(ID_MAPS.filter(key => patch[key]).map(key => [
@@ -448,6 +460,8 @@ export const codeOf = (key: string) => {
     "[": "BracketLeft", "]": "BracketRight", "{": "BracketLeft", "}": "BracketRight", ";": "Semicolon", "'": "Quote",
     "\\": "Backslash", Shift: "ShiftLeft", Control: "ControlLeft", Alt: "AltLeft", Meta: "MetaLeft" } as Record<string, string>)[key] ?? key;
 };
+
+const FAR = newElement({ type: "rectangle", x: -1e6, y: -1e6, width: 10, height: 10 });
 
 const START = Date.UTC(2026, 0, 1);
 
