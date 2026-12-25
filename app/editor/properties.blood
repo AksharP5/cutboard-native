@@ -1,0 +1,323 @@
+/// What the styles panel shows: which controls, and the value of each. Port of `shapeActionPredicates.ts`,
+/// `showSelectedShapeActions.ts`, `getFormValue` and the `PanelComponent`s of `actionProperties.tsx`. Only reads.
+namespace editor
+
+/// `getShapeActionPredicates`: which controls matter to the tool, the selection, or the text or element being made.
+@derive(Copy, Eq, Show)
+pub struct StyleSections {
+    pub has_selection: bool
+    /// Duplicate, delete, group and the like.
+    pub extra_actions: bool
+    pub stroke_color: bool
+    pub background_color: bool
+    pub fill: bool
+    pub stroke_width: bool
+    pub freedraw_mode: bool
+    pub stroke_style: bool
+    pub sloppiness: bool
+    pub roundness: bool
+    pub arrow_type: bool
+    pub arrowheads: bool
+    pub text: bool
+    pub text_align: bool
+    pub vertical_align: bool
+    pub opacity: bool
+    pub layers: bool
+    pub align: bool
+    pub distribute: bool
+    pub link: bool
+    /// `linkSingleOnly`: for the compact panels, which offer no link on a container with a label.
+    pub link_in_compact: bool
+    pub crop_editor: bool
+    pub line_editor: bool
+}
+
+/// `getFormValue` of every control. `.None` shows that the selection has different values, or none.
+@derive(Eq, Show)
+pub struct StyleValues {
+    pub stroke_color: Option<str>
+    pub background_color: Option<str>
+    pub fill_style: Option<model.FillStyle>
+    pub stroke_width: Option<model.StrokeWidthKey>
+    pub stroke_style: Option<model.StrokeStyle>
+    pub roughness: Option<f64>
+    pub freedraw_mode: model.StrokeVariability
+    /// The slider then stands at `current_item_opacity`.
+    pub opacity: Option<f64>
+    pub roundness: Option<model.StrokeRoundness>
+    pub arrow_type: Option<model.ArrowType>
+    pub start_arrowhead: Option<model.Arrowhead>
+    pub end_arrowhead: Option<model.Arrowhead>
+    pub font_family: Option<model.FontFamily>
+    pub font_size: Option<f64>
+    pub text_align: Option<model.TextAlign>
+    pub vertical_align: Option<model.VerticalAlign>
+}
+
+/// `showSelectedShapeActions`: whether to show the styles panel at all.
+pub fn Editor.shows_style_panel(mut e: Editor) -> bool {
+    let s = e.state
+    if s.view_mode_enabled || e.is_linking() { return false }
+    if s.editing_text_element.is_some() { return true }
+    if !(s.active_tool.ty is .Selection | .Lasso | .Eraser | .Hand | .Laser) { return true }
+    e.selection().len() > 0
+}
+
+pub fn Editor.style_sections(mut e: Editor) -> StyleSections {
+    let targets = model.get_target_elements(e.scene, e.state)
+    let tool = e.state.active_tool.ty
+    let drawn = drawn_type(tool)
+    let is_shape_tool = tool is .Autoshape
+    let types: Vec<model.ElementType> = [e.scene.elements[i].ty for i in targets]
+    if drawn is .Some(ty) { types.push(ty) }
+
+    let has_selection = targets.len() > 0
+    let only: Option<u64> = if targets.len() == 1 { .Some(targets[0]) } else { .None }
+    let is_labelled_container = targets.len() == 2 && targets.any { i => has_label(e.scene.elements[i]) }
+    let is_making = e.state.editing_text_element.is_some() || e.state.new_element.is_some()
+    let is_editing_line = if e.state.selected_linear_element is .Some(line) { line.is_editing } else { false }
+    let has_freedraw = targets.any { i => e.scene.elements[i].ty is .Freedraw }
+    let has_fill = targets.any { i => shape.has_fill_style(e.scene.elements[i].ty) && !model.is_transparent(e.scene.elements[i].background_color) }
+    let tool_fills = is_shape_tool || (if drawn is .Some(ty) { shape.has_fill_style(ty) } else { false })
+    let selects_freedraw = e.selection().any { i => e.scene.elements[i].ty is .Freedraw }
+
+    StyleSections {
+        has_selection
+        extra_actions: has_selection && !is_making
+        stroke_color: can_change_stroke_color(e, targets, is_shape_tool, drawn)
+        background_color: is_shape_tool || tool is .BucketFill || types.any { ty => shape.has_background(ty) }
+            // Editing a note's label, a pick colours the note.
+            || targets.any { i => shape.has_background(e.scene.elements[shape.get_color_target_element(e.scene, i, .Background)].ty) }
+        fill: tool is .BucketFill || has_fill || tool_fills && !model.is_transparent(e.state.current_item_background_color)
+        stroke_width: is_shape_tool || types.any { ty => shape.has_stroke_width(ty) }
+        freedraw_mode: types.any { ty => shape.has_freedraw_mode(ty) }
+        stroke_style: is_shape_tool || types.any { ty => shape.has_stroke_style(ty) }
+        sloppiness: is_shape_tool || types.any { ty => shape.has_roughness(ty) }
+        roundness: types.any { ty => shape.can_change_roundness(ty) }
+        arrow_type: types.any { ty => ty is .Arrow }
+        arrowheads: types.any { ty => shape.can_have_arrowheads(ty) }
+        text: types.any { ty => ty is .Text }
+        text_align: tool is .Text || shape.supports_horizontal_align(e.scene, targets)
+        vertical_align: shape.should_allow_vertical_align(e.scene, targets)
+        opacity: !is_shape_tool || has_selection
+        layers: !(tool is .Freedraw) && !is_shape_tool && !has_freedraw || selects_freedraw
+        align: !is_labelled_container && predicate(mut e, .AlignTop)
+        distribute: targets.len() > 2
+        link: only.is_some() || is_labelled_container
+        link_in_compact: only.is_some()
+        crop_editor: e.state.cropping_element_id.is_none() && (if only is .Some(i) { e.scene.elements[i].ty is .Image } else { false })
+        line_editor: !is_editing_line && (if only is .Some(i) { e.scene.elements[i].is_linear() && !e.scene.elements[i].is_elbow_arrow() } else { false })
+    }
+}
+
+/// `canChangeStrokeColor`: images and frames have no stroke to colour, whatever the tool.
+priv fn can_change_stroke_color(e: Editor, targets: [u64], is_shape_tool: bool, drawn: Option<model.ElementType>) -> bool {
+    if targets.any({ i => shape.has_stroke_color(e.scene.elements[i].ty) }) { return true }
+    let tool_strokes = is_shape_tool || (if drawn is .Some(ty) { shape.has_stroke_color(ty) } else { false })
+    if !tool_strokes || targets.is_empty() { return tool_strokes }
+    let first = e.scene.elements[targets[0]].ty
+    !(first is .Image | .Frame | .MagicFrame) || targets.any { i => e.scene.elements[i].ty != first }
+}
+
+/// The type a tool draws. The tools that draw something else answer for themselves.
+priv fn drawn_type(tool: model.ToolType) -> Option<model.ElementType> {
+    match tool {
+        .Arrow => .Some(.Arrow)
+        .Line => .Some(.Line)
+        .Freedraw => .Some(.Freedraw)
+        .Text => .Some(.Text)
+        .Image => .Some(.Image)
+        _ => element_type_of(tool)
+    }
+}
+
+/// `hasBoundTextElement`.
+priv fn has_label(x: model.Element) -> bool { x.is_text_bindable_container() && model.get_bound_text_element_id(x).is_some() }
+
+/// `reduceToCommonValue`, one value at a time: what all have, unless they differ or one has none.
+priv struct Common<T> { value: Option<T> = .None, is_mixed: bool = false }
+
+priv fn nothing_common<T>() -> Common<T> { Common { value: .None } }
+
+priv fn add<T: std.Eq + std.Clone>(mut c: Common<T>, value: Option<T>) {
+    if c.is_mixed { return }
+    let .Some(next) = value else {
+        c = Common { is_mixed: true }
+        return
+    }
+    if c.value is .Some(known) {
+        if known != next { c = Common { is_mixed: true } }
+        return
+    }
+    c.value = .Some(next.clone())
+}
+
+/// The style of the elements added.
+priv struct CommonStyle {
+    stroke_color: Common<str> = nothing_common<str>()
+    background_color: Common<str> = nothing_common<str>()
+    fill_style: Common<model.FillStyle> = nothing_common<model.FillStyle>()
+    stroke_width: Common<model.StrokeWidthKey> = nothing_common<model.StrokeWidthKey>()
+    stroke_style: Common<model.StrokeStyle> = nothing_common<model.StrokeStyle>()
+    roughness: Common<f64> = nothing_common<f64>()
+    freedraw_mode: Common<model.StrokeVariability> = nothing_common<model.StrokeVariability>()
+    opacity: Common<f64> = nothing_common<f64>()
+    roundness: Common<model.StrokeRoundness> = nothing_common<model.StrokeRoundness>()
+    arrow_type: Common<model.ArrowType> = nothing_common<model.ArrowType>()
+    start_arrowhead: Common<model.Arrowhead> = nothing_common<model.Arrowhead>()
+    end_arrowhead: Common<model.Arrowhead> = nothing_common<model.Arrowhead>()
+    font_family: Common<model.FontFamily> = nothing_common<model.FontFamily>()
+    font_size: Common<f64> = nothing_common<f64>()
+    text_align: Common<model.TextAlign> = nothing_common<model.TextAlign>()
+    vertical_align: Common<model.VerticalAlign> = nothing_common<model.VerticalAlign>()
+}
+
+/// Adds an element to the controls that ask about it. The text being edited is asked about by `every` control.
+priv fn CommonStyle.add_element(mut c: CommonStyle, e: Editor, i: u64, every: bool) {
+    let x = e.scene.elements[i]
+    add(mut c.stroke_color, .Some(x.stroke_color.clone()))
+    add(mut c.background_color, .Some(e.scene.elements[shape.get_color_target_element(e.scene, i, .Background)].background_color.clone()))
+    if every || shape.has_fill_style(x.ty) { add(mut c.fill_style, .Some(x.fill_style)) }
+    add(mut c.stroke_width, stroke_width_key(x))
+    add(mut c.stroke_style, .Some(x.stroke_style))
+    add(mut c.roughness, .Some(x.roughness))
+    if x.ty is .Freedraw { add(mut c.freedraw_mode, .Some(x.stroke_variability)) }
+    add(mut c.opacity, .Some(x.opacity))
+    if x.ty is .Arrow {
+        add(mut c.arrow_type, .Some(if x.elbowed { .Elbow } else if x.roundness.is_some() { .Round } else { .Sharp }))
+        add(mut c.start_arrowhead, x.start_arrowhead)
+        add(mut c.end_arrowhead, x.end_arrowhead)
+    } else {
+        add(mut c.roundness, .Some(if x.roundness.is_some() { .Round } else { .Sharp }))
+        add(mut c.start_arrowhead, e.state.current_item_start_arrowhead)
+        add(mut c.end_arrowhead, e.state.current_item_end_arrowhead)
+    }
+    let label: Option<u64> = if x.ty is .Text { .Some(i) } else { e.label_position(i) }
+    if label is .Some(t) {
+        let text = e.scene.elements[t]
+        add(mut c.font_family, .Some(text.font_family.clone()))
+        add(mut c.font_size, .Some(model.get_base_font_size(text, e.scene)))
+        add(mut c.text_align, .Some(text.text_align))
+        add(mut c.vertical_align, if text.container_id.is_some() { .Some(text.vertical_align) } else { .None })
+    }
+}
+
+/// `getStrokeWidthKeyForElement`: `.None` for a width no button stands for.
+priv fn stroke_width_key(x: model.Element) -> Option<model.StrokeWidthKey> {
+    for key in [model.StrokeWidthKey.Thin, .Medium, .Bold] {
+        if model.get_stroke_width_by_key(x.ty, key) == x.stroke_width { return .Some(key) }
+    }
+    .None
+}
+
+/// A control's value: that of the text being edited, else what the selection has in common, else that of new elements.
+priv fn shown<T: std.Clone>(edited: Common<T>, selected: Common<T>, has_selection: bool, for_new: Option<T>) -> Option<T> {
+    if edited.value.is_some() { return edited.value.clone() }
+    if has_selection { selected.value.clone() } else { for_new.clone() }
+}
+
+pub fn Editor.style_values(mut e: Editor) -> StyleValues {
+    let selection = e.selection()
+    let many = selection.len() > 0
+    let selected = CommonStyle {}
+    for i in selection { selected.add_element(e, i, false) }
+    let edited = CommonStyle {}
+    if e.find(e.state.editing_text_element) is .Some(i) { edited.add_element(e, i, true) }
+    // Upstream takes 0 for no value.
+    if edited.roughness.value is .Some(v) { if v == 0.0 { edited.roughness.value = .None } }
+    if edited.opacity.value is .Some(v) { if v == 0.0 { edited.opacity.value = .None } }
+    let stroke_target = e.color_target(.Stroke)
+    let background_target = e.color_target(.Background)
+    let has_legacy = model.get_target_elements(e.scene, e.state).any { i =>
+        if e.scene.elements[i].roundness is .Some(r) { r.ty == model.ROUNDNESS_LEGACY } else { false }
+    }
+    let s = e.state
+    if has_legacy {
+        edited.roundness.value = .None
+        selected.roundness.value = .None
+    }
+    StyleValues {
+        stroke_color: shown(edited.stroke_color, selected.stroke_color, many, .Some(current_color(s, .Stroke, stroke_target)))
+        background_color: shown(edited.background_color, selected.background_color, many, .Some(current_color(s, .Background, background_target)))
+        fill_style: shown(edited.fill_style, selected.fill_style, many, .Some(s.current_item_fill_style))
+        stroke_width: shown(edited.stroke_width, selected.stroke_width, many, .Some(s.current_item_stroke_width_key))
+        stroke_style: shown(edited.stroke_style, selected.stroke_style, many, .Some(s.current_item_stroke_style))
+        roughness: shown(edited.roughness, selected.roughness, many, .Some(s.current_item_roughness))
+        freedraw_mode: shown(edited.freedraw_mode, selected.freedraw_mode, many, .None) ?? s.current_item_stroke_variability
+        opacity: shown(edited.opacity, selected.opacity, many, .Some(s.current_item_opacity))
+        roundness: shown(edited.roundness, selected.roundness, many, .Some(s.current_item_roundness))
+        arrow_type: shown(edited.arrow_type, selected.arrow_type, many, .Some(s.current_item_arrow_type))
+        start_arrowhead: shown(edited.start_arrowhead, selected.start_arrowhead, many, s.current_item_start_arrowhead)
+        end_arrowhead: shown(edited.end_arrowhead, selected.end_arrowhead, many, s.current_item_end_arrowhead)
+        font_family: shown(edited.font_family, selected.font_family, many, .Some(s.current_item_font_family.clone()))
+        font_size: shown(edited.font_size, selected.font_size, many, .Some(if s.current_item_font_size == 0.0 { model.DEFAULT_FONT_SIZE } else { s.current_item_font_size }))
+        text_align: shown(edited.text_align, selected.text_align, many, .Some(s.current_item_text_align))
+        vertical_align: shown(edited.vertical_align, selected.vertical_align, many, .Some(.Middle))
+    }
+}
+
+/// `currentValue` of a colour target.
+priv fn current_color(s: model.AppState, property: shape.ColorProperty, target: ColorTarget) -> str {
+    match property {
+        .Stroke => if target is .Sticky { s.current_item_stickynote_stroke_color.clone() } else { s.current_item_stroke_color.clone() }
+        .Background => if target is .Sticky { s.current_item_stickynote_background_color.clone() } else { s.current_item_background_color.clone() }
+    }
+}
+
+/// The picker of a colour as `target` has it. Notes are never transparent, so theirs do not offer it.
+pub struct ColorPicks { pub picks: Vec<str>, pub offers_transparent: bool }
+
+/// The colours next to a picker's swatch: those the user pinned, or else `topPicks`.
+pub fn Editor.color_picks(mut e: Editor, property: shape.ColorProperty) -> ColorPicks {
+    let target = e.color_target(property)
+    let pinned = e.state.color_top_picks
+    let is_note = target is .Sticky
+    let picks = match property {
+        .Stroke => if is_note {
+            picks_or(pinned.sticky_note_stroke, model.STICKY_NOTE_STROKE_PICKS)
+        } else {
+            picks_or(pinned.element_stroke, model.DEFAULT_ELEMENT_STROKE_PICKS)
+        }
+        .Background => if is_note {
+            picks_or(pinned.sticky_note_background, model.STICKY_NOTE_BACKGROUND_PICKS)
+        } else {
+            picks_or(pinned.element_background, model.DEFAULT_ELEMENT_BACKGROUND_PICKS)
+        }
+    }
+    ColorPicks { picks: move picks, offers_transparent: !is_note }
+}
+
+priv fn picks_or(pinned: Option<Vec<str>>, usual: [str]) -> Vec<str> {
+    if pinned is .Some(picks) { picks.clone() } else { [c.clone() for c in usual] }
+}
+
+/// The same for the paint bucket, whose colour is `bucket_fill_color`.
+pub fn Editor.bucket_fill_picks(e: Editor) -> ColorPicks {
+    ColorPicks { picks: picks_or(e.state.color_top_picks.bucket_fill, model.BUCKET_FILL_BACKGROUND_PICKS), offers_transparent: false }
+}
+
+/// The font the picker marks as chosen. While another is tried on the texts it is the one they had before.
+pub fn Editor.chosen_font_family(mut e: Editor) -> Option<model.FontFamily> {
+    if e.state.current_hovered_font_family.is_none() { return e.style_values().font_family }
+    let common: Common<model.FontFamily> = nothing_common<model.FontFamily>()
+    for x in e.properties.before_preview { if x.ty is .Text { add(mut common, .Some(x.font_family.clone())) } }
+    move common.value
+}
+
+/// What a click on a fill gives. The first button is hachure, or zigzag with Alt when hachure is all there is; it
+/// shows zigzag when that is all there is (`is_zigzag`).
+pub fn Editor.next_fill_style(mut e: Editor, clicked: model.FillStyle, with_alt: bool) -> model.FillStyle {
+    if with_alt && clicked is .Hachure && all_filled_with(mut e, .Hachure).0 { .Zigzag } else { clicked }
+}
+
+pub fn Editor.is_zigzag(mut e: Editor) -> bool {
+    let (all, any) = all_filled_with(mut e, .Zigzag)
+    all && any
+}
+
+/// Whether all filled elements of the selection have the style, and whether there are any.
+priv fn all_filled_with(mut e: Editor, style: model.FillStyle) -> (bool, bool) {
+    let filled = e.selection()
+    filled.retain { i => shape.has_fill_style(e.scene.elements[i].ty) }
+    (filled.all { i => e.scene.elements[i].fill_style == style }, filled.len() > 0)
+}

@@ -1,0 +1,238 @@
+/// Changing one element from the stats panel: where it is, its size, angle, arc and font size, and the crop of an image
+/// that is being cropped. Port of `components/Stats/{Position,Dimension,Angle,Arc,FontSize}.tsx`.
+namespace editor
+
+priv const STATS_STEP: f64 = 10.0
+priv const ANGLE_STEP: f64 = 15.0
+priv const FONT_STEP: f64 = 4.0
+priv const SMALLEST_FONT: f64 = 4.0
+priv const SMALLEST_SIDE: f64 = 1.0
+
+fn change_one(mut e: Editor, mut edit: StatsEdit, change: StatsChange) {
+    let i = first_found(e, edit.target) ?? return
+    let k = edit.before.position(e.scene.elements[i].id) ?? return
+    let property = edit.target.property
+    let crops = is_id(edit.target.cropping, e.scene.elements[i].id)
+    match property {
+        .X | .Y if crops => place_crop(mut e, i, property, change)
+        .X | .Y => {
+            let from = top_left(edit.before.elements[k])
+            let start = if property is .X { from.x } else { from.y }
+            // Upstream steps from the corner of the element before it is turned.
+            let corner = if property is .X { edit.before.elements[k].x } else { edit.before.elements[k].y }
+            let to = change.typed ?? geo.js.round(if change.is_stepped { step_sized(corner + change.total, STATS_STEP) } else { start + change.total })
+            move_element(mut e, edit, k, if property is .X { geo.pt(to, from.y) } else { geo.pt(from.x, to) })
+        }
+        .Width | .Height if crops => resize_crop(mut e, i, property, change)
+        .Width | .Height => resize_one(mut e, edit, i, k, change)
+        .Angle => {
+            if edit.before.elements[k].is_elbow_arrow() { return }
+            turn_element(mut e, i, edit.before.elements[k].angle, change)
+        }
+        .ArcSweep | .ArcStart => change_arc(mut e, mut edit, i, k, change)
+        .FontSize => change_font_size_of(mut e, edit, i, k, change)
+        .GridStep => {}
+    }
+}
+
+/// `moveElement`: moves the element at `k` in `edit.before` so that its top left corner, turned with it, is at `to`.
+/// Its label moves along, and with a frame everything in it.
+fn move_element(mut e: Editor, edit: StatsEdit, k: u64, to: geo.Point) {
+    let was = edit.before.elements[k]
+    let live = e.find(.Some(was.id.clone()))
+    if was.ty is .Arrow && (was.start_binding.is_some() || was.end_binding.is_some()) {
+        if (to.x - was.x).abs() < model.DRAGGING_THRESHOLD && (to.y - was.y).abs() < model.DRAGGING_THRESHOLD { return }
+        if live is .Some(i) {
+            let _ = shape.unbind_binding_element(mut e.scene, i, .Start)
+            let _ = shape.unbind_binding_element(mut e.scene, i, .End)
+        }
+    }
+    let i = live ?? return
+    let from = top_left(was)
+    let by = geo.pt(to.x - from.x, to.y - from.y)
+    place_turned(mut e, i, was, to, by)
+    follow_bindings(mut e, i, Set.new())
+
+    if edit.before.get_bound_text_element(was) is .Some(label) {
+        if e.find(.Some(label.id.clone())) is .Some(t) {
+            let _ = e.scene.mutate(t, model.ElementUpdate { x: .Some(label.x + by.x), y: .Some(label.y + by.y) })
+        }
+    }
+    if was.is_frame_like() { move_frame_children(mut e, edit, k, by) }
+    // The ends of an arrow may have left its frame.
+    shape.remove_arrows_without_end_in_frame(mut e.scene, [i])
+}
+
+/// Puts the turned top left corner of an element at `to`, `by` from where it was.
+priv fn place_turned(mut e: Editor, i: u64, was: model.Element, to: geo.Point, by: geo.Point) {
+    let center = geo.pt(was.x + was.width / 2.0 + by.x, was.y + was.height / 2.0 + by.y)
+    let at = geo.point_rotate_rads(to, center, -was.angle)
+    let _ = e.scene.mutate(i, model.ElementUpdate { x: .Some(at.x), y: .Some(at.y) })
+}
+
+priv fn move_frame_children(mut e: Editor, edit: StatsEdit, frame: u64, by: geo.Point) {
+    let id = edit.before.elements[frame].id
+    let children = [c for c in 0..edit.before.elements.len() if is_id(edit.before.elements[c].frame_id, id)]
+    let ids: Set<str> = Set.new()
+    for c in children { ids.insert(edit.before.elements[c].id.clone()) }
+    let moved = children.clone()
+    moved.push(frame)
+    let moved_ids = ids.clone()
+    moved_ids.insert(id.clone())
+    let arrows = shape.get_frame_arrow_ids_to_reattach(edit.before, moved, moved_ids)
+    for c in children {
+        let was = edit.before.elements[c]
+        // These follow once their frame and the rest are in place.
+        if arrows.contains(was.id) { continue }
+        let i = e.find(.Some(was.id.clone())) ?? continue
+        let from = top_left(was)
+        place_turned(mut e, i, was, geo.pt(geo.js.round(from.x + by.x), geo.js.round(from.y + by.y)), by)
+        follow_bindings(mut e, i, ids)
+    }
+    let labels: Vec<u64> = []
+    shape.move_frame_arrows(mut e.scene, arrows, by, edit.before.elements, mut labels)
+    shape.wrap_arrow_labels(mut e.scene, labels, mut e.fonts)
+}
+
+/// `updateBindings`, and the labels of the arrows it moves.
+priv fn follow_bindings(mut e: Editor, i: u64, simultaneously_updated: Set<str>) {
+    let labels: Vec<u64> = []
+    shape.update_bindings(mut e.scene, i, e.state, simultaneously_updated, mut labels)
+    shape.wrap_arrow_labels(mut e.scene, labels, mut e.fonts)
+}
+
+priv fn place_crop(mut e: Editor, i: u64, property: StatsProperty, change: StatsChange) {
+    let x = e.scene.elements[i]
+    let .Some(crop) = x.crop else { return }
+    if !(x.ty is .Image) { return }
+    let whole = shape.get_uncropped_width_and_height(x)
+    let room = geo.pt(crop.natural_width - crop.width, crop.natural_height - crop.height)
+    let next = crop
+    if change.typed is .Some(value) {
+        if property is .X {
+            let natural = value * (crop.natural_width / whole.width)
+            next.x = geo.clamp(if x.scale.x == -1.0 { crop.natural_width - natural - crop.width } else { natural }, 0.0, room.x)
+        } else {
+            // Upstream does not mind here whether the image is flipped.
+            next.y = geo.clamp(value * (crop.natural_height / whole.height), 0.0, room.y)
+        }
+    } else {
+        let by_x = if property is .X { change.step } else { 0.0 }
+        let by_y = if property is .Y { change.step } else { 0.0 }
+        next.x = geo.clamp(crop.x + by_x * (if x.scale.x == -1.0 { -1.0 } else { 1.0 }), 0.0, room.x)
+        next.y = geo.clamp(crop.y + by_y * (if x.scale.y == -1.0 { -1.0 } else { 1.0 }), 0.0, room.y)
+    }
+    let _ = e.scene.mutate(i, model.ElementUpdate { crop: .Some(.Some(next)) })
+}
+
+priv fn resize_crop(mut e: Editor, i: u64, property: StatsProperty, change: StatsChange) {
+    let x = e.scene.elements[i]
+    let .Some(crop) = x.crop else { return }
+    if !(x.ty is .Image) { return }
+    let whole = shape.get_uncropped_width_and_height(x)
+    let to_natural = geo.pt(crop.natural_width / whole.width, crop.natural_height / whole.height)
+    let flipped_x = x.scale.x == -1.0
+    let flipped_y = x.scale.y == -1.0
+    let most_width = if flipped_x { crop.width + crop.x } else { crop.natural_width - crop.x }
+    let most_height = if flipped_y { crop.height + crop.y } else { crop.natural_height - crop.y }
+    let least_width = shape.MINIMAL_CROP_SIZE * to_natural.x
+    let width = crop.width
+    let height = crop.height
+    if change.typed is .Some(value) {
+        if property is .Width {
+            width = geo.clamp(value * to_natural.x, least_width, most_width)
+        } else {
+            height = geo.clamp(value * to_natural.y, shape.MINIMAL_CROP_SIZE * to_natural.y, most_height)
+        }
+    } else {
+        width = geo.clamp(crop.width + (if property is .Width { change.step } else { 0.0 }), least_width, most_width)
+        // The least width here too, as upstream has it.
+        height = geo.clamp(crop.height + (if property is .Height { change.step } else { 0.0 }), least_width, most_height)
+    }
+    let next = model.ImageCrop { width, height, ..crop }
+    let drags = change.typed.is_none()
+    if flipped_x && (drags || property is .Width) { next.x = crop.x + crop.width - width }
+    if flipped_y && (drags || property is .Height) { next.y = crop.y + crop.height - height }
+    let _ = e.scene.mutate(i, model.ElementUpdate {
+        crop: .Some(.Some(next))
+        width: .Some(width / to_natural.x)
+        height: .Some(height / to_natural.y)
+    })
+}
+
+/// Rounds a dragged value, or takes it to a multiple of the step.
+fn settled(value: f64, change: StatsChange, step: f64) -> f64 {
+    if change.is_stepped { step_sized(value, step) } else { geo.js.round(value) }
+}
+
+/// The side that a size field pulls.
+fn pulled_side(property: StatsProperty) -> shape.TransformHandle { if property is .Width { .E } else { .S } }
+
+priv fn resize_one(mut e: Editor, edit: StatsEdit, i: u64, k: u64, change: StatsChange) {
+    let was = edit.before.elements[k]
+    let is_width = edit.target.property is .Width
+    // Images keep their proportions.
+    let keeps_ratio = was.ty is .Image
+    let ratio = was.width / was.height
+    let width = was.width
+    let height = was.height
+    if change.typed is .Some(value) {
+        width = if is_width { value } else if keeps_ratio { value * ratio } else { was.width }
+        height = if !is_width { value } else if keeps_ratio { value / ratio } else { was.height }
+    } else {
+        width = geo.js.max(0.0, was.width + (if is_width { change.total } else { 0.0 }))
+        height = geo.js.max(0.0, was.height + (if is_width { 0.0 } else { change.total }))
+        if is_width { width = settled(width, change, STATS_STEP) } else { height = settled(height, change, STATS_STEP) }
+        if keeps_ratio { if is_width { height = two_digits(width / ratio) } else { width = two_digits(height * ratio) } }
+    }
+    let size = geo.Size { width: geo.js.max(width, SMALLEST_SIDE), height: geo.js.max(height, SMALLEST_SIDE) }
+    let options = shape.ResizeOptions { should_maintain_aspect_ratio: keeps_ratio }
+    shape.resize_single_element(mut e.scene, edit.originals, i, size, pulled_side(edit.target.property), options, mut e.fonts)
+    if !e.scene.elements[i].is_frame_like() { return }
+    if change.typed.is_some() { refill_frame(mut e, i) } else { highlight_in_frames(mut e, [i]) }
+}
+
+/// Lets a frame that changed its size take in and let go of elements.
+fn refill_frame(mut e: Editor, frame: u64) {
+    let all = [k for k in 0..e.scene.elements.len()]
+    let inside = shape.get_elements_in_resizing_frame(e.scene, all, e.scene.elements[frame], e.state.editing_group_id, mut e.bounds)
+    let id = e.scene.elements[frame].id.clone()
+    shape.replace_all_elements_in_frame(mut e.scene, inside, id)
+    e.scene.trigger_update()
+}
+
+/// The new angle, from the one at the start.
+fn turned_angle(was: f64, change: StatsChange) -> f64 {
+    let degrees = change.typed ?? {
+        let to = (two_digits(geo.radians_to_degrees(was)) + geo.js.round(change.total)) % 360.0
+        if change.is_stepped { to = step_sized(to, ANGLE_STEP) }
+        if to < 0.0 { to + 360.0 } else { to }
+    }
+    geo.degrees_to_radians(degrees)
+}
+
+priv fn turn_element(mut e: Editor, i: u64, was: f64, change: StatsChange) {
+    let _ = e.scene.mutate(i, model.ElementUpdate { angle: .Some(turned_angle(was, change)) })
+    follow_bindings(mut e, i, Set.new())
+    turn_label(mut e, i)
+}
+
+fn turn_label(mut e: Editor, i: u64) {
+    if e.scene.elements[i].ty is .Arrow { return }
+    if shape.bound_text_position_in_scene(e.scene, i) is .Some(t) { let _ = shape.update_bound_text_angle(mut e.scene, i, t) }
+}
+
+/// Also used for each of several texts.
+fn change_font_size_of(mut e: Editor, edit: StatsEdit, i: u64, k: u64, change: StatsChange) {
+    if !(e.scene.elements[i].ty is .Text) { return }
+    let size = if change.typed is .Some(value) {
+        geo.js.max(geo.js.round(value), SMALLEST_FONT)
+    } else {
+        let was = geo.js.round(model.get_base_font_size(edit.before.elements[k], e.scene))
+        let to = geo.js.max(was + geo.js.round(change.total), SMALLEST_FONT)
+        if change.is_stepped { step_sized(to, FONT_STEP) } else { to }
+    }
+    let _ = e.scene.mutate(i, shape.get_base_font_size_update(e.scene.elements[i], size, e.scene))
+    let container: Option<u64> = if e.scene.elements[i].container_id is .Some(id) { e.find(.Some(id.clone())) } else { .None }
+    let _ = shape.redraw_text_bounding_box(mut e.scene, i, container, mut e.fonts)
+}
