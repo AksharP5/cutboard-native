@@ -16,15 +16,15 @@ struct QuadrantChart { quadrants: Vec<DrawnQuadrant> = [], points: Vec<DrawnPoin
 
 fn Svg.shown_text(s: Svg, text: u64) -> Option<DrawnText> {
     if text == NONE { return .None }
-    let t = s.text_block(text, FONT_SIZE)
+    let t = s.text_block(text)
     if is_blank_text(t.text) { .None } else { .Some(t) }
 }
 
 /// `readTurnedText`: Excalidraw turns an element about its center, so the text is put where its center ends up.
 fn Svg.turned_text(s: Svg, element: u64) -> DrawnText {
     let found = s.rotated(element)
-    let .Some((node, degrees)) = found else { return s.text_block(element, FONT_SIZE) }
-    let t = s.text_block(element, FONT_SIZE, node)
+    let .Some((node, degrees)) = found else { return s.text_block(element) }
+    let t = s.text_block(element, node)
     let y = t.y + t.height / 2.0
     let radians = degrees * std.f64.PI / 180.0
     let offset = s.offset(node)
@@ -110,17 +110,17 @@ priv fn with_quadrant_size(definition: str, width: f64, height: f64) -> str {
 }
 
 /// `layOutQuadrant`: a chart with names over each other is drawn bigger, at the smallest size without overlaps or else the one with the fewest.
-priv fn lay_out_quadrant(p: Parsed, extra: Conf) -> Drawing needs { Widths } fails { Fault } {
-    let best = render_diagram(p, .Excalifont, 0.0)?
-    let fewest = parse_svg(best.svg).quadrant_chart().overlaps()
+priv fn lay_out_quadrant(p: Parsed, extra: Conf, size: f64) -> Drawing needs { Widths } fails { Fault } {
+    let best = render_diagram(p, .Excalifont, 0.0, size)?
+    let fewest = parse_svg(best.svg, size).quadrant_chart().overlaps()
     let (width, height) = (best.width, best.height)
     for scale in QUADRANT_SCALES {
         if fewest == 0 { break }
         let read = try parse_diagram(with_quadrant_size(p.text, geo.js.round(width * scale), geo.js.round(height * scale)), MAX_TEXT_SIZE, MAX_EDGES, extra)
         let .Ok(bigger) = read else { break }
-        let rendered = try render_diagram(bigger, .Excalifont, 0.0)
+        let rendered = try render_diagram(bigger, .Excalifont, 0.0, size)
         let .Ok(drawn) = rendered else { break }
-        let count = parse_svg(drawn.svg).quadrant_chart().overlaps()
+        let count = parse_svg(drawn.svg, size).quadrant_chart().overlaps()
         if count < fewest {
             fewest = count
             best = drawn

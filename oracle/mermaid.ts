@@ -2,7 +2,9 @@
  * Runs the real converter (`@excalidraw/mermaid-to-excalidraw`) and Pele on every definition of
  * `app/mermaid/fixtures/corpus` and records what they produce. The browser parts they reach for (canvas text widths, the
  * DOM parser, CSS color checks, HTML entities) are stood in for here; `MetricsWidths` in Blood measures the same way.
- * `bun --tsconfig-override=oracle/tsconfig.json oracle/mermaid.ts [type...]`; `--dump <dir>` also writes full outputs.
+ * `bun --tsconfig-override=oracle/tsconfig.json oracle/mermaid.ts [type...]`; `--dump <dir>` also writes full outputs, and
+ * `--fixtures <dir>` takes the `corpus` there and writes `expected` there, for definitions that are not to be kept.
+ * `MERMAID_FIXTURES=<dir> blood test app/mermaid -k corpus` then plays those.
  */
 import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -139,19 +141,23 @@ const canonical = (value: unknown): unknown => {
   );
 };
 
-export async function run(text: string) {
+/** `themeVariables.fontSize` of every fifth definition's second run. */
+const SIZES = [12, 32, 16, 27.5, 48];
+
+export async function run(text: string, fontSize?: number) {
+  const config = fontSize === undefined ? MERMAID_TO_EXCALIDRAW_CONFIG : { ...MERMAID_TO_EXCALIDRAW_CONFIG, themeVariables: { fontSize: `${fontSize}px` } };
   let svg: string;
   const errors: string[] = [];
   const log = console.error;
   console.error = (...args: unknown[]) => errors.push(args.map(String).join(" "));
   try {
     try {
-      svg = await renderPeleSvg(text, MERMAID_TO_EXCALIDRAW_CONFIG);
+      svg = await renderPeleSvg(text, fontSize === undefined ? config : { ...config, fontSize: parseInt(`${fontSize}`) });
     } catch (error) {
       return { error: String((error as Error).message), maybe: isMaybeMermaidDefinition(text) };
     }
     ids = 0;
-    const result = await parseMermaidToExcalidraw(text, MERMAID_TO_EXCALIDRAW_CONFIG);
+    const result = await parseMermaidToExcalidraw(text, config);
     const image = result.elements[0]?.type === "image" ? result.elements[0] : undefined;
     if (image) {
       const data = Object.values(result.files)[0] as { dataURL: string };
@@ -170,7 +176,10 @@ if (import.meta.main) {
   const args = process.argv.slice(2);
   const at = args.indexOf("--dump");
   const dump = at === -1 ? undefined : args.splice(at, 2)[1];
-  const corpus = join(root, "app/mermaid/fixtures/corpus");
+  const own = args.indexOf("--fixtures");
+  const fixtures = own === -1 ? join(root, "app/mermaid/fixtures") : resolve(args.splice(own, 2)[1]!);
+  const corpus = join(fixtures, "corpus");
+  mkdirSync(join(fixtures, "expected"), { recursive: true });
   for (const file of readdirSync(corpus).sort()) {
     const type = file.replace(".json", "");
     if (args.length > 0 && !args.includes(type)) continue;
@@ -184,7 +193,12 @@ if (import.meta.main) {
         expected.push({ maybe: r.maybe, error: r.error });
       } else {
         if (r.errors!.length) console.log(type, i, r.errors);
-        expected.push({ maybe: r.maybe, svg: fnv(r.svg), elements: fnv(r.elements) });
+        const fontSize = i % 5 === 0 ? SIZES[(i / 5) % SIZES.length] : undefined;
+        const sized = fontSize && (await run(text, fontSize));
+        expected.push({
+          maybe: r.maybe, svg: fnv(r.svg), elements: fnv(r.elements),
+          ...(sized && !("error" in sized) ? { sized: { fontSize, svg: fnv(sized.svg), elements: fnv(sized.elements) } } : {}),
+        });
       }
       if (dump) {
         mkdirSync(join(dump, type), { recursive: true });
@@ -193,7 +207,7 @@ if (import.meta.main) {
         if (!("error" in r)) writeFileSync(join(dump, type, `${i}.elements`), r.elements);
       }
     }
-    writeFileSync(join(root, "app/mermaid/fixtures/expected", file), JSON.stringify(expected) + "\n");
+    writeFileSync(join(fixtures, "expected", file), JSON.stringify(expected) + "\n");
     console.log(type, cases.length, "failing definitions", failed);
   }
 }

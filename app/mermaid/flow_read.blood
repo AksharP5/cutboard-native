@@ -38,7 +38,7 @@ struct FlowArrow {
 }
 
 /// A flowchart as drawn. `vertices` are in the order of a JavaScript object's keys.
-struct FlowChart { groups: Vec<FlowGroup>, vertices: Vec<FlowVertex>, vertex_at: Map<str, u64>, arrows: Vec<FlowArrow> }
+struct FlowChart { size: f64, groups: Vec<FlowGroup>, vertices: Vec<FlowVertex>, vertex_at: Map<str, u64>, arrows: Vec<FlowArrow> }
 
 const FLOW_SHAPE_TAGS: str = "rect, circle, ellipse, polygon, path"
 
@@ -79,7 +79,7 @@ const TEXT_PADDING: f64 = 10.0
 const EXCALIDRAW_LINE: f64 = 1.25
 
 /// `wrapLines`: how wide each line Excalidraw wraps the text in is, by line of the text; none when a word is too wide.
-priv fn wrap_lines(text: str, max_width: f64) -> Option<Vec<Vec<f64>>> needs { Widths } {
+priv fn wrap_lines(text: str, size: f64, max_width: f64) -> Option<Vec<Vec<f64>>> needs { Widths } {
     let out: Vec<Vec<f64>> = []
     for line in split(text, "\n") {
         let widths: Vec<f64> = []
@@ -88,13 +88,13 @@ priv fn wrap_lines(text: str, max_width: f64) -> Option<Vec<Vec<f64>>> needs { W
         for word in split(line, " ") {
             if word.is_empty() { continue }
             let candidate = if current.is_empty() { word.clone() } else { "$current $word" }
-            let width = Widths.width(candidate, FONT_SIZE, 0, .Excalifont)
+            let width = Widths.width(candidate, size, 0, .Excalifont)
             if width <= max_width {
                 current = move candidate
                 current_width = width
                 continue
             }
-            let word_width = Widths.width(word, FONT_SIZE, 0, .Excalifont)
+            let word_width = Widths.width(word, size, 0, .Excalifont)
             if word_width > max_width { return .None }
             if !current.is_empty() { widths.push(current_width) }
             current = word.clone()
@@ -106,22 +106,22 @@ priv fn wrap_lines(text: str, max_width: f64) -> Option<Vec<Vec<f64>>> needs { W
     .Some(out)
 }
 
-priv fn diamond_fits(a: Area, text: str, scale: f64, no_orphans: bool) -> bool needs { Widths } {
+priv fn diamond_fits(a: Area, text: str, size: f64, scale: f64, no_orphans: bool) -> bool needs { Widths } {
     let max_width = geo.js.round(a.width * scale / 2.0) - TEXT_PADDING - 1.0
     let max_height = geo.js.round(a.height * scale / 2.0) - TEXT_PADDING
-    let wrapped = wrap_lines(text, max_width)
+    let wrapped = wrap_lines(text, size, max_width)
     let .Some(paragraphs) = wrapped else { return false }
     let count: u64 = 0
     for p in paragraphs { count += p.len() }
-    if !(count.to_f64() * (FONT_SIZE * EXCALIDRAW_LINE) <= max_height) { return false }
+    if !(count.to_f64() * (size * EXCALIDRAW_LINE) <= max_height) { return false }
     if no_orphans { for p in paragraphs { if p.len() >= 2 && !(p[p.len() - 1] >= max_width * (1.0 / 3.0)) { return false } } }
     true
 }
 
-priv fn diamond_scale(a: Area, text: str, most: f64, no_orphans: bool) -> Option<f64> needs { Widths } {
+priv fn diamond_scale(a: Area, text: str, size: f64, most: f64, no_orphans: bool) -> Option<f64> needs { Widths } {
     let scale = 1.0
     while scale <= most {
-        if diamond_fits(a, text, scale, no_orphans) { return .Some(scale) }
+        if diamond_fits(a, text, size, scale, no_orphans) { return .Some(scale) }
         scale += 0.02
     }
     .None
@@ -130,21 +130,21 @@ priv fn diamond_scale(a: Area, text: str, most: f64, no_orphans: bool) -> Option
 priv fn resized(a: Area, width: f64, height: f64) -> Area { Area { x: a.x - (width - a.width) / 2.0, y: a.y - (height - a.height) / 2.0, width, height } }
 
 /// `fitShapeToLabel`: diamonds and circles grow around their center until their label fits, as Excalidraw would grow them downwards.
-priv fn fit_to_label(shape: str, a: Area, text: str, lines: [str]) -> Area needs { Widths } {
+priv fn fit_to_label(shape: str, a: Area, text: str, lines: [str], size: f64) -> Area needs { Widths } {
     if shape == "diamond" {
         if text.is_empty() { return a }
-        let scale = diamond_scale(a, text, 1.35, true) ?? (diamond_scale(a, text, 4.0, false) ?? 4.0)
+        let scale = diamond_scale(a, text, size, 1.35, true) ?? (diamond_scale(a, text, size, 4.0, false) ?? 4.0)
         return resized(a, a.width * scale, a.height * scale)
     }
     if !is_inscribed(shape) || lines.is_empty() { return a }
     let widest = std.f64.NEG_INFINITY
-    for line in lines { widest = geo.js.max(widest, Widths.width(line, FONT_SIZE, 0, .Excalifont)) }
-    let tall = lines.len().to_f64() * FONT_SIZE * EXCALIDRAW_LINE
+    for line in lines { widest = geo.js.max(widest, Widths.width(line, size, 0, .Excalifont)) }
+    let tall = lines.len().to_f64() * size * EXCALIDRAW_LINE
     let inset = if shape == "doublecircle" { 10.0 } else { 0.0 }
     let across = SQRT2 * (widest + TEXT_PADDING + 1.0) + inset
     let down = SQRT2 * (tall + TEXT_PADDING + 1.0) + inset
-    let size = geo.js.max(geo.js.max(a.width, a.height), geo.js.max(across, down))
-    resized(a, size, size)
+    let side = geo.js.max(geo.js.max(a.width, a.height), geo.js.max(across, down))
+    resized(a, side, side)
 }
 
 /// `attachRouteStartToShape`: the route starts where the line from the shape's center to the rest of it crosses the outline.
@@ -207,7 +207,7 @@ fn Svg.flow_vertex(s: Svg, node: FlowNode, group: u64) -> Option<FlowVertex> nee
     let shape = s.first(group, FLOW_SHAPE_TAGS)
     .Some(FlowVertex {
         id: node.id.clone(), shape: node.shape.clone(), label_type: node.label_type, link: s.attr(s.first(group, "a[href]"), "href"), style: s.box_style(shape)
-        color: s.label_color(label), area: fit_to_label(node.shape, area, text, s.text_lines(label)), text
+        color: s.label_color(label), area: fit_to_label(node.shape, area, text, s.text_lines(label), s.size), text
     })
 }
 
@@ -312,5 +312,5 @@ fn read_flowchart(db: FlowDb, s: Svg, swimlane: bool, p: Parsed, extra: Conf) ->
         let group = clusters.get(g.id)
         if group != NONE && s.flow_group(g, group, titles.get(g.id)) is .Some(x) { groups.push(x.clone()) }
     }
-    FlowChart { groups, vertices, vertex_at, arrows }
+    FlowChart { size: s.size, groups, vertices, vertex_at, arrows }
 }

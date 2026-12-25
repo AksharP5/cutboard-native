@@ -30,7 +30,7 @@ fn Svg.stick_figure(s: Svg, group: u64, id: str, group_id: str) -> Vec<model.Ske
                 }
             }
             "text" => {
-                let text = s.text_block(child, FONT_SIZE)
+                let text = s.text_block(child)
                 text.id = part
                 text.group = group_id.clone()
                 out.push(text_skeleton(text))
@@ -57,7 +57,7 @@ fn Svg.read_actors(s: Svg, db: SeqDb, mut ids: NewIds) -> Vec<model.Skeleton> {
         let label = s.first(group, ".pele-label")
         let shape = s.first(group, "rect, path, polygon, circle")
         let description = if db.actors.lookup(name) is .Some(actor) { actor.description.clone() } else { name.clone() }
-        let e = container_skeleton(.Rectangle, id, area, s.wrapped_text(decode_mermaid_text(description), label), .Some(if label == NONE { FONT_SIZE } else { s.font_size(label, FONT_SIZE) }))
+        let e = container_skeleton(.Rectangle, id, area, s.wrapped_text(decode_mermaid_text(description), label), .Some(s.font_size(label)))
         e.background_color = some_text(s.style_color(shape, "fill"))
         e.stroke_color = some_text(s.style_color(shape, "stroke"))
         out.push(e)
@@ -88,7 +88,7 @@ fn Svg.read_messages(s: Svg, db: SeqDb) -> SeqArrows needs { Widths } {
         // A message to self is a small loop, which its label would cover: the label is put next to it, where Pele drew it, instead.
         let label = if m.from == m.to { s.first(labels.get(groups.ids[k]), "text") } else { NONE }
         if label != NONE {
-            let text = s.text_block(label, FONT_SIZE)
+            let text = s.text_block(label)
             let height = text.height * ARROW_LABEL_SIZE / text.font_size
             text.y += (text.height - height) / 2.0
             text.height = height
@@ -122,7 +122,7 @@ fn Svg.sequence_notes(s: Svg, db: SeqDb) -> Vec<model.Skeleton> {
         let .Some(area) = found else { continue }
         let label = s.first(groups.nodes[k], ".pele-label")
         let text = db.messages[to_number(groups.ids[k][1..]).to_u64()].text.clone()
-        let e = container_skeleton(.Rectangle, "", area, s.wrapped_text(decode_mermaid_text(text), label), .Some(if label == NONE { FONT_SIZE } else { s.font_size(label, FONT_SIZE) }))
+        let e = container_skeleton(.Rectangle, "", area, s.wrapped_text(decode_mermaid_text(text), label), .Some(s.font_size(label)))
         e.background_color = .Some(color_or(s.style_color(rect, "fill"), NODE_FILL))
         e.stroke_style = .Some(.Dashed)
         out.push(e)
@@ -169,13 +169,13 @@ fn Svg.read_frames(s: Svg) -> Vec<model.Skeleton> {
             if !s.has_class(children[i], "pele-frame-kind") { continue }
             let found = s.bounds(children[i - 1])
             let .Some(area) = found else { continue }
-            let e = container_skeleton(.Rectangle, "", area, s.text(children[i]), .Some(s.font_size(children[i], FONT_SIZE)))
+            let e = container_skeleton(.Rectangle, "", area, s.text(children[i]), .Some(s.font_size(children[i])))
             e.width = .None
             e.stroke_color = .Some(FRAME_COLOR)
             e.background_color = .Some(TAB_FILL)
             tabs.push(e)
         }
-        for label in s.all(frame, ".pele-frame-label") { texts.push(text_skeleton(s.text_block(label, FONT_SIZE))) }
+        for label in s.all(frame, ".pele-frame-label") { texts.push(text_skeleton(s.text_block(label))) }
     }
     let out: Vec<model.Skeleton> = []
     for i in 0..lines.len() {

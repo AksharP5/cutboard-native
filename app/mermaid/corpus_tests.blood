@@ -1,4 +1,5 @@
 /// Every definition of the corpus against what the real converter and Pele made of it (`oracle/mermaid.ts`).
+/// `MERMAID_FIXTURES=<folder>` plays another corpus.
 namespace mermaid
 
 /// FNV-1a over the bytes, in hex, as the fixtures hold outputs.
@@ -20,17 +21,23 @@ const CORPUS_KINDS: [str; 33] = [
     "agentflow", "architecture", "block", "c4", "class", "cynefin", "er", "eventmodeling", "flowchart", "gantt", "gitGraph", "info", "ishikawa", "journey", "kanban", "mindmap", "packet", "pie", "quadrantChart", "radar", "railroad", "requirement", "sankey", "sequence", "state", "swimlane", "timeline", "treeView", "treemap", "usecase", "venn", "wardley", "xychart"
 ]
 
-struct Case { text: str, maybe: bool, error: str, svg: str, elements: str }
+struct Case { text: str, maybe: bool, error: str, svg: str, elements: str, sized: Option<Sized> }
 
-priv fn read_cases(kind: str) -> Vec<Case> needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, std.NotFound, std.Malformed } {
-    let corpus = parse_json(std.sys.Fs.read_text("app/mermaid/fixtures/corpus/$kind.json")?)
-    let expected = parse_json(std.sys.Fs.read_text("app/mermaid/fixtures/expected/$kind.json")?)
+/// What it becomes with `themeVariables.fontSize`.
+struct Sized { font_size: f64, svg: str, elements: str }
+
+priv fn read_cases(kind: str) -> Vec<Case> needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.json.Bad, std.NotFound, std.Malformed } {
+    let folder = std.os.env("MERMAID_FIXTURES") ?? "app/mermaid/fixtures"
+    let corpus = parse_json(std.sys.Fs.read_text("$folder/corpus/$kind.json")?)
+    let expected = parse_json(std.sys.Fs.read_text("$folder/expected/$kind.json")?)
     let out: Vec<Case> = []
     if corpus is .Some(.List(texts)) && expected is .Some(.List(results)) {
         for i in 0..texts.len() {
             let r = results[i].clone()
+            let z = r.get("sized")
+            let sized: Option<Sized> = if z.get("fontSize").text() is .Some(size) { .Some(Sized { font_size: to_number(size), svg: z.get("svg").text() ?? "", elements: z.get("elements").text() ?? "" }) } else { .None }
             out.push(Case { text: texts[i].show(), maybe: r.get("maybe").is_true(), error: r.get("error").text() ?? "",
-                            svg: r.get("svg").text() ?? "", elements: r.get("elements").text() ?? "" })
+                            svg: r.get("svg").text() ?? "", elements: r.get("elements").text() ?? "", sized })
         }
     }
     assert !out.is_empty()
@@ -38,7 +45,7 @@ priv fn read_cases(kind: str) -> Vec<Case> needs { std.sys.Fs } fails { std.sys.
 }
 
 test "text that may be a definition is told apart" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.Host } {
         for kind in CORPUS_KINDS {
             let cases = read_cases(kind)?
             for i in 0..cases.len() {
@@ -49,7 +56,7 @@ test "text that may be a definition is told apart" {
 }
 
 test "definitions that can't be read say why" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.Host } {
         for kind in CORPUS_KINDS {
             let cases = read_cases(kind)?
             for i in 0..cases.len() {
@@ -70,7 +77,7 @@ test "definitions that can't be read say why" {
 const NOW: f64 = 1705321800000.0
 
 test "definitions are drawn as Pele draws them" {
-    provide { std.sys.SystemFs, Widths.Estimate } {
+    provide { std.sys.Host, Widths.Estimate } {
         for kind in CORPUS_KINDS {
             let cases = read_cases(kind)?
             for i in 0..cases.len() {
@@ -88,13 +95,27 @@ test "definitions are drawn as Pele draws them" {
 }
 
 test "definitions become the elements the converter makes" {
-    provide { std.sys.SystemFs, Widths.Estimate } {
+    provide { std.sys.Host, Widths.Estimate } {
         for kind in CORPUS_KINDS {
             let cases = read_cases(kind)?
             for i in 0..cases.len() {
                 if cases[i].elements.is_empty() { continue }
                 let converted = mermaid_to_excalidraw(cases[i].text, "image", NOW)?
                 std.test.assert_eq("$kind[$i]", fnv_hex(skeletons_json(converted.elements)), cases[i].elements)
+            }
+        }
+    }
+}
+
+test "definitions are converted for the font size that is asked for" {
+    provide { std.sys.Host, Widths.Estimate } {
+        for kind in CORPUS_KINDS {
+            let cases = read_cases(kind)?
+            for i in 0..cases.len() {
+                let .Some(want) = cases[i].sized else { continue }
+                std.test.assert_eq("$kind[$i]", fnv_hex(render_svg(cases[i].text, NOW, want.font_size)?.svg), want.svg)
+                let converted = mermaid_to_excalidraw(cases[i].text, "image", NOW, want.font_size)?
+                std.test.assert_eq("$kind[$i]", fnv_hex(skeletons_json(converted.elements)), want.elements)
             }
         }
     }

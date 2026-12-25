@@ -19,7 +19,7 @@ fn Svg.gantt_tasks(s: Svg) -> Vec<DrawnTask> {
         if label == NONE { continue }
         let milestone = s.has_class(group, "pele-milestone")
         let box: Option<Area> = if s.has_class(group, "pele-unscheduled") { .None } else { s.bounds(s.first(group, if milestone { "path" } else { "rect" })) }
-        let name = s.text_block(label, FONT_SIZE)
+        let name = s.text_block(label)
         // Pele centers a name in its bar where it fits, and puts it next to the bar otherwise.
         let inside = box is .Some(b) && !milestone && name.align is .Center && (name.x - (b.x + b.width / 2.0)).abs() < 1.0
         out.push(DrawnTask { group, milestone, box, name, inside })
@@ -155,7 +155,7 @@ fn Svg.task_skeletons(s: Svg, t: DrawnTask, mut ids: NewIds) -> Vec<model.Skelet
 
 fn Svg.colored_texts(s: Svg, selector: str, color: str = TEXT_COLOR) -> Vec<model.Skeleton> {
     let out: Vec<model.Skeleton> = []
-    for text in s.all(0, selector) { out.push(colored_text(s.text_block(text, FONT_SIZE), color)) }
+    for text in s.all(0, selector) { out.push(colored_text(s.text_block(text), color)) }
     out
 }
 
@@ -181,17 +181,17 @@ priv fn convert_gantt(s: Svg) -> Vec<model.Skeleton> {
     out.append_move(s.colored_texts(".pele-vert-labels > text.pele-vert-label"))
     let title = s.first(0, ":scope > text.pele-title")
     if title != NONE {
-        let t = s.text_block(title, FONT_SIZE)
+        let t = s.text_block(title)
         if !t.text.is_empty() { out.push(colored_text(t)) }
     }
     out
 }
 
 /// `layOutGantt`: a compact chart whose tasks run into each other gets a row for each task instead.
-priv fn lay_out_gantt(p: Parsed, db: GanttDb, now: f64) -> Drawing needs { Widths } fails { Fault } {
-    let drawn = render_diagram(p, .Excalifont, now)?
-    if db.display_mode != "compact" || !parse_svg(drawn.svg).has_overlapping_tasks() { return drawn }
+priv fn lay_out_gantt(p: Parsed, db: GanttDb, now: f64, size: f64) -> Drawing needs { Widths } fails { Fault } {
+    let drawn = render_diagram(p, .Excalifont, now, size)?
+    if db.display_mode != "compact" || !parse_svg(drawn.svg, size).has_overlapping_tasks() { return drawn }
     let roomy = db.clone()
     roomy.display_mode = ""
-    render_diagram(Parsed { text: p.text.clone(), source: p.source.clone(), model: .Gantt(roomy) }, .Excalifont, now)?
+    render_diagram(Parsed { text: p.text.clone(), source: p.source.clone(), model: .Gantt(roomy) }, .Excalifont, now, size)?
 }

@@ -3,7 +3,8 @@ namespace mermaid
 
 const MAX_EDGES: u64 = 500
 const OUTPUT_LIMIT: u64 = 4_000_000
-const FONT_SIZE: f64 = 20.0
+/// `DEFAULT_FONT_SIZE`.
+pub const FONT_SIZE: f64 = 20.0
 
 /// What a definition says, by diagram type.
 enum Model { Flowchart(FlowDb), Class(ClassDb), Er(ErDb), State(StateDb), Sequence(SeqDb), Gantt(GanttDb), Quadrant(QuadrantDb), Timeline(TimelineDb), Agentflow(FlowDb), Usecase(UsecaseDb), C4(C4Db), Block(BlockDb), Railroad(RailroadDb), Architecture(ArchitectureDb), Requirement(RequirementDb), Wardley(WardleyDb), Eventmodeling(EventModelDb), GitGraph(GitDb), Venn(VennDb), Xychart(XyChartDb), Sankey(SankeyDb), Cynefin(CynefinDb), TreeView(TreeViewDb), Ishikawa(IshikawaDb), Kanban(KanbanDb), Mindmap(MindmapDb), Journey(JourneyDb), Treemap(TreemapDb), Radar(RadarDb), Packet(PacketDb), Pie(PieDb), Info(Heading) }
@@ -85,7 +86,7 @@ fn parse_with_fallback(text: str, extra: Conf) -> Parsed fails { Fault } {
 }
 
 /// Draws a definition that has been read. Text is measured with `face`, the font it will be shown in.
-fn render_diagram(p: Parsed, face: Face, now: f64, size: f64 = FONT_SIZE) -> Drawing needs { Widths } fails { Fault } {
+fn render_diagram(p: Parsed, face: Face, now: f64, size: f64) -> Drawing needs { Widths } fails { Fault } {
     let s = p.source
     let look = Look { kind: s.kind, face, size, palette: read_palette(s.kind, s.config), now }
     let out = match p.model {
@@ -150,19 +151,26 @@ priv fn is_stepped_definition(text: str, extra: Conf) -> bool needs { Widths } {
 /// What a definition becomes: elements, and for the types that aren't converted, the SVG and the size of the image they are of.
 pub struct Converted { pub elements: Vec<model.Skeleton>, pub image: Option<Drawing> = .None }
 
+/// `parseInt(config.themeVariables.fontSize) || DEFAULT_FONT_SIZE`.
+priv fn text_size(asked: f64) -> f64 {
+    let whole = std.f64.trunc(asked)
+    if whole == 0.0 || whole.is_nan() { FONT_SIZE } else { whole }
+}
+
 /// The SVG that a definition is converted from, or shown as.
-pub fn render_svg(definition: str, now: f64 = 0.0) -> Drawing needs { Widths } fails { Fault } {
+pub fn render_svg(definition: str, now: f64 = 0.0, font_size: f64 = FONT_SIZE) -> Drawing needs { Widths } fails { Fault } {
+    let size = text_size(font_size)
     let extra = definition_config(definition)
     let p = parse_with_fallback(definition, extra)?
-    if is_converted(p.source.kind) { lay_out(p, extra, now)? } else { render_diagram(p, .Sans, now)? }
+    if is_converted(p.source.kind) { lay_out(p, extra, now, size)? } else { render_diagram(p, .Sans, now, size)? }
 }
 
 /// Draws a diagram that becomes elements; crowded charts are drawn again with more room.
-priv fn lay_out(p: Parsed, extra: Conf, now: f64) -> Drawing needs { Widths } fails { Fault } {
+priv fn lay_out(p: Parsed, extra: Conf, now: f64, size: f64) -> Drawing needs { Widths } fails { Fault } {
     match p.model {
-        .Gantt(db) => lay_out_gantt(p, db, now)?
-        .Quadrant(_) => lay_out_quadrant(p, extra)?
-        _ => render_diagram(p, .Excalifont, now)?
+        .Gantt(db) => lay_out_gantt(p, db, now, size)?
+        .Quadrant(_) => lay_out_quadrant(p, extra, size)?
+        _ => render_diagram(p, .Excalifont, now, size)?
     }
 }
 
@@ -184,19 +192,20 @@ priv fn convert_diagram(p: Parsed, svg: Svg, extra: Conf) -> Vec<model.Skeleton>
 }
 
 /// `parseMermaidToExcalidraw` with Excalidraw's configuration. `file_id` names the image that a type that isn't converted becomes; `now` is
-/// the time in milliseconds that a Gantt chart marks as today.
-pub fn mermaid_to_excalidraw(definition: str, file_id: str, now: f64) -> Converted needs { Widths } fails { Fault } {
+/// the time in milliseconds that a Gantt chart marks as today; `font_size` is `themeVariables.fontSize` of the converter's configuration.
+pub fn mermaid_to_excalidraw(definition: str, file_id: str, now: f64, font_size: f64 = FONT_SIZE) -> Converted needs { Widths } fails { Fault } {
+    let size = text_size(font_size)
     let extra = definition_config(definition)
     let p = parse_with_fallback(definition, extra)?
     if is_converted(p.source.kind) {
-        let drawn = try lay_out(p, extra, now)
+        let drawn = try lay_out(p, extra, now, size)
         if drawn is .Ok(d) {
-            let elements = convert_diagram(p, parse_svg(d.svg), extra)?
+            let elements = convert_diagram(p, parse_svg(d.svg, size), extra)?
             dedupe_points(mut elements)
             return Converted { elements }
         }
     }
-    let d = render_diagram(p, .Sans, now)?
+    let d = render_diagram(p, .Sans, now, size)?
     let image = skeleton(.Image, Area { x: 0.0, y: 0.0, width: d.width, height: d.height })
     image.status = .Some(.Saved)
     image.file_id = .Some(file_id[..].clone())
