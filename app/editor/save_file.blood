@@ -1,0 +1,358 @@
+/// Saving the drawing and exporting it to files. Port of the saving actions of `actions/actionExport.tsx`, of
+/// `data/json.ts`, `data/resave.ts` and `data/filesystem.ts`, and of `onExportImage` in `components/App.tsx`.
+///
+/// A file dialog of the system neither adds the extension nor knows that a name without one may already be taken. So
+/// the outside only asks for a place; the extension is added here, and when that changed the name the file is written
+/// only if there is none, or after the person agreed.
+namespace editor
+
+pub struct FileActions {
+    /// `fileHandle`: the path of the file that is saved to without asking.
+    pub active_file: Option<str> = .None
+    /// The version of the drawing in that file (`getSceneVersion`).
+    priv saved_version: Option<f64> = .None
+    priv jobs: Vec<FileJob> = []
+    /// `sceneGeneration`: counts the documents that were opened.
+    priv generation: u32 = 0
+    /// The scale a picture was last exported with, by its path, for saving it again.
+    priv scales: Map<str, f64> = Map.new()
+    /// The question whether to replace the drawing is open, or the dialog after it.
+    priv opening: Option<u32> = .None
+}
+
+/// Something that is being saved. Each answer of the outside takes it a step further.
+priv struct FileJob {
+    id: u32
+    what: FileJobKind
+    /// `.None` until the person chose a place.
+    path: Option<str> = .None
+    /// The extension of the file, with no dot.
+    extension: str = ""
+    /// What to write, unless a picture is still to be drawn.
+    bytes: Vec<u8> = []
+    export: Option<Export> = .None
+    /// The active file, the document and its version when the job began.
+    active_file: Option<str> = .None
+    generation: u32 = 0
+    version: f64 = 0.0
+    elements: Vec<str> = []
+}
+
+priv enum FileJobKind {
+    SaveActive
+    SaveAs
+    ExportImage
+    SaveLibrary
+    CopyImage { kind: model.ExportFileType, message: str }
+}
+
+/// What became of a file or of a picture for the clipboard.
+@derive(Eq, Show)
+pub enum FileOutcome {
+    Done
+    /// There is a file at the path, and it was not to be replaced.
+    Exists
+    /// More pixels than a picture can have.
+    TooBig
+    /// The person stopped it. What was at the path is still there.
+    Stopped
+    /// In the words of the system, or empty.
+    Failed(str)
+}
+
+/// `getName`: the name of the drawing, for its files.
+pub fn Editor.name(e: Editor) -> str {
+    if e.state.name is .Some(name) && name != "" { return name.clone() }
+    let local = e.now + e.ui.utc_offset * 1000.0
+    let days = std.f64.floor(local / 86_400_000.0)
+    let date = std.time.civil_from_days(days.to_i64())
+    let minutes = std.f64.floor((local - days * 86_400_000.0) / 60_000.0).to_u64()
+    "Untitled-${date.year}-${zero_padded(date.month.to_u64())}-${zero_padded(date.day.to_u64())}-${zero_padded(minutes / 60)}${zero_padded(minutes % 60)}"
+}
+
+priv fn zero_padded(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+pub fn Editor.local_time(e: Editor) -> shape.LocalTime {
+    shape.LocalTime { now: e.now, offsets: [shape.UtcOffset { from: -std.f64.INFINITY, seconds: e.ui.utc_offset }] }
+}
+
+/// `getSceneVersion`.
+priv fn scene_version(e: Editor) -> f64 {
+    let sum: f64 = 0.0
+    for x in e.scene.elements { sum += x.version.to_f64() }
+    sum
+}
+
+/// Whether the drawing has changes that its file does not have, so that closing it should ask. An empty drawing that
+/// has no file does not.
+pub fn Editor.has_unsaved_changes(e: Editor) -> bool {
+    if e.file_actions.saved_version is .Some(saved) { return saved != scene_version(e) }
+    e.scene.elements.any { x => !x.is_deleted }
+}
+
+/// The name of the file at the path.
+pub fn file_name(path: str) -> str {
+    let start = if (try path.rfind("/")) is .Ok(at) { at + 1 } else { 0 }
+    // Both slashes separate on Windows.
+    if std.os.target() is .Windows && (try path.rfind("\\")) is .Ok(at) { start = std.num.max<u64>(start, at + 1) }
+    path[start..path.len()].clone()
+}
+
+/// The path with the extension, which a dialog of the system leaves out when the person does.
+pub fn with_extension(path: str, extension: str) -> str {
+    let name = std.text.lower(file_name(path))
+    if name.ends_with(".$extension") { return path.clone() }
+    // `drawing.svg` for `excalidraw.svg` becomes `drawing.excalidraw.svg`.
+    if extension.starts_with("excalidraw.") {
+        let last = extension[11..extension.len()]
+        if name.ends_with(".$last") { return "${path[0..path.len() - last.len() - 1]}.$extension" }
+    }
+    "$path.$extension"
+}
+
+priv fn bytes_of(text: str) -> Vec<u8> {
+    let bytes: [u8] = text
+    bytes.to_vec()
+}
+
+/// The document as it is written to a file: with the deleted elements, and the files that are not.
+pub fn Editor.serialize(e: Editor) -> str { model.serialize_as_json(e.scene.elements, e.state.clean_for_export(), e.files, model.EXPORT_SOURCE) }
+
+fn Editor.file_job(mut e: Editor, move what: FileJobKind) -> FileJob {
+    FileJob {
+        id: e.next_id(), what: move what
+        active_file: e.file_actions.active_file.clone(), generation: e.file_actions.generation, version: scene_version(e)
+    }
+}
+
+/// `ChangeProjectName` to `LoadScene`.
+pub fn action_export(mut e: Editor, move action: Action) -> ActionResult {
+    match move action {
+        .ChangeProjectName { name } => { e.state.name = .Some(name) }
+        .ChangeExportBackground(on) => { e.state.export_background = on }
+        .ChangeExportEmbedScene(on) => { e.state.export_embed_scene = on }
+        .ChangeExportFileType(kind) => { e.state.export_file_type = kind }
+        .ChangeExportScale(scale) => { e.state.export_scale = scale }
+        .ExportWithDarkMode(on) => {
+            e.ui.exports_dark = .Some(on)
+            e.state.export_with_dark_mode = on
+        }
+        .Do(name) => {
+            return match name {
+                .SaveToActiveFile => save_to_active_file(mut e)
+                .SaveFileToDisk => save_file_to_disk(mut e)
+                .LoadScene => load_scene(mut e)
+                _ => .Nothing
+            }
+        }
+        _ => { return .Unavailable }
+    }
+    .Done(.Eventually)
+}
+
+/// One save at a time, so that two can't mix.
+priv fn is_saving(e: Editor) -> bool { e.file_actions.jobs.any { job => job.what is .SaveActive | .SaveAs } }
+
+/// `SaveToActiveFile`: writes the file again, or asks for a place when there is none. A picture is drawn again with
+/// the drawing in it.
+priv fn save_to_active_file(mut e: Editor) -> ActionResult {
+    if is_saving(e) { return .Nothing }
+    let job = e.file_job(.SaveActive)
+    let active = e.file_actions.active_file.clone()
+    let picture: Option<model.ExportFileType> = if active is .Some(path) {
+        match data.get_file_handle_type(path) {
+            .Some(.Png) => .Some(.Png)
+            .Some(.Svg) => .Some(.Svg)
+            _ => .None
+        }
+    } else {
+        .None
+    }
+    let .Some(kind) = picture else {
+        job.bytes = bytes_of(e.serialize())
+        job.extension = "excalidraw"
+        if active is .Some(path) { write_job(mut e, move job, path, true) } else { ask_save_path(mut e, move job, "${e.name()}.excalidraw") }
+        return .Done(.Never)
+    }
+    let parts = e.prepare_elements_for_export(false)
+    if parts.elements.is_empty() {
+        e.state.error_message = .Some("alerts.cannotExportEmptyCanvas")
+        return .Done(.Never)
+    }
+    let request = export_request(e, job.id, kind, .Clipboard, move parts)
+    request.options.embeds_scene = true
+    request.state.export_embed_scene = true
+    request.allows_large = kind is .Png
+    if e.file_actions.scales.lookup(active ?? "") is .Some(scale) { request.options.scale = scale }
+    job.export = .Some(move request)
+    write_job(mut e, move job, active ?? "", true)
+    .Done(.Never)
+}
+
+/// `SaveFileToDisk`: asks for a place, and saves there from then on.
+priv fn save_file_to_disk(mut e: Editor) -> ActionResult {
+    if is_saving(e) { return .Nothing }
+    let job = e.file_job(.SaveAs)
+    job.bytes = bytes_of(e.serialize())
+    job.extension = "excalidraw"
+    let name = "${e.name()}.excalidraw"
+    ask_save_path(mut e, move job, name)
+    .Done(.Never)
+}
+
+/// What the export dialog asks for. `scale` is for this picture only.
+@derive(Copy, Eq, Show)
+pub struct ImageExport {
+    pub kind: model.ExportFileType = .Png
+    pub to_clipboard: bool = false
+    pub selected_only: bool = false
+    pub scale: Option<f64> = .None
+}
+
+/// `onExportImage`.
+priv fn export_image(mut e: Editor, how: ImageExport) {
+    let parts = e.prepare_elements_for_export(how.selected_only)
+    if parts.elements.is_empty() {
+        e.state.error_message = .Some("alerts.cannotExportEmptyCanvas")
+        return
+    }
+    let job = e.file_job(.ExportImage)
+    job.elements = [x.id.clone() for x in parts.elements]
+    let request = export_request(e, job.id, how.kind, .Clipboard, move parts)
+    if how.scale is .Some(scale) {
+        request.options.scale = scale
+        request.state.export_scale = scale
+    }
+    if how.to_clipboard {
+        e.file_actions.jobs.push(move job)
+        e.request(.Export(move request))
+        return
+    }
+    let is_drawing = e.state.export_embed_scene
+    request.options.embeds_scene = is_drawing
+    let kind = if how.kind is .Png { "png" } else { "svg" }
+    job.extension = if is_drawing { "excalidraw.$kind" } else { kind }
+    job.export = .Some(move request)
+    let name = "${e.name()}.${job.extension}"
+    ask_save_path(mut e, move job, name)
+}
+
+priv fn ask_save_path(mut e: Editor, move job: FileJob, name: str) {
+    e.request(.AskSavePath { id: job.id, name: name.clone(), extension: job.extension.clone() })
+    e.file_actions.jobs.push(move job)
+}
+
+/// Has the file written, or the picture drawn and written.
+priv fn write_job(mut e: Editor, move job: FileJob, path: str, replaces: bool) {
+    job.path = .Some(path.clone())
+    if job.export is .Some(export) {
+        // The request keeps its own copy, in case it has to be made again.
+        let request = export.clone()
+        request.to = .File { path: path.clone(), replaces }
+        e.request(.Export(move request))
+    } else {
+        e.request(.WriteFile { id: job.id, path: path.clone(), bytes: job.bytes.clone(), replaces })
+    }
+    e.file_actions.jobs.push(move job)
+}
+
+priv fn Editor.take_job(mut e: Editor, id: u32) -> Option<FileJob> {
+    let .Some(k) = e.file_actions.jobs.find_index({ job => job.id == id }) else { return .None }
+    (try e.file_actions.jobs.remove(k)).ok()
+}
+
+/// The answer to `AskSavePath`. `false` when nothing was to be saved under that number.
+priv fn on_save_path(mut e: Editor, id: u32, chosen: Option<str>) -> bool {
+    let .Some(job) = e.take_job(id) else { return false }
+    let .Some(path) = chosen else {
+        finish_job(mut e, move job, .Stopped)
+        return true
+    }
+    let full = with_extension(path, job.extension)
+    write_job(mut e, move job, full, full == path)
+    true
+}
+
+/// The answer to `WriteFile` and `Export`.
+priv fn on_saved(mut e: Editor, id: u32, move outcome: FileOutcome) -> bool {
+    let .Some(job) = e.take_job(id) else { return false }
+    if outcome is .Exists {
+        e.request(.Confirm { id, question: .OverwriteFile { name: file_name(job.path ?? "") } })
+        e.file_actions.jobs.push(move job)
+        return true
+    }
+    finish_job(mut e, move job, move outcome)
+    true
+}
+
+/// The answer to the question whether to replace a file.
+priv fn on_overwrite_confirmed(mut e: Editor, id: u32, is_confirmed: bool) -> bool {
+    let .Some(job) = e.take_job(id) else { return false }
+    let path = job.path.clone() ?? ""
+    if is_confirmed { write_job(mut e, move job, path, true) } else { finish_job(mut e, move job, .Stopped) }
+    true
+}
+
+priv fn finish_job(mut e: Editor, move job: FileJob, move outcome: FileOutcome) {
+    if job.what is .CopyImage { kind, message } {
+        finish_copied_image(mut e, kind, message, outcome)
+        return
+    }
+    if job.what is .SaveLibrary {
+        if outcome is .Failed(_) { e.state.error_message = .Some("errors.saveFileError") }
+        return
+    }
+    if job.what is .ExportImage {
+        finish_exported_image(mut e, move job, outcome)
+        return
+    }
+    e.store.schedule(.Never)
+    let is_active = job.what is .SaveActive
+    match outcome {
+        .Done => {
+            // Another drawing was opened meanwhile: its file is not this one.
+            if job.generation != e.file_actions.generation || (is_active && e.file_actions.active_file != job.active_file) { return }
+            e.file_actions.active_file = job.path.clone()
+            e.file_actions.saved_version = .Some(job.version)
+            if !is_active { e.state.open_dialog = .None }
+            let message = "toast.fileSaved"
+            if is_active && job.active_file is .Some(path) { message = message_with("toast.fileSavedToFilename", [("filename", "\"${file_name(path)}\"")]) }
+            e.toast(model.Toast { message, duration: .Some(if is_active { 1500.0 } else { 3000.0 }) })
+        }
+        .TooBig => {
+            e.state.toast = .None
+            e.state.error_message = .Some("canvasError.pngTooLarge")
+        }
+        .Failed(reason) => {
+            e.state.toast = .None
+            e.state.error_message = .Some(if reason == "" { "errors.saveFileError" } else { reason.clone() })
+        }
+        _ => { e.state.toast = .None }
+    }
+}
+
+/// A picture with the drawing in it becomes the active file, unless the drawing was replaced meanwhile.
+priv fn finish_exported_image(mut e: Editor, move job: FileJob, outcome: FileOutcome) {
+    match outcome {
+        .Done => {
+            let .Some(export) = job.export else { return }
+            if !export.options.embeds_scene { return }
+            e.file_actions.scales.insert(job.path.clone() ?? "", export.options.scale)
+            if job.generation != e.file_actions.generation || job.active_file != e.file_actions.active_file { return }
+            if !job.elements.any({ id => e.find(.Some(id.clone())).is_some() }) { return }
+            e.file_actions.active_file = job.path.clone()
+        }
+        .TooBig => {
+            if job.export.is_some() {
+                e.state.error_message = .Some("canvasError.pngTooLarge")
+            } else {
+                e.state.error_message = .Some(message_with("imageExportDialog.largeClipboard.message", [("limit", "40")]))
+            }
+        }
+        .Failed(reason) => {
+            let fallback = if job.export.is_some() { "errors.saveFileError" } else { "alerts.couldNotCopyToClipboard" }
+            e.state.error_message = .Some(if reason == "" || job.export.is_none() { fallback } else { reason.clone() })
+        }
+        _ => {}
+    }
+}
