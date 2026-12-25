@@ -15,7 +15,7 @@ import time
 from pathlib import Path
 from xml.etree import ElementTree
 
-from desktop import RIGHT, InputMethod
+from desktop import MIDDLE, RIGHT, InputMethod
 from program import Steps, drop, near, png
 
 SHAPES = {"r": "rectangle", "d": "diamond", "o": "ellipse", "a": "arrow", "l": "line"}
@@ -355,6 +355,28 @@ def selecting_text(s):
     assert text["text"] == "1 2", text["text"]
 
 
+def primary_selection(s):
+    """What is selected can be pasted elsewhere with the wheel button, which pastes here too unless it moves the canvas."""
+    h, d = s.hands, s.desktop
+    primary = lambda: d.run("wl-paste", "-n", "-p").stdout
+    h.key("t")
+    h.click(600, 430)
+    time.sleep(0.2)
+    h.type("one two")
+    h.key("shift+ctrl+ArrowLeft")
+    d.wait_for(lambda: primary() == "two", "the selected word in the primary selection")
+    h.key("Escape")
+    h.key("Escape")
+    d.start("wl-copy", "-p", "from elsewhere")
+    d.wait_for(lambda: primary() == "from elsewhere", "another program's primary selection")
+    h.drag((900, 700), (960, 700), button=MIDDLE)
+    h.click(900, 600, MIDDLE)
+    d.wait_for(lambda: d.look().ink(820, 585, 160, 30) > 0, "pasted text")
+    s.shot("primary-selection")
+    texts = s.save(d.home / "primary.excalidraw")
+    assert [e["text"] for e in texts] == ["one two", "from elsewhere"], texts
+
+
 def labels(s):
     """Text in a shape and on an arrow belongs to it, wraps in it and moves with it."""
     h, d = s.hands, s.desktop
@@ -424,6 +446,8 @@ def web_page(d, start):
     d.wait_for(lambda: d.pixel(1000, 600) == yellow, "what typing in the page does")
     s.shot("web-page-typed")
     s.hands.key("Escape")
+    s.hands.click(700, 280)
+    s.shot("web-page-buttons")
     s.hands.click(300, 800)
     assert [e["id"] for e in json.loads(path.read_text())["elements"]] == ["page"]
     assert s.quit() == 0
@@ -511,6 +535,7 @@ if __name__ == "__main__":
     steps.run("typing", alone(typing))
     steps.run("typing at once", alone(typing_at_once))
     steps.run("selecting text", alone(selecting_text))
+    steps.run("primary selection", alone(primary_selection))
     steps.run("labels", alone(labels))
     steps.run("input method", alone(input_method))
     steps.run("undo and redo", alone(undo_all))
