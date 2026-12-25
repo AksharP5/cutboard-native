@@ -1,0 +1,176 @@
+/// Carries out the commands about files: saving, loading, folders of drawings.
+namespace service
+
+priv fn run_file_command(mut s: Session, mut e: editor.Editor, client: u64, method: str, p: std.json.Value, now: f64, mut w: std.json.Writer)
+    needs { std.sys.Fs, std.tasks.Tasks } fails { Failure }
+{
+    match method {
+        "save" => s.save(mut e, text_if(p, "path"), flag_of(p, "force"), now, mut w)?
+        "discard_changes" => {
+            s.reload(mut e, now)?
+            w.field_bool("discarded", true)
+            put_path(mut w, "filePath", s.file.path)
+        }
+        "import_file" => {
+            let path = whole_path(text_of_field(p, "path")) catch { why => fail failure("UNREADABLE", "$why") }
+            s.refuse_while_typing(e)?
+            let (document, _) = parse_drawing(path, read_whole(path)?)?
+            s.finish_interaction(mut e, now)
+            let count = s.replace_drawing(mut e, move document, now)
+            w.field_str("importedPath", path)
+            put_path(mut w, "filePath", s.file.path)
+            w.field_u64("count", count)
+        }
+        "project_create" => {
+            let path = new_path(text_of_field(p, "path"))?
+            std.sys.Fs.create_dir_mode(path, 0o700) catch { why => fail folder_failure(why, path) }
+            w.field_str("path", path)
+        }
+        "page_create" => {
+            let path = new_path(text_of_field(p, "path"))?
+            if extension_of(path) != "excalidraw" { fail invalid("A page path must end in .excalidraw.") }
+            let empty = model.serialize_as_json([], model.AppState {}.clean_for_export(), model.Files.new(), model.EXPORT_SOURCE)
+            write_new_file(path, empty)?
+            w.field_str("path", path)
+        }
+        "library_add" | "library_remove" | "library_import" | "library_export" => run_library(mut s, mut e, method, p, now, mut w)?
+        "asset_cancel" => w.field_bool("canceled", false)
+        "generation_begin" | "generation_partial" | "generation_finish" | "generation_cancel" | "generation_claim" | "select_magicframe_tool" =>
+            run_job(mut s, mut e, client, method, p, now, mut w)?
+        _ => fail unknown_method(method)
+    }
+}
+
+/// The path of something that is to be made in a folder that exists.
+priv fn new_path(given: str) -> str needs { std.sys.Fs } fails { Failure } {
+    let path = whole_path(given) catch { why => fail failure("UNREADABLE", "$why") }
+    let parent = std.path.parent_view(path) ?? fail invalid("Name something inside a folder.")
+    let found = std.sys.Fs.stat(parent) catch { why => fail folder_failure(why, path) }
+    if !(found.kind is .Dir) { fail failure("NOT_DIRECTORY", "Project path or parent is not a directory: $path") }
+    if (try std.sys.Fs.exists(path)).ok() ?? true { fail failure("FILE_EXISTS", "Path already exists: $path") }
+    path
+}
+
+/// Writes a file only if there is none, even when somebody else makes one at the same moment.
+priv fn write_new_file(path: str, text: str) needs { std.sys.Fs } fails { Failure } {
+    let made = try std.sys.Fs.open(path, .CreateNew)
+    match move made {
+        .Ok(fd) => { let _ = try std.sys.Fs.close(move fd) }
+        .Err(why) => fail folder_failure(why, path)
+    }
+    std.sys.Fs.write(path, std.bytes.of_str(text)) catch { why => fail failure("WRITE_FAILED", "Could not write $why") }
+}
+
+/// `save`. Another path gets a copy; a drawing without a file gets that path as its own.
+fn Session.save(mut s: Session, mut e: editor.Editor, given: Option<str>, force: bool, now: f64, mut w: std.json.Writer) needs { std.sys.Fs } fails { Failure } {
+    s.finish_typing(mut e, now)
+    s.finish_interaction(mut e, now)
+    let path = if given is .Some(name) { whole_path(name) catch { why => fail failure("UNREADABLE", "$why") } } else { s.file.path.clone() ?? "" }
+    if path == "" { fail failure("NEEDS_PATH", "This drawing has no file yet. Give a path that ends in .excalidraw.") }
+    let own = s.file.path.clone() ?? ""
+    let is_copy = own != "" && own != path
+    if own != path {
+        let kind = extension_of(path)
+        if kind == "png" || kind == "svg" { fail invalid("save writes drawings, not pictures. Use export_file with format $kind.") }
+        if !force && ((try std.sys.Fs.exists(path)).ok() ?? true) {
+            fail failure("FILE_CONFLICT", "File already exists: $path. Save to another path, or with force to replace it.")
+        }
+    }
+    if is_copy {
+        // Another process may have it open.
+        let .Some(claim) = claim_drawing(s.places, path)? else { fail failure("BUSY", "$path is open in another Cutboard. Save to another path.") }
+        let other = DrawingFile { path: .Some(path.clone()), extras: s.file.extras.clone() }
+        let done = try other.save(s.places, e, true)
+        claim.release()
+        done?
+    } else {
+        if s.file.path.is_none() { s.file.path = .Some(path.clone()) }
+        s.file.save(s.places, e, force)?
+        s.revision += 1
+    }
+    w.field_str("path", path)
+    put_path(mut w, "filePath", s.file.path)
+    w.field_bool("copy", is_copy)
+}
+
+/// `discard_changes`: the drawing as its file has it, with a history that starts anew.
+pub fn Session.reload(mut s: Session, mut e: editor.Editor, now: f64) needs { std.sys.Fs } fails { Failure } {
+    let path = s.file.path.clone()
+    let read = if path is .Some(at) { read_drawing(s.places, at, false)? } else { ReadDrawing { document: model.Document {}, file: DrawingFile {} } }
+    if path is .Some(at) { let _ = try std.sys.Fs.remove(s.places.journal(at)) }
+    s.forget_everything()
+    let ReadDrawing { document, file } = move read
+    let saves_itself = s.file.saves_itself
+    s.file = move file
+    s.file.saves_itself = saves_itself
+    show_document(mut e, move document)
+    s.settle(mut e, now)
+    let text = s.file.text(e)
+    s.file.is_saved_now(e, text)
+    let _ = s.observe(e)
+}
+
+fn Session.forget_everything(mut s: Session) {
+    s.table = .None
+    s.typing = .None
+    s.drawing = .None
+    s.preview = .None
+    s.link = .None
+    s.jobs = []
+    s.pictures = render.ImageCache.new()
+}
+
+/// Shows a document instead of the drawing, as if the editor had just started with it.
+fn show_document(mut e: editor.Editor, move document: model.Document) {
+    let env = std.mem.replace(mut e.scene.env, model.Env.for_tests(1))
+    let elements = shape.restore_elements(std.mem.take(mut document.elements), model.Scene.new([]), RESTORING, mut env, mut e.fonts)
+    e.scene.env = move env
+    e.scene.replace_all_elements(move elements)
+    let old = e.state
+    let place = model.AppState {
+        width: old.width, height: old.height, offset_left: old.offset_left, offset_top: old.offset_top, theme: old.theme
+        font_top_picks: old.font_top_picks.clone(), preferred_selection_tool: old.preferred_selection_tool
+    }
+    e.state = model.restore_app_state(model.clean_app_state_for_export(document.app_state), .Some(move place))
+    e.files = std.mem.replace(mut document.files, model.Files.new())
+    e.image_sizes = Map.new()
+    e.set_view(e.scroll_to_content())
+    e.store.clear()
+    e.history.clear()
+    // Undo starts from here.
+    e.store.schedule(.Never)
+}
+
+const RESTORING: model.RestoreOptions = model.RestoreOptions { repair_bindings: true, delete_invisible_elements: true }
+
+/// `import_file`: the elements of the document take the place of those that are there, as one undo step.
+fn Session.replace_drawing(mut s: Session, mut e: editor.Editor, move document: model.Document, now: f64) -> u64 {
+    let env = std.mem.replace(mut e.scene.env, model.Env.for_tests(1))
+    let elements = shape.restore_elements(std.mem.take(mut document.elements), model.Scene.new([]), RESTORING, mut env, mut e.fonts)
+    e.scene.env = move env
+    let versions: Map<str, u64> = Map.new()
+    for x in e.scene.elements { versions.insert(x.id.clone(), x.version) }
+    let incoming: Set<str> = Set.new()
+    for i in 0..elements.len() {
+        incoming.insert(elements[i].id.clone())
+        // An element that is in both drawings has to look newer than the one it replaces.
+        if versions.lookup(elements[i].id) is .Some(v) { if elements[i].version <= v { elements[i].version = v + 1 } }
+    }
+    let count = elements.len()
+    let all: Vec<model.Element> = []
+    for i in 0..e.scene.elements.len() {
+        if incoming.contains(e.scene.elements[i].id) { continue }
+        let _ = e.scene.mutate(i, model.ElementUpdate { is_deleted: .Some(true) })
+        all.push(e.scene.elements[i].clone())
+    }
+    all.append_move(move elements)
+    e.scene.replace_all_elements(move all)
+    e.clear_selection()
+    editor.add_missing_files(mut e, std.mem.replace(mut document.files, model.Files.new()))
+    let state = model.restore_app_state(model.clean_app_state_for_export(document.app_state), .Some(e.state.clone()))
+    e.state = move state
+    e.store.schedule_capture()
+    s.jobs = []
+    s.settle(mut e, now)
+    count
+}

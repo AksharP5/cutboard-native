@@ -1,0 +1,141 @@
+/// The asset catalogue: images with where they came from, shared by all drawings. Each is a picture and a JSON record
+/// named after its id.
+namespace service
+
+priv const LARGEST_ASSET: u64 = 20 * 1024 * 1024
+
+fn Places.assets(p: Places) -> str { join(p.data, "assets") }
+
+priv fn is_asset_id(name: str) -> bool {
+    if name.len() != 32 { return false }
+    let bytes: [u8] = name
+    bytes.all({ b => (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') })
+}
+
+/// The record of an asset with the `path` of its picture.
+priv fn read_asset(places: Places, id: str) -> std.json.Value needs { std.sys.Fs } fails { Failure } {
+    let missing = failure("NOT_FOUND", "Unknown asset: $id. asset_list names them.")
+    if !is_asset_id(id) { fail missing }
+    let text = std.sys.Fs.read_text(join(places.assets(), "$id.json")) catch { _ => fail missing }
+    let record = Fields.of(std.json.Value.parse(text) catch { _ => fail failure("INVALID_FILE", "The record of asset $id is damaged.") })
+    let out = (move record).finish()
+    let ending = if text_of_field(out, "mimeType") == data.MIME_SVG { "svg" } else { "png" }
+    let whole = Fields.of(out)
+    whole.set_text("path", join(places.assets(), "$id.$ending"))
+    (move whole).finish()
+}
+
+/// `asset_list`, newest first.
+priv fn list_assets(places: Places, mut w: std.json.Writer) needs { std.sys.Fs } fails { Failure } {
+    let entries: Vec<std.sys.DirEntry> = (try std.sys.Fs.list(places.assets())).ok() ?? []
+    let assets: Vec<std.json.Value> = []
+    for entry in entries {
+        if !entry.name.ends_with(".json") || !is_asset_id(entry.name[..entry.name.len() - 5]) { continue }
+        // One that was damaged by something else doesn't hide the others.
+        if (try read_asset(places, entry.name[..entry.name.len() - 5].clone())) is .Ok(asset) { assets.push(asset.clone()) }
+    }
+    assets.sort_by({ a, b => std.Ord.cmp(text_of_field(b, "createdAt"), text_of_field(a, "createdAt")) })
+    let seen = ""
+    w.key("assets")
+    w.begin_array()
+    for asset in assets {
+        let text = asset.encode()
+        seen.push(text)
+        w.raw(text) catch { _ => w.null() }
+    }
+    w.end_array()
+    w.field_str("catalogRevision", content_hash(seen))
+}
+
+/// `asset_import`: keeps a file in the catalogue and returns its id. The same file from the same place is one asset.
+priv fn import_asset(places: Places, mut e: editor.Editor, p: std.json.Value, now: f64) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
+    if has_field(p, "assetUrl") { fail failure("UNAVAILABLE", "This version doesn't download images. Save the file yourself and pass its path.") }
+    let given = text_if(p, "path") ?? fail invalid("asset_import needs path.")
+    let path = whole_path(given) catch { why => fail failure("UNREADABLE", "$why") }
+    let bytes = read_whole(path)?
+    if bytes.len() > LARGEST_ASSET { fail failure("FILE_TOO_BIG", "An asset may have 20 MB at most.") }
+    let color = text_if(p, "svgColor")
+    if color is .Some(c) { bytes = std.bytes.of_str(std.text.from_utf8_lossy(bytes).replace("currentColor", c)) }
+    let picture = read_picture(mut e, path, "", bytes)?
+    let is_svg = picture.mime == data.MIME_SVG
+    let kept = if is_svg || picture.mime == data.MIME_PNG { picture.bytes.clone() } else {
+        let pixels = image.decode(picture.bytes, image.Caps.default()) catch { _ => fail failure("INVALID_IMAGE", "${base_name(path)} can't be read as an image.") }
+        image.png_encode(pixels) catch { _ => fail failure("INVALID_IMAGE", "${base_name(path)} can't be kept as a PNG.") }
+    }
+    let title = text_of_field(p, "title")
+    let entity = text_if(p, "entity") ?? title
+    let page = text_if(p, "sourcePageUrl")
+    let digest = std.crypto.sha256(kept)
+    let id = std.enc.hex_str(digest[0..16])
+    id = std.enc.hex_str(std.crypto.sha256("$id $entity ${page ?? ""}")[0..16])
+    let folder = places.assets()
+    try {
+        make_private_folder(folder)?
+        std.sys.Fs.write(join(folder, if is_svg { "$id.svg" } else { "$id.png" }), kept)?
+    } catch { why => fail failure("WRITE_FAILED", "Could not keep the asset: $why") }
+
+    let old = try read_asset(places, id)
+    let record = Fields {}
+    record.set_text("id", id)
+    record.set_text("title", title)
+    record.set_text("entity", entity)
+    record.set("sourcePageUrl", if page is .Some(url) { .Str(url) } else { .Null })
+    record.set_text("sourceKind", text_of_field(p, "sourceKind"))
+    record.set_text("rationale", text_if(p, "rationale") ?? "Local image supplied by the user or their agent.")
+    for name in ["license", "licenseUrl"] {
+        if text_if(p, name) is .Some(value) { record.set_text(name, value) } else if old is .Ok(known) {
+            if text_if(known, name) is .Some(value) { record.set_text(name, value) }
+        }
+    }
+    record.set_text("kind", text_of_field(p, "kind"))
+    record.set_text("query", text_of_field(p, "query"))
+    record.set("sourceUrl", .Null)
+    record.set_text("sourcePath", path)
+    record.set_text("mimeType", if is_svg { data.MIME_SVG } else { data.MIME_PNG })
+    record.set_number("width", picture.width)
+    record.set_number("height", picture.height)
+    record.set_text("createdAt", if old is .Ok(known) { text_of_field(known, "createdAt") } else { iso_time(now) })
+    std.sys.Fs.write(join(folder, "$id.json"), std.bytes.of_str((move record).finish().encode())) catch {
+        why => fail failure("WRITE_FAILED", "Could not keep the asset: $why")
+    }
+    id
+}
+
+/// `asset_place`: the picture with its origin in `customData`, so that a drawing says where its images are from.
+priv fn place_asset(mut s: Session, mut e: editor.Editor, id: str, p: std.json.Value, now: f64, mut w: std.json.Writer) needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
+    let asset = read_asset(s.places, id)?
+    let path = text_of_field(asset, "path")
+    let picture = read_picture(mut e, path, text_of_field(asset, "mimeType"), read_whole(path)?)?
+    let origin = Fields.of(asset)
+    for name in ["path", "sourcePath", "previewDataURL"] { origin.drop(name) }
+    let custom = Fields {}
+    custom.set("asset", (move origin).finish())
+    let file_id = picture.file_id.clone()
+    let at = Placement { x: number_of(p, "x"), y: number_of(p, "y"), width: number_if(p, "width"), at_cursor: false }
+    let placed = insert_picture(mut s, mut e, move picture, at, .Some((move custom).finish()), now)
+    select_new(mut e, [placed.clone()])
+    write_ids(mut w, "ids", [placed])
+    w.field_str("fileId", file_id)
+    w.key("asset")
+    w.raw(asset.encode()) catch { _ => w.null() }
+}
+
+/// `2026-12-24T18:57:07.000Z`
+priv fn iso_time(now: f64) -> str {
+    let ms = now.to_i64()
+    let days = ms / 86_400_000
+    let rest = ms % 86_400_000
+    // The civil date of a day count, by eras of 400 years that begin in March.
+    let z = days + 719_468
+    let era = z / 146_097
+    let doe = z - era * 146_097
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = yoe + era * 400 + (if month <= 2 { 1 } else { 0 })
+    let day = doy - (153 * mp + 2) / 5 + 1
+    "${year}-${two(month)}-${two(day)}T${two(rest / 3_600_000)}:${two(rest / 60_000 % 60)}:${two(rest / 1000 % 60)}.${if rest % 1000 < 100 { "0" } else { "" }}${two(rest % 1000)}Z"
+}
+
+priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
