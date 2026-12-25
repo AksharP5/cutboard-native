@@ -50,7 +50,8 @@ fn Host.register_types(mut h: Host) needs { Native, Library, Hook, std.Unsafe } 
 }
 
 /// WebKit's own process for pages, with the cookies and storage of the app.
-fn Host.start(mut h: Host, data: str, cache: str, muted: bool, sandboxed: bool) needs { Native, Library, Hook, std.Unsafe } {
+fn Host.start(mut h: Host, origin: str, data: str, cache: str, muted: bool, sandboxed: bool) needs { Native, Library, Hook, std.Unsafe } {
+    h.origin = origin.clone()
     provide { std.mem.Arena } {
         let manager = if data == "" {
             gtk(c"webkit_website_data_manager_new_ephemeral")
@@ -70,6 +71,7 @@ fn Host.start(mut h: Host, data: str, cache: str, muted: bool, sandboxed: bool) 
     // WEBKIT_HARDWARE_ACCELERATION_POLICY_ALWAYS: without it only the last changed part of the window is painted.
     let _ = gtk(c"webkit_settings_set_hardware_acceleration_policy", h.settings, 1)
     let _ = gtk(c"webkit_settings_set_javascript_can_open_windows_automatically", h.settings, 0)
+    let _ = gtk(c"webkit_settings_set_enable_write_console_messages_to_stdout", h.settings, 1) // DEBUG
     // WEBKIT_AUTOPLAY_ALLOW: whether a page starts by itself is its own address's choice, as in a browser that the person has clicked in.
     h.policies = gtk(c"webkit_website_policies_new_with_policies", c"autoplay".as_ptr(), 0)
     h.muted = muted
@@ -114,7 +116,7 @@ fn Host.open(mut h: Host, page: u32, slot: u32) needs { Native, Library, Hook, s
     let _ = gtk(c"gtk_widget_show", view)
     connect(window, c"damage-event", Hook.damage().raw(), h.inbox)
     provide { std.mem.Arena } {
-        let _ = gtk(c"webkit_web_view_load_html", view, c_text(page_html()).as_ptr(), c_text(PAGE_ORIGIN).as_ptr())
+        let _ = gtk(c"webkit_web_view_load_html", view, c_text(page_html()).as_ptr(), c_text(h.origin).as_ptr())
     }
     h.sheets.push(Sheet { page, slot, window, view, manager, context })
 }
