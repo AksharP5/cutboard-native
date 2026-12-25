@@ -206,17 +206,19 @@ def file_dialog(pid):
     return found[0] if len(found) > 1 else None
 
 
-def answer_dialog(hands, path):
+def answer_dialog(hands, path, pid):
     """Types the path into the panel's field for going to a folder."""
     hands.key("cmd+shift+g")
     time.sleep(1)
     hands.key("cmd+a")
     hands.type(str(path))
     time.sleep(0.5)
-    hands.key("Enter")
-    # The field slides away first, and takes a second Enter with it.
-    time.sleep(2.5)
-    hands.key("Enter")
+    # One Enter each for the list of matches, the field and the panel, as far as they are there.
+    for _ in range(5):
+        hands.key("Enter")
+        time.sleep(1.5)
+        if not file_dialog(pid):
+            return
 
 
 def open_file(program, path, home):

@@ -8,6 +8,7 @@ using, such as a CI runner. Drawings and settings go to a temporary folder. `dra
 
 import argparse
 import json
+import math
 import os
 import struct
 import subprocess
@@ -153,7 +154,7 @@ class App:
         if path:
             wait_for(lambda: system.file_dialog(self.program.pid), "file dialog")
             time.sleep(1)
-            system.answer_dialog(self.hands, path)
+            system.answer_dialog(self.hands, path, self.program.pid)
             self.file = Path(path)
         wait_for(self.file.exists, self.file.name)
         time.sleep(0.5)
@@ -330,6 +331,54 @@ def web_page(start, folder):
     assert a.quit() == 0
 
 
+def looks(start, folder):
+    """A long stroke of the pen, dark mode, the sidebar, and a picture saved from the export dialog."""
+    a = start()
+    h = a.hands
+    a.click(500, 540)
+    h.key("p")
+    spiral = [(500 + i * 0.18 * math.cos(i / 25), 350 + i * 0.18 * math.sin(i / 25)) for i in range(1200)]
+    h.move(*a.on_screen(*spiral[0]))
+    h.button(True)
+    for point in spiral:
+        h.move(*a.on_screen(*point))
+        time.sleep(0.003)
+    time.sleep(0.5)
+    # Only the newest part is drawn while the pen moves. All of it is drawn again when it lifts, and must look the same.
+    part = [round(v) for v in (*a.on_screen(270, 130), 460 * a.window().scale, 440 * a.window().scale)]
+    held = system.look(*part).bytes
+    h.button(False)
+    time.sleep(0.8)
+    lifted = system.look(*part).bytes
+    a.shot("pen")
+    apart = sum(abs(x - y) > 60 for x, y in zip(held, lifted, strict=True))
+    assert apart < 60, f"{apart} colors differ after the pen lifts"
+    h.key("Escape")
+    h.key("shift+alt+d")
+    wait_for(lambda: near(a.pixel(150, 500), (18, 18, 18), 3), "dark canvas")
+    a.click(a.window().width / a.window().scale - 34, 34)
+    time.sleep(0.8)
+    a.shot("dark-sidebar")
+    a.click(150, 500)
+    h.key("shift+alt+d")
+    h.key("cmd+shift+e")
+    time.sleep(2.5)
+    a.shot("export")
+    screen = system.look()
+    # The dialog's main button is the largest thing in this color.
+    marked = [(i % screen.width, i // screen.width) for i in range(0, screen.width * screen.height, 7) if near(screen.bytes[i * 3 : i * 3 + 3], (105, 101, 219), 8)]
+    x, y = marked[len(marked) // 2]
+    row = sorted(px for px, py in marked if abs(py - y) < 4)
+    h.click(row[len(row) // 2], y)
+    wait_for(lambda: system.file_dialog(a.program.pid), "file dialog")
+    time.sleep(1)
+    picture = folder / "exported é.png"
+    system.answer_dialog(h, picture, a.program.pid)
+    wait_for(picture.exists, picture.name)
+    time.sleep(1)
+    assert picture.read_bytes().startswith(b"\x89PNG"), "not a PNG"
+
+
 def file_manager(start, folder):
     """A drawing opened as the Explorer and the Finder do, while the program isn't running and while it is."""
     green = {"fillStyle": "solid", "backgroundColor": "#b2f2bb"}
@@ -362,10 +411,11 @@ def main():
     parser.add_argument("--only", help="part of the name of the steps to run")
     options, failed = parser.parse_args(), []
     options.shots.mkdir(parents=True, exist_ok=True)
-    for do in (draws, clipboard, keeps_work, agents, web_page, file_manager):
+    for do in (draws, clipboard, keeps_work, agents, web_page, looks, file_manager):
         if options.only and options.only not in do.__name__:
             continue
-        with tempfile.TemporaryDirectory(prefix="cutboard-e2e-", ignore_cleanup_errors=True) as folder:
+        # The usual folder of a Mac has a name so long that no socket fits in it.
+        with tempfile.TemporaryDirectory(prefix="cutboard-e2e-", dir="/tmp" if sys.platform == "darwin" else None, ignore_cleanup_errors=True) as folder:
             apps = []
 
             def start(*arguments):
