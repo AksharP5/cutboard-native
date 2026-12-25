@@ -8,7 +8,7 @@ import React from "react";
 import { vi } from "vitest";
 import { MIME_TYPES, reseed, setDateTimeForTests } from "@excalidraw/common";
 import { getLineWidth, hitElementItself, isElementLink, newElement, newElementWith, originalContainerCache, resetOriginalContainerCache, syncInvalidIndices } from "@excalidraw/element";
-import { CaptureUpdateAction } from "@excalidraw/history";
+import { CaptureUpdateAction, ElementsDelta } from "@excalidraw/history";
 import { pointFrom } from "@excalidraw/math";
 import type { ElementsMap, ExcalidrawElement, FileId, FontString } from "@excalidraw/element/types";
 
@@ -24,6 +24,9 @@ import type { SetViewportOptions } from "../../viewport";
 const { h } = window;
 
 export { HEIGHT, WIDTH };
+
+/** Checks of history that throw in development, which people never run. */
+Object.assign(ElementsDelta, { validate() {} });
 
 type Mods = string;
 type PointerOptions = {

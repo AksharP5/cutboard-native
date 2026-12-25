@@ -46,6 +46,8 @@ The recorded suites in `app/editor/fixtures` compare the headless Blood editor w
 
 - When the window regains the keyboard during a drag, upstream may show the cursor of an element that is no longer there, until the mouse moves: its last hit test is kept although the element has moved. Cutboard looks again.
 - Frame names are hit on the canvas, where upstream has HTML over it.
+- A right click on a selected element in view mode deselects and selects it again. The recorder's jsdom gives React no time between the two, so there it ends deselected; one random case in 284 has it.
+- While a text is resized, the styles panel shows its font size as it changes. Upstream's panel keeps the size of the first move until the button is let go.
 - The search panel looks again after every change of the drawing. Upstream misses changes that do not replace its list of elements, like a nudge, and after the others forgets which match was in focus. Words typed before the panel is closed are not looked for once it is.
 - What a browser's text area does by itself is recorded from the real `App` in Chrome 155 on Linux (`oracle/editor/text-area.ts`): the caret by keys and mouse, deleting, undo while typing, the clipboard and input methods. Not compared: the keys of macOS and Windows, and the view following the caret, which have tests of their own in `text_editing_tests.blood`.
 - Undo in the text being edited keeps working after Tab, shift+Tab and a pasted tab. Upstream sets the value of the text area for those, after which the browser can't undo anything before them. Undoing what an input method wrote leaves the caret there, where Chrome selects as many of the characters behind it as were written. A composition that was given up is no step of undo, where Chrome has one that changes nothing.
@@ -63,7 +65,7 @@ The recorded suites in `app/editor/fixtures` compare the headless Blood editor w
 - A dropped PNG or SVG with a drawing in it that can't be read shows `alerts.couldNotLoadInvalidFile`. Upstream throws that error where nothing catches it. A library file that is no JSON shows "Invalid library" rather than the words of JavaScript's parser.
 - Pictures too large for a drawing become smaller PNG files, apart from JPEG and WebP, which keep their type. Upstream leaves the type to what the browser can write.
 - While files are dragged over the window, `Editor.file_drag` can't say whether they are pictures: the system tells their kind only when they are dropped. So the message that dropping replaces the drawing also shows over pictures and text, where upstream shows none.
-- Selecting groups and leaving them again makes an undo step upstream that changes nothing. Cutboard makes none.
+- Upstream remembers a group that is no longer selected as `false`. Selecting groups and leaving them again therefore makes an undo step that changes nothing, and duplicating copies elements of such a group too, deleted ones among them. Cutboard does neither.
 - The first move that pulls the last segment of some elbow arrows fails upstream with "The first and last segments cannot be fixed", and the next one works. Cutboard's first move works.
 - When editing a line's points is switched on while an empty text is edited, which only a program can do, upstream deletes the text and then puts it back. Cutboard leaves it deleted.
 - Flowchart nodes that are shown but not added yet move the view to fit their arrows too, whose hand-drawn look is random. A recording has the seeds of these only once they are added, so its scroll may differ by a fraction of a pixel.

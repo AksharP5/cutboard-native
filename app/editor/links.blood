@@ -6,14 +6,17 @@ namespace editor
 pub struct Links {
     /// `hitLinkElement`: the element whose link icon is under the pointer.
     pub hit: Option<str> = .None
-    /// The element to show the tooltip of: `link_tooltip` has its text and place.
-    pub tooltip: Option<str> = .None
+    /// The tooltip of a link: a key of the translations or the text as it is, and the icon it belongs to, in the window.
+    /// It stays as it was shown until the pointer moves away.
+    pub tooltip: Option<(str, geo.Bounds)> = .None
     /// The address of the drawing (`window.location`). Links to its elements are made from it.
     pub location: str = "https://excalidraw.com/"
     /// `embeddableLinkCache`: the last link of an embed whose new one can't be embedded.
     priv embedded: Map<str, str> = Map.new()
     /// The element whose popup is about to hide, which it does unless something else happens before.
     priv hiding: Option<str> = .None
+    /// The move changed the state of an embed: upstream's timer to hide the popup ends with that change.
+    priv keeps_popup: bool = false
 }
 
 /// What a person does in the popup of a link or in the dialog that picks the element to link to.
@@ -94,15 +97,15 @@ pub fn hide_link_tooltip(mut e: Editor) {
     e.clear_timer(.LinkTooltip)
 }
 
-/// The text of the tooltip, as a key of the translations or as it is, and the icon it belongs to, in the window.
-pub fn Editor.link_tooltip(e: Editor) -> Option<(str, geo.Bounds)> {
-    let .Some(i) = e.find(e.links.tooltip) else { return .None }
+/// `renderTooltip`.
+priv fn show_link_tooltip(mut e: Editor) {
+    let .Some(i) = e.find(e.links.hit) else { return }
     let x = e.scene.elements[i]
-    let .Some(link) = x.link else { return .None }
+    let .Some(link) = x.link else { return }
     let icon = render.get_link_handle_from_coords(shape.get_element_absolute_coords(x, e.scene).bounds(), x.angle, e.state.zoom)
     let at = e.state.to_viewport(icon.x1, icon.y1)
     let text = if shape.is_element_link(link, e.links.location) { "labels.link.goToElement" } else { link.clone() }
-    .Some((text, geo.Bounds { x1: at.x, y1: at.y, x2: at.x + icon.x2 - icon.x1, y2: at.y + icon.y2 - icon.y1 }))
+    e.links.tooltip = .Some((text, geo.Bounds { x1: at.x, y1: at.y, x2: at.x + icon.x2 - icon.x1, y2: at.y + icon.y2 - icon.y1 }))
 }
 
 /// `maybeHandleElementLinkClick`: `true` when the release was a click on a link.
@@ -199,6 +202,7 @@ priv fn popup_corner(e: Editor, i: u64) -> geo.Point {
 
 /// The popup hides when the pointer stays away from it and its element for a while. Runs on every move.
 priv fn link_popup_pointer_move(mut e: Editor, event: Pointer) {
+    let is_kept = std.mem.take(mut e.links.keeps_popup)
     let shown = link_popup_element(mut e)
     if shown.is_none() || e.state.show_hyperlink_popup is .Editor {
         if e.links.hiding.is_some() { keep_link_popup(mut e) }
@@ -206,12 +210,14 @@ priv fn link_popup_pointer_move(mut e: Editor, event: Pointer) {
     }
     let i = shown ?? 0
     keep_link_popup(mut e)
+    if is_kept { return }
     // Looking again after a gesture is no reason to hide: upstream's timer ends with the commit it comes from.
     if event.id == 0 || !should_hide_link_popup(e, i, geo.pt(event.x, event.y)) { return }
     e.links.hiding = .Some(e.scene.elements[i].id.clone())
     e.set_timer(.HideLinkPopup, AUTO_HIDE_TIMEOUT)
 }
 
+/// Upstream's timer to hide the popup ends with any change of the state.
 priv fn keep_link_popup(mut e: Editor) {
     e.links.hiding = .None
     e.clear_timer(.HideLinkPopup)
