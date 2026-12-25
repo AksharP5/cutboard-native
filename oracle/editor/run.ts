@@ -43,7 +43,7 @@ try {
       cwd: app, stdout: "inherit", stderr: "inherit", env: { ...process.env, REPLAY_OUT: out, CI: "1", ...env },
     }).exited;
     // What upstream's tests assert may fail in this setting, which is of no interest here.
-    if (isUpstream) for (let i = 0; i < tests.length; i += 4) await Promise.all(tests.slice(i, i + 4).map(test => run({ REPLAY_UPSTREAM: test })));
+    if (isUpstream) for (let i = 0; i < tests.length; i += 2) await Promise.all(tests.slice(i, i + 2).map(test => run({ REPLAY_UPSTREAM: test })));
     else if (await run({ REPLAY_SUITES: suites.join(",") })) throw new Error("the scripts did not play");
     const missing = new Set(suites.flatMap(suite => JSON.parse(readFileSync(join(out, `${suite}.missing.json`), "utf8")) as string[]));
     if (!missing.size) break;
