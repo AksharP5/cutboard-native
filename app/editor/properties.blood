@@ -63,8 +63,14 @@ pub fn Editor.shows_style_panel(mut e: Editor) -> bool {
     e.selection().len() > 0
 }
 
+/// `getTargetElements`, with the selection that is remembered.
+priv fn Editor.target_elements(mut e: Editor) -> Vec<u64> {
+    let own = e.state.editing_text_element.is_some() || (e.state.new_element.is_some() && !(e.state.active_tool.ty is .Autoshape))
+    if own { model.get_target_elements(e.scene, e.state) } else { e.selection(model.SelectionOptions { include_bound_text_element: true }) }
+}
+
 pub fn Editor.style_sections(mut e: Editor) -> StyleSections {
-    let targets = model.get_target_elements(e.scene, e.state)
+    let targets = e.target_elements()
     let tool = e.state.active_tool.ty
     let drawn = drawn_type(tool)
     let is_shape_tool = tool is .Autoshape
@@ -228,7 +234,7 @@ pub fn Editor.style_values(mut e: Editor) -> StyleValues {
     if edited.opacity.value is .Some(v) { if v == 0.0 { edited.opacity.value = .None } }
     let stroke_target = e.color_target(.Stroke)
     let background_target = e.color_target(.Background)
-    let has_legacy = model.get_target_elements(e.scene, e.state).any { i =>
+    let has_legacy = e.target_elements().any { i =>
         if e.scene.elements[i].roundness is .Some(r) { r.ty == model.ROUNDNESS_LEGACY } else { false }
     }
     let s = e.state
