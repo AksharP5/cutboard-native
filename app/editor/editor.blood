@@ -187,7 +187,7 @@ priv struct Seen {
     /// What `scrolledOutside` was computed for.
     outside_of: Option<OutsideKey> = .None
     is_outside: bool = false
-    /// The line whose points are open was finished in this event, since it is no longer selected.
+    /// `finish_line_later` was called in this event.
     finished_line: bool = false
 }
 
@@ -323,6 +323,20 @@ priv fn start_event(mut e: Editor, now: f64) {
     e.now = now
     e.scene.env.now = now
     e.seen.finished_line = false
+    if leaves_line_open(e) { finish_line_later(mut e) }
+}
+
+/// The points of a line are open that is no longer selected.
+priv fn leaves_line_open(e: Editor) -> bool {
+    let .Some(line) = e.state.selected_linear_element else { return false }
+    line.is_editing && !e.state.selected_element_ids.contains(line.element_id)
+}
+
+/// Upstream finishes such a line on a timer, again and again until something is selected. The last of those comes after
+/// the event that selects it. Here it is once in each event.
+priv fn finish_line_later(mut e: Editor) {
+    e.seen.finished_line = true
+    e.deferred.push(.Perform(.Finalize(FinalizeInput { only_if_editing: true })))
 }
 
 /// Commits, then runs what was put off, until there is nothing left.
@@ -433,15 +447,7 @@ priv fn follow_ups(mut e: Editor) -> Vec<FollowUp> {
         e.seen.linking = linking
         out.push(.ClearLinkHover)
     }
-    if e.state.selected_linear_element is .Some(editing) {
-        if editing.is_editing && !e.state.selected_element_ids.contains(editing.element_id) {
-            // Finishing leaves the points open while nothing is selected. Upstream then tries again on every timer.
-            if !e.seen.finished_line {
-                e.seen.finished_line = true
-                e.deferred.push(.Perform(.Finalize(FinalizeInput { only_if_editing: true })))
-            }
-        }
-    }
+    if !e.seen.finished_line && leaves_line_open(e) { finish_line_later(mut e) }
     let stale = [id.clone() for id in e.state.selected_element_ids.items_view() if e.scene.get(id).is_none()]
     if stale.len() > 0 { out.push(.Deselect(move stale)) }
     if e.state.editing_text_element is .Some(id) {
