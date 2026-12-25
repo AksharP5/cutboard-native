@@ -321,7 +321,7 @@ class Desktop:
         self.answer.write_text(f"{path}\n" if path else "")
 
     def title(self):
-        return next((w["name"] for w in self.windows()), None)
+        return next((w["name"] for w in self.windows() if w["name"] != "source"), None)
 
     def shot(self, path):
         done = self.run("grim", path)

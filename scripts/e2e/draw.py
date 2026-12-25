@@ -177,6 +177,47 @@ def paste_picture(s):
     assert s.shot("pasted-picture").pixel(700, 500) == (25, 113, 194)
 
 
+def drop(s, kind, *things):
+    """Drags things out of another window, which floats at the top left, to the middle of this one."""
+    d = s.desktop
+    source = d.start(sys.executable, Path(__file__).with_name("drag_source.py"), kind, *things)
+    d.wait_for(lambda: any(w["name"] == "source" for w in d.windows()), "window to drag from")
+    d.run("swaymsg", "[title=source] floating enable, move position 20 300")
+    time.sleep(0.5)
+    s.shot("before-drop")
+    s.hands.drag((100, 400), (300, 450), (900, 500), steps=20)
+    time.sleep(0.8)
+    source.terminate()
+    source.wait(5)
+
+
+def drop_picture(s):
+    picture = s.desktop.home / "dropped.png"
+    picture.write_bytes(png(120, 90, (47, 158, 68)))
+    drop(s, "files", picture)
+    [e] = s.save(s.desktop.home / "drop.excalidraw")
+    assert e["type"] == "image" and near((e["width"], e["height"]), (120, 90)), e
+    assert s.shot("dropped-picture").pixel(900, 500) == (47, 158, 68)
+
+
+def drop_drawing(s):
+    path = s.desktop.home / "other one.excalidraw"
+    box = {"id": "a", "type": "rectangle", "x": 0, "y": 0, "width": 200, "height": 100, "seed": 3, "version": 1, "versionNonce": 1}
+    path.write_text(json.dumps({"type": "excalidraw", "version": 2, "source": "test", "elements": [box], "appState": {}, "files": {}}))
+    drop(s, "files", path)
+    s.desktop.wait_for(lambda: s.desktop.title().startswith("other one"), "title of the dropped drawing")
+
+
+def cursors(s):
+    """Looks at the mouse cursors that are pictures of ours; `grim -c` has them in the screenshot."""
+    s.hands.move(700, 500)
+    for key, name in (("e", "eraser"), ("k", "laser"), ("h", "hand"), ("r", "cross")):
+        s.hands.key(key)
+        s.hands.move(701, 500)
+        time.sleep(0.2)
+        s.desktop.run("grim", "-c", "-g", "660,460 80x80", s.shots / f"cursor-{name}.png")
+
+
 def context_menu(s):
     h = s.hands
     h.key("r")
@@ -236,6 +277,9 @@ def main():
     step("move with the mouse", alone(move_with_mouse))
     step("copy and paste", alone(copy_and_paste))
     step("paste a picture", alone(paste_picture))
+    step("drop a picture", alone(drop_picture))
+    step("drop a drawing", alone(drop_drawing))
+    step("cursors", alone(cursors))
     step("context menu", alone(context_menu))
     return 1 if failed else 0
 
