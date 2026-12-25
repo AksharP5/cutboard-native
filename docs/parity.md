@@ -663,7 +663,15 @@ The reference is Chrome. 40,000 inputs to each of 22 `Math` functions gave the s
 - `**` and `Math.pow`: 2 of 836 values, and 7 of 2,349 cubes. Chrome takes these from the C library of the system it runs on, so it differs from itself between systems.
 - `Math.log10`, used by the zoom of the wheel and by radar charts: 2 of 1,249 values.
 
-Unverified: Chrome on x86, macOS and Windows. Fixtures of `history`, the `model_basics`, `model_scene`, `data-library`, `raster`, `render-decode` and `mermaid` suites are recorded in Bun or a browser; their tests pass with the new numbers.
+Unverified: Chrome on x86, macOS and Windows. Fixtures of `history`, the `model_basics`, `model_scene`, `data-library`, `raster` and `render-decode` suites are recorded in Bun or a browser; their tests pass with the new numbers.
+
+## Pictures: the last pixels
+
+The running app was compared with upstream's in Chrome 155 on Linux, with hinting off: 25 states of three drawings, dark at 1x and light at 2x. What is left differs along edges only:
+
+- Images are scaled down from the copy Chrome takes, and halving an even size gives Chrome's bytes. A size that is odd after a halving is averaged differently, and Chrome cuts a cropped image out before it halves it, where Cutboard halves the whole image.
+- Chrome uses the font settings of the system, which on many Linux systems stretch letters to whole pixels. Cutboard never does.
+- A pen stroke just drawn may differ in a few pixels from the same drawing opened anew, because only the part around the pen is painted again.
 
 ## Where files differ on purpose
 
@@ -672,7 +680,7 @@ Upstream is a web page that keeps one drawing in the browser. Cutboard's window 
 - Opening, starting anew and closing ask only when there is unsaved work. Upstream asks before it replaces any drawing that isn't empty.
 - The untitled drawing saves itself. Saving it under a name moves its copy to the backups, and the next untitled drawing is empty.
 - A file that another program changed is noticed when the window gets the keyboard back or saves, not while it is in the background.
-- On Linux, text selected in the drawing isn't put in the primary selection, and the middle button doesn't paste into it. Upstream pans with that button too, but a browser fills the primary selection.
+- On Linux, the wheel button pastes what was selected last, as a browser does, but only text. A picture or HTML that another program offers that way is not pasted.
 - Two presses are a double press by when Cutboard handles them, upstream by when they were made. That differs only when a frame between them takes long.
 - Agents and windows find each other through a folder under `HOME` alone, never `XDG_RUNTIME_DIR`. A home folder shared by several computers therefore shares that folder too; this has not been tried.
 
@@ -686,6 +694,8 @@ The tests compare the dialogs, the sidebar and the overlays with captures of the
 - The sheets of paper over a file that is being dropped stand still. Upstream moves them for as long as the file is there.
 - Code for a Mermaid diagram is set in Cascadia, reads from left to right in every language, and has undo, indentation and colors, but not the other keys of CodeMirror, such as those for comments.
 - The arrow for Enter is not in the fonts, so shortcuts say "Enter".
+- The arrows in the line of hints come from another font than upstream's, which takes them from the system.
+- "Enter fullscreen" beside a generated page has no shortcut, as upstream. Until the page has been laid out for the larger window, its old picture is shown enlarged.
 
 Not compared with upstream: the dialogs, the sidebar and the phone layout from right to left. There are captures only of the menus and the styles panel.
 

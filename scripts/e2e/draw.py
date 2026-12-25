@@ -156,7 +156,7 @@ def drop_drawing(s):
 def cursors(s):
     """Looks at the mouse cursors that are pictures of ours; `grim -c` has them in the screenshot."""
     s.hands.move(700, 500)
-    for key, name in (("e", "eraser"), ("k", "laser"), ("h", "hand"), ("r", "cross")):
+    for key, name in (("e", "eraser"), ("k", "laser"), ("h", "hand"), ("r", "cross"), ("i", "eye-dropper")):
         s.hands.key(key)
         s.hands.move(701, 500)
         time.sleep(0.2)
@@ -446,8 +446,14 @@ def web_page(d, start):
     d.wait_for(lambda: d.pixel(1000, 600) == yellow, "what typing in the page does")
     s.shot("web-page-typed")
     s.hands.key("Escape")
-    s.hands.click(700, 280)
+    s.hands.key("ctrl+a")
     s.shot("web-page-buttons")
+    s.hands.click(1131, 363)
+    d.wait_for(lambda: d.pixel(100, 950) == yellow and d.pixel(200, 30) == (255, 255, 255) and d.pixel(400, 77) == yellow, "the page in full screen, as large as in a browser")
+    s.shot("web-page-full-screen")
+    s.hands.key("Escape")
+    d.wait_for(lambda: d.pixel(100, 950) != yellow, "the canvas after full screen")
+    s.shot("web-page-after-full-screen")
     s.hands.click(300, 800)
     assert [e["id"] for e in json.loads(path.read_text())["elements"]] == ["page"]
     assert s.quit() == 0
@@ -520,6 +526,18 @@ def everything(_, start):
     assert second.quit() == 0
 
 
+def open_large_drawing(d, start):
+    """Too large for the window, it opens on what is closest to the middle of an empty canvas. In a window of this size
+    upstream scrolls to 40, 20: the near one is in the middle, and the right edge of its neighbour at 970."""
+    boxes = {"near": (710, 430), "neighbour": (830, 510), "far": (-3000, -900)}
+    path = d.home / "large.excalidraw"
+    path.write_text(json.dumps({"type": "excalidraw", "version": 2, "elements": [{"id": name, "type": "rectangle", "x": x, "y": y, "width": 100, "height": 100} for name, (x, y) in boxes.items()], "appState": {}}))
+    s = start(path)
+    look = s.shot("large-drawing")
+    assert look.ink(745, 470, 10, 40) and look.ink(965, 560, 10, 40), "it opened somewhere else"
+    assert s.quit() == 0
+
+
 def alone(do):
     def run(_, start):
         session = start()
@@ -532,6 +550,7 @@ def alone(do):
 if __name__ == "__main__":
     steps = Steps(__doc__)
     steps.run("draw everything", everything)
+    steps.run("open a large drawing", open_large_drawing)
     steps.run("typing", alone(typing))
     steps.run("typing at once", alone(typing_at_once))
     steps.run("selecting text", alone(selecting_text))
