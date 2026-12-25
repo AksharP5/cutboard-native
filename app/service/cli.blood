@@ -28,6 +28,7 @@ priv const USAGE: str = "Usage: cutboard [--file PATH] [--socket PATH] COMMAND [
   gui                         Open the window (default)
   file:///ABSOLUTE_PATH       Open a local drawing from its file association
   cutboard-native://element…  Open a local element or group link
+  cutboard-native://library…  Add a library from the libraries website
   serve                       Keep a drawing open for others without a window
   mcp                         Serve MCP tools over stdin/stdout
   rpc                         Keep one connection for NDJSON stdin/stdout
@@ -337,6 +338,11 @@ priv fn is_link(word: str) -> bool {
 
 /// A file or element link that somebody clicked. Links come from anywhere, so nothing about them is taken for granted.
 priv fn open_link(o: Whereabouts, text: str) -> Start needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix } fails { Failure } {
+    // It goes to the window that was used last, which most likely sent the person to the website.
+    if is_library_link(text) {
+        if o.file.is_some() { fail misuse("A library is for all drawings. Open the link without --file.") }
+        return open_window(o, .Some(text.clone()))
+    }
     let link: Option<DeepLink> = if is_deep_link(text) { .Some(parse_deep_link(text)?) } else { .None }
     let file = whole_name(if link is .Some(l) { l.document } else { file_of_url(text)? })?
     if o.file is .Some(named) { if named != file { fail misuse("The document of the URL isn't that of --file. Open the link without --file.") } }

@@ -11,6 +11,7 @@ foreach ($type in @('.excalidraw', 'Cutboard.Drawing'), @('.excalidrawlib', 'Cut
     if (Test-Path "$classes\$extension\OpenWithProgids") { Remove-ItemProperty "$classes\$extension\OpenWithProgids" $id -ErrorAction SilentlyContinue }
     if ((Get-ItemProperty "$classes\$extension" -ErrorAction SilentlyContinue).'(default)' -eq $id) { Set-ItemProperty "$classes\$extension" '(default)' '' }
 }
+if ((Get-ItemProperty "$classes\cutboard-native\shell\open\command" -ErrorAction SilentlyContinue).'(default)' -like "*$at*") { Remove-Item -Recurse -Force "$classes\cutboard-native" }
 Remove-Item "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Cutboard.lnk" -ErrorAction SilentlyContinue
 $environment = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
 $path = $environment.GetValue('Path', '', 'DoNotExpandEnvironmentNames')

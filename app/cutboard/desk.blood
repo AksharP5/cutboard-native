@@ -23,6 +23,8 @@ pub linear struct Desk {
     cursors: Cursors
     /// What takes long and is to be done beside the window.
     jobs: Vec<Job>
+    /// How many files are being read to be opened.
+    opening: u32
     settings: Settings
     /// The size of the window when it doesn't fill the screen.
     size: geo.Size
@@ -82,6 +84,7 @@ pub fn Desk.open(move window: platform.Window, move settings: Settings, places: 
     interface.display_width = window.display_width()
     interface.parts.is_system_dark = platform.system_theme() is .Dark
     interface.parts.lang = settings.language()
+    if settings.text("mermaid") is .Some(definition) { if definition != "" { interface.parts.mermaid.definition = definition } }
     interface.parts.choose_theme(mut e, settings.theme())
     let host = service.Host.new(places, font_path(), std.sys.Process.pid().to_u64(), address, true)
     host.session.language = interface.parts.lang
@@ -90,7 +93,7 @@ pub fn Desk.open(move window: platform.Window, move settings: Settings, places: 
     let pages = web.Pages.new(page_options(places, interface.parts.lang))
     let desk = Desk {
         window: move window, editor: move e, chrome: move interface, cursor: .Auto, is_typing: false, images: render.ImageCache.new(), view: move view, pages: move pages
-        time, buttons: 0, title: "", dialogs: [], folder: platform.documents_dir() ?? "", cursors: Cursors {}, jobs: []
+        time, buttons: 0, title: "", dialogs: [], folder: platform.documents_dir() ?? "", cursors: Cursors {}, jobs: [], opening: 0
         settings: move settings, size: geo.Size { width: size.width, height: size.height }
         host: move host, due: .None, drawing: 0, arrival: .None, asking: .None, given_up: .None, plan: .None, changed_file: .None, trouble: "", language, library_stamp: "", stopped_export: 0, is_closing: false
     }
@@ -145,7 +148,7 @@ priv fn Desk.answer_eye_dropper(mut d: Desk, mut app: platform.App) needs { std.
     for request in move asked { d.fulfil(mut app, move request) }
 }
 
-pub fn Desk.close(move d: Desk) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, platform.Sdl, web.Native } {
+pub fn Desk.close(move d: Desk) needs { std.sys.Fs, platform.Sdl, web.Native } {
     d.settings.keep(d.current_settings())
     let now = d.time.now()
     let Desk { window, editor, chrome, host, pages, .. } = move d
@@ -215,7 +218,8 @@ pub fn Desk.handle(mut d: Desk, mut app: platform.App, move event: platform.Even
         .DragOver { x, y, .. } => d.send(mut app, .DragOver { x, y })
         .DragLeave { .. } => d.send(mut app, .DragLeave)
         .Drop(drop) => d.on_drop(mut app, move drop)
-        .OpenFile { path } => d.jobs.push(.Open { path })
+        // macOS hands links over like files.
+        .OpenFile { path } => if service.is_library_link(path) { d.fetch_library(path) } else { d.read_file(.Open { path }) }
         .Theme(theme) => {
             d.chrome.parts.is_system_dark = theme is .Dark
             d.chrome.invalidate()
@@ -265,6 +269,7 @@ priv fn Desk.serve_pages(mut d: Desk) needs { platform.Sdl, web.Native } {
 pub fn Desk.show(mut d: Desk, mut app: platform.App) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks, platform.Sdl, web.Native } fails { platform.Error } {
     // What fell due during a slow frame gets no timer of its own any more.
     if d.editor.is_animating() || (d.editor.next_deadline() ?? std.f64.INFINITY) <= d.time.now() { d.tick(mut app) }
+    d.name_window()
     let asked = d.chrome.frame(mut d.editor, d.time.now())
     for request in move asked { d.fulfil(mut app, move request) }
     d.follow_pages(app)
@@ -272,7 +277,6 @@ pub fn Desk.show(mut d: Desk, mut app: platform.App) -> bool needs { std.sys.Fs,
     let cursor = if d.chrome.cursor() is .Some(c) { interface_cursor(c) } else if d.pages.cursor() is .Some(c) { c } else { d.cursors.get(mut app, d.cursor, d.window.metrics().scale, mut d.editor.fonts) }
     if cursor != app.current_cursor() { app.set_cursor(cursor) }
     d.follow_caret(mut app)
-    d.name_window()
     app.clear_timer(NEXT_FRAME)
     if d.editor.is_animating() { return true }
     let due = std.f64.INFINITY
