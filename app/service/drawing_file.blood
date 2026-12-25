@@ -1,0 +1,279 @@
+/// The file behind the open drawing: reading it, saving it without ever losing the old one, noticing that something
+/// else changed it, and keeping a copy of unsaved work for the next start.
+namespace service
+
+pub struct DrawingFile {
+    /// Where the drawing is saved. Without one it has never been.
+    pub path: Option<str> = .None
+    pub is_dirty: bool = false
+    /// Saves by itself shortly after every change, as the untitled drawing does.
+    pub saves_itself: bool = false
+    /// Why the last save or recovery copy failed.
+    pub error: Option<str> = .None
+    /// This is unsaved work from an earlier time.
+    pub is_recovered: bool = false
+    /// Something else changed the file after it was read here.
+    pub has_conflict: bool = false
+    /// Top-level fields of the file that Cutboard doesn't know.
+    priv extras: Vec<model.Extra> = []
+    /// The hash of the file as this process last read or wrote it, and none if there was no file.
+    priv disk: Option<str> = .None
+    priv disk_stamp: Option<(u64, i64)> = .None
+    priv saved: Print = Print {}
+    priv kept: Print = Print {}
+    /// When the oldest change was made that is in no file yet.
+    priv changed_at: Option<f64> = .None
+    priv looked_at: f64 = 0.0
+    priv is_backed_up: bool = false
+}
+
+/// Tells versions of a drawing apart without writing them out.
+@derive(Copy, Eq)
+priv struct Print { versions: u64 = 0, settings: u64 = 0, content: u64 = 0 }
+
+/// A drawing as it was on disk.
+pub struct ReadDrawing {
+    pub document: model.Document
+    pub file: DrawingFile
+}
+
+@overflow(wrap)
+priv fn hash_text(text: str) -> u64 {
+    let hash: u64 = 14695981039346656037
+    let bytes: [u8] = text
+    for b in bytes { hash = (hash ^ b.to_u64()) * 1099511628211 }
+    hash
+}
+
+/// A key as `std.json.Pull` gives it, with its escapes undone.
+priv fn field_name(raw: [u8]) -> str {
+    let plain = std.text.from_utf8_lossy(raw)
+    if !plain.contains("\\") { return plain }
+    let parsed = try std.json.Value.parse("\"$plain\"")
+    (parsed.ok() ?? std.json.Value.Null).as_str() ?? plain
+}
+
+@overflow(wrap)
+priv fn print_of(e: editor.Editor) -> Print {
+    let versions: u64 = 0
+    for x in e.scene.elements {
+        if x.is_deleted { continue }
+        versions = versions * 31 + x.version * 7919 + x.version_nonce.to_u64()
+    }
+    Print { versions, settings: hash_text(e.state.clean_for_export().encode()) + e.files.len() }
+}
+
+/// The hash of what is drawn, whatever its history was: two versions of an element that look the same are the same.
+@overflow(wrap)
+priv fn content_of(text: str) -> u64 {
+    let hash: u64 = 14695981039346656037
+    for line in text.split("\n") {
+        let from: u64 = 0
+        while from < line.len() && line.byte(from) == ' ' { from += 1 }
+        let rest = line[from..]
+        if rest.starts_with("\"version\"") || rest.starts_with("\"versionNonce\"") || rest.starts_with("\"updated\"") { continue }
+        hash = (hash ^ hash_text(rest)) * 1099511628211
+    }
+    hash
+}
+
+/// Reads a drawing, which may be inside a PNG or SVG. Such a picture isn't written back to: its drawing has no file
+/// until it is saved as one. A path without a file is a new drawing there.
+pub fn read_drawing(places: Places, path: str) -> ReadDrawing needs { std.sys.Fs } fails { Failure } {
+    let full = whole_path(path) catch { e => fail failure("UNREADABLE", "$e") }
+    let kind = extension_of(full)
+    let is_picture = kind == "png" || kind == "svg"
+    let file = DrawingFile { path: if is_picture { .None } else { .Some(full.clone()) } }
+    if is_picture { file.is_dirty = true }
+    let found = try std.sys.Fs.read(full)
+    let document = model.Document {}
+    match move found {
+        .Ok(bytes) => {
+            if !is_picture {
+                file.disk = .Some(content_hash(bytes))
+                file.disk_stamp = stamp_of(full)
+            }
+            let (read, extras) = parse_drawing(full, bytes)?
+            document = move read
+            file.extras = move extras
+        }
+        .Err(e) => if !(e.kind is .NotFound) || is_picture { fail failure(if e.kind is .NotFound { "NOT_FOUND" } else { "UNREADABLE" }, "$e") }
+    }
+    if !is_picture && read_journal(places, full) is .Some(journal) {
+        let (text, disk) = move journal
+        let parsed = try parse_drawing(full, text)
+        if parsed is .Ok((kept, extras)) {
+            file.is_recovered = true
+            file.is_dirty = true
+            file.has_conflict = disk != file.disk
+            file.extras = move extras
+            document = move kept
+        }
+    }
+    ReadDrawing { document: move document, file: move file }
+}
+
+priv fn stamp_of(path: str) -> Option<(u64, i64)> needs { std.sys.Fs } {
+    let found = try std.sys.Fs.stat(path)
+    if found is .Ok(st) { .Some((st.len, st.modified.ns)) } else { .None }
+}
+
+/// The drawing in the bytes of a file, and the fields of the file that aren't Excalidraw's.
+priv fn parse_drawing(path: str, bytes: [u8]) -> (model.Document, Vec<model.Extra>) fails { Failure } {
+    if bytes.is_empty() { return (model.Document {}, []) }
+    let broken = failure("INVALID_FILE", "${base_name(path)} is not an Excalidraw drawing.")
+    let mime = match extension_of(path) {
+        "png" => "image/png"
+        "svg" => "image/svg+xml"
+        _ => ""
+    }
+    let text = render.read_scene_file(bytes, mime) catch {
+        render.BadSceneImage.NoScene => fail failure("NO_SCENE", "There is no drawing inside ${base_name(path)}. It is a picture like any other.")
+        render.BadSceneImage.Broken => fail broken
+    }
+    let loaded = model.read_file_contents(text, .Unpublished) catch { _ => fail broken }
+    match move loaded {
+        .Scene(document) => (move document, (try unknown_fields(text)).ok() ?? [])
+        .Library(_) => fail failure("INVALID_FILE", "${base_name(path)} is a library. Add it with library-import.")
+    }
+}
+
+priv const KNOWN_FIELDS: [str; 6] = ["type", "version", "source", "elements", "appState", "files"]
+
+priv fn unknown_fields(text: str) -> Vec<model.Extra> fails { std.json.Bad } {
+    let out: Vec<model.Extra> = []
+    let p = std.json.Pull.new(text)
+    p.enter_object()?
+    while p.next_field_key()? is .Some(raw) {
+        let name = field_name(raw)
+        if KNOWN_FIELDS.any({ k => k == name }) { p.skip_value()? } else { out.push(model.Extra { key: move name, value: p.decode<std.json.Value>()? }) }
+    }
+    out
+}
+
+/// The text to save, with the fields that Cutboard doesn't know at the end.
+fn DrawingFile.text(f: DrawingFile, e: editor.Editor) -> str {
+    let text = document_text(e)
+    if f.extras.is_empty() { return text }
+    let out = std.bytes.Bytes.with_capacity(text.len() + 256)
+    out.push_str(text[..text.len() - 2])
+    for x in f.extras {
+        out.push_str(",\n  ")
+        std.json.push_str(mut out, x.key)
+        out.push_str(": ")
+        model.push_js_value(mut out, x.value, 1)
+    }
+    out.push_str("\n}")
+    out.into_str() ?? move text
+}
+
+/// Notes that the drawing as it is now is what the file has.
+fn DrawingFile.is_saved_now(mut f: DrawingFile, e: editor.Editor, text: str) {
+    let print = print_of(e)
+    print.content = content_of(text)
+    f.saved = print
+    f.kept = print
+    f.is_dirty = false
+    f.is_recovered = false
+    f.has_conflict = false
+    f.changed_at = .None
+    f.error = .None
+}
+
+/// Whether the drawing differs from its file. Undoing back to what was saved counts as saved.
+fn DrawingFile.check_dirty(mut f: DrawingFile, e: editor.Editor) {
+    let print = print_of(e)
+    let same = print.versions == f.saved.versions && print.settings == f.saved.settings
+    f.is_dirty = !same && content_of(f.text(e)) != f.saved.content || f.is_recovered
+    if !f.is_dirty { f.changed_at = .None }
+}
+
+/// Writes the drawing to its file. Refuses to write over changes that something else made there, unless told to.
+fn DrawingFile.save(mut f: DrawingFile, places: Places, e: editor.Editor, force: bool) needs { std.sys.Fs } fails { Failure } {
+    let path = f.path.clone() ?? fail failure("NEEDS_PATH", "This drawing has no file yet. Save it with a path that ends in .excalidraw.")
+    if f.has_changed_on_disk(path) && !force {
+        f.has_conflict = true
+        fail failure("FILE_CONFLICT", "$path was changed by something else since it was opened. Save with force to replace it, or save a copy to another path.")
+    }
+    let text = f.text(e)
+    try { f.write(places, path, text)? } catch {
+        why => {
+            f.error = .Some("Could not save $why")
+            fail failure("WRITE_FAILED", "Could not save $why")
+        }
+    }
+    f.is_saved_now(e, text)
+    let _ = try std.sys.Fs.remove(places.journal(path))
+}
+
+fn DrawingFile.write(mut f: DrawingFile, places: Places, path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.path.parent_view(path) is .Some(folder) { if !std.sys.Fs.exists(folder)? { std.sys.Fs.make_dir_all(folder)? } }
+    if !f.is_backed_up && std.sys.Fs.exists(path)? {
+        let backups = join(places.state, "backups")
+        make_private_folder(places.state)?
+        make_private_folder(backups)?
+        std.sys.Fs.write(join(backups, "${file_key(path)}-${base_name(path)}"), std.sys.Fs.read(path)?)?
+        f.is_backed_up = true
+    }
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+    f.is_backed_up = true
+    f.disk = .Some(content_hash(text))
+    f.disk_stamp = stamp_of(path)
+}
+
+/// Whether the file is not what this process last read or wrote.
+fn DrawingFile.has_changed_on_disk(mut f: DrawingFile, path: str) -> bool needs { std.sys.Fs } {
+    let stamp = stamp_of(path)
+    if stamp == f.disk_stamp { return false }
+    let now = try std.sys.Fs.read(path)
+    let hash: Option<str> = if now is .Ok(bytes) { .Some(content_hash(bytes)) } else { .None }
+    if hash != f.disk { return true }
+    f.disk_stamp = stamp
+    false
+}
+
+/// Keeps a copy of unsaved work beside the drawings, to be found at the next start.
+fn DrawingFile.keep(mut f: DrawingFile, places: Places, e: editor.Editor, now: f64) needs { std.sys.Fs } {
+    let path = f.path.clone() ?? return
+    let print = print_of(e)
+    if print.versions == f.kept.versions && print.settings == f.kept.settings { return }
+    let out = std.bytes.Bytes.with_capacity(4096)
+    out.push_str("{\"version\":1,\"filePath\":")
+    std.json.push_str(mut out, path)
+    out.push_str(",\"diskHash\":")
+    if f.disk is .Some(hash) { std.json.push_str(mut out, hash) } else { out.push_str("null") }
+    out.push_str(",\"updatedAt\":")
+    model.push_js_number(mut out, now)
+    out.push_str(",\"document\":")
+    out.push_str(f.text(e))
+    out.push_str("}")
+    let done = try write_private(join(places.state, "recovery"), places.journal(path), out.view_of())
+    if done is .Err(why) { f.error = .Some("Could not keep a copy of unsaved work: $why") } else { f.kept = print }
+}
+
+priv fn write_private(folder: str, path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.path.parent_view(folder) is .Some(up) { make_private_folder(up)? }
+    make_private_folder(folder)?
+    std.sys.Fs.write(path, bytes.to_vec())?
+}
+
+/// The unsaved drawing kept for this file, and the hash of the file it was made from.
+priv fn read_journal(places: Places, path: str) -> Option<(str, Option<str>)> needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text(places.journal(path))
+    (try parse_journal(text ?? return .None)).ok()
+}
+
+priv fn parse_journal(text: str) -> (str, Option<str>) fails { std.json.Bad } {
+    let document = ""
+    let disk: Option<str> = .None
+    let p = std.json.Pull.new(text)
+    p.enter_object()?
+    while p.next_field_key()? is .Some(raw) {
+        match field_name(raw) {
+            "document" => { document = std.text.from_utf8_lossy(p.read_raw()?) }
+            "diskHash" => { disk = p.decode<Option<str>>()? }
+            _ => p.skip_value()?
+        }
+    }
+    (move document, move disk)
+}
