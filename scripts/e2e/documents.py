@@ -125,7 +125,7 @@ def recovers(d, start):
     s = start(path)
     draw(s)
     copies = d.home / "state/cutboard/recovery"
-    d.wait_for(lambda: copies.exists() and any(copies.iterdir()), "copy of the unsaved work")
+    d.wait_for(lambda: any(copies.glob("*.json")), "copy of the unsaved work")
     s.program.kill()
     s.program.wait(5)
     assert path.read_bytes() == before

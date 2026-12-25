@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 from xml.etree import ElementTree
 
-from desktop import RIGHT
+from desktop import RIGHT, InputMethod
 from program import Steps, drop, near, png
 
 SHAPES = {"r": "rectangle", "d": "diamond", "o": "ellipse", "a": "arrow", "l": "line"}
@@ -275,6 +275,66 @@ def flowchart(s):
     assert len(s.save(s.desktop.home / "flow.excalidraw")) == 3
 
 
+def typing(s):
+    """Lines, the caret by keys and mouse, a selection, the clipboard, and undo of all that was typed."""
+    h, d = s.hands, s.desktop
+    part = ("-g", "580,400 400x200")
+    h.key("t")
+    h.click(600, 430)
+    time.sleep(0.2)
+    h.type("Hello\nwrld")
+    h.move(1000, 800)
+    seen = d.look(*part).bytes
+    d.wait_for(lambda: d.look(*part).bytes != seen, "blinking caret", 3)
+    for _ in range(3):
+        h.key("ArrowLeft")
+    h.type("o")
+    plain = d.look(*part).ink(0, 0, 400, 200)
+    h.key("ctrl+a")
+    d.wait_for(lambda: d.look(*part).ink(0, 0, 400, 200) > plain + 500, "selection")
+    s.shot("typing-selected")
+    h.key("ctrl+c")
+    h.key("ArrowRight")
+    h.type("\n")
+    h.key("ctrl+v")
+    h.click(601, 432)
+    h.type("> ")
+    s.shot("typing")
+    h.key("Escape")
+    [text] = s.save(d.home / "typing.excalidraw")
+    assert text["text"] == "> Hello\nworld\nHello\nworld", text["text"]
+    h.key("ctrl+z")
+    assert s.save() == []
+    h.key("ctrl+shift+z")
+    h.click(640, 440, times=2)
+    h.key("End")
+    h.type("!")
+    h.key("Escape")
+    assert s.save()[0]["text"].startswith("> Hello!\n"), s.read()[0]["text"]
+
+
+def input_method(s):
+    """What an input method composes shows at the caret, and only becomes text once it is given."""
+    h, d = s.hands, s.desktop
+    writer = InputMethod(d.display)
+    assert not writer.is_wanted()
+    h.key("t")
+    h.click(600, 430)
+    d.wait_for(writer.is_wanted, "caret that the input method hears of")
+    h.type("a ")
+    writer.write(composing="にほ")
+    d.wait_for(lambda: d.look().ink(620, 400, 100, 60) > 100, "text being composed")
+    s.shot("composing")
+    writer.write(composing="日本")
+    writer.write(text="日本語")
+    time.sleep(0.2)
+    s.shot("composed")
+    h.key("Escape")
+    d.wait_for(lambda: not writer.is_wanted(), "end of typing")
+    [text] = s.save(d.home / "composed.excalidraw")
+    assert text["text"] == "a 日本語", text["text"]
+
+
 def web_page(d, start):
     """An embedded page is live: a click in its middle activates it, and the next ones and the keys are its own."""
     page = "<body style='margin:0;background:#d3f9d8'><input id=i autofocus style='position:absolute;left:20px;top:20px;width:200px' oninput=\"document.body.style.background='#ffd43b'\">"
@@ -321,6 +381,8 @@ def alone(do):
 if __name__ == "__main__":
     steps = Steps(__doc__)
     steps.run("draw everything", everything)
+    steps.run("typing", alone(typing))
+    steps.run("input method", alone(input_method))
     steps.run("undo and redo", alone(undo_all))
     steps.run("move with the mouse", alone(move_with_mouse))
     steps.run("copy and paste", alone(copy_and_paste))

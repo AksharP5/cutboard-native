@@ -274,7 +274,8 @@ pub fn Desk.show(mut d: Desk, mut app: platform.App) -> bool needs { std.sys.Fs,
     d.name_window()
     app.clear_timer(NEXT_FRAME)
     if d.editor.is_animating() { return true }
-    let due = std.num.min(std.num.min(d.editor.next_deadline() ?? std.f64.INFINITY, d.chrome.next_wake() ?? std.f64.INFINITY), std.num.min(d.due ?? std.f64.INFINITY, d.pages.next_wake() ?? std.f64.INFINITY))
+    let due = std.f64.INFINITY
+    for at in [d.editor.next_deadline(), d.editor.next_blink(d.time.now()), d.chrome.next_wake(), d.due, d.pages.next_wake()] { due = std.num.min(due, at ?? due) }
     if due == std.f64.INFINITY { return false }
     let left = due - d.time.now()
     if left <= 0.0 { return true }
@@ -299,7 +300,7 @@ priv fn Desk.follow_caret(mut d: Desk) needs { platform.Sdl, web.Native } {
         d.is_typing = true
         return
     }
-    let caret: Option<geo.Bounds> = if d.chrome.ui.is_typing() { d.chrome.ui.caret() } else { .None }
+    let caret: Option<geo.Bounds> = if d.chrome.ui.is_typing() { d.chrome.ui.caret() } else { d.editor.text_caret() }
     if caret is .Some(c) {
         d.window.start_text(platform.Rect { x: c.x1.to_i32(), y: c.y1.to_i32(), w: (c.x2 - c.x1).to_i32(), h: (c.y2 - c.y1).to_i32() })
     } else if d.is_typing {

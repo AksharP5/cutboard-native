@@ -42,6 +42,7 @@ class Wire:
         self.next_id = 2
         self.globals = {}
         self.inbox = b""
+        self.heard = []
         self.registry = self.new_id()
         self.send(1, 1, struct.pack("<I", self.registry))
         self.sync()
@@ -72,6 +73,8 @@ class Wire:
                 if target == self.registry and opcode == 0:
                     name, length = struct.unpack_from("<II", body)
                     self.globals[body[8 : 8 + length - 1].decode()] = name
+                else:
+                    self.heard.append((target, opcode))
             data = self.sock.recv(65536)
             if not data:
                 raise RuntimeError("the compositor closed the connection")
@@ -195,6 +198,40 @@ class Hands:
                 self.key(c, 0.01)
 
 
+class InputMethod:
+    """What writes Japanese or Chinese for a person: shows what it is composing in the program, and then gives the text."""
+
+    ACTIVATE, DEACTIVATE, DONE = 0, 1, 5
+
+    def __init__(self, display):
+        self.wire = Wire(display)
+        seat = self.wire.bind("wl_seat")
+        manager = self.wire.bind("zwp_input_method_manager_v2")
+        self.id = self.wire.new_id()
+        self.wire.send(manager, 0, struct.pack("<II", seat, self.id))
+        self.wire.sync()
+
+    def events(self):
+        self.wire.sync()
+        return [opcode for target, opcode in self.wire.heard if target == self.id]
+
+    def is_wanted(self):
+        """The program has a caret."""
+        return next((e == self.ACTIVATE for e in reversed(self.events()) if e in (self.ACTIVATE, self.DEACTIVATE)), False)
+
+    def write(self, composing="", text=""):
+        def string(s):
+            raw = s.encode() + b"\0"
+            return struct.pack("<I", len(raw)) + raw + b"\0" * (-len(raw) % 4)
+
+        if text:
+            self.wire.send(self.id, 0, string(text))
+        end = len(composing.encode())
+        self.wire.send(self.id, 1, string(composing) + struct.pack("<ii", end, end))
+        self.wire.send(self.id, 3, struct.pack("<I", self.events().count(self.DONE)))
+        self.wire.sync()
+
+
 class Picture:
     """What `grim -t ppm` gives: a short header, then three bytes for each pixel."""
 
@@ -260,7 +297,7 @@ class Desktop:
 
     def meet(self):
         """Waits until sway takes programs and input."""
-        display = self.wait_for(lambda: next((p for p in self.folder.glob("wayland-*") if p.suffix != ".lock"), None), "sway")
+        self.display = display = self.wait_for(lambda: next((p for p in self.folder.glob("wayland-*") if p.suffix != ".lock"), None), "sway")
         self.wait_for(lambda: next(self.folder.glob("sway-ipc.*.sock"), None), "sway")
         self.env |= {"WAYLAND_DISPLAY": display.name, "SWAYSOCK": str(next(self.folder.glob("sway-ipc.*.sock")))}
         self.hands = self.wait_for(lambda: self.try_hands(display), "the virtual mouse")

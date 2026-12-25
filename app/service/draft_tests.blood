@@ -86,3 +86,18 @@ test "a draft that could not be written says why, and leaves the file alone" {
         })?
     }
 }
+
+test "what a process that died while it wrote has left is removed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        on_a_rig({ mut r =>
+            r.show(.None)?
+            r.add("a")?
+            write_draft(r.s.places, r.next_draft()?)?
+            assert left_in("${r.home}/data")? == 1
+            if move std.mem.replace<Option<Claim>>(mut r.claim, .None) is .Some(held) { held.release() }
+            r.s.file = DrawingFile {}
+            r.show(.None)?
+            assert left_in("${r.home}/data")? == 0
+        })?
+    }
+}
