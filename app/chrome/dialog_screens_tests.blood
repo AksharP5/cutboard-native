@@ -211,3 +211,26 @@ test "load over a drawing" { provide { std.sys.Host, std.tasks.PoolTasks } {
         s.compare(state, skip: ["Loading from a file will . You can back up your drawing first using one of the options below.", "replace your existing content"])?
     }
 } }
+
+test "command palette" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    // Where what this app leaves out was: two commands, one, and one.
+    let states: [(str, f64, f64, f64); 3] = [
+        ("command-palette", 360.0, 610.0, 2235.0), ("palette-phone", 284.0, 535.0, 2080.0)
+        ("palette-recent", 451.0, 701.0, 2285.0)
+    ]
+    for (state, share, plus, generate) in states {
+        let s = if state == "palette-phone" { open_page(390.0, 844.0)? } else { open_page()? }
+        defer s.close()
+        if state == "palette-selection" { s.draw("r") }
+        if state == "palette-recent" {
+            s.key("/", CTRL)
+            s.type_text("rectangle")
+            s.key("Enter")
+            s.wait(500.0)
+        }
+        s.key("/", CTRL)
+        s.wait(500.0)
+        let gaps: Vec<Gap> = [Gap { from: share, up: 80.0 }, Gap { from: plus, up: 40.0 }, Gap { from: generate, up: 40.0 }]
+        s.compare(state, skip: [x.clone() for x in PALETTE_WITHOUT], gaps: move gaps)?
+    }
+} }
