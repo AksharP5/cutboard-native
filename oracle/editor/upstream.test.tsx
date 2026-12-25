@@ -19,7 +19,7 @@ import type { AppState } from "../../types";
 const { h } = window;
 const out = process.env.REPLAY_OUT!;
 const suite = process.env.REPLAY_UPSTREAM!;
-const file = suite.split("/").at(-1);
+const file = suite.split("/").at(-1)!;
 const only = process.env.REPLAY_CASE;
 
 /** Tools and settings that a host page forces on the editor, which this one does not have, and what React batches. */
@@ -180,8 +180,8 @@ for (const name of ["keyDown", "keyUp"] as const) {
     if (nested) return original[name](target, event);
     const code = event.code ?? codeOf(event.key ?? "");
     const key = event.key ?? /^(?:Key|Digit)(.)$/.exec(code)?.[1]?.toLowerCase() ?? code;
-    const isFor = [document, window, document.body].includes(target as any);
-    played(isFor ? { do: "key", key, code, ...(name === "keyUp" && { up: true }), mods: modsOf(event) } : null, () => {
+    const isFor = h.app.props.handleKeyboardGlobally && [document, window, document.body].includes(target as any);
+    played(isFor ? { do: "key", key, code, ...(name === "keyUp" && { up: true }), ...(event.repeat && { repeat: true }), mods: modsOf(event) } : null, () => {
       original[name](target, { ...event, key, code });
     });
     return true;
@@ -216,7 +216,8 @@ beforeEach(() => {
   });
 });
 
-await import(`../${suite}.test.tsx`);
+// Vite only finds files of one directory at a time.
+await (suite === file ? import(`../${file}.test.tsx`) : import(`../element/${file}.test.tsx`));
 
 afterEach(finish);
 afterAll(() => {
