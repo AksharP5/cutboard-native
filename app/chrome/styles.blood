@@ -49,7 +49,13 @@ priv const VERTICAL_ALIGNS: [(model.VerticalAlign, widget.Icon, str); 3] = [
 ]
 
 /// What the panel shows, and how: the lists of buttons have a little air in the full panel.
-struct Styles { sections: editor.StyleSections, values: editor.StyleValues, list_pad: f64 }
+struct Styles {
+    sections: editor.StyleSections
+    values: editor.StyleValues
+    list_pad: f64
+    /// The buttons have an edge instead of a fill.
+    has_edges: bool = false
+}
 
 fn Styles.of(p: Parts, mut e: editor.Editor) -> Styles {
     Styles { sections: e.style_sections(), values: e.style_values(), list_pad: if p.device.styles_panel is .Full { 4.0 } else { 0.0 } }
@@ -70,19 +76,49 @@ fn Styles.list(s: Styles, mut ui: widget.Ui, role: widget.Role, name: str, body:
 
 /// A square of the list, with what it is called as the browser shows it.
 fn list_button(mut ui: widget.Ui, name: str, title: str, icon: widget.Icon, move b: widget.ButtonStyle = widget.ButtonStyle {}) -> bool {
+    let is_radio = b.role is .Radio
     let is_clicked = ui.button(name, widget.ButtonStyle { icon: .Some(icon), ..move b })
-    ui.tooltip(title, delay: TITLE_DELAY)
+    let id = ui.last()
+    if !is_radio {
+        ui.tooltip(title, delay: TITLE_DELAY)
+        return is_clicked
+    }
+    // The browser rings an input that a click gave the focus, and tells its title to the pointer alone.
+    if is_clicked { ui.set_focus(id, true) }
+    let is_reached = ui.is_hovered(id)
+    if is_reached || !ui.is_focused(id) { ui.tooltip(title, delay: TITLE_DELAY) }
     is_clicked
 }
 
+/// Upstream leaves the buttons on the types of arrows of a narrow layout without the colors of the others.
+fn Styles.edged(s: Styles, mut ui: widget.Ui, body: (mut widget.Ui) -> ()) {
+    if !s.has_edges {
+        body(mut ui)
+        return
+    }
+    let theme = ui.theme
+    let edge = widget.Style { base: widget.Look { fill: theme.island_bg, ring: theme.default_border, ring_width: -1.0 }, radii: raster.Radii.all(8.0) }
+    ui.stack(style: .Some(edge)) { ui =>
+        if theme.is_dark { ui.theme.surface_high = CLEAR } else { ui.theme.surface_mid = CLEAR }
+        body(mut ui)
+        ui.theme = theme
+    }
+}
+
+/// A popup that opens with a list of inputs gives the first one the focus, and the ring that goes with it.
+priv fn Parts.ring_first(mut p: Parts, mut ui: widget.Ui, i: u64) { if i == 0 { focus_when_there(mut ui, mut p.rings_first, ui.last(), true) } }
+
 /// `RadioSelection`. Returns the index of the option that was clicked.
-priv fn Styles.radio<T: std.Copy + std.Eq>(s: Styles, p: Parts, mut ui: widget.Ui, name: str, options: [(T, widget.Icon, str)], chosen: Option<T>) -> Option<u64> {
+priv fn Styles.radio<T: std.Copy + std.Eq>(s: Styles, mut p: Parts, mut ui: widget.Ui, name: str, options: [(T, widget.Icon, str)], chosen: Option<T>) -> Option<u64> {
     let picked: Option<u64> = .None
     s.list(mut ui, .RadioGroup, name) { ui =>
         for i in 0..options.len() {
             let label = p.t(options[i].2)
             let is_on = chosen == .Some(options[i].0)
-            if list_button(mut ui, label, label, options[i].1, widget.ButtonStyle { is_on: .Some(is_on), role: .Radio, roves: true }) { picked = .Some(i) }
+            s.edged(mut ui) { ui =>
+                if list_button(mut ui, label, label, options[i].1, widget.ButtonStyle { is_on: .Some(is_on), role: .Radio, roves: true }) { picked = .Some(i) }
+                p.ring_first(mut ui, i)
+            }
         }
     }
     picked
@@ -105,6 +141,7 @@ fn Styles.fill(s: Styles, mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui)
                 let with_alt = if ui.click(id) is .Some(mods) { mods.alt } else { false }
                 picked = .Some(e.next_fill_style(o.0, with_alt))
             }
+            p.ring_first(mut ui, if o.0 is .Hachure { 0 } else { 1 })
         }
     } }
     if picked is .Some(style) { let _ = p.run(mut e, .ChangeFillStyle(style)) }
@@ -113,28 +150,28 @@ fn Styles.fill(s: Styles, mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui)
 fn Styles.stroke_width(s: Styles, mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
     let legend = p.t("labels.strokeWidth")
     fieldset(mut ui, legend) { ui =>
-        if s.radio(p, mut ui, legend, STROKE_WIDTHS, s.values.stroke_width) is .Some(i) { let _ = p.run(mut e, .ChangeStrokeWidth(STROKE_WIDTHS[i].0)) }
+        if s.radio(mut p, mut ui, legend, STROKE_WIDTHS, s.values.stroke_width) is .Some(i) { let _ = p.run(mut e, .ChangeStrokeWidth(STROKE_WIDTHS[i].0)) }
     }
 }
 
 fn Styles.stroke_style(s: Styles, mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
     let legend = p.t("labels.strokeStyle")
     fieldset(mut ui, legend) { ui =>
-        if s.radio(p, mut ui, legend, STROKE_STYLES, s.values.stroke_style) is .Some(i) { let _ = p.run(mut e, .ChangeStrokeStyle(STROKE_STYLES[i].0)) }
+        if s.radio(mut p, mut ui, legend, STROKE_STYLES, s.values.stroke_style) is .Some(i) { let _ = p.run(mut e, .ChangeStrokeStyle(STROKE_STYLES[i].0)) }
     }
 }
 
 fn Styles.pressure(s: Styles, mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
     let legend = p.t("labels.pressure")
     fieldset(mut ui, legend) { ui =>
-        if s.radio(p, mut ui, legend, PRESSURES, .Some(s.values.freedraw_mode)) is .Some(i) { let _ = p.run(mut e, .ChangeFreedrawMode(PRESSURES[i].0)) }
+        if s.radio(mut p, mut ui, legend, PRESSURES, .Some(s.values.freedraw_mode)) is .Some(i) { let _ = p.run(mut e, .ChangeFreedrawMode(PRESSURES[i].0)) }
     }
 }
 
 fn Styles.sloppiness(s: Styles, mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
     let legend = p.t("labels.sloppiness")
     fieldset(mut ui, legend) { ui =>
-        if s.radio(p, mut ui, legend, SLOPPINESS, s.values.roughness) is .Some(i) { let _ = p.run(mut e, .ChangeSloppiness(SLOPPINESS[i].0)) }
+        if s.radio(mut p, mut ui, legend, SLOPPINESS, s.values.roughness) is .Some(i) { let _ = p.run(mut e, .ChangeSloppiness(SLOPPINESS[i].0)) }
     }
 }
 
@@ -162,27 +199,27 @@ fn Styles.roundness(s: Styles, mut p: Parts, mut e: editor.Editor, mut ui: widge
 fn Styles.arrow_type(s: Styles, mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
     let legend = p.t("labels.arrowtypes")
     fieldset(mut ui, legend) { ui =>
-        if s.radio(p, mut ui, legend, ARROW_TYPES, s.values.arrow_type) is .Some(i) { let _ = p.run(mut e, .ChangeArrowType(ARROW_TYPES[i].0)) }
+        if s.radio(mut p, mut ui, legend, ARROW_TYPES, s.values.arrow_type) is .Some(i) { let _ = p.run(mut e, .ChangeArrowType(ARROW_TYPES[i].0)) }
     }
 }
 
 fn Styles.font_size(s: Styles, mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
     let legend = p.t("labels.fontSize")
     fieldset(mut ui, legend) { ui =>
-        if s.radio(p, mut ui, legend, FONT_SIZES, s.values.font_size) is .Some(i) { let _ = p.run(mut e, .ChangeFontSize(FONT_SIZES[i].0)) }
+        if s.radio(mut p, mut ui, legend, FONT_SIZES, s.values.font_size) is .Some(i) { let _ = p.run(mut e, .ChangeFontSize(FONT_SIZES[i].0)) }
     }
 }
 
 fn Styles.text_align(s: Styles, mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
     let legend = p.t("labels.textAlign")
     fieldset(mut ui, legend) { ui =>
-        if s.radio(p, mut ui, legend, TEXT_ALIGNS, s.values.text_align) is .Some(i) { let _ = p.run(mut e, .ChangeTextAlign(TEXT_ALIGNS[i].0)) }
+        if s.radio(mut p, mut ui, legend, TEXT_ALIGNS, s.values.text_align) is .Some(i) { let _ = p.run(mut e, .ChangeTextAlign(TEXT_ALIGNS[i].0)) }
     }
 }
 
 /// Upstream gives it no legend.
 fn Styles.vertical_align(s: Styles, mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
-    if s.radio(p, mut ui, p.t("app.verticalAlign"), VERTICAL_ALIGNS, s.values.vertical_align) is .Some(i) { let _ = p.run(mut e, .ChangeVerticalAlign(VERTICAL_ALIGNS[i].0)) }
+    if s.radio(mut p, mut ui, p.t("app.verticalAlign"), VERTICAL_ALIGNS, s.values.vertical_align) is .Some(i) { let _ = p.run(mut e, .ChangeVerticalAlign(VERTICAL_ALIGNS[i].0)) }
 }
 
 fn Styles.opacity(s: Styles, mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {

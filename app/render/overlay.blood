@@ -264,6 +264,8 @@ priv fn draw_boxes(
 /// `ElementSelectionBorder`
 struct Border {
     box: geo.Bounds
+    /// What it turns around: for an arrow its own middle, not that of the box, which holds its label too.
+    center: geo.Point = geo.pt(0.0, 0.0)
     angle: f64 = 0.0
     color: raster.Color
     is_dashed: bool = false
@@ -283,7 +285,7 @@ priv fn draw_border(mut ink: Ink, b: Border, pen: Pen) {
         ink.stroke_rect(box, 0.0, style, b.color)
         return
     }
-    ink.push(geo.Affine.rotation_about(b.angle, b.box.center()))
+    ink.push(geo.Affine.rotation_about(b.angle, b.center))
     ink.stroke_rect(box, 0.0, style, b.color)
     ink.pop()
 }
@@ -304,8 +306,10 @@ priv fn Overlay.draw_selection(
             let e = scene.elements[i]
             if only && e.is_elbow_arrow() && e.is_bound_arrow() { continue }
             if shape.is_selected_via_group(e, state.editing_group_id, state.selected_group_ids) { continue }
+            let coords = shape.get_element_absolute_coords(e, scene, true)
             draw_border(mut ink, Border {
-                box: shape.get_element_absolute_coords(e, scene, true).bounds()
+                box: coords.bounds()
+                center: coords.center()
                 angle: e.angle
                 color: if e.locked { pen.color(LOCKED_COLOR) } else { css_color(pen.selection) }
                 is_dashed: e.locked

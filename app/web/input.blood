@@ -36,6 +36,8 @@ pub fn Pages.handle(mut p: Pages, mut app: platform.App, mut window: platform.Wi
         }
         .Focus { gained, .. } => {
             p.is_window_focused = gained
+            // The system moves the keyboard of its own views by itself.
+            if are_overlaid() { return false }
             if p.focus is .Some(number) { p.input(number, .Focus { is_on: gained }) }
             if gained { p.is_clipboard_stale = true }
             if gained && p.focus.is_some() { p.share_clipboard() }
@@ -54,7 +56,7 @@ pub fn Pages.handle(mut p: Pages, mut app: platform.App, mut window: platform.Wi
     }
 }
 
-fn Pages.input(mut p: Pages, number: u32, move input: Input) needs { Native } { p.views.tell(.Input { page: number, input }) }
+fn Pages.input(mut p: Pages, number: u32, move input: Input) needs { Native, platform.Sdl } { p.views.tell(.Input { page: number, input }) }
 
 /// The page under a point that takes the pointer: the topmost, active, and not under the interface.
 fn Pages.page_at(p: Pages, at: geo.Point) -> Option<u64> {
@@ -81,7 +83,7 @@ fn Pages.to_window(p: Pages, i: u64, at: geo.Point) -> geo.Point {
     if p.pages[i].drawn is .Some((_, part)) { part.to_window(p.pages[i].place, at) } else { geo.pt(0.0, 0.0) }
 }
 
-fn Pages.point(mut p: Pages, e: platform.Pointer) -> bool needs { Native } {
+fn Pages.point(mut p: Pages, e: platform.Pointer) -> bool needs { Native, platform.Sdl } {
     let at = geo.pt(e.x, e.y)
     let state = modifier_state(e.mods) | button_state(e.buttons)
     let button = button_number(e.button)
@@ -126,14 +128,14 @@ fn Pages.point(mut p: Pages, e: platform.Pointer) -> bool needs { Native } {
     true
 }
 
-fn Pages.leave_page(mut p: Pages) needs { Native } {
+fn Pages.leave_page(mut p: Pages) needs { Native, platform.Sdl } {
     let .Some(number) = p.under else { return }
     p.under = .None
     p.input(number, .Leave)
 }
 
 /// Gives the keyboard to a page, or back to the app.
-fn Pages.focus_page(mut p: Pages, number: Option<u32>) needs { Native } {
+fn Pages.focus_page(mut p: Pages, number: Option<u32>) needs { Native, platform.Sdl } {
     if p.focus == number { return }
     if p.focus is .Some(old) {
         if p.is_composing { p.input(old, .Compose { text: "", cursor: 0 }) }
@@ -184,7 +186,7 @@ priv fn is_character(key: str) -> bool {
 }
 
 /// Text follows the key that typed it. When the key alone would type the same, the page gets the key; else only the text: a dead key's or an input method's.
-fn Pages.type_text(mut p: Pages, text: str) needs { Native } {
+fn Pages.type_text(mut p: Pages, text: str) needs { Native, platform.Sdl } {
     let .Some(number) = p.focus else { return }
     p.is_composing = false
     let was_held = std.mem.replace(mut p.held_key, .None)
@@ -195,7 +197,7 @@ fn Pages.type_text(mut p: Pages, text: str) needs { Native } {
 }
 
 /// No text came with the key.
-fn Pages.release_key(mut p: Pages) needs { Native } {
+fn Pages.release_key(mut p: Pages) needs { Native, platform.Sdl } {
     let .Some(input) = std.mem.replace(mut p.held_key, .None) else { return }
     if p.focus is .Some(number) { p.input(number, move input) }
 }
@@ -203,6 +205,7 @@ fn Pages.release_key(mut p: Pages) needs { Native } {
 /// Lets the page paste what the clipboard holds.
 fn Pages.share_clipboard(mut p: Pages) needs { Native, platform.Sdl } {
     p.is_clipboard_stale = false
+    if are_overlaid() { return }
     let html = platform.read_clipboard("text/html") ?? []
     p.views.tell(.Clipboard { text: platform.clipboard_text(), html: std.text.from_utf8_lossy(html) })
 }
