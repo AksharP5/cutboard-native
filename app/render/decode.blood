@@ -59,3 +59,29 @@ fn decode_pixels(bytes: [u8]) -> raster.Pixels fails { BadImage } {
     let read = read_upright(bytes)?
     raster.Pixels.from_straight(read.w, read.h, read.pixels)
 }
+
+/// A picture as a `.bmp` file of 24 bits per pixel. Those have no transparency, so it lies on white.
+pub fn bitmap_file(picture: [u8]) -> Vec<u8> fails { BadImage } {
+    let p = decode_pixels(picture)?
+    let (w, h) = (p.width.to_u64(), p.height.to_u64())
+    let row = (w * 3 + 3) / 4 * 4
+    let out = std.bytes.Bytes.new()
+    out.push_str("BM")
+    // Size of the file, nothing, and where the pixels start. Then the size of the header, and rows from the bottom.
+    for x in [54 + row * h, 0u64, 54, 40, w, h] { out.push_u32_le(x.to_u32()) }
+    out.push_u16_le(1)
+    out.push_u16_le(24)
+    // No compression, the size of the pixels, 96 dots per inch both ways, and no palette.
+    for x in [0u64, row * h, 3780, 3780, 0, 0] { out.push_u32_le(x.to_u32()) }
+    let file = out.into_vec()
+    file.reserve(row * h)
+    for y in 0..h {
+        for x in 0..w {
+            let at = ((h - 1 - y) * w + x) * 4
+            let white = 255 - p.data[at + 3]
+            for k in 0..3 { file.push(p.data[at + 2 - k] + white) }
+        }
+        for _ in w * 3..row { file.push(0) }
+    }
+    file
+}
