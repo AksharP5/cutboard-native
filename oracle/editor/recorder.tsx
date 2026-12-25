@@ -71,7 +71,7 @@ const cursorName = (css: string) => {
 const keysOn = (map: { [id: string]: unknown } | undefined | null) => Object.keys(map ?? {}).filter(id => map![id]).sort();
 
 /** Translation keys by their English text: the editor shows messages by key. */
-const messages = new Map<string, string>();
+export const messages = new Map<string, string>();
 const collect = (part: object, path: string) => {
   for (const [key, value] of Object.entries(part)) {
     if (typeof value === "string") messages.set(value, path + key);
@@ -258,7 +258,7 @@ export class Recorder {
         fireEvent.pointerDown(canvas, event);
         if (device === "touch") fireEvent.touchStart(canvas, { touches: this.touches(touch), changedTouches: [touch], targetTouches: this.touches(touch) });
         // Linux and macOS ask for the menu with the press.
-        if (button === 2 && device === "mouse") fireEvent.contextMenu(canvas, event);
+        if (button === 2 && device !== "touch") fireEvent.contextMenu(canvas, event);
       }
       if (phase === "move") {
         fireEvent.pointerMove(canvas, event);
@@ -345,6 +345,14 @@ export class Recorder {
     return this.step({ do: "action", name, value }, () => { h.app.actionManager.executeAction(h.app.actionManager.actions[name]!, "api", value as any); });
   }
 
+  /** Works a control of the interface. The steps are the actions that came of it. */
+  async use(play: () => void, via?: "contextMenu") {
+    const asked = actionsAsked(() => { act(play); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    asked.stop();
+    this.write({ do: "actions", via, actions: asked.actions });
+  }
+
   setState(patch: Partial<AppState>) {
     return this.step({ do: "state", patch: this.patch(patch) }, () => { h.setState(patch as any); });
   }
@@ -365,6 +373,24 @@ export class Recorder {
     this.note();
     return this.after.pop();
   }
+}
+
+/** The actions that `play` runs and with what, until `stop`. Caches that the font picker sends along are left out. */
+export function actionsAsked(play: () => void) {
+  const { actions } = h.app.actionManager;
+  const asked: { name: ActionName; value?: unknown }[] = [];
+  const all = Object.values(actions).filter(Boolean) as { name: ActionName; perform: (...args: any[]) => unknown }[];
+  const performs = all.map(action => action.perform);
+  all.forEach((action, i) => {
+    action.perform = (elements, appState, value, app) => {
+      const { cachedElements, refreshCache, ...data } = value && typeof value === "object" ? value : ({} as any);
+      asked.push(JSON.parse(JSON.stringify({ name: action.name, value: value && typeof value === "object" ? data : value })));
+      return performs[i]!.call(action, elements, appState, value, app);
+    };
+  });
+  const stop = () => { all.forEach((action, i) => { action.perform = performs[i]!; }); };
+  play();
+  return { actions: asked, stop };
 }
 
 export const codeOf = (key: string) => {

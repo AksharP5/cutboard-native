@@ -87,6 +87,12 @@ fn missing_part(mut e: Editor, step: std.json.Cursor) -> Option<str> {
         "action" => {
             if ActionName.parse(json_text(step, "name")) is .Some(name) { if !is_available(name) { return .Some("$name") } }
         }
+        "actions" => {
+            let all = json_part(step, "actions") ?? step
+            while (all.next_elem() ?? .None) is .Some(asked) {
+                if ActionName.parse(json_text(asked, "name")) is .Some(name) { if !is_available(name) { return .Some("$name") } }
+            }
+        }
         "key" => {
             if json_flag(step, "up") || e.state.context_menu.is_some() { return .None }
             let key = Key { down: true, key: json_text(step, "key"), code: json_text(step, "code"), mods: mods_of(step) }
@@ -138,6 +144,15 @@ fn play(mut e: Editor, mut p: Player, mut names: Names, step: std.json.Cursor) -
         "action" => {
             let .Some(action) = action_of(step) else { return "no action ${raw_text(step)}" }
             let _ = e.run(move action, .Api, p.now)
+            return ""
+        }
+        "actions" => {
+            let all = json_part(step, "actions") ?? step
+            let source: ActionSource = if json_text(step, "via") == "contextMenu" { .ContextMenu } else { .Ui }
+            while (all.next_elem() ?? .None) is .Some(asked) {
+                let .Some(action) = action_of(asked) else { return "no action ${raw_text(asked)}" }
+                let _ = e.run(move action, source, p.now)
+            }
             return ""
         }
         "state" => {
@@ -275,7 +290,7 @@ fn compare(mut e: Editor, names: Names, want: Expected) -> Vec<str> {
     }
     want.state.for_each { key, theirs =>
         let shown = state_json(e, names, key)
-        if shown.is_none() { shown = panel_json(mut e, names, key) }
+        if shown.is_none() { shown = panel_json(mut e, names, key, theirs) }
         if shown is .Some(mine) {
             if !same_text(theirs, mine, names) { out.push("state $key: $mine instead of $theirs") }
         } else {
