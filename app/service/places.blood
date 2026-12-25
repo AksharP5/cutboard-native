@@ -7,7 +7,8 @@ pub struct Places {
     pub data: str
     /// Copies of unsaved work.
     pub state: str
-    /// Sockets and locks. Nobody else may look inside.
+    /// Sockets and locks. Nobody else may look inside. The locks keep two processes from owning one drawing, so every
+    /// process of a person has to come to the same folder.
     pub runtime: str
     /// What the version of Cutboard before this one kept. Only ever read.
     pub old_data: str
@@ -31,8 +32,10 @@ pub fn Places.find() -> Places needs { std.sys.Env, std.sys.Fs } {
         _ => {
             let share = env_path("XDG_DATA_HOME") ?? join(home, ".local/share")
             let state = env_path("XDG_STATE_HOME") ?? join(home, ".local/state")
-            let runtime = env_path("XDG_RUNTIME_DIR") ?? env_path("XDG_CACHE_HOME") ?? join(home, ".cache")
-            Places { data: join(share, "cutboard"), state: join(state, "cutboard"), runtime: join(runtime, "cutboard"), old_data: join(share, "cutboard-native"), old_state: join(state, "cutboard-native") }
+            // Not in `XDG_RUNTIME_DIR` or anything else that some processes are told and others aren't: agents often
+            // start an MCP server with little more than `HOME`, and snaps get a runtime folder of their own.
+            let runtime = join(home, ".local/state/cutboard/run")
+            Places { data: join(share, "cutboard"), state: join(state, "cutboard"), runtime, old_data: join(share, "cutboard-native"), old_state: join(state, "cutboard-native") }
         }
     }
 }
