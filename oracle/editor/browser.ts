@@ -21,7 +21,8 @@ export type Answers = {
   saveFails?: string;
 };
 
-export const world: { answers: Answers; out: unknown[] } = { answers: {}, out: [] };
+/** `isOn` while a case with this world plays: others were recorded without a place for the styles panel. */
+export const world: { answers: Answers; out: unknown[]; isOn: boolean } = { answers: {}, out: [], isOn: false };
 
 const crcTable = Array.from({ length: 256 }, (_, n) => {
   let c = n;
@@ -106,6 +107,18 @@ export const fileSystem = {
   },
 };
 
+/**
+ * `normalizeFile` of upstream makes a new file of an opened drawing and loses its handle, which `loadFromJSON` then asks
+ * for: a drawing is saved where it came from, as when it is dropped.
+ */
+export class FileWithHandle extends File {
+  constructor(parts: BlobPart[], name: string, options?: FilePropertyBag) {
+    super(parts, name, options);
+    const [from] = parts as { handle?: unknown }[];
+    if (parts.length === 1 && from?.handle) Object.assign(this, { handle: from.handle });
+  }
+}
+
 const read = <T extends string | ArrayBuffer>(blob: Blob, how: "readAsText" | "readAsArrayBuffer") => new Promise<T>((done, fail) => {
   const reader = new FileReader();
   reader.onload = () => done(reader.result as T);
@@ -119,6 +132,14 @@ export function completeClasses() {
     text(this: Blob) { return read<string>(this, "readAsText"); },
     arrayBuffer(this: Blob) { return read<ArrayBuffer>(this, "readAsArrayBuffer"); },
   });
+  const measure = HTMLElement.prototype.getBoundingClientRect;
+  HTMLElement.prototype.getBoundingClientRect = function () {
+    return world.isOn && this.dataset.viewportUiName === "stylesPanel" ? new DOMRect(0, 80, 216, 600) : measure.call(this);
+  };
+  // The canvas of jsdom gives a file that no one can read back.
+  HTMLCanvasElement.prototype.toBlob = function (done) {
+    done(new Blob([png(1, 1)], { type: "image/png" }));
+  };
   Object.assign(DataTransferItem.prototype, {
     async getAsFileSystemHandle(this: DataTransferItem) { return (this.getAsFile() as { handle?: unknown } | null)?.handle ?? null; },
   });
@@ -186,7 +207,7 @@ export const clipboard = {
   readText: async () => "",
   writeText: async (text: string) => {
     if (world.answers.clipboardFails) throw new Error("not allowed");
-    world.out.push({ copied: readable(text) });
+    world.out.push({ copied: text.startsWith("<svg") ? "<svg>" : readable(text) });
   },
   write: async ([item]: { data: Record<string, Blob | Promise<Blob>> }[]) => {
     for (const [type, content] of Object.entries(item!.data)) {

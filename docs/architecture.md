@@ -114,6 +114,7 @@ The proof is the real `App`, driven in upstream's own vitest setup, against `Edi
 | `frameName` | `text` typed into the field for the name of a frame, `null` for Enter |
 | `state` | `patch`: state by upstream's names |
 | `set` | `tool`, `elements` and `state`: what a test of upstream changed without an event |
+| `focus` | `gained`: whether the window got the keyboard or lost it |
 | `wait` | nothing, only time passes |
 
 `mods` is any of `shift`, `ctrl` and `alt`, separated by spaces.

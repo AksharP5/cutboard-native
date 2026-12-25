@@ -55,6 +55,25 @@ fn outside_event(e: Editor, names: Names, step: std.json.Cursor, what: str) -> O
     })
 }
 
+/// What a choice in the charts dialog gives, with the seed for colours that the recorder has. `.None` when it is not open.
+fn chosen_chart(mut e: Editor, kind: str) -> Option<Event> {
+    let .Some(.Charts { raw_text }) = e.state.open_dialog else { return .None }
+    let text = raw_text.clone()
+    e.state.open_dialog = .None
+    let elements: Vec<model.Element> = []
+    if kind == "text" {
+        let font = e.fonts.font(.BuiltIn(model.FONT_EXCALIFONT), 20.0)
+        let line_height = typeface.get_line_height(font.family)
+        let size = typeface.measure_text(mut e.fonts, text, font, line_height)
+        elements.push(model.new_text_element(model.Element { text, line_height }, geo.Size { width: size.width, height: size.height }, mut e.scene.env))
+    } else {
+        let table = data.try_parse_spreadsheet(text) catch { _ => return .None }
+        let ty: data.ChartType = match kind { "bar" => .Bar, "line" => .Line, _ => .Radar }
+        elements = data.render_spreadsheet(ty, table, 0.0, 0.0, .Some(0.3), mut e.scene.env, mut e.fonts) ?? []
+    }
+    .Some(.Insert { elements, files: model.Files.new(), options: InsertOptions {} })
+}
+
 /// Text as JSON: itself when it is an object, or a string.
 fn readable(text: str) -> str { if text.starts_with("{") { text.clone() } else { quoted(text) } }
 
@@ -178,7 +197,7 @@ fn outside_state_json(e: Editor, n: Names, words: std.json.Value, key: str) -> O
         "sidebar" => if s.open_sidebar is .Some(x) && x.tab is .Some(tab) { std.json.encode(tab) } else { "null" }
         "error" => if s.error_message is .Some(message) { quoted(said(words, message)) } else { "null" }
         "files" => {
-            let files: Vec<str> = [quoted("${file.id} ${file.mime_type}") for file in e.files.by_id.values_view()]
+            let files: Vec<str> = [quoted("${n.of(file.id)} ${file.mime_type}") for file in e.files.by_id.values_view()]
             files.sort()
             "[${std.text.join(files, ",")}]"
         }

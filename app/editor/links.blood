@@ -12,7 +12,7 @@ pub struct Links {
     pub location: str = "https://excalidraw.com/"
     /// `embeddableLinkCache`: the last link of an embed whose new one can't be embedded.
     priv embedded: Map<str, str> = Map.new()
-    /// The element whose popup is about to hide.
+    /// The element whose popup is about to hide, which it does unless something else happens before.
     priv hiding: Option<str> = .None
 }
 
@@ -80,7 +80,6 @@ pub fn apply_link_hover(mut e: Editor) -> bool {
         let id = e.scene.elements[i].id.clone()
         if !e.is_selected(id) {
             e.set_cursor(.Pointer)
-            if e.links.tooltip.is_some() && !is_id(e.links.tooltip, id) { e.links.tooltip = .None }
             e.set_timer(.LinkTooltip, HYPERLINK_TOOLTIP_DELAY)
             return true
         }
@@ -156,8 +155,7 @@ pub fn action_links(mut e: Editor, move action: Action) -> ActionResult {
         }
         .CopyElementLink => {
             if e.selected_link() is .Some(link) {
-                write_clipboard(mut e, ClipboardContent { text: link })
-                e.toast(model.Toast { message: "toast.elementLinkCopied", closable: true })
+                write_clipboard(mut e, ClipboardContent { text: link }, CopyMessages { done: "toast.elementLinkCopied" })
             }
             .Done(.Eventually)
         }
@@ -208,7 +206,8 @@ priv fn link_popup_pointer_move(mut e: Editor, event: Pointer) {
     }
     let i = shown ?? 0
     keep_link_popup(mut e)
-    if !should_hide_link_popup(e, i, geo.pt(event.x, event.y)) { return }
+    // Looking again after a gesture is no reason to hide: upstream's timer ends with the commit it comes from.
+    if event.id == 0 || !should_hide_link_popup(e, i, geo.pt(event.x, event.y)) { return }
     e.links.hiding = .Some(e.scene.elements[i].id.clone())
     e.set_timer(.HideLinkPopup, AUTO_HIDE_TIMEOUT)
 }
