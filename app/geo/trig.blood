@@ -1,101 +1,345 @@
-/// Sine and cosine to within a hair of half an ulp. Hachure lines end on whole pixels, so whether a dash fits, or
-/// which pixel an edge rounds to, hangs on the last bit of these; `std.f64.sin_cos` is off by one there about one
-/// time in five, against one in hundreds for the C library JavaScript engines use.
+/// `Math.sin`, `Math.cos`, `Math.tan` and `Math.atan2` as Chrome has them: LLVM's libc returns the double nearest to the
+/// true value, on every processor, and so do these. A first pass is right to 64 digits or more, which settles all but
+/// about one value in a thousand. The rest go through arithmetic with twice the digits of a double.
+/// Hachure lines end on whole pixels, so whether a dash fits, or which pixel an edge rounds to, hangs on the last bit.
 namespace geo.js
 
-priv const HALF_PI_HEAD: f64 = 1.5707963267341256
-priv const HALF_PI_MIDDLE: f64 = 6.077100506303966e-11
-priv const HALF_PI_TAIL: f64 = 2.0222662487959506e-21
-/// The same as one double and what it leaves out.
-priv const HALF_PI: f64 = 1.5707963267948966
-priv const HALF_PI_REST: f64 = 6.123233995736766e-17
+/// `hi + lo`, where `lo` is what `hi` leaves out.
+@derive(Copy)
+struct Twice {
+    hi: f64
+    lo: f64 = 0.0
+}
 
-/// Sine and what it leaves out, then cosine and the same, by the angle sum with the nearest of the tabulated `k / 128`.
+/// Exact, whichever is larger.
+@inline
+fn Twice.sum(a: f64, b: f64) -> Twice {
+    let hi = a + b
+    let part = hi - a
+    Twice { hi, lo: a - (hi - part) + (b - part) }
+}
+/// Exact when `a` is the larger one.
+@inline
+fn Twice.settle(a: f64, b: f64) -> Twice {
+    let hi = a + b
+    Twice { hi, lo: b - (hi - a) }
+}
+@inline
+fn Twice.product(a: f64, b: f64) -> Twice {
+    let hi = a * b
+    Twice { hi, lo: std.f64.fma(a, b, -hi) }
+}
+@inline
+fn Twice.negate(a: Twice) -> Twice { Twice { hi: -a.hi, lo: -a.lo } }
+@inline
+fn Twice.add(a: Twice, b: Twice) -> Twice {
+    let high = Twice.sum(a.hi, b.hi)
+    let low = Twice.sum(a.lo, b.lo)
+    let mid = Twice.settle(high.hi, high.lo + low.hi)
+    Twice.settle(mid.hi, mid.lo + low.lo)
+}
+@inline
+fn Twice.sub(a: Twice, b: Twice) -> Twice { a.add(b.negate()) }
+@inline
+fn Twice.mul(a: Twice, b: Twice) -> Twice {
+    let p = Twice.product(a.hi, b.hi)
+    Twice.settle(p.hi, p.lo + (a.hi * b.lo + a.lo * b.hi))
+}
+@inline
+fn Twice.div(a: Twice, b: Twice) -> Twice {
+    let rough = a.hi / b.hi
+    let p = b.mul(Twice { hi: rough })
+    let left = a.hi - p.hi - p.lo + a.lo
+    Twice.settle(rough, left / b.hi)
+}
+
+/// The double nearest to `a`, if that is the same for all within `a.hi * SURE` of it.
+@inline
+fn Twice.settled(a: Twice) -> Option<f64> {
+    let unsure = a.hi * SURE
+    let near = a.hi + (a.lo - unsure)
+    if near == a.hi + (a.lo + unsure) { .Some(near) } else { .None }
+}
+
+/// 2^-64. The first pass is about ten times closer.
+const SURE: f64 = 5.421010862427522e-20
+
+priv const SIXTH: Twice = Twice { hi: 0.16666666666666666, lo: 9.25185853854297e-18 }
+priv const THIRD: Twice = Twice { hi: 0.3333333333333333, lo: 1.850371707708594e-17 }
+priv const HALF_PI: Twice = Twice { hi: 1.5707963267948966, lo: 6.123233995736766e-17 }
+/// Its inverse.
+priv const TURNS: f64 = 0.6366197723675814
+/// `HALF_PI` in four pieces: a whole number below 2^20 times either of the first two is exact.
+priv const HALF_PI_1: f64 = 1.5707963267341256
+priv const HALF_PI_2: f64 = 6.077100506303966e-11
+priv const HALF_PI_3: f64 = 2.0222662487959506e-21
+priv const HALF_PI_4: f64 = 1.0085854035872483e-37
+
+/// `x` without its quarter turns, which leaves at most an eighth of a turn, and how many those were.
+@inline
+fn quarter_turns(x: f64) -> (u64, Twice) {
+    if x.abs() <= 0.7853981633974483 { return (0, Twice { hi: x }) }
+    if x.abs() > 100000.0 { return many_quarter_turns(x) }
+    let n = std.f64.round_ties_even(x * TURNS)
+    let first = Twice.sum(x - n * HALF_PI_1, -(n * HALF_PI_2))
+    let third = Twice.product(n, HALF_PI_3)
+    let next = Twice.sum(first.hi, -third.hi)
+    let low = Twice.sum(first.lo, next.lo)
+    let rest = Twice.settle(next.hi, low.hi)
+    let quarters = std.f64.fma(n, HALF_PI_4, third.lo)
+    ((n.to_i64() & 3).to_u64(), Twice.settle(rest.hi, rest.lo + (low.lo - quarters)))
+}
+
+/// The same for the largest numbers, whose turns only whole numbers can count: `x` is `mantissa * 2^exponent`, and of
+/// `2 / pi` only the digits matter that neither make full turns nor are too small to see.
 @overflow(wrap)
-priv fn sin_cos_parts(x: f64) -> (f64, f64, f64, f64) {
-    if !(x.abs() < 100000.0) {
-        let (sin, cos) = std.f64.sin_cos(x)
-        return (sin, 0.0, cos, 0.0)
+priv fn many_quarter_turns(x: f64) -> (u64, Twice) {
+    let bits = x.abs().to_bits()
+    let mantissa = (bits & 0xf_ffff_ffff_ffff) | 0x10_0000_0000_0000
+    let start = (bits >> 52) - 1013
+    let limb = start / 64
+    let shift = start % 64
+    let turns: [u64; 4] = [0, 0, 0, 0]
+    let carry: u64 = 0
+    for back in 0u64..4 {
+        let i = 3 - back
+        let digits = TWO_OVER_PI[limb + i]
+        if shift > 0 { digits = (digits << shift) | (TWO_OVER_PI[limb + i + 1] >> (64 - shift)) }
+        let wide = digits.mul_wide(mantissa)
+        turns[i] = wide.lo + carry
+        carry = wide.hi + (if turns[i] < carry { 1u64 } else { 0u64 })
     }
-    let n = std.f64.round_ties_even(x / HALF_PI_HEAD)
-    let head = x - n * HALF_PI_HEAD
-    let middle = n * HALF_PI_MIDDLE
-    let high = head - middle
-    let low = head - high - middle - n * HALF_PI_TAIL
-    let r = high + low
-    let rest = high - r + low
+    // The first two bits are the quarter turns, and the rest what is left of one.
+    let n = turns[0] >> 62
+    let a = (turns[0] << 2) | (turns[1] >> 62)
+    let b = (turns[1] << 2) | (turns[2] >> 62)
+    let c = (turns[2] << 2) | (turns[3] >> 62)
+    let is_over = a >> 63 == 1
+    if is_over {
+        n = (n + 1) & 3
+        a = ~a
+        b = ~b
+        c = ~c
+    }
+    let zeros = a.leading_zeros()
+    if zeros > 0 {
+        a = (a << zeros) | (b >> (64 - zeros))
+        b = (b << zeros) | (c >> (64 - zeros))
+    }
+    let part = Twice.settle((a >> 11).to_f64() * 2048.0, ((a & 2047) << 42 | b >> 22).to_f64() / 4398046511104.0)
+    let scale = std.f64.from_bits((959 - zeros) << 52)
+    let left = Twice { hi: part.hi * scale, lo: part.lo * scale }.mul(HALF_PI)
+    if x < 0.0 { n = (4 - n) & 3 }
+    (n, if is_over == (x < 0.0) { left } else { left.negate() })
+}
 
-    let k = std.f64.round_ties_even(r.abs() * 128.0)
-    let sign = if r < 0.0 { -1.0 } else { 1.0 }
-    let t = sign * r - k / 128.0
-    let dt = sign * rest
+/// Sine and cosine of at most an eighth of a turn, by the angle sum with the nearest of the tabulated `k / 128`.
+@inline
+fn eighth_turn(r: Twice) -> (Twice, Twice) {
+    let is_negative = r.hi < 0.0
+    let x = if is_negative { r.negate() } else { r }
+    let k = std.f64.round_ties_even(x.hi * 128.0)
+    let t = Twice.sum(x.hi - k / 128.0, x.lo)
+    let t2 = t.mul(t)
+    let h = t2.hi
+    let s = t.sub(t.mul(t2).mul(SIXTH.add(Twice { hi: -h * (1.0 / 120.0 - h * (1.0 / 5040.0 - h / 362880.0)) })))
+    let c = Twice { hi: t2.hi * 0.5, lo: t2.lo * 0.5 }.sub(Twice { hi: h * h * (1.0 / 24.0 - h * (1.0 / 720.0 - h / 40320.0)) })
+    let row = SIN_COS[k.to_u64()]
+    let sin_k = Twice { hi: row[0], lo: row[1] }
+    let cos_k = Twice { hi: row[2], lo: row[3] }
+    let sin = if k == 0.0 { s } else { sin_k.add(cos_k.mul(s).sub(sin_k.mul(c))) }
+    (if is_negative { sin.negate() } else { sin }, cos_k.sub(sin_k.mul(s).add(cos_k.mul(c))))
+}
+
+/// The first pass of `eighth_turn`: only what is multiplied by the largest parts is kept exactly.
+@inline
+fn quick_eighth_turn(r: Twice) -> (Twice, Twice) {
+    let sign = if r.hi < 0.0 { -1.0 } else { 1.0 }
+    let x = sign * r.hi
+    let rest = sign * r.lo
+    let k = std.f64.round_ties_even(x * 128.0)
+    let t = x - k / 128.0
     let row = SIN_COS[k.to_u64()]
     let t2 = t * t
-    let s = t + (dt - t * t2 * (1.0 / 6.0 - t2 * (1.0 / 120.0)))
-    let c = t * dt + t2 * (0.5 - t2 * (1.0 / 24.0 - t2 * (1.0 / 720.0)))
-    let sin_rest = row[1] + s * row[3] - row[0] * c + row[2] * s
-    let cos_rest = row[3] - s * row[1] - row[2] * c - row[0] * s
-    let sin = row[0] + sin_rest
-    let cos = row[2] + cos_rest
-    let sin_left = sign * (sin_rest - (sin - row[0]))
-    let cos_left = cos_rest - (cos - row[2])
-    sin = sign * sin
-    match n.to_i64() & 3 {
-        0 => (sin, sin_left, cos, cos_left)
-        1 => (cos, cos_left, -sin, -sin_left)
-        2 => (-sin, -sin_left, -cos, -cos_left)
-        _ => (-cos, -cos_left, sin, sin_left)
+    let s = rest - t * t2 * (1.0 / 6.0 - t2 * (1.0 / 120.0 - t2 / 5040.0))
+    let c = t * rest + t2 * (0.5 - t2 * (1.0 / 24.0 - t2 / 720.0))
+    let up = Twice.product(row[2], t)
+    let down = Twice.product(row[0], t)
+    let sin = if k == 0.0 { Twice { hi: t, lo: s } } else {
+        let head = Twice.settle(row[0], up.hi)
+        Twice { hi: head.hi, lo: head.lo + (up.lo + row[1] + row[3] * t + row[2] * s - row[0] * c) }
     }
+    let head = Twice.settle(row[2], -down.hi)
+    (Twice { hi: sign * sin.hi, lo: sign * sin.lo }, Twice { hi: head.hi, lo: head.lo + (row[3] - down.lo - row[1] * t - row[0] * s - row[2] * c) })
 }
+
+@inline(never)
+priv fn exact_sin_cos(left: Twice) -> (f64, f64) {
+    let (sin, cos) = eighth_turn(left)
+    (sin.hi, cos.hi)
+}
+@inline(never)
+priv fn exact_tan(left: Twice, is_odd: bool) -> f64 {
+    let (sin, cos) = eighth_turn(left)
+    if is_odd { -cos.div(sin).hi } else { sin.div(cos).hi }
+}
+
+/// Below this, sine and tangent are the angle itself.
+priv const TINY: f64 = 7.450580596923828e-9
 
 /// `(Math.sin(x), Math.cos(x))`.
 pub fn sin_cos(x: f64) -> (f64, f64) {
-    let (sin, _, cos, _) = sin_cos_parts(x)
-    (sin, cos)
+    if x.abs() < TINY { return (x, 1.0) }
+    if !std.f64.is_finite(x) { return (std.f64.NAN, std.f64.NAN) }
+    let (quarters, left) = quarter_turns(x)
+    let (quick_sin, quick_cos) = quick_eighth_turn(left)
+    let sin_unsure = quick_sin.hi * SURE
+    let cos_unsure = quick_cos.hi * SURE
+    let sin = quick_sin.hi + (quick_sin.lo - sin_unsure)
+    let cos = quick_cos.hi + (quick_cos.lo - cos_unsure)
+    if sin != quick_sin.hi + (quick_sin.lo + sin_unsure) || cos != quick_cos.hi + (quick_cos.lo + cos_unsure) {
+        let (exact_sin, exact_cos) = exact_sin_cos(left)
+        sin = exact_sin
+        cos = exact_cos
+    }
+    match quarters {
+        0 => (sin, cos)
+        1 => (cos, -sin)
+        2 => (-sin, -cos)
+        _ => (-cos, sin)
+    }
 }
 
 /// `Math.sin`.
-pub fn sin(x: f64) -> f64 { sin_cos_parts(x).0 }
+pub fn sin(x: f64) -> f64 { sin_cos(x).0 }
 /// `Math.cos`.
-pub fn cos(x: f64) -> f64 { sin_cos_parts(x).2 }
+pub fn cos(x: f64) -> f64 { sin_cos(x).1 }
 
 /// `Math.tan`.
 pub fn tan(x: f64) -> f64 {
-    let (sin, sin_left, cos, cos_left) = sin_cos_parts(x)
-    let rough = sin / cos
-    rough + (std.f64.fma(-rough, cos, sin) + sin_left - rough * cos_left) / cos
+    if x.abs() < TINY { return x }
+    if !std.f64.is_finite(x) { return std.f64.NAN }
+    let (quarters, left) = quarter_turns(x)
+    let is_odd = quarters & 1 == 1
+    let (sin, cos) = quick_eighth_turn(left)
+    let sin = Twice.settle(sin.hi, sin.lo)
+    let cos = Twice.settle(cos.hi, cos.lo)
+    let quick = if is_odd { quick_ratio(cos, sin).negate() } else { quick_ratio(sin, cos) }
+    quick.settled() ?? exact_tan(left, is_odd)
 }
 
-/// `Math.atan2`, as close as `sin_cos`. The laser draws one more or one fewer cap point depending on this last bit.
+@inline
+priv fn quick_ratio(a: Twice, b: Twice) -> Twice {
+    let rough = a.hi / b.hi
+    Twice { hi: rough, lo: (std.f64.fma(-rough, b.hi, a.hi) + a.lo - rough * b.lo) / b.hi }
+}
+
+/// `Math.atan2`. The laser draws one more or one fewer cap point depending on its last bit.
 pub fn atan2(y: f64, x: f64) -> f64 {
-    let rough = std.f64.atan2(y, x)
-    let steep = y.abs() > x.abs()
-    let num = if steep { x.abs() } else { y.abs() }
-    let den = if steep { y.abs() } else { x.abs() }
-    if !(num > 1e-100 && den < 1e100) { return rough }
+    let is_steep = y.abs() > x.abs()
+    let num = if is_steep { x.abs() } else { y.abs() }
+    let den = if is_steep { y.abs() } else { x.abs() }
+    if !(num > 0.0 && den < std.f64.INFINITY) { return std.f64.atan2(y, x) }
+    if num > 1e-100 && den < 1e100 {
+        if quick_angle(num, den, is_steep, x < 0.0).settled() is .Some(angle) { return if y < 0.0 { -angle } else { angle } }
+    }
 
-    // The acute angle is `k / 128 + d`, where `tan(d)` is what turning back by `k / 128` leaves.
-    let k = std.f64.round_ties_even(std.f64.atan2(num, den) * 128.0)
-    let row = SIN_COS[k.to_u64()]
-    let p = num * row[2]
-    let q = den * row[0]
-    let exact_part = std.f64.fma(num, row[2], -p) - std.f64.fma(den, row[0], -q)
-    let tan = (p - q + (exact_part + (num * row[3] - den * row[1]))) / (den * row[2] + num * row[0])
-    let t2 = tan * tan
-    let d = tan - tan * t2 * (1.0 / 3.0 - t2 * (1.0 / 5.0 - t2 * (1.0 / 7.0)))
-
-    let toward = if steep == (x < 0.0) { 1.0 } else { -1.0 }
-    let quarter = if steep { 1.0 } else if x < 0.0 { 2.0 } else { 0.0 }
-    let sign = if quarter == 0.0 { 1.0 } else { toward }
-    let base = quarter * HALF_PI
-    let step = sign * k / 128.0
-    let head = base + step
-    let angle = head + (step - (head - base) + (sign * d + quarter * HALF_PI_REST))
-    if y < 0.0 { -angle } else { angle }
+    let acute = if num / den < 1e-18 { Twice { hi: num / den } } else {
+        let scale = if den > 1e150 { 7.458340731200207e-155 } else if den < 1e-150 { 1.3407807929942597e154 } else { 1.0 }
+        acute_angle(Twice { hi: num * scale }, Twice { hi: den * scale })
+    }
+    let angle = if is_steep {
+        if x < 0.0 { HALF_PI.add(acute).hi } else { HALF_PI.sub(acute).hi }
+    } else if x < 0.0 {
+        Twice { hi: 2.0 * HALF_PI.hi, lo: 2.0 * HALF_PI.lo }.sub(acute).hi
+    } else {
+        acute.hi
+    }
+    // Not `-angle`: an angle too small for a double is 0, not -0.
+    if y < 0.0 { 0.0 - angle } else { angle }
 }
 
-/// `Math.atan`.
+/// The first pass of `atan2`, for the acute angle and the side it is on.
+@inline
+fn quick_angle(num: f64, den: f64, is_steep: bool, is_behind: bool) -> Twice {
+    let ratio = num / den
+    let square = ratio * ratio
+    // Good to a hundred thousandth, which is enough to find the row.
+    let near = ratio * (0.999866 - square * (0.3302995 - square * (0.180141 - square * (0.085133 - square * 0.0208351))))
+    let k = std.f64.round_ties_even(near * 128.0)
+    let row = SIN_COS[k.to_u64()]
+    let a = Twice.product(num, row[2])
+    let b = Twice.product(den, row[0])
+    let up = Twice.sum(a.hi, -b.hi)
+    let up_rest = up.lo + (a.lo - b.lo + (num * row[3] - den * row[1]))
+    let c = Twice.product(den, row[2])
+    let d = Twice.product(num, row[0])
+    let down = Twice.settle(c.hi, d.hi)
+    let down_rest = down.lo + (c.lo + d.lo + (den * row[3] + num * row[1]))
+    let t = up.hi / down.hi
+    let t2 = t * t
+    let rest = (std.f64.fma(-t, down.hi, up.hi) + up_rest - t * down_rest) / down.hi
+        - t * t2 * (1.0 / 3.0 - t2 * (1.0 / 5.0 - t2 * (1.0 / 7.0 - t2 / 9.0)))
+    if !is_steep && !is_behind {
+        let head = Twice.sum(k / 128.0, t)
+        return Twice { hi: head.hi, lo: head.lo + rest }
+    }
+    let quarters = if is_steep { 1.0 } else { 2.0 }
+    let sign = if is_steep == is_behind { 1.0 } else { -1.0 }
+    let start = Twice.sum(quarters * HALF_PI.hi, sign * k / 128.0)
+    let head = Twice.sum(start.hi, sign * t)
+    Twice { hi: head.hi, lo: head.lo + (start.lo + quarters * HALF_PI.lo + sign * rest) }
+}
+
+/// The angle is `k / 128 + d`, where `tan(d)` is what turning back by `k / 128` leaves.
+fn acute_angle(n: Twice, d: Twice) -> Twice {
+    let k = std.f64.round_ties_even(std.f64.atan2(n.hi, d.hi) * 128.0)
+    let row = SIN_COS[k.to_u64()]
+    let sin = Twice { hi: row[0], lo: row[1] }
+    let cos = Twice { hi: row[2], lo: row[3] }
+    let t = n.mul(cos).sub(d.mul(sin)).div(d.mul(cos).add(n.mul(sin)))
+    let t2 = t.mul(t)
+    let h = t2.hi
+    let turn = t.sub(t.mul(t2).mul(THIRD.add(Twice { hi: -h * (1.0 / 5.0 - h * (1.0 / 7.0 - h * (1.0 / 9.0 - h / 11.0))) })))
+    if k == 0.0 { turn } else { Twice { hi: k / 128.0 }.add(turn) }
+}
+
+/// `Math.atan`. Chrome's own is one digit away from the nearest double about once in a thousand times.
 pub fn atan(x: f64) -> f64 { atan2(x, 1.0) }
+
+/// The angle whose sine is `x`, which is from 0 to 1.
+priv fn arc_sine(x: f64) -> Twice {
+    let square = Twice { hi: 1.0 }.sub(Twice.product(x, x))
+    if square.hi <= 0.0 { return HALF_PI }
+    let root = std.f64.sqrt(square.hi)
+    let p = Twice.product(root, root)
+    let cos = Twice.settle(root, (square.hi - p.hi - p.lo + square.lo) / (2.0 * root))
+    if x <= cos.hi { acute_angle(Twice { hi: x }, cos) } else { HALF_PI.sub(acute_angle(cos, Twice { hi: x })) }
+}
+
+/// `Math.asin`.
+pub fn asin(x: f64) -> f64 {
+    if x.abs() < TINY { return x }
+    if !(x.abs() <= 1.0) { return std.f64.NAN }
+    std.f64.copysign(arc_sine(x.abs()).hi, x)
+}
+
+/// `Math.acos`.
+pub fn acos(x: f64) -> f64 {
+    if !(x.abs() <= 1.0) { return std.f64.NAN }
+    let turn = arc_sine(x.abs())
+    if x < 0.0 { HALF_PI.add(turn).hi } else { HALF_PI.sub(turn).hi }
+}
+
+/// The binary digits of `2 / pi`, after 64 that are zero.
+priv const TWO_OVER_PI: [u64; 21] = [
+    0x0000000000000000,
+    0xa2f9836e4e441529, 0xfc2757d1f534ddc0, 0xdb6295993c439041, 0xfe5163abdebbc561,
+    0xb7246e3a424dd2e0, 0x06492eea09d1921c, 0xfe1deb1cb129a73e, 0xe88235f52ebb4484,
+    0xe99c7026b45f7e41, 0x3991d639835339f4, 0x9c845f8bbdf9283b, 0x1ff897ffde05980f,
+    0xef2f118b5a0a6d1f, 0x6d367ecf27cb09b7, 0x4f463f669e5fea2d, 0x7527bac7ebe5f17b,
+    0x3d0739f78a5292ea, 0x6bfb5fb11f8d5d08, 0x56033046fc7b6bab, 0xf0cfbc209af4361d,
+]
 
 /// `sin(k / 128)` and `cos(k / 128)`, each as a double and what it leaves out.
 priv const SIN_COS: [[f64; 4]; 102] = [
