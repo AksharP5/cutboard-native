@@ -17,12 +17,18 @@ pub struct Content {
     pub is_generating: bool = false
 }
 
+/// A page that an AI is writing now: the element it is for, and its HTML so far.
+pub struct Draft {
+    pub id: str
+    pub html: str
+}
+
 /// `COLOR_PALETTE.red[3]`
 priv const ERROR_COLOR: str = "#fa5252"
 
-/// What the page of `e` shows. `e` must be one that `has_page`.
-pub fn content_of(e: model.Element, theme: model.Theme) -> Content {
-    if e.ty is .Iframe { return generation_of(e) }
+/// What the page of `e` shows. `e` must be one that `has_page`; `is_draft` when an AI is writing it now.
+pub fn content_of(e: model.Element, theme: model.Theme, is_draft: bool = false) -> Content {
+    if e.ty is .Iframe { return generation_of(e, is_draft) }
     let link: str = if e.link is .Some(l) { l.clone() } else { "" }
     let .Some(embed) = shape.get_embed_link(model.to_valid_url(link, "https://excalidraw.com")) else { return Content { source: .Address("") } }
     Content {
@@ -33,13 +39,13 @@ pub fn content_of(e: model.Element, theme: model.Theme) -> Content {
 }
 
 /// The page an AI made, or how far it got.
-priv fn generation_of(e: model.Element) -> Content {
+priv fn generation_of(e: model.Element, is_draft: bool) -> Content {
     if e.custom_data is .Some(custom) {
         if custom.get_view("generationData") is .Some(data) {
             if data.is_object() {
                 return match text_in(data, "status") {
                     "done" => Content { source: .Document(text_in(data, "html")) }
-                    "pending" => Content { source: .Document(document(PENDING)), is_generating: true }
+                    "pending" => pending_page()
                     _ => {
                         let message = text_in(data, "message")
                         if text_in(data, "code") == "ERR_GENERATION_INTERRUPTED" { message = "Generation was interrupted..." }
@@ -49,8 +55,11 @@ priv fn generation_of(e: model.Element) -> Content {
             }
         }
     }
+    if is_draft { return pending_page() }
     Content { source: .Document(document(failure_page("No generation data"))) }
 }
+
+priv fn pending_page() -> Content { Content { source: .Document(document(PENDING)), is_generating: true } }
 
 priv fn text_in(v: std.json.Value, name: str) -> str { if v.get_view(name) is .Some(x) { x.as_str() ?? "" } else { "" } }
 

@@ -24,8 +24,14 @@ priv fn plain(v: std.json.Value) -> str {
     }
 }
 
-/// `embed_browser` says less about its input, which nothing can take, and a font list now has a limit.
-test "every command of the old engine is here with the same parameters" {
+/// Commands for what a page in the drawing can't bring about: it may not open dialogs or windows. Its choice lists, file
+/// fields, colour fields and downloads are answered with the operation `choose` of `embed_browser`.
+const LEFT_OUT: Vec<str> = ["browser_download", "browser_dialog", "browser_popup", "browser_file_chooser", "browser_option_menu", "browser_color_chooser"]
+
+/// The two commands for pages in the drawing lost the window a page opened, `popupId`, and what went with it, and a font list now has a limit.
+const CHANGED: Vec<str> = ["embed_browser", "set_active_embed", "set_font_top_picks"]
+
+test "every command of the old engine that still means something is here with the same parameters" {
     let old = provide { std.sys.Host } { std.json.Value.parse(std.sys.Fs.read_text("app/service/fixtures/commands.json")?)? }
     let .Some(list) = old.get_view("commands") else { fail NotFound {} }
     let commands = Commands.new()
@@ -34,14 +40,15 @@ test "every command of the old engine is here with the same parameters" {
         let .Some(c) = list.at_view(i) else { continue }
         let name = c.get("name")?.as_str() ?? ""
         let .Some(at) = commands.find(name) else {
-            wrong.push("$name is missing")
+            if !LEFT_OUT.contains(name) { wrong.push("$name is missing") }
             continue
         }
+        if LEFT_OUT.contains(name) { wrong.push("$name is back") }
         let w = std.json.Writer.new()
         shape_of(commands.list[at].fields.clone()).write_schema(mut w)
         let ours = plain(std.json.Value.parse(w.finish())?)
         let theirs = plain(c.get("schema")?).replace("{anyOf:[{enum:[\"bar\",\"line\",\"radar\"],type:\"string\"},{const:\"plaintext\",type:\"string\"}]}", "{enum:[\"bar\",\"line\",\"radar\",\"plaintext\"],type:\"string\"}")
-        if ours != theirs && name != "embed_browser" && name != "set_font_top_picks" { wrong.push("$name\n  ours   $ours\n  theirs $theirs") }
+        if ours != theirs && !CHANGED.contains(name) { wrong.push("$name\n  ours   $ours\n  theirs $theirs") }
     }
     assert list.len() == 105
     assert std.text.join(wrong, "\n") == ""

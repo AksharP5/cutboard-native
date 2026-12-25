@@ -7,6 +7,8 @@ namespace editor
 pub struct Embeds {
     /// The embed that was clicked, until it activates.
     priv activating: Option<str> = .None
+    /// The iframes whose page an AI is writing now: the keys of upstream's `magicGenerations` that are pending.
+    pub pending: Vec<str> = []
 }
 
 priv const ACTIVATION_DELAY: f64 = 100.0
@@ -15,9 +17,12 @@ priv const ACTIVATION_DELAY: f64 = 100.0
 pub fn is_embeddable_interactive(e: Editor, i: u64) -> bool {
     let x = e.scene.elements[i]
     if !(x.ty is .Iframe) { return true }
-    let .Some(custom) = x.custom_data else { return true }
-    let .Some(generation) = custom.get_view("generationData") else { return true }
-    if generation.get_view("status") is .Some(status) { status.as_str() != .Some("pending") } else { true }
+    if x.custom_data is .Some(custom) {
+        if custom.get_view("generationData") is .Some(generation) {
+            if generation.get_view("status") is .Some(status) { return status.as_str() != .Some("pending") }
+        }
+    }
+    !e.embeds.pending.contains(x.id)
 }
 
 /// `isIframeLikeElementCenter`: in the middle third both ways, with no modifier key.
@@ -73,11 +78,16 @@ pub fn maybe_click_embeddable(mut e: Editor) -> bool {
 /// The timer of `maybe_click_embeddable`.
 priv fn finish_embed_click(mut e: Editor) {
     let .Some(id) = std.mem.take(mut e.embeds.activating) else { return }
+    e.hand_over_embed(id)
+}
+
+/// What a click on the middle of an embedded page leads to.
+pub fn Editor.hand_over_embed(mut e: Editor, id: str) {
     e.state.selected_element_ids.clear()
     e.state.selected_element_ids.insert(id.clone())
     e.state.new_element = .None
     e.state.selection_element = .None
-    activate_embed(mut e, id)
+    activate_embed(mut e, id.clone())
 }
 
 /// The page takes the pointer and the keyboard from now on.

@@ -27,6 +27,11 @@ pub enum Request {
     Deactivate
     /// Pages can't be shown, and why. Said once.
     Trouble(str)
+    Notice(str)
+    /// The person clicked a file field: ask for files, and answer with `Pages.choose`.
+    PickFiles { page: u32, many: bool, types: Vec<str> }
+    /// The person clicked a download: ask where to, and answer with `Pages.choose`.
+    PickPath { page: u32, name: str }
 }
 
 /// How long the canvas must rest before a moved or zoomed page is rendered again.
@@ -44,7 +49,7 @@ struct Page {
     slot: u32
     /// The element's as of the last frame.
     place: Place
-    stamp: (u32, bool)
+    stamp: (u32, bool, bool)
     content: Content
     look: (bool, bool, bool)
     is_open: bool = false
@@ -52,8 +57,30 @@ struct Page {
     /// Its web view crashed. A click brings it back.
     is_dead: bool = false
     is_fullscreen: bool = false
+    /// The same on macOS, which leaves the window as it is.
+    is_on_own_screen: bool = false
     is_seen: bool = false
-    has_menu: bool = false
+    /// The address or document of `content` has been read.
+    is_loaded: bool = false
+    is_playing: bool = false
+    /// What it has open that a browser would show in a window of its own.
+    want: Option<Want> = .None
+    /// When somebody last clicked or typed in it, and whether that was an agent.
+    acted_at: f64 = std.f64.NEG_INFINITY
+    is_agents: bool = false
+    /// An agent uses it, until then.
+    is_used: bool = false
+    used_until: f64 = std.f64.NEG_INFINITY
+    /// The buttons an agent holds, as a `GdkModifierType`.
+    held: u32 = 0
+    /// When an agent last clicked, while another click would make it a double one.
+    clicked_at: Option<f64> = .None
+    /// Links the page wanted to open because of an agent.
+    links: Vec<str> = []
+    /// An agent waits for the end of a download.
+    is_saving: bool = false
+    /// How much of a page that is being written it shows.
+    streamed: u64 = 0
     /// The number of the last placement sent, and what it was.
     turn: u32 = 0
     sent: Option<Region> = .None
@@ -81,6 +108,8 @@ pub linear struct Pages {
     /// The web views have shown something since they started.
     is_proven: bool
     pages: Vec<Page>
+    /// Set before `update`.
+    pub drafts: Vec<Draft>
     /// Positions in the scene of the elements with pages, for `nonce`.
     embeds: Vec<u64>
     nonce: Option<u64>
@@ -104,13 +133,17 @@ pub linear struct Pages {
     metrics: platform.Metrics
     idle_since: Option<f64>
     patch: Vec<u8>
+    /// What agents asked and what came of it.
+    calls: u32
+    asked: Vec<Asked>
+    replies: Vec<(u32, Reply)>
 }
 
 pub fn Pages.new(move options: Options) -> Pages {
     Pages {
-        options: move options, views: Views.none(), is_open: false, trouble: .None, died_at: std.f64.NEG_INFINITY, is_sandboxed: true, is_proven: false, pages: [], embeds: [], nonce: .None, count: 0, spare: []
+        options: move options, views: Views.none(), is_open: false, trouble: .None, died_at: std.f64.NEG_INFINITY, is_sandboxed: true, is_proven: false, pages: [], drafts: [], embeds: [], nonce: .None, count: 0, spare: []
         draws: [], requests: [], covered: [], focus: .None, pressed: .None, under: .None, is_window_focused: true, held_key: .None, held_text: "", is_composing: false
-        is_clipboard_stale: true, is_lost: false, metrics: platform.Metrics { width: 0.0, height: 0.0, pixel_width: 0, pixel_height: 0, scale: 1.0 }, idle_since: .None, patch: []
+        is_clipboard_stale: true, is_lost: false, metrics: platform.Metrics { width: 0.0, height: 0.0, pixel_width: 0, pixel_height: 0, scale: 1.0 }, idle_since: .None, patch: [], calls: 0, asked: [], replies: []
     }
 }
 
@@ -157,6 +190,12 @@ pub fn Pages.caret(p: Pages) -> Option<platform.Rect> {
 pub fn Pages.next_wake(p: Pages) -> Option<f64> {
     let next = std.f64.INFINITY
     for page in p.pages { if page.is_shown && p.is_unsettled(page) { next = std.f64.min(next, page.moved_at + SETTLE_MS) } }
+    for page in p.pages {
+        if page.is_used { next = std.f64.min(next, page.used_until) }
+        if page.clicked_at is .Some(at) { next = std.f64.min(next, at + CLICK_MS) }
+    }
+    for a in p.asked { next = std.f64.min(next, a.until) }
+    if !p.replies.is_empty() { next = 0.0 }
     if p.idle_since is .Some(since) { next = std.f64.min(next, since + LINGER_MS) }
     if !p.views.is_drained() { next = 0.0 }
     if next == std.f64.INFINITY { .None } else { .Some(next) }
@@ -180,6 +219,13 @@ fn Pages.run(mut p: Pages, i: u64, move script: str) needs { Native, platform.Sd
 
 /// Follows the drawing: opens pages that come into view, moves the ones there are and closes those whose element is gone. `covered` are the parts of the window that the interface is on.
 pub fn Pages.update(
+    mut p: Pages, app: platform.App, mut window: platform.Window, scene: model.Scene, state: model.AppState, input: render.SceneInput, covered: [geo.Bounds], now: f64
+) needs { Native, platform.Sdl } {
+    p.follow_drawing(app, mut window, scene, state, input, covered, now)
+    p.serve_asks(now)
+}
+
+priv fn Pages.follow_drawing(
     mut p: Pages, app: platform.App, mut window: platform.Window, scene: model.Scene, state: model.AppState, input: render.SceneInput, covered: [geo.Bounds], now: f64
 ) needs { Native, platform.Sdl } {
     p.release_key()
@@ -227,20 +273,21 @@ fn Pages.lets_in(p: Pages, e: model.Element) -> bool {
 
 /// Brings one element's page up to date.
 fn Pages.follow(mut p: Pages, app: platform.App, mut window: platform.Window, e: model.Element, place: Place, theme: model.Theme, now: f64) needs { Native, platform.Sdl } {
-    let stamp = (e.version_nonce, theme is .Dark)
+    let is_draft = p.drafts.any({ d => d.id == e.id })
+    let stamp = (e.version_nonce, theme is .Dark, is_draft)
     let i = p.pages.find_index({ page => page.id == e.id }) ?? p.pages.len()
     if i == p.pages.len() {
         // Upstream makes a page once its element is first in view, and keeps it from then on.
-        if !place.is_visible { return }
+        if !place.is_visible && !p.is_asked(e.id) { return }
         p.count += 1
-        p.pages.push(Page { id: e.id.clone(), number: p.count, slot: p.free_slot(), place, stamp, content: content_of(e, theme), look: (false, false, false), sent_place: place, moved_at: now })
+        p.pages.push(Page { id: e.id.clone(), number: p.count, slot: p.free_slot(), place, stamp, content: content_of(e, theme, is_draft), look: (false, false, false), sent_place: place, moved_at: now })
     } else if p.pages[i].stamp != stamp {
         p.pages[i].stamp = stamp
-        let content = content_of(e, theme)
+        let content = content_of(e, theme, is_draft)
         if content != p.pages[i].content {
             p.pages[i].content = move content
             p.pages[i].is_dead = false
-            p.run(i, load_script(p.pages[i].content))
+            p.load(i)
         }
     }
     p.pages[i].is_seen = true
@@ -252,6 +299,8 @@ fn Pages.follow(mut p: Pages, app: platform.App, mut window: platform.Window, e:
     if p.pages[i].is_dead { return }
     if !p.pages[i].is_open { p.open_page(app, window, i, now) }
     if p.trouble.is_some() { return }
+    p.follow_use(i, now)
+    p.stream(i)
     p.look(i)
     if are_overlaid() { return p.lay(i) }
     p.aim(i, now)
@@ -269,20 +318,26 @@ fn Pages.open_page(mut p: Pages, app: platform.App, window: platform.Window, i: 
     let number = p.pages[i].number
     p.views.tell(.Open { page: number, slot: p.pages[i].slot })
     p.pages[i].is_open = true
-    p.run(i, load_script(p.pages[i].content))
+    p.load(i)
     p.pages[i].look = (false, false, false)
     p.pages[i].sent = .None
     p.pages[i].moved_at = now
 }
 
+priv fn Pages.load(mut p: Pages, i: u64) needs { Native, platform.Sdl } {
+    p.pages[i].is_loaded = false
+    p.pages[i].streamed = 0
+    p.run(i, load_script(p.pages[i].content))
+}
+
 /// Tells the page's document who has the pointer and what to say over the page.
 fn Pages.look(mut p: Pages, i: u64) needs { Native, platform.Sdl } {
-    let look = (p.pages[i].place.is_active, p.pages[i].place.is_hovered, p.pages[i].content.is_generating)
+    let look = (p.pages[i].place.is_active || p.pages[i].is_used, p.pages[i].place.is_hovered && !p.pages[i].is_used, p.pages[i].content.is_generating)
     if look == p.pages[i].look { return }
     p.pages[i].look = look
     let hint = if look.1 { p.options.hint.clone() } else { "" }
     p.run(i, look_script(look.0, hint, look.2))
-    if look.0 { return }
+    if p.pages[i].place.is_active { return }
     let number = p.pages[i].number
     if p.focus == .Some(number) { p.focus_page(.None) }
     if p.under == .Some(number) { p.leave_page() }
@@ -294,6 +349,7 @@ fn Pages.wanted(p: Pages, page: Page, margin: f64) -> Option<Region> {
     let width = p.metrics.pixel_width.to_f64()
     let height = p.metrics.pixel_height.to_f64()
     if page.is_fullscreen { return .Some(Region { x: 0, y: 0, w: p.metrics.pixel_width, h: p.metrics.pixel_height, scale: p.metrics.scale, phase_x: 0.0, phase_y: 0.0 }) }
+    if page.is_used { return .Some(whole_region(page.place, p.metrics.scale)) }
     if page.place.is_visible { region_of(page.place, p.metrics.scale, width, height, margin) } else { .None }
 }
 
@@ -302,6 +358,7 @@ fn Pages.is_unsettled(p: Pages, page: Page) -> bool {
     if are_overlaid() { return false }
     let .Some(sent) = page.sent else { return true }
     if page.is_fullscreen { return false }
+    if page.is_used { return sent != whole_region(page.place, p.metrics.scale) }
     !sent.is_sharp(page.place, p.metrics.scale) || !page.sent_place.is_same_size(page.place)
 }
 
@@ -318,7 +375,7 @@ fn Pages.aim(mut p: Pages, i: u64, now: f64) needs { Native, platform.Sdl } {
     if p.pages[i].sent is .Some(sent) {
         let page = p.pages[i]
         let is_arriving = if page.drawn is .Some((turn, _)) { turn != page.turn } else { true }
-        let does = sent.covers(need) && page.sent_place.is_same_size(page.place) && need.scale < sent.scale * 2.0 && need.scale > sent.scale / 2.0
+        let does = sent.covers(need) && (!page.is_used || sent.is_whole(page.place)) && page.sent_place.is_same_size(page.place) && need.scale < sent.scale * 2.0 && need.scale > sent.scale / 2.0
         let is_settled = now - page.moved_at >= SETTLE_MS && p.is_unsettled(page)
         if page.is_fullscreen {
             if sent == need { return }
@@ -336,7 +393,8 @@ fn Pages.aim(mut p: Pages, i: u64, now: f64) needs { Native, platform.Sdl } {
     p.views.tell(.Size { page: number, n, width: part.w, height: part.h, density: scale })
     let x = (part.phase_x - part.x.to_f64()) / scale
     let y = (part.phase_y - part.y.to_f64()) / scale
-    p.run(i, place_script(n, place, 0.0, 1.0, viewport_scale(p.pages[i].content.is_video, place.zoom), x, y, part.w.to_f64() / scale, part.h.to_f64() / scale))
+    let shown = Place { zoom: if part.scale == place.zoom * scale { place.zoom } else { part.scale / scale }, ..place }
+    p.run(i, place_script(n, shown, 0.0, 1.0, viewport_scale(p.pages[i].content.is_video, place.zoom), x, y, part.w.to_f64() / scale, part.h.to_f64() / scale))
 }
 
 /// Moves an overlaid view with the canvas, and lays its document out again when it no longer has what the window shows or looks different.
@@ -374,7 +432,7 @@ fn Pages.draw(mut p: Pages, i: u64) {
     let page = p.pages[i]
     let .Some(layer) = page.layer else { return }
     let .Some((_, part)) = page.drawn else { return }
-    if !page.is_shown || (p.is_fullscreen() && !page.is_fullscreen) { return }
+    if !page.is_shown || !page.place.is_visible && !page.is_fullscreen || (p.is_fullscreen() && !page.is_fullscreen) { return }
     let source = platform.Area { x: 0.0, y: 0.0, w: part.w.to_f64(), h: part.h.to_f64() }
     if page.is_fullscreen {
         p.draws.push(platform.Draw { layer, source, target: platform.Area { x: 0.0, y: 0.0, w: p.metrics.pixel_width.to_f64(), h: p.metrics.pixel_height.to_f64() } })
@@ -394,9 +452,32 @@ fn Pages.close_page(mut p: Pages, i: u64) needs { Native, platform.Sdl } {
     let page = p.pages.remove(i) ?? return
     if page.is_open { p.views.tell(.Close { page: page.number }) }
     if page.layer is .Some(layer) { p.spare.push(layer) }
+    p.fail_asks(page.id, "PAGE_CLOSED", "The element of the page is gone.")
     if p.focus == .Some(page.number) { p.focus = .None }
     if p.pressed == .Some(page.number) { p.pressed = .None }
     if p.under == .Some(page.number) { p.under = .None }
+}
+
+/// The view of a page is gone; the page stays.
+fn Pages.forget_view(mut p: Pages, i: u64) {
+    let number = p.pages[i].number
+    p.pages[i].is_open = false
+    p.pages[i].is_shown = false
+    p.pages[i].is_dead = false
+    p.pages[i].is_loaded = false
+    p.pages[i].is_playing = false
+    p.pages[i].is_fullscreen = false
+    p.pages[i].is_on_own_screen = false
+    p.pages[i].is_used = false
+    p.pages[i].held = 0
+    p.pages[i].want = .None
+    p.pages[i].is_saving = false
+    p.pages[i].sent = .None
+    p.pages[i].drawn = .None
+    p.pages[i].frame = .None
+    if p.focus == .Some(number) { p.focus = .None }
+    if p.pressed == .Some(number) { p.pressed = .None }
+    if p.under == .Some(number) { p.under = .None }
 }
 
 /// Ends the web views but keeps the pages, which open again when they are next in view.
@@ -404,17 +485,11 @@ fn Pages.stop(mut p: Pages) needs { Native, platform.Sdl } {
     p.is_open = false
     p.idle_since = .None
     std.mem.replace(mut p.views, Views.none()).close()
-    p.focus = .None
-    p.pressed = .None
-    p.under = .None
-    for page in mut p.pages {
-        page.is_open = false
-        page.is_shown = false
-        page.is_fullscreen = false
-        page.sent = .None
-        page.drawn = .None
-        page.frame = .None
-    }
+    for i in 0..p.pages.len() { p.forget_view(i) }
+    // What was only waiting goes to the new views.
+    let lost = [a.call for a in p.asked if a.is_sent]
+    p.asked.retain({ a => !a.is_sent })
+    for call in lost { p.replies.push((call, .Refused { code: "PAGE_CRASHED", why: "The web pages stopped before this one answered. They start again by themselves." })) }
 }
 
 fn Pages.give_up(mut p: Pages, reason: str) needs { Native, platform.Sdl } {
@@ -436,7 +511,7 @@ fn Pages.listen(mut p: Pages, mut app: platform.App, mut window: platform.Window
             }
         }
         let .Some(report) = move report else { break }
-        p.learn(mut app, mut window, move report)?
+        p.learn(mut app, mut window, move report, now)?
         if !p.is_open { return }
     }
     if is_alive { return }
@@ -449,12 +524,24 @@ fn Pages.listen(mut p: Pages, mut app: platform.App, mut window: platform.Window
     p.stop()
 }
 
-fn Pages.learn(mut p: Pages, mut app: platform.App, mut window: platform.Window, move report: Report) needs { Native, platform.Sdl } fails { platform.Error } {
+fn Pages.learn(mut p: Pages, mut app: platform.App, mut window: platform.Window, move report: Report, now: f64) needs { Native, platform.Sdl } fails { platform.Error } {
     match move report {
         .Ready => {}
         .Unusable { reason } => p.give_up(reason)
-        .Link { url } => p.requests.push(.OpenUrl(url))
+        .Link { page, url } => {
+            if p.find(page) is .Some(i) {
+                if p.pages[i].is_agents {
+                    if p.pages[i].links.len() < 16 { p.pages[i].links.push(url) }
+                    return
+                }
+            }
+            p.requests.push(.OpenUrl(url))
+        }
         .Copied { text, html } => {
+            // Not over what the person copied.
+            let .Some(number) = p.focus else { return }
+            let .Some(i) = p.find(number) else { return }
+            if p.pages[i].is_agents { return }
             let items: Vec<platform.ClipItem> = []
             if html != "" { items.push(platform.ClipItem { mime: "text/html", data: .Bytes(std.bytes.of_str(html)) }) }
             items.push(platform.ClipItem { mime: "text/plain", data: .Bytes(std.bytes.of_str(text)) })
@@ -469,8 +556,12 @@ fn Pages.learn(mut p: Pages, mut app: platform.App, mut window: platform.Window,
             let .Some(i) = p.find(page) else { return }
             if !is_on { p.requests.push(.Deactivate) }
             // macOS gives the page a screen of its own.
-            if std.os.target() is .MacOs { return }
+            if std.os.target() is .MacOs {
+                p.pages[i].is_on_own_screen = is_on
+                return p.end_fullscreen_asks(i, now)
+            }
             p.pages[i].is_fullscreen = is_on
+            p.end_fullscreen_asks(i, now)
             // The next picture must be made for the other shape.
             p.pages[i].sent = .None
         }
@@ -481,19 +572,14 @@ fn Pages.learn(mut p: Pages, mut app: platform.App, mut window: platform.Window,
             p.focus_page(.None)
             p.requests.push(.Deactivate)
         }
-        .Menu { page, is_on } => { if p.find(page) is .Some(i) { p.pages[i].has_menu = is_on } }
         .Crashed { page } => {
             let .Some(i) = p.find(page) else { return }
             p.views.tell(.Close { page })
-            p.pages[i].is_open = false
-            p.pages[i].is_shown = false
+            p.forget_view(i)
             p.pages[i].is_dead = true
-            p.pages[i].is_fullscreen = false
-            p.pages[i].sent = .None
-            p.pages[i].drawn = .None
-            p.pages[i].frame = .None
-            if p.focus == .Some(page) { p.focus = .None }
+            p.fail_asks(p.pages[i].id.clone(), "PAGE_CRASHED", "The page crashed. Use the operation restart to load it again.")
         }
+        other => p.learn_answer(move other, now)
     }
 }
 

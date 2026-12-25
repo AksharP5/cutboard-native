@@ -13,7 +13,7 @@ Cutboard is a port of Excalidraw at the commit pinned in `upstream/excalidraw` (
 
 ## Left out
 
-- Everything that needs a server: live collaboration, share links, Excalidraw+, AI, publishing a library.
+- Everything that needs a server: live collaboration, share links, Excalidraw+, AI, publishing a library. "Convert to code" on an AI frame is here: the agent of the person writes the page, and can be stopped with a button that upstream doesn't have.
 - What only makes sense for a page that embeds Excalidraw: its React props, custom tools and slots.
 
 ## Not checked yet
@@ -21,6 +21,8 @@ Cutboard is a port of Excalidraw at the commit pinned in `upstream/excalidraw` (
 - Windows and macOS have had much less use than Linux: see [Windows and macOS](#windows-and-macos).
 - Screen readers. The interface keeps a list of its controls with their names and roles, but no system can read it yet.
 - Real pens, tablets and touchscreens. Their input is tested with recorded events only.
+- Uploads to and downloads from a web page in a drawing with WebKit's own sandbox on. They were tried on a Linux where the sandbox can't start.
+- `playing` of `browser_audio` with a page that makes a sound: the computer it was tried on has no sound output.
 
 ## Windows and macOS
 
@@ -32,6 +34,8 @@ CI installs each build on Windows Server 2025 and macOS 15 and uses it there wit
 Known to differ on macOS: after Cmd+Shift+G, "Go to folder", in a panel for files, Enter doesn't press Save or Open. Click it. TextEdit's panel does take Enter then, so this is about how SDL shows the panel.
 
 Known to differ on Windows: the first press ever in a web page of a drawing may not give it the keyboard. Press again. It comes from WebView2 setting up its new profile and doesn't happen after that.
+
+On macOS and Windows an agent can `inspect` an embedded page, `restart` it, show it `fullscreen` and make pages silent. `pointer`, `key`, `scroll`, `ime`, `screenshot` and `choose` answer `NOT_SUPPORTED`: the system's web views take input only through the window, where it would move the person's focus. These builds have only been compiled with this, not used.
 
 Not tried:
 
@@ -73,6 +77,7 @@ The recorded suites in `app/editor/fixtures` compare the headless Blood editor w
 - Left out: scroll bars, collaboration, custom tools and the props of a host page, `goToCollaborator`, `createContainerFromText`, `elementStats`, and the experimental `COMPLEX_BINDINGS`.
 - Hand-drawn fill lines that stick out of a shape are drawn whole. Upstream's canvas cuts them off 20 pixels from the shape, at the edge of the bitmap it keeps for each element. Its exports don't.
 - While a pen stroke is drawn on a screen with a scale of 2, up to 11 pixels where its pieces meet were off by as much as 24 of 255 levels, until the next full repaint.
+- A colour field in a web page does nothing when a person clicks it on Linux. An agent can set it. Upstream's browser opens its own colour picker.
 - Whoever types within about 60 ms of clicking into a web page in a drawing can lose the first letter.
 
 ## Numbers: the last digit

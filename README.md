@@ -67,6 +67,37 @@ For MCP, add a server to your client that runs over stdio. Use absolute paths:
 
 Its tools are the same commands. `export_file` with `"format":"png"` and no path returns a picture, so an agent can see what it drew.
 
+### Web pages in a drawing
+
+An agent can use a page that is embedded in the drawing, while you go on drawing: your mouse, your keyboard and your undo steps are left alone. Pages only run in a window, so the drawing has to be open in one.
+
+```sh
+cutboard --file plan.excalidraw get_embeds
+cutboard --file plan.excalidraw embed_browser '{"id":"ID","operation":"inspect"}'
+cutboard --file plan.excalidraw embed_browser '{"id":"ID","operation":"pointer","input":{"x":120,"y":80}}'
+cutboard --file plan.excalidraw embed_browser '{"id":"ID","operation":"ime","input":{"action":"commit","text":"Hello"}}'
+cutboard --file plan.excalidraw embed_browser '{"id":"ID","operation":"key","input":{"key":"Enter"}}'
+cutboard --file plan.excalidraw embed_browser '{"id":"ID","operation":"screenshot","input":{"path":"page.png"}}'
+```
+
+- `inspect` answers with the address, the title, the text and everything that can be clicked, each with its position. `screenshot` without a path returns a picture over MCP.
+- `scroll` turns the wheel, `restart` loads the page again, and `fullscreen` shows it to you on the whole window.
+- When a page opens a list, a file field, a colour field or a download, the answer says so in `asks`, and `choose` answers it: `{"index":2}`, `{"paths":["notes.txt"]}`, `{"color":"#ff8800"}` or `{"path":"report.csv"}`.
+- A link that wants a new window opens nothing. It comes back in `links`.
+- `set_active_embed` hands a page to you, as your own click on its middle does. `browser_audio` makes all pages silent or not.
+
+On macOS and Windows an agent can only `inspect`, `restart` and show a page `fullscreen`.
+
+### A page made from a sketch
+
+An agent can turn what is inside an AI frame into a page. It writes the HTML itself, and no other service is called. `cutboard rpc` or MCP keeps the job open between the calls:
+
+1. `generation_begin` with a `frameId` starts a job, or `select_magicframe_tool` puts a frame around your selection and starts one. The answer has the elements of the sketch.
+2. `generation_partial` sends the HTML so far. The window shows it while it grows.
+3. `generation_finish` with `{"status":"done","html":"…"}` puts the page into the drawing, where you can use it. `generation_cancel` stops.
+
+You can ask for one yourself: select an AI frame and press the wand beside it. The job waits in `get_generations` until an agent takes it over with `generation_claim`. The cross beside the page stops it.
+
 ## Contributing
 
 [CONTRIBUTING.md](CONTRIBUTING.md) says how to report a bug and change the code. [Architecture](docs/architecture.md) explains how the program is put together. Report security problems [privately](SECURITY.md).

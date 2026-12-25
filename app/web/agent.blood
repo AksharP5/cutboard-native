@@ -1,0 +1,392 @@
+/// What an agent does with a page: input, a look at it, a picture. The person's pointer, keyboard and clipboard stay out of it, and the page needs neither to be active nor in view.
+namespace web
+
+@derive(Copy, Eq, Show)
+pub enum Phase {
+    Down
+    Move
+    Up
+    /// Down and up.
+    Press
+}
+
+/// Positions are CSS pixels of the page itself, from its top left corner.
+@derive(Eq, Show)
+pub enum Ask {
+    Point { phase: Phase, x: f64, y: f64, button: platform.Button, clicks: u32, mods: platform.Mods }
+    /// `KeyboardEvent.key`
+    Key { phase: Phase, key: str, mods: platform.Mods }
+    Scroll { x: f64, y: f64, dx: f64, dy: f64, mods: platform.Mods }
+    /// What an input method has so far. Empty text ends it. `cursor` counts characters.
+    Compose { text: str, cursor: u32 }
+    Commit { text: str }
+    Inspect
+    Shoot
+    Fullscreen { is_on: bool }
+    /// Loads the page again, also after a crash.
+    Restart
+    /// Answers what the page has open.
+    Choose(Choice)
+}
+
+/// What came of an `Ask`.
+pub enum Reply {
+    /// A JSON object.
+    Done(std.json.Value)
+    /// A PNG with one pixel for each CSS pixel of the page.
+    Picture { width: u32, height: u32, png: Vec<u8> }
+    Refused { code: str, why: str }
+}
+
+/// Two clicks further apart than this are two clicks, not a double one: GTK's 400 ms and some.
+priv const CLICK_MS: f64 = 500.0
+/// How long a call may take.
+priv const PATIENCE_MS: f64 = 30_000.0
+/// How long a page stays as an agent needs it after a call: shown whole, focused, and with what it has open.
+priv const USE_MS: f64 = 60_000.0
+/// A page may ask for a file, or give one, only this long after input.
+priv const GESTURE_MS: f64 = 5_000.0
+
+struct Asked { call: u32, id: str, ask: Ask, until: f64, is_sent: bool = false }
+
+/// Asks something of the page of element `id`. The reply comes later, with this number.
+pub fn Pages.ask(mut p: Pages, id: str, move ask: Ask, now: f64) -> u32 needs { Native, platform.Sdl } {
+    p.calls += 1
+    if ask is .Restart {
+        p.trouble = .None
+        p.died_at = std.f64.NEG_INFINITY
+        if p.pages.find_index({ page => page.id == id }) is .Some(i) {
+            p.fail_asks(p.pages[i].id.clone(), "PAGE_CLOSED", "The page was started again before it answered.")
+            if p.pages[i].is_open { p.views.tell(.Close { page: p.pages[i].number }) }
+            p.forget_view(i)
+        }
+    }
+    p.asked.push(Asked { call: p.calls, id: id.clone(), ask: move ask, until: now + PATIENCE_MS })
+    p.calls
+}
+
+/// The replies since the last call.
+pub fn Pages.take_replies(mut p: Pages) -> Vec<(u32, Reply)> { std.mem.replace(mut p.replies, []) }
+
+/// The elements whose pages are open.
+pub fn Pages.open_ids(p: Pages) -> Vec<str> { [page.id.clone() for page in p.pages if page.is_open] }
+
+/// Whether the pages may make a sound, and which of them do, if the system says so.
+pub fn Pages.sound(p: Pages) -> (bool, Option<Vec<str>>) { (p.options.muted, if are_overlaid() { .None } else { .Some([page.id.clone() for page in p.pages if page.is_playing]) }) }
+
+pub fn Pages.mute(mut p: Pages, is_muted: bool) needs { Native, platform.Sdl } {
+    p.options.muted = is_muted
+    if p.is_open { p.views.tell(.Mute { is_muted }) }
+}
+
+/// What the person chose for `Request.PickFiles` or `Request.PickPath` of this page.
+pub fn Pages.choose(mut p: Pages, page: u32, move choice: Choice) needs { Native, platform.Sdl } { if p.find(page).is_some() { p.views.tell(.Choose { page, choice }) } }
+
+/// Sends a page what was written of it since.
+fn Pages.stream(mut p: Pages, i: u64) needs { Native, platform.Sdl } {
+    if !p.pages[i].is_loaded || !p.pages[i].content.is_generating { return }
+    let .Some(k) = p.drafts.find_index({ d => d.id == p.pages[i].id }) else { return }
+    if p.drafts[k].html.len() <= p.pages[i].streamed { return }
+    p.pages[i].streamed = p.drafts[k].html.len()
+    p.run(i, partial_script(p.drafts[k].html))
+}
+
+fn Pages.is_asked(p: Pages, id: str) -> bool { p.asked.any({ a => a.id == id }) }
+
+/// Whether an agent is using the page of an element now.
+fn Pages.is_in_use(p: Pages, id: str, now: f64) -> bool {
+    if p.is_asked(id) { return true }
+    if (p.pages.find_index({ page => page.id == id })) is .Some(i) { now < p.pages[i].used_until } else { false }
+}
+
+/// Follows whether an agent uses the page.
+fn Pages.follow_use(mut p: Pages, i: u64, now: f64) needs { Native, platform.Sdl } {
+    let is_used = p.is_in_use(p.pages[i].id, now)
+    if is_used == p.pages[i].is_used { return }
+    p.pages[i].is_used = is_used
+    let page = p.pages[i].number
+    if !is_used {
+        if p.pages[i].is_agents { p.drop_want(i) }
+        p.let_go(i)
+        if p.under != .Some(page) { p.input(page, .Leave) }
+        p.pages[i].is_agents = false
+    }
+    p.views.tell(.Use { page, is_on: is_used })
+}
+
+/// Lets go of the buttons an agent left pressed.
+priv fn Pages.let_go(mut p: Pages, i: u64) needs { Native, platform.Sdl } {
+    let page = p.pages[i].number
+    for button in 1u32..4 {
+        let bit = button_bit(button)
+        if p.pages[i].held & bit != 0 { p.input(page, .Release { x: -1.0, y: -1.0, button, state: bit }) }
+    }
+    p.pages[i].held = 0
+}
+
+/// Gives up what the page has open.
+priv fn Pages.drop_want(mut p: Pages, i: u64) needs { Native, platform.Sdl } {
+    if p.pages[i].want.is_none() { return }
+    p.pages[i].want = .None
+    p.views.tell(.Choose { page: p.pages[i].number, choice: .Nothing })
+}
+
+fn Pages.reply(mut p: Pages, call: u32, move reply: Reply, now: f64) {
+    let .Some(k) = p.asked.find_index({ a => a.call == call }) else { return }
+    let asked = p.asked.remove(k) ?? return
+    if p.pages.find_index({ page => page.id == asked.id }) is .Some(i) { p.pages[i].used_until = now + USE_MS }
+    p.replies.push((call, move reply))
+}
+
+/// Refuses everything asked of the page of element `id`.
+fn Pages.fail_asks(mut p: Pages, id: str, code: str, why: str) {
+    let calls = [a.call for a in p.asked if a.id == id]
+    p.asked.retain({ a => a.id != id })
+    for call in calls { p.replies.push((call, refusal(code, why))) }
+}
+
+priv fn refusal(code: str, why: str) -> Reply { .Refused { code: code.clone(), why: why.clone() } }
+
+/// Hands on what was asked, one thing at a time for each page and in order.
+fn Pages.serve_asks(mut p: Pages, now: f64) needs { Native, platform.Sdl } {
+    for page in mut p.pages { if page.clicked_at is .Some(at) { if now >= at + CLICK_MS { page.clicked_at = .None } } }
+    let busy: Vec<str> = []
+    let calls = [a.call for a in p.asked]
+    for call in calls {
+        let .Some(k) = p.asked.find_index({ a => a.call == call }) else { continue }
+        let id = p.asked[k].id.clone()
+        if now >= p.asked[k].until {
+            p.reply(call, refusal("BROWSER_TIMEOUT", if p.asked[k].is_sent { "The page didn't answer in time. If it hangs, use the operation restart." } else { "The page didn't load in time." }), now)
+            continue
+        }
+        if busy.contains(id) { continue }
+        busy.push(id.clone())
+        if p.asked[k].is_sent { continue }
+        if p.trouble is .Some(why) {
+            p.reply(call, refusal("BROWSER_HOST_UNAVAILABLE", why), now)
+            continue
+        }
+        let .Some(i) = p.pages.find_index({ page => page.id == id }) else {
+            p.reply(call, refusal("NO_PAGE", "This element shows no web page: its link is not one that may be embedded."), now)
+            continue
+        }
+        if p.pages[i].is_dead {
+            p.reply(call, refusal("PAGE_CRASHED", "The page crashed. Use the operation restart to load it again."), now)
+            continue
+        }
+        if !p.is_laid_out(i) || p.asked[k].ask is .Point { phase: .Down | .Press, .. } && p.pages[i].clicked_at.is_some() { continue }
+        p.asked[k].is_sent = true
+        p.begin(i, call, p.asked[k].ask.clone(), now)
+    }
+}
+
+/// Whether the page is loaded and rendered as an agent needs it.
+priv fn Pages.is_laid_out(p: Pages, i: u64) -> bool {
+    let page = p.pages[i]
+    if !page.is_open || !page.is_loaded { return false }
+    if are_overlaid() { return true }
+    let .Some((turn, _)) = page.drawn else { return false }
+    let .Some(sent) = page.sent else { return false }
+    turn == page.turn && (page.is_fullscreen || sent.is_whole(page.place))
+}
+
+/// The size of the page in its own CSS pixels. Upstream's padding only makes it narrower: what it adds in height sticks out of the element above and below.
+priv fn Pages.page_size(p: Pages, i: u64) -> geo.Point {
+    if p.pages[i].is_fullscreen { return geo.pt(p.metrics.width, p.metrics.height) }
+    let place = p.pages[i].place
+    let k = viewport_scale(p.pages[i].content.is_video, place.zoom)
+    geo.pt((place.width - place.padding * 2.0) * k, place.height * k)
+}
+
+/// A point of the page in the device pixels of its view.
+priv fn Pages.from_page(p: Pages, i: u64, x: f64, y: f64) -> geo.Point {
+    let density = p.metrics.scale
+    if p.pages[i].is_fullscreen { return geo.pt(x * density, y * density) }
+    let .Some(r) = p.pages[i].sent else { return geo.pt(0.0, 0.0) }
+    let place = p.pages[i].place
+    let k = viewport_scale(p.pages[i].content.is_video, place.zoom)
+    geo.pt((place.padding + x / k) * r.scale + r.phase_x - r.x.to_f64(), y / k * r.scale + r.phase_y - r.y.to_f64())
+}
+
+/// The bit of `GdkModifierType` for GDK's number of a button.
+priv fn button_bit(button: u32) -> u32 { 128u32 << button }
+
+priv fn Pages.begin(mut p: Pages, i: u64, call: u32, move ask: Ask, now: f64) needs { Native, platform.Sdl } {
+    let page = p.pages[i].number
+    let is_input = ask is .Point { .. } | .Key { .. } | .Scroll { .. } | .Compose { .. } | .Commit { .. }
+    if are_overlaid() && !(ask is .Fullscreen { .. } | .Restart | .Inspect) {
+        let system = if std.os.target() is .MacOs { "macOS" } else { "Windows" }
+        return p.reply(call, refusal("NOT_SUPPORTED", "On $system an agent can inspect a page, restart it and show it fullscreen, but not send it input or take its picture."), now)
+    }
+    if is_input {
+        if p.pages[i].content.is_generating { return p.reply(call, refusal("NOT_INTERACTIVE", "The page is still being written and takes no input yet."), now) }
+        p.pages[i].is_agents = true
+        p.pages[i].acted_at = now
+    }
+    let size = p.page_size(i)
+    let at: Option<geo.Point> = match ask {
+        .Point { x, y, .. } => .Some(geo.pt(x, y))
+        .Scroll { x, y, .. } => .Some(geo.pt(x, y))
+        _ => .None
+    }
+    if at is .Some(geo.Point { x, y }) {
+        if p.pages[i].held == 0 && (x < 0.0 || y < 0.0 || x >= size.x || y >= size.y) {
+            return p.reply(call, refusal("INVALID_PARAMS", "x and y must be inside the page, which is ${size.x.floor().to_u64()} by ${size.y.floor().to_u64()}."), now)
+        }
+    }
+    let events: u32 = 1
+    match move ask {
+        .Point { phase, x, y, button, clicks, mods } => {
+            let at = p.from_page(i, x, y)
+            let number = button_number(button)
+            let state = modifier_state(mods)
+            p.input(page, .Move { x: at.x, y: at.y, state: state | p.pages[i].held })
+            let times = if phase is .Press { clicks } else { 1u32 }
+            if phase is .Down | .Press {
+                for k in 0..times {
+                    p.input(page, .Press { x: at.x, y: at.y, button: number, state: state | p.pages[i].held })
+                    p.pages[i].held |= button_bit(number)
+                    if k + 1 < times { p.input(page, .Release { x: at.x, y: at.y, button: number, state: state | p.pages[i].held }) }
+                    events += 2
+                }
+            }
+            if phase is .Up | .Press {
+                p.pages[i].clicked_at = .Some(now)
+                p.input(page, .Release { x: at.x, y: at.y, button: number, state: state | p.pages[i].held })
+                p.pages[i].held &= 0xffff_ffff ^ button_bit(number)
+                events += 1
+            }
+        }
+        .Key { phase, key, mods } => {
+            let symbol = keyval_of(key)
+            let keycode = keycode_of(code_of(key))
+            for is_down in [true, false] {
+                if is_down && phase is .Up || !is_down && phase is .Down { continue }
+                p.input(page, .Key { is_down, symbol, keycode, state: modifier_state(mods) })
+                events += 1
+            }
+        }
+        .Scroll { x, y, dx, dy, mods } => {
+            let at = p.from_page(i, x, y)
+            p.input(page, .Move { x: at.x, y: at.y, state: modifier_state(mods) })
+            p.input(page, .Scroll { x: at.x, y: at.y, dx, dy, state: modifier_state(mods) })
+            events = 3
+        }
+        .Compose { text, cursor } => p.input(page, .Compose { text, cursor })
+        .Commit { text } => {
+            p.input(page, .Compose { text: "", cursor: 0 })
+            p.input(page, .Commit { text })
+            events = 2
+        }
+        .Inspect => return p.run(i, "cutboard.inspect($call)")
+        .Shoot => {
+            let from = p.from_page(i, 0.0, 0.0)
+            let to = p.from_page(i, size.x, size.y)
+            return p.views.tell(.Shoot { page, call, x: from.x, y: from.y, width: to.x - from.x, height: to.y - from.y, out_width: size.x.round().max(1.0).to_u32(), out_height: size.y.round().max(1.0).to_u32() })
+        }
+        .Fullscreen { is_on } => {
+            if is_on == (p.pages[i].is_fullscreen || p.pages[i].is_on_own_screen) { return p.reply(call, .Done(fullscreen_state(is_on)), now) }
+            if p.pages[i].content.is_generating { return p.reply(call, refusal("NOT_INTERACTIVE", "The page is still being written."), now) }
+            if is_on { return p.run(i, "cutboard.fullscreen()") }
+            return p.views.tell(.LeaveFullscreen { page })
+        }
+        .Restart => return p.reply(call, .Done(std.json.object().finish()), now)
+        .Choose(choice) => {
+            let .Some(want) = p.pages[i].want.clone() else { return p.reply(call, refusal("NOTHING_OPEN", "The page has nothing open to choose from."), now) }
+            if !want.takes(choice) { return p.reply(call, refusal("INVALID_PARAMS", want.expects()), now) }
+            p.pages[i].want = .None
+            p.pages[i].acted_at = now
+            p.pages[i].is_saving = choice is .Path(_)
+            p.views.tell(.Choose { page, choice: move choice })
+            // `Report.Saved` ends this one.
+            if p.pages[i].is_saving { return }
+            events = 2
+        }
+    }
+    p.run(i, "cutboard.settle($call,$events)")
+}
+
+/// The page went fullscreen or back, or refused to.
+fn Pages.end_fullscreen_asks(mut p: Pages, i: u64, now: f64) {
+    let is_now = p.pages[i].is_fullscreen || p.pages[i].is_on_own_screen
+    let .Some(k) = p.asked.find_index({ a => a.is_sent && a.id == p.pages[i].id && a.ask is .Fullscreen { .. } }) else { return }
+    let is_done = if p.asked[k].ask is .Fullscreen { is_on } { is_on == is_now } else { false }
+    p.reply(p.asked[k].call, if is_done { .Done(fullscreen_state(is_now)) } else { refusal("FULLSCREEN_REFUSED", "The page can't be shown fullscreen now.") }, now)
+}
+
+priv fn fullscreen_state(is_on: bool) -> std.json.Value {
+    let out = std.json.object()
+    out.push("fullscreen", .Bool(is_on))
+    (move out).finish()
+}
+
+/// `KeyboardEvent.code` of the key that types `key` on a US keyboard.
+priv fn code_of(key: str) -> str {
+    if key.len() == 1 {
+        let c = key.byte(0)
+        if c >= 97 && c <= 122 || c >= 65 && c <= 90 { return "Key${std.text.upper(key)}" }
+        if c >= 48 && c <= 57 { return "Digit$key" }
+        for (keys, code) in [
+            (" ", "Space"), ("-_", "Minus"), ("=+", "Equal"), ("[{", "BracketLeft"), ("]}", "BracketRight"), (";:", "Semicolon"), ("'\"", "Quote"), ("`~", "Backquote"), ("\\|", "Backslash"), (",<", "Comma"), (".>", "Period"), ("/?", "Slash")
+            ("!", "Digit1"), ("@", "Digit2"), ("#", "Digit3"), ("$", "Digit4"), ("%", "Digit5"), ("^", "Digit6"), ("&", "Digit7"), ("*", "Digit8"), ("(", "Digit9"), (")", "Digit0")
+        ] { if keys.contains(key) { return code.clone() } }
+    }
+    match key {
+        "Shift" | "Control" | "Alt" | "Meta" => "${key}Left"
+        _ => key.clone()
+    }
+}
+
+/// What the page says about itself, with what it has open and the links it wanted to open since the last reply.
+priv fn Pages.about(mut p: Pages, i: u64, move said: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    if said is .Object { keys, values } { for k in 0..keys.len() { out.push(keys[k], values[k].clone()) } }
+    let links = std.mem.replace(mut p.pages[i].links, [])
+    if !links.is_empty() { out.push("links", json_list([std.json.Value.Str(l.clone()) for l in links])) }
+    if p.pages[i].want is .Some(want) { out.push("asks", want.json()) }
+    (move out).finish()
+}
+
+/// What an ask led to.
+fn Pages.learn_answer(mut p: Pages, move report: Report, now: f64) needs { Native, platform.Sdl } {
+    match move report {
+        .Answer { page, call, text } => {
+            let .Some(i) = p.find(page) else { return }
+            let said = std.json.Value.parse(text) catch { _ => std.json.Value.Null }
+            if p.asked.any({ a => a.call == call }) {
+                let about = p.about(i, move said)
+                p.reply(call, .Done(move about), now)
+            }
+        }
+        .Shot { call, width, height, png, .. } => p.reply(call, if png.is_empty() { refusal("NO_PICTURE", "The page has no picture yet. Try again.") } else { .Picture { width, height, png } }, now)
+        .Loaded { page } => { if p.find(page) is .Some(i) { p.pages[i].is_loaded = true } }
+        .Playing { page, is_on } => { if p.find(page) is .Some(i) { p.pages[i].is_playing = is_on } }
+        .Wants { page, want } => p.learn_want(page, move want, now)
+        .Saved { page, path, error } => {
+            let .Some(i) = p.find(page) else { return }
+            if p.pages[i].is_saving {
+                p.pages[i].is_saving = false
+                let .Some(k) = p.asked.find_index({ a => a.id == p.pages[i].id && a.is_sent }) else { return }
+                let out = std.json.object()
+                out.push("path", .Str(path))
+                p.reply(p.asked[k].call, if error == "" { .Done((move out).finish()) } else { refusal("DOWNLOAD_FAILED", error) }, now)
+            } else if error != "" { p.requests.push(.Notice(error)) }
+        }
+        _ => {}
+    }
+}
+
+/// A page has something open. An agent answers what it brought about itself; everything else is the person's.
+priv fn Pages.learn_want(mut p: Pages, page: u32, move want: Option<Want>, now: f64) needs { Native, platform.Sdl } {
+    let .Some(i) = p.find(page) else { return }
+    p.pages[i].want = want.clone()
+    let .Some(open) = move want else { return }
+    let is_wanted = now - p.pages[i].acted_at < GESTURE_MS
+    if open is .Menu { .. } || is_wanted && p.pages[i].is_agents { return }
+    match open {
+        .Files { many, types } if is_wanted => p.requests.push(.PickFiles { page, many, types })
+        .Save { name, .. } if is_wanted => p.requests.push(.PickPath { page, name })
+        _ => return p.drop_want(i)
+    }
+    p.pages[i].want = .None
+}

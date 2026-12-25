@@ -179,6 +179,10 @@ priv fn Overlay.obey(mut o: Overlay, order: Order) needs { Native, Library, MacH
                 _ => {}
             }
         }
+        .Mute { is_muted } => {
+            o.muted = is_muted
+            for l in o.leaves { if l.view != 0 { if is_mac { mac_mute(l.view, is_muted) } else { win_mute(l.view, is_muted) } } }
+        }
         .LeaveFullscreen { page } => {
             let .Some(i) = o.find(page) else { return }
             o.run(i, "cutboard.leaveFullscreen()")
@@ -216,10 +220,12 @@ priv fn Overlay.hear(mut o: Overlay, move call: Call) needs { Native, Library, M
                 o.leaves[i].is_ready = true
                 for script in std.mem.replace(mut o.leaves[i].waiting, []) { o.run(i, script) }
             }
+            if words == "loaded" { o.reports.push(.Loaded { page: o.leaves[i].page }) }
+            if answer_in(words) is .Some((call, text)) { o.reports.push(.Answer { page: o.leaves[i].page, call, text }) }
             if words == "fullscreen 0" || words == "fullscreen 1" { o.reports.push(.Fullscreen { page: o.leaves[i].page, is_on: words == "fullscreen 1" }) }
         }
         .Crashed(key) => { if (o.leaves.find_index({ l => l.key == key })) is .Some(i) { o.reports.push(.Crashed { page: o.leaves[i].page }) } }
-        .Link(url) => o.reports.push(.Link { url })
+        .Link(url) => o.reports.push(.Link { page: 0, url })
         .Pressed(key) => { if (o.leaves.find_index({ l => l.key == key })) is .Some(i) { o.reports.push(.Pressed { page: o.leaves[i].page }) } }
         .Escaped(key) => { if (o.leaves.find_index({ l => l.key == key })) is .Some(i) { o.reports.push(.Escaped { page: o.leaves[i].page }) } }
         .Made { key, object } => o.win_made(key, object)

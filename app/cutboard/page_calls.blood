@@ -1,0 +1,80 @@
+/// What agents want of the web pages in the drawing: `service` checks their calls, `web` carries them out, and the answer goes back once the page has given one.
+namespace cutboard
+
+/// Passes on the calls that have arrived.
+fn Desk.take_page_calls(mut d: Desk, door: service.Door) needs { platform.Sdl, web.Native } {
+    for call in move std.mem.take(mut d.host.page_calls) {
+        if call.method == "browser_audio" {
+            if flag_in(call.params, "muted") is .Some(is_muted) { d.pages.mute(is_muted) }
+            let (is_muted, playing) = d.pages.sound()
+            let out = service.Fields {}
+            out.set_flag("muted", is_muted)
+            if playing is .Some(ids) { out.set("playing", std.json.Value.parse(std.json.encode(ids)) catch { _ => std.json.Value.Null }) }
+            d.host.answer_page(door, call.client, call.id, .Ok((move out).finish()))
+            continue
+        }
+        let input = if call.params.get_view("input") is .Some(v) { v.to_owned() } else { std.json.Value.Null }
+        let number = d.pages.ask(word_in(call.params, "id"), ask_of(word_in(call.params, "operation"), input), d.time.now())
+        d.page_calls.push((number, move call))
+    }
+}
+
+/// Answers the calls whose pages have replied.
+fn Desk.answer_page_calls(mut d: Desk, door: service.Door) needs { std.sys.Fs, platform.Sdl, web.Native } {
+    for (number, reply) in move d.pages.take_replies() {
+        let .Some(at) = d.page_calls.find_index({ c => c.0 == number }) else { continue }
+        let (_, call) = d.page_calls.remove(at) ?? continue
+        let result: std.Result<std.json.Value, service.Failure> = match move reply {
+            .Done(value) => .Ok(value)
+            .Picture { width, height, png } => {
+                let path: Option<str> = if call.params.get_view("input") is .Some(input) { if input.get_view("path") is .Some(p) { p.as_str() } else { .None } } else { .None }
+                try d.host.page_picture(path, width, height, png)
+            }
+            .Refused { code, why } => .Err(service.Failure { code, message: why })
+        }
+        d.host.answer_page(door, call.client, call.id, move result)
+    }
+}
+
+priv fn word_in(v: std.json.Value, name: str) -> str { if v.get_view(name) is .Some(x) { x.as_str() ?? "" } else { "" } }
+priv fn number_in(v: std.json.Value, name: str) -> f64 { if v.get_view(name) is .Some(x) { x.as_f64() ?? 0.0 } else { 0.0 } }
+priv fn flag_in(v: std.json.Value, name: str) -> Option<bool> { if v.get_view(name) is .Some(x) { x.as_bool() } else { .None } }
+
+/// The parameters of `embed_browser`, which were checked against their schema.
+priv fn ask_of(operation: str, input: std.json.Value) -> web.Ask {
+    let mods = platform.Mods { shift: flag_in(input, "shift") ?? false, ctrl: flag_in(input, "ctrl") ?? false, alt: flag_in(input, "alt") ?? false, meta: flag_in(input, "meta") ?? false }
+    let phase: web.Phase = match word_in(input, "phase") {
+        "down" => .Down
+        "move" => .Move
+        "up" => .Up
+        _ => .Press
+    }
+    let x = number_in(input, "x")
+    let y = number_in(input, "y")
+    match operation {
+        "pointer" => .Point {
+            phase, x, y, clicks: std.num.max(number_in(input, "clickCount"), 1.0).to_u32(), mods
+            button: match word_in(input, "button") { "middle" => .Middle, "right" => .Right, _ => .Left }
+        }
+        "key" => .Key { phase, key: word_in(input, "key"), mods }
+        "scroll" => .Scroll { x, y, dx: number_in(input, "deltaX"), dy: number_in(input, "deltaY"), mods }
+        "ime" => match word_in(input, "action") {
+            "commit" => .Commit { text: word_in(input, "text") }
+            "preedit" => .Compose { text: word_in(input, "text"), cursor: number_in(input, "cursor").to_u32() }
+            _ => .Compose { text: "", cursor: 0 }
+        }
+        "screenshot" => .Shoot
+        "fullscreen" => .Fullscreen { is_on: flag_in(input, "enabled") ?? false }
+        "restart" => .Restart
+        "choose" => .Choose(choice_of(input))
+        _ => .Inspect
+    }
+}
+
+priv fn choice_of(input: std.json.Value) -> web.Choice {
+    if input.get_view("index").is_some() { return .Item(number_in(input, "index").to_u32()) }
+    if input.get_view("color").is_some() { return .Color(word_in(input, "color")) }
+    if input.get_view("path").is_some() { return .Path(word_in(input, "path")) }
+    let .Some(paths) = input.get_view("paths") else { return .Nothing }
+    .Files([if paths.at_view(i) is .Some(p) { p.as_str() ?? "" } else { "" } for i in 0..paths.len()])
+}

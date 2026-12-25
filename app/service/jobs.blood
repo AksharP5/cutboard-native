@@ -129,6 +129,24 @@ fn Session.begin_job(mut s: Session, mut e: editor.Editor, client: u64, frame: s
     s.jobs.push(move job)
 }
 
+/// The window as the owner of a job: it waits for an agent to take it over with `generation_claim`.
+priv const PERSON: u64 = 0
+
+/// The person asks for the page of a frame.
+pub fn Session.make_page(mut s: Session, mut e: editor.Editor, frame: str, now: f64) fails { Failure } {
+    let unread = std.json.Writer.new()
+    unread.begin_object()
+    s.begin_job(mut e, PERSON, frame, now, mut unread)?
+}
+
+/// The person stops the page of an iframe, whoever writes it.
+pub fn Session.stop_page(mut s: Session, mut e: editor.Editor, iframe: str, now: f64) {
+    let at = s.jobs.find_index({ job => job.iframe == iframe }) ?? return
+    let job = s.jobs.remove(at) ?? return
+    if job_target(e, job) is .Some(i) { set_generation_data(mut e, i, .Some(interrupted_data())) }
+    s.settle(mut e, now)
+}
+
 priv fn magic_children(e: editor.Editor, frame: model.Element) -> Vec<u64> {
     let inside = shape.get_elements_overlapping_frame(e.scene, live_positions(e), frame)
     inside.retain({ k => !(e.scene.elements[k].ty is .MagicFrame) })

@@ -146,7 +146,7 @@ describe.skipIf(!binary)("the program", () => {
     }
     expect((await at.run(["help"])).stdout).toStartWith("Usage: cutboard");
     expect(JSON.parse((await at.run(["help", "create"])).stdout)).toMatchObject({ name: "create_elements", inputSchema: { type: "object" } });
-    expect(JSON.parse((await at.run(["commands"])).stdout).commands.length).toBeGreaterThan(100);
+    expect(JSON.parse((await at.run(["commands"])).stdout).commands.length).toBe(99);
   }, 60_000);
 
   test("one drawing for the command line, MCP and the socket", async () => {
@@ -255,7 +255,7 @@ describe.skipIf(!binary)("the program", () => {
     greedy.socket.resume();
     let last = await greedy.read();
     while (last.id !== 499) last = await greedy.read();
-    expect(last.result.commands.length).toBeGreaterThan(100);
+    expect(last.result.commands.length).toBe(99);
   }, 60_000);
 
   test("the socket is private and answers nonsense with an error", async () => {
@@ -434,5 +434,43 @@ describe.skipIf(!binary)("the program", () => {
     await client.callTool({ name: "create_elements", arguments: { elements: [box("agent")] } });
     const wire = await dial(window.address.slice("unix:".length));
     expect((await wire.ask("get_scene")).result.elements.map((element: Reply) => element.id)).toEqual(["agent"]);
+  });
+
+  test("calls about web pages are checked and given to the window, and refused without one", async () => {
+    const at = await home();
+    const client = new Client({ name: "test", version: "1" });
+    cleanups.push(() => client.close());
+    await client.connect(new StdioClientTransport({ command: binary, args: ["--file", at.file, "mcp"], cwd: at.directory, env: at.env }));
+    const said = async (name: string, args: Reply = {}) => {
+      const answer = await client.callTool({ name, arguments: args });
+      return answer.isError ? (answer.content as { text: string }[])[0]!.text : answer.structuredContent as Reply;
+    };
+    const [page] = (await at.ask("create_elements", { elements: [{ type: "embeddable", x: 0, y: 0, width: 560, height: 315, link: "https://www.youtube.com/watch?v=gkGMXY0wekg" }, box("box", 700)] })).ids;
+    const use = (operation: string, input: Json = {}, id = page) => said("embed_browser", { id, operation, input });
+    expect(await use("inspect")).toContain("Open the drawing in one first");
+
+    // This window answers with what it was asked.
+    await openWindow(at, { CUTBOARD_STAND_IN: "1" }, "--file", at.file);
+    expect(await use("pointer", { x: 10, y: 20 })).toMatchObject({ id: page, operation: "pointer", input: { x: 10, y: 20 } });
+    expect(await use("inspect", {}, "nothing")).toContain("NOT_FOUND");
+    expect(await use("inspect", {}, "box")).toContain("NO_PAGE");
+    expect(await use("pointer", { x: 10 })).toContain("input.y is missing");
+    expect(await use("scroll", { x: 1, y: 1, key: "a" })).toContain("input.key is not a field here");
+    expect(await said("browser_audio", { muted: false })).toMatchObject({ muted: false });
+
+    // What a page is given or saves is a file of the agent's own folder, and nothing is replaced.
+    await writeFile(join(at.directory, "notes.txt"), "notes");
+    const choose = (input: Json) => at.ask("embed_browser", { id: page, operation: "choose", input });
+    expect((await choose({ paths: ["notes.txt"] })).input.paths).toEqual([join(at.directory, "notes.txt")]);
+    await expect(choose({ paths: ["missing.txt"] })).rejects.toThrow("There is no file at");
+    await expect(choose({ path: "notes.txt" })).rejects.toThrow("File already exists");
+    expect((await choose({ path: "new.txt" })).input.path).toBe(join(at.directory, "new.txt"));
+
+    // Handing a page to the person is no change to the drawing.
+    const before = await at.ask("get_scene");
+    expect(await said("set_active_embed", { id: page })).toMatchObject({ activeEmbedId: page });
+    expect((await at.ask("get_embeds")).activeEmbedId).toBe(page);
+    expect(await said("set_active_embed", { id: null })).toMatchObject({ activeEmbedId: null });
+    expect((await at.ask("get_scene")).elements).toEqual(before.elements);
   });
 });

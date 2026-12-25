@@ -120,7 +120,8 @@ def try_page(desk, site, shots):
 
     hands.click(310, 280)
     hands.move(*at(100, 35))
-    time.sleep(0.2)
+    # A computer that draws the page itself takes a while until it is active.
+    time.sleep(1)
     hands.click(*at(100, 35))
     site.wait("down", [0, 100, 35, 1])
     hands.type("Hello, you")

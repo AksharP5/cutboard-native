@@ -16,7 +16,7 @@ pub fn Pages.handle(mut p: Pages, mut app: platform.App, mut window: platform.Wi
     }
     p.release_key()
     match event {
-        .Pointer(at) => p.point(at)
+        .Pointer(at) => p.point(at, now)
         .PointerLeave { .. } => {
             if p.pressed.is_none() { p.leave_page() }
             false
@@ -27,7 +27,7 @@ pub fn Pages.handle(mut p: Pages, mut app: platform.App, mut window: platform.Wi
             p.input(p.pages[i].number, .Scroll { x: at.x, y: at.y, dx: w.dx, dy: w.dy, state: modifier_state(w.mods) })
             true
         }
-        .Key(k) => p.press_key(k)
+        .Key(k) => p.press_key(k, now)
         .Compose(c) => {
             let .Some(number) = p.focus else { return false }
             p.is_composing = c.text != ""
@@ -83,7 +83,13 @@ fn Pages.to_window(p: Pages, i: u64, at: geo.Point) -> geo.Point {
     if p.pages[i].drawn is .Some((_, part)) { part.to_window(p.pages[i].place, at) } else { geo.pt(0.0, 0.0) }
 }
 
-fn Pages.point(mut p: Pages, e: platform.Pointer) -> bool needs { Native, platform.Sdl } {
+/// The person did something in a page, so what comes of it is theirs.
+fn Pages.is_persons(mut p: Pages, i: u64, now: f64) {
+    p.pages[i].acted_at = now
+    p.pages[i].is_agents = false
+}
+
+fn Pages.point(mut p: Pages, e: platform.Pointer, now: f64) -> bool needs { Native, platform.Sdl } {
     let at = geo.pt(e.x, e.y)
     let state = modifier_state(e.mods) | button_state(e.buttons)
     let button = button_number(e.button)
@@ -117,6 +123,7 @@ fn Pages.point(mut p: Pages, e: platform.Pointer) -> bool needs { Native, platfo
         .Move => p.input(id, .Move { x: view.x, y: view.y, state })
         .Down => {
             p.focus_page(.Some(id))
+            p.is_persons(i, now)
             p.pressed = .Some(id)
             // The page must know where the pointer is before it is pressed: a finger has not moved there.
             p.input(id, .Move { x: view.x, y: view.y, state: modifier_state(e.mods) })
@@ -147,14 +154,14 @@ fn Pages.focus_page(mut p: Pages, number: Option<u32>) needs { Native, platform.
 }
 
 /// Escape also reaches the page, for what the page itself has open.
-fn Pages.press_key(mut p: Pages, k: platform.Key) -> bool needs { Native, platform.Sdl } {
+fn Pages.press_key(mut p: Pages, k: platform.Key, now: f64) -> bool needs { Native, platform.Sdl } {
     let .Some(number) = p.focus else {
-        // Pages that went fullscreen by the app's button.
-        if k.key != "Escape" || !k.down { return false }
+        // A page that went fullscreen without a click in it hides the drawing, which must not change unseen.
         let .Some(i) = p.pages.find_index({ page => page.is_fullscreen }) else { return false }
-        p.views.tell(.LeaveFullscreen { page: p.pages[i].number })
+        if k.key == "Escape" && k.down { p.views.tell(.LeaveFullscreen { page: p.pages[i].number }) }
         return true
     }
+    if k.down { if p.find(number) is .Some(i) { p.is_persons(i, now) } }
     // The key belongs to the input method, whose text follows.
     if k.composing { return true }
     if k.down && p.is_clipboard_stale { p.share_clipboard() }
@@ -166,7 +173,7 @@ fn Pages.press_key(mut p: Pages, k: platform.Key) -> bool needs { Native, platfo
             if k.down { p.views.tell(.LeaveFullscreen { page: number }) }
             return true
         }
-        if p.pages[i].has_menu { return true }
+        if p.pages[i].want is .Some(.Menu { .. }) { return true }
         if k.down { p.focus_page(.None) }
         return false
     }
