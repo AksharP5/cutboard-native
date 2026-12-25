@@ -19,14 +19,13 @@ pub fn Desk.open_file(mut d: Desk, path: str) needs { std.sys.Fs, std.sys.Clock,
             return
         }
     }
-    let fonts = try { open_fonts()? } catch {
-        e => {
-            d.editor.state.error_message = .Some("could not ${e.action}: ${e.reason}")
-            return
-        }
-    }
-    let now = d.time.now()
-    let env = model.Env.new(entropy(), now)
+    if (try d.show_document(move document, .Some(path.clone()))) is .Err(e) { d.editor.state.error_message = .Some("could not ${e.action}: ${e.reason}") }
+}
+
+/// Starts over with this drawing, and nothing to undo.
+pub fn Desk.show_document(mut d: Desk, move document: model.Document, move path: Option<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, platform.Sdl } fails { platform.Error } {
+    let fonts = open_fonts()?
+    let env = model.Env.new(entropy(), d.time.now())
     let options = model.RestoreOptions { repair_bindings: true, delete_invisible_elements: true }
     let elements = shape.restore_elements(std.mem.take(mut document.elements), model.Scene.new([]), options, mut env, mut fonts)
     let scene = model.Scene.new(move elements)
@@ -40,7 +39,7 @@ pub fn Desk.open_file(mut d: Desk, path: str) needs { std.sys.Fs, std.sys.Clock,
     std.mem.swap(mut d.editor, mut fresh)
     fresh.close().close()
     d.view.reset()
-    d.path = .Some(path.clone())
+    d.path = move path
     d.name_window()
 }
 
