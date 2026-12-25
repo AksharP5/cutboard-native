@@ -3,7 +3,7 @@ namespace cutboard
 
 /// What an open file dialog is for.
 @derive(Copy)
-enum Asked { Files { id: u32, purpose: editor.OpenPurpose }, Path { id: u32, drawing: u32 } }
+enum Asked { Files { id: u32, purpose: editor.OpenPurpose }, Path { id: u32, drawing: u32 }, PageFiles { page: u32 }, PagePath { page: u32 } }
 
 pub fn Desk.fulfil(mut d: Desk, mut app: platform.App, move request: editor.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks, platform.Sdl, web.Native } {
     match move request {
@@ -17,7 +17,7 @@ pub fn Desk.fulfil(mut d: Desk, mut app: platform.App, move request: editor.Requ
         .OpenFiles { id, purpose } => {
             let filters: Vec<platform.Filter> = match purpose {
                 .Scene => [platform.Filter { name: "Drawings", extensions: ["excalidraw", "json", "png", "svg"] }, any_file()]
-                .Image => [platform.Filter { name: "Pictures", extensions: ["png", "jpg", "jpeg", "svg", "gif", "webp", "bmp", "ico", "avif", "jfif"] }, any_file()]
+                .Image => [pictures(), any_file()]
                 .Library => [platform.Filter { name: "Libraries", extensions: ["excalidrawlib", "json"] }, any_file()]
             }
             let is_many = purpose is .Image
@@ -45,12 +45,18 @@ pub fn Desk.fulfil(mut d: Desk, mut app: platform.App, move request: editor.Requ
         .OpenUrl { url, .. } => { if (try platform.open_url(url)) is .Err(e) { d.say(e.reason) } }
         .ToggleFullScreen => d.window.set_state(if d.window.state() is .Fullscreen { .Normal } else { .Fullscreen })
         .ShowPageFullScreen { element_id } => d.pages.enter_fullscreen(element_id)
+        .MakePage { frame_id } => {
+            let made = try d.host.session.make_page(mut d.editor, frame_id, d.time.now())
+            if made is .Err(why) { d.say(why.message) }
+        }
+        .StopPage { element_id } => d.host.session.stop_page(mut d.editor, element_id, d.time.now())
         // The interface sees to these itself.
         .PickColor { .. } | .FocusCanvas | .Show(_) => {}
     }
 }
 
-priv fn any_file() -> platform.Filter { platform.Filter { name: "All files", extensions: ["*"] } }
+fn pictures() -> platform.Filter { platform.Filter { name: "Pictures", extensions: ["png", "jpg", "jpeg", "svg", "gif", "webp", "bmp", "ico", "avif", "jfif"] } }
+fn any_file() -> platform.Filter { platform.Filter { name: "All files", extensions: ["*"] } }
 
 /// Shows a message that something went wrong.
 pub fn Desk.say(mut d: Desk, trouble: str) {
@@ -72,6 +78,8 @@ fn Desk.on_dialog(mut d: Desk, mut app: platform.App, move answer: platform.Dial
                 d.read_file(.Open { path: answer.paths[0].clone() })
             } else { d.jobs.push(.ReadChosen { id, purpose, paths: answer.paths }) }
         }
+        .PageFiles { page } => d.pages.choose(page, if answer.paths.is_empty() { .Nothing } else { .Files(answer.paths.clone()) })
+        .PagePath { page } => d.pages.choose(page, if answer.paths.is_empty() { .Nothing } else { .Path(answer.paths[0].clone()) })
         .Path { id, drawing } => {
             let path: Option<str> = if answer.paths.is_empty() || drawing != d.drawing { .None } else { .Some(answer.paths[0].clone()) }
             if path.is_none() { d.plan = .None }

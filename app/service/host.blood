@@ -6,6 +6,8 @@ pub linear struct Host {
     pub session: Session
     /// What clients ask of the window. Its owner takes them after every `turn`.
     pub wishes: Vec<Wish> = []
+    /// Calls about web pages. The window takes them after every `turn`, and answers each with `answer_page`.
+    pub page_calls: Vec<PageCall> = []
     /// Another process has the drawing now. Only a host without a window gives it away; it should end.
     pub is_released: bool = false
     /// The process should end.
@@ -161,10 +163,22 @@ fn Host.meet(mut h: Host, mut e: editor.Editor, door: Door, move a: Arrival, now
         .Asked { client, id, method, params, file } => {
             if is_errand(method) {
                 let sent = try {
-                    h.refuse_strangers(file)?
-                    h.send_off(door, client, id, method, params)?
+                    h.check_place(file)?
+                    h.send_off(e, door, client, id, method, params)?
                 }
                 if sent is .Err(why) { door.answer(client, reply(id.encode(), .Err(why))) }
+                return
+            }
+            if h.is_window && h.session.commands.is_about_pages(method) {
+                let done = try {
+                    h.check_place(file)?
+                    h.take_page_call(mut e, PageCall { client, id: id.clone(), method, params: move params }, now)?
+                }
+                match move done {
+                    .Ok(.Some(value)) => h.answer_page(door, client, id, .Ok(move value))
+                    .Ok(.None) => {}
+                    .Err(why) => h.answer_page(door, client, id, .Err(why))
+                }
                 return
             }
             door.answer(client, reply(id.encode(), try h.answer(mut e, client, method, move params, file, now)))
@@ -191,18 +205,19 @@ priv fn error_json(why: Failure) -> str {
     "\"error\":{\"code\":${std.json.Value.Str(why.code.clone()).encode()},\"message\":${std.json.Value.Str(why.message.clone()).encode()}}"
 }
 
-/// Requests are only for the drawing that is here. `file` is the one that the client means, when it said.
-priv fn Host.refuse_strangers(h: Host, file: Option<str>) fails { Failure } {
+/// Fails when the client means another drawing than the one that is here.
+priv fn Host.check_place(h: Host, file: Option<str>) needs { std.sys.Fs } fails { Failure } {
     if h.is_released { fail failure("RELEASED", "This process no longer has the drawing. Connect again.") }
-    let wanted = file.clone() ?? return
-    if !(h.path is .Some(own) && is_same_file(own, wanted)) { fail failure("WRONG_DOCUMENT", "This Cutboard owns ${h.path.clone() ?? "a drawing without a file"}, not $wanted. Use --file without --socket, or another --socket.") }
+    if file is .Some(wanted) {
+        if !(h.path is .Some(own) && is_same_file(own, wanted)) { fail failure("WRONG_DOCUMENT", "This Cutboard owns ${h.path.clone() ?? "a drawing without a file"}, not $wanted. Use --file without --socket, or another --socket.") }
+    }
 }
 
 /// Carries out one call. Besides the commands of the session there are a few about the process itself.
 fn Host.answer(mut h: Host, mut e: editor.Editor, client: u64, method: str, move params: std.json.Value, file: Option<str>, now: f64) -> str
     needs { std.sys.Fs, std.tasks.Tasks } fails { Failure }
 {
-    h.refuse_strangers(file)?
+    h.check_place(file)?
     match method {
         "asset_cancel" => h.cancel_search(params)?
         "subscribe" => {

@@ -72,15 +72,15 @@ pub fn Session.tick(mut s: Session, mut e: editor.Editor, now: f64) -> Option<f6
         let first = s.file.changed_at ?? now
         let due = geo.js.min(s.file.last_change + (if s.has_window { SAVE_AFTER } else { SAVE_AFTER_ALONE }), first + LONGEST_WAIT)
         if now < due { return .Some(due) }
-        s.file.check_dirty(e)
+        let is_unsaved = s.file.has_unsaved_work(s.places, e)
         s.revision += 1
-        if s.file.is_dirty && s.writes_aside {
+        if is_unsaved && s.writes_aside {
             s.drafts_made += 1
             if s.file.draft(s.places, e, "${s.pid}-${s.drafts_made}", now) is .Some(d) {
                 s.asides.push(d.aside.clone())
                 s.drafts.push(d)
             }
-        } else if s.file.is_dirty {
+        } else if is_unsaved {
             if s.file.saves_itself && !s.file.has_conflict {
                 let _ = try s.file.save(s.places, e, false)
             } else {
@@ -144,8 +144,7 @@ pub fn Session.leave(mut s: Session, mut e: editor.Editor, now: f64) needs { std
     s.finish_typing(mut e, now)
     s.finish_interaction(mut e, now)
     if s.file.path.is_none() { return }
-    s.file.check_dirty(e)
-    if !s.file.is_dirty { return }
+    if !s.file.has_unsaved_work(s.places, e) { return }
     if s.file.saves_itself { if (try s.file.save(s.places, e, false)) is .Ok(_) { return } }
     s.file.keep(s.places, e, now)
 }

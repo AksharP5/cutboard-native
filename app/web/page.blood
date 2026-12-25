@@ -13,7 +13,7 @@ html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background:
 #content { width: 100%; height: 100%; transform-origin: top left }
 #content, #content > * { border-radius: var(--embeddable-radius) }
 iframe { width: 100%; height: 100%; border: 0 }
-#hint { position: absolute; z-index: 1; background: rgba(0, 0, 0, 0.5); padding: 1rem 1.6rem; border-radius: 12px; color: #fff; font-weight: 700; letter-spacing: 0.6px; font-family: "Assistant" }
+#hint { pointer-events: none; position: absolute; z-index: 1; background: rgba(0, 0, 0, 0.5); padding: 1rem 1.6rem; border-radius: 12px; color: #fff; font-weight: 700; letter-spacing: 0.6px; font-family: "Assistant" }
 #generating { position: absolute; z-index: 1; bottom: 1rem; right: 1rem; display: flex; align-items: center; gap: 0.5rem; padding: 0.375rem 0.75rem; border-radius: 12px; background: rgba(0, 0, 0, 0.5); color: #fff; font-size: 0.875rem; font-family: "Assistant"; pointer-events: none }
 .Spinner { display: flex; align-items: center; justify-content: center; flex: 0 0 auto }
 .Spinner svg { width: 1em; height: 1em; animation: rotate 1.6s linear infinite; transform-origin: center center }
@@ -43,13 +43,24 @@ priv const SCRIPT: str = r#"
   const frame = document.querySelector("iframe"), menu = at("menu");
   const webkit = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.say;
   const say = (...words) => { const text = words.join(" "); webkit ? webkit.postMessage(text) : window.chrome.webview.postMessage(text); };
-  let turn = 0, playing = null, autoplayed = false;
+  // The script of `INSPECTOR` in the page, once there is one, and those who wait for it.
+  let port = null, loading = 0;
+  const waiting = new Map();
+  const loaded = () => { if (loading) { clearTimeout(loading); loading = 0; say("loaded"); } };
+  const answer = (call, page) => { if (waiting.has(call)) { clearTimeout(waiting.get(call)); waiting.delete(call); say("answer", call, JSON.stringify(page)); } };
+  // Two frames, or a while where none are drawn.
+  const drawn = () => new Promise((done) => { requestAnimationFrame(() => requestAnimationFrame(done)); setTimeout(done, 200); });
+  // The empty document before a page has an event too, so without the script of a page this waits for it a little.
+  frame.addEventListener("load", () => { if (port) loaded(); else if (loading) { clearTimeout(loading); loading = setTimeout(loaded, 1000); } });
+  let turn = 0, playing = null, autoplayed = false, unhinted = 0, written = "";
   const settled = (n, width, height) => {
     if (n !== turn) return;
     if (Math.abs(innerWidth - width) > 1 || Math.abs(innerHeight - height) > 1) { requestAnimationFrame(() => settled(n, width, height)); return; }
     requestAnimationFrame(() => requestAnimationFrame(() => { if (n === turn) say("placed", n); }));
   };
   const post = (data) => frame.contentWindow && frame.contentWindow.postMessage(JSON.stringify(data), "*");
+  // A page that is still loading hears nothing, so it gets all of it again once it is there, and skips what it has.
+  const stream = () => { if (written) frame.contentWindow.postMessage({ type: "excalidraw:diagramToCode:partial", html: written }, "*"); };
   const pick = (index) => { if (!menu.hidden) { menu.hidden = at("cover").hidden = true; menu.textContent = ""; say("picked", index); } };
   const closeMenu = () => pick(-1);
   const aim = (row) => {
@@ -59,6 +70,13 @@ priv const SCRIPT: str = r#"
     row.scrollIntoView({ block: "nearest" });
   };
   window.addEventListener("message", (event) => {
+    if (event.source === frame.contentWindow && event.data === "cutboard" && event.ports.length === 1) {
+      port = event.ports[0];
+      port.onmessage = (said) => answer(said.data.call, said.data.page);
+      stream();
+      loaded();
+      return;
+    }
     if (event.source !== frame.contentWindow || (event.origin !== "https://player.vimeo.com" && event.origin !== "https://www.youtube.com")) return;
     let data = null;
     try { data = JSON.parse(event.data); } catch {}
@@ -79,6 +97,10 @@ priv const SCRIPT: str = r#"
       frame.setAttribute("sandbox", page.sandbox);
       playing = null;
       autoplayed = false;
+      port = null;
+      written = "";
+      clearTimeout(loading);
+      loading = setTimeout(loaded, 10000);
       closeMenu();
       if (page.srcdoc === undefined) { frame.removeAttribute("srcdoc"); frame.src = page.src; } else { frame.removeAttribute("src"); frame.srcdoc = page.srcdoc; }
     },
@@ -95,6 +117,7 @@ priv const SCRIPT: str = r#"
     },
     look(p) {
       at("inner").style.pointerEvents = p.active ? "all" : "none";
+      if (!p.hint && !at("hint").hidden) unhinted = performance.now();
       at("hint").textContent = p.hint;
       at("hint").hidden = !p.hint;
       at("generating").hidden = !p.generating;
@@ -114,6 +137,16 @@ priv const SCRIPT: str = r#"
         frame.contentWindow.location.replace(url.toString());
       }
     },
+    // What was sent before has arrived when as many messages have gone there and back: input waits for the one before it.
+    settle(call, left) { left > 0 ? say("again", call, left - 1) : drawn().then(() => say("answer", call, "{}")); },
+    // A picture must not have the hint any more, which takes a slow computer a while on a large page.
+    drawn(call) { drawn().then(() => setTimeout(() => say("drawn", call), Math.max(80, unhinted ? unhinted + 500 - performance.now() : 0))); },
+    inspect(call) {
+      waiting.set(call, setTimeout(() => answer(call, { address: frame.src, title: "", text: "", controls: [], unreadable: true }), port ? 3000 : 0));
+      if (port) port.postMessage(call);
+    },
+    partial(html) { written = html; stream(); },
+    closeMenu,
     fullscreen() { frame.requestFullscreen().catch(() => say("fullscreen", 0)); },
     leaveFullscreen() { if (document.fullscreenElement) document.exitFullscreen(); },
     menu(p) {
@@ -156,6 +189,68 @@ pub fn page_html() -> str {
 }
 
 pub fn page_script() -> str { SCRIPT.clone() }
+
+/// Runs in the pages themselves, on WebKit where they can't reach it, and tells the outer document what they show.
+priv const INSPECTOR: str = r#"
+(() => {
+  // The iframe has an empty document before it has a page.
+  if (window === top || parent !== top || location.href === "about:blank") return;
+  const clip = (text, length) => String(text || "").replace(/\s+/g, " ").trim().slice(0, length);
+  const CONTROLS = "a[href], button, input:not([type=hidden]), select, textarea, summary, iframe, video, audio[controls], label, [contenteditable]:not([contenteditable=false]), [onclick], [tabindex]:not([tabindex='-1']), [role=button], [role=link], [role=checkbox], [role=radio], [role=switch], [role=tab], [role=menuitem], [role=option], [role=slider], [role=textbox]";
+  const describe = (element) => {
+    const box = element.getBoundingClientRect(), style = getComputedStyle(element), tag = element.localName;
+    if (box.width < 1 || box.height < 1 || style.visibility !== "visible" || (tag === "label" && element.control)) return null;
+    const labels = element.labels ? [...element.labels].map((label) => label.innerText).join(" ") : "";
+    const isButton = tag === "input" && ["button", "submit", "reset"].includes(element.type);
+    const known = { a: "link", input: isButton ? "button" : element.type, select: "select", textarea: "text", iframe: "frame" };
+    const out = {
+      kind: element.getAttribute("role") || known[tag] || tag,
+      label: clip(element.getAttribute("aria-label") || labels || (isButton ? element.value : tag === "select" || tag === "textarea" ? "" : element.innerText) || element.placeholder || element.title || element.alt || element.name, 120),
+      x: Math.round(box.x + box.width / 2), y: Math.round(box.y + box.height / 2),
+    };
+    if (tag === "a") out.address = element.href.slice(0, 500);
+    if (tag === "input" && ["checkbox", "radio"].includes(element.type)) out.checked = element.checked;
+    else if (["input", "textarea"].includes(tag) && !isButton && element.type !== "password") out.value = element.value.slice(0, 500);
+    if (tag === "select") Object.assign(out, { value: element.selectedOptions[0] ? clip(element.selectedOptions[0].label, 120) : "", options: [...element.options].slice(0, 100).map((option) => clip(option.label, 120)) });
+    if (element.disabled) out.disabled = true;
+    if (element === document.activeElement) out.focused = true;
+    return out;
+  };
+  const look = () => {
+    const text = document.body ? document.body.innerText : "", root = document.scrollingElement || document.documentElement;
+    const controls = [...document.querySelectorAll(CONTROLS)].map(describe).filter(Boolean);
+    const page = {
+      address: location.href, title: document.title, width: innerWidth, height: innerHeight,
+      scrollX: Math.round(scrollX), scrollY: Math.round(scrollY), scrollWidth: root.scrollWidth, scrollHeight: root.scrollHeight,
+      text: text.slice(0, 20000), controls: controls.slice(0, 200),
+    };
+    if (text.length > 20000 || controls.length > 200) page.truncated = true;
+    return page;
+  };
+  const { port1, port2 } = new MessageChannel();
+  port1.onmessage = (event) => { let page; try { page = look(); } catch (error) { page = { text: "", controls: [], unreadable: true }; } port1.postMessage({ call: event.data, page }); };
+  const begin = () => parent.postMessage("cutboard", "*", [port2]);
+  // WebView2 runs this before the page is read.
+  if (document.readyState === "loading") addEventListener("DOMContentLoaded", begin, { once: true }); else begin();
+})();
+"#
+
+pub fn inspector_script() -> str { INSPECTOR.clone() }
+
+/// The number and the JSON of `answer 7 {…}`.
+priv fn answer_in(words: str) -> Option<(u32, str)> {
+    if !words.starts_with("answer ") { return .None }
+    let end = words.find_from(" ", 7) ?? return .None
+    .Some((((try std.text.parse_u64(words[7..end])).ok() ?? 0).to_u32(), words[end + 1..].clone()))
+}
+
+priv fn partial_script(html: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("cutboard.partial(")
+    std.json.push_str_with(mut out, html, std.json.PutStrOptions {})
+    out.push_str(")")
+    out.to_str() ?? ""
+}
 
 priv fn push_text(mut out: std.bytes.Bytes, name: str, value: str) {
     out.push_str(",\"$name\":")

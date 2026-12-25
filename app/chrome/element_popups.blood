@@ -73,38 +73,67 @@ priv fn shape_switch(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
     p.commit(mut e)
 }
 
-/// `ElementCanvasButtons`, for the page that an AI frame was turned into. Making one is left out.
+/// What the buttons beside an element do.
+priv enum CanvasButtons {
+    /// `labels.convertToCode`, on an AI frame.
+    Make
+    /// On a page that an AI is writing. Upstream can't stop one.
+    Stop
+    /// On a page that is done, with its source.
+    Page(str)
+}
+
+priv fn canvas_buttons_of(e: editor.Editor, x: model.Element) -> Option<CanvasButtons> {
+    if x.ty is .MagicFrame { return .Some(.Make) }
+    if !(x.ty is .Iframe) { return .None }
+    if generated_page(x) is .Some(html) { return .Some(.Page(html)) }
+    if e.embeds.pending.contains(x.id) { .Some(.Stop) } else { .None }
+}
+
+/// `ElementCanvasButtons`
 priv fn canvas_buttons(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
     let s = e.state
     if s.context_menu.is_some() || s.new_element.is_some() || s.resizing_element.is_some() || s.is_rotating || s.open_menu.is_some() || s.view_mode_enabled { return }
     let selected = e.selection()
-    if selected.len() != 1 || !(e.scene.elements[selected[0]].ty is .Iframe) { return }
-    let .Some(html) = generated_page(e.scene.elements[selected[0]]) else { return }
+    if selected.len() != 1 { return }
     let x = e.scene.elements[selected[0]]
+    let id = x.id.clone()
+    let .Some(buttons) = canvas_buttons_of(e, x) else { return }
     let c = shape.get_element_absolute_coords(x, e.scene)
     let at = e.state.to_viewport(c.x1 + x.width, c.y1)
     let look = widget.Style { base: widget.Look { fill: ui.theme.island_bg }, radii: raster.Radii.all(8.0), shadow: .Knob }
     let place = widget.Pin { t: at.y, ..at_left(ui, at.x + 10.0) }
-    let name = p.t("labels.copySource")
-    let copies = false
+    let (name, icon) = match buttons {
+        .Make => (p.t("labels.convertToCode"), widget.Icon.Magic)
+        .Stop => (p.t("buttons.cancel"), widget.Icon.Close)
+        .Page(_) => (p.t("labels.copySource"), widget.Icon.Copy)
+    }
+    let is_clicked = false
     let fills_window = false
     ui.column(key: "canvas buttons", pin: .Some(place), pad: widget.Pad.all(5.0), gap: 6.0, style: .Some(look), is_solid: true) { ui =>
-        copies = ui.button(name, skin: .Tool, icon: .Some(widget.Icon.Copy))
+        is_clicked = ui.button(name, skin: .Tool, icon: .Some(icon))
         ui.tooltip(name, delay: TITLE_DELAY)
-        fills_window = ui.button(ENTER_FULLSCREEN, skin: .Tool, icon: .Some(widget.Icon.Fullscreen))
-        ui.tooltip(ENTER_FULLSCREEN, delay: TITLE_DELAY)
+        if buttons is .Page(_) {
+            fills_window = ui.button(ENTER_FULLSCREEN, skin: .Tool, icon: .Some(widget.Icon.Fullscreen))
+            ui.tooltip(ENTER_FULLSCREEN, delay: TITLE_DELAY)
+        }
     }
     if fills_window {
-        let id = x.id.clone()
         p.request(.ShowPageFullScreen { element_id: id.clone() })
         e.state.active_embeddable = .Some(model.ActiveEmbeddable { element_id: move id, state: .Active })
         p.commit(mut e)
         return
     }
-    if !copies { return }
-    p.request(.WriteClipboard { id: e.next_id(), content: editor.ClipboardContent { text: html } })
-    e.state.toast = .Some(model.Toast { message: "app.sourceCopied", duration: .Some(1500.0) })
-    p.commit(mut e)
+    if !is_clicked { return }
+    match move buttons {
+        .Make => p.request(.MakePage { frame_id: move id })
+        .Stop => p.request(.StopPage { element_id: move id })
+        .Page(html) => {
+            p.request(.WriteClipboard { id: e.next_id(), content: editor.ClipboardContent { text: html } })
+            e.state.toast = .Some(model.Toast { message: "app.sourceCopied", duration: .Some(1500.0) })
+            p.commit(mut e)
+        }
+    }
 }
 
 /// Upstream has no translation of it.

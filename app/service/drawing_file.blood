@@ -234,6 +234,18 @@ fn DrawingFile.check_dirty(mut f: DrawingFile, e: editor.Editor) {
     f.is_dirty = !is_back || f.is_recovered
 }
 
+/// Whether there is work that isn't in the file. When there is none, neither is a copy of it kept: it would bring back
+/// what was undone.
+fn DrawingFile.has_unsaved_work(mut f: DrawingFile, places: Places, e: editor.Editor) -> bool needs { std.sys.Fs } {
+    f.check_dirty(e)
+    if f.is_dirty { return true }
+    f.drafted = .None
+    if f.kept == f.saved { return false }
+    if f.path is .Some(path) { forget_unsaved_work(places, path) }
+    f.kept = f.saved
+    false
+}
+
 /// Writes the drawing to its file. Refuses to write over changes that something else made there, unless told to.
 fn DrawingFile.save(mut f: DrawingFile, places: Places, e: editor.Editor, force: bool) needs { std.sys.Fs } fails { Failure } {
     let path = f.path.clone() ?? fail failure("NEEDS_PATH", "This drawing has no file yet. Save it with a path that ends in .excalidraw.")

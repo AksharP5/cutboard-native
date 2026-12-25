@@ -1,0 +1,75 @@
+/// Calls about the web pages in a drawing. A window shows them and answers when the page has, which can take a while; everything else goes on meanwhile.
+namespace service
+
+/// A call that waits for a page. Its parameters are checked.
+pub struct PageCall {
+    pub client: u64
+    pub id: std.json.Value
+    pub method: str
+    pub params: std.json.Value
+}
+
+const NO_WINDOW_TEXT: str = "Web pages only run in a window. Open the drawing in one first, with: cutboard FILE"
+
+fn is_page(x: model.Element) -> bool { !x.is_deleted && x.ty is .Embeddable | .Iframe }
+
+/// Checks a call about pages and leaves it in `page_calls`, or answers it when no page is needed.
+fn Host.take_page_call(mut h: Host, mut e: editor.Editor, move call: PageCall, now: f64) -> Option<std.json.Value> needs { std.sys.Fs } fails { Failure } {
+    let (_, p) = h.session.accept(e, call.method, call.params)?
+    if text_if(p, "id") is .Some(id) { if !is_page(e.scene.elements[find_element(e, id)?]) { fail failure("NO_PAGE", "Element $id is no web page. get_embeds lists them.") } }
+    if call.method == "set_active_embed" {
+        h.session.refuse_while_typing(e)?
+        h.session.finish_interaction(mut e, now)
+        if text_if(p, "id") is .Some(id) {
+            if !editor.is_embeddable_interactive(e, find_element(e, id)?) { fail failure("NOT_INTERACTIVE", "The page is still being written and takes no input yet.") }
+            e.hand_over_embed(id)
+        } else { e.state.active_embeddable = .None }
+        h.session.settle(mut e, now)
+        let out = Fields {}
+        out.set("activeEmbedId", if text_if(p, "id") is .Some(id) { .Str(id) } else { .Null })
+        return .Some((move out).finish())
+    }
+    if p.get_view("input") is .Some(input) {
+        if text_of_field(p, "operation") == "choose" {
+            for path in texts_if(input, "paths") ?? [] { if (try std.sys.Fs.list(path)).is_ok() || !((try std.sys.Fs.exists(path)).ok() ?? false) { fail failure("NOT_FOUND", "There is no file at $path.") } }
+            if text_if(input, "path") is .Some(path) { if (try std.sys.Fs.exists(path)).ok() ?? true { fail failure("FILE_EXISTS", "File already exists: $path") } }
+        }
+    }
+    h.page_calls.push(PageCall { params: move p, ..move call })
+    .None
+}
+
+/// Answers a call that `page_calls` gave to the window.
+pub fn Host.answer_page(h: Host, door: Door, client: u64, id: std.json.Value, move result: std.Result<std.json.Value, Failure>) {
+    match move result {
+        .Ok(value) => {
+            let out = Fields.of(value)
+            out.set_number("revision", h.session.revision.to_f64())
+            door.answer(client, "{\"id\":${id.encode()},\"result\":${(move out).finish().encode()}}")
+        }
+        .Err(why) => door.answer(client, "{\"id\":${id.encode()},${error_json(why)}}")
+    }
+}
+
+/// The picture of a page as `export_file` gives one of the drawing.
+pub fn Host.page_picture(h: Host, path: Option<str>, width: u32, height: u32, png: [u8]) -> std.json.Value needs { std.sys.Fs } fails { Failure } {
+    let out = Fields {}
+    out.set_text("format", "png")
+    out.set_number("width", width.to_f64())
+    out.set_number("height", height.to_f64())
+    out.set_text("mimeType", "image/png")
+    if path is .Some(given) {
+        let full = whole_path(given) catch { why => fail failure("UNREADABLE", "$why") }
+        let is_own = if h.session.file.path is .Some(own) { is_same_file(own, full) } else { false }
+        if is_own || extension_of(full) != "png" { fail failure("FILE_CONFLICT", "Choose a path that ends in .png for the picture.") }
+        std.sys.Fs.write(full, png.to_vec()) catch { why => fail failure("WRITE_FAILED", "Could not write $why") }
+        out.set_text("path", full)
+        return (move out).finish()
+    }
+    out.set_text("encoding", "base64")
+    out.set_text("data", std.enc.base64_str(png, .Standard))
+    (move out).finish()
+}
+
+/// The pages that are being written now: the element of each, and its HTML so far.
+pub fn Session.drafts(s: Session) -> Vec<(str, str)> { [(job.iframe.clone(), job.html.clone()) for job in s.jobs] }

@@ -21,7 +21,13 @@ priv enum Note {
     Menu { view: u64, menu: u64, x: i32, y: i32, width: i32, height: i32 }
     Caret { context: u64, x: i32, y: i32, height: i32 }
     Crashed(u64)
-    Link(str)
+    Link { view: u64, url: str }
+    /// A page asks for files or a colour, or has a file to save. The object is ours.
+    Asks { view: u64, request: u64, what: Asking, name: str }
+    /// A download is over; nobody is told `error` of one that went well.
+    Failed { download: u64, error: str }
+    Finished(u64)
+    Sound(u64)
     /// A page took the clipboard.
     Copied
     CopiedHtml(str)
@@ -66,6 +72,13 @@ struct Sheet {
     menu: u64 = 0
     cursor: u64 = 0
     is_focused: bool = false
+    /// Who has the focus in the page: the person, an agent, or both.
+    is_persons: bool = false
+    is_used: bool = false
+    /// What it waits for an answer to, and the pictures to take of it.
+    request: u64 = 0
+    asking: Asking = .Files
+    shots: Vec<Shot> = []
 }
 
 struct Host {
@@ -84,6 +97,7 @@ struct Host {
     sheets: Vec<Sheet> = []
     cursors: Vec<(str, u64)> = []
     clipboard_html: str = ""
+    saves: Vec<Save> = []
 }
 
 @export("web_serve_pages")
@@ -200,7 +214,12 @@ fn Host.obey(mut h: Host, move order: Order) needs { Native, Library, Hook, std.
             if h.find(page) is .Some(i) {
                 h.sheets[i].is_shown = is_shown
                 let _ = if is_shown { gtk(c"gtk_widget_show", h.sheets[i].window) } else { gtk(c"gtk_widget_hide", h.sheets[i].window) }
-                if is_shown { h.watch_cursor(i) }
+                if is_shown {
+                    h.watch_cursor(i)
+                    // Its window hears about the focus only now.
+                    h.sheets[i].is_focused = false
+                    h.refocus(i)
+                }
             }
         }
         .Taken { page } => {
@@ -218,9 +237,26 @@ fn Host.obey(mut h: Host, move order: Order) needs { Native, Library, Hook, std.
         }
         .Input { page, input } => { if h.find(page) is .Some(i) { h.input(i, input) } }
         .LeaveFullscreen { page } => { if h.find(page) is .Some(i) { run_script(mut h.sheets[i], "cutboard.leaveFullscreen()") } }
+        .Use { page, is_on } => {
+            if h.find(page) is .Some(i) {
+                h.sheets[i].is_used = is_on
+                h.refocus(i)
+            }
+        }
+        .Choose { page, choice } => { if h.find(page) is .Some(i) { h.choose(i, choice) } }
+        .Shoot { page, call, x, y, width, height, out_width, out_height } => {
+            if h.find(page) is .Some(i) {
+                h.sheets[i].shots.push(Shot { call, x, y, width, height, out_width, out_height })
+                run_script(mut h.sheets[i], "cutboard.drawn($call)")
+            }
+        }
+        .Mute { is_muted } => {
+            h.muted = is_muted
+            for s in h.sheets { let _ = gtk(c"webkit_web_view_set_is_muted", s.view, if is_muted { 1 } else { 0 }) }
+        }
         .Close { page } => {
             if h.find(page) is .Some(i) {
-                h.close_menu(i, -1)
+                h.choose(i, .Nothing)
                 let s = h.sheets.swap_remove(i) ?? return
                 let _ = gtk(c"gtk_widget_destroy", s.window)
                 let _ = gtk(c"g_object_unref", s.context)
@@ -298,7 +334,14 @@ fn Host.read(mut h: Host, move note: Note) needs { Native, Library, Hook, std.Un
             if (h.sheets.find_index({ s => s.context == context })) is .Some(i) { h.report(.Caret { page: h.sheets[i].page, x, y, height }) }
         }
         .Crashed(view) => { if (h.sheets.find_index({ s => s.view == view })) is .Some(i) { h.report(.Crashed { page: h.sheets[i].page }) } }
-        .Link(url) => h.report(.Link { url })
+        .Link { view, url } => {
+            let page = if (h.sheets.find_index({ s => s.view == view })) is .Some(i) { h.sheets[i].page } else { 0u32 }
+            h.report(.Link { page, url })
+        }
+        .Asks { view, request, what, name } => h.ask(view, request, what, name)
+        .Failed { download, error } => { for s in mut h.saves { if s.download == download { s.error = error.clone() } } }
+        .Finished(download) => h.finish_save(download)
+        .Sound(view) => { if (h.sheets.find_index({ s => s.view == view })) is .Some(i) { h.report(.Playing { page: h.sheets[i].page, is_on: is_so(c"webkit_web_view_is_playing_audio", view) }) } }
         .Copied => h.read_clipboard()
         .CopiedHtml(html) => h.clipboard_html = move html
         .CopiedText(text) => h.report(.Copied { text, html: std.mem.replace(mut h.clipboard_html, "") })
@@ -307,6 +350,7 @@ fn Host.read(mut h: Host, move note: Note) needs { Native, Library, Hook, std.Un
 
 /// What the script of `page.blood` says.
 fn Host.hear(mut h: Host, i: u64, words: str) needs { Native, Library, Hook, std.Unsafe } {
+    if answer_in(words) is .Some((call, text)) { return h.report(.Answer { page: h.sheets[i].page, call, text }) }
     let parts = words.split(" ")
     let value = if parts.len() > 1 { parts[1].parse_i64() ?? 0 } else { 0 }
     match parts[0] {
@@ -325,6 +369,9 @@ fn Host.hear(mut h: Host, i: u64, words: str) needs { Native, Library, Hook, std
         }
         "fullscreen" => h.report(.Fullscreen { page: h.sheets[i].page, is_on: value != 0 })
         "picked" => h.close_menu(i, value)
+        "loaded" => h.report(.Loaded { page: h.sheets[i].page })
+        "again" => run_script(mut h.sheets[i], "cutboard.settle(${parts[1]},${parts[2]})")
+        "drawn" => h.take_shot(i, value.to_u32())
         _ => {}
     }
 }

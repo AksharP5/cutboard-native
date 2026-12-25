@@ -23,6 +23,8 @@ pub struct Session {
     priv next_job: u64 = 1
     /// The language of the interface. The window shows it and may change it too.
     pub language: chrome.Lang = chrome.Lang.of("en")
+    /// The elements whose web pages the window has open.
+    pub open_pages: Vec<str> = []
     /// Set by `Host.new`.
     pub has_window: bool = true
     /// Whether what is saved by itself is left in `drafts`, for a thread that may wait for the disk. Drawing would stop
@@ -141,17 +143,13 @@ pub fn Session.call(mut s: Session, mut e: editor.Editor, call: Call, now: f64) 
         s.observe(e)
         return s.ping()
     }
-    let at = s.commands.find(call.method) ?? fail unknown_method(call.method)
-    let effect = s.commands.list[at].effect.clone()
-    let p = s.commands.list[at].accept(call.params)?
-    s.observe(e)
-    s.check_revision(p)?
+    let (effect, p) = s.accept(e, call.method, call.params)?
     s.look_for_fonts(mut e, p)
     s.load_fonts(mut e)
     let w = std.json.Writer.with_capacity(256)
     w.begin_object()
     match effect {
-        .Hosted => fail failure("BROWSER_HOST_UNAVAILABLE", "This operation requires an attached native browser host.")
+        .Hosted => fail failure("BROWSER_HOST_UNAVAILABLE", NO_WINDOW_TEXT)
         .Reads => run_read(mut s, mut e, call, p, now, mut w)?
         .Edits => run_change(mut s, mut e, now, [Step { method: call.method.clone(), params: move p }], false, mut w)?
         .Steers => if call.method == "batch" {
@@ -167,10 +165,17 @@ pub fn Session.call(mut s: Session, mut e: editor.Editor, call: Call, now: f64) 
     (move w).finish()
 }
 
-/// A client may say what it believes the drawing looks like.
-fn Session.check_revision(s: Session, p: std.json.Value) fails { Failure } {
-    let expected = number_if(p, "expectedRevision") ?? return
-    if expected != s.revision.to_f64() { fail failure("REVISION_CONFLICT", "Expected revision ${expected.to_u64()}, current revision is ${s.revision}.") }
+/// What kind of command a call is, and its checked parameters.
+fn Session.accept(mut s: Session, e: editor.Editor, method: str, params: std.json.Value) -> (Effect, std.json.Value) fails { Failure } {
+    let at = s.commands.find(method) ?? fail unknown_method(method)
+    let p = s.commands.list[at].accept(params)?
+    s.observe(e)
+    if number_if(p, "expectedRevision") is .Some(expected) {
+        if expected != s.revision.to_f64() {
+            fail failure("REVISION_CONFLICT", "Expected revision ${expected.to_u64()}, current revision is ${s.revision}.")
+        }
+    }
+    (s.commands.list[at].effect, move p)
 }
 
 priv fn unknown_method(name: str) -> Failure { failure("METHOD_NOT_FOUND", "Unknown command: $name. Run \"cutboard commands\" to list them.") }

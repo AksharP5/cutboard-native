@@ -120,6 +120,9 @@ fn Overlay.mac_start(mut o: Overlay, data: str) -> Option<str> needs { Native, L
     let script = send(send(class_called(c"WKUserScript"), c"alloc"), c"initWithSource:injectionTime:forMainFrameOnly:inContentWorld:", ns_string(page_script()), 1, 1, o.world)
     let _ = send(content, c"addUserScript:", script)
     let _ = send(script, c"release")
+    let inspector = send(send(class_called(c"WKUserScript"), c"alloc"), c"initWithSource:injectionTime:forMainFrameOnly:inContentWorld:", ns_string(inspector_script()), 1, 0, o.world)
+    let _ = send(content, c"addUserScript:", inspector)
+    let _ = send(inspector, c"release")
     o.maker = config
     let _ = mac(c"objc_autoreleasePoolPop", pool)
     .None
@@ -142,13 +145,17 @@ fn Overlay.mac_open(mut o: Overlay, page: u32) needs { Native, Library, MacHook,
     let _ = send(view, c"setAutoresizingMask:", 18)
     let _ = send(view, c"setNavigationDelegate:", o.delegate)
     let _ = send(view, c"setUIDelegate:", o.delegate)
-    // Only for tests. WKWebView has no public way to be silent.
-    if o.muted && responds(view, c"_setPageMuted:") { let _ = send(view, c"_setPageMuted:", 1) }
+    if o.muted { mac_mute(view, true) }
     let _ = send(holder, c"addSubview:", view)
     let _ = send(send(o.window, c"contentView"), c"addSubview:", holder)
     let base = send(class_called(c"NSURL"), c"URLWithString:", ns_string(o.origin))
     let _ = send(view, c"loadHTMLString:baseURL:", ns_string(page_html()), base)
     o.leaves.push(Leaf { page, key: view, holder, view })
+}
+
+/// WKWebView has no public way to be silent.
+priv fn mac_mute(view: u64, is_muted: bool) needs { Native, Library, std.Unsafe } {
+    if responds(view, c"_setPageMuted:") { let _ = send(view, c"_setPageMuted:", if is_muted { 1 } else { 0 }) }
 }
 
 priv fn mac_run(leaf: Leaf, world: u64, script: str) needs { Native, Library, std.Unsafe } {

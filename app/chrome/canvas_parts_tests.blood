@@ -199,6 +199,25 @@ test "the buttons beside a generated page copy it and give it the window" { prov
     assert !s.has(.Button, "Enter fullscreen")
 } }
 
+test "a person has a page made from an AI frame, and stops it" { provide { std.sys.SystemFs } {
+    let s = Stage.open()?
+    defer s.close()
+    s.draw("r")
+    let id = s.e.scene.elements[0].id.clone()
+    s.e.scene.elements[0].ty = .MagicFrame
+    s.c.invalidate()
+    s.settle()
+    s.click(.Button, "Convert to code")?
+    assert s.asked.any({ x => x is .MakePage { frame_id } && frame_id == id })
+    s.e.scene.elements[0].ty = .Iframe
+    s.e.embeds.pending = [id.clone()]
+    s.c.invalidate()
+    s.settle()
+    assert !s.has(.Button, "Convert to code")
+    s.click(.Button, "Cancel")?
+    assert s.asked.any({ x => x is .StopPage { element_id } && element_id == id })
+} }
+
 test "a click on a page counts by when it was made, however late it is handled" { provide { std.sys.SystemFs } {
     let presses: [(f64, bool); 2] = [(20.0, true), (400.0, false)]
     for (length, is_click) in presses {
