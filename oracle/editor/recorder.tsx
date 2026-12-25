@@ -141,7 +141,9 @@ export class Recorder {
     const [, x, y, degrees, zoom, dx] = /^translate\((\S+)px, (\S+)px\) rotate\((\S+)deg\) scale\((\S+)\) translate\((\S+)px/.exec(area?.style.transform ?? "")?.map(Number) ?? [];
     if (!area || x === undefined) return false;
     const angle = (degrees! * Math.PI) / 180;
-    const [u, v] = [px - h.state.offsetLeft - x, py - h.state.offsetTop - y!];
+    // Its box starts where a sidebar on the left ends.
+    const box = parseFloat(area.parentElement!.style.left) || 0;
+    const [u, v] = [px - h.state.offsetLeft - box - x, py - h.state.offsetTop - y!];
     const left = (u * Math.cos(angle) + v * Math.sin(angle)) / zoom! - dx!;
     const top = (v * Math.cos(angle) - u * Math.sin(angle)) / zoom!;
     return left >= 0 && top >= 0 && left <= parseFloat(area.style.width) && top <= parseFloat(area.style.height);

@@ -60,8 +60,15 @@ const UNREACHABLE = ["props.activeTool", "custom tool", "in the same React flush
   "once the selection changed", "drops plain text instead of binding the endpoint"];
 /** The view follows the caret out of sight in a browser, and jsdom has no caret to follow. */
 const LARGER_THAN_VIEW = ["when height is updated while editing the text", "shrink a bound-text container using a custom font"];
-/** The same, from where they type. */
-const TYPES_PAST_VIEW = ["attached while typing grows it", "not cut the editor off at the viewport's edges", "submits active text editing when entering view mode"];
+/** Cases that end where they type, and why. */
+const PAST_VIEW = "the text grows out of the view";
+const ENDS_TYPING: Record<string, string> = {
+  "attached while typing grows it": PAST_VIEW,
+  "not cut the editor off at the viewport's edges": PAST_VIEW,
+  "submits active text editing when entering view mode": PAST_VIEW,
+  "when a text that starts wrapping is taller than the view": PAST_VIEW,
+  "find the caret in a bidirectional line": "the test makes up where the browser puts the caret",
+};
 /** Looks at the label before the timer that finishes the line. `texting` has what is left after it. */
 const BEFORE_TIMER = ["should return correct position for arrow with even points"];
 /** Start with a dropped file, of which only what it left would be in the script. `files` and `images` have drops. */
@@ -352,6 +359,8 @@ ActionManager.prototype.executeAction = function (this: ActionManager, action, s
 /** Before the editor is gone. The last a test does may be to change the state, and to look at what came of it. */
 const atEnd = () => {
   if (document.querySelector(".excalidraw") && !isLost) {
+    // What the test did to an element by itself shows with the next render.
+    act(() => { h.app.setState({}); });
     if (watch) played("", { do: "wait" }, () => {});
     else if (app === h.app) catchUp();
     if (!isLost && !recorder?.steps.length) lose("nothing happens in it that a script can play");
@@ -476,7 +485,8 @@ fireEvent.change = ((target: Element, event: any) => {
   // Tests set the text of the text area like this. The input after it is what upstream listens to.
   if (isTyping(target)) {
     catchUp();
-    if (TYPES_PAST_VIEW.some(part => expect.getState().currentTestName!.includes(part))) lose("the text grows out of the view");
+    const end = Object.entries(ENDS_TYPING).find(([part]) => expect.getState().currentTestName!.includes(part));
+    if (end) lose(end[1]);
     return original.change(target, event);
   }
   if (target.matches?.(".frame-name input")) {
@@ -500,7 +510,14 @@ fireEvent.input = ((target: Element, event: any) => {
   const text = event?.target?.value ?? (area?.value !== areaThen.value ? area?.value : undefined);
   // What `change` did before is part of this step.
   if (area) areaThen = { ...areaThen, value: area.value, from: area.selectionStart, to: area.selectionEnd };
-  played(`input into ${nameOf(target)}`, area && text !== undefined ? { do: "write", text } : null, () => { original.input(target, event); });
+  played(`input into ${nameOf(target)}`, area && text !== undefined ? { do: "write", text } : null, () => {
+    // The view follows the caret in a microtask, which would run once the test waits.
+    const { queueMicrotask } = globalThis;
+    const later: (() => void)[] = [];
+    globalThis.queueMicrotask = run => { later.push(run); };
+    try { original.input(target, event); } finally { globalThis.queueMicrotask = queueMicrotask; }
+    act(() => { for (const run of later) run(); });
+  });
   return true;
 }) as any;
 fireEvent.blur = ((target: Element, event: any) => {
