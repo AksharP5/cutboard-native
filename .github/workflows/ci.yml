@@ -26,6 +26,7 @@ jobs:
         run: |
           failed=
           for package in app/*/; do
+            ls "$package"*_tests.blood >/dev/null 2>&1 || continue
             echo "::group::$package"
             blood test "$package" || failed="$failed $package"
             echo "::endgroup::"
@@ -35,11 +36,22 @@ jobs:
         with:
           bun-version-file: .bun-version
       - run: bun install --frozen-lockfile
-      - name: Regenerate the geometry cases from upstream's source
+      - name: Start real processes and talk to them
         run: |
+          blood build service_dev.main -o build/service
+          CUTBOARD_TEST_BINARY="$PWD/build/service" bun test ./app/service_dev/processes.test.ts
+      - name: Regenerate the geometry cases from upstream's source
+        env:
+          # Only this V8 computes sines as Chrome does (docs/architecture.md, Oracle). Node 27 is still an alpha.
+          NODE: node-v27.0.0-alpha.0.5.0-linux-x64
+          NODE_SHA256: 96b52475cacb077d556c1a9669d7b5a5bd7ca61589520df18716d47a8db9c812
+        run: |
+          curl -fsSL --retry 3 -o node.tar.xz "https://nodejs.org/download/release/v27.0.0-alpha.0.5.0/$NODE.tar.xz"
+          echo "$NODE_SHA256  node.tar.xz" | sha256sum -c
+          tar -xJf node.tar.xz -C /opt
+          CUTBOARD_NODE="/opt/$NODE/bin/node" bun --tsconfig-override=oracle/tsconfig.json oracle/v8.ts geo shape
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          bun --tsconfig-override=oracle/tsconfig.json oracle/geo.ts
-          git diff --exit-code app/geo/fixtures
+          git diff --exit-code app/geo/fixtures app/shape/fixtures
   linux:
     runs-on: ubuntu-latest
     steps:
