@@ -18,10 +18,8 @@ pub struct PaletteState {
     priv sections: Vec<Section> = []
     priv current: Option<u64> = .None
     priv seen: Seen = Seen {}
-    /// The row under the pointer, and when the keyboard last moved the choice: rows that scroll under a pointer that
-    /// rests do not take it.
-    priv pointed: Option<u64> = .None
-    priv steered: f64 = 0.0
+    /// Where the pointer last was: rows that come under a pointer that rests do not take the choice.
+    priv pointer: geo.Point = geo.Point.ZERO
 }
 
 priv struct Section { category: Category, commands: Vec<u64> }
@@ -38,7 +36,7 @@ fn describe_palette(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
     if !p.palette.is_open {
         p.palette.is_open = true
         p.palette.commands = p.commands(mut e)
-        p.palette.steered = ui.now()
+        p.palette.pointer = p.pointer
     }
     let seen = Seen { query: p.palette.query.clone(), nonce: e.scene.nonce, is_viewing: e.state.view_mode_enabled, selected: e.state.selected_element_ids.len() }
     if seen != p.palette.seen || p.palette.current is .None {
@@ -126,7 +124,7 @@ priv fn search_letters(query: str) -> str {
     out
 }
 
-priv fn PaletteState.steer(mut s: PaletteState, by_one: bool, now: f64) {
+priv fn PaletteState.steer(mut s: PaletteState, by_one: bool) {
     let order = s.order()
     if order.is_empty() { return }
     let n = order.len()
@@ -134,7 +132,6 @@ priv fn PaletteState.steer(mut s: PaletteState, by_one: bool, now: f64) {
     let at = order.find_index({ i => i == current })
     let next = if by_one { if at is .Some(i) { (i + 1) % n } else { 0 } } else if at is .Some(i) && i > 0 { i - 1 } else { n - 1 }
     s.current = .Some(order[next])
-    s.steered = now
 }
 
 priv fn describe_commands(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui, mut chosen: Option<u64>) {
@@ -151,7 +148,7 @@ priv fn describe_commands(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui,
         let by: Option<bool> = if ui.shortcut("ArrowDown") { .Some(true) } else if ui.shortcut("ArrowUp") { .Some(false) } else { .None }
         let field = ui.text_field(p.t("commandPalette.title"), mut p.palette.query, placeholder: p.t("commandPalette.search.placeholder"), autofocus: true)
         if field.submitted { chosen = p.palette.current }
-        if by is .Some(is_down) { p.palette.steer(is_down, ui.now()) }
+        if by is .Some(is_down) { p.palette.steer(is_down) }
         if !is_phone {
             ui.row(w: .Fill, justify: .Center, gap: 24.0, pad: widget.Pad { t: 12.0 }) { ui =>
                 hint(mut ui, "↑↓", p.t("commandPalette.shortcuts.select"))
@@ -186,9 +183,9 @@ priv fn describe_commands(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui,
                     ui.text(p.t("commandPalette.search.noMatch"), size: 16.0, line: 21.0)
                 }
             }
-            if hovered != p.palette.pointed {
-                p.palette.pointed = hovered
-                if hovered is .Some(_) && p.palette.steered != ui.now() {
+            if p.pointer != p.palette.pointer {
+                p.palette.pointer = p.pointer
+                if hovered is .Some(_) && hovered != p.palette.current {
                     p.palette.current = hovered
                     ui.invalidate()
                 }
