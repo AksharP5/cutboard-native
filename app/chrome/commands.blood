@@ -6,6 +6,17 @@ namespace chrome
 @derive(Copy, Eq, Show)
 enum Category { App, Export, Editor, Tools, Elements }
 
+/// Upstream has these in English only.
+fn category_name(c: Category) -> str {
+    match c {
+        .App => "App"
+        .Export => "Export"
+        .Editor => "Editor"
+        .Tools => "Tools"
+        .Elements => "Elements"
+    }
+}
+
 /// What a command does.
 @derive(Copy, Eq)
 enum Deed {
@@ -62,20 +73,18 @@ priv const TOOL_ORDER: [model.ToolType; 18] = [
 /// Every command, in the order of the palette. Which of them apply is for `is_command_available`.
 fn Parts.commands(p: Parts, mut e: editor.Editor) -> Vec<Command> {
     let out: Vec<Command> = []
-    let action = { name, category => p.action_command(mut e, name, category) }
-    let other = { key, icon, category, words, deed => command(p.t(key), icon, category, "", words, deed) }
-    out.push(action(.ToggleTheme, .App))
-    out.push(other("toolBar.library", widget.Icon.Library, .App, "", .Library))
-    out.push(other("search.title", widget.Icon.Search, .App, "", .Search))
+    out.push(p.action_command(mut e, .ToggleTheme, .App))
+    out.push(command(p.t("toolBar.library"), widget.Icon.Library, .App, "", "", .Library))
+    out.push(command(p.t("search.title"), widget.Icon.Search, .App, "", "", .Search))
 
     out.push(command(p.t("buttons.exportImage"), widget.Icon.ExportImage, .Export, p.keys("CtrlOrCmd+Shift+E"), "export image png jpeg svg clipboard picture", .ExportImage))
-    for name in EXPORT_ACTIONS { out.push(action(name, .Export)) }
+    for name in EXPORT_ACTIONS { out.push(p.action_command(mut e, name, .Export)) }
 
-    for name in EDITOR_ACTIONS { out.push(action(name, .Editor)) }
+    for name in EDITOR_ACTIONS { out.push(p.action_command(mut e, name, .Editor)) }
     out.push(command(p.t("labels.zoomToFitEnlarge"), widget.Icon.ZoomArea, .Editor, p.shortcut(.ZoomToFitSelection), "", .FitEnlarged))
-    for name in VIEW_ACTIONS { out.push(action(name, .Editor)) }
+    for name in VIEW_ACTIONS { out.push(p.action_command(mut e, name, .Editor)) }
     out.push(command(p.t("buttons.clearReset"), widget.Icon.Trash, .Editor, p.shortcut(.ClearCanvas), "delete destroy", .ConfirmClear))
-    out.push(other("labels.canvasBackground", widget.Icon.BucketFill, .Editor, "color", .CanvasBackground))
+    out.push(command(p.t("labels.canvasBackground"), widget.Icon.BucketFill, .Editor, "", "color", .CanvasBackground))
 
     for ty in TOOL_ORDER {
         let tool = Tool.of(ty)
@@ -85,9 +94,9 @@ fn Parts.commands(p: Parts, mut e: editor.Editor) -> Vec<Command> {
     out.push(command(p.t("toolBar.lock"), lock, .Tools, "Q", "", .Lock))
     out.push(command("${p.t("toolBar.mermaidToExcalidraw")}...", widget.Icon.MermaidLogo, .Tools, "", "", .Mermaid))
 
-    for name in ELEMENT_ACTIONS { out.push(action(name, .Elements)) }
-    out.push(other("labels.changeStroke", widget.Icon.BucketFill, .Elements, "color outline", .Popup(.ElementStroke)))
-    out.push(other("labels.changeBackground", widget.Icon.BucketFill, .Elements, "color fill", .Popup(.ElementBackground)))
+    for name in ELEMENT_ACTIONS { out.push(p.action_command(mut e, name, .Elements)) }
+    out.push(command(p.t("labels.changeStroke"), widget.Icon.BucketFill, .Elements, "", "color outline", .Popup(.ElementStroke)))
+    out.push(command(p.t("labels.changeBackground"), widget.Icon.BucketFill, .Elements, "", "color fill", .Popup(.ElementBackground)))
     out
 }
 

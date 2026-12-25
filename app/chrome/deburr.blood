@@ -14,16 +14,16 @@ priv const PLAIN: [(str, str); 38] = [
 fn deburr(text: str) -> str {
     let out = ""
     for c in text.chars() {
-        let n = c.to_u32()
+        let n = c.to_u64()
         if n < 0xc0 {
-            out.push(c)
+            out.push_char(c)
             continue
         }
         // Marks that combine with the letter before them.
         if n >= 0x300 && n <= 0x36f || n >= 0xfe20 && n <= 0xfe2f || n >= 0x20d0 && n <= 0x20ff { continue }
-        let letter = "$c"
-        let plain = if n <= 0x17f { PLAIN.find({ pair => pair.1.contains(letter) }) } else { .None }
-        if plain is .Some(pair) { out.push(pair.0) } else { out.push(c) }
+        let letter = ""
+        letter.push_char(c)
+        if n <= 0x17f && PLAIN.find_index({ pair => pair.1.contains(letter) }) is .Some(i) { out.push(PLAIN[i].0) } else { out.push_char(c) }
     }
     out
 }
@@ -32,10 +32,10 @@ fn deburr(text: str) -> str {
 /// `fuzzy` library: letters in a row count more than each for itself.
 fn fuzzy_score(pattern: str, text: str) -> Option<f64> {
     if pattern == text { return .Some(std.f64.INFINITY) }
-    let wanted = pattern.chars().to_vec()
+    let wanted = [c for c in pattern.chars()]
     let at: u64 = 0
-    let total = 0.0
-    let run = 0.0
+    let total: f64 = 0.0
+    let run: f64 = 0.0
     for c in text.chars() {
         if at < wanted.len() && c == wanted[at] {
             at += 1

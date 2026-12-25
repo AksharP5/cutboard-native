@@ -11,25 +11,27 @@ type Entry = ["text" | "control" | "box", string, ...Box];
 
 /** The part of each capture that is compared. */
 const states: Record<string, string> = {
-  "export-image": "Modal__content",
-  "export-image-empty": "Modal__content",
-  "export-image-svg": "Modal__content",
-  "library-dialog-save": "Modal__content",
-  "load-overwrite": "Modal__content",
-  "reset-confirm": "Modal__content",
-  help: "Modal__content",
-  "command-palette": "Modal__content",
-  "command-palette-search": "Modal__content",
-  mermaid: "Modal__content",
-  "mermaid-error": "Modal__content",
-  "chart-paste": "Modal__content",
-  "element-link": "Modal__content",
-  "error-dialog": "Modal__content",
-  search: "sidebar",
-  "search-results": "sidebar",
-  "library-empty": "sidebar",
-  "library-items": "sidebar",
+  ...Object.fromEntries([
+    "help", "help-narrow", "help-phone",
+    "command-palette", "command-palette-search", "palette-phone", "palette-narrow", "palette-none", "palette-recent", "palette-selection",
+    "export-image", "export-image-empty", "export-image-svg", "export-image-dark", "export-image-phone", "export-image-narrow",
+    "save-to", "save-to-phone", "load-confirm", "load-confirm-phone", "reset-confirm", "reset-confirm-phone", "error-dialog",
+    "library-dialog-save", "library-reset", "library-remove",
+    "mermaid-flow", "mermaid-error", "mermaid-empty", "mermaid-phone",
+    "chart-paste", "chart-paste-two", "chart-paste-phone",
+  ].map((state) => [state, "Modal__content"])),
+  ...Object.fromEntries([
+    "search-empty", "search-none", "search-results",
+    "library-empty", "library-items", "library-menu", "library-selected", "library-search", "library-docked", "library-phone", "library-pending",
+  ].map((state) => [state, "sidebar"])),
+  "element-link": "ElementLinkDialog",
+  "element-link-picked": "ElementLinkDialog",
   toast: "Toast",
+  "toast-action": "Toast",
+  "drop-scene": "file-drop-overlay",
+  "drop-keep": "file-drop-overlay",
+  "drop-unknown": "file-drop-overlay",
+  "drop-library": "file-drop-overlay",
 };
 
 const isControl = ({ tag, role }: Element) =>
