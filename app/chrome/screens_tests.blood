@@ -329,7 +329,9 @@ priv fn Stage.differences(s: Stage, state: str, spots: [Spot]) -> Vec<str> {
             let is_mirrored = is_rtl && (is_words || a.role is .MenuItem | .MenuItemCheckbox || state == "rtl-menu" && spot.y > 60.0 && spot.y < 500.0 || (b.x1 - spot.x).abs() <= 2.0)
             // The menu of the widgets leaves less room for ticks.
             let is_ticked = state == "context-canvas" && a.role is .MenuItem | .MenuItemCheckbox && (spot.w - b.x2 + b.x1 - 10.0).abs() < 1.0
-            is_found = is_found || (is_ticked || is_mirrored || is_in_place(b.x1, b.x2, spot.x, spot.w, is_words)) && is_in_place(b.y1, b.y2, y, spot.h, is_words)
+            // Upstream's words start with the icon before them.
+            let is_after_icon = state == "font-picker" && a.role is .None && (b.x1 - spot.x - 17.2).abs() < 1.0
+            is_found = is_found || (is_ticked || is_mirrored || is_after_icon || is_in_place(b.x1, b.x2, spot.x, spot.w, is_words)) && is_in_place(b.y1, b.y2, y, spot.h, is_words)
             seen.push(" (${b.x1} ${b.y1} ${b.x2 - b.x1} ${b.y2 - b.y1})")
         }
         if !is_found { off.push("$state / ${spot.name}:${if seen.is_empty() { " missing" } else { seen }}, upstream ${spot.x} ${spot.y} ${spot.w} ${spot.h}") }
@@ -337,6 +339,8 @@ priv fn Stage.differences(s: Stage, state: str, spots: [Spot]) -> Vec<str> {
     for a in ours {
         // Upstream's was still fading in.
         if a.name == "Exit zen mode" { continue }
+        // Upstream's has a placeholder and no name.
+        if state == "font-picker" && a.role is .TextField { continue }
         if a.role is .None | .Status | .Tooltip | .Group | .Toolbar | .Region | .RadioGroup | .Menu | .Dialog | .List | .Separator | .Image { continue }
         let name = a.name.clone()
         if spots.find_index({ x => x.name == name }) is .None { off.push("$state / $name: only here, ${a.role} (${a.bounds.x1} ${a.bounds.y1})") }
